@@ -1,0 +1,52 @@
+{{ define "main" }}
+<div class="page-banner page-banner-wide">
+  <div class="wrap">
+    <p class="page-crumb">/doc/{{ partial "version.html" . }}</p>
+    <h1>{{ .Title }}</h1>
+    <p>Ruraq (roo-rak) is Quechua for "the builder." Ruraq compiles plain Go directly to the eBPF ISA (RFC 9669). There is no C, no clang, no LLVM, and no second type system. You write Go, you test with <code>go test</code>, and you build with <code>go build</code>.</p>
+  </div>
+</div>
+
+<div class="wrap doc-page-body">
+  <div class="doc-masonry">
+    <section id="getting-started" class="doc-card">
+      <h2>Getting Started</h2>
+
+      <h3><a href="{{ "/doc/install/" | relURL }}">Install &amp; Quick Start</a></h3>
+      <p>Install the compiler as a Go module tool, build your first BPF object with generated Go bindings, and verify it against a Linux kernel.</p>
+
+      <h3><a href="{{ "/tour/" | relURL }}">A Tour of ruraq</a></h3>
+      <p>Step-by-step walkthrough covering XDP packet filtering, linear kernel object ownership, persistent channels, and raw tracepoints.</p>
+    </section>
+
+    <section id="references" class="doc-card">
+      <h2>References</h2>
+
+      <h3><a href="{{ "/ref/spec/" | relURL }}">Compilation Specification</a></h3>
+      <p>Formal reference for Go SSA lowering, supported language subset, pre-lowering safety proofs, ELF/BTF ABI, and Go package interoperability.</p>
+
+      <h3><a href="{{ "/ref/spec/#Program_contracts" | relURL }}">Linux BPF Program Contracts</a></h3>
+      <p>Complete table of supported Linux BPF program types, Go entry signatures, ELF sections, and attachment targets.</p>
+
+      <h3><a href="{{ "/doc/cmd/" | relURL }}">Command Documentation</a></h3>
+      <p>How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness.</p>
+
+      <h3><a href="{{ partial "pkg-url.html" . }}" target="_blank" rel="noopener noreferrer">Package Documentation</a></h3>
+      <p>The exported Go API on pkg.go.dev, including compilation functions, contexts, maps, channels, and kernel intrinsics.</p>
+
+      <h3><a href="{{ "/build/" | relURL }}">Release Build Matrix</a></h3>
+      <p>Multi-kernel Linux verification results for the current release across execution contracts, Go language features, and concurrency primitives.</p>
+    </section>
+
+    <section id="understanding" class="doc-card">
+      <h2>Understanding ruraq</h2>
+
+      <h3><a href="{{ "/doc/faq/" | relURL }}">Frequently Asked Questions (FAQ)</a></h3>
+      <p>Answers to common questions about ruraq's design, concurrency model, multi-program ELF packaging, and execution contracts.</p>
+
+      <h3><a href="https://github.com/enzv/ruraq" target="_blank" rel="noopener noreferrer">Source &amp; Issue Tracker</a></h3>
+      <p>Browse the compiler source, testdata fixtures, and report issues on GitHub.</p>
+    </section>
+  </div>
+</div>
+{{ end }}

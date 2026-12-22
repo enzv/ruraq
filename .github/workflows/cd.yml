@@ -1,0 +1,139 @@
+name: CD
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Install pinned actionlint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          mkdir -p "$HOME/go/bin"
+          GOBIN="$HOME/go/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - run: echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: make lint-actions
+
+  unprivileged:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Install pinned lint and vulnerability tools
+        run: |
+          mkdir -p "$HOME/go/bin"
+          GOBIN="$HOME/go/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: make check
+      - run: make lint
+      - run: make vuln
+      - run: make cross
+      - run: go test ./...
+      - run: go test -race -timeout=40m ./...
+
+  kernel-matrix:
+    uses: ./.github/workflows/ci-kernels.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: [actionlint, unprivileged, kernel-matrix]
+    if: >-
+      needs.actionlint.result == 'success' && needs.unprivileged.result == 'success' &&
+      needs.kernel-matrix.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Validate semantic version tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            printf 'Tag is not a semantic version: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+      - name: Download kernel evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: kernel-evidence-*
+          merge-multiple: true
+          path: .artifacts
+      - name: Download per-kernel BPF objects
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: kernel-objects-*
+          merge-multiple: true
+          path: .artifacts/objects
+      - name: Build release binaries and checksums
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make release VERSION="$VERSION"
+      - name: Stage raw kernel evidence and refresh checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          compgen -G '.artifacts/*.jsonl' >/dev/null
+          test -s .artifacts/core.o
+          cp .artifacts/*.jsonl dist/
+          cp .artifacts/core.o .artifacts/objects/core.o
+          tar -cJf dist/objects.tar.xz -C .artifacts/objects .
+          (
+            cd dist
+            sha256sum ruraq-"${RELEASE_TAG}"-linux-* ./*.jsonl objects.tar.xz > SHA256SUMS
+          )
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          args=(--verify-tag --generate-notes)
+          case "$RELEASE_TAG" in *-*) args+=(--prerelease) ;; esac
+          gh release create "$RELEASE_TAG" dist/* "${args[@]}"
+
+  pages:
+    needs: [release]
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch Pages deployment from released evidence
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main --field release_tag="$RELEASE_TAG"

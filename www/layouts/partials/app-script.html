@@ -1,0 +1,467 @@
+<script>
+function loadExamples() {
+  const node = document.getElementById('ruraq-examples');
+  if (!node) return {};
+  try {
+    return JSON.parse(node.textContent || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function exampleSource(symbol) {
+  const examples = loadExamples();
+  return examples[symbol]?.display || examples[symbol]?.full || '';
+}
+
+function exampleHTML(symbol) {
+  const examples = loadExamples();
+  return examples[symbol]?.html || '';
+}
+
+const LIFECYCLE = {
+  main: {
+    note: 'Build the BPF object with the standard Go tool command, then use generated package bindings from ordinary Go code.',
+    example: "ExampleCompileObject",
+    output: `$ go tool ruraq build ./filter
+wrote filter.bpf.o
+$ go build -o agent .`
+  },
+  filter: {
+    note: 'The XDP hook supplies the packet. Ordinary Go code checks the EtherType, counts packets and sends drop events without blocking.',
+    example: "DropNonIPv4",
+    output: `$ go tool ruraq list .
+example.com/netfilter.DropNonIPv4 xdp
+
+$ go vet -vettool=$(go tool -n ruraq) ./...
+$ go tool ruraq build ./...`
+  },
+  test: {
+    note: 'Run the same packet policy in go test with a Go map and a buffered channel.',
+    example: "TestInspect",
+    output: `$ go test -v -run TestInspect
+=== RUN   TestInspect
+--- PASS: TestInspect
+PASS`
+  }
+};
+
+function renderLifecycle(stepKey) {
+  const panels = document.querySelectorAll('[data-lc-panel]');
+  if (panels.length > 0) {
+    let active = stepKey;
+    let found = false;
+    panels.forEach((p) => {
+      if (p.dataset.lcPanel === active) found = true;
+    });
+    if (!found) active = panels[0].dataset.lcPanel;
+    document.querySelectorAll('[data-lc]').forEach((el) => {
+      el.setAttribute('aria-selected', el.dataset.lc === active ? 'true' : 'false');
+    });
+    panels.forEach((p) => {
+      const show = p.dataset.lcPanel === active;
+      p.hidden = !show;
+      if (show) p.scrollTop = 0;
+    });
+    return;
+  }
+  const key = LIFECYCLE[stepKey] ? stepKey : 'main';
+  const item = LIFECYCLE[key];
+  document.querySelectorAll('[data-lc]').forEach((el) => {
+    el.setAttribute('aria-selected', el.dataset.lc === key ? 'true' : 'false');
+  });
+  const codeEl = document.getElementById('lcCode');
+  if (codeEl) {
+    codeEl.innerHTML = exampleHTML(item.example);
+    codeEl.scrollTop = 0;
+  }
+}
+
+function copyText(text, btn, original) {
+  const done = () => {
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = original; }, 1600);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+function fallbackCopy(text, cb) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) {}
+  document.body.removeChild(ta);
+  cb();
+}
+
+function buildTourSteps(cfg) {
+  const installCmd = `go get -tool ruraq.dev/cmd/ruraq@${cfg.version || 'v0'}`;
+
+  return [
+    {
+      section: 'Using the tour',
+      title: 'Welcome',
+      file: 'welcome.go',
+      contract: 'func(*ruraq.XDP) ruraq.XDPAction',
+      outputNote: 'go tool ruraq',
+      body: `
+        <p>This tour walks through compiling Go functions to Linux eBPF, covering basics, flow control, types and maps, methods and interfaces, generics, and concurrency.</p>
+        <p>Because eBPF programs run inside the Linux kernel, each step shows the Go source alongside the CLI output. Use the <strong>Prev</strong> and <strong>Next</strong> buttons (or your keyboard's Left and Right arrow keys) to step through.</p>
+        <p>Install the compiler in any Go module.</p>
+        <pre><code>${installCmd}</code></pre>
+      `,
+      example: "DropNonIPv4",
+      output: `$ go tool ruraq list ./filter
+example.com/filter.DropNonIPv4 xdp
+
+$ go tool ruraq build -o filter.bpf.o ./filter
+wrote filter.bpf.o
+
+$ go tool ruraq inspect filter.bpf.o
+DropNonIPv4  section=xdp  license=GPL  maps=0`
+    },
+    {
+      section: 'Basics',
+      title: 'Packages, variables, and functions',
+      file: 'audit.go',
+      contract: 'func(*ruraq.RawTracepoint)',
+      outputNote: 'entry signatures & intrinsics',
+      body: `
+        <p>Every eBPF entry point is a normal Go function whose signature selects a Linux execution contract. The named <code>sys_enter</code> raw tracepoint uses a standard ELF section because <code>*ruraq.RawTracepoint</code> also represents other raw tracepoint events.</p>
+        <p>The compiler lowers only functions reachable from the entry. Unused helpers in the same package that use unsupported Go features do not block compilation.</p>
+        <p>Constants and local variables work as expected, while package <code>init</code> functions do not execute in the kernel. Kernel facts come from typed hook methods, and Go's built-in <code>println</code> lowers constant debugging messages to <code>trace_pipe</code>.</p>
+      `,
+      example: "TraceSyscall",
+      output: `$ go tool ruraq list ./audit
+example.com/audit.TraceSyscall raw_tp/sys_enter
+
+$ go tool ruraq build -o audit.bpf.o ./audit
+wrote audit.bpf.o`
+    },
+    {
+      section: 'Basics',
+      title: 'Flow control (for, if, switch, and defer)',
+      file: 'flow.go',
+      contract: 'func(*ruraq.XDP) ruraq.XDPAction',
+      outputNote: 'pre-lowering proofs & packet slices',
+      body: `
+        <p><code>if</code>, short-circuit booleans, <code>switch</code>, <code>break</code>, <code>continue</code>, and canonical bounded <code>for</code> / <code>range</code> loops lower through Go's SSA control-flow graph.</p>
+        <p>Acyclic <code>defer</code> statements are supported for direct scalar subprogram calls and packet accesses, running in LIFO order on every normal return.</p>
+        <p>Before emitting BPF instructions, the compiler proves safety properties on SSA. Division and remainder require a provably nonzero divisor on every reaching path, and packet reads emit verifier-visible bounds checks.</p>
+      `,
+      example: "InspectPacket",
+      output: `$ go tool ruraq inspect flow.bpf.o
+entry InspectPacket (xdp): 1 subprogram (headerEtherType), bounds proven, verified`
+    },
+    {
+      section: 'Basics',
+      title: 'More types (structs, slices, and maps)',
+      file: 'maps.go',
+      contract: 'ruraq.HashMap & ruraq.RingBuffer',
+      outputNote: 'Go map indexing and non-blocking sends',
+      body: `
+        <p>Fixed arrays, structs, and non-escaping slices backed by fixed local arrays live on the BPF stack with Go value semantics.</p>
+        <p>Persistent kernel state uses package-level static map declarations such as <code>ruraq.HashMap[K, V]</code>, <code>ruraq.Array[V]</code>, and <code>ruraq.RingBuffer[T]</code>.</p>
+        <p>Use ordinary map indexing and compound updates for persistent state. A <code>RingBuffer</code> uses channel send syntax inside a non-blocking <code>select</code>, so the same business logic runs with native Go maps and channels in <code>go test</code>.</p>
+      `,
+      example: "CountAndEmit",
+      output: `$ go tool ruraq build -o stats.bpf.o ./stats
+wrote stats.bpf.o
+
+$ go tool ruraq inspect stats.bpf.o
+CountAndEmit  section=xdp  license=GPL  maps=2 (counts, events)`
+    },
+    {
+      section: 'Methods and interfaces',
+      title: 'Methods, interfaces, and object ownership',
+      file: 'kobj.go',
+      contract: 'ruraq.Kptr.Set / Clear',
+      outputNote: 'static dispatch & linear ownership',
+      body: `
+        <p>Concrete value-receiver methods, pointer-receiver methods on proven non-nil local stack values, and statically resolved interface calls lower directly via their resolved SSA bodies.</p>
+        <p>Use ordinary Go values for invocation-local memory. For an object that must persist in a BTF-described <code>Kptr</code>, <code>Set</code> allocates and replaces it while releasing the previous object, and <code>Clear</code> releases the current object.</p>
+      `,
+      example: "ReplaceEntry",
+      output: `$ go tool ruraq inspect kobj.bpf.o
+entry RemoveEntry: Kptr.Clear releases the owned object`
+    },
+    {
+      section: 'Generics',
+      title: 'Generics',
+      file: 'generics.go',
+      contract: 'monomorphized SSA instances',
+      outputNote: 'independent width & signedness',
+      body: `
+        <p>Specialized generic functions and types lower through their instantiated SSA bodies whenever every instantiated operation has a valid BPF lowering.</p>
+        <p>Each concrete instantiation retains its own integer width and signedness, and standard library helpers such as <code>math/bits</code> compile directly when their reachable operations are within the supported subset.</p>
+      `,
+      example: "AllowIPv4",
+      output: `$ go tool ruraq build -o policy.bpf.o ./policy
+wrote policy.bpf.o`
+    },
+    {
+      section: 'Concurrency',
+      title: 'Concurrency',
+      file: 'concurrency.go',
+      contract: 'ruraq.Queue, select, bounded go',
+      outputNote: 'non-blocking kernel primitives',
+      body: `
+        <p>eBPF invocations cannot block or run a Go scheduler. Instead, the compiler supports two bounded concurrency primitives in XDP and TC programs.</p>
+        <p>Package-level <code>ruraq.Queue[T]</code>, <code>ruraq.Channel[T]</code>, and <code>ruraq.RingBuffer[T]</code> values use Go channel syntax. BPF sends and receives use a non-blocking <code>select</code> with <code>default</code>; they never suspend a kernel invocation.</p>
+        <p>Bounded <code>go</code> statements lower statically resolved calls with scalar arguments onto kernel BPF workqueue kfuncs.</p>
+      `,
+      example: "RecordIngress",
+      output: `$ go tool ruraq inspect events.bpf.o
+entry RecordIngress (xdp): channel map [queue], workqueue kfuncs, verified`
+    },
+    {
+      section: 'Where to go from here...',
+      title: 'Where to go from here...',
+      file: 'main.go',
+      contract: 'build, embed, and test',
+      outputNote: 'next steps',
+      body: `
+        <p>Run <code>go tool ruraq build</code> to compile a BPF ELF with BTF and supported CO-RE relocations, then build your userspace program with ordinary <code>go build</code> and <code>go test</code>. Packages can also opt into an optional <code>//go:generate go tool ruraq build</code> workflow.</p>
+        <p>Start from <a href="${cfg.docUrl}">Documentation</a> or read the <a href="${cfg.specUrl}">Compilation Specification</a> for the full Go subset, SSA lowering, and rejection rules.</p>
+        <p>For kernel targets, check the <a href="${cfg.contractsUrl}">Linux BPF Program Contracts</a>, or browse the Go package API in <a href="${cfg.pkgUrl}" target="_blank" rel="noopener noreferrer">pkg.go.dev</a>.</p>
+      `,
+      example: "ExampleCompileObject",
+      output: `$ go tool ruraq build ./filter
+$ go test -v ./...
+$ go build -o agent .`
+    }
+  ];
+}
+
+function initTour() {
+  const root = document.getElementById('tourApp');
+  if (!root) return;
+
+  const steps = buildTourSteps({
+    pkgUrl: root.dataset.pkgUrl || 'https://pkg.go.dev/ruraq.dev',
+    docUrl: root.dataset.docUrl || '/doc/',
+    specUrl: root.dataset.specUrl || '/ref/spec/',
+    contractsUrl: root.dataset.contractsUrl || '/ref/spec/#Program_contracts',
+    version: root.dataset.version || 'v0'
+  });
+
+  const elTitle = document.getElementById('tourTitle');
+  const elBody = document.getElementById('tourBody');
+  const elCounter = document.getElementById('tourCounter');
+  const elPrev = document.getElementById('tourPrev');
+  const elNext = document.getElementById('tourNext');
+  const elTocBtn = document.getElementById('tourTocBtn');
+  const elTocMenu = document.getElementById('tourTocMenu');
+  const elFile = document.getElementById('tourFile');
+  const elCode = document.getElementById('tourCode');
+  const elOutput = document.getElementById('tourOutput');
+  const elCopy = document.getElementById('tourCopyBtn');
+  const elProgress = document.getElementById('tourProgress');
+
+  function stepFromHash() {
+    const n = parseInt((window.location.hash || '').replace(/^#/, ''), 10);
+    if (!Number.isNaN(n) && n >= 1 && n <= steps.length) return n - 1;
+    return 0;
+  }
+
+  let index = stepFromHash();
+
+  function closeToc() {
+    elTocBtn.setAttribute('aria-expanded', 'false');
+    elTocMenu.classList.add('hidden');
+  }
+
+  function renderToc() {
+    elTocMenu.innerHTML = '';
+    steps.forEach((step, i) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tour-toc-item';
+      btn.setAttribute('role', 'menuitem');
+      if (i === index) btn.setAttribute('aria-current', 'step');
+      btn.innerHTML = `<span class="tour-toc-num">${i + 1}.</span><span>${step.title}</span>`;
+      btn.addEventListener('click', () => {
+        goTo(i);
+        closeToc();
+      });
+      elTocMenu.appendChild(btn);
+    });
+  }
+
+  function render() {
+    const step = steps[index];
+    elTitle.textContent = step.title;
+    elBody.innerHTML = step.body;
+    elCounter.textContent = `${index + 1} / ${steps.length}`;
+    elPrev.disabled = index === 0;
+    elNext.disabled = index === steps.length - 1;
+    elFile.textContent = step.file;
+    elCode.innerHTML = exampleHTML(step.example);
+    elOutput.textContent = step.output;
+    if (elProgress) {
+      elProgress.style.width = `${((index + 1) / steps.length) * 100}%`;
+    }
+    renderToc();
+  }
+
+  function goTo(nextIdx) {
+    if (nextIdx < 0 || nextIdx >= steps.length) return;
+    index = nextIdx;
+    history.replaceState(null, '', `#${index + 1}`);
+    render();
+  }
+
+  elPrev.addEventListener('click', () => goTo(index - 1));
+  elNext.addEventListener('click', () => goTo(index + 1));
+
+  elTocBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = elTocMenu.classList.contains('hidden');
+    if (willOpen) {
+      elTocBtn.setAttribute('aria-expanded', 'true');
+      elTocMenu.classList.remove('hidden');
+    } else {
+      closeToc();
+    }
+  });
+
+  document.addEventListener('click', closeToc);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeToc();
+      return;
+    }
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.key === 'ArrowLeft') goTo(index - 1);
+    if (e.key === 'ArrowRight') goTo(index + 1);
+  });
+
+  elCopy.addEventListener('click', () => {
+    copyText(exampleSource(steps[index].example), elCopy, 'Copy');
+  });
+
+  window.addEventListener('hashchange', () => {
+    index = stepFromHash();
+    render();
+  });
+
+  render();
+}
+
+(function init() {
+  const combos = [
+    { btn: document.getElementById('verBtn'), menu: document.getElementById('verMenu') }
+  ];
+
+  function closeMenus() {
+    combos.forEach(({ btn, menu }) => {
+      if (btn && menu) {
+        btn.setAttribute('aria-expanded', 'false');
+        menu.classList.add('hidden');
+      }
+    });
+  }
+
+  combos.forEach(({ btn, menu }) => {
+    if (!btn || !menu) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = menu.classList.contains('hidden');
+      closeMenus();
+      if (willOpen) {
+        btn.setAttribute('aria-expanded', 'true');
+        menu.classList.remove('hidden');
+      }
+    });
+    menu.querySelectorAll('a').forEach((link) => {
+      link.addEventListener('click', closeMenus);
+    });
+  });
+
+  document.addEventListener('click', closeMenus);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeMenus();
+  });
+
+  const copyInstallBtn = document.getElementById('copyInstallBtn');
+  if (copyInstallBtn) {
+    const copyTarget = document.getElementById('copyInstallText') || copyInstallBtn;
+    const installCmd = copyInstallBtn.dataset.copy || copyTarget.textContent.trim();
+    copyInstallBtn.addEventListener('click', () => {
+      copyText(installCmd, copyTarget, installCmd);
+    });
+  }
+
+  const lcButtons = document.querySelectorAll('[data-lc]');
+  if (lcButtons.length > 0) {
+    lcButtons.forEach((btn) => {
+      btn.addEventListener('click', () => renderLifecycle(btn.dataset.lc));
+    });
+    renderLifecycle('filter');
+  }
+
+  async function hydrateVersions() {
+    const curVer = document.documentElement.dataset.ruraqVersion || 'v0';
+    const rawBase = document.documentElement.dataset.ruraqBase || '/';
+    const curBase = rawBase.endsWith('/') ? rawBase : rawBase + '/';
+    const pathname = window.location.pathname || '/';
+    const relPath = pathname.startsWith(curBase)
+      ? pathname.slice(curBase.length)
+      : pathname.replace(/^\/+/, '');
+
+    let data;
+    try {
+      const res = await fetch('/versions.json', { cache: 'no-cache' });
+      if (!res.ok) return;
+      data = await res.json();
+    } catch {
+      return;
+    }
+    if (!data || !Array.isArray(data.versions) || data.versions.length === 0) return;
+
+    const joinURL = (base, rel) => {
+      const norm = base.endsWith('/') ? base : base + '/';
+      return norm + rel;
+    };
+
+    const verMenu = document.getElementById('verMenu');
+    if (verMenu) {
+      verMenu.textContent = '';
+      data.versions.forEach((v) => {
+        if (!v || !v.version || !v.url) return;
+        const li = document.createElement('li');
+        const a = document.createElement('a');
+        a.href = joinURL(v.url, relPath);
+        a.textContent = v.label || v.version;
+        if (v.version === curVer) {
+          a.setAttribute('aria-current', 'true');
+        }
+        a.addEventListener('click', closeMenus);
+        li.appendChild(a);
+        verMenu.appendChild(li);
+      });
+    }
+
+    const banner = document.getElementById('versionBanner');
+    if (banner && data.latest && data.latest !== curVer) {
+      const latestEl = document.getElementById('versionBannerLatest');
+      const linkEl = document.getElementById('versionBannerLink');
+      const latestEntry = data.versions.find((v) => v && v.version === data.latest);
+      if (latestEl) latestEl.textContent = data.latest;
+      if (linkEl) linkEl.href = joinURL(latestEntry && latestEntry.url ? latestEntry.url : '/', relPath);
+      banner.classList.remove('hidden');
+    }
+  }
+
+  hydrateVersions();
+  initTour();
+})();
+</script>

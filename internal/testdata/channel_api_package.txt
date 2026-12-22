@@ -1,0 +1,59 @@
+Package fixture for independently callable persistent BPF queue entries.
+
+-- app/go.mod --
+module example.com/channelapi
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/kernel/entry.go --
+package kernel
+
+import "encoding/binary"
+import "ruraq.dev"
+
+var PersistentWork = make(ruraq.Channel[uint32], 2)
+
+func PersistentChannelSend(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	status := uint32(1)
+	select {
+	case PersistentWork <- binary.LittleEndian.Uint32(pkt[0:4]):
+		status = 0
+	default:
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(status))
+	return ruraq.XDPPass
+}
+
+func PersistentChannelReceive(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	value := binary.LittleEndian.Uint32(pkt[0:4])
+	status := uint32(2)
+	select {
+	case value = <-PersistentWork:
+		status = 0
+	default:
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], value)
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(status))
+	return ruraq.XDPPass
+}

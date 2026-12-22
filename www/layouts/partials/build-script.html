@@ -1,0 +1,1194 @@
+<script>
+(() => {
+const RURAQ_SINGLETON_ATTRS = new Set([
+  'test.subject',
+  'skip.kind',
+  'kernel.release',
+  'kernel.arch',
+  'go.version',
+  'build.commit',
+  'ci.run.id',
+  'ci.run.attempt',
+  'ci.run.url',
+  'kernel.image.reference'
+]);
+
+const RURAQ_SET_ATTRS = new Set([
+  'skip.capability',
+  'object.sha256',
+  'object.entry',
+  'object.route',
+  'object.source',
+  'object.fixture',
+  'program.type',
+  'program.attach',
+  'program.target',
+  'program.insns',
+  'map.type',
+  'helper.name',
+  'kfunc.name',
+  'uapi.type',
+  'compiler.outcome',
+  'verifier.outcome',
+  'verifier.insns',
+  'verifier.states',
+  'run.outcome',
+  'go.parity',
+  'kernel.lsm.active',
+  'flow_dissector.result_encoding'
+]);
+
+function kernelReleaseMatches(actual, expected) {
+  if (!expected) return true;
+  if (!actual) return false;
+  if (actual === expected || actual.startsWith(`${expected}-`)) return true;
+  const dash = expected.indexOf('-');
+  if (dash > 0) {
+    const before = expected.slice(0, dash);
+    const after = expected.slice(dash + 1);
+    if (actual === `${before}.0-${after}`) return true;
+  }
+  return false;
+}
+
+function parseGoTestJSONL(text, expectedVersion, state, finalize = true) {
+  const result = state || {
+    expectedVersion: expectedVersion || '',
+    hasEvidence: true,
+    packages: new Map(),
+    tests: new Map(),
+    targetAttrs: new Map(),
+    integrityIssues: [],
+    releaseMismatch: false,
+    packageFailed: false,
+    incomplete: false,
+    _lineNumber: 0,
+    _eventCount: 0,
+    _emptyLog: typeof text === 'string' && text.trim() === ''
+  };
+
+  if (!state && typeof text !== 'string') {
+    result._emptyLog = true;
+  }
+  if (typeof text === 'string' && text.trim() === '') {
+    result.incomplete = true;
+    result._emptyLog = true;
+  }
+
+  const lines = Array.isArray(text)
+    ? text
+    : typeof text === 'string' && text.trim() !== ''
+      ? text.split(/\r?\n/)
+      : [];
+
+  for (const line of lines) {
+    result._lineNumber++;
+    const raw = line.trim();
+    if (!raw) continue;
+    let ev;
+    try {
+      const outputAction = raw.indexOf('"Action":"output"');
+      const outputValue = outputAction >= 0 ? raw.indexOf(',"Output":', outputAction) : -1;
+      ev = JSON.parse(outputValue >= 0 ? `${raw.slice(0, outputValue)}}` : raw);
+    } catch (_err) {
+      result.incomplete = true;
+      result.integrityIssues.push(`malformed JSON at line ${result._lineNumber}`);
+      continue;
+    }
+    if (!ev || typeof ev !== 'object' || typeof ev.Action !== 'string') {
+      result.incomplete = true;
+      result.integrityIssues.push(`invalid test event at line ${result._lineNumber}`);
+      continue;
+    }
+    result._eventCount++;
+
+    const pkgName = typeof ev.Package === 'string' ? ev.Package : '';
+    const testName = typeof ev.Test === 'string' ? ev.Test : '';
+
+    if (pkgName && !testName) {
+      let pkg = result.packages.get(pkgName);
+      if (!pkg) {
+        pkg = { name: pkgName, seen: false, terminal: '', conflict: false };
+        result.packages.set(pkgName, pkg);
+      }
+      pkg.seen = true;
+      if (ev.Action === 'pass' || ev.Action === 'fail' || ev.Action === 'skip') {
+        if (pkg.terminal && pkg.terminal !== ev.Action) {
+          pkg.conflict = true;
+          result.incomplete = true;
+          result.integrityIssues.push(`conflicting package terminal events for ${pkgName}`);
+        } else {
+          pkg.terminal = ev.Action;
+        }
+        if (ev.Action === 'fail') {
+          result.packageFailed = true;
+        }
+      }
+      continue;
+    }
+
+    if (!testName) continue;
+
+    const id = `${pkgName}\x00${testName}`;
+    let rec = result.tests.get(id);
+    if (!rec) {
+      rec = {
+        id,
+        pkg: pkgName,
+        name: testName,
+        started: false,
+        terminal: '',
+        status: 'incomplete',
+        elapsed: null,
+        conflict: false,
+        singletonConflict: false,
+        singletons: new Map(),
+        sets: new Map()
+      };
+      result.tests.set(id, rec);
+    }
+
+    if (ev.Action === 'run' || ev.Action === 'pause' || ev.Action === 'cont') {
+      rec.started = true;
+    } else if (ev.Action === 'output') {
+      rec.started = true;
+    } else if (ev.Action === 'attr') {
+      rec.started = true;
+      const k = typeof ev.Key === 'string' ? ev.Key : '';
+      const v = typeof ev.Value === 'string' ? ev.Value : '';
+      if (!k || k.startsWith('ruraq.')) {
+        // Never translate legacy ruraq.* keys into current semantic evidence.
+        continue;
+      }
+      if (RURAQ_SINGLETON_ATTRS.has(k)) {
+        const prev = rec.singletons.get(k);
+        if (prev !== undefined && prev !== v) {
+          rec.singletonConflict = true;
+          result.incomplete = true;
+          result.integrityIssues.push(`conflicting singleton ${k} in ${testName}`);
+        } else {
+          rec.singletons.set(k, v);
+        }
+        if (
+          k === 'kernel.release' ||
+          k === 'kernel.arch' ||
+          k === 'go.version' ||
+          k === 'build.commit' ||
+          k === 'ci.run.id' ||
+          k === 'ci.run.attempt' ||
+          k === 'ci.run.url' ||
+          k === 'kernel.image.reference'
+        ) {
+          const tPrev = result.targetAttrs.get(k);
+          if (tPrev !== undefined && tPrev !== v) {
+            result.incomplete = true;
+            result.integrityIssues.push(`conflicting target ${k}: ${tPrev} vs ${v}`);
+          } else {
+            result.targetAttrs.set(k, v);
+          }
+        }
+      } else if (RURAQ_SET_ATTRS.has(k)) {
+        let s = rec.sets.get(k);
+        if (!s) {
+          s = new Set();
+          rec.sets.set(k, s);
+        }
+        s.add(v);
+      }
+    } else if (ev.Action === 'pass' || ev.Action === 'fail' || ev.Action === 'skip') {
+      rec.started = true;
+      if (rec.terminal && rec.terminal !== ev.Action) {
+        rec.conflict = true;
+        result.incomplete = true;
+        result.integrityIssues.push(`conflicting terminal events for ${testName}`);
+      } else {
+        rec.terminal = ev.Action;
+      }
+      if (typeof ev.Elapsed === 'number') {
+        rec.elapsed = ev.Elapsed;
+      }
+    }
+  }
+
+  if (!finalize) return result;
+
+  if (result._eventCount === 0) {
+    result.incomplete = true;
+    result.integrityIssues.push(result._emptyLog ? 'empty log' : 'no test events');
+  }
+
+  result.packages.forEach((pkg) => {
+    if (pkg.seen && !pkg.terminal) {
+      result.incomplete = true;
+      result.integrityIssues.push(`missing package terminal event for ${pkg.name}`);
+    }
+  });
+
+  result.tests.forEach((rec) => {
+    if (rec.conflict || rec.singletonConflict || !rec.terminal) {
+      rec.status = 'incomplete';
+      result.incomplete = true;
+    } else {
+      rec.status = rec.terminal;
+    }
+  });
+
+  const observedRelease = result.targetAttrs.get('kernel.release') || '';
+  if (expectedVersion && observedRelease && !kernelReleaseMatches(observedRelease, expectedVersion)) {
+    result.releaseMismatch = true;
+    result.incomplete = true;
+    result.integrityIssues.push(`kernel release mismatch: observed ${observedRelease}, expected ${expectedVersion}`);
+  }
+
+  delete result._lineNumber;
+  delete result._eventCount;
+  delete result._emptyLog;
+  return result;
+}
+
+async function parseGoTestJSONLResponse(response, expectedVersion) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    return parseGoTestJSONL(await response.text(), expectedVersion);
+  }
+
+  let result = parseGoTestJSONL([], expectedVersion, null, false);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = '';
+  let receivedBytes = false;
+  let chunksSinceYield = 0;
+
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.value && chunk.value.byteLength > 0) receivedBytes = true;
+      pending += decoder.decode(chunk.value, { stream: !chunk.done });
+
+      const lines = [];
+      let start = 0;
+      let newline;
+      while ((newline = pending.indexOf('\n', start)) !== -1) {
+        lines.push(pending.slice(start, newline));
+        start = newline + 1;
+      }
+      pending = pending.slice(start);
+      result = parseGoTestJSONL(lines, expectedVersion, result, false);
+
+      if (chunk.done) break;
+      chunksSinceYield++;
+      if (chunksSinceYield === 4) {
+        chunksSinceYield = 0;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    if (pending) result = parseGoTestJSONL([pending], expectedVersion, result, false);
+    if (!receivedBytes) result._emptyLog = true;
+    return parseGoTestJSONL([], expectedVersion, result);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function buildMatrixModel(targets) {
+  // Collect union of all (pkg, name) test identities across targets with evidence.
+  const allTestMeta = new Map();
+
+  // Compute parent-child maps and effective subjects per target.
+  const targetViews = targets.map((t) => {
+    if (!t.parsed || !t.parsed.hasEvidence) {
+      return {
+        version: t.version,
+        experimental: Boolean(t.experimental),
+        url: t.url || '',
+        loading: Boolean(t.loading),
+        hasEvidence: false,
+        parsed: null,
+        countedIds: new Set(),
+        effectiveSubjects: new Map()
+      };
+    }
+
+    const parsed = t.parsed;
+    const byPkg = new Map();
+    parsed.tests.forEach((rec) => {
+      let arr = byPkg.get(rec.pkg);
+      if (!arr) {
+        arr = [];
+        byPkg.set(rec.pkg, arr);
+      }
+      arr.push(rec);
+    });
+
+    const hasChildren = new Set();
+    const effectiveSubjects = new Map();
+
+    byPkg.forEach((recs, pkg) => {
+      const byName = new Map();
+      recs.forEach((r) => byName.set(r.name, r));
+
+      recs.forEach((r) => {
+        const slash = r.name.indexOf('/');
+        if (slash !== -1) {
+          // Mark all ancestors that exist in this run as having children.
+          let idx = r.name.lastIndexOf('/');
+          while (idx !== -1) {
+            const ancName = r.name.slice(0, idx);
+            if (byName.has(ancName)) {
+              hasChildren.add(`${pkg}\x00${ancName}`);
+            }
+            idx = ancName.lastIndexOf('/');
+          }
+        }
+      });
+
+      recs.forEach((r) => {
+        let subj = r.singletons.get('test.subject') || '';
+        if (!subj) {
+          let idx = r.name.lastIndexOf('/');
+          while (idx !== -1 && !subj) {
+            const ancName = r.name.slice(0, idx);
+            const anc = byName.get(ancName);
+            if (anc && anc.singletons.get('test.subject')) {
+              subj = anc.singletons.get('test.subject');
+            }
+            idx = ancName.lastIndexOf('/');
+          }
+        }
+        effectiveSubjects.set(r.id, subj || 'unclassified');
+      });
+    });
+
+    // Leaf vs parent counting:
+    // - Count every test without observed children (leaf or standalone/directly skipped parent).
+    // - Also count any parent with children if that parent FAILED or is INCOMPLETE.
+    const countedIds = new Set();
+    parsed.tests.forEach((rec) => {
+      const isParent = hasChildren.has(rec.id);
+      if (!isParent || rec.status === 'fail' || rec.status === 'incomplete') {
+        countedIds.add(rec.id);
+        if (!allTestMeta.has(rec.id)) {
+          allTestMeta.set(rec.id, {
+            id: rec.id,
+            pkg: rec.pkg,
+            name: rec.name,
+            subject: effectiveSubjects.get(rec.id) || 'unclassified'
+          });
+        } else if (allTestMeta.get(rec.id).subject === 'unclassified') {
+          const s = effectiveSubjects.get(rec.id);
+          if (s && s !== 'unclassified') {
+            allTestMeta.get(rec.id).subject = s;
+          }
+        }
+      }
+    });
+
+    return {
+      version: t.version,
+      experimental: Boolean(t.experimental),
+      url: t.url || '',
+    loading: false,
+      hasEvidence: true,
+      parsed,
+      countedIds,
+      effectiveSubjects
+    };
+  });
+
+  // Group union tests by subject.
+  const groupMap = new Map();
+  allTestMeta.forEach((meta) => {
+    let g = groupMap.get(meta.subject);
+    if (!g) {
+      g = { subject: meta.subject, tests: [] };
+      groupMap.set(meta.subject, g);
+    }
+    g.tests.push(meta);
+  });
+
+  const groups = Array.from(groupMap.values()).sort((a, b) => {
+    if (a.subject === 'unclassified') return 1;
+    if (b.subject === 'unclassified') return -1;
+    return a.subject.localeCompare(b.subject);
+  });
+
+  groups.forEach((g) => {
+    g.tests.sort((a, b) => a.name.localeCompare(b.name));
+    g.cells = targetViews.map((tv) => {
+      if (!tv.hasEvidence) {
+        return { kind: 'no-evidence', label: 'NO EVIDENCE', counts: { pass: 0, fail: 0, skip: 0, notRun: 0, incomplete: 0 } };
+      }
+      const counts = { pass: 0, fail: 0, skip: 0, notRun: 0, incomplete: 0 };
+      g.tests.forEach((tm) => {
+        const rec = tv.parsed.tests.get(tm.id);
+        if (!rec) {
+          counts.notRun++;
+        } else if (rec.status === 'pass') {
+          counts.pass++;
+        } else if (rec.status === 'fail') {
+          counts.fail++;
+        } else if (rec.status === 'skip') {
+          counts.skip++;
+        } else {
+          counts.incomplete++;
+        }
+      });
+
+      const parts = [];
+      if (counts.fail > 0) parts.push(`${counts.fail} fail`);
+      if (counts.incomplete > 0) parts.push(`${counts.incomplete} inc`);
+      if (counts.pass > 0) parts.push(`${counts.pass} pass`);
+      if (counts.skip > 0) parts.push(`${counts.skip} skip`);
+      if (counts.notRun > 0) parts.push(`${counts.notRun} not run`);
+
+      let kind = 'not-run';
+      if (tv.parsed.releaseMismatch) {
+        kind = 'incomplete';
+      } else if (counts.fail > 0) {
+        kind = 'fail';
+      } else if (counts.incomplete > 0) {
+        kind = 'incomplete';
+      } else if (counts.pass > 0 && counts.skip === 0 && counts.notRun === 0) {
+        kind = 'pass';
+      } else if (counts.pass > 0) {
+        kind = 'mixed';
+      } else if (counts.skip > 0) {
+        kind = 'skip';
+      }
+
+      return {
+        kind,
+        label: tv.parsed.releaseMismatch ? 'RELEASE MISMATCH' : (parts.join(', ') || 'NOT RUN'),
+        counts
+      };
+    });
+  });
+
+  return { targets: targetViews, groups };
+}
+
+function formatSubjectTitle(subject) {
+  if (subject === 'unclassified') return 'Unclassified';
+  const dot = subject.indexOf('.');
+  if (dot === -1) return subject;
+  const ns = subject.slice(0, dot);
+  const item = subject.slice(dot + 1).replace(/_/g, ' ');
+  const nsLabel = ns === 'go' ? 'Go' : ns === 'stdlib' ? 'Stdlib' : ns.charAt(0).toUpperCase() + ns.slice(1);
+  return `${nsLabel}: ${item}`;
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.__ruraqBuildDashboard = { parseGoTestJSONL, buildMatrixModel, kernelReleaseMatches, formatSubjectTitle };
+}
+
+function initBuildDashboard() {
+  const root = document.getElementById('buildDashboard');
+  if (!root) return;
+
+  const mandatory = (root.dataset.mandatoryKernels || '').trim().split(/\s+/).filter(Boolean);
+  const experimental = (root.dataset.experimentalKernels || '').trim().split(/\s+/).filter(Boolean);
+  let availableLogs = {};
+  try {
+    availableLogs = JSON.parse(root.dataset.availableLogs || '{}') || {};
+  } catch (_e) {
+    availableLogs = {};
+  }
+
+  const elTable = document.getElementById('buildMatrix');
+  const elHead = document.getElementById('buildMatrixHead');
+  const elBody = document.getElementById('buildMatrixBody');
+  const elSummary = document.getElementById('buildSummary');
+  const elFilter = document.getElementById('buildFilter');
+  const elStatusSelect = document.getElementById('buildStatusSelect');
+  const elShowShort = document.getElementById('showshort');
+
+  const targetDefs = [];
+  const seen = new Set();
+  mandatory.forEach((v) => {
+    seen.add(v);
+    targetDefs.push({ version: v, experimental: false, url: availableLogs[v] || '' });
+  });
+  experimental.forEach((v) => {
+    if (!seen.has(v)) {
+      seen.add(v);
+      targetDefs.push({ version: v, experimental: true, url: availableLogs[v] || '' });
+    }
+  });
+  if (targetDefs.length === 0) {
+    Object.keys(availableLogs)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .forEach((v) => {
+        targetDefs.push({
+          version: v,
+          experimental: /-rc\d+$/i.test(v),
+          url: availableLogs[v]
+        });
+      });
+  }
+
+  if (targetDefs.length === 0) {
+    elSummary.textContent = 'No kernel matrix selection or staged evidence is available in this build.';
+    elHead.textContent = '';
+    elBody.textContent = '';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.textContent = 'Run "make kernel" followed by "make site" to stage raw go test -json logs into this dashboard.';
+    tr.appendChild(td);
+    elBody.appendChild(tr);
+    return;
+  }
+  targetDefs.forEach((target) => {
+    target.loading = false;
+    target.loaded = false;
+    target.parsed = null;
+  });
+
+  const elSurfaceSelect = document.getElementById('buildSurfaceSelect');
+
+  const SURFACE_ROWS = [
+    { key: 'program.type', label: 'Programs', unit: 'programs' },
+    { key: 'map.type', label: 'Maps', unit: 'maps' },
+    { key: 'helper.name', label: 'Kernel Helpers', unit: 'helpers' },
+    { key: 'kfunc.name', label: 'Kfuncs', unit: 'kfuncs' },
+    { key: 'uapi.type', label: 'UAPI / BTF', unit: 'UAPI/BTF' }
+  ];
+
+  let model = null;
+  let query = '';
+  let statusFilter = 'all';
+  let hideExperimental = window.location.hash.slice(1) !== 'all';
+  let expandedSubject = '';
+  let activeFacet = null;
+  let lastSurfaceSignature = '';
+
+  if (elSurfaceSelect) {
+    elSurfaceSelect.addEventListener('change', () => {
+      const val = elSurfaceSelect.value;
+      if (!val) {
+        activeFacet = null;
+      } else {
+        const sep = val.indexOf('=');
+        activeFacet = sep > 0 ? { key: val.slice(0, sep), value: val.slice(sep + 1) } : null;
+      }
+      render();
+    });
+  }
+
+  if (elShowShort) {
+    elShowShort.checked = hideExperimental;
+    elShowShort.addEventListener('change', () => {
+      hideExperimental = elShowShort.checked;
+      window.location.hash = hideExperimental ? 'short' : 'all';
+      if (!hideExperimental) {
+        startTargets(targetDefs.filter((target) => target.experimental));
+      }
+      render();
+    });
+  }
+
+  function activeTargetIndices() {
+    if (!model) return [];
+    const indices = [];
+    model.targets.forEach((tv, idx) => {
+      if (hideExperimental && tv.experimental) return;
+      indices.push(idx);
+    });
+    return indices;
+  }
+
+  function testMatchesFacet(tm, indices, facet) {
+    if (!facet) return true;
+    return indices.some((idx) => {
+      const tv = model.targets[idx];
+      if (!tv.hasEvidence || !tv.parsed || tv.loading) return false;
+      const rec = tv.parsed.tests.get(tm.id);
+      if (!rec) return false;
+      const vals = rec.sets.get(facet.key);
+      return Boolean(vals && vals.has(facet.value));
+    });
+  }
+
+  function buildSurfaceStats(indices) {
+    const facets = new Map();
+    SURFACE_ROWS.forEach((row) => facets.set(row.key, new Map()));
+    const parityMatched = new Set();
+    const parityDiverged = new Set();
+
+    indices.forEach((idx) => {
+      const tv = model.targets[idx];
+      if (tv.loading || !tv.hasEvidence || !tv.parsed) return;
+      tv.parsed.tests.forEach((rec, testId) => {
+        const parity = rec.sets.get('go.parity');
+        if (parity) {
+          if (parity.has('matched')) parityMatched.add(testId);
+          if (parity.has('diverged')) parityDiverged.add(testId);
+        }
+        if (rec.status !== 'pass') return;
+        SURFACE_ROWS.forEach((row) => {
+          const vals = rec.sets.get(row.key);
+          if (!vals || vals.size === 0) return;
+          const bucket = facets.get(row.key);
+          vals.forEach((v) => {
+            let entry = bucket.get(v);
+            if (!entry) {
+              entry = { kernels: new Set(), cases: new Set() };
+              bucket.set(v, entry);
+            }
+            entry.kernels.add(tv.version);
+            entry.cases.add(testId);
+          });
+        });
+      });
+    });
+
+    return { facets, parityMatched: parityMatched.size, parityDiverged: parityDiverged.size };
+  }
+
+  function renderSurface(indices, stats) {
+    if (!elSurfaceSelect) return;
+    const nonEmptyRows = SURFACE_ROWS.filter((row) => stats.facets.get(row.key).size > 0);
+    const sig = nonEmptyRows
+      .map((row) => `${row.key}:${Array.from(stats.facets.get(row.key).keys()).sort().join(',')}`)
+      .join('|');
+    const selectedVal = activeFacet ? `${activeFacet.key}=${activeFacet.value}` : '';
+
+    if (sig !== lastSurfaceSignature) {
+      lastSurfaceSignature = sig;
+      elSurfaceSelect.textContent = '';
+
+      const totalCount = nonEmptyRows.reduce((sum, row) => sum + stats.facets.get(row.key).size, 0);
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = totalCount > 0 ? `all (${totalCount})` : 'all';
+      elSurfaceSelect.appendChild(allOpt);
+
+      nonEmptyRows.forEach((row) => {
+        const bucket = stats.facets.get(row.key);
+        const names = Array.from(bucket.keys()).sort();
+        const group = document.createElement('optgroup');
+        group.label = `${row.label} (${names.length})`;
+        names.forEach((name) => {
+          const entry = bucket.get(name);
+          const opt = document.createElement('option');
+          opt.value = `${row.key}=${name}`;
+          opt.textContent = `${name} (${entry.cases.size})`;
+          group.appendChild(opt);
+        });
+        elSurfaceSelect.appendChild(group);
+      });
+
+      const summaryParts = nonEmptyRows.map((row) => `${stats.facets.get(row.key).size} ${row.unit}`);
+      elSurfaceSelect.title = summaryParts.length > 0 ? `Observed passing surface: ${summaryParts.join(' \u00b7 ')}` : '';
+    }
+
+    elSurfaceSelect.value = selectedVal;
+    if (selectedVal && elSurfaceSelect.value !== selectedVal) {
+      activeFacet = null;
+      elSurfaceSelect.value = '';
+    }
+  }
+
+  function groupSurfaceText(group, indices) {
+    const tokens = [];
+    indices.forEach((idx) => {
+      const tv = model.targets[idx];
+      if (!tv.hasEvidence || !tv.parsed || tv.loading) return;
+      group.tests.forEach((tm) => {
+        const rec = tv.parsed.tests.get(tm.id);
+        if (!rec) return;
+        SURFACE_ROWS.forEach((row) => {
+          const vals = rec.sets.get(row.key);
+          if (!vals) return;
+          vals.forEach((v) => tokens.push(v));
+        });
+      });
+    });
+    return tokens.join(' ');
+  }
+
+  function matchesGroup(group, indices) {
+    const q = query.trim().toLowerCase();
+    if (q) {
+      const hay = `${group.subject} ${formatSubjectTitle(group.subject)} ${group.tests.map((t) => t.name).join(' ')} ${groupSurfaceText(group, indices)}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (activeFacet && !group.tests.some((tm) => testMatchesFacet(tm, indices, activeFacet))) {
+      return false;
+    }
+    if (statusFilter === 'all') return true;
+    return indices.some((idx) => {
+      const c = group.cells[idx];
+      if (statusFilter === 'pass') return c.counts.pass > 0;
+      if (statusFilter === 'fail') return c.counts.fail > 0;
+      if (statusFilter === 'skip') return c.counts.skip > 0;
+      if (statusFilter === 'incomplete') return c.kind === 'incomplete' || c.kind === 'no-evidence' || c.counts.incomplete > 0;
+      return true;
+    });
+  }
+
+  function renderColgroups(mandatoryCount, experimentalCount) {
+    if (!elTable) return;
+    Array.from(elTable.querySelectorAll('colgroup')).forEach((cg) => cg.remove());
+    const cgDesc = document.createElement('colgroup');
+    cgDesc.className = 'col-desc';
+    cgDesc.span = 3;
+    elTable.insertBefore(cgDesc, elHead);
+
+    if (mandatoryCount > 0) {
+      const cgLinux = document.createElement('colgroup');
+      cgLinux.className = 'col-result';
+      cgLinux.span = mandatoryCount;
+      elTable.insertBefore(cgLinux, elHead);
+    }
+    if (experimentalCount > 0) {
+      const cgExp = document.createElement('colgroup');
+      cgExp.className = 'col-result';
+      cgExp.span = experimentalCount;
+      elTable.insertBefore(cgExp, elHead);
+    }
+  }
+
+  function renderGroupCell(cell, tv) {
+    const td = document.createElement('td');
+    td.className = 'result';
+    const span = document.createElement('span');
+    const c = cell.counts;
+
+    if (tv.loading) {
+      span.className = 'noise';
+      span.textContent = '…';
+      span.title = 'Loading kernel evidence';
+    } else if (!tv.hasEvidence) {
+      span.className = 'noise';
+      span.textContent = 'n/a';
+      span.title = 'NO EVIDENCE: target log unavailable';
+    } else if (tv.parsed && tv.parsed.releaseMismatch) {
+      span.className = 'warn';
+      span.textContent = 'mismatch';
+      span.title = tv.parsed.integrityIssues.join('; ');
+    } else if (cell.kind === 'fail') {
+      span.className = 'bad';
+      span.textContent = `${c.fail} fail`;
+      span.title = cell.label;
+    } else if (cell.kind === 'incomplete') {
+      span.className = 'warn';
+      span.textContent = `${c.incomplete} inc`;
+      span.title = cell.label;
+    } else if (cell.kind === 'pass') {
+      span.className = 'ok';
+      span.textContent = 'ok';
+      span.title = `${c.pass} pass`;
+    } else if (cell.kind === 'mixed') {
+      const total = c.pass + c.skip + c.notRun + c.fail + c.incomplete;
+      span.className = 'mixed';
+      span.textContent = `${c.pass}/${total}`;
+      span.title = cell.label;
+    } else if (cell.kind === 'skip') {
+      span.className = 'noise';
+      span.textContent = `${c.skip} skip`;
+      span.title = cell.label;
+    } else {
+      span.className = 'noise';
+      span.textContent = '\u2014';
+      span.title = 'NOT RUN';
+    }
+
+    td.appendChild(span);
+    return td;
+  }
+
+  function render() {
+    if (!model) return;
+    const indices = activeTargetIndices();
+
+    const mandatoryIndices = indices.filter((i) => !model.targets[i].experimental);
+    const experimentalIndices = indices.filter((i) => model.targets[i].experimental);
+    renderColgroups(mandatoryIndices.length, experimentalIndices.length);
+
+    let totalPass = 0;
+    let totalFail = 0;
+    let totalSkip = 0;
+    let totalInc = 0;
+    let missingTargets = 0;
+    let pkgFailures = 0;
+    let loadingTargets = 0;
+
+    indices.forEach((idx) => {
+      const tv = model.targets[idx];
+      if (tv.loading) {
+        loadingTargets++;
+        return;
+      }
+      if (!tv.hasEvidence) {
+        missingTargets++;
+        return;
+      }
+      if (tv.parsed.packageFailed) pkgFailures++;
+      model.groups.forEach((g) => {
+        const c = g.cells[idx].counts;
+        totalPass += c.pass;
+        totalFail += c.fail;
+        totalSkip += c.skip;
+        totalInc += c.incomplete;
+      });
+    });
+
+    const surfaceStats = buildSurfaceStats(indices);
+    renderSurface(indices, surfaceStats);
+
+    const summaryParts = [`${totalPass} ok`, `${totalFail} fail`, `${totalSkip} skip`];
+    if (totalInc > 0) summaryParts.push(`${totalInc} inc`);
+    if (pkgFailures > 0) summaryParts.push(`${pkgFailures} pkg fail`);
+    if (missingTargets > 0) summaryParts.push(`${missingTargets} n/a`);
+    if (loadingTargets > 0) summaryParts.push(`${loadingTargets} loading`);
+    if (surfaceStats.parityMatched > 0) summaryParts.push(`${surfaceStats.parityMatched} go.parity matched`);
+    if (surfaceStats.parityDiverged > 0) summaryParts.push(`${surfaceStats.parityDiverged} go.parity diverged`);
+    let summaryText = `${summaryParts.join(', ')} (${indices.length} kernels)`;
+    if (activeFacet) {
+      summaryText += ` \u00b7 Filtered by ${activeFacet.key}=${activeFacet.value}`;
+    }
+    elSummary.textContent = summaryText;
+
+    // 2-tier build.golang.org header: group row + .arch version row.
+    elHead.textContent = '';
+
+    const groupRow = document.createElement('tr');
+    for (let i = 0; i < 3; i++) {
+      const blank = document.createElement('th');
+      blank.textContent = i === 0 ? '\u00a0' : '';
+      groupRow.appendChild(blank);
+    }
+    if (mandatoryIndices.length > 0) {
+      const thLinux = document.createElement('th');
+      thLinux.colSpan = mandatoryIndices.length;
+      thLinux.textContent = 'linux';
+      groupRow.appendChild(thLinux);
+    }
+    if (experimentalIndices.length > 0) {
+      const thExp = document.createElement('th');
+      thExp.colSpan = experimentalIndices.length;
+      thExp.textContent = 'experimental';
+      groupRow.appendChild(thExp);
+    }
+    elHead.appendChild(groupRow);
+
+    const verRow = document.createElement('tr');
+    const thNs = document.createElement('th');
+    thNs.className = 'col-head-left';
+    thNs.textContent = 'group';
+    verRow.appendChild(thNs);
+    const thSubj = document.createElement('th');
+    thSubj.className = 'col-head-left';
+    thSubj.textContent = 'subject';
+    verRow.appendChild(thSubj);
+    const thCnt = document.createElement('th');
+    thCnt.className = 'col-head-left';
+    thCnt.textContent = 'cases';
+    verRow.appendChild(thCnt);
+
+    indices.forEach((idx) => {
+      const tv = model.targets[idx];
+      const th = document.createElement('th');
+      th.className = 'result arch';
+      let tipText = '';
+      if (tv.loading) {
+        tipText = 'Loading kernel evidence';
+      } else if (tv.hasEvidence && tv.parsed) {
+        const rel = tv.parsed.targetAttrs.get('kernel.release');
+        const img = tv.parsed.targetAttrs.get('kernel.image.reference');
+        const issues = tv.parsed.integrityIssues;
+        if (issues.length > 0) {
+          tipText = issues.join('; ');
+        } else {
+          const tip = [];
+          if (rel) tip.push(`uname: ${rel}`);
+          if (img) tip.push(`image: ${img}`);
+          if (tv.experimental) tip.push('experimental (non-blocking)');
+          if (tv.url) tip.push(`click to open ${tv.version}.jsonl`);
+          tipText = tip.join(' | ');
+        }
+      } else {
+        tipText = 'No evidence log available';
+      }
+      if (tv.url) {
+        const a = document.createElement('a');
+        a.href = tv.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = tv.version;
+        a.title = tipText;
+        th.appendChild(a);
+      } else {
+        th.textContent = tv.version;
+        th.title = tipText;
+      }
+      verRow.appendChild(th);
+    });
+    elHead.appendChild(verRow);
+
+    elBody.textContent = '';
+
+    // Column integrity / package failure banner row only when any visible target has issues.
+    const hasColumnAlert = indices.some((idx) => {
+      const tv = model.targets[idx];
+      return !tv.loading && (!tv.hasEvidence || (tv.parsed && (tv.parsed.packageFailed || tv.parsed.incomplete)));
+    });
+    if (hasColumnAlert) {
+      const alertRow = document.createElement('tr');
+      alertRow.className = 'build-alert-row';
+      const labelTd = document.createElement('td');
+      labelTd.colSpan = 3;
+      labelTd.className = 'ns';
+      labelTd.textContent = 'target status';
+      alertRow.appendChild(labelTd);
+      indices.forEach((idx) => {
+        const tv = model.targets[idx];
+        const td = document.createElement('td');
+        td.className = 'result';
+        const span = document.createElement('span');
+        if (tv.loading) {
+          span.className = 'noise';
+          span.textContent = '…';
+          span.title = 'Loading kernel evidence';
+        } else if (!tv.hasEvidence) {
+          span.className = 'noise';
+          span.textContent = 'n/a';
+        } else if (tv.parsed.releaseMismatch) {
+          span.className = 'warn';
+          span.textContent = 'mismatch';
+          span.title = tv.parsed.integrityIssues.join('; ');
+        } else if (tv.parsed.packageFailed) {
+          span.className = 'bad';
+          span.textContent = 'pkg fail';
+          span.title = tv.parsed.integrityIssues.join('; ');
+        } else if (tv.parsed.incomplete) {
+          span.className = 'warn';
+          span.textContent = 'inc';
+          span.title = tv.parsed.integrityIssues.join('; ');
+        } else {
+          span.className = 'ok';
+          span.textContent = 'ok';
+        }
+        td.appendChild(span);
+        alertRow.appendChild(td);
+      });
+      elBody.appendChild(alertRow);
+    }
+
+    const visible = model.groups.filter((g) => matchesGroup(g, indices));
+    let prevNs = '';
+
+    visible.forEach((group) => {
+      const dot = group.subject.indexOf('.');
+      const ns = dot === -1 ? group.subject : group.subject.slice(0, dot);
+      const item = dot === -1 ? group.subject : group.subject.slice(dot + 1);
+
+      const tr = document.createElement('tr');
+      tr.className = prevNs && prevNs !== ns ? 'build-row row-ns' : 'build-row';
+      prevNs = ns;
+
+      const nsTd = document.createElement('td');
+      nsTd.className = 'ns';
+      nsTd.textContent = ns;
+      tr.appendChild(nsTd);
+
+      const nameTd = document.createElement('td');
+      nameTd.className = 'subject-name';
+      nameTd.textContent = `${expandedSubject === group.subject ? '\u25be ' : '\u25b8 '}${item}`;
+      nameTd.title = `${group.subject} — click to expand native Go tests`;
+      tr.appendChild(nameTd);
+
+      const cntTd = document.createElement('td');
+      cntTd.className = 'count';
+      cntTd.textContent = String(group.tests.length);
+      tr.appendChild(cntTd);
+
+      indices.forEach((idx) => {
+        tr.appendChild(renderGroupCell(group.cells[idx], model.targets[idx]));
+      });
+
+      tr.addEventListener('click', () => {
+        expandedSubject = expandedSubject === group.subject ? '' : group.subject;
+        render();
+      });
+      elBody.appendChild(tr);
+
+      if (expandedSubject === group.subject) {
+        const casesToShow = activeFacet
+          ? group.tests.filter((tm) => testMatchesFacet(tm, indices, activeFacet))
+          : group.tests;
+        casesToShow.forEach((tm) => {
+          const cRow = document.createElement('tr');
+          cRow.className = 'build-case-row';
+
+          const cNameTd = document.createElement('td');
+          cNameTd.colSpan = 3;
+          cNameTd.className = 'case-name';
+          cNameTd.textContent = tm.name;
+
+          const factSummary = [];
+          const progs = new Set();
+          const maps = new Set();
+          const helpers = new Set();
+          const kfuncs = new Set();
+          const uapis = new Set();
+          const parities = new Set();
+          indices.forEach((idx) => {
+            const tv = model.targets[idx];
+            if (!tv.hasEvidence || !tv.parsed) return;
+            const rec = tv.parsed.tests.get(tm.id);
+            if (!rec) return;
+            (rec.sets.get('program.type') || []).forEach((v) => progs.add(v));
+            (rec.sets.get('map.type') || []).forEach((v) => maps.add(v));
+            (rec.sets.get('helper.name') || []).forEach((v) => helpers.add(v));
+            (rec.sets.get('kfunc.name') || []).forEach((v) => kfuncs.add(v));
+            (rec.sets.get('uapi.type') || []).forEach((v) => uapis.add(v));
+            (rec.sets.get('go.parity') || []).forEach((v) => parities.add(v));
+          });
+          if (progs.size > 0) factSummary.push(`programs: ${Array.from(progs).sort().join(', ')}`);
+          if (maps.size > 0) factSummary.push(`maps: ${Array.from(maps).sort().join(', ')}`);
+          if (helpers.size > 0) factSummary.push(`helpers: ${Array.from(helpers).sort().join(', ')}`);
+          if (kfuncs.size > 0) factSummary.push(`kfuncs: ${Array.from(kfuncs).sort().join(', ')}`);
+          if (uapis.size > 0) factSummary.push(`uapi: ${Array.from(uapis).sort().join(', ')}`);
+          if (parities.size > 0) factSummary.push(`go.parity: ${Array.from(parities).sort().join(', ')}`);
+          if (factSummary.length > 0) {
+            cNameTd.title = factSummary.join(' | ');
+          }
+          cRow.appendChild(cNameTd);
+
+          indices.forEach((idx) => {
+            const tv = model.targets[idx];
+            const td = document.createElement('td');
+            td.className = 'result';
+            const span = document.createElement('span');
+            if (tv.loading || !tv.hasEvidence || !tv.parsed) {
+              span.className = 'noise';
+              span.textContent = tv.loading ? '…' : 'n/a';
+              span.title = tv.loading ? 'Loading kernel evidence' : 'NO EVIDENCE';
+            } else {
+              const rec = tv.parsed.tests.get(tm.id);
+              if (!rec) {
+                span.className = 'noise';
+                span.textContent = '\u2014';
+                span.title = 'NOT RUN';
+              } else if (rec.status === 'pass') {
+                span.className = 'ok';
+                span.textContent = 'ok';
+                const tip = [rec.elapsed !== null ? `PASS (${rec.elapsed}s)` : 'PASS'];
+                const progInsns = rec.sets.get('program.insns');
+                if (progInsns && progInsns.size > 0) {
+                  tip.push(`insns: ${Array.from(progInsns).join(',')}`);
+                }
+                const vInsns = rec.sets.get('verifier.insns');
+                const vStates = rec.sets.get('verifier.states');
+                if ((vInsns && vInsns.size > 0) || (vStates && vStates.size > 0)) {
+                  const vParts = [];
+                  if (vInsns && vInsns.size > 0) vParts.push(`${Array.from(vInsns).join(',')} insns`);
+                  if (vStates && vStates.size > 0) vParts.push(`${Array.from(vStates).join(',')} states`);
+                  tip.push(`verifier: ${vParts.join(', ')}`);
+                }
+                const parity = rec.sets.get('go.parity');
+                if (parity && parity.size > 0) {
+                  tip.push(`go.parity: ${Array.from(parity).sort().join(',')}`);
+                }
+                span.title = tip.join(' | ');
+              } else if (rec.status === 'fail') {
+                span.className = 'bad';
+                span.textContent = 'fail';
+                const verifiers = rec.sets.get('verifier.outcome');
+                const parity = rec.sets.get('go.parity');
+                const detail = [];
+                if (verifiers && verifiers.size > 0) detail.push(`verifier=${Array.from(verifiers).join(',')}`);
+                if (parity && parity.size > 0) detail.push(`go.parity=${Array.from(parity).sort().join(',')}`);
+                if (rec.elapsed !== null) detail.push(`${rec.elapsed}s`);
+                if (detail.length > 0) span.title = detail.join(' | ');
+              } else if (rec.status === 'skip') {
+                span.className = 'noise';
+                const sk = rec.singletons.get('skip.kind') || '';
+                const caps = rec.sets.get('skip.capability');
+                span.textContent = sk ? `skip(${sk.slice(0, 3)})` : 'skip';
+                const tip = [sk ? `skip.kind=${sk}` : 'SKIP'];
+                if (caps && caps.size > 0) tip.push(`capability=${Array.from(caps).sort().join(',')}`);
+                span.title = tip.join(' | ');
+              } else {
+                span.className = 'warn';
+                span.textContent = 'inc';
+                span.title = 'INCOMPLETE';
+              }
+            }
+            td.appendChild(span);
+            cRow.appendChild(td);
+          });
+
+          elBody.appendChild(cRow);
+        });
+      }
+    });
+
+    if (visible.length === 0) {
+      const empty = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = indices.length + 3;
+      td.className = 'noise';
+      td.textContent = model.groups.length === 0
+        ? (loadingTargets > 0 ? 'Loading kernel test evidence…' : 'No kernel test evidence staged yet. Run "make kernel" and "make site".')
+        : 'No matching subjects or tests.';
+      empty.appendChild(td);
+      elBody.appendChild(empty);
+    }
+  }
+
+  if (elFilter) {
+    elFilter.addEventListener('input', () => {
+      query = elFilter.value;
+      render();
+    });
+  }
+
+  if (elStatusSelect) {
+    elStatusSelect.addEventListener('change', () => {
+      statusFilter = elStatusSelect.value || 'all';
+      render();
+    });
+  }
+
+  function startTargets(targets) {
+    const pending = targets.filter((target) => !target.loaded && !target.loading);
+    if (pending.length === 0) return;
+
+    pending.forEach((target) => { target.loading = true; });
+    model = buildMatrixModel(targetDefs);
+    render();
+
+    let next = 0;
+    async function loadNext() {
+      while (next < pending.length) {
+        const target = pending[next++];
+        try {
+          if (target.url) {
+            const response = await fetch(target.url);
+            if (response.ok) {
+              target.parsed = await parseGoTestJSONLResponse(response, target.version);
+            }
+          }
+        } catch (_err) {
+          target.parsed = null;
+        }
+        target.loading = false;
+        target.loaded = true;
+        model = buildMatrixModel(targetDefs);
+        render();
+      }
+    }
+
+    Promise.all(Array.from({ length: Math.min(2, pending.length) }, () => loadNext()));
+  }
+
+  model = buildMatrixModel(targetDefs);
+  render();
+  startTargets(targetDefs.filter((target) => !hideExperimental || !target.experimental));
+}
+
+  initBuildDashboard();
+})();
+</script>

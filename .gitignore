@@ -1,0 +1,16 @@
+/ruraq
+/.build/
+/dist/
+/public/
+/.artifacts/
+/_artifacts/
+/www/static/data/kernels/
+/www/data/docs/
+/www/public/
+/www/resources/
+/www/.hugo_build.lock
+/.hugo_build.lock
+examples/*/zbpf.go
+examples/*/*.bpf.o
+examples/*/*/zbpf.go
+examples/*/*/*.bpf.o

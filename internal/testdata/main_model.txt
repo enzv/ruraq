@@ -1,0 +1,11 @@
+Go process entry is outside the BPF program model.
+
+-- app/go.mod --
+module example.com/bpfmain
+
+go 1.27.0
+
+-- app/main.go --
+package main
+
+func main() {}

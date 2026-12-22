@@ -1,0 +1,120 @@
+name: CI (Kernel)
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: GitHub-hosted runner label for kernel tests
+        required: false
+        type: string
+        default: ubuntu-24.04
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      kernel_versions: ${{ steps.matrix.outputs.kernel_versions }}
+      experimental_versions: ${{ steps.matrix.outputs.experimental_versions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - id: matrix
+        name: Read kernel versions from Makefile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t versions < <(make -s print-kernels)
+          mandatory="${versions[0]:-}"
+          experimental="${versions[1]:-}"
+          matrix="$(jq -cn --arg mandatory "$mandatory" --arg experimental "$experimental" '
+            def kernels($list; $is_experimental):
+              ($list | split(" ") | map(select(length > 0) | {kernel: ., experimental: $is_experimental}));
+            kernels($mandatory; false) + kernels($experimental; true)
+          ')"
+          {
+            printf 'matrix=%s\n' "$matrix"
+            printf 'kernel_versions=%s\n' "$mandatory"
+            printf 'experimental_versions=%s\n' "$experimental"
+          } >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: [plan]
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Enable KVM on the GitHub-hosted runner
+        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3
+        with:
+          kvm: true
+          summarize: false
+      - name: Install QEMU and kernel test utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 qemu-system-x86
+          test -c /dev/kvm
+          sudo chmod 0666 /dev/kvm
+          qemu-system-x86_64 --version
+      - name: Install pinned Vimto
+        run: |
+          mkdir -p "$HOME/go/bin"
+          CGO_ENABLED=0 GOBIN="$HOME/go/bin" go install lmb.io/vimto@v0.4.0
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          go version -m "$HOME/go/bin/vimto"
+      - name: Run Linux kernel tests
+        env:
+          RURAQ_BUILD_COMMIT: ${{ github.sha }}
+          RURAQ_CI_RUN_ID: ${{ github.run_id }}
+          RURAQ_CI_RUN_ATTEMPT: ${{ github.run_attempt }}
+          RURAQ_CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: make kernel KERNEL_ONLY='${{ matrix.kernel }}'
+      - name: Upload kernel evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-evidence-${{ matrix.kernel }}
+          path: |
+            .artifacts/${{ matrix.kernel }}.jsonl
+            .artifacts/core.o
+          if-no-files-found: warn
+          overwrite: true
+      - name: Stage per-kernel BPF objects
+        if: always()
+        env:
+          KERNEL_VERSION: ${{ matrix.kernel }}
+        run: |
+          set -euo pipefail
+          object_dir=".artifacts/objects/${KERNEL_VERSION}"
+          mkdir -p "$object_dir"
+          find .artifacts -maxdepth 1 -type f -name '*.o' ! -name core.o \
+            -exec cp {} "$object_dir/" \;
+      - name: Upload per-kernel BPF objects
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-objects-${{ matrix.kernel }}
+          path: .artifacts/objects/
+          if-no-files-found: warn
+          overwrite: true

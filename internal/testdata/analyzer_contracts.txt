@@ -1,0 +1,528 @@
+Analyzer fixture and expected non-blocking channel-send quick-fix.
+
+-- app/go.mod --
+module example.com/analyzercontracts
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/analyzer.go --
+package testpkg
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"net/netip"
+	"os"
+	"syscall"
+	"sync"
+	"time"
+
+	"ruraq.dev"
+)
+
+func Wrong(*ruraq.Tracepoint) int32 { return 0 } // want `no return value`
+func Invalid(*ruraq.Syscall) error { return errors.New("no") } // want `nil or syscall\.Errno`
+func Good(*ruraq.Syscall) error { return syscall.EPERM }
+
+func helper() {
+	_ = os.Getpid() // want `os\.Getpid requires userspace`
+	_, _ = os.Open("/etc/passwd") // want `os\.Open requires userspace`
+	fmt.Println("hello") // want `fmt\.Println requires userspace`
+	fmt.Print("plain") // want `fmt\.Print requires userspace`
+	fmt.Printf("count=%d", 7) // want `fmt\.Printf requires userspace`
+	log.Printf("count=%d", 7) // want `log\.Printf requires userspace`
+	_ = time.Now().Unix() // want `wall-clock calendar semantics`
+}
+
+func Reachable(*ruraq.Tracepoint) { helper() }
+func Host() { fmt.Println(os.Getpid()) }
+
+func DynamicSlogMessage(p *ruraq.Tracepoint) {
+	comm, _ := p.Comm()
+	message := comm.String()
+	slog.Info(message) // want `log/slog message must be a compile-time string constant`
+}
+
+func DynamicSlogKey(p *ruraq.Tracepoint) {
+	comm, _ := p.Comm()
+	key := comm.String()
+	slog.Info("packet", key, uint32(1)) // want `log/slog attribute keys must be compile-time string constants`
+}
+
+func UnsupportedSlogValue(*ruraq.Tracepoint) {
+	var payload []byte
+	slog.Info("packet", "bytes", payload) // want `has unsupported type`
+}
+
+func UnboundedSlogString(p *ruraq.XDP) ruraq.XDPAction {
+	payload := string(p.Bytes()) // want `packet view cannot escape or merge with another value`
+	slog.Info("packet", "payload", payload) // want `has no fixed bound of at most 2048 bytes`
+	return ruraq.XDPPass
+}
+
+func UnsupportedSlogNew(*ruraq.Tracepoint) {
+	slog.New(nil) // want `log/slog\.New requires Go runtime semantics`
+}
+
+func UnsupportedSlogSetDefault(*ruraq.Tracepoint) {
+	slog.SetDefault(nil) // want `log/slog\.SetDefault requires Go runtime semantics`
+}
+
+func UnbalancedSlog(*ruraq.Tracepoint) {
+	slog.Info("packet", "key") // want `key-value arguments must be balanced`
+}
+
+const analyzerSlogPayload16 = "0123456789abcdef"
+const analyzerSlogPayload256 = analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16
+const analyzerSlogPayload1024 = analyzerSlogPayload256 + analyzerSlogPayload256 + analyzerSlogPayload256 + analyzerSlogPayload256
+const analyzerSlogPayload2048 = analyzerSlogPayload1024 + analyzerSlogPayload1024
+
+func SlogRecordTooLarge(*ruraq.XDP) ruraq.XDPAction {
+	slog.Info("oversized", "first", analyzerSlogPayload2048, "second", analyzerSlogPayload2048) // want `maximum is 4096 bytes`
+	return ruraq.XDPPass
+}
+
+func DynamicSlogLevel(p *ruraq.Tracepoint) {
+	slog.LogAttrs(nil, slog.Level(p.PID()), "packet") // want `level must be a compile-time int32 constant`
+}
+
+func Mutate(p *ruraq.SocketFilter) int {
+	pkt := p.Bytes()
+	if len(pkt) > 0 {
+		pkt[0] = 1 // want `SocketFilter supports packet length checks but not packet byte access`
+	}
+	return 0
+}
+
+func Stale(p *ruraq.XDP) ruraq.XDPAction {
+	pkt := p.Bytes()
+	p.AdjustTail(1)
+	_ = len(pkt) // want `stale packet`
+	return ruraq.XDPDrop
+}
+
+func Leaked(ctx *ruraq.Syscall) error {
+	task := ctx.Task().Acquire()
+	if task == nil {
+		return nil
+	}
+	return nil // want `owned object is not released`
+}
+
+func Double(ctx *ruraq.Syscall) error {
+	task := ctx.Task().Acquire()
+	if task == nil {
+		return nil
+	}
+	task.Close()
+	task.Close() // want `more than once`
+	return nil
+}
+
+var broken = make(ruraq.HashMap[uint32, uint64], 0) // want `positive constant`
+
+func BadResource(*ruraq.Tracepoint) { broken[1]++ }
+func Local(*ruraq.Tracepoint) {
+	m := make(ruraq.Array[uint32], 8) // want `package-level`
+	m[0] = 1
+}
+func BadPrint(*ruraq.Tracepoint) { println(1, 2, 3, 4) } // want `three`
+func BadPrefix(*ruraq.Tracepoint) { _ = netip.MustParsePrefix("invalid") } // want `ParsePrefix`
+
+var ch = make(ruraq.Queue[uint64], 2)
+
+func Block(*ruraq.Tracepoint) {
+	ch <- 1 // want `blocking channel send`
+}
+
+func BlockReceive(*ruraq.Tracepoint) {
+	<-ch // want `blocking channel receive`
+}
+
+var sharedArena = ruraq.Arena{MaxPages: 1}
+
+type ArenaRecord struct{ Value uint32 }
+
+func LeakArena(*ruraq.Syscall) error {
+	record := sharedArena.Alloc[ArenaRecord]()
+	if record == nil {
+		return nil
+	}
+	record.Value = 1
+	return nil // want `arena allocation is not freed`
+}
+
+type AnalyzerSpinStats struct {
+	mu      sync.Mutex
+	Packets uint64
+}
+
+var analyzerSpinMap = make(ruraq.HashMap[uint32, *AnalyzerSpinStats], 8)
+
+func SpinBalanced(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	stats.Packets++
+	return ruraq.XDPPass
+}
+
+func SpinHelper(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	_ = ruraq.CurrentCPU() // want `calls are not allowed while a BPF spin lock is held`
+	stats.mu.Unlock()
+	return ruraq.XDPPass
+}
+
+func SpinSlog(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	slog.Info("locked") // want `calls are not allowed while a BPF spin lock is held`
+	stats.mu.Unlock()
+	return ruraq.XDPPass
+}
+
+func SpinNested(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	stats.mu.Lock() // want `nested sync\.Mutex\.Lock`
+	stats.mu.Unlock()
+	stats.mu.Unlock()
+	return ruraq.XDPPass
+}
+
+func SpinMissingUnlock(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	stats.Packets++
+	return ruraq.XDPPass // want `held on a function exit path`
+}
+
+var spinByValue = make(ruraq.HashMap[uint32, AnalyzerSpinStats], 8) // want `require pointer values`
+
+func SpinBadByValue(*ruraq.XDP) ruraq.XDPAction {
+	_ = spinByValue[1]
+	return ruraq.XDPPass
+}
+
+var analyzerTaskSpinByValue = make(ruraq.TaskStorage[AnalyzerSpinStats]) // want `not supported by TaskStorage map values`
+
+func SpinBadTaskByValue(p *ruraq.Tracepoint) {
+	task := p.Task()
+	if task == nil {
+		return
+	}
+	_ = analyzerTaskSpinByValue[task]
+}
+
+var analyzerSpinPerCPU = make(ruraq.PerCPUHashMap[uint32, AnalyzerSpinStats], 8) // want `not supported by PerCPUHashMap`
+
+func SpinBadPerCPU(*ruraq.XDP) ruraq.XDPAction {
+	_ = analyzerSpinPerCPU[1]
+	return ruraq.XDPPass
+}
+
+//ruraq:section cgroup/getpeername4
+func BadAddressWrite(ctx *ruraq.SockAddr) bool {
+	_ = ctx.SetAddrPort(netip.AddrPort{}) // want `SetAddrPort is not writable in //ruraq:section cgroup/getpeername4`
+	return true
+}
+
+//ruraq:section cgroup/setsockopt
+func BadSockOptReturn(ctx *ruraq.SockOpt) bool {
+	_ = ctx.SetRetVal(0) // want `SetRetVal is only valid in //ruraq:section cgroup/getsockopt`
+	return true
+}
+
+
+-- app/analyzer.go.golden --
+package testpkg
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"sync"
+	"syscall"
+	"time"
+
+	"ruraq.dev"
+)
+
+func Wrong(*ruraq.Tracepoint) int32 { return 0 }                // want `no return value`
+func Invalid(*ruraq.Syscall) error  { return errors.New("no") } // want `nil or syscall\.Errno`
+func Good(*ruraq.Syscall) error     { return syscall.EPERM }
+
+func helper() {
+	_ = os.Getpid()               // want `os\.Getpid requires userspace`
+	_, _ = os.Open("/etc/passwd") // want `os\.Open requires userspace`
+	println("hello")              // want `fmt\.Println requires userspace`
+	print("plain")                // want `fmt\.Print requires userspace`
+	print("count=", 7)            // want `fmt\.Printf requires userspace`
+	print("count=", 7)            // want `log\.Printf requires userspace`
+	_ = time.Now().Unix()         // want `wall-clock calendar semantics`
+}
+
+func Reachable(*ruraq.Tracepoint) { helper() }
+func Host()                       { fmt.Println(os.Getpid()) }
+
+func DynamicSlogMessage(p *ruraq.Tracepoint) {
+	comm, _ := p.Comm()
+	message := comm.String()
+	slog.Info(message) // want `log/slog message must be a compile-time string constant`
+}
+
+func DynamicSlogKey(p *ruraq.Tracepoint) {
+	comm, _ := p.Comm()
+	key := comm.String()
+	slog.Info("packet", key, uint32(1)) // want `log/slog attribute keys must be compile-time string constants`
+}
+
+func UnsupportedSlogValue(*ruraq.Tracepoint) {
+	var payload []byte
+	slog.Info("packet", "bytes", payload) // want `has unsupported type`
+}
+
+func UnboundedSlogString(p *ruraq.XDP) ruraq.XDPAction {
+	payload := string(p.Bytes())            // want `packet view cannot escape or merge with another value`
+	slog.Info("packet", "payload", payload) // want `has no fixed bound of at most 2048 bytes`
+	return ruraq.XDPPass
+}
+
+func UnsupportedSlogNew(*ruraq.Tracepoint) {
+	slog.New(nil) // want `log/slog\.New requires Go runtime semantics`
+}
+
+func UnsupportedSlogSetDefault(*ruraq.Tracepoint) {
+	slog.SetDefault(nil) // want `log/slog\.SetDefault requires Go runtime semantics`
+}
+
+func UnbalancedSlog(*ruraq.Tracepoint) {
+	slog.Info("packet", "key") // want `key-value arguments must be balanced`
+}
+
+const analyzerSlogPayload16 = "0123456789abcdef"
+const analyzerSlogPayload256 = analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16 + analyzerSlogPayload16
+const analyzerSlogPayload1024 = analyzerSlogPayload256 + analyzerSlogPayload256 + analyzerSlogPayload256 + analyzerSlogPayload256
+const analyzerSlogPayload2048 = analyzerSlogPayload1024 + analyzerSlogPayload1024
+
+func SlogRecordTooLarge(*ruraq.XDP) ruraq.XDPAction {
+	slog.Info("oversized", "first", analyzerSlogPayload2048, "second", analyzerSlogPayload2048) // want `maximum is 4096 bytes`
+	return ruraq.XDPPass
+}
+
+func DynamicSlogLevel(p *ruraq.Tracepoint) {
+	slog.LogAttrs(nil, slog.Level(p.PID()), "packet") // want `level must be a compile-time int32 constant`
+}
+
+func Mutate(p *ruraq.SocketFilter) int {
+	pkt := p.Bytes()
+	if len(pkt) > 0 {
+		pkt[0] = 1 // want `SocketFilter supports packet length checks but not packet byte access`
+	}
+	return 0
+}
+
+func Stale(p *ruraq.XDP) ruraq.XDPAction {
+	pkt := p.Bytes()
+	p.AdjustTail(1)
+	pkt = p.Bytes()
+	_ = len(pkt) // want `stale packet`
+	return ruraq.XDPDrop
+}
+
+func Leaked(ctx *ruraq.Syscall) error {
+	task := ctx.Task().Acquire()
+	if task == nil {
+		return nil
+	}
+	return nil // want `owned object is not released`
+}
+
+func Double(ctx *ruraq.Syscall) error {
+	task := ctx.Task().Acquire()
+	if task == nil {
+		return nil
+	}
+	task.Close()
+	task.Close() // want `more than once`
+	return nil
+}
+
+var broken = make(ruraq.HashMap[uint32, uint64], 0) // want `positive constant`
+
+func BadResource(*ruraq.Tracepoint) { broken[1]++ }
+func Local(*ruraq.Tracepoint) {
+	m := make(ruraq.Array[uint32], 8) // want `package-level`
+	m[0] = 1
+}
+func BadPrint(*ruraq.Tracepoint)  { println(1, 2, 3, 4) }                  // want `three`
+func BadPrefix(*ruraq.Tracepoint) { _ = netip.MustParsePrefix("invalid") } // want `ParsePrefix`
+
+var ch = make(ruraq.Queue[uint64], 2)
+
+func Block(*ruraq.Tracepoint) {
+	select {
+	case ch <- 1:
+	default:
+	} // want `blocking channel send`
+}
+
+func BlockReceive(*ruraq.Tracepoint) {
+	select {
+	case <-ch:
+	default:
+	} // want `blocking channel receive`
+}
+
+var sharedArena = ruraq.Arena{MaxPages: 1}
+
+type ArenaRecord struct{ Value uint32 }
+
+func LeakArena(*ruraq.Syscall) error {
+	record := sharedArena.Alloc[ArenaRecord]()
+	if record == nil {
+		return nil
+	}
+	defer sharedArena.Free(record)
+	record.Value = 1
+	return nil // want `arena allocation is not freed`
+}
+
+type AnalyzerSpinStats struct {
+	mu      sync.Mutex
+	Packets uint64
+}
+
+var analyzerSpinMap = make(ruraq.HashMap[uint32, *AnalyzerSpinStats], 8)
+
+func SpinBalanced(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	stats.Packets++
+	return ruraq.XDPPass
+}
+
+func SpinHelper(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	_ = ruraq.CurrentCPU() // want `calls are not allowed while a BPF spin lock is held`
+	stats.mu.Unlock()
+	return ruraq.XDPPass
+}
+
+func SpinSlog(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	slog.Info("locked") // want `calls are not allowed while a BPF spin lock is held`
+	stats.mu.Unlock()
+	return ruraq.XDPPass
+}
+
+func SpinNested(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	stats.mu.Lock() // want `nested sync\.Mutex\.Lock`
+	stats.mu.Unlock()
+	stats.mu.Unlock()
+	return ruraq.XDPPass
+}
+
+func SpinMissingUnlock(*ruraq.XDP) ruraq.XDPAction {
+	stats, ok := analyzerSpinMap[1]
+	if !ok {
+		return ruraq.XDPDrop
+	}
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	stats.Packets++
+	return ruraq.XDPPass // want `held on a function exit path`
+}
+
+var spinByValue = make(ruraq.HashMap[uint32, *AnalyzerSpinStats], 8) // want `require pointer values`
+
+func SpinBadByValue(*ruraq.XDP) ruraq.XDPAction {
+	_ = spinByValue[1]
+	return ruraq.XDPPass
+}
+
+var analyzerTaskSpinByValue = make(ruraq.TaskStorage[AnalyzerSpinStats]) // want `not supported by TaskStorage map values`
+
+func SpinBadTaskByValue(p *ruraq.Tracepoint) {
+	task := p.Task()
+	if task == nil {
+		return
+	}
+	_ = analyzerTaskSpinByValue[task]
+}
+
+var analyzerSpinPerCPU = make(ruraq.PerCPUHashMap[uint32, AnalyzerSpinStats], 8) // want `not supported by PerCPUHashMap`
+
+func SpinBadPerCPU(*ruraq.XDP) ruraq.XDPAction {
+	_ = analyzerSpinPerCPU[1]
+	return ruraq.XDPPass
+}
+
+//ruraq:section cgroup/getpeername4
+func BadAddressWrite(ctx *ruraq.SockAddr) bool {
+	_ = ctx.SetAddrPort(netip.AddrPort{}) // want `SetAddrPort is not writable in //ruraq:section cgroup/getpeername4`
+	return true
+}
+
+//ruraq:section cgroup/setsockopt
+func BadSockOptReturn(ctx *ruraq.SockOpt) bool {
+	_ = ctx.SetRetVal(0) // want `SetRetVal is only valid in //ruraq:section cgroup/getsockopt`
+	return true
+}
+
+
+-- app/missing_section/missing.go --
+package missingsection
+
+import "ruraq.dev"
+
+func MissingSockAddrSection(*ruraq.SockAddr) bool { return true } // want `SockAddr requires //ruraq:section cgroup/`

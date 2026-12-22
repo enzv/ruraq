@@ -1,0 +1,208 @@
+name: GitHub Pages
+
+on:
+  workflow_call:
+    inputs:
+      download_evidence:
+        description: Download kernel evidence produced by this workflow run
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag whose kernel evidence should be downloaded
+        required: false
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      download_evidence:
+        description: Download kernel evidence produced by this workflow run
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag whose kernel evidence should be downloaded
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-pages:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      GOTOOLCHAIN: local
+      HUGO_VERSION: 0.163.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install pinned Hugo
+        run: |
+          curl -fsSL "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/hugo_extended_${HUGO_VERSION}_linux-amd64.tar.gz" -o /tmp/hugo.tar.gz
+          tar -xzf /tmp/hugo.tar.gz -C /usr/local/bin hugo
+          rm -f /tmp/hugo.tar.gz
+          hugo version
+
+      - name: Checkout immutable gh-pages snapshot store
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p deploy_root
+          repo_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$repo_url" gh-pages >/dev/null 2>&1; then
+            git clone --branch gh-pages --depth 1 "$repo_url" deploy_root
+          else
+            git -C deploy_root init -b gh-pages
+            git -C deploy_root remote add origin "$repo_url"
+          fi
+
+      - name: Download kernel evidence from this workflow run
+        if: inputs.download_evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: kernel-evidence-*
+          merge-multiple: true
+          path: .artifacts
+
+      - name: Download kernel evidence from a GitHub Release
+        if: ${{ !inputs.download_evidence && inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts /tmp/ruraq-release
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.jsonl' \
+            --dir .artifacts
+
+      - name: Stage current kernel evidence
+        if: ${{ inputs.download_evidence || inputs.release_tag != '' }}
+        run: make stage-evidence
+
+      - name: Preserve deployed evidence for a manual rebuild
+        if: ${{ !inputs.download_evidence && inputs.release_tag == '' }}
+        run: |
+          rm -rf www/static/data/kernels
+          mkdir -p www/static/data/kernels
+          if [ -d deploy_root/data/kernels ]; then
+            find deploy_root/data/kernels -maxdepth 1 -type f -name '*.jsonl' -exec cp {} www/static/data/kernels/ \;
+          fi
+
+      - name: Resolve version and build site
+        shell: bash
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_TAG_INPUT" ]]; then
+            TAG="$RELEASE_TAG_INPUT"
+            IS_TAG=1
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            IS_TAG=1
+          else
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo v0)"
+            IS_TAG=0
+          fi
+          MAJOR="$(printf '%s' "$TAG" | sed -E 's/^(v[0-9]+).*$/\1/')"
+          mapfile -t kernel_lists < <(make -s print-kernels)
+          KERNEL_VERSIONS="${kernel_lists[0]:-}"
+          KERNEL_EXPERIMENTAL_VERSIONS="${kernel_lists[1]:-}"
+          echo "Resolved TAG=${TAG} MAJOR=${MAJOR} IS_TAG=${IS_TAG}"
+
+          go generate ./cmd/ruraq
+
+          # Keep the root release current and retain existing major-version snapshots.
+          find deploy_root -mindepth 1 -maxdepth 1 \
+            ! -name '.git' \
+            ! -name 'CNAME' \
+            ! -regex '^deploy_root/v[0-9]+$' \
+            -exec rm -rf {} +
+
+          HUGO_PARAMS_VERSION="${MAJOR}" \
+          HUGO_PARAMS_KERNELVERSIONS="${KERNEL_VERSIONS}" \
+          HUGO_PARAMS_KERNELEXPERIMENTALVERSIONS="${KERNEL_EXPERIMENTAL_VERSIONS}" \
+          hugo --source www --gc --minify --enableGitInfo \
+            --baseURL "https://ruraq.dev/" \
+            -d "${PWD}/deploy_root"
+
+          if [ "${IS_TAG}" = 1 ]; then
+            rm -rf "deploy_root/${MAJOR}"
+            HUGO_PARAMS_VERSION="${MAJOR}" \
+            HUGO_PARAMS_ARCHIVED=true \
+            HUGO_PARAMS_KERNELVERSIONS="${KERNEL_VERSIONS}" \
+            HUGO_PARAMS_KERNELEXPERIMENTALVERSIONS="${KERNEL_EXPERIMENTAL_VERSIONS}" \
+            hugo --source www --gc --minify --enableGitInfo \
+              --baseURL "https://ruraq.dev/${MAJOR}/" \
+              -d "${PWD}/deploy_root/${MAJOR}"
+          fi
+
+          versions="$(
+            {
+              printf '%s\n' "$MAJOR"
+              find deploy_root -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex 'deploy_root/v[0-9]+' -printf '%f\n'
+            } | sort -Vu -r
+          )"
+          LATEST="${versions%%$'\n'*}"
+          version_list="$(printf '%s\n' "$versions" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+          jq -n --arg latest "$LATEST" --argjson versions "$version_list" '
+            {
+              latest: $latest,
+              versions: [
+                $versions[] | . as $version | {
+                  version: $version,
+                  label: (if $version == $latest then "\($version) (latest)" else $version end),
+                  url: (if $version == $latest then "/" else "/\($version)/" end)
+                }
+              ]
+            }
+          ' > deploy_root/versions.json
+          cat deploy_root/versions.json
+
+      - name: Commit and push site snapshots
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd deploy_root
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Deploy docs (${GITHUB_REF_NAME}@${GITHUB_SHA::7})"
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+          fi
+
+      - name: Stage Pages artifact without Git metadata
+        run: |
+          mkdir -p pages_artifact
+          tar -C deploy_root --exclude='.git' -cf - . | tar -C pages_artifact -xf -
+
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: pages_artifact
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

@@ -1,0 +1,89 @@
+{{ define "main" }}
+{{- $mandatory := slice -}}
+{{- with site.Params.kernelversions -}}
+  {{- range (split (strings.TrimSpace .) " ") -}}
+    {{- if ne . "" -}}{{- $mandatory = $mandatory | append . -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $experimental := slice -}}
+{{- with site.Params.kernelexperimentalversions -}}
+  {{- range (split (strings.TrimSpace .) " ") -}}
+    {{- if ne . "" -}}{{- $experimental = $experimental | append . -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $available := dict -}}
+{{- if fileExists "static/data/kernels" -}}
+  {{- range (readDir "static/data/kernels") -}}
+    {{- if and (not .IsDir) (strings.HasSuffix .Name ".jsonl") (not (strings.HasSuffix .Name ".profile.jsonl")) -}}
+      {{- $ver := strings.TrimSuffix ".jsonl" .Name -}}
+      {{- $url := printf "data/kernels/%s" .Name | relURL -}}
+      {{- $available = merge $available (dict $ver $url) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
+<div class="page-banner page-banner-wide">
+  <div class="wrap">
+    <p class="page-crumb">/build/{{ partial "version.html" . }}</p>
+    <h1>{{ .Title }}</h1>
+    <p>{{ .Description }}</p>
+  </div>
+</div>
+
+<div class="gobuild-page" id="buildDashboard"
+  data-mandatory-kernels="{{ delimit $mandatory " " }}"
+  data-experimental-kernels="{{ delimit $experimental " " }}"
+  data-available-logs='{{ $available | jsonify }}'>
+
+  <div class="gobuild-controls">
+    <div class="wrap gobuild-controls-inner">
+      <label class="gobuild-control-label">
+        Filter:
+        <input type="search" id="buildFilter" class="gobuild-search" placeholder="subject, test, helper, kfunc..." />
+      </label>
+      <label class="gobuild-control-label">
+        API:
+        <select id="buildSurfaceSelect" class="gobuild-select gobuild-surface-select">
+          <option value="" selected>all</option>
+        </select>
+      </label>
+      <label class="gobuild-control-label">
+        Status:
+        <select id="buildStatusSelect" class="gobuild-select">
+          <option value="all" selected>all</option>
+          <option value="pass">ok</option>
+          <option value="fail">fail</option>
+          <option value="skip">skip</option>
+          <option value="incomplete">incomplete / missing</option>
+        </select>
+      </label>
+      <label class="gobuild-control-label gobuild-check">
+        <input type="checkbox" id="showshort" />
+        Hide experimental
+      </label>
+      <span class="gobuild-summary" id="buildSummary">Loading kernel test evidence...</span>
+    </div>
+  </div>
+
+  <div class="wrap gobuild-table-wrap">
+    <table class="build" id="buildMatrix">
+      <colgroup id="buildMatrixCols"></colgroup>
+      <thead id="buildMatrixHead"></thead>
+      <tbody id="buildMatrixBody"></tbody>
+    </table>
+  </div>
+
+  <div class="wrap">
+    <div class="gobuild-legend">
+      <span><span class="ok">ok</span> all cases in subject passed (native Go test pass)</span>
+      <span><span class="bad">fail</span> native Go test fail event observed</span>
+      <span><span class="noise">skip</span> native Go test skip event observed</span>
+      <span><span class="mixed">n/m</span> mixed pass and skip/not-run</span>
+      <span><span class="noise">&mdash;</span> not run in target log</span>
+      <span><span class="warn">inc</span> incomplete or integrity issue</span>
+      <span><span class="noise">n/a</span> no evidence log for target</span>
+    </div>
+  </div>
+</div>
+{{ partial "build-script.html" . }}
+{{ end }}

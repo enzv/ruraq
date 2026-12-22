@@ -1,0 +1,22 @@
+{{ define "main" }}
+<div class="page-banner">
+  <div class="wrap">
+    <p class="page-crumb">{{ strings.TrimSuffix "/" .RelPermalink }}/{{ partial "version.html" . }}</p>
+    <h1>{{ .Title }}</h1>
+    {{ with .Description }}<p>{{ . }}</p>{{ end }}
+  </div>
+</div>
+
+<div class="wrap doc-page-body">
+  <section class="doc-group">
+    <ul class="doc-list">
+      {{ range .Pages.ByWeight }}
+      <li>
+        <a href="{{ .RelPermalink }}">{{ .Title }}</a>
+        {{ with .Description }}<p>{{ . }}</p>{{ end }}
+      </li>
+      {{ end }}
+    </ul>
+  </section>
+</div>
+{{ end }}

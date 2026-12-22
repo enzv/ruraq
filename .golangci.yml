@@ -1,0 +1,65 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - depguard
+    - errcheck
+    - errorlint
+    - gocritic
+    - gosec
+    - govet
+    - ineffassign
+    - misspell
+    - staticcheck
+    - unconvert
+    - unused
+
+  settings:
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: io/ioutil
+              desc: "use os or io instead"
+            - pkg: github.com/pkg/errors
+              desc: "use standard library errors and fmt.Errorf instead"
+    errcheck:
+      check-type-assertions: true
+    gocritic:
+      disabled-checks:
+        - ifElseChain
+    gosec:
+      excludes:
+        - G115
+        - G301
+        - G304
+        - G706
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    staticcheck:
+      checks:
+        - all
+        - -QF*
+        - -ST1000
+        - -ST1016
+
+  exclusions:
+    generated: lax
+    paths:
+      - ^internal/testdata/
+      - ^www/
+    rules:
+      - path: _test\.go$
+        linters:
+          - errcheck
+          - gosec
+      - path: ^(prog|types)\.go$
+        linters:
+          - unused

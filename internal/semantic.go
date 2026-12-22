@@ -1,0 +1,3731 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Ruraq
+
+// # Booleans and integers
+//
+// Booleans, fixed-width signed integers (int8 through int64), fixed-width unsigned
+// integers (uint8 through uint64), and native int, uint, and uintptr are
+// supported on a 64-bit source ABI. Operations on sub-64-bit integers normalize results
+// to preserve exact Go truncation and sign-extension semantics.
+//
+// # Floating-point values
+//
+// float32 and float64 support relational comparisons, min and max, and IEEE 754
+// raw bit conversions via math.Float32bits, math.Float32frombits,
+// math.Float64bits, and math.Float64frombits.
+//
+// Comparisons lower in software by mapping non-NaN IEEE 754 bit patterns to signed
+// integer order keys, classifying NaN as unordered, and equating negative zero with
+// positive zero. Complex arithmetic and the real, imag, and complex built-ins
+// use fixed-layout software lowering.
+//
+// # Arrays and structs
+//
+// Fixed arrays and structs composed of supported types live on the local BPF stack using
+// Go ABI sizes, alignments, and field offsets. Assignments, copies, and direct
+// subprogram arguments preserve Go value semantics. Dynamic array indexing requires
+// range analysis to prove 0 <= i < len(a).
+//
+// Promoted field keys in struct literals and promoted field selectors through nested
+// value embeddings follow Go selection and shadowing rules whenever every path has a
+// fixed supported layout.
+//
+// # Closed Go error and address subsets
+//
+// The built-in error interface is supported over a closed dynamic-type domain: nil,
+// [syscall.Errno] (preserving error(syscall.Errno(0)) != nil), [ruraq.ErrEmpty],
+// [ruraq.ErrUnavailable], [io.ErrShortWrite], and [io.EOF], together with ==/!=
+// and [errors.Is]. Unsupported dynamic error types are rejected.
+//
+// The bounded net/netip subset supports address and prefix inspection, constant
+// MustParseAddr, MustParseAddrPort, and MustParsePrefix, and zero values using a
+// private invocation-local representation that is rejected in public map ABI and
+// unsafe operations. Socket hooks expose host-order Port() and typed
+// [ruraq.SockAddr.Addr] and [ruraq.SockAddr.AddrPort] values. The supported time subset
+// represents [time.Now] as monotonic uptime and supports Since, Add, Sub, comparisons,
+// and integer duration accessors; wall-clock formatting and sleeping require Go runtime
+// semantics.
+//
+// # Operators and shifts
+//
+// Arithmetic (+, -, *, /, %), bitwise (&, &^, |, ^), unary (+, -, ^), logical,
+// comparison, and integer conversion operators preserve Go semantics on supported
+// integer widths.
+//
+// Division and remainder require a provably nonzero divisor along every reaching path.
+// The right operand of a shift must have unsigned integer type; shift counts greater
+// than or equal to the operand width preserve Go zero-fill for unsigned operands and
+// sign-fill for signed operands.
+//
+// Implementation restriction: signed shift counts are rejected at compile time even
+// when provably non-negative.
+//
+//	func shiftLeft(x uint32, n uint32) uint32 {
+//		return x << n // valid: unsigned shift count
+//	}
+//
+//	func shiftSigned(x uint32, n int) uint32 {
+//		return x << n // invalid: signed shift count
+//	}
+package internal
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"math"
+	"math/big"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/cilium/ebpf"
+)
+
+type rejectionReason uint8
+
+const (
+	rejectRuntime rejectionReason = iota + 1
+	rejectImplementation
+	rejectTarget
+	rejectProof
+)
+
+func (reason rejectionReason) String() string {
+	index := int(reason) - 1
+	if index >= 0 && index < len(diagnosticSpecs) {
+		return diagnosticSpecs[index].Category
+	}
+	return "is unsupported"
+}
+
+func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
+	return wrapSemanticError(fset, pos, reason, FormatError("%s", message))
+}
+
+func wrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, err error) error {
+	diagnostic := sourceError(fset, pos, FormatError("%v (%s)", err, reason).Error())
+	diagnostic.phase = PhaseAnalyze
+	if index := int(reason) - 1; index >= 0 && index < len(diagnosticSpecs) {
+		diagnostic.code = diagnosticSpecs[index].Code
+	}
+	diagnostic.cause = err
+	return diagnostic
+}
+
+func validateKernelProjectionDeclarations(pkg *types.Package, fset *token.FileSet, packagePath string) error {
+	if pkg == nil || fset == nil {
+		return nil
+	}
+	for _, name := range pkg.Scope().Names() {
+		object, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+		if !ok {
+			continue
+		}
+		named, ok := types.Unalias(object.Type()).(*types.Named)
+		if !ok {
+			continue
+		}
+		structure, ok := named.Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		markerIndices := make([]int, 0, 1)
+		for index := 0; index < structure.NumFields(); index++ {
+			if isKernelTypeMarker(structure.Field(index).Type(), packagePath) {
+				markerIndices = append(markerIndices, index)
+			}
+		}
+		if len(markerIndices) == 0 {
+			continue
+		}
+		position := object.Pos()
+		if len(markerIndices) != 1 {
+			return sourceError(fset, position, FormatError("KernelType projection %s must contain exactly one _ ruraq.KernelType marker", name).Error())
+		}
+		markerIndex := markerIndices[0]
+		marker := structure.Field(markerIndex)
+		markerType, ok := types.Unalias(marker.Type()).(*types.Named)
+		if marker.Name() != "_" || !ok || markerType.Obj().Pkg() == nil || markerType.Obj().Pkg().Path() != packagePath {
+			return sourceError(fset, marker.Pos(), FormatError("KernelType marker in %s must be a blank field", name).Error())
+		}
+		root, ok := reflect.StructTag(structure.Tag(markerIndex)).Lookup("btf")
+		if !ok || !validKernelBTFPath(root, true) {
+			return sourceError(fset, marker.Pos(), FormatError("KernelType marker in %s requires a btf tag with one kernel struct name", name).Error())
+		}
+		for index := 0; index < structure.NumFields(); index++ {
+			if index == markerIndex {
+				continue
+			}
+			field := structure.Field(index)
+			fieldPath, exists := reflect.StructTag(structure.Tag(index)).Lookup("btf")
+			if !exists {
+				return sourceError(fset, field.Pos(), FormatError("KernelType projection field %s.%s is missing its btf tag", name, field.Name()).Error())
+			}
+			if !validKernelBTFPath(fieldPath, false) {
+				return sourceError(fset, field.Pos(), FormatError("KernelType projection field %s.%s has invalid btf path %q", name, field.Name(), fieldPath).Error())
+			}
+			if !supportedKernelProjectionFieldType(field.Type(), packagePath) {
+				return sourceError(fset, field.Pos(), FormatError("KernelType projection field %s.%s has unsupported Go type %s", name, field.Name(), field.Type()).Error())
+			}
+		}
+	}
+	return nil
+}
+
+func validKernelBTFPath(value string, root bool) bool {
+	if value == "" || strings.TrimSpace(value) != value {
+		return false
+	}
+	parts := strings.Split(value, ".")
+	if root && len(parts) != 1 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || !token.IsIdentifier(part) || part == "_" {
+			return false
+		}
+	}
+	return true
+}
+
+func supportedKernelProjectionFieldType(typ types.Type, packagePath string) bool {
+	typ = types.Unalias(typ)
+	switch typ := typ.(type) {
+	case *types.Basic:
+		switch typ.Kind() {
+		case types.Bool, types.Int8, types.Int16, types.Int32, types.Int64,
+			types.Uint8, types.Uint16, types.Uint32, types.Uint64:
+			return true
+		default:
+			return false
+		}
+	case *types.Array:
+		if typ.Len() < 0 || typ.Len() > math.MaxUint32 {
+			return false
+		}
+		element, ok := types.Unalias(typ.Elem()).Underlying().(*types.Basic)
+		return ok && (element.Kind() == types.Uint8 || element.Kind() == types.Uint32)
+	case *types.Pointer:
+		return isKernelTypeProjectionType(typ.Elem(), packagePath)
+	case *types.Named:
+		return isKernelTypeProjectionType(typ, packagePath)
+	default:
+		return false
+	}
+}
+
+func isKernelTypeProjectionType(typ types.Type, packagePath string) bool {
+	if pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
+		typ = pointer.Elem()
+	}
+	_, ok := kernelTypeRootName(typ, packagePath)
+	return ok
+}
+
+type spinLockFlowIR struct {
+	locked   bool
+	deferred bool
+	receiver ValueID
+}
+
+func syncMutexOperationIR(call *CallCommonIR) (string, bool) {
+	if call == nil {
+		return "", false
+	}
+	external := call.ExternalFunction()
+	if external == nil || external.Signature == nil || external.Signature.Recv() == nil ||
+		external.PkgPath != "sync" || external.Name != "Lock" && external.Name != "Unlock" {
+		return "", false
+	}
+	receiver := types.Unalias(external.Signature.Recv().Type())
+	if pointer, ok := receiver.(*types.Pointer); ok {
+		receiver = types.Unalias(pointer.Elem())
+	}
+	if !isSyncMutexType(receiver) {
+		return "", false
+	}
+	return external.Name, true
+}
+
+func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources map[string]mapResource, packagePath string, fset *token.FileSet, contract programContract, analysis *functionAnalysis) error {
+	if function == nil || len(blocks) == 0 {
+		return nil
+	}
+	if !supportsMapSpinLock(contract.kind) {
+		for _, block := range blocks {
+			for _, instruction := range block.Instructions {
+				if (instruction.Operation == IROpCall || instruction.Operation == IROpDefer) && instruction.Call != nil {
+					if _, isMutex := syncMutexOperationIR(instruction.Call); isMutex {
+						return wrapSemanticError(fset, instruction.Position, rejectTarget, FormatError("sync.Mutex requires a target that supports BPF spin locks"))
+					}
+				}
+			}
+		}
+	}
+
+	entry := function.Blocks[0]
+	known := map[*BlockIR]spinLockFlowIR{entry: {}}
+	reachable := make(map[*BlockIR]bool, len(blocks))
+	for _, block := range blocks {
+		reachable[block] = true
+	}
+	work := []*BlockIR{entry}
+	queued := map[*BlockIR]bool{entry: true}
+	for len(work) != 0 {
+		block := work[0]
+		work = work[1:]
+		queued[block] = false
+		state := known[block]
+		for _, instruction := range block.Instructions {
+			switch instruction.Operation {
+			case IROpCall:
+				operation, isMutex := syncMutexOperationIR(instruction.Call)
+				if isMutex {
+					if instruction.Call == nil || len(instruction.Call.Args) != 1 {
+						return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("sync.Mutex.%s has no statically known receiver", operation))
+					}
+					receiver := instruction.Call.Args[0]
+					resource := spinLockReceiverResourceIR(function, receiver, instruction, resources, packagePath, analysis)
+					if resource == nil || resource.kind != ebpf.Hash && resource.kind != ebpf.Array ||
+						syncMutexFieldCount(resource.valueType, make(map[types.Type]bool)) != 1 {
+						return wrapSemanticError(fset, instruction.Position, rejectTarget, FormatError("sync.Mutex requires a pointer to a supported map value containing exactly one lock"))
+					}
+					switch operation {
+					case "Lock":
+						if state.locked {
+							return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("nested sync.Mutex.Lock is not supported"))
+						}
+						state.locked, state.receiver = true, receiver
+					case "Unlock":
+						if !state.locked || state.deferred || !sameSpinLockReceiverIR(function, state.receiver, receiver) {
+							return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("sync.Mutex.Unlock does not match the active lock"))
+						}
+						state = spinLockFlowIR{}
+					}
+					continue
+				}
+				if state.locked {
+					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("calls are not allowed while a BPF spin lock is held"))
+				}
+			case IROpDefer:
+				operation, isMutex := syncMutexOperationIR(instruction.Call)
+				if state.locked && isMutex && operation == "Unlock" && instruction.Call != nil &&
+					len(instruction.Call.Args) == 1 && sameSpinLockReceiverIR(function, state.receiver, instruction.Call.Args[0]) && !state.deferred {
+					state.deferred = true
+					continue
+				}
+				if state.locked {
+					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("only defer of the active sync.Mutex.Unlock is allowed while a BPF spin lock is held"))
+				}
+			case IROpRunDefers:
+				if state.deferred {
+					state = spinLockFlowIR{}
+				}
+			case IROpLookup, IROpMapUpdate, IROpSelect, IROpSend:
+				if state.locked {
+					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("map and channel operations are not allowed while a BPF spin lock is held"))
+				}
+			case IROpStore:
+				if analysis == nil || len(instruction.Args) < 1 {
+					continue
+				}
+				address := function.Value(instruction.Args[0])
+				pointer, proven := analysis.pointerAtIR(address, instruction)
+				if !proven || pointer.kind != pointerMapValue || pointer.mapGlobal == nil {
+					continue
+				}
+				resource, supported := resources[pointer.mapGlobal.Name]
+				if !supported || syncMutexFieldCount(resource.valueType, make(map[types.Type]bool)) == 0 {
+					continue
+				}
+				if pointer.offset.min != nil && pointer.offset.max != nil && pointer.offset.min.Cmp(pointer.offset.max) == 0 {
+					for _, lockOffset := range syncMutexFieldOffsets(resource.valueType, analysis.sizes) {
+						if pointer.offset.min.Int64() == lockOffset {
+							return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("BPF spin-lock state cannot be written by Go code"))
+						}
+					}
+				}
+				lockPointer, lockKnown := analysis.pointerAtIR(function.Value(state.receiver), instruction)
+				if !state.locked || !lockKnown || pointer.origin != lockPointer.origin {
+					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("map value fields with sync.Mutex must be updated while holding that value's lock"))
+				}
+			case IROpUnOp:
+				if state.locked && instruction.Token == token.ARROW {
+					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("channel operations are not allowed while a BPF spin lock is held"))
+				}
+			case IROpReturn, IROpPanic:
+				if state.locked {
+					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("BPF spin lock is held on a function exit path"))
+				}
+			}
+		}
+		if len(block.Successors) == 0 && state.locked {
+			return wrapSemanticError(fset, spinLockBlockPositionIR(block, function), rejectProof, FormatError("BPF spin lock is held on a function exit path"))
+		}
+		for _, successor := range block.Successors {
+			if !reachable[successor] {
+				continue
+			}
+			previous, exists := known[successor]
+			if exists {
+				if previous != state && (previous.receiver != state.receiver || previous.locked != state.locked || previous.deferred != state.deferred) {
+					return wrapSemanticError(fset, spinLockBlockPositionIR(successor, function), rejectProof, FormatError("spin lock state differs across control-flow paths"))
+				}
+				continue
+			}
+			known[successor] = state
+			if !queued[successor] {
+				work = append(work, successor)
+				queued[successor] = true
+			}
+		}
+	}
+	return nil
+}
+
+func spinLockBlockPositionIR(block *BlockIR, function *FunctionIR) token.Pos {
+	if block != nil && len(block.Instructions) != 0 {
+		return block.Instructions[0].Position
+	}
+	if function != nil {
+		return function.Pos
+	}
+	return token.NoPos
+}
+
+func sameSpinLockReceiverIR(function *FunctionIR, left, right ValueID) bool {
+	if left == right {
+		return true
+	}
+	leftValue, rightValue := function.Value(left), function.Value(right)
+	if leftValue == nil || rightValue == nil || leftValue.Def == nil || rightValue.Def == nil {
+		return false
+	}
+	leftDef, rightDef := leftValue.Def, rightValue.Def
+	switch leftDef.Operation {
+	case IROpFieldAddr:
+		return rightDef.Operation == IROpFieldAddr && leftDef.FieldIdx == rightDef.FieldIdx && len(leftDef.Args) == 1 && len(rightDef.Args) == 1 &&
+			sameSpinLockReceiverIR(function, leftDef.Args[0], rightDef.Args[0])
+	case IROpIndexAddr:
+		if rightDef.Operation != IROpIndexAddr || len(leftDef.Args) != 2 || len(rightDef.Args) != 2 ||
+			!sameSpinLockReceiverIR(function, leftDef.Args[0], rightDef.Args[0]) {
+			return false
+		}
+		if leftDef.Args[1] == rightDef.Args[1] {
+			return true
+		}
+		leftIndex, leftConstant := constantInt64ValueIR(function.Value(leftDef.Args[1]))
+		rightIndex, rightConstant := constantInt64ValueIR(function.Value(rightDef.Args[1]))
+		return leftConstant && rightConstant && leftIndex == rightIndex
+	case IROpChangeType, IROpConvert:
+		return len(leftDef.Args) == 1 && sameSpinLockReceiverIR(function, leftDef.Args[0], right)
+	}
+	return false
+}
+
+func spinLockReceiverResourceIR(function *FunctionIR, receiver ValueID, instruction *InstructionIR, resources map[string]mapResource, packagePath string, analysis *functionAnalysis) *mapResource {
+	if analysis != nil {
+		if pointer, proven := analysis.pointerAtIR(function.Value(receiver), instruction); proven && pointer.kind == pointerMapValue && pointer.mapGlobal != nil {
+			if resource, ok := resources[pointer.mapGlobal.Name]; ok {
+				return &resource
+			}
+		}
+	}
+	global, _, ok := globalOrParameterRootIR(function, receiver, make(map[ValueID]bool))
+	if !ok || global == nil {
+		return nil
+	}
+	resource, ok := resources[global.Name]
+	if !ok {
+		return nil
+	}
+	return &resource
+}
+
+func reachableBlocksIR(function *FunctionIR) []*BlockIR {
+	if function == nil || len(function.Blocks) == 0 {
+		return nil
+	}
+	reachable := map[*BlockIR]bool{function.Blocks[0]: true}
+	worklist := []*BlockIR{function.Blocks[0]}
+	for len(worklist) != 0 {
+		block := worklist[0]
+		worklist = worklist[1:]
+		for _, successor := range feasibleSuccessorsIR(function, block) {
+			if reachable[successor] {
+				continue
+			}
+			reachable[successor] = true
+			worklist = append(worklist, successor)
+		}
+	}
+	blocks := make([]*BlockIR, 0, len(reachable))
+	for _, block := range function.Blocks {
+		if reachable[block] {
+			blocks = append(blocks, block)
+		}
+	}
+	return blocks
+}
+
+func semanticDeferredCallsForAnalysisIR(function *FunctionIR, analysis *functionAnalysis) ([]*InstructionIR, bool) {
+	if function == nil || analysis == nil {
+		return nil, false
+	}
+	blocks := reachableBlocksIR(function)
+	if unwind, ok := planExplicitPanicRecoveryIR(function, blocks); ok {
+		return unwind.defers, true
+	}
+	if deferred, ok := deferredCallsForBlocksIR(function, blocks); ok {
+		return deferred, true
+	}
+	return deferredCallsForAnalysisIR(function, analysis)
+}
+
+func feasibleSuccessorsIR(function *FunctionIR, block *BlockIR) []*BlockIR {
+	if function == nil || block == nil || len(block.Instructions) == 0 {
+		if block == nil {
+			return nil
+		}
+		return block.Successors
+	}
+	branch := block.Instructions[len(block.Instructions)-1]
+	if branch == nil || branch.Operation != IROpIf || len(branch.Targets) != 2 || len(branch.Args) != 1 {
+		return block.Successors
+	}
+	if condition, known := constantBoolIR(function, branch.Args[0]); known {
+		if condition {
+			return branch.Targets[:1]
+		}
+		return branch.Targets[1:]
+	}
+	if isEmptyRangeLoopIR(function, block) {
+		return branch.Targets[1:]
+	}
+	return block.Successors
+}
+
+func isEmptyRangeLoopIR(function *FunctionIR, block *BlockIR) bool {
+	if function == nil || block == nil || len(block.Instructions) == 0 || len(block.Successors) != 2 {
+		return false
+	}
+	branch := block.Instructions[len(block.Instructions)-1]
+	if branch == nil || branch.Operation != IROpIf || len(branch.Args) != 1 {
+		return false
+	}
+	condition := function.Value(branch.Args[0])
+	if condition == nil || condition.Def == nil || condition.Def.Operation != IROpBinOp || condition.Def.Token != token.LSS || len(condition.Def.Args) != 2 {
+		return false
+	}
+	bound, constant := constantInt64ValueIR(function.Value(condition.Def.Args[1]))
+	if !constant || bound != 0 {
+		return false
+	}
+	next := function.Value(condition.Def.Args[0])
+	if next == nil || next.Def == nil || next.Def.Operation != IROpBinOp || next.Def.Token != token.ADD || len(next.Def.Args) != 2 {
+		return false
+	}
+	increment, constant := constantInt64ValueIR(function.Value(next.Def.Args[1]))
+	if !constant || increment != 1 {
+		return false
+	}
+	initialFound, backedgeFound := false, false
+	phi := function.Value(next.Def.Args[0])
+	if phi == nil || phi.Def == nil || phi.Def.Operation != IROpPhi || phi.Def.Block != block {
+		return false
+	}
+	for _, edge := range phi.Def.PhiEdges {
+		if edge.Value == next.ID {
+			if edge.Pred == block {
+				return false
+			}
+			backedgeFound = true
+			continue
+		}
+		initial, isConstant := constantInt64ValueIR(function.Value(edge.Value))
+		if !isConstant || initial != -1 {
+			return false
+		}
+		initialFound = true
+	}
+	return initialFound && backedgeFound
+}
+
+func feasibleEdgeIR(function *FunctionIR, from, to *BlockIR) bool {
+	for _, successor := range feasibleSuccessorsIR(function, from) {
+		if successor == to {
+			return true
+		}
+	}
+	return false
+}
+
+func constantBoolIR(function *FunctionIR, id ValueID) (bool, bool) {
+	return constantFlowBoolIR(function, id)
+}
+
+func hasSemanticReferrersIR(value *ValueIR) bool {
+	return value != nil && len(value.Users) != 0
+}
+
+func isContextAllocationIR(instruction *InstructionIR, packagePath string) bool {
+	if instruction == nil || instruction.Operation != IROpAlloc || instruction.Type == nil {
+		return false
+	}
+	if _, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); !ok {
+		return false
+	}
+	return isContextPointerType(instruction.Type, packagePath)
+}
+
+func functionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, channelPlans ...*channelCompilation) []ProofWitness {
+	if function == nil || analysis == nil {
+		return nil
+	}
+	proofs := make([]ProofWitness, 0)
+	add := func(rule ProofRule, position token.Pos, subject, reason, target string) {
+		if position == token.NoPos {
+			position = function.Pos
+		}
+		proofs = append(proofs, ProofWitness{
+			Rule: rule, Function: qualifiedFunctionIR(function), Position: position,
+			Subject: subject, Reason: reason, Target: target,
+		})
+	}
+	var channels *channelCompilation
+	if len(channelPlans) != 0 {
+		channels = channelPlans[0]
+	}
+	if channels != nil {
+		for send, resolution := range channels.panicSendsIR {
+			if !resolution.ok || send == nil || send.Block == nil || send.Block.Function != function {
+				continue
+			}
+			unwind, ok := planClosedChannelSendRecoveryIR(function, function.Blocks, send)
+			if ok {
+				add(ProofPanicRecovery, send.Position, "recovered send to closed local channel",
+					fmt.Sprintf("the linear channel proof establishes a closed-channel panic, then %d LIFO defers update one named scalar result and the last direct defer discards recover's payload", len(unwind.defers)),
+					"Go channel panic/recovery lowering")
+			}
+		}
+	}
+	if unwind, ok := planExplicitPanicRecoveryIR(function, function.Blocks); ok {
+		add(ProofPanicRecovery, unwind.panic.Position, "recovered explicit panic",
+			fmt.Sprintf("one constant panic is recovered by a direct deferred closure after %d LIFO defers update one named scalar result; the payload is discarded", len(unwind.defers)),
+			"Go panic/recovery lowering")
+	}
+	if parent := function.Parent; parent != nil {
+		if unwind, ok := planExplicitPanicRecoveryIR(parent, parent.Blocks); ok && unwind.recover != nil && unwind.recover.Block != nil && unwind.recover.Block.Function == function {
+			add(ProofPanicRecovery, unwind.recover.Position, "direct deferred recover",
+				"recover is called directly by the last registered closure in the proven explicit-panic defer stack, and its payload is discarded",
+				"Go panic/recovery lowering")
+		}
+		if channels != nil {
+			for send, resolution := range channels.panicSendsIR {
+				if !resolution.ok || send == nil || send.Block == nil || send.Block.Function != parent {
+					continue
+				}
+				unwind, ok := planClosedChannelSendRecoveryIR(parent, parent.Blocks, send)
+				if ok && unwind.recover != nil && unwind.recover.Block != nil && unwind.recover.Block.Function == function {
+					add(ProofPanicRecovery, unwind.recover.Position, "direct deferred recover",
+						"recover is called directly by the last registered closure in the proven closed-channel send defer stack, and its payload is discarded",
+						"Go channel panic/recovery lowering")
+				}
+			}
+		}
+	}
+	for deferred, plan := range analysis.deferLoopPlansIR {
+		if deferred != nil && deferred.Block != nil && deferred.Block.Function == function {
+			add(ProofRepeatedDeferBound, deferred.Position, "repeated defer stack",
+				fmt.Sprintf("one scalar packet-store defer executes at most %d times and has independent saved arguments per invocation", plan.maxCalls),
+				"BPF verifier memory model")
+		}
+	}
+	for _, id := range function.Params {
+		parameter := function.Value(id)
+		if parameter == nil {
+			continue
+		}
+		if proof, ok := analysis.parameterSliceProofsIR[parameter]; ok {
+			add(ProofMemoryRange, parameter.Pos, "slice parameter backing", fmt.Sprintf("all reachable call sites provide a fixed backing with capacity at most %d elements", proof.capacityUpper), "BPF verifier memory model")
+		}
+		if bound, ok := analysis.parameterStringBoundsIR[id]; ok {
+			add(ProofMemoryRange, parameter.Pos, "string parameter byte length", fmt.Sprintf("all reachable call sites provide a string of at most %d bytes", bound), "BPF verifier memory model")
+		}
+	}
+	for _, block := range function.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+				continue
+			}
+			switch instruction.Operation {
+			case IROpMakeSlice:
+				if capacity, ok := analysis.makeSliceBoundsIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "slice allocation bounds", fmt.Sprintf("local slice backing is bounded to %d elements", capacity), "BPF verifier memory model")
+				}
+			case IROpSlice:
+				if proof, ok := analysis.dynamicSliceBoundsIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "dynamic slice bounds", fmt.Sprintf("fixed backing is preserved and capacity is at most %d elements", proof.capacityUpper), "BPF verifier memory model")
+				}
+			case IROpPhi:
+				if proof, ok := analysis.dynamicPhiSlicesIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "slice phi backing", fmt.Sprintf("all incoming values share a fixed backing with capacity at most %d elements", proof.capacityUpper), "BPF verifier memory model")
+				}
+			case IROpCall:
+				if proof, ok := analysis.dynamicAppendBoundsIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "append result bounds", fmt.Sprintf("append result remains within a fixed backing; appended element count is at most %d", proof.appendSize), "BPF verifier memory model")
+				}
+			case IROpIndexAddr:
+				if analysis.indexProofsIR[instruction] {
+					var indexType types.Type
+					if len(instruction.Args) > 1 {
+						if index := function.Value(instruction.Args[1]); index != nil {
+							indexType = index.Type
+						}
+					}
+					add(ProofMemoryRange, instruction.Position, "indexed memory access", fmt.Sprintf("index range %s is within the backing length", indexRangeDescription(analysis.indexRangesIR[instruction], indexType)), "BPF verifier memory model")
+				}
+			case IROpIndex:
+				if analysis.indexValueProofsIR[instruction] {
+					subject, reason := "indexed value access", "index is proven within the backing length"
+					if len(instruction.Args) != 0 {
+						if base := function.Value(instruction.Args[0]); base != nil && isStringType(base.Type) {
+							subject, reason = "string byte index", "byte index is within the runtime string byte length"
+						}
+					}
+					add(ProofMemoryRange, instruction.Position, subject, reason, "BPF verifier memory model")
+				}
+			case IROpUnOp:
+				if instruction.Token == token.MUL && analysis.safeDereferencesIR[instruction] {
+					add(ProofPointerClass, instruction.Position, "dereference pointer validity", "pointer is non-nil on every reachable path", "BPF verifier memory model")
+				}
+			}
+		}
+	}
+	return proofs
+}
+
+func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps *goMapCompilation, functionPlan *FunctionPlan, globalLayouts ...*globalLayout) error {
+	if module == nil || function == nil || functionPlan == nil || functionPlan.Function != function {
+		return semanticError(fset, token.NoPos, rejectProof, "function has no matching pre-codegen FunctionPlan")
+	}
+	if err := validateKernelProjectionSignature(function.Signature, packagePath); err != nil {
+		return semanticError(fset, function.Pos, rejectProof, err.Error())
+	}
+	if functionPlan.Entry == functionPlan.HasABI {
+		return semanticError(fset, function.Pos, rejectProof, "FunctionPlan entry classification and ABI do not match the Go call role")
+	}
+	if !equalEffectSummary(functionPlan.Effects, function.Effects) {
+		return semanticError(fset, function.Pos, rejectProof, "FunctionPlan effect summary differs from the verified IR")
+	}
+	for _, proof := range functionAnalysisProofsIR(function, analysis, channels) {
+		if !containsProof(functionPlan.Proofs, proof) {
+			return semanticError(fset, proof.Position, rejectProof, fmt.Sprintf("FunctionPlan is missing analysis proof %q: %s", proof.Subject, proof.Reason))
+		}
+	}
+	if analysis == nil {
+		return semanticError(fset, function.Pos, rejectProof, "function has no IR analysis state")
+	}
+	if !functionPlan.Entry && function.PkgPath == packagePath {
+		if err := validateLocalFunctionIR(module, function, fset); err != nil {
+			return err
+		}
+	}
+	analysis.irFunction = function
+	if err := analysis.planPacketsIR(function, contract, functionPlan.Entry, fset); err != nil {
+		return err
+	}
+	blocks := function.Blocks
+	if err := validateSyncMutexFlowIR(function, blocks, resources, packagePath, fset, contract, analysis); err != nil {
+		return err
+	}
+	// Report unsupported standard-library operations and inadmissible kernel
+	// calls before less specific allocation or entry-return diagnostics.
+	for _, block := range blocks {
+		for _, instruction := range block.Instructions {
+			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+				continue
+			}
+			if instruction.Operation == IROpCall || instruction.Operation == IROpDefer {
+				if handled, reason, err := validateSemanticStdlibCallIR(instruction, analysis); handled && err != nil && reason == rejectImplementation {
+					return wrapSemanticError(fset, instruction.Position, reason, err)
+				}
+				if err := validatePlannedKernelCallContextIR(module, function, instruction, contract, fset); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, block := range blocks {
+		for _, instruction := range block.Instructions {
+			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+				continue
+			}
+			if instruction.Operation == IROpCall && instruction.Call != nil {
+				if _, supported := resolveStringSequenceOperationIR(instruction.Call.ExternalFunction()); supported {
+					if err := validateStringSequenceCallIR(instruction, analysis); err != nil {
+						return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+					}
+				}
+			}
+			switch instruction.Operation {
+			case IROpSelect:
+				if instruction.Select != nil && instruction.Select.Blocking {
+					operations := make([]string, 0, len(instruction.Select.States))
+					for _, state := range instruction.Select.States {
+						op := "receive"
+						if state.Dir == types.SendOnly {
+							op = "send"
+						}
+						operations = append(operations, fmt.Sprintf("%s on %s", op, channelIdentityDescriptionIR(function, state.Chan, channels)))
+					}
+					return semanticError(fset, instruction.Position, rejectRuntime, fmt.Sprintf("blocking select requires channel suspension, which BPF callbacks do not provide; communications: %s; proof witness: there is no default and no path-complete proof that at least one case is ready", strings.Join(operations, "; ")))
+				}
+			case IROpSend:
+				if channels == nil {
+					return semanticError(fset, instruction.Position, rejectProof, "channel send has no IR channel plan")
+				}
+				if !channels.readySendsIR[instruction].ok && !channels.panicSendsIR[instruction].ok && len(instruction.Args) > 1 {
+					return semanticError(fset, instruction.Position, rejectRuntime, channelBlockingDiagnosticIR("send", function, instruction.Args[0], channels, "a local buffered channel has proven free capacity", "free capacity is not proven on every reachable path"))
+				}
+			case IROpUnOp:
+				if instruction.Token == token.ARROW && channels != nil && len(instruction.Args) != 0 &&
+					!channels.readyReceivesIR[instruction].ok && !channels.closedReceivesIR[instruction].ok {
+					channel := function.Value(instruction.Args[0])
+					if channel != nil && channel.Def != nil && channel.Def.Operation == IROpCall && channel.Def.Call != nil {
+						if external := channel.Def.Call.ExternalFunction(); external != nil {
+							if reason, unsupported := resolveTimeOperationExternal(external); unsupported && external.Name == "After" {
+								return semanticError(fset, instruction.Position, rejectRuntime, reason)
+							}
+						}
+					}
+					return semanticError(fset, instruction.Position, rejectRuntime, channelBlockingDiagnosticIR("receive", function, instruction.Args[0], channels, "a local buffered channel has proven queued data or closed state", "queued data or closed state is not proven on every reachable path"))
+				}
+			}
+			if instruction.Operation == IROpCall && instruction.Call != nil {
+				if _, atomic := syncAtomicOperationObject(atomicCallObject(instruction.Call)); atomic &&
+					(goMaps == nil || goMaps.persistent == nil || !goMaps.persistent.handlesIR(instruction)) {
+					if _, err := planAtomicCallIR(instruction, analysis); err != nil {
+						reason := rejectProof
+						if strings.Contains(err.Error(), "shared storage needs target-validated sequentially consistent ordering") || strings.Contains(err.Error(), "target-validated sequentially consistent") {
+							reason = rejectTarget
+						}
+						return wrapSemanticError(fset, instruction.Position, reason, err)
+					}
+				}
+			}
+			if instruction.Operation == IROpPanic && !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) {
+				plan, supported := planExplicitPanicRecoveryIR(function, blocks)
+				if !supported || plan.panic != instruction {
+					return semanticError(fset, instruction.Position, rejectRuntime, "panic requires Go panic and recovery semantics")
+				}
+			}
+			if instruction.Operation == IROpCall && instruction.Call != nil && (instruction.Call.Builtin == "print" || instruction.Call.Builtin == "println") {
+				if err := validateDebugPrintIR(function, instruction, instruction.Call.Builtin); err != nil {
+					return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
+				}
+			}
+		}
+	}
+	for _, block := range blocks {
+		for _, instruction := range block.Instructions {
+			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+				continue
+			}
+			if err := rejectMutableGlobalIR(instruction, fset, packagePath, channels, globalLayouts...); err != nil {
+				return err
+			}
+			if instruction.Operation == IROpReturn && functionPlan.Entry {
+				if err := validateEntryReturnPolicyIR(function, instruction, blocks, packagePath, fset, contract, analysis); err != nil {
+					return err
+				}
+			}
+			if err := validateSemanticInstructionIR(module, function, instruction, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePlannedKernelCallContextIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, contract programContract, fset *token.FileSet) error {
+	if module == nil || module.Ownership == nil || function == nil || instruction == nil {
+		return nil
+	}
+	plan := module.Ownership.FunctionIRs[function]
+	if plan == nil {
+		return nil
+	}
+	call, planned := plan.call(instruction)
+	if !planned || call.Kfunc == "" {
+		return nil
+	}
+	op, ok := lookupKernelOperationContract(call.Kfunc)
+	if !ok {
+		return nil
+	}
+	entryName := function.Name
+	if module.Entry != nil {
+		entryName = module.Entry.Name
+	}
+	if err := validateKfuncExecutionContract(op, contract, entryName); err != nil {
+		return semanticError(fset, instruction.Position, rejectTarget, err.Error())
+	}
+	return nil
+}
+
+func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps *goMapCompilation, functionPlan *FunctionPlan) error {
+	if instruction == nil {
+		return nil
+	}
+	reject := func(reason rejectionReason, message string) error {
+		return semanticError(fset, instruction.Position, reason, message)
+	}
+	if analysis.packetInstructionIR(instruction) {
+		if contract.contextClass == contextNetfilter && !coreEnabled {
+			return reject(rejectTarget, "Netfilter packet slices require CO-RE")
+		}
+		return nil
+	}
+	if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.handlesIR(instruction) {
+		return nil
+	}
+	switch instruction.Operation {
+	case IROpAlloc:
+		value := function.Value(instruction.ID)
+		pointer, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer)
+		captured := value != nil && async != nil && async.capturedValues != nil && hasValueIR(async.capturedValues, value)
+		if instruction.Heap && !isContextPointerType(instruction.Type, packagePath) &&
+			semanticOpaqueContextCaptureAllocationIR(instruction, packagePath) {
+			return reject(rejectProof, "closure capture does not have proven local stack storage")
+		}
+		if instruction.Heap && !captured {
+			keepOnStack := value != nil && pointer != nil && isMemoryType(pointer.Elem()) && pointerDoesNotEscapeIR(module, function, instruction)
+			contextAllocation := ok && isContextPointerType(instruction.Type, packagePath)
+			if !keepOnStack && !contextAllocation {
+				return reject(rejectRuntime, "heap allocation")
+			}
+		}
+		if ok {
+			if opaqueName, opaque := isOpaqueNonAllocatableType(pointer.Elem(), packagePath); opaque {
+				return reject(rejectProof, fmt.Sprintf("opaque kernel type %s cannot be allocated or constructed in BPF", opaqueName))
+			}
+			if _, isKptr := kptrElementType(pointer.Elem(), packagePath); isKptr {
+				return reject(rejectProof, fmt.Sprintf("Kptr: local stack slot or value copy of %s is not supported; use a persistent slot by pointer", pointer.Elem()))
+			}
+			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isChannelType(pointer.Elem()) {
+				return reject(rejectImplementation, "local allocation of this type")
+			}
+		}
+	case IROpStore:
+		if len(instruction.Args) != 2 {
+			return reject(rejectImplementation, "store has an invalid IR operand list")
+		}
+		address, value := function.Value(instruction.Args[0]), function.Value(instruction.Args[1])
+		if address == nil || value == nil {
+			return reject(rejectProof, "store has an invalid IR operand")
+		}
+		if address.Def != nil {
+			if _, kernelField := analysis.kernelFieldsIR[address.Def]; kernelField {
+				return reject(rejectProof, "kernel fields are read-only")
+			}
+		}
+		if pointer, ok := analysis.pointerAtIR(value, instruction); ok && pointer.kind == pointerKernel {
+			return reject(rejectProof, "borrowed kernel reference cannot be stored in Go memory")
+		}
+		pointer, pointerKnown := analysis.pointerAtIR(address, instruction)
+		mutableByteElement := semanticMutableByteSliceElementIR(function, address, analysis)
+		if (!pointerKnown || !isAddressablePointerKind(pointer.kind)) && !mutableByteElement {
+			return reject(rejectProof, "write through a non-local pointer")
+		} else if pointerKnown && pointer.kind == pointerMapValue {
+			resource, supported := mapResource{}, false
+			if pointer.mapGlobal != nil {
+				resource, supported = resources[pointer.mapGlobal.Name]
+			}
+			if !supported || syncMutexFieldCount(resource.valueType, make(map[types.Type]bool)) != 1 {
+				return reject(rejectProof, "map Lookup results are read-only; mutate a Kptr field only through Kptr.Swap")
+			}
+		} else if pointer.kind == pointerGlobalData && pointer.global != nil && analysis.globals != nil {
+			if location, found := analysis.globals.addressIR(pointer.global); found && strings.HasPrefix(location.section, ".rodata") {
+				return reject(rejectProof, FormatError("package global %q is read-only in BPF", pointer.global.Name).Error())
+			}
+		}
+		if _, isKptr := kptrElementType(value.Type, packagePath); isKptr {
+			return reject(rejectProof, "Kptr: value copies are not supported; pass the slot by pointer")
+		}
+		if addressable := hasAddressPointerIR(analysis, address, instruction, analysis.sizes.Sizeof(value.Type)); !addressable &&
+			!mutableByteElement && analysis.sizes.Sizeof(value.Type) != 0 {
+			return reject(rejectProof, "write through a pointer without a valid local-storage proof")
+		}
+		if isChannelType(value.Type) || isErrorType(value.Type) || isScalar(value.Type) || isAggregateType(value.Type) {
+			return nil
+		}
+		return reject(rejectImplementation, "aggregate copy requires a fixed array or struct of supported values")
+	case IROpUnOp:
+		if instruction.Token == token.ARROW {
+			return nil
+		}
+		if instruction.Token == token.MUL {
+			operand := function.Value(firstValueID(instruction.Args))
+			if operand == nil {
+				return reject(rejectProof, "dereference has no IR pointer operand")
+			}
+			if isContextPointerType(operand.Type, packagePath) {
+				return reject(rejectImplementation, "pointer dereferences are not supported")
+			}
+			if operand.Kind == ValGlobal && operand.Global != nil && analysis.globals != nil {
+				if _, constant := analysis.globals.netipValuesIR[operand.Global]; constant {
+					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
+						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {
+						return nil
+					}
+				}
+			}
+			if _, supported := analysis.kernelFieldsIR[instruction]; supported {
+				return nil
+			}
+			if pointer, ok := analysis.pointerAtIR(operand, instruction); ok && pointer.kind == pointerKernel {
+				return reject(rejectProof, "borrowed kernel reference supports only projected scalar field reads")
+			}
+			safeDereference := analysis.safeDereferencesIR[instruction]
+			pointer, pointerKnown := analysis.pointerAtIR(operand, instruction)
+			if !safeDereference && semanticMutableByteSliceElementIR(function, operand, analysis) {
+				safeDereference = true
+			}
+			if !safeDereference && pointerKnown && isAddressablePointerKind(pointer.kind) && analysis.sizes != nil {
+				safeDereference = analysis.hasAddressPointerIR(operand, instruction, analysis.sizes.Sizeof(instruction.Type))
+			}
+			if pointerKnown && pointer.kind == pointerMapValue && !safeDereference {
+				return reject(rejectProof, "map lookup result is not checked against nil")
+			}
+			if !safeDereference && !isErrorType(instruction.Type) {
+				return reject(rejectProof, "stack pointer dereference has no valid allocation and bounds proof")
+			}
+			if isChannelType(instruction.Type) {
+				return nil
+			}
+			if !isScalar(instruction.Type) && !isAggregateType(instruction.Type) && !isErrorType(instruction.Type) {
+				return reject(rejectImplementation, "map value type")
+			}
+			return nil
+		}
+		if !isInteger(instruction.Type) && instruction.Token != token.NOT && !isFloat(instruction.Type) && !isComplex(instruction.Type) {
+			return reject(rejectImplementation, fmt.Sprintf("unary operation %s outside supported scalar values", instruction.Token))
+		}
+	case IROpBinOp:
+		if _, proven := recoverNilComparisonIR(instruction, functions); proven {
+			return nil
+		}
+		if len(instruction.Args) != 2 {
+			return reject(rejectImplementation, "binary operation has an invalid IR operand list")
+		}
+		left, right := function.Value(instruction.Args[0]), function.Value(instruction.Args[1])
+		if left == nil || right == nil {
+			return reject(rejectImplementation, fmt.Sprintf("binary operation %s has incompatible operands", instruction.Token))
+		}
+		if instruction.Token == token.SHL || instruction.Token == token.SHR {
+			integerType := func(typ types.Type) bool {
+				if typ == nil {
+					return false
+				}
+				basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+				return ok && basic.Info()&types.IsInteger != 0
+			}
+			if !integerType(left.Type) || !integerType(right.Type) || !integerType(instruction.Type) {
+				return reject(rejectImplementation, fmt.Sprintf("binary operation %s requires integer operands", instruction.Token))
+			}
+			if !right.IsConst() && isSigned(right.Type) {
+				return reject(rejectImplementation, "runtime shift counts must be unsigned")
+			}
+		} else if !types.Identical(types.Unalias(left.Type), types.Unalias(right.Type)) && !types.AssignableTo(right.Type, left.Type) {
+			return reject(rejectImplementation, fmt.Sprintf("binary operation %s has incompatible operands", instruction.Token))
+		}
+		if isComplex(instruction.Type) {
+			if !isComplex(left.Type) || !isComplex(right.Type) ||
+				!types.Identical(types.Unalias(left.Type), types.Unalias(right.Type)) ||
+				!types.Identical(types.Unalias(left.Type), types.Unalias(instruction.Type)) ||
+				instruction.Token != token.ADD && instruction.Token != token.SUB && instruction.Token != token.MUL && instruction.Token != token.QUO {
+				return reject(rejectImplementation, fmt.Sprintf("complex operation %s is not supported", instruction.Token))
+			}
+		} else if !isScalar(instruction.Type) && !isStringType(instruction.Type) {
+			return reject(rejectImplementation, fmt.Sprintf("binary operation %s outside supported scalar values", instruction.Token))
+		}
+	case IROpFieldAddr:
+		base := function.Value(firstValueID(instruction.Args))
+		if base == nil {
+			return reject(rejectProof, "field address has no IR base value")
+		}
+		if pointer, ok := analysis.pointerAtIR(base, instruction); ok && pointer.kind == pointerKernel {
+			if !pointer.trusted {
+				return reject(rejectProof, "kernel projection field requires a trusted, non-nil borrowed reference")
+			}
+			if !valueIRKnownNonNil(analysis, base, instruction) {
+				return reject(rejectProof, "kernel field access requires a non-nil borrowed reference")
+			}
+			if _, planned := analysis.kernelFieldsIR[instruction]; !planned {
+				if _, err := planKernelFieldAccessIR(instruction, pointer.kernel, packagePath); err != nil {
+					return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
+				}
+			}
+			if !coreEnabled {
+				return reject(rejectTarget, "kernel field access requires CompileObject with CompileOptions.EnableCORE")
+			}
+			return nil
+		}
+		if _, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); !ok {
+			return reject(rejectImplementation, "field access requires a pointer to a local struct")
+		}
+	case IROpField:
+		base := function.Value(firstValueID(instruction.Args))
+		if base == nil {
+			return reject(rejectProof, "field value has no IR base value")
+		}
+		structure, ok := types.Unalias(base.Type).Underlying().(*types.Struct)
+		if !ok || instruction.FieldIdx < 0 || instruction.FieldIdx >= structure.NumFields() {
+			return reject(rejectImplementation, "field value requires a supported struct")
+		}
+		fieldType := structure.Field(instruction.FieldIdx).Type()
+		if !isScalar(fieldType) && !isAggregateType(fieldType) {
+			return reject(rejectImplementation, "struct field has no supported value representation")
+		}
+	case IROpIndexAddr:
+		if len(instruction.Args) == 2 {
+			base := function.Value(instruction.Args[0])
+			if base != nil && isProgramArrayType(base.Type, packagePath) &&
+				!programArrayElementUsesValidIR(function, instruction.ID, packagePath) {
+				return reject(rejectProof, "ProgramArray elements may only be compared with nil or invoked directly")
+			}
+		}
+		if !analysis.indexProofsIR[instruction] {
+			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
+		}
+		if len(instruction.Args) != 2 {
+			return reject(rejectImplementation, "index address has an invalid IR operand list")
+		}
+		base, index := function.Value(instruction.Args[0]), function.Value(instruction.Args[1])
+		if base == nil || index == nil || !isInteger(index.Type) {
+			return reject(rejectImplementation, "index address requires a supported array or slice and integer index")
+		}
+	case IROpIndex:
+		if len(instruction.Args) == 2 {
+			base := function.Value(instruction.Args[0])
+			if base != nil && isProgramArrayType(base.Type, packagePath) &&
+				!programArrayElementUsesValidIR(function, instruction.ID, packagePath) {
+				return reject(rejectProof, "ProgramArray elements may only be compared with nil or invoked directly")
+			}
+		}
+		if !analysis.indexValueProofsIR[instruction] && !semanticExactStringIndexProvenIR(function, instruction) {
+			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
+		}
+		if len(instruction.Args) != 2 {
+			return reject(rejectImplementation, "index has an invalid IR operand list")
+		}
+		base, index := function.Value(instruction.Args[0]), function.Value(instruction.Args[1])
+		if base == nil || index == nil || !isInteger(index.Type) || !isScalar(instruction.Type) && !isAggregateType(instruction.Type) {
+			return reject(rejectImplementation, "index requires a supported array, slice, or string value and integer index")
+		}
+	case IROpSlice:
+		if isStringType(function.Value(firstValueID(instruction.Args)).Type) {
+			if _, _, ok := stringSliceBounds(instruction); !ok {
+				return reject(rejectProof, "string slice bounds must be statically valid or preserve the complete runtime string")
+			}
+			return nil
+		}
+		if _, packet := analysis.packetViewForIR(instruction.ID); packet {
+			return nil
+		}
+		if _, bounded := analysis.dynamicSliceBoundsIR[instruction]; !bounded {
+			if _, bounded = dynamicSliceProofForValueIR(function.Value(instruction.ID), analysis); !bounded {
+				if _, bounded = boundedSliceLengthIR(function.Value(instruction.ID), analysis, make(map[*ValueIR]bool)); !bounded {
+					return reject(rejectProof, "slice bounds and fixed backing storage must be statically representable or proven safe")
+				}
+			}
+		}
+	case IROpMakeSlice:
+		if _, ok := analysis.makeSliceBoundsIR[instruction]; !ok {
+			if _, proven := dynamicMakeSliceProofIR(function.Value(instruction.ID), analysis); !proven {
+				return reject(rejectProof, "slice allocation requires a nonnegative length and statically proven capacity within the eBPF stack budget")
+			}
+		}
+	case IROpMakeMap:
+		if goMaps == nil {
+			return reject(rejectProof, "native map has no finite local table plan")
+		}
+		if instance, planned := goMaps.instanceForIR(instruction); !planned || instance == nil {
+			return reject(rejectProof, "native map has no finite local table plan")
+		}
+	case IROpMapUpdate, IROpLookup:
+		if goMaps == nil {
+			return reject(rejectProof, "native map operation has no finite local table plan")
+		}
+		if goMaps.nilLookupsIR[instruction] {
+			return nil
+		}
+		if _, planned := goMaps.instanceForIR(instruction); !planned {
+			return reject(rejectProof, "native map operation has no finite local table plan")
+		}
+	case IROpRange:
+		if len(instruction.Args) == 0 {
+			return reject(rejectImplementation, "range iteration has no IR source")
+		}
+		source := function.Value(instruction.Args[0])
+		if source == nil {
+			return reject(rejectProof, "range iteration has an invalid IR source")
+		}
+		switch valueType := types.Unalias(source.Type).Underlying().(type) {
+		case *types.Chan:
+			return reject(rejectRuntime, "channel range requires blocking receive and close semantics")
+		case *types.Map:
+			if goMaps == nil {
+				return reject(rejectProof, "map range requires one local finite map identity and a bounded table plan")
+			}
+			if _, planned := goMaps.instanceForIR(instruction); !planned {
+				return reject(rejectProof, "map range requires one local finite map identity and a bounded table plan")
+			}
+		case *types.Basic:
+			if valueType.Kind() == types.String || valueType.Kind() == types.UntypedString {
+				if _, bounded := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool)); !bounded {
+					return reject(rejectProof, "string range requires a statically proven byte-length bound")
+				}
+			}
+		default:
+			return reject(rejectImplementation, "range iteration")
+		}
+	case IROpNext:
+		if instruction.IsString {
+			return nil
+		}
+		if goMaps == nil {
+			return reject(rejectRuntime, "map iterator has no compiler-proven finite iteration plan")
+		}
+		if _, planned := goMaps.instanceForIR(instruction); !planned {
+			return reject(rejectRuntime, "map iterator has no compiler-proven finite iteration plan")
+		}
+	case IROpMakeChan:
+		if channels == nil || channels.byLocalIR[instruction] == nil {
+			return reject(rejectProof, "channel allocation must be a static package-level channel or a proven local make chan used by nonblocking select")
+		}
+	case IROpGo:
+		if async == nil || async.byLaunchIR[instruction] == nil {
+			return reject(rejectRuntime, "go requires a planned asynchronous launch")
+		}
+	case IROpDefer:
+		deferred, ok := semanticDeferredCallsForAnalysisIR(function, analysis)
+		if !ok || !containsInstructionIR(deferred, instruction) {
+			return reject(rejectRuntime, "defer requires Go panic and recovery semantics")
+		}
+		return validateSemanticCallIR(module, function, instruction, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan)
+	case IROpPanic:
+		if !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) {
+			plan, supported := planExplicitPanicRecoveryIR(function, function.Blocks)
+			if !supported || plan.panic != instruction {
+				return reject(rejectRuntime, "panic requires Go panic and recovery semantics")
+			}
+		}
+	case IROpCall:
+		return validateSemanticCallIR(module, function, instruction, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan)
+	case IROpSelect:
+		if instruction.Select == nil || instruction.Select.Blocking || channels == nil {
+			return reject(rejectProof, "select has no supported nonblocking IR plan")
+		}
+		if _, planned := channels.selectsIR[instruction]; !planned {
+			return reject(rejectProof, "select has no supported nonblocking IR plan")
+		}
+	case IROpRunDefers:
+		if _, ok := semanticDeferredCallsForAnalysisIR(function, analysis); !ok {
+			return reject(rejectRuntime, "defer requires a statically ordered normal-return path")
+		}
+	case IROpReturn:
+		if function.Signature == nil || len(instruction.Args) != function.Signature.Results().Len() {
+			return reject(rejectProof, "return values do not match the FunctionIR signature")
+		}
+		for index, id := range instruction.Args {
+			value := function.Value(id)
+			if value == nil || !types.AssignableTo(value.Type, function.Signature.Results().At(index).Type()) {
+				return reject(rejectProof, "return value does not match the FunctionIR signature")
+			}
+		}
+	case IROpPhi:
+		if semanticMixedKernelProjectionPhiIR(function, instruction, analysis, packagePath) {
+			return reject(rejectProof, "Phi value has no supported scalar representation")
+		}
+		if _, slice := types.Unalias(instruction.Type).Underlying().(*types.Slice); slice {
+			if _, fixed := analysis.dynamicPhiSlicesIR[instruction]; !fixed {
+				proof, proven := semanticStaticSlicePhiProofIR(function, instruction, analysis, make(map[*InstructionIR]bool))
+				if proven {
+					analysis.dynamicPhiSlicesIR[instruction] = proof
+				}
+				if !proven {
+					return reject(rejectProof, "slice phi requires one fixed backing across all incoming edges")
+				}
+			}
+		}
+	case IROpMakeClosure:
+		if len(instruction.Args) == 0 {
+			return reject(rejectProof, "closure has no statically known function target")
+		}
+		value := function.Value(instruction.Args[0])
+		if value == nil || value.Callee == nil {
+			closure := function.Value(instruction.ID)
+			if closure != nil && len(closure.Users) == 0 {
+				// The compiler may retain a MakeClosure for an expression that
+				// Go specifies is unevaluated, such as an unsafe.Alignof operand.
+				// An unused closure has no callable target and no observable effect.
+				return nil
+			}
+			return reject(rejectProof, "closure has no statically known function target")
+		}
+		if len(instruction.Args)-1 != len(value.Callee.FreeVars) {
+			return reject(rejectProof, "closure capture count differs from its FunctionIR target")
+		}
+		for index, bindingID := range instruction.Args[1:] {
+			binding := function.Value(bindingID)
+			freevar := value.Callee.Value(value.Callee.FreeVars[index])
+			if binding == nil || freevar == nil || !types.AssignableTo(binding.Type, freevar.Type) {
+				return reject(rejectProof, "closure capture does not match its FunctionIR target")
+			}
+			if pointer, ok := types.Unalias(freevar.Type).Underlying().(*types.Pointer); ok &&
+				!analysis.hasStackPointerIR(binding, instruction, analysis.sizes.Sizeof(pointer.Elem())) {
+				return reject(rejectProof, "closure capture does not have proven local stack storage")
+			}
+		}
+	case IROpMakeInterface:
+		if isErrorType(instruction.Type) || supportedStaticInterfaceValueIR(function, instruction) ||
+			staticInterfaceValueHasPlannedAssertionIR(function, instruction) ||
+			semanticInterfaceValueHasRuntimeOperationIR(module, function, instruction) ||
+			semanticInterfaceValueHasResolvedCallTargetsIR(module, function, instruction) ||
+			semanticExplicitPanicInterfaceArgumentIR(function, instruction) ||
+			isRangeFuncProtocolPanicArgumentIR(function.Value(instruction.ID), analysis.functionParameterIR) {
+			return nil
+		}
+		concreteType := "<missing>"
+		if len(instruction.Args) != 0 {
+			if concrete := function.Value(instruction.Args[0]); concrete != nil && concrete.Type != nil {
+				concreteType = types.TypeString(concrete.Type, nil)
+			}
+		}
+		return reject(rejectProof, fmt.Sprintf("interface value of type %s has no statically supported concrete representation", concreteType))
+	case IROpTypeAssert:
+		if recoverTypeAssertAlwaysFailsIR(instruction, functions) {
+			return nil
+		}
+		if len(instruction.Args) == 0 || instruction.Asserted == nil {
+			return reject(rejectImplementation, "type assertion has invalid IR operands")
+		}
+		if !instruction.CommaOk {
+			source := function.Value(instruction.Args[0])
+			if source != nil && source.Def != nil && isRecoverBuiltinCallIR(source.Def) && recoverAlwaysReturnsNilIR(source.Def, functions) {
+				return reject(rejectRuntime, "single-result type assertion on recover outside a deferred function always panics")
+			}
+		}
+		if plan, supported := planStaticTypeAssertIR(instruction); supported {
+			if instruction.CommaOk || plan.alwaysSucceeds() {
+				return nil
+			}
+			return reject(rejectRuntime, "type assertion may panic and requires Go panic/recovery semantics")
+		}
+		source := function.Value(instruction.Args[0])
+		if source == nil || source.Def == nil || source.Def.Operation != IROpMakeInterface || len(source.Def.Args) != 1 {
+			return reject(rejectRuntime, "dynamic interface operation requires Go runtime type semantics")
+		}
+		concrete := function.Value(source.Def.Args[0])
+		assertedIface, isIface := instruction.Asserted.Underlying().(*types.Interface)
+		if concrete == nil || !types.AssignableTo(concrete.Type, instruction.Asserted) &&
+			!(isIface && types.Implements(concrete.Type, assertedIface)) {
+			if instruction.CommaOk {
+				return reject(rejectRuntime, "dynamic interface operation requires Go runtime type semantics")
+			}
+			return reject(rejectRuntime, "type assertion may panic and requires Go panic/recovery semantics")
+		}
+	case IROpChangeType, IROpConvert, IROpMultiConvert:
+		if len(instruction.Args) == 0 {
+			return reject(rejectImplementation, "conversion has no IR source value")
+		}
+		source := function.Value(instruction.Args[0])
+		if semanticStringConversionIR(instruction, source, analysis) {
+			return nil
+		}
+		if source == nil || !types.ConvertibleTo(source.Type, instruction.Type) ||
+			!isScalar(source.Type) && !isAggregateType(source.Type) && !isStringType(source.Type) &&
+				(instruction.Operation == IROpMultiConvert || !isStaticFunctionValueConversionIR(source, instruction.Type)) {
+			if source != nil && semanticUnsafePointerConversionIR(source.Type, instruction.Type) {
+				accessType := source.Type
+				if isUnsafePointerType(accessType) {
+					accessType = instruction.Type
+				}
+				accessSize := int64(0)
+				if pointer, ok := types.Unalias(accessType).Underlying().(*types.Pointer); ok && analysis.sizes != nil {
+					accessSize = analysis.sizes.Sizeof(pointer.Elem())
+				}
+				if accessSize <= 0 || !analysis.hasStackPointerIR(source, instruction, accessSize) {
+					return reject(rejectProof, "unsafe.Pointer conversion requires a proven local stack pointer")
+				}
+				return nil
+			}
+			return reject(rejectImplementation, "conversion is outside the supported scalar and aggregate subset")
+		}
+	case IROpChangeInterface:
+		if semanticInterfaceConversionHasStaticRepresentationIR(module, function, instruction) {
+			return nil
+		}
+		return reject(rejectRuntime, "dynamic interface operation requires Go runtime type semantics")
+	case IROpTypeSwitch:
+		if semanticTypeSwitchHasStaticRepresentationIR(module, function, instruction) {
+			return nil
+		}
+		return reject(rejectRuntime, "dynamic interface operation requires Go runtime type semantics")
+	case IROpSliceToArrayPointer:
+		if len(instruction.Args) == 0 {
+			return reject(rejectImplementation, "slice-to-array-pointer conversion has no source")
+		}
+		source := function.Value(instruction.Args[0])
+		pointer, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer)
+		array, arrayOK := types.Unalias(pointer.Elem()).Underlying().(*types.Array)
+		if source == nil || !ok || !arrayOK {
+			return reject(rejectImplementation, "slice-to-array-pointer conversion has unsupported types")
+		}
+		length, bounded := boundedSliceLengthIR(source, analysis, make(map[*ValueIR]bool))
+		if !bounded || length < array.Len() {
+			return reject(rejectProof, "slice-to-array-pointer conversion may panic because the slice length is not proven")
+		}
+	case IROpExtract:
+		if !validTupleExtractIR(function, instruction, functions, channels, goMaps) {
+			return reject(rejectImplementation, "tuple extraction is supported only for a validated operation with a compiler plan")
+		}
+	case IROpIf:
+		if len(instruction.Args) != 1 {
+			return reject(rejectImplementation, "branch has an invalid IR condition")
+		}
+		condition := function.Value(instruction.Args[0])
+		if condition == nil || !isBool(condition.Type) {
+			return reject(rejectImplementation, "branch condition must be boolean")
+		}
+	case IROpJump:
+		if len(instruction.Targets) == 0 {
+			return reject(rejectImplementation, "jump has no IR successor")
+		}
+	case IROpUnknown:
+		return reject(rejectImplementation, "instruction has no supported MIR operation")
+	}
+	return nil
+}
+
+// isStaticFunctionValueConversionIR accepts only conversions of statically
+// identified function values between function types with identical signatures.
+// A function-typed parameter or another value whose type happens to be a
+// function does not qualify.
+func isStaticFunctionValueConversionIR(source *ValueIR, target types.Type) bool {
+	if source == nil || source.Kind != ValFunc || source.Callee == nil || source.Type == nil || target == nil {
+		return false
+	}
+	sourceSignature, sourceOK := types.Unalias(source.Type).Underlying().(*types.Signature)
+	targetSignature, targetOK := types.Unalias(target).Underlying().(*types.Signature)
+	return sourceOK && targetOK && types.Identical(sourceSignature, targetSignature) &&
+		(source.Callee.Signature == nil || types.Identical(sourceSignature, source.Callee.Signature))
+}
+
+func semanticOpaqueContextCaptureAllocationIR(instruction *InstructionIR, packagePath string) bool {
+	if instruction == nil || instruction.Operation != IROpAlloc || instruction.Type == nil {
+		return false
+	}
+	if isContextPointerType(instruction.Type, packagePath) {
+		return true
+	}
+	pointer, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	// Capturing a context parameter can heap-promote the local slot that
+	// stores the context pointer. In that case the allocation is **Context,
+	// one pointer level above the context handle itself.
+	if isContextPointerType(pointer.Elem(), packagePath) {
+		return true
+	}
+	structure, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for index := 0; index < structure.NumFields(); index++ {
+		field := structure.Field(index)
+		if field != nil {
+			if isContextPointerType(field.Type(), packagePath) {
+				return true
+			}
+			if fieldPointer, ok := types.Unalias(field.Type()).Underlying().(*types.Pointer); ok &&
+				isContextPointerType(fieldPointer.Elem(), packagePath) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func semanticStringConversionIR(conversion *InstructionIR, source *ValueIR, analysis *functionAnalysis) bool {
+	if conversion == nil || conversion.Operation != IROpConvert || source == nil || source.Type == nil || conversion.Type == nil ||
+		!types.ConvertibleTo(source.Type, conversion.Type) {
+		return false
+	}
+	if isStringType(conversion.Type) {
+		if isInteger(source.Type) {
+			return true
+		}
+		if isByteSliceType(source.Type) {
+			_, bounded := boundedSliceLengthIR(source, analysis, make(map[*ValueIR]bool))
+			return bounded && byteSliceBackingIsProven(source, analysis)
+		}
+	}
+	if isByteSliceType(conversion.Type) && isStringType(source.Type) {
+		_, bounded := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool))
+		return bounded
+	}
+	return false
+}
+
+func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR) bool {
+	if function == nil || index == nil || index.Operation != IROpIndex || len(index.Args) != 2 {
+		return false
+	}
+	base, subscript := function.Value(index.Args[0]), function.Value(index.Args[1])
+	if base == nil || subscript == nil || !isStringType(base.Type) {
+		return false
+	}
+	length, exact := exactStringLength(base)
+	position, constant := constantInt64ValueIR(subscript)
+	return exact && constant && position >= 0 && position < length
+}
+
+func semanticIndexBoundsDiagnosticIR(function *FunctionIR, instruction *InstructionIR, analysis *functionAnalysis) string {
+	if function == nil || instruction == nil || len(instruction.Args) < 2 {
+		return "dynamic array or slice index range unknown; add an explicit bounds check"
+	}
+	base, index := function.Value(instruction.Args[0]), function.Value(instruction.Args[1])
+	if base != nil && isStringType(base.Type) {
+		return "string byte index is not proven within the runtime byte length; add an explicit bounds check"
+	}
+	if base != nil {
+		if _, slice := types.Unalias(base.Type).Underlying().(*types.Slice); slice {
+			return "slice index is not proven below its runtime length; add an explicit bounds check"
+		}
+	}
+	if index == nil {
+		return "dynamic array or slice index range unknown; add an explicit bounds check"
+	}
+	bounds, proven := integerRange{}, false
+	if analysis != nil {
+		bounds, proven = analysis.indexRangesIR[instruction]
+		if !proven {
+			if state, ok := analysis.stateBeforeIR[instruction]; ok {
+				bounds = rangeOfValueIR(function, index.ID, state)
+				proven = true
+			}
+		}
+	}
+	description := "unknown"
+	if proven && index.Type != nil {
+		description = indexRangeDescription(bounds, index.Type)
+	}
+	return fmt.Sprintf("dynamic array or slice index range %s is not proven within its backing; add an explicit bounds check", description)
+}
+
+func validateSemanticAppendCallIR(instruction *InstructionIR, analysis *functionAnalysis) error {
+	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil ||
+		instruction.Call.Builtin != "append" || instruction.Block == nil || instruction.Block.Function == nil || len(instruction.Call.Args) == 0 {
+		return FormatError("built-in append has invalid MIR operands")
+	}
+	function := instruction.Block.Function
+	base := function.Value(instruction.Call.Args[0])
+	result := function.Value(instruction.ID)
+	if base == nil || result == nil {
+		return FormatError("built-in append has missing MIR slice values")
+	}
+	baseSlice, baseIsSlice := types.Unalias(base.Type).Underlying().(*types.Slice)
+	resultSlice, resultIsSlice := types.Unalias(result.Type).Underlying().(*types.Slice)
+	if !baseIsSlice || !resultIsSlice || !types.Identical(types.Unalias(baseSlice.Elem()), types.Unalias(resultSlice.Elem())) || !isScalar(baseSlice.Elem()) {
+		return FormatError("built-in append requires a supported scalar slice element type")
+	}
+	proof, proven := dynamicSliceProofForValueIR(result, analysis)
+	if !proven || proof.backing == NoValue || proof.element == nil ||
+		!types.Identical(types.Unalias(proof.element), types.Unalias(baseSlice.Elem())) || proof.length.max == nil ||
+		proof.capacity.min == nil || proof.length.max.Cmp(proof.capacity.min) > 0 {
+		return FormatError("built-in append requires fixed backing storage with a statically proven no-growth result")
+	}
+	return nil
+}
+
+func semanticMutableByteSliceElementIR(function *FunctionIR, address *ValueIR, analysis *functionAnalysis) bool {
+	if function == nil || address == nil || address.Kind != ValInstr || address.Def == nil ||
+		address.Def.Operation != IROpIndexAddr || len(address.Def.Args) != 2 || analysis == nil || !analysis.indexProofsIR[address.Def] {
+		return false
+	}
+	base := function.Value(address.Def.Args[0])
+	return base != nil && isByteSliceType(base.Type) && byteSliceBackingIsProven(base, analysis)
+}
+
+func semanticCopyFromBoundedStringIR(call *InstructionIR, analysis *functionAnalysis) bool {
+	if call == nil || call.Operation != IROpCall || call.Call == nil || len(call.Call.Args) != 2 ||
+		analysis == nil || call.Block == nil || call.Block.Function == nil {
+		return false
+	}
+	function := call.Block.Function
+	destination, source := function.Value(call.Call.Args[0]), function.Value(call.Call.Args[1])
+	if destination == nil || source == nil || !isByteSliceType(destination.Type) || !isStringType(source.Type) {
+		return false
+	}
+	if analysis.sizes == nil {
+		return false
+	}
+	if _, bounded := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool)); !bounded {
+		return false
+	}
+	layout, ok := localSliceMemoryLayoutOfIR(destination, analysis, analysis.sizes)
+	return ok && isByteType(layout.element)
+}
+
+func semanticExplicitPanicInterfaceArgumentIR(function *FunctionIR, boxed *InstructionIR) bool {
+	if function == nil || boxed == nil || boxed.Operation != IROpMakeInterface || boxed.ID == NoValue {
+		return false
+	}
+	unwind, ok := planExplicitPanicRecoveryIR(function, function.Blocks)
+	return ok && unwind.panic != nil && unwind.panic.Operation == IROpPanic && len(unwind.panic.Args) == 1 && unwind.panic.Args[0] == boxed.ID
+}
+
+// staticInterfaceValueHasPlannedAssertionIR accepts interface boxing only when
+// every use is covered by an existing MIR type-assertion plan. This allows
+// closed concrete sets, including sets joined through interface phis, while
+// leaving open or otherwise unrepresented interface values rejected.
+func staticInterfaceValueHasPlannedAssertionIR(function *FunctionIR, boxed *InstructionIR) bool {
+	if function == nil || boxed == nil || boxed.Operation != IROpMakeInterface || boxed.ID == NoValue {
+		return false
+	}
+	return staticInterfaceAssertionUsesIR(function, boxed.ID, make(map[ValueID]bool))
+}
+
+// semanticInterfaceValueHasRuntimeOperationIR lets an unsupported dynamic
+// interface value reach the operation that owns its runtime-semantics error.
+// It only follows interface-preserving MIR nodes and dynamic operations; other
+// uses continue to fail at the boxing instruction.
+func semanticInterfaceValueHasRuntimeOperationIR(module *ModuleIR, function *FunctionIR, boxed *InstructionIR) bool {
+	if function == nil || boxed == nil || boxed.Operation != IROpMakeInterface || boxed.ID == NoValue {
+		return false
+	}
+	found := false
+	visiting := make(map[ValueID]bool)
+	var walk func(ValueID) bool
+	walk = func(id ValueID) bool {
+		if id == NoValue || visiting[id] {
+			return false
+		}
+		value := function.Value(id)
+		if value == nil || len(value.Users) == 0 {
+			return false
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
+		for _, user := range value.Users {
+			if user == nil {
+				return false
+			}
+			switch user.Operation {
+			case IROpPhi, IROpChangeInterface:
+				if !isInterfaceType(user.Type) || !walk(user.ID) {
+					return false
+				}
+			case IROpTypeAssert:
+				if _, supported := planStaticTypeAssertIR(user); supported {
+					return false
+				}
+				found = true
+			case IROpTypeSwitch:
+				if semanticTypeSwitchHasStaticRepresentationIR(module, function, user) {
+					return false
+				}
+				found = true
+			case IROpCall:
+				call := user.Call
+				if call == nil || !call.IsInvoke || call.Value != id ||
+					len(call.StaticTargets) != 0 && len(call.ExternalTargets) == 0 {
+					return false
+				}
+				found = true
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return walk(boxed.ID) && found
+}
+
+func staticInterfaceAssertionUsesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
+	if function == nil || id == NoValue || visiting[id] {
+		return false
+	}
+	value := function.Value(id)
+	if value == nil || len(value.Users) == 0 {
+		return false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	for _, user := range value.Users {
+		if user == nil {
+			return false
+		}
+		switch user.Operation {
+		case IROpTypeAssert:
+			if _, supported := planStaticTypeAssertIR(user); !supported {
+				return false
+			}
+		case IROpPhi:
+			if !isInterfaceType(user.Type) || !staticInterfaceAssertionUsesIR(function, user.ID, visiting) {
+				return false
+			}
+		case IROpChangeInterface:
+			if !staticInterfaceAssertionUsesIR(function, user.ID, visiting) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func semanticInterfaceConversionHasStaticRepresentationIR(module *ModuleIR, function *FunctionIR, conversion *InstructionIR) bool {
+	if conversion == nil || conversion.Operation != IROpChangeInterface || len(conversion.Args) != 1 || !isInterfaceType(conversion.Type) {
+		return false
+	}
+	concreteTypes, ok := semanticStaticInterfaceConcreteTypesIR(module, function, conversion.Args[0], make(map[ValueID]bool))
+	if !ok || len(concreteTypes) == 0 {
+		return false
+	}
+	target, ok := types.Unalias(conversion.Type).Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	for _, concrete := range concreteTypes {
+		if !types.Implements(concrete, target) {
+			return false
+		}
+	}
+	return true
+}
+
+func semanticTypeSwitchHasStaticRepresentationIR(module *ModuleIR, function *FunctionIR, typeSwitch *InstructionIR) bool {
+	if typeSwitch == nil || typeSwitch.Operation != IROpTypeSwitch || len(typeSwitch.Args) != 1 {
+		return false
+	}
+	concreteTypes, ok := semanticStaticInterfaceConcreteTypesIR(module, function, typeSwitch.Args[0], make(map[ValueID]bool))
+	return ok && len(concreteTypes) != 0
+}
+
+func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]types.Type, bool) {
+	if module == nil || function == nil || id == NoValue || visiting[id] {
+		return nil, false
+	}
+	value := function.Value(id)
+	if value == nil {
+		return nil, false
+	}
+	if concrete := module.InterfaceParamIR[value]; concrete != nil {
+		return []types.Type{concrete}, supportedInterfaceConcreteValue(concrete)
+	}
+	if value.Kind != ValInstr || value.Def == nil {
+		return nil, false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	switch instruction := value.Def; instruction.Operation {
+	case IROpMakeInterface:
+		if len(instruction.Args) != 1 {
+			return nil, false
+		}
+		concrete := function.Value(instruction.Args[0])
+		if concrete == nil || !supportedInterfaceConcreteValue(concrete.Type) {
+			return nil, false
+		}
+		return []types.Type{concrete.Type}, true
+	case IROpPhi:
+		if !isInterfaceType(value.Type) || len(instruction.PhiEdges) == 0 {
+			return nil, false
+		}
+		var concreteTypes []types.Type
+		for _, edge := range instruction.PhiEdges {
+			typesForEdge, ok := semanticStaticInterfaceConcreteTypesIR(module, function, edge.Value, visiting)
+			if !ok {
+				return nil, false
+			}
+			for _, concrete := range typesForEdge {
+				if !containsIdenticalType(concreteTypes, concrete) {
+					concreteTypes = append(concreteTypes, concrete)
+				}
+			}
+		}
+		return concreteTypes, len(concreteTypes) != 0
+	case IROpChangeInterface:
+		if len(instruction.Args) != 1 {
+			return nil, false
+		}
+		return semanticStaticInterfaceConcreteTypesIR(module, function, instruction.Args[0], visiting)
+	default:
+		return nil, false
+	}
+}
+
+func semanticStaticInterfaceConcreteValuesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]*ValueIR, bool) {
+	if function == nil || id == NoValue || visiting[id] {
+		return nil, false
+	}
+	value := function.Value(id)
+	if value == nil || value.Def == nil {
+		return nil, false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	switch instruction := value.Def; instruction.Operation {
+	case IROpMakeInterface:
+		if len(instruction.Args) != 1 {
+			return nil, false
+		}
+		concrete := function.Value(instruction.Args[0])
+		return []*ValueIR{concrete}, concrete != nil && supportedInterfaceConcreteValue(concrete.Type)
+	case IROpPhi:
+		if !isInterfaceType(value.Type) || len(instruction.PhiEdges) == 0 {
+			return nil, false
+		}
+		var concreteValues []*ValueIR
+		seen := make(map[ValueID]bool)
+		for _, edge := range instruction.PhiEdges {
+			values, ok := semanticStaticInterfaceConcreteValuesIR(function, edge.Value, visiting)
+			if !ok {
+				return nil, false
+			}
+			for _, concrete := range values {
+				if concrete != nil && !seen[concrete.ID] {
+					seen[concrete.ID] = true
+					concreteValues = append(concreteValues, concrete)
+				}
+			}
+		}
+		return concreteValues, len(concreteValues) != 0
+	case IROpChangeInterface:
+		if len(instruction.Args) != 1 {
+			return nil, false
+		}
+		return semanticStaticInterfaceConcreteValuesIR(function, instruction.Args[0], visiting)
+	default:
+		return nil, false
+	}
+}
+
+func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions map[*FunctionIR]struct{}, channels *channelCompilation, goMaps *goMapCompilation) bool {
+	if function == nil || extract == nil || extract.Operation != IROpExtract || len(extract.Args) != 1 || extract.FieldIdx < 0 {
+		return false
+	}
+	tuple := function.Value(extract.Args[0])
+	if tuple == nil || tuple.Def == nil {
+		return false
+	}
+	resultTypes, ok := types.Unalias(tuple.Type).Underlying().(*types.Tuple)
+	if !ok || extract.FieldIdx >= resultTypes.Len() {
+		return false
+	}
+
+	producer := tuple.Def
+	switch producer.Operation {
+	case IROpCall:
+		return producer.Call != nil
+	case IROpLookup:
+		if extract.FieldIdx > 1 || extract.FieldIdx == 1 && !producer.CommaOk {
+			return false
+		}
+		return goMaps != nil && (goMaps.nilLookupsIR[producer] || goMaps.supportsCallIR(producer) ||
+			goMaps.persistent != nil && goMaps.persistent.handlesIR(producer))
+	case IROpUnOp:
+		if producer.Token != token.ARROW || extract.FieldIdx > 1 || extract.FieldIdx == 1 && !producer.CommaOk || channels == nil {
+			return false
+		}
+		return channels.readyReceivesIR[producer].ok || channels.closedReceivesIR[producer].ok
+	case IROpSelect:
+		if channels != nil {
+			if _, planned := channels.selectsIR[producer]; planned {
+				return true
+			}
+		}
+		return goMaps != nil && goMaps.persistent != nil && goMaps.persistent.handlesIR(producer)
+	case IROpTypeAssert:
+		return producer.CommaOk && extract.FieldIdx <= 1 || recoverTypeAssertAlwaysFailsIR(producer, functions) && extract.FieldIdx == 0
+	case IROpNext:
+		if producer.IsString {
+			return extract.FieldIdx < resultTypes.Len()
+		}
+		if goMaps == nil {
+			return false
+		}
+		_, planned := goMaps.instanceForIR(producer)
+		return planned && extract.FieldIdx < resultTypes.Len()
+	default:
+		return false
+	}
+}
+
+func firstValueID(values []ValueID) ValueID {
+	if len(values) == 0 {
+		return NoValue
+	}
+	return values[0]
+}
+
+func hasValueIR(values map[*ValueIR]struct{}, target *ValueIR) bool {
+	_, ok := values[target]
+	return ok
+}
+
+func containsInstructionIR(instructions []*InstructionIR, target *InstructionIR) bool {
+	for _, instruction := range instructions {
+		if instruction == target {
+			return true
+		}
+	}
+	return false
+}
+
+func valueIRKnownNonNil(analysis *functionAnalysis, value *ValueIR, instruction *InstructionIR) bool {
+	if analysis == nil || value == nil || instruction == nil {
+		return false
+	}
+	state, ok := analysis.stateBeforeIR[instruction]
+	return ok && state.nonNil[value.ID]
+}
+
+func semanticUnsafePointerConversionIR(source, destination types.Type) bool {
+	sourceUnsafe, destinationUnsafe := isUnsafePointerType(source), isUnsafePointerType(destination)
+	if sourceUnsafe == destinationUnsafe {
+		return false
+	}
+	other := source
+	if sourceUnsafe {
+		other = destination
+	}
+	_, ok := types.Unalias(other).Underlying().(*types.Pointer)
+	return ok
+}
+
+func semanticMixedKernelProjectionPhiIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, packagePath string) bool {
+	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil ||
+		!taskProjection.identifies(phi.Type, packagePath) && !isKernelTypeProjectionType(phi.Type, packagePath) {
+		return false
+	}
+	var hasKernel, hasOther bool
+	for _, edge := range phi.PhiEdges {
+		value := function.Value(edge.Value)
+		kernel, other := semanticKernelPointerKindsIR(function, value, phi, analysis, packagePath, make(map[ValueID]bool))
+		hasKernel, hasOther = hasKernel || kernel, hasOther || other
+		if hasKernel && hasOther {
+			return true
+		}
+	}
+	return false
+}
+
+func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *InstructionIR, analysis *functionAnalysis, packagePath string, seen map[ValueID]bool) (kernel, other bool) {
+	if function == nil || value == nil || at == nil || analysis == nil || seen[value.ID] {
+		return false, false
+	}
+	seen[value.ID] = true
+	defer delete(seen, value.ID)
+	if pointer, ok := analysis.pointerAtIR(value, at); ok {
+		if pointer.kind == pointerKernel && pointer.kernel != nil {
+			return true, false
+		}
+		if pointer.kind != pointerUnknown {
+			return false, true
+		}
+	}
+	if value.Kind == ValParam {
+		if proof, ok := analysis.kernelParametersIR[value]; ok && proof.projection != nil {
+			return true, false
+		}
+	}
+	if value.Def == nil {
+		return false, false
+	}
+	switch value.Def.Operation {
+	case IROpAlloc:
+		return false, true
+	case IROpConvert, IROpChangeType:
+		if len(value.Def.Args) == 1 {
+			return semanticKernelPointerKindsIR(function, function.Value(value.Def.Args[0]), at, analysis, packagePath, seen)
+		}
+	case IROpCall:
+		if value.Def.Call != nil {
+			if operation, ok := kernelOperationForExternal(value.Def.Call.ExternalFunction(), packagePath); ok &&
+				operation.result != nil && operation.result.identifies(value.Type, packagePath) {
+				return true, false
+			}
+		}
+	case IROpPhi:
+		for _, edge := range value.Def.PhiEdges {
+			k, o := semanticKernelPointerKindsIR(function, function.Value(edge.Value), at, analysis, packagePath, seen)
+			kernel, other = kernel || k, other || o
+		}
+		return kernel, other
+	}
+	return false, false
+}
+
+func programArrayElementUsesValidIR(function *FunctionIR, elementID ValueID, packagePath string) bool {
+	if function == nil {
+		return false
+	}
+	global, index, ok := programArrayElementIR(function, elementID, packagePath)
+	if !ok || global == nil {
+		return false
+	}
+	seen := make(map[ValueID]bool)
+	var visit func(ValueID) bool
+	visit = func(id ValueID) bool {
+		if seen[id] {
+			return true
+		}
+		seen[id] = true
+		value := function.Value(id)
+		if value == nil || len(value.Users) == 0 {
+			return false
+		}
+		for _, user := range value.Users {
+			if user == nil {
+				return false
+			}
+			switch user.Operation {
+			case IROpUnOp:
+				if user.Token != token.MUL || len(user.Args) != 1 || user.Args[0] != id || !visit(user.ID) {
+					return false
+				}
+			case IROpConvert, IROpChangeType, IROpMultiConvert:
+				if len(user.Args) != 1 || user.Args[0] != id || !visit(user.ID) {
+					return false
+				}
+			case IROpCall:
+				calleeGlobal, calleeIndex, _, invocation := programArrayInvocationIR(user, packagePath)
+				if !invocation || calleeGlobal != global || calleeIndex != index {
+					return false
+				}
+			case IROpBinOp:
+				if user.Token != token.NEQ || !programArrayNonNilGuardIR(user, packagePath) {
+					return false
+				}
+				matched := false
+				for _, operand := range user.Args {
+					operandGlobal, operandIndex, element := programArrayElementIR(function, operand, packagePath)
+					if element && operandGlobal == global && operandIndex == index {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return visit(elementID)
+}
+
+func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps *goMapCompilation, functionPlan *FunctionPlan) error {
+	call := instruction.Call
+	if call == nil {
+		return semanticError(fset, instruction.Position, rejectProof, "call has no translated IR operands")
+	}
+	if external := call.ExternalFunction(); external != nil {
+		if operation, ok := kernelOperationForExternal(external, packagePath); ok && operation.receiver != nil {
+			var receiver *ValueIR
+			if len(call.Args) != 0 {
+				receiver = function.Value(call.Args[0])
+			} else if call.IsInvoke {
+				receiver = function.Value(call.Value)
+			}
+			pointer, proven := analysis.pointerAtIR(receiver, instruction)
+			state := analysis.stateBeforeIR[instruction]
+			if !proven || receiver == nil || pointer.kind != pointerKernel || pointer.kernel == nil ||
+				!pointer.trusted || !pointer.kernel.identifies(receiver.Type, packagePath) ||
+				!isNonNilValueIR(receiver, pointer, state) {
+				return semanticError(fset, instruction.Position, rejectProof, "kernel projection method requires a trusted, non-nil borrowed reference")
+			}
+		}
+	}
+	callee := objectCalleeForCall(module, function, instruction)
+	if err := validateSemanticKernelSocketExecutionIR(callee, packagePath, contract, module); err != nil {
+		return wrapSemanticError(fset, instruction.Position, rejectTarget, err)
+	}
+	if module != nil && module.Ownership != nil {
+		if ownership := module.Ownership.FunctionIRs[function]; ownership != nil {
+			if planned, ok := ownership.call(instruction); ok && planned.Kind == dynamicObjectFileReadAt &&
+				planned.Kfunc == "bpf_dynptr_from_xdp" && isObjectReaderAt(objectCalleeForCall(module, function, instruction), packagePath) {
+				return nil
+			}
+		}
+	}
+	if external := call.ExternalFunction(); external != nil && !isTimeAfterFuncExternal(external) {
+		if reason, unsupported := resolveTimeOperationExternal(external); unsupported {
+			return semanticError(fset, instruction.Position, rejectRuntime, reason)
+		}
+	}
+	if message := attachSpecificMethodViolationIR(objectCalleeForCall(module, function, instruction), contract, packagePath); message != "" {
+		return semanticError(fset, instruction.Position, rejectTarget, message)
+	}
+	global, _, programArrayInvocation := programArrayElementIR(function, call.Value, packagePath)
+	signature := call.Signature()
+	if signature == nil {
+		signature = call.CallSignature
+	}
+	if !call.IsInvoke && programArrayInvocation && global != nil && supportedProgramArraySignature(signature, packagePath) {
+		resource, planned := resources[global.Name]
+		if !planned || resource.kind != ebpf.ProgramArray || signature == nil {
+			return semanticError(fset, instruction.Position, rejectProof, "ProgramArray call requires a discovered static resource")
+		}
+		if len(call.Args) != signature.Params().Len() {
+			return semanticError(fset, instruction.Position, rejectProof, "ProgramArray call arguments do not match its statically declared function signature")
+		}
+		for index, id := range call.Args {
+			argument := function.Value(id)
+			if argument == nil || !types.AssignableTo(argument.Type, signature.Params().At(index).Type()) {
+				return semanticError(fset, instruction.Position, rejectProof, "ProgramArray call arguments do not match its statically declared function signature")
+			}
+		}
+		return nil
+	}
+	if async != nil && async.byTimerCallIR[instruction] != nil {
+		return nil
+	}
+	if constructor := fnvReceiver(instruction); constructor != nil {
+		if err := validateHasher(constructor, analysis); err != nil {
+			return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+		}
+		return nil
+	}
+	if handled, reason, err := validateSemanticStdlibCallIR(instruction, analysis); handled {
+		if err != nil {
+			return wrapSemanticError(fset, instruction.Position, reason, err)
+		}
+		return nil
+	}
+	if _, recursive := module.BoundedRecursionIR[instruction]; recursive {
+		return nil
+	}
+	if call.Builtin != "" {
+		switch call.Builtin {
+		case "append":
+			if err := validateSemanticAppendCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		case "Add":
+			if _, err := validateUnsafeAddCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		case "Slice":
+			if err := validateUnsafeSliceCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		case "SliceData":
+			if err := validateUnsafeSliceDataCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		case "complex", "real", "imag":
+			if err := validateComplexBuiltinIR(instruction); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
+			}
+			return nil
+		case "print", "println":
+			return nil
+		case "panic":
+			return semanticError(fset, instruction.Position, rejectRuntime, "panic or recover requires Go runtime semantics")
+		case "recover":
+			if recoverCallHasExplicitPanicPlanIR(instruction, functions) || recoverAlwaysReturnsNilIR(instruction, functions) && recoverResultUsesSupportedOperationsIR(instruction, functions) {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectRuntime, "recover requires Go panic and recovery semantics")
+		case "close":
+			if channels != nil && channels.closeOpsIR[instruction].ok {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectRuntime, "close requires a proven invocation-local buffered channel with no send that may execute after close")
+		case "delete":
+			if goMaps != nil && goMaps.supportsCallIR(instruction) {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectProof, "delete requires a finite local map identity and an assignable key")
+		case "len", "cap":
+			if len(call.Args) != 1 {
+				return semanticError(fset, instruction.Position, rejectProof, "built-in len or cap requires one argument")
+			}
+			argument := function.Value(call.Args[0])
+			if argument == nil {
+				return semanticError(fset, instruction.Position, rejectProof, "built-in len or cap has an invalid IR argument")
+			}
+			if call.Builtin == "len" {
+				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
+					if kind, ok := mapResourceType(global.Type, packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
+						return nil
+					}
+				}
+				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil &&
+					isProgramArrayType(global.Type, packagePath) {
+					resource, planned := resources[global.Name]
+					if planned && resource.kind == ebpf.ProgramArray && resource.maxEntries > 0 {
+						return nil
+					}
+					return semanticError(fset, instruction.Position, rejectProof,
+						"ProgramArray length requires a discovered resource with a positive static MaxEntries")
+				}
+			}
+			if _, ok := types.Unalias(argument.Type).Underlying().(*types.Map); ok {
+				if call.Builtin == "len" && goMaps != nil && goMaps.supportsCallIR(instruction) {
+					return nil
+				}
+				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
+					return semanticError(fset, instruction.Position, rejectImplementation, FormatError("len is unsupported for package-level ruraq maps").Error())
+				}
+				return semanticError(fset, instruction.Position, rejectProof, "len requires a finite local map identity")
+			}
+			if _, channel := channelTypeOf(argument.Type); channel {
+				if channels == nil || !channels.lengthsIR[instruction].ok {
+					return semanticError(fset, instruction.Position, rejectProof, "channel operand must resolve to one static buffered channel identity")
+				}
+				if call.Builtin == "len" && channels.lengthsIR[instruction].resource != nil && !supportsChannelSpinLock(contract.kind) {
+					return semanticError(fset, instruction.Position, rejectTarget, "len of a buffered channel requires XDP or TC because this target cannot use BPF spin locks")
+				}
+				return nil
+			}
+			if isStringType(argument.Type) {
+				if call.Builtin == "len" {
+					return nil
+				}
+				return semanticError(fset, instruction.Position, rejectImplementation, "cap is not defined for strings")
+			}
+			if argument.Kind == ValInstr && argument.Def != nil && argument.Def.Operation == IROpCall &&
+				argument.Def.Call != nil && isCommCallIR(argument.Def.Call.StaticCallee, argument.Def.Call.StaticExt, analysis) {
+				return nil
+			}
+			if _, bounded := boundedSliceLengthIR(argument, analysis, make(map[*ValueIR]bool)); bounded {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectProof, "slice length or capacity is not statically bounded")
+		case "clear":
+			if goMaps != nil && goMaps.supportsCallIR(instruction) {
+				return nil
+			}
+			if len(call.Args) == 1 && analysis.sizes != nil {
+				argument := function.Value(call.Args[0])
+				if _, fixed := localSliceMemoryLayoutOfIR(argument, analysis, analysis.sizes); fixed {
+					return nil
+				}
+			}
+			return semanticError(fset, instruction.Position, rejectProof, "built-in clear requires a pointer-free value with fixed local backing and proven bounds")
+		case "copy":
+			if _, _, ok := copySliceLayoutsOfIR(instruction, analysis); ok || semanticCopyFromBoundedStringIR(instruction, analysis) {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectProof, "built-in copy requires pointer-free slices with fixed local backing, proven bounds, and identical element types")
+		case "min", "max":
+			if instruction.Type == nil || !isInteger(instruction.Type) && !isStringType(instruction.Type) && !isFloat(instruction.Type) {
+				return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("built-in %s supports integer, bounded string, and float32/float64 values", call.Builtin))
+			}
+			for _, id := range call.Args {
+				argument := function.Value(id)
+				if argument == nil || !types.AssignableTo(argument.Type, instruction.Type) {
+					return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("built-in %s arguments must be assignable to the result type", call.Builtin))
+				}
+				if isStringType(instruction.Type) {
+					if _, bounded := boundedStringLengthIR(argument, analysis, make(map[*ValueIR]bool)); !bounded {
+						return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("built-in %s requires bounded string arguments", call.Builtin))
+					}
+				}
+			}
+			return nil
+		}
+		return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("built-in %s is outside the supported IR subset", call.Builtin))
+	}
+	if external := call.StaticExt; external != nil {
+		callee := objectCalleeForCall(module, function, instruction)
+		if isUnsafeSliceDataFunctionIR(external) {
+			if err := validateUnsafeSliceDataCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		}
+		if isUnsafeSliceFunctionIR(external) {
+			if err := validateUnsafeSliceCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		}
+		if isUnsafeFunctionIR(external) && external.Name == "Add" {
+			copy := *instruction
+			callCopy := *call
+			callCopy.Builtin = "Add"
+			copy.Call = &callCopy
+			if _, err := validateUnsafeAddCallIR(&copy, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		}
+		if syncName, ok := syncMutexOperationIR(call); ok && syncName != "" {
+			return nil
+		}
+		if fnvWidthIR(external) != 0 {
+			if err := validateHasher(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		}
+		if _, supported := resolveSlogOperationIR(external); supported || isSlogAttrConstructorIR(external) {
+			return nil
+		}
+		if _, supported := syncAtomicOperationObject(functionObject(external)); supported {
+			return nil
+		}
+		if isCompilerIntrinsic(external, packagePath) {
+			return nil
+		}
+		if isWriteStringIR(external) {
+			if len(call.Args) != 2 {
+				return semanticError(fset, instruction.Position, rejectProof, "io.WriteString requires a writer and a string")
+			}
+			text := function.Value(call.Args[1])
+			if text == nil || !isStringType(text.Type) || !boundedStringValueIR(text, analysis) {
+				return semanticError(fset, instruction.Position, rejectProof, "io.WriteString requires a statically bounded string")
+			}
+			return nil
+		}
+		if _, supported := resolveMapOperationIR(external, packagePath); supported ||
+			func() bool { _, ok := contract.contextRead(external, packagePath); return ok }() ||
+			func() bool { _, ok := resolveKernelSocketOpIR(callee, packagePath); return ok }() ||
+			func() bool { _, _, ok := resolveKptrMethodIR(callee, packagePath); return ok }() ||
+			taskOwnershipKfuncIR(callee, packagePath) != "" || func() bool { _, ok := effectKernelCallIR(external, packagePath); return ok }() {
+			return nil
+		}
+		return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("%s.%s has no IR semantic validator", external.PkgPath, external.Name))
+	}
+	if call.IsInvoke {
+		seen := make(map[*FunctionIR]bool)
+		for _, edge := range module.CallEdges {
+			if edge == nil || edge.CallSite != instruction || edge.Kind != CallInterface || edge.Callee == nil || seen[edge.Callee] {
+				continue
+			}
+			seen[edge.Callee] = true
+			if _, reachable := functions[edge.Callee]; !reachable {
+				return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(edge.Callee)))
+			}
+			if isUnsupportedGenericCallIR(edge.Callee) {
+				return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(edge.Callee)))
+			}
+			if err := validateIRCallArguments(module, function, instruction, edge.Callee, edge.Arguments, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+		}
+		if len(seen) == 0 {
+			return semanticError(fset, instruction.Position, rejectProof, "interface call has no statically resolved IR target")
+		}
+		return nil
+	}
+	if len(call.StaticTargets) > 1 {
+		return validateFiniteStaticCallTargetsIR(module, function, instruction, call, functions, fset, analysis)
+	}
+	target := call.StaticCallee
+	if target == nil {
+		target = staticFunctionTargetForCallIR(module, function, function.Value(call.Value), analysis, make(map[ValueID]bool))
+	}
+	if target == nil {
+		return semanticError(fset, instruction.Position, rejectProof, "callee has no statically proven FunctionIR target")
+	}
+	if _, reachable := functions[target]; !reachable {
+		return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(target)))
+	}
+	if isUnsupportedGenericCallIR(target) {
+		return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(target)))
+	}
+	if err := validateIRCallArguments(module, function, instruction, target, call.Args, analysis); err != nil {
+		return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+	}
+	return nil
+}
+
+func validateSemanticKernelSocketExecutionIR(callee objectCallee, packagePath string, contract programContract, module *ModuleIR) error {
+	var symbols []string
+	if operation, ok := resolveKernelSocketOpIR(callee, packagePath); ok {
+		switch operation {
+		case ksockOpDialUDP:
+			symbols = []string{"bpf_ksock_create", "bpf_ksock_connect"}
+		case ksockOpWrite:
+			symbols = []string{"bpf_ksock_send"}
+		case ksockOpRelease:
+			symbols = []string{"bpf_ksock_release"}
+		}
+	} else if method, elementType, ok := resolveKptrMethodIR(callee, packagePath); ok &&
+		method == kptrMethodAcquire && isContextType(elementType, packagePath, "KernelSocket") {
+		symbols = []string{"bpf_ksock_acquire"}
+	}
+	if len(symbols) == 0 {
+		return nil
+	}
+	entryName := "<entry>"
+	if module != nil && module.Entry != nil {
+		entryName = qualifiedFunctionIR(module.Entry)
+	}
+	for _, symbol := range symbols {
+		operation, ok := lookupKernelOperationContract(symbol)
+		if !ok {
+			return FormatError("no execution contract is registered for %s", symbol)
+		}
+		if err := validateKfuncExecutionContract(operation, contract, entryName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateFiniteStaticCallTargetsIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, call *CallCommonIR, functions map[*FunctionIR]struct{}, fset *token.FileSet, analysis *functionAnalysis) error {
+	if module == nil || function == nil || instruction == nil || call == nil || len(call.StaticTargets) < 2 {
+		return semanticError(fset, instruction.Position, rejectProof, "callee has no statically proven FunctionIR target")
+	}
+	if len(call.ExternalTargets) != 0 {
+		return semanticError(fset, instruction.Position, rejectProof, "call target set includes an external function without a supported static representation")
+	}
+	edges := make(map[*FunctionIR]*CallEdgeIR, len(call.StaticTargets))
+	for _, edge := range module.CallEdges {
+		if edge == nil || edge.CallSite != instruction || edge.Kind != CallDirect || edge.External || edge.Callee == nil {
+			continue
+		}
+		if _, duplicate := edges[edge.Callee]; duplicate {
+			return semanticError(fset, instruction.Position, rejectProof, "finite call target set contains a duplicate call edge")
+		}
+		edges[edge.Callee] = edge
+	}
+	if len(edges) != len(call.StaticTargets) {
+		return semanticError(fset, instruction.Position, rejectProof, "finite call target set has incomplete FunctionIR call edges")
+	}
+	seen := make(map[*FunctionIR]bool, len(call.StaticTargets))
+	for _, target := range call.StaticTargets {
+		if target == nil || seen[target] {
+			return semanticError(fset, instruction.Position, rejectProof, "finite call target set is incomplete or duplicated")
+		}
+		seen[target] = true
+		edge := edges[target]
+		if edge == nil {
+			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s has no matching static call edge", qualifiedFunctionIR(target)))
+		}
+		if _, reachable := functions[target]; !reachable {
+			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(target)))
+		}
+		if isUnsupportedGenericCallIR(target) {
+			return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(target)))
+		}
+		if err := validateIRCallArguments(module, function, instruction, target, edge.Arguments, analysis); err != nil {
+			return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+		}
+	}
+	return nil
+}
+
+func staticFunctionTargetForCallIR(module *ModuleIR, function *FunctionIR, value *ValueIR, analysis *functionAnalysis, seen map[ValueID]bool) *FunctionIR {
+	if function == nil || value == nil || seen[value.ID] {
+		return nil
+	}
+	seen[value.ID] = true
+	if value.Kind == ValFunc && value.Callee != nil {
+		return value.Callee
+	}
+	if module != nil {
+		if plan, ok := module.FunctionParameterIR[value]; ok && plan.Target != nil {
+			return plan.Target
+		}
+	}
+	if analysis != nil {
+		if plan, ok := analysis.functionParameterIR[value]; ok && plan.Target != nil {
+			return plan.Target
+		}
+	}
+	if value.Def == nil || len(value.Def.Args) == 0 {
+		return nil
+	}
+	switch value.Def.Operation {
+	case IROpMakeClosure:
+		return staticFunctionTargetForCallIR(module, function, function.Value(value.Def.Args[0]), analysis, seen)
+	case IROpChangeType, IROpConvert:
+		source := function.Value(value.Def.Args[0])
+		if isStaticFunctionValueConversionIR(source, value.Type) {
+			return staticFunctionTargetForCallIR(module, function, source, analysis, seen)
+		}
+	}
+	return nil
+}
+
+func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, target *FunctionIR, arguments []ValueID, analysis *functionAnalysis) error {
+	if function == nil || instruction == nil || target == nil || target.Signature == nil || analysis == nil {
+		return FormatError("call has incomplete IR signature or analysis")
+	}
+	for index, id := range arguments {
+		argument := function.Value(id)
+		parameterType := signatureArgumentType(target.Signature, index)
+		if argument == nil || parameterType == nil {
+			return FormatError("call arguments do not match the statically resolved function signature")
+		}
+		validationArguments := []*ValueIR{argument}
+		if index == 0 && instruction.Call != nil && instruction.Call.IsInvoke && instruction.Call.Value != NoValue {
+			if concreteValues, ok := semanticStaticInterfaceConcreteValuesIR(function, instruction.Call.Value, make(map[ValueID]bool)); ok {
+				var matching []*ValueIR
+				for _, concrete := range concreteValues {
+					if types.AssignableTo(concrete.Type, parameterType) {
+						matching = append(matching, concrete)
+					}
+				}
+				if len(matching) != 0 {
+					validationArguments = matching
+				}
+			}
+		}
+		assignable := types.AssignableTo(argument.Type, parameterType)
+		if !assignable && index == 0 && instruction.Call != nil && instruction.Call.IsInvoke && instruction.Call.Value != NoValue {
+			concreteTypes, resolved := semanticStaticInterfaceConcreteTypesIR(module, function, instruction.Call.Value, make(map[ValueID]bool))
+			if resolved {
+				for _, concreteType := range concreteTypes {
+					if types.AssignableTo(concreteType, parameterType) {
+						assignable = true
+						break
+					}
+				}
+			}
+		}
+		if !assignable {
+			return FormatError("call arguments do not match the statically resolved function signature")
+		}
+		for _, validatedArgument := range validationArguments {
+			if isStringType(parameterType) && !boundedStringValueIR(validatedArgument, analysis) {
+				return FormatError("string argument has no statically proven byte-length bound")
+			}
+			if semanticIsTaskProjectionPointer(parameterType) {
+				pointer, proven := analysis.pointerAtIR(validatedArgument, instruction)
+				state := analysis.stateBeforeIR[instruction]
+				if !proven || pointer.kind != pointerKernel || pointer.kernel == nil || !pointer.trusted ||
+					!pointer.kernel.identifies(parameterType, "ruraq.dev") ||
+					!isNonNilValueIR(validatedArgument, pointer, state) {
+					return FormatError("task projection argument requires a trusted, non-nil borrowed reference")
+				}
+				continue
+			}
+			if supportedStackPointerParameter(parameterType) {
+				pointer, ok := types.Unalias(parameterType).Underlying().(*types.Pointer)
+				if !ok {
+					return FormatError("stack pointer parameter has non-pointer type %s", parameterType)
+				}
+				if validatedArgument.Def != nil {
+					if _, kernelField := analysis.kernelFieldsIR[validatedArgument.Def]; kernelField {
+						return FormatError("kernel fields are read-only and their addresses cannot escape")
+					}
+				}
+				if !analysis.hasStackPointerIR(validatedArgument, instruction, analysis.sizes.Sizeof(pointer.Elem())) {
+					if target.Signature.Recv() != nil && index == 0 {
+						return FormatError("pointer receiver must reference proven non-nil local stack storage")
+					}
+					return FormatError("pointer argument must reference proven non-nil local stack storage")
+				}
+			}
+			if supportedSliceParameterType(parameterType) {
+				_, packet := analysis.packetViewForIR(validatedArgument.ID)
+				_, parameter := analysis.parameterSliceProofsIR[validatedArgument]
+				_, bounded := boundedSliceLengthIR(validatedArgument, analysis, make(map[*ValueIR]bool))
+				if !packet && !parameter && !bounded {
+					return FormatError("slice argument has no proven fixed local backing")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func semanticIsTaskProjectionPointer(typ types.Type) bool {
+	return taskProjection.identifies(typ, "ruraq.dev")
+}
+
+func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool) (dynamicSliceProofIR, bool) {
+	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil || len(phi.PhiEdges) == 0 || visiting[phi] {
+		return dynamicSliceProofIR{}, false
+	}
+	visiting[phi] = true
+	defer delete(visiting, phi)
+	var result dynamicSliceProofIR
+	for index, edge := range phi.PhiEdges {
+		value := function.Value(edge.Value)
+		proof, ok := semanticStaticSliceValueProofIR(function, value, analysis, visiting)
+		if !ok || proof.backing == NoValue || proof.element == nil || proof.length.min == nil || proof.length.max == nil ||
+			proof.capacity.min == nil || proof.capacity.max == nil || proof.startOffset.min == nil || proof.startOffset.max == nil ||
+			proof.backingEnd.min == nil || proof.backingEnd.max == nil {
+			return dynamicSliceProofIR{}, false
+		}
+		if index == 0 {
+			result = proof
+			continue
+		}
+		if result.backing != proof.backing || !types.Identical(types.Unalias(result.element), types.Unalias(proof.element)) ||
+			result.backingEnd.min.Cmp(proof.backingEnd.min) != 0 || result.backingEnd.max.Cmp(proof.backingEnd.max) != 0 {
+			return dynamicSliceProofIR{}, false
+		}
+		result.length.min = minBig(result.length.min, proof.length.min)
+		result.length.max = maxBig(result.length.max, proof.length.max)
+		result.capacity.min = minBig(result.capacity.min, proof.capacity.min)
+		result.capacity.max = maxBig(result.capacity.max, proof.capacity.max)
+		result.capacityUpper = max(result.capacityUpper, proof.capacityUpper)
+		result.startOffset.min = minBig(result.startOffset.min, proof.startOffset.min)
+		result.startOffset.max = maxBig(result.startOffset.max, proof.startOffset.max)
+	}
+	return result, true
+}
+
+func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool) (dynamicSliceProofIR, bool) {
+	if function == nil || value == nil || analysis == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	if layout, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); ok && layout.backing != NoValue {
+		start := big.NewInt(layout.offset)
+		capacity := big.NewInt(layout.capacity)
+		return dynamicSliceProofIR{
+			backing: layout.backing, element: layout.element,
+			low: exactRange(new(big.Int)), length: exactRange(big.NewInt(layout.length)), capacity: exactRange(capacity),
+			capacityUpper: layout.capacity, startOffset: exactRange(start),
+			backingEnd: exactRange(big.NewInt(layout.offset + layout.capacity)),
+		}, true
+	}
+	if value.Def == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	if proof, ok := analysis.dynamicSliceBoundsIR[value.Def]; ok {
+		return proof, true
+	}
+	if proof, ok := analysis.dynamicPhiSlicesIR[value.Def]; ok {
+		return proof, true
+	}
+	if value.Def.Operation == IROpPhi {
+		proof, ok := semanticStaticSlicePhiProofIR(function, value.Def, analysis, visiting)
+		if ok {
+			analysis.dynamicPhiSlicesIR[value.Def] = proof
+		}
+		return proof, ok
+	}
+	if proof, ok := analysis.dynamicAppendBoundsIR[value.Def]; ok {
+		return proof.result, true
+	}
+	return dynamicSliceProofIR{}, false
+}
+
+func semanticInterfaceValueHasResolvedCallTargetsIR(module *ModuleIR, function *FunctionIR, boxed *InstructionIR) bool {
+	if module == nil || function == nil || boxed == nil || boxed.Operation != IROpMakeInterface || boxed.ID == NoValue || len(boxed.Args) != 1 {
+		return false
+	}
+	concrete := function.Value(boxed.Args[0])
+	if concrete == nil || !supportedInterfaceConcreteValue(concrete.Type) {
+		return false
+	}
+	return semanticResolvedInterfaceUsesIR(module, function, boxed.ID, make(map[ValueID]bool))
+}
+
+func semanticResolvedInterfaceUsesIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
+	if module == nil || function == nil || id == NoValue || visiting[id] {
+		return false
+	}
+	value := function.Value(id)
+	if value == nil || len(value.Users) == 0 {
+		return false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	for _, user := range value.Users {
+		if user == nil {
+			return false
+		}
+		switch user.Operation {
+		case IROpPhi:
+			found := false
+			for _, edge := range user.PhiEdges {
+				found = found || edge.Value == id
+			}
+			if !found || !isInterfaceType(user.Type) || !semanticResolvedInterfaceUsesIR(module, function, user.ID, visiting) {
+				return false
+			}
+		case IROpChangeInterface:
+			if !semanticResolvedInterfaceUsesIR(module, function, user.ID, visiting) {
+				return false
+			}
+		case IROpCall:
+			call := user.Call
+			if call == nil || !call.IsInvoke || call.Value != id || len(call.StaticTargets) == 0 || len(call.ExternalTargets) != 0 {
+				return false
+			}
+			seen := make(map[*FunctionIR]bool, len(call.StaticTargets))
+			for _, edge := range module.CallEdges {
+				if edge == nil || edge.CallSite != user || edge.Kind != CallInterface {
+					continue
+				}
+				if edge.External || edge.Callee == nil || seen[edge.Callee] || !slices.Contains(call.StaticTargets, edge.Callee) {
+					return false
+				}
+				seen[edge.Callee] = true
+			}
+			if len(seen) != len(call.StaticTargets) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func attachSpecificMethodViolationIR(callee objectCallee, contract programContract, packagePath string) string {
+	if callee.Signature == nil || callee.Signature.Recv() == nil || callee.PkgPath != packagePath {
+		return ""
+	}
+	receiver := callee.Signature.Recv().Type()
+	switch {
+	case contract.context == "SockAddr" && isContextType(receiver, packagePath, "SockAddr") && callee.Name == "SetAddrPort":
+		switch contract.id {
+		case contractCgroupBind4, contractCgroupBind6,
+			contractCgroupConnect4, contractCgroupConnect6,
+			contractCgroupSendMsg4, contractCgroupSendMsg6,
+			contractCgroupRecvMsg4, contractCgroupRecvMsg6:
+			return ""
+		default:
+			return "SetAddrPort is not writable in //ruraq:section " + contract.section
+		}
+	case contract.context == "SockOpt" && isContextType(receiver, packagePath, "SockOpt") && callee.Name == "SetRetVal":
+		if contract.id == contractCgroupGetSockOpt {
+			return ""
+		}
+		return "SetRetVal is only valid in //ruraq:section cgroup/getsockopt"
+	default:
+		return ""
+	}
+}
+
+func validateKernelProjectionSignature(signature *types.Signature, packagePath string) error {
+	if signature == nil {
+		return nil
+	}
+	if receiver := signature.Recv(); receiver != nil && isKernelProjectionValueType(receiver.Type(), packagePath) {
+		return FormatError("KernelType projection receiver %s must be a pointer", receiver.Type())
+	}
+	for index := range signature.Params().Len() {
+		parameter := signature.Params().At(index)
+		if isKernelProjectionValueType(parameter.Type(), packagePath) {
+			return FormatError("KernelType projection parameter %s must be a pointer", parameter.Type())
+		}
+	}
+	for index := range signature.Results().Len() {
+		result := signature.Results().At(index)
+		if isKernelProjectionValueType(result.Type(), packagePath) {
+			return FormatError("KernelType projection result %s cannot be returned by value", result.Type())
+		}
+	}
+	return nil
+}
+
+func isKernelProjectionValueType(typ types.Type, packagePath string) bool {
+	if typ == nil {
+		return false
+	}
+	if _, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
+		return false
+	}
+	return isKernelTypeProjectionType(typ, packagePath)
+}
+
+// errnoResult accepts only errors whose concrete type is known on every path.
+// In particular, the compiler's other error tags have no kernel return ABI.
+func semanticFunctionIRIdentity(function *FunctionIR) (string, string, *types.Signature) {
+	for current := function; current != nil; current = current.Origin {
+		if current.Object != nil {
+			object := current.Object
+			if object.Pkg() != nil {
+				return object.Pkg().Path(), object.Name(), current.Signature
+			}
+		}
+		if current.OriginExt != nil {
+			return current.OriginExt.PkgPath, current.OriginExt.Name, current.OriginExt.Signature
+		}
+		if current.PkgPath != "" || current.Name != "" {
+			return current.PkgPath, current.Name, current.Signature
+		}
+	}
+	return "", "", nil
+}
+
+func semanticCallIRIdentity(call *CallCommonIR) (string, string, *types.Signature) {
+	if call == nil {
+		return "", "", nil
+	}
+	if external := call.StaticExt; external != nil {
+		for current := external; current != nil; current = current.Origin {
+			if current.PkgPath != "" || current.Name != "" {
+				return current.PkgPath, current.Name, current.Signature
+			}
+		}
+	}
+	return semanticFunctionIRIdentity(call.StaticCallee)
+}
+
+func semanticCallIsIR(call *CallCommonIR, packagePath, name string) bool {
+	pkgPath, functionName, _ := semanticCallIRIdentity(call)
+	return pkgPath == packagePath && functionName == name
+}
+
+func semanticTCContextRedirectIR(call *CallCommonIR, packagePath string) bool {
+	pkgPath, name, signature := semanticCallIRIdentity(call)
+	if name != "Redirect" || pkgPath != packagePath || signature == nil || signature.Recv() == nil {
+		return false
+	}
+	receiver := signature.Recv().Type()
+	if isContextType(receiver, packagePath, "tcPacket") {
+		return true
+	}
+	for _, candidate := range programContracts() {
+		if (candidate.kind == ebpf.SchedCLS || candidate.kind == ebpf.SchedACT) &&
+			candidate.contextClass == contextSKB && isContextType(receiver, packagePath, candidate.context) {
+			return true
+		}
+	}
+	return false
+}
+
+func preservesDecisionIR(function *FunctionIR, result, previous ValueID) bool {
+	boxed := function.Value(result)
+	if boxed == nil || boxed.Def == nil || boxed.Def.Operation != IROpMakeInterface || len(boxed.Def.Args) != 1 {
+		return false
+	}
+	converted := function.Value(boxed.Def.Args[0])
+	if converted == nil || !isSyscallErrnoType(converted.Type) || converted.Def == nil ||
+		converted.Def.Operation != IROpConvert || len(converted.Def.Args) != 1 {
+		return false
+	}
+	negated := function.Value(converted.Def.Args[0])
+	return negated != nil && negated.Def != nil && negated.Def.Operation == IROpUnOp &&
+		negated.Def.Token == token.SUB && len(negated.Def.Args) == 1 && negated.Def.Args[0] == previous
+}
+
+func semanticErrnoResultIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
+		return false
+	}
+	if seen[id] {
+		return true
+	}
+	seen[id] = true
+	value := function.Value(id)
+	if value == nil {
+		return false
+	}
+	if value.Kind == ValConst {
+		return value.Const == nil
+	}
+	if value.Def == nil {
+		return false
+	}
+	switch value.Def.Operation {
+	case IROpMakeInterface:
+		if len(value.Def.Args) != 1 {
+			return false
+		}
+		concrete := function.Value(value.Def.Args[0])
+		if concrete == nil || !isSyscallErrnoType(concrete.Type) {
+			return false
+		}
+		if concrete.Kind == ValConst {
+			number, ok := constant.Uint64Val(concrete.Const)
+			return ok && number <= 4095
+		}
+		return true
+	case IROpUnOp:
+		if value.Def.Token != token.MUL || len(value.Def.Args) != 1 {
+			return false
+		}
+		slot := function.Value(value.Def.Args[0])
+		if slot == nil || slot.Def == nil || slot.Def.Operation != IROpAlloc || slot.Def.Heap {
+			return false
+		}
+		for _, use := range slot.Users {
+			switch use.Operation {
+			case IROpStore:
+				if len(use.Args) != 2 || use.Args[0] != slot.ID || !semanticErrnoResultIR(function, use.Args[1], seen) {
+					return false
+				}
+			case IROpUnOp:
+				if use.Token != token.MUL {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	case IROpPhi:
+		if len(value.Def.PhiEdges) == 0 {
+			return false
+		}
+		for _, edge := range value.Def.PhiEdges {
+			if !semanticErrnoResultIR(function, edge.Value, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, blocks []*BlockIR, packagePath string, fset *token.FileSet, contract programContract, analysis *functionAnalysis) error {
+	if function == nil || returned == nil || returned.Operation != IROpReturn {
+		return nil
+	}
+	position := returned.Position
+	if contract.observes() {
+		if len(returned.Args) != 0 {
+			return semanticError(fset, position, rejectTarget, "observation entry must have no return value")
+		}
+		return nil
+	}
+	if len(returned.Args) == 0 {
+		return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s entry must return a value", contract.section))
+	}
+	result := function.Value(returned.Args[0])
+	if result == nil {
+		return semanticError(fset, position, rejectProof, "entry return value is missing from semantic IR")
+	}
+	if contract.returnsErrno() && !semanticErrnoResultIR(function, returned.Args[0], make(map[ValueID]bool)) {
+		return semanticError(fset, position, rejectTarget, "entry error must be nil or syscall.Errno in the Linux errno range")
+	}
+	if len(returned.Args) == 1 && isBool(result.Type) {
+		return nil
+	}
+	rangeAtReturn := func(id ValueID) integerRange {
+		if analysis == nil {
+			return integerRange{}
+		}
+		return analysis.rangeBeforeIR(returned, id)
+	}
+	switch contract.returns {
+	case returnLSMMac:
+		priorIndex := len(function.Params) - 1
+		if contract.abiPlan != nil && contract.abiPlan.priorVerdict >= 0 {
+			priorIndex = contract.abiPlan.priorVerdict
+		}
+		if priorIndex < 0 || priorIndex >= len(function.Params) {
+			return semanticError(fset, position, rejectProof, "LSM entry is missing the previous decision parameter")
+		}
+		previous := function.Params[priorIndex]
+		if preservesDecisionIR(function, returned.Args[0], previous) {
+			return nil
+		}
+		if !isZeroRange(rangeAtReturn(previous)) {
+			return semanticError(fset, position, rejectProof, "LSM entry must preserve a nonzero previous decision")
+		}
+	case returnLSMCgroup:
+		bounds := rangeAtReturn(returned.Args[0])
+		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 1 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.section))
+		}
+	case returnFlowDissector:
+		if result.Kind != ValConst || result.Const == nil {
+			return semanticError(fset, position, rejectTarget, "flow dissector result must be a known parse or rejection verdict")
+		}
+		verdict, _ := constant.Int64Val(result.Const)
+		if verdict != 0 && verdict != 2 {
+			return semanticError(fset, position, rejectTarget, "flow dissector result must be FlowParsed or FlowReject")
+		}
+		if verdict == 0 && !flowKeysSetBeforeIR(returned, blocks, packagePath) {
+			return semanticError(fset, position, rejectProof, "successful flow dissection requires a proven SetIPv4Flow call")
+		}
+	case returnTCX, returnNetkit:
+		if result.Def != nil && result.Def.Operation == IROpCall && semanticTCContextRedirectIR(result.Def.Call, packagePath) {
+			return nil
+		}
+		bounds := rangeAtReturn(returned.Args[0])
+		if bounds.min == nil || bounds.max == nil || !bounds.min.IsInt64() || !bounds.max.IsInt64() {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be one of -1, 0, 2, or 7", contract.section))
+		}
+		minVal, maxVal := bounds.min.Int64(), bounds.max.Int64()
+		for value := minVal; value <= maxVal; value++ {
+			if value != -1 && value != 0 && value != 2 && value != 7 {
+				return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven to be one of -1, 0, 2, or 7", contract.section))
+			}
+		}
+	case returnSocketFilter:
+		bounds := rangeAtReturn(returned.Args[0])
+		if bounds.min == nil || bounds.min.Sign() < 0 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be proven non-negative", contract.section))
+		}
+	case returnCgroupAllowDeny, returnSocketVerdict:
+		bounds := rangeAtReturn(returned.Args[0])
+		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 1 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.section))
+		}
+	case returnCgroupEgress, returnCgroupBind:
+		bounds := rangeAtReturn(returned.Args[0])
+		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 3 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 3]", contract.section))
+		}
+	case returnStreamParser, returnFmodret, returnAny:
+		// Any scalar value of the entry result type is permitted.
+	}
+	return nil
+}
+
+func flowKeysSetBeforeIR(returned *InstructionIR, blocks []*BlockIR, packagePath string) bool {
+	if returned == nil || returned.Block == nil {
+		return false
+	}
+	for _, block := range blocks {
+		if block == nil || !block.Dominates(returned.Block) {
+			continue
+		}
+		for _, instruction := range block.Instructions {
+			if instruction == returned {
+				break
+			}
+			if instruction.Operation == IROpCall && semanticCallIsIR(instruction.Call, packagePath, "SetIPv4Flow") {
+				signature := instruction.Call.StaticCallee
+				if signature != nil && signature.Signature != nil && signature.Signature.Recv() != nil &&
+					isContextType(signature.Signature.Recv().Type(), packagePath, "FlowDissector") {
+					return true
+				}
+				if instruction.Call.StaticExt != nil && instruction.Call.StaticExt.Signature != nil &&
+					instruction.Call.StaticExt.Signature.Recv() != nil &&
+					isContextType(instruction.Call.StaticExt.Signature.Recv().Type(), packagePath, "FlowDissector") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *functionAnalysis) (bool, rejectionReason, error) {
+	if instruction == nil || (instruction.Operation != IROpCall && instruction.Operation != IROpDefer) || instruction.Call == nil ||
+		instruction.Block == nil || instruction.Block.Function == nil {
+		return false, 0, nil
+	}
+	call := instruction.Call
+	external := call.ExternalFunction()
+	if external == nil {
+		return false, 0, nil
+	}
+	function := instruction.Block.Function
+	argument := func(index int) *ValueIR {
+		if index < 0 || index >= len(call.Args) {
+			return nil
+		}
+		return function.Value(call.Args[index])
+	}
+
+	if isStringsFunctionIR(external) {
+		if _, supported := resolveStringSequenceOperationIR(external); !supported {
+			return true, rejectImplementation, FormatError("strings.%s is outside the supported bounded string subset", external.Name)
+		}
+		return true, rejectProof, validateStringSequenceCallIR(instruction, analysis)
+	}
+	if external.PkgPath == "log/slog" {
+		if isSlogAttrConstructorIR(external) {
+			return true, rejectProof, nil
+		}
+		if operation, supported := resolveSlogOperationIR(external); supported {
+			_, err := planSlogCallIR(instruction, operation, analysis)
+			return true, rejectProof, err
+		}
+		if external.Name == "New" || external.Name == "SetDefault" {
+			return true, rejectRuntime, FormatError("log/slog.%s requires Go runtime semantics", external.Name)
+		}
+		return true, rejectImplementation, FormatError("log/slog.%s is outside the supported logging subset", external.Name)
+	}
+	if (external.PkgPath == "fmt" || external.PkgPath == "log") &&
+		(external.Name == "Print" || external.Name == "Println" || external.Name == "Printf") {
+		return true, rejectRuntime, FormatError("%s.%s requires Go runtime semantics; use log/slog or println", external.PkgPath, external.Name)
+	}
+	if external.PkgPath == "time" {
+		if _, supported := resolveTimeStdlibOperationIR(external); !supported {
+			return true, rejectRuntime, FormatError("time.%s requires Go runtime semantics", external.Name)
+		}
+	}
+	if isExternalPackageFunction(external, "net/netip") {
+		return true, rejectProof, validateNetipCall(instruction)
+	}
+	if external.PkgPath == "context" {
+		switch external.Name {
+		case "Background":
+			return true, rejectProof, nil
+		case "TODO":
+			return true, rejectProof, FormatError("slog.LogAttrs context must be nil or context.Background() in eBPF")
+		}
+	}
+	if isExternalPackageFunction(external, "errors") {
+		if external.Name != "Is" {
+			return true, rejectImplementation, FormatError("errors.%s is outside the supported closed error subset", external.Name)
+		}
+		left, right := argument(0), argument(1)
+		if len(call.Args) != 2 || left == nil || right == nil || !isErrorType(left.Type) || !isErrorType(right.Type) {
+			return true, rejectProof, FormatError("errors.Is requires two error arguments")
+		}
+		return true, rejectProof, nil
+	}
+	if isExternalPackageFunction(external, "math/bits") {
+		operation, supported := resolveStdlibOperationIR(external)
+		if !supported {
+			return true, rejectImplementation, FormatError("math/bits.%s is outside the supported computational subset", external.Name)
+		}
+		want := 1
+		if operation.operation == stdlibRotateLeft {
+			want = 2
+		}
+		if len(call.Args) != want {
+			return true, rejectProof, FormatError("math/bits call has %d arguments; want %d", len(call.Args), want)
+		}
+		input := argument(0)
+		signature := call.Signature()
+		if signature == nil || input == nil || !types.AssignableTo(input.Type, signature.Params().At(0).Type()) {
+			return true, rejectProof, FormatError("math/bits input is not assignable to its declared parameter")
+		}
+		if operation.operation == stdlibRotateLeft {
+			count := argument(1)
+			if count == nil || !types.AssignableTo(count.Type, types.Typ[types.Int]) {
+				return true, rejectProof, FormatError("math/bits rotate count is not assignable to int")
+			}
+		}
+		return true, rejectProof, nil
+	}
+	if isMathFloatBitsFunction(external.Object) {
+		argumentTypes := make([]types.Type, len(call.Args))
+		for index, id := range call.Args {
+			value := function.Value(id)
+			if value == nil {
+				return true, rejectProof, FormatError("math floating-point bit conversion has an invalid IR operand")
+			}
+			argumentTypes[index] = value.Type
+		}
+		return true, rejectProof, validateFloatBitsCall(external.Object, argumentTypes, instruction.Type)
+	}
+	if operation, supported := resolveMathRandV2OperationIR(external); supported {
+		want := 0
+		if operation.bounded {
+			want = 1
+		}
+		if len(call.Args) != want || instruction.Type == nil ||
+			!types.Identical(types.Unalias(instruction.Type), types.Unalias(external.Signature.Results().At(0).Type())) {
+			return true, rejectProof, FormatError("math/rand/v2.%s has an invalid signature", operation.name)
+		}
+		if operation.bounded {
+			bounds := analysis.rangeBeforeIR(instruction, call.Args[0])
+			if bounds.min == nil || bounds.min.Sign() <= 0 {
+				return true, rejectProof, FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
+			}
+		}
+		return true, rejectProof, nil
+	}
+	if operation, supported := resolveTimeStdlibOperationIR(external); supported {
+		signature := call.Signature()
+		if signature == nil {
+			return true, rejectImplementation, FormatError("time.%s has no checked signature", external.Name)
+		}
+		want := signature.Params().Len()
+		if signature.Recv() != nil {
+			want++
+		}
+		if len(call.Args) != want {
+			return true, rejectImplementation, FormatError("time.%s has %d arguments; want %d", external.Name, len(call.Args), want)
+		}
+		resultType := instruction.Type
+		if operation == timeStdlibNow && !isTimeTimeType(resultType) ||
+			(operation == timeStdlibSince || operation == timeStdlibSub || operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isTimeDurationType(resultType) ||
+			operation == timeStdlibAdd && !isTimeTimeType(resultType) ||
+			(operation == timeStdlibBefore || operation == timeStdlibAfter || operation == timeStdlibEqual) && !types.Identical(types.Unalias(resultType), types.Typ[types.Bool]) {
+			return true, rejectImplementation, FormatError("time.%s has an unsupported result type", external.Name)
+		}
+		return true, rejectImplementation, nil
+	}
+	if isExternalPackageFunction(external, "encoding/binary") {
+		call := instruction
+		if instruction.Operation == IROpDefer {
+			copy := *instruction
+			copy.Operation = IROpCall
+			call = &copy
+		}
+		return true, rejectProof, validateBinaryEndianCall(call, analysis)
+	}
+	if isBytesFunctionIR(external) {
+		if _, supported := resolveByteSliceOperationIR(external); !supported {
+			return true, rejectImplementation, FormatError("bytes.%s is outside the supported slice comparison subset", external.Name)
+		}
+		return true, rejectProof, validateByteSliceCall(instruction, analysis)
+	}
+	if operation := sequenceOpIR(external); operation != "" {
+		_, _, err := sequenceBounds(instruction, operation, analysis)
+		return true, rejectProof, err
+	}
+	if fnvWidthIR(external) != 0 {
+		return true, rejectProof, validateHasher(instruction, analysis)
+	}
+	return false, 0, nil
+}
+
+func validateComplexBuiltinIR(instruction *InstructionIR) error {
+	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil || instruction.Block == nil || instruction.Block.Function == nil {
+		return FormatError("complex builtin has no complete MIR call")
+	}
+	function := instruction.Block.Function
+	args := instruction.Call.Args
+	switch instruction.Call.Builtin {
+	case "complex":
+		if len(args) != 2 {
+			return FormatError("complex requires two matching float32 or float64 arguments")
+		}
+		left, right := function.Value(args[0]), function.Value(args[1])
+		if left == nil || right == nil || !isFloat(left.Type) || !isFloat(right.Type) ||
+			!types.Identical(types.Unalias(left.Type), types.Unalias(right.Type)) || !isComplex(instruction.Type) ||
+			complexComponentWidth(instruction.Type) != scalarWidth(left.Type) {
+			return FormatError("complex requires two matching float32 or float64 arguments")
+		}
+	case "real", "imag":
+		if len(args) != 1 {
+			return FormatError("%s requires one complex argument", instruction.Call.Builtin)
+		}
+		value := function.Value(args[0])
+		if value == nil || !isComplex(value.Type) || !isFloat(instruction.Type) ||
+			complexComponentWidth(value.Type) != scalarWidth(instruction.Type) {
+			return FormatError("%s requires a complex argument and matching float result", instruction.Call.Builtin)
+		}
+	default:
+		return FormatError("unsupported complex builtin %q", instruction.Call.Builtin)
+	}
+	return nil
+}
+
+func resolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool) {
+	if operation, ok := syncAtomicOperationObject(functionObject(function)); ok {
+		name := "sync/atomic." + string(operation)
+		return semanticOperation{
+			reason: name + " requires sequentially consistent ordering, which the selected BPF target does not guarantee",
+		}, true
+	}
+	if operation, ok := resolveTimeOperationExternal(function); ok {
+		return semanticOperation{reason: operation}, true
+	}
+	if function == nil {
+		return semanticOperation{}, false
+	}
+	switch function.PkgPath {
+	case "context":
+		if function.Name == "TODO" {
+			return semanticOperation{reason: "slog.LogAttrs context must be nil or context.Background() in eBPF"}, true
+		}
+	case "log/slog":
+		if function.Name == "New" || function.Name == "SetDefault" {
+			return semanticOperation{reason: "log/slog." + function.Name + " requires Go runtime semantics"}, true
+		}
+	case "fmt", "log":
+		if function.Name == "Print" || function.Name == "Println" || function.Name == "Printf" {
+			return semanticOperation{reason: function.PkgPath + "." + function.Name + " requires Go runtime semantics; use log/slog or println"}, true
+		}
+	}
+	return semanticOperation{}, false
+}
+
+func functionObject(function *ExternalFunc) *types.Func {
+	if function == nil {
+		return nil
+	}
+	return function.Object
+}
+
+func isSupportedClosureIR(function *FunctionIR) bool {
+	if function == nil || function.Signature == nil || function.Signature.Variadic() {
+		return false
+	}
+	if isBoundMethodThunkIR(function) {
+		return true
+	}
+	if _, ok := function.Syntax.(*ast.FuncLit); !ok {
+		return false
+	}
+	for _, freevarID := range function.FreeVars {
+		freevar := function.Value(freevarID)
+		if freevar == nil {
+			return false
+		}
+		pointer, ok := types.Unalias(freevar.Type).Underlying().(*types.Pointer)
+		if !ok || !isMemoryType(pointer.Elem()) {
+			return false
+		}
+		for _, user := range freevar.Users {
+			if user == nil {
+				return false
+			}
+			switch user.Operation {
+			case IROpUnOp:
+				if user.Token != token.MUL || len(user.Args) == 0 || user.Args[0] != freevar.ID || !isMemoryType(user.Type) ||
+					!types.Identical(types.Unalias(user.Type), types.Unalias(pointer.Elem())) {
+					return false
+				}
+			case IROpStore:
+				if len(user.Args) < 2 || user.Args[0] != freevar.ID {
+					return false
+				}
+				stored := function.Value(user.Args[1])
+				if stored == nil || !isMemoryType(stored.Type) || !types.AssignableTo(stored.Type, pointer.Elem()) {
+					return false
+				}
+			case IROpFieldAddr:
+				structure, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Struct)
+				if len(user.Args) == 0 || user.Args[0] != freevar.ID || !ok || user.FieldIdx < 0 || user.FieldIdx >= structure.NumFields() ||
+					!isMemoryType(structure.Field(user.FieldIdx).Type()) {
+					return false
+				}
+			case IROpIndexAddr:
+				array, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Array)
+				if len(user.Args) == 0 || user.Args[0] != freevar.ID || !ok || !isMemoryType(array.Elem()) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSupportedClosureFreeVarIR(function *FunctionIR, freevar *ValueIR) bool {
+	if function == nil || freevar == nil || !isSupportedClosureIR(function) {
+		return false
+	}
+	for _, candidate := range function.FreeVars {
+		if candidate == freevar.ID {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsupportedGenericCallIR(function *FunctionIR) bool {
+	if function == nil || function.Signature == nil {
+		return true
+	}
+	if len(function.TypeArgs) == 0 {
+		return function.TypeParams != nil && function.TypeParams.Len() != 0 || typeContainsTypeParam(function.Signature, make(map[types.Type]bool))
+	}
+	origin := function.Origin
+	if origin == nil || origin.Signature == nil || origin.TypeParams == nil || origin.TypeParams.Len() != len(function.TypeArgs) {
+		return true
+	}
+	for _, typeArgument := range function.TypeArgs {
+		if typeContainsTypeParam(typeArgument, make(map[types.Type]bool)) {
+			return true
+		}
+	}
+	return typeContainsTypeParam(function.Signature, make(map[types.Type]bool))
+}
+
+func typeContainsTypeParam(typ types.Type, seen map[types.Type]bool) bool {
+	if typ == nil || seen[typ] {
+		return false
+	}
+	seen[typ] = true
+	switch typ := types.Unalias(typ).(type) {
+	case *types.TypeParam:
+		return true
+	case *types.Named:
+		for index := range typ.TypeArgs().Len() {
+			if typeContainsTypeParam(typ.TypeArgs().At(index), seen) {
+				return true
+			}
+		}
+		return typeContainsTypeParam(typ.Underlying(), seen)
+	case *types.Pointer:
+		return typeContainsTypeParam(typ.Elem(), seen)
+	case *types.Array:
+		return typeContainsTypeParam(typ.Elem(), seen)
+	case *types.Slice:
+		return typeContainsTypeParam(typ.Elem(), seen)
+	case *types.Map:
+		return typeContainsTypeParam(typ.Key(), seen) || typeContainsTypeParam(typ.Elem(), seen)
+	case *types.Chan:
+		return typeContainsTypeParam(typ.Elem(), seen)
+	case *types.Struct:
+		for index := range typ.NumFields() {
+			if typeContainsTypeParam(typ.Field(index).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Tuple:
+		for index := range typ.Len() {
+			if typeContainsTypeParam(typ.At(index).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Signature:
+		return typ.Recv() != nil && typeContainsTypeParam(typ.Recv().Type(), seen) ||
+			typeContainsTypeParam(typ.Params(), seen) || typeContainsTypeParam(typ.Results(), seen)
+	case *types.Interface:
+		for index := range typ.NumMethods() {
+			if typeContainsTypeParam(typ.Method(index).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Union:
+		for index := range typ.Len() {
+			if typeContainsTypeParam(typ.Term(index).Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sourceFileContextError(path, message string) error {
+	fset := token.NewFileSet()
+	file := fset.AddFile(path, -1, 1)
+	return sourceError(fset, file.Pos(0), message)
+}
+
+func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, ruraqPackagePath string, channels *channelCompilation, globalLayouts ...*globalLayout) error {
+	if instruction == nil || instruction.Block == nil || instruction.Block.Function == nil {
+		return nil
+	}
+	function := instruction.Block.Function
+	var global *GlobalIR
+	switch instruction.Operation {
+	case IROpUnOp:
+		if instruction.Token != token.MUL || len(instruction.Args) != 1 {
+			break
+		}
+		global, _, _ = globalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool))
+		if isMapDescriptorIR(global, ruraqPackagePath) {
+			return nil
+		}
+		if _, isSentinel := sentinelErrorCodeIR(global, ruraqPackagePath); isSentinel {
+			return nil
+		}
+		if channels != nil && channels.resolveIR(function, instruction.ID).ok {
+			return nil
+		}
+	case IROpStore:
+		if len(instruction.Args) < 2 {
+			break
+		}
+		global, _, _ = globalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool))
+		stored := function.Value(instruction.Args[1])
+		if global != nil && stored != nil && isNetipType(stored.Type) {
+			return semanticError(fset, instruction.Position, rejectProof, "cannot reassign a static netip initializer")
+		}
+	}
+	if global == nil {
+		return nil
+	}
+	if isMapDescriptorIR(global, ruraqPackagePath) {
+		return nil
+	}
+	if len(globalLayouts) != 0 && globalLayouts[0] != nil {
+		if _, supported := globalLayouts[0].addressIR(global); supported {
+			return nil
+		}
+	}
+	return semanticError(fset, instruction.Position, rejectRuntime, fmt.Sprintf("ordinary package variable %s depends on package initialization and is not supported; use a constant", global.Name))
+}
+
+func validateLocalFunctionIR(module *ModuleIR, function *FunctionIR, fset *token.FileSet) error {
+	if function == nil || function.Signature == nil {
+		return semanticError(fset, token.NoPos, rejectProof, "called FunctionIR has no signature")
+	}
+	allowed := syntacticallyCalledFunctionParametersIR(function)
+	if module != nil {
+		for index, parameterID := range function.Params {
+			parameter := function.Value(parameterID)
+			if parameter == nil {
+				continue
+			}
+			_, callbackParameter := module.FunctionParameterIR[parameter]
+			if module.InterfaceParamIR[parameter] != nil || callbackParameter {
+				if allowed == nil {
+					allowed = make(map[int]bool)
+				}
+				allowed[index] = true
+			}
+		}
+	}
+	if !semanticXDPFragmentReadAtIntrinsicIR(module, function) {
+		if err := currentBPF.subprogram.validateSubprogramSignatureWithFunctionParameters(function.Signature, allowed); err != nil {
+			return wrapSemanticError(fset, function.Pos, rejectImplementation, err)
+		}
+	}
+	if function.Syntax == nil && !isStaticMethodExpressionThunkIR(function) && !isBoundMethodThunkIR(function) {
+		return sourceError(fset, function.Pos, "called function source is unavailable")
+	}
+	return nil
+}
+
+func semanticXDPFragmentReadAtIntrinsicIR(module *ModuleIR, function *FunctionIR) bool {
+	if module == nil || function == nil || function.Signature == nil || function.Signature.Recv() == nil || function.Object == nil {
+		return false
+	}
+	callee := objectCallee{
+		PkgPath:   function.PkgPath,
+		Name:      function.Name,
+		Signature: function.Signature,
+		Object:    function.Object,
+	}
+	if !isObjectReaderAt(callee, function.PkgPath) || !isContextType(function.Signature.Recv().Type(), function.PkgPath, "fragmentReader") {
+		return false
+	}
+	found := false
+	for _, edge := range module.CallEdges {
+		if edge == nil || edge.Callee != function {
+			continue
+		}
+		if edge.Caller == nil || edge.CallSite == nil || !xdpFragmentReadAtCallIR(edge.Caller, edge.CallSite) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func syntacticallyCalledFunctionParametersIR(function *FunctionIR) map[int]bool {
+	parameters := make(map[int]bool)
+	if function == nil {
+		return parameters
+	}
+	for index, parameterID := range function.Params {
+		parameter := function.Value(parameterID)
+		if parameter == nil {
+			continue
+		}
+		if _, ok := types.Unalias(parameter.Type).Underlying().(*types.Signature); !ok {
+			continue
+		}
+		called, valid := false, true
+		for _, user := range parameter.Users {
+			if user == nil || user.Operation != IROpCall || user.Call == nil {
+				valid = false
+				break
+			}
+			if user.Call.Value != parameterID {
+				valid = false
+				break
+			}
+			called = true
+		}
+		if valid && called {
+			parameters[index] = true
+		}
+	}
+	return parameters
+}
+
+func isStaticMethodExpressionThunkIR(function *FunctionIR) bool {
+	if function == nil || function.Signature == nil ||
+		!strings.HasPrefix(function.Synthetic, "thunk for func ") || function.Signature.Recv() != nil ||
+		len(function.TypeArgs) != 0 || len(function.FreeVars) != 0 || len(function.Blocks) != 1 {
+		return false
+	}
+	block := function.Blocks[0]
+	if block == nil || len(block.Instructions) != 2 {
+		return false
+	}
+	call, returned := block.Instructions[0], block.Instructions[1]
+	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Call.IsInvoke ||
+		len(call.Call.Args) != len(function.Params) {
+		return false
+	}
+	callee := call.Call.StaticCallee
+	if callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
+		callee.Signature.TypeParams() != nil && callee.Signature.TypeParams().Len() != 0 || len(callee.TypeArgs) != 0 ||
+		len(callee.FreeVars) != 0 || len(function.Params) != callee.Signature.Params().Len()+1 ||
+		function.Signature.Results().Len() != callee.Signature.Results().Len() {
+		return false
+	}
+	for index, argumentID := range call.Call.Args {
+		if argumentID != function.Params[index] {
+			return false
+		}
+		argument := function.Value(argumentID)
+		if argument == nil {
+			return false
+		}
+		var parameterType types.Type
+		if index == 0 {
+			parameterType = callee.Signature.Recv().Type()
+		} else {
+			parameterType = callee.Signature.Params().At(index - 1).Type()
+		}
+		if !types.AssignableTo(argument.Type, parameterType) {
+			return false
+		}
+	}
+	for index := 0; index < function.Signature.Results().Len(); index++ {
+		if !types.Identical(types.Unalias(function.Signature.Results().At(index).Type()), types.Unalias(callee.Signature.Results().At(index).Type())) {
+			return false
+		}
+	}
+	if returned == nil || returned.Operation != IROpReturn {
+		return false
+	}
+	if len(returned.Args) == 0 {
+		return function.Signature.Results().Len() == 0
+	}
+	return len(returned.Args) == 1 && returned.Args[0] == call.ID
+}
+
+func typeContainsNativeInt(typ types.Type, seen map[types.Type]bool) bool {
+	if typ == nil || seen[typ] {
+		return false
+	}
+	seen[typ] = true
+	switch typ := types.Unalias(typ).(type) {
+	case *types.Basic:
+		return typ.Kind() == types.Int || typ.Kind() == types.Uint || typ.Kind() == types.Uintptr
+	case *types.Named:
+		return typeContainsNativeInt(typ.Underlying(), seen)
+	case *types.Pointer:
+		return typeContainsNativeInt(typ.Elem(), seen)
+	case *types.Array:
+		return typeContainsNativeInt(typ.Elem(), seen)
+	case *types.Slice:
+		return typeContainsNativeInt(typ.Elem(), seen)
+	case *types.Map:
+		return typeContainsNativeInt(typ.Key(), seen) || typeContainsNativeInt(typ.Elem(), seen)
+	case *types.Chan:
+		return typeContainsNativeInt(typ.Elem(), seen)
+	case *types.Struct:
+		for index := range typ.NumFields() {
+			if typeContainsNativeInt(typ.Field(index).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Tuple:
+		for index := range typ.Len() {
+			if typeContainsNativeInt(typ.At(index).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Signature:
+		return typ.Recv() != nil && typeContainsNativeInt(typ.Recv().Type(), seen) ||
+			typeContainsNativeInt(typ.Params(), seen) || typeContainsNativeInt(typ.Results(), seen)
+	case *types.Interface:
+		for index := range typ.NumMethods() {
+			if typeContainsNativeInt(typ.Method(index).Type(), seen) {
+				return true
+			}
+		}
+	case *types.TypeParam:
+		return typeContainsNativeInt(typ.Constraint(), seen)
+	case *types.Union:
+		for index := range typ.Len() {
+			if typeContainsNativeInt(typ.Term(index).Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, irFunction *FunctionIR) error {
+	if function == nil || function.Body == nil || irFunction == nil {
+		return nil
+	}
+	positions := make([]token.Pos, 0)
+	for _, block := range irFunction.Blocks {
+		if block == nil {
+			continue
+		}
+		for _, instruction := range block.Instructions {
+			if instruction != nil && instruction.Position.IsValid() {
+				positions = append(positions, instruction.Position)
+			}
+		}
+	}
+	sort.Slice(positions, func(i, j int) bool { return positions[i] < positions[j] })
+	return validateReachableSourceLoops(fset, function, info, positions)
+}
+
+func validateReachableSourceLoops(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, positions []token.Pos) error {
+	var validationErr error
+	ast.Inspect(function.Body, func(node ast.Node) bool {
+		if node == nil || validationErr != nil {
+			return false
+		}
+		if !hasReachableSourcePosition(node, positions) {
+			return false
+		}
+		message := ""
+		switch node := node.(type) {
+		case *ast.ForStmt:
+			if _, ok := planSourceLoop(node, info, function.Body); !ok {
+				message = "cannot prove loop termination for this for-loop form"
+			}
+		case *ast.RangeStmt:
+			// Integer ranges lower to a retained SSA loop. The frontend evaluates
+			// the bound once and its iteration values stop before integer wrap;
+			// the kernel verifier enforces the selected target's loop limits.
+		}
+		if message != "" {
+			validationErr = semanticError(fset, node.Pos(), rejectProof, message)
+			return false
+		}
+		return true
+	})
+	return validationErr
+}
+
+func hasReachableSourcePosition(node ast.Node, positions []token.Pos) bool {
+	start, end := node.Pos(), node.End()
+	index := sort.Search(len(positions), func(index int) bool { return positions[index] >= start })
+	return index < len(positions) && positions[index] <= end
+}
+
+func sourceError(fset *token.FileSet, pos token.Pos, message string) *diagnosticError {
+	err := &diagnosticError{pos: pos, operation: "ruraq", message: message}
+	if strings.Contains(message, "directive") || strings.Contains(message, "//ruraq:") {
+		err.phase = PhaseLoad
+		err.code = "invalid-directive"
+	}
+	if pos != token.NoPos && fset != nil {
+		position := fset.Position(pos)
+		err.position = &position
+	}
+	return err
+}
+
+func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
+	diagnostic := sourceError(fset, pos, fmt.Sprint(err))
+	var cause *diagnosticError
+	if errors.As(err, &cause) && cause != nil {
+		if diagnostic.phase == "" {
+			diagnostic.phase = cause.phase
+		}
+		if diagnostic.code == "" {
+			diagnostic.code = cause.code
+		}
+	}
+	diagnostic.cause = err
+	return diagnostic
+}
+
+// semanticOperation is a Go operation whose implementation needs a target
+// contract that ordinary SSA lowering cannot provide.
+type semanticOperation struct {
+	reason string
+}

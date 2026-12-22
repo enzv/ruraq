@@ -1,0 +1,6 @@
+{{- $ver := partial "version.html" . -}}
+{{- $url := "https://pkg.go.dev/ruraq.dev" -}}
+{{- if and $ver (ne $ver "v0") -}}
+  {{- $url = printf "https://pkg.go.dev/ruraq.dev@%s" $ver -}}
+{{- end -}}
+{{- return $url -}}

@@ -1,0 +1,101 @@
+Independent BPF entries share package global storage through one ELF.
+
+-- app/go.mod --
+module example.com/globals
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/kernel/state.go --
+package globals
+
+import "encoding/binary"
+import "ruraq.dev"
+import "example.com/globals/policy"
+
+type config struct {
+	Count  uint32
+	Mode   uint8
+	Limits [2]uint16
+}
+
+var initial uint32 = 9
+var derived = initial + 3
+var mutableSeed uint32 = 4
+var counter uint32
+var settings = config{Count: 5, Mode: 2, Limits: [2]uint16{3, 7}}
+var imported = policy.Derived
+
+func ReadGlobals(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	if initial != 9 || derived != 12 || settings.Count != 5 || settings.Mode != 2 || settings.Limits[1] != 7 {
+		return ruraq.XDPDrop
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], derived+uint32(settings.Limits[0]))
+	return ruraq.XDPPass
+}
+
+func WriteGlobals(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	counter += binary.LittleEndian.Uint32(pkt[4:8])
+	mutableSeed += binary.LittleEndian.Uint32(pkt[4:8])
+	binary.LittleEndian.PutUint32(pkt[0:4], counter)
+	return ruraq.XDPPass
+}
+
+func ReadCounter(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], counter)
+	return ruraq.XDPPass
+}
+
+func ReadImported(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], imported)
+	return ruraq.XDPPass
+}
+
+func ReadPolicyGlobal(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], policy.Derived)
+	return ruraq.XDPPass
+}
+-- app/policy/state.go --
+package policy
+
+var Seed uint32 = 6
+var Derived uint32
+
+func init() {
+	Derived = Seed * 4
+}

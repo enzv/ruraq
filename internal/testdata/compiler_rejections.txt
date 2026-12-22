@@ -1,0 +1,46 @@
+Compiler rejection test cases.
+
+-- tc-verdict-on-xdp.go --
+package testpkg
+
+import "ruraq.dev"
+
+func Bad(p *ruraq.XDP) ruraq.XDPAction { return ruraq.TCShot }
+
+-- xdp-verdict-on-tc.go --
+package testpkg
+
+import "ruraq.dev"
+
+func Bad(p *ruraq.TC) ruraq.TCAction { return ruraq.XDPDrop }
+
+-- raw-redirect-fallback.go --
+package testpkg
+
+import "ruraq.dev"
+
+func Bad(p *ruraq.XDP) ruraq.XDPAction {
+	var devices ruraq.DevMap
+	return devices.Redirect(0, uint32(1))
+}
+
+-- nonvoid-tracepoint.go --
+package testpkg
+
+import "ruraq.dev"
+
+func Bad(tp *ruraq.Tracepoint) int32 { return 0 }
+
+-- raw-xdp-result.go --
+package testpkg
+
+import "ruraq.dev"
+
+func Bad(p *ruraq.XDP) uint32 { return 1 }
+
+-- aggregate-debug-argument.go --
+package testpkg
+
+import "ruraq.dev"
+
+func Bad(tp *ruraq.Tracepoint) { println([1]uint32{1}) }

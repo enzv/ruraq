@@ -1,0 +1,74 @@
+examples/
+
+What belongs here?
+
+Real programs, end to end.
+Not snippets. Snippets live in www/content/ and are verified by mkalldocs.
+
+Every directory here does two jobs. It tests the ruraq compiler under
+real conditions, and it generates a guide on ruraq.dev/doc/guides/.
+
+Most example directories grow until nobody reads them.
+One more filter. One more tracer. Same map, different port.
+More files, less signal.
+
+Not here.
+
+A program gets in only if it covers a program type, map type, or kernel
+feature that nothing else here covers, or if it coordinates multiple
+BPF programs in a way a single hook cannot. If it adds nothing new, CI
+rejects it.
+
+There is no target count.
+Want to add another program? Bring a new kernel capability, or replace
+a weaker program.
+
+One directory, one lowercase English verb.
+balance, redirect, steer, enforce, isolate, trace, measure, profile,
+schedule, share.
+No compound names. No adjectives. No external product names.
+If you need two words to tell two directories apart, you are writing
+the same program twice.
+
+It is Go, so structure it like Go.
+Prefer a flat layout. Put the guide in doc.go, the kernel code in
+verb.go, the loader in main.go, and the tests in main_test.go,
+alongside whatever go generate emits. Keep the kernel code and loader
+together in main.go when that reads better. Add a subpackage only when
+the program genuinely earns one, never out of habit.
+No unsafe. No cgo.
+No dependencies outside the standard library, ruraq.dev, and
+github.com/cilium/ebpf.
+
+Write main.go to survive production.
+Someone will copy it.
+No panic on errors. No unbounded maps. No leaked links on exit.
+Catch SIGINT and SIGTERM with signal.NotifyContext.
+Close resources in reverse order.
+Pass go vet, the ruraq vet analyzer, and .golangci.yml with zero noise.
+
+Getting an ELF past the verifier proves very little.
+It proves the kernel did not reject your bytecode.
+It does not prove the program works.
+
+So every directory needs a main_test.go that proves real behavior on a
+live kernel using BPF_PROG_TEST_RUN, an isolated network namespace, or
+a controlled syscall.
+A packet actually dropped. An operation actually denied with EPERM.
+An arena write actually read back in user space.
+
+No sidecar metadata files. No YAML. No hand maintained manifests.
+The compiler already knows the program types, map types, kfuncs,
+minimum kernel version, and Linux capabilities your code needs.
+CI verifies the program on every release matrix kernel from that floor
+up, records instruction count, stack bytes, and verifier processed
+instructions, and publishes them straight to ruraq.dev.
+
+Write doc.go like a guide, not a man page.
+It is the package comment parsed by cmd/ruraq/mkalldocs.go with
+go/doc/comment. Explain the problem, walk through the architecture,
+and show how to run it. Do not repeat metadata the compiler already
+infers. Every [ruraq.Symbol] link must resolve, and go generate on
+cmd/ruraq must leave www/data/docs/guides.json clean under git diff.
+
+Fewer programs. Higher bar. Every one earns its place.

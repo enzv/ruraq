@@ -1,0 +1,57 @@
+Package-level kptr integration fixture with separate transfer and removal BPF entries.
+
+-- app/go.mod --
+module example.com/kptrruntime
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/kernel/kptr.go --
+package kernel
+
+import (
+	"syscall"
+
+	"ruraq.dev"
+)
+
+type node struct {
+	value uint32
+}
+
+type root struct {
+	next ruraq.Kptr[node]
+	pad  uint32
+}
+
+var Roots = make(ruraq.Array[root], 1)
+
+func SetAndReplace(_ *ruraq.Syscall) error {
+	entry := Roots.Lookup(0)
+	if entry == nil {
+		return syscall.EIO
+	}
+	if !entry.next.Set(node{value: 0x51a7}) {
+		return syscall.ENOMEM
+	}
+	return nil
+}
+
+func Clear(_ *ruraq.Syscall) error {
+	entry := Roots.Lookup(0)
+	if entry == nil {
+		return syscall.EIO
+	}
+	entry.next.Clear()
+	return nil
+}

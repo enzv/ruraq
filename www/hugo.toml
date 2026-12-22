@@ -1,0 +1,17 @@
+baseURL = "https://ruraq.dev/"
+locale = "en-us"
+title = "ruraq - Go compiler for eBPF"
+disableKinds = ["taxonomy", "term", "RSS"]
+enableRobotsTXT = true
+
+[params]
+  description = "Compile plain Go directly to the eBPF ISA (RFC 9669). There is no C, no clang, no LLVM, and no second type system."
+  images = ["images/ruraq-social-preview.png"]
+  brand = "ruraq"
+  siteURL = "https://ruraq.dev/"
+  version = "v0"
+
+[markup]
+  [markup.highlight]
+    codeFences = true
+    noClasses = false

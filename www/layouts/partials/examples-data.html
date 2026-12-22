@@ -1,0 +1,222 @@
+{{- $snippets := dict
+  "DropNonIPv4" `package main
+
+//go:generate go tool ruraq build
+
+import (
+	"encoding/binary"
+	"ruraq.dev"
+)
+
+type DropEvent struct {
+	Protocol uint16
+}
+
+var (
+	seen  = make(ruraq.HashMap[uint16, uint64], 64)
+	drops = make(ruraq.RingBuffer[DropEvent], 64)
+)
+
+func classify(pkt []byte) (protocol uint16, allow bool) {
+	if len(pkt) < 14 {
+		return 0, false
+	}
+	protocol = binary.BigEndian.Uint16(pkt[12:14])
+	return protocol, protocol == 0x0800
+}
+
+func DropNonIPv4(p *ruraq.XDP) ruraq.XDPAction {
+	protocol, allow := classify(p.Bytes())
+	seen[protocol]++
+	if allow {
+		return ruraq.XDPPass
+	}
+	select {
+	case drops <- DropEvent{Protocol: protocol}:
+	default:
+	}
+	return ruraq.XDPDrop
+}`
+  "TestInspect" `package main
+
+import "testing"
+
+func TestClassify(t *testing.T) {
+	pkt := make([]byte, 14)
+	pkt[12], pkt[13] = 0x08, 0x00
+	if proto, allow := classify(pkt); proto != 0x0800 || !allow {
+		t.Fatalf("classify(IPv4) = (%#x, %v), want (0x0800, true)", proto, allow)
+	}
+
+	pkt[12], pkt[13] = 0x86, 0xdd
+	if proto, allow := classify(pkt); proto != 0x86dd || allow {
+		t.Fatalf("classify(IPv6) = (%#x, %v), want (0x86dd, false)", proto, allow)
+	}
+}`
+  "ExampleCompileObject" `package main
+
+import (
+	"log"
+	"net"
+
+	"github.com/cilium/ebpf/link"
+)
+
+func main() {
+	iface, err := net.InterfaceByName("eth0")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var objs BPFObjects
+	if err := LoadBPFObjects(&objs, nil); err != nil {
+		log.Fatal(err)
+	}
+	defer objs.Close()
+
+	attached, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.DropNonIPv4,
+		Interface: iface.Index,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer attached.Close()
+}`
+  "TraceSyscall" `package main
+
+import "ruraq.dev"
+
+//ruraq:section raw_tp/sys_enter
+func TraceSyscall(ctx *ruraq.RawTracepoint) {
+	if ctx.SyscallNumber() == 59 {
+		println("execve observed")
+	}
+}`
+  "InspectPacket" `package main
+
+import (
+	"encoding/binary"
+	"ruraq.dev"
+)
+
+func headerEtherType(pkt []byte) uint16 {
+	if len(pkt) < 14 {
+		return 0
+	}
+	return binary.BigEndian.Uint16(pkt[12:14])
+}
+
+func InspectPacket(p *ruraq.XDP) ruraq.XDPAction {
+	if headerEtherType(p.Bytes()) != 0x0800 {
+		return ruraq.XDPDrop
+	}
+	return ruraq.XDPPass
+}`
+  "CountAndEmit" `package main
+
+import (
+	"encoding/binary"
+	"ruraq.dev"
+)
+
+type DropEvent struct {
+	Protocol uint16
+}
+
+var exampleSeen = make(ruraq.HashMap[uint16, uint64], 64)
+var exampleDrops = make(ruraq.RingBuffer[DropEvent], 64)
+
+func inspect(pkt []byte, seen map[uint16]uint64, drops chan<- DropEvent) bool {
+	if len(pkt) < 14 {
+		return false
+	}
+	protocol := binary.BigEndian.Uint16(pkt[12:14])
+	seen[protocol]++
+	if protocol == 0x0800 {
+		return true
+	}
+	select {
+	case drops <- DropEvent{Protocol: protocol}:
+	default:
+	}
+	return false
+}
+
+func CountAndEmit(p *ruraq.XDP) ruraq.XDPAction {
+	if inspect(p.Bytes(), exampleSeen, exampleDrops) {
+		return ruraq.XDPPass
+	}
+	return ruraq.XDPDrop
+}`
+  "ReplaceEntry" `package main
+
+import "ruraq.dev"
+
+type ExampleEntry struct {
+	Tag uint32
+}
+
+var exampleSlot ruraq.Kptr[ExampleEntry]
+
+func ReplaceEntry(tag uint32) bool {
+	return exampleSlot.Set(ExampleEntry{Tag: tag})
+}`
+  "AllowIPv4" `package main
+
+import (
+	"encoding/binary"
+	"math/bits"
+	"ruraq.dev"
+)
+
+func match[T ~uint16 | ~uint32](left, right T) bool {
+	return left == right
+}
+
+func AllowIPv4(p *ruraq.XDP) ruraq.XDPAction {
+	pkt := p.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.XDPDrop
+	}
+	ethType := bits.ReverseBytes16(binary.BigEndian.Uint16(pkt[12:14]))
+	if !match(ethType, uint16(0x0008)) {
+		return ruraq.XDPDrop
+	}
+	return ruraq.XDPPass
+}`
+  "RecordIngress" `package main
+
+import (
+	"encoding/binary"
+	"ruraq.dev"
+)
+
+var exampleQueue = make(ruraq.Queue[uint32], 64)
+
+func enqueue(mark uint32) {
+	select {
+	case exampleQueue <- mark:
+	default:
+	}
+}
+
+func RecordIngress(p *ruraq.XDP) ruraq.XDPAction {
+	pkt := p.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+	mark := binary.LittleEndian.Uint32(pkt[:4])
+	if mark == 0 {
+		return ruraq.XDPDrop
+	}
+	go enqueue(mark)
+	return ruraq.XDPPass
+}`
+-}}
+{{- $out := dict -}}
+{{- range $k, $src := $snippets -}}
+  {{- $hl := transform.Highlight $src "go" "noClasses=false" -}}
+  {{- $out = merge $out (dict $k (dict "display" $src "full" $src "html" $hl)) -}}
+{{- end -}}
+<script id="ruraq-examples" type="application/json">{{ $out | jsonify | safeJS }}</script>

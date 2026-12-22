@@ -1,0 +1,1 @@
+<h{{ .Level }} id="{{ .Anchor | safeURL }}">{{ .Text | safeHTML }}{{ if or (eq .Level 2) (eq .Level 3) }}<a class="hdr-anchor" href="#{{ .Anchor | safeURL }}" aria-label="Link to section">¶</a>{{ end }}</h{{ .Level }}>

@@ -1,0 +1,82 @@
+<p align="left">
+  <a href="https://ruraq.dev/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="www/static/images/brand/ruraq-horizontal-color-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="www/static/images/brand/ruraq-horizontal-color-light.svg">
+      <img src="www/static/images/brand/ruraq-horizontal-color-light.svg" alt="Ruraq" width="300">
+    </picture>
+  </a>
+</p>
+
+> Ruraq (roo-rak) is Quechua for "the builder."
+
+Ruraq compiles plain Go directly to the eBPF ISA (RFC 9669). There is no C, no clang, no LLVM, and no second type system. You write Go, you test with `go test`, and you build with `go build`.
+
+```go
+package main
+
+//go:generate go tool ruraq build
+
+import (
+	"context"
+	"log/slog"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"ruraq.dev"
+)
+
+func Trace(ctx *ruraq.SockOps) bool {
+	if ctx.Operation() == ruraq.SockOpPassiveEstablished {
+		slog.Info("tcp established", "port", ctx.LocalPort())
+	}
+	return true
+}
+
+func main() {
+	var objs BPFObjects
+	if err := LoadBPFObjects(&objs, nil); err != nil {
+		panic(err)
+	}
+	defer objs.Close()
+
+	hook, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    "/sys/fs/cgroup",
+		Attach:  ebpf.AttachCGroupSockOps,
+		Program: objs.Trace,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer hook.Close()
+
+	handler := slog.Default().Handler()
+	if err := objs.Logs.Copy(context.Background(), handler); err != nil {
+		panic(err)
+	}
+}
+```
+
+```sh
+go get -tool ruraq.dev/cmd/ruraq
+go generate
+go build -o ports
+sudo ./ports
+# 2026/12/21 10:42:01 INFO tcp established port=443
+# 2026/12/21 10:42:03 INFO tcp established port=22
+```
+
+That program looks ordinary. That is the point.
+
+Behind those thirty lines of Go, Ruraq lowers Go SSA straight into eBPF bytecode, emits BTF type metadata and CO-RE relocations, and runs verifier-aware optimization passes covering SSA refinement, abstract interpretation of ranges and bitmasks, stack liveness, packet bounds, and superoptimization. Readable Go compiles into compact bytecode that the Linux verifier accepts without asking you to hand-tune registers or fight C headers.
+
+Most eBPF projects live across two languages, two compilers, two type systems, and a layer of glue to keep them aligned. You write the kernel half in restricted C, the user-space half in Go, and spend your time debugging the seam between them. Why not remove the bridge?
+
+Simplicity is hard to design and complicated to build. If we get it right, eBPF is simply Go.
+
+## License
+
+Except where noted, this repository is licensed under the [Apache License, Version 2.0](LICENSE). In-kernel
+eBPF programs and their testdata are dual-licensed under [GPL-2.0-only](LICENSE-GPL-2.0-only) and
+[BSD-2-Clause](LICENSE-BSD-2-Clause), and documentation
+under `www/content/` is licensed under [CC-BY-4.0](LICENSE-CC-BY-4.0).

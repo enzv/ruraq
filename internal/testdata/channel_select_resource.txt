@@ -1,0 +1,72 @@
+Package fixture whose select scratch exceeds the verifier's stack limit.
+
+-- app/go.mod --
+module example.com/channelselectresource
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/kernel/entry.go --
+package channelresource
+
+import "ruraq.dev"
+
+var (
+	queue00 = make(chan uint32, 1)
+	queue01 = make(chan uint32, 1)
+	queue02 = make(chan uint32, 1)
+	queue03 = make(chan uint32, 1)
+	queue04 = make(chan uint32, 1)
+	queue05 = make(chan uint32, 1)
+	queue06 = make(chan uint32, 1)
+	queue07 = make(chan uint32, 1)
+	queue08 = make(chan uint32, 1)
+	queue09 = make(chan uint32, 1)
+	queue10 = make(chan uint32, 1)
+	queue11 = make(chan uint32, 1)
+	queue12 = make(chan uint32, 1)
+	queue13 = make(chan uint32, 1)
+	queue14 = make(chan uint32, 1)
+	queue15 = make(chan uint32, 1)
+	queue16 = make(chan uint32, 1)
+	queue17 = make(chan uint32, 1)
+	queue18 = make(chan uint32, 1)
+	queue19 = make(chan uint32, 1)
+)
+
+func SelectBeyondVerifierStack(ctx *ruraq.XDP) ruraq.XDPAction {
+	select {
+	case <-queue00:
+	case <-queue01:
+	case <-queue02:
+	case <-queue03:
+	case <-queue04:
+	case <-queue05:
+	case <-queue06:
+	case <-queue07:
+	case <-queue08:
+	case <-queue09:
+	case <-queue10:
+	case <-queue11:
+	case <-queue12:
+	case <-queue13:
+	case <-queue14:
+	case <-queue15:
+	case <-queue16:
+	case <-queue17:
+	case <-queue18:
+	case <-queue19:
+	default:
+	}
+	return ruraq.XDPPass
+}

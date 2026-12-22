@@ -1,0 +1,31 @@
+KernelType declaration validation fixtures.
+
+-- missing_tag.go --
+package ruraq
+
+type KernelType struct{ _ [0]func() }
+
+type View struct {
+	_     KernelType `btf:"task_struct"`
+	Value uint32
+}
+
+-- bad_path.go --
+package ruraq
+
+type KernelType struct{ _ [0]func() }
+
+type View struct {
+	_     KernelType `btf:"task_struct"`
+	Value uint32    `btf:"a..b"`
+}
+
+-- unsupported_type.go --
+package ruraq
+
+type KernelType struct{ _ [0]func() }
+
+type View struct {
+	_     KernelType `btf:"task_struct"`
+	Value []byte    `btf:"value"`
+}

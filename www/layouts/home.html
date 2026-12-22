@@ -1,0 +1,263 @@
+{{ define "main" }}
+    <div id="page-home" class="page-view">
+      <section class="hero">
+        <div class="wrap hero-grid">
+          <div class="hero-copy">
+            <img class="hero-brand" src="{{ "images/brand/ruraq-icon-color.svg" | relURL }}" alt="ruraq" width="180" height="180" />
+            <h1>Skip C. Go eBPF.</h1>
+            <p class="hero-lead">{{ site.Params.description }}</p>
+            {{- $ver := partial "version.html" . -}}
+            {{- $install := printf "go get -tool ruraq.dev/cmd/ruraq@%s" $ver -}}
+            <button type="button" class="hero-install-cmd" id="copyInstallBtn" data-copy="{{ $install }}" title="Click to copy"><span class="hero-install-prompt" aria-hidden="true">$</span> <span id="copyInstallText">{{ $install }}</span><svg class="hero-copy-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 11V3a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
+            <div class="hero-actions">
+              <a class="btn-primary" href="{{ "/doc/install/" | relURL }}">Get Started</a>
+              <a class="btn-matrix" href="{{ "/build/" | relURL }}">Build Matrix</a>
+            </div>
+          </div>
+
+          {{- $hero := index hugo.Data.docs.examples "balance" -}}
+          <div class="lifecycle-viewer" aria-live="polite">
+            <div class="viewer-tabs">
+              <div class="viewer-tab-group" role="tablist" aria-label="Go source files from examples/balance">
+                {{- range $i, $f := $hero.files }}
+                <button type="button" class="viewer-tab" role="tab" aria-selected="{{ if eq $i 0 }}true{{ else }}false{{ end }}" data-lc="{{ $f.name }}">{{ $f.name }}</button>
+                {{- end }}
+              </div>
+            </div>
+            {{- range $i, $f := $hero.files }}
+            <div class="viewer-code" data-lc-panel="{{ $f.name }}"{{ if ne $i 0 }} hidden{{ end }}>{{ highlight $f.code "go" "" }}</div>
+            {{- end }}
+            {{- if $hero.verifiedKernels }}
+            <div class="viewer-footer">
+              <div class="viewer-kernels" aria-label="Verified Linux kernels">
+                {{- range $hero.verifiedKernels }}
+                {{- $series := replaceRE "^([0-9]+\\.[0-9]+).*" "$1" . -}}
+                <a class="viewer-kernel-chip" href="{{ "/build/" | relURL }}" title="Verified on {{ . }}">{{ $series }}</a>
+                {{- end }}
+              </div>
+              <a class="viewer-link" href="{{ "/examples/balance/" | relURL }}"><span>examples/balance</span><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+            </div>
+            {{- end }}
+          </div>
+        </div>
+      </section>
+
+      <!-- Unified principles section (continuous canvas) -->
+      <section class="why-section">
+        <div class="wrap">
+          <div class="why-rows">
+            <!-- Row 1: No GC / Pre-lowering proofs (terminal left, text right) -->
+            <div class="chapter-grid chapter-grid-flip">
+              <div class="term-panel" aria-label="Compiler terminal output">
+                <pre class="term-pre"><code><span class="term-prompt">$</span> <span class="term-cmd">go tool ruraq build</span>
+<span class="term-err">xdp.go:42:14: ruraq: heap allocation (requires runtime)</span>
+<span class="term-trace">  called from DropNonIPv4 at xdp.go:78:12</span>
+
+<span class="term-prompt">$</span> <span class="term-cmd">go tool ruraq build ./arena</span>
+<span class="term-err">arena.go:58:9: ruraq: Arena.Free may release</span>
+<span class="term-err">  the same allocation more than once</span></code></pre>
+              </div>
+
+              <div class="chapter-copy">
+                <h2>Keep the language, drop the garbage collector.</h2>
+                <p>Kernel programs have no heap and no garbage collector. Stack frames stay within 512 bytes, packet bounds and linear handle ownership are proven on Go SSA, and escaping allocations are rejected before a single BPF instruction is emitted.</p>
+                <a class="chapter-link" href="{{ "/ref/spec/#Safety_proofs_and_static_analysis" | relURL }}">Explore pre-lowering safety proofs</a>
+              </div>
+            </div>
+
+            <!-- Row 2: Reachability graph artifact (text left, graph right) -->
+            <div class="chapter-grid chapter-grid-center">
+              <div class="chapter-copy">
+                <h2>Compile what you reach, not what you import.</h2>
+                <p>ruraq follows calls from each hook through Go’s typed SSA. It lowers supported operations from packages such as <code>encoding/binary</code> and <code>io</code>. Userspace code outside that call graph can still use <code>os</code> or <code>net/http</code>.</p>
+                <a class="chapter-link" href="{{ "/ref/spec/" | relURL }}">Read the Compilation Specification</a>
+              </div>
+
+              <div class="reach-figure" aria-label="Reachable SSA call graph">
+                <svg class="reach-graph" viewBox="0 0 540 356" role="img" aria-label="Directed package reachability graph rooted at main reaching ruraq, net/netip, encoding/binary, math/bits, io, and unsafe while net/http, crypto/tls, and os remain disconnected">
+                  <defs>
+                    <marker id="edge-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--link)" />
+                    </marker>
+                    <marker id="edge-arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94A3B8" />
+                    </marker>
+                  </defs>
+
+                  <!-- Reachable edges -->
+                  <g fill="none" stroke="var(--link)" stroke-width="1.5" marker-end="url(#edge-arrow)">
+                    <line x1="88.4" y1="113.8" x2="156.8" y2="66.7" />
+                    <line x1="94.0" y1="132.4" x2="169.0" y2="133.5" />
+                    <line x1="86.4" y1="152.7" x2="156.9" y2="212.6" />
+                    <line x1="241.9" y1="121.8" x2="327.3" y2="91.2" />
+                    <line x1="242.7" y1="143.6" x2="322.1" y2="165.7" />
+                    <line x1="210.3" y1="224.0" x2="322.8" y2="184.3" />
+                    <line x1="212.0" y1="233.2" x2="441.0" y2="226.9" />
+                  </g>
+
+                  <!-- Entry node -->
+                  <g>
+                    <circle cx="62" cy="132" r="32" fill="var(--amber)" stroke="var(--border)" stroke-width="1.5" />
+                    <text x="62" y="132" text-anchor="middle" dominant-baseline="central" class="rg-sym rg-sym-dark">main</text>
+                  </g>
+
+                  <!-- Intrinsic nodes -->
+                  <g>
+                    <circle cx="184" cy="48" r="30" fill="var(--surface-ice)" stroke="var(--accent)" stroke-width="1.4" />
+                    <text x="184" y="48" text-anchor="middle" dominant-baseline="central" class="rg-sym">ruraq</text>
+                  </g>
+                  <g>
+                    <circle cx="474" cy="226" r="30" fill="var(--surface-ice)" stroke="var(--accent)" stroke-width="1.4" />
+                    <text x="474" y="226" text-anchor="middle" dominant-baseline="central" class="rg-sym">unsafe</text>
+                  </g>
+
+                  <!-- Lowered nodes -->
+                  <g>
+                    <circle cx="208" cy="134" r="36" fill="var(--background)" stroke="var(--accent)" stroke-width="1.5" />
+                    <text x="208" y="134" text-anchor="middle" dominant-baseline="central" class="rg-sym">net/netip</text>
+                  </g>
+                  <g>
+                    <circle cx="182" cy="234" r="36" fill="var(--background)" stroke="var(--accent)" stroke-width="1.5" />
+                    <text x="182" y="234" text-anchor="middle" dominant-baseline="central" class="rg-sym"><tspan x="182" dy="-6">encoding/</tspan><tspan x="182" dy="13">binary</tspan></text>
+                  </g>
+                  <g>
+                    <circle cx="364" cy="78" r="36" fill="var(--background)" stroke="var(--accent)" stroke-width="1.5" />
+                    <text x="364" y="78" text-anchor="middle" dominant-baseline="central" class="rg-sym">math/bits</text>
+                  </g>
+                  <g>
+                    <circle cx="352" cy="174" r="28" fill="var(--background)" stroke="var(--accent)" stroke-width="1.5" />
+                    <text x="352" y="174" text-anchor="middle" dominant-baseline="central" class="rg-sym">io</text>
+                  </g>
+
+                  <!-- Unreachable edges -->
+                  <g fill="none" stroke="#94A3B8" stroke-width="1.25" stroke-dasharray="3 3" marker-end="url(#edge-arrow-muted)">
+                    <line x1="109.0" y1="307.5" x2="168.0" y2="310.2" />
+                  </g>
+
+                  <!-- Unreachable nodes -->
+                  <g>
+                    <circle cx="76" cy="306" r="33" fill="var(--surface)" stroke="var(--border)" stroke-width="1.25" stroke-dasharray="4 3" />
+                    <text x="76" y="306" text-anchor="middle" dominant-baseline="central" class="rg-sym-muted">net/http</text>
+                  </g>
+                  <g>
+                    <circle cx="208" cy="312" r="37" fill="var(--surface)" stroke="var(--border)" stroke-width="1.25" stroke-dasharray="4 3" />
+                    <text x="208" y="312" text-anchor="middle" dominant-baseline="central" class="rg-sym-muted">crypto/tls</text>
+                  </g>
+                  <g>
+                    <circle cx="376" cy="308" r="26" fill="var(--surface)" stroke="var(--border)" stroke-width="1.25" stroke-dasharray="4 3" />
+                    <text x="376" y="308" text-anchor="middle" dominant-baseline="central" class="rg-sym-muted">os</text>
+                  </g>
+                </svg>
+                <div class="reach-legend">
+                  <span><i class="rl-swatch rl-entry"></i>entry</span>
+                  <span><i class="rl-swatch rl-int"></i>intrinsic</span>
+                  <span><i class="rl-swatch rl-ok"></i>lowered</span>
+                  <span><i class="rl-swatch rl-ign"></i>ignored</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Row 3: Kernel capability matrix artifact (matrix left, text right) -->
+            <div class="chapter-grid chapter-grid-flip">
+              <div class="cap-panel" aria-label="Linux kernel capability matrix preview">
+                <div class="reach-bar">
+                  <span>Kernel verification preview</span>
+                  <span class="reach-bar-note">BTF &amp; verifier</span>
+                </div>
+                <div class="cap-scroll">
+                  <table class="cap-table">
+                    <thead>
+                      <tr>
+                        <th>Primitive</th>
+                        <th>5.15</th>
+                        <th>6.1</th>
+                        <th>6.6</th>
+                        <th>6.12</th>
+                        <th>6.18</th>
+                        <th>7.3</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>XDP / TC / CO-RE</td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                      </tr>
+                      <tr>
+                        <td>bpf_timer (AfterFunc)</td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                      </tr>
+                      <tr>
+                        <td>bpf_obj_new (Kptr)</td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                      </tr>
+                      <tr>
+                        <td>bpf_wq &amp; Arena (MOV64 off=1)</td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                      </tr>
+                      <tr>
+                        <td>bpf_res_spin_lock (chan)</td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-skip">skip</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                        <td><span class="cell-badge cell-ok">ok</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="chapter-copy">
+                <h2>A kernel version is never a capability proof.</h2>
+                <p>Backports and kernel configs vary widely. <code>ruraq verify</code> validates live kernel features, BTF, and <code>BPF_PROG_LOAD</code> directly instead of guessing from a version number — and CI verifies the full suite across active Linux LTS and stable kernel series.</p>
+                <div class="chapter-links">
+                  <a class="chapter-link" href="{{ "/build/" | relURL }}">Inspect Build Matrix</a>
+                  <a class="chapter-link" href="{{ "/ref/spec/#Program_contracts" | relURL }}">Linux BPF program contracts</a>
+                </div>
+              </div>
+            </div>
+            <!-- Row 4: Featured verified examples -->
+            <div class="home-examples">
+              <div class="home-examples-head">
+                <h2>See what compiles</h2>
+                <a class="chapter-link" href="{{ "/examples/" | relURL }}">Browse all {{ len hugo.Data.docs.examples }} examples</a>
+              </div>
+              <div class="home-examples-grid">
+                {{- range $slug := slice "offload" "balance" "redirect" -}}
+                {{- $g := index hugo.Data.docs.examples $slug -}}
+                {{- if $g }}
+                <section class="doc-card guide-card">
+                  <h3><a href="{{ printf "/examples/%s/" $slug | relURL }}">examples/{{ $slug }}</a></h3>
+                  <p class="home-example-summary">{{ $g.summary }}</p>
+                  <p class="home-example-meta">{{ $g.totalInstructions }} insns{{- if $g.verifiedKernels }}, {{ len $g.verifiedKernels }} kernels{{- end }}</p>
+                </section>
+                {{- end }}
+                {{- end }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+{{ end }}

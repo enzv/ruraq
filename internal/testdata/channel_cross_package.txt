@@ -1,0 +1,62 @@
+Package test for one imported channel shared by independent XDP and TC
+entries.
+
+-- app/go.mod --
+module example.com/channelcross
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/shared/queue.go --
+package shared
+
+var Queue = make(chan uint32, 4)
+
+-- app/kernel/entry.go --
+package kernel
+
+import (
+	"encoding/binary"
+	"example.com/channelcross/shared"
+	"ruraq.dev"
+)
+
+var QueueAlias = shared.Queue
+var Received = make(ruraq.HashMap[uint32, uint32], 8)
+
+func SendSharedQueue(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	select {
+	case QueueAlias <- binary.LittleEndian.Uint32(pkt[0:4]):
+	default:
+		return ruraq.XDPDrop
+	}
+	return ruraq.XDPPass
+}
+
+func ReceiveSharedQueue(ctx *ruraq.TC) ruraq.TCAction {
+	var value uint32
+	received := false
+	select {
+	case value, received = <-shared.Queue:
+	default:
+	}
+	if !received || !Received.Update(value, value) {
+		return ruraq.TCShot
+	}
+	return ruraq.TCOK
+}

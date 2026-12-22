@@ -1,0 +1,1914 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Ruraq
+
+// # Linear ownership state machine
+//
+// Ownership analysis tracks acquired kernel references, borrowed references, object
+// allocations, kptr slots, tasks, and sockets across every return path. Owned kernel
+// handles from [ruraq.Task.Acquire], [ruraq.Arena.Alloc], and [ruraq.Arena.AllocPages]
+// follow a strict per-path ownership state machine enforced before lowering.
+//
+// Allocation creates a nullable handle. A nil check moves the nil branch to done and
+// the non-nil branch to live. Field access keeps a handle live. [ruraq.Task.Close] and
+// [ruraq.Arena.Free] move it to done.
+//
+// Exiting a function with a handle in nullable or live state, dereferencing in
+// nullable state, or releasing a handle in done state fails compilation with cannot
+// be proven safe.
+//
+// # Opaque Kptr slots
+//
+// [ruraq.Kptr] is an opaque struct representing a persistent BPF referenced-kptr slot.
+// Package-level zero-initialized var Slot ruraq.Kptr[T] lowers to a one-entry
+// BPF_MAP_TYPE_ARRAY with a BTF kptr-tagged pointer field. Top-level Kptr[T]
+// fields in supported HashMap or Array values share the same canonical slot
+// operations:
+//
+//   - [ruraq.Kptr.Acquire] obtains an independently owned reference via
+//     the resource's registered acquire kfunc (entering and leaving an RCU read-side
+//     critical section when required in sleepable contexts), returning (nil,
+//     ruraq.ErrEmpty) when empty or (nil, ruraq.ErrUnavailable) on slot/acquisition
+//     failure.
+//   - [ruraq.Kptr.Swap] atomically exchanges the slot via
+//     bpf_kptr_xchg, consuming value on success (err == nil) and preserving
+//     value on failure (err != nil).
+//   - [ruraq.Kptr.Store] performs the same exchange and releases any
+//     non-nil previous reference using the resource's release kfunc.
+//   - [ruraq.Kptr.Set] allocates a kernel object, stores it in the slot,
+//     and drops the previous object.
+//   - [ruraq.Kptr.Clear] removes the object and releases it.
+//
+// Value copies, local stack Kptr variables, direct field access, and non-zero
+// initializers are rejected.
+//
+// A package-level var Transport ruraq.Kptr[ruraq.KernelSocket] lowers to a
+// deterministic one-entry BPF_MAP_TYPE_ARRAY named Transport with a kptr-tagged
+// struct bpf_ksock BTF member. Generated bpf2go bindings expose Transport as an
+// ordinary *[ebpf.Map] handle that userspace may pin, share across objects, or close
+// without exposing kernel pointer layouts.
+//
+//	type Entry struct{ Tag uint32 }
+//	type Slot struct{ Ref ruraq.Kptr[Entry] }
+//
+//	var slots = make(ruraq.Array[Slot], 1)
+//
+//	func ReplaceEntry(tag uint32) bool {
+//		return (&slots[0]).Ref.Set(Entry{Tag: tag})
+//	}
+//
+//	func ClearEntry() {
+//		(&slots[0]).Ref.Clear()
+//	}
+//
+// # Kernel sockets and opaque hook projections
+//
+// [ruraq.KernelSocket] maps to Linux struct bpf_ksock (introduced in Linux 7.3) via
+// compiler-owned //ruraq:kfunc contracts (bpf_ksock_create, bpf_ksock_connect,
+// bpf_ksock_acquire, bpf_ksock_send, bpf_ksock_release).
+// [ruraq.DialUDP] requires a sleepable SYSCALL contract.
+// [ruraq.KernelSocket.Write] satisfies [io.Writer] for statically resolved calls.
+// [ruraq.KernelSocket.Close] releases one owned reference and works
+// with defer.
+//
+// [ruraq.Socket] (struct socket), [ruraq.Sockaddr] (struct sockaddr), and
+// [ruraq.BinaryParameters] (struct linux_binprm) are opaque, non-allocatable hook
+// argument projections for typed LSM contracts such as //ruraq:section
+// lsm.s/socket_bind and //ruraq:section lsm.s/bprm_check_security.
+//
+// # Executable file reader
+//
+// In //ruraq:section lsm.s/bprm_check_security, [ruraq.BinaryParameters.File]
+// returns a borrowed random-access [io.ReaderAt] for the executable struct file
+// associated with bprm. The reader is non-owning, cannot escape the hook invocation,
+// and is resolved statically through closed-world interface specialization across local
+// aliases, homogeneous phis, and shared Go packages accepting [io.ReaderAt]. Ordinary
+// concrete [io.ReaderAt] implementations remain unaffected and do not require sleepable
+// hooks or file dynptr kfuncs.
+//
+// Each ReadAt(p []byte, off int64) (int, error) call requires a proven live, writable,
+// statically bounded destination slice, validates signed 64-bit offsets and readable
+// regular-file metadata via CO-RE (linux_binprm.file, file.f_mode, file.f_inode,
+// inode.i_mode, inode.i_size), allocates a dedicated 16-byte 8-byte-aligned stack
+// struct bpf_dynptr slot, invokes bpf_dynptr_from_file, reads via bpf_dynptr_read
+// (FnDynptrRead), and unconditionally invokes bpf_dynptr_file_discard on every path
+// after initialization (including constructor errors). Pre-initialization failures (off
+// < 0, nil file payload, zero-length read, unreadable or non-regular file, off >=
+// i_size) return without invoking bpf_dynptr_from_file or bpf_dynptr_file_discard.
+//
+// Ordinary Go packages written against [io.ReaderAt] (such as executable header or
+// magic inspectors) can be imported both by host Go binaries (passing *[os.File] or
+// *bytes.Reader) and by //ruraq:section lsm.s/bprm_check_security programs (passing
+// bprm.File()). No BPF-specific imports or build tags are required in the shared
+// package. The generated BPF ELF records lsm.s/bprm_check_security with
+// BPF_F_SLEEPABLE, CO-RE field relocations, and external kfunc relocations so standard
+// bpf2go bindings and link.AttachLSM load and attach the program without manual
+// metadata.
+package internal
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"go/token"
+	"go/types"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
+)
+
+type kptrMethodKind uint8
+
+const (
+	kptrMethodNone kptrMethodKind = iota
+	kptrMethodAcquire
+	kptrMethodStore
+	kptrMethodSwap
+	kptrMethodSet
+	kptrMethodClear
+)
+
+type objectCallee struct {
+	PkgPath    string
+	Name       string
+	OriginName string
+	Signature  *types.Signature
+	Object     *types.Func
+	TypeArgs   []types.Type
+}
+
+func objectCalleeForCall(module *ModuleIR, function *FunctionIR, instruction *InstructionIR) objectCallee {
+	if instruction == nil || instruction.Call == nil {
+		return objectCallee{}
+	}
+	call := instruction.Call
+	if call.StaticExt != nil {
+		originName := call.StaticExt.Name
+		if call.StaticExt.Origin != nil {
+			originName = call.StaticExt.Origin.Name
+		}
+		return objectCallee{
+			PkgPath: call.StaticExt.PkgPath, Name: call.StaticExt.Name, OriginName: originName,
+			Signature: call.StaticExt.Signature, Object: call.StaticExt.Object,
+			TypeArgs: call.StaticExt.TypeArgs,
+		}
+	}
+	if callee := call.StaticCallee; callee != nil {
+		originName := callee.Name
+		if callee.Origin != nil {
+			originName = callee.Origin.Name
+		}
+		return objectCallee{PkgPath: callee.PkgPath, Name: callee.Name, OriginName: originName, Signature: callee.Signature, Object: callee.Object, TypeArgs: callee.TypeArgs}
+	}
+	if call.IsInvoke && call.Method != nil {
+		if receiverType := objectConcreteType(module, function, call.Value, make(map[ValueID]bool)); receiverType != nil {
+			object, _, _ := types.LookupFieldOrMethod(receiverType, true, nil, call.Method.Name())
+			if method, ok := object.(*types.Func); ok {
+				return objectCallee{PkgPath: objectPackagePath(method), Name: method.Name(), OriginName: method.Name(), Signature: method.Signature(), Object: method}
+			}
+		}
+		return objectCallee{Name: call.Method.Name(), OriginName: call.Method.Name(), Signature: call.Method.Signature(), Object: call.Method, PkgPath: objectPackagePath(call.Method)}
+	}
+	return objectCallee{}
+}
+
+func objectPackagePath(function *types.Func) string {
+	if function == nil || function.Pkg() == nil {
+		return ""
+	}
+	return function.Pkg().Path()
+}
+
+func objectConcreteType(module *ModuleIR, function *FunctionIR, id ValueID, seen map[ValueID]bool) types.Type {
+	if function == nil || id == NoValue || seen[id] {
+		return nil
+	}
+	seen[id] = true
+	defer delete(seen, id)
+	value := function.Value(id)
+	if value == nil {
+		return nil
+	}
+	if value.Kind == ValParam && module != nil {
+		if concrete := module.InterfaceParamIR[value]; concrete != nil {
+			return concrete
+		}
+	}
+	if value.Def != nil {
+		switch value.Def.Operation {
+		case IROpMakeInterface, IROpChangeInterface, IROpChangeType:
+			if len(value.Def.Args) != 0 {
+				if concrete := function.Value(value.Def.Args[0]); concrete != nil {
+					return concrete.Type
+				}
+			}
+		case IROpCall:
+			callee := objectCalleeForCall(module, function, value.Def)
+			if isObjectBinaryFile(callee, callee.PkgPath) && callee.Object != nil && callee.Object.Pkg() != nil {
+				if kernelFile := callee.Object.Pkg().Scope().Lookup("kernelFile"); kernelFile != nil {
+					return types.NewPointer(kernelFile.Type())
+				}
+			}
+		case IROpUnOp:
+			if value.Def.Token == token.MUL && len(value.Def.Args) != 0 {
+				storage := function.Value(value.Def.Args[0])
+				if storage != nil && storage.Def != nil && storage.Def.Operation == IROpAlloc && !storage.Def.Heap {
+					var concrete types.Type
+					for _, user := range storage.Users {
+						if user.Operation != IROpStore || len(user.Args) < 2 || user.Args[0] != storage.ID {
+							continue
+						}
+						stored := function.Value(user.Args[1])
+						if stored != nil && stored.IsNil() {
+							continue
+						}
+						candidate := objectConcreteType(module, function, user.Args[1], seen)
+						if candidate == nil || concrete != nil && !types.Identical(types.Unalias(concrete), types.Unalias(candidate)) {
+							return nil
+						}
+						concrete = candidate
+					}
+					if concrete != nil {
+						return concrete
+					}
+				}
+			}
+		case IROpPhi:
+			var concrete types.Type
+			for _, edge := range value.Def.PhiEdges {
+				candidate := objectConcreteType(module, function, edge.Value, seen)
+				if candidate == nil {
+					return nil
+				}
+				if concrete == nil {
+					concrete = candidate
+				} else if !types.Identical(types.Unalias(concrete), types.Unalias(candidate)) {
+					return nil
+				}
+			}
+			if concrete != nil {
+				return concrete
+			}
+		}
+	}
+	if _, ok := types.Unalias(value.Type).Underlying().(*types.Interface); ok {
+		return nil
+	}
+	return value.Type
+}
+
+func resolveKptrMethodIR(function objectCallee, packagePath string) (kptrMethodKind, types.Type, bool) {
+	if function.Name == "" || function.PkgPath != packagePath || function.Signature == nil || function.Signature.Recv() == nil {
+		return kptrMethodNone, nil, false
+	}
+	recvPtr, ok := types.Unalias(function.Signature.Recv().Type()).Underlying().(*types.Pointer)
+	if !ok {
+		return kptrMethodNone, nil, false
+	}
+	elemType, ok := kptrElementType(recvPtr.Elem(), packagePath)
+	if !ok {
+		return kptrMethodNone, nil, false
+	}
+	params := function.Signature.Params()
+	results := function.Signature.Results()
+	switch objectCallTargetName(function) {
+	case "Acquire":
+		if params.Len() == 0 && results.Len() == 2 && isErrorType(results.At(1).Type()) {
+			return kptrMethodAcquire, elemType, true
+		}
+	case "Store":
+		if params.Len() == 1 && results.Len() == 1 && isErrorType(results.At(0).Type()) {
+			return kptrMethodStore, elemType, true
+		}
+	case "Swap":
+		if params.Len() == 1 && results.Len() == 2 && isErrorType(results.At(1).Type()) {
+			return kptrMethodSwap, elemType, true
+		}
+	case "Set":
+		if params.Len() == 1 && types.Identical(types.Unalias(params.At(0).Type()), types.Unalias(elemType)) && results.Len() == 1 && isBool(results.At(0).Type()) {
+			return kptrMethodSet, elemType, true
+		}
+	case "Clear":
+		if params.Len() == 0 && results.Len() == 0 {
+			return kptrMethodClear, elemType, true
+		}
+	}
+	return kptrMethodNone, nil, false
+}
+
+type kernelSocketOpKind uint8
+
+const (
+	ksockOpNone kernelSocketOpKind = iota
+	ksockOpDialUDP
+	ksockOpWrite
+	ksockOpRelease
+)
+
+func resolveKernelSocketOpIR(function objectCallee, packagePath string) (kernelSocketOpKind, bool) {
+	if function.Name == "" || function.PkgPath != packagePath || function.Signature == nil {
+		return ksockOpNone, false
+	}
+	recv := function.Signature.Recv()
+	params := function.Signature.Params()
+	results := function.Signature.Results()
+	if recv == nil {
+		if objectCallTargetName(function) == "DialUDP" && params.Len() == 1 && isNetipAddrPortType(params.At(0).Type()) &&
+			results.Len() == 2 && isKernelSocketPointerType(results.At(0).Type(), packagePath) && isErrorType(results.At(1).Type()) {
+			return ksockOpDialUDP, true
+		}
+		return ksockOpNone, false
+	}
+	if !isKernelSocketPointerType(recv.Type(), packagePath) {
+		return ksockOpNone, false
+	}
+	switch objectCallTargetName(function) {
+	case "Write":
+		if params.Len() == 1 && isByteSliceType(params.At(0).Type()) &&
+			results.Len() == 2 && types.Identical(types.Unalias(results.At(0).Type()), types.Typ[types.Int]) &&
+			isErrorType(results.At(1).Type()) {
+			return ksockOpWrite, true
+		}
+	case "Close":
+		if params.Len() == 0 && results.Len() == 1 && isErrorType(results.At(0).Type()) {
+			return ksockOpRelease, true
+		}
+	}
+	return ksockOpNone, false
+}
+
+func isDynamicObjectIntrinsicIR(function objectCallee, packagePath string) bool {
+	if _, _, ok := resolveKptrMethodIR(function, packagePath); ok {
+		return true
+	}
+	if _, ok := resolveKernelSocketOpIR(function, packagePath); ok {
+		return true
+	}
+	return isObjectFileReaderIntrinsic(function, packagePath) ||
+		isObjectFunctionIntrinsic(function, packagePath, "NewObject") ||
+		isObjectFunctionIntrinsic(function, packagePath, "DropObject") ||
+		taskOwnershipKfuncIR(function, packagePath) != ""
+}
+
+const (
+	taskAcquireKfunc = "bpf_task_acquire"
+	taskReleaseKfunc = "bpf_task_release"
+)
+
+func taskOwnershipKfuncIR(function objectCallee, packagePath string) string {
+	if function.Name == "" || function.PkgPath != packagePath || function.Signature == nil ||
+		function.Signature.Recv() == nil || !taskProjection.identifies(function.Signature.Recv().Type(), packagePath) ||
+		function.Signature.Params().Len() != 0 {
+		return ""
+	}
+	res, ok := lookupKernelResourceContract("Task")
+	if !ok {
+		return ""
+	}
+	results := function.Signature.Results()
+	switch {
+	case objectCallTargetName(function) == "Acquire" && results.Len() == 1 && taskProjection.identifies(results.At(0).Type(), packagePath):
+		return res.acquireKfunc
+	case objectCallTargetName(function) == "Close" && results.Len() == 1 && isErrorType(results.At(0).Type()):
+		return res.releaseKfunc
+	default:
+		return ""
+	}
+}
+
+func isObjectFunctionIntrinsic(function objectCallee, packagePath, name string) bool {
+	return objectCallTargetName(function) == name && function.PkgPath == packagePath && function.Signature != nil && function.Signature.Recv() == nil
+}
+
+func kptrElementType(typ types.Type, packagePath string) (types.Type, bool) {
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath ||
+		named.Obj().Name() != "Kptr" || named.TypeArgs().Len() != 1 {
+		return nil, false
+	}
+	structure, ok := types.Unalias(named.Underlying()).(*types.Struct)
+	if !ok || structure.NumFields() != 1 || structure.Field(0).Name() != "ptr" {
+		return nil, false
+	}
+	pointer, ok := types.Unalias(structure.Field(0).Type()).Underlying().(*types.Pointer)
+	if !ok || !types.Identical(types.Unalias(pointer.Elem()), types.Unalias(named.TypeArgs().At(0))) {
+		return nil, false
+	}
+	return named.TypeArgs().At(0), true
+}
+
+func objectCallArg(function *FunctionIR, call *InstructionIR, index int) *ValueIR {
+	if function == nil || call == nil || call.Call == nil {
+		return nil
+	}
+	args := objectCallExplicitArgs(call)
+	if index < 0 || index >= len(args) {
+		return nil
+	}
+	return function.Value(args[index])
+}
+
+func objectCallReceiver(function *FunctionIR, call *InstructionIR) *ValueIR {
+	if function == nil || call == nil || call.Call == nil {
+		return nil
+	}
+	if call.Call.IsInvoke {
+		if call.Call.Value == NoValue {
+			return nil
+		}
+		return function.Value(call.Call.Value)
+	}
+	callee := objectCalleeForCall(nil, function, call)
+	if callee.Signature == nil || callee.Signature.Recv() == nil || len(call.Call.Args) == 0 {
+		return nil
+	}
+	return function.Value(call.Call.Args[0])
+}
+
+// objectCallExplicitArgs removes the receiver that SSA places in Args for
+// statically dispatched method calls. Interface invokes keep the receiver in
+// Call.Value and contain only explicit arguments in Args.
+func objectCallExplicitArgs(call *InstructionIR) []ValueID {
+	if call == nil || call.Call == nil {
+		return nil
+	}
+	if call.Call.IsInvoke {
+		return call.Call.Args
+	}
+	callee := objectCalleeForCall(nil, nil, call)
+	if callee.Signature != nil && callee.Signature.Recv() != nil && len(call.Call.Args) != 0 {
+		return call.Call.Args[1:]
+	}
+	return call.Call.Args
+}
+
+func recordDynamicObjectCall(plan *objectOwnershipFunctionPlan, call *InstructionIR, operation dynamicObjectCall) {
+	if plan == nil || call == nil {
+		return
+	}
+	plan.CallsIR[call] = operation
+}
+
+func recordDeferredObjectRelease(plan *objectOwnershipFunctionPlan, call *InstructionIR, operation dynamicObjectCall) {
+	if plan == nil || call == nil {
+		return
+	}
+	plan.DeferredReleasesIR[call] = operation
+}
+
+func objectCallTargetName(callee objectCallee) string {
+	if callee.OriginName != "" {
+		return callee.OriginName
+	}
+	return callee.Name
+}
+
+func isObjectWriteString(callee objectCallee) bool {
+	return callee.PkgPath == "io" && callee.Name == "WriteString" && callee.Signature != nil && callee.Signature.Recv() == nil
+}
+
+func isObjectReaderAt(callee objectCallee, packagePath string) bool {
+	if callee.Name != "ReadAt" || callee.PkgPath != packagePath || callee.Signature == nil || callee.Signature.Recv() == nil {
+		return false
+	}
+	receiver := callee.Signature.Recv().Type()
+	if isContextType(receiver, packagePath, "fragmentReader") {
+		return true
+	}
+	if !isKernelFilePointerType(receiver, packagePath) {
+		return false
+	}
+	sig := callee.Signature
+	if sig.Params().Len() != 2 || sig.Results().Len() != 2 {
+		return false
+	}
+	buffer, ok := types.Unalias(sig.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buffer.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(sig.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Int]) && isErrorType(sig.Results().At(1).Type())
+}
+
+func isObjectBinaryFile(callee objectCallee, packagePath string) bool {
+	if callee.Name != "File" || callee.PkgPath != packagePath || callee.Signature == nil || callee.Signature.Recv() == nil ||
+		callee.Signature.Params().Len() != 0 || callee.Signature.Results().Len() != 1 || !isIOReaderAtType(callee.Signature.Results().At(0).Type()) {
+		return false
+	}
+	receiver := callee.Signature.Recv().Type()
+	pointer, ok := types.Unalias(receiver).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(pointer.Elem()).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "BinaryParameters"
+}
+
+func isObjectFragmentReader(callee objectCallee, packagePath string) bool {
+	if callee.Name != "Packet" || callee.PkgPath != packagePath || callee.Signature == nil || callee.Signature.Recv() == nil ||
+		callee.Signature.Params().Len() != 0 || callee.Signature.Results().Len() != 1 || !isIOReaderAtType(callee.Signature.Results().At(0).Type()) {
+		return false
+	}
+	return isContextType(callee.Signature.Recv().Type(), packagePath, "XDP")
+}
+
+func isObjectFileReaderIntrinsic(callee objectCallee, packagePath string) bool {
+	return isObjectBinaryFile(callee, packagePath) || isObjectFragmentReader(callee, packagePath) || isObjectReaderAt(callee, packagePath)
+}
+
+func objectConcreteValueType(module *ModuleIR, function *FunctionIR, id ValueID) types.Type {
+	if function == nil || id == NoValue {
+		return nil
+	}
+	value := function.Value(id)
+	if value == nil {
+		return nil
+	}
+	if concrete := objectConcreteType(module, function, id, make(map[ValueID]bool)); concrete != nil {
+		return concrete
+	}
+	return value.Type
+}
+
+// planDynamicObjectOwnership accepts only the explicit BPF allocation API. It
+// proves nullable acquisition, local use, and exactly-once release before any
+// lowering can emit the kernel kfunc calls.
+func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResource, packagePath string, objectOutput bool) (*dynamicObjectCompilation, error) {
+	if module == nil || module.Entry == nil {
+		return nil, FormatError("ruraq: dynamic object analysis requires a verified module IR")
+	}
+	compilation := &dynamicObjectCompilation{
+		FunctionIRs: make(map[*FunctionIR]*objectOwnershipFunctionPlan),
+	}
+	for _, function := range module.Functions {
+		var calls, defers []*InstructionIR
+		for _, block := range function.Blocks {
+			for _, instruction := range block.Instructions {
+				if instruction.Call == nil {
+					continue
+				}
+				if instruction.Operation == IROpCall {
+					if err := rejectKptrMapMutation(function, instruction, resources, packagePath); err != nil {
+						return nil, err
+					}
+				}
+				callee := objectCalleeForCall(module, function, instruction)
+				if instruction.Operation == IROpCall && (isDynamicObjectIntrinsicIR(callee, packagePath) || isObjectWriteString(callee) || isObjectFileReaderIntrinsic(callee, packagePath)) {
+					calls = append(calls, instruction)
+				}
+				if instruction.Operation == IROpDefer && isDynamicObjectIntrinsicIR(callee, packagePath) {
+					defers = append(defers, instruction)
+				}
+			}
+		}
+		if len(calls) == 0 && len(defers) == 0 {
+			continue
+		}
+		position := calls[0].Position
+		if len(calls) == 0 {
+			position = defers[0].Position
+		}
+		if !objectOutput {
+			return nil, dynamicObjectSourceError(function, position, "dynamic object ownership and kernel file readers require CompileObject so local BTF type-ID relocations and kfunc references remain intact")
+		}
+		if function.Source == nil || function.Source.Fset == nil || function.Source.TypesSizes == nil {
+			return nil, dynamicObjectSourceError(function, position, "dynamic object layout requires source metadata and target Go type sizes")
+		}
+		plan := &objectOwnershipFunctionPlan{
+			CallsIR:            make(map[*InstructionIR]dynamicObjectCall),
+			DeferredReleasesIR: make(map[*InstructionIR]dynamicObjectCall),
+		}
+		compilation.FunctionIRs[function] = plan
+
+		for _, call := range calls {
+			callee := objectCalleeForCall(module, function, call)
+			socketOp, isSocket := resolveKernelSocketOpIR(callee, packagePath)
+			kptrMethod, _, isKptr := resolveKptrMethodIR(callee, packagePath)
+			switch {
+			case isSocket && socketOp == ksockOpDialUDP:
+				ptr, errValue := findTupleExtractsIR(call)
+				resource, _ := lookupKernelResourceContract("KernelSocket")
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectDialUDP, Kfunc: resource.releaseKfunc, PtrExtractIR: ptr, ErrExtractIR: errValue})
+				plan.Allocations = append(plan.Allocations, call)
+				compilation.hasKernelSocket = true
+			case isKptr && kptrMethod == kptrMethodAcquire:
+				slot, err := validateKptrSlot(module, function, objectCallReceiver(function, call), resources, packagePath)
+				if err != nil {
+					return nil, dynamicObjectSourceError(function, call.Position, "Kptr.Acquire: "+err.Error())
+				}
+				if !slot.isKernel || slot.resource.acquireKfunc == "" {
+					return nil, dynamicObjectSourceError(function, call.Position, fmt.Sprintf("Kptr.Acquire: no independent acquisition operation for Kptr[%s]", slot.objectType))
+				}
+				ptr, errValue := findTupleExtractsIR(call)
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectKptrAcquire, Object: slot.objectType, Kfunc: slot.resource.acquireKfunc, Slot: slot, PtrExtractIR: ptr, ErrExtractIR: errValue})
+				plan.Allocations = append(plan.Allocations, call)
+				compilation.hasKernelSocket = compilation.hasKernelSocket || slot.resource.goTypeName == "KernelSocket"
+				compilation.hasRCU = compilation.hasRCU || slot.resource.requiresRCUOnKptrAcq
+			case taskOwnershipKfuncIR(callee, packagePath) == taskAcquireKfunc:
+				if objectCallReceiver(function, call) == nil || len(objectCallExplicitArgs(call)) != 0 {
+					return nil, dynamicObjectSourceError(function, call.Position, "task Acquire requires a task receiver and no explicit arguments")
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectAllocate, Kfunc: taskAcquireKfunc})
+				plan.Allocations = append(plan.Allocations, call)
+				compilation.hasTaskOwnership = true
+			case dynamicObjectIntrinsicNameIR(callee) == "NewObject":
+				if len(call.Call.Args) != 0 || callee.Signature == nil || callee.Signature.Results().Len() != 1 {
+					return nil, dynamicObjectSourceError(function, call.Position, "NewObject requires one type argument, no value arguments, and one pointer result")
+				}
+				objectType, err := dynamicObjectType(call.Type)
+				if err != nil {
+					return nil, dynamicObjectSourceError(function, call.Position, err.Error())
+				}
+				if opaqueName, opaque := isOpaqueNonAllocatableType(objectType, packagePath); opaque {
+					return nil, dynamicObjectSourceError(function, call.Position, fmt.Sprintf("NewObject cannot allocate opaque kernel type %s", opaqueName))
+				}
+				objectBTF, err := btfDynamicObjectType(objectType, packagePath, function.Source.TypesSizes)
+				if err != nil {
+					return nil, dynamicObjectSourceError(function, call.Position, err.Error())
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectAllocate, Object: objectType, BTF: objectBTF})
+				plan.Allocations = append(plan.Allocations, call)
+			}
+		}
+
+		for _, call := range calls {
+			callee := objectCalleeForCall(module, function, call)
+			if isObjectWriteString(callee) {
+				writer := objectCallArg(function, call, 0)
+				if writer == nil {
+					return nil, dynamicObjectSourceError(function, call.Position, "io.WriteString requires a live owned KernelSocket")
+				}
+				origin := dynamicObjectOrigin(function, writer.ID, plan)
+				typ := objectConcreteValueType(module, function, writer.ID)
+				if !isContextType(typ, packagePath, "KernelSocket") || origin == nil {
+					return nil, dynamicObjectSourceError(function, call.Position, "io.WriteString requires a live owned KernelSocket")
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectSocketWrite, Kfunc: "bpf_ksock_send", Origin: origin})
+				compilation.hasKernelSocket = true
+				continue
+			}
+			if call.Call.IsInvoke && call.Call.Method != nil && call.Call.Method.Name() == "Write" {
+				origin := dynamicObjectOrigin(function, call.Call.Value, plan)
+				if origin == nil {
+					return nil, dynamicObjectSourceError(function, call.Position, "io.Writer.Write on KernelSocket requires a live owned socket reference")
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectSocketWrite, Kfunc: "bpf_ksock_send", Origin: origin})
+				compilation.hasKernelSocket = true
+				continue
+			}
+			if call.Call.IsInvoke && call.Call.Method != nil && call.Call.Method.Name() == "ReadAt" && isObjectReaderAt(callee, packagePath) {
+				kfunc := "bpf_dynptr_from_file"
+				if callee.Signature != nil && callee.Signature.Recv() != nil && isContextType(callee.Signature.Recv().Type(), packagePath, "fragmentReader") {
+					kfunc = "bpf_dynptr_from_xdp"
+					compilation.hasFragmentReader = true
+				} else {
+					compilation.hasFileReader = true
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectFileReadAt, Kfunc: kfunc})
+				continue
+			}
+			if isObjectFragmentReader(callee, packagePath) {
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectFragmentReader})
+				continue
+			}
+			if isObjectBinaryFile(callee, packagePath) {
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectBinaryFile})
+				compilation.hasFileReader = true
+				continue
+			}
+			if isObjectReaderAt(callee, packagePath) {
+				kfunc := "bpf_dynptr_from_file"
+				if callee.Signature.Recv() != nil && isContextType(callee.Signature.Recv().Type(), packagePath, "fragmentReader") {
+					kfunc = "bpf_dynptr_from_xdp"
+					compilation.hasFragmentReader = true
+				} else {
+					compilation.hasFileReader = true
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectFileReadAt, Kfunc: kfunc})
+				continue
+			}
+
+			socketOp, isSocket := resolveKernelSocketOpIR(callee, packagePath)
+			kptrMethod, _, isKptr := resolveKptrMethodIR(callee, packagePath)
+			if isSocket && (socketOp == ksockOpWrite || socketOp == ksockOpRelease) {
+				receiver := objectCallReceiver(function, call)
+				if receiver == nil {
+					return nil, dynamicObjectSourceError(function, call.Position, "KernelSocket operation requires a live owned socket reference")
+				}
+				origin := dynamicObjectOrigin(function, receiver.ID, plan)
+				if origin == nil {
+					return nil, dynamicObjectSourceError(function, call.Position, "KernelSocket operation requires a live owned socket reference")
+				}
+				kind, kfunc := dynamicObjectSocketWrite, "bpf_ksock_send"
+				if socketOp == ksockOpRelease {
+					kind, kfunc = dynamicObjectSocketRelease, "bpf_ksock_release"
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: kind, Kfunc: kfunc, Origin: origin})
+				compilation.hasKernelSocket = true
+				continue
+			}
+			if isKptr && (kptrMethod == kptrMethodSet || kptrMethod == kptrMethodClear) {
+				slot, err := validateKptrSlot(module, function, objectCallReceiver(function, call), resources, packagePath)
+				if err != nil {
+					return nil, dynamicObjectSourceError(function, call.Position, fmt.Sprintf("Kptr.%s: %v", objectCallTargetName(callee), err))
+				}
+				if kptrMethod == kptrMethodSet && slot.isKernel {
+					return nil, dynamicObjectSourceError(function, call.Position, fmt.Sprintf("Kptr.Set cannot initialize opaque kernel type %s; use Store with an owned reference", slot.objectType))
+				}
+				op := dynamicObjectCall{Slot: slot}
+				if slot.isKernel {
+					op.Kfunc = slot.resource.releaseKfunc
+				} else {
+					op.Object = slot.objectType
+					op.BTF, err = btfDynamicObjectType(slot.objectType, packagePath, function.Source.TypesSizes)
+					if err != nil {
+						return nil, dynamicObjectSourceError(function, call.Position, err.Error())
+					}
+				}
+				if kptrMethod == kptrMethodSet {
+					op.Kind = dynamicObjectKptrSet
+				} else {
+					op.Kind = dynamicObjectKptrClear
+				}
+				recordDynamicObjectCall(plan, call, op)
+				continue
+			}
+			if isKptr && (kptrMethod == kptrMethodStore || kptrMethod == kptrMethodSwap) {
+				slot, err := validateKptrSlot(module, function, objectCallReceiver(function, call), resources, packagePath)
+				if err != nil {
+					return nil, dynamicObjectSourceError(function, call.Position, fmt.Sprintf("Kptr.%s: %v", objectCallTargetName(callee), err))
+				}
+				var objectBTF btf.Type
+				if !slot.isKernel {
+					objectBTF, err = btfDynamicObjectType(slot.objectType, packagePath, function.Source.TypesSizes)
+					if err != nil {
+						return nil, dynamicObjectSourceError(function, call.Position, err.Error())
+					}
+				}
+				input := objectCallArg(function, call, 0)
+				inputNil := input == nil || input.IsNil()
+				var origin *InstructionIR
+				if !inputNil {
+					origin = dynamicObjectOrigin(function, input.ID, plan)
+					if origin == nil {
+						return nil, dynamicObjectSourceError(function, call.Position, fmt.Sprintf("Kptr.%s input must be nil or a live reference owned by this invocation", objectCallTargetName(callee)))
+					}
+				}
+				releaseKfunc := ""
+				if slot.isKernel {
+					releaseKfunc = slot.resource.releaseKfunc
+					compilation.hasKernelSocket = compilation.hasKernelSocket || slot.resource.goTypeName == "KernelSocket"
+				}
+				op := dynamicObjectCall{Object: slot.objectType, BTF: objectBTF, Origin: origin, Kfunc: releaseKfunc, Slot: slot, InputNil: inputNil}
+				if kptrMethod == kptrMethodStore {
+					op.Kind = dynamicObjectKptrStore
+				} else {
+					op.Kind = dynamicObjectKptrSwap
+					op.PtrExtractIR, op.ErrExtractIR = findTupleExtractsIR(call)
+					plan.Allocations = append(plan.Allocations, call)
+				}
+				recordDynamicObjectCall(plan, call, op)
+				continue
+			}
+			if taskOwnershipKfuncIR(callee, packagePath) == taskReleaseKfunc {
+				receiver := objectCallReceiver(function, call)
+				if receiver == nil || len(objectCallExplicitArgs(call)) != 0 {
+					return nil, dynamicObjectSourceError(function, call.Position, "task Close requires a task receiver and no explicit arguments")
+				}
+				origin := dynamicObjectOrigin(function, receiver.ID, plan)
+				originInfo, _ := plan.call(origin)
+				if origin == nil || originInfo.Kfunc != taskAcquireKfunc {
+					return nil, dynamicObjectSourceError(function, call.Position, "task Close requires the original owned reference returned by Acquire")
+				}
+				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectRelease, Kfunc: taskReleaseKfunc, Origin: origin})
+				continue
+			}
+			if dynamicObjectIntrinsicNameIR(callee) != "DropObject" {
+				continue
+			}
+			argument := objectCallArg(function, call, 0)
+			if argument == nil {
+				return nil, dynamicObjectSourceError(function, call.Position, "DropObject requires exactly one owned object pointer")
+			}
+			objectType, err := dynamicObjectType(argument.Type)
+			if err != nil {
+				return nil, dynamicObjectSourceError(function, call.Position, err.Error())
+			}
+			objectBTF, err := btfDynamicObjectType(objectType, packagePath, function.Source.TypesSizes)
+			if err != nil {
+				return nil, dynamicObjectSourceError(function, call.Position, err.Error())
+			}
+			origin := dynamicObjectOrigin(function, argument.ID, plan)
+			if origin == nil {
+				return nil, dynamicObjectSourceError(function, call.Position, "DropObject requires the original local result of NewObject; ownership transfer through aliases or parameters is not proven")
+			}
+			originInfo, _ := plan.call(origin)
+			if originInfo.Kfunc == taskAcquireKfunc {
+				return nil, dynamicObjectSourceError(function, call.Position, "task reference acquired by Acquire requires task Close")
+			}
+			if !types.Identical(types.Unalias(originInfo.Object), types.Unalias(objectType)) {
+				return nil, dynamicObjectSourceError(function, call.Position, "DropObject argument type differs from its NewObject allocation type")
+			}
+			recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectRelease, Object: objectType, BTF: objectBTF, Origin: origin})
+		}
+
+		for _, deferred := range defers {
+			callee := objectCalleeForCall(module, function, deferred)
+			if socketOp, ok := resolveKernelSocketOpIR(callee, packagePath); ok && socketOp == ksockOpRelease {
+				receiver := objectCallReceiver(function, deferred)
+				if receiver == nil {
+					return nil, dynamicObjectSourceError(function, deferred.Position, "deferred KernelSocket.Close requires a live owned socket reference")
+				}
+				origin := dynamicObjectOrigin(function, receiver.ID, plan)
+				if origin == nil {
+					return nil, dynamicObjectSourceError(function, deferred.Position, "deferred KernelSocket.Close requires a live owned socket reference")
+				}
+				recordDeferredObjectRelease(plan, deferred, dynamicObjectCall{Kind: dynamicObjectSocketRelease, Kfunc: "bpf_ksock_release", Origin: origin})
+				compilation.hasKernelSocket = true
+				continue
+			}
+			if taskOwnershipKfuncIR(callee, packagePath) == taskReleaseKfunc {
+				receiver := objectCallReceiver(function, deferred)
+				if receiver == nil {
+					return nil, dynamicObjectSourceError(function, deferred.Position, "deferred task Close requires the original owned reference returned by Acquire")
+				}
+				origin := dynamicObjectOrigin(function, receiver.ID, plan)
+				originInfo, _ := plan.call(origin)
+				if origin == nil || originInfo.Kfunc != taskAcquireKfunc {
+					return nil, dynamicObjectSourceError(function, deferred.Position, "deferred task Close requires the original owned reference returned by Acquire")
+				}
+				recordDeferredObjectRelease(plan, deferred, dynamicObjectCall{Kind: dynamicObjectRelease, Kfunc: taskReleaseKfunc, Origin: origin})
+				continue
+			}
+			if dynamicObjectIntrinsicNameIR(callee) == "DropObject" && len(deferred.Call.Args) == 1 {
+				origin := dynamicObjectOrigin(function, deferred.Call.Args[0], plan)
+				if origin == nil {
+					return nil, dynamicObjectSourceError(function, deferred.Position, "deferred DropObject requires a live owned object reference")
+				}
+				originInfo, _ := plan.call(origin)
+				recordDeferredObjectRelease(plan, deferred, dynamicObjectCall{Kind: dynamicObjectRelease, Object: originInfo.Object, BTF: originInfo.BTF, Origin: origin})
+				continue
+			}
+			return nil, dynamicObjectSourceError(function, deferred.Position, fmt.Sprintf("deferred %s is not a supported consuming release operation", objectCallTargetName(callee)))
+		}
+
+		for _, allocation := range plan.Allocations {
+			if err := validateDynamicObjectUses(function, plan, allocation); err != nil {
+				return nil, err
+			}
+			target := "bpf_obj_new_impl / bpf_obj_drop_impl"
+			if allocationInfo, _ := plan.call(allocation); allocationInfo.Kfunc == taskAcquireKfunc {
+				target = taskAcquireKfunc + " / " + taskReleaseKfunc
+			}
+			proof := ProofWitness{Rule: ProofOwnership, Function: qualifiedFunctionIR(function), Position: allocation.Position,
+				Subject: "owned BPF object lifetime", Reason: "the nullable allocation is checked before memory access, does not escape the invocation, and every reachable exit releases a live reference exactly once",
+				Origin: function.Value(allocation.ID), Target: target}
+			plan.Proofs = append(plan.Proofs, proof)
+			module.Proofs = append(module.Proofs, proof)
+		}
+		plan.MaxLive = max(plan.MaxLive, len(plan.Allocations))
+	}
+	if len(compilation.FunctionIRs) == 0 {
+		return nil, nil
+	}
+	return compilation, nil
+}
+
+// rejectKptrMapMutation rejects whole-value writes before lowering can route
+// Array.Update through its direct helper path.
+func rejectKptrMapMutation(function *FunctionIR, call *InstructionIR, resources map[string]mapResource, packagePath string) error {
+	if function == nil || call == nil || call.Call == nil || len(call.Call.Args) == 0 {
+		return nil
+	}
+	method := mapOperationFunctionIR(call.Call)
+	operation, ok := resolveMapOperationIR(method, packagePath)
+	if !ok || method == nil || (operation.op != mapOpUpdate && operation.op != mapOpDelete) {
+		return nil
+	}
+	global := globalIRFromValue(function, call.Call.Args[0], make(map[ValueID]bool))
+	if global == nil {
+		return nil
+	}
+	resource, ok := resources[global.Name]
+	if !ok || !resource.hasKptr {
+		return nil
+	}
+	return dynamicObjectSourceError(function, call.Position, "map "+method.Name+" is unavailable for values containing Kptr fields")
+}
+
+func dynamicObjectIntrinsicNameIR(function objectCallee) string {
+	return objectCallTargetName(function)
+}
+
+func dynamicObjectType(typ types.Type) (types.Type, error) {
+	if typ == nil {
+		return nil, FormatError("dynamic object type is unavailable")
+	}
+	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
+	if !ok {
+		return nil, FormatError("dynamic object operation requires a pointer to a concrete struct type")
+	}
+	objectType := types.Unalias(pointer.Elem())
+	named, ok := objectType.(*types.Named)
+	if !ok {
+		return nil, FormatError("dynamic object type must be a named struct type")
+	}
+	if typeContainsTypeParam(objectType, make(map[types.Type]bool)) {
+		return nil, FormatError("dynamic object type must be fully instantiated")
+	}
+	if _, ok := named.Underlying().(*types.Struct); !ok {
+		return nil, FormatError("dynamic object type %s must have struct underlying type", objectType)
+	}
+	return objectType, nil
+}
+
+// kptrSlotTarget describes a validated persistent Kptr[T] slot, either a
+// zero-initialized package-level Kptr variable (lowered to a 1-entry Array
+// map) or a top-level Kptr field inside a supported HashMap/Array lookup value.
+type kptrSlotTarget struct {
+	isGlobal   bool
+	mapName    string
+	objectType types.Type
+	resource   kernelResourceContract
+	isKernel   bool
+	fieldIndex int
+}
+
+func validateKptrSlot(module *ModuleIR, function *FunctionIR, slot *ValueIR, resources map[string]mapResource, packagePath string) (kptrSlotTarget, error) {
+	if slot == nil {
+		return kptrSlotTarget{}, FormatError("slot argument is missing")
+	}
+	slotPtr, ok := types.Unalias(slot.Type).Underlying().(*types.Pointer)
+	if !ok {
+		return kptrSlotTarget{}, FormatError("slot argument must point to a Kptr")
+	}
+	objectType, ok := kptrElementType(slotPtr.Elem(), packagePath)
+	if !ok {
+		return kptrSlotTarget{}, FormatError("slot argument must point to ruraq.Kptr[T]")
+	}
+	resContract, isKernel := resolveKernelResourceType(objectType, packagePath)
+	if isKernel && !resContract.kptrSupported {
+		return kptrSlotTarget{}, FormatError("Kptr[%s] is not supported for persistent map storage", objectType)
+	}
+
+	// Case 1: Package-level global Kptr[T] lowered to a 1-entry Array map.
+	if global := objectGlobal(slot); global != nil {
+		resource, ok := resources[global.Name]
+		if !ok || !resource.isGlobalKptr {
+			return kptrSlotTarget{}, FormatError("global %q is not a persistent Kptr resource", global.Name)
+		}
+		if !types.Identical(types.Unalias(resource.kptrElemType), types.Unalias(objectType)) {
+			return kptrSlotTarget{}, FormatError("Kptr slot element type does not match its global declaration")
+		}
+		return kptrSlotTarget{
+			isGlobal:   true,
+			mapName:    global.Name,
+			objectType: objectType,
+			resource:   resContract,
+			isKernel:   isKernel,
+		}, nil
+	}
+
+	// Case 2: Top-level Kptr field in a supported HashMap or Array Lookup value.
+	field := slot.Def
+	if field == nil || field.Operation != IROpFieldAddr || len(field.Args) == 0 {
+		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable or the address of a top-level Kptr field in a map value")
+	}
+	lookupValue := function.Value(field.Args[0])
+	if lookupValue == nil || lookupValue.Def == nil || lookupValue.Def.Operation != IROpCall || lookupValue.Def.Call == nil {
+		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable in a map Lookup result")
+	}
+	lookup := lookupValue.Def
+	callee := objectCalleeForCall(module, function, lookup)
+	if callee.PkgPath != packagePath || callee.Name != "Lookup" || callee.Signature == nil || callee.Signature.Recv() == nil || lookup.Call.Value == NoValue {
+		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable in a map Lookup result")
+	}
+	receiver := objectCallReceiver(function, lookup)
+	if receiver == nil {
+		return kptrSlotTarget{}, FormatError("Kptr field map must be a static package-level declaration")
+	}
+	global := globalIRFromValue(function, receiver.ID, make(map[ValueID]bool))
+	if global == nil {
+		return kptrSlotTarget{}, FormatError("Kptr field map must be a static package-level declaration")
+	}
+	resource, ok := resources[global.Name]
+	if !ok || !resource.hasKptr || (resource.kind != ebpf.Hash && resource.kind != ebpf.Array) {
+		return kptrSlotTarget{}, FormatError("Kptr slot requires a HashMap or Array value with a BTF-tagged Kptr field")
+	}
+	mapPointer, ok := types.Unalias(lookup.Type).Underlying().(*types.Pointer)
+	if !ok || !types.Identical(types.Unalias(mapPointer.Elem()), types.Unalias(resource.valueType)) {
+		return kptrSlotTarget{}, FormatError("Kptr field does not belong to the declared map value type")
+	}
+	structure, ok := types.Unalias(mapPointer.Elem()).Underlying().(*types.Struct)
+	if !ok || field.FieldIdx < 0 || field.FieldIdx >= structure.NumFields() {
+		return kptrSlotTarget{}, FormatError("Kptr field index is outside the map value layout")
+	}
+	fieldObjectType, ok := kptrElementType(structure.Field(field.FieldIdx).Type(), packagePath)
+	if !ok || !types.Identical(types.Unalias(fieldObjectType), types.Unalias(objectType)) {
+		return kptrSlotTarget{}, FormatError("selected map field is not a Kptr[T] matching the object type")
+	}
+	return kptrSlotTarget{
+		isGlobal:   false,
+		mapName:    global.Name,
+		objectType: objectType,
+		resource:   resContract,
+		isKernel:   isKernel,
+		fieldIndex: field.FieldIdx,
+	}, nil
+}
+
+func objectGlobal(value *ValueIR) *GlobalIR {
+	if value == nil || value.Kind != ValGlobal {
+		return nil
+	}
+	return value.Global
+}
+
+func btfDynamicObjectType(typ types.Type, packagePath string, sizes types.Sizes) (btf.Type, error) {
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok || sizes == nil {
+		return nil, FormatError("dynamic object requires a named struct and target type sizes")
+	}
+	if !dynamicObjectFieldsSupported(named.Underlying(), make(map[types.Type]bool)) {
+		return nil, FormatError("dynamic object %s may contain only fixed scalar, array, and struct fields; pointer-bearing or runtime-sized fields are unsupported", typ)
+	}
+	converted, err := btfTypeForGo(named.Underlying(), packagePath, sizes)
+	if err != nil {
+		return nil, WrapError(fmt.Sprintf("dynamic object %s BTF layout", typ), err)
+	}
+	structure, ok := converted.(*btf.Struct)
+	if !ok {
+		return nil, FormatError("dynamic object %s did not produce a BTF struct", typ)
+	}
+	copy := *structure
+	if copy.Size == 0 {
+		return nil, FormatError("dynamic object %s must have non-zero size", typ)
+	}
+	identity := types.TypeString(named, func(pkg *types.Package) string {
+		if pkg == nil {
+			return ""
+		}
+		return pkg.Path()
+	})
+	digest := sha256.Sum256([]byte(identity))
+	copy.Name = "ruraq_obj_" + hex.EncodeToString(digest[:8])
+	return &copy, nil
+}
+
+func dynamicObjectFieldsSupported(typ types.Type, seen map[types.Type]bool) bool {
+	typ = types.Unalias(typ)
+	if seen[typ] {
+		return false
+	}
+	seen[typ] = true
+	defer delete(seen, typ)
+	switch underlying := typ.Underlying().(type) {
+	case *types.Basic:
+		return isScalar(typ)
+	case *types.Array:
+		return dynamicObjectFieldsSupported(underlying.Elem(), seen)
+	case *types.Struct:
+		for index := range underlying.NumFields() {
+			if !dynamicObjectFieldsSupported(underlying.Field(index).Type(), seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func findTupleExtractsIR(call *InstructionIR) (*InstructionIR, *InstructionIR) {
+	if call == nil {
+		return nil, nil
+	}
+	var pointer, errValue *InstructionIR
+	for _, user := range callUsers(call) {
+		if user.Operation != IROpExtract || len(user.Args) == 0 || user.Args[0] != call.ID {
+			continue
+		}
+		if user.FieldIdx == 0 {
+			pointer = user
+		} else if user.FieldIdx == 1 {
+			errValue = user
+		}
+	}
+	return pointer, errValue
+}
+
+func callUsers(call *InstructionIR) []*InstructionIR {
+	if call == nil || call.ID == NoValue || call.Block == nil || call.Block.Function == nil {
+		return nil
+	}
+	value := call.Block.Function.Value(call.ID)
+	if value == nil {
+		return nil
+	}
+	return value.Users
+}
+
+func isOwnershipProducerKind(kind dynamicObjectCallKind) bool {
+	switch kind {
+	case dynamicObjectAllocate, dynamicObjectKptrAcquire, dynamicObjectKptrSwap, dynamicObjectDialUDP:
+		return true
+	default:
+		return false
+	}
+}
+
+func dynamicObjectOrigin(function *FunctionIR, id ValueID, plan *objectOwnershipFunctionPlan) *InstructionIR {
+	return dynamicObjectOriginSeen(function, id, plan, make(map[ValueID]bool))
+}
+
+func dynamicObjectOriginSeen(function *FunctionIR, id ValueID, plan *objectOwnershipFunctionPlan, seen map[ValueID]bool) *InstructionIR {
+	if function == nil || plan == nil || id == NoValue {
+		return nil
+	}
+	if seen[id] {
+		return nil
+	}
+	seen[id] = true
+	defer delete(seen, id)
+	value := function.Value(id)
+	if value == nil || value.Def == nil {
+		return nil
+	}
+	instruction := value.Def
+	switch instruction.Operation {
+	case IROpCall:
+		operation, _ := plan.call(instruction)
+		if isOwnershipProducerKind(operation.Kind) {
+			return instruction
+		}
+	case IROpExtract:
+		if instruction.FieldIdx == 0 && len(instruction.Args) != 0 {
+			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+		}
+	case IROpMakeInterface, IROpChangeInterface, IROpChangeType, IROpConvert:
+		if len(instruction.Args) != 0 {
+			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+		}
+	case IROpUnOp:
+		if instruction.Token == token.MUL && len(instruction.Args) != 0 {
+			loaded := function.Value(instruction.Args[0])
+			if loaded != nil && loaded.Def != nil && loaded.Def.Operation == IROpAlloc {
+				return localStoredObjectOrigin(function, loaded.ID, plan, seen)
+			}
+			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+		}
+	case IROpPhi:
+		var origin *InstructionIR
+		for _, edge := range instruction.PhiEdges {
+			candidate := dynamicObjectOriginSeen(function, edge.Value, plan, seen)
+			if candidate == nil || origin != nil && origin != candidate {
+				return nil
+			}
+			origin = candidate
+		}
+		return origin
+	}
+	return nil
+}
+
+func localStoredObjectOrigin(function *FunctionIR, storage ValueID, plan *objectOwnershipFunctionPlan, seen map[ValueID]bool) *InstructionIR {
+	value := function.Value(storage)
+	if value == nil || value.Def == nil || value.Def.Operation != IROpAlloc || value.Def.Heap {
+		return nil
+	}
+	var origin *InstructionIR
+	for _, user := range value.Users {
+		if user.Operation != IROpStore || len(user.Args) < 2 || user.Args[0] != storage {
+			continue
+		}
+		stored := function.Value(user.Args[1])
+		if stored != nil && stored.IsNil() {
+			continue
+		}
+		candidate := dynamicObjectOriginSeen(function, user.Args[1], plan, seen)
+		if candidate == nil || origin != nil && origin != candidate {
+			return nil
+		}
+		origin = candidate
+	}
+	return origin
+}
+
+func isObjectAllocationValue(function *FunctionIR, id ValueID, allocation *InstructionIR, plan *objectOwnershipFunctionPlan) bool {
+	return id != NoValue && (id == allocationTokenValue(allocation, plan) || dynamicObjectOrigin(function, id, plan) == allocation)
+}
+
+func allocationTokenValue(allocation *InstructionIR, plan *objectOwnershipFunctionPlan) ValueID {
+	if plan != nil {
+		if info, ok := plan.call(allocation); ok && info.PtrExtractIR != nil {
+			return info.PtrExtractIR.ID
+		}
+	}
+	if allocation == nil {
+		return NoValue
+	}
+	return allocation.ID
+}
+
+func instructionUsesAllocation(function *FunctionIR, instruction, allocation *InstructionIR, plan *objectOwnershipFunctionPlan) bool {
+	if instruction == nil || allocation == nil {
+		return false
+	}
+	if instruction == allocation {
+		return true
+	}
+	for _, id := range instruction.Args {
+		if dynamicObjectOrigin(function, id, plan) == allocation || id == allocationTokenValue(allocation, plan) {
+			return true
+		}
+	}
+	if instruction.Call != nil {
+		if dynamicObjectOrigin(function, instruction.Call.Value, plan) == allocation || instruction.Call.Value == allocationTokenValue(allocation, plan) {
+			return true
+		}
+		for _, id := range instruction.Call.Args {
+			if dynamicObjectOrigin(function, id, plan) == allocation || id == allocationTokenValue(allocation, plan) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dynamicObjectSourceError(function *FunctionIR, position token.Pos, message string) error {
+	formatted := FormatError("%s", message)
+	if function != nil && function.Source != nil && function.Source.Fset != nil {
+		return wrapSourceError(function.Source.Fset, position, formatted)
+	}
+	return formatted
+}
+
+func dynamicObjectKfuncBTFTypes() []btf.Type {
+	voidPointer := &btf.Pointer{Target: &btf.Void{}}
+	uint64Type := &btf.Int{Name: "u64", Size: 8, Encoding: btf.Unsigned}
+	return []btf.Type{
+		&btf.Func{
+			Name: "bpf_obj_new_impl",
+			Type: &btf.FuncProto{
+				Return: voidPointer,
+				Params: []btf.FuncParam{
+					{Name: "local_type_id__k", Type: uint64Type},
+					{Name: "meta__ign", Type: voidPointer},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+		&btf.Func{
+			Name: "bpf_obj_drop_impl",
+			Type: &btf.FuncProto{
+				Return: &btf.Void{},
+				Params: []btf.FuncParam{
+					{Name: "p__alloc", Type: voidPointer},
+					{Name: "meta__ign", Type: voidPointer},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+	}
+}
+
+func taskOwnershipBTFTypes() []btf.Type {
+	task := &btf.Pointer{Target: taskProjection.root}
+	params := []btf.FuncParam{{Name: "p", Type: task}}
+	return []btf.Type{
+		&btf.Func{Name: taskAcquireKfunc, Type: &btf.FuncProto{Return: task, Params: params}, Linkage: btf.ExternFunc},
+		&btf.Func{Name: taskReleaseKfunc, Type: &btf.FuncProto{Return: &btf.Void{}, Params: params}, Linkage: btf.ExternFunc},
+	}
+}
+
+func ksockKfuncBTFTypes() []btf.Type {
+	ksockStruct := &btf.Struct{Name: "bpf_ksock"}
+	optsStruct := &btf.Struct{Name: "bpf_ksock_create_opts"}
+	addrUnion := &btf.Union{Name: "bpf_ksock_addr"}
+	ksockPtr := &btf.Pointer{Target: ksockStruct}
+	constOptsPtr := &btf.Pointer{Target: &btf.Const{Type: optsStruct}}
+	constAddrPtr := &btf.Pointer{Target: &btf.Const{Type: addrUnion}}
+	constVoidPtr := &btf.Pointer{Target: &btf.Const{Type: &btf.Void{}}}
+	int32Type := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	uint32Type := &btf.Int{Name: "u32", Size: 4, Encoding: btf.Unsigned}
+	int32Ptr := &btf.Pointer{Target: int32Type}
+	return []btf.Type{
+		&btf.Func{
+			Name: "bpf_ksock_create",
+			Type: &btf.FuncProto{
+				Return: ksockPtr,
+				Params: []btf.FuncParam{
+					{Name: "opts", Type: constOptsPtr},
+					{Name: "opts__sz", Type: uint32Type},
+					{Name: "err__uninit", Type: int32Ptr},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+		&btf.Func{
+			Name: "bpf_ksock_connect",
+			Type: &btf.FuncProto{
+				Return: int32Type,
+				Params: []btf.FuncParam{
+					{Name: "ks", Type: ksockPtr},
+					{Name: "addr", Type: constAddrPtr},
+					{Name: "addr__sz", Type: uint32Type},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+		&btf.Func{
+			Name: "bpf_ksock_acquire",
+			Type: &btf.FuncProto{
+				Return: ksockPtr,
+				Params: []btf.FuncParam{
+					{Name: "ks", Type: ksockPtr},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+		&btf.Func{
+			Name: "bpf_ksock_send",
+			Type: &btf.FuncProto{
+				Return: int32Type,
+				Params: []btf.FuncParam{
+					{Name: "ks", Type: ksockPtr},
+					{Name: "data", Type: constVoidPtr},
+					{Name: "data__sz", Type: uint32Type},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+		&btf.Func{
+			Name: "bpf_ksock_release",
+			Type: &btf.FuncProto{
+				Return: &btf.Void{},
+				Params: []btf.FuncParam{
+					{Name: "ks", Type: ksockPtr},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+	}
+}
+
+func fileDynptrKfuncBTFTypes() []btf.Type {
+	fileStruct := &btf.Struct{Name: "file"}
+	dynptrStruct := &btf.Struct{Name: "bpf_dynptr"}
+	filePtr := &btf.Pointer{Target: fileStruct}
+	dynptrPtr := &btf.Pointer{Target: dynptrStruct}
+	int32Type := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	uint32Type := &btf.Int{Name: "u32", Size: 4, Encoding: btf.Unsigned}
+	return []btf.Type{
+		&btf.Func{
+			Name: "bpf_dynptr_from_file",
+			Type: &btf.FuncProto{
+				Return: int32Type,
+				Params: []btf.FuncParam{
+					{Name: "file", Type: filePtr},
+					{Name: "flags", Type: uint32Type},
+					{Name: "ptr__uninit", Type: dynptrPtr},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+		&btf.Func{
+			Name: "bpf_dynptr_file_discard",
+			Type: &btf.FuncProto{
+				Return: int32Type,
+				Params: []btf.FuncParam{
+					{Name: "dynptr", Type: dynptrPtr},
+				},
+			},
+			Linkage: btf.ExternFunc,
+		},
+	}
+}
+
+func rcuKfuncBTFTypes() []btf.Type {
+	emptyProto := &btf.FuncProto{Return: &btf.Void{}}
+	return []btf.Type{
+		&btf.Func{Name: "bpf_rcu_read_lock", Type: emptyProto, Linkage: btf.ExternFunc},
+		&btf.Func{Name: "bpf_rcu_read_unlock", Type: emptyProto, Linkage: btf.ExternFunc},
+	}
+}
+
+type dynamicObjectCallKind uint8
+
+const (
+	dynamicObjectAllocate dynamicObjectCallKind = iota + 1
+	dynamicObjectRelease
+	dynamicObjectKptrAcquire
+	dynamicObjectKptrSwap
+	dynamicObjectKptrStore
+	dynamicObjectKptrSet
+	dynamicObjectKptrClear
+	dynamicObjectDialUDP
+	dynamicObjectSocketWrite
+	dynamicObjectSocketRelease
+	dynamicObjectFragmentReader
+	dynamicObjectBinaryFile
+	dynamicObjectFileReadAt
+)
+
+type dynamicObjectCall struct {
+	Kind         dynamicObjectCallKind
+	Object       types.Type
+	BTF          btf.Type
+	Origin       *InstructionIR
+	Kfunc        string
+	Slot         kptrSlotTarget
+	PtrExtractIR *InstructionIR
+	ErrExtractIR *InstructionIR
+	InputNil     bool
+}
+
+// objectOwnershipFunctionPlan connects each source intrinsic to its typed BTF
+// object and records the control-flow proof consumed by lowering.
+type objectOwnershipFunctionPlan struct {
+	CallsIR            map[*InstructionIR]dynamicObjectCall
+	DeferredReleasesIR map[*InstructionIR]dynamicObjectCall
+	Allocations        []*InstructionIR
+	Proofs             []ProofWitness
+	MaxLive            int
+	KsockLayout        *ksockBTFLayout
+	FileLayout         *fileReaderBTFLayout
+}
+
+type dynamicObjectCompilation struct {
+	FunctionIRs       map[*FunctionIR]*objectOwnershipFunctionPlan
+	hasTaskOwnership  bool
+	hasKernelSocket   bool
+	hasFileReader     bool
+	hasFragmentReader bool
+	hasRCU            bool
+	ksockLayout       *ksockBTFLayout
+	fileLayout        *fileReaderBTFLayout
+}
+
+func (plan *objectOwnershipFunctionPlan) call(call *InstructionIR) (dynamicObjectCall, bool) {
+	if plan == nil {
+		return dynamicObjectCall{}, false
+	}
+	operation, ok := plan.CallsIR[call]
+	return operation, ok
+}
+
+func (plan *objectOwnershipFunctionPlan) deferredRelease(call *InstructionIR) (dynamicObjectCall, bool) {
+	if plan == nil {
+		return dynamicObjectCall{}, false
+	}
+	operation, ok := plan.DeferredReleasesIR[call]
+	return operation, ok
+}
+
+type objectLifeState uint8
+
+const (
+	objectLifeAbsent objectLifeState = 1 << iota
+	objectLifeNil
+	objectLifeOwned
+	objectLifeDeferred
+	objectLifeReleased
+	objectLifeTransferred
+)
+
+func validateDynamicObjectUses(function *FunctionIR, plan *objectOwnershipFunctionPlan, allocation *InstructionIR) error {
+	for _, block := range function.Blocks {
+		for _, instruction := range block.Instructions {
+			if !instructionUsesAllocation(function, instruction, allocation, plan) {
+				continue
+			}
+			if err := validateDynamicObjectUse(function, plan, allocation, instruction); err != nil {
+				return err
+			}
+		}
+	}
+	return validateDynamicObjectFlow(function, plan, allocation)
+}
+
+func validateDynamicObjectUse(function *FunctionIR, plan *objectOwnershipFunctionPlan, allocation, instruction *InstructionIR) error {
+	if instruction == nil || allocation == nil {
+		return nil
+	}
+	if instruction == allocation {
+		return nil
+	}
+	tokenValue := allocationTokenValue(allocation, plan)
+	switch instruction.Operation {
+	case IROpExtract:
+		if len(instruction.Args) != 0 && instruction.Args[0] == allocation.ID {
+			return nil
+		}
+	case IROpMakeInterface:
+		if len(instruction.Args) != 0 && dynamicObjectOrigin(function, instruction.Args[0], plan) == allocation &&
+			supportedStaticInterfaceValueIR(function, instruction) {
+			return nil
+		}
+	case IROpBinOp:
+		if (instruction.Token == token.EQL || instruction.Token == token.NEQ) && len(instruction.Args) >= 2 &&
+			((isObjectAllocationValue(function, instruction.Args[0], allocation, plan) && isNilIRValue(function, instruction.Args[1])) ||
+				(isObjectAllocationValue(function, instruction.Args[1], allocation, plan) && isNilIRValue(function, instruction.Args[0]))) {
+			return nil
+		}
+	case IROpFieldAddr, IROpIndexAddr:
+		if len(instruction.Args) != 0 && (dynamicObjectOrigin(function, instruction.Args[0], plan) == allocation ||
+			arenaValueHasOrigin(function, instruction.Args[0], tokenValue, make(map[ValueID]bool))) {
+			return nil
+		}
+	case IROpStore:
+		if len(instruction.Args) >= 2 && arenaValueHasOrigin(function, instruction.Args[0], tokenValue, make(map[ValueID]bool)) &&
+			!arenaValueHasOrigin(function, instruction.Args[1], tokenValue, make(map[ValueID]bool)) {
+			return nil
+		}
+		if len(instruction.Args) >= 2 && isObjectAllocationValue(function, instruction.Args[1], allocation, plan) {
+			storage := function.Value(instruction.Args[0])
+			if storage != nil && storage.Def != nil && storage.Def.Operation == IROpAlloc && !storage.Def.Heap {
+				return nil
+			}
+		}
+	case IROpUnOp:
+		if instruction.Token == token.MUL && len(instruction.Args) != 0 &&
+			(dynamicObjectOrigin(function, instruction.Args[0], plan) == allocation ||
+				arenaValueHasOrigin(function, instruction.Args[0], tokenValue, make(map[ValueID]bool)) ||
+				localStoredObjectOrigin(function, instruction.Args[0], plan, make(map[ValueID]bool)) == allocation) {
+			return nil
+		}
+	case IROpCall:
+		if objectCall, ok := plan.call(instruction); ok && objectCall.Origin == allocation {
+			switch objectCall.Kind {
+			case dynamicObjectRelease, dynamicObjectKptrStore, dynamicObjectKptrSwap, dynamicObjectSocketWrite, dynamicObjectSocketRelease:
+				return nil
+			}
+		}
+	case IROpDefer:
+		if deferred, ok := plan.deferredRelease(instruction); ok && deferred.Origin == allocation {
+			return nil
+		}
+	}
+	return dynamicObjectSourceError(function, instruction.Position,
+		"owned object pointer may only be nil-checked, accessed while live, and passed to its matching release or transfer operation; aliases, returns, stores, callbacks, and ordinary calls are not proven safe")
+}
+
+func isNilIRValue(function *FunctionIR, id ValueID) bool {
+	value := function.Value(id)
+	return value != nil && value.IsNil()
+}
+
+func supportedStaticInterfaceValueIR(function *FunctionIR, instruction *InstructionIR) bool {
+	if function == nil || instruction == nil || instruction.Operation != IROpMakeInterface || len(instruction.Args) == 0 {
+		return false
+	}
+	concrete := function.Value(instruction.Args[0])
+	if concrete == nil || !supportedInterfaceConcreteValue(concrete.Type) {
+		return false
+	}
+	return staticInterfaceValueUsedOnlyByCallsIR(function, instruction.ID, make(map[ValueID]bool)) ||
+		staticInterfaceValueHasPlannedAssertionIR(function, instruction)
+}
+
+func staticInterfaceValueUsedOnlyByCallsIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
+	if id == NoValue || visiting[id] {
+		return false
+	}
+	value := function.Value(id)
+	if value == nil {
+		return false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	foundCall := false
+	for _, user := range value.Users {
+		if user == nil {
+			return false
+		}
+		switch user.Operation {
+		case IROpCall:
+			call := user.Call
+			if call == nil {
+				return false
+			}
+			if staticInterfaceArgumentToResolvedCallIR(function, id, call) {
+				foundCall = true
+				continue
+			}
+			callee := objectCalleeForCall(nil, function, user)
+			if isObjectWriteString(callee) && len(call.Args) > 0 && call.Args[0] == id {
+				foundCall = true
+				continue
+			}
+			if call.IsInvoke && call.Value == id && call.Method != nil && call.Method.Name() == "Write" && isIOWriterType(value.Type) {
+				foundCall = true
+				continue
+			}
+			return false
+		case IROpPhi:
+			containsValue := false
+			for _, edge := range user.PhiEdges {
+				if edge.Value == id {
+					containsValue = true
+					break
+				}
+			}
+			if !containsValue || !staticInterfaceValueUsedOnlyByCallsIR(function, user.ID, visiting) {
+				return false
+			}
+			foundCall = true
+		default:
+			return false
+		}
+	}
+	return foundCall
+}
+
+// staticInterfaceArgumentToResolvedCallIR accepts a concrete interface value
+// passed to a statically known function whose corresponding parameter is an
+// interface. The call planner specializes that parameter from this concrete
+// argument; the callee's escape summary still decides whether its storage may
+// be retained.
+func staticInterfaceArgumentToResolvedCallIR(function *FunctionIR, id ValueID, call *CallCommonIR) bool {
+	if function == nil || id == NoValue || call == nil || call.IsInvoke || call.StaticCallee == nil {
+		return false
+	}
+	concrete := objectConcreteType(nil, function, id, make(map[ValueID]bool))
+	if concrete == nil {
+		return false
+	}
+	parameters := call.StaticCallee.Signature
+	if parameters == nil {
+		return false
+	}
+	parameterOffset := 0
+	if parameters.Recv() != nil {
+		parameterOffset = 1
+	}
+	for argumentIndex, argument := range call.Args {
+		if argument != id {
+			continue
+		}
+		parameterIndex := argumentIndex - parameterOffset
+		if parameterIndex < 0 || parameterIndex >= parameters.Params().Len() {
+			return false
+		}
+		parameterType := parameters.Params().At(parameterIndex).Type()
+		if _, ok := types.Unalias(parameterType).Underlying().(*types.Interface); ok && types.AssignableTo(concrete, parameterType) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIOWriterType(typ types.Type) bool {
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "io" && named.Obj().Name() == "Writer"
+}
+
+func validateDynamicObjectFlow(function *FunctionIR, plan *objectOwnershipFunctionPlan, allocation *InstructionIR) error {
+	if function == nil || len(function.Blocks) == 0 || allocation == nil {
+		return nil
+	}
+	incoming, _ := SolveDataflow(function, Dataflow[objectLifeState]{
+		Init:  func(*FunctionIR) objectLifeState { return objectLifeAbsent },
+		Clone: func(s objectLifeState) objectLifeState { return s },
+		Transfer: func(blk *BlockIR, state *objectLifeState) {
+			*state = transferObjectLife(function, blk, *state, plan, allocation)
+		},
+		Edge: func(from, to *BlockIR, state *objectLifeState) bool {
+			if len(from.Instructions) != 0 {
+				branch := from.Instructions[len(from.Instructions)-1]
+				if branch.Operation == IROpIf && len(branch.Targets) == 2 {
+					trueState, falseState := splitObjectLife(function, *state, branch.Args[0], allocation, plan)
+					if to == branch.Targets[0] {
+						*state = trueState
+					} else if to == branch.Targets[1] {
+						*state = falseState
+					}
+				}
+			}
+			return *state != 0
+		},
+		Join: func(dst *objectLifeState, src objectLifeState) bool {
+			merged := *dst | src
+			if merged == *dst {
+				return false
+			}
+			*dst = merged
+			return true
+		},
+	})
+
+	for _, block := range function.Blocks {
+		state, reachable := incoming[block]
+		if !reachable {
+			continue
+		}
+		for _, instruction := range block.Instructions {
+			if instruction.Operation == IROpDefer {
+				if deferred, ok := plan.deferredRelease(instruction); ok && deferred.Origin == allocation {
+					if state != objectLifeOwned {
+						message := "deferred release requires a live owned reference"
+						if state&objectLifeDeferred != 0 {
+							message = "deferred release registered more than once for the same reference"
+						} else if state&objectLifeReleased != 0 {
+							message = "cannot defer release of an already released reference"
+						} else if state&objectLifeTransferred != 0 {
+							message = "cannot defer release of a transferred reference"
+						}
+						return dynamicObjectSourceError(function, instruction.Position, message)
+					}
+					state = objectLifeDeferred
+					continue
+				}
+			}
+			if instruction.Operation == IROpCall {
+				if callTargetName(instruction.Call) == "TailCall" && state&(objectLifeOwned|objectLifeDeferred) != 0 {
+					return dynamicObjectSourceError(function, instruction.Position, "tail call cannot execute while owned or deferred references are live")
+				}
+				if instruction == allocation {
+					if state&(objectLifeOwned|objectLifeDeferred) != 0 {
+						return dynamicObjectSourceError(function, instruction.Position, "allocation may execute again while a previous object from this allocation site is still owned")
+					}
+					state = objectLifeNil | objectLifeOwned
+					continue
+				}
+				if objectCall, ok := plan.call(instruction); ok && objectCall.Origin == allocation {
+					switch objectCall.Kind {
+					case dynamicObjectRelease, dynamicObjectSocketRelease:
+						if state != objectLifeOwned {
+							message := "release requires a nil-check that proves the object is live and owned"
+							if state&objectLifeDeferred != 0 {
+								message = "manual release conflicts with scheduled deferred release"
+							} else if state&objectLifeReleased != 0 {
+								message = "release the same object more than once"
+							}
+							return dynamicObjectSourceError(function, instruction.Position, message)
+						}
+						state = objectLifeReleased
+						continue
+					case dynamicObjectSocketWrite:
+						if state != objectLifeOwned && state != objectLifeDeferred && state != (objectLifeOwned|objectLifeDeferred) {
+							return dynamicObjectSourceError(function, instruction.Position, "KernelSocket.Write requires a live owned socket reference")
+						}
+						continue
+					case dynamicObjectKptrStore, dynamicObjectKptrSwap:
+						if state != objectLifeOwned {
+							if state&objectLifeDeferred != 0 {
+								return dynamicObjectSourceError(function, instruction.Position, "reference was transferred on the successful path; deferred Close would consume it again")
+							}
+							return dynamicObjectSourceError(function, instruction.Position, "Kptr transfer requires a live owned input reference")
+						}
+						state = objectLifeOwned | objectLifeTransferred
+						continue
+					}
+				}
+			}
+			if instructionUsesAllocation(function, instruction, allocation, plan) {
+				switch instruction.Operation {
+				case IROpBinOp:
+					if state&(objectLifeReleased|objectLifeAbsent) != 0 {
+						return dynamicObjectSourceError(function, instruction.Position, "owned object nil-check occurs outside its live allocation")
+					}
+				case IROpFieldAddr, IROpIndexAddr, IROpUnOp:
+					if state != objectLifeOwned && state != objectLifeDeferred {
+						return dynamicObjectSourceError(function, instruction.Position, "owned object dereference requires a preceding non-nil check and a live ownership reference")
+					}
+				}
+			}
+			if instruction.Operation == IROpReturn && state&objectLifeOwned != 0 {
+				return dynamicObjectSourceError(function, instruction.Position, "owned object is not released on this return path")
+			}
+			if instruction.Operation == IROpPanic && state&(objectLifeOwned|objectLifeDeferred) != 0 {
+				return dynamicObjectSourceError(function, instruction.Position, "owned object is not released on this panic path")
+			}
+		}
+		if len(block.Successors) == 0 && state&objectLifeOwned != 0 {
+			return dynamicObjectSourceError(function, allocation.Position, "owned object may reach a function exit without its matching release")
+		}
+	}
+	return nil
+}
+
+func callTargetName(call *CallCommonIR) string {
+	if call == nil {
+		return ""
+	}
+	if call.StaticCallee != nil {
+		return call.StaticCallee.Name
+	}
+	if call.StaticExt != nil {
+		return objectCallTargetName(objectCallee{
+			Name: call.StaticExt.Name, OriginName: func() string {
+				if call.StaticExt.Origin != nil {
+					return call.StaticExt.Origin.Name
+				}
+				return ""
+			}(),
+		})
+	}
+	if call.Method != nil {
+		return call.Method.Name()
+	}
+	return call.Builtin
+}
+
+func transferObjectLife(function *FunctionIR, block *BlockIR, state objectLifeState, plan *objectOwnershipFunctionPlan, allocation *InstructionIR) objectLifeState {
+	for _, instruction := range block.Instructions {
+		if instruction.Operation == IROpDefer {
+			if deferred, ok := plan.deferredRelease(instruction); ok && deferred.Origin == allocation {
+				state &^= objectLifeOwned
+				state |= objectLifeDeferred
+				continue
+			}
+		}
+		if instruction.Operation != IROpCall {
+			continue
+		}
+		if instruction == allocation {
+			state = objectLifeNil | objectLifeOwned
+			continue
+		}
+		if objectCall, ok := plan.call(instruction); ok && objectCall.Origin == allocation {
+			switch objectCall.Kind {
+			case dynamicObjectRelease, dynamicObjectSocketRelease:
+				state &^= objectLifeOwned
+				state |= objectLifeReleased
+			case dynamicObjectKptrStore, dynamicObjectKptrSwap:
+				if state&objectLifeOwned != 0 {
+					state |= objectLifeTransferred
+				}
+			}
+		}
+	}
+	return state
+}
+
+func splitObjectLife(function *FunctionIR, state objectLifeState, condition ValueID, allocation *InstructionIR, plan *objectOwnershipFunctionPlan) (objectLifeState, objectLifeState) {
+	value := function.Value(condition)
+	if value == nil || value.Def == nil || value.Def.Operation != IROpBinOp ||
+		(value.Def.Token != token.EQL && value.Def.Token != token.NEQ) || len(value.Def.Args) < 2 {
+		return state, state
+	}
+	comparison := value.Def
+	left, right := comparison.Args[0], comparison.Args[1]
+	operator := comparison.Token
+	if (isObjectAllocationValue(function, left, allocation, plan) && isNilIRValue(function, right)) ||
+		(isObjectAllocationValue(function, right, allocation, plan) && isNilIRValue(function, left)) {
+		nilState := state & objectLifeNil
+		nonNilState := state & (objectLifeOwned | objectLifeDeferred | objectLifeReleased | objectLifeTransferred | objectLifeAbsent)
+		if operator == token.EQL {
+			return nilState, nonNilState
+		}
+		return nonNilState, nilState
+	}
+	allocCall, _ := plan.call(allocation)
+	if (allocCall.Kind == dynamicObjectDialUDP || allocCall.Kind == dynamicObjectKptrAcquire) && allocCall.ErrExtractIR != nil {
+		if (left == allocCall.ErrExtractIR.ID && isNilIRValue(function, right)) || (right == allocCall.ErrExtractIR.ID && isNilIRValue(function, left)) {
+			okState := state & (objectLifeOwned | objectLifeDeferred | objectLifeReleased | objectLifeTransferred | objectLifeAbsent)
+			errState := state & objectLifeNil
+			if operator == token.EQL {
+				return okState, errState
+			}
+			return errState, okState
+		}
+	}
+	if allocCall.Kind == dynamicObjectKptrSwap && allocCall.ErrExtractIR != nil &&
+		((left == allocCall.ErrExtractIR.ID && isNilIRValue(function, right)) || (right == allocCall.ErrExtractIR.ID && isNilIRValue(function, left))) {
+		errState := state & objectLifeNil
+		if operator == token.EQL {
+			return state, errState
+		}
+		return errState, state
+	}
+	for _, block := range function.Blocks {
+		for _, candidate := range block.Instructions {
+			callInfo, ok := plan.call(candidate)
+			if !ok || callInfo.Origin != allocation {
+				continue
+			}
+			var errValue ValueID
+			if callInfo.Kind == dynamicObjectKptrStore {
+				errValue = candidate.ID
+			} else if callInfo.Kind == dynamicObjectKptrSwap && callInfo.ErrExtractIR != nil {
+				errValue = callInfo.ErrExtractIR.ID
+			}
+			if errValue == NoValue || !((left == errValue && isNilIRValue(function, right)) || (right == errValue && isNilIRValue(function, left))) {
+				continue
+			}
+			transferredState := state & (objectLifeTransferred | objectLifeNil | objectLifeAbsent)
+			ownedState := state & (objectLifeOwned | objectLifeDeferred | objectLifeNil | objectLifeAbsent)
+			if operator == token.EQL {
+				return transferredState, ownedState
+			}
+			return ownedState, transferredState
+		}
+	}
+	return state, state
+}
+
+func fragmentDynptrBTF() *btf.Func {
+	return &btf.Func{Name: "bpf_dynptr_from_xdp", Linkage: btf.ExternFunc, Type: &btf.FuncProto{
+		Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+		Params: []btf.FuncParam{
+			{Name: "xdp", Type: &btf.Pointer{Target: &btf.Struct{Name: "xdp_md"}}},
+			{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
+			{Name: "ptr__uninit", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr"}}},
+		}}}
+}

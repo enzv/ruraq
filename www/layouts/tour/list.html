@@ -1,0 +1,50 @@
+{{ define "main" }}
+<div class="tour-shell" id="tourApp" data-pkg-url="{{ partial "pkg-url.html" . }}" data-doc-url="{{ "/doc/" | relURL }}" data-spec-url="{{ "/ref/spec/" | relURL }}" data-contracts-url="{{ "/ref/spec/#Program_contracts" | relURL }}" data-version="{{ partial "version.html" . }}">
+  <section class="tour-pane-left" aria-live="polite">
+    <div class="tour-progress" aria-hidden="true"><div class="tour-progress-bar" id="tourProgress"></div></div>
+    <div class="tour-lesson-scroll">
+      <h1 class="tour-title" id="tourTitle">Welcome</h1>
+      <div class="tour-body doc-prose" id="tourBody"></div>
+    </div>
+
+    <div class="tour-nav">
+      <button type="button" class="tour-nav-btn" id="tourPrev" aria-label="Previous lesson">
+        <svg class="icon-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/></svg>
+        <span>Prev</span>
+      </button>
+
+      <div class="tour-toc-wrap">
+        <button type="button" class="tour-toc-btn" id="tourTocBtn" aria-expanded="false" aria-controls="tourTocMenu">
+          <span id="tourCounter">1 / 8</span>
+          <svg class="nav-caret" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 3.2 L5 6.8 L8.5 3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>
+        </button>
+        <div class="tour-toc-menu hidden" id="tourTocMenu" role="menu"></div>
+      </div>
+
+      <button type="button" class="tour-nav-btn tour-nav-next" id="tourNext" aria-label="Next lesson">
+        <span>Next</span>
+        <svg class="icon-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5L10 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/></svg>
+      </button>
+    </div>
+  </section>
+
+  <section class="tour-pane-right">
+    <div class="tour-code-bar">
+      <span class="tour-filename" id="tourFile">welcome.go</span>
+      <button type="button" class="tour-copy-btn" id="tourCopyBtn">Copy</button>
+    </div>
+
+    <div class="tour-code-scroll">
+      <div class="tour-code" id="tourCode"></div>
+    </div>
+
+    <div class="tour-output-pane">
+      <div class="tour-output-bar">
+        <span>Terminal</span>
+      </div>
+      <pre class="tour-output"><code id="tourOutput"></code></pre>
+    </div>
+  </section>
+</div>
+{{ partial "examples-data.html" . }}
+{{ end }}

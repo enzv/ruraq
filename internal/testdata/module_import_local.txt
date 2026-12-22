@@ -1,0 +1,141 @@
+Local module import fixture.
+
+-- app/go.mod --
+module example.com/importapp
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/kernel/entry.go --
+package kernel
+
+import (
+	"example.com/importapp/policy"
+	"ruraq.dev"
+)
+
+func ImportedEntry(ctx *ruraq.Tracepoint) {
+	if policy.Allowed(ctx.PID()) {
+		return
+	}
+}
+
+-- app/policy/policy.go --
+package policy
+
+const threshold uint32 = 42
+
+func Allowed(pid uint32) bool {
+	return pid >= threshold
+}
+
+func UnsupportedButUnreachable() {
+	ch := make(chan int)
+	<-ch
+}
+
+-- variants/policy_depth.go --
+package policy
+
+func Allowed(value uint32) bool { return step1(value) }
+func step1(value uint32) bool  { return step2(value) }
+func step2(value uint32) bool  { return step3(value) }
+func step3(value uint32) bool  { return step4(value) }
+func step4(value uint32) bool  { return step5(value) }
+func step5(value uint32) bool  { return step6(value) }
+func step6(value uint32) bool  { return step7(value) }
+func step7(value uint32) bool  { return step8(value) }
+func step8(value uint32) bool  { return value != 0 }
+
+-- variants/policy_generic.go --
+package policy
+
+func Allowed(pid uint32) bool {
+	return identity(pid) != 0
+}
+
+func identity[T ~uint32](value T) T {
+	return value
+}
+
+-- variants/policy_generic_unsupported.go --
+package policy
+
+func Allowed(pid uint32) bool {
+	return create[uint32](pid) != 0
+}
+
+func create[T ~uint32](value T) T {
+	_ = make(chan T)
+	return value
+}
+
+-- variants/policy_global.go --
+package policy
+
+var threshold uint32 = 42
+
+func Allowed(pid uint32) bool {
+	return pid >= threshold
+}
+
+-- variants/policy_indirect.go --
+package policy
+
+func Allowed(pid uint32) bool {
+	return dispatch(pid, pid)
+}
+
+func compare(pid uint32) bool {
+	return pid != 0
+}
+
+func alternate(pid uint32) bool {
+	return pid == 0
+}
+
+func dispatch(flag, pid uint32) bool {
+	var fn func(uint32) bool
+	if flag == 0 {
+		fn = compare
+	} else {
+		fn = alternate
+	}
+	return fn(pid)
+}
+
+-- variants/policy_recursion.go --
+package policy
+
+func Allowed(pid uint32) bool {
+	return recursive(pid)
+}
+
+func recursive(pid uint32) bool {
+	return recursive(pid)
+}
+
+-- variants/policy_type_error.go --
+package policy
+
+func Allowed(pid uint32) bool {
+	return unknownPolicyFunction(pid)
+}
+
+-- variants/policy_unsupported.go --
+package policy
+
+func Allowed(pid uint32) bool {
+	ch := make(chan uint32)
+	return <-ch == pid
+}

@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+// Copyright Authors of Ruraq
+
+package fixtures
+
+import (
+	"encoding/binary"
+	"unsafe"
+
+	"ruraq.dev"
+)
+
+type alignedWord uint64
+
+type alignedWordAlias = alignedWord
+
+type alignedCell[T any] struct {
+	Value T
+}
+
+func StaticAlignofScalar(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	result := uint32(unsafe.Alignof(uint64(0)))
+	binary.LittleEndian.PutUint32(pkt[0:4], result)
+	return ruraq.XDPPass
+}
+
+func StaticAlignofArray(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	result := uint32(unsafe.Alignof([3]uint16{}))
+	binary.LittleEndian.PutUint32(pkt[0:4], result)
+	return ruraq.XDPPass
+}
+
+func StaticAlignofStruct(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	type padded struct {
+		Byte  uint8
+		Value uint32
+	}
+	result := uint32(unsafe.Alignof(padded{}))
+	binary.LittleEndian.PutUint32(pkt[0:4], result)
+	return ruraq.XDPPass
+}
+
+func StaticAlignofNamedAlias(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	result := uint32(unsafe.Alignof(alignedWordAlias(0)))
+	binary.LittleEndian.PutUint32(pkt[0:4], result)
+	return ruraq.XDPPass
+}
+
+func StaticAlignofGenericInstance(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	result := uint32(unsafe.Alignof(alignedCell[uint64]{}))
+	binary.LittleEndian.PutUint32(pkt[0:4], result)
+	return ruraq.XDPPass
+}
+
+func StaticAlignofOperandNotEvaluated(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	calls := uint32(0)
+	observe := func() uint32 {
+		calls++
+		return 0
+	}
+	result := uint32(unsafe.Alignof(observe())) + calls
+	binary.LittleEndian.PutUint32(pkt[0:4], result)
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceDataOffset(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [4]uint32{3, 5, 7, 11}
+	slice := backing[1:3]
+	first := unsafe.SliceData(slice)
+	*first += binary.LittleEndian.Uint32(pkt[0:4])
+	binary.LittleEndian.PutUint32(pkt[4:8], backing[1])
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceDataZeroLengthWithCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [2]uint32{17, 29}
+	empty := backing[:0]
+	first := unsafe.SliceData(empty)
+	*first += 3
+	binary.LittleEndian.PutUint32(pkt[4:8], backing[0])
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceDataMakeZeroLengthWithCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := make([]uint32, 0, 2)
+	first := unsafe.SliceData(backing)
+	*first = binary.LittleEndian.Uint32(pkt[0:4]) + 1
+	binary.LittleEndian.PutUint32(pkt[4:8], *first)
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceDataNil(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	var empty []uint32
+	data := unsafe.SliceData(empty)
+	result := uint32(0)
+	if data == nil {
+		result = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], result)
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceDataCapZeroRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+	backing := [2]uint32{17, 29}
+	noCapacity := backing[:0:0]
+	if unsafe.SliceData(noCapacity) == nil {
+		return ruraq.XDPDrop
+	}
+	return ruraq.XDPPass
+}
+
+func UnsafeAddPositiveOffset(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [3]uint32{3, 5, 7}
+	base := unsafe.Pointer(unsafe.SliceData(backing[:]))
+	second := (*uint32)(unsafe.Add(base, uintptr(unsafe.Sizeof(backing[0]))))
+	*second += binary.LittleEndian.Uint32(pkt[0:4])
+	binary.LittleEndian.PutUint32(pkt[4:8], backing[1])
+	return ruraq.XDPPass
+}
+
+func UnsafeAddNegativeOffset(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [3]uint32{3, 5, 7}
+	base := unsafe.Pointer(&backing[1])
+	first := (*uint32)(unsafe.Add(base, -4))
+	*first += binary.LittleEndian.Uint32(pkt[0:4])
+	binary.LittleEndian.PutUint32(pkt[4:8], backing[0])
+	return ruraq.XDPPass
+}
+
+func UnsafeAddDynamicOffsetRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [2]uint32{3, 5}
+	base := unsafe.Pointer(&backing[0])
+	data := (*uint32)(unsafe.Add(base, uintptr(binary.LittleEndian.Uint32(pkt[0:4]))))
+	*data = 9
+	return ruraq.XDPPass
+}
+
+func UnsafeAddOutsideAllocationRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+	backing := [2]uint32{3, 5}
+	base := unsafe.Pointer(&backing[0])
+	data := (*uint32)(unsafe.Add(base, uintptr(12)))
+	*data = 9
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceLocalPrefix(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [4]uint32{2, 3, 5, 7}
+	values := unsafe.Slice(&backing[1], 2)
+	values[1] += binary.LittleEndian.Uint32(pkt[0:4])
+	result := backing[2]
+	if len(values) != 2 || cap(values) != 2 {
+		result = 0
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], result)
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceNilZero(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	values := unsafe.Slice((*uint32)(nil), 0)
+	result := uint32(0)
+	if values == nil && len(values) == 0 && cap(values) == 0 {
+		result = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], result)
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceZeroLengthNonNil(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [1]uint32{11}
+	values := unsafe.Slice(&backing[0], 0)
+	result := uint32(0)
+	if values != nil && len(values) == 0 && cap(values) == 0 {
+		result = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], result)
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceDynamicLengthRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	backing := [2]uint32{3, 5}
+	values := unsafe.Slice(&backing[0], int(binary.LittleEndian.Uint32(pkt[0:4])))
+	if len(values) == 0 {
+		return ruraq.XDPPass
+	}
+	return ruraq.XDPDrop
+}
+
+func UnsafeSlicePastAllocationRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+	backing := [2]uint32{3, 5}
+	values := unsafe.Slice(&backing[1], 2)
+	values[1] = 9
+	return ruraq.XDPPass
+}
+
+func UnsafeSliceNilPositiveRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+	values := unsafe.Slice((*uint32)(nil), 1)
+	values[0] = 9
+	return ruraq.XDPPass
+}
+
+func StaticUnsafeLayout(ctx *ruraq.XDP) ruraq.XDPAction {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.XDPDrop
+	}
+
+	type layout struct {
+		first  uint8
+		second uint32
+	}
+	packetResult := uint32(unsafe.Sizeof(layout{})) + uint32(unsafe.Offsetof(layout{}.second))
+	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
+	return ruraq.XDPPass
+}

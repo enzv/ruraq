@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en" data-ruraq-version="{{ partial "version.html" . }}" data-ruraq-base="{{ site.Home.RelPermalink }}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="go-import" content="ruraq.dev git https://github.com/enzv/ruraq" />
+  <meta name="go-source" content="ruraq.dev https://github.com/enzv/ruraq https://github.com/enzv/ruraq/tree/main{/dir} https://github.com/enzv/ruraq/blob/main{/dir}/{file}#L{line}" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)" />
+  <title>{{ if .IsHome }}{{ .Site.Title }}{{ else }}{{ .Title }} - {{ .Site.Title }}{{ end }}</title>
+  {{- $description := .Description | default .Site.Params.description -}}
+  <meta name="description" content="{{ $description }}" />
+  {{- if or site.Params.archived (findRE `^/v[0-9]+/` site.Home.RelPermalink) }}
+  <meta name="robots" content="noindex" />
+  {{- end }}
+  {{ template "_internal/opengraph.html" . }}
+  {{ template "_internal/twitter_cards.html" . }}
+  <link rel="icon" href="{{ "favicon.svg" | relURL }}?v=ruraq" type="image/svg+xml" />
+  <link rel="icon" href="{{ "favicon-32x32.png" | relURL }}?v=ruraq" type="image/png" sizes="32x32" />
+  <link rel="icon" href="{{ "favicon.ico" | relURL }}?v=ruraq" sizes="any" />
+  <link rel="apple-touch-icon" href="{{ "apple-touch-icon.png" | relURL }}?v=ruraq" />
+  <link rel="manifest" href="{{ "site.webmanifest" | relURL }}" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Roboto:wght@400;500&family=Work+Sans:ital,wght@0,600;0,700;1,700&display=swap" />
+  {{- $css := resources.Get "css/style.css" | fingerprint -}}
+  <link rel="stylesheet" href="{{ $css.RelPermalink }}" />
+</head>
+<body>
+  {{ partial "header.html" . }}
+  {{ partial "version-banner.html" . }}
+
+  <main id="appMain">
+    {{ block "main" . }}{{ end }}
+  </main>
+
+  {{ partial "footer.html" . }}
+
+  {{ partial "app-script.html" . }}
+</body>
+</html>

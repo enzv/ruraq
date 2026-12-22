@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Install pinned actionlint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          mkdir -p "$HOME/go/bin"
+          GOBIN="$HOME/go/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - run: echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: make lint-actions
+
+  unprivileged:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Install pinned lint and vulnerability tools
+        run: |
+          mkdir -p "$HOME/go/bin"
+          GOBIN="$HOME/go/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      - run: make check
+      - run: make lint
+      - run: make vuln
+      - run: make cross
+      - run: go test ./...
+      - run: go test -race -timeout=40m ./...
+
+  kernel-matrix:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ok-to-test'))
+    uses: ./.github/workflows/ci-kernels.yml
+    permissions:
+      contents: read
+
+  pages:
+    needs: [actionlint, unprivileged, kernel-matrix]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/pages.yml
+    with:
+      download_evidence: true
+    permissions:
+      contents: write
+      pages: write
+      id-token: write

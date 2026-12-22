@@ -1,0 +1,20 @@
+  <footer class="site-footer">
+    <div class="wrap">
+      <div class="footer-inner">
+        <div class="footer-identity">
+          <a class="footer-brand" href="{{ "/" | relURL }}" aria-label="ruraq home">
+            <img class="brand-logo brand-logo--light" src="{{ "images/brand/ruraq-horizontal-color-light.svg" | relURL }}" alt="ruraq" width="118" height="44" />
+            <img class="brand-logo brand-logo--dark" src="{{ "images/brand/ruraq-horizontal-color-dark.svg" | relURL }}" alt="ruraq" width="118" height="44" />
+          </a>
+          <span class="footer-version">{{ partial "version.html" . }}</span>
+        </div>
+        <div class="footer-links">
+          <a href="{{ "/ref/spec/" | relURL }}">Specification</a>
+          <a href="{{ "/build/" | relURL }}">Build Matrix</a>
+          <a href="{{ "/doc/faq/" | relURL }}">FAQ</a>
+          <a href="https://github.com/enzv/ruraq" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+      <p class="footer-note">Independent open-source project, not affiliated with Go or the eBPF Foundation.</p>
+    </div>
+  </footer>

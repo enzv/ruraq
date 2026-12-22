@@ -1,0 +1,69 @@
+{{ define "main" }}
+{{- $slug := .Slug | default .File.ContentBaseName -}}
+{{- $guide := index hugo.Data.docs.examples $slug -}}
+{{- $ghURL := printf "https://github.com/enzv/ruraq/tree/main/examples/%s" $slug -}}
+<article class="article-wrap">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="{{ "/examples/" | relURL }}">Examples</a>
+    <span class="breadcrumb-sep" aria-hidden="true">&gt;</span>
+    <span aria-current="page">{{ .Title }}</span>
+  </nav>
+
+  <h1 class="article-title">{{ if and $guide $guide.title }}{{ $guide.title }}{{ else }}{{ .Title }}{{ end }}</h1>
+  {{- if $guide }}
+  <p class="article-version"><a href="{{ $ghURL }}" target="_blank" rel="noopener noreferrer">View full source on GitHub</a></p>
+  <div class="guide-tags" aria-label="Guide metadata">
+    {{- with $guide.maps }}
+    <span class="guide-tag guide-tag-maps"><span class="guide-tag-k">maps</span><span class="guide-tag-v">{{ delimit . ", " }}</span></span>
+    {{- end }}
+    {{- with $guide.features }}
+    <span class="guide-tag guide-tag-feat"><span class="guide-tag-k">features</span><span class="guide-tag-v">{{ delimit . ", " }}</span></span>
+    {{- end }}
+    {{- with $guide.verifiedKernels }}
+    <span class="guide-tag guide-tag-kern"><span class="guide-tag-k"><span class="guide-tag-dot" aria-hidden="true"></span>kernels</span><span class="guide-tag-v">{{ index . 0 }}{{ if gt (len .) 1 }} to {{ index . (sub (len .) 1) }}{{ end }}</span></span>
+    {{- end }}
+  </div>
+  {{- end }}
+
+  <div class="article-body doc-prose">
+    {{- if $guide }}
+      {{- range $guide.blocks }}
+        {{- if eq .kind "html" }}
+          {{ .html | safeHTML }}
+        {{- else if eq .kind "code" }}
+          <figure class="guide-snippet">
+            <figcaption class="guide-snippet-header">{{ .file }}</figcaption>
+            {{ highlight .code "go" "" }}
+          </figure>
+        {{- end }}
+      {{- end }}
+
+      <section id="appendix">
+        <h2>Appendix</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Program</th>
+              <th>Type</th>
+              <th>Section</th>
+              <th>Instructions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{- range $guide.programs }}
+            <tr>
+              <td><code>{{ .name }}</code></td>
+              <td><code>{{ .type }}</code></td>
+              <td><code>{{ .section }}</code></td>
+              <td>{{ .instructions }}</td>
+            </tr>
+            {{- end }}
+          </tbody>
+        </table>
+      </section>
+    {{- else }}
+      {{ .Content }}
+    {{- end }}
+  </div>
+</article>
+{{ end }}
