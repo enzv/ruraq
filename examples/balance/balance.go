@@ -21,11 +21,11 @@ var (
 	packetCounts = make(ruraq.PerCPUArray[uint64], 2) // 0 = pass, 1 = drop
 )
 
-func parseIPv4Endpoints(pkt []byte) (src netip.Addr, dstIP uint32, ok bool) {
+func parseIPv4Endpoints(pkt []byte) (src [4]byte, dstIP uint32, ok bool) {
 	if len(pkt) < 34 || binary.BigEndian.Uint16(pkt[12:14]) != 0x0800 {
-		return netip.Addr{}, 0, false
+		return [4]byte{}, 0, false
 	}
-	src = netip.AddrFrom4([4]byte{pkt[26], pkt[27], pkt[28], pkt[29]})
+	src = [4]byte{pkt[26], pkt[27], pkt[28], pkt[29]}
 	dstIP = binary.BigEndian.Uint32(pkt[30:34])
 	return src, dstIP, true
 }
@@ -49,11 +49,11 @@ func Balance(p *ruraq.XDP) ruraq.XDPAction {
 	if len(pkt) < 34 {
 		return ruraq.XDPPass
 	}
-	src, dstIP, ok := parseIPv4Endpoints(pkt)
+	srcBytes, dstIP, ok := parseIPv4Endpoints(pkt)
 	if !ok {
 		return ruraq.XDPPass
 	}
-	if _, blocked := blockedCIDRs.Match(src); blocked {
+	if _, blocked := blockedCIDRs.Match(netip.AddrFrom4(srcBytes)); blocked {
 		if c := packetCounts.Lookup(1); c != nil {
 			packetCounts.Update(1, *c+1)
 		}

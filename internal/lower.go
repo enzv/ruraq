@@ -5403,10 +5403,16 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if b.entry || !b.hasIndirectResult {
 				return FormatError("aggregate return has no caller-provided result storage")
 			}
-			_ = b.loadIR(result.ID, asm.R1)
 			b.emit(asm.LoadMem(asm.R2, asm.R10, b.resultPointer, asm.DWord))
-			if err := b.copyMemory(result.Type, asm.R1, asm.R2); err != nil {
-				return err
+			if result.IsNil() {
+				if err := b.zeroMemoryAt(asm.R2, 0, int(b.sizes.Sizeof(result.Type)), int(b.sizes.Alignof(result.Type))); err != nil {
+					return err
+				}
+			} else {
+				_ = b.loadIR(result.ID, asm.R1)
+				if err := b.copyMemory(result.Type, asm.R1, asm.R2); err != nil {
+					return err
+				}
 			}
 			b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0))
 			b.emit(asm.Return())
@@ -6165,6 +6171,9 @@ func (b *backend) lowerConvert(conversion *InstructionIR) error {
 
 func (b *backend) normalize(register asm.Register, typ types.Type) {
 	width := scalarWidth(typ)
+	if isBool(typ) {
+		width = 1
+	}
 	if width == 64 {
 		return
 	}
@@ -6231,6 +6240,9 @@ func canonicalScalarRepresentation(typ types.Type) (scalarRepresentation, bool) 
 		return scalarRepresentation{}, false
 	}
 	width := scalarWidth(typ)
+	if isBool(typ) {
+		width = 1
+	}
 	if width == 64 {
 		return scalarRepresentation{}, false
 	}

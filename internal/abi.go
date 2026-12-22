@@ -1103,10 +1103,13 @@ func (b *backend) marshalFrameValueIR(valueID ValueID, sourceType types.Type, fi
 		if field.Offset > math.MaxInt16 {
 			return FormatError("aggregate argument exceeds the BPF stack addressing range")
 		}
-		if err := b.loadIR(valueID, asm.R0); err != nil {
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset); err != nil {
 			return err
 		}
-		if err := b.emitFrameAddress(asm.R1, frame, field.Offset); err != nil {
+		if valueIR.IsNil() {
+			return b.zeroMemoryAt(asm.R1, 0, int(b.sizes.Sizeof(sourceType)), int(b.sizes.Alignof(sourceType)))
+		}
+		if err := b.loadIR(valueID, asm.R0); err != nil {
 			return err
 		}
 		return b.copyMemory(sourceType, asm.R0, asm.R1)
@@ -1426,6 +1429,12 @@ func (b *backend) lowerFrameResults(results []ValueID) error {
 			b.emit(asm.Add.Imm(asm.R1, int32(field.Offset)))
 		}
 		if isAggregateType(field.SourceType) {
+			if value.IsNil() {
+				if err := b.zeroMemoryAt(asm.R1, 0, int(b.sizes.Sizeof(field.SourceType)), int(b.sizes.Alignof(field.SourceType))); err != nil {
+					return WrapError(fmt.Sprintf("zero result %d", index+1), err)
+				}
+				continue
+			}
 			if err := b.loadIR(valueID, asm.R0); err != nil {
 				return err
 			}

@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: '^1.27.5'
       - name: Install pinned actionlint
         run: |
           sudo apt-get update
@@ -40,7 +40,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: '^1.27.5'
       - name: Install pinned lint and vulnerability tools
         run: |
           mkdir -p "$HOME/go/bin"
@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: '^1.27.5'
       - name: Validate semantic version tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}

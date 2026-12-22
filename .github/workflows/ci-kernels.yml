@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: '^1.27.5'
       - id: matrix
         name: Read kernel versions from Makefile
         shell: bash
@@ -64,7 +64,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          go-version: '^1.27.5'
       - name: Enable KVM on the GitHub-hosted runner
         uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3
         with:

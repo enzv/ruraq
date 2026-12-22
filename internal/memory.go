@@ -1271,18 +1271,27 @@ func (b *backend) lowerIndirectResultsIR(results []ValueID) error {
 		if layout.offsets[index] < 0 || layout.offsets[index] > math.MaxInt16 {
 			return FormatError("subprogram result %d exceeds the stack addressing range", index+1)
 		}
-		if err := b.loadIR(id, asm.R1); err != nil {
-			return err
-		}
 		b.emit(asm.LoadMem(asm.R2, asm.R10, b.resultPointer, asm.DWord))
 		if layout.offsets[index] != 0 {
 			b.emit(asm.Add.Imm(asm.R2, int32(layout.offsets[index])))
 		}
 		if isAggregateType(resultType) {
+			if value.IsNil() {
+				if err := b.zeroMemoryAt(asm.R2, 0, int(b.sizes.Sizeof(resultType)), int(b.sizes.Alignof(resultType))); err != nil {
+					return WrapError(fmt.Sprintf("zero subprogram result %d", index+1), err)
+				}
+				continue
+			}
+			if err := b.loadIR(id, asm.R1); err != nil {
+				return err
+			}
 			if err := b.copyMemory(resultType, asm.R1, asm.R2); err != nil {
 				return WrapError(fmt.Sprintf("copy subprogram result %d", index+1), err)
 			}
 			continue
+		}
+		if err := b.loadIR(id, asm.R1); err != nil {
+			return err
 		}
 		b.normalize(asm.R1, resultType)
 		b.emit(asm.StoreMem(asm.R2, 0, asm.R1, b.scalarSize(resultType)))

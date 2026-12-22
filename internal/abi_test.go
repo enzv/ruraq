@@ -1108,3 +1108,81 @@ func TestCompileFrameABIScalarFreeVarWidth(t *testing.T) {
 		t.Fatal("expected 4-byte Word load for 4-byte scalar FreeVar at argument frame offset +4")
 	}
 }
+
+func TestCompileBoolReturnMaskAndZeroAggregateReturn(t *testing.T) {
+	t.Run("bool_defer_return_masked_to_1", func(t *testing.T) {
+		objs, err := CompilePackageELFs("../examples/steer", []string{"."}, "LookupSocket", &Options{License: "GPL"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(objs) != 1 {
+			t.Fatalf("compiled %d objects, want 1", len(objs))
+		}
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog := spec.Programs["LookupSocket"]
+		if prog == nil {
+			t.Fatal("missing LookupSocket program")
+		}
+		for _, ins := range prog.Instructions {
+			if ins.OpCode == asm.And.Op32(asm.ImmSource) && ins.Dst == asm.R0 && ins.Constant == 0xff {
+				t.Fatalf("bool return normalized with 0xff instead of 1: %v", ins)
+			}
+		}
+	})
+
+	t.Run("zero_aggregate_multi_return", func(t *testing.T) {
+		dir, err := os.MkdirTemp(".", ".zero-agg-return-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		src := `package main
+
+import (
+	"net/netip"
+	"ruraq.dev"
+)
+
+func parseAddr(pkt []byte) (netip.Addr, uint32, bool) {
+	if len(pkt) < 4 {
+		return netip.Addr{}, 0, false
+	}
+	return netip.AddrFrom4([4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}), uint32(len(pkt)), true
+}
+
+func Entry(p *ruraq.XDP) ruraq.XDPAction {
+	addr, n, ok := parseAddr(p.Bytes())
+	if !ok || !addr.Is4() || n == 0 {
+		return ruraq.XDPDrop
+	}
+	return ruraq.XDPPass
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		objs, err := CompilePackageELFs(dir, []string{"."}, "Entry", &Options{License: "GPL"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog := spec.Programs["Entry"]
+		if prog == nil {
+			t.Fatal("missing Entry program")
+		}
+		for i := 0; i+2 < len(prog.Instructions); i++ {
+			a := prog.Instructions[i]
+			c := prog.Instructions[i+2]
+			if a.OpCode == asm.Mov.Op(asm.ImmSource) && a.Dst == asm.R1 && a.Constant == 0 &&
+				c.OpCode == asm.LoadMemOp(asm.DWord) && c.Src == asm.R1 {
+				t.Fatalf("zero aggregate return dereferenced null R1: %v .. %v", a, c)
+			}
+		}
+	})
+}

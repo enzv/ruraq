@@ -48,8 +48,8 @@ func TestNative_Balance(t *testing.T) {
 	if !ok {
 		t.Fatal("parseIPv4Endpoints(IPv4) = false, want true")
 	}
-	if src != netip.MustParseAddr("192.0.2.10") {
-		t.Fatalf("src = %v, want 192.0.2.10", src)
+	if netip.AddrFrom4(src) != netip.MustParseAddr("192.0.2.10") {
+		t.Fatalf("src = %v, want 192.0.2.10", netip.AddrFrom4(src))
 	}
 	if dstIP != binary.BigEndian.Uint32([]byte{10, 0, 0, 1}) {
 		t.Fatalf("dstIP = %#x, want 0x0a000001", dstIP)
