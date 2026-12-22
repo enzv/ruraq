@@ -132,6 +132,7 @@ jobs:
           KERNEL_EXPERIMENTAL_VERSIONS="${kernel_lists[1]:-}"
           echo "Resolved TAG=${TAG} MAJOR=${MAJOR} IS_TAG=${IS_TAG}"
 
+          go generate ./examples/...
           go generate ./cmd/ruraq
 
           # Keep the root release current and retain existing major-version snapshots.

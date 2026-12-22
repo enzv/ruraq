@@ -51,7 +51,6 @@ jobs:
       - run: make lint
       - run: make vuln
       - run: make cross
-      - run: go test ./...
       - run: go test -race -timeout=40m ./...
 
   kernel-matrix:

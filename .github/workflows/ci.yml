@@ -15,7 +15,88 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      workflows: ${{ steps.detect.outputs.workflows }}
+      unprivileged: ${{ steps.detect.outputs.unprivileged }}
+      kernels: ${{ steps.detect.outputs.kernels }}
+      site: ${{ steps.detect.outputs.site }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: detect
+        name: Detect changed paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          workflows=false
+          unprivileged=false
+          kernels=false
+          site=false
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            mapfile -t files < <(git diff --name-only "$PR_BASE" "$PR_HEAD")
+          elif [[ -z "$PUSH_BEFORE" || "$PUSH_BEFORE" =~ ^0+$ ]] || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            workflows=true
+            unprivileged=true
+            kernels=true
+            site=true
+            files=()
+          else
+            mapfile -t files < <(git diff --name-only "$PUSH_BEFORE" "$PUSH_AFTER")
+          fi
+
+          for f in "${files[@]}"; do
+            case "$f" in
+              .github/workflows/ci-kernels.yml)
+                workflows=true
+                kernels=true
+                site=true
+                ;;
+              .github/workflows/pages.yml)
+                workflows=true
+                site=true
+                ;;
+              .github/workflows/*)
+                workflows=true
+                ;;
+              go.mod|go.sum|Makefile|*.go)
+                unprivileged=true
+                kernels=true
+                site=true
+                ;;
+              .golangci.yml|.golangci.yaml)
+                unprivileged=true
+                ;;
+              www/content/*)
+                unprivileged=true
+                site=true
+                ;;
+              www/*)
+                site=true
+                ;;
+            esac
+          done
+
+          {
+            printf 'workflows=%s\n' "$workflows"
+            printf 'unprivileged=%s\n' "$unprivileged"
+            printf 'kernels=%s\n' "$kernels"
+            printf 'site=%s\n' "$site"
+          } >> "$GITHUB_OUTPUT"
+
   actionlint:
+    needs: [changes]
+    if: needs.changes.outputs.workflows == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -34,6 +115,8 @@ jobs:
       - run: make lint-actions
 
   unprivileged:
+    needs: [changes]
+    if: needs.changes.outputs.unprivileged == 'true'
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
@@ -54,23 +137,33 @@ jobs:
       - run: make lint
       - run: make vuln
       - run: make cross
-      - run: go test ./...
       - run: go test -race -timeout=40m ./...
 
   kernel-matrix:
+    needs: [changes]
     if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ok-to-test'))
+      needs.changes.outputs.kernels == 'true' && (
+        github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ok-to-test'))
+      )
     uses: ./.github/workflows/ci-kernels.yml
     permissions:
       contents: read
 
   pages:
-    needs: [actionlint, unprivileged, kernel-matrix]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [changes, actionlint, unprivileged, kernel-matrix]
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.outputs.site == 'true' &&
+      needs.changes.result == 'success' &&
+      (needs.actionlint.result == 'success' || needs.actionlint.result == 'skipped') &&
+      (needs.unprivileged.result == 'success' || needs.unprivileged.result == 'skipped') &&
+      (needs.kernel-matrix.result == 'success' || needs.kernel-matrix.result == 'skipped')
     uses: ./.github/workflows/pages.yml
     with:
-      download_evidence: true
+      download_evidence: ${{ needs.changes.outputs.kernels == 'true' }}
     permissions:
       contents: write
       pages: write
