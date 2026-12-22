@@ -8,7 +8,8 @@
 <a class=inline-arrow-link id=versionBannerLink href=/><span>View latest</span><svg class="icon-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 10 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/></svg></a></div></div><main id=appMain><article class=article-wrap><nav class=breadcrumb aria-label=Breadcrumb><a href=/examples/>Examples</a>
 <span class=breadcrumb-sep aria-hidden=true>></span>
 <span aria-current=page>Measure</span></nav><h1 class=article-title>Measuring user-space function latency with uprobes</h1><p class=article-version><a href=https://github.com/enzv/ruraq/tree/main/examples/measure target=_blank rel="noopener noreferrer">View full source on GitHub</a></p><div class=guide-tags aria-label="Guide metadata"><span class="guide-tag guide-tag-maps"><span class=guide-tag-k>maps</span><span class=guide-tag-v>LRUHash, PerCPUArray</span></span>
-<span class="guide-tag guide-tag-feat"><span class=guide-tag-k>features</span><span class=guide-tag-v>multi-prog</span></span></div><div class="article-body doc-prose"><p>Measuring latency of a user-space function without modifying or
+<span class="guide-tag guide-tag-feat"><span class=guide-tag-k>features</span><span class=guide-tag-v>multi-prog</span></span>
+<span class="guide-tag guide-tag-kern"><span class=guide-tag-k><span class=guide-tag-dot aria-hidden=true></span>kernels</span><span class=guide-tag-v>5.15.221 to 7.4-rc6</span></span></div><div class="article-body doc-prose"><p>Measuring latency of a user-space function without modifying or
 recompiling the target binary requires correlating entry and return
 events per thread. This guide pairs <a href=https://pkg.go.dev/ruraq.dev#Probe>ruraq.Probe</a> (uprobe) and
 <a href=https://pkg.go.dev/ruraq.dev#RetProbe>ruraq.RetProbe</a> (uretprobe) with <a href=https://pkg.go.dev/ruraq.dev#LRUHashMap>ruraq.LRUHashMap</a>,

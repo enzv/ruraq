@@ -8,7 +8,8 @@
 <a class=inline-arrow-link id=versionBannerLink href=/><span>View latest</span><svg class="icon-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 10 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/></svg></a></div></div><main id=appMain><article class=article-wrap><nav class=breadcrumb aria-label=Breadcrumb><a href=/examples/>Examples</a>
 <span class=breadcrumb-sep aria-hidden=true>></span>
 <span aria-current=page>Forward</span></nav><h1 class=article-title>Route-level SRv6 gating with LWT and payload-aware sk_reuseport filtering</h1><p class=article-version><a href=https://github.com/enzv/ruraq/tree/main/examples/forward target=_blank rel="noopener noreferrer">View full source on GitHub</a></p><div class=guide-tags aria-label="Guide metadata"><span class="guide-tag guide-tag-maps"><span class=guide-tag-k>maps</span><span class=guide-tag-v>PerCPUArray</span></span>
-<span class="guide-tag guide-tag-feat"><span class=guide-tag-k>features</span><span class=guide-tag-v>multi-prog, reuseport, srv6</span></span></div><div class="article-body doc-prose"><p>Not every packet decision belongs in XDP or TC. Linux lightweight
+<span class="guide-tag guide-tag-feat"><span class=guide-tag-k>features</span><span class=guide-tag-v>multi-prog, reuseport, srv6</span></span>
+<span class="guide-tag guide-tag-kern"><span class=guide-tag-k><span class=guide-tag-dot aria-hidden=true></span>kernels</span><span class=guide-tag-v>5.15.221 to 7.4-rc6</span></span></div><div class="article-body doc-prose"><p>Not every packet decision belongs in XDP or TC. Linux lightweight
 tunnels (LWT) attach BPF programs directly to routing table entries,
 running only for packets that match a specific prefix or IPv6 Segment
 Routing (SRv6) local SID. At layer 4, sk_reuseport runs before the
