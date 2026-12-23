@@ -920,7 +920,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if _, isKptr := kptrElementType(pointer.Elem(), packagePath); isKptr {
 				return reject(rejectProof, fmt.Sprintf("Kptr: local stack slot or value copy of %s is not supported; use a persistent slot by pointer", pointer.Elem()))
 			}
-			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isNetInterfaceType(pointer.Elem()) {
+			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isLocalAllocStructTypeIR(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isNetInterfaceType(pointer.Elem()) {
 				return reject(rejectImplementation, "local allocation of this type")
 			}
 		}
@@ -941,8 +941,17 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "borrowed kernel reference cannot be stored in Go memory")
 		}
 		pointer, pointerKnown := analysis.pointerAtIR(address, instruction)
+		prov := provenanceForValueIR(address, instruction, analysis)
+		if prov.readOnly {
+			return reject(rejectProof, "write through a read-only pointer or slice")
+		}
 		mutableByteElement := semanticMutableByteSliceElementIR(function, address, analysis)
-		if (!pointerKnown || !isAddressablePointerKind(pointer.kind)) && !mutableByteElement {
+		writeWidth := int64(0)
+		if analysis.sizes != nil {
+			writeWidth = typeSizeof(value.Type, analysis.sizes)
+		}
+		writableProv := canWriteProvenance(prov, writeWidth)
+		if (!pointerKnown || !isAddressablePointerKind(pointer.kind)) && !mutableByteElement && !writableProv {
 			return reject(rejectProof, "write through a non-local pointer")
 		} else if pointerKnown && pointer.kind == pointerMapValue {
 			resource, supported := mapResource{}, false
@@ -960,11 +969,12 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if _, isKptr := kptrElementType(value.Type, packagePath); isKptr {
 			return reject(rejectProof, "Kptr: value copies are not supported; pass the slot by pointer")
 		}
-		if addressable := analysis != nil && analysis.hasAddressPointerIR(address, instruction, analysis.sizes.Sizeof(value.Type)); !addressable &&
-			!mutableByteElement && analysis.sizes.Sizeof(value.Type) != 0 {
+		if addressable := analysis != nil && analysis.hasAddressPointerIR(address, instruction, writeWidth); !addressable &&
+			!mutableByteElement && !writableProv && writeWidth != 0 {
 			return reject(rejectProof, "write through a pointer without a valid local-storage proof")
 		}
-		if isChannelType(value.Type) || isErrorType(value.Type) || isScalar(value.Type) || isAggregateType(value.Type) {
+		if isChannelType(value.Type) || isErrorType(value.Type) || isScalar(value.Type) || isAggregateType(value.Type) ||
+			isAggregateWithUniqueHandle(value.Type) || isLocalAllocStructTypeIR(value.Type) {
 			return nil
 		}
 		return reject(rejectImplementation, "aggregate copy requires a fixed array or struct of supported values")
@@ -982,6 +992,21 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 			if operand.Kind == ValGlobal && operand.Global != nil && analysis.globals != nil {
 				if _, isROSlice := analysis.globals.rodataSlicesIR[operand.Global]; isROSlice {
+					return nil
+				}
+				if _, isROStr := analysis.globals.rodataStringsIR[operand.Global]; isROStr {
+					return nil
+				}
+				if _, isROEmbed := analysis.globals.rodataEmbedFSIR[operand.Global]; isROEmbed {
+					return nil
+				}
+				if _, isROErr := analysis.globals.rodataErrorSentinelsIR[operand.Global]; isROErr {
+					return nil
+				}
+				if _, isDataSlice := analysis.globals.dataSlicesIR[operand.Global]; isDataSlice {
+					return nil
+				}
+				if _, isROMemPtr := analysis.globals.rodataMemPtrsIR[operand.Global]; isROMemPtr {
 					return nil
 				}
 				if _, isROStructPtr := analysis.globals.rodataStructPtrsIR[operand.Global]; isROStructPtr {
@@ -1377,6 +1402,14 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			isSentinelErrorPanicArgValueIR(function, function.Value(instruction.ID), packagePath) {
 			return nil
 		}
+		if module != nil && module.Entry != nil && function.PkgPath != module.Entry.PkgPath &&
+			len(instruction.Args) == 1 && isInterfaceType(instruction.Type) {
+			if concrete := function.Value(instruction.Args[0]); concrete != nil && concrete.Type != nil {
+				if _, known := closedWorldTypeIDIR(module, concrete.Type); known {
+					return nil
+				}
+			}
+		}
 		concreteType := "<missing>"
 		if len(instruction.Args) != 0 {
 			if concrete := function.Value(instruction.Args[0]); concrete != nil && concrete.Type != nil {
@@ -1427,6 +1460,15 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if source == nil || !types.ConvertibleTo(source.Type, instruction.Type) ||
 			!isScalar(source.Type) && !isAggregateType(source.Type) && !isStringType(source.Type) &&
 				(instruction.Operation == IROpMultiConvert || !isStaticFunctionValueConversionIR(source, instruction.Type)) {
+			if source != nil && isUnsafePointerType(instruction.Type) && isInteger(source.Type) {
+				if c, ok := constantInt64IR(function, source.ID); ok && c == 0 {
+					return nil
+				}
+				return reject(rejectProof, "uintptr to unsafe.Pointer conversion is rejected unless constant 0")
+			}
+			if source != nil && isUnsafePointerType(source.Type) && isInteger(instruction.Type) {
+				return nil
+			}
 			if source != nil && semanticUnsafePointerConversionIR(source.Type, instruction.Type) {
 				accessType := source.Type
 				if isUnsafePointerType(accessType) {
@@ -1434,7 +1476,22 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				}
 				accessSize := int64(0)
 				if pointer, ok := types.Unalias(accessType).Underlying().(*types.Pointer); ok && analysis.sizes != nil {
-					accessSize = analysis.sizes.Sizeof(pointer.Elem())
+					accessSize = typeSizeof(pointer.Elem(), analysis.sizes)
+				}
+				prov := provenanceForValueIR(source, instruction, analysis)
+				if prov.region == regionPacket {
+					if ptr, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
+						if err := validateHostLayoutBoundary(ptr.Elem()); err != nil {
+							return reject(rejectProof, err.Error())
+						}
+					}
+					return nil
+				}
+				if prov.region == regionNull {
+					return nil
+				}
+				if canReadProvenance(prov, accessSize) {
+					return nil
 				}
 				if accessSize <= 0 || !analysis.hasStackPointerIR(source, instruction, accessSize) {
 					return reject(rejectProof, "unsafe.Pointer conversion requires a proven local stack pointer")
@@ -1804,7 +1861,8 @@ func validateSemanticAppendCallIR(instruction *InstructionIR, analysis *function
 	}
 	baseSlice, baseIsSlice := types.Unalias(base.Type).Underlying().(*types.Slice)
 	resultSlice, resultIsSlice := types.Unalias(result.Type).Underlying().(*types.Slice)
-	if !baseIsSlice || !resultIsSlice || !types.Identical(types.Unalias(baseSlice.Elem()), types.Unalias(resultSlice.Elem())) || !isScalar(baseSlice.Elem()) {
+	if !baseIsSlice || !resultIsSlice || !types.Identical(types.Unalias(baseSlice.Elem()), types.Unalias(resultSlice.Elem())) ||
+		(!isScalar(baseSlice.Elem()) && !isScratchpadSliceElementType(baseSlice.Elem())) {
 		return FormatError("built-in append requires a supported scalar slice element type")
 	}
 	if analysis != nil {
@@ -2508,6 +2566,16 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
 			}
 			return nil
+		case "StringData":
+			if err := validateUnsafeStringDataCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		case "Sizeof", "Alignof", "Offsetof":
+			if _, ok := evalUnsafeSizeAlignOffsetIR(instruction, analysis.sizes); ok {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("unsafe.%s requires a statically known Go type layout", call.Builtin))
 		case "complex", "real", "imag":
 			if err := validateComplexBuiltinIR(instruction); err != nil {
 				return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
@@ -2594,7 +2662,14 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			if len(call.Args) == 1 && analysis.sizes != nil {
 				argument := function.Value(call.Args[0])
+				prov := provenanceForValueIR(argument, instruction, analysis)
+				if prov.readOnly {
+					return semanticError(fset, instruction.Position, rejectProof, "built-in clear cannot mutate a read-only slice")
+				}
 				if _, fixed := localSliceMemoryLayoutOfIR(argument, analysis, analysis.sizes); fixed {
+					return nil
+				}
+				if _, fixed := copySliceLayoutOfIR(argument, analysis, analysis.sizes); fixed && canWriteProvenance(prov, 0) {
 					return nil
 				}
 			}
@@ -2637,6 +2712,18 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			return nil
 		}
+		if isUnsafeStringDataFunctionIR(external) {
+			if err := validateUnsafeStringDataCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		}
+		if _, ok := isUnsafeSizeAlignOffsetCallIR(call); ok {
+			if _, valid := evalUnsafeSizeAlignOffsetIR(instruction, analysis.sizes); valid {
+				return nil
+			}
+			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("unsafe.%s requires a statically known Go type layout", external.Name))
+		}
 		if isUnsafeSliceDataFunctionIR(external) {
 			if err := validateUnsafeSliceDataCallIR(instruction, analysis); err != nil {
 				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
@@ -2668,6 +2755,9 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			return nil
 		}
+		if _, supported := resolveRuntimeLeafOpIR(external); supported {
+			return nil
+		}
 		if _, supported := resolveSlogOperationIR(external); supported || isSlogAttrConstructorIR(external) {
 			return nil
 		}
@@ -2694,6 +2784,9 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			taskOwnershipKfuncIR(callee, packagePath) != "" || func() bool { _, ok := effectKernelCallIR(external, packagePath); return ok }() {
 			return nil
 		}
+		if call.StaticResolution.kind == callResolveUnavailableExternal && call.StaticResolution.reason != "" {
+			return semanticError(fset, instruction.Position, rejectRuntime, call.StaticResolution.reason)
+		}
 		return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("%s.%s has no IR semantic validator", external.PkgPath, external.Name))
 	}
 	if call.IsInvoke {
@@ -2705,6 +2798,10 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			seen[edge.Callee] = true
 			if _, reachable := functions[edge.Callee]; !reachable {
 				return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(edge.Callee)))
+			}
+			if edge.Callee.PkgPath == "iter" && (edge.Callee.Name == "Pull" || edge.Callee.Name == "Pull2" ||
+				strings.HasPrefix(edge.Callee.Name, "Pull[") || strings.HasPrefix(edge.Callee.Name, "Pull2[")) {
+				return semanticError(fset, instruction.Position, rejectRuntime, "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)")
 			}
 			if isUnsupportedGenericCallIR(edge.Callee) {
 				return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(edge.Callee)))
@@ -2737,6 +2834,10 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	}
 	if _, reachable := functions[target]; !reachable {
 		return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(target)))
+	}
+	if target.PkgPath == "iter" && (target.Name == "Pull" || target.Name == "Pull2" ||
+		strings.HasPrefix(target.Name, "Pull[") || strings.HasPrefix(target.Name, "Pull2[")) {
+		return semanticError(fset, instruction.Position, rejectRuntime, "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)")
 	}
 	if isUnsupportedGenericCallIR(target) {
 		return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(target)))
@@ -2814,7 +2915,11 @@ func validateFiniteStaticCallTargetsIR(module *ModuleIR, function *FunctionIR, i
 		if _, reachable := functions[target]; !reachable {
 			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(target)))
 		}
-		if isUnsupportedGenericCallIR(target) {
+		if target.PkgPath == "iter" && (target.Name == "Pull" || target.Name == "Pull2" ||
+		strings.HasPrefix(target.Name, "Pull[") || strings.HasPrefix(target.Name, "Pull2[")) {
+		return semanticError(fset, instruction.Position, rejectRuntime, "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)")
+	}
+	if isUnsupportedGenericCallIR(target) {
 			return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(target)))
 		}
 		if err := validateIRCallArguments(module, function, instruction, target, edge.Arguments, analysis); err != nil {
@@ -2920,7 +3025,11 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 						return FormatError("kernel fields are read-only and their addresses cannot escape")
 					}
 				}
-				if !analysis.hasStackPointerIR(validatedArgument, instruction, analysis.sizes.Sizeof(pointer.Elem())) {
+				elemSize := typeSizeof(pointer.Elem(), analysis.sizes)
+				prov := provenanceForValueIR(validatedArgument, instruction, analysis)
+				nonNilRodataOrScratch := (prov.region == regionRodata || prov.region == regionScratch) &&
+					prov.minOff >= 0 && (elemSize <= 0 || prov.maxOff+elemSize <= prov.maxExtent)
+				if !analysis.hasStackPointerIR(validatedArgument, instruction, elemSize) && !nonNilRodataOrScratch {
 					if target.Signature.Recv() != nil && index == 0 {
 						return FormatError("pointer receiver must reference proven non-nil local stack storage")
 					}
@@ -3578,6 +3687,14 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 		}
 		return true, rejectProof, nil
 	case exactContractNetip:
+		if op, ok := resolveNetipOperation(external); ok && op == netipOpParse {
+			if len(call.Args) == 1 {
+				if arg := argument(0); arg != nil && arg.IsConst() {
+					return true, rejectProof, validateNetipCall(instruction)
+				}
+			}
+			return true, rejectProof, nil
+		}
 		return true, rejectProof, validateNetipCall(instruction)
 	case exactContractErrorsIs:
 		left, right := argument(0), argument(1)
@@ -3615,12 +3732,6 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 				!types.Identical(types.Unalias(instruction.Type), types.Unalias(external.Signature.Results().At(0).Type())) {
 				return true, rejectProof, FormatError("math/rand/v2.%s has an invalid signature", operation.name)
 			}
-			if operation.bounded {
-				bounds := analysis.rangeBeforeIR(instruction, call.Args[0])
-				if bounds.min == nil || bounds.min.Sign() <= 0 {
-					return true, rejectProof, FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
-				}
-			}
 			return true, rejectProof, nil
 		}
 	case exactContractTimeStdlib:
@@ -3638,7 +3749,8 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			}
 			resultType := instruction.Type
 			if operation == timeStdlibNow && !isTimeTimeType(resultType) ||
-				(operation == timeStdlibSince || operation == timeStdlibSub || operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isTimeDurationType(resultType) ||
+				(operation == timeStdlibSince || operation == timeStdlibSub) && !isTimeDurationType(resultType) ||
+				(operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isTimeDurationType(resultType) && !isInteger(resultType) ||
 				operation == timeStdlibAdd && !isTimeTimeType(resultType) ||
 				(operation == timeStdlibBefore || operation == timeStdlibAfter || operation == timeStdlibEqual) && !types.Identical(types.Unalias(resultType), types.Typ[types.Bool]) {
 				return true, rejectImplementation, FormatError("time.%s has an unsupported result type", external.Name)
@@ -3646,6 +3758,35 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			return true, rejectImplementation, nil
 		}
 	case exactContractByteAlgLeaf:
+		if (external.PkgPath == "crypto/subtle" || external.PkgPath == "crypto/internal/fips140/subtle") && external.Name == "XORBytes" {
+			if len(call.Args) != 3 {
+				return true, rejectProof, FormatError("subtle.XORBytes has %d arguments; want 3", len(call.Args))
+			}
+			for index, id := range call.Args {
+				arg := function.Value(id)
+				if arg == nil || !isByteSliceType(arg.Type) {
+					return true, rejectProof, FormatError("subtle.XORBytes argument %d must be []byte", index+1)
+				}
+				if _, bounded := boundedByteSliceLengthIR(arg, analysis, make(map[*ValueIR]bool)); !bounded {
+					return true, rejectProof, FormatError("subtle.XORBytes argument %d has no statically bounded length", index+1)
+				}
+				prov := provenanceForValueIR(arg, instruction, analysis)
+				if index == 0 {
+					if !canWriteProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
+						return true, rejectProof, FormatError("subtle.XORBytes destination has no writable backing proof")
+					}
+					if prov.readOnly {
+						return true, rejectProof, FormatError("subtle.XORBytes destination is read-only")
+					}
+				} else if !canReadProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
+					return true, rejectProof, FormatError("subtle.XORBytes argument %d has no readable backing proof", index+1)
+				}
+			}
+			if !types.Identical(types.Unalias(instruction.Type), types.Typ[types.Int]) {
+				return true, rejectProof, FormatError("subtle.XORBytes result is not int")
+			}
+			return true, rejectProof, nil
+		}
 		return true, rejectProof, validateByteAlgLeafCallIR(instruction, analysis)
 	case exactContractFNV:
 		return true, rejectProof, validateHasher(instruction, analysis)

@@ -1121,31 +1121,31 @@ func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (
 		if sizes == nil {
 			return nil, FormatError("Go type sizes are unavailable for struct %s", typ)
 		}
-		size := sizes.Sizeof(typ)
+		size := typeSizeof(typ, sizes)
 		if size < 0 || uint64(size) > math.MaxUint32 {
 			return nil, FormatError("struct %s size %d is not represented in the supported BTF profile", typ, size)
 		}
 		fieldCount := typ.NumFields()
-		goFields := make([]*types.Var, fieldCount)
+		offsets := structOffsets(typ, sizes)
+		members := make([]btf.Member, 0, fieldCount)
 		for index := range fieldCount {
-			goFields[index] = typ.Field(index)
-		}
-		offsets := sizes.Offsetsof(goFields)
-		members := make([]btf.Member, fieldCount)
-		for index := range fieldCount {
+			field := typ.Field(index)
+			if isHostLayoutMarkerType(field.Type()) || (field.Name() == "_" && isZeroSizedMarkerField(field.Type(), sizes)) {
+				continue
+			}
 			offset := offsets[index]
 			if offset < 0 || uint64(offset) > math.MaxUint32/8 {
-				return nil, FormatError("struct %s field %s offset %d is not represented in the supported BTF profile", typ, typ.Field(index).Name(), offset)
+				return nil, FormatError("struct %s field %s offset %d is not represented in the supported BTF profile", typ, field.Name(), offset)
 			}
-			fieldType, err := btfTypeForGo(typ.Field(index).Type(), sourcePackagePath, sizes)
+			fieldType, err := btfTypeForGo(field.Type(), sourcePackagePath, sizes)
 			if err != nil {
-				return nil, WrapError(fmt.Sprintf("struct %s field %s", typ, typ.Field(index).Name()), err)
+				return nil, WrapError(fmt.Sprintf("struct %s field %s", typ, field.Name()), err)
 			}
-			members[index] = btf.Member{
-				Name:   typ.Field(index).Name(),
+			members = append(members, btf.Member{
+				Name:   field.Name(),
 				Type:   fieldType,
 				Offset: btf.Bits(uint32(offset * 8)),
-			}
+			})
 		}
 		return &btf.Struct{Size: uint32(size), Members: members}, nil
 	case *types.Basic:
@@ -1673,6 +1673,11 @@ func btfMapDefinition(name string, resource mapResource, sourcePackagePath strin
 	fields := []btf.Member{{Name: "type", Type: uintMacro(uint32(resource.kind)), Offset: 0}}
 	offset := uint32(64)
 	if !resource.omitBTFKey && resource.kind != ebpf.RingBuf && resource.kind != ebpf.Arena {
+		if resource.keyType != nil {
+			if err := validateHostLayoutBoundary(resource.keyType); err != nil {
+				return nil, 0, WrapError("map key type", err)
+			}
+		}
 		keyType := resource.keyBTF
 		if keyType == nil {
 			var err error
@@ -1685,6 +1690,11 @@ func btfMapDefinition(name string, resource mapResource, sourcePackagePath strin
 		offset += 64
 	}
 	if !resource.omitBTFValue && resource.kind != ebpf.RingBuf && resource.kind != ebpf.Arena {
+		if resource.valueType != nil {
+			if err := validateHostLayoutBoundary(resource.valueType); err != nil {
+				return nil, 0, WrapError("map value type", err)
+			}
+		}
 		valueType := resource.valueBTF
 		if valueType == nil {
 			var err error

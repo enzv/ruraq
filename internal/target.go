@@ -153,7 +153,7 @@ func supportedStackPointerParameter(typ types.Type) bool {
 		return false
 	}
 	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	return ok && isMemoryType(pointer.Elem())
+	return ok && (isMemoryType(pointer.Elem()) || isLocalAllocStructTypeIR(pointer.Elem()))
 }
 
 func signatureHasPointerParameter(signature *types.Signature) bool {
