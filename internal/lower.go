@@ -790,7 +790,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	allocGroupOffsets := make([]int16, len(allocGroups))
 	aggColors, aggGroups := colorDisjointAggregates(functionIR, analysis.omittedRangeInstrsIR, sizes)
 	aggGroupOffsets := make([]int16, len(aggGroups))
-	entryParams := len(currentBPF.entry.argumentRegisters)
+	entryParams := len(currentBPF.Entry.ArgumentRegisters)
 	if contract.abiPlan != nil {
 		entryParams = len(contract.abiPlan.params)
 	} else if contract.entryABI != nil {
@@ -944,7 +944,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 		}
 		if !b.fragmentReadAtStub {
-			if err := currentBPF.subprogram.validateSubprogramSignatureWithFunctionParameters(functionIR.Signature, allowedParams); err != nil {
+			if err := validateSubprogramSignatureWithFunctionParameters(currentBPF.Subprogram, functionIR.Signature, allowedParams); err != nil {
 				return nil, wrapSourceError(fset, functionIR.Pos, err)
 			}
 		}
@@ -2460,7 +2460,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 		b.emit(asm.Mov.Imm(register, 0))
 	}
 	if b.contextSlot != 0 {
-		b.emit(asm.StoreMem(asm.R10, b.contextSlot, currentBPF.entry.argumentRegisters[0], asm.DWord))
+		b.emit(asm.StoreMem(asm.R10, b.contextSlot, currentBPF.Entry.ArgumentRegisters[0], asm.DWord))
 	}
 	if b.cgroupFlagSlot != 0 {
 		b.emit(asm.StoreImm(asm.R10, b.cgroupFlagSlot, 0, asm.Word))
@@ -2497,7 +2497,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 				backingOffset := b.variadicBackings[parameterID]
 				for i := 0; i < param.variadicCount; i++ {
 					slotOffset := int16((param.slotIndex + i) * trampolineSlotSize)
-					b.emit(asm.LoadMem(asm.R0, currentBPF.entry.argumentRegisters[0], slotOffset, asm.DWord))
+					b.emit(asm.LoadMem(asm.R0, currentBPF.Entry.ArgumentRegisters[0], slotOffset, asm.DWord))
 					b.normalize(asm.R0, elemType)
 					b.emit(asm.StoreMem(asm.R10, backingOffset+int16(i*elemSize), asm.R0, asmSize(elemSize)))
 				}
@@ -2511,10 +2511,10 @@ func (b *backend) lower() (asm.Instructions, error) {
 				)
 			default:
 				if param.location == locationDirectRegister {
-					b.emit(asm.Mov.Reg(asm.R0, currentBPF.subprogram.argumentRegisters[param.slotIndex]))
+					b.emit(asm.Mov.Reg(asm.R0, currentBPF.Subprogram.ArgumentRegisters[param.slotIndex]))
 				} else {
 					offset := int16(param.slotIndex * trampolineSlotSize)
-					b.emit(asm.LoadMem(asm.R0, currentBPF.entry.argumentRegisters[0], offset, asm.DWord))
+					b.emit(asm.LoadMem(asm.R0, currentBPF.Entry.ArgumentRegisters[0], offset, asm.DWord))
 				}
 				if param.kernelPointer == "" {
 					b.normalize(asm.R0, parameter.Type)
@@ -2525,10 +2525,10 @@ func (b *backend) lower() (asm.Instructions, error) {
 	} else if b.entry && b.contract.entryABI != nil {
 		for index, parameterID := range b.irFunction.Params {
 			if b.contract.kind == ebpf.Extension {
-				b.emit(asm.Mov.Reg(asm.R0, currentBPF.subprogram.argumentRegisters[index]))
+				b.emit(asm.Mov.Reg(asm.R0, currentBPF.Subprogram.ArgumentRegisters[index]))
 			} else {
 				offset := int16(index * trampolineSlotSize)
-				b.emit(asm.LoadMem(asm.R0, currentBPF.entry.argumentRegisters[0], offset, asm.DWord))
+				b.emit(asm.LoadMem(asm.R0, currentBPF.Entry.ArgumentRegisters[0], offset, asm.DWord))
 			}
 			_ = b.storeIR(parameterID, asm.R0)
 		}
@@ -2557,7 +2557,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 					return nil, wrapSourceError(b.fset, parameter.Pos, err)
 				}
 				if pointerOffset, ok := b.aggregateParams[parameterID]; ok {
-					register, err := currentBPF.subprogram.argumentRegister(registerOffset + parameterRegisterOffset)
+					register, err := currentBPF.Subprogram.ArgumentRegister(registerOffset + parameterRegisterOffset)
 					if err != nil {
 						return nil, wrapSourceError(b.fset, parameter.Pos, err)
 					}
@@ -2577,7 +2577,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 				if isAggregateType(parameter.Type) {
 					continue
 				}
-				register, err := currentBPF.subprogram.argumentRegister(registerIndex)
+				register, err := currentBPF.Subprogram.ArgumentRegister(registerIndex)
 				if err != nil {
 					return nil, wrapSourceError(b.fset, parameter.Pos, err)
 				}
@@ -2589,11 +2589,11 @@ func (b *backend) lower() (asm.Instructions, error) {
 					if !hasLength || !hasCapacity {
 						return nil, sourceError(b.fset, parameter.Pos, "slice parameter has no descriptor slots")
 					}
-					lengthRegister, err := currentBPF.subprogram.argumentRegister(registerIndex + 1)
+					lengthRegister, err := currentBPF.Subprogram.ArgumentRegister(registerIndex + 1)
 					if err != nil {
 						return nil, wrapSourceError(b.fset, parameter.Pos, err)
 					}
-					capacityRegister, err := currentBPF.subprogram.argumentRegister(registerIndex + 2)
+					capacityRegister, err := currentBPF.Subprogram.ArgumentRegister(registerIndex + 2)
 					if err != nil {
 						return nil, wrapSourceError(b.fset, parameter.Pos, err)
 					}
@@ -2625,7 +2625,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 					return nil, sourceError(b.fset, b.irFunction.Pos, "closure free variable has no module IR value")
 				}
 				if isScalar(freevar.Type) {
-					register, err := currentBPF.subprogram.argumentRegister(freeVariableOffset + index)
+					register, err := currentBPF.Subprogram.ArgumentRegister(freeVariableOffset + index)
 					if err != nil {
 						return nil, wrapSourceError(b.fset, freevar.Pos, err)
 					}
@@ -2636,7 +2636,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 				if !ok || !isMemoryType(pointer.Elem()) {
 					return nil, sourceError(b.fset, freevar.Pos, "closure free variable must point to supported local memory")
 				}
-				register, err := currentBPF.subprogram.argumentRegister(freeVariableOffset + index)
+				register, err := currentBPF.Subprogram.ArgumentRegister(freeVariableOffset + index)
 				if err != nil {
 					return nil, wrapSourceError(b.fset, freevar.Pos, err)
 				}
@@ -2651,7 +2651,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 			}
 			if b.asyncFailureFlag {
 				failureRegisterIndex := signatureArgumentRegisterCount(b.irFunction.Signature) + len(b.irFunction.FreeVars) + parameterRegisterOffset
-				register, err := currentBPF.subprogram.argumentRegister(failureRegisterIndex)
+				register, err := currentBPF.Subprogram.ArgumentRegister(failureRegisterIndex)
 				if err != nil {
 					return nil, wrapSourceError(b.fset, b.irFunction.Pos, err)
 				}
@@ -2737,11 +2737,11 @@ func (b *backend) lower() (asm.Instructions, error) {
 	}
 	if nilCaptureLabel != "" {
 		b.mark(nilCaptureLabel)
-		b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0), asm.Return())
+		b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 	}
 	if b.scratchNilLabel != "" {
 		b.mark(b.scratchNilLabel)
-		b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0), asm.Return())
+		b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 	}
 	if len(b.pendingSymbols) != 0 {
 		return nil, FormatError("ruraq: generated labels have no instruction target")
@@ -3035,7 +3035,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 	for i := 0; i < n && i < len(calleeSavedRegisters); i++ {
 		inst := insns[i]
 		if inst.OpCode == asm.Mov.Op(asm.ImmSource) && inst.Dst >= asm.R6 && inst.Dst <= asm.R9 && inst.Constant == 0 {
-			if !entry || (usedCS&regMaskBit(inst.Dst) != 0 && attrs[i].liveOutRegs&regMaskBit(inst.Dst) != 0) {
+			if !entry || (usedCS&regMaskBit(inst.Dst) != 0 && attrs[i].LiveOutRegs&regMaskBit(inst.Dst) != 0) {
 				abiPreserved[i] = true
 			}
 		}
@@ -3155,12 +3155,12 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		}
 		op := inst.OpCode
 		class := op.Class()
-		eff := currentBPF.instructions.effect(inst)
-		if eff.isJump || eff.isBranch || eff.isExit || eff.isAtomic {
+		eff := currentBPF.Instructions.Effect(inst)
+		if eff.IsJump || eff.IsBranch || eff.IsExit || eff.IsAtomic {
 			clearStackVals()
 			mapCache.invalidateAll()
 			clearMapRefs()
-		} else if eff.isCall {
+		} else if eff.IsCall {
 			clearStackVals()
 			if inst.IsBuiltinCall() {
 				fn := asm.BuiltinFunc(inst.Constant)
@@ -3249,21 +3249,21 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		}
 		op := inst.OpCode
 		class := op.Class()
-		eff := currentBPF.instructions.effect(inst)
+		eff := currentBPF.Instructions.Effect(inst)
 		curStoreMayTouchStack = true
 		if (class == asm.StClass || class == asm.StXClass) && inst.Dst <= asm.R10 {
-			baseAttr := attrs[i].regs[inst.Dst]
-			if baseAttr.initialized && baseAttr.class != VerifierStackPointer && baseAttr.class != VerifierUnknownPointer {
+			baseAttr := attrs[i].Regs[inst.Dst]
+			if baseAttr.Initialized && baseAttr.Class != VerifierStackPointer && baseAttr.Class != VerifierUnknownPointer {
 				curStoreMayTouchStack = false
 			}
 		}
 
 		// L4.6: intra-block redundant bpf_map_lookup_elem elimination.
-		if eff.isCall && inst.IsBuiltinCall() && asm.BuiltinFunc(inst.Constant) == asm.FnMapLookupElem && !pinned(i) {
+		if eff.IsCall && inst.IsBuiltinCall() && asm.BuiltinFunc(inst.Constant) == asm.FnMapLookupElem && !pinned(i) {
 			mapRef := regMapRef[asm.R1]
-			keyAttr := attrs[i].regs[asm.R2]
-			if mapRef != "" && keyAttr.class == VerifierStackPointer && keyAttr.offsetKnown {
-				keyOff := int16(keyAttr.offset)
+			keyAttr := attrs[i].Regs[asm.R2]
+			if mapRef != "" && keyAttr.Class == VerifierStackPointer && keyAttr.OffsetKnown {
+				keyOff := int16(keyAttr.Offset)
 				if cachedReg, ok := mapCache.lookup(mapRef, keyOff); ok {
 					rep := asm.Mov.Reg(asm.R0, cachedReg)
 					if sym := inst.Symbol(); sym != "" {
@@ -3281,7 +3281,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 
 		// Stack Dead Store Elimination (DSE) via backward stackLiveMask.
 		if canDrop(i) && (class == asm.StClass || (class == asm.StXClass && op.Mode() == asm.MemMode)) &&
-			inst.Dst == asm.R10 && !attrs[i].liveOutStack.anyInRange(inst.Offset, int(eff.memSize)) {
+			inst.Dst == asm.R10 && !attrs[i].LiveOutStack.AnyInRange(inst.Offset, int(eff.MemSize)) {
 			drop(i)
 			continue
 		}
@@ -3329,7 +3329,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 
 		// Dominated packet bounds-check pruning (L4.7a): prune packet bounds
 		// branches proven redundant by packetValidatedBytes.
-		if eff.isBranch && !pinned(i) && attrs[i].regs[asm.R10].initialized {
+		if eff.IsBranch && !pinned(i) && attrs[i].Regs[asm.R10].Initialized {
 			if branchKnown, branchTaken := evalPacketBoundsBranch(inst, attrs[i]); branchKnown {
 				if !branchTaken && canDrop(i) {
 					drop(i)
@@ -3348,7 +3348,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		}
 
 		// Jump threading: if a jump targets a bare `Ja L2`, retarget directly to L2.
-		if (eff.isJump || eff.isBranch) && !pinned(i) {
+		if (eff.IsJump || eff.IsBranch) && !pinned(i) {
 			if ref := inst.Reference(); ref != "" {
 				if idx, ok := labelIdx[ref]; ok && idx != i {
 					tgt := insns[idx]
@@ -3363,7 +3363,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		}
 
 		// Drop fallthrough `Ja L` where L is the immediately following instruction.
-		if eff.isJump && inst.Reference() != "" && i+1 < n && insns[i+1].Symbol() == inst.Reference() && canDrop(i) {
+		if eff.IsJump && inst.Reference() != "" && i+1 < n && insns[i+1].Symbol() == inst.Reference() && canDrop(i) {
 			drop(i)
 			continue
 		}
@@ -3387,8 +3387,8 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 
 		// Merlin Opt 5 + knownBits: elide redundant `wX = wX` when attrs proves upper 32 bits are zero.
 		if class == asm.ALUClass && op.ALUOp() == asm.Mov && op.Source() == asm.RegSource && inst.Dst == inst.Src && canDrop(i) {
-			ra := attrs[i].regs[inst.Dst]
-			if ra.initialized && ra.class == VerifierScalar && (ra.bits.isUpper32Zero() || ra.maxU <= math.MaxUint32) {
+			ra := attrs[i].Regs[inst.Dst]
+			if ra.Initialized && ra.Class == VerifierScalar && (ra.Bits.IsUpper32Zero() || ra.MaxU <= math.MaxUint32) {
 				drop(i)
 				continue
 			}
@@ -3422,9 +3422,9 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		if class == asm.ALU64Class && !pinned(i) && i+1 < n && insns[i+1].Symbol() == "" && !pinned(i+1) {
 			next := insns[i+1]
 			if next.OpCode == asm.Mov.Op32(asm.RegSource) && next.Dst == inst.Dst && next.Src == inst.Dst &&
-				attrs[i].needHigh32&regMaskBit(inst.Dst) == 0 &&
-				attrs[i].regs[inst.Dst].class == VerifierScalar &&
-				(op.Source() == asm.ImmSource || attrs[i].regs[inst.Src].class == VerifierScalar) {
+				attrs[i].NeedHigh32&regMaskBit(inst.Dst) == 0 &&
+				attrs[i].Regs[inst.Dst].Class == VerifierScalar &&
+				(op.Source() == asm.ImmSource || attrs[i].Regs[inst.Src].Class == VerifierScalar) {
 				alu := op.ALUOp()
 				demotable := alu == asm.Add || alu == asm.Sub || alu == asm.And || alu == asm.Or || alu == asm.Xor || alu == asm.Mul ||
 					(alu == asm.LSh && op.Source() == asm.ImmSource && inst.Constant >= 0 && inst.Constant < 32)
@@ -3441,12 +3441,12 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 
 		// Inter-block DCE: drop dead pure register writes (ALU, LdImm const, stack LdX).
 		// Preserve BPF_ADDR_SPACE_CAST (MovReg with Offset != 0).
-		if canDrop(i) && eff.writesDst && !eff.isCall && !eff.isMemoryStore && !eff.isAtomic && inst.Dst <= asm.R9 {
+		if canDrop(i) && eff.WritesDst && !eff.IsCall && !eff.IsMemoryStore && !eff.IsAtomic && inst.Dst <= asm.R9 {
 			isAddrSpaceCast := class == asm.ALU64Class && op.ALUOp() == asm.Mov && op.Source() == asm.RegSource && inst.Offset != 0
 			isPure := !isAddrSpaceCast && (class == asm.ALUClass || class == asm.ALU64Class ||
 				(class == asm.LdClass && !inst.IsLoadFromMap() && inst.Src != asm.PseudoMapValue && !(inst.IsFunctionReference() && inst.Src == asm.PseudoFunc)) ||
 				(class == asm.LdXClass && inst.Src == asm.R10))
-			if isPure && attrs[i].liveOutRegs&regMaskBit(inst.Dst) == 0 {
+			if isPure && attrs[i].LiveOutRegs&regMaskBit(inst.Dst) == 0 {
 				drop(i)
 				continue
 			}
@@ -3462,8 +3462,8 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			// Guarded by K2 rule: rBase must NOT be VerifierContextPointer.
 			if (class == asm.ALU64Class || class == asm.ALUClass) && op.ALUOp() == asm.Mov && op.Source() == asm.ImmSource &&
 				nextClass == asm.StXClass && nextOp.Mode() == asm.MemMode && next.Src == inst.Dst && next.Dst != inst.Dst {
-				baseClass := attrs[i+1].regs[next.Dst].class
-				if baseClass != VerifierContextPointer && attrs[i+1].liveOutRegs&regMaskBit(inst.Dst) == 0 {
+				baseClass := attrs[i+1].Regs[next.Dst].Class
+				if baseClass != VerifierContextPointer && attrs[i+1].LiveOutRegs&regMaskBit(inst.Dst) == 0 {
 					imm := inst.Constant
 					if class == asm.ALUClass {
 						imm = int64(int32(uint32(imm)))
@@ -3563,8 +3563,8 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			if class == asm.ALU64Class && op.ALUOp() == asm.LSh && op.Source() == asm.ImmSource && inst.Constant == 32 &&
 				nextClass == asm.ALU64Class && nextOp.ALUOp() == asm.ArSh && nextOp.Source() == asm.ImmSource && next.Constant == 32 &&
 				inst.Dst == next.Dst && canDrop(i) {
-				ra := attrs[i].regs[inst.Dst]
-				if ra.initialized && ra.class == VerifierScalar && ra.minS >= math.MinInt32 && ra.maxS <= math.MaxInt32 {
+				ra := attrs[i].Regs[inst.Dst]
+				if ra.Initialized && ra.Class == VerifierScalar && ra.MinS >= math.MinInt32 && ra.MaxS <= math.MaxInt32 {
 					drop(i)
 					i++
 					continue
@@ -3575,7 +3575,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			// Preserve BPF_ADDR_SPACE_CAST (Offset != 0).
 			if class == asm.ALU64Class && op.ALUOp() == asm.Mov && op.Source() == asm.RegSource && inst.Offset == 0 &&
 				nextClass == asm.ALU64Class && nextOp.ALUOp() == asm.Mov && nextOp.Source() == asm.RegSource && next.Offset == 0 &&
-				next.Src == inst.Dst && attrs[i+1].liveOutRegs&regMaskBit(inst.Dst) == 0 {
+				next.Src == inst.Dst && attrs[i+1].LiveOutRegs&regMaskBit(inst.Dst) == 0 {
 				rep := asm.Mov.Reg(next.Dst, inst.Src)
 				if sym := inst.Symbol(); sym != "" {
 					rep = rep.WithSymbol(sym)
@@ -3617,11 +3617,11 @@ func pruneUnreachableInstructions(insns asm.Instructions, coreSymbols map[string
 		pc := queue[0]
 		queue = queue[1:]
 		inst := insns[pc]
-		eff := currentBPF.instructions.effect(inst)
-		if eff.isExit {
+		eff := currentBPF.Instructions.Effect(inst)
+		if eff.IsExit {
 			continue
 		}
-		if eff.isJump || eff.isBranch {
+		if eff.IsJump || eff.IsBranch {
 			target := pc + 1 + int(inst.Offset)
 			if ref := inst.Reference(); ref != "" {
 				if idx, ok := symbols[ref]; ok {
@@ -3634,7 +3634,7 @@ func pruneUnreachableInstructions(insns asm.Instructions, coreSymbols map[string
 				reachable[target] = true
 				queue = append(queue, target)
 			}
-			if eff.isBranch && pc+1 < n && !reachable[pc+1] {
+			if eff.IsBranch && pc+1 < n && !reachable[pc+1] {
 				reachable[pc+1] = true
 				queue = append(queue, pc+1)
 			}
@@ -3664,963 +3664,6 @@ func pruneUnreachableInstructions(insns asm.Instructions, coreSymbols map[string
 		}
 	}
 	return pruned
-}
-
-func verifyEmittedInstructions(insns asm.Instructions, frameUsed int16) error {
-	_, err := analyzeAndVerifyInstructions(insns, frameUsed, true)
-	return err
-}
-
-func initialVerifyRegs(entry bool) [11]bpfRegAttr {
-	return initialVerifyRegsForContract(entry, ebpf.XDP)
-}
-
-func initialVerifyRegsForContract(entry bool, kind ebpf.ProgramType) [11]bpfRegAttr {
-	var regs [11]bpfRegAttr
-	regs[asm.R10] = pointerRegAttr(VerifierStackPointer, 0, true, 8)
-	if entry && kind != ebpf.Extension {
-		regs[asm.R1] = pointerRegAttr(VerifierContextPointer, 0, true, 8)
-	} else {
-		// Subprograms and freplace extensions receive caller-provided arguments
-		// in R1..R5; subprograms also preserve callee-saved R6..R9.
-		for r := asm.R1; r <= asm.R9; r++ {
-			regs[r] = bpfRegAttr{initialized: true, class: VerifierUnknownPointer, align: 1}
-		}
-	}
-	return regs
-}
-
-// analyzeAndVerifyInstructions runs a K2 §6 declarative fixed-point verifier
-// and backward register liveness pass over insns, producing per-instruction
-// attributes (regs, stack byte state, liveOutRegs).
-func analyzeAndVerifyInstructions(insns asm.Instructions, frameUsed int16, entry bool) ([]insnAttr, error) {
-	return analyzeAndVerifyInstructionsWithInit(insns, frameUsed, initialVerifyRegs(entry))
-}
-
-func analyzeAndVerifyInstructionsWithInit(insns asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr) ([]insnAttr, error) {
-	if frameUsed > MaxStackBytes {
-		return nil, FormatError("pre-emit: stack frame %d exceeds %d bytes", frameUsed, MaxStackBytes)
-	}
-	n := len(insns)
-	if n == 0 {
-		return nil, nil
-	}
-
-	symbols := make(map[string]int, n/4+1)
-	for i, inst := range insns {
-		if sym := inst.Symbol(); sym != "" {
-			symbols[sym] = i
-		}
-	}
-
-	// Build CFG successors and validate jump targets.
-	succs := make([][2]int, n)
-	succCount := make([]uint8, n)
-	for i, inst := range insns {
-		eff := currentBPF.instructions.effect(inst)
-		if eff.isExit {
-			continue
-		}
-		if eff.isJump || eff.isBranch {
-			target := i + 1 + int(inst.Offset)
-			if ref := inst.Reference(); ref != "" {
-				idx, ok := symbols[ref]
-				if !ok {
-					return nil, FormatError("pre-emit: insn %d jumps to undefined label %q", i, ref)
-				}
-				target = idx
-			}
-			if target < 0 || target >= n {
-				return nil, FormatError("pre-emit: insn %d jumps out of range to %d", i, target)
-			}
-			succs[i][succCount[i]] = target
-			succCount[i]++
-			if eff.isBranch && i+1 < n {
-				succs[i][succCount[i]] = i + 1
-				succCount[i]++
-			}
-			continue
-		}
-		if i+1 < n {
-			succs[i][0] = i + 1
-			succCount[i] = 1
-		}
-	}
-
-	// Phase 1 (check_cfg): syntactic reachability from PC 0.
-	cfgReachable := make([]bool, n)
-	cfgQueue := make([]int, 0, n)
-	cfgReachable[0] = true
-	cfgQueue = append(cfgQueue, 0)
-	for len(cfgQueue) > 0 {
-		pc := cfgQueue[0]
-		cfgQueue = cfgQueue[1:]
-		for s := uint8(0); s < succCount[pc]; s++ {
-			target := succs[pc][s]
-			if !cfgReachable[target] {
-				cfgReachable[target] = true
-				cfgQueue = append(cfgQueue, target)
-			}
-		}
-	}
-	for i := range n {
-		if !cfgReachable[i] {
-			return nil, FormatError("pre-emit: unreachable insn %d (%v)", i, insns[i])
-		}
-	}
-
-	// Phase 2 (do_check): forward fixed-point abstract interpretation (K2 §6).
-	attrs := make([]insnAttr, n)
-	visited := make([]bool, n)
-	visitCount := make([]uint8, n)
-	inQueue := make([]bool, n)
-	queue := make([]int, 0, n)
-
-	attrs[0].regs = initRegs
-	visited[0] = true
-	inQueue[0] = true
-	queue = append(queue, 0)
-
-	for len(queue) > 0 {
-		pc := queue[0]
-		queue = queue[1:]
-		inQueue[pc] = false
-
-		state := attrs[pc]
-		inst := insns[pc]
-		nextState, err := stepVerifyInsn(pc, inst, state)
-		if err != nil {
-			return nil, err
-		}
-
-		// When a conditional branch has statically constant operands (e.g. a
-		// zero-initialized defer guard), propagate only along the feasible edge.
-		eff := currentBPF.instructions.effect(inst)
-		branchKnown, branchTaken := false, false
-		if eff.isBranch && succCount[pc] == 2 {
-			branchKnown, branchTaken = evalConstBranch(inst, state)
-		}
-
-		for s := uint8(0); s < succCount[pc]; s++ {
-			if branchKnown {
-				if branchTaken && s != 0 {
-					continue
-				}
-				if !branchTaken && s == 0 {
-					continue
-				}
-			}
-			target := succs[pc][s]
-			edgeValidated := nextState.packetValidatedBytes
-			if eff.isBranch && succCount[pc] == 2 {
-				edgeValidated = narrowPacketBounds(inst, state, s == 0)
-			}
-			if !visited[target] {
-				attrs[target].regs = nextState.regs
-				attrs[target].stack = nextState.stack
-				attrs[target].packetValidatedBytes = edgeValidated
-				visited[target] = true
-				visitCount[target] = 1
-				if !inQueue[target] {
-					inQueue[target] = true
-					queue = append(queue, target)
-				}
-				continue
-			}
-			changed := false
-			widen := visitCount[target] >= 3
-			for r := range 11 {
-				joined := joinRegAttr(attrs[target].regs[r], nextState.regs[r])
-				if widen && joined.initialized && joined.class == VerifierScalar && joined != attrs[target].regs[r] {
-					joined = scalarRegAttr()
-				}
-				if joined != attrs[target].regs[r] {
-					attrs[target].regs[r] = joined
-					changed = true
-				}
-			}
-			for b := range MaxStackBytes {
-				joined := joinStackByte(attrs[target].stack[b], nextState.stack[b])
-				if joined != attrs[target].stack[b] {
-					attrs[target].stack[b] = joined
-					changed = true
-				}
-			}
-			if edgeValidated < attrs[target].packetValidatedBytes {
-				attrs[target].packetValidatedBytes = edgeValidated
-				changed = true
-			}
-			if changed {
-				if visitCount[target] < 255 {
-					visitCount[target]++
-				}
-				if !inQueue[target] {
-					inQueue[target] = true
-					queue = append(queue, target)
-				}
-			}
-		}
-	}
-
-	// Post-convergence stack initialization check over feasible CFG states.
-	for pc, inst := range insns {
-		if !visited[pc] {
-			continue
-		}
-		eff := currentBPF.instructions.effect(inst)
-		if inst.OpCode.Class() == asm.LdXClass {
-			srcAttr := attrs[pc].regs[inst.Src]
-			if srcAttr.class == VerifierStackPointer && srcAttr.offsetKnown {
-				sz := int(eff.memSize)
-				off := srcAttr.offset + int32(inst.Offset)
-				base := MaxStackBytes + int(off)
-				for i := 0; i < sz; i++ {
-					if attrs[pc].stack[base+i] == stackByteUninit {
-						return nil, FormatError("pre-emit: insn %d (%v) reads uninitialized stack byte at offset %d", pc, inst, int(off)+i)
-					}
-				}
-			}
-		}
-	}
-
-	// Backward register liveness to populate liveOutRegs on every instruction.
-	// Subprograms must preserve callee-saved R6..R9 across Exit.
-	subprogramExitMask := uint16(0)
-	if initRegs[asm.R6].initialized {
-		subprogramExitMask = regMaskBit(asm.R6) | regMaskBit(asm.R7) | regMaskBit(asm.R8) | regMaskBit(asm.R9)
-	}
-	liveIn := make([]uint16, n)
-	liveOut := make([]uint16, n)
-	for changed := true; changed; {
-		changed = false
-		for i := n - 1; i >= 0; i-- {
-			var out uint16
-			for s := uint8(0); s < succCount[i]; s++ {
-				out |= liveIn[succs[i][s]]
-			}
-			rm := insnReadMask(insns[i])
-			if subprogramExitMask != 0 && currentBPF.instructions.effect(insns[i]).isExit {
-				rm |= subprogramExitMask
-			}
-			in := rm | (out &^ insnWriteMask(insns[i]))
-			if out != liveOut[i] || in != liveIn[i] {
-				liveOut[i] = out
-				liveIn[i] = in
-				changed = true
-			}
-		}
-	}
-	for i := range n {
-		attrs[i].liveOutRegs = liveOut[i]
-	}
-
-	// Backward 32-bit demand analysis (needHigh32): bit r is set if any
-	// downstream consumer may observe bits 32..63 of register r.
-	needHighIn := make([]uint16, n)
-	needHighOut := make([]uint16, n)
-	for changed := true; changed; {
-		changed = false
-		for i := n - 1; i >= 0; i-- {
-			var out uint16
-			for s := uint8(0); s < succCount[i]; s++ {
-				out |= needHighIn[succs[i][s]]
-			}
-			inst := insns[i]
-			op := inst.OpCode
-			class := op.Class()
-			eff := currentBPF.instructions.effect(inst)
-			var readsHigh uint16
-			switch class {
-			case asm.ALUClass:
-				// ALU32 only consumes low 32 bits of its operands.
-			case asm.Jump32Class:
-				// Jump32 only compares low 32 bits.
-			case asm.StXClass:
-				readsHigh |= regMaskBit(inst.Dst)
-				if op.Size() == asm.DWord || eff.isAtomic {
-					readsHigh |= regMaskBit(inst.Src)
-				}
-			default:
-				readsHigh = insnReadMask(inst)
-			}
-			if subprogramExitMask != 0 && eff.isExit {
-				readsHigh |= subprogramExitMask
-			}
-			in := readsHigh | (out &^ insnWriteMask(inst))
-			if out != needHighOut[i] || in != needHighIn[i] {
-				needHighOut[i] = out
-				needHighIn[i] = in
-				changed = true
-			}
-		}
-	}
-	for i := range n {
-		attrs[i].needHigh32 = needHighOut[i]
-	}
-
-	// Backward byte-level stack liveness (stackLiveMask) over the CFG.
-	stackLiveIn := make([]stackLiveMask, n)
-	stackLiveOut := make([]stackLiveMask, n)
-	for changed := true; changed; {
-		changed = false
-		for i := n - 1; i >= 0; i-- {
-			var out stackLiveMask
-			for s := uint8(0); s < succCount[i]; s++ {
-				out.orWith(stackLiveIn[succs[i][s]])
-			}
-			in := out
-			inst := insns[i]
-			eff := currentBPF.instructions.effect(inst)
-			switch {
-			case eff.isExit:
-				in = stackLiveMask{}
-			case eff.isCall:
-				if !visited[i] {
-					in.setAll()
-				} else if inst.IsBuiltinCall() {
-					kind := classifyHelperEffect(asm.BuiltinFunc(inst.Constant))
-					if kind != helperPure {
-						for r := asm.R1; r <= asm.R5; r++ {
-							arg := attrs[i].regs[r]
-							if arg.initialized && (arg.class == VerifierStackPointer || arg.class == VerifierUnknownPointer) {
-								in.setAll()
-								break
-							}
-						}
-					}
-				} else {
-					for r := asm.R1; r <= asm.R5; r++ {
-						arg := attrs[i].regs[r]
-						if arg.initialized && (arg.class == VerifierStackPointer || arg.class == VerifierUnknownPointer) {
-							in.setAll()
-							break
-						}
-					}
-				}
-			case eff.isMemoryStore && !eff.isAtomic:
-				dstAttr := attrs[i].regs[inst.Dst]
-				if inst.Dst == asm.R10 {
-					in.clearRange(inst.Offset, int(eff.memSize))
-				} else if dstAttr.class == VerifierStackPointer && dstAttr.offsetKnown {
-					off := dstAttr.offset + int32(inst.Offset)
-					if off >= -MaxStackBytes && off < 0 {
-						in.clearRange(int16(off), int(eff.memSize))
-					}
-				}
-			case eff.isMemoryLoad:
-				srcReg := inst.Src
-				if eff.isAtomic {
-					srcReg = inst.Dst
-				}
-				srcAttr := attrs[i].regs[srcReg]
-				if srcReg == asm.R10 {
-					in.setRange(inst.Offset, int(eff.memSize))
-				} else if srcAttr.class == VerifierStackPointer {
-					if srcAttr.offsetKnown {
-						off := srcAttr.offset + int32(inst.Offset)
-						if off >= -MaxStackBytes && off < 0 {
-							in.setRange(int16(off), int(eff.memSize))
-						} else {
-							in.setAll()
-						}
-					} else {
-						in.setAll()
-					}
-				} else if srcAttr.class == VerifierUnknownPointer {
-					in.setAll()
-				}
-			}
-			if out != stackLiveOut[i] || in != stackLiveIn[i] {
-				stackLiveOut[i] = out
-				stackLiveIn[i] = in
-				changed = true
-			}
-		}
-	}
-	for i := range n {
-		attrs[i].liveOutStack = stackLiveOut[i]
-	}
-	return attrs, nil
-}
-
-func stepVerifyInsn(pc int, inst asm.Instruction, state insnAttr) (insnAttr, error) {
-	op := inst.OpCode
-	class := op.Class()
-	eff := currentBPF.instructions.effect(inst)
-
-	if eff.writesDst && inst.Dst == asm.R10 {
-		return state, FormatError("pre-emit: insn %d (%v) writes read-only frame pointer R10", pc, inst)
-	}
-	if eff.readsDst && inst.Dst <= asm.R10 && !state.regs[inst.Dst].initialized {
-		return state, FormatError("pre-emit: insn %d (%v) reads uninitialized register %s", pc, inst, inst.Dst)
-	}
-	if eff.readsSrc && inst.Src <= asm.R10 && !state.regs[inst.Src].initialized {
-		return state, FormatError("pre-emit: insn %d (%v) reads uninitialized register %s", pc, inst, inst.Src)
-	}
-
-	switch class {
-	case asm.ALUClass, asm.ALU64Class:
-		alu := op.ALUOp()
-		is32 := class == asm.ALUClass
-		if alu == asm.Mov {
-			if op.Source() == asm.ImmSource {
-				if is32 {
-					state.regs[inst.Dst] = constScalarRegAttr(uint64(uint32(inst.Constant)))
-				} else {
-					state.regs[inst.Dst] = constScalarRegAttr(uint64(int64(int32(inst.Constant))))
-				}
-				return state, nil
-			}
-			srcAttr := state.regs[inst.Src]
-			if is32 {
-				if srcAttr.isPointer() {
-					return state, FormatError("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Src)
-				}
-				if srcAttr.constKnown {
-					state.regs[inst.Dst] = constScalarRegAttr(uint64(uint32(srcAttr.constVal)))
-				} else {
-					r := scalarRegAttr()
-					r.bits = srcAttr.bits.zeroExtend(32)
-					r.minU = 0
-					r.maxU = math.MaxUint32
-					r.minS = 0
-					r.maxS = math.MaxUint32
-					state.regs[inst.Dst] = r
-				}
-				return state, nil
-			}
-			state.regs[inst.Dst] = srcAttr
-			return state, nil
-		}
-
-		dstAttr := state.regs[inst.Dst]
-		if dstAttr.class == VerifierUnknownPointer && !is32 && (alu == asm.Add || alu == asm.Sub) {
-			if alu == asm.Sub && op.Source() == asm.RegSource && (state.regs[inst.Src].isPointer() || state.regs[inst.Src].class == VerifierUnknownPointer) {
-				state.regs[inst.Dst] = scalarRegAttr()
-			} else {
-				state.regs[inst.Dst] = bpfRegAttr{initialized: true, class: VerifierUnknownPointer, align: 1}
-			}
-			return state, nil
-		}
-		if dstAttr.isPointer() {
-			if is32 {
-				return state, FormatError("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Dst)
-			}
-			switch alu {
-			case asm.Add, asm.Sub:
-				if alu == asm.Sub && op.Source() == asm.RegSource && state.regs[inst.Src].isPointer() {
-					state.regs[inst.Dst] = scalarRegAttr()
-					return state, nil
-				}
-				deltaKnown := false
-				var delta int64
-				if op.Source() == asm.ImmSource {
-					deltaKnown = true
-					delta = int64(int32(inst.Constant))
-				} else if state.regs[inst.Src].constKnown {
-					deltaKnown = true
-					delta = int64(state.regs[inst.Src].constVal)
-				}
-				if alu == asm.Sub {
-					delta = -delta
-				}
-				if deltaKnown && dstAttr.offsetKnown {
-					nextOff := int64(dstAttr.offset) + delta
-					if nextOff >= math.MinInt32 && nextOff <= math.MaxInt32 {
-						dstAttr.offset = int32(nextOff)
-						dstAttr.align = alignAfterAdd(dstAttr.align, delta)
-					} else {
-						dstAttr.offsetKnown = false
-						dstAttr.align = 1
-					}
-				} else {
-					dstAttr.offsetKnown = false
-					dstAttr.align = 1
-				}
-				state.regs[inst.Dst] = dstAttr
-				return state, nil
-			default:
-				return state, FormatError("pre-emit: insn %d (%v) performs disallowed pointer arithmetic %s on %s", pc, inst, alu, inst.Dst)
-			}
-		}
-
-		// Scalar ALU propagation.
-		var srcConst bool
-		var srcVal uint64
-		if op.Source() == asm.ImmSource {
-			srcConst = true
-			srcVal = uint64(int64(int32(inst.Constant)))
-		} else if eff.readsSrc && state.regs[inst.Src].constKnown {
-			srcConst = true
-			srcVal = state.regs[inst.Src].constVal
-		}
-		if dstAttr.constKnown && (srcConst || alu == asm.Neg || alu == asm.Swap) {
-			if folded, ok := foldScalarALU(alu, is32, op.Endianness(), dstAttr.constVal, srcVal, inst.Constant); ok {
-				state.regs[inst.Dst] = constScalarRegAttr(folded)
-				return state, nil
-			}
-		}
-		res := scalarRegAttr()
-		var srcBits knownBits
-		if srcConst {
-			srcBits = knownBitsConst(srcVal)
-		} else if eff.readsSrc {
-			srcBits = state.regs[inst.Src].bits
-		}
-		if is32 {
-			res.maxU = math.MaxUint32
-			res.minS = 0
-			res.maxS = math.MaxUint32
-			switch alu {
-			case asm.And:
-				res.bits = dstAttr.bits.and(srcBits).zeroExtend(32)
-			case asm.Or:
-				res.bits = dstAttr.bits.or(srcBits).zeroExtend(32)
-			case asm.Xor:
-				res.bits = dstAttr.bits.xor(srcBits).zeroExtend(32)
-			default:
-				res.bits = knownBits{}.zeroExtend(32)
-			}
-		} else {
-			switch alu {
-			case asm.And:
-				res.bits = dstAttr.bits.and(srcBits)
-				if srcConst {
-					res.maxU = srcVal
-					if srcVal <= math.MaxInt64 {
-						res.minS = 0
-						res.maxS = int64(srcVal)
-					}
-				}
-			case asm.Or:
-				res.bits = dstAttr.bits.or(srcBits)
-			case asm.Xor:
-				res.bits = dstAttr.bits.xor(srcBits)
-			case asm.LSh:
-				if srcConst && srcVal < 64 {
-					res.bits = dstAttr.bits.lsh(uint(srcVal))
-				}
-			case asm.RSh:
-				if srcConst && srcVal < 64 {
-					res.bits = dstAttr.bits.rsh(uint(srcVal))
-					if srcVal > 0 {
-						res.maxU = ^uint64(0) >> srcVal
-						res.minS = 0
-						res.maxS = int64(res.maxU)
-					}
-				}
-			}
-		}
-		state.regs[inst.Dst] = res
-		return state, nil
-
-	case asm.LdClass:
-		if inst.IsLoadFromMap() || inst.Src == asm.PseudoMapValue {
-			state.regs[inst.Dst] = pointerRegAttr(VerifierMapValuePointer, 0, true, 8)
-		} else if inst.IsFunctionReference() && inst.Src == asm.PseudoFunc {
-			state.regs[inst.Dst] = pointerRegAttr(VerifierUnknownPointer, 0, true, 8)
-		} else {
-			state.regs[inst.Dst] = constScalarRegAttr(uint64(inst.Constant))
-		}
-		return state, nil
-
-	case asm.LdXClass:
-		sz := int32(eff.memSize)
-		srcAttr := state.regs[inst.Src]
-		if srcAttr.class == VerifierStackPointer && srcAttr.offsetKnown {
-			off := srcAttr.offset + int32(inst.Offset)
-			if off < -MaxStackBytes || off+sz > 0 {
-				return state, FormatError("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
-			}
-			if sz > 1 && off%sz != 0 {
-				return state, FormatError("pre-emit: insn %d (%v) misaligned stack load off %d size %d", pc, inst, off, sz)
-			}
-			base := MaxStackBytes + int(off)
-			isPtr := sz == 8
-			allZero := true
-			for i := 0; i < int(sz); i++ {
-				if state.stack[base+i] != stackBytePtr {
-					isPtr = false
-				}
-				if state.stack[base+i] != stackByteZero {
-					allZero = false
-				}
-			}
-			if allZero {
-				state.regs[inst.Dst] = constScalarRegAttr(0)
-			} else if isPtr {
-				state.regs[inst.Dst] = bpfRegAttr{initialized: true, class: VerifierUnknownPointer, align: 1}
-			} else {
-				res := scalarRegAttr()
-				if sz < 8 {
-					res.bits = knownBits{}.zeroExtend(uint(sz * 8))
-					res.maxU = (uint64(1) << uint(sz*8)) - 1
-					res.minS = 0
-					res.maxS = int64(res.maxU)
-				}
-				state.regs[inst.Dst] = res
-			}
-			return state, nil
-		}
-		if srcAttr.class == VerifierContextPointer && srcAttr.offsetKnown && sz > 1 {
-			off := srcAttr.offset + int32(inst.Offset)
-			if off%sz != 0 {
-				return state, FormatError("pre-emit: insn %d (%v) misaligned context load off %d size %d", pc, inst, off, sz)
-			}
-		}
-		// Loading from memory can yield a scalar or pointer (e.g. pkt.data or spilled pointer).
-		if sz == 8 {
-			state.regs[inst.Dst] = bpfRegAttr{initialized: true, class: VerifierUnknownPointer, align: 1}
-		} else {
-			res := scalarRegAttr()
-			if sz == 1 {
-				res.bits = knownBits{}.zeroExtend(8)
-				res.maxU, res.minS, res.maxS = math.MaxUint8, 0, math.MaxUint8
-			} else if sz == 2 {
-				res.bits = knownBits{}.zeroExtend(16)
-				res.maxU, res.minS, res.maxS = math.MaxUint16, 0, math.MaxUint16
-			} else if sz == 4 {
-				res.bits = knownBits{}.zeroExtend(32)
-				res.maxU, res.minS, res.maxS = math.MaxUint32, 0, math.MaxUint32
-			}
-			state.regs[inst.Dst] = res
-		}
-		return state, nil
-
-	case asm.StClass, asm.StXClass:
-		sz := int32(eff.memSize)
-		dstAttr := state.regs[inst.Dst]
-		if class == asm.StClass && dstAttr.class == VerifierContextPointer {
-			return state, FormatError("pre-emit: insn %d (%v) uses StoreImm on context pointer %s", pc, inst, inst.Dst)
-		}
-		if dstAttr.class == VerifierContextPointer && dstAttr.offsetKnown && sz > 1 {
-			off := dstAttr.offset + int32(inst.Offset)
-			if off%sz != 0 {
-				return state, FormatError("pre-emit: insn %d (%v) misaligned context store off %d size %d", pc, inst, off, sz)
-			}
-		}
-		if dstAttr.class == VerifierStackPointer && dstAttr.offsetKnown {
-			off := dstAttr.offset + int32(inst.Offset)
-			if off < -MaxStackBytes || off+sz > 0 {
-				return state, FormatError("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
-			}
-			if sz > 1 && off%sz != 0 {
-				return state, FormatError("pre-emit: insn %d (%v) misaligned stack store off %d size %d", pc, inst, off, sz)
-			}
-			base := MaxStackBytes + int(off)
-			byteState := stackByteScalar
-			if class == asm.StClass && inst.Constant == 0 {
-				byteState = stackByteZero
-			} else if class == asm.StXClass {
-				srcAttr := state.regs[inst.Src]
-				if srcAttr.constKnown && srcAttr.constVal == 0 {
-					byteState = stackByteZero
-				} else if srcAttr.isPointer() || srcAttr.class == VerifierUnknownPointer {
-					byteState = stackBytePtr
-				}
-			}
-			for i := 0; i < int(sz); i++ {
-				state.stack[base+i] = byteState
-			}
-		}
-		if eff.writesSrc {
-			state.regs[inst.Src] = scalarRegAttr()
-		}
-		if eff.writesR0 {
-			state.regs[asm.R0] = scalarRegAttr()
-		}
-		return state, nil
-
-	case asm.JumpClass, asm.Jump32Class:
-		if eff.isCall {
-			// Helpers and subprograms may initialize stack buffers passed via R1..R5.
-			for r := asm.R1; r <= asm.R5; r++ {
-				arg := state.regs[r]
-				if arg.initialized && (arg.class == VerifierStackPointer || arg.class == VerifierUnknownPointer) {
-					start := 0
-					if arg.class == VerifierStackPointer && arg.offsetKnown {
-						pos := MaxStackBytes + int(arg.offset)
-						if pos >= 0 && pos < MaxStackBytes {
-							start = pos
-						}
-					}
-					for i := start; i < MaxStackBytes; i++ {
-						if state.stack[i] == stackByteUninit || state.stack[i] == stackByteZero {
-							state.stack[i] = stackByteScalar
-						}
-					}
-				}
-			}
-			for r := asm.R1; r <= asm.R5; r++ {
-				state.regs[r] = bpfRegAttr{}
-			}
-			if inst.IsBuiltinCall() {
-				fn := asm.BuiltinFunc(inst.Constant)
-				if helperInvalidatesPacketPointers(fn) {
-					state.packetValidatedBytes = 0
-				}
-				switch fn {
-				case asm.FnMapLookupElem, asm.FnRingbufReserve, asm.FnMapLookupPercpuElem:
-					state.regs[asm.R0] = pointerRegAttr(VerifierMapValuePointer, 0, true, 8)
-				default:
-					state.regs[asm.R0] = scalarRegAttr()
-				}
-			} else {
-				state.regs[asm.R0] = bpfRegAttr{initialized: true, class: VerifierUnknownPointer, align: 1}
-			}
-			return state, nil
-		}
-		if eff.isExit && !state.regs[asm.R0].initialized {
-			return state, FormatError("pre-emit: insn %d (%v) exits with uninitialized R0", pc, inst)
-		}
-		return state, nil
-	}
-	return state, nil
-}
-
-// narrowPacketBounds returns the validated packet prefix length (bytes where
-// data + K <= data_end holds) when traversing the taken or fallthrough edge of
-// a conditional packet bounds check.
-func narrowPacketBounds(inst asm.Instruction, state insnAttr, taken bool) int32 {
-	if inst.OpCode.Class() != asm.JumpClass || inst.OpCode.Source() != asm.RegSource {
-		return state.packetValidatedBytes
-	}
-	dst := state.regs[inst.Dst]
-	src := state.regs[inst.Src]
-	op := inst.OpCode.JumpOp()
-
-	var pktOffset int64
-	var validated bool
-	switch {
-	case dst.class == VerifierPacketPointer && dst.offsetKnown && src.class == VerifierPacketEndPointer:
-		// data + K > data_end: fallthrough (!taken) proves data + K <= data_end.
-		// data + K <= data_end: taken proves data + K <= data_end.
-		if (op == asm.JGT && !taken) || (op == asm.JLE && taken) {
-			pktOffset = int64(dst.offset)
-			validated = true
-		}
-	case dst.class == VerifierPacketEndPointer && src.class == VerifierPacketPointer && src.offsetKnown:
-		// data_end < data + K: fallthrough (!taken) proves data + K <= data_end.
-		// data_end >= data + K: taken proves data + K <= data_end.
-		if (op == asm.JLT && !taken) || (op == asm.JGE && taken) {
-			pktOffset = int64(src.offset)
-			validated = true
-		}
-	}
-	if !validated || pktOffset <= 0 || pktOffset > math.MaxInt32 {
-		return state.packetValidatedBytes
-	}
-	if int32(pktOffset) > state.packetValidatedBytes {
-		return int32(pktOffset)
-	}
-	return state.packetValidatedBytes
-}
-
-// evalPacketBoundsBranch reports whether inst is a packet bounds check
-// (data + M vs data_end) already dominated by state.packetValidatedBytes.
-func evalPacketBoundsBranch(inst asm.Instruction, state insnAttr) (known bool, taken bool) {
-	if state.packetValidatedBytes <= 0 || inst.OpCode.Class() != asm.JumpClass || inst.OpCode.Source() != asm.RegSource {
-		return false, false
-	}
-	dst := state.regs[inst.Dst]
-	src := state.regs[inst.Src]
-	op := inst.OpCode.JumpOp()
-	switch {
-	case dst.class == VerifierPacketPointer && dst.offsetKnown && dst.offset > 0 &&
-		int64(dst.offset) <= int64(state.packetValidatedBytes) && src.class == VerifierPacketEndPointer:
-		switch op {
-		case asm.JGT:
-			return true, false
-		case asm.JLE:
-			return true, true
-		}
-	case dst.class == VerifierPacketEndPointer && src.class == VerifierPacketPointer &&
-		src.offsetKnown && src.offset > 0 && int64(src.offset) <= int64(state.packetValidatedBytes):
-		switch op {
-		case asm.JLT:
-			return true, false
-		case asm.JGE:
-			return true, true
-		}
-	}
-	return false, false
-}
-
-func evalConstBranch(inst asm.Instruction, state insnAttr) (known bool, taken bool) {
-	if known, taken := evalPacketBoundsBranch(inst, state); known {
-		return true, taken
-	}
-	dstAttr := state.regs[inst.Dst]
-	var src uint64
-	if inst.OpCode.Source() == asm.RegSource {
-		srcAttr := state.regs[inst.Src]
-		if !srcAttr.constKnown {
-			return false, false
-		}
-		src = srcAttr.constVal
-	} else {
-		src = uint64(int64(int32(inst.Constant)))
-	}
-	is32 := inst.OpCode.Class() == asm.Jump32Class
-	if is32 {
-		src = uint64(uint32(src))
-	}
-	evalOne := func(dst uint64) (bool, bool) {
-		if is32 {
-			dst = uint64(uint32(dst))
-		}
-		switch inst.OpCode.JumpOp() {
-		case asm.JEq:
-			return true, dst == src
-		case asm.JNE:
-			return true, dst != src
-		case asm.JGT:
-			return true, dst > src
-		case asm.JGE:
-			return true, dst >= src
-		case asm.JLT:
-			return true, dst < src
-		case asm.JLE:
-			return true, dst <= src
-		case asm.JSGT:
-			if is32 {
-				return true, int32(dst) > int32(src)
-			}
-			return true, int64(dst) > int64(src)
-		case asm.JSGE:
-			if is32 {
-				return true, int32(dst) >= int32(src)
-			}
-			return true, int64(dst) >= int64(src)
-		case asm.JSLT:
-			if is32 {
-				return true, int32(dst) < int32(src)
-			}
-			return true, int64(dst) < int64(src)
-		case asm.JSLE:
-			if is32 {
-				return true, int32(dst) <= int32(src)
-			}
-			return true, int64(dst) <= int64(src)
-		default:
-			return false, false
-		}
-	}
-	if dstAttr.constKnown {
-		return evalOne(dstAttr.constVal)
-	}
-	// K2 §C.2: evaluate over finiteValueSet when all possible constants agree.
-	if dstAttr.vset.count > 0 && !dstAttr.vset.overflow {
-		ok0, res0 := evalOne(dstAttr.vset.vals[0])
-		if !ok0 {
-			return false, false
-		}
-		for i := uint8(1); i < dstAttr.vset.count; i++ {
-			okI, resI := evalOne(dstAttr.vset.vals[i])
-			if !okI || resI != res0 {
-				return false, false
-			}
-		}
-		return true, res0
-	}
-	return false, false
-}
-
-func foldScalarALU(alu asm.ALUOp, is32 bool, endian asm.Endianness, dst, src uint64, imm int64) (uint64, bool) {
-	if is32 {
-		d32, s32 := uint32(dst), uint32(src)
-		switch alu {
-		case asm.Add:
-			return uint64(d32 + s32), true
-		case asm.Sub:
-			return uint64(d32 - s32), true
-		case asm.Mul:
-			return uint64(d32 * s32), true
-		case asm.Div:
-			if s32 == 0 {
-				return 0, true
-			}
-			return uint64(d32 / s32), true
-		case asm.Mod:
-			if s32 == 0 {
-				return 0, true
-			}
-			return uint64(d32 % s32), true
-		case asm.Neg:
-			return uint64(uint32(-int32(d32))), true
-		case asm.Or:
-			return uint64(d32 | s32), true
-		case asm.And:
-			return uint64(d32 & s32), true
-		case asm.LSh:
-			return uint64(d32 << (s32 & 31)), true
-		case asm.RSh:
-			return uint64(d32 >> (s32 & 31)), true
-		case asm.ArSh:
-			return uint64(uint32(int32(d32) >> (s32 & 31))), true
-		case asm.Xor:
-			return uint64(d32 ^ s32), true
-		case asm.Swap:
-			switch imm {
-			case 16:
-				return uint64(uint16(d32>>8) | uint16(d32<<8)), true
-			case 32:
-				return uint64((d32 >> 24) | ((d32 >> 8) & 0xff00) | ((d32 << 8) & 0xff0000) | (d32 << 24)), true
-			default:
-				return 0, false
-			}
-		default:
-			return 0, false
-		}
-	}
-	switch alu {
-	case asm.Add:
-		return dst + src, true
-	case asm.Sub:
-		return dst - src, true
-	case asm.Mul:
-		return dst * src, true
-	case asm.Div:
-		if src == 0 {
-			return 0, true
-		}
-		return dst / src, true
-	case asm.Mod:
-		if src == 0 {
-			return 0, true
-		}
-		return dst % src, true
-	case asm.Neg:
-		return uint64(-int64(dst)), true
-	case asm.Or:
-		return dst | src, true
-	case asm.And:
-		return dst & src, true
-	case asm.LSh:
-		return dst << (src & 63), true
-	case asm.RSh:
-		return dst >> (src & 63), true
-	case asm.ArSh:
-		return uint64(int64(dst) >> (src & 63)), true
-	case asm.Xor:
-		return dst ^ src, true
-	case asm.Swap:
-		switch imm {
-		case 16:
-			v := uint16(dst)
-			return uint64(v>>8 | v<<8), true
-		case 32:
-			v := uint32(dst)
-			return uint64(v>>24 | (v>>8)&0xff00 | (v<<8)&0xff0000 | v<<24), true
-		case 64:
-			return dst>>56 | (dst>>40)&0xff00 | (dst>>24)&0xff0000 | (dst>>8)&0xff000000 |
-				(dst<<8)&0xff00000000 | (dst<<24)&0xff0000000000 | (dst<<40)&0xff000000000000 | dst<<56, true
-		default:
-			return 0, false
-		}
-	default:
-		return 0, false
-	}
 }
 
 func (b *backend) scratchpadAlloc(allocation *InstructionIR) (scratchpadLocal, bool) {
@@ -4865,7 +3908,7 @@ func validateInstructionEncoding(instructions asm.Instructions, kind ebpf.Progra
 		if instruction.OpCode == 0 {
 			return FormatError("instruction %d has no opcode", index)
 		}
-		if err := currentBPF.instructions.validate(instruction); err != nil {
+		if err := currentBPF.Instructions.Validate(instruction); err != nil {
 			start := max(0, index-5)
 			return WrapError(fmt.Sprintf("instruction %d (%#v opcode=0x%02x dst=%d src=%d off=%d imm=%d), context=%#v", index, instruction, uint8(instruction.OpCode), instruction.Dst, instruction.Src, instruction.Offset, instruction.Constant, instructions[start:index+1]), err)
 		}
@@ -4890,7 +3933,7 @@ func validateInstructionEncoding(instructions asm.Instructions, kind ebpf.Progra
 		}
 	}
 	copyOfInstructions := append(asm.Instructions(nil), instructions...)
-	return copyOfInstructions.Marshal(io.Discard, currentBPF.byteOrder)
+	return copyOfInstructions.Marshal(io.Discard, currentBPF.ByteOrder)
 }
 
 func (b *backend) lowerBranchIR(block *BlockIR, branch *InstructionIR) error {
@@ -5784,9 +4827,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			}
 			return b.lowerRecoveredPanic(unwind)
 		}
-		resultRegister := currentBPF.entry.resultRegister
+		resultRegister := currentBPF.Entry.ResultRegister
 		if !b.entry {
-			resultRegister = currentBPF.subprogram.resultRegister
+			resultRegister = currentBPF.Subprogram.ResultRegister
 		}
 		// The accepted iterator proof makes this protocol-violation path
 		// unreachable. Return the hook's abort value if verifier-visible state
@@ -5801,12 +4844,12 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		return b.lowerJumpIR(blockIR, instructionIR)
 	case IROpReturn:
 		if len(instructionIR.Args) == 0 && b.entry && (b.contract.observes() || b.contract.abiPlan != nil && b.contract.abiPlan.result.voidObserver) {
-			b.emit(asm.Mov.Imm(currentBPF.entry.resultRegister, 0))
+			b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0))
 			b.emit(asm.Return())
 			return nil
 		}
 		if len(instructionIR.Args) == 0 && !b.entry {
-			b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0))
+			b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0))
 			b.emit(asm.Return())
 			return nil
 		}
@@ -5818,14 +4861,14 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if err := b.lowerFrameResults(returnIR.Args); err != nil {
 				return err
 			}
-			b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0), asm.Return())
+			b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 			return nil
 		}
 		if !b.entry && b.hasIndirectResult {
 			if err := b.lowerIndirectResultsIR(returnIR.Args); err != nil {
 				return err
 			}
-			b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0), asm.Return())
+			b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 			return nil
 		}
 		if len(instructionIR.Args) != 1 {
@@ -5850,13 +4893,13 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 					return err
 				}
 			}
-			b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0))
+			b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0))
 			b.emit(asm.Return())
 			return nil
 		}
-		resultRegister := currentBPF.entry.resultRegister
+		resultRegister := currentBPF.Entry.ResultRegister
 		if !b.entry {
-			resultRegister = currentBPF.subprogram.resultRegister
+			resultRegister = currentBPF.Subprogram.ResultRegister
 		}
 		_ = b.loadIR(result.ID, resultRegister)
 		if b.entry && b.contract.returnsErrno() {
@@ -6252,7 +5295,7 @@ func (b *backend) lowerBinOpIR(operation *InstructionIR) error {
 			}
 			b.normalize(asm.R0, swapRoot.Type)
 			order := asm.BE
-			if currentBPF.byteOrder == binary.BigEndian {
+			if currentBPF.ByteOrder == binary.BigEndian {
 				order = asm.LE
 			}
 			b.emit(asm.HostTo(order, asm.R0, asmSize(swapWidth/8)))
@@ -6584,9 +5627,9 @@ func isStdlibPkgPath(pkgPath string) bool {
 }
 
 func (b *backend) emitRuntimeTrap() {
-	resultReg := currentBPF.entry.resultRegister
+	resultReg := currentBPF.Entry.ResultRegister
 	if !b.entry {
-		resultReg = currentBPF.subprogram.resultRegister
+		resultReg = currentBPF.Subprogram.ResultRegister
 	}
 	b.emit(asm.Mov.Imm(resultReg, 0), asm.Return())
 }
@@ -7056,9 +6099,9 @@ func (b *backend) lowerRecoveredPanic(unwind explicitPanicRecoveryPlanIR) error 
 	if !ok {
 		return FormatError("recovered panic result has no caller-visible local storage")
 	}
-	resultRegister := currentBPF.subprogram.resultRegister
+	resultRegister := currentBPF.Subprogram.ResultRegister
 	if b.entry {
-		resultRegister = currentBPF.entry.resultRegister
+		resultRegister = currentBPF.Entry.ResultRegister
 	}
 	b.emit(asm.Mov.Reg(asm.R1, asm.R10))
 	if storage.offset != 0 {
@@ -7188,11 +6231,11 @@ func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
 	if passesAsyncFailure {
 		registerCount++
 	}
-	registers, err := currentBPF.subprogram.arguments(registerCount)
+	registers, err := currentBPF.Subprogram.Arguments(registerCount)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.subprogram); err != nil {
+	if err := b.validateCallStorage(currentBPF.Subprogram); err != nil {
 		return err
 	}
 	symbol, ok := b.callSymbolsIR[callee]
@@ -7689,7 +6732,7 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 			}
 		}
 	}
-	if err := currentBPF.subprogram.validateCallWithFunctionParameters(calleeIR.Signature, len(argumentsIR), allowedParams); err != nil {
+	if err := validateCallWithFunctionParameters(currentBPF.Subprogram, calleeIR.Signature, len(argumentsIR), allowedParams); err != nil {
 		return err
 	}
 	for index, argumentID := range argumentsIR {
@@ -7723,11 +6766,11 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if passesAsyncFailure {
 		registerCount++
 	}
-	registers, err := currentBPF.subprogram.arguments(registerCount)
+	registers, err := currentBPF.Subprogram.Arguments(registerCount)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.subprogram); err != nil {
+	if err := b.validateCallStorage(currentBPF.Subprogram); err != nil {
 		return err
 	}
 	symbol, ok := b.callSymbolsIR[calleeIR]
@@ -7810,7 +6853,7 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		return err
 	}
 	if calleeIR.Signature.Results().Len() == 1 && !indirectResult {
-		_ = b.storeIR(callIR.ID, currentBPF.subprogram.resultRegister)
+		_ = b.storeIR(callIR.ID, currentBPF.Subprogram.ResultRegister)
 	}
 	return nil
 }
@@ -7823,11 +6866,11 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 	if !ok {
 		return FormatError("dynamic object call has no ownership proof in FunctionPlan")
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	switch operation.Kind {
@@ -7840,7 +6883,7 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 				return err
 			}
 			b.emit(kfuncCall(operation.Kfunc))
-			return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+			return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 		}
 		if operation.BTF == nil {
 			return FormatError("NewObject has no checked local BTF type")
@@ -7855,7 +6898,7 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 			targetType: operation.BTF,
 		})
 		b.emit(asm.Mov.Imm(registers[1], 0), kfuncCall("bpf_obj_new_impl"))
-		return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 	case dynamicObjectRelease:
 		if len(call.Call.Args) != 1 {
 			return FormatError("DropObject lost its checked pointer argument")
@@ -8815,7 +7858,7 @@ func (b *backend) lowerFunctionParameterCallbackCall(call *InstructionIR, plan F
 	if b.functionABI.Kind != FrameABI || b.argumentFramePointer == 0 {
 		return FormatError("callback parameter requires a typed incoming frame")
 	}
-	if err := currentBPF.subprogram.validateCall(plan.Target.Signature, len(call.Call.Args)); err != nil {
+	if err := validateCall(currentBPF.Subprogram, plan.Target.Signature, len(call.Call.Args)); err != nil {
 		return err
 	}
 	if subprogramUsesIndirectResult(plan.Target.Signature) || b.asyncFailureFunctionsIR[plan.Target] {
@@ -8832,11 +7875,11 @@ func (b *backend) lowerFunctionParameterCallbackCall(call *InstructionIR, plan F
 		}
 	}
 	registerCount := signatureArgumentRegisterCount(plan.Target.Signature) + len(plan.FreeVars)
-	registers, err := currentBPF.subprogram.arguments(registerCount)
+	registers, err := currentBPF.Subprogram.Arguments(registerCount)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.subprogram); err != nil {
+	if err := b.validateCallStorage(currentBPF.Subprogram); err != nil {
 		return err
 	}
 	symbol := b.callSymbolsIR[plan.Target]
@@ -8888,7 +7931,7 @@ func (b *backend) lowerFunctionParameterCallbackCall(call *InstructionIR, plan F
 		if !isScalar(resultType) || !types.AssignableTo(resultType, call.Type) {
 			return FormatError("callback result must be an assignable scalar")
 		}
-		if err := b.storeIR(call.ID, currentBPF.subprogram.resultRegister); err != nil {
+		if err := b.storeIR(call.ID, currentBPF.Subprogram.ResultRegister); err != nil {
 			return err
 		}
 	}
@@ -9360,7 +8403,7 @@ func (b *backend) lowerStaticInterfaceTargetIR(callSiteIR *InstructionIR, target
 			return FormatError("interface receiver or arguments differ from the pre-codegen CallSitePlan for %s", qualifiedFunctionIR(calleeIR))
 		}
 	}
-	if err := currentBPF.subprogram.validateCall(calleeIR.Signature, len(argumentIDs)); err != nil {
+	if err := validateCall(currentBPF.Subprogram, calleeIR.Signature, len(argumentIDs)); err != nil {
 		return err
 	}
 	for index, argumentID := range argumentIDs {
@@ -9394,11 +8437,11 @@ func (b *backend) lowerStaticInterfaceTargetIR(callSiteIR *InstructionIR, target
 	if passesAsyncFailure {
 		registerCount++
 	}
-	registers, err := currentBPF.subprogram.arguments(registerCount)
+	registers, err := currentBPF.Subprogram.Arguments(registerCount)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.subprogram); err != nil {
+	if err := b.validateCallStorage(currentBPF.Subprogram); err != nil {
 		return err
 	}
 	symbol, ok := b.callSymbolsIR[calleeIR]
@@ -9437,7 +8480,7 @@ func (b *backend) lowerStaticInterfaceTargetIR(callSiteIR *InstructionIR, target
 		return err
 	}
 	if calleeIR.Signature.Results().Len() == 1 && !indirectResult {
-		_ = b.storeIR(callSiteIR.ID, currentBPF.subprogram.resultRegister)
+		_ = b.storeIR(callSiteIR.ID, currentBPF.Subprogram.ResultRegister)
 	}
 	return nil
 }
@@ -10272,7 +9315,7 @@ func (b *backend) swapRootUnclobberedIR(id ValueID, op *InstructionIR) bool {
 }
 
 func (b *backend) validateCallStorage(convention callConvention) error {
-	if err := convention.validateEffects(); err != nil {
+	if err := convention.ValidateEffects(); err != nil {
 		return err
 	}
 	for _, parameterID := range b.irFunction.Params {

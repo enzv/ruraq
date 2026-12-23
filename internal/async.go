@@ -199,8 +199,8 @@ func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, rura
 					return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "asynchronous function has free variables but no statically known closure")
 				}
 				registerCount := len(instruction.Call.Args) + len(target.FreeVars)
-				if registerCount > len(currentBPF.subprogram.argumentRegisters) {
-					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, fmt.Sprintf("asynchronous target needs %d BPF argument registers; the limit is %d", registerCount, len(currentBPF.subprogram.argumentRegisters)))
+				if registerCount > len(currentBPF.Subprogram.ArgumentRegisters) {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, fmt.Sprintf("asynchronous target needs %d BPF argument registers; the limit is %d", registerCount, len(currentBPF.Subprogram.ArgumentRegisters)))
 				}
 				for index, argumentID := range instruction.Call.Args {
 					argument := function.Value(argumentID)
@@ -351,9 +351,9 @@ func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, rura
 			continue
 		}
 		registers := signatureArgumentRegisterCount(function.Signature) + len(function.FreeVars) + 1
-		if registers > len(currentBPF.subprogram.argumentRegisters) {
+		if registers > len(currentBPF.Subprogram.ArgumentRegisters) {
 			pkg := asyncSourcePackage(function, packageSources)
-			return nil, semanticError(pkg.Fset, function.Pos, rejectImplementation, fmt.Sprintf("asynchronous admission reporting needs one hidden BPF argument; %s uses %d of %d argument registers", asyncQualifiedFunction(function), registers, len(currentBPF.subprogram.argumentRegisters)))
+			return nil, semanticError(pkg.Fset, function.Pos, rejectImplementation, fmt.Sprintf("asynchronous admission reporting needs one hidden BPF argument; %s uses %d of %d argument registers", asyncQualifiedFunction(function), registers, len(currentBPF.Subprogram.ArgumentRegisters)))
 		}
 	}
 	return result, nil
@@ -811,8 +811,8 @@ func lowerAsyncCallback(site *asyncSite, targetSymbol string) (asm.Instructions,
 		return nil, FormatError("asynchronous callback has no target symbol")
 	}
 	registerCount := len(site.arguments)
-	if registerCount > len(currentBPF.subprogram.argumentRegisters) {
-		return nil, FormatError("asynchronous callback requires %d arguments but BPF subprograms support at most %d", registerCount, len(currentBPF.subprogram.argumentRegisters))
+	if registerCount > len(currentBPF.Subprogram.ArgumentRegisters) {
+		return nil, FormatError("asynchronous callback requires %d arguments but BPF subprograms support at most %d", registerCount, len(currentBPF.Subprogram.ArgumentRegisters))
 	}
 	code := asm.Instructions{
 		asm.Mov.Imm(asm.R6, 0).WithSymbol(site.callbackSymbol),
@@ -825,14 +825,14 @@ func lowerAsyncCallback(site *asyncSite, targetSymbol string) (asm.Instructions,
 	parameterCount := site.callbackArgumentCount
 	for index := 0; index < parameterCount; index++ {
 		argument := site.arguments[index]
-		register := currentBPF.subprogram.argumentRegisters[index]
+		register := currentBPF.Subprogram.ArgumentRegisters[index]
 		size := scalarASMSize(argument.typ)
 		code = append(code, asm.LoadMem(register, asm.R6, argument.offset, size))
 		code = append(code, scalarNormalizationInstructions(register, argument.typ)...)
 	}
 	for index := parameterCount; index < len(site.arguments); index++ {
 		argument := site.arguments[index]
-		register := currentBPF.subprogram.argumentRegisters[index]
+		register := currentBPF.Subprogram.ArgumentRegisters[index]
 		code = append(code,
 			asm.Mov.Reg(register, asm.R6),
 			asm.Add.Imm(register, int32(argument.offset)),

@@ -1227,7 +1227,7 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 		return err
 	}
 	operation, _ := resolveMathRandV2Operation(call.Call.ExternalFunction())
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if operation.width == 64 {
@@ -3387,7 +3387,7 @@ func (b *backend) lowerSlogCall(call *InstructionIR, site *slogCallSite) error {
 	if call == nil || site == nil || site.site.RecordSize < 16 || site.site.RecordSize > 4096 {
 		return FormatError("log/slog call has no valid static record schema")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	skip := b.valueLabelIR(call.ID, "slog_disabled")
@@ -3801,11 +3801,11 @@ func (b *backend) lowerRuntimeCallers(call *InstructionIR) error {
 	if bufBytes <= 0 || bufBytes > maxStackBytes {
 		return FormatError("runtime.Callers buffer size %d exceeds BPF stack limit", bufBytes)
 	}
-	registers, err := currentBPF.helper.arguments(4)
+	registers, err := currentBPF.Helper.Arguments(4)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if err := b.loadIR(pcsVal.ID, registers[1]); err != nil {
@@ -4059,7 +4059,7 @@ func (b *backend) lowerIdentityRuntimeLeafIR(callIR *InstructionIR) error {
 }
 
 func (b *backend) lowerMaphashRandIR(callIR *InstructionIR) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if b.randomScratchSlot == 0 {
@@ -4422,7 +4422,7 @@ func (b *backend) lowerUniqueMakeTier2IR(callIR *InstructionIR) error {
 	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) != 1 {
 		return FormatError("unique.Make requires one value argument")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	arg := b.irValue(callIR.Call.Args[0])
@@ -4489,7 +4489,7 @@ func (b *backend) lowerMapsSeqForEachIR(callIR *InstructionIR) error {
 	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) < 1 {
 		return FormatError("maps iterator requires a map argument")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	resource, found := b.mapResourceForInstructionIR(callIR)

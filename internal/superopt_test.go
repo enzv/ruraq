@@ -226,8 +226,8 @@ func TestSuperoptRulesEquivalenceAndSafety(t *testing.T) {
 		t.Run(tc.ruleName, func(t *testing.T) {
 			attrs := make([]insnAttr, len(tc.window))
 			for i := range attrs {
-				attrs[i].regs = tc.initRegs
-				attrs[i].liveOutRegs = tc.liveOut
+				attrs[i].Regs = tc.initRegs
+				attrs[i].LiveOutRegs = tc.liveOut
 			}
 			rewritten, applied := applySuperopt(tc.window, attrs, nil)
 			if applied != 1 || len(rewritten) >= len(tc.window) {
@@ -243,10 +243,10 @@ func TestSuperoptRulesEquivalenceAndSafety(t *testing.T) {
 					sOrig.Mem[i] = byte(rng.Intn(256))
 				}
 				for r := asm.R0; r <= asm.R9; r++ {
-					if tc.initRegs[r].class == VerifierStackPointer {
-						sOrig.Regs[r] = uint64(MaxStackBytes + int(tc.initRegs[r].offset))
-					} else if tc.initRegs[r].class == VerifierMapValuePointer {
-						sOrig.Regs[r] = bpfVMMemBase + uint64(tc.initRegs[r].offset)
+					if tc.initRegs[r].Class == VerifierStackPointer {
+						sOrig.Regs[r] = uint64(MaxStackBytes + int(tc.initRegs[r].Offset))
+					} else if tc.initRegs[r].Class == VerifierMapValuePointer {
+						sOrig.Regs[r] = bpfVMMemBase + uint64(tc.initRegs[r].Offset)
 					} else if trial == 0 {
 						sOrig.Regs[r] = 0
 					} else if trial == 1 {
@@ -319,28 +319,28 @@ func TestSuperoptEPSOAlgorithm1And2(t *testing.T) {
 
 func TestOptimizerV2Primitives(t *testing.T) {
 	// knownBits zero-extension and upper32 check
-	k := knownBits{}.zeroExtend(32)
-	if !k.isUpper32Zero() {
+	k := knownBits{}.ZeroExtend(32)
+	if !k.IsUpper32Zero() {
 		t.Fatal("zeroExtend(32) must prove upper 32 bits are zero")
 	}
-	if knownBitsConst(0x1_0000_0000).isUpper32Zero() {
+	if knownBitsConst(0x1_0000_0000).IsUpper32Zero() {
 		t.Fatal("constant with bit 32 set must not report isUpper32Zero")
 	}
-	if !knownBitsConst(0xdeadbeef).and(knownBitsConst(0xff)).isUpper32Zero() {
+	if !knownBitsConst(0xdeadbeef).And(knownBitsConst(0xff)).IsUpper32Zero() {
 		t.Fatal("and with 0xff must report isUpper32Zero")
 	}
 
 	// stackLiveMask byte-range tracking
 	var mask stackLiveMask
-	if mask.anyInRange(-16, 8) {
+	if mask.AnyInRange(-16, 8) {
 		t.Fatal("zero-value stackLiveMask must report no live bytes")
 	}
-	mask.setRange(-16, 8)
-	if !mask.anyInRange(-16, 4) || !mask.anyInRange(-12, 4) || mask.anyInRange(-8, 8) {
+	mask.SetRange(-16, 8)
+	if !mask.AnyInRange(-16, 4) || !mask.AnyInRange(-12, 4) || mask.AnyInRange(-8, 8) {
 		t.Fatal("stackLiveMask range check failed")
 	}
-	mask.clearRange(-16, 8)
-	if mask.anyInRange(-16, 8) {
+	mask.ClearRange(-16, 8)
+	if mask.AnyInRange(-16, 8) {
 		t.Fatal("stackLiveMask clearRange failed")
 	}
 
@@ -386,7 +386,7 @@ func TestOptimizerV3L4Features(t *testing.T) {
 
 	// L4.4 declarative abstractRewriteRules
 	xorSelf := asm.Instructions{asm.Xor.Reg(asm.R2, asm.R2)}
-	attrs := []insnAttr{{regs: [11]bpfRegAttr{asm.R2: scalarRegAttr(), asm.R10: pointerRegAttr(VerifierStackPointer, 0, true, 8)}}}
+	attrs := []insnAttr{{Regs: [11]bpfRegAttr{asm.R2: scalarRegAttr(), asm.R10: pointerRegAttr(VerifierStackPointer, 0, true, 8)}}}
 	if rep, ok := matchAbstractRule(&abstractRewriteRules[0], xorSelf, attrs); !ok || len(rep) != 1 || rep[0].OpCode != asm.Mov.Op(asm.ImmSource) || rep[0].Constant != 0 {
 		t.Fatalf("abs-xor-self-zero = (%v, %v), want MovImm 0", rep, ok)
 	}
@@ -433,13 +433,13 @@ func TestOptimizerV3L4Features(t *testing.T) {
 	}
 
 	// L4.7 finiteValueSet join + evalConstBranch
-	vs := finiteValueSetConst(6).join(finiteValueSetConst(10))
-	if vs.overflow || vs.count != 2 {
+	vs := finiteValueSetConst(6).Join(finiteValueSetConst(10))
+	if vs.Overflow || vs.Count != 2 {
 		t.Fatalf("finiteValueSet join = %+v, want count=2", vs)
 	}
 	var st insnAttr
-	st.regs[asm.R1] = scalarRegAttr()
-	st.regs[asm.R1].vset = vs
+	st.Regs[asm.R1] = scalarRegAttr()
+	st.Regs[asm.R1].VSet = vs
 	if known, taken := evalConstBranch(asm.JGT.Imm(asm.R1, 4, "L"), st); !known || !taken {
 		t.Fatalf("evalConstBranch({6,10} > 4) = (%v, %v), want (true, true)", known, taken)
 	}

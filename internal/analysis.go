@@ -96,10 +96,10 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 		message := err.Error()
 		var diagnostic *diagnosticError
 		if errors.As(err, &diagnostic) {
-			if diagnostic.pos.IsValid() {
-				pos = diagnostic.pos
+			if diagnostic.Pos.IsValid() {
+				pos = diagnostic.Pos
 			}
-			message = diagnostic.message
+			message = diagnostic.Message
 		}
 		if !pos.IsValid() || reported[pos] {
 			return

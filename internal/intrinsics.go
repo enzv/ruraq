@@ -125,7 +125,7 @@ func (b *backend) lowerNetfilterPacketReadAt(call *InstructionIR) error {
 	if !bounded || maxLen <= 0 || maxLen > maxStackBytes {
 		return FormatError("Netfilter.Packet().ReadAt requires a statically bounded non-empty byte slice")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	// bpf_skb_load_bytes(skb, offset, to, len)
@@ -334,11 +334,11 @@ func (b *backend) lowerKernelOperation(call *InstructionIR, operation kernelOper
 		})
 		return b.storeIntrinsicCall(call, asm.R0)
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if operation.receiver != nil {
-		if err := b.loadIntrinsicArgument(call, 0, currentBPF.helper.argumentRegisters[0]); err != nil {
+		if err := b.loadIntrinsicArgument(call, 0, currentBPF.Helper.ArgumentRegisters[0]); err != nil {
 			return err
 		}
 	}
@@ -348,7 +348,7 @@ func (b *backend) lowerKernelOperation(call *InstructionIR, operation kernelOper
 		}
 	}
 	b.emit(kernelHelperInstruction(operation.helper))
-	return b.storeIntrinsicCall(call, currentBPF.helper.resultRegister)
+	return b.storeIntrinsicCall(call, currentBPF.Helper.ResultRegister)
 }
 
 func (b *backend) lowerKernelFieldExists(call *InstructionIR) error {
@@ -462,10 +462,10 @@ func taskIdentityAdmittedInContract(contract programContract) bool {
 }
 
 func (b *backend) lowerTaskIdentityCall(call *InstructionIR, contract scalarHelperContract) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	register := currentBPF.helper.resultRegister
+	register := currentBPF.Helper.ResultRegister
 	b.emit(kernelHelperInstruction(contract.helper))
 	if contract.shiftRight != 0 {
 		b.emit(asm.RSh.Imm(register, contract.shiftRight))
@@ -487,10 +487,10 @@ func (b *backend) lowerScalarHelper(call *InstructionIR, contract scalarHelperCo
 	if !types.Identical(resultType, types.Typ[contract.resultKind]) {
 		return FormatError("%s has an invalid result type", contract.name)
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	resultRegister := currentBPF.helper.resultRegister
+	resultRegister := currentBPF.Helper.ResultRegister
 	b.emit(kernelHelperInstruction(contract.helper))
 	if contract.shiftRight != 0 {
 		b.emit(asm.RSh.Imm(resultRegister, contract.shiftRight))
@@ -591,11 +591,11 @@ func (b *backend) lowerProbeRead(call *InstructionIR, helper asm.BuiltinFunc) er
 	if !ok {
 		return FormatError("ProbeRead tuple storage was not allocated")
 	}
-	registers, err := currentBPF.helper.arguments(3)
+	registers, err := currentBPF.Helper.Arguments(3)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.zeroMemory(valOff, elemSize)
@@ -611,7 +611,7 @@ func (b *backend) lowerProbeRead(call *InstructionIR, helper asm.BuiltinFunc) er
 	failLabel := b.valueLabelIR(call.ID, "probe_fail")
 	doneLabel := b.valueLabelIR(call.ID, "probe_done")
 	b.emit(
-		asm.JNE.Imm(currentBPF.helper.resultRegister, 0, failLabel),
+		asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel),
 		asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
 		asm.Ja.Label(doneLabel),
 	)
@@ -694,11 +694,11 @@ func (b *backend) lowerCurrentComm(call *InstructionIR) error {
 	if !ok {
 		return FormatError("Comm tuple storage was not allocated")
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.zeroMemory(valOff, 16)
@@ -711,7 +711,7 @@ func (b *backend) lowerCurrentComm(call *InstructionIR) error {
 	failLabel := b.valueLabelIR(call.ID, "comm_fail")
 	doneLabel := b.valueLabelIR(call.ID, "comm_done")
 	b.emit(
-		asm.JNE.Imm(currentBPF.helper.resultRegister, 0, failLabel),
+		asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel),
 		asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
 		asm.Ja.Label(doneLabel),
 	)
@@ -772,11 +772,11 @@ func (b *backend) lowerXDPAdjust(call *InstructionIR) error {
 	if delta == nil || !types.Identical(types.Unalias(delta.Type), types.Typ[types.Int32]) {
 		return FormatError("XDP packet adjust delta must be int32")
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	descriptor, ok := kernelCallForExternal(callee, b.packagePath)
@@ -1412,11 +1412,11 @@ func (b *backend) lowerRedirect(call *InstructionIR) error {
 	if index == nil || result == nil || !isInteger(index.Type) || isSigned(index.Type) || scalarWidth(index.Type) > 32 || !types.AssignableTo(index.Type, parameterType) || !isRURAQType(result.Type, b.packagePath, b.contract.verdictType()) {
 		return FormatError("Redirect requires an unsigned 32-bit interface index and the hook verdict type")
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if err := b.loadIR(index.ID, registers[0]); err != nil {
@@ -1425,7 +1425,7 @@ func (b *backend) lowerRedirect(call *InstructionIR) error {
 	b.normalize(registers[0], parameterType)
 	b.emit(asm.Mov.Imm(registers[1], 0), kernelHelperInstruction(asm.FnRedirect))
 	b.abiVerdictValues[call.ID] = true
-	return b.storeIntrinsicCall(call, currentBPF.helper.resultRegister)
+	return b.storeIntrinsicCall(call, currentBPF.Helper.ResultRegister)
 }
 
 func validateIntrinsicCall(call *InstructionIR, argumentCount, resultCount int) error {
@@ -1442,7 +1442,7 @@ func validateIntrinsicCall(call *InstructionIR, argumentCount, resultCount int) 
 func (b *backend) emitHelperSuccess(call *InstructionIR, prefix string) {
 	trueLabel := b.valueLabelIR(call.ID, prefix+"_ok")
 	doneLabel := b.valueLabelIR(call.ID, prefix+"_done")
-	resultRegister := currentBPF.helper.resultRegister
+	resultRegister := currentBPF.Helper.ResultRegister
 	b.emit(asm.JEq.Imm(resultRegister, 0, trueLabel), asm.Mov.Imm(resultRegister, 0), asm.Ja.Label(doneLabel))
 	b.mark(trueLabel)
 	b.emit(asm.Mov.Imm(resultRegister, 1))
@@ -1513,11 +1513,11 @@ func (b *backend) lowerDebugPrint(call *InstructionIR) error {
 	if !ok {
 		return FormatError("print format was not allocated")
 	}
-	registers, err := currentBPF.helper.arguments(2 + len(values))
+	registers, err := currentBPF.Helper.Arguments(2 + len(values))
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	for i, v := range []byte(message + "\x00") {
@@ -1754,16 +1754,6 @@ func lookupKernelCallByGoName(receiver, name string) (KernelCallSpec, bool) {
 		}
 	}
 	return KernelCallSpec{}, false
-}
-
-func registeredKernelHelpers() []asm.BuiltinFunc {
-	helpers := make([]asm.BuiltinFunc, 0, len(kernelCallTable))
-	for _, call := range kernelCallTable {
-		if call.Kind == kernelCallHelper {
-			helpers = append(helpers, call.Helper)
-		}
-	}
-	return helpers
 }
 
 func lookupKernelCallByHelper(helper asm.BuiltinFunc) (KernelCallSpec, bool) {

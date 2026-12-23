@@ -703,11 +703,11 @@ func (b *backend) lowerArenaCall(call *InstructionIR, resource mapResource) erro
 		return FormatError("arena operation has no matching ownership proof")
 	}
 	instruction := operation.Instruction
-	registers, err := currentBPF.helper.arguments(5)
+	registers, err := currentBPF.Helper.Arguments(5)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(operation.MapName))
@@ -720,7 +720,7 @@ func (b *backend) lowerArenaCall(call *InstructionIR, resource mapResource) erro
 			asm.Mov.Imm(registers[4], 0),
 			kfuncCall("bpf_arena_alloc_pages"),
 		)
-		if err := b.storeIR(instruction.ID, currentBPF.helper.resultRegister); err != nil {
+		if err := b.storeIR(instruction.ID, currentBPF.Helper.ResultRegister); err != nil {
 			return err
 		}
 	case arenaFree:
@@ -742,11 +742,11 @@ func (b *backend) lowerArenaDeferredCall(deferred *InstructionIR, operation aren
 	if deferred == nil || operation.Kind != arenaFree || operation.MapGlobal == nil || operation.Origin == nil || operation.Instruction == nil || operation.Instruction.Call == nil || len(operation.Instruction.Call.Args) != 2 {
 		return FormatError("deferred Arena.Free has no matching ownership proof")
 	}
-	registers, err := currentBPF.helper.arguments(3)
+	registers, err := currentBPF.Helper.Arguments(3)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(operation.MapName))

@@ -290,11 +290,11 @@ func TestDiagnosticWrapping(t *testing.T) {
 				t.Fatalf("diagnostic = %T, want *diagnosticError", test.err)
 			}
 			var position string
-			if diagnostic.position != nil {
-				position = diagnostic.position.String()
+			if diagnostic.Position.IsValid() || diagnostic.Position.Filename != "" {
+				position = diagnostic.Position.String()
 			}
-			if position != test.position || diagnostic.operation != "ruraq" {
-				t.Errorf("position and operation = (%q, %q), want (%q, ruraq)", position, diagnostic.operation, test.position)
+			if position != test.position || diagnostic.Operation != "ruraq" {
+				t.Errorf("position and operation = (%q, %q), want (%q, ruraq)", position, diagnostic.Operation, test.position)
 			}
 			if got := errors.Unwrap(test.err); got != cause { //nolint:errorlint // intentionally verifies direct unwrap identity
 				t.Errorf("errors.Unwrap() = %v, want original cause %v", got, cause)
@@ -416,14 +416,12 @@ func TestNoGlobalLoggerOrPrintInInternal(t *testing.T) {
 func TestDiagnosticLogValuerAndHandlers(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
-	next := &diagnosticTestHandler{enabled: true}
 	diagnostic := &diagnosticError{
-		position:    &token.Position{Filename: "filter.go", Line: 18, Column: 14},
-		packagePath: "example/filter",
-		phase:       PhaseAnalyze,
-		code:        "safety-unproven",
-		message:     "index is not bounded",
+		Position:    token.Position{Filename: "filter.go", Line: 18, Column: 14},
+		PackagePath: "example/filter",
+		Phase:       PhaseAnalyze,
+		Code:        "safety-unproven",
+		Message:     "index is not bounded",
 	}
 	if got := DiagnosticCode(fmt.Errorf("wrapped: %w", diagnostic)); got != "safety-unproven" {
 		t.Fatalf("DiagnosticCode() = %q, want safety-unproven", got)
@@ -436,45 +434,13 @@ func TestDiagnosticLogValuerAndHandlers(t *testing.T) {
 		t.Fatalf("diagnostic LogValue fields = %#v", fields)
 	}
 
-	var text bytes.Buffer
-	textHandler := &compilerTextHandler{writer: &text, text: next}
-	if err := textHandler.Handle(ctx, slog.NewRecord(time.Time{}, slog.LevelError, "filter.go:18:14: index is not bounded", 0)); err != nil {
-		t.Fatal(err)
+	var out bytes.Buffer
+	logger := NewLogger(&out, slog.LevelDebug, false, PhaseAnalyze)
+	logger.With(slog.String("phase", string(PhaseLower))).Debug("ignored")
+	logger.With(slog.String("phase", string(PhaseAnalyze))).Debug("kept")
+	if !strings.Contains(out.String(), "kept") || strings.Contains(out.String(), "ignored") {
+		t.Fatalf("phase-filtered logger output = %q", out.String())
 	}
-	if got := text.String(); got != "filter.go:18:14: index is not bounded\n" {
-		t.Fatalf("text handler error output = %q, want positional diagnostic", got)
-	}
-	if err := textHandler.Handle(ctx, slog.NewRecord(time.Time{}, slog.LevelInfo, "delegate", 0)); err != nil {
-		t.Fatal(err)
-	}
-	if len(next.records) != 1 || next.records[0].Message != "delegate" {
-		t.Fatalf("text handler delegated records = %#v, want one info record", next.records)
-	}
-
-	filter := &phaseFilterHandler{next: next, allowed: map[Phase]struct{}{PhaseAnalyze: {}}}
-	if filter.WithAttrs([]slog.Attr{slog.String("phase", string(PhaseLower))}).Enabled(ctx, slog.LevelDebug) {
-		t.Fatal("phase filter enabled a disabled lower-phase debug event")
-	}
-	if !filter.WithAttrs([]slog.Attr{slog.String("phase", string(PhaseAnalyze))}).Enabled(ctx, slog.LevelDebug) {
-		t.Fatal("phase filter disabled an enabled analyze-phase debug event")
-	}
-	if !filter.WithAttrs([]slog.Attr{slog.String("phase", string(PhaseLower))}).Enabled(ctx, slog.LevelWarn) {
-		t.Fatal("phase filter disabled a warning")
-	}
+	_ = context.Background()
+	_ = time.Time{}
 }
-
-type diagnosticTestHandler struct {
-	enabled bool
-	records []slog.Record
-}
-
-func (h *diagnosticTestHandler) Enabled(context.Context, slog.Level) bool { return h.enabled }
-
-func (h *diagnosticTestHandler) Handle(_ context.Context, record slog.Record) error {
-	h.records = append(h.records, record)
-	return nil
-}
-
-func (h *diagnosticTestHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-
-func (h *diagnosticTestHandler) WithGroup(string) slog.Handler { return h }

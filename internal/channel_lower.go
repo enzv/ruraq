@@ -371,7 +371,7 @@ func (b *backend) lookupSelectChannels(scratch channelSelectScratch, mapFailure 
 	if len(scratch.locks) == 0 {
 		return nil
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.StoreImm(asm.R10, scratch.key, 0, asm.Word))
@@ -1140,7 +1140,7 @@ func (b *backend) emitChannelIndexWrap(resolution channelResolution, base, index
 }
 
 func (b *backend) beginChannelCritical(resource *channelResource, scratch channelScratch, mapFailure, lockFailure string) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(
@@ -1177,7 +1177,7 @@ func (b *backend) recordChannelDiagnostic(keyOffset, errnoOffset int16) error {
 	if b.channels == nil || b.channels.diagnosticMap == nil {
 		return FormatError("channel runtime failure has no diagnostic map")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(
@@ -1201,7 +1201,7 @@ func (b *backend) emitChannelFailure() {
 		if b.contract.kind == ebpf.SchedCLS {
 			failureAction = 2
 		}
-		b.emit(asm.Mov.Imm(currentBPF.entry.resultRegister, failureAction), asm.Return())
+		b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, failureAction), asm.Return())
 		return
 	}
 	if b.asyncFailureFlag {
@@ -1226,7 +1226,7 @@ func (b *backend) emitChannelFailure() {
 			}
 		}
 	}
-	b.emit(asm.Mov.Imm(currentBPF.subprogram.resultRegister, 0), asm.Return())
+	b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 }
 
 func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
@@ -1354,7 +1354,7 @@ func (b *backend) lowerChannelValueLoad(instruction *InstructionIR) bool {
 // lowerRingSend uses the select case index to report a full ring. No
 // reservation survives a branch out of this instruction.
 func (b *backend) lowerRingSend(sel *InstructionIR, r mapResource) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	full, done := b.newLabel("ring_full"), b.newLabel("ring_done")
@@ -1388,7 +1388,7 @@ func (b *backend) lowerQueueSelect(sel *InstructionIR, r mapResource) error {
 		return FormatError("BPF queue select requires one communication case and a default")
 	}
 	state := sel.Select.States[0]
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	miss, done := b.newLabel("queue_default"), b.newLabel("queue_done")

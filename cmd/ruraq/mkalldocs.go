@@ -108,7 +108,7 @@ var specSections = []specSection{
 		Title: "Compilation model and diagnostics",
 		Sources: []specSource{
 			{File: "internal/compile.go", Headings: []string{"Compilation model and reachability"}},
-			{File: "internal/diagnostics.go"},
+			{File: "internal/diag/diag.go"},
 		},
 	},
 	{

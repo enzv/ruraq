@@ -96,9 +96,10 @@ const (
 )
 
 func (reason rejectionReason) String() string {
+	specs := Diagnostics()
 	index := int(reason) - 1
-	if index >= 0 && index < len(diagnosticSpecs) {
-		return diagnosticSpecs[index].Category
+	if index >= 0 && index < len(specs) {
+		return specs[index].Category
 	}
 	return "is unsupported"
 }
@@ -109,11 +110,12 @@ func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, m
 
 func wrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, err error) error {
 	diagnostic := sourceError(fset, pos, FormatError("%v (%s)", err, reason).Error())
-	diagnostic.phase = PhaseAnalyze
-	if index := int(reason) - 1; index >= 0 && index < len(diagnosticSpecs) {
-		diagnostic.code = diagnosticSpecs[index].Code
+	diagnostic.Phase = PhaseAnalyze
+	specs := Diagnostics()
+	if index := int(reason) - 1; index >= 0 && index < len(specs) {
+		diagnostic.Code = specs[index].Code
 	}
-	diagnostic.cause = err
+	diagnostic.Cause = err
 	return diagnostic
 }
 
@@ -4088,7 +4090,7 @@ func validateLocalFunctionIR(module *ModuleIR, function *FunctionIR, fset *token
 		}
 	}
 	if !semanticXDPFragmentReadAtIntrinsicIR(module, function) {
-		if err := currentBPF.subprogram.validateSubprogramSignatureWithFunctionParameters(function.Signature, allowed); err != nil {
+		if err := validateSubprogramSignatureWithFunctionParameters(currentBPF.Subprogram, function.Signature, allowed); err != nil {
 			return wrapSemanticError(fset, function.Pos, rejectImplementation, err)
 		}
 	}
@@ -4328,14 +4330,14 @@ func hasReachableSourcePosition(node ast.Node, positions []token.Pos) bool {
 }
 
 func sourceError(fset *token.FileSet, pos token.Pos, message string) *diagnosticError {
-	err := &diagnosticError{pos: pos, operation: "ruraq", message: message}
+	err := &diagnosticError{Pos: pos, Operation: "ruraq", Message: message}
 	if strings.Contains(message, "directive") || strings.Contains(message, "//ruraq:") {
-		err.phase = PhaseLoad
-		err.code = "invalid-directive"
+		err.Phase = PhaseLoad
+		err.Code = "invalid-directive"
 	}
 	if pos != token.NoPos && fset != nil {
 		position := fset.Position(pos)
-		err.position = &position
+		err.Position = position
 	}
 	return err
 }
@@ -4344,14 +4346,14 @@ func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
 	diagnostic := sourceError(fset, pos, fmt.Sprint(err))
 	var cause *diagnosticError
 	if errors.As(err, &cause) && cause != nil {
-		if diagnostic.phase == "" {
-			diagnostic.phase = cause.phase
+		if diagnostic.Phase == "" {
+			diagnostic.Phase = cause.Phase
 		}
-		if diagnostic.code == "" {
-			diagnostic.code = cause.code
+		if diagnostic.Code == "" {
+			diagnostic.Code = cause.Code
 		}
 	}
-	diagnostic.cause = err
+	diagnostic.Cause = err
 	return diagnostic
 }
 

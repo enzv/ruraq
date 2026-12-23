@@ -1053,7 +1053,7 @@ func kernelTestCLIObject(t *testing.T) ([]byte, error) {
 	command.Dir = root
 	if output, err := command.CombinedOutput(); err != nil {
 		recordCompileOutcome(t, compileOutcomeError)
-		return nil, &diagnosticError{message: fmt.Sprintf("run go tool ruraq build: %v\n%s", err, output), cause: err}
+		return nil, &diagnosticError{Message: fmt.Sprintf("run go tool ruraq build: %v\n%s", err, output), Cause: err}
 	}
 	recordCompileOutcome(t, compileOutcomeAccepted)
 	logKernelPhase(t, "cli-compile", entry, time.Since(started))

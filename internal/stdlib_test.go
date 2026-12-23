@@ -745,8 +745,8 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 	var diag *diagnosticError
 	code, msg := "", err.Error()
 	if errors.As(err, &diag) && diag != nil {
-		code = diag.code
-		msg = diag.message
+		code = diag.Code
+		msg = diag.Message
 	}
 	lower := strings.ToLower(msg)
 	switch code {
@@ -1869,25 +1869,25 @@ func TestClassifyStdlibAuditError(t *testing.T) {
 		wantReason  string
 	}{
 		{"nil", nil, "verified", ""},
-		{"heap", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "heap allocation"}, "out_of_scope", "heap"},
-		{"reflect", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "reflect.TypeOf requires runtime metadata"}, "out_of_scope", "reflect"},
-		{"concurrency", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "goroutine scheduling"}, "out_of_scope", "concurrency"},
-		{"runtime", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "general panic unwinding"}, "out_of_scope", "runtime"},
-		{"syscall", &diagnosticError{code: "target-unsupported", phase: PhaseLower, message: "syscall not available"}, "out_of_scope", "syscall"},
-		{"assembly", &diagnosticError{code: "compiler-unsupported", phase: PhaseLoad, message: "source body for internal/bytealg.Count is unavailable"}, "out_of_scope", "assembly"},
+		{"heap", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "heap allocation"}, "out_of_scope", "heap"},
+		{"reflect", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "reflect.TypeOf requires runtime metadata"}, "out_of_scope", "reflect"},
+		{"concurrency", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "goroutine scheduling"}, "out_of_scope", "concurrency"},
+		{"runtime", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "general panic unwinding"}, "out_of_scope", "runtime"},
+		{"syscall", &diagnosticError{Code: "target-unsupported", Phase: PhaseLower, Message: "syscall not available"}, "out_of_scope", "syscall"},
+		{"assembly", &diagnosticError{Code: "compiler-unsupported", Phase: PhaseLoad, Message: "source body for internal/bytealg.Count is unavailable"}, "out_of_scope", "assembly"},
 		{"wrapped_syscall_unavailable", fmt.Errorf("ruraq: source body for syscall.runtime_entersyscall is unavailable"), "out_of_scope", "syscall"},
 		{"wrapped_runtime_unavailable", fmt.Errorf("ruraq: source body for runtime.getg is unavailable"), "out_of_scope", "runtime"},
 		{"wrapped_loop_termination", fmt.Errorf("ruraq: cannot prove loop termination for this loop"), "compiler_gap", "loop_bound"},
 		{"wrapped_slice_bounds", fmt.Errorf("ruraq: slice indexing requires proven bounds"), "compiler_gap", "bounds_proof"},
 		{"wrapped_global_storage", fmt.Errorf("ruraq: ordinary package variable CaseRanges has unsupported global storage type []unicode.CaseRange"), "compiler_gap", "rodata"},
 		{"wrapped_pointer_expr", fmt.Errorf("ruraq: pointer arithmetic is not supported"), "compiler_gap", "unsupported_expr"},
-		{"loop_bound", &diagnosticError{code: "safety-unproven", phase: PhaseAnalyze, message: "loop bound cannot be proven"}, "compiler_gap", "loop_bound"},
-		{"bounds_proof", &diagnosticError{code: "safety-unproven", phase: PhaseAnalyze, message: "slice bounds not proven"}, "compiler_gap", "bounds_proof"},
-		{"rodata", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "rodata table layout"}, "compiler_gap", "rodata"},
-		{"generics", &diagnosticError{code: "compiler-unsupported", phase: PhaseMIR, message: "generic instantiation unsupported"}, "compiler_gap", "generics"},
-		{"type_layout", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "unsupported struct size and alignment"}, "compiler_gap", "type_layout"},
-		{"unsupported_expr", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "conversion outside subset"}, "compiler_gap", "unsupported_expr"},
-		{"unsupported_stmt", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "unsupported statement form"}, "compiler_gap", "unsupported_stmt"},
+		{"loop_bound", &diagnosticError{Code: "safety-unproven", Phase: PhaseAnalyze, Message: "loop bound cannot be proven"}, "compiler_gap", "loop_bound"},
+		{"bounds_proof", &diagnosticError{Code: "safety-unproven", Phase: PhaseAnalyze, Message: "slice bounds not proven"}, "compiler_gap", "bounds_proof"},
+		{"rodata", &diagnosticError{Code: "compiler-unsupported", Phase: PhaseLower, Message: "rodata table layout"}, "compiler_gap", "rodata"},
+		{"generics", &diagnosticError{Code: "compiler-unsupported", Phase: PhaseMIR, Message: "generic instantiation unsupported"}, "compiler_gap", "generics"},
+		{"type_layout", &diagnosticError{Code: "compiler-unsupported", Phase: PhaseLower, Message: "unsupported struct size and alignment"}, "compiler_gap", "type_layout"},
+		{"unsupported_expr", &diagnosticError{Code: "compiler-unsupported", Phase: PhaseLower, Message: "conversion outside subset"}, "compiler_gap", "unsupported_expr"},
+		{"unsupported_stmt", &diagnosticError{Code: "compiler-unsupported", Phase: PhaseLower, Message: "unsupported statement form"}, "compiler_gap", "unsupported_stmt"},
 		{"fallback", fmt.Errorf("unexpected error"), "compiler_gap", "other"},
 	}
 	for _, tc := range cases {

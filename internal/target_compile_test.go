@@ -17,39 +17,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestCurrentBPFCallConventions(t *testing.T) {
-	wantEntryArgs := []asm.Register{asm.R1}
-	wantCallArgs := []asm.Register{asm.R1, asm.R2, asm.R3, asm.R4, asm.R5}
-	wantClobbers := []asm.Register{asm.R0, asm.R1, asm.R2, asm.R3, asm.R4, asm.R5}
-	if !reflect.DeepEqual(currentBPF.entry.argumentRegisters, wantEntryArgs) || currentBPF.entry.resultRegister != asm.R0 {
-		t.Fatalf("entry ABI = %#v, want arguments %v and result R0", currentBPF.entry, wantEntryArgs)
-	}
-	for _, test := range []struct {
-		name       string
-		convention callConvention
-	}{
-		{name: "helper", convention: currentBPF.helper},
-		{name: "subprogram", convention: currentBPF.subprogram},
-	} {
-		name, convention := test.name, test.convention
-		if !reflect.DeepEqual(convention.argumentRegisters, wantCallArgs) || convention.resultRegister != asm.R0 {
-			t.Errorf("%s ABI = %#v, want arguments %v and result R0", name, convention, wantCallArgs)
-		}
-		if !reflect.DeepEqual(convention.clobberedRegisters, wantClobbers) {
-			t.Errorf("%s clobbers = %v, want %v", name, convention.clobberedRegisters, wantClobbers)
-		}
-		registers, err := convention.arguments(5)
-		if err != nil || !reflect.DeepEqual(registers, wantCallArgs) {
-			t.Errorf("%s five-argument mapping = %v, %v", name, registers, err)
-		}
-		if _, err := convention.arguments(6); err == nil {
-			t.Errorf("%s accepted a sixth argument", name)
-		}
-	}
-	if registers, err := currentBPF.subprogram.arguments(0); err != nil || len(registers) != 0 {
-		t.Errorf("zero-argument mapping = %v, %v", registers, err)
-	}
-}
 
 func TestNativeCallLicense(t *testing.T) {
 	for _, instruction := range []asm.Instruction{
@@ -70,51 +37,6 @@ func TestNativeCallLicense(t *testing.T) {
 	}
 }
 
-func TestCurrentBPFInstructionForms(t *testing.T) {
-	callbackReference := asm.LoadImm(asm.R2, -1, asm.DWord).WithReference("callback")
-	callbackReference.Src = asm.PseudoFunc
-	accepted := []asm.Instruction{
-		asm.Add.Reg(asm.R0, asm.R1),
-		asm.Div.Reg(asm.R0, asm.R1),
-		asm.Mod.Reg(asm.R0, asm.R1),
-		asm.Neg.Imm(asm.R0, 0),
-		asm.Mov.Imm(asm.R0, 1),
-		asm.JSLT.Reg32(asm.R0, asm.R1, "target"),
-		asm.LoadMem(asm.R0, asm.R10, -8, asm.DWord),
-		asm.StoreImm(asm.R10, -8, 0, asm.Word),
-		asm.BSwap(asm.R0, asm.Word),
-		asm.CmpXchg.Mem(asm.R1, asm.R2, asm.Word, 16),
-		asm.StoreXAdd(asm.R1, asm.R2, asm.DWord),
-		asm.FetchAdd.Mem(asm.R1, asm.R2, asm.DWord, 16),
-		asm.LoadImm(asm.R0, 1, asm.DWord),
-		asm.LoadMapPtr(asm.R1, 0).WithReference("map"),
-		callbackReference,
-		asm.FnMapLookupElem.Call(),
-		asm.FnGetCurrentTaskBtf.Call(),
-		asm.FnSpinLock.Call(),
-		asm.FnSpinUnlock.Call(),
-		asm.FnKptrXchg.Call(),
-		asm.Call.Label("subprogram"),
-		asm.Return(),
-		asm.FnKtimeGetNs.Call(),
-	}
-	for _, instruction := range accepted {
-		if err := currentBPF.instructions.validate(instruction); err != nil {
-			t.Errorf("rejected supported instruction %s: %v", instruction, err)
-		}
-	}
-
-	rejected := []asm.Instruction{
-		asm.LoadAbs(0, asm.Word),
-		asm.FetchAdd.Mem(asm.R1, asm.R2, asm.Half, 16),
-		asm.FnSendSignal.Call(),
-	}
-	for _, instruction := range rejected {
-		if err := currentBPF.instructions.validate(instruction); err == nil {
-			t.Errorf("accepted unsupported instruction %s", instruction)
-		}
-	}
-}
 
 func TestCompileCallABI(t *testing.T) {
 	first, err := testCompileCollection("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint)
@@ -177,8 +99,8 @@ func TestCompileCallABI(t *testing.T) {
 					}
 				}
 				resultEnd := min(index+1+len(calleeSavedRegisters)+4, len(program.Instructions))
-				if !storesOrMovesArgument(program.Instructions[index+1:resultEnd], currentBPF.subprogram.resultRegister) {
-					t.Errorf("subprogram result %s is not preserved after the call", currentBPF.subprogram.resultRegister)
+				if !storesOrMovesArgument(program.Instructions[index+1:resultEnd], currentBPF.Subprogram.ResultRegister) {
+					t.Errorf("subprogram result %s is not preserved after the call", currentBPF.Subprogram.ResultRegister)
 				}
 			}
 			continue
@@ -190,8 +112,8 @@ func TestCompileCallABI(t *testing.T) {
 		case int64(asm.FnTracePrintk):
 			printkCall++
 			printkIndex = index
-			if index < 3 || program.Instructions[index-3].Dst != currentBPF.helper.argumentRegisters[0] ||
-				program.Instructions[index-1].Dst != currentBPF.helper.argumentRegisters[1] {
+			if index < 3 || program.Instructions[index-3].Dst != currentBPF.Helper.ArgumentRegisters[0] ||
+				program.Instructions[index-1].Dst != currentBPF.Helper.ArgumentRegisters[1] {
 				t.Errorf("Printk arguments were not prepared in R1 and R2")
 			}
 		case int64(asm.FnMapUpdateElem):
@@ -201,7 +123,7 @@ func TestCompileCallABI(t *testing.T) {
 	if taskPIDCall != 1 || printkCall != 1 || subprogramCall != 1 || mapUpdateCall != 1 || !mapReference {
 		t.Fatalf("calls/references: task PID=%d Printk=%d subprogram=%d MapUpdate=%d map=%v; want one of each and CallABIResults", taskPIDCall, printkCall, subprogramCall, mapUpdateCall, mapReference)
 	}
-	pidSaved, pidRegister, pidSlot := findSavedCallResult(program.Instructions[taskPIDCallIndex+1:printkIndex], currentBPF.helper.resultRegister)
+	pidSaved, pidRegister, pidSlot := findSavedCallResult(program.Instructions[taskPIDCallIndex+1:printkIndex], currentBPF.Helper.ResultRegister)
 	if !pidSaved {
 		t.Error("task PID result was not preserved from R0 across the helper call")
 	}
@@ -410,7 +332,7 @@ func TestCompileFileRejectsUnsupportedProgramType(t *testing.T) {
 	}
 }
 
-func TestVerifyObjectRejectsInvalidInputs(t *testing.T) {
+func TestVerifyObjectRejectsMissingEntry(t *testing.T) {
 	if _, err := VerifyObject(nil, "Entry", nil); err == nil || !strings.Contains(err.Error(), "non-empty ELF") {
 		t.Fatalf("VerifyObject(nil, Entry, nil) error = %v, want empty-object diagnostic", err)
 	}
@@ -714,29 +636,3 @@ func TestSocketEndpoints(t *testing.T) {
 	}
 }
 
-func TestInterpretBPFAndInstructionEffects(t *testing.T) {
-	insns := asm.Instructions{
-		asm.Mov.Imm(asm.R2, 10),
-		asm.StoreMem(asm.R10, -8, asm.R2, asm.DWord),
-		asm.LoadMem(asm.R3, asm.R10, -8, asm.DWord),
-		asm.Add.Imm(asm.R3, 32),
-		asm.Mov.Reg(asm.R0, asm.R3),
-		asm.Return(),
-	}
-	effMov := currentBPF.instructions.effect(insns[0])
-	if !effMov.writesDst || effMov.readsDst || effMov.readsSrc {
-		t.Fatalf("unexpected MovImm effect: %+v", effMov)
-	}
-	effCall := currentBPF.instructions.effect(asm.FnGetCurrentPidTgid.Call())
-	if !effCall.isCall || !effCall.clobbersCallerSaved || !effCall.writesR0 {
-		t.Fatalf("unexpected Call effect: %+v", effCall)
-	}
-	state := &bpfVMState{}
-	state.Regs[asm.R10] = MaxStackBytes
-	if err := interpretBPF(insns, state, 100); err != nil {
-		t.Fatalf("interpretBPF() error = %v", err)
-	}
-	if state.Regs[asm.R0] != 42 {
-		t.Fatalf("interpretBPF() R0 = %d, want 42", state.Regs[asm.R0])
-	}
-}

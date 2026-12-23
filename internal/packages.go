@@ -2363,7 +2363,7 @@ func (err *packageLoadError) Error() string {
 	return "ruraq: package load failed: " + strings.Join(messages, "; ")
 }
 
-func (err *packageLoadError) formatBuild(dir string) (string, bool) {
+func (err *packageLoadError) FormatBuild(dir string) (string, bool) {
 	groups := make(map[string]map[string]struct{})
 	for _, diagnostic := range err.diagnostics {
 		if diagnostic.problem.Kind != packages.ParseError && diagnostic.problem.Kind != packages.TypeError {
@@ -9736,7 +9736,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 								if _, isFunction := types.Unalias(signature.Params().At(index).Type()).Underlying().(*types.Signature); !isFunction {
 									continue
 								}
-								if abiErr := currentBPF.subprogram.validateSubprogramSignatureWithFunctionParameters(signature, nil); abiErr != nil {
+								if abiErr := validateSubprogramSignatureWithFunctionParameters(currentBPF.Subprogram, signature, nil); abiErr != nil {
 									return wrapSemanticError(functionPackage.Fset, position, rejectProof, abiErr)
 								}
 								break
@@ -9818,12 +9818,12 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 						len(callee.Blocks) == 0 {
 						baseErr := semanticError(fset, position, rejectImplementation, fmt.Sprintf("source body for %s is unavailable", qualifiedFunctionWithSources(callee, packageSources, ruraqPackagePath)))
 						return &diagnosticError{
-							message: fmt.Sprint(baseErr),
-							cause:   baseErr,
-							call: &diagnosticCall{
-								name:     qualifiedFunctionWithSources(function, packageSources, ruraqPackagePath),
-								position: fset.Position(position),
-							},
+							Message: fmt.Sprint(baseErr),
+							Cause:   baseErr,
+							Calls: []diagnosticCall{{
+								Name:     qualifiedFunctionWithSources(function, packageSources, ruraqPackagePath),
+								Position: fset.Position(position),
+							}},
 						}
 					}
 					if len(functions) >= maxFunctions {
@@ -9834,12 +9834,12 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 					callPaths[callee] = append(append([]*ssa.Function(nil), callPaths[function]...), callee)
 					if err := visit(callee); err != nil {
 						return &diagnosticError{
-							message: fmt.Sprint(err),
-							cause:   err,
-							call: &diagnosticCall{
-								name:     qualifiedFunctionWithSources(function, packageSources, ruraqPackagePath),
-								position: fset.Position(position),
-							},
+							Message: fmt.Sprint(err),
+							Cause:   err,
+							Calls: []diagnosticCall{{
+								Name:     qualifiedFunctionWithSources(function, packageSources, ruraqPackagePath),
+								Position: fset.Position(position),
+							}},
 						}
 					}
 					state[callee] = 2

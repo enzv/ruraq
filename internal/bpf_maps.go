@@ -1987,7 +1987,7 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 	if resource.hasKptr && (op.op == mapOpUpdate || op.op == mapOpDelete) {
 		return FormatError("map %s cannot modify Kptr fields; use Kptr.Swap to transfer ownership", callee.Name)
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	switch op.op {
@@ -2002,7 +2002,7 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 		if !validMapRedirectFallbackIR(b.irFunction, args[2]) {
 			return FormatError("Redirect fallback must be one of Aborted, Drop, Pass, or Tx")
 		}
-		registers, err := currentBPF.helper.arguments(3)
+		registers, err := currentBPF.Helper.Arguments(3)
 		if err != nil {
 			return err
 		}
@@ -2016,9 +2016,9 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 		}
 		b.emitVerdictABITranslation(registers[2], fallbackVal)
 		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.name), kernelHelperInstruction(asm.FnRedirectMap))
-		b.normalize(currentBPF.helper.resultRegister, types.Typ[types.Uint32])
+		b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
 		b.abiVerdictValues[call.ID] = true
-		return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 	case mapOpPush, mapOpPop, mapOpPeek:
 		return b.lowerQueueStackOpIR(call, resource, op, scratch)
 	case mapOpBloomInsert, mapOpBloomContains:
@@ -2110,7 +2110,7 @@ func (b *backend) lowerSimpleMapCallIR(call *InstructionIR, resource mapResource
 	} else if !isBool(call.Type) {
 		return FormatError("map %s has an invalid result type", mapOperationFunctionIR(call.Call).Name)
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if err := b.materializeMapCallOperandIR(call, 1, resource.keyType, scratch.key); err != nil {
@@ -2123,7 +2123,7 @@ func (b *backend) lowerSimpleMapCallIR(call *InstructionIR, resource mapResource
 			return err
 		}
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
@@ -2131,13 +2131,13 @@ func (b *backend) lowerSimpleMapCallIR(call *InstructionIR, resource mapResource
 	switch op.op {
 	case mapOpLookup:
 		b.emit(kernelHelperInstruction(asm.FnMapLookupElem))
-		return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 	case mapOpDelete:
 		b.emit(kernelHelperInstruction(asm.FnMapDeleteElem))
 		b.emitHelperSuccess(call, "delete")
 		return nil
 	case mapOpUpdate:
-		registers, err := currentBPF.helper.arguments(4)
+		registers, err := currentBPF.Helper.Arguments(4)
 		if err != nil {
 			return err
 		}
@@ -2155,13 +2155,13 @@ func (b *backend) lowerQueueStackOpIR(call *InstructionIR, resource mapResource,
 		if err != nil || signature.Results().Len() != 1 || !isErrorType(call.Type) {
 			return FormatError("map %s has an invalid signature", op.kind.name)
 		}
-		if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 			return err
 		}
 		if err := b.materializeMapCallOperandIR(call, 1, resource.valueType, scratch.value); err != nil {
 			return err
 		}
-		registers, err := currentBPF.helper.arguments(3)
+		registers, err := currentBPF.Helper.Arguments(3)
 		if err != nil {
 			return err
 		}
@@ -2176,17 +2176,17 @@ func (b *backend) lowerQueueStackOpIR(call *InstructionIR, resource mapResource,
 	if !ok {
 		return FormatError("map Pop/Peek value slot was not allocated")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.zeroMemory(valueOffset, resource.valueSize)
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
 	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(valueOffset)), kernelHelperInstruction(op.helper))
 	failLabel, doneLabel := b.valueLabelIR(call.ID, "pop_fail"), b.valueLabelIR(call.ID, "pop_done")
-	b.emit(asm.JNE.Imm(currentBPF.helper.resultRegister, 0, failLabel), asm.StoreImm(asm.R10, okOffset, 1, asm.DWord), asm.Ja.Label(doneLabel))
+	b.emit(asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel), asm.StoreImm(asm.R10, okOffset, 1, asm.DWord), asm.Ja.Label(doneLabel))
 	b.mark(failLabel)
 	b.emit(asm.StoreImm(asm.R10, okOffset, 0, asm.DWord))
 	b.zeroMemory(valueOffset, resource.valueSize)
@@ -2199,7 +2199,7 @@ func (b *backend) lowerBloomOpIR(call *InstructionIR, resource mapResource, op m
 	if err != nil || signature.Results().Len() != 1 || (op.op == mapOpBloomInsert && !isErrorType(call.Type)) || (op.op == mapOpBloomContains && !isBool(call.Type)) {
 		return FormatError("BloomFilter.%s has an invalid signature", mapOperationFunctionIR(call.Call).Name)
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if err := b.materializeMapCallOperandIR(call, 1, resource.valueType, scratch.value); err != nil {
@@ -2209,7 +2209,7 @@ func (b *backend) lowerBloomOpIR(call *InstructionIR, resource mapResource, op m
 	if op.op == mapOpBloomInsert {
 		argCount = 3
 	}
-	registers, err := currentBPF.helper.arguments(argCount)
+	registers, err := currentBPF.Helper.Arguments(argCount)
 	if err != nil {
 		return err
 	}
@@ -2235,11 +2235,11 @@ func (b *backend) lowerPerfEventOutputIR(call *InstructionIR, resource mapResour
 	if err := b.materializeMapCallOperandIR(call, 2, resource.eventType, scratch.value); err != nil {
 		return err
 	}
-	registers, err := currentBPF.helper.arguments(5)
+	registers, err := currentBPF.Helper.Arguments(5)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.name), asm.LoadImm(registers[2], bpfFlagCurrentCPU, asm.DWord), asm.Mov.Reg(registers[3], asm.R10), asm.Add.Imm(registers[3], int32(scratch.value)), asm.Mov.Imm(registers[4], int32(resource.eventSize)), kernelHelperInstruction(asm.FnPerfEventOutput))
@@ -2255,15 +2255,15 @@ func (b *backend) lowerStackCaptureIR(call *InstructionIR, resource mapResource)
 	if !ok {
 		return FormatError("StackTrace.Capture result slots were not allocated")
 	}
-	registers, err := currentBPF.helper.arguments(3)
+	registers, err := currentBPF.Helper.Arguments(3)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.name), asm.Mov.Imm(registers[2], 0), kernelHelperInstruction(asm.FnGetStackid))
-	b.normalize(currentBPF.helper.resultRegister, types.Typ[types.Int32])
+	b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Int32])
 	fail, done := b.valueLabelIR(call.ID, "stack_fail"), b.valueLabelIR(call.ID, "stack_done")
 	b.emit(asm.JSLT.Imm(asm.R0, 0, fail), asm.StoreMem(asm.R10, idOffset, asm.R0, asm.Word), asm.StoreImm(asm.R10, errorOffset, 0, asm.DWord), asm.Ja.Label(done))
 	b.mark(fail)
@@ -2286,11 +2286,11 @@ func (b *backend) lowerSockRedirectIR(call *InstructionIR, resource mapResource,
 	if !b.entry || b.contract.kind != programType || (programType == ebpf.SkSKB && b.contract.attachType != ebpf.AttachSkSKBStreamVerdict) || !b.mapCallUsesEntryContextIR(call, 1, context) {
 		return FormatError("socket map Redirect requires its matching entry context")
 	}
-	registers, err := currentBPF.helper.arguments(4)
+	registers, err := currentBPF.Helper.Arguments(4)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if resource.kind == ebpf.SockHash {
@@ -2313,8 +2313,8 @@ func (b *backend) lowerSockRedirectIR(call *InstructionIR, resource mapResource,
 		b.normalize(registers[3], types.Typ[types.Bool])
 		b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.name), kernelHelperInstruction(op.helper))
 	}
-	b.normalize(currentBPF.helper.resultRegister, types.Typ[types.Int32])
-	return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+	b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Int32])
+	return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 }
 
 func (b *backend) lowerTaskStorageOpIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
@@ -2326,11 +2326,11 @@ func (b *backend) lowerTaskStorageOpIR(call *InstructionIR, resource mapResource
 		if err != nil {
 			return err
 		}
-		registers, err := currentBPF.helper.arguments(2)
+		registers, err := currentBPF.Helper.Arguments(2)
 		if err != nil {
 			return err
 		}
-		if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 			return err
 		}
 		if err := b.loadIR(args[1], registers[1]); err != nil {
@@ -2343,7 +2343,7 @@ func (b *backend) lowerTaskStorageOpIR(call *InstructionIR, resource mapResource
 			return nil
 		}
 		b.emit(asm.Mov.Imm(asm.R3, 0), asm.Mov.Imm(asm.R4, 0), kernelHelperInstruction(asm.FnTaskStorageGet))
-		return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 	}
 	if op.op != mapOpTaskStorageLoadOrStore {
 		return FormatError("unsupported TaskStorage operation")
@@ -2355,25 +2355,25 @@ func (b *backend) lowerTaskStorageOpIR(call *InstructionIR, resource mapResource
 	if err := b.materializeMapCallOperandIR(call, 2, resource.valueType, scratch.value); err != nil {
 		return err
 	}
-	registers, err := currentBPF.helper.arguments(4)
+	registers, err := currentBPF.Helper.Arguments(4)
 	if err != nil {
 		return err
 	}
 	if err := b.loadIR(args[1], registers[1]); err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.name), asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.value)), asm.Mov.Imm(registers[3], 1), kernelHelperInstruction(asm.FnTaskStorageGet))
-	return b.storeIR(call.ID, currentBPF.helper.resultRegister)
+	return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 }
 
 func (b *backend) lowerLPMIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
 	if call == nil || call.Call == nil || len(call.Call.Args) < 2 {
 		return FormatError("LPMTrie operation has an invalid call")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	switch op.op {
@@ -2485,11 +2485,11 @@ func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *Glo
 			return FormatError("ProgramArray index must be proven within uint32 range")
 		}
 	}
-	registers, err := currentBPF.helper.arguments(3)
+	registers, err := currentBPF.Helper.Arguments(3)
 	if err != nil {
 		return err
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.name))
@@ -3469,7 +3469,7 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 	if r.hasKptr && !indexAddress {
 		return FormatError("Kptr map values cannot be copied")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	s := b.resourceScratch
@@ -3670,7 +3670,7 @@ func (b *backend) lowerTaskStorageResourceInstructionIR(instruction *Instruction
 	default:
 		return FormatError("unsupported TaskStorage operation %d", instruction.Operation)
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if remove {
@@ -3888,7 +3888,7 @@ func (b *backend) lowerArrayAddIR(call *InstructionIR, resource mapResource) err
 	if delta != 0 || b.sizes.Sizeof(storage) != 8 || resource.valueSize != 8 {
 		return FormatError("atomic array Add requires an aligned 64-bit integer")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if err := b.materializeMapOperandIR(index.Args[1], resource.keyType, b.resourceScratch.key); err != nil {
@@ -4793,14 +4793,14 @@ func (p *persistentResourcePlan) matchRedirectLookupIR(fn *FunctionIR, valID, co
 }
 
 func (b *backend) lowerNativeStackPushIR(_ *InstructionIR, r mapResource, push stackPushPlan) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	s := b.resourceScratch
 	if err := b.materializeMapOperandIR(push.value, r.valueType, s.value); err != nil {
 		return err
 	}
-	registers, err := currentBPF.helper.arguments(3)
+	registers, err := currentBPF.Helper.Arguments(3)
 	if err != nil {
 		return err
 	}
@@ -4815,7 +4815,7 @@ func (b *backend) lowerNativeStackPushIR(_ *InstructionIR, r mapResource, push s
 }
 
 func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResource, plan stackPopPeekPlan) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	slot, ok := b.stackPopSlots[ifInst]
@@ -4827,7 +4827,7 @@ func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResour
 		}
 		b.stackPopSlots[ifInst] = slot
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
@@ -4840,7 +4840,7 @@ func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResour
 		asm.Mov.Reg(registers[1], asm.R10),
 		asm.Add.Imm(registers[1], int32(slot)),
 		kernelHelperInstruction(helper),
-		asm.JEq.Imm(currentBPF.helper.resultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[0])),
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[0])),
 		asm.Ja.Label(b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])),
 	)
 	return nil
@@ -4870,14 +4870,14 @@ func (b *backend) lowerNativeStackElemLoadIR(elemLoad *InstructionIR, r mapResou
 }
 
 func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, plan redirectFusionPlan) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	if plan.isDev {
 		if !b.entry || b.contract.kind != ebpf.XDP {
 			return FormatError("XDP.Redirect requires an XDP entry contract")
 		}
-		registers, err := currentBPF.helper.arguments(3)
+		registers, err := currentBPF.Helper.Arguments(3)
 		if err != nil {
 			return err
 		}
@@ -4894,7 +4894,7 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 			asm.LoadMapPtr(registers[0], 0).WithReference(r.name),
 			kernelHelperInstruction(asm.FnRedirectMap),
 		)
-		b.normalize(currentBPF.helper.resultRegister, types.Typ[types.Uint32])
+		b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
 		b.emit(asm.Return())
 		return nil
 	}
@@ -4914,7 +4914,7 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 	if !b.entry || b.contract.kind != wantKind || b.contextSlot == 0 {
 		return FormatError("socket Redirect requires the matching SKSKB or SocketMessage entry contract")
 	}
-	registers, err := currentBPF.helper.arguments(4)
+	registers, err := currentBPF.Helper.Arguments(4)
 	if err != nil {
 		return err
 	}
@@ -4944,14 +4944,14 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 		return nil
 	}
 	b.emit(
-		asm.JEq.Imm(currentBPF.helper.resultRegister, 0, b.edgeLabelIR(ifInst.Block, ifInst.Targets[1])),
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeLabelIR(ifInst.Block, ifInst.Targets[1])),
 		asm.Return(),
 	)
 	return nil
 }
 
 func (b *backend) lowerNativeLPMResourceIR(instruction *InstructionIR, r mapResource) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	s := b.resourceScratch
@@ -5059,7 +5059,7 @@ func (b *backend) lowerNativeLPMResourceIR(instruction *InstructionIR, r mapReso
 }
 
 func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapResource) error {
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	s := b.resourceScratch
@@ -5067,7 +5067,7 @@ func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapRe
 		return err
 	}
 	if instruction.Operation == IROpMapUpdate {
-		registers, err := currentBPF.helper.arguments(3)
+		registers, err := currentBPF.Helper.Arguments(3)
 		if err != nil {
 			return err
 		}
@@ -5080,7 +5080,7 @@ func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapRe
 		)
 		return nil
 	}
-	registers, err := currentBPF.helper.arguments(2)
+	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
 		return err
 	}
@@ -5093,7 +5093,7 @@ func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapRe
 	present := b.valueLabelIR(instruction.ID, "bloom_hit")
 	done := b.valueLabelIR(instruction.ID, "bloom_done")
 	b.emit(
-		asm.JEq.Imm(currentBPF.helper.resultRegister, 0, present),
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, present),
 		asm.Mov.Imm(asm.R0, 0),
 		asm.Ja.Label(done),
 	)
@@ -5114,7 +5114,7 @@ func (b *backend) lowerNativePerfSendIR(instruction *InstructionIR, r mapResourc
 	if !b.entry || b.contextSlot == 0 {
 		return FormatError("perf event channel send requires a BPF entry context")
 	}
-	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	var eventVal ValueID
@@ -5132,7 +5132,7 @@ func (b *backend) lowerNativePerfSendIR(instruction *InstructionIR, r mapResourc
 	if err := b.materializeMapOperandIR(eventVal, r.eventType, s.value); err != nil {
 		return err
 	}
-	registers, err := currentBPF.helper.arguments(5)
+	registers, err := currentBPF.Helper.Arguments(5)
 	if err != nil {
 		return err
 	}
@@ -5148,7 +5148,7 @@ func (b *backend) lowerNativePerfSendIR(instruction *InstructionIR, r mapResourc
 	if instruction.Operation == IROpSelect {
 		sent := b.valueLabelIR(instruction.ID, "perf_sent")
 		done := b.valueLabelIR(instruction.ID, "perf_done")
-		b.emit(asm.JEq.Imm(currentBPF.helper.resultRegister, 0, sent))
+		b.emit(asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, sent))
 		if err := b.setSelectResult(instruction, -1, 0); err != nil {
 			return err
 		}

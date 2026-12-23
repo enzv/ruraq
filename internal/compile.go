@@ -584,14 +584,14 @@ func (compiler *Compiler) compileProgramObject(path, entry string, contract prog
 
 func objectByteOrder(byteOrder binary.ByteOrder) (binary.ByteOrder, error) {
 	if byteOrder == nil {
-		return currentBPF.byteOrder, nil
+		return currentBPF.ByteOrder, nil
 	}
 	var sample [2]byte
 	byteOrder.PutUint16(sample[:], 0x0102)
 	if sample != [2]byte{0x02, 0x01} {
 		return nil, FormatError("ruraq: only little-endian eBPF objects are supported")
 	}
-	return currentBPF.byteOrder, nil
+	return currentBPF.ByteOrder, nil
 }
 
 type compileResult struct {
@@ -3253,7 +3253,7 @@ func validateEntrySignature(function *types.Func, contract *programContract, con
 	if signature.Variadic() {
 		return FormatError("entry must be a non-generic function without a receiver or variadic parameters")
 	}
-	if signature.Params().Len() != len(currentBPF.entry.argumentRegisters) {
+	if signature.Params().Len() != len(currentBPF.Entry.ArgumentRegisters) {
 		return FormatError("entry must have one context parameter")
 	}
 	if context == "" {

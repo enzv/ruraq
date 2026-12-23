@@ -151,7 +151,7 @@ func (contract *programContract) resolveEntryABI() error {
 			if trampolineBasicKind(proto.Return) != contract.result {
 				return FormatError("ruraq: replacement target %q must return %s", contract.attachTo, types.Typ[contract.result])
 			}
-			if len(proto.Params) > len(currentBPF.subprogram.argumentRegisters) {
+			if len(proto.Params) > len(currentBPF.Subprogram.ArgumentRegisters) {
 				return FormatError("ruraq: replacement target %q exceeds the BPF register argument limit", contract.attachTo)
 			}
 		}
@@ -664,7 +664,7 @@ func planSubprogramABISignatureIR(signature *types.Signature, freeVarTypes []typ
 	if signature == nil || sizes == nil {
 		return CallLayout{}, FormatError("subprogram ABI requires a typed function signature and target sizes")
 	}
-	if err := currentBPF.subprogram.validateSubprogramSignatureWithFunctionParameters(signature, functionParameterIndexes); err != nil {
+	if err := validateSubprogramSignatureWithFunctionParameters(currentBPF.Subprogram, signature, functionParameterIndexes); err != nil {
 		return CallLayout{}, err
 	}
 	argumentTypes := make([]types.Type, 0, signatureArgumentCount(signature)+len(freeVarTypes)+1)
@@ -683,7 +683,7 @@ func planSubprogramABISignatureIR(signature *types.Signature, freeVarTypes []typ
 		registerCount++
 	}
 	forceFrameABI := len(forceFrame) != 0 && forceFrame[0]
-	useFrame := forceFrameABI || signature.Variadic() || registerCount > len(currentBPF.subprogram.argumentRegisters) ||
+	useFrame := forceFrameABI || signature.Variadic() || registerCount > len(currentBPF.Subprogram.ArgumentRegisters) ||
 		signatureHasPointerParameter(signature) || signatureHasStringValue(signature) || len(functionParameterIndexes) != 0
 	layout := CallLayout{
 		Kind:              RegABI,
@@ -1486,7 +1486,7 @@ func (b *backend) lowerFrameCall(site *InstructionIR, callee *FunctionIR, argume
 	if len(argumentIDs) != frame.layout.SourceArgCount || len(captureIDs) != frame.layout.CaptureCount {
 		return FormatError("call has %d arguments and %d captures for ABI frame with %d arguments and %d captures", len(arguments), len(captures), frame.layout.SourceArgCount, frame.layout.CaptureCount)
 	}
-	if err := b.validateCallStorage(currentBPF.subprogram); err != nil {
+	if err := b.validateCallStorage(currentBPF.Subprogram); err != nil {
 		return err
 	}
 	for index, valueID := range argumentIDs {
@@ -1579,3 +1579,227 @@ func (b *backend) lowerFrameCall(site *InstructionIR, callee *FunctionIR, argume
 	}
 	return nil
 }
+
+func validateSubprogramSignatureWithFunctionParameters(c callConvention, signature *types.Signature, functionParameters map[int]bool) error {
+	if signature == nil || typeContainsTypeParam(signature, make(map[types.Type]bool)) {
+		return FormatError("called functions must be non-generic")
+	}
+	if err := validateKernelProjectionSignature(signature, "ruraq.dev"); err != nil {
+		return err
+	}
+	if receiver := signature.Recv(); receiver != nil && !isScalar(receiver.Type()) && !isAggregateType(receiver.Type()) && !supportedSliceParameterType(receiver.Type()) && !isChannelType(receiver.Type()) && !isStringType(receiver.Type()) {
+		if !supportedStackPointerParameter(receiver.Type()) {
+			return FormatError("method receiver must be a supported value or pointer-to-local type")
+		}
+	}
+	parameterIndex := 0
+	if signature.Recv() != nil {
+		parameterIndex = 1
+	}
+	for index := range signature.Params().Len() {
+		parameterType := signature.Params().At(index).Type()
+		if isErrorType(parameterType) || mapParameterType(parameterType) {
+			parameterIndex++
+			continue
+		}
+		if _, isInterface := types.Unalias(parameterType).Underlying().(*types.Interface); isInterface {
+			if functionParameters[parameterIndex] {
+				parameterIndex++
+				continue
+			}
+			return FormatError("interface-valued subprogram parameters require call-site specialization over a closed concrete type set")
+		}
+		if _, isFunction := types.Unalias(parameterType).Underlying().(*types.Signature); isFunction && functionParameters[parameterIndex] {
+			parameterIndex++
+			continue
+		}
+		if !isScalar(parameterType) && !isAggregateType(parameterType) && !supportedSliceParameterType(parameterType) && !isChannelType(parameterType) && !isStringType(parameterType) && !supportedStackPointerParameter(parameterType) {
+			if _, isPointer := types.Unalias(parameterType).Underlying().(*types.Pointer); isPointer {
+				return FormatError("pointer argument must reference proven non-nil local stack storage")
+			}
+			return FormatError("called function parameters must be supported scalars, fixed aggregates, scalar slices, bounded strings, or statically resolved channels; local pointers require proven non-nil stack storage")
+		}
+		parameterIndex++
+	}
+	if signature.Results().Len() == 1 {
+		result := signature.Results().At(0).Type()
+		if !isScalar(result) && !isAggregateType(result) && !isChannelType(result) && !isStringType(result) && !isErrorType(result) {
+			if isSliceType(result) {
+				return FormatError("called functions may not return slices because packet-backed slices cannot escape")
+			}
+			return FormatError("called functions may return one supported scalar, fixed aggregate, bounded string, or statically resolved channel")
+		}
+	}
+	if signature.Results().Len() > 1 {
+		for index := range signature.Results().Len() {
+			result := signature.Results().At(index).Type()
+			if !isScalar(result) && !isAggregateType(result) && !isStringType(result) && !isErrorType(result) {
+				return FormatError("multiple return values must be supported scalars, fixed aggregates, or bounded strings")
+			}
+		}
+	}
+	return nil
+}
+
+func supportedStackPointerParameter(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
+	return ok && (isMemoryType(pointer.Elem()) || isLocalAllocStructTypeIR(pointer.Elem()))
+}
+
+func signatureHasPointerParameter(signature *types.Signature) bool {
+	if signature == nil {
+		return false
+	}
+	for index := range signature.Params().Len() {
+		if supportedStackPointerParameter(signature.Params().At(index).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func subprogramUsesIndirectResult(signature *types.Signature) bool {
+	if signature == nil {
+		return false
+	}
+	return signature.Results().Len() > 1 ||
+		signature.Results().Len() == 1 && isAggregateType(signature.Results().At(0).Type())
+}
+
+func subprogramIndirectResultType(signature *types.Signature) (types.Type, bool) {
+	if !subprogramUsesIndirectResult(signature) {
+		return nil, false
+	}
+	results := signature.Results()
+	if results.Len() == 1 {
+		return results.At(0).Type(), true
+	}
+	fields := make([]*types.Var, results.Len())
+	for index := range results.Len() {
+		fields[index] = types.NewField(token.NoPos, nil, fmt.Sprintf("result%d", index), results.At(index).Type(), false)
+	}
+	return types.NewStruct(fields, nil), true
+}
+
+type subprogramResultLayout struct {
+	typ       types.Type
+	offsets   []int64
+	size      int
+	alignment int
+}
+
+func layoutSubprogramResults(signature *types.Signature, sizes types.Sizes) (subprogramResultLayout, error) {
+	if !subprogramUsesIndirectResult(signature) || sizes == nil {
+		return subprogramResultLayout{}, FormatError("function has no indirect result layout")
+	}
+	typ, ok := subprogramIndirectResultType(signature)
+	if !ok {
+		return subprogramResultLayout{}, FormatError("function has no indirect result type")
+	}
+	layout := subprogramResultLayout{
+		typ:       typ,
+		size:      int(sizes.Sizeof(typ)),
+		alignment: int(sizes.Alignof(typ)),
+		offsets:   make([]int64, signature.Results().Len()),
+	}
+	if signature.Results().Len() > 1 {
+		fields := make([]*types.Var, signature.Results().Len())
+		for index := range fields {
+			fields[index] = types.NewField(token.NoPos, nil, fmt.Sprintf("result%d", index), signature.Results().At(index).Type(), false)
+		}
+		layout.offsets = sizes.Offsetsof(fields)
+	}
+	if layout.size < 0 || layout.alignment <= 0 || layout.alignment > 8 {
+		return subprogramResultLayout{}, FormatError("indirect result has an unsupported size or alignment")
+	}
+	for index, offset := range layout.offsets {
+		resultSize := sizes.Sizeof(signature.Results().At(index).Type())
+		if offset < 0 || offset > int64(layout.size) || resultSize < 0 || resultSize > int64(layout.size)-offset {
+			return subprogramResultLayout{}, FormatError("indirect result field %d exceeds its result layout", index)
+		}
+	}
+	return layout, nil
+}
+
+func supportedSliceParameterType(typ types.Type) bool {
+	sliceType, ok := types.Unalias(typ).Underlying().(*types.Slice)
+	return ok && isScalar(sliceType.Elem())
+}
+
+func argumentRegisterCount(typ types.Type) int {
+	if supportedSliceParameterType(typ) {
+		return 3
+	}
+	return 1
+}
+
+func signatureArgumentRegisterCount(signature *types.Signature) int {
+	if signature == nil {
+		return 0
+	}
+	count := 0
+	if receiver := signature.Recv(); receiver != nil {
+		count += argumentRegisterCount(receiver.Type())
+	}
+	for index := range signature.Params().Len() {
+		count += argumentRegisterCount(signature.Params().At(index).Type())
+	}
+	return count
+}
+
+func signatureArgumentRegisterOffset(signature *types.Signature, index int) (int, error) {
+	if index < 0 || index >= signatureArgumentCount(signature) {
+		return 0, FormatError("argument %d has no matching parameter", index+1)
+	}
+	offset := 0
+	for current := 0; current < index; current++ {
+		typ := signatureArgumentType(signature, current)
+		if typ == nil {
+			return 0, FormatError("argument %d has no matching parameter", current+1)
+		}
+		offset += argumentRegisterCount(typ)
+	}
+	return offset, nil
+}
+
+func validateCall(c callConvention, signature *types.Signature, argumentCount int) error {
+	return validateCallWithFunctionParameters(c, signature, argumentCount, nil)
+}
+
+func validateCallWithFunctionParameters(c callConvention, signature *types.Signature, argumentCount int, functionParameters map[int]bool) error {
+	if err := validateSubprogramSignatureWithFunctionParameters(c, signature, functionParameters); err != nil {
+		return err
+	}
+	if argumentCount != signatureArgumentCount(signature) {
+		return FormatError("call has %d arguments for a signature with %d parameters", argumentCount, signatureArgumentCount(signature))
+	}
+	return nil
+}
+
+func signatureArgumentCount(signature *types.Signature) int {
+	if signature == nil {
+		return 0
+	}
+	count := signature.Params().Len()
+	if signature.Recv() != nil {
+		count++
+	}
+	return count
+}
+
+func signatureArgumentType(signature *types.Signature, index int) types.Type {
+	if receiver := signature.Recv(); receiver != nil {
+		if index == 0 {
+			return receiver.Type()
+		}
+		index--
+	}
+	if index < 0 || index >= signature.Params().Len() {
+		return nil
+	}
+	return signature.Params().At(index).Type()
+}
+

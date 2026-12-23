@@ -194,8 +194,8 @@ func splitStraightLineBlocks(insns asm.Instructions) []asm.Instructions {
 			blocks = append(blocks, insns[start:i])
 			start = i
 		}
-		eff := currentBPF.instructions.effect(inst)
-		if eff.isJump || eff.isBranch || eff.isCall || eff.isExit {
+		eff := currentBPF.Instructions.Effect(inst)
+		if eff.IsJump || eff.IsBranch || eff.IsCall || eff.IsExit {
 			if i > start {
 				blocks = append(blocks, insns[start:i])
 			}

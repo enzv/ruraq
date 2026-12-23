@@ -2314,10 +2314,10 @@ func valueAvailableAtBlockEnd(value *ValueIR, block *BlockIR, order map[*Instruc
 func verifyInstructionMemoryAnnotations(module *ModuleIR, function *FunctionIR, instruction *InstructionIR) error {
 	expectedReads, expectedWrites := instructionMemoryOperandsIR(instruction)
 	if err := verifyMemoryOperandReferences(module, function, expectedReads, instruction.Reads); err != nil {
-		return &diagnosticError{message: fmt.Sprintf("%v: read annotation for %v", err, instruction), cause: err}
+		return &diagnosticError{Message: fmt.Sprintf("%v: read annotation for %v", err, instruction), Cause: err}
 	}
 	if err := verifyMemoryOperandReferences(module, function, expectedWrites, instruction.Writes); err != nil {
-		return &diagnosticError{message: fmt.Sprintf("%v: write annotation for %v", err, instruction), cause: err}
+		return &diagnosticError{Message: fmt.Sprintf("%v: write annotation for %v", err, instruction), Cause: err}
 	}
 	return nil
 }

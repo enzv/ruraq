@@ -135,15 +135,15 @@ func canonicalizeSlice(insns asm.Instructions) (asm.Instructions, canonicalMappi
 	m := newCanonicalMapping()
 	out := make(asm.Instructions, len(insns))
 	for i, inst := range insns {
-		eff := currentBPF.instructions.effect(inst)
+		eff := currentBPF.Instructions.Effect(inst)
 		c := inst
-		if eff.readsDst || eff.writesDst {
+		if eff.ReadsDst || eff.WritesDst {
 			c.Dst = m.mapReg(inst.Dst)
 		}
-		if eff.readsSrc || eff.writesSrc {
+		if eff.ReadsSrc || eff.WritesSrc {
 			c.Src = m.mapReg(inst.Src)
 		}
-		if eff.isMemoryLoad {
+		if eff.IsMemoryLoad {
 			base := inst.Src
 			if base <= asm.R10 {
 				if !m.baseHasOff[base] {
@@ -152,7 +152,7 @@ func canonicalizeSlice(insns asm.Instructions) (asm.Instructions, canonicalMappi
 				}
 				c.Offset = inst.Offset - m.baseOffset[base]
 			}
-		} else if eff.isMemoryStore {
+		} else if eff.IsMemoryStore {
 			base := inst.Dst
 			if base <= asm.R10 {
 				if !m.baseHasOff[base] {
@@ -172,17 +172,17 @@ func canonicalizeSlice(insns asm.Instructions) (asm.Instructions, canonicalMappi
 func deabstractSlice(insns asm.Instructions, m canonicalMapping) asm.Instructions {
 	out := make(asm.Instructions, len(insns))
 	for i, inst := range insns {
-		eff := currentBPF.instructions.effect(inst)
+		eff := currentBPF.Instructions.Effect(inst)
 		c := inst
-		if (eff.readsDst || eff.writesDst) && inst.Dst <= asm.R10 {
+		if (eff.ReadsDst || eff.WritesDst) && inst.Dst <= asm.R10 {
 			c.Dst = m.canonToReg[inst.Dst]
 		}
-		if (eff.readsSrc || eff.writesSrc) && inst.Src <= asm.R10 {
+		if (eff.ReadsSrc || eff.WritesSrc) && inst.Src <= asm.R10 {
 			c.Src = m.canonToReg[inst.Src]
 		}
-		if eff.isMemoryLoad && c.Src <= asm.R10 && m.baseHasOff[c.Src] {
+		if eff.IsMemoryLoad && c.Src <= asm.R10 && m.baseHasOff[c.Src] {
 			c.Offset = inst.Offset + m.baseOffset[c.Src]
-		} else if eff.isMemoryStore && c.Dst <= asm.R10 && m.baseHasOff[c.Dst] {
+		} else if eff.IsMemoryStore && c.Dst <= asm.R10 && m.baseHasOff[c.Dst] {
 			c.Offset = inst.Offset + m.baseOffset[c.Dst]
 		}
 		out[i] = c
@@ -193,11 +193,11 @@ func deabstractSlice(insns asm.Instructions, m canonicalMapping) asm.Instruction
 // sliceDestID computes EPSO's destination identifier for def-use slicing:
 // (offset<<8)|(size<<4)|dstReg for memory stores and dstReg for register writes.
 func sliceDestID(inst asm.Instruction) (uint32, bool) {
-	eff := currentBPF.instructions.effect(inst)
-	if eff.isMemoryStore && !eff.isAtomic {
-		return (uint32(uint16(inst.Offset)) << 8) | (uint32(eff.memSize) << 4) | uint32(inst.Dst), true
+	eff := currentBPF.Instructions.Effect(inst)
+	if eff.IsMemoryStore && !eff.IsAtomic {
+		return (uint32(uint16(inst.Offset)) << 8) | (uint32(eff.MemSize) << 4) | uint32(inst.Dst), true
 	}
-	if eff.writesDst && inst.Dst <= asm.R9 {
+	if eff.WritesDst && inst.Dst <= asm.R9 {
 		return uint32(inst.Dst), true
 	}
 	return 0, false
@@ -305,7 +305,7 @@ func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
 	}
 	lastMem := -1
 	for i, inst := range block {
-		eff := currentBPF.instructions.effect(inst)
+		eff := currentBPF.Instructions.Effect(inst)
 		rm := insnReadMask(inst)
 		wm := insnWriteMask(inst)
 		for r := asm.R0; r <= asm.R10; r++ {
@@ -321,7 +321,7 @@ func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
 				}
 			}
 		}
-		if eff.isMemoryLoad || eff.isMemoryStore || eff.isAtomic || eff.isCall || eff.isBranch || eff.isJump || eff.isExit {
+		if eff.IsMemoryLoad || eff.IsMemoryStore || eff.IsAtomic || eff.IsCall || eff.IsBranch || eff.IsJump || eff.IsExit {
 			if lastMem >= 0 {
 				addEdge(lastMem, i)
 			}
@@ -544,10 +544,10 @@ var rewriteRules = []superoptRule{
 			if b.OpCode.Class() != asm.ALU64Class || b.OpCode.Source() != asm.RegSource || b.Src != a.Dst || b.Dst == a.Dst {
 				return nil, false
 			}
-			if attrs[1].liveOutRegs&regMaskBit(a.Dst) != 0 {
+			if attrs[1].LiveOutRegs&regMaskBit(a.Dst) != 0 {
 				return nil, false
 			}
-			if attrs[1].regs[b.Dst].isPointer() {
+			if attrs[1].Regs[b.Dst].IsPointer() {
 				return nil, false
 			}
 			switch b.OpCode.ALUOp() {
@@ -576,7 +576,7 @@ var rewriteRules = []superoptRule{
 			if b.Src != a.Dst || b.Dst == a.Dst {
 				return nil, false
 			}
-			if attrs[1].liveOutRegs&regMaskBit(a.Dst) != 0 {
+			if attrs[1].LiveOutRegs&regMaskBit(a.Dst) != 0 {
 				return nil, false
 			}
 			if bClass == asm.Jump32Class {
@@ -602,7 +602,7 @@ var rewriteRules = []superoptRule{
 				return nil, false
 			}
 			// Intermediate address register must be dead after the load (or overwritten by the load itself).
-			if ld.Dst != m.Dst && attrs[2].liveOutRegs&regMaskBit(m.Dst) != 0 {
+			if ld.Dst != m.Dst && attrs[2].LiveOutRegs&regMaskBit(m.Dst) != 0 {
 				return nil, false
 			}
 			// Guard against folding into R10 if the resulting stack offset would exceed [-512, 0).
@@ -628,7 +628,7 @@ var rewriteRules = []superoptRule{
 			if m.Dst != add.Dst || st.Dst != m.Dst || st.Src == m.Dst {
 				return nil, false
 			}
-			if attrs[2].liveOutRegs&regMaskBit(m.Dst) != 0 {
+			if attrs[2].LiveOutRegs&regMaskBit(m.Dst) != 0 {
 				return nil, false
 			}
 			newOff := add.Constant + int64(st.Offset)
@@ -654,10 +654,10 @@ var rewriteRules = []superoptRule{
 			if m.Dst != add.Dst || st.Dst != m.Dst {
 				return nil, false
 			}
-			if attrs[2].liveOutRegs&regMaskBit(m.Dst) != 0 {
+			if attrs[2].LiveOutRegs&regMaskBit(m.Dst) != 0 {
 				return nil, false
 			}
-			if attrs[0].regs[m.Src].class == VerifierContextPointer {
+			if attrs[0].Regs[m.Src].Class == VerifierContextPointer {
 				return nil, false
 			}
 			newOff := add.Constant + int64(st.Offset)
@@ -685,7 +685,7 @@ var rewriteRules = []superoptRule{
 			if rshOp.OpCode != asm.RSh.Op(asm.ImmSource) || rshOp.Dst != andOp.Dst {
 				return nil, false
 			}
-			if attrs[2].liveOutRegs&regMaskBit(ld.Dst) != 0 {
+			if attrs[2].LiveOutRegs&regMaskBit(ld.Dst) != 0 {
 				return nil, false
 			}
 			mask := uint64(ld.Constant)
@@ -725,16 +725,16 @@ var rewriteRules = []superoptRule{
 			if alu.Src == asm.R10 || alu.Src == mv.Dst || alu.Src == mv.Src {
 				return nil, false
 			}
-			if attrs[2].liveOutRegs&regMaskBit(alu.Src) != 0 {
+			if attrs[2].LiveOutRegs&regMaskBit(alu.Src) != 0 {
 				return nil, false
 			}
-			srcAttr := attrs[0].regs[alu.Src]
-			baseAttr := attrs[0].regs[mv.Src]
-			if baseAttr.isPointer() && srcAttr.isPointer() {
+			srcAttr := attrs[0].Regs[alu.Src]
+			baseAttr := attrs[0].Regs[mv.Src]
+			if baseAttr.IsPointer() && srcAttr.IsPointer() {
 				return nil, false
 			}
 			// Keep pointer in destination of Add so BPF verifier preserves pointer class.
-			if baseAttr.isPointer() && !srcAttr.isPointer() {
+			if baseAttr.IsPointer() && !srcAttr.IsPointer() {
 				return nil, false
 			}
 			outAdd := asm.Add.Reg(alu.Src, mv.Src)
@@ -747,7 +747,7 @@ var rewriteRules = []superoptRule{
 		name:      "dao-byte-load-merge",
 		windowLen: 4,
 		match: func(w asm.Instructions, attrs []insnAttr) (asm.Instructions, bool) {
-			if currentBPF.byteOrder != binary.LittleEndian {
+			if currentBPF.ByteOrder != binary.LittleEndian {
 				return nil, false
 			}
 			ld0, ld1, lsh, orOp := w[0], w[1], w[2], w[3]
@@ -766,15 +766,15 @@ var rewriteRules = []superoptRule{
 			if orOp.OpCode != asm.Or.Op(asm.RegSource) || orOp.Dst != ld0.Dst || orOp.Src != ld1.Dst {
 				return nil, false
 			}
-			if attrs[3].liveOutRegs&regMaskBit(ld1.Dst) != 0 {
+			if attrs[3].LiveOutRegs&regMaskBit(ld1.Dst) != 0 {
 				return nil, false
 			}
-			baseAttr := attrs[0].regs[ld0.Src]
-			if baseAttr.class == VerifierContextPointer {
+			baseAttr := attrs[0].Regs[ld0.Src]
+			if baseAttr.Class == VerifierContextPointer {
 				return nil, false
 			}
-			if baseAttr.class == VerifierStackPointer {
-				if !baseAttr.offsetKnown || (int64(baseAttr.offset)+int64(ld0.Offset))%2 != 0 {
+			if baseAttr.Class == VerifierStackPointer {
+				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(ld0.Offset))%2 != 0 {
 					return nil, false
 				}
 			}
@@ -805,19 +805,19 @@ var rewriteRules = []superoptRule{
 			if ld1.Offset != ld0.Offset+step || st1.Offset != st0.Offset+step {
 				return nil, false
 			}
-			if attrs[3].liveOutRegs&regMaskBit(ld0.Dst) != 0 {
+			if attrs[3].LiveOutRegs&regMaskBit(ld0.Dst) != 0 {
 				return nil, false
 			}
-			srcAttr, dstAttr := attrs[0].regs[ld0.Src], attrs[0].regs[st0.Dst]
-			if srcAttr.class == VerifierContextPointer || dstAttr.class == VerifierContextPointer {
+			srcAttr, dstAttr := attrs[0].Regs[ld0.Src], attrs[0].Regs[st0.Dst]
+			if srcAttr.Class == VerifierContextPointer || dstAttr.Class == VerifierContextPointer {
 				return nil, false
 			}
 			wide := asmSize(int(step * 2))
 			wideBytes := int64(step * 2)
-			if srcAttr.class == VerifierStackPointer && (!srcAttr.offsetKnown || (int64(srcAttr.offset)+int64(ld0.Offset))%wideBytes != 0) {
+			if srcAttr.Class == VerifierStackPointer && (!srcAttr.OffsetKnown || (int64(srcAttr.Offset)+int64(ld0.Offset))%wideBytes != 0) {
 				return nil, false
 			}
-			if dstAttr.class == VerifierStackPointer && (!dstAttr.offsetKnown || (int64(dstAttr.offset)+int64(st0.Offset))%wideBytes != 0) {
+			if dstAttr.Class == VerifierStackPointer && (!dstAttr.OffsetKnown || (int64(dstAttr.Offset)+int64(st0.Offset))%wideBytes != 0) {
 				return nil, false
 			}
 			return asm.Instructions{
@@ -844,14 +844,14 @@ var rewriteRules = []superoptRule{
 			if st.OpCode != asm.StoreMemOp(sz) || st.Dst != ld.Src || st.Src != ld.Dst || st.Offset != ld.Offset {
 				return nil, false
 			}
-			if attrs[2].liveOutRegs&regMaskBit(ld.Dst) != 0 {
+			if attrs[2].LiveOutRegs&regMaskBit(ld.Dst) != 0 {
 				return nil, false
 			}
-			baseAttr := attrs[0].regs[ld.Src]
-			if baseAttr.class != VerifierMapValuePointer || !baseAttr.offsetKnown {
+			baseAttr := attrs[0].Regs[ld.Src]
+			if baseAttr.Class != VerifierMapValuePointer || !baseAttr.OffsetKnown {
 				return nil, false
 			}
-			if (int64(baseAttr.offset)+int64(ld.Offset))%int64(sz.Sizeof()) != 0 {
+			if (int64(baseAttr.Offset)+int64(ld.Offset))%int64(sz.Sizeof()) != 0 {
 				return nil, false
 			}
 			atomicAdd := asm.StoreXAdd(ld.Src, addOp.Src, sz)
@@ -864,7 +864,7 @@ var rewriteRules = []superoptRule{
 		windowLen: 2,
 		forbidCtx: true,
 		match: func(w asm.Instructions, attrs []insnAttr) (asm.Instructions, bool) {
-			if currentBPF.byteOrder != binary.LittleEndian {
+			if currentBPF.ByteOrder != binary.LittleEndian {
 				return nil, false
 			}
 			a, b := w[0], w[1]
@@ -895,16 +895,16 @@ var rewriteRules = []superoptRule{
 			if !ok {
 				return nil, false
 			}
-			baseAttr := attrs[0].regs[a.Dst]
-			if baseAttr.class == VerifierContextPointer {
+			baseAttr := attrs[0].Regs[a.Dst]
+			if baseAttr.Class == VerifierContextPointer {
 				return nil, false
 			}
 			mergedBytes := int64(mergedSize.Sizeof())
-			if baseAttr.class == VerifierStackPointer {
-				if !baseAttr.offsetKnown || (int64(baseAttr.offset)+int64(minOff))%mergedBytes != 0 {
+			if baseAttr.Class == VerifierStackPointer {
+				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(minOff))%mergedBytes != 0 {
 					return nil, false
 				}
-			} else if alignAfterAdd(baseAttr.align, int64(minOff)) < uint8(mergedBytes) {
+			} else if alignAfterAdd(baseAttr.Align, int64(minOff)) < uint8(mergedBytes) {
 				return nil, false
 			}
 			return asm.Instructions{asm.StoreImm(a.Dst, minOff, int64(packed), mergedSize)}, true
@@ -915,7 +915,7 @@ var rewriteRules = []superoptRule{
 		windowLen: 3,
 		forbidCtx: true,
 		match: func(w asm.Instructions, attrs []insnAttr) (asm.Instructions, bool) {
-			if currentBPF.byteOrder != binary.LittleEndian {
+			if currentBPF.ByteOrder != binary.LittleEndian {
 				return nil, false
 			}
 			mv, s1, s2 := w[0], w[1], w[2]
@@ -926,7 +926,7 @@ var rewriteRules = []superoptRule{
 			if s1.Src != mv.Dst || s2.Src != mv.Dst || s1.Dst != s2.Dst || s1.Dst == mv.Dst {
 				return nil, false
 			}
-			if attrs[2].liveOutRegs&regMaskBit(mv.Dst) != 0 {
+			if attrs[2].LiveOutRegs&regMaskBit(mv.Dst) != 0 {
 				return nil, false
 			}
 			diff := s2.Offset - s1.Offset
@@ -939,15 +939,15 @@ var rewriteRules = []superoptRule{
 			if !ok {
 				return nil, false
 			}
-			baseAttr := attrs[1].regs[s1.Dst]
-			if baseAttr.class == VerifierContextPointer {
+			baseAttr := attrs[1].Regs[s1.Dst]
+			if baseAttr.Class == VerifierContextPointer {
 				return nil, false
 			}
-			if baseAttr.class == VerifierStackPointer {
-				if !baseAttr.offsetKnown || (int64(baseAttr.offset)+int64(minOff))%8 != 0 {
+			if baseAttr.Class == VerifierStackPointer {
+				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(minOff))%8 != 0 {
 					return nil, false
 				}
-			} else if alignAfterAdd(baseAttr.align, int64(minOff)) < 8 {
+			} else if alignAfterAdd(baseAttr.Align, int64(minOff)) < 8 {
 				return nil, false
 			}
 			return asm.Instructions{asm.StoreImm(s1.Dst, minOff, int64(packed), mergedSize)}, true
@@ -965,7 +965,7 @@ var rewriteRules = []superoptRule{
 			if a.Dst != b.Dst || a.Constant != 32 || b.Constant != 32 {
 				return nil, false
 			}
-			if attrs[0].regs[a.Dst].isPointer() {
+			if attrs[0].Regs[a.Dst].IsPointer() {
 				return nil, false
 			}
 			return asm.Instructions{asm.Mov.Reg32(a.Dst, a.Dst)}, true
@@ -1009,11 +1009,11 @@ type sliceMemKey struct {
 }
 
 func sliceMemKeyFor(inst asm.Instruction) (sliceMemKey, bool) {
-	eff := currentBPF.instructions.effect(inst)
-	if eff.isMemoryStore && !eff.isAtomic {
+	eff := currentBPF.Instructions.Effect(inst)
+	if eff.IsMemoryStore && !eff.IsAtomic {
 		return sliceMemKey{isMem: true, reg: inst.Dst, off: inst.Offset, size: inst.OpCode.Size()}, true
 	}
-	if eff.writesDst && inst.Dst <= asm.R9 {
+	if eff.WritesDst && inst.Dst <= asm.R9 {
 		return sliceMemKey{reg: inst.Dst}, true
 	}
 	return sliceMemKey{}, false
@@ -1194,7 +1194,7 @@ func recomposeSlices(slices []superoptSlice, coreSymbols map[string]bool) (asm.I
 	lastMem := -1
 	for i := range n {
 		inst := nodes[i].inst
-		eff := currentBPF.instructions.effect(inst)
+		eff := currentBPF.Instructions.Effect(inst)
 		rm := insnReadMask(inst)
 		wm := insnWriteMask(inst)
 		for r := asm.R0; r <= asm.R10; r++ {
@@ -1211,8 +1211,8 @@ func recomposeSlices(slices []superoptSlice, coreSymbols map[string]bool) (asm.I
 			}
 		}
 		sym := inst.Symbol()
-		isBarrier := eff.isMemoryLoad || eff.isMemoryStore || eff.isAtomic || eff.isCall ||
-			eff.isBranch || eff.isJump || eff.isExit || (sym != "" && coreSymbols[sym])
+		isBarrier := eff.IsMemoryLoad || eff.IsMemoryStore || eff.IsAtomic || eff.IsCall ||
+			eff.IsBranch || eff.IsJump || eff.IsExit || (sym != "" && coreSymbols[sym])
 		if isBarrier {
 			if lastMem >= 0 {
 				addEdge(lastMem, i)
@@ -1408,13 +1408,13 @@ func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []insn
 		if inst.OpCode != pat.op || inst.Offset != 0 && !pat.hasRelOff {
 			return nil, false
 		}
-		eff := currentBPF.instructions.effect(inst)
-		if eff.readsDst || eff.writesDst {
+		eff := currentBPF.Instructions.Effect(inst)
+		if eff.ReadsDst || eff.WritesDst {
 			if !bindReg(pat.dst, inst.Dst) {
 				return nil, false
 			}
 		}
-		if eff.readsSrc || eff.writesSrc {
+		if eff.ReadsSrc || eff.WritesSrc {
 			if !bindReg(pat.src, inst.Src) {
 				return nil, false
 			}
@@ -1451,16 +1451,16 @@ func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []insn
 		}
 		r := regBind[ar]
 		bit := uint16(1) << uint(ar)
-		if pre.scalarOnlyMask&bit != 0 && attrs[0].regs[r].isPointer() {
+		if pre.scalarOnlyMask&bit != 0 && attrs[0].Regs[r].IsPointer() {
 			return nil, false
 		}
-		if pre.forbidCtx && attrs[0].regs[r].class == VerifierContextPointer {
+		if pre.forbidCtx && attrs[0].Regs[r].Class == VerifierContextPointer {
 			return nil, false
 		}
-		if pre.deadOutMask&bit != 0 && lastAttr.liveOutRegs&regMaskBit(r) != 0 {
+		if pre.deadOutMask&bit != 0 && lastAttr.LiveOutRegs&regMaskBit(r) != 0 {
 			return nil, false
 		}
-		if pre.requireUpper32Z&bit != 0 && !attrs[0].regs[r].bits.isUpper32Zero() {
+		if pre.requireUpper32Z&bit != 0 && !attrs[0].Regs[r].Bits.IsUpper32Zero() {
 			return nil, false
 		}
 	}
@@ -1498,8 +1498,8 @@ func applySuperopt(insns asm.Instructions, attrs []insnAttr, coreSymbols map[str
 // isSuperoptBlockBarrier reports whether inst terminates a straight-line basic
 // block for EPSO slice extraction and recomposition.
 func isSuperoptBlockBarrier(inst asm.Instruction, coreSymbols map[string]bool) bool {
-	eff := currentBPF.instructions.effect(inst)
-	if eff.isBranch || eff.isJump || eff.isExit || eff.isCall || eff.isAtomic {
+	eff := currentBPF.Instructions.Effect(inst)
+	if eff.IsBranch || eff.IsJump || eff.IsExit || eff.IsCall || eff.IsAtomic {
 		return true
 	}
 	if sym := inst.Symbol(); sym != "" && coreSymbols[sym] {
@@ -1593,10 +1593,10 @@ func applySuperoptBlockSlices(block asm.Instructions, attrs []insnAttr, coreSymb
 				break
 			}
 			inSlice[idx] = true
-			eff := currentBPF.instructions.effect(block[idx])
+			eff := currentBPF.Instructions.Effect(block[idx])
 			slReadMask |= insnReadMask(block[idx])
 			slWriteMask |= insnWriteMask(block[idx])
-			if eff.isMemoryLoad || eff.isMemoryStore {
+			if eff.IsMemoryLoad || eff.IsMemoryStore {
 				slHasMem = true
 			}
 		}
@@ -1609,14 +1609,14 @@ func applySuperoptBlockSlices(block asm.Instructions, attrs []insnAttr, coreSymb
 			if inSlice[j] {
 				continue
 			}
-			eff := currentBPF.instructions.effect(block[j])
+			eff := currentBPF.Instructions.Effect(block[j])
 			rm := insnReadMask(block[j])
 			wm := insnWriteMask(block[j])
 			if (rm&slWriteMask) != 0 || (wm&(slReadMask|slWriteMask)) != 0 {
 				interferes = true
 				break
 			}
-			if slHasMem && (eff.isMemoryLoad || eff.isMemoryStore) {
+			if slHasMem && (eff.IsMemoryLoad || eff.IsMemoryStore) {
 				interferes = true
 				break
 			}
@@ -1728,7 +1728,7 @@ func applySuperoptContiguous(insns asm.Instructions, attrs []insnAttr, coreSymbo
 				winAttrs := attrs[i : i+wLen]
 				if rule.scalarOnly {
 					r := window[0].Dst
-					if r <= asm.R10 && winAttrs[0].regs[r].isPointer() {
+					if r <= asm.R10 && winAttrs[0].Regs[r].IsPointer() {
 						continue
 					}
 				}

@@ -43,7 +43,9 @@ package internal
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"debug/elf"
+	"encoding/hex"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -1368,4 +1370,128 @@ func validateCiliumProgramsObject(object []byte, want map[string]*ebpf.ProgramSp
 
 func mapNames(specs map[string]*ebpf.MapSpec) []string {
 	return slices.Sorted(stdmaps.Keys(specs))
+}
+
+type ELFSectionInfo struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Size uint64 `json:"size"`
+}
+
+// ELFProgramInfo describes a loadable BPF entry recovered by Cilium's ELF
+// reader. Its instruction metrics cover the entry and its linked subprograms.
+type ELFProgramInfo struct {
+	Name             string `json:"name"`
+	Section          string `json:"section"`
+	ProgramType      string `json:"programType"`
+	Instructions     int    `json:"instructions"`
+	InstructionSlots uint64 `json:"instructionSlots"`
+	// RegisterMoves counts register-to-register MOV32 and MOV64.
+	RegisterMoves int `json:"registerMoves"`
+	// FramePointerLoads and FramePointerStores count memory operations with
+	// R10 as the direct base. Atomic read-modify-write counts as a store.
+	FramePointerLoads  int                     `json:"framePointerLoads"`
+	FramePointerStores int                     `json:"framePointerStores"`
+	Capabilities       []CapabilityRequirement `json:"capabilities,omitempty"`
+}
+
+func (info *ELFProgramInfo) measureInstructions(instructions asm.Instructions) {
+	info.Instructions = len(instructions)
+	info.InstructionSlots = instructions.Size() / asm.InstructionSize
+	// Cilium encodes load-acquire in the atomic store class, with the
+	// memory base in Src like other loads.
+	loadAcquire := asm.LoadAcquire(asm.R0, asm.R0, asm.Word, 0).OpCode.AtomicOp()
+	for _, instruction := range instructions {
+		opcode := instruction.OpCode
+		if opcode.ALUOp() == asm.Mov && opcode.Source() == asm.RegSource {
+			info.RegisterMoves++
+		}
+		class, mode := opcode.Class(), opcode.Mode()
+		switch {
+		case class == asm.LdXClass && (mode == asm.MemMode || mode == asm.MemSXMode),
+			opcode.AtomicOp() == loadAcquire:
+			if instruction.Src == asm.R10 {
+				info.FramePointerLoads++
+			}
+		case class == asm.StClass && mode == asm.MemMode,
+			class == asm.StXClass && (mode == asm.MemMode || mode == asm.AtomicMode):
+			if instruction.Dst == asm.R10 {
+				info.FramePointerStores++
+			}
+		}
+	}
+}
+
+// ELFMapInfo describes one map definition recovered from the object.
+type ELFMapInfo struct {
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	KeySize    uint32 `json:"keySize"`
+	ValueSize  uint32 `json:"valueSize"`
+	MaxEntries uint32 `json:"maxEntries"`
+}
+
+// ELFInspection is a structural summary of an object; it does not claim that
+// any kernel accepted or executed the object.
+type ELFInspection struct {
+	ELFSHA256 string           `json:"elfSHA256"`
+	BTFSHA256 string           `json:"btfSHA256,omitempty"`
+	Sections  []ELFSectionInfo `json:"sections"`
+	Programs  []ELFProgramInfo `json:"programs"`
+	Maps      []ELFMapInfo     `json:"maps"`
+}
+
+func sha256Hex(contents []byte) string {
+	digest := sha256.Sum256(contents)
+	return hex.EncodeToString(digest[:])
+}
+
+// InspectELF parses an object with both the standard ELF reader and Cilium's
+// collection parser, then reports sections, entries, maps, and digests.
+func InspectELF(object []byte) (ELFInspection, error) {
+	file, err := elf.NewFile(bytes.NewReader(object))
+	if err != nil {
+		return ELFInspection{}, WrapError("ruraq: parse ELF", err)
+	}
+	defer func() { _ = file.Close() }()
+	inspection := ELFInspection{ELFSHA256: sha256Hex(object)}
+	if section := file.Section(".BTF"); section != nil {
+		contents, err := section.Data()
+		if err != nil {
+			return ELFInspection{}, WrapError("ruraq: read ELF .BTF section", err)
+		}
+		inspection.BTFSHA256 = sha256Hex(contents)
+	}
+	for _, section := range file.Sections {
+		inspection.Sections = append(inspection.Sections, ELFSectionInfo{
+			Name: section.Name,
+			Type: section.Type.String(),
+			Size: section.Size,
+		})
+	}
+	collection, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		return ELFInspection{}, WrapError("ruraq: parse BPF collection from ELF", err)
+	}
+	for name, program := range collection.Programs {
+		info := ELFProgramInfo{
+			Name: name, Section: program.SectionName, ProgramType: ProgramTypeName(program.Type),
+			Capabilities: RequirementsForProgram(program, collection.Maps),
+		}
+		info.measureInstructions(program.Instructions)
+		inspection.Programs = append(inspection.Programs, info)
+	}
+	sort.Slice(inspection.Programs, func(i, j int) bool { return inspection.Programs[i].Name < inspection.Programs[j].Name })
+	for name, spec := range collection.Maps {
+		if spec == nil {
+			continue
+		}
+		inspection.Maps = append(inspection.Maps, ELFMapInfo{
+			Name: name, Type: spec.Type.String(), KeySize: spec.KeySize,
+			ValueSize: spec.ValueSize, MaxEntries: spec.MaxEntries,
+		})
+	}
+	sort.Slice(inspection.Maps, func(i, j int) bool { return inspection.Maps[i].Name < inspection.Maps[j].Name })
+	sort.Slice(inspection.Sections, func(i, j int) bool { return inspection.Sections[i].Name < inspection.Sections[j].Name })
+	return inspection, nil
 }

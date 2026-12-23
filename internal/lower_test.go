@@ -328,11 +328,11 @@ func TestVerifyEmittedInstructionsK2SafetyRules(t *testing.T) {
 	if len(attrs) != len(valid) {
 		t.Fatalf("len(attrs) = %d, want %d", len(attrs), len(valid))
 	}
-	if attrs[0].regs[asm.R1].class != VerifierContextPointer || attrs[0].regs[asm.R10].class != VerifierStackPointer {
-		t.Fatalf("entry attrs = R1:%v R10:%v, want Context/Stack", attrs[0].regs[asm.R1].class, attrs[0].regs[asm.R10].class)
+	if attrs[0].Regs[asm.R1].Class != VerifierContextPointer || attrs[0].Regs[asm.R10].Class != VerifierStackPointer {
+		t.Fatalf("entry attrs = R1:%v R10:%v, want Context/Stack", attrs[0].Regs[asm.R1].Class, attrs[0].Regs[asm.R10].Class)
 	}
-	if attrs[1].liveOutRegs&regMaskBit(asm.R0) == 0 {
-		t.Fatalf("expected R0 live-out before Return, got mask %#x", attrs[1].liveOutRegs)
+	if attrs[1].LiveOutRegs&regMaskBit(asm.R0) == 0 {
+		t.Fatalf("expected R0 live-out before Return, got mask %#x", attrs[1].LiveOutRegs)
 	}
 
 	negatives := []struct {
