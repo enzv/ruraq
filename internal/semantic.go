@@ -1264,6 +1264,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if _, slice := types.Unalias(instruction.Type).Underlying().(*types.Slice); slice {
 			if _, fixed := analysis.dynamicPhiSlicesIR[instruction]; !fixed {
 				proof, proven := semanticStaticSlicePhiProofIR(function, instruction, analysis, make(map[*InstructionIR]bool))
+				if !proven {
+					proof, proven = mergeDynamicSlicePhiProofIR(function.Value(instruction.ID), analysis, make(map[ValueID]bool))
+				}
 				if proven {
 					analysis.dynamicPhiSlicesIR[instruction] = proof
 				}
@@ -1734,6 +1737,11 @@ func validateSemanticAppendCallIR(instruction *InstructionIR, analysis *function
 	resultSlice, resultIsSlice := types.Unalias(result.Type).Underlying().(*types.Slice)
 	if !baseIsSlice || !resultIsSlice || !types.Identical(types.Unalias(baseSlice.Elem()), types.Unalias(resultSlice.Elem())) || !isScalar(baseSlice.Elem()) {
 		return FormatError("built-in append requires a supported scalar slice element type")
+	}
+	if analysis != nil {
+		if _, ok := analysis.dynamicAppendBoundsIR[instruction]; ok {
+			return nil
+		}
 	}
 	proof, proven := dynamicSliceProofForValueIR(result, analysis)
 	if !proven || proof.backing == NoValue || proof.element == nil ||

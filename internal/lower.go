@@ -9182,8 +9182,9 @@ func (b *backend) lowerBuiltinAppend(call *InstructionIR) error {
 }
 
 func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendProofIR) error {
-	if call == nil || call.Call == nil || proof.appendSize <= 0 || (!proof.fromSlice && len(call.Call.Args) != int(proof.appendSize)+1) ||
-		(proof.fromSlice && len(call.Call.Args) != 2) ||
+	if call == nil || call.Call == nil || proof.appendSize <= 0 ||
+		(!proof.fromSlice && !proof.fromString && len(call.Call.Args) != int(proof.appendSize)+1) ||
+		((proof.fromSlice || proof.fromString) && len(call.Call.Args) != 2) ||
 		!proof.base.length.min.IsInt64() || !proof.base.length.max.IsInt64() {
 		return FormatError("dynamic append has an invalid no-growth proof")
 	}
@@ -9199,6 +9200,12 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 	base := call.Call.Args[0]
 	minimum := proof.base.length.min.Int64()
 	maximum := proof.base.length.max.Int64()
+	if proof.needsCapCheck {
+		maxAllowed := proof.base.capacityUpper - proof.appendSize
+		if maximum > maxAllowed {
+			maximum = maxAllowed
+		}
+	}
 	if minimum < 0 || maximum < minimum || maximum >= proof.base.capacityUpper ||
 		maximum > math.MaxInt32 || stride > math.MaxInt16 ||
 		(maximum+proof.appendSize)*stride > math.MaxInt16 {
@@ -9207,15 +9214,34 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 	if err := b.loadSliceDescriptorIR(base, "len", asm.R2); err != nil {
 		return err
 	}
+	done := b.newLabel("append_done")
+	if proof.needsCapCheck {
+		if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
+			return err
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R4, asm.R2),
+			asm.Add.Imm(asm.R4, int32(proof.appendSize)),
+			asm.JGT.Reg(asm.R4, asm.R0, done),
+			asm.JGT.Imm(asm.R4, int32(proof.base.capacityUpper), done),
+		)
+	}
 	_ = b.loadIR(base, asm.R1)
 	if proof.fromSlice {
 		_ = b.loadIR(call.Call.Args[1], asm.R3)
 	}
-	done := b.newLabel("append_done")
 	for length := minimum; length <= maximum; length++ {
 		next := b.newLabel("append_next")
 		b.emit(asm.JNE.Imm(asm.R2, int32(length), next))
-		if proof.fromSlice {
+		if proof.fromString {
+			for index := int64(0); index < proof.appendSize; index++ {
+				destinationOffset := (length + index) * stride
+				if destinationOffset < 0 || destinationOffset > math.MaxInt16 {
+					return FormatError("dynamic append element exceeds the stack addressing range")
+				}
+				b.emit(asm.StoreImm(asm.R1, int16(destinationOffset), int64(proof.stringVal[index]), asm.Byte))
+			}
+		} else if proof.fromSlice {
 			for index := int64(0); index < proof.appendSize; index++ {
 				sourceOffset := index * stride
 				destinationOffset := (length + index) * stride

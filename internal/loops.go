@@ -70,6 +70,9 @@ func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Block
 		if plan, ok := planBodyIndexProgressLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
+		if plan, ok := planDescendingBoundedLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
 		if plan, ok := planProgressBreakLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
@@ -261,6 +264,105 @@ type loopInductionPlan struct {
 	condition token.Token
 	step      *big.Int
 	bound     *big.Int
+}
+
+func planDescendingBoundedLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	step, postObj, ok := loopPostStep(loop.Post, info)
+	if !ok || postObj == nil || step.Cmp(big.NewInt(-1)) != 0 || !isInteger(postObj.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	if loop.Init != nil {
+		switch initStmt := loop.Init.(type) {
+		case *ast.IncDecStmt:
+			if id, ok := unparen(initStmt.X).(*ast.Ident); !ok || info.Uses[id] != postObj {
+				return sourceLoopPlan{}, false
+			}
+		case *ast.AssignStmt:
+			if len(initStmt.Lhs) != 1 {
+				return sourceLoopPlan{}, false
+			}
+			id, ok := initStmt.Lhs[0].(*ast.Ident)
+			if !ok {
+				return sourceLoopPlan{}, false
+			}
+			initObj := info.Defs[id]
+			if initObj == nil {
+				initObj = info.Uses[id]
+			}
+			if initObj != postObj {
+				return sourceLoopPlan{}, false
+			}
+		default:
+			return sourceLoopPlan{}, false
+		}
+	}
+	if loopWritesOrEscapesObject(loop.Body, info, postObj) {
+		return sourceLoopPlan{}, false
+	}
+	// Check loop.Cond for `postObj >= bound` or `postObj > bound` (including
+	// inside a top-level `&&` conjunction) where bound is constant or immutable.
+	var matchesCond func(expr ast.Expr) bool
+	matchesCond = func(expr ast.Expr) bool {
+		bin, ok := unparen(expr).(*ast.BinaryExpr)
+		if !ok {
+			return false
+		}
+		if bin.Op == token.LAND {
+			return matchesCond(bin.X) || matchesCond(bin.Y)
+		}
+		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
+		ident, ok := lhs.(*ast.Ident)
+		if !ok || info.Uses[ident] != postObj {
+			ident, ok = rhs.(*ast.Ident)
+			if !ok || info.Uses[ident] != postObj {
+				return false
+			}
+			rhs = lhs
+			op = reverseComparison(op)
+		}
+		if op != token.GEQ && op != token.GTR {
+			return false
+		}
+		if _, ok := constantInteger(rhs, info); ok {
+			return true
+		}
+		if bID, ok := rhs.(*ast.Ident); ok {
+			if bObj := info.Uses[bID]; bObj != nil && bObj != postObj && !loopWritesOrEscapesObject(loop.Body, info, bObj) {
+				return true
+			}
+		}
+		return false
+	}
+	if !matchesCond(loop.Cond) {
+		return sourceLoopPlan{}, false
+	}
+	return sourceLoopPlan{}, true
+}
+
+func isShrinkingSliceExpr(expr ast.Expr, target types.Object, info *types.Info) bool {
+	sl, ok := unparen(expr).(*ast.SliceExpr)
+	if !ok || sl.Low == nil {
+		return false
+	}
+	baseID, ok := unparen(sl.X).(*ast.Ident)
+	if !ok || info.Uses[baseID] != target {
+		return false
+	}
+	if c, ok := constantInteger(sl.Low, info); ok && c.Sign() > 0 {
+		return true
+	}
+	if bin, ok := unparen(sl.Low).(*ast.BinaryExpr); ok && bin.Op == token.ADD {
+		if c, ok := constantInteger(bin.Y, info); ok && c.Sign() > 0 {
+			return true
+		}
+		if c, ok := constantInteger(bin.X, info); ok && c.Sign() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (loopInductionPlan, bool) {
@@ -1257,10 +1359,33 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 		case token.GEQ:
 			if c, ok := constantInteger(rhs, info); ok && c.Sign() >= 0 {
 				cands = append(cands, cand{obj: obj, ascending: false})
+			} else if bID, ok := rhs.(*ast.Ident); ok {
+				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !loopWritesOrEscapesObject(loop.Body, info, bObj) {
+					cands = append(cands, cand{obj: obj, ascending: false})
+				}
 			}
 		case token.GTR:
 			if c, ok := constantInteger(rhs, info); ok && c.Cmp(big.NewInt(-1)) >= 0 {
 				cands = append(cands, cand{obj: obj, ascending: false})
+			} else if bID, ok := rhs.(*ast.Ident); ok {
+				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !loopWritesOrEscapesObject(loop.Body, info, bObj) {
+					cands = append(cands, cand{obj: obj, ascending: false})
+				}
+			}
+		}
+	}
+	if loop.Cond == nil && len(loop.Body.List) >= 2 {
+		// Unconditional loop whose final statement strictly shrinks a slice or
+		// string (e.g. `name = name[i+1:]` in io/fs.ValidPath) with a break or
+		// return exit in the body.
+		if as, ok := loop.Body.List[len(loop.Body.List)-1].(*ast.AssignStmt); ok && as.Tok == token.ASSIGN && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+			if lhsID, ok := as.Lhs[0].(*ast.Ident); ok {
+				if targetObj := info.Uses[lhsID]; targetObj != nil && isShrinkingSliceExpr(as.Rhs[0], targetObj, info) {
+					prefix := &ast.BlockStmt{List: loop.Body.List[:len(loop.Body.List)-1]}
+					if !loopWritesOrEscapesObject(prefix, info, targetObj) && !stmtHasContinue(prefix) {
+						return sourceLoopPlan{}, true
+					}
+				}
 			}
 		}
 	}

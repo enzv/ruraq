@@ -1211,7 +1211,7 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 				Tok: token.VAR,
 				Specs: []ast.Spec{&ast.ValueSpec{
 					Names: []*ast.Ident{ast.NewIdent(name)},
-					Type:  &ast.ArrayType{Len: &ast.BasicLit{Kind: token.INT, Value: "16"}, Elt: elemTypeExpr},
+					Type:  &ast.ArrayType{Len: &ast.BasicLit{Kind: token.INT, Value: "32"}, Elt: elemTypeExpr},
 				}},
 			},
 		})
@@ -1220,7 +1220,7 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 			Tok: token.ASSIGN,
 			Rhs: []ast.Expr{elemVal},
 		})
-		return &ast.SliceExpr{X: ast.NewIdent(name)}, true
+		return &ast.SliceExpr{X: ast.NewIdent(name), High: &ast.BasicLit{Kind: token.INT, Value: "4"}}, true
 	case *types.Array:
 		if t.Len() < 0 || t.Len() > 64 {
 			return nil, false
@@ -1623,7 +1623,7 @@ func TestBuildStdlibAuditProbe(t *testing.T) {
 		wantNoBin  bool
 	}{
 		{"math/bits", "Add32", []string{"binary.LittleEndian.Uint32", "target.Add32("}, false},
-		{"bytes", "Equal", []string{"target.Equal(", "b1[:]", "b2[:]"}, true},
+		{"bytes", "Equal", []string{"target.Equal(", "b1[:4]", "b2[:4]"}, true},
 		{"strings", "HasPrefix", []string{"string(b1[:])", "target.HasPrefix("}, true},
 		{"slices", "Equal", []string{"target.Equal[[]uint32, uint32]("}, false},
 		{"cmp", "Or", []string{"target.Or[uint32]("}, false},

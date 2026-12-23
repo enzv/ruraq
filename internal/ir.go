@@ -3373,9 +3373,35 @@ func canInlineCalleeIR(caller, callee *FunctionIR, call *InstructionIR, callSite
 // ABI restriction (cross-package or generic slice-returning callees,
 // cross-package/generic non-variadic slice-parameter helpers, or same-package
 // slice helpers receiving a package-global read-only slice).
+func calleeHasStaticFuncArgIR(caller, callee *FunctionIR, call *InstructionIR) bool {
+	if caller == nil || callee == nil || call == nil || call.Call == nil || len(call.Call.Args) != len(callee.Params) {
+		return false
+	}
+	for i, pID := range callee.Params {
+		pv := callee.Value(pID)
+		if pv == nil || pv.Type == nil {
+			continue
+		}
+		if _, isSig := types.Unalias(pv.Type).Underlying().(*types.Signature); !isSig {
+			continue
+		}
+		av := caller.Value(call.Call.Args[i])
+		if av == nil {
+			continue
+		}
+		if av.Kind == ValFunc && av.Callee != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *InstructionIR) bool {
 	if caller == nil || callee == nil {
 		return false
+	}
+	if calleeHasStaticFuncArgIR(caller, callee, call) {
+		return true
 	}
 	crossOrGeneric := caller.PkgPath != callee.PkgPath || len(callee.TypeArgs) > 0
 	hasGlobalSliceArg := false
@@ -4026,6 +4052,12 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			if !isInlineSafeNonSliceParamTypeIR(pv.Type) {
 				return false
 			}
+		} else if _, isSig := types.Unalias(pv.Type).Underlying().(*types.Signature); isSig {
+			av := caller.Value(call.Call.Args[k])
+			isStaticFunc := av != nil && av.Kind == ValFunc && av.Callee != nil
+			if !isStaticFunc {
+				return false
+			}
 		} else if !isInlineSafeParamTypeIR(pv.Type) {
 			return false
 		}
@@ -4084,7 +4116,16 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 					return false
 				}
 				if inst.Call.StaticCallee == nil && inst.Call.StaticExt == nil && inst.Call.Builtin == "" {
-					return false
+					isFuncParam := false
+					for _, pID := range callee.Params {
+						if pID == inst.Call.Value {
+							isFuncParam = true
+							break
+						}
+					}
+					if !isFuncParam {
+						return false
+					}
 				}
 			}
 		}
@@ -4390,6 +4431,23 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 			if oldInst.Call != nil {
 				cc := *oldInst.Call
 				cc.Value = mapVal(oldInst.Call.Value)
+				if cc.StaticCallee == nil && cc.StaticExt == nil && cc.Builtin == "" && !cc.IsInvoke && cc.Value != NoValue {
+					if target := caller.Value(cc.Value); target != nil {
+						if target.Kind == ValFunc && target.Callee != nil {
+							cc.StaticCallee = target.Callee
+							cc.StaticTargets = []*FunctionIR{target.Callee}
+							cc.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
+							cc.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+						} else if target.Def != nil && target.Def.Operation == IROpMakeClosure && len(target.Def.Args) > 0 {
+							if fnVal := caller.Value(target.Def.Args[0]); fnVal != nil && fnVal.Kind == ValFunc && fnVal.Callee != nil {
+								cc.StaticCallee = fnVal.Callee
+								cc.StaticTargets = []*FunctionIR{fnVal.Callee}
+								cc.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
+								cc.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+							}
+						}
+					}
+				}
 				if len(oldInst.Call.Args) > 0 {
 					cc.Args = make([]ValueID, len(oldInst.Call.Args))
 					for k, a := range oldInst.Call.Args {

@@ -141,7 +141,7 @@ func planFunctionValueParametersIR(module *ModuleIR) (map[*ValueIR]FunctionParam
 				}
 				incoming = true
 				argument := edge.Caller.Value(edge.Arguments[index])
-				candidate, external, captures, ok := resolveCallbackArgumentIR(argument)
+				candidate, external, captures, ok := resolveForwardedCallbackArgumentIR(module, reachable, argument, make(map[*ValueIR]bool))
 				var signature *types.Signature
 				if candidate != nil {
 					signature = candidate.Signature
@@ -176,13 +176,30 @@ func planFunctionValueParametersIR(module *ModuleIR) (map[*ValueIR]FunctionParam
 			}
 
 			calls := make([]*InstructionIR, 0, len(parameter.Users))
+			forwarded := false
 			for _, user := range parameter.Users {
-				if user == nil || user.Operation != IROpCall || user.Call == nil || user.Call.IsInvoke || user.Call.Value != parameter.ID {
-					return nil, FormatError("ruraq: callback parameter %s in %s is used outside a direct synchronous call", parameter.Name, function.RelName)
+				if user != nil && user.Operation == IROpCall && user.Call != nil && !user.Call.IsInvoke {
+					if user.Call.Value == parameter.ID {
+						calls = append(calls, user)
+						continue
+					}
+					if user.Call.StaticCallee != nil {
+						isArg := false
+						for _, a := range user.Call.Args {
+							if a == parameter.ID {
+								isArg = true
+								break
+							}
+						}
+						if isArg {
+							forwarded = true
+							continue
+						}
+					}
 				}
-				calls = append(calls, user)
+				return nil, FormatError("ruraq: callback parameter %s in %s is used outside a direct synchronous call", parameter.Name, function.RelName)
 			}
-			if len(calls) == 0 {
+			if len(calls) == 0 && !forwarded {
 				return nil, FormatError("ruraq: callback parameter %s in %s is never called", parameter.Name, function.RelName)
 			}
 
@@ -308,6 +325,56 @@ func callbackPlanningReachableFunctions(module *ModuleIR) map[*FunctionIR]bool {
 		}
 	}
 	return reachable
+}
+
+func resolveForwardedCallbackArgumentIR(module *ModuleIR, reachable map[*FunctionIR]bool, value *ValueIR, seen map[*ValueIR]bool) (*FunctionIR, *ExternalFunc, []*ValueIR, bool) {
+	if value == nil || seen[value] {
+		return nil, nil, nil, false
+	}
+	if value.Kind != ValParam || value.Function == nil {
+		return resolveCallbackArgumentIR(value)
+	}
+	seen[value] = true
+	paramIdx := -1
+	for i, pid := range value.Function.Params {
+		if pid == value.ID {
+			paramIdx = i
+			break
+		}
+	}
+	if paramIdx < 0 {
+		return nil, nil, nil, false
+	}
+	var target *FunctionIR
+	var extTarget *ExternalFunc
+	var captures []*ValueIR
+	incoming := false
+	for _, edge := range module.CallEdges {
+		if edge == nil || edge.Callee != value.Function || edge.Kind != CallDirect || paramIdx >= len(edge.Arguments) || edge.Caller == nil || !reachable[edge.Caller] {
+			continue
+		}
+		incoming = true
+		c, e, caps, ok := resolveForwardedCallbackArgumentIR(module, reachable, edge.Caller.Value(edge.Arguments[paramIdx]), seen)
+		if !ok {
+			return nil, nil, nil, false
+		}
+		if e != nil {
+			if target != nil || (extTarget != nil && !sameExternalFunctionIR(extTarget, e)) {
+				return nil, nil, nil, false
+			}
+			extTarget = e
+			continue
+		}
+		if extTarget != nil || c == nil || (target != nil && target != c) {
+			return nil, nil, nil, false
+		}
+		target = c
+		captures = caps
+	}
+	if !incoming || (target == nil && extTarget == nil) {
+		return nil, nil, nil, false
+	}
+	return target, extTarget, captures, true
 }
 
 func resolveCallbackArgumentIR(value *ValueIR) (*FunctionIR, *ExternalFunc, []*ValueIR, bool) {

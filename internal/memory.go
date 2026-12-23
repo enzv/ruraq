@@ -592,9 +592,33 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 	if err := b.loadIR(base.ID, asm.R0); err != nil {
 		return err
 	}
-	offset := proof.low.min.Int64() * stride
-	if offset != 0 {
-		b.emit(asm.Add.Imm(asm.R0, int32(offset)))
+	if slice.Args[1] != NoValue && proof.low.min.Cmp(proof.low.max) != 0 {
+		low := b.irValue(slice.Args[1])
+		if low == nil {
+			return FormatError("dynamic slice low bound is missing from module IR")
+		}
+		if err := b.loadIR(low.ID, asm.R1); err != nil {
+			return err
+		}
+		b.normalize(asm.R1, low.Type)
+		oob := b.valueLabelIR(slice.ID, "slice_low_oob")
+		done := b.valueLabelIR(slice.ID, "slice_low_ok")
+		if isSigned(low.Type) {
+			b.emit(asm.JSLT.Imm(asm.R1, 0, oob))
+		}
+		b.emit(asm.JGT.Imm(asm.R1, int32(proof.capacityUpper), oob))
+		if stride != 1 {
+			b.emit(asm.Mul.Imm(asm.R1, int32(stride)))
+		}
+		b.emit(asm.Add.Reg(asm.R0, asm.R1), asm.Ja.Label(done))
+		b.mark(oob)
+		b.emit(asm.Mov.Imm(asm.R1, 0))
+		b.mark(done)
+	} else {
+		offset := proof.low.min.Int64() * stride
+		if offset != 0 {
+			b.emit(asm.Add.Imm(asm.R0, int32(offset)))
+		}
 	}
 	if err := b.storeIR(slice.ID, asm.R0); err != nil {
 		return err
@@ -2144,10 +2168,20 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 	var merged dynamicSliceProofIR
 	hasNonNil := false
 	hasNil := false
+	hasSelfShrink := false
+	hasSelfAppend := false
 	for _, edge := range value.Def.PhiEdges {
 		incoming := value.Function.Value(edge.Value)
 		if incoming != nil && incoming.IsNil() {
 			hasNil = true
+			continue
+		}
+		if incoming != nil && isSelfShrinkingSubsequenceIR(incoming, value, make(map[*ValueIR]bool)) {
+			hasSelfShrink = true
+			continue
+		}
+		if incoming != nil && isSelfAppendingSliceIR(incoming, value, make(map[*ValueIR]bool)) {
+			hasSelfAppend = true
 			continue
 		}
 		proof, ok := dynamicSliceProofForValueSeenIR(incoming, analysis, visiting)
@@ -2162,13 +2196,11 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 			hasNonNil = true
 			continue
 		}
-		if merged.backing != proof.backing || !types.Identical(types.Unalias(merged.element), types.Unalias(proof.element)) ||
-			merged.startOffset.min == nil || merged.startOffset.max == nil ||
-			merged.startOffset.min.Cmp(merged.startOffset.max) != 0 || proof.startOffset.min.Cmp(proof.startOffset.max) != 0 ||
-			merged.startOffset.min.Cmp(proof.startOffset.min) != 0 ||
-			merged.backingEnd.min.Cmp(proof.backingEnd.min) != 0 || merged.backingEnd.max.Cmp(proof.backingEnd.max) != 0 {
+		if merged.backing != proof.backing || !types.Identical(types.Unalias(merged.element), types.Unalias(proof.element)) {
 			return dynamicSliceProofIR{}, false
 		}
+		merged.startOffset = integerRange{min: minBig(merged.startOffset.min, proof.startOffset.min), max: maxBig(merged.startOffset.max, proof.startOffset.max)}
+		merged.backingEnd = integerRange{min: minBig(merged.backingEnd.min, proof.backingEnd.min), max: maxBig(merged.backingEnd.max, proof.backingEnd.max)}
 		merged.low = integerRange{min: minBig(merged.low.min, proof.low.min), max: maxBig(merged.low.max, proof.low.max)}
 		merged.length = integerRange{min: minBig(merged.length.min, proof.length.min), max: maxBig(merged.length.max, proof.length.max)}
 		merged.capacity = integerRange{min: minBig(merged.capacity.min, proof.capacity.min), max: maxBig(merged.capacity.max, proof.capacity.max)}
@@ -2177,11 +2209,43 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 	if !hasNonNil {
 		return dynamicSliceProofIR{}, false
 	}
-	if hasNil {
+	if hasNil || hasSelfShrink {
 		merged.length.min = new(big.Int)
 		merged.capacity.min = new(big.Int)
+		if hasSelfShrink && merged.backingEnd.max != nil {
+			merged.startOffset.max = new(big.Int).Set(merged.backingEnd.max)
+		}
+	}
+	if hasSelfAppend && merged.capacity.max != nil {
+		merged.length.max = new(big.Int).Set(merged.capacity.max)
 	}
 	return merged, true
+}
+
+func isSelfAppendingSliceIR(candidate, target *ValueIR, seen map[*ValueIR]bool) bool {
+	if candidate == nil || target == nil || candidate.Function == nil || seen[candidate] {
+		return false
+	}
+	if candidate == target {
+		return true
+	}
+	seen[candidate] = true
+	if candidate.Def == nil {
+		return false
+	}
+	switch candidate.Def.Operation {
+	case IROpCall:
+		if candidate.Def.Call != nil && candidate.Def.Call.Builtin == "append" && len(candidate.Def.Call.Args) >= 1 {
+			return isSelfAppendingSliceIR(candidate.Function.Value(candidate.Def.Call.Args[0]), target, seen)
+		}
+	case IROpPhi:
+		for _, edge := range candidate.Def.PhiEdges {
+			if isSelfAppendingSliceIR(candidate.Function.Value(edge.Value), target, seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func localSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (localSliceMemoryLayoutIR, bool) {

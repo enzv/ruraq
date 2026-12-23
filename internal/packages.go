@@ -4115,6 +4115,14 @@ func resolveFunctionParameterCallTarget(call *ssa.Call, function *ssa.Function, 
 	if !ok || parameter.Parent() != function {
 		return nil, false
 	}
+	return resolveForwardedFunctionParameter(parameter, function, edges, make(map[*ssa.Parameter]bool))
+}
+
+func resolveForwardedFunctionParameter(parameter *ssa.Parameter, function *ssa.Function, edges []callEdge, seen map[*ssa.Parameter]bool) (*ssa.Function, bool) {
+	if parameter == nil || function == nil || seen[parameter] {
+		return nil, false
+	}
+	seen[parameter] = true
 	parameterIndex := -1
 	for index, candidate := range function.Params {
 		if candidate == parameter {
@@ -4130,8 +4138,19 @@ func resolveFunctionParameterCallTarget(call *ssa.Call, function *ssa.Function, 
 		if edge.callee != function || edge.call == nil || !callTargetsFunction(edge.call, function) || parameterIndex >= len(edge.call.Call.Args) {
 			continue
 		}
-		candidate, captures, resolved := resolveStaticFunctionArgument(edge.call.Call.Args[parameterIndex])
-		if !resolved || !callbackTargetHasSafeCaptureLayout(candidate, captures) || !types.Identical(types.Unalias(candidate.Signature), types.Unalias(parameter.Type())) {
+		arg := edge.call.Call.Args[parameterIndex]
+		var candidate *ssa.Function
+		var resolved bool
+		if forwarded, isParam := arg.(*ssa.Parameter); isParam && forwarded.Parent() == edge.caller {
+			candidate, resolved = resolveForwardedFunctionParameter(forwarded, edge.caller, edges, seen)
+		} else {
+			var captures []ssa.Value
+			candidate, captures, resolved = resolveStaticFunctionArgument(arg)
+			if resolved && !callbackTargetHasSafeCaptureLayout(candidate, captures) {
+				resolved = false
+			}
+		}
+		if !resolved || !types.Identical(types.Unalias(candidate.Signature), types.Unalias(parameter.Type())) {
 			return nil, false
 		}
 		if target != nil && target != candidate {
@@ -4625,11 +4644,14 @@ type dynamicSliceProofIR struct {
 }
 
 type dynamicAppendProofIR struct {
-	base       dynamicSliceProofIR
-	result     dynamicSliceProofIR
-	appendSize int64
-	source     staticSliceLayoutIR
-	fromSlice  bool
+	base          dynamicSliceProofIR
+	result        dynamicSliceProofIR
+	appendSize    int64
+	source        staticSliceLayoutIR
+	fromSlice     bool
+	fromString    bool
+	stringVal     string
+	needsCapCheck bool
 }
 
 type pointerFactIR struct {
@@ -5901,7 +5923,15 @@ func dynamicAppendProofForCallIR(function *FunctionIR, call *InstructionIR, anal
 		if value == nil {
 			return dynamicAppendProofIR{}, false
 		}
-		if sourceType, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
+		if isByteType(base.element) && isStringType(value.Type) && value.IsConst() && value.Const != nil && value.Const.Kind() == constant.String {
+			s := constant.StringVal(value.Const)
+			if len(s) == 0 {
+				return dynamicAppendProofIR{}, false
+			}
+			proof.fromString = true
+			proof.stringVal = s
+			appendSize = int64(len(s))
+		} else if sourceType, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
 			source, static := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool))
 			if !static || !isScalar(source.element) ||
 				!types.Identical(types.Unalias(sourceType.Elem()), types.Unalias(base.element)) || source.backing == base.backing {
@@ -5912,7 +5942,7 @@ func dynamicAppendProofForCallIR(function *FunctionIR, call *InstructionIR, anal
 			appendSize = source.length
 		}
 	}
-	if !proof.fromSlice {
+	if !proof.fromSlice && !proof.fromString {
 		for _, id := range call.Call.Args[1:] {
 			value := function.Value(id)
 			if value == nil {
@@ -5928,9 +5958,30 @@ func dynamicAppendProofForCallIR(function *FunctionIR, call *InstructionIR, anal
 		return dynamicAppendProofIR{}, false
 	}
 	resultLength := addExactRanges(base.length, exactRange(big.NewInt(appendSize)))
-	if resultLength.min == nil || resultLength.max == nil || base.length.min.Sign() < 0 || base.capacity.min.Sign() < 0 ||
-		resultLength.max.Cmp(base.capacity.min) > 0 || !resultLength.max.IsInt64() || resultLength.max.Int64() > base.capacityUpper {
+	if resultLength.min == nil || resultLength.max == nil || base.length.min.Sign() < 0 || base.capacity.min.Sign() < 0 {
 		return dynamicAppendProofIR{}, false
+	}
+	if resultLength.max.Cmp(base.capacity.min) > 0 || !resultLength.max.IsInt64() || resultLength.max.Int64() > base.capacityUpper {
+		// Allow runtime-checked bounded append when the base slice has fixed
+		// backing capacity > 0, does not statically always overflow, and is not
+		// a make([]T, n) with len == cap.
+		if base.backing == NoValue || base.capacityUpper <= 0 || base.capacityUpper > 256 ||
+			base.capacity.max == nil || resultLength.min.Cmp(base.capacity.max) > 0 {
+			return dynamicAppendProofIR{}, false
+		}
+		if baseValue != nil && baseValue.Def != nil && baseValue.Def.Operation == IROpMakeSlice &&
+			len(baseValue.Def.Args) >= 2 && baseValue.Def.Args[0] == baseValue.Def.Args[1] {
+			return dynamicAppendProofIR{}, false
+		}
+		proof.needsCapCheck = true
+		clampedMax := big.NewInt(base.capacityUpper)
+		if resultLength.max.Cmp(clampedMax) < 0 {
+			clampedMax = new(big.Int).Set(resultLength.max)
+		}
+		if base.capacity.max.Cmp(clampedMax) < 0 {
+			clampedMax = new(big.Int).Set(base.capacity.max)
+		}
+		resultLength = integerRange{min: new(big.Int).Set(resultLength.min), max: clampedMax}
 	}
 	result := base
 	result.length = resultLength
@@ -5958,6 +6009,24 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 	}
 	baseValue := value.Function.Value(value.Def.Args[0])
 	base, ok := sliceProofForValueIR(baseValue, analysis.parameterSliceProofsIR, analysis)
+	if !ok && baseValue != nil && sliceFeedsStringConversionIR(value) {
+		if ptr, isPtr := types.Unalias(baseValue.Type).Underlying().(*types.Pointer); isPtr {
+			if arr, isArr := types.Unalias(ptr.Elem()).Underlying().(*types.Array); isArr && arr.Len() > 0 {
+				n := big.NewInt(arr.Len())
+				base = dynamicSliceProofIR{
+					backing:       baseValue.ID,
+					element:       arr.Elem(),
+					low:           exactRange(new(big.Int)),
+					length:        exactRange(n),
+					capacity:      exactRange(n),
+					capacityUpper: arr.Len(),
+					startOffset:   exactRange(new(big.Int)),
+					backingEnd:    exactRange(n),
+				}
+				ok = true
+			}
+		}
+	}
 	if !ok || base.length.min == nil || base.capacity.min == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -5972,7 +6041,78 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 		maximum = rangeOfValueIR(value.Function, value.Def.Args[3], state)
 	}
 	if low.min == nil || low.max == nil || high.min == nil || high.max == nil || maximum.min == nil || maximum.max == nil || low.min.Sign() < 0 || high.max.Cmp(base.length.min) > 0 || maximum.max.Cmp(base.capacity.min) > 0 || high.min.Cmp(low.max) < 0 || maximum.min.Cmp(high.max) < 0 {
-		return dynamicSliceProofIR{}, false
+		// Runtime-checked subslicing on proven fixed-backing slices: keep
+		// statically out-of-bounds constants and local-stack dynamic low offsets
+		// rejected while allowing packet/parameter slices and string-conversion
+		// slices to lower with runtime bounds checks.
+		if base.backing == NoValue || base.capacityUpper <= 0 {
+			return dynamicSliceProofIR{}, false
+		}
+		if baseValue != nil && baseValue.Def != nil && baseValue.Def.Operation == IROpMakeSlice {
+			return dynamicSliceProofIR{}, false
+		}
+		lowConst, hasLowConst := int64(0), value.Def.Args[1] == NoValue
+		if !hasLowConst {
+			lowConst, hasLowConst = constantInt64IR(value.Function, value.Def.Args[1])
+		}
+		if hasLowConst && (lowConst < 0 || lowConst > base.capacityUpper) {
+			return dynamicSliceProofIR{}, false
+		}
+		highConst, hasHighConst := int64(0), false
+		if value.Def.Args[2] != NoValue {
+			highConst, hasHighConst = constantInt64IR(value.Function, value.Def.Args[2])
+			if hasHighConst && (highConst < 0 || highConst > base.capacityUpper) {
+				return dynamicSliceProofIR{}, false
+			}
+			if hasLowConst && hasHighConst && lowConst > highConst {
+				return dynamicSliceProofIR{}, false
+			}
+		}
+		if !hasLowConst && !sliceFeedsStringConversionIR(value) {
+			// Preserve DynamicResliceLowOffsetRejected on direct local fixed-array slicing
+			// (e.g. arr[low:8]) while allowing reslicing of slice values (s[i:]).
+			if baseValue != nil {
+				if _, isPtr := types.Unalias(baseValue.Type).Underlying().(*types.Pointer); isPtr {
+					return dynamicSliceProofIR{}, false
+				}
+			}
+		}
+		capMax := big.NewInt(base.capacityUpper)
+		remMax := base.capacityUpper
+		if hasLowConst {
+			low = exactRange(big.NewInt(lowConst))
+			remMax = base.capacityUpper - lowConst
+		} else {
+			low = integerRange{min: new(big.Int), max: new(big.Int).Set(capMax)}
+		}
+		if hasHighConst {
+			high = exactRange(big.NewInt(highConst))
+		} else {
+			high = integerRange{min: new(big.Int), max: new(big.Int).Set(capMax)}
+		}
+		remBig := big.NewInt(remMax)
+		element := base.element
+		if element == nil {
+			slice, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+			if !ok {
+				return dynamicSliceProofIR{}, false
+			}
+			element = slice.Elem()
+		}
+		if sizes.Sizeof(element) <= 0 {
+			return dynamicSliceProofIR{}, false
+		}
+		start := addExactRanges(base.startOffset, low)
+		return dynamicSliceProofIR{
+			backing:       base.backing,
+			element:       element,
+			low:           low,
+			length:        integerRange{min: new(big.Int), max: new(big.Int).Set(remBig)},
+			capacity:      integerRange{min: new(big.Int), max: new(big.Int).Set(remBig)},
+			capacityUpper: remMax,
+			startOffset:   start,
+			backingEnd:    copyRange(base.backingEnd),
+		}, true
 	}
 	element := base.element
 	if element == nil {
