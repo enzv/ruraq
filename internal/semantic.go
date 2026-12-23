@@ -1253,7 +1253,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		for index, id := range instruction.Args {
 			value := function.Value(id)
-			if value == nil || !types.AssignableTo(value.Type, function.Signature.Results().At(index).Type()) {
+			if value == nil || (!types.AssignableTo(value.Type, function.Signature.Results().At(index).Type()) &&
+				!sameHydratedType(value.Type, function.Signature.Results().At(index).Type(), make(map[[2]types.Type]bool))) {
 				return reject(rejectProof, "return value does not match the FunctionIR signature")
 			}
 		}
@@ -2683,43 +2684,6 @@ func staticFunctionTargetForCallIR(module *ModuleIR, function *FunctionIR, value
 	return nil
 }
 
-// samePackageNamedType reports whether two types represent the exact same Go
-// named type (including identical type arguments) across distinct export-data
-// and hydrated *types.Package instances for the same package path. Within the
-// same *types.Package instance, types.AssignableTo is authoritative.
-func samePackageNamedType(a, b types.Type) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	a, b = types.Unalias(a), types.Unalias(b)
-	if pa, ok := a.(*types.Pointer); ok {
-		pb, ok := b.(*types.Pointer)
-		return ok && samePackageNamedType(pa.Elem(), pb.Elem())
-	}
-	na, okA := a.(*types.Named)
-	nb, okB := b.(*types.Named)
-	if !okA || !okB || na.Obj() == nil || nb.Obj() == nil || na.Obj().Pkg() == nil || nb.Obj().Pkg() == nil {
-		return false
-	}
-	// Never relax identity within the same *types.Package universe.
-	if na.Obj().Pkg() == nb.Obj().Pkg() {
-		return false
-	}
-	if na.Obj().Pkg().Path() != nb.Obj().Pkg().Path() || na.Obj().Name() != nb.Obj().Name() {
-		return false
-	}
-	ta, tb := na.TypeArgs(), nb.TypeArgs()
-	if ta.Len() != tb.Len() {
-		return false
-	}
-	for i := range ta.Len() {
-		if !types.Identical(ta.At(i), tb.At(i)) && !samePackageNamedType(ta.At(i), tb.At(i)) {
-			return false
-		}
-	}
-	return types.Identical(na.Underlying(), nb.Underlying())
-}
-
 func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, target *FunctionIR, arguments []ValueID, analysis *functionAnalysis) error {
 	if function == nil || instruction == nil || target == nil || target.Signature == nil || analysis == nil {
 		return FormatError("call has incomplete IR signature or analysis")
@@ -2744,7 +2708,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				}
 			}
 		}
-		assignable := types.AssignableTo(argument.Type, parameterType) || samePackageNamedType(argument.Type, parameterType)
+		assignable := types.AssignableTo(argument.Type, parameterType) || sameHydratedType(argument.Type, parameterType, make(map[[2]types.Type]bool))
 		if !assignable && index == 0 && instruction.Call != nil && instruction.Call.IsInvoke && instruction.Call.Value != NoValue {
 			concreteTypes, resolved := semanticStaticInterfaceConcreteTypesIR(module, function, instruction.Call.Value, make(map[ValueID]bool))
 			if resolved {
@@ -3896,12 +3860,12 @@ func isStaticMethodExpressionThunkIR(function *FunctionIR) bool {
 		} else {
 			parameterType = callee.Signature.Params().At(index - 1).Type()
 		}
-		if !types.AssignableTo(argument.Type, parameterType) {
+		if !types.AssignableTo(argument.Type, parameterType) && !sameHydratedType(argument.Type, parameterType, make(map[[2]types.Type]bool)) {
 			return false
 		}
 	}
 	for index := 0; index < function.Signature.Results().Len(); index++ {
-		if !types.Identical(types.Unalias(function.Signature.Results().At(index).Type()), types.Unalias(callee.Signature.Results().At(index).Type())) {
+		if !sameHydratedType(function.Signature.Results().At(index).Type(), callee.Signature.Results().At(index).Type(), make(map[[2]types.Type]bool)) {
 			return false
 		}
 	}

@@ -299,18 +299,143 @@ func (h *hydrationState) hydratePackage(pkgPath string) (*sourcePackage, *ssa.Pa
 	return srcPkg, ssaPkg, nil
 }
 
+func sameHydratedPkg(a, b *types.Package) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Path() == b.Path()
+}
+
+func sameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	a, b = types.Unalias(a), types.Unalias(b)
+	if types.Identical(a, b) {
+		return true
+	}
+	key := [2]types.Type{a, b}
+	if seen[key] {
+		return true
+	}
+	seen[key] = true
+	switch ta := a.(type) {
+	case *types.Named:
+		tb, ok := b.(*types.Named)
+		if !ok || ta.Obj() == nil || tb.Obj() == nil {
+			return false
+		}
+		if ta.Obj().Name() != tb.Obj().Name() || !sameHydratedPkg(ta.Obj().Pkg(), tb.Obj().Pkg()) {
+			return false
+		}
+		argsA, argsB := ta.TypeArgs(), tb.TypeArgs()
+		if argsA.Len() != argsB.Len() {
+			return false
+		}
+		for i := range argsA.Len() {
+			if !sameHydratedType(argsA.At(i), argsB.At(i), seen) {
+				return false
+			}
+		}
+		return sameHydratedType(ta.Underlying(), tb.Underlying(), seen)
+	case *types.Pointer:
+		tb, ok := b.(*types.Pointer)
+		return ok && sameHydratedType(ta.Elem(), tb.Elem(), seen)
+	case *types.Slice:
+		tb, ok := b.(*types.Slice)
+		return ok && sameHydratedType(ta.Elem(), tb.Elem(), seen)
+	case *types.Array:
+		tb, ok := b.(*types.Array)
+		return ok && ta.Len() == tb.Len() && sameHydratedType(ta.Elem(), tb.Elem(), seen)
+	case *types.Map:
+		tb, ok := b.(*types.Map)
+		return ok && sameHydratedType(ta.Key(), tb.Key(), seen) && sameHydratedType(ta.Elem(), tb.Elem(), seen)
+	case *types.Chan:
+		tb, ok := b.(*types.Chan)
+		return ok && ta.Dir() == tb.Dir() && sameHydratedType(ta.Elem(), tb.Elem(), seen)
+	case *types.Tuple:
+		tb, ok := b.(*types.Tuple)
+		if !ok || ta.Len() != tb.Len() {
+			return false
+		}
+		for i := range ta.Len() {
+			if !sameHydratedType(ta.At(i).Type(), tb.At(i).Type(), seen) {
+				return false
+			}
+		}
+		return true
+	case *types.Signature:
+		tb, ok := b.(*types.Signature)
+		if !ok || ta.Variadic() != tb.Variadic() {
+			return false
+		}
+		if (ta.Recv() == nil) != (tb.Recv() == nil) {
+			return false
+		}
+		if ta.Recv() != nil && !sameHydratedType(ta.Recv().Type(), tb.Recv().Type(), seen) {
+			return false
+		}
+		return sameHydratedType(ta.Params(), tb.Params(), seen) && sameHydratedType(ta.Results(), tb.Results(), seen)
+	case *types.Struct:
+		tb, ok := b.(*types.Struct)
+		if !ok || ta.NumFields() != tb.NumFields() {
+			return false
+		}
+		for i := range ta.NumFields() {
+			fa, fb := ta.Field(i), tb.Field(i)
+			if fa.Name() != fb.Name() || fa.Embedded() != fb.Embedded() || ta.Tag(i) != tb.Tag(i) {
+				return false
+			}
+			if !sameHydratedType(fa.Type(), fb.Type(), seen) {
+				return false
+			}
+		}
+		return true
+	case *types.Interface:
+		tb, ok := b.(*types.Interface)
+		if !ok || ta.NumMethods() != tb.NumMethods() {
+			return false
+		}
+		for i := range ta.NumMethods() {
+			ma, mb := ta.Method(i), tb.Method(i)
+			if ma.Name() != mb.Name() || !sameHydratedType(ma.Type(), mb.Type(), seen) {
+				return false
+			}
+		}
+		return true
+	case *types.TypeParam:
+		tb, ok := b.(*types.TypeParam)
+		return ok && ta.Index() == tb.Index()
+	}
+	return false
+}
+
+func sameHydratedSignature(a, b *types.Signature) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return sameHydratedType(a, b, make(map[[2]types.Type]bool))
+}
+
 func identicalParamAndResultTypes(a, b *types.Signature) bool {
 	if a == nil || b == nil || a.Variadic() != b.Variadic() ||
 		a.Params().Len() != b.Params().Len() || a.Results().Len() != b.Results().Len() {
 		return false
 	}
+	seen := make(map[[2]types.Type]bool)
 	for i := range a.Params().Len() {
-		if !types.Identical(types.Unalias(a.Params().At(i).Type()), types.Unalias(b.Params().At(i).Type())) {
+		if !sameHydratedType(a.Params().At(i).Type(), b.Params().At(i).Type(), seen) {
 			return false
 		}
 	}
 	for i := range a.Results().Len() {
-		if !types.Identical(types.Unalias(a.Results().At(i).Type()), types.Unalias(b.Results().At(i).Type())) {
+		if !sameHydratedType(a.Results().At(i).Type(), b.Results().At(i).Type(), seen) {
 			return false
 		}
 	}
@@ -509,13 +634,13 @@ func (h *hydrationState) resolveFunction(ssaPkg *ssa.Package, target *ssa.Functi
 		return h.resolveMethod(ssaPkg, target)
 	}
 	if target.Signature != nil && target.Signature.Recv() == nil {
-		if fn := ssaPkg.Func(target.Name()); fn != nil && types.Identical(fn.Signature, target.Signature) {
+		if fn := ssaPkg.Func(target.Name()); fn != nil && sameHydratedSignature(fn.Signature, target.Signature) {
 			return fn
 		}
 	}
 	if obj, ok := target.Object().(*types.Func); ok && obj.Type() != nil {
 		if sig, ok := obj.Type().(*types.Signature); ok && sig.Recv() == nil {
-			if fn := ssaPkg.Func(obj.Name()); fn != nil && types.Identical(fn.Signature, sig) {
+			if fn := ssaPkg.Func(obj.Name()); fn != nil && sameHydratedSignature(fn.Signature, sig) {
 				return fn
 			}
 		}
