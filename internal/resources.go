@@ -20,38 +20,6 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-const (
-	// MaxCallDepth is the maximum subprogram call depth accepted by the compiler.
-	MaxCallDepth = 8
-	// MaxFunctions is the maximum number of functions in one compiled call graph.
-	MaxFunctions = 256
-	maxCallDepth = MaxCallDepth
-	maxFunctions = MaxFunctions
-)
-
-type reentrancyClass uint8
-
-const (
-	reentrancyPerInvocation reentrancyClass = iota
-	reentrancySharedState
-)
-
-// FunctionBudget is the target-facing resource contract for one source
-// function. Static reservations are known before lowering; measured fields are
-// filled from emitted code and checked against the same limits.
-type FunctionBudget struct {
-	StackLimit               int
-	InstructionLimit         int
-	CallDepthLimit           int
-	CallDepth                int
-	ReservedGeneralRegisters int
-	CommittedStackBytes      int
-	RepeatedDeferBytes       int
-	MeasuredStackBytes       int
-	MeasuredInstructionCount int
-	Measured                 bool
-}
-
 // FunctionPlan binds one function's verified IR, effects, lifetime facts,
 // calling convention, and resource budget so lowering cannot infer a second
 // ABI or budget independently.

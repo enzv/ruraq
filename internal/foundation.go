@@ -13,8 +13,10 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 
+	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/loader"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -267,3 +269,27 @@ func structOffsets(st *types.Struct, sizes types.Sizes) []int64 {
 func validateHostLayoutBoundary(typ types.Type) error       { return mir.ValidateHostLayoutBoundary(typ) }
 func canWriteProvenance(p memProvenance, width int64) bool  { return mir.CanWriteProvenance(p, width) }
 func canReadProvenance(p memProvenance, width int64) bool   { return mir.CanReadProvenance(p, width) }
+
+type (
+	EmbedEntry   = loader.EmbedEntry
+	embedVarPlan = loader.EmbedVarPlan
+
+	reentrancyClass = check.ReentrancyClass
+	FunctionBudget  = check.FunctionBudget
+)
+
+const (
+	embedNone   = loader.EmbedNone
+	embedString = loader.EmbedString
+	embedBytes  = loader.EmbedBytes
+	embedFS     = loader.EmbedFS
+
+	MaxCallDepth            = check.MaxCallDepth
+	MaxFunctions            = check.MaxFunctions
+	maxCallDepth            = check.MaxCallDepth
+	maxFunctions            = check.MaxFunctions
+	reentrancyPerInvocation = check.ReentrancyPerInvocation
+	reentrancySharedState   = check.ReentrancySharedState
+)
+
+func embedFileLess(x, y string) bool { return loader.EmbedFileLess(x, y) }

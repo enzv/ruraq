@@ -11,7 +11,6 @@ import (
 	"go/token"
 	"go/types"
 	"math"
-	"strings"
 
 	"github.com/cilium/ebpf/asm"
 )
@@ -1156,29 +1155,6 @@ func isConstantFoldedStringIndex(instruction *InstructionIR, function *FunctionI
 
 // splitEmbedPath splits an embed.FS path into directory, element, and isDir,
 // matching upstream src/embed/embed.go's split().
-func splitEmbedPath(name string) (dir, elem string, isDir bool) {
-	if len(name) > 0 && name[len(name)-1] == '/' {
-		isDir = true
-		name = name[:len(name)-1]
-	}
-	i := strings.LastIndexByte(name, '/')
-	if i < 0 {
-		return ".", name, isDir
-	}
-	return name[:i], name[i+1:], isDir
-}
-
-// embedFileLess orders embed.FS entries in directory-grouped order matching
-// upstream src/embed/embed.go so lookup() and readDir() binary search work.
-func embedFileLess(x, y string) bool {
-	xd, xe, _ := splitEmbedPath(x)
-	yd, ye, _ := splitEmbedPath(y)
-	return xd < yd || (xd == yd && xe < ye)
-}
-
-// freezeEmbedFS materializes an embedFileLess-sorted embed.FS tree into .rodata:
-// deduplicated name/data strings, a contiguous [N]embed.file array (48 B each),
-// and the []embed.file slice header (24 B) bound to embed.FS.files.
 func freezeEmbedFS(entries []EmbedEntry, rodata *[]byte, rodataAlign *int, rodataDedup map[rodataKey]int64) RodataEmbedFSInfo {
 	const embedFileSize = 48
 	const sliceHeaderSize = 24

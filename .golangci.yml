@@ -81,6 +81,26 @@ linters:
               desc: "internal/mir must not depend on go/ssa"
             - pkg: golang.org/x/tools/go/packages
               desc: "internal/mir must not depend on go/packages"
+        loader:
+          files:
+            - "**/internal/loader/**"
+          deny:
+            - pkg: ruraq.dev/internal/check
+              desc: "internal/loader must not depend on sibling internal/check"
+            - pkg: ruraq.dev/internal/bpf
+              desc: "internal/loader must not depend on sibling internal/bpf"
+        check:
+          files:
+            - "**/internal/check/**"
+          deny:
+            - pkg: ruraq.dev/internal/loader
+              desc: "internal/check must not depend on sibling internal/loader"
+            - pkg: ruraq.dev/internal/bpf
+              desc: "internal/check must not depend on sibling internal/bpf"
+            - pkg: golang.org/x/tools/go/ssa
+              desc: "internal/check must not depend on go/ssa"
+            - pkg: golang.org/x/tools/go/packages
+              desc: "internal/check must not depend on go/packages"
         testenv:
           files:
             - "**/internal/testenv/**"
