@@ -1070,7 +1070,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	scratchpads, err := planLargeLocalScratchpadsIR(moduleIR)
+	scratchpads, err := planLargeLocalScratchpadsWithMapsIR(moduleIR, allowMaps)
 	if err != nil {
 		return nil, err
 	}

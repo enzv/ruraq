@@ -15,10 +15,12 @@ import (
 )
 
 const (
-	largeLocalStackThreshold = 512
-	scratchFrameBudget       = 480
-	scratchLocalStackBudget  = 384
-	maxScratchpadValueSize   = 32 << 10
+	largeLocalStackThreshold  = 512
+	scratchFrameBudget        = 480
+	scratchLocalStackBudget   = 256
+	scratchPromoteThreshold   = 128
+	scratchSmallAllocMinBytes = 32
+	maxScratchpadValueSize    = 32 << 10
 )
 
 type scratchpadLocal struct {
@@ -126,9 +128,9 @@ func affineUpperBoundIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) (int6
 	return 0, false
 }
 
-// planLargeLocalScratchpadsIR plans compiler-managed backing for non-escaping
-// large locals directly from the canonical module representation.
-func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, error) {
+// planLargeLocalScratchpadsWithMapsIR plans compiler-managed backing for
+// non-escaping large locals directly from the canonical module representation.
+func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scratchpadCompilation, error) {
 	compilation := &scratchpadCompilation{functions: make(map[*FunctionIR]*scratchpadFunction)}
 	if module == nil {
 		return nil, FormatError("ruraq: scratchpad planning requires a verified module IR")
@@ -155,9 +157,10 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 	}
 	mapNames := make(map[string]*FunctionIR)
 	type localCandidate struct {
-		allocation *InstructionIR
-		size       int
-		alignment  int
+		allocation  *InstructionIR
+		size        int
+		alignment   int
+		isAggregate bool
 	}
 	for _, function := range module.Functions {
 		if function == nil {
@@ -179,6 +182,7 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 					continue
 				}
 				var size, alignment int64
+				var isAggregate bool
 				if allocation.Operation == IROpAlloc {
 					pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
 					if !ok || !isMemoryType(pointer.Elem()) || !pointerDoesNotEscapeIR(module, function, allocation) {
@@ -186,6 +190,10 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 					}
 					size = source.TypesSizes.Sizeof(pointer.Elem())
 					alignment = source.TypesSizes.Alignof(pointer.Elem())
+					switch types.Unalias(pointer.Elem()).Underlying().(type) {
+					case *types.Array, *types.Struct:
+						isAggregate = true
+					}
 				} else {
 					if len(allocation.Args) < 2 || !pointerDoesNotEscapeIR(module, function, allocation) {
 						continue
@@ -211,6 +219,7 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 					}
 					size = capVal * elemSize
 					alignment = source.TypesSizes.Alignof(slice.Elem())
+					isAggregate = true
 				}
 				if size <= 0 || size > maxScratchpadValueSize || alignment <= 0 || alignment > 8 {
 					if size <= largeLocalStackThreshold {
@@ -219,46 +228,70 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 					return nil, sourceError(source.Fset, allocation.Position, FormatError("large local %v has unsupported scratchpad size %d or alignment %d", value.Type, size, alignment).Error())
 				}
 				localStackBytes = (localStackBytes+alignment-1)/alignment*alignment + size
-				candidates = append(candidates, localCandidate{allocation: allocation, size: int(size), alignment: int(alignment)})
+				candidates = append(candidates, localCandidate{
+					allocation: allocation, size: int(size), alignment: int(alignment), isAggregate: isAggregate,
+				})
 			}
 		}
 		if len(candidates) == 0 {
 			continue
 		}
+		ordered := append([]localCandidate(nil), candidates...)
+		sort.SliceStable(ordered, func(l, r int) bool {
+			return ordered[l].size > ordered[r].size
+		})
 		promote := make(map[*InstructionIR]bool)
 		remaining := localStackBytes
-		for _, candidate := range candidates {
-			if candidate.size > largeLocalStackThreshold {
-				promote[candidate.allocation] = true
-				remaining -= int64(candidate.size)
+		if allowMaps {
+			for _, c := range ordered {
+				if c.size >= scratchPromoteThreshold {
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
+				}
 			}
-		}
-		if localStackBytes > scratchFrameBudget {
-			ordered := append([]localCandidate(nil), candidates...)
-			sort.SliceStable(ordered, func(left, right int) bool {
-				return ordered[left].size > ordered[right].size
-			})
-			for _, candidate := range ordered {
+			for _, c := range ordered {
 				if remaining <= scratchLocalStackBudget {
 					break
 				}
-				if promote[candidate.allocation] {
+				if promote[c.allocation] || c.size < scratchSmallAllocMinBytes || !c.isAggregate {
 					continue
 				}
-				promote[candidate.allocation] = true
-				remaining -= int64(candidate.size)
+				promote[c.allocation] = true
+				remaining -= int64(c.size)
+			}
+		} else {
+			for _, c := range ordered {
+				if c.size > largeLocalStackThreshold {
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
+				}
+			}
+			if localStackBytes > scratchFrameBudget {
+				for _, c := range ordered {
+					if remaining <= scratchLocalStackBudget {
+						break
+					}
+					if promote[c.allocation] || c.size < scratchSmallAllocMinBytes || !c.isAggregate {
+						continue
+					}
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
+				}
 			}
 		}
 		if len(promote) == 0 {
 			continue
 		}
-		if function.Signature == nil || function.Signature.Results().Len() > 1 {
-			return nil, sourceError(source.Fset, candidates[0].allocation.Position, FormatError("large local scratchpads require a void or single-result function").Error())
-		}
-		if function.Signature.Results().Len() == 1 {
-			resultType := function.Signature.Results().At(0).Type()
-			if !isScalar(resultType) && !isErrorType(resultType) {
-				return nil, sourceError(source.Fset, candidates[0].allocation.Position, FormatError("large local scratchpads require a scalar or error result").Error())
+		if summary, ok := module.EscapeSummaries[function]; ok {
+			for fact := range summary.Facts {
+				if fact.Sink != EscapeReturn || fact.Region.FunctionIR != function {
+					continue
+				}
+				for alloc := range promote {
+					if fact.Region.OwnerID == alloc.ID {
+						return nil, sourceError(source.Fset, alloc.Position, FormatError("scratchpad-backed pointer or slice cannot escape function return").Error())
+					}
+				}
 			}
 		}
 		digest := sha256.Sum256([]byte(qualifiedFunctionIR(function)))
