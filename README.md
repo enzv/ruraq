@@ -23,12 +23,13 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 	"ruraq.dev"
 )
 
-func Trace(ctx *ruraq.SockOps) bool {
-	if ctx.Operation() == ruraq.SockOpPassiveEstablished {
-		slog.Info("tcp established", "port", ctx.LocalPort())
+func Trace(s *ruraq.SockOps) bool {
+	if s.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
+		slog.Info("tcp established", "port", s.LocalPort())
 	}
 	return true
 }

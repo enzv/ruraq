@@ -853,7 +853,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if !containsCompiledGoFile(pkg.CompiledGoFiles, absPath) {
 		return nil, sourceFileContextError(absPath, "requested source file is excluded by the current build context")
 	}
-	if err := collectPackageErrors(loaded.loaded); err != nil {
+	if err := collectUnconditionalPackageErrors(loaded.loaded); err != nil {
 		return nil, err
 	}
 	if pkg.Types == nil || pkg.TypesInfo == nil || pkg.Fset == nil {
@@ -889,6 +889,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 	}
 	if selected == nil {
+		if err := collectPackageErrors(loaded.loaded); err != nil {
+			return nil, err
+		}
 		return nil, FormatError("ruraq: entry %q is not declared in %q", entry, path)
 	}
 	if pkg.Name == "main" && entry == "main" {
@@ -903,8 +906,16 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	}
 	object, ok := pkg.TypesInfo.Defs[selected.Name].(*types.Func)
 	if !ok || object.Pkg() != pkg.Types {
+		if err := collectPackageErrors(loaded.loaded); err != nil {
+			return nil, err
+		}
 		return nil, FormatError("ruraq: entry %q is not a package-level function", entry)
 	}
+	toleratedFuncs, err := collectReachablePackageErrors(loaded.loaded, []*types.Func{object})
+	if err != nil {
+		return nil, err
+	}
+	loaded.recordToleratedFuncs(toleratedFuncs)
 	if binding, hasDirective := directives.entries[object]; hasDirective {
 		if contract.kind != ebpf.UnspecifiedProgram && binding.contract.kind != contract.kind {
 			return nil, sourceError(pkg.Fset, binding.pos, fmt.Sprintf("//ruraq:%s on %s produces %s, not %s", binding.directive, entry, binding.contract.name, contract.name))

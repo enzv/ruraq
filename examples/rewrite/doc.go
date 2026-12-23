@@ -5,13 +5,14 @@
 //
 // Rewriting a destination address during connect(2) lets applications dial
 // a stable virtual IP while the kernel connects directly to a live backend.
-// Storing backend routes inside a [ruraq.ArrayOfHashMaps] lets userspace
-// prepare a new routing table and swap the active slot atomically.
+// Storing backend routes inside a [1]map[uint16]Backend (array of maps)
+// lets userspace prepare a new routing table and swap the active slot
+// atomically.
 //
 // # Declaring a map-in-map routing table
 //
 // The outer array holds a single active slot pointing to an inner
-// [ruraq.HashMap] keyed by service port. Userspace builds a fresh inner map
+// hash map keyed by service port. Userspace builds a fresh inner map
 // and replaces slot 0 in one syscall.
 //
 // snippet rewrite.go:Backend

@@ -4,15 +4,16 @@
 // Enforcing runtime policy with LSM and RawTracepoint
 //
 // Combining a raw syscall tracepoint with a Linux Security Module hook
-// lets a single Go package track per-task state in [ruraq.TaskStorage],
-// deny unsafe operations with [syscall.EPERM], and stream audit records
-// to user space over a [ruraq.RingBuffer].
+// lets a single Go package track per-task state in a native
+// map[*ruraq.Task]V (BPF_MAP_TYPE_TASK_STORAGE), deny unsafe operations
+// with [syscall.EPERM], and stream audit records to user space over a
+// send-only channel (BPF_MAP_TYPE_RINGBUF).
 //
 // # Per-task state and audit channel
 //
-// TaskStorage attaches typed values directly to kernel task structs,
-// and RingBuffer exposes a non-blocking Go channel send for audit
-// events.
+// A package-level map[*ruraq.Task]V attaches typed values directly to
+// kernel task structs, and chan<- DenyEvent exposes a non-blocking Go
+// channel send for audit events.
 //
 // snippet enforce.go:DenyEvent
 // snippet enforce.go:taskPolicy

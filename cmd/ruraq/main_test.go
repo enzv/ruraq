@@ -903,3 +903,247 @@ replace ruraq.dev => %s
 	}
 	return directory
 }
+
+func TestSingleFileBootstrapEndToEnd(t *testing.T) {
+	readmeQuickstart := "package main\n\n/" + "/go:generate go tool ruraq build\n" + `
+import (
+	"context"
+	"log/slog"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
+	"ruraq.dev"
+)
+
+func Trace(s *ruraq.SockOps) bool {
+	if s.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
+		slog.Info("tcp established", "port", s.LocalPort())
+	}
+	return true
+}
+
+func main() {
+	var objs BPFObjects
+	if err := LoadBPFObjects(&objs, nil); err != nil {
+		panic(err)
+	}
+	defer objs.Close()
+
+	hook, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    "/sys/fs/cgroup",
+		Attach:  ebpf.AttachCGroupSockOps,
+		Program: objs.Trace,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer hook.Close()
+
+	handler := slog.Default().Handler()
+	if err := objs.Logs.Copy(context.Background(), handler); err != nil {
+		panic(err)
+	}
+}
+`
+
+	t.Run("ruraq_list_build_and_go_build", func(t *testing.T) {
+		dir := buildModule(t, map[string]string{"main.go": readmeQuickstart})
+		var stdout, stderr bytes.Buffer
+		if err := runInDir(dir, []string{"list", "."}, &stdout, &stderr); err != nil {
+			t.Fatalf("ruraq list failed on single-file bootstrap: %v\nstderr: %s", err, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Trace") {
+			t.Fatalf("ruraq list stdout = %q, want Trace", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if err := runInDir(dir, []string{"build"}, &stdout, &stderr); err != nil {
+			t.Fatalf("ruraq build failed on single-file bootstrap: %v\nstderr: %s", err, stderr.String())
+		}
+		for _, wantFile := range []string{"zbpf.go"} {
+			if _, err := os.Stat(filepath.Join(dir, wantFile)); err != nil {
+				t.Fatalf("expected generated file %s: %v", wantFile, err)
+			}
+		}
+		matches, err := filepath.Glob(filepath.Join(dir, "*.bpf.o"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("expected generated *.bpf.o in %s, got %v (err=%v)", dir, matches, err)
+		}
+
+		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, "ports"), ".")
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build after ruraq build failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("go_generate_and_go_build", func(t *testing.T) {
+		dir := buildModule(t, map[string]string{"main.go": readmeQuickstart})
+		goModPath := filepath.Join(dir, "go.mod")
+		rawMod, err := os.ReadFile(goModPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(goModPath, append(rawMod, []byte("\ntool ruraq.dev/cmd/ruraq\n")...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		genCmd := exec.Command("go", "generate", ".")
+		genCmd.Dir = dir
+		if out, err := genCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go generate failed on single-file bootstrap: %v\n%s", err, out)
+		}
+
+		buildCmd := exec.Command("go", "build", "-o", filepath.Join(dir, "ports"), ".")
+		buildCmd.Dir = dir
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build after go generate failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("unused_import_tolerated_with_userspace_bootstrap_error", func(t *testing.T) {
+		src := `package main
+
+import (
+	"fmt"
+	"ruraq.dev"
+)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+`
+		dir := buildModule(t, map[string]string{"main.go": src})
+		var stdout, stderr bytes.Buffer
+		if err := runInDir(dir, []string{"build"}, &stdout, &stderr); err != nil {
+			t.Fatalf("ruraq build should tolerate unused import alongside userspace bootstrap error: %v\nstderr: %s", err, stderr.String())
+		}
+	})
+}
+
+func TestSingleFileBootstrapRejectsInvalidCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "type_error_in_bpf_entry",
+			src: `package main
+
+import "ruraq.dev"
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	_ = undefinedInEntry
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+`,
+			want: "undefinedInEntry",
+		},
+		{
+			name: "type_error_in_bpf_helper",
+			src: `package main
+
+import "ruraq.dev"
+
+func helper() uint32 {
+	return undefinedInHelper
+}
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	if helper() == 0 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+`,
+			want: "undefinedInHelper",
+		},
+		{
+			name: "type_error_in_bpf_package_var",
+			src: `package main
+
+import "ruraq.dev"
+
+var Counts = make(map[uint32]UndefinedValueType, 16)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	_ = Counts[0]
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+`,
+			want: "UndefinedValueType",
+		},
+		{
+			name: "parse_error_in_main",
+			src: `package main
+
+import "ruraq.dev"
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func main() {
+	if {
+	}
+}
+`,
+			want: "parse source file",
+		},
+		{
+			name: "typo_in_hook_signature_zero_entries",
+			src: `package main
+
+import "ruraq.dev"
+
+func Trace(_ *ruraq.SockOpps) bool {
+	return true
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+`,
+			want: "SockOpps",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := buildModule(t, map[string]string{"main.go": tc.src})
+			var stdout, stderr bytes.Buffer
+			err := runInDir(dir, []string{"build"}, &stdout, &stderr)
+			if err == nil {
+				t.Fatalf("ruraq build succeeded unexpectedly; want error containing %q", tc.want)
+			}
+			combined := err.Error() + "\n" + stderr.String()
+			if !strings.Contains(combined, tc.want) {
+				t.Fatalf("ruraq build error = %q, want substring %q", combined, tc.want)
+			}
+		})
+	}
+}

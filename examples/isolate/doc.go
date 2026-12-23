@@ -7,7 +7,7 @@
 // device access, sysctl writes, socket options, and ingress traffic.
 // This guide combines [ruraq.CgroupDevice], [ruraq.Sysctl],
 // [ruraq.SockOpt], and [ruraq.CgroupSKB] in one Go package backed by a
-// shared [ruraq.HashMap] and [ruraq.PerCPUArray].
+// native Go hash map and a //ruraq:map percpu array.
 //
 // # Shared policy and denial counters
 //

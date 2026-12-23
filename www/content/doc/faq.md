@@ -33,7 +33,7 @@ If your XDP program imports `math/bits` and calls `bits.ReverseBytes16`, ruraq f
 
 ### Why do package ruraq intrinsics panic if called in ordinary Go?
 
-Some declarations, such as `Kptr.Set`, represent kernel operations that have no meaningful execution outside a Linux eBPF context. Their Go signatures let ordinary Go builds, `go vet`, and editors type-check programs without compiler plugins. Other APIs, including packet byte slices, task-context backing values, native collections, and function-slice `ProgramArray` values, retain ordinary Go behavior in `go test`.
+Some declarations, such as kernel-only kfunc intrinsics, represent kernel operations that have no meaningful execution outside a Linux eBPF context. Their Go signatures let ordinary Go builds, `go vet`, and editors type-check programs without compiler plugins. Other APIs, including packet byte slices, task-context backing values, native Go maps and channels, `atomic.Pointer[T]`, and `[N]func(*Ctx) Ret` tail-call tables, retain ordinary Go behavior in `go test`.
 
 Their Go bodies deliberately call `panic` so that accidentally invoking a kernel intrinsic from userspace fails loudly instead of silently returning a fabricated zero or doing nothing.
 
@@ -123,23 +123,23 @@ Unbounded `append` growth, dynamic reslice low offsets, and slices whose backing
 
 Supported package-level mutable globals (booleans, integers, and fixed arrays or structs of those scalars, along with straight-line `init` assignments folded at compile time) lower to compiler-generated `.data` and `.bss` BPF maps.
 
-`CompileFile` returns a bare `*ebpf.ProgramSpec` with no map container, so it cannot represent those backing maps and rejects entries that reference mutable globals. Use `CompileCollection`, `CompileObject`, or `ruraq build` whenever an entry uses package globals, static maps, channels, or asynchronous workqueues.
+Use `ruraq.Compile` or `ruraq build` whenever an entry uses package globals, static maps, channels, or asynchronous workqueues so the compiler can emit the backing map sections into the ELF object.
 
 ## Pointers and Allocation
 
-### What is the difference between `new(T)`, `new(x)`, `Kptr`, and `Arena`?
+### What is the difference between `new(T)`, `new(x)`, `atomic.Pointer[T]`, and `Arena`?
 
 Because eBPF has no Go heap garbage collector, ruraq distinguishes local stack allocation from explicit kernel-managed memory.
 
 `new(T)` allocates zero-initialized local storage. The compiler uses the BPF stack when the frame fits. It can promote a large, non-escaping value to a hidden per-CPU scratch map. `new(x)` evaluates `x` once and copies its value into fresh local storage. Neither pointer may escape the current function.
 
-`Kptr[T]` stores a kernel-owned BTF object in a persistent map value. `Set(value)` allocates and stores an object, then drops the previous value. `Clear()` removes and drops the current object.
+`sync/atomic.Pointer[T]` stores a kernel-owned BTF kptr object in a persistent map value. `Store(&value)` allocates and stores an object, then drops the previous value. `Store(nil)` removes and drops the current object. `Swap` exchanges and returns the old owned reference.
 
 `ruraq.Arena` provides explicit shared page-backed memory. Use it when userspace must share the allocation or when code needs explicit page control. `Alloc[T]` and `AllocPages[T]` return nullable pointers. Check the pointer and release it with `defer arena.Free(pointer)`.
 
 ```go
-func ReplaceEntry(tag uint32) bool {
-	return exampleSlot.Set(ExampleEntry{Tag: tag})
+func ReplaceEntry(tag uint32) {
+	exampleSlot.Store(&ExampleEntry{Tag: tag})
 }
 ```
 
@@ -171,7 +171,7 @@ Go's `go` statement cannot return an error, yet admission can fail when all 16 s
 
 Blocking on an empty or full channel requires suspending the running invocation until another thread wakes it up, which eBPF does not allow. Allowing a blocking send or receive would either be rejected by the verifier or force a silent semantic change.
 
-`ruraq.Channel[T]` is a Go channel type backed by a BPF array map and a kernel spin lock. `ruraq.Queue[T]` and `ruraq.RingBuffer[T]` are also Go channel types backed by their matching BPF map types. Native tests use ordinary buffered channels.
+A package-level bidirectional `make(chan T, N)` lowers to a BPF array-backed channel with a kernel spin lock. Adding `//ruraq:map queue` lowers `make(chan T, N)` to `BPF_MAP_TYPE_QUEUE`, and a send-only `chan<- T = make(chan T, N)` lowers to `BPF_MAP_TYPE_RINGBUF`. Native tests use ordinary buffered Go channels.
 
 ```go
 func EnqueueDrop(event DropEvent) {
@@ -210,7 +210,7 @@ Before acquiring any lock, ruraq evaluates all send operands, looks up every par
 
 Package-level `atomic.Int32`, `atomic.Uint32`, `atomic.Int64`, `atomic.Uint64`, and `atomic.Bool` values use shared `.bss` or `.data` storage. Their supported atomic methods lower to BPF atomic instructions.
 
-`sync.Mutex` fields lower to `bpf_spin_lock` in supported `HashMap[K,*V]` and addressable `Array[V]` values. Linux only permits spin-lock fields in hash and array maps, so `TaskStorage[*V]` values cannot contain a mutex. Each map value can contain one mutex. Do not call helpers, kfuncs, map operations, or channel operations while the lock is held. Native Go tests use the standard library implementations.
+`sync.Mutex` fields lower to `bpf_spin_lock` in supported `map[K]*V` and addressable `[N]V` values. Linux only permits spin-lock fields in hash and array maps, so `map[*ruraq.Task]V` values cannot contain a mutex. Each map value can contain one mutex. Do not call helpers, kfuncs, map operations, or channel operations while the lock is held. Native Go tests use the standard library implementations.
 
 ## Functions, Methods, and Control Flow
 

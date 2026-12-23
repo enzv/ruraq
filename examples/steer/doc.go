@@ -7,7 +7,7 @@
 // requires mutual exclusion so user space never observes torn state.
 // This guide combines [ruraq.Netfilter] (Linux 6.4+) and
 // [ruraq.SocketLookup] with a standard [sync.Mutex] compiled directly
-// to bpf_spin_lock inside a [ruraq.HashMap].
+// to bpf_spin_lock inside a native map[K]*V hash map.
 //
 // # Spin-lock protected map state
 //

@@ -16,7 +16,7 @@ go get -tool ruraq.dev/cmd/ruraq@v0
 
 ## 2. Compile a Go package
 
-Write an ordinary Go package with a supported eBPF entry signature (for example, `func Ingress(*ruraq.XDP) ruraq.XDPAction`), then run:
+Write an ordinary Go package with a supported eBPF entry signature (for example, `func Ingress(*ruraq.XDP) ruraq.Verdict`), then run:
 
 ```sh
 go tool ruraq build ./...

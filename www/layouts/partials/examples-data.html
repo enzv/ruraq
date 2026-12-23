@@ -13,8 +13,8 @@ type DropEvent struct {
 }
 
 var (
-	seen  = make(ruraq.HashMap[uint16, uint64], 64)
-	drops = make(ruraq.RingBuffer[DropEvent], 64)
+	seen  = make(map[uint16]uint64, 64)
+	drops chan<- DropEvent = make(chan DropEvent, 64)
 )
 
 func classify(pkt []byte) (protocol uint16, allow bool) {
@@ -25,17 +25,17 @@ func classify(pkt []byte) (protocol uint16, allow bool) {
 	return protocol, protocol == 0x0800
 }
 
-func DropNonIPv4(p *ruraq.XDP) ruraq.XDPAction {
+func DropNonIPv4(p *ruraq.XDP) ruraq.Verdict {
 	protocol, allow := classify(p.Bytes())
 	seen[protocol]++
 	if allow {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	select {
 	case drops <- DropEvent{Protocol: protocol}:
 	default:
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }`
   "TestInspect" `package main
 
@@ -107,11 +107,11 @@ func headerEtherType(pkt []byte) uint16 {
 	return binary.BigEndian.Uint16(pkt[12:14])
 }
 
-func InspectPacket(p *ruraq.XDP) ruraq.XDPAction {
+func InspectPacket(p *ruraq.XDP) ruraq.Verdict {
 	if headerEtherType(p.Bytes()) != 0x0800 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }`
   "CountAndEmit" `package main
 
@@ -124,8 +124,8 @@ type DropEvent struct {
 	Protocol uint16
 }
 
-var exampleSeen = make(ruraq.HashMap[uint16, uint64], 64)
-var exampleDrops = make(ruraq.RingBuffer[DropEvent], 64)
+var exampleSeen = make(map[uint16]uint64, 64)
+var exampleDrops chan<- DropEvent = make(chan DropEvent, 64)
 
 func inspect(pkt []byte, seen map[uint16]uint64, drops chan<- DropEvent) bool {
 	if len(pkt) < 14 {
@@ -143,24 +143,24 @@ func inspect(pkt []byte, seen map[uint16]uint64, drops chan<- DropEvent) bool {
 	return false
 }
 
-func CountAndEmit(p *ruraq.XDP) ruraq.XDPAction {
+func CountAndEmit(p *ruraq.XDP) ruraq.Verdict {
 	if inspect(p.Bytes(), exampleSeen, exampleDrops) {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }`
   "ReplaceEntry" `package main
 
-import "ruraq.dev"
+import "sync/atomic"
 
 type ExampleEntry struct {
 	Tag uint32
 }
 
-var exampleSlot ruraq.Kptr[ExampleEntry]
+var exampleSlot atomic.Pointer[ExampleEntry]
 
-func ReplaceEntry(tag uint32) bool {
-	return exampleSlot.Set(ExampleEntry{Tag: tag})
+func ReplaceEntry(tag uint32) {
+	exampleSlot.Store(&ExampleEntry{Tag: tag})
 }`
   "AllowIPv4" `package main
 
@@ -174,16 +174,16 @@ func match[T ~uint16 | ~uint32](left, right T) bool {
 	return left == right
 }
 
-func AllowIPv4(p *ruraq.XDP) ruraq.XDPAction {
+func AllowIPv4(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 14 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	ethType := bits.ReverseBytes16(binary.BigEndian.Uint16(pkt[12:14]))
 	if !match(ethType, uint16(0x0008)) {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }`
   "RecordIngress" `package main
 
@@ -192,7 +192,8 @@ import (
 	"ruraq.dev"
 )
 
-var exampleQueue = make(ruraq.Queue[uint32], 64)
+//ruraq:map queue
+var exampleQueue = make(chan uint32, 64)
 
 func enqueue(mark uint32) {
 	select {
@@ -201,17 +202,17 @@ func enqueue(mark uint32) {
 	}
 }
 
-func RecordIngress(p *ruraq.XDP) ruraq.XDPAction {
+func RecordIngress(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	mark := binary.LittleEndian.Uint32(pkt[:4])
 	if mark == 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	go enqueue(mark)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }`
 -}}
 {{- $out := dict -}}
