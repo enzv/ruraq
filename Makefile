@@ -53,7 +53,7 @@ sources = $(srcdir) $(srcdir)/Makefile $(srcdir)/go.mod $(srcdir)/go.sum \
 
 .SUFFIXES:
 .DELETE_ON_ERROR:
-.PHONY: all build check check-spdx lint lint-actions vuln cross deadcode test kernel kernel-experimental profile benchmark print-kernels release clean-dist stage-evidence site clean
+.PHONY: all build check check-spdx lint lint-actions vuln cross deadcode test stdlib-audit kernel kernel-experimental profile benchmark print-kernels release clean-dist stage-evidence site clean
 
 all: build
 
@@ -112,6 +112,11 @@ deadcode:
 test:
 	cd "$(srcdir)" && $(GO) generate ./examples/...
 	cd "$(srcdir)" && $(GO) test ./...
+
+stdlib-audit:
+	@mkdir -p "$(srcdir)/.artifacts"
+	cd "$(srcdir)" && RURAQ_STDLIB_AUDIT=1 $(GO) test -json -run '^TestStdlibAudit$$' ./internal > .artifacts/stdlib-audit.jsonl
+	@printf 'Stdlib audit: %s\n' "$(abspath $(srcdir)/.artifacts/stdlib-audit.jsonl)"
 
 kernel kernel-experimental profile:
 	@set -eu; \

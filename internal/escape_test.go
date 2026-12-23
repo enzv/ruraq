@@ -7,11 +7,18 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"go/types"
 	"math"
 	"math/rand/v2"
+	"os"
+	"runtime"
+	"sort"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/tools/go/packages"
 	"ruraq.dev"
 	"ruraq.dev/internal"
 	fixtures "ruraq.dev/internal/testdata"
@@ -1883,5 +1890,420 @@ func TestKernel_Atomics_Local(t *testing.T) {
 			prog := loadDiffXDP(t, "internal/testdata/atomic.go", tc.entry)
 			diffRunXDP(t, prog, tc.fn, internal.XDPPacketWords(tc.input...))
 		})
+	}
+}
+
+type stdlibAuditFixture struct {
+	pkg         string
+	symbols     []string
+	entry       string
+	fn          func(*ruraq.XDP) ruraq.Verdict
+	vectors     [][]byte
+	compilerGap bool
+}
+
+func curatedStdlibAuditFixtures() []stdlibAuditFixture {
+	wordPacket := func(words ...uint32) []byte {
+		buf := make([]byte, max(24, len(words)*4))
+		for i, w := range words {
+			binary.LittleEndian.PutUint32(buf[i*4:i*4+4], w)
+		}
+		return buf
+	}
+	bytesPacket := func(payload string) []byte {
+		buf := make([]byte, 24)
+		copy(buf, payload)
+		return buf
+	}
+	return []stdlibAuditFixture{
+		{
+			pkg: "cmp", symbols: []string{"Compare"}, entry: "StdlibAuditCmpCompare",
+			fn: fixtures.StdlibAuditCmpCompare,
+			vectors: [][]byte{
+				wordPacket(0, 0),
+				wordPacket(1, 2),
+				wordPacket(math.MaxInt32, 0),
+				wordPacket(uint32(0xffffffff), 1),
+			},
+		},
+		{
+			pkg: "cmp", symbols: []string{"Less"}, entry: "StdlibAuditCmpLess",
+			fn: fixtures.StdlibAuditCmpLess,
+			vectors: [][]byte{
+				wordPacket(0, 0),
+				wordPacket(1, 2),
+				wordPacket(math.MaxUint32, 0),
+			},
+		},
+		{
+			pkg: "cmp", symbols: []string{"Or"}, entry: "StdlibAuditCmpOr",
+			fn: fixtures.StdlibAuditCmpOr,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0),
+				wordPacket(0, 0, 7),
+				wordPacket(0, 5, 7),
+				wordPacket(3, 5, 7),
+			},
+		},
+		{
+			pkg: "math/bits", symbols: []string{"RotateLeft32", "RotateLeft64"}, entry: "StdlibAuditBitsRotateLeft",
+			fn: fixtures.StdlibAuditBitsRotateLeft,
+			vectors: [][]byte{
+				wordPacket(0x12345678, 0, 0xdeadbeef, 0x01234567),
+				wordPacket(0x12345678, 7, 0xdeadbeef, 0x01234567),
+				wordPacket(0x80000001, uint32(0xfffffffd), 0x80000000, 0x00000001),
+			},
+		},
+		{
+			pkg: "math/bits", symbols: []string{"ReverseBytes16", "ReverseBytes32", "ReverseBytes64"}, entry: "StdlibAuditBitsReverseBytes",
+			fn: fixtures.StdlibAuditBitsReverseBytes,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0, 0),
+				wordPacket(0x00001234, 0x11223344, 0x01020304, 0x05060708),
+			},
+		},
+		{
+			pkg: "math/bits", symbols: []string{"LeadingZeros32", "LeadingZeros64"}, entry: "StdlibAuditBitsLeadingZeros",
+			fn: fixtures.StdlibAuditBitsLeadingZeros,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0, 0),
+				wordPacket(1, 0, 1, 0),
+				wordPacket(0x80000000, 0, 0xffffffff, 0xffffffff),
+			},
+		},
+		{
+			pkg: "math/bits", symbols: []string{"TrailingZeros32", "TrailingZeros64"}, entry: "StdlibAuditBitsTrailingZeros",
+			fn: fixtures.StdlibAuditBitsTrailingZeros,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0, 0),
+				wordPacket(1, 0, 1, 0),
+				wordPacket(0x80000000, 0, 0xffffffff, 0xffffffff),
+			},
+		},
+		{
+			pkg: "math/bits", symbols: []string{"OnesCount32", "OnesCount64"}, entry: "StdlibAuditBitsOnesCount",
+			fn: fixtures.StdlibAuditBitsOnesCount,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0, 0),
+				wordPacket(1, 0, 1, 0),
+				wordPacket(0x80000000, 0, 0xffffffff, 0xffffffff),
+			},
+		},
+		{
+			pkg: "math/bits", symbols: []string{"Add32", "Sub32", "Mul32"}, entry: "StdlibAuditBitsAddSubMul",
+			fn: fixtures.StdlibAuditBitsAddSubMul,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0),
+				wordPacket(math.MaxUint32, 1, 1),
+				wordPacket(0x12345678, 0x9abcdef0, 0),
+			},
+		},
+		{
+			pkg: "slices", symbols: []string{"Equal", "Compare"}, entry: "StdlibAuditSlicesEqualCompare",
+			fn: fixtures.StdlibAuditSlicesEqualCompare, compilerGap: true,
+			vectors: [][]byte{
+				bytesPacket("ABCDABCD"),
+				bytesPacket("ABCDABCE"),
+				bytesPacket("ABCEABCD"),
+			},
+		},
+		{
+			pkg: "slices", symbols: []string{"Contains", "Index"}, entry: "StdlibAuditSlicesContainsIndex",
+			fn: fixtures.StdlibAuditSlicesContainsIndex, compilerGap: true,
+			vectors: [][]byte{
+				bytesPacket("ABCDB"),
+				bytesPacket("ABCDZ"),
+			},
+		},
+		{
+			pkg: "slices", symbols: []string{"Reverse"}, entry: "StdlibAuditSlicesReverse",
+			fn: fixtures.StdlibAuditSlicesReverse, compilerGap: true,
+			vectors: [][]byte{bytesPacket("ABCD")},
+		},
+		{
+			pkg: "slices", symbols: []string{"Min", "Max"}, entry: "StdlibAuditSlicesMinMax",
+			fn: fixtures.StdlibAuditSlicesMinMax, compilerGap: true,
+			vectors: [][]byte{
+				wordPacket(10, 2, 99, 4),
+				wordPacket(0, 0, 0, 0),
+				wordPacket(math.MaxUint32, 1, 2, 3),
+			},
+		},
+		{
+			pkg: "encoding/binary", symbols: []string{"BigEndian", "LittleEndian"}, entry: "StdlibAuditBinaryEndian",
+			fn: fixtures.StdlibAuditBinaryEndian,
+			vectors: [][]byte{
+				wordPacket(0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10),
+				wordPacket(0, 0, 0, 0),
+			},
+		},
+		{
+			pkg: "hash/fnv", symbols: []string{"New32a", "New64a"}, entry: "StdlibAuditHashFNV",
+			fn: fixtures.StdlibAuditHashFNV,
+			vectors: [][]byte{
+				bytesPacket("ruraqdev"),
+				make([]byte, 24),
+			},
+		},
+		{
+			pkg: "unicode/utf8", symbols: []string{"ValidRune", "RuneLen"}, entry: "StdlibAuditUTF8ValidAndLen",
+			fn: fixtures.StdlibAuditUTF8ValidAndLen,
+			vectors: [][]byte{
+				wordPacket('A'),
+				wordPacket(0x03bb),
+				wordPacket(0x1f600),
+				wordPacket(0xd800),
+				wordPacket(0x110000),
+				wordPacket(0xffffffff),
+			},
+		},
+		{
+			pkg: "bytes", symbols: []string{"Equal", "HasPrefix", "HasSuffix"}, entry: "StdlibAuditBytesPrefixSuffix",
+			fn: fixtures.StdlibAuditBytesPrefixSuffix,
+			vectors: [][]byte{
+				bytesPacket("GOeBPF!!"),
+				bytesPacket("NOPE...."),
+			},
+		},
+		{
+			pkg: "bytes", symbols: []string{"Contains", "IndexByte", "LastIndexByte"}, entry: "StdlibAuditBytesSearch",
+			fn: fixtures.StdlibAuditBytesSearch,
+			vectors: [][]byte{
+				bytesPacket("GOeBPF!!"),
+				bytesPacket("NOPE...."),
+			},
+		},
+		{
+			pkg: "strings", symbols: []string{"HasPrefix", "HasSuffix", "Contains", "IndexByte"}, entry: "StdlibAuditStringsOps",
+			fn: fixtures.StdlibAuditStringsOps,
+			vectors: [][]byte{
+				bytesPacket("GOBPF!!!"),
+				bytesPacket("xxxxxxxx"),
+			},
+		},
+		{
+			pkg: "net/netip", symbols: []string{"AddrFrom4", "AddrPortFrom", "PrefixFrom"}, entry: "StdlibAuditNetipOps",
+			fn: fixtures.StdlibAuditNetipOps,
+			vectors: [][]byte{
+				{10, 0, 0, 1, 0x01, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			},
+		},
+		{
+			pkg: "sync/atomic", symbols: []string{"Uint32"}, entry: "StdlibAuditAtomicOps",
+			fn: fixtures.StdlibAuditAtomicOps,
+			vectors: [][]byte{
+				wordPacket(0, 0),
+				wordPacket(10, 5),
+				wordPacket(math.MaxUint32, 1),
+			},
+		},
+		{
+			pkg: "time", symbols: []string{"Duration"}, entry: "StdlibAuditTimeDuration",
+			fn: fixtures.StdlibAuditTimeDuration,
+			vectors: [][]byte{
+				wordPacket(0),
+				wordPacket(42),
+				wordPacket(1000),
+			},
+		},
+	}
+}
+
+func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym string, kernelEnabled bool) (outcome, reason string) {
+	t.Helper()
+	obj, err := internal.CompileTestObject("testdata/stdlib.go", fixture.entry, ebpf.XDP, &internal.Options{License: "GPL"})
+	if err != nil {
+		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
+		o, r := internal.ClassifyStdlibAuditError(err)
+		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, o, r)
+		if fixture.compilerGap {
+			return o, r
+		}
+		t.Fatalf("curated stdlib fixture %s/%s (%s) failed to compile: %v", fixture.pkg, sym, fixture.entry, err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+	if err != nil {
+		t.Fatalf("parse compiled ELF for %s: %v", fixture.entry, err)
+	}
+	progSpec := spec.Programs[fixture.entry]
+	if progSpec == nil {
+		t.Fatalf("compiled ELF missing program %s", fixture.entry)
+	}
+	internal.RecordStdlibAuditCompiler(t, "compiled", len(progSpec.Instructions))
+
+	if !kernelEnabled {
+		internal.RecordStdlibAuditCapability(t)
+		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "compiled_only", "no_kernel")
+		return "compiled_only", "no_kernel"
+	}
+	prog, err := internal.KernelTestXDPProgram(t, "internal/testdata/stdlib.go", fixture.entry)
+	if err != nil {
+		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "compiled_only", "verifier_rejected")
+		t.Fatalf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
+	}
+
+	for _, vec := range fixture.vectors {
+		gcBuf := bytes.Clone(vec)
+		var x ruraq.XDP
+		x.Data = gcBuf
+		wantRet := xdpVerdictABI(fixture.fn(&x))
+		wantOut := x.Data
+
+		bpfOut := make([]byte, max(len(vec), len(wantOut)))
+		opts := &ebpf.RunOptions{
+			Data:    bytes.Clone(vec),
+			DataOut: bpfOut,
+		}
+		gotRet, runErr := internal.KernelProgramRun(t, prog, opts)
+		if runErr != nil {
+			internal.RecordStdlibAuditRun(t, "error")
+			internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "diverged", "other")
+			t.Fatalf("BPF_PROG_RUN(%s): %v", fixture.entry, runErr)
+		}
+		internal.RecordStdlibAuditRun(t, "returned")
+		if gotRet != wantRet || len(opts.DataOut) < len(wantOut) || !bytes.Equal(opts.DataOut[:len(wantOut)], wantOut) {
+			internal.RecordGoParity(t, false)
+			internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "diverged", "other")
+			t.Fatalf("differential parity divergence in %s/%s (%s): ruraq=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
+				fixture.pkg, sym, fixture.entry, gotRet, opts.DataOut[:min(len(opts.DataOut), len(wantOut))], wantRet, wantOut)
+		}
+	}
+	internal.RecordGoParity(t, true)
+	internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "verified", "")
+	return "verified", ""
+}
+
+func TestKernel_StdlibAudit_Parity(t *testing.T) {
+	internal.Subject(t, internal.SubjectStdlibAudit)
+	t.Parallel()
+	internal.RequireKernelTests(t)
+
+	for _, fixture := range curatedStdlibAuditFixtures() {
+		if fixture.compilerGap {
+			continue
+		}
+		sym := strings.Join(fixture.symbols, ",")
+		t.Run(fixture.pkg+"/"+sym, func(t *testing.T) {
+			t.Parallel()
+			runCuratedStdlibAuditFixture(t, fixture, sym, true)
+		})
+	}
+}
+
+func TestStdlibAudit(t *testing.T) {
+	if os.Getenv("RURAQ_STDLIB_AUDIT") != "1" {
+		internal.SkipOptIn(t, "set RURAQ_STDLIB_AUDIT=1 to run the full Go stdlib audit")
+	}
+	kernelEnabled := os.Getenv("RURAQ_KERNEL_TESTS") == "1"
+
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedTypes,
+		Env:  append(os.Environ(), "GOOS=linux", "GOARCH=amd64"),
+	}
+	pkgs, err := packages.Load(cfg, "std")
+	if err != nil {
+		t.Fatalf("packages.Load(std): %v", err)
+	}
+
+	curatedByKey := make(map[string]stdlibAuditFixture)
+	for _, f := range curatedStdlibAuditFixtures() {
+		for _, s := range f.symbols {
+			curatedByKey[f.pkg+"/"+s] = f
+		}
+	}
+
+	var (
+		pkgCount     atomic.Int64
+		symCount     atomic.Int64
+		verified     atomic.Int64
+		compiledOnly atomic.Int64
+		diverged     atomic.Int64
+		outOfScope   atomic.Int64
+		compilerGap  atomic.Int64
+		untested     atomic.Int64
+		panics       atomic.Int64
+	)
+
+	t.Cleanup(func() {
+		internal.RecordStdlibAuditSummary(t, internal.StdlibAuditSummary{
+			GoVersion:     runtime.Version(),
+			KernelRelease: os.Getenv("RURAQ_KERNEL_RELEASE"),
+			Packages:      pkgCount.Load(),
+			Symbols:       symCount.Load(),
+			Verified:      verified.Load(),
+			CompiledOnly:  compiledOnly.Load(),
+			Diverged:      diverged.Load(),
+			OutOfScope:    outOfScope.Load(),
+			CompilerGap:   compilerGap.Load(),
+			Untested:      untested.Load(),
+			Panics:        panics.Load(),
+		})
+	})
+
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].PkgPath < pkgs[j].PkgPath })
+	for _, pkg := range pkgs {
+		if pkg == nil || pkg.Types == nil || pkg.Types.Scope() == nil {
+			continue
+		}
+		path := pkg.PkgPath
+		if path == "unsafe" || path == "C" || strings.HasPrefix(path, "internal/") ||
+			strings.Contains(path, "/internal/") || strings.HasSuffix(path, "/internal") ||
+			strings.HasPrefix(path, "vendor/") || strings.Contains(path, "/vendor/") {
+			continue
+		}
+		pkgCount.Add(1)
+
+		scope := pkg.Types.Scope()
+		for _, name := range scope.Names() {
+			obj := scope.Lookup(name)
+			if obj == nil || !obj.Exported() {
+				continue
+			}
+			key := path + "/" + name
+			fixture, isCurated := curatedByKey[key]
+			fn, isFunc := obj.(*types.Func)
+			if !isFunc && !isCurated {
+				continue
+			}
+			symCount.Add(1)
+
+			t.Run(key, func(t *testing.T) {
+				t.Parallel()
+				defer func() {
+					if r := recover(); r != nil {
+						panics.Add(1)
+						internal.RecordStdlibAuditSymbol(t, path, name, "panic", "other")
+						t.Fatalf("compiler panic auditing %s: %v", key, r)
+					}
+				}()
+
+				if isCurated {
+					outcome, _ := runCuratedStdlibAuditFixture(t, fixture, name, kernelEnabled)
+					switch outcome {
+					case "verified":
+						verified.Add(1)
+					case "compiled_only":
+						compiledOnly.Add(1)
+					case "diverged":
+						diverged.Add(1)
+					case "compiler_gap":
+						compilerGap.Add(1)
+					case "out_of_scope":
+						outOfScope.Add(1)
+					}
+					return
+				}
+
+				sig, _ := fn.Type().(*types.Signature)
+				if !internal.ClassifyStdlibSignature(sig) {
+					outOfScope.Add(1)
+					internal.RecordStdlibAuditSymbol(t, path, name, "out_of_scope", "signature")
+					return
+				}
+				untested.Add(1)
+				internal.RecordStdlibAuditSymbol(t, path, name, "untested", "")
+			})
+		}
 	}
 }

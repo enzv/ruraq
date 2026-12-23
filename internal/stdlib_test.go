@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"go/constant"
 	"go/importer"
 	"go/types"
@@ -720,5 +722,155 @@ func TestStdlibStringsRejectsUnboundedArguments(t *testing.T) {
 	err := validateStringSequenceCallIR(call, &functionAnalysis{irFunction: function})
 	if err == nil || !strings.Contains(err.Error(), "strings.HasPrefix argument 2 has no fixed, live string bound") {
 		t.Fatalf("validateStringSequenceCallIR() = %v, want an unbounded-argument error", err)
+	}
+}
+
+// ClassifyStdlibAuditError maps a structured compiler diagnostic to its closed
+// (stdlib.outcome, stdlib.reason) pair without ad-hoc regexes.
+func ClassifyStdlibAuditError(err error) (outcome, reason string) {
+	if err == nil {
+		return "verified", ""
+	}
+	var diag *diagnosticError
+	code, msg := "", err.Error()
+	if errors.As(err, &diag) && diag != nil {
+		code = diag.code
+		msg = diag.message
+	}
+	lower := strings.ToLower(msg)
+	switch code {
+	case "runtime-semantics":
+		switch {
+		case strings.Contains(lower, "heap"):
+			return "out_of_scope", "heap"
+		case strings.Contains(lower, "reflect"):
+			return "out_of_scope", "reflect"
+		case strings.Contains(lower, "goroutine") || strings.Contains(lower, "channel") || strings.Contains(lower, "concurren"):
+			return "out_of_scope", "concurrency"
+		case strings.Contains(lower, "syscall"):
+			return "out_of_scope", "syscall"
+		default:
+			return "out_of_scope", "runtime"
+		}
+	case "target-unsupported":
+		switch {
+		case strings.Contains(lower, "syscall"):
+			return "out_of_scope", "syscall"
+		case strings.Contains(lower, "assembly") || strings.Contains(lower, "bodyless") || strings.Contains(lower, "unavailable"):
+			return "out_of_scope", "assembly"
+		default:
+			return "out_of_scope", "runtime"
+		}
+	case "safety-unproven":
+		switch {
+		case strings.Contains(lower, "loop"):
+			return "compiler_gap", "loop_bound"
+		case strings.Contains(lower, "bound") || strings.Contains(lower, "range") || strings.Contains(lower, "length"):
+			return "compiler_gap", "bounds_proof"
+		default:
+			return "compiler_gap", "other"
+		}
+	case "compiler-unsupported":
+		switch {
+		case strings.Contains(lower, "source body") && strings.Contains(lower, "unavailable"):
+			return "out_of_scope", "assembly"
+		case strings.Contains(lower, "rodata") || strings.Contains(lower, "global"):
+			return "compiler_gap", "rodata"
+		case strings.Contains(lower, "generic") || strings.Contains(lower, "type param"):
+			return "compiler_gap", "generics"
+		case strings.Contains(lower, "layout") || strings.Contains(lower, "size") || strings.Contains(lower, "align"):
+			return "compiler_gap", "type_layout"
+		case strings.Contains(lower, "statement"):
+			return "compiler_gap", "unsupported_stmt"
+		case strings.Contains(lower, "expression") || strings.Contains(lower, "conversion") || strings.Contains(lower, "operator"):
+			return "compiler_gap", "unsupported_expr"
+		default:
+			return "compiler_gap", "other"
+		}
+	default:
+		return "compiler_gap", "other"
+	}
+}
+
+func isEBpfCompatibleType(typ types.Type, depth int) bool {
+	if typ == nil || depth > 4 {
+		return false
+	}
+	switch t := types.Unalias(typ).(type) {
+	case *types.Basic:
+		info := t.Info()
+		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
+	case *types.Array:
+		return isEBpfCompatibleType(t.Elem(), depth+1)
+	case *types.Slice:
+		return isEBpfCompatibleType(t.Elem(), depth+1)
+	case *types.Struct:
+		for i := range t.NumFields() {
+			if !isEBpfCompatibleType(t.Field(i).Type(), depth+1) {
+				return false
+			}
+		}
+		return true
+	case *types.Named:
+		if t.Obj() != nil && t.Obj().Pkg() == nil && t.Obj().Name() == "error" {
+			return true
+		}
+		return isEBpfCompatibleType(t.Underlying(), depth+1)
+	case *types.TypeParam:
+		return true
+	default:
+		return false
+	}
+}
+
+// ClassifyStdlibSignature reports whether a standard library function signature
+// belongs to the eBPF-compatible scalar/slice/struct subset.
+func ClassifyStdlibSignature(sig *types.Signature) bool {
+	if sig == nil || sig.Recv() != nil {
+		return false
+	}
+	for i := range sig.Params().Len() {
+		if !isEBpfCompatibleType(sig.Params().At(i).Type(), 0) {
+			return false
+		}
+	}
+	for i := range sig.Results().Len() {
+		if !isEBpfCompatibleType(sig.Results().At(i).Type(), 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestClassifyStdlibAuditError(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantOutcome string
+		wantReason  string
+	}{
+		{"nil", nil, "verified", ""},
+		{"heap", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "heap allocation"}, "out_of_scope", "heap"},
+		{"reflect", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "reflect.TypeOf requires runtime metadata"}, "out_of_scope", "reflect"},
+		{"concurrency", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "goroutine scheduling"}, "out_of_scope", "concurrency"},
+		{"runtime", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "general panic unwinding"}, "out_of_scope", "runtime"},
+		{"syscall", &diagnosticError{code: "target-unsupported", phase: PhaseLower, message: "syscall not available"}, "out_of_scope", "syscall"},
+		{"assembly", &diagnosticError{code: "compiler-unsupported", phase: PhaseLoad, message: "source body for runtime.systemstack is unavailable"}, "out_of_scope", "assembly"},
+		{"loop_bound", &diagnosticError{code: "safety-unproven", phase: PhaseAnalyze, message: "loop bound cannot be proven"}, "compiler_gap", "loop_bound"},
+		{"bounds_proof", &diagnosticError{code: "safety-unproven", phase: PhaseAnalyze, message: "slice bounds not proven"}, "compiler_gap", "bounds_proof"},
+		{"rodata", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "rodata table layout"}, "compiler_gap", "rodata"},
+		{"generics", &diagnosticError{code: "compiler-unsupported", phase: PhaseMIR, message: "generic instantiation unsupported"}, "compiler_gap", "generics"},
+		{"type_layout", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "unsupported struct size and alignment"}, "compiler_gap", "type_layout"},
+		{"unsupported_expr", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "conversion outside subset"}, "compiler_gap", "unsupported_expr"},
+		{"unsupported_stmt", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "unsupported statement form"}, "compiler_gap", "unsupported_stmt"},
+		{"fallback", fmt.Errorf("unexpected error"), "compiler_gap", "other"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, reason := ClassifyStdlibAuditError(tc.err)
+			if outcome != tc.wantOutcome || reason != tc.wantReason {
+				t.Fatalf("ClassifyStdlibAuditError(%v) = (%q, %q), want (%q, %q)", tc.err, outcome, reason, tc.wantOutcome, tc.wantReason)
+			}
+		})
 	}
 }

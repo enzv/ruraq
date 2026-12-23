@@ -61,6 +61,7 @@ const (
 	subjectStdlibBytes
 	subjectStdlibIO
 	subjectStdlibMathBits
+	subjectStdlibAudit
 	subjectProgramXDP
 	subjectProgramTC
 	subjectProgramTracepoint
@@ -116,6 +117,7 @@ var testSubjectNames = [subjectCount]string{
 	subjectStdlibBytes:        "stdlib.bytes",
 	subjectStdlibIO:           "stdlib.io",
 	subjectStdlibMathBits:     "stdlib.math_bits",
+	subjectStdlibAudit:        "stdlib.audit",
 	subjectProgramXDP:         "program.xdp",
 	subjectProgramTC:          "program.tc",
 	subjectProgramTracepoint:  "program.tracepoint",
@@ -172,6 +174,7 @@ const (
 	skipKindEnvironment
 	skipKindDisabled
 	skipKindPermission
+	skipKindOptIn
 	skipKindCount
 )
 
@@ -180,6 +183,7 @@ var skipKindNames = [skipKindCount]string{
 	skipKindEnvironment: "environment",
 	skipKindDisabled:    "disabled",
 	skipKindPermission:  "permission",
+	skipKindOptIn:       "opt_in",
 }
 
 func skipWithKind(t testing.TB, kind skipKind, capability, format string, args ...any) {
@@ -1389,8 +1393,13 @@ func TestEvidenceConventions(t *testing.T) {
 		"recordCollection":            true,
 		"recordKernelVerifierOutcome": true,
 		"recordKernelVerifierStats":   true,
-		"recordKernelRunCall":         true,
-		"recordGoParity":              true,
+		"recordKernelRunCall":           true,
+		"recordGoParity":                true,
+		"RecordStdlibAuditSymbol":       true,
+		"RecordStdlibAuditCompiler":     true,
+		"RecordStdlibAuditCapability":   true,
+		"RecordStdlibAuditRun":          true,
+		"RecordStdlibAuditSummary":      true,
 	}
 	authorizedSkipFuncs := map[string]bool{
 		"skipWithKind": true,
@@ -1612,6 +1621,7 @@ const (
 	SubjectStdlibBinary    = subjectStdlibBinary
 	SubjectStdlibBytes     = subjectStdlibBytes
 	SubjectStdlibMathBits  = subjectStdlibMathBits
+	SubjectStdlibAudit     = subjectStdlibAudit
 	SubjectSubprogramABI   = subjectSubprogramABI
 )
 
@@ -1650,6 +1660,76 @@ func PermissionUnavailable(err error) bool { return permissionUnavailable(err) }
 func SkipDisabled(t *testing.T, reason string) {
 	t.Helper()
 	skipDisabled(t, "%s", reason)
+}
+
+func SkipOptIn(t *testing.T, reason string) {
+	t.Helper()
+	skipWithKind(t, skipKindOptIn, "", "%s", reason)
+}
+
+func CompileTestObject(source, entry string, kind ebpf.ProgramType, opts *Options) ([]byte, error) {
+	return testCompileObject(source, entry, kind, opts)
+}
+
+func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, outcome, reason string) {
+	t.Helper()
+	t.Attr("stdlib.package", pkg)
+	t.Attr("stdlib.symbol", sym)
+	t.Attr("stdlib.outcome", outcome)
+	if reason != "" {
+		t.Attr("stdlib.reason", reason)
+	}
+}
+
+func RecordStdlibAuditCompiler(t *testing.T, outcome string, insns int) {
+	t.Helper()
+	t.Attr("compiler.outcome", outcome)
+	if insns > 0 {
+		t.Attr("program.insns", strconv.Itoa(insns))
+	}
+}
+
+func RecordStdlibAuditCapability(t *testing.T) {
+	t.Helper()
+	t.Attr("skip.kind", "capability")
+}
+
+func RecordStdlibAuditRun(t *testing.T, outcome string) {
+	t.Helper()
+	t.Attr("run.outcome", outcome)
+}
+
+type StdlibAuditSummary struct {
+	GoVersion     string
+	KernelRelease string
+	Packages      int64
+	Symbols       int64
+	Verified      int64
+	CompiledOnly  int64
+	Diverged      int64
+	OutOfScope    int64
+	CompilerGap   int64
+	Untested      int64
+	Panics        int64
+}
+
+func RecordStdlibAuditSummary(t *testing.T, s StdlibAuditSummary) {
+	t.Helper()
+	if s.GoVersion != "" {
+		t.Attr("go.version", s.GoVersion)
+	}
+	if s.KernelRelease != "" {
+		t.Attr("kernel.release", s.KernelRelease)
+	}
+	t.Attr("stdlib.audit.packages", strconv.FormatInt(s.Packages, 10))
+	t.Attr("stdlib.audit.symbols", strconv.FormatInt(s.Symbols, 10))
+	t.Attr("stdlib.audit.verified", strconv.FormatInt(s.Verified, 10))
+	t.Attr("stdlib.audit.compiled_only", strconv.FormatInt(s.CompiledOnly, 10))
+	t.Attr("stdlib.audit.diverged", strconv.FormatInt(s.Diverged, 10))
+	t.Attr("stdlib.audit.out_of_scope", strconv.FormatInt(s.OutOfScope, 10))
+	t.Attr("stdlib.audit.compiler_gap", strconv.FormatInt(s.CompilerGap, 10))
+	t.Attr("stdlib.audit.untested", strconv.FormatInt(s.Untested, 10))
+	t.Attr("stdlib.audit.panics", strconv.FormatInt(s.Panics, 10))
 }
 
 func XDPPacketWords(words ...uint32) []byte { return xdpPacketWords(words...) }

@@ -534,7 +534,7 @@ func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, expecte
 	if leftMaximum < 0 || rightMaximum < 0 || max(leftMaximum, rightMaximum) > maxStackBytes {
 		return FormatError("bytes.%s comparison exceeds the bounded byte limit", instruction.Call.ExternalFunction().Name)
 	}
-	if operation == byteSlicePrefix || operation == byteSliceSuffix || operation == byteSliceContains {
+	if operation == byteSlicePrefix || operation == byteSliceSuffix || operation == byteSliceContains || operation == byteSliceIndex {
 		return b.lowerByteMatch(instruction, operation, leftMaximum, rightMaximum)
 	}
 	if operation == byteSliceEqual {
