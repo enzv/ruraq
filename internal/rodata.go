@@ -506,29 +506,211 @@ func (b *backend) globalRodataArrayForIndexAddr(address *InstructionIR) (localRo
 }
 
 // rodataStructPtrGlobalForValueIR returns the global and metadata when val is a
-// load (*global) of an immutable package-level struct pointer stored in .rodata.
+// load (*global) of an immutable package-level struct pointer stored in .rodata,
+// or a constant-indexed element of an immutable []*Struct .rodata slice.
 func rodataStructPtrGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructPtrInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.rodataStructPtrsIR) == 0 {
+	if fn == nil || val == nil || globals == nil || (len(globals.rodataStructPtrsIR) == 0 && len(globals.rodataStructPtrSlicesIR) == 0) {
 		return nil, rodataStructPtrInfo{}, false
 	}
 	if val.Def == nil || val.Def.Operation != IROpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
 		return nil, rodataStructPtrInfo{}, false
 	}
 	op := fn.Value(val.Def.Args[0])
-	if op == nil || op.Kind != ValGlobal || op.Global == nil {
+	if op == nil {
 		return nil, rodataStructPtrInfo{}, false
 	}
-	info, ok := globals.rodataStructPtrsIR[op.Global]
+	if op.Kind == ValGlobal && op.Global != nil {
+		info, ok := globals.rodataStructPtrsIR[op.Global]
+		if !ok {
+			return nil, rodataStructPtrInfo{}, false
+		}
+		return op.Global, info, true
+	}
+	if op.Def != nil && op.Def.Operation == IROpIndexAddr && len(op.Def.Args) == 2 {
+		g, sliceInfo, ok := rodataStructPtrSliceGlobalForValueIR(fn, fn.Value(op.Def.Args[0]), globals)
+		if !ok {
+			return nil, rodataStructPtrInfo{}, false
+		}
+		idx, ok := rodataConstantInt64IR(fn, fn.Value(op.Def.Args[1]), globals)
+		if !ok || idx < 0 || int(idx) >= len(sliceInfo.elems) {
+			return nil, rodataStructPtrInfo{}, false
+		}
+		return g, sliceInfo.elems[idx], true
+	}
+	return nil, rodataStructPtrInfo{}, false
+}
+
+// rodataStructPtrSliceGlobalForValueIR returns the global and metadata when val
+// is a load (*global) of an immutable package-level []*Struct slice stored in
+// .rodata, or a constant subslice thereof.
+func rodataStructPtrSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructPtrSliceInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataStructPtrSlicesIR) == 0 || val.Def == nil {
+		return nil, rodataStructPtrSliceInfo{}, false
+	}
+	if val.Def.Operation == IROpSlice && len(val.Def.Args) >= 1 {
+		g, baseInfo, ok := rodataStructPtrSliceGlobalForValueIR(fn, fn.Value(val.Def.Args[0]), globals)
+		if !ok {
+			return nil, rodataStructPtrSliceInfo{}, false
+		}
+		lo := int64(0)
+		if len(val.Def.Args) >= 2 && val.Def.Args[1] != NoValue {
+			v, ok := rodataConstantInt64IR(fn, fn.Value(val.Def.Args[1]), globals)
+			if !ok || v < 0 || v > int64(len(baseInfo.elems)) {
+				return nil, rodataStructPtrSliceInfo{}, false
+			}
+			lo = v
+		}
+		hi := int64(len(baseInfo.elems))
+		if len(val.Def.Args) >= 3 && val.Def.Args[2] != NoValue {
+			v, ok := rodataConstantInt64IR(fn, fn.Value(val.Def.Args[2]), globals)
+			if !ok || v < lo || v > int64(len(baseInfo.elems)) {
+				return nil, rodataStructPtrSliceInfo{}, false
+			}
+			hi = v
+		}
+		return g, rodataStructPtrSliceInfo{
+			elemType: baseInfo.elemType,
+			elems:    baseInfo.elems[lo:hi],
+		}, true
+	}
+	if val.Def.Operation != IROpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
+		return nil, rodataStructPtrSliceInfo{}, false
+	}
+	op := fn.Value(val.Def.Args[0])
+	if op == nil || op.Kind != ValGlobal || op.Global == nil {
+		return nil, rodataStructPtrSliceInfo{}, false
+	}
+	info, ok := globals.rodataStructPtrSlicesIR[op.Global]
 	if !ok {
-		return nil, rodataStructPtrInfo{}, false
+		return nil, rodataStructPtrSliceInfo{}, false
 	}
 	return op.Global, info, true
+}
+
+// rodataStringSliceGlobalForValueIR returns the global and metadata when val is
+// a load (*global) of an immutable package-level []string slice stored in
+// .rodata, or a constant subslice thereof.
+func rodataStringSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringSliceInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataStringSlicesIR) == 0 || val.Def == nil {
+		return nil, rodataStringSliceInfo{}, false
+	}
+	if val.Def.Operation == IROpSlice && len(val.Def.Args) >= 1 {
+		g, baseInfo, ok := rodataStringSliceGlobalForValueIR(fn, fn.Value(val.Def.Args[0]), globals)
+		if !ok {
+			return nil, rodataStringSliceInfo{}, false
+		}
+		lo := int64(0)
+		if len(val.Def.Args) >= 2 && val.Def.Args[1] != NoValue {
+			v, ok := rodataConstantInt64IR(fn, fn.Value(val.Def.Args[1]), globals)
+			if !ok || v < 0 || v > int64(len(baseInfo.elems)) {
+				return nil, rodataStringSliceInfo{}, false
+			}
+			lo = v
+		}
+		hi := int64(len(baseInfo.elems))
+		if len(val.Def.Args) >= 3 && val.Def.Args[2] != NoValue {
+			v, ok := rodataConstantInt64IR(fn, fn.Value(val.Def.Args[2]), globals)
+			if !ok || v < lo || v > int64(len(baseInfo.elems)) {
+				return nil, rodataStringSliceInfo{}, false
+			}
+			hi = v
+		}
+		return g, rodataStringSliceInfo{
+			elemType: baseInfo.elemType,
+			elems:    baseInfo.elems[lo:hi],
+		}, true
+	}
+	if val.Def.Operation != IROpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
+		return nil, rodataStringSliceInfo{}, false
+	}
+	op := fn.Value(val.Def.Args[0])
+	if op == nil || op.Kind != ValGlobal || op.Global == nil {
+		return nil, rodataStringSliceInfo{}, false
+	}
+	info, ok := globals.rodataStringSlicesIR[op.Global]
+	if !ok {
+		return nil, rodataStringSliceInfo{}, false
+	}
+	return op.Global, info, true
+}
+
+// rodataStructValGlobalForValueIR returns the global and metadata when val is
+// an immutable package-level struct value (or its address) stored in .rodata.
+func rodataStructValGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructValInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataStructValsIR) == 0 {
+		return nil, rodataStructValInfo{}, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		info, ok := globals.rodataStructValsIR[val.Global]
+		if ok {
+			return val.Global, info, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			info, ok := globals.rodataStructValsIR[op.Global]
+			if ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, rodataStructValInfo{}, false
+}
+
+// rodataStructValFieldPtrForValueIR returns the canonical .rodata pointer field
+// metadata when val loads a *T pointer field from an immutable .rodata struct
+// value global (preserving Go pointer identity across distinct &T{...} literals).
+func rodataStructValFieldPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (rodataStructPtrFieldInfo, bool) {
+	if fn == nil || val == nil || val.Def == nil || globals == nil || len(globals.rodataStructValsIR) == 0 {
+		return rodataStructPtrFieldInfo{}, false
+	}
+	if val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		fa := fn.Value(val.Def.Args[0])
+		if fa != nil && fa.Def != nil && fa.Def.Operation == IROpFieldAddr && len(fa.Def.Args) == 1 {
+			if _, info, ok := rodataStructValGlobalForValueIR(fn, fn.Value(fa.Def.Args[0]), globals); ok {
+				pf, ok := info.ptrFields[fa.Def.FieldIdx]
+				return pf, ok
+			}
+		}
+	}
+	if val.Def.Operation == IROpField && len(val.Def.Args) == 1 {
+		if _, info, ok := rodataStructValGlobalForValueIR(fn, fn.Value(val.Def.Args[0]), globals); ok {
+			pf, ok := info.ptrFields[val.Def.FieldIdx]
+			return pf, ok
+		}
+	}
+	return rodataStructPtrFieldInfo{}, false
+}
+
+// rodataUniqueHandleGlobalForValueIR returns the global and canonical .rodata
+// handle metadata when val is a load (*global) of an immutable unique.Handle[T].
+func rodataUniqueHandleGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataUniqueHandleInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataUniqueHandlesIR) == 0 {
+		return nil, rodataUniqueHandleInfo{}, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		info, ok := globals.rodataUniqueHandlesIR[val.Global]
+		if ok {
+			return val.Global, info, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			info, ok := globals.rodataUniqueHandlesIR[op.Global]
+			if ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, rodataUniqueHandleInfo{}, false
 }
 
 // rodataStructPtrScalarFieldForValueIR returns the compile-time constant value
 // when val loads a scalar field of an immutable .rodata struct pointer global.
 func rodataStructPtrScalarFieldForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (constant.Value, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.rodataStructPtrsIR) == 0 {
+	if fn == nil || val == nil || globals == nil || (len(globals.rodataStructPtrsIR) == 0 && len(globals.rodataStructPtrSlicesIR) == 0) {
 		return nil, false
 	}
 	if val.Def == nil || val.Def.Operation != IROpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
@@ -563,7 +745,7 @@ func rodataConstantInt64IR(fn *FunctionIR, val *ValueIR, globals *globalLayout) 
 // field loaded from an immutable .rodata struct pointer, or a constant subslice
 // of either.
 func rodataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.rodataSlicesIR) == 0 && len(globals.rodataStructPtrsIR) == 0) {
+	if fn == nil || val == nil || globals == nil || (len(globals.rodataSlicesIR) == 0 && len(globals.rodataStructPtrsIR) == 0 && len(globals.rodataStructPtrSlicesIR) == 0) {
 		return nil, rodataSliceInfo{}, false
 	}
 	if val.Def == nil {
