@@ -356,6 +356,8 @@ const (
 	exactContractMathFloatBits
 	// exactContractBoolToUint8 binds Go 1.27's compiler-intrinsicifying crypto/internal/constanttime.boolToUint8.
 	exactContractBoolToUint8
+	// exactContractFIPSIndicator binds Go 1.27's linkname FIPS service-indicator hooks.
+	exactContractFIPSIndicator
 	// exactContractWriteString binds io.WriteString for *ruraq.KernelSocket (bpf_ksock_send leaf).
 	exactContractWriteString
 	// exactContractByteAlgLeaf binds bodyless Go assembly leaves in internal/bytealg.
@@ -393,6 +395,7 @@ func (r callResolution) isNonRetainingContract() bool {
 		exactContractContextBackground,
 		exactContractMathFloatBits,
 		exactContractBoolToUint8,
+		exactContractFIPSIndicator,
 		exactContractByteAlgLeaf,
 		exactContractErrorsIs,
 		exactContractFNV,
@@ -447,6 +450,9 @@ func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody 
 	}
 	if isBoolToUint8Intrinsic(external.Object) {
 		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractBoolToUint8}
+	}
+	if isFIPSIndicatorIntrinsic(external) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractFIPSIndicator}
 	}
 	if isWriteString(external) {
 		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractWriteString}
@@ -1192,6 +1198,14 @@ func translateSSAInstruction(builder *moduleIRBuilder, function *FunctionIR, ins
 		result.Call, err = translateCallCommon(builder, function, &instruction.Call, valueFor)
 		if err != nil {
 			return nil, err
+		}
+		if result.Call != nil && result.Call.StaticExt != nil &&
+			isExternalPackageFunction(result.Call.StaticExt, "internal/bytealg") &&
+			result.Call.StaticExt.Name == "MakeNoZero" && len(result.Call.Args) == 1 {
+			n := result.Call.Args[0]
+			result.Operation = IROpMakeSlice
+			result.Args = []ValueID{n, n}
+			result.Call = nil
 		}
 	case *ssa.Go:
 		result.Call, err = translateCallCommon(builder, function, &instruction.Call, valueFor)
@@ -4265,10 +4279,18 @@ func isInlineSafeScalarReturnTypeIR(typ types.Type) bool {
 }
 
 func isInlineSafeNonSliceParamTypeIR(typ types.Type) bool {
+	return isInlineSafeNonSliceParamTypeSeenIR(typ, make(map[types.Type]bool))
+}
+
+func isInlineSafeNonSliceParamTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool {
 	if typ == nil {
 		return false
 	}
 	typ = types.Unalias(typ)
+	if seen[typ] {
+		return false
+	}
+	seen[typ] = true
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
 			return false
@@ -4279,12 +4301,12 @@ func isInlineSafeNonSliceParamTypeIR(typ types.Type) bool {
 		info := u.Info()
 		return info&(types.IsBoolean|types.IsInteger) != 0
 	case *types.Pointer:
-		return isInlineSafeNonSliceParamTypeIR(u.Elem())
+		return isInlineSafeNonSliceParamTypeSeenIR(u.Elem(), seen)
 	case *types.Array:
-		return isInlineSafeNonSliceParamTypeIR(u.Elem())
+		return isInlineSafeNonSliceParamTypeSeenIR(u.Elem(), seen)
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
-			if !isInlineSafeNonSliceParamTypeIR(u.Field(i).Type()) {
+			if !isInlineSafeNonSliceParamTypeSeenIR(u.Field(i).Type(), seen) {
 				return false
 			}
 		}
@@ -4298,10 +4320,18 @@ func isInlineSafeNonSliceParamTypeIR(typ types.Type) bool {
 // flat aggregates while rejecting raw pointers so escape rules on returned
 // pointers are never bypassed by inlining.
 func isInlineSafeReturnTypeIR(typ types.Type) bool {
+	return isInlineSafeReturnTypeSeenIR(typ, make(map[types.Type]bool))
+}
+
+func isInlineSafeReturnTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool {
 	if typ == nil {
 		return true
 	}
 	typ = types.Unalias(typ)
+	if seen[typ] {
+		return false
+	}
+	seen[typ] = true
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil {
 			if obj.Pkg() == nil && obj.Name() == "error" {
@@ -4317,14 +4347,14 @@ func isInlineSafeReturnTypeIR(typ types.Type) bool {
 		info := u.Info()
 		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
 	case *types.Slice:
-		return isInlineSafeReturnTypeIR(u.Elem())
+		return isInlineSafeReturnTypeSeenIR(u.Elem(), seen)
 	case *types.Pointer:
-		return isInlineSafeReturnTypeIR(u.Elem())
+		return isInlineSafeReturnTypeSeenIR(u.Elem(), seen)
 	case *types.Array:
-		return isInlineSafeReturnTypeIR(u.Elem())
+		return isInlineSafeReturnTypeSeenIR(u.Elem(), seen)
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
-			if !isInlineSafeReturnTypeIR(u.Field(i).Type()) {
+			if !isInlineSafeReturnTypeSeenIR(u.Field(i).Type(), seen) {
 				return false
 			}
 		}
@@ -4338,10 +4368,18 @@ func isInlineSafeReturnTypeIR(typ types.Type) bool {
 // of plain user types while preserving subprogram boundaries for ruraq
 // runtime/kernel/map types, floats, maps, channels, and function values.
 func isInlineSafeParamTypeIR(typ types.Type) bool {
+	return isInlineSafeParamTypeSeenIR(typ, make(map[types.Type]bool))
+}
+
+func isInlineSafeParamTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool {
 	if typ == nil {
 		return false
 	}
 	typ = types.Unalias(typ)
+	if seen[typ] {
+		return false
+	}
+	seen[typ] = true
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil {
 			if obj.Pkg() == nil && obj.Name() == "error" {
@@ -4357,14 +4395,14 @@ func isInlineSafeParamTypeIR(typ types.Type) bool {
 		info := u.Info()
 		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
 	case *types.Slice:
-		return isInlineSafeParamTypeIR(u.Elem())
+		return isInlineSafeParamTypeSeenIR(u.Elem(), seen)
 	case *types.Pointer:
-		return isInlineSafeParamTypeIR(u.Elem())
+		return isInlineSafeParamTypeSeenIR(u.Elem(), seen)
 	case *types.Array:
-		return isInlineSafeParamTypeIR(u.Elem())
+		return isInlineSafeParamTypeSeenIR(u.Elem(), seen)
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
-			if !isInlineSafeParamTypeIR(u.Field(i).Type()) {
+			if !isInlineSafeParamTypeSeenIR(u.Field(i).Type(), seen) {
 				return false
 			}
 		}

@@ -187,6 +187,7 @@ const (
 	byteSliceCompare
 	byteSliceIndexByte
 	byteSliceLastIndexByte
+	byteSliceCount
 	byteSlicePrefix
 	byteSliceSuffix
 	byteSliceContains
@@ -269,7 +270,7 @@ func validateStringSequenceCallOp(call *InstructionIR, operation byteSliceOperat
 		if argument == nil {
 			return FormatError("strings call has an invalid IR operand")
 		}
-		if index == 1 && operation == byteSliceIndexByte {
+		if index == 1 && (operation == byteSliceIndexByte || operation == byteSliceCount) {
 			if !isByteType(argument.Type) {
 				return FormatError("strings.IndexByte character has type %s; want byte", argument.Type)
 			}
@@ -292,7 +293,7 @@ func validateStringSequenceCallOp(call *InstructionIR, operation byteSliceOperat
 		if results.Len() != 2 || !isStringType(results.At(0).Type()) || !isBool(results.At(1).Type()) {
 			return FormatError("strings.%s must return (string, bool)", function.Name)
 		}
-	} else if operation == byteSliceIndexByte || operation == byteSliceIndex {
+	} else if operation == byteSliceIndexByte || operation == byteSliceIndex || operation == byteSliceCount || operation == byteSliceCompare {
 		if !isInteger(call.Type) {
 			return FormatError("strings.%s result has type %s; want int", function.Name, call.Type)
 		}
@@ -321,7 +322,7 @@ func (b *backend) lowerStdlibStringSequenceCallIR(call *InstructionIR, expected 
 	}
 	maximum, _ := boundedStringLengthIR(left, b.analysis, make(map[*ValueIR]bool))
 	needleMaximum := int64(0)
-	if operation != byteSliceIndexByte {
+	if operation != byteSliceIndexByte && operation != byteSliceCount {
 		needleMaximum, _ = boundedStringLengthIR(right, b.analysis, make(map[*ValueIR]bool))
 	}
 	if operation == byteSliceCutPrefix || operation == byteSliceCutSuffix {
@@ -329,6 +330,12 @@ func (b *backend) lowerStdlibStringSequenceCallIR(call *InstructionIR, expected 
 	}
 	if operation == byteSliceIndexByte {
 		return b.lowerByteSearch(call, maximum, false)
+	}
+	if operation == byteSliceCount {
+		return b.lowerByteCount(call, maximum)
+	}
+	if operation == byteSliceCompare {
+		return b.lowerByteSliceCompare(call, max(maximum, needleMaximum))
 	}
 	return b.lowerByteMatch(call, operation, maximum, needleMaximum)
 }
@@ -443,7 +450,7 @@ func validateByteSliceCallOp(call *InstructionIR, operation byteSliceOperation, 
 			}
 			continue
 		}
-		if index == 1 && (operation == byteSliceIndexByte || operation == byteSliceLastIndexByte) {
+		if index == 1 && (operation == byteSliceIndexByte || operation == byteSliceLastIndexByte || operation == byteSliceCount) {
 			continue
 		}
 		parameter := function.Signature.Params().At(index).Type()
@@ -525,6 +532,12 @@ func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, expecte
 			return FormatError("byte search exceeds the bounded byte limit")
 		}
 		return b.lowerByteSearch(instruction, leftMaximum, operation == byteSliceLastIndexByte)
+	}
+	if operation == byteSliceCount {
+		if leftMaximum < 0 || leftMaximum > maxStackBytes {
+			return FormatError("byte count exceeds the bounded byte limit")
+		}
+		return b.lowerByteCount(instruction, leftMaximum)
 	}
 	right := b.irFunction.Value(instruction.Call.Args[1])
 	if right == nil {
@@ -627,6 +640,37 @@ func (b *backend) lowerByteSearch(call *InstructionIR, maximum int64, reverse bo
 	}
 	b.emit(asm.Mov.Imm(asm.R0, -1))
 	b.mark(done)
+	return b.storeIR(call.ID, asm.R0)
+}
+
+func (b *backend) lowerByteCount(call *InstructionIR, maximum int64) error {
+	sequence, needle := callArgumentValue(call, 0), callArgumentValue(call, 1)
+	if sequence == nil || needle == nil || b.irFunction == nil {
+		return FormatError("byte count has invalid IR operands")
+	}
+	if err := b.loadByteSequenceLength(sequence, asm.R2); err != nil {
+		return err
+	}
+	if err := b.loadIR(needle.ID, asm.R3); err != nil {
+		return err
+	}
+	b.emit(asm.And.Imm32(asm.R3, 0xff))
+	if maximum > 0 {
+		if err := b.loadIR(sequence.ID, asm.R4); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Mov.Imm(asm.R0, 0))
+	for i := int64(0); i < maximum; i++ {
+		next := b.valueLabelIR(call.ID, fmt.Sprintf("byte_count_next_%d", i))
+		b.emit(
+			asm.JLE.Imm(asm.R2, int32(i), next),
+			asm.LoadMem(asm.R1, asm.R4, int16(i), asm.Byte),
+			asm.JNE.Reg(asm.R1, asm.R3, next),
+			asm.Add.Imm(asm.R0, 1),
+		)
+		b.mark(next)
+	}
 	return b.storeIR(call.ID, asm.R0)
 }
 
@@ -3374,9 +3418,31 @@ func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
 		return byteAlgLeaf{op: byteSliceIndex}, true
 	case "IndexString":
 		return byteAlgLeaf{op: byteSliceIndex, isString: true}, true
+	case "Count":
+		return byteAlgLeaf{op: byteSliceCount}, true
+	case "CountString":
+		return byteAlgLeaf{op: byteSliceCount, isString: true}, true
+	case "abigen_runtime_cmpstring":
+		return byteAlgLeaf{op: byteSliceCompare, isString: true}, true
+	case "MakeNoZero":
+		return byteAlgLeaf{}, true
 	default:
 		return byteAlgLeaf{}, false
 	}
+}
+
+func isFIPSIndicatorIntrinsic(external *ExternalFunc) bool {
+	if external == nil || external.Signature == nil || external.Signature.Recv() != nil {
+		return false
+	}
+	if isExternalPackageFunction(external, "crypto/internal/fips140") &&
+		(external.Name == "getIndicator" || external.Name == "setIndicator") {
+		return true
+	}
+	if isExternalPackageFunction(external, "crypto/fips140") && external.Name == "isBypassed" {
+		return true
+	}
+	return false
 }
 
 func isSequenceIndexCallIR(call *CallCommonIR) bool {
@@ -3457,6 +3523,12 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 			return true, err
 		}
 		b.emit(asm.And.Imm32(asm.R0, 1))
+		return true, b.storeIR(callIR.ID, asm.R0)
+	case exactContractFIPSIndicator:
+		if calleeExt.Name == "setIndicator" {
+			return true, nil
+		}
+		b.emit(asm.Mov.Imm(asm.R0, 0))
 		return true, b.storeIR(callIR.ID, asm.R0)
 	case exactContractMathRandV2:
 		return true, b.lowerMathRandV2Call(callIR)

@@ -3413,6 +3413,8 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			return true, rejectProof, FormatError("boolToUint8 intrinsic requires a bool operand")
 		}
 		return true, rejectProof, nil
+	case exactContractFIPSIndicator:
+		return true, rejectProof, nil
 	case exactContractMathFloatBits:
 		argumentTypes := make([]types.Type, len(call.Args))
 		for index, id := range call.Args {
