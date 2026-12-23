@@ -1045,13 +1045,18 @@ func dynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynami
 	if !ok {
 		return dynamicSliceProofIR{}, false
 	}
+	capID := value.Def.Args[1]
+	if capID == NoValue {
+		capID = value.Def.Args[0]
+	}
 	length := rangeOfValueIR(value.Function, value.Def.Args[0], state)
-	capacity := rangeOfValueIR(value.Function, value.Def.Args[1], state)
+	capacity := rangeOfValueIR(value.Function, capID, state)
 	stride := analysis.sizes.Sizeof(sliceType.Elem())
+	lenLECap := value.Def.Args[0] == capID || length.max.Cmp(capacity.min) <= 0 || orderedValueLessEqualIR(state, value.Def.Args[0], capID)
 	if length.min == nil || length.max == nil || capacity.min == nil || capacity.max == nil ||
 		length.min.Sign() < 0 || capacity.min.Sign() < 0 || capacity.max.Cmp(big.NewInt(capacityUpper)) > 0 ||
-		length.max.Cmp(capacity.min) > 0 && !orderedValueLessEqualIR(state, value.Def.Args[0], value.Def.Args[1]) ||
-		stride < 0 || stride > 0 && capacityUpper > maxStackBytes/stride {
+		!lenLECap ||
+		stride < 0 || stride > 0 && capacityUpper > maxScratchpadValueSize/stride {
 		return dynamicSliceProofIR{}, false
 	}
 	zero := exactRange(new(big.Int))

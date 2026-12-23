@@ -43,6 +43,89 @@ func (compilation *scratchpadCompilation) function(function *FunctionIR) *scratc
 	return compilation.functions[function]
 }
 
+// affineUpperBoundIR computes a conservative static upper bound for a
+// non-negative integer capacity expression used in IROpMakeSlice so dynamic
+// scratchpad allocations (such as make([]byte, len(s)) or make([]byte, len(s)*2))
+// can be promoted to per-CPU scratchpads before range analysis runs.
+func affineUpperBoundIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) (int64, bool) {
+	if fn == nil || id == NoValue || seen[id] {
+		return 0, false
+	}
+	seen[id] = true
+	defer delete(seen, id)
+	if c, ok := constantInt64IR(fn, id); ok {
+		return c, c >= 0
+	}
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return 0, false
+	}
+	inst := v.Def
+	switch inst.Operation {
+	case IROpConvert, IROpChangeType:
+		if len(inst.Args) == 1 {
+			return affineUpperBoundIR(fn, inst.Args[0], seen)
+		}
+	case IROpCall:
+		if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") && len(inst.Call.Args) == 1 {
+			if n, ok := staticSequenceLengthIR(fn, fn.Value(inst.Call.Args[0]), inst.Call.Builtin); ok && n >= 0 {
+				return n, true
+			}
+			// Bounded string conversion from a fixed-backing slice/array.
+			if arg := fn.Value(inst.Call.Args[0]); arg != nil && arg.Def != nil && arg.Def.Operation == IROpConvert && len(arg.Def.Args) == 1 {
+				if n, ok := staticSequenceLengthIR(fn, fn.Value(arg.Def.Args[0]), "len"); ok && n >= 0 {
+					return n, true
+				}
+			}
+		}
+	case IROpBinOp:
+		if len(inst.Args) != 2 {
+			return 0, false
+		}
+		l, lok := affineUpperBoundIR(fn, inst.Args[0], seen)
+		r, rok := affineUpperBoundIR(fn, inst.Args[1], seen)
+		if !lok || !rok {
+			return 0, false
+		}
+		switch inst.Token {
+		case token.ADD:
+			if l > maxScratchpadValueSize-r {
+				return 0, false
+			}
+			return l + r, true
+		case token.SUB:
+			if l < 0 {
+				return 0, false
+			}
+			return l, true
+		case token.MUL:
+			if r == 0 || l == 0 {
+				return 0, true
+			}
+			if l > maxScratchpadValueSize/r {
+				return 0, false
+			}
+			return l * r, true
+		case token.QUO:
+			if c, ok := constantInt64IR(fn, inst.Args[1]); ok && c > 0 {
+				return l / c, true
+			}
+		case token.SHL:
+			if c, ok := constantInt64IR(fn, inst.Args[1]); ok && c >= 0 && c < 20 {
+				if l > maxScratchpadValueSize>>uint(c) {
+					return 0, false
+				}
+				return l << uint(c), true
+			}
+		case token.SHR:
+			if c, ok := constantInt64IR(fn, inst.Args[1]); ok && c >= 0 && c < 63 {
+				return l >> uint(c), true
+			}
+		}
+	}
+	return 0, false
+}
+
 // planLargeLocalScratchpadsIR plans compiler-managed backing for non-escaping
 // large locals directly from the canonical module representation.
 func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, error) {
@@ -111,7 +194,14 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 					if !ok || !isMemoryType(slice.Elem()) {
 						continue
 					}
-					capVal, isConst := constantInt64IR(function, allocation.Args[1])
+					capID := allocation.Args[1]
+					if capID == NoValue {
+						capID = allocation.Args[0]
+					}
+					capVal, isConst := constantInt64IR(function, capID)
+					if !isConst {
+						capVal, isConst = affineUpperBoundIR(function, capID, make(map[ValueID]bool))
+					}
 					if !isConst || capVal <= 0 {
 						continue
 					}

@@ -5723,6 +5723,12 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 							} else {
 								setRangeIR(state, value, copyRange(proof.capacity))
 							}
+						} else if isStringType(argument.Type) && builtin == "len" {
+							if bound, ok := boundedStringLengthIR(argument, analysis, make(map[*ValueIR]bool)); ok && bound >= 0 {
+								setRangeIR(state, value, integerRange{min: new(big.Int), max: big.NewInt(bound)})
+							} else {
+								setRangeIR(state, value, integerRange{min: new(big.Int), max: fullRange(value.Type).max})
+							}
 						} else {
 							// Go's len and cap results are non-negative even when the
 							// source length is not statically bounded.
@@ -6091,13 +6097,14 @@ func (analysis *functionAnalysis) collectInstructionProofsIR(instruction *Instru
 	if instruction.Operation == IROpMakeSlice && len(instruction.Args) == 2 {
 		if value := function.Value(instruction.ID); value != nil {
 			if sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
-				capacityRange := rangeOfValueIR(function, instruction.Args[1], state)
+				capID := instruction.Args[1]
+				if capID == NoValue {
+					capID = instruction.Args[0]
+				}
+				capacityRange := rangeOfValueIR(function, capID, state)
 				stride := sizes.Sizeof(sliceType.Elem())
 				if capacityRange.min != nil && capacityRange.max != nil && capacityRange.min.Sign() >= 0 && capacityRange.max.IsInt64() && stride >= 0 {
-					maxCap := maxStackBytes / max(int64(1), stride)
-					if _, isConstCap := constantInt64IR(function, instruction.Args[1]); isConstCap {
-						maxCap = maxScratchpadValueSize / max(int64(1), stride)
-					}
+					maxCap := maxScratchpadValueSize / max(int64(1), stride)
 					if capacityRange.max.Int64() <= maxCap {
 						analysis.makeSliceBoundsIR[instruction] = capacityRange.max.Int64()
 					}
