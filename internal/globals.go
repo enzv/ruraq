@@ -24,6 +24,7 @@
 package internal
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"go/ast"
@@ -32,7 +33,11 @@ import (
 	"go/types"
 	"hash/fnv"
 	"math/big"
+	"os"
+	"path"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -137,6 +142,7 @@ type rodataUniqueHandleInfo struct {
 type rodataUniqueHandleInit struct {
 	elemType     types.Type
 	isNil        bool
+	zeroSized    bool
 	canonicalKey string
 	data         []byte
 	align        int
@@ -144,8 +150,10 @@ type rodataUniqueHandleInit struct {
 }
 
 type rodataStringMapEntry struct {
-	key   string
-	value uint64
+	key       string
+	value     uint64
+	strValue  string
+	StrOffset int64
 }
 
 type rodataStringMapInfo struct {
@@ -153,11 +161,53 @@ type rodataStringMapInfo struct {
 	entries []rodataStringMapEntry
 }
 
+type embedKind uint8
+
+const (
+	embedNone embedKind = iota
+	embedString
+	embedBytes
+	embedFS
+)
+
+type EmbedEntry struct {
+	Name string   // forward-slash path relative to pkg.Dir; trailing "/" for synthesized dirs
+	Data []byte   // nil for synthesized directories
+	Hash [16]byte // truncated sha256.Sum256(data); zero for directories
+}
+
+type embedVarPlan struct {
+	obj     *types.Var
+	kind    embedKind
+	entries []EmbedEntry // len == 1 for embedString/embedBytes; embedFileLess-sorted for embedFS
+}
+
+type RodataEmbedFSInfo struct {
+	FilesSliceOffset int64
+	FilesArrayOffset int64
+	Count            int64
+	MaxFileLen       int64
+	Entries          []EmbedEntry
+}
+
+type RodataErrorSentinelInfo struct {
+	Message   string
+	StrOffset int64
+	StrLen    int64
+	ObjOffset int64
+}
+
 type globalLayout struct {
 	module *ModuleIR
 
 	netipValuesIR           map[*GlobalIR]any
 	rodataSlicesIR          map[*GlobalIR]rodataSliceInfo
+	dataSlicesIR            map[*GlobalIR]rodataSliceInfo
+	rodataStringsIR         map[*GlobalIR]rodataStringEntry
+	rodataEmbedFSIR         map[*GlobalIR]RodataEmbedFSInfo
+	rodataErrorSentinelsIR  map[*GlobalIR]RodataErrorSentinelInfo
+	rodataMemPtrsIR         map[*GlobalIR]rodataMemFieldInfo
+	hydratedFuncGlobalsIR   map[*GlobalIR]ast.Expr
 	rodataStructPtrsIR      map[*GlobalIR]rodataStructPtrInfo
 	rodataStructPtrSlicesIR map[*GlobalIR]rodataStructPtrSliceInfo
 	rodataStringSlicesIR    map[*GlobalIR]rodataStringSliceInfo
@@ -193,6 +243,12 @@ type globalInitializer struct {
 	structValInit         *rodataStructValInit
 	uniqueHandleInit      *rodataUniqueHandleInit
 	stringMapInit         *rodataStringMapInfo
+	embedPlan             *embedVarPlan
+	embedMutated          bool
+	errorSentinelMsg      string
+	hasErrorSentinel      bool
+	memPtrInit            *rodataPtrAlloc
+	hydratedFuncExpr      ast.Expr
 	godebugSetting        bool
 	foldedOnceFunc        bool
 }
@@ -201,6 +257,12 @@ func newGlobalLayout() *globalLayout {
 	return &globalLayout{
 		netipValuesIR:           make(map[*GlobalIR]any),
 		rodataSlicesIR:          make(map[*GlobalIR]rodataSliceInfo),
+		dataSlicesIR:            make(map[*GlobalIR]rodataSliceInfo),
+		rodataStringsIR:         make(map[*GlobalIR]rodataStringEntry),
+		rodataEmbedFSIR:         make(map[*GlobalIR]RodataEmbedFSInfo),
+		rodataErrorSentinelsIR:  make(map[*GlobalIR]RodataErrorSentinelInfo),
+		rodataMemPtrsIR:         make(map[*GlobalIR]rodataMemFieldInfo),
+		hydratedFuncGlobalsIR:   make(map[*GlobalIR]ast.Expr),
 		rodataStructPtrsIR:      make(map[*GlobalIR]rodataStructPtrInfo),
 		rodataStructPtrSlicesIR: make(map[*GlobalIR]rodataStructPtrSliceInfo),
 		rodataStringSlicesIR:    make(map[*GlobalIR]rodataStringSliceInfo),
@@ -297,7 +359,22 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		functions = module.Functions
 	}
 	syncOnceTargets := findSyncOnceDoTargetsIR(functions, layout.usedIR)
-	modified := modifiedPackageGlobalsIR(functions)
+	nonOnceFunctions := functions
+	if len(syncOnceTargets) > 0 {
+		onceSet := make(map[*FunctionIR]bool, len(syncOnceTargets))
+		for _, cb := range syncOnceTargets {
+			if cb != nil {
+				onceSet[cb] = true
+			}
+		}
+		nonOnceFunctions = make([]*FunctionIR, 0, len(functions))
+		for _, fn := range functions {
+			if !onceSet[fn] {
+				nonOnceFunctions = append(nonOnceFunctions, fn)
+			}
+		}
+	}
+	modified := modifiedPackageGlobalsIR(nonOnceFunctions)
 	for object, changed := range packageModified {
 		if !changed || object == nil {
 			continue
@@ -305,6 +382,27 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		if global := layout.globalForObject(object); global != nil {
 			modified[global] = true
 		}
+	}
+
+	embedPlansByPkg := make(map[*types.Package]map[*types.Var]*embedVarPlan)
+	getPackageEmbeds := func(pkg *types.Package) (map[*types.Var]*embedVarPlan, error) {
+		if pkg == nil {
+			return nil, nil
+		}
+		if cached, ok := embedPlansByPkg[pkg]; ok {
+			return cached, nil
+		}
+		src := sources[pkg]
+		if src == nil {
+			embedPlansByPkg[pkg] = nil
+			return nil, nil
+		}
+		parsed, err := parsePackageEmbeds(src)
+		if err != nil {
+			return nil, err
+		}
+		embedPlansByPkg[pkg] = parsed
+		return parsed, nil
 	}
 
 	usedByPackage := make(map[*types.Package]map[*types.Var]bool)
@@ -322,6 +420,13 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			continue
 		}
 		if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel && !modified[global] {
+			if src := sources[object.Pkg()]; src != nil && src.TypesInfo != nil && src.TypesSizes != nil {
+				neededPackages[object.Pkg()] = true
+				if usedByPackage[object.Pkg()] == nil {
+					usedByPackage[object.Pkg()] = make(map[*types.Var]bool)
+				}
+				usedByPackage[object.Pkg()][object] = true
+			}
 			continue
 		}
 		if isNetipType(object.Type()) {
@@ -367,18 +472,26 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			usedByPackage[object.Pkg()] = make(map[*types.Var]bool)
 		}
 		usedByPackage[object.Pkg()][object] = true
-		isROSliceCandidate := isReadOnlySliceGlobalType(object.Type()) && !modified[global] && !rodataSliceElementModifiedIR(functions, global)
-		isROStringSliceCandidate := isReadOnlyStringSliceGlobalType(object.Type()) && !modified[global] && !rodataSliceElementModifiedIR(functions, global)
-		isROStructPtrCandidate := isReadOnlyStructPointerGlobalType(object.Type()) && !modified[global] && !rodataStructPtrModifiedIR(functions, global)
-		isROStructPtrSliceCandidate := isReadOnlyStructPtrSliceGlobalType(object.Type()) && !modified[global] && !rodataStructPtrSliceModifiedIR(functions, global)
-		isROStructValCandidate := isReadOnlyStructValGlobalType(object.Type()) && !modified[global] && !rodataStructValModifiedIR(functions, global)
-		isROStringMapCandidate := isReadOnlyStringMapGlobalType(object.Type()) && !modified[global] && !rodataStringMapModifiedIR(functions, global)
+		pkgEmbeds, err := getPackageEmbeds(object.Pkg())
+		if err != nil {
+			return nil, err
+		}
+		ep := pkgEmbeds[object]
+		isEmbedCandidate := ep != nil && (ep.kind == embedBytes || !modified[global])
+		isROSliceCandidate := isReadOnlySliceGlobalType(object.Type()) && !modified[global] && !rodataSliceElementModifiedIR(nonOnceFunctions, global)
+		isROStringSliceCandidate := isReadOnlyStringSliceGlobalType(object.Type()) && !modified[global] && !rodataSliceElementModifiedIR(nonOnceFunctions, global)
+		isROStructPtrCandidate := isReadOnlyStructPointerGlobalType(object.Type()) && !modified[global] && !rodataStructPtrModifiedIR(nonOnceFunctions, global)
+		isROStructPtrSliceCandidate := isReadOnlyStructPtrSliceGlobalType(object.Type()) && !modified[global] && !rodataStructPtrSliceModifiedIR(nonOnceFunctions, global)
+		isROStructValCandidate := isReadOnlyStructValGlobalType(object.Type()) && !modified[global] && !rodataStructValModifiedIR(nonOnceFunctions, global)
+		isROStringMapCandidate := isReadOnlyStringMapGlobalType(object.Type()) && !modified[global] && !rodataStringMapModifiedIR(nonOnceFunctions, global)
+		isROMemPtrCandidate := isReadOnlyMemPtrGlobalType(object.Type()) && !modified[global]
 		_, isUniqueHandle := isUniqueHandleType(object.Type())
 		isUniqueHandleCandidate := isUniqueHandle && !modified[global]
 		isGodebugCandidate := isGodebugSettingPtrType(object.Type()) && !modified[global]
 		isSyncOnceCandidate := isSyncOnceType(object.Type()) && (syncOnceTargets[global] != nil || !modified[global])
 		isOnceFuncCandidate := isSyncOnceFuncType(object.Type()) && !modified[global]
-		if !isMemoryType(object.Type()) && !isROSliceCandidate && !isROStringSliceCandidate && !isROStructPtrCandidate && !isROStructPtrSliceCandidate && !isROStructValCandidate && !isROStringMapCandidate && !isUniqueHandleCandidate && !isGodebugCandidate && !isSyncOnceCandidate && !isOnceFuncCandidate {
+		isHydratedFuncCandidate := isHydratedFuncGlobalType(object.Type()) && !modified[global]
+		if !isMemoryType(object.Type()) && !isEmbedCandidate && !isROSliceCandidate && !isROStringSliceCandidate && !isROStructPtrCandidate && !isROStructPtrSliceCandidate && !isROStructValCandidate && !isROStringMapCandidate && !isROMemPtrCandidate && !isUniqueHandleCandidate && !isGodebugCandidate && !isSyncOnceCandidate && !isOnceFuncCandidate && !isHydratedFuncCandidate {
 			message := fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", global.Name, object.Type())
 			if _, pointer := types.Unalias(object.Type()).Underlying().(*types.Pointer); pointer {
 				message += "; pointer retention would require unsupported heap allocation"
@@ -510,6 +623,10 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			continue
 		}
 		initPlan := initPlans[pkg]
+		pkgEmbeds, err := getPackageEmbeds(pkg)
+		if err != nil {
+			return nil, err
+		}
 		for _, name := range source.Types.Scope().Names() {
 			object, ok := source.Types.Scope().Lookup(name).(*types.Var)
 			if !ok || object.IsField() {
@@ -519,20 +636,81 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			if isZeroSizedStructType(object.Type()) || layout.foldedSyncOnceIR[irGlobal] {
 				continue
 			}
-			isROSlice := isReadOnlySliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataSliceElementModifiedIR(functions, irGlobal)
-			isROStringSlice := isReadOnlyStringSliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataSliceElementModifiedIR(functions, irGlobal)
-			isROStructPtr := isReadOnlyStructPointerGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructPtrModifiedIR(functions, irGlobal)
-			isROStructPtrSlice := isReadOnlyStructPtrSliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructPtrSliceModifiedIR(functions, irGlobal)
-			isROStructVal := isReadOnlyStructValGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructValModifiedIR(functions, irGlobal)
-			isROStringMap := isReadOnlyStringMapGlobalType(object.Type()) && !modified[irGlobal] && !rodataStringMapModifiedIR(functions, irGlobal)
+			if ep := pkgEmbeds[object]; ep != nil {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				embedMut := ep.kind == embedBytes && (modified[irGlobal] || rodataSliceElementModifiedIR(nonOnceFunctions, irGlobal))
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					embedPlan:             ep,
+					embedMutated:          embedMut,
+				})
+				continue
+			}
+			if msg, isErrSentinel := initPlan.errorSentinels[object]; isErrSentinel && !modified[irGlobal] {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					errorSentinelMsg:      msg,
+					hasErrorSentinel:      true,
+				})
+				continue
+			}
+			isROSlice := isReadOnlySliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataSliceElementModifiedIR(nonOnceFunctions, irGlobal)
+			isROStringSlice := isReadOnlyStringSliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataSliceElementModifiedIR(nonOnceFunctions, irGlobal)
+			isROStructPtr := isReadOnlyStructPointerGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructPtrModifiedIR(nonOnceFunctions, irGlobal)
+			isROStructPtrSlice := isReadOnlyStructPtrSliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructPtrSliceModifiedIR(nonOnceFunctions, irGlobal)
+			isROStructVal := isReadOnlyStructValGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructValModifiedIR(nonOnceFunctions, irGlobal)
+			isROStringMap := isReadOnlyStringMapGlobalType(object.Type()) && !modified[irGlobal] && !rodataStringMapModifiedIR(nonOnceFunctions, irGlobal)
+			isROMemPtr := isReadOnlyMemPtrGlobalType(object.Type()) && !modified[irGlobal]
 			uniqueElem, isUniqueHandle := isUniqueHandleType(object.Type())
 			isUniqueHandle = isUniqueHandle && !modified[irGlobal]
 			isGodebug := isGodebugSettingPtrType(object.Type()) && !modified[irGlobal]
 			isOnceFunc := isSyncOnceFuncType(object.Type()) && !modified[irGlobal]
-			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || (!isROStringMap && isMapDescriptorObject(object, source, ruraqPackagePath)) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || (!isMemoryType(object.Type()) && !isROSlice && !isROStringSlice && !isROStructPtr && !isROStructPtrSlice && !isROStructVal && !isROStringMap && !isUniqueHandle && !isGodebug && !isOnceFunc) {
+			isHydratedFunc := isHydratedFuncGlobalType(object.Type()) && !modified[irGlobal] && initPlan.hydratedFuncGlobals[object] != nil
+			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || (!isROStringMap && isMapDescriptorObject(object, source, ruraqPackagePath)) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || (!isMemoryType(object.Type()) && !isROSlice && !isROStringSlice && !isROStructPtr && !isROStructPtrSlice && !isROStructVal && !isROStringMap && !isROMemPtr && !isUniqueHandle && !isGodebug && !isOnceFunc && !isHydratedFunc) {
 				continue
 			}
 			if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel && !modified[irGlobal] {
+				continue
+			}
+			if isHydratedFunc {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					hydratedFuncExpr:      initPlan.hydratedFuncGlobals[object],
+				})
+				continue
+			}
+			if isROMemPtr {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				pa := initPlan.memPtrs[object]
+				if pa == nil {
+					reason := initPlan.unsupported[object]
+					if reason == "" {
+						reason = "pointer global initializer is not a reproducible constant value"
+					}
+					return nil, globalSourceErrorIR(sources, irGlobal, fmt.Sprintf("package variable %s initializer is not reproducible: %s", name, reason))
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					memPtrInit:            pa,
+				})
 				continue
 			}
 			if isGodebug {
@@ -813,7 +991,150 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 	rodataDedup := make(map[rodataKey]int64)
 	ptrAllocOffsets := make(map[*rodataPtrAlloc]int64)
 	uniqueHandleDedup := make(map[string]int64)
+	uniqueZeroWordOff := int64(-1)
 	for _, item := range initializers {
+		if item.embedPlan != nil {
+			ep := item.embedPlan
+			switch ep.kind {
+			case embedString:
+				entry := internRodataString(string(ep.entries[0].Data), &rodata, &rodataAlign, rodataDedup)
+				if len(rodata) == 0 {
+					rodata = append(rodata, 0)
+				}
+				layout.rodataStringsIR[item.global] = entry
+				layout.setAddress(item.global, globalAddress{
+					section:   ".rodata",
+					offset:    entry.offset,
+					size:      entry.length,
+					alignment: 1,
+				})
+			case embedBytes:
+				raw := append([]byte(nil), ep.entries[0].Data...)
+				if !item.embedMutated {
+					var off int64
+					if len(raw) > 0 {
+						key := rodataKey{align: 1, bytes: string(raw)}
+						var exists bool
+						off, exists = rodataDedup[key]
+						if !exists {
+							off = int64(len(rodata))
+							rodata = append(rodata, raw...)
+							rodataDedup[key] = off
+						}
+					} else if len(rodata) == 0 {
+						rodata = append(rodata, 0)
+					}
+					layout.rodataSlicesIR[item.global] = rodataSliceInfo{
+						elemType: types.Typ[types.Byte],
+						length:   int64(len(raw)),
+						stride:   1,
+						align:    1,
+						offset:   off,
+						raw:      raw,
+					}
+					layout.setAddress(item.global, globalAddress{
+						section:   ".rodata",
+						offset:    off,
+						size:      int64(len(raw)),
+						alignment: 1,
+					})
+				} else {
+					off := int64(len(data))
+					if len(raw) > 0 {
+						data = append(data, raw...)
+					} else {
+						data = append(data, 0)
+					}
+					layout.dataSlicesIR[item.global] = rodataSliceInfo{
+						elemType: types.Typ[types.Byte],
+						length:   int64(len(raw)),
+						stride:   1,
+						align:    1,
+						offset:   off,
+						raw:      raw,
+					}
+					layout.setAddress(item.global, globalAddress{
+						section:   ".data",
+						offset:    off,
+						size:      int64(len(raw)),
+						alignment: 1,
+					})
+				}
+			case embedFS:
+				fsInfo := freezeEmbedFS(ep.entries, &rodata, &rodataAlign, rodataDedup)
+				if len(rodata) == 0 {
+					rodata = append(rodata, 0)
+				}
+				layout.rodataEmbedFSIR[item.global] = fsInfo
+				layout.setAddress(item.global, globalAddress{
+					section:   ".rodata",
+					offset:    fsInfo.FilesSliceOffset,
+					size:      24,
+					alignment: 8,
+				})
+			}
+			continue
+		}
+		if item.hasErrorSentinel {
+			strEntry := internRodataString(item.errorSentinelMsg, &rodata, &rodataAlign, rodataDedup)
+			rodata = append(rodata, make([]byte, alignTo(len(rodata), 8)-len(rodata))...)
+			objOff := int64(len(rodata))
+			buf := make([]byte, 16)
+			binary.LittleEndian.PutUint64(buf[0:8], uint64(strEntry.offset))
+			binary.LittleEndian.PutUint64(buf[8:16], uint64(strEntry.length))
+			rodata = append(rodata, buf...)
+			rodataAlign = max(rodataAlign, 8)
+			layout.rodataErrorSentinelsIR[item.global] = RodataErrorSentinelInfo{
+				Message:   item.errorSentinelMsg,
+				StrOffset: strEntry.offset,
+				StrLen:    strEntry.length,
+				ObjOffset: objOff,
+			}
+			layout.setAddress(item.global, globalAddress{
+				section:   ".rodata",
+				offset:    objOff,
+				size:      16,
+				alignment: 8,
+			})
+			continue
+		}
+		if item.hydratedFuncExpr != nil {
+			layout.hydratedFuncGlobalsIR[item.global] = item.hydratedFuncExpr
+			layout.setAddress(item.global, globalAddress{})
+			continue
+		}
+		if item.memPtrInit != nil {
+			pa := item.memPtrInit
+			al := max(1, pa.align)
+			var off int64
+			if len(pa.data) > 0 {
+				key := rodataKey{align: uint8(al), bytes: string(pa.data)}
+				var exists bool
+				off, exists = rodataDedup[key]
+				if !exists {
+					rodata = append(rodata, make([]byte, alignTo(len(rodata), al)-len(rodata))...)
+					off = int64(len(rodata))
+					rodata = append(rodata, pa.data...)
+					rodataAlign = max(rodataAlign, al)
+					rodataDedup[key] = off
+				}
+			} else if len(rodata) == 0 {
+				rodata = append(rodata, 0)
+			}
+			layout.rodataMemPtrsIR[item.global] = rodataMemFieldInfo{
+				typ:    pa.elemType,
+				offset: off,
+				size:   int64(len(pa.data)),
+				raw:    pa.data,
+			}
+			layout.setAddress(item.global, globalAddress{
+				section:   ".rodata",
+				offset:    off,
+				size:      int64(len(pa.data)),
+				alignment: al,
+			})
+			continue
+		}
 		if item.godebugSetting {
 			layout.setAddress(item.global, globalAddress{})
 			continue
@@ -824,7 +1145,20 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			continue
 		}
 		if item.stringMapInit != nil {
-			layout.rodataStringMapsIR[item.global] = *item.stringMapInit
+			sm := *item.stringMapInit
+			if isStringType(sm.valType) {
+				entries := make([]rodataStringMapEntry, len(sm.entries))
+				for i, e := range sm.entries {
+					se := internRodataString(e.strValue, &rodata, &rodataAlign, rodataDedup)
+					e.StrOffset = se.offset
+					entries[i] = e
+				}
+				sm.entries = entries
+				if len(rodata) == 0 {
+					rodata = append(rodata, 0)
+				}
+			}
+			layout.rodataStringMapsIR[item.global] = sm
 			layout.setAddress(item.global, globalAddress{})
 			continue
 		}
@@ -889,18 +1223,30 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 				layout.setAddress(item.global, globalAddress{})
 				continue
 			}
-			off, exists := uniqueHandleDedup[uh.canonicalKey]
-			if !exists {
-				al := max(1, uh.align)
-				rodata = append(rodata, make([]byte, alignTo(len(rodata), al)-len(rodata))...)
-				off = int64(len(rodata))
-				if len(uh.data) > 0 {
-					rodata = append(rodata, uh.data...)
-				} else {
-					rodata = append(rodata, 0)
+			var off int64
+			if uh.zeroSized {
+				if uniqueZeroWordOff < 0 {
+					rodata = append(rodata, make([]byte, alignTo(len(rodata), 8)-len(rodata))...)
+					uniqueZeroWordOff = int64(len(rodata))
+					rodata = append(rodata, make([]byte, 8)...)
+					rodataAlign = max(rodataAlign, 8)
 				}
-				rodataAlign = max(rodataAlign, al)
-				uniqueHandleDedup[uh.canonicalKey] = off
+				off = uniqueZeroWordOff
+			} else {
+				var exists bool
+				off, exists = uniqueHandleDedup[uh.canonicalKey]
+				if !exists {
+					al := max(1, uh.align)
+					rodata = append(rodata, make([]byte, alignTo(len(rodata), al)-len(rodata))...)
+					off = int64(len(rodata))
+					if len(uh.data) > 0 {
+						rodata = append(rodata, uh.data...)
+					} else {
+						rodata = append(rodata, 0)
+					}
+					rodataAlign = max(rodataAlign, al)
+					uniqueHandleDedup[uh.canonicalKey] = off
+				}
 			}
 			var svInfo *rodataStructValInfo
 			if uh.structVal != nil {
@@ -1394,6 +1740,42 @@ func isGodebugSettingPtrType(typ types.Type) bool {
 		named.Obj().Pkg().Path() == "internal/godebug" && named.Obj().Name() == "Setting"
 }
 
+func isZeroSizedArrayType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	arr, ok := types.Unalias(typ).Underlying().(*types.Array)
+	return ok && arr.Len() == 0
+}
+
+func isEmbedFSType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "embed" && named.Obj().Name() == "FS"
+}
+
+func isReadOnlyMemPtrGlobalType(typ types.Type) bool {
+	if typ == nil || isGodebugSettingPtrType(typ) || isReadOnlyStructPointerGlobalType(typ) {
+		return false
+	}
+	ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return isMemoryType(ptr.Elem())
+}
+
+func isHydratedFuncGlobalType(typ types.Type) bool {
+	if typ == nil || isSyncOnceFuncType(typ) {
+		return false
+	}
+	sig, ok := types.Unalias(typ).Underlying().(*types.Signature)
+	return ok && sig.Recv() == nil
+}
+
 func isSyncOnceFuncType(typ types.Type) bool {
 	if typ == nil {
 		return false
@@ -1429,6 +1811,12 @@ func isReadOnlyStructValTypeSeen(typ types.Type, seen map[types.Type]bool) bool 
 	hasNonMem := false
 	for i := 0; i < st.NumFields(); i++ {
 		ft := st.Field(i).Type()
+		if isZeroSizedArrayType(ft) || isZeroSizedStructType(ft) {
+			if !isMemoryType(ft) {
+				hasNonMem = true
+			}
+			continue
+		}
 		if isMemoryType(ft) {
 			continue
 		}
@@ -1594,7 +1982,7 @@ func isReadOnlyStringMapGlobalType(typ types.Type) bool {
 	if !ok {
 		return false
 	}
-	return isStringType(m.Key()) && isScalar(m.Elem())
+	return isStringType(m.Key()) && (isScalar(m.Elem()) || isStringType(m.Elem()))
 }
 
 func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
@@ -1654,6 +2042,9 @@ func isReadOnlyStructPointerGlobalType(typ types.Type) bool {
 	hasSlice := false
 	for i := 0; i < st.NumFields(); i++ {
 		ft := st.Field(i).Type()
+		if isZeroSizedArrayType(ft) || isZeroSizedStructType(ft) {
+			continue
+		}
 		if isScalar(ft) {
 			continue
 		}
@@ -2393,25 +2784,28 @@ func newInitSharedState(sources sourcePackageMap) *initSharedState {
 // initPlan records package variables whose initial values can be reproduced
 // from Go's typed syntax without running user code.
 type initPlan struct {
-	shared             *initSharedState
-	values             map[*types.Var][]byte
-	sliceLengths       map[*types.Var]int64
-	structPtrs         map[*types.Var]*rodataStructPtrInit
-	structPtrSlices    map[*types.Var][]*rodataStructPtrInit
-	stringSlices       map[*types.Var][]string
-	structVals         map[*types.Var]*rodataStructValInit
-	ptrAllocs          map[*types.Var]*rodataPtrAlloc
-	uniqueHandles      map[*types.Var]*rodataUniqueHandleInit
-	stringMaps         map[*types.Var]*rodataStringMapInfo
-	stringArrays       map[*types.Var][]string
-	godebugSettings    map[*types.Var]bool
-	foldedSyncOnce     map[*types.Var]bool
-	foldedOnceFuncs    map[*types.Var]bool
-	unsupported        map[*types.Var]string
-	constants          map[*types.Var]constant.Value
-	order              []*types.Var
-	unsupportedInit    string
-	unsupportedInitPos token.Pos
+	shared              *initSharedState
+	values              map[*types.Var][]byte
+	sliceLengths        map[*types.Var]int64
+	structPtrs          map[*types.Var]*rodataStructPtrInit
+	structPtrSlices     map[*types.Var][]*rodataStructPtrInit
+	stringSlices        map[*types.Var][]string
+	structVals          map[*types.Var]*rodataStructValInit
+	ptrAllocs           map[*types.Var]*rodataPtrAlloc
+	memPtrs             map[*types.Var]*rodataPtrAlloc
+	uniqueHandles       map[*types.Var]*rodataUniqueHandleInit
+	stringMaps          map[*types.Var]*rodataStringMapInfo
+	stringArrays        map[*types.Var][]string
+	errorSentinels      map[*types.Var]string
+	hydratedFuncGlobals map[*types.Var]ast.Expr
+	godebugSettings     map[*types.Var]bool
+	foldedSyncOnce      map[*types.Var]bool
+	foldedOnceFuncs     map[*types.Var]bool
+	unsupported         map[*types.Var]string
+	constants           map[*types.Var]constant.Value
+	order               []*types.Var
+	unsupportedInit     string
+	unsupportedInitPos  token.Pos
 }
 
 func planPackageInitializersWithState(source *sourcePackage, shared *initSharedState, usedVars map[*types.Var]bool) *initPlan {
@@ -2419,22 +2813,25 @@ func planPackageInitializersWithState(source *sourcePackage, shared *initSharedS
 		shared = newInitSharedState(nil)
 	}
 	plan := &initPlan{
-		shared:          shared,
-		values:          make(map[*types.Var][]byte),
-		sliceLengths:    make(map[*types.Var]int64),
-		structPtrs:      make(map[*types.Var]*rodataStructPtrInit),
-		structPtrSlices: make(map[*types.Var][]*rodataStructPtrInit),
-		stringSlices:    make(map[*types.Var][]string),
-		structVals:      make(map[*types.Var]*rodataStructValInit),
-		ptrAllocs:       make(map[*types.Var]*rodataPtrAlloc),
-		uniqueHandles:   make(map[*types.Var]*rodataUniqueHandleInit),
-		stringMaps:      make(map[*types.Var]*rodataStringMapInfo),
-		stringArrays:    make(map[*types.Var][]string),
-		godebugSettings: make(map[*types.Var]bool),
-		foldedSyncOnce:  make(map[*types.Var]bool),
-		foldedOnceFuncs: make(map[*types.Var]bool),
-		unsupported:     make(map[*types.Var]string),
-		constants:       shared.constants,
+		shared:              shared,
+		values:              make(map[*types.Var][]byte),
+		sliceLengths:        make(map[*types.Var]int64),
+		structPtrs:          make(map[*types.Var]*rodataStructPtrInit),
+		structPtrSlices:     make(map[*types.Var][]*rodataStructPtrInit),
+		stringSlices:        make(map[*types.Var][]string),
+		structVals:          make(map[*types.Var]*rodataStructValInit),
+		ptrAllocs:           make(map[*types.Var]*rodataPtrAlloc),
+		memPtrs:             make(map[*types.Var]*rodataPtrAlloc),
+		uniqueHandles:       make(map[*types.Var]*rodataUniqueHandleInit),
+		stringMaps:          make(map[*types.Var]*rodataStringMapInfo),
+		stringArrays:        make(map[*types.Var][]string),
+		errorSentinels:      make(map[*types.Var]string),
+		hydratedFuncGlobals: make(map[*types.Var]ast.Expr),
+		godebugSettings:     make(map[*types.Var]bool),
+		foldedSyncOnce:      make(map[*types.Var]bool),
+		foldedOnceFuncs:     make(map[*types.Var]bool),
+		unsupported:         make(map[*types.Var]string),
+		constants:           shared.constants,
 	}
 	if source == nil || source.Types == nil || source.TypesInfo == nil || source.TypesSizes == nil {
 		return plan
@@ -2847,6 +3244,13 @@ func zeroStaticConstant(typ types.Type) constant.Value {
 }
 
 func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast.Expr, source *sourcePackage) error {
+	if isErrorType(variable.Type()) {
+		if msg, ok := evalErrorsNewExpr(expression, source.TypesInfo, plan.constants); ok {
+			plan.errorSentinels[variable] = msg
+			return nil
+		}
+		return FormatError("error global initializer is not a constant errors.New call")
+	}
 	if isGodebugSettingPtrType(variable.Type()) {
 		return planGodebugSettingInitializer(plan, variable, expression, source)
 	}
@@ -2855,6 +3259,9 @@ func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast
 	}
 	if elemType, ok := isUniqueHandleType(variable.Type()); ok {
 		return planUniqueHandleInitializer(plan, variable, elemType, expression, source)
+	}
+	if isReadOnlyMemPtrGlobalType(variable.Type()) {
+		return planReadOnlyMemPtrInitializer(plan, variable, expression, source)
 	}
 	if arr, ok := types.Unalias(variable.Type()).Underlying().(*types.Array); ok && isStringType(arr.Elem()) {
 		return planReadOnlyStringArrayInitializer(plan, variable, arr, expression, source)
@@ -3408,6 +3815,8 @@ func evalReadOnlyStructValExpr(plan *initPlan, st *types.Struct, expression ast.
 	for i := 0; i < st.NumFields(); i++ {
 		ft := st.Field(i).Type()
 		switch {
+		case isZeroSizedArrayType(ft) || isZeroSizedStructType(ft):
+			continue
 		case isScalar(ft):
 			sv.scalarFields[i] = zeroStaticConstant(ft)
 		case isStringType(ft):
@@ -3416,7 +3825,7 @@ func evalReadOnlyStructValExpr(plan *initPlan, st *types.Struct, expression ast.
 			sv.ptrFields[i] = nil
 		case isMemoryType(ft):
 			sz := source.TypesSizes.Sizeof(ft)
-			if sz > 0 && sz <= 64*1024 {
+			if sz > 0 && sz <= maxRodataBlobBytes {
 				sv.memFields[i] = make([]byte, int(sz))
 				sv.memTypes[i] = ft
 			}
@@ -3448,6 +3857,8 @@ func evalReadOnlyStructValExpr(plan *initPlan, st *types.Struct, expression ast.
 		}
 		ft := st.Field(idx).Type()
 		switch {
+		case isZeroSizedArrayType(ft) || isZeroSizedStructType(ft):
+			continue
 		case isScalar(ft):
 			cv, err := evalStaticInitializer(valExpr, source.TypesInfo, plan.constants)
 			if err != nil {
@@ -3472,7 +3883,7 @@ func evalReadOnlyStructValExpr(plan *initPlan, st *types.Struct, expression ast.
 			sv.ptrFields[idx] = pa
 		case isMemoryType(ft):
 			sz := source.TypesSizes.Sizeof(ft)
-			if sz < 0 || sz > 64*1024 {
+			if sz < 0 || sz > maxRodataBlobBytes {
 				return nil, FormatError("field %s has unsupported size %d", st.Field(idx).Name(), sz)
 			}
 			buf := make([]byte, int(sz))
@@ -3510,9 +3921,57 @@ func planReadOnlyStructValInitializer(plan *initPlan, variable *types.Var, st *t
 	return nil
 }
 
+func canonicalTypeKey(typ types.Type) string {
+	return types.TypeString(types.Unalias(typ), func(pkg *types.Package) string { return pkg.Path() })
+}
+
+// canonicalValueBytes extracts the canonical value bytes of a memory-typed
+// value, recursively copying only live scalar/array/struct field bytes while
+// skipping struct padding bytes and zero-sized fields.
+func canonicalValueBytes(typ types.Type, raw []byte, sizes types.Sizes) []byte {
+	var out []byte
+	var walk func(t types.Type, base int)
+	walk = func(t types.Type, base int) {
+		if t == nil || isZeroSizedArrayType(t) || isZeroSizedStructType(t) {
+			return
+		}
+		t = types.Unalias(t)
+		switch u := t.Underlying().(type) {
+		case *types.Basic:
+			sz := int(sizes.Sizeof(t))
+			if sz > 0 && base >= 0 && base+sz <= len(raw) {
+				out = append(out, raw[base:base+sz]...)
+			}
+		case *types.Array:
+			if u.Len() <= 0 {
+				return
+			}
+			stride := int(sizes.Sizeof(u.Elem()))
+			for i := int64(0); i < u.Len(); i++ {
+				walk(u.Elem(), base+int(i)*stride)
+			}
+		case *types.Struct:
+			if u.NumFields() == 0 {
+				return
+			}
+			offsets := sizes.Offsetsof(structFields(u))
+			for i := 0; i < u.NumFields(); i++ {
+				walk(u.Field(i).Type(), base+int(offsets[i]))
+			}
+		default:
+			sz := int(sizes.Sizeof(t))
+			if sz > 0 && base >= 0 && base+sz <= len(raw) {
+				out = append(out, raw[base:base+sz]...)
+			}
+		}
+	}
+	walk(typ, 0)
+	return out
+}
+
 func canonicalStructValKey(elemType types.Type, sv *rodataStructValInit, sizes types.Sizes) string {
 	var b strings.Builder
-	b.WriteString(types.TypeString(elemType, func(pkg *types.Package) string { return pkg.Path() }))
+	b.WriteString(canonicalTypeKey(elemType))
 	b.WriteByte('{')
 	for i := 0; i < sv.structType.NumFields(); i++ {
 		if i > 0 {
@@ -3520,6 +3979,8 @@ func canonicalStructValKey(elemType types.Type, sv *rodataStructValInit, sizes t
 		}
 		ft := sv.structType.Field(i).Type()
 		switch {
+		case isZeroSizedArrayType(ft) || isZeroSizedStructType(ft):
+			continue
 		case isScalar(ft):
 			if cv := sv.scalarFields[i]; cv != nil {
 				bits, err := scalarConstantBits(cv, ft, sizes)
@@ -3531,7 +3992,7 @@ func canonicalStructValKey(elemType types.Type, sv *rodataStructValInit, sizes t
 			s := sv.stringFields[i]
 			fmt.Fprintf(&b, "%d:s%d:%s", i, len(s), s)
 		case isMemoryType(ft):
-			raw := sv.memFields[i]
+			raw := canonicalValueBytes(ft, sv.memFields[i], sizes)
 			fmt.Fprintf(&b, "%d:m%d:%x", i, len(raw), raw)
 		case sv.nestedFields[i] != nil:
 			fmt.Fprintf(&b, "%d:%s", i, canonicalStructValKey(ft, sv.nestedFields[i], sizes))
@@ -3596,24 +4057,39 @@ func planUniqueHandleInitializer(plan *initPlan, variable *types.Var, elemType t
 		return FormatError("unique.Handle initializer must be unique.Make(constValue) or zero value")
 	}
 	arg := call.Args[0]
-	typeName := types.TypeString(elemType, func(pkg *types.Package) string { return pkg.Path() })
+	typeName := canonicalTypeKey(elemType)
 	var uh *rodataUniqueHandleInit
 	switch {
+	case isZeroSizedArrayType(elemType) || isZeroSizedStructType(elemType):
+		uh = &rodataUniqueHandleInit{
+			elemType:     elemType,
+			zeroSized:    true,
+			canonicalKey: typeName + ":zero",
+			align:        8,
+		}
 	case isMemoryType(elemType):
 		sz := source.TypesSizes.Sizeof(elemType)
 		al := int(source.TypesSizes.Alignof(elemType))
-		if sz < 0 || sz > 64*1024 || al <= 0 || al > 8 {
+		if sz < 0 || sz > maxRodataBlobBytes || al <= 0 || al > 8 {
 			return FormatError("unique.Make element %s has unsupported size %d", elemType, sz)
 		}
-		data := make([]byte, int(sz))
-		if sz > 0 {
-			if err := encodeGlobalValue(data, 0, elemType, arg, source.TypesInfo, source.TypesSizes, plan.constants); err != nil {
-				return err
+		if sz == 0 {
+			uh = &rodataUniqueHandleInit{
+				elemType:     elemType,
+				zeroSized:    true,
+				canonicalKey: typeName + ":zero",
+				align:        8,
 			}
+			break
 		}
+		data := make([]byte, int(sz))
+		if err := encodeGlobalValue(data, 0, elemType, arg, source.TypesInfo, source.TypesSizes, plan.constants); err != nil {
+			return err
+		}
+		canonBytes := canonicalValueBytes(elemType, data, source.TypesSizes)
 		uh = &rodataUniqueHandleInit{
 			elemType:     elemType,
-			canonicalKey: fmt.Sprintf("%s:mem:%x", typeName, data),
+			canonicalKey: fmt.Sprintf("%s:mem:%x", typeName, canonBytes),
 			data:         data,
 			align:        al,
 		}
@@ -3766,6 +4242,9 @@ func encodeGlobalValue(data []byte, base int, typ types.Type, expression ast.Exp
 		}
 		return writeGlobalScalar(data, base, typ, value, sizes)
 	case *types.Array:
+		if underlying.Len() == 0 {
+			return nil
+		}
 		literal, ok := expression.(*ast.CompositeLit)
 		if !ok {
 			return FormatError("array initializer must be a composite literal")
@@ -3815,6 +4294,9 @@ func encodeGlobalValue(data []byte, base int, typ types.Type, expression ast.Exp
 				return FormatError("struct initializer field index %d is outside [0, %d)", index, underlying.NumFields())
 			}
 			field := underlying.Field(index)
+			if isZeroSizedArrayType(field.Type()) || isZeroSizedStructType(field.Type()) {
+				continue
+			}
 			if err := encodeGlobalValue(data, base+int(offsets[index]), field.Type(), element, info, sizes, globals); err != nil {
 				return WrapError(fmt.Sprintf("field %s", field.Name()), err)
 			}
@@ -4050,8 +4532,8 @@ func writeGlobalScalar(data []byte, offset int, typ types.Type, value constant.V
 }
 
 const (
-	maxFoldedOnceTableBytes = 16 * 1024
-	maxPureEvalSteps        = 200000
+	maxFoldedOnceTableBytes = maxRodataBlobBytes
+	maxPureEvalSteps        = 500000
 	maxPureCallDepth        = 8
 )
 
@@ -4182,13 +4664,21 @@ type pureValKind uint8
 const (
 	pureValScalar pureValKind = iota
 	pureValMem
+	pureValPtr
+	pureValFunc
+	pureValStringSlice
+	pureValStringMap
 )
 
 type pureVal struct {
-	kind  pureValKind
-	typ   types.Type
-	cval  constant.Value
-	bytes []byte
+	kind     pureValKind
+	typ      types.Type
+	cval     constant.Value
+	bytes    []byte
+	elemType types.Type
+	funcExpr ast.Expr
+	strSlice []string
+	strMap   *rodataStringMapInfo
 }
 
 type pureFlow uint8
@@ -4201,16 +4691,19 @@ const (
 )
 
 type pureInitEval struct {
-	plan    *initPlan
-	shared  *initSharedState
-	src     *sourcePackage
-	steps   int
-	depth   int
-	scopes  []map[*types.Var]*pureVal
-	gBytes  map[*types.Var][]byte
-	gConst  map[*types.Var]constant.Value
-	written map[*types.Var]bool
-	retVals []pureVal
+	plan     *initPlan
+	shared   *initSharedState
+	src      *sourcePackage
+	steps    int
+	depth    int
+	scopes   []map[*types.Var]*pureVal
+	gBytes   map[*types.Var][]byte
+	gConst   map[*types.Var]constant.Value
+	gPtrs    map[*types.Var]*rodataPtrAlloc
+	gFuncs   map[*types.Var]ast.Expr
+	gStrMaps map[*types.Var]*rodataStringMapInfo
+	written  map[*types.Var]bool
+	retVals  []pureVal
 }
 
 func evalPureOnceFuncAST(plan *initPlan, body *ast.BlockStmt, src *sourcePackage, shared *initSharedState) error {
@@ -4218,12 +4711,15 @@ func evalPureOnceFuncAST(plan *initPlan, body *ast.BlockStmt, src *sourcePackage
 		return FormatError("pure once evaluator missing package metadata")
 	}
 	ev := &pureInitEval{
-		plan:    plan,
-		shared:  shared,
-		src:     src,
-		gBytes:  make(map[*types.Var][]byte),
-		gConst:  make(map[*types.Var]constant.Value),
-		written: make(map[*types.Var]bool),
+		plan:     plan,
+		shared:   shared,
+		src:      src,
+		gBytes:   make(map[*types.Var][]byte),
+		gConst:   make(map[*types.Var]constant.Value),
+		gPtrs:    make(map[*types.Var]*rodataPtrAlloc),
+		gFuncs:   make(map[*types.Var]ast.Expr),
+		gStrMaps: make(map[*types.Var]*rodataStringMapInfo),
+		written:  make(map[*types.Var]bool),
 	}
 	ev.pushScope()
 	defer ev.popScope()
@@ -4238,6 +4734,18 @@ func evalPureOnceFuncAST(plan *initPlan, body *ast.BlockStmt, src *sourcePackage
 		}
 		if cv, ok := ev.gConst[v]; ok {
 			plan.constants[v] = cv
+			delete(plan.unsupported, v)
+		}
+		if pa, ok := ev.gPtrs[v]; ok {
+			plan.memPtrs[v] = pa
+			delete(plan.unsupported, v)
+		}
+		if fnExpr, ok := ev.gFuncs[v]; ok {
+			plan.hydratedFuncGlobals[v] = fnExpr
+			delete(plan.unsupported, v)
+		}
+		if sm, ok := ev.gStrMaps[v]; ok {
+			plan.stringMaps[v] = sm
 			delete(plan.unsupported, v)
 		}
 	}
@@ -4273,7 +4781,7 @@ func (e *pureInitEval) lookupLocal(v *types.Var) (*pureVal, bool) {
 
 func (e *pureInitEval) defineLocal(v *types.Var, val pureVal) {
 	cp := val
-	if len(val.bytes) > 0 {
+	if val.kind == pureValMem && len(val.bytes) > 0 {
 		cp.bytes = append([]byte(nil), val.bytes...)
 	}
 	e.scopes[len(e.scopes)-1][v] = &cp
@@ -4522,7 +5030,7 @@ func (e *pureInitEval) execRange(s *ast.RangeStmt) (pureFlow, error) {
 	}
 	var count int64
 	var xVal pureVal
-	var isArr, isStr bool
+	var isArr, isStr, isStrSlice bool
 	switch u := types.Unalias(xType).Underlying().(type) {
 	case *types.Array:
 		count = u.Len()
@@ -4534,6 +5042,17 @@ func (e *pureInitEval) execRange(s *ast.RangeStmt) (pureFlow, error) {
 				return pureFlowNone, err
 			}
 		}
+	case *types.Slice:
+		if !isStringType(u.Elem()) {
+			return pureFlowNone, FormatError("unsupported slice range type %s in pure sync.Once", xType)
+		}
+		v, err := e.evalExpr(s.X)
+		if err != nil || v.kind != pureValStringSlice {
+			return pureFlowNone, FormatError("range string slice is not constant")
+		}
+		xVal = v
+		isStrSlice = true
+		count = int64(len(v.strSlice))
 	case *types.Basic:
 		if u.Info()&types.IsInteger != 0 {
 			v, err := e.evalExpr(s.X)
@@ -4607,6 +5126,8 @@ func (e *pureInitEval) execRange(s *ast.RangeStmt) (pureFlow, error) {
 			} else if isStr {
 				str := constant.StringVal(xVal.cval)
 				vv = pureVal{kind: pureValScalar, typ: types.Typ[types.Rune], cval: constant.MakeInt64(int64(str[i]))}
+			} else if isStrSlice {
+				vv = pureVal{kind: pureValScalar, typ: types.Typ[types.String], cval: constant.MakeString(xVal.strSlice[i])}
 			}
 			if s.Tok == token.DEFINE {
 				e.defineLocal(valVar, vv)
@@ -4793,16 +5314,34 @@ func (e *pureInitEval) resolveLValue(expr ast.Expr) (buf []byte, off int, typ ty
 			if pv.kind == pureValMem {
 				return pv.bytes, 0, v.Type(), nil, v, nil
 			}
+			if pv.kind == pureValPtr && pv.bytes != nil {
+				return pv.bytes, 0, pv.elemType, nil, v, nil
+			}
 			return nil, 0, v.Type(), nil, v, nil
 		}
 		if v.Pkg() != e.src.Types || v.IsField() {
 			return nil, 0, nil, nil, nil, FormatError("cannot write to external variable %s in pure sync.Once", v.Name())
+		}
+		if isReadOnlyMemPtrGlobalType(v.Type()) {
+			if pa, ok := e.gPtrs[v]; ok && pa != nil && pa.data != nil {
+				return pa.data, 0, pa.elemType, v, nil, nil
+			}
+			return nil, 0, v.Type(), v, nil, nil
+		}
+		if isHydratedFuncGlobalType(v.Type()) || isReadOnlyStringMapGlobalType(v.Type()) {
+			return nil, 0, v.Type(), v, nil, nil
 		}
 		raw, err := e.ensureGlobalBytes(v)
 		if err != nil {
 			return nil, 0, nil, nil, nil, err
 		}
 		return raw, 0, v.Type(), v, nil, nil
+	case *ast.StarExpr:
+		baseBuf, baseOff, baseTyp, gv, lv, err := e.resolveLValue(x.X)
+		if err != nil || baseBuf == nil {
+			return nil, 0, nil, nil, nil, FormatError("dereferenced target is not addressable memory")
+		}
+		return baseBuf, baseOff, baseTyp, gv, lv, nil
 	case *ast.IndexExpr:
 		baseBuf, baseOff, baseTyp, gv, lv, err := e.resolveLValue(x.X)
 		if err != nil || baseBuf == nil {
@@ -4843,6 +5382,82 @@ func (e *pureInitEval) resolveLValue(expr ast.Expr) (buf []byte, off int, typ ty
 }
 
 func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
+	if idxExpr, ok := unparen(lhs).(*ast.IndexExpr); ok {
+		if id, ok := unparen(idxExpr.X).(*ast.Ident); ok {
+			if mapVar, ok := e.src.TypesInfo.Uses[id].(*types.Var); ok && mapVar.Pkg() == e.src.Types && isReadOnlyStringMapGlobalType(mapVar.Type()) {
+				sm := e.gStrMaps[mapVar]
+				if sm == nil {
+					sm = e.plan.stringMaps[mapVar]
+				}
+				if sm == nil {
+					return FormatError("map %s not initialized in pure sync.Once", mapVar.Name())
+				}
+				keyVal, err := e.evalExpr(idxExpr.Index)
+				if err != nil || keyVal.kind != pureValScalar || keyVal.cval.Kind() != constant.String {
+					return FormatError("map key in pure sync.Once must be a constant string")
+				}
+				keyStr := constant.StringVal(keyVal.cval)
+				if val.kind != pureValScalar {
+					return FormatError("map value in pure sync.Once must be a scalar or string")
+				}
+				var entry rodataStringMapEntry
+				entry.key = keyStr
+				if isStringType(sm.valType) {
+					if val.cval.Kind() != constant.String {
+						return FormatError("string map value is not a string")
+					}
+					entry.strValue = constant.StringVal(val.cval)
+				} else {
+					bits, err := scalarConstantBits(val.cval, sm.valType, e.src.TypesSizes)
+					if err != nil {
+						return err
+					}
+					entry.value = bits
+				}
+				replaced := false
+				for i := range sm.entries {
+					if sm.entries[i].key == keyStr {
+						sm.entries[i] = entry
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					sm.entries = append(sm.entries, entry)
+				}
+				e.gStrMaps[mapVar] = sm
+				e.written[mapVar] = true
+				return nil
+			}
+		}
+	}
+	if id, ok := unparen(lhs).(*ast.Ident); ok {
+		if v, ok := e.src.TypesInfo.Uses[id].(*types.Var); ok && v.Pkg() == e.src.Types && !v.IsField() {
+			if val.kind == pureValPtr && isReadOnlyMemPtrGlobalType(v.Type()) {
+				al := int(e.src.TypesSizes.Alignof(val.elemType))
+				if al <= 0 || al > 8 {
+					al = 1
+				}
+				e.gPtrs[v] = &rodataPtrAlloc{
+					elemType: val.elemType,
+					data:     append([]byte(nil), val.bytes...),
+					align:    al,
+				}
+				e.written[v] = true
+				return nil
+			}
+			if val.kind == pureValFunc && isHydratedFuncGlobalType(v.Type()) {
+				e.gFuncs[v] = val.funcExpr
+				e.written[v] = true
+				return nil
+			}
+			if val.kind == pureValStringMap && isReadOnlyStringMapGlobalType(v.Type()) {
+				e.gStrMaps[v] = val.strMap
+				e.written[v] = true
+				return nil
+			}
+		}
+	}
 	buf, off, typ, gv, lv, err := e.resolveLValue(lhs)
 	if err != nil {
 		return err
@@ -4852,6 +5467,10 @@ func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
 		if isScalar(typ) && val.kind == pureValScalar {
 			pv.cval = normalizeStaticConstant(val.cval, typ, e.src.TypesSizes)
 			pv.typ = typ
+			return nil
+		}
+		if val.kind == pureValPtr {
+			*pv = val
 			return nil
 		}
 		return FormatError("cannot assign non-scalar to local scalar %s", lv.Name())
@@ -4895,13 +5514,23 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 		return pureVal{kind: pureValScalar, typ: tv.Type, cval: normalizeStaticConstant(tv.Value, tv.Type, e.src.TypesSizes)}, nil
 	}
 	switch x := expr.(type) {
+	case *ast.FuncLit:
+		return pureVal{kind: pureValFunc, typ: e.src.TypesInfo.TypeOf(x), funcExpr: x}, nil
 	case *ast.Ident:
 		switch obj := e.src.TypesInfo.Uses[x].(type) {
+		case *types.Func:
+			return pureVal{kind: pureValFunc, typ: obj.Type(), funcExpr: x}, nil
 		case *types.Const:
 			return pureVal{kind: pureValScalar, typ: obj.Type(), cval: obj.Val()}, nil
 		case *types.Var:
 			if pv, ok := e.lookupLocal(obj); ok {
 				return *pv, nil
+			}
+			if pa, ok := e.gPtrs[obj]; ok && pa != nil {
+				return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: pa.elemType, bytes: pa.data}, nil
+			}
+			if pa, ok := e.plan.memPtrs[obj]; ok && pa != nil {
+				return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: pa.elemType, bytes: pa.data}, nil
 			}
 			if cv, ok := e.gConst[obj]; ok {
 				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
@@ -4946,6 +5575,9 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 		}
 		return pureVal{}, FormatError("unresolved identifier %s in pure sync.Once", x.Name)
 	case *ast.SelectorExpr:
+		if obj, ok := e.src.TypesInfo.Uses[x.Sel].(*types.Func); ok {
+			return pureVal{kind: pureValFunc, typ: obj.Type(), funcExpr: x}, nil
+		}
 		if obj, ok := e.src.TypesInfo.Uses[x.Sel].(*types.Const); ok {
 			return pureVal{kind: pureValScalar, typ: obj.Type(), cval: obj.Val()}, nil
 		}
@@ -4953,12 +5585,26 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			if cv, ok := e.plan.constants[obj]; ok {
 				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
 			}
+			if obj.Pkg() != nil && obj.Pkg().Path() == "internal/cpu" && isBool(obj.Type()) {
+				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: constant.MakeBool(false)}, nil
+			}
+		}
+		if ft := e.src.TypesInfo.TypeOf(x); ft != nil && isBool(ft) {
+			if baseTyp := e.src.TypesInfo.TypeOf(x.X); baseTyp != nil {
+				if named, ok := types.Unalias(baseTyp).(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "internal/cpu" {
+					return pureVal{kind: pureValScalar, typ: ft, cval: constant.MakeBool(false)}, nil
+				}
+			}
 		}
 		base, err := e.evalExpr(x.X)
-		if err != nil || base.kind != pureValMem {
+		if err != nil || (base.kind != pureValMem && base.kind != pureValPtr) {
 			return pureVal{}, FormatError("unsupported selector %s in pure sync.Once", x.Sel.Name)
 		}
-		st, ok := types.Unalias(base.typ).Underlying().(*types.Struct)
+		baseTyp := base.typ
+		if base.kind == pureValPtr {
+			baseTyp = base.elemType
+		}
+		st, ok := types.Unalias(baseTyp).Underlying().(*types.Struct)
 		if !ok {
 			return pureVal{}, FormatError("selector base %s is not a struct", base.typ)
 		}
@@ -4998,8 +5644,12 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			}
 			return pureVal{kind: pureValScalar, typ: types.Typ[types.Byte], cval: constant.MakeUint64(uint64(s[idx]))}, nil
 		}
-		arr, ok := types.Unalias(base.typ).Underlying().(*types.Array)
-		if !ok || base.kind != pureValMem || idx >= arr.Len() {
+		baseTyp := base.typ
+		if base.kind == pureValPtr {
+			baseTyp = base.elemType
+		}
+		arr, ok := types.Unalias(baseTyp).Underlying().(*types.Array)
+		if !ok || (base.kind != pureValMem && base.kind != pureValPtr) || idx >= arr.Len() {
 			return pureVal{}, FormatError("array index %d out of bounds", idx)
 		}
 		stride := int(e.src.TypesSizes.Sizeof(arr.Elem()))
@@ -5012,7 +5662,31 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			return pureVal{kind: pureValScalar, typ: arr.Elem(), cval: cv}, nil
 		}
 		return pureVal{kind: pureValMem, typ: arr.Elem(), bytes: base.bytes[off : off+stride]}, nil
+	case *ast.StarExpr:
+		v, err := e.evalExpr(x.X)
+		if err != nil || v.kind != pureValPtr || v.bytes == nil {
+			return pureVal{}, FormatError("unsupported pointer deref in pure sync.Once")
+		}
+		if isScalar(v.elemType) {
+			cv, err := e.readMemScalar(v.bytes, 0, v.elemType)
+			if err != nil {
+				return pureVal{}, err
+			}
+			return pureVal{kind: pureValScalar, typ: v.elemType, cval: cv}, nil
+		}
+		return pureVal{kind: pureValMem, typ: v.elemType, bytes: append([]byte(nil), v.bytes...)}, nil
 	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			buf, off, typ, _, _, err := e.resolveLValue(x.X)
+			if err != nil || buf == nil {
+				return pureVal{}, FormatError("unsupported address-of in pure sync.Once")
+			}
+			sz := int(e.src.TypesSizes.Sizeof(typ))
+			if sz < 0 || off < 0 || off+sz > len(buf) {
+				return pureVal{}, FormatError("address-of out of bounds in pure sync.Once")
+			}
+			return pureVal{kind: pureValPtr, typ: types.NewPointer(typ), elemType: typ, bytes: buf[off : off+sz]}, nil
+		}
 		v, err := e.evalExpr(x.X)
 		if err != nil || v.kind != pureValScalar {
 			return pureVal{}, FormatError("unsupported unary op %s in pure sync.Once", x.Op)
@@ -5057,7 +5731,21 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 		return pureVal{kind: pureValScalar, typ: resTyp, cval: res}, nil
 	case *ast.CompositeLit:
 		typ := e.src.TypesInfo.TypeOf(x)
-		if typ == nil || !isMemoryType(typ) {
+		if typ == nil {
+			return pureVal{}, FormatError("composite literal has no type in pure sync.Once")
+		}
+		if sl, ok := types.Unalias(typ).Underlying().(*types.Slice); ok && isStringType(sl.Elem()) {
+			elems := make([]string, 0, len(x.Elts))
+			for _, elt := range x.Elts {
+				ev, err := e.evalExpr(elt)
+				if err != nil || ev.kind != pureValScalar || ev.cval.Kind() != constant.String {
+					return pureVal{}, FormatError("string slice literal element is not constant")
+				}
+				elems = append(elems, constant.StringVal(ev.cval))
+			}
+			return pureVal{kind: pureValStringSlice, typ: typ, strSlice: elems}, nil
+		}
+		if !isMemoryType(typ) {
 			return pureVal{}, FormatError("unsupported composite literal %s in pure sync.Once", typ)
 		}
 		sz := e.src.TypesSizes.Sizeof(typ)
@@ -5091,14 +5779,73 @@ func (e *pureInitEval) evalCall(call *ast.CallExpr) (pureVal, error) {
 			return pureVal{kind: pureValScalar, typ: tv.Type, cval: normalizeStaticConstant(v.cval, tv.Type, e.src.TypesSizes)}, nil
 		}
 		if id, ok := unparen(call.Fun).(*ast.Ident); ok {
+			if e.src.TypesInfo.Uses[id] == types.Universe.Lookup("new") {
+				argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
+				if argTyp == nil || !isMemoryType(argTyp) {
+					return pureVal{}, FormatError("new(%s) is not a supported memory type in pure sync.Once", argTyp)
+				}
+				sz := e.src.TypesSizes.Sizeof(argTyp)
+				if sz < 0 || sz > maxFoldedOnceTableBytes {
+					return pureVal{}, FormatError("new(%s) size %d exceeds %d-byte limit", argTyp, sz, maxFoldedOnceTableBytes)
+				}
+				return pureVal{
+					kind:     pureValPtr,
+					typ:      types.NewPointer(argTyp),
+					elemType: argTyp,
+					bytes:    make([]byte, int(sz)),
+				}, nil
+			}
+			if e.src.TypesInfo.Uses[id] == types.Universe.Lookup("make") {
+				argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
+				if m, ok := types.Unalias(argTyp).Underlying().(*types.Map); ok && isReadOnlyStringMapGlobalType(argTyp) {
+					return pureVal{
+						kind:   pureValStringMap,
+						typ:    argTyp,
+						strMap: &rodataStringMapInfo{valType: m.Elem()},
+					}, nil
+				}
+			}
 			if e.src.TypesInfo.Uses[id] == types.Universe.Lookup("len") || e.src.TypesInfo.Uses[id] == types.Universe.Lookup("cap") {
 				argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
 				if arr, ok := types.Unalias(argTyp).Underlying().(*types.Array); ok {
 					return pureVal{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(arr.Len())}, nil
 				}
+				if ptr, ok := types.Unalias(argTyp).Underlying().(*types.Pointer); ok {
+					if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+						return pureVal{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(arr.Len())}, nil
+					}
+				}
 				v, err := e.evalExpr(call.Args[0])
 				if err == nil && v.kind == pureValScalar && v.cval.Kind() == constant.String {
 					return pureVal{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(int64(len(constant.StringVal(v.cval))))}, nil
+				}
+			}
+		}
+	}
+	if len(call.Args) == 2 {
+		if id, ok := unparen(call.Fun).(*ast.Ident); ok && e.src.TypesInfo.Uses[id] == types.Universe.Lookup("make") {
+			argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
+			if m, ok := types.Unalias(argTyp).Underlying().(*types.Map); ok && isReadOnlyStringMapGlobalType(argTyp) {
+				return pureVal{
+					kind:   pureValStringMap,
+					typ:    argTyp,
+					strMap: &rodataStringMapInfo{valType: m.Elem()},
+				}, nil
+			}
+		}
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Store" && len(call.Args) == 1 {
+		if fnObj, ok := e.src.TypesInfo.Uses[sel.Sel].(*types.Func); ok && fnObj.Pkg() != nil && fnObj.Pkg().Path() == "sync/atomic" {
+			if recvVar, ok := lookupVarRef(sel.X, e.src.TypesInfo); ok && recvVar.Pkg() == e.src.Types {
+				val, err := e.evalExpr(call.Args[0])
+				if err != nil || val.kind != pureValScalar {
+					return pureVal{}, FormatError("atomic.Store value is not a constant scalar")
+				}
+				if raw, err := e.ensureGlobalBytes(recvVar); err == nil {
+					if err := writeGlobalScalar(raw, 0, val.typ, val.cval, e.src.TypesSizes); err == nil {
+						e.written[recvVar] = true
+						return pureVal{}, nil
+					}
 				}
 			}
 		}
@@ -5116,6 +5863,11 @@ func (e *pureInitEval) evalCall(call *ast.CallExpr) (pureVal, error) {
 	if fnObj == nil {
 		return pureVal{}, FormatError("impure or dynamic call not allowed in pure sync.Once")
 	}
+	if strings.HasPrefix(fnObj.Name(), "archAvailable") && len(call.Args) == 0 {
+		if sig, ok := fnObj.Type().(*types.Signature); ok && sig.Results().Len() == 1 && isBool(sig.Results().At(0).Type()) {
+			return pureVal{kind: pureValScalar, typ: sig.Results().At(0).Type(), cval: constant.MakeBool(false)}, nil
+		}
+	}
 	decl, fnSrc := findFuncDeclInSources(fnObj, e.src, e.shared)
 	if decl == nil || decl.Body == nil || decl.Recv != nil {
 		return pureVal{}, FormatError("external call %s not allowed in pure sync.Once", fnObj.FullName())
@@ -5129,14 +5881,17 @@ func (e *pureInitEval) evalCall(call *ast.CallExpr) (pureVal, error) {
 		args[i] = v
 	}
 	callee := &pureInitEval{
-		plan:    e.plan,
-		shared:  e.shared,
-		src:     fnSrc,
-		steps:   e.steps,
-		depth:   e.depth + 1,
-		gBytes:  e.gBytes,
-		gConst:  e.gConst,
-		written: e.written,
+		plan:     e.plan,
+		shared:   e.shared,
+		src:      fnSrc,
+		steps:    e.steps,
+		depth:    e.depth + 1,
+		gBytes:   e.gBytes,
+		gConst:   e.gConst,
+		gPtrs:    e.gPtrs,
+		gFuncs:   e.gFuncs,
+		gStrMaps: e.gStrMaps,
+		written:  e.written,
 	}
 	callee.pushScope()
 	argIdx := 0
@@ -5209,4 +5964,552 @@ func evalPureBinaryOp(op token.Token, l, r constant.Value, typ types.Type, sizes
 	default:
 		return normalizeStaticConstant(constant.BinaryOp(l, op, r), typ, sizes), nil
 	}
+}
+
+func evalErrorsNewExpr(expression ast.Expr, info *types.Info, constants map[*types.Var]constant.Value) (string, bool) {
+	if expression == nil || info == nil {
+		return "", false
+	}
+	expr := unparen(expression)
+	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		var id *ast.Ident
+		switch f := unparen(call.Fun).(type) {
+		case *ast.SelectorExpr:
+			id = f.Sel
+		case *ast.Ident:
+			id = f
+		}
+		if id != nil {
+			if fn, ok := info.Uses[id].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "errors" && fn.Name() == "New" {
+				cv, err := evalStaticInitializer(call.Args[0], info, constants)
+				if err == nil && cv != nil && cv.Kind() == constant.String {
+					return constant.StringVal(cv), true
+				}
+			}
+		}
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		if lit, ok := unparen(unary.X).(*ast.CompositeLit); ok && len(lit.Elts) == 1 {
+			if typ := info.TypeOf(lit); typ != nil {
+				if named, ok := types.Unalias(typ).(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "errors" && named.Obj().Name() == "errorString" {
+					valExpr := lit.Elts[0]
+					if kv, ok := valExpr.(*ast.KeyValueExpr); ok {
+						valExpr = kv.Value
+					}
+					cv, err := evalStaticInitializer(valExpr, info, constants)
+					if err == nil && cv != nil && cv.Kind() == constant.String {
+						return constant.StringVal(cv), true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func planReadOnlyMemPtrInitializer(plan *initPlan, variable *types.Var, expression ast.Expr, source *sourcePackage) error {
+	ptr, ok := types.Unalias(variable.Type()).Underlying().(*types.Pointer)
+	if !ok {
+		return FormatError("memory pointer initializer has non-pointer type %s", variable.Type())
+	}
+	ev := &pureInitEval{
+		plan:     plan,
+		shared:   plan.shared,
+		src:      source,
+		gBytes:   make(map[*types.Var][]byte),
+		gConst:   make(map[*types.Var]constant.Value),
+		gPtrs:    make(map[*types.Var]*rodataPtrAlloc),
+		gFuncs:   make(map[*types.Var]ast.Expr),
+		gStrMaps: make(map[*types.Var]*rodataStringMapInfo),
+		written:  make(map[*types.Var]bool),
+	}
+	ev.pushScope()
+	defer ev.popScope()
+	val, err := ev.evalExpr(expression)
+	if err != nil {
+		return err
+	}
+	if val.kind != pureValPtr || val.bytes == nil {
+		return FormatError("pointer global initializer did not evaluate to a constant pointer")
+	}
+	al := int(source.TypesSizes.Alignof(ptr.Elem()))
+	if al <= 0 || al > 8 {
+		al = 1
+	}
+	plan.memPtrs[variable] = &rodataPtrAlloc{
+		elemType: ptr.Elem(),
+		data:     append([]byte(nil), val.bytes...),
+		align:    al,
+	}
+	return nil
+}
+
+// parsePackageEmbeds extracts per-*types.Var //go:embed directives from a
+// package's ASTs, enforcing Go specification rules and resolving matched files
+// directly from the package directory.
+func parsePackageEmbeds(source *sourcePackage) (map[*types.Var]*embedVarPlan, error) {
+	if source == nil || source.Fset == nil || source.TypesInfo == nil {
+		return nil, nil
+	}
+	var result map[*types.Var]*embedVarPlan
+	for _, file := range orderedPackageSyntax(source) {
+		if file == nil || len(file.Comments) == 0 {
+			continue
+		}
+		filePos := source.Fset.Position(file.Pos())
+		pkgDir := filepath.Dir(filePos.Filename)
+		importsEmbed := fileImportsEmbed(file)
+
+		for declIdx, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			prevEnd := file.Name.End()
+			if declIdx > 0 {
+				prevEnd = file.Decls[declIdx-1].End()
+			}
+			if gen.Lparen == token.NoPos {
+				directives, dirPos := collectEmbedDirectivesBetween(file, source.Fset, prevEnd, gen.Pos())
+				if len(directives) == 0 {
+					continue
+				}
+				if !importsEmbed {
+					return nil, sourceError(source.Fset, dirPos, `//go:embed requires importing "embed"`)
+				}
+				if len(gen.Specs) != 1 {
+					return nil, sourceError(source.Fset, dirPos, "//go:embed cannot apply to multiple vars")
+				}
+				vs, ok := gen.Specs[0].(*ast.ValueSpec)
+				if !ok {
+					return nil, sourceError(source.Fset, dirPos, "//go:embed must apply to a var declaration")
+				}
+				plan, err := buildEmbedVarPlan(source, pkgDir, vs, directives, dirPos)
+				if err != nil {
+					return nil, err
+				}
+				if result == nil {
+					result = make(map[*types.Var]*embedVarPlan)
+				}
+				result[plan.obj] = plan
+				continue
+			}
+
+			// Grouped var ( ... ) declaration.
+			if headerDirs, headerPos := collectEmbedDirectivesBetween(file, source.Fset, prevEnd, gen.Pos()); len(headerDirs) > 0 {
+				return nil, sourceError(source.Fset, headerPos, "//go:embed cannot apply to a var block")
+			}
+			for specIdx, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				specPrevEnd := gen.Lparen
+				if specIdx > 0 {
+					specPrevEnd = gen.Specs[specIdx-1].End()
+				}
+				directives, dirPos := collectEmbedDirectivesBetween(file, source.Fset, specPrevEnd, vs.Pos())
+				if len(directives) == 0 {
+					continue
+				}
+				if !importsEmbed {
+					return nil, sourceError(source.Fset, dirPos, `//go:embed requires importing "embed"`)
+				}
+				plan, err := buildEmbedVarPlan(source, pkgDir, vs, directives, dirPos)
+				if err != nil {
+					return nil, err
+				}
+				if result == nil {
+					result = make(map[*types.Var]*embedVarPlan)
+				}
+				result[plan.obj] = plan
+			}
+		}
+	}
+	return result, nil
+}
+
+func fileImportsEmbed(file *ast.File) bool {
+	for _, imp := range file.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		if unquoted, err := strconv.Unquote(imp.Path.Value); err == nil && unquoted == "embed" {
+			return true
+		}
+	}
+	return false
+}
+
+func isGoEmbedComment(text string) bool {
+	if !strings.HasPrefix(text, "//go:embed") {
+		return false
+	}
+	if len(text) == len("//go:embed") {
+		return true
+	}
+	next := text[len("//go:embed")]
+	return next == ' ' || next == '\t'
+}
+
+// collectEmbedDirectivesBetween returns all //go:embed comment lines appearing
+// between afterPos and targetPos with only blank lines and // line comments
+// intervening (rejecting /* */ block comments between directive and var).
+func collectEmbedDirectivesBetween(file *ast.File, fset *token.FileSet, afterPos, targetPos token.Pos) ([]string, token.Pos) {
+	if file == nil || fset == nil || !targetPos.IsValid() {
+		return nil, token.NoPos
+	}
+	var dirs []string
+	var firstPos token.Pos
+	afterLine := 0
+	if afterPos.IsValid() {
+		afterLine = fset.Position(afterPos).Line
+	}
+	targetLine := fset.Position(targetPos).Line
+	for _, cg := range file.Comments {
+		if cg == nil {
+			continue
+		}
+		for _, c := range cg.List {
+			if c == nil || c.Pos() <= afterPos || c.End() > targetPos {
+				continue
+			}
+			cLine := fset.Position(c.Pos()).Line
+			if cLine <= afterLine || cLine >= targetLine {
+				continue
+			}
+			if strings.HasPrefix(c.Text, "/*") {
+				// A block comment between a directive and the var breaks attachment.
+				dirs = nil
+				firstPos = token.NoPos
+				continue
+			}
+			if isGoEmbedComment(c.Text) {
+				if !firstPos.IsValid() {
+					firstPos = c.Pos()
+				}
+				dirs = append(dirs, c.Text)
+			}
+		}
+	}
+	return dirs, firstPos
+}
+
+func buildEmbedVarPlan(source *sourcePackage, pkgDir string, vs *ast.ValueSpec, directives []string, dirPos token.Pos) (*embedVarPlan, error) {
+	if len(vs.Names) != 1 {
+		return nil, sourceError(source.Fset, dirPos, "//go:embed cannot apply to multiple vars")
+	}
+	if len(vs.Values) != 0 {
+		return nil, sourceError(source.Fset, dirPos, "//go:embed cannot apply to var with initializer")
+	}
+	obj, ok := source.TypesInfo.Defs[vs.Names[0]].(*types.Var)
+	if !ok || obj == nil {
+		return nil, sourceError(source.Fset, dirPos, "//go:embed target is not a package variable")
+	}
+	kind := classifyEmbedVarKind(obj.Type())
+	if kind == embedNone {
+		return nil, sourceError(source.Fset, dirPos, fmt.Sprintf("//go:embed cannot apply to var of type %s", obj.Type()))
+	}
+	var patterns []string
+	for _, line := range directives {
+		linePats, err := parseEmbedDirectivePatterns(line)
+		if err != nil {
+			return nil, sourceError(source.Fset, dirPos, err.Error())
+		}
+		patterns = append(patterns, linePats...)
+	}
+	entries, err := resolveEmbedPatterns(pkgDir, patterns, kind)
+	if err != nil {
+		return nil, sourceError(source.Fset, dirPos, err.Error())
+	}
+	return &embedVarPlan{
+		obj:     obj,
+		kind:    kind,
+		entries: entries,
+	}, nil
+}
+
+func classifyEmbedVarKind(typ types.Type) embedKind {
+	if typ == nil {
+		return embedNone
+	}
+	if isEmbedFSType(typ) {
+		return embedFS
+	}
+	if basic, ok := typ.Underlying().(*types.Basic); ok && basic.Info()&types.IsString != 0 {
+		return embedString
+	}
+	if slice, ok := typ.Underlying().(*types.Slice); ok {
+		if basic, ok := slice.Elem().Underlying().(*types.Basic); ok && basic.Kind() == types.Uint8 {
+			return embedBytes
+		}
+	}
+	return embedNone
+}
+
+func parseEmbedDirectivePatterns(line string) ([]string, error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "//go:embed"))
+	if rest == "" {
+		return nil, FormatError("invalid //go:embed directive: missing pattern")
+	}
+	var pats []string
+	for len(rest) > 0 {
+		rest = strings.TrimLeft(rest, " \t")
+		if len(rest) == 0 {
+			break
+		}
+		switch rest[0] {
+		case '"':
+			end := 1
+			escaped := false
+			for end < len(rest) {
+				if escaped {
+					escaped = false
+					end++
+					continue
+				}
+				if rest[end] == '\\' {
+					escaped = true
+					end++
+					continue
+				}
+				if rest[end] == '"' {
+					end++
+					break
+				}
+				end++
+			}
+			unq, err := strconv.Unquote(rest[:end])
+			if err != nil {
+				return nil, FormatError("invalid quoted //go:embed pattern: %v", err)
+			}
+			pats = append(pats, unq)
+			rest = rest[end:]
+		case '`':
+			end := strings.IndexByte(rest[1:], '`')
+			if end < 0 {
+				return nil, FormatError("unterminated raw //go:embed pattern")
+			}
+			pats = append(pats, rest[1:1+end])
+			rest = rest[2+end:]
+		default:
+			end := 0
+			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' {
+				if rest[end] == '"' || rest[end] == '`' {
+					return nil, FormatError("unexpected quote in //go:embed pattern %q", rest)
+				}
+				end++
+			}
+			pats = append(pats, rest[:end])
+			rest = rest[end:]
+		}
+	}
+	if len(pats) == 0 {
+		return nil, FormatError("invalid //go:embed directive: missing pattern")
+	}
+	return pats, nil
+}
+
+func validateEmbedPattern(raw string) (pat string, includeHidden bool, err error) {
+	pat = raw
+	if strings.HasPrefix(pat, "all:") {
+		includeHidden = true
+		pat = pat[len("all:"):]
+	}
+	if pat == "" {
+		return "", false, FormatError("pattern %s: empty embed pattern", raw)
+	}
+	if strings.HasPrefix(pat, "/") || strings.HasSuffix(pat, "/") {
+		return "", false, FormatError("pattern %s: invalid pattern syntax", raw)
+	}
+	if strings.ContainsRune(pat, '\\') {
+		return "", false, FormatError("pattern %s: invalid pattern syntax", raw)
+	}
+	for _, seg := range strings.Split(pat, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false, FormatError("pattern %s: invalid pattern syntax", raw)
+		}
+		if seg == ".git" || seg == "vendor" {
+			return "", false, FormatError("pattern %s: cannot embed %s", raw, seg)
+		}
+	}
+	if _, matchErr := path.Match(pat, ""); matchErr != nil {
+		return "", false, FormatError("pattern %s: %v", raw, matchErr)
+	}
+	return pat, includeHidden, nil
+}
+
+func validateEmbedRelPath(pkgDir, rel string) error {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "..") {
+		return FormatError("invalid embed path %q", rel)
+	}
+	parts := strings.Split(rel, "/")
+	cur := pkgDir
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return FormatError("invalid embed path %q", rel)
+		}
+		if part == ".git" || part == "vendor" {
+			return FormatError("cannot embed %s in %q", part, rel)
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return FormatError("cannot embed irregular file %s (symlink)", rel)
+		}
+		if fi.IsDir() && i < len(parts) {
+			if _, modErr := os.Lstat(filepath.Join(cur, "go.mod")); modErr == nil {
+				return FormatError("cannot embed directory %s: contains nested go.mod", rel)
+			}
+		}
+	}
+	return nil
+}
+
+func resolveEmbedPatterns(pkgDir string, patterns []string, kind embedKind) ([]EmbedEntry, error) {
+	byName := make(map[string]EmbedEntry)
+	for _, raw := range patterns {
+		pat, includeHidden, err := validateEmbedPattern(raw)
+		if err != nil {
+			return nil, err
+		}
+		matches, err := filepath.Glob(filepath.Join(pkgDir, filepath.FromSlash(pat)))
+		if err != nil {
+			return nil, FormatError("pattern %s: %v", raw, err)
+		}
+		sort.Strings(matches)
+		matchedFiles := 0
+		for _, abs := range matches {
+			relOS, err := filepath.Rel(pkgDir, abs)
+			if err != nil {
+				return nil, FormatError("pattern %s: %v", raw, err)
+			}
+			rel := filepath.ToSlash(relOS)
+			if err := validateEmbedRelPath(pkgDir, rel); err != nil {
+				return nil, FormatError("pattern %s: %v", raw, err)
+			}
+			fi, err := os.Lstat(abs)
+			if err != nil {
+				return nil, FormatError("pattern %s: %v", raw, err)
+			}
+			if fi.Mode().IsRegular() {
+				data, err := os.ReadFile(abs)
+				if err != nil {
+					return nil, FormatError("pattern %s: %v", raw, err)
+				}
+				sum := sha256.Sum256(data)
+				var h [16]byte
+				copy(h[:], sum[:16])
+				byName[rel] = EmbedEntry{Name: rel, Data: data, Hash: h}
+				matchedFiles++
+				continue
+			}
+			if fi.IsDir() {
+				if kind != embedFS {
+					return nil, FormatError("pattern %s: cannot embed directory %s into non-embed.FS variable", raw, rel)
+				}
+				n, err := walkEmbedDir(pkgDir, rel, includeHidden, byName)
+				if err != nil {
+					return nil, FormatError("pattern %s: %v", raw, err)
+				}
+				matchedFiles += n
+				continue
+			}
+			return nil, FormatError("pattern %s: cannot embed irregular file %s", raw, rel)
+		}
+		if matchedFiles == 0 {
+			return nil, FormatError("pattern %s: no matching files found", raw)
+		}
+	}
+	if len(byName) == 0 {
+		return nil, FormatError("//go:embed matched no files")
+	}
+	if kind == embedString || kind == embedBytes {
+		if len(byName) != 1 {
+			return nil, FormatError("//go:embed matched %d files; string and []byte require exactly 1 file", len(byName))
+		}
+		for _, e := range byName {
+			if e.Data == nil {
+				return nil, FormatError("//go:embed matched directory %s; string and []byte require a regular file", e.Name)
+			}
+			return []EmbedEntry{e}, nil
+		}
+	}
+	// Synthesize missing ancestor directories (never "./") for embed.FS.
+	var names []string
+	for name := range byName {
+		names = append(names, name)
+	}
+	for _, name := range names {
+		dir := path.Dir(name)
+		for dir != "." && dir != "/" {
+			dirKey := dir + "/"
+			if _, exists := byName[dirKey]; !exists {
+				byName[dirKey] = EmbedEntry{Name: dirKey}
+			}
+			dir = path.Dir(dir)
+		}
+	}
+	entries := make([]EmbedEntry, 0, len(byName))
+	for _, e := range byName {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return embedFileLess(entries[i].Name, entries[j].Name)
+	})
+	return entries, nil
+}
+
+func walkEmbedDir(pkgDir, relDir string, includeHidden bool, byName map[string]EmbedEntry) (int, error) {
+	absDir := filepath.Join(pkgDir, filepath.FromSlash(relDir))
+	if _, modErr := os.Lstat(filepath.Join(absDir, "go.mod")); modErr == nil {
+		return 0, FormatError("cannot embed directory %s: contains nested go.mod", relDir)
+	}
+	dirEntries, err := os.ReadDir(absDir)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, de := range dirEntries {
+		name := de.Name()
+		if name == ".git" || name == "vendor" {
+			continue
+		}
+		if !includeHidden && (strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+			continue
+		}
+		childRel := relDir + "/" + name
+		childAbs := filepath.Join(absDir, name)
+		fi, err := os.Lstat(childAbs)
+		if err != nil {
+			return 0, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return 0, FormatError("cannot embed irregular file %s (symlink)", childRel)
+		}
+		if fi.IsDir() {
+			n, err := walkEmbedDir(pkgDir, childRel, includeHidden, byName)
+			if err != nil {
+				return 0, err
+			}
+			count += n
+			continue
+		}
+		if !fi.Mode().IsRegular() {
+			return 0, FormatError("cannot embed irregular file %s", childRel)
+		}
+		data, err := os.ReadFile(childAbs)
+		if err != nil {
+			return 0, err
+		}
+		sum := sha256.Sum256(data)
+		var h [16]byte
+		copy(h[:], sum[:16])
+		byName[childRel] = EmbedEntry{Name: childRel, Data: data, Hash: h}
+		count++
+	}
+	return count, nil
 }

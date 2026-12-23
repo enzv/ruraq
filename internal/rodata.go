@@ -6,15 +6,20 @@ package internal
 import (
 	"encoding/binary"
 	"fmt"
+	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
 	"math"
+	"strings"
 
 	"github.com/cilium/ebpf/asm"
 )
 
-const minRodataTableBytes = 16
+const (
+	minRodataTableBytes = 16
+	maxRodataBlobBytes  = 256 * 1024
+)
 
 type rodataKey struct {
 	align uint8
@@ -176,7 +181,7 @@ func planLocalRodataArraysIR(module *ModuleIR, byteOrder binary.ByteOrder, rodat
 					continue
 				}
 				totalBytes := arrType.Len() * int64(elemSize)
-				if totalBytes < minRodataTableBytes || totalBytes > maxStackBytes*8 {
+				if totalBytes < minRodataTableBytes || totalBytes > maxRodataBlobBytes {
 					continue
 				}
 				allocVal := fn.Value(inst.ID)
@@ -1255,4 +1260,216 @@ func isConstantFoldedStringIndex(instruction *InstructionIR, function *FunctionI
 	}
 	literal := constant.StringVal(strVal.Const)
 	return idx >= 0 && idx < int64(len(literal))
+}
+
+// splitEmbedPath splits an embed.FS path into directory, element, and isDir,
+// matching upstream src/embed/embed.go's split().
+func splitEmbedPath(name string) (dir, elem string, isDir bool) {
+	if len(name) > 0 && name[len(name)-1] == '/' {
+		isDir = true
+		name = name[:len(name)-1]
+	}
+	i := strings.LastIndexByte(name, '/')
+	if i < 0 {
+		return ".", name, isDir
+	}
+	return name[:i], name[i+1:], isDir
+}
+
+// embedFileLess orders embed.FS entries in directory-grouped order matching
+// upstream src/embed/embed.go so lookup() and readDir() binary search work.
+func embedFileLess(x, y string) bool {
+	xd, xe, _ := splitEmbedPath(x)
+	yd, ye, _ := splitEmbedPath(y)
+	return xd < yd || (xd == yd && xe < ye)
+}
+
+// freezeEmbedFS materializes an embedFileLess-sorted embed.FS tree into .rodata:
+// deduplicated name/data strings, a contiguous [N]embed.file array (48 B each),
+// and the []embed.file slice header (24 B) bound to embed.FS.files.
+func freezeEmbedFS(entries []EmbedEntry, rodata *[]byte, rodataAlign *int, rodataDedup map[rodataKey]int64) RodataEmbedFSInfo {
+	const embedFileSize = 48
+	const sliceHeaderSize = 24
+
+	type encodedEntry struct {
+		name rodataStringEntry
+		data rodataStringEntry
+		hash [16]byte
+	}
+	encoded := make([]encodedEntry, len(entries))
+	var maxFileLen int64
+	for i, e := range entries {
+		nameEntry := internRodataString(e.Name, rodata, rodataAlign, rodataDedup)
+		var dataEntry rodataStringEntry
+		if len(e.Data) > 0 {
+			dataEntry = internRodataString(string(e.Data), rodata, rodataAlign, rodataDedup)
+			if int64(len(e.Data)) > maxFileLen {
+				maxFileLen = int64(len(e.Data))
+			}
+		}
+		encoded[i] = encodedEntry{
+			name: nameEntry,
+			data: dataEntry,
+			hash: e.Hash,
+		}
+	}
+
+	*rodata = append(*rodata, make([]byte, alignTo(len(*rodata), 8)-len(*rodata))...)
+	arrayOff := int64(len(*rodata))
+	arrBuf := make([]byte, len(encoded)*embedFileSize)
+	for i, e := range encoded {
+		base := i * embedFileSize
+		binary.LittleEndian.PutUint64(arrBuf[base+0:base+8], uint64(e.name.offset))
+		binary.LittleEndian.PutUint64(arrBuf[base+8:base+16], uint64(e.name.length))
+		binary.LittleEndian.PutUint64(arrBuf[base+16:base+24], uint64(e.data.offset))
+		binary.LittleEndian.PutUint64(arrBuf[base+24:base+32], uint64(e.data.length))
+		copy(arrBuf[base+32:base+48], e.hash[:])
+	}
+	*rodata = append(*rodata, arrBuf...)
+
+	*rodata = append(*rodata, make([]byte, alignTo(len(*rodata), 8)-len(*rodata))...)
+	sliceOff := int64(len(*rodata))
+	hdr := make([]byte, sliceHeaderSize)
+	binary.LittleEndian.PutUint64(hdr[0:8], uint64(arrayOff))
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(len(encoded)))
+	binary.LittleEndian.PutUint64(hdr[16:24], uint64(len(encoded)))
+	*rodata = append(*rodata, hdr...)
+	*rodataAlign = max(*rodataAlign, 8)
+
+	return RodataEmbedFSInfo{
+		FilesSliceOffset: sliceOff,
+		FilesArrayOffset: arrayOff,
+		Count:            int64(len(encoded)),
+		MaxFileLen:       maxFileLen,
+		Entries:          entries,
+	}
+}
+
+// RodataStringGlobalForValueIR returns the global and .rodata string entry when
+// val loads an immutable package-level embedded string global.
+func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringEntry, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataStringsIR) == 0 {
+		return nil, rodataStringEntry{}, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		if info, ok := globals.rodataStringsIR[val.Global]; ok {
+			return val.Global, info, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			if info, ok := globals.rodataStringsIR[op.Global]; ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, rodataStringEntry{}, false
+}
+
+// RodataEmbedFSGlobalForValueIR returns the global and materialized embed.FS
+// metadata when val references an embedded embed.FS package global.
+func RodataEmbedFSGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataEmbedFSInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataEmbedFSIR) == 0 {
+		return nil, RodataEmbedFSInfo{}, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		if info, ok := globals.rodataEmbedFSIR[val.Global]; ok {
+			return val.Global, info, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			if info, ok := globals.rodataEmbedFSIR[op.Global]; ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, RodataEmbedFSInfo{}, false
+}
+
+// DataSliceGlobalForValueIR returns the global and writable .data slice
+// metadata when val loads a mutated //go:embed []byte global.
+func DataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.dataSlicesIR) == 0 {
+		return nil, rodataSliceInfo{}, false
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			if info, ok := globals.dataSlicesIR[op.Global]; ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, rodataSliceInfo{}, false
+}
+
+// RodataErrorSentinelForValueIR returns the global and canonical .rodata
+// errorString metadata when val loads a package-global errors.New("...") sentinel.
+func RodataErrorSentinelForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataErrorSentinelInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataErrorSentinelsIR) == 0 {
+		return nil, RodataErrorSentinelInfo{}, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		if info, ok := globals.rodataErrorSentinelsIR[val.Global]; ok {
+			return val.Global, info, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			if info, ok := globals.rodataErrorSentinelsIR[op.Global]; ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, RodataErrorSentinelInfo{}, false
+}
+
+// RodataMemPtrForValueIR returns the global and .rodata backing metadata when
+// val loads a folded package-global *T pointer (such as crc32.ieeeTable8 or
+// crc64.slicing8TableISO).
+func RodataMemPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataMemFieldInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataMemPtrsIR) == 0 {
+		return nil, rodataMemFieldInfo{}, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		if info, ok := globals.rodataMemPtrsIR[val.Global]; ok {
+			return val.Global, info, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			if info, ok := globals.rodataMemPtrsIR[op.Global]; ok {
+				return op.Global, info, true
+			}
+		}
+	}
+	return nil, rodataMemFieldInfo{}, false
+}
+
+// HydratedFuncGlobalForValueIR returns the AST function expression bound to a
+// package-global func variable populated by a folded sync.OnceFunc (such as
+// crc32.updateIEEE).
+func HydratedFuncGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, ast.Expr, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.hydratedFuncGlobalsIR) == 0 {
+		return nil, nil, false
+	}
+	if val.Kind == ValGlobal && val.Global != nil {
+		if expr, ok := globals.hydratedFuncGlobalsIR[val.Global]; ok {
+			return val.Global, expr, true
+		}
+	}
+	if val.Def != nil && val.Def.Operation == IROpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
+		op := fn.Value(val.Def.Args[0])
+		if op != nil && op.Kind == ValGlobal && op.Global != nil {
+			if expr, ok := globals.hydratedFuncGlobalsIR[op.Global]; ok {
+				return op.Global, expr, true
+			}
+		}
+	}
+	return nil, nil, false
 }

@@ -44,6 +44,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"hash/fnv"
 	"net/netip"
 	"sort"
 	"strings"
@@ -58,6 +59,9 @@ const bpfFlagMMapable uint32 = 1 << 10
 const bpfFlagCurrentCPU int64 = 0xffffffff
 const maxArenaPages uint64 = 1 << 16
 const portableArenaPageSize uint64 = 64 << 10
+const uniqueCanonMapMaxEntries uint32 = 1024
+const slogRingBufMapName = ".ruraq.slog"
+const slogRingBufDefaultBytes uint32 = 256 << 10
 
 type mapOpKind uint8
 
@@ -661,6 +665,24 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 	if module == nil {
 		return nil
 	}
+	onceTargets := findSyncOnceDoTargetsIR(module.Functions, referencedPackageGlobalsIR(module))
+	var nonOnceFunctions []*FunctionIR
+	if len(onceTargets) > 0 {
+		onceCallbacks := make(map[*FunctionIR]bool, len(onceTargets))
+		for _, cb := range onceTargets {
+			if cb != nil {
+				onceCallbacks[cb] = true
+			}
+		}
+		nonOnceFunctions = make([]*FunctionIR, 0, len(module.Functions))
+		for _, fn := range module.Functions {
+			if !onceCallbacks[fn] {
+				nonOnceFunctions = append(nonOnceFunctions, fn)
+			}
+		}
+	} else {
+		nonOnceFunctions = module.Functions
+	}
 	directivesByPkg := make(map[*types.Package]map[*types.Var]mapDirectiveBinding)
 	for _, global := range module.Globals {
 		if global == nil || global.Object == nil {
@@ -683,7 +705,7 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 		typ := types.Unalias(global.Object.Type())
 		switch u := typ.(type) {
 		case *types.Map:
-			if global.MapDirective == nil && isReadOnlyStringMapGlobalType(u) && !varHasMakeMapInit(global.Object, pkg) && !rodataStringMapModifiedIR(module.Functions, global) {
+			if global.MapDirective == nil && isReadOnlyStringMapGlobalType(u) && !varHasMakeMapInit(global.Object, pkg) && !rodataStringMapModifiedIR(nonOnceFunctions, global) {
 				continue
 			}
 			switch {
@@ -1617,8 +1639,8 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 			return mapResource{}, mapError("ruraq: map %q requires fixed-layout keys and values composed of fixed-width scalar fields", global.Name)
 		}
 		resource.hasKptr = hasKptr
-		resource.keySize = int(pkg.TypesSizes.Sizeof(resource.keyType))
-		resource.valueSize = int(pkg.TypesSizes.Sizeof(resource.valueType))
+		resource.keySize = int(typeSizeof(resource.keyType, pkg.TypesSizes))
+		resource.valueSize = int(typeSizeof(resource.valueType, pkg.TypesSizes))
 		if resource.keySize <= 0 || resource.keySize > maxStackBytes {
 			return mapResource{}, mapError("ruraq: map %q key layout must be non-empty and fit in the %d-byte BPF stack", global.Name, maxStackBytes)
 		}
@@ -1696,10 +1718,17 @@ func isFixedLayoutBPFType(typ types.Type, seen map[types.Type]bool) bool {
 	defer delete(seen, typ)
 	switch underlying := typ.Underlying().(type) {
 	case *types.Array:
+		if underlying.Len() == 0 {
+			return true
+		}
 		return isFixedLayoutBPFType(underlying.Elem(), seen)
 	case *types.Struct:
 		for index := range underlying.NumFields() {
-			if !isFixedLayoutBPFType(underlying.Field(index).Type(), seen) {
+			field := underlying.Field(index)
+			if isHostLayoutMarkerType(field.Type()) || (field.Name() == "_" && isZeroSizedMarkerField(field.Type(), nil)) {
+				continue
+			}
+			if !isFixedLayoutBPFType(field.Type(), seen) {
 				return false
 			}
 		}
@@ -1734,11 +1763,18 @@ func bpfMapValueTypeSupported(typ types.Type, packagePath string, allowKptr bool
 	defer delete(seen, typ)
 	switch underlying := typ.Underlying().(type) {
 	case *types.Array:
+		if underlying.Len() == 0 {
+			return true, false
+		}
 		return bpfMapValueTypeSupported(underlying.Elem(), packagePath, allowKptr, seen)
 	case *types.Struct:
 		hasKptr := false
 		for index := range underlying.NumFields() {
-			fieldSupported, fieldHasKptr := bpfMapValueTypeSupported(underlying.Field(index).Type(), packagePath, allowKptr, seen)
+			field := underlying.Field(index)
+			if isHostLayoutMarkerType(field.Type()) || (field.Name() == "_" && isZeroSizedMarkerField(field.Type(), nil)) {
+				continue
+			}
+			fieldSupported, fieldHasKptr := bpfMapValueTypeSupported(field.Type(), packagePath, allowKptr, seen)
 			if !fieldSupported {
 				return false, false
 			}
@@ -5123,5 +5159,109 @@ func (b *backend) lowerNativePerfSendIR(instruction *InstructionIR, r mapResourc
 		}
 		b.mark(done)
 	}
+	return nil
+}
+
+// UniqueCanonicalMapName returns the deterministic ELF map name for a Tier-2
+// unique.Make[T] canonical hash map (".unique.<typeID>").
+func UniqueCanonicalMapName(typeID string) string {
+	var b strings.Builder
+	for i := 0; i < len(typeID); i++ {
+		c := typeID[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	clean := b.String()
+	if clean == "" || len(".unique."+clean) > 15 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(typeID))
+		return fmt.Sprintf(".unique.%07x", h.Sum32()&0x0fffffff)
+	}
+	return ".unique." + clean
+}
+
+// NewUniqueCanonicalMapDescriptor builds a non-evicting BPF_MAP_TYPE_HASH
+// descriptor (max_entries = 1024, never LRU) for dynamic unique.Make[T] values.
+func NewUniqueCanonicalMapDescriptor(typeID string, elemType types.Type, keySize, valueSize int, sizes types.Sizes) (mapResource, *ebpf.MapSpec, error) {
+	if keySize <= 0 || valueSize <= 0 {
+		return mapResource{}, nil, FormatError("unique canonical map %q requires positive key (%d) and value (%d) sizes", typeID, keySize, valueSize)
+	}
+	name := UniqueCanonicalMapName(typeID)
+	res := mapResource{
+		name:            name,
+		kind:            ebpf.Hash,
+		sizes:           sizes,
+		keyType:         elemType,
+		valueType:       elemType,
+		keySize:         keySize,
+		valueSize:       valueSize,
+		maxEntries:      uniqueCanonMapMaxEntries,
+		compilerManaged: true,
+		omitBTFKey:      true,
+		omitBTFValue:    true,
+	}
+	spec := &ebpf.MapSpec{
+		Name:       name,
+		Type:       ebpf.Hash,
+		KeySize:    uint32(keySize),
+		ValueSize:  uint32(valueSize),
+		MaxEntries: uniqueCanonMapMaxEntries,
+	}
+	return res, spec, nil
+}
+
+// RegisterUniqueCanonicalMap idempotently registers a non-evicting
+// .unique.<typeID> BPF_MAP_TYPE_HASH map in resources and specs.
+func RegisterUniqueCanonicalMap(resources map[string]mapResource, specs map[string]*ebpf.MapSpec, typeID string, elemType types.Type, keySize, valueSize int, sizes types.Sizes) (string, error) {
+	res, spec, err := NewUniqueCanonicalMapDescriptor(typeID, elemType, keySize, valueSize, sizes)
+	if err != nil {
+		return "", err
+	}
+	if existing, ok := specs[res.name]; ok {
+		if existing.Type != ebpf.Hash || existing.KeySize != spec.KeySize || existing.ValueSize != spec.ValueSize {
+			return "", FormatError("unique canonical map name %q conflicts with an existing map", res.name)
+		}
+		return res.name, nil
+	}
+	resources[res.name] = res
+	specs[res.name] = spec
+	return res.name, nil
+}
+
+// NewSlogRingBufMapDescriptor builds the compiler-managed .ruraq.slog
+// BPF_MAP_TYPE_RINGBUF sink descriptor.
+func NewSlogRingBufMapDescriptor(sizeBytes uint32) (mapResource, *ebpf.MapSpec) {
+	if sizeBytes == 0 {
+		sizeBytes = slogRingBufDefaultBytes
+	}
+	res := mapResource{
+		name:            slogRingBufMapName,
+		kind:            ebpf.RingBuf,
+		maxEntries:      sizeBytes,
+		compilerManaged: true,
+		omitBTFKey:      true,
+		omitBTFValue:    true,
+	}
+	spec := &ebpf.MapSpec{
+		Name:       slogRingBufMapName,
+		Type:       ebpf.RingBuf,
+		MaxEntries: sizeBytes,
+	}
+	return res, spec
+}
+
+// RegisterSlogRingBufMap idempotently registers the .ruraq.slog ringbuf sink
+// map in resources and specs.
+func RegisterSlogRingBufMap(resources map[string]mapResource, specs map[string]*ebpf.MapSpec, sizeBytes uint32) error {
+	res, spec := NewSlogRingBufMapDescriptor(sizeBytes)
+	if existing, ok := specs[res.name]; ok {
+		if existing.Type != ebpf.RingBuf {
+			return FormatError("slog transport map name %q conflicts with a declared map", res.name)
+		}
+		return nil
+	}
+	resources[res.name] = res
+	specs[res.name] = spec
 	return nil
 }
