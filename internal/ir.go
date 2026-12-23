@@ -3340,7 +3340,7 @@ func functionIRInsnCount(fn *FunctionIR) int {
 
 // canInlineCalleeIR decides whether callee is eligible for inlining into
 // caller under size, recursion, and 384-byte combined stack budgets.
-func canInlineCalleeIR(caller, callee *FunctionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
+func canInlineCalleeIR(caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
 	if caller == nil || callee == nil || caller == callee || recursive {
 		return false
 	}
@@ -3348,7 +3348,7 @@ func canInlineCalleeIR(caller, callee *FunctionIR, callSiteCount int, recursive 
 	if insns == 0 || functionIRInsnCount(caller) > maxInlineCallerOps {
 		return false
 	}
-	if calleeNeedsProvenanceInlineIR(caller, callee) {
+	if calleeNeedsProvenanceInlineIR(caller, callee, call) {
 		if insns > maxInlineCalleeOps {
 			return false
 		}
@@ -3360,14 +3360,29 @@ func canInlineCalleeIR(caller, callee *FunctionIR, callSiteCount int, recursive 
 
 // calleeNeedsProvenanceInlineIR reports whether crossing a BPF subprogram
 // boundary for callee would destroy slice provenance or hit the slice-return
-// ABI restriction (cross-package or generic slice-returning callees, or
-// cross-package/generic non-variadic slice-parameter helpers).
-func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR) bool {
+// ABI restriction (cross-package or generic slice-returning callees,
+// cross-package/generic non-variadic slice-parameter helpers, or same-package
+// slice helpers receiving a package-global read-only slice).
+func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *InstructionIR) bool {
 	if caller == nil || callee == nil {
 		return false
 	}
 	crossOrGeneric := caller.PkgPath != callee.PkgPath || len(callee.TypeArgs) > 0
-	if !crossOrGeneric {
+	hasGlobalSliceArg := false
+	if call != nil && call.Call != nil {
+		for _, argID := range call.Call.Args {
+			av := caller.Value(argID)
+			if av != nil && av.Def != nil && av.Def.Operation == IROpUnOp && av.Def.Token == token.MUL && len(av.Def.Args) == 1 {
+				if op := caller.Value(av.Def.Args[0]); op != nil && op.Kind == ValGlobal {
+					if _, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice); isSlice {
+						hasGlobalSliceArg = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !crossOrGeneric && !hasGlobalSliceArg {
 		return false
 	}
 	returnsString := false
@@ -3891,13 +3906,13 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 }
 
 func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
-	if !canInlineCalleeIR(caller, callee, callSiteCount, recursive, sizes) {
+	if !canInlineCalleeIR(caller, callee, call, callSiteCount, recursive, sizes) {
 		return false
 	}
 	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
 	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
 	stringHelper := isPureStringHelperCalleeIR(callee)
-	provenanceInline := calleeNeedsProvenanceInlineIR(caller, callee)
+	provenanceInline := calleeNeedsProvenanceInlineIR(caller, callee, call)
 	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false
 	}

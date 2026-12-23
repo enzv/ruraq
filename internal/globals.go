@@ -816,18 +816,80 @@ func isReadOnlySliceGlobalType(typ types.Type) bool {
 }
 
 // rodataSliceElementModifiedIR reports whether any reachable function writes
-// through an element address of global's slice or passes an element address to
-// a call/store that could mutate it.
+// through an element address of global's slice or passes it to a call that may
+// mutate it (recursively following static callees).
 func rodataSliceElementModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
 	if target == nil {
+		return false
+	}
+	type paramKey struct {
+		fn *FunctionIR
+		id ValueID
+	}
+	seen := make(map[paramKey]bool)
+	var sliceValueModified func(fn *FunctionIR, id ValueID) bool
+	sliceValueModified = func(fn *FunctionIR, id ValueID) bool {
+		if fn == nil || id == NoValue {
+			return false
+		}
+		key := paramKey{fn: fn, id: id}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		v := fn.Value(id)
+		if v == nil {
+			return false
+		}
+		for _, u := range v.Users {
+			if u == nil {
+				continue
+			}
+			switch u.Operation {
+			case IROpCall:
+				if u.Call == nil {
+					return true
+				}
+				if u.Call.Builtin == "len" || u.Call.Builtin == "cap" {
+					continue
+				}
+				if u.Call.StaticCallee != nil && !u.Call.IsInvoke {
+					callee := u.Call.StaticCallee
+					for i, argID := range u.Call.Args {
+						if argID == id {
+							if i >= len(callee.Params) || sliceValueModified(callee, callee.Params[i]) {
+								return true
+							}
+						}
+					}
+					continue
+				}
+				return true
+			case IROpSlice:
+				if len(u.Args) >= 1 && u.Args[0] == id {
+					if sliceValueModified(fn, u.ID) {
+						return true
+					}
+					continue
+				}
+				return true
+			case IROpIndexAddr:
+				if len(u.Args) != 2 || u.Args[0] != id {
+					return true
+				}
+				if addrHasWriteUserIR(fn, u.ID, make(map[ValueID]bool)) {
+					return true
+				}
+			default:
+				return true
+			}
+		}
 		return false
 	}
 	for _, fn := range functions {
 		if fn == nil {
 			continue
 		}
-		// Find all value IDs that load the slice header from target.
-		sliceLoads := make(map[ValueID]bool)
 		for _, blk := range fn.Blocks {
 			if blk == nil {
 				continue
@@ -835,39 +897,10 @@ func rodataSliceElementModifiedIR(functions []*FunctionIR, target *GlobalIR) boo
 			for _, inst := range blk.Instructions {
 				if inst != nil && inst.Operation == IROpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 {
 					if op := fn.Value(inst.Args[0]); op != nil && op.Kind == ValGlobal && op.Global == target {
-						sliceLoads[inst.ID] = true
+						if sliceValueModified(fn, inst.ID) {
+							return true
+						}
 					}
-				}
-			}
-		}
-		if len(sliceLoads) == 0 {
-			continue
-		}
-		// Check every user of a loaded slice header.
-		for id := range sliceLoads {
-			v := fn.Value(id)
-			if v == nil {
-				continue
-			}
-			for _, u := range v.Users {
-				if u == nil {
-					continue
-				}
-				switch u.Operation {
-				case IROpCall:
-					if u.Call != nil && (u.Call.Builtin == "len" || u.Call.Builtin == "cap") {
-						continue
-					}
-					return true
-				case IROpIndexAddr:
-					if len(u.Args) != 2 || u.Args[0] != id {
-						return true
-					}
-					if addrHasWriteUserIR(fn, u.ID, make(map[ValueID]bool)) {
-						return true
-					}
-				default:
-					return true
 				}
 			}
 		}

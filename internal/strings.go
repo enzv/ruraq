@@ -1422,6 +1422,15 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 	if slice.Args[1] == NoValue && slice.Args[2] == NoValue {
 		return true
 	}
+	// If slicing s[low:] with low proven in [0, len(s)-1] by a dominating
+	// forward/reverse loop induction, 0 <= low < len(s) holds directly.
+	if slice.Args[1] != NoValue && slice.Args[2] == NoValue {
+		if state, ok := analysis.stateBeforeIR[slice]; ok {
+			if _, ok := rangeIndexInductionRangeIR(fn, slice, base.ID, slice.Args[1], analysis, state); ok {
+				return true
+			}
+		}
+	}
 
 	var state flowStateIR
 	hasState := false

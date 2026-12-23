@@ -6581,11 +6581,14 @@ func slicesHaveEqualLengthAtIR(fn *FunctionIR, a, b ValueID, atBlock *BlockIR) b
 }
 
 // indexLessThanLenAtIR reports whether a dominating branch proves
-// indexID < len(baseID) (or len(baseID) > indexID) at block atBlock.
+// indexID < len(baseID) (or len(baseID) > indexID) at block atBlock,
+// including constant indices k >= 0 guarded by len(base) > c (c >= k) or
+// len(base) >= c (c > k).
 func indexLessThanLenAtIR(fn *FunctionIR, indexID, baseID ValueID, atBlock *BlockIR) bool {
 	if fn == nil || indexID == NoValue || baseID == NoValue || atBlock == nil {
 		return false
 	}
+	constIdx, isConstIdx := constantInt64IR(fn, indexID)
 	for cur := atBlock; cur != nil && cur.Idom != nil; cur = cur.Idom {
 		dom := cur.Idom
 		if len(dom.Instructions) == 0 || len(cur.Predecessors) != 1 || cur.Predecessors[0] != dom {
@@ -6612,6 +6615,28 @@ func indexLessThanLenAtIR(fn *FunctionIR, indexID, baseID ValueID, atBlock *Bloc
 			if target, ok := lenBuiltinTargetIR(fn, a); ok && slicesHaveEqualLengthAtIR(fn, target, baseID, atBlock) {
 				if (tok == token.GTR && term.Targets[0] == cur) || (tok == token.LEQ && term.Targets[1] == cur) {
 					return true
+				}
+			}
+		}
+		if isConstIdx && constIdx >= 0 {
+			if target, ok := lenBuiltinTargetIR(fn, a); ok && slicesHaveEqualLengthAtIR(fn, target, baseID, atBlock) {
+				if c, okC := constantInt64IR(fn, b); okC {
+					if (tok == token.GTR && term.Targets[0] == cur && c >= constIdx) ||
+						(tok == token.GEQ && term.Targets[0] == cur && c > constIdx) ||
+						(tok == token.LEQ && term.Targets[1] == cur && c >= constIdx) ||
+						(tok == token.LSS && term.Targets[1] == cur && c > constIdx) {
+						return true
+					}
+				}
+			}
+			if target, ok := lenBuiltinTargetIR(fn, b); ok && slicesHaveEqualLengthAtIR(fn, target, baseID, atBlock) {
+				if c, okC := constantInt64IR(fn, a); okC {
+					if (tok == token.LSS && term.Targets[0] == cur && c >= constIdx) ||
+						(tok == token.LEQ && term.Targets[0] == cur && c > constIdx) ||
+						(tok == token.GEQ && term.Targets[1] == cur && c >= constIdx) ||
+						(tok == token.GTR && term.Targets[1] == cur && c > constIdx) {
+						return true
+					}
 				}
 			}
 		}
@@ -6903,7 +6928,7 @@ form2:
 	if p1, p2 := extractMidpointPhis(indexID); p1 != nil && p2 != nil && p1.Def != nil && p2.Def != nil &&
 		p1.Def.Operation == IROpPhi && p2.Def.Operation == IROpPhi &&
 		p1.Def.Block != nil && p1.Def.Block == p2.Def.Block &&
-		len(p1.Def.PhiEdges) == 2 && len(p2.Def.PhiEdges) == 2 {
+		len(p1.Def.PhiEdges) >= 2 && len(p2.Def.PhiEdges) >= 2 {
 		header := p1.Def.Block
 		if len(header.Instructions) > 0 {
 			branch := header.Instructions[len(header.Instructions)-1]
@@ -6916,20 +6941,92 @@ form2:
 						(cond.Def.Args[0] == p2.ID && cond.Def.Args[1] == p1.ID)) {
 					iPhi, jPhi := function.Value(cond.Def.Args[0]), function.Value(cond.Def.Args[1])
 					var iInit, jInit ValueID
+					iEntries, jEntries := 0, 0
 					for _, e := range iPhi.Def.PhiEdges {
 						if e.Pred == nil || !header.Dominates(e.Pred) {
 							iInit = e.Value
+							iEntries++
 						}
 					}
 					for _, e := range jPhi.Def.PhiEdges {
 						if e.Pred == nil || !header.Dominates(e.Pred) {
 							jInit = e.Value
+							jEntries++
 						}
 					}
-					if iStart, ok := constantInt64IR(function, iInit); ok && iStart >= 0 && matchesBaseBound(jInit) {
-						return integerRange{min: big.NewInt(iStart), max: big.NewInt(length - 1)}, true
+					if iEntries == 1 && jEntries == 1 {
+						if iStart, ok := constantInt64IR(function, iInit); ok && iStart >= 0 && matchesBaseBound(jInit) {
+							return integerRange{min: big.NewInt(iStart), max: big.NewInt(length - 1)}, true
+						}
 					}
 				}
+			}
+		}
+	}
+
+	// Form 6: Explicit dominating `index < len(base)` (or `len(base) > k`)
+	// when index is proven non-negative (constant >= 0, unsigned, range >= 0,
+	// or a non-negative loop phi starting at >= 0), plus bit-clearing `x &^ 1`
+	// and even-length bit-setting `x | 1`.
+	proveNonNegLessThanLen := func(id ValueID) bool {
+		if !sliceBound {
+			return false
+		}
+		if !indexLessThanLenAtIR(function, id, baseID, access.Block) {
+			return false
+		}
+		if c, ok := constantInt64IR(function, id); ok && c >= 0 && c < length {
+			return true
+		}
+		v := function.Value(id)
+		if v != nil && isInteger(v.Type) && !isSigned(v.Type) {
+			return true
+		}
+		if rng := rangeOfValueIR(function, id, state); rng.min != nil && rng.min.Sign() >= 0 {
+			return true
+		}
+		if v != nil && v.Def != nil && v.Def.Operation == IROpPhi && v.Def.Block != nil {
+			allNonNeg := len(v.Def.PhiEdges) > 0
+			for _, e := range v.Def.PhiEdges {
+				if e.Value == id {
+					continue
+				}
+				if c, ok := constantInt64IR(function, e.Value); ok && c >= 0 {
+					continue
+				}
+				ev := function.Value(e.Value)
+				if ev != nil && ev.Def != nil && ev.Def.Operation == IROpBinOp && ev.Def.Token == token.ADD && len(ev.Def.Args) == 2 {
+					if c, ok := constantInt64IR(function, ev.Def.Args[1]); ok && c >= 1 {
+						if p1, p2 := extractMidpointPhis(ev.Def.Args[0]); p1 != nil && p2 != nil && (p1.ID == id || p2.ID == id) {
+							continue
+						}
+					}
+				}
+				allNonNeg = false
+				break
+			}
+			return allNonNeg
+		}
+		return false
+	}
+	if proveNonNegLessThanLen(indexID) {
+		if c, ok := constantInt64IR(function, indexID); ok && c >= 0 && c < length {
+			return exactRange(big.NewInt(c)), true
+		}
+		return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
+	}
+	if sliceBound && index.Def.Operation == IROpBinOp && len(index.Def.Args) == 2 {
+		if index.Def.Token == token.AND_NOT {
+			if mask, ok := constantInt64IR(function, index.Def.Args[1]); ok && mask >= 0 && proveNonNegLessThanLen(index.Def.Args[0]) {
+				return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
+			}
+		} else if index.Def.Token == token.AND {
+			if mask, ok := constantInt64IR(function, index.Def.Args[1]); ok && mask == -2 && proveNonNegLessThanLen(index.Def.Args[0]) {
+				return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
+			}
+		} else if index.Def.Token == token.OR && length%2 == 0 {
+			if mask, ok := constantInt64IR(function, index.Def.Args[1]); ok && mask == 1 && proveNonNegLessThanLen(index.Def.Args[0]) {
+				return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
 			}
 		}
 	}

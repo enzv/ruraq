@@ -64,6 +64,12 @@ func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Block
 		if plan, ok := planHalvingLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
+		if plan, ok := planShrinkingSliceLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
+		if plan, ok := planProgressBreakLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
 		if loop == nil || loop.Init != nil || loop.Cond != nil || loop.Post != nil {
 			return sourceLoopPlan{}, false
 		}
@@ -873,6 +879,33 @@ func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Bloc
 		return sourceLoopPlan{}, false
 	}
 
+	var boundObj types.Object
+	if bIdent, ok := boundExpr.(*ast.Ident); ok {
+		boundObj = info.Uses[bIdent]
+	}
+	// Track single-assignment quotient locals `q := u / b` inside loop.Body.
+	quotientLocals := make(map[types.Object]bool)
+	for _, st := range loop.Body.List {
+		as, ok := st.(*ast.AssignStmt)
+		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			continue
+		}
+		qIdent, ok := as.Lhs[0].(*ast.Ident)
+		bin, okB := as.Rhs[0].(*ast.BinaryExpr)
+		if !ok || !okB || bin.Op != token.QUO {
+			continue
+		}
+		lx, okX := bin.X.(*ast.Ident)
+		if !okX || info.Uses[lx] != obj {
+			continue
+		}
+		if c, okC := constantInteger(bin.Y, info); okC && c.Cmp(big.NewInt(2)) >= 0 {
+			quotientLocals[info.Defs[qIdent]] = true
+		} else if ly, okY := bin.Y.(*ast.Ident); okY && boundObj != nil && info.Uses[ly] == boundObj {
+			quotientLocals[info.Defs[qIdent]] = true
+		}
+	}
+
 	isShrinkStmt := func(stmt ast.Stmt) bool {
 		as, ok := stmt.(*ast.AssignStmt)
 		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
@@ -883,13 +916,34 @@ func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Bloc
 			return false
 		}
 		switch as.Tok {
+		case token.SUB_ASSIGN:
+			if c, ok := constantInteger(as.Rhs[0], info); ok && c.Sign() >= 1 && constBound {
+				if (op == token.GEQ && bound.Cmp(c) >= 0) || (op == token.GTR && bound.Cmp(new(big.Int).Sub(c, big.NewInt(1))) >= 0) {
+					return true
+				}
+			}
+			return false
 		case token.SHR_ASSIGN:
-			c, ok := constantInteger(as.Rhs[0], info)
-			return ok && c.Sign() >= 1
+			if c, ok := constantInteger(as.Rhs[0], info); ok {
+				return c.Sign() >= 1
+			}
+			if shIdent, ok := as.Rhs[0].(*ast.Ident); ok {
+				shObj := info.Uses[shIdent]
+				return shObj != nil && shObj != obj && !loopWritesOrEscapesObject(loop.Body, info, shObj)
+			}
+			return false
 		case token.QUO_ASSIGN:
-			c, ok := constantInteger(as.Rhs[0], info)
-			return ok && c.Cmp(big.NewInt(2)) >= 0
+			if c, ok := constantInteger(as.Rhs[0], info); ok {
+				return c.Cmp(big.NewInt(2)) >= 0
+			}
+			if dIdent, ok := as.Rhs[0].(*ast.Ident); ok && boundObj != nil && info.Uses[dIdent] == boundObj {
+				return true
+			}
+			return false
 		case token.ASSIGN:
+			if qIdent, ok := as.Rhs[0].(*ast.Ident); ok && quotientLocals[info.Uses[qIdent]] {
+				return true
+			}
 			bin, ok := as.Rhs[0].(*ast.BinaryExpr)
 			if !ok {
 				return false
@@ -898,11 +952,13 @@ func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Bloc
 			if !ok || info.Uses[lx] != obj {
 				return false
 			}
-			c, ok := constantInteger(bin.Y, info)
-			if !ok {
-				return false
+			if c, ok := constantInteger(bin.Y, info); ok {
+				return (bin.Op == token.SHR && c.Sign() >= 1) || (bin.Op == token.QUO && c.Cmp(big.NewInt(2)) >= 0)
 			}
-			return (bin.Op == token.SHR && c.Sign() >= 1) || (bin.Op == token.QUO && c.Cmp(big.NewInt(2)) >= 0)
+			if ly, ok := bin.Y.(*ast.Ident); ok && bin.Op == token.QUO && boundObj != nil && info.Uses[ly] == boundObj {
+				return true
+			}
+			return false
 		}
 		return false
 	}
@@ -952,6 +1008,186 @@ func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Bloc
 		}
 	}
 	return sourceLoopPlan{maximumIterations: 64, hasStaticMaximum: true}, true
+}
+
+// planShrinkingSliceLoop proves termination of loops guarded by len(s) > c or
+// len(s) >= c where every non-exiting path strictly slices s = s[k:] (k >= 1).
+func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Body == nil || loop.Init != nil || loop.Post != nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	var seqObj types.Object
+	var findLenGuard func(expr ast.Expr) bool
+	findLenGuard = func(expr ast.Expr) bool {
+		bin, ok := expr.(*ast.BinaryExpr)
+		if !ok {
+			return false
+		}
+		if bin.Op == token.LAND {
+			return findLenGuard(bin.X) || findLenGuard(bin.Y)
+		}
+		lhs, rhs, op := bin.X, bin.Y, bin.Op
+		obj, ok := sequenceLengthBoundObject(lhs, info)
+		if !ok {
+			obj, ok = sequenceLengthBoundObject(rhs, info)
+			if !ok {
+				return false
+			}
+			rhs = lhs
+			op = reverseComparison(op)
+		}
+		c, ok := constantInteger(rhs, info)
+		if !ok {
+			return false
+		}
+		if (op == token.GTR && c.Sign() >= 0) || (op == token.GEQ && c.Sign() >= 1) {
+			seqObj = obj
+			return true
+		}
+		return false
+	}
+	if !findLenGuard(loop.Cond) || seqObj == nil {
+		return sourceLoopPlan{}, false
+	}
+	isShrinkAssign := func(stmt ast.Stmt) bool {
+		as, ok := stmt.(*ast.AssignStmt)
+		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return false
+		}
+		lhs, ok := as.Lhs[0].(*ast.Ident)
+		if !ok || info.Uses[lhs] != seqObj {
+			return false
+		}
+		sl, ok := as.Rhs[0].(*ast.SliceExpr)
+		if !ok || sl.Low == nil || sl.High != nil {
+			return false
+		}
+		base, ok := sl.X.(*ast.Ident)
+		if !ok || info.Uses[base] != seqObj {
+			return false
+		}
+		low, ok := constantInteger(sl.Low, info)
+		return ok && low.Sign() >= 1
+	}
+	var blockAlwaysShrinksOrExits func(stmts []ast.Stmt) bool
+	blockAlwaysShrinksOrExits = func(stmts []ast.Stmt) bool {
+		shrunk := false
+		for _, st := range stmts {
+			if isShrinkAssign(st) {
+				shrunk = true
+				continue
+			}
+			switch s := st.(type) {
+			case *ast.ReturnStmt:
+				return true
+			case *ast.BranchStmt:
+				if s.Tok == token.BREAK {
+					return true
+				}
+				if s.Tok == token.CONTINUE {
+					return shrunk
+				}
+			case *ast.IfStmt:
+				if shrunk {
+					continue
+				}
+				if s.Else != nil {
+					if eb, ok := s.Else.(*ast.BlockStmt); ok && blockAlwaysShrinksOrExits(s.Body.List) && blockAlwaysShrinksOrExits(eb.List) {
+						return true
+					}
+				}
+			case *ast.SwitchStmt:
+				if shrunk || s.Body == nil {
+					continue
+				}
+				hasDefault := false
+				allOK := true
+				for _, c := range s.Body.List {
+					cc, ok := c.(*ast.CaseClause)
+					if !ok {
+						allOK = false
+						break
+					}
+					if cc.List == nil {
+						hasDefault = true
+					}
+					if !blockAlwaysShrinksOrExits(cc.Body) {
+						allOK = false
+						break
+					}
+				}
+				if hasDefault && allOK {
+					return true
+				}
+			}
+		}
+		return shrunk
+	}
+	if blockAlwaysShrinksOrExits(loop.Body.List) {
+		return sourceLoopPlan{}, true
+	}
+	return sourceLoopPlan{}, false
+}
+
+// planProgressBreakLoop proves termination of loops whose body unconditionally
+// increments a variable by a positive local/constant step and exits via a
+// trailing `if v >= limit { break }` guard (such as Knuth's quotient-refinement
+// loop in math/bits.Div64).
+func planProgressBreakLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Body == nil || loop.Init != nil || loop.Post != nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	stmts := loop.Body.List
+	if len(stmts) < 2 {
+		return sourceLoopPlan{}, false
+	}
+	lastIf, ok := stmts[len(stmts)-1].(*ast.IfStmt)
+	if !ok || lastIf.Init != nil || lastIf.Else != nil || lastIf.Body == nil || len(lastIf.Body.List) != 1 {
+		return sourceLoopPlan{}, false
+	}
+	br, ok := lastIf.Body.List[0].(*ast.BranchStmt)
+	if !ok || br.Tok != token.BREAK || br.Label != nil {
+		return sourceLoopPlan{}, false
+	}
+	cond, ok := lastIf.Cond.(*ast.BinaryExpr)
+	if !ok || (cond.Op != token.GEQ && cond.Op != token.GTR) {
+		return sourceLoopPlan{}, false
+	}
+	vIdent, ok := cond.X.(*ast.Ident)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	vObj := info.Uses[vIdent]
+	if vObj == nil || !isInteger(vObj.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	if _, ok := constantInteger(cond.Y, info); !ok {
+		return sourceLoopPlan{}, false
+	}
+	// Verify an earlier top-level statement unconditionally adds to vObj with no continue before it.
+	foundInc := false
+	for _, st := range stmts[:len(stmts)-1] {
+		hasContinue := false
+		ast.Inspect(st, func(n ast.Node) bool {
+			if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.CONTINUE {
+				hasContinue = true
+				return false
+			}
+			return !hasContinue
+		})
+		if hasContinue {
+			return sourceLoopPlan{}, false
+		}
+		if as, ok := st.(*ast.AssignStmt); ok && as.Tok == token.ADD_ASSIGN && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+			if lx, ok := as.Lhs[0].(*ast.Ident); ok && info.Uses[lx] == vObj {
+				foundInc = true
+			}
+		}
+	}
+	if !foundInc {
+		return sourceLoopPlan{}, false
+	}
+	return sourceLoopPlan{}, true
 }
 
 func loopWritesOrEscapesObject(body *ast.BlockStmt, info *types.Info, object types.Object) bool {
