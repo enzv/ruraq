@@ -1241,3 +1241,55 @@ func StdlibAuditAscii85Decode(x *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
 	return ruraq.Pass
 }
+
+func StdlibAuditMathBitsDivRem(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	hi := binary.LittleEndian.Uint32(pkt[0:4])
+	lo := binary.LittleEndian.Uint32(pkt[4:8])
+	y := binary.LittleEndian.Uint32(pkt[8:12])
+	if y == 0 || y <= hi {
+		return ruraq.Drop
+	}
+	q, r := bits.Div32(hi, lo, y)
+	rem64 := bits.Rem64(0, uint64(lo), uint64(y))
+	binary.LittleEndian.PutUint32(pkt[12:16], q)
+	binary.LittleEndian.PutUint32(pkt[16:20], r)
+	binary.LittleEndian.PutUint32(pkt[20:24], uint32(rem64))
+	return ruraq.Pass
+}
+
+func StdlibAuditSlicesContainsFunc(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	arr := [4]uint32{
+		binary.LittleEndian.Uint32(pkt[0:4]),
+		binary.LittleEndian.Uint32(pkt[4:8]),
+		binary.LittleEndian.Uint32(pkt[8:12]),
+		binary.LittleEndian.Uint32(pkt[12:16]),
+	}
+	var found uint32
+	if slices.ContainsFunc(arr[:], func(v uint32) bool { return v == 42 }) {
+		found = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[16:20], found)
+	return ruraq.Pass
+}
+
+func StdlibAuditSubtleXORBytes(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	a := [4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}
+	b := [4]byte{pkt[4], pkt[5], pkt[6], pkt[7]}
+	var dst [4]byte
+	n := subtle.XORBytes(dst[:], a[:], b[:])
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(n))
+	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
+	return ruraq.Pass
+}

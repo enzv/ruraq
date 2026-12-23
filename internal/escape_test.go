@@ -2154,6 +2154,32 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 				bytesPacket("~~~~~"),
 			},
 		},
+		{
+			pkg: "math/bits", symbols: []string{"Div32", "Rem64"}, entry: "StdlibAuditMathBitsDivRem",
+			fn: fixtures.StdlibAuditMathBitsDivRem,
+			vectors: [][]byte{
+				wordPacket(0, 100, 7),
+				wordPacket(3, 0x12345678, 10),
+				wordPacket(5, 99, 5),
+			},
+		},
+		{
+			pkg: "slices", symbols: []string{"ContainsFunc"}, entry: "StdlibAuditSlicesContainsFunc",
+			fn: fixtures.StdlibAuditSlicesContainsFunc,
+			vectors: [][]byte{
+				wordPacket(1, 42, 200, 3),
+				wordPacket(10, 20, 30, 40),
+				wordPacket(500, 0, 0, 42),
+			},
+		},
+		{
+			pkg: "crypto/subtle", symbols: []string{"XORBytes"}, entry: "StdlibAuditSubtleXORBytes",
+			fn: fixtures.StdlibAuditSubtleXORBytes,
+			vectors: [][]byte{
+				wordPacket(0x11223344, 0xaabbccdd),
+				wordPacket(0xffffffff, 0x0f0f0f0f),
+			},
+		},
 	}
 }
 

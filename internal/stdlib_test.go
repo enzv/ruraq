@@ -818,6 +818,13 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 			return "out_of_scope", "heap"
 		case strings.Contains(lower, "reflect"):
 			return "out_of_scope", "reflect"
+		case strings.Contains(lower, "os.openfile") || strings.Contains(lower, "os.getenv") ||
+			strings.Contains(lower, "os.lstat") || strings.Contains(lower, "syscall.environ") ||
+			strings.Contains(lower, "internal/syscall"):
+			return "out_of_scope", "syscall"
+		case strings.Contains(lower, "net.systemconf") || strings.Contains(lower, "crypto/rand.reader") ||
+			strings.Contains(lower, "internal/poll"):
+			return "out_of_scope", "runtime"
 		case strings.Contains(lower, "resource plan abi"):
 			return "compiler_gap", "type_layout"
 		case strings.Contains(lower, "goroutine") || strings.Contains(lower, "channel"):
@@ -1089,6 +1096,7 @@ type probeASTBuilder struct {
 	needBinary bool
 	off        int
 	varSeq     int
+	globals    []ast.Decl
 	stmts      []ast.Stmt
 }
 
@@ -1258,11 +1266,25 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 	typ = substituteTypeParam(typ, p.resolved)
 	switch t := types.Unalias(typ).(type) {
 	case *types.Pointer:
-		elemExpr, ok := p.typeExpr(t.Elem())
+		elem := substituteTypeParam(t.Elem(), p.resolved)
+		elemExpr, ok := p.typeExpr(elem)
 		if !ok {
 			return nil, false
 		}
-		initVal, ok := p.synthArg(t.Elem(), depth+1)
+		if _, isTP := types.Unalias(elem).(*types.TypeParam); !isTP {
+			if sz := types.SizesFor("gc", "amd64"); sz != nil && sz.Sizeof(elem) > 64 {
+				name := p.nextVar("probeSlot")
+				p.globals = append(p.globals, &ast.GenDecl{
+					Tok: token.VAR,
+					Specs: []ast.Spec{&ast.ValueSpec{
+						Names: []*ast.Ident{ast.NewIdent(name)},
+						Type:  elemExpr,
+					}},
+				})
+				return &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent(name)}, true
+			}
+		}
+		initVal, ok := p.synthArg(elem, depth+1)
 		if !ok {
 			return nil, false
 		}
@@ -1692,24 +1714,25 @@ func BuildStdlibAuditProbe(pkgPath string, fn *types.Func) ([]byte, bool) {
 		impSpecs = append(impSpecs, spec)
 	}
 
-	file := &ast.File{
-		Name: ast.NewIdent("auditprobe"),
-		Decls: []ast.Decl{
-			&ast.GenDecl{Tok: token.IMPORT, Specs: impSpecs},
-			&ast.FuncDecl{
-				Name: ast.NewIdent("Probe"),
-				Type: &ast.FuncType{
-					Params: &ast.FieldList{List: []*ast.Field{{
-						Names: []*ast.Ident{ast.NewIdent("x")},
-						Type:  &ast.StarExpr{X: &ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("XDP")}},
-					}}},
-					Results: &ast.FieldList{List: []*ast.Field{{
-						Type: &ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("Verdict")},
-					}}},
-				},
-				Body: &ast.BlockStmt{List: p.stmts},
-			},
+	decls := make([]ast.Decl, 0, 2+len(p.globals))
+	decls = append(decls, &ast.GenDecl{Tok: token.IMPORT, Specs: impSpecs})
+	decls = append(decls, p.globals...)
+	decls = append(decls, &ast.FuncDecl{
+		Name: ast.NewIdent("Probe"),
+		Type: &ast.FuncType{
+			Params: &ast.FieldList{List: []*ast.Field{{
+				Names: []*ast.Ident{ast.NewIdent("x")},
+				Type:  &ast.StarExpr{X: &ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("XDP")}},
+			}}},
+			Results: &ast.FieldList{List: []*ast.Field{{
+				Type: &ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("Verdict")},
+			}}},
 		},
+		Body: &ast.BlockStmt{List: p.stmts},
+	})
+	file := &ast.File{
+		Name:  ast.NewIdent("auditprobe"),
+		Decls: decls,
 	}
 
 	var buf bytes.Buffer
