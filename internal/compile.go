@@ -1038,6 +1038,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			return nil, WrapError("ruraq: verify inlined semantic IR", err)
 		}
 	}
+	if err := checkPostInlineCallDepthIR(moduleIR, maxCallDepth); err != nil {
+		return nil, err
+	}
 	persistentResources, err := planResourcesIR(moduleIR, packageSources, compiler.sourcePackagePath)
 	if err != nil {
 		return nil, err

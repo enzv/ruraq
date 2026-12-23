@@ -9130,13 +9130,6 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 		err := semanticError(functionPackage.Fset, first.pos, rejectImplementation, "recursive calls are not supported: "+strings.Join(names, " -> "))
 		return nil, nil, withCallPath(callPaths[first.caller], packageSources, ruraqPackagePath, err)
 	}
-	longest := longestCallPath(entry, edges)
-	if len(longest)+1 > maxCallDepth {
-		tooDeep := longest[maxCallDepth-1]
-		functionPackage := sourcePackageForFunction(tooDeep.caller, packageSources)
-		err := semanticError(functionPackage.Fset, tooDeep.pos, rejectImplementation, "static function call depth exceeds the eBPF limit")
-		return nil, nil, withCallPath(callPaths[tooDeep.caller], packageSources, ruraqPackagePath, err)
-	}
 	return functions, callPaths, nil
 }
 
@@ -9294,33 +9287,6 @@ func recursiveCallCycle(functions []*ssa.Function, edges []callEdge) []callEdge 
 		return nil
 	}
 	return path
-}
-
-func longestCallPath(entry *ssa.Function, edges []callEdge) []callEdge {
-	adjacency := make(map[*ssa.Function][]callEdge)
-	for _, edge := range edges {
-		if edge.asynchronous {
-			continue
-		}
-		adjacency[edge.caller] = append(adjacency[edge.caller], edge)
-	}
-	memo := make(map[*ssa.Function][]callEdge)
-	var longest func(*ssa.Function) []callEdge
-	longest = func(function *ssa.Function) []callEdge {
-		if path, ok := memo[function]; ok {
-			return path
-		}
-		var best []callEdge
-		for _, edge := range adjacency[function] {
-			path := append([]callEdge{edge}, longest(edge.callee)...)
-			if len(path) > len(best) {
-				best = path
-			}
-		}
-		memo[function] = best
-		return best
-	}
-	return longest(entry)
 }
 
 func shortestCallPaths(entry *ssa.Function, functions []*ssa.Function, edges []callEdge) map[*ssa.Function][]*ssa.Function {

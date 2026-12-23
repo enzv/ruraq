@@ -3475,8 +3475,27 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 	if callee.Signature != nil && callee.Signature.Variadic() {
 		return false
 	}
-	if returnsString && len(callee.TypeArgs) == 0 {
+	if returnsString && len(callee.TypeArgs) == 0 && !crossOrGeneric {
 		return false
+	}
+	if crossOrGeneric && callee.Signature != nil {
+		res := callee.Signature.Results()
+		hasErrorOrMulti := res.Len() > 1
+		if !hasErrorOrMulti && res.Len() == 1 && isErrorType(res.At(0).Type()) {
+			hasErrorOrMulti = true
+		}
+		if hasErrorOrMulti && countCalleeOpsIR(callee) <= 128 {
+			allSafe := true
+			for i := range res.Len() {
+				if !isInlineSafeReturnTypeIR(res.At(i).Type()) {
+					allSafe = false
+					break
+				}
+			}
+			if allSafe {
+				return true
+			}
+		}
 	}
 	for _, pID := range callee.Params {
 		pv := callee.Value(pID)
@@ -3496,6 +3515,92 @@ const (
 	maxInlinePasses     = 6
 	maxInlinesPerCaller = 16
 )
+
+func countCalleeOpsIR(fn *FunctionIR) int {
+	if fn == nil {
+		return 0
+	}
+	n := 0
+	for _, b := range fn.Blocks {
+		if b != nil {
+			n += len(b.Instructions)
+		}
+	}
+	return n
+}
+
+func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
+	if module == nil || module.Entry == nil || maxDepth <= 0 {
+		return nil
+	}
+	type edge struct {
+		callee *FunctionIR
+		pos    token.Pos
+	}
+	adj := make(map[*FunctionIR][]edge, len(module.Functions))
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != IROpCall || inst.Call == nil {
+					continue
+				}
+				if inst.Call.StaticCallee != nil {
+					adj[fn] = append(adj[fn], edge{callee: inst.Call.StaticCallee, pos: inst.Position})
+				}
+				for _, tgt := range inst.Call.StaticTargets {
+					if tgt != nil && tgt != inst.Call.StaticCallee {
+						adj[fn] = append(adj[fn], edge{callee: tgt, pos: inst.Position})
+					}
+				}
+			}
+		}
+	}
+	memo := make(map[*FunctionIR][]edge, len(module.Functions))
+	visiting := make(map[*FunctionIR]bool, len(module.Functions))
+	var longest func(fn *FunctionIR) []edge
+	longest = func(fn *FunctionIR) []edge {
+		if p, ok := memo[fn]; ok {
+			return p
+		}
+		if visiting[fn] {
+			return nil
+		}
+		visiting[fn] = true
+		var best []edge
+		for _, e := range adj[fn] {
+			sub := longest(e.callee)
+			if len(sub)+1 > len(best) {
+				cand := make([]edge, 0, len(sub)+1)
+				cand = append(cand, e)
+				cand = append(cand, sub...)
+				best = cand
+			}
+		}
+		delete(visiting, fn)
+		memo[fn] = best
+		return best
+	}
+	path := longest(module.Entry)
+	if len(path)+1 <= maxDepth {
+		return nil
+	}
+	caller := module.Entry
+	if maxDepth >= 2 {
+		caller = path[maxDepth-2].callee
+	}
+	tooDeep := path[maxDepth-1]
+	var fset *token.FileSet
+	if caller != nil && caller.Source != nil {
+		fset = caller.Source.Fset
+	}
+	return semanticError(fset, tooDeep.pos, rejectImplementation, "static function call depth exceeds the eBPF limit")
+}
 
 // refineInlineSubprogramsIR performs deterministic module-level SSA inlining
 // of small non-recursive subprograms (L4.7b), followed by refineFunctionIR so

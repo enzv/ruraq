@@ -48,15 +48,32 @@ func UnsupportedButUnreachable() {
 -- variants/policy_depth.go --
 package policy
 
+//go:noinline
 func Allowed(value uint32) bool { return step1(value) }
-func step1(value uint32) bool  { return step2(value) }
-func step2(value uint32) bool  { return step3(value) }
-func step3(value uint32) bool  { return step4(value) }
-func step4(value uint32) bool  { return step5(value) }
-func step5(value uint32) bool  { return step6(value) }
-func step6(value uint32) bool  { return step7(value) }
-func step7(value uint32) bool  { return step8(value) }
-func step8(value uint32) bool  { return value != 0 }
+
+//go:noinline
+func step1(value uint32) bool { return step2(value) }
+
+//go:noinline
+func step2(value uint32) bool { return step3(value) }
+
+//go:noinline
+func step3(value uint32) bool { return step4(value) }
+
+//go:noinline
+func step4(value uint32) bool { return step5(value) }
+
+//go:noinline
+func step5(value uint32) bool { return step6(value) }
+
+//go:noinline
+func step6(value uint32) bool { return step7(value) }
+
+//go:noinline
+func step7(value uint32) bool { return step8(value) }
+
+//go:noinline
+func step8(value uint32) bool { return value != 0 }
 
 -- variants/policy_generic.go --
 package policy
