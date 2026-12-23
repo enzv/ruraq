@@ -3339,24 +3339,73 @@ func functionIRInsnCount(fn *FunctionIR) int {
 }
 
 // canInlineCalleeIR decides whether callee is eligible for inlining into
-// caller under L4.7's size, recursion, and 384-byte combined stack budget.
+// caller under size, recursion, and 384-byte combined stack budgets.
 func canInlineCalleeIR(caller, callee *FunctionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
 	if caller == nil || callee == nil || caller == callee || recursive {
 		return false
 	}
 	insns := functionIRInsnCount(callee)
-	if insns == 0 {
+	if insns == 0 || functionIRInsnCount(caller) > maxInlineCallerOps {
 		return false
 	}
-	if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
+	if calleeNeedsProvenanceInlineIR(caller, callee) {
+		if insns > maxInlineCalleeOps {
+			return false
+		}
+	} else if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
 		return false
 	}
 	return estimateFunctionStackIR(caller, sizes)+estimateFunctionStackIR(callee, sizes) <= 384
 }
 
+// calleeNeedsProvenanceInlineIR reports whether crossing a BPF subprogram
+// boundary for callee would destroy slice provenance or hit the slice-return
+// ABI restriction (cross-package or generic slice-returning callees, or
+// cross-package/generic non-variadic slice-parameter helpers).
+func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR) bool {
+	if caller == nil || callee == nil {
+		return false
+	}
+	crossOrGeneric := caller.PkgPath != callee.PkgPath || len(callee.TypeArgs) > 0
+	if !crossOrGeneric {
+		return false
+	}
+	returnsString := false
+	if callee.Signature != nil {
+		res := callee.Signature.Results()
+		for i := range res.Len() {
+			rt := res.At(i).Type()
+			if _, ok := types.Unalias(rt).Underlying().(*types.Slice); ok {
+				return true
+			}
+			if isStringType(rt) {
+				returnsString = true
+			}
+		}
+	}
+	if callee.Signature != nil && callee.Signature.Variadic() {
+		return false
+	}
+	if returnsString && len(callee.TypeArgs) == 0 {
+		return false
+	}
+	for _, pID := range callee.Params {
+		pv := callee.Value(pID)
+		if pv == nil || pv.Type == nil {
+			continue
+		}
+		if _, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok {
+			return true
+		}
+	}
+	return false
+}
+
 const (
-	maxInlinePasses     = 2
-	maxInlinesPerCaller = 4
+	maxInlineCalleeOps  = 256
+	maxInlineCallerOps  = 2048
+	maxInlinePasses     = 6
+	maxInlinesPerCaller = 16
 )
 
 // refineInlineSubprogramsIR performs deterministic module-level SSA inlining
@@ -3549,7 +3598,7 @@ func findNextInlinableCallIR(
 	recursive map[*FunctionIR]bool,
 	sizes types.Sizes,
 ) (*BlockIR, int, *FunctionIR) {
-	if caller.Synthetic != "" {
+	if caller.Synthetic != "" && len(caller.TypeArgs) == 0 {
 		return nil, -1, nil
 	}
 	for _, blk := range caller.Blocks {
@@ -3771,6 +3820,76 @@ func isByteSliceLeafCalleeIR(callee *FunctionIR) bool {
 	return true
 }
 
+func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
+	if callee == nil {
+		return false
+	}
+	// Collect local allocations and check if any returned string or slice
+	// traces back to a local alloc/makeslice inside callee.
+	localAllocs := make(map[ValueID]bool)
+	for _, blk := range callee.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst != nil && (inst.Operation == IROpAlloc || inst.Operation == IROpMakeSlice) && inst.ID != NoValue {
+				localAllocs[inst.ID] = true
+			}
+		}
+	}
+	if len(localAllocs) == 0 {
+		return false
+	}
+	var tracesToLocal func(id ValueID, seen map[ValueID]bool) bool
+	tracesToLocal = func(id ValueID, seen map[ValueID]bool) bool {
+		if id == NoValue || seen[id] {
+			return false
+		}
+		if localAllocs[id] {
+			return true
+		}
+		seen[id] = true
+		v := callee.Value(id)
+		if v == nil || v.Def == nil {
+			return false
+		}
+		switch v.Def.Operation {
+		case IROpSlice, IROpConvert, IROpChangeType, IROpIndexAddr, IROpFieldAddr:
+			if len(v.Def.Args) > 0 && tracesToLocal(v.Def.Args[0], seen) {
+				return true
+			}
+		case IROpPhi:
+			for _, edge := range v.Def.PhiEdges {
+				if tracesToLocal(edge.Value, seen) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, blk := range callee.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil || inst.Operation != IROpReturn {
+				continue
+			}
+			for _, arg := range inst.Args {
+				av := callee.Value(arg)
+				if av == nil || av.Type == nil {
+					continue
+				}
+				_, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice)
+				if (isStringType(av.Type) || isSlice) && tracesToLocal(arg, make(map[ValueID]bool)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
 	if !canInlineCalleeIR(caller, callee, callSiteCount, recursive, sizes) {
 		return false
@@ -3778,10 +3897,11 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
 	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
 	stringHelper := isPureStringHelperCalleeIR(callee)
-	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper {
+	provenanceInline := calleeNeedsProvenanceInlineIR(caller, callee)
+	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false
 	}
-	if callee.Synthetic != "" || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || callee.Recover != nil {
+	if (callee.Synthetic != "" && (!provenanceInline || len(callee.TypeArgs) == 0)) || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || callee.Recover != nil {
 		return false
 	}
 	if hasNoInlineDirectiveIR(callee) {
@@ -3794,10 +3914,33 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 		return false
 	}
 	if !forwardingWrapper && !stringHelper && callee.Signature != nil {
-		if callee.Signature.Results().Len() > 1 {
-			return false
+		res := callee.Signature.Results()
+		if !provenanceInline {
+			if res.Len() > 1 {
+				return false
+			}
+			if res.Len() == 1 && !isInlineSafeScalarReturnTypeIR(res.At(0).Type()) {
+				return false
+			}
+		} else {
+			for i := range res.Len() {
+				if !isInlineSafeReturnTypeIR(res.At(i).Type()) {
+					return false
+				}
+			}
 		}
-		if callee.Signature.Results().Len() == 1 && !isInlineSafeReturnTypeIR(callee.Signature.Results().At(0).Type()) {
+		if res.Len() > 1 && call.ID != NoValue {
+			cv := caller.Value(call.ID)
+			if cv == nil {
+				return false
+			}
+			for _, u := range cv.Users {
+				if u == nil || u.Operation != IROpExtract || u.FieldIdx < 0 || u.FieldIdx >= res.Len() {
+					return false
+				}
+			}
+		}
+		if calleeReturnsLocalBackingIR(callee) {
 			return false
 		}
 	}
@@ -3815,12 +3958,18 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 				continue
 			}
 		}
-		if !isInlineSafeParamTypeIR(pv.Type) {
+		if !provenanceInline {
+			if !isInlineSafeNonSliceParamTypeIR(pv.Type) {
+				return false
+			}
+		} else if !isInlineSafeParamTypeIR(pv.Type) {
 			return false
 		}
 		argID := call.Call.Args[k]
 		if arg := caller.Value(argID); arg != nil && arg.IsNil() {
-			return false
+			if _, isSlice := types.Unalias(pv.Type).Underlying().(*types.Slice); !isSlice {
+				return false
+			}
 		}
 		// Never inline calls passing kernel-field/borrowed kernel pointers so
 		// kernel field escape diagnostics remain intact.
@@ -3848,6 +3997,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			}
 		}
 	}
+	hasReturn := false
 	for _, blk := range callee.Blocks {
 		if blk == nil {
 			continue
@@ -3857,12 +4007,14 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 				continue
 			}
 			switch inst.Operation {
-			case IROpDefer, IROpGo, IROpPanic, IROpRunDefers, IROpMakeClosure, IROpMakeChan:
+			case IROpDefer, IROpGo, IROpRunDefers, IROpMakeClosure, IROpMakeChan:
 				return false
-			case IROpReturn:
-				if len(inst.Args) > 1 {
+			case IROpPanic:
+				if !provenanceInline {
 					return false
 				}
+			case IROpReturn:
+				hasReturn = true
 			case IROpCall:
 				if inst.Call == nil || inst.Call.IsInvoke || inst.Call.Builtin == "recover" {
 					return false
@@ -3873,13 +4025,10 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			}
 		}
 	}
-	return true
+	return hasReturn
 }
 
-// isInlineSafeReturnTypeIR allows void or pure scalar returns so subprogram
-// lifetime/ownership/escape rejection rules on returned pointers, strings, or
-// handles are never bypassed by inlining.
-func isInlineSafeReturnTypeIR(typ types.Type) bool {
+func isInlineSafeScalarReturnTypeIR(typ types.Type) bool {
 	if typ == nil {
 		return true
 	}
@@ -3891,10 +4040,7 @@ func isInlineSafeReturnTypeIR(typ types.Type) bool {
 	return info&(types.IsBoolean|types.IsInteger) != 0
 }
 
-// isInlineSafeParamTypeIR allows integer/boolean scalars and pointers/aggregates
-// of plain user types while preserving subprogram boundaries for ruraq
-// runtime/kernel/map types, floats, slices, maps, channels, and function values.
-func isInlineSafeParamTypeIR(typ types.Type) bool {
+func isInlineSafeNonSliceParamTypeIR(typ types.Type) bool {
 	if typ == nil {
 		return false
 	}
@@ -3908,6 +4054,84 @@ func isInlineSafeParamTypeIR(typ types.Type) bool {
 	case *types.Basic:
 		info := u.Info()
 		return info&(types.IsBoolean|types.IsInteger) != 0
+	case *types.Pointer:
+		return isInlineSafeNonSliceParamTypeIR(u.Elem())
+	case *types.Array:
+		return isInlineSafeNonSliceParamTypeIR(u.Elem())
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !isInlineSafeNonSliceParamTypeIR(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isInlineSafeReturnTypeIR allows void, scalars, slices, strings, errors, and
+// flat aggregates while rejecting raw pointers so escape rules on returned
+// pointers are never bypassed by inlining.
+func isInlineSafeReturnTypeIR(typ types.Type) bool {
+	if typ == nil {
+		return true
+	}
+	typ = types.Unalias(typ)
+	if named, ok := typ.(*types.Named); ok {
+		if obj := named.Obj(); obj != nil {
+			if obj.Pkg() == nil && obj.Name() == "error" {
+				return true
+			}
+			if obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
+				return false
+			}
+		}
+	}
+	switch u := typ.Underlying().(type) {
+	case *types.Basic:
+		info := u.Info()
+		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
+	case *types.Slice:
+		return isInlineSafeReturnTypeIR(u.Elem())
+	case *types.Array:
+		return isInlineSafeReturnTypeIR(u.Elem())
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !isInlineSafeReturnTypeIR(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isInlineSafeParamTypeIR allows scalars, strings, slices, and pointers/aggregates
+// of plain user types while preserving subprogram boundaries for ruraq
+// runtime/kernel/map types, floats, maps, channels, and function values.
+func isInlineSafeParamTypeIR(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	typ = types.Unalias(typ)
+	if named, ok := typ.(*types.Named); ok {
+		if obj := named.Obj(); obj != nil {
+			if obj.Pkg() == nil && obj.Name() == "error" {
+				return true
+			}
+			if obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
+				return false
+			}
+		}
+	}
+	switch u := typ.Underlying().(type) {
+	case *types.Basic:
+		info := u.Info()
+		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
+	case *types.Slice:
+		return isInlineSafeParamTypeIR(u.Elem())
 	case *types.Pointer:
 		return isInlineSafeParamTypeIR(u.Elem())
 	case *types.Array:
@@ -4042,18 +4266,36 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	}
 
 	// Pass 2: remap operands, phi edges, call operands, targets, and returns.
+	numResults := 0
+	if callee.Signature != nil {
+		numResults = callee.Signature.Results().Len()
+	}
 	var returns []PhiEdgeIR
+	var multiReturns [][]PhiEdgeIR
+	if numResults > 1 {
+		multiReturns = make([][]PhiEdgeIR, numResults)
+	}
 	for i, oldBlk := range callee.Blocks {
 		newBlk := clonedBlocks[i]
 		hasReturn := false
 		for _, oldInst := range oldBlk.Instructions {
 			if oldInst.Operation == IROpReturn {
 				hasReturn = true
-				retVal := NoValue
-				if len(oldInst.Args) == 1 {
-					retVal = mapVal(oldInst.Args[0])
+				if numResults > 1 {
+					for f := 0; f < numResults; f++ {
+						var rv ValueID
+						if f < len(oldInst.Args) {
+							rv = mapVal(oldInst.Args[f])
+						}
+						multiReturns[f] = append(multiReturns[f], PhiEdgeIR{Pred: newBlk, Value: rv})
+					}
+				} else {
+					retVal := NoValue
+					if len(oldInst.Args) == 1 {
+						retVal = mapVal(oldInst.Args[0])
+					}
+					returns = append(returns, PhiEdgeIR{Pred: newBlk, Value: retVal})
 				}
-				returns = append(returns, PhiEdgeIR{Pred: newBlk, Value: retVal})
 				newBlk.Instructions = append(newBlk.Instructions, &InstructionIR{
 					Operation: IROpJump,
 					Position:  call.Position,
@@ -4142,8 +4384,91 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	caller.Blocks = append(caller.Blocks, tail...)
 
 	// Wire return value(s) into caller.
+	replaceCallUses := func(oldID, newID ValueID) {
+		replaceValueUsesIR(caller, oldID, newID)
+		for _, edge := range caller.Calls {
+			if edge == nil {
+				continue
+			}
+			for i, arg := range edge.Arguments {
+				if arg == oldID {
+					edge.Arguments[i] = newID
+				}
+			}
+			for i, cap := range edge.Captures {
+				if cap == oldID {
+					edge.Captures[i] = newID
+				}
+			}
+		}
+	}
 	if call.ID != NoValue {
-		if len(returns) > 1 && returns[0].Value != NoValue {
+		if numResults > 1 {
+			cv := caller.Value(call.ID)
+			var extracts []*InstructionIR
+			if cv != nil {
+				extracts = append(extracts, cv.Users...)
+			}
+			var phis []*InstructionIR
+			removeSet := make(map[*InstructionIR]bool, len(extracts))
+			for _, ext := range extracts {
+				if ext == nil || ext.Operation != IROpExtract || ext.FieldIdx < 0 || ext.FieldIdx >= numResults {
+					continue
+				}
+				removeSet[ext] = true
+				edges := multiReturns[ext.FieldIdx]
+				if len(edges) > 1 && edges[0].Value != NoValue {
+					phiArgs := make([]ValueID, len(edges))
+					for k, edge := range edges {
+						phiArgs[k] = edge.Value
+					}
+					phi := &InstructionIR{
+						ID:        ext.ID,
+						Args:      phiArgs,
+						Operation: IROpPhi,
+						Type:      ext.Type,
+						Position:  ext.Position,
+						Block:     afterBlock,
+						PhiEdges:  edges,
+					}
+					phis = append(phis, phi)
+					if ev := caller.Value(ext.ID); ev != nil {
+						ev.Def = phi
+					}
+				} else if len(edges) == 1 && edges[0].Value != NoValue {
+					replaceCallUses(ext.ID, edges[0].Value)
+					if ev := caller.Value(ext.ID); ev != nil {
+						ev.Kind = ValConst
+						ev.Const = nil
+						ev.Def = nil
+						ev.Users = nil
+					}
+				}
+			}
+			if len(removeSet) > 0 {
+				for _, blk := range caller.Blocks {
+					if blk == nil {
+						continue
+					}
+					kept := blk.Instructions[:0]
+					for _, bi := range blk.Instructions {
+						if !removeSet[bi] {
+							kept = append(kept, bi)
+						}
+					}
+					blk.Instructions = kept
+				}
+			}
+			if len(phis) > 0 {
+				afterBlock.Instructions = append(phis, afterBlock.Instructions...)
+			}
+			if cv != nil {
+				cv.Kind = ValConst
+				cv.Const = nil
+				cv.Def = nil
+				cv.Users = nil
+			}
+		} else if len(returns) > 1 && returns[0].Value != NoValue {
 			phiArgs := make([]ValueID, len(returns))
 			for k, edge := range returns {
 				phiArgs[k] = edge.Value
@@ -4163,22 +4488,7 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 			}
 		} else {
 			if len(returns) == 1 && returns[0].Value != NoValue {
-				replaceValueUsesIR(caller, call.ID, returns[0].Value)
-				for _, edge := range caller.Calls {
-					if edge == nil {
-						continue
-					}
-					for i, arg := range edge.Arguments {
-						if arg == call.ID {
-							edge.Arguments[i] = returns[0].Value
-						}
-					}
-					for i, cap := range edge.Captures {
-						if cap == call.ID {
-							edge.Captures[i] = returns[0].Value
-						}
-					}
-				}
+				replaceCallUses(call.ID, returns[0].Value)
 			}
 			if v := caller.Value(call.ID); v != nil {
 				v.Kind = ValConst

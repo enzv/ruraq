@@ -509,11 +509,13 @@ func TestStdlibBinaryEndianHostReferences(t *testing.T) {
 }
 
 func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
+	if prog, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBinaryAppendOutsideSubset", ebpf.XDP); err != nil || prog == nil || len(prog.Instructions) == 0 {
+		t.Fatalf("compile StdlibBinaryAppendOutsideSubset = (%v, %v), want compiled XDP program via provenance inlining", prog, err)
+	}
 	tests := []struct {
 		entry string
 		want  string
 	}{
-		{entry: "StdlibBinaryAppendOutsideSubset", want: "may not return slices"},
 		{entry: "StdlibBinaryShortBufferRejected", want: "slice index is not proven below its runtime length"},
 	}
 	for _, test := range tests {

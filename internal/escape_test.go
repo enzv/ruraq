@@ -2000,7 +2000,7 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 		},
 		{
 			pkg: "slices", symbols: []string{"Equal", "Compare"}, entry: "StdlibAuditSlicesEqualCompare",
-			fn: fixtures.StdlibAuditSlicesEqualCompare, compilerGap: true,
+			fn: fixtures.StdlibAuditSlicesEqualCompare,
 			vectors: [][]byte{
 				bytesPacket("ABCDABCD"),
 				bytesPacket("ABCDABCE"),
@@ -2009,7 +2009,7 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 		},
 		{
 			pkg: "slices", symbols: []string{"Contains", "Index"}, entry: "StdlibAuditSlicesContainsIndex",
-			fn: fixtures.StdlibAuditSlicesContainsIndex, compilerGap: true,
+			fn: fixtures.StdlibAuditSlicesContainsIndex,
 			vectors: [][]byte{
 				bytesPacket("ABCDB"),
 				bytesPacket("ABCDZ"),

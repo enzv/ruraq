@@ -3395,6 +3395,23 @@ func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
 	}
 }
 
+func isSequenceIndexCallIR(call *CallCommonIR) bool {
+	if call == nil {
+		return false
+	}
+	ext := call.ExternalFunction()
+	if ext == nil {
+		return false
+	}
+	if op, ok := resolveByteSliceOperationIR(ext); ok && op == byteSliceIndex {
+		return true
+	}
+	if op, ok := resolveStringSequenceOperationIR(ext); ok && op == byteSliceIndex {
+		return true
+	}
+	return false
+}
+
 func isByteIndexSearchCallIR(call *CallCommonIR) bool {
 	if call == nil {
 		return false

@@ -5216,6 +5216,11 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					if element != nil {
 						stride := sizes.Sizeof(element)
 						indexRange := rangeOfValueIR(function, index.ID, state)
+						if indexRange.min == nil || indexRange.max == nil || indexRange.min.Sign() < 0 {
+							if indRange, ok := rangeIndexInductionRangeIR(function, instruction, base.ID, index.ID, analysis, state); ok {
+								indexRange = indRange
+							}
+						}
 						pointer.offset = addExactRanges(pointer.offset, multiplyRange(indexRange, stride))
 						pointer.extent, pointer.alignment = stride, gcd(pointer.alignment, gcd(int(stride), int(sizes.Alignof(element))))
 						state.pointers[value.ID] = pointer
@@ -5449,6 +5454,28 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					setRangeIR(state, value, integerRange{min: big.NewInt(-1), max: big.NewInt(length - 1)})
 				} else if proof, ok := sliceProofForValueIR(argument, sliceProofs, analysis); ok && proof.length.max != nil {
 					setRangeIR(state, value, integerRange{min: big.NewInt(-1), max: new(big.Int).Sub(proof.length.max, big.NewInt(1))})
+				}
+			} else if isSequenceIndexCallIR(call) && len(call.Args) >= 2 {
+				haystack := function.Value(call.Args[0])
+				needle := function.Value(call.Args[1])
+				var maxHay *big.Int
+				if length, ok := staticSequenceLengthIR(function, haystack, "len"); ok {
+					maxHay = big.NewInt(length)
+				} else if proof, ok := sliceProofForValueIR(haystack, sliceProofs, analysis); ok && proof.length.max != nil {
+					maxHay = new(big.Int).Set(proof.length.max)
+				}
+				if maxHay != nil {
+					minNeedle := new(big.Int)
+					if nlen, ok := staticSequenceLengthIR(function, needle, "len"); ok {
+						minNeedle = big.NewInt(nlen)
+					} else if nproof, ok := sliceProofForValueIR(needle, sliceProofs, analysis); ok && nproof.length.min != nil && nproof.length.min.Sign() >= 0 {
+						minNeedle = new(big.Int).Set(nproof.length.min)
+					}
+					maxIdx := new(big.Int).Sub(maxHay, minNeedle)
+					if maxIdx.Cmp(big.NewInt(-1)) < 0 {
+						maxIdx = big.NewInt(-1)
+					}
+					setRangeIR(state, value, integerRange{min: big.NewInt(-1), max: maxIdx})
 				}
 			} else if operation, ok := kernelOperationForExternal(call.StaticExt, packagePath); ok {
 				state.pointers[value.ID] = pointerFactIR{kind: pointerKernel, origin: value.ID, kernel: operation.result, trusted: operation.trusted}
@@ -6472,10 +6499,110 @@ func proveIndexIR(function *FunctionIR, baseID, indexID ValueID, indexRange inte
 	return indexRange.max.IsInt64() && indexRange.max.Int64() < length && sizes != nil
 }
 
-// rangeIndexInductionRangeIR proves the bounds of Go's canonical range loop.
-// The loop starts its phi at -1, adds one before the body, and enters the body
-// while the resulting index is less than the array length or a proven slice
-// length. This preserves the zero lower bound when interval widening loses it.
+func lenBuiltinTargetIR(fn *FunctionIR, id ValueID) (ValueID, bool) {
+	v := fn.Value(id)
+	if v == nil || v.Def == nil || v.Def.Operation != IROpCall || v.Def.Call == nil ||
+		v.Def.Call.Builtin != "len" || len(v.Def.Call.Args) != 1 {
+		return NoValue, false
+	}
+	return v.Def.Call.Args[0], true
+}
+
+// slicesHaveEqualLengthAtIR reports whether a dominating branch proves
+// len(a) == len(b) at block atBlock (via either `len(a) == len(b)` on the true
+// edge or `len(a) != len(b)` on the false edge).
+func slicesHaveEqualLengthAtIR(fn *FunctionIR, a, b ValueID, atBlock *BlockIR) bool {
+	if a == b {
+		return true
+	}
+	if fn == nil || atBlock == nil {
+		return false
+	}
+	// Collect equivalence pairs along the dominator chain of atBlock.
+	parent := make(map[ValueID]ValueID)
+	find := func(x ValueID) ValueID {
+		for {
+			p, ok := parent[x]
+			if !ok || p == x {
+				return x
+			}
+			x = p
+		}
+	}
+	union := func(x, y ValueID) {
+		rx, ry := find(x), find(y)
+		if rx != ry {
+			parent[rx] = ry
+		}
+	}
+	for cur := atBlock; cur != nil && cur.Idom != nil; cur = cur.Idom {
+		dom := cur.Idom
+		if len(dom.Instructions) == 0 || len(cur.Predecessors) != 1 || cur.Predecessors[0] != dom {
+			continue
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term == nil || term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+			continue
+		}
+		cond := fn.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			continue
+		}
+		la, okA := lenBuiltinTargetIR(fn, cond.Def.Args[0])
+		lb, okB := lenBuiltinTargetIR(fn, cond.Def.Args[1])
+		if !okA || !okB {
+			continue
+		}
+		if (cond.Def.Token == token.EQL && term.Targets[0] == cur) ||
+			(cond.Def.Token == token.NEQ && term.Targets[1] == cur) {
+			union(la, lb)
+		}
+	}
+	return find(a) == find(b)
+}
+
+// indexLessThanLenAtIR reports whether a dominating branch proves
+// indexID < len(baseID) (or len(baseID) > indexID) at block atBlock.
+func indexLessThanLenAtIR(fn *FunctionIR, indexID, baseID ValueID, atBlock *BlockIR) bool {
+	if fn == nil || indexID == NoValue || baseID == NoValue || atBlock == nil {
+		return false
+	}
+	for cur := atBlock; cur != nil && cur.Idom != nil; cur = cur.Idom {
+		dom := cur.Idom
+		if len(dom.Instructions) == 0 || len(cur.Predecessors) != 1 || cur.Predecessors[0] != dom {
+			continue
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term == nil || term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+			continue
+		}
+		cond := fn.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			continue
+		}
+		a, b := cond.Def.Args[0], cond.Def.Args[1]
+		tok := cond.Def.Token
+		if a == indexID {
+			if target, ok := lenBuiltinTargetIR(fn, b); ok && slicesHaveEqualLengthAtIR(fn, target, baseID, atBlock) {
+				if (tok == token.LSS && term.Targets[0] == cur) || (tok == token.GEQ && term.Targets[1] == cur) {
+					return true
+				}
+			}
+		}
+		if b == indexID {
+			if target, ok := lenBuiltinTargetIR(fn, a); ok && slicesHaveEqualLengthAtIR(fn, target, baseID, atBlock) {
+				if (tok == token.GTR && term.Targets[0] == cur) || (tok == token.LEQ && term.Targets[1] == cur) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// rangeIndexInductionRangeIR proves the bounds of canonical forward range/for
+// loops and reverse countdown loops over arrays, slices, and strings, including
+// symbolic length equality (len(s1) == len(s2) => i < len(s2)).
 func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, baseID, indexID ValueID, analysis *functionAnalysis, state flowStateIR) (integerRange, bool) {
 	if function == nil || access == nil || access.Block == nil || indexID == NoValue {
 		return integerRange{}, false
@@ -6490,6 +6617,16 @@ func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, bas
 	var length int64
 	sliceBound := false
 	switch typ := types.Unalias(base.Type).Underlying().(type) {
+	case *types.Basic:
+		if typ.Kind() != types.String && typ.Kind() != types.UntypedString {
+			return integerRange{}, false
+		}
+		maximum, bounded := boundedStringLengthIR(base, analysis, make(map[*ValueIR]bool))
+		if !bounded || maximum <= 0 {
+			return integerRange{}, false
+		}
+		length = maximum
+		sliceBound = true
 	case *types.Array:
 		length = typ.Len()
 	case *types.Pointer:
@@ -6512,61 +6649,143 @@ func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, bas
 		return integerRange{}, false
 	}
 
+	matchesBaseBound := func(boundID ValueID) bool {
+		if sliceBound {
+			target, ok := lenBuiltinTargetIR(function, boundID)
+			return ok && slicesHaveEqualLengthAtIR(function, target, baseID, access.Block)
+		}
+		bound, ok := constantInt64IR(function, boundID)
+		return ok && bound == length
+	}
+
 	index := function.Value(indexID)
-	if index == nil || index.Def == nil || index.Def.Operation != IROpBinOp || index.Def.Token != token.ADD || len(index.Def.Args) != 2 {
+	if index == nil || index.Def == nil {
 		return integerRange{}, false
 	}
-	phiID, oneID := index.Def.Args[0], index.Def.Args[1]
-	if one, ok := constantInt64IR(function, oneID); !ok || one != 1 {
-		phiID, oneID = index.Def.Args[1], index.Def.Args[0]
+
+	// Form 1: Go range loop (phi starts at -1, index = phi + 1, guard index < bound).
+	if index.Def.Operation == IROpBinOp && index.Def.Token == token.ADD && len(index.Def.Args) == 2 {
+		phiID, oneID := index.Def.Args[0], index.Def.Args[1]
 		if one, ok := constantInt64IR(function, oneID); !ok || one != 1 {
-			return integerRange{}, false
-		}
-	}
-	phi := function.Value(phiID)
-	if phi == nil || phi.Def == nil || phi.Def.Operation != IROpPhi || phi.Def.Block == nil || index.Def.Block != phi.Def.Block || len(phi.Def.PhiEdges) != 2 {
-		return integerRange{}, false
-	}
-	header := phi.Def.Block
-	initialFound, backedgeFound := false, false
-	for _, edge := range phi.Def.PhiEdges {
-		if edge.Value == indexID {
-			if edge.Pred == nil || edge.Pred == header || !header.Dominates(edge.Pred) {
-				return integerRange{}, false
+			phiID, oneID = index.Def.Args[1], index.Def.Args[0]
+			if one, ok := constantInt64IR(function, oneID); !ok || one != 1 {
+				goto form2
 			}
-			backedgeFound = true
-			continue
 		}
-		initial, ok := constantInt64IR(function, edge.Value)
-		if !ok || initial != -1 || initialFound {
+		phi := function.Value(phiID)
+		if phi != nil && phi.Def != nil && phi.Def.Operation == IROpPhi && phi.Def.Block != nil &&
+			index.Def.Block == phi.Def.Block && len(phi.Def.PhiEdges) == 2 {
+			header := phi.Def.Block
+			initialFound, backedgeFound := false, false
+			valid := true
+			for _, edge := range phi.Def.PhiEdges {
+				if edge.Value == indexID {
+					if edge.Pred == nil || edge.Pred == header || !header.Dominates(edge.Pred) {
+						valid = false
+						break
+					}
+					backedgeFound = true
+					continue
+				}
+				initial, ok := constantInt64IR(function, edge.Value)
+				if !ok || initial != -1 || initialFound {
+					valid = false
+					break
+				}
+				initialFound = true
+			}
+			if valid && initialFound && backedgeFound && len(header.Instructions) > 0 {
+				branch := header.Instructions[len(header.Instructions)-1]
+				if branch != nil && branch.Operation == IROpIf && len(branch.Args) == 1 && len(branch.Targets) == 2 &&
+					branch.Targets[0] != nil && branch.Targets[0].Dominates(access.Block) {
+					cond := function.Value(branch.Args[0])
+					if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && cond.Def.Token == token.LSS &&
+						len(cond.Def.Args) == 2 && cond.Def.Args[0] == indexID &&
+						(matchesBaseBound(cond.Def.Args[1]) || indexLessThanLenAtIR(function, indexID, baseID, access.Block)) {
+						return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
+					}
+				}
+			}
+		}
+	}
+
+form2:
+	// Form 2: Forward for-loop (phi starts at lo >= 0, guard phi < bound, backedge phi + step with step >= 1).
+	// Form 3: Reverse for-loop (phi starts at len(base) - k with k >= 1, guard phi >= 0, backedge phi - step with step >= 1).
+	if index.Def.Operation == IROpPhi && index.Def.Block != nil && len(index.Def.PhiEdges) == 2 {
+		header := index.Def.Block
+		if len(header.Instructions) == 0 {
 			return integerRange{}, false
 		}
-		initialFound = true
-	}
-	if !initialFound || !backedgeFound || len(header.Instructions) == 0 {
-		return integerRange{}, false
-	}
-	branch := header.Instructions[len(header.Instructions)-1]
-	if branch == nil || branch.Operation != IROpIf || len(branch.Args) != 1 || len(branch.Targets) != 2 || branch.Targets[0] == nil || !branch.Targets[0].Dominates(access.Block) {
-		return integerRange{}, false
-	}
-	condition := function.Value(branch.Args[0])
-	if condition == nil || condition.Def == nil || condition.Def.Operation != IROpBinOp || condition.Def.Token != token.LSS || len(condition.Def.Args) != 2 || condition.Def.Args[0] != indexID {
-		return integerRange{}, false
-	}
-	if sliceBound {
-		bound := function.Value(condition.Def.Args[1])
-		if bound == nil || bound.Def == nil || bound.Def.Operation != IROpCall || bound.Def.Call == nil ||
-			bound.Def.Call.Builtin != "len" || len(bound.Def.Call.Args) != 1 || bound.Def.Call.Args[0] != baseID {
+		branch := header.Instructions[len(header.Instructions)-1]
+		if branch == nil || branch.Operation != IROpIf || len(branch.Args) != 1 || len(branch.Targets) != 2 ||
+			branch.Targets[0] == nil || !branch.Targets[0].Dominates(access.Block) {
 			return integerRange{}, false
 		}
-	} else {
-		bound, ok := constantInt64IR(function, condition.Def.Args[1])
-		if !ok || bound != length {
+		cond := function.Value(branch.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
 			return integerRange{}, false
 		}
+		var initVal, backVal ValueID
+		for _, edge := range index.Def.PhiEdges {
+			if edge.Pred != nil && header.Dominates(edge.Pred) {
+				backVal = edge.Value
+			} else {
+				initVal = edge.Value
+			}
+		}
+		if initVal == NoValue || backVal == NoValue {
+			return integerRange{}, false
+		}
+		back := function.Value(backVal)
+		if back == nil || back.Def == nil || back.Def.Operation != IROpBinOp || len(back.Def.Args) != 2 {
+			return integerRange{}, false
+		}
+
+		// Form 2 check: phi >= 0, phi < bound, backedge phi + step (step >= 1).
+		if cond.Def.Token == token.LSS && cond.Def.Args[0] == indexID && matchesBaseBound(cond.Def.Args[1]) {
+			if initConst, ok := constantInt64IR(function, initVal); ok && initConst >= 0 {
+				if back.Def.Token == token.ADD {
+					var stepID ValueID
+					if back.Def.Args[0] == indexID {
+						stepID = back.Def.Args[1]
+					} else if back.Def.Args[1] == indexID {
+						stepID = back.Def.Args[0]
+					}
+					if stepID != NoValue {
+						if step, ok := constantInt64IR(function, stepID); ok && step >= 1 {
+							return integerRange{min: big.NewInt(initConst), max: big.NewInt(length - 1)}, true
+						}
+					}
+				}
+			}
+		}
+
+		// Form 3 check: phi starts at bound - k (k >= 1), guard phi >= 0 (or phi > -1), backedge phi - step (step >= 1).
+		guardNonNeg := (cond.Def.Token == token.GEQ && cond.Def.Args[0] == indexID) ||
+			(cond.Def.Token == token.GTR && cond.Def.Args[0] == indexID)
+		if guardNonNeg {
+			guardOK := false
+			if c, ok := constantInt64IR(function, cond.Def.Args[1]); ok {
+				if (cond.Def.Token == token.GEQ && c >= 0) || (cond.Def.Token == token.GTR && c >= -1) {
+					guardOK = true
+				}
+			}
+			if guardOK && back.Def.Token == token.SUB && back.Def.Args[0] == indexID {
+				if step, ok := constantInt64IR(function, back.Def.Args[1]); ok && step >= 1 {
+					initV := function.Value(initVal)
+					if initV != nil && initV.Def != nil && initV.Def.Operation == IROpBinOp &&
+						initV.Def.Token == token.SUB && len(initV.Def.Args) == 2 &&
+						matchesBaseBound(initV.Def.Args[0]) {
+						if k, ok := constantInt64IR(function, initV.Def.Args[1]); ok && k >= 1 {
+							return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
+						}
+					}
+				}
+			}
+		}
 	}
-	return integerRange{min: new(big.Int), max: big.NewInt(length - 1)}, true
+	return integerRange{}, false
 }
 
 // bindIR attaches the canonical function representation and indexes flow
