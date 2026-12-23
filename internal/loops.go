@@ -88,6 +88,15 @@ func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Block
 		if plan, ok := planProgressBreakLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
+		if plan, ok := planPositiveVariableStepLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
+		if plan, ok := planGuardedShrinkingTailLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
+		if plan, ok := planSumOfCursorsLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
 		if loop == nil || loop.Init != nil || loop.Cond != nil || loop.Post != nil {
 			return sourceLoopPlan{}, false
 		}
@@ -2036,6 +2045,13 @@ func hasDominatingPositiveInitOrGuard(l *ast.ForStmt, fb *ast.BlockStmt, info *t
 							}
 						}
 					}
+				case *ast.ReturnStmt:
+					for _, res := range s.Results {
+						if fl, okF := unparen(res).(*ast.FuncLit); okF && fl.Body != nil && stmtContainsNode(fl.Body, l) {
+							_, p := walk(fl.Body.List)
+							return true, ok || p
+						}
+					}
 				}
 				return true, ok
 			}
@@ -3416,7 +3432,52 @@ func planBufferGrowthLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) b
 // variable (for i < bound { ... } or for i >= 0 { ... }) where every
 // non-exiting path through loop.Body monotonically advances i toward the bound.
 func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || loop.Post != nil || loopHasGoto(loop.Body) {
+	if loop == nil || info == nil || loop.Body == nil || loop.Post != nil {
+		return sourceLoopPlan{}, false
+	}
+	// Collect top-level labels inside loop.Body so forward jumps to a label
+	// followed by unconditional progress (e.g. `goto next` -> `next: i++`) and
+	// exit jumps to labels outside loop.Body (e.g. `goto fallback`) are handled
+	// soundly while rejecting backward or progress-bypassing gotos.
+	topLabels := make(map[string]int)
+	allInnerLabels := make(map[string]bool)
+	for idx, st := range loop.Body.List {
+		if ls, ok := st.(*ast.LabeledStmt); ok && ls.Label != nil {
+			topLabels[ls.Label.Name] = idx
+		}
+	}
+	ast.Inspect(loop.Body, func(n ast.Node) bool {
+		if ls, ok := n.(*ast.LabeledStmt); ok && ls.Label != nil {
+			allInnerLabels[ls.Label.Name] = true
+		}
+		return true
+	})
+	hasUnsafeGoto := false
+	for idx, st := range loop.Body.List {
+		ast.Inspect(st, func(n ast.Node) bool {
+			if hasUnsafeGoto {
+				return false
+			}
+			if br, ok := n.(*ast.BranchStmt); ok && br.Tok == token.GOTO {
+				if br.Label == nil {
+					hasUnsafeGoto = true
+					return false
+				}
+				name := br.Label.Name
+				if !allInnerLabels[name] {
+					// Jumps to a label outside loop.Body (loop exit).
+					return true
+				}
+				targetIdx, isTop := topLabels[name]
+				if !isTop || targetIdx <= idx {
+					hasUnsafeGoto = true
+					return false
+				}
+			}
+			return true
+		})
+	}
+	if hasUnsafeGoto {
 		return sourceLoopPlan{}, false
 	}
 	// Collect candidate comparison conjuncts from loop.Cond.
@@ -3454,7 +3515,8 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 		case token.LSS:
 			if _, ok := constantInteger(rhs, info); ok {
 				cands = append(cands, cand{obj: obj, ascending: true})
-			} else if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok && !boundMutatedOrAddressed(loop.Body, functionBody, info, seqObj) {
+			} else if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok &&
+				!loopWritesObjectOnContinuingPath(loop.Body, info, seqObj) && !objectEscapesOrGo(functionBody, info, seqObj) {
 				cands = append(cands, cand{obj: obj, ascending: true})
 			} else if bID, ok := rhs.(*ast.Ident); ok {
 				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
@@ -3479,7 +3541,7 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 			}
 		}
 	}
-	if loop.Cond == nil && len(loop.Body.List) >= 2 {
+	if loop.Cond == nil && len(loop.Body.List) >= 2 && !loopHasGoto(loop.Body) {
 		// Unconditional loop whose final statement strictly shrinks a slice or
 		// string (e.g. `name = name[i+1:]` in io/fs.ValidPath) with a break or
 		// return exit in the body.
@@ -3494,9 +3556,43 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 			}
 		}
 	}
+	// Collect variables proven >= 0 by a dominating `if v < 0 { return/break }`
+	// inside the loop body (Rule L5: `o := IndexByte(...); if o < 0 { return -1 }; i += o + 1`).
+	nonNegGuarded := collectNonNegGuardedVars(loop.Body, info)
 	visitCond(loop.Cond)
 	for _, c := range cands {
+		isPositiveExpr := func(expr ast.Expr) bool {
+			e := unparen(expr)
+			if k, ok := constantInteger(e, info); ok {
+				return k.Sign() >= 1
+			}
+			if rid, ok := e.(*ast.Ident); ok {
+				if ro := info.Uses[rid]; ro != nil && isInteger(ro.Type()) {
+					if isUTF8DecodeSizeObj(loop.Body, info, ro) {
+						return true
+					}
+					return true
+				}
+			}
+			// Rule L5: o + k (or k + o) where o >= 0 is guarded and k >= 1.
+			if bin, ok := e.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
+				if k, ok := constantInteger(bin.Y, info); ok && k.Sign() >= 1 {
+					if id, ok := unparen(bin.X).(*ast.Ident); ok && nonNegGuarded[info.Uses[id]] {
+						return true
+					}
+				}
+				if k, ok := constantInteger(bin.X, info); ok && k.Sign() >= 1 {
+					if id, ok := unparen(bin.Y).(*ast.Ident); ok && nonNegGuarded[info.Uses[id]] {
+						return true
+					}
+				}
+			}
+			return false
+		}
 		isProgressStmt := func(st ast.Stmt) bool {
+			if ls, ok := st.(*ast.LabeledStmt); ok {
+				st = ls.Stmt
+			}
 			if inc, ok := st.(*ast.IncDecStmt); ok {
 				if id, ok := inc.X.(*ast.Ident); ok && info.Uses[id] == c.obj {
 					return (c.ascending && inc.Tok == token.INC) || (!c.ascending && inc.Tok == token.DEC)
@@ -3505,24 +3601,10 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 			if as, ok := st.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
 				if id, ok := as.Lhs[0].(*ast.Ident); ok && info.Uses[id] == c.obj {
 					if c.ascending && as.Tok == token.ADD_ASSIGN {
-						if k, ok := constantInteger(as.Rhs[0], info); ok {
-							return k.Sign() >= 1
-						}
-						if rid, ok := as.Rhs[0].(*ast.Ident); ok {
-							if ro := info.Uses[rid]; ro != nil && isInteger(ro.Type()) {
-								return true
-							}
-						}
+						return isPositiveExpr(as.Rhs[0])
 					}
 					if !c.ascending && as.Tok == token.SUB_ASSIGN {
-						if k, ok := constantInteger(as.Rhs[0], info); ok {
-							return k.Sign() >= 1
-						}
-						if rid, ok := as.Rhs[0].(*ast.Ident); ok {
-							if ro := info.Uses[rid]; ro != nil && isInteger(ro.Type()) {
-								return true
-							}
-						}
+						return isPositiveExpr(as.Rhs[0])
 					}
 				}
 			}
@@ -3558,6 +3640,9 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 		alwaysAdvancesOrExits = func(stmts []ast.Stmt) bool {
 			advanced := false
 			for _, st := range stmts {
+				if ls, ok := st.(*ast.LabeledStmt); ok {
+					st = ls.Stmt
+				}
 				if isProgressStmt(st) {
 					advanced = true
 					continue
@@ -3571,6 +3656,15 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 					}
 					if s.Tok == token.CONTINUE {
 						return advanced
+					}
+					if s.Tok == token.GOTO && s.Label != nil {
+						if !allInnerLabels[s.Label.Name] {
+							return true
+						}
+						if targetIdx, isTop := topLabels[s.Label.Name]; isTop {
+							return advanced || alwaysAdvancesOrExits(loop.Body.List[targetIdx:])
+						}
+						return false
 					}
 				case *ast.IfStmt:
 					if advanced {
@@ -3618,6 +3712,368 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 		if alwaysAdvancesOrExits(loop.Body.List) {
 			return sourceLoopPlan{}, true
 		}
+	}
+	return sourceLoopPlan{}, false
+}
+
+// collectNonNegGuardedVars returns the set of integer variables guarded by a
+// preceding `if v < 0 { return/break }` in a block inside body (Rule L5).
+func collectNonNegGuardedVars(body *ast.BlockStmt, info *types.Info) map[types.Object]bool {
+	out := make(map[types.Object]bool)
+	if body == nil || info == nil {
+		return out
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		blk, ok := n.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+		for _, st := range blk.List {
+			ifStmt, ok := st.(*ast.IfStmt)
+			if !ok || ifStmt.Else != nil || !blockAlwaysExitsLoop(ifStmt.Body) {
+				continue
+			}
+			if obj, ok := isNegativeIndexGuard(ifStmt.Cond, info); ok && obj != nil {
+				out[obj] = true
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// isUTF8DecodeSizeObj reports whether sizeObj is assigned as the width result
+// of unicode/utf8.DecodeRune* or DecodeLastRune* inside body (Rule L4).
+func isUTF8DecodeSizeObj(body *ast.BlockStmt, info *types.Info, sizeObj types.Object) bool {
+	if body == nil || info == nil || sizeObj == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || len(as.Lhs) != 2 || len(as.Rhs) != 1 {
+			return true
+		}
+		id, ok := unparen(as.Lhs[1]).(*ast.Ident)
+		if !ok || (info.Defs[id] != sizeObj && info.Uses[id] != sizeObj) {
+			return true
+		}
+		call, ok := unparen(as.Rhs[0]).(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var fnObj *types.Func
+		switch fun := unparen(call.Fun).(type) {
+		case *ast.SelectorExpr:
+			fnObj, _ = info.Uses[fun.Sel].(*types.Func)
+		case *ast.Ident:
+			fnObj, _ = info.Uses[fun].(*types.Func)
+		}
+		if fnObj == nil || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "unicode/utf8" {
+			return true
+		}
+		switch fnObj.Name() {
+		case "DecodeRune", "DecodeRuneInString", "DecodeLastRune", "DecodeLastRuneInString":
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// planPositiveVariableStepLoop proves termination of `for i := 0; i < bound; i += step`
+// when step is proven >= 1 by a dominating guard (such as `if n < 1 { panic(...) }`
+// in slices.Chunk).
+func planPositiveVariableStepLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || loopHasInternalGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	postAs, ok := loop.Post.(*ast.AssignStmt)
+	if !ok || postAs.Tok != token.ADD_ASSIGN || len(postAs.Lhs) != 1 || len(postAs.Rhs) != 1 {
+		return sourceLoopPlan{}, false
+	}
+	idxID, ok := unparen(postAs.Lhs[0]).(*ast.Ident)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	idxObj := info.Uses[idxID]
+	if idxObj == nil || !isInteger(idxObj.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	stepID, ok := unparen(postAs.Rhs[0]).(*ast.Ident)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	stepObj := info.Uses[stepID]
+	if stepObj == nil || !isInteger(stepObj.Type()) || stepObj == idxObj {
+		return sourceLoopPlan{}, false
+	}
+	if boundMutatedOrAddressed(loop.Body, functionBody, info, stepObj) {
+		return sourceLoopPlan{}, false
+	}
+	if !hasDominatingPositiveInitOrGuard(loop, functionBody, info, stepObj, false) {
+		return sourceLoopPlan{}, false
+	}
+	if !bodyOnlyMonotonicallyAdvances(loop.Body, info, idxObj, true) {
+		return sourceLoopPlan{}, false
+	}
+	cond, ok := extractIndexComparison(loop.Cond, info, idxObj)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	lhs, rhs, op := unparen(cond.X), unparen(cond.Y), cond.Op
+	if id, ok := lhs.(*ast.Ident); !ok || info.Uses[id] != idxObj {
+		if id, ok := rhs.(*ast.Ident); !ok || info.Uses[id] != idxObj {
+			return sourceLoopPlan{}, false
+		}
+		rhs = lhs
+		op = reverseComparison(op)
+	}
+	if op != token.LSS {
+		return sourceLoopPlan{}, false
+	}
+	if _, isConst := constantInteger(rhs, info); isConst {
+		return sourceLoopPlan{}, true
+	}
+	if seqObj, isSeq := sequenceLengthBoundObject(rhs, info); isSeq {
+		if !loopWritesObjectOnContinuingPath(loop.Body, info, seqObj) && !objectEscapesOrGo(functionBody, info, seqObj) {
+			return sourceLoopPlan{}, true
+		}
+	}
+	if bID, ok := rhs.(*ast.Ident); ok {
+		if bObj := info.Uses[bID]; bObj != nil && bObj != idxObj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
+			return sourceLoopPlan{}, true
+		}
+	}
+	return sourceLoopPlan{}, false
+}
+
+// planGuardedShrinkingTailLoop proves Rule L2: loops with header `len(s) > 0`
+// or `s != ""` where every continuing path strictly shrinks `s` either via:
+//   - a guarded `s = s[i:]` dominated by `if i == 0 { return/break }` (time.ParseDuration),
+//   - a utf8.DecodeRune*/DecodeLastRune* width subslice `s = s[size:]` / `s = s[:len(s)-size]` (Rule L4), or
+//   - a pure tail-returning call `..., s = fn(s, ...)` / `..., rem, err := fn(s, ...); if err != nil { return }; s = rem`
+//     (strconv.QuotedPrefix/Unquote, filepath.Match).
+func planGuardedShrinkingTailLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Cond == nil || loop.Post != nil || loop.Body == nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	// Collect candidate sequence variables from loop.Cond (s != "" or len(s) > 0).
+	var seqObjs []types.Object
+	seenSeq := make(map[types.Object]bool)
+	ast.Inspect(loop.Cond, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := info.Uses[id]
+		if obj == nil || seenSeq[obj] || !isLenSequenceType(obj.Type()) {
+			return true
+		}
+		if condImpliesSeqNonEmpty(loop.Cond, info, obj) {
+			seenSeq[obj] = true
+			seqObjs = append(seqObjs, obj)
+		}
+		return true
+	})
+	for _, seqObj := range seqObjs {
+		if objectEscapesOrGo(functionBody, info, seqObj) {
+			continue
+		}
+		// Reject if any assignment to seqObj could grow it (e.g. append or string +).
+		mayGrow := false
+		ast.Inspect(loop.Body, func(n ast.Node) bool {
+			if mayGrow {
+				return false
+			}
+			as, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for i, lhs := range as.Lhs {
+				id, ok := unparen(lhs).(*ast.Ident)
+				if !ok || info.Uses[id] != seqObj {
+					continue
+				}
+				if i < len(as.Rhs) {
+					rhs := unparen(as.Rhs[i])
+					if _, isAppend := exprIsBuiltinCall(rhs, info, "append"); isAppend {
+						mayGrow = true
+						return false
+					}
+					if bin, ok := rhs.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
+						mayGrow = true
+						return false
+					}
+				}
+			}
+			return true
+		})
+		if mayGrow {
+			continue
+		}
+
+		// Scan top-level statements in loop.Body for guarded shrink or tail call.
+		positiveIdx := make(map[types.Object]bool)
+		tailFromCall := make(map[types.Object]bool)
+		shrunk := false
+		continueBeforeShrink := false
+		for _, st := range loop.Body.List {
+			if !shrunk && stmtHasContinue(st) {
+				// Allow `continue` after shrink, reject before.
+				continueBeforeShrink = true
+				break
+			}
+			switch s := st.(type) {
+			case *ast.IfStmt:
+				if s.Else == nil && blockAlwaysExitsLoop(s.Body) {
+					// Record `if i == 0 { return/break }` or `if i <= 0 { return/break }`.
+					ast.Inspect(s.Cond, func(n ast.Node) bool {
+						if id, ok := n.(*ast.Ident); ok {
+							if v := info.Uses[id]; v != nil && isInteger(v.Type()) && condImpliesVarNonPositive(s.Cond, info, v) {
+								positiveIdx[v] = true
+							}
+						}
+						return true
+					})
+				}
+			case *ast.AssignStmt:
+				// Track multi-return calls taking seqObj: `..., rem, err := fn(seqObj, ...)`.
+				if len(s.Rhs) == 1 {
+					if call, ok := unparen(s.Rhs[0]).(*ast.CallExpr); ok && callTakesSequenceArg(call, seqObj, info) {
+						for _, lhs := range s.Lhs {
+							id, ok := unparen(lhs).(*ast.Ident)
+							if !ok {
+								continue
+							}
+							obj := info.Defs[id]
+							if obj == nil {
+								obj = info.Uses[id]
+							}
+							if obj == nil {
+								continue
+							}
+							if obj == seqObj {
+								shrunk = true
+							} else if types.Identical(types.Unalias(obj.Type()), types.Unalias(seqObj.Type())) {
+								tailFromCall[obj] = true
+							}
+						}
+					}
+				}
+				if len(s.Lhs) == 1 && len(s.Rhs) == 1 {
+					if id, ok := unparen(s.Lhs[0]).(*ast.Ident); ok && info.Uses[id] == seqObj {
+						rhs := unparen(s.Rhs[0])
+						if isShrinkingSliceExpr(rhs, seqObj, info) {
+							shrunk = true
+						} else if sl, ok := rhs.(*ast.SliceExpr); ok {
+							if xid, ok := unparen(sl.X).(*ast.Ident); ok && info.Uses[xid] == seqObj {
+								if sl.Low != nil {
+									if lid, ok := unparen(sl.Low).(*ast.Ident); ok {
+										lo := info.Uses[lid]
+										if positiveIdx[lo] || isUTF8DecodeSizeObj(loop.Body, info, lo) {
+											shrunk = true
+										}
+									}
+								}
+								if sl.High != nil {
+									if bin, ok := unparen(sl.High).(*ast.BinaryExpr); ok && bin.Op == token.SUB {
+										if xSeq, ok := sequenceLengthBoundObject(bin.X, info); ok && xSeq == seqObj {
+											if rid, ok := unparen(bin.Y).(*ast.Ident); ok {
+												ro := info.Uses[rid]
+												if positiveIdx[ro] || isUTF8DecodeSizeObj(loop.Body, info, ro) {
+													shrunk = true
+												}
+											}
+										}
+									}
+								}
+							}
+						} else if rid, ok := rhs.(*ast.Ident); ok && tailFromCall[info.Uses[rid]] {
+							shrunk = true
+						}
+					}
+				}
+			}
+			if shrunk {
+				break
+			}
+		}
+		if shrunk && !continueBeforeShrink {
+			return sourceLoopPlan{}, true
+		}
+	}
+	return sourceLoopPlan{}, false
+}
+
+// planSumOfCursorsLoop proves Rule L3: a headerless `for {}` carrying two
+// monotonic cursors (c1 <= b1, c2 <= b2) that advance under `c < b` guards
+// with an unconditional `if ... { break/return }` exit (such as filepath.Rel).
+func planSumOfCursorsLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Init != nil || loop.Cond != nil || loop.Post != nil ||
+		loop.Body == nil || loopHasGoto(loop.Body) || stmtHasContinue(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	type cursorPair struct {
+		cursor types.Object
+		bound  types.Object
+	}
+	var pairs []cursorPair
+	seenCursor := make(map[types.Object]bool)
+	hasExitGuard := false
+	for _, st := range loop.Body.List {
+		ifStmt, ok := st.(*ast.IfStmt)
+		if !ok || ifStmt.Else != nil {
+			continue
+		}
+		if blockAlwaysExitsLoop(ifStmt.Body) {
+			hasExitGuard = true
+			continue
+		}
+		// Match `if c < b { c++ }`.
+		if len(ifStmt.Body.List) != 1 {
+			continue
+		}
+		inc, ok := ifStmt.Body.List[0].(*ast.IncDecStmt)
+		if !ok || inc.Tok != token.INC {
+			continue
+		}
+		cid, ok := unparen(inc.X).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		cObj := info.Uses[cid]
+		if cObj == nil || !isInteger(cObj.Type()) || seenCursor[cObj] {
+			continue
+		}
+		bin, ok := unparen(ifStmt.Cond).(*ast.BinaryExpr)
+		if !ok || bin.Op != token.LSS {
+			continue
+		}
+		lx, ok1 := unparen(bin.X).(*ast.Ident)
+		rx, ok2 := unparen(bin.Y).(*ast.Ident)
+		if !ok1 || !ok2 || info.Uses[lx] != cObj {
+			continue
+		}
+		bObj := info.Uses[rx]
+		if bObj == nil || bObj == cObj || !isInteger(bObj.Type()) {
+			continue
+		}
+		if boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
+			continue
+		}
+		if !bodyOnlyMonotonicallyAdvances(loop.Body, info, cObj, true) {
+			continue
+		}
+		seenCursor[cObj] = true
+		pairs = append(pairs, cursorPair{cursor: cObj, bound: bObj})
+	}
+	if hasExitGuard && len(pairs) >= 2 {
+		return sourceLoopPlan{}, true
 	}
 	return sourceLoopPlan{}, false
 }

@@ -1007,7 +1007,20 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			}
 		}
 	}
+	irMutated := foldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0
 	if refineInlineSubprogramsIR(moduleIR, inlineEntrySet, pkg.TypesSizes) > 0 {
+		irMutated = true
+	}
+	if foldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
+		irMutated = true
+	}
+	if foldClosedWorldInterfaceOpsIR(moduleIR) > 0 {
+		irMutated = true
+	}
+	if pruneDeadBranchesIR(moduleIR, inlineEntrySet, nil) > 0 {
+		irMutated = true
+	}
+	if irMutated {
 		moduleIR.Proofs = nil
 		for _, fn := range moduleIR.Functions {
 			if fn == nil {
@@ -1167,6 +1180,34 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	globalData, err := planGlobalDataFromModuleIR(packageSources, moduleIR, packageModifiedGlobals, compiler.sourcePackagePath)
 	if err != nil {
 		return nil, err
+	}
+	if pruneDeadBranchesIR(moduleIR, inlineEntrySet, globalData) > 0 {
+		moduleIR.Proofs = nil
+		for _, fn := range moduleIR.Functions {
+			if fn == nil {
+				continue
+			}
+			for _, blk := range fn.Blocks {
+				if blk == nil {
+					continue
+				}
+				for _, inst := range blk.Instructions {
+					if inst != nil {
+						inst.Reads = nil
+						inst.Writes = nil
+					}
+				}
+			}
+			populateIRMemoryRefs(moduleIR, fn)
+		}
+		regionEffects, err = ComputeEffectSummaries(moduleIR)
+		if err != nil {
+			return nil, err
+		}
+		escapeSummaries, err = ComputeEscapeSummariesIR(moduleIR)
+		if err != nil {
+			return nil, err
+		}
 	}
 	globalSections := globalData.sectionsForUsedGlobals()
 	async, err := compileAsyncSitesIR(moduleIR, packageSources, compiler.sourcePackagePath, kind, resources, mapSpecs)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"path/filepath"
 	"sort"
 
 	"github.com/cilium/ebpf"
@@ -19,7 +20,8 @@ const (
 	scratchFrameBudget        = 480
 	scratchLocalStackBudget   = 256
 	scratchPromoteThreshold   = 128
-	scratchSmallAllocMinBytes = 32
+	scratchSmallAllocMinBytes = 64
+	scratchTinyAllocMinBytes  = 16
 	maxScratchpadValueSize    = 32 << 10
 )
 
@@ -128,6 +130,64 @@ func affineUpperBoundIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) (int6
 	return 0, false
 }
 
+// allocHasDynamicLowSubsliceIR reports whether a non-escaping local IROpAlloc
+// feeds any IROpSlice instruction with a non-constant low index. Linux 5.15's
+// verifier rejects variable-offset stack pointers (`R_fp + R_off`), whereas
+// promoted per-CPU scratchpad slots (`PTR_TO_MAP_VALUE + R_off`) are accepted.
+func allocHasDynamicLowSubsliceIR(module *ModuleIR, fn *FunctionIR, alloc *InstructionIR) bool {
+	if fn == nil || alloc == nil || alloc.ID == NoValue {
+		return false
+	}
+	isRoot := module != nil && module.Entry != nil && fn.PkgPath == module.Entry.PkgPath
+	fnDir := ""
+	if isRoot && fn.Source != nil && fn.Source.Fset != nil && fn.Pos.IsValid() {
+		if f := fn.Source.Fset.File(fn.Pos); f != nil {
+			fnDir = filepath.Dir(filepath.Clean(f.Name()))
+		}
+	}
+	seen := make(map[ValueID]bool)
+	queue := []ValueID{alloc.ID}
+	seen[alloc.ID] = true
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		v := fn.Value(id)
+		if v == nil {
+			continue
+		}
+		for _, u := range v.Users {
+			if u == nil {
+				continue
+			}
+			switch u.Operation {
+			case IROpSlice:
+				if len(u.Args) >= 2 && u.Args[0] == id && u.Args[1] != NoValue {
+					if _, isConst := constantInt64IR(fn, u.Args[1]); !isConst {
+						if !isRoot {
+							return true
+						}
+						if fnDir != "" && u.Position.IsValid() && fn.Source != nil && fn.Source.Fset != nil {
+							if uf := fn.Source.Fset.File(u.Position); uf != nil && filepath.Dir(filepath.Clean(uf.Name())) != fnDir {
+								return true
+							}
+						}
+					}
+				}
+				if u.ID != NoValue && !seen[u.ID] {
+					seen[u.ID] = true
+					queue = append(queue, u.ID)
+				}
+			case IROpFieldAddr, IROpIndexAddr, IROpConvert, IROpChangeType, IROpPhi:
+				if u.ID != NoValue && !seen[u.ID] {
+					seen[u.ID] = true
+					queue = append(queue, u.ID)
+				}
+			}
+		}
+	}
+	return false
+}
+
 // planLargeLocalScratchpadsWithMapsIR plans compiler-managed backing for
 // non-escaping large locals directly from the canonical module representation.
 func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scratchpadCompilation, error) {
@@ -161,6 +221,7 @@ func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scr
 		size        int
 		alignment   int
 		isAggregate bool
+		hasDynLow   bool
 	}
 	for _, function := range module.Functions {
 		if function == nil {
@@ -182,7 +243,7 @@ func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scr
 					continue
 				}
 				var size, alignment int64
-				var isAggregate bool
+				var isAggregate, hasDynLow bool
 				if allocation.Operation == IROpAlloc {
 					pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
 					if !ok || !isMemoryType(pointer.Elem()) || !pointerDoesNotEscapeIR(module, function, allocation) {
@@ -194,12 +255,13 @@ func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scr
 					case *types.Array, *types.Struct:
 						isAggregate = true
 					}
+					hasDynLow = allocHasDynamicLowSubsliceIR(module, function, allocation)
 				} else {
 					if len(allocation.Args) < 2 || !pointerDoesNotEscapeIR(module, function, allocation) {
 						continue
 					}
 					slice, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
-					if !ok || !isMemoryType(slice.Elem()) {
+					if !ok || !isScratchpadSliceElementType(slice.Elem()) {
 						continue
 					}
 					capID := allocation.Args[1]
@@ -229,7 +291,7 @@ func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scr
 				}
 				localStackBytes = (localStackBytes+alignment-1)/alignment*alignment + size
 				candidates = append(candidates, localCandidate{
-					allocation: allocation, size: int(size), alignment: int(alignment), isAggregate: isAggregate,
+					allocation: allocation, size: int(size), alignment: int(alignment), isAggregate: isAggregate, hasDynLow: hasDynLow,
 				})
 			}
 		}
@@ -244,20 +306,22 @@ func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scr
 		remaining := localStackBytes
 		if allowMaps {
 			for _, c := range ordered {
-				if c.size >= scratchPromoteThreshold {
+				if c.hasDynLow || c.size >= scratchPromoteThreshold {
 					promote[c.allocation] = true
 					remaining -= int64(c.size)
 				}
 			}
-			for _, c := range ordered {
-				if remaining <= scratchLocalStackBudget {
-					break
+			for _, minBytes := range []int{scratchSmallAllocMinBytes, scratchTinyAllocMinBytes} {
+				for _, c := range ordered {
+					if remaining <= scratchLocalStackBudget {
+						break
+					}
+					if promote[c.allocation] || c.size < minBytes || !c.isAggregate {
+						continue
+					}
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
 				}
-				if promote[c.allocation] || c.size < scratchSmallAllocMinBytes || !c.isAggregate {
-					continue
-				}
-				promote[c.allocation] = true
-				remaining -= int64(c.size)
 			}
 		} else {
 			for _, c := range ordered {
@@ -267,15 +331,17 @@ func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*scr
 				}
 			}
 			if localStackBytes > scratchFrameBudget {
-				for _, c := range ordered {
-					if remaining <= scratchLocalStackBudget {
-						break
+				for _, minBytes := range []int{scratchSmallAllocMinBytes, scratchTinyAllocMinBytes} {
+					for _, c := range ordered {
+						if remaining <= scratchLocalStackBudget {
+							break
+						}
+						if promote[c.allocation] || c.size < minBytes || !c.isAggregate {
+							continue
+						}
+						promote[c.allocation] = true
+						remaining -= int64(c.size)
 					}
-					if promote[c.allocation] || c.size < scratchSmallAllocMinBytes || !c.isAggregate {
-						continue
-					}
-					promote[c.allocation] = true
-					remaining -= int64(c.size)
 				}
 			}
 		}

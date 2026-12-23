@@ -24,7 +24,7 @@ const (
 	// MaxCallDepth is the maximum subprogram call depth accepted by the compiler.
 	MaxCallDepth = 8
 	// MaxFunctions is the maximum number of functions in one compiled call graph.
-	MaxFunctions = 64
+	MaxFunctions = 256
 	maxCallDepth = MaxCallDepth
 	maxFunctions = MaxFunctions
 )

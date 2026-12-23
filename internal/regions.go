@@ -802,6 +802,8 @@ func populateIRMemoryRefs(module *ModuleIR, function *FunctionIR) {
 	resolver := memoryRegionResolver{module: module, sizes: sizes}
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
+			instruction.Reads = nil
+			instruction.Writes = nil
 			reads, writes := instructionMemoryOperandsIR(instruction)
 			for _, value := range reads {
 				ref := resolver.referenceIR(function, value)
