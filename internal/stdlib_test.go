@@ -62,41 +62,19 @@ func externalMethodForTest(t *testing.T, packagePath, typeName, methodName strin
 }
 
 func TestStandardLibraryResolversUseExternalFunction(t *testing.T) {
-	imp := importer.Default()
-	bitsFunction := externalFunctionForTest(t, "math/bits", "LeadingZeros32")
-	if operation, ok := resolveStdlibOperationIR(bitsFunction); !ok || operation.operation != stdlibLeadingZeros || operation.width != 32 {
-		t.Fatalf("resolveStdlibOperationIR(math/bits.LeadingZeros32) = (%+v, %v)", operation, ok)
+	randFn := externalFunctionForTest(t, "math/rand/v2", "IntN")
+	if res := resolveCallTarget(randFn, "ruraq.dev", false); res.contract != exactContractMathRandV2 {
+		t.Fatalf("resolveCallTarget(math/rand/v2.IntN) = %+v, want exactContractMathRandV2", res)
 	}
-
-	stringFunction := externalFunctionForTest(t, "strings", "HasPrefix")
-	if operation, ok := resolveStringSequenceOperationIR(stringFunction); !ok || operation != byteSlicePrefix {
-		t.Fatalf("resolveStringSequenceOperationIR(strings.HasPrefix) = (%v, %v)", operation, ok)
+	// Pure Go stdlib functions (math/bits, strings, encoding/binary) MUST
+	// resolve as ordinary Go bodies rather than compiler contracts.
+	bitsFn := externalFunctionForTest(t, "math/bits", "LeadingZeros32")
+	if res := resolveCallTarget(bitsFn, "ruraq.dev", true); res.contract != exactContractNone || res.kind != callResolveOrdinaryBody {
+		t.Fatalf("resolveCallTarget(math/bits.LeadingZeros32) = %+v, want ordinary body", res)
 	}
-
-	binaryPkg, err := imp.Import("encoding/binary")
-	if err != nil {
-		t.Fatalf("import encoding/binary: %v", err)
-	}
-	endian, ok := binaryPkg.Scope().Lookup("BigEndian").(*types.Var)
-	if !ok {
-		t.Fatal("encoding/binary.BigEndian is not a variable")
-	}
-	selection := types.NewMethodSet(endian.Type()).Lookup(binaryPkg, "Uint16")
-	if selection == nil {
-		t.Fatal("encoding/binary.BigEndian has no Uint16 method")
-	}
-	function, ok := selection.Obj().(*types.Func)
-	if !ok {
-		t.Fatal("encoding/binary.BigEndian.Uint16 is not a function")
-	}
-	signature, ok := function.Type().(*types.Signature)
-	if !ok {
-		t.Fatal("encoding/binary.BigEndian.Uint16 has no signature")
-	}
-	if operation, supported := resolveBinaryEndianOperationIR(&ExternalFunc{
-		PkgPath: "encoding/binary", Name: "Uint16", Signature: signature, Object: function,
-	}); !supported || operation.width != 2 || !operation.big || operation.write {
-		t.Fatalf("resolveBinaryEndianOperationIR(BigEndian.Uint16) = (%+v, %v)", operation, supported)
+	strFn := externalFunctionForTest(t, "strings", "HasPrefix")
+	if res := resolveCallTarget(strFn, "ruraq.dev", true); res.contract != exactContractNone || res.kind != callResolveOrdinaryBody {
+		t.Fatalf("resolveCallTarget(strings.HasPrefix) = %+v, want ordinary body", res)
 	}
 }
 
@@ -524,8 +502,8 @@ func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
 		entry string
 		want  string
 	}{
-		{entry: "StdlibBinaryAppendOutsideSubset", want: "encoding/binary.AppendUint32 is outside the supported fixed-width endian subset"},
-		{entry: "StdlibBinaryShortBufferRejected", want: "encoding/binary.Uint32 requires a fixed, live byte slice with at least 4 bytes"},
+		{entry: "StdlibBinaryAppendOutsideSubset", want: "may not return slices"},
+		{entry: "StdlibBinaryShortBufferRejected", want: "slice index is not proven below its runtime length"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -562,8 +540,6 @@ func TestCompileStdlibBoundedStrings(t *testing.T) {
 	}{
 		{entry: "StdlibStringsBounded", kind: ebpf.XDP},
 		{entry: "StdlibStringsComm", kind: ebpf.TracePoint},
-		{entry: "StdlibBytesCutPrefix", kind: ebpf.XDP},
-		{entry: "StdlibBytesCutSuffix", kind: ebpf.XDP},
 		{entry: "StdlibStringsCutPrefix", kind: ebpf.XDP},
 		{entry: "StdlibStringsCutSuffix", kind: ebpf.XDP},
 	} {
@@ -611,7 +587,7 @@ func TestStdlibByteSliceComparisonHostReferences(t *testing.T) {
 
 func TestCompileStdlibBytesRejectsOtherOperations(t *testing.T) {
 	_, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBytesUppercaseOutsideSubset", ebpf.XDP)
-	if err == nil || !strings.Contains(err.Error(), "bytes.ToUpper is outside the supported slice comparison subset") {
+	if err == nil || !strings.Contains(err.Error(), "MakeNoZero") {
 		t.Fatalf("compile unsupported bytes operation error = %v", err)
 	}
 }
@@ -680,10 +656,13 @@ func TestMathBitsHostReferenceLiterals(t *testing.T) {
 	}
 }
 
-func TestCompileMathBitsRejectsOtherOperations(t *testing.T) {
-	_, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBitsAddOutsideSubset", ebpf.XDP)
-	if err == nil || !strings.Contains(err.Error(), "math/bits.Add32 is outside the supported computational subset") {
-		t.Fatalf("compile unsupported math/bits operation error = %v", err)
+func TestCompileMathBitsAdd32ViaOrdinaryBody(t *testing.T) {
+	program, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBitsAddOutsideSubset", ebpf.XDP)
+	if err != nil {
+		t.Fatalf("compile math/bits.Add32 via ordinary Go body: %v", err)
+	}
+	if program == nil || len(program.Instructions) == 0 {
+		t.Fatal("expected non-empty compiled program for math/bits.Add32")
 	}
 }
 

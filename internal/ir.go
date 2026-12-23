@@ -318,19 +318,150 @@ type InstructionIR struct {
 	Writes    []MemoryRef
 }
 
+type callResolutionKind uint8
+
+const (
+	callResolveOrdinaryBody callResolutionKind = iota
+	callResolveMandatoryBoundary
+	callResolveNecessarySpecialization
+	callResolveUnavailableExternal
+)
+
+type exactCallContract uint8
+
+const (
+	// exactContractNone denotes an ordinary Go call compiled from its reachable SSA body.
+	exactContractNone exactCallContract = iota
+	// exactContractCompilerIntrinsic binds ruraq.dev kernel helpers, kfuncs, maps, and context methods.
+	exactContractCompilerIntrinsic
+	// exactContractSemanticOp binds sync/atomic, sync.Mutex, and time.AfterFunc concurrency/memory boundaries.
+	exactContractSemanticOp
+	// exactContractMathRandV2 binds math/rand/v2 to bpf_get_prandom_u32 (kernel PRNG boundary).
+	exactContractMathRandV2
+	// exactContractTimeStdlib binds time.Now and monotonic clock ops to bpf_ktime_get_ns (kernel clock boundary).
+	exactContractTimeStdlib
+	// exactContractSlog binds log/slog to BPF ringbuf/trace observability output.
+	exactContractSlog
+	// exactContractContextBackground binds context.Background as the static sentinel for slog.LogAttrs.
+	exactContractContextBackground
+	// exactContractUnsafe binds unsafe pointer/slice/string compiler primitives.
+	exactContractUnsafe
+	// exactContractMathFloatBits binds math.Float32bits/Float64bits unsafe bit-reinterpretation leaves.
+	exactContractMathFloatBits
+	// exactContractWriteString binds io.WriteString for *ruraq.KernelSocket (bpf_ksock_send leaf).
+	exactContractWriteString
+	// exactContractByteAlgLeaf binds bodyless Go assembly leaves in internal/bytealg.
+	exactContractByteAlgLeaf
+	// exactContractErrorsIs binds errors.Is whose Go 1.27 body invokes internal/reflectlite reflection.
+	exactContractErrorsIs
+	// exactContractFNV binds hash/fnv constructors whose Go 1.27 bodies heap-allocate escaping hash.Hash interfaces.
+	exactContractFNV
+	// exactContractNetip binds net/netip value-type constructors/methods backed by unique.Handle and ruraq ABI types.
+	exactContractNetip
+)
+
+type callResolution struct {
+	kind     callResolutionKind
+	contract exactCallContract
+	reason   string
+}
+
+func (r callResolution) visitsBody() bool {
+	return r.kind == callResolveOrdinaryBody
+}
+
+func (r callResolution) isNonRetainingContract() bool {
+	switch r.contract {
+	case exactContractMathRandV2,
+		exactContractTimeStdlib,
+		exactContractSlog,
+		exactContractContextBackground,
+		exactContractMathFloatBits,
+		exactContractByteAlgLeaf,
+		exactContractErrorsIs,
+		exactContractFNV,
+		exactContractNetip:
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveCallTarget is the single per-target call classification shared across
+// SSA discovery, MIR edge construction, escape analysis, semantic validation,
+// and backend lowering. It binds only physically irreducible kernel, runtime,
+// and bodyless-leaf boundaries and never rejects or skips ordinary Go bodies
+// based on package path alone.
+func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody bool) callResolution {
+	if external == nil {
+		return callResolution{kind: callResolveOrdinaryBody}
+	}
+	if isCompilerIntrinsic(external, ruraqPackagePath) {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractCompilerIntrinsic}
+	}
+	if _, ok := resolveSemanticOperationIR(external); ok {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSemanticOp}
+	}
+	if external.PkgPath == "context" && external.Name == "Background" {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractContextBackground}
+	}
+	if _, ok := resolveMathRandV2OperationIR(external); ok {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractMathRandV2}
+	}
+	if _, ok := resolveTimeStdlibOperationIR(external); ok {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractTimeStdlib}
+	}
+	if isSlogAttrConstructorIR(external) {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSlog}
+	}
+	if _, ok := resolveSlogOperationIR(external); ok {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSlog}
+	}
+	if isUnsafeFunctionIR(external) {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractUnsafe}
+	}
+	if isMathFloatBitsFunction(external.Object) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractMathFloatBits}
+	}
+	if isWriteString(external) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractWriteString}
+	}
+	if _, ok := resolveByteAlgLeafIR(external); ok {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractByteAlgLeaf}
+	}
+	if isErrorsIsFunctionIR(external) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractErrorsIs}
+	}
+	if fnvWidthIR(external) != 0 {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractFNV}
+	}
+	if _, ok := resolveNetipOperationIR(external); ok {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractNetip}
+	}
+	if hasBody {
+		return callResolution{kind: callResolveOrdinaryBody}
+	}
+	return callResolution{
+		kind:   callResolveUnavailableExternal,
+		reason: "declaration has no Go SSA body or exact compiler contract",
+	}
+}
+
 type CallCommonIR struct {
-	IsInvoke        bool
-	Value           ValueID
-	Method          *types.Func
-	CallSignature   *types.Signature
-	TypeArgs        []types.Type
-	StaticCallee    *FunctionIR
-	StaticExt       *ExternalFunc
-	StaticTargets   []*FunctionIR
-	ExternalTargets []*ExternalFunc
-	Builtin         string
-	Args            []ValueID
-	Pos             token.Pos
+	IsInvoke          bool
+	Value             ValueID
+	Method            *types.Func
+	CallSignature     *types.Signature
+	TypeArgs          []types.Type
+	StaticCallee      *FunctionIR
+	StaticExt         *ExternalFunc
+	StaticResolution  callResolution
+	StaticTargets     []*FunctionIR
+	ExternalTargets   []*ExternalFunc
+	TargetResolutions []callResolution
+	Builtin           string
+	Args              []ValueID
+	Pos               token.Pos
 }
 
 type PhiEdgeIR struct {
@@ -549,7 +680,7 @@ func BuildModuleIR(functions []*ssa.Function, sources sourcePackageMap, sourcePa
 // operations and call graph. The reduced form is used for package-global write
 // discovery and must not be passed to lowering.
 func buildModuleIRWithOptions(functions []*ssa.Function, sources sourcePackageMap, sourcePackagePath string, skipMemoryRefs bool) (*ModuleIR, error) {
-	module, _, err := buildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, skipMemoryRefs)
+	module, _, err := buildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, skipMemoryRefs, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -567,10 +698,14 @@ func buildModuleIRWithOptions(functions []*ssa.Function, sources sourcePackageMa
 }
 
 func buildModuleIRFrontend(functions []*ssa.Function, sources sourcePackageMap, sourcePackagePath string) (*ModuleIR, *moduleIRBuilder, error) {
-	return buildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, false)
+	return buildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, false, nil)
 }
 
-func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourcePackageMap, sourcePackagePath string, skipMemoryRefs bool) (*ModuleIR, *moduleIRBuilder, error) {
+func buildModuleIRFrontendWithAliases(functions []*ssa.Function, sources sourcePackageMap, sourcePackagePath string, aliases map[*ssa.Function]*ssa.Function) (*ModuleIR, *moduleIRBuilder, error) {
+	return buildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, false, aliases)
+}
+
+func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourcePackageMap, sourcePackagePath string, skipMemoryRefs bool, aliases map[*ssa.Function]*ssa.Function) (*ModuleIR, *moduleIRBuilder, error) {
 	if len(functions) == 0 || functions[0] == nil {
 		return nil, nil, FormatError("ruraq: cannot build compiler IR without an entry function")
 	}
@@ -617,6 +752,11 @@ func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourceP
 		builder.values[function] = make(map[ssa.Value]ValueID)
 		builder.instructions[function] = make(map[ssa.Instruction]*InstructionIR)
 		module.Functions = append(module.Functions, function)
+	}
+	for oldFn, newFn := range aliases {
+		if fnIR := builder.functions[newFn]; fnIR != nil {
+			builder.functions[oldFn] = fnIR
+		}
 	}
 	for _, function := range module.Functions {
 		source := builder.sources[function]
@@ -1295,11 +1435,19 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 			if edge.Callee != nil {
 				callIR.Call.StaticTargets = appendUniqueFunctionIR(callIR.Call.StaticTargets, edge.Callee)
 			} else {
-				callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, externalFunctionIR(target.function))
+				ext := externalFunctionIR(target.function)
+				prevLen := len(callIR.Call.ExternalTargets)
+				callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, ext)
+				if len(callIR.Call.ExternalTargets) > prevLen {
+					callIR.Call.TargetResolutions = append(callIR.Call.TargetResolutions, resolveCallTarget(ext, builder.module.SourcePackagePath, false))
+				}
 			}
 		}
 		if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
 			callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
+			callIR.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
+		} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
+			callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
 		}
 		return nil
 	}
@@ -1320,11 +1468,19 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 			if edge.Callee != nil {
 				callIR.Call.StaticTargets = appendUniqueFunctionIR(callIR.Call.StaticTargets, edge.Callee)
 			} else {
-				callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, externalFunctionIR(target))
+				ext := externalFunctionIR(target)
+				prevLen := len(callIR.Call.ExternalTargets)
+				callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, ext)
+				if len(callIR.Call.ExternalTargets) > prevLen {
+					callIR.Call.TargetResolutions = append(callIR.Call.TargetResolutions, resolveCallTarget(ext, builder.module.SourcePackagePath, false))
+				}
 			}
 		}
 		if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
 			callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
+			callIR.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
+		} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
+			callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
 		}
 		return nil
 	}
@@ -1333,8 +1489,13 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 		return nil // Builtins and compiler intrinsics are resolved by later passes.
 	}
 	external := externalFunctionIR(callee)
-	if isEncodingBinaryFunction(external) || isMathFloatBitsFunction(callee.Object()) || isErrorsFunction(external) || isNetipFunction(external) {
-		return nil // Fixed-width endian, error, and netip operations are lowered directly.
+	hasBody := len(callee.Blocks) != 0 || builder.functionForSSA(callee) != nil
+	res := resolveCallTarget(external, builder.module.SourcePackagePath, hasBody)
+	if callIR := builder.instructionForSSA(caller, instruction); callIR != nil && callIR.Call != nil {
+		callIR.Call.StaticResolution = res
+	}
+	if !res.visitsBody() {
+		return nil // Mandatory boundary or exact specialization is lowered directly.
 	}
 	closure, _ := common.Value.(*ssa.MakeClosure)
 	if _, err := appendIRCallEdge(builder, caller, instruction, kind, callee, arguments, closureBindings(closure)); err != nil {
@@ -3130,7 +3291,7 @@ func canInlineCalleeIR(caller, callee *FunctionIR, callSiteCount int, recursive 
 	if insns == 0 {
 		return false
 	}
-	if insns > 24 && !(callSiteCount == 1 && insns <= 48) {
+	if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
 		return false
 	}
 	return estimateFunctionStackIR(caller, sizes)+estimateFunctionStackIR(callee, sizes) <= 384
@@ -3222,18 +3383,24 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 
 		passInlined := 0
 		for _, caller := range module.Functions {
-			if caller == nil || inlinesPerCaller[caller] >= maxInlinesPerCaller {
+			if caller == nil {
 				continue
 			}
-			for inlinesPerCaller[caller] < maxInlinesPerCaller {
+			leafInlines := 0
+			for inlinesPerCaller[caller] < maxInlinesPerCaller && leafInlines < 64 {
 				callBlk, callIdx, callee := findNextInlinableCallIR(module, caller, funcIdx, entrySet, callSiteCount, recursive, sizes)
 				if callBlk == nil || callee == nil {
 					break
 				}
+				isLeaf := isByteSliceLeafCalleeIR(callee)
 				if !inlineCallSiteIR(module, caller, callBlk, callIdx, callee) {
 					break
 				}
-				inlinesPerCaller[caller]++
+				if isLeaf {
+					leafInlines++
+				} else {
+					inlinesPerCaller[caller]++
+				}
 				passInlined++
 				totalInlined++
 			}
@@ -3361,11 +3528,200 @@ func findNextInlinableCallIR(
 	return nil, -1, nil
 }
 
+// matchEndianWriteCalleeIR recognizes any pure single-block leaf function
+// whose body writes a 16-, 32-, or 64-bit unsigned integer into a []byte
+// parameter in little- or big-endian byte order, regardless of package origin.
+func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
+	if !isByteSliceLeafCalleeIR(fn) {
+		return 0, false, -1, -1, false
+	}
+	sliceArgIdx, valArgIdx = -1, -1
+	for i, pID := range fn.Params {
+		pv := fn.Value(pID)
+		if pv == nil {
+			continue
+		}
+		if sl, isSlice := types.Unalias(pv.Type).Underlying().(*types.Slice); isSlice && isByteType(sl.Elem()) {
+			sliceArgIdx = i
+		} else if isInteger(pv.Type) && !isSigned(pv.Type) {
+			switch scalarWidth(pv.Type) {
+			case 16, 32, 64:
+				valArgIdx = i
+				width = scalarWidth(pv.Type) / 8
+			}
+		}
+	}
+	if sliceArgIdx < 0 || valArgIdx < 0 || width == 0 {
+		return 0, false, -1, -1, false
+	}
+	sliceParamID := fn.Params[sliceArgIdx]
+	valParamID := fn.Params[valArgIdx]
+	shifts := make(map[int64]int64, width)
+	for _, inst := range fn.Blocks[0].Instructions {
+		if inst == nil || inst.Operation != IROpStore || len(inst.Args) != 2 {
+			continue
+		}
+		addr := fn.Value(inst.Args[0])
+		if addr == nil || addr.Def == nil || addr.Def.Operation != IROpIndexAddr || len(addr.Def.Args) != 2 || addr.Def.Args[0] != sliceParamID {
+			return 0, false, -1, -1, false
+		}
+		byteIdx, isConst := constantInt64ValueIR(fn.Value(addr.Def.Args[1]))
+		if !isConst || byteIdx < 0 || byteIdx >= int64(width) {
+			return 0, false, -1, -1, false
+		}
+		stored := fn.Value(inst.Args[1])
+		if stored == nil || stored.Def == nil || stored.Def.Operation != IROpConvert || len(stored.Def.Args) != 1 {
+			return 0, false, -1, -1, false
+		}
+		src := fn.Value(stored.Def.Args[0])
+		if src == nil {
+			return 0, false, -1, -1, false
+		}
+		if src.ID == valParamID {
+			shifts[byteIdx] = 0
+			continue
+		}
+		if src.Def != nil && src.Def.Operation == IROpBinOp && src.Def.Token == token.SHR &&
+			len(src.Def.Args) == 2 && src.Def.Args[0] == valParamID {
+			sh, shConst := constantInt64ValueIR(fn.Value(src.Def.Args[1]))
+			if !shConst {
+				return 0, false, -1, -1, false
+			}
+			shifts[byteIdx] = sh
+			continue
+		}
+		return 0, false, -1, -1, false
+	}
+	if len(shifts) != width {
+		return 0, false, -1, -1, false
+	}
+	isLE, isBE := true, true
+	for i := int64(0); i < int64(width); i++ {
+		sh, present := shifts[i]
+		if !present {
+			return 0, false, -1, -1, false
+		}
+		if sh != i*8 {
+			isLE = false
+		}
+		if sh != (int64(width)-1-i)*8 {
+			isBE = false
+		}
+	}
+	if !isLE && !isBE {
+		return 0, false, -1, -1, false
+	}
+	return width, isBE, sliceArgIdx, valArgIdx, true
+}
+
+// isPureStringHelperCalleeIR reports whether callee is a small pure function
+// taking and returning strings (such as a prefix/suffix trimmer) with no
+// allocations or panics. Inlining these helpers avoids returning a stack-backed
+// string pointer through a caller-frame result slot, which the Linux BPF
+// verifier rejects ("cannot spill pointers to stack into stack frame of the caller").
+func isPureStringHelperCalleeIR(callee *FunctionIR) bool {
+	if callee == nil || len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
+		return false
+	}
+	if callee.Signature == nil || callee.Signature.Results().Len() != 1 || !isStringType(callee.Signature.Results().At(0).Type()) {
+		return false
+	}
+	for _, pID := range callee.Params {
+		pv := callee.Value(pID)
+		if pv == nil || (!isStringType(pv.Type) && !isInlineSafeParamTypeIR(pv.Type)) {
+			return false
+		}
+	}
+	for _, blk := range callee.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil {
+				continue
+			}
+			switch inst.Operation {
+			case IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isForwardingWrapperCalleeIR reports whether callee is a trivial single-block
+// forwarding wrapper (`return target(params...)`), regardless of package
+// origin. Inlining forwarding wrappers eliminates redundant BPF call frames
+// (and avoids spilling stack pointers across caller frames).
+func isForwardingWrapperCalleeIR(callee *FunctionIR) bool {
+	if callee == nil || len(callee.Blocks) != 1 || callee.Recover != nil || len(callee.FreeVars) != 0 {
+		return false
+	}
+	insns := callee.Blocks[0].Instructions
+	if len(insns) != 2 {
+		return false
+	}
+	call, ret := insns[0], insns[1]
+	if call == nil || ret == nil || call.Operation != IROpCall || call.Call == nil ||
+		call.Call.IsInvoke || call.Call.StaticCallee == nil || ret.Operation != IROpReturn {
+		return false
+	}
+	if len(call.Call.Args) != len(callee.Params) {
+		return false
+	}
+	for i, arg := range call.Call.Args {
+		if arg != callee.Params[i] {
+			return false
+		}
+	}
+	if len(ret.Args) == 0 {
+		return call.ID == NoValue
+	}
+	return len(ret.Args) == 1 && ret.Args[0] == call.ID
+}
+
+// isByteSliceLeafCalleeIR reports whether callee is a pure single-block leaf
+// function taking at least one []byte parameter (such as an endian reader/writer
+// or packet-header helper) with no calls, allocations, or control flow.
+// Inlining these leaves across packages preserves packet-view bounds proofs
+// without package-specific special cases.
+func isByteSliceLeafCalleeIR(callee *FunctionIR) bool {
+	if callee == nil || len(callee.Blocks) != 1 || callee.Recover != nil || len(callee.FreeVars) != 0 {
+		return false
+	}
+	hasByteSliceParam := false
+	for _, pID := range callee.Params {
+		pv := callee.Value(pID)
+		if pv == nil {
+			return false
+		}
+		if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok && isByteType(sl.Elem()) {
+			hasByteSliceParam = true
+		}
+	}
+	if !hasByteSliceParam {
+		return false
+	}
+	for _, inst := range callee.Blocks[0].Instructions {
+		if inst == nil {
+			continue
+		}
+		switch inst.Operation {
+		case IROpCall, IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+			return false
+		}
+	}
+	return true
+}
+
 func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
 	if !canInlineCalleeIR(caller, callee, callSiteCount, recursive, sizes) {
 		return false
 	}
-	if caller.PkgPath != callee.PkgPath {
+	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
+	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
+	stringHelper := isPureStringHelperCalleeIR(callee)
+	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper {
 		return false
 	}
 	if callee.Synthetic != "" || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || callee.Recover != nil {
@@ -3380,7 +3736,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	if len(call.Call.Args) != len(callee.Params) {
 		return false
 	}
-	if callee.Signature != nil {
+	if !forwardingWrapper && !stringHelper && callee.Signature != nil {
 		if callee.Signature.Results().Len() > 1 {
 			return false
 		}
@@ -3391,7 +3747,18 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	resolver := memoryRegionResolver{module: module, sizes: sizes}
 	for k, pID := range callee.Params {
 		pv := callee.Value(pID)
-		if pv == nil || !isInlineSafeParamTypeIR(pv.Type) {
+		if pv == nil {
+			return false
+		}
+		if forwardingWrapper || (stringHelper && isStringType(pv.Type)) {
+			continue
+		}
+		if byteSliceLeaf {
+			if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok && isByteType(sl.Elem()) {
+				continue
+			}
+		}
+		if !isInlineSafeParamTypeIR(pv.Type) {
 			return false
 		}
 		argID := call.Call.Args[k]
@@ -3740,6 +4107,21 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 		} else {
 			if len(returns) == 1 && returns[0].Value != NoValue {
 				replaceValueUsesIR(caller, call.ID, returns[0].Value)
+				for _, edge := range caller.Calls {
+					if edge == nil {
+						continue
+					}
+					for i, arg := range edge.Arguments {
+						if arg == call.ID {
+							edge.Arguments[i] = returns[0].Value
+						}
+					}
+					for i, cap := range edge.Captures {
+						if cap == call.ID {
+							edge.Captures[i] = returns[0].Value
+						}
+					}
+				}
 			}
 			if v := caller.Value(call.ID); v != nil {
 				v.Kind = ValConst

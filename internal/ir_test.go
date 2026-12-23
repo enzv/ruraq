@@ -476,21 +476,13 @@ func buildIRFixtureFrom(t *testing.T, fixture, entryName string) *ModuleIR {
 	if err != nil {
 		t.Fatalf("load IR fixture: %v", err)
 	}
-	ssaPackage, err := loaded.buildSSA()
-	if err != nil {
-		t.Fatalf("build IR fixture SSA: %v", err)
+	entryObj, ok := loaded.root.Types.Scope().Lookup(entryName).(*types.Func)
+	if !ok || entryObj == nil {
+		t.Fatalf("package has no %q", entryName)
 	}
-	entry := ssaPackage.Func(entryName)
-	if entry == nil {
-		t.Fatalf("SSA package has no %q", entryName)
-	}
-	functions, _, err := compiler.reachableFunctions(entry, compiler.sourcePackagePath, loaded.sources)
+	module, _, _, err := compiler.reachableModuleIR(loaded, entryObj, compiler.sourcePackagePath, loaded.sources)
 	if err != nil {
 		t.Fatalf("discover IR fixture call graph: %v", err)
-	}
-	module, err := BuildModuleIR(functions, loaded.sources, compiler.sourcePackagePath)
-	if err != nil {
-		t.Fatalf("build IR fixture module: %v", err)
 	}
 	if _, err := ComputeEffectSummaries(module); err != nil {
 		t.Fatalf("compute IR fixture effects: %v", err)

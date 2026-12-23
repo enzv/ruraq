@@ -42,6 +42,11 @@
 //
 // # Compilation model and reachability
 //
+// Ordinary Go calls are compiled from reachable code regardless of package origin.
+// Package identity matters for Go semantics and exact intrinsic binding. A package
+// path alone cannot justify rejection, omission of a call edge, or an assumption
+// about memory effects.
+//
 // Compatibility is determined per reachable operation rather than per imported package.
 // Standard library packages, external Go modules, and local packages are lowered
 // identically through the Go frontend.
@@ -1296,9 +1301,31 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
 	}
+	isDeferredOnlyEndianWrite := func(fn *FunctionIR) bool {
+		if fn == nil || fn == moduleIR.Entry {
+			return false
+		}
+		if _, _, _, _, ok := matchEndianWriteCalleeIR(fn); !ok {
+			return false
+		}
+		sawDefer := false
+		for _, edge := range moduleIR.CallEdges {
+			if edge == nil || edge.Callee != fn {
+				continue
+			}
+			if edge.Kind != CallDeferred {
+				return false
+			}
+			sawDefer = true
+		}
+		return sawDefer
+	}
 	for _, functionIR := range moduleIR.Functions {
 		if functionIR == nil {
 			return nil, FormatError("ruraq: semantic plan contains a nil function")
+		}
+		if isDeferredOnlyEndianWrite(functionIR) {
+			continue
 		}
 		functionPackage := functionIR.Source
 		analysis := analysesIR[functionIR]
@@ -1337,11 +1364,20 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if functionIR == nil {
 			return nil, FormatError("ruraq: code generation function is nil")
 		}
+		if isDeferredOnlyEndianWrite(functionIR) {
+			continue
+		}
 		symbol := fmt.Sprintf("ruraq_func_%d_%s", index, functionIR.Name)
 		functionIRSymbols[functionIR] = symbol
 		orderedFunctionSymbols = append(orderedFunctionSymbols, symbol)
 	}
 	for index, functionIR := range moduleIR.Functions {
+		if isDeferredOnlyEndianWrite(functionIR) {
+			if err := plannedResources.RecordFunctionUsage(functionIR, 0, 0); err != nil {
+				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
+			}
+			continue
+		}
 		symbol := functionIRSymbols[functionIR]
 		functionPackage := functionIR.Source
 		if functionPackage == nil {

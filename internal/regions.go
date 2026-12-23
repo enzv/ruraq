@@ -646,6 +646,20 @@ func (resolver memoryRegionResolver) referenceIR(function *FunctionIR, value Val
 	return resolver.referenceIRSeen(function, value, make(map[ValueID]bool))
 }
 
+func isSizedTypeForSizeof(typ types.Type) bool {
+	if typ == nil || typeContainsTypeParam(typ, make(map[types.Type]bool)) {
+		return false
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&types.IsUntyped == 0 && u.Kind() != types.Invalid
+	case *types.Tuple:
+		return false
+	default:
+		return true
+	}
+}
+
 func (resolver memoryRegionResolver) referenceIRSeen(function *FunctionIR, id ValueID, seen map[ValueID]bool) MemoryRef {
 	if function == nil || id == NoValue || seen[id] {
 		return MemoryRef{Unknown: true, PointerClass: VerifierUnknownPointer}
@@ -663,7 +677,7 @@ func (resolver memoryRegionResolver) referenceIRSeen(function *FunctionIR, id Va
 		Origin: value, OriginID: id, FunctionIR: function,
 		Type: memoryElementType(valueType), ValueType: valueType,
 	}
-	if resolver.sizes != nil && ref.Type != nil && !typeContainsTypeParam(ref.Type, make(map[types.Type]bool)) {
+	if resolver.sizes != nil && isSizedTypeForSizeof(ref.Type) {
 		ref.Size = resolver.sizes.Sizeof(ref.Type)
 	}
 

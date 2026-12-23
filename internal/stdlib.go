@@ -92,14 +92,6 @@ type binaryEndianOperation struct {
 	write bool
 }
 
-func isEncodingBinaryFunction(function *ExternalFunc) bool {
-	return isExternalPackageFunction(function, "encoding/binary")
-}
-
-func resolveBinaryEndianOperation(function *ExternalFunc) (binaryEndianOperation, bool) {
-	return resolveBinaryEndianOperationIR(function)
-}
-
 func resolveBinaryEndianOperationIR(function *ExternalFunc) (binaryEndianOperation, bool) {
 	if !isExternalPackageFunction(function, "encoding/binary") {
 		return binaryEndianOperation{}, false
@@ -188,140 +180,6 @@ func callArgumentValue(call *InstructionIR, index int) *ValueIR {
 	return call.Block.Function.Value(call.Call.Args[index])
 }
 
-func validateBinaryEndianCall(call *InstructionIR, analysis *functionAnalysis) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Block == nil || call.Block.Function == nil {
-		return FormatError("encoding/binary call has no static declaration")
-	}
-	function := call.Call.ExternalFunction()
-	if function == nil {
-		return FormatError("encoding/binary call has no static declaration")
-	}
-	operation, ok := resolveBinaryEndianOperation(function)
-	if !ok {
-		return FormatError("encoding/binary.%s is outside the supported fixed-width endian subset", function.Name)
-	}
-	wantArgs := 2
-	if operation.write {
-		wantArgs = 3
-	}
-	if len(call.Call.Args) != wantArgs {
-		return FormatError("encoding/binary.%s has %d arguments; want %d", function.Name, len(call.Call.Args), wantArgs)
-	}
-	signature := function.Signature
-	if signature == nil || signature.Recv() == nil {
-		return FormatError("encoding/binary.%s has no checked receiver signature", function.Name)
-	}
-	argument := func(index int) *ValueIR { return call.Block.Function.Value(call.Call.Args[index]) }
-	receiver, buffer := argument(0), argument(1)
-	if receiver == nil || buffer == nil || !types.AssignableTo(receiver.Type, signature.Recv().Type()) ||
-		!isByteSliceType(buffer.Type) || !types.AssignableTo(buffer.Type, signature.Params().At(0).Type()) {
-		return FormatError("encoding/binary.%s has an invalid receiver or byte slice", function.Name)
-	}
-	if operation.write {
-		value := argument(2)
-		if value == nil || !types.AssignableTo(value.Type, signature.Params().At(1).Type()) {
-			return FormatError("encoding/binary.%s value is not assignable to %s", function.Name, signature.Params().At(1).Type())
-		}
-	} else if !types.Identical(types.Unalias(call.Type), types.Unalias(signature.Results().At(0).Type())) {
-		return FormatError("encoding/binary.%s result type does not match its declaration", function.Name)
-	}
-	if analysis != nil {
-		if view, packet := analysis.packetViewForIR(buffer.ID); packet {
-			if !analysis.packetValueCoversIR(buffer.ID, call, int64(operation.width)) || operation.write && view.region == regionPacketRO {
-				return FormatError("invalid packet access")
-			}
-			return nil
-		}
-	}
-	length, bounded := boundedByteSliceLength(buffer, analysis)
-	if !bounded || length < int64(operation.width) || !byteSliceBackingIsProven(buffer, analysis) {
-		return FormatError("encoding/binary.%s requires a fixed, live byte slice with at least %d bytes", function.Name, operation.width)
-	}
-	if operation.write && !hasAddressPointerIR(analysis, buffer, call, int64(operation.width)) {
-		return FormatError("encoding/binary.%s requires writable, in-bounds byte storage", function.Name)
-	}
-	return nil
-}
-
-func hasAddressPointerIR(analysis *functionAnalysis, value *ValueIR, instruction *InstructionIR, accessSize int64) bool {
-	return analysis != nil && analysis.hasAddressPointerIR(value, instruction, accessSize)
-}
-
-func (b *backend) lowerBinaryEndianCallIR(call *InstructionIR, expected binaryEndianOperation) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil || b.irFunction == nil {
-		return FormatError("encoding/binary call is missing from module IR")
-	}
-	operation, ok := resolveBinaryEndianOperation(call.Call.ExternalFunction())
-	if !ok || operation != expected {
-		return FormatError("encoding/binary call does not match its planned operation")
-	}
-	if err := validateBinaryEndianCall(call, b.analysis); err != nil {
-		return err
-	}
-	buffer := b.irFunction.Value(call.Call.Args[1])
-	if buffer == nil {
-		return FormatError("encoding/binary call has an invalid buffer")
-	}
-	if _, packet := b.analysis.packetViewForIR(buffer.ID); packet {
-		size := asmSize(operation.width)
-		order := asm.LE
-		if operation.big {
-			order = asm.BE
-		}
-		if err := b.loadIR(buffer.ID, asm.R2); err != nil {
-			return err
-		}
-		if operation.write {
-			if err := b.loadIR(call.Call.Args[2], asm.R0); err != nil {
-				return err
-			}
-			b.emit(asm.HostTo(order, asm.R0, size), asm.StoreMem(asm.R2, 0, asm.R0, size))
-			return nil
-		}
-		b.emit(asm.LoadMem(asm.R0, asm.R2, 0, size), asm.HostTo(order, asm.R0, size))
-		return b.storeIR(call.ID, asm.R0)
-	}
-	if err := b.loadIR(buffer.ID, asm.R1); err != nil {
-		return err
-	}
-	if operation.write {
-		value := b.irFunction.Value(call.Call.Args[2])
-		if value == nil {
-			return FormatError("encoding/binary call has an invalid value")
-		}
-		if err := b.loadIR(value.ID, asm.R2); err != nil {
-			return err
-		}
-		b.normalize(asm.R2, value.Type)
-		for index := 0; index < operation.width; index++ {
-			shift := index * 8
-			if operation.big {
-				shift = (operation.width - index - 1) * 8
-			}
-			b.emit(asm.Mov.Reg(asm.R0, asm.R2))
-			if shift != 0 {
-				b.emit(asm.RSh.Imm(asm.R0, int32(shift)))
-			}
-			b.emit(asm.And.Imm(asm.R0, 0xff), asm.StoreMem(asm.R1, int16(index), asm.R0, asm.Byte))
-		}
-		return nil
-	}
-	b.emit(asm.Mov.Imm(asm.R2, 0))
-	for index := 0; index < operation.width; index++ {
-		b.emit(asm.LoadMem(asm.R0, asm.R1, int16(index), asm.Byte))
-		shift := index * 8
-		if operation.big {
-			shift = (operation.width - index - 1) * 8
-		}
-		if shift != 0 {
-			b.emit(asm.LSh.Imm(asm.R0, int32(shift)))
-		}
-		b.emit(asm.Or.Reg(asm.R2, asm.R0))
-	}
-	b.normalize(asm.R2, call.Type)
-	return b.storeIR(call.ID, asm.R2)
-}
-
 type byteSliceOperation uint8
 
 const (
@@ -332,26 +190,11 @@ const (
 	byteSlicePrefix
 	byteSliceSuffix
 	byteSliceContains
+	byteSliceIndex
 	byteSliceTrim
 	byteSliceCutPrefix
 	byteSliceCutSuffix
 )
-
-func isBytesFunction(function *ExternalFunc) bool {
-	return isBytesFunctionIR(function)
-}
-
-func isStringsFunction(function *ExternalFunc) bool {
-	return isStringsFunctionIR(function)
-}
-
-func isBytesFunctionIR(function *ExternalFunc) bool {
-	return isExternalPackageFunction(function, "bytes")
-}
-
-func isStringsFunctionIR(function *ExternalFunc) bool {
-	return isExternalPackageFunction(function, "strings")
-}
 
 func resolveStringSequenceOperation(function *ExternalFunc) (byteSliceOperation, bool) {
 	return resolveStringSequenceOperationIR(function)
@@ -407,6 +250,17 @@ func validateStringSequenceCall(call *InstructionIR, analysis *functionAnalysis)
 	if !ok {
 		return FormatError("strings call has no supported static declaration")
 	}
+	return validateStringSequenceCallOp(call, operation, analysis)
+}
+
+func validateStringSequenceCallOp(call *InstructionIR, operation byteSliceOperation, analysis *functionAnalysis) error {
+	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Block == nil || call.Block.Function == nil {
+		return FormatError("strings call is missing from module IR")
+	}
+	function := call.Call.ExternalFunction()
+	if function == nil {
+		return FormatError("strings call has no supported static declaration")
+	}
 	if len(call.Call.Args) != 2 {
 		return FormatError("strings.%s has %d arguments; want 2", function.Name, len(call.Call.Args))
 	}
@@ -438,9 +292,9 @@ func validateStringSequenceCall(call *InstructionIR, analysis *functionAnalysis)
 		if results.Len() != 2 || !isStringType(results.At(0).Type()) || !isBool(results.At(1).Type()) {
 			return FormatError("strings.%s must return (string, bool)", function.Name)
 		}
-	} else if operation == byteSliceIndexByte {
+	} else if operation == byteSliceIndexByte || operation == byteSliceIndex {
 		if !isInteger(call.Type) {
-			return FormatError("strings.IndexByte result has type %s; want int", call.Type)
+			return FormatError("strings.%s result has type %s; want int", function.Name, call.Type)
 		}
 	} else if !isBool(call.Type) {
 		return FormatError("strings.%s result has type %s; want bool", function.Name, call.Type)
@@ -456,11 +310,8 @@ func (b *backend) lowerStdlibStringSequenceCallIR(call *InstructionIR, expected 
 	if call == nil || call.Operation != IROpCall || call.Call == nil || len(call.Call.Args) != 2 || b.irFunction == nil {
 		return FormatError("strings call is missing from module IR")
 	}
-	operation, ok := resolveStringSequenceOperation(call.Call.ExternalFunction())
-	if !ok || operation != expected {
-		return FormatError("strings call does not match its planned operation")
-	}
-	if err := validateStringSequenceCall(call, b.analysis); err != nil {
+	operation := expected
+	if err := validateStringSequenceCallOp(call, operation, b.analysis); err != nil {
 		return err
 	}
 	left := b.irFunction.Value(call.Call.Args[0])
@@ -567,17 +418,13 @@ func isByteSliceType(typ types.Type) bool {
 	return ok && isByteType(slice.Elem())
 }
 
-func validateByteSliceCall(call *InstructionIR, analysis *functionAnalysis) error {
+func validateByteSliceCallOp(call *InstructionIR, operation byteSliceOperation, analysis *functionAnalysis) error {
 	if call == nil || call.Operation != IROpCall || call.Call == nil {
 		return FormatError("bytes call has no static declaration")
 	}
 	function := call.Call.ExternalFunction()
 	if function == nil {
 		return FormatError("bytes call has no static declaration")
-	}
-	operation, ok := resolveByteSliceOperation(function)
-	if !ok {
-		return FormatError("bytes.%s is outside the supported slice comparison subset", function.Name)
 	}
 	if len(call.Call.Args) != 2 {
 		return FormatError("bytes.%s has %d arguments; want 2", function.Name, len(call.Call.Args))
@@ -656,11 +503,8 @@ func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, expecte
 	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil || len(instruction.Call.Args) != 2 || b.irFunction == nil {
 		return FormatError("bytes call is missing from module IR")
 	}
-	operation, ok := resolveByteSliceOperationIR(instruction.Call.ExternalFunction())
-	if !ok || operation != expected {
-		return FormatError("bytes call does not match its planned operation")
-	}
-	if err := validateByteSliceCall(instruction, b.analysis); err != nil {
+	operation := expected
+	if err := validateByteSliceCallOp(instruction, operation, b.analysis); err != nil {
 		return err
 	}
 	left := b.irFunction.Value(instruction.Call.Args[0])
@@ -885,36 +729,6 @@ func (b *backend) lowerByteSliceCompare(call *InstructionIR, maximum int64) erro
 	return b.storeIR(call.ID, asm.R0)
 }
 
-type stdlibBitOperation uint8
-
-const (
-	stdlibLeadingZeros stdlibBitOperation = iota + 1
-	stdlibTrailingZeros
-	stdlibBitLength
-	stdlibOnesCount
-	stdlibRotateLeft
-	stdlibReverse
-	stdlibReverseBytes
-)
-
-type stdlibOperation struct {
-	operation stdlibBitOperation
-	width     int
-}
-
-func isMathBitsFunction(function *ExternalFunc) bool {
-	return isMathBitsFunctionIR(function)
-}
-
-func isMathBitsFunctionIR(function *ExternalFunc) bool {
-	return isExternalPackageFunction(function, "math/bits")
-}
-
-func isMathRandV2Uint32(function *ExternalFunc) bool {
-	operation, ok := resolveMathRandV2Operation(function)
-	return ok && operation.name == "Uint32"
-}
-
 type mathRandV2Operation struct {
 	name    string
 	width   int
@@ -1033,10 +847,6 @@ func isTimeTimeType(typ types.Type) bool {
 func isTimeDurationType(typ types.Type) bool {
 	named, ok := types.Unalias(typ).(*types.Named)
 	return ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Duration"
-}
-
-func resolveTimeStdlibOperation(function *ExternalFunc) (timeStdlibOperation, bool) {
-	return resolveTimeStdlibOperationIR(function)
 }
 
 func resolveTimeStdlibOperationIR(function *ExternalFunc) (timeStdlibOperation, bool) {
@@ -1300,230 +1110,6 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 	return b.storeIR(call.ID, asm.R0)
 }
 
-// resolveStdlibOperation uses the declaration object and its checked
-// signature. Import aliases and source spelling do not affect resolution.
-func resolveStdlibOperation(function *ExternalFunc) (stdlibOperation, bool) {
-	return resolveStdlibOperationIR(function)
-}
-
-func resolveStdlibOperationIR(function *ExternalFunc) (stdlibOperation, bool) {
-	if function == nil {
-		return stdlibOperation{}, false
-	}
-	object := function.Object
-	if object == nil || object.Pkg() == nil || object.Pkg().Path() != "math/bits" || function.PkgPath != "math/bits" {
-		return stdlibOperation{}, false
-	}
-	signature, ok := function.Signature, true
-	if signature == nil {
-		signature, ok = object.Type().(*types.Signature)
-	}
-	if !ok || signature.Recv() != nil {
-		return stdlibOperation{}, false
-	}
-	name := object.Name()
-	operation := stdlibBitOperation(0)
-	for _, candidate := range []struct {
-		prefix    string
-		operation stdlibBitOperation
-	}{
-		{"LeadingZeros", stdlibLeadingZeros},
-		{"TrailingZeros", stdlibTrailingZeros},
-		{"OnesCount", stdlibOnesCount},
-		{"ReverseBytes", stdlibReverseBytes},
-		{"RotateLeft", stdlibRotateLeft},
-		{"Reverse", stdlibReverse},
-		{"Len", stdlibBitLength},
-	} {
-		if strings.HasPrefix(name, candidate.prefix) {
-			operation = candidate.operation
-			name = strings.TrimPrefix(name, candidate.prefix)
-			break
-		}
-	}
-	if operation == 0 {
-		return stdlibOperation{}, false
-	}
-	width := 64
-	switch name {
-	case "8":
-		width = 8
-	case "16":
-		width = 16
-	case "32":
-		width = 32
-	case "64":
-		width = 64
-	case "":
-		// The unsuffixed functions operate on uint, which is 64 bits in the
-		// compiler's currently supported BPF source ABI.
-	default:
-		return stdlibOperation{}, false
-	}
-	argumentCount := 1
-	if operation == stdlibRotateLeft {
-		argumentCount = 2
-	}
-	if signature.Params().Len() != argumentCount || signature.Results().Len() != 1 {
-		return stdlibOperation{}, false
-	}
-	input := types.Unalias(signature.Params().At(0).Type()).Underlying()
-	basic, ok := input.(*types.Basic)
-	if !ok || !isUnsignedBasicKind(basic.Kind()) || scalarWidth(signature.Params().At(0).Type()) != width {
-		return stdlibOperation{}, false
-	}
-	if operation == stdlibRotateLeft {
-		if !types.Identical(types.Unalias(signature.Params().At(1).Type()), types.Typ[types.Int]) ||
-			!types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Unalias(signature.Params().At(0).Type())) {
-			return stdlibOperation{}, false
-		}
-	} else if operation == stdlibLeadingZeros || operation == stdlibTrailingZeros || operation == stdlibBitLength || operation == stdlibOnesCount {
-		if !types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Typ[types.Int]) {
-			return stdlibOperation{}, false
-		}
-	} else if !types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Unalias(signature.Params().At(0).Type())) {
-		return stdlibOperation{}, false
-	}
-	return stdlibOperation{operation: operation, width: width}, true
-}
-
-func isUnsignedBasicKind(kind types.BasicKind) bool {
-	switch kind {
-	case types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64:
-		return true
-	default:
-		return false
-	}
-}
-
-func validateStdlibCall(call *InstructionIR) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil {
-		return FormatError("standard-library call is missing from module IR")
-	}
-	operation, ok := resolveStdlibOperation(call.Call.ExternalFunction())
-	if !ok {
-		return FormatError("standard-library call has no supported declaration")
-	}
-	want := 1
-	if operation.operation == stdlibRotateLeft {
-		want = 2
-	}
-	if len(call.Call.Args) != want {
-		return FormatError("math/bits call has %d arguments; want %d", len(call.Call.Args), want)
-	}
-	input := callArgumentValue(call, 0)
-	if input == nil || !types.AssignableTo(input.Type, call.Call.Signature().Params().At(0).Type()) {
-		return FormatError("math/bits input is not assignable to its declared parameter")
-	}
-	if operation.operation == stdlibRotateLeft {
-		count := callArgumentValue(call, 1)
-		if count == nil || !types.AssignableTo(count.Type, types.Typ[types.Int]) {
-			return FormatError("math/bits rotate count is not assignable to int")
-		}
-	}
-	return nil
-}
-
-func (b *backend) lowerStdlibCall(call *InstructionIR, operation stdlibOperation) error {
-	if err := validateStdlibCall(call); err != nil {
-		return err
-	}
-	inputType := call.Call.Signature().Params().At(0).Type()
-	if err := b.loadIR(call.Call.Args[0], asm.R0); err != nil {
-		return err
-	}
-	b.normalize(asm.R0, inputType)
-	switch operation.operation {
-	case stdlibLeadingZeros, stdlibTrailingZeros, stdlibBitLength:
-		b.lowerStdlibBitScan(operation)
-	case stdlibOnesCount:
-		b.lowerStdlibPopCount(operation.width)
-	case stdlibRotateLeft:
-		if err := b.lowerStdlibRotateLeft(call, operation.width, inputType); err != nil {
-			return err
-		}
-	case stdlibReverse:
-		b.lowerStdlibReverse(operation.width)
-	case stdlibReverseBytes:
-		if operation.width != 8 {
-			size := map[int]asm.Size{16: asm.Half, 32: asm.Word, 64: asm.DWord}[operation.width]
-			b.emit(asm.HostTo(asm.BE, asm.R0, size), asm.Mov.Reg(asm.R1, asm.R0))
-		} else {
-			b.emit(asm.Mov.Reg(asm.R1, asm.R0))
-		}
-	default:
-		return FormatError("math/bits operation %s has no BPF lowering", call.Call.ExternalFunction().Name)
-	}
-	b.normalize(asm.R1, call.Type)
-	return b.storeIR(call.ID, asm.R1)
-}
-
-func (b *backend) lowerStdlibBitScan(operation stdlibOperation) {
-	b.emit(asm.Mov.Imm(asm.R1, 0))
-	done := b.newLabel("stdlib_bits_scan_done")
-	for index := 0; index < operation.width; index++ {
-		bit := index
-		if operation.operation == stdlibLeadingZeros || operation.operation == stdlibBitLength {
-			bit = operation.width - 1 - index
-		}
-		b.emit(
-			asm.Mov.Reg(asm.R2, asm.R0),
-			asm.RSh.Imm(asm.R2, int32(bit)),
-			asm.And.Imm(asm.R2, 1),
-			asm.JNE.Imm(asm.R2, 0, done),
-		)
-		b.emit(asm.Add.Imm(asm.R1, 1))
-	}
-	b.mark(done)
-	if operation.operation == stdlibBitLength {
-		b.emit(asm.Mov.Imm(asm.R2, int32(operation.width)), asm.Sub.Reg(asm.R2, asm.R1), asm.Mov.Reg(asm.R1, asm.R2))
-	}
-}
-
-func (b *backend) lowerStdlibPopCount(width int) {
-	b.emit(asm.Mov.Imm(asm.R1, 0))
-	for bit := 0; bit < width; bit++ {
-		b.emit(
-			asm.Mov.Reg(asm.R2, asm.R0),
-			asm.RSh.Imm(asm.R2, int32(bit)),
-			asm.And.Imm(asm.R2, 1),
-			asm.Add.Reg(asm.R1, asm.R2),
-		)
-	}
-}
-
-func (b *backend) lowerStdlibRotateLeft(call *InstructionIR, width int, inputType types.Type) error {
-	if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
-		return err
-	}
-	b.emit(
-		asm.Mov.Reg(asm.R3, asm.R2),
-		asm.And.Imm(asm.R2, int32(width-1)),
-		asm.Neg.Imm(asm.R3, 0),
-		asm.And.Imm(asm.R3, int32(width-1)),
-		asm.Mov.Reg(asm.R4, asm.R0),
-		asm.LSh.Reg(asm.R4, asm.R2),
-		asm.RSh.Reg(asm.R0, asm.R3),
-	)
-	b.normalize(asm.R4, inputType)
-	b.emit(asm.Or.Reg(asm.R0, asm.R4), asm.Mov.Reg(asm.R1, asm.R0))
-	b.normalize(asm.R1, call.Type)
-	return nil
-}
-
-func (b *backend) lowerStdlibReverse(width int) {
-	b.emit(asm.Mov.Imm(asm.R1, 0))
-	for bit := 0; bit < width; bit++ {
-		b.emit(
-			asm.Mov.Reg(asm.R2, asm.R0),
-			asm.RSh.Imm(asm.R2, int32(bit)),
-			asm.And.Imm(asm.R2, 1),
-			asm.LSh.Imm(asm.R2, int32(width-1-bit)),
-			asm.Or.Reg(asm.R1, asm.R2),
-		)
-	}
-}
-
 // Closed Go error representation:
 //
 //	0                     => nil error interface
@@ -1585,10 +1171,6 @@ func sentinelErrorCodeIR(global *GlobalIR, ruraqPackagePath string) (uint64, boo
 	default:
 		return 0, false
 	}
-}
-
-func isErrorsFunction(function *ExternalFunc) bool {
-	return isExternalPackageFunction(function, "errors")
 }
 
 func isErrorsIsFunction(function *ExternalFunc) bool {
@@ -1692,14 +1274,6 @@ func isNetipAddrPortType(typ types.Type) bool {
 
 func isNetipType(typ types.Type) bool {
 	return isNetipAddrType(typ) || isNetipAddrPortType(typ) || isNetipPrefixType(typ)
-}
-
-func isNetipFunction(function *ExternalFunc) bool {
-	return isNetipFunctionIR(function)
-}
-
-func isNetipFunctionIR(function *ExternalFunc) bool {
-	return isExternalPackageFunction(function, "net/netip")
 }
 
 type netipOp uint8
@@ -2601,6 +2175,40 @@ func (b *backend) lowerByteMatch(call *InstructionIR, op byteSliceOperation, n, 
 	yes := b.valueLabelIR(call.ID, "match")
 	no := b.valueLabelIR(call.ID, "mismatch")
 	done := b.valueLabelIR(call.ID, "matched")
+	if op == byteSliceIndex {
+		empty := b.valueLabelIR(call.ID, "empty_needle")
+		b.emit(asm.JEq.Imm(asm.R4, 0, empty), asm.JGT.Reg(asm.R4, asm.R3, no), asm.Sub.Reg(asm.R3, asm.R4))
+		if n > 0 && m > 0 {
+			if err := b.loadIR(a.ID, asm.R1); err != nil {
+				return err
+			}
+			if err := b.loadIR(c.ID, asm.R2); err != nil {
+				return err
+			}
+			for i := int64(0); i < n; i++ {
+				next := b.valueLabelIR(call.ID, fmt.Sprintf("next_idx_%d", i))
+				hit := b.valueLabelIR(call.ID, fmt.Sprintf("hit_idx_%d", i))
+				if i != 0 {
+					b.emit(asm.JLT.Imm(asm.R3, int32(i), no))
+				}
+				for j := int64(0); j < min(n-i, m); j++ {
+					if j != 0 {
+						b.emit(asm.JEq.Imm(asm.R4, int32(j), hit))
+					}
+					b.emit(asm.LoadMem(asm.R0, asm.R1, int16(i+j), asm.Byte), asm.LoadMem(asm.R5, asm.R2, int16(j), asm.Byte), asm.JNE.Reg(asm.R0, asm.R5, next))
+				}
+				b.mark(hit)
+				b.emit(asm.Mov.Imm(asm.R0, int32(i)), asm.Ja.Label(done))
+				b.mark(next)
+			}
+		}
+		b.mark(empty)
+		b.emit(asm.Mov.Imm(asm.R0, 0), asm.Ja.Label(done))
+		b.mark(no)
+		b.emit(asm.Mov.Imm(asm.R0, -1))
+		b.mark(done)
+		return b.storeIR(call.ID, asm.R0)
+	}
 	b.emit(asm.JEq.Imm(asm.R4, 0, yes), asm.JGT.Reg(asm.R4, asm.R3, no), asm.Sub.Reg(asm.R3, asm.R4))
 	if n > 0 && m > 0 {
 		if err := b.loadIR(a.ID, asm.R1); err != nil {
@@ -2705,134 +2313,6 @@ func (b *backend) lowerSequenceCut(call *InstructionIR, operation byteSliceOpera
 	}
 	b.mark(done)
 	return nil
-}
-
-func sequenceOp(fn *ExternalFunc) string {
-	if fn == nil || fn.Object == nil || fn.Object.Pkg() == nil {
-		return ""
-	}
-	obj := fn.Object
-	switch obj.Pkg().Path() {
-	case "slices":
-		switch obj.Name() {
-		case "Equal", "Contains", "Index":
-			return obj.Name()
-		}
-	case "cmp":
-		if obj.Name() == "Or" {
-			return "Or"
-		}
-	}
-	return ""
-}
-
-func sequenceOpIR(fn *ExternalFunc) string { return sequenceOp(fn) }
-
-func sequenceBounds(call *InstructionIR, op string, a *functionAnalysis) (int64, types.Type, error) {
-	if call == nil || call.Call == nil || call.Block == nil || call.Block.Function == nil || a == nil {
-		return 0, nil, FormatError("slice operation is missing its IR analysis")
-	}
-	var elem types.Type
-	var limit int64
-	for i, id := range call.Call.Args {
-		if i > 0 && op != "Equal" {
-			break
-		}
-		arg := call.Block.Function.Value(id)
-		if arg == nil {
-			return 0, nil, FormatError("slice operation has an invalid IR operand")
-		}
-		sliceType, ok := types.Unalias(arg.Type).Underlying().(*types.Slice)
-		if !ok || !isInteger(sliceType.Elem()) && !isBool(sliceType.Elem()) {
-			return 0, nil, FormatError("bounded slice operation requires integer or boolean elements")
-		}
-		elem = sliceType.Elem()
-		n, ok := boundedSliceLengthIR(arg, a, make(map[*ValueIR]bool))
-		if arg.IsNil() {
-			n, ok = 0, true
-		}
-		if !ok || n < 0 || a.sizes.Sizeof(elem) <= 0 || n > maxStackBytes/a.sizes.Sizeof(elem) {
-			return 0, nil, FormatError("slice operation requires a statically bounded slice")
-		}
-		if i == 0 {
-			limit = n
-		} else {
-			limit = min(limit, n)
-		}
-	}
-	return limit, elem, nil
-}
-
-func (b *backend) lowerSequence(call *InstructionIR, op string) error {
-	n, elem, err := sequenceBounds(call, op, b.analysis)
-	if err != nil {
-		return err
-	}
-	if call == nil || call.Call == nil || call.Block == nil || call.Block.Function == nil {
-		return FormatError("slice operation is missing from module IR")
-	}
-	args := call.Call.Args
-	left := call.Block.Function.Value(args[0])
-	if left == nil {
-		return FormatError("slice operation has an invalid first operand")
-	}
-	size := int(b.sizes.Sizeof(elem))
-	end, done := b.valueLabelIR(call.ID, "seq_exhausted"), b.valueLabelIR(call.ID, "seq_done")
-	if err := b.loadProvenSliceLengthIR(left, asm.R3); err != nil {
-		return err
-	}
-	var right *ValueIR
-	if op == "Equal" || op == "Contains" || op == "Index" {
-		right = call.Block.Function.Value(args[1])
-	}
-	if op == "Equal" {
-		if err := b.loadProvenSliceLengthIR(right, asm.R4); err != nil {
-			return err
-		}
-		b.emit(asm.Mov.Imm(asm.R0, 0), asm.JNE.Reg(asm.R3, asm.R4, done))
-	}
-	if n > 0 {
-		if err := b.loadIR(left.ID, asm.R1); err != nil {
-			return err
-		}
-		if op != "Or" {
-			if right == nil {
-				return FormatError("slice operation has no comparison operand")
-			}
-			if err := b.loadIR(right.ID, asm.R2); err != nil {
-				return err
-			}
-		}
-	}
-	for i := int64(0); i < n; i++ {
-		off := int16(i * int64(size))
-		b.emit(asm.JLE.Imm(asm.R3, int32(i), end), asm.LoadMem(asm.R4, asm.R1, off, asmSize(size)))
-		b.normalize(asm.R4, elem)
-		switch op {
-		case "Equal":
-			b.emit(asm.LoadMem(asm.R5, asm.R2, off, asmSize(size)))
-			b.normalize(asm.R5, elem)
-			b.emit(asm.Mov.Imm(asm.R0, 0), asm.JNE.Reg(asm.R4, asm.R5, done))
-		case "Or":
-			b.emit(asm.Mov.Reg(asm.R0, asm.R4), asm.JNE.Imm(asm.R0, 0, done))
-		case "Contains", "Index":
-			found := int32(1)
-			if op == "Index" {
-				found = int32(i)
-			}
-			b.emit(asm.Mov.Imm(asm.R0, found), asm.JEq.Reg(asm.R4, asm.R2, done))
-		}
-	}
-	fallback := int32(0)
-	if op == "Index" {
-		fallback = -1
-	} else if op == "Equal" {
-		fallback = 1
-	}
-	b.mark(end)
-	b.emit(asm.Mov.Imm(asm.R0, fallback))
-	b.mark(done)
-	return b.storeIR(call.ID, asm.R0)
 }
 
 func fnvWidth(fn *ExternalFunc) int {
@@ -3272,19 +2752,6 @@ func preflightSlogCalls(entry *FunctionIR, _ sourcePackageMap) error {
 	}
 	return nil
 }
-
-func isSlogFunction(function *ExternalFunc) bool {
-	if !isExternalPackageFunction(function, "log/slog") || function.Signature == nil || function.Signature.Recv() != nil {
-		return false
-	}
-	switch function.Name {
-	case "Debug", "Info", "Warn", "Error", "LogAttrs", "Bool", "Int", "Int64", "Uint64", "String", "Duration", "Any", "Group":
-		return true
-	default:
-		return false
-	}
-}
-func isSlogFunctionIR(function *ExternalFunc) bool { return isSlogFunction(function) }
 
 func isSlogAttrConstructor(function *ExternalFunc) bool {
 	if !isExternalPackageFunction(function, "log/slog") || function.Signature == nil || function.Signature.Recv() != nil {
@@ -3855,90 +3322,97 @@ func (l *stdlibLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, e
 	return false, nil
 }
 
-type stdlibPackageHandler func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error)
-
-var stdlibPackageHandlers = map[string]stdlibPackageHandler{
-	"encoding/binary": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		operation, ok := resolveBinaryEndianOperationIR(calleeExt)
-		if !ok {
-			return true, FormatError("encoding/binary.%s is outside the supported fixed-width endian subset", calleeExt.Name)
-		}
-		return true, b.lowerBinaryEndianCallIR(callIR, operation)
-	},
-	"bytes": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		operation, ok := resolveByteSliceOperationIR(calleeExt)
-		if !ok {
-			return true, FormatError("bytes.%s is outside the supported slice comparison subset", calleeExt.Name)
-		}
-		if operation == byteSliceCutPrefix || operation == byteSliceCutSuffix {
-			if err := b.initializeExactCutSliceDescriptorsIR(callIR); err != nil {
-				return true, err
-			}
-		}
-		return true, b.lowerStdlibByteSliceCallIR(callIR, operation)
-	},
-	"strings": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		operation, ok := resolveStringSequenceOperationIR(calleeExt)
-		if !ok {
-			return true, FormatError("strings.%s is outside the supported bounded string subset", calleeExt.Name)
-		}
-		return true, b.lowerStdlibStringSequenceCallIR(callIR, operation)
-	},
-	"math/rand/v2": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if _, ok := resolveMathRandV2OperationIR(calleeExt); ok {
-			return true, b.lowerMathRandV2Call(callIR)
-		}
-		return false, nil
-	},
-	"time": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if operation, ok := resolveTimeStdlibOperationIR(calleeExt); ok {
-			if err := validateTimeStdlibCall(callIR, operation); err != nil {
-				return true, err
-			}
-			return true, b.lowerTimeStdlibCall(callIR, operation)
-		}
-		return false, nil
-	},
-	"math/bits": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if isMathBitsFunctionIR(calleeExt) {
-			operation, ok := resolveStdlibOperationIR(calleeExt)
-			if !ok {
-				return true, FormatError("math/bits.%s is outside the supported computational subset", calleeExt.Name)
-			}
-			return true, b.lowerStdlibCall(callIR, operation)
-		}
-		return false, nil
-	},
-	"net/netip": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if operation, ok := resolveNetipOperationIR(calleeExt); ok {
-			return true, b.lowerNetipCall(callIR, operation)
-		}
-		return false, nil
-	},
-	"slices": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if operation := sequenceOpIR(calleeExt); operation != "" {
-			return true, b.lowerSequence(callIR, operation)
-		}
-		return false, nil
-	},
-	"cmp": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if operation := sequenceOpIR(calleeExt); operation != "" {
-			return true, b.lowerSequence(callIR, operation)
-		}
-		return false, nil
-	},
-	"errors": func(b *backend, callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-		if isErrorsIsFunctionIR(calleeExt) {
-			return true, b.lowerErrorsIsCall(callIR)
-		}
-		return false, nil
-	},
+type byteAlgLeaf struct {
+	op       byteSliceOperation
+	isString bool
 }
 
-func (b *backend) lowerStdlibPackageCall(callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
-	handler, ok := stdlibPackageHandlers[calleeExt.PkgPath]
+// resolveByteAlgLeafIR binds only the genuinely bodyless Go 1.27 assembly
+// leaves in internal/bytealg and the CPU-feature-dispatched Index leaves
+// (internal/stringslite.Index, bytes.Index) that depend on internal/bytealg.MaxLen.
+// Wrapping Go functions in strings and bytes compile from their ordinary Go
+// source bodies down to these leaves.
+func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
+	if function == nil || function.Signature == nil || function.Signature.Recv() != nil {
+		return byteAlgLeaf{}, false
+	}
+	if isExternalPackageFunction(function, "internal/stringslite") && function.Name == "Index" {
+		return byteAlgLeaf{op: byteSliceIndex, isString: true}, true
+	}
+	if isExternalPackageFunction(function, "bytes") && function.Name == "Index" {
+		return byteAlgLeaf{op: byteSliceIndex}, true
+	}
+	if !isExternalPackageFunction(function, "internal/bytealg") {
+		return byteAlgLeaf{}, false
+	}
+	switch function.Name {
+	case "Equal":
+		return byteAlgLeaf{op: byteSliceEqual}, true
+	case "Compare":
+		return byteAlgLeaf{op: byteSliceCompare}, true
+	case "IndexByte":
+		return byteAlgLeaf{op: byteSliceIndexByte}, true
+	case "IndexByteString":
+		return byteAlgLeaf{op: byteSliceIndexByte, isString: true}, true
+	case "LastIndexByte":
+		return byteAlgLeaf{op: byteSliceLastIndexByte}, true
+	case "Index":
+		return byteAlgLeaf{op: byteSliceIndex}, true
+	case "IndexString":
+		return byteAlgLeaf{op: byteSliceIndex, isString: true}, true
+	default:
+		return byteAlgLeaf{}, false
+	}
+}
+
+func validateByteAlgLeafCallIR(instruction *InstructionIR, analysis *functionAnalysis) error {
+	if instruction == nil || instruction.Call == nil {
+		return FormatError("internal/bytealg leaf call has no call metadata")
+	}
+	leaf, ok := resolveByteAlgLeafIR(instruction.Call.StaticExt)
 	if !ok {
+		return FormatError("internal/bytealg leaf is unsupported")
+	}
+	if leaf.isString {
+		return validateStringSequenceCallOp(instruction, leaf.op, analysis)
+	}
+	return validateByteSliceCallOp(instruction, leaf.op, analysis)
+}
+
+func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
+	if callIR == nil || callIR.Call == nil || calleeExt == nil || callIR.Call.StaticCallee != nil {
 		return false, nil
 	}
-	return handler(b, callIR, calleeExt)
+	switch callIR.Call.StaticResolution.contract {
+	case exactContractMathRandV2:
+		return true, b.lowerMathRandV2Call(callIR)
+	case exactContractTimeStdlib:
+		operation, ok := resolveTimeStdlibOperationIR(calleeExt)
+		if !ok {
+			return false, nil
+		}
+		if err := validateTimeStdlibCall(callIR, operation); err != nil {
+			return true, err
+		}
+		return true, b.lowerTimeStdlibCall(callIR, operation)
+	case exactContractByteAlgLeaf:
+		leaf, ok := resolveByteAlgLeafIR(calleeExt)
+		if !ok {
+			return false, nil
+		}
+		if leaf.isString {
+			return true, b.lowerStdlibStringSequenceCallIR(callIR, leaf.op)
+		}
+		return true, b.lowerStdlibByteSliceCallIR(callIR, leaf.op)
+	case exactContractNetip:
+		operation, ok := resolveNetipOperationIR(calleeExt)
+		if !ok {
+			return false, nil
+		}
+		return true, b.lowerNetipCall(callIR, operation)
+	case exactContractErrorsIs:
+		return true, b.lowerErrorsIsCall(callIR)
+	default:
+		return false, nil
+	}
 }

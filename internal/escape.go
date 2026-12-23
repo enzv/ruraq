@@ -698,14 +698,22 @@ func callMayRetainArguments(module *ModuleIR, function *FunctionIR, instruction 
 		if isKnownNonRetainingIntrinsic(module.SourcePackagePath, call, calleeInfo) {
 			return false
 		}
-		return !isEncodingBinaryFunction(callee) &&
-			!isMathFloatBitsFunction(callee.Object) &&
-			!isErrorsFunction(call.StaticExt) &&
-			!isNetipFunction(call.StaticExt) &&
+		return !call.StaticResolution.isNonRetainingContract() &&
 			!isUnsafeSliceDataCallIR(call) &&
 			!isUnsafeSliceCallIR(call) &&
-			!isNonRetainingStdlibIR(call.StaticExt) &&
 			!isNonRetainingAtomicIR(callee)
+	}
+	// For multi-target indirect/interface calls, every external target must be
+	// proven non-retaining; any retaining or unknown target conservatively
+	// marks the call as retaining.
+	for i, ext := range call.ExternalTargets {
+		var res callResolution
+		if i < len(call.TargetResolutions) {
+			res = call.TargetResolutions[i]
+		}
+		if !res.isNonRetainingContract() && !isKernelSocketWriteExternalIR(ext, module.SourcePackagePath) {
+			return true
+		}
 	}
 	var found bool
 	for _, edge := range function.Calls {
@@ -759,56 +767,6 @@ func isKernelSocketWriteExternalIR(callee *ExternalFunc, packagePath string) boo
 	return ok && types.Identical(types.Unalias(buffer.Elem()), types.Typ[types.Byte]) &&
 		types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Typ[types.Int]) &&
 		isErrorType(signature.Results().At(1).Type())
-}
-
-func isNonRetainingStdlibIR(callee *ExternalFunc) bool {
-	if callee == nil {
-		return false
-	}
-	if _, ok := resolveTimeStdlibOperationIR(callee); ok {
-		return true
-	}
-	if _, ok := resolveStdlibOperationIR(callee); ok {
-		return true
-	}
-	_, ok := resolveByteSliceOperationIR(callee)
-	if ok {
-		return true
-	}
-	_, ok = resolveStringSequenceOperationIR(callee)
-	if ok {
-		return true
-	}
-	_, ok = resolveBinaryEndianOperationIR(callee)
-	if ok {
-		return true
-	}
-	if callee.PkgPath == "slices" && sequenceOpIR(callee) != "" {
-		return true
-	}
-	if isNonRetainingCmpOrIR(callee) {
-		return true
-	}
-	return fnvWidthIR(callee) != 0
-}
-
-// cmp.Or consumes its compiler-generated variadic slice synchronously and
-// returns one of its elements without retaining the slice or its values.
-func isNonRetainingCmpOrIR(callee *ExternalFunc) bool {
-	if callee == nil || callee.PkgPath != "cmp" || callee.Object == nil ||
-		callee.Object.Name() != "Or" || callee.Object.Pkg() == nil || callee.Object.Pkg().Path() != "cmp" {
-		return false
-	}
-	signature := callee.Signature
-	if signature == nil || signature.Recv() != nil || !signature.Variadic() ||
-		signature.Params().Len() != 1 || signature.Results().Len() != 1 {
-		return false
-	}
-	variadic, ok := types.Unalias(signature.Params().At(0).Type()).Underlying().(*types.Slice)
-	if !ok {
-		return false
-	}
-	return types.Identical(types.Unalias(variadic.Elem()), types.Unalias(signature.Results().At(0).Type()))
 }
 
 func isNonRetainingFNVReceiverCallIR(call *InstructionIR) bool {

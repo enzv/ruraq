@@ -169,9 +169,9 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 	usedByPackage := make(map[*types.Package]map[*types.Var]bool)
 	neededPackages := map[*types.Package]bool{root.Types: true}
 	for global := range layout.usedIR {
-		// Endian receivers are zero-sized markers. Their methods are intrinsic
-		// and consume no runtime storage or .bss map.
-		if global.PkgPath == "encoding/binary" && (global.Name == "BigEndian" || global.Name == "LittleEndian") {
+		// Zero-sized struct marker globals (e.g. stateless endian markers) consume
+		// no runtime storage or .bss map.
+		if global.Object != nil && isZeroSizedStructType(global.Object.Type()) {
 			layout.setAddress(global, globalAddress{})
 			continue
 		}
@@ -293,7 +293,7 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 				continue
 			}
 			irGlobal := layout.globalForObject(object)
-			if pkg.Path() == "encoding/binary" && (name == "BigEndian" || name == "LittleEndian") {
+			if isZeroSizedStructType(object.Type()) {
 				continue
 			}
 			if isMapDescriptorType(object.Type(), ruraqPackagePath) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || !isMemoryType(object.Type()) {
@@ -428,11 +428,19 @@ func hasOrdinaryPackageGlobalsIR(module *ModuleIR, ruraqPackagePath string) bool
 	return false
 }
 
+func isZeroSizedStructType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
+	return ok && st.NumFields() == 0
+}
+
 func isOrdinaryPackageGlobalIR(global *GlobalIR, ruraqPackagePath string) bool {
 	if global == nil || global.Object == nil {
 		return false
 	}
-	if global.PkgPath == "encoding/binary" && (global.Name == "BigEndian" || global.Name == "LittleEndian") {
+	if isZeroSizedStructType(global.Object.Type()) {
 		return false
 	}
 	if isMapDescriptorType(global.Object.Type(), ruraqPackagePath) || isChannelType(global.Object.Type()) {

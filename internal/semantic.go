@@ -958,7 +958,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if _, isKptr := kptrElementType(value.Type, packagePath); isKptr {
 			return reject(rejectProof, "Kptr: value copies are not supported; pass the slot by pointer")
 		}
-		if addressable := hasAddressPointerIR(analysis, address, instruction, analysis.sizes.Sizeof(value.Type)); !addressable &&
+		if addressable := analysis != nil && analysis.hasAddressPointerIR(address, instruction, analysis.sizes.Sizeof(value.Type)); !addressable &&
 			!mutableByteElement && analysis.sizes.Sizeof(value.Type) != 0 {
 			return reject(rejectProof, "write through a pointer without a valid local-storage proof")
 		}
@@ -1119,7 +1119,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectProof, "ProgramArray elements may only be compared with nil or invoked directly")
 			}
 		}
-		if !analysis.indexValueProofsIR[instruction] && !semanticExactStringIndexProvenIR(function, instruction) {
+		if !analysis.indexValueProofsIR[instruction] && !semanticExactStringIndexProvenIR(function, instruction, analysis) {
 			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
 		}
 		if len(instruction.Args) != 2 {
@@ -1131,7 +1131,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 	case IROpSlice:
 		if isStringType(function.Value(firstValueID(instruction.Args)).Type) {
-			if _, _, ok := stringSliceBounds(instruction); !ok {
+			if !stringSliceBoundsWithAnalysis(instruction, analysis) {
 				return reject(rejectProof, "string slice bounds must be statically valid or preserve the complete runtime string")
 			}
 			return nil
@@ -1486,7 +1486,7 @@ func semanticStringConversionIR(conversion *InstructionIR, source *ValueIR, anal
 	return false
 }
 
-func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR) bool {
+func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR, analysis *functionAnalysis) bool {
 	if function == nil || index == nil || index.Operation != IROpIndex || len(index.Args) != 2 {
 		return false
 	}
@@ -1495,8 +1495,19 @@ func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR
 		return false
 	}
 	length, exact := exactStringLength(base)
-	position, constant := constantInt64ValueIR(subscript)
-	return exact && constant && position >= 0 && position < length
+	if !exact {
+		return false
+	}
+	if position, constant := constantInt64ValueIR(subscript); constant {
+		return position >= 0 && position < length
+	}
+	if analysis != nil {
+		bounds := analysis.rangeBeforeIR(index, subscript.ID)
+		if bounds.min != nil && bounds.max != nil && bounds.min.Sign() >= 0 && bounds.max.IsInt64() && bounds.max.Int64() < length {
+			return true
+		}
+	}
+	return false
 }
 
 func semanticIndexBoundsDiagnosticIR(function *FunctionIR, instruction *InstructionIR, analysis *functionAnalysis) string {
@@ -2472,6 +2483,43 @@ func staticFunctionTargetForCallIR(module *ModuleIR, function *FunctionIR, value
 	return nil
 }
 
+// samePackageNamedType reports whether two types represent the exact same Go
+// named type (including identical type arguments) across distinct export-data
+// and hydrated *types.Package instances for the same package path. Within the
+// same *types.Package instance, types.AssignableTo is authoritative.
+func samePackageNamedType(a, b types.Type) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	a, b = types.Unalias(a), types.Unalias(b)
+	if pa, ok := a.(*types.Pointer); ok {
+		pb, ok := b.(*types.Pointer)
+		return ok && samePackageNamedType(pa.Elem(), pb.Elem())
+	}
+	na, okA := a.(*types.Named)
+	nb, okB := b.(*types.Named)
+	if !okA || !okB || na.Obj() == nil || nb.Obj() == nil || na.Obj().Pkg() == nil || nb.Obj().Pkg() == nil {
+		return false
+	}
+	// Never relax identity within the same *types.Package universe.
+	if na.Obj().Pkg() == nb.Obj().Pkg() {
+		return false
+	}
+	if na.Obj().Pkg().Path() != nb.Obj().Pkg().Path() || na.Obj().Name() != nb.Obj().Name() {
+		return false
+	}
+	ta, tb := na.TypeArgs(), nb.TypeArgs()
+	if ta.Len() != tb.Len() {
+		return false
+	}
+	for i := range ta.Len() {
+		if !types.Identical(ta.At(i), tb.At(i)) && !samePackageNamedType(ta.At(i), tb.At(i)) {
+			return false
+		}
+	}
+	return types.Identical(na.Underlying(), nb.Underlying())
+}
+
 func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, target *FunctionIR, arguments []ValueID, analysis *functionAnalysis) error {
 	if function == nil || instruction == nil || target == nil || target.Signature == nil || analysis == nil {
 		return FormatError("call has incomplete IR signature or analysis")
@@ -2496,7 +2544,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				}
 			}
 		}
-		assignable := types.AssignableTo(argument.Type, parameterType)
+		assignable := types.AssignableTo(argument.Type, parameterType) || samePackageNamedType(argument.Type, parameterType)
 		if !assignable && index == 0 && instruction.Call != nil && instruction.Call.IsInvoke && instruction.Call.Value != NoValue {
 			concreteTypes, resolved := semanticStaticInterfaceConcreteTypesIR(module, function, instruction.Call.Value, make(map[ValueID]bool))
 			if resolved {
@@ -3023,6 +3071,9 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 		return false, 0, nil
 	}
 	call := instruction.Call
+	if call.StaticCallee != nil {
+		return false, 0, nil
+	}
 	external := call.ExternalFunction()
 	if external == nil {
 		return false, 0, nil
@@ -3035,13 +3086,8 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 		return function.Value(call.Args[index])
 	}
 
-	if isStringsFunctionIR(external) {
-		if _, supported := resolveStringSequenceOperationIR(external); !supported {
-			return true, rejectImplementation, FormatError("strings.%s is outside the supported bounded string subset", external.Name)
-		}
-		return true, rejectProof, validateStringSequenceCallIR(instruction, analysis)
-	}
-	if external.PkgPath == "log/slog" {
+	switch call.StaticResolution.contract {
+	case exactContractSlog:
 		if isSlogAttrConstructorIR(external) {
 			return true, rejectProof, nil
 		}
@@ -3049,67 +3095,18 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			_, err := planSlogCallIR(instruction, operation, analysis)
 			return true, rejectProof, err
 		}
-		if external.Name == "New" || external.Name == "SetDefault" {
-			return true, rejectRuntime, FormatError("log/slog.%s requires Go runtime semantics", external.Name)
-		}
 		return true, rejectImplementation, FormatError("log/slog.%s is outside the supported logging subset", external.Name)
-	}
-	if (external.PkgPath == "fmt" || external.PkgPath == "log") &&
-		(external.Name == "Print" || external.Name == "Println" || external.Name == "Printf") {
-		return true, rejectRuntime, FormatError("%s.%s requires Go runtime semantics; use log/slog or println", external.PkgPath, external.Name)
-	}
-	if external.PkgPath == "time" {
-		if _, supported := resolveTimeStdlibOperationIR(external); !supported {
-			return true, rejectRuntime, FormatError("time.%s requires Go runtime semantics", external.Name)
-		}
-	}
-	if isExternalPackageFunction(external, "net/netip") {
+	case exactContractContextBackground:
+		return true, rejectProof, nil
+	case exactContractNetip:
 		return true, rejectProof, validateNetipCall(instruction)
-	}
-	if external.PkgPath == "context" {
-		switch external.Name {
-		case "Background":
-			return true, rejectProof, nil
-		case "TODO":
-			return true, rejectProof, FormatError("slog.LogAttrs context must be nil or context.Background() in eBPF")
-		}
-	}
-	if isExternalPackageFunction(external, "errors") {
-		if external.Name != "Is" {
-			return true, rejectImplementation, FormatError("errors.%s is outside the supported closed error subset", external.Name)
-		}
+	case exactContractErrorsIs:
 		left, right := argument(0), argument(1)
 		if len(call.Args) != 2 || left == nil || right == nil || !isErrorType(left.Type) || !isErrorType(right.Type) {
 			return true, rejectProof, FormatError("errors.Is requires two error arguments")
 		}
 		return true, rejectProof, nil
-	}
-	if isExternalPackageFunction(external, "math/bits") {
-		operation, supported := resolveStdlibOperationIR(external)
-		if !supported {
-			return true, rejectImplementation, FormatError("math/bits.%s is outside the supported computational subset", external.Name)
-		}
-		want := 1
-		if operation.operation == stdlibRotateLeft {
-			want = 2
-		}
-		if len(call.Args) != want {
-			return true, rejectProof, FormatError("math/bits call has %d arguments; want %d", len(call.Args), want)
-		}
-		input := argument(0)
-		signature := call.Signature()
-		if signature == nil || input == nil || !types.AssignableTo(input.Type, signature.Params().At(0).Type()) {
-			return true, rejectProof, FormatError("math/bits input is not assignable to its declared parameter")
-		}
-		if operation.operation == stdlibRotateLeft {
-			count := argument(1)
-			if count == nil || !types.AssignableTo(count.Type, types.Typ[types.Int]) {
-				return true, rejectProof, FormatError("math/bits rotate count is not assignable to int")
-			}
-		}
-		return true, rejectProof, nil
-	}
-	if isMathFloatBitsFunction(external.Object) {
+	case exactContractMathFloatBits:
 		argumentTypes := make([]types.Type, len(call.Args))
 		for index, id := range call.Args {
 			value := function.Value(id)
@@ -3119,66 +3116,60 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			argumentTypes[index] = value.Type
 		}
 		return true, rejectProof, validateFloatBitsCall(external.Object, argumentTypes, instruction.Type)
-	}
-	if operation, supported := resolveMathRandV2OperationIR(external); supported {
-		want := 0
-		if operation.bounded {
-			want = 1
-		}
-		if len(call.Args) != want || instruction.Type == nil ||
-			!types.Identical(types.Unalias(instruction.Type), types.Unalias(external.Signature.Results().At(0).Type())) {
-			return true, rejectProof, FormatError("math/rand/v2.%s has an invalid signature", operation.name)
-		}
-		if operation.bounded {
-			bounds := analysis.rangeBeforeIR(instruction, call.Args[0])
-			if bounds.min == nil || bounds.min.Sign() <= 0 {
-				return true, rejectProof, FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
+	case exactContractMathRandV2:
+		if operation, supported := resolveMathRandV2OperationIR(external); supported {
+			want := 0
+			if operation.bounded {
+				want = 1
 			}
+			if len(call.Args) != want || instruction.Type == nil ||
+				!types.Identical(types.Unalias(instruction.Type), types.Unalias(external.Signature.Results().At(0).Type())) {
+				return true, rejectProof, FormatError("math/rand/v2.%s has an invalid signature", operation.name)
+			}
+			if operation.bounded {
+				bounds := analysis.rangeBeforeIR(instruction, call.Args[0])
+				if bounds.min == nil || bounds.min.Sign() <= 0 {
+					return true, rejectProof, FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
+				}
+			}
+			return true, rejectProof, nil
 		}
-		return true, rejectProof, nil
-	}
-	if operation, supported := resolveTimeStdlibOperationIR(external); supported {
-		signature := call.Signature()
-		if signature == nil {
-			return true, rejectImplementation, FormatError("time.%s has no checked signature", external.Name)
+	case exactContractTimeStdlib:
+		if operation, supported := resolveTimeStdlibOperationIR(external); supported {
+			signature := call.Signature()
+			if signature == nil {
+				return true, rejectImplementation, FormatError("time.%s has no checked signature", external.Name)
+			}
+			want := signature.Params().Len()
+			if signature.Recv() != nil {
+				want++
+			}
+			if len(call.Args) != want {
+				return true, rejectImplementation, FormatError("time.%s has %d arguments; want %d", external.Name, len(call.Args), want)
+			}
+			resultType := instruction.Type
+			if operation == timeStdlibNow && !isTimeTimeType(resultType) ||
+				(operation == timeStdlibSince || operation == timeStdlibSub || operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isTimeDurationType(resultType) ||
+				operation == timeStdlibAdd && !isTimeTimeType(resultType) ||
+				(operation == timeStdlibBefore || operation == timeStdlibAfter || operation == timeStdlibEqual) && !types.Identical(types.Unalias(resultType), types.Typ[types.Bool]) {
+				return true, rejectImplementation, FormatError("time.%s has an unsupported result type", external.Name)
+			}
+			return true, rejectImplementation, nil
 		}
-		want := signature.Params().Len()
-		if signature.Recv() != nil {
-			want++
-		}
-		if len(call.Args) != want {
-			return true, rejectImplementation, FormatError("time.%s has %d arguments; want %d", external.Name, len(call.Args), want)
-		}
-		resultType := instruction.Type
-		if operation == timeStdlibNow && !isTimeTimeType(resultType) ||
-			(operation == timeStdlibSince || operation == timeStdlibSub || operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isTimeDurationType(resultType) ||
-			operation == timeStdlibAdd && !isTimeTimeType(resultType) ||
-			(operation == timeStdlibBefore || operation == timeStdlibAfter || operation == timeStdlibEqual) && !types.Identical(types.Unalias(resultType), types.Typ[types.Bool]) {
-			return true, rejectImplementation, FormatError("time.%s has an unsupported result type", external.Name)
-		}
-		return true, rejectImplementation, nil
-	}
-	if isExternalPackageFunction(external, "encoding/binary") {
-		call := instruction
-		if instruction.Operation == IROpDefer {
-			copy := *instruction
-			copy.Operation = IROpCall
-			call = &copy
-		}
-		return true, rejectProof, validateBinaryEndianCall(call, analysis)
-	}
-	if isBytesFunctionIR(external) {
-		if _, supported := resolveByteSliceOperationIR(external); !supported {
-			return true, rejectImplementation, FormatError("bytes.%s is outside the supported slice comparison subset", external.Name)
-		}
-		return true, rejectProof, validateByteSliceCall(instruction, analysis)
-	}
-	if operation := sequenceOpIR(external); operation != "" {
-		_, _, err := sequenceBounds(instruction, operation, analysis)
-		return true, rejectProof, err
-	}
-	if fnvWidthIR(external) != 0 {
+	case exactContractByteAlgLeaf:
+		return true, rejectProof, validateByteAlgLeafCallIR(instruction, analysis)
+	case exactContractFNV:
 		return true, rejectProof, validateHasher(instruction, analysis)
+	}
+	if external.PkgPath == "log/slog" && (external.Name == "New" || external.Name == "SetDefault") {
+		return true, rejectRuntime, FormatError("log/slog.%s requires Go runtime semantics", external.Name)
+	}
+	if (external.PkgPath == "fmt" || external.PkgPath == "log") &&
+		(external.Name == "Print" || external.Name == "Println" || external.Name == "Printf") {
+		return true, rejectRuntime, FormatError("%s.%s requires Go runtime semantics; use log/slog or println", external.PkgPath, external.Name)
+	}
+	if external.PkgPath == "context" && external.Name == "TODO" {
+		return true, rejectProof, FormatError("slog.LogAttrs context must be nil or context.Background() in eBPF")
 	}
 	return false, 0, nil
 }

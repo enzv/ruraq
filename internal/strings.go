@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"go/types"
 	"math"
+	"math/big"
 
 	"github.com/cilium/ebpf/asm"
 )
@@ -323,27 +324,91 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 	if base == nil || !isStringType(base.Type) {
 		return FormatError("string slice has an invalid source")
 	}
-	low := int64(0)
-	if slice.Args[1] != NoValue {
-		var ok bool
-		low, ok = constantInt64ValueIR(b.irFunction.Value(slice.Args[1]))
-		if !ok || low < 0 || low > math.MaxInt16 {
-			return FormatError("string slice low bound must be a nonnegative verifier-known constant")
-		}
+	lengthSlot, ok := b.stringLengthSlotsIR[slice.ID]
+	if !ok {
+		return FormatError("string slice has no length descriptor")
 	}
+	maxLen, bounded := boundedStringLengthIR(base, b.analysis, make(map[*ValueIR]bool))
+	if !bounded || maxLen < 0 || maxLen > math.MaxInt16 {
+		return FormatError("string slice base has no bounded backing length")
+	}
+
+	// Symmetric lowering for constant and dynamic bounds: static proof in
+	// stringSliceBoundsWithAnalysis guarantees 0 <= low <= high <= len(base),
+	// and the explicit upper-bound guard against both len(base) and maxLen
+	// lets Linux 5.15 LTS through 7.4 verifiers prove bounded pointer arithmetic.
+	if err := b.loadStringLength(base, asm.R3); err != nil {
+		return err
+	}
+	if slice.Args[1] == NoValue {
+		b.emit(asm.Mov.Imm(asm.R2, 0))
+	} else {
+		lowVal := b.irFunction.Value(slice.Args[1])
+		if lowVal == nil {
+			return FormatError("string slice has an invalid low bound")
+		}
+		if lowConst, isConst := constantInt64ValueIR(lowVal); isConst {
+			if lowConst < 0 || lowConst > maxLen {
+				return FormatError("string slice low bound exceeds proven backing length")
+			}
+			b.emit(asm.LoadImm(asm.R2, lowConst, asm.DWord))
+		} else {
+			if err := b.loadIR(lowVal.ID, asm.R2); err != nil {
+				return err
+			}
+			b.normalize(asm.R2, lowVal.Type)
+		}
+		lowNonNeg := b.valueLabelIR(slice.ID, "str_low_nonneg")
+		lowInLen := b.valueLabelIR(slice.ID, "str_low_inlen")
+		lowInCap := b.valueLabelIR(slice.ID, "str_low_incap")
+		b.emit(
+			asm.JSGE.Imm(asm.R2, 0, lowNonNeg),
+			asm.Mov.Imm(asm.R2, 0),
+		)
+		b.mark(lowNonNeg)
+		b.emit(
+			asm.JLE.Reg(asm.R2, asm.R3, lowInLen),
+			asm.Mov.Reg(asm.R2, asm.R3),
+		)
+		b.mark(lowInLen)
+		b.emit(
+			asm.JLE.Imm(asm.R2, int32(maxLen), lowInCap),
+			asm.Mov.Imm(asm.R2, int32(maxLen)),
+		)
+		b.mark(lowInCap)
+	}
+
 	if err := b.loadIR(base.ID, asm.R1); err != nil {
 		return err
 	}
-	if low != 0 {
-		b.emit(asm.Add.Imm(asm.R1, int32(low)))
+	if slice.Args[1] != NoValue {
+		if lowConst, isConst := constantInt64ValueIR(b.irFunction.Value(slice.Args[1])); isConst {
+			if lowConst != 0 {
+				b.emit(asm.Add.Imm(asm.R1, int32(lowConst)))
+			}
+		} else {
+			// Dispatch on constant offsets 0..maxLen so every path produces a
+			// constant-offset stack pointer (Linux 5.15 rejects variable-offset
+			// PTR_TO_STACK arithmetic).
+			offDone := b.valueLabelIR(slice.ID, "str_low_off_done")
+			for offset := int64(0); offset <= maxLen; offset++ {
+				next := b.valueLabelIR(slice.ID, fmt.Sprintf("str_low_off_%d", offset))
+				b.emit(asm.JNE.Imm(asm.R2, int32(offset), next))
+				if offset != 0 {
+					b.emit(asm.Add.Imm(asm.R1, int32(offset)))
+				}
+				b.emit(asm.Ja.Label(offDone))
+				b.mark(next)
+			}
+			b.mark(offDone)
+		}
 	}
 	if err := b.storeIR(slice.ID, asm.R1); err != nil {
 		return err
 	}
+
 	if slice.Args[2] == NoValue {
-		if err := b.loadStringLength(base, asm.R0); err != nil {
-			return err
-		}
+		b.emit(asm.Mov.Reg(asm.R0, asm.R3))
 	} else {
 		high := b.irFunction.Value(slice.Args[2])
 		if high == nil {
@@ -353,15 +418,23 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 			return err
 		}
 		b.normalize(asm.R0, high.Type)
+		highBelowMax := b.valueLabelIR(slice.ID, "str_high_max")
+		highAboveLow := b.valueLabelIR(slice.ID, "str_high_low")
+		b.emit(
+			asm.JLE.Reg(asm.R0, asm.R3, highBelowMax),
+			asm.Mov.Reg(asm.R0, asm.R3),
+		)
+		b.mark(highBelowMax)
+		b.emit(
+			asm.JGE.Reg(asm.R0, asm.R2, highAboveLow),
+			asm.Mov.Reg(asm.R0, asm.R2),
+		)
+		b.mark(highAboveLow)
 	}
-	if low != 0 {
-		b.emit(asm.Sub.Imm(asm.R0, int32(low)))
-	}
-	lengthSlot, ok := b.stringLengthSlotsIR[slice.ID]
-	if !ok {
-		return FormatError("string slice has no length descriptor")
-	}
-	b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
+	b.emit(
+		asm.Sub.Reg(asm.R0, asm.R2),
+		asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord),
+	)
 	return nil
 }
 
@@ -929,8 +1002,14 @@ func isStringType(typ types.Type) bool {
 }
 
 // boundedStringLengthIR derives a fixed byte bound from the canonical value
-// graph and the IR-keyed parameter bounds computed by package analysis.
+// boundedStringLengthIR returns the maximum runtime byte length of a string
+// value when it can be proved statically from constants, slices, calls, and
+// the IR-keyed parameter bounds computed by package analysis.
 func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedStringLengthWithParamsIR(value, analysis, nil, seen)
+}
+
+func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
 	if value == nil || value.ID == NoValue || seen[value] || !isStringType(value.Type) {
 		return 0, false
 	}
@@ -944,6 +1023,11 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 		}
 		return int64(len(constant.StringVal(value.Const))), true
 	case ValParam:
+		if paramBounds != nil {
+			if maximum, ok := paramBounds[value]; ok {
+				return maximum, true
+			}
+		}
 		if analysis == nil {
 			return 0, false
 		}
@@ -994,8 +1078,8 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 			if instruction.Token != token.ADD {
 				return 0, false
 			}
-			left, leftOK := boundedStringLengthIR(arg(0), analysis, seen)
-			right, rightOK := boundedStringLengthIR(arg(1), analysis, seen)
+			left, leftOK := boundedStringLengthWithParamsIR(arg(0), analysis, paramBounds, seen)
+			right, rightOK := boundedStringLengthWithParamsIR(arg(1), analysis, paramBounds, seen)
 			if !leftOK || !rightOK || left > math.MaxInt64-right {
 				return 0, false
 			}
@@ -1011,7 +1095,7 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 			if (call.Builtin == "min" || call.Builtin == "max") && len(call.Args) != 0 {
 				var maximum int64
 				for _, id := range call.Args {
-					length, ok := boundedStringLengthIR(value.Function.Value(id), analysis, seen)
+					length, ok := boundedStringLengthWithParamsIR(value.Function.Value(id), analysis, paramBounds, seen)
 					if !ok {
 						return 0, false
 					}
@@ -1019,19 +1103,10 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 				}
 				return maximum, true
 			}
-			if indices, ok := stringCallArgumentIndexIR(call.StaticCallee); ok {
-				var maximum int64
-				for _, index := range indices {
-					if index < 0 || index >= len(call.Args) {
-						return 0, false
-					}
-					length, bounded := boundedStringLengthIR(value.Function.Value(call.Args[index]), analysis, seen)
-					if !bounded {
-						return 0, false
-					}
-					maximum = max(maximum, length)
-				}
-				return maximum, len(indices) != 0
+			if call.StaticCallee != nil && call.StaticCallee.Signature != nil &&
+				call.StaticCallee.Signature.Results().Len() == 1 &&
+				isStringType(call.StaticCallee.Signature.Results().At(0).Type()) {
+				return boundedCallResultStringLengthIR(call.StaticCallee, 0, call.Args, value.Function, analysis, paramBounds, seen)
 			}
 		case IROpExtract:
 			if instruction.FieldIdx < 0 || len(instruction.Args) == 0 {
@@ -1048,36 +1123,12 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 				!isStringType(signature.Results().At(instruction.FieldIdx).Type()) {
 				return 0, false
 			}
-			stringOperation, isStringSequence := resolveStringSequenceOperationIR(call.ExternalFunction())
-			if isStringSequence && (stringOperation == byteSliceCutPrefix || stringOperation == byteSliceCutSuffix) && instruction.FieldIdx == 0 {
-				if len(call.Args) == 0 {
-					return 0, false
-				}
-				return boundedStringLengthIR(value.Function.Value(call.Args[0]), analysis, seen)
-			}
 			if callee == nil {
 				return 0, false
 			}
-			var maximum int64
-			returns := 0
-			for _, block := range callee.Blocks {
-				if len(block.Instructions) == 0 {
-					continue
-				}
-				returned := block.Instructions[len(block.Instructions)-1]
-				if returned.Operation != IROpReturn || instruction.FieldIdx >= len(returned.Args) {
-					continue
-				}
-				length, bounded := boundedReturnedStringLengthIR(callee.Value(returned.Args[instruction.FieldIdx]), callee, call.Args, value.Function, analysis, seen)
-				if !bounded {
-					return 0, false
-				}
-				maximum = max(maximum, length)
-				returns++
-			}
-			return maximum, returns != 0
+			return boundedCallResultStringLengthIR(callee, instruction.FieldIdx, call.Args, value.Function, analysis, paramBounds, seen)
 		case IROpSlice:
-			maximum, ok := boundedStringLengthIR(arg(0), analysis, seen)
+			maximum, ok := boundedStringLengthWithParamsIR(arg(0), analysis, paramBounds, seen)
 			if !ok {
 				return 0, false
 			}
@@ -1095,7 +1146,7 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 		case IROpPhi:
 			var maximum int64
 			for _, edge := range instruction.PhiEdges {
-				length, ok := boundedStringLengthIR(value.Function.Value(edge.Value), analysis, seen)
+				length, ok := boundedStringLengthWithParamsIR(value.Function.Value(edge.Value), analysis, paramBounds, seen)
 				if !ok {
 					return 0, false
 				}
@@ -1105,6 +1156,47 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 		}
 	}
 	return 0, false
+}
+
+func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, arguments []ValueID, caller *FunctionIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
+	if callee == nil || caller == nil {
+		return 0, false
+	}
+	var calleeParamBounds map[*ValueIR]int64
+	if len(callee.Params) == len(arguments) {
+		for index, paramID := range callee.Params {
+			param := callee.Value(paramID)
+			if param == nil || !isStringType(param.Type) {
+				continue
+			}
+			length, ok := boundedStringLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, seen)
+			if !ok {
+				continue
+			}
+			if calleeParamBounds == nil {
+				calleeParamBounds = make(map[*ValueIR]int64)
+			}
+			calleeParamBounds[param] = length
+		}
+	}
+	var maximum int64
+	returns := 0
+	for _, block := range callee.Blocks {
+		if len(block.Instructions) == 0 {
+			continue
+		}
+		returned := block.Instructions[len(block.Instructions)-1]
+		if returned.Operation != IROpReturn || resultIndex >= len(returned.Args) {
+			continue
+		}
+		length, bounded := boundedStringLengthWithParamsIR(callee.Value(returned.Args[resultIndex]), nil, calleeParamBounds, seen)
+		if !bounded {
+			return 0, false
+		}
+		maximum = max(maximum, length)
+		returns++
+	}
+	return maximum, returns != 0
 }
 
 func isCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *functionAnalysis) bool {
@@ -1152,41 +1244,6 @@ func (call *CallCommonIR) ExternalFunction() *ExternalFunc {
 		return call.StaticExt
 	}
 	return externalFunctionFromIR(call.StaticCallee)
-}
-
-func stringCallArgumentIndexIR(callee *FunctionIR) ([]int, bool) {
-	if callee == nil || callee.Signature == nil || callee.Signature.Results().Len() != 1 || !isStringType(callee.Signature.Results().At(0).Type()) {
-		return nil, false
-	}
-	var indexes []int
-	for _, block := range callee.Blocks {
-		if len(block.Instructions) == 0 {
-			continue
-		}
-		returned := block.Instructions[len(block.Instructions)-1]
-		if returned.Operation != IROpReturn || len(returned.Args) != 1 {
-			continue
-		}
-		value := callee.Value(returned.Args[0])
-		if value == nil || value.Kind != ValParam || value.Index < 0 || value.Index >= len(callee.Params) || !isStringType(value.Type) {
-			return nil, false
-		}
-		indexes = append(indexes, value.Index)
-	}
-	return indexes, len(indexes) != 0
-}
-
-func boundedReturnedStringLengthIR(value *ValueIR, callee *FunctionIR, arguments []ValueID, caller *FunctionIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	if value == nil || callee == nil || caller == nil {
-		return 0, false
-	}
-	if value.Kind == ValParam {
-		if value.Index >= 0 && value.Index < len(arguments) {
-			return boundedStringLengthIR(caller.Value(arguments[value.Index]), analysis, seen)
-		}
-		return 0, false
-	}
-	return boundedStringLengthIR(value, analysis, seen)
 }
 
 func constantInt64ValueIR(value *ValueIR) (int64, bool) {
@@ -1315,6 +1372,329 @@ func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
 	return false
 }
 
+func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnalysis) bool {
+	if _, _, ok := stringSliceBounds(slice); ok {
+		return true
+	}
+	if slice == nil || slice.Operation != IROpSlice || len(slice.Args) < 3 || slice.Block == nil || slice.Block.Function == nil {
+		return false
+	}
+	fn := slice.Block.Function
+	base := fn.Value(slice.Args[0])
+	if base == nil || !isStringType(base.Type) {
+		return false
+	}
+	if _, bounded := boundedStringLengthIR(base, analysis, make(map[*ValueIR]bool)); !bounded {
+		return false
+	}
+	if slice.Args[1] == NoValue && slice.Args[2] == NoValue {
+		return true
+	}
+
+	var state flowStateIR
+	hasState := false
+	if analysis != nil {
+		state, hasState = analysis.stateBeforeIR[slice]
+	}
+
+	// Collect all len(base) ValueIDs in fn so dominating order facts
+	// (e.g. len(base) >= len(prefix) or low <= len(base)) match any len(base).
+	var lenBaseIDs []ValueID
+	for _, blk := range fn.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst != nil && inst.Operation == IROpCall && inst.Call != nil &&
+				inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && inst.Call.Args[0] == base.ID {
+				lenBaseIDs = append(lenBaseIDs, inst.ID)
+			}
+		}
+	}
+	exactBaseLen, hasExactBaseLen := exactStringLength(base)
+
+	rangeOf := func(id ValueID) integerRange {
+		if id == NoValue {
+			return integerRange{}
+		}
+		if c, ok := constantInt64ValueIR(fn.Value(id)); ok {
+			return exactRange(big.NewInt(c))
+		}
+		if analysis != nil {
+			return analysis.rangeBeforeIR(slice, id)
+		}
+		return integerRange{}
+	}
+
+	proveNonNeg := func(id ValueID) bool {
+		if id == NoValue {
+			return true
+		}
+		val := fn.Value(id)
+		if val == nil || !isInteger(val.Type) {
+			return false
+		}
+		if c, ok := constantInt64ValueIR(val); ok {
+			return c >= 0
+		}
+		if val.Def != nil && val.Def.Operation == IROpCall && val.Def.Call != nil && val.Def.Call.Builtin == "len" {
+			return true
+		}
+		r := rangeOf(id)
+		return r.min != nil && r.min.Sign() >= 0
+	}
+
+	isLenOfBase := func(id ValueID) bool {
+		for _, lb := range lenBaseIDs {
+			if lb == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// proveLenArgLessEqualBase checks whether id == len(other) and a dominating
+	// branch in fn calls a bool-returning function whose true return paths are
+	// all guarded by len(paramBase) >= len(paramOther) (e.g. HasPrefix(s, p)).
+	proveDominatingCalleeLenGuard := func(id ValueID) bool {
+		val := fn.Value(id)
+		if val == nil || val.Def == nil || val.Def.Operation != IROpCall || val.Def.Call == nil ||
+			val.Def.Call.Builtin != "len" || len(val.Def.Call.Args) != 1 {
+			return false
+		}
+		otherID := val.Def.Call.Args[0]
+		if otherID == base.ID {
+			return true
+		}
+		// Walk immediate dominators of slice.Block looking for a dominating
+		// single-predecessor true-branch edge `if callee(base, other)` where
+		// callee's true return requires len(paramBase) >= len(paramOther).
+		cur := slice.Block
+		for cur != nil && cur.Idom != nil {
+			dom := cur.Idom
+			if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+				term := dom.Instructions[len(dom.Instructions)-1]
+				if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 &&
+					term.Targets[0] == cur && term.Targets[1] != cur {
+					cond := fn.Value(term.Args[0])
+					if cond != nil && cond.Def != nil && cond.Def.Operation == IROpCall && cond.Def.Call != nil &&
+						cond.Def.Call.StaticCallee != nil {
+						call := cond.Def.Call
+						baseIdx, otherIdx := -1, -1
+						for i, argID := range call.Args {
+							if argID == base.ID {
+								baseIdx = i
+							}
+							if argID == otherID {
+								otherIdx = i
+							}
+						}
+						if baseIdx >= 0 && otherIdx >= 0 && baseIdx != otherIdx &&
+							calleeTrueRequiresParamLenGE(call.StaticCallee, baseIdx, otherIdx) {
+							return true
+						}
+					}
+				}
+			}
+			cur = dom
+		}
+		return false
+	}
+
+	proveLessEqualBaseLen := func(id ValueID) bool {
+		if id == NoValue {
+			return true
+		}
+		if c, ok := constantInt64ValueIR(fn.Value(id)); ok {
+			if c == 0 {
+				return true
+			}
+			if hasExactBaseLen && c <= exactBaseLen {
+				return true
+			}
+		}
+		r := rangeOf(id)
+		if hasExactBaseLen && r.max != nil && r.max.IsInt64() && r.max.Int64() <= exactBaseLen {
+			return true
+		}
+		if hasState {
+			for _, lb := range lenBaseIDs {
+				if orderedValueLessEqualIR(state, id, lb) {
+					return true
+				}
+				if rangeLessEqualIR(r, rangeOf(lb)) {
+					return true
+				}
+			}
+		}
+		// Also check if id is len(other) where another len(other) instruction has
+		// a recorded order <= len(base) (SSA emits distinct len() calls per block).
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpCall &&
+			val.Def.Call != nil && val.Def.Call.Builtin == "len" && len(val.Def.Call.Args) == 1 {
+			otherID := val.Def.Call.Args[0]
+			if otherID == base.ID {
+				return true
+			}
+			if hasState {
+				for _, blk := range fn.Blocks {
+					if blk == nil {
+						continue
+					}
+					for _, inst := range blk.Instructions {
+						if inst != nil && inst.Operation == IROpCall && inst.Call != nil &&
+							inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && inst.Call.Args[0] == otherID {
+							for _, lb := range lenBaseIDs {
+								if orderedValueLessEqualIR(state, inst.ID, lb) {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+			if proveDominatingCalleeLenGuard(id) {
+				return true
+			}
+		}
+		// Recognize len(base) - x when 0 <= x <= len(base) (e.g. s[:len(s)-len(suffix)]).
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpBinOp &&
+			val.Def.Token == token.SUB && len(val.Def.Args) == 2 && isLenOfBase(val.Def.Args[0]) {
+			subtrahend := val.Def.Args[1]
+			if proveNonNeg(subtrahend) {
+				return true
+			}
+		}
+		return false
+	}
+
+	proveNonNegWithSub := func(id ValueID) bool {
+		if proveNonNeg(id) {
+			return true
+		}
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpBinOp &&
+			val.Def.Token == token.SUB && len(val.Def.Args) == 2 && isLenOfBase(val.Def.Args[0]) {
+			return proveLessEqualBaseLen(val.Def.Args[1])
+		}
+		return false
+	}
+
+	proveLessEqual := func(leftID, rightID ValueID) bool {
+		if leftID == NoValue || rightID == NoValue || leftID == rightID {
+			return true
+		}
+		if c, ok := constantInt64ValueIR(fn.Value(leftID)); ok && c == 0 {
+			return proveNonNegWithSub(rightID)
+		}
+		if hasState && orderedValueLessEqualIR(state, leftID, rightID) {
+			return true
+		}
+		return rangeLessEqualIR(rangeOf(leftID), rangeOf(rightID))
+	}
+
+	lowID, highID := slice.Args[1], slice.Args[2]
+	if !proveNonNegWithSub(lowID) || !proveNonNegWithSub(highID) {
+		return false
+	}
+	if !proveLessEqualBaseLen(lowID) || !proveLessEqualBaseLen(highID) {
+		return false
+	}
+	if lowID != NoValue && highID != NoValue && !proveLessEqual(lowID, highID) {
+		return false
+	}
+	return true
+}
+
+// calleeTrueRequiresParamLenGE reports whether every block in callee that can
+// return true is dominated by a comparison proving len(params[a]) >= len(params[b]).
+func calleeTrueRequiresParamLenGE(callee *FunctionIR, aIdx, bIdx int) bool {
+	if callee == nil || aIdx < 0 || bIdx < 0 || aIdx >= len(callee.Params) || bIdx >= len(callee.Params) {
+		return false
+	}
+	paramA, paramB := callee.Params[aIdx], callee.Params[bIdx]
+	isLenOf := func(id, target ValueID) bool {
+		v := callee.Value(id)
+		return v != nil && v.Def != nil && v.Def.Operation == IROpCall &&
+			v.Def.Call != nil && v.Def.Call.Builtin == "len" && len(v.Def.Call.Args) == 1 &&
+			v.Def.Call.Args[0] == target
+	}
+	// Check whether a single-predecessor branch edge dom -> child proves
+	// len(paramA) >= len(paramB) with no alternative reconverging path.
+	branchProvesGE := func(dom, child *BlockIR) bool {
+		if dom == nil || child == nil || len(child.Predecessors) != 1 || child.Predecessors[0] != dom || len(dom.Instructions) == 0 {
+			return false
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 || term.Targets[0] == term.Targets[1] {
+			return false
+		}
+		cond := callee.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			return false
+		}
+		op := cond.Def.Token
+		if term.Targets[1] == child {
+			op = inverseComparison(op)
+		} else if term.Targets[0] != child {
+			return false
+		}
+		x, y := cond.Def.Args[0], cond.Def.Args[1]
+		switch op {
+		case token.GEQ, token.GTR:
+			return isLenOf(x, paramA) && isLenOf(y, paramB)
+		case token.LEQ, token.LSS:
+			return isLenOf(x, paramB) && isLenOf(y, paramA)
+		}
+		return false
+	}
+	blockGuarded := func(blk *BlockIR) bool {
+		cur := blk
+		for cur != nil && cur.Idom != nil {
+			if branchProvesGE(cur.Idom, cur) {
+				return true
+			}
+			cur = cur.Idom
+		}
+		return false
+	}
+	checked := false
+	for _, blk := range callee.Blocks {
+		if blk == nil || len(blk.Instructions) == 0 {
+			continue
+		}
+		term := blk.Instructions[len(blk.Instructions)-1]
+		if term.Operation != IROpReturn || len(term.Args) != 1 {
+			continue
+		}
+		ret := callee.Value(term.Args[0])
+		if ret == nil {
+			return false
+		}
+		// Constant false return needs no guard.
+		if ret.Kind == ValConst && ret.Const != nil && ret.Const.Kind() == constant.Bool && !constant.BoolVal(ret.Const) {
+			continue
+		}
+		// Phi returning bool: every non-false incoming edge must be guarded.
+		if ret.Def != nil && ret.Def.Operation == IROpPhi {
+			for _, edge := range ret.Def.PhiEdges {
+				ev := callee.Value(edge.Value)
+				if ev != nil && ev.Kind == ValConst && ev.Const != nil && ev.Const.Kind() == constant.Bool && !constant.BoolVal(ev.Const) {
+					continue
+				}
+				checked = true
+				if !blockGuarded(edge.Pred) {
+					return false
+				}
+			}
+			continue
+		}
+		checked = true
+		if !blockGuarded(blk) {
+			return false
+		}
+	}
+	return checked
+}
+
 func stringSliceBounds(slice *InstructionIR) (low, high int64, ok bool) {
 	if slice == nil || slice.Operation != IROpSlice || len(slice.Args) < 3 || slice.Block == nil || slice.Block.Function == nil {
 		return 0, 0, false
@@ -1402,16 +1782,6 @@ func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*
 		// only known at runtime.
 		return 16, true
 	}
-	if instruction.Operation == IROpExtract && instruction.FieldIdx == 0 && len(instruction.Args) != 0 {
-		tuple := value.Function.Value(instruction.Args[0])
-		if tuple != nil && tuple.Def != nil && tuple.Def.Operation == IROpCall && tuple.Def.Call != nil {
-			call := tuple.Def.Call
-			operation, supported := resolveByteSliceOperationIR(call.ExternalFunction())
-			if supported && (operation == byteSliceCutPrefix || operation == byteSliceCutSuffix) && len(call.Args) != 0 {
-				return boundedSliceLengthIR(value.Function.Value(call.Args[0]), analysis, seen)
-			}
-		}
-	}
 	if proof, ok := analysis.dynamicSliceBoundsIR[instruction]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
 		return proof.length.max.Int64(), true
 	}
@@ -1454,19 +1824,7 @@ func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
 		if isCommCallIR(instruction.Call.StaticCallee, instruction.Call.StaticExt, analysis) {
 			return true
 		}
-		operation, supported := resolveByteSliceOperationIR(instruction.Call.ExternalFunction())
-		return supported && operation == byteSliceTrim
-	case IROpExtract:
-		if instruction.FieldIdx != 0 || len(instruction.Args) == 0 {
-			return false
-		}
-		tuple := value.Function.Value(instruction.Args[0])
-		if tuple == nil || tuple.Def == nil || tuple.Def.Operation != IROpCall || tuple.Def.Call == nil {
-			return false
-		}
-		operation, supported := resolveByteSliceOperationIR(tuple.Def.Call.ExternalFunction())
-		return supported && (operation == byteSliceCutPrefix || operation == byteSliceCutSuffix) &&
-			len(tuple.Def.Call.Args) != 0 && byteSliceBackingIsProven(value.Function.Value(tuple.Def.Call.Args[0]), analysis)
+		return false
 	case IROpPhi:
 		_, ok := analysis.dynamicPhiSlicesIR[instruction]
 		return ok

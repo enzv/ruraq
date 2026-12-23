@@ -1308,7 +1308,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 				}
 				if callIR.Call != nil &&
-					(isNetipFunction(callIR.Call.StaticExt) || isResourceMethodIR(callIR.Call.StaticExt, b.packagePath)) && b.zeroAggregateScratch == 0 {
+					(callIR.Call.StaticResolution.contract == exactContractNetip || isResourceMethodIR(callIR.Call.StaticExt, b.packagePath)) && b.zeroAggregateScratch == 0 {
 					for _, argID := range callIR.Call.Args {
 						arg := b.irFunction.Value(argID)
 						if arg != nil && arg.IsConst() && isAggregateType(arg.Type) {
@@ -6492,13 +6492,11 @@ func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
 		}
 	}
 	common := deferredIR.Call
-	if op, ok := resolveBinaryEndianOperationIR(common.StaticExt); ok && op.write {
-		if len(common.Args) < 3 {
-			return FormatError("deferred binary call has invalid IR arguments")
-		}
-		view, packet := b.analysis.packetsIR[common.Args[1]]
+	if width, big, sliceArgIdx, valArgIdx, ok := matchEndianWriteCalleeIR(common.StaticCallee); ok &&
+		sliceArgIdx < len(common.Args) && valArgIdx < len(common.Args) {
+		view, packet := b.analysis.packetsIR[common.Args[sliceArgIdx]]
 		if !packet {
-			return FormatError("deferred binary call has no packet proof")
+			return FormatError("deferred endian write has no packet proof")
 		}
 		if err := b.loadIR(view.root, asm.R2); err != nil {
 			return err
@@ -6506,12 +6504,12 @@ func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
 		if view.start != 0 {
 			b.emit(asm.Add.Imm(asm.R2, int32(view.start)))
 		}
-		if err := b.loadIR(common.Args[2], asm.R0); err != nil {
+		if err := b.loadIR(common.Args[valArgIdx], asm.R0); err != nil {
 			return err
 		}
-		size := asmSize(op.width)
+		size := asmSize(width)
 		order := asm.LE
-		if op.big {
+		if big {
 			order = asm.BE
 		}
 		b.emit(asm.HostTo(order, asm.R0, size), asm.StoreMem(asm.R2, 0, asm.R0, size))
@@ -6884,40 +6882,13 @@ func (b *backend) lowerCall(callIR *InstructionIR) error {
 	return b.lowerResolvedCall(callIR, callIR.Call.StaticCallee)
 }
 
-func (b *backend) initializeExactCutSliceDescriptorsIR(call *InstructionIR) error {
-	if b == nil || call == nil || call.Call == nil || b.irFunction == nil {
-		return FormatError("bytes cut call is missing from module IR")
-	}
-	for _, argumentID := range call.Call.Args {
-		value := b.irFunction.Value(argumentID)
-		if value == nil || !isSliceType(value.Type) {
-			continue
-		}
-		length, exactLength := staticSequenceLengthIR(b.irFunction, value, "len")
-		capacity, exactCapacity := staticSequenceLengthIR(b.irFunction, value, "cap")
-		if !exactLength || !exactCapacity {
-			continue
-		}
-		lengthSlot, hasLength := b.sliceLengthSlotsIR[argumentID]
-		capacitySlot, hasCapacity := b.sliceCapacitySlotsIR[argumentID]
-		if !hasLength || !hasCapacity {
-			continue
-		}
-		b.emit(
-			asm.StoreImm(asm.R10, lengthSlot, length, asm.DWord),
-			asm.StoreImm(asm.R10, capacitySlot, capacity, asm.DWord),
-		)
-	}
-	return nil
-}
-
 func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR) error {
 	if callIR == nil || callIR.Call == nil {
 		return FormatError("resolved call is missing from module IR")
 	}
 	calleeExt := callIR.Call.StaticExt
 	if calleeExt != nil {
-		if handled, err := b.lowerStdlibPackageCall(callIR, calleeExt); handled || err != nil {
+		if handled, err := b.lowerExactContractCall(callIR, calleeExt); handled || err != nil {
 			return err
 		}
 	}

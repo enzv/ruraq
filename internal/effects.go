@@ -299,44 +299,58 @@ func (builder effectBuilder) addCallEffects(summary *EffectSummary, call *CallCo
 	}
 	callee := call.StaticExt
 	if callee == nil {
-		return nil // Closed invoke and indirect edges are represented separately.
-	}
-	if isUnsafeSliceDataExternal(callee) {
-		return nil
-	}
-	if operation, ok := resolveBinaryEndianOperationIR(callee); ok {
-		if len(call.Args) > 1 {
-			addMemoryEffect(summary, builder.resolver.referenceIR(builder.function, call.Args[1]), operation.write)
-		}
-		return nil
-	}
-	if operation, ok := syncAtomicOperationObject(callee.Object); ok && len(call.Args) != 0 {
-		ref := builder.resolver.referenceIR(builder.function, call.Args[0])
-		if operation != atomicStore {
-			addMemoryEffect(summary, ref, false)
-		}
-		if operation != atomicLoad {
-			addMemoryEffect(summary, ref, true)
-		}
-		return nil
-	}
-	if reads, writes, ok := effectMapOperationIR(callee, builder.module.SourcePackagePath); ok {
-		if len(call.Args) != 0 {
-			ref := builder.resolver.referenceIR(builder.function, call.Args[0])
-			if writes {
-				addMemoryEffect(summary, ref, true)
+		// Conservatively union effects across all external targets of a
+		// multi-target indirect/interface call.
+		for i, ext := range call.ExternalTargets {
+			var res callResolution
+			if i < len(call.TargetResolutions) {
+				res = call.TargetResolutions[i]
 			}
-			if reads {
+			builder.addExternalCallEffects(summary, call, ext, res)
+		}
+		return nil
+	}
+	builder.addExternalCallEffects(summary, call, callee, call.StaticResolution)
+	return nil // Interprocedural effects are propagated from CallEdgeIR.
+}
+
+func (builder effectBuilder) addExternalCallEffects(summary *EffectSummary, call *CallCommonIR, callee *ExternalFunc, res callResolution) {
+	if callee == nil {
+		return
+	}
+	if res.contract == exactContractUnsafe && isUnsafeSliceDataExternal(callee) {
+		return
+	}
+	if res.contract == exactContractSemanticOp {
+		if operation, ok := syncAtomicOperationObject(callee.Object); ok && len(call.Args) != 0 {
+			ref := builder.resolver.referenceIR(builder.function, call.Args[0])
+			if operation != atomicStore {
 				addMemoryEffect(summary, ref, false)
 			}
+			if operation != atomicLoad {
+				addMemoryEffect(summary, ref, true)
+			}
+			return
 		}
-		return nil
 	}
-	if descriptor, registered := effectKernelCallIR(callee, builder.module.SourcePackagePath); registered && descriptor.Effects.writePacket {
-		summary.WriteRegions[MemoryRegion{Kind: RegionPacket}] = struct{}{}
-		return nil
+	if res.contract == exactContractCompilerIntrinsic {
+		if reads, writes, ok := effectMapOperationIR(callee, builder.module.SourcePackagePath); ok {
+			if len(call.Args) != 0 {
+				ref := builder.resolver.referenceIR(builder.function, call.Args[0])
+				if writes {
+					addMemoryEffect(summary, ref, true)
+				}
+				if reads {
+					addMemoryEffect(summary, ref, false)
+				}
+			}
+			return
+		}
+		if descriptor, registered := effectKernelCallIR(callee, builder.module.SourcePackagePath); registered && descriptor.Effects.writePacket {
+			summary.WriteRegions[MemoryRegion{Kind: RegionPacket}] = struct{}{}
+			return
+		}
 	}
-	return nil // Interprocedural effects are propagated from CallEdgeIR.
 }
 
 func (builder effectBuilder) substituteCallEffects(destination *EffectSummary, edge *CallEdgeIR, source EffectSummary) error {
@@ -761,19 +775,10 @@ func knownCallEdgeEffect(module *ModuleIR, edge *CallEdgeIR) bool {
 	if _, supported := resolveMathRandV2OperationIR(function); supported {
 		return true
 	}
-	if _, supported := resolveStdlibOperationIR(function); supported {
-		return true
-	}
 	if _, supported := resolveFloatBitsOperation(function.Object); supported {
 		return true
 	}
-	if _, supported := resolveByteSliceOperationIR(function); supported {
-		return true
-	}
-	if _, supported := resolveStringSequenceOperationIR(function); supported {
-		return true
-	}
-	if _, supported := resolveBinaryEndianOperationIR(function); supported {
+	if _, supported := resolveByteAlgLeafIR(function); supported {
 		return true
 	}
 	if _, _, supported := effectMapOperationIR(function, module.SourcePackagePath); supported {

@@ -24,6 +24,45 @@ func isIOReaderAtType(typ types.Type) bool {
 		named.Obj().Pkg().Path() == "io" && named.Obj().Name() == "ReaderAt"
 }
 
+// isSpecializableIOInterfaceType reports whether typ is a single-method
+// interface structurally matching io.ReaderAt (ReadAt([]byte, int64) (int, error))
+// or io.Writer (Write([]byte) (int, error)), regardless of package origin.
+func isSpecializableIOInterfaceType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	iface, ok := types.Unalias(typ).Underlying().(*types.Interface)
+	if !ok || iface.NumMethods() != 1 {
+		return false
+	}
+	m := iface.Method(0)
+	sig, ok := m.Type().(*types.Signature)
+	if !ok || sig.Variadic() || sig.Results().Len() != 2 {
+		return false
+	}
+	if !types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Int]) ||
+		!isErrorType(sig.Results().At(1).Type()) {
+		return false
+	}
+	switch m.Name() {
+	case "Write":
+		if sig.Params().Len() != 1 {
+			return false
+		}
+		sl, ok := types.Unalias(sig.Params().At(0).Type()).Underlying().(*types.Slice)
+		return ok && types.Identical(types.Unalias(sl.Elem()), types.Typ[types.Byte])
+	case "ReadAt":
+		if sig.Params().Len() != 2 {
+			return false
+		}
+		sl, ok := types.Unalias(sig.Params().At(0).Type()).Underlying().(*types.Slice)
+		return ok && types.Identical(types.Unalias(sl.Elem()), types.Typ[types.Byte]) &&
+			types.Identical(types.Unalias(sig.Params().At(1).Type()), types.Typ[types.Int64])
+	default:
+		return false
+	}
+}
+
 func supportedInterfaceConcreteValue(typ types.Type) bool {
 	if isScalar(typ) {
 		return true

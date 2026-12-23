@@ -322,7 +322,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 					if _, supported := resolveTimeStdlibOperationIR(call.StaticExt); !supported {
 						report(instruction.Position, FormatError("time.%s requires Go runtime semantics because eBPF has no wall-clock calendar semantics", name))
 					}
-				case packageName == "net/netip" && strings.HasPrefix(name, "MustParse"):
+				case call.StaticResolution.contract == exactContractNetip && strings.HasPrefix(name, "MustParse"):
 					_, err := parseNetipConstantIR(instruction)
 					report(instruction.Position, err)
 				}

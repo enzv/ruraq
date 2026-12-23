@@ -1265,7 +1265,7 @@ func (b *backend) lowerIndirectResultsIR(results []ValueID) error {
 		if value == nil || !types.AssignableTo(value.Type, resultType) {
 			return FormatError("subprogram result %d is not assignable to %s", index+1, resultType)
 		}
-		if !isScalar(resultType) && !isAggregateType(resultType) {
+		if !isScalar(resultType) && !isAggregateType(resultType) && !isErrorType(resultType) {
 			return FormatError("subprogram result %d has no supported memory representation", index+1)
 		}
 		if layout.offsets[index] < 0 || layout.offsets[index] > math.MaxInt16 {
@@ -1288,6 +1288,13 @@ func (b *backend) lowerIndirectResultsIR(results []ValueID) error {
 			if err := b.copyMemory(resultType, asm.R1, asm.R2); err != nil {
 				return WrapError(fmt.Sprintf("copy subprogram result %d", index+1), err)
 			}
+			continue
+		}
+		if isErrorType(resultType) {
+			if err := b.loadIR(id, asm.R1); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R2, 0, asm.R1, asm.DWord))
 			continue
 		}
 		if err := b.loadIR(id, asm.R1); err != nil {
@@ -2988,12 +2995,7 @@ func callUsesBoundedNonRetainingSliceIR(call *InstructionIR, value *ValueIR, ana
 	if !usedAsArgument {
 		return false
 	}
-	external := call.Call.ExternalFunction()
-	if isBytesFunctionIR(external) {
-		if _, supported := resolveByteSliceOperationIR(external); !supported {
-			return false
-		}
-	} else if sequenceOpIR(external) == "" {
+	if call.Call.StaticResolution.contract != exactContractByteAlgLeaf {
 		// hash/fnv.Write consumes its byte slice synchronously. Its exact call
 		// shape and bounded input are checked by validateHasher.
 		if fnvReceiver(call) == nil || call.Call.Method == nil || call.Call.Method.Name() != "Write" ||
@@ -3782,11 +3784,6 @@ func (plan packetPlanIR) viewIR(id ValueID) (packetViewIR, bool) {
 	return view, ok
 }
 
-func (plan packetPlanIR) coversValueIR(id ValueID, at *InstructionIR, size int64) bool {
-	view, ok := plan.viewIR(id)
-	return ok && plan.coversIR(view, at, size)
-}
-
 func (plan packetPlanIR) coversIR(view packetViewIR, at *InstructionIR, size int64) bool {
 	return packetViewCoversIR(view, at, size, plan.guards)
 }
@@ -3837,21 +3834,6 @@ func packetLengthIsTotalForContext(kind ebpf.ProgramType) bool {
 	default:
 		return false
 	}
-}
-
-// packetValueCoversIR resolves packet proof state using a translated value ID.
-func (a *functionAnalysis) packetValueCoversIR(id ValueID, at *InstructionIR, size int64) bool {
-	if a == nil || at == nil {
-		return false
-	}
-	function := a.irFunction
-	if at.Block != nil && at.Block.Function != nil {
-		function = at.Block.Function
-	}
-	if function == nil {
-		return false
-	}
-	return a.packetProofsIR(function).coversValueIR(id, at, size)
 }
 
 // packetProofsIR snapshots the canonical MIR keyed packet caches.

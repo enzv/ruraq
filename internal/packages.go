@@ -184,6 +184,345 @@ func globalModificationFunctions(loaded *compilePackage, sources sourcePackageMa
 	return result, nil
 }
 
+func findPackageByPath(roots []*packages.Package, pkgPath string) *packages.Package {
+	var found *packages.Package
+	packages.Visit(roots, func(pkg *packages.Package) bool {
+		if found != nil || pkg == nil {
+			return false
+		}
+		if pkg.PkgPath == pkgPath {
+			found = pkg
+			return false
+		}
+		return true
+	}, nil)
+	return found
+}
+
+// hydrationState maintains a single shared ssa.Program and type universe for
+// on-demand hydration of export-data-only packages (Go stdlib or cached
+// modules) during one reachableModuleIR invocation.
+type hydrationState struct {
+	fset     *token.FileSet
+	roots    []*packages.Package
+	program  *ssa.Program
+	typePkgs map[string]*types.Package
+	ssaPkgs  map[string]*ssa.Package
+	sources  map[string]*sourcePackage
+	instSeq  int
+}
+
+func newHydrationState(roots []*packages.Package, fset *token.FileSet) *hydrationState {
+	if fset == nil {
+		fset = token.NewFileSet()
+	}
+	typePkgs := make(map[string]*types.Package)
+	packages.Visit(roots, func(pkg *packages.Package) bool {
+		if pkg != nil && pkg.PkgPath != "" && pkg.Types != nil {
+			if _, exists := typePkgs[pkg.PkgPath]; !exists {
+				typePkgs[pkg.PkgPath] = pkg.Types
+			}
+		}
+		return true
+	}, nil)
+	return &hydrationState{
+		fset:     fset,
+		roots:    roots,
+		program:  ssa.NewProgram(fset, ssa.InstantiateGenerics),
+		typePkgs: typePkgs,
+		ssaPkgs:  make(map[string]*ssa.Package),
+		sources:  make(map[string]*sourcePackage),
+	}
+}
+
+func (h *hydrationState) addDepStubs(pkg *types.Package, visited map[*types.Package]bool) {
+	if pkg == nil || visited[pkg] {
+		return
+	}
+	visited[pkg] = true
+	for _, imp := range pkg.Imports() {
+		h.addDepStubs(imp, visited)
+	}
+	if h.program.Package(pkg) == nil {
+		h.program.CreatePackage(pkg, nil, nil, true)
+	}
+}
+
+func (h *hydrationState) hydratePackage(pkgPath string) (*sourcePackage, *ssa.Package, error) {
+	if ssaPkg, ok := h.ssaPkgs[pkgPath]; ok {
+		return h.sources[pkgPath], ssaPkg, nil
+	}
+	orig := findPackageByPath(h.roots, pkgPath)
+	if orig == nil || len(orig.CompiledGoFiles) == 0 {
+		h.ssaPkgs[pkgPath] = nil
+		return nil, nil, FormatError("ruraq: source files for %s are unavailable", pkgPath)
+	}
+	cp := *orig
+	cp.Fset = h.fset
+	// Reuse the existing loaded *types.Package universe for all imports so
+	// types.Identical holds across hydrated packages and the root graph.
+	mergedImports := make(map[string]*packages.Package, len(orig.Imports))
+	for impPath, impPkg := range orig.Imports {
+		if impPkg == nil {
+			continue
+		}
+		impCopy := *impPkg
+		if shared := h.typePkgs[impPath]; shared != nil {
+			impCopy.Types = shared
+		}
+		mergedImports[impPath] = &impCopy
+	}
+	cp.Imports = mergedImports
+	if err := typecheckLoadedRoot(&cp, nil); err != nil {
+		h.ssaPkgs[pkgPath] = nil
+		return nil, nil, err
+	}
+	if cp.IllTyped {
+		h.ssaPkgs[pkgPath] = nil
+		return nil, nil, FormatError("ruraq: hydrate %s failed typecheck: %v", pkgPath, cp.Errors)
+	}
+	visited := map[*types.Package]bool{cp.Types: true}
+	for _, imp := range cp.Types.Imports() {
+		h.addDepStubs(imp, visited)
+	}
+	ssaPkg := h.program.CreatePackage(cp.Types, cp.Syntax, cp.TypesInfo, true)
+	ssaPkg.Build()
+	srcPkg := &sourcePackage{
+		Package:      &cp,
+		fileVersions: cp.TypesInfo.FileVersions,
+	}
+	if cp.Module != nil {
+		srcPkg.moduleGoVersion = cp.Module.GoVersion
+	}
+	h.ssaPkgs[pkgPath] = ssaPkg
+	h.sources[pkgPath] = srcPkg
+	return srcPkg, ssaPkg, nil
+}
+
+func identicalParamAndResultTypes(a, b *types.Signature) bool {
+	if a == nil || b == nil || a.Variadic() != b.Variadic() ||
+		a.Params().Len() != b.Params().Len() || a.Results().Len() != b.Results().Len() {
+		return false
+	}
+	for i := range a.Params().Len() {
+		if !types.Identical(types.Unalias(a.Params().At(i).Type()), types.Unalias(b.Params().At(i).Type())) {
+			return false
+		}
+	}
+	for i := range a.Results().Len() {
+		if !types.Identical(types.Unalias(a.Results().At(i).Type()), types.Unalias(b.Results().At(i).Type())) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *hydrationState) resolveMethod(ssaPkg *ssa.Package, target *ssa.Function) *ssa.Function {
+	if ssaPkg == nil || target == nil || target.Signature == nil || target.Signature.Recv() == nil {
+		return nil
+	}
+	recvType := types.Unalias(target.Signature.Recv().Type())
+	isPtr := false
+	if ptr, ok := recvType.(*types.Pointer); ok {
+		isPtr = true
+		recvType = types.Unalias(ptr.Elem())
+	}
+	named, ok := recvType.(*types.Named)
+	if !ok || named.Obj() == nil {
+		return nil
+	}
+	obj := ssaPkg.Pkg.Scope().Lookup(named.Obj().Name())
+	if obj == nil {
+		return nil
+	}
+	hydratedRecv := obj.Type()
+	if isPtr {
+		hydratedRecv = types.NewPointer(hydratedRecv)
+	}
+	methodName := target.Name()
+	if fnObj, ok := target.Object().(*types.Func); ok && fnObj.Name() != "" {
+		methodName = fnObj.Name()
+	}
+	sel := types.NewMethodSet(hydratedRecv).Lookup(ssaPkg.Pkg, methodName)
+	if sel == nil {
+		return nil
+	}
+	fn := h.program.MethodValue(sel)
+	if fn == nil {
+		return nil
+	}
+	if len(fn.Blocks) == 0 {
+		h.program.Build()
+	}
+	if identicalParamAndResultTypes(fn.Signature, target.Signature) {
+		return fn
+	}
+	return nil
+}
+
+func (h *hydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Function) *ssa.Function {
+	if ssaPkg == nil || target == nil || target.Origin() == nil || len(target.TypeArgs()) == 0 {
+		return nil
+	}
+	originName := target.Origin().Name()
+	if originObj, ok := target.Origin().Object().(*types.Func); ok && originObj.Name() != "" {
+		originName = originObj.Name()
+	}
+	if ssaPkg.Func(originName) == nil {
+		return nil
+	}
+	// Synthesize a tiny type-checked instantiation stub inside the shared
+	// hydration ssa.Program so x/tools/go/ssa instantiates the generic body
+	// natively with full go/types identity.
+	h.instSeq++
+	pkgName := fmt.Sprintf("ruraq_inst_%d", h.instSeq)
+	imports := map[string]string{ssaPkg.Pkg.Path(): "_target"}
+	var impCounter int
+	typeExpr := func(t types.Type) (string, bool) {
+		var format func(types.Type) (string, bool)
+		format = func(typ types.Type) (string, bool) {
+			typ = types.Unalias(typ)
+			switch u := typ.(type) {
+			case *types.Basic:
+				return u.Name(), true
+			case *types.Slice:
+				elem, ok := format(u.Elem())
+				return "[]" + elem, ok
+			case *types.Array:
+				elem, ok := format(u.Elem())
+				return fmt.Sprintf("[%d]%s", u.Len(), elem), ok
+			case *types.Pointer:
+				elem, ok := format(u.Elem())
+				return "*" + elem, ok
+			case *types.Named:
+				if u.Obj() == nil {
+					return "", false
+				}
+				if u.Obj().Pkg() == nil {
+					return u.Obj().Name(), true
+				}
+				p := u.Obj().Pkg().Path()
+				alias, exists := imports[p]
+				if !exists {
+					impCounter++
+					alias = fmt.Sprintf("_p%d", impCounter)
+					imports[p] = alias
+				}
+				return alias + "." + u.Obj().Name(), true
+			default:
+				return "", false
+			}
+		}
+		return format(t)
+	}
+	argStrs := make([]string, len(target.TypeArgs()))
+	for i, ta := range target.TypeArgs() {
+		s, ok := typeExpr(ta)
+		if !ok {
+			return nil
+		}
+		argStrs[i] = s
+	}
+	var src strings.Builder
+	fmt.Fprintf(&src, "package %s\n", pkgName)
+	for p, alias := range imports {
+		fmt.Fprintf(&src, "import %s %q\n", alias, p)
+	}
+	fmt.Fprintf(&src, "var _fn = _target.%s[%s]\n", originName, strings.Join(argStrs, ", "))
+
+	file, err := parser.ParseFile(h.fset, pkgName+".go", src.String(), parser.SkipObjectResolution)
+	if err != nil {
+		return nil
+	}
+	impMap := make(map[string]*types.Package, len(imports))
+	for p := range imports {
+		if p == ssaPkg.Pkg.Path() {
+			impMap[p] = ssaPkg.Pkg
+		} else if existing := h.typePkgs[p]; existing != nil {
+			impMap[p] = existing
+		}
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Instances:  make(map[*ast.Ident]types.Instance),
+		Scopes:     make(map[ast.Node]*types.Scope),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	conf := &types.Config{
+		Importer: hydrationImporter(impMap),
+	}
+	stubTypes, err := conf.Check(pkgName, h.fset, []*ast.File{file}, info)
+	if err != nil || stubTypes == nil {
+		return nil
+	}
+	visited := map[*types.Package]bool{stubTypes: true}
+	for _, imp := range stubTypes.Imports() {
+		h.addDepStubs(imp, visited)
+	}
+	stubSSA := h.program.CreatePackage(stubTypes, []*ast.File{file}, info, true)
+	stubSSA.Build()
+	// Locate the instantiated function in stubSSA's init function.
+	initFn := stubSSA.Func("init")
+	if initFn == nil {
+		return nil
+	}
+	for _, blk := range initFn.Blocks {
+		for _, inst := range blk.Instrs {
+			for _, op := range inst.Operands(nil) {
+				if op == nil || *op == nil {
+					continue
+				}
+				if fn, ok := (*op).(*ssa.Function); ok && fn.Origin() != nil && fn.Origin().Name() == originName {
+					if len(fn.Blocks) == 0 {
+						h.program.Build()
+					}
+					if len(fn.Blocks) > 0 && identicalParamAndResultTypes(fn.Signature, target.Signature) {
+						return fn
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type hydrationImporter map[string]*types.Package
+
+func (m hydrationImporter) Import(path string) (*types.Package, error) {
+	if pkg, ok := m[path]; ok && pkg != nil {
+		return pkg, nil
+	}
+	return nil, fmt.Errorf("hydration importer: package %q not in loaded universe", path)
+}
+
+func (h *hydrationState) resolveFunction(ssaPkg *ssa.Package, target *ssa.Function) *ssa.Function {
+	if ssaPkg == nil || target == nil {
+		return nil
+	}
+	if len(target.TypeArgs()) > 0 && target.Origin() != nil {
+		return h.instantiateGeneric(ssaPkg, target)
+	}
+	if target.Signature != nil && target.Signature.Recv() != nil {
+		return h.resolveMethod(ssaPkg, target)
+	}
+	if target.Signature != nil && target.Signature.Recv() == nil {
+		if fn := ssaPkg.Func(target.Name()); fn != nil && types.Identical(fn.Signature, target.Signature) {
+			return fn
+		}
+	}
+	if obj, ok := target.Object().(*types.Func); ok && obj.Type() != nil {
+		if sig, ok := obj.Type().(*types.Signature); ok && sig.Recv() == nil {
+			if fn := ssaPkg.Func(obj.Name()); fn != nil && types.Identical(fn.Signature, sig) {
+				return fn
+			}
+		}
+	}
+	return nil
+}
+
 // reachableModuleIR is the compiler frontend boundary for entry-point
 // reachability and BuildModuleIR. Its result is entirely MIR keyed.
 func (compiler *Compiler) reachableModuleIR(loaded *compilePackage, entry *types.Func, ruraqPackagePath string, sources sourcePackageMap) (*ModuleIR, map[*FunctionIR][]*FunctionIR, map[*types.Var]bool, error) {
@@ -206,18 +545,50 @@ func (compiler *Compiler) reachableModuleIR(loaded *compilePackage, entry *types
 	if err := loaded.ensureFunctionBuilt(frontendEntry); err != nil {
 		return nil, nil, nil, err
 	}
+	activeSources := make(sourcePackageMap, len(sources))
+	for k, v := range sources {
+		activeSources[k] = v
+	}
+	hydration := newHydrationState(loaded.loaded, loaded.root.Fset)
+	hydratedAliases := make(map[*ssa.Function]*ssa.Function)
+	activeBuild := func(fn *ssa.Function) error {
+		if fn != nil && fn.Prog == hydration.program {
+			return nil
+		}
+		return loaded.ensureFunctionBuilt(fn)
+	}
 	planning := frontendPlanningState{
 		boundedRecursion:    make(map[*ssa.Call]boundedRecursiveCall),
 		interfaceParamTypes: make(map[*ssa.Parameter]types.Type),
 	}
-	reachable, sourcePaths, err := compiler.reachableFunctionsWithPlanning(frontendEntry, ruraqPackagePath, sources, &planning, loaded.ensureFunctionBuilt)
+	hydrate := func(callee *ssa.Function) (*ssa.Function, bool) {
+		depPath := ssaFunctionPackagePath(callee)
+		if depPath == "" || depPath == ruraqPackagePath || depPath == "ruraq.dev" {
+			return nil, false
+		}
+		srcPkg, ssaPkg, err := hydration.hydratePackage(depPath)
+		if err != nil || ssaPkg == nil {
+			return nil, false
+		}
+		if srcPkg != nil && srcPkg.Types != nil {
+			activeSources[srcPkg.Types] = srcPkg
+			sources[srcPkg.Types] = srcPkg
+		}
+		resolved := hydration.resolveFunction(ssaPkg, callee)
+		if resolved == nil || len(resolved.Blocks) == 0 {
+			return nil, false
+		}
+		hydratedAliases[callee] = resolved
+		return resolved, true
+	}
+	reachable, sourcePaths, err := compiler.reachableFunctionsWithPlanning(frontendEntry, ruraqPackagePath, activeSources, &planning, activeBuild, hydrate)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if logger.Enabled(context.Background(), slog.LevelDebug) {
 		logger.Debug("reachable resolved", "entry", entry.Name(), "funcs", len(reachable), "duration_ms", time.Since(started).Milliseconds())
 	}
-	module, builder, err := buildModuleIRFrontend(reachable, sources, ruraqPackagePath)
+	module, builder, err := buildModuleIRFrontendWithAliases(reachable, activeSources, ruraqPackagePath, hydratedAliases)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -436,12 +807,12 @@ func bindStaticReaderAtParameterTypesIR(module *ModuleIR) {
 							break
 						}
 						parameter := target.Value(target.Params[index])
-						if parameter == nil || !isIOReaderAtType(parameter.Type) || module.InterfaceParamIR[parameter] != nil {
+						if parameter == nil || !isSpecializableIOInterfaceType(parameter.Type) || module.InterfaceParamIR[parameter] != nil {
 							continue
 						}
 						seen[parameter] = true
 						concrete := objectConcreteType(module, caller, argument, make(map[ValueID]bool))
-						if concrete == nil || isIOReaderAtType(concrete) || !types.AssignableTo(concrete, parameter.Type) {
+						if concrete == nil || isSpecializableIOInterfaceType(concrete) || !types.AssignableTo(concrete, parameter.Type) {
 							unresolved[parameter] = true
 							continue
 						}
@@ -3931,7 +4302,7 @@ func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types
 	if len(function.Blocks) == 0 {
 		return analysis, nil
 	}
-	initial := initialFlowStateIR(function, packagePath, sizes, parameterSliceProofs, kernelParameters, globals)
+	initial := initialFlowStateIR(function, packagePath, sizes, parameterSliceProofs, kernelParameters, interfaceParamTypes, globals)
 	inStates := make(map[*BlockIR]flowStateIR, len(function.Blocks))
 	outStates := make(map[*BlockIR]flowStateIR, len(function.Blocks))
 	updates := make(map[*BlockIR]int, len(function.Blocks))
@@ -3987,7 +4358,7 @@ func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types
 	return analysis, nil
 }
 
-func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Sizes, sliceProofs map[*ValueIR]dynamicSliceProofIR, kernelProofs map[*ValueIR]kernelPointerProof, globals *globalLayout) flowStateIR {
+func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Sizes, sliceProofs map[*ValueIR]dynamicSliceProofIR, kernelProofs map[*ValueIR]kernelPointerProof, interfaceParamTypes map[*ValueIR]types.Type, globals *globalLayout) flowStateIR {
 	state := flowStateIR{
 		function: function, ranges: make(map[ValueID]integerRange), orders: make(map[valueOrderIR]bool),
 		nonZero: make(map[ValueID]bool), pointers: make(map[ValueID]pointerFactIR),
@@ -4040,7 +4411,14 @@ func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Si
 			}
 			continue
 		}
-		if pointer, ok := types.Unalias(parameter.Type).Underlying().(*types.Pointer); ok && isMemoryType(pointer.Elem()) {
+		paramType := parameter.Type
+		if specialized := interfaceParamTypes[parameter]; specialized != nil {
+			paramType = specialized
+			if isKernelSocketPointerType(specialized, packagePath) {
+				state.nonNil[id] = true
+			}
+		}
+		if pointer, ok := types.Unalias(paramType).Underlying().(*types.Pointer); ok && isMemoryType(pointer.Elem()) {
 			size := sizes.Sizeof(pointer.Elem())
 			if size > 0 && size <= maxScratchpadValueSize {
 				state.pointers[id] = pointerFactIR{kind: pointerStack, allocation: id, externalStack: true,
@@ -5263,6 +5641,18 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 				if maxValue, ok := new(big.Int).SetString(value.Const.ExactString(), 0); ok && maxValue.Sign() >= 0 {
 					return integerRange{min: new(big.Int), max: minBig(maxValue, fullRange(instruction.Type).max)}
 				}
+			}
+		}
+	case token.SHR:
+		if !isSigned(instruction.Type) && right.min != nil && right.min.Sign() >= 0 && right.min.IsInt64() {
+			shift := uint(right.min.Int64())
+			full := fullRange(instruction.Type)
+			if full.max != nil && shift < 64 {
+				upper := left.max
+				if upper == nil || upper.Cmp(full.max) > 0 {
+					upper = full.max
+				}
+				return integerRange{min: new(big.Int), max: new(big.Int).Rsh(new(big.Int).Set(upper), shift)}
 			}
 		}
 	}
@@ -7107,32 +7497,7 @@ func constantBool(value ssa.Value) (bool, bool) {
 	}
 }
 
-func (compiler *Compiler) reachableFunctions(entry *ssa.Function, ruraqPackagePath string, packageSources sourcePackageMap) ([]*ssa.Function, map[*ssa.Function][]*ssa.Function, error) {
-	planning := frontendPlanningState{
-		boundedRecursion:    make(map[*ssa.Call]boundedRecursiveCall),
-		interfaceParamTypes: make(map[*ssa.Parameter]types.Type),
-	}
-	return compiler.reachableFunctionsWithPlanning(entry, ruraqPackagePath, packageSources, &planning, buildSSAFunctionDirectly)
-}
-
-func buildSSAFunctionDirectly(function *ssa.Function) error {
-	if function == nil {
-		return FormatError("ruraq: cannot build a nil SSA function")
-	}
-	owner := function.Pkg
-	if owner == nil {
-		if origin := function.Origin(); origin != nil {
-			owner = origin.Pkg
-		}
-	}
-	if owner == nil {
-		return FormatError("ruraq: SSA function %q has no owning package", function.Name())
-	}
-	owner.Build()
-	return nil
-}
-
-func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string, packageSources sourcePackageMap, planning *frontendPlanningState, buildFunction func(*ssa.Function) error) ([]*ssa.Function, map[*ssa.Function][]*ssa.Function, error) {
+func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string, packageSources sourcePackageMap, planning *frontendPlanningState, buildFunction func(*ssa.Function) error, hydrate func(*ssa.Function) (*ssa.Function, bool)) ([]*ssa.Function, map[*ssa.Function][]*ssa.Function, error) {
 	if planning == nil {
 		planning = &frontendPlanningState{}
 	}
@@ -7260,24 +7625,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 						continue
 					}
 					calleeExternal := externalFunctionIR(callee)
-					if calleeExternal != nil && calleeExternal.PkgPath == "context" && calleeExternal.Name == "Background" {
-						continue
-					}
-					if _, supported := resolveMathRandV2Operation(calleeExternal); supported {
-						continue
-					}
-					if fnvWidth(calleeExternal) != 0 || isWriteString(calleeExternal) || sequenceOp(calleeExternal) != "" || isMathRandV2Uint32(calleeExternal) || isMathBitsFunction(calleeExternal) || isMathFloatBitsFunction(callee.Object()) || isEncodingBinaryFunction(calleeExternal) || isBytesFunction(calleeExternal) || isStringsFunction(calleeExternal) || isUnsafeFunctionIR(calleeExternal) || isErrorsFunction(calleeExternal) || isNetipFunction(calleeExternal) || isSlogFunctionIR(calleeExternal) {
-						continue
-					}
-					if _, supported := resolveTimeStdlibOperation(calleeExternal); supported {
-						continue
-					}
-					if isCompilerIntrinsic(externalFunctionIR(callee), ruraqPackagePath) {
-						continue
-					}
-					if _, ok := resolveSemanticOperationIR(calleeExternal); ok {
-						// Special Go operations are validated at the call site instead
-						// of traversing their library implementation.
+					if !resolveCallTarget(calleeExternal, ruraqPackagePath, true).visitsBody() {
 						continue
 					}
 					fset := functionPackage.Fset
@@ -7285,11 +7633,22 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 						return semanticError(fset, position, rejectProof, "call target is not statically resolvable")
 					}
 					// Lazy package SSA does not populate callee.Params until the
-					// owning package is built. Build it before using parameter
-					// metadata for interface specialization.
+					// owning package is built. Build or hydrate it before using
+					// parameter metadata for interface specialization.
 					if state[callee] == 0 {
 						if err := buildFunction(callee); err != nil {
 							return err
+						}
+					}
+					calleePackage := sourcePackageForFunction(callee, packageSources)
+					if state[callee] == 0 && (calleePackage == nil ||
+						(functionSyntax(callee) == nil && !isStaticMethodExpressionThunk(callee) && !isBoundMethodThunk(callee)) ||
+						len(callee.Blocks) == 0) {
+						if hydrate != nil {
+							if hydratedCallee, ok := hydrate(callee); ok {
+								callee = hydratedCallee
+								calleePackage = sourcePackageForFunction(callee, packageSources)
+							}
 						}
 					}
 					edgeCall := call
@@ -7303,7 +7662,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 								break
 							}
 							param := callee.Params[argIdx]
-							if !isIOReaderAtType(param.Type()) {
+							if !isSpecializableIOInterfaceType(param.Type()) {
 								continue
 							}
 							concreteType, _, _, ok := staticInterfaceConcreteValueWithParams(arg, planning.interfaceParamTypes)
@@ -7325,11 +7684,18 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 					if state[callee] != 0 {
 						continue
 					}
-					calleePackage := sourcePackageForFunction(callee, packageSources)
 					if calleePackage == nil ||
 						(functionSyntax(callee) == nil && !isStaticMethodExpressionThunk(callee) && !isBoundMethodThunk(callee)) ||
 						len(callee.Blocks) == 0 {
-						return semanticError(fset, position, rejectImplementation, fmt.Sprintf("source body for %s is unavailable", qualifiedFunctionWithSources(callee, packageSources, ruraqPackagePath)))
+						baseErr := semanticError(fset, position, rejectImplementation, fmt.Sprintf("source body for %s is unavailable", qualifiedFunctionWithSources(callee, packageSources, ruraqPackagePath)))
+						return &diagnosticError{
+							message: fmt.Sprint(baseErr),
+							cause:   baseErr,
+							call: &diagnosticCall{
+								name:     qualifiedFunctionWithSources(function, packageSources, ruraqPackagePath),
+								position: fset.Position(position),
+							},
+						}
 					}
 					if len(functions) >= maxFunctions {
 						return semanticError(fset, position, rejectImplementation, fmt.Sprintf("reachable call graph exceeds %d functions", maxFunctions))
@@ -7364,7 +7730,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 		// frontend SSA graph immutable and rerun reachability with those IR-derived
 		// plans so the final module excludes the recursive component.
 		if compiler.planBoundedRecursiveCalls(functions, cycle, packageSources, planning) > 0 {
-			return compiler.reachableFunctionsWithPlanning(entry, ruraqPackagePath, packageSources, planning, buildFunction)
+			return compiler.reachableFunctionsWithPlanning(entry, ruraqPackagePath, packageSources, planning, buildFunction, hydrate)
 		}
 		first := cycle[0]
 		functionPackage := sourcePackageForFunction(first.caller, packageSources)

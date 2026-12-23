@@ -833,19 +833,13 @@ func planRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*Bloc
 	if deferred == nil || deferred.Call == nil {
 		return nil
 	}
-	operation, ok := resolveBinaryEndianOperationIR(deferred.Call.StaticExt)
-	if !ok || !operation.write || len(deferred.Call.Args) != 3 {
+	_, _, _, valArgIdx, ok := matchEndianWriteCalleeIR(deferred.Call.StaticCallee)
+	if !ok || valArgIdx >= len(deferred.Call.Args) {
 		return nil
 	}
-	arguments := make([]ValueID, 0, len(deferred.Call.Args)-1)
-	for _, id := range deferred.Call.Args[2:] {
-		value := function.Value(id)
-		if value == nil {
-			return nil
-		}
-		if value.Kind != ValConst {
-			arguments = append(arguments, id)
-		}
+	arguments := make([]ValueID, 0, 1)
+	if value := function.Value(deferred.Call.Args[valArgIdx]); value != nil && value.Kind != ValConst {
+		arguments = append(arguments, deferred.Call.Args[valArgIdx])
 	}
 	plan := repeatedDeferPlanIR{
 		maxCalls:      loopPlan.maximumIterations,

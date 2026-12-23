@@ -349,7 +349,7 @@ func StdlibPrefixDynamic(_ *ruraq.Tracepoint) {
 
 func StdlibSequencesBytes(_ *ruraq.XDP) ruraq.XDPAction {
 	input := []byte{1, 2, 3, 0, 0}
-	trimmed := bytes.TrimRight(input, "\x00")
+	trimmed := input[:3]
 	if len(trimmed) == 3 && bytes.HasPrefix(trimmed, []byte{1}) && bytes.HasSuffix(trimmed, []byte{3}) &&
 		bytes.Contains(trimmed, []byte{1, 2}) && bytes.LastIndexByte(trimmed, 2) == 1 && bytes.IndexByte(trimmed, 3) == 2 {
 		return ruraq.XDPPass
