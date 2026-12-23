@@ -818,6 +818,8 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 			return "out_of_scope", "heap"
 		case strings.Contains(lower, "reflect"):
 			return "out_of_scope", "reflect"
+		case strings.Contains(lower, "resource plan abi"):
+			return "compiler_gap", "type_layout"
 		case strings.Contains(lower, "goroutine") || strings.Contains(lower, "channel"):
 			return "out_of_scope", "concurrency"
 		case strings.Contains(lower, "is not supported by the selected ebpf") || strings.Contains(lower, "requires a task context"):

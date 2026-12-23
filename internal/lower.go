@@ -8,6 +8,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"hash/fnv"
 	"io"
 	"math"
 	"sort"
@@ -5266,6 +5267,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		return FormatError("dynamic interface conversion is not supported")
 	case IROpMakeInterface:
+		if v := b.irFunction.Value(instructionIR.ID); v != nil && len(v.Users) == 0 {
+			return nil
+		}
 		if isUnreachablePanicArgumentIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.analysis) ||
 			isSentinelErrorPanicArgValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.packagePath) {
 			return nil
@@ -5278,17 +5282,32 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			return FormatError("interface construction has a missing IR operand")
 		}
 		if isErrorType(instructionIR.Type) {
-			if !isSyscallErrnoType(concrete.Type) {
-				return FormatError("unsupported dynamic error type %s", concrete.Type)
+			if isSyscallErrnoType(concrete.Type) {
+				_ = b.loadIR(concrete.ID, asm.R0)
+				b.emit(
+					asm.Mov.Reg32(asm.R0, asm.R0),
+					asm.LoadImm(asm.R1, int64(bpfErrorTagErrno), asm.DWord),
+					asm.Or.Reg(asm.R0, asm.R1),
+				)
+				_ = b.storeIR(instructionIR.ID, asm.R0)
+				return nil
 			}
-			_ = b.loadIR(concrete.ID, asm.R0)
-			b.emit(
-				asm.Mov.Reg32(asm.R0, asm.R0),
-				asm.LoadImm(asm.R1, int64(bpfErrorTagErrno), asm.DWord),
-				asm.Or.Reg(asm.R0, asm.R1),
-			)
-			_ = b.storeIR(instructionIR.ID, asm.R0)
-			return nil
+			if isScalar(concrete.Type) && !isBool(concrete.Type) {
+				h := fnv.New32a()
+				_, _ = h.Write([]byte(types.TypeString(concrete.Type, nil)))
+				typeTag := (uint64(h.Sum32()) & 0x0fffffff) << 32
+				tag := bpfErrorTagSentinel | typeTag
+				_ = b.loadIR(concrete.ID, asm.R0)
+				b.normalize(asm.R0, concrete.Type)
+				b.emit(
+					asm.Mov.Reg32(asm.R0, asm.R0),
+					asm.LoadImm(asm.R1, int64(tag), asm.DWord),
+					asm.Or.Reg(asm.R0, asm.R1),
+				)
+				_ = b.storeIR(instructionIR.ID, asm.R0)
+				return nil
+			}
+			return FormatError("unsupported dynamic error type %s", concrete.Type)
 		}
 		if unwind, supported := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks); supported && unwind.panic != nil && unwind.panic.Operation == IROpPanic && len(unwind.panic.Args) == 1 {
 			if unwind.panic.Args[0] == instructionIR.ID {

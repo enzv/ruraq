@@ -3408,11 +3408,53 @@ func calleeHasStaticFuncArgIR(caller, callee *FunctionIR, call *InstructionIR) b
 	return false
 }
 
+// isConstructorCalleeIR reports whether callee is a small constructor returning
+// a concrete pointer-to-struct or a non-error interface (such as hash.Hash)
+// whose result does not escape caller via return. Inlining constructors keeps
+// the allocated struct on the caller's stack and exposes its concrete type to
+// interface devirtualization.
+func isConstructorCalleeIR(caller, callee *FunctionIR, call *InstructionIR) bool {
+	if caller == nil || callee == nil || call == nil || callee.Signature == nil ||
+		len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
+		return false
+	}
+	res := callee.Signature.Results()
+	if res.Len() != 1 || functionIRInsnCount(callee) > 64 {
+		return false
+	}
+	rt := types.Unalias(res.At(0).Type())
+	isNonErrorIface := isInterfaceType(rt) && !isErrorType(rt)
+	isStructPtr := false
+	if ptr, ok := rt.Underlying().(*types.Pointer); ok {
+		if _, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok {
+			isStructPtr = true
+		}
+	}
+	if !isNonErrorIface && !isStructPtr {
+		return false
+	}
+	// Never inline a pointer constructor if the caller immediately returns the
+	// pointer (preserves local-stack escape diagnostics).
+	if isStructPtr && call.ID != NoValue {
+		if cv := caller.Value(call.ID); cv != nil {
+			for _, u := range cv.Users {
+				if u != nil && u.Operation == IROpReturn {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *InstructionIR) bool {
 	if caller == nil || callee == nil {
 		return false
 	}
 	if calleeHasStaticFuncArgIR(caller, callee, call) {
+		return true
+	}
+	if isConstructorCalleeIR(caller, callee, call) {
 		return true
 	}
 	crossOrGeneric := caller.PkgPath != callee.PkgPath || len(callee.TypeArgs) > 0
@@ -3492,7 +3534,7 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 	}
 	if crossOrGeneric && callee.Signature != nil {
 		res := callee.Signature.Results()
-		if res.Len() > 1 && countCalleeOpsIR(callee) <= 128 {
+		if res.Len() > 1 && countCalleeOpsIR(callee) <= 256 {
 			allSafe := true
 			for i := range res.Len() {
 				if !isInlineSafeReturnTypeIR(res.At(i).Type()) {
@@ -3614,6 +3656,58 @@ func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
 // of small non-recursive subprograms (L4.7b), followed by refineFunctionIR so
 // SROA/GVN/LICM can dissolve local allocations that previously crossed the
 // call boundary.
+// devirtualizeKnownInterfaceCallsIR rewrites interface method invocations whose
+// receiver is a direct IROpMakeInterface of a concrete value (for example after
+// inlining a constructor returning hash.Hash) into direct static calls so
+// subsequent inlining passes can inline the concrete method.
+func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
+	if module == nil {
+		return
+	}
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		changed := false
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != IROpCall || inst.Call == nil || !inst.Call.IsInvoke {
+					continue
+				}
+				if len(inst.Call.StaticTargets) != 1 || inst.Call.StaticTargets[0] == nil {
+					continue
+				}
+				recv := fn.Value(inst.Call.Value)
+				if recv == nil || recv.Def == nil || recv.Def.Operation != IROpMakeInterface || len(recv.Def.Args) != 1 {
+					continue
+				}
+				concreteID := recv.Def.Args[0]
+				concreteVal := fn.Value(concreteID)
+				if concreteVal == nil || concreteVal.Def == nil || concreteVal.Def.Operation != IROpAlloc {
+					continue
+				}
+				target := inst.Call.StaticTargets[0]
+				if len(target.Params) != len(inst.Call.Args)+1 {
+					continue
+				}
+				inst.Call.IsInvoke = false
+				inst.Call.Method = nil
+				inst.Call.Value = NoValue
+				inst.Call.StaticCallee = target
+				inst.Call.Args = append([]ValueID{concreteID}, inst.Call.Args...)
+				inst.Args = append([]ValueID(nil), inst.Call.Args...)
+				changed = true
+			}
+		}
+		if changed {
+			rebuildValueUsersIR(fn)
+		}
+	}
+}
+
 func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, sizes types.Sizes) int {
 	if module == nil || len(module.Functions) < 2 {
 		return 0
@@ -3622,6 +3716,7 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 	inlinesPerCaller := make(map[*FunctionIR]int, len(module.Functions))
 
 	for pass := 0; pass < maxInlinePasses; pass++ {
+		devirtualizeKnownInterfaceCallsIR(module)
 		funcIdx := make(map[*FunctionIR]int, len(module.Functions))
 		for i, fn := range module.Functions {
 			if fn != nil {
@@ -4132,6 +4227,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	if len(call.Call.Args) != len(callee.Params) {
 		return false
 	}
+	constructorInline := isConstructorCalleeIR(caller, callee, call)
 	if !forwardingWrapper && !stringHelper && callee.Signature != nil {
 		res := callee.Signature.Results()
 		if !provenanceInline {
@@ -4141,7 +4237,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			if res.Len() == 1 && !isInlineSafeScalarReturnTypeIR(res.At(0).Type()) {
 				return false
 			}
-		} else {
+		} else if !constructorInline {
 			for i := range res.Len() {
 				if !isInlineSafeReturnTypeIR(res.At(i).Type()) {
 					return false
@@ -4159,7 +4255,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 				}
 			}
 		}
-		if res.Len() == 1 && calleeReturnsLocalBackingIR(callee) {
+		if res.Len() == 1 && !constructorInline && calleeReturnsLocalBackingIR(callee) {
 			return false
 		}
 	}

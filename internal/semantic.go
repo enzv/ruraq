@@ -1337,6 +1337,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 		}
 	case IROpMakeInterface:
+		if v := function.Value(instruction.ID); v != nil && len(v.Users) == 0 {
+			return nil
+		}
 		if isErrorType(instruction.Type) || supportedStaticInterfaceValueIR(function, instruction) ||
 			staticInterfaceValueHasPlannedAssertionIR(function, instruction) ||
 			semanticInterfaceValueHasRuntimeOperationIR(module, function, instruction) ||
