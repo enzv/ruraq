@@ -944,7 +944,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		pointer, pointerKnown := analysis.pointerAtIR(address, instruction)
 		prov := provenanceForValueIR(address, instruction, analysis)
-		if prov.readOnly {
+		if prov.ReadOnly {
 			return reject(rejectProof, "write through a read-only pointer or slice")
 		}
 		mutableByteElement := semanticMutableByteSliceElementIR(function, address, analysis)
@@ -1481,7 +1481,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 					accessSize = typeSizeof(pointer.Elem(), analysis.sizes)
 				}
 				prov := provenanceForValueIR(source, instruction, analysis)
-				if prov.region == regionPacket {
+				if prov.Region == regionPacket {
 					if ptr, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
 						if err := validateHostLayoutBoundary(ptr.Elem()); err != nil {
 							return reject(rejectProof, err.Error())
@@ -1489,7 +1489,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 					}
 					return nil
 				}
-				if prov.region == regionNull {
+				if prov.Region == regionNull {
 					return nil
 				}
 				if canReadProvenance(prov, accessSize) {
@@ -2665,7 +2665,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			if len(call.Args) == 1 && analysis.sizes != nil {
 				argument := function.Value(call.Args[0])
 				prov := provenanceForValueIR(argument, instruction, analysis)
-				if prov.readOnly {
+				if prov.ReadOnly {
 					return semanticError(fset, instruction.Position, rejectProof, "built-in clear cannot mutate a read-only slice")
 				}
 				if _, fixed := localSliceMemoryLayoutOfIR(argument, analysis, analysis.sizes); fixed {
@@ -3029,8 +3029,8 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				}
 				elemSize := typeSizeof(pointer.Elem(), analysis.sizes)
 				prov := provenanceForValueIR(validatedArgument, instruction, analysis)
-				nonNilRodataOrScratch := (prov.region == regionRodata || prov.region == regionScratch) &&
-					prov.minOff >= 0 && (elemSize <= 0 || prov.maxOff+elemSize <= prov.maxExtent)
+				nonNilRodataOrScratch := (prov.Region == regionRodata || prov.Region == regionScratch) &&
+					prov.MinOff >= 0 && (elemSize <= 0 || prov.MaxOff+elemSize <= prov.MaxExtent)
 				if !analysis.hasStackPointerIR(validatedArgument, instruction, elemSize) && !nonNilRodataOrScratch {
 					if target.Signature.Recv() != nil && index == 0 {
 						return FormatError("pointer receiver must reference proven non-nil local stack storage")
@@ -3777,7 +3777,7 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 					if !canWriteProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
 						return true, rejectProof, FormatError("subtle.XORBytes destination has no writable backing proof")
 					}
-					if prov.readOnly {
+					if prov.ReadOnly {
 						return true, rejectProof, FormatError("subtle.XORBytes destination is read-only")
 					}
 				} else if !canReadProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {

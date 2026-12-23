@@ -2414,7 +2414,7 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (loca
 	if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.globals); isRODst {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
-	if prov := provenanceForValueIR(destination, call, analysis); prov.readOnly {
+	if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
 	if isStringType(source.Type) && isByteType(destinationType.Elem()) {
@@ -3774,12 +3774,12 @@ func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (i
 	}
 	delta, constant := constantInt64IR(call.Block.Function, deltaValue.ID)
 	prov := provenanceForValueIR(base, call, analysis)
-	if prov.region == regionUnknown || prov.region == regionNull {
+	if prov.Region == regionUnknown || prov.Region == regionNull {
 		return 0, FormatError("unsafe.Add result must remain within a live local allocation with fixed pointer provenance")
 	}
 	if constant {
-		if prov.region != regionPacket {
-			if prov.minOff+delta < 0 || prov.maxOff+delta > prov.maxExtent {
+		if prov.Region != regionPacket {
+			if prov.MinOff+delta < 0 || prov.MaxOff+delta > prov.MaxExtent {
 				return 0, FormatError("unsafe.Add result must remain within a live local allocation with fixed pointer provenance")
 			}
 		}
@@ -3792,8 +3792,8 @@ func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (i
 	if deltaRange.min == nil || deltaRange.max == nil || !deltaRange.min.IsInt64() || !deltaRange.max.IsInt64() {
 		return 0, FormatError("unsafe.Add offset must be a representable integer constant or proven bounded offset")
 	}
-	if prov.region != regionPacket {
-		if prov.minOff+deltaRange.min.Int64() < 0 || prov.maxOff+deltaRange.max.Int64() > prov.maxExtent {
+	if prov.Region != regionPacket {
+		if prov.MinOff+deltaRange.min.Int64() < 0 || prov.MaxOff+deltaRange.max.Int64() > prov.MaxExtent {
 			return 0, FormatError("unsafe.Add offset must be a representable integer constant or proven bounded offset")
 		}
 	}
@@ -3931,12 +3931,12 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 		return proof, pointerFactIR{}, maxLen == 0
 	}
 	prov := provenanceForValueIR(pointerValue, call, analysis)
-	if prov.region == regionUnknown || prov.region == regionNull {
+	if prov.Region == regionUnknown || prov.Region == regionNull {
 		return dynamicSliceProofIR{}, pointerFactIR{}, false
 	}
 	byteLength := maxLen * stride
-	if prov.region != regionPacket {
-		if prov.minOff < 0 || prov.maxOff+byteLength > prov.maxExtent {
+	if prov.Region != regionPacket {
+		if prov.MinOff < 0 || prov.MaxOff+byteLength > prov.MaxExtent {
 			return dynamicSliceProofIR{}, pointerFactIR{}, false
 		}
 	}
@@ -3949,24 +3949,24 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 			return dynamicSliceProofIR{}, pointerFactIR{}, false
 		}
 		pointer.extent = byteLength
-		pointer.readOnly = pointer.readOnly || prov.readOnly
+		pointer.readOnly = pointer.readOnly || prov.ReadOnly
 		pointer.alignment = gcd(pointer.alignment, int(analysis.sizes.Alignof(sliceType.Elem())))
 		return proof, pointer, true
 	}
 	// Rodata / StringData / Packet provenance without a stack pointerFactIR:
-	if prov.region == regionRodata || prov.region == regionPacket || prov.readOnly {
+	if prov.Region == regionRodata || prov.Region == regionPacket || prov.ReadOnly {
 		kind := pointerGlobalData
-		if prov.region == regionStack || prov.region == regionScratch {
+		if prov.Region == regionStack || prov.Region == regionScratch {
 			kind = pointerStack
 		}
 		fact := pointerFactIR{
 			kind:             kind,
 			origin:           pointerValue.ID,
-			offset:           integerRange{min: big.NewInt(prov.minOff), max: big.NewInt(prov.maxOff)},
+			offset:           integerRange{min: big.NewInt(prov.MinOff), max: big.NewInt(prov.MaxOff)},
 			extent:           byteLength,
-			allocationExtent: prov.maxExtent,
+			allocationExtent: prov.MaxExtent,
 			alignment:        int(analysis.sizes.Alignof(sliceType.Elem())),
-			readOnly:         prov.readOnly,
+			readOnly:         prov.ReadOnly,
 		}
 		return proof, fact, true
 	}
@@ -4027,11 +4027,11 @@ func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalys
 			fact := pointerFactIR{
 				kind:             pointerGlobalData,
 				origin:           source.ID,
-				offset:           integerRange{min: big.NewInt(prov.minOff), max: big.NewInt(prov.maxOff)},
-				extent:           prov.maxExtent - prov.minOff,
-				allocationExtent: prov.maxExtent,
+				offset:           integerRange{min: big.NewInt(prov.MinOff), max: big.NewInt(prov.MaxOff)},
+				extent:           prov.MaxExtent - prov.MinOff,
+				allocationExtent: prov.MaxExtent,
 				alignment:        int(analysis.sizes.Alignof(slice.Elem())),
-				readOnly:         prov.readOnly,
+				readOnly:         prov.ReadOnly,
 			}
 			rememberPointerFactAfterIR(call, call.ID, fact, analysis)
 			return nil
@@ -4107,7 +4107,7 @@ func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis)
 		return nil
 	}
 	prov := provenanceForValueIR(ptr, call, analysis)
-	if prov.region == regionUnknown || prov.region == regionNull {
+	if prov.Region == regionUnknown || prov.Region == regionNull {
 		return FormatError("unsafe.String requires a pointer with proven memory backing")
 	}
 	if state, ok := analysis.stateBeforeIR[call]; ok {
@@ -4115,7 +4115,7 @@ func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis)
 		if lenRange.min == nil || lenRange.max == nil || lenRange.min.Sign() < 0 || !lenRange.max.IsInt64() {
 			return FormatError("unsafe.String requires a non-negative bounded length")
 		}
-		if prov.region != regionPacket && prov.maxOff+lenRange.max.Int64() > prov.maxExtent {
+		if prov.Region != regionPacket && prov.MaxOff+lenRange.max.Int64() > prov.MaxExtent {
 			return FormatError("unsafe.String length exceeds pointer backing extent")
 		}
 	}
@@ -4213,12 +4213,12 @@ func (b *backend) lowerUnsafeAddCallIR(call *InstructionIR) error {
 		}
 		b.normalize(asm.R1, deltaVal.Type)
 		prov := provenanceForValueIR(b.irValue(call.Call.Args[0]), call, b.analysis)
-		if prov.maxExtent > 0 && prov.maxExtent <= math.MaxInt32 {
+		if prov.MaxExtent > 0 && prov.MaxExtent <= math.MaxInt32 {
 			okLabel := b.valueLabelIR(call.ID, "unsafe_add_ok")
 			if isSigned(deltaVal.Type) {
 				b.emit(asm.JSLT.Imm(asm.R1, 0, okLabel))
 			}
-			b.emit(asm.JLE.Imm(asm.R1, int32(prov.maxExtent), okLabel))
+			b.emit(asm.JLE.Imm(asm.R1, int32(prov.MaxExtent), okLabel))
 			b.emit(asm.Mov.Imm(asm.R1, 0))
 			b.mark(okLabel)
 		}
@@ -4955,262 +4955,34 @@ func specializePacketParametersIR(functions []*FunctionIR, analyses map[*Functio
 	return plans, nil
 }
 
-// hasHostLayout reports whether st directly declares a structs.HostLayout
-// marker field (including type aliases and defined wrapper structs whose
-// underlying struct has a single unexported blank structs.hostLayout field).
-func hasHostLayout(st *types.Struct) bool {
-	if st == nil {
-		return false
-	}
-	for i := range st.NumFields() {
-		if isHostLayoutMarkerType(st.Field(i).Type()) {
-			return true
-		}
-	}
-	return false
-}
-
-func isHostLayoutMarkerType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	u, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok || u.NumFields() != 1 {
-		return false
-	}
-	f := u.Field(0)
-	if f.Exported() || f.Name() != "_" {
-		return false
-	}
-	named, ok := types.Unalias(f.Type()).(*types.Named)
-	if !ok || named.Obj() == nil {
-		return false
-	}
-	pkg := named.Obj().Pkg()
-	return pkg != nil && pkg.Path() == "structs" && named.Obj().Name() == "hostLayout"
-}
-
-// isZeroSizedMarkerField reports whether a struct field is a zero-sized marker
-// such as structs.HostLayout, [0]func(), [0]T, or struct{} that should be
-// omitted from BTF_KIND_STRUCT member tables while preserving member offsets.
-func isZeroSizedMarkerField(typ types.Type, sizes types.Sizes) bool {
-	if typ == nil {
-		return false
-	}
-	if isHostLayoutMarkerType(typ) {
-		return true
-	}
-	switch u := types.Unalias(typ).Underlying().(type) {
-	case *types.Array:
-		return u.Len() == 0
-	case *types.Struct:
-		if u.NumFields() == 0 {
-			return true
-		}
-		if sizes != nil && sizes.Sizeof(u) == 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// typeSizeof returns the byte size of typ, applying C-ABI zero-tail sizing
-// when typ is a struct with a direct structs.HostLayout marker (zero-sized
-// trailing fields contribute alignment without adding a synthetic 1-byte tail).
-func typeSizeof(typ types.Type, sizes types.Sizes) int64 {
-	if typ == nil || sizes == nil {
-		return 0
-	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok || !hasHostLayout(st) {
-		return sizes.Sizeof(typ)
-	}
-	var offset int64
-	maxAlign := int64(1)
-	for i := range st.NumFields() {
-		ft := st.Field(i).Type()
-		align := sizes.Alignof(ft)
-		if align <= 0 {
-			align = 1
-		}
-		if align > maxAlign {
-			maxAlign = align
-		}
-		offset = (offset + align - 1) &^ (align - 1)
-		offset += typeSizeof(ft, sizes)
-	}
-	if offset == 0 {
-		return 0
-	}
-	return (offset + maxAlign - 1) &^ (maxAlign - 1)
-}
-
-// structOffsets computes field byte offsets for st, matching typeSizeof for
-// structs.HostLayout types and delegating to sizes.Offsetsof otherwise.
-func structOffsets(st *types.Struct, sizes types.Sizes) []int64 {
-	if st == nil || sizes == nil {
-		return nil
-	}
-	n := st.NumFields()
-	if n == 0 {
-		return nil
-	}
-	if !hasHostLayout(st) {
-		return sizes.Offsetsof(structFields(st))
-	}
-	offsets := make([]int64, n)
-	var offset int64
-	for i := range n {
-		ft := st.Field(i).Type()
-		align := sizes.Alignof(ft)
-		if align <= 0 {
-			align = 1
-		}
-		offset = (offset + align - 1) &^ (align - 1)
-		offsets[i] = offset
-		offset += typeSizeof(ft, sizes)
-	}
-	return offsets
-}
-
-// validateHostLayoutBoundary recursively rejects any Go runtime descriptor
-// (*T, unsafe.Pointer, string, []T, map, func, interface, chan) inside a
-// structs.HostLayout struct crossing a kernel boundary (BPF map key/value,
-// ringbuf event, or zero-copy packet cast).
-func validateHostLayoutBoundary(typ types.Type) error {
-	if typ == nil {
-		return nil
-	}
-	if ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
-		typ = ptr.Elem()
-	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok || !hasHostLayout(st) {
-		return nil
-	}
-	return validateHostLayoutFields(st, "")
-}
-
-func validateHostLayoutFields(st *types.Struct, prefix string) error {
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		ft := f.Type()
-		if isZeroSizedMarkerField(ft, nil) {
-			continue
-		}
-		path := f.Name()
-		if prefix != "" {
-			path = prefix + "." + path
-		}
-		if err := validateHostLayoutFieldType(ft, path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validateHostLayoutFieldType(typ types.Type, path string) error {
-	u := types.Unalias(typ).Underlying()
-	switch t := u.(type) {
-	case *types.Basic:
-		if t.Kind() == types.UnsafePointer || t.Kind() == types.String || t.Kind() == types.UntypedString {
-			return FormatError("structs.HostLayout field %q has disallowed Go runtime descriptor type %s", path, typ)
-		}
-		return nil
-	case *types.Pointer, *types.Slice, *types.Map, *types.Signature, *types.Interface, *types.Chan:
-		return FormatError("structs.HostLayout field %q has disallowed Go runtime descriptor type %s", path, typ)
-	case *types.Array:
-		if t.Len() == 0 {
-			return nil
-		}
-		return validateHostLayoutFieldType(t.Elem(), path+"[]")
-	case *types.Struct:
-		return validateHostLayoutFields(t, path)
-	default:
-		return FormatError("structs.HostLayout field %q has unsupported type %s", path, typ)
-	}
-}
-
-// memRegion classifies the 8-region memory provenance lattice used across
-// unsafe pointer/slice operations, Store, copy, clear, and subtle.XORBytes.
-type memRegion uint8
-
-const (
-	regionUnknown memRegion = iota
-	regionNull
-	regionPacket
-	regionRodata
-	regionData
-	regionMapVal
-	regionStack
-	regionScratch
-)
-
-// memProvenance tracks the backing region, proven byte-offset bounds, total
-// backing extent, and read-only status for a pointer, slice, or string value.
-type memProvenance struct {
-	region    memRegion
-	allocID   int
-	minOff    int64
-	maxOff    int64
-	maxExtent int64
-	readOnly  bool
-}
-
-func canWriteProvenance(p memProvenance, width int64) bool {
-	if p.readOnly || width < 0 || p.minOff < 0 {
-		return false
-	}
-	switch p.region {
-	case regionStack, regionScratch, regionData, regionMapVal:
-		return p.maxExtent > 0 && p.maxOff+width <= p.maxExtent
-	default:
-		return false
-	}
-}
-
-func canReadProvenance(p memProvenance, width int64) bool {
-	if width < 0 || p.minOff < 0 {
-		return false
-	}
-	switch p.region {
-	case regionPacket:
-		return true
-	case regionStack, regionScratch, regionData, regionRodata, regionMapVal:
-		return p.maxExtent > 0 && p.maxOff+width <= p.maxExtent
-	default:
-		return false
-	}
-}
-
 func provenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) memProvenance {
 	return provenanceForValueSeenIR(value, at, analysis, make(map[ValueID]bool))
 }
 
 func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, seen map[ValueID]bool) memProvenance {
 	if value == nil || analysis == nil || seen[value.ID] {
-		return memProvenance{region: regionUnknown}
+		return memProvenance{Region: regionUnknown}
 	}
 	seen[value.ID] = true
 	if value.IsNil() {
-		return memProvenance{region: regionNull}
+		return memProvenance{Region: regionNull}
 	}
 	fn := value.Function
 	if fn == nil && at != nil && at.Block != nil {
 		fn = at.Block.Function
 	}
 	if _, isPkt := analysis.packetViewForIR(value.ID); isPkt {
-		return memProvenance{region: regionPacket, allocID: int(value.ID)}
+		return memProvenance{Region: regionPacket, AllocID: int(value.ID)}
 	}
 	if fn != nil && analysis.globals != nil {
 		if _, info, isRO := rodataSliceGlobalForValueIR(fn, value, analysis.globals); isRO {
 			return memProvenance{
-				region:    regionRodata,
-				allocID:   int(value.ID),
-				minOff:    0,
-				maxOff:    0,
-				maxExtent: info.length,
-				readOnly:  true,
+				Region:    regionRodata,
+				AllocID:   int(value.ID),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: info.length,
+				ReadOnly:  true,
 			}
 		}
 	}
@@ -5222,9 +4994,9 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				if src != nil {
 					if isUnsafePointerType(value.Type) && isInteger(src.Type) {
 						if c, ok := constantInt64IR(fn, src.ID); ok && c == 0 {
-							return memProvenance{region: regionNull}
+							return memProvenance{Region: regionNull}
 						}
-						return memProvenance{region: regionUnknown}
+						return memProvenance{Region: regionUnknown}
 					}
 					if isUnsafePointerType(value.Type) || isUnsafePointerType(src.Type) || isPointerType(value.Type) || isSliceType(value.Type) {
 						return provenanceForValueSeenIR(src, at, analysis, seen)
@@ -5237,23 +5009,23 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 					src := fn.Value(value.Def.Call.Args[0])
 					maxLen, bounded := boundedStringLengthIR(src, analysis, make(map[*ValueIR]bool))
 					if !bounded || maxLen < 0 {
-						return memProvenance{region: regionUnknown, readOnly: true}
+						return memProvenance{Region: regionUnknown, ReadOnly: true}
 					}
 					reg := regionRodata
 					if src != nil && !src.IsConst() {
-						if srcProv := provenanceForValueSeenIR(src, at, analysis, seen); srcProv.region != regionUnknown {
-							reg = srcProv.region
+						if srcProv := provenanceForValueSeenIR(src, at, analysis, seen); srcProv.Region != regionUnknown {
+							reg = srcProv.Region
 						} else {
 							reg = regionStack
 						}
 					}
 					return memProvenance{
-						region:    reg,
-						allocID:   int(value.ID),
-						minOff:    0,
-						maxOff:    0,
-						maxExtent: maxLen,
-						readOnly:  true,
+						Region:    reg,
+						AllocID:   int(value.ID),
+						MinOff:    0,
+						MaxOff:    0,
+						MaxExtent: maxLen,
+						ReadOnly:  true,
 					}
 				}
 				if isUnsafeSliceDataCallIR(value.Def.Call) && len(value.Def.Call.Args) == 1 {
@@ -5261,24 +5033,24 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				}
 				if isUnsafeSliceCallIR(value.Def.Call) && len(value.Def.Call.Args) == 2 {
 					baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
-					if baseProv.region != regionUnknown {
+					if baseProv.Region != regionUnknown {
 						return baseProv
 					}
 				}
 				if isUnsafeBuiltinCallIR(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
 					baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
-					if baseProv.region != regionUnknown && baseProv.region != regionNull {
+					if baseProv.Region != regionUnknown && baseProv.Region != regionNull {
 						if delta, ok := constantInt64IR(fn, value.Def.Call.Args[1]); ok {
-							baseProv.minOff += delta
-							baseProv.maxOff += delta
+							baseProv.MinOff += delta
+							baseProv.MaxOff += delta
 							return baseProv
 						}
 						if at != nil {
 							if state, ok := analysis.stateBeforeIR[at]; ok {
 								dr := rangeOfValueIR(fn, value.Def.Call.Args[1], state)
 								if dr.min != nil && dr.max != nil && dr.min.IsInt64() && dr.max.IsInt64() {
-									baseProv.minOff += dr.min.Int64()
-									baseProv.maxOff += dr.max.Int64()
+									baseProv.MinOff += dr.min.Int64()
+									baseProv.MaxOff += dr.max.Int64()
 									return baseProv
 								}
 							}
@@ -5290,13 +5062,13 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 			if len(value.Def.Args) == 1 && fn != nil && analysis.sizes != nil {
 				baseVal := fn.Value(value.Def.Args[0])
 				baseProv := provenanceForValueSeenIR(baseVal, at, analysis, seen)
-				if baseProv.region != regionUnknown && baseProv.region != regionNull && baseVal != nil {
+				if baseProv.Region != regionUnknown && baseProv.Region != regionNull && baseVal != nil {
 					if ptr, ok := types.Unalias(baseVal.Type).Underlying().(*types.Pointer); ok {
 						if st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok &&
 							value.Def.FieldIdx >= 0 && value.Def.FieldIdx < st.NumFields() {
 							off := structOffsets(st, analysis.sizes)[value.Def.FieldIdx]
-							baseProv.minOff += off
-							baseProv.maxOff += off
+							baseProv.MinOff += off
+							baseProv.MaxOff += off
 							return baseProv
 						}
 					}
@@ -5306,7 +5078,7 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 			if len(value.Def.Args) == 2 && fn != nil && analysis.sizes != nil {
 				baseVal := fn.Value(value.Def.Args[0])
 				baseProv := provenanceForValueSeenIR(baseVal, at, analysis, seen)
-				if baseProv.region != regionUnknown && baseProv.region != regionNull && baseVal != nil {
+				if baseProv.Region != regionUnknown && baseProv.Region != regionNull && baseVal != nil {
 					var elem types.Type
 					switch u := types.Unalias(baseVal.Type).Underlying().(type) {
 					case *types.Slice:
@@ -5321,13 +5093,13 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 					if elem != nil {
 						stride := typeSizeof(elem, analysis.sizes)
 						if ir, ok := analysis.indexRangesIR[value.Def]; ok && ir.min != nil && ir.max != nil && ir.min.IsInt64() && ir.max.IsInt64() {
-							baseProv.minOff += ir.min.Int64() * stride
-							baseProv.maxOff += ir.max.Int64() * stride
+							baseProv.MinOff += ir.min.Int64() * stride
+							baseProv.MaxOff += ir.max.Int64() * stride
 							return baseProv
 						}
 						if c, ok := constantInt64IR(fn, value.Def.Args[1]); ok && c >= 0 {
-							baseProv.minOff += c * stride
-							baseProv.maxOff += c * stride
+							baseProv.MinOff += c * stride
+							baseProv.MaxOff += c * stride
 							return baseProv
 						}
 					}
@@ -5336,12 +5108,12 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 		case IROpSlice:
 			if len(value.Def.Args) >= 1 && fn != nil {
 				baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Args[0]), at, analysis, seen)
-				if baseProv.region != regionUnknown && baseProv.region != regionNull {
+				if baseProv.Region != regionUnknown && baseProv.Region != regionNull {
 					if proof, ok := analysis.dynamicSliceBoundsIR[value.Def]; ok && proof.element != nil && analysis.sizes != nil {
 						stride := typeSizeof(proof.element, analysis.sizes)
 						if proof.low.min != nil && proof.low.max != nil && proof.low.min.IsInt64() && proof.low.max.IsInt64() {
-							baseProv.minOff += proof.low.min.Int64() * stride
-							baseProv.maxOff += proof.low.max.Int64() * stride
+							baseProv.MinOff += proof.low.min.Int64() * stride
+							baseProv.MaxOff += proof.low.max.Int64() * stride
 						}
 					}
 					return baseProv
@@ -5370,62 +5142,62 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 			extent := proof.capacityUpper * stride
 			if proof.backing != NoValue && proof.backing != value.ID && fn != nil {
 				backProv := provenanceForValueSeenIR(fn.Value(proof.backing), at, analysis, seen)
-				if backProv.region != regionUnknown {
+				if backProv.Region != regionUnknown {
 					return backProv
 				}
 			}
 			return memProvenance{
-				region:    regionScratch,
-				allocID:   int(proof.backing),
-				minOff:    0,
-				maxOff:    0,
-				maxExtent: extent,
+				Region:    regionScratch,
+				AllocID:   int(proof.backing),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: extent,
 			}
 		}
 	}
-	return memProvenance{region: regionUnknown}
+	return memProvenance{Region: regionUnknown}
 }
 
 func provenanceFromPointerFactIR(ptr pointerFactIR, analysis *functionAnalysis) memProvenance {
 	if ptr.invalidated {
-		return memProvenance{region: regionUnknown}
+		return memProvenance{Region: regionUnknown}
 	}
 	prov := memProvenance{
-		allocID:   int(ptr.allocation),
-		maxExtent: ptr.allocationExtent,
-		readOnly:  ptr.readOnly,
+		AllocID:   int(ptr.allocation),
+		MaxExtent: ptr.allocationExtent,
+		ReadOnly:  ptr.readOnly,
 	}
-	if prov.allocID == 0 {
-		prov.allocID = int(ptr.origin)
+	if prov.AllocID == 0 {
+		prov.AllocID = int(ptr.origin)
 	}
 	if ptr.offset.min != nil && ptr.offset.min.IsInt64() {
-		prov.minOff = ptr.offset.min.Int64()
+		prov.MinOff = ptr.offset.min.Int64()
 	}
 	if ptr.offset.max != nil && ptr.offset.max.IsInt64() {
-		prov.maxOff = ptr.offset.max.Int64()
+		prov.MaxOff = ptr.offset.max.Int64()
 	}
 	switch ptr.kind {
 	case pointerStack:
 		if ptr.isScratch {
-			prov.region = regionScratch
+			prov.Region = regionScratch
 		} else {
-			prov.region = regionStack
+			prov.Region = regionStack
 		}
 	case pointerGlobalData:
-		prov.region = regionData
+		prov.Region = regionData
 		if ptr.global != nil && analysis != nil && analysis.globals != nil {
 			if loc, found := analysis.globals.addressIR(ptr.global); found && strings.HasPrefix(loc.section, ".rodata") {
-				prov.region = regionRodata
-				prov.readOnly = true
+				prov.Region = regionRodata
+				prov.ReadOnly = true
 			}
 		}
 		if ptr.readOnly {
-			prov.region = regionRodata
+			prov.Region = regionRodata
 		}
 	case pointerMapValue:
-		prov.region = regionMapVal
+		prov.Region = regionMapVal
 	default:
-		prov.region = regionUnknown
+		prov.Region = regionUnknown
 	}
 	return prov
 }

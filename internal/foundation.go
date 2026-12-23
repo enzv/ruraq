@@ -15,6 +15,7 @@ import (
 
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
 
@@ -241,3 +242,28 @@ func rodataScalarElementSize(typ types.Type) (uint8, bool) {
 func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder binary.ByteOrder) ([]byte, uint8, bool) {
 	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }
+
+type memProvenance = mir.MemProvenance
+
+const (
+	regionUnknown = mir.MemUnknown
+	regionNull    = mir.MemNull
+	regionPacket  = mir.MemPacket
+	regionRodata  = mir.MemRodata
+	regionData    = mir.MemData
+	regionMapVal  = mir.MemMapVal
+	regionStack   = mir.MemStack
+	regionScratch = mir.MemScratch
+)
+
+func isHostLayoutMarkerType(typ types.Type) bool           { return mir.IsHostLayoutMarkerType(typ) }
+func isZeroSizedMarkerField(t types.Type, s types.Sizes) bool {
+	return mir.IsZeroSizedMarkerField(t, s)
+}
+func typeSizeof(typ types.Type, sizes types.Sizes) int64    { return mir.TypeSizeof(typ, sizes) }
+func structOffsets(st *types.Struct, sizes types.Sizes) []int64 {
+	return mir.StructOffsets(st, sizes)
+}
+func validateHostLayoutBoundary(typ types.Type) error       { return mir.ValidateHostLayoutBoundary(typ) }
+func canWriteProvenance(p memProvenance, width int64) bool  { return mir.CanWriteProvenance(p, width) }
+func canReadProvenance(p memProvenance, width int64) bool   { return mir.CanReadProvenance(p, width) }
