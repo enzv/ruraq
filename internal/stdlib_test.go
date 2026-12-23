@@ -9,11 +9,20 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/constant"
+	"go/format"
 	"go/importer"
+	"go/parser"
+	"go/token"
 	"go/types"
 	"math/bits"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -773,40 +782,204 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 	case "compiler-unsupported":
 		switch {
 		case strings.Contains(lower, "source body") && strings.Contains(lower, "unavailable"):
+			if strings.Contains(lower, "syscall") {
+				return "out_of_scope", "syscall"
+			}
+			if strings.Contains(lower, "runtime") {
+				return "out_of_scope", "runtime"
+			}
 			return "out_of_scope", "assembly"
-		case strings.Contains(lower, "rodata") || strings.Contains(lower, "global"):
+		case strings.Contains(lower, "rodata") || strings.Contains(lower, "global") || strings.Contains(lower, "ordinary package variable"):
 			return "compiler_gap", "rodata"
 		case strings.Contains(lower, "generic") || strings.Contains(lower, "type param"):
 			return "compiler_gap", "generics"
-		case strings.Contains(lower, "layout") || strings.Contains(lower, "size") || strings.Contains(lower, "align"):
+		case strings.Contains(lower, "layout") || strings.Contains(lower, "size") || strings.Contains(lower, "align") || strings.Contains(lower, "stack frame"):
 			return "compiler_gap", "type_layout"
 		case strings.Contains(lower, "statement"):
 			return "compiler_gap", "unsupported_stmt"
-		case strings.Contains(lower, "expression") || strings.Contains(lower, "conversion") || strings.Contains(lower, "operator"):
+		case strings.Contains(lower, "expression") || strings.Contains(lower, "conversion") || strings.Contains(lower, "operator") || strings.Contains(lower, "pointer"):
 			return "compiler_gap", "unsupported_expr"
 		default:
 			return "compiler_gap", "other"
 		}
 	default:
-		return "compiler_gap", "other"
+		switch {
+		case strings.Contains(lower, "source body") && strings.Contains(lower, "unavailable"):
+			if strings.Contains(lower, "syscall") {
+				return "out_of_scope", "syscall"
+			}
+			if strings.Contains(lower, "runtime") {
+				return "out_of_scope", "runtime"
+			}
+			return "out_of_scope", "assembly"
+		case strings.Contains(lower, "heap allocation"):
+			return "out_of_scope", "heap"
+		case strings.Contains(lower, "reflect"):
+			return "out_of_scope", "reflect"
+		case strings.Contains(lower, "goroutine") || strings.Contains(lower, "channel"):
+			return "out_of_scope", "concurrency"
+		case strings.Contains(lower, "is not supported by the selected ebpf") || strings.Contains(lower, "requires a task context"):
+			return "out_of_scope", "runtime"
+		case strings.Contains(lower, "ordinary package variable") || strings.Contains(lower, "global storage") || strings.Contains(lower, "rodata"):
+			return "compiler_gap", "rodata"
+		case strings.Contains(lower, "cannot prove loop") || strings.Contains(lower, "loop bound") || strings.Contains(lower, "loop termination"):
+			return "compiler_gap", "loop_bound"
+		case strings.Contains(lower, "bound") || strings.Contains(lower, "range") || strings.Contains(lower, "length") || strings.Contains(lower, "slice"):
+			return "compiler_gap", "bounds_proof"
+		case strings.Contains(lower, "generic") || strings.Contains(lower, "type param"):
+			return "compiler_gap", "generics"
+		case strings.Contains(lower, "layout") || strings.Contains(lower, "size") || strings.Contains(lower, "align") || strings.Contains(lower, "stack frame"):
+			return "compiler_gap", "type_layout"
+		case strings.Contains(lower, "statement"):
+			return "compiler_gap", "unsupported_stmt"
+		case strings.Contains(lower, "expression") || strings.Contains(lower, "conversion") || strings.Contains(lower, "operator") || strings.Contains(lower, "pointer"):
+			return "compiler_gap", "unsupported_expr"
+		default:
+			return "compiler_gap", "other"
+		}
 	}
 }
 
-func isEBpfCompatibleType(typ types.Type, depth int) bool {
+func collectInterfaceTerms(iface *types.Interface, out *[]*types.Term) bool {
+	if iface == nil || iface.NumMethods() > 0 {
+		return false
+	}
+	for i := range iface.NumEmbeddeds() {
+		emb := types.Unalias(iface.EmbeddedType(i))
+		switch e := emb.(type) {
+		case *types.Union:
+			for j := range e.Len() {
+				*out = append(*out, e.Term(j))
+			}
+		case *types.Interface:
+			if !collectInterfaceTerms(e, out) {
+				return false
+			}
+		default:
+			*out = append(*out, types.NewTerm(false, e))
+		}
+	}
+	return true
+}
+
+func resolveTypeParamArgs(sig *types.Signature) (map[*types.TypeParam]types.Type, []types.Type, bool) {
+	tparams := sig.TypeParams()
+	n := tparams.Len()
+	if n == 0 {
+		return nil, nil, true
+	}
+	resolved := make(map[*types.TypeParam]types.Type, n)
+	for range n + 1 {
+		progressed := false
+		for i := range n {
+			tp := tparams.At(i)
+			if _, ok := resolved[tp]; ok {
+				continue
+			}
+			iface, ok := tp.Constraint().Underlying().(*types.Interface)
+			if !ok || iface.NumMethods() > 0 {
+				return nil, nil, false
+			}
+			if iface.NumEmbeddeds() == 0 {
+				resolved[tp] = types.Typ[types.Uint32]
+				progressed = true
+				continue
+			}
+			var terms []*types.Term
+			if !collectInterfaceTerms(iface, &terms) || len(terms) == 0 {
+				return nil, nil, false
+			}
+			var chosen types.Type
+			waiting := false
+			for _, term := range terms {
+				tt := types.Unalias(term.Type())
+				switch u := tt.(type) {
+				case *types.Basic:
+					if u.Info()&types.IsInteger != 0 {
+						if u.Kind() == types.Uint32 {
+							chosen = types.Typ[types.Uint32]
+						} else if chosen == nil {
+							chosen = u
+						}
+					} else if u.Info()&types.IsString != 0 && chosen == nil {
+						chosen = types.Typ[types.String]
+					}
+				case *types.Slice:
+					elem := types.Unalias(u.Elem())
+					if etp, isTP := elem.(*types.TypeParam); isTP {
+						if concrete, ready := resolved[etp]; ready {
+							if chosen == nil {
+								chosen = types.NewSlice(concrete)
+							}
+						} else {
+							waiting = true
+						}
+					} else if isEBpfCompatibleType(elem, resolved, 0) {
+						if chosen == nil {
+							chosen = types.NewSlice(elem)
+						}
+					}
+				}
+			}
+			if chosen != nil {
+				resolved[tp] = chosen
+				progressed = true
+			} else if !waiting {
+				return nil, nil, false
+			}
+		}
+		if len(resolved) == n {
+			break
+		}
+		if !progressed {
+			return nil, nil, false
+		}
+	}
+	if len(resolved) != n {
+		return nil, nil, false
+	}
+	ordered := make([]types.Type, n)
+	for i := range n {
+		ordered[i] = resolved[tparams.At(i)]
+	}
+	return resolved, ordered, true
+}
+
+func substituteTypeParam(typ types.Type, resolved map[*types.TypeParam]types.Type) types.Type {
+	if typ == nil || len(resolved) == 0 {
+		return typ
+	}
+	switch t := types.Unalias(typ).(type) {
+	case *types.TypeParam:
+		if concrete, ok := resolved[t]; ok {
+			return concrete
+		}
+		return t
+	case *types.Slice:
+		return types.NewSlice(substituteTypeParam(t.Elem(), resolved))
+	case *types.Array:
+		return types.NewArray(substituteTypeParam(t.Elem(), resolved), t.Len())
+	default:
+		return typ
+	}
+}
+
+func isEBpfCompatibleType(typ types.Type, resolved map[*types.TypeParam]types.Type, depth int) bool {
 	if typ == nil || depth > 4 {
 		return false
 	}
+	typ = substituteTypeParam(typ, resolved)
 	switch t := types.Unalias(typ).(type) {
 	case *types.Basic:
 		info := t.Info()
 		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
 	case *types.Array:
-		return isEBpfCompatibleType(t.Elem(), depth+1)
+		return isEBpfCompatibleType(t.Elem(), resolved, depth+1)
 	case *types.Slice:
-		return isEBpfCompatibleType(t.Elem(), depth+1)
+		return isEBpfCompatibleType(t.Elem(), resolved, depth+1)
 	case *types.Struct:
 		for i := range t.NumFields() {
-			if !isEBpfCompatibleType(t.Field(i).Type(), depth+1) {
+			if !isEBpfCompatibleType(t.Field(i).Type(), resolved, depth+1) {
 				return false
 			}
 		}
@@ -815,9 +988,7 @@ func isEBpfCompatibleType(typ types.Type, depth int) bool {
 		if t.Obj() != nil && t.Obj().Pkg() == nil && t.Obj().Name() == "error" {
 			return true
 		}
-		return isEBpfCompatibleType(t.Underlying(), depth+1)
-	case *types.TypeParam:
-		return true
+		return isEBpfCompatibleType(t.Underlying(), resolved, depth+1)
 	default:
 		return false
 	}
@@ -829,17 +1000,668 @@ func ClassifyStdlibSignature(sig *types.Signature) bool {
 	if sig == nil || sig.Recv() != nil {
 		return false
 	}
+	resolved, _, ok := resolveTypeParamArgs(sig)
+	if !ok {
+		return false
+	}
 	for i := range sig.Params().Len() {
-		if !isEBpfCompatibleType(sig.Params().At(i).Type(), 0) {
+		if !isEBpfCompatibleType(sig.Params().At(i).Type(), resolved, 0) {
 			return false
 		}
 	}
 	for i := range sig.Results().Len() {
-		if !isEBpfCompatibleType(sig.Results().At(i).Type(), 0) {
+		if !isEBpfCompatibleType(sig.Results().At(i).Type(), resolved, 0) {
 			return false
 		}
 	}
 	return true
+}
+
+type probeASTBuilder struct {
+	pkgPath    string
+	resolved   map[*types.TypeParam]types.Type
+	imports    map[string]string
+	needBinary bool
+	off        int
+	varSeq     int
+	stmts      []ast.Stmt
+}
+
+func (p *probeASTBuilder) importAlias(path string) string {
+	if alias, ok := p.imports[path]; ok {
+		return alias
+	}
+	alias := "dep" + strconv.Itoa(len(p.imports))
+	p.imports[path] = alias
+	return alias
+}
+
+func (p *probeASTBuilder) nextVar(prefix string) string {
+	p.varSeq++
+	return prefix + strconv.Itoa(p.varSeq)
+}
+
+func (p *probeASTBuilder) nextOff(size int) int {
+	if p.off+size > 64 {
+		p.off %= 56
+	}
+	o := p.off
+	p.off = (p.off + size) % 56
+	return o
+}
+
+func (p *probeASTBuilder) typeExpr(typ types.Type) (ast.Expr, bool) {
+	typ = substituteTypeParam(typ, p.resolved)
+	switch t := types.Unalias(typ).(type) {
+	case *types.Basic:
+		if t.Info()&(types.IsBoolean|types.IsInteger|types.IsString) == 0 {
+			return nil, false
+		}
+		return ast.NewIdent(t.Name()), true
+	case *types.Slice:
+		elem, ok := p.typeExpr(t.Elem())
+		if !ok {
+			return nil, false
+		}
+		return &ast.ArrayType{Elt: elem}, true
+	case *types.Array:
+		if t.Len() < 0 || t.Len() > 64 {
+			return nil, false
+		}
+		elem, ok := p.typeExpr(t.Elem())
+		if !ok {
+			return nil, false
+		}
+		return &ast.ArrayType{
+			Len: &ast.BasicLit{Kind: token.INT, Value: strconv.FormatInt(t.Len(), 10)},
+			Elt: elem,
+		}, true
+	case *types.Named:
+		obj := t.Obj()
+		if obj == nil {
+			return nil, false
+		}
+		if obj.Pkg() == nil {
+			return ast.NewIdent(obj.Name()), true
+		}
+		if !obj.Exported() {
+			return nil, false
+		}
+		alias := p.importAlias(obj.Pkg().Path())
+		var base ast.Expr = &ast.SelectorExpr{X: ast.NewIdent(alias), Sel: ast.NewIdent(obj.Name())}
+		if targs := t.TypeArgs(); targs != nil && targs.Len() > 0 {
+			args := make([]ast.Expr, targs.Len())
+			for i := range targs.Len() {
+				ae, ok := p.typeExpr(targs.At(i))
+				if !ok {
+					return nil, false
+				}
+				args[i] = ae
+			}
+			if len(args) == 1 {
+				base = &ast.IndexExpr{X: base, Index: args[0]}
+			} else {
+				base = &ast.IndexListExpr{X: base, Indices: args}
+			}
+		}
+		return base, true
+	default:
+		return nil, false
+	}
+}
+
+func (p *probeASTBuilder) pktSliceExpr(off, width int) ast.Expr {
+	return &ast.SliceExpr{
+		X:    ast.NewIdent("pkt"),
+		Low:  &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(off)},
+		High: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(off + width)},
+	}
+}
+
+func (p *probeASTBuilder) binaryReadExpr(method string, width int) ast.Expr {
+	p.needBinary = true
+	off := p.nextOff(width)
+	return &ast.CallExpr{
+		Fun: &ast.SelectorExpr{
+			X:   &ast.SelectorExpr{X: ast.NewIdent("binary"), Sel: ast.NewIdent("LittleEndian")},
+			Sel: ast.NewIdent(method),
+		},
+		Args: []ast.Expr{p.pktSliceExpr(off, width)},
+	}
+}
+
+func (p *probeASTBuilder) synthBasicExpr(b *types.Basic) (ast.Expr, bool) {
+	switch b.Kind() {
+	case types.Bool:
+		off := p.nextOff(1)
+		return &ast.BinaryExpr{
+			X:  &ast.IndexExpr{X: ast.NewIdent("pkt"), Index: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(off)}},
+			Op: token.NEQ,
+			Y:  &ast.BasicLit{Kind: token.INT, Value: "0"},
+		}, true
+	case types.Uint8:
+		off := p.nextOff(1)
+		return &ast.IndexExpr{X: ast.NewIdent("pkt"), Index: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(off)}}, true
+	case types.Int8:
+		off := p.nextOff(1)
+		return &ast.CallExpr{
+			Fun:  ast.NewIdent("int8"),
+			Args: []ast.Expr{&ast.IndexExpr{X: ast.NewIdent("pkt"), Index: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(off)}}},
+		}, true
+	case types.Uint16:
+		return p.binaryReadExpr("Uint16", 2), true
+	case types.Int16:
+		return &ast.CallExpr{Fun: ast.NewIdent("int16"), Args: []ast.Expr{p.binaryReadExpr("Uint16", 2)}}, true
+	case types.Uint32:
+		return p.binaryReadExpr("Uint32", 4), true
+	case types.Int32, types.Uint, types.Int:
+		return &ast.CallExpr{Fun: ast.NewIdent(b.Name()), Args: []ast.Expr{p.binaryReadExpr("Uint32", 4)}}, true
+	case types.Uint64:
+		return p.binaryReadExpr("Uint64", 8), true
+	case types.Int64, types.Uintptr:
+		return &ast.CallExpr{Fun: ast.NewIdent(b.Name()), Args: []ast.Expr{p.binaryReadExpr("Uint64", 8)}}, true
+	case types.String:
+		name := p.nextVar("b")
+		p.stmts = append(p.stmts, &ast.DeclStmt{
+			Decl: &ast.GenDecl{
+				Tok: token.VAR,
+				Specs: []ast.Spec{&ast.ValueSpec{
+					Names: []*ast.Ident{ast.NewIdent(name)},
+					Type:  &ast.ArrayType{Len: &ast.BasicLit{Kind: token.INT, Value: "16"}, Elt: ast.NewIdent("byte")},
+				}},
+			},
+		})
+		off := p.nextOff(1)
+		p.stmts = append(p.stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{&ast.IndexExpr{X: ast.NewIdent(name), Index: &ast.BasicLit{Kind: token.INT, Value: "0"}}},
+			Tok: token.ASSIGN,
+			Rhs: []ast.Expr{&ast.IndexExpr{X: ast.NewIdent("pkt"), Index: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(off)}}},
+		})
+		return &ast.CallExpr{
+			Fun:  ast.NewIdent("string"),
+			Args: []ast.Expr{&ast.SliceExpr{X: ast.NewIdent(name)}},
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
+	if depth > 4 {
+		return nil, false
+	}
+	typ = substituteTypeParam(typ, p.resolved)
+	switch t := types.Unalias(typ).(type) {
+	case *types.Basic:
+		return p.synthBasicExpr(t)
+	case *types.Slice:
+		elemTypeExpr, ok := p.typeExpr(t.Elem())
+		if !ok {
+			return nil, false
+		}
+		elemVal, ok := p.synthArg(t.Elem(), depth+1)
+		if !ok {
+			return nil, false
+		}
+		name := p.nextVar("b")
+		p.stmts = append(p.stmts, &ast.DeclStmt{
+			Decl: &ast.GenDecl{
+				Tok: token.VAR,
+				Specs: []ast.Spec{&ast.ValueSpec{
+					Names: []*ast.Ident{ast.NewIdent(name)},
+					Type:  &ast.ArrayType{Len: &ast.BasicLit{Kind: token.INT, Value: "16"}, Elt: elemTypeExpr},
+				}},
+			},
+		})
+		p.stmts = append(p.stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{&ast.IndexExpr{X: ast.NewIdent(name), Index: &ast.BasicLit{Kind: token.INT, Value: "0"}}},
+			Tok: token.ASSIGN,
+			Rhs: []ast.Expr{elemVal},
+		})
+		return &ast.SliceExpr{X: ast.NewIdent(name)}, true
+	case *types.Array:
+		if t.Len() < 0 || t.Len() > 64 {
+			return nil, false
+		}
+		arrTypeExpr, ok := p.typeExpr(t)
+		if !ok {
+			return nil, false
+		}
+		name := p.nextVar("a")
+		p.stmts = append(p.stmts, &ast.DeclStmt{
+			Decl: &ast.GenDecl{
+				Tok: token.VAR,
+				Specs: []ast.Spec{&ast.ValueSpec{
+					Names: []*ast.Ident{ast.NewIdent(name)},
+					Type:  arrTypeExpr,
+				}},
+			},
+		})
+		if t.Len() > 0 {
+			elemVal, ok := p.synthArg(t.Elem(), depth+1)
+			if !ok {
+				return nil, false
+			}
+			p.stmts = append(p.stmts, &ast.AssignStmt{
+				Lhs: []ast.Expr{&ast.IndexExpr{X: ast.NewIdent(name), Index: &ast.BasicLit{Kind: token.INT, Value: "0"}}},
+				Tok: token.ASSIGN,
+				Rhs: []ast.Expr{elemVal},
+			})
+		}
+		return ast.NewIdent(name), true
+	case *types.Named:
+		obj := t.Obj()
+		if obj == nil {
+			return nil, false
+		}
+		if obj.Pkg() == nil && obj.Name() == "error" {
+			return ast.NewIdent("nil"), true
+		}
+		if !obj.Exported() {
+			return nil, false
+		}
+		namedExpr, ok := p.typeExpr(t)
+		if !ok {
+			return nil, false
+		}
+		switch u := types.Unalias(t.Underlying()).(type) {
+		case *types.Basic, *types.Slice:
+			inner, ok := p.synthArg(u, depth+1)
+			if !ok {
+				return nil, false
+			}
+			return &ast.CallExpr{Fun: namedExpr, Args: []ast.Expr{inner}}, true
+		case *types.Array:
+			if u.Len() < 0 || u.Len() > 64 {
+				return nil, false
+			}
+			name := p.nextVar("a")
+			p.stmts = append(p.stmts, &ast.DeclStmt{
+				Decl: &ast.GenDecl{
+					Tok:   token.VAR,
+					Specs: []ast.Spec{&ast.ValueSpec{Names: []*ast.Ident{ast.NewIdent(name)}, Type: namedExpr}},
+				},
+			})
+			if u.Len() > 0 {
+				if elemVal, ok := p.synthArg(u.Elem(), depth+1); ok {
+					p.stmts = append(p.stmts, &ast.AssignStmt{
+						Lhs: []ast.Expr{&ast.IndexExpr{X: ast.NewIdent(name), Index: &ast.BasicLit{Kind: token.INT, Value: "0"}}},
+						Tok: token.ASSIGN,
+						Rhs: []ast.Expr{elemVal},
+					})
+				}
+			}
+			return ast.NewIdent(name), true
+		case *types.Struct:
+			name := p.nextVar("s")
+			p.stmts = append(p.stmts, &ast.DeclStmt{
+				Decl: &ast.GenDecl{
+					Tok:   token.VAR,
+					Specs: []ast.Spec{&ast.ValueSpec{Names: []*ast.Ident{ast.NewIdent(name)}, Type: namedExpr}},
+				},
+			})
+			for i := range u.NumFields() {
+				f := u.Field(i)
+				if !f.Exported() {
+					continue
+				}
+				if b, isBasic := types.Unalias(f.Type().Underlying()).(*types.Basic); isBasic && b.Info()&(types.IsBoolean|types.IsInteger) != 0 {
+					if fv, ok := p.synthArg(f.Type(), depth+1); ok {
+						p.stmts = append(p.stmts, &ast.AssignStmt{
+							Lhs: []ast.Expr{&ast.SelectorExpr{X: ast.NewIdent(name), Sel: ast.NewIdent(f.Name())}},
+							Tok: token.ASSIGN,
+							Rhs: []ast.Expr{fv},
+						})
+						break
+					}
+				}
+			}
+			return ast.NewIdent(name), true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
+func (p *probeASTBuilder) foldResult(id ast.Expr, typ types.Type) (ast.Stmt, bool) {
+	typ = substituteTypeParam(typ, p.resolved)
+	if named, ok := types.Unalias(typ).(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() == nil && named.Obj().Name() == "error" {
+		return &ast.IfStmt{
+			Cond: &ast.BinaryExpr{X: id, Op: token.NEQ, Y: ast.NewIdent("nil")},
+			Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
+				Lhs: []ast.Expr{ast.NewIdent("acc")},
+				Tok: token.XOR_ASSIGN,
+				Rhs: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}},
+			}}},
+		}, true
+	}
+	switch u := types.Unalias(typ.Underlying()).(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsInteger != 0:
+			return &ast.AssignStmt{
+				Lhs: []ast.Expr{ast.NewIdent("acc")},
+				Tok: token.XOR_ASSIGN,
+				Rhs: []ast.Expr{&ast.CallExpr{Fun: ast.NewIdent("uint64"), Args: []ast.Expr{id}}},
+			}, true
+		case u.Info()&types.IsBoolean != 0:
+			return &ast.IfStmt{
+				Cond: id,
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
+					Lhs: []ast.Expr{ast.NewIdent("acc")},
+					Tok: token.XOR_ASSIGN,
+					Rhs: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}},
+				}}},
+			}, true
+		case u.Info()&types.IsString != 0:
+			return &ast.AssignStmt{
+				Lhs: []ast.Expr{ast.NewIdent("acc")},
+				Tok: token.XOR_ASSIGN,
+				Rhs: []ast.Expr{&ast.CallExpr{Fun: ast.NewIdent("uint64"), Args: []ast.Expr{&ast.CallExpr{Fun: ast.NewIdent("len"), Args: []ast.Expr{id}}}}},
+			}, true
+		}
+	case *types.Slice:
+		return &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("acc")},
+			Tok: token.XOR_ASSIGN,
+			Rhs: []ast.Expr{&ast.CallExpr{Fun: ast.NewIdent("uint64"), Args: []ast.Expr{&ast.CallExpr{Fun: ast.NewIdent("len"), Args: []ast.Expr{id}}}}},
+		}, true
+	case *types.Array:
+		if u.Len() > 0 {
+			elemExpr := &ast.IndexExpr{X: id, Index: &ast.BasicLit{Kind: token.INT, Value: "0"}}
+			if stmt, used := p.foldResult(elemExpr, u.Elem()); used {
+				return stmt, true
+			}
+		}
+	case *types.Struct:
+		for i := range u.NumFields() {
+			f := u.Field(i)
+			if !f.Exported() {
+				continue
+			}
+			sel := &ast.SelectorExpr{X: id, Sel: ast.NewIdent(f.Name())}
+			if stmt, used := p.foldResult(sel, f.Type()); used {
+				return stmt, true
+			}
+		}
+	}
+	return &ast.AssignStmt{Lhs: []ast.Expr{ast.NewIdent("_")}, Tok: token.ASSIGN, Rhs: []ast.Expr{id}}, false
+}
+
+// BuildStdlibAuditProbe builds a typed go/ast XDP probe for fn and formats it
+// with go/format.Node (zero string templates).
+func BuildStdlibAuditProbe(pkgPath string, fn *types.Func) ([]byte, bool) {
+	if fn == nil || !fn.Exported() {
+		return nil, false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() != nil {
+		return nil, false
+	}
+	resolved, typeArgs, ok := resolveTypeParamArgs(sig)
+	if !ok {
+		return nil, false
+	}
+
+	p := &probeASTBuilder{
+		pkgPath:  pkgPath,
+		resolved: resolved,
+		imports:  map[string]string{pkgPath: "target"},
+	}
+
+	// pkt := x.Bytes()
+	p.stmts = append(p.stmts, &ast.AssignStmt{
+		Lhs: []ast.Expr{ast.NewIdent("pkt")},
+		Tok: token.DEFINE,
+		Rhs: []ast.Expr{&ast.CallExpr{Fun: &ast.SelectorExpr{X: ast.NewIdent("x"), Sel: ast.NewIdent("Bytes")}}},
+	})
+	// if len(pkt) < 64 { return ruraq.Drop }
+	p.stmts = append(p.stmts, &ast.IfStmt{
+		Cond: &ast.BinaryExpr{
+			X:  &ast.CallExpr{Fun: ast.NewIdent("len"), Args: []ast.Expr{ast.NewIdent("pkt")}},
+			Op: token.LSS,
+			Y:  &ast.BasicLit{Kind: token.INT, Value: "64"},
+		},
+		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{
+			Results: []ast.Expr{&ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("Drop")}},
+		}}},
+	})
+
+	params := sig.Params()
+	args := make([]ast.Expr, 0, params.Len())
+	for i := range params.Len() {
+		pt := params.At(i).Type()
+		if sig.Variadic() && i == params.Len()-1 {
+			sl, ok := types.Unalias(substituteTypeParam(pt, resolved)).(*types.Slice)
+			if !ok {
+				return nil, false
+			}
+			pt = sl.Elem()
+		}
+		ae, ok := p.synthArg(pt, 0)
+		if !ok {
+			return nil, false
+		}
+		args = append(args, ae)
+	}
+
+	var callee ast.Expr = &ast.SelectorExpr{X: ast.NewIdent("target"), Sel: ast.NewIdent(fn.Name())}
+	if len(typeArgs) > 0 {
+		taExprs := make([]ast.Expr, len(typeArgs))
+		for i, ta := range typeArgs {
+			te, ok := p.typeExpr(ta)
+			if !ok {
+				return nil, false
+			}
+			taExprs[i] = te
+		}
+		if len(taExprs) == 1 {
+			callee = &ast.IndexExpr{X: callee, Index: taExprs[0]}
+		} else {
+			callee = &ast.IndexListExpr{X: callee, Indices: taExprs}
+		}
+	}
+	call := &ast.CallExpr{Fun: callee, Args: args}
+
+	results := sig.Results()
+	if results.Len() == 0 {
+		p.stmts = append(p.stmts, &ast.ExprStmt{X: call})
+	} else {
+		lhs := make([]ast.Expr, results.Len())
+		for i := range results.Len() {
+			lhs[i] = ast.NewIdent("r" + strconv.Itoa(i))
+		}
+		p.stmts = append(p.stmts, &ast.AssignStmt{Lhs: lhs, Tok: token.DEFINE, Rhs: []ast.Expr{call}})
+		var foldStmts []ast.Stmt
+		usedAcc := false
+		for i := range results.Len() {
+			fs, used := p.foldResult(ast.NewIdent("r"+strconv.Itoa(i)), results.At(i).Type())
+			if used {
+				usedAcc = true
+			}
+			foldStmts = append(foldStmts, fs)
+		}
+		if usedAcc {
+			p.stmts = append(p.stmts, &ast.DeclStmt{
+				Decl: &ast.GenDecl{
+					Tok:   token.VAR,
+					Specs: []ast.Spec{&ast.ValueSpec{Names: []*ast.Ident{ast.NewIdent("acc")}, Type: ast.NewIdent("uint64")}},
+				},
+			})
+		}
+		p.stmts = append(p.stmts, foldStmts...)
+		if usedAcc {
+			p.stmts = append(p.stmts, &ast.IfStmt{
+				Cond: &ast.BinaryExpr{X: ast.NewIdent("acc"), Op: token.EQL, Y: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{
+					Results: []ast.Expr{&ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("Drop")}},
+				}}},
+			})
+		}
+	}
+
+	p.stmts = append(p.stmts, &ast.ReturnStmt{
+		Results: []ast.Expr{&ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("Pass")}},
+	})
+
+	type importEntry struct {
+		alias string
+		path  string
+	}
+	var impList []importEntry
+	if p.needBinary {
+		impList = append(impList, importEntry{path: "encoding/binary"})
+	}
+	impList = append(impList, importEntry{path: "ruraq.dev"})
+	for path, alias := range p.imports {
+		impList = append(impList, importEntry{alias: alias, path: path})
+	}
+	sort.Slice(impList, func(i, j int) bool {
+		if impList[i].path == impList[j].path {
+			return impList[i].alias < impList[j].alias
+		}
+		return impList[i].path < impList[j].path
+	})
+	impSpecs := make([]ast.Spec, 0, len(impList))
+	for _, ie := range impList {
+		spec := &ast.ImportSpec{Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(ie.path)}}
+		if ie.alias != "" {
+			spec.Name = ast.NewIdent(ie.alias)
+		}
+		impSpecs = append(impSpecs, spec)
+	}
+
+	file := &ast.File{
+		Name: ast.NewIdent("auditprobe"),
+		Decls: []ast.Decl{
+			&ast.GenDecl{Tok: token.IMPORT, Specs: impSpecs},
+			&ast.FuncDecl{
+				Name: ast.NewIdent("Probe"),
+				Type: &ast.FuncType{
+					Params: &ast.FieldList{List: []*ast.Field{{
+						Names: []*ast.Ident{ast.NewIdent("x")},
+						Type:  &ast.StarExpr{X: &ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("XDP")}},
+					}}},
+					Results: &ast.FieldList{List: []*ast.Field{{
+						Type: &ast.SelectorExpr{X: ast.NewIdent("ruraq"), Sel: ast.NewIdent("Verdict")},
+					}}},
+				},
+				Body: &ast.BlockStmt{List: p.stmts},
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := format.Node(&buf, token.NewFileSet(), file); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+// CompileStdlibAuditProbe compiles a synthetic probe source buffer into an XDP
+// ELF object with -tags=purego enabled.
+func CompileStdlibAuditProbe(src []byte, entry string, opts *Options) ([]byte, error) {
+	root, err := filepath.Abs("..")
+	if err != nil {
+		return nil, err
+	}
+	rootMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return nil, err
+	}
+	var modLines []string
+	for line := range strings.SplitSeq(string(rootMod), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "module ") {
+			modLines = append(modLines, "module auditprobe")
+			continue
+		}
+		if strings.HasPrefix(trimmed, "tool ") {
+			continue
+		}
+		modLines = append(modLines, line)
+	}
+	modLines = append(modLines, "", "require ruraq.dev v0.0.0", fmt.Sprintf("replace ruraq.dev => %s", root), "")
+
+	dir, err := os.MkdirTemp("", "ruraq-auditprobe-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(strings.Join(modLines, "\n")), 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.Symlink(filepath.Join(root, "go.sum"), filepath.Join(dir, "go.sum")); err != nil {
+		return nil, err
+	}
+	probePath := filepath.Join(dir, "probe.go")
+	if err := os.WriteFile(probePath, src, 0o600); err != nil {
+		return nil, err
+	}
+
+	var cfg Options
+	if opts != nil {
+		cfg = *opts
+	}
+	if !slices.Contains(cfg.BuildTags, "purego") {
+		cfg.BuildTags = append(append([]string(nil), cfg.BuildTags...), "purego")
+	}
+	return newCompiler().CompileObject(probePath, entry, ebpf.XDP, &cfg)
+}
+
+func TestBuildStdlibAuditProbe(t *testing.T) {
+	imp := importer.Default()
+	cases := []struct {
+		pkg        string
+		sym        string
+		wantSubstr []string
+		wantNoBin  bool
+	}{
+		{"math/bits", "Add32", []string{"binary.LittleEndian.Uint32", "target.Add32("}, false},
+		{"bytes", "Equal", []string{"target.Equal(", "b1[:]", "b2[:]"}, true},
+		{"strings", "HasPrefix", []string{"string(b1[:])", "target.HasPrefix("}, true},
+		{"slices", "Equal", []string{"target.Equal[[]uint32, uint32]("}, false},
+		{"cmp", "Or", []string{"target.Or[uint32]("}, false},
+		{"time", "Sleep", []string{"target.Duration(", "target.Sleep("}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.pkg+"/"+tc.sym, func(t *testing.T) {
+			pkg, err := imp.Import(tc.pkg)
+			if err != nil {
+				t.Fatalf("import %s: %v", tc.pkg, err)
+			}
+			fn, ok := pkg.Scope().Lookup(tc.sym).(*types.Func)
+			if !ok {
+				t.Fatalf("%s.%s is not *types.Func", tc.pkg, tc.sym)
+			}
+			src, ok := BuildStdlibAuditProbe(tc.pkg, fn)
+			if !ok {
+				t.Fatalf("BuildStdlibAuditProbe(%s.%s) returned ok=false", tc.pkg, tc.sym)
+			}
+			if _, err := parser.ParseFile(token.NewFileSet(), "probe.go", src, parser.AllErrors); err != nil {
+				t.Fatalf("generated probe for %s.%s failed to parse: %v\n%s", tc.pkg, tc.sym, err, src)
+			}
+			formatted, err := format.Source(src)
+			if err != nil {
+				t.Fatalf("format.Source(%s.%s): %v", tc.pkg, tc.sym, err)
+			}
+			if !bytes.Equal(src, formatted) {
+				t.Fatalf("generated probe for %s.%s is not gofmt-clean", tc.pkg, tc.sym)
+			}
+			text := string(src)
+			if tc.wantNoBin && strings.Contains(text, `"encoding/binary"`) {
+				t.Fatalf("probe for %s.%s imported unused encoding/binary:\n%s", tc.pkg, tc.sym, text)
+			}
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(text, sub) {
+					t.Fatalf("probe for %s.%s missing %q:\n%s", tc.pkg, tc.sym, sub, text)
+				}
+			}
+		})
+	}
 }
 
 func TestClassifyStdlibAuditError(t *testing.T) {
@@ -855,7 +1677,13 @@ func TestClassifyStdlibAuditError(t *testing.T) {
 		{"concurrency", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "goroutine scheduling"}, "out_of_scope", "concurrency"},
 		{"runtime", &diagnosticError{code: "runtime-semantics", phase: PhaseAnalyze, message: "general panic unwinding"}, "out_of_scope", "runtime"},
 		{"syscall", &diagnosticError{code: "target-unsupported", phase: PhaseLower, message: "syscall not available"}, "out_of_scope", "syscall"},
-		{"assembly", &diagnosticError{code: "compiler-unsupported", phase: PhaseLoad, message: "source body for runtime.systemstack is unavailable"}, "out_of_scope", "assembly"},
+		{"assembly", &diagnosticError{code: "compiler-unsupported", phase: PhaseLoad, message: "source body for internal/bytealg.Count is unavailable"}, "out_of_scope", "assembly"},
+		{"wrapped_syscall_unavailable", fmt.Errorf("ruraq: source body for syscall.runtime_entersyscall is unavailable"), "out_of_scope", "syscall"},
+		{"wrapped_runtime_unavailable", fmt.Errorf("ruraq: source body for runtime.getg is unavailable"), "out_of_scope", "runtime"},
+		{"wrapped_loop_termination", fmt.Errorf("ruraq: cannot prove loop termination for this loop"), "compiler_gap", "loop_bound"},
+		{"wrapped_slice_bounds", fmt.Errorf("ruraq: slice indexing requires proven bounds"), "compiler_gap", "bounds_proof"},
+		{"wrapped_global_storage", fmt.Errorf("ruraq: ordinary package variable CaseRanges has unsupported global storage type []unicode.CaseRange"), "compiler_gap", "rodata"},
+		{"wrapped_pointer_expr", fmt.Errorf("ruraq: pointer arithmetic is not supported"), "compiler_gap", "unsupported_expr"},
 		{"loop_bound", &diagnosticError{code: "safety-unproven", phase: PhaseAnalyze, message: "loop bound cannot be proven"}, "compiler_gap", "loop_bound"},
 		{"bounds_proof", &diagnosticError{code: "safety-unproven", phase: PhaseAnalyze, message: "slice bounds not proven"}, "compiler_gap", "bounds_proof"},
 		{"rodata", &diagnosticError{code: "compiler-unsupported", phase: PhaseLower, message: "rodata table layout"}, "compiler_gap", "rodata"},

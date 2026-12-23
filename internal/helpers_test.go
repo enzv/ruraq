@@ -1397,6 +1397,7 @@ func TestEvidenceConventions(t *testing.T) {
 		"recordGoParity":                true,
 		"RecordStdlibAuditSymbol":       true,
 		"RecordStdlibAuditCompiler":     true,
+		"RecordStdlibAuditError":        true,
 		"RecordStdlibAuditCapability":   true,
 		"RecordStdlibAuditRun":          true,
 		"RecordStdlibAuditSummary":      true,
@@ -1687,6 +1688,35 @@ func RecordStdlibAuditCompiler(t *testing.T, outcome string, insns int) {
 	if insns > 0 {
 		t.Attr("program.insns", strconv.Itoa(insns))
 	}
+}
+
+func RecordStdlibAuditError(t *testing.T, key, errMsg string) {
+	t.Helper()
+	clean := strings.Join(strings.Fields(errMsg), " ")
+	if runes := []rune(clean); len(runes) > 160 {
+		clean = string(runes[:160])
+	}
+	if clean != "" {
+		t.Attr(key, clean)
+	}
+}
+
+func VerifyTestXDPObject(t *testing.T, obj []byte, entry string) error {
+	t.Helper()
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+	if err != nil {
+		return WrapError(fmt.Sprintf("parse %s ELF through Cilium", entry), err)
+	}
+	col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+		Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+	})
+	recordKernelVerifierOutcome(t, err)
+	if err != nil {
+		return err
+	}
+	defer col.Close()
+	recordKernelVerifierStats(t, entry, col.Programs[entry])
+	return nil
 }
 
 func RecordStdlibAuditCapability(t *testing.T) {

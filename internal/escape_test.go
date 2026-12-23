@@ -2115,6 +2115,7 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym 
 	obj, err := internal.CompileTestObject("testdata/stdlib.go", fixture.entry, ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
+		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
 		o, r := internal.ClassifyStdlibAuditError(err)
 		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, o, r)
 		if fixture.compilerGap {
@@ -2272,6 +2273,48 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 	}
 }
 
+func runSyntheticStdlibAuditProbe(t *testing.T, path, name string, fn *types.Func, kernelEnabled bool) (outcome, reason string) {
+	t.Helper()
+	src, ok := internal.BuildStdlibAuditProbe(path, fn)
+	if !ok {
+		internal.RecordStdlibAuditSymbol(t, path, name, "untested", "probe_unsupported")
+		return "untested", "probe_unsupported"
+	}
+	obj, err := internal.CompileStdlibAuditProbe(src, "Probe", &internal.Options{License: "GPL"})
+	if err != nil {
+		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
+		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
+		o, r := internal.ClassifyStdlibAuditError(err)
+		internal.RecordStdlibAuditSymbol(t, path, name, o, r)
+		return o, r
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+	if err != nil {
+		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
+		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
+		internal.RecordStdlibAuditSymbol(t, path, name, "compiler_gap", "other")
+		return "compiler_gap", "other"
+	}
+	insns := 0
+	if progSpec := spec.Programs["Probe"]; progSpec != nil {
+		insns = len(progSpec.Instructions)
+	}
+	internal.RecordStdlibAuditCompiler(t, "compiled", insns)
+
+	if !kernelEnabled {
+		internal.RecordStdlibAuditCapability(t)
+		internal.RecordStdlibAuditSymbol(t, path, name, "compiled_only", "no_kernel")
+		return "compiled_only", "no_kernel"
+	}
+	if err := internal.VerifyTestXDPObject(t, obj, "Probe"); err != nil {
+		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
+		internal.RecordStdlibAuditSymbol(t, path, name, "compiled_only", "verifier_rejected")
+		return "compiled_only", "verifier_rejected"
+	}
+	internal.RecordStdlibAuditSymbol(t, path, name, "compiled_only", "probe_only")
+	return "compiled_only", "probe_only"
+}
+
 func TestStdlibAudit(t *testing.T) {
 	if os.Getenv("RURAQ_STDLIB_AUDIT") != "1" {
 		internal.SkipOptIn(t, "set RURAQ_STDLIB_AUDIT=1 to run the full Go stdlib audit")
@@ -2279,8 +2322,9 @@ func TestStdlibAudit(t *testing.T) {
 	kernelEnabled := os.Getenv("RURAQ_KERNEL_TESTS") == "1"
 
 	cfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedTypes,
-		Env:  append(os.Environ(), "GOOS=linux", "GOARCH=amd64"),
+		Mode:       packages.NeedName | packages.NeedTypes,
+		Env:        append(os.Environ(), "GOOS=linux", "GOARCH=amd64"),
+		BuildFlags: []string{"-tags=purego"},
 	}
 	pkgs, err := packages.Load(cfg, "std")
 	if err != nil {
@@ -2382,8 +2426,17 @@ func TestStdlibAudit(t *testing.T) {
 					internal.RecordStdlibAuditSymbol(t, path, name, "out_of_scope", "signature")
 					return
 				}
-				untested.Add(1)
-				internal.RecordStdlibAuditSymbol(t, path, name, "untested", "")
+				outcome, _ := runSyntheticStdlibAuditProbe(t, path, name, fn, kernelEnabled)
+				switch outcome {
+				case "compiled_only":
+					compiledOnly.Add(1)
+				case "out_of_scope":
+					outOfScope.Add(1)
+				case "compiler_gap":
+					compilerGap.Add(1)
+				default:
+					untested.Add(1)
+				}
 			})
 		}
 	}

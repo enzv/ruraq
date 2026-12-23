@@ -1286,9 +1286,14 @@ func boundedStringValue(value *ValueIR, analysis *functionAnalysis) bool {
 }
 
 func exactStringLength(value *ValueIR) (int64, bool) {
-	if value == nil || !isStringType(value.Type) {
+	return exactStringLengthSeen(value, make(map[*ValueIR]bool))
+}
+
+func exactStringLengthSeen(value *ValueIR, seen map[*ValueIR]bool) (int64, bool) {
+	if value == nil || seen[value] || !isStringType(value.Type) {
 		return 0, false
 	}
+	seen[value] = true
 	if value.Kind == ValConst && value.Const != nil && value.Const.Kind() == constant.String {
 		return int64(len(constant.StringVal(value.Const))), true
 	}
@@ -1320,7 +1325,7 @@ func exactStringLength(value *ValueIR) (int64, bool) {
 		}
 	case IROpSlice:
 		base := arg(0)
-		length, ok := exactStringLength(base)
+		length, ok := exactStringLengthSeen(base, seen)
 		if !ok {
 			return 0, false
 		}
@@ -1343,8 +1348,8 @@ func exactStringLength(value *ValueIR) (int64, bool) {
 		return high - low, true
 	case IROpBinOp:
 		if instruction.Token == token.ADD {
-			left, leftOK := exactStringLength(arg(0))
-			right, rightOK := exactStringLength(arg(1))
+			left, leftOK := exactStringLengthSeen(arg(0), seen)
+			right, rightOK := exactStringLengthSeen(arg(1), seen)
 			if leftOK && rightOK && left <= math.MaxInt64-right {
 				return left + right, true
 			}
@@ -1352,7 +1357,7 @@ func exactStringLength(value *ValueIR) (int64, bool) {
 	case IROpPhi:
 		var length int64
 		for index, edge := range instruction.PhiEdges {
-			edgeLength, ok := exactStringLength(value.Function.Value(edge.Value))
+			edgeLength, ok := exactStringLengthSeen(value.Function.Value(edge.Value), seen)
 			if !ok || index != 0 && edgeLength != length {
 				return 0, false
 			}
