@@ -195,6 +195,7 @@ const (
 	byteSliceTrim
 	byteSliceCutPrefix
 	byteSliceCutSuffix
+	byteSliceXORBytes
 )
 
 func resolveStringSequenceOperation(function *ExternalFunc) (byteSliceOperation, bool) {
@@ -433,6 +434,30 @@ func validateByteSliceCallOp(call *InstructionIR, operation byteSliceOperation, 
 	if function == nil {
 		return FormatError("bytes call has no static declaration")
 	}
+	if operation == byteSliceXORBytes {
+		if len(call.Call.Args) != 3 {
+			return FormatError("subtle.XORBytes has %d arguments; want 3", len(call.Call.Args))
+		}
+		if call.Block == nil || call.Block.Function == nil {
+			return FormatError("subtle.XORBytes has no owning function in module IR")
+		}
+		for index, id := range call.Call.Args {
+			argument := call.Block.Function.Value(id)
+			if argument == nil || !isByteSliceType(argument.Type) {
+				return FormatError("subtle.XORBytes argument %d must be []byte", index+1)
+			}
+			if _, bounded := boundedByteSliceLength(argument, analysis); !bounded {
+				return FormatError("subtle.XORBytes argument %d has no statically bounded length", index+1)
+			}
+			if !byteSliceBackingIsProven(argument, analysis) {
+				return FormatError("subtle.XORBytes argument %d has no fixed, live backing proof", index+1)
+			}
+		}
+		if !types.Identical(types.Unalias(call.Type), types.Typ[types.Int]) {
+			return FormatError("subtle.XORBytes result is not int")
+		}
+		return nil
+	}
 	if len(call.Call.Args) != 2 {
 		return FormatError("bytes.%s has %d arguments; want 2", function.Name, len(call.Call.Args))
 	}
@@ -507,10 +532,19 @@ func boundedByteSliceLength(value *ValueIR, analysis *functionAnalysis) (int64, 
 }
 
 func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, expected byteSliceOperation) error {
-	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil || len(instruction.Call.Args) != 2 || b.irFunction == nil {
+	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil || b.irFunction == nil {
 		return FormatError("bytes call is missing from module IR")
 	}
 	operation := expected
+	if operation == byteSliceXORBytes {
+		if err := validateByteSliceCallOp(instruction, operation, b.analysis); err != nil {
+			return err
+		}
+		return b.lowerByteSliceXORBytes(instruction)
+	}
+	if len(instruction.Call.Args) != 2 {
+		return FormatError("bytes call is missing from module IR")
+	}
 	if err := validateByteSliceCallOp(instruction, operation, b.analysis); err != nil {
 		return err
 	}
@@ -773,6 +807,61 @@ func (b *backend) lowerByteSliceCompare(call *InstructionIR, maximum int64) erro
 	return b.storeIR(call.ID, asm.R0)
 }
 
+func (b *backend) lowerByteSliceXORBytes(call *InstructionIR) error {
+	dst, x, y := callArgumentValue(call, 0), callArgumentValue(call, 1), callArgumentValue(call, 2)
+	if dst == nil || x == nil || y == nil {
+		return FormatError("subtle.XORBytes has invalid IR operands")
+	}
+	dstMax, _ := boundedByteSliceLengthIR(dst, b.analysis, make(map[*ValueIR]bool))
+	xMax, _ := boundedByteSliceLengthIR(x, b.analysis, make(map[*ValueIR]bool))
+	yMax, _ := boundedByteSliceLengthIR(y, b.analysis, make(map[*ValueIR]bool))
+	maxN := min(dstMax, min(xMax, yMax))
+	if maxN < 0 || maxN > maxStackBytes {
+		return FormatError("subtle.XORBytes exceeds the bounded byte limit")
+	}
+	haveMin := b.valueLabelIR(call.ID, "xor_min")
+	dstOK := b.valueLabelIR(call.ID, "xor_dst_ok")
+	done := b.valueLabelIR(call.ID, "xor_done")
+	if err := b.loadByteSequenceLength(x, asm.R2); err != nil {
+		return err
+	}
+	if err := b.loadByteSequenceLength(y, asm.R3); err != nil {
+		return err
+	}
+	b.emit(asm.JLE.Reg(asm.R2, asm.R3, haveMin), asm.Mov.Reg(asm.R2, asm.R3))
+	b.mark(haveMin)
+	if err := b.loadByteSequenceLength(dst, asm.R3); err != nil {
+		return err
+	}
+	b.emit(asm.JGE.Reg(asm.R3, asm.R2, dstOK))
+	b.emitRuntimeTrap()
+	b.mark(dstOK)
+	if maxN > 0 {
+		if err := b.loadIR(x.ID, asm.R3); err != nil {
+			return err
+		}
+		if err := b.loadIR(y.ID, asm.R4); err != nil {
+			return err
+		}
+		if err := b.loadIR(dst.ID, asm.R5); err != nil {
+			return err
+		}
+		for i := int64(0); i < maxN; i++ {
+			b.emit(
+				asm.JLE.Imm(asm.R2, int32(i), done),
+				asm.LoadMem(asm.R0, asm.R3, int16(i), asm.Byte),
+				asm.LoadMem(asm.R1, asm.R4, int16(i), asm.Byte),
+				asm.Xor.Reg(asm.R0, asm.R1),
+				asm.StoreMem(asm.R5, int16(i), asm.R0, asm.Byte),
+			)
+		}
+	}
+	b.mark(done)
+	b.emit(asm.Mov.Reg(asm.R0, asm.R2))
+	b.normalize(asm.R0, call.Type)
+	return b.storeIR(call.ID, asm.R0)
+}
+
 type mathRandV2Operation struct {
 	name    string
 	width   int
@@ -864,7 +953,7 @@ func validateMathRandV2Call(call *InstructionIR, analysis *functionAnalysis) err
 		if analysis != nil && argument != nil {
 			bounds = analysis.rangeBeforeIR(call, argument.ID)
 		}
-		if bounds.min == nil || bounds.min.Sign() <= 0 {
+		if bounds.max != nil && bounds.max.Sign() <= 0 {
 			return FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
 		}
 	}
@@ -1148,6 +1237,28 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 			return err
 		}
 		b.normalize(asm.R1, argument.Type)
+		bounds := integerRange{}
+		if b.analysis != nil {
+			bounds = b.analysis.rangeBeforeIR(call, argument.ID)
+		}
+		if bounds.min == nil || bounds.min.Sign() <= 0 {
+			okLabel := b.valueLabelIR(call.ID, "rand_bound_ok")
+			if operation.signed {
+				if operation.width == 32 {
+					b.emit(asm.JSGT.Imm32(asm.R1, 0, okLabel))
+				} else {
+					b.emit(asm.JSGT.Imm(asm.R1, 0, okLabel))
+				}
+			} else {
+				if operation.width == 32 {
+					b.emit(asm.JNE.Imm32(asm.R1, 0, okLabel))
+				} else {
+					b.emit(asm.JNE.Imm(asm.R1, 0, okLabel))
+				}
+			}
+			b.emitRuntimeTrap()
+			b.mark(okLabel)
+		}
 		if operation.width == 32 {
 			b.emit(asm.Mod.Reg32(asm.R0, asm.R1))
 		} else {
@@ -3410,6 +3521,9 @@ func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
 	}
 	if isExternalPackageFunction(function, "bytes") && function.Name == "Index" {
 		return byteAlgLeaf{op: byteSliceIndex}, true
+	}
+	if (isExternalPackageFunction(function, "crypto/subtle") || isExternalPackageFunction(function, "crypto/internal/fips140/subtle")) && function.Name == "XORBytes" {
+		return byteAlgLeaf{op: byteSliceXORBytes}, true
 	}
 	if !isExternalPackageFunction(function, "internal/bytealg") {
 		return byteAlgLeaf{}, false

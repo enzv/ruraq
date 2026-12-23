@@ -990,6 +990,21 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				if _, isROStringMap := analysis.globals.rodataStringMapsIR[operand.Global]; isROStringMap {
 					return nil
 				}
+				if _, isROPtrSlice := analysis.globals.rodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
+					return nil
+				}
+				if _, isROStrSlice := analysis.globals.rodataStringSlicesIR[operand.Global]; isROStrSlice {
+					return nil
+				}
+				if _, isROStructVal := analysis.globals.rodataStructValsIR[operand.Global]; isROStructVal {
+					return nil
+				}
+				if _, isROHandle := analysis.globals.rodataUniqueHandlesIR[operand.Global]; isROHandle {
+					return nil
+				}
+				if analysis.globals.foldedOnceFuncsIR[operand.Global] || analysis.globals.foldedSyncOnceIR[operand.Global] {
+					return nil
+				}
 				if _, constant := analysis.globals.netipValuesIR[operand.Global]; constant {
 					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
 						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {
@@ -1001,6 +1016,18 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.globals); isROStructPtr {
 					return nil
 				}
+				if _, isROFieldPtr := rodataStructValFieldPtrForValueIR(function, function.Value(instruction.ID), analysis.globals); isROFieldPtr {
+					return nil
+				}
+				if _, _, isROStructVal := rodataStructValGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.globals); isROStructVal {
+					return nil
+				}
+			}
+			if _, _, isROHandle := rodataUniqueHandleGlobalForValueIR(function, function.Value(instruction.ID), analysis.globals); isROHandle {
+				return nil
+			}
+			if _, _, isROStrSlice := rodataStringSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.globals); isROStrSlice {
+				return nil
 			}
 			if _, supported := analysis.kernelFieldsIR[instruction]; supported {
 				return nil
@@ -1438,7 +1465,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectImplementation, "slice-to-array-pointer conversion has unsupported types")
 		}
 		length, bounded := boundedSliceLengthIR(source, analysis, make(map[*ValueIR]bool))
-		if !bounded || length < array.Len() {
+		if (!bounded || length < array.Len()) && !dominatingSliceLengthAtLeastIR(function, source.ID, instruction, array.Len(), analysis) {
 			return reject(rejectProof, "slice-to-array-pointer conversion may panic because the slice length is not proven")
 		}
 	case IROpExtract:
@@ -1800,7 +1827,95 @@ func semanticMutableByteSliceElementIR(function *FunctionIR, address *ValueIR, a
 		return false
 	}
 	base := function.Value(address.Def.Args[0])
-	return base != nil && isByteSliceType(base.Type) && byteSliceBackingIsProven(base, analysis)
+	if base == nil {
+		return false
+	}
+	if _, _, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.globals); isROSlice {
+		return false
+	}
+	if isByteSliceType(base.Type) && byteSliceBackingIsProven(base, analysis) {
+		return true
+	}
+	if isSliceType(base.Type) {
+		if proof, ok := dynamicSliceProofForValueIR(base, analysis); ok && proof.backing != NoValue && proof.capacityUpper > 0 {
+			return true
+		}
+		if base.Kind == ValParam {
+			if proof, ok := analysis.parameterSliceProofsIR[base]; ok && proof.capacityUpper > 0 {
+				return true
+			}
+		}
+	}
+	if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
+		if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok && arr.Len() > 0 {
+			if pf, known := analysis.pointerAtIR(base, address.Def); known && pf.kind == pointerStack && !pf.invalidated {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dominatingSliceLengthAtLeastIR(fn *FunctionIR, sliceID ValueID, at *InstructionIR, want int64, analysis *functionAnalysis) bool {
+	if fn == nil || sliceID == NoValue || at == nil || at.Block == nil || want < 0 {
+		return false
+	}
+	if want == 0 {
+		return true
+	}
+	if analysis != nil {
+		if state, ok := analysis.stateBeforeIR[at]; ok {
+			if observed := observedSliceLengthAtIR(fn, sliceID, at); observed != nil {
+				r := rangeOfValueIR(fn, observed.ID, state)
+				if r.min != nil && r.min.IsInt64() && r.min.Int64() >= want {
+					return true
+				}
+			}
+		}
+	}
+	for cur := at.Block; cur != nil && cur.Idom != nil; cur = cur.Idom {
+		dom := cur.Idom
+		if len(dom.Instructions) == 0 || len(cur.Predecessors) != 1 || cur.Predecessors[0] != dom {
+			continue
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term == nil || term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+			continue
+		}
+		cond := fn.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			continue
+		}
+		op := cond.Def.Token
+		if cur == term.Targets[1] {
+			op = inverseComparison(op)
+		}
+		lhsID, rhsID := cond.Def.Args[0], cond.Def.Args[1]
+		lhsTarget, lhsIsLen := lenBuiltinTargetIR(fn, lhsID)
+		rhsTarget, rhsIsLen := lenBuiltinTargetIR(fn, rhsID)
+		var c int64
+		var hasConst bool
+		if lhsIsLen && lhsTarget == sliceID {
+			c, hasConst = constantInt64IR(fn, rhsID)
+		} else if rhsIsLen && rhsTarget == sliceID {
+			op = reverseComparison(op)
+			c, hasConst = constantInt64IR(fn, lhsID)
+		}
+		if !hasConst {
+			continue
+		}
+		switch op {
+		case token.EQL, token.GEQ:
+			if c >= want {
+				return true
+			}
+		case token.GTR:
+			if c+1 >= want {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func semanticCopyFromBoundedStringIR(call *InstructionIR, analysis *functionAnalysis) bool {
@@ -2388,6 +2503,11 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
 			}
 			return nil
+		case "String":
+			if err := validateUnsafeStringCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
 		case "complex", "real", "imag":
 			if err := validateComplexBuiltinIR(instruction); err != nil {
 				return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
@@ -2505,6 +2625,18 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	}
 	if external := call.StaticExt; external != nil {
 		callee := objectCalleeForCall(module, function, instruction)
+		if isUnsafeNoEscapeFunctionIR(external) {
+			if len(call.Args) != 1 {
+				return semanticError(fset, instruction.Position, rejectProof, "internal/abi.NoEscape requires one argument")
+			}
+			return nil
+		}
+		if isUnsafeStringFunctionIR(external) {
+			if err := validateUnsafeStringCallIR(instruction, analysis); err != nil {
+				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
+			}
+			return nil
+		}
 		if isUnsafeSliceDataFunctionIR(external) {
 			if err := validateUnsafeSliceDataCallIR(instruction, analysis); err != nil {
 				return wrapSemanticError(fset, instruction.Position, rejectProof, err)
@@ -2818,17 +2950,25 @@ func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, ana
 	}
 	visiting[phi] = true
 	defer delete(visiting, phi)
+	phiVal := function.Value(phi.ID)
 	var result dynamicSliceProofIR
-	for index, edge := range phi.PhiEdges {
+	hasBase := false
+	hasSelfShrink := false
+	for _, edge := range phi.PhiEdges {
 		value := function.Value(edge.Value)
+		if isSelfShrinkingSubsequenceIR(value, phiVal, make(map[*ValueIR]bool)) {
+			hasSelfShrink = true
+			continue
+		}
 		proof, ok := semanticStaticSliceValueProofIR(function, value, analysis, visiting)
 		if !ok || proof.backing == NoValue || proof.element == nil || proof.length.min == nil || proof.length.max == nil ||
 			proof.capacity.min == nil || proof.capacity.max == nil || proof.startOffset.min == nil || proof.startOffset.max == nil ||
 			proof.backingEnd.min == nil || proof.backingEnd.max == nil {
 			return dynamicSliceProofIR{}, false
 		}
-		if index == 0 {
+		if !hasBase {
 			result = proof
+			hasBase = true
 			continue
 		}
 		if result.backing != proof.backing || !types.Identical(types.Unalias(result.element), types.Unalias(proof.element)) ||
@@ -2842,6 +2982,14 @@ func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, ana
 		result.capacityUpper = max(result.capacityUpper, proof.capacityUpper)
 		result.startOffset.min = minBig(result.startOffset.min, proof.startOffset.min)
 		result.startOffset.max = maxBig(result.startOffset.max, proof.startOffset.max)
+	}
+	if !hasBase {
+		return dynamicSliceProofIR{}, false
+	}
+	if hasSelfShrink {
+		result.length.min = new(big.Int)
+		result.capacity.min = new(big.Int)
+		result.startOffset.max = new(big.Int).Set(result.backingEnd.max)
 	}
 	return result, true
 }

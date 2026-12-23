@@ -4313,7 +4313,7 @@ func resolveStaticFunctionArgument(value ssa.Value) (*ssa.Function, []ssa.Value,
 	}
 }
 
-func resolveFunctionParameterCallTarget(call *ssa.Call, function *ssa.Function, edges []callEdge) (*ssa.Function, bool) {
+func resolveFunctionParameterCallTargets(call *ssa.Call, function *ssa.Function, edges []callEdge, allowAnyCapture bool) ([]*ssa.Function, bool) {
 	if call == nil || function == nil {
 		return nil, false
 	}
@@ -4321,14 +4321,15 @@ func resolveFunctionParameterCallTarget(call *ssa.Call, function *ssa.Function, 
 	if !ok || parameter.Parent() != function {
 		return nil, false
 	}
-	return resolveForwardedFunctionParameter(parameter, function, edges, make(map[*ssa.Parameter]bool))
+	return resolveForwardedFunctionParameters(parameter, function, edges, allowAnyCapture, make(map[*ssa.Parameter]bool))
 }
 
-func resolveForwardedFunctionParameter(parameter *ssa.Parameter, function *ssa.Function, edges []callEdge, seen map[*ssa.Parameter]bool) (*ssa.Function, bool) {
+func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.Function, edges []callEdge, allowAnyCapture bool, seen map[*ssa.Parameter]bool) ([]*ssa.Function, bool) {
 	if parameter == nil || function == nil || seen[parameter] {
 		return nil, false
 	}
 	seen[parameter] = true
+	defer delete(seen, parameter)
 	parameterIndex := -1
 	for index, candidate := range function.Params {
 		if candidate == parameter {
@@ -4339,35 +4340,43 @@ func resolveForwardedFunctionParameter(parameter *ssa.Parameter, function *ssa.F
 	if parameterIndex < 0 {
 		return nil, false
 	}
-	var target *ssa.Function
+	paramSig, _ := types.Unalias(parameter.Type()).Underlying().(*types.Signature)
+	var targets []*ssa.Function
 	for _, edge := range edges {
-		if edge.callee != function || edge.call == nil || !callTargetsFunction(edge.call, function) || parameterIndex >= len(edge.call.Call.Args) {
+		if edge.callee != function || edge.call == nil || parameterIndex >= len(edge.call.Call.Args) {
 			continue
 		}
 		arg := edge.call.Call.Args[parameterIndex]
-		var candidate *ssa.Function
-		var resolved bool
 		if forwarded, isParam := arg.(*ssa.Parameter); isParam && forwarded.Parent() == edge.caller {
-			candidate, resolved = resolveForwardedFunctionParameter(forwarded, edge.caller, edges, seen)
-		} else {
-			var captures []ssa.Value
-			candidate, captures, resolved = resolveStaticFunctionArgument(arg)
-			if resolved && !callbackTargetHasSafeCaptureLayout(candidate, captures) {
-				resolved = false
+			subTargets, resolved := resolveForwardedFunctionParameters(forwarded, edge.caller, edges, allowAnyCapture, seen)
+			if !resolved {
+				return nil, false
 			}
+			for _, candidate := range subTargets {
+				if !containsFunction(targets, candidate) {
+					targets = append(targets, candidate)
+				}
+			}
+			continue
 		}
-		if !resolved || !types.Identical(types.Unalias(candidate.Signature), types.Unalias(parameter.Type())) {
+		candidate, captures, resolved := resolveStaticFunctionArgument(arg)
+		if !resolved {
 			return nil, false
 		}
-		if target != nil && target != candidate {
+		if !allowAnyCapture && !callbackTargetHasSafeCaptureLayout(candidate, captures) {
 			return nil, false
 		}
-		target = candidate
+		if paramSig != nil && !sameHydratedSignature(candidate.Signature, paramSig) {
+			return nil, false
+		}
+		if !containsFunction(targets, candidate) {
+			targets = append(targets, candidate)
+		}
 	}
-	if target == nil {
+	if len(targets) == 0 {
 		return nil, false
 	}
-	return target, true
+	return targets, true
 }
 
 func callTargetsFunction(call *ssa.Call, target *ssa.Function) bool {
@@ -4943,6 +4952,9 @@ func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types
 			if !ok {
 				continue
 			}
+			if old, exists := inStates[block]; exists && updates[block] >= 8 {
+				incoming = widenFlowStateIR(old, incoming)
+			}
 			if old, exists := inStates[block]; !exists || !equalFlowStateIR(old, incoming) {
 				inStates[block] = incoming
 				updates[block]++
@@ -5056,7 +5068,7 @@ func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Si
 		}
 		if proof, ok := sliceProofs[parameter]; ok {
 			stride := sizes.Sizeof(proof.element)
-			if stride > 0 && proof.capacityUpper > 0 && proof.capacityUpper <= maxStackBytes/stride {
+			if stride > 0 && proof.capacityUpper > 0 && proof.capacityUpper <= maxScratchpadValueSize/stride {
 				size := proof.capacityUpper * stride
 				state.pointers[id] = pointerFactIR{kind: pointerStack, allocation: id, externalStack: true,
 					allocationExtent: size, offset: exactRange(new(big.Int)), extent: size, alignment: int(sizes.Alignof(proof.element))}
@@ -5594,6 +5606,29 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 				}
 			}
 		}
+	case IROpSliceToArrayPointer:
+		if value != nil && len(instruction.Args) == 1 {
+			if src := function.Value(instruction.Args[0]); src != nil {
+				pointer, known := state.pointers[src.ID]
+				if !known && analysis != nil {
+					pointer, known = localStackPointerFactIR(src, instruction, analysis, make(map[ValueID]bool))
+				}
+				if known && isAddressablePointerKind(pointer.kind) {
+					if ptrType, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
+						if arrType, ok := types.Unalias(ptrType.Elem()).Underlying().(*types.Array); ok {
+							need := arrType.Len() * sizes.Sizeof(arrType.Elem())
+							if need >= 0 && pointer.allocationExtent >= need {
+								pointer.extent = need
+							}
+							state.pointers[value.ID] = pointer
+							if arrType.Len() > 0 {
+								state.nonNil[value.ID] = true
+							}
+						}
+					}
+				}
+			}
+		}
 	case IROpMakeSlice:
 		if value != nil && len(instruction.Args) == 2 {
 			slice, ok := types.Unalias(instruction.Type).Underlying().(*types.Slice)
@@ -5682,6 +5717,23 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						state.pointers[value.ID] = pointer
 						invalidatePointerMemoryIR(&state, pointer)
 					}
+				}
+			}
+			if isUnsafeNoEscapeFunctionIR(call.StaticExt) && len(call.Args) == 1 {
+				argID := call.Args[0]
+				if ptr, ok := state.pointers[argID]; ok {
+					state.pointers[value.ID] = ptr
+				}
+				if state.nonNil[argID] {
+					state.nonNil[value.ID] = true
+				}
+			} else if isUnsafeSliceDataCallIR(call) && len(call.Args) == 1 {
+				argID := call.Args[0]
+				if ptr, ok := state.pointers[argID]; ok {
+					state.pointers[value.ID] = ptr
+				}
+				if state.nonNil[argID] {
+					state.nonNil[value.ID] = true
 				}
 			}
 			if taskOwnershipKfuncIR(objectCalleeForCall(nil, function, instruction), packagePath) == taskAcquireKfunc {
@@ -6554,6 +6606,11 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 	case token.SHR:
 		if !isSigned(instruction.Type) && right.min != nil && right.min.Sign() >= 0 && right.min.IsInt64() {
 			shift := uint(right.min.Int64())
+			if shift == 1 && right.max != nil && right.max.Cmp(big.NewInt(1)) == 0 {
+				if midRange, ok := unsignedMidpointRangeIR(function, instruction, state); ok {
+					return midRange
+				}
+			}
 			full := fullRange(instruction.Type)
 			if full.max != nil && shift < 64 {
 				upper := left.max
@@ -6565,6 +6622,75 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 		}
 	}
 	return fullRange(instruction.Type)
+}
+
+func unsignedMidpointRangeIR(fn *FunctionIR, shr *InstructionIR, state flowStateIR) (integerRange, bool) {
+	if fn == nil || shr == nil || shr.Block == nil || len(shr.Args) != 2 {
+		return integerRange{}, false
+	}
+	lhs := fn.Value(shr.Args[0])
+	for lhs != nil && lhs.Def != nil && lhs.Def.Operation == IROpConvert && len(lhs.Def.Args) == 1 && isInteger(lhs.Type) {
+		lhs = fn.Value(lhs.Def.Args[0])
+	}
+	if lhs == nil || lhs.Def == nil || lhs.Def.Operation != IROpBinOp || lhs.Def.Token != token.ADD || len(lhs.Def.Args) != 2 {
+		return integerRange{}, false
+	}
+	aID, bID := lhs.Def.Args[0], lhs.Def.Args[1]
+	aRange, bRange := rangeOfValueIR(fn, aID, state), rangeOfValueIR(fn, bID, state)
+	if aRange.min == nil || aRange.max == nil || bRange.min == nil || bRange.max == nil {
+		return integerRange{}, false
+	}
+	if aRange.min.Sign() < 0 || bRange.min.Sign() < 0 {
+		return integerRange{}, false
+	}
+	// Check if a < b is proven (either by range or a dominating `a < b` / `b > a` branch).
+	// When 0 <= a < b <= N, uint(a+b)>>1 lies in [a.min, b.max-1].
+	if aRange.max.Cmp(bRange.max) < 0 || strictLessDominatingIR(fn, aID, bID, shr.Block) {
+		if bRange.max.Sign() > 0 {
+			maxMid := new(big.Int).Sub(new(big.Int).Set(bRange.max), big.NewInt(1))
+			if aRange.min.Cmp(maxMid) <= 0 {
+				return integerRange{min: new(big.Int).Set(aRange.min), max: maxMid}, true
+			}
+		}
+	}
+	if bRange.max.Cmp(aRange.max) < 0 || strictLessDominatingIR(fn, bID, aID, shr.Block) {
+		if aRange.max.Sign() > 0 {
+			maxMid := new(big.Int).Sub(new(big.Int).Set(aRange.max), big.NewInt(1))
+			if bRange.min.Cmp(maxMid) <= 0 {
+				return integerRange{min: new(big.Int).Set(bRange.min), max: maxMid}, true
+			}
+		}
+	}
+	return integerRange{}, false
+}
+
+func strictLessDominatingIR(fn *FunctionIR, loID, hiID ValueID, atBlock *BlockIR) bool {
+	if fn == nil || atBlock == nil || loID == NoValue || hiID == NoValue {
+		return false
+	}
+	for cur := atBlock; cur != nil && cur.Idom != nil; cur = cur.Idom {
+		dom := cur.Idom
+		if len(dom.Instructions) == 0 || len(cur.Predecessors) != 1 || cur.Predecessors[0] != dom {
+			continue
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term == nil || term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+			continue
+		}
+		cond := fn.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			continue
+		}
+		op := cond.Def.Token
+		if cur == term.Targets[1] {
+			op = inverseComparison(op)
+		}
+		x, y := cond.Def.Args[0], cond.Def.Args[1]
+		if (op == token.LSS && x == loID && y == hiID) || (op == token.GTR && x == hiID && y == loID) {
+			return true
+		}
+	}
+	return false
 }
 
 func recordComparisonOrderIR(state *flowStateIR, function *FunctionIR, id ValueID, truth bool) {
@@ -6686,11 +6812,30 @@ func refineConditionIR(state *flowStateIR, id ValueID, truth bool) {
 		if rightValue.IsNil() && isNilableIRType(leftValue.Type) {
 			state.nonNil[leftID] = true
 		}
+		markNonZero := func(val *ValueIR) {
+			if val == nil {
+				return
+			}
+			state.nonZero[val.ID] = true
+			for cur := val; cur != nil && cur.Def != nil && cur.Def.Operation == IROpConvert && len(cur.Def.Args) == 1; {
+				src := function.Value(cur.Def.Args[0])
+				if src == nil || !isInteger(src.Type) || !isInteger(cur.Type) {
+					break
+				}
+				srcSigned, dstSigned := isSigned(src.Type), isSigned(cur.Type)
+				srcWidth, dstWidth := scalarWidth(src.Type), scalarWidth(cur.Type)
+				if !((srcSigned == dstSigned && dstWidth >= srcWidth) || (!srcSigned && dstSigned && dstWidth > srcWidth)) {
+					break
+				}
+				state.nonZero[src.ID] = true
+				cur = src
+			}
+		}
 		if isZeroRange(left) {
-			state.nonZero[rightID] = true
+			markNonZero(rightValue)
 		}
 		if isZeroRange(right) {
-			state.nonZero[leftID] = true
+			markNonZero(leftValue)
 		}
 	}
 	_, leftConst := irConstantRange(leftValue)
@@ -6823,7 +6968,92 @@ func joinFlowStatesIR(left, right flowStateIR, widen bool) flowStateIR {
 			delete(joined.nonNil, id)
 		}
 	}
+	for loc, leftMem := range joined.memory {
+		rightMem, ok := right.memory[loc]
+		if !ok {
+			delete(joined.memory, loc)
+			continue
+		}
+		joined.memory[loc] = joinRange(leftMem, rightMem, types.Typ[types.Int64], widen)
+	}
+	for loc := range joined.nonZeroMemory {
+		if !right.nonZeroMemory[loc] {
+			delete(joined.nonZeroMemory, loc)
+		}
+	}
+	for id := range right.invalidMemory {
+		joined.invalidMemory[id] = true
+	}
 	return joined
+}
+
+func widenFlowStateIR(old, cur flowStateIR) flowStateIR {
+	widened := cloneFlowStateIR(old)
+	for order := range widened.orders {
+		if !cur.orders[order] {
+			delete(widened.orders, order)
+		}
+	}
+	for id := range widened.nonZero {
+		if !cur.nonZero[id] {
+			delete(widened.nonZero, id)
+		}
+	}
+	for id := range old.ranges {
+		val := old.function.Value(id)
+		if val == nil {
+			continue
+		}
+		oldRange := rangeOfValueIR(old.function, id, old)
+		curRange := rangeOfValueIR(cur.function, id, cur)
+		setRangeIR(widened, val, joinRange(oldRange, curRange, val.Type, true))
+	}
+	for id := range cur.ranges {
+		if _, exists := old.ranges[id]; exists {
+			continue
+		}
+		val := cur.function.Value(id)
+		if val == nil {
+			continue
+		}
+		oldRange := rangeOfValueIR(old.function, id, old)
+		curRange := rangeOfValueIR(cur.function, id, cur)
+		setRangeIR(widened, val, joinRange(oldRange, curRange, val.Type, true))
+	}
+	for id, oldPtr := range widened.pointers {
+		curPtr, ok := cur.pointers[id]
+		if !ok {
+			delete(widened.pointers, id)
+			continue
+		}
+		if merged, ok := joinPointerFactsIR(oldPtr, curPtr, true); ok {
+			widened.pointers[id] = merged
+		} else {
+			delete(widened.pointers, id)
+		}
+	}
+	for id := range widened.nonNil {
+		if !cur.nonNil[id] {
+			delete(widened.nonNil, id)
+		}
+	}
+	for loc, oldMem := range widened.memory {
+		curMem, ok := cur.memory[loc]
+		if !ok {
+			delete(widened.memory, loc)
+			continue
+		}
+		widened.memory[loc] = joinRange(oldMem, curMem, types.Typ[types.Int64], true)
+	}
+	for loc := range widened.nonZeroMemory {
+		if !cur.nonZeroMemory[loc] {
+			delete(widened.nonZeroMemory, loc)
+		}
+	}
+	for id := range cur.invalidMemory {
+		widened.invalidMemory[id] = true
+	}
+	return widened
 }
 
 func cloneFlowStateIR(state flowStateIR) flowStateIR {
@@ -7131,6 +7361,8 @@ func runtimeCheckedSliceIndexRangeIR(fn *FunctionIR, baseID, indexID ValueID, an
 				return integerRange{}, false
 			}
 			maxLen = proof.length.max.Int64()
+		} else if bound, ok := boundedSliceLengthIR(base, analysis, make(map[*ValueIR]bool)); ok && bound > 0 && byteSliceBackingIsProven(base, analysis) {
+			maxLen = bound
 		}
 		if maxLen <= 0 {
 			return integerRange{}, false
@@ -7658,19 +7890,68 @@ func (analysis *functionAnalysis) provesNonZeroSeenIR(id ValueID, instruction *I
 			return analysis.provesNonZeroSeenIR(src.ID, instruction, seen)
 		}
 	}
+	// Bitwise OR with any proven non-zero operand is non-zero.
+	if value.Def.Operation == IROpBinOp && value.Def.Token == token.OR && len(value.Def.Args) == 2 && isInteger(value.Type) {
+		if analysis.provesNonZeroSeenIR(value.Def.Args[0], instruction, seen) || analysis.provesNonZeroSeenIR(value.Def.Args[1], instruction, seen) {
+			return true
+		}
+	}
 	// Right-shift of a normalized non-zero unsigned integer `(y << s) >> k` (k < width)
-	// where y is proven non-zero and s = LeadingZeros(y) preserves bit width-1-k.
+	// where y is proven non-zero and s = LeadingZeros{,32,64}(y) preserves bit width-1-k.
 	if value.Def.Operation == IROpBinOp && value.Def.Token == token.SHR && len(value.Def.Args) == 2 && isInteger(value.Type) && !isSigned(value.Type) {
 		if k, ok := constantInt64IR(fn, value.Def.Args[1]); ok && k >= 0 && int(k) < scalarWidth(value.Type) {
-			if lhs := fn.Value(value.Def.Args[0]); lhs != nil && lhs.Def != nil &&
-				lhs.Def.Operation == IROpBinOp && lhs.Def.Token == token.SHL && len(lhs.Def.Args) == 2 {
-				if analysis.provesNonZeroSeenIR(lhs.Def.Args[0], instruction, seen) {
+			lhs := fn.Value(value.Def.Args[0])
+			for lhs != nil && lhs.Def != nil && lhs.Def.Operation == IROpConvert && len(lhs.Def.Args) == 1 &&
+				isInteger(lhs.Type) && scalarWidth(lhs.Type) == scalarWidth(value.Type) {
+				lhs = fn.Value(lhs.Def.Args[0])
+			}
+			if lhs != nil && lhs.Def != nil && lhs.Def.Operation == IROpBinOp && lhs.Def.Token == token.SHL && len(lhs.Def.Args) == 2 {
+				if isLeadingZerosShiftIR(fn, lhs.Def.Args[1], lhs.Def.Args[0]) && analysis.provesNonZeroSeenIR(lhs.Def.Args[0], instruction, seen) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+func isLeadingZerosShiftIR(fn *FunctionIR, shiftID, baseID ValueID) bool {
+	if fn == nil || shiftID == NoValue || baseID == NoValue {
+		return false
+	}
+	unwrapIntConvert := func(id ValueID) ValueID {
+		for range 4 {
+			v := fn.Value(id)
+			if v == nil || v.Def == nil || v.Def.Operation != IROpConvert || len(v.Def.Args) != 1 || !isInteger(v.Type) {
+				break
+			}
+			src := fn.Value(v.Def.Args[0])
+			if src == nil || !isInteger(src.Type) {
+				break
+			}
+			id = src.ID
+		}
+		return id
+	}
+	shiftVal := fn.Value(unwrapIntConvert(shiftID))
+	if shiftVal == nil || shiftVal.Def == nil || shiftVal.Def.Operation != IROpCall || shiftVal.Def.Call == nil || len(shiftVal.Def.Call.Args) != 1 {
+		return false
+	}
+	pkgPath, name := "", ""
+	if callee := shiftVal.Def.Call.StaticCallee; callee != nil {
+		pkgPath, name = callee.PkgPath, callee.Name
+	} else if ext := shiftVal.Def.Call.StaticExt; ext != nil {
+		pkgPath, name = ext.PkgPath, ext.Name
+	}
+	if pkgPath != "math/bits" {
+		return false
+	}
+	switch name {
+	case "LeadingZeros", "LeadingZeros32", "LeadingZeros64":
+		return unwrapIntConvert(shiftVal.Def.Call.Args[0]) == unwrapIntConvert(baseID)
+	default:
+		return false
+	}
 }
 
 // deriveStringParameterBoundsIR computes bounded string parameters from MIR
@@ -9131,8 +9412,8 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 					targets, resolved := resolveStaticFunctionCallTargets(call)
 					if resolved {
 						callees = append(callees, targets...)
-					} else if callback, callbackResolved := resolveFunctionParameterCallTarget(call, function, edges); callbackResolved {
-						callees = append(callees, callback)
+					} else if callbacks, callbackResolved := resolveFunctionParameterCallTargets(call, function, edges, function.Pkg != nil && entry.Pkg != nil && function.Pkg != entry.Pkg); callbackResolved {
+						callees = append(callees, callbacks...)
 					} else {
 						signature := common.Signature()
 						if signature != nil {

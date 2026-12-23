@@ -1108,6 +1108,22 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			if call == nil {
 				return 0, false
 			}
+			if isUnsafeStringCallIR(call) {
+				ptr := value.Function.Value(call.Args[0])
+				if ptr != nil && ptr.Def != nil && ptr.Def.Operation == IROpCall && ptr.Def.Call != nil &&
+					isUnsafeSliceDataCallIR(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
+					src := value.Function.Value(ptr.Def.Call.Args[0])
+					if maxLen, ok := boundedSliceLengthWithParamsIR(src, analysis, paramBounds, make(map[*ValueIR]bool)); ok && maxLen >= 0 {
+						if analysis != nil {
+							nRange := analysis.rangeBeforeIR(instruction, call.Args[1])
+							if nRange.max != nil && nRange.max.IsInt64() && nRange.max.Sign() >= 0 && nRange.max.Int64() < maxLen {
+								maxLen = nRange.max.Int64()
+							}
+						}
+						return maxLen, true
+					}
+				}
+			}
 			if isCommCallIR(call.StaticCallee, call.StaticExt, analysis) {
 				return 16, true
 			}
@@ -1419,6 +1435,10 @@ func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
 		return false
 	}
 	switch value.Def.Operation {
+	case IROpCall:
+		if isUnsafeStringCallIR(value.Def.Call) {
+			return true
+		}
 	case IROpSlice, IROpChangeType:
 		if len(value.Def.Args) == 0 {
 			return false
@@ -1935,6 +1955,27 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 	}
 	if proof, ok := analysis.dynamicPhiSlicesIR[instruction]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
 		return proof.length.max.Int64(), true
+	}
+	if instruction.Operation == IROpPhi && len(instruction.PhiEdges) > 0 {
+		var maximum int64
+		allOK := true
+		hasBoundedEdge := false
+		for _, edge := range instruction.PhiEdges {
+			ev := value.Function.Value(edge.Value)
+			if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
+				continue
+			}
+			edgeMax, ok := boundedSliceLengthWithParamsIR(ev, analysis, paramBounds, seen)
+			if !ok {
+				allOK = false
+				break
+			}
+			maximum = max(maximum, edgeMax)
+			hasBoundedEdge = true
+		}
+		if allOK && hasBoundedEdge {
+			return maximum, true
+		}
 	}
 	return 0, false
 }

@@ -1701,31 +1701,31 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 	if stride <= 0 || proof.capacityUpper > math.MaxInt64/stride {
 		return pointerFactIR{}, false
 	}
-	var start int64
+	var offsetRange integerRange
 	if layout, static := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); static {
 		if layout.offset < 0 || layout.offset > math.MaxInt64/stride {
 			return pointerFactIR{}, false
 		}
-		start = layout.offset * stride
-	} else if proof.startOffset.min != nil && proof.startOffset.max != nil && proof.startOffset.min.Cmp(proof.startOffset.max) == 0 && proof.startOffset.min.IsInt64() {
-		startElements := proof.startOffset.min.Int64()
-		if startElements < 0 || startElements > math.MaxInt64/stride {
+		offsetRange = addExactOffset(base.offset, layout.offset*stride)
+	} else if proof.startOffset.min != nil && proof.startOffset.max != nil && proof.startOffset.min.Sign() >= 0 && proof.startOffset.max.IsInt64() &&
+		(proof.startOffset.min.Cmp(proof.startOffset.max) == 0 || value.Def.Operation == IROpPhi || base.externalStack) {
+		if proof.startOffset.max.Int64() > math.MaxInt64/stride {
 			return pointerFactIR{}, false
 		}
-		start = startElements * stride
+		offsetRange = addExactRanges(base.offset, multiplyRange(proof.startOffset, stride))
 	} else {
 		return pointerFactIR{}, false
 	}
-	offset := new(big.Int).Add(base.offset.min, big.NewInt(start))
-	if offset.Sign() < 0 || offset.Cmp(big.NewInt(base.allocationExtent)) > 0 || !offset.IsInt64() {
+	if offsetRange.min == nil || offsetRange.max == nil || offsetRange.min.Sign() < 0 ||
+		offsetRange.max.Cmp(big.NewInt(base.allocationExtent)) > 0 || !offsetRange.max.IsInt64() {
 		return pointerFactIR{}, false
 	}
-	remaining := base.allocationExtent - offset.Int64()
+	remaining := base.allocationExtent - offsetRange.min.Int64()
 	capacityBytes := proof.capacityUpper * stride
 	if capacityBytes > remaining {
-		return pointerFactIR{}, false
+		capacityBytes = remaining
 	}
-	base.offset = exactRange(offset)
+	base.offset = offsetRange
 	base.extent = capacityBytes
 	base.alignment = gcd(base.alignment, int(analysis.sizes.Alignof(proof.element)))
 	return base, true
@@ -3529,7 +3529,43 @@ func alignTo(value, alignment int) int { return (value + alignment - 1) / alignm
 
 func isUnsafeFunctionIR(function *ExternalFunc) bool {
 	function = unsafeOriginFunctionIR(function)
-	return function != nil && function.PkgPath == "unsafe"
+	if function == nil {
+		return false
+	}
+	return function.PkgPath == "unsafe" || (function.PkgPath == "internal/abi" && function.Name == "NoEscape")
+}
+
+func isUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	return function != nil && function.PkgPath == "internal/abi" && function.Name == "NoEscape"
+}
+
+func isUnsafeStringFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	return function != nil && function.PkgPath == "unsafe" && function.Name == "String"
+}
+
+func isUnsafeStringCallIR(call *CallCommonIR) bool {
+	if call == nil || len(call.Args) != 2 {
+		return false
+	}
+	return call.Builtin == "String" || isUnsafeStringFunctionIR(call.StaticExt)
+}
+
+func allUsersAreUnsafeStringIR(call *InstructionIR) bool {
+	if call == nil || call.Block == nil || call.Block.Function == nil {
+		return false
+	}
+	val := call.Block.Function.Value(call.ID)
+	if val == nil || len(val.Users) == 0 {
+		return false
+	}
+	for _, user := range val.Users {
+		if user == nil || user.Operation != IROpCall || !isUnsafeStringCallIR(user.Call) || user.Call.Args[0] != call.ID {
+			return false
+		}
+	}
+	return true
 }
 
 func isUnsafeSliceDataFunctionIR(function *ExternalFunc) bool {
@@ -3817,6 +3853,14 @@ func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalys
 	if _, stateOK := analysis.stateBeforeIR[call]; !stateOK {
 		return FormatError("unsafe.SliceData slice has no flow state at the call")
 	}
+	if allUsersAreUnsafeStringIR(call) && isByteSliceType(source.Type) {
+		if _, bounded := boundedByteSliceLengthIR(source, analysis, make(map[*ValueIR]bool)); bounded && byteSliceBackingIsProven(source, analysis) {
+			if ptr, ok := analysis.pointerAtIR(source, call); ok {
+				rememberPointerFactAfterIR(call, call.ID, ptr, analysis)
+			}
+			return nil
+		}
+	}
 	proof, ok := dynamicSliceProofForValueIR(source, analysis)
 	if !ok || proof.capacity.min == nil || proof.capacity.min.Sign() <= 0 || proof.capacityUpper <= 0 {
 		return FormatError("unsafe.SliceData requires a proven positive slice capacity")
@@ -3834,6 +3878,61 @@ func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalys
 		return FormatError("unsafe.SliceData requires a live local backing pointer with a one-element bounds proof")
 	}
 	rememberPointerFactAfterIR(call, call.ID, pointerFact, analysis)
+	return nil
+}
+
+func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	if call == nil || call.Block == nil || call.Block.Function == nil || !isUnsafeStringCallIR(call.Call) {
+		return FormatError("unsafe.String has no supported declaration")
+	}
+	if !isStringType(call.Type) {
+		return FormatError("unsafe.String result must be string")
+	}
+	fn := call.Block.Function
+	ptr := fn.Value(call.Call.Args[0])
+	length := fn.Value(call.Call.Args[1])
+	if ptr == nil || length == nil || !isInteger(length.Type) {
+		return FormatError("unsafe.String has invalid operands")
+	}
+	if ptr.Def == nil || ptr.Def.Operation != IROpCall || ptr.Def.Call == nil || !isUnsafeSliceDataCallIR(ptr.Def.Call) || len(ptr.Def.Call.Args) != 1 {
+		return FormatError("unsafe.String requires a pointer from unsafe.SliceData on a proven slice")
+	}
+	src := fn.Value(ptr.Def.Call.Args[0])
+	if src == nil || !isByteSliceType(src.Type) {
+		return FormatError("unsafe.String requires a []byte slice backing")
+	}
+	if _, bounded := boundedByteSliceLengthIR(src, analysis, make(map[*ValueIR]bool)); !bounded || !byteSliceBackingIsProven(src, analysis) {
+		return FormatError("unsafe.String requires a proven, bounded slice backing")
+	}
+	return nil
+}
+
+func (b *backend) lowerUnsafeStringCallIR(call *InstructionIR) error {
+	if err := validateUnsafeStringCallIR(call, b.analysis); err != nil {
+		return err
+	}
+	lengthSlot, ok := b.stringLengthSlotsIR[call.ID]
+	if !ok {
+		return FormatError("unsafe.String has no planned string length descriptor")
+	}
+	if err := b.loadIR(call.Call.Args[0], asm.R0); err != nil {
+		return err
+	}
+	if err := b.storeIR(call.ID, asm.R0); err != nil {
+		return err
+	}
+	lengthVal := b.irValue(call.Call.Args[1])
+	if err := b.loadIR(lengthVal.ID, asm.R1); err != nil {
+		return err
+	}
+	b.normalize(asm.R1, lengthVal.Type)
+	if isSigned(lengthVal.Type) {
+		okLabel := b.valueLabelIR(call.ID, "unsafe_string_len_ok")
+		b.emit(asm.JSGE.Imm(asm.R1, 0, okLabel))
+		b.emitRuntimeTrap()
+		b.mark(okLabel)
+	}
+	b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R1, asm.DWord))
 	return nil
 }
 

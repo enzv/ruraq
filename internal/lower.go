@@ -5000,8 +5000,46 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if _, isROStringMap := b.globals.rodataStringMapsIR[operand.Global]; isROStringMap {
 				return nil
 			}
+			if _, isROPtrSlice := b.globals.rodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
+				return nil
+			}
+			if _, isROStrSlice := b.globals.rodataStringSlicesIR[operand.Global]; isROStrSlice {
+				return nil
+			}
+			if _, isROStructVal := b.globals.rodataStructValsIR[operand.Global]; isROStructVal {
+				return nil
+			}
+			if info, isROHandle := b.globals.rodataUniqueHandlesIR[operand.Global]; isROHandle {
+				if info.isNil {
+					b.emit(asm.Mov.Imm(asm.R0, 0))
+				} else {
+					b.emit(asm.Instruction{
+						OpCode:   asm.LoadImmOp(asm.DWord),
+						Dst:      asm.R0,
+						Src:      asm.PseudoMapValue,
+						Constant: info.offset,
+					}.WithReference(".rodata"))
+				}
+				return b.storeIR(instructionIR.ID, asm.R0)
+			}
+			if b.globals.foldedOnceFuncsIR[operand.Global] || b.globals.foldedSyncOnceIR[operand.Global] {
+				return nil
+			}
 		}
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && b.globals != nil {
+			if fieldPtr, isROFieldPtr := rodataStructValFieldPtrForValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.globals); isROFieldPtr {
+				if fieldPtr.isNil {
+					b.emit(asm.Mov.Imm(asm.R0, 0))
+				} else {
+					b.emit(asm.Instruction{
+						OpCode:   asm.LoadImmOp(asm.DWord),
+						Dst:      asm.R0,
+						Src:      asm.PseudoMapValue,
+						Constant: fieldPtr.offset,
+					}.WithReference(".rodata"))
+				}
+				return b.storeIR(instructionIR.ID, asm.R0)
+			}
 			if _, spInfo, isROStructPtr := rodataStructPtrGlobalForValueIR(b.irFunction, b.irFunction.Value(operand.Def.Args[0]), b.globals); isROStructPtr {
 				if _, isSliceField := spInfo.sliceFields[operand.Def.FieldIdx]; isSliceField {
 					return nil
@@ -5246,6 +5284,14 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			return b.lowerDynamicCopySliceIR(instructionIR)
 		}
 		return b.lowerSliceIR(instructionIR)
+	case IROpSliceToArrayPointer:
+		if len(instructionIR.Args) != 1 {
+			return FormatError("slice-to-array-pointer conversion has no IR operand")
+		}
+		if err := b.loadIR(instructionIR.Args[0], asm.R0); err != nil {
+			return err
+		}
+		return b.storeIR(instructionIR.ID, asm.R0)
 	case IROpMakeSlice:
 		return b.lowerMakeSliceIR(instructionIR)
 	case IROpMakeClosure:
@@ -5972,6 +6018,9 @@ func (b *backend) lowerBinOpIR(operation *InstructionIR) error {
 			isPointerType(left.Type) && right.IsNil() || isPointerType(right.Type) && left.IsNil() {
 			return b.lowerMapPointerComparisonIR(operation, left, right)
 		}
+		if isPointerType(left.Type) && isPointerType(right.Type) {
+			return b.lowerLocalPointerEqualityIR(operation, left, right)
+		}
 	}
 	if isErrorType(left.Type) && isErrorType(right.Type) &&
 		(operation.Token == token.EQL || operation.Token == token.NEQ) {
@@ -6153,6 +6202,46 @@ func (b *backend) lowerMapPointerComparisonIR(operation *InstructionIR, left, ri
 	return b.storeIR(operation.ID, asm.R0)
 }
 
+func (b *backend) lowerLocalPointerEqualityIR(operation *InstructionIR, left, right *ValueIR) error {
+	if b.analysis != nil {
+		lp, lOK := b.analysis.pointerAtIR(left, operation)
+		rp, rOK := b.analysis.pointerAtIR(right, operation)
+		if lOK && rOK && lp.kind == rp.kind &&
+			lp.offset.min != nil && lp.offset.max != nil && lp.offset.min.Cmp(lp.offset.max) == 0 &&
+			rp.offset.min != nil && rp.offset.max != nil && rp.offset.min.Cmp(rp.offset.max) == 0 &&
+			lp.offset.min.Cmp(rp.offset.min) == 0 {
+			sameBase := (lp.kind == pointerStack && lp.allocation != NoValue && lp.allocation == rp.allocation) ||
+				(lp.kind == pointerGlobalData && lp.global != nil && lp.global == rp.global)
+			if sameBase {
+				res := int32(0)
+				if operation.Token == token.EQL {
+					res = 1
+				}
+				b.emit(asm.Mov.Imm(asm.R0, res))
+				return b.storeIR(operation.ID, asm.R0)
+			}
+		}
+	}
+	if err := b.loadIR(left.ID, asm.R0); err != nil {
+		return err
+	}
+	if err := b.loadIR(right.ID, asm.R1); err != nil {
+		return err
+	}
+	trueLabel := b.valueLabelIR(operation.ID, "ptr_eq_true")
+	doneLabel := b.valueLabelIR(operation.ID, "ptr_eq_done")
+	if operation.Token == token.EQL {
+		b.emit(asm.JEq.Reg(asm.R0, asm.R1, trueLabel))
+	} else {
+		b.emit(asm.JNE.Reg(asm.R0, asm.R1, trueLabel))
+	}
+	b.emit(asm.Mov.Imm(asm.R0, 0), asm.Ja.Label(doneLabel))
+	b.mark(trueLabel)
+	b.emit(asm.Mov.Imm(asm.R0, 1))
+	b.mark(doneLabel)
+	return b.storeIR(operation.ID, asm.R0)
+}
+
 func (b *backend) lowerShiftIR(operation *InstructionIR, left, right *ValueIR) error {
 	width := scalarWidth(left.Type)
 	if count, constant := constantInt64ValueIR(right); constant {
@@ -6258,6 +6347,29 @@ func (b *backend) lowerUnaryOp(operationIR *InstructionIR) error {
 	return nil
 }
 
+func isStdlibPkgPath(pkgPath string) bool {
+	if pkgPath == "" || pkgPath == "main" || pkgPath == "command-line-arguments" {
+		return false
+	}
+	for i := 0; i < len(pkgPath); i++ {
+		if pkgPath[i] == '/' {
+			return true
+		}
+		if pkgPath[i] == '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *backend) emitRuntimeTrap() {
+	resultReg := currentBPF.entry.resultRegister
+	if !b.entry {
+		resultReg = currentBPF.subprogram.resultRegister
+	}
+	b.emit(asm.Mov.Imm(resultReg, 0), asm.Return())
+}
+
 func (b *backend) lowerDivision(operation *InstructionIR) error {
 	if operation == nil || len(operation.Args) != 2 {
 		return FormatError("division is missing IR operands")
@@ -6269,14 +6381,28 @@ func (b *backend) lowerDivision(operation *InstructionIR) error {
 	if isFloat(left.Type) && isFloat(right.Type) && isFloat(operation.Type) {
 		return b.lowerSoftFloatBinary(operation)
 	}
+	runtimeZeroTrap := false
 	if !b.analysis.provesNonZeroIR(operation.Args[1], operation) {
-		return FormatError("division or remainder by zero is not proven unreachable")
+		if b.entry || b.irFunction == nil || !isStdlibPkgPath(b.irFunction.PkgPath) {
+			return FormatError("division or remainder by zero is not proven unreachable")
+		}
+		runtimeZeroTrap = true
 	}
 	_ = b.loadIR(left.ID, asm.R0)
 	_ = b.loadIR(right.ID, asm.R1)
 	b.normalize(asm.R0, left.Type)
 	b.normalize(asm.R1, right.Type)
 	width := scalarWidth(left.Type)
+	if runtimeZeroTrap {
+		nonZeroLabel := b.newLabel("division_nonzero")
+		if width <= 32 {
+			b.emit(asm.JNE.Imm32(asm.R1, 0, nonZeroLabel))
+		} else {
+			b.emit(asm.JNE.Imm(asm.R1, 0, nonZeroLabel))
+		}
+		b.emitRuntimeTrap()
+		b.mark(nonZeroLabel)
+	}
 	if isSigned(left.Type) {
 		b.emit(asm.Mov.Imm(asm.R2, 0), asm.Mov.Imm(asm.R3, 0))
 		leftNonNegative := b.newLabel("division_left_nonnegative")
@@ -7101,6 +7227,8 @@ func (b *backend) lowerCall(callIR *InstructionIR) error {
 				return b.lowerComplexBuiltin(callIR, builtin)
 			case "SliceData":
 				return b.lowerUnsafeSliceDataCallIR(callIR)
+			case "String":
+				return b.lowerUnsafeStringCallIR(callIR)
 			case "Slice":
 				return b.lowerUnsafeSliceCallIR(callIR)
 			case "Add":
@@ -7166,6 +7294,15 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		return b.lowerFloatBitsCall(callIR)
 	}
 	if isUnsafeFunctionIR(calleeExt) {
+		if isUnsafeNoEscapeFunctionIR(calleeExt) && len(callIR.Call.Args) == 1 {
+			if err := b.loadIR(callIR.Call.Args[0], asm.R0); err != nil {
+				return err
+			}
+			return b.storeIR(callIR.ID, asm.R0)
+		}
+		if isUnsafeStringFunctionIR(calleeExt) && isUnsafeStringCallIR(callIR.Call) {
+			return b.lowerUnsafeStringCallIR(callIR)
+		}
 		if isUnsafeSliceFunctionIR(calleeExt) && isUnsafeSliceCallIR(callIR.Call) {
 			return b.lowerUnsafeSliceCallIR(callIR)
 		}
