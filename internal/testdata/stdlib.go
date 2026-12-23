@@ -1254,10 +1254,10 @@ func StdlibAuditMathBitsDivRem(x *ruraq.XDP) ruraq.Verdict {
 		return ruraq.Drop
 	}
 	q, r := bits.Div32(hi, lo, y)
-	rem64 := bits.Rem64(0, uint64(lo), uint64(y))
+	rem32 := bits.Rem32(hi, lo, y)
 	binary.LittleEndian.PutUint32(pkt[12:16], q)
 	binary.LittleEndian.PutUint32(pkt[16:20], r)
-	binary.LittleEndian.PutUint32(pkt[20:24], uint32(rem64))
+	binary.LittleEndian.PutUint32(pkt[20:24], rem32)
 	return ruraq.Pass
 }
 

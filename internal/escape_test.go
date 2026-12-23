@@ -2155,7 +2155,7 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 			},
 		},
 		{
-			pkg: "math/bits", symbols: []string{"Div32", "Rem64"}, entry: "StdlibAuditMathBitsDivRem",
+			pkg: "math/bits", symbols: []string{"Div32", "Rem32"}, entry: "StdlibAuditMathBitsDivRem",
 			fn: fixtures.StdlibAuditMathBitsDivRem,
 			vectors: [][]byte{
 				wordPacket(0, 100, 7),
