@@ -73,6 +73,9 @@ func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Block
 		if plan, ok := planDescendingBoundedLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
+		if plan, ok := planMonotonicForLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
 		if plan, ok := planProgressBreakLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
@@ -264,6 +267,142 @@ type loopInductionPlan struct {
 	condition token.Token
 	step      *big.Int
 	bound     *big.Int
+}
+
+func loopHasInternalGoto(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	labels := make(map[string]bool)
+	ast.Inspect(body, func(n ast.Node) bool {
+		if l, ok := n.(*ast.LabeledStmt); ok && l.Label != nil {
+			labels[l.Label.Name] = true
+		}
+		return true
+	})
+	internal := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if internal {
+			return false
+		}
+		if br, ok := n.(*ast.BranchStmt); ok && br.Tok == token.GOTO {
+			if br.Label == nil || labels[br.Label.Name] {
+				internal = true
+				return false
+			}
+		}
+		return true
+	})
+	return internal
+}
+
+func bodyOnlyMonotonicallyAdvances(body *ast.BlockStmt, info *types.Info, target types.Object, ascending bool) bool {
+	if body == nil || info == nil || target == nil {
+		return false
+	}
+	ok := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if !ok {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.UnaryExpr:
+			if s.Op == token.AND {
+				if id, isID := unparen(s.X).(*ast.Ident); isID && info.Uses[id] == target {
+					ok = false
+					return false
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, isID := unparen(s.X).(*ast.Ident); isID && info.Uses[id] == target {
+				if (ascending && s.Tok != token.INC) || (!ascending && s.Tok != token.DEC) {
+					ok = false
+					return false
+				}
+			}
+		case *ast.AssignStmt:
+			for idx, lhs := range s.Lhs {
+				id, isID := unparen(lhs).(*ast.Ident)
+				if !isID || info.Uses[id] != target {
+					continue
+				}
+				if s.Tok == token.ADD_ASSIGN && ascending && idx < len(s.Rhs) {
+					if c, isConst := constantInteger(s.Rhs[idx], info); isConst && c.Sign() > 0 {
+						continue
+					}
+				}
+				if s.Tok == token.SUB_ASSIGN && !ascending && idx < len(s.Rhs) {
+					if c, isConst := constantInteger(s.Rhs[idx], info); isConst && c.Sign() > 0 {
+						continue
+					}
+				}
+				ok = false
+				return false
+			}
+		}
+		return true
+	})
+	return ok
+}
+
+func planMonotonicForLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || loopHasInternalGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	step, postObj, ok := loopPostStep(loop.Post, info)
+	if !ok || postObj == nil || !isInteger(postObj.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	ascending := step.Cmp(big.NewInt(1)) == 0
+	descending := step.Cmp(big.NewInt(-1)) == 0
+	if !ascending && !descending {
+		return sourceLoopPlan{}, false
+	}
+	if !bodyOnlyMonotonicallyAdvances(loop.Body, info, postObj, ascending) {
+		return sourceLoopPlan{}, false
+	}
+	var matchesCond func(expr ast.Expr) bool
+	matchesCond = func(expr ast.Expr) bool {
+		bin, ok := unparen(expr).(*ast.BinaryExpr)
+		if !ok {
+			return false
+		}
+		if bin.Op == token.LAND {
+			return matchesCond(bin.X) || matchesCond(bin.Y)
+		}
+		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
+		ident, ok := lhs.(*ast.Ident)
+		if !ok || info.Uses[ident] != postObj {
+			ident, ok = rhs.(*ast.Ident)
+			if !ok || info.Uses[ident] != postObj {
+				return false
+			}
+			rhs = lhs
+			op = reverseComparison(op)
+		}
+		if ascending && op != token.LSS {
+			return false
+		}
+		if descending && op != token.GTR && op != token.GEQ {
+			return false
+		}
+		if _, isConst := constantInteger(rhs, info); isConst {
+			return true
+		}
+		if seqObj, isSeq := sequenceLengthBoundObject(rhs, info); isSeq {
+			return !loopWritesOrEscapesObject(loop.Body, info, seqObj)
+		}
+		if bID, isID := rhs.(*ast.Ident); isID {
+			if bObj := info.Uses[bID]; bObj != nil && bObj != postObj && !loopWritesOrEscapesObject(loop.Body, info, bObj) {
+				return true
+			}
+		}
+		return false
+	}
+	if !matchesCond(loop.Cond) {
+		return sourceLoopPlan{}, false
+	}
+	return sourceLoopPlan{}, true
 }
 
 func planDescendingBoundedLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
