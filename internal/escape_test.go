@@ -2017,12 +2017,12 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 		},
 		{
 			pkg: "slices", symbols: []string{"Reverse"}, entry: "StdlibAuditSlicesReverse",
-			fn: fixtures.StdlibAuditSlicesReverse, compilerGap: true,
+			fn: fixtures.StdlibAuditSlicesReverse,
 			vectors: [][]byte{bytesPacket("ABCD")},
 		},
 		{
 			pkg: "slices", symbols: []string{"Min", "Max"}, entry: "StdlibAuditSlicesMinMax",
-			fn: fixtures.StdlibAuditSlicesMinMax, compilerGap: true,
+			fn: fixtures.StdlibAuditSlicesMinMax,
 			vectors: [][]byte{
 				wordPacket(10, 2, 99, 4),
 				wordPacket(0, 0, 0, 0),

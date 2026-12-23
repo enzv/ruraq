@@ -55,6 +55,15 @@ type sourceLoopPlan struct {
 func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
 	induction, ok := planSourceInduction(loop, info, functionBody)
 	if !ok {
+		if plan, ok := planConvergingTwoPointerLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
+		if plan, ok := planBinarySearchLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
+		if plan, ok := planHalvingLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
 		if loop == nil || loop.Init != nil || loop.Cond != nil || loop.Post != nil {
 			return sourceLoopPlan{}, false
 		}
@@ -269,19 +278,24 @@ func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.
 	if !ok {
 		return loopInductionPlan{}, false
 	}
-	start, ok := constantInteger(init.Rhs[0], info)
-	if !ok {
-		return loopInductionPlan{}, false
+	start, startConst := constantInteger(init.Rhs[0], info)
+	startFromLen := false
+	if !startConst {
+		if _, lenOK := lenMinusConstantObject(init.Rhs[0], info, functionBody); lenOK {
+			startFromLen = true
+		} else {
+			return loopInductionPlan{}, false
+		}
 	}
 	indexObject := info.Defs[identifier]
 	if indexObject == nil || !isInteger(indexObject.Type()) {
 		return loopInductionPlan{}, false
 	}
 	indexRange := fullRange(indexObject.Type())
-	if start.Cmp(indexRange.min) < 0 || start.Cmp(indexRange.max) > 0 {
+	if startConst && (start.Cmp(indexRange.min) < 0 || start.Cmp(indexRange.max) > 0) {
 		return loopInductionPlan{}, false
 	}
-	condition, ok := loop.Cond.(*ast.BinaryExpr)
+	condition, ok := extractIndexComparison(loop.Cond, info, indexObject)
 	if !ok {
 		return loopInductionPlan{}, false
 	}
@@ -308,6 +322,21 @@ func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.
 		return loopInductionPlan{}, false
 	}
 
+	// Descending loop from len(seq)-k to >= 0 (or > -1) with unit stride cannot underflow.
+	if startFromLen {
+		if step.Cmp(big.NewInt(-1)) != 0 {
+			return loopInductionPlan{}, false
+		}
+		bound, constant := constantInteger(boundExpression, info)
+		if !constant {
+			return loopInductionPlan{}, false
+		}
+		if (operator == token.GEQ && bound.Sign() >= 0) || (operator == token.GTR && bound.Cmp(big.NewInt(-1)) >= 0) {
+			return loopInductionPlan{index: indexObject, indexType: indexObject.Type(), condition: operator, step: step}, true
+		}
+		return loopInductionPlan{}, false
+	}
+
 	induction := loopInductionPlan{
 		index: indexObject, indexType: indexObject.Type(), start: start,
 		condition: operator, step: step,
@@ -324,16 +353,16 @@ func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.
 	}
 
 	var boundObject types.Object
-	stringLengthBound := false
-	if object, stringBound := stringLengthBoundObject(boundExpression, info); stringBound {
+	seqLengthBound := false
+	if object, seqBound := sequenceLengthBoundObject(boundExpression, info); seqBound {
 		boundObject = object
-		stringLengthBound = true
+		seqLengthBound = true
 	} else if boundIdentifier, ok := boundExpression.(*ast.Ident); ok {
 		boundObject = info.Uses[boundIdentifier]
 	}
 	if boundObject == nil || boundObject == indexObject ||
-		stringLengthBound && !types.Identical(types.Unalias(indexObject.Type()), types.Typ[types.Int]) ||
-		!stringLengthBound && !types.Identical(boundObject.Type(), indexObject.Type()) {
+		seqLengthBound && !types.Identical(types.Unalias(indexObject.Type()), types.Typ[types.Int]) ||
+		!seqLengthBound && !types.Identical(boundObject.Type(), indexObject.Type()) {
 		return loopInductionPlan{}, false
 	}
 	variable, ok := boundObject.(*types.Var)
@@ -472,7 +501,22 @@ func constantInductionIterations(induction loopInductionPlan) (*big.Int, bool) {
 	return iterations, true
 }
 
-func stringLengthBoundObject(expression ast.Expr, info *types.Info) (types.Object, bool) {
+func isLenSequenceType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if isStringType(typ) {
+		return true
+	}
+	switch types.Unalias(typ).Underlying().(type) {
+	case *types.Slice, *types.Array:
+		return true
+	default:
+		return false
+	}
+}
+
+func sequenceLengthBoundObject(expression ast.Expr, info *types.Info) (types.Object, bool) {
 	call, ok := expression.(*ast.CallExpr)
 	if !ok || len(call.Args) != 1 {
 		return nil, false
@@ -490,10 +534,416 @@ func stringLengthBoundObject(expression ast.Expr, info *types.Info) (types.Objec
 	}
 	object := info.Uses[argument]
 	variable, ok := object.(*types.Var)
-	if !ok || !isStringType(object.Type()) || variable.Pkg() != nil && variable.Pkg().Scope().Lookup(variable.Name()) == variable {
+	if !ok || !isLenSequenceType(object.Type()) || variable.Pkg() != nil && variable.Pkg().Scope().Lookup(variable.Name()) == variable {
 		return nil, false
 	}
 	return object, true
+}
+
+func lenMinusConstantObject(expr ast.Expr, info *types.Info, functionBody *ast.BlockStmt) (types.Object, bool) {
+	if obj, ok := sequenceLengthBoundObject(expr, info); ok && !loopWritesOrEscapesObject(functionBody, info, obj) {
+		return obj, true
+	}
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.SUB {
+		return nil, false
+	}
+	obj, ok := sequenceLengthBoundObject(bin.X, info)
+	if !ok || loopWritesOrEscapesObject(functionBody, info, obj) {
+		return nil, false
+	}
+	k, ok := constantInteger(bin.Y, info)
+	if !ok || k.Sign() < 0 {
+		return nil, false
+	}
+	return obj, true
+}
+
+func extractIndexComparison(expr ast.Expr, info *types.Info, obj types.Object) (*ast.BinaryExpr, bool) {
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok {
+		return nil, false
+	}
+	if bin.Op == token.LAND {
+		if c, ok := extractIndexComparison(bin.X, info, obj); ok {
+			return c, true
+		}
+		return extractIndexComparison(bin.Y, info, obj)
+	}
+	if x, ok := bin.X.(*ast.Ident); ok && info.Uses[x] == obj {
+		return bin, true
+	}
+	if y, ok := bin.Y.(*ast.Ident); ok && info.Uses[y] == obj {
+		return bin, true
+	}
+	return nil, false
+}
+
+func loopHasGoto(body *ast.BlockStmt) bool {
+	has := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
+			has = true
+			return false
+		}
+		return !has
+	})
+	return has
+}
+
+// planConvergingTwoPointerLoop proves Family 3 two-pointer loops of the form:
+//
+//	for i, j := lo, hi; i < j [&& ...]; i, j = i+a, j-b
+//
+// where a >= 0, b >= 0, a+b >= 1 and neither i nor j is modified in the body.
+func planConvergingTwoPointerLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Body == nil || functionBody == nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	init, ok := loop.Init.(*ast.AssignStmt)
+	if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 2 || len(init.Rhs) != 2 {
+		return sourceLoopPlan{}, false
+	}
+	idI, okI := init.Lhs[0].(*ast.Ident)
+	idJ, okJ := init.Lhs[1].(*ast.Ident)
+	if !okI || !okJ {
+		return sourceLoopPlan{}, false
+	}
+	objI, objJ := info.Defs[idI], info.Defs[idJ]
+	if objI == nil || objJ == nil || objI == objJ || !isInteger(objI.Type()) || !types.Identical(objI.Type(), objJ.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	cond, ok := extractIndexComparison(loop.Cond, info, objI)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	op := cond.Op
+	xIdent, okX := cond.X.(*ast.Ident)
+	yIdent, okY := cond.Y.(*ast.Ident)
+	if !okX || !okY {
+		return sourceLoopPlan{}, false
+	}
+	if info.Uses[xIdent] == objJ && info.Uses[yIdent] == objI {
+		op = reverseComparison(op)
+	} else if info.Uses[xIdent] != objI || info.Uses[yIdent] != objJ {
+		return sourceLoopPlan{}, false
+	}
+	if op != token.LSS && op != token.LEQ {
+		return sourceLoopPlan{}, false
+	}
+	post, ok := loop.Post.(*ast.AssignStmt)
+	if !ok || post.Tok != token.ASSIGN || len(post.Lhs) != 2 || len(post.Rhs) != 2 {
+		return sourceLoopPlan{}, false
+	}
+	stepOf := func(lhs, rhs ast.Expr, obj types.Object) (*big.Int, bool) {
+		id, ok := lhs.(*ast.Ident)
+		if !ok || info.Uses[id] != obj {
+			return nil, false
+		}
+		bin, ok := rhs.(*ast.BinaryExpr)
+		if !ok || (bin.Op != token.ADD && bin.Op != token.SUB) {
+			return nil, false
+		}
+		if lx, ok := bin.X.(*ast.Ident); ok && info.Uses[lx] == obj {
+			if c, ok := constantInteger(bin.Y, info); ok {
+				if bin.Op == token.SUB {
+					return new(big.Int).Neg(c), true
+				}
+				return c, true
+			}
+		}
+		if bin.Op == token.ADD {
+			if ly, ok := bin.Y.(*ast.Ident); ok && info.Uses[ly] == obj {
+				if c, ok := constantInteger(bin.X, info); ok {
+					return c, true
+				}
+			}
+		}
+		return nil, false
+	}
+	stepI, okSI := stepOf(post.Lhs[0], post.Rhs[0], objI)
+	stepJ, okSJ := stepOf(post.Lhs[1], post.Rhs[1], objJ)
+	if !okSI || !okSJ || stepI.Sign() < 0 || stepJ.Sign() > 0 {
+		return sourceLoopPlan{}, false
+	}
+	shrink := new(big.Int).Sub(stepI, stepJ) // stepI + (-stepJ) >= 1
+	if shrink.Cmp(big.NewInt(1)) < 0 {
+		return sourceLoopPlan{}, false
+	}
+	if loopWritesOrEscapesObject(loop.Body, info, objI) || loopWritesOrEscapesObject(loop.Body, info, objJ) {
+		return sourceLoopPlan{}, false
+	}
+	return sourceLoopPlan{}, true
+}
+
+// planBinarySearchLoop proves Family 3 binary-search halving loops:
+//
+//	for i < j {
+//		h := int(uint(i+j) >> 1)
+//		if ... { i = h + 1 } else { j = h }
+//	}
+func planBinarySearchLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Body == nil || loop.Init != nil || loop.Post != nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	cond, ok := loop.Cond.(*ast.BinaryExpr)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	xIdent, okX := cond.X.(*ast.Ident)
+	yIdent, okY := cond.Y.(*ast.Ident)
+	if !okX || !okY {
+		return sourceLoopPlan{}, false
+	}
+	var objI, objJ types.Object
+	switch cond.Op {
+	case token.LSS:
+		objI, objJ = info.Uses[xIdent], info.Uses[yIdent]
+	case token.GTR:
+		objI, objJ = info.Uses[yIdent], info.Uses[xIdent]
+	default:
+		return sourceLoopPlan{}, false
+	}
+	if objI == nil || objJ == nil || objI == objJ || !isInteger(objI.Type()) || !types.Identical(objI.Type(), objJ.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	if len(loop.Body.List) != 2 {
+		return sourceLoopPlan{}, false
+	}
+	midAssign, ok := loop.Body.List[0].(*ast.AssignStmt)
+	if !ok || midAssign.Tok != token.DEFINE || len(midAssign.Lhs) != 1 || len(midAssign.Rhs) != 1 {
+		return sourceLoopPlan{}, false
+	}
+	midIdent, ok := midAssign.Lhs[0].(*ast.Ident)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	midObj := info.Defs[midIdent]
+	if midObj == nil || !isMidpointExpr(midAssign.Rhs[0], info, objI, objJ) {
+		return sourceLoopPlan{}, false
+	}
+	branch, ok := loop.Body.List[1].(*ast.IfStmt)
+	if !ok || branch.Body == nil || branch.Else == nil {
+		return sourceLoopPlan{}, false
+	}
+	elseBlock, ok := branch.Else.(*ast.BlockStmt)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	isMidPlusOne := func(block *ast.BlockStmt, target types.Object) bool {
+		if len(block.List) != 1 {
+			return false
+		}
+		as, ok := block.List[0].(*ast.AssignStmt)
+		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return false
+		}
+		lhs, ok := as.Lhs[0].(*ast.Ident)
+		if !ok || info.Uses[lhs] != target {
+			return false
+		}
+		bin, ok := as.Rhs[0].(*ast.BinaryExpr)
+		if !ok || bin.Op != token.ADD {
+			return false
+		}
+		mx, okX := bin.X.(*ast.Ident)
+		if okX && info.Uses[mx] == midObj {
+			if c, ok := constantInteger(bin.Y, info); ok && c.Sign() >= 1 {
+				return true
+			}
+		}
+		return false
+	}
+	isMidAssign := func(block *ast.BlockStmt, target types.Object) bool {
+		if len(block.List) != 1 {
+			return false
+		}
+		as, ok := block.List[0].(*ast.AssignStmt)
+		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return false
+		}
+		lhs, ok := as.Lhs[0].(*ast.Ident)
+		rhs, okR := as.Rhs[0].(*ast.Ident)
+		return ok && okR && info.Uses[lhs] == target && info.Uses[rhs] == midObj
+	}
+	if (isMidPlusOne(branch.Body, objI) && isMidAssign(elseBlock, objJ)) ||
+		(isMidAssign(branch.Body, objJ) && isMidPlusOne(elseBlock, objI)) {
+		return sourceLoopPlan{maximumIterations: 65, hasStaticMaximum: true}, true
+	}
+	return sourceLoopPlan{}, false
+}
+
+func isMidpointExpr(expr ast.Expr, info *types.Info, objI, objJ types.Object) bool {
+	for {
+		if p, ok := expr.(*ast.ParenExpr); ok {
+			expr = p.X
+			continue
+		}
+		if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
+			expr = call.Args[0]
+			continue
+		}
+		break
+	}
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.SHR {
+		return false
+	}
+	shift, ok := constantInteger(bin.Y, info)
+	if !ok || shift.Cmp(big.NewInt(1)) != 0 {
+		return false
+	}
+	sum := bin.X
+	for {
+		if p, ok := sum.(*ast.ParenExpr); ok {
+			sum = p.X
+			continue
+		}
+		if call, ok := sum.(*ast.CallExpr); ok && len(call.Args) == 1 {
+			sum = call.Args[0]
+			continue
+		}
+		break
+	}
+	add, ok := sum.(*ast.BinaryExpr)
+	if !ok || add.Op != token.ADD {
+		return false
+	}
+	lx, okX := add.X.(*ast.Ident)
+	ly, okY := add.Y.(*ast.Ident)
+	if !okX || !okY {
+		return false
+	}
+	return (info.Uses[lx] == objI && info.Uses[ly] == objJ) ||
+		(info.Uses[lx] == objJ && info.Uses[ly] == objI)
+}
+
+// planHalvingLoop proves Family 4 monotonic division/right-shift loops:
+//
+//	for u >= c { ...; u /= base }  or  for u >= c { ...; u >>= k }
+//
+// where c >= 1 (or u > 0 / u != 0 for unsigned u), base >= 2, k >= 1.
+func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Body == nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	cond, ok := loop.Cond.(*ast.BinaryExpr)
+	if !ok {
+		return sourceLoopPlan{}, false
+	}
+	varIdent, ok := cond.X.(*ast.Ident)
+	boundExpr := cond.Y
+	op := cond.Op
+	if !ok {
+		varIdent, ok = cond.Y.(*ast.Ident)
+		if !ok {
+			return sourceLoopPlan{}, false
+		}
+		boundExpr = cond.X
+		op = reverseComparison(op)
+	}
+	obj := info.Uses[varIdent]
+	if obj == nil || !isInteger(obj.Type()) {
+		return sourceLoopPlan{}, false
+	}
+	bound, constBound := constantInteger(boundExpr, info)
+	unsigned := !isSigned(obj.Type())
+	positiveGuard := false
+	if constBound {
+		switch op {
+		case token.GEQ:
+			positiveGuard = bound.Sign() >= 1
+		case token.GTR:
+			positiveGuard = bound.Sign() >= 0
+		case token.NEQ:
+			positiveGuard = unsigned && bound.Sign() == 0
+		}
+	} else if unsigned && op == token.GEQ {
+		positiveGuard = true
+	}
+	if !positiveGuard {
+		return sourceLoopPlan{}, false
+	}
+
+	isShrinkStmt := func(stmt ast.Stmt) bool {
+		as, ok := stmt.(*ast.AssignStmt)
+		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return false
+		}
+		lhs, ok := as.Lhs[0].(*ast.Ident)
+		if !ok || info.Uses[lhs] != obj {
+			return false
+		}
+		switch as.Tok {
+		case token.SHR_ASSIGN:
+			c, ok := constantInteger(as.Rhs[0], info)
+			return ok && c.Sign() >= 1
+		case token.QUO_ASSIGN:
+			c, ok := constantInteger(as.Rhs[0], info)
+			return ok && c.Cmp(big.NewInt(2)) >= 0
+		case token.ASSIGN:
+			bin, ok := as.Rhs[0].(*ast.BinaryExpr)
+			if !ok {
+				return false
+			}
+			lx, ok := bin.X.(*ast.Ident)
+			if !ok || info.Uses[lx] != obj {
+				return false
+			}
+			c, ok := constantInteger(bin.Y, info)
+			if !ok {
+				return false
+			}
+			return (bin.Op == token.SHR && c.Sign() >= 1) || (bin.Op == token.QUO && c.Cmp(big.NewInt(2)) >= 0)
+		}
+		return false
+	}
+
+	if loop.Post != nil {
+		if isShrinkStmt(loop.Post) && !loopWritesOrEscapesObject(loop.Body, info, obj) {
+			return sourceLoopPlan{maximumIterations: 64, hasStaticMaximum: true}, true
+		}
+		return sourceLoopPlan{}, false
+	}
+	if len(loop.Body.List) == 0 {
+		return sourceLoopPlan{}, false
+	}
+	// Check if an unconditional top-level statement in loop.Body shrinks obj
+	// with no other writes to obj and no continue before it.
+	shrinkIdx := -1
+	for i, st := range loop.Body.List {
+		if isShrinkStmt(st) {
+			if shrinkIdx >= 0 {
+				return sourceLoopPlan{}, false
+			}
+			shrinkIdx = i
+		}
+	}
+	if shrinkIdx < 0 {
+		return sourceLoopPlan{}, false
+	}
+	for i, st := range loop.Body.List {
+		if i == shrinkIdx {
+			continue
+		}
+		if loopWritesOrEscapesObject(&ast.BlockStmt{List: []ast.Stmt{st}}, info, obj) {
+			return sourceLoopPlan{}, false
+		}
+		if i < shrinkIdx {
+			hasContinue := false
+			ast.Inspect(st, func(n ast.Node) bool {
+				if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.CONTINUE {
+					hasContinue = true
+					return false
+				}
+				return !hasContinue
+			})
+			if hasContinue {
+				return sourceLoopPlan{}, false
+			}
+		}
+	}
+	return sourceLoopPlan{maximumIterations: 64, hasStaticMaximum: true}, true
 }
 
 func loopWritesOrEscapesObject(body *ast.BlockStmt, info *types.Info, object types.Object) bool {

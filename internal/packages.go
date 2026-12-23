@@ -6784,6 +6784,54 @@ form2:
 				}
 			}
 		}
+
+		// Form 4 check: converging two-pointer loop (for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1).
+		if (cond.Def.Token == token.LSS || cond.Def.Token == token.LEQ) &&
+			(cond.Def.Args[0] == indexID || cond.Def.Args[1] == indexID) {
+			iID, jID := cond.Def.Args[0], cond.Def.Args[1]
+			iPhi, jPhi := function.Value(iID), function.Value(jID)
+			if iPhi != nil && jPhi != nil && iPhi.Def != nil && jPhi.Def != nil &&
+				iPhi.Def.Operation == IROpPhi && jPhi.Def.Operation == IROpPhi &&
+				iPhi.Def.Block == header && jPhi.Def.Block == header &&
+				len(iPhi.Def.PhiEdges) == 2 && len(jPhi.Def.PhiEdges) == 2 {
+				var iInit, iBack, jInit, jBack ValueID
+				for _, e := range iPhi.Def.PhiEdges {
+					if e.Pred != nil && header.Dominates(e.Pred) {
+						iBack = e.Value
+					} else {
+						iInit = e.Value
+					}
+				}
+				for _, e := range jPhi.Def.PhiEdges {
+					if e.Pred != nil && header.Dominates(e.Pred) {
+						jBack = e.Value
+					} else {
+						jInit = e.Value
+					}
+				}
+				iStart, okIStart := constantInt64IR(function, iInit)
+				jInitV := function.Value(jInit)
+				jStartOK := false
+				if jInitV != nil && jInitV.Def != nil && jInitV.Def.Operation == IROpBinOp &&
+					jInitV.Def.Token == token.SUB && len(jInitV.Def.Args) == 2 &&
+					matchesBaseBound(jInitV.Def.Args[0]) {
+					if k, ok := constantInt64IR(function, jInitV.Def.Args[1]); ok && k >= 1 {
+						jStartOK = true
+					}
+				}
+				iBackV, jBackV := function.Value(iBack), function.Value(jBack)
+				iIncOK := iBackV != nil && iBackV.Def != nil && iBackV.Def.Operation == IROpBinOp &&
+					iBackV.Def.Token == token.ADD && len(iBackV.Def.Args) == 2 &&
+					((iBackV.Def.Args[0] == iID && func() bool { c, ok := constantInt64IR(function, iBackV.Def.Args[1]); return ok && c >= 1 }()) ||
+						(iBackV.Def.Args[1] == iID && func() bool { c, ok := constantInt64IR(function, iBackV.Def.Args[0]); return ok && c >= 1 }()))
+				jDecOK := jBackV != nil && jBackV.Def != nil && jBackV.Def.Operation == IROpBinOp &&
+					jBackV.Def.Token == token.SUB && len(jBackV.Def.Args) == 2 &&
+					jBackV.Def.Args[0] == jID && func() bool { c, ok := constantInt64IR(function, jBackV.Def.Args[1]); return ok && c >= 1 }()
+				if okIStart && iStart >= 0 && jStartOK && iIncOK && jDecOK {
+					return integerRange{min: big.NewInt(iStart), max: big.NewInt(length - 1)}, true
+				}
+			}
+		}
 	}
 	return integerRange{}, false
 }

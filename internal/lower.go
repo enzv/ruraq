@@ -5193,6 +5193,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpLookup:
 		return b.lowerGoMapLookupIR(instructionIR, b.goMapScratchIR[instructionIR])
 	case IROpMakeInterface:
+		if isUnreachablePanicArgumentIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.analysis) {
+			return nil
+		}
 		if len(instructionIR.Args) != 1 {
 			return FormatError("interface construction has no IR operand")
 		}
@@ -5428,7 +5431,8 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpRunDefers:
 		return b.lowerDefers()
 	case IROpPanic:
-		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.functionParameterIR) {
+		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.functionParameterIR) &&
+			!panicIsStaticallyUnreachableIR(b.irFunction, instructionIR, b.analysis) {
 			unwind, supported := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks)
 			if !supported || unwind.panic != instructionIR {
 				return FormatError("panic lowering requires a verified rangefunc guard or bounded explicit-recovery plan")

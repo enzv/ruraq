@@ -819,7 +819,8 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 					}
 				}
 			}
-			if instruction.Operation == IROpPanic && !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) {
+			if instruction.Operation == IROpPanic && !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) &&
+				!panicIsStaticallyUnreachableIR(function, instruction, analysis) {
 				plan, supported := planExplicitPanicRecoveryIR(function, blocks)
 				if !supported || plan.panic != instruction {
 					return semanticError(fset, instruction.Position, rejectRuntime, "panic requires Go panic and recovery semantics")
@@ -1221,7 +1222,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		return validateSemanticCallIR(module, function, instruction, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan)
 	case IROpPanic:
-		if !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) {
+		if !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) &&
+			!panicIsStaticallyUnreachableIR(function, instruction, analysis) {
 			plan, supported := planExplicitPanicRecoveryIR(function, function.Blocks)
 			if !supported || plan.panic != instruction {
 				return reject(rejectRuntime, "panic requires Go panic and recovery semantics")
@@ -1300,7 +1302,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			semanticInterfaceValueHasRuntimeOperationIR(module, function, instruction) ||
 			semanticInterfaceValueHasResolvedCallTargetsIR(module, function, instruction) ||
 			semanticExplicitPanicInterfaceArgumentIR(function, instruction) ||
-			isRangeFuncProtocolPanicArgumentIR(function.Value(instruction.ID), analysis.functionParameterIR) {
+			isRangeFuncProtocolPanicArgumentIR(function.Value(instruction.ID), analysis.functionParameterIR) ||
+			isUnreachablePanicArgumentIR(function, function.Value(instruction.ID), analysis) {
 			return nil
 		}
 		concreteType := "<missing>"
@@ -1504,6 +1507,72 @@ func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR
 	if analysis != nil {
 		bounds := analysis.rangeBeforeIR(index, subscript.ID)
 		if bounds.min != nil && bounds.max != nil && bounds.min.Sign() >= 0 && bounds.max.IsInt64() && bounds.max.Int64() < length {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnreachablePanicArgumentIR(fn *FunctionIR, value *ValueIR, analysis *functionAnalysis) bool {
+	if fn == nil || value == nil || len(value.Users) == 0 || analysis == nil {
+		return false
+	}
+	for _, user := range value.Users {
+		if user == nil || user.Operation != IROpPanic || !panicIsStaticallyUnreachableIR(fn, user, analysis) {
+			return false
+		}
+	}
+	return true
+}
+
+func panicIsStaticallyUnreachableIR(fn *FunctionIR, inst *InstructionIR, analysis *functionAnalysis) bool {
+	if fn == nil || inst == nil || inst.Block == nil || analysis == nil {
+		return false
+	}
+	for cur := inst.Block; cur != nil && cur.Idom != nil; cur = cur.Idom {
+		dom := cur.Idom
+		if len(dom.Instructions) == 0 || len(cur.Predecessors) != 1 || cur.Predecessors[0] != dom {
+			continue
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term == nil || term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+			continue
+		}
+		cond := fn.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			continue
+		}
+		state, ok := analysis.stateBeforeIR[term]
+		if !ok {
+			continue
+		}
+		lhs := rangeOfValueIR(fn, cond.Def.Args[0], state)
+		rhs := rangeOfValueIR(fn, cond.Def.Args[1], state)
+		if lhs.min == nil || lhs.max == nil || rhs.min == nil || rhs.max == nil {
+			continue
+		}
+		var alwaysTrue, alwaysFalse bool
+		switch cond.Def.Token {
+		case token.LSS:
+			alwaysTrue = lhs.max.Cmp(rhs.min) < 0
+			alwaysFalse = lhs.min.Cmp(rhs.max) >= 0
+		case token.LEQ:
+			alwaysTrue = lhs.max.Cmp(rhs.min) <= 0
+			alwaysFalse = lhs.min.Cmp(rhs.max) > 0
+		case token.GTR:
+			alwaysTrue = lhs.min.Cmp(rhs.max) > 0
+			alwaysFalse = lhs.max.Cmp(rhs.min) <= 0
+		case token.GEQ:
+			alwaysTrue = lhs.min.Cmp(rhs.max) >= 0
+			alwaysFalse = lhs.max.Cmp(rhs.min) < 0
+		case token.EQL:
+			alwaysTrue = lhs.min.Cmp(lhs.max) == 0 && rhs.min.Cmp(rhs.max) == 0 && lhs.min.Cmp(rhs.min) == 0
+			alwaysFalse = lhs.max.Cmp(rhs.min) < 0 || lhs.min.Cmp(rhs.max) > 0
+		case token.NEQ:
+			alwaysTrue = lhs.max.Cmp(rhs.min) < 0 || lhs.min.Cmp(rhs.max) > 0
+			alwaysFalse = lhs.min.Cmp(lhs.max) == 0 && rhs.min.Cmp(rhs.max) == 0 && lhs.min.Cmp(rhs.min) == 0
+		}
+		if (term.Targets[0] == cur && alwaysFalse) || (term.Targets[1] == cur && alwaysTrue) {
 			return true
 		}
 	}
