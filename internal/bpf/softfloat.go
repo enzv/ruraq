@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package internal
+package bpf
 
 import "math/bits"
 
@@ -14,41 +14,45 @@ const (
 	softFloat64Bias         = 1023
 )
 
-// softFloatAdd32 computes binary32 addition using integer operations only.
+// SoftFloatAdd32 computes binary32 addition using integer operations only.
 // It is the semantic reference used while constructing the BPF lowering; NaN
 // payload selection is intentionally unspecified, as it is in Go.
-func softFloatAdd32(left, right uint32) uint32 {
+func SoftFloatAdd32(left, right uint32) uint32 {
 	return uint32(softFloatAdd(uint64(left), uint64(right), softFloat32ExponentBits, softFloat32FractionBits, softFloat32Bias))
 }
 
-// softFloatSub32 computes binary32 subtraction using integer operations only.
-func softFloatSub32(left, right uint32) uint32 {
-	return softFloatAdd32(left, right^(uint32(1)<<31))
+// SoftFloatSub32 computes binary32 subtraction using integer operations only.
+func SoftFloatSub32(left, right uint32) uint32 {
+	return SoftFloatAdd32(left, right^(uint32(1)<<31))
 }
 
-// softFloatAdd64 computes binary64 addition using integer operations only.
-func softFloatAdd64(left, right uint64) uint64 {
+// SoftFloatAdd64 computes binary64 addition using integer operations only.
+func SoftFloatAdd64(left, right uint64) uint64 {
 	return softFloatAdd(left, right, softFloat64ExponentBits, softFloat64FractionBits, softFloat64Bias)
 }
 
-// softFloatSub64 computes binary64 subtraction using integer operations only.
-func softFloatSub64(left, right uint64) uint64 {
-	return softFloatAdd64(left, right^(uint64(1)<<63))
+// SoftFloatSub64 computes binary64 subtraction using integer operations only.
+func SoftFloatSub64(left, right uint64) uint64 {
+	return SoftFloatAdd64(left, right^(uint64(1)<<63))
 }
 
-func softFloatMul32(left, right uint32) uint32 {
+// SoftFloatMul32 computes binary32 multiplication using integer operations only.
+func SoftFloatMul32(left, right uint32) uint32 {
 	return uint32(softFloatMultiply(uint64(left), uint64(right), softFloat32ExponentBits, softFloat32FractionBits, softFloat32Bias))
 }
 
-func softFloatMul64(left, right uint64) uint64 {
+// SoftFloatMul64 computes binary64 multiplication using integer operations only.
+func SoftFloatMul64(left, right uint64) uint64 {
 	return softFloatMultiply(left, right, softFloat64ExponentBits, softFloat64FractionBits, softFloat64Bias)
 }
 
-func softFloatDiv32(left, right uint32) uint32 {
+// SoftFloatDiv32 computes binary32 division using integer operations only.
+func SoftFloatDiv32(left, right uint32) uint32 {
 	return uint32(softFloatDivide(uint64(left), uint64(right), softFloat32ExponentBits, softFloat32FractionBits, softFloat32Bias))
 }
 
-func softFloatDiv64(left, right uint64) uint64 {
+// SoftFloatDiv64 computes binary64 division using integer operations only.
+func SoftFloatDiv64(left, right uint64) uint64 {
 	return softFloatDivide(left, right, softFloat64ExponentBits, softFloat64FractionBits, softFloat64Bias)
 }
 

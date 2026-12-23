@@ -2691,6 +2691,18 @@ func (layout *globalLayout) hasUsedGlobals() bool {
 	return false
 }
 
+func (layout *globalLayout) hasUsedWritableGlobals() bool {
+	if layout == nil {
+		return false
+	}
+	for global := range layout.usedIR {
+		if location, ok := layout.locations[global]; ok && location.section != "" && location.section != ".rodata" {
+			return true
+		}
+	}
+	return false
+}
+
 func (layout *globalLayout) addressIR(global *GlobalIR) (globalAddress, bool) {
 	if layout == nil || global == nil {
 		return globalAddress{}, false

@@ -3800,7 +3800,7 @@ func TestEntryReturnContracts(t *testing.T) {
 
 func readCompilerSourceCase(t *testing.T, name string) string {
 	t.Helper()
-	archive, err := txtar.ParseFile("testdata/compiler_rejections.txt")
+	archive, err := txtar.ParseFile("check/testdata/compiler_rejections.txtar")
 	if err != nil {
 		t.Fatal(err)
 	}

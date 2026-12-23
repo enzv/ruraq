@@ -101,6 +101,18 @@ linters:
               desc: "internal/check must not depend on go/ssa"
             - pkg: golang.org/x/tools/go/packages
               desc: "internal/check must not depend on go/packages"
+        bpf:
+          files:
+            - "**/internal/bpf/**"
+          deny:
+            - pkg: ruraq.dev/internal/loader
+              desc: "internal/bpf must not depend on sibling internal/loader"
+            - pkg: ruraq.dev/internal/check
+              desc: "internal/bpf must not depend on sibling internal/check"
+            - pkg: golang.org/x/tools/go/ssa
+              desc: "internal/bpf must not depend on go/ssa"
+            - pkg: golang.org/x/tools/go/packages
+              desc: "internal/bpf must not depend on go/packages"
         testenv:
           files:
             - "**/internal/testenv/**"

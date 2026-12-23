@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+
+	"ruraq.dev/internal/bpf"
 	"github.com/cilium/ebpf/btf"
 )
 
@@ -136,16 +138,42 @@ func TestCompileFloatArithmeticBTFELFRoundTrip(t *testing.T) {
 func TestFloatArithmeticExpectedValuesMatchGo(t *testing.T) {
 	for _, test := range float32ArithmeticInputs {
 		left, right := math.Float32frombits(uint32(test.left)), math.Float32frombits(uint32(test.right))
-		checkFloat32Result(t, "add", uint32(test.left), uint32(test.right), softFloatAdd32(uint32(test.left), uint32(test.right)), math.Float32bits(left+right))
-		checkFloat32Result(t, "subtract", uint32(test.left), uint32(test.right), softFloatSub32(uint32(test.left), uint32(test.right)), math.Float32bits(left-right))
-		checkFloat32Result(t, "multiply", uint32(test.left), uint32(test.right), softFloatMul32(uint32(test.left), uint32(test.right)), math.Float32bits(left*right))
-		checkFloat32Result(t, "divide", uint32(test.left), uint32(test.right), softFloatDiv32(uint32(test.left), uint32(test.right)), math.Float32bits(left/right))
+		checkFloat32Result(t, "add", uint32(test.left), uint32(test.right), bpf.SoftFloatAdd32(uint32(test.left), uint32(test.right)), math.Float32bits(left+right))
+		checkFloat32Result(t, "subtract", uint32(test.left), uint32(test.right), bpf.SoftFloatSub32(uint32(test.left), uint32(test.right)), math.Float32bits(left-right))
+		checkFloat32Result(t, "multiply", uint32(test.left), uint32(test.right), bpf.SoftFloatMul32(uint32(test.left), uint32(test.right)), math.Float32bits(left*right))
+		checkFloat32Result(t, "divide", uint32(test.left), uint32(test.right), bpf.SoftFloatDiv32(uint32(test.left), uint32(test.right)), math.Float32bits(left/right))
 	}
 	for _, test := range float64ArithmeticInputs {
 		left, right := math.Float64frombits(test.left), math.Float64frombits(test.right)
-		checkFloat64Result(t, "add", test.left, test.right, softFloatAdd64(test.left, test.right), math.Float64bits(left+right))
-		checkFloat64Result(t, "subtract", test.left, test.right, softFloatSub64(test.left, test.right), math.Float64bits(left-right))
-		checkFloat64Result(t, "multiply", test.left, test.right, softFloatMul64(test.left, test.right), math.Float64bits(left*right))
-		checkFloat64Result(t, "divide", test.left, test.right, softFloatDiv64(test.left, test.right), math.Float64bits(left/right))
+		checkFloat64Result(t, "add", test.left, test.right, bpf.SoftFloatAdd64(test.left, test.right), math.Float64bits(left+right))
+		checkFloat64Result(t, "subtract", test.left, test.right, bpf.SoftFloatSub64(test.left, test.right), math.Float64bits(left-right))
+		checkFloat64Result(t, "multiply", test.left, test.right, bpf.SoftFloatMul64(test.left, test.right), math.Float64bits(left*right))
+		checkFloat64Result(t, "divide", test.left, test.right, bpf.SoftFloatDiv64(test.left, test.right), math.Float64bits(left/right))
+	}
+}
+
+func checkFloat32Result(t *testing.T, operation string, left, right, got, want uint32) {
+	t.Helper()
+	if math.IsNaN(float64(math.Float32frombits(want))) {
+		if !math.IsNaN(float64(math.Float32frombits(got))) {
+			t.Fatalf("SoftFloat32 %s(%08x, %08x) = %08x, want a NaN", operation, left, right, got)
+		}
+		return
+	}
+	if got != want {
+		t.Fatalf("SoftFloat32 %s(%08x, %08x) = %08x, want %08x", operation, left, right, got, want)
+	}
+}
+
+func checkFloat64Result(t *testing.T, operation string, left, right, got, want uint64) {
+	t.Helper()
+	if math.IsNaN(math.Float64frombits(want)) {
+		if !math.IsNaN(math.Float64frombits(got)) {
+			t.Fatalf("SoftFloat64 %s(%016x, %016x) = %016x, want a NaN", operation, left, right, got)
+		}
+		return
+	}
+	if got != want {
+		t.Fatalf("SoftFloat64 %s(%016x, %016x) = %016x, want %016x", operation, left, right, got, want)
 	}
 }

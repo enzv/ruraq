@@ -1424,7 +1424,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			logger.Debug("pass done", "pass", "semantic", "entry", entry, "duration_ms", time.Since(analysisStarted).Milliseconds())
 		}
 	}
-	if globalData.hasUsedGlobals() && !allowMaps {
+	if globalData.hasUsedWritableGlobals() && !allowMaps {
 		global := firstUsedAnyGlobalIR(globalData.usedIR, compiler.sourcePackagePath)
 		if global != nil {
 			object := global.Object

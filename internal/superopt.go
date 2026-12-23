@@ -169,26 +169,6 @@ func canonicalizeSlice(insns asm.Instructions) (asm.Instructions, canonicalMappi
 
 // deabstractSlice maps a canonicalized instruction sequence back to concrete
 // registers and offsets using m.
-func deabstractSlice(insns asm.Instructions, m canonicalMapping) asm.Instructions {
-	out := make(asm.Instructions, len(insns))
-	for i, inst := range insns {
-		eff := currentBPF.Instructions.Effect(inst)
-		c := inst
-		if (eff.ReadsDst || eff.WritesDst) && inst.Dst <= asm.R10 {
-			c.Dst = m.canonToReg[inst.Dst]
-		}
-		if (eff.ReadsSrc || eff.WritesSrc) && inst.Src <= asm.R10 {
-			c.Src = m.canonToReg[inst.Src]
-		}
-		if eff.IsMemoryLoad && c.Src <= asm.R10 && m.baseHasOff[c.Src] {
-			c.Offset = inst.Offset + m.baseOffset[c.Src]
-		} else if eff.IsMemoryStore && c.Dst <= asm.R10 && m.baseHasOff[c.Dst] {
-			c.Offset = inst.Offset + m.baseOffset[c.Dst]
-		}
-		out[i] = c
-	}
-	return out
-}
 
 // sliceDestID computes EPSO's destination identifier for def-use slicing:
 // (offset<<8)|(size<<4)|dstReg for memory stores and dstReg for register writes.
@@ -278,90 +258,6 @@ func extractDefUseSlices(block asm.Instructions, maxWindow int) []superoptSlice 
 // dependency DAG (RAW/WAR/WAW over registers and memory ordering) for a basic
 // block and returns instructions in valid topological order preserving original
 // relative order when independent.
-func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
-	n := len(block)
-	if n <= 1 {
-		return block
-	}
-	inDeg := make([]int, n)
-	adj := make([][]int, n)
-	addEdge := func(u, v int) {
-		if u >= v {
-			return
-		}
-		for _, existing := range adj[u] {
-			if existing == v {
-				return
-			}
-		}
-		adj[u] = append(adj[u], v)
-		inDeg[v]++
-	}
-	lastWrite := make([]int, 11)
-	lastRead := make([]int, 11)
-	for i := range lastWrite {
-		lastWrite[i] = -1
-		lastRead[i] = -1
-	}
-	lastMem := -1
-	for i, inst := range block {
-		eff := currentBPF.Instructions.Effect(inst)
-		rm := insnReadMask(inst)
-		wm := insnWriteMask(inst)
-		for r := asm.R0; r <= asm.R10; r++ {
-			if rm&regMaskBit(r) != 0 && lastWrite[r] >= 0 {
-				addEdge(lastWrite[r], i) // RAW
-			}
-			if wm&regMaskBit(r) != 0 {
-				if lastWrite[r] >= 0 {
-					addEdge(lastWrite[r], i) // WAW
-				}
-				if lastRead[r] >= 0 {
-					addEdge(lastRead[r], i) // WAR
-				}
-			}
-		}
-		if eff.IsMemoryLoad || eff.IsMemoryStore || eff.IsAtomic || eff.IsCall || eff.IsBranch || eff.IsJump || eff.IsExit {
-			if lastMem >= 0 {
-				addEdge(lastMem, i)
-			}
-			lastMem = i
-		}
-		for r := asm.R0; r <= asm.R10; r++ {
-			if rm&regMaskBit(r) != 0 {
-				lastRead[r] = i
-			}
-			if wm&regMaskBit(r) != 0 {
-				lastWrite[r] = i
-			}
-		}
-	}
-
-	// Deterministic topological sort using lowest-index-first tie breaking.
-	emitted := make([]bool, n)
-	out := make(asm.Instructions, 0, n)
-	for len(out) < n {
-		next := 0
-		found := false
-		for i := range block {
-			if !emitted[i] && inDeg[i] == 0 {
-				next = i
-				found = true
-				break
-			}
-		}
-		if !found {
-			// Fallback: preserve original order if cycle (should not happen).
-			return block
-		}
-		emitted[next] = true
-		out = append(out, block[next])
-		for _, v := range adj[next] {
-			inDeg[v]--
-		}
-	}
-	return out
-}
 
 // superoptRule describes one formally-verified, verifier-aware bytecode
 // rewrite rule stored directly in Go (no generated code).

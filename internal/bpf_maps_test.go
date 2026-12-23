@@ -769,7 +769,7 @@ func TestMapsResourceRejections(t *testing.T) {
 }
 
 func TestMapDirectiveGrammarAndAntiAbuse(t *testing.T) {
-	archive, err := txtar.ParseFile("testdata/map_directives.txt")
+	archive, err := txtar.ParseFile("loader/testdata/map_directives.txtar")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package internal
+package bpf
 
 import (
 	"math"
@@ -129,32 +129,32 @@ func checkSoftFloat32(t *testing.T, left, right uint32) {
 	t.Helper()
 	x := math.Float32frombits(left)
 	y := math.Float32frombits(right)
-	checkFloat32Result(t, "add", left, right, softFloatAdd32(left, right), math.Float32bits(float32(x+y)))
-	checkFloat32Result(t, "subtract", left, right, softFloatSub32(left, right), math.Float32bits(float32(x-y)))
-	checkFloat32Result(t, "multiply", left, right, softFloatMul32(left, right), math.Float32bits(float32(x*y)))
-	checkFloat32Result(t, "divide", left, right, softFloatDiv32(left, right), math.Float32bits(float32(x/y)))
+	checkFloat32Result(t, "add", left, right, SoftFloatAdd32(left, right), math.Float32bits(float32(x+y)))
+	checkFloat32Result(t, "subtract", left, right, SoftFloatSub32(left, right), math.Float32bits(float32(x-y)))
+	checkFloat32Result(t, "multiply", left, right, SoftFloatMul32(left, right), math.Float32bits(float32(x*y)))
+	checkFloat32Result(t, "divide", left, right, SoftFloatDiv32(left, right), math.Float32bits(float32(x/y)))
 }
 
 func checkSoftFloat64(t *testing.T, left, right uint64) {
 	t.Helper()
 	x := math.Float64frombits(left)
 	y := math.Float64frombits(right)
-	checkFloat64Result(t, "add", left, right, softFloatAdd64(left, right), math.Float64bits(x+y))
-	checkFloat64Result(t, "subtract", left, right, softFloatSub64(left, right), math.Float64bits(x-y))
-	checkFloat64Result(t, "multiply", left, right, softFloatMul64(left, right), math.Float64bits(x*y))
-	checkFloat64Result(t, "divide", left, right, softFloatDiv64(left, right), math.Float64bits(x/y))
+	checkFloat64Result(t, "add", left, right, SoftFloatAdd64(left, right), math.Float64bits(x+y))
+	checkFloat64Result(t, "subtract", left, right, SoftFloatSub64(left, right), math.Float64bits(x-y))
+	checkFloat64Result(t, "multiply", left, right, SoftFloatMul64(left, right), math.Float64bits(x*y))
+	checkFloat64Result(t, "divide", left, right, SoftFloatDiv64(left, right), math.Float64bits(x/y))
 }
 
 func checkFloat32Result(t *testing.T, operation string, left, right, got, want uint32) {
 	t.Helper()
 	if math.IsNaN(float64(math.Float32frombits(want))) {
 		if !math.IsNaN(float64(math.Float32frombits(got))) {
-			t.Fatalf("softFloat32 %s(%08x, %08x) = %08x, want a NaN", operation, left, right, got)
+			t.Fatalf("SoftFloat32 %s(%08x, %08x) = %08x, want a NaN", operation, left, right, got)
 		}
 		return
 	}
 	if got != want {
-		t.Fatalf("softFloat32 %s(%08x, %08x) = %08x, want %08x", operation, left, right, got, want)
+		t.Fatalf("SoftFloat32 %s(%08x, %08x) = %08x, want %08x", operation, left, right, got, want)
 	}
 }
 
@@ -162,11 +162,11 @@ func checkFloat64Result(t *testing.T, operation string, left, right, got, want u
 	t.Helper()
 	if math.IsNaN(math.Float64frombits(want)) {
 		if !math.IsNaN(math.Float64frombits(got)) {
-			t.Fatalf("softFloat64 %s(%016x, %016x) = %016x, want a NaN", operation, left, right, got)
+			t.Fatalf("SoftFloat64 %s(%016x, %016x) = %016x, want a NaN", operation, left, right, got)
 		}
 		return
 	}
 	if got != want {
-		t.Fatalf("softFloat64 %s(%016x, %016x) = %016x, want %016x", operation, left, right, got, want)
+		t.Fatalf("SoftFloat64 %s(%016x, %016x) = %016x, want %016x", operation, left, right, got, want)
 	}
 }

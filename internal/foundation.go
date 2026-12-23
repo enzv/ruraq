@@ -62,7 +62,6 @@ func NewLogger(w io.Writer, level slog.Level, jsonFormat bool, phases ...Phase) 
 }
 
 type (
-	isaProfile            = isa.Profile
 	callConvention        = isa.CallConvention
 	ExecutionCapability   = isa.Capability
 	CapabilityRequirement = isa.Requirement
@@ -70,9 +69,6 @@ type (
 	VerifyResult          = isa.VerifyResult
 	bpfVMState            = isa.VMState
 	VerifierPointerClass  = isa.VerifierPointerClass
-	knownBits             = isa.KnownBits
-	stackLiveMask         = isa.StackLiveMask
-	finiteValueSet        = isa.FiniteValueSet
 	bpfRegAttr            = isa.RegAttr
 	insnAttr              = isa.InsnAttr
 )
@@ -101,18 +97,7 @@ const (
 	helperMapLookup = isa.HelperMapLookup
 	helperMapUpdate = isa.HelperMapUpdate
 	helperMapDelete = isa.HelperMapDelete
-
-	bpfVMMemBase = isa.VMMemBase
 )
-
-func knownBitsConst(v uint64) knownBits { return isa.KnownBitsConst(v) }
-func finiteValueSetConst(v uint64) finiteValueSet { return isa.FiniteValueSetConst(v) }
-func evalConstBranch(inst asm.Instruction, state insnAttr) (bool, bool) {
-	return isa.EvalConstBranch(inst, state)
-}
-func helperInvalidatesPacketPointers(fn asm.BuiltinFunc) bool {
-	return isa.HelperInvalidatesPacketPointers(fn)
-}
 
 func classifyHelperEffect(fn asm.BuiltinFunc) isa.HelperEffectKind {
 	return isa.ClassifyHelperEffect(fn)
@@ -127,8 +112,6 @@ func alignAfterAdd(align uint8, delta int64) uint8 {
 }
 
 var currentBPF = isa.Current
-
-func isaProfileForKernel(major, minor int) isaProfile { return isa.ForKernel(major, minor) }
 
 func VerifyObject(object []byte, entry string, kernelBTF *btf.Spec) (*VerifyResult, error) {
 	return isa.VerifyObject(object, entry, kernelBTF)
