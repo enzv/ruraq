@@ -1164,17 +1164,55 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			return maximum, true
 		case IROpPhi:
 			var maximum int64
+			hasBoundedEdge := false
 			for _, edge := range instruction.PhiEdges {
-				length, ok := boundedStringLengthWithParamsIR(value.Function.Value(edge.Value), analysis, paramBounds, seen)
+				ev := value.Function.Value(edge.Value)
+				if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
+					continue
+				}
+				length, ok := boundedStringLengthWithParamsIR(ev, analysis, paramBounds, seen)
 				if !ok {
 					return 0, false
 				}
 				maximum = max(maximum, length)
+				hasBoundedEdge = true
 			}
-			return maximum, len(instruction.PhiEdges) != 0
+			return maximum, hasBoundedEdge
 		}
 	}
 	return 0, false
+}
+
+// isSelfShrinkingSubsequenceIR reports whether val is derived from targetPhi
+// solely through IROpSlice (and nested IROpPhi of such slices), so len(val) <= len(targetPhi).
+func isSelfShrinkingSubsequenceIR(val, targetPhi *ValueIR, seen map[*ValueIR]bool) bool {
+	if val == nil || targetPhi == nil {
+		return false
+	}
+	if val == targetPhi {
+		return true
+	}
+	if seen[val] || val.Def == nil || val.Function == nil {
+		return false
+	}
+	seen[val] = true
+	switch val.Def.Operation {
+	case IROpSlice:
+		if len(val.Def.Args) > 0 {
+			return isSelfShrinkingSubsequenceIR(val.Function.Value(val.Def.Args[0]), targetPhi, seen)
+		}
+	case IROpPhi:
+		if len(val.Def.PhiEdges) == 0 {
+			return false
+		}
+		for _, edge := range val.Def.PhiEdges {
+			if !isSelfShrinkingSubsequenceIR(val.Function.Value(edge.Value), targetPhi, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, arguments []ValueID, caller *FunctionIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
@@ -1416,11 +1454,34 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 	if base == nil || !isStringType(base.Type) {
 		return false
 	}
-	if _, bounded := boundedStringLengthIR(base, analysis, make(map[*ValueIR]bool)); !bounded {
+	if maxLen, bounded := boundedStringLengthIR(base, analysis, make(map[*ValueIR]bool)); !bounded {
 		return false
-	}
-	if slice.Args[1] == NoValue && slice.Args[2] == NoValue {
-		return true
+	} else {
+		if slice.Args[1] == NoValue && slice.Args[2] == NoValue {
+			return true
+		}
+		lowConst, hasLowConst := int64(0), false
+		highConst, hasHighConst := maxLen, false
+		if slice.Args[1] != NoValue {
+			lowConst, hasLowConst = constantInt64ValueIR(fn.Value(slice.Args[1]))
+			if hasLowConst && (lowConst < 0 || lowConst > maxLen) {
+				return false
+			}
+		}
+		if slice.Args[2] != NoValue {
+			highConst, hasHighConst = constantInt64ValueIR(fn.Value(slice.Args[2]))
+			if hasHighConst && (highConst < 0 || highConst > maxLen) {
+				return false
+			}
+		}
+		if hasLowConst && hasHighConst && lowConst > highConst {
+			return false
+		}
+		// lowerStringSlice emits verifier-safe runtime bounds checks against
+		// both len(base) and maxLen for dynamic string subslices.
+		if maxLen >= 0 && maxLen <= math.MaxInt16 {
+			return true
+		}
 	}
 	// If slicing s[low:] with low proven in [0, len(s)-1] by a dominating
 	// forward/reverse loop induction, 0 <= low < len(s) holds directly.
@@ -1823,15 +1884,21 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 			if len(value.Def.PhiEdges) > 0 {
 				var maximum int64
 				allOK := true
+				hasBoundedEdge := false
 				for _, edge := range value.Def.PhiEdges {
-					edgeMax, ok := boundedSliceLengthWithParamsIR(value.Function.Value(edge.Value), analysis, paramBounds, seen)
+					ev := value.Function.Value(edge.Value)
+					if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
+						continue
+					}
+					edgeMax, ok := boundedSliceLengthWithParamsIR(ev, analysis, paramBounds, seen)
 					if !ok {
 						allOK = false
 						break
 					}
 					maximum = max(maximum, edgeMax)
+					hasBoundedEdge = true
 				}
-				if allOK {
+				if allOK && hasBoundedEdge {
 					return maximum, true
 				}
 			}

@@ -5234,6 +5234,8 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						if indexRange.min == nil || indexRange.max == nil || indexRange.min.Sign() < 0 {
 							if indRange, ok := rangeIndexInductionRangeIR(function, instruction, base.ID, index.ID, analysis, state); ok {
 								indexRange = indRange
+							} else if rtRange, ok := runtimeCheckedSliceIndexRangeIR(function, base.ID, index.ID, analysis); ok {
+								indexRange = rtRange
 							}
 						}
 						pointer.offset = addExactRanges(pointer.offset, multiplyRange(indexRange, stride))
@@ -5774,6 +5776,9 @@ func (analysis *functionAnalysis) collectInstructionProofsIR(instruction *Instru
 						valueRange = rangeIndex
 						setRangeIR(state, index, rangeIndex)
 						analysis.stateBeforeIR[instruction] = cloneFlowStateIR(state)
+						proven = true
+					} else if rtRange, ok := runtimeCheckedSliceIndexRangeIR(function, instruction.Args[0], index.ID, analysis); ok {
+						valueRange = rtRange
 						proven = true
 					}
 				}
@@ -6644,6 +6649,68 @@ func indexLessThanLenAtIR(fn *FunctionIR, indexID, baseID ValueID, atBlock *Bloc
 	return false
 }
 
+// runtimeCheckedSliceIndexRangeIR returns a bounded [0, maxLen-1] range for
+// indexing into a proven-backing slice or bounded runtime string whose
+// lowering emits explicit runtime bounds checks against len(base) and maxLen.
+// Statically out-of-bounds constants (c < 0 || c >= maxLen) remain compile-time
+// errors.
+func runtimeCheckedSliceIndexRangeIR(fn *FunctionIR, baseID, indexID ValueID, analysis *functionAnalysis) (integerRange, bool) {
+	if fn == nil || baseID == NoValue || indexID == NoValue || analysis == nil {
+		return integerRange{}, false
+	}
+	constIdx, isConst := constantInt64IR(fn, indexID)
+	if isConst && constIdx < 0 {
+		return integerRange{}, false
+	}
+	base := fn.Value(baseID)
+	if base == nil {
+		return integerRange{}, false
+	}
+	switch typ := types.Unalias(base.Type).Underlying().(type) {
+	case *types.Slice:
+		var maxLen int64
+		if _, info, ok := rodataSliceGlobalForValueIR(fn, base, analysis.globals); ok && info.length > 0 {
+			maxLen = info.length
+		} else if layout, ok := staticSliceLayoutOfIR(fn, base, make(map[ValueID]bool)); ok && layout.length > 0 {
+			maxLen = layout.length
+		} else if proof, ok := sliceProofForValueIR(base, analysis.parameterSliceProofsIR, analysis); ok &&
+			proof.length.max != nil && proof.length.max.IsInt64() && proof.length.max.Sign() > 0 {
+			if isConst && base.Def != nil && base.Def.Operation == IROpMakeSlice {
+				return integerRange{}, false
+			}
+			maxLen = proof.length.max.Int64()
+		}
+		if maxLen <= 0 {
+			return integerRange{}, false
+		}
+		if isConst {
+			if constIdx >= maxLen {
+				return integerRange{}, false
+			}
+			return exactRange(big.NewInt(constIdx)), true
+		}
+		return integerRange{min: new(big.Int), max: big.NewInt(maxLen - 1)}, true
+	case *types.Basic:
+		if typ.Kind() == types.String || typ.Kind() == types.UntypedString {
+			maxLen, bounded := boundedStringLengthIR(base, analysis, make(map[*ValueIR]bool))
+			if !bounded || maxLen <= 0 {
+				return integerRange{}, false
+			}
+			if base.Kind == ValConst && maxLen < minRodataTableBytes {
+				return integerRange{}, false
+			}
+			if isConst {
+				if constIdx >= maxLen {
+					return integerRange{}, false
+				}
+				return exactRange(big.NewInt(constIdx)), true
+			}
+			return integerRange{min: new(big.Int), max: big.NewInt(maxLen - 1)}, true
+		}
+	}
+	return integerRange{}, false
+}
+
 // rangeIndexInductionRangeIR proves the bounds of canonical forward range/for
 // loops and reverse countdown loops over arrays, slices, and strings, including
 // symbolic length equality (len(s1) == len(s2) => i < len(s2)).
@@ -7235,10 +7302,13 @@ func refreshStringIndexProofsIR(module *ModuleIR, analyses map[*FunctionIR]*func
 					continue
 				}
 				indexRange := rangeOfValueIR(function, instruction.Args[1], state)
-				proven := proveIndexIR(function, instruction.Args[0], instruction.Args[1], indexRange, analysis.sizes, analysis)
+				proven := analysis.indexValueProofsIR[instruction] ||
+					proveIndexIR(function, instruction.Args[0], instruction.Args[1], indexRange, analysis.sizes, analysis)
 				if !proven {
 					if loopRange, canonical := canonicalStringLoopIndexRangeIR(function, instruction, instruction.Args[0], instruction.Args[1], analysis); canonical {
 						proven = proveIndexIR(function, instruction.Args[0], instruction.Args[1], loopRange, analysis.sizes, analysis)
+					} else if _, ok := runtimeCheckedSliceIndexRangeIR(function, instruction.Args[0], instruction.Args[1], analysis); ok {
+						proven = true
 					}
 				}
 				analysis.indexValueProofsIR[instruction] = proven

@@ -399,6 +399,9 @@ func (b *backend) lowerIndexAddrIR(address *InstructionIR) error {
 				jump = asm.JSGE
 			}
 			b.emit(jump.Reg(asm.R1, asm.R2, invalidLabel))
+			if maxLen, ok := b.sliceMaxLengthForLowerIR(base); ok && maxLen > 0 && maxLen <= math.MaxInt32 {
+				b.emit(asm.JGE.Imm(asm.R1, int32(maxLen), invalidLabel))
+			}
 		} else {
 			jump := asm.JGE
 			if isSigned(index.Type) {
@@ -434,6 +437,23 @@ func (b *backend) lowerIndexAddrIR(address *InstructionIR) error {
 		b.mark(doneLabel)
 	}
 	return nil
+}
+
+func (b *backend) sliceMaxLengthForLowerIR(base *ValueIR) (int64, bool) {
+	if b == nil || base == nil || b.analysis == nil {
+		return 0, false
+	}
+	if layout, ok := staticSliceLayoutOfIR(b.irFunction, base, make(map[ValueID]bool)); ok && layout.length > 0 {
+		return layout.length, true
+	}
+	if _, info, ok := rodataSliceGlobalForValueIR(b.irFunction, base, b.globals); ok && info.length > 0 {
+		return info.length, true
+	}
+	if proof, ok := sliceProofForValueIR(base, b.analysis.parameterSliceProofsIR, b.analysis); ok &&
+		proof.length.max != nil && proof.length.max.IsInt64() && proof.length.max.Sign() > 0 {
+		return proof.length.max.Int64(), true
+	}
+	return 0, false
 }
 
 func (b *backend) indexAddressLengthIR(address *InstructionIR, base *ValueIR) (int64, bool, error) {
@@ -2122,8 +2142,14 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 		return dynamicSliceProofIR{}, false
 	}
 	var merged dynamicSliceProofIR
-	for index, edge := range value.Def.PhiEdges {
+	hasNonNil := false
+	hasNil := false
+	for _, edge := range value.Def.PhiEdges {
 		incoming := value.Function.Value(edge.Value)
+		if incoming != nil && incoming.IsNil() {
+			hasNil = true
+			continue
+		}
 		proof, ok := dynamicSliceProofForValueSeenIR(incoming, analysis, visiting)
 		if !ok || proof.backing == NoValue || proof.element == nil || proof.low.min == nil || proof.low.max == nil ||
 			proof.length.min == nil || proof.length.max == nil ||
@@ -2131,8 +2157,9 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 			proof.backingEnd.min == nil || proof.backingEnd.max == nil || proof.capacityUpper < 0 {
 			return dynamicSliceProofIR{}, false
 		}
-		if index == 0 {
+		if !hasNonNil {
 			merged = proof
+			hasNonNil = true
 			continue
 		}
 		if merged.backing != proof.backing || !types.Identical(types.Unalias(merged.element), types.Unalias(proof.element)) ||
@@ -2146,6 +2173,13 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 		merged.length = integerRange{min: minBig(merged.length.min, proof.length.min), max: maxBig(merged.length.max, proof.length.max)}
 		merged.capacity = integerRange{min: minBig(merged.capacity.min, proof.capacity.min), max: maxBig(merged.capacity.max, proof.capacity.max)}
 		merged.capacityUpper = max(merged.capacityUpper, proof.capacityUpper)
+	}
+	if !hasNonNil {
+		return dynamicSliceProofIR{}, false
+	}
+	if hasNil {
+		merged.length.min = new(big.Int)
+		merged.capacity.min = new(big.Int)
 	}
 	return merged, true
 }
