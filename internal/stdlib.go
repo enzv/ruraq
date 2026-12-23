@@ -1058,6 +1058,14 @@ func resolveTimeStdlibOperationIR(function *ExternalFunc) (timeStdlibOperation, 
 	return 0, false
 }
 
+func isInt64ScalarType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && basic.Kind() == types.Int64
+}
+
 func validateTimeStdlibCall(call *InstructionIR, operation timeStdlibOperation) error {
 	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Call.Signature() == nil {
 		return FormatError("time call has no static declaration")
@@ -1072,7 +1080,9 @@ func validateTimeStdlibCall(call *InstructionIR, operation timeStdlibOperation) 
 		return FormatError("time.%s has %d arguments; want %d", function.Name, len(call.Call.Args), want)
 	}
 	if operation == timeStdlibNow && !isTimeTimeType(call.Type) ||
-		(operation == timeStdlibSince || operation == timeStdlibSub || operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isTimeDurationType(call.Type) ||
+		(operation == timeStdlibSince || operation == timeStdlibSub) && !isTimeDurationType(call.Type) ||
+		(operation == timeStdlibNanoseconds || operation == timeStdlibMicroseconds || operation == timeStdlibMilliseconds) && !isInt64ScalarType(call.Type) ||
+		operation == timeStdlibSeconds && !isFloat(call.Type) ||
 		operation == timeStdlibAdd && !isTimeTimeType(call.Type) ||
 		(operation == timeStdlibBefore || operation == timeStdlibAfter || operation == timeStdlibEqual) && !types.Identical(types.Unalias(call.Type), types.Typ[types.Bool]) {
 		return FormatError("time.%s has an unsupported result type", function.Name)
@@ -2852,8 +2862,10 @@ func alignDataSize(size, alignment uint64) uint64 {
 }
 
 type slogOperation struct {
-	level    int32
-	logAttrs bool
+	level      int32
+	logAttrs   bool
+	hasContext bool
+	hasLevel   bool
 }
 
 func resolveSlogOperation(function *ExternalFunc) (slogOperation, bool) {
@@ -2869,8 +2881,18 @@ func resolveSlogOperation(function *ExternalFunc) (slogOperation, bool) {
 		return slogOperation{level: 4}, true
 	case "Error":
 		return slogOperation{level: 8}, true
+	case "DebugContext":
+		return slogOperation{level: -4, hasContext: true}, true
+	case "InfoContext":
+		return slogOperation{level: 0, hasContext: true}, true
+	case "WarnContext":
+		return slogOperation{level: 4, hasContext: true}, true
+	case "ErrorContext":
+		return slogOperation{level: 8, hasContext: true}, true
+	case "Log":
+		return slogOperation{hasContext: true, hasLevel: true}, true
 	case "LogAttrs":
-		return slogOperation{logAttrs: true}, true
+		return slogOperation{logAttrs: true, hasContext: true, hasLevel: true}, true
 	default:
 		return slogOperation{}, false
 	}
@@ -2938,7 +2960,7 @@ func isSlogAttrConstructor(function *ExternalFunc) bool {
 		return false
 	}
 	switch function.Name {
-	case "Bool", "Int", "Int64", "Uint64", "String", "Duration", "Any", "Group":
+	case "Bool", "Int", "Int64", "Uint64", "Float64", "String", "Duration", "Any", "Group", "GroupAttrs":
 		return true
 	default:
 		return false
@@ -3027,9 +3049,13 @@ func planSlogCallIR(instruction *InstructionIR, operation slogOperation, analysi
 	consumed := make(map[*InstructionIR]bool)
 	messageIndex, attrsIndex := 0, 1
 	level := operation.level
-	if operation.logAttrs {
-		if len(args) < 3 {
-			return nil, FormatError("slog.LogAttrs requires context, level, and message arguments")
+	if operation.hasContext {
+		minArgs := 2
+		if operation.hasLevel {
+			minArgs = 3
+		}
+		if len(args) < minArgs {
+			return nil, FormatError("slog call requires context and message arguments")
 		}
 		if !slogContextIsBackgroundIR(function.Value(args[0])) {
 			return nil, FormatError("slog.LogAttrs context must be nil or context.Background() in eBPF")
@@ -3037,12 +3063,16 @@ func planSlogCallIR(instruction *InstructionIR, operation slogOperation, analysi
 		if value := function.Value(args[0]); value != nil && value.Def != nil && value.Def.Operation == IROpCall {
 			consumed[value.Def] = true
 		}
-		constantLevel, ok := slogConstantIntIR(function.Value(args[1]))
-		if !ok || constantLevel < -2147483648 || constantLevel > 2147483647 {
-			return nil, FormatError("slog.LogAttrs level must be a compile-time int32 constant")
+		if operation.hasLevel {
+			constantLevel, ok := slogConstantIntIR(function.Value(args[1]))
+			if !ok || constantLevel < -2147483648 || constantLevel > 2147483647 {
+				return nil, FormatError("slog.LogAttrs level must be a compile-time int32 constant")
+			}
+			level = int32(constantLevel)
+			messageIndex, attrsIndex = 2, 3
+		} else {
+			messageIndex, attrsIndex = 1, 2
 		}
-		level = int32(constantLevel)
-		messageIndex, attrsIndex = 2, 3
 	}
 	if len(args) <= messageIndex {
 		return nil, FormatError("slog call has no message argument")
@@ -3697,7 +3727,7 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 	case exactContractPtraceRegsPC:
 		return true, b.lowerUnixPtraceRegsPC(callIR)
 	default:
-		return false, nil
+		return b.lowerRuntimeLeafCallIR(callIR, calleeExt)
 	}
 }
 
@@ -3812,4 +3842,705 @@ func (b *backend) lowerUnixPtraceRegsPC(call *InstructionIR) error {
 	}
 	b.emitCoreFieldLoad(asm.R0, asm.R1, registersProjection.root, 0, asm.DWord)
 	return b.storeIR(call.ID, asm.R0)
+}
+
+type runtimeLeafKind uint8
+
+const (
+	runtimeLeafNone runtimeLeafKind = iota
+	runtimeLeafAbiEscape
+	runtimeLeafKeepAlive
+	runtimeLeafWeakRegister
+	runtimeLeafWeakMakeStrong
+	runtimeLeafMaphashRand
+	runtimeLeafMaphashMemhash
+	runtimeLeafMaphashComparable
+	runtimeLeafMaphashWriteComparable
+	runtimeLeafUniqueMake
+	runtimeLeafMapsSeq
+	runtimeLeafSecretEnabled
+	runtimeLeafSecretDo
+)
+
+const (
+	maphashMaxBytes      = 256
+	fnv1a64OffsetBasis   = int64(-3750763034362895579) // 0xcbf29ce484222325
+	fnv1a64Prime         = int64(0x100000001b3)
+	uniqueMapNoExistFlag = 1
+)
+
+func matchGenericBaseName(name, base string) bool {
+	return name == base || strings.HasPrefix(name, base+"[")
+}
+
+// isUniqueHandleWordType reports whether typ is unique.Handle[T] (struct { value *T }).
+func isUniqueHandleWordType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == "unique" && matchGenericBaseName(named.Obj().Name(), "Handle")
+}
+
+// isAggregateWithUniqueHandle reports whether typ is a fixed array or struct
+// whose elements/fields are supported memory types or unique.Handle[T] words
+// (for example, netip.Addr = {addr uint128, z unique.Handle[addrDetail]}).
+func isAggregateWithUniqueHandle(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Array:
+		elem := u.Elem()
+		return isMemoryType(elem) || isUniqueHandleWordType(elem) || isAggregateWithUniqueHandle(elem)
+	case *types.Struct:
+		hasHandle := false
+		for i := 0; i < u.NumFields(); i++ {
+			ft := u.Field(i).Type()
+			if isUniqueHandleWordType(ft) {
+				hasHandle = true
+				continue
+			}
+			if isAggregateWithUniqueHandle(ft) {
+				hasHandle = true
+				continue
+			}
+			if !isMemoryType(ft) {
+				return false
+			}
+		}
+		return hasHandle
+	default:
+		return false
+	}
+}
+
+// uniqueCanonicalMapName returns the deterministic BPF map name (.unique.<typeID>)
+// for runtime Tier-2 unique.Make[T] interning of elemType.
+func uniqueCanonicalMapName(elemType types.Type) string {
+	key := "<nil>"
+	if elemType != nil {
+		key = types.TypeString(types.Unalias(elemType), nil)
+	}
+	sum := sha256.Sum256([]byte(key))
+	id := binary.LittleEndian.Uint32(sum[:4]) & 0x0fffffff
+	return fmt.Sprintf(".unique.%07x", id)
+}
+
+// resolveRuntimeLeafOpIR classifies irreducible Go 1.27 runtime leaves for
+// weak, hash/maphash, unique Tier-2, maps.*Seq, and runtime/secret.
+func resolveRuntimeLeafOpIR(ext *ExternalFunc) (runtimeLeafKind, bool) {
+	if ext == nil || ext.Signature == nil || ext.Signature.Recv() != nil {
+		return runtimeLeafNone, false
+	}
+	switch ext.PkgPath {
+	case "internal/abi":
+		if matchGenericBaseName(ext.Name, "Escape") || matchGenericBaseName(ext.Name, "NoEscape") {
+			return runtimeLeafAbiEscape, true
+		}
+	case "runtime":
+		if ext.Name == "KeepAlive" {
+			return runtimeLeafKeepAlive, true
+		}
+	case "weak":
+		switch ext.Name {
+		case "runtime_registerWeakPointer":
+			return runtimeLeafWeakRegister, true
+		case "runtime_makeStrongFromWeak":
+			return runtimeLeafWeakMakeStrong, true
+		}
+	case "hash/maphash":
+		switch {
+		case ext.Name == "runtime_rand":
+			return runtimeLeafMaphashRand, true
+		case ext.Name == "runtime_memhash":
+			return runtimeLeafMaphashMemhash, true
+		case matchGenericBaseName(ext.Name, "Comparable"):
+			return runtimeLeafMaphashComparable, true
+		case matchGenericBaseName(ext.Name, "WriteComparable"):
+			return runtimeLeafMaphashWriteComparable, true
+		}
+	case "unique":
+		if matchGenericBaseName(ext.Name, "Make") {
+			return runtimeLeafUniqueMake, true
+		}
+	case "maps":
+		if matchGenericBaseName(ext.Name, "All") ||
+			matchGenericBaseName(ext.Name, "Keys") ||
+			matchGenericBaseName(ext.Name, "Values") {
+			return runtimeLeafMapsSeq, true
+		}
+	case "runtime/secret":
+		switch ext.Name {
+		case "Enabled":
+			return runtimeLeafSecretEnabled, true
+		case "Do":
+			return runtimeLeafSecretDo, true
+		}
+	}
+	return runtimeLeafNone, false
+}
+
+func (b *backend) lowerRuntimeLeafCallIR(callIR *InstructionIR, ext *ExternalFunc) (bool, error) {
+	kind, ok := resolveRuntimeLeafOpIR(ext)
+	if !ok {
+		return false, nil
+	}
+	switch kind {
+	case runtimeLeafKeepAlive:
+		return true, nil
+	case runtimeLeafAbiEscape, runtimeLeafWeakRegister, runtimeLeafWeakMakeStrong:
+		return true, b.lowerIdentityRuntimeLeafIR(callIR)
+	case runtimeLeafMaphashRand:
+		return true, b.lowerMaphashRandIR(callIR)
+	case runtimeLeafMaphashMemhash:
+		return true, b.lowerMaphashMemhashIR(callIR)
+	case runtimeLeafMaphashComparable:
+		return true, b.lowerMaphashComparableIR(callIR)
+	case runtimeLeafMaphashWriteComparable:
+		return true, b.lowerMaphashWriteComparableIR(callIR)
+	case runtimeLeafUniqueMake:
+		return true, b.lowerUniqueMakeTier2IR(callIR)
+	case runtimeLeafMapsSeq:
+		return true, b.lowerMapsSeqForEachIR(callIR)
+	case runtimeLeafSecretEnabled:
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		return true, b.storeIR(callIR.ID, asm.R0)
+	case runtimeLeafSecretDo:
+		return true, b.lowerRuntimeSecretDoIR(callIR)
+	default:
+		return false, nil
+	}
+}
+
+func (b *backend) lowerIdentityRuntimeLeafIR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) < 1 {
+		return FormatError("identity runtime leaf requires an argument")
+	}
+	arg := b.irValue(callIR.Call.Args[0])
+	if arg == nil {
+		return FormatError("identity runtime leaf argument is missing from module IR")
+	}
+	if callIR.ID == NoValue {
+		return nil
+	}
+	if isStringType(callIR.Type) {
+		if err := b.loadIR(arg.ID, asm.R0); err != nil {
+			return err
+		}
+		if err := b.storeIR(callIR.ID, asm.R0); err != nil {
+			return err
+		}
+		if lenSlot, ok := b.stringLengthSlotsIR[callIR.ID]; ok {
+			if err := b.loadStringLength(arg, asm.R1); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R10, lenSlot, asm.R1, asm.DWord))
+		}
+		return nil
+	}
+	if isAggregateType(callIR.Type) || isAggregateWithUniqueHandle(callIR.Type) {
+		if err := b.loadIR(arg.ID, asm.R1); err != nil {
+			return err
+		}
+		if err := b.loadIR(callIR.ID, asm.R2); err != nil {
+			return err
+		}
+		return b.copyMemory(callIR.Type, asm.R1, asm.R2)
+	}
+	if err := b.loadIR(arg.ID, asm.R0); err != nil {
+		return err
+	}
+	b.normalize(asm.R0, callIR.Type)
+	return b.storeIR(callIR.ID, asm.R0)
+}
+
+func (b *backend) lowerMaphashRandIR(callIR *InstructionIR) error {
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	if b.randomScratchSlot == 0 {
+		return FormatError("hash/maphash.runtime_rand has no stack scratch slot")
+	}
+	nonZero := b.valueLabelIR(callIR.ID, "maphash_rand_nonzero")
+	b.emit(
+		kernelHelperInstruction(asm.FnGetPrandomU32),
+		asm.StoreMem(asm.R10, b.randomScratchSlot, asm.R0, asm.Word),
+		kernelHelperInstruction(asm.FnGetPrandomU32),
+		asm.LSh.Imm(asm.R0, 32),
+		asm.LoadMem(asm.R1, asm.R10, b.randomScratchSlot, asm.Word),
+		asm.Or.Reg(asm.R0, asm.R1),
+		asm.JNE.Imm(asm.R0, 0, nonZero),
+		asm.Mov.Imm(asm.R0, 1),
+	)
+	b.mark(nonZero)
+	return b.storeIR(callIR.ID, asm.R0)
+}
+
+// emitBoundedFNV1aLoop mixes bytes [0..min(rLen, maxBytes)) at rPtr into rHash.
+// Clobbers R1 (ptr), R2 (len), R3 (idx), R4 (prime/byte), R0 (hash).
+func (b *backend) emitBoundedFNV1aLoop(prefix string, maxBytes int64) {
+	if maxBytes <= 0 {
+		return
+	}
+	if maxBytes > maphashMaxBytes {
+		maxBytes = maphashMaxBytes
+	}
+	done := b.newLabel(prefix + "_done")
+	lenOK := b.newLabel(prefix + "_len_ok")
+	loop := b.newLabel(prefix + "_loop")
+	b.emit(
+		asm.JSLE.Imm(asm.R2, 0, done),
+		asm.JLE.Imm(asm.R2, int32(maxBytes), lenOK),
+		asm.Mov.Imm(asm.R2, int32(maxBytes)),
+	)
+	b.mark(lenOK)
+	b.emit(
+		asm.Mov.Imm(asm.R3, 0),
+		asm.LoadImm(asm.R5, fnv1a64Prime, asm.DWord),
+	)
+	b.mark(loop)
+	b.emit(
+		asm.JGE.Reg(asm.R3, asm.R2, done),
+		asm.JGE.Imm(asm.R3, int32(maxBytes), done),
+		asm.LoadMem(asm.R4, asm.R1, 0, asm.Byte),
+		asm.Xor.Reg(asm.R0, asm.R4),
+		asm.Mul.Reg(asm.R0, asm.R5),
+		asm.Add.Imm(asm.R1, 1),
+		asm.Add.Imm(asm.R3, 1),
+		asm.Ja.Label(loop),
+	)
+	b.mark(done)
+}
+
+func (b *backend) lowerMaphashMemhashIR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) != 3 {
+		return FormatError("hash/maphash.runtime_memhash requires (p, seed, n) arguments")
+	}
+	ptrVal := b.irValue(callIR.Call.Args[0])
+	seedVal := b.irValue(callIR.Call.Args[1])
+	lenVal := b.irValue(callIR.Call.Args[2])
+	if ptrVal == nil || seedVal == nil || lenVal == nil {
+		return FormatError("hash/maphash.runtime_memhash has a missing IR operand")
+	}
+	maxBytes := int64(maphashMaxBytes)
+	if c, ok := constantInt64ValueIR(lenVal); ok && c >= 0 && c < maxBytes {
+		maxBytes = c
+	}
+	if err := b.loadIR(seedVal.ID, asm.R0); err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadImm(asm.R4, fnv1a64OffsetBasis, asm.DWord),
+		asm.Xor.Reg(asm.R0, asm.R4),
+	)
+	if err := b.loadIR(ptrVal.ID, asm.R1); err != nil {
+		return err
+	}
+	if err := b.loadIR(lenVal.ID, asm.R2); err != nil {
+		return err
+	}
+	b.emitBoundedFNV1aLoop(b.valueLabelIR(callIR.ID, "memhash"), maxBytes)
+	return b.storeIR(callIR.ID, asm.R0)
+}
+
+func (b *backend) emitFNV1aMixScalar(hashReg, valReg, scratchReg asm.Register) {
+	b.emit(
+		asm.Xor.Reg(hashReg, valReg),
+		asm.LoadImm(scratchReg, fnv1a64Prime, asm.DWord),
+		asm.Mul.Reg(hashReg, scratchReg),
+	)
+}
+
+// emitStructuralHashAt mixes a value of type typ stored at (baseReg + baseOff)
+// into hashReg (R0), skipping struct padding bytes and canonicalizing -0.0 == +0.0.
+func (b *backend) emitStructuralHashAt(typ types.Type, baseReg asm.Register, baseOff int64, labelPrefix string) error {
+	if typ == nil || b.sizes.Sizeof(typ) == 0 {
+		return nil
+	}
+	if isUniqueHandleWordType(typ) {
+		if baseOff < 0 || baseOff > math.MaxInt16 {
+			return FormatError("maphash.Comparable field offset exceeds addressing range")
+		}
+		b.emit(asm.LoadMem(asm.R4, baseReg, int16(baseOff), asm.DWord))
+		b.emitFNV1aMixScalar(asm.R0, asm.R4, asm.R5)
+		return nil
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Basic:
+		if u.Info()&types.IsString != 0 {
+			if baseOff < 0 || baseOff+8 > math.MaxInt16 {
+				return FormatError("maphash.Comparable string field offset exceeds addressing range")
+			}
+			// Save baseReg on stack if needed or use R1/R2 for loop; caller passes R10 or preserved reg.
+			b.emit(
+				asm.LoadMem(asm.R1, baseReg, int16(baseOff), asm.DWord),
+				asm.LoadMem(asm.R2, baseReg, int16(baseOff+8), asm.DWord),
+			)
+			b.emitBoundedFNV1aLoop(labelPrefix+"_str", maphashMaxBytes)
+			return nil
+		}
+		if u.Kind() == types.UnsafePointer {
+			if baseOff < 0 || baseOff > math.MaxInt16 {
+				return FormatError("maphash.Comparable pointer field offset exceeds addressing range")
+			}
+			b.emit(asm.LoadMem(asm.R4, baseReg, int16(baseOff), asm.DWord))
+			b.emitFNV1aMixScalar(asm.R0, asm.R4, asm.R5)
+			return nil
+		}
+		if baseOff < 0 || baseOff > math.MaxInt16 {
+			return FormatError("maphash.Comparable scalar field offset exceeds addressing range")
+		}
+		b.emit(asm.LoadMem(asm.R4, baseReg, int16(baseOff), b.scalarSize(typ)))
+		if isFloat(typ) {
+			nonZero := b.newLabel(labelPrefix + "_flt_nz")
+			b.emit(
+				asm.Mov.Reg(asm.R5, asm.R4),
+				asm.LSh.Imm(asm.R5, 1),
+				asm.JNE.Imm(asm.R5, 0, nonZero),
+				asm.Mov.Imm(asm.R4, 0),
+			)
+			b.mark(nonZero)
+		}
+		b.emitFNV1aMixScalar(asm.R0, asm.R4, asm.R5)
+		return nil
+	case *types.Pointer:
+		if baseOff < 0 || baseOff > math.MaxInt16 {
+			return FormatError("maphash.Comparable pointer field offset exceeds addressing range")
+		}
+		b.emit(asm.LoadMem(asm.R4, baseReg, int16(baseOff), asm.DWord))
+		b.emitFNV1aMixScalar(asm.R0, asm.R4, asm.R5)
+		return nil
+	case *types.Array:
+		elem := u.Elem()
+		elemSize := b.sizes.Sizeof(elem)
+		if elemSize <= 0 {
+			return nil
+		}
+		for i := int64(0); i < u.Len(); i++ {
+			if err := b.emitStructuralHashAt(elem, baseReg, baseOff+i*elemSize, fmt.Sprintf("%s_a%d", labelPrefix, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *types.Struct:
+		fields := make([]*types.Var, u.NumFields())
+		for i := 0; i < u.NumFields(); i++ {
+			fields[i] = u.Field(i)
+		}
+		offsets := b.sizes.Offsetsof(fields)
+		for i, f := range fields {
+			if b.sizes.Sizeof(f.Type()) == 0 {
+				continue
+			}
+			if err := b.emitStructuralHashAt(f.Type(), baseReg, baseOff+offsets[i], fmt.Sprintf("%s_f%d", labelPrefix, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return FormatError("maphash.Comparable does not support type %s", typ)
+	}
+}
+
+func (b *backend) emitHashValueIR(val *ValueIR, labelPrefix string) error {
+	if val == nil || b.sizes.Sizeof(val.Type) == 0 {
+		return nil
+	}
+	if isStringType(val.Type) {
+		maxLen := int64(maphashMaxBytes)
+		if bound, ok := boundedStringLengthIR(val, b.analysis, make(map[*ValueIR]bool)); ok && bound < maxLen {
+			maxLen = bound
+		}
+		if err := b.loadIR(val.ID, asm.R1); err != nil {
+			return err
+		}
+		if err := b.loadStringLength(val, asm.R2); err != nil {
+			return err
+		}
+		b.emitBoundedFNV1aLoop(labelPrefix+"_str", maxLen)
+		return nil
+	}
+	if isScalar(val.Type) || isPointerType(val.Type) || isUniqueHandleWordType(val.Type) {
+		if err := b.loadIR(val.ID, asm.R4); err != nil {
+			return err
+		}
+		if isFloat(val.Type) {
+			nonZero := b.newLabel(labelPrefix + "_flt_nz")
+			b.emit(
+				asm.Mov.Reg(asm.R5, asm.R4),
+				asm.LSh.Imm(asm.R5, 1),
+				asm.JNE.Imm(asm.R5, 0, nonZero),
+				asm.Mov.Imm(asm.R4, 0),
+			)
+			b.mark(nonZero)
+		}
+		b.emitFNV1aMixScalar(asm.R0, asm.R4, asm.R5)
+		return nil
+	}
+	if err := b.loadAggregateAddress(val, asm.R1); err != nil {
+		return err
+	}
+	// If the struct contains string fields, emitStructuralHashAt clobbers R1;
+	// copy base pointer to R3 when needed or load from stack slot directly.
+	if storage, ok := b.aggregatesIR[val.ID]; ok && storage.scratchMap == "" {
+		return b.emitStructuralHashAt(val.Type, asm.R10, int64(storage.offset), labelPrefix)
+	}
+	return b.emitStructuralHashAt(val.Type, asm.R1, 0, labelPrefix)
+}
+
+func (b *backend) lowerMaphashComparableIR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) != 2 {
+		return FormatError("hash/maphash.Comparable requires (seed, v) arguments")
+	}
+	seedVal := b.irValue(callIR.Call.Args[0])
+	val := b.irValue(callIR.Call.Args[1])
+	if seedVal == nil || val == nil {
+		return FormatError("hash/maphash.Comparable has a missing IR operand")
+	}
+	if isAggregateType(seedVal.Type) {
+		if err := b.loadAggregateAddress(seedVal, asm.R1); err != nil {
+			return err
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord))
+	} else {
+		if err := b.loadIR(seedVal.ID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(
+		asm.LoadImm(asm.R4, fnv1a64OffsetBasis, asm.DWord),
+		asm.Xor.Reg(asm.R0, asm.R4),
+	)
+	if err := b.emitHashValueIR(val, b.valueLabelIR(callIR.ID, "comparable")); err != nil {
+		return err
+	}
+	return b.storeIR(callIR.ID, asm.R0)
+}
+
+func (b *backend) lowerMaphashWriteComparableIR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) != 2 {
+		return FormatError("hash/maphash.WriteComparable requires (h, x) arguments")
+	}
+	hashPtr := b.irValue(callIR.Call.Args[0])
+	val := b.irValue(callIR.Call.Args[1])
+	if hashPtr == nil || val == nil {
+		return FormatError("hash/maphash.WriteComparable has a missing IR operand")
+	}
+	ptrType, ok := types.Unalias(hashPtr.Type).Underlying().(*types.Pointer)
+	if !ok {
+		return FormatError("hash/maphash.WriteComparable receiver must be a pointer to maphash.Hash")
+	}
+	st, ok := types.Unalias(ptrType.Elem()).Underlying().(*types.Struct)
+	if !ok {
+		return FormatError("hash/maphash.WriteComparable receiver must point to a struct")
+	}
+	fields := make([]*types.Var, st.NumFields())
+	stateIdx := -1
+	for i := 0; i < st.NumFields(); i++ {
+		fields[i] = st.Field(i)
+		if fields[i].Name() == "state" {
+			stateIdx = i
+		}
+	}
+	if stateIdx < 0 {
+		return FormatError("hash/maphash.Hash has no state field")
+	}
+	stateOff := b.sizes.Offsetsof(fields)[stateIdx]
+	if stateOff < 0 || stateOff > math.MaxInt16 {
+		return FormatError("hash/maphash.Hash state field offset exceeds addressing range")
+	}
+	if err := b.loadIR(hashPtr.ID, asm.R1); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMem(asm.R0, asm.R1, int16(stateOff), asm.DWord))
+	if err := b.emitHashValueIR(val, b.valueLabelIR(callIR.ID, "write_comparable")); err != nil {
+		return err
+	}
+	if err := b.loadIR(hashPtr.ID, asm.R1); err != nil {
+		return err
+	}
+	b.emit(asm.StoreMem(asm.R1, int16(stateOff), asm.R0, asm.DWord))
+	return nil
+}
+
+// copyAggregateFieldsZeroPadded copies value fields from srcReg+srcOff to
+// dstReg+dstOff skipping struct padding bytes (which remain zeroed).
+func (b *backend) copyAggregateFieldsZeroPadded(typ types.Type, srcReg asm.Register, srcOff int64, dstReg asm.Register, dstOff int64) error {
+	if typ == nil || b.sizes.Sizeof(typ) == 0 {
+		return nil
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Struct:
+		fields := make([]*types.Var, u.NumFields())
+		for i := 0; i < u.NumFields(); i++ {
+			fields[i] = u.Field(i)
+		}
+		offsets := b.sizes.Offsetsof(fields)
+		for i, f := range fields {
+			if b.sizes.Sizeof(f.Type()) == 0 {
+				continue
+			}
+			if err := b.copyAggregateFieldsZeroPadded(f.Type(), srcReg, srcOff+offsets[i], dstReg, dstOff+offsets[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *types.Array:
+		elem := u.Elem()
+		elemSize := b.sizes.Sizeof(elem)
+		if elemSize <= 0 {
+			return nil
+		}
+		for i := int64(0); i < u.Len(); i++ {
+			if err := b.copyAggregateFieldsZeroPadded(elem, srcReg, srcOff+i*elemSize, dstReg, dstOff+i*elemSize); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		size := int(b.sizes.Sizeof(typ))
+		if srcOff < 0 || dstOff < 0 || srcOff+int64(size) > math.MaxInt16 || dstOff+int64(size) > math.MaxInt16 {
+			return FormatError("unique.Make key field offset exceeds stack addressing range")
+		}
+		for off := 0; off < size; {
+			width, step := largestAlignedChunk(size-off, int(srcOff)+off, int(dstOff)+off)
+			b.emit(
+				asm.LoadMem(asm.R0, srcReg, int16(srcOff)+int16(off), width),
+				asm.StoreMem(dstReg, int16(dstOff)+int16(off), asm.R0, width),
+			)
+			off += step
+		}
+		return nil
+	}
+}
+
+func (b *backend) lowerUniqueMakeTier2IR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) != 1 {
+		return FormatError("unique.Make requires one value argument")
+	}
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	arg := b.irValue(callIR.Call.Args[0])
+	if arg == nil {
+		return FormatError("unique.Make argument is missing from module IR")
+	}
+	elemSize := int(b.sizes.Sizeof(arg.Type))
+	if elemSize == 0 {
+		// Zero-sized canonical values share a single non-nil sentinel address.
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		return b.storeIR(callIR.ID, asm.R0)
+	}
+	keySize := alignTo(elemSize, 8)
+	if b.uniqueKeyScratch == 0 || b.uniqueKeyScratchSize < keySize {
+		return FormatError("unique.Make key buffer (%d bytes) was not reserved on stack", keySize)
+	}
+	mapName := uniqueCanonicalMapName(arg.Type)
+	// Zero the full key buffer so all struct padding bytes are deterministically 0.
+	b.zeroStack(b.uniqueKeyScratch, keySize)
+	if isScalar(arg.Type) || isUniqueHandleWordType(arg.Type) {
+		if err := b.loadIR(arg.ID, asm.R0); err != nil {
+			return err
+		}
+		if isScalar(arg.Type) {
+			b.normalize(asm.R0, arg.Type)
+			b.emit(asm.StoreMem(asm.R10, b.uniqueKeyScratch, asm.R0, b.scalarSize(arg.Type)))
+		} else {
+			b.emit(asm.StoreMem(asm.R10, b.uniqueKeyScratch, asm.R0, asm.DWord))
+		}
+	} else {
+		if err := b.loadAggregateAddress(arg, asm.R1); err != nil {
+			return err
+		}
+		if err := b.copyAggregateFieldsZeroPadded(arg.Type, asm.R1, 0, asm.R10, int64(b.uniqueKeyScratch)); err != nil {
+			return err
+		}
+	}
+	done := b.valueLabelIR(callIR.ID, "unique_done")
+	b.emit(
+		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+		asm.Mov.Reg(asm.R2, asm.R10),
+		asm.Add.Imm(asm.R2, int32(b.uniqueKeyScratch)),
+		kernelHelperInstruction(asm.FnMapLookupElem),
+		asm.JNE.Imm(asm.R0, 0, done),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+		asm.Mov.Reg(asm.R2, asm.R10),
+		asm.Add.Imm(asm.R2, int32(b.uniqueKeyScratch)),
+		asm.Mov.Reg(asm.R3, asm.R10),
+		asm.Add.Imm(asm.R3, int32(b.uniqueKeyScratch)),
+		asm.Mov.Imm(asm.R4, uniqueMapNoExistFlag),
+		kernelHelperInstruction(asm.FnMapUpdateElem),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+		asm.Mov.Reg(asm.R2, asm.R10),
+		asm.Add.Imm(asm.R2, int32(b.uniqueKeyScratch)),
+		kernelHelperInstruction(asm.FnMapLookupElem),
+		asm.JNE.Imm(asm.R0, 0, done),
+	)
+	b.emitRuntimeTrap()
+	b.mark(done)
+	return b.storeIR(callIR.ID, asm.R0)
+}
+
+func (b *backend) lowerMapsSeqForEachIR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) < 1 {
+		return FormatError("maps iterator requires a map argument")
+	}
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	resource, found := b.mapResourceForInstructionIR(callIR)
+	if !found {
+		return FormatError("maps iterator requires a declared BPF map resource")
+	}
+	var callbackSym string
+	if len(callIR.Call.Args) >= 2 {
+		if targets, ok := staticFunctionValueTargetsIR(b.irValue(callIR.Call.Args[1]), make(map[ValueID]bool)); ok && len(targets) == 1 && targets[0].function != nil {
+			callbackSym = b.callSymbolsIR[targets[0].function]
+		}
+	}
+	if callbackSym == "" {
+		return FormatError("maps iterator requires a statically resolved callback subprogram")
+	}
+	cbPtr := asm.LoadImm(asm.R2, 0, asm.DWord)
+	cbPtr.Src = asm.PseudoFunc
+	cbPtr = cbPtr.WithReference(callbackSym)
+	b.emit(
+		asm.LoadMapPtr(asm.R1, 0).WithReference(resource.name),
+		cbPtr,
+		asm.Mov.Imm(asm.R3, 0),
+		asm.Mov.Imm(asm.R4, 0),
+		kernelHelperInstruction(asm.FnForEachMapElem),
+	)
+	if callIR.ID != NoValue {
+		return b.storeIR(callIR.ID, asm.R0)
+	}
+	return nil
+}
+
+func (b *backend) lowerRuntimeSecretDoIR(callIR *InstructionIR) error {
+	if callIR == nil || callIR.Call == nil || len(callIR.Call.Args) != 1 {
+		return FormatError("runtime/secret.Do requires a single function argument")
+	}
+	fnVal := b.irValue(callIR.Call.Args[0])
+	if fnVal == nil {
+		return FormatError("runtime/secret.Do callback is missing from module IR")
+	}
+	targets, ok := staticFunctionValueTargetsIR(fnVal, make(map[ValueID]bool))
+	if !ok || len(targets) != 1 || targets[0].function == nil {
+		return FormatError("runtime/secret.Do requires a statically resolved callback")
+	}
+	if err := b.lowerCallWithStaticFunctionTargetIR(callIR, targets[0].function); err != nil {
+		return err
+	}
+	// Deterministically zero-wipe non-escaping local stack allocations on return.
+	for _, local := range b.localsIR {
+		if local.scratchMap == "" && local.size > 0 && local.offset < 0 {
+			b.zeroStack(local.offset, local.size)
+		}
+	}
+	return nil
 }

@@ -117,6 +117,10 @@ func (b *backend) loadStringLength(value *ValueIR, register asm.Register) error 
 		b.emit(asm.LoadImm(register, int64(len(constant.StringVal(value.Const))), asm.DWord))
 		return nil
 	}
+	if _, entry, ok := RodataStringGlobalForValueIR(b.irFunction, value, b.globals); ok {
+		b.emit(asm.LoadImm(register, entry.length, asm.DWord))
+		return nil
+	}
 	if offset, ok := b.stringLengthSlotsIR[value.ID]; ok {
 		b.emit(asm.LoadMem(register, asm.R10, offset, asm.DWord))
 		return nil
@@ -314,7 +318,16 @@ func (b *backend) lowerStringIndexIR(instruction *InstructionIR) error {
 		return err
 	}
 	if offset, constant := constantInt64ValueIR(indexValue); constant {
-		if offset < 0 || offset >= maximum || offset > math.MaxInt16 {
+		if offset < 0 || offset > math.MaxInt16 {
+			return FormatError("constant string byte index exceeds the proven backing bound")
+		}
+		if offset >= maximum {
+			if minLen, ok := dominatingStringLenLowerBoundIR(b.irFunction, instruction, stringValue.ID); ok && minLen > offset {
+				// Dynamically unreachable branch guarded by len(s) > offset while
+				// static backing maxLen <= offset; emit safe zero to satisfy verifier.
+				b.emit(asm.Mov.Imm(asm.R0, 0))
+				return b.storeIR(instruction.ID, asm.R0)
+			}
 			return FormatError("constant string byte index exceeds the proven backing bound")
 		}
 		b.emit(asm.LoadMem(asm.R0, asm.R1, int16(offset), asm.Byte))
@@ -367,8 +380,15 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 			return FormatError("string slice has an invalid low bound")
 		}
 		if lowConst, isConst := constantInt64ValueIR(lowVal); isConst {
-			if lowConst < 0 || lowConst > maxLen {
+			if lowConst < 0 {
 				return FormatError("string slice low bound exceeds proven backing length")
+			}
+			if lowConst > maxLen {
+				if minLen, ok := dominatingStringLenLowerBoundIR(b.irFunction, slice, base.ID); ok && minLen >= lowConst {
+					lowConst = maxLen
+				} else {
+					return FormatError("string slice low bound exceeds proven backing length")
+				}
 			}
 			b.emit(asm.LoadImm(asm.R2, lowConst, asm.DWord))
 		} else {
@@ -402,6 +422,9 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 	}
 	if slice.Args[1] != NoValue {
 		if lowConst, isConst := constantInt64ValueIR(b.irFunction.Value(slice.Args[1])); isConst {
+			if lowConst > maxLen {
+				lowConst = maxLen
+			}
 			if lowConst != 0 {
 				b.emit(asm.Add.Imm(asm.R1, int32(lowConst)))
 			}
@@ -1035,6 +1058,11 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 	seen[value] = true
 	defer delete(seen, value)
 
+	if analysis != nil && analysis.globals != nil {
+		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.globals); ok {
+			return entry.length, true
+		}
+	}
 	switch value.Kind {
 	case ValConst:
 		if value.Const == nil || value.Const.Kind() != constant.String {
@@ -1171,7 +1199,10 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 				low := int64(0)
 				if lowValue := arg(1); lowValue != nil {
 					low, ok = constantInt64ValueIR(lowValue)
-					if !ok || low < 0 || low > high {
+					if !ok {
+						return high, true
+					}
+					if low < 0 || low > high {
 						return 0, false
 					}
 				}
@@ -1484,14 +1515,24 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 		highConst, hasHighConst := maxLen, false
 		if slice.Args[1] != NoValue {
 			lowConst, hasLowConst = constantInt64ValueIR(fn.Value(slice.Args[1]))
-			if hasLowConst && (lowConst < 0 || lowConst > maxLen) {
+			if hasLowConst && lowConst < 0 {
 				return false
+			}
+			if hasLowConst && lowConst > maxLen {
+				if minLen, ok := dominatingStringLenLowerBoundIR(fn, slice, base.ID); !ok || minLen < lowConst {
+					return false
+				}
 			}
 		}
 		if slice.Args[2] != NoValue {
 			highConst, hasHighConst = constantInt64ValueIR(fn.Value(slice.Args[2]))
-			if hasHighConst && (highConst < 0 || highConst > maxLen) {
+			if hasHighConst && highConst < 0 {
 				return false
+			}
+			if hasHighConst && highConst > maxLen {
+				if minLen, ok := dominatingStringLenLowerBoundIR(fn, slice, base.ID); !ok || minLen < highConst {
+					return false
+				}
 			}
 		}
 		if hasLowConst && hasHighConst && lowConst > highConst {
@@ -1563,7 +1604,13 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 			return true
 		}
 		r := rangeOf(id)
-		return r.min != nil && r.min.Sign() >= 0
+		if r.min != nil && r.min.Sign() >= 0 {
+			return true
+		}
+		if minVal, ok := dominatingVarLowerBoundIR(fn, slice, id); ok && minVal >= 0 {
+			return true
+		}
+		return false
 	}
 
 	isLenOfBase := func(id ValueID) bool {
@@ -1634,6 +1681,9 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 			if hasExactBaseLen && c <= exactBaseLen {
 				return true
 			}
+			if minLen, ok := dominatingStringLenLowerBoundIR(fn, slice, base.ID); ok && c <= minLen {
+				return true
+			}
 		}
 		r := rangeOf(id)
 		if hasExactBaseLen && r.max != nil && r.max.IsInt64() && r.max.Int64() <= exactBaseLen {
@@ -1686,6 +1736,26 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 				return true
 			}
 		}
+		// Rule B4: direct dominating strict bound id < len(base) or id <= len(base)-1.
+		if dominatingStringIndexStrictLessLenIR(fn, slice, base.ID, id) {
+			return true
+		}
+		// Rule B4: x + 1 <= len(base) when x < len(base) (e.g. io/fs.ValidPath s[i+1:],
+		// strings.TrimSpace s[:hi+1], net/http.ParseHTTPVersion vers[dot+1:]).
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpBinOp &&
+			val.Def.Token == token.ADD && len(val.Def.Args) == 2 {
+			var xID ValueID
+			var k int64
+			hasK := false
+			if c, ok := constantInt64ValueIR(fn.Value(val.Def.Args[1])); ok && c == 1 {
+				xID, k, hasK = val.Def.Args[0], c, true
+			} else if c, ok := constantInt64ValueIR(fn.Value(val.Def.Args[0])); ok && c == 1 {
+				xID, k, hasK = val.Def.Args[1], c, true
+			}
+			if hasK && k == 1 && dominatingStringIndexStrictLessLenIR(fn, slice, base.ID, xID) {
+				return true
+			}
+		}
 		return false
 	}
 
@@ -1704,8 +1774,13 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 		if leftID == NoValue || rightID == NoValue || leftID == rightID {
 			return true
 		}
-		if c, ok := constantInt64ValueIR(fn.Value(leftID)); ok && c == 0 {
-			return proveNonNegWithSub(rightID)
+		if c, ok := constantInt64ValueIR(fn.Value(leftID)); ok {
+			if c == 0 {
+				return proveNonNegWithSub(rightID)
+			}
+			if minRight, ok := dominatingVarLowerBoundIR(fn, slice, rightID); ok && c <= minRight {
+				return true
+			}
 		}
 		if hasState && orderedValueLessEqualIR(state, leftID, rightID) {
 			return true
@@ -2026,6 +2101,248 @@ func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
 		}
 		source := value.Function.Value(instruction.Args[0])
 		return source != nil && isStringType(source.Type) && isByteSliceType(value.Type) && boundedStringValue(source, analysis)
+	}
+	return false
+}
+
+func isLenOfStringIR(fn *FunctionIR, id, baseID ValueID) bool {
+	if fn == nil || id == NoValue || baseID == NoValue {
+		return false
+	}
+	val := fn.Value(id)
+	return val != nil && val.Def != nil && val.Def.Operation == IROpCall &&
+		val.Def.Call != nil && val.Def.Call.Builtin == "len" &&
+		len(val.Def.Call.Args) == 1 && val.Def.Call.Args[0] == baseID
+}
+
+// dominatingStringLenLowerBoundIR implements Rule B3: walks immediate dominators
+// of inst.Block for single-predecessor If edges proving len(base) >= k
+// (e.g. utf8.ValidString's `len(s) >= 8` / `!(len(s) < 8)` guards).
+func dominatingStringLenLowerBoundIR(fn *FunctionIR, inst *InstructionIR, baseID ValueID) (int64, bool) {
+	if fn == nil || inst == nil || inst.Block == nil || baseID == NoValue {
+		return 0, false
+	}
+	var best int64
+	found := false
+	record := func(minLen int64) {
+		if !found || minLen > best {
+			best = minLen
+			found = true
+		}
+	}
+	cur := inst.Block
+	for cur != nil && cur.Idom != nil {
+		dom := cur.Idom
+		if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+			term := dom.Instructions[len(dom.Instructions)-1]
+			if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[0] != term.Targets[1] {
+				taken := term.Targets[0] == cur
+				if !taken && term.Targets[1] != cur {
+					cur = dom
+					continue
+				}
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && len(cond.Def.Args) == 2 {
+					lhs, rhs := cond.Def.Args[0], cond.Def.Args[1]
+					tok := cond.Def.Token
+					if isLenOfStringIR(fn, lhs, baseID) {
+						if k, ok := constantInt64ValueIR(fn.Value(rhs)); ok {
+							switch {
+							case taken && (tok == token.GEQ || tok == token.EQL), !taken && tok == token.LSS:
+								record(k)
+							case taken && tok == token.GTR, !taken && tok == token.LEQ:
+								record(k + 1)
+							}
+						}
+					} else if isLenOfStringIR(fn, rhs, baseID) {
+						if k, ok := constantInt64ValueIR(fn.Value(lhs)); ok {
+							switch {
+							case taken && (tok == token.LEQ || tok == token.EQL), !taken && tok == token.GTR:
+								record(k)
+							case taken && tok == token.LSS, !taken && tok == token.GEQ:
+								record(k + 1)
+							}
+						}
+					}
+				}
+			}
+		}
+		cur = dom
+	}
+	return best, found
+}
+
+// dominatingVarLowerBoundIR walks immediate dominators of inst.Block for
+// single-predecessor If edges proving varID >= k (e.g. !(dot <= 5) -> dot >= 6
+// in net/http.ParseHTTPVersion).
+func dominatingVarLowerBoundIR(fn *FunctionIR, inst *InstructionIR, varID ValueID) (int64, bool) {
+	if fn == nil || inst == nil || inst.Block == nil || varID == NoValue {
+		return 0, false
+	}
+	var best int64
+	found := false
+	record := func(minVal int64) {
+		if !found || minVal > best {
+			best = minVal
+			found = true
+		}
+	}
+	cur := inst.Block
+	for cur != nil && cur.Idom != nil {
+		dom := cur.Idom
+		if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+			term := dom.Instructions[len(dom.Instructions)-1]
+			if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[0] != term.Targets[1] {
+				taken := term.Targets[0] == cur
+				if !taken && term.Targets[1] != cur {
+					cur = dom
+					continue
+				}
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && len(cond.Def.Args) == 2 {
+					lhs, rhs := cond.Def.Args[0], cond.Def.Args[1]
+					tok := cond.Def.Token
+					if lhs == varID {
+						if k, ok := constantInt64ValueIR(fn.Value(rhs)); ok {
+							switch {
+							case taken && (tok == token.GEQ || tok == token.EQL), !taken && tok == token.LSS:
+								record(k)
+							case taken && tok == token.GTR, !taken && tok == token.LEQ:
+								record(k + 1)
+							}
+						}
+					} else if rhs == varID {
+						if k, ok := constantInt64ValueIR(fn.Value(lhs)); ok {
+							switch {
+							case taken && (tok == token.LEQ || tok == token.EQL), !taken && tok == token.GTR:
+								record(k)
+							case taken && tok == token.LSS, !taken && tok == token.GEQ:
+								record(k + 1)
+							}
+						}
+					}
+				}
+			}
+		}
+		cur = dom
+	}
+	return best, found
+}
+
+// isCountdownFromLenMinusOneIR recognizes Rule B2/B4 countdown cursors such as
+// strings.TrimSpace's `hi := len(s) - 1; for hi >= 0; hi--`, where hi <= len(s)-1
+// holds on every iteration.
+func isCountdownFromLenMinusOneIR(fn *FunctionIR, baseID, idxID ValueID) bool {
+	val := fn.Value(idxID)
+	if val == nil || val.Def == nil {
+		return false
+	}
+	// Direct `len(base) - 1`.
+	if val.Def.Operation == IROpBinOp && val.Def.Token == token.SUB && len(val.Def.Args) == 2 {
+		if isLenOfStringIR(fn, val.Def.Args[0], baseID) {
+			if c, ok := constantInt64ValueIR(fn.Value(val.Def.Args[1])); ok && c >= 1 {
+				return true
+			}
+		}
+		return false
+	}
+	if val.Def.Operation != IROpPhi || len(val.Def.PhiEdges) < 2 {
+		return false
+	}
+	hasInit := false
+	for _, edge := range val.Def.PhiEdges {
+		ev := fn.Value(edge.Value)
+		if ev == nil || ev.Def == nil {
+			return false
+		}
+		if ev.Def.Operation == IROpBinOp && ev.Def.Token == token.SUB && len(ev.Def.Args) == 2 {
+			if isLenOfStringIR(fn, ev.Def.Args[0], baseID) {
+				if c, ok := constantInt64ValueIR(fn.Value(ev.Def.Args[1])); ok && c >= 1 {
+					hasInit = true
+					continue
+				}
+			}
+			if ev.Def.Args[0] == idxID {
+				if c, ok := constantInt64ValueIR(fn.Value(ev.Def.Args[1])); ok && c >= 1 {
+					continue
+				}
+			}
+		}
+		return false
+	}
+	return hasInit
+}
+
+// dominatingStringIndexStrictLessLenIR implements Rule B4: proves idxID < len(base)
+// (so idxID + 1 <= len(base)) from:
+//   - dominating `idxID < len(base)` or `!(idxID >= len(base))`
+//   - dominating `idxID != len(base)` or `!(idxID == len(base))` (e.g. io/fs.ValidPath)
+//   - dominating `idxID + 1 < len(base)` or `!(idxID + 1 >= len(base))` (e.g. net/http.ParseHTTPVersion)
+//   - countdown loop `hi := len(s) - 1; for hi >= 0; hi--` (e.g. strings.TrimSpace)
+func dominatingStringIndexStrictLessLenIR(fn *FunctionIR, inst *InstructionIR, baseID, idxID ValueID) bool {
+	if fn == nil || inst == nil || inst.Block == nil || baseID == NoValue || idxID == NoValue {
+		return false
+	}
+	if isCountdownFromLenMinusOneIR(fn, baseID, idxID) {
+		return true
+	}
+	isIdxOrIdxPlusK := func(id ValueID) (isPlus bool, ok bool) {
+		if id == idxID {
+			return false, true
+		}
+		v := fn.Value(id)
+		if v != nil && v.Def != nil && v.Def.Operation == IROpBinOp && v.Def.Token == token.ADD && len(v.Def.Args) == 2 {
+			if v.Def.Args[0] == idxID {
+				if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[1])); ok && c >= 1 {
+					return true, true
+				}
+			}
+			if v.Def.Args[1] == idxID {
+				if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[0])); ok && c >= 1 {
+					return true, true
+				}
+			}
+		}
+		return false, false
+	}
+	cur := inst.Block
+	for cur != nil && cur.Idom != nil {
+		dom := cur.Idom
+		if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+			term := dom.Instructions[len(dom.Instructions)-1]
+			if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[0] != term.Targets[1] {
+				taken := term.Targets[0] == cur
+				if !taken && term.Targets[1] != cur {
+					cur = dom
+					continue
+				}
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && len(cond.Def.Args) == 2 {
+					lhs, rhs := cond.Def.Args[0], cond.Def.Args[1]
+					tok := cond.Def.Token
+					if isPlus, ok := isIdxOrIdxPlusK(lhs); ok && isLenOfStringIR(fn, rhs, baseID) {
+						switch {
+						case taken && tok == token.LSS, !taken && tok == token.GEQ:
+							return true
+						case isPlus && (taken && tok == token.LEQ || !taken && tok == token.GTR):
+							return true
+						case !isPlus && (taken && tok == token.NEQ || !taken && tok == token.EQL):
+							return true
+						}
+					} else if isPlus, ok := isIdxOrIdxPlusK(rhs); ok && isLenOfStringIR(fn, lhs, baseID) {
+						switch {
+						case taken && tok == token.GTR, !taken && tok == token.LEQ:
+							return true
+						case isPlus && (taken && tok == token.GEQ || !taken && tok == token.LSS):
+							return true
+						case !isPlus && (taken && tok == token.NEQ || !taken && tok == token.EQL):
+							return true
+						}
+					}
+				}
+			}
+		}
+		cur = dom
 	}
 	return false
 }
