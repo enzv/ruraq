@@ -5198,6 +5198,21 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 			if base != nil && index != nil {
 				pointer, known := state.pointers[base.ID]
 				if !known && analysis != nil {
+					if global, info, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.globals); isROSlice {
+						pointer = pointerFactIR{
+							kind:             pointerMapValue,
+							mapGlobal:        global,
+							origin:           value.ID,
+							allocationExtent: info.length * info.stride,
+							offset:           exactRange(new(big.Int)),
+							extent:           info.length * info.stride,
+							alignment:        max(1, info.align),
+						}
+						state.nonNil[value.ID] = true
+						known = true
+					}
+				}
+				if !known && analysis != nil {
 					pointer, known = localStackPointerFactIR(base, instruction, analysis, make(map[ValueID]bool))
 					if known {
 						state.pointers[base.ID] = pointer
@@ -5433,7 +5448,9 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						}
 					}
 					if !packetLength {
-						if length, ok := staticSequenceLengthIR(function, argument, builtin); ok {
+						if _, info, isROSlice := rodataSliceGlobalForValueIR(function, argument, analysis.globals); isROSlice {
+							setRangeIR(state, value, exactRange(big.NewInt(info.length)))
+						} else if length, ok := staticSequenceLengthIR(function, argument, builtin); ok {
 							setRangeIR(state, value, exactRange(big.NewInt(length)))
 						} else if proof, ok := sliceProofForValueIR(argument, sliceProofs, analysis); ok {
 							if builtin == "len" {
@@ -6482,7 +6499,9 @@ func proveIndexIR(function *FunctionIR, baseID, indexID ValueID, indexRange inte
 			return false
 		}
 	case *types.Slice:
-		if layout, ok := staticSliceLayoutOfIR(function, base, make(map[ValueID]bool)); ok {
+		if _, info, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.globals); isROSlice {
+			length = info.length
+		} else if layout, ok := staticSliceLayoutOfIR(function, base, make(map[ValueID]bool)); ok {
 			length = layout.length
 		} else if proof, ok := sliceProofForValueIR(base, analysis.parameterSliceProofsIR, analysis); ok && proof.length.min != nil {
 			if proof.length.min.IsInt64() {
@@ -6636,12 +6655,15 @@ func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, bas
 		}
 		length = array.Len()
 	case *types.Slice:
-		proof, ok := sliceProofForValueIR(base, analysis.parameterSliceProofsIR, analysis)
-		if !ok || proof.length.max == nil || !proof.length.max.IsInt64() || proof.length.max.Sign() < 0 {
+		if _, info, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.globals); isROSlice {
+			length = info.length
+			sliceBound = true
+		} else if proof, ok := sliceProofForValueIR(base, analysis.parameterSliceProofsIR, analysis); ok && proof.length.max != nil && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
+			length = proof.length.max.Int64()
+			sliceBound = true
+		} else {
 			return integerRange{}, false
 		}
-		length = proof.length.max.Int64()
-		sliceBound = true
 	default:
 		return integerRange{}, false
 	}
@@ -6833,6 +6855,85 @@ form2:
 			}
 		}
 	}
+	// Form 5: Binary-search midpoint h = int(uint(i+j)>>1) or h = i + (j-i)>>1
+	// inside `for i < j` where i starts at 0 and j starts at len(base).
+	unwrapConvert := func(id ValueID) *ValueIR {
+		for range 4 {
+			v := function.Value(id)
+			if v == nil || v.Def == nil || v.Def.Operation != IROpConvert || len(v.Def.Args) != 1 {
+				return v
+			}
+			id = v.Def.Args[0]
+		}
+		return function.Value(id)
+	}
+	extractMidpointPhis := func(id ValueID) (*ValueIR, *ValueIR) {
+		mid := unwrapConvert(id)
+		if mid == nil || mid.Def == nil || mid.Def.Operation != IROpBinOp || len(mid.Def.Args) != 2 {
+			return nil, nil
+		}
+		// Form A: int(uint(i+j) >> 1)
+		if mid.Def.Token == token.SHR {
+			if shift, ok := constantInt64IR(function, mid.Def.Args[1]); ok && shift == 1 {
+				if sum := unwrapConvert(mid.Def.Args[0]); sum != nil && sum.Def != nil &&
+					sum.Def.Operation == IROpBinOp && sum.Def.Token == token.ADD && len(sum.Def.Args) == 2 {
+					return function.Value(sum.Def.Args[0]), function.Value(sum.Def.Args[1])
+				}
+			}
+		}
+		// Form B: i + (j-i)>>1
+		if mid.Def.Token == token.ADD {
+			for _, pair := range [][2]int{{0, 1}, {1, 0}} {
+				iCandidate := function.Value(mid.Def.Args[pair[0]])
+				shr := unwrapConvert(mid.Def.Args[pair[1]])
+				if iCandidate != nil && shr != nil && shr.Def != nil && shr.Def.Operation == IROpBinOp &&
+					shr.Def.Token == token.SHR && len(shr.Def.Args) == 2 {
+					if shift, ok := constantInt64IR(function, shr.Def.Args[1]); ok && shift == 1 {
+						if sub := unwrapConvert(shr.Def.Args[0]); sub != nil && sub.Def != nil &&
+							sub.Def.Operation == IROpBinOp && sub.Def.Token == token.SUB && len(sub.Def.Args) == 2 &&
+							sub.Def.Args[1] == iCandidate.ID {
+							return iCandidate, function.Value(sub.Def.Args[0])
+						}
+					}
+				}
+			}
+		}
+		return nil, nil
+	}
+	if p1, p2 := extractMidpointPhis(indexID); p1 != nil && p2 != nil && p1.Def != nil && p2.Def != nil &&
+		p1.Def.Operation == IROpPhi && p2.Def.Operation == IROpPhi &&
+		p1.Def.Block != nil && p1.Def.Block == p2.Def.Block &&
+		len(p1.Def.PhiEdges) == 2 && len(p2.Def.PhiEdges) == 2 {
+		header := p1.Def.Block
+		if len(header.Instructions) > 0 {
+			branch := header.Instructions[len(header.Instructions)-1]
+			if branch != nil && branch.Operation == IROpIf && len(branch.Args) == 1 && len(branch.Targets) == 2 &&
+				branch.Targets[0] != nil && branch.Targets[0].Dominates(access.Block) {
+				cond := function.Value(branch.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp &&
+					cond.Def.Token == token.LSS && len(cond.Def.Args) == 2 &&
+					((cond.Def.Args[0] == p1.ID && cond.Def.Args[1] == p2.ID) ||
+						(cond.Def.Args[0] == p2.ID && cond.Def.Args[1] == p1.ID)) {
+					iPhi, jPhi := function.Value(cond.Def.Args[0]), function.Value(cond.Def.Args[1])
+					var iInit, jInit ValueID
+					for _, e := range iPhi.Def.PhiEdges {
+						if e.Pred == nil || !header.Dominates(e.Pred) {
+							iInit = e.Value
+						}
+					}
+					for _, e := range jPhi.Def.PhiEdges {
+						if e.Pred == nil || !header.Dominates(e.Pred) {
+							jInit = e.Value
+						}
+					}
+					if iStart, ok := constantInt64IR(function, iInit); ok && iStart >= 0 && matchesBaseBound(jInit) {
+						return integerRange{min: big.NewInt(iStart), max: big.NewInt(length - 1)}, true
+					}
+				}
+			}
+		}
+	}
+
 	return integerRange{}, false
 }
 

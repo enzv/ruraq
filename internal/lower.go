@@ -4977,6 +4977,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if operand.Kind == ValGlobal && operand.Global != nil && b.globals != nil && b.globals.netipValuesIR[operand.Global] != nil {
 			return b.emitNetipConstant(instructionIR, b.globals.netipValuesIR[operand.Global])
 		}
+		if instructionIR.Token == token.MUL && operand.Kind == ValGlobal && operand.Global != nil && b.globals != nil {
+			if _, isROSlice := b.globals.rodataSlicesIR[operand.Global]; isROSlice {
+				return nil
+			}
+		}
 
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpIndexAddr {
 			indexAddr := operand.Def
@@ -4986,6 +4991,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				}
 			}
 			if tbl, ok := b.globalRodataArrayForIndexAddr(indexAddr); ok {
+				return b.lowerRodataTableLoadIR(instructionIR, tbl.offset, tbl.length, tbl.elemType, b.irFunction.Value(indexAddr.Args[1]))
+			}
+			if tbl, ok := b.rodataSliceScalarForIndexAddr(indexAddr); ok {
 				return b.lowerRodataTableLoadIR(instructionIR, tbl.offset, tbl.length, tbl.elemType, b.irFunction.Value(indexAddr.Args[1]))
 			}
 		}
@@ -5138,8 +5146,14 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if _, ok := b.globalRodataArrayForIndexAddr(instructionIR); ok {
 			return nil
 		}
+		if _, ok := b.rodataSliceScalarForIndexAddr(instructionIR); ok {
+			return nil
+		}
 		if len(instructionIR.Args) == 2 {
 			indexed := b.irFunction.Value(instructionIR.Args[0])
+			if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, indexed, b.globals); isROSlice {
+				return b.lowerRodataSliceIndexAddrIR(instructionIR, info)
+			}
 			if indexed != nil && isProgramArrayType(indexed.Type, b.packagePath) {
 				return nil
 			}
@@ -9018,6 +9032,12 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 		if err := b.loadStringLength(value, asm.R0); err != nil {
 			return err
 		}
+		b.normalize(asm.R0, call.Type)
+		_ = b.storeIR(call.ID, asm.R0)
+		return nil
+	}
+	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
+		b.emit(asm.LoadImm(asm.R0, info.length, asm.DWord))
 		b.normalize(asm.R0, call.Type)
 		_ = b.storeIR(call.ID, asm.R0)
 		return nil

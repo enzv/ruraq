@@ -1151,26 +1151,10 @@ func sentinelErrorCode(global *GlobalIR, ruraqPackagePath string) (uint64, bool)
 }
 
 func sentinelErrorCodeIR(global *GlobalIR, ruraqPackagePath string) (uint64, bool) {
-	if global == nil || global.Object == nil || global.Object.Pkg() == nil {
+	if global == nil || global.Object == nil {
 		return 0, false
 	}
-	obj := global.Object
-	pkgPath := global.PkgPath
-	if pkgPath == "" {
-		pkgPath = obj.Pkg().Path()
-	}
-	switch {
-	case pkgPath == ruraqPackagePath && obj.Name() == "ErrEmpty":
-		return bpfSentinelErrEmpty, true
-	case pkgPath == ruraqPackagePath && obj.Name() == "ErrUnavailable":
-		return bpfSentinelErrUnavailable, true
-	case pkgPath == "io" && obj.Name() == "ErrShortWrite":
-		return bpfSentinelErrShortWrite, true
-	case pkgPath == "io" && obj.Name() == "EOF":
-		return bpfSentinelErrEOF, true
-	default:
-		return 0, false
-	}
+	return sentinelErrorCodeObject(global.Object, ruraqPackagePath)
 }
 
 func isErrorsIsFunction(function *ExternalFunc) bool {

@@ -802,6 +802,10 @@ func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[Va
 // later semantic and lowering queries useful when a proof was not copied into
 // the side table, without weakening the backing or bounds requirements.
 func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	return ensureDynamicSliceBoundsSeenIR(instruction, analysis, nil)
+}
+
+func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
 	if instruction == nil || analysis == nil || instruction.Block == nil || instruction.Block.Function == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -820,7 +824,7 @@ func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAn
 	if baseValue == nil {
 		return dynamicSliceProofIR{}, false
 	}
-	base, ok := fixedBackingSliceProofIR(baseValue, analysis, state)
+	base, ok := fixedBackingSliceProofSeenIR(baseValue, analysis, state, visiting)
 	if !ok || base.length.min == nil || base.length.max == nil || base.capacity.min == nil || base.capacity.max == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -868,11 +872,14 @@ func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAn
 	return proof, true
 }
 
-func fixedBackingSliceProofIR(value *ValueIR, analysis *functionAnalysis, state flowStateIR) (dynamicSliceProofIR, bool) {
+func fixedBackingSliceProofSeenIR(value *ValueIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
 	if value == nil || value.Function == nil || analysis == nil || analysis.sizes == nil {
 		return dynamicSliceProofIR{}, false
 	}
 	if _, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
+		if visiting != nil {
+			return dynamicSliceProofForValueSeenIR(value, analysis, visiting)
+		}
 		return dynamicSliceProofForValueIR(value, analysis)
 	}
 	var array *types.Array
@@ -1050,6 +1057,10 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 	value := b.irValue(id)
 	if value == nil {
 		return FormatError("slice descriptor value is missing from module IR")
+	}
+	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
+		b.emit(asm.LoadImm(register, info.length, asm.DWord))
+		return nil
 	}
 	if view, ok := b.analysis.packetsIR[id]; ok {
 		if view.root == NoValue {
@@ -2087,7 +2098,7 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 		}
 	}
 	if value.Def.Operation == IROpSlice {
-		if proof, ok := ensureDynamicSliceBoundsIR(value.Def, analysis); ok {
+		if proof, ok := ensureDynamicSliceBoundsSeenIR(value.Def, analysis, visiting); ok {
 			return proof, true
 		}
 	}

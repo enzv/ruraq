@@ -30,6 +30,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"hash/fnv"
 	"math/big"
 	"sort"
 	"strings"
@@ -44,12 +45,21 @@ type globalAddress struct {
 	alignment int
 }
 
+type rodataSliceInfo struct {
+	elemType types.Type
+	length   int64
+	stride   int64
+	align    int
+	offset   int64
+}
+
 type globalLayout struct {
 	module *ModuleIR
 
-	netipValuesIR map[*GlobalIR]any
-	locations     map[*GlobalIR]globalAddress
-	usedIR        map[*GlobalIR]bool
+	netipValuesIR  map[*GlobalIR]any
+	rodataSlicesIR map[*GlobalIR]rodataSliceInfo
+	locations      map[*GlobalIR]globalAddress
+	usedIR         map[*GlobalIR]bool
 
 	globalByObject map[*types.Var]*GlobalIR
 
@@ -64,11 +74,16 @@ type globalInitializer struct {
 	align                 int
 	zeroSized             bool
 	explicitlyInitialized bool
+	isSlice               bool
+	sliceElemType         types.Type
+	sliceLength           int64
+	sliceStride           int64
 }
 
 func newGlobalLayout() *globalLayout {
 	return &globalLayout{
 		netipValuesIR:  make(map[*GlobalIR]any),
+		rodataSlicesIR: make(map[*GlobalIR]rodataSliceInfo),
 		locations:      make(map[*GlobalIR]globalAddress),
 		usedIR:         make(map[*GlobalIR]bool),
 		globalByObject: make(map[*types.Var]*GlobalIR),
@@ -180,7 +195,7 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		if object == nil || isMapDescriptorIR(global, ruraqPackagePath) || isChannelType(object.Type()) {
 			continue
 		}
-		if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel {
+		if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel && !modified[global] {
 			continue
 		}
 		if isNetipType(object.Type()) {
@@ -217,7 +232,8 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			usedByPackage[object.Pkg()] = make(map[*types.Var]bool)
 		}
 		usedByPackage[object.Pkg()][object] = true
-		if !isMemoryType(object.Type()) {
+		isROSliceCandidate := isReadOnlySliceGlobalType(object.Type()) && !modified[global] && !rodataSliceElementModifiedIR(functions, global)
+		if !isMemoryType(object.Type()) && !isROSliceCandidate {
 			message := fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", global.Name, object.Type())
 			if _, pointer := types.Unalias(object.Type()).Underlying().(*types.Pointer); pointer {
 				message += "; pointer retention would require unsupported heap allocation"
@@ -296,10 +312,48 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			if isZeroSizedStructType(object.Type()) {
 				continue
 			}
-			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || isMapDescriptorObject(object, source, ruraqPackagePath) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || !isMemoryType(object.Type()) {
+			isROSlice := isReadOnlySliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataSliceElementModifiedIR(functions, irGlobal)
+			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || isMapDescriptorObject(object, source, ruraqPackagePath) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || (!isMemoryType(object.Type()) && !isROSlice) {
 				continue
 			}
-			if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel {
+			if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel && !modified[irGlobal] {
+				continue
+			}
+			if isROSlice {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				initial, explicitlyInitialized := initPlan.values[object]
+				sliceLen := initPlan.sliceLengths[object]
+				if !explicitlyInitialized || sliceLen <= 0 {
+					reason := initPlan.unsupported[object]
+					if reason == "" {
+						reason = "slice initializer is not a non-empty constant composite literal"
+					}
+					return nil, globalSourceErrorIR(sources, irGlobal, fmt.Sprintf("package variable %s initializer is not reproducible: %s", name, reason))
+				}
+				sliceType, ok := types.Unalias(object.Type()).Underlying().(*types.Slice)
+				if !ok {
+					continue
+				}
+				elemType := sliceType.Elem()
+				stride := source.TypesSizes.Sizeof(elemType)
+				alignment := int(source.TypesSizes.Alignof(elemType))
+				if stride <= 0 || alignment <= 0 || alignment > 8 {
+					return nil, globalSourceErrorIR(sources, irGlobal, fmt.Sprintf("global %s has unsupported slice element size %d or alignment %d", name, stride, alignment))
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					data:                  append([]byte(nil), initial...),
+					size:                  len(initial),
+					align:                 alignment,
+					explicitlyInitialized: true,
+					isSlice:               true,
+					sliceElemType:         elemType,
+					sliceLength:           sliceLen,
+					sliceStride:           stride,
+				})
 				continue
 			}
 			size := source.TypesSizes.Sizeof(object.Type())
@@ -394,6 +448,15 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			typeName: types.TypeString(item.object.Type(), func(pkg *types.Package) string { return pkg.Path() }),
 			typ:      variableType,
 		})
+		if item.isSlice {
+			layout.rodataSlicesIR[item.global] = rodataSliceInfo{
+				elemType: item.sliceElemType,
+				length:   item.sliceLength,
+				stride:   item.sliceStride,
+				align:    item.align,
+				offset:   int64(offset),
+			}
+		}
 		layout.setAddress(item.global, globalAddress{
 			section:   section,
 			offset:    int64(offset),
@@ -726,8 +789,124 @@ func sentinelErrorCodeObject(object *types.Var, ruraqPackagePath string) (uint64
 	case object.Pkg().Path() == "io" && object.Name() == "EOF":
 		return bpfSentinelErrEOF, true
 	default:
-		return 0, false
+		if !isErrorType(object.Type()) {
+			return 0, false
+		}
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(object.Pkg().Path()))
+		_, _ = h.Write([]byte{'.'})
+		_, _ = h.Write([]byte(object.Name()))
+		id := h.Sum32()
+		if id < 100 {
+			id += 100
+		}
+		return bpfErrorTagSentinel | uint64(id), true
 	}
+}
+
+func isReadOnlySliceGlobalType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	slice, ok := types.Unalias(typ).Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	return isMemoryType(slice.Elem())
+}
+
+// rodataSliceElementModifiedIR reports whether any reachable function writes
+// through an element address of global's slice or passes an element address to
+// a call/store that could mutate it.
+func rodataSliceElementModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
+	if target == nil {
+		return false
+	}
+	for _, fn := range functions {
+		if fn == nil {
+			continue
+		}
+		// Find all value IDs that load the slice header from target.
+		sliceLoads := make(map[ValueID]bool)
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst != nil && inst.Operation == IROpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 {
+					if op := fn.Value(inst.Args[0]); op != nil && op.Kind == ValGlobal && op.Global == target {
+						sliceLoads[inst.ID] = true
+					}
+				}
+			}
+		}
+		if len(sliceLoads) == 0 {
+			continue
+		}
+		// Check every user of a loaded slice header.
+		for id := range sliceLoads {
+			v := fn.Value(id)
+			if v == nil {
+				continue
+			}
+			for _, u := range v.Users {
+				if u == nil {
+					continue
+				}
+				switch u.Operation {
+				case IROpCall:
+					if u.Call != nil && (u.Call.Builtin == "len" || u.Call.Builtin == "cap") {
+						continue
+					}
+					return true
+				case IROpIndexAddr:
+					if len(u.Args) != 2 || u.Args[0] != id {
+						return true
+					}
+					if addrHasWriteUserIR(fn, u.ID, make(map[ValueID]bool)) {
+						return true
+					}
+				default:
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func addrHasWriteUserIR(fn *FunctionIR, addrID ValueID, seen map[ValueID]bool) bool {
+	if addrID == NoValue || seen[addrID] {
+		return false
+	}
+	seen[addrID] = true
+	v := fn.Value(addrID)
+	if v == nil {
+		return false
+	}
+	for _, u := range v.Users {
+		if u == nil {
+			continue
+		}
+		switch u.Operation {
+		case IROpUnOp:
+			if u.Token == token.MUL && len(u.Args) == 1 && u.Args[0] == addrID {
+				continue
+			}
+			return true
+		case IROpFieldAddr, IROpIndexAddr:
+			if len(u.Args) >= 1 && u.Args[0] == addrID {
+				if addrHasWriteUserIR(fn, u.ID, seen) {
+					return true
+				}
+				continue
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func orderedGlobalInitializationPackages(root *types.Package, needed map[*types.Package]bool, sources sourcePackageMap) []*types.Package {
@@ -843,6 +1022,7 @@ func isGlobalDataSection(name string) bool {
 // from Go's typed syntax without running user code.
 type initPlan struct {
 	values             map[*types.Var][]byte
+	sliceLengths       map[*types.Var]int64
 	unsupported        map[*types.Var]string
 	constants          map[*types.Var]constant.Value
 	order              []*types.Var
@@ -856,9 +1036,10 @@ func planPackageInitializers(source *sourcePackage, sharedConstants ...map[*type
 		constants = sharedConstants[0]
 	}
 	plan := &initPlan{
-		values:      make(map[*types.Var][]byte),
-		unsupported: make(map[*types.Var]string),
-		constants:   constants,
+		values:       make(map[*types.Var][]byte),
+		sliceLengths: make(map[*types.Var]int64),
+		unsupported:  make(map[*types.Var]string),
+		constants:    constants,
 	}
 	if source == nil || source.Types == nil || source.TypesInfo == nil || source.TypesSizes == nil {
 		return plan
@@ -1053,6 +1234,9 @@ func zeroStaticConstant(typ types.Type) constant.Value {
 }
 
 func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast.Expr, source *sourcePackage) error {
+	if slice, ok := types.Unalias(variable.Type()).Underlying().(*types.Slice); ok && isMemoryType(slice.Elem()) {
+		return planReadOnlySliceInitializer(plan, variable, slice.Elem(), expression, source)
+	}
 	size := source.TypesSizes.Sizeof(variable.Type())
 	if size <= 0 || size > int64(^uint(0)>>1) {
 		return FormatError("initializer has unsupported size %d", size)
@@ -1068,6 +1252,72 @@ func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast
 			plan.constants[variable] = normalizeStaticConstant(value, variable.Type(), source.TypesSizes)
 		}
 	}
+	return nil
+}
+
+func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType types.Type, expression ast.Expr, source *sourcePackage) error {
+	expr := unparen(expression)
+	if id, ok := expr.(*ast.Ident); ok {
+		if refVar, ok := source.TypesInfo.Uses[id].(*types.Var); ok {
+			if data, hasData := plan.values[refVar]; hasData && plan.sliceLengths[refVar] > 0 {
+				plan.values[variable] = append([]byte(nil), data...)
+				plan.sliceLengths[variable] = plan.sliceLengths[refVar]
+				return nil
+			}
+		}
+	}
+	literal, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return FormatError("slice initializer must be a composite literal")
+	}
+	stride := source.TypesSizes.Sizeof(elemType)
+	if stride <= 0 {
+		return FormatError("slice element has unsupported size %d", stride)
+	}
+	var nextIdx, maxIdx int64
+	hasElems := false
+	type indexedElem struct {
+		idx  int64
+		expr ast.Expr
+	}
+	elems := make([]indexedElem, 0, len(literal.Elts))
+	for _, elt := range literal.Elts {
+		idx := nextIdx
+		valExpr := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			var err error
+			idx, err = staticArrayIndex(kv.Key, source.TypesInfo, plan.constants)
+			if err != nil {
+				return err
+			}
+			valExpr = kv.Value
+		}
+		if idx < 0 {
+			return FormatError("slice initializer index %d is negative", idx)
+		}
+		if !hasElems || idx > maxIdx {
+			maxIdx = idx
+			hasElems = true
+		}
+		nextIdx = idx + 1
+		elems = append(elems, indexedElem{idx: idx, expr: valExpr})
+	}
+	if !hasElems {
+		return FormatError("empty slice literal is not supported as a .rodata table")
+	}
+	length := maxIdx + 1
+	const maxRodataSliceBytes = 1 << 20
+	if length > maxRodataSliceBytes/stride {
+		return FormatError("slice initializer size %d exceeds 1 MiB .rodata limit", length*stride)
+	}
+	data := make([]byte, int(length*stride))
+	for _, e := range elems {
+		if err := encodeGlobalValue(data, int(e.idx*stride), elemType, e.expr, source.TypesInfo, source.TypesSizes, plan.constants); err != nil {
+			return WrapError(fmt.Sprintf("slice element %d", e.idx), err)
+		}
+	}
+	plan.values[variable] = data
+	plan.sliceLengths[variable] = length
 	return nil
 }
 

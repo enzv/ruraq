@@ -774,17 +774,37 @@ func planBinarySearchLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast
 }
 
 func isMidpointExpr(expr ast.Expr, info *types.Info, objI, objJ types.Object) bool {
-	for {
-		if p, ok := expr.(*ast.ParenExpr); ok {
-			expr = p.X
-			continue
+	unwrap := func(e ast.Expr) ast.Expr {
+		for {
+			if p, ok := e.(*ast.ParenExpr); ok {
+				e = p.X
+				continue
+			}
+			if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
+				e = call.Args[0]
+				continue
+			}
+			return e
 		}
-		if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
-			expr = call.Args[0]
-			continue
-		}
-		break
 	}
+	expr = unwrap(expr)
+	// Form A: i + (j-i)>>1
+	if add, ok := expr.(*ast.BinaryExpr); ok && add.Op == token.ADD {
+		if lx, okX := unwrap(add.X).(*ast.Ident); okX && info.Uses[lx] == objI {
+			if shr, okS := unwrap(add.Y).(*ast.BinaryExpr); okS && shr.Op == token.SHR {
+				if shift, okC := constantInteger(shr.Y, info); okC && shift.Cmp(big.NewInt(1)) == 0 {
+					if sub, okSub := unwrap(shr.X).(*ast.BinaryExpr); okSub && sub.Op == token.SUB {
+						sj, okJ := unwrap(sub.X).(*ast.Ident)
+						si, okI := unwrap(sub.Y).(*ast.Ident)
+						if okJ && okI && info.Uses[sj] == objJ && info.Uses[si] == objI {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	// Form B: int(uint(i+j) >> 1)
 	bin, ok := expr.(*ast.BinaryExpr)
 	if !ok || bin.Op != token.SHR {
 		return false
@@ -793,19 +813,7 @@ func isMidpointExpr(expr ast.Expr, info *types.Info, objI, objJ types.Object) bo
 	if !ok || shift.Cmp(big.NewInt(1)) != 0 {
 		return false
 	}
-	sum := bin.X
-	for {
-		if p, ok := sum.(*ast.ParenExpr); ok {
-			sum = p.X
-			continue
-		}
-		if call, ok := sum.(*ast.CallExpr); ok && len(call.Args) == 1 {
-			sum = call.Args[0]
-			continue
-		}
-		break
-	}
-	add, ok := sum.(*ast.BinaryExpr)
+	add, ok := unwrap(bin.X).(*ast.BinaryExpr)
 	if !ok || add.Op != token.ADD {
 		return false
 	}

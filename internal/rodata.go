@@ -504,6 +504,109 @@ func (b *backend) globalRodataArrayForIndexAddr(address *InstructionIR) (localRo
 	}, true
 }
 
+// rodataSliceGlobalForValueIR returns the global and metadata when val is a
+// load (*global) of an immutable package-level slice stored in .rodata.
+func rodataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
+	if fn == nil || val == nil || globals == nil || len(globals.rodataSlicesIR) == 0 {
+		return nil, rodataSliceInfo{}, false
+	}
+	if val.Def == nil || val.Def.Operation != IROpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
+		return nil, rodataSliceInfo{}, false
+	}
+	op := fn.Value(val.Def.Args[0])
+	if op == nil || op.Kind != ValGlobal || op.Global == nil {
+		return nil, rodataSliceInfo{}, false
+	}
+	info, ok := globals.rodataSlicesIR[op.Global]
+	if !ok {
+		return nil, rodataSliceInfo{}, false
+	}
+	return op.Global, info, true
+}
+
+// rodataSliceScalarForIndexAddr returns .rodata table metadata when address
+// indexes a read-only package-level scalar slice stored in .rodata and every
+// user of address is a direct load (IROpUnOp MUL).
+func (b *backend) rodataSliceScalarForIndexAddr(address *InstructionIR) (localRodataArray, bool) {
+	if b == nil || b.globals == nil || b.irFunction == nil || address == nil ||
+		address.Operation != IROpIndexAddr || len(address.Args) != 2 {
+		return localRodataArray{}, false
+	}
+	base := b.irFunction.Value(address.Args[0])
+	_, info, ok := rodataSliceGlobalForValueIR(b.irFunction, base, b.globals)
+	if !ok || info.offset < 0 || info.offset > math.MaxUint32 {
+		return localRodataArray{}, false
+	}
+	elemSize, ok := rodataScalarElementSize(info.elemType)
+	if !ok {
+		return localRodataArray{}, false
+	}
+	addrVal := b.irFunction.Value(address.ID)
+	if addrVal == nil || len(addrVal.Users) == 0 {
+		return localRodataArray{}, false
+	}
+	for _, u := range addrVal.Users {
+		if u == nil || u.Operation != IROpUnOp || u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != address.ID {
+			return localRodataArray{}, false
+		}
+	}
+	return localRodataArray{
+		offset:   uint32(info.offset),
+		length:   info.length,
+		stride:   int64(elemSize),
+		elemType: info.elemType,
+	}, true
+}
+
+// lowerRodataSliceIndexAddrIR computes &tbl[idx] for a read-only .rodata slice
+// of aggregate elements (such as []struct), emitting a verifier-safe bounded
+// BPF_PSEUDO_MAP_VALUE pointer into address's slot.
+func (b *backend) lowerRodataSliceIndexAddrIR(address *InstructionIR, info rodataSliceInfo) error {
+	if address == nil || len(address.Args) != 2 || info.length <= 0 || info.stride <= 0 {
+		return FormatError("rodata slice index address has invalid metadata")
+	}
+	idxVal := b.irFunction.Value(address.Args[1])
+	if idxVal == nil {
+		return FormatError("rodata slice index has no IR operand")
+	}
+	rIdx, rPtr := asm.R2, asm.R1
+	if err := b.loadIR(idxVal.ID, rIdx); err != nil {
+		return err
+	}
+	b.normalize(rIdx, idxVal.Type)
+	if info.length > 0 && (info.length&(info.length-1)) == 0 && b.indexProvenInRodataRange(address, idxVal, info.length) {
+		b.emit(asm.And.Imm(rIdx, int32(info.length-1)))
+	} else {
+		oobLabel := b.valueLabelIR(address.ID, "rodata_slice_oob")
+		doneLabel := b.valueLabelIR(address.ID, "rodata_slice_ok")
+		b.emit(asm.JGE.Imm(rIdx, int32(info.length), oobLabel))
+		b.emit(asm.Ja.Label(doneLabel))
+		b.emit(asm.Mov.Imm(rIdx, 0).WithSymbol(oobLabel))
+		b.emit(asm.Mov.Reg(rIdx, rIdx).WithSymbol(doneLabel))
+	}
+	if info.stride > 1 {
+		if info.stride&(info.stride-1) == 0 {
+			shift := int32(0)
+			for s := info.stride; s > 1; s >>= 1 {
+				shift++
+			}
+			b.emit(asm.LSh.Imm(rIdx, shift))
+		} else {
+			b.emit(asm.Mul.Imm(rIdx, int32(info.stride)))
+		}
+	}
+	b.emit(
+		asm.Instruction{
+			OpCode:   asm.LoadImmOp(asm.DWord),
+			Dst:      rPtr,
+			Src:      asm.PseudoMapValue,
+			Constant: info.offset,
+		}.WithReference(".rodata"),
+		asm.Add.Reg(rPtr, rIdx),
+	)
+	return b.storeIR(address.ID, rPtr)
+}
+
 func rodataElementShift(stride int64) int32 {
 	switch stride {
 	case 2:

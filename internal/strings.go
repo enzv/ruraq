@@ -1794,6 +1794,11 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 			return maximum, true
 		}
 	}
+	if analysis != nil {
+		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.globals); isROSlice {
+			return info.length, true
+		}
+	}
 	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
 		return layout.length, true
 	}

@@ -2260,6 +2260,15 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 				wordPacket(15),
 			},
 		},
+		{
+			entry: "RodataReadOnlySliceAndSentinel",
+			fn:    fixtures.RodataReadOnlySliceAndSentinel,
+			vectors: [][]byte{
+				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				{5, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				{15, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			},
+		},
 	}
 
 	for _, tc := range tests {

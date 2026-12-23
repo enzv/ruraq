@@ -1171,6 +1171,7 @@ import (
 var CustomErr = errors.New("custom")
 
 func Bad(_ *ruraq.Syscall) error {
+	CustomErr = syscall.ENOENT
 	if errors.Is(syscall.ENOENT, CustomErr) {
 		return syscall.EIO
 	}

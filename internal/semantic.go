@@ -980,6 +980,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectImplementation, "pointer dereferences are not supported")
 			}
 			if operand.Kind == ValGlobal && operand.Global != nil && analysis.globals != nil {
+				if _, isROSlice := analysis.globals.rodataSlicesIR[operand.Global]; isROSlice {
+					return nil
+				}
 				if _, constant := analysis.globals.netipValuesIR[operand.Global]; constant {
 					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
 						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {

@@ -3376,7 +3376,7 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR) bool {
 		for i := range res.Len() {
 			rt := res.At(i).Type()
 			if _, ok := types.Unalias(rt).Underlying().(*types.Slice); ok {
-				return true
+				return crossOrGeneric
 			}
 			if isStringType(rt) {
 				returnsString = true

@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -956,6 +957,44 @@ func RodataUint64Array(x *ruraq.XDP) ruraq.Verdict {
 	}
 	v := rodataUint64_16[pkt[0]&15]
 	binary.LittleEndian.PutUint64(pkt[8:16], v)
+	return ruraq.Pass
+}
+
+var (
+	rodataROSliceU16    = []uint16{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160}
+	rodataROSliceStruct = []rodataRangePair{
+		{Lo: 1, Hi: 5},
+		{Lo: 10, Hi: 20},
+		{Lo: 100, Hi: 200},
+		{Lo: 300, Hi: 400},
+	}
+	errRodataSentinelA = errors.New("rodata sentinel A")
+	errRodataSentinelB = errors.New("rodata sentinel B")
+)
+
+type rodataRangePair struct {
+	Lo uint32
+	Hi uint32
+}
+
+func RodataReadOnlySliceAndSentinel(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	u16 := rodataROSliceU16[pkt[0]&15]
+	pair := rodataROSliceStruct[pkt[1]&3]
+	err := errRodataSentinelA
+	if pkt[2] != 0 {
+		err = errRodataSentinelB
+	}
+	var flag uint32
+	if err == errRodataSentinelB {
+		flag = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(u16)+uint32(len(rodataROSliceU16)))
+	binary.LittleEndian.PutUint32(pkt[8:12], pair.Lo+pair.Hi)
+	binary.LittleEndian.PutUint32(pkt[12:16], flag)
 	return ruraq.Pass
 }
 
