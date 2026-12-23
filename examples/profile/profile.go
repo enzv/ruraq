@@ -7,28 +7,27 @@ package main
 
 import (
 	"os"
+	"runtime"
 
 	"ruraq.dev"
 )
 
-var (
-	stacks = ruraq.StackTrace{MaxEntries: 1024, Depth: 32}
-	//ruraq:map percpu
-	stackCounts = make(map[uint32]uint64, 4096)
-)
+//ruraq:map percpu
+var stackCounts = make(map[uint64]uint64, 4096)
 
 //ruraq:section tracepoint/sched/sched_switch
-func CaptureSwitch(ctx *ruraq.Tracepoint) {
-	id, err := stacks.Capture(ctx)
-	if err != nil {
+func CaptureSwitch(_ *ruraq.Tracepoint) {
+	var pcs [8]uintptr
+	n := runtime.Callers(0, pcs[:])
+	if n <= 0 {
 		return
 	}
-	stackCounts[id]++
+	stackCounts[uint64(pcs[0])]++
 }
 
 // SampleCPU observes hardware or software perf-event sampling periods.
-func SampleCPU(ctx *ruraq.PerfEvent) {
-	_ = ctx.SamplePeriod()
+func SampleCPU(pe *ruraq.PerfEvent) {
+	_ = pe.SamplePeriod()
 }
 
 //ruraq:section iter/task

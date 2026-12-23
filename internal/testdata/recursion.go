@@ -17,10 +17,10 @@ func factorialRecursive(n uint32) uint32 {
 	return n * factorialRecursive(n-1)
 }
 
-func FactorialConstants(ctx *ruraq.XDP) ruraq.XDPAction {
+func FactorialConstants(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var value uint32
@@ -52,10 +52,10 @@ func FactorialConstants(ctx *ruraq.XDP) ruraq.XDPAction {
 	case 12:
 		value = factorialRecursive(12)
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func evenRecursive(n uint32) uint32 {
@@ -72,98 +72,98 @@ func oddRecursive(n uint32) uint32 {
 	return evenRecursive(n - 1)
 }
 
-func MutualRecursionConstants(ctx *ruraq.XDP) ruraq.XDPAction {
+func MutualRecursionConstants(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], evenRecursive(8))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func FactorialBoundedInput(ctx *ruraq.XDP) ruraq.XDPAction {
+func FactorialBoundedInput(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	n := binary.LittleEndian.Uint32(pkt[0:4])
 	if n > 15 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], factorialRecursive(n))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func FactorialBeyondSpecializationLimit(ctx *ruraq.XDP) ruraq.XDPAction {
+func FactorialBeyondSpecializationLimit(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	n := binary.LittleEndian.Uint32(pkt[0:4])
 	if n > 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], factorialRecursive(n))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func FactorialBeyondDepthBudget(ctx *ruraq.XDP) ruraq.XDPAction {
+func FactorialBeyondDepthBudget(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	n := binary.LittleEndian.Uint32(pkt[0:4])
 	if n != 65 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], factorialRecursive(n))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MutualRecursionBoundedInput(ctx *ruraq.XDP) ruraq.XDPAction {
+func MutualRecursionBoundedInput(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	n := binary.LittleEndian.Uint32(pkt[0:4])
 	if n > 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], evenRecursive(n))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func UnboundedRecursiveInput(ctx *ruraq.XDP) ruraq.XDPAction {
+func UnboundedRecursiveInput(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], factorialRecursive(binary.LittleEndian.Uint32(pkt[0:4])))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func UnboundedMutualRecursiveInput(ctx *ruraq.XDP) ruraq.XDPAction {
+func UnboundedMutualRecursiveInput(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], evenRecursive(binary.LittleEndian.Uint32(pkt[0:4])))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func divergingRecursive(n uint32) uint32 {
 	return divergingRecursive(n)
 }
 
-func NonTerminatingConstantRecursion(ctx *ruraq.XDP) ruraq.XDPAction {
-	return ruraq.XDPAction(divergingRecursive(0))
+func NonTerminatingConstantRecursion(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Verdict(divergingRecursive(0))
 }
 
 func recursive(value uint32) uint32 {

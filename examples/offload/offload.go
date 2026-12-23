@@ -70,23 +70,23 @@ func drainAlerts() {
 
 // Inspect buffers matching UDP packets on watchPort and offloads draining to a
 // kernel workqueue with a cooling timer window.
-func Inspect(ctx *ruraq.XDP) ruraq.XDPAction {
-	pkt := ctx.Bytes()
+func Inspect(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
 	if len(pkt) < ethHeaderLen+ipv4HeaderMin+udpHeaderLen {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	if binary.BigEndian.Uint16(pkt[12:14]) != etherTypeIPv4 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	if pkt[ethHeaderLen+9] != ipProtoUDP {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	if pkt[ethHeaderLen]&0x0f != 5 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	dstPort := binary.BigEndian.Uint16(pkt[36:38])
 	if dstPort != watchPort {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 
 	item := Alert{
@@ -104,5 +104,5 @@ func Inspect(ctx *ruraq.XDP) ruraq.XDPAction {
 		dropped.Add(1)
 		slog.Warn("alert queue saturated", "src_ip", item.SrcIP, "len", item.Length)
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

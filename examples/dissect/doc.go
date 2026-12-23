@@ -4,9 +4,9 @@
 // Custom IPv4/UDP flow dissection with a Bloom filter fast path
 //
 // Linux invokes a flow_dissector program to extract flow keys for packet
-// hashing and steering. Pairing [ruraq.FlowDissector] with a
-// [ruraq.BloomFilter] lets the dissector check membership in constant
-// time without allocating keys in a hash map.
+// hashing and steering. Pairing [ruraq.FlowDissector] with a Bloom
+// filter (//ruraq:map bloom on map[uint32]struct{}) lets the dissector
+// check membership in constant time without allocating keys in a hash map.
 //
 // # Declaring the Bloom filter and counters
 //

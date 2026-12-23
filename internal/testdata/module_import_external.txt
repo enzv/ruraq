@@ -36,10 +36,10 @@ func ImportedEntry(ctx *ruraq.Tracepoint) {
 	}
 }
 
-func ImportedObservableEntry(ctx *ruraq.XDP) ruraq.XDPAction {
+func ImportedObservableEntry(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[4:8])
@@ -48,7 +48,7 @@ func ImportedObservableEntry(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 -- rules/go.mod --
 module example.org/rules

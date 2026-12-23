@@ -18,10 +18,10 @@ type NativePaddedKey struct {
 
 type NativeArrayMapKey [2]uint16
 
-func NativeGoMapLookup(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapLookup(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32, 1)
@@ -29,16 +29,16 @@ func NativeGoMapLookup(ctx *ruraq.XDP) ruraq.XDPAction {
 	values[22] = binary.LittleEndian.Uint32(pkt[4:8])
 	value, ok := values[22]
 	if !ok {
-		return 2
+		return ruraq.Pass
 	}
 	binary.LittleEndian.PutUint32(pkt[8:12], value)
-	return 2
+	return ruraq.Pass
 }
 
-func NativeGoMapPaddedStructKey(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapPaddedStructKey(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[NativePaddedKey]uint32, 1)
@@ -52,17 +52,17 @@ func NativeGoMapPaddedStructKey(ctx *ruraq.XDP) ruraq.XDPAction {
 	lookup := NativePaddedKey{Prefix: 3, Value: 0x11223344, Suffix: -7}
 	value, present := values[lookup]
 	if !present || len(values) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(values)))
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapPaddedStructKeyRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapPaddedStructKeyRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[NativePaddedKey]uint32, 1)
@@ -72,13 +72,13 @@ func NativeGoMapPaddedStructKeyRange(ctx *ruraq.XDP) ruraq.XDPAction {
 		sum += uint32(key.Prefix) + key.Value + uint32(key.Suffix) + value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapArrayKey(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapArrayKey(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[NativeArrayMapKey]uint32, 1)
@@ -90,19 +90,19 @@ func NativeGoMapArrayKey(ctx *ruraq.XDP) ruraq.XDPAction {
 	value, present := values[NativeArrayMapKey{3, 7}]
 	_, mutatedKeyPresent := values[key]
 	if !present || mutatedKeyPresent || len(values) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(values)))
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
 	binary.LittleEndian.PutUint32(pkt[8:12], boolAsUint32(present))
 	binary.LittleEndian.PutUint32(pkt[12:16], boolAsUint32(mutatedKeyPresent))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapFloatSignedZero(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapFloatSignedZero(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[float32]uint32, 1)
@@ -112,18 +112,18 @@ func NativeGoMapFloatSignedZero(ctx *ruraq.XDP) ruraq.XDPAction {
 	values[negativeZero] = 22
 	value, present := values[positiveZero]
 	if len(values) != 1 || !present || value != 22 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(values)))
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
 	binary.LittleEndian.PutUint32(pkt[8:12], boolAsUint32(present))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapFloatNaNKey(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapFloatNaNKey(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[float64]uint32, 1)
@@ -132,18 +132,18 @@ func NativeGoMapFloatNaNKey(ctx *ruraq.XDP) ruraq.XDPAction {
 	values[nan] = 22
 	value, present := values[nan]
 	if len(values) != 2 || present || value != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(values)))
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
 	binary.LittleEndian.PutUint32(pkt[8:12], boolAsUint32(present))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapOverwriteDelete(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapOverwriteDelete(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint16]uint32, 0)
@@ -153,13 +153,13 @@ func NativeGoMapOverwriteDelete(ctx *ruraq.XDP) ruraq.XDPAction {
 	value, ok := values[7]
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], boolAsUint32(ok))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapClearAndLength(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapClearAndLength(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[int8]uint16, 1)
@@ -170,13 +170,13 @@ func NativeGoMapClearAndLength(ctx *ruraq.XDP) ruraq.XDPAction {
 	after := len(values)
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(before))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(after))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapAbsentValue(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapAbsentValue(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
@@ -184,13 +184,13 @@ func NativeGoMapAbsentValue(ctx *ruraq.XDP) ruraq.XDPAction {
 	value, ok := values[2]
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], boolAsUint32(ok))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapBranchBound(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapBranchBound(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32, 1)
@@ -204,13 +204,13 @@ func NativeGoMapBranchBound(ctx *ruraq.XDP) ruraq.XDPAction {
 		value = 0
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapIdentityThroughAlias(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapIdentityThroughAlias(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
@@ -223,16 +223,16 @@ func NativeGoMapIdentityThroughAlias(ctx *ruraq.XDP) ruraq.XDPAction {
 	alias[17] = 170
 	value, ok := values[17]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapReadOnlyRangeSum(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapReadOnlyRangeSum(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
@@ -243,13 +243,13 @@ func NativeGoMapReadOnlyRangeSum(ctx *ruraq.XDP) ruraq.XDPAction {
 		sum += key + value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapBoundedPopulation(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapBoundedPopulation(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32, 1)
@@ -260,13 +260,13 @@ func NativeGoMapBoundedPopulation(ctx *ruraq.XDP) ruraq.XDPAction {
 	last := values[31]
 	binary.LittleEndian.PutUint32(pkt[0:4], cardinality)
 	binary.LittleEndian.PutUint32(pkt[4:8], last)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapBoundedLifecycle(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapBoundedLifecycle(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32, 1)
@@ -274,32 +274,32 @@ func NativeGoMapBoundedLifecycle(ctx *ruraq.XDP) ruraq.XDPAction {
 		values[index] = index + 1
 	}
 	if len(values) != 32 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	delete(values, 7)
 	if _, present := values[7]; present {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	clear(values)
 	if len(values) != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(values)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapPopulationExceedsStackRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapPopulationExceedsStackRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	values := make(map[uint32]uint32, 1)
 	for index := uint32(0); index < 256; index++ {
 		values[index] = index + 1
 	}
-	return ruraq.XDPAction(uint32(len(values)))
+	return ruraq.Verdict(uint32(len(values)))
 }
 
-func NativeGoMapDeleteCurrentDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapDeleteCurrentDuringRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
@@ -314,13 +314,13 @@ func NativeGoMapDeleteCurrentDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], count)
 	binary.LittleEndian.PutUint32(pkt[4:8], sum)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(values)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapDeleteFutureDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapDeleteFutureDuringRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
@@ -342,13 +342,13 @@ func NativeGoMapDeleteFutureDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapInsertDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapInsertDuringRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32, 1)
@@ -368,14 +368,14 @@ func NativeGoMapInsertDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 
 }
 
-func NativeGoMapUpdateCurrentDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapUpdateCurrentDuringRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
@@ -390,26 +390,26 @@ func NativeGoMapUpdateCurrentDuringRange(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], count)
 	binary.LittleEndian.PutUint32(pkt[4:8], sum)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(values)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeGoMapUpdateInLoopRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeGoMapUpdateInLoopRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make(map[uint32]uint32)
 	for key := uint32(0); key < binary.LittleEndian.Uint32(pkt[0:4]); key++ {
 		values[key] = key
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeNilGoMapReads(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeNilGoMapReads(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var values map[uint32]uint32
@@ -420,18 +420,18 @@ func NativeNilGoMapReads(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], boolAsUint32(ok))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(length))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NativeNilGoMapUpdateRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func NativeNilGoMapUpdateRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var values map[uint32]uint32
 	values[1] = binary.LittleEndian.Uint32(pkt[0:4])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func boolAsUint32(value bool) uint32 {

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
@@ -27,99 +29,99 @@ var (
 	stdlibLeakedHasher hash.Hash32
 )
 
-func StdlibBitsLeadingZeros32(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsLeadingZeros32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[0:4])
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.LeadingZeros32(value)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsTrailingZeros64(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsTrailingZeros64(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint64(pkt[0:8])
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.TrailingZeros64(value)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsLen16(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsLen16(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := uint16(uint32(binary.LittleEndian.Uint16(pkt[0:2])))
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.Len16(value)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsOnesCount32(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsOnesCount32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[0:4])
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.OnesCount32(value)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsRotateLeft8(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsRotateLeft8(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 5 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := uint8(uint32(pkt[0]))
 	count := int(int32(binary.LittleEndian.Uint32(pkt[1:5])))
 	pkt[0] = byte(uint32(bits.RotateLeft8(value, count)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsReverse16(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsReverse16(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 2 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := uint16(uint32(binary.LittleEndian.Uint16(pkt[0:2])))
 	binary.LittleEndian.PutUint16(pkt[0:2], uint16(uint32(bits.Reverse16(value))))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsReverseBytes32(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsReverseBytes32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[0:4])
 	binary.LittleEndian.PutUint32(pkt[0:4], bits.ReverseBytes32(value))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBitsAddOutsideSubset(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBitsAddOutsideSubset(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	_, carry := bits.Add32(binary.LittleEndian.Uint32(pkt[0:4]), binary.LittleEndian.Uint32(pkt[4:8]), 0)
 	binary.LittleEndian.PutUint32(pkt[0:4], carry)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBinaryRead(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBinaryRead(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	backing := [9]byte{0xa5, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0}
@@ -138,16 +140,16 @@ func StdlibBinaryRead(ctx *ruraq.XDP) ruraq.XDPAction {
 	case 5:
 		value = binary.BigEndian.Uint64(backing[1:])
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint64(pkt[8:16], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBinaryWrite(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBinaryWrite(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	backing := [9]byte{}
@@ -168,42 +170,42 @@ func StdlibBinaryWrite(ctx *ruraq.XDP) ruraq.XDPAction {
 	case 5:
 		binary.BigEndian.PutUint64(backing[1:], value)
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	result := uint64(backing[1])<<56 | uint64(backing[2])<<48 | uint64(backing[3])<<40 | uint64(backing[4])<<32 |
 		uint64(backing[5])<<24 | uint64(backing[6])<<16 | uint64(backing[7])<<8 | uint64(backing[8])
 	binary.LittleEndian.PutUint64(pkt[16:24], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBinaryAppendOutsideSubset(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBinaryAppendOutsideSubset(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	backing := [4]byte{}
 	appended := binary.LittleEndian.AppendUint32(backing[:0], binary.LittleEndian.Uint32(pkt[0:4]))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(appended)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBinaryShortBufferRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBinaryShortBufferRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	backing := [3]byte{0x12, 0x34, 0x56}
 	value := binary.BigEndian.Uint32(backing[:])
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBytesEqual(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBytesEqual(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	left := [5]byte{'A', 0, 0x7f, 0x80, 0xff}
@@ -216,13 +218,13 @@ func StdlibBytesEqual(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBytesCompare(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBytesCompare(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	leftBacking := [4]byte{'a', 0, 'b', 'c'}
@@ -241,13 +243,13 @@ func StdlibBytesCompare(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	result := int32(bytes.Compare(left, right))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(result))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBytesNilEmpty(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBytesNilEmpty(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var nilBytes []byte
@@ -258,81 +260,81 @@ func StdlibBytesNilEmpty(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibBytesUppercaseOutsideSubset(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibBytesUppercaseOutsideSubset(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	input := []byte{'a'}
 	upper := bytes.ToUpper(input)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(upper[0]))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibStringsBounded(ctx *ruraq.XDP) ruraq.XDPAction {
+func StdlibStringsBounded(ctx *ruraq.XDP) ruraq.Verdict {
 	value := "ABCD"
 	needle := "BC"
 	if strings.HasPrefix(value, "AB") && strings.HasSuffix(value, "CD") &&
 		strings.Contains(value, needle) && strings.IndexByte(value, 'C') == 2 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 func StdlibStringsUnboundedParameter(needle string) bool {
 	return strings.Contains("ruraq", needle)
 }
 
-func StdlibStringsComm(ctx *ruraq.Tracepoint) {
-	comm, err := ctx.Comm()
-	if err == nil && strings.HasPrefix(comm.String(), "curl") {
+func StdlibStringsComm(tp *ruraq.Tracepoint) {
+	comm, err := tp.Comm()
+	if err == nil && strings.HasPrefix(unix.ByteSliceToString(comm[:]), "curl") {
 		return
 	}
 }
 
-func StdlibBytesCutPrefix(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibBytesCutPrefix(_ *ruraq.XDP) ruraq.Verdict {
 	value := []byte{'A', 'B', 'C', 'D'}
 	if after, found := bytes.CutPrefix(value, []byte{'A', 'B'}); found && len(after) == 2 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StdlibBytesCutSuffix(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibBytesCutSuffix(_ *ruraq.XDP) ruraq.Verdict {
 	value := []byte{'A', 'B', 'C', 'D'}
 	if before, found := bytes.CutSuffix(value, []byte{'C', 'D'}); found && len(before) == 2 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StdlibStringsCutPrefix(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibStringsCutPrefix(_ *ruraq.XDP) ruraq.Verdict {
 	if after, found := strings.CutPrefix("ABCD", "AB"); found && len(after) == 2 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StdlibStringsCutSuffix(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibStringsCutSuffix(_ *ruraq.XDP) ruraq.Verdict {
 	if before, found := strings.CutSuffix("ABCD", "CD"); found && len(before) == 2 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StdlibPrefixValid(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibPrefixValid(_ *ruraq.XDP) ruraq.Verdict {
 	address := netip.MustParseAddr("10.2.3.4")
 	endpoint := netip.MustParseAddrPort("[2001:db8::1]:9000")
 	prefix := netip.PrefixFrom(address, 12)
 	if prefix.IsValid() && prefix.Bits() == 12 && stdlibPrefix.Masked().Contains(prefix.Addr()) &&
 		endpoint.Port() == 9000 && netip.MustParsePrefix("2001:db8::/32").Contains(endpoint.Addr()) {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 func StdlibPrefixInvalid(_ *ruraq.Tracepoint) {
@@ -347,28 +349,28 @@ func StdlibPrefixDynamic(_ *ruraq.Tracepoint) {
 	stdlibDynamicPrefix("::/0")
 }
 
-func StdlibSequencesBytes(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSequencesBytes(_ *ruraq.XDP) ruraq.Verdict {
 	input := []byte{1, 2, 3, 0, 0}
 	trimmed := input[:3]
 	if len(trimmed) == 3 && bytes.HasPrefix(trimmed, []byte{1}) && bytes.HasSuffix(trimmed, []byte{3}) &&
 		bytes.Contains(trimmed, []byte{1, 2}) && bytes.LastIndexByte(trimmed, 2) == 1 && bytes.IndexByte(trimmed, 3) == 2 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StdlibSequencesSlices(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSequencesSlices(_ *ruraq.XDP) ruraq.Verdict {
 	values := []int16{-2, 1, 3}
 	if slices.Equal(values, []int16{-2, 1, 3}) && slices.Contains(values, 1) && slices.Index(values, -2) == 0 {
 		clear(values)
 		if cmp.Or(values[0], min(int16(3), max(values[1], 2)), 5) == 2 {
-			return ruraq.XDPPass
+			return ruraq.Pass
 		}
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StdlibFNVValid(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibFNVValid(_ *ruraq.XDP) ruraq.Verdict {
 	input := []byte{'a', 'b', 'c'}
 	hasher := fnv.New32a()
 	count, err := hasher.Write(input)
@@ -376,9 +378,9 @@ func StdlibFNVValid(_ *ruraq.XDP) ruraq.XDPAction {
 	_, _ = hasher64.Write(input[:1])
 	_, _ = hasher64.Write(input[1:])
 	if err == nil && count == 3 && hasher.Sum32() == 0x1a47e90b && hasher64.Sum64() == 0xe71fa2190541574b {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 func StdlibFNVEscape(_ *ruraq.Tracepoint) {
@@ -393,76 +395,76 @@ func StdlibFNVReturn(_ *ruraq.Tracepoint) {
 	_ = stdlibExposeHasher()
 }
 
-func StdlibFNVUnbounded(packet *ruraq.XDP) ruraq.XDPAction {
+func StdlibFNVUnbounded(packet *ruraq.XDP) ruraq.Verdict {
 	hasher := fnv.New32a()
 	_, _ = hasher.Write(packet.Bytes())
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogScalar(packet *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogScalar(packet *ruraq.XDP) ruraq.Verdict {
 	slog.Info("packet dropped", "length", len(packet.Bytes()), "cpu", uint64(ruraq.CurrentCPU()))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogGroup(packet *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogGroup(packet *ruraq.XDP) ruraq.Verdict {
 	slog.Info("packet dropped", slog.Group("network", "length", len(packet.Bytes())))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogLogAttrs(packet *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogLogAttrs(packet *ruraq.XDP) ruraq.Verdict {
 	slog.LogAttrs(nil, slog.LevelInfo, "packet dropped", slog.Int("length", len(packet.Bytes())))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBackground(packet *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBackground(packet *ruraq.XDP) ruraq.Verdict {
 	slog.LogAttrs(context.Background(), slog.LevelInfo, "packet dropped", slog.Int("length", len(packet.Bytes())))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func StdlibSlogDynamicMessage(tracepoint *ruraq.Tracepoint) {
 	comm, _ := tracepoint.Comm()
-	slog.Info(comm.String())
+	slog.Info(unix.ByteSliceToString(comm[:]))
 }
 
 func StdlibSlogDynamicKey(tracepoint *ruraq.Tracepoint) {
 	comm, _ := tracepoint.Comm()
-	slog.Info("event", comm.String(), uint32(1))
+	slog.Info("event", unix.ByteSliceToString(comm[:]), uint32(1))
 }
 
-func StdlibSlogUnbalanced(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogUnbalanced(_ *ruraq.XDP) ruraq.Verdict {
 	slog.Info("event", "key")
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBadContext(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBadContext(_ *ruraq.XDP) ruraq.Verdict {
 	slog.LogAttrs(context.TODO(), slog.LevelInfo, "event")
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBadLevel(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBadLevel(_ *ruraq.XDP) ruraq.Verdict {
 	slog.LogAttrs(nil, slog.Level(ruraq.CurrentCPU()), "event")
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBadValue(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBadValue(_ *ruraq.XDP) ruraq.Verdict {
 	var payload []byte
 	slog.Info("event", "payload", payload)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBadLogger(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBadLogger(_ *ruraq.XDP) ruraq.Verdict {
 	slog.New(nil)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBadSetDefault(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBadSetDefault(_ *ruraq.XDP) ruraq.Verdict {
 	slog.SetDefault(nil)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StdlibSlogBadFormattedPrint(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogBadFormattedPrint(_ *ruraq.XDP) ruraq.Verdict {
 	fmt.Printf("packet length=%d", 64)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 const stdlibSlogPayload16 = "0123456789abcdef"
@@ -470,9 +472,9 @@ const stdlibSlogPayload256 = stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibS
 const stdlibSlogPayload1024 = stdlibSlogPayload256 + stdlibSlogPayload256 + stdlibSlogPayload256 + stdlibSlogPayload256
 const stdlibSlogPayload2048 = stdlibSlogPayload1024 + stdlibSlogPayload1024
 
-func StdlibSlogOversized(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogOversized(_ *ruraq.XDP) ruraq.Verdict {
 	slog.Info("oversized record", "first", stdlibSlogPayload2048, "second", stdlibSlogPayload2048)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 type stdlibSlogLockedValue struct {
@@ -481,15 +483,15 @@ type stdlibSlogLockedValue struct {
 
 var slogLocks = make(map[uint32]*stdlibSlogLockedValue, 4)
 
-func StdlibSlogUnderSpinLock(_ *ruraq.XDP) ruraq.XDPAction {
+func StdlibSlogUnderSpinLock(_ *ruraq.XDP) ruraq.Verdict {
 	value, ok := slogLocks[0]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	value.mu.Lock()
 	slog.Info("locked")
 	value.mu.Unlock()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func StdlibSlogAllAttributeKinds(tracepoint *ruraq.Tracepoint) {
@@ -499,7 +501,7 @@ func StdlibSlogAllAttributeKinds(tracepoint *ruraq.Tracepoint) {
 		slog.Int("count", 3),
 		slog.Int64("signed", -4),
 		slog.Uint64("unsigned", 5),
-		slog.String("comm", comm.String()),
+		slog.String("comm", unix.ByteSliceToString(comm[:])),
 		slog.Duration("elapsed", time.Second),
 		slog.Any("command", comm),
 	)

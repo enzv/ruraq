@@ -77,6 +77,7 @@ type ModuleIR struct {
 	EscapeSummaries     map[*FunctionIR]EscapeSummary
 	Ownership           *dynamicObjectCompilation
 	Arena               *arenaCompilation
+	FusedLPMLookups     map[*InstructionIR]bool
 	SourcePackagePath   string
 }
 
@@ -363,6 +364,12 @@ const (
 	exactContractFNV
 	// exactContractNetip binds net/netip value-type constructors/methods backed by unique.Handle and ruraq ABI types.
 	exactContractNetip
+	// exactContractRuntimeCallers binds runtime.Callers to bpf_get_stack.
+	exactContractRuntimeCallers
+	// exactContractNetUDPAddr binds net.UDPAddrFromAddrPort for net.DialUDP lowering.
+	exactContractNetUDPAddr
+	// exactContractPtraceRegsPC binds (*unix.PtraceRegs).PC to CO-RE pt_regs IP read.
+	exactContractPtraceRegsPC
 )
 
 type callResolution struct {
@@ -386,7 +393,10 @@ func (r callResolution) isNonRetainingContract() bool {
 		exactContractByteAlgLeaf,
 		exactContractErrorsIs,
 		exactContractFNV,
-		exactContractNetip:
+		exactContractNetip,
+		exactContractRuntimeCallers,
+		exactContractNetUDPAddr,
+		exactContractPtraceRegsPC:
 		return true
 	default:
 		return false
@@ -446,6 +456,15 @@ func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody 
 	}
 	if _, ok := resolveNetipOperationIR(external); ok {
 		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractNetip}
+	}
+	if isRuntimeCallersIR(external) {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractRuntimeCallers}
+	}
+	if isNetUDPAddrFromAddrPortIR(external) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractNetUDPAddr}
+	}
+	if isUnixPtraceRegsPCIR(external) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractPtraceRegsPC}
 	}
 	if hasBody {
 		return callResolution{kind: callResolveOrdinaryBody}
@@ -811,6 +830,7 @@ func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourceP
 	if err := annotateGlobalMapDescriptorsIR(module, sources, sourcePackagePath); err != nil {
 		return nil, nil, err
 	}
+	fuseCanonicalLPMLoopsIR(module, sourcePackagePath)
 	return module, builder, nil
 }
 

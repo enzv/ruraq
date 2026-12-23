@@ -57,8 +57,8 @@ func TestNative_Inspect(t *testing.T) {
 	var ctx ruraq.XDP
 	ctx.Data = frame
 
-	if got := Inspect(&ctx); got != ruraq.XDPPass {
-		t.Fatalf("Inspect() = %v, want XDPPass", got)
+	if got := Inspect(&ctx); got != ruraq.Pass {
+		t.Fatalf("Inspect() = %v, want Pass", got)
 	}
 	deadline := time.Now().Add(coolingWindow + 100*time.Millisecond)
 	for time.Now().Before(deadline) {
@@ -92,8 +92,8 @@ func TestKernel_Offload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect.Test(1): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPPass {
-		t.Fatalf("Inspect(1) = %d, want XDPPass (%d)", ret, ruraq.XDPPass)
+	if ret != 2 {
+		t.Fatalf("Inspect(1) = %d, want XDP_PASS (2)", ret)
 	}
 
 	waitForDrained := func(want uint64) Summary {
@@ -120,8 +120,8 @@ func TestKernel_Offload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect.Test(2): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPPass {
-		t.Fatalf("Inspect(2) = %d, want XDPPass (%d)", ret, ruraq.XDPPass)
+	if ret != 2 {
+		t.Fatalf("Inspect(2) = %d, want XDP_PASS (2)", ret)
 	}
 	waitForDrained(2)
 }

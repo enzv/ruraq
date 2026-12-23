@@ -54,8 +54,8 @@ func TestRunVerifyValidatesArgumentsAndSingleEntryInference(t *testing.T) {
 	dir := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Ingress(_ *ruraq.XDP) ruraq.XDPAction { return 1 }
-func Egress(_ *ruraq.XDP) ruraq.XDPAction  { return 2 }
+func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+func Egress(_ *ruraq.XDP) ruraq.Verdict  { return ruraq.Pass }
 `,
 	})
 	obj := filepath.Join(dir, "multi.o")
@@ -273,7 +273,7 @@ func Helper(v uint32) uint32 { return v + 1 }
 `,
 		"filter.go": `package main
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	var stdout, stderr bytes.Buffer
@@ -287,7 +287,7 @@ func TestRunBuildOmitsMajorVersionFromDefaultName(t *testing.T) {
 	directory := buildModuleWithPath(t, "example.com/buildapp/v2", map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	var stdout, stderr bytes.Buffer
@@ -301,9 +301,9 @@ func TestRunBuildCompilesAllPackageEntriesIntoSeparatePrograms(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Firewall(_ *ruraq.XDP) ruraq.XDPAction { return 1 }
-func Monitor(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
-func Helper(_ *ruraq.XDP) ruraq.XDPAction { return 3 }
+func Firewall(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+func Helper(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Tx }
 `,
 	})
 	var stdout, stderr bytes.Buffer
@@ -335,7 +335,7 @@ func TestRunBuildCompilesOnlyNamedGoFiles(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"entry.go": `package app
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return ruraq.XDPAction(helper()) }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { if helper() == 2 { return ruraq.Pass }; return ruraq.Drop }
 `,
 		"helper.go": `package app
 func helper() uint32 { return 2 }
@@ -368,8 +368,8 @@ func TestRunBuildWritesMultiprogramObjectToOutputDirectory(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Firewall(_ *ruraq.XDP) ruraq.XDPAction { return 1 }
-func Monitor(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Firewall(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	var stdout, stderr bytes.Buffer
@@ -390,7 +390,7 @@ func TestRunBuildELFOnlyMultiPackageRequiresOutputDir(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	var stdout, stderr bytes.Buffer
@@ -404,11 +404,11 @@ func TestRunBuildPackagePatternWritesObjectsAndSkipsPackagesWithoutEntries(t *te
 	directory := buildModule(t, map[string]string{
 		"one/filter.go": `package one
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 1 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
 `,
 		"two/filter.go": `package two
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 		"empty/doc.go": `package empty
 `,
@@ -432,7 +432,7 @@ import (
 	"ruraq.dev"
 	"example.org/rules/policy"
 )
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return ruraq.XDPAction(policy.Decision()) }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { if policy.Decision() == 2 { return ruraq.Pass }; return ruraq.Drop }
 `,
 		"rules/go.mod": `module example.org/rules
 
@@ -468,7 +468,7 @@ func TestRunBuildMatchesBuildTags(t *testing.T) {
 		"filter.go": `//go:build ruraq_selected
 package app
 import "ruraq.dev"
-func Tagged(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	output := filepath.Join(directory, "tagged.o")
@@ -508,7 +508,7 @@ import "ruraq.dev"
 func Invalid(_ *ruraq.XDP) error { return nil }
 `,
 	})
-	const want = "# example.org/buildapp\n./filter.go:3:6: XDP entry must be func(*ruraq.XDP) ruraq.XDPAction"
+	const want = "# example.org/buildapp\n./filter.go:3:6: XDP entry must be func(*ruraq.XDP) ruraq.Verdict"
 	for _, tc := range []struct {
 		pattern string
 		elfOnly bool
@@ -586,11 +586,11 @@ func TestRunBuildRejectsOutputNameCollisions(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"one/tool/filter.go": `package tool
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 1 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
 `,
 		"two/tool/filter.go": `package tool
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	outputDir := filepath.Join(directory, "objects") + string(filepath.Separator)
@@ -608,7 +608,7 @@ func TestRunBuildFailurePreservesExistingOutput(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	output := filepath.Join(directory, "existing.o")
@@ -790,7 +790,7 @@ func TestRunListJSONStreamsGoPackageRecords(t *testing.T) {
 			bodyNotValidated = true
 		}
 	}
-	if filter == nil || filter.Type != "xdp" || filter.File != "xdp.go" || filter.Line <= 0 || filter.Signature != "func(*ruraq.XDP) ruraq.XDPAction" {
+	if filter == nil || filter.Type != "xdp" || filter.File != "xdp.go" || filter.Line <= 0 || filter.Signature != "func(*ruraq.XDP) ruraq.Verdict" {
 		t.Fatalf("XDPFilterMarker metadata = %#v", filter)
 	}
 	if !bodyNotValidated {
@@ -807,12 +807,12 @@ func TestListPackagesReportsFilesSelectedByBuildContext(t *testing.T) {
 	directory := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.XDPAction { return 2 }
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 		"tagged.go": `//go:build ruraq_selected
 package app
 import "ruraq.dev"
-func Tagged(_ *ruraq.XDP) ruraq.XDPAction { return 1 }
+func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
 `,
 	})
 	packages, err := newCompiler().ListPackages(directory, []string{"."}, nil)

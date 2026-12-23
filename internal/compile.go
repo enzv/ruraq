@@ -78,17 +78,22 @@
 //
 // Common entries include:
 //
-//   - XDP: func(*ruraq.XDP) ruraq.XDPAction, section xdp.
-//   - TC classifier: func(*ruraq.TC) ruraq.TCAction, section classifier.
+//   - XDP: func(*ruraq.XDP) ruraq.Verdict, section xdp.
+//   - TC classifier: func(*ruraq.TC) ruraq.Verdict, section classifier.
 //   - Tracepoint: func(*ruraq.Tracepoint), section tracepoint.
 //   - Raw syscall tracepoint: func(*ruraq.RawTracepoint), section
 //     raw_tp/sys_enter.
 //   - BPF syscall: func(*ruraq.Syscall) error, section syscall.
 //
-// Observation hooks return no value. XDP, TC, TCX, Netkit, flow-dissector, socket, and
-// Netfilter hooks return their defined verdict types. Ordinary cgroup policy hooks
-// return bool. LSM and fmod_ret hooks return error; their errors must be nil or
-// [syscall.Errno].
+// Observation hooks return no value. XDP, TC, TCX, Netkit, socket, Netfilter, and
+// cgroup verdict hooks return [ruraq.Verdict], validated at compile time against the
+// enclosing hook's allowed verdict set and lowered to the Linux kernel ABI integer.
+// Flow-dissector hooks return bool (true lowers to BPF_OK, false to BPF_DROP).
+// Cgroup congestion and bind-capability modifiers are expressed via
+// [ruraq.CgroupSKB.ReportCongestion] and [ruraq.SockAddr.BypassCap]. LSM and fmod_ret
+// hooks return error; their errors must be nil or [syscall.Errno].
+//
+// Programmatic ahead-of-time compilation uses [ruraq.Compile] with [ruraq.Options].
 //
 // Contracts sharing an opaque context type are disambiguated by a //ruraq:section
 // directive specifying the ELF section. The complete inventory of active program
@@ -151,7 +156,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -258,6 +262,10 @@ func verifyInterfaceCallTargetEdgesIR(module *ModuleIR) error {
 			for _, instruction := range block.Instructions {
 				if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil ||
 					!instruction.Call.IsInvoke || len(instruction.Call.ExternalTargets) != 0 || fnvReceiver(instruction) != nil {
+					continue
+				}
+				if instruction.Call.Method != nil && instruction.Call.Method.Name() == "Write" &&
+					isKernelSocketPointerType(objectConcreteValueType(module, function, instruction.Call.Value), module.SourcePackagePath) {
 					continue
 				}
 				call := instruction.Call
@@ -3043,26 +3051,73 @@ func (contract programContract) observes() bool {
 	return contract.returns == returnZero
 }
 
+const (
+	verdictDrop     int64 = 0
+	verdictPass     int64 = 1
+	verdictNext     int64 = 2
+	verdictTx       int64 = 3
+	verdictRedirect int64 = 4
+	verdictAborted  int64 = 5
+)
+
+// verdictABIMap maps each allowed Go ruraq.Verdict constant value to its Linux
+// kernel ABI integer for this hook contract.
+func (contract programContract) verdictABIMap() map[int64]int32 {
+	switch contract.kind {
+	case ebpf.XDP:
+		return map[int64]int32{
+			verdictAborted:  0,
+			verdictDrop:     1,
+			verdictPass:     2,
+			verdictTx:       3,
+			verdictRedirect: 4,
+		}
+	case ebpf.SchedCLS, ebpf.SchedACT:
+		switch contract.returns {
+		case returnTCX, returnNetkit:
+			return map[int64]int32{
+				verdictNext:     -1,
+				verdictPass:     0,
+				verdictDrop:     2,
+				verdictRedirect: 7,
+			}
+		}
+		return map[int64]int32{
+			verdictPass:     0,
+			verdictDrop:     2,
+			verdictRedirect: 7,
+		}
+	case ebpf.Netfilter:
+		return map[int64]int32{
+			verdictDrop: 0,
+			verdictPass: 1,
+		}
+	case ebpf.SkSKB, ebpf.SkMsg:
+		if contract.returns == returnSocketVerdict {
+			return map[int64]int32{
+				verdictDrop: 0,
+				verdictPass: 1,
+			}
+		}
+	}
+	switch contract.returns {
+	case returnCgroupAllowDeny, returnCgroupEgress, returnCgroupBind:
+		return map[int64]int32{
+			verdictDrop: 0,
+			verdictPass: 1,
+		}
+	}
+	return nil
+}
+
 // verdictType names the public Go type independently of the kernel result width.
 func (contract programContract) verdictType() string {
 	switch contract.kind {
-	case ebpf.XDP:
-		return "XDPAction"
-	case ebpf.SchedCLS, ebpf.SchedACT:
-		switch contract.returns {
-		case returnTCX:
-			return "TCXAction"
-		case returnNetkit:
-			return "NetkitAction"
-		}
-		return "TCAction"
-	case ebpf.Netfilter:
-		return "NetfilterAction"
-	case ebpf.FlowDissector:
-		return "FlowVerdict"
+	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter:
+		return "Verdict"
 	case ebpf.SkSKB, ebpf.SkMsg:
 		if contract.returns == returnSocketVerdict {
-			return "SKAction"
+			return "Verdict"
 		}
 	}
 	return ""
@@ -3080,9 +3135,11 @@ func (contract programContract) entryResult() string {
 		return "ruraq." + name
 	}
 	switch contract.returns {
-	case returnCgroupEgress, returnCgroupBind:
-		return "bool or ruraq.CgroupVerdict"
-	case returnCgroupAllowDeny, returnSocketVerdict:
+	case returnFlowDissector:
+		return "bool"
+	case returnCgroupAllowDeny, returnCgroupEgress, returnCgroupBind:
+		return "bool or ruraq.Verdict"
+	case returnSocketVerdict:
 		return "bool"
 	case returnSocketFilter, returnStreamParser:
 		return "int"
@@ -3098,9 +3155,11 @@ func (contract programContract) acceptsResult(result types.Type, path string) bo
 		return isRURAQType(result, path, name)
 	}
 	switch contract.returns {
-	case returnCgroupEgress, returnCgroupBind:
-		return types.Identical(result, types.Typ[types.Bool]) || isRURAQType(result, path, "CgroupVerdict")
-	case returnCgroupAllowDeny, returnSocketVerdict:
+	case returnFlowDissector:
+		return types.Identical(result, types.Typ[types.Bool])
+	case returnCgroupAllowDeny, returnCgroupEgress, returnCgroupBind:
+		return types.Identical(result, types.Typ[types.Bool]) || isRURAQType(result, path, "Verdict")
+	case returnSocketVerdict:
 		return types.Identical(result, types.Typ[types.Bool])
 	case returnSocketFilter, returnStreamParser:
 		return types.Identical(result, types.Typ[types.Int])
@@ -3182,8 +3241,9 @@ type mapDirectiveBinding struct {
 	varObj *types.Var
 	lru    bool
 	perCPU bool
-	hasMax bool
-	maxVal uint32
+	queue  bool
+	perf   bool
+	bloom  bool
 	pos    token.Pos
 }
 
@@ -3763,7 +3823,7 @@ func parseMapDirective(
 		return mapDirectiveBinding{}, sourceError(fset, valueSpec.Pos(), "ruraq:map target is not a package-level variable")
 	}
 	if len(args) != 1 || args[0].Arg == "" {
-		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, max=<N>)")
+		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom)")
 	}
 	binding := mapDirectiveBinding{varObj: varObj, pos: pos}
 	for _, tokenStr := range strings.Split(args[0].Arg, ",") {
@@ -3778,49 +3838,61 @@ func parseMapDirective(
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"percpu\"")
 			}
 			binding.perCPU = true
+		case tokenStr == "queue":
+			if binding.queue {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"queue\"")
+			}
+			binding.queue = true
+		case tokenStr == "perf":
+			if binding.perf {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"perf\"")
+			}
+			binding.perf = true
+		case tokenStr == "bloom":
+			if binding.bloom {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"bloom\"")
+			}
+			binding.bloom = true
 		case strings.HasPrefix(tokenStr, "max="):
-			if binding.hasMax {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"max\"")
-			}
-			raw := strings.TrimPrefix(tokenStr, "max=")
-			parsed, err := strconv.ParseUint(raw, 10, 32)
-			if err != nil || parsed == 0 {
-				return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map max=%q must be a positive 32-bit integer", raw))
-			}
-			binding.hasMax = true
-			binding.maxVal = uint32(parsed)
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> is not supported; declare capacity in Go syntax with make(..., N) or [N]T")
 		default:
 			return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map unknown or unsupported option %q", tokenStr))
 		}
 	}
 
 	// Validate option compatibility against the variable's declared Go type.
-	srcPkg := &sourcePackage{Package: &packages.Package{Fset: fset, TypesInfo: typesInfo, Types: pkgTypes}}
 	typ := types.Unalias(varObj.Type())
 	switch u := typ.(type) {
 	case *types.Map:
+		if binding.queue || binding.perf {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map queue and perf are only valid on channel declarations")
+		}
+		if binding.bloom {
+			if binding.lru || binding.perCPU {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map bloom cannot be combined with lru or percpu")
+			}
+			if !isEmptyStructType(u.Elem()) {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map bloom requires a set map type map[V]struct{}")
+			}
+		}
 		if isKernelTaskPointerType(u.Key(), ruraqPackagePath) {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on task storage maps")
 		}
-		if _, isInnerMap := types.Unalias(u.Elem()).(*types.Map); isInnerMap {
-			if binding.lru || binding.perCPU {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru and percpu are not supported on hash-of-maps")
-			}
+		if isNetipPrefixType(u.Key()) {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on LPM trie maps")
 		}
-		if binding.hasMax && len(valueSpec.Values) == 1 {
-			if _, hasCap := resourceCapacity(valueSpec.Values[0], srcPkg); hasCap {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> cannot be combined with a capacity in make")
-			}
+		if isNetInterfaceType(u.Elem()) || isNetConnType(u.Elem()) {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on redirection maps")
+		}
+		if _, isInnerMap := types.Unalias(u.Elem()).(*types.Map); isInnerMap {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on hash-of-maps")
 		}
 	case *types.Array:
 		if u.Len() <= 0 {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a positive-length array")
 		}
-		if binding.hasMax {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> cannot be used on a fixed-size array [N]V")
-		}
-		if binding.lru {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru is not supported on array maps")
+		if binding.lru || binding.queue || binding.perf || binding.bloom {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map only percpu is supported on array maps")
 		}
 		elem := types.Unalias(u.Elem())
 		if _, isSig := elem.(*types.Signature); isSig {
@@ -3829,14 +3901,18 @@ func parseMapDirective(
 		if _, isMap := elem.(*types.Map); isMap {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on array-of-maps")
 		}
-	case *types.Chan:
-		if binding.lru || binding.perCPU {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru and percpu are not supported on channels")
+		if isNetInterfaceType(elem) || isNetConnType(elem) {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on redirection arrays")
 		}
-		if binding.hasMax && len(valueSpec.Values) == 1 {
-			if _, hasCap := resourceCapacity(valueSpec.Values[0], srcPkg); hasCap {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> cannot be combined with a capacity in make")
-			}
+	case *types.Chan:
+		if binding.lru || binding.perCPU || binding.bloom {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru, percpu, and bloom are not supported on channels")
+		}
+		if binding.queue && binding.perf {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map queue and perf cannot be combined")
+		}
+		if u.Dir() == types.RecvOnly {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map cannot be used on receive-only channels")
 		}
 	default:
 		return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map is only valid on native Go map, array, or channel declarations (got %s)", varObj.Type()))
@@ -4163,8 +4239,8 @@ func inferProgramForFunction(context, section string, function *types.Func, pack
 	}
 	if section == "" && context == "CgroupSKB" {
 		signature, ok := function.Type().(*types.Signature)
-		if ok && signature.Results().Len() == 1 && isRURAQType(signature.Results().At(0).Type(), packagePath, "CgroupVerdict") {
-			if contract, exists := contractByID(contractCgroupSKBEgress); exists {
+		if ok && signature.Results().Len() == 1 && isRURAQType(signature.Results().At(0).Type(), packagePath, "Verdict") {
+			if contract, exists := contractByID(contractCgroupSKBIngress); exists {
 				return contract, nil
 			}
 		}

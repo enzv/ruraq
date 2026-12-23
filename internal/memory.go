@@ -252,6 +252,12 @@ func (b *backend) lowerFieldAddrIR(address *InstructionIR) error {
 			return nil
 		}
 	}
+	if address.FieldIdx == 0 && isKernelSocketPointerType(address.Type, b.packagePath) {
+		if err := b.loadIR(address.Args[0], asm.R0); err != nil {
+			return err
+		}
+		return b.storeIR(address.ID, asm.R0)
+	}
 	base := b.irValue(address.Args[0])
 	if base == nil || b.analysis == nil || !b.analysis.hasAddressPointerIR(base, address, 1) {
 		return FormatError("field access requires proven local or global storage")

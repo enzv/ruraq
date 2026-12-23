@@ -918,7 +918,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if _, isKptr := kptrElementType(pointer.Elem(), packagePath); isKptr {
 				return reject(rejectProof, fmt.Sprintf("Kptr: local stack slot or value copy of %s is not supported; use a persistent slot by pointer", pointer.Elem()))
 			}
-			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isChannelType(pointer.Elem()) {
+			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isNetInterfaceType(pointer.Elem()) {
 				return reject(rejectImplementation, "local allocation of this type")
 			}
 		}
@@ -2356,6 +2356,13 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 		}
 		if len(seen) == 0 {
+			if module != nil && module.Ownership != nil {
+				if plan := module.Ownership.FunctionIRs[function]; plan != nil {
+					if _, handled := plan.call(instruction); handled {
+						return nil
+					}
+				}
+			}
 			return semanticError(fset, instruction.Position, rejectProof, "interface call has no statically resolved IR target")
 		}
 		return nil
@@ -2394,7 +2401,7 @@ func validateSemanticKernelSocketExecutionIR(callee objectCallee, packagePath st
 			symbols = []string{"bpf_ksock_release"}
 		}
 	} else if method, elementType, ok := resolveKptrMethodIR(callee, packagePath); ok &&
-		method == kptrMethodAcquire && isContextType(elementType, packagePath, "KernelSocket") {
+		method == kptrMethodAcquire && isKernelSocketPointerType(types.NewPointer(elementType), packagePath) {
 		symbols = []string{"bpf_ksock_acquire"}
 	}
 	if len(symbols) == 0 {
@@ -2664,6 +2671,11 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 			backingEnd: exactRange(big.NewInt(layout.offset + layout.capacity)),
 		}, true
 	}
+	if value.Kind == ValParam {
+		if proof, ok := analysis.parameterSliceProofsIR[value]; ok && proof.backing != NoValue {
+			return proof, true
+		}
+	}
 	if value.Def == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -2672,6 +2684,29 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 	}
 	if proof, ok := analysis.dynamicPhiSlicesIR[value.Def]; ok {
 		return proof, true
+	}
+	if value.Def.Operation == IROpSlice && len(value.Def.Args) > 0 {
+		low := function.Value(NoValue)
+		if len(value.Def.Args) > 1 {
+			low = function.Value(value.Def.Args[1])
+		}
+		lowZero := low == nil
+		if !lowZero {
+			if c, ok := constantInt64ValueIR(low); ok && c == 0 {
+				lowZero = true
+			}
+		}
+		if lowZero {
+			if base, ok := semanticStaticSliceValueProofIR(function, function.Value(value.Def.Args[0]), analysis, visiting); ok &&
+				base.backing != NoValue && base.length.max != nil {
+				base.length.min = new(big.Int)
+				if analysis.dynamicSliceBoundsIR == nil {
+					analysis.dynamicSliceBoundsIR = make(map[*InstructionIR]dynamicSliceProofIR)
+				}
+				analysis.dynamicSliceBoundsIR[value.Def] = base
+				return base, true
+			}
+		}
 	}
 	if value.Def.Operation == IROpPhi {
 		proof, ok := semanticStaticSlicePhiProofIR(function, value.Def, analysis, visiting)
@@ -2978,6 +3013,22 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		}
 		return analysis.rangeBeforeIR(returned, id)
 	}
+	if isRURAQType(result.Type, packagePath, "Verdict") {
+		abiMap := contract.verdictABIMap()
+		if len(abiMap) == 0 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not return ruraq.Verdict", contract.section))
+		}
+		values, ok := reachingVerdictsIR(function, returned.Args[0], rangeAtReturn, packagePath, make(map[ValueID]bool))
+		if !ok || len(values) == 0 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s verdict is not statically proven to be a valid ruraq.Verdict for this hook", contract.section))
+		}
+		for v := range values {
+			if _, allowed := abiMap[v]; !allowed {
+				return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not support ruraq.Verdict value %d", contract.section, v))
+			}
+		}
+		return nil
+	}
 	switch contract.returns {
 	case returnLSMMac:
 		priorIndex := len(function.Params) - 1
@@ -3000,49 +3051,118 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.section))
 		}
 	case returnFlowDissector:
-		if result.Kind != ValConst || result.Const == nil {
-			return semanticError(fset, position, rejectTarget, "flow dissector result must be a known parse or rejection verdict")
+		if result.Kind != ValConst || result.Const == nil || result.Const.Kind() != constant.Bool {
+			return semanticError(fset, position, rejectTarget, "flow dissector result must be a constant bool (true or false)")
 		}
-		verdict, _ := constant.Int64Val(result.Const)
-		if verdict != 0 && verdict != 2 {
-			return semanticError(fset, position, rejectTarget, "flow dissector result must be FlowParsed or FlowReject")
-		}
-		if verdict == 0 && !flowKeysSetBeforeIR(returned, blocks, packagePath) {
+		if constant.BoolVal(result.Const) && !flowKeysSetBeforeIR(returned, blocks, packagePath) {
 			return semanticError(fset, position, rejectProof, "successful flow dissection requires a proven SetIPv4Flow call")
-		}
-	case returnTCX, returnNetkit:
-		if result.Def != nil && result.Def.Operation == IROpCall && semanticTCContextRedirectIR(result.Def.Call, packagePath) {
-			return nil
-		}
-		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.min == nil || bounds.max == nil || !bounds.min.IsInt64() || !bounds.max.IsInt64() {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be one of -1, 0, 2, or 7", contract.section))
-		}
-		minVal, maxVal := bounds.min.Int64(), bounds.max.Int64()
-		for value := minVal; value <= maxVal; value++ {
-			if value != -1 && value != 0 && value != 2 && value != 7 {
-				return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven to be one of -1, 0, 2, or 7", contract.section))
-			}
 		}
 	case returnSocketFilter:
 		bounds := rangeAtReturn(returned.Args[0])
 		if bounds.min == nil || bounds.min.Sign() < 0 {
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be proven non-negative", contract.section))
 		}
-	case returnCgroupAllowDeny, returnSocketVerdict:
+	case returnCgroupAllowDeny, returnSocketVerdict, returnCgroupEgress, returnCgroupBind:
 		bounds := rangeAtReturn(returned.Args[0])
 		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 1 {
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.section))
-		}
-	case returnCgroupEgress, returnCgroupBind:
-		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 3 {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 3]", contract.section))
 		}
 	case returnStreamParser, returnFmodret, returnAny:
 		// Any scalar value of the entry result type is permitted.
 	}
 	return nil
+}
+
+func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool) (map[int64]bool, bool) {
+	if function == nil || id == NoValue || visiting[id] {
+		return nil, true
+	}
+	val := function.Value(id)
+	if val == nil {
+		return nil, false
+	}
+	if val.Kind == ValConst && val.Const != nil {
+		if v, ok := constant.Int64Val(val.Const); ok {
+			return map[int64]bool{v: true}, true
+		}
+		return nil, false
+	}
+	if val.Def == nil {
+		return nil, false
+	}
+	visiting[id] = true
+	defer delete(visiting, id)
+	switch val.Def.Operation {
+	case IROpPhi:
+		out := make(map[int64]bool)
+		for _, edge := range val.Def.PhiEdges {
+			sub, ok := reachingVerdictsIR(function, edge.Value, rangeAtReturn, packagePath, visiting)
+			if !ok {
+				return nil, false
+			}
+			for v := range sub {
+				out[v] = true
+			}
+		}
+		return out, len(out) > 0
+	case IROpCall:
+		if val.Def.Call != nil {
+			ext := val.Def.Call.ExternalFunction()
+			if semanticTCContextRedirectIR(val.Def.Call, packagePath) || isXDPContextRedirect(ext, packagePath) {
+				return map[int64]bool{verdictRedirect: true, verdictDrop: true}, true
+			}
+			if isSKContextRedirect(ext, packagePath) {
+				return map[int64]bool{verdictPass: true, verdictDrop: true}, true
+			}
+			if op, ok := resolveMapOperationIR(ext, packagePath); ok && op.op == mapOpRedirect {
+				out := map[int64]bool{verdictRedirect: true}
+				if len(val.Def.Call.Args) >= 3 {
+					sub, subOK := reachingVerdictsIR(function, val.Def.Call.Args[2], rangeAtReturn, packagePath, visiting)
+					if !subOK {
+						return nil, false
+					}
+					for v := range sub {
+						out[v] = true
+					}
+				}
+				return out, true
+			}
+			if val.Def.Call.StaticCallee != nil {
+				callee := val.Def.Call.StaticCallee
+				out := make(map[int64]bool)
+				for _, blk := range callee.Blocks {
+					for _, inst := range blk.Instructions {
+						if inst.Operation == IROpReturn && len(inst.Args) == 1 {
+							sub, ok := reachingVerdictsIR(callee, inst.Args[0], nil, packagePath, make(map[ValueID]bool))
+							if !ok {
+								return nil, false
+							}
+							for v := range sub {
+								out[v] = true
+							}
+						}
+					}
+				}
+				if len(out) > 0 {
+					return out, true
+				}
+			}
+		}
+	}
+	if rangeAtReturn != nil {
+		bounds := rangeAtReturn(id)
+		if bounds.min != nil && bounds.max != nil && bounds.min.IsInt64() && bounds.max.IsInt64() {
+			lo, hi := bounds.min.Int64(), bounds.max.Int64()
+			if lo >= 0 && hi <= verdictAborted {
+				out := make(map[int64]bool, hi-lo+1)
+				for v := lo; v <= hi; v++ {
+					out[v] = true
+				}
+				return out, true
+			}
+		}
+	}
+	return nil, false
 }
 
 func flowKeysSetBeforeIR(returned *InstructionIR, blocks []*BlockIR, packagePath string) bool {
@@ -3105,7 +3225,20 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			return true, rejectProof, err
 		}
 		return true, rejectImplementation, FormatError("log/slog.%s is outside the supported logging subset", external.Name)
-	case exactContractContextBackground:
+	case exactContractContextBackground, exactContractNetUDPAddr, exactContractPtraceRegsPC:
+		return true, rejectProof, nil
+	case exactContractRuntimeCallers:
+		if len(call.Args) != 2 {
+			return true, rejectProof, FormatError("runtime.Callers requires (skip, pcs) arguments")
+		}
+		if skip, ok := constantInt64IR(function, call.Args[0]); !ok || skip != 0 {
+			return true, rejectProof, FormatError("runtime.Callers skip must be compile-time constant 0 in eBPF")
+		}
+		pcsVal := function.Value(call.Args[1])
+		layout, hasLayout := staticSliceLayoutOfIR(function, pcsVal, make(map[ValueID]bool))
+		if !hasLayout || layout.backing == NoValue || layout.length <= 0 {
+			return true, rejectProof, FormatError("runtime.Callers requires a fixed-size local stack-backed []uintptr slice")
+		}
 		return true, rejectProof, nil
 	case exactContractNetip:
 		return true, rejectProof, validateNetipCall(instruction)
@@ -3647,6 +3780,7 @@ func validateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *typ
 		return nil
 	}
 	positions := make([]token.Pos, 0)
+	var fusedLPMPositions []token.Pos
 	for _, block := range irFunction.Blocks {
 		if block == nil {
 			continue
@@ -3654,14 +3788,20 @@ func validateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *typ
 		for _, instruction := range block.Instructions {
 			if instruction != nil && instruction.Position.IsValid() {
 				positions = append(positions, instruction.Position)
+				if instruction.Operation == IROpLookup && len(instruction.Args) >= 2 {
+					if keyVal := irFunction.Value(instruction.Args[1]); keyVal != nil && isNetipAddrType(keyVal.Type) {
+						fusedLPMPositions = append(fusedLPMPositions, instruction.Position)
+					}
+				}
 			}
 		}
 	}
 	sort.Slice(positions, func(i, j int) bool { return positions[i] < positions[j] })
-	return validateReachableSourceLoops(fset, function, info, positions)
+	sort.Slice(fusedLPMPositions, func(i, j int) bool { return fusedLPMPositions[i] < fusedLPMPositions[j] })
+	return validateReachableSourceLoops(fset, function, info, positions, fusedLPMPositions)
 }
 
-func validateReachableSourceLoops(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, positions []token.Pos) error {
+func validateReachableSourceLoops(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, positions, fusedLPMPositions []token.Pos) error {
 	var validationErr error
 	ast.Inspect(function.Body, func(node ast.Node) bool {
 		if node == nil || validationErr != nil {
@@ -3673,6 +3813,9 @@ func validateReachableSourceLoops(fset *token.FileSet, function *ast.FuncDecl, i
 		message := ""
 		switch node := node.(type) {
 		case *ast.ForStmt:
+			if hasReachableSourcePosition(node, fusedLPMPositions) {
+				return true
+			}
 			if _, ok := planSourceLoop(node, info, function.Body); !ok {
 				message = "cannot prove loop termination for this for-loop form"
 			}

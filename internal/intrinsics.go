@@ -667,8 +667,12 @@ func isCurrentCommIntrinsic(function *ExternalFunc, packagePath string) bool {
 }
 
 func isCommType(typ types.Type) bool {
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "ruraq.dev" && named.Obj().Name() == "Comm"
+	arr, ok := types.Unalias(typ).(*types.Array)
+	if !ok || arr.Len() != 16 {
+		return false
+	}
+	basic, ok := types.Unalias(arr.Elem()).(*types.Basic)
+	return ok && basic.Kind() == types.Uint8
 }
 
 func (b *backend) lowerCurrentComm(call *InstructionIR) error {
@@ -805,13 +809,14 @@ func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 		isCurrentCommIntrinsic(function, packagePath) ||
 		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
 		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
+		isCgroupReportCongestion(function, packagePath) || isCgroupBypassCap(function, packagePath) ||
 		isNetfilterPacketLenIntrinsic(function, packagePath) ||
 		isProbeRead ||
 		isXDPAdjustIntrinsic(function, packagePath) ||
 		isDynamicObjectIntrinsicIR(objectCalleeFromExternal(function), packagePath) ||
 		isFileReaderIntrinsic(function, packagePath) ||
 		isResourceMethodIR(function, packagePath) ||
-		isTCContextRedirect(function, packagePath) || kernelOperation ||
+		isTCContextRedirect(function, packagePath) || isXDPContextRedirect(function, packagePath) || isSKContextRedirect(function, packagePath) || kernelOperation ||
 		isRawTracepointScalar(function, packagePath) || contextFieldReadIntrinsic(function, packagePath) ||
 		isIPv4FlowWrite(function, packagePath)
 }
@@ -879,6 +884,40 @@ func isSyncMutex(function *ExternalFunc) bool {
 		receiver = types.Unalias(pointer.Elem())
 	}
 	return isSyncMutexType(receiver)
+}
+
+func isCgroupReportCongestion(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "ReportCongestion") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "CgroupSKB") &&
+		function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 0
+}
+
+func isCgroupBypassCap(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "BypassCap") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "SockAddr") &&
+		function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 0
+}
+
+func isXDPContextRedirect(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "Redirect") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "XDP") &&
+		function.Signature.Params().Len() == 1 && isNetInterfaceType(function.Signature.Params().At(0).Type()) &&
+		function.Signature.Results().Len() == 1 && isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
+}
+
+func isSKContextRedirect(function *ExternalFunc, packagePath string) bool {
+	if !isIntrinsicExternal(function, packagePath, "Redirect") || function.Signature == nil || function.Signature.Recv() == nil {
+		return false
+	}
+	recv := function.Signature.Recv().Type()
+	if !isContextType(recv, packagePath, "SKSKB") && !isContextType(recv, packagePath, "SocketMessage") {
+		return false
+	}
+	return function.Signature.Params().Len() == 2 &&
+		isNetConnType(function.Signature.Params().At(0).Type()) &&
+		isBool(function.Signature.Params().At(1).Type()) &&
+		function.Signature.Results().Len() == 1 &&
+		isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
 }
 
 func isIPv4FlowWrite(function *ExternalFunc, packagePath string) bool {
@@ -1385,6 +1424,7 @@ func (b *backend) lowerRedirect(call *InstructionIR) error {
 	}
 	b.normalize(registers[0], parameterType)
 	b.emit(asm.Mov.Imm(registers[1], 0), kernelHelperInstruction(asm.FnRedirect))
+	b.abiVerdictValues[call.ID] = true
 	return b.storeIntrinsicCall(call, currentBPF.helper.resultRegister)
 }
 
@@ -2012,6 +2052,7 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelHelperCall(asm.FnPerfEventOutput, "FnPerfEventOutput"),
 	kernelHelperCall(asm.FnTailCall, "FnTailCall"),
 	kernelHelperCall(asm.FnRedirect, "FnRedirect"),
+	kernelHelperCall(asm.FnGetStack, "FnGetStack"),
 	kernelHelperCall(asm.FnRedirectMap, "FnRedirectMap"),
 	kernelHelperCall(asm.FnSkRedirectMap, "FnSkRedirectMap"),
 	kernelHelperCall(asm.FnSkRedirectHash, "FnSkRedirectHash"),
@@ -2054,8 +2095,17 @@ func resolveKernelResourceType(typ types.Type, packagePath string) (kernelResour
 		unaliased = types.Unalias(ptr.Elem())
 	}
 	named, ok := unaliased.(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath {
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
 		return kernelResourceContract{}, false
+	}
+	if named.Obj().Pkg().Path() == "net" && (named.Obj().Name() == "UDPConn" || named.Obj().Name() == "conn") {
+		return lookupKernelResourceContract("KernelSocket")
+	}
+	if named.Obj().Pkg().Path() != packagePath {
+		return kernelResourceContract{}, false
+	}
+	if named.Obj().Name() == "kernelSocket" {
+		return lookupKernelResourceContract("KernelSocket")
 	}
 	return lookupKernelResourceContract(named.Obj().Name())
 }
@@ -2065,11 +2115,20 @@ func isOpaqueNonAllocatableType(typ types.Type, packagePath string) (string, boo
 		return "", false
 	}
 	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath {
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return "", false
+	}
+	if named.Obj().Pkg().Path() == "net" && named.Obj().Name() == "UDPConn" {
+		return "net.UDPConn", true
+	}
+	if named.Obj().Pkg().Path() == "golang.org/x/sys/unix" && named.Obj().Name() == "RawSockaddr" {
+		return "unix.RawSockaddr", true
+	}
+	if named.Obj().Pkg().Path() != packagePath {
 		return "", false
 	}
 	switch named.Obj().Name() {
-	case "KernelSocket", "Socket", "KernelSockaddr", "BinaryParameters", "kernelFile", "fileDynptr":
+	case "Socket", "BinaryParameters":
 		return named.Obj().Name(), true
 	default:
 		return "", false
@@ -2077,7 +2136,7 @@ func isOpaqueNonAllocatableType(typ types.Type, packagePath string) (string, boo
 }
 
 func isKernelFilePointerType(typ types.Type, packagePath string) bool {
-	return isNamedPointerType(typ, packagePath, "kernelFile")
+	return isNamedPointerType(typ, packagePath, "BinaryParameters") || isNamedPointerType(typ, packagePath, "kernelFile")
 }
 
 func isFileDynptrPointerType(typ types.Type, packagePath string) bool {
@@ -2101,13 +2160,16 @@ func isKernelSocketPointerType(typ types.Type, packagePath string) bool {
 	if typ == nil {
 		return false
 	}
+	if packagePath != "" && isNamedPointerType(typ, packagePath, "kernelSocket") {
+		return true
+	}
 	ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer)
 	if !ok {
 		return false
 	}
 	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
 	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "KernelSocket"
+		named.Obj().Pkg().Path() == "net" && (named.Obj().Name() == "UDPConn" || named.Obj().Name() == "conn")
 }
 
 func validateKernelContractCatalog() error {

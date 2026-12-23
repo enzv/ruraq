@@ -5,23 +5,23 @@ package testpkg
 
 import "ruraq.dev"
 
-func Bad(p *ruraq.XDP) ruraq.XDPAction { return ruraq.TCShot }
+func Bad(p *ruraq.XDP) ruraq.Verdict { return ruraq.Next }
 
 -- xdp-verdict-on-tc.go --
 package testpkg
 
 import "ruraq.dev"
 
-func Bad(p *ruraq.TC) ruraq.TCAction { return ruraq.XDPDrop }
+func Bad(p *ruraq.TC) ruraq.Verdict { return ruraq.Tx }
 
 -- raw-redirect-fallback.go --
 package testpkg
 
 import "ruraq.dev"
 
-func Bad(p *ruraq.XDP) ruraq.XDPAction {
-	var devices ruraq.DevMap
-	return devices.Redirect(0, uint32(1))
+func Bad(p *ruraq.XDP) ruraq.Verdict {
+	var cpus ruraq.CPUMap
+	return cpus.Redirect(0, uint32(1))
 }
 
 -- nonvoid-tracepoint.go --

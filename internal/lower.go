@@ -241,6 +241,9 @@ type backend struct {
 	coreEnabled             bool
 	globals                 *globalLayout
 	contextSlot             int16
+	cgroupFlagSlot          int16
+	abiVerdictValues        map[ValueID]bool
+	stackPopSlots           map[*InstructionIR]int16
 	callSymbolsIR           map[*FunctionIR]string
 	mapResources            map[string]mapResource
 	channels                *channelCompilation
@@ -626,6 +629,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		contract:                contract,
 		coreEnabled:             coreEnabled,
 		callSymbolsIR:           callSymbols,
+		abiVerdictValues:        make(map[ValueID]bool),
+		stackPopSlots:           make(map[*InstructionIR]int16),
 		functionPlan:            functionPlan,
 		functionPlans:           functionPlans,
 		fragmentReadAtStub:      fragmentReadAtStub,
@@ -718,6 +723,30 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			return nil, wrapSourceError(fset, functionIR.Pos, err)
 		}
 		b.randomScratchSlot = slot
+	}
+	if entry {
+		needsCgroupFlag := false
+		for _, blk := range functionIR.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst.Operation == IROpCall && inst.Call != nil {
+					ext := inst.Call.ExternalFunction()
+					if isCgroupReportCongestion(ext, packagePath) || isCgroupBypassCap(ext, packagePath) {
+						needsCgroupFlag = true
+						break
+					}
+				}
+			}
+			if needsCgroupFlag {
+				break
+			}
+		}
+		if needsCgroupFlag {
+			slot, err := b.allocate(4)
+			if err != nil {
+				return nil, wrapSourceError(fset, functionIR.Pos, err)
+			}
+			b.cgroupFlagSlot = slot
+		}
 	}
 	if !entry {
 		if !functionPlan.HasABI {
@@ -1226,7 +1255,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if b.functionPlan.Ownership != nil {
 					if op, hasOp := b.functionPlan.Ownership.call(callIR); hasOp {
 						switch op.Kind {
-						case dynamicObjectDialUDP, dynamicObjectKptrAcquire, dynamicObjectKptrSwap, dynamicObjectSocketWrite, dynamicObjectFileReadAt:
+						case dynamicObjectDialUDP, dynamicObjectSocketWrite, dynamicObjectFileReadAt:
 							var ptrOff, errOff int16
 							if tupleResultsHaveSameBlockExtractsIR(b.irFunction, callIR) {
 								if !sharedDynamicObjectTupleAllocated {
@@ -1544,6 +1573,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 			}
 			if instructionIR.Operation == IROpAlloc {
+				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.omittedIR[instructionIR] {
+					continue
+				}
 				allocationValue := b.irFunction.Value(instructionIR.ID)
 				_, capturedForAsync := async.capturedValues[allocationValue]
 				callbackAllocation := callbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.functionParameterIR)
@@ -1626,6 +1658,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 			}
 			if instructionIR.Operation == IROpSlice {
+				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.omittedIR[instructionIR] {
+					continue
+				}
 				sliceIR := instructionIR
 				sliceValueIR := b.irFunction.Value(sliceIR.ID)
 				if sliceValueIR == nil {
@@ -2249,6 +2284,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 	}
 	if b.contextSlot != 0 {
 		b.emit(asm.StoreMem(asm.R10, b.contextSlot, currentBPF.entry.argumentRegisters[0], asm.DWord))
+	}
+	if b.cgroupFlagSlot != 0 {
+		b.emit(asm.StoreImm(asm.R10, b.cgroupFlagSlot, 0, asm.Word))
 	}
 	if b.entry && b.contract.abiPlan != nil {
 		for _, param := range b.contract.abiPlan.params {
@@ -5445,10 +5483,24 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			} else {
 				b.emit(asm.Mov.Reg32(resultRegister, resultRegister), asm.Neg.Imm(resultRegister, 0))
 			}
+		} else if b.entry && b.contract.returns == returnFlowDissector {
+			// FlowDissector returns bool: true -> 0 (BPF_OK), false -> 2 (BPF_DROP).
+			b.normalize(resultRegister, types.Typ[types.Bool])
+			b.emit(asm.Xor.Imm(resultRegister, 1), asm.LSh.Imm(resultRegister, 1))
+		} else if b.entry && isRURAQType(result.Type, b.packagePath, "Verdict") {
+			if !b.abiVerdictValues[result.ID] {
+				b.emitVerdictABITranslation(resultRegister, result)
+			}
 		} else if b.entry && (b.contract.returns == returnSocketFilter || b.contract.returns == returnStreamParser) {
 			b.normalize(resultRegister, types.Typ[types.Int32])
 		} else {
 			b.normalize(resultRegister, result.Type)
+		}
+		if b.entry && b.cgroupFlagSlot != 0 {
+			b.emit(
+				asm.LoadMem(asm.R1, asm.R10, b.cgroupFlagSlot, asm.Word),
+				asm.Or.Reg(resultRegister, asm.R1),
+			)
 		}
 		if b.entry && b.asyncFailureFlag {
 			success := b.newLabel("async_admitted")
@@ -5466,6 +5518,54 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	default:
 		return FormatError("IR operation %d is not supported", instructionIR.Operation)
 	}
+}
+
+func (b *backend) emitVerdictABITranslation(reg asm.Register, result *ValueIR) {
+	abiMap := b.contract.verdictABIMap()
+	if len(abiMap) == 0 {
+		b.normalize(reg, types.Typ[types.Uint8])
+		return
+	}
+	if result != nil && result.Kind == ValConst && result.Const != nil {
+		if v, ok := constant.Int64Val(result.Const); ok {
+			if abiVal, exists := abiMap[v]; exists {
+				b.emit(asm.Mov.Imm(reg, abiVal))
+				return
+			}
+		}
+	}
+	identity := true
+	for goVal, abiVal := range abiMap {
+		if int64(abiVal) != goVal {
+			identity = false
+			break
+		}
+	}
+	if identity {
+		b.normalize(reg, types.Typ[types.Uint8])
+		return
+	}
+	keys := make([]int64, 0, len(abiMap))
+	for k := range abiMap {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	done := b.newLabel("verdict_done")
+	b.emit(asm.And.Imm32(reg, 0xff))
+	for i, k := range keys {
+		if i == len(keys)-1 {
+			b.emit(asm.Mov.Imm(reg, abiMap[k]))
+			break
+		}
+		next := b.newLabel("verdict_next")
+		b.emit(
+			asm.JNE.Imm(reg, int32(k), next),
+			asm.Mov.Imm(reg, abiMap[k]),
+			asm.Ja.Label(done),
+		)
+		b.mark(next)
+	}
+	b.mark(done)
 }
 
 func hasControlFlowCycleIR(blocks []*BlockIR) bool {
@@ -6972,6 +7072,26 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if contextFieldReadIntrinsic(calleeExt, b.packagePath) {
 		return b.lowerContextScalar(callIR)
 	}
+	if isCgroupReportCongestion(calleeExt, b.packagePath) {
+		if !b.entry || b.contract.returns != returnCgroupEgress {
+			return FormatError("CgroupSKB.ReportCongestion is only valid in cgroup_skb/egress programs")
+		}
+		if err := b.requireOriginalContext(callIR, "ReportCongestion"); err != nil {
+			return err
+		}
+		b.emit(asm.StoreImm(asm.R10, b.cgroupFlagSlot, 2, asm.Word))
+		return nil
+	}
+	if isCgroupBypassCap(calleeExt, b.packagePath) {
+		if !b.entry || b.contract.returns != returnCgroupBind {
+			return FormatError("SockAddr.BypassCap is only valid in cgroup/bind4 and cgroup/bind6 programs")
+		}
+		if err := b.requireOriginalContext(callIR, "BypassCap"); err != nil {
+			return err
+		}
+		b.emit(asm.StoreImm(asm.R10, b.cgroupFlagSlot, 2, asm.Word))
+		return nil
+	}
 	if isIPv4FlowWrite(calleeExt, b.packagePath) {
 		return b.lowerIPv4FlowWrite(callIR)
 	}
@@ -7326,10 +7446,6 @@ func (b *backend) emitErrnoFromSignedR0(dst asm.Register, prefix string) {
 }
 
 func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) error {
-	ptrOff, errOff, ok := b.tupleSlotsForIR(call)
-	if !ok {
-		return FormatError("Kptr.Acquire tuple storage was not allocated")
-	}
 	done := b.valueLabelIR(call.ID, "kptr_acq_done")
 	empty := b.valueLabelIR(call.ID, "kptr_acq_empty")
 	unavail := b.valueLabelIR(call.ID, "kptr_acq_unavail")
@@ -7366,15 +7482,13 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 		asm.LoadMem(asm.R1, asm.R0, 0, asm.DWord),
 		asm.JEq.Imm(asm.R1, 0, empty),
 		kfuncCall(op.Kfunc),
-		asm.StoreMem(asm.R10, ptrOff, asm.R0, asm.DWord),
+		asm.StoreMem(asm.R10, b.ksockScratch+8, asm.R0, asm.DWord),
 	)
 	if useRCU {
 		b.emit(kfuncCall("bpf_rcu_read_unlock"))
 	}
 	b.emit(
-		asm.LoadMem(asm.R0, asm.R10, ptrOff, asm.DWord),
-		asm.JEq.Imm(asm.R0, 0, unavail),
-		asm.StoreImm(asm.R10, errOff, int64(bpfErrorTagNil), asm.DWord),
+		asm.LoadMem(asm.R0, asm.R10, b.ksockScratch+8, asm.DWord),
 		asm.Ja.Label(done),
 	)
 
@@ -7382,22 +7496,10 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 	if useRCU {
 		b.emit(kfuncCall("bpf_rcu_read_unlock"))
 	}
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R0, int64(bpfSentinelErrEmpty), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R0, asm.DWord),
-		asm.Ja.Label(done),
-	)
-
 	b.mark(unavail)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R0, asm.DWord),
-	)
-
+	b.emit(asm.Mov.Imm(asm.R0, 0))
 	b.mark(done)
-	return nil
+	return b.storeIR(call.ID, asm.R0)
 }
 
 func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCall, isStore bool) error {
@@ -7449,44 +7551,22 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 			b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
 		}
 		b.mark(skipRel)
-		b.emit(asm.Mov.Imm(asm.R0, 0))
-		if err := b.storeIR(call.ID, asm.R0); err != nil {
-			return err
-		}
-		b.emit(asm.Ja.Label(done))
-
 		b.mark(unavail)
-		b.emit(asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord))
-		if err := b.storeIR(call.ID, asm.R0); err != nil {
-			return err
-		}
 		b.mark(done)
 		return nil
 	}
 
-	// Swap returns (old, nil) on success, (nil, ErrUnavailable) on lookup failure.
-	ptrOff, errOff, ok := b.tupleSlotsForIR(call)
-	if !ok {
-		return FormatError("Kptr tuple storage was not allocated")
-	}
-	b.emit(
-		asm.StoreMem(asm.R10, ptrOff, asm.R0, asm.DWord),
-		asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
-		asm.Ja.Label(done),
-	)
+	// Swap returns old *T (or nil on lookup failure).
+	b.emit(asm.Ja.Label(done))
 	b.mark(unavail)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R0, asm.DWord),
-	)
+	b.emit(asm.Mov.Imm(asm.R0, 0))
 	b.mark(done)
-	return nil
+	return b.storeIR(call.ID, asm.R0)
 }
 
 func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) error {
-	if op.BTF == nil || b.objectValueScratch == 0 || b.ksockScratch == 0 {
-		return FormatError("Kptr.Set is missing checked object metadata or scratch storage")
+	if op.BTF == nil || b.ksockScratch == 0 {
+		return FormatError("atomic.Pointer.Store(new(v)) is missing checked object metadata or scratch storage")
 	}
 	unavailable := b.valueLabelIR(call.ID, "kptr_set_unavailable")
 	allocated := b.valueLabelIR(call.ID, "kptr_set_allocated")
@@ -7498,10 +7578,11 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 	b.emit(asm.LoadImm(asm.R1, 0, asm.DWord))
 	b.coreRelocations = append(b.coreRelocations, coreRelocation{symbol: typeID, accessor: "0", kind: coreTypeIDLocal, targetType: op.BTF})
 	b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_new_impl"), asm.JEq.Imm(asm.R0, 0, unavailable), asm.StoreMem(asm.R10, b.ksockScratch+8, asm.R0, asm.DWord))
-	if err := b.materializeMapOperandIR(call.Call.Args[1], op.Object, b.objectValueScratch); err != nil {
+	// Copy initialized value from the local *T allocation into the newly allocated kernel object.
+	if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
 		return err
 	}
-	b.emit(asm.LoadMem(asm.R1, asm.R10, b.ksockScratch+8, asm.DWord), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(b.objectValueScratch)))
+	b.emit(asm.LoadMem(asm.R1, asm.R10, b.ksockScratch+8, asm.DWord))
 	if err := b.copyMemory(op.Object, asm.R2, asm.R1); err != nil {
 		return err
 	}
@@ -7522,17 +7603,16 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 		b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
 	}
 	b.mark(allocated)
-	b.emit(asm.Mov.Imm(asm.R0, 1), asm.Ja.Label(done))
+	b.emit(asm.Ja.Label(done))
 	b.mark(unavailable)
 	b.emit(asm.LoadMem(asm.R1, asm.R10, b.ksockScratch+8, asm.DWord), asm.JEq.Imm(asm.R1, 0, done))
 	if op.Kfunc != "" {
 		b.emit(kfuncCall(op.Kfunc))
 	} else {
-		b.emit(asm.Mov.Reg(asm.R1, asm.R1), asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
+		b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
 	}
-	b.emit(asm.Mov.Imm(asm.R0, 0))
 	b.mark(done)
-	return b.storeIR(call.ID, asm.R0)
+	return nil
 }
 
 func (b *backend) lowerKptrClearIR(call *InstructionIR, op dynamicObjectCall) error {
@@ -7581,8 +7661,30 @@ func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
 	connectFail := b.valueLabelIR(call.ID, "dial_connect_fail")
 	done := b.valueLabelIR(call.ID, "dial_done")
 
+	if len(call.Call.Args) != 3 {
+		return FormatError("net.DialUDP requires (network, laddr, raddr) arguments")
+	}
+	netVal := b.irFunction.Value(call.Call.Args[0])
+	if netVal == nil || netVal.Kind != ValConst || netVal.Const == nil || netVal.Const.Kind() != constant.String {
+		return FormatError("net.DialUDP network must be constant \"udp\", \"udp4\", or \"udp6\"")
+	}
+	netName := constant.StringVal(netVal.Const)
+	if netName != "udp" && netName != "udp4" && netName != "udp6" {
+		return FormatError("net.DialUDP network %q is unsupported; use \"udp\", \"udp4\", or \"udp6\"", netName)
+	}
+	laddrVal := b.irFunction.Value(call.Call.Args[1])
+	if laddrVal != nil && !laddrVal.IsNil() {
+		return FormatError("net.DialUDP laddr must be nil in eBPF")
+	}
+	raddrVal := b.irFunction.Value(call.Call.Args[2])
+	if raddrVal == nil || raddrVal.Def == nil || raddrVal.Def.Operation != IROpCall || raddrVal.Def.Call == nil ||
+		!isNetUDPAddrFromAddrPortIR(raddrVal.Def.Call.ExternalFunction()) || len(raddrVal.Def.Call.Args) != 1 {
+		return FormatError("net.DialUDP raddr must be constructed via net.UDPAddrFromAddrPort(addr)")
+	}
+	addrPortVal := b.irFunction.Value(raddrVal.Def.Call.Args[0])
+
 	// Validate address kind and populate bpf_ksock_create_opts.
-	if err := b.loadAggregateAddress(b.irFunction.Value(call.Call.Args[0]), asm.R1); err != nil {
+	if err := b.loadAggregateAddress(addrPortVal, asm.R1); err != nil {
 		return err
 	}
 	b.emit(
@@ -7613,7 +7715,7 @@ func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
 
 	// Build zeroed full union bpf_ksock_addr.
 	b.zeroMemory(addrOff, int(layout.addrUnionSize))
-	if err := b.loadAggregateAddress(b.irFunction.Value(call.Call.Args[0]), asm.R1); err != nil {
+	if err := b.loadAggregateAddress(addrPortVal, asm.R1); err != nil {
 		return err
 	}
 	b.emit(
@@ -7907,6 +8009,8 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		return err
 	}
 	b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
+	b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.root, 0, asm.DWord)
+	b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
 
 	// 3. Validate destination slice length; zero-length reads return (0, nil).
 	if err := b.loadSliceDescriptorIR(sliceVal, "len", asm.R2); err != nil {
@@ -7934,10 +8038,12 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		}
 		b.emit(asm.StoreMem(asm.R10, scratchDst, asm.R0, asm.DWord))
 
-		// 5. Reload file pointer and validate readable regular file via CO-RE.
+		// 5. Reload bprm->file pointer and validate readable regular file via CO-RE.
 		if err := b.loadIR(fileVal, asm.R1); err != nil {
 			return err
 		}
+		b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
+		b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.root, 0, asm.DWord)
 		b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
 
 		b.emitCoreFieldLoad(asm.R2, asm.R1, kernelFileProjection.root, 0, asm.Word)
@@ -9105,6 +9211,9 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 	for _, block := range b.irFunction.Blocks {
 		for _, instruction := range block.Instructions {
 			if b.analysis.omittedRangeInstrsIR[instruction] || instruction.ID == NoValue {
+				continue
+			}
+			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.omittedIR[instruction] {
 				continue
 			}
 			if instruction.Operation == IROpCall {

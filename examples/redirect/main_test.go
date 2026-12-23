@@ -46,14 +46,14 @@ func TestNative_FilterIngress(t *testing.T) {
 
 	var blocked ruraq.TC
 	blocked.Data = buildIPv4TCPFrame(8080)
-	if got := FilterIngress(&blocked); got != ruraq.TCShot {
-		t.Fatalf("FilterIngress(8080) = %v, want TCShot", got)
+	if got := FilterIngress(&blocked); got != ruraq.Drop {
+		t.Fatalf("FilterIngress(8080) = %v, want Drop", got)
 	}
 
 	var allowed ruraq.TC
 	allowed.Data = buildIPv4TCPFrame(443)
-	if got := FilterIngress(&allowed); got != ruraq.TCOK {
-		t.Fatalf("FilterIngress(443) = %v, want TCOK", got)
+	if got := FilterIngress(&allowed); got != ruraq.Pass {
+		t.Fatalf("FilterIngress(443) = %v, want Pass", got)
 	}
 }
 
@@ -76,16 +76,16 @@ func TestKernel_Redirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FilterIngress.Test(blocked): %v", err)
 	}
-	if ruraq.TCAction(ret) != ruraq.TCShot {
-		t.Fatalf("FilterIngress(8080) = %d, want TCShot (%d)", ret, ruraq.TCShot)
+	if ret != 2 {
+		t.Fatalf("FilterIngress(8080) = %d, want TC_ACT_SHOT (2)", ret)
 	}
 
 	ret, _, err = objs.FilterIngress.Test(buildIPv4TCPFrame(443))
 	if err != nil {
 		t.Fatalf("FilterIngress.Test(allowed): %v", err)
 	}
-	if ruraq.TCAction(ret) != ruraq.TCOK {
-		t.Fatalf("FilterIngress(443) = %d, want TCOK (%d)", ret, ruraq.TCOK)
+	if ret != 0 {
+		t.Fatalf("FilterIngress(443) = %d, want TC_ACT_OK (0)", ret)
 	}
 
 	if err := link.RawAttachProgram(link.RawAttachProgramOptions{

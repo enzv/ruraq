@@ -6,9 +6,9 @@
 // BTF trampolines (fentry and fexit) let Go programs instrument kernel
 // functions with minimal overhead while [ruraq.KernelType] and
 // [ruraq.FieldExists] preserve Compile-Once Run-Everywhere (CO-RE)
-// portability across kernel releases. This guide pairs them with
-// [ruraq.BloomFilter] for fast PID filtering and [ruraq.PerCPUHashMap]
-// for contention-free counters.
+// portability across kernel releases. This guide pairs them with a
+// native Bloom filter (//ruraq:map bloom) for fast PID filtering and a
+// per-CPU hash map for contention-free counters.
 //
 // # CO-RE type projection and kernel state
 //

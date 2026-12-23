@@ -11,10 +11,10 @@ type builtinRecord struct {
 	Kind  uint16
 }
 
-func CopyOverlappingRight(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyOverlappingRight(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint32{1, 2, 3, 4}
@@ -24,13 +24,13 @@ func CopyOverlappingRight(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], values[1])
 	binary.LittleEndian.PutUint32(pkt[12:16], values[2])
 	binary.LittleEndian.PutUint32(pkt[16:20], values[3])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyOverlappingLeft(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyOverlappingLeft(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint32{1, 2, 3, 4}
@@ -40,13 +40,13 @@ func CopyOverlappingLeft(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], values[1])
 	binary.LittleEndian.PutUint32(pkt[12:16], values[2])
 	binary.LittleEndian.PutUint32(pkt[16:20], values[3])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyOverlapAllRanges(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyOverlapAllRanges(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 56 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	arrayLength := binary.LittleEndian.Uint32(pkt[0:4])
@@ -56,7 +56,7 @@ func CopyOverlapAllRanges(ctx *ruraq.XDP) ruraq.XDPAction {
 	sourceEnd := binary.LittleEndian.Uint32(pkt[16:20])
 	if arrayLength > 8 || destinationStart > destinationEnd || destinationEnd > arrayLength ||
 		sourceStart > sourceEnd || sourceEnd > arrayLength {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [8]uint32{3, 20, 37, 54, 71, 88, 105, 122}
@@ -74,18 +74,18 @@ func CopyOverlapAllRanges(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[44:48], values[5])
 	binary.LittleEndian.PutUint32(pkt[48:52], values[6])
 	binary.LittleEndian.PutUint32(pkt[52:56], values[7])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyBoundedDynamicLength(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyBoundedDynamicLength(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint32(pkt[0])
 	if length > 3 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	destination := make([]uint32, length, 3)
 	source := []uint32{11, 22, 33}
@@ -100,13 +100,13 @@ func CopyBoundedDynamicLength(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(copied))
 	binary.LittleEndian.PutUint32(pkt[4:8], first)
 	binary.LittleEndian.PutUint32(pkt[8:12], second)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyAggregateElements(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyAggregateElements(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := [2]builtinRecord{{Value: 0x12345678, Kind: 0x3456}, {Value: 0xabcdef01, Kind: 0x2345}}
@@ -117,26 +117,26 @@ func CopyAggregateElements(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(destination[0].Kind))
 	binary.LittleEndian.PutUint32(pkt[12:16], destination[1].Value)
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(destination[1].Kind))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyZeroSizedElements(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyZeroSizedElements(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	destination := [3]struct{}{}
 	source := [2]struct{}{}
 	copied := copy(destination[:], source[:])
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(copied))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyNilSource(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyNilSource(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var source []uint32
@@ -145,43 +145,43 @@ func CopyNilSource(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(copied))
 	binary.LittleEndian.PutUint32(pkt[4:8], destination[0])
 	binary.LittleEndian.PutUint32(pkt[8:12], destination[1])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyNilDestination(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyNilDestination(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var destination []uint32
 	source := [2]uint32{7, 11}
 	copied := copy(destination, source[:])
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(copied))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func CopyBothNil(ctx *ruraq.XDP) ruraq.XDPAction {
+func CopyBothNil(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var destination, source []uint32
 	copied := copy(destination, source)
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(copied))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ClearNilMapNoop(ctx *ruraq.XDP) ruraq.XDPAction {
+func ClearNilMapNoop(ctx *ruraq.XDP) ruraq.Verdict {
 	clear(map[uint32]uint32(nil))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ClearOnlySliceLength(ctx *ruraq.XDP) ruraq.XDPAction {
+func ClearOnlySliceLength(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint32{11, 22, 33, 44}
@@ -190,18 +190,18 @@ func ClearOnlySliceLength(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], values[1])
 	binary.LittleEndian.PutUint32(pkt[8:12], values[2])
 	binary.LittleEndian.PutUint32(pkt[12:16], values[3])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ClearBoundedDynamicLength(ctx *ruraq.XDP) ruraq.XDPAction {
+func ClearBoundedDynamicLength(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint32(pkt[0])
 	if length > 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	values := [4]uint32{11, 22, 33, 44}
 	clear(values[:length])
@@ -210,13 +210,13 @@ func ClearBoundedDynamicLength(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], values[1])
 	binary.LittleEndian.PutUint32(pkt[12:16], values[2])
 	binary.LittleEndian.PutUint32(pkt[16:20], values[3])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ClearAggregateElements(ctx *ruraq.XDP) ruraq.XDPAction {
+func ClearAggregateElements(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]builtinRecord{{Value: 0x12345678, Kind: 0x3456}, {Value: 0xabcdef01, Kind: 0x2345}}
@@ -225,15 +225,15 @@ func ClearAggregateElements(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(values[0].Kind))
 	binary.LittleEndian.PutUint32(pkt[8:12], values[1].Value)
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(values[1].Kind))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 type signedScore int32
 
-func MinSignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
+func MinSignedValues(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := int32(binary.LittleEndian.Uint32(pkt[0:4]))
@@ -241,13 +241,13 @@ func MinSignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
 	third := int32(binary.LittleEndian.Uint32(pkt[8:12]))
 	result := min(first, second, third)
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(result))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MaxSignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
+func MaxSignedValues(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := int32(binary.LittleEndian.Uint32(pkt[0:4]))
@@ -255,13 +255,13 @@ func MaxSignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
 	third := int32(binary.LittleEndian.Uint32(pkt[8:12]))
 	result := max(first, second, third)
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(result))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MinUnsignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
+func MinUnsignedValues(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := binary.LittleEndian.Uint32(pkt[0:4])
@@ -269,13 +269,13 @@ func MinUnsignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
 	third := binary.LittleEndian.Uint32(pkt[8:12])
 	result := min(first, second, third)
 	binary.LittleEndian.PutUint32(pkt[12:16], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MaxUnsignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
+func MaxUnsignedValues(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := binary.LittleEndian.Uint32(pkt[0:4])
@@ -283,38 +283,38 @@ func MaxUnsignedValues(ctx *ruraq.XDP) ruraq.XDPAction {
 	third := binary.LittleEndian.Uint32(pkt[8:12])
 	result := max(first, second, third)
 	binary.LittleEndian.PutUint32(pkt[12:16], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MinNamedSignedValue(ctx *ruraq.XDP) ruraq.XDPAction {
+func MinNamedSignedValue(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := signedScore(int32(binary.LittleEndian.Uint32(pkt[0:4])))
 	second := signedScore(int32(binary.LittleEndian.Uint32(pkt[4:8])))
 	result := min(first, second)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(result))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MaxSingleValue(ctx *ruraq.XDP) ruraq.XDPAction {
+func MaxSingleValue(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[0:4])
 	result := max(value)
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MinArgumentsEvaluatedOnceInOrder(ctx *ruraq.XDP) ruraq.XDPAction {
+func MinArgumentsEvaluatedOnceInOrder(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	sequence := uint32(0)
@@ -324,24 +324,24 @@ func MinArgumentsEvaluatedOnceInOrder(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	result := max(record(1), record(2), record(3))
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StaticMinMixedConstants(ctx *ruraq.XDP) ruraq.XDPAction {
+func StaticMinMixedConstants(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := min(int32(5), 2, int32(-3))
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(result))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StaticMaxIotaConstants(ctx *ruraq.XDP) ruraq.XDPAction {
+func StaticMaxIotaConstants(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	const (
@@ -351,7 +351,7 @@ func StaticMaxIotaConstants(ctx *ruraq.XDP) ruraq.XDPAction {
 	)
 	const result = max(first, second, third)
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(result))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 type initializedRecord struct {
@@ -362,21 +362,21 @@ type initializedRecord struct {
 	}
 }
 
-func NewScalarZero(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewScalarZero(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := new(uint32)
 	binary.LittleEndian.PutUint32(pkt[0:4], *value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NewScalarAliasMutation(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewScalarAliasMutation(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	original := new(uint32)
@@ -384,39 +384,39 @@ func NewScalarAliasMutation(ctx *ruraq.XDP) ruraq.XDPAction {
 	*alias = binary.LittleEndian.Uint32(pkt[0:4])
 	result := *original + *alias
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NewAggregateZero(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewAggregateZero(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	record := new(initializedRecord)
 	result := record.Count + uint32(record.Detail.Kind) +
 		uint32(record.Detail.Flags[0]) + uint32(record.Detail.Flags[1])
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NewArrayIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewArrayIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := new([3]uint32)
 	values[2] = binary.LittleEndian.Uint32(pkt[0:4])
 	result := values[0] + values[1] + values[2]
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NewExpressionSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewExpressionSnapshot(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	seed := binary.LittleEndian.Uint32(pkt[0:4])
@@ -424,13 +424,13 @@ func NewExpressionSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	seed = 0
 	*value += 5
 	binary.LittleEndian.PutUint32(pkt[4:8], *value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NewAggregateExpressionSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewAggregateExpressionSnapshot(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	seed := binary.LittleEndian.Uint32(pkt[0:4])
@@ -449,7 +449,7 @@ func NewAggregateExpressionSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	result := record.Count + uint32(record.Detail.Kind) +
 		uint32(record.Detail.Flags[0]) + uint32(record.Detail.Flags[1])
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 //go:noinline
@@ -458,10 +458,10 @@ func newExpressionValue(evaluations *uint32, seed uint32) uint32 {
 	return seed + *evaluations
 }
 
-func NewExpressionEvaluatedOnce(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewExpressionEvaluatedOnce(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	seed := binary.LittleEndian.Uint32(pkt[0:4])
@@ -471,22 +471,22 @@ func NewExpressionEvaluatedOnce(ctx *ruraq.XDP) ruraq.XDPAction {
 	*value += 5
 	result := *value + evaluations*100
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NewPointerArgumentNilUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewPointerArgumentNilUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
-	return ruraq.XDPAction(newExpressionValue(nil, binary.LittleEndian.Uint32(pkt[0:4])))
+	return ruraq.Verdict(newExpressionValue(nil, binary.LittleEndian.Uint32(pkt[0:4])))
 }
 
-func NewLoopAllocationReset(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewLoopAllocationReset(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var sum uint32
@@ -496,20 +496,20 @@ func NewLoopAllocationReset(ctx *ruraq.XDP) ruraq.XDPAction {
 		sum += *value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func returnNewScalar() *uint32 {
 	return new(uint32)
 }
 
-func NewEscapingPointerUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
+func NewEscapingPointerUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := returnNewScalar()
 	binary.LittleEndian.PutUint32(pkt[0:4], *value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

@@ -16,11 +16,24 @@ import (
 )
 
 var (
-	blockedCIDRs = ruraq.LPMTrie[uint8]{MaxEntries: 1024}
+	blockedCIDRs = make(map[netip.Prefix]uint8, 1024)
 	backendMap   = make(map[uint32]uint32, 64)
 	//ruraq:map percpu
 	packetCounts [2]uint64 // 0 = pass, 1 = drop
 )
+
+func isBlocked(addr netip.Addr) bool {
+	for bits := addr.BitLen(); bits >= 0; bits-- {
+		p, err := addr.Prefix(bits)
+		if err != nil {
+			break
+		}
+		if _, found := blockedCIDRs[p]; found {
+			return true
+		}
+	}
+	return false
+}
 
 func parseIPv4Endpoints(pkt []byte) (src [4]byte, dstIP uint32, ok bool) {
 	if len(pkt) < 34 || binary.BigEndian.Uint16(pkt[12:14]) != 0x0800 {
@@ -45,18 +58,18 @@ func pickBackend(pinned uint32, tuple [8]byte) uint32 {
 // Balance drops IPv4 packets matching blockedCIDRs, picks a backend using
 // backendMap overrides, FNV-1a hashing, and 1% canary sampling, and updates
 // per-CPU pass/drop counters.
-func Balance(p *ruraq.XDP) ruraq.XDPAction {
-	pkt := p.Bytes()
+func Balance(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
 	if len(pkt) < 34 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	srcBytes, dstIP, ok := parseIPv4Endpoints(pkt)
 	if !ok {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	if _, blocked := blockedCIDRs.Match(netip.AddrFrom4(srcBytes)); blocked {
+	if isBlocked(netip.AddrFrom4(srcBytes)) {
 		packetCounts[1]++
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	pinned := backendMap[dstIP]
 	selected := pickBackend(pinned, [8]byte{
@@ -65,5 +78,5 @@ func Balance(p *ruraq.XDP) ruraq.XDPAction {
 	})
 	backendMap[dstIP] = selected
 	packetCounts[0]++
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

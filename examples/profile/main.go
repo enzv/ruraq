@@ -51,12 +51,12 @@ func run(ctx context.Context, interval time.Duration) error {
 				_ = rd.Close()
 			}
 			var (
-				id   uint32
+				pc   uint64
 				vals []uint64
 			)
 			iter := objs.StackCounts.Iterate()
 			seen := 0
-			for iter.Next(&id, &vals) {
+			for iter.Next(&pc, &vals) {
 				seen++
 			}
 			fmt.Printf("captured unique kernel stacks=%d\n", seen)

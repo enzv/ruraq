@@ -6,8 +6,8 @@
 // Coordinating multiple eBPF program types in one Go package lets
 // packet filtering, socket tracking, and socket-level redirection share
 // typed maps and structured logs without C glue. This guide combines
-// [ruraq.TC], [ruraq.SockOps], [ruraq.SocketMessage], [ruraq.SockMap],
-// and [log/slog].
+// [ruraq.TC], [ruraq.SockOps], [ruraq.SocketMessage], a native SockMap
+// ([1024]net.Conn), and [log/slog].
 //
 // # Shared kernel state
 //

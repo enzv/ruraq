@@ -36,17 +36,21 @@ const modulePath = "ruraq.dev"
 func docPackagePath(name string) (string, bool) {
 	paths := map[string]string{
 		"atomic":  "sync/atomic",
+		"bytes":   "bytes",
 		"ebpf":    "github.com/cilium/ebpf",
 		"errors":  "errors",
 		"io":      "io",
+		"net":     "net",
 		"netip":   "net/netip",
 		"ruraq":   modulePath,
 		"os":      "os",
 		"rand":    "math/rand/v2",
+		"runtime": "runtime",
 		"slog":    "log/slog",
 		"sync":    "sync",
 		"syscall": "syscall",
 		"time":    "time",
+		"unix":    "golang.org/x/sys/unix",
 	}
 	path, ok := paths[name]
 	return path, ok

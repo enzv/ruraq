@@ -32,12 +32,12 @@ func calculate() uint32 {
 	return value + 1
 }
 
-func ReadInitializedGlobal(ctx *ruraq.XDP) ruraq.XDPAction {
+func ReadInitializedGlobal(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

@@ -39,8 +39,8 @@ func TestLoadSpec(t *testing.T) {
 func TestNative_Balance(t *testing.T) {
 	var short ruraq.XDP
 	short.Data = make([]byte, 14)
-	if got := Balance(&short); got != ruraq.XDPPass {
-		t.Fatalf("Balance(short) = %v, want XDPPass", got)
+	if got := Balance(&short); got != ruraq.Pass {
+		t.Fatalf("Balance(short) = %v, want Pass", got)
 	}
 
 	frame := buildIPv4Frame([4]byte{192, 0, 2, 10}, [4]byte{10, 0, 0, 1})
@@ -82,8 +82,8 @@ func TestKernel_Balance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Balance.Test(drop): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPDrop {
-		t.Fatalf("Balance(192.0.2.10) = %d, want XDPDrop (%d)", ret, ruraq.XDPDrop)
+	if ret != 1 {
+		t.Fatalf("Balance(192.0.2.10) = %d, want XDP_DROP (1)", ret)
 	}
 
 	passFrame := buildIPv4Frame([4]byte{198, 51, 100, 1}, dst)
@@ -91,8 +91,8 @@ func TestKernel_Balance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Balance.Test(pass): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPPass {
-		t.Fatalf("Balance(198.51.100.1) = %d, want XDPPass (%d)", ret, ruraq.XDPPass)
+	if ret != 2 {
+		t.Fatalf("Balance(198.51.100.1) = %d, want XDP_PASS (2)", ret)
 	}
 
 	sumPerCPU := func(idx uint32) uint64 {

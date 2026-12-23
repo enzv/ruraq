@@ -8,30 +8,30 @@
 // map metadata. The compiler specializes map operations and rejects dynamic resource
 // identity or operations unsupported by the selected kernel map type.
 //
-// Persistent resources use Go maps, slices, and channels where their semantics match.
-// Declare them at package scope with make and a positive constant capacity.
-// [ruraq.HashMap], [ruraq.LRUHashMap], per-CPU maps, and [ruraq.TaskStorage] use map
-// indexing. [ruraq.Array] and [ruraq.PerCPUArray] use slice indexing. [ruraq.Queue],
-// [ruraq.Channel], and [ruraq.RingBuffer] use channel syntax. The compiler lowers these
-// operations to BPF maps while native tests use ordinary Go collections.
+// Persistent resources use native Go 1.27 maps, arrays, slices, and channels at
+// package scope. Capacity comes exclusively from Go syntax (make(..., N) or [N]T),
+// and the closed //ruraq:map directive allowlist {lru, percpu, queue, perf, bloom}
+// selects kernel map variants where Go syntax alone is ambiguous:
 //
-// Specialized resources remain explicit. These include [ruraq.LPMTrie], [ruraq.DevMap],
-// [ruraq.DevMapHash], [ruraq.CPUMap], [ruraq.XSKMap], [ruraq.Stack], [ruraq.BloomFilter],
-// [ruraq.PerfEventArray], [ruraq.StackTrace], [ruraq.ProgramArray], [ruraq.SockMap], and
-// [ruraq.SockHash]. [ruraq.Queue] is a FIFO channel with an explicit Peek intrinsic.
-// [ruraq.ArrayOfHashMaps] is a slice of [ruraq.HashMap] values.
-// [ruraq.HashOfHashMaps] is a map of [ruraq.HashMap] values. [ruraq.LPMTrie] accepts
-// netip.Prefix and netip.Addr keys.
+//   - map[K]V / map[K]*V: BPF_MAP_TYPE_HASH (with optional //ruraq:map lru,percpu)
+//   - [N]V: BPF_MAP_TYPE_ARRAY (with optional //ruraq:map percpu)
+//   - chan<- T: BPF_MAP_TYPE_RINGBUF; chan T: BPF_MAP_TYPE_QUEUE or //ruraq:map perf
+//   - make([]V, 0, N): BPF_MAP_TYPE_STACK (LIFO append/pop/peek idioms)
+//   - make(map[netip.Prefix]V, N): BPF_MAP_TYPE_LPM_TRIE (canonical prefix-walk loop)
+//   - //ruraq:map bloom + make(map[V]struct{}, N): BPF_MAP_TYPE_BLOOM_FILTER
+//   - [N]net.Interface / map[uint32]net.Interface: BPF_MAP_TYPE_DEVMAP / DEVMAP_HASH
+//   - [N]net.Conn / map[K]net.Conn: BPF_MAP_TYPE_SOCKMAP / SOCKHASH
+//   - [N]func(*Ctx) Ret: BPF_MAP_TYPE_PROG_ARRAY
+//   - [N]map[K]V / map[OK]map[K]V: BPF_MAP_TYPE_ARRAY_OF_MAPS / HASH_OF_MAPS
+//   - make(map[*ruraq.Task]V): BPF_MAP_TYPE_TASK_STORAGE
 //
-// Use select with default for BPF channel sends and receives. RingBuffer sends
-// reserve, write, and submit an event. Queue sends and receives use BPF queue helpers.
-// Receiving from a ring buffer is a userspace operation. Map lookup syntax must check
-// ok before using a value.
+// Irreducible kernel primitives remain explicit in package ruraq: [ruraq.CPUMap],
+// [ruraq.XSKMap], and [ruraq.Arena].
 //
 // Implementation restriction: map iteration and len on persistent hash maps are not
 // supported in BPF.
 //
-//	var seen = make(ruraq.HashMap[uint32, uint64], 64)
+//	var seen = make(map[uint32]uint64, 64)
 //
 //	func count(key uint32) {
 //		seen[key]++
@@ -110,18 +110,6 @@ type mapOperationContract struct {
 }
 
 var mapKindContracts = map[string]mapKindContract{
-	"LPMTrie": {
-		name: "LPMTrie", kind: ebpf.LPMTrie, typeArgs: 1, capacityField: "MaxEntries",
-		defaultFlags: bpfFlagNoPrealloc, allowDelete: true,
-	},
-	"DevMap": {
-		name: "DevMap", kind: ebpf.DevMap, typeArgs: 0, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
-	"DevMapHash": {
-		name: "DevMapHash", kind: ebpf.DevMapHash, typeArgs: 0, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
 	"CPUMap": {
 		name: "CPUMap", kind: ebpf.CPUMap, typeArgs: 0, capacityField: "MaxEntries",
 		fixedUint32Key: true,
@@ -129,29 +117,6 @@ var mapKindContracts = map[string]mapKindContract{
 	"XSKMap": {
 		name: "XSKMap", kind: ebpf.XSKMap, typeArgs: 0, capacityField: "MaxEntries",
 		fixedUint32Key: true,
-	},
-	"Stack": {
-		name: "Stack", kind: ebpf.Stack, typeArgs: 1, capacityField: "MaxEntries",
-		keyless: true, omitBTFKey: true,
-	},
-	"BloomFilter": {
-		name: "BloomFilter", kind: ebpf.BloomFilter, typeArgs: 1, capacityField: "MaxEntries",
-		keyless: true, omitBTFKey: true,
-	},
-	"PerfEventArray": {
-		name: "PerfEventArray", kind: ebpf.PerfEventArray, typeArgs: 1, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
-	"StackTrace": {
-		name: "StackTrace", kind: ebpf.StackTrace, typeArgs: 0, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
-	"SockMap": {
-		name: "SockMap", kind: ebpf.SockMap, typeArgs: 0, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
-	"SockHash": {
-		name: "SockHash", kind: ebpf.SockHash, typeArgs: 1, capacityField: "MaxEntries",
 	},
 	"Arena": {
 		name: "Arena", kind: ebpf.Arena, capacityField: "MaxPages",
@@ -177,6 +142,22 @@ func nativeMapKindContract(kind ebpf.MapType) (mapKindContract, bool) {
 		return mapKindContract{name: "chan<-", kind: ebpf.RingBuf, capacityField: "Size", keyless: true, omitBTFKey: true, omitBTFValue: true}, true
 	case ebpf.Queue:
 		return mapKindContract{name: "chan", kind: ebpf.Queue, capacityField: "MaxEntries", keyless: true, omitBTFKey: true}, true
+	case ebpf.Stack:
+		return mapKindContract{name: "stack", kind: ebpf.Stack, capacityField: "MaxEntries", keyless: true, omitBTFKey: true}, true
+	case ebpf.LPMTrie:
+		return mapKindContract{name: "LPMTrie", kind: ebpf.LPMTrie, capacityField: "MaxEntries", defaultFlags: bpfFlagNoPrealloc, allowDelete: true}, true
+	case ebpf.BloomFilter:
+		return mapKindContract{name: "bloom", kind: ebpf.BloomFilter, capacityField: "MaxEntries", keyless: true, omitBTFKey: true}, true
+	case ebpf.PerfEventArray:
+		return mapKindContract{name: "perf", kind: ebpf.PerfEventArray, capacityField: "MaxEntries", fixedUint32Key: true}, true
+	case ebpf.DevMap:
+		return mapKindContract{name: "devmap", kind: ebpf.DevMap, fixedUint32Key: true, noCapacity: true}, true
+	case ebpf.DevMapHash:
+		return mapKindContract{name: "devmap hash", kind: ebpf.DevMapHash, capacityField: "MaxEntries", fixedUint32Key: true}, true
+	case ebpf.SockMap:
+		return mapKindContract{name: "sockmap", kind: ebpf.SockMap, fixedUint32Key: true, noCapacity: true}, true
+	case ebpf.SockHash:
+		return mapKindContract{name: "sockhash", kind: ebpf.SockHash, capacityField: "MaxEntries"}, true
 	case ebpf.ProgramArray:
 		return mapKindContract{name: "program array", kind: ebpf.ProgramArray, fixedUint32Key: true, noCapacity: true}, true
 	case ebpf.ArrayOfMaps:
@@ -188,6 +169,32 @@ func nativeMapKindContract(kind ebpf.MapType) (mapKindContract, bool) {
 	default:
 		return mapKindContract{}, false
 	}
+}
+
+func isEmptyStructType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
+	return ok && st.NumFields() == 0
+}
+
+func isNetInterfaceType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "net" && named.Obj().Name() == "Interface"
+}
+
+func isNetConnType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "net" && named.Obj().Name() == "Conn"
 }
 
 func isKernelTaskPointerType(typ types.Type, ruraqPackagePath string) bool {
@@ -241,56 +248,9 @@ func resolveMapOperationSignature(functionName string, signature *types.Signatur
 		name = name[:bracket]
 	}
 	switch kindContract.name {
-	case "LPMTrie":
-		switch name {
-		case "Lookup", "Match":
-			return mapOperationContract{kind: kindContract, op: mapOpLookup, readsMap: true, needsKeyScratch: true, needsValueScratch: true, helper: asm.FnMapLookupElem}, true
-		case "Update":
-			return mapOperationContract{kind: kindContract, op: mapOpUpdate, writesMap: true, needsKeyScratch: true, needsValueScratch: true, helper: asm.FnMapUpdateElem}, true
-		case "Delete":
-			return mapOperationContract{kind: kindContract, op: mapOpDelete, writesMap: true, needsKeyScratch: true, helper: asm.FnMapDeleteElem}, true
-		}
-	case "DevMap", "DevMapHash", "CPUMap", "XSKMap":
+	case "CPUMap", "XSKMap":
 		if name == "Redirect" {
 			return mapOperationContract{kind: kindContract, op: mapOpRedirect, readsMap: true, helper: asm.FnRedirectMap}, true
-		}
-	case "Stack":
-		switch name {
-		case "Push":
-			return mapOperationContract{kind: kindContract, op: mapOpPush, writesMap: true, needsValueScratch: true, helper: asm.FnMapPushElem}, true
-		case "Pop":
-			return mapOperationContract{kind: kindContract, op: mapOpPop, readsMap: true, writesMap: true, needsValueScratch: true, helper: asm.FnMapPopElem}, true
-		case "Peek":
-			return mapOperationContract{kind: kindContract, op: mapOpPeek, readsMap: true, needsValueScratch: true, helper: asm.FnMapPeekElem}, true
-		}
-	case "BloomFilter":
-		switch name {
-		case "Insert":
-			return mapOperationContract{kind: kindContract, op: mapOpBloomInsert, writesMap: true, needsValueScratch: true, helper: asm.FnMapPushElem}, true
-		case "Contains":
-			return mapOperationContract{kind: kindContract, op: mapOpBloomContains, readsMap: true, needsValueScratch: true, helper: asm.FnMapPeekElem}, true
-		}
-	case "PerfEventArray":
-		if name == "Output" {
-			return mapOperationContract{kind: kindContract, op: mapOpPerfOutput, writesMap: true, needsValueScratch: true, helper: asm.FnPerfEventOutput}, true
-		}
-	case "StackTrace":
-		if name == "Capture" {
-			return mapOperationContract{kind: kindContract, op: mapOpStackCapture, writesMap: true, helper: asm.FnGetStackid}, true
-		}
-	case "SockMap":
-		switch name {
-		case "RedirectSKB":
-			return mapOperationContract{kind: kindContract, op: mapOpSockRedirectSKB, readsMap: true, helper: asm.FnSkRedirectMap}, true
-		case "RedirectMsg":
-			return mapOperationContract{kind: kindContract, op: mapOpSockRedirectMsg, readsMap: true, helper: asm.FnMsgRedirectMap}, true
-		}
-	case "SockHash":
-		switch name {
-		case "RedirectSKB":
-			return mapOperationContract{kind: kindContract, op: mapOpSockRedirectSKB, readsMap: true, needsKeyScratch: true, helper: asm.FnSkRedirectHash}, true
-		case "RedirectMsg":
-			return mapOperationContract{kind: kindContract, op: mapOpSockRedirectMsg, readsMap: true, needsKeyScratch: true, helper: asm.FnMsgRedirectHash}, true
 		}
 	case "Arena":
 		switch name {
@@ -442,11 +402,16 @@ func isMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath st
 	switch u := typ.(type) {
 	case *types.Map, *types.Chan:
 		return true
+	case *types.Slice:
+		return pkg != nil && varHasMakeSliceZeroLen(object, pkg)
 	case *types.Array:
 		if u.Len() <= 0 {
 			return false
 		}
 		elem := types.Unalias(u.Elem())
+		if isNetInterfaceType(elem) || isNetConnType(elem) {
+			return true
+		}
 		if sig, ok := elem.(*types.Signature); ok && supportedProgramArraySignature(sig, packagePath) {
 			return true
 		}
@@ -460,6 +425,48 @@ func isMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath st
 			if dirs, err := collectPackageMapDirectives(pkg, packagePath); err == nil {
 				if _, hasDir := dirs[object]; hasDir {
 					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func varHasMakeSliceZeroLen(object *types.Var, pkg *sourcePackage) bool {
+	if object == nil || pkg == nil {
+		return false
+	}
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for idx, name := range vs.Names {
+					if pkg.TypesInfo.Defs[name] != object || idx >= len(vs.Values) {
+						continue
+					}
+					call, ok := ast.Unparen(vs.Values[idx]).(*ast.CallExpr)
+					if !ok || len(call.Args) != 3 {
+						return false
+					}
+					id, ok := call.Fun.(*ast.Ident)
+					if !ok || pkg.TypesInfo.Uses[id] != types.Universe.Lookup("make") {
+						return false
+					}
+					lenVal := pkg.TypesInfo.Types[call.Args[1]].Value
+					capVal := pkg.TypesInfo.Types[call.Args[2]].Value
+					if lenVal == nil || lenVal.Kind() != constant.Int || capVal == nil || capVal.Kind() != constant.Int {
+						return false
+					}
+					l, lok := constant.Uint64Val(lenVal)
+					c, cok := constant.Uint64Val(capVal)
+					return lok && l == 0 && cok && c > 0 && c <= uint64(^uint32(0))
 				}
 			}
 		}
@@ -503,7 +510,7 @@ func channelQualifiesForBPFQueue(module *ModuleIR, global *GlobalIR, pkg *source
 	}
 	// If the channel variable is nil, unbuffered, mutated in init, or aliased by
 	// another package variable, leave it to the spin-locked channel planner.
-	if !varHasInitializer(global.Object, pkg) && (global.MapDirective == nil || !global.MapDirective.hasMax) {
+	if !varHasInitializer(global.Object, pkg) {
 		return false
 	}
 	for _, file := range pkg.Syntax {
@@ -519,7 +526,7 @@ func channelQualifiesForBPFQueue(module *ModuleIR, global *GlobalIR, pkg *source
 				}
 				for idx, ident := range vs.Names {
 					if pkg.TypesInfo.Defs[ident] == global.Object {
-						if len(vs.Values) == 1 && (global.MapDirective == nil || !global.MapDirective.hasMax) {
+						if len(vs.Values) == 1 {
 							if _, hasCap := resourceCapacity(vs.Values[0], pkg); !hasCap {
 								return false
 							}
@@ -662,6 +669,14 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 			switch {
 			case isKernelTaskPointerType(u.Key(), ruraqPackagePath):
 				global.NativeMapKind = ebpf.TaskStorage
+			case isNetipPrefixType(u.Key()):
+				global.NativeMapKind = ebpf.LPMTrie
+			case isNetInterfaceType(u.Elem()):
+				global.NativeMapKind = ebpf.DevMapHash
+			case isNetConnType(u.Elem()):
+				global.NativeMapKind = ebpf.SockHash
+			case global.MapDirective != nil && global.MapDirective.bloom:
+				global.NativeMapKind = ebpf.BloomFilter
 			case func() bool { _, ok := types.Unalias(u.Elem()).(*types.Map); return ok }():
 				global.NativeMapKind = ebpf.HashOfMaps
 			case global.MapDirective != nil && global.MapDirective.lru && global.MapDirective.perCPU:
@@ -673,12 +688,20 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 			default:
 				global.NativeMapKind = ebpf.Hash
 			}
+		case *types.Slice:
+			if pkg != nil && varHasMakeSliceZeroLen(global.Object, pkg) {
+				global.NativeMapKind = ebpf.Stack
+			}
 		case *types.Array:
 			if u.Len() <= 0 {
 				continue
 			}
 			elem := types.Unalias(u.Elem())
-			if sig, ok := elem.(*types.Signature); ok && supportedProgramArraySignature(sig, ruraqPackagePath) {
+			if isNetInterfaceType(elem) {
+				global.NativeMapKind = ebpf.DevMap
+			} else if isNetConnType(elem) {
+				global.NativeMapKind = ebpf.SockMap
+			} else if sig, ok := elem.(*types.Signature); ok && supportedProgramArraySignature(sig, ruraqPackagePath) {
 				global.NativeMapKind = ebpf.ProgramArray
 			} else if _, ok := elem.(*types.Map); ok {
 				global.NativeMapKind = ebpf.ArrayOfMaps
@@ -692,7 +715,11 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				global.NativeMapKind = ebpf.Array
 			}
 		case *types.Chan:
-			if u.Dir() == types.SendOnly {
+			if global.MapDirective != nil && global.MapDirective.perf {
+				global.NativeMapKind = ebpf.PerfEventArray
+			} else if global.MapDirective != nil && global.MapDirective.queue {
+				global.NativeMapKind = ebpf.Queue
+			} else if u.Dir() == types.SendOnly {
 				global.NativeMapKind = ebpf.RingBuf
 			} else if u.Dir() == types.SendRecv && channelQualifiesForBPFQueue(module, global, pkg) {
 				// Also check if another package in sources aliases this channel.
@@ -820,7 +847,7 @@ func (compiler *Compiler) discoverMapsIR(module *ModuleIR, packageSources source
 						continue
 					}
 					global := globalIRFromValue(function, instruction.Call.Args[0], make(map[ValueID]bool))
-					if isMapDescriptorIR(global, ruraqPackagePath) {
+					if isMapDescriptorIR(global, ruraqPackagePath) && global.NativeMapKind != ebpf.Stack {
 						return nil, nil, reject("ruraq: append is unsupported for persistent BPF resources")
 					}
 				case IROpUnOp:
@@ -833,6 +860,9 @@ func (compiler *Compiler) discoverMapsIR(module *ModuleIR, packageSources source
 					}
 					if kind, ok := mapResourceTypeForGlobal(global, ruraqPackagePath); ok && kind.kind == ebpf.RingBuf {
 						return nil, nil, reject("ruraq: cannot receive from a BPF ring buffer")
+					}
+					if kind, ok := mapResourceTypeForGlobal(global, ruraqPackagePath); ok && kind.kind == ebpf.PerfEventArray {
+						return nil, nil, reject("ruraq: cannot receive from a perf event channel in BPF")
 					}
 				}
 			}
@@ -852,6 +882,16 @@ func (compiler *Compiler) discoverMapsIR(module *ModuleIR, packageSources source
 					value := function.Value(id)
 					if value != nil && value.Global != nil && isMapDescriptorIR(value.Global, ruraqPackagePath) {
 						globals[value.Global] = struct{}{}
+					}
+				}
+				if instruction.Operation == IROpLookup || instruction.Operation == IROpMapUpdate ||
+					(instruction.Operation == IROpCall && instruction.Call != nil && instruction.Call.Builtin == "delete") {
+					if len(instruction.Args) >= 2 {
+						if g := globalIRFromValue(function, instruction.Args[0], make(map[ValueID]bool)); g != nil && g.NativeMapKind == ebpf.LPMTrie {
+							if !netipValueProvenIPv4IR(function, instruction.Args[1]) {
+								wideLPM[g] = true
+							}
+						}
 					}
 				}
 				if instruction.Operation != IROpCall || instruction.Call == nil {
@@ -1058,10 +1098,10 @@ func validMapRedirectFallbackValueIR(function *FunctionIR, id ValueID, seen map[
 	}
 	if value.Kind == ValConst && value.Const != nil {
 		if n, ok := constant.Int64Val(value.Const); ok {
-			return n >= 0 && n <= 3
+			return n == verdictAborted || n == verdictDrop || n == verdictPass || n == verdictTx
 		}
 		if n, ok := constant.Uint64Val(value.Const); ok {
-			return n <= 3
+			return n == uint64(verdictAborted) || n == uint64(verdictDrop) || n == uint64(verdictPass) || n == uint64(verdictTx)
 		}
 		return false
 	}
@@ -1181,14 +1221,14 @@ func supportedProgramArraySignature(signature *types.Signature, packagePath stri
 	}
 	result := types.Unalias(signature.Results().At(0).Type()).Underlying()
 	if basic, ok := result.(*types.Basic); ok {
-		return basic.Kind() == types.Bool || basic.Kind() == types.Int || basic.Kind() == types.Int32 || basic.Kind() == types.Uint32
+		return basic.Kind() == types.Bool || basic.Kind() == types.Int || basic.Kind() == types.Int32 || basic.Kind() == types.Uint32 || basic.Kind() == types.Uint8
 	}
 	named, ok := types.Unalias(signature.Results().At(0).Type()).(*types.Named)
 	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath {
 		return false
 	}
 	if basic, ok := named.Underlying().(*types.Basic); ok {
-		return basic.Kind() == types.Int32 || basic.Kind() == types.Uint32
+		return basic.Kind() == types.Int32 || basic.Kind() == types.Uint32 || basic.Kind() == types.Uint8
 	}
 	return false
 }
@@ -1423,42 +1463,59 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 				return mapResource{}, mapError("ruraq: global %q is not a channel", global.Name)
 			}
 			resource.valueType = c.Elem()
-		}
-	} else {
-		switch {
-		case contract.kind == ebpf.DevMap || contract.kind == ebpf.DevMapHash ||
-			contract.kind == ebpf.CPUMap || contract.kind == ebpf.XSKMap || contract.kind == ebpf.SockMap:
+		case ebpf.PerfEventArray:
+			c, ok := typ.(*types.Chan)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a channel", global.Name)
+			}
 			resource.keyType = types.Typ[types.Uint32]
 			resource.valueType = types.Typ[types.Uint32]
-		case contract.kind == ebpf.LPMTrie:
+			resource.eventType = c.Elem()
+		case ebpf.Stack:
+			s, ok := typ.(*types.Slice)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a slice", global.Name)
+			}
+			resource.valueType = s.Elem()
+		case ebpf.LPMTrie:
+			m, ok := typ.(*types.Map)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not an LPM trie map", global.Name)
+			}
 			resource.keyType = lpmKeyType(16)
-			resource.valueType = named.TypeArgs().At(0)
-		case contract.kind == ebpf.SockHash:
-			resource.keyType = named.TypeArgs().At(0)
-			resource.valueType = types.Typ[types.Uint32]
-		case contract.kind == ebpf.StackTrace:
-			depth, err := mapCapacity(object, pkg, "Depth")
-			if err != nil {
-				return mapResource{}, err
+			resource.valueType = m.Elem()
+		case ebpf.BloomFilter:
+			m, ok := typ.(*types.Map)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a Bloom filter set", global.Name)
 			}
-			if depth > 127 {
-				return mapResource{}, mapError("ruraq: StackTrace %q Depth %d exceeds maximum 127", global.Name, depth)
+			resource.valueType = m.Key()
+		case ebpf.DevMap, ebpf.SockMap:
+			a, ok := typ.(*types.Array)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a redirection array", global.Name)
 			}
-			resource.keyType = types.Typ[types.Uint32]
-			resource.valueType = types.NewArray(types.Typ[types.Uint64], int64(depth))
-		case contract.kind == ebpf.PerfEventArray:
 			resource.keyType = types.Typ[types.Uint32]
 			resource.valueType = types.Typ[types.Uint32]
-			resource.eventType = named.TypeArgs().At(0)
-		case contract.fixedUint32Key:
+			resource.maxEntries = uint32(a.Len())
+		case ebpf.DevMapHash:
+			m, ok := typ.(*types.Map)
+			if !ok || !types.Identical(types.Unalias(m.Key()), types.Typ[types.Uint32]) {
+				return mapResource{}, mapError("ruraq: devmap hash %q requires map[uint32]net.Interface", global.Name)
+			}
 			resource.keyType = types.Typ[types.Uint32]
-			resource.valueType = named.TypeArgs().At(0)
-		case contract.typeArgs == 2:
-			resource.keyType = named.TypeArgs().At(0)
-			resource.valueType = named.TypeArgs().At(1)
-		case contract.typeArgs == 1:
-			resource.valueType = named.TypeArgs().At(0)
+			resource.valueType = types.Typ[types.Uint32]
+		case ebpf.SockHash:
+			m, ok := typ.(*types.Map)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a sockhash map", global.Name)
+			}
+			resource.keyType = m.Key()
+			resource.valueType = types.Typ[types.Uint32]
 		}
+	} else if contract.kind == ebpf.CPUMap || contract.kind == ebpf.XSKMap {
+		resource.keyType = types.Typ[types.Uint32]
+		resource.valueType = types.Typ[types.Uint32]
 	}
 	if resource.valueType != nil {
 		mutexType := resource.valueType
@@ -1551,15 +1608,9 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	}
 
 	if !contract.noCapacity {
-		var maxEntries uint32
-		if global.MapDirective != nil && global.MapDirective.hasMax {
-			maxEntries = global.MapDirective.maxVal
-		} else {
-			var err error
-			maxEntries, err = mapCapacity(object, pkg, contract.capacityField)
-			if err != nil {
-				return mapResource{}, err
-			}
+		maxEntries, err := mapCapacity(object, pkg, contract.capacityField)
+		if err != nil {
+			return mapResource{}, err
 		}
 		if resource.kind == ebpf.Arena && uint64(maxEntries) > maxArenaPages {
 			return mapResource{}, mapError("ruraq: Arena MaxPages must not exceed %d to keep the arena within the 4 GiB virtual range for supported page sizes", maxArenaPages)
@@ -1889,11 +1940,11 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 			return FormatError("Redirect requires an XDP entry contract")
 		}
 		if len(args) != 3 || signature.Results().Len() != 1 ||
-			!isRURAQType(call.Type, b.packagePath, "XDPAction") || !types.Identical(call.Type, b.irValue(args[2]).Type) {
-			return FormatError("Redirect requires (uint32, XDPAction) -> XDPAction signature")
+			!isRURAQType(call.Type, b.packagePath, "Verdict") || !types.Identical(call.Type, b.irValue(args[2]).Type) {
+			return FormatError("Redirect requires (uint32, Verdict) -> Verdict signature")
 		}
 		if !validMapRedirectFallbackIR(b.irFunction, args[2]) {
-			return FormatError("Redirect fallback must be one of XDPAborted..XDPTx")
+			return FormatError("Redirect fallback must be one of Aborted, Drop, Pass, or Tx")
 		}
 		registers, err := currentBPF.helper.arguments(3)
 		if err != nil {
@@ -1903,12 +1954,14 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 			return err
 		}
 		b.normalize(registers[1], types.Typ[types.Uint32])
+		fallbackVal := b.irValue(args[2])
 		if err := b.loadIR(args[2], registers[2]); err != nil {
 			return err
 		}
-		b.normalize(registers[2], types.Typ[types.Uint32])
+		b.emitVerdictABITranslation(registers[2], fallbackVal)
 		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.name), kernelHelperInstruction(asm.FnRedirectMap))
 		b.normalize(currentBPF.helper.resultRegister, types.Typ[types.Uint32])
+		b.abiVerdictValues[call.ID] = true
 		return b.storeIR(call.ID, currentBPF.helper.resultRegister)
 	case mapOpPush, mapOpPop, mapOpPeek:
 		return b.lowerQueueStackOpIR(call, resource, op, scratch)
@@ -2447,12 +2500,27 @@ func innerMapCapacity(object *types.Var, pkg *sourcePackage) (uint32, error) {
 
 func resourceCapacity(expr ast.Expr, pkg *sourcePackage) (uint32, bool) {
 	call, ok := ast.Unparen(expr).(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 {
+	if !ok || (len(call.Args) != 2 && len(call.Args) != 3) {
 		return 0, false
 	}
 	id, ok := call.Fun.(*ast.Ident)
 	if !ok || pkg.TypesInfo.Uses[id] != types.Universe.Lookup("make") {
 		return 0, false
+	}
+	if len(call.Args) == 3 {
+		lenVal := pkg.TypesInfo.Types[call.Args[1]].Value
+		if lenVal == nil || lenVal.Kind() != constant.Int {
+			return 0, false
+		}
+		if l, ok := constant.Uint64Val(lenVal); !ok || l != 0 {
+			return 0, false
+		}
+		v := pkg.TypesInfo.Types[call.Args[2]].Value
+		if v == nil || v.Kind() != constant.Int {
+			return 0, false
+		}
+		n, ok := constant.Uint64Val(v)
+		return uint32(n), ok && n > 0 && n <= uint64(^uint32(0))
 	}
 	v := pkg.TypesInfo.Types[call.Args[1]].Value
 	if v == nil || v.Kind() != constant.Int {
@@ -2504,18 +2572,45 @@ func validateTaskStorageCapacity(object *types.Var, pkg *sourcePackage) error {
 	return sourceError(pkg.Fset, object.Pos(), FormatError("TaskStorage must be initialized with make and no capacity hint").Error())
 }
 
+type stackPushPlan struct {
+	global *GlobalIR
+	value  ValueID
+}
+
+type stackPopPeekPlan struct {
+	global   *GlobalIR
+	isPop    bool
+	elemLoad *InstructionIR
+}
+
+type redirectFusionPlan struct {
+	global    *GlobalIR
+	key       ValueID
+	fallback  ValueID
+	ingress   ValueID
+	isMsg     bool
+	isDev     bool
+	redirCall *InstructionIR
+	falseDrop bool
+}
+
 // persistentResourcePlan separates global BPF identities from invocation-local Go maps.
 // Descriptors have no runtime representation. Every incoming edge must name
 // the same declaration before a parameter or phi can be specialized.
 type persistentResourcePlan struct {
-	packagePath  string
-	identitiesIR map[*ValueIR]*GlobalIR
-	parameterIR  map[*ValueIR]*GlobalIR
-	ambiguousIR  map[*ValueIR]bool
-	operationsIR map[*InstructionIR]*GlobalIR
-	omittedIR    map[*InstructionIR]bool
-	innerIR      map[*InstructionIR]*InstructionIR
-	deltasIR     map[*InstructionIR]*InstructionIR
+	packagePath     string
+	identitiesIR    map[*ValueIR]*GlobalIR
+	parameterIR     map[*ValueIR]*GlobalIR
+	ambiguousIR     map[*ValueIR]bool
+	operationsIR    map[*InstructionIR]*GlobalIR
+	omittedIR       map[*InstructionIR]bool
+	innerIR         map[*InstructionIR]*InstructionIR
+	deltasIR        map[*InstructionIR]*InstructionIR
+	fusedLPMLookups map[*InstructionIR]bool
+	stackPushes     map[*InstructionIR]stackPushPlan
+	stackPopPeeks   map[*InstructionIR]stackPopPeekPlan
+	stackElemLoads  map[*InstructionIR]*InstructionIR
+	redirectFusions map[*InstructionIR]redirectFusionPlan
 }
 
 func nativeResourceType(t types.Type, path string) bool {
@@ -2631,14 +2726,19 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 		return nil, FormatError("ruraq: cannot plan persistent resources without compiler IR")
 	}
 	plan := &persistentResourcePlan{
-		packagePath:  path,
-		identitiesIR: make(map[*ValueIR]*GlobalIR),
-		parameterIR:  make(map[*ValueIR]*GlobalIR),
-		ambiguousIR:  make(map[*ValueIR]bool),
-		operationsIR: make(map[*InstructionIR]*GlobalIR),
-		omittedIR:    make(map[*InstructionIR]bool),
-		innerIR:      make(map[*InstructionIR]*InstructionIR),
-		deltasIR:     make(map[*InstructionIR]*InstructionIR),
+		packagePath:     path,
+		identitiesIR:    make(map[*ValueIR]*GlobalIR),
+		parameterIR:     make(map[*ValueIR]*GlobalIR),
+		ambiguousIR:     make(map[*ValueIR]bool),
+		operationsIR:    make(map[*InstructionIR]*GlobalIR),
+		omittedIR:       make(map[*InstructionIR]bool),
+		innerIR:         make(map[*InstructionIR]*InstructionIR),
+		deltasIR:        make(map[*InstructionIR]*InstructionIR),
+		fusedLPMLookups: module.FusedLPMLookups,
+		stackPushes:     make(map[*InstructionIR]stackPushPlan),
+		stackPopPeeks:   make(map[*InstructionIR]stackPopPeekPlan),
+		stackElemLoads:  make(map[*InstructionIR]*InstructionIR),
+		redirectFusions: make(map[*InstructionIR]redirectFusionPlan),
 	}
 	// Resource globals are identity tokens at run time. Record their canonical
 	// ValueIR keys up front so downstream loads never need the source-side map.
@@ -2653,6 +2753,12 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 		}
 	}
 	plan.propagateParameterIdentitiesIR(module)
+	if err := plan.planStackOpsIR(module); err != nil {
+		return nil, err
+	}
+	if err := plan.planRedirectMapOpsIR(module, path); err != nil {
+		return nil, err
+	}
 	resourceFor := func(fn *FunctionIR, id ValueID) *GlobalIR {
 		global := plan.globalForValueIR(fn, id)
 		if global == nil || !isMapDescriptorIR(global, path) {
@@ -2672,7 +2778,7 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 		}
 		for _, block := range fn.Blocks {
 			for _, instruction := range block.Instructions {
-				if instruction == nil {
+				if instruction == nil || plan.omittedIR[instruction] || plan.operationsIR[instruction] != nil {
 					continue
 				}
 				switch instruction.Operation {
@@ -2728,15 +2834,22 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 					}
 					if instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
 						if global := resourceFor(fn, instruction.Call.Args[0]); global != nil {
-							if kind, ok := mapResourceTypeForGlobal(global, path); ok &&
-								kind.kind != ebpf.Array && kind.kind != ebpf.PerCPUArray && kind.kind != ebpf.ProgramArray {
-								return nil, reject(fn, instruction, "len is unsupported for persistent BPF maps")
+							if kind, ok := mapResourceTypeForGlobal(global, path); ok {
+								if kind.kind == ebpf.Stack {
+									return nil, reject(fn, instruction, "standalone len is unsupported for BPF_MAP_TYPE_STACK; use the LIFO idiom (if len(s) > 0 { v := s[len(s)-1]; ... }) or [N]V for indexed storage")
+								}
+								if kind.kind != ebpf.Array && kind.kind != ebpf.PerCPUArray && kind.kind != ebpf.ProgramArray {
+									return nil, reject(fn, instruction, "len is unsupported for persistent BPF maps")
+								}
 							}
 						}
 						continue
 					}
 					if instruction.Call.Builtin == "delete" {
 						if global := resourceFor(fn, instruction.Call.Args[0]); global != nil {
+							if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.kind == ebpf.BloomFilter {
+								return nil, reject(fn, instruction, "delete is unsupported for BloomFilter maps")
+							}
 							if mapInstructionBaseIsOuterIR(fn, instruction, path) {
 								return nil, reject(fn, instruction, "map-of-maps outer entries can only be updated from userspace")
 							}
@@ -2779,6 +2892,31 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 					global := plan.globalForInstructionIR(instruction)
 					if !isMapDescriptorIR(global, path) {
 						continue
+					}
+					if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.kind == ebpf.Stack {
+						if instruction.Operation == IROpUnOp && instruction.Token == token.MUL {
+							if addrVal := fn.Value(instruction.Args[0]); addrVal != nil && addrVal.Kind == ValGlobal {
+								continue
+							}
+						}
+						return nil, reject(fn, instruction, "BPF_MAP_TYPE_STACK only supports LIFO push (s = append(s, v)), pop (if len(s) > 0 { v := s[len(s)-1]; s = s[:len(s)-1] }), and peek; use [N]V for indexed storage")
+					}
+					if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.kind == ebpf.LPMTrie && instruction.Operation == IROpLookup {
+						if !plan.fusedLPMLookups[instruction] {
+							return nil, reject(fn, instruction, "direct lookup on map[netip.Prefix]V is not supported; use the canonical descending prefix-walk loop (for bits := addr.BitLen(); bits >= 0; bits-- { ... }) for longest-prefix match")
+						}
+					}
+					if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.kind == ebpf.PerfEventArray {
+						if instruction.Operation == IROpUnOp && instruction.Token == token.ARROW {
+							return nil, reject(fn, instruction, "receiving from a perf event channel is unsupported in BPF")
+						}
+						if instruction.Operation == IROpSelect && instruction.Select != nil {
+							for _, st := range instruction.Select.States {
+								if st.Dir != types.SendOnly {
+									return nil, reject(fn, instruction, "receiving from a perf event channel is unsupported in BPF")
+								}
+							}
+						}
 					}
 					if kind, ok := mapResourceTypeForGlobal(global, path); ok && (kind.kind == ebpf.ArrayOfMaps || kind.kind == ebpf.HashOfMaps) {
 						if mapInstructionBaseIsOuterIR(fn, instruction, path) && (instruction.Operation == IROpMapUpdate || instruction.Operation == IROpStore) {
@@ -3133,6 +3271,28 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 	}
 	if r.kind == ebpf.TaskStorage {
 		return b.lowerTaskStorageResourceInstructionIR(instruction, r)
+	}
+	if pushPlan, isPush := p.stackPushes[instruction]; isPush {
+		return b.lowerNativeStackPushIR(instruction, r, pushPlan)
+	}
+	if popPeekPlan, isPopPeek := p.stackPopPeeks[instruction]; isPopPeek {
+		return b.lowerNativeStackPopPeekIfIR(instruction, r, popPeekPlan)
+	}
+	if ifInst, isElemLoad := p.stackElemLoads[instruction]; isElemLoad {
+		return b.lowerNativeStackElemLoadIR(instruction, r, ifInst)
+	}
+	if redirPlan, isRedir := p.redirectFusions[instruction]; isRedir {
+		return b.lowerFusedRedirectIR(instruction, r, redirPlan)
+	}
+	if r.kind == ebpf.LPMTrie && (instruction.Operation == IROpLookup || instruction.Operation == IROpMapUpdate ||
+		(instruction.Operation == IROpCall && instruction.Call != nil && instruction.Call.Builtin == "delete")) {
+		return b.lowerNativeLPMResourceIR(instruction, r)
+	}
+	if r.kind == ebpf.BloomFilter && (instruction.Operation == IROpLookup || instruction.Operation == IROpMapUpdate) {
+		return b.lowerNativeBloomResourceIR(instruction, r)
+	}
+	if r.kind == ebpf.PerfEventArray && (instruction.Operation == IROpSend || instruction.Operation == IROpSelect) {
+		return b.lowerNativePerfSendIR(instruction, r)
 	}
 	// A package-level map global is represented in MIR as a pointer load. It
 	// has no BPF runtime representation, including when the map is an outer
@@ -3877,4 +4037,1071 @@ func lpmKeyType(width int64) types.Type {
 		types.NewField(token.NoPos, nil, "PrefixLen", types.Typ[types.Uint32], false),
 		types.NewField(token.NoPos, nil, "Data", types.NewArray(types.Typ[types.Byte], width), false),
 	}, nil)
+}
+
+// fuseCanonicalLPMLoopsIR recognizes canonical descending prefix-walk loops
+// over package-level map[netip.Prefix]V declarations and fuses each loop into
+// a single O(1) IROpLookup keyed by the netip.Addr.
+func fuseCanonicalLPMLoopsIR(module *ModuleIR, path string) {
+	if module == nil {
+		return
+	}
+	for _, fn := range module.Functions {
+		if fn == nil || len(fn.Blocks) == 0 {
+			continue
+		}
+		changed := false
+		for _, header := range fn.Blocks {
+			if fuseCanonicalLPMLoopAtHeader(module, fn, header, path) {
+				changed = true
+			}
+		}
+		if changed {
+			// Prune blocks unreachable from entry after loop fusion.
+			reachable := make(map[*BlockIR]bool, len(fn.Blocks))
+			queue := []*BlockIR{fn.Blocks[0]}
+			reachable[fn.Blocks[0]] = true
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				for _, succ := range cur.Successors {
+					if succ != nil && !reachable[succ] {
+						reachable[succ] = true
+						queue = append(queue, succ)
+					}
+				}
+			}
+			kept := make([]*BlockIR, 0, len(fn.Blocks))
+			for _, blk := range fn.Blocks {
+				if reachable[blk] {
+					kept = append(kept, blk)
+				}
+			}
+			fn.Blocks = kept
+			liveInstrs := make(map[*InstructionIR]bool)
+			for _, blk := range fn.Blocks {
+				for _, inst := range blk.Instructions {
+					liveInstrs[inst] = true
+				}
+			}
+			for _, v := range fn.Values {
+				if v != nil && v.Kind == ValInstr && !liveInstrs[v.Def] {
+					v.Kind = ValConst
+					v.Const = nil
+					v.Def = nil
+					v.Users = nil
+				}
+			}
+			keptCalls := fn.Calls[:0]
+			for _, edge := range fn.Calls {
+				if edge != nil && liveInstrs[edge.CallSite] {
+					keptCalls = append(keptCalls, edge)
+				}
+			}
+			fn.Calls = keptCalls
+			keptModCalls := module.CallEdges[:0]
+			for _, edge := range module.CallEdges {
+				if edge == nil || edge.Caller != fn || liveInstrs[edge.CallSite] {
+					keptModCalls = append(keptModCalls, edge)
+				}
+			}
+			module.CallEdges = keptModCalls
+			for _, blk := range fn.Blocks {
+				for _, inst := range blk.Instructions {
+					if inst.Operation != IROpPhi {
+						break
+					}
+					filtered := inst.PhiEdges[:0]
+					filteredArgs := inst.Args[:0]
+					for _, edge := range inst.PhiEdges {
+						if reachable[edge.Pred] {
+							filtered = append(filtered, edge)
+							filteredArgs = append(filteredArgs, edge.Value)
+						}
+					}
+					inst.PhiEdges = filtered
+					inst.Args = filteredArgs
+				}
+			}
+			rebuildCFGAndDomIR(fn)
+			rebuildValueUsersIR(fn)
+		}
+	}
+}
+
+func fuseCanonicalLPMLoopAtHeader(module *ModuleIR, fn *FunctionIR, header *BlockIR, _ string) bool {
+	if header == nil || len(header.Instructions) < 2 || len(header.Successors) != 2 {
+		return false
+	}
+	term := header.Instructions[len(header.Instructions)-1]
+	if term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+		return false
+	}
+	condVal := fn.Value(term.Args[0])
+	if condVal == nil || condVal.Def == nil || condVal.Def.Operation != IROpBinOp || len(condVal.Def.Args) != 2 {
+		return false
+	}
+	// Expect bits >= 0 (or 0 <= bits).
+	var bitsID ValueID
+	switch condVal.Def.Token {
+	case token.GEQ:
+		if c, ok := constantInt64IR(fn, condVal.Def.Args[1]); ok && c == 0 {
+			bitsID = condVal.Def.Args[0]
+		}
+	case token.LEQ:
+		if c, ok := constantInt64IR(fn, condVal.Def.Args[0]); ok && c == 0 {
+			bitsID = condVal.Def.Args[1]
+		}
+	}
+	if bitsID == NoValue {
+		return false
+	}
+	bitsVal := fn.Value(bitsID)
+	if bitsVal == nil || bitsVal.Def == nil || bitsVal.Def.Operation != IROpPhi || bitsVal.Def.Block != header || len(bitsVal.Def.PhiEdges) != 2 {
+		return false
+	}
+	bodyBlock := term.Targets[0]
+	exitBlock := term.Targets[1]
+	if bodyBlock == nil || exitBlock == nil || bodyBlock == exitBlock {
+		return false
+	}
+	// Identify entry edge vs latch edge on bitsPhi.
+	var startID ValueID
+	var latchBlock *BlockIR
+	for _, edge := range bitsVal.Def.PhiEdges {
+		v := fn.Value(edge.Value)
+		if v != nil && v.Def != nil && v.Def.Operation == IROpBinOp && v.Def.Token == token.SUB && len(v.Def.Args) == 2 && v.Def.Args[0] == bitsID {
+			if c, ok := constantInt64IR(fn, v.Def.Args[1]); ok && c == 1 {
+				latchBlock = edge.Pred
+				continue
+			}
+		}
+		startID = edge.Value
+	}
+	if latchBlock == nil || startID == NoValue {
+		return false
+	}
+	// Walk straight-line bodyBlock (and optional err == nil check block) to find
+	// addr.Prefix(bits) and routes[p].
+	jumpsTo := func(b, target *BlockIR) bool {
+		if b == target {
+			return true
+		}
+		return b != nil && len(b.Instructions) == 1 && b.Instructions[0].Operation == IROpJump && len(b.Successors) == 1 && b.Successors[0] == target
+	}
+	var prefixCall *InstructionIR
+	var addrID ValueID
+	var prefixValID ValueID
+	var errBreakBlock *BlockIR
+	cur := bodyBlock
+	for _, inst := range cur.Instructions {
+		if inst.Operation == IROpCall && inst.Call != nil {
+			if op, ok := resolveNetipOperationIR(inst.Call.ExternalFunction()); ok && op == netipOpAddrPrefix && len(inst.Call.Args) == 2 && inst.Call.Args[1] == bitsID {
+				prefixCall = inst
+				addrID = inst.Call.Args[0]
+			}
+		}
+		if prefixCall != nil && inst.Operation == IROpExtract && inst.FieldIdx == 0 && len(inst.Args) == 1 && inst.Args[0] == prefixCall.ID {
+			prefixValID = inst.ID
+		}
+	}
+	if prefixCall != nil && prefixValID != NoValue {
+		// Check if cur ends with `if err != nil { break }` -> next block is lookupBlock.
+		cTerm := cur.Instructions[len(cur.Instructions)-1]
+		if cTerm.Operation == IROpIf && len(cTerm.Targets) == 2 {
+			if jumpsTo(cTerm.Targets[0], exitBlock) {
+				errBreakBlock = cTerm.Targets[0]
+				cur = cTerm.Targets[1]
+			} else if jumpsTo(cTerm.Targets[1], exitBlock) {
+				errBreakBlock = cTerm.Targets[1]
+				cur = cTerm.Targets[0]
+			}
+		}
+	}
+	if prefixCall == nil || addrID == NoValue || prefixValID == NoValue || cur == nil {
+		return false
+	}
+	// Verify startID is addr.BitLen() or constant 32 or 128.
+	startOK := false
+	if c, ok := constantInt64IR(fn, startID); ok && (c == 32 || c == 128) {
+		startOK = true
+	} else if sv := fn.Value(startID); sv != nil && sv.Def != nil && sv.Def.Operation == IROpCall && sv.Def.Call != nil {
+		if op, ok := resolveNetipOperationIR(sv.Def.Call.ExternalFunction()); ok && op == netipOpAddrBitLen && len(sv.Def.Call.Args) == 1 && sv.Def.Call.Args[0] == addrID {
+			startOK = true
+		}
+	}
+	if !startOK {
+		return false
+	}
+	// Find IROpLookup(routes, prefixValID) in cur.
+	var lookupInst, valExtract, foundExtract *InstructionIR
+	for _, inst := range cur.Instructions {
+		if inst.Operation == IROpLookup && inst.CommaOk && len(inst.Args) >= 2 && inst.Args[1] == prefixValID {
+			if g := globalIRFromValue(fn, inst.Args[0], make(map[ValueID]bool)); g != nil && g.NativeMapKind == ebpf.LPMTrie {
+				lookupInst = inst
+			}
+		}
+		if lookupInst != nil && inst.Operation == IROpExtract && len(inst.Args) == 1 && inst.Args[0] == lookupInst.ID {
+			if inst.FieldIdx == 0 {
+				valExtract = inst
+			} else if inst.FieldIdx == 1 {
+				foundExtract = inst
+			}
+		}
+	}
+	if lookupInst == nil || foundExtract == nil {
+		return false
+	}
+	lookupTerm := cur.Instructions[len(cur.Instructions)-1]
+	if lookupTerm.Operation != IROpIf || len(lookupTerm.Args) != 1 || lookupTerm.Args[0] != foundExtract.ID || len(lookupTerm.Targets) != 2 {
+		return false
+	}
+	foundBlock := lookupTerm.Targets[0]
+	missBlock := lookupTerm.Targets[1]
+	if !jumpsTo(missBlock, latchBlock) {
+		return false
+	}
+	// Verify latchBlock jumps back to header.
+	if len(latchBlock.Successors) != 1 || latchBlock.Successors[0] != header {
+		return false
+	}
+	// Rewrite header into a single O(1) LPM lookup keyed by addrID.
+	lookupInst.Args[1] = addrID
+	lookupInst.Block = header
+	if valExtract != nil {
+		valExtract.Block = header
+	}
+	foundExtract.Block = header
+	fusedIf := &InstructionIR{
+		Operation: IROpIf,
+		Args:      []ValueID{foundExtract.ID},
+		Position:  lookupInst.Position,
+		Block:     header,
+		Targets:   []*BlockIR{foundBlock, exitBlock},
+	}
+	// Preserve any non-loop-counter Phi nodes in header (e.g., none in canonical loop),
+	// dropping the loop counter bitsPhi and condition.
+	var keptHeader []*InstructionIR
+	for _, inst := range header.Instructions {
+		if inst.Operation == IROpPhi && inst.ID != bitsID {
+			// Keep only the entry predecessor edge on non-counter phis.
+			var entryEdges []PhiEdgeIR
+			var entryArgs []ValueID
+			for _, edge := range inst.PhiEdges {
+				if edge.Pred != latchBlock {
+					entryEdges = append(entryEdges, edge)
+					entryArgs = append(entryArgs, edge.Value)
+				}
+			}
+			inst.PhiEdges = entryEdges
+			inst.Args = entryArgs
+			keptHeader = append(keptHeader, inst)
+		}
+	}
+	// Keep the global map pointer load if it was in cur before lookupInst.
+	if mapVal := fn.Value(lookupInst.Args[0]); mapVal != nil && mapVal.Def != nil && mapVal.Def.Block == cur {
+		mapVal.Def.Block = header
+		keptHeader = append(keptHeader, mapVal.Def)
+	}
+	keptHeader = append(keptHeader, lookupInst)
+	if valExtract != nil {
+		keptHeader = append(keptHeader, valExtract)
+	}
+	keptHeader = append(keptHeader, foundExtract, fusedIf)
+	header.Instructions = keptHeader
+	header.Successors = []*BlockIR{foundBlock, exitBlock}
+	// Remap Phi edges in foundBlock from cur -> header, and drop errCheckBlock edges in exitBlock.
+	for _, inst := range foundBlock.Instructions {
+		if inst.Operation != IROpPhi {
+			break
+		}
+		for i := range inst.PhiEdges {
+			if inst.PhiEdges[i].Pred == cur {
+				inst.PhiEdges[i].Pred = header
+			}
+		}
+	}
+	if errBreakBlock != nil {
+		for _, inst := range exitBlock.Instructions {
+			if inst.Operation != IROpPhi {
+				break
+			}
+			filtered := inst.PhiEdges[:0]
+			filteredArgs := inst.Args[:0]
+			for _, edge := range inst.PhiEdges {
+				if edge.Pred != errBreakBlock && edge.Pred != bodyBlock {
+					filtered = append(filtered, edge)
+					filteredArgs = append(filteredArgs, edge.Value)
+				}
+			}
+			inst.PhiEdges = filtered
+			inst.Args = filteredArgs
+		}
+	}
+	if module.FusedLPMLookups == nil {
+		module.FusedLPMLookups = make(map[*InstructionIR]bool)
+	}
+	module.FusedLPMLookups[lookupInst] = true
+	return true
+}
+
+func (p *persistentResourcePlan) planStackOpsIR(module *ModuleIR) error {
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		stackGlobalOf := func(id ValueID) *GlobalIR {
+			g := p.globalForValueIR(fn, id)
+			if g == nil {
+				g = globalIRFromValue(fn, id, make(map[ValueID]bool))
+			}
+			if g != nil && g.NativeMapKind == ebpf.Stack {
+				return g
+			}
+			return nil
+		}
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil || p.omittedIR[inst] {
+					continue
+				}
+				// 1. Push: *s = append(*s, v)
+				if inst.Operation == IROpStore && len(inst.Args) == 2 {
+					g := stackGlobalOf(inst.Args[0])
+					if g == nil {
+						continue
+					}
+					rhs := fn.Value(inst.Args[1])
+					if rhs != nil && rhs.Def != nil && rhs.Def.Operation == IROpCall && rhs.Def.Call != nil && rhs.Def.Call.Builtin == "append" && len(rhs.Def.Call.Args) == 2 {
+						appendCall := rhs.Def
+						if stackGlobalOf(appendCall.Call.Args[0]) == g {
+							elemVal, tempInstrs, ok := extractSingleAppendElementIR(fn, appendCall.Call.Args[1])
+							if ok {
+								p.stackPushes[inst] = stackPushPlan{global: g, value: elemVal}
+								p.operationsIR[inst] = g
+								p.omittedIR[appendCall] = true
+								if lv := fn.Value(appendCall.Call.Args[0]); lv != nil && lv.Def != nil {
+									p.omittedIR[lv.Def] = true
+								}
+								for _, ti := range tempInstrs {
+									p.omittedIR[ti] = true
+								}
+							}
+						}
+					}
+					continue
+				}
+				// 2. Pop / Peek: if len(s) > 0 { v := s[len(s)-1]; [s = s[:len(s)-1]] }
+				if inst.Operation == IROpIf && len(inst.Args) == 1 && len(inst.Targets) == 2 {
+					g, condInstrs := matchStackLenPositiveIR(fn, inst.Args[0], stackGlobalOf)
+					if g == nil {
+						continue
+					}
+					trueBlk := inst.Targets[0]
+					elemLoad, loadInstrs := matchStackTopElementLoadIR(fn, trueBlk, g, stackGlobalOf)
+					if elemLoad == nil {
+						continue
+					}
+					popInstrs, isPop := matchStackPopResliceIR(fn, trueBlk, g, stackGlobalOf)
+					p.stackPopPeeks[inst] = stackPopPeekPlan{global: g, isPop: isPop, elemLoad: elemLoad}
+					p.stackElemLoads[elemLoad] = inst
+					p.operationsIR[inst] = g
+					p.operationsIR[elemLoad] = g
+					for _, ci := range condInstrs {
+						p.omittedIR[ci] = true
+					}
+					for _, li := range loadInstrs {
+						p.omittedIR[li] = true
+					}
+					for _, pi := range popInstrs {
+						p.omittedIR[pi] = true
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func extractSingleAppendElementIR(fn *FunctionIR, sliceID ValueID) (ValueID, []*InstructionIR, bool) {
+	sv := fn.Value(sliceID)
+	if sv == nil || sv.Def == nil || sv.Def.Operation != IROpSlice || len(sv.Def.Args) == 0 {
+		return NoValue, nil, false
+	}
+	allocVal := fn.Value(sv.Def.Args[0])
+	if allocVal == nil || allocVal.Def == nil || allocVal.Def.Operation != IROpAlloc {
+		return NoValue, nil, false
+	}
+	var idxInst, storeInst *InstructionIR
+	for _, u := range allocVal.Users {
+		if u.Operation == IROpIndexAddr && len(u.Args) == 2 {
+			if c, ok := constantInt64IR(fn, u.Args[1]); ok && c == 0 {
+				idxInst = u
+			}
+		}
+	}
+	if idxInst == nil {
+		return NoValue, nil, false
+	}
+	if iv := fn.Value(idxInst.ID); iv != nil {
+		for _, u := range iv.Users {
+			if u.Operation == IROpStore && len(u.Args) == 2 && u.Args[0] == idxInst.ID {
+				storeInst = u
+			}
+		}
+	}
+	if storeInst == nil {
+		return NoValue, nil, false
+	}
+	return storeInst.Args[1], []*InstructionIR{sv.Def, allocVal.Def, idxInst, storeInst}, true
+}
+
+func matchStackLenPositiveIR(fn *FunctionIR, condID ValueID, stackGlobalOf func(ValueID) *GlobalIR) (*GlobalIR, []*InstructionIR) {
+	cv := fn.Value(condID)
+	if cv == nil || cv.Def == nil || cv.Def.Operation != IROpBinOp || len(cv.Def.Args) != 2 {
+		return nil, nil
+	}
+	var lenID ValueID
+	switch cv.Def.Token {
+	case token.GTR, token.NEQ:
+		if c, ok := constantInt64IR(fn, cv.Def.Args[1]); ok && c == 0 {
+			lenID = cv.Def.Args[0]
+		}
+	case token.LSS:
+		if c, ok := constantInt64IR(fn, cv.Def.Args[0]); ok && c == 0 {
+			lenID = cv.Def.Args[1]
+		}
+	}
+	if lenID == NoValue {
+		return nil, nil
+	}
+	lv := fn.Value(lenID)
+	if lv == nil || lv.Def == nil || lv.Def.Operation != IROpCall || lv.Def.Call == nil || lv.Def.Call.Builtin != "len" || len(lv.Def.Call.Args) != 1 {
+		return nil, nil
+	}
+	g := stackGlobalOf(lv.Def.Call.Args[0])
+	if g == nil {
+		return nil, nil
+	}
+	omitted := []*InstructionIR{cv.Def, lv.Def}
+	if sv := fn.Value(lv.Def.Call.Args[0]); sv != nil && sv.Def != nil && sv.Def.Operation == IROpUnOp && sv.Def.Token == token.MUL {
+		omitted = append(omitted, sv.Def)
+	}
+	return g, omitted
+}
+
+func matchStackTopElementLoadIR(fn *FunctionIR, blk *BlockIR, g *GlobalIR, stackGlobalOf func(ValueID) *GlobalIR) (*InstructionIR, []*InstructionIR) {
+	if blk == nil {
+		return nil, nil
+	}
+	for _, inst := range blk.Instructions {
+		if inst.Operation != IROpUnOp || inst.Token != token.MUL || len(inst.Args) != 1 {
+			continue
+		}
+		addrVal := fn.Value(inst.Args[0])
+		if addrVal == nil || addrVal.Def == nil || addrVal.Def.Operation != IROpIndexAddr || len(addrVal.Def.Args) != 2 {
+			continue
+		}
+		idxInst := addrVal.Def
+		if stackGlobalOf(idxInst.Args[0]) != g {
+			continue
+		}
+		subVal := fn.Value(idxInst.Args[1])
+		if subVal == nil || subVal.Def == nil || subVal.Def.Operation != IROpBinOp || subVal.Def.Token != token.SUB || len(subVal.Def.Args) != 2 {
+			continue
+		}
+		if c, ok := constantInt64IR(fn, subVal.Def.Args[1]); !ok || c != 1 {
+			continue
+		}
+		lenVal := fn.Value(subVal.Def.Args[0])
+		if lenVal == nil || lenVal.Def == nil || lenVal.Def.Operation != IROpCall || lenVal.Def.Call == nil || lenVal.Def.Call.Builtin != "len" || len(lenVal.Def.Call.Args) != 1 {
+			continue
+		}
+		if stackGlobalOf(lenVal.Def.Call.Args[0]) != g {
+			continue
+		}
+		omitted := []*InstructionIR{idxInst, subVal.Def, lenVal.Def}
+		if sv := fn.Value(idxInst.Args[0]); sv != nil && sv.Def != nil && sv.Def.Operation == IROpUnOp && sv.Def.Token == token.MUL {
+			omitted = append(omitted, sv.Def)
+		}
+		if sv := fn.Value(lenVal.Def.Call.Args[0]); sv != nil && sv.Def != nil && sv.Def.Operation == IROpUnOp && sv.Def.Token == token.MUL {
+			omitted = append(omitted, sv.Def)
+		}
+		return inst, omitted
+	}
+	return nil, nil
+}
+
+func matchStackPopResliceIR(fn *FunctionIR, blk *BlockIR, g *GlobalIR, stackGlobalOf func(ValueID) *GlobalIR) ([]*InstructionIR, bool) {
+	if blk == nil {
+		return nil, false
+	}
+	for _, inst := range blk.Instructions {
+		if inst.Operation != IROpStore || len(inst.Args) != 2 || stackGlobalOf(inst.Args[0]) != g {
+			continue
+		}
+		slVal := fn.Value(inst.Args[1])
+		if slVal == nil || slVal.Def == nil || slVal.Def.Operation != IROpSlice || len(slVal.Def.Args) < 3 {
+			continue
+		}
+		if stackGlobalOf(slVal.Def.Args[0]) != g || slVal.Def.Args[1] != NoValue {
+			continue
+		}
+		subVal := fn.Value(slVal.Def.Args[2])
+		if subVal == nil || subVal.Def == nil || subVal.Def.Operation != IROpBinOp || subVal.Def.Token != token.SUB || len(subVal.Def.Args) != 2 {
+			continue
+		}
+		if c, ok := constantInt64IR(fn, subVal.Def.Args[1]); !ok || c != 1 {
+			continue
+		}
+		lenVal := fn.Value(subVal.Def.Args[0])
+		if lenVal == nil || lenVal.Def == nil || lenVal.Def.Operation != IROpCall || lenVal.Def.Call == nil || lenVal.Def.Call.Builtin != "len" || len(lenVal.Def.Call.Args) != 1 {
+			continue
+		}
+		if stackGlobalOf(lenVal.Def.Call.Args[0]) != g {
+			continue
+		}
+		omitted := []*InstructionIR{inst, slVal.Def, subVal.Def, lenVal.Def}
+		if sv := fn.Value(slVal.Def.Args[0]); sv != nil && sv.Def != nil && sv.Def.Operation == IROpUnOp && sv.Def.Token == token.MUL {
+			omitted = append(omitted, sv.Def)
+		}
+		if sv := fn.Value(lenVal.Def.Call.Args[0]); sv != nil && sv.Def != nil && sv.Def.Operation == IROpUnOp && sv.Def.Token == token.MUL {
+			omitted = append(omitted, sv.Def)
+		}
+		return omitted, true
+	}
+	return nil, false
+}
+
+func (p *persistentResourcePlan) planRedirectMapOpsIR(module *ModuleIR, path string) error {
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if len(blk.Instructions) == 0 {
+				continue
+			}
+			ifInst := blk.Instructions[len(blk.Instructions)-1]
+			if ifInst == nil || ifInst.Operation != IROpIf || len(ifInst.Args) != 1 || len(ifInst.Targets) != 2 {
+				continue
+			}
+			trueBlk := ifInst.Targets[0]
+			falseBlk := ifInst.Targets[1]
+			if trueBlk == nil || falseBlk == nil {
+				continue
+			}
+			// Find a Redirect call in trueBlk: x.Redirect(dev) or s.Redirect(c, ingress).
+			var redirCall *InstructionIR
+			var isDev, isMsg bool
+			for _, ti := range trueBlk.Instructions {
+				if ti.Operation == IROpCall && ti.Call != nil {
+					ext := ti.Call.ExternalFunction()
+					if isXDPContextRedirect(ext, path) {
+						redirCall = ti
+						isDev = true
+						break
+					}
+					if isSKContextRedirect(ext, path) {
+						redirCall = ti
+						isMsg = ext.Signature.Recv() != nil && isContextType(ext.Signature.Recv().Type(), path, "SocketMessage")
+						break
+					}
+				}
+			}
+			if redirCall == nil || len(redirCall.Call.Args) < 2 {
+				continue
+			}
+			targetValID := redirCall.Call.Args[1]
+			g, keyID, lookupOmitted := p.matchRedirectLookupIR(fn, targetValID, ifInst.Args[0], isDev)
+			if g == nil || keyID == NoValue {
+				continue
+			}
+			plan := redirectFusionPlan{
+				global:    g,
+				key:       keyID,
+				isDev:     isDev,
+				isMsg:     isMsg,
+				redirCall: redirCall,
+			}
+			if isDev {
+				// Extract fallback Verdict from falseBlk's return instruction.
+				if len(falseBlk.Instructions) == 0 {
+					continue
+				}
+				fTerm := falseBlk.Instructions[len(falseBlk.Instructions)-1]
+				if fTerm.Operation != IROpReturn || len(fTerm.Args) != 1 {
+					continue
+				}
+				if !validMapRedirectFallbackIR(fn, fTerm.Args[0]) {
+					if fn.Source != nil && fn.Source.Fset != nil {
+						return sourceError(fn.Source.Fset, fTerm.Position, "Redirect fallback must be one of Aborted, Drop, Pass, or Tx")
+					}
+					return FormatError("Redirect fallback must be one of Aborted, Drop, Pass, or Tx")
+				}
+				plan.fallback = fTerm.Args[0]
+			} else {
+				plan.ingress = redirCall.Call.Args[2]
+				if len(falseBlk.Instructions) == 1 && falseBlk.Instructions[0].Operation == IROpReturn && len(falseBlk.Instructions[0].Args) == 1 {
+					if c, ok := constantInt64IR(fn, falseBlk.Instructions[0].Args[0]); ok && c == verdictDrop {
+						plan.falseDrop = true
+					}
+				}
+			}
+			p.redirectFusions[ifInst] = plan
+			p.operationsIR[ifInst] = g
+			p.omittedIR[redirCall] = true
+			if len(trueBlk.Instructions) > 0 {
+				if tRet := trueBlk.Instructions[len(trueBlk.Instructions)-1]; tRet.Operation == IROpReturn && len(tRet.Args) == 1 && tRet.Args[0] == redirCall.ID {
+					p.omittedIR[tRet] = true
+				}
+			}
+			for _, oi := range lookupOmitted {
+				p.omittedIR[oi] = true
+			}
+		}
+	}
+	return nil
+}
+
+func (p *persistentResourcePlan) matchRedirectLookupIR(fn *FunctionIR, valID, condID ValueID, isDev bool) (*GlobalIR, ValueID, []*InstructionIR) {
+	v := fn.Value(valID)
+	if v == nil || v.Def == nil {
+		return nil, NoValue, nil
+	}
+	wantArrayKind := ebpf.SockMap
+	wantMapKind := ebpf.SockHash
+	if isDev {
+		wantArrayKind = ebpf.DevMap
+		wantMapKind = ebpf.DevMapHash
+	}
+	// Map form: v = Extract(Lookup(g, key), 0), cond = Extract(Lookup(g, key), 1).
+	if v.Def.Operation == IROpExtract && v.Def.FieldIdx == 0 && len(v.Def.Args) == 1 {
+		lkVal := fn.Value(v.Def.Args[0])
+		if lkVal != nil && lkVal.Def != nil && lkVal.Def.Operation == IROpLookup && lkVal.Def.CommaOk && len(lkVal.Def.Args) >= 2 {
+			g := p.globalForValueIR(fn, lkVal.Def.Args[0])
+			if g != nil && g.NativeMapKind == wantMapKind {
+				cv := fn.Value(condID)
+				if cv != nil && cv.Def != nil && cv.Def.Operation == IROpExtract && cv.Def.FieldIdx == 1 && len(cv.Def.Args) == 1 && cv.Def.Args[0] == lkVal.ID {
+					omitted := []*InstructionIR{v.Def, lkVal.Def, cv.Def}
+					if mv := fn.Value(lkVal.Def.Args[0]); mv != nil && mv.Def != nil && mv.Def.Operation == IROpUnOp && mv.Def.Token == token.MUL {
+						omitted = append(omitted, mv.Def)
+					}
+					return g, lkVal.Def.Args[1], omitted
+				}
+			}
+		}
+	}
+	// Array form: v = *(&g[key]), or copied through a local alloc for structs like net.Interface.
+	if v.Def.Operation == IROpUnOp && v.Def.Token == token.MUL && len(v.Def.Args) == 1 {
+		var extraOmitted []*InstructionIR
+		addrVal := fn.Value(v.Def.Args[0])
+		// Unwrap local copy alloc: alloc = new T; *alloc = *(&g[key]); v = *alloc.
+		if addrVal != nil && addrVal.Def != nil && addrVal.Def.Operation == IROpAlloc {
+			for _, u := range addrVal.Users {
+				if u.Operation == IROpStore && len(u.Args) == 2 && u.Args[0] == addrVal.ID {
+					if srcVal := fn.Value(u.Args[1]); srcVal != nil && srcVal.Def != nil && srcVal.Def.Operation == IROpUnOp && srcVal.Def.Token == token.MUL && len(srcVal.Def.Args) == 1 {
+						extraOmitted = append(extraOmitted, addrVal.Def, u, srcVal.Def)
+						addrVal = fn.Value(srcVal.Def.Args[0])
+						break
+					}
+				}
+			}
+		}
+		if addrVal != nil && addrVal.Def != nil && addrVal.Def.Operation == IROpIndexAddr && len(addrVal.Def.Args) == 2 {
+			g := p.globalForValueIR(fn, addrVal.Def.Args[0])
+			if g == nil {
+				g = globalIRFromValue(fn, addrVal.Def.Args[0], make(map[ValueID]bool))
+			}
+			if g != nil && g.NativeMapKind == wantArrayKind {
+				cv := fn.Value(condID)
+				if cv != nil && cv.Def != nil && cv.Def.Operation == IROpBinOp && cv.Def.Token == token.NEQ && len(cv.Def.Args) == 2 {
+					omitted := append([]*InstructionIR{v.Def, addrVal.Def, cv.Def}, extraOmitted...)
+					if isDev {
+						// dev.Index != 0
+						if fv := fn.Value(cv.Def.Args[0]); fv != nil && fv.Def != nil && (fv.Def.Operation == IROpField || fv.Def.Operation == IROpUnOp) {
+							omitted = append(omitted, fv.Def)
+							if fv.Def.Operation == IROpUnOp && len(fv.Def.Args) == 1 {
+								if fav := fn.Value(fv.Def.Args[0]); fav != nil && fav.Def != nil && fav.Def.Operation == IROpFieldAddr {
+									omitted = append(omitted, fav.Def)
+								}
+							}
+						}
+					}
+					return g, addrVal.Def.Args[1], omitted
+				}
+			}
+		}
+	}
+	return nil, NoValue, nil
+}
+
+func (b *backend) lowerNativeStackPushIR(_ *InstructionIR, r mapResource, push stackPushPlan) error {
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(push.value, r.valueType, s.value); err != nil {
+		return err
+	}
+	registers, err := currentBPF.helper.arguments(3)
+	if err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMapPtr(registers[0], 0).WithReference(r.name),
+		asm.Mov.Reg(registers[1], asm.R10),
+		asm.Add.Imm(registers[1], int32(s.value)),
+		asm.Mov.Imm(registers[2], 0),
+		kernelHelperInstruction(asm.FnMapPushElem),
+	)
+	return nil
+}
+
+func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResource, plan stackPopPeekPlan) error {
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	slot, ok := b.stackPopSlots[ifInst]
+	if !ok {
+		var err error
+		slot, err = b.allocate(r.valueSize)
+		if err != nil {
+			return err
+		}
+		b.stackPopSlots[ifInst] = slot
+	}
+	registers, err := currentBPF.helper.arguments(2)
+	if err != nil {
+		return err
+	}
+	helper := asm.FnMapPeekElem
+	if plan.isPop {
+		helper = asm.FnMapPopElem
+	}
+	b.emit(
+		asm.LoadMapPtr(registers[0], 0).WithReference(r.name),
+		asm.Mov.Reg(registers[1], asm.R10),
+		asm.Add.Imm(registers[1], int32(slot)),
+		kernelHelperInstruction(helper),
+		asm.JEq.Imm(currentBPF.helper.resultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[0])),
+		asm.Ja.Label(b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])),
+	)
+	return nil
+}
+
+func (b *backend) lowerNativeStackElemLoadIR(elemLoad *InstructionIR, r mapResource, ifInst *InstructionIR) error {
+	slot, ok := b.stackPopSlots[ifInst]
+	if !ok {
+		return FormatError("BPF_MAP_TYPE_STACK pop/peek slot was not allocated")
+	}
+	if isScalar(r.valueType) {
+		b.emit(asm.LoadMem(asm.R0, asm.R10, slot, b.scalarSize(r.valueType)))
+		b.normalize(asm.R0, r.valueType)
+		return b.storeIR(elemLoad.ID, asm.R0)
+	}
+	dst, ok := b.aggregateStorageForIR(elemLoad.ID)
+	if !ok {
+		return FormatError("BPF_MAP_TYPE_STACK aggregate element has no storage")
+	}
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(slot)),
+		asm.Mov.Reg(asm.R2, asm.R10),
+		asm.Add.Imm(asm.R2, int32(dst.offset)),
+	)
+	return b.copyMemory(r.valueType, asm.R1, asm.R2)
+}
+
+func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, plan redirectFusionPlan) error {
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	if plan.isDev {
+		if !b.entry || b.contract.kind != ebpf.XDP {
+			return FormatError("XDP.Redirect requires an XDP entry contract")
+		}
+		registers, err := currentBPF.helper.arguments(3)
+		if err != nil {
+			return err
+		}
+		if err := b.loadIR(plan.key, registers[1]); err != nil {
+			return err
+		}
+		b.normalize(registers[1], types.Typ[types.Uint32])
+		fallbackVal := b.irValue(plan.fallback)
+		if err := b.loadIR(plan.fallback, registers[2]); err != nil {
+			return err
+		}
+		b.emitVerdictABITranslation(registers[2], fallbackVal)
+		b.emit(
+			asm.LoadMapPtr(registers[0], 0).WithReference(r.name),
+			kernelHelperInstruction(asm.FnRedirectMap),
+		)
+		b.normalize(currentBPF.helper.resultRegister, types.Typ[types.Uint32])
+		b.emit(asm.Return())
+		return nil
+	}
+	// SockMap / SockHash redirect for SKSKB or SocketMessage.
+	wantKind := ebpf.SkSKB
+	helper := asm.FnSkRedirectMap
+	if r.kind == ebpf.SockHash {
+		helper = asm.FnSkRedirectHash
+	}
+	if plan.isMsg {
+		wantKind = ebpf.SkMsg
+		helper = asm.FnMsgRedirectMap
+		if r.kind == ebpf.SockHash {
+			helper = asm.FnMsgRedirectHash
+		}
+	}
+	if !b.entry || b.contract.kind != wantKind || b.contextSlot == 0 {
+		return FormatError("socket Redirect requires the matching SKSKB or SocketMessage entry contract")
+	}
+	registers, err := currentBPF.helper.arguments(4)
+	if err != nil {
+		return err
+	}
+	if r.kind == ebpf.SockHash {
+		s := b.resourceScratch
+		if err := b.materializeMapOperandIR(plan.key, r.keyType, s.key); err != nil {
+			return err
+		}
+		b.emit(asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(s.key)))
+	} else {
+		if err := b.loadIR(plan.key, registers[2]); err != nil {
+			return err
+		}
+		b.normalize(registers[2], types.Typ[types.Uint32])
+	}
+	if err := b.loadIR(plan.ingress, registers[3]); err != nil {
+		return err
+	}
+	b.normalize(registers[3], types.Typ[types.Bool])
+	b.emit(
+		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMapPtr(registers[1], 0).WithReference(r.name),
+		kernelHelperInstruction(helper),
+	)
+	if plan.falseDrop {
+		b.emit(asm.Return())
+		return nil
+	}
+	b.emit(
+		asm.JEq.Imm(currentBPF.helper.resultRegister, 0, b.edgeLabelIR(ifInst.Block, ifInst.Targets[1])),
+		asm.Return(),
+	)
+	return nil
+}
+
+func (b *backend) lowerNativeLPMResourceIR(instruction *InstructionIR, r mapResource) error {
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	var keyID ValueID
+	var helper asm.BuiltinFunc
+	isUpdate := false
+	isDelete := false
+	switch instruction.Operation {
+	case IROpLookup:
+		keyID = instruction.Args[1]
+		helper = asm.FnMapLookupElem
+	case IROpMapUpdate:
+		keyID = instruction.Args[1]
+		helper = asm.FnMapUpdateElem
+		isUpdate = true
+		if err := b.materializeMapOperandIR(instruction.Args[2], r.valueType, s.value); err != nil {
+			return err
+		}
+	case IROpCall:
+		keyID = instruction.Call.Args[1]
+		helper = asm.FnMapDeleteElem
+		isDelete = true
+	default:
+		return FormatError("unsupported LPMTrie operation")
+	}
+	key := b.irValue(keyID)
+	if key == nil {
+		return FormatError("LPMTrie key is missing from MIR")
+	}
+	if err := b.loadAggregateAddress(key, asm.R1); err != nil {
+		return err
+	}
+	invalid := b.valueLabelIR(instruction.ID, "lpm_invalid")
+	done := b.valueLabelIR(instruction.ID, "lpm_done")
+	b.emit(asm.LoadMem(asm.R0, asm.R1, netipKindOffset, asm.Byte), asm.JEq.Imm(asm.R0, netipKindInvalid, invalid))
+	if isNetipPrefixType(key.Type) {
+		b.emit(asm.LoadMem(asm.R2, asm.R1, netipPrefixOffset, asm.Byte), asm.JEq.Imm(asm.R2, 0, invalid), asm.Sub.Imm(asm.R2, 1))
+	} else {
+		ready := b.valueLabelIR(instruction.ID, "lpm_addr_width")
+		b.emit(asm.Mov.Imm(asm.R2, 32), asm.JEq.Imm(asm.R0, netipKindV4, ready), asm.Mov.Imm(asm.R2, 128))
+		b.mark(ready)
+	}
+	if r.keySize == 8 {
+		b.emit(asm.JNE.Imm(asm.R0, netipKindV4, invalid), asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), asm.StoreMem(asm.R10, s.key+4, asm.R3, asm.Word))
+	} else {
+		v6, ready := b.valueLabelIR(instruction.ID, "lpm_v6"), b.valueLabelIR(instruction.ID, "lpm_ready")
+		b.emit(asm.JNE.Imm(asm.R0, netipKindV4, v6), asm.Add.Imm(asm.R2, 96), asm.StoreImm(asm.R10, s.key+4, 0, asm.Word), asm.StoreImm(asm.R10, s.key+8, 0, asm.Word), asm.StoreImm(asm.R10, s.key+12, 0, asm.Half), asm.StoreImm(asm.R10, s.key+14, 65535, asm.Half), asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), asm.StoreMem(asm.R10, s.key+16, asm.R3, asm.Word), asm.Ja.Label(ready))
+		b.mark(v6)
+		for offset := int16(0); offset < 16; offset += 4 {
+			b.emit(asm.LoadMem(asm.R3, asm.R1, offset, asm.Word), asm.StoreMem(asm.R10, s.key+4+offset, asm.R3, asm.Word))
+		}
+		b.mark(ready)
+	}
+	b.emit(asm.StoreMem(asm.R10, s.key, asm.R2, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(r.name), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(s.key)))
+	if isUpdate {
+		b.emit(asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(s.value)), asm.Mov.Imm(asm.R4, 0))
+	}
+	b.emit(kernelHelperInstruction(helper))
+	if isUpdate || isDelete {
+		b.mark(invalid)
+		b.mark(done)
+		return nil
+	}
+	resultID, presentID := resourceExtractsIR(instruction.Block.Function, instruction)
+	b.emit(asm.JEq.Imm(asm.R0, 0, invalid), asm.Mov.Reg(asm.R1, asm.R0))
+	if resultID != NoValue {
+		if isScalar(r.valueType) {
+			b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(r.valueType)))
+			b.normalize(asm.R0, r.valueType)
+			if err := b.storeIR(resultID, asm.R0); err != nil {
+				return err
+			}
+		} else if dst, ok := b.aggregateStorageForIR(resultID); ok {
+			if err := b.copyCanonicalFields(r.valueType, asm.R1, 0, dst.offset); err != nil {
+				return err
+			}
+		}
+	}
+	if presentID != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		if err := b.storeIR(presentID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Ja.Label(done))
+	b.mark(invalid)
+	if resultID != NoValue {
+		if isScalar(r.valueType) {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeIR(resultID, asm.R0); err != nil {
+				return err
+			}
+		} else if dst, ok := b.aggregateStorageForIR(resultID); ok {
+			b.zeroMemory(dst.offset, r.valueSize)
+		}
+	}
+	if presentID != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		if err := b.storeIR(presentID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.mark(done)
+	return nil
+}
+
+func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapResource) error {
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(instruction.Args[1], r.valueType, s.value); err != nil {
+		return err
+	}
+	if instruction.Operation == IROpMapUpdate {
+		registers, err := currentBPF.helper.arguments(3)
+		if err != nil {
+			return err
+		}
+		b.emit(
+			asm.LoadMapPtr(registers[0], 0).WithReference(r.name),
+			asm.Mov.Reg(registers[1], asm.R10),
+			asm.Add.Imm(registers[1], int32(s.value)),
+			asm.Mov.Imm(registers[2], 0),
+			kernelHelperInstruction(asm.FnMapPushElem),
+		)
+		return nil
+	}
+	registers, err := currentBPF.helper.arguments(2)
+	if err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMapPtr(registers[0], 0).WithReference(r.name),
+		asm.Mov.Reg(registers[1], asm.R10),
+		asm.Add.Imm(registers[1], int32(s.value)),
+		kernelHelperInstruction(asm.FnMapPeekElem),
+	)
+	present := b.valueLabelIR(instruction.ID, "bloom_hit")
+	done := b.valueLabelIR(instruction.ID, "bloom_done")
+	b.emit(
+		asm.JEq.Imm(currentBPF.helper.resultRegister, 0, present),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Ja.Label(done),
+	)
+	b.mark(present)
+	b.emit(asm.Mov.Imm(asm.R0, 1))
+	b.mark(done)
+	if instruction.CommaOk {
+		_, presentID := resourceExtractsIR(instruction.Block.Function, instruction)
+		if presentID != NoValue {
+			return b.storeIR(presentID, asm.R0)
+		}
+		return nil
+	}
+	return nil
+}
+
+func (b *backend) lowerNativePerfSendIR(instruction *InstructionIR, r mapResource) error {
+	if !b.entry || b.contextSlot == 0 {
+		return FormatError("perf event channel send requires a BPF entry context")
+	}
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	var eventVal ValueID
+	if instruction.Operation == IROpSend {
+		if len(instruction.Args) < 2 {
+			return FormatError("perf event send has incomplete operands")
+		}
+		eventVal = instruction.Args[1]
+	} else if instruction.Operation == IROpSelect && instruction.Select != nil && len(instruction.Select.States) == 1 && !instruction.Select.Blocking && instruction.Select.States[0].Dir == types.SendOnly {
+		eventVal = instruction.Select.States[0].Send
+	} else {
+		return FormatError("perf event channel requires a send or single non-blocking send select")
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(eventVal, r.eventType, s.value); err != nil {
+		return err
+	}
+	registers, err := currentBPF.helper.arguments(5)
+	if err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMapPtr(registers[1], 0).WithReference(r.name),
+		asm.LoadImm(registers[2], bpfFlagCurrentCPU, asm.DWord),
+		asm.Mov.Reg(registers[3], asm.R10),
+		asm.Add.Imm(registers[3], int32(s.value)),
+		asm.Mov.Imm(registers[4], int32(r.eventSize)),
+		kernelHelperInstruction(asm.FnPerfEventOutput),
+	)
+	if instruction.Operation == IROpSelect {
+		sent := b.valueLabelIR(instruction.ID, "perf_sent")
+		done := b.valueLabelIR(instruction.ID, "perf_done")
+		b.emit(asm.JEq.Imm(currentBPF.helper.resultRegister, 0, sent))
+		if err := b.setSelectResult(instruction, -1, 0); err != nil {
+			return err
+		}
+		b.emit(asm.Ja.Label(done))
+		b.mark(sent)
+		if err := b.setSelectResult(instruction, 0, 0); err != nil {
+			return err
+		}
+		b.mark(done)
+	}
+	return nil
 }

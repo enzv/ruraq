@@ -15,10 +15,10 @@ type DynamicArrayFields struct {
 	Values [2]uint64
 }
 
-func GuardedSignedIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func GuardedSignedIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{3, 4}
@@ -28,13 +28,13 @@ func GuardedSignedIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = values[index]
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func GuardedOrIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func GuardedOrIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{3, 4}
@@ -46,13 +46,13 @@ func GuardedOrIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = values[index]
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func GuardedUnsignedIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func GuardedUnsignedIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{3, 4}
@@ -62,13 +62,13 @@ func GuardedUnsignedIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = values[index]
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func JoinedIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func JoinedIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{3, 4}
@@ -79,13 +79,13 @@ func JoinedIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 		index = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], values[index])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func BoundedLoopIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func BoundedLoopIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint32{
@@ -99,13 +99,13 @@ func BoundedLoopIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 		total += values[index]
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], total)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func GuardedStructArrayIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func GuardedStructArrayIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	container := DynamicArrayFields{
@@ -117,7 +117,7 @@ func GuardedStructArrayIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = uint32(container.Values[index])
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func UnsafeDynamicIndex(ctx *ruraq.Tracepoint) {
@@ -162,10 +162,10 @@ func UnsafeWrappingConversion(ctx *ruraq.Tracepoint) {
 	}
 }
 
-func ArrayCopy(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayCopy(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := [2]uint32{binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12])}
@@ -173,20 +173,20 @@ func ArrayCopy(ctx *ruraq.XDP) ruraq.XDPAction {
 	source[0] = binary.LittleEndian.Uint32(pkt[12:16])
 	packetResult := copy[0]*10 + copy[1]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ArrayArgument(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayArgument(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := [2]uint32{binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12])}
 	result := adjustArray(source, binary.LittleEndian.Uint32(pkt[12:16]))
 	packetResult := result + source[0]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func adjustArray(values [2]uint32, replacement uint32) uint32 {
@@ -194,26 +194,26 @@ func adjustArray(values [2]uint32, replacement uint32) uint32 {
 	return values[0]*10 + values[1]
 }
 
-func ArrayResult(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayResult(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := makeArray(binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12]))
 	packetResult := values[0]*10 + values[1]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func makeArray(first, second uint32) [2]uint32 {
 	return [2]uint32{first, second}
 }
 
-func ArrayStructValueIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayStructValueIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]RangePair{
@@ -224,17 +224,17 @@ func ArrayStructValueIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 	values[1].X = uint8(binary.LittleEndian.Uint32(pkt[20:24]))
 	packetResult := uint32(pair.X)*100 + uint32(values[1].X) + pair.Y
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicArrayIndex(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicArrayIndex(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{binary.LittleEndian.Uint32(pkt[8:12]), binary.LittleEndian.Uint32(pkt[12:16])}
 	index := binary.LittleEndian.Uint32(pkt[4:8]) & 1
 	binary.LittleEndian.PutUint32(pkt[0:4], values[index])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

@@ -3429,36 +3429,39 @@ func TestCompileContractReturnPolicies(t *testing.T) {
 		want string
 	}{
 		{
-			name: "tcx rejects invalid verdict 1",
+			name: "tcx rejects invalid verdict Tx",
 			code: `package testpkg
 import "ruraq.dev"
-func BadTCX(ctx *ruraq.TC) ruraq.TCXAction { return 1 }
+//ruraq:section tcx/ingress
+func BadTCX(tc *ruraq.TC) ruraq.Verdict { return ruraq.Tx }
 `,
-			want: "not proven to be one of -1, 0, 2, or 7",
+			want: "does not support ruraq.Verdict",
 		},
 		{
-			name: "netkit rejects invalid verdict 3",
+			name: "netkit rejects invalid verdict Aborted",
 			code: `package testpkg
 import "ruraq.dev"
-func BadNetkit(ctx *ruraq.TC) ruraq.NetkitAction { return 3 }
+//ruraq:section netkit/primary
+func BadNetkit(tc *ruraq.TC) ruraq.Verdict { return ruraq.Aborted }
 `,
-			want: "not proven to be one of -1, 0, 2, or 7",
+			want: "does not support ruraq.Verdict",
 		},
 		{
-			name: "cgroup ingress rejects congestion bit 2",
+			name: "cgroup ingress rejects raw int32",
 			code: `package testpkg
 import "ruraq.dev"
-func BadIngress(ctx *ruraq.CgroupSKB) int32 { return 2 }
+func BadIngress(c *ruraq.CgroupSKB) int32 { return 2 }
 `,
-			want: "func(*ruraq.CgroupSKB) bool",
+			want: "func(*ruraq.CgroupSKB) bool or ruraq.Verdict",
 		},
 		{
-			name: "cgroup egress rejects 4",
+			name: "cgroup egress rejects Next",
 			code: `package testpkg
 import "ruraq.dev"
-func BadEgress(ctx *ruraq.CgroupSKB) ruraq.CgroupVerdict { return 4 }
+//ruraq:section cgroup_skb/egress
+func BadEgress(c *ruraq.CgroupSKB) ruraq.Verdict { return ruraq.Next }
 `,
-			want: "not proven within [0, 3]",
+			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "socket filter rejects negative return",
@@ -3543,9 +3546,9 @@ func Guard(addr uint64, prev int32) error {
 //ruraq:section lsm_cgroup/mmap_addr
 func CgroupGuard(addr uint64) int32 {
 	if addr < 4096 {
-		return int32(ruraq.CgroupDeny)
+		return int32(ruraq.Drop)
 	}
-	return int32(ruraq.CgroupAllow)
+	return int32(ruraq.Pass)
 }
 
 //ruraq:section tp_btf/sched_switch
@@ -3635,7 +3638,7 @@ func TestCompileRejectsInvalidEntryDirectives(t *testing.T) {
 		},
 		{
 			name: "contradictory closed context and directive",
-			code: "package testpkg\nimport \"ruraq.dev\"\n//ruraq:section fentry/foo\nfunc Bad(ctx *ruraq.XDP) ruraq.XDPAction { return ruraq.XDPPass }\n",
+			code: "package testpkg\nimport \"ruraq.dev\"\n//ruraq:section fentry/foo\nfunc Bad(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }\n",
 			want: "incompatible context *ruraq.XDP",
 		},
 		{
@@ -3669,11 +3672,11 @@ import "ruraq.dev"
 
 var Observed [4]int32
 
-func ExplicitTCX(ctx *ruraq.TC) ruraq.TCXAction {
+func ExplicitTCX(ctx *ruraq.TC) ruraq.Verdict {
 	if len(ctx.Bytes()) >= 14 {
-		return ruraq.TCXPass
+		return ruraq.Pass
 	}
-	return ruraq.TCXDrop
+	return ruraq.Drop
 }
 
 func ExplicitCgroupIngress(ctx *ruraq.CgroupSKB) bool {
@@ -3683,11 +3686,13 @@ func ExplicitCgroupIngress(ctx *ruraq.CgroupSKB) bool {
 	return false
 }
 
-func ExplicitCgroupEgress(ctx *ruraq.CgroupSKB) ruraq.CgroupVerdict {
-	if len(ctx.Bytes()) > 0 {
-		return ruraq.CgroupAllow | ruraq.CgroupCongestion
+//ruraq:section cgroup_skb/egress
+func ExplicitCgroupEgress(c *ruraq.CgroupSKB) ruraq.Verdict {
+	if len(c.Bytes()) > 0 {
+		c.ReportCongestion()
+		return ruraq.Pass
 	}
-	return ruraq.CgroupDeny
+	return ruraq.Drop
 }
 
 func ExplicitSocketFilter(ctx *ruraq.SocketFilter) int {
@@ -3771,9 +3776,9 @@ func TestEntryReturnContracts(t *testing.T) {
 		want                    string
 	}{
 		{"nonvoid observation", "", "nonvoid-tracepoint", ebpf.TracePoint, "no return value"},
-		{"raw XDP result", "", "raw-xdp-result", ebpf.XDP, "ruraq.XDPAction"},
-		{"TC verdict on XDP", "", "tc-verdict-on-xdp", ebpf.XDP, "cannot use"},
-		{"XDP verdict on TC", "", "xdp-verdict-on-tc", ebpf.SchedCLS, "cannot use"},
+		{"raw XDP result", "", "raw-xdp-result", ebpf.XDP, "ruraq.Verdict"},
+		{"TC verdict on XDP", "", "tc-verdict-on-xdp", ebpf.XDP, "does not support ruraq.Verdict"},
+		{"XDP verdict on TC", "", "xdp-verdict-on-tc", ebpf.SchedCLS, "does not support ruraq.Verdict"},
 		{"raw redirect fallback", "", "raw-redirect-fallback", ebpf.XDP, "cannot use"},
 		{"aggregate debug argument", "", "aggregate-debug-argument", ebpf.TracePoint, "print supports only constant strings and integers"},
 	} {
@@ -3885,4 +3890,52 @@ func TestAnalyzerContracts(t *testing.T) {
 func TestAnalyzerReportsMissingRequiredSection(t *testing.T) {
 	root := materializeModule(t, "analyzer_contracts")
 	analysistest.Run(t, filepath.Join(root, "app"), Analyzer, "./missing_section")
+}
+
+func TestTaskIdentityAndAddrPortDeadLoad(t *testing.T) {
+	if _, err := testCompileObject("testdata/tracepoint.go", "TaskIdentityTracepoint", ebpf.TracePoint, &Options{License: "GPL"}); err != nil {
+		t.Fatalf("TaskIdentityTracepoint compile error: %v", err)
+	}
+	if _, err := testCompileObject("testdata/tracepoint.go", "TaskIdentityXDPRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "task context") {
+		t.Fatalf("TaskIdentityXDPRejected error = %v, want task-context rejection", err)
+	}
+
+	apObj, err := testCompileObject("testdata/tc.go", "Connect6PortOnly", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/connect6"})
+	if err != nil {
+		t.Fatalf("Connect6PortOnly compile error: %v", err)
+	}
+	apSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(apObj))
+	if err != nil {
+		t.Fatalf("load Connect6PortOnly spec: %v", err)
+	}
+	for _, ins := range apSpec.Programs["Connect6PortOnly"].Instructions {
+		if ins.OpCode.Class() == asm.LdXClass && ins.OpCode.Mode() == asm.MemMode && ins.OpCode.Size() == asm.Word &&
+			ins.Src == asm.R1 && ins.Offset >= 8 && ins.Offset <= 20 {
+			t.Errorf("Connect6PortOnly emitted dead IPv6 address load: %v", ins)
+		}
+	}
+}
+
+func TestVerdictAndCgroupModifiers(t *testing.T) {
+	if _, err := testCompileObject("testdata/tc.go", "VerdictXDPNextRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+		t.Fatal("VerdictXDPNextRejected unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/tc.go", "VerdictNetfilterTxRejected", ebpf.Netfilter, &Options{License: "GPL"}); err == nil {
+		t.Fatal("VerdictNetfilterTxRejected unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/tc.go", "VerdictTCNextRejected", ebpf.SchedCLS, &Options{License: "GPL"}); err == nil {
+		t.Fatal("VerdictTCNextRejected unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/tc.go", "CgroupEgressCongestion", ebpf.CGroupSKB, &Options{License: "GPL", Section: "cgroup_skb/egress"}); err != nil {
+		t.Fatalf("CgroupEgressCongestion failed: %v", err)
+	}
+	if _, err := testCompileObject("testdata/tc.go", "CgroupIngressCongestionRejected", ebpf.CGroupSKB, &Options{License: "GPL", Section: "cgroup_skb/ingress"}); err == nil {
+		t.Fatal("CgroupIngressCongestionRejected unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/tc.go", "CgroupBindBypass", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/bind4"}); err != nil {
+		t.Fatalf("CgroupBindBypass failed: %v", err)
+	}
+	if _, err := testCompileObject("testdata/tc.go", "CgroupConnectBypassRejected", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/connect4"}); err == nil {
+		t.Fatal("CgroupConnectBypassRejected unexpectedly compiled")
+	}
 }

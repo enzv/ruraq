@@ -17,7 +17,8 @@ type taskStruct struct {
 }
 
 var (
-	watchedPIDs = ruraq.BloomFilter[uint32]{MaxEntries: 4096}
+	//ruraq:map bloom
+	watchedPIDs = make(map[uint32]struct{}, 4096)
 	//ruraq:map percpu
 	callCounts = make(map[uint32]uint64, 1024)
 )
@@ -28,7 +29,7 @@ func EnterOpen(_ *ruraq.Tracing) {
 		return
 	}
 	pid := uint32(os.Getpid())
-	if !watchedPIDs.Contains(pid) {
+	if _, ok := watchedPIDs[pid]; !ok {
 		return
 	}
 	callCounts[pid]++
@@ -37,7 +38,7 @@ func EnterOpen(_ *ruraq.Tracing) {
 //ruraq:section fexit/do_sys_openat2
 func ExitOpen(_ *ruraq.Tracing) {
 	pid := uint32(os.Getpid())
-	if !watchedPIDs.Contains(pid) {
+	if _, ok := watchedPIDs[pid]; !ok {
 		return
 	}
 	if _, ok := callCounts[pid]; ok {

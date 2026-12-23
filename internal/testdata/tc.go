@@ -23,31 +23,33 @@ func SocketFilterByte(ctx *ruraq.SocketFilter) int {
 	return int(packet[0])
 }
 
-func NetfilterPacketPolicy(ctx *ruraq.Netfilter) ruraq.NetfilterAction {
+func NetfilterPacketPolicy(ctx *ruraq.Netfilter) ruraq.Verdict {
 	// An IPv4 UDP packet with a seven-byte payload carries 35 bytes at LOCAL_OUT.
 	if ctx.PacketLen() == 35 {
-		return ruraq.NetfilterDrop
+		return ruraq.Drop
 	}
-	return ruraq.NetfilterAccept
+	return ruraq.Pass
 }
 
-func TCDatagramAction(ctx *ruraq.TC) ruraq.TCAction {
+func TCDatagramAction(ctx *ruraq.TC) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 43 {
-		return ruraq.TCOK
+		return ruraq.Pass
 	}
 	if pkt[14] == 0x45 && pkt[23] == 17 && pkt[42] == 'b' {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
-	return ruraq.TCOK
+	return ruraq.Pass
 }
 
-func TCXIngressPolicy(ctx *ruraq.TC) ruraq.TCXAction {
-	return ruraq.TCXPass
+//ruraq:section tcx/ingress
+func TCXIngressPolicy(ctx *ruraq.TC) ruraq.Verdict {
+	return ruraq.Pass
 }
 
-func NetkitPrimaryPolicy(ctx *ruraq.TC) ruraq.NetkitAction {
-	return ruraq.NetkitPass
+//ruraq:section netkit/primary
+func NetkitPrimaryPolicy(ctx *ruraq.TC) ruraq.Verdict {
+	return ruraq.Pass
 }
 
 func CgroupPacketPolicy(ctx *ruraq.CgroupSKB) bool {
@@ -130,29 +132,29 @@ func SocketFrameLength(ctx *ruraq.SKSKB) int {
 	return 8
 }
 
-func SocketStreamVerdict(ctx *ruraq.SKSKB) ruraq.SKAction {
+func SocketStreamVerdict(ctx *ruraq.SKSKB) ruraq.Verdict {
 	if len(ctx.Bytes()) == 4 {
-		return ruraq.SKDrop
+		return ruraq.Drop
 	}
-	return ruraq.SKPass
+	return ruraq.Pass
 }
 
-func SocketMessageVerdict(ctx *ruraq.SocketMessage) ruraq.SKAction {
+func SocketMessageVerdict(ctx *ruraq.SocketMessage) ruraq.Verdict {
 	if len(ctx.Bytes()) == 7 {
-		return ruraq.SKDrop
+		return ruraq.Drop
 	}
-	return ruraq.SKPass
+	return ruraq.Pass
 }
 
-func SelectFlowDissector(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
+func SelectFlowDissector(ctx *ruraq.FlowDissector) bool {
 	pkt := ctx.Bytes()
 	if len(pkt) < 40 {
-		return ruraq.FlowReject
+		return false
 	}
 	// The packet view for this Ethernet policy begins at the link header.
 	if pkt[12] != 8 || pkt[13] != 0 || pkt[14] != 0x45 || pkt[23] != unix.IPPROTO_UDP ||
 		pkt[20]&0x3f != 0 || pkt[21] != 0 || uint32(binary.LittleEndian.Uint16(pkt[38:])) == 0 {
-		return ruraq.FlowReject
+		return false
 	}
 	srcIP := [4]byte{pkt[26], pkt[27], pkt[28], pkt[29]}
 	dstIP := [4]byte{pkt[30], pkt[31], pkt[32], pkt[33]}
@@ -161,33 +163,33 @@ func SelectFlowDissector(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
 	src := netip.AddrPortFrom(netip.AddrFrom4(srcIP), srcPort)
 	dst := netip.AddrPortFrom(netip.AddrFrom4(dstIP), dstPort)
 	ctx.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
-	return ruraq.FlowParsed
+	return true
 }
 
-func TCPolicy(ctx *ruraq.TC) ruraq.TCAction {
+func TCPolicy(ctx *ruraq.TC) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 38 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	if pkt[14] != 0x45 || pkt[23] != 17 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	if pkt[30] != 10 || pkt[31] != 0 || pkt[32] != 0 || pkt[33] != 1 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	if pkt[36] != 0 || pkt[37] != 80 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
-	return ruraq.TCOK
+	return ruraq.Pass
 }
 
-func TCDNAT(ctx *ruraq.TC) ruraq.TCAction {
+func TCDNAT(ctx *ruraq.TC) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 38 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	if pkt[14] != 0x45 || pkt[23] != 17 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	checksum := uint32(binary.LittleEndian.Uint16(pkt[24:]))
 	oldDestinationWord := uint32(binary.LittleEndian.Uint16(pkt[32:]))
@@ -204,13 +206,13 @@ func TCDNAT(ctx *ruraq.TC) ruraq.TCAction {
 	return ctx.Redirect(1)
 }
 
-func TCReverseNAT(ctx *ruraq.TC) ruraq.TCAction {
+func TCReverseNAT(ctx *ruraq.TC) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 36 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	if pkt[14] != 0x45 || pkt[23] != 17 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	checksum := uint32(binary.LittleEndian.Uint16(pkt[24:]))
 	oldSourceWord := uint32(binary.LittleEndian.Uint16(pkt[28:]))
@@ -224,7 +226,7 @@ func TCReverseNAT(ctx *ruraq.TC) ruraq.TCAction {
 	sum = (sum & 0xffff) + (sum >> 16)
 	sum = (sum & 0xffff) + (sum >> 16)
 	binary.LittleEndian.PutUint16(pkt[24:], ^uint16(sum))
-	return ruraq.TCOK
+	return ruraq.Pass
 }
 
 //ruraq:section cgroup/connect6
@@ -250,7 +252,42 @@ func BadSockOptReturn(ctx *ruraq.SockOpt) bool {
 
 var TCHookHits [1]uint32
 
-func TCHook(ctx *ruraq.TC) ruraq.TCAction {
+func TCHook(ctx *ruraq.TC) ruraq.Verdict {
 	TCHookHits[0] = 1234
-	return ruraq.TCOK
+	return ruraq.Pass
+}
+
+//ruraq:section cgroup/connect6
+func Connect6PortOnly(s *ruraq.SockAddr) bool {
+	return s.AddrPort().Port() != 443
+}
+
+func VerdictXDPNextRejected(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Next }
+
+func VerdictNetfilterTxRejected(_ *ruraq.Netfilter) ruraq.Verdict { return ruraq.Tx }
+
+func VerdictTCNextRejected(_ *ruraq.TC) ruraq.Verdict { return ruraq.Next }
+
+//ruraq:section cgroup_skb/egress
+func CgroupEgressCongestion(c *ruraq.CgroupSKB) ruraq.Verdict {
+	c.ReportCongestion()
+	return ruraq.Pass
+}
+
+//ruraq:section cgroup_skb/ingress
+func CgroupIngressCongestionRejected(c *ruraq.CgroupSKB) ruraq.Verdict {
+	c.ReportCongestion()
+	return ruraq.Pass
+}
+
+//ruraq:section cgroup/bind4
+func CgroupBindBypass(s *ruraq.SockAddr) ruraq.Verdict {
+	s.BypassCap()
+	return ruraq.Pass
+}
+
+//ruraq:section cgroup/connect4
+func CgroupConnectBypassRejected(s *ruraq.SockAddr) ruraq.Verdict {
+	s.BypassCap()
+	return ruraq.Pass
 }

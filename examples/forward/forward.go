@@ -36,8 +36,8 @@ func bump(idx uint32) {
 }
 
 //ruraq:section lwt_seg6local
-func Seg6Gate(ctx *ruraq.LWT) int32 {
-	pkt := ctx.Bytes()
+func Seg6Gate(l *ruraq.LWT) int32 {
+	pkt := l.Bytes()
 	if len(pkt) < ipv6HeaderLen+srhMinLen || pkt[0]>>4 != 6 || pkt[6] != ipv6NextRoute {
 		bump(countSeg6Drop)
 		return unix.BPF_DROP
@@ -47,8 +47,8 @@ func Seg6Gate(ctx *ruraq.LWT) int32 {
 }
 
 //ruraq:section lwt_in
-func TunnelIn(ctx *ruraq.LWT) int32 {
-	pkt := ctx.Bytes()
+func TunnelIn(l *ruraq.LWT) int32 {
+	pkt := l.Bytes()
 	if len(pkt) < 28 {
 		bump(countTunnelDrop)
 		return unix.BPF_DROP
@@ -64,8 +64,8 @@ func TunnelIn(ctx *ruraq.LWT) int32 {
 }
 
 // SelectSocket filters incoming UDP datagrams before SO_REUSEPORT dispatch.
-func SelectSocket(ctx *ruraq.ReusePort) bool {
-	if len(ctx.Bytes()) < minReusePayload {
+func SelectSocket(rp *ruraq.ReusePort) bool {
+	if len(rp.Bytes()) < minReusePayload {
 		bump(countReuseDrop)
 		return false
 	}

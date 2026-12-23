@@ -15,18 +15,21 @@ import (
 //ruraq:export policy_verdict
 func PolicyVerdict(mode int32) int32 {
 	if mode == 0 {
-		return int32(ruraq.XDPDrop)
+		return int32(ruraq.Drop)
 	}
-	return int32(ruraq.XDPPass)
+	return int32(ruraq.Pass)
 }
 
 // Classify delegates its verdict to the exported PolicyVerdict subfunction.
-func Classify(ctx *ruraq.XDP) ruraq.XDPAction {
-	pkt := ctx.Bytes()
+func Classify(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPAction(PolicyVerdict(0))
+	if PolicyVerdict(0) == int32(ruraq.Pass) {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
 }
 
 //ruraq:section fmod_ret/security_socket_create

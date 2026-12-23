@@ -23,7 +23,7 @@ func TestLoadSpec(t *testing.T) {
 			t.Fatalf("spec missing program %q", name)
 		}
 	}
-	for _, name := range []string{"stacks", "stackCounts"} {
+	for _, name := range []string{"stackCounts"} {
 		if spec.Maps[name] == nil {
 			t.Fatalf("spec missing map %q", name)
 		}
@@ -70,15 +70,14 @@ func TestKernel_Profile(t *testing.T) {
 	}
 
 	var (
-		id    uint32
+		pc    uint64
 		vals  []uint64
 		found bool
 	)
 	iter := objs.StackCounts.Iterate()
-	if iter.Next(&id, &vals) {
-		var frames [32]uint64
-		if err := objs.Stacks.Lookup(id, &frames); err != nil {
-			t.Fatalf("Stacks.Lookup(%d): %v", id, err)
+	if iter.Next(&pc, &vals) {
+		if pc == 0 {
+			t.Fatal("captured zero instruction pointer")
 		}
 		found = true
 	}

@@ -234,17 +234,17 @@ The Linux kernel verifier requires static termination proofs and forbids unbound
 Two narrow, statically proven forms are accepted without changing Go semantics. First, a pure scalar recursive strongly connected component over a proven finite integer domain of at most 16 values (terminating within 64 recursive calls and 100,000 SSA steps) is evaluated at compile time under Go's integer rules and lowered to a finite dispatch with zero recursive BPF frames.
 
 ```go
-func BoundedFactorial(ctx *ruraq.XDP) ruraq.XDPAction {
+func BoundedFactorial(ctx *ruraq.XDP) ruraq.Verdict {
 	packet := ctx.Bytes()
 	if len(packet) < 2 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	n := uint32(packet[0])
 	if n > 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	packet[1] = byte(fact(n))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 ```
 

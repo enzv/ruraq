@@ -689,6 +689,12 @@ func callMayRetainArguments(module *ModuleIR, function *FunctionIR, instruction 
 	if calleeInfo := objectCalleeForCall(module, function, instruction); isObjectFileReaderIntrinsic(calleeInfo, module.SourcePackagePath) {
 		return false
 	}
+	if _, _, isKptr := resolveKptrMethodIR(objectCalleeForCall(module, function, instruction), module.SourcePackagePath); isKptr {
+		return false
+	}
+	if _, ok := resolveKernelSocketOpIR(objectCalleeForCall(module, function, instruction), module.SourcePackagePath); ok {
+		return false
+	}
 	if isNonRetainingFNVReceiverCallIR(instruction) {
 		return false
 	}
@@ -740,9 +746,16 @@ func isNonRetainingKernelSocketWriteCallIR(module *ModuleIR, function *FunctionI
 	if isKernelSocketWriteExternalIR(call.StaticExt, packagePath) {
 		return true
 	}
+	if op, ok := resolveKernelSocketOpIR(objectCalleeForCall(module, function, instruction), packagePath); ok && op == ksockOpWrite {
+		return true
+	}
 	if isObjectWriteString(objectCalleeForCall(module, function, instruction)) && len(call.Args) == 2 {
 		writer := objectConcreteValueType(module, function, call.Args[0])
 		return isKernelSocketPointerType(writer, packagePath)
+	}
+	if call.IsInvoke && call.Method != nil && call.Method.Name() == "Write" &&
+		isKernelSocketPointerType(objectConcreteValueType(module, function, call.Value), packagePath) {
+		return true
 	}
 	if !call.IsInvoke || call.Method == nil || call.Method.Name() != "Write" || len(call.StaticTargets) != 0 || len(call.ExternalTargets) == 0 {
 		return false
@@ -811,6 +824,7 @@ func isKnownNonRetainingIntrinsic(packagePath string, call *CallCommonIR, callee
 	// not retain argument storage beyond the call.
 	switch callee.Name {
 	case "Bytes", "String", "Packet", "PacketLen", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetOptVal", "SetRetVal",
+		"ReportCongestion", "BypassCap",
 		"CurrentCPU", "CurrentComm", "Task", "Registers", "Family", "Protocol", "SocketType",
 		"LocalPort", "RemotePort", "Operation", "SyscallNumber", "SyscallResult", "FieldExists", "SetIPv4Flow",
 		"Acquire", "Close", "Alloc", "AllocPages", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":

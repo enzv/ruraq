@@ -9,6 +9,8 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
@@ -153,11 +155,14 @@ func TracepointProbeReadBoolRejected(ctx *ruraq.Tracepoint) {
 	_, _ = ruraq.ProbeReadKernel[bool](0)
 }
 
-func TracepointCommName(ctx *ruraq.Tracepoint) {
-	c, err := ctx.Comm()
+func TracepointCommName(tp *ruraq.Tracepoint) {
+	c, err := tp.Comm()
 	if err != nil {
 		return
 	}
-	name := c.Bytes()
-	_ = int32(len(name) + len(c.String()) + bytes.IndexByte(name, 'a') + bytes.LastIndexByte(name, 'z'))
+	name := c[:]
+	if i := bytes.IndexByte(name, 0); i >= 0 && i <= len(name) {
+		name = name[:i]
+	}
+	_ = int32(len(name) + len(unix.ByteSliceToString(c[:])) + bytes.IndexByte(name, 'a') + bytes.LastIndexByte(name, 'z'))
 }

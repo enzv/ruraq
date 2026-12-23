@@ -21,7 +21,24 @@ const minXDPPacketBytes = 14
 
 // diffRunXDP executes fn natively under gc and compares its XDP verdict and
 // resulting packet bytes against the ruraq-compiled BPF program via BPF_PROG_RUN.
-func diffRunXDP(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq.XDPAction, packet []byte) {
+func xdpVerdictABI(v ruraq.Verdict) uint32 {
+	switch v {
+	case ruraq.Aborted:
+		return 0
+	case ruraq.Drop:
+		return 1
+	case ruraq.Pass:
+		return 2
+	case ruraq.Tx:
+		return 3
+	case ruraq.Redirect:
+		return 4
+	default:
+		return uint32(v)
+	}
+}
+
+func diffRunXDP(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq.Verdict, packet []byte) {
 	t.Helper()
 	if len(packet) < minXDPPacketBytes {
 		t.Fatalf("XDP packet length %d < %d (ETH_HLEN)", len(packet), minXDPPacketBytes)
@@ -30,7 +47,7 @@ func diffRunXDP(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq.XDPA
 	gcBuf := bytes.Clone(packet)
 	var ctx ruraq.XDP
 	ctx.Data = gcBuf
-	wantRet := uint32(fn(&ctx))
+	wantRet := xdpVerdictABI(fn(&ctx))
 	wantOut := ctx.Data
 
 	bpfOut := make([]byte, max(len(packet), len(wantOut)))
@@ -59,7 +76,7 @@ func diffRunXDP(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq.XDPA
 
 // diffRunXDPFloat compares an XDP program against gc while treating any two NaN
 // bit patterns at the specified float32 or float64 byte offsets as equivalent.
-func diffRunXDPFloat(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq.XDPAction, packet []byte, floatWidth int, floatOffsets ...int) {
+func diffRunXDPFloat(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq.Verdict, packet []byte, floatWidth int, floatOffsets ...int) {
 	t.Helper()
 	if len(packet) < minXDPPacketBytes {
 		t.Fatalf("XDP packet length %d < %d (ETH_HLEN)", len(packet), minXDPPacketBytes)
@@ -68,7 +85,7 @@ func diffRunXDPFloat(t *testing.T, prog *ebpf.Program, fn func(*ruraq.XDP) ruraq
 	gcBuf := bytes.Clone(packet)
 	var ctx ruraq.XDP
 	ctx.Data = gcBuf
-	wantRet := uint32(fn(&ctx))
+	wantRet := xdpVerdictABI(fn(&ctx))
 	wantOut := ctx.Data
 
 	bpfOut := make([]byte, max(len(packet), len(wantOut)))
@@ -137,7 +154,7 @@ func TestKernel_ABI_Frames(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 		words int
 	}{
@@ -171,7 +188,7 @@ func TestKernel_ABI_MultipleResults(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry   string
-		fn      func(*ruraq.XDP) ruraq.XDPAction
+		fn      func(*ruraq.XDP) ruraq.Verdict
 		packet  []byte
 		mapName string
 	}{
@@ -248,7 +265,7 @@ func TestKernel_Integers_DivisionAndRemainder(t *testing.T) {
 	internal.RequireKernelTests(t)
 	entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		cases [][2]uint32
 	}{
 		{
@@ -300,7 +317,7 @@ func TestKernel_Integers_UnaryAndBitClear(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		cases [][]uint32
 	}{
 		{
@@ -348,7 +365,7 @@ func TestKernel_Integers_BitwiseAndShortCircuit(t *testing.T) {
 	internal.RequireKernelTests(t)
 	entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		cases [][]uint32
 	}{
 		{entry: "IntegerBitwiseMask", fn: fixtures.IntegerBitwiseMask, cases: [][]uint32{{0, 11, 13}}},
@@ -382,7 +399,7 @@ func TestKernel_Lowering_ScalarBoundariesAndPhi(t *testing.T) {
 	tests := []struct {
 		file   string
 		entry  string
-		fn     func(*ruraq.XDP) ruraq.XDPAction
+		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
 		{file: "internal/testdata/integers.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 0, 0, 0, 0)},
@@ -409,7 +426,7 @@ func TestKernel_Lowering_StaticConstants(t *testing.T) {
 	tests := []struct {
 		source string
 		entry  string
-		fn     func(*ruraq.XDP) ruraq.XDPAction
+		fn     func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{source: "internal/testdata/strings.go", entry: "StaticStringLength", fn: fixtures.StaticStringLength},
 		{source: "internal/testdata/strings.go", entry: "StaticStringComparison", fn: fixtures.StaticStringComparison},
@@ -432,7 +449,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 	internal.RequireKernelTests(t)
 	f32Entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Float32Equal", fixtures.Float32Equal},
 		{"Float32NotEqual", fixtures.Float32NotEqual},
@@ -465,7 +482,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 	}
 	f64Entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Float64Equal", fixtures.Float64Equal},
 		{"Float64NotEqual", fixtures.Float64NotEqual},
@@ -510,7 +527,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 	}
 	for _, item := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"FloatMultipleResults", fixtures.FloatMultipleResults},
 		{"FloatAggregateResult", fixtures.FloatAggregateResult},
@@ -579,7 +596,7 @@ func TestKernel_Float_MinMax(t *testing.T) {
 	}
 	for _, item := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Float32Min", fixtures.Float32Min},
 		{"Float32Max", fixtures.Float32Max},
@@ -610,7 +627,7 @@ func TestKernel_Float_MinMax(t *testing.T) {
 	}
 	for _, item := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Float64Min", fixtures.Float64Min},
 		{"Float64Max", fixtures.Float64Max},
@@ -637,7 +654,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x666c6f6174, 0x6172697468))
 	f32Entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Float32Add", fixtures.Float32Add},
 		{"Float32Subtract", fixtures.Float32Subtract},
@@ -664,7 +681,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 	}
 	f64Entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Float64Add", fixtures.Float64Add},
 		{"Float64Subtract", fixtures.Float64Subtract},
@@ -701,7 +718,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x636f6d706c65, 0x786172697468))
 	c64Entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Complex64Add", fixtures.Complex64Add},
 		{"Complex64Subtract", fixtures.Complex64Subtract},
@@ -731,7 +748,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 	}
 	c128Entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Complex128Add", fixtures.Complex128Add},
 		{"Complex128Subtract", fixtures.Complex128Subtract},
@@ -809,7 +826,7 @@ func TestKernel_Calls_MethodExpressions(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 	}{
 		{entry: "MethodExpressionValueReceiver", fn: fixtures.MethodExpressionValueReceiver, input: []uint32{0, 7, 11}},
@@ -831,7 +848,7 @@ func TestKernel_Calls_FunctionValueDispatch(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 	}{
 		{entry: "IndirectFunctionStaticValue", fn: fixtures.IndirectFunctionStaticValue, input: []uint32{0, 41}},
@@ -858,7 +875,7 @@ func TestKernel_Calls_MethodValues(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 	}{
 		{entry: "MethodValueSavedValueReceiver", fn: fixtures.MethodValueSavedValueReceiver, input: []uint32{0, 7, 11}},
@@ -880,7 +897,7 @@ func TestKernel_Calls_ClosureCapture(t *testing.T) {
 	cleanupOwner := t
 	tests := []struct {
 		entry  string
-		fn     func(*ruraq.XDP) ruraq.XDPAction
+		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
 		{entry: "ClosureCapture", fn: fixtures.ClosureCapture, packet: internal.NetworkTestRunPacket([]byte{5})},
@@ -911,7 +928,7 @@ func TestKernel_Calls_InterfaceDispatch(t *testing.T) {
 	internal.RequireKernelTests(t)
 	entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"StaticInterfaceCall", fixtures.StaticInterfaceCall},
 		{"StaticInterfaceCallAfterMutation", fixtures.StaticInterfaceCallAfterMutation},
@@ -936,7 +953,7 @@ func TestKernel_Calls_TypeAssertionsAndSwitches(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []byte
 	}{
 		{entry: "TypeAssertKnownSuccess", fn: fixtures.TypeAssertKnownSuccess, input: []byte{19}},
@@ -971,7 +988,7 @@ func TestKernel_Calls_Variadic(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		words int
 	}{
 		{entry: "VariadicZeroArguments", fn: fixtures.VariadicZeroArguments, words: 4},
@@ -999,7 +1016,7 @@ func TestKernel_Generics_Methods(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry  string
-		fn     func(*ruraq.XDP) ruraq.XDPAction
+		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
 		{entry: "GenericMethod", fn: fixtures.GenericMethod, packet: internal.XDPPacketWords(5, 0)},
@@ -1037,7 +1054,7 @@ func TestKernel_ControlFlow_RangeAndValueSemantics(t *testing.T) {
 		name   string
 		file   string
 		entry  string
-		fn     func(*ruraq.XDP) ruraq.XDPAction
+		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
 		{file: "internal/testdata/control_flow.go", entry: "RangeArray", fn: fixtures.RangeArray},
@@ -1151,7 +1168,7 @@ func TestKernel_ControlFlow_LoopsAndBranches(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		entry  string
-		fn     func(*ruraq.XDP) ruraq.XDPAction
+		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
 		{"LoopCarriedSwap", fixtures.LoopCarriedSwap, make([]byte, 64)},
@@ -1191,7 +1208,7 @@ func TestKernel_Strings_Operations(t *testing.T) {
 	tests := []struct {
 		name  string
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 		words int
 	}{
@@ -1241,7 +1258,7 @@ func TestKernel_Stdlib_BinaryEndian(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		name  string
 		mode  uint32
 		value uint64
@@ -1286,7 +1303,7 @@ func TestKernel_Stdlib_ByteSliceComparison(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		name  string
 		mode  uint32
 	}{
@@ -1327,7 +1344,7 @@ func TestKernel_Stdlib_MathBits(t *testing.T) {
 	}
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		name  string
 		input []byte
 	}{
@@ -1373,7 +1390,7 @@ func TestKernel_Memory_UnsafeSlices(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input uint32
 	}{
 		{"UnsafeSliceDataOffset", fixtures.UnsafeSliceDataOffset, 9},
@@ -1402,7 +1419,7 @@ func TestKernel_Builtins_CopyClear(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 		words int
 	}{
@@ -1472,7 +1489,7 @@ func TestKernel_Builtins_MinMax(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 		words int
 	}{
@@ -1504,7 +1521,7 @@ func TestKernel_Builtins_New(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 	}{
 		{"NewScalarZero", fixtures.NewScalarZero, nil},
@@ -1530,7 +1547,7 @@ func TestKernel_Memory_UnsafeAlignof(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"StaticAlignofScalar", fixtures.StaticAlignofScalar},
 		{"StaticAlignofArray", fixtures.StaticAlignofArray},
@@ -1553,7 +1570,7 @@ func TestKernel_Structs_PromotedFieldSelectors(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 	}{
 		{"PromotedSelectorNestedValue", fixtures.PromotedSelectorNestedValue, []uint32{5, 7, 11, 0}},
@@ -1573,7 +1590,7 @@ func TestKernel_Structs_PromotedFieldKeys(t *testing.T) {
 	internal.RequireKernelTests(t)
 	for _, tc := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"PromotedFieldKey", fixtures.PromotedFieldKey},
 		{"PromotedFieldKeyNested", fixtures.PromotedFieldKeyNested},
@@ -1591,7 +1608,7 @@ func TestKernel_Memory_Slices(t *testing.T) {
 	internal.RequireKernelTests(t)
 	for _, tc := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"SliceIndexSubprogramCall", fixtures.SliceIndexSubprogramCall},
 		{"StaticSlice", fixtures.StaticSlice},
@@ -1610,7 +1627,7 @@ func TestKernel_Memory_Slices(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		entry   string
-		fn      func(*ruraq.XDP) ruraq.XDPAction
+		fn      func(*ruraq.XDP) ruraq.Verdict
 		lengths []uint8
 	}{
 		{"BoundedDynamicByteSlice", fixtures.BoundedDynamicByteSlice, []uint8{0, 1, 5, 6, 255}},
@@ -1669,7 +1686,7 @@ func TestKernel_Unwind_RecoverOutsideDefer(t *testing.T) {
 	internal.RequireKernelTests(t)
 	for _, tc := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"RecoverOutsideDefer", fixtures.RecoverOutsideDefer},
 		{"RecoverOutsideDeferCommaOk", fixtures.RecoverOutsideDeferCommaOk},
@@ -1737,7 +1754,7 @@ func TestKernel_Unwind_ConditionalDefer(t *testing.T) {
 	internal.RequireKernelTests(t)
 	entries := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"DeferInBranch", fixtures.DeferInBranch},
 		{"DeferConditionalOrder", fixtures.DeferConditionalOrder},
@@ -1769,7 +1786,7 @@ func TestKernel_GoMaps_Operations(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 		words int
 	}{
@@ -1818,7 +1835,7 @@ func TestKernel_Memory_Effects(t *testing.T) {
 	internal.RequireKernelTests(t)
 	for _, tc := range []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"CopyThenClearAliasedSlice", fixtures.CopyThenClearAliasedSlice},
 		{"EffectsClearTailEntry", fixtures.EffectsClearTailEntry},
@@ -1845,7 +1862,7 @@ func TestKernel_Atomics_Local(t *testing.T) {
 	internal.RequireKernelTests(t)
 	tests := []struct {
 		entry string
-		fn    func(*ruraq.XDP) ruraq.XDPAction
+		fn    func(*ruraq.XDP) ruraq.Verdict
 		input []uint32
 	}{
 		{"AtomicLocalStoreLoad", fixtures.AtomicLocalStoreLoad, nil},

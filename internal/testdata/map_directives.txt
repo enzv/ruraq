@@ -1,0 +1,241 @@
+Valid and invalid //ruraq:map directive grammar cases.
+
+-- valid/lru_map.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map lru
+var m = make(map[uint32]uint64, 32)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 2
+	return ruraq.Pass
+}
+-- valid/percpu_map.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map percpu
+var m = make(map[uint32]uint64, 16)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1]++
+	return ruraq.Pass
+}
+-- valid/lru_percpu_map.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map lru,percpu
+var m = make(map[uint32]uint64, 64)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 2
+	return ruraq.Pass
+}
+-- valid/percpu_array.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map percpu
+var a [8]uint64
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	a[0]++
+	return ruraq.Pass
+}
+-- valid/bloom_set.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map bloom
+var seen = make(map[uint32]struct{}, 32)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	seen[1] = struct{}{}
+	if _, ok := seen[1]; ok {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- valid/queue_chan.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map queue
+var q = make(chan uint32, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	select {
+	case q <- 1:
+	default:
+	}
+	return ruraq.Pass
+}
+-- valid/perf_chan.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map perf
+var ev = make(chan uint32, 16)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	select {
+	case ev <- 1:
+	default:
+	}
+	return ruraq.Pass
+}
+-- invalid/semantic_lpm.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map lpm
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/bloom_non_empty_val.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map bloom
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/redundant_hash.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map hash
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/redundant_array.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map array
+var a [4]uint64
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	a[0]++
+	return ruraq.Pass
+}
+-- invalid/dup_lru.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map lru,lru
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/lru_on_array.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map lru
+var a [4]uint64
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	a[0]++
+	return ruraq.Pass
+}
+-- invalid/percpu_on_ringbuf.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map percpu
+var ev chan<- uint32 = make(chan uint32, 64)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	select {
+	case ev <- 1:
+	default:
+	}
+	return ruraq.Pass
+}
+-- invalid/lru_on_taskstorage.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map lru
+var ts = make(map[*ruraq.Task]uint64)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	_ = ts
+	return ruraq.Pass
+}
+-- invalid/max_rejected.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map max=16
+var m = make(map[uint32]uint64)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/max_conflict_array.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map max=16
+var a [8]uint64
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	a[0]++
+	return ruraq.Pass
+}
+-- invalid/on_func.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map percpu
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+-- invalid/on_var_block_header.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map percpu
+var (
+	a [4]uint64
+	b [4]uint64
+)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	a[0]++; return ruraq.Pass
+}

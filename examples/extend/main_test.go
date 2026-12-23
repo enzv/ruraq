@@ -11,7 +11,6 @@ import (
 	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 
-	"ruraq.dev"
 	"ruraq.dev/examples/extend/plugin"
 )
 
@@ -67,8 +66,8 @@ func TestKernel_Extend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Classify.Test(before freplace): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPDrop {
-		t.Fatalf("before freplace: got %d, want XDPDrop (%d)", ret, ruraq.XDPDrop)
+	if ret != 1 {
+		t.Fatalf("before freplace: got %d, want XDP_DROP (1)", ret)
 	}
 
 	// Phase 2: attach freplace plugin; live Classify now returns XDPPass.
@@ -95,9 +94,9 @@ func TestKernel_Extend(t *testing.T) {
 		_ = freplaceLink.Close()
 		t.Fatalf("Classify.Test(with freplace): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPPass {
+	if ret != 2 {
 		_ = freplaceLink.Close()
-		t.Fatalf("with freplace: got %d, want XDPPass (%d)", ret, ruraq.XDPPass)
+		t.Fatalf("with freplace: got %d, want XDP_PASS (2)", ret)
 	}
 
 	// Phase 3: close freplace link; Classify reverts to XDPDrop.
@@ -108,8 +107,8 @@ func TestKernel_Extend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Classify.Test(after revert): %v", err)
 	}
-	if ruraq.XDPAction(ret) != ruraq.XDPDrop {
-		t.Fatalf("after revert: got %d, want XDPDrop (%d)", ret, ruraq.XDPDrop)
+	if ret != 1 {
+		t.Fatalf("after revert: got %d, want XDP_DROP (1)", ret)
 	}
 
 	// Phase 4: verify fmod_ret/security_socket_create when exported by the kernel.

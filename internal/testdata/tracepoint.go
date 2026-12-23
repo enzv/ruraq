@@ -7,6 +7,8 @@ import (
 	"os"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
@@ -103,9 +105,9 @@ func TraceFExit(ctx *ruraq.Tracing, a int32, b uint64, result int32) {
 
 func ReplacePacketVerdict(mode int32) int32 {
 	if mode == 7 {
-		return int32(ruraq.XDPPass)
+		return 2
 	}
-	return int32(ruraq.XDPDrop)
+	return 1
 }
 
 var IRPulseLength [1]uint32
@@ -127,4 +129,18 @@ func TracepointRingbufEvent(ctx *ruraq.Tracepoint) {
 	case HelloEvents <- event:
 	default:
 	}
+}
+
+var TaskIdentityOut [4]int32
+
+func TaskIdentityTracepoint(_ *ruraq.Tracepoint) {
+	TaskIdentityOut[0] = int32(os.Getpid())
+	TaskIdentityOut[1] = int32(os.Getuid())
+	TaskIdentityOut[2] = int32(os.Getgid())
+	TaskIdentityOut[3] = int32(unix.Gettid())
+}
+
+func TaskIdentityXDPRejected(_ *ruraq.XDP) ruraq.Verdict {
+	TaskIdentityOut[0] = int32(os.Getpid())
+	return ruraq.Pass
 }

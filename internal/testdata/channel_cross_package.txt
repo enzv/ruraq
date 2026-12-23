@@ -34,21 +34,21 @@ import (
 var QueueAlias = shared.Queue
 var Received = make(map[uint32]uint32, 8)
 
-func SendSharedQueue(ctx *ruraq.XDP) ruraq.XDPAction {
+func SendSharedQueue(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case QueueAlias <- binary.LittleEndian.Uint32(pkt[0:4]):
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ReceiveSharedQueue(ctx *ruraq.TC) ruraq.TCAction {
+func ReceiveSharedQueue(ctx *ruraq.TC) ruraq.Verdict {
 	var value uint32
 	received := false
 	select {
@@ -56,8 +56,8 @@ func ReceiveSharedQueue(ctx *ruraq.TC) ruraq.TCAction {
 	default:
 	}
 	if !received {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	Received[value] = value
-	return ruraq.TCOK
+	return ruraq.Pass
 }

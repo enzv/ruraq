@@ -38,10 +38,10 @@ func rangeValuesPanicking(yield func(uint32) bool) {
 	panic("iterator panic")
 }
 
-func RangeFuncSum(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncSum(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var sum uint32
@@ -49,13 +49,13 @@ func RangeFuncSum(ctx *ruraq.XDP) ruraq.XDPAction {
 		sum += value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncTwoValues(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncTwoValues(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var weighted uint32
@@ -63,26 +63,26 @@ func RangeFuncTwoValues(ctx *ruraq.XDP) ruraq.XDPAction {
 		weighted += index * value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], weighted)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncSeq(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncSeq(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var sum uint32
 	for value := range iter.Seq[uint32](rangeValues) {
 		sum += value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncContinue(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncContinue(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var sum uint32
@@ -93,13 +93,13 @@ func RangeFuncContinue(ctx *ruraq.XDP) ruraq.XDPAction {
 		sum += value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncBreak(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncBreak(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var sum uint32
@@ -110,13 +110,13 @@ func RangeFuncBreak(ctx *ruraq.XDP) ruraq.XDPAction {
 		}
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncLabeledExit(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncLabeledExit(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var sum uint32
@@ -128,22 +128,22 @@ outer:
 		sum += value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncReturn(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncReturn(ctx *ruraq.XDP) ruraq.Verdict {
 	for value := range rangeValues {
 		if value == 2 {
-			return ruraq.XDPDrop
+			return ruraq.Drop
 		}
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncIgnoringFalseRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncIgnoringFalseRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var sum uint32
@@ -151,14 +151,14 @@ func RangeFuncIgnoringFalseRejected(ctx *ruraq.XDP) ruraq.XDPAction {
 		sum += value
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncIteratorPanicRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncIteratorPanicRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	for value := range rangeValuesPanicking {
 		_ = value
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func rangeValuesUnbounded(yield func(uint32) bool) {
@@ -184,23 +184,23 @@ func selectRangeValues(seq iter.Seq[uint32]) iter.Seq[uint32] {
 	return seq
 }
 
-func RangeFuncUnboundedRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncUnboundedRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	for value := range rangeValuesUnbounded {
 		_ = value
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncRecursiveRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncRecursiveRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	for value := range recursiveRangeValues {
 		_ = value
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RangeFuncDynamicRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RangeFuncDynamicRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	for value := range selectRangeValues(iter.Seq[uint32](rangeValues)) {
 		_ = value
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

@@ -41,7 +41,7 @@ var (
 
 // Publish allocates a multi-page Arena scratchpad, acquires a reference to the
 // current task, computes a batch checksum, and records the result.
-func Publish(ctx *ruraq.Syscall) error {
+func Publish(sc *ruraq.Syscall) error {
 	batch := scratch.AllocPages[ScratchBatch](2)
 	if batch == nil {
 		return syscall.ENOMEM
@@ -58,7 +58,7 @@ func Publish(ctx *ruraq.Syscall) error {
 	batch.Count = batchLen
 	scratch.Free(batch)
 
-	task := ctx.Task().Acquire()
+	task := sc.Task().Acquire()
 	if task == nil {
 		return syscall.EIO
 	}

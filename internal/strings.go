@@ -1052,7 +1052,7 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			}
 			switch source := types.Unalias(sourceValue.Type).Underlying().(type) {
 			case *types.Slice:
-				maximum, ok := boundedSliceLengthIR(sourceValue, analysis, make(map[*ValueIR]bool))
+				maximum, ok := boundedSliceLengthWithParamsIR(sourceValue, analysis, paramBounds, make(map[*ValueIR]bool))
 				if !ok {
 					return 0, false
 				}
@@ -1166,10 +1166,18 @@ func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, argume
 	if len(callee.Params) == len(arguments) {
 		for index, paramID := range callee.Params {
 			param := callee.Value(paramID)
-			if param == nil || !isStringType(param.Type) {
+			if param == nil {
 				continue
 			}
-			length, ok := boundedStringLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, seen)
+			var (
+				length int64
+				ok     bool
+			)
+			if isStringType(param.Type) {
+				length, ok = boundedStringLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, seen)
+			} else if _, isSlice := types.Unalias(param.Type).Underlying().(*types.Slice); isSlice {
+				length, ok = boundedSliceLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, make(map[*ValueIR]bool))
+			}
 			if !ok {
 				continue
 			}
@@ -1743,6 +1751,10 @@ func utf8RuneWidth(value int64) int {
 }
 
 func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedSliceLengthWithParamsIR(value, analysis, nil, seen)
+}
+
+func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
 	if value == nil || value.ID == NoValue || seen[value] {
 		return 0, false
 	}
@@ -1753,8 +1765,39 @@ func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*
 	}
 	seen[value] = true
 	defer delete(seen, value)
+	if value.Kind == ValParam && paramBounds != nil {
+		if maximum, ok := paramBounds[value]; ok {
+			return maximum, true
+		}
+	}
 	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
 		return layout.length, true
+	}
+	if paramBounds != nil && value.Kind == ValInstr && value.Def != nil && value.Function != nil {
+		switch value.Def.Operation {
+		case IROpSlice:
+			if len(value.Def.Args) > 0 {
+				if maximum, ok := boundedSliceLengthWithParamsIR(value.Function.Value(value.Def.Args[0]), analysis, paramBounds, seen); ok {
+					return maximum, true
+				}
+			}
+		case IROpPhi:
+			if len(value.Def.PhiEdges) > 0 {
+				var maximum int64
+				allOK := true
+				for _, edge := range value.Def.PhiEdges {
+					edgeMax, ok := boundedSliceLengthWithParamsIR(value.Function.Value(edge.Value), analysis, paramBounds, seen)
+					if !ok {
+						allOK = false
+						break
+					}
+					maximum = max(maximum, edgeMax)
+				}
+				if allOK {
+					return maximum, true
+				}
+			}
+		}
 	}
 	if value.Kind != ValInstr || value.Def == nil || value.Function == nil || analysis == nil {
 		if value.Kind == ValParam && analysis != nil {
@@ -1783,6 +1826,9 @@ func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*
 		return 16, true
 	}
 	if proof, ok := analysis.dynamicSliceBoundsIR[instruction]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
+		return proof.length.max.Int64(), true
+	}
+	if proof, ok := analysis.dynamicPhiSlicesIR[instruction]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
 		return proof.length.max.Int64(), true
 	}
 	return 0, false

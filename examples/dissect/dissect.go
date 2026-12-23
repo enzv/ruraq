@@ -22,7 +22,8 @@ const (
 )
 
 var (
-	knownSources = ruraq.BloomFilter[uint32]{MaxEntries: 1024}
+	//ruraq:map bloom
+	knownSources = make(map[uint32]struct{}, 1024)
 	//ruraq:map percpu
 	counters [3]uint64
 )
@@ -32,21 +33,21 @@ func bump(idx uint32) {
 }
 
 // Dissect extracts IPv4/UDP flow keys and checks knownSources in O(1).
-func Dissect(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
-	pkt := ctx.Bytes()
+func Dissect(f *ruraq.FlowDissector) bool {
+	pkt := f.Bytes()
 	if len(pkt) < 42 {
 		bump(metricRejected)
-		return ruraq.FlowReject
+		return false
 	}
 	hdr := [3]byte{pkt[12], pkt[13], pkt[14]}
 	ipv4Eth := [3]byte{0x08, 0x00, 0x45}
 	if !bytes.Equal(hdr[:], ipv4Eth[:]) || pkt[23] != unix.IPPROTO_UDP {
 		bump(metricRejected)
-		return ruraq.FlowReject
+		return false
 	}
 	if pkt[20]&0x3f != 0 || pkt[21] != 0 {
 		bump(metricRejected)
-		return ruraq.FlowReject
+		return false
 	}
 
 	srcRaw := [4]byte{pkt[26], pkt[27], pkt[28], pkt[29]}
@@ -55,13 +56,13 @@ func Dissect(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
 	dstPort := binary.BigEndian.Uint16(pkt[36:38])
 
 	srcKey := binary.BigEndian.Uint32(srcRaw[:])
-	if knownSources.Contains(srcKey) {
+	if _, ok := knownSources[srcKey]; ok {
 		bump(metricMatched)
 	}
 
 	src := netip.AddrPortFrom(netip.AddrFrom4(srcRaw), srcPort)
 	dst := netip.AddrPortFrom(netip.AddrFrom4(dstRaw), dstPort)
-	ctx.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
+	f.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
 	bump(metricParsed)
-	return ruraq.FlowParsed
+	return true
 }

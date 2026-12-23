@@ -6,10 +6,10 @@ package fixtures
 import "encoding/binary"
 import "ruraq.dev"
 
-func StaticSlice(ctx *ruraq.XDP) ruraq.XDPAction {
+func StaticSlice(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make([]uint32, 4)
@@ -17,13 +17,13 @@ func StaticSlice(ctx *ruraq.XDP) ruraq.XDPAction {
 	values[1] = 5
 	packetResult := values[0] + values[1]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceLiteralAlias(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceLiteralAlias(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := []uint32{3, 5}
@@ -31,13 +31,13 @@ func SliceLiteralAlias(ctx *ruraq.XDP) ruraq.XDPAction {
 	other[0] = 9
 	packetResult := values[0] + values[1]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := []uint32{3, 5, 7}
@@ -47,38 +47,38 @@ func SliceRange(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	packetResult := total
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceReslice(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceReslice(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint32{2, 3, 5, 7}
 	view := values[1:3]
 	packetResult := view[0]*10 + view[1]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceLengthCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceLengthCapacity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make([]uint32, 2)
 	packetResult := uint32(len(values)*10 + cap(values))
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicSliceMake(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicSliceMake(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint32(uint32(pkt[0]))
@@ -86,37 +86,37 @@ func DynamicSliceMake(ctx *ruraq.XDP) ruraq.XDPAction {
 	if len(values) == 0 {
 		return 0
 	}
-	return ruraq.XDPAction(values[0])
+	return ruraq.Verdict(values[0])
 }
 
-func BoundedDynamicByteSlice(ctx *ruraq.XDP) ruraq.XDPAction {
+func BoundedDynamicByteSlice(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
 	if length > 5 {
 		packetResult := uint32(0)
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values := make([]uint8, length, 5)
 	if len(values) == 0 {
 		packetResult := uint32(cap(values))
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values[0] = length
 	packetResult := uint32(len(values)*10+cap(values)) + uint32(values[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func BoundedDynamicMakeSlice(ctx *ruraq.XDP) ruraq.XDPAction {
+func BoundedDynamicMakeSlice(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
@@ -124,18 +124,18 @@ func BoundedDynamicMakeSlice(ctx *ruraq.XDP) ruraq.XDPAction {
 	if len(values) == 0 {
 		packetResult := uint32(cap(values))
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values[0] = length
 	packetResult := uint32(len(values)*10+cap(values)) + uint32(values[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicResliceLowOffset(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicResliceLowOffset(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [8]uint8{10, 20, 30, 40, 50, 60, 70, 80}
@@ -144,13 +144,14 @@ func DynamicResliceLowOffset(ctx *ruraq.XDP) ruraq.XDPAction {
 		return 0
 	}
 	view := values[low:8]
-	return ruraq.XDPAction(uint32(len(view)*10+cap(view)) + uint32(view[0]))
+	_ = uint32(len(view)*10+cap(view)) + uint32(view[0])
+	return ruraq.Pass
 }
 
-func DynamicMakeSliceReslice(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicMakeSliceReslice(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
@@ -159,74 +160,74 @@ func DynamicMakeSliceReslice(ctx *ruraq.XDP) ruraq.XDPAction {
 	if len(view) == 0 {
 		packetResult := uint32(0)
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	view[0] = length
 	packetResult := uint32(len(view)+cap(view)) + uint32(view[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicMakeSliceResliceFromOne(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicMakeSliceResliceFromOne(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
 	if length < 2 || length > 5 {
 		packetResult := uint32(0)
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values := make([]uint8, length, 5)
 	view := values[1:]
 	view[0] = length
 	packetResult := uint32(len(view)*10+cap(view)) + uint32(values[1])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicAppendNoGrowth(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicAppendNoGrowth(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := int(uint32(pkt[0]))
 	if length < 0 || length > 4 {
 		packetResult := uint32(0)
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values := make([]uint8, length, 5)
 	values = append(values, 9)
 	if length < len(values) {
 		packetResult := uint32(len(values)*10+cap(values)) + uint32(values[length])
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	packetResult := uint32(0)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicAppendMayGrow(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicAppendMayGrow(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
 	values := make([]uint8, length)
 	values = append(values, 9)
-	return ruraq.XDPAction(uint32(len(values)))
+	return ruraq.Verdict(uint32(len(values)))
 }
 
-func SliceDescriptorPhi(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceDescriptorPhi(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint8{10, 20, 30, 40}
@@ -238,13 +239,13 @@ func SliceDescriptorPhi(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	packetResult := uint32(len(view)*10+cap(view)) + uint32(view[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceDescriptorDifferentBackingPhi(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceDescriptorDifferentBackingPhi(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := [2]uint8{10, 20}
@@ -255,7 +256,7 @@ func SliceDescriptorDifferentBackingPhi(ctx *ruraq.XDP) ruraq.XDPAction {
 	} else {
 		view = second[:]
 	}
-	return ruraq.XDPAction(uint32(len(view)) + uint32(view[0]))
+	return ruraq.Verdict(uint32(len(view)) + uint32(view[0]))
 }
 
 func sliceLengthCapacity(values []uint8, multiplier uint32) uint32 {
@@ -274,23 +275,23 @@ func sliceMetricsOf(values []uint8, multiplier uint32) sliceMetrics {
 	}
 }
 
-func SliceDescriptorSubprogramCall(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceDescriptorSubprogramCall(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint8{10, 20, 30, 40}
 	view := values[1:3]
 	packetResult := sliceLengthCapacity(view, 10) + uint32(view[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceDescriptorAggregateResultCall(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceDescriptorAggregateResultCall(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint8{10, 20, 30, 40}
@@ -298,56 +299,56 @@ func SliceDescriptorAggregateResultCall(ctx *ruraq.XDP) ruraq.XDPAction {
 	metrics := sliceMetricsOf(view, 10)
 	packetResult := metrics.length + metrics.cap + uint32(view[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceDescriptorDynamicSubprogramCall(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceDescriptorDynamicSubprogramCall(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
 	if length > 4 {
 		packetResult := uint32(0)
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values := make([]uint8, length, 5)
 	if len(values) == 0 {
 		packetResult := sliceLengthCapacity(values, 10)
 		binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	values[0] = length
 	packetResult := sliceLengthCapacity(values, 10) + uint32(values[0])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func sliceIndex(values []uint8) uint32 {
 	return uint32(values[0])
 }
 
-func SliceIndexSubprogramCall(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceIndexSubprogramCall(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint8{10, 20, 30, 40}
 	result := sliceIndex(values[:])
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
 	if result == 10 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func DynamicMakeSliceRange(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicMakeSliceRange(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
@@ -358,46 +359,48 @@ func DynamicMakeSliceRange(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	packetResult := total
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DynamicSliceIndexWithoutLengthProof(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicSliceIndexWithoutLengthProof(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
 	values := make([]uint8, length)
-	return ruraq.XDPAction(uint32(values[0]))
+	return ruraq.Verdict(uint32(values[0]))
 }
 
-func DynamicSliceMakePossiblyNegative(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicSliceMakePossiblyNegative(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := int8(uint8(uint32(pkt[0])))
 	values := make([]uint8, length)
-	return ruraq.XDPAction(uint32(len(values)))
+	_ = uint32(len(values))
+	return ruraq.Pass
 }
 
-func DynamicSliceMakeLengthExceedsCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+func DynamicSliceMakeLengthExceedsCapacity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	length := uint8(uint32(pkt[0]))
 	values := make([]uint8, length, 0)
-	return ruraq.XDPAction(uint32(len(values)))
+	pkt[0] = uint8(len(values))
+	return ruraq.Pass
 }
 
-func SliceAppendNoGrowth(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceAppendNoGrowth(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make([]uint32, 1, 2)
@@ -405,13 +408,13 @@ func SliceAppendNoGrowth(ctx *ruraq.XDP) ruraq.XDPAction {
 	values = append(values, 5)
 	packetResult := uint32(len(values)*10+cap(values)) + values[0] + values[1]
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceAppendOverlap(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceAppendOverlap(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [4]uint32{2, 3, 5, 7}
@@ -420,13 +423,13 @@ func SliceAppendOverlap(ctx *ruraq.XDP) ruraq.XDPAction {
 	destination = append(destination, source...)
 	packetResult := values[0]*100 + values[1]*10 + values[2] + uint32(len(destination))
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SliceAppendFromOtherBacking(ctx *ruraq.XDP) ruraq.XDPAction {
+func SliceAppendFromOtherBacking(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := make([]uint32, 1, 3)
@@ -435,5 +438,5 @@ func SliceAppendFromOtherBacking(ctx *ruraq.XDP) ruraq.XDPAction {
 	values = append(values, source[:]...)
 	packetResult := values[0]*100 + values[1]*10 + values[2] + uint32(len(values))
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

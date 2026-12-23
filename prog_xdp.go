@@ -6,6 +6,7 @@ package ruraq
 import (
 	"bytes"
 	"io"
+	"net"
 	"syscall"
 )
 
@@ -13,21 +14,15 @@ import (
 // is opaque; use its packet read methods to access data with bounds checks.
 type XDP struct{ xdpPacket }
 
-// XDPAction is the verdict of an XDP program.
-type XDPAction uint32
-
-const (
-	// XDPAborted reports an XDP program error.
-	XDPAborted XDPAction = 0
-	// XDPDrop discards the packet.
-	XDPDrop XDPAction = 1
-	// XDPPass passes the packet to the network stack.
-	XDPPass XDPAction = 2
-	// XDPTx transmits the packet from the receiving interface.
-	XDPTx XDPAction = 3
-	// XDPRedirect redirects the packet to a configured target.
-	XDPRedirect XDPAction = 4
-)
+// Redirect requests XDP redirection to dev. In eBPF, lookup-and-redirect over
+// a package-level [N]net.Interface or map[uint32]net.Interface fuses into
+// bpf_redirect_map.
+func (*XDP) Redirect(dev net.Interface) Verdict {
+	if dev.Index == 0 {
+		return Drop
+	}
+	return Redirect
+}
 
 type xdpPacket struct {
 	// Data is the host-side packet buffer used by tests and native examples.
@@ -66,4 +61,4 @@ func (r *fragmentReader) ReadAt(dst []byte, offset int64) (int, error) {
 
 // Packet exposes the full packet, including non-linear fragments. Programs
 // using it are compiled with XDP fragment support.
-func (p *XDP) Packet() io.ReaderAt { return &fragmentReader{data: p.Data} }
+func (x *XDP) Packet() io.ReaderAt { return &fragmentReader{data: x.Data} }

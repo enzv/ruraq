@@ -223,7 +223,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 		}
 		resources[resource.name] = resource
 	}
-	if err := validateAnalyzerResourcePlanIR(functions, sources, path); err != nil {
+	if err := validateAnalyzerResourcePlanIR(view, sources, path); err != nil {
 		report(entry.Pos, err)
 	}
 

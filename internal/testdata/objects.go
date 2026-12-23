@@ -4,7 +4,9 @@
 package fixtures
 
 import (
+	"net"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 
 	"ruraq.dev"
@@ -14,7 +16,7 @@ var TaskPID [1]uint32
 var KernelSocketDestination = netip.MustParseAddrPort("127.0.0.1:53")
 
 func KernelSocketLeak(_ *ruraq.Syscall) error {
-	socket, err := ruraq.DialUDP(KernelSocketDestination)
+	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(KernelSocketDestination))
 	if err != nil {
 		return err
 	}
@@ -25,7 +27,7 @@ func KernelSocketLeak(_ *ruraq.Syscall) error {
 }
 
 func KernelSocketDoubleClose(_ *ruraq.Syscall) error {
-	socket, err := ruraq.DialUDP(KernelSocketDestination)
+	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(KernelSocketDestination))
 	if err != nil {
 		return err
 	}
@@ -333,47 +335,43 @@ type KptrNode struct {
 }
 
 type KptrRoot struct {
-	Next   ruraq.Kptr[KptrNode]
-	Backup ruraq.Kptr[KptrNode]
+	Next   atomic.Pointer[KptrNode]
+	Backup atomic.Pointer[KptrNode]
 	Epoch  uint32
 }
 
 var KptrRoots [4]KptrRoot
 
 var KptrEscaped *KptrNode
-var OpaqueKernelSocket ruraq.Kptr[ruraq.KernelSocket]
+var OpaqueKernelSocket atomic.Pointer[net.UDPConn]
 
 func KptrSet(_ *ruraq.Syscall) error {
 	root := &KptrRoots[0]
-	if !root.Next.Set(KptrNode{Value: 42}) {
-		return syscall.ENOMEM
-	}
+	root.Next.Store(&KptrNode{Value: 42})
 	return nil
 }
 
 func KptrClear(_ *ruraq.Syscall) error {
 	root := &KptrRoots[0]
-	root.Next.Clear()
+	root.Next.Store(nil)
 	return nil
 }
 
 func KptrSetAndClear(_ *ruraq.Syscall) error {
 	root := &KptrRoots[0]
-	if !root.Next.Set(KptrNode{Value: 42}) {
-		return syscall.ENOMEM
-	}
-	root.Next.Clear()
+	root.Next.Store(&KptrNode{Value: 42})
+	root.Next.Store(nil)
 	return nil
 }
 
 func KptrLocalSlotRejected(_ *ruraq.Syscall) error {
-	var slot ruraq.Kptr[KptrNode]
-	_ = slot.Set(KptrNode{Value: 1})
+	var slot atomic.Pointer[KptrNode]
+	slot.Store(&KptrNode{Value: 1})
 	return nil
 }
 
 func KptrSetOpaqueKernelSocketRejected(_ *ruraq.Syscall) error {
-	_ = OpaqueKernelSocket.Set(ruraq.KernelSocket{})
+	OpaqueKernelSocket.Store(&net.UDPConn{})
 	return nil
 }
 

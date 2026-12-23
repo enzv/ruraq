@@ -11,10 +11,10 @@ type RangePair struct {
 	Y uint32
 }
 
-func StructCopy(ctx *ruraq.XDP) ruraq.XDPAction {
+func StructCopy(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := RangePair{X: uint8(binary.LittleEndian.Uint32(pkt[4:8])), Y: binary.LittleEndian.Uint32(pkt[8:12])}
@@ -22,20 +22,20 @@ func StructCopy(ctx *ruraq.XDP) ruraq.XDPAction {
 	source.X = uint8(binary.LittleEndian.Uint32(pkt[12:16]))
 	packetResult := uint32(copy.X)*10 + copy.Y
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StructArgument(ctx *ruraq.XDP) ruraq.XDPAction {
+func StructArgument(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := RangePair{X: uint8(binary.LittleEndian.Uint32(pkt[4:8])), Y: binary.LittleEndian.Uint32(pkt[8:12])}
 	result := adjustRangePair(source, uint8(binary.LittleEndian.Uint32(pkt[12:16])))
 	packetResult := result + uint32(source.X)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func adjustRangePair(value RangePair, replacement uint8) uint32 {
@@ -43,16 +43,16 @@ func adjustRangePair(value RangePair, replacement uint8) uint32 {
 	return uint32(value.X)*10 + value.Y
 }
 
-func StructResult(ctx *ruraq.XDP) ruraq.XDPAction {
+func StructResult(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := makeRangePair(uint8(binary.LittleEndian.Uint32(pkt[4:8])), binary.LittleEndian.Uint32(pkt[8:12]))
 	packetResult := uint32(value.X)*10 + value.Y
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func makeRangePair(first uint8, second uint32) RangePair {
@@ -78,10 +78,10 @@ type selectorShadowRoot struct {
 	Value uint32
 }
 
-func PromotedSelectorNestedValue(ctx *ruraq.XDP) ruraq.XDPAction {
+func PromotedSelectorNestedValue(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var record selectorRoot
@@ -90,13 +90,13 @@ func PromotedSelectorNestedValue(ctx *ruraq.XDP) ruraq.XDPAction {
 	record.Extra = binary.LittleEndian.Uint32(pkt[8:12])
 	result := record.Value*10000 + record.Version*100 + record.Extra
 	binary.LittleEndian.PutUint32(pkt[12:16], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PromotedSelectorShallowShadow(ctx *ruraq.XDP) ruraq.XDPAction {
+func PromotedSelectorShallowShadow(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var record selectorShadowRoot
@@ -104,7 +104,7 @@ func PromotedSelectorShallowShadow(ctx *ruraq.XDP) ruraq.XDPAction {
 	record.Value = binary.LittleEndian.Uint32(pkt[4:8])
 	result := record.selectorLeaf.Value + record.Value
 	binary.LittleEndian.PutUint32(pkt[8:12], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 type keyedFieldLeaf struct {
@@ -115,15 +115,15 @@ type keyedFieldOuter struct {
 	keyedFieldLeaf
 }
 
-func PromotedFieldKey(ctx *ruraq.XDP) ruraq.XDPAction {
+func PromotedFieldKey(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := keyedFieldOuter{Value: binary.LittleEndian.Uint32(pkt[0:4])}
 	binary.LittleEndian.PutUint32(pkt[4:8], value.Value)
-	return 2
+	return ruraq.Pass
 }
 
 type keyedFieldMiddle struct {
@@ -134,13 +134,13 @@ type keyedFieldRoot struct {
 	keyedFieldMiddle
 }
 
-func PromotedFieldKeyNested(ctx *ruraq.XDP) ruraq.XDPAction {
+func PromotedFieldKeyNested(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := keyedFieldRoot{Value: binary.LittleEndian.Uint32(pkt[0:4])}
 	binary.LittleEndian.PutUint32(pkt[4:8], value.Value)
-	return 2
+	return ruraq.Pass
 }

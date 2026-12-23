@@ -1327,7 +1327,7 @@ func InitA() int32 { return 0 }
 //ruraq:section struct_ops/finish
 func FinishA(val int32) int32 { return val + 1 }
 
-func Ingress(ctx *ruraq.XDP) ruraq.XDPAction { return ruraq.XDPPass }
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 `,
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF})

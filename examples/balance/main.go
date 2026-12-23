@@ -16,18 +16,22 @@ import (
 	"github.com/cilium/ebpf/link"
 )
 
-type lpmIPv4Key struct {
+type lpmKey struct {
 	PrefixLen uint32
-	Addr      [4]byte
+	Addr      [16]byte
 }
 
-func makeLPMKey(prefix netip.Prefix) (lpmIPv4Key, error) {
-	if !prefix.IsValid() || !prefix.Addr().Is4() {
-		return lpmIPv4Key{}, fmt.Errorf("invalid IPv4 prefix %q", prefix)
+func makeLPMKey(prefix netip.Prefix) (lpmKey, error) {
+	if !prefix.IsValid() {
+		return lpmKey{}, fmt.Errorf("invalid CIDR prefix %q", prefix)
 	}
-	return lpmIPv4Key{
-		PrefixLen: uint32(prefix.Bits()),
-		Addr:      prefix.Addr().As4(),
+	bits := prefix.Bits()
+	if prefix.Addr().Is4() {
+		bits += 96
+	}
+	return lpmKey{
+		PrefixLen: uint32(bits),
+		Addr:      prefix.Addr().As16(),
 	}, nil
 }
 

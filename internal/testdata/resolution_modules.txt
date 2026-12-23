@@ -114,46 +114,46 @@ func addWordsLocal(x, y, carry uint32) (uint32, uint32) {
 	return uint32(wide), uint32(wide >> 32)
 }
 
-func writeResult(pkt []byte, sum, carry uint32) ruraq.XDPAction {
+func writeResult(pkt []byte, sum, carry uint32) ruraq.Verdict {
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
 	binary.LittleEndian.PutUint32(pkt[4:8], carry)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func AddLocal(p *ruraq.XDP) ruraq.XDPAction {
+func AddLocal(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	sum, out := addWordsLocal(binary.LittleEndian.Uint32(pkt[0:4]), binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12])&1)
 	return writeResult(pkt, sum, out)
 }
 
-func AddSibling(p *ruraq.XDP) ruraq.XDPAction {
+func AddSibling(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	sum, out := sibling.AddWords(binary.LittleEndian.Uint32(pkt[0:4]), binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12])&1)
 	return writeResult(pkt, sum, out)
 }
 
-func AddExternal(p *ruraq.XDP) ruraq.XDPAction {
+func AddExternal(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	sum, out := extarith.AddWords(binary.LittleEndian.Uint32(pkt[0:4]), binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12])&1)
 	return writeResult(pkt, sum, out)
 }
 
-func AddStdlibAliased(p *ruraq.XDP) ruraq.XDPAction {
+func AddStdlibAliased(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	sum, out := mb.Add32(binary.LittleEndian.Uint32(pkt[0:4]), binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12])&1)
 	return writeResult(pkt, sum, out)
@@ -173,11 +173,11 @@ func helper(x uint32) uint32 {
 	return externalAsmStub(x)
 }
 
-func Entry(p *ruraq.XDP) ruraq.XDPAction {
+func Entry(p *ruraq.XDP) ruraq.Verdict {
 	if helper(uint32(len(p.Bytes()))) > 0 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 -- app/identity/main.go --
@@ -190,15 +190,15 @@ import (
 	"ruraq.dev"
 )
 
-func Entry(p *ruraq.XDP) ruraq.XDPAction {
+func Entry(p *ruraq.XDP) ruraq.Verdict {
 	n := uint32(len(p.Bytes()))
 	a := realbits.ReverseBytes32(n)
 	b := fakebits.ReverseBytes32(n)
 	d := fakebits.Derived{Base: fakebits.Base{Bias: 7}}
 	if a+b+d.Mix(n) == 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 -- app/constpkg/main.go --
@@ -208,11 +208,11 @@ import "ruraq.dev"
 
 var constTable = [4]uint32{10, 20, 30, 40}
 
-func ConstEntry(p *ruraq.XDP) ruraq.XDPAction {
+func ConstEntry(p *ruraq.XDP) ruraq.Verdict {
 	if constTable[len(p.Bytes())&3] > 0 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 -- app/envpkg/main.go --
@@ -230,11 +230,11 @@ func init() {
 	envValue = os.Getenv("RURAQ_INIT_TEST")
 }
 
-func EnvEntry(p *ruraq.XDP) ruraq.XDPAction {
+func EnvEntry(p *ruraq.XDP) ruraq.Verdict {
 	if len(envValue) > 0 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 -- app/telemetryapp/main.go --
@@ -261,16 +261,16 @@ func (w *fixedWriter) Write(p []byte) (int, error) {
 	return len(w.buf), nil
 }
 
-func EmitTelemetry(p *ruraq.XDP) ruraq.XDPAction {
+func EmitTelemetry(p *ruraq.XDP) ruraq.Verdict {
 	var w fixedWriter
 	if err := telemetry.Send(&w, 42, 1000); err != nil {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	pkt := p.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	pkt[0], pkt[1], pkt[2], pkt[3] = w.buf[0], w.buf[1], w.buf[2], w.buf[3]
 	pkt[4], pkt[5], pkt[6], pkt[7] = w.buf[4], w.buf[5], w.buf[6], w.buf[7]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

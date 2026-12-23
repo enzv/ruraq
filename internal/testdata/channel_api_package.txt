@@ -24,10 +24,10 @@ import "ruraq.dev"
 
 var PersistentWork = make(chan uint32, 2)
 
-func PersistentChannelSend(ctx *ruraq.XDP) ruraq.XDPAction {
+func PersistentChannelSend(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	status := uint32(1)
@@ -37,13 +37,13 @@ func PersistentChannelSend(ctx *ruraq.XDP) ruraq.XDPAction {
 	default:
 	}
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(status))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PersistentChannelReceive(ctx *ruraq.XDP) ruraq.XDPAction {
+func PersistentChannelReceive(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[0:4])
@@ -55,5 +55,5 @@ func PersistentChannelReceive(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(status))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

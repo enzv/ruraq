@@ -36,59 +36,59 @@ var counter uint32
 var settings = config{Count: 5, Mode: 2, Limits: [2]uint16{3, 7}}
 var imported = policy.Derived
 
-func ReadGlobals(ctx *ruraq.XDP) ruraq.XDPAction {
+func ReadGlobals(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	if initial != 9 || derived != 12 || settings.Count != 5 || settings.Mode != 2 || settings.Limits[1] != 7 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], derived+uint32(settings.Limits[0]))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func WriteGlobals(ctx *ruraq.XDP) ruraq.XDPAction {
+func WriteGlobals(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	counter += binary.LittleEndian.Uint32(pkt[4:8])
 	mutableSeed += binary.LittleEndian.Uint32(pkt[4:8])
 	binary.LittleEndian.PutUint32(pkt[0:4], counter)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ReadCounter(ctx *ruraq.XDP) ruraq.XDPAction {
+func ReadCounter(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], counter)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ReadImported(ctx *ruraq.XDP) ruraq.XDPAction {
+func ReadImported(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], imported)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ReadPolicyGlobal(ctx *ruraq.XDP) ruraq.XDPAction {
+func ReadPolicyGlobal(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], policy.Derived)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 -- app/policy/state.go --
 package policy

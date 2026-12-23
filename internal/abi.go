@@ -472,19 +472,20 @@ func bindTrampolineParam(contract *programContract, sourceIndex, slotIndex int, 
 		refType = rawBTFParams[slotIndex]
 	}
 	// Check curated canonical kernel pointers (*ruraq.Task, *ruraq.Socket,
-	// *ruraq.Sockaddr, *ruraq.BinaryParameters).
+	// *unix.RawSockaddr, *ruraq.BinaryParameters).
 	for _, proj := range [...]struct {
+		pkgPath    string
 		goName     string
 		structName string
 	}{
-		{"Task", "task_struct"},
-		{"Socket", "socket"},
-		{"KernelSockaddr", "sockaddr"},
-		{"BinaryParameters", "linux_binprm"},
+		{sourcePackagePath, "Task", "task_struct"},
+		{sourcePackagePath, "Socket", "socket"},
+		{"golang.org/x/sys/unix", "RawSockaddr", "sockaddr"},
+		{sourcePackagePath, "BinaryParameters", "linux_binprm"},
 	} {
-		if isContextType(got, sourcePackagePath, proj.goName) {
+		if isNamedPointerType(got, proj.pkgPath, proj.goName) {
 			if refType == nil || !isBTFStructPointerNamed(refType, proj.structName) {
-				return entryParameter{}, FormatError("%s entry for %q argument %d is *ruraq.%s, but reference BTF is not struct %s *", contract.name, contract.attachTo, slotIndex+1, proj.goName, proj.structName)
+				return entryParameter{}, FormatError("%s entry for %q argument %d is *%s, but reference BTF is not struct %s *", contract.name, contract.attachTo, slotIndex+1, proj.goName, proj.structName)
 			}
 			return entryParameter{
 				sourceIndex:   sourceIndex,

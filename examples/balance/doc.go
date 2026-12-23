@@ -5,8 +5,8 @@
 //
 // Dropping bad traffic in XDP avoids allocating an sk_buff for every
 // unwanted packet. This guide builds a complete packet filter and L4
-// counter in plain Go using [ruraq.XDP], [ruraq.LPMTrie],
-// [ruraq.HashMap], and [ruraq.PerCPUArray].
+// counter in plain Go using [ruraq.XDP], a native LPM trie
+// (map[netip.Prefix]uint8), hash map, and per-CPU array.
 //
 // # Declaring kernel state
 //

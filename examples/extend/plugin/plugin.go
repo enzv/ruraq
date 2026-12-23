@@ -8,5 +8,5 @@ import "ruraq.dev"
 //ruraq:section freplace/policy_verdict
 func AllowAll(mode int32) int32 {
 	_ = mode
-	return int32(ruraq.XDPPass)
+	return int32(ruraq.Pass)
 }

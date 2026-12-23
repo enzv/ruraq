@@ -14,8 +14,44 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"golang.org/x/sys/unix"
 	ruraq "ruraq.dev"
+	"ruraq.dev/internal"
 )
+
+func testCompileObject(path, entry string, kind ebpf.ProgramType, opts *internal.Options) ([]byte, error) {
+	return internal.NewCompiler("ruraq.dev").CompileObject(path, entry, kind, opts)
+}
+
+func testCompileCollection(path, entry string, kind ebpf.ProgramType) (*ebpf.CollectionSpec, error) {
+	return internal.NewCompiler("ruraq.dev").CompileCollection(path, entry, kind)
+}
+
+func TestPublicCompileRoundTrip(t *testing.T) {
+	objects, err := ruraq.Compile(&ruraq.Options{
+		Dir:     "testdata",
+		Entry:   "XDPFilterMarker",
+		License: "GPL",
+	})
+	if err != nil {
+		t.Fatalf("ruraq.Compile(): %v", err)
+	}
+	if len(objects) != 1 {
+		t.Fatalf("len(objects) = %d, want 1", len(objects))
+	}
+	for _, object := range objects {
+		if _, err := elf.NewFile(bytes.NewReader(object)); err != nil {
+			t.Fatalf("elf.NewFile(): %v", err)
+		}
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader(): %v", err)
+		}
+		if spec.Programs["XDPFilterMarker"] == nil {
+			t.Fatal("missing XDPFilterMarker program in compiled ELF")
+		}
+	}
+}
 
 type nativeSpinStats struct {
 	mu    sync.Mutex
@@ -77,7 +113,7 @@ func TestGoNativeSpinLockCollections(t *testing.T) {
 }
 
 func TestCompileObjectCiliumRoundTrip(t *testing.T) {
-	object, err := ruraq.CompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, &ruraq.CompileOptions{
+	object, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 	})
 	if err != nil {
@@ -114,7 +150,7 @@ func TestCompileObjectCiliumRoundTrip(t *testing.T) {
 		t.Fatalf("recovered HelloEvents map = %#v, want a 1 MiB ring buffer", events)
 	}
 
-	inMemoryCollection, err := ruraq.CompileCollection("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint)
+	inMemoryCollection, err := testCompileCollection("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +165,7 @@ func TestCompileObjectCiliumRoundTrip(t *testing.T) {
 
 func TestCompileObjectTracepointAttachSection(t *testing.T) {
 	const section = "tracepoint/sched/sched_process_exec"
-	object, err := ruraq.CompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, &ruraq.CompileOptions{
+	object, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 		Section: section,
 	})
@@ -147,7 +183,7 @@ func TestCompileObjectTracepointAttachSection(t *testing.T) {
 }
 
 func TestCompileXDPObjectCiliumRoundTrip(t *testing.T) {
-	object, err := ruraq.CompileObject("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, &ruraq.CompileOptions{License: "GPL"})
+	object, err := testCompileObject("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +217,7 @@ func TestCompileObjectBTFMapsRoundTrip(t *testing.T) {
 			if test.kind == ebpf.ProgramArray {
 				programType = ebpf.SchedCLS
 			}
-			object, err := ruraq.CompileObject(test.file, test.entry, programType, &ruraq.CompileOptions{License: "GPL"})
+			object, err := testCompileObject(test.file, test.entry, programType, &internal.Options{License: "GPL"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -217,13 +253,13 @@ func TestCompileObjectBTFMapsRoundTrip(t *testing.T) {
 func TestCompileObjectImplicitMapBTFMatchesExplicitBTF(t *testing.T) {
 	const source = "testdata/bpf_maps.go"
 	const entry = "ArrayUpdate"
-	options := &ruraq.CompileOptions{License: "GPL"}
-	implicit, err := ruraq.CompileObject(source, entry, ebpf.TracePoint, options)
+	options := &internal.Options{License: "GPL"}
+	implicit, err := testCompileObject(source, entry, ebpf.TracePoint, options)
 	if err != nil {
 		t.Fatalf("compile object with implicit map BTF: %v", err)
 	}
 
-	explicit, err := ruraq.CompileObject(source, entry, ebpf.TracePoint, &ruraq.CompileOptions{
+	explicit, err := testCompileObject(source, entry, ebpf.TracePoint, &internal.Options{
 		License:   options.License,
 		EnableBTF: true,
 	})
@@ -244,7 +280,7 @@ func TestCompileObjectPacketResultsDoNotAddMapDependencies(t *testing.T) {
 		{file: "testdata/calls.go", entry: "ClosureCapture"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			object, err := ruraq.CompileObject(test.file, test.entry, ebpf.XDP, &ruraq.CompileOptions{
+			object, err := testCompileObject(test.file, test.entry, ebpf.XDP, &internal.Options{
 				License: "GPL",
 			})
 			if err != nil {
@@ -265,7 +301,7 @@ func TestCompileObjectPacketResultsDoNotAddMapDependencies(t *testing.T) {
 }
 
 func TestCompileObjectBTFMetadata(t *testing.T) {
-	object, err := ruraq.CompileObject("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint, &ruraq.CompileOptions{
+	object, err := testCompileObject("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint, &internal.Options{
 		License:   "GPL",
 		EnableBTF: true,
 	})
@@ -303,14 +339,14 @@ func TestCompileObjectBTFMetadata(t *testing.T) {
 }
 
 func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
-	if object, err := ruraq.CompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &ruraq.CompileOptions{
+	if object, err := testCompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 	}); err == nil || object != nil ||
 		!strings.Contains(err.Error(), "requires CompileObject with CompileOptions.EnableCORE") {
 		t.Fatalf("CompileObject() without CO-RE = (%v, %v), want explicit CO-RE option error", object, err)
 	}
 
-	object, err := ruraq.CompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &ruraq.CompileOptions{
+	object, err := testCompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License:    "GPL",
 		EnableCORE: true,
 	})
@@ -390,9 +426,11 @@ func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
 		if err := fixup.Apply(&instruction); err != nil {
 			t.Fatalf("apply CO-RE fixup %d: %v", index, err)
 		}
-		if instruction.OpCode.Class() != asm.ALU64Class || instruction.OpCode.ALUOp() != asm.Add ||
-			instruction.OpCode.Source() != asm.ImmSource || instruction.Constant != int64(wantOffsets[index]) {
-			t.Errorf("CO-RE field %d instruction = %v, want an immediate add of %d (%v)", index, instruction, wantOffsets[index], fixup)
+		isAddImm := instruction.OpCode.Class() == asm.ALU64Class && instruction.OpCode.ALUOp() == asm.Add &&
+			instruction.OpCode.Source() == asm.ImmSource && instruction.Constant == int64(wantOffsets[index])
+		isLoadOff := instruction.OpCode.Class() == asm.LdXClass && instruction.Offset == wantOffsets[index]
+		if !isAddImm && !isLoadOff {
+			t.Errorf("CO-RE field %d instruction = %v, want an immediate add or load offset of %d (%v)", index, instruction, wantOffsets[index], fixup)
 		}
 	}
 	if _, ok := localTaskType.(*btf.Struct); !ok {
@@ -401,7 +439,7 @@ func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
 }
 
 func TestCompileObjectCOREPortabilityMap(t *testing.T) {
-	object, err := ruraq.CompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &ruraq.CompileOptions{
+	object, err := testCompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License:    "GPL",
 		EnableCORE: true,
 	})
@@ -441,7 +479,7 @@ func TestCompileObjectCOREPortabilityMap(t *testing.T) {
 
 func TestCompileKernelFieldProvenance(t *testing.T) {
 	const source = "testdata/core_task_portability.go"
-	options := &ruraq.CompileOptions{License: "GPL", EnableCORE: true}
+	options := &internal.Options{License: "GPL", EnableCORE: true}
 	for _, test := range []struct {
 		entry string
 		want  string
@@ -454,7 +492,7 @@ func TestCompileKernelFieldProvenance(t *testing.T) {
 		{entry: "CoreTaskAddressEscape", want: "kernel fields are read-only and their addresses cannot escape"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			object, err := ruraq.CompileObject(source, test.entry, ebpf.TracePoint, options)
+			object, err := testCompileObject(source, test.entry, ebpf.TracePoint, options)
 			if object != nil || err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("CompileObject(%s) = (%d bytes, %v), want error containing %q", test.entry, len(object), err, test.want)
 			}
@@ -468,7 +506,7 @@ func TestCompileKernelFieldProvenance(t *testing.T) {
 		{entry: "CoreTaskBranch", relocations: 1},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			object, err := ruraq.CompileObject(source, test.entry, ebpf.TracePoint, options)
+			object, err := testCompileObject(source, test.entry, ebpf.TracePoint, options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -500,14 +538,14 @@ func TestCompileKernelFieldReferenceBTF(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		object, err := ruraq.CompileObject(source, entry, ebpf.TracePoint, &ruraq.CompileOptions{
+		object, err := testCompileObject(source, entry, ebpf.TracePoint, &internal.Options{
 			License: "GPL", EnableCORE: true, KernelBTF: ref,
 		})
 		if object != nil || err == nil || !strings.Contains(err.Error(), "incompatible width, signedness or encoding") {
 			t.Errorf("CompileObject with %#v = (%d bytes, %v), want projection compatibility error", member, len(object), err)
 		}
 	}
-	object, err := ruraq.CompileObject(source, entry, ebpf.TracePoint, &ruraq.CompileOptions{
+	object, err := testCompileObject(source, entry, ebpf.TracePoint, &internal.Options{
 		License: "Proprietary", EnableCORE: true,
 	})
 	if object != nil || err == nil || !strings.Contains(err.Error(), "requires a GPL-compatible BPF object license") {
@@ -517,8 +555,8 @@ func TestCompileKernelFieldReferenceBTF(t *testing.T) {
 
 func TestCompileNetfilterContextContract(t *testing.T) {
 	const source = "testdata/tc.go"
-	options := &ruraq.CompileOptions{License: "GPL", EnableCORE: true}
-	object, err := ruraq.CompileObject(source, "NetfilterPacketPolicy", ebpf.Netfilter, options)
+	options := &internal.Options{License: "GPL", EnableCORE: true}
+	object, err := testCompileObject(source, "NetfilterPacketPolicy", ebpf.Netfilter, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,12 +584,12 @@ func relocationTypes(relocations btf.CORERelocationOffsets) []*btf.CORERelocatio
 }
 
 func TestCompileObjectDeterministic(t *testing.T) {
-	options := &ruraq.CompileOptions{License: "GPL"}
-	first, err := ruraq.CompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
+	options := &internal.Options{License: "GPL"}
+	first, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := ruraq.CompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
+	second, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,55 +603,55 @@ func TestCompileObjectOptions(t *testing.T) {
 		name    string
 		path    string
 		entry   string
-		options *ruraq.CompileOptions
+		options *internal.Options
 		wantErr string
 	}{
 		{
 			name:    "missing license",
 			path:    "testdata/tracepoint.go",
 			entry:   "TracepointRingbufEvent",
-			options: &ruraq.CompileOptions{},
+			options: &internal.Options{},
 			wantErr: "requires an explicit license",
 		},
 		{
 			name:    "big endian",
 			path:    "testdata/tracepoint.go",
 			entry:   "TracepointRingbufEvent",
-			options: &ruraq.CompileOptions{License: "GPL", ByteOrder: binary.BigEndian},
+			options: &internal.Options{License: "GPL", ByteOrder: binary.BigEndian},
 			wantErr: "only little-endian",
 		},
 		{
 			name:    "wrong section",
 			path:    "testdata/tracepoint.go",
 			entry:   "TracepointRingbufEvent",
-			options: &ruraq.CompileOptions{License: "GPL", Section: "xdp"},
+			options: &internal.Options{License: "GPL", Section: "xdp"},
 			wantErr: "incompatible with tracepoint",
 		},
 		{
 			name:    "incomplete tracepoint attachment section",
 			path:    "testdata/tracepoint.go",
 			entry:   "TracepointRingbufEvent",
-			options: &ruraq.CompileOptions{License: "GPL", Section: "tracepoint/sched"},
+			options: &internal.Options{License: "GPL", Section: "tracepoint/sched"},
 			wantErr: "incompatible with tracepoint",
 		},
 		{
 			name:    "tracepoint section with empty event",
 			path:    "testdata/tracepoint.go",
 			entry:   "TracepointRingbufEvent",
-			options: &ruraq.CompileOptions{License: "GPL", Section: "tracepoint/sched/"},
+			options: &internal.Options{License: "GPL", Section: "tracepoint/sched/"},
 			wantErr: "incompatible with tracepoint",
 		},
 		{
 			name:    "section containing NUL",
 			path:    "testdata/tracepoint.go",
 			entry:   "TracepointRingbufEvent",
-			options: &ruraq.CompileOptions{License: "GPL", Section: "tracepoint\x00/sched/exec"},
+			options: &internal.Options{License: "GPL", Section: "tracepoint\x00/sched/exec"},
 			wantErr: "section contains a NUL byte",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			object, err := ruraq.CompileObject(test.path, test.entry, ebpf.TracePoint, test.options)
+			object, err := testCompileObject(test.path, test.entry, ebpf.TracePoint, test.options)
 			if err == nil || object != nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("CompileObject() = (%d bytes, %v), want error containing %q", len(object), err, test.wantErr)
 			}
@@ -633,13 +671,14 @@ func marshalForTest(t *testing.T, instructions []asm.Instruction) []byte {
 
 func TestComm(t *testing.T) {
 	for _, want := range []string{"", "abc", "0123456789abcdef"} {
-		var c ruraq.Comm
+		var c [16]byte
 		copy(c[:], want)
 		if len(want)+1 < len(c) {
 			c[len(want)+1] = 'x'
 		}
-		if got := c.String(); got != want || string(c.Bytes()) != want {
-			t.Fatalf("Comm %x returned %q and %q, want %q", c[:], got, c.Bytes(), want)
+		trimmed, _, _ := bytes.Cut(c[:], []byte{0})
+		if got := unix.ByteSliceToString(c[:]); got != want || string(trimmed) != want {
+			t.Fatalf("Comm %x returned %q and %q, want %q", c[:], got, trimmed, want)
 		}
 	}
 }

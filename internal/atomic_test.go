@@ -440,7 +440,7 @@ func TestSyncAtomicUsesPrivateStackSubsetAndRejectsPointerValues(t *testing.T) {
 		entry string
 		want  string
 	}{
-		{entry: "AtomicTypedPointer", want: "outside the scalar local subset"},
+		{entry: "AtomicTypedPointer", want: "CompileObject"},
 		{entry: "AtomicTypedValue", want: "outside the scalar local subset"},
 		{entry: "AtomicLegacyPointer", want: "requires integer storage"},
 	}

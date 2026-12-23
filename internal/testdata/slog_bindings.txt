@@ -19,10 +19,10 @@ import (
 
 var TargetPort uint16 = 8080
 
-func Ingress(p *ruraq.XDP) ruraq.XDPAction {
-	action := ruraq.XDPPass
+func Ingress(p *ruraq.XDP) ruraq.Verdict {
+	action := ruraq.Pass
 	if uint16(len(p.Bytes())) == TargetPort {
-		action = ruraq.XDPDrop
+		action = ruraq.Drop
 	}
 	slog.Info("packet dropped", slog.Group("network", "length", len(p.Bytes())), "cpu", uint64(ruraq.CurrentCPU()))
 	return action
@@ -31,7 +31,7 @@ func Ingress(p *ruraq.XDP) ruraq.XDPAction {
 //ruraq:section tracepoint/syscalls/sys_enter_openat
 func TraceOpen(*ruraq.Tracepoint) {}
 
-func IngressTCX(*ruraq.TC) ruraq.TCXAction { return ruraq.TCXPass }
+func IngressTCX(*ruraq.TC) ruraq.Verdict { return ruraq.Pass }
 
 //ruraq:section cgroup/connect6
 func SockAddr(*ruraq.SockAddr) bool { return true }

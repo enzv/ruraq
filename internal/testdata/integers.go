@@ -10,96 +10,97 @@ import (
 	"ruraq.dev"
 )
 
-func DivideUnsigned(ctx *ruraq.XDP) ruraq.XDPAction {
+func DivideUnsigned(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	dividend := binary.LittleEndian.Uint32(pkt[0:4])
 	divisor := binary.LittleEndian.Uint32(pkt[4:8])
 	if divisor == 0 {
 		binary.LittleEndian.PutUint32(pkt[0:4], 0)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], dividend/divisor)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RemainderUnsigned(ctx *ruraq.XDP) ruraq.XDPAction {
+func RemainderUnsigned(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	dividend := binary.LittleEndian.Uint32(pkt[0:4])
 	divisor := binary.LittleEndian.Uint32(pkt[4:8])
 	if divisor == 0 {
 		binary.LittleEndian.PutUint32(pkt[0:4], 0)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], dividend%divisor)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DivideSigned(ctx *ruraq.XDP) ruraq.XDPAction {
+func DivideSigned(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	dividend := int32(binary.LittleEndian.Uint32(pkt[0:4]))
 	divisor := int32(binary.LittleEndian.Uint32(pkt[4:8]))
 	if divisor == 0 {
 		binary.LittleEndian.PutUint32(pkt[0:4], 0)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(dividend/divisor))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RemainderSigned(ctx *ruraq.XDP) ruraq.XDPAction {
+func RemainderSigned(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	dividend := int32(binary.LittleEndian.Uint32(pkt[0:4]))
 	divisor := int32(binary.LittleEndian.Uint32(pkt[4:8]))
 	if divisor == 0 {
 		binary.LittleEndian.PutUint32(pkt[0:4], 0)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(dividend%divisor))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DivideWithoutProof(ctx *ruraq.XDP) ruraq.XDPAction {
+func DivideWithoutProof(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
-	return ruraq.XDPAction(binary.LittleEndian.Uint32(pkt[0:4]) / binary.LittleEndian.Uint32(pkt[4:8]))
+	_ = binary.LittleEndian.Uint32(pkt[0:4]) / binary.LittleEndian.Uint32(pkt[4:8])
+	return ruraq.Pass
 }
 
-func IntegerBitwiseMask(ctx *ruraq.XDP) ruraq.XDPAction {
+func IntegerBitwiseMask(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	left := binary.LittleEndian.Uint32(pkt[4:8])
 	right := binary.LittleEndian.Uint32(pkt[8:12])
 	packetResult := (left << 3) | (right & 0x0f) ^ (left &^ right)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ShortCircuitAnd(ctx *ruraq.XDP) ruraq.XDPAction {
+func ShortCircuitAnd(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{binary.LittleEndian.Uint32(pkt[8:12]), binary.LittleEndian.Uint32(pkt[12:16])}
@@ -110,13 +111,13 @@ func ShortCircuitAnd(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ShortCircuitOr(ctx *ruraq.XDP) ruraq.XDPAction {
+func ShortCircuitOr(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	values := [2]uint32{binary.LittleEndian.Uint32(pkt[8:12]), binary.LittleEndian.Uint32(pkt[12:16])}
@@ -127,33 +128,33 @@ func ShortCircuitOr(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ShiftVariable(ctx *ruraq.XDP) ruraq.XDPAction {
+func ShiftVariable(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[4:8])
 	count := binary.LittleEndian.Uint32(pkt[8:12])
 	packetResult := value << count
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SignedShift(ctx *ruraq.XDP) ruraq.XDPAction {
+func SignedShift(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := int32(binary.LittleEndian.Uint32(pkt[4:8]))
 	count := binary.LittleEndian.Uint32(pkt[8:12])
 	packetResult := uint32(value >> count)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func SignedShiftCount(ctx *ruraq.Tracepoint) {
@@ -162,10 +163,10 @@ func SignedShiftCount(ctx *ruraq.Tracepoint) {
 	_ = int32(value << count)
 }
 
-func ScalarBoundaries(ctx *ruraq.XDP) ruraq.XDPAction {
+func ScalarBoundaries(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	u8 := uint8(binary.LittleEndian.Uint32(pkt[4:8]))
@@ -189,13 +190,13 @@ func ScalarBoundaries(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult |= 8
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func UnaryIntegerOperators(ctx *ruraq.XDP) ruraq.XDPAction {
+func UnaryIntegerOperators(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := uint32(binary.LittleEndian.Uint32(pkt[0:4]))
@@ -204,29 +205,29 @@ func UnaryIntegerOperators(ctx *ruraq.XDP) ruraq.XDPAction {
 	positive := +uint8(value)
 	packetResult := uint32(negative) ^ uint32(complement) ^ uint32(positive)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func BitClear32(ctx *ruraq.XDP) ruraq.XDPAction {
+func BitClear32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	packetResult := binary.LittleEndian.Uint32(pkt[0:4]) &^ binary.LittleEndian.Uint32(pkt[4:8])
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func BitClear64(ctx *ruraq.XDP) ruraq.XDPAction {
+func BitClear64(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	left := uint64(binary.LittleEndian.Uint32(pkt[0:4]))<<32 | uint64(binary.LittleEndian.Uint32(pkt[4:8]))
 	mask := uint64(binary.LittleEndian.Uint32(pkt[8:12]))<<32 | uint64(binary.LittleEndian.Uint32(pkt[12:16]))
 	packetResult := uint32(left &^ mask)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

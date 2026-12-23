@@ -8,6 +8,7 @@ package main
 import (
 	"encoding/binary"
 	"log/slog"
+	"net"
 	"slices"
 
 	"golang.org/x/sys/unix"
@@ -16,40 +17,43 @@ import (
 )
 
 var (
-	localSockets = ruraq.SockMap{MaxEntries: 1024}
+	localSockets [1024]net.Conn
 	policyPorts  = make(map[uint16]uint8, 256)
 )
 
 // FilterIngress drops IPv4 TCP/UDP packets whose destination port is blocked in
 // policyPorts.
-func FilterIngress(p *ruraq.TC) ruraq.TCAction {
-	pkt := p.Bytes()
+func FilterIngress(tc *ruraq.TC) ruraq.Verdict {
+	pkt := tc.Bytes()
 	if len(pkt) < 38 {
-		return ruraq.TCOK
+		return ruraq.Pass
 	}
 	if binary.BigEndian.Uint16(pkt[12:14]) != 0x0800 {
-		return ruraq.TCOK
+		return ruraq.Pass
 	}
 	var allowedProtos = [2]byte{6, 17}
 	if !slices.Contains(allowedProtos[:], pkt[23]) {
-		return ruraq.TCOK
+		return ruraq.Pass
 	}
 	dstPort := binary.BigEndian.Uint16(pkt[36:38])
 	if policyPorts[dstPort] != 0 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
-	return ruraq.TCOK
+	return ruraq.Pass
 }
 
 // TrackSocket logs newly established passive TCP connections using slog.
-func TrackSocket(ctx *ruraq.SockOps) bool {
-	if ctx.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
-		slog.Info("socket established", "port", ctx.LocalPort())
+func TrackSocket(so *ruraq.SockOps) bool {
+	if so.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
+		slog.Info("socket established", "port", so.LocalPort())
 	}
 	return true
 }
 
 // RedirectMessage redirects socket messages through the shared SockMap.
-func RedirectMessage(ctx *ruraq.SocketMessage) ruraq.SKAction {
-	return localSockets.RedirectMsg(ctx, 0, false)
+func RedirectMessage(m *ruraq.SocketMessage) ruraq.Verdict {
+	if c := localSockets[0]; c != nil {
+		return m.Redirect(c, false)
+	}
+	return ruraq.Drop
 }

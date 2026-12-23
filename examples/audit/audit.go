@@ -32,7 +32,7 @@ func WalkTasks(_ *ruraq.TaskIter) {
 }
 
 //ruraq:section raw_tp/sys_enter
-func OnSysEnter(ctx *ruraq.RawTracepoint) {
+func OnSysEnter(rt *ruraq.RawTracepoint) {
 	pid := uint32(os.Getpid())
 	if targetPID[0] != pid {
 		return
@@ -41,14 +41,14 @@ func OnSysEnter(ctx *ruraq.RawTracepoint) {
 	case events <- SyscallRecord{
 		PID:    pid,
 		Kind:   1,
-		Number: ctx.SyscallNumber(),
+		Number: rt.SyscallNumber(),
 	}:
 	default:
 	}
 }
 
 //ruraq:section raw_tp/sys_exit
-func OnSysExit(ctx *ruraq.RawTracepoint) {
+func OnSysExit(rt *ruraq.RawTracepoint) {
 	pid := uint32(os.Getpid())
 	if targetPID[0] != pid {
 		return
@@ -57,7 +57,7 @@ func OnSysExit(ctx *ruraq.RawTracepoint) {
 	case events <- SyscallRecord{
 		PID:    pid,
 		Kind:   2,
-		Result: ctx.SyscallResult(),
+		Result: rt.SyscallResult(),
 	}:
 	default:
 	}

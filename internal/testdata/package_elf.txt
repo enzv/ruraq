@@ -31,16 +31,16 @@ var (
 	selectByte   = make(chan uint8, 1)
 )
 
-func SelectCasesOnOneChannel(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectCasesOnOneChannel(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case duplicate <- 73:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var value uint32
@@ -51,19 +51,19 @@ func SelectCasesOnOneChannel(ctx *ruraq.XDP) ruraq.XDPAction {
 	case value = <-duplicate:
 		selected = 2
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], selected)
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(duplicate)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // SelectAcrossChannels leaves both receive cases ready before every select.
-func SelectAcrossChannels(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectAcrossChannels(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var value uint32
@@ -74,20 +74,20 @@ func SelectAcrossChannels(ctx *ruraq.XDP) ruraq.XDPAction {
 	case value = <-selectRight:
 		selected = 2
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], selected)
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(selectLeft)))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(selectRight)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // SelectNoReadyAcrossChannels proves default preserves receive targets and queues.
-func SelectNoReadyAcrossChannels(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectNoReadyAcrossChannels(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	selected := uint32(99)
@@ -104,20 +104,20 @@ func SelectNoReadyAcrossChannels(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(selectLeft)))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(selectRight)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // SeedOnlyWide leaves exactly one receive case ready for SelectFourReady.
-func SeedOnlyWide(ctx *ruraq.XDP) ruraq.XDPAction {
+func SeedOnlyWide(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case selectWide <- 0x1122334455667788:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SeedConcurrentSelect(ctx *ruraq.XDP) ruraq.XDPAction {
+func SeedConcurrentSelect(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case <-selectLeft:
 	default:
@@ -129,17 +129,17 @@ func SeedConcurrentSelect(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case selectLeft <- 101:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case selectRight <- 202:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SeedThreeReady(ctx *ruraq.XDP) ruraq.XDPAction {
+func SeedThreeReady(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case <-selectLeft:
 	default:
@@ -155,26 +155,26 @@ func SeedThreeReady(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case selectLeft <- 303:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case selectWide <- 0x12345678:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case selectNarrow <- 0x3456:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // SelectThreeReady arbitrates among three ready channels with different element types.
-func SelectThreeReady(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectThreeReady(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	selected, value := uint32(0), uint32(0)
@@ -193,22 +193,22 @@ func SelectThreeReady(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(selectLeft)))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(selectWide)))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(selectNarrow)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SeedOneOfFourReady(ctx *ruraq.XDP) ruraq.XDPAction {
+func SeedOneOfFourReady(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case selectLeft <- 404:
 	case selectWide <- 0x1122334455667788:
 	case selectNarrow <- 0x3456:
 	case selectByte <- 0xa5:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DrainOneOfFourReady(ctx *ruraq.XDP) ruraq.XDPAction {
+func DrainOneOfFourReady(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case <-selectLeft:
 	case <-selectWide:
@@ -216,14 +216,14 @@ func DrainOneOfFourReady(ctx *ruraq.XDP) ruraq.XDPAction {
 	case <-selectByte:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // SelectFourReady arbitrates across four ready channels with distinct widths.
-func SelectFourReady(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectFourReady(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	selected, value := uint32(0), uint32(0)
@@ -245,13 +245,13 @@ func SelectFourReady(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(selectWide)))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(selectNarrow)))
 	binary.LittleEndian.PutUint32(pkt[20:24], uint32(len(selectByte)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SelectLeftThenRight(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectLeftThenRight(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var value uint32
@@ -259,16 +259,16 @@ func SelectLeftThenRight(ctx *ruraq.XDP) ruraq.XDPAction {
 	case value = <-selectLeft:
 	case value = <-selectRight:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SelectRightThenLeft(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectRightThenLeft(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var value uint32
@@ -276,8 +276,8 @@ func SelectRightThenLeft(ctx *ruraq.XDP) ruraq.XDPAction {
 	case value = <-selectRight:
 	case value = <-selectLeft:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

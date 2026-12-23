@@ -30,17 +30,17 @@ func classify(pkt []byte) (protocol uint16, allow bool) {
 	return protocol, protocol == 0x0800
 }
 
-func DropNonIPv4(p *ruraq.XDP) ruraq.XDPAction {
+func DropNonIPv4(p *ruraq.XDP) ruraq.Verdict {
 	protocol, allow := classify(p.Bytes())
 	seen[protocol]++
 	if allow {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	select {
 	case drops <- DropEvent{Protocol: protocol}:
 	default:
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 ```
 

@@ -28,7 +28,7 @@ func CoreTaskPortability(ctx *ruraq.Tracepoint) {
 }
 
 func taskInstructionPointer(task *ruraq.Task) uint64 {
-	return task.Registers().InstructionPointer
+	return task.Registers().PC()
 }
 
 func CoreTaskLocalMemory(_ *ruraq.Tracepoint) {
@@ -71,7 +71,7 @@ func CoreTaskWrite(ctx *ruraq.Tracepoint) {
 
 func CoreTaskFabricated(_ *ruraq.Tracepoint) {
 	task := new(ruraq.Task)
-	_ = int32(task.Registers().InstructionPointer)
+	_ = int32(task.Registers().PC())
 }
 
 func CoreTaskUnsafe(ctx *ruraq.Tracepoint) {

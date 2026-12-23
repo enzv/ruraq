@@ -255,6 +255,11 @@ func forEachImplicitUse(function *FunctionIR, analysis *functionAnalysis, instru
 			if view, ok := analysis.packetViewForIR(instruction.Call.Args[0]); ok && view.root != NoValue {
 				visit(view.root)
 			}
+			if ext := instruction.Call.ExternalFunction(); ext != nil && ext.PkgPath == "net" && ext.Name == "DialUDP" && len(instruction.Call.Args) == 3 {
+				if raddr := function.Value(instruction.Call.Args[2]); raddr != nil && raddr.Def != nil && raddr.Def.Operation == IROpCall && raddr.Def.Call != nil && isNetUDPAddrFromAddrPortIR(raddr.Def.Call.ExternalFunction()) && len(raddr.Def.Call.Args) == 1 {
+					visit(raddr.Def.Call.Args[0])
+				}
+			}
 		}
 	}
 	if instruction.Operation == IROpSlice && instruction.ID != NoValue {

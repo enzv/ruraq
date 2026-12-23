@@ -830,11 +830,11 @@ func PacketVerdict(mode int32) int32 {
 	return mode
 }
 
-func Ingress(ctx *ruraq.XDP) ruraq.XDPAction {
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
 	if PacketVerdict(1) == 1 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 `,
 	})
@@ -865,7 +865,7 @@ import "ruraq.dev"
 
 //ruraq:section freplace/packet_verdict
 func ReplaceVerdict(mode int32) int32 {
-	return int32(ruraq.XDPPass)
+	return int32(ruraq.Pass)
 }
 `,
 	})
@@ -955,7 +955,7 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 	}
 
 	xdpDir := writeTempRURAQModule(t, map[string]string{
-		"xdp.go": "package testpkg\nimport \"ruraq.dev\"\nfunc Pass(ctx *ruraq.XDP) ruraq.XDPAction { return ruraq.XDPPass }\n",
+		"xdp.go": "package testpkg\nimport \"ruraq.dev\"\nfunc Pass(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }\n",
 	})
 	fentryDir := writeTempRURAQModule(t, map[string]string{
 		"fentry.go": "package testpkg\n//ruraq:section fentry/bpf_fentry_test1\nfunc Enter(a int32) {}\n",
@@ -1154,12 +1154,12 @@ func parseAddr(pkt []byte) (netip.Addr, uint32, bool) {
 	return netip.AddrFrom4([4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}), uint32(len(pkt)), true
 }
 
-func Entry(p *ruraq.XDP) ruraq.XDPAction {
+func Entry(p *ruraq.XDP) ruraq.Verdict {
 	addr, n, ok := parseAddr(p.Bytes())
 	if !ok || !addr.Is4() || n == 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 `
 		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {

@@ -68,21 +68,21 @@ func stringIdentity(value string) string {
 	return value
 }
 
-func StringLiteralLength(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringLiteralLength(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := "a\x00é"
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(value)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringBytesConversionCopies(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringBytesConversionCopies(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	bytes := []byte{0x61, 0x00, 0xc3, 0xa9}
@@ -90,13 +90,13 @@ func StringBytesConversionCopies(ctx *ruraq.XDP) ruraq.XDPAction {
 	bytes[0] = 'z'
 	result := uint32(value[0])*100 + uint32(len(value))
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringRangeInvalidUTF8(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringRangeInvalidUTF8(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := string([]byte{0x61, 0xff, 0xc3, 0xa9})
@@ -105,13 +105,13 @@ func StringRangeInvalidUTF8(ctx *ruraq.XDP) ruraq.XDPAction {
 		result += uint32(index+1) * uint32(character)
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringConcatAndCompare(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringConcatAndCompare(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	left := "go\x00"
@@ -122,13 +122,13 @@ func StringConcatAndCompare(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = uint32(len(joined))
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringIndexAndSlice(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringIndexAndSlice(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := "Aé\x00Z"
@@ -138,13 +138,13 @@ func StringIndexAndSlice(ctx *ruraq.XDP) ruraq.XDPAction {
 		result |= 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringRangeUTF8Widths(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringRangeUTF8Widths(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := "A¢€🌍"
@@ -153,26 +153,26 @@ func StringRangeUTF8Widths(ctx *ruraq.XDP) ruraq.XDPAction {
 		result += uint32(index+1) * uint32(character)
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringRuneToUTF8(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringRuneToUTF8(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := string(rune(0x1f30d))
 	bytes := []byte(value)
 	result := uint32(bytes[0])<<24 | uint32(bytes[1])<<16 | uint32(bytes[2])<<8 | uint32(bytes[3])
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringInvalidRuneReplacement(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringInvalidRuneReplacement(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	negative := string(rune(-1))
@@ -182,13 +182,13 @@ func StringInvalidRuneReplacement(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = uint32(negative[0])<<24 | uint32(negative[1])<<16 | uint32(negative[2])<<8 | uint32(tooLarge[2])
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringToBytesCopies(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringToBytesCopies(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := "A\x00é"
@@ -200,13 +200,13 @@ func StringToBytesCopies(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = uint32(len(mutable))*10000 + uint32(source[0])*100 + uint32(mutable[0])
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringCopyFromString(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringCopyFromString(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := "A\x00é"
@@ -218,13 +218,13 @@ func StringCopyFromString(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(count))
 	binary.LittleEndian.PutUint32(pkt[4:8], first)
 	binary.LittleEndian.PutUint32(pkt[8:12], tail)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringCopyTruncatesToDestination(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringCopyTruncatesToDestination(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	source := "A\x00é"
@@ -232,13 +232,13 @@ func StringCopyTruncatesToDestination(ctx *ruraq.XDP) ruraq.XDPAction {
 	count := copy(destination[:], source)
 	result := uint32(count)<<16 | uint32(destination[0])<<8 | uint32(destination[1])
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringLexicographicMinMax(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringLexicographicMinMax(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	high := "\xff"
@@ -248,13 +248,13 @@ func StringLexicographicMinMax(ctx *ruraq.XDP) ruraq.XDPAction {
 		result = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringCallAndPhi(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringCallAndPhi(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	selected := "left"
@@ -275,13 +275,13 @@ func StringCallAndPhi(ctx *ruraq.XDP) ruraq.XDPAction {
 		result |= 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringBoundary32(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringBoundary32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var backing [32]byte
@@ -290,13 +290,13 @@ func StringBoundary32(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	value := string(backing[:])
 	binary.LittleEndian.PutUint32(pkt[0:4], stringBoundary32Fingerprint(value))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringBoundary64(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringBoundary64(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var backing [64]byte
@@ -305,13 +305,13 @@ func StringBoundary64(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	value := string(backing[:])
 	binary.LittleEndian.PutUint32(pkt[0:4], stringBoundary64Fingerprint(value))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringBoundary128(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringBoundary128(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var backing [128]byte
@@ -320,62 +320,63 @@ func StringBoundary128(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	value := string(backing[:])
 	binary.LittleEndian.PutUint32(pkt[0:4], stringBoundary128Fingerprint(value))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringByteSpectrum0(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringByteSpectrum0(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], stringByteDigest(byteSpectrum0))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringByteSpectrum1(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringByteSpectrum1(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], stringByteDigest(byteSpectrum1))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringByteSpectrum2(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringByteSpectrum2(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], stringByteDigest(byteSpectrum2))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringByteSpectrum3(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringByteSpectrum3(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], stringByteDigest(byteSpectrum3))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StringOutOfBoundsIndexRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringOutOfBoundsIndexRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	value := "x"
-	return ruraq.XDPAction(uint32(value[1]))
+	return ruraq.Verdict(uint32(value[1]))
 }
 
-func StringUnprovenIndexRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func StringUnprovenIndexRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := "bounded"
-	return ruraq.XDPAction(uint32(value[binary.LittleEndian.Uint32(pkt[4:8])]))
+	_ = uint32(value[binary.LittleEndian.Uint32(pkt[4:8])])
+	return ruraq.Pass
 }
 
 func stringReturnLocalBacking() string {
@@ -383,26 +384,27 @@ func stringReturnLocalBacking() string {
 	return string(backing[:])
 }
 
-func StringReturnLocalBackingRejected(ctx *ruraq.XDP) ruraq.XDPAction {
-	return ruraq.XDPAction(uint32(len(stringReturnLocalBacking())))
+func StringReturnLocalBackingRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	_ = uint32(len(stringReturnLocalBacking()))
+	return ruraq.Pass
 }
 
-func StaticStringLength(ctx *ruraq.XDP) ruraq.XDPAction {
+func StaticStringLength(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	text := "λ"
 	packetResult := uint32(len(text))
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func StaticStringComparison(ctx *ruraq.XDP) ruraq.XDPAction {
+func StaticStringComparison(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var packetResult uint32
@@ -410,5 +412,5 @@ func StaticStringComparison(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

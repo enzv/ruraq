@@ -5,8 +5,10 @@ package fixtures
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 
 	"ruraq.dev"
@@ -32,15 +34,15 @@ func ArrayUpdate(ctx *ruraq.Tracepoint) {
 	}
 }
 
-func ArrayUpdateXDP(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayUpdateXDP(ctx *ruraq.XDP) ruraq.Verdict {
 	Results[2] = 42
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func HashLookup(ctx *ruraq.XDP) ruraq.XDPAction {
+func HashLookup(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value, ok := Counts[binary.LittleEndian.Uint32(pkt[4:8])]
@@ -49,7 +51,7 @@ func HashLookup(ctx *ruraq.XDP) ruraq.XDPAction {
 		packetResult = uint32(value)
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func UncheckedLookup(ctx *ruraq.Tracepoint) {
@@ -135,22 +137,23 @@ var (
 	//ruraq:map lru
 	LRUHash = make(map[uint32]uint64, 4)
 	//ruraq:map lru,percpu
-	LRUPCPU       = make(map[uint32]uint64, 4)
-	Routes4       = ruraq.LPMTrie[uint32]{MaxEntries: 16}
-	Routes6       = ruraq.LPMTrie[uint32]{MaxEntries: 16}
-	BadRoutes     = ruraq.LPMTrie[uint32]{MaxEntries: 16}
-	Devs          = ruraq.DevMap{MaxEntries: 8}
-	DevHashes     = ruraq.DevMapHash{MaxEntries: 8}
-	CPUs          = ruraq.CPUMap{MaxEntries: 8}
-	XSKs          = ruraq.XSKMap{MaxEntries: 8}
-	WorkQueue     = make(chan uint32, 4)
-	WorkStack     = ruraq.Stack[uint32]{MaxEntries: 4}
-	SeenBloom     = ruraq.BloomFilter[uint32]{MaxEntries: 32}
-	PerfOut       = ruraq.PerfEventArray[TraceEvent]{MaxEntries: 16}
-	Stacks        = ruraq.StackTrace{MaxEntries: 16, Depth: 8}
-	OtherEvents   chan<- TraceEvent = make(chan TraceEvent, 32768)
-	SockArr       = ruraq.SockMap{MaxEntries: 8}
-	SockTbl       = ruraq.SockHash[uint32]{MaxEntries: 8}
+	LRUPCPU     = make(map[uint32]uint64, 4)
+	Routes4     = make(map[netip.Prefix]uint32, 16)
+	Routes6     = make(map[netip.Prefix]uint32, 16)
+	BadRoutes   = make(map[netip.Prefix]uint32, 16)
+	Devs        [8]net.Interface
+	DevHashes   = make(map[uint32]net.Interface, 8)
+	CPUs        = ruraq.CPUMap{MaxEntries: 8}
+	XSKs        = ruraq.XSKMap{MaxEntries: 8}
+	WorkQueue   = make(chan uint32, 4)
+	WorkStack   = make([]uint32, 0, 4)
+	//ruraq:map bloom
+	SeenBloom = make(map[uint32]struct{}, 32)
+	//ruraq:map perf
+	PerfOut     = make(chan TraceEvent, 16)
+	OtherEvents chan<- TraceEvent = make(chan TraceEvent, 32768)
+	SockArr     [8]net.Conn
+	SockTbl     = make(map[uint32]net.Conn, 8)
 	NestedArr     [4]map[uint32]uint64
 	NestedHash    = make(map[uint32]map[uint32]uint64, 4)
 	TaskData      = make(map[*ruraq.Task]uint64)
@@ -159,158 +162,180 @@ var (
 
 var TaskDataNoMake map[*ruraq.Task]uint64
 
-func HashDeleteOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func HashDeleteOp(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	key := binary.LittleEndian.Uint32(pkt[0:4])
 	if _, ok := DelMap[key]; ok {
 		delete(DelMap, key)
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func deleteFromDelMap(k uint32) {
 	delete(DelMap, k)
 }
 
-func HashDeleteTransitiveInvalidates(ctx *ruraq.XDP) ruraq.XDPAction {
+func HashDeleteTransitiveInvalidates(ctx *ruraq.XDP) ruraq.Verdict {
 	v := DelMap[1]
 	if v == nil {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	deleteFromDelMap(1)
 	if *v != 0 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func HashDeleteKeepsUnrelatedLookup(ctx *ruraq.XDP) ruraq.XDPAction {
+func HashDeleteKeepsUnrelatedLookup(ctx *ruraq.XDP) ruraq.Verdict {
 	v := DelMap[1]
 	if v == nil {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	delete(OtherDelMap, 1)
 	if *v != 0 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func AggregateMapOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func AggregateMapOp(ctx *ruraq.XDP) ruraq.Verdict {
 	k := PaddedKey{Tag: 7, Flags: true, Port: 443, Addr: [4]byte{10, 0, 0, 1}}
 	v := PaddedVal{Active: true, Count: 99}
 	AggMap[k] = v
 	if got, ok := AggMap[k]; ok && got.Active && got.Count == 99 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func PerCPUHashOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func PerCPUHashOp(ctx *ruraq.XDP) ruraq.Verdict {
 	PCPUHash[1] = 7
 	if v, ok := PCPUHash[1]; ok && v == 7 {
 		delete(PCPUHash, 1)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func PerCPUArrayOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func PerCPUArrayOp(ctx *ruraq.XDP) ruraq.Verdict {
 	PCPUArr[0] = 11
 	if PCPUArr[0] == 11 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func LRUHashOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func LRUHashOp(ctx *ruraq.XDP) ruraq.Verdict {
 	LRUHash[1] = 5
 	if v, ok := LRUHash[1]; ok && v == 5 {
 		delete(LRUHash, 1)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func LRUPerCPUHashOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func LRUPerCPUHashOp(ctx *ruraq.XDP) ruraq.Verdict {
 	LRUPCPU[1] = 9
 	if v, ok := LRUPCPU[1]; ok && v == 9 {
 		delete(LRUPCPU, 1)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func LPMTrieIPv4Op(ctx *ruraq.XDP) ruraq.XDPAction {
-	pkt := ctx.Bytes()
+func LPMTrieIPv4Op(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	k := netip.PrefixFrom(netip.MustParseAddr("10.1.2.3"), int(pkt[0]))
-	if v, ok := Routes4.Lookup(k); ok {
-		return ruraq.XDPAction(v)
-	}
-	return ruraq.XDPDrop
-}
-
-func LPMTrieIPv6Op(ctx *ruraq.XDP) ruraq.XDPAction {
-	k := netip.MustParsePrefix("2001:db8::/64")
-	if Routes6.Update(k, uint32(ruraq.XDPPass)) != nil {
-		return ruraq.XDPDrop
-	}
-	if v, ok := Routes6.Match(netip.MustParseAddr("2001:db8::1")); ok {
-		if Routes6.Delete(k) != nil {
-			return ruraq.XDPDrop
+	addr := netip.AddrFrom4([4]byte{pkt[0], 1, 2, 3})
+	for bits := addr.BitLen(); bits >= 0; bits-- {
+		p, err := addr.Prefix(bits)
+		if err != nil {
+			break
 		}
-		return ruraq.XDPAction(v)
+		if v, ok := Routes4[p]; ok {
+			if v == 2 {
+				return ruraq.Pass
+			}
+			return ruraq.Drop
+		}
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func LPMTrieBadKeyOp(ctx *ruraq.XDP) ruraq.XDPAction {
-	if _, ok := BadRoutes.Lookup(netip.MustParsePrefix("invalid")); ok {
-		return ruraq.XDPPass
+func LPMTrieIPv6Op(x *ruraq.XDP) ruraq.Verdict {
+	k := netip.MustParsePrefix("2001:db8::/64")
+	Routes6[k] = 2
+	addr := netip.MustParseAddr("2001:db8::1")
+	for bits := addr.BitLen(); bits >= 0; bits-- {
+		p, err := addr.Prefix(bits)
+		if err != nil {
+			break
+		}
+		if v, ok := Routes6[p]; ok {
+			delete(Routes6, k)
+			if v == 2 {
+				return ruraq.Pass
+			}
+			return ruraq.Drop
+		}
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
+}
+
+func LPMTrieBadKeyOp(x *ruraq.XDP) ruraq.Verdict {
+	BadRoutes[netip.MustParsePrefix("invalid")] = 1
+	return ruraq.Drop
 }
 
 //ruraq:section xdp/devmap
-func XDPDevMapRedirect(ctx *ruraq.XDP) ruraq.XDPAction {
-	return Devs.Redirect(0, ruraq.XDPPass)
+func XDPDevMapRedirect(x *ruraq.XDP) ruraq.Verdict {
+	if dev := Devs[0]; dev.Index != 0 {
+		return x.Redirect(dev)
+	}
+	return ruraq.Pass
 }
 
 //ruraq:section xdp/devmap
-func XDPDevMapHashRedirect(ctx *ruraq.XDP) ruraq.XDPAction {
-	return DevHashes.Redirect(0, ruraq.XDPPass)
+func XDPDevMapHashRedirect(x *ruraq.XDP) ruraq.Verdict {
+	if dev, ok := DevHashes[0]; ok {
+		return x.Redirect(dev)
+	}
+	return ruraq.Pass
 }
 
 //ruraq:section xdp/cpumap
-func XDPCPUMapRedirect(ctx *ruraq.XDP) ruraq.XDPAction {
-	return CPUs.Redirect(0, ruraq.XDPPass)
+func XDPCPUMapRedirect(x *ruraq.XDP) ruraq.Verdict {
+	return CPUs.Redirect(0, ruraq.Pass)
 }
 
-func XDPXSKMapRedirect(ctx *ruraq.XDP) ruraq.XDPAction {
-	return XSKs.Redirect(0, ruraq.XDPPass)
+func XDPXSKMapRedirect(x *ruraq.XDP) ruraq.Verdict {
+	return XSKs.Redirect(0, ruraq.Pass)
 }
 
-func XDPDevMapBadFallback(ctx *ruraq.XDP) ruraq.XDPAction {
-	return Devs.Redirect(0, ruraq.XDPRedirect)
+func XDPDevMapBadFallback(x *ruraq.XDP) ruraq.Verdict {
+	if dev := Devs[0]; dev.Index != 0 {
+		return x.Redirect(dev)
+	}
+	return ruraq.Redirect
 }
 
-func DevMapWrongContext(ctx *ruraq.Tracepoint) {
-	_ = Devs.Redirect(0, ruraq.XDPPass)
+func DevMapWrongContext(tp *ruraq.Tracepoint) {
+	_ = CPUs.Redirect(0, ruraq.Pass)
 }
 
-func QueueOps(ctx *ruraq.XDP) ruraq.XDPAction {
+func QueueOps(x *ruraq.XDP) ruraq.Verdict {
 	select {
 	case WorkQueue <- 42:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var popped uint32
 	var didPop bool
@@ -318,146 +343,156 @@ func QueueOps(ctx *ruraq.XDP) ruraq.XDPAction {
 	case popped = <-WorkQueue:
 		didPop = true
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if didPop && popped == 42 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func StackOps(ctx *ruraq.XDP) ruraq.XDPAction {
-	if err := WorkStack.Push(10); err != nil {
-		return ruraq.XDPDrop
+func StackOps(x *ruraq.XDP) ruraq.Verdict {
+	WorkStack = append(WorkStack, 10)
+	WorkStack = append(WorkStack, 20)
+	var top uint32
+	if len(WorkStack) > 0 {
+		top = WorkStack[len(WorkStack)-1]
+	} else {
+		return ruraq.Drop
 	}
-	if err := WorkStack.Push(20); err != nil {
-		return ruraq.XDPDrop
+	if top != 20 {
+		return ruraq.Drop
 	}
-	top, ok := WorkStack.Peek()
-	if !ok || top != 20 {
-		return ruraq.XDPDrop
+	var popped uint32
+	if len(WorkStack) > 0 {
+		popped = WorkStack[len(WorkStack)-1]
+		WorkStack = WorkStack[:len(WorkStack)-1]
+	} else {
+		return ruraq.Drop
 	}
-	popped, ok := WorkStack.Pop()
-	if !ok || popped != 20 {
-		return ruraq.XDPDrop
+	if popped != 20 {
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func BloomFilterOps(ctx *ruraq.XDP) ruraq.XDPAction {
-	if err := SeenBloom.Insert(1234); err != nil {
-		return ruraq.XDPDrop
+func BloomFilterOps(x *ruraq.XDP) ruraq.Verdict {
+	SeenBloom[1234] = struct{}{}
+	if _, ok := SeenBloom[1234]; ok {
+		return ruraq.Pass
 	}
-	if SeenBloom.Contains(1234) {
-		return ruraq.XDPPass
-	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func PerfEventOutputOp(ctx *ruraq.Tracepoint) {
+func PerfEventOutputOp(tp *ruraq.Tracepoint) {
 	ev := TraceEvent{PID: uint32(os.Getpid()), Kind: 2, Value: 77}
-	if err := PerfOut.Output(ctx, ev); err != nil {
-		return
+	select {
+	case PerfOut <- ev:
+	default:
 	}
 }
 
-func StackTraceCaptureOp(ctx *ruraq.Tracepoint) {
-	id, err := Stacks.Capture(ctx)
-	if err != nil {
-		return
-	}
-	_ = int32(id)
+func StackTraceCaptureOp(tp *ruraq.Tracepoint) {
+	var pcs [8]uintptr
+	n := runtime.Callers(0, pcs[:])
+	_ = int32(n)
 }
 
-func RingSend(ctx *ruraq.XDP) ruraq.XDPAction {
+func RingSend(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case Events <- TraceEvent{PID: 1, Kind: 9, Value: 42}:
-		return ruraq.XDPPass
+		return ruraq.Pass
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 }
 
-func RingSendZero(ctx *ruraq.XDP) ruraq.XDPAction {
+func RingSendZero(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case Events <- TraceEvent{}:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RingBlocking(ctx *ruraq.XDP) ruraq.XDPAction {
+func RingBlocking(ctx *ruraq.XDP) ruraq.Verdict {
 	Events <- TraceEvent{}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
-func RingCross(ctx *ruraq.XDP) ruraq.XDPAction {
+func RingCross(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case Events <- TraceEvent{}:
 	case OtherEvents <- TraceEvent{}:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func QueueBlockingSend(ctx *ruraq.XDP) ruraq.XDPAction {
+func QueueBlockingSend(ctx *ruraq.XDP) ruraq.Verdict {
 	WorkQueue <- 7
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func QueueBlockingReceive(ctx *ruraq.XDP) ruraq.XDPAction {
+func QueueBlockingReceive(ctx *ruraq.XDP) ruraq.Verdict {
 	_ = <-WorkQueue
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SockMapRedirectSKBOp(ctx *ruraq.SKSKB) ruraq.SKAction {
-	return SockArr.RedirectSKB(ctx, 0, true)
+func SockMapRedirectSKBOp(s *ruraq.SKSKB) ruraq.Verdict {
+	if c := SockArr[0]; c != nil {
+		return s.Redirect(c, true)
+	}
+	return ruraq.Drop
 }
 
-func SockHashRedirectMsgOp(ctx *ruraq.SocketMessage) ruraq.SKAction {
-	return SockTbl.RedirectMsg(ctx, 1, false)
+func SockHashRedirectMsgOp(m *ruraq.SocketMessage) ruraq.Verdict {
+	if c, ok := SockTbl[1]; ok {
+		return m.Redirect(c, false)
+	}
+	return ruraq.Drop
 }
 
-func ArrayOfHashMapsOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayOfHashMapsOp(ctx *ruraq.XDP) ruraq.Verdict {
 	inner := NestedArr[0]
 	if inner == nil {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	inner[1] = 54
 	inner[1]++
 	if v, ok := inner[1]; ok && v == 55 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func HashOfHashMapsOp(ctx *ruraq.XDP) ruraq.XDPAction {
+func HashOfHashMapsOp(ctx *ruraq.XDP) ruraq.Verdict {
 	inner, ok := NestedHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if _, exists := inner[2]; exists {
 		delete(inner, 2)
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ArrayOfHashMapsUnchecked(ctx *ruraq.XDP) ruraq.XDPAction {
+func ArrayOfHashMapsUnchecked(ctx *ruraq.XDP) ruraq.Verdict {
 	inner := NestedArr[0]
 	if _, ok := inner[1]; ok {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func NestedHashUpdateRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func NestedHashUpdateRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	NestedHash[1] = Counts
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func NestedHashDeleteRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func NestedHashDeleteRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	delete(NestedHash, 1)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func nestedHashHandle() map[uint32]uint64 {
@@ -465,9 +500,9 @@ func nestedHashHandle() map[uint32]uint64 {
 	return inner
 }
 
-func NestedHashHandleEscapeRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func NestedHashHandleEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	_ = nestedHashHandle()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func TaskStorageOp(ctx *ruraq.Tracepoint) {
@@ -526,21 +561,21 @@ var (
 	SpinTwoFields  = make(map[uint32]*TwoLocks, 16)
 	SpinRingBuffer chan<- SpinStats = make(chan SpinStats, 8)
 	SpinQueue      = make(chan SpinStats, 8)
-	SpinStack      = ruraq.Stack[SpinStats]{MaxEntries: 8}
-	SpinTrie       = ruraq.LPMTrie[SpinStats]{MaxEntries: 8}
+	SpinStack      = make([]SpinStats, 0, 8)
+	SpinTrie       = make(map[netip.Prefix]SpinStats, 8)
 )
 
 var EscapedSpin *SpinStats
 
-func SpinLockHash(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockHash(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	stats.mu.Lock()
 	stats.Packets++
 	stats.mu.Unlock()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func SpinLockTracepoint(tp *ruraq.Tracepoint) {
@@ -573,59 +608,59 @@ func SpinLockPerfEvent(_ *ruraq.PerfEvent) {
 	stats.mu.Unlock()
 }
 
-func SpinLockHashDefer(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockHashDefer(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
 	stats.Bytes++
 	if stats.Bytes > 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockArray(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockArray(xdp *ruraq.XDP) ruraq.Verdict {
 	stats := &SpinArray[0]
 	stats.mu.Lock()
 	stats.Packets++
 	stats.mu.Unlock()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockCallsHelper(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockCallsHelper(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	stats.mu.Lock()
 	stats.Packets += uint64(ruraq.CurrentCPU())
 	stats.mu.Unlock()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockNested(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockNested(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	stats.mu.Lock()
 	stats.mu.Lock()
 	stats.mu.Unlock()
 	stats.mu.Unlock()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockMissingUnlock(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockMissingUnlock(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	stats.mu.Lock()
 	stats.Packets++
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func SpinLockTaskStorage(ctx *ruraq.Tracepoint) {
@@ -639,67 +674,67 @@ func SpinLockTaskStorage(ctx *ruraq.Tracepoint) {
 	stats.mu.Unlock()
 }
 
-func SpinLockBadByValue(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockBadByValue(xdp *ruraq.XDP) ruraq.Verdict {
 	_ = SpinByValue[1]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockBadPerCPU(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockBadPerCPU(xdp *ruraq.XDP) ruraq.Verdict {
 	_ = SpinPerCPU[1]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockBadTwoFields(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockBadTwoFields(xdp *ruraq.XDP) ruraq.Verdict {
 	_, ok := SpinTwoFields[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockBadLRU(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockBadLRU(xdp *ruraq.XDP) ruraq.Verdict {
 	_, _ = SpinLRU[1]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockBadRingBuffer(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockBadRingBuffer(xdp *ruraq.XDP) ruraq.Verdict {
 	select {
 	case SpinRingBuffer <- SpinStats{}:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockBadQueue(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockBadQueue(xdp *ruraq.XDP) ruraq.Verdict {
 	select {
 	case SpinQueue <- SpinStats{}:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockBadStack(xdp *ruraq.XDP) ruraq.XDPAction {
-	_, _ = SpinStack.Peek()
-	return ruraq.XDPPass
+func SpinLockBadStack(xdp *ruraq.XDP) ruraq.Verdict {
+	SpinStack = append(SpinStack, SpinStats{})
+	return ruraq.Pass
 }
 
-func SpinLockBadLPMTrie(xdp *ruraq.XDP) ruraq.XDPAction {
-	_, _ = SpinTrie.Lookup(netip.MustParsePrefix("10.0.0.0/8"))
-	return ruraq.XDPPass
+func SpinLockBadLPMTrie(xdp *ruraq.XDP) ruraq.Verdict {
+	SpinTrie[netip.MustParsePrefix("10.0.0.0/8")] = SpinStats{}
+	return ruraq.Pass
 }
 
-func SpinLockMapPointerEscape(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockMapPointerEscape(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	EscapedSpin = stats
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func SpinLockArrayPointerEscape(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockArrayPointerEscape(xdp *ruraq.XDP) ruraq.Verdict {
 	EscapedSpin = &SpinArray[0]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func spinHashValuePointer() *SpinStats {
@@ -710,82 +745,82 @@ func spinHashValuePointer() *SpinStats {
 	return stats
 }
 
-func SpinLockHashPointerReturn(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockHashPointerReturn(xdp *ruraq.XDP) ruraq.Verdict {
 	_ = spinHashValuePointer()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func spinArrayValuePointer() *SpinStats {
 	return &SpinArray[0]
 }
 
-func SpinLockArrayPointerReturn(xdp *ruraq.XDP) ruraq.XDPAction {
+func SpinLockArrayPointerReturn(xdp *ruraq.XDP) ruraq.Verdict {
 	_ = spinArrayValuePointer()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PacketViewsGuarded(p *ruraq.XDP) ruraq.XDPAction {
+func PacketViewsGuarded(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 14 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	pkt[0] = pkt[1]
 	if binary.BigEndian.Uint16(pkt[12:14]) == 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PacketViewsIndex(p *ruraq.XDP) ruraq.XDPAction {
+func PacketViewsIndex(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	_ = pkt[0]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PacketViewsAppend(p *ruraq.XDP) ruraq.XDPAction {
+func PacketViewsAppend(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	_ = append(pkt, 1)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PacketViewsEscape(p *ruraq.XDP) ruraq.XDPAction {
+func PacketViewsEscape(p *ruraq.XDP) ruraq.Verdict {
 	_ = retainPacketView(p.Bytes())
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func retainPacketView(packet []byte) []byte { return packet }
 
-func PacketViewsStale(p *ruraq.XDP) ruraq.XDPAction {
+func PacketViewsStale(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) < 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	sub := pkt[:1]
 	if err := p.AdjustTail(1); err != nil {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	_ = sub[0]
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PacketViewsStaleBranch(p *ruraq.XDP) ruraq.XDPAction {
+func PacketViewsStaleBranch(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) > 4 {
 		if err := p.AdjustHead(1); err != nil {
-			return ruraq.XDPDrop
+			return ruraq.Drop
 		}
 	}
 	_ = len(pkt)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func XDPFragsReaderAt(p *ruraq.XDP) ruraq.XDPAction {
+func XDPFragsReaderAt(p *ruraq.XDP) ruraq.Verdict {
 	var header [4]byte
 	n, err := p.Packet().ReadAt(header[:], 18)
 	if err != nil || n != len(header) || header[0] != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func ReadOnlySocketFilter(p *ruraq.SocketFilter) int {
@@ -804,20 +839,20 @@ func ReadOnlyCgroupSKBIngress(p *ruraq.CgroupSKB) bool {
 	return false
 }
 
-func ReadOnlyFlowDissector(p *ruraq.FlowDissector) ruraq.FlowVerdict {
+func ReadOnlyFlowDissector(p *ruraq.FlowDissector) bool {
 	pkt := p.Bytes()
 	if len(pkt) > 0 {
 		pkt[0] = 1
 	}
-	return ruraq.FlowReject
+	return false
 }
 
-func ReadOnlyNetfilter(p *ruraq.Netfilter) ruraq.NetfilterAction {
+func ReadOnlyNetfilter(p *ruraq.Netfilter) ruraq.Verdict {
 	pkt := p.Bytes()
 	if len(pkt) > 0 {
 		pkt[0] = 1
 	}
-	return ruraq.NetfilterDrop
+	return ruraq.Drop
 }
 
 var (
@@ -905,11 +940,11 @@ func nativeInspectPacket(packet []byte, seen map[uint16]uint64, drops chan<- Nat
 	return false
 }
 
-func NativeInspectPacketEntry(packet *ruraq.XDP) ruraq.XDPAction {
+func NativeInspectPacketEntry(packet *ruraq.XDP) ruraq.Verdict {
 	if nativeInspectPacket(packet.Bytes(), packetSeen, packetDrops) {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 var (
@@ -971,4 +1006,59 @@ func NativeMapRejectMixedPhi(_ *ruraq.Tracepoint) {
 		values = make(map[uint32]uint32)
 	}
 	values[0]++
+}
+
+type NativeFlow struct {
+	Packets uint64
+}
+
+var (
+	nativeFlows      = make(map[uint32]*NativeFlow, 16)
+	nativeOtherFlows = make(map[uint32]*NativeFlow, 16)
+	nativeStackBad   = make([]uint32, 0, 8)
+	nativeRoutesBad  = make(map[netip.Prefix]uint32, 16)
+)
+
+//ruraq:map bloom
+var nativeBloomBad = make(map[uint32]struct{}, 32)
+
+func NativePointerMapInPlace(_ *ruraq.XDP) ruraq.Verdict {
+	if f := nativeFlows[1]; f != nil {
+		f.Packets++
+		return ruraq.Pass
+	}
+	nativeFlows[1] = &NativeFlow{Packets: 1}
+	return ruraq.Pass
+}
+
+func NativePointerMapNilStoreRejected(_ *ruraq.XDP) ruraq.Verdict {
+	nativeFlows[1] = nil
+	return ruraq.Pass
+}
+
+func NativePointerMapCrossMapStoreRejected(_ *ruraq.XDP) ruraq.Verdict {
+	if f := nativeOtherFlows[1]; f != nil {
+		nativeFlows[1] = f
+	}
+	return ruraq.Pass
+}
+
+func StackBadIndex(_ *ruraq.XDP) ruraq.Verdict {
+	_ = nativeStackBad[0]
+	return ruraq.Pass
+}
+
+func LPMDirectLookupRejected(_ *ruraq.XDP) ruraq.Verdict {
+	_, _ = nativeRoutesBad[netip.MustParsePrefix("10.0.0.0/8")]
+	return ruraq.Pass
+}
+
+func BloomDeleteRejected(_ *ruraq.XDP) ruraq.Verdict {
+	delete(nativeBloomBad, 1)
+	return ruraq.Pass
+}
+
+func CallersNonZeroSkipRejected(_ *ruraq.Tracepoint) {
+	var pcs [4]uintptr
+	_ = runtime.Callers(1, pcs[:])
 }

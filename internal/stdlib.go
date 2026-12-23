@@ -1289,6 +1289,8 @@ const (
 	netipOpAddrUnmap
 	netipOpAddrAs4
 	netipOpAddrAs16
+	netipOpAddrBitLen
+	netipOpAddrPrefix
 	netipOpAddrPortAddr
 	netipOpAddrPortPort
 	netipOpAddrPortIsValid
@@ -1359,6 +1361,10 @@ func resolveNetipOperationIR(function *ExternalFunc) (netipOp, bool) {
 			return netipOpAddrAs4, sig.Params().Len() == 0 && sig.Results().Len() == 1
 		case "As16":
 			return netipOpAddrAs16, sig.Params().Len() == 0 && sig.Results().Len() == 1
+		case "BitLen":
+			return netipOpAddrBitLen, sig.Params().Len() == 0 && sig.Results().Len() == 1
+		case "Prefix":
+			return netipOpAddrPrefix, sig.Params().Len() == 1 && sig.Results().Len() == 2
 		}
 		return 0, false
 	}
@@ -1640,6 +1646,30 @@ func (b *backend) lowerNetipCall(call *InstructionIR, op netipOp) error {
 			asm.StoreMem(asm.R10, dst.offset, asm.R0, asm.Word),
 		)
 		return nil
+
+	case netipOpAddrBitLen:
+		if err := b.loadCallAggregateAddress(call, 0, asm.R1); err != nil {
+			return err
+		}
+		v4Label := b.valueLabelIR(call.ID, "bitlen_v4")
+		v6Label := b.valueLabelIR(call.ID, "bitlen_v6")
+		doneLabel := b.valueLabelIR(call.ID, "bitlen_done")
+		b.emit(
+			asm.LoadMem(asm.R2, asm.R1, netipKindOffset, asm.Byte),
+			asm.JEq.Imm(asm.R2, netipKindV4, v4Label),
+			asm.JEq.Imm(asm.R2, netipKindV6, v6Label),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Ja.Label(doneLabel),
+		)
+		b.mark(v4Label)
+		b.emit(asm.Mov.Imm(asm.R0, 32), asm.Ja.Label(doneLabel))
+		b.mark(v6Label)
+		b.emit(asm.Mov.Imm(asm.R0, 128))
+		b.mark(doneLabel)
+		return b.storeIR(call.ID, asm.R0)
+
+	case netipOpAddrPrefix:
+		return FormatError("netip.Addr.Prefix is only supported inside a canonical descending LPM prefix-walk loop")
 
 	case netipOpAddrAs16:
 		dst, ok := b.aggregateStorageForIR(call.ID)
@@ -3365,6 +3395,31 @@ func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
 	}
 }
 
+func isByteIndexSearchCallIR(call *CallCommonIR) bool {
+	if call == nil {
+		return false
+	}
+	if leaf, ok := resolveByteAlgLeafIR(call.StaticExt); ok {
+		return leaf.op == byteSliceIndexByte || leaf.op == byteSliceLastIndexByte
+	}
+	if callee := call.StaticCallee; callee != nil && len(callee.Blocks) == 1 && len(callee.Params) >= 1 {
+		block := callee.Blocks[0]
+		if len(block.Instructions) >= 1 {
+			ret := block.Instructions[len(block.Instructions)-1]
+			if ret != nil && ret.Operation == IROpReturn && len(ret.Args) == 1 {
+				if val := callee.Value(ret.Args[0]); val != nil && val.Def != nil && val.Def.Operation == IROpCall && val.Def.Call != nil {
+					if leaf, ok := resolveByteAlgLeafIR(val.Def.Call.StaticExt); ok &&
+						(leaf.op == byteSliceIndexByte || leaf.op == byteSliceLastIndexByte) &&
+						len(val.Def.Call.Args) >= 1 && val.Def.Call.Args[0] == callee.Params[0] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func validateByteAlgLeafCallIR(instruction *InstructionIR, analysis *functionAnalysis) error {
 	if instruction == nil || instruction.Call == nil {
 		return FormatError("internal/bytealg leaf call has no call metadata")
@@ -3418,7 +3473,127 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 		return true, b.lowerNetipCall(callIR, operation)
 	case exactContractErrorsIs:
 		return true, b.lowerErrorsIsCall(callIR)
+	case exactContractRuntimeCallers:
+		return true, b.lowerRuntimeCallers(callIR)
+	case exactContractNetUDPAddr:
+		// net.UDPAddrFromAddrPort is consumed directly by net.DialUDP lowering.
+		return true, nil
+	case exactContractPtraceRegsPC:
+		return true, b.lowerUnixPtraceRegsPC(callIR)
 	default:
 		return false, nil
 	}
+}
+
+func isRuntimeCallersIR(fn *ExternalFunc) bool {
+	if fn == nil || fn.PkgPath != "runtime" || fn.Name != "Callers" || fn.Signature == nil || fn.Signature.Recv() != nil {
+		return false
+	}
+	params := fn.Signature.Params()
+	results := fn.Signature.Results()
+	if params.Len() != 2 || results.Len() != 1 {
+		return false
+	}
+	if !types.Identical(types.Unalias(params.At(0).Type()), types.Typ[types.Int]) {
+		return false
+	}
+	sl, ok := types.Unalias(params.At(1).Type()).(*types.Slice)
+	if !ok || !types.Identical(types.Unalias(sl.Elem()), types.Typ[types.Uintptr]) {
+		return false
+	}
+	return types.Identical(types.Unalias(results.At(0).Type()), types.Typ[types.Int])
+}
+
+func isNetUDPAddrFromAddrPortIR(fn *ExternalFunc) bool {
+	if fn == nil || fn.PkgPath != "net" || fn.Name != "UDPAddrFromAddrPort" || fn.Signature == nil || fn.Signature.Recv() != nil {
+		return false
+	}
+	params := fn.Signature.Params()
+	results := fn.Signature.Results()
+	return params.Len() == 1 && isNetipAddrPortType(params.At(0).Type()) && results.Len() == 1
+}
+
+func isUnixPtraceRegsType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	t := types.Unalias(typ)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == "golang.org/x/sys/unix" && named.Obj().Name() == "PtraceRegs"
+}
+
+func isUnixPtraceRegsPCIR(fn *ExternalFunc) bool {
+	if fn == nil || fn.PkgPath != "golang.org/x/sys/unix" || fn.Name != "PC" || fn.Signature == nil || fn.Signature.Recv() == nil {
+		return false
+	}
+	return isUnixPtraceRegsType(fn.Signature.Recv().Type()) &&
+		fn.Signature.Params().Len() == 0 && fn.Signature.Results().Len() == 1 &&
+		types.Identical(types.Unalias(fn.Signature.Results().At(0).Type()), types.Typ[types.Uint64])
+}
+
+func (b *backend) lowerRuntimeCallers(call *InstructionIR) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+		return FormatError("runtime.Callers requires (skip, pcs) arguments")
+	}
+	if !b.entry || b.contextSlot == 0 {
+		return FormatError("runtime.Callers requires a BPF entry context")
+	}
+	skip, ok := constantInt64IR(b.irFunction, call.Call.Args[0])
+	if !ok || skip != 0 {
+		return FormatError("runtime.Callers skip must be compile-time constant 0 in eBPF")
+	}
+	pcsVal := b.irValue(call.Call.Args[1])
+	layout, hasLayout := staticSliceLayoutOfIR(b.irFunction, pcsVal, make(map[ValueID]bool))
+	if !hasLayout || layout.backing == NoValue || layout.length <= 0 {
+		return FormatError("runtime.Callers requires a fixed-size local stack-backed []uintptr slice")
+	}
+	bufBytes := layout.length * 8
+	if bufBytes <= 0 || bufBytes > maxStackBytes {
+		return FormatError("runtime.Callers buffer size %d exceeds BPF stack limit", bufBytes)
+	}
+	registers, err := currentBPF.helper.arguments(4)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	if err := b.loadIR(pcsVal.ID, registers[1]); err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
+		asm.Mov.Imm(registers[2], int32(bufBytes)),
+		asm.Mov.Imm(registers[3], 0),
+		kernelHelperInstruction(asm.FnGetStack),
+	)
+	nonNeg := b.valueLabelIR(call.ID, "callers_ok")
+	done := b.valueLabelIR(call.ID, "callers_done")
+	b.emit(
+		asm.JSGE.Imm(asm.R0, 0, nonNeg),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Ja.Label(done),
+	)
+	b.mark(nonNeg)
+	b.emit(asm.RSh.Imm(asm.R0, 3))
+	b.mark(done)
+	return b.storeIR(call.ID, asm.R0)
+}
+
+func (b *backend) lowerUnixPtraceRegsPC(call *InstructionIR) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 1 {
+		return FormatError("unix.PtraceRegs.PC requires a receiver")
+	}
+	if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
+		return err
+	}
+	if !b.coreEnabled {
+		return FormatError("unix.PtraceRegs.PC requires CO-RE")
+	}
+	b.emitCoreFieldLoad(asm.R0, asm.R1, registersProjection.root, 0, asm.DWord)
+	return b.storeIR(call.ID, asm.R0)
 }

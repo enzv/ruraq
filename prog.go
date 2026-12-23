@@ -4,12 +4,33 @@
 package ruraq
 
 import (
-	"bytes"
 	"io"
+	"net"
 	"net/netip"
 	"syscall"
 
 	"golang.org/x/sys/unix"
+)
+
+// Verdict is the unified return verdict of packet, socket, netfilter, and
+// cgroup eBPF programs. The zero value (Drop) is fail-closed. The compiler
+// validates at compile time that every reaching Verdict is supported by the
+// enclosing hook and lowers it to that hook's Linux kernel ABI integer.
+type Verdict uint8
+
+const (
+	// Drop discards the packet or denies the operation.
+	Drop Verdict = iota
+	// Pass permits the packet or operation.
+	Pass
+	// Next continues evaluation with the next program in a TCX or netkit chain.
+	Next
+	// Tx transmits the packet back out the receiving XDP interface.
+	Tx
+	// Redirect redirects the packet to a configured target.
+	Redirect
+	// Aborted reports an XDP program error.
+	Aborted
 )
 
 // CgroupDevice identifies a cgroup device access event.
@@ -45,6 +66,13 @@ type SockAddr struct {
 	addr4     [4]byte  `btf:"bpf_sock_addr.user_ip4"`
 	addr6     [16]byte `btf:"bpf_sock_addr.user_ip6"`
 	portValue uint32   `btf:"bpf_sock_addr.user_port"`
+	bypassCap bool
+}
+
+// BypassCap permits binding to a privileged port on cgroup/bind4 and
+// cgroup/bind6 by setting bit 1 of the program's return verdict before exit.
+func (s *SockAddr) BypassCap() {
+	s.bypassCap = true
 }
 
 // AddrPort returns the socket address and host-order port.
@@ -154,16 +182,6 @@ type SocketLookup struct {
 	localPortValue uint32 `btf:"bpf_sk_lookup.local_port"`
 }
 
-// SKAction is the verdict of a socket buffer or message program.
-type SKAction int32
-
-const (
-	// SKDrop drops the socket buffer or message.
-	SKDrop SKAction = iota
-	// SKPass passes the socket buffer or message.
-	SKPass
-)
-
 // AddrPort returns the requested local endpoint as a netip.AddrPort.
 func (s *SocketLookup) AddrPort() netip.AddrPort {
 	return netip.AddrPortFrom(s.localAddr, uint16(s.localPortValue))
@@ -181,21 +199,21 @@ type SocketMessage struct {
 	roPacket
 }
 
+// Redirect redirects the socket message to c. In eBPF, lookup-and-redirect
+// over a package-level [N]net.Conn or map[K]net.Conn fuses into
+// bpf_msg_redirect_map or bpf_msg_redirect_hash.
+func (*SocketMessage) Redirect(c net.Conn, ingress bool) Verdict {
+	if c == nil {
+		return Drop
+	}
+	return Pass
+}
+
 // FlowDissector identifies the packet view of a flow dissector.
 type FlowDissector struct {
 	taskContext
 	roPacket
 }
-
-// FlowVerdict reports whether a flow dissector supplied flow keys.
-type FlowVerdict int32
-
-const (
-	// FlowParsed reports flow keys set by the program.
-	FlowParsed FlowVerdict = 0
-	// FlowReject declines to provide flow keys for the packet.
-	FlowReject FlowVerdict = 2
-)
 
 // SetIPv4Flow records IPv4 endpoints and transport metadata in the flow keys.
 // transportOffset is the byte offset of the transport header.
@@ -218,27 +236,13 @@ func CurrentCPU() uint32 {
 	panic("ruraq: CurrentCPU is an eBPF compiler intrinsic")
 }
 
-// Comm holds a Linux task command name in its fixed 16-byte event layout.
-type Comm [16]byte
-
-// Bytes returns a view of the name up to the first NUL.
-func (c *Comm) Bytes() []byte {
-	if n := bytes.IndexByte(c[:], 0); n >= 0 {
-		return c[:n]
-	}
-	return c[:]
-}
-
-// String returns the name up to the first NUL.
-func (c Comm) String() string { return string(c.Bytes()) }
-
 type taskContext struct {
-	CommValue Comm
+	CommValue [16]byte
 	TaskValue *Task
 }
 
-// Comm returns the current task's command name.
-func (t *taskContext) Comm() (Comm, error) { return t.CommValue, nil }
+// Comm returns the current task's NUL-padded 16-byte command name.
+func (t *taskContext) Comm() ([16]byte, error) { return t.CommValue, nil }
 
 // Task returns a trusted reference to the current task.
 func (t *taskContext) Task() *Task { return t.TaskValue }
@@ -257,8 +261,8 @@ func ProbeReadUser[T any](address uintptr) (T, error) {
 	panic("ruraq: ProbeReadUser is an eBPF compiler intrinsic")
 }
 
-// PerfEvent is the read-only entry context of a Linux perf event
-// program. CompileOptions.KernelBTF supplies its reference ABI.
+// PerfEvent is the read-only entry context of a Linux perf event program.
+// Options.KernelBTF supplies its reference ABI.
 type PerfEvent struct{ taskContext }
 
 // SamplePeriod returns the sample period reported by the current perf event
@@ -268,7 +272,7 @@ func (*PerfEvent) SamplePeriod() uint64 {
 }
 
 // Probe is the entry context of a kernel or user probe.
-// CompileOptions.KernelBTF supplies the target register layout.
+// Options.KernelBTF supplies the target register layout.
 type Probe struct{ taskContext }
 
 // InstructionPointer returns the captured instruction pointer on targets whose
@@ -295,18 +299,12 @@ type Task struct {
 	TGID int32
 }
 
-// Registers projects the instruction pointer from Linux pt_regs on targets
-// whose BTF exposes a 64-bit unsigned ip field.
-type Registers struct {
-	InstructionPointer uint64
-}
-
 // Registers returns a borrowed, read-only view of the task's saved registers.
 // The receiver must be a reference returned by a task-aware hook's Task
 // method. Registers requires a GPL-compatible BPF object, CO-RE, and the
 // bpf_task_pt_regs kernel helper.
 // It panics when called as an ordinary Go method.
-func (task *Task) Registers() *Registers {
+func (t *Task) Registers() *unix.PtraceRegs {
 	panic("ruraq: Task.Registers is an eBPF compiler intrinsic")
 }
 
@@ -314,7 +312,7 @@ func (task *Task) Registers() *Registers {
 // receiver must be a trusted borrowed task reference. A nil result needs no
 // cleanup. A non-nil result must be released by this invocation.
 // Acquire panics when called as an ordinary Go method.
-func (task *Task) Acquire() *Task {
+func (t *Task) Acquire() *Task {
 	panic("ruraq: Task.Acquire is an eBPF compiler intrinsic")
 }
 
@@ -322,19 +320,9 @@ var _ io.Closer = (*Task)(nil)
 
 // Close releases a live non-nil reference returned by Acquire and returns nil.
 // It panics when called as an ordinary Go method.
-func (task *Task) Close() error {
+func (t *Task) Close() error {
 	panic("ruraq: Task.Close is an eBPF compiler intrinsic")
 }
-
-// NetfilterAction is the verdict of a netfilter hook.
-type NetfilterAction uint32
-
-const (
-	// NetfilterDrop discards the packet.
-	NetfilterDrop NetfilterAction = iota
-	// NetfilterAccept permits further processing.
-	NetfilterAccept
-)
 
 // Netfilter identifies an IPv4 or IPv6 Netfilter hook invocation.
 type Netfilter struct{ roPacket }
@@ -394,99 +382,59 @@ func (s *sockMeta) Protocol() uint8 {
 // used as a typed hook argument (for example in LSM socket_bind).
 type Socket struct{ taskContext }
 
-// KernelSockaddr is an opaque, non-allocatable kernel projection of Linux
-// struct sockaddr used as a typed hook argument (for example in LSM socket_bind).
-type KernelSockaddr struct{}
+// BinaryParameters is a borrowed projection of Linux struct linux_binprm.
+// Its lifetime is limited to the current supported kernel invocation.
+// It implements io.ReaderAt to read bytes from the executable file.
+type BinaryParameters struct{}
 
-// KernelSocket is an opaque, kernel-managed BPF socket reference corresponding
-// to Linux struct bpf_ksock. It cannot be allocated directly in BPF source;
-// obtain owned references through DialUDP or Kptr[KernelSocket].Acquire and
-// close them with Close.
-type KernelSocket struct{}
+var _ io.ReaderAt = (*BinaryParameters)(nil)
 
-var _ io.WriteCloser = (*KernelSocket)(nil)
-
-// DialUDP creates and connects a kernel UDP datagram socket to addr. It is
-// permitted only in an admitted sleepable SYSCALL execution contract and
-// requires a GPL-compatible license and compatible kernel BTF. The caller owns
-// the returned reference on nil error and must release or transfer it. It panics
-// when called as an ordinary Go function.
-func DialUDP(addr netip.AddrPort) (*KernelSocket, error) {
-	panic("ruraq: DialUDP is an eBPF compiler intrinsic")
+// ReadAt reads bytes from the executable file at offset off into p.
+func (b *BinaryParameters) ReadAt(p []byte, off int64) (int, error) {
+	panic("ruraq: BinaryParameters.ReadAt is an eBPF compiler intrinsic")
 }
 
-// Write transmits p as a single best-effort UDP datagram on the connected
-// kernel socket. It does not consume s and requires an admitted sleepable
-// execution contract outside forbidden hooks and RCU critical sections. It
-// panics when called as an ordinary Go method.
-func (s *KernelSocket) Write(p []byte) (int, error) {
-	panic("ruraq: KernelSocket.Write is an eBPF compiler intrinsic")
-}
-
-// Close consumes one owned reference to s and returns nil. It panics when
-// called as an ordinary Go method.
-func (s *KernelSocket) Close() error {
-	panic("ruraq: KernelSocket.Close is an eBPF compiler intrinsic")
-}
-
-// ksockCreateOpts is the private raw options layout matching Linux
-// struct bpf_ksock_create_opts.
+// ksockCreateOpts mirrors Linux struct bpf_ksock_create_opts.
 type ksockCreateOpts struct {
-	family   uint8
-	sockType uint8
-	protocol uint8
-	reserved uint8
+	family   uint32
+	sockType uint32
+	protocol uint32
+	flags    uint32
 }
 
-// ksockAddr is the private raw address union layout matching Linux
-// union bpf_ksock_addr.
+// ksockAddr mirrors Linux union bpf_ksock_addr.
 type ksockAddr struct {
 	raw [28]byte
 }
 
+type kernelSocket struct{}
+
 //ruraq:kfunc bpf_ksock_create
-func ksockCreate(opts *ksockCreateOpts, optsSize uint32, errOut *int32) *KernelSocket {
+func ksockCreate(opts *ksockCreateOpts, optsSize uint32, errOut *int32) *kernelSocket {
 	panic("ruraq: ksockCreate is an eBPF compiler intrinsic")
 }
 
 //ruraq:kfunc bpf_ksock_connect
-func ksockConnect(s *KernelSocket, addr *ksockAddr, addrSize uint32) int32 {
+func ksockConnect(s *kernelSocket, addr *ksockAddr, addrSize uint32) int32 {
 	panic("ruraq: ksockConnect is an eBPF compiler intrinsic")
 }
 
 //ruraq:kfunc bpf_ksock_acquire
-func ksockAcquire(s *KernelSocket) *KernelSocket {
+func ksockAcquire(s *kernelSocket) *kernelSocket {
 	panic("ruraq: ksockAcquire is an eBPF compiler intrinsic")
 }
 
 //ruraq:kfunc bpf_ksock_send
-func ksockSend(s *KernelSocket, data *byte, size uint32) int32 {
+func ksockSend(s *kernelSocket, data *byte, size uint32) int32 {
 	panic("ruraq: ksockSend is an eBPF compiler intrinsic")
 }
 
 //ruraq:kfunc bpf_ksock_release
-func ksockRelease(s *KernelSocket) {
+func ksockRelease(s *kernelSocket) {
 	panic("ruraq: ksockRelease is an eBPF compiler intrinsic")
 }
 
-// BinaryParameters is a borrowed projection of Linux struct linux_binprm.
-// Its lifetime is limited to the current supported kernel invocation.
-type BinaryParameters struct{}
-
-// File returns a random-access reader for the executable file associated
-// with the current binary-parameters object. The reader does not own the file.
-func (b *BinaryParameters) File() io.ReaderAt {
-	panic("ruraq: BinaryParameters.File is an eBPF compiler intrinsic")
-}
-
 type kernelFile struct{}
-
-var _ io.ReaderAt = (*kernelFile)(nil)
-
-// ReadAt reads bytes from the executable file at the given offset.
-func (f *kernelFile) ReadAt(p []byte, off int64) (int, error) {
-	panic("ruraq: kernel file ReadAt is an eBPF compiler intrinsic")
-}
 
 type fileDynptr struct {
 	opaque [2]uint64

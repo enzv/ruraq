@@ -123,10 +123,10 @@ func LocalAtomicLookalike(ctx *ruraq.Tracepoint) {
 
 // AtomicLocalStoreLoad checks the values observed after a store and a load on
 // invocation-local storage. No other BPF invocation can observe this cell.
-func AtomicLocalStoreLoad(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalStoreLoad(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell uint64
@@ -134,14 +134,14 @@ func AtomicLocalStoreLoad(ctx *ruraq.XDP) ruraq.XDPAction {
 	loaded := syncatomic.LoadUint64(&cell)
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(loaded))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(loaded>>32))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalAdd checks that Add returns the new value and mutates its cell.
-func AtomicLocalAdd(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalAdd(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	initial := uint64(binary.LittleEndian.Uint32(pkt[4:8]))<<32 | uint64(binary.LittleEndian.Uint32(pkt[0:4]))
@@ -154,14 +154,14 @@ func AtomicLocalAdd(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(newValue>>32))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(storedValue))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(storedValue>>32))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalSwap checks the old return value and the new stored value.
-func AtomicLocalSwap(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalSwap(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell uint32
@@ -170,14 +170,14 @@ func AtomicLocalSwap(ctx *ruraq.XDP) ruraq.XDPAction {
 	current := syncatomic.LoadUint32(&cell)
 	binary.LittleEndian.PutUint32(pkt[0:4], old)
 	binary.LittleEndian.PutUint32(pkt[4:8], current)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalCompareAndSwap covers successful and failed CAS operations.
-func AtomicLocalCompareAndSwap(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalCompareAndSwap(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell uint32
@@ -194,14 +194,14 @@ func AtomicLocalCompareAndSwap(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], flags)
 	binary.LittleEndian.PutUint32(pkt[4:8], current)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalBitwise checks the old values returned by And and Or.
-func AtomicLocalBitwise(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalBitwise(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell uint32
@@ -212,14 +212,14 @@ func AtomicLocalBitwise(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], oldAnd)
 	binary.LittleEndian.PutUint32(pkt[4:8], oldOr)
 	binary.LittleEndian.PutUint32(pkt[8:12], current)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalTypedAdd checks typed atomic methods over a stack-local value.
-func AtomicLocalTypedAdd(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalTypedAdd(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell syncatomic.Uint64
@@ -230,14 +230,14 @@ func AtomicLocalTypedAdd(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(newValue>>32))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(loaded))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(loaded>>32))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalTypedInt32 checks signed typed storage and old-value Or semantics.
-func AtomicLocalTypedInt32(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalTypedInt32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell syncatomic.Int32
@@ -246,14 +246,14 @@ func AtomicLocalTypedInt32(ctx *ruraq.XDP) ruraq.XDPAction {
 	current := cell.Load()
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(old))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(current))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalTypedInt64 checks signed 64-bit typed addition and load.
-func AtomicLocalTypedInt64(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalTypedInt64(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell syncatomic.Int64
@@ -264,14 +264,14 @@ func AtomicLocalTypedInt64(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(uint64(updated)>>32))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(loaded))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(uint64(loaded)>>32))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalTypedUint32 checks typed unsigned wrapping at 32 bits.
-func AtomicLocalTypedUint32(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalTypedUint32(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell syncatomic.Uint32
@@ -280,14 +280,14 @@ func AtomicLocalTypedUint32(ctx *ruraq.XDP) ruraq.XDPAction {
 	loaded := cell.Load()
 	binary.LittleEndian.PutUint32(pkt[0:4], updated)
 	binary.LittleEndian.PutUint32(pkt[4:8], loaded)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalTypedUintptr checks the architecture-sized typed atomic wrapper.
-func AtomicLocalTypedUintptr(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalTypedUintptr(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell syncatomic.Uintptr
@@ -296,14 +296,14 @@ func AtomicLocalTypedUintptr(ctx *ruraq.XDP) ruraq.XDPAction {
 	loaded := cell.Load()
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(old))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(loaded))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalBool covers the typed Bool API, including a failed CAS.
-func AtomicLocalBool(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalBool(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell syncatomic.Bool
@@ -326,27 +326,27 @@ func AtomicLocalBool(ctx *ruraq.XDP) ruraq.XDPAction {
 		flags |= 8
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], flags)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicLocalWrap verifies that uint32 arithmetic wraps at the Go type width.
-func AtomicLocalWrap(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicLocalWrap(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var cell uint32
 	syncatomic.StoreUint32(&cell, ^uint32(0))
 	updated := syncatomic.AddUint32(&cell, 2)
 	binary.LittleEndian.PutUint32(pkt[0:4], updated)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 // AtomicSharedGlobal is deliberately outside the local proof domain.
 var atomicSharedGlobal uint64
 
-func AtomicSharedGlobalUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
+func AtomicSharedGlobalUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	syncatomic.AddUint64(&atomicSharedGlobal, 1)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

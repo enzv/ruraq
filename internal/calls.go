@@ -68,7 +68,7 @@ func supportedInterfaceConcreteValue(typ types.Type) bool {
 		return true
 	}
 	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	return ok && isMemoryType(pointer.Elem())
+	return ok && (isMemoryType(pointer.Elem()) || isKernelSocketPointerType(typ, ""))
 }
 
 func identicalMethodSignature(actual, interfaceMethod *types.Signature) bool {

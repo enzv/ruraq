@@ -1766,6 +1766,7 @@ func installRURAQIntrinsicExportTypes(pkg *types.Package) {
 	if pkg == nil || pkg.Scope() == nil {
 		return
 	}
+	installNamedMarkerType(pkg, "kernelSocket", types.NewStruct(nil, nil))
 	installNamedMarkerType(pkg, "ksockCreateOpts", types.NewStruct(nil, nil))
 	installNamedMarkerType(pkg, "ksockAddr", types.NewStruct(nil, nil))
 	installNamedMarkerType(pkg, "fileDynptr", types.NewStruct(nil, nil))
@@ -5050,6 +5051,13 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						}
 					}
 				}
+			} else if isByteIndexSearchCallIR(call) && len(call.Args) >= 1 {
+				argument := function.Value(call.Args[0])
+				if length, ok := staticSequenceLengthIR(function, argument, "len"); ok {
+					setRangeIR(state, value, integerRange{min: big.NewInt(-1), max: big.NewInt(length - 1)})
+				} else if proof, ok := sliceProofForValueIR(argument, sliceProofs, analysis); ok && proof.length.max != nil {
+					setRangeIR(state, value, integerRange{min: big.NewInt(-1), max: new(big.Int).Sub(proof.length.max, big.NewInt(1))})
+				}
 			} else if operation, ok := kernelOperationForExternal(call.StaticExt, packagePath); ok {
 				state.pointers[value.ID] = pointerFactIR{kind: pointerKernel, origin: value.ID, kernel: operation.result, trusted: operation.trusted}
 				state.nonNil[value.ID] = true
@@ -6527,6 +6535,23 @@ func refineIntervals(left, right integerRange, operator token.Token) (integerRan
 	case token.EQL:
 		newLeft = intersectRange(left, right)
 		newRight = intersectRange(right, left)
+	case token.NEQ:
+		if right.min != nil && right.max != nil && right.min.Cmp(right.max) == 0 &&
+			newLeft.min != nil && newLeft.max != nil && newLeft.min.Cmp(newLeft.max) < 0 {
+			if newLeft.min.Cmp(right.min) == 0 {
+				newLeft.min = new(big.Int).Add(newLeft.min, big.NewInt(1))
+			} else if newLeft.max.Cmp(right.max) == 0 {
+				newLeft.max = new(big.Int).Sub(newLeft.max, big.NewInt(1))
+			}
+		}
+		if left.min != nil && left.max != nil && left.min.Cmp(left.max) == 0 &&
+			newRight.min != nil && newRight.max != nil && newRight.min.Cmp(newRight.max) < 0 {
+			if newRight.min.Cmp(left.min) == 0 {
+				newRight.min = new(big.Int).Add(newRight.min, big.NewInt(1))
+			} else if newRight.max.Cmp(left.max) == 0 {
+				newRight.max = new(big.Int).Sub(newRight.max, big.NewInt(1))
+			}
+		}
 	case token.LSS:
 		newLeft.max = minBig(newLeft.max, new(big.Int).Sub(right.max, big.NewInt(1)))
 		newRight.min = maxBig(newRight.min, new(big.Int).Add(left.min, big.NewInt(1)))
@@ -7359,8 +7384,7 @@ func sourceInstructionForIR(builder *moduleIRBuilder, function *FunctionIR, inst
 	return nil
 }
 
-func validateAnalyzerResourcePlanIR(functions []*FunctionIR, sources sourcePackageMap, path string) error {
-	module := &ModuleIR{Functions: functions, SourcePackagePath: path}
+func validateAnalyzerResourcePlanIR(module *ModuleIR, sources sourcePackageMap, path string) error {
 	_, err := planResourcesIR(module, sources, path)
 	return err
 }
@@ -7634,6 +7658,11 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 					if receiverCall, ok := common.Value.(*ssa.Call); ok &&
 						fnvWidth(externalFunctionIR(receiverCall.Call.StaticCallee())) != 0 {
 						continue
+					}
+					if common.Method != nil && common.Method.Name() == "Write" {
+						if makeIface, ok := common.Value.(*ssa.MakeInterface); ok && isKernelSocketPointerType(makeIface.X.Type(), ruraqPackagePath) {
+							continue
+						}
 					}
 					targets, resolved := resolveStaticInterfaceCallsWithParams(call, planning.interfaceParamTypes)
 					if !resolved {

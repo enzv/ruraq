@@ -6,10 +6,10 @@ package fixtures
 import "encoding/binary"
 import "ruraq.dev"
 
-func DeferLIFO(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferLIFO(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	captured := binary.LittleEndian.Uint32(pkt[0:4])
@@ -20,10 +20,10 @@ func DeferLIFO(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferArgumentTiming(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferArgumentTiming(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := uint32(1)
@@ -32,10 +32,10 @@ func DeferArgumentTiming(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferInBranch(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferInBranch(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	if uint32(pkt[0]) != 0 {
@@ -46,10 +46,10 @@ func DeferInBranch(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferConditionalOrder(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferConditionalOrder(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	defer binary.LittleEndian.PutUint32(pkt[4:8], 1)
@@ -59,10 +59,10 @@ func DeferConditionalOrder(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferMultipleReturns(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferMultipleReturns(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	if uint32(pkt[0]) == 0 {
@@ -73,10 +73,10 @@ func DeferMultipleReturns(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferInLoop(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferInLoop(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	for index := uint32(0); index < 2; index++ {
@@ -85,10 +85,10 @@ func DeferInLoop(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferEightCalls(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferEightCalls(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	for index := uint32(0); index < 8; index++ {
@@ -97,10 +97,10 @@ func DeferEightCalls(ctx *ruraq.XDP) ruraq.XDPAction {
 	return 0
 }
 
-func DeferLoopOverCapacityRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferLoopOverCapacityRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	for index := uint32(0); index < 9; index++ {
@@ -118,65 +118,65 @@ func deferredNamedResult(value uint32) (result uint32) {
 	return
 }
 
-func DeferNamedResultClosures(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferNamedResultClosures(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := deferredNamedResult(5)
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func DeferOpaqueContextCaptureRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func DeferOpaqueContextCaptureRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	defer func() { _ = ctx.Bytes() }()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RecoverOutsideDefer(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverOutsideDefer(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	if recover() != nil {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], 42)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RecoverOutsideDeferCommaOk(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverOutsideDeferCommaOk(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value, ok := recover().(uint32)
 	if ok || value != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], 42)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RecoverInsideDeferredFunctionRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverInsideDeferredFunctionRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	defer func() { _ = recover() }()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func RecoverOutsideDeferSingleResultAssertionRejected(ctx *ruraq.XDP) ruraq.XDPAction {
-	return ruraq.XDPAction(recover().(uint32))
+func RecoverOutsideDeferSingleResultAssertionRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Verdict(recover().(uint32))
 }
 
 func panicWithoutRecovery() {
 	panic("unhandled panic")
 }
 
-func ExplicitPanicInHelperRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func ExplicitPanicInHelperRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	panicWithoutRecovery()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func recoverExplicitPanic() (result uint32) {
@@ -187,17 +187,17 @@ func recoverExplicitPanic() (result uint32) {
 	panic("caught")
 }
 
-func RecoverExplicitPanic(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverExplicitPanic(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	if recoverExplicitPanic() != 42 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], 42)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func recoverPanicThreeDefers() (result uint32) {
@@ -210,18 +210,18 @@ func recoverPanicThreeDefers() (result uint32) {
 	panic("three defers")
 }
 
-func RecoverExplicitPanicThreeDefers(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverExplicitPanicThreeDefers(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := recoverPanicThreeDefers()
 	if value != 321 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func recoverConditionalPanic(panicNow bool) (result uint32) {
@@ -237,15 +237,15 @@ func recoverConditionalPanic(panicNow bool) (result uint32) {
 	return
 }
 
-func RecoverExplicitPanicConditional(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverExplicitPanicConditional(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := recoverConditionalPanic(uint32(pkt[0]) != 0)
 	binary.LittleEndian.PutUint32(pkt[4:8], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func recoverConditionalDeferNotOnEveryPanicPath(panicNow, installRecovery bool) (result uint32) {
@@ -258,13 +258,14 @@ func recoverConditionalDeferNotOnEveryPanicPath(panicNow, installRecovery bool) 
 	return 1
 }
 
-func RecoverConditionalDeferWithoutCoverageRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func RecoverConditionalDeferWithoutCoverageRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 2 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
-	return ruraq.XDPAction(recoverConditionalDeferNotOnEveryPanicPath(uint32(pkt[0]) != 0, uint32(pkt[1]) != 0))
+	_ = recoverConditionalDeferNotOnEveryPanicPath(uint32(pkt[0]) != 0, uint32(pkt[1]) != 0)
+	return ruraq.Pass
 }
 
 func recoverPanicFourDefers() (result uint32) {
@@ -278,8 +279,9 @@ func recoverPanicFourDefers() (result uint32) {
 	panic("four defers")
 }
 
-func RecoverExplicitPanicFourDefersRejected(ctx *ruraq.XDP) ruraq.XDPAction {
-	return ruraq.XDPAction(recoverPanicFourDefers())
+func RecoverExplicitPanicFourDefersRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	_ = recoverPanicFourDefers()
+	return ruraq.Pass
 }
 
 func recoverPanicPayloadObserved() (result uint32) {
@@ -291,16 +293,17 @@ func recoverPanicPayloadObserved() (result uint32) {
 	panic("caught")
 }
 
-func RecoverExplicitPanicPayloadObservedRejected(ctx *ruraq.XDP) ruraq.XDPAction {
-	return ruraq.XDPAction(recoverPanicPayloadObserved())
+func RecoverExplicitPanicPayloadObservedRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	_ = recoverPanicPayloadObserved()
+	return ruraq.Pass
 }
 
-func TCDeferStore(ctx *ruraq.TC) ruraq.TCAction {
+func TCDeferStore(ctx *ruraq.TC) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 
 	defer binary.LittleEndian.PutUint32(pkt[0:4], 0x12345678)
-	return ruraq.TCOK
+	return ruraq.Pass
 }

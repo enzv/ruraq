@@ -66,80 +66,80 @@ func abiMutateAndEscape(left, right *uint32) {
 	abiEscapedPointer = right
 }
 
-func ABIFrameZeroArguments(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameZeroArguments(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := abiZeroArguments()
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
 	if result == 17 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameOneArgument(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameOneArgument(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := abiOneArgument(ABIFrameWord(binary.LittleEndian.Uint32(pkt[4:8])))
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
 	if result == 0x5689 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameTwoArguments(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameTwoArguments(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := abiTwoArguments(uint8(binary.LittleEndian.Uint32(pkt[4:8])), uint64(binary.LittleEndian.Uint32(pkt[8:12])))
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(result))
 	if result == 0x33 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameFourArguments(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameFourArguments(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := abiFourArguments(binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12]), binary.LittleEndian.Uint32(pkt[12:16]), binary.LittleEndian.Uint32(pkt[16:20]))
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
 	if result == 85 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameFiveArguments(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameFiveArguments(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := abiFiveArguments(binary.LittleEndian.Uint32(pkt[4:8]), binary.LittleEndian.Uint32(pkt[8:12]), binary.LittleEndian.Uint32(pkt[12:16]), binary.LittleEndian.Uint32(pkt[16:20]), binary.LittleEndian.Uint32(pkt[20:24]))
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
 	if result == 15 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameSixArguments(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameSixArguments(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 28 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := abiSixArguments(
@@ -149,15 +149,15 @@ func ABIFrameSixArguments(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(result))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(result>>32))
 	if result == 91 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameFiveResults(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameFiveResults(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 28 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	kind, wide, pair, checksum, _ := abiFiveResults(binary.LittleEndian.Uint32(pkt[24:28]))
@@ -168,15 +168,15 @@ func ABIFrameFiveResults(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[16:20], pair.Right)
 	binary.LittleEndian.PutUint32(pkt[20:24], checksum)
 	if kind == 0x12 && wide == 0x112345679 && pair.Left == 0x5678 && pair.Right == 0x1234 && checksum == 0xb791f3dd {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameNestedCall(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameNestedCall(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	low, wide := abiFrameRelay(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
@@ -184,35 +184,35 @@ func ABIFrameNestedCall(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(wide))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(wide>>32))
 	if low == 78 && wide == 0x4e00000001 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFramePointerAlias(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFramePointerAlias(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[4:8])
 	abiMutateAliases(&value, &value)
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	if value == 26 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFramePointerEscapeRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFramePointerEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[4:8])
 	abiMutateAndEscape(&value, &value)
-	return ruraq.XDPAction(value)
+	return ruraq.Verdict(value)
 }
 
 //go:noinline
@@ -224,33 +224,33 @@ func mixedFrameResults(a uint8, b uint64, pair [2]uint32, d, e uint32) (uint8, u
 	return a + uint8(pair[0]), b + uint64(pair[1]) + uint64(d) + uint64(e)
 }
 
-func ABIFrameTwelveArguments(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameTwelveArguments(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := sumTwelveArguments(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
 	if result == 78 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ABIFrameMixedTuple(ctx *ruraq.XDP) ruraq.XDPAction {
+func ABIFrameMixedTuple(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first, second := mixedFrameResults(3, 10, [2]uint32{4, 5}, 2, 3)
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(first))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(second))
 	if first == 7 && second == 20 {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
 var CallABIResults [1]uint32
@@ -353,22 +353,22 @@ func recordAndReturn(value uint32) (stored uint32, doubled uint32) {
 	return
 }
 
-func MultiResultScalarForward(ctx *ruraq.XDP) ruraq.XDPAction {
+func MultiResultScalarForward(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	high, value := forwardScalarResults(binary.LittleEndian.Uint32(pkt[8:12]))
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(high))
 	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MultiResultAggregateLayout(ctx *ruraq.XDP) ruraq.XDPAction {
+func MultiResultAggregateLayout(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	high, record, tail := mixedResults(binary.LittleEndian.Uint32(pkt[16:20]))
@@ -376,43 +376,43 @@ func MultiResultAggregateLayout(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], record.Sequence)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(record.Kind))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(tail))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MultiResultNamedReturns(ctx *ruraq.XDP) ruraq.XDPAction {
+func MultiResultNamedReturns(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	high, low := namedResults(binary.LittleEndian.Uint32(pkt[8:12]))
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(high))
 	binary.LittleEndian.PutUint32(pkt[4:8], low)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MultiResultBoundedString(ctx *ruraq.XDP) ruraq.XDPAction {
+func MultiResultBoundedString(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value, text := scalarAndBoundedString(binary.LittleEndian.Uint32(pkt[4:8]))
 	if len(text) != 4 || text != "a\x00é" {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	DeferOut[0] = value + uint32(len(text))
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(text)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func MultiResultDeferredDiscard(ctx *ruraq.XDP) ruraq.XDPAction {
+func MultiResultDeferredDiscard(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	defer recordAndReturn(binary.LittleEndian.Uint32(pkt[4:8]))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

@@ -20,7 +20,7 @@ replace ruraq.dev => __RURAQ_ROOT__
 package kernel
 
 import (
-	"syscall"
+	"sync/atomic"
 
 	"ruraq.dev"
 )
@@ -30,7 +30,7 @@ type node struct {
 }
 
 type root struct {
-	next ruraq.Kptr[node]
+	next atomic.Pointer[node]
 	pad  uint32
 }
 
@@ -38,14 +38,12 @@ var Roots [1]root
 
 func SetAndReplace(_ *ruraq.Syscall) error {
 	entry := &Roots[0]
-	if !entry.next.Set(node{value: 0x51a7}) {
-		return syscall.ENOMEM
-	}
+	entry.next.Store(&node{value: 0x51a7})
 	return nil
 }
 
 func Clear(_ *ruraq.Syscall) error {
 	entry := &Roots[0]
-	entry.next.Clear()
+	entry.next.Store(nil)
 	return nil
 }

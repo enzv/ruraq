@@ -677,7 +677,7 @@ var (
 		fields: map[string]string{"PID": "pid", "TGID": "tgid"},
 	}
 	registersProjection = kernelProjection{
-		goName: "Registers",
+		goName: "PtraceRegs",
 		root: &btf.Struct{
 			Name: "pt_regs",
 			Size: 8,
@@ -685,7 +685,7 @@ var (
 				{Name: "ip", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}},
 			},
 		},
-		fields: map[string]string{"InstructionPointer": "ip"},
+		fields: map[string]string{"Rip": "ip", "Pc": "ip"},
 	}
 	netfilterPacketProjection = kernelProjection{
 		goName: "netfilterPacket",
@@ -742,6 +742,9 @@ var (
 )
 
 func (projection *kernelProjection) identifies(pointerType types.Type, packagePath string) bool {
+	if projection.goName == "PtraceRegs" {
+		return isUnixPtraceRegsType(pointerType)
+	}
 	pointer, ok := types.Unalias(pointerType).(*types.Pointer)
 	if !ok {
 		return false

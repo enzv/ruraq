@@ -44,7 +44,7 @@ var (
 	queue19 = make(chan uint32, 1)
 )
 
-func SelectBeyondVerifierStack(ctx *ruraq.XDP) ruraq.XDPAction {
+func SelectBeyondVerifierStack(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case <-queue00:
 	case <-queue01:
@@ -68,5 +68,5 @@ func SelectBeyondVerifierStack(ctx *ruraq.XDP) ruraq.XDPAction {
 	case <-queue19:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

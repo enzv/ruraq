@@ -60,10 +60,10 @@ func init() {
 	ChannelInitMutationQueue = nil
 }
 
-func ChannelRoundTrip(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelRoundTrip(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[4:8])
@@ -81,16 +81,16 @@ func ChannelRoundTrip(ctx *ruraq.XDP) ruraq.XDPAction {
 	default:
 	}
 	if !sent || !receivedOK {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], received)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelSelectDefaultWhenFull(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelSelectDefaultWhenFull(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	accepted := uint32(0)
@@ -111,13 +111,13 @@ func ChannelSelectDefaultWhenFull(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], accepted)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(ChannelFullQueue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelSelectDefaultWhenEmpty(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelSelectDefaultWhenEmpty(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := uint32(99)
@@ -128,15 +128,15 @@ func ChannelSelectDefaultWhenEmpty(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	if receivedOK {
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
-	return ruraq.XDPDrop
+	return ruraq.Drop
 }
 
-func ChannelLengthCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelLengthCapacity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	before := uint32(len(ChannelLengthQueue))
@@ -157,52 +157,52 @@ func ChannelLengthCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], afterSend)
 	binary.LittleEndian.PutUint32(pkt[12:16], afterReceive)
 	if received != 7 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelAliasIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelAliasIdentity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case ChannelAlias <- 41:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var received uint32
 	select {
 	case received = <-ChannelAliasQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], received)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelLocalAliasIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelLocalAliasIdentity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := ChannelAliasQueue
 	select {
 	case queue <- 43:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var received uint32
 	select {
 	case received = <-queue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], received)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func channelTransfer(queue chan uint32, value uint32) uint32 {
@@ -218,21 +218,21 @@ func channelTransfer(queue chan uint32, value uint32) uint32 {
 	return received
 }
 
-func ChannelCallsiteIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelCallsiteIdentity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := channelTransfer(ChannelAliasQueue, 47)
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelIndependentStorage(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelIndependentStorage(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	accepted := uint32(0)
@@ -259,64 +259,64 @@ func ChannelIndependentStorage(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], accepted)
 	binary.LittleEndian.PutUint32(pkt[4:8], fromB)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func PersistentChannelFIFO(ctx *ruraq.XDP) ruraq.XDPAction {
+func PersistentChannelFIFO(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case ChannelWrapQueue <- 11:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case ChannelWrapQueue <- 22:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var first uint32
 	select {
 	case first = <-ChannelWrapQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case ChannelWrapQueue <- 33:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var second, third uint32
 	select {
 	case second = <-ChannelWrapQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case third = <-ChannelWrapQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], first)
 	binary.LittleEndian.PutUint32(pkt[4:8], second)
 	binary.LittleEndian.PutUint32(pkt[8:12], third)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	record := ChannelRecord{Sequence: 51, Pair: [2]uint16{12, 34}}
 	select {
 	case ChannelRecordQueue <- record:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	record.Sequence = 99
 	record.Pair[0] = 98
@@ -324,25 +324,25 @@ func ChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case received = <-ChannelRecordQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], received.Sequence)
 	binary.LittleEndian.PutUint16(pkt[4:6], uint16(uint32(received.Pair[0])))
 	binary.LittleEndian.PutUint16(pkt[6:8], uint16(uint32(received.Pair[1])))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelPaddedSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelPaddedSnapshot(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	event := ChannelPadded{Kind: 7, PID: 0x12345678}
 	select {
 	case ChannelPaddedQueue <- event:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	event.Kind = 99
 	event.PID = 0xabcdef01
@@ -350,17 +350,17 @@ func ChannelPaddedSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case received = <-ChannelPaddedQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(received.Kind))
 	binary.LittleEndian.PutUint32(pkt[4:8], received.PID)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelNestedArraySnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelNestedArraySnapshot(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := ChannelNested{
@@ -372,7 +372,7 @@ func ChannelNestedArraySnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case ChannelNestedQueue <- value:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	value.Footer[0].Kind = 0
 	value.Footer[1].Count = 0
@@ -380,21 +380,21 @@ func ChannelNestedArraySnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case received = <-ChannelNestedQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	firstFooter := uint32(received.Footer[0].Kind) | uint32(received.Footer[0].Count)<<16
 	secondFooter := uint32(received.Footer[1].Kind) | uint32(received.Footer[1].Count)<<16
 	binary.LittleEndian.PutUint32(pkt[0:4], firstFooter)
 	binary.LittleEndian.PutUint32(pkt[4:8], secondFooter)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelInitMutationUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelInitMutationUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case ChannelInitMutationQueue <- 1:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func channelOperandWithSideEffect() uint32 {
@@ -431,19 +431,19 @@ func channelReceiveTargetIndex() uint8 {
 	return 1
 }
 
-func ChannelNilSendEvaluatesOperand(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelNilSendEvaluatesOperand(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case ChannelNil <- channelOperandWithSideEffect():
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelSendOperandEvaluationOrder(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelSendOperandEvaluationOrder(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case ChannelEvaluationQueue <- 55:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
@@ -453,45 +453,45 @@ func ChannelSendOperandEvaluationOrder(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 
 	if len(ChannelEvaluationQueue) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelReceiveLHSSelected(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelReceiveLHSSelected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	ChanEffects[0] = 0
 	select {
 	case ChannelEvaluationByteQueue <- 77:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	var destination [2]uint8
 	select {
 	case destination[channelReceiveTargetIndex()&1] = <-ChannelEvaluationByteQueue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	sequence := ChanEffects[0]
 	if sequence != 5 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if destination[1] != 77 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(destination[1]))
 	binary.LittleEndian.PutUint32(pkt[4:8], sequence)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelReceiveLHSDefault(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelReceiveLHSDefault(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	ChanEffects[0] = 0
@@ -502,37 +502,37 @@ func ChannelReceiveLHSDefault(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	sequence := ChanEffects[0]
 	if sequence != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if destination[0] != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sequence)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(destination[0]))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelNilLengthCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelNilLengthCapacity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(ChannelNil)))
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(cap(ChannelNil)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelConcurrentOperations(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelConcurrentOperations(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	operation := binary.LittleEndian.Uint32(pkt[0:4])
 	if operation == 2 {
 		binary.LittleEndian.PutUint32(pkt[0:4], uint32(len(ChannelConcurrentQueue)))
-		return ruraq.XDPPass
+		return ruraq.Pass
 	}
 	if operation == 0 {
 		value := binary.LittleEndian.Uint32(pkt[4:8])
@@ -544,9 +544,9 @@ func ChannelConcurrentOperations(ctx *ruraq.XDP) ruraq.XDPAction {
 		}
 		if sent {
 			binary.LittleEndian.PutUint32(pkt[0:4], 1)
-			return ruraq.XDPPass
+			return ruraq.Pass
 		}
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var value uint32
@@ -557,7 +557,7 @@ func ChannelConcurrentOperations(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], boolToUint32(receivedOK))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func boolToUint32(value bool) uint32 {
@@ -579,19 +579,19 @@ func channelAsyncReceive() {
 	}
 }
 
-func ChannelAsyncCallbackReceive(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelAsyncCallbackReceive(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case ChannelAsyncQueue <- binary.LittleEndian.Uint32(pkt[4:8]):
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	go channelAsyncReceive()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func channelAsyncSelectReceive() {
@@ -615,10 +615,10 @@ func channelAsyncSelectReceive() {
 	ChanAsyncSelect[5] = requestValue
 }
 
-func ChannelAsyncCallbackMultiSelect(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelAsyncCallbackMultiSelect(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
@@ -636,30 +636,30 @@ func ChannelAsyncCallbackMultiSelect(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case ChannelAsyncSelectLeftQueue <- request:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case ChannelAsyncSelectRightQueue <- uint64(request)<<32 | uint64(request^0xffffffff):
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	go channelAsyncSelectReceive()
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func channelLaunchFailureNoop(value uint32) {}
 
-func ChannelSendThenLaunchFailure(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelSendThenLaunchFailure(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	value := binary.LittleEndian.Uint32(pkt[0:4])
 	select {
 	case ChannelLaunchFailureQueue <- value:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	go channelLaunchFailureNoop(value)
 
@@ -673,13 +673,13 @@ func ChannelSendThenLaunchFailure(ctx *ruraq.XDP) ruraq.XDPAction {
 	ChanLaunchFail[0] = depth
 	ChanLaunchFail[1] = received
 	ChanLaunchFail[2] = boolToUint32(receivedOK)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelTCBuffered(ctx *ruraq.TC) ruraq.TCAction {
+func ChannelTCBuffered(ctx *ruraq.TC) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 
 	select {
@@ -690,12 +690,12 @@ func ChannelTCBuffered(ctx *ruraq.TC) ruraq.TCAction {
 	select {
 	case ChannelTCQueue <- value:
 	default:
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
 	if len(ChannelTCQueue) != 1 {
-		return ruraq.TCShot
+		return ruraq.Drop
 	}
-	return ruraq.TCOK
+	return ruraq.Pass
 }
 
 func ChannelTracepointLockUnsupported(ctx *ruraq.Tracepoint) {
@@ -707,57 +707,57 @@ func ChannelTracepointLockUnsupported(ctx *ruraq.Tracepoint) {
 	_ = int32(value)
 }
 
-func ChannelBlockingSend(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelBlockingSend(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	ChannelFullQueue <- binary.LittleEndian.Uint32(pkt[4:8])
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelBlockingReceive(ctx *ruraq.XDP) ruraq.XDPAction {
-	return ruraq.XDPAction(<-ChannelFullQueue)
+func ChannelBlockingReceive(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Verdict(<-ChannelFullQueue)
 }
 
-func ChannelBlockingSelect(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelBlockingSelect(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case <-ChannelFullQueue:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelBlockingSendSelect(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelBlockingSendSelect(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case ChannelFullQueue <- binary.LittleEndian.Uint32(pkt[4:8]):
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelBlockingMultiSelect(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelBlockingMultiSelect(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case <-ChannelFullQueue:
 	case ChannelSelectQueue <- 7:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelMultipleSelectCases(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelMultipleSelectCases(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	select {
 	case ChannelSelectQueue <- 1:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var received uint32
@@ -773,42 +773,42 @@ func ChannelMultipleSelectCases(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], selected)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(ChannelSelectQueue)))
 	binary.LittleEndian.PutUint32(pkt[8:12], received)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelUnbufferedSelect(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelUnbufferedSelect(ctx *ruraq.XDP) ruraq.Verdict {
 	select {
 	case ChannelUnbuffered <- 1:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelPointerElement(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelPointerElement(ctx *ruraq.XDP) ruraq.Verdict {
 	var value *uint32
 	select {
 	case ChannelPointerQueue <- value:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelCloseUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelCloseUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	close(ChannelFullQueue)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelRangeUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelRangeUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	for range ChannelFullQueue {
 		break
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelAmbiguousLocalIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelAmbiguousLocalIdentity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var queue chan uint32
@@ -820,7 +820,7 @@ func ChannelAmbiguousLocalIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
 	case value = <-queue:
 	default:
 	}
-	return ruraq.XDPAction(value)
+	return ruraq.Verdict(value)
 }
 
 func channelTryReceive(queue chan uint32) uint32 {
@@ -832,23 +832,23 @@ func channelTryReceive(queue chan uint32) uint32 {
 	return value
 }
 
-func ChannelAmbiguousParameter(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelAmbiguousParameter(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	first := channelTryReceive(ChannelAmbiguousA)
 	second := channelTryReceive(ChannelAmbiguousB)
 	binary.LittleEndian.PutUint32(pkt[0:4], first+second)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 var PersistentWork = make(chan uint32, 2)
 
-func PersistentChannelCloseRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func PersistentChannelCloseRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	close(PersistentWork)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func PersistentChannelSendTracepointRejected(ctx *ruraq.Tracepoint) {
@@ -870,31 +870,31 @@ func recoverClosedLocalChannelSend() (result uint32) {
 	return
 }
 
-func ChannelSendClosedRecovered(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelSendClosedRecovered(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 4 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	result := recoverClosedLocalChannelSend()
 	if result != 42 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], result)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func ChannelSendClosedUnrecoveredRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func ChannelSendClosedUnrecoveredRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	close(queue)
 	queue <- 7
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelDirectCloseDrain(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelDirectCloseDrain(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 1)
@@ -903,20 +903,20 @@ func LocalChannelDirectCloseDrain(ctx *ruraq.XDP) ruraq.XDPAction {
 	first, firstOK := <-queue
 	second, secondOK := <-queue
 	if first != 42 || !firstOK || second != 0 || secondOK || len(queue) != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], first)
 	binary.LittleEndian.PutUint32(pkt[4:8], localChannelBoolWord(firstOK))
 	binary.LittleEndian.PutUint32(pkt[8:12], second)
 	binary.LittleEndian.PutUint32(pkt[12:16], localChannelBoolWord(secondOK))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelAliasCloseDrain(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelAliasCloseDrain(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 1)
@@ -924,7 +924,7 @@ func LocalChannelAliasCloseDrain(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case queue <- 42:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	close(alias)
 
@@ -933,46 +933,46 @@ func LocalChannelAliasCloseDrain(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case value, ok = <-queue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if !ok || value != 42 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case value, ok = <-alias:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if ok || value != 0 || len(queue) != 0 || cap(queue) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], localChannelBoolWord(ok))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelRangeClosedValues(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelRangeClosedValues(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 3)
 	select {
 	case queue <- 11:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case queue <- 22:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	select {
 	case queue <- 33:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	close(queue)
 
@@ -987,15 +987,15 @@ func LocalChannelRangeClosedValues(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(queue)))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(cap(queue)))
 	if sum != 66 || count != 3 || len(queue) != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelRangeClosedEmpty(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelRangeClosedEmpty(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 1)
@@ -1010,10 +1010,10 @@ func LocalChannelRangeClosedEmpty(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[0:4], count)
 	binary.LittleEndian.PutUint32(pkt[4:8], sum)
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelRangeMayBlockRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelRangeMayBlockRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	select {
 	case queue <- 11:
@@ -1021,28 +1021,28 @@ func LocalChannelRangeMayBlockRejected(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	for range queue {
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelCloseNilRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelCloseNilRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	var queue chan uint32
 	close(queue)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelCloseRepeatedRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelCloseRepeatedRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	close(queue)
 	close(queue)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelCloseLoopedRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelCloseLoopedRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	for index := uint32(0); index < 2; index++ {
 		close(queue)
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func localChannelBoolWord(value bool) uint32 {
@@ -1052,14 +1052,14 @@ func localChannelBoolWord(value bool) uint32 {
 	return 0
 }
 
-func LocalChannelSendAfterCloseRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelSendAfterCloseRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	close(queue)
 	select {
 	case queue <- 7:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 type LocalChannelRecord struct {
@@ -1068,10 +1068,10 @@ type LocalChannelRecord struct {
 	Pair     [2]uint16
 }
 
-func LocalChannelRoundTrip(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelRoundTrip(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 1)
@@ -1079,7 +1079,7 @@ func LocalChannelRoundTrip(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case queue <- value:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var received uint32
@@ -1087,19 +1087,19 @@ func LocalChannelRoundTrip(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case received, ok = <-queue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if !ok || received != value || len(queue) != 0 || cap(queue) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], received)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelFIFO(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelFIFO(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 20 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 2)
@@ -1110,20 +1110,20 @@ func LocalChannelFIFO(ctx *ruraq.XDP) ruraq.XDPAction {
 	second := <-queue
 	third := <-queue
 	if len(queue) != 0 || cap(queue) != 2 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], first)
 	binary.LittleEndian.PutUint32(pkt[4:8], second)
 	binary.LittleEndian.PutUint32(pkt[8:12], third)
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(queue)))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(cap(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelDirectAggregate(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelDirectAggregate(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan LocalChannelRecord, 1)
@@ -1137,7 +1137,7 @@ func LocalChannelDirectAggregate(ctx *ruraq.XDP) ruraq.XDPAction {
 	source.Pair = [2]uint16{}
 	received, ok := <-queue
 	if !ok || len(queue) != 0 || cap(queue) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(received.Kind))
 	binary.LittleEndian.PutUint32(pkt[4:8], received.Sequence)
@@ -1145,13 +1145,13 @@ func LocalChannelDirectAggregate(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(received.Pair[1]))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(queue)))
 	binary.LittleEndian.PutUint32(pkt[20:24], uint32(cap(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelAliasIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelAliasIdentity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 1)
@@ -1159,27 +1159,27 @@ func LocalChannelAliasIdentity(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case alias <- 0x12345678:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	var received uint32
 	select {
 	case received = <-queue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if len(alias) != 0 || cap(queue) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], received)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelLengthCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelLengthCapacity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 2)
@@ -1188,30 +1188,30 @@ func LocalChannelLengthCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case queue <- 17:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	queuedLength := uint32(len(queue))
 	var received uint32
 	select {
 	case received = <-queue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	finalLength := uint32(len(queue))
 	if received != 17 || initialLength != 0 || capacity != 2 || queuedLength != 1 || finalLength != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], initialLength)
 	binary.LittleEndian.PutUint32(pkt[4:8], capacity)
 	binary.LittleEndian.PutUint32(pkt[8:12], queuedLength)
 	binary.LittleEndian.PutUint32(pkt[12:16], finalLength)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan LocalChannelRecord, 1)
@@ -1223,7 +1223,7 @@ func LocalChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case queue <- record:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	record.Kind = 99
 	record.Sequence = 0
@@ -1234,12 +1234,12 @@ func LocalChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case received = <-queue:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if received.Kind != 7 || received.Sequence != 0x12345678 ||
 		received.Pair[0] != 12 || received.Pair[1] != 34 ||
 		len(queue) != 0 || cap(queue) != 1 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(received.Kind))
 	binary.LittleEndian.PutUint32(pkt[4:8], received.Sequence)
@@ -1247,20 +1247,20 @@ func LocalChannelAggregateSnapshot(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(received.Pair[1]))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(queue)))
 	binary.LittleEndian.PutUint32(pkt[20:24], uint32(cap(queue)))
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelMultipleReady(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelMultipleReady(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 24 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, 2)
 	select {
 	case queue <- 7:
 	default:
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	selected := uint32(0)
@@ -1285,13 +1285,13 @@ func LocalChannelMultipleReady(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 	lengthAfterDrain := uint32(len(queue))
 	if selected == 1 && (received != 7 || lengthBeforeDrain != 0 || first != 0 || second != 0) {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if selected == 2 && (received != 0 || lengthBeforeDrain != 2 || first != 7 || second != 9) {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	if selected != 1 && selected != 2 || lengthAfterDrain != 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], selected)
 	binary.LittleEndian.PutUint32(pkt[4:8], received)
@@ -1299,13 +1299,13 @@ func LocalChannelMultipleReady(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[12:16], first)
 	binary.LittleEndian.PutUint32(pkt[16:20], second)
 	binary.LittleEndian.PutUint32(pkt[20:24], lengthAfterDrain)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelDynamicCapacityRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelDynamicCapacityRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	queue := make(chan uint32, int(binary.LittleEndian.Uint32(pkt[4:8])))
@@ -1313,13 +1313,13 @@ func LocalChannelDynamicCapacityRejected(ctx *ruraq.XDP) ruraq.XDPAction {
 	case queue <- 1:
 	default:
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelBoundedDynamicCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelBoundedDynamicCapacity(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 16 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 
 	requested := binary.LittleEndian.Uint32(pkt[4:8])
@@ -1360,13 +1360,13 @@ func LocalChannelBoundedDynamicCapacity(ctx *ruraq.XDP) ruraq.XDPAction {
 	binary.LittleEndian.PutUint32(pkt[4:8], accepted)
 	binary.LittleEndian.PutUint32(pkt[8:12], length)
 	binary.LittleEndian.PutUint32(pkt[12:16], first)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelCallEscapeRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelCallEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	localChannelHelper(queue)
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
 func localChannelHelper(queue chan uint32) {
@@ -1376,7 +1376,7 @@ func localChannelHelper(queue chan uint32) {
 	}
 }
 
-func LocalChannelLoopAllocationRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelLoopAllocationRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	for index := 0; index < 2; index++ {
 		queue := make(chan uint32, 1)
 		select {
@@ -1384,25 +1384,25 @@ func LocalChannelLoopAllocationRejected(ctx *ruraq.XDP) ruraq.XDPAction {
 		default:
 		}
 	}
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelInterfaceEscapeRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelInterfaceEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	var value any = queue
 	_ = value
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelReceiveMayBlockRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelReceiveMayBlockRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	_ = <-queue
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 
-func LocalChannelSendMayBlockRejected(ctx *ruraq.XDP) ruraq.XDPAction {
+func LocalChannelSendMayBlockRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	queue <- 11
 	queue <- 22
-	return ruraq.XDPPass
+	return ruraq.Pass
 }

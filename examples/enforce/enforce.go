@@ -26,13 +26,13 @@ var (
 )
 
 //ruraq:section raw_tp/sys_enter
-func MarkTask(ctx *ruraq.RawTracepoint) {
-	task := ctx.Task()
+func MarkTask(rt *ruraq.RawTracepoint) {
+	task := rt.Task()
 	if task == nil {
 		return
 	}
 	if _, ok := taskPolicy[task]; !ok {
-		taskPolicy[task] = uint32(ctx.SyscallNumber())
+		taskPolicy[task] = uint32(rt.SyscallNumber())
 	}
 }
 
@@ -44,7 +44,7 @@ func checkMmapAddr(address uint64) error {
 }
 
 //ruraq:section lsm/mmap_addr
-func GuardMmap(ctx *ruraq.Tracing, address uint64, previous int32) error {
+func GuardMmap(_ *ruraq.Tracing, address uint64, previous int32) error {
 	if previous != 0 {
 		return syscall.Errno(-previous)
 	}

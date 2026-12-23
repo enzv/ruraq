@@ -170,6 +170,9 @@ func syncAtomicOperationObject(object *types.Func) (atomicOperationName, bool) {
 		if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync/atomic" {
 			return "", false
 		}
+		if named.Obj().Name() == "Pointer" {
+			return "", false
+		}
 		return atomicOperationByName(object.Name())
 	}
 	for _, operation := range [...]atomicOperationName{atomicCompareAndSwap, atomicAdd, atomicAnd, atomicOr, atomicLoad, atomicStore, atomicSwap} {

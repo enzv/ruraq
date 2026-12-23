@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
+	"golang.org/x/tools/txtar"
 )
 
 func TestCompileCollection(t *testing.T) {
@@ -133,7 +135,7 @@ func TestCompileCollectionRejectsInvalidSpinLocks(t *testing.T) {
 		{entry: "SpinLockBadLRU", kind: ebpf.XDP, want: "not supported by lru map"},
 		{entry: "SpinLockBadRingBuffer", kind: ebpf.XDP, want: "not supported by chan<-"},
 		{entry: "SpinLockBadQueue", kind: ebpf.XDP, want: "not supported by chan"},
-		{entry: "SpinLockBadStack", kind: ebpf.XDP, want: "not supported by Stack"},
+		{entry: "SpinLockBadStack", kind: ebpf.XDP, want: "not supported by stack"},
 		{entry: "SpinLockBadLPMTrie", kind: ebpf.XDP, want: "not supported by LPMTrie"},
 		{entry: "SpinLockMapPointerEscape", kind: ebpf.XDP, want: "pointer retention would require unsupported heap allocation"},
 		{entry: "SpinLockArrayPointerEscape", kind: ebpf.XDP, want: "BPF array element address cannot escape"},
@@ -397,7 +399,7 @@ func TestCompileMapOperationContracts(t *testing.T) {
 		{entry: "StackOps", kind: ebpf.XDP, wantMap: "WorkStack", wantType: ebpf.Stack, wantKey: 0, wantVal: 4, wantHelper: asm.FnMapPeekElem},
 		{entry: "BloomFilterOps", kind: ebpf.XDP, wantMap: "SeenBloom", wantType: ebpf.BloomFilter, wantKey: 0, wantVal: 4, wantHelper: asm.FnMapPeekElem},
 		{entry: "PerfEventOutputOp", kind: ebpf.TracePoint, wantMap: "PerfOut", wantType: ebpf.PerfEventArray, wantKey: 4, wantVal: 0, wantHelper: asm.FnPerfEventOutput},
-		{entry: "StackTraceCaptureOp", kind: ebpf.TracePoint, wantMap: "Stacks", wantType: ebpf.StackTrace, wantKey: 4, wantVal: 64, wantHelper: asm.FnGetStackid},
+		{entry: "StackTraceCaptureOp", kind: ebpf.TracePoint, wantMap: "", wantHelper: asm.FnGetStack},
 		{entry: "RingSend", kind: ebpf.XDP, wantMap: "Events", wantType: ebpf.RingBuf, wantKey: 0, wantVal: 0, wantHelper: asm.FnRingbufSubmit},
 		{entry: "RingSendZero", kind: ebpf.XDP, wantMap: "Events", wantType: ebpf.RingBuf, wantKey: 0, wantVal: 0, wantHelper: asm.FnRingbufReserve},
 		{entry: "SockMapRedirectSKBOp", kind: ebpf.SkSKB, section: "sk_skb/stream_verdict", wantMap: "SockArr", wantType: ebpf.SockMap, wantKey: 4, wantVal: 4, wantHelper: asm.FnSkRedirectMap},
@@ -418,16 +420,18 @@ func TestCompileMapOperationContracts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadCollectionSpecFromReader(%s): %v", tc.entry, err)
 			}
-			m := spec.Maps[tc.wantMap]
-			if m == nil {
-				t.Fatalf("missing map %q in compiled ELF (got %v)", tc.wantMap, spec.Maps)
-			}
-			if m.Type != tc.wantType || m.KeySize != tc.wantKey || m.ValueSize != tc.wantVal || m.Flags != tc.wantFlags {
-				t.Fatalf("map %q = {Type:%v Key:%d Val:%d Flags:%#x}, want {Type:%v Key:%d Val:%d Flags:%#x}",
-					tc.wantMap, m.Type, m.KeySize, m.ValueSize, m.Flags, tc.wantType, tc.wantKey, tc.wantVal, tc.wantFlags)
-			}
-			if tc.wantInner && m.InnerMap == nil {
-				t.Fatalf("map-in-map %q missing reconstructed InnerMap template in ELF", tc.wantMap)
+			if tc.wantMap != "" {
+				m := spec.Maps[tc.wantMap]
+				if m == nil {
+					t.Fatalf("missing map %q in compiled ELF (got %v)", tc.wantMap, spec.Maps)
+				}
+				if m.Type != tc.wantType || m.KeySize != tc.wantKey || m.ValueSize != tc.wantVal || m.Flags != tc.wantFlags {
+					t.Fatalf("map %q = {Type:%v Key:%d Val:%d Flags:%#x}, want {Type:%v Key:%d Val:%d Flags:%#x}",
+						tc.wantMap, m.Type, m.KeySize, m.ValueSize, m.Flags, tc.wantType, tc.wantKey, tc.wantVal, tc.wantFlags)
+				}
+				if tc.wantInner && m.InnerMap == nil {
+					t.Fatalf("map-in-map %q missing reconstructed InnerMap template in ELF", tc.wantMap)
+				}
 			}
 			prog := spec.Programs[tc.entry]
 			if prog == nil {
@@ -456,13 +460,13 @@ func TestCompileMapRejectsInvalidOperationContracts(t *testing.T) {
 	}{
 		{entry: "HashDeleteTransitiveInvalidates", kind: ebpf.XDP, want: "not checked against nil"},
 		{entry: "LPMTrieBadKeyOp", kind: ebpf.XDP, want: "ParsePrefix"},
-		{entry: "XDPDevMapBadFallback", kind: ebpf.XDP, want: "XDPAborted..XDPTx"},
+		{entry: "XDPDevMapBadFallback", kind: ebpf.XDP, want: "Aborted, Drop, Pass, or Tx"},
 		{entry: "DevMapWrongContext", kind: ebpf.TracePoint, want: "XDP entry contract"},
 		{entry: "RingBlocking", kind: ebpf.XDP, want: "blocking"},
 		{entry: "QueueBlockingSend", kind: ebpf.XDP, want: "blocking"},
 		{entry: "QueueBlockingReceive", kind: ebpf.XDP, want: "may block"},
 		{entry: "RingCross", kind: ebpf.XDP, want: "single send"},
-		{entry: "SockMapRedirectSKBOp", kind: ebpf.SchedCLS, section: "tc", want: "TC entry must be func(*ruraq.TC) ruraq.TCAction"},
+		{entry: "SockMapRedirectSKBOp", kind: ebpf.SchedCLS, section: "tc", want: "TC entry must be func(*ruraq.TC) ruraq.Verdict"},
 		{entry: "ArrayOfHashMapsUnchecked", kind: ebpf.XDP, want: "non-nil handle"},
 		{entry: "NestedHashUpdateRejected", kind: ebpf.XDP, want: "map-of-maps outer"},
 		{entry: "NestedHashDeleteRejected", kind: ebpf.XDP, want: "map-of-maps outer"},
@@ -607,13 +611,13 @@ func TestKernel_BPFMaps_LPMTrie(t *testing.T) {
 		t.Fatal(err)
 	}
 	pkt := make([]byte, 64)
-	pkt[0] = 32 // prefix len 32 matches /8 route
+	pkt[0] = 10 // 10.1.2.3 matches 10.0.0.0/8 route
 	if action, _, err := kernelProgramTest(t, coll.Programs["LPMTrieIPv4Op"], pkt); err != nil || action != testXDPPass {
 		t.Fatalf("LPMTrie match: action=%d err=%v, want XDPPass(2)", action, err)
 	}
-	pkt[0] = 64 // out-of-range prefix (> 32) returns nil -> XDPDrop(1)
+	pkt[0] = 192 // 192.1.2.3 misses 10.0.0.0/8 route -> XDPDrop(1)
 	if action, _, err := kernelProgramTest(t, coll.Programs["LPMTrieIPv4Op"], pkt); err != nil || action != 1 {
-		t.Fatalf("LPMTrie invalid prefix: action=%d err=%v, want XDPDrop(1)", action, err)
+		t.Fatalf("LPMTrie miss: action=%d err=%v, want XDPDrop(1)", action, err)
 	}
 }
 
@@ -761,5 +765,110 @@ func TestMapsResourceRejections(t *testing.T) {
 				t.Fatalf("compile error = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestMapDirectiveGrammarAndAntiAbuse(t *testing.T) {
+	archive, err := txtar.ParseFile("testdata/map_directives.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]string, len(archive.Files))
+	for _, f := range archive.Files {
+		files[f.Name] = strings.TrimSpace(string(f.Data)) + "\n"
+	}
+
+	valid := []struct {
+		name     string
+		mapName  string
+		wantType ebpf.MapType
+		wantMax  uint32
+	}{
+		{"lru_map", "m", ebpf.LRUHash, 32},
+		{"percpu_map", "m", ebpf.PerCPUHash, 16},
+		{"lru_percpu_map", "m", ebpf.LRUCPUHash, 64},
+		{"percpu_array", "a", ebpf.PerCPUArray, 8},
+		{"bloom_set", "seen", ebpf.BloomFilter, 32},
+		{"queue_chan", "q", ebpf.Queue, 8},
+		{"perf_chan", "ev", ebpf.PerfEventArray, 16},
+	}
+	for _, tc := range valid {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			src, ok := files["valid/"+tc.name+".go"]
+			if !ok {
+				t.Fatalf("missing valid/%s.go in testdata/map_directives.txt", tc.name)
+			}
+			dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+			obj, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
+			if err != nil {
+				t.Fatalf("compile %s: %v", tc.name, err)
+			}
+			spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+			if err != nil {
+				t.Fatalf("load spec: %v", err)
+			}
+			ms := spec.Maps[tc.mapName]
+			if ms == nil || ms.Type != tc.wantType || ms.MaxEntries != tc.wantMax {
+				t.Fatalf("map %q = %+v, want type=%v max=%d", tc.mapName, ms, tc.wantType, tc.wantMax)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		want string
+	}{
+		{"semantic_lpm", "unknown or unsupported option"},
+		{"bloom_non_empty_val", "map[V]struct{}"},
+		{"redundant_hash", "unknown or unsupported option"},
+		{"redundant_array", "unknown or unsupported option"},
+		{"dup_lru", "duplicate option"},
+		{"lru_on_array", "only percpu is supported on array"},
+		{"percpu_on_ringbuf", "not supported on channels"},
+		{"lru_on_taskstorage", "not supported on task storage"},
+		{"max_rejected", "max=<N> is not supported"},
+		{"max_conflict_array", "max=<N> is not supported"},
+		{"on_func", "single package-level var"},
+		{"on_var_block_header", "single package-level var"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			src, ok := files["invalid/"+tc.name+".go"]
+			if !ok {
+				t.Fatalf("missing invalid/%s.go in testdata/map_directives.txt", tc.name)
+			}
+			dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+			_, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("compile %s error = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNativePointerMapValue(t *testing.T) {
+	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapInPlace", ebpf.XDP, &Options{License: "GPL"}); err != nil {
+		t.Fatalf("NativePointerMapInPlace compile error: %v", err)
+	}
+	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapNilStoreRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "nil") {
+		t.Fatalf("NativePointerMapNilStoreRejected error = %v, want nil rejection", err)
+	}
+	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapCrossMapStoreRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "local value address") {
+		t.Fatalf("NativePointerMapCrossMapStoreRejected error = %v, want cross-map pointer rejection", err)
+	}
+}
+
+func TestNativeStackLPMBloomAndCallers(t *testing.T) {
+	if _, err := testCompileObject("testdata/bpf_maps.go", "StackBadIndex", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+		t.Fatal("StackBadIndex unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/bpf_maps.go", "LPMDirectLookupRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+		t.Fatal("LPMDirectLookupRejected unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/bpf_maps.go", "BloomDeleteRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+		t.Fatal("BloomDeleteRejected unexpectedly compiled")
+	}
+	if _, err := testCompileObject("testdata/bpf_maps.go", "CallersNonZeroSkipRejected", ebpf.TracePoint, &Options{License: "GPL"}); err == nil {
+		t.Fatal("CallersNonZeroSkipRejected unexpectedly compiled")
 	}
 }
