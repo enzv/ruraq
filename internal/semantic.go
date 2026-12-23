@@ -820,7 +820,8 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 				}
 			}
 			if instruction.Operation == IROpPanic && !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) &&
-				!panicIsStaticallyUnreachableIR(function, instruction, analysis) {
+				!panicIsStaticallyUnreachableIR(function, instruction, analysis) &&
+				!isSentinelErrorPanicIR(function, instruction, packagePath) {
 				plan, supported := planExplicitPanicRecoveryIR(function, blocks)
 				if !supported || plan.panic != instruction {
 					return semanticError(fset, instruction.Position, rejectRuntime, "panic requires Go panic and recovery semantics")
@@ -1226,7 +1227,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		return validateSemanticCallIR(module, function, instruction, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan)
 	case IROpPanic:
 		if !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) &&
-			!panicIsStaticallyUnreachableIR(function, instruction, analysis) {
+			!panicIsStaticallyUnreachableIR(function, instruction, analysis) &&
+			!isSentinelErrorPanicIR(function, instruction, packagePath) {
 			plan, supported := planExplicitPanicRecoveryIR(function, function.Blocks)
 			if !supported || plan.panic != instruction {
 				return reject(rejectRuntime, "panic requires Go panic and recovery semantics")
@@ -1306,7 +1308,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			semanticInterfaceValueHasResolvedCallTargetsIR(module, function, instruction) ||
 			semanticExplicitPanicInterfaceArgumentIR(function, instruction) ||
 			isRangeFuncProtocolPanicArgumentIR(function.Value(instruction.ID), analysis.functionParameterIR) ||
-			isUnreachablePanicArgumentIR(function, function.Value(instruction.ID), analysis) {
+			isUnreachablePanicArgumentIR(function, function.Value(instruction.ID), analysis) ||
+			isSentinelErrorPanicArgValueIR(function, function.Value(instruction.ID), packagePath) {
 			return nil
 		}
 		concreteType := "<missing>"
@@ -1376,7 +1379,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectImplementation, "conversion is outside the supported scalar and aggregate subset")
 		}
 	case IROpChangeInterface:
-		if semanticInterfaceConversionHasStaticRepresentationIR(module, function, instruction) {
+		if semanticInterfaceConversionHasStaticRepresentationIR(module, function, instruction) ||
+			isSentinelErrorPanicArgValueIR(function, function.Value(instruction.ID), packagePath) {
 			return nil
 		}
 		return reject(rejectRuntime, "dynamic interface operation requires Go runtime type semantics")
@@ -1514,6 +1518,52 @@ func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR
 		}
 	}
 	return false
+}
+
+// isSentinelErrorPanicIR reports whether inst is a non-recovering panic whose
+// payload is an immutable package-level sentinel error (such as divideError /
+// overflowError precondition traps), lowered safely to the eBPF abort exit.
+func isSentinelErrorPanicIR(fn *FunctionIR, inst *InstructionIR, packagePath string) bool {
+	if fn == nil || inst == nil || inst.Operation != IROpPanic || len(inst.Args) != 1 || fn.Recover != nil {
+		return false
+	}
+	arg := fn.Value(inst.Args[0])
+	if arg == nil {
+		return false
+	}
+	if arg.Def != nil && (arg.Def.Operation == IROpMakeInterface || arg.Def.Operation == IROpChangeInterface) && len(arg.Def.Args) == 1 {
+		arg = fn.Value(arg.Def.Args[0])
+	}
+	if arg == nil {
+		return false
+	}
+	if arg.Def != nil && arg.Def.Operation == IROpUnOp && arg.Def.Token == token.MUL && len(arg.Def.Args) == 1 {
+		if op := fn.Value(arg.Def.Args[0]); op != nil && op.Kind == ValGlobal && op.Global != nil {
+			_, ok := sentinelErrorCodeIR(op.Global, packagePath)
+			return ok
+		}
+	}
+	// Accept constant named types implementing Go's error interface (e.g. math/bits errorString).
+	if arg.IsConst() {
+		if errObj := types.Universe.Lookup("error"); errObj != nil {
+			if errIface, ok := errObj.Type().Underlying().(*types.Interface); ok && types.Implements(arg.Type, errIface) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSentinelErrorPanicArgValueIR(fn *FunctionIR, value *ValueIR, packagePath string) bool {
+	if fn == nil || value == nil || len(value.Users) == 0 {
+		return false
+	}
+	for _, user := range value.Users {
+		if user == nil || user.Operation != IROpPanic || !isSentinelErrorPanicIR(fn, user, packagePath) {
+			return false
+		}
+	}
+	return true
 }
 
 func isUnreachablePanicArgumentIR(fn *FunctionIR, value *ValueIR, analysis *functionAnalysis) bool {

@@ -67,6 +67,9 @@ func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Block
 		if plan, ok := planShrinkingSliceLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
+		if plan, ok := planBodyIndexProgressLoop(loop, info, functionBody); ok {
+			return plan, true
+		}
 		if plan, ok := planProgressBreakLoop(loop, info, functionBody); ok {
 			return plan, true
 		}
@@ -1066,8 +1069,24 @@ func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *a
 		if !ok || info.Uses[base] != seqObj {
 			return false
 		}
-		low, ok := constantInteger(sl.Low, info)
-		return ok && low.Sign() >= 1
+		if low, ok := constantInteger(sl.Low, info); ok {
+			return low.Sign() >= 1
+		}
+		// Allow s = s[x+k:] (k >= 1) or s = s[width:] where width is a local integer (e.g. utf8.DecodeRune width).
+		if bin, ok := sl.Low.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
+			if c, okC := constantInteger(bin.Y, info); okC && c.Sign() >= 1 {
+				return true
+			}
+			if c, okC := constantInteger(bin.X, info); okC && c.Sign() >= 1 {
+				return true
+			}
+		}
+		if id, ok := sl.Low.(*ast.Ident); ok {
+			if obj := info.Uses[id]; obj != nil && isInteger(obj.Type()) {
+				return true
+			}
+		}
+		return false
 	}
 	var blockAlwaysShrinksOrExits func(stmts []ast.Stmt) bool
 	blockAlwaysShrinksOrExits = func(stmts []ast.Stmt) bool {
@@ -1125,6 +1144,186 @@ func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *a
 	}
 	if blockAlwaysShrinksOrExits(loop.Body.List) {
 		return sourceLoopPlan{}, true
+	}
+	return sourceLoopPlan{}, false
+}
+
+// planBodyIndexProgressLoop proves loops with a comparison guard on an index
+// variable (for i < bound { ... } or for i >= 0 { ... }) where every
+// non-exiting path through loop.Body monotonically advances i toward the bound.
+func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	if loop == nil || info == nil || loop.Body == nil || loop.Post != nil || loopHasGoto(loop.Body) {
+		return sourceLoopPlan{}, false
+	}
+	// Collect candidate comparison conjuncts from loop.Cond.
+	type cand struct {
+		obj       types.Object
+		ascending bool
+	}
+	var cands []cand
+	var visitCond func(expr ast.Expr)
+	visitCond = func(expr ast.Expr) {
+		bin, ok := expr.(*ast.BinaryExpr)
+		if !ok {
+			return
+		}
+		if bin.Op == token.LAND {
+			visitCond(bin.X)
+			visitCond(bin.Y)
+			return
+		}
+		lhs, rhs, op := bin.X, bin.Y, bin.Op
+		ident, ok := lhs.(*ast.Ident)
+		if !ok {
+			ident, ok = rhs.(*ast.Ident)
+			if !ok {
+				return
+			}
+			rhs = lhs
+			op = reverseComparison(op)
+		}
+		obj := info.Uses[ident]
+		if obj == nil || !isInteger(obj.Type()) {
+			return
+		}
+		switch op {
+		case token.LSS:
+			if _, ok := constantInteger(rhs, info); ok {
+				cands = append(cands, cand{obj: obj, ascending: true})
+			} else if _, ok := sequenceLengthBoundObject(rhs, info); ok {
+				cands = append(cands, cand{obj: obj, ascending: true})
+			} else if bID, ok := rhs.(*ast.Ident); ok {
+				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !loopWritesOrEscapesObject(loop.Body, info, bObj) {
+					cands = append(cands, cand{obj: obj, ascending: true})
+				}
+			}
+		case token.GEQ:
+			if c, ok := constantInteger(rhs, info); ok && c.Sign() >= 0 {
+				cands = append(cands, cand{obj: obj, ascending: false})
+			}
+		case token.GTR:
+			if c, ok := constantInteger(rhs, info); ok && c.Cmp(big.NewInt(-1)) >= 0 {
+				cands = append(cands, cand{obj: obj, ascending: false})
+			}
+		}
+	}
+	visitCond(loop.Cond)
+	for _, c := range cands {
+		isProgressStmt := func(st ast.Stmt) bool {
+			if inc, ok := st.(*ast.IncDecStmt); ok {
+				if id, ok := inc.X.(*ast.Ident); ok && info.Uses[id] == c.obj {
+					return (c.ascending && inc.Tok == token.INC) || (!c.ascending && inc.Tok == token.DEC)
+				}
+			}
+			if as, ok := st.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+				if id, ok := as.Lhs[0].(*ast.Ident); ok && info.Uses[id] == c.obj {
+					if c.ascending && as.Tok == token.ADD_ASSIGN {
+						if k, ok := constantInteger(as.Rhs[0], info); ok {
+							return k.Sign() >= 1
+						}
+						if rid, ok := as.Rhs[0].(*ast.Ident); ok {
+							if ro := info.Uses[rid]; ro != nil && isInteger(ro.Type()) {
+								return true
+							}
+						}
+					}
+					if !c.ascending && as.Tok == token.SUB_ASSIGN {
+						if k, ok := constantInteger(as.Rhs[0], info); ok {
+							return k.Sign() >= 1
+						}
+						if rid, ok := as.Rhs[0].(*ast.Ident); ok {
+							if ro := info.Uses[rid]; ro != nil && isInteger(ro.Type()) {
+								return true
+							}
+						}
+					}
+				}
+			}
+			return false
+		}
+		// Reject if any statement writes to c.obj in the wrong direction.
+		badWrite := false
+		ast.Inspect(loop.Body, func(n ast.Node) bool {
+			if n == nil || badWrite {
+				return false
+			}
+			if st, ok := n.(ast.Stmt); ok && isProgressStmt(st) {
+				return false
+			}
+			switch s := n.(type) {
+			case *ast.IncDecStmt:
+				if id, ok := s.X.(*ast.Ident); ok && info.Uses[id] == c.obj {
+					badWrite = true
+				}
+			case *ast.AssignStmt:
+				for _, l := range s.Lhs {
+					if id, ok := l.(*ast.Ident); ok && info.Uses[id] == c.obj {
+						badWrite = true
+					}
+				}
+			}
+			return !badWrite
+		})
+		if badWrite {
+			continue
+		}
+		var alwaysAdvancesOrExits func(stmts []ast.Stmt) bool
+		alwaysAdvancesOrExits = func(stmts []ast.Stmt) bool {
+			advanced := false
+			for _, st := range stmts {
+				if isProgressStmt(st) {
+					advanced = true
+					continue
+				}
+				switch s := st.(type) {
+				case *ast.ReturnStmt:
+					return true
+				case *ast.BranchStmt:
+					if s.Tok == token.BREAK {
+						return true
+					}
+					if s.Tok == token.CONTINUE {
+						return advanced
+					}
+				case *ast.IfStmt:
+					if advanced {
+						continue
+					}
+					if s.Else != nil {
+						if eb, ok := s.Else.(*ast.BlockStmt); ok && alwaysAdvancesOrExits(s.Body.List) && alwaysAdvancesOrExits(eb.List) {
+							return true
+						}
+					}
+				case *ast.SwitchStmt:
+					if advanced || s.Body == nil {
+						continue
+					}
+					hasDefault := false
+					allOK := true
+					for _, cl := range s.Body.List {
+						cc, ok := cl.(*ast.CaseClause)
+						if !ok {
+							allOK = false
+							break
+						}
+						if cc.List == nil {
+							hasDefault = true
+						}
+						if !alwaysAdvancesOrExits(cc.Body) {
+							allOK = false
+							break
+						}
+					}
+					if hasDefault && allOK {
+						return true
+					}
+				}
+			}
+			return advanced
+		}
+		if alwaysAdvancesOrExits(loop.Body.List) {
+			return sourceLoopPlan{}, true
+		}
 	}
 	return sourceLoopPlan{}, false
 }

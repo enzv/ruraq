@@ -5206,8 +5206,14 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		return b.lowerGoMapUpdateIR(instructionIR, b.goMapScratchIR[instructionIR])
 	case IROpLookup:
 		return b.lowerGoMapLookupIR(instructionIR, b.goMapScratchIR[instructionIR])
+	case IROpChangeInterface:
+		if isSentinelErrorPanicArgValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.packagePath) {
+			return nil
+		}
+		return FormatError("dynamic interface conversion is not supported")
 	case IROpMakeInterface:
-		if isUnreachablePanicArgumentIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.analysis) {
+		if isUnreachablePanicArgumentIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.analysis) ||
+			isSentinelErrorPanicArgValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.packagePath) {
 			return nil
 		}
 		if len(instructionIR.Args) != 1 {
@@ -5446,7 +5452,8 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		return b.lowerDefers()
 	case IROpPanic:
 		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.functionParameterIR) &&
-			!panicIsStaticallyUnreachableIR(b.irFunction, instructionIR, b.analysis) {
+			!panicIsStaticallyUnreachableIR(b.irFunction, instructionIR, b.analysis) &&
+			!isSentinelErrorPanicIR(b.irFunction, instructionIR, b.packagePath) {
 			unwind, supported := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks)
 			if !supported || unwind.panic != instructionIR {
 				return FormatError("panic lowering requires a verified rangefunc guard or bounded explicit-recovery plan")
