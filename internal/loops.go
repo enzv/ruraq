@@ -1313,6 +1313,16 @@ func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.Bloc
 
 // planShrinkingSliceLoop proves termination of loops guarded by len(s) > c or
 // len(s) >= c where every non-exiting path strictly slices s = s[k:] (k >= 1).
+func isEmptyStringLiteral(expr ast.Expr, info *types.Info) bool {
+	if expr == nil || info == nil {
+		return false
+	}
+	if tv, ok := info.Types[unparen(expr)]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+		return constant.StringVal(tv.Value) == ""
+	}
+	return false
+}
+
 func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
 	if loop == nil || info == nil || loop.Body == nil || loop.Init != nil || loop.Post != nil || loopHasGoto(loop.Body) {
 		return sourceLoopPlan{}, false
@@ -1326,6 +1336,20 @@ func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *a
 		}
 		if bin.Op == token.LAND {
 			return findLenGuard(bin.X) || findLenGuard(bin.Y)
+		}
+		if bin.Op == token.NEQ {
+			if id, ok := unparen(bin.X).(*ast.Ident); ok && isEmptyStringLiteral(bin.Y, info) {
+				if obj := info.Uses[id]; obj != nil && isStringType(obj.Type()) {
+					seqObj = obj
+					return true
+				}
+			}
+			if id, ok := unparen(bin.Y).(*ast.Ident); ok && isEmptyStringLiteral(bin.X, info) {
+				if obj := info.Uses[id]; obj != nil && isStringType(obj.Type()) {
+					seqObj = obj
+					return true
+				}
+			}
 		}
 		lhs, rhs, op := bin.X, bin.Y, bin.Op
 		obj, ok := sequenceLengthBoundObject(lhs, info)
@@ -1350,37 +1374,59 @@ func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *a
 	if !findLenGuard(loop.Cond) || seqObj == nil {
 		return sourceLoopPlan{}, false
 	}
-	isShrinkAssign := func(stmt ast.Stmt) bool {
-		as, ok := stmt.(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+	isShrinkSliceRHS := func(rhs ast.Expr) bool {
+		sl, ok := unparen(rhs).(*ast.SliceExpr)
+		if !ok {
 			return false
 		}
-		lhs, ok := as.Lhs[0].(*ast.Ident)
-		if !ok || info.Uses[lhs] != seqObj {
-			return false
-		}
-		sl, ok := as.Rhs[0].(*ast.SliceExpr)
-		if !ok || sl.Low == nil || sl.High != nil {
-			return false
-		}
-		base, ok := sl.X.(*ast.Ident)
+		base, ok := unparen(sl.X).(*ast.Ident)
 		if !ok || info.Uses[base] != seqObj {
 			return false
 		}
-		if low, ok := constantInteger(sl.Low, info); ok {
-			return low.Sign() >= 1
-		}
-		// Allow s = s[x+k:] (k >= 1) or s = s[width:] where width is a local integer (e.g. utf8.DecodeRune width).
-		if bin, ok := sl.Low.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
-			if c, okC := constantInteger(bin.Y, info); okC && c.Sign() >= 1 {
-				return true
+		// Left-shrink: s = s[low:] (low >= 1 or positive integer step).
+		if sl.Low != nil && sl.High == nil {
+			if low, ok := constantInteger(sl.Low, info); ok {
+				return low.Sign() >= 1
 			}
-			if c, okC := constantInteger(bin.X, info); okC && c.Sign() >= 1 {
-				return true
+			if bin, ok := sl.Low.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
+				if c, okC := constantInteger(bin.Y, info); okC && c.Sign() >= 1 {
+					return true
+				}
+				if c, okC := constantInteger(bin.X, info); okC && c.Sign() >= 1 {
+					return true
+				}
+			}
+			if id, ok := sl.Low.(*ast.Ident); ok {
+				if obj := info.Uses[id]; obj != nil && isInteger(obj.Type()) {
+					return true
+				}
 			}
 		}
-		if id, ok := sl.Low.(*ast.Ident); ok {
-			if obj := info.Uses[id]; obj != nil && isInteger(obj.Type()) {
+		// Right-shrink: s = s[:len(s)-k] or s = s[:len(s)-w].
+		if sl.Low == nil && sl.High != nil {
+			if bin, ok := unparen(sl.High).(*ast.BinaryExpr); ok && bin.Op == token.SUB {
+				if lenObj, ok := sequenceLengthBoundObject(bin.X, info); ok && lenObj == seqObj {
+					if c, okC := constantInteger(bin.Y, info); okC && c.Sign() >= 1 {
+						return true
+					}
+					if id, okID := unparen(bin.Y).(*ast.Ident); okID {
+						if obj := info.Uses[id]; obj != nil && isInteger(obj.Type()) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	isShrinkAssign := func(stmt ast.Stmt) bool {
+		as, ok := stmt.(*ast.AssignStmt)
+		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != len(as.Rhs) {
+			return false
+		}
+		for i, lhsExpr := range as.Lhs {
+			lhs, ok := unparen(lhsExpr).(*ast.Ident)
+			if ok && info.Uses[lhs] == seqObj && isShrinkSliceRHS(as.Rhs[i]) {
 				return true
 			}
 		}
@@ -1409,8 +1455,15 @@ func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *a
 					continue
 				}
 				if s.Else != nil {
-					if eb, ok := s.Else.(*ast.BlockStmt); ok && blockAlwaysShrinksOrExits(s.Body.List) && blockAlwaysShrinksOrExits(eb.List) {
-						return true
+					switch eb := s.Else.(type) {
+					case *ast.BlockStmt:
+						if blockAlwaysShrinksOrExits(s.Body.List) && blockAlwaysShrinksOrExits(eb.List) {
+							return true
+						}
+					case *ast.IfStmt:
+						if blockAlwaysShrinksOrExits(s.Body.List) && blockAlwaysShrinksOrExits([]ast.Stmt{eb}) {
+							return true
+						}
 					}
 				}
 			case *ast.SwitchStmt:
@@ -1611,8 +1664,15 @@ func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody
 						continue
 					}
 					if s.Else != nil {
-						if eb, ok := s.Else.(*ast.BlockStmt); ok && alwaysAdvancesOrExits(s.Body.List) && alwaysAdvancesOrExits(eb.List) {
-							return true
+						switch eb := s.Else.(type) {
+						case *ast.BlockStmt:
+							if alwaysAdvancesOrExits(s.Body.List) && alwaysAdvancesOrExits(eb.List) {
+								return true
+							}
+						case *ast.IfStmt:
+							if alwaysAdvancesOrExits(s.Body.List) && alwaysAdvancesOrExits([]ast.Stmt{eb}) {
+								return true
+							}
 						}
 					}
 				case *ast.SwitchStmt:
