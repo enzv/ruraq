@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,11 +16,14 @@ import (
 	"log/slog"
 	"math/bits"
 	"net/netip"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -1006,5 +1010,119 @@ func RodataLocalConstArray(x *ruraq.XDP) ruraq.Verdict {
 	tbl := [16]int16{0: -300, 1: -1, 2: 0, 3: 42, 15: 32000}
 	v := int32(tbl[pkt[0]&15])
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(v))
+	return ruraq.Pass
+}
+
+func StdlibAuditSubtleConstantTime(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	a := [4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}
+	b := [4]byte{pkt[4], pkt[5], pkt[6], pkt[7]}
+	eq := subtle.ConstantTimeCompare(a[:], b[:])
+	beq := subtle.ConstantTimeByteEq(pkt[0], pkt[4])
+	sel := subtle.ConstantTimeSelect(eq, 0x11223344, 0x55667788)
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(eq))
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(beq))
+	binary.LittleEndian.PutUint32(pkt[16:20], uint32(sel))
+	return ruraq.Pass
+}
+
+func StdlibAuditUnicodeCase(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(unicode.ToLower(r)))
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(unicode.ToUpper(r)))
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(unicode.SimpleFold(r)))
+	return ruraq.Pass
+}
+
+func StdlibAuditBinaryAppendVarint(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	u := binary.LittleEndian.Uint64(pkt[0:8])
+	s := int64(binary.LittleEndian.Uint64(pkt[8:16]))
+	var ubuf [16]byte
+	uout := binary.AppendUvarint(ubuf[:0], u)
+	var sbuf [16]byte
+	sout := binary.AppendVarint(sbuf[:0], s)
+	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(uout))|(uint32(uout[0])<<8))
+	binary.LittleEndian.PutUint32(pkt[20:24], uint32(len(sout))|(uint32(sout[0])<<8))
+	return ruraq.Pass
+}
+
+func StdlibAuditStringsCut(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	sep := [2]byte{pkt[8], pkt[9]}
+	before, after, found := strings.Cut(string(buf[:]), string(sep[:]))
+	var flag uint32
+	if found {
+		flag = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(before))|(uint32(len(after))<<8)|(flag<<16))
+	return ruraq.Pass
+}
+
+func StdlibAuditUtf8DecodeLastRune(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	r, sz := utf8.DecodeLastRuneInString(string(buf[:]))
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(r))
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(sz))
+	return ruraq.Pass
+}
+
+func StdlibAuditBytesCutAndLastIndex(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	sep := [2]byte{pkt[8], pkt[9]}
+	before, after, found := bytes.Cut(buf[:], sep[:])
+	last := bytes.LastIndex(buf[:], sep[:])
+	var flag uint32
+	if found {
+		flag = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(before))|(uint32(len(after))<<8)|(flag<<16))
+	binary.LittleEndian.PutUint32(pkt[16:20], uint32(int32(last)))
+	return ruraq.Pass
+}
+
+func StdlibAuditStrconvAppendBool(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	var buf [16]byte
+	out := strconv.AppendBool(buf[:0], pkt[0] != 0)
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(out)))
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(out[0]))
+	return ruraq.Pass
+}
+
+func StdlibAuditPathBase(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	base := path.Base(string(buf[:]))
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(base)))
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(base[0]))
 	return ruraq.Pass
 }

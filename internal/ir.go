@@ -3814,11 +3814,27 @@ func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx 
 // allocations or panics. Inlining these helpers avoids returning a stack-backed
 // string pointer through a caller-frame result slot, which the Linux BPF
 // verifier rejects ("cannot spill pointers to stack into stack frame of the caller").
-func isPureStringHelperCalleeIR(callee *FunctionIR) bool {
+func isPureStringHelperCalleeIR(caller, callee *FunctionIR) bool {
 	if callee == nil || len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
 	}
-	if callee.Signature == nil || callee.Signature.Results().Len() != 1 || !isStringType(callee.Signature.Results().At(0).Type()) {
+	if callee.Signature == nil || callee.Signature.Results().Len() == 0 {
+		return false
+	}
+	res := callee.Signature.Results()
+	if res.Len() > 1 && (caller == nil || caller.PkgPath == callee.PkgPath) {
+		return false
+	}
+	hasStringResult := false
+	for i := range res.Len() {
+		rt := res.At(i).Type()
+		if isStringType(rt) {
+			hasStringResult = true
+		} else if !isInlineSafeScalarReturnTypeIR(rt) {
+			return false
+		}
+	}
+	if !hasStringResult {
 		return false
 	}
 	for _, pID := range callee.Params {
@@ -3986,7 +4002,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	}
 	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
 	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
-	stringHelper := isPureStringHelperCalleeIR(callee)
+	stringHelper := isPureStringHelperCalleeIR(caller, callee)
 	provenanceInline := calleeNeedsProvenanceInlineIR(caller, callee, call)
 	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false
