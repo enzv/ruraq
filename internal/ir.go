@@ -3362,7 +3362,7 @@ func functionIRInsnCount(fn *FunctionIR) int {
 
 // canInlineCalleeIR decides whether callee is eligible for inlining into
 // caller under size, recursion, and 384-byte combined stack budgets.
-func canInlineCalleeIR(caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
+func canInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
 	if caller == nil || callee == nil || caller == callee || recursive {
 		return false
 	}
@@ -3370,7 +3370,7 @@ func canInlineCalleeIR(caller, callee *FunctionIR, call *InstructionIR, callSite
 	if insns == 0 || functionIRInsnCount(caller) > maxInlineCallerOps {
 		return false
 	}
-	if calleeNeedsProvenanceInlineIR(caller, callee, call) {
+	if calleeNeedsProvenanceInlineIR(module, caller, callee, call) {
 		if insns > 512 {
 			return false
 		}
@@ -3413,7 +3413,7 @@ func calleeHasStaticFuncArgIR(caller, callee *FunctionIR, call *InstructionIR) b
 // whose result does not escape caller via return. Inlining constructors keeps
 // the allocated struct on the caller's stack and exposes its concrete type to
 // interface devirtualization.
-func isConstructorCalleeIR(caller, callee *FunctionIR, call *InstructionIR) bool {
+func isConstructorCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR) bool {
 	if caller == nil || callee == nil || call == nil || callee.Signature == nil ||
 		len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
@@ -3424,6 +3424,9 @@ func isConstructorCalleeIR(caller, callee *FunctionIR, call *InstructionIR) bool
 	}
 	rt := types.Unalias(res.At(0).Type())
 	isNonErrorIface := isInterfaceType(rt) && !isErrorType(rt)
+	if isNonErrorIface && module != nil && module.Entry != nil && callee.PkgPath == module.Entry.PkgPath {
+		return false
+	}
 	isStructPtr := false
 	if ptr, ok := rt.Underlying().(*types.Pointer); ok {
 		if _, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok {
@@ -3431,6 +3434,9 @@ func isConstructorCalleeIR(caller, callee *FunctionIR, call *InstructionIR) bool
 		}
 	}
 	if !isNonErrorIface && !isStructPtr {
+		return false
+	}
+	if isStructPtr && !calleeReturnsLocalBackingIR(callee) {
 		return false
 	}
 	// Never inline a pointer constructor if the caller immediately returns the
@@ -3447,14 +3453,14 @@ func isConstructorCalleeIR(caller, callee *FunctionIR, call *InstructionIR) bool
 	return true
 }
 
-func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *InstructionIR) bool {
+func calleeNeedsProvenanceInlineIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR) bool {
 	if caller == nil || callee == nil {
 		return false
 	}
 	if calleeHasStaticFuncArgIR(caller, callee, call) {
 		return true
 	}
-	if isConstructorCalleeIR(caller, callee, call) {
+	if isConstructorCalleeIR(module, caller, callee, call) {
 		return true
 	}
 	crossOrGeneric := caller.PkgPath != callee.PkgPath || len(callee.TypeArgs) > 0
@@ -4205,13 +4211,13 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 }
 
 func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
-	if !canInlineCalleeIR(caller, callee, call, callSiteCount, recursive, sizes) {
+	if !canInlineCalleeIR(module, caller, callee, call, callSiteCount, recursive, sizes) {
 		return false
 	}
 	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
 	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
 	stringHelper := isPureStringHelperCalleeIR(caller, callee)
-	provenanceInline := calleeNeedsProvenanceInlineIR(caller, callee, call)
+	provenanceInline := calleeNeedsProvenanceInlineIR(module, caller, callee, call)
 	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false
 	}
@@ -4227,7 +4233,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	if len(call.Call.Args) != len(callee.Params) {
 		return false
 	}
-	constructorInline := isConstructorCalleeIR(caller, callee, call)
+	constructorInline := isConstructorCalleeIR(module, caller, callee, call)
 	if !forwardingWrapper && !stringHelper && callee.Signature != nil {
 		res := callee.Signature.Results()
 		if !provenanceInline {

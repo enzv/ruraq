@@ -1130,7 +1130,7 @@ func (p *probeASTBuilder) typeExpr(typ types.Type) (ast.Expr, bool) {
 		}
 		return &ast.ArrayType{Elt: elem}, true
 	case *types.Array:
-		if t.Len() < 0 || t.Len() > 64 {
+		if t.Len() < 0 || t.Len() > 256 {
 			return nil, false
 		}
 		elem, ok := p.typeExpr(t.Elem())
@@ -1308,7 +1308,7 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 		})
 		return &ast.SliceExpr{X: ast.NewIdent(name), High: &ast.BasicLit{Kind: token.INT, Value: "4"}}, true
 	case *types.Array:
-		if t.Len() < 0 || t.Len() > 64 {
+		if t.Len() < 0 || t.Len() > 256 {
 			return nil, false
 		}
 		arrTypeExpr, ok := p.typeExpr(t)
@@ -1360,7 +1360,7 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 			}
 			return &ast.CallExpr{Fun: namedExpr, Args: []ast.Expr{inner}}, true
 		case *types.Array:
-			if u.Len() < 0 || u.Len() > 64 {
+			if u.Len() < 0 || u.Len() > 256 {
 				return nil, false
 			}
 			name := p.nextVar("a")

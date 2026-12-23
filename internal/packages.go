@@ -6104,7 +6104,12 @@ func (analysis *functionAnalysis) collectInstructionProofsIR(instruction *Instru
 				capacityRange := rangeOfValueIR(function, capID, state)
 				stride := sizes.Sizeof(sliceType.Elem())
 				if capacityRange.min != nil && capacityRange.max != nil && capacityRange.min.Sign() >= 0 && capacityRange.max.IsInt64() && stride >= 0 {
-					maxCap := maxScratchpadValueSize / max(int64(1), stride)
+					maxCap := maxStackBytes / max(int64(1), stride)
+					if _, isConstCap := constantInt64IR(function, capID); isConstCap {
+						maxCap = maxScratchpadValueSize / max(int64(1), stride)
+					} else if _, isAffineCap := affineUpperBoundIR(function, capID, make(map[ValueID]bool)); isAffineCap {
+						maxCap = maxScratchpadValueSize / max(int64(1), stride)
+					}
 					if capacityRange.max.Int64() <= maxCap {
 						analysis.makeSliceBoundsIR[instruction] = capacityRange.max.Int64()
 					}
