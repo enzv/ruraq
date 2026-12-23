@@ -2191,6 +2191,87 @@ func TestKernel_StdlibAudit_Parity(t *testing.T) {
 	}
 }
 
+func TestKernel_Rodata_Tables(t *testing.T) {
+	internal.Subject(t, internal.SubjectStdlibAudit)
+	t.Parallel()
+	internal.RequireKernelTests(t)
+
+	wordPacket := func(words ...uint32) []byte {
+		buf := make([]byte, max(24, len(words)*4))
+		for i, w := range words {
+			binary.LittleEndian.PutUint32(buf[i*4:i*4+4], w)
+		}
+		return buf
+	}
+
+	tests := []struct {
+		entry   string
+		fn      func(*ruraq.XDP) ruraq.Verdict
+		vectors [][]byte
+	}{
+		{
+			entry: "RodataHex16FastAndGeneral",
+			fn:    fixtures.RodataHex16FastAndGeneral,
+			vectors: [][]byte{
+				wordPacket(0x00, 0),
+				wordPacket(0x0f, 15),
+				wordPacket(0xab, uint32(0xffffffff)), // -1 OOB
+				wordPacket(0x12, 16),                 // >= len OOB
+			},
+		},
+		{
+			entry: "RodataNonPow2SignedIndex",
+			fn:    fixtures.RodataNonPow2SignedIndex,
+			vectors: [][]byte{
+				wordPacket(uint32(0xffffffff)), // -1
+				wordPacket(0),                  // lower bound
+				wordPacket(199),                // upper bound
+				wordPacket(200),                // OOB
+			},
+		},
+		{
+			entry: "RodataUint32AndSignedArrays",
+			fn:    fixtures.RodataUint32AndSignedArrays,
+			vectors: [][]byte{
+				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				{1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				{15, 31, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				{255, 63, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			},
+		},
+		{
+			entry: "RodataUint64Array",
+			fn:    fixtures.RodataUint64Array,
+			vectors: [][]byte{
+				wordPacket(0),
+				wordPacket(1),
+				wordPacket(7),
+				wordPacket(15),
+			},
+		},
+		{
+			entry: "RodataLocalConstArray",
+			fn:    fixtures.RodataLocalConstArray,
+			vectors: [][]byte{
+				wordPacket(0),
+				wordPacket(1),
+				wordPacket(3),
+				wordPacket(15),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.entry, func(t *testing.T) {
+			t.Parallel()
+			prog := loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry)
+			for _, vec := range tc.vectors {
+				diffRunXDP(t, prog, tc.fn, vec)
+			}
+		})
+	}
+}
+
 func TestStdlibAudit(t *testing.T) {
 	if os.Getenv("RURAQ_STDLIB_AUDIT") != "1" {
 		internal.SkipOptIn(t, "set RURAQ_STDLIB_AUDIT=1 to run the full Go stdlib audit")

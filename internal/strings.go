@@ -287,6 +287,25 @@ func (b *backend) lowerStringIndexIR(instruction *InstructionIR) error {
 	if stringValue == nil || indexValue == nil {
 		return FormatError("string index has an invalid IR operand")
 	}
+	if stringValue.Kind == ValConst && stringValue.Const != nil && stringValue.Const.Kind() == constant.String {
+		literal := constant.StringVal(stringValue.Const)
+		if offset, isConst := constantInt64ValueIR(indexValue); isConst {
+			if offset < 0 || offset >= int64(len(literal)) {
+				return FormatError("constant string byte index exceeds the proven backing bound")
+			}
+			b.emit(asm.Mov.Imm(asm.R0, int32(literal[offset])))
+			b.rememberCanonical(asm.R0, instruction.Type)
+			return b.storeIR(instruction.ID, asm.R0)
+		}
+		if len(literal) >= minRodataTableBytes {
+			tableOffset, ok := b.stringLiterals[literal]
+			if !ok {
+				b.missingStringLiteral = true
+				return nil
+			}
+			return b.lowerRodataTableLoadIR(instruction, tableOffset, int64(len(literal)), types.Typ[types.Uint8], indexValue)
+		}
+	}
 	maximum, ok := boundedStringLengthIR(stringValue, b.analysis, make(map[*ValueIR]bool))
 	if !ok || maximum <= 0 {
 		return FormatError("string indexing requires a nonempty statically bounded string")

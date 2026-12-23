@@ -6869,7 +6869,7 @@ func valueUsesUnboundedStringParameterIR(value *ValueIR, valid map[*ValueIR]bool
 	return false
 }
 
-func collectStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bool) (map[string]uint32, objectDataSection) {
+func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bool, rodata *rodataBuilder) (map[string]uint32, error) {
 	literals := make(map[string]struct{})
 	if module != nil {
 		for _, function := range module.Functions {
@@ -6881,7 +6881,10 @@ func collectStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bo
 					if omitted[instruction] {
 						continue
 					}
-					for _, id := range instruction.Args {
+					for argIdx, id := range instruction.Args {
+						if isConstantFoldedStringIndex(instruction, function, argIdx) {
+							continue
+						}
 						value := function.Value(id)
 						if value != nil && value.Kind == ValConst && value.Const != nil && value.Const.Kind() == constant.String {
 							literals[constant.StringVal(value.Const)] = struct{}{}
@@ -6897,19 +6900,14 @@ func collectStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bo
 	}
 	sort.Strings(ordered)
 	offsets := make(map[string]uint32, len(ordered))
-	data := objectDataSection{name: ".rodata"}
 	for _, literal := range ordered {
-		if uint64(len(data.data)) > uint64(^uint32(0)) {
-			return nil, objectDataSection{name: ".rodata"}
+		offset, err := rodata.intern(1, []byte(literal))
+		if err != nil {
+			return nil, err
 		}
-		offsets[literal] = uint32(len(data.data))
-		if literal == "" {
-			data.data = append(data.data, 0)
-		} else {
-			data.data = append(data.data, []byte(literal)...)
-		}
+		offsets[literal] = offset
 	}
-	return offsets, data
+	return offsets, nil
 }
 
 type integerRange struct {

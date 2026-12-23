@@ -1283,7 +1283,25 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			}
 		}
 	}
-	stringLiteralSymbols, stringData := collectStringLiteralsFromIR(moduleIR, omittedStringInstructions)
+	var existingRodata *objectDataSection
+	var nonRodataGlobalSections []objectDataSection
+	for i := range globalSections {
+		if globalSections[i].name == ".rodata" {
+			sec := globalSections[i]
+			existingRodata = &sec
+		} else {
+			nonRodataGlobalSections = append(nonRodataGlobalSections, globalSections[i])
+		}
+	}
+	rodata := newRodataBuilder(existingRodata)
+	stringLiteralSymbols, err := internStringLiteralsFromIR(moduleIR, omittedStringInstructions, rodata)
+	if err != nil {
+		return nil, err
+	}
+	localRodata, err := planLocalRodataArraysIR(moduleIR, binary.LittleEndian, rodata)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := specializePacketParametersIR(moduleIR.Functions, analysesIR, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
@@ -1296,13 +1314,13 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	}
 	implicitBTF := implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.hasUsedGlobals())
 	var dataSections []objectDataSection
-	if len(stringLiteralSymbols) != 0 {
-		if err := addObjectDataSectionMap(mapSpecs, resources, stringData); err != nil {
+	if rodataSec, hasRodata := rodata.section(); hasRodata {
+		if err := addObjectDataSectionMap(mapSpecs, resources, rodataSec); err != nil {
 			return nil, err
 		}
-		dataSections = append(dataSections, stringData)
+		dataSections = append(dataSections, rodataSec)
 	}
-	dataSections = append(dataSections, globalSections...)
+	dataSections = append(dataSections, nonRodataGlobalSections...)
 	// Kernel workqueue callbacks require BTF function records for every
 	// subprogram, including the entry at instruction offset zero. Without this,
 	// the callback's first function record is at a nonzero offset and the kernel
@@ -1420,6 +1438,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			FunctionPlans:  plannedResources.functionPlans,
 			MapResources:   resources,
 			StringLiterals: stringLiteralSymbols,
+			LocalRodata:    localRodata,
 			Analysis:       analysesIR[functionIR],
 			CollectMetrics: collectMetrics,
 			Async:          async,

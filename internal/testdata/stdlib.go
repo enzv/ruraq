@@ -841,3 +841,131 @@ func StdlibAuditTimeDuration(x *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint64(pkt[8:16], uint64(d))
 	return ruraq.Pass
 }
+
+const (
+	rodataHex16       = "0123456789abcdef"
+	rodataStr17       = "0123456789abcdefX"
+	rodataNonPow2_200 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"
+)
+
+var (
+	rodataCRC256 = [256]uint32{
+		0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
+		0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91,
+		255: 0x2d02ef8d,
+	}
+	rodataInt16_64 = [64]int16{
+		0: -32768, 1: -1234, 2: -1, 3: 0, 4: 42, 31: -9999, 63: 32767,
+	}
+	rodataInt8_32 = [32]int8{
+		0: -128, 1: -1, 2: 0, 3: 1, 15: -42, 31: 127,
+	}
+	rodataUint64_16 = [16]uint64{
+		0: 0x0102030405060708, 1: 0xfedcba9876543210, 7: 0xdeadbeefcafebabe, 15: 0xffffffffffffffff,
+	}
+	rodataMutable32 = [32]uint32{1, 2, 3, 4}
+)
+
+func RodataConstIndexFold(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+	pkt[0] = rodataHex16[5]
+	return ruraq.Pass
+}
+
+func RodataStringAndUint32Array(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	idx := int(pkt[0])
+	var ch byte
+	if idx < len(rodataStr17) {
+		ch = rodataStr17[idx]
+	}
+	tbl := [64]uint32{0: 10, 1: 20, 2: 30, 63: 640}
+	v := tbl[pkt[1]&63]
+	pkt[4] = ch
+	pkt[8] = byte(v)
+	pkt[9] = byte(v >> 8)
+	pkt[10] = byte(v >> 16)
+	pkt[11] = byte(v >> 24)
+	return ruraq.Pass
+}
+
+func RodataMutableArrayNotFrozen(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	rodataMutable32[0] = binary.LittleEndian.Uint32(pkt[0:4])
+	binary.LittleEndian.PutUint32(pkt[4:8], rodataMutable32[pkt[0]&31])
+	return ruraq.Pass
+}
+
+func RodataHex16FastAndGeneral(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	fast := rodataHex16[pkt[0]&0xf]
+	dyn := int(int32(binary.LittleEndian.Uint32(pkt[4:8])))
+	var general byte = '?'
+	if dyn >= 0 && dyn < len(rodataHex16) {
+		general = rodataHex16[dyn]
+	}
+	pkt[8] = fast
+	pkt[9] = general
+	return ruraq.Pass
+}
+
+func RodataNonPow2SignedIndex(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	idx := int32(binary.LittleEndian.Uint32(pkt[0:4]))
+	var out byte = '!'
+	if idx >= 0 && idx < int32(len(rodataNonPow2_200)) {
+		out = rodataNonPow2_200[idx]
+	}
+	pkt[8] = out
+	return ruraq.Pass
+}
+
+func RodataUint32AndSignedArrays(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	u32 := rodataCRC256[pkt[0]]
+	i16 := int32(rodataInt16_64[pkt[1]&63])
+	i8 := int32(rodataInt8_32[pkt[2]&31])
+	binary.LittleEndian.PutUint32(pkt[8:12], u32)
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(i16))
+	binary.LittleEndian.PutUint32(pkt[16:20], uint32(i8))
+	return ruraq.Pass
+}
+
+func RodataUint64Array(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	v := rodataUint64_16[pkt[0]&15]
+	binary.LittleEndian.PutUint64(pkt[8:16], v)
+	return ruraq.Pass
+}
+
+func RodataLocalConstArray(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	tbl := [16]int16{0: -300, 1: -1, 2: 0, 3: 42, 15: 32000}
+	v := int32(tbl[pkt[0]&15])
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(v))
+	return ruraq.Pass
+}

@@ -6,11 +6,13 @@ package internal
 import (
 	"bytes"
 	"encoding/binary"
+	"go/types"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 )
 
 func TestKernel_Globals_PackageState(t *testing.T) {
@@ -313,5 +315,108 @@ func TestGlobalLayoutStoresNativeAddresses(t *testing.T) {
 	}
 	if !layout.hasUsedGlobals() {
 		t.Fatal("hasUsedGlobals() = false after marking a native global with a section")
+	}
+}
+
+func TestRodataBuilderDedupAlignAndEmpty(t *testing.T) {
+	empty := newRodataBuilder(nil)
+	if _, ok := empty.section(); ok {
+		t.Fatal("empty rodataBuilder unexpectedly emitted a .rodata section")
+	}
+
+	b := newRodataBuilder(nil)
+	off1, err := b.intern(1, []byte("0123456789abcdefX")) // 17 bytes
+	if err != nil || off1 != 0 {
+		t.Fatalf("intern(17-byte string) = (%d, %v), want (0, nil)", off1, err)
+	}
+	offDup, err := b.intern(1, []byte("0123456789abcdefX"))
+	if err != nil || offDup != off1 {
+		t.Fatalf("duplicate intern = (%d, %v), want (%d, nil)", offDup, err, off1)
+	}
+	arrBytes, align, ok := serializeRodataScalarArray(types.Typ[types.Uint32], make([]int64, 64), binary.LittleEndian)
+	if !ok || align != 4 || len(arrBytes) != 256 {
+		t.Fatalf("serializeRodataScalarArray([64]uint32) = (len=%d, align=%d, ok=%v), want (256, 4, true)", len(arrBytes), align, ok)
+	}
+	off2, err := b.intern(align, arrBytes)
+	if err != nil || off2 != 20 {
+		t.Fatalf("intern([64]uint32 after 17-byte string) = (%d, %v), want (20, nil)", off2, err)
+	}
+	sec, ok := b.section()
+	if !ok || sec.name != ".rodata" || sec.align != 4 || len(sec.data) != 276 {
+		t.Fatalf("rodata section = (%+v, %v), want name=.rodata align=4 len=276", sec, ok)
+	}
+}
+
+func TestRodataELFProperties(t *testing.T) {
+	// 1. Deduplication & instruction budget: 4 lookups into 256-byte pop8tab -> 256-byte .rodata, < 250 insns.
+	obj, err := testCompileObject("testdata/stdlib.go", "StdlibBitsOnesCount32", ebpf.XDP, &Options{License: "GPL"})
+	if err != nil {
+		t.Fatalf("compile StdlibBitsOnesCount32: %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+	if err != nil {
+		t.Fatalf("load StdlibBitsOnesCount32 spec: %v", err)
+	}
+	ro := spec.Maps[".rodata"]
+	if ro == nil || ro.ValueSize != 256 {
+		t.Fatalf("StdlibBitsOnesCount32 .rodata = %+v, want ValueSize=256", ro)
+	}
+	if insns := len(spec.Programs["StdlibBitsOnesCount32"].Instructions); insns >= 250 {
+		t.Fatalf("StdlibBitsOnesCount32 program.insns = %d, want < 250", insns)
+	}
+
+	// 2. Alignment: 17-byte string + [64]uint32 -> array at offset 20 and emits LDXW.
+	alignObj, err := testCompileObject("testdata/stdlib.go", "RodataStringAndUint32Array", ebpf.XDP, &Options{License: "GPL"})
+	if err != nil {
+		t.Fatalf("compile RodataStringAndUint32Array: %v", err)
+	}
+	alignSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(alignObj))
+	if err != nil {
+		t.Fatalf("load RodataStringAndUint32Array spec: %v", err)
+	}
+	if ro := alignSpec.Maps[".rodata"]; ro == nil || ro.ValueSize != 276 {
+		t.Fatalf("RodataStringAndUint32Array .rodata = %+v, want ValueSize=276 (17 + 3 pad + 256)", ro)
+	}
+	foundOffset20 := false
+	foundLDXW := false
+	for _, ins := range alignSpec.Programs["RodataStringAndUint32Array"].Instructions {
+		if ins.IsLoadFromMap() && ins.Reference() == ".rodata" && uint64(ins.Constant)>>32 == 20 {
+			foundOffset20 = true
+		}
+		if ins.OpCode.Class() == asm.LdXClass && ins.OpCode.Mode() == asm.MemMode && ins.OpCode.Size() == asm.Word {
+			foundLDXW = true
+		}
+	}
+	if !foundOffset20 || !foundLDXW {
+		t.Fatalf("RodataStringAndUint32Array foundOffset20=%v foundLDXW=%v, want both true", foundOffset20, foundLDXW)
+	}
+
+	// 3. Constant-index folding: constStr[5] folds to immediate with no .rodata map.
+	foldObj, err := testCompileObject("testdata/stdlib.go", "RodataConstIndexFold", ebpf.XDP, &Options{License: "GPL"})
+	if err != nil {
+		t.Fatalf("compile RodataConstIndexFold: %v", err)
+	}
+	foldSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(foldObj))
+	if err != nil {
+		t.Fatalf("load RodataConstIndexFold spec: %v", err)
+	}
+	if _, exists := foldSpec.Maps[".rodata"]; exists {
+		t.Fatalf("RodataConstIndexFold emitted unexpected .rodata map")
+	}
+
+	// 4. Mutability guard: written package-level [32]uint32 stays in .data, not .rodata.
+	mutObj, err := testCompileObject("testdata/stdlib.go", "RodataMutableArrayNotFrozen", ebpf.XDP, &Options{License: "GPL"})
+	if err != nil {
+		t.Fatalf("compile RodataMutableArrayNotFrozen: %v", err)
+	}
+	mutSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(mutObj))
+	if err != nil {
+		t.Fatalf("load RodataMutableArrayNotFrozen spec: %v", err)
+	}
+	if _, exists := mutSpec.Maps[".rodata"]; exists {
+		t.Fatalf("RodataMutableArrayNotFrozen placed mutable array in .rodata")
+	}
+	if mutSpec.Maps[".data"] == nil {
+		t.Fatalf("RodataMutableArrayNotFrozen missing expected .data map")
 	}
 }

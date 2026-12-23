@@ -203,6 +203,7 @@ type BackendConfig struct {
 	FunctionPlans  map[*FunctionIR]FunctionPlan
 	MapResources   map[string]mapResource
 	StringLiterals map[string]uint32
+	LocalRodata    *localRodataPlan
 	Analysis       *functionAnalysis
 	CollectMetrics bool
 	Async          *asyncCompilation
@@ -279,6 +280,7 @@ type backend struct {
 	stringStorageIR         map[ValueID]localStorage
 	byteSliceStorageIR      map[ValueID]localStorage
 	stringLiterals          map[string]uint32
+	localRodata             *localRodataPlan
 	missingStringLiteral    bool
 	stringIteratorsIR       map[*InstructionIR]stringIteratorStorage
 	goMapIteratorsIR        map[*InstructionIR]int16
@@ -658,6 +660,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		stringStorageIR:         make(map[ValueID]localStorage),
 		byteSliceStorageIR:      make(map[ValueID]localStorage),
 		stringLiterals:          stringLiterals,
+		localRodata:             cfg.LocalRodata,
 		stringIteratorsIR:       make(map[*InstructionIR]stringIteratorStorage),
 		goMapIteratorsIR:        make(map[*InstructionIR]int16),
 		goMapNextScratchIR:      make(map[*InstructionIR]int16),
@@ -1576,6 +1579,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.omittedIR[instructionIR] {
 					continue
 				}
+				if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
+					continue
+				}
 				allocationValue := b.irFunction.Value(instructionIR.ID)
 				_, capturedForAsync := async.capturedValues[allocationValue]
 				callbackAllocation := callbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.functionParameterIR)
@@ -1811,6 +1817,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				b.aggregatesIR[instructionIR.ID] = localStorage{offset: offset, size: layout.size}
 				resultStorageAllocated = true
 			} else if !resultStorageAllocated && isAggregateType(instructionIR.Type) {
+				if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
+					continue
+				}
 				size := int(sizes.Sizeof(instructionIR.Type))
 				alignment := int(sizes.Alignof(instructionIR.Type))
 				if size < 0 || alignment <= 0 || alignment > 8 {
@@ -4881,6 +4890,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		return nil
 	case IROpStore:
+		if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
+			return nil
+		}
 		if len(instructionIR.Args) != 2 {
 			return FormatError("store is missing its IR address or value")
 		}
@@ -4946,6 +4958,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		return FormatError("channel send has no nonblocking local-channel proof")
 	case IROpUnOp:
+		if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
+			return nil
+		}
 		if len(instructionIR.Args) != 1 {
 			return FormatError("unary operation has no IR operand")
 		}
@@ -4963,6 +4978,17 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			return b.emitNetipConstant(instructionIR, b.globals.netipValuesIR[operand.Global])
 		}
 
+		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpIndexAddr {
+			indexAddr := operand.Def
+			if b.localRodata != nil {
+				if tbl, ok := b.localRodata.readAddrs[indexAddr]; ok {
+					return b.lowerRodataTableLoadIR(instructionIR, tbl.offset, tbl.length, tbl.elemType, b.irFunction.Value(indexAddr.Args[1]))
+				}
+			}
+			if tbl, ok := b.globalRodataArrayForIndexAddr(indexAddr); ok {
+				return b.lowerRodataTableLoadIR(instructionIR, tbl.offset, tbl.length, tbl.elemType, b.irFunction.Value(indexAddr.Args[1]))
+			}
+		}
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr {
 			fieldIR := operand.Def
 			if access, kernel := b.analysis.kernelFieldsIR[fieldIR]; kernel {
@@ -5101,6 +5127,17 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpField:
 		return b.lowerFieldIR(instructionIR)
 	case IROpIndexAddr:
+		if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
+			return nil
+		}
+		if b.localRodata != nil {
+			if _, ok := b.localRodata.readAddrs[instructionIR]; ok {
+				return nil
+			}
+		}
+		if _, ok := b.globalRodataArrayForIndexAddr(instructionIR); ok {
+			return nil
+		}
 		if len(instructionIR.Args) == 2 {
 			indexed := b.irFunction.Value(instructionIR.Args[0])
 			if indexed != nil && isProgramArrayType(indexed.Type, b.packagePath) {
@@ -5109,6 +5146,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		return b.lowerIndexAddrIR(instructionIR)
 	case IROpIndex:
+		if b.localRodata != nil {
+			if tbl, ok := b.localRodata.readIndices[instructionIR]; ok {
+				return b.lowerRodataTableLoadIR(instructionIR, tbl.offset, tbl.length, tbl.elemType, b.irFunction.Value(instructionIR.Args[1]))
+			}
+		}
 		if len(instructionIR.Args) != 2 {
 			return FormatError("index operation has invalid IR operands")
 		}
