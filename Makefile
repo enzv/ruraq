@@ -92,7 +92,7 @@ check-spdx:
 	@set -eu; \
 	find . -type f -name '*.go' -not -name 'zbpf.go' -not -path './.git/*' -not -path './.build/*' -not -path './.artifacts/*' -not -path './www/public/*' -print | sort | while IFS= read -r file; do \
 		license='// SPDX-License-Identifier: Apache-2.0'; \
-		case "$$file" in ./internal/testdata/*.go) license='// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)' ;; esac; \
+		case "$$file" in ./internal/testdata/*.go|./internal/*/testdata/*.go|./cmd/*/testdata/*.go) license='// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)' ;; esac; \
 		line=1; \
 		case "$$(sed -n '1p' "$$file")" in '//go:build '*) line=3 ;; esac; \
 		actual_license=$$(sed -n "$${line}p" "$$file"); \
@@ -184,7 +184,7 @@ kernel kernel-experimental profile:
 	mkdir -p "$$bins" "$$cache"; \
 	: > "$$bins/manifest.txt"; \
 	idx=0; \
-	for pkg in $$($(GO) list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./internal ./examples/...); do \
+	for pkg in $$($(GO) list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./internal/... ./examples/...); do \
 		dir=$$($(GO) list -f '{{.Dir}}' "$$pkg"); \
 		idx=$$((idx + 1)); \
 		printf '%s %s %s\n' "$$idx" "$$pkg" "$$dir" >> "$$bins/manifest.txt"; \

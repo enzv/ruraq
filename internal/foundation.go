@@ -4,6 +4,8 @@
 package internal
 
 import (
+	"encoding/binary"
+	"go/types"
 	"io"
 	"log/slog"
 
@@ -13,6 +15,7 @@ import (
 
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/obj"
 )
 
 // Thin package-internal aliases bridging the extracted diag and isa packages
@@ -160,4 +163,81 @@ func scalarRegAttr() bpfRegAttr { return isa.ScalarRegAttr() }
 
 func pointerRegAttr(class VerifierPointerClass, off int32, offsetKnown bool, align uint8) bpfRegAttr {
 	return isa.PointerRegAttr(class, off, offsetKnown, align)
+}
+
+type (
+	ELFSectionInfo = obj.SectionInfo
+	ELFProgramInfo = obj.ProgramInfo
+	ELFMapInfo     = obj.MapInfo
+	ELFInspection  = obj.Inspection
+	SlogNote       = obj.SlogNote
+	SlogField      = obj.SlogField
+	SlogSite       = obj.SlogSite
+	rodataBuilder  = obj.RodataBuilder
+)
+
+func InspectELF(object []byte) (ELFInspection, error) { return obj.Inspect(object) }
+
+func ParseSlogSites(object []byte) ([]SlogSite, error) { return obj.ParseSlogSites(object) }
+
+func equalSlogSite(left, right SlogSite) bool { return obj.EqualSlogSite(left, right) }
+
+func encodeSlogNote(sites []SlogSite, byteOrder binary.ByteOrder) ([]byte, error) {
+	return obj.EncodeSlogNote(sites, byteOrder)
+}
+
+func newRodataBuilder(existing *objectDataSection) *rodataBuilder {
+	if existing == nil {
+		return obj.NewRodataBuilder(nil)
+	}
+	ds := toObjDataSection(*existing)
+	return obj.NewRodataBuilder(&ds)
+}
+
+func toObjDataSection(s objectDataSection) obj.DataSection {
+	vars := make([]obj.DataVariable, len(s.variables))
+	for i, v := range s.variables {
+		vars[i] = obj.DataVariable{Name: v.name, Offset: v.offset, Size: v.size, TypeName: v.typeName, Type: v.typ}
+	}
+	return obj.DataSection{
+		Name:      s.name,
+		Data:      s.data,
+		Size:      s.size,
+		Writable:  s.writable,
+		NoBits:    s.noBits,
+		Align:     s.align,
+		Variables: vars,
+	}
+}
+
+func fromObjDataSection(s obj.DataSection) objectDataSection {
+	vars := make([]objectDataVariable, len(s.Variables))
+	for i, v := range s.Variables {
+		vars[i] = objectDataVariable{name: v.Name, offset: v.Offset, size: v.Size, typeName: v.TypeName, typ: v.Type}
+	}
+	return objectDataSection{
+		name:      s.Name,
+		data:      s.Data,
+		size:      s.Size,
+		writable:  s.Writable,
+		noBits:    s.NoBits,
+		align:     s.Align,
+		variables: vars,
+	}
+}
+
+func rodataBuilderSection(b *rodataBuilder) (objectDataSection, bool) {
+	sec, ok := b.Section()
+	if !ok {
+		return objectDataSection{}, false
+	}
+	return fromObjDataSection(sec), true
+}
+
+func rodataScalarElementSize(typ types.Type) (uint8, bool) {
+	return obj.RodataScalarElementSize(typ)
+}
+
+func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder binary.ByteOrder) ([]byte, uint8, bool) {
+	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }

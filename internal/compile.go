@@ -1358,7 +1358,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	}
 	implicitBTF := implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.hasUsedGlobals())
 	var dataSections []objectDataSection
-	if rodataSec, hasRodata := rodata.section(); hasRodata {
+	if rodataSec, hasRodata := rodataBuilderSection(rodata); hasRodata {
 		if err := addObjectDataSectionMap(mapSpecs, resources, rodataSec); err != nil {
 			return nil, err
 		}

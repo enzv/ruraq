@@ -320,16 +320,16 @@ func TestGlobalLayoutStoresNativeAddresses(t *testing.T) {
 
 func TestRodataBuilderDedupAlignAndEmpty(t *testing.T) {
 	empty := newRodataBuilder(nil)
-	if _, ok := empty.section(); ok {
+	if _, ok := empty.Section(); ok {
 		t.Fatal("empty rodataBuilder unexpectedly emitted a .rodata section")
 	}
 
 	b := newRodataBuilder(nil)
-	off1, err := b.intern(1, []byte("0123456789abcdefX")) // 17 bytes
+	off1, err := b.Intern(1, []byte("0123456789abcdefX")) // 17 bytes
 	if err != nil || off1 != 0 {
 		t.Fatalf("intern(17-byte string) = (%d, %v), want (0, nil)", off1, err)
 	}
-	offDup, err := b.intern(1, []byte("0123456789abcdefX"))
+	offDup, err := b.Intern(1, []byte("0123456789abcdefX"))
 	if err != nil || offDup != off1 {
 		t.Fatalf("duplicate intern = (%d, %v), want (%d, nil)", offDup, err, off1)
 	}
@@ -337,12 +337,12 @@ func TestRodataBuilderDedupAlignAndEmpty(t *testing.T) {
 	if !ok || align != 4 || len(arrBytes) != 256 {
 		t.Fatalf("serializeRodataScalarArray([64]uint32) = (len=%d, align=%d, ok=%v), want (256, 4, true)", len(arrBytes), align, ok)
 	}
-	off2, err := b.intern(align, arrBytes)
+	off2, err := b.Intern(align, arrBytes)
 	if err != nil || off2 != 20 {
 		t.Fatalf("intern([64]uint32 after 17-byte string) = (%d, %v), want (20, nil)", off2, err)
 	}
-	sec, ok := b.section()
-	if !ok || sec.name != ".rodata" || sec.align != 4 || len(sec.data) != 276 {
+	sec, ok := b.Section()
+	if !ok || sec.Name != ".rodata" || sec.Align != 4 || len(sec.Data) != 276 {
 		t.Fatalf("rodata section = (%+v, %v), want name=.rodata align=4 len=276", sec, ok)
 	}
 }

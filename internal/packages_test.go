@@ -392,16 +392,31 @@ func recordKernelPackageELF(t *testing.T, fixtureName string, object PackageObje
 
 func materializeModule(t testing.TB, name string) string {
 	t.Helper()
-	archivePath := filepath.Join("testdata", name+".txt")
-	repoRootPath := ".."
-	data, err := os.ReadFile(archivePath)
-	if err != nil {
-		archivePath = filepath.Join("internal", "testdata", name+".txt")
-		repoRootPath = "."
-		data, err = os.ReadFile(archivePath)
-		if err != nil {
-			t.Fatalf("read module fixture %q: %v", archivePath, err)
+	candidates := []struct {
+		path string
+		root string
+	}{
+		{filepath.Join("testdata", name+".txt"), ".."},
+		{filepath.Join("obj", "testdata", name+".txtar"), ".."},
+		{filepath.Join("loader", "testdata", name+".txtar"), ".."},
+		{filepath.Join("check", "testdata", name+".txtar"), ".."},
+		{filepath.Join("internal", "testdata", name+".txt"), "."},
+		{filepath.Join("internal", "obj", "testdata", name+".txtar"), "."},
+		{filepath.Join("internal", "loader", "testdata", name+".txtar"), "."},
+		{filepath.Join("internal", "check", "testdata", name+".txtar"), "."},
+	}
+	var archivePath, repoRootPath string
+	var data []byte
+	var err error
+	for _, c := range candidates {
+		data, err = os.ReadFile(c.path)
+		if err == nil {
+			archivePath, repoRootPath = c.path, c.root
+			break
 		}
+	}
+	if err != nil {
+		t.Fatalf("read module fixture %q: %v", name, err)
 	}
 	archive := txtar.Parse(data)
 	if len(archive.Files) == 0 {

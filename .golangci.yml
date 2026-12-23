@@ -27,6 +27,52 @@ linters:
               desc: "use os or io instead"
             - pkg: github.com/pkg/errors
               desc: "use standard library errors and fmt.Errorf instead"
+        diag:
+          files:
+            - "**/internal/diag/**"
+          deny:
+            - pkg: ruraq.dev/internal
+              desc: "internal/diag must have zero internal dependencies"
+        isa:
+          files:
+            - "**/internal/isa/**"
+          deny:
+            - pkg: ruraq.dev/internal/obj
+              desc: "internal/isa must not depend on internal/obj"
+            - pkg: ruraq.dev/internal/mir
+              desc: "internal/isa must not depend on internal/mir"
+            - pkg: ruraq.dev/internal/loader
+              desc: "internal/isa must not depend on internal/loader"
+            - pkg: ruraq.dev/internal/check
+              desc: "internal/isa must not depend on internal/check"
+            - pkg: ruraq.dev/internal/bpf
+              desc: "internal/isa must not depend on internal/bpf"
+            - pkg: golang.org/x/tools/go/ssa
+              desc: "internal/isa must not depend on go/ssa"
+            - pkg: golang.org/x/tools/go/packages
+              desc: "internal/isa must not depend on go/packages"
+        obj:
+          files:
+            - "**/internal/obj/**"
+          deny:
+            - pkg: ruraq.dev/internal/mir
+              desc: "internal/obj must not depend on internal/mir"
+            - pkg: ruraq.dev/internal/loader
+              desc: "internal/obj must not depend on internal/loader"
+            - pkg: ruraq.dev/internal/check
+              desc: "internal/obj must not depend on internal/check"
+            - pkg: ruraq.dev/internal/bpf
+              desc: "internal/obj must not depend on internal/bpf"
+            - pkg: golang.org/x/tools/go/ssa
+              desc: "internal/obj must not depend on go/ssa"
+            - pkg: golang.org/x/tools/go/packages
+              desc: "internal/obj must not depend on go/packages"
+        testenv:
+          files:
+            - "**/internal/testenv/**"
+          deny:
+            - pkg: ruraq.dev/internal
+              desc: "internal/testenv must not depend on internal packages"
     errcheck:
       check-type-assertions: true
     gocritic:
@@ -53,7 +99,7 @@ linters:
   exclusions:
     generated: lax
     paths:
-      - ^internal/testdata/
+      - (^|/)testdata/
       - ^www/
     rules:
       - path: (_test\.go$|^internal/testenv/)

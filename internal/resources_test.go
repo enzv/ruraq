@@ -128,7 +128,7 @@ func TestCompileObjectMetricsMatchInstructionStream(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var info ELFProgramInfo
-			info.measureInstructions(test.instructions)
+			info.MeasureInstructions(test.instructions)
 			if info.RegisterMoves != test.moves || info.FramePointerLoads != test.loads || info.FramePointerStores != test.stores {
 				t.Errorf("moves, frame-pointer loads and stores = %d, %d, %d, want %d, %d, %d",
 					info.RegisterMoves, info.FramePointerLoads, info.FramePointerStores, test.moves, test.loads, test.stores)

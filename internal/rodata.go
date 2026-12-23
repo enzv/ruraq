@@ -26,114 +26,6 @@ type rodataKey struct {
 	bytes string
 }
 
-// rodataBuilder interns read-only constant strings and constant scalar arrays
-// into a single naturally aligned, content-addressed .rodata section.
-type rodataBuilder struct {
-	buf       []byte
-	maxAlign  uint64
-	offsets   map[rodataKey]uint32
-	variables []objectDataVariable
-}
-
-func newRodataBuilder(existing *objectDataSection) *rodataBuilder {
-	b := &rodataBuilder{
-		maxAlign: 1,
-		offsets:  make(map[rodataKey]uint32),
-	}
-	if existing != nil && len(existing.data) > 0 {
-		b.buf = append([]byte(nil), existing.data...)
-		if existing.align > b.maxAlign {
-			b.maxAlign = existing.align
-		}
-		b.variables = append([]objectDataVariable(nil), existing.variables...)
-	}
-	return b
-}
-
-func (b *rodataBuilder) intern(align uint8, raw []byte) (uint32, error) {
-	if align == 0 {
-		align = 1
-	}
-	payload := raw
-	if len(payload) == 0 {
-		payload = []byte{0}
-	}
-	key := rodataKey{align: align, bytes: string(payload)}
-	if offset, ok := b.offsets[key]; ok {
-		return offset, nil
-	}
-	if rem := len(b.buf) % int(align); rem != 0 {
-		b.buf = append(b.buf, make([]byte, int(align)-rem)...)
-	}
-	if uint64(len(b.buf)) > math.MaxUint32 || uint64(len(b.buf))+uint64(len(payload)) > math.MaxUint32 {
-		return 0, FormatError("ruraq: .rodata section exceeds the 32-bit BPF map value limit")
-	}
-	offset := uint32(len(b.buf))
-	b.buf = append(b.buf, payload...)
-	if uint64(align) > b.maxAlign {
-		b.maxAlign = uint64(align)
-	}
-	b.offsets[key] = offset
-	return offset, nil
-}
-
-func (b *rodataBuilder) section() (objectDataSection, bool) {
-	if b == nil || len(b.buf) == 0 {
-		return objectDataSection{}, false
-	}
-	return objectDataSection{
-		name:      ".rodata",
-		data:      b.buf,
-		size:      uint64(len(b.buf)),
-		align:     b.maxAlign,
-		variables: b.variables,
-	}, true
-}
-
-func rodataScalarElementSize(typ types.Type) (uint8, bool) {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	if !ok {
-		return 0, false
-	}
-	switch basic.Kind() {
-	case types.Int8, types.Uint8:
-		return 1, true
-	case types.Int16, types.Uint16:
-		return 2, true
-	case types.Int32, types.Uint32:
-		return 4, true
-	case types.Int64, types.Uint64:
-		return 8, true
-	default:
-		return 0, false
-	}
-}
-
-func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder binary.ByteOrder) ([]byte, uint8, bool) {
-	elemSize, ok := rodataScalarElementSize(elemType)
-	if !ok {
-		return nil, 0, false
-	}
-	if byteOrder == nil {
-		byteOrder = binary.LittleEndian
-	}
-	out := make([]byte, len(values)*int(elemSize))
-	for i, v := range values {
-		off := i * int(elemSize)
-		switch elemSize {
-		case 1:
-			out[off] = byte(v)
-		case 2:
-			byteOrder.PutUint16(out[off:off+2], uint16(v))
-		case 4:
-			byteOrder.PutUint32(out[off:off+4], uint32(v))
-		case 8:
-			byteOrder.PutUint64(out[off:off+8], uint64(v))
-		}
-	}
-	return out, elemSize, true
-}
-
 type localRodataArray struct {
 	offset   uint32
 	length   int64
@@ -435,7 +327,7 @@ func planLocalRodataArraysIR(module *ModuleIR, byteOrder binary.ByteOrder, rodat
 				if !ok {
 					continue
 				}
-				offset, err := rodata.intern(align, raw)
+				offset, err := rodata.Intern(align, raw)
 				if err != nil {
 					return nil, err
 				}

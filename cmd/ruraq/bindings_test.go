@@ -323,7 +323,7 @@ func Ingress(_ *ruraq.XDP) ruraq.Verdict {
 }
 
 func TestGeneratedSlogBindings(t *testing.T) {
-	archive, err := txtar.ParseFile(filepath.Join("..", "..", "internal", "testdata", "slog_bindings.txt"))
+	archive, err := txtar.ParseFile(filepath.Join("testdata", "slog_bindings.txtar"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestGeneratedSlogBindings(t *testing.T) {
 		}
 	}
 	if len(filter) == 0 {
-		t.Fatal("app/slog_bindings.go is missing from slog_bindings.txt")
+		t.Fatal("app/slog_bindings.go is missing from slog_bindings.txtar")
 	}
 	dir := buildModuleWithPath(t, "example.com/slogbind", map[string]string{"filter.go": string(filter)})
 	objects, err := compiler.CompilePackageELFs(dir, []string{"."}, "", &compiler.Options{License: "GPL"})

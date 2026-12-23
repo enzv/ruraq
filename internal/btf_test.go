@@ -218,7 +218,7 @@ func loadKernelProjectionFixture(t *testing.T) (*types.Package, *token.FileSet) 
 
 func loadKernelProjectionArchiveFixture(t *testing.T, name string) (*types.Package, *token.FileSet) {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", "kernel_projection_validation.txt"))
+	data, err := os.ReadFile(filepath.Join("obj", "testdata", "kernel_projection_validation.txtar"))
 	if err != nil {
 		t.Fatalf("read kernel projection fixtures: %v", err)
 	}

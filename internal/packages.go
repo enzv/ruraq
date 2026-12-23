@@ -8554,7 +8554,7 @@ func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]boo
 	sort.Strings(ordered)
 	offsets := make(map[string]uint32, len(ordered))
 	for _, literal := range ordered {
-		offset, err := rodata.intern(1, []byte(literal))
+		offset, err := rodata.Intern(1, []byte(literal))
 		if err != nil {
 			return nil, err
 		}
