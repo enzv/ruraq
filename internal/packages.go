@@ -4379,17 +4379,6 @@ func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.
 	return targets, true
 }
 
-func callTargetsFunction(call *ssa.Call, target *ssa.Function) bool {
-	if call == nil || target == nil {
-		return false
-	}
-	if call.Call.StaticCallee() == target {
-		return true
-	}
-	targets, resolved := resolveStaticFunctionCallTargets(call)
-	return resolved && containsFunction(targets, target)
-}
-
 // callbackClosureDoesNotEscape proves that a closure is passed only to a
 // synchronous function parameter whose closed call graph resolves back to
 // this exact closure target. The compiler may then keep pointer captures in
