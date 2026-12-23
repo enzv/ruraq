@@ -716,7 +716,7 @@ func planBinarySearchLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast
 	if objI == nil || objJ == nil || objI == objJ || !isInteger(objI.Type()) || !types.Identical(objI.Type(), objJ.Type()) {
 		return sourceLoopPlan{}, false
 	}
-	if len(loop.Body.List) != 2 {
+	if len(loop.Body.List) < 2 {
 		return sourceLoopPlan{}, false
 	}
 	midAssign, ok := loop.Body.List[0].(*ast.AssignStmt)
@@ -731,7 +731,13 @@ func planBinarySearchLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast
 	if midObj == nil || !isMidpointExpr(midAssign.Rhs[0], info, objI, objJ) {
 		return sourceLoopPlan{}, false
 	}
-	branch, ok := loop.Body.List[1].(*ast.IfStmt)
+	for _, midStmt := range loop.Body.List[1 : len(loop.Body.List)-1] {
+		if stmtAssignsObject(midStmt, info, objI) || stmtAssignsObject(midStmt, info, objJ) ||
+			stmtAssignsObject(midStmt, info, midObj) || stmtHasContinue(midStmt) {
+			return sourceLoopPlan{}, false
+		}
+	}
+	branch, ok := loop.Body.List[len(loop.Body.List)-1].(*ast.IfStmt)
 	if !ok || branch.Body == nil || branch.Else == nil {
 		return sourceLoopPlan{}, false
 	}
@@ -780,6 +786,57 @@ func planBinarySearchLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast
 		return sourceLoopPlan{maximumIterations: 65, hasStaticMaximum: true}, true
 	}
 	return sourceLoopPlan{}, false
+}
+
+func stmtAssignsObject(stmt ast.Stmt, info *types.Info, target types.Object) bool {
+	if stmt == nil || info == nil || target == nil {
+		return false
+	}
+	assigned := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if assigned {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				if id, ok := unparen(lhs).(*ast.Ident); ok && info.Uses[id] == target {
+					assigned = true
+					return false
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := unparen(s.X).(*ast.Ident); ok && info.Uses[id] == target {
+				assigned = true
+				return false
+			}
+		}
+		return true
+	})
+	return assigned
+}
+
+func stmtHasContinue(stmt ast.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			return false
+		case *ast.BranchStmt:
+			if s.Tok == token.CONTINUE {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func isMidpointExpr(expr ast.Expr, info *types.Info, objI, objJ types.Object) bool {

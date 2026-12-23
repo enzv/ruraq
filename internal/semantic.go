@@ -1550,8 +1550,62 @@ func isSentinelErrorPanicIR(fn *FunctionIR, inst *InstructionIR, packagePath str
 				return true
 			}
 		}
+		// Accept non-recovering constant-string precondition traps (e.g. invalid base)
+		// when the function has no defers, has at least one normal return path,
+		// and the panic is guarded by a scalar comparison (not a callback/yield).
+		if isStringType(arg.Type) && functionHasNormalReturnWithoutDeferIR(fn) && panicGuardedByPureComparisonIR(fn, inst) {
+			return true
+		}
 	}
 	return false
+}
+
+func panicGuardedByPureComparisonIR(fn *FunctionIR, inst *InstructionIR) bool {
+	if fn == nil || inst == nil || inst.Block == nil {
+		return false
+	}
+	// Walk immediate dominators looking for a branching IROpIf whose condition
+	// is a pure scalar comparison (IROpBinOp), excluding callback/yield results.
+	for cur := inst.Block; cur != nil && cur.Idom != nil; cur = cur.Idom {
+		dom := cur.Idom
+		if len(dom.Instructions) == 0 {
+			continue
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term == nil || term.Operation != IROpIf || len(term.Args) != 1 {
+			continue
+		}
+		cond := fn.Value(term.Args[0])
+		if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func functionHasNormalReturnWithoutDeferIR(fn *FunctionIR) bool {
+	if fn == nil || fn.Recover != nil {
+		return false
+	}
+	hasReturn := false
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, inst := range b.Instructions {
+			if inst == nil {
+				continue
+			}
+			switch inst.Operation {
+			case IROpDefer, IROpRunDefers:
+				return false
+			case IROpReturn:
+				hasReturn = true
+			}
+		}
+	}
+	return hasReturn
 }
 
 func isSentinelErrorPanicArgValueIR(fn *FunctionIR, value *ValueIR, packagePath string) bool {

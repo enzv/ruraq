@@ -163,13 +163,13 @@ func TestResolutionEscape(t *testing.T) {
 	}
 }
 
-func TestResolutionUnprovableStringSliceRejected(t *testing.T) {
-	_, err := testCompileFile("testdata/resolution.go", "ResolutionUnprovableStringSlice", ebpf.XDP)
-	if err == nil {
-		t.Fatal("expected unprovable string slice s[n:] without dominating n <= len(s) guard to be rejected")
+func TestResolutionUnprovableStringSliceRuntimeChecked(t *testing.T) {
+	prog, err := testCompileFile("testdata/resolution.go", "ResolutionUnprovableStringSlice", ebpf.XDP)
+	if err != nil {
+		t.Fatalf("expected runtime-checked string slice s[n:] to compile: %v", err)
 	}
-	if !strings.Contains(err.Error(), "string slice bounds") {
-		t.Fatalf("error = %q, want string slice bounds diagnostic", err.Error())
+	if prog == nil || len(prog.Instructions) == 0 {
+		t.Fatalf("expected non-empty program for runtime-checked string slice")
 	}
 }
 

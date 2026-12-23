@@ -3355,7 +3355,11 @@ func canInlineCalleeIR(caller, callee *FunctionIR, call *InstructionIR, callSite
 		return false
 	}
 	if calleeNeedsProvenanceInlineIR(caller, callee, call) {
-		if insns > maxInlineCalleeOps {
+		limit := maxInlineCalleeOps
+		if callee.Signature != nil && callee.Signature.Results().Len() > 1 {
+			limit = 512
+		}
+		if insns > limit {
 			return false
 		}
 	} else if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
@@ -3389,7 +3393,42 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 		}
 	}
 	if !crossOrGeneric && !hasGlobalSliceArg {
-		return false
+		// Still allow same-package callees that cannot cross the BPF subprogram
+		// ABI boundary: multi-return slice-returning callees (e.g. formatBits),
+		// non-scalar slice parameters (e.g. []CaseRange), and pointer returns
+		// (e.g. lookupCaseRange returning *CaseRange).
+		needsABIInline := false
+		if callee.Signature != nil {
+			res := callee.Signature.Results()
+			for i := range res.Len() {
+				rt := types.Unalias(res.At(i).Type()).Underlying()
+				if _, isSlice := rt.(*types.Slice); isSlice && res.Len() > 1 {
+					needsABIInline = true
+					break
+				}
+			}
+		}
+		if !needsABIInline {
+			for i, pID := range callee.Params {
+				if pv := callee.Value(pID); pv != nil && pv.Type != nil {
+					if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok && !isScalar(sl.Elem()) {
+						needsABIInline = true
+						break
+					}
+					if _, isPtr := types.Unalias(pv.Type).Underlying().(*types.Pointer); isPtr &&
+						call != nil && call.Call != nil && i < len(call.Call.Args) {
+						if av := caller.Value(call.Call.Args[i]); av != nil && av.Def != nil &&
+							(av.Def.Operation == IROpIndexAddr || av.Def.Operation == IROpPhi) {
+							needsABIInline = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !needsABIInline {
+			return false
+		}
 	}
 	returnsString := false
 	if callee.Signature != nil {
@@ -3397,7 +3436,10 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 		for i := range res.Len() {
 			rt := res.At(i).Type()
 			if _, ok := types.Unalias(rt).Underlying().(*types.Slice); ok {
-				return crossOrGeneric
+				return crossOrGeneric || res.Len() > 1
+			}
+			if _, ok := types.Unalias(rt).Underlying().(*types.Pointer); ok {
+				return true
 			}
 			if isStringType(rt) {
 				returnsString = true
@@ -3902,7 +3944,8 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 					continue
 				}
 				_, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice)
-				if (isStringType(av.Type) || isSlice) && tracesToLocal(arg, make(map[ValueID]bool)) {
+				_, isPtr := types.Unalias(av.Type).Underlying().(*types.Pointer)
+				if (isStringType(av.Type) || isSlice || isPtr) && tracesToLocal(arg, make(map[ValueID]bool)) {
 					return true
 				}
 			}
@@ -3961,7 +4004,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 				}
 			}
 		}
-		if calleeReturnsLocalBackingIR(callee) {
+		if res.Len() == 1 && calleeReturnsLocalBackingIR(callee) {
 			return false
 		}
 	}
@@ -4114,6 +4157,8 @@ func isInlineSafeReturnTypeIR(typ types.Type) bool {
 		info := u.Info()
 		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0
 	case *types.Slice:
+		return isInlineSafeReturnTypeIR(u.Elem())
+	case *types.Pointer:
 		return isInlineSafeReturnTypeIR(u.Elem())
 	case *types.Array:
 		return isInlineSafeReturnTypeIR(u.Elem())

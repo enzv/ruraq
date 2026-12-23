@@ -5026,6 +5026,7 @@ func populatePhiFactsIR(block *BlockIR, state flowStateIR, edgeStates map[*Block
 		}
 		var pointer pointerFactIR
 		pointerSet, pointerCompatible, allNonNil := false, true, true
+		nonNilEdges := 0
 		for _, edge := range instruction.PhiEdges {
 			edgeState, ok := edgeStates[edge.Pred]
 			if !ok {
@@ -5048,6 +5049,7 @@ func populatePhiFactsIR(block *BlockIR, state flowStateIR, edgeStates map[*Block
 				pointerCompatible = false
 				continue
 			}
+			nonNilEdges++
 			if !pointerSet {
 				pointer, pointerSet = fact, true
 			} else if merged, ok := joinPointerFactsIR(pointer, fact, widen); ok {
@@ -5059,7 +5061,8 @@ func populatePhiFactsIR(block *BlockIR, state flowStateIR, edgeStates map[*Block
 				allNonNil = false
 			}
 		}
-		if pointerSet && pointerCompatible && !widen {
+		if pointerSet && pointerCompatible && (!widen || nonNilEdges == 1) {
+			pointer.origin = value.ID
 			state.pointers[value.ID] = pointer
 			if allNonNil {
 				state.nonNil[value.ID] = true
@@ -5174,6 +5177,9 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 							pointer.offset = addExactOffset(pointer.offset, offsets[instruction.FieldIdx])
 							pointer.extent, pointer.alignment = sizes.Sizeof(field.Type()), gcd(pointer.alignment, int(sizes.Alignof(field.Type())))
 							state.pointers[value.ID] = pointer
+							if state.nonNil[baseID] || (pointer.origin != NoValue && state.nonNil[pointer.origin]) {
+								state.nonNil[value.ID] = true
+							}
 						}
 					}
 				}
@@ -5231,7 +5237,9 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					if element != nil {
 						stride := sizes.Sizeof(element)
 						indexRange := rangeOfValueIR(function, index.ID, state)
-						if indexRange.min == nil || indexRange.max == nil || indexRange.min.Sign() < 0 {
+						outOfAlloc := indexRange.min == nil || indexRange.max == nil || indexRange.min.Sign() < 0 ||
+							(pointer.allocationExtent > 0 && stride > 0 && indexRange.max.Cmp(big.NewInt(pointer.allocationExtent/stride)) >= 0)
+						if outOfAlloc {
 							if indRange, ok := rangeIndexInductionRangeIR(function, instruction, base.ID, index.ID, analysis, state); ok {
 								indexRange = indRange
 							} else if rtRange, ok := runtimeCheckedSliceIndexRangeIR(function, base.ID, index.ID, analysis); ok {
@@ -5241,6 +5249,9 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						pointer.offset = addExactRanges(pointer.offset, multiplyRange(indexRange, stride))
 						pointer.extent, pointer.alignment = stride, gcd(pointer.alignment, gcd(int(stride), int(sizes.Alignof(element))))
 						state.pointers[value.ID] = pointer
+						if state.nonNil[base.ID] || (pointer.origin != NoValue && state.nonNil[pointer.origin]) {
+							state.nonNil[value.ID] = true
+						}
 					}
 				}
 			}
@@ -6296,14 +6307,40 @@ func refineConditionIR(state *flowStateIR, id ValueID, truth bool) {
 	if leftConst && !rightConst {
 		op = reverseComparison(op)
 		leftID, rightID, left, right = rightID, leftID, right, left
+		leftConst, rightConst = rightConst, leftConst
+	}
+	propagateConvertRange := func(val *ValueIR, narrowed integerRange) {
+		if val == nil || val.Def == nil || val.Def.Operation != IROpConvert || len(val.Def.Args) != 1 {
+			return
+		}
+		src := function.Value(val.Def.Args[0])
+		if src == nil || !isInteger(src.Type) || !isInteger(val.Type) {
+			return
+		}
+		srcSigned, dstSigned := isSigned(src.Type), isSigned(val.Type)
+		srcWidth, dstWidth := scalarWidth(src.Type), scalarWidth(val.Type)
+		lossless := (srcSigned == dstSigned && dstWidth >= srcWidth) || (!srcSigned && dstSigned && dstWidth > srcWidth)
+		if !lossless {
+			return
+		}
+		cur := rangeOfValueIR(function, src.ID, *state)
+		merged := intersectRange(cur, narrowed)
+		if merged.min != nil && merged.max != nil && merged.min.Cmp(merged.max) <= 0 {
+			setRangeIR(*state, src, merged)
+		}
 	}
 	if rightConst && !leftConst {
 		newRange, _ := refineIntervals(rangeOfValueIR(function, leftID, *state), right, op)
-		setRangeIR(*state, function.Value(leftID), newRange)
+		lv := function.Value(leftID)
+		setRangeIR(*state, lv, newRange)
+		propagateConvertRange(lv, newRange)
 	} else if !leftConst && !rightConst {
 		newLeft, newRight := refineIntervals(left, right, op)
-		setRangeIR(*state, function.Value(leftID), newLeft)
-		setRangeIR(*state, function.Value(rightID), newRight)
+		lv, rv := function.Value(leftID), function.Value(rightID)
+		setRangeIR(*state, lv, newLeft)
+		setRangeIR(*state, rv, newRight)
+		propagateConvertRange(lv, newLeft)
+		propagateConvertRange(rv, newRight)
 	}
 }
 
@@ -6667,6 +6704,15 @@ func runtimeCheckedSliceIndexRangeIR(fn *FunctionIR, baseID, indexID ValueID, an
 		return integerRange{}, false
 	}
 	switch typ := types.Unalias(base.Type).Underlying().(type) {
+	case *types.Pointer:
+		arr, ok := types.Unalias(typ.Elem()).Underlying().(*types.Array)
+		if !ok || arr.Len() <= 0 || isConst {
+			return integerRange{}, false
+		}
+		if !valueDependsOnLoopPhiIR(fn, indexID, make(map[ValueID]bool)) {
+			return integerRange{}, false
+		}
+		return integerRange{min: new(big.Int), max: big.NewInt(arr.Len() - 1)}, true
 	case *types.Slice:
 		var maxLen int64
 		if _, info, ok := rodataSliceGlobalForValueIR(fn, base, analysis.globals); ok && info.length > 0 {
@@ -6709,6 +6755,43 @@ func runtimeCheckedSliceIndexRangeIR(fn *FunctionIR, baseID, indexID ValueID, an
 		}
 	}
 	return integerRange{}, false
+}
+
+func valueDependsOnLoopPhiIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
+	if fn == nil || id == NoValue || seen[id] {
+		return false
+	}
+	seen[id] = true
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return false
+	}
+	switch v.Def.Operation {
+	case IROpPhi:
+		// A loop-carried phi has at least one incoming edge from a block dominated
+		// by the phi's block (back-edge) or from a block with a higher index.
+		if v.Def.Block != nil {
+			for _, edge := range v.Def.PhiEdges {
+				for cur := edge.Pred; cur != nil; cur = cur.Idom {
+					if cur == v.Def.Block {
+						return true
+					}
+				}
+			}
+		}
+		for _, edge := range v.Def.PhiEdges {
+			if valueDependsOnLoopPhiIR(fn, edge.Value, seen) {
+				return true
+			}
+		}
+	case IROpBinOp, IROpUnOp, IROpConvert:
+		for _, arg := range v.Def.Args {
+			if valueDependsOnLoopPhiIR(fn, arg, seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rangeIndexInductionRangeIR proves the bounds of canonical forward range/for
@@ -7133,10 +7216,16 @@ func (analysis *functionAnalysis) rangeBeforeIR(instruction *InstructionIR, id V
 // provesNonZeroIR keeps the lowerer on IR identities while consulting the
 // frontend flow facts that still use source value keys internally.
 func (analysis *functionAnalysis) provesNonZeroIR(id ValueID, instruction *InstructionIR) bool {
-	if analysis == nil || analysis.irFunction == nil || instruction == nil {
+	return analysis.provesNonZeroSeenIR(id, instruction, make(map[ValueID]bool))
+}
+
+func (analysis *functionAnalysis) provesNonZeroSeenIR(id ValueID, instruction *InstructionIR, seen map[ValueID]bool) bool {
+	if analysis == nil || analysis.irFunction == nil || instruction == nil || id == NoValue || seen[id] {
 		return false
 	}
-	value := analysis.irFunction.Value(id)
+	seen[id] = true
+	fn := analysis.irFunction
+	value := fn.Value(id)
 	if value == nil {
 		return false
 	}
@@ -7147,8 +7236,32 @@ func (analysis *functionAnalysis) provesNonZeroIR(id ValueID, instruction *Instr
 	if state.nonZero[id] {
 		return true
 	}
-	valueRange := rangeOfValueIR(analysis.irFunction, id, state)
-	return valueRange.min != nil && valueRange.max != nil && (valueRange.min.Sign() > 0 || valueRange.max.Sign() < 0)
+	valueRange := rangeOfValueIR(fn, id, state)
+	if valueRange.min != nil && valueRange.max != nil && (valueRange.min.Sign() > 0 || valueRange.max.Sign() < 0) {
+		return true
+	}
+	if value.Def == nil {
+		return false
+	}
+	// Widening or same-width integer conversion preserves non-zero.
+	if value.Def.Operation == IROpConvert && len(value.Def.Args) == 1 && isInteger(value.Type) {
+		if src := fn.Value(value.Def.Args[0]); src != nil && isInteger(src.Type) && scalarWidth(value.Type) >= scalarWidth(src.Type) {
+			return analysis.provesNonZeroSeenIR(src.ID, instruction, seen)
+		}
+	}
+	// Right-shift of a normalized non-zero unsigned integer `(y << s) >> k` (k < width)
+	// where y is proven non-zero and s = LeadingZeros(y) preserves bit width-1-k.
+	if value.Def.Operation == IROpBinOp && value.Def.Token == token.SHR && len(value.Def.Args) == 2 && isInteger(value.Type) && !isSigned(value.Type) {
+		if k, ok := constantInt64IR(fn, value.Def.Args[1]); ok && k >= 0 && int(k) < scalarWidth(value.Type) {
+			if lhs := fn.Value(value.Def.Args[0]); lhs != nil && lhs.Def != nil &&
+				lhs.Def.Operation == IROpBinOp && lhs.Def.Token == token.SHL && len(lhs.Def.Args) == 2 {
+				if analysis.provesNonZeroSeenIR(lhs.Def.Args[0], instruction, seen) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // deriveStringParameterBoundsIR computes bounded string parameters from MIR

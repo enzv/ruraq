@@ -911,11 +911,68 @@ func rodataSliceElementModifiedIR(functions []*FunctionIR, target *GlobalIR) boo
 					continue
 				}
 				return true
+			case IROpPhi:
+				if sliceValueModified(fn, u.ID) {
+					return true
+				}
+			case IROpReturn:
+				retIdx := -1
+				for i, a := range u.Args {
+					if a == id {
+						retIdx = i
+						break
+					}
+				}
+				if retIdx < 0 {
+					return true
+				}
+				for _, caller := range functions {
+					if caller == nil {
+						continue
+					}
+					for _, blk := range caller.Blocks {
+						if blk == nil {
+							continue
+						}
+						for _, inst := range blk.Instructions {
+							if inst == nil || inst.Operation != IROpCall || inst.Call == nil {
+								continue
+							}
+							matchesCallee := inst.Call.StaticCallee == fn
+							for _, st := range inst.Call.StaticTargets {
+								if st == fn {
+									matchesCallee = true
+									break
+								}
+							}
+							if !matchesCallee {
+								continue
+							}
+							if len(u.Args) == 1 {
+								if sliceValueModified(caller, inst.ID) {
+									return true
+								}
+								continue
+							}
+							callVal := caller.Value(inst.ID)
+							if callVal == nil {
+								continue
+							}
+							for _, cu := range callVal.Users {
+								if cu != nil && cu.Operation == IROpExtract && cu.FieldIdx == retIdx {
+									if sliceValueModified(caller, cu.ID) {
+										return true
+									}
+								}
+							}
+						}
+					}
+				}
 			case IROpIndexAddr:
 				if len(u.Args) != 2 || u.Args[0] != id {
 					return true
 				}
-				if addrHasWriteUserIR(fn, u.ID, make(map[ValueID]bool)) {
+				if addrHasWriteUserIR(functions, fn, u.ID, make(map[ValueID]bool)) {
 					return true
 				}
 			default:
@@ -946,7 +1003,7 @@ func rodataSliceElementModifiedIR(functions []*FunctionIR, target *GlobalIR) boo
 	return false
 }
 
-func addrHasWriteUserIR(fn *FunctionIR, addrID ValueID, seen map[ValueID]bool) bool {
+func addrHasWriteUserIR(functions []*FunctionIR, fn *FunctionIR, addrID ValueID, seen map[ValueID]bool) bool {
 	if addrID == NoValue || seen[addrID] {
 		return false
 	}
@@ -967,12 +1024,87 @@ func addrHasWriteUserIR(fn *FunctionIR, addrID ValueID, seen map[ValueID]bool) b
 			return true
 		case IROpFieldAddr, IROpIndexAddr:
 			if len(u.Args) >= 1 && u.Args[0] == addrID {
-				if addrHasWriteUserIR(fn, u.ID, seen) {
+				if addrHasWriteUserIR(functions, fn, u.ID, seen) {
 					return true
 				}
 				continue
 			}
 			return true
+		case IROpBinOp:
+			if u.Token == token.EQL || u.Token == token.NEQ {
+				continue
+			}
+			return true
+		case IROpCall:
+			if u.Call != nil && u.Call.StaticCallee != nil && !u.Call.IsInvoke {
+				callee := u.Call.StaticCallee
+				for i, argID := range u.Call.Args {
+					if argID == addrID {
+						if i >= len(callee.Params) || addrHasWriteUserIR(functions, callee, callee.Params[i], make(map[ValueID]bool)) {
+							return true
+						}
+					}
+				}
+				continue
+			}
+			return true
+		case IROpPhi:
+			if addrHasWriteUserIR(functions, fn, u.ID, seen) {
+				return true
+			}
+		case IROpReturn:
+			retIdx := -1
+			for i, a := range u.Args {
+				if a == addrID {
+					retIdx = i
+					break
+				}
+			}
+			if retIdx < 0 {
+				return true
+			}
+			for _, caller := range functions {
+				if caller == nil {
+					continue
+				}
+				for _, blk := range caller.Blocks {
+					if blk == nil {
+						continue
+					}
+					for _, inst := range blk.Instructions {
+						if inst == nil || inst.Operation != IROpCall || inst.Call == nil {
+							continue
+						}
+						matchesCallee := inst.Call.StaticCallee == fn
+						for _, st := range inst.Call.StaticTargets {
+							if st == fn {
+								matchesCallee = true
+								break
+							}
+						}
+						if !matchesCallee {
+							continue
+						}
+						if len(u.Args) == 1 {
+							if addrHasWriteUserIR(functions, caller, inst.ID, make(map[ValueID]bool)) {
+								return true
+							}
+							continue
+						}
+						callVal := caller.Value(inst.ID)
+						if callVal == nil {
+							continue
+						}
+						for _, cu := range callVal.Users {
+							if cu != nil && cu.Operation == IROpExtract && cu.FieldIdx == retIdx {
+								if addrHasWriteUserIR(functions, caller, cu.ID, make(map[ValueID]bool)) {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
 		default:
 			return true
 		}
@@ -1346,6 +1478,20 @@ func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType 
 					plan.values[variable] = []byte(s)
 					plan.sliceLengths[variable] = int64(len(s))
 					return nil
+				}
+			}
+			if inner, ok := unparen(call.Args[0]).(*ast.CallExpr); ok && len(inner.Args) == 1 {
+				if isStringType(source.TypesInfo.TypeOf(inner)) {
+					if iv, ok := source.TypesInfo.Types[inner.Args[0]]; ok && iv.Value != nil && iv.Value.Kind() == constant.Int {
+						if r, ok := constant.Int64Val(iv.Value); ok {
+							s := string(rune(r))
+							if len(s) > 0 {
+								plan.values[variable] = []byte(s)
+								plan.sliceLengths[variable] = int64(len(s))
+								return nil
+							}
+						}
+					}
 				}
 			}
 		}
