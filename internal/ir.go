@@ -2322,7 +2322,7 @@ func sameType(left, right types.Type) bool {
 	if left == nil || right == nil {
 		return left == nil && right == nil
 	}
-	return types.Identical(left, right)
+	return types.Identical(left, right) || sameHydratedType(left, right, make(map[[2]types.Type]bool))
 }
 
 func verifyMemoryRefProofs(proofs moduleProofIndex, function *FunctionIR, instruction *InstructionIR, refs []MemoryRef, mode MemoryAccessMode) error {
@@ -4659,8 +4659,9 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 				removeSet[ext] = true
 				edges := multiReturns[ext.FieldIdx]
 				if len(edges) > 1 && edges[0].Value != NoValue {
-					phiArgs := make([]ValueID, len(edges))
-					for k, edge := range edges {
+					phiEdges := append([]PhiEdgeIR(nil), edges...)
+					phiArgs := make([]ValueID, len(phiEdges))
+					for k, edge := range phiEdges {
 						phiArgs[k] = edge.Value
 					}
 					phi := &InstructionIR{
@@ -4670,7 +4671,7 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 						Type:      ext.Type,
 						Position:  ext.Position,
 						Block:     afterBlock,
-						PhiEdges:  edges,
+						PhiEdges:  phiEdges,
 					}
 					phis = append(phis, phi)
 					if ev := caller.Value(ext.ID); ev != nil {
