@@ -6599,6 +6599,9 @@ func refineConditionIR(state *flowStateIR, id ValueID, truth bool) {
 		lv := function.Value(leftID)
 		setRangeIR(*state, lv, newRange)
 		propagateConvertRange(lv, newRange)
+		if newRange.min != nil && newRange.max != nil && (newRange.min.Sign() > 0 || newRange.max.Sign() < 0) {
+			state.nonZero[leftID] = true
+		}
 	} else if !leftConst && !rightConst {
 		newLeft, newRight := refineIntervals(left, right, op)
 		lv, rv := function.Value(leftID), function.Value(rightID)
@@ -6606,6 +6609,12 @@ func refineConditionIR(state *flowStateIR, id ValueID, truth bool) {
 		setRangeIR(*state, rv, newRight)
 		propagateConvertRange(lv, newLeft)
 		propagateConvertRange(rv, newRight)
+		if newLeft.min != nil && newLeft.max != nil && (newLeft.min.Sign() > 0 || newLeft.max.Sign() < 0) {
+			state.nonZero[leftID] = true
+		}
+		if newRight.min != nil && newRight.max != nil && (newRight.min.Sign() > 0 || newRight.max.Sign() < 0) {
+			state.nonZero[rightID] = true
+		}
 	}
 }
 
@@ -6974,7 +6983,13 @@ func runtimeCheckedSliceIndexRangeIR(fn *FunctionIR, baseID, indexID ValueID, an
 		if !ok || arr.Len() <= 0 || isConst {
 			return integerRange{}, false
 		}
-		if !valueDependsOnLoopPhiIR(fn, indexID, make(map[ValueID]bool)) {
+		isRodataArray := false
+		if base.Kind == ValGlobal && base.Global != nil && analysis.globals != nil {
+			if loc, ok := analysis.globals.addressIR(base.Global); ok && loc.section == ".rodata" {
+				isRodataArray = true
+			}
+		}
+		if !isRodataArray && !valueDependsOnLoopPhiIR(fn, indexID, make(map[ValueID]bool)) {
 			return integerRange{}, false
 		}
 		return integerRange{min: new(big.Int), max: big.NewInt(arr.Len() - 1)}, true

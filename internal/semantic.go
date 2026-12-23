@@ -1009,6 +1009,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectProof, "map lookup result is not checked against nil")
 			}
 			if !safeDereference && !isErrorType(instruction.Type) {
+				if _, reachable := analysis.stateBeforeIR[instruction]; !reachable {
+					return nil
+				}
 				return reject(rejectProof, "stack pointer dereference has no valid allocation and bounds proof")
 			}
 			if isChannelType(instruction.Type) {
@@ -1107,6 +1110,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 		}
 		if !analysis.indexProofsIR[instruction] {
+			if _, reachable := analysis.stateBeforeIR[instruction]; !reachable {
+				return nil
+			}
 			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
 		}
 		if len(instruction.Args) != 2 {
@@ -1125,6 +1131,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 		}
 		if !analysis.indexValueProofsIR[instruction] && !semanticExactStringIndexProvenIR(function, instruction, analysis) {
+			if _, reachable := analysis.stateBeforeIR[instruction]; !reachable {
+				return nil
+			}
 			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
 		}
 		if len(instruction.Args) != 2 {
