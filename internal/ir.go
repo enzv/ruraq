@@ -4210,13 +4210,57 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 	return false
 }
 
+// isTinyStringToScalarCalleeIR reports whether callee is a tiny pure function
+// taking a string parameter and returning a scalar (such as a keyword lookup
+// or predicate). Inlining avoids spilling stack-backed string pointers across
+// BPF subprogram call frames.
+func isTinyStringToScalarCalleeIR(callee *FunctionIR) bool {
+	if callee == nil || len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 ||
+		callee.Signature == nil || callee.Signature.Results().Len() != 1 || functionIRInsnCount(callee) > 32 {
+		return false
+	}
+	if !isInlineSafeScalarReturnTypeIR(callee.Signature.Results().At(0).Type()) {
+		return false
+	}
+	hasString := false
+	for _, pID := range callee.Params {
+		pv := callee.Value(pID)
+		if pv == nil {
+			return false
+		}
+		if isStringType(pv.Type) {
+			hasString = true
+		} else if !isInlineSafeNonSliceParamTypeIR(pv.Type) {
+			return false
+		}
+	}
+	if !hasString {
+		return false
+	}
+	for _, blk := range callee.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil {
+				continue
+			}
+			switch inst.Operation {
+			case IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
 	if !canInlineCalleeIR(module, caller, callee, call, callSiteCount, recursive, sizes) {
 		return false
 	}
 	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
 	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
-	stringHelper := isPureStringHelperCalleeIR(caller, callee)
+	stringHelper := isPureStringHelperCalleeIR(caller, callee) || isTinyStringToScalarCalleeIR(callee)
 	provenanceInline := calleeNeedsProvenanceInlineIR(module, caller, callee, call)
 	if caller.PkgPath != callee.PkgPath && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false

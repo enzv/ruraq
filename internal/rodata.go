@@ -698,12 +698,12 @@ func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodat
 	}
 
 	done := b.valueLabelIR(lookup.ID, "rodata_strmap_done")
-	if err := b.loadStringLength(key, asm.R2); err != nil {
-		return err
-	}
 	for _, length := range lengths {
 		nextLen := b.valueLabelIR(lookup.ID, fmt.Sprintf("rodata_strmap_len_%d", length))
-		b.emit(asm.JNE.Imm(asm.R2, int32(length), nextLen))
+		if err := b.loadStringLength(key, asm.R3); err != nil {
+			return err
+		}
+		b.emit(asm.JNE.Imm(asm.R3, int32(length), nextLen))
 		entries := byLen[length]
 		for idx, entry := range entries {
 			nextEntry := b.valueLabelIR(lookup.ID, fmt.Sprintf("rodata_strmap_l%d_e%d", length, idx))

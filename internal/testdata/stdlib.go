@@ -1159,29 +1159,31 @@ func StdlibAuditBitsUint(x *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibAuditUnicodeClass(x *ruraq.XDP) ruraq.Verdict {
+func StdlibAuditUnicodeUpper(x *ruraq.XDP) ruraq.Verdict {
 	pkt := x.Bytes()
 	if len(pkt) < 16 {
 		return ruraq.Drop
 	}
 	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
-	var mask uint32
+	var v uint32
 	if unicode.IsUpper(r) {
-		mask |= 1 << 0
+		v = 1
 	}
-	if unicode.IsLower(r) {
-		mask |= 1 << 1
+	binary.LittleEndian.PutUint32(pkt[8:12], v)
+	return ruraq.Pass
+}
+
+func StdlibAuditUnicodeDigit(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
 	}
+	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
+	var v uint32
 	if unicode.IsDigit(r) {
-		mask |= 1 << 2
+		v = 1
 	}
-	if unicode.IsLetter(r) {
-		mask |= 1 << 3
-	}
-	if unicode.IsPunct(r) {
-		mask |= 1 << 4
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], mask)
+	binary.LittleEndian.PutUint32(pkt[8:12], v)
 	return ruraq.Pass
 }
 

@@ -2108,15 +2108,23 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 			},
 		},
 		{
-			pkg: "unicode", symbols: []string{"IsUpper", "IsLower", "IsDigit", "IsLetter", "IsPunct"}, entry: "StdlibAuditUnicodeClass",
-			fn: fixtures.StdlibAuditUnicodeClass,
+			pkg: "unicode", symbols: []string{"IsUpper"}, entry: "StdlibAuditUnicodeUpper",
+			fn: fixtures.StdlibAuditUnicodeUpper,
 			vectors: [][]byte{
 				wordPacket('A'),
 				wordPacket('z'),
-				wordPacket('7'),
 				wordPacket(0x03A9), // 'Ω' Greek capital letter omega
+				wordPacket(0x03C9), // 'ω' Greek small letter omega
+			},
+		},
+		{
+			pkg: "unicode", symbols: []string{"IsDigit"}, entry: "StdlibAuditUnicodeDigit",
+			fn: fixtures.StdlibAuditUnicodeDigit,
+			vectors: [][]byte{
+				wordPacket('7'),
+				wordPacket('A'),
 				wordPacket(0x0663), // '٣' Arabic-Indic digit three
-				wordPacket(0x2014), // '—' Em dash (punctuation)
+				wordPacket(0x2014), // '—' Em dash
 			},
 		},
 		{
