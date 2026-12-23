@@ -1694,7 +1694,16 @@ func RecordStdlibAuditError(t *testing.T, key, errMsg string) {
 	t.Helper()
 	clean := strings.Join(strings.Fields(errMsg), " ")
 	if runes := []rune(clean); len(runes) > 160 {
-		clean = string(runes[:160])
+		if idx := strings.LastIndex(clean, "ruraq:"); idx > 0 {
+			tail := strings.TrimSpace(clean[idx:])
+			if tr := []rune(tail); len(tr) > 160 {
+				clean = string(tr[:160])
+			} else {
+				clean = tail
+			}
+		} else {
+			clean = string(runes[len(runes)-160:])
+		}
 	}
 	if clean != "" {
 		t.Attr(key, clean)

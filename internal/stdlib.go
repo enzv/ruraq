@@ -3435,11 +3435,29 @@ func validateByteAlgLeafCallIR(instruction *InstructionIR, analysis *functionAna
 	return validateByteSliceCallOp(instruction, leaf.op, analysis)
 }
 
+func isBoolToUint8Intrinsic(object *types.Func) bool {
+	if object == nil || object.Pkg() == nil || object.Pkg().Path() != "crypto/internal/constanttime" || object.Name() != "boolToUint8" {
+		return false
+	}
+	sig, ok := object.Type().(*types.Signature)
+	return ok && sig.Recv() == nil && sig.Params().Len() == 1 && sig.Results().Len() == 1 &&
+		isBool(sig.Params().At(0).Type()) && isInteger(sig.Results().At(0).Type())
+}
+
 func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *ExternalFunc) (bool, error) {
 	if callIR == nil || callIR.Call == nil || calleeExt == nil || callIR.Call.StaticCallee != nil {
 		return false, nil
 	}
 	switch callIR.Call.StaticResolution.contract {
+	case exactContractBoolToUint8:
+		if len(callIR.Call.Args) != 1 {
+			return true, FormatError("boolToUint8 intrinsic requires one argument")
+		}
+		if err := b.loadIR(callIR.Call.Args[0], asm.R0); err != nil {
+			return true, err
+		}
+		b.emit(asm.And.Imm32(asm.R0, 1))
+		return true, b.storeIR(callIR.ID, asm.R0)
 	case exactContractMathRandV2:
 		return true, b.lowerMathRandV2Call(callIR)
 	case exactContractTimeStdlib:

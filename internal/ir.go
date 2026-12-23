@@ -354,6 +354,8 @@ const (
 	exactContractUnsafe
 	// exactContractMathFloatBits binds math.Float32bits/Float64bits unsafe bit-reinterpretation leaves.
 	exactContractMathFloatBits
+	// exactContractBoolToUint8 binds Go 1.27's compiler-intrinsicifying crypto/internal/constanttime.boolToUint8.
+	exactContractBoolToUint8
 	// exactContractWriteString binds io.WriteString for *ruraq.KernelSocket (bpf_ksock_send leaf).
 	exactContractWriteString
 	// exactContractByteAlgLeaf binds bodyless Go assembly leaves in internal/bytealg.
@@ -390,6 +392,7 @@ func (r callResolution) isNonRetainingContract() bool {
 		exactContractSlog,
 		exactContractContextBackground,
 		exactContractMathFloatBits,
+		exactContractBoolToUint8,
 		exactContractByteAlgLeaf,
 		exactContractErrorsIs,
 		exactContractFNV,
@@ -441,6 +444,9 @@ func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody 
 	}
 	if isMathFloatBitsFunction(external.Object) {
 		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractMathFloatBits}
+	}
+	if isBoolToUint8Intrinsic(external.Object) {
+		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractBoolToUint8}
 	}
 	if isWriteString(external) {
 		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractWriteString}

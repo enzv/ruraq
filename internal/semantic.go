@@ -3320,6 +3320,14 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			return true, rejectProof, FormatError("errors.Is requires two error arguments")
 		}
 		return true, rejectProof, nil
+	case exactContractBoolToUint8:
+		if len(call.Args) != 1 {
+			return true, rejectProof, FormatError("boolToUint8 intrinsic requires one bool argument")
+		}
+		if arg := argument(0); arg == nil || !isBool(arg.Type) {
+			return true, rejectProof, FormatError("boolToUint8 intrinsic requires a bool operand")
+		}
+		return true, rejectProof, nil
 	case exactContractMathFloatBits:
 		argumentTypes := make([]types.Type, len(call.Args))
 		for index, id := range call.Args {

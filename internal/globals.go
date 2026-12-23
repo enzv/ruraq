@@ -225,6 +225,15 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		}
 		source := sources[object.Pkg()]
 		if source == nil || source.TypesInfo == nil || source.TypesSizes == nil {
+			if isScalar(object.Type()) && !modified[global] {
+				// Unhydrated immutable scalar global (e.g. purego zero-initialized scalar):
+				// zero-initialize in .rodata using root's TypesSizes.
+				sz := root.TypesSizes.Sizeof(object.Type())
+				al := int(root.TypesSizes.Alignof(object.Type()))
+				if sz > 0 && al > 0 && al <= 8 {
+					continue
+				}
+			}
 			return nil, globalSourceErrorIR(sources, global, fmt.Sprintf("ordinary package variable %s has no source and SSA metadata for package initialization", global.Name))
 		}
 		neededPackages[object.Pkg()] = true
@@ -389,9 +398,38 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			})
 		}
 	}
+	for global := range layout.usedIR {
+		if global == nil || global.Object == nil || !isScalar(global.Object.Type()) || modified[global] {
+			continue
+		}
+		if _, hasLoc := layout.locations[global]; hasLoc {
+			continue
+		}
+		if source := sources[global.Object.Pkg()]; source != nil && source.TypesInfo != nil && source.TypesSizes != nil {
+			continue
+		}
+		sz := root.TypesSizes.Sizeof(global.Object.Type())
+		al := int(root.TypesSizes.Alignof(global.Object.Type()))
+		if sz > 0 && al > 0 && al <= 8 {
+			initializers = append(initializers, globalInitializer{
+				global:                global,
+				object:                global.Object,
+				data:                  make([]byte, int(sz)),
+				size:                  int(sz),
+				align:                 al,
+				explicitlyInitialized: true,
+			})
+		}
+	}
 	sort.Slice(initializers, func(i, j int) bool {
 		leftSource := sources[initializers[i].object.Pkg()]
 		rightSource := sources[initializers[j].object.Pkg()]
+		if leftSource == nil || leftSource.Fset == nil || rightSource == nil || rightSource.Fset == nil {
+			if initializers[i].object.Pkg().Path() != initializers[j].object.Pkg().Path() {
+				return initializers[i].object.Pkg().Path() < initializers[j].object.Pkg().Path()
+			}
+			return initializers[i].object.Name() < initializers[j].object.Name()
+		}
 		left := leftSource.Fset.Position(initializers[i].object.Pos())
 		right := rightSource.Fset.Position(initializers[j].object.Pos())
 		if left.Filename != right.Filename {
@@ -1296,6 +1334,19 @@ func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType 
 				plan.values[variable] = append([]byte(nil), data...)
 				plan.sliceLengths[variable] = plan.sliceLengths[refVar]
 				return nil
+			}
+		}
+	}
+	// Handle []byte(constString) and []byte(string(constRune)) (e.g. bufio.errorRune).
+	if isByteType(elemType) {
+		if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 {
+			if tv, ok := source.TypesInfo.Types[call.Args[0]]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+				s := constant.StringVal(tv.Value)
+				if len(s) > 0 {
+					plan.values[variable] = []byte(s)
+					plan.sliceLengths[variable] = int64(len(s))
+					return nil
+				}
 			}
 		}
 	}
