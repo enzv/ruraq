@@ -110,30 +110,6 @@ type mapOperationContract struct {
 }
 
 var mapKindContracts = map[string]mapKindContract{
-	"HashMap": {
-		name: "HashMap", kind: ebpf.Hash, typeArgs: 2, capacityField: "MaxEntries",
-		allowKptr: true, allowDelete: true,
-	},
-	"Array": {
-		name: "Array", kind: ebpf.Array, typeArgs: 1, capacityField: "MaxEntries",
-		fixedUint32Key: true, allowKptr: true,
-	},
-	"PerCPUHashMap": {
-		name: "PerCPUHashMap", kind: ebpf.PerCPUHash, typeArgs: 2, capacityField: "MaxEntries",
-		allowDelete: true,
-	},
-	"PerCPUArray": {
-		name: "PerCPUArray", kind: ebpf.PerCPUArray, typeArgs: 1, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
-	"LRUHashMap": {
-		name: "LRUHashMap", kind: ebpf.LRUHash, typeArgs: 2, capacityField: "MaxEntries",
-		allowDelete: true,
-	},
-	"LRUPerCPUHashMap": {
-		name: "LRUPerCPUHashMap", kind: ebpf.LRUCPUHash, typeArgs: 2, capacityField: "MaxEntries",
-		allowDelete: true,
-	},
 	"LPMTrie": {
 		name: "LPMTrie", kind: ebpf.LPMTrie, typeArgs: 1, capacityField: "MaxEntries",
 		defaultFlags: bpfFlagNoPrealloc, allowDelete: true,
@@ -153,10 +129,6 @@ var mapKindContracts = map[string]mapKindContract{
 	"XSKMap": {
 		name: "XSKMap", kind: ebpf.XSKMap, typeArgs: 0, capacityField: "MaxEntries",
 		fixedUint32Key: true,
-	},
-	"Queue": {
-		name: "Queue", kind: ebpf.Queue, typeArgs: 1, capacityField: "MaxEntries",
-		keyless: true, omitBTFKey: true,
 	},
 	"Stack": {
 		name: "Stack", kind: ebpf.Stack, typeArgs: 1, capacityField: "MaxEntries",
@@ -181,30 +153,52 @@ var mapKindContracts = map[string]mapKindContract{
 	"SockHash": {
 		name: "SockHash", kind: ebpf.SockHash, typeArgs: 1, capacityField: "MaxEntries",
 	},
-	"ArrayOfHashMaps": {
-		name: "ArrayOfHashMaps", kind: ebpf.ArrayOfMaps, typeArgs: 2, capacityField: "MaxEntries",
-		fixedUint32Key: true, omitBTFValue: true,
-	},
-	"HashOfHashMaps": {
-		name: "HashOfHashMaps", kind: ebpf.HashOfMaps, typeArgs: 3, capacityField: "MaxEntries",
-		omitBTFValue: true,
-	},
-	"TaskStorage": {
-		name: "TaskStorage", kind: ebpf.TaskStorage, typeArgs: 1,
-		defaultFlags: bpfFlagNoPrealloc, omitMaxEntries: true, noCapacity: true,
-	},
 	"Arena": {
 		name: "Arena", kind: ebpf.Arena, capacityField: "MaxPages",
 		defaultFlags: bpfFlagMMapable, omitBTFKey: true, omitBTFValue: true,
 	},
-	"RingBuffer": {
-		name: "RingBuffer", kind: ebpf.RingBuf, typeArgs: 1, capacityField: "Size",
-		keyless: true, omitBTFKey: true, omitBTFValue: true,
-	},
-	"ProgramArray": {
-		name: "ProgramArray", kind: ebpf.ProgramArray, typeArgs: 1, capacityField: "MaxEntries",
-		fixedUint32Key: true,
-	},
+}
+
+func nativeMapKindContract(kind ebpf.MapType) (mapKindContract, bool) {
+	switch kind {
+	case ebpf.Hash:
+		return mapKindContract{name: "map", kind: ebpf.Hash, capacityField: "MaxEntries", allowKptr: true, allowDelete: true}, true
+	case ebpf.PerCPUHash:
+		return mapKindContract{name: "percpu map", kind: ebpf.PerCPUHash, capacityField: "MaxEntries", allowDelete: true}, true
+	case ebpf.LRUHash:
+		return mapKindContract{name: "lru map", kind: ebpf.LRUHash, capacityField: "MaxEntries", allowDelete: true}, true
+	case ebpf.LRUCPUHash:
+		return mapKindContract{name: "lru,percpu map", kind: ebpf.LRUCPUHash, capacityField: "MaxEntries", allowDelete: true}, true
+	case ebpf.Array:
+		return mapKindContract{name: "array", kind: ebpf.Array, fixedUint32Key: true, allowKptr: true, noCapacity: true}, true
+	case ebpf.PerCPUArray:
+		return mapKindContract{name: "percpu array", kind: ebpf.PerCPUArray, fixedUint32Key: true, noCapacity: true}, true
+	case ebpf.RingBuf:
+		return mapKindContract{name: "chan<-", kind: ebpf.RingBuf, capacityField: "Size", keyless: true, omitBTFKey: true, omitBTFValue: true}, true
+	case ebpf.Queue:
+		return mapKindContract{name: "chan", kind: ebpf.Queue, capacityField: "MaxEntries", keyless: true, omitBTFKey: true}, true
+	case ebpf.ProgramArray:
+		return mapKindContract{name: "program array", kind: ebpf.ProgramArray, fixedUint32Key: true, noCapacity: true}, true
+	case ebpf.ArrayOfMaps:
+		return mapKindContract{name: "array of maps", kind: ebpf.ArrayOfMaps, fixedUint32Key: true, omitBTFValue: true, noCapacity: true}, true
+	case ebpf.HashOfMaps:
+		return mapKindContract{name: "map of maps", kind: ebpf.HashOfMaps, capacityField: "MaxEntries", omitBTFValue: true}, true
+	case ebpf.TaskStorage:
+		return mapKindContract{name: "task storage", kind: ebpf.TaskStorage, defaultFlags: bpfFlagNoPrealloc, omitMaxEntries: true, noCapacity: true}, true
+	default:
+		return mapKindContract{}, false
+	}
+}
+
+func isKernelTaskPointerType(typ types.Type, ruraqPackagePath string) bool {
+	if typ == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(typ).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return isRURAQType(ptr.Elem(), ruraqPackagePath, "Task")
 }
 
 func resolveMapKind(named *types.Named, ruraqPackagePath string) (mapKindContract, bool) {
@@ -247,27 +241,20 @@ func resolveMapOperationSignature(functionName string, signature *types.Signatur
 		name = name[:bracket]
 	}
 	switch kindContract.name {
-	case "HashMap", "PerCPUHashMap", "LRUHashMap", "LRUPerCPUHashMap", "LPMTrie":
+	case "LPMTrie":
 		switch name {
 		case "Lookup", "Match":
-			return mapOperationContract{kind: kindContract, op: mapOpLookup, readsMap: true, needsKeyScratch: true, needsValueScratch: kindContract.kind == ebpf.LPMTrie, helper: asm.FnMapLookupElem}, true
+			return mapOperationContract{kind: kindContract, op: mapOpLookup, readsMap: true, needsKeyScratch: true, needsValueScratch: true, helper: asm.FnMapLookupElem}, true
 		case "Update":
 			return mapOperationContract{kind: kindContract, op: mapOpUpdate, writesMap: true, needsKeyScratch: true, needsValueScratch: true, helper: asm.FnMapUpdateElem}, true
 		case "Delete":
 			return mapOperationContract{kind: kindContract, op: mapOpDelete, writesMap: true, needsKeyScratch: true, helper: asm.FnMapDeleteElem}, true
 		}
-	case "Array", "PerCPUArray":
-		switch name {
-		case "Lookup":
-			return mapOperationContract{kind: kindContract, op: mapOpLookup, readsMap: true, needsKeyScratch: true, helper: asm.FnMapLookupElem}, true
-		case "Update":
-			return mapOperationContract{kind: kindContract, op: mapOpUpdate, writesMap: true, needsKeyScratch: true, needsValueScratch: true, helper: asm.FnMapUpdateElem}, true
-		}
 	case "DevMap", "DevMapHash", "CPUMap", "XSKMap":
 		if name == "Redirect" {
 			return mapOperationContract{kind: kindContract, op: mapOpRedirect, readsMap: true, helper: asm.FnRedirectMap}, true
 		}
-	case "Queue", "Stack":
+	case "Stack":
 		switch name {
 		case "Push":
 			return mapOperationContract{kind: kindContract, op: mapOpPush, writesMap: true, needsValueScratch: true, helper: asm.FnMapPushElem}, true
@@ -304,15 +291,6 @@ func resolveMapOperationSignature(functionName string, signature *types.Signatur
 			return mapOperationContract{kind: kindContract, op: mapOpSockRedirectSKB, readsMap: true, needsKeyScratch: true, helper: asm.FnSkRedirectHash}, true
 		case "RedirectMsg":
 			return mapOperationContract{kind: kindContract, op: mapOpSockRedirectMsg, readsMap: true, needsKeyScratch: true, helper: asm.FnMsgRedirectHash}, true
-		}
-	case "TaskStorage":
-		switch name {
-		case "Lookup":
-			return mapOperationContract{kind: kindContract, op: mapOpTaskStorageLookup, readsMap: true, helper: asm.FnTaskStorageGet}, true
-		case "LoadOrStore":
-			return mapOperationContract{kind: kindContract, op: mapOpTaskStorageLoadOrStore, readsMap: true, writesMap: true, needsValueScratch: true, helper: asm.FnTaskStorageGet}, true
-		case "Delete":
-			return mapOperationContract{kind: kindContract, op: mapOpTaskStorageDelete, writesMap: true, helper: asm.FnTaskStorageDelete}, true
 		}
 	case "Arena":
 		switch name {
@@ -419,42 +397,6 @@ func syncMutexFieldOffsets(typ types.Type, sizes types.Sizes) []int64 {
 	return walk(typ, 0)
 }
 
-func syncMutexMapValue(typ types.Type, packagePath string) (types.Type, bool) {
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok {
-		return nil, false
-	}
-	contract, ok := resolveMapKind(named, packagePath)
-	if !ok || contract.name != "HashMap" {
-		return nil, false
-	}
-	mapType, ok := types.Unalias(typ).Underlying().(*types.Map)
-	if !ok {
-		return nil, false
-	}
-	pointer, ok := types.Unalias(mapType.Elem()).Underlying().(*types.Pointer)
-	if !ok || syncMutexFieldCount(pointer.Elem(), make(map[types.Type]bool)) == 0 {
-		return nil, false
-	}
-	return pointer.Elem(), true
-}
-
-func syncMutexArrayElement(typ types.Type, packagePath string) (types.Type, bool) {
-	typ = types.Unalias(typ)
-	if pointer, ok := typ.(*types.Pointer); ok {
-		typ = types.Unalias(pointer.Elem())
-	}
-	named, ok := typ.(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath || named.Obj().Name() != "Array" {
-		return nil, false
-	}
-	slice, ok := named.Underlying().(*types.Slice)
-	if !ok || syncMutexFieldCount(slice.Elem(), make(map[types.Type]bool)) == 0 {
-		return nil, false
-	}
-	return slice.Elem(), true
-}
-
 func mapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
 	if call == nil {
 		return nil
@@ -465,6 +407,9 @@ func mapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
 func isMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 	if global == nil {
 		return false
+	}
+	if global.NativeMapKind != ebpf.UnspecifiedMap {
+		return true
 	}
 	if _, ok := globalKptrSlotType(global.Type, packagePath); ok {
 		return true
@@ -479,6 +424,310 @@ func isMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 	}
 	_, ok = resolveMapKind(named, packagePath)
 	return ok
+}
+
+func isMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath string) bool {
+	if object == nil {
+		return false
+	}
+	if _, ok := globalKptrSlotType(object.Type(), packagePath); ok {
+		return true
+	}
+	typ := types.Unalias(object.Type())
+	if named, ok := typ.(*types.Named); ok {
+		if _, ok := resolveMapKind(named, packagePath); ok {
+			return true
+		}
+	}
+	switch u := typ.(type) {
+	case *types.Map, *types.Chan:
+		return true
+	case *types.Array:
+		if u.Len() <= 0 {
+			return false
+		}
+		elem := types.Unalias(u.Elem())
+		if sig, ok := elem.(*types.Signature); ok && supportedProgramArraySignature(sig, packagePath) {
+			return true
+		}
+		if _, ok := elem.(*types.Map); ok {
+			return true
+		}
+		if pkg != nil && !varHasInitializer(object, pkg) {
+			return true
+		}
+		if pkg != nil {
+			if dirs, err := collectPackageMapDirectives(pkg, packagePath); err == nil {
+				if _, hasDir := dirs[object]; hasDir {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func varHasInitializer(object *types.Var, pkg *sourcePackage) bool {
+	if object == nil || pkg == nil {
+		return false
+	}
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, name := range vs.Names {
+					if pkg.TypesInfo.Defs[name] == object {
+						return len(vs.Values) != 0
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func channelQualifiesForBPFQueue(module *ModuleIR, global *GlobalIR, pkg *sourcePackage) bool {
+	if global == nil || global.Object == nil || pkg == nil {
+		return false
+	}
+	name := global.Name
+	if name == "" || len(name) > 15 || !validMapName(name) {
+		return false
+	}
+	// If the channel variable is nil, unbuffered, mutated in init, or aliased by
+	// another package variable, leave it to the spin-locked channel planner.
+	if !varHasInitializer(global.Object, pkg) && (global.MapDirective == nil || !global.MapDirective.hasMax) {
+		return false
+	}
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for idx, ident := range vs.Names {
+					if pkg.TypesInfo.Defs[ident] == global.Object {
+						if len(vs.Values) == 1 && (global.MapDirective == nil || !global.MapDirective.hasMax) {
+							if _, hasCap := resourceCapacity(vs.Values[0], pkg); !hasCap {
+								return false
+							}
+						}
+					} else if idx < len(vs.Values) {
+						if id, ok := ast.Unparen(vs.Values[idx]).(*ast.Ident); ok && pkg.TypesInfo.Uses[id] == global.Object {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	// Check the full package AST so every entry in the same package agrees on
+	// whether this channel is a BPF_MAP_TYPE_QUEUE or a spin-locked channel.
+	varUsesGlobal := func(expr ast.Expr) bool {
+		if expr == nil {
+			return false
+		}
+		id, ok := ast.Unparen(expr).(*ast.Ident)
+		return ok && pkg.TypesInfo.Uses[id] == global.Object
+	}
+	for _, file := range pkg.Syntax {
+		qualifies := true
+		ast.Inspect(file, func(n ast.Node) bool {
+			if !qualifies || n == nil {
+				return false
+			}
+			switch node := n.(type) {
+			case *ast.SelectStmt:
+				if node.Body == nil {
+					return true
+				}
+				usesThis := false
+				hasDefault := false
+				commCases := 0
+				for _, stmt := range node.Body.List {
+					cc, ok := stmt.(*ast.CommClause)
+					if !ok {
+						continue
+					}
+					if cc.Comm == nil {
+						hasDefault = true
+						continue
+					}
+					commCases++
+					switch c := cc.Comm.(type) {
+					case *ast.SendStmt:
+						if varUsesGlobal(c.Chan) {
+							usesThis = true
+						}
+					case *ast.ExprStmt:
+						if u, ok := c.X.(*ast.UnaryExpr); ok && u.Op == token.ARROW && varUsesGlobal(u.X) {
+							usesThis = true
+						}
+					case *ast.AssignStmt:
+						if len(c.Rhs) == 1 {
+							if u, ok := c.Rhs[0].(*ast.UnaryExpr); ok && u.Op == token.ARROW && varUsesGlobal(u.X) {
+								usesThis = true
+							}
+						}
+					}
+				}
+				if usesThis && (commCases > 1 || !hasDefault) {
+					qualifies = false
+					return false
+				}
+			case *ast.CallExpr:
+				if len(node.Args) == 1 && varUsesGlobal(node.Args[0]) {
+					if id, ok := node.Fun.(*ast.Ident); ok && (id.Name == "len" || id.Name == "cap" || id.Name == "close") {
+						qualifies = false
+						return false
+					}
+				}
+			}
+			return true
+		})
+		if !qualifies {
+			return false
+		}
+	}
+	// Check if any reachable IR uses multi-case/blocking select or len/cap/close on it.
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				switch inst.Operation {
+				case IROpSelect:
+					if inst.Select != nil && (len(inst.Select.States) > 1 || inst.Select.Blocking) {
+						for _, st := range inst.Select.States {
+							if g := resourceGlobalFromValueIR(fn, st.Chan, make(map[ValueID]bool)); g == global {
+								return false
+							}
+						}
+					}
+				case IROpCall:
+					if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap" || inst.Call.Builtin == "close") && len(inst.Call.Args) == 1 {
+						if g := resourceGlobalFromValueIR(fn, inst.Call.Args[0], make(map[ValueID]bool)); g == global {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, ruraqPackagePath string) error {
+	if module == nil {
+		return nil
+	}
+	directivesByPkg := make(map[*types.Package]map[*types.Var]mapDirectiveBinding)
+	for _, global := range module.Globals {
+		if global == nil || global.Object == nil {
+			continue
+		}
+		pkg := sources[global.Object.Pkg()]
+		if pkg != nil {
+			if _, loaded := directivesByPkg[global.Object.Pkg()]; !loaded {
+				dirs, err := collectPackageMapDirectives(pkg, ruraqPackagePath)
+				if err != nil {
+					return err
+				}
+				directivesByPkg[global.Object.Pkg()] = dirs
+			}
+			if dir, ok := directivesByPkg[global.Object.Pkg()][global.Object]; ok {
+				copyDir := dir
+				global.MapDirective = &copyDir
+			}
+		}
+		typ := types.Unalias(global.Object.Type())
+		switch u := typ.(type) {
+		case *types.Map:
+			switch {
+			case isKernelTaskPointerType(u.Key(), ruraqPackagePath):
+				global.NativeMapKind = ebpf.TaskStorage
+			case func() bool { _, ok := types.Unalias(u.Elem()).(*types.Map); return ok }():
+				global.NativeMapKind = ebpf.HashOfMaps
+			case global.MapDirective != nil && global.MapDirective.lru && global.MapDirective.perCPU:
+				global.NativeMapKind = ebpf.LRUCPUHash
+			case global.MapDirective != nil && global.MapDirective.lru:
+				global.NativeMapKind = ebpf.LRUHash
+			case global.MapDirective != nil && global.MapDirective.perCPU:
+				global.NativeMapKind = ebpf.PerCPUHash
+			default:
+				global.NativeMapKind = ebpf.Hash
+			}
+		case *types.Array:
+			if u.Len() <= 0 {
+				continue
+			}
+			elem := types.Unalias(u.Elem())
+			if sig, ok := elem.(*types.Signature); ok && supportedProgramArraySignature(sig, ruraqPackagePath) {
+				global.NativeMapKind = ebpf.ProgramArray
+			} else if _, ok := elem.(*types.Map); ok {
+				global.NativeMapKind = ebpf.ArrayOfMaps
+			} else if global.MapDirective != nil {
+				if global.MapDirective.perCPU {
+					global.NativeMapKind = ebpf.PerCPUArray
+				} else {
+					global.NativeMapKind = ebpf.Array
+				}
+			} else if pkg != nil && !varHasInitializer(global.Object, pkg) {
+				global.NativeMapKind = ebpf.Array
+			}
+		case *types.Chan:
+			if u.Dir() == types.SendOnly {
+				global.NativeMapKind = ebpf.RingBuf
+			} else if u.Dir() == types.SendRecv && channelQualifiesForBPFQueue(module, global, pkg) {
+				// Also check if another package in sources aliases this channel.
+				aliased := false
+				for _, otherPkg := range sources {
+					if otherPkg == nil || otherPkg == pkg {
+						continue
+					}
+					for _, file := range otherPkg.Syntax {
+						for _, decl := range file.Decls {
+							gen, ok := decl.(*ast.GenDecl)
+							if !ok || gen.Tok != token.VAR {
+								continue
+							}
+							for _, spec := range gen.Specs {
+								vs, ok := spec.(*ast.ValueSpec)
+								if !ok {
+									continue
+								}
+								for _, val := range vs.Values {
+									if sel, ok := ast.Unparen(val).(*ast.SelectorExpr); ok && otherPkg.TypesInfo.Uses[sel.Sel] == global.Object {
+										aliased = true
+									}
+								}
+							}
+						}
+					}
+				}
+				if !aliased {
+					global.NativeMapKind = ebpf.Queue
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func netipValueProvenIPv4IR(function *FunctionIR, id ValueID) bool {
@@ -582,7 +831,7 @@ func (compiler *Compiler) discoverMapsIR(module *ModuleIR, packageSources source
 					if !isMapDescriptorIR(global, ruraqPackagePath) {
 						continue
 					}
-					if kind, ok := mapResourceType(global.Type, ruraqPackagePath); ok && kind.kind == ebpf.RingBuf {
+					if kind, ok := mapResourceTypeForGlobal(global, ruraqPackagePath); ok && kind.kind == ebpf.RingBuf {
 						return nil, nil, reject("ruraq: cannot receive from a BPF ring buffer")
 					}
 				}
@@ -914,8 +1163,12 @@ func isProgramArrayType(typ types.Type, packagePath string) bool {
 	if pointer, ok := typ.Underlying().(*types.Pointer); ok {
 		typ = types.Unalias(pointer.Elem())
 	}
-	named, ok := typ.(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "ProgramArray"
+	arr, ok := typ.(*types.Array)
+	if !ok || arr.Len() <= 0 {
+		return false
+	}
+	sig, ok := types.Unalias(arr.Elem()).(*types.Signature)
+	return ok && supportedProgramArraySignature(sig, packagePath)
 }
 
 func supportedProgramArraySignature(signature *types.Signature, packagePath string) bool {
@@ -1037,16 +1290,28 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 			kptrElemType: elemType,
 		}, nil
 	}
-	named, ok := types.Unalias(object.Type()).(*types.Named)
-	if !ok {
-		return mapResource{}, mapError("ruraq: global %q is not a supported map declaration", global.Name)
-	}
-	contract, ok := resolveMapKind(named, ruraqPackagePath)
-	if !ok {
-		return mapResource{}, mapError("ruraq: global %q is not a supported eBPF map", global.Name)
-	}
-	if named.TypeArgs().Len() != contract.typeArgs {
-		return mapResource{}, mapError("ruraq: %s %q requires %d type arguments", contract.name, global.Name, contract.typeArgs)
+	var contract mapKindContract
+	var named *types.Named
+	isNative := global.NativeMapKind != ebpf.UnspecifiedMap
+	if isNative {
+		var ok bool
+		contract, ok = nativeMapKindContract(global.NativeMapKind)
+		if !ok {
+			return mapResource{}, mapError("ruraq: global %q is not a supported native eBPF map", global.Name)
+		}
+	} else {
+		var ok bool
+		named, ok = types.Unalias(object.Type()).(*types.Named)
+		if !ok {
+			return mapResource{}, mapError("ruraq: global %q is not a supported map declaration", global.Name)
+		}
+		contract, ok = resolveMapKind(named, ruraqPackagePath)
+		if !ok {
+			return mapResource{}, mapError("ruraq: global %q is not a supported eBPF map", global.Name)
+		}
+		if named.TypeArgs().Len() != contract.typeArgs {
+			return mapResource{}, mapError("ruraq: %s %q requires %d type arguments", contract.name, global.Name, contract.typeArgs)
+		}
 	}
 	resource := mapResource{
 		name:           global.Name,
@@ -1057,86 +1322,143 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		omitBTFValue:   contract.omitBTFValue,
 		omitMaxEntries: contract.omitMaxEntries,
 	}
-	if contract.kind == ebpf.ProgramArray {
-		functionType := named.TypeArgs().At(0)
-		signature, ok := types.Unalias(functionType).Underlying().(*types.Signature)
-		if !ok || !supportedProgramArraySignature(signature, ruraqPackagePath) {
-			return mapResource{}, mapError("ruraq: ProgramArray requires a supported ruraq entry-point function signature")
-		}
-	}
-	switch {
-	case contract.kind == ebpf.ProgramArray || contract.kind == ebpf.DevMap || contract.kind == ebpf.DevMapHash ||
-		contract.kind == ebpf.CPUMap || contract.kind == ebpf.XSKMap || contract.kind == ebpf.SockMap:
-		resource.keyType = types.Typ[types.Uint32]
-		resource.valueType = types.Typ[types.Uint32]
-	case contract.kind == ebpf.LPMTrie:
-		resource.keyType = lpmKeyType(16)
-		resource.valueType = named.TypeArgs().At(0)
-	case contract.kind == ebpf.SockHash:
-		resource.keyType = named.TypeArgs().At(0)
-		resource.valueType = types.Typ[types.Uint32]
-	case contract.kind == ebpf.StackTrace:
-		depth, err := mapCapacity(object, pkg, "Depth")
-		if err != nil {
-			return mapResource{}, err
-		}
-		if depth > 127 {
-			return mapResource{}, mapError("ruraq: StackTrace %q Depth %d exceeds maximum 127", global.Name, depth)
-		}
-		resource.keyType = types.Typ[types.Uint32]
-		resource.valueType = types.NewArray(types.Typ[types.Uint64], int64(depth))
-	case contract.kind == ebpf.ArrayOfMaps || contract.kind == ebpf.HashOfMaps:
-		var innerKeyType, innerValType types.Type
-		if contract.kind == ebpf.ArrayOfMaps {
+	if isNative {
+		typ := types.Unalias(object.Type())
+		switch contract.kind {
+		case ebpf.Hash, ebpf.PerCPUHash, ebpf.LRUHash, ebpf.LRUCPUHash:
+			m, ok := typ.(*types.Map)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a map", global.Name)
+			}
+			resource.keyType = m.Key()
+			resource.valueType = m.Elem()
+		case ebpf.Array, ebpf.PerCPUArray:
+			a, ok := typ.(*types.Array)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not an array", global.Name)
+			}
 			resource.keyType = types.Typ[types.Uint32]
-			innerKeyType = named.TypeArgs().At(0)
-			innerValType = named.TypeArgs().At(1)
-		} else {
+			resource.valueType = a.Elem()
+			resource.maxEntries = uint32(a.Len())
+		case ebpf.ProgramArray:
+			a, ok := typ.(*types.Array)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a program array", global.Name)
+			}
+			sig, ok := types.Unalias(a.Elem()).(*types.Signature)
+			if !ok || !supportedProgramArraySignature(sig, ruraqPackagePath) {
+				return mapResource{}, mapError("ruraq: program array requires a supported ruraq entry-point function signature")
+			}
+			resource.keyType = types.Typ[types.Uint32]
+			resource.valueType = types.Typ[types.Uint32]
+			resource.maxEntries = uint32(a.Len())
+		case ebpf.ArrayOfMaps, ebpf.HashOfMaps:
+			var innerMap *types.Map
+			if contract.kind == ebpf.ArrayOfMaps {
+				a, ok := typ.(*types.Array)
+				if !ok {
+					return mapResource{}, mapError("ruraq: global %q is not an array-of-maps", global.Name)
+				}
+				resource.keyType = types.Typ[types.Uint32]
+				resource.maxEntries = uint32(a.Len())
+				innerMap, ok = types.Unalias(a.Elem()).(*types.Map)
+				if !ok {
+					return mapResource{}, mapError("ruraq: global %q inner element is not a map", global.Name)
+				}
+			} else {
+				m, ok := typ.(*types.Map)
+				if !ok {
+					return mapResource{}, mapError("ruraq: global %q is not a hash-of-maps", global.Name)
+				}
+				resource.keyType = m.Key()
+				innerMap, ok = types.Unalias(m.Elem()).(*types.Map)
+				if !ok {
+					return mapResource{}, mapError("ruraq: global %q inner element is not a map", global.Name)
+				}
+			}
+			resource.valueType = types.Typ[types.Uint32]
+			innerKeyType := innerMap.Key()
+			innerValType := innerMap.Elem()
+			innerPtrVal := false
+			if ptr, ok := types.Unalias(innerValType).(*types.Pointer); ok {
+				innerPtrVal = true
+				innerValType = ptr.Elem()
+			}
+			if !isFixedLayoutBPFType(innerKeyType, make(map[types.Type]bool)) || !isFixedLayoutBPFType(innerValType, make(map[types.Type]bool)) {
+				return mapResource{}, mapError("ruraq: map-in-map %q inner map requires fixed-layout keys and values", global.Name)
+			}
+			innerKeySize := int(pkg.TypesSizes.Sizeof(innerKeyType))
+			innerValSize := int(pkg.TypesSizes.Sizeof(innerValType))
+			if innerKeySize <= 0 || innerKeySize > maxStackBytes || innerValSize <= 0 || innerValSize > maxStackBytes {
+				return mapResource{}, mapError("ruraq: map-in-map %q inner layout must be non-empty and fit in the %d-byte BPF stack", global.Name, maxStackBytes)
+			}
+			innerMax, err := innerMapCapacity(object, pkg)
+			if err != nil {
+				return mapResource{}, err
+			}
+			resource.innerMap = &mapResource{
+				name:         global.Name + "_inner",
+				kind:         ebpf.Hash,
+				sizes:        pkg.TypesSizes,
+				keyType:      innerKeyType,
+				valueType:    innerValType,
+				keySize:      innerKeySize,
+				valueSize:    innerValSize,
+				maxEntries:   innerMax,
+				pointerValue: innerPtrVal,
+			}
+		case ebpf.TaskStorage:
+			if err := validateTaskStorageCapacity(object, pkg); err != nil {
+				return mapResource{}, err
+			}
+			m, ok := typ.(*types.Map)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a task storage map", global.Name)
+			}
+			resource.keyType = types.Typ[types.Int32]
+			resource.valueType = m.Elem()
+		case ebpf.RingBuf, ebpf.Queue:
+			c, ok := typ.(*types.Chan)
+			if !ok {
+				return mapResource{}, mapError("ruraq: global %q is not a channel", global.Name)
+			}
+			resource.valueType = c.Elem()
+		}
+	} else {
+		switch {
+		case contract.kind == ebpf.DevMap || contract.kind == ebpf.DevMapHash ||
+			contract.kind == ebpf.CPUMap || contract.kind == ebpf.XSKMap || contract.kind == ebpf.SockMap:
+			resource.keyType = types.Typ[types.Uint32]
+			resource.valueType = types.Typ[types.Uint32]
+		case contract.kind == ebpf.LPMTrie:
+			resource.keyType = lpmKeyType(16)
+			resource.valueType = named.TypeArgs().At(0)
+		case contract.kind == ebpf.SockHash:
 			resource.keyType = named.TypeArgs().At(0)
-			innerKeyType = named.TypeArgs().At(1)
-			innerValType = named.TypeArgs().At(2)
+			resource.valueType = types.Typ[types.Uint32]
+		case contract.kind == ebpf.StackTrace:
+			depth, err := mapCapacity(object, pkg, "Depth")
+			if err != nil {
+				return mapResource{}, err
+			}
+			if depth > 127 {
+				return mapResource{}, mapError("ruraq: StackTrace %q Depth %d exceeds maximum 127", global.Name, depth)
+			}
+			resource.keyType = types.Typ[types.Uint32]
+			resource.valueType = types.NewArray(types.Typ[types.Uint64], int64(depth))
+		case contract.kind == ebpf.PerfEventArray:
+			resource.keyType = types.Typ[types.Uint32]
+			resource.valueType = types.Typ[types.Uint32]
+			resource.eventType = named.TypeArgs().At(0)
+		case contract.fixedUint32Key:
+			resource.keyType = types.Typ[types.Uint32]
+			resource.valueType = named.TypeArgs().At(0)
+		case contract.typeArgs == 2:
+			resource.keyType = named.TypeArgs().At(0)
+			resource.valueType = named.TypeArgs().At(1)
+		case contract.typeArgs == 1:
+			resource.valueType = named.TypeArgs().At(0)
 		}
-		resource.valueType = types.Typ[types.Uint32]
-		if !isFixedLayoutBPFType(innerKeyType, make(map[types.Type]bool)) || !isFixedLayoutBPFType(innerValType, make(map[types.Type]bool)) {
-			return mapResource{}, mapError("ruraq: map-in-map %q inner HashMap requires fixed-layout keys and values", global.Name)
-		}
-		innerKeySize := int(pkg.TypesSizes.Sizeof(innerKeyType))
-		innerValSize := int(pkg.TypesSizes.Sizeof(innerValType))
-		if innerKeySize <= 0 || innerKeySize > maxStackBytes || innerValSize <= 0 || innerValSize > maxStackBytes {
-			return mapResource{}, mapError("ruraq: map-in-map %q inner layout must be non-empty and fit in the %d-byte BPF stack", global.Name, maxStackBytes)
-		}
-		innerMax, err := innerMapCapacity(object, pkg)
-		if err != nil {
-			return mapResource{}, err
-		}
-		resource.innerMap = &mapResource{
-			name:       global.Name + "_inner",
-			kind:       ebpf.Hash,
-			sizes:      pkg.TypesSizes,
-			keyType:    innerKeyType,
-			valueType:  innerValType,
-			keySize:    innerKeySize,
-			valueSize:  innerValSize,
-			maxEntries: innerMax,
-		}
-	case contract.kind == ebpf.TaskStorage:
-		if err := validateTaskStorageCapacity(object, pkg); err != nil {
-			return mapResource{}, err
-		}
-		resource.keyType = types.Typ[types.Int32]
-		resource.valueType = named.TypeArgs().At(0)
-	case contract.kind == ebpf.PerfEventArray:
-		resource.keyType = types.Typ[types.Uint32]
-		resource.valueType = types.Typ[types.Uint32]
-		resource.eventType = named.TypeArgs().At(0)
-	case contract.fixedUint32Key:
-		resource.keyType = types.Typ[types.Uint32]
-		resource.valueType = named.TypeArgs().At(0)
-	case contract.typeArgs == 2:
-		resource.keyType = named.TypeArgs().At(0)
-		resource.valueType = named.TypeArgs().At(1)
-	case contract.typeArgs == 1:
-		resource.valueType = named.TypeArgs().At(0)
 	}
 	if resource.valueType != nil {
 		mutexType := resource.valueType
@@ -1150,8 +1472,9 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	}
 	if resource.valueType != nil {
 		if pointer, ok := types.Unalias(resource.valueType).Underlying().(*types.Pointer); ok &&
-			resource.kind == ebpf.Hash &&
-			syncMutexFieldCount(pointer.Elem(), make(map[types.Type]bool)) != 0 {
+			(resource.kind == ebpf.Hash || resource.kind == ebpf.LRUHash ||
+				resource.kind == ebpf.PerCPUHash || resource.kind == ebpf.LRUCPUHash ||
+				resource.kind == ebpf.TaskStorage) {
 			resource.pointerValue = true
 			resource.valueType = pointer.Elem()
 		}
@@ -1228,9 +1551,15 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	}
 
 	if !contract.noCapacity {
-		maxEntries, err := mapCapacity(object, pkg, contract.capacityField)
-		if err != nil {
-			return mapResource{}, err
+		var maxEntries uint32
+		if global.MapDirective != nil && global.MapDirective.hasMax {
+			maxEntries = global.MapDirective.maxVal
+		} else {
+			var err error
+			maxEntries, err = mapCapacity(object, pkg, contract.capacityField)
+			if err != nil {
+				return mapResource{}, err
+			}
 		}
 		if resource.kind == ebpf.Arena && uint64(maxEntries) > maxArenaPages {
 			return mapResource{}, mapError("ruraq: Arena MaxPages must not exceed %d to keep the arena within the 4 GiB virtual range for supported page sizes", maxArenaPages)
@@ -1608,6 +1937,19 @@ func (b *backend) materializeMapCallOperandIR(call *InstructionIR, index int, ta
 		return FormatError("map method call has an invalid MIR operand")
 	}
 	return b.materializeMapOperandIR(call.Call.Args[index], targetType, dstOffset)
+}
+
+func (b *backend) materializePointerMapValueIR(value ValueID, elemType types.Type, elemSize int, dstOffset int16) error {
+	b.zeroMemory(dstOffset, elemSize)
+	if err := b.loadIR(value, asm.R1); err != nil {
+		return err
+	}
+	if isScalar(elemType) {
+		size := asmSize(elemSize)
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, size), asm.StoreMem(asm.R10, dstOffset, asm.R0, size))
+		return nil
+	}
+	return b.copyCanonicalFields(elemType, asm.R1, 0, dstOffset)
 }
 
 func (b *backend) mapResourceForCallIR(call *InstructionIR) (mapResource, bool) {
@@ -2197,8 +2539,91 @@ func mapResourceType(t types.Type, path string) (mapKindContract, bool) {
 	if pointer, ok := t.(*types.Pointer); ok {
 		t = types.Unalias(pointer.Elem())
 	}
-	named, _ := t.(*types.Named)
-	return resolveMapKind(named, path)
+	if named, ok := t.(*types.Named); ok {
+		if contract, ok := resolveMapKind(named, path); ok {
+			return contract, true
+		}
+	}
+	switch u := t.(type) {
+	case *types.Map:
+		if isKernelTaskPointerType(u.Key(), path) {
+			return nativeMapKindContract(ebpf.TaskStorage)
+		}
+		if _, isInner := types.Unalias(u.Elem()).(*types.Map); isInner {
+			return nativeMapKindContract(ebpf.HashOfMaps)
+		}
+	case *types.Array:
+		if u.Len() > 0 {
+			elem := types.Unalias(u.Elem())
+			if sig, ok := elem.(*types.Signature); ok && supportedProgramArraySignature(sig, path) {
+				return nativeMapKindContract(ebpf.ProgramArray)
+			}
+			if _, ok := elem.(*types.Map); ok {
+				return nativeMapKindContract(ebpf.ArrayOfMaps)
+			}
+		}
+	case *types.Chan:
+		if u.Dir() == types.SendOnly {
+			return nativeMapKindContract(ebpf.RingBuf)
+		}
+	}
+	return mapKindContract{}, false
+}
+
+func mapResourceTypeForGlobal(global *GlobalIR, path string) (mapKindContract, bool) {
+	if global == nil {
+		return mapKindContract{}, false
+	}
+	if global.NativeMapKind != ebpf.UnspecifiedMap {
+		return nativeMapKindContract(global.NativeMapKind)
+	}
+	return mapResourceType(global.Type, path)
+}
+
+func isMapPointerValueGlobal(global *GlobalIR, path string) bool {
+	if global == nil || global.Object == nil {
+		return false
+	}
+	m, ok := types.Unalias(global.Object.Type()).(*types.Map)
+	if !ok {
+		return false
+	}
+	if _, isInner := types.Unalias(m.Elem()).(*types.Map); isInner {
+		return false
+	}
+	_, isPtr := types.Unalias(m.Elem()).(*types.Pointer)
+	return isPtr
+}
+
+func isLocalStackValuePointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
+	if fn == nil || id == NoValue || seen[id] {
+		return false
+	}
+	seen[id] = true
+	defer delete(seen, id)
+	val := fn.Value(id)
+	if val == nil || val.Def == nil {
+		return false
+	}
+	inst := val.Def
+	switch inst.Operation {
+	case IROpAlloc:
+		return true
+	case IROpChangeType, IROpConvert, IROpMultiConvert:
+		return len(inst.Args) == 1 && isLocalStackValuePointerIR(fn, inst.Args[0], seen)
+	case IROpPhi:
+		if len(inst.Args) == 0 {
+			return false
+		}
+		for _, arg := range inst.Args {
+			if !isLocalStackValuePointerIR(fn, arg, seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*persistentResourcePlan, error) {
@@ -2301,6 +2726,15 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 						}
 						continue
 					}
+					if instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
+						if global := resourceFor(fn, instruction.Call.Args[0]); global != nil {
+							if kind, ok := mapResourceTypeForGlobal(global, path); ok &&
+								kind.kind != ebpf.Array && kind.kind != ebpf.PerCPUArray && kind.kind != ebpf.ProgramArray {
+								return nil, reject(fn, instruction, "len is unsupported for persistent BPF maps")
+							}
+						}
+						continue
+					}
 					if instruction.Call.Builtin == "delete" {
 						if global := resourceFor(fn, instruction.Call.Args[0]); global != nil {
 							if mapInstructionBaseIsOuterIR(fn, instruction, path) {
@@ -2321,6 +2755,23 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 						}
 					}
 				case IROpLookup, IROpMapUpdate, IROpIndexAddr, IROpSend, IROpSelect, IROpUnOp:
+					if instruction.Operation == IROpUnOp {
+						if instruction.Token != token.MUL || len(instruction.Args) == 0 {
+							continue
+						}
+						addrVal := fn.Value(instruction.Args[0])
+						if addrVal == nil {
+							continue
+						}
+						// Only claim pointer dereferences of a package-level map global
+						// itself or of a persistent array IndexAddr (not *p on a map[K]*V
+						// lookup result, which lowers as a normal map-value pointer load).
+						isGlobalMapLoad := addrVal.Kind == ValGlobal && isMapDescriptorIR(addrVal.Global, path)
+						isArrayIndexLoad := addrVal.Def != nil && addrVal.Def.Operation == IROpIndexAddr && len(addrVal.Def.Args) > 0 && resourceFor(fn, addrVal.Def.Args[0]) != nil
+						if !isGlobalMapLoad && !isArrayIndexLoad {
+							continue
+						}
+					}
 					base := mapInstructionBaseIR(fn, instruction)
 					if persistentMapPhiHasDistinctIdentitiesIR(fn, base, path) {
 						return nil, reject(fn, instruction, "map operation combines distinct identities across phi values")
@@ -2329,14 +2780,23 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 					if !isMapDescriptorIR(global, path) {
 						continue
 					}
-					if kind, ok := mapResourceType(global.Type, path); ok && (kind.kind == ebpf.ArrayOfMaps || kind.kind == ebpf.HashOfMaps) {
+					if kind, ok := mapResourceTypeForGlobal(global, path); ok && (kind.kind == ebpf.ArrayOfMaps || kind.kind == ebpf.HashOfMaps) {
 						if mapInstructionBaseIsOuterIR(fn, instruction, path) && (instruction.Operation == IROpMapUpdate || instruction.Operation == IROpStore) {
 							return nil, reject(fn, instruction, "map-of-maps outer entries can only be updated from userspace")
 						}
 					}
-					if kind, ok := mapResourceType(global.Type, path); ok && kind.kind == ebpf.TaskStorage {
+					if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.kind == ebpf.TaskStorage {
 						if key := taskStorageKeyIR(instruction); key != NoValue && staticallyNilResourceKeyIR(fn, key, make(map[ValueID]bool)) {
 							return nil, reject(fn, instruction, "TaskStorage key must be a trusted, non-nil *Task")
+						}
+					}
+					if instruction.Operation == IROpMapUpdate && len(instruction.Args) >= 3 && isMapPointerValueGlobal(global, path) {
+						valArg := instruction.Args[2]
+						if staticallyNilResourceKeyIR(fn, valArg, make(map[ValueID]bool)) {
+							return nil, reject(fn, instruction, "cannot store nil into BPF map pointer value; use delete(m, k)")
+						}
+						if !isLocalStackValuePointerIR(fn, valArg, make(map[ValueID]bool)) {
+							return nil, reject(fn, instruction, "BPF map pointer value update requires a local value address (&V{...}); cannot store map, global, or non-stack pointers")
 						}
 					}
 					plan.operationsIR[instruction] = global
@@ -2458,7 +2918,7 @@ func (p *persistentResourcePlan) markInnerOperationIR(function *FunctionIR, inst
 	if p == nil || function == nil || instruction == nil || base == NoValue || global == nil {
 		return
 	}
-	outer, ok := mapResourceType(global.Type, p.packagePath)
+	outer, ok := mapResourceTypeForGlobal(global, p.packagePath)
 	if !ok || (outer.kind != ebpf.ArrayOfMaps && outer.kind != ebpf.HashOfMaps) {
 		return
 	}
@@ -2604,7 +3064,7 @@ func (p *persistentResourcePlan) handlesIR(i *InstructionIR) bool {
 		if global == nil {
 			return false
 		}
-		_, ok := mapResourceType(global.Type, p.packagePath)
+		_, ok := mapResourceTypeForGlobal(global, p.packagePath)
 		return ok
 	}
 	switch i.Operation {
@@ -2790,7 +3250,7 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 	default:
 		return FormatError("unsupported BPF resource operation %d", instruction.Operation)
 	}
-	if r.hasKptr {
+	if r.hasKptr && !indexAddress {
 		return FormatError("Kptr map values cannot be copied")
 	}
 	if err := b.validateCallStorage(currentBPF.helper); err != nil {
@@ -2861,6 +3321,10 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 				return err
 			}
 			b.emit(asm.StoreMem(asm.R10, s.value, asm.R0, asm.DWord))
+		} else if r.pointerValue {
+			if err := b.materializePointerMapValueIR(value, r.valueType, r.valueSize, s.value); err != nil {
+				return err
+			}
 		} else {
 			if err := b.materializeMapOperandIR(value, r.valueType, s.value); err != nil {
 				return err
@@ -3006,6 +3470,10 @@ func (b *backend) lowerTaskStorageResourceInstructionIR(instruction *Instruction
 				return err
 			}
 			b.emit(asm.StoreMem(asm.R10, b.resourceScratch.value, asm.R0, asm.DWord))
+		} else if resource.pointerValue {
+			if err := b.materializePointerMapValueIR(value, resource.valueType, resource.valueSize, b.resourceScratch.value); err != nil {
+				return err
+			}
 		} else if err := b.materializeMapOperandIR(value, resource.valueType, b.resourceScratch.value); err != nil {
 			return err
 		}
@@ -3345,6 +3813,7 @@ func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueI
 
 func persistentMapPhiHasDistinctIdentitiesIR(function *FunctionIR, id ValueID, packagePath string) bool {
 	identities := make(map[*GlobalIR]struct{})
+	hasNonGlobal := false
 	seen := make(map[ValueID]bool)
 	var visit func(ValueID)
 	visit = func(current ValueID) {
@@ -3366,6 +3835,8 @@ func persistentMapPhiHasDistinctIdentitiesIR(function *FunctionIR, id ValueID, p
 			return
 		}
 		switch value.Def.Operation {
+		case IROpMakeMap:
+			hasNonGlobal = true
 		case IROpPhi:
 			for _, argument := range value.Def.Args {
 				visit(argument)
@@ -3377,7 +3848,7 @@ func persistentMapPhiHasDistinctIdentitiesIR(function *FunctionIR, id ValueID, p
 		}
 	}
 	visit(id)
-	return len(identities) > 1
+	return len(identities) > 1 || (len(identities) == 1 && hasNonGlobal)
 }
 
 func mapParameterType(typ types.Type) bool {

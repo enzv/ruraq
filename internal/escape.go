@@ -810,8 +810,8 @@ func isKnownNonRetainingIntrinsic(packagePath string, call *CallCommonIR, callee
 	// The remaining compiler intrinsics expose scalar or borrowed views and do
 	// not retain argument storage beyond the call.
 	switch callee.Name {
-	case "Bytes", "String", "Packet", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetOptVal", "SetRetVal",
-		"CurrentCPU", "CurrentComm", "PID", "TID", "UID", "GID", "Task", "Registers", "Family", "Protocol", "SocketType",
+	case "Bytes", "String", "Packet", "PacketLen", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetOptVal", "SetRetVal",
+		"CurrentCPU", "CurrentComm", "Task", "Registers", "Family", "Protocol", "SocketType",
 		"LocalPort", "RemotePort", "Operation", "SyscallNumber", "SyscallResult", "FieldExists", "SetIPv4Flow",
 		"Acquire", "Close", "Alloc", "AllocPages", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":
 		return true

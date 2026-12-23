@@ -213,7 +213,6 @@ func TestKernel_Channels_PersistentTry(t *testing.T) {
 	subject(t, subjectChannels)
 	t.Parallel()
 	requireKernelTests(t)
-	requireKernelChannelLockSupport(t)
 
 	moduleRoot := materializeModule(t, "channel_api_package")
 	packageDir := filepath.Join(moduleRoot, "app", "kernel")
@@ -230,21 +229,10 @@ func TestKernel_Channels_PersistentTry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read persistent channel package ELF: %v", err)
 	}
-	if len(spec.Programs) != 2 || len(spec.Maps) != 2 || spec.Maps["ruraq_cdiag"] == nil {
-		t.Fatalf("package ELF has %d programs and maps %v, want two entries sharing one queue map", len(spec.Programs), mapsNames(spec.Maps))
+	if len(spec.Programs) != 2 || len(spec.Maps) != 1 || spec.Maps["PersistentWork"] == nil || spec.Maps["PersistentWork"].Type != ebpf.Queue {
+		t.Fatalf("package ELF has %d programs and maps %v, want two entries sharing one BPF_MAP_TYPE_QUEUE", len(spec.Programs), mapsNames(spec.Maps))
 	}
-	var queueMap string
-	for name := range spec.Maps {
-		if len(name) >= len("obc_") && name[:len("obc_")] == "obc_" {
-			if queueMap != "" {
-				t.Fatalf("queue maps = %q and %q, want one shared channel identity", queueMap, name)
-			}
-			queueMap = name
-		}
-	}
-	if queueMap == "" {
-		t.Fatalf("package maps %v contain no generated persistent channel", mapsNames(spec.Maps))
-	}
+	queueMap := "PersistentWork"
 	for _, entry := range []string{"PersistentChannelSend", "PersistentChannelReceive"} {
 		program := spec.Programs[entry]
 		if program == nil || program.Type != ebpf.XDP || program.SectionName != "xdp" {
@@ -325,8 +313,8 @@ func TestPersistentChannelSelectCompile(t *testing.T) {
 			if len(collection.Programs) != 1 || program == nil || len(program.Instructions) == 0 {
 				t.Fatalf("compiled %d programs with selected program %#v, want one nonempty program", len(collection.Programs), program)
 			}
-			if len(collection.Maps) != 2 || collection.Maps["ruraq_cdiag"] == nil {
-				t.Fatalf("collection maps = %v, want persistent channel state and diagnostic maps", mapsNames(collection.Maps))
+			if len(collection.Maps) != 1 || collection.Maps["PersistentWork"] == nil || collection.Maps["PersistentWork"].Type != ebpf.Queue {
+				t.Fatalf("collection maps = %v, want PersistentWork BPF_MAP_TYPE_QUEUE", mapsNames(collection.Maps))
 			}
 		})
 	}
@@ -344,7 +332,7 @@ func TestPersistentChannelRejectsClose(t *testing.T) {
 }
 
 func TestPersistentChannelSelectRejectUnsupportedProgramType(t *testing.T) {
-	collection, err := testCompileCollection("testdata/channels.go", "PersistentChannelSendTracepointRejected", ebpf.TracePoint)
+	collection, err := testCompileCollection("testdata/channels.go", "ChannelTracepointLockUnsupported", ebpf.TracePoint)
 	if err == nil || collection != nil {
 		t.Fatalf("CompileCollection() = (%v, %v), want a program-type rejection", collection, err)
 	}

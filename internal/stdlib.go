@@ -3395,6 +3395,12 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 			return true, err
 		}
 		return true, b.lowerTimeStdlibCall(callIR, operation)
+	case exactContractTaskIdentity:
+		helperContract, ok := resolveTaskIdentityCallIR(calleeExt)
+		if !ok {
+			return false, nil
+		}
+		return true, b.lowerTaskIdentityCall(callIR, helperContract)
 	case exactContractByteAlgLeaf:
 		leaf, ok := resolveByteAlgLeafIR(calleeExt)
 		if !ok {

@@ -22,7 +22,7 @@ package kernel
 import "encoding/binary"
 import "ruraq.dev"
 
-var PersistentWork = make(ruraq.Channel[uint32], 2)
+var PersistentWork = make(chan uint32, 2)
 
 func PersistentChannelSend(ctx *ruraq.XDP) ruraq.XDPAction {
 	pkt := ctx.Bytes()

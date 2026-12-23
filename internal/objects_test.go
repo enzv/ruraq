@@ -537,7 +537,7 @@ func TestKptrOwnershipRejectsLegacyUnsafeUse(t *testing.T) {
 		want  string
 	}{
 		{entry: "KptrLocalSlotRejected", want: "slot must be a package-level Kptr variable"},
-		{entry: "KptrMapUpdateRejected", want: "map Update is unavailable for values containing Kptr fields"},
+		{entry: "KptrMapUpdateRejected", want: "Kptr map values cannot be copied"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -890,6 +890,7 @@ func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 import (
 	"encoding/binary"
 	"net/netip"
+	"os"
 	"time"
 	"syscall"
 
@@ -939,11 +940,11 @@ func DisableTransport(_ *ruraq.Syscall) error {
 }
 
 //ruraq:section lsm.s/socket_bind
-func AuditBind(ctx *ruraq.Socket, _ *ruraq.Sockaddr, _ int32, previous int32) error {
+func AuditBind(ctx *ruraq.Socket, _ *ruraq.KernelSockaddr, _ int32, previous int32) error {
 	var payload [20]byte
 	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
-	binary.BigEndian.PutUint32(payload[8:12], ctx.PID())
-	binary.BigEndian.PutUint32(payload[12:16], ctx.UID())
+	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
+	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
 	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
 	_ = Export(payload[:])
 	if previous != 0 {
@@ -1771,6 +1772,7 @@ import (
  "syscall"
 	"encoding/binary"
 	"net/netip"
+	"os"
 	"time"
 
 	"ruraq.dev"
@@ -1825,11 +1827,11 @@ func DisableTransport(_ *ruraq.Syscall) error {
 }
 
 //ruraq:section lsm.s/socket_bind
-func AuditBind(ctx *ruraq.Socket, _ *ruraq.Sockaddr, _ int32, previous int32) error {
+func AuditBind(ctx *ruraq.Socket, _ *ruraq.KernelSockaddr, _ int32, previous int32) error {
 	var payload [20]byte
 	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
-	binary.BigEndian.PutUint32(payload[8:12], ctx.PID())
-	binary.BigEndian.PutUint32(payload[12:16], ctx.UID())
+	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
+	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
 	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
 	_ = Export(payload[:])
 	if previous != 0 { return syscall.Errno(-previous) }
@@ -1972,6 +1974,7 @@ import (
  "syscall"
 	"encoding/binary"
 	"net/netip"
+	"os"
 	"time"
 	"ruraq.dev"
 )
@@ -1991,11 +1994,11 @@ func Init(_ *ruraq.Syscall) error {
 	return nil
 }
 //ruraq:section lsm.s/socket_bind
-func AuditBind(ctx *ruraq.Socket, _ *ruraq.Sockaddr, _ int32, previous int32) error {
+func AuditBind(ctx *ruraq.Socket, _ *ruraq.KernelSockaddr, _ int32, previous int32) error {
 	var payload [20]byte
 	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
-	binary.BigEndian.PutUint32(payload[8:12], ctx.PID())
-	binary.BigEndian.PutUint32(payload[12:16], ctx.UID())
+	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
+	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
 	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
 	_ = Export(payload[:])
 	if previous != 0 { return syscall.Errno(-previous) }
@@ -2960,7 +2963,7 @@ type ev struct {
 	r io.ReaderAt
 }
 
-var events = make(ruraq.RingBuffer[ev], 32768)
+var events chan<- ev = make(chan ev, 32768)
 
 //ruraq:section lsm.s/bprm_check_security
 func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3104,7 +3107,7 @@ import (
 	"ruraq.dev"
 )
 
-var Results = make(ruraq.Array[uint64], 4)
+var Results [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func CheckRead(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3127,9 +3130,9 @@ func CheckRead(bprm *ruraq.BinaryParameters, previous int32) error {
 	nZero, errZero := r.ReadAt(empty[:], 0)
 	nNeg, errNeg := r.ReadAt(hdr[:], -1)
 	if nZero == 0 && errZero == nil && nNeg == 0 && errNeg == syscall.EINVAL {
-		_ = Results.Update(0, uint64(binary.LittleEndian.Uint32(hdr[:])))
-		_ = Results.Update(1, binary.LittleEndian.Uint64(tail[:]))
-		_ = Results.Update(2, 1)
+		Results[0] = uint64(binary.LittleEndian.Uint32(hdr[:]))
+		Results[1] = binary.LittleEndian.Uint64(tail[:])
+		Results[2] = 1
 	}
 	_ = io.EOF
 	return nil
@@ -3181,7 +3184,7 @@ import (
 	"ruraq.dev"
 )
 
-var Results = make(ruraq.Array[uint64], 4)
+var Results [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func CheckEOF(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3200,8 +3203,8 @@ func CheckEOF(bprm *ruraq.BinaryParameters, previous int32) error {
 	if nPart == 4 && errPart == io.EOF &&
 		nExact == 0 && errExact == io.EOF &&
 		nPast == 0 && errPast == io.EOF {
-		_ = Results.Update(0, uint64(binary.LittleEndian.Uint32(buf[:4])))
-		_ = Results.Update(1, 1)
+		Results[0] = uint64(binary.LittleEndian.Uint32(buf[:4]))
+		Results[1] = 1
 	}
 	return nil
 }
@@ -3248,7 +3251,7 @@ import (
 	"ruraq.dev"
 )
 
-var Results = make(ruraq.Array[uint64], 4)
+var Results [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func CheckOffset64(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3258,8 +3261,8 @@ func CheckOffset64(bprm *ruraq.BinaryParameters, previous int32) error {
 	var buf [8]byte
 	n, err := bprm.File().ReadAt(buf[:], %d)
 	if err == nil && n == 8 {
-		_ = Results.Update(0, binary.LittleEndian.Uint64(buf[:]))
-		_ = Results.Update(1, 1)
+		Results[0] = binary.LittleEndian.Uint64(buf[:])
+		Results[1] = 1
 	}
 	return nil
 }
@@ -3315,7 +3318,7 @@ import (
 	"ruraq.dev"
 )
 
-var Results = make(ruraq.Array[uint64], 4)
+var Results [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func CheckPageBoundary(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3325,9 +3328,9 @@ func CheckPageBoundary(bprm *ruraq.BinaryParameters, previous int32) error {
 	var buf [16]byte
 	n, err := bprm.File().ReadAt(buf[:], 4088)
 	if err == nil && n == 16 {
-		_ = Results.Update(0, binary.LittleEndian.Uint64(buf[:8]))
-		_ = Results.Update(1, binary.LittleEndian.Uint64(buf[8:16]))
-		_ = Results.Update(2, 1)
+		Results[0] = binary.LittleEndian.Uint64(buf[:8])
+		Results[1] = binary.LittleEndian.Uint64(buf[8:16])
+		Results[2] = 1
 	}
 	return nil
 }
@@ -3381,7 +3384,7 @@ import (
 	"ruraq.dev"
 )
 
-var Observed = make(ruraq.Array[uint64], 4)
+var Observed [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3392,7 +3395,7 @@ func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
 	if err != nil || !ok {
 		return syscall.EACCES
 	}
-	_ = Observed.Update(0, 1)
+	Observed[0] = 1
 	return nil
 }
 `,
@@ -3435,7 +3438,7 @@ import (
 	"ruraq.dev"
 )
 
-var Counts = make(ruraq.Array[uint64], 4)
+var Counts [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func GateExec(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3447,7 +3450,7 @@ func GateExec(bprm *ruraq.BinaryParameters, previous int32) error {
 	if err == nil && n == 8 {
 		v := binary.LittleEndian.Uint64(tag[:])
 		if v == %d {
-			_ = Counts.Update(0, 1)
+			Counts[0] = 1
 			return syscall.EACCES
 		}
 	}
@@ -3455,7 +3458,7 @@ func GateExec(bprm *ruraq.BinaryParameters, previous int32) error {
 	if err2 == nil && n2 == 8 {
 		v := binary.LittleEndian.Uint64(tag[:])
 		if v == %d {
-			_ = Counts.Update(1, 1)
+			Counts[1] = 1
 		}
 	}
 	return nil
@@ -3497,7 +3500,7 @@ import (
 	"syscall"
 )
 
-var Hits = make(ruraq.Array[uint64], 4)
+var Hits [4]uint64
 
 //ruraq:section lsm.s/bprm_check_security
 func CheckRepeated(bprm *ruraq.BinaryParameters, previous int32) error {
@@ -3510,9 +3513,7 @@ func CheckRepeated(bprm *ruraq.BinaryParameters, previous int32) error {
 	n1, err1 := r.ReadAt(a[:], 0)
 	n2, err2 := r.ReadAt(b[:], 0)
 	if err1 == nil && err2 == nil && n1 == 4 && n2 == 4 && a == b {
-		if cur := Hits.Lookup(0); cur != nil {
-			_ = Hits.Update(0, *cur+1)
-		}
+		Hits[0]++
 	}
 	return nil
 }

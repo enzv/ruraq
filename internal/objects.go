@@ -972,19 +972,42 @@ func validateKptrSlot(module *ModuleIR, function *FunctionIR, slot *ValueIR, res
 		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable or the address of a top-level Kptr field in a map value")
 	}
 	lookupValue := function.Value(field.Args[0])
-	if lookupValue == nil || lookupValue.Def == nil || lookupValue.Def.Operation != IROpCall || lookupValue.Def.Call == nil {
+	if lookupValue == nil || lookupValue.Def == nil {
 		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable in a map Lookup result")
 	}
 	lookup := lookupValue.Def
-	callee := objectCalleeForCall(module, function, lookup)
-	if callee.PkgPath != packagePath || callee.Name != "Lookup" || callee.Signature == nil || callee.Signature.Recv() == nil || lookup.Call.Value == NoValue {
+	var global *GlobalIR
+	switch lookup.Operation {
+	case IROpIndexAddr:
+		if len(lookup.Args) > 0 {
+			global = globalIRFromValue(function, lookup.Args[0], make(map[ValueID]bool))
+		}
+	case IROpLookup:
+		if len(lookup.Args) > 0 {
+			global = globalIRFromValue(function, lookup.Args[0], make(map[ValueID]bool))
+		}
+	case IROpExtract:
+		if lookup.FieldIdx == 0 && len(lookup.Args) == 1 {
+			if src := function.Value(lookup.Args[0]); src != nil && src.Def != nil && src.Def.Operation == IROpLookup && len(src.Def.Args) > 0 {
+				global = globalIRFromValue(function, src.Def.Args[0], make(map[ValueID]bool))
+			}
+		}
+	case IROpCall:
+		if lookup.Call == nil {
+			return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable in a map Lookup result")
+		}
+		callee := objectCalleeForCall(module, function, lookup)
+		if callee.PkgPath != packagePath || callee.Name != "Lookup" || callee.Signature == nil || callee.Signature.Recv() == nil || lookup.Call.Value == NoValue {
+			return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable in a map Lookup result")
+		}
+		receiver := objectCallReceiver(function, lookup)
+		if receiver == nil {
+			return kptrSlotTarget{}, FormatError("Kptr field map must be a static package-level declaration")
+		}
+		global = globalIRFromValue(function, receiver.ID, make(map[ValueID]bool))
+	default:
 		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable in a map Lookup result")
 	}
-	receiver := objectCallReceiver(function, lookup)
-	if receiver == nil {
-		return kptrSlotTarget{}, FormatError("Kptr field map must be a static package-level declaration")
-	}
-	global := globalIRFromValue(function, receiver.ID, make(map[ValueID]bool))
 	if global == nil {
 		return kptrSlotTarget{}, FormatError("Kptr field map must be a static package-level declaration")
 	}

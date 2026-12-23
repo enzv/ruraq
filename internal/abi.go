@@ -479,7 +479,7 @@ func bindTrampolineParam(contract *programContract, sourceIndex, slotIndex int, 
 	}{
 		{"Task", "task_struct"},
 		{"Socket", "socket"},
-		{"Sockaddr", "sockaddr"},
+		{"KernelSockaddr", "sockaddr"},
 		{"BinaryParameters", "linux_binprm"},
 	} {
 		if isContextType(got, sourcePackagePath, proj.goName) {

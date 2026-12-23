@@ -10,7 +10,7 @@ import (
 	"ruraq.dev"
 )
 
-var TaskPID = make(ruraq.Array[uint32], 1)
+var TaskPID [1]uint32
 var KernelSocketDestination = netip.MustParseAddrPort("127.0.0.1:53")
 
 func KernelSocketLeak(_ *ruraq.Syscall) error {
@@ -44,7 +44,7 @@ func TaskAcquireRelease(ctx *ruraq.Syscall) error {
 	}
 	pid := task.PID
 	task.Close()
-	TaskPID.Update(0, uint32(pid))
+	TaskPID[0] = uint32(pid)
 	return nil
 }
 
@@ -338,16 +338,13 @@ type KptrRoot struct {
 	Epoch  uint32
 }
 
-var KptrRoots = make(ruraq.Array[KptrRoot], 4)
+var KptrRoots [4]KptrRoot
 
 var KptrEscaped *KptrNode
 var OpaqueKernelSocket ruraq.Kptr[ruraq.KernelSocket]
 
 func KptrSet(_ *ruraq.Syscall) error {
-	root := KptrRoots.Lookup(0)
-	if root == nil {
-		return syscall.EIO
-	}
+	root := &KptrRoots[0]
 	if !root.Next.Set(KptrNode{Value: 42}) {
 		return syscall.ENOMEM
 	}
@@ -355,19 +352,13 @@ func KptrSet(_ *ruraq.Syscall) error {
 }
 
 func KptrClear(_ *ruraq.Syscall) error {
-	root := KptrRoots.Lookup(0)
-	if root == nil {
-		return syscall.EIO
-	}
+	root := &KptrRoots[0]
 	root.Next.Clear()
 	return nil
 }
 
 func KptrSetAndClear(_ *ruraq.Syscall) error {
-	root := KptrRoots.Lookup(0)
-	if root == nil {
-		return syscall.EIO
-	}
+	root := &KptrRoots[0]
 	if !root.Next.Set(KptrNode{Value: 42}) {
 		return syscall.ENOMEM
 	}
@@ -387,9 +378,7 @@ func KptrSetOpaqueKernelSocketRejected(_ *ruraq.Syscall) error {
 }
 
 func KptrMapUpdateRejected(_ *ruraq.Syscall) error {
-	if !KptrRoots.Update(0, KptrRoot{}) {
-		return syscall.EIO
-	}
+	KptrRoots[0] = KptrRoot{}
 	return nil
 }
 

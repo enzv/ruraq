@@ -104,9 +104,9 @@ func TestBuildEBPFGoBindings(t *testing.T) {
 	dir := buildModule(t, map[string]string{
 		"filter.go": `package app
 import "ruraq.dev"
-var Rules = make(ruraq.HashMap[uint32, uint64], 16)
+var Rules = make(map[uint32]uint64, 16)
 func Ingress(ctx *ruraq.XDP) ruraq.XDPAction {
-    if Rules.Lookup(1) != nil { return ruraq.XDPDrop }
+    if _, ok := Rules[1]; ok { return ruraq.XDPDrop }
     return ruraq.XDPPass
 }
 func Egress(_ *ruraq.XDP) ruraq.XDPAction { return ruraq.XDPPass }
@@ -278,9 +278,9 @@ func TestGeneratedCleanBPF2GoBindings(t *testing.T) {
 		"filter.go": `package bindtest
 import "ruraq.dev"
 var TargetPort uint16 = 8080
-var Rules = make(ruraq.HashMap[uint32, uint64], 16)
+var Rules = make(map[uint32]uint64, 16)
 func Ingress(_ *ruraq.XDP) ruraq.XDPAction {
-	if Rules.Lookup(uint32(TargetPort)) != nil {
+	if _, ok := Rules[uint32(TargetPort)]; ok {
 		return ruraq.XDPDrop
 	}
 	return ruraq.XDPPass

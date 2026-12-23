@@ -3,8 +3,12 @@
 
 package fixtures
 
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"os"
+
+	"ruraq.dev"
+)
 
 type DynamicArrayFields struct {
 	Tag    uint8
@@ -118,19 +122,19 @@ func GuardedStructArrayIndex(ctx *ruraq.XDP) ruraq.XDPAction {
 
 func UnsafeDynamicIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
-	index := ctx.PID()
+	index := uint32(os.Getpid())
 	_ = int32(values[index])
 }
 
 func UnsafeSignedIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
-	index := int32(ctx.PID())
+	index := int32(os.Getpid())
 	_ = int32(values[index])
 }
 
 func UnsafeEqualLengthIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
-	index := ctx.PID()
+	index := uint32(os.Getpid())
 	if index <= uint32(len(values)) {
 		_ = int32(values[index])
 		return
@@ -140,7 +144,7 @@ func UnsafeEqualLengthIndex(ctx *ruraq.Tracepoint) {
 func UnsafeJoinIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
 	var index uint32
-	if ctx.PID() == 0 {
+	if os.Getpid() == 0 {
 		index = 0
 	} else {
 		index = 2
@@ -150,7 +154,7 @@ func UnsafeJoinIndex(ctx *ruraq.Tracepoint) {
 
 func UnsafeWrappingConversion(ctx *ruraq.Tracepoint) {
 	values := [4]uint32{1, 2, 3, 4}
-	wide := ctx.PID()
+	wide := uint32(os.Getpid())
 	if wide < 300 {
 		index := uint8(wide)
 		_ = int32(values[index])

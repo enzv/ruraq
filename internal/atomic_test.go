@@ -470,8 +470,8 @@ func TestSyncAtomicResolutionUsesDeclarationIdentity(t *testing.T) {
 func TestAtomicArrayAdd(t *testing.T) {
 	dir := writeTempRURAQModule(t, map[string]string{"atomic.go": `package testpkg
 import("sync/atomic";"ruraq.dev")
-var counts=make(ruraq.Array[atomic.Uint64],4)
-var signed=make(ruraq.Array[atomic.Int64],4)
+var counts [4]atomic.Uint64
+var signed [4]atomic.Int64
 func Count(*ruraq.Tracepoint){counts[1].Add(1);if signed[2].Add(-1)==0{counts[0].Add(1)}}
 `})
 	object, err := testCompileObject(filepath.Join(dir, "atomic.go"), "Count", ebpf.TracePoint, &Options{License: "GPL"})

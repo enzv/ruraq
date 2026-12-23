@@ -1492,7 +1492,10 @@ func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
 	if strings.Contains(text, "sync.Mutex") {
 		feats["spin-lock"] = true
 	}
-	if strings.Contains(text, "ruraq.Channel") {
+	if strings.Contains(text, "SyscallResult()") {
+		feats["raw_tp_syscalls"] = true
+	}
+	if strings.Contains(text, "make(chan ") {
 		feats["channels"] = true
 	}
 	if strings.Contains(text, "ruraq.Arena") {
@@ -1507,11 +1510,11 @@ func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
 	if strings.Contains(text, "\tgo ") {
 		feats["bpf_wq"] = true
 	}
-	if strings.Contains(text, "ArrayOfHashMaps") || strings.Contains(text, "HashOfHashMaps") {
+	if strings.Contains(text, "]map[") || strings.Contains(text, "]map[") {
 		feats["map-in-map"] = true
 	}
-	if strings.Contains(text, "ruraq.Queue") {
-		feats["queue"] = true
+	if strings.Contains(text, "chan<- ") {
+		feats["ringbuf"] = true
 	}
 	if strings.Contains(text, "//ruraq:export") {
 		feats["freplace"] = true

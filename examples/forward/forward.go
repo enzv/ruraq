@@ -28,12 +28,11 @@ const (
 	countReuseDrop
 )
 
-var metrics = make(ruraq.PerCPUArray[uint64], 6)
+//ruraq:map percpu
+var metrics [6]uint64
 
 func bump(idx uint32) {
-	if c := metrics.Lookup(idx); c != nil {
-		metrics.Update(idx, *c+1)
-	}
+	metrics[idx]++
 }
 
 //ruraq:section lwt_seg6local

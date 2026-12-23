@@ -6,6 +6,7 @@ package main
 //go:generate go tool ruraq build
 
 import (
+	"os"
 	"sync/atomic"
 
 	"ruraq.dev"
@@ -20,8 +21,8 @@ type SyscallRecord struct {
 }
 
 var (
-	targetPID = make(ruraq.Array[uint32], 1)
-	events    = make(ruraq.Queue[SyscallRecord], 256)
+	targetPID [1]uint32
+	events    = make(chan SyscallRecord, 256)
 	tasksSeen atomic.Uint64
 )
 
@@ -32,13 +33,13 @@ func WalkTasks(_ *ruraq.TaskIter) {
 
 //ruraq:section raw_tp/sys_enter
 func OnSysEnter(ctx *ruraq.RawTracepoint) {
-	pid := targetPID.Lookup(0)
-	if pid == nil || *pid != ctx.PID() {
+	pid := uint32(os.Getpid())
+	if targetPID[0] != pid {
 		return
 	}
 	select {
 	case events <- SyscallRecord{
-		PID:    ctx.PID(),
+		PID:    pid,
 		Kind:   1,
 		Number: ctx.SyscallNumber(),
 	}:
@@ -48,13 +49,13 @@ func OnSysEnter(ctx *ruraq.RawTracepoint) {
 
 //ruraq:section raw_tp/sys_exit
 func OnSysExit(ctx *ruraq.RawTracepoint) {
-	pid := targetPID.Lookup(0)
-	if pid == nil || *pid != ctx.PID() {
+	pid := uint32(os.Getpid())
+	if targetPID[0] != pid {
 		return
 	}
 	select {
 	case events <- SyscallRecord{
-		PID:    ctx.PID(),
+		PID:    pid,
 		Kind:   2,
 		Result: ctx.SyscallResult(),
 	}:

@@ -770,8 +770,8 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 
 import "ruraq.dev"
 
-var Sums = make(ruraq.Array[uint64], 4)
-var PIDs = make(ruraq.Array[int32], 4)
+var Sums [4]uint64
+var PIDs [4]int32
 
 //ruraq:section fentry/process_values
 func ObserveVariadic(values ...uint64) {
@@ -779,7 +779,7 @@ func ObserveVariadic(values ...uint64) {
 	for _, v := range values {
 		total += v
 	}
-	Sums.Update(0, total)
+	Sums[0] = total
 }
 
 //ruraq:section fentry/process_values
@@ -788,13 +788,13 @@ func ObserveFixedAndVariadic(first uint64, rest ...uint64) {
 	for _, v := range rest {
 		total += v
 	}
-	Sums.Update(1, total)
+	Sums[1] = total
 }
 
 //ruraq:section fentry/wake_task
 func ObserveTask(task *ruraq.Task) {
 	if task != nil {
-		PIDs.Update(0, task.PID)
+		PIDs[0] = task.PID
 	}
 }
 `,
@@ -1005,6 +1005,7 @@ func TestEntryErrnoABI(t *testing.T) {
 import (
 	"errors"
 	"io"
+	"os"
 	"syscall"
 
 	"ruraq.dev"
@@ -1014,7 +1015,7 @@ func Allow(*ruraq.Syscall) error { return nil }
 func Deny(*ruraq.Syscall) error  { return syscall.EACCES }
 func Variable(ctx *ruraq.Syscall) error {
 	e := syscall.Errno(syscall.EACCES)
-	if ctx.PID() == 1 {
+	if os.Getpid() == 1 {
 		e = syscall.EPERM
 	}
 	return e
@@ -1022,13 +1023,13 @@ func Variable(ctx *ruraq.Syscall) error {
 func Bad(*ruraq.Syscall) error { return errors.New("denied") }
 func Mixed(ctx *ruraq.Syscall) error {
 	var result error = syscall.EACCES
-	if ctx.PID() == 1 {
+	if os.Getpid() == 1 {
 		result = io.EOF
 	}
 	return result
 }
 func Observe(ctx *ruraq.Tracepoint) {
-	if ctx.PID() == 1 {
+	if os.Getpid() == 1 {
 		return
 	}
 	println("observed")

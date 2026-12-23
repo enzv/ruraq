@@ -7,6 +7,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"syscall"
 
 	"ruraq.dev"
@@ -20,8 +21,8 @@ type DenyEvent struct {
 }
 
 var (
-	taskPolicy = make(ruraq.TaskStorage[uint32])
-	denies     = make(ruraq.RingBuffer[DenyEvent], 1024)
+	taskPolicy              = make(map[*ruraq.Task]uint32)
+	denies chan<- DenyEvent = make(chan DenyEvent, 1024)
 )
 
 //ruraq:section raw_tp/sys_enter
@@ -49,7 +50,7 @@ func GuardMmap(ctx *ruraq.Tracing, address uint64, previous int32) error {
 	}
 	if err := checkMmapAddr(address); errors.Is(err, syscall.EPERM) {
 		select {
-		case denies <- DenyEvent{PID: ctx.PID(), Address: address}:
+		case denies <- DenyEvent{PID: uint32(os.Getpid()), Address: address}:
 		default:
 		}
 		return syscall.EPERM

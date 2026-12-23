@@ -10,18 +10,14 @@ import (
 	"ruraq.dev"
 )
 
-var AsyncResults = make(ruraq.Array[uint32], 16)
+var AsyncResults [16]uint32
 
-var AsyncCalls = make(ruraq.Array[uint32], 16)
+var AsyncCalls [16]uint32
 
 // asyncRecord records one callback result and a test-only invocation count.
-// Callers must not update the same key concurrently because Lookup and Update
-// are separate map operations.
 func asyncRecord(index, value uint32) {
-	AsyncResults.Update(index, value)
-	if count := AsyncCalls.Lookup(index); count != nil {
-		AsyncCalls.Update(index, *count+1)
-	}
+	AsyncResults[index] = value
+	AsyncCalls[index]++
 }
 
 func asyncStoreDirect() {
@@ -126,11 +122,9 @@ func AsyncConcurrentEvents(ctx *ruraq.XDP) ruraq.XDPAction {
 }
 
 func asyncIncrement(index uint32) {
-	if count := AsyncCalls.Lookup(index); count != nil {
-		next := *count + 1
-		AsyncCalls.Update(index, next)
-		AsyncResults.Update(index, next)
-	}
+	next := AsyncCalls[index] + 1
+	AsyncCalls[index] = next
+	AsyncResults[index] = next
 }
 
 func AsyncRepeatedScheduling(ctx *ruraq.XDP) ruraq.XDPAction {
@@ -218,7 +212,7 @@ func AsyncMutatedCaptureUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
 
 	value := binary.LittleEndian.Uint32(pkt[14:18])
 	go func() {
-		AsyncResults.Update(6, value)
+		AsyncResults[6] = value
 	}()
 	value = 99
 	return ruraq.XDPPass

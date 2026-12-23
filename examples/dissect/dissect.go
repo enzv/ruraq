@@ -10,6 +10,8 @@ import (
 	"encoding/binary"
 	"net/netip"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
@@ -21,13 +23,12 @@ const (
 
 var (
 	knownSources = ruraq.BloomFilter[uint32]{MaxEntries: 1024}
-	counters     = make(ruraq.PerCPUArray[uint64], 3)
+	//ruraq:map percpu
+	counters [3]uint64
 )
 
 func bump(idx uint32) {
-	if c := counters.Lookup(idx); c != nil {
-		counters.Update(idx, *c+1)
-	}
+	counters[idx]++
 }
 
 // Dissect extracts IPv4/UDP flow keys and checks knownSources in O(1).
@@ -39,7 +40,7 @@ func Dissect(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
 	}
 	hdr := [3]byte{pkt[12], pkt[13], pkt[14]}
 	ipv4Eth := [3]byte{0x08, 0x00, 0x45}
-	if !bytes.Equal(hdr[:], ipv4Eth[:]) || pkt[23] != byte(ruraq.IPProtoUDP) {
+	if !bytes.Equal(hdr[:], ipv4Eth[:]) || pkt[23] != unix.IPPROTO_UDP {
 		bump(metricRejected)
 		return ruraq.FlowReject
 	}
@@ -60,7 +61,7 @@ func Dissect(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
 
 	src := netip.AddrPortFrom(netip.AddrFrom4(srcRaw), srcPort)
 	dst := netip.AddrPortFrom(netip.AddrFrom4(dstRaw), dstPort)
-	ctx.SetIPv4Flow(34, ruraq.IPProtoUDP, src, dst)
+	ctx.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
 	bump(metricParsed)
 	return ruraq.FlowParsed
 }

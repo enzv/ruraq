@@ -3,8 +3,12 @@
 
 package fixtures
 
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"os"
+
+	"ruraq.dev"
+)
 
 func factorialRecursive(n uint32) uint32 {
 	if n == 0 {
@@ -167,5 +171,5 @@ func recursive(value uint32) uint32 {
 }
 
 func RecursiveCall(ctx *ruraq.Tracepoint) {
-	_ = int32(recursive(ctx.PID()))
+	_ = int32(recursive(uint32(os.Getpid())))
 }

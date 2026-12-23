@@ -591,7 +591,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		reservedRegisters = append(reservedRegisters, feature.reservedRegs(functionIR)...)
 	}
 	refineFunctionIR(functionIR, analysis)
-	scalarAllocation := allocateScalars(functionIR, analysis.omittedRangeInstrsIR, reservedRegisters...)
+	scalarAllocation := allocateScalars(functionIR, analysis, reservedRegisters...)
 	registersIR := make(map[ValueID]asm.Register, len(scalarAllocation.registers))
 	for id, register := range scalarAllocation.registers {
 		registersIR[id] = register
@@ -1193,6 +1193,13 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						return nil, wrapSourceError(fset, callIR.Position, err)
 					}
 					b.rememberTupleSlots(instructionIR, descriptorOffset, foundOffset)
+				}
+				if isNetfilterPacketReadAtIntrinsic(callIR.Call.ExternalFunction(), b.packagePath) {
+					off, err := b.allocate(16)
+					if err != nil {
+						return nil, wrapSourceError(fset, callIR.Position, err)
+					}
+					b.rememberTupleSlots(instructionIR, off, off+8)
 				}
 				if fnvReceiver(callIR) != nil && callIR.Call.Method != nil && callIR.Call.Method.Name() == "Write" {
 					off, err := b.allocate(16)
@@ -6943,11 +6950,18 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if isSockAddrContextAddrPort(calleeExt, b.packagePath) {
 		return b.lowerSockAddrContextAddrPort(callIR)
 	}
-	if isSockAddrContextAddr(calleeExt, b.packagePath) {
-		return b.lowerSockAddrContextAddr(callIR)
-	}
-	if isSockAddrContextPort(calleeExt, b.packagePath) {
+	if isSockOpsLocalPort(calleeExt, b.packagePath) {
 		return b.lowerSockAddrContextPort(callIR)
+	}
+	if isNetfilterPacketLenIntrinsic(calleeExt, b.packagePath) {
+		return b.lowerNetfilterPacketLen(callIR)
+	}
+	if isNetfilterPacketReaderIntrinsic(calleeExt, b.packagePath) {
+		// Netfilter.Packet() is a zero-cost marker whose ReadAt calls lower directly.
+		return b.storeIR(callIR.ID, asm.R0)
+	}
+	if isNetfilterPacketReadAtIntrinsic(calleeExt, b.packagePath) {
+		return b.lowerNetfilterPacketReadAt(callIR)
 	}
 	if isSockAddrSetAddrPort(calleeExt, b.packagePath) {
 		return b.lowerSockAddrSetAddrPort(callIR)
@@ -6970,9 +6984,6 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		}
 		if helperContract, ok := resolveScalarHelper(calleeExt, b.packagePath); ok {
 			return b.lowerScalarHelper(callIR, helperContract)
-		}
-		if helperContract, ok := taskIdentityScalar(calleeExt, b.packagePath); ok {
-			return b.lowerTaskIdentityScalar(callIR, helperContract)
 		}
 		if isCommMethod(calleeExt, b.packagePath) {
 			return b.lowerCommView(callIR)
@@ -8820,24 +8831,17 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 		_ = b.storeIR(call.ID, asm.R0)
 		return nil
 	}
-	if kind, ok := mapResourceType(value.Type, b.packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
-		var global *GlobalIR
-		if value.Kind == ValGlobal {
-			global = value.Global
-		} else if b.goMaps != nil && b.goMaps.persistent != nil {
-			global = b.goMaps.persistent.globalForValueIR(b.irFunction, value.ID)
+	if value.Kind == ValGlobal && isMapDescriptorIR(value.Global, b.packagePath) {
+		if kind, ok := mapResourceTypeForGlobal(value.Global, b.packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
+			resource, exists := b.mapResources[value.Global.Name]
+			if !exists || resource.kind != kind.kind {
+				return FormatError("array map length has no discovered map resource")
+			}
+			b.emit(asm.LoadImm(asm.R0, int64(resource.maxEntries), asm.DWord))
+			b.normalize(asm.R0, call.Type)
+			_ = b.storeIR(call.ID, asm.R0)
+			return nil
 		}
-		if global == nil {
-			return FormatError("array map length requires a static package declaration")
-		}
-		resource, exists := b.mapResources[global.Name]
-		if !exists || resource.kind != kind.kind {
-			return FormatError("array map length has no discovered map resource")
-		}
-		b.emit(asm.LoadImm(asm.R0, int64(resource.maxEntries), asm.DWord))
-		b.normalize(asm.R0, call.Type)
-		_ = b.storeIR(call.ID, asm.R0)
-		return nil
 	}
 	if isChannelType(value.Type) {
 		return b.lowerChannelLenCap(call, name)

@@ -6,35 +6,35 @@ package fixtures
 import (
 	"encoding/binary"
 	"net/netip"
+	"os"
 	"sync"
 
 	"ruraq.dev"
 )
 
 var (
-	Results               = make(ruraq.Array[uint32], 8)
-	Counts                = make(ruraq.HashMap[uint32, uint64], 128)
-	Unchecked             = make(ruraq.HashMap[uint32, uint64], 16)
+	Results               [8]uint32
+	Counts                = make(map[uint32]uint64, 128)
+	Unchecked             = make(map[uint32]*uint64, 16)
 	dynamicEntries uint32 = 8
-	Dynamic               = make(ruraq.Array[uint32], dynamicEntries)
-	StringKeys            = make(ruraq.HashMap[string, uint32], 8)
+	Dynamic               = make(map[uint32]uint32, dynamicEntries)
+	StringKeys            = make(map[string]uint32, 8)
 )
 
 func updateResult(index, processID uint32) bool {
-	return Results.Update(index, processID)
+	Results[index] = processID
+	return true
 }
 
 func ArrayUpdate(ctx *ruraq.Tracepoint) {
-	if updateResult(1, ctx.PID()) {
+	if updateResult(1, uint32(os.Getpid())) {
 		return
 	}
 }
 
 func ArrayUpdateXDP(ctx *ruraq.XDP) ruraq.XDPAction {
-	if Results.Update(2, 42) {
-		return ruraq.XDPPass
-	}
-	return ruraq.XDPDrop
+	Results[2] = 42
+	return ruraq.XDPPass
 }
 
 func HashLookup(ctx *ruraq.XDP) ruraq.XDPAction {
@@ -43,35 +43,33 @@ func HashLookup(ctx *ruraq.XDP) ruraq.XDPAction {
 		return ruraq.XDPDrop
 	}
 
-	value := Counts.Lookup(binary.LittleEndian.Uint32(pkt[4:8]))
+	value, ok := Counts[binary.LittleEndian.Uint32(pkt[4:8])]
 	var packetResult uint32
-	if value == nil {
-		packetResult = 0
-	} else {
-		packetResult = uint32(*value)
+	if ok {
+		packetResult = uint32(value)
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
 	return ruraq.XDPPass
 }
 
 func UncheckedLookup(ctx *ruraq.Tracepoint) {
-	_ = int32(*Unchecked.Lookup(ctx.PID()))
+	_ = int32(*Unchecked[uint32(os.Getpid())])
 }
 
 func DynamicMapLookup(ctx *ruraq.Tracepoint) {
-	value := Dynamic.Lookup(0)
-	if value == nil {
+	value, ok := Dynamic[0]
+	if !ok {
 		return
 	}
-	_ = int32(*value)
+	_ = int32(value)
 }
 
 func StringKeyLookup(ctx *ruraq.Tracepoint) {
-	value := StringKeys.Lookup("")
-	if value == nil {
+	value, ok := StringKeys[""]
+	if !ok {
 		return
 	}
-	_ = int32(*value)
+	_ = int32(value)
 }
 
 type TraceEvent struct {
@@ -85,13 +83,13 @@ type PointerEvent struct {
 }
 
 var (
-	Events          = make(ruraq.RingBuffer[TraceEvent], 32768)
-	InvalidEvents   = make(ruraq.RingBuffer[PointerEvent], 32768)
-	InvalidRingSize = make(ruraq.RingBuffer[uint32], 0)
+	Events          chan<- TraceEvent   = make(chan TraceEvent, 32768)
+	InvalidEvents   chan<- PointerEvent = make(chan PointerEvent, 32768)
+	InvalidRingSize chan<- uint32       = make(chan uint32, 0)
 )
 
 func EmitEvent(ctx *ruraq.Tracepoint) {
-	event := TraceEvent{PID: ctx.PID(), Kind: 1, Value: 42}
+	event := TraceEvent{PID: uint32(os.Getpid()), Kind: 1, Value: 42}
 	select {
 	case Events <- event:
 	default:
@@ -127,13 +125,17 @@ type PaddedVal struct {
 }
 
 var (
-	DelMap        = make(ruraq.HashMap[uint32, uint64], 16)
-	OtherDelMap   = make(ruraq.HashMap[uint32, uint64], 16)
-	AggMap        = make(ruraq.HashMap[PaddedKey, PaddedVal], 16)
-	PCPUHash      = make(ruraq.PerCPUHashMap[uint32, uint64], 16)
-	PCPUArr       = make(ruraq.PerCPUArray[uint64], 8)
-	LRUHash       = make(ruraq.LRUHashMap[uint32, uint64], 4)
-	LRUPCPU       = make(ruraq.LRUPerCPUHashMap[uint32, uint64], 4)
+	DelMap      = make(map[uint32]*uint64, 16)
+	OtherDelMap = make(map[uint32]uint64, 16)
+	AggMap      = make(map[PaddedKey]PaddedVal, 16)
+	//ruraq:map percpu
+	PCPUHash = make(map[uint32]uint64, 16)
+	//ruraq:map percpu
+	PCPUArr [8]uint64
+	//ruraq:map lru
+	LRUHash = make(map[uint32]uint64, 4)
+	//ruraq:map lru,percpu
+	LRUPCPU       = make(map[uint32]uint64, 4)
 	Routes4       = ruraq.LPMTrie[uint32]{MaxEntries: 16}
 	Routes6       = ruraq.LPMTrie[uint32]{MaxEntries: 16}
 	BadRoutes     = ruraq.LPMTrie[uint32]{MaxEntries: 16}
@@ -141,21 +143,21 @@ var (
 	DevHashes     = ruraq.DevMapHash{MaxEntries: 8}
 	CPUs          = ruraq.CPUMap{MaxEntries: 8}
 	XSKs          = ruraq.XSKMap{MaxEntries: 8}
-	WorkQueue     = make(ruraq.Queue[uint32], 4)
+	WorkQueue     = make(chan uint32, 4)
 	WorkStack     = ruraq.Stack[uint32]{MaxEntries: 4}
 	SeenBloom     = ruraq.BloomFilter[uint32]{MaxEntries: 32}
 	PerfOut       = ruraq.PerfEventArray[TraceEvent]{MaxEntries: 16}
 	Stacks        = ruraq.StackTrace{MaxEntries: 16, Depth: 8}
-	OtherEvents   = make(ruraq.RingBuffer[TraceEvent], 32768)
+	OtherEvents   chan<- TraceEvent = make(chan TraceEvent, 32768)
 	SockArr       = ruraq.SockMap{MaxEntries: 8}
 	SockTbl       = ruraq.SockHash[uint32]{MaxEntries: 8}
-	NestedArr     = make(ruraq.ArrayOfHashMaps[uint32, uint64], 4)
-	NestedHash    = make(ruraq.HashOfHashMaps[uint32, uint32, uint64], 4)
-	TaskData      = make(ruraq.TaskStorage[uint64])
-	TaskDataSized = make(ruraq.TaskStorage[uint64], 16)
+	NestedArr     [4]map[uint32]uint64
+	NestedHash    = make(map[uint32]map[uint32]uint64, 4)
+	TaskData      = make(map[*ruraq.Task]uint64)
+	TaskDataSized = make(map[*ruraq.Task]uint64, 16)
 )
 
-var TaskDataNoMake ruraq.TaskStorage[uint64]
+var TaskDataNoMake map[*ruraq.Task]uint64
 
 func HashDeleteOp(ctx *ruraq.XDP) ruraq.XDPAction {
 	pkt := ctx.Bytes()
@@ -164,18 +166,19 @@ func HashDeleteOp(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 
 	key := binary.LittleEndian.Uint32(pkt[0:4])
-	if DelMap.Delete(key) {
+	if _, ok := DelMap[key]; ok {
+		delete(DelMap, key)
 		return ruraq.XDPDrop
 	}
 	return ruraq.XDPPass
 }
 
-func deleteFromDelMap(k uint32) bool {
-	return DelMap.Delete(k)
+func deleteFromDelMap(k uint32) {
+	delete(DelMap, k)
 }
 
 func HashDeleteTransitiveInvalidates(ctx *ruraq.XDP) ruraq.XDPAction {
-	v := DelMap.Lookup(1)
+	v := DelMap[1]
 	if v == nil {
 		return ruraq.XDPDrop
 	}
@@ -187,11 +190,11 @@ func HashDeleteTransitiveInvalidates(ctx *ruraq.XDP) ruraq.XDPAction {
 }
 
 func HashDeleteKeepsUnrelatedLookup(ctx *ruraq.XDP) ruraq.XDPAction {
-	v := DelMap.Lookup(1)
+	v := DelMap[1]
 	if v == nil {
 		return ruraq.XDPDrop
 	}
-	OtherDelMap.Delete(1)
+	delete(OtherDelMap, 1)
 	if *v != 0 {
 		return ruraq.XDPPass
 	}
@@ -201,44 +204,43 @@ func HashDeleteKeepsUnrelatedLookup(ctx *ruraq.XDP) ruraq.XDPAction {
 func AggregateMapOp(ctx *ruraq.XDP) ruraq.XDPAction {
 	k := PaddedKey{Tag: 7, Flags: true, Port: 443, Addr: [4]byte{10, 0, 0, 1}}
 	v := PaddedVal{Active: true, Count: 99}
-	AggMap.Update(k, v)
-	if got := AggMap.Lookup(k); got != nil && got.Active && got.Count == 99 {
+	AggMap[k] = v
+	if got, ok := AggMap[k]; ok && got.Active && got.Count == 99 {
 		return ruraq.XDPPass
 	}
 	return ruraq.XDPDrop
 }
 
 func PerCPUHashOp(ctx *ruraq.XDP) ruraq.XDPAction {
-	PCPUHash.Update(1, 7)
-	if v := PCPUHash.Lookup(1); v != nil && *v == 7 {
-		if PCPUHash.Delete(1) {
-			return ruraq.XDPPass
-		}
+	PCPUHash[1] = 7
+	if v, ok := PCPUHash[1]; ok && v == 7 {
+		delete(PCPUHash, 1)
+		return ruraq.XDPPass
 	}
 	return ruraq.XDPDrop
 }
 
 func PerCPUArrayOp(ctx *ruraq.XDP) ruraq.XDPAction {
-	PCPUArr.Update(0, 11)
-	if v := PCPUArr.Lookup(0); v != nil && *v == 11 {
+	PCPUArr[0] = 11
+	if PCPUArr[0] == 11 {
 		return ruraq.XDPPass
 	}
 	return ruraq.XDPDrop
 }
 
 func LRUHashOp(ctx *ruraq.XDP) ruraq.XDPAction {
-	LRUHash.Update(1, 5)
-	if v := LRUHash.Lookup(1); v != nil && *v == 5 {
-		LRUHash.Delete(1)
+	LRUHash[1] = 5
+	if v, ok := LRUHash[1]; ok && v == 5 {
+		delete(LRUHash, 1)
 		return ruraq.XDPPass
 	}
 	return ruraq.XDPDrop
 }
 
 func LRUPerCPUHashOp(ctx *ruraq.XDP) ruraq.XDPAction {
-	LRUPCPU.Update(1, 9)
-	if v := LRUPCPU.Lookup(1); v != nil && *v == 9 {
-		LRUPCPU.Delete(1)
+	LRUPCPU[1] = 9
+	if v, ok := LRUPCPU[1]; ok && v == 9 {
+		delete(LRUPCPU, 1)
 		return ruraq.XDPPass
 	}
 	return ruraq.XDPDrop
@@ -310,10 +312,6 @@ func QueueOps(ctx *ruraq.XDP) ruraq.XDPAction {
 	default:
 		return ruraq.XDPDrop
 	}
-	peeked, ok := WorkQueue.Peek()
-	if !ok {
-		return ruraq.XDPDrop
-	}
 	var popped uint32
 	var didPop bool
 	select {
@@ -322,7 +320,7 @@ func QueueOps(ctx *ruraq.XDP) ruraq.XDPAction {
 	default:
 		return ruraq.XDPDrop
 	}
-	if didPop && peeked == 42 && popped == 42 {
+	if didPop && popped == 42 {
 		return ruraq.XDPPass
 	}
 	return ruraq.XDPDrop
@@ -357,7 +355,7 @@ func BloomFilterOps(ctx *ruraq.XDP) ruraq.XDPAction {
 }
 
 func PerfEventOutputOp(ctx *ruraq.Tracepoint) {
-	ev := TraceEvent{PID: ctx.PID(), Kind: 2, Value: 77}
+	ev := TraceEvent{PID: uint32(os.Getpid()), Kind: 2, Value: 77}
 	if err := PerfOut.Output(ctx, ev); err != nil {
 		return
 	}
@@ -392,21 +390,10 @@ func RingBlocking(ctx *ruraq.XDP) ruraq.XDPAction {
 	Events <- TraceEvent{}
 	return ruraq.XDPPass
 }
-func RingReceive(ctx *ruraq.XDP) ruraq.XDPAction {
-	_ = <-Events
-	return ruraq.XDPPass
-}
 func RingCross(ctx *ruraq.XDP) ruraq.XDPAction {
 	select {
 	case Events <- TraceEvent{}:
 	case OtherEvents <- TraceEvent{}:
-	default:
-	}
-	return ruraq.XDPPass
-}
-func RingSelectReceive(ctx *ruraq.XDP) ruraq.XDPAction {
-	select {
-	case <-Events:
 	default:
 	}
 	return ruraq.XDPPass
@@ -473,7 +460,7 @@ func NestedHashDeleteRejected(ctx *ruraq.XDP) ruraq.XDPAction {
 	return ruraq.XDPPass
 }
 
-func nestedHashHandle() ruraq.HashMap[uint32, uint64] {
+func nestedHashHandle() map[uint32]uint64 {
 	inner, _ := NestedHash[1]
 	return inner
 }
@@ -528,15 +515,17 @@ type TwoLocks struct {
 }
 
 var (
-	SpinHash       = make(ruraq.HashMap[uint32, *SpinStats], 16)
-	SpinArray      = make(ruraq.Array[SpinStats], 8)
-	SpinTask       = make(ruraq.TaskStorage[*SpinStats])
-	SpinPerCPU     = make(ruraq.PerCPUHashMap[uint32, SpinStats], 16)
-	SpinLRU        = make(ruraq.LRUHashMap[uint32, *SpinStats], 16)
-	SpinByValue    = make(ruraq.HashMap[uint32, SpinStats], 16)
-	SpinTwoFields  = make(ruraq.HashMap[uint32, *TwoLocks], 16)
-	SpinRingBuffer = make(ruraq.RingBuffer[SpinStats], 8)
-	SpinQueue      = make(ruraq.Queue[SpinStats], 8)
+	SpinHash  = make(map[uint32]*SpinStats, 16)
+	SpinArray [8]SpinStats
+	SpinTask  = make(map[*ruraq.Task]*SpinStats)
+	//ruraq:map percpu
+	SpinPerCPU = make(map[uint32]SpinStats, 16)
+	//ruraq:map lru
+	SpinLRU        = make(map[uint32]*SpinStats, 16)
+	SpinByValue    = make(map[uint32]SpinStats, 16)
+	SpinTwoFields  = make(map[uint32]*TwoLocks, 16)
+	SpinRingBuffer chan<- SpinStats = make(chan SpinStats, 8)
+	SpinQueue      = make(chan SpinStats, 8)
 	SpinStack      = ruraq.Stack[SpinStats]{MaxEntries: 8}
 	SpinTrie       = ruraq.LPMTrie[SpinStats]{MaxEntries: 8}
 )
@@ -682,7 +671,10 @@ func SpinLockBadRingBuffer(xdp *ruraq.XDP) ruraq.XDPAction {
 }
 
 func SpinLockBadQueue(xdp *ruraq.XDP) ruraq.XDPAction {
-	_, _ = SpinQueue.Peek()
+	select {
+	case SpinQueue <- SpinStats{}:
+	default:
+	}
 	return ruraq.XDPPass
 }
 
@@ -829,9 +821,10 @@ func ReadOnlyNetfilter(p *ruraq.Netfilter) ruraq.NetfilterAction {
 }
 
 var (
-	nativeSeen   = make(ruraq.HashMap[uint16, uint64], 64)
-	nativeCounts = make(ruraq.Array[uint64], 4)
-	nativeLocal  = make(ruraq.PerCPUHashMap[uint16, uint64], 8)
+	nativeSeen   = make(map[uint16]uint64, 64)
+	nativeCounts [4]uint64
+	//ruraq:map percpu
+	nativeLocal = make(map[uint16]uint64, 8)
 )
 
 func NativeMapCount(_ *ruraq.Tracepoint) {
@@ -865,7 +858,7 @@ type NativeRingEvent struct {
 	Count uint64
 }
 
-var nativeDrops = make(ruraq.RingBuffer[NativeRingEvent], 64)
+var nativeDrops chan<- NativeRingEvent = make(chan NativeRingEvent, 64)
 
 func NativeRingEmit(_ *ruraq.Tracepoint) {
 	select {
@@ -892,8 +885,8 @@ type NativePacketDropEvent struct {
 }
 
 var (
-	packetSeen  = make(ruraq.HashMap[uint16, uint64], 64)
-	packetDrops = make(ruraq.RingBuffer[NativePacketDropEvent], 64)
+	packetSeen                    = make(map[uint16]uint64, 64)
+	packetDrops chan<- NativePacketDropEvent = make(chan NativePacketDropEvent, 64)
 )
 
 func nativeInspectPacket(packet []byte, seen map[uint16]uint64, drops chan<- NativePacketDropEvent) bool {
@@ -920,15 +913,15 @@ func NativeInspectPacketEntry(packet *ruraq.XDP) ruraq.XDPAction {
 }
 
 var (
-	nativeResourceA       = make(ruraq.HashMap[uint32, uint32], 4)
-	nativeResourceB       = make(ruraq.HashMap[uint32, uint32], 8)
-	nativeResourceArray   = make(ruraq.Array[uint32], 4)
-	nativeResourceRing    = make(ruraq.RingBuffer[uint32], 4)
+	nativeResourceA       = make(map[uint32]uint32, 4)
+	nativeResourceB       = make(map[uint32]uint32, 8)
+	nativeResourceArray   [4]uint32
+	nativeResourceRing    chan<- uint32 = make(chan uint32, 4)
 	nativeResourceEntries = 4
-	nativeResourceDynamic = make(ruraq.HashMap[uint32, uint32], nativeResourceEntries)
-	nativeResourceZero    = make(ruraq.Array[uint32], 0)
-	nativeResourceMissing = make(ruraq.HashMap[uint32, uint32])
-	nativeResourceBadRing = make(ruraq.RingBuffer[uint32], 0)
+	nativeResourceDynamic = make(map[uint32]uint32, nativeResourceEntries)
+	nativeResourceZero    = make(map[uint32]uint32, 0)
+	nativeResourceMissing = make(map[uint32]uint32)
+	nativeResourceBadRing chan<- uint32 = make(chan uint32, 0)
 )
 
 func NativeMapRejectDynamic(_ *ruraq.Tracepoint) {
@@ -950,30 +943,8 @@ func NativeMapRejectInvalidRing(_ *ruraq.Tracepoint) {
 	}
 }
 
-func NativeMapRejectLocalMap(_ *ruraq.Tracepoint) {
-	values := make(ruraq.HashMap[uint32, uint32], 4)
-	values[1]++
-}
-
-func NativeMapRejectLocalArray(_ *ruraq.Tracepoint) {
-	values := make(ruraq.Array[uint32], 4)
-	values[1]++
-}
-
-func NativeMapRejectLocalRing(_ *ruraq.Tracepoint) {
-	values := make(ruraq.RingBuffer[uint32], 4)
-	select {
-	case values <- 1:
-	default:
-	}
-}
-
 func NativeMapRejectReassign(_ *ruraq.Tracepoint) {
 	nativeResourceA = nativeResourceB
-}
-
-func NativeMapRejectReslice(_ *ruraq.Tracepoint) {
-	nativeResourceArray = nativeResourceArray[1:]
 }
 
 func NativeMapRejectLength(_ *ruraq.Tracepoint) {
@@ -984,14 +955,6 @@ func NativeMapRejectRange(_ *ruraq.Tracepoint) {
 	for key := range nativeResourceA {
 		delete(nativeResourceA, key)
 	}
-}
-
-func NativeMapRejectAppend(_ *ruraq.Tracepoint) {
-	_ = append(nativeResourceArray, 1)
-}
-
-func NativeMapRejectReceive(_ *ruraq.Tracepoint) {
-	_ = <-nativeResourceRing
 }
 
 func NativeMapRejectDistinctPhi(_ *ruraq.Tracepoint) {

@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"net/netip"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestPacketBytesNativeView(t *testing.T) {
@@ -43,13 +45,10 @@ func TestPacketBytesNativeView(t *testing.T) {
 func TestNativeContextAndProgramArray(t *testing.T) {
 	comm := Comm{'w', 'o', 'r', 'k', 0, 'x'}
 	ctx := SockAddr{
-		taskContext:  taskContext{PIDValue: 17, TIDValue: 23, UIDValue: 31, GIDValue: 37, CommValue: comm},
-		sockAddrMeta: sockAddrMeta{family: SockFamilyInet6},
+		taskContext:  taskContext{CommValue: comm},
+		sockAddrMeta: sockAddrMeta{family: unix.AF_INET6},
 		addr6:        netip.MustParseAddr("2001:db8::1").As16(),
 		portValue:    443,
-	}
-	if ctx.PID() != 17 || ctx.TID() != 23 || ctx.UID() != 31 || ctx.GID() != 37 {
-		t.Fatal("task context did not preserve its native backing values")
 	}
 	name, err := ctx.Comm()
 	if err != nil {
@@ -61,29 +60,10 @@ func TestNativeContextAndProgramArray(t *testing.T) {
 	if got, want := ctx.AddrPort(), netip.MustParseAddrPort("[2001:db8::1]:443"); got != want {
 		t.Fatalf("AddrPort() = %v, want %v", got, want)
 	}
-	if ctx.Port() != 443 || ctx.Addr() != netip.MustParseAddr("2001:db8::1") {
-		t.Fatal("socket address accessors did not preserve host-order values")
-	}
 
-	stages := make(ProgramArray[func(*XDP) XDPAction], 1)
+	var stages [1]func(*XDP) XDPAction
 	stages[0] = func(*XDP) XDPAction { return XDPDrop }
 	if got := stages[0](&XDP{}); got != XDPDrop {
-		t.Fatalf("native ProgramArray dispatch = %v, want %v", got, XDPDrop)
-	}
-}
-
-func TestNativeArrayLookupAndUpdate(t *testing.T) {
-	values := Array[int]{10, 20}
-	if got := values.Lookup(1); got == nil || *got != 20 {
-		t.Fatalf("Lookup(1) = %v, want pointer to 20", got)
-	}
-	if got := values.Lookup(2); got != nil {
-		t.Fatalf("Lookup(2) = %v, want nil", got)
-	}
-	if !values.Update(1, 42) || values[1] != 42 {
-		t.Fatalf("Update(1, 42) = false or left value %d", values[1])
-	}
-	if values.Update(2, 7) {
-		t.Fatal("Update(2, 7) succeeded out of range")
+		t.Fatalf("native program array dispatch = %v, want %v", got, XDPDrop)
 	}
 }

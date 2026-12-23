@@ -8,6 +8,8 @@ package main
 import (
 	"net/netip"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
@@ -19,8 +21,8 @@ type Backend struct {
 }
 
 var (
-	routes        = make(ruraq.ArrayOfHashMaps[uint32, Backend], 1)
-	lastLocalPort = make(ruraq.Array[uint32], 1)
+	routes        [1]map[uint32]Backend
+	lastLocalPort [1]uint32
 )
 
 //ruraq:section cgroup/connect4
@@ -29,10 +31,11 @@ func Connect4(ctx *ruraq.SockAddr) bool {
 	if table == nil {
 		return true
 	}
-	if !ctx.Addr().Is4() {
+	ep := ctx.AddrPort()
+	if !ep.Addr().Is4() {
 		return true
 	}
-	dst, ok := table[uint32(ctx.Port())]
+	dst, ok := table[uint32(ep.Port())]
 	if !ok {
 		return true
 	}
@@ -43,8 +46,8 @@ func Connect4(ctx *ruraq.SockAddr) bool {
 
 // TrackEstablished records the client local port on active TCP establishment.
 func TrackEstablished(ctx *ruraq.SockOps) bool {
-	if ctx.Operation() == ruraq.SockOpActiveEstablished {
-		lastLocalPort.Update(0, uint32(ctx.LocalPort()))
+	if ctx.Operation() == unix.BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB {
+		lastLocalPort[0] = uint32(ctx.LocalPort())
 	}
 	return true
 }

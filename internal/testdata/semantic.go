@@ -3,7 +3,11 @@
 
 package fixtures
 
-import "ruraq.dev"
+import (
+	"os"
+
+	"ruraq.dev"
+)
 
 var RuntimeChannel = make(chan int32, 1)
 
@@ -67,7 +71,7 @@ func ReachableRecover(ctx *ruraq.Tracepoint) {
 }
 
 func ReachablePrint(ctx *ruraq.Tracepoint) {
-	print("pid", ctx.PID(), 1, 2, 3)
+	print("pid", uint32(os.Getpid()), 1, 2, 3)
 }
 
 func ReachablePrintln(ctx *ruraq.Tracepoint) {
@@ -107,6 +111,6 @@ func ContextDereference(ctx *ruraq.Tracepoint) {
 }
 
 func DynamicPrintk(ctx *ruraq.Tracepoint) {
-	message := string(rune(ctx.PID()))
+	message := string(rune(os.Getpid()))
 	print(message)
 }

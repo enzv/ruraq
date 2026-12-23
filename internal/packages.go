@@ -4063,14 +4063,21 @@ func xdpFragmentReader(fn *ssa.Function) (types.Type, bool) {
 	}
 	path := ssaFunctionPackagePath(fn)
 	recv := fn.Signature.Recv().Type()
-	if !isContextType(recv, path, "XDP") {
-		return nil, false
+	if isContextType(recv, path, "XDP") {
+		obj := object.Pkg().Scope().Lookup("fragmentReader")
+		if obj == nil {
+			return nil, false
+		}
+		return types.NewPointer(obj.Type()), true
 	}
-	obj := object.Pkg().Scope().Lookup("fragmentReader")
-	if obj == nil {
-		return nil, false
+	if isContextType(recv, path, "Netfilter") {
+		obj := object.Pkg().Scope().Lookup("netfilterPacket")
+		if obj == nil {
+			return nil, false
+		}
+		return types.NewPointer(obj.Type()), true
 	}
-	return types.NewPointer(obj.Type()), true
+	return nil, false
 }
 
 // isXDPFragmentReadAtCall recognizes only ReadAt invoked on the ReaderAt
@@ -4727,7 +4734,16 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					if stored, ok := state.memory[location]; ok {
 						setRangeIR(state, value, stored)
 					} else if pointer.allocation != NoValue && !state.invalidMemory[pointer.allocation] {
-						setRangeIR(state, value, exactRange(new(big.Int)))
+						overlaps := false
+						for old := range state.memory {
+							if sameMemoryRegionIR(old, location) && rangesOverlap(old.offset, old.size, location.offset, location.size) {
+								overlaps = true
+								break
+							}
+						}
+						if !overlaps {
+							setRangeIR(state, value, exactRange(new(big.Int)))
+						}
 					}
 					if state.nonZeroMemory[location] {
 						state.nonZero[value.ID] = true
@@ -4773,12 +4789,17 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 	case IROpIndexAddr:
 		if value != nil && len(instruction.Args) == 2 {
 			base, index := function.Value(instruction.Args[0]), function.Value(instruction.Args[1])
-			if element, ok := syncMutexArrayElement(base.Type, packagePath); ok {
-				size := sizes.Sizeof(element)
-				if size > 0 {
-					state.pointers[value.ID] = pointerFactIR{kind: pointerMapValue, mapGlobal: resourceGlobalFromValueIR(function, base.ID, make(map[ValueID]bool)), origin: value.ID,
-						allocationExtent: size, offset: exactRange(new(big.Int)), extent: size, alignment: max(1, int(sizes.Alignof(element)))}
-					state.nonNil[value.ID] = true
+			if base != nil {
+				if global := resourceGlobalFromValueIR(function, base.ID, make(map[ValueID]bool)); global != nil &&
+					(global.NativeMapKind == ebpf.Array || global.NativeMapKind == ebpf.PerCPUArray) {
+					if pointerType, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
+						size := sizes.Sizeof(pointerType.Elem())
+						if size > 0 {
+							state.pointers[value.ID] = pointerFactIR{kind: pointerMapValue, mapGlobal: global, origin: value.ID,
+								allocationExtent: size, offset: exactRange(new(big.Int)), extent: size, alignment: max(1, int(sizes.Alignof(pointerType.Elem())))}
+							state.nonNil[value.ID] = true
+						}
+					}
 				}
 			}
 			if base != nil && index != nil {
@@ -4813,11 +4834,11 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 		if value != nil && len(instruction.Args) >= 1 {
 			base := function.Value(instruction.Args[0])
 			if base != nil {
-				if element, ok := syncMutexMapValue(base.Type, packagePath); ok {
+				if global := resourceGlobalFromValueIR(function, base.ID, make(map[ValueID]bool)); isMapPointerValueGlobal(global, packagePath) {
 					if pointerType, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
-						size := sizes.Sizeof(element)
+						size := sizes.Sizeof(pointerType.Elem())
 						if size > 0 && !instruction.CommaOk {
-							state.pointers[value.ID] = pointerFactIR{kind: pointerMapValue, mapGlobal: resourceGlobalFromValueIR(function, base.ID, make(map[ValueID]bool)), origin: value.ID,
+							state.pointers[value.ID] = pointerFactIR{kind: pointerMapValue, mapGlobal: global, origin: value.ID,
 								allocationExtent: size, offset: exactRange(new(big.Int)), extent: size, alignment: max(1, int(sizes.Alignof(pointerType.Elem())))}
 						}
 					}
@@ -4830,10 +4851,13 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 			if lookup != nil && lookup.Def != nil && lookup.Def.Operation == IROpLookup && len(lookup.Def.Args) >= 1 {
 				base := function.Value(lookup.Def.Args[0])
 				if base != nil {
-					if element, ok := syncMutexMapValue(base.Type, packagePath); ok {
-						size := sizes.Sizeof(element)
-						if size > 0 {
-							state.pointers[value.ID] = pointerFactIR{kind: pointerMapValue, mapGlobal: resourceGlobalFromValueIR(function, base.ID, make(map[ValueID]bool)), origin: value.ID, allocationExtent: size, offset: exactRange(new(big.Int)), extent: size, alignment: max(1, int(sizes.Alignof(element)))}
+					if global := resourceGlobalFromValueIR(function, base.ID, make(map[ValueID]bool)); isMapPointerValueGlobal(global, packagePath) {
+						if pointerType, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
+							size := sizes.Sizeof(pointerType.Elem())
+							if size > 0 {
+								state.pointers[value.ID] = pointerFactIR{kind: pointerMapValue, mapGlobal: global, origin: value.ID,
+									allocationExtent: size, offset: exactRange(new(big.Int)), extent: size, alignment: max(1, int(sizes.Alignof(pointerType.Elem())))}
+							}
 						}
 					}
 				}
@@ -4933,6 +4957,22 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 				state.memory[location] = storedRange
 				if storedRange.min != nil && (storedRange.min.Sign() > 0 || storedRange.max.Sign() < 0) {
 					state.nonZeroMemory[location] = true
+				}
+			}
+		}
+	case IROpMapUpdate:
+		if len(instruction.Args) != 0 {
+			if global := resourceGlobalFromValueIR(function, instruction.Args[0], make(map[ValueID]bool)); global != nil {
+				for id, pointer := range state.pointers {
+					if pointer.kind != pointerMapValue || pointer.mapGlobal != global {
+						continue
+					}
+					pointer.invalidated = true
+					state.pointers[id] = pointer
+					delete(state.nonNil, id)
+					if pointer.origin != NoValue {
+						delete(state.nonNil, pointer.origin)
+					}
 				}
 			}
 		}
@@ -5094,12 +5134,12 @@ func validateMapPointerProofsIR(instruction *InstructionIR, state flowStateIR, p
 	if outer == nil {
 		return nil
 	}
-	outerType, ok := mapResourceType(outer.Type, packagePath)
+	outerType, ok := mapResourceTypeForGlobal(outer, packagePath)
 	if !ok || outerType.kind != ebpf.ArrayOfMaps && outerType.kind != ebpf.HashOfMaps {
 		return nil
 	}
 	baseType, ok := mapResourceType(baseValue.Type, packagePath)
-	if !ok || baseType.kind == ebpf.ArrayOfMaps || baseType.kind == ebpf.HashOfMaps {
+	if ok && (baseType.kind == ebpf.ArrayOfMaps || baseType.kind == ebpf.HashOfMaps) {
 		return nil
 	}
 	if pointer, ok := state.pointers[base]; ok && pointer.origin != NoValue && state.nonNil[pointer.origin] {
@@ -5149,10 +5189,24 @@ func mapWritesReachableIR(function *FunctionIR, packagePath string, seen map[*Fu
 			continue
 		}
 		for _, instruction := range block.Instructions {
-			if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil {
+			if instruction == nil {
+				continue
+			}
+			if instruction.Operation == IROpMapUpdate && len(instruction.Args) != 0 {
+				if global := resourceGlobalFromValueIR(function, instruction.Args[0], make(map[ValueID]bool)); global != nil {
+					writes[global] = true
+				}
+				continue
+			}
+			if instruction.Operation != IROpCall || instruction.Call == nil {
 				continue
 			}
 			call := instruction.Call
+			if call.Builtin == "delete" && len(call.Args) != 0 {
+				if global := resourceGlobalFromValueIR(function, call.Args[0], make(map[ValueID]bool)); global != nil {
+					writes[global] = true
+				}
+			}
 			if operation, ok := resolveMapCallOperationIR(function, call, packagePath); ok && operation.writesMap && len(call.Args) != 0 {
 				if global := resourceGlobalFromValueIR(function, call.Args[0], make(map[ValueID]bool)); global != nil {
 					writes[global] = true
@@ -5185,6 +5239,9 @@ func invalidateMapPointersForCallIR(state *flowStateIR, call *CallCommonIR, pack
 				delete(state.nonNil, pointer.origin)
 			}
 		}
+	}
+	if call.Builtin == "delete" && len(call.Args) != 0 {
+		invalidate(resourceGlobalFromValueIR(state.function, call.Args[0], make(map[ValueID]bool)))
 	}
 	if operation, ok := resolveMapCallOperationIR(state.function, call, packagePath); ok && operation.writesMap && len(call.Args) != 0 {
 		invalidate(resourceGlobalFromValueIR(state.function, call.Args[0], make(map[ValueID]bool)))

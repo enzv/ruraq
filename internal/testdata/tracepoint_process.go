@@ -6,6 +6,7 @@ package fixtures
 import (
 	"bytes"
 	"math/rand/v2"
+	"os"
 	"time"
 
 	"ruraq.dev"
@@ -17,10 +18,10 @@ type ProcessTraceEvent struct {
 	Value uint64
 }
 
-var ProcessEvents = make(ruraq.RingBuffer[ProcessTraceEvent], 32768)
+var ProcessEvents chan<- ProcessTraceEvent = make(chan ProcessTraceEvent, 32768)
 
 func TracepointProcessEvent(ctx *ruraq.Tracepoint) {
-	pid := ctx.PID()
+	pid := uint32(os.Getpid())
 	if pid != 0 {
 		println("Process observed", pid, int32(-1), uint64(3))
 		event := ProcessTraceEvent{PID: pid, Kind: 3, Value: 0x50524f43455353}
@@ -33,31 +34,27 @@ func TracepointProcessEvent(ctx *ruraq.Tracepoint) {
 
 func TaskIteratorObservation(_ *ruraq.TaskIter) {}
 
-var SyscallSamples = make(ruraq.Array[int64], 3)
+var SyscallSamples [3]int64
 
 //ruraq:section raw_tp/sys_enter
 func TracepointSyscallNumber(ctx *ruraq.RawTracepoint) {
-	pid := SyscallSamples.Lookup(0)
-	if pid == nil || *pid != int64(ctx.PID()) {
+	if SyscallSamples[0] != int64(os.Getpid()) {
 		return
 	}
 	number := ctx.SyscallNumber()
-	expected := SyscallSamples.Lookup(1)
-	if expected != nil && number == *expected {
-		SyscallSamples.Update(2, number)
+	if number == SyscallSamples[1] {
+		SyscallSamples[2] = number
 	}
 }
 
 //ruraq:section raw_tp/sys_exit
 func TracepointSyscallResult(ctx *ruraq.RawTracepoint) {
-	pid := SyscallSamples.Lookup(0)
-	if pid == nil || *pid != int64(ctx.PID()) {
+	if SyscallSamples[0] != int64(os.Getpid()) {
 		return
 	}
 	result := ctx.SyscallResult()
-	expected := SyscallSamples.Lookup(1)
-	if expected != nil && result == *expected {
-		SyscallSamples.Update(2, result)
+	if result == SyscallSamples[1] {
+		SyscallSamples[2] = result
 	}
 }
 
@@ -76,38 +73,38 @@ func rawSyscallNumberFromHelper(ctx *ruraq.RawTracepoint) int32 {
 
 func TracepointCompilerManagedLocal(ctx *ruraq.RawTracepoint) {
 	event := new(ProcessTraceEvent)
-	event.PID = ctx.PID()
+	event.PID = uint32(os.Getpid())
 	_ = event.PID
 }
 
 func TracepointTestFinish(ctx *ruraq.RawTracepoint) {
-	ctx.SetStatus(40 + int32(ctx.PID()&7))
+	ctx.SetStatus(40 + int32(uint32(os.Getpid())&7))
 }
 
-var HelperOutputs = make(ruraq.Array[uint64], 6)
+var HelperOutputs [6]uint64
 
 func TracepointScalarAndCommHelpers(ctx *ruraq.Tracepoint) {
 	started := time.Now()
 	deadline := started.Add(5 * time.Millisecond)
 	if deadline.After(started) {
-		HelperOutputs.Update(0, uint64(time.Since(started)))
+		HelperOutputs[0] = uint64(time.Since(started))
 	}
-	HelperOutputs.Update(1, uint64(ruraq.CurrentCPU()))
-	HelperOutputs.Update(2, uint64(ctx.UID()))
-	HelperOutputs.Update(3, uint64(ctx.GID()))
-	HelperOutputs.Update(4, uint64(rand.Uint32()))
+	HelperOutputs[1] = uint64(ruraq.CurrentCPU())
+	HelperOutputs[2] = uint64(os.Getuid())
+	HelperOutputs[3] = uint64(os.Getgid())
+	HelperOutputs[4] = uint64(rand.Uint32())
 	if comm, err := ctx.Comm(); err == nil {
-		HelperOutputs.Update(5, uint64(comm[0]))
+		HelperOutputs[5] = uint64(comm[0])
 	}
 }
 
-var RandomSamples = make(ruraq.Array[uint64], 2)
-var StartTimes = make(ruraq.TaskStorage[time.Time])
-var HashStartTimes = make(ruraq.HashMap[uint32, time.Time], 64)
+var RandomSamples [2]uint64
+var StartTimes = make(map[*ruraq.Task]time.Time)
+var HashStartTimes = make(map[uint32]time.Time, 64)
 
 func TracepointRandomSamples(ctx *ruraq.Tracepoint) {
-	RandomSamples.Update(0, uint64(rand.IntN(100)))
-	RandomSamples.Update(1, rand.Uint64())
+	RandomSamples[0] = uint64(rand.IntN(100))
+	RandomSamples[1] = rand.Uint64()
 }
 
 func TracepointRandomZeroRejected(ctx *ruraq.Tracepoint) {
@@ -122,7 +119,7 @@ func TracepointTaskTime(ctx *ruraq.RawTracepoint) {
 	if started, ok := StartTimes[task]; ok {
 		delete(StartTimes, task)
 		if time.Since(started) > 10*time.Millisecond {
-			println("slow task", ctx.PID())
+			println("slow task", uint32(os.Getpid()))
 		}
 		return
 	}
@@ -130,12 +127,13 @@ func TracepointTaskTime(ctx *ruraq.RawTracepoint) {
 }
 
 func TracepointHashTime(ctx *ruraq.Tracepoint) {
-	if started, ok := HashStartTimes[ctx.PID()]; ok {
-		delete(HashStartTimes, ctx.PID())
+	pid := uint32(os.Getpid())
+	if started, ok := HashStartTimes[pid]; ok {
+		delete(HashStartTimes, pid)
 		_ = time.Since(started)
 		return
 	}
-	HashStartTimes[ctx.PID()] = time.Now()
+	HashStartTimes[pid] = time.Now()
 }
 
 func TracepointProbeReadHelpers(ctx *ruraq.Tracepoint) {
@@ -147,8 +145,8 @@ func TracepointProbeReadHelpers(ctx *ruraq.Tracepoint) {
 	if err != nil {
 		ubuf = 0xcafebabe
 	}
-	HelperOutputs.Update(0, kbuf)
-	HelperOutputs.Update(1, ubuf)
+	HelperOutputs[0] = kbuf
+	HelperOutputs[1] = ubuf
 }
 
 func TracepointProbeReadBoolRejected(ctx *ruraq.Tracepoint) {

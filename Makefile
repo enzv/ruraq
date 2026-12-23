@@ -8,6 +8,7 @@ HUGO ?= hugo
 GOLANGCI_LINT ?= golangci-lint
 GOVULNCHECK ?= govulncheck
 ACTIONLINT ?= actionlint
+DEADCODE_TOOL ?= golang.org/x/tools/cmd/deadcode@v0.53.0
 
 # The VM targets require Linux utilities and Vimto.
 FLOCK ?= flock
@@ -52,7 +53,7 @@ sources = $(srcdir) $(srcdir)/Makefile $(srcdir)/go.mod $(srcdir)/go.sum \
 
 .SUFFIXES:
 .DELETE_ON_ERROR:
-.PHONY: all build check check-spdx lint lint-actions vuln cross test kernel kernel-experimental profile benchmark print-kernels release clean-dist stage-evidence site clean
+.PHONY: all build check check-spdx lint lint-actions vuln cross deadcode test kernel kernel-experimental profile benchmark print-kernels release clean-dist stage-evidence site clean
 
 all: build
 
@@ -103,6 +104,10 @@ check-spdx:
 	test -f LICENSE; test -f LICENSE-GPL-2.0-only; \
 	test -f LICENSE-BSD-2-Clause; test -f LICENSE-CC-BY-4.0; \
 	test -z "$$(find www -type f -name '*.go' -print -quit)"
+
+deadcode:
+	cd "$(srcdir)" && GOWORK=off $(GO) run $(DEADCODE_TOOL) -filter='^ruraq[.]dev(/|$$)' ./...
+	cd "$(srcdir)" && GOWORK=off $(GO) run $(DEADCODE_TOOL) -test -filter='^ruraq[.]dev(/|$$)' ./...
 
 test:
 	cd "$(srcdir)" && $(GO) generate ./examples/...

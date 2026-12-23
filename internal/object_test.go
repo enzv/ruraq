@@ -23,7 +23,7 @@ type nativeSpinStats struct {
 }
 
 func TestGoNativeSpinLockCollections(t *testing.T) {
-	queue := make(ruraq.Queue[uint32], 2)
+	queue := make(chan uint32, 2)
 	queue <- 7
 	select {
 	case got := <-queue:
@@ -35,26 +35,26 @@ func TestGoNativeSpinLockCollections(t *testing.T) {
 	}
 
 	var task *ruraq.Task
-	tasks := make(ruraq.TaskStorage[*nativeSpinStats])
+	tasks := make(map[*ruraq.Task]*nativeSpinStats)
 	shared := &nativeSpinStats{}
 	tasks[task] = shared
 	if got, ok := tasks[task]; !ok || got != shared {
-		t.Fatalf("TaskStorage lookup = (%p, %t), want (%p, true)", got, ok, shared)
+		t.Fatalf("task storage lookup = (%p, %t), want (%p, true)", got, ok, shared)
 	}
 
-	arrays := make(ruraq.ArrayOfHashMaps[uint32, uint64], 1)
-	arrays[0] = make(ruraq.HashMap[uint32, uint64])
+	var arrays [1]map[uint32]uint64
+	arrays[0] = make(map[uint32]uint64)
 	arrays[0][9] = 11
-	nested := make(ruraq.HashOfHashMaps[uint32, uint32, uint64])
-	nested[3] = make(ruraq.HashMap[uint32, uint64])
+	nested := make(map[uint32]map[uint32]uint64)
+	nested[3] = make(map[uint32]uint64)
 	nested[3][9] = 12
 	if arrays[0][9] != 11 || nested[3][9] != 12 {
 		t.Fatalf("nested Go maps = (%d, %d), want (11, 12)", arrays[0][9], nested[3][9])
 	}
 
-	flows := make(ruraq.HashMap[uint32, *nativeSpinStats])
+	flows := make(map[uint32]*nativeSpinStats)
 	flows[1] = shared
-	slots := make(ruraq.Array[nativeSpinStats], 1)
+	var slots [1]nativeSpinStats
 	var workers sync.WaitGroup
 	for range 8 {
 		workers.Add(1)
@@ -535,10 +535,6 @@ func TestCompileNetfilterContextContract(t *testing.T) {
 			t.Errorf("object does not contain BTF projection root %s: %v", name, err)
 		}
 	}
-	if object, err := ruraq.CompileObject(source, "NetfilterPacketWrite", ebpf.Netfilter, options); object != nil ||
-		err == nil || !strings.Contains(err.Error(), "kernel fields are read-only") {
-		t.Errorf("compile Netfilter write = (%d bytes, %v), want read-only error", len(object), err)
-	}
 }
 
 func relocationTypes(relocations btf.CORERelocationOffsets) []*btf.CORERelocation {
@@ -667,8 +663,8 @@ func inspect(pkt []byte, seen map[uint16]uint64, drops chan<- dropEvent) bool {
 }
 
 func TestMapsInspect(t *testing.T) {
-	seen := make(ruraq.HashMap[uint16, uint64], 64)
-	drops := make(ruraq.RingBuffer[dropEvent], 1)
+	seen := make(map[uint16]uint64, 64)
+	drops := make(chan dropEvent, 1)
 	pkt := make([]byte, 14)
 	binary.BigEndian.PutUint16(pkt[12:], 0x0800)
 	if !inspect(pkt, seen, drops) || len(drops) != 0 {

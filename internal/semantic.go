@@ -947,7 +947,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if pointer.mapGlobal != nil {
 				resource, supported = resources[pointer.mapGlobal.Name]
 			}
-			if !supported || syncMutexFieldCount(resource.valueType, make(map[types.Type]bool)) != 1 {
+			if !supported || resource.hasKptr || (!resource.pointerValue && resource.kind != ebpf.Array && resource.kind != ebpf.PerCPUArray) {
 				return reject(rejectProof, "map Lookup results are read-only; mutate a Kptr field only through Kptr.Swap")
 			}
 		} else if pointer.kind == pointerGlobalData && pointer.global != nil && analysis.globals != nil {
@@ -2122,6 +2122,15 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		}
 		return nil
 	}
+	if call.StaticResolution.contract == exactContractTaskIdentity {
+		if helperContract, ok := resolveTaskIdentityCallIR(call.StaticExt); ok {
+			if !taskIdentityAdmittedInContract(contract) {
+				return semanticError(fset, instruction.Position, rejectTarget,
+					fmt.Sprintf("%s requires a task context and is not supported in %s hooks", helperContract.name, contract.name))
+			}
+			return nil
+		}
+	}
 	if handled, reason, err := validateSemanticStdlibCallIR(instruction, analysis); handled {
 		if err != nil {
 			return wrapSemanticError(fset, instruction.Position, reason, err)
@@ -2187,7 +2196,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			if call.Builtin == "len" {
 				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
-					if kind, ok := mapResourceType(global.Type, packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
+					if kind, ok := mapResourceTypeForGlobal(global, packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
 						return nil
 					}
 				}

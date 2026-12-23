@@ -17,15 +17,14 @@ const (
 )
 
 var (
-	policyFlags = make(ruraq.HashMap[uint32, uint8], 16)
-	denyCounts  = make(ruraq.PerCPUArray[uint64], 4)
+	policyFlags = make(map[uint32]uint8, 16)
+	//ruraq:map percpu
+	denyCounts [4]uint64
 )
 
 func isDenied(key uint32) bool {
-	if v := policyFlags.Lookup(key); v != nil && *v != 0 {
-		if c := denyCounts.Lookup(key); c != nil {
-			denyCounts.Update(key, *c+1)
-		}
+	if v, ok := policyFlags[key]; ok && v != 0 {
+		denyCounts[key]++
 		return true
 	}
 	return false

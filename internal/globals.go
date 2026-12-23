@@ -177,7 +177,7 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		}
 
 		object := global.Object
-		if object == nil || isMapDescriptorType(object.Type(), ruraqPackagePath) || isChannelType(object.Type()) {
+		if object == nil || isMapDescriptorIR(global, ruraqPackagePath) || isChannelType(object.Type()) {
 			continue
 		}
 		if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel {
@@ -296,7 +296,7 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			if isZeroSizedStructType(object.Type()) {
 				continue
 			}
-			if isMapDescriptorType(object.Type(), ruraqPackagePath) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || !isMemoryType(object.Type()) {
+			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || isMapDescriptorObject(object, source, ruraqPackagePath) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || !isMemoryType(object.Type()) {
 				continue
 			}
 			if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel {
@@ -443,7 +443,7 @@ func isOrdinaryPackageGlobalIR(global *GlobalIR, ruraqPackagePath string) bool {
 	if isZeroSizedStructType(global.Object.Type()) {
 		return false
 	}
-	if isMapDescriptorType(global.Object.Type(), ruraqPackagePath) || isChannelType(global.Object.Type()) {
+	if isMapDescriptorIR(global, ruraqPackagePath) || isChannelType(global.Object.Type()) {
 		return false
 	}
 	if _, sentinel := sentinelErrorCodeObject(global.Object, ruraqPackagePath); sentinel {
@@ -503,7 +503,7 @@ func isBPFArrayElementAddressIR(function *FunctionIR, id ValueID, packagePath st
 			return false
 		}
 		if global, _, ok := globalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool)); ok && global != nil {
-			if kind, ok := mapResourceType(global.Type, packagePath); ok && kind.kind == ebpf.Array {
+			if kind, ok := mapResourceTypeForGlobal(global, packagePath); ok && kind.kind == ebpf.Array {
 				return true
 			}
 		}
@@ -691,7 +691,7 @@ func firstUsedAnyGlobalIR(used map[*GlobalIR]bool, ruraqPackagePath string) *Glo
 	var candidates []*GlobalIR
 	for global := range used {
 		object := global.Object
-		if object == nil || object.Pkg() == nil || isChannelType(object.Type()) || isMapDescriptorType(object.Type(), ruraqPackagePath) {
+		if object == nil || object.Pkg() == nil || isChannelType(object.Type()) || isMapDescriptorIR(global, ruraqPackagePath) {
 			continue
 		}
 		candidates = append(candidates, global)
@@ -710,28 +710,6 @@ func firstUsedAnyGlobalIR(used map[*GlobalIR]bool, ruraqPackagePath string) *Glo
 		return nil
 	}
 	return candidates[0]
-}
-
-func isMapDescriptorType(typ types.Type, ruraqPackagePath string) bool {
-	if typ == nil {
-		return false
-	}
-	typ = types.Unalias(typ)
-	if pointer, ok := typ.(*types.Pointer); ok {
-		typ = types.Unalias(pointer.Elem())
-	}
-	if _, ok := kptrElementType(typ, ruraqPackagePath); ok {
-		return true
-	}
-	named, ok := typ.(*types.Named)
-	if !ok {
-		return false
-	}
-	if named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != ruraqPackagePath {
-		return false
-	}
-	_, ok = resolveMapKind(named, ruraqPackagePath)
-	return ok
 }
 
 func sentinelErrorCodeObject(object *types.Var, ruraqPackagePath string) (uint64, bool) {

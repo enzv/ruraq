@@ -10,12 +10,14 @@ import (
 	"log/slog"
 	"slices"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
 var (
 	localSockets = ruraq.SockMap{MaxEntries: 1024}
-	policyPorts  = make(ruraq.HashMap[uint16, uint8], 256)
+	policyPorts  = make(map[uint16]uint8, 256)
 )
 
 // FilterIngress drops IPv4 TCP/UDP packets whose destination port is blocked in
@@ -41,7 +43,7 @@ func FilterIngress(p *ruraq.TC) ruraq.TCAction {
 
 // TrackSocket logs newly established passive TCP connections using slog.
 func TrackSocket(ctx *ruraq.SockOps) bool {
-	if ctx.Operation() == ruraq.SockOpPassiveEstablished {
+	if ctx.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
 		slog.Info("socket established", "port", ctx.LocalPort())
 	}
 	return true

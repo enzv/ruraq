@@ -24,11 +24,12 @@ package kernel
 import (
 	"encoding/binary"
 	rules "example.org/rules/policy"
+	"os"
 	"ruraq.dev"
 )
 
 func ImportedEntry(ctx *ruraq.Tracepoint) {
-	first := rules.Allowed(ctx.PID())
+	first := rules.Allowed(uint32(os.Getpid()))
 	second := rules.Allowed(120)
 	if first && second {
 		return
@@ -123,10 +124,10 @@ import (
 	"ruraq.dev"
 )
 
-var RootEffectMap = make(ruraq.HashMap[uint32, uint32], 8)
+var RootEffectMap = make(map[uint32]*uint32, 8)
 
 func ImportedMapEffects(ctx *ruraq.Tracepoint) {
-	value := RootEffectMap.Lookup(0)
+	value := RootEffectMap[0]
 	if value == nil {
 		return
 	}
@@ -142,8 +143,6 @@ func ImportedStaleMapEffects(ctx *ruraq.Tracepoint) {
 -- variants/policy_layout.go --
 package policy
 
-import "ruraq.dev"
-
 type layoutEvent struct {
 	Wide  uint64
 	Word  uint32
@@ -151,7 +150,7 @@ type layoutEvent struct {
 	Byte  uint8
 }
 
-var LayoutEvents = make(ruraq.RingBuffer[layoutEvent], 32768)
+var LayoutEvents chan<- layoutEvent = make(chan layoutEvent, 32768)
 
 func EmitLayoutEvent() bool {
 	event := layoutEvent{Wide: 1, Word: 2, Short: 3, Byte: 4}
@@ -166,12 +165,12 @@ func EmitLayoutEvent() bool {
 -- variants/policy_map_effect.go --
 package policy
 
-import "ruraq.dev"
-
-var ExtEffectMap = make(ruraq.HashMap[uint32, uint32], 8)
+var ExtEffectMap = make(map[uint32]*uint32, 8)
 
 func writeEffectMap() bool {
-	return ExtEffectMap.Update(0, 1)
+	v := uint32(1)
+	ExtEffectMap[0] = &v
+	return true
 }
 
 func UpdateEffectMap() bool {
@@ -179,7 +178,7 @@ func UpdateEffectMap() bool {
 }
 
 func ReadAfterWriteEffectMap() int32 {
-	value := ExtEffectMap.Lookup(0)
+	value := ExtEffectMap[0]
 	if value == nil {
 		return 0
 	}

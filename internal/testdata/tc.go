@@ -25,14 +25,9 @@ func SocketFilterByte(ctx *ruraq.SocketFilter) int {
 
 func NetfilterPacketPolicy(ctx *ruraq.Netfilter) ruraq.NetfilterAction {
 	// An IPv4 UDP packet with a seven-byte payload carries 35 bytes at LOCAL_OUT.
-	if ctx.Packet().Length == 35 {
+	if ctx.PacketLen() == 35 {
 		return ruraq.NetfilterDrop
 	}
-	return ruraq.NetfilterAccept
-}
-
-func NetfilterPacketWrite(ctx *ruraq.Netfilter) ruraq.NetfilterAction {
-	ctx.Packet().Length = 35
 	return ruraq.NetfilterAccept
 }
 
@@ -78,18 +73,17 @@ func CgroupSysctlPolicy(ctx *ruraq.Sysctl) bool {
 
 //ruraq:section cgroup/sock_create
 func CgroupSocketPolicy(ctx *ruraq.Sock) bool {
-	if ctx.SocketType() == ruraq.SockDgram {
+	if ctx.SocketType() == unix.SOCK_DGRAM {
 		return false
 	}
 	return true
 }
 
-var DeniedPort = make(ruraq.Array[uint32], 1)
+var DeniedPort [1]uint32
 
 //ruraq:section cgroup/connect4
 func CgroupConnectPolicy(ctx *ruraq.SockAddr) bool {
-	blocked := DeniedPort.Lookup(0)
-	if blocked != nil && uint32(ctx.Port()) == *blocked {
+	if uint32(ctx.AddrPort().Port()) == DeniedPort[0] {
 		return false
 	}
 	return true
@@ -103,18 +97,17 @@ func CgroupSocketOptionPolicy(ctx *ruraq.SockOpt) bool {
 	return true
 }
 
-var EstablishedPort = make(ruraq.Array[uint32], 1)
+var EstablishedPort [1]uint32
 
 func ObserveTCPConnect(ctx *ruraq.SockOps) bool {
-	if ctx.Operation() == ruraq.SockOpActiveEstablished {
-		EstablishedPort.Update(0, uint32(ctx.LocalPort()))
+	if ctx.Operation() == unix.BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB {
+		EstablishedPort[0] = uint32(ctx.LocalPort())
 	}
 	return true
 }
 
 func DenySocketLookup(ctx *ruraq.SocketLookup) bool {
-	blocked := DeniedPort.Lookup(0)
-	if blocked != nil && uint32(ctx.LocalPort()) == *blocked {
+	if uint32(ctx.AddrPort().Port()) == DeniedPort[0] {
 		return false
 	}
 	return true
@@ -157,7 +150,7 @@ func SelectFlowDissector(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
 		return ruraq.FlowReject
 	}
 	// The packet view for this Ethernet policy begins at the link header.
-	if pkt[12] != 8 || pkt[13] != 0 || pkt[14] != 0x45 || pkt[23] != byte(ruraq.IPProtoUDP) ||
+	if pkt[12] != 8 || pkt[13] != 0 || pkt[14] != 0x45 || pkt[23] != unix.IPPROTO_UDP ||
 		pkt[20]&0x3f != 0 || pkt[21] != 0 || uint32(binary.LittleEndian.Uint16(pkt[38:])) == 0 {
 		return ruraq.FlowReject
 	}
@@ -167,7 +160,7 @@ func SelectFlowDissector(ctx *ruraq.FlowDissector) ruraq.FlowVerdict {
 	dstPort := uint16(pkt[36])<<8 | uint16(pkt[37])
 	src := netip.AddrPortFrom(netip.AddrFrom4(srcIP), srcPort)
 	dst := netip.AddrPortFrom(netip.AddrFrom4(dstIP), dstPort)
-	ctx.SetIPv4Flow(34, ruraq.IPProtoUDP, src, dst)
+	ctx.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
 	return ruraq.FlowParsed
 }
 
@@ -237,7 +230,7 @@ func TCReverseNAT(ctx *ruraq.TC) ruraq.TCAction {
 //ruraq:section cgroup/connect6
 func Connect6Endpoint(ctx *ruraq.SockAddr) bool {
 	ep := ctx.AddrPort()
-	if ctx.Family() == ruraq.SockFamilyInet6 && ctx.Protocol() == ruraq.IPProtoUDP && ep.Addr().Is6() && ep.Port() == 53 {
+	if ctx.Family() == unix.AF_INET6 && ctx.Protocol() == unix.IPPROTO_UDP && ep.Addr().Is6() && ep.Port() == 53 {
 		return true
 	}
 	return false
@@ -255,9 +248,9 @@ func BadSockOptReturn(ctx *ruraq.SockOpt) bool {
 	return true
 }
 
-var TCHookHits = make(ruraq.Array[uint32], 1)
+var TCHookHits [1]uint32
 
 func TCHook(ctx *ruraq.TC) ruraq.TCAction {
-	TCHookHits.Update(0, 1234)
+	TCHookHits[0] = 1234
 	return ruraq.TCOK
 }

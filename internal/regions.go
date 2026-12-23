@@ -705,6 +705,15 @@ func (resolver memoryRegionResolver) referenceIRSeen(function *FunctionIR, id Va
 			Function: function, FunctionIR: function, CaptureIndex: value.Index,
 		}}
 		ref.Range = referenceRange(value.Type, ref.Size)
+	case instruction != nil && instruction.Operation == IROpLookup:
+		if len(instruction.Args) != 0 {
+			if global := globalIRFromValue(function, instruction.Args[0], make(map[ValueID]bool)); isMapPointerValueGlobal(global, resolver.module.SourcePackagePath) {
+				regions = []MemoryRegion{{
+					Kind: RegionMapValue, Owner: irMemoryOwner{function: function, id: instruction.Args[0]}, Global: global, GlobalIR: global,
+					Function: function, FunctionIR: function,
+				}}
+			}
+		}
 	case instruction != nil && instruction.Operation == IROpAlloc:
 		kind := RegionStack
 		if pointer, ok := valueType.Underlying().(*types.Pointer); ok && resolver.sizes != nil &&

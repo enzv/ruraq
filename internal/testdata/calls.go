@@ -819,7 +819,7 @@ func VariadicNamedElementType(ctx *ruraq.XDP) ruraq.XDPAction {
 	return ruraq.XDPDrop
 }
 
-var TCProgramArray = make(ruraq.ProgramArray[func(*ruraq.TC) ruraq.TCAction], 4)
+var TCProgramArray [4]func(*ruraq.TC) ruraq.TCAction
 
 func TCTailCaller(ctx *ruraq.TC) ruraq.TCAction {
 	stage := uint32(0)

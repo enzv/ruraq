@@ -34,10 +34,10 @@ var ChannelTracepointQueue = make(chan uint32, 1)
 var ChannelSelectQueue = make(chan uint32, 2)
 var ChannelEvaluationQueue = make(chan uint32, 1)
 var ChannelEvaluationByteQueue = make(chan uint8, 1)
-var ChanAsync = make(ruraq.Array[uint32], 4)
-var ChanAsyncSelect = make(ruraq.Array[uint32], 7)
-var ChanEffects = make(ruraq.Array[uint32], 1)
-var ChanLaunchFail = make(ruraq.Array[uint32], 3)
+var ChanAsync [4]uint32
+var ChanAsyncSelect [7]uint32
+var ChanEffects [1]uint32
+var ChanLaunchFail [3]uint32
 
 type ChannelRecord struct {
 	Sequence uint32
@@ -398,15 +398,12 @@ func ChannelInitMutationUnsupported(ctx *ruraq.XDP) ruraq.XDPAction {
 }
 
 func channelOperandWithSideEffect() uint32 {
-	ChanEffects.Update(0, 0xc0ffee)
+	ChanEffects[0] = 0xc0ffee
 	return 73
 }
 
 func recordChannelEvaluationStep(step uint32) {
-	sequence := ChanEffects.Lookup(0)
-	if sequence != nil {
-		ChanEffects.Update(0, *sequence*10+step)
-	}
+	ChanEffects[0] = ChanEffects[0]*10 + step
 }
 
 func channelEvaluationQueueFirst() chan uint32 {
@@ -467,9 +464,7 @@ func ChannelReceiveLHSSelected(ctx *ruraq.XDP) ruraq.XDPAction {
 		return ruraq.XDPDrop
 	}
 
-	if !ChanEffects.Update(0, 0) {
-		return ruraq.XDPDrop
-	}
+	ChanEffects[0] = 0
 	select {
 	case ChannelEvaluationByteQueue <- 77:
 	default:
@@ -481,18 +476,15 @@ func ChannelReceiveLHSSelected(ctx *ruraq.XDP) ruraq.XDPAction {
 	default:
 		return ruraq.XDPDrop
 	}
-	sequence := ChanEffects.Lookup(0)
-	if sequence == nil {
-		return ruraq.XDPDrop
-	}
-	if *sequence != 5 {
+	sequence := ChanEffects[0]
+	if sequence != 5 {
 		return ruraq.XDPDrop
 	}
 	if destination[1] != 77 {
 		return ruraq.XDPDrop
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], uint32(destination[1]))
-	binary.LittleEndian.PutUint32(pkt[4:8], *sequence)
+	binary.LittleEndian.PutUint32(pkt[4:8], sequence)
 	return ruraq.XDPPass
 }
 
@@ -502,25 +494,20 @@ func ChannelReceiveLHSDefault(ctx *ruraq.XDP) ruraq.XDPAction {
 		return ruraq.XDPDrop
 	}
 
-	if !ChanEffects.Update(0, 0) {
-		return ruraq.XDPDrop
-	}
+	ChanEffects[0] = 0
 	var destination [2]uint8
 	select {
 	case destination[channelReceiveTargetIndex()&1] = <-ChannelEvaluationByteQueue:
 	default:
 	}
-	sequence := ChanEffects.Lookup(0)
-	if sequence == nil {
-		return ruraq.XDPDrop
-	}
-	if *sequence != 0 {
+	sequence := ChanEffects[0]
+	if sequence != 0 {
 		return ruraq.XDPDrop
 	}
 	if destination[0] != 0 {
 		return ruraq.XDPDrop
 	}
-	binary.LittleEndian.PutUint32(pkt[0:4], *sequence)
+	binary.LittleEndian.PutUint32(pkt[0:4], sequence)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(destination[0]))
 	return ruraq.XDPPass
 }
@@ -588,7 +575,7 @@ func channelAsyncReceive() {
 	default:
 	}
 	if receivedOK {
-		ChanAsync.Update(0, value)
+		ChanAsync[0] = value
 	}
 }
 
@@ -608,11 +595,7 @@ func ChannelAsyncCallbackReceive(ctx *ruraq.XDP) ruraq.XDPAction {
 }
 
 func channelAsyncSelectReceive() {
-	request := ChanAsyncSelect.Lookup(6)
-	if request == nil {
-		return
-	}
-	requestValue := *request
+	requestValue := ChanAsyncSelect[6]
 
 	selected, low, high := uint32(3), uint32(0), uint32(0)
 	select {
@@ -624,13 +607,12 @@ func channelAsyncSelectReceive() {
 		return
 	}
 
-	if !ChanAsyncSelect.Update(0, selected) || !ChanAsyncSelect.Update(1, low) ||
-		!ChanAsyncSelect.Update(2, high) ||
-		!ChanAsyncSelect.Update(3, uint32(len(ChannelAsyncSelectLeftQueue))) ||
-		!ChanAsyncSelect.Update(4, uint32(len(ChannelAsyncSelectRightQueue))) {
-		return
-	}
-	ChanAsyncSelect.Update(5, requestValue)
+	ChanAsyncSelect[0] = selected
+	ChanAsyncSelect[1] = low
+	ChanAsyncSelect[2] = high
+	ChanAsyncSelect[3] = uint32(len(ChannelAsyncSelectLeftQueue))
+	ChanAsyncSelect[4] = uint32(len(ChannelAsyncSelectRightQueue))
+	ChanAsyncSelect[5] = requestValue
 }
 
 func ChannelAsyncCallbackMultiSelect(ctx *ruraq.XDP) ruraq.XDPAction {
@@ -649,9 +631,8 @@ func ChannelAsyncCallbackMultiSelect(ctx *ruraq.XDP) ruraq.XDPAction {
 	}
 
 	request := binary.LittleEndian.Uint32(pkt[4:8])
-	if !ChanAsyncSelect.Update(5, 0) || !ChanAsyncSelect.Update(6, request) {
-		return ruraq.XDPDrop
-	}
+	ChanAsyncSelect[5] = 0
+	ChanAsyncSelect[6] = request
 	select {
 	case ChannelAsyncSelectLeftQueue <- request:
 	default:
@@ -689,9 +670,9 @@ func ChannelSendThenLaunchFailure(ctx *ruraq.XDP) ruraq.XDPAction {
 	case received, receivedOK = <-ChannelLaunchFailureQueue:
 	default:
 	}
-	ChanLaunchFail.Update(0, depth)
-	ChanLaunchFail.Update(1, received)
-	ChanLaunchFail.Update(2, boolToUint32(receivedOK))
+	ChanLaunchFail[0] = depth
+	ChanLaunchFail[1] = received
+	ChanLaunchFail[2] = boolToUint32(receivedOK)
 	return ruraq.XDPPass
 }
 
@@ -863,7 +844,7 @@ func ChannelAmbiguousParameter(ctx *ruraq.XDP) ruraq.XDPAction {
 	return ruraq.XDPPass
 }
 
-var PersistentWork = make(ruraq.Channel[uint32], 2)
+var PersistentWork = make(chan uint32, 2)
 
 func PersistentChannelCloseRejected(ctx *ruraq.XDP) ruraq.XDPAction {
 	close(PersistentWork)

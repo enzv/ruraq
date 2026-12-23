@@ -3,8 +3,12 @@
 
 package fixtures
 
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"os"
+
+	"ruraq.dev"
+)
 
 func DivideUnsigned(ctx *ruraq.XDP) ruraq.XDPAction {
 	pkt := ctx.Bytes()
@@ -154,7 +158,7 @@ func SignedShift(ctx *ruraq.XDP) ruraq.XDPAction {
 
 func SignedShiftCount(ctx *ruraq.Tracepoint) {
 	value := uint32(1)
-	count := int32(ctx.PID())
+	count := int32(os.Getpid())
 	_ = int32(value << count)
 }
 

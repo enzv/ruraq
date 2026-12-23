@@ -21,11 +21,12 @@ package kernel
 
 import (
 	"example.com/importapp/policy"
+	"os"
 	"ruraq.dev"
 )
 
 func ImportedEntry(ctx *ruraq.Tracepoint) {
-	if policy.Allowed(ctx.PID()) {
+	if policy.Allowed(uint32(os.Getpid())) {
 		return
 	}
 }

@@ -38,7 +38,7 @@ func Invalid(*ruraq.Syscall) error { return errors.New("no") } // want `nil or s
 func Good(*ruraq.Syscall) error { return syscall.EPERM }
 
 func helper() {
-	_ = os.Getpid() // want `os\.Getpid requires userspace`
+	_ = os.Getenv("HOME") // want `os\.Getenv requires userspace`
 	_, _ = os.Open("/etc/passwd") // want `os\.Open requires userspace`
 	fmt.Println("hello") // want `fmt\.Println requires userspace`
 	fmt.Print("plain") // want `fmt\.Print requires userspace`
@@ -96,7 +96,7 @@ func SlogRecordTooLarge(*ruraq.XDP) ruraq.XDPAction {
 }
 
 func DynamicSlogLevel(p *ruraq.Tracepoint) {
-	slog.LogAttrs(nil, slog.Level(p.PID()), "packet") // want `level must be a compile-time int32 constant`
+	slog.LogAttrs(nil, slog.Level(os.Getpid()), "packet") // want `level must be a compile-time int32 constant`
 }
 
 func Mutate(p *ruraq.SocketFilter) int {
@@ -132,17 +132,17 @@ func Double(ctx *ruraq.Syscall) error {
 	return nil
 }
 
-var broken = make(ruraq.HashMap[uint32, uint64], 0) // want `positive constant`
+var broken = make(map[uint32]uint64, 0) // want `positive constant`
 
 func BadResource(*ruraq.Tracepoint) { broken[1]++ }
 func Local(*ruraq.Tracepoint) {
-	m := make(ruraq.Array[uint32], 8) // want `package-level`
-	m[0] = 1
+	m := ruraq.Stack[uint32]{MaxEntries: 8}
+	_ = m.Push(1) // want `package-level`
 }
 func BadPrint(*ruraq.Tracepoint) { println(1, 2, 3, 4) } // want `three`
 func BadPrefix(*ruraq.Tracepoint) { _ = netip.MustParsePrefix("invalid") } // want `ParsePrefix`
 
-var ch = make(ruraq.Queue[uint64], 2)
+var ch = make(chan uint64, 2)
 
 func Block(*ruraq.Tracepoint) {
 	ch <- 1 // want `blocking channel send`
@@ -170,7 +170,7 @@ type AnalyzerSpinStats struct {
 	Packets uint64
 }
 
-var analyzerSpinMap = make(ruraq.HashMap[uint32, *AnalyzerSpinStats], 8)
+var analyzerSpinMap = make(map[uint32]*AnalyzerSpinStats, 8)
 
 func SpinBalanced(*ruraq.XDP) ruraq.XDPAction {
 	stats, ok := analyzerSpinMap[1]
@@ -227,14 +227,14 @@ func SpinMissingUnlock(*ruraq.XDP) ruraq.XDPAction {
 	return ruraq.XDPPass // want `held on a function exit path`
 }
 
-var spinByValue = make(ruraq.HashMap[uint32, AnalyzerSpinStats], 8) // want `require pointer values`
+var spinByValue = make(map[uint32]AnalyzerSpinStats, 8) // want `require pointer values`
 
 func SpinBadByValue(*ruraq.XDP) ruraq.XDPAction {
 	_ = spinByValue[1]
 	return ruraq.XDPPass
 }
 
-var analyzerTaskSpinByValue = make(ruraq.TaskStorage[AnalyzerSpinStats]) // want `not supported by TaskStorage map values`
+var analyzerTaskSpinByValue = make(map[*ruraq.Task]AnalyzerSpinStats) // want `not supported by task storage map values`
 
 func SpinBadTaskByValue(p *ruraq.Tracepoint) {
 	task := p.Task()
@@ -244,7 +244,8 @@ func SpinBadTaskByValue(p *ruraq.Tracepoint) {
 	_ = analyzerTaskSpinByValue[task]
 }
 
-var analyzerSpinPerCPU = make(ruraq.PerCPUHashMap[uint32, AnalyzerSpinStats], 8) // want `not supported by PerCPUHashMap`
+//ruraq:map percpu
+var analyzerSpinPerCPU = make(map[uint32]AnalyzerSpinStats, 8) // want `not supported by percpu map`
 
 func SpinBadPerCPU(*ruraq.XDP) ruraq.XDPAction {
 	_ = analyzerSpinPerCPU[1]
@@ -285,7 +286,7 @@ func Invalid(*ruraq.Syscall) error  { return errors.New("no") } // want `nil or 
 func Good(*ruraq.Syscall) error     { return syscall.EPERM }
 
 func helper() {
-	_ = os.Getpid()               // want `os\.Getpid requires userspace`
+	_ = os.Getenv("HOME") // want `os\.Getenv requires userspace`
 	_, _ = os.Open("/etc/passwd") // want `os\.Open requires userspace`
 	println("hello")              // want `fmt\.Println requires userspace`
 	print("plain")                // want `fmt\.Print requires userspace`
@@ -343,7 +344,7 @@ func SlogRecordTooLarge(*ruraq.XDP) ruraq.XDPAction {
 }
 
 func DynamicSlogLevel(p *ruraq.Tracepoint) {
-	slog.LogAttrs(nil, slog.Level(p.PID()), "packet") // want `level must be a compile-time int32 constant`
+	slog.LogAttrs(nil, slog.Level(os.Getpid()), "packet") // want `level must be a compile-time int32 constant`
 }
 
 func Mutate(p *ruraq.SocketFilter) int {
@@ -380,17 +381,17 @@ func Double(ctx *ruraq.Syscall) error {
 	return nil
 }
 
-var broken = make(ruraq.HashMap[uint32, uint64], 0) // want `positive constant`
+var broken = make(map[uint32]uint64, 0) // want `positive constant`
 
 func BadResource(*ruraq.Tracepoint) { broken[1]++ }
 func Local(*ruraq.Tracepoint) {
-	m := make(ruraq.Array[uint32], 8) // want `package-level`
-	m[0] = 1
+	m := ruraq.Stack[uint32]{MaxEntries: 8}
+	_ = m.Push(1) // want `package-level`
 }
 func BadPrint(*ruraq.Tracepoint)  { println(1, 2, 3, 4) }                  // want `three`
 func BadPrefix(*ruraq.Tracepoint) { _ = netip.MustParsePrefix("invalid") } // want `ParsePrefix`
 
-var ch = make(ruraq.Queue[uint64], 2)
+var ch = make(chan uint64, 2)
 
 func Block(*ruraq.Tracepoint) {
 	select {
@@ -425,7 +426,7 @@ type AnalyzerSpinStats struct {
 	Packets uint64
 }
 
-var analyzerSpinMap = make(ruraq.HashMap[uint32, *AnalyzerSpinStats], 8)
+var analyzerSpinMap = make(map[uint32]*AnalyzerSpinStats, 8)
 
 func SpinBalanced(*ruraq.XDP) ruraq.XDPAction {
 	stats, ok := analyzerSpinMap[1]
@@ -483,14 +484,14 @@ func SpinMissingUnlock(*ruraq.XDP) ruraq.XDPAction {
 	return ruraq.XDPPass // want `held on a function exit path`
 }
 
-var spinByValue = make(ruraq.HashMap[uint32, *AnalyzerSpinStats], 8) // want `require pointer values`
+var spinByValue = make(map[uint32]*AnalyzerSpinStats, 8) // want `require pointer values`
 
 func SpinBadByValue(*ruraq.XDP) ruraq.XDPAction {
 	_ = spinByValue[1]
 	return ruraq.XDPPass
 }
 
-var analyzerTaskSpinByValue = make(ruraq.TaskStorage[AnalyzerSpinStats]) // want `not supported by TaskStorage map values`
+var analyzerTaskSpinByValue = make(map[*ruraq.Task]AnalyzerSpinStats) // want `not supported by task storage map values`
 
 func SpinBadTaskByValue(p *ruraq.Tracepoint) {
 	task := p.Task()
@@ -500,7 +501,8 @@ func SpinBadTaskByValue(p *ruraq.Tracepoint) {
 	_ = analyzerTaskSpinByValue[task]
 }
 
-var analyzerSpinPerCPU = make(ruraq.PerCPUHashMap[uint32, AnalyzerSpinStats], 8) // want `not supported by PerCPUHashMap`
+//ruraq:map percpu
+var analyzerSpinPerCPU = make(map[uint32]AnalyzerSpinStats, 8) // want `not supported by percpu map`
 
 func SpinBadPerCPU(*ruraq.XDP) ruraq.XDPAction {
 	_ = analyzerSpinPerCPU[1]

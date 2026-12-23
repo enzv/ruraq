@@ -28,7 +28,7 @@ var ErrUnavailable = errors.New("ruraq: reference unavailable")
 
 // Kptr is an opaque persistent BPF reference slot. A zero-initialized
 // package-level Kptr[T] lowers to a one-entry BPF_MAP_TYPE_ARRAY, and a
-// top-level Kptr[T] field in a supported HashMap or Array value lowers to a
+// top-level Kptr[T] field in a supported map or array value lowers to a
 // BTF-tagged referenced kptr member. Kptr values must not be copied, allocated
 // on the stack, or accessed directly; use Acquire, Store, Swap, Set, or Clear.
 type Kptr[T any] struct {
@@ -72,118 +72,6 @@ func (p *Kptr[T]) Clear() {
 // when called as an ordinary Go method.
 func (p *Kptr[T]) Swap(value *T) (*T, error) {
 	panic("ruraq: Kptr.Swap is an eBPF compiler intrinsic")
-}
-
-// HashMap declares a persistent BPF resource with make(HashMap[…], capacity).
-type HashMap[K comparable, V any] map[K]V
-
-// Channel is a buffered channel that can be declared as a package-level BPF
-// resource with make(Channel[T], capacity). Native Go uses ordinary channel
-// semantics. In BPF, use non-blocking select with a default case; operations
-// that could suspend an invocation are rejected by the compiler.
-type Channel[T any] chan T
-
-// Lookup returns a read-only pointer to the value for key, or nil when the key
-// is absent. Compiled code must check for nil before reading the value. It
-// panics when called as an ordinary Go function.
-func (HashMap[K, V]) Lookup(key K) *V {
-	panic("ruraq: HashMap.Lookup is an eBPF compiler intrinsic")
-}
-
-// Update stores value for key and reports whether the kernel helper succeeded.
-// The operation is not atomic with a separate Lookup. It panics when called as
-// an ordinary Go function.
-func (HashMap[K, V]) Update(key K, value V) bool {
-	panic("ruraq: HashMap.Update is an eBPF compiler intrinsic")
-}
-
-// Delete removes key from the map and reports whether the kernel helper
-// succeeded. Absent keys return false. It panics when called as an ordinary Go
-// function.
-func (HashMap[K, V]) Delete(key K) bool {
-	panic("ruraq: HashMap.Delete is an eBPF compiler intrinsic")
-}
-
-// PerCPUHashMap declares a persistent BPF resource with make(PerCPUHashMap[…], capacity).
-type PerCPUHashMap[K comparable, V any] map[K]V
-
-// Lookup returns a read-only pointer to the current CPU's value for key, or
-// nil when the key is absent. It panics when called as an ordinary Go function.
-func (PerCPUHashMap[K, V]) Lookup(key K) *V {
-	panic("ruraq: PerCPUHashMap.Lookup is an eBPF compiler intrinsic")
-}
-
-// Update stores value in the current CPU's slot for key and reports whether
-// the kernel helper succeeded. It panics when called as an ordinary Go function.
-func (PerCPUHashMap[K, V]) Update(key K, value V) bool {
-	panic("ruraq: PerCPUHashMap.Update is an eBPF compiler intrinsic")
-}
-
-// Delete removes key from the map and reports whether the kernel helper
-// succeeded. Absent keys return false. It panics when called as an ordinary Go
-// function.
-func (PerCPUHashMap[K, V]) Delete(key K) bool {
-	panic("ruraq: PerCPUHashMap.Delete is an eBPF compiler intrinsic")
-}
-
-// LRUHashMap declares a persistent BPF resource with make(LRUHashMap[…], capacity).
-type LRUHashMap[K comparable, V any] map[K]V
-
-// Lookup returns a read-only pointer to the value for key, or nil when absent.
-// It panics when called as an ordinary Go function.
-func (LRUHashMap[K, V]) Lookup(key K) *V {
-	panic("ruraq: LRUHashMap.Lookup is an eBPF compiler intrinsic")
-}
-
-// Update stores value for key and reports whether the kernel helper succeeded.
-// It panics when called as an ordinary Go function.
-func (LRUHashMap[K, V]) Update(key K, value V) bool {
-	panic("ruraq: LRUHashMap.Update is an eBPF compiler intrinsic")
-}
-
-// Delete removes key from the map and reports whether the kernel helper
-// succeeded. Absent keys return false. It panics when called as an ordinary Go
-// function.
-func (LRUHashMap[K, V]) Delete(key K) bool {
-	panic("ruraq: LRUHashMap.Delete is an eBPF compiler intrinsic")
-}
-
-// LRUPerCPUHashMap declares a persistent BPF resource with make(LRUPerCPUHashMap[…], capacity).
-type LRUPerCPUHashMap[K comparable, V any] map[K]V
-
-// Lookup returns a read-only pointer to the current CPU's value for key, or
-// nil when absent. It panics when called as an ordinary Go function.
-func (LRUPerCPUHashMap[K, V]) Lookup(key K) *V {
-	panic("ruraq: LRUPerCPUHashMap.Lookup is an eBPF compiler intrinsic")
-}
-
-// Update stores value in the current CPU's slot for key and reports whether
-// the kernel helper succeeded. It panics when called as an ordinary Go function.
-func (LRUPerCPUHashMap[K, V]) Update(key K, value V) bool {
-	panic("ruraq: LRUPerCPUHashMap.Update is an eBPF compiler intrinsic")
-}
-
-// Delete removes key from the map and reports whether the kernel helper
-// succeeded. Absent keys return false. It panics when called as an ordinary Go
-// function.
-func (LRUPerCPUHashMap[K, V]) Delete(key K) bool {
-	panic("ruraq: LRUPerCPUHashMap.Delete is an eBPF compiler intrinsic")
-}
-
-// PerCPUArray declares a persistent BPF resource with make(PerCPUArray[…], capacity).
-type PerCPUArray[V any] []V
-
-// Lookup returns a read-only pointer to the current CPU's value at index, or
-// nil when index is out of range. It panics when called as an ordinary Go
-// function.
-func (PerCPUArray[V]) Lookup(index uint32) *V {
-	panic("ruraq: PerCPUArray.Lookup is an eBPF compiler intrinsic")
-}
-
-// Update stores value in the current CPU's slot at index and reports whether
-// the kernel helper succeeded. It panics when called as an ordinary Go function.
-func (PerCPUArray[V]) Update(index uint32, value V) bool {
-	panic("ruraq: PerCPUArray.Update is an eBPF compiler intrinsic")
 }
 
 // LPMTrie stores IP routes and looks them up by longest matching prefix.
@@ -246,16 +134,6 @@ type XSKMap struct {
 // bpf_redirect_map, returning fallback if missing.
 func (XSKMap) Redirect(key uint32, fallback XDPAction) XDPAction {
 	panic("ruraq: XSKMap.Redirect is an eBPF compiler intrinsic")
-}
-
-// Queue declares a BPF_MAP_TYPE_QUEUE backed by a Go buffered channel.
-// Initialize it at package scope with make(Queue[V], maxEntries).
-type Queue[V any] chan V
-
-// Peek returns the oldest element via bpf_map_peek_elem without removing it,
-// reporting whether an element was present.
-func (Queue[V]) Peek() (V, bool) {
-	panic("ruraq: Queue.Peek is an eBPF compiler intrinsic")
 }
 
 // Stack declares a keyless LIFO BPF_MAP_TYPE_STACK.
@@ -356,39 +234,6 @@ func (SockHash[K]) RedirectMsg(ctx *SocketMessage, key K, ingress bool) SKAction
 	panic("ruraq: SockHash.RedirectMsg is an eBPF compiler intrinsic")
 }
 
-// ArrayOfHashMaps declares a BPF_MAP_TYPE_ARRAY_OF_MAPS whose inner template
-// is a HashMap[K, V].
-type ArrayOfHashMaps[K comparable, V any] []HashMap[K, V]
-
-// HashOfHashMaps declares a BPF_MAP_TYPE_HASH_OF_MAPS whose inner template
-// is a HashMap[K, V].
-type HashOfHashMaps[OuterK, K comparable, V any] map[OuterK]HashMap[K, V]
-
-// TaskStorage declares a BPF_MAP_TYPE_TASK_STORAGE map storing per-task values
-// of type V.
-type TaskStorage[V any] map[*Task]V
-
-// Array declares a persistent BPF resource with make(Array[…], capacity).
-type Array[V any] []V
-
-// Lookup returns a read-only pointer to the value at index, or nil when index
-// is out of range. Compiled code must check for nil before reading the value.
-func (a Array[V]) Lookup(index uint32) *V {
-	if uint64(index) >= uint64(len(a)) {
-		return nil
-	}
-	return &a[index]
-}
-
-// Update stores value at index and reports whether the kernel helper succeeded.
-func (a Array[V]) Update(index uint32, value V) bool {
-	if uint64(index) >= uint64(len(a)) {
-		return false
-	}
-	a[index] = value
-	return true
-}
-
 // Arena declares a BPF_MAP_TYPE_ARENA. MaxPages is a positive compile-time
 // capacity in kernel pages. MaxPages cannot exceed 65536, which keeps the
 // address range within 4 GiB for supported kernel page sizes. MapExtra
@@ -423,10 +268,3 @@ func (Arena) AllocPages[T any](pages uint32) *T {
 func (Arena) Free[T any](object *T) {
 	panic("ruraq: Arena.Free is an eBPF compiler intrinsic")
 }
-
-// RingBuffer declares a persistent BPF resource with make(RingBuffer[…], capacity).
-type RingBuffer[T any] chan T
-
-// ProgramArray declares a BPF program array whose entries share the entry
-// point signature F. Populate it from userspace; calls from BPF are tail calls.
-type ProgramArray[F any] []F

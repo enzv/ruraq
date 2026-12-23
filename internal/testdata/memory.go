@@ -62,21 +62,22 @@ func CombinedLocalScratchpad(ctx *ruraq.XDP) ruraq.XDPAction {
 }
 
 var (
-	DynamicIndexMap = make(ruraq.HashMap[uint32, uint32], 8)
-	OtherIdxMap     = make(ruraq.HashMap[uint32, uint32], 8)
+	DynamicIndexMap = make(map[uint32]*uint32, 8)
+	OtherIdxMap     = make(map[uint32]uint32, 8)
 )
 
 func updateDynamicIndexMap() {
-	DynamicIndexMap.Update(0, 1)
+	v := uint32(1)
+	DynamicIndexMap[0] = &v
 }
 
 func updateUnrelatedDynamicIndexMap() uint32 {
-	OtherIdxMap.Update(0, 1)
+	OtherIdxMap[0] = 1
 	return 1
 }
 
 func UnsafeStaleMapValue(ctx *ruraq.Tracepoint) {
-	value := DynamicIndexMap.Lookup(0)
+	value := DynamicIndexMap[0]
 	if value == nil {
 		return
 	}
@@ -90,7 +91,7 @@ func SafeMapValueAfterUnrelatedWrite(ctx *ruraq.XDP) ruraq.XDPAction {
 		return ruraq.XDPDrop
 	}
 
-	value := DynamicIndexMap.Lookup(binary.LittleEndian.Uint32(pkt[4:8]))
+	value := DynamicIndexMap[binary.LittleEndian.Uint32(pkt[4:8])]
 	if value == nil {
 		return ruraq.XDPDrop
 	}

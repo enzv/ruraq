@@ -184,14 +184,14 @@ func TestCompilePackageELFsKeepsEntriesSeparateAndSharesMaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	source = append(source, []byte(`
-var Shared = make(ruraq.HashMap[uint32, uint32], 8)
+var Shared = make(map[uint32]uint32, 8)
 
 func FirstMapEntry(ctx *ruraq.Tracepoint) {
-	Shared.Update(1, 11)
+	Shared[1] = 11
 }
 
 func SecondEntry(ctx *ruraq.Tracepoint) {
-	Shared.Update(2, 22)
+	Shared[2] = 22
 }
 `)...)
 	if err := os.WriteFile(entryPath, source, 0o600); err != nil {
@@ -344,21 +344,10 @@ func TestCompilePackageELFsSharesPersistentChannelAcrossIndependentEntries(t *te
 	if err != nil {
 		t.Fatalf("load persistent channel package ELF through Cilium: %v", err)
 	}
-	if len(collection.Programs) != 2 || len(collection.Maps) != 2 || collection.Maps["ruraq_cdiag"] == nil {
-		t.Fatalf("package ELF programs/maps = %d/%v, want two entries and one shared queue", len(collection.Programs), mapsNames(collection.Maps))
+	if len(collection.Programs) != 2 || len(collection.Maps) != 1 || collection.Maps["PersistentWork"] == nil || collection.Maps["PersistentWork"].Type != ebpf.Queue {
+		t.Fatalf("package ELF programs/maps = %d/%v, want two entries and one shared BPF_MAP_TYPE_QUEUE", len(collection.Programs), mapsNames(collection.Maps))
 	}
-	var queueMap string
-	for name := range collection.Maps {
-		if strings.HasPrefix(name, "obc_") {
-			if queueMap != "" {
-				t.Fatalf("queue maps = %q and %q, want one shared channel identity", queueMap, name)
-			}
-			queueMap = name
-		}
-	}
-	if queueMap == "" {
-		t.Fatalf("package maps %v contain no generated persistent channel", mapsNames(collection.Maps))
-	}
+	queueMap := "PersistentWork"
 	for _, entry := range []string{"PersistentChannelSend", "PersistentChannelReceive"} {
 		program := collection.Programs[entry]
 		if program == nil || program.Type != ebpf.XDP || program.SectionName != "xdp" {

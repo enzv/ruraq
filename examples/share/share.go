@@ -36,7 +36,7 @@ type Report struct {
 
 var (
 	scratch = ruraq.Arena{MaxPages: 16, MapExtra: 0x1_0000_0000}
-	reports = make(ruraq.Array[Report], 1)
+	reports [1]Report
 )
 
 // Publish allocates a multi-page Arena scratchpad, acquires a reference to the
@@ -65,16 +65,13 @@ func Publish(ctx *ruraq.Syscall) error {
 	pid := uint32(task.PID)
 	_ = task.Close()
 
-	var runs uint64
-	if prev := reports.Lookup(0); prev != nil {
-		runs = prev.Runs
-	}
-	reports.Update(0, Report{
+	runs := reports[0].Runs
+	reports[0] = Report{
 		Runs:     runs + 1,
 		Checksum: sum,
 		Count:    batchLen,
 		LastPID:  pid,
-	})
+	}
 	return nil
 }
 
@@ -88,6 +85,6 @@ func Reset(_ *ruraq.Syscall) error {
 	summary.Checksum = 0
 	summary.Count = 0
 	scratch.Free(summary)
-	reports.Update(0, Report{})
+	reports[0] = Report{}
 	return nil
 }

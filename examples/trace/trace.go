@@ -6,6 +6,8 @@ package main
 //go:generate go tool ruraq build
 
 import (
+	"os"
+
 	"ruraq.dev"
 )
 
@@ -16,32 +18,29 @@ type taskStruct struct {
 
 var (
 	watchedPIDs = ruraq.BloomFilter[uint32]{MaxEntries: 4096}
-	callCounts  = make(ruraq.PerCPUHashMap[uint32, uint64], 1024)
+	//ruraq:map percpu
+	callCounts = make(map[uint32]uint64, 1024)
 )
 
 //ruraq:section fentry/do_sys_openat2
-func EnterOpen(ctx *ruraq.Tracing) {
+func EnterOpen(_ *ruraq.Tracing) {
 	if !ruraq.FieldExists[taskStruct]("tgid") {
 		return
 	}
-	pid := ctx.PID()
+	pid := uint32(os.Getpid())
 	if !watchedPIDs.Contains(pid) {
 		return
 	}
-	if c := callCounts.Lookup(pid); c != nil {
-		callCounts.Update(pid, *c+1)
-		return
-	}
-	callCounts.Update(pid, 1)
+	callCounts[pid]++
 }
 
 //ruraq:section fexit/do_sys_openat2
-func ExitOpen(ctx *ruraq.Tracing) {
-	pid := ctx.PID()
+func ExitOpen(_ *ruraq.Tracing) {
+	pid := uint32(os.Getpid())
 	if !watchedPIDs.Contains(pid) {
 		return
 	}
-	if c := callCounts.Lookup(pid); c != nil {
-		callCounts.Update(pid, *c+1)
+	if _, ok := callCounts[pid]; ok {
+		callCounts[pid]++
 	}
 }

@@ -4,26 +4,26 @@
 package fixtures
 
 import (
+	"os"
 	"unsafe"
 
 	"ruraq.dev"
 )
 
-var CoreTaskIDs = make(ruraq.Array[uint32], 3)
+var CoreTaskIDs [3]uint32
 
-var CoreTaskIP = make(ruraq.Array[uint64], 1)
+var CoreTaskIP [1]uint64
 
 func CoreTaskPortability(ctx *ruraq.Tracepoint) {
 	task := ctx.Task()
 	pid := uint32(task.PID)
-	expectedPID := CoreTaskIDs.Lookup(0)
-	if expectedPID == nil || *expectedPID != pid {
+	if CoreTaskIDs[0] != pid {
 		return
 	}
 	tgid := uint32(task.TGID)
-	CoreTaskIDs.Update(1, pid)
-	CoreTaskIDs.Update(2, tgid)
-	CoreTaskIP.Update(0, taskInstructionPointer(task))
+	CoreTaskIDs[1] = pid
+	CoreTaskIDs[2] = tgid
+	CoreTaskIP[0] = taskInstructionPointer(task)
 	_ = int32(pid + tgid)
 }
 
@@ -39,7 +39,7 @@ func CoreTaskLocalMemory(_ *ruraq.Tracepoint) {
 
 func CoreTaskBranch(ctx *ruraq.Tracepoint) {
 	var task *ruraq.Task
-	if ctx.PID() != 0 {
+	if os.Getpid() != 0 {
 		task = ctx.Task()
 	}
 	if task == nil {
@@ -50,7 +50,7 @@ func CoreTaskBranch(ctx *ruraq.Tracepoint) {
 
 func CoreTaskUncheckedNil(ctx *ruraq.Tracepoint) {
 	var task *ruraq.Task
-	if ctx.PID() != 0 {
+	if os.Getpid() != 0 {
 		task = ctx.Task()
 	}
 	_ = task.PID
@@ -58,7 +58,7 @@ func CoreTaskUncheckedNil(ctx *ruraq.Tracepoint) {
 
 func CoreTaskMixedProvenance(ctx *ruraq.Tracepoint) {
 	task := new(ruraq.Task)
-	if ctx.PID() != 0 {
+	if os.Getpid() != 0 {
 		task = ctx.Task()
 	}
 	_ = task.PID

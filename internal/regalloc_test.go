@@ -4,6 +4,7 @@
 package internal
 
 import (
+	"go/types"
 	"testing"
 
 	"github.com/cilium/ebpf/asm"
@@ -93,5 +94,73 @@ func TestValueBitsetOperations(t *testing.T) {
 	c.forEach(func(id ValueID) { got = append(got, id) })
 	if len(got) != 2 || got[0] != 1 || got[1] != 129 {
 		t.Fatalf("valueBitset.forEach = %v, want [1 129]", got)
+	}
+}
+
+func TestAllocateScalarsTracksImplicitPacketRootAndClosureCaptures(t *testing.T) {
+	u32 := types.Typ[types.Uint32]
+	byteSlice := types.NewSlice(types.Typ[types.Byte])
+	fnSig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+
+	function := &FunctionIR{Values: []*ValueIR{nil}}
+	block := &BlockIR{Function: function}
+	function.Blocks = []*BlockIR{block}
+
+	addInstr := func(op IROperation, typ types.Type, args ...ValueID) *InstructionIR {
+		id := ValueID(len(function.Values))
+		inst := &InstructionIR{ID: id, Operation: op, Type: typ, Args: args, Block: block}
+		val := &ValueIR{ID: id, Kind: ValInstr, Type: typ, Function: function, Def: inst}
+		function.Values = append(function.Values, val)
+		block.Instructions = append(block.Instructions, inst)
+		return inst
+	}
+
+	// 1: pkt := ctx.Bytes() (packet root)
+	pkt := addInstr(IROpCall, byteSlice)
+	// 2: sub := pkt[0:4] (derived packet view)
+	sub := addInstr(IROpSlice, byteSlice, pkt.ID)
+	// 3: captured := uint32(...)
+	captured := addInstr(IROpBinOp, u32)
+	// 4: closure := MakeClosure(fn, captured)
+	closure := addInstr(IROpMakeClosure, fnSig, captured.ID, captured.ID)
+	// 5: midPhi := Phi(...) defined after sub and closure, before derived uses.
+	midPhi := addInstr(IROpPhi, u32)
+	// 6: midScalar := uint32(...) computed between MakeClosure and call(closure).
+	midScalar := addInstr(IROpBinOp, u32)
+	// 7: idx := IndexAddr(sub, 3) -> lowers by reading pkt (view.root).
+	idx := addInstr(IROpIndexAddr, types.NewPointer(types.Typ[types.Byte]), sub.ID)
+	// 8: call closure(midScalar) -> lowers by reading captured.
+	call := addInstr(IROpCall, u32, closure.ID, midScalar.ID)
+	call.Call = &CallCommonIR{Value: closure.ID, Args: []ValueID{midScalar.ID}}
+	// 9: sink using midPhi, idx, call so all intervals are live.
+	_ = addInstr(IROpBinOp, u32, midPhi.ID, idx.ID, call.ID)
+
+	rebuildValueUsersIR(function)
+
+	analysis := &functionAnalysis{
+		packetsIR: map[ValueID]packetViewIR{
+			pkt.ID: {root: pkt.ID, start: 0, end: -1},
+			sub.ID: {root: pkt.ID, start: 0, end: 4},
+			idx.ID: {root: pkt.ID, start: 3, end: 4},
+		},
+	}
+
+	alloc := allocateScalars(function, analysis)
+	spills, _ := colorSpilledScalars(alloc.intervals, alloc.registers)
+
+	if err := verifyScalarAllocation(alloc, spills); err != nil {
+		t.Fatalf("verifyScalarAllocation() = %v", err)
+	}
+	if spills[pkt.ID] == spills[midPhi.ID] {
+		t.Fatalf("packet root %d and overlapping phi %d share spill slot %d", pkt.ID, midPhi.ID, spills[pkt.ID])
+	}
+	if regCap, okCap := alloc.registers[captured.ID]; okCap {
+		if regMid, okMid := alloc.registers[midScalar.ID]; okMid && regCap == regMid {
+			t.Fatalf("closure capture %d and midScalar %d share register %s", captured.ID, midScalar.ID, regCap)
+		}
+	} else if spillCap, okCap := spills[captured.ID]; okCap {
+		if spillMid, okMid := spills[midScalar.ID]; okMid && spillCap == spillMid {
+			t.Fatalf("closure capture %d and midScalar %d share spill slot %d", captured.ID, midScalar.ID, spillCap)
+		}
 	}
 }

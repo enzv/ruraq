@@ -19,7 +19,7 @@ type portStats struct {
 	Dropped uint64
 }
 
-var portTable = make(ruraq.HashMap[uint16, *portStats], 256)
+var portTable = make(map[uint16]*portStats, 256)
 
 // FilterNetfilter enforces per-port drop policy at IPv4 Netfilter hooks while
 // updating packet and drop counters atomically under bpf_spin_lock.
@@ -46,7 +46,7 @@ func FilterNetfilter(ctx *ruraq.Netfilter) ruraq.NetfilterAction {
 
 // LookupSocket enforces per-port drop policy during incoming socket lookup.
 func LookupSocket(s *ruraq.SocketLookup) bool {
-	st, ok := portTable[s.LocalPort()]
+	st, ok := portTable[s.AddrPort().Port()]
 	if !ok {
 		return true
 	}

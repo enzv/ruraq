@@ -3,8 +3,12 @@
 
 package fixtures
 
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"os"
+
+	"ruraq.dev"
+)
 
 type ABIFrameWord uint16
 
@@ -249,7 +253,7 @@ func ABIFrameMixedTuple(ctx *ruraq.XDP) ruraq.XDPAction {
 	return ruraq.XDPDrop
 }
 
-var CallABIResults = make(ruraq.Array[uint32], 1)
+var CallABIResults [1]uint32
 
 type UnsupportedResultRecord struct {
 	Value *uint32
@@ -278,11 +282,11 @@ func tooManyArgumentsWithResults(a, b, c, d, e uint32) (uint32, uint32) {
 }
 
 func CallABIRegisters(ctx *ruraq.Tracepoint) {
-	pid := uint64(ctx.PID())
+	pid := uint64(os.Getpid())
 	print("keep pid live across helper")
 	result := sumFive(pid, pid+1, pid+2, pid+3, pid+4)
 	packetResult := uint32(result + pid)
-	CallABIResults.Update(0, packetResult)
+	CallABIResults[0] = packetResult
 	_ = int32(packetResult)
 }
 
@@ -310,7 +314,7 @@ type MultiResultRecord struct {
 	Kind     uint16
 }
 
-var DeferOut = make(ruraq.Array[uint32], 1)
+var DeferOut [1]uint32
 
 func scalarResults(value uint32) (uint8, uint32) {
 	return uint8(value >> 24), value ^ 0xa5a5a5a5
@@ -343,7 +347,7 @@ func scalarAndBoundedString(value uint32) (uint32, string) {
 }
 
 func recordAndReturn(value uint32) (stored uint32, doubled uint32) {
-	DeferOut.Update(0, value)
+	DeferOut[0] = value
 	stored = value
 	doubled = value * 2
 	return
@@ -397,7 +401,7 @@ func MultiResultBoundedString(ctx *ruraq.XDP) ruraq.XDPAction {
 	if len(text) != 4 || text != "a\x00é" {
 		return ruraq.XDPDrop
 	}
-	DeferOut.Update(0, value+uint32(len(text)))
+	DeferOut[0] = value + uint32(len(text))
 	binary.LittleEndian.PutUint32(pkt[0:4], value)
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(text)))
 	return ruraq.XDPPass

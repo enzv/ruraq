@@ -18,8 +18,8 @@ type DropEvent struct {
 }
 
 var (
-	seen  = make(ruraq.HashMap[uint16, uint64], 64)
-	drops = make(ruraq.RingBuffer[DropEvent], 64)
+	seen                  = make(map[uint16]uint64, 64)
+	drops chan<- DropEvent = make(chan DropEvent, 64)
 )
 
 func classify(pkt []byte) (protocol uint16, allow bool) {

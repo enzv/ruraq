@@ -9,24 +9,28 @@ import (
 	"math/bits"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"ruraq.dev"
 )
 
 const numBuckets = 32
 
 var (
-	inFlight       = make(ruraq.LRUHashMap[uint32, time.Time], 4096)
-	latencyBuckets = make(ruraq.PerCPUArray[uint64], numBuckets)
+	//ruraq:map lru
+	inFlight = make(map[uint32]time.Time, 4096)
+	//ruraq:map percpu
+	latencyBuckets [numBuckets]uint64
 )
 
 //ruraq:section uprobe/target_fn
-func EnterCall(ctx *ruraq.Probe) {
-	inFlight[ctx.TID()] = time.Now()
+func EnterCall(_ *ruraq.Probe) {
+	inFlight[uint32(unix.Gettid())] = time.Now()
 }
 
 //ruraq:section uretprobe/target_fn
-func ExitCall(ctx *ruraq.RetProbe) {
-	tid := ctx.TID()
+func ExitCall(_ *ruraq.RetProbe) {
+	tid := uint32(unix.Gettid())
 	started, ok := inFlight[tid]
 	if !ok {
 		return
@@ -41,7 +45,5 @@ func ExitCall(ctx *ruraq.RetProbe) {
 	if bucket >= numBuckets {
 		bucket = numBuckets - 1
 	}
-	if count := latencyBuckets.Lookup(bucket); count != nil {
-		latencyBuckets.Update(bucket, *count+1)
-	}
+	latencyBuckets[bucket]++
 }

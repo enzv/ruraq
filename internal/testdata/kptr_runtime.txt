@@ -34,13 +34,10 @@ type root struct {
 	pad  uint32
 }
 
-var Roots = make(ruraq.Array[root], 1)
+var Roots [1]root
 
 func SetAndReplace(_ *ruraq.Syscall) error {
-	entry := Roots.Lookup(0)
-	if entry == nil {
-		return syscall.EIO
-	}
+	entry := &Roots[0]
 	if !entry.next.Set(node{value: 0x51a7}) {
 		return syscall.ENOMEM
 	}
@@ -48,10 +45,7 @@ func SetAndReplace(_ *ruraq.Syscall) error {
 }
 
 func Clear(_ *ruraq.Syscall) error {
-	entry := Roots.Lookup(0)
-	if entry == nil {
-		return syscall.EIO
-	}
+	entry := &Roots[0]
 	entry.next.Clear()
 	return nil
 }

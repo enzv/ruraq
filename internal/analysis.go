@@ -314,7 +314,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 					report(instruction.Position, FormatError("%s", message))
 				}
 				switch {
-				case packageName == "os" || packageName == "fmt" || packageName == "log" || packageName == "net/http" || packageName == "crypto/tls":
+				case (packageName == "os" && call.StaticResolution.contract != exactContractTaskIdentity) || packageName == "fmt" || packageName == "log" || packageName == "net/http" || packageName == "crypto/tls":
 					report(instruction.Position, FormatError("%s.%s requires userspace", packageName, name))
 				case packageName == "log/slog" && (name == "New" || name == "SetDefault"):
 					report(instruction.Position, FormatError("log/slog.%s requires Go runtime semantics", name))
@@ -782,11 +782,8 @@ func validateDebugPrintIR(function *FunctionIR, instruction *InstructionIR, buil
 }
 
 func analyzerBPFChannel(typ types.Type, packagePath string) bool {
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath {
-		return false
-	}
-	return named.Obj().Name() == "Queue" || named.Obj().Name() == "RingBuffer"
+	_, ok := types.Unalias(typ).(*types.Chan)
+	return ok
 }
 
 func analyzerPacketRefreshFix(pass *analysis.Pass, pos token.Pos) *analysis.SuggestedFix {
@@ -1102,20 +1099,21 @@ func analyzerMutexPointerValueFix(pass *analysis.Pass, pos token.Pos) *analysis.
 			if builtin, ok := call.Fun.(*ast.Ident); ok && builtin.Name == "make" && len(call.Args) != 0 {
 				typeExpression = call.Args[0]
 			}
-			var typeArguments []ast.Expr
+			var target ast.Expr
 			switch typ := typeExpression.(type) {
+			case *ast.MapType:
+				target = typ.Value
 			case *ast.IndexListExpr:
-				typeArguments = typ.Indices
-				if !analyzerNamedType(typ.X, "HashMap") {
+				if !analyzerNamedType(typ.X, "HashMap") || len(typ.Indices) == 0 {
 					continue
 				}
+				target = typ.Indices[len(typ.Indices)-1]
 			default:
 				continue
 			}
-			if len(typeArguments) == 0 {
+			if target == nil {
 				continue
 			}
-			target := typeArguments[len(typeArguments)-1]
 			start, end := pass.Fset.Position(target.Pos()), pass.Fset.Position(target.End())
 			if start.Filename == "" || start.Filename != end.Filename || start.Offset < 0 || end.Offset < start.Offset {
 				continue

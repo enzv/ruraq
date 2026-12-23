@@ -58,6 +58,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -186,11 +187,13 @@ type ExternalFunc struct {
 
 // GlobalIR describes one package-level variable referenced by the module.
 type GlobalIR struct {
-	Name    string
-	PkgPath string
-	Type    types.Type
-	Object  *types.Var
-	Pos     token.Pos
+	Name          string
+	PkgPath       string
+	Type          types.Type
+	Object        *types.Var
+	Pos           token.Pos
+	MapDirective  *mapDirectiveBinding
+	NativeMapKind ebpf.MapType
 }
 
 // FunctionIR records one reachable function and its function-local values,
@@ -340,6 +343,8 @@ const (
 	exactContractMathRandV2
 	// exactContractTimeStdlib binds time.Now and monotonic clock ops to bpf_ktime_get_ns (kernel clock boundary).
 	exactContractTimeStdlib
+	// exactContractTaskIdentity binds os.Getpid/Getuid/Getgid and unix.Gettid to bpf_get_current_pid_tgid/uid_gid.
+	exactContractTaskIdentity
 	// exactContractSlog binds log/slog to BPF ringbuf/trace observability output.
 	exactContractSlog
 	// exactContractContextBackground binds context.Background as the static sentinel for slog.LogAttrs.
@@ -374,6 +379,7 @@ func (r callResolution) isNonRetainingContract() bool {
 	switch r.contract {
 	case exactContractMathRandV2,
 		exactContractTimeStdlib,
+		exactContractTaskIdentity,
 		exactContractSlog,
 		exactContractContextBackground,
 		exactContractMathFloatBits,
@@ -410,6 +416,9 @@ func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody 
 	}
 	if _, ok := resolveTimeStdlibOperationIR(external); ok {
 		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractTimeStdlib}
+	}
+	if _, ok := resolveTaskIdentityCallIR(external); ok {
+		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractTaskIdentity}
 	}
 	if isSlogAttrConstructorIR(external) {
 		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSlog}
@@ -798,6 +807,9 @@ func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourceP
 			call.Block.Function.Calls = append(call.Block.Function.Calls, edge)
 			module.CallEdges = append(module.CallEdges, edge)
 		}
+	}
+	if err := annotateGlobalMapDescriptorsIR(module, sources, sourcePackagePath); err != nil {
+		return nil, nil, err
 	}
 	return module, builder, nil
 }
@@ -2965,6 +2977,16 @@ func replaceValueUsesIR(fn *FunctionIR, oldID, newID ValueID) {
 					}
 				}
 			}
+			if inst.Select != nil {
+				for i := range inst.Select.States {
+					if inst.Select.States[i].Chan == oldID {
+						inst.Select.States[i].Chan = newID
+					}
+					if inst.Select.States[i].Send == oldID {
+						inst.Select.States[i].Send = newID
+					}
+				}
+			}
 		}
 	}
 }
@@ -2997,6 +3019,21 @@ func rebuildValueUsersIR(fn *FunctionIR) {
 		for _, inst := range block.Instructions {
 			for _, arg := range inst.Args {
 				addUser(arg, inst)
+			}
+			for _, edge := range inst.PhiEdges {
+				addUser(edge.Value, inst)
+			}
+			if inst.Call != nil {
+				addUser(inst.Call.Value, inst)
+				for _, arg := range inst.Call.Args {
+					addUser(arg, inst)
+				}
+			}
+			if inst.Select != nil {
+				for _, state := range inst.Select.States {
+					addUser(state.Chan, inst)
+					addUser(state.Send, inst)
+				}
 			}
 		}
 	}

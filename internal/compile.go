@@ -151,6 +151,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -853,7 +854,10 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err := validateKernelProjectionDeclarations(pkg.Types, pkg.Fset, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
-	packageSources := loaded.sources
+	packageSources := make(sourcePackageMap, len(loaded.sources))
+	for k, v := range loaded.sources {
+		packageSources[k] = v
+	}
 	moduleDir := filepath.Dir(absPath)
 	if pkg.Module != nil && pkg.Module.Dir != "" {
 		moduleDir = pkg.Module.Dir
@@ -3174,12 +3178,22 @@ type structOpsMemberBinding struct {
 	pos       token.Pos
 }
 
+type mapDirectiveBinding struct {
+	varObj *types.Var
+	lru    bool
+	perCPU bool
+	hasMax bool
+	maxVal uint32
+	pos    token.Pos
+}
+
 type packageDirectives struct {
 	entries          map[*types.Func]directiveBinding
 	exports          map[*types.Func]exportBinding
 	kfuncImports     map[*types.Func]kfuncImportBinding
 	structOpsTables  map[string]structOpsTableBinding
 	structOpsMembers map[string][]structOpsMemberBinding
+	mapDirectives    map[*types.Var]mapDirectiveBinding
 }
 
 func contractByID(id contractID) (programContract, bool) {
@@ -3427,6 +3441,7 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 		kfuncImports:     make(map[*types.Func]kfuncImportBinding),
 		structOpsTables:  make(map[string]structOpsTableBinding),
 		structOpsMembers: make(map[string][]structOpsMemberBinding),
+		mapDirectives:    make(map[*types.Var]mapDirectiveBinding),
 	}
 	if pkg == nil || pkg.Fset == nil || pkg.TypesInfo == nil {
 		return result, nil
@@ -3440,6 +3455,7 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 			continue
 		}
 		docOwners := make(map[*ast.CommentGroup]ast.Decl)
+		varSpecOwners := make(map[*ast.CommentGroup]*ast.ValueSpec)
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
@@ -3449,6 +3465,13 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 			case *ast.GenDecl:
 				if d.Doc != nil {
 					docOwners[d.Doc] = d
+				}
+				if d.Tok == token.VAR && d.Lparen.IsValid() {
+					for _, spec := range d.Specs {
+						if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
+							varSpecOwners[vs.Doc] = vs
+						}
+					}
 				}
 			}
 		}
@@ -3472,6 +3495,18 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 				args, err := dir.ParseArgs()
 				if err != nil {
 					return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("malformed ruraq:%s directive: %v", dir.Name, err))
+				}
+
+				if dir.Name == "map" {
+					binding, err := parseMapDirective(pkg.Fset, pkg.TypesInfo, pkg.Types, group, comment.Slash, args, docOwners, varSpecOwners, sourcePackagePath)
+					if err != nil {
+						return result, err
+					}
+					if _, exists := result.mapDirectives[binding.varObj]; exists {
+						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.varObj.Name()))
+					}
+					result.mapDirectives[binding.varObj] = binding
+					continue
 				}
 
 				owner, attached := docOwners[group]
@@ -3690,6 +3725,177 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 		}
 	}
 
+	return result, nil
+}
+
+func parseMapDirective(
+	fset *token.FileSet,
+	typesInfo *types.Info,
+	pkgTypes *types.Package,
+	group *ast.CommentGroup,
+	pos token.Pos,
+	args []ast.DirectiveArg,
+	docOwners map[*ast.CommentGroup]ast.Decl,
+	varSpecOwners map[*ast.CommentGroup]*ast.ValueSpec,
+	ruraqPackagePath string,
+) (mapDirectiveBinding, error) {
+	var valueSpec *ast.ValueSpec
+	if vs, ok := varSpecOwners[group]; ok {
+		valueSpec = vs
+	} else if owner, attached := docOwners[group]; attached {
+		genDecl, isGen := owner.(*ast.GenDecl)
+		if !isGen || genDecl.Tok != token.VAR || genDecl.Lparen.IsValid() || len(genDecl.Specs) != 1 {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single package-level var declaration")
+		}
+		vs, isVal := genDecl.Specs[0].(*ast.ValueSpec)
+		if !isVal {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single package-level var declaration")
+		}
+		valueSpec = vs
+	} else {
+		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single package-level var declaration")
+	}
+	if len(valueSpec.Names) != 1 || valueSpec.Names[0].Name == "_" {
+		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single named package-level var declaration")
+	}
+	varObj, ok := typesInfo.Defs[valueSpec.Names[0]].(*types.Var)
+	if !ok || varObj.Pkg() != pkgTypes {
+		return mapDirectiveBinding{}, sourceError(fset, valueSpec.Pos(), "ruraq:map target is not a package-level variable")
+	}
+	if len(args) != 1 || args[0].Arg == "" {
+		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, max=<N>)")
+	}
+	binding := mapDirectiveBinding{varObj: varObj, pos: pos}
+	for _, tokenStr := range strings.Split(args[0].Arg, ",") {
+		switch {
+		case tokenStr == "lru":
+			if binding.lru {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"lru\"")
+			}
+			binding.lru = true
+		case tokenStr == "percpu":
+			if binding.perCPU {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"percpu\"")
+			}
+			binding.perCPU = true
+		case strings.HasPrefix(tokenStr, "max="):
+			if binding.hasMax {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"max\"")
+			}
+			raw := strings.TrimPrefix(tokenStr, "max=")
+			parsed, err := strconv.ParseUint(raw, 10, 32)
+			if err != nil || parsed == 0 {
+				return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map max=%q must be a positive 32-bit integer", raw))
+			}
+			binding.hasMax = true
+			binding.maxVal = uint32(parsed)
+		default:
+			return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map unknown or unsupported option %q", tokenStr))
+		}
+	}
+
+	// Validate option compatibility against the variable's declared Go type.
+	srcPkg := &sourcePackage{Package: &packages.Package{Fset: fset, TypesInfo: typesInfo, Types: pkgTypes}}
+	typ := types.Unalias(varObj.Type())
+	switch u := typ.(type) {
+	case *types.Map:
+		if isKernelTaskPointerType(u.Key(), ruraqPackagePath) {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on task storage maps")
+		}
+		if _, isInnerMap := types.Unalias(u.Elem()).(*types.Map); isInnerMap {
+			if binding.lru || binding.perCPU {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru and percpu are not supported on hash-of-maps")
+			}
+		}
+		if binding.hasMax && len(valueSpec.Values) == 1 {
+			if _, hasCap := resourceCapacity(valueSpec.Values[0], srcPkg); hasCap {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> cannot be combined with a capacity in make")
+			}
+		}
+	case *types.Array:
+		if u.Len() <= 0 {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a positive-length array")
+		}
+		if binding.hasMax {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> cannot be used on a fixed-size array [N]V")
+		}
+		if binding.lru {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru is not supported on array maps")
+		}
+		elem := types.Unalias(u.Elem())
+		if _, isSig := elem.(*types.Signature); isSig {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on program arrays")
+		}
+		if _, isMap := elem.(*types.Map); isMap {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on array-of-maps")
+		}
+	case *types.Chan:
+		if binding.lru || binding.perCPU {
+			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru and percpu are not supported on channels")
+		}
+		if binding.hasMax && len(valueSpec.Values) == 1 {
+			if _, hasCap := resourceCapacity(valueSpec.Values[0], srcPkg); hasCap {
+				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> cannot be combined with a capacity in make")
+			}
+		}
+	default:
+		return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map is only valid on native Go map, array, or channel declarations (got %s)", varObj.Type()))
+	}
+	return binding, nil
+}
+
+func collectPackageMapDirectives(pkg *sourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error) {
+	result := make(map[*types.Var]mapDirectiveBinding)
+	if pkg == nil || pkg.Fset == nil || pkg.TypesInfo == nil {
+		return result, nil
+	}
+	for _, file := range pkg.Syntax {
+		filename := pkg.Fset.Position(file.Pos()).Filename
+		if filepath.Base(filename) == "zbpf.go" {
+			continue
+		}
+		docOwners := make(map[*ast.CommentGroup]ast.Decl)
+		varSpecOwners := make(map[*ast.CommentGroup]*ast.ValueSpec)
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Doc != nil {
+					docOwners[d.Doc] = d
+				}
+			case *ast.GenDecl:
+				if d.Doc != nil {
+					docOwners[d.Doc] = d
+				}
+				if d.Tok == token.VAR && d.Lparen.IsValid() {
+					for _, spec := range d.Specs {
+						if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
+							varSpecOwners[vs.Doc] = vs
+						}
+					}
+				}
+			}
+		}
+		for _, group := range file.Comments {
+			for _, comment := range group.List {
+				dir, ok := ast.ParseDirective(comment.Slash, comment.Text)
+				if !ok || dir.Tool != "ruraq" || dir.Name != "map" {
+					continue
+				}
+				args, err := dir.ParseArgs()
+				if err != nil {
+					return nil, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("malformed ruraq:map directive: %v", err))
+				}
+				binding, err := parseMapDirective(pkg.Fset, pkg.TypesInfo, pkg.Types, group, comment.Slash, args, docOwners, varSpecOwners, ruraqPackagePath)
+				if err != nil {
+					return nil, err
+				}
+				if _, exists := result[binding.varObj]; exists {
+					return nil, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.varObj.Name()))
+				}
+				result[binding.varObj] = binding
+			}
+		}
+	}
 	return result, nil
 }
 

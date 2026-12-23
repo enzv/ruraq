@@ -198,16 +198,138 @@ func isRingbufReserveCall(value *ValueIR) bool {
 	return name == "Reserve" && signature != nil && signature.Recv() != nil
 }
 
+// forEachClosureCapture invokes visit for each captured binding of a
+// lazily-materialized IROpMakeClosure referenced by id (transitively).
+func forEachClosureCapture(function *FunctionIR, id ValueID, visit func(ValueID)) {
+	if function == nil || id == NoValue {
+		return
+	}
+	val := function.Value(id)
+	if val == nil || val.Def == nil || val.Def.Operation != IROpMakeClosure || len(val.Def.Args) < 2 {
+		return
+	}
+	var seen map[ValueID]bool
+	var walk func(ValueID)
+	walk = func(cur ValueID) {
+		v := function.Value(cur)
+		if v == nil || v.Def == nil || v.Def.Operation != IROpMakeClosure || len(v.Def.Args) < 2 {
+			return
+		}
+		if seen == nil {
+			seen = make(map[ValueID]bool)
+		}
+		if seen[cur] {
+			return
+		}
+		seen[cur] = true
+		for _, capID := range v.Def.Args[1:] {
+			if capID == NoValue {
+				continue
+			}
+			visit(capID)
+			walk(capID)
+		}
+	}
+	walk(id)
+}
+
+// forEachImplicitUse invokes visit for every ValueID that lowering reads
+// indirectly when emitting instruction (packet view roots, static slice
+// backings, and lazily-materialized closure captures).
+func forEachImplicitUse(function *FunctionIR, analysis *functionAnalysis, instruction *InstructionIR, visit func(ValueID)) {
+	if function == nil || instruction == nil {
+		return
+	}
+	if analysis != nil {
+		if instruction.ID != NoValue {
+			if view, ok := analysis.packetViewForIR(instruction.ID); ok && view.root != NoValue && view.root != instruction.ID {
+				visit(view.root)
+			}
+		}
+		if instruction.Operation == IROpIf {
+			if guard, ok := analysis.packetGuardForInstructionIR(instruction); ok && guard.root != NoValue {
+				visit(guard.root)
+			}
+		}
+		if instruction.Operation == IROpCall && instruction.Call != nil && len(instruction.Call.Args) > 0 {
+			if view, ok := analysis.packetViewForIR(instruction.Call.Args[0]); ok && view.root != NoValue {
+				visit(view.root)
+			}
+		}
+	}
+	if instruction.Operation == IROpSlice && instruction.ID != NoValue {
+		if layout, ok := staticSliceLayoutOfIR(function, function.Value(instruction.ID), make(map[ValueID]bool)); ok && layout.backing != NoValue && layout.backing != instruction.ID {
+			visit(layout.backing)
+		}
+	}
+	if instruction.Operation != IROpMakeClosure {
+		for _, arg := range instruction.Args {
+			forEachClosureCapture(function, arg, visit)
+		}
+		if instruction.Call != nil {
+			forEachClosureCapture(function, instruction.Call.Value, visit)
+			for _, arg := range instruction.Call.Args {
+				forEachClosureCapture(function, arg, visit)
+			}
+		}
+		if instruction.Select != nil {
+			for _, state := range instruction.Select.States {
+				forEachClosureCapture(function, state.Chan, visit)
+				forEachClosureCapture(function, state.Send, visit)
+			}
+		}
+	}
+}
+
+// forEachInstructionUse invokes visit for every explicit and implicit ValueID
+// read by a non-Phi instruction.
+func forEachInstructionUse(function *FunctionIR, analysis *functionAnalysis, instruction *InstructionIR, visit func(ValueID)) {
+	if instruction == nil {
+		return
+	}
+	for _, operand := range instruction.Args {
+		if operand != NoValue {
+			visit(operand)
+		}
+	}
+	if instruction.Call != nil {
+		if instruction.Call.Value != NoValue {
+			visit(instruction.Call.Value)
+		}
+		for _, operand := range instruction.Call.Args {
+			if operand != NoValue {
+				visit(operand)
+			}
+		}
+	}
+	if instruction.Select != nil {
+		for _, state := range instruction.Select.States {
+			if state.Chan != NoValue {
+				visit(state.Chan)
+			}
+			if state.Send != NoValue {
+				visit(state.Send)
+			}
+		}
+	}
+	forEachImplicitUse(function, analysis, instruction, visit)
+}
+
 // allocateScalars assigns scalar values to callee-saved registers and returns
 // conservative linear intervals for values that need stack slots. CFG liveness extends
 // intervals across branches and loop backedges. Pointer values and phi results stay in
 // dedicated stack slots so their verifier type and edge-copy semantics remain explicit.
-func allocateScalars(function *FunctionIR, omitted map[*InstructionIR]bool, reservedRegisters ...asm.Register) scalarAllocation {
+func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedRegisters ...asm.Register) scalarAllocation {
 	if function == nil {
 		return scalarAllocation{}
 	}
+	var omitted map[*InstructionIR]bool
+	if analysis != nil {
+		omitted = analysis.omittedRangeInstrsIR
+	}
 	positions := make(map[*InstructionIR]int)
 	blockEnds := make(map[*BlockIR]int, len(function.Blocks))
+	implicitUsers := make(map[ValueID][]*InstructionIR)
 	position := 0
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
@@ -216,13 +338,16 @@ func allocateScalars(function *FunctionIR, omitted map[*InstructionIR]bool, rese
 			}
 			positions[instruction] = position
 			position++
+			forEachImplicitUse(function, analysis, instruction, func(used ValueID) {
+				implicitUsers[used] = append(implicitUsers[used], instruction)
+			})
 		}
 		blockEnds[block] = position - 1
 	}
 	if position == 0 {
 		return scalarAllocation{}
 	}
-	liveIn, liveOut := computeBlockLiveness(function, omitted)
+	liveIn, liveOut := computeBlockLiveness(function, analysis, omitted)
 	lastLiveBlockEnd := make([]int, len(function.Values))
 	for _, block := range function.Blocks {
 		end := blockEnds[block]
@@ -316,16 +441,16 @@ func allocateScalars(function *FunctionIR, omitted map[*InstructionIR]bool, rese
 		if end < start {
 			end = start
 		}
-		if len(value.Users) == 0 {
+		if len(value.Users) == 0 && len(implicitUsers[id]) == 0 {
 			continue
 		}
-		for _, user := range value.Users {
+		extendEnd := func(user *InstructionIR) {
 			if omitted[user] {
-				continue
+				return
 			}
 			if user.Operation == IROpDefer && lastRunDefers > end {
 				end = lastRunDefers
-				continue
+				return
 			}
 			if user.Operation == IROpPhi {
 				for _, edge := range user.PhiEdges {
@@ -336,11 +461,17 @@ func allocateScalars(function *FunctionIR, omitted map[*InstructionIR]bool, rese
 						end = usePosition
 					}
 				}
-				continue
+				return
 			}
 			if usePosition, ok := positions[user]; ok && usePosition > end {
 				end = usePosition
 			}
+		}
+		for _, user := range value.Users {
+			extendEnd(user)
+		}
+		for _, user := range implicitUsers[id] {
+			extendEnd(user)
 		}
 		if int(id) < len(lastLiveBlockEnd) && lastLiveBlockEnd[id] > end {
 			end = lastLiveBlockEnd[id]
@@ -819,7 +950,7 @@ func verifyScalarAllocation(alloc scalarAllocation, spills map[ValueID]int, rese
 	return nil
 }
 
-func computeBlockLiveness(function *FunctionIR, omitted map[*InstructionIR]bool) (map[*BlockIR]valueBitset, map[*BlockIR]valueBitset) {
+func computeBlockLiveness(function *FunctionIR, analysis *functionAnalysis, omitted map[*InstructionIR]bool) (map[*BlockIR]valueBitset, map[*BlockIR]valueBitset) {
 	blocks := function.Blocks
 	numValues := len(function.Values)
 	reachable := make(map[*BlockIR]bool, len(blocks))
@@ -853,14 +984,11 @@ func computeBlockLiveness(function *FunctionIR, omitted map[*InstructionIR]bool)
 				phiDefs[block].add(instruction.ID)
 				continue
 			}
-			for _, operand := range instruction.Args {
-				if operand == NoValue {
-					continue
-				}
+			forEachInstructionUse(function, analysis, instruction, func(operand ValueID) {
 				if !defined.has(operand) {
 					uses[block].add(operand)
 				}
-			}
+			})
 			if instruction.ID != NoValue {
 				defined.add(instruction.ID)
 				defs[block].add(instruction.ID)
@@ -884,6 +1012,9 @@ func computeBlockLiveness(function *FunctionIR, omitted map[*InstructionIR]bool)
 					edgeUses[predecessor][successor] = newValueBitset(numValues)
 				}
 				edgeUses[predecessor][successor].add(edge.Value)
+				forEachClosureCapture(function, edge.Value, func(capID ValueID) {
+					edgeUses[predecessor][successor].add(capID)
+				})
 			}
 		}
 	}

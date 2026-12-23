@@ -38,8 +38,8 @@ type Summary struct {
 }
 
 var (
-	alerts   = make(ruraq.Channel[Alert], 16)
-	stats    = make(ruraq.Array[Summary], 1)
+	alerts   = make(chan Alert, 16)
+	stats    [1]Summary
 	enqueued atomic.Uint64
 	dropped  atomic.Uint64
 	drained  atomic.Uint64
@@ -57,11 +57,11 @@ func drainAlerts() {
 		select {
 		case item := <-alerts:
 			total := drained.Add(1)
-			stats.Update(0, Summary{
+			stats[0] = Summary{
 				Drained:   total,
 				LastSrcIP: item.SrcIP,
 				LastLen:   item.Length,
-			})
+			}
 		default:
 			return
 		}

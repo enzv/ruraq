@@ -17,8 +17,9 @@ import (
 
 var (
 	blockedCIDRs = ruraq.LPMTrie[uint8]{MaxEntries: 1024}
-	backendMap   = make(ruraq.HashMap[uint32, uint32], 64)
-	packetCounts = make(ruraq.PerCPUArray[uint64], 2) // 0 = pass, 1 = drop
+	backendMap   = make(map[uint32]uint32, 64)
+	//ruraq:map percpu
+	packetCounts [2]uint64 // 0 = pass, 1 = drop
 )
 
 func parseIPv4Endpoints(pkt []byte) (src [4]byte, dstIP uint32, ok bool) {
@@ -54,23 +55,15 @@ func Balance(p *ruraq.XDP) ruraq.XDPAction {
 		return ruraq.XDPPass
 	}
 	if _, blocked := blockedCIDRs.Match(netip.AddrFrom4(srcBytes)); blocked {
-		if c := packetCounts.Lookup(1); c != nil {
-			packetCounts.Update(1, *c+1)
-		}
+		packetCounts[1]++
 		return ruraq.XDPDrop
 	}
-	var pinned uint32
-	if b := backendMap.Lookup(dstIP); b != nil {
-		pinned = *b
-	}
+	pinned := backendMap[dstIP]
 	selected := pickBackend(pinned, [8]byte{
 		pkt[26], pkt[27], pkt[28], pkt[29],
 		pkt[30], pkt[31], pkt[32], pkt[33],
 	})
-	backendMap.Update(dstIP, selected)
-
-	if c := packetCounts.Lookup(0); c != nil {
-		packetCounts.Update(0, *c+1)
-	}
+	backendMap[dstIP] = selected
+	packetCounts[0]++
 	return ruraq.XDPPass
 }

@@ -479,7 +479,7 @@ type stdlibSlogLockedValue struct {
 	mu sync.Mutex
 }
 
-var slogLocks = make(ruraq.HashMap[uint32, *stdlibSlogLockedValue], 4)
+var slogLocks = make(map[uint32]*stdlibSlogLockedValue, 4)
 
 func StdlibSlogUnderSpinLock(_ *ruraq.XDP) ruraq.XDPAction {
 	value, ok := slogLocks[0]

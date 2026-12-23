@@ -54,23 +54,18 @@ func TestMemoryRegionResolverPreservesPhiBackingAndRanges(t *testing.T) {
 }
 
 func TestMemoryRegionResolverPreservesNullableMapValueClass(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/bpf_maps.go", "HashLookup")
+	module := buildIRFixtureFrom(t, "testdata/bpf_maps.go", "UncheckedLookup")
 	function := module.Entry
 	var lookup *InstructionIR
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
-			if instruction.Operation != IROpCall || instruction.Call == nil {
-				continue
+			if instruction.Operation == IROpLookup {
+				lookup = instruction
 			}
-			callee := externalFunctionForIR(instruction.Call)
-			if callee == nil || callee.Name != "Lookup" {
-				continue
-			}
-			lookup = instruction
 		}
 	}
 	if lookup == nil {
-		t.Fatal("HashLookup has no IR Lookup call")
+		t.Fatal("UncheckedLookup has no IR Lookup instruction")
 	}
 	ref := fixtureMemoryResolver(module).referenceIR(function, lookup.ID)
 	if ref.Unknown || len(ref.Regions) != 1 || ref.Regions[0].Kind != RegionMapValue {

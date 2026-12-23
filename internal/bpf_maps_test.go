@@ -129,10 +129,10 @@ func TestCompileCollectionRejectsInvalidSpinLocks(t *testing.T) {
 		want  string
 	}{
 		{entry: "SpinLockBadByValue", kind: ebpf.XDP, want: "require pointer values"},
-		{entry: "SpinLockBadPerCPU", kind: ebpf.XDP, want: "not supported by PerCPUHashMap"},
-		{entry: "SpinLockBadLRU", kind: ebpf.XDP, want: "not supported by LRUHashMap"},
-		{entry: "SpinLockBadRingBuffer", kind: ebpf.XDP, want: "not supported by RingBuffer"},
-		{entry: "SpinLockBadQueue", kind: ebpf.XDP, want: "not supported by Queue"},
+		{entry: "SpinLockBadPerCPU", kind: ebpf.XDP, want: "not supported by percpu map"},
+		{entry: "SpinLockBadLRU", kind: ebpf.XDP, want: "not supported by lru map"},
+		{entry: "SpinLockBadRingBuffer", kind: ebpf.XDP, want: "not supported by chan<-"},
+		{entry: "SpinLockBadQueue", kind: ebpf.XDP, want: "not supported by chan"},
 		{entry: "SpinLockBadStack", kind: ebpf.XDP, want: "not supported by Stack"},
 		{entry: "SpinLockBadLPMTrie", kind: ebpf.XDP, want: "not supported by LPMTrie"},
 		{entry: "SpinLockMapPointerEscape", kind: ebpf.XDP, want: "pointer retention would require unsupported heap allocation"},
@@ -146,7 +146,7 @@ func TestCompileCollectionRejectsInvalidSpinLocks(t *testing.T) {
 		{entry: "SpinLockTracepoint", kind: ebpf.TracePoint, want: "target that supports BPF spin locks"},
 		{entry: "SpinLockKprobe", kind: ebpf.Kprobe, want: "target that supports BPF spin locks"},
 		{entry: "SpinLockPerfEvent", kind: ebpf.PerfEvent, want: "target that supports BPF spin locks"},
-		{entry: "SpinLockTaskStorage", kind: ebpf.TracePoint, want: "sync.Mutex is not supported by TaskStorage map values"},
+		{entry: "SpinLockTaskStorage", kind: ebpf.TracePoint, want: "sync.Mutex is not supported by task storage map values"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
 			collection, err := testCompileCollection("testdata/bpf_maps.go", test.entry, test.kind)
@@ -461,9 +461,7 @@ func TestCompileMapRejectsInvalidOperationContracts(t *testing.T) {
 		{entry: "RingBlocking", kind: ebpf.XDP, want: "blocking"},
 		{entry: "QueueBlockingSend", kind: ebpf.XDP, want: "blocking"},
 		{entry: "QueueBlockingReceive", kind: ebpf.XDP, want: "may block"},
-		{entry: "RingReceive", kind: ebpf.XDP, want: "cannot receive"},
 		{entry: "RingCross", kind: ebpf.XDP, want: "single send"},
-		{entry: "RingSelectReceive", kind: ebpf.XDP, want: "cannot receive"},
 		{entry: "SockMapRedirectSKBOp", kind: ebpf.SchedCLS, section: "tc", want: "TC entry must be func(*ruraq.TC) ruraq.TCAction"},
 		{entry: "ArrayOfHashMapsUnchecked", kind: ebpf.XDP, want: "non-nil handle"},
 		{entry: "NestedHashUpdateRejected", kind: ebpf.XDP, want: "map-of-maps outer"},
@@ -750,15 +748,9 @@ func TestMapsResourceRejections(t *testing.T) {
 		{"NativeMapRejectZero", "positive constant"},
 		{"NativeMapRejectMissing", "positive constant"},
 		{"NativeMapRejectInvalidRing", "positive constant"},
-		{"NativeMapRejectLocalMap", "package-level"},
-		{"NativeMapRejectLocalArray", "package-level"},
-		{"NativeMapRejectLocalRing", "package-level"},
 		{"NativeMapRejectReassign", "reassign"},
-		{"NativeMapRejectReslice", "reassign"},
 		{"NativeMapRejectLength", "unsupported"},
 		{"NativeMapRejectRange", "range over"},
-		{"NativeMapRejectAppend", "unsupported"},
-		{"NativeMapRejectReceive", "cannot receive"},
 		{"NativeMapRejectDistinctPhi", "distinct identities"},
 		{"NativeMapRejectMixedPhi", "distinct identities"},
 	}

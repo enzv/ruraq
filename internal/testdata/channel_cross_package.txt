@@ -32,7 +32,7 @@ import (
 )
 
 var QueueAlias = shared.Queue
-var Received = make(ruraq.HashMap[uint32, uint32], 8)
+var Received = make(map[uint32]uint32, 8)
 
 func SendSharedQueue(ctx *ruraq.XDP) ruraq.XDPAction {
 	pkt := ctx.Bytes()
@@ -55,8 +55,9 @@ func ReceiveSharedQueue(ctx *ruraq.TC) ruraq.TCAction {
 	case value, received = <-shared.Queue:
 	default:
 	}
-	if !received || !Received.Update(value, value) {
+	if !received {
 		return ruraq.TCShot
 	}
+	Received[value] = value
 	return ruraq.TCOK
 }

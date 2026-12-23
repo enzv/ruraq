@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/netip"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // CgroupDevice identifies a cgroup device access event.
@@ -47,22 +49,15 @@ type SockAddr struct {
 
 // AddrPort returns the socket address and host-order port.
 func (s *SockAddr) AddrPort() netip.AddrPort {
-	return netip.AddrPortFrom(s.Addr(), s.Port())
-}
-
-// Addr returns the socket address.
-func (s *SockAddr) Addr() netip.Addr {
-	if s.Family() == SockFamilyInet {
-		return netip.AddrFrom4(s.addr4)
+	var addr netip.Addr
+	switch s.family {
+	case unix.AF_INET:
+		addr = netip.AddrFrom4(s.addr4)
+	case unix.AF_INET6:
+		addr = netip.AddrFrom16(s.addr6)
 	}
-	if s.Family() == SockFamilyInet6 {
-		return netip.AddrFrom16(s.addr6)
-	}
-	return netip.Addr{}
+	return netip.AddrPortFrom(addr, uint16(s.portValue))
 }
-
-// Port returns the socket port in host byte order.
-func (s *SockAddr) Port() uint16 { return uint16(s.portValue) }
 
 // SetAddrPort replaces the socket address and host-order port.
 func (s *SockAddr) SetAddrPort(addr netip.AddrPort) error {
@@ -72,10 +67,10 @@ func (s *SockAddr) SetAddrPort(addr netip.AddrPort) error {
 	s.addr4 = [4]byte{}
 	s.addr6 = [16]byte{}
 	if addr.Addr().Is4() {
-		s.sockAddrMeta.family = SockFamilyInet
+		s.sockAddrMeta.family = unix.AF_INET
 		s.addr4 = addr.Addr().As4()
 	} else {
-		s.sockAddrMeta.family = SockFamilyInet6
+		s.sockAddrMeta.family = unix.AF_INET6
 		s.addr6 = addr.Addr().As16()
 	}
 	s.portValue = uint32(addr.Port())
@@ -83,19 +78,19 @@ func (s *SockAddr) SetAddrPort(addr netip.AddrPort) error {
 }
 
 type sockAddrMeta struct {
-	family     SockFamily `btf:"bpf_sock_addr.family"`
-	socketType SockType   `btf:"bpf_sock_addr.type"`
-	protocol   IPProto    `btf:"bpf_sock_addr.protocol"`
+	family     uint32 `btf:"bpf_sock_addr.family"`
+	socketType uint32 `btf:"bpf_sock_addr.type"`
+	protocol   uint8  `btf:"bpf_sock_addr.protocol"`
 }
 
 // Family returns the socket address family for this cgroup hook.
-func (s *sockAddrMeta) Family() SockFamily { return s.family }
+func (s *sockAddrMeta) Family() uint32 { return s.family }
 
 // SocketType returns the socket type for this cgroup hook.
-func (s *sockAddrMeta) SocketType() SockType { return s.socketType }
+func (s *sockAddrMeta) SocketType() uint32 { return s.socketType }
 
 // Protocol returns the transport protocol for this cgroup hook.
-func (s *sockAddrMeta) Protocol() IPProto { return s.protocol }
+func (s *sockAddrMeta) Protocol() uint8 { return s.protocol }
 
 // SockOpt identifies a cgroup socket-option event. The ELF section selects
 // getsockopt or setsockopt.
@@ -138,12 +133,12 @@ func (s *SockOpt) SetRetVal(value int32) error {
 // SockOps identifies a TCP callback attached to a cgroup.
 type SockOps struct {
 	taskContext
-	operation      SockOp `btf:"bpf_sock_ops.op"`
+	operation      uint32 `btf:"bpf_sock_ops.op"`
 	localPortValue uint32 `btf:"bpf_sock_ops.local_port"`
 }
 
-// Operation returns the Linux sockops callback code.
-func (s *SockOps) Operation() SockOp {
+// Operation returns the Linux sockops callback code (unix.BPF_SOCK_OPS_*).
+func (s *SockOps) Operation() uint32 {
 	return s.operation
 }
 
@@ -171,17 +166,7 @@ const (
 
 // AddrPort returns the requested local endpoint as a netip.AddrPort.
 func (s *SocketLookup) AddrPort() netip.AddrPort {
-	return netip.AddrPortFrom(s.localAddr, s.LocalPort())
-}
-
-// Addr returns the local address selected by this lookup.
-func (s *SocketLookup) Addr() netip.Addr {
-	return s.localAddr
-}
-
-// LocalPort returns the local port in host byte order.
-func (s *SocketLookup) LocalPort() uint16 {
-	return uint16(s.localPortValue)
+	return netip.AddrPortFrom(s.localAddr, uint16(s.localPortValue))
 }
 
 // ReusePort identifies a packet selecting a socket in a reuseport group.
@@ -214,7 +199,7 @@ const (
 
 // SetIPv4Flow records IPv4 endpoints and transport metadata in the flow keys.
 // transportOffset is the byte offset of the transport header.
-func (*FlowDissector) SetIPv4Flow(transportOffset uint16, protocol IPProto, src, dst netip.AddrPort) {
+func (*FlowDissector) SetIPv4Flow(transportOffset uint16, protocol uint8, src, dst netip.AddrPort) {
 	panic("ruraq: FlowDissector.SetIPv4Flow is an eBPF compiler intrinsic")
 }
 
@@ -225,96 +210,6 @@ type LIRCMode2 struct{}
 func (*LIRCMode2) Sample() uint32 {
 	panic("ruraq: LIRCMode2.Sample is an eBPF compiler intrinsic")
 }
-
-// SockOp identifies a sockops callback.
-type SockOp uint32
-
-const (
-	// SockOpVoid is the no-operation callback value.
-	SockOpVoid SockOp = 0
-	// SockOpTimeoutInit identifies timeout initialization.
-	SockOpTimeoutInit SockOp = 1
-	// SockOpRWNDInit identifies receive-window initialization.
-	SockOpRWNDInit SockOp = 2
-	// SockOpTCPConnect identifies a TCP connect callback.
-	SockOpTCPConnect SockOp = 3
-	// SockOpActiveEstablished identifies active connection establishment.
-	SockOpActiveEstablished SockOp = 4
-	// SockOpPassiveEstablished identifies passive connection establishment.
-	SockOpPassiveEstablished SockOp = 5
-	// SockOpNeedsECN identifies ECN negotiation.
-	SockOpNeedsECN SockOp = 6
-	// SockOpBaseRTT identifies the base RTT callback.
-	SockOpBaseRTT SockOp = 7
-	// SockOpRTO identifies retransmission timeout updates.
-	SockOpRTO SockOp = 8
-	// SockOpRetrans identifies a retransmission callback.
-	SockOpRetrans SockOp = 9
-	// SockOpState identifies a TCP state change callback.
-	SockOpState SockOp = 10
-	// SockOpTCPListen identifies TCP listen initialization.
-	SockOpTCPListen SockOp = 11
-	// SockOpRTT identifies RTT updates.
-	SockOpRTT SockOp = 12
-	// SockOpParseHeaderOptions identifies TCP header-option parsing.
-	SockOpParseHeaderOptions SockOp = 13
-	// SockOpHeaderOptionsLength identifies a header-option length query.
-	SockOpHeaderOptionsLength SockOp = 14
-	// SockOpWriteHeaderOptions identifies writing TCP header options.
-	SockOpWriteHeaderOptions SockOp = 15
-)
-
-// SockFamily identifies a socket address family.
-type SockFamily uint32
-
-const (
-	// SockFamilyUnix identifies Unix-domain sockets.
-	SockFamilyUnix SockFamily = 1
-	// SockFamilyInet identifies IPv4 sockets.
-	SockFamilyInet SockFamily = 2
-	// SockFamilyInet6 identifies IPv6 sockets.
-	SockFamilyInet6 SockFamily = 10
-)
-
-// IPProto identifies an IP transport protocol.
-type IPProto uint8
-
-const (
-	// IPProtoICMP identifies ICMP.
-	IPProtoICMP IPProto = 1
-	// IPProtoIGMP identifies IGMP.
-	IPProtoIGMP IPProto = 2
-	// IPProtoTCP identifies TCP.
-	IPProtoTCP IPProto = 6
-	// IPProtoUDP identifies UDP.
-	IPProtoUDP IPProto = 17
-	// IPProtoIPv6 identifies IPv6 encapsulation.
-	IPProtoIPv6 IPProto = 41
-	// IPProtoICMPv6 identifies ICMPv6.
-	IPProtoICMPv6 IPProto = 58
-	// IPProtoSCTP identifies SCTP.
-	IPProtoSCTP IPProto = 132
-)
-
-// SockType identifies a socket type.
-type SockType uint32
-
-const (
-	// SockStream is a byte-stream socket.
-	SockStream SockType = 1
-	// SockDgram is a datagram socket.
-	SockDgram SockType = 2
-	// SockRaw is a raw socket.
-	SockRaw SockType = 3
-	// SockRDM is a reliably delivered message socket.
-	SockRDM SockType = 4
-	// SockSeqpacket is a sequenced-packet socket.
-	SockSeqpacket SockType = 5
-	// SockDCCP is a DCCP socket.
-	SockDCCP SockType = 6
-	// SockPacket is a packet socket.
-	SockPacket SockType = 10
-)
 
 // CurrentCPU returns the logical CPU identifier executing the current BPF
 // invocation via bpf_get_smp_processor_id. It panics when called as an
@@ -338,25 +233,9 @@ func (c *Comm) Bytes() []byte {
 func (c Comm) String() string { return string(c.Bytes()) }
 
 type taskContext struct {
-	PIDValue  uint32
-	TIDValue  uint32
-	UIDValue  uint32
-	GIDValue  uint32
 	CommValue Comm
 	TaskValue *Task
 }
-
-// PID returns the userspace process ID of the current task.
-func (t *taskContext) PID() uint32 { return t.PIDValue }
-
-// TID returns the current thread ID.
-func (t *taskContext) TID() uint32 { return t.TIDValue }
-
-// UID returns the current task's user ID.
-func (t *taskContext) UID() uint32 { return t.UIDValue }
-
-// GID returns the current task's group ID.
-func (t *taskContext) GID() uint32 { return t.GIDValue }
 
 // Comm returns the current task's command name.
 func (t *taskContext) Comm() (Comm, error) { return t.CommValue, nil }
@@ -400,12 +279,7 @@ func (*Probe) InstructionPointer() uint64 {
 }
 
 // RetProbe is the return context of a kernel or user probe.
-type RetProbe struct{ taskContext }
-
-// InstructionPointer returns the captured instruction pointer.
-func (*RetProbe) InstructionPointer() uint64 {
-	panic("ruraq: RetProbe.InstructionPointer is an eBPF compiler intrinsic")
-}
+type RetProbe struct{ Probe }
 
 // ReturnValue returns the captured function return register (ax on x86_64).
 func (*RetProbe) ReturnValue() uint64 {
@@ -465,34 +339,54 @@ const (
 // Netfilter identifies an IPv4 or IPv6 Netfilter hook invocation.
 type Netfilter struct{ roPacket }
 
-// Packet returns a borrowed, read-only reference to the packet at the hook.
-// It requires CO-RE and a GPL-compatible BPF object.
-func (*Netfilter) Packet() *netfilterPacket {
-	panic("ruraq: Netfilter.Packet is an eBPF compiler intrinsic")
+// Packet returns a borrowed, read-only random-access reader for the packet at
+// the hook. It requires CO-RE and a GPL-compatible BPF object.
+func (n *Netfilter) Packet() io.ReaderAt {
+	return &netfilterPacket{data: n.Data}
+}
+
+// PacketLen returns the total byte length of the packet at the Netfilter hook.
+func (n *Netfilter) PacketLen() uint32 {
+	return uint32(len(n.Data))
 }
 
 type netfilterPacket struct {
 	Length uint32
+	data   []byte
+}
+
+var _ io.ReaderAt = (*netfilterPacket)(nil)
+
+// ReadAt reads packet bytes starting at offset off into buf.
+func (p *netfilterPacket) ReadAt(buf []byte, off int64) (int, error) {
+	if off < 0 || off > int64(len(p.data)) {
+		return 0, io.EOF
+	}
+	n := copy(buf, p.data[off:])
+	if n < len(buf) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 type sockMeta struct {
-	family     SockFamily `btf:"bpf_sock.family"`
-	socketType SockType   `btf:"bpf_sock.type"`
-	protocol   IPProto    `btf:"bpf_sock.protocol"`
+	family     uint32 `btf:"bpf_sock.family"`
+	socketType uint32 `btf:"bpf_sock.type"`
+	protocol   uint8  `btf:"bpf_sock.protocol"`
 }
 
 // Family returns the address family of this socket.
-func (s *sockMeta) Family() SockFamily {
+func (s *sockMeta) Family() uint32 {
 	return s.family
 }
 
 // SocketType returns the socket type.
-func (s *sockMeta) SocketType() SockType {
+func (s *sockMeta) SocketType() uint32 {
 	return s.socketType
 }
 
 // Protocol returns the transport protocol.
-func (s *sockMeta) Protocol() IPProto {
+func (s *sockMeta) Protocol() uint8 {
 	return s.protocol
 }
 
@@ -500,9 +394,9 @@ func (s *sockMeta) Protocol() IPProto {
 // used as a typed hook argument (for example in LSM socket_bind).
 type Socket struct{ taskContext }
 
-// Sockaddr is an opaque, non-allocatable kernel projection of Linux
+// KernelSockaddr is an opaque, non-allocatable kernel projection of Linux
 // struct sockaddr used as a typed hook argument (for example in LSM socket_bind).
-type Sockaddr struct{}
+type KernelSockaddr struct{}
 
 // KernelSocket is an opaque, kernel-managed BPF socket reference corresponding
 // to Linux struct bpf_ksock. It cannot be allocated directly in BPF source;

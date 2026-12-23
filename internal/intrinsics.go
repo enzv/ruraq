@@ -63,12 +63,107 @@ func kernelOperationForExternal(function *ExternalFunc, packagePath string) (ker
 	case function.Name == "Registers" && receiver != nil && taskProjection.identifies(receiver.Type(), packagePath) &&
 		registersProjection.identifies(result, packagePath):
 		return kernelOperation{helper: asm.FnTaskPtRegs, receiver: &taskProjection, result: &registersProjection, trusted: true}, true
-	case function.Name == "Packet" && receiver != nil && isContextType(receiver.Type(), packagePath, "Netfilter") &&
-		netfilterPacketProjection.identifies(result, packagePath):
-		return kernelOperation{context: netfilterContextBTF, result: &netfilterPacketProjection, trusted: true}, true
 	default:
 		return kernelOperation{}, false
 	}
+}
+
+func isNetfilterPacketLenIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Name != "PacketLen" ||
+		function.Signature == nil || function.Signature.Recv() == nil ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "Netfilter") ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+		return false
+	}
+	return types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint32])
+}
+
+func isNetfilterPacketReaderIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Name != "Packet" ||
+		function.Signature == nil || function.Signature.Recv() == nil ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "Netfilter") ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+		return false
+	}
+	return isIOReaderAtType(function.Signature.Results().At(0).Type())
+}
+
+func isNetfilterPacketReadAtIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Name != "ReadAt" ||
+		function.Signature == nil || function.Signature.Recv() == nil ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "netfilterPacket") ||
+		function.Signature.Params().Len() != 2 || function.Signature.Results().Len() != 2 {
+		return false
+	}
+	buf, ok := types.Unalias(function.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buf.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(function.Signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Int]) &&
+		isErrorType(function.Signature.Results().At(1).Type())
+}
+
+func (b *backend) lowerNetfilterPacketLen(call *InstructionIR) error {
+	if err := b.requireOriginalContext(call, "PacketLen"); err != nil {
+		return err
+	}
+	b.loadNetfilterSKB(asm.R1)
+	b.emitCoreFieldLoad(asm.R0, asm.R1, netfilterPacketProjection.root, 0, asm.Word)
+	b.normalize(asm.R0, types.Typ[types.Uint32])
+	return b.storeIntrinsicCall(call, asm.R0)
+}
+
+func (b *backend) lowerNetfilterPacketReadAt(call *InstructionIR) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) < 3 {
+		return FormatError("Netfilter.Packet().ReadAt has invalid arguments")
+	}
+	buf := b.irFunction.Value(call.Call.Args[1])
+	off := b.irFunction.Value(call.Call.Args[2])
+	if buf == nil || off == nil {
+		return FormatError("Netfilter.Packet().ReadAt has invalid operands")
+	}
+	maxLen, bounded := boundedSliceLengthIR(buf, b.analysis, make(map[*ValueIR]bool))
+	if !bounded || maxLen <= 0 || maxLen > maxStackBytes {
+		return FormatError("Netfilter.Packet().ReadAt requires a statically bounded non-empty byte slice")
+	}
+	if err := b.validateCallStorage(currentBPF.helper); err != nil {
+		return err
+	}
+	// bpf_skb_load_bytes(skb, offset, to, len)
+	b.loadNetfilterSKB(asm.R1)
+	if err := b.loadIR(off.ID, asm.R2); err != nil {
+		return err
+	}
+	if err := b.loadIR(buf.ID, asm.R3); err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadImm(asm.R4, maxLen, asm.DWord),
+		kernelHelperInstruction(asm.FnSkbLoadBytes),
+	)
+	done := b.valueLabelIR(call.ID, "nf_readat_done")
+	failed := b.valueLabelIR(call.ID, "nf_readat_err")
+	b.emit(
+		asm.JNE.Imm(asm.R0, 0, failed),
+		asm.LoadImm(asm.R0, maxLen, asm.DWord),
+		asm.Mov.Imm(asm.R1, 0),
+		asm.Ja.Label(done),
+	)
+	b.mark(failed)
+	b.emit(
+		asm.Mov.Imm(asm.R0, 0),
+		asm.LoadImm(asm.R1, int64(bpfSentinelErrEOF), asm.DWord),
+	)
+	b.mark(done)
+	dataSlot, hasData := b.tuplePtrSlotsIR[call]
+	errSlot, hasErr := b.tupleErrSlotsIR[call]
+	if !hasData || !hasErr {
+		return FormatError("Netfilter.Packet().ReadAt result tuple storage was not allocated")
+	}
+	b.emit(
+		asm.StoreMem(asm.R10, dataSlot, asm.R0, asm.DWord),
+		asm.StoreMem(asm.R10, errSlot, asm.R1, asm.DWord),
+	)
+	return nil
 }
 
 func isIntrinsicExternal(function *ExternalFunc, packagePath, name string) bool {
@@ -332,31 +427,41 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 	return contract, true
 }
 
-func taskIdentityScalar(function *ExternalFunc, packagePath string) (scalarHelperContract, bool) {
-	if function == nil || function.PkgPath != packagePath || function.Signature == nil ||
-		function.Signature.Recv() == nil || !isContextType(function.Signature.Recv().Type(), packagePath, "taskContext") ||
+// resolveTaskIdentityCallIR binds standard Go task-identity calls
+// (os.Getpid, os.Getuid, os.Getgid, golang.org/x/sys/unix.Gettid) to Linux
+// BPF task-identity helpers. All four return int (zero-extended 32-bit ID).
+func resolveTaskIdentityCallIR(function *ExternalFunc) (scalarHelperContract, bool) {
+	if function == nil || function.Signature == nil || function.Signature.Recv() != nil ||
 		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 ||
-		!types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint32]) {
+		!types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Int]) {
 		return scalarHelperContract{}, false
 	}
-	switch function.Name {
-	case "PID":
-		return scalarHelperContract{name: "PID", helper: asm.FnGetCurrentPidTgid, resultKind: types.Uint32, shiftRight: 32}, true
-	case "TID":
-		return scalarHelperContract{name: "TID", helper: asm.FnGetCurrentPidTgid, resultKind: types.Uint32}, true
-	case "UID":
-		return scalarHelperContract{name: "UID", helper: asm.FnGetCurrentUidGid, resultKind: types.Uint32}, true
-	case "GID":
-		return scalarHelperContract{name: "GID", helper: asm.FnGetCurrentUidGid, resultKind: types.Uint32, shiftRight: 32}, true
+	switch {
+	case function.PkgPath == "os" && function.Name == "Getpid":
+		return scalarHelperContract{name: "os.Getpid", helper: asm.FnGetCurrentPidTgid, resultKind: types.Int, shiftRight: 32}, true
+	case function.PkgPath == "golang.org/x/sys/unix" && function.Name == "Gettid":
+		return scalarHelperContract{name: "unix.Gettid", helper: asm.FnGetCurrentPidTgid, resultKind: types.Int}, true
+	case function.PkgPath == "os" && function.Name == "Getuid":
+		return scalarHelperContract{name: "os.Getuid", helper: asm.FnGetCurrentUidGid, resultKind: types.Int}, true
+	case function.PkgPath == "os" && function.Name == "Getgid":
+		return scalarHelperContract{name: "os.Getgid", helper: asm.FnGetCurrentUidGid, resultKind: types.Int, shiftRight: 32}, true
 	default:
 		return scalarHelperContract{}, false
 	}
 }
 
-func (b *backend) lowerTaskIdentityScalar(call *InstructionIR, contract scalarHelperContract) error {
-	if err := b.requireOriginalContext(call, contract.name); err != nil {
-		return err
+func taskIdentityAdmittedInContract(contract programContract) bool {
+	switch contract.kind {
+	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter, ebpf.FlowDissector,
+		ebpf.SkLookup, ebpf.LircMode2, ebpf.SocketFilter, ebpf.SkSKB, ebpf.SkReuseport,
+		ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
+		return false
+	default:
+		return true
 	}
+}
+
+func (b *backend) lowerTaskIdentityCall(call *InstructionIR, contract scalarHelperContract) error {
 	if err := b.validateCallStorage(currentBPF.helper); err != nil {
 		return err
 	}
@@ -365,7 +470,8 @@ func (b *backend) lowerTaskIdentityScalar(call *InstructionIR, contract scalarHe
 	if contract.shiftRight != 0 {
 		b.emit(asm.RSh.Imm(register, contract.shiftRight))
 	}
-	b.normalize(register, types.Typ[types.Uint32])
+	// Zero-extend the 32-bit kernel ID into the 64-bit Go int return value.
+	b.emit(asm.Mov.Reg32(register, register))
 	return b.storeIntrinsicCall(call, register)
 }
 
@@ -685,19 +791,21 @@ func (b *backend) lowerXDPAdjust(call *InstructionIR) error {
 func isFileReaderIntrinsic(function *ExternalFunc, packagePath string) bool {
 	return isBinaryParametersFileExternal(function, packagePath) ||
 		xdpFragmentReaderExternal(function) && function.PkgPath == packagePath ||
-		isKernelFileReadAtExternal(function, packagePath)
+		isKernelFileReadAtExternal(function, packagePath) ||
+		isNetfilterPacketReaderIntrinsic(function, packagePath) ||
+		isNetfilterPacketReadAtIntrinsic(function, packagePath)
 }
 
 func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	_, kernelOperation := kernelOperationForExternal(function, packagePath)
 	_, scalarHelper := resolveScalarHelper(function, packagePath)
 	_, isProbeRead := probeReadHelper(function, packagePath)
-	_, taskIdentity := taskIdentityScalar(function, packagePath)
-	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isCommMethod(function, packagePath) || scalarHelper || taskIdentity ||
+	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isCommMethod(function, packagePath) || scalarHelper ||
 		isSyncMutex(function) ||
 		isCurrentCommIntrinsic(function, packagePath) ||
-		isSockAddrContextAddrPort(function, packagePath) || isSockAddrContextAddr(function, packagePath) || isSockAddrContextPort(function, packagePath) ||
+		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
 		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
+		isNetfilterPacketLenIntrinsic(function, packagePath) ||
 		isProbeRead ||
 		isXDPAdjustIntrinsic(function, packagePath) ||
 		isDynamicObjectIntrinsicIR(objectCalleeFromExternal(function), packagePath) ||
@@ -850,29 +958,41 @@ func isSockAddrContextAddrPort(function *ExternalFunc, packagePath string) bool 
 	return function.Name == "AddrPort" && (isContextType(recv, packagePath, "SockAddr") || isContextType(recv, packagePath, "sockAddr4") || isContextType(recv, packagePath, "sockAddr6") || isContextType(recv, packagePath, "SocketLookup"))
 }
 
-func isSockAddrContextAddr(function *ExternalFunc, packagePath string) bool {
-	if function == nil || function.PkgPath != packagePath || function.Signature == nil ||
-		function.Signature.Recv() == nil || function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 ||
-		!isNetipAddrType(function.Signature.Results().At(0).Type()) || function.Name != "Addr" {
-		return false
-	}
-	receiver := function.Signature.Recv().Type()
-	return isContextType(receiver, packagePath, "SockAddr") || isContextType(receiver, packagePath, "sockAddr4") || isContextType(receiver, packagePath, "sockAddr6") ||
-		isContextType(receiver, packagePath, "SocketLookup")
-}
-
-func isSockAddrContextPort(function *ExternalFunc, packagePath string) bool {
+func isSockOpsLocalPort(function *ExternalFunc, packagePath string) bool {
 	if function == nil || function.PkgPath != packagePath || function.Signature == nil ||
 		function.Signature.Recv() == nil || function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 ||
 		!types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint16]) {
 		return false
 	}
-	receiver := function.Signature.Recv().Type()
-	if function.Name == "Port" {
-		return isContextType(receiver, packagePath, "SockAddr") || isContextType(receiver, packagePath, "sockAddr4") || isContextType(receiver, packagePath, "sockAddr6")
+	return function.Name == "LocalPort" && isContextType(function.Signature.Recv().Type(), packagePath, "SockOps")
+}
+
+// addrPortUsage reports whether a netip.AddrPort result is used exclusively
+// for its Port() or exclusively for its Addr(), allowing lowerSockAddrContextAddrPort
+// to omit dead context field loads.
+func addrPortUsage(fn *FunctionIR, id ValueID) (needsAddr, needsPort bool) {
+	v := fn.Value(id)
+	if v == nil || len(v.Users) == 0 {
+		return true, true
 	}
-	return function.Name == "LocalPort" &&
-		(isContextType(receiver, packagePath, "SocketLookup") || isContextType(receiver, packagePath, "SockOps"))
+	for _, user := range v.Users {
+		if user == nil || user.Operation != IROpCall || user.Call == nil || len(user.Call.Args) != 1 || user.Call.Args[0] != id {
+			return true, true
+		}
+		op, ok := resolveNetipOperationIR(user.Call.ExternalFunction())
+		if !ok {
+			return true, true
+		}
+		switch op {
+		case netipOpAddrPortPort:
+			needsPort = true
+		case netipOpAddrPortAddr:
+			needsAddr = true
+		default:
+			return true, true
+		}
+	}
+	return needsAddr, needsPort
 }
 
 func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
@@ -883,6 +1003,7 @@ func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
 	if !ok {
 		return FormatError("AddrPort result storage was not allocated")
 	}
+	needsAddr, needsPort := addrPortUsage(b.irFunction, call.ID)
 	b.zeroMemory(dst.offset, netipAddrPortSize)
 	b.emit(
 		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
@@ -891,92 +1012,61 @@ func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
 	)
 	if b.contract.kind == ebpf.SkLookup {
 		// struct bpf_sk_lookup: family@8, local_ip4@40, local_ip6[4]@44..56, local_port@60 (host order)
-		v6Label := b.valueLabelIR(call.ID, "sklookup_v6")
-		doneLabel := b.valueLabelIR(call.ID, "sklookup_done")
-		b.emit(
-			asm.LoadMem(asm.R0, asm.R1, 8, asm.Word),
-			asm.JEq.Imm(asm.R0, linuxAFInet6, v6Label),
-			asm.LoadMem(asm.R0, asm.R1, 40, asm.Word),
-			asm.StoreMem(asm.R2, 0, asm.R0, asm.Word),
-			asm.StoreImm(asm.R2, netipKindOffset, netipKindV4, asm.Byte),
-			asm.Ja.Label(doneLabel),
-		)
-		b.mark(v6Label)
-		for i := int16(0); i < 4; i++ {
+		if needsAddr {
+			v6Label := b.valueLabelIR(call.ID, "sklookup_v6")
+			doneLabel := b.valueLabelIR(call.ID, "sklookup_done")
 			b.emit(
-				asm.LoadMem(asm.R0, asm.R1, 44+i*4, asm.Word),
-				asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word),
+				asm.LoadMem(asm.R0, asm.R1, 8, asm.Word),
+				asm.JEq.Imm(asm.R0, linuxAFInet6, v6Label),
+				asm.LoadMem(asm.R0, asm.R1, 40, asm.Word),
+				asm.StoreMem(asm.R2, 0, asm.R0, asm.Word),
+				asm.StoreImm(asm.R2, netipKindOffset, netipKindV4, asm.Byte),
+				asm.Ja.Label(doneLabel),
+			)
+			b.mark(v6Label)
+			for i := int16(0); i < 4; i++ {
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R1, 44+i*4, asm.Word),
+					asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word),
+				)
+			}
+			b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
+			b.mark(doneLabel)
+		}
+		if needsPort {
+			b.emit(
+				asm.LoadMem(asm.R0, asm.R1, 60, asm.Word),
+				asm.StoreMem(asm.R2, netipPortOffset, asm.R0, asm.Half),
 			)
 		}
-		b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
-		b.mark(doneLabel)
-		b.emit(
-			asm.LoadMem(asm.R0, asm.R1, 60, asm.Word),
-			asm.StoreMem(asm.R2, netipPortOffset, asm.R0, asm.Half),
-		)
 		return nil
 	}
 	// struct bpf_sock_addr: user_ip4@4, user_ip6[4]@8..20, user_port@24 (network byte order in low 16 bits)
-	callee := call.Call.ExternalFunction()
-	isV6 := callee != nil && callee.Signature != nil && callee.Signature.Recv() != nil &&
-		(isContextType(callee.Signature.Recv().Type(), b.packagePath, "sockAddr6") ||
-			isContextType(callee.Signature.Recv().Type(), b.packagePath, "SockAddr") && sockAddrContractIsIPv6(b.contract.id))
-	if isV6 {
-		for i := int16(0); i < 4; i++ {
+	if needsAddr {
+		callee := call.Call.ExternalFunction()
+		isV6 := callee != nil && callee.Signature != nil && callee.Signature.Recv() != nil &&
+			(isContextType(callee.Signature.Recv().Type(), b.packagePath, "sockAddr6") ||
+				isContextType(callee.Signature.Recv().Type(), b.packagePath, "SockAddr") && sockAddrContractIsIPv6(b.contract.id))
+		if isV6 {
+			for i := int16(0); i < 4; i++ {
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R1, 8+i*4, asm.Word),
+					asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word),
+				)
+			}
+			b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
+		} else {
 			b.emit(
-				asm.LoadMem(asm.R0, asm.R1, 8+i*4, asm.Word),
-				asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word),
+				asm.LoadMem(asm.R0, asm.R1, 4, asm.Word),
+				asm.StoreMem(asm.R2, 0, asm.R0, asm.Word),
+				asm.StoreImm(asm.R2, netipKindOffset, netipKindV4, asm.Byte),
 			)
 		}
-		b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
-	} else {
-		b.emit(
-			asm.LoadMem(asm.R0, asm.R1, 4, asm.Word),
-			asm.StoreMem(asm.R2, 0, asm.R0, asm.Word),
-			asm.StoreImm(asm.R2, netipKindOffset, netipKindV4, asm.Byte),
-		)
 	}
-	b.emit(asm.LoadMem(asm.R0, asm.R1, 24, asm.Word))
-	b.emitByteSwap16(asm.R0, asm.R3)
-	b.emit(asm.StoreMem(asm.R2, netipPortOffset, asm.R0, asm.Half))
-	return nil
-}
-
-func (b *backend) lowerSockAddrContextAddr(call *InstructionIR) error {
-	if err := b.requireOriginalContext(call, "Addr"); err != nil {
-		return err
-	}
-	dst, ok := b.aggregateStorageForIR(call.ID)
-	if !ok {
-		return FormatError("Addr result storage was not allocated")
-	}
-	b.zeroMemory(dst.offset, netipAddrSize)
-	b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(dst.offset)))
-	if b.contract.kind == ebpf.SkLookup {
-		v6Label := b.valueLabelIR(call.ID, "sklookup_addr_v6")
-		doneLabel := b.valueLabelIR(call.ID, "sklookup_addr_done")
-		b.emit(asm.LoadMem(asm.R0, asm.R1, 8, asm.Word), asm.JEq.Imm(asm.R0, linuxAFInet6, v6Label),
-			asm.LoadMem(asm.R0, asm.R1, 40, asm.Word), asm.StoreMem(asm.R2, 0, asm.R0, asm.Word),
-			asm.StoreImm(asm.R2, netipKindOffset, netipKindV4, asm.Byte), asm.Ja.Label(doneLabel))
-		b.mark(v6Label)
-		for i := int16(0); i < 4; i++ {
-			b.emit(asm.LoadMem(asm.R0, asm.R1, 44+i*4, asm.Word), asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word))
-		}
-		b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
-		b.mark(doneLabel)
-		return nil
-	}
-	callee := call.Call.ExternalFunction()
-	if callee != nil && callee.Signature != nil && callee.Signature.Recv() != nil &&
-		(isContextType(callee.Signature.Recv().Type(), b.packagePath, "sockAddr6") ||
-			isContextType(callee.Signature.Recv().Type(), b.packagePath, "SockAddr") && sockAddrContractIsIPv6(b.contract.id)) {
-		for i := int16(0); i < 4; i++ {
-			b.emit(asm.LoadMem(asm.R0, asm.R1, 8+i*4, asm.Word), asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word))
-		}
-		b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
-	} else {
-		b.emit(asm.LoadMem(asm.R0, asm.R1, 4, asm.Word), asm.StoreMem(asm.R2, 0, asm.R0, asm.Word),
-			asm.StoreImm(asm.R2, netipKindOffset, netipKindV4, asm.Byte))
+	if needsPort {
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 24, asm.Word))
+		b.emitByteSwap16(asm.R0, asm.R3)
+		b.emit(asm.StoreMem(asm.R2, netipPortOffset, asm.R0, asm.Half))
 	}
 	return nil
 }
@@ -1979,7 +2069,7 @@ func isOpaqueNonAllocatableType(typ types.Type, packagePath string) (string, boo
 		return "", false
 	}
 	switch named.Obj().Name() {
-	case "KernelSocket", "Socket", "Sockaddr", "BinaryParameters", "kernelFile", "fileDynptr":
+	case "KernelSocket", "Socket", "KernelSockaddr", "BinaryParameters", "kernelFile", "fileDynptr":
 		return named.Obj().Name(), true
 	default:
 		return "", false

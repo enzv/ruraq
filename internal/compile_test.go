@@ -3667,7 +3667,7 @@ func TestKernel_Hooks_ExplicitContractsAndDirectives(t *testing.T) {
 
 import "ruraq.dev"
 
-var Observed = make(ruraq.Array[int32], 4)
+var Observed [4]int32
 
 func ExplicitTCX(ctx *ruraq.TC) ruraq.TCXAction {
 	if len(ctx.Bytes()) >= 14 {
@@ -3699,12 +3699,12 @@ func ExplicitSocketFilter(ctx *ruraq.SocketFilter) int {
 
 //ruraq:section fentry/bpf_fentry_test2
 func VoidPrefixFentry(a int32) {
-	Observed.Update(0, a)
+	Observed[0] = a
 }
 
 //ruraq:section fexit/bpf_fentry_test2
 func VoidFexit(_ int32, _ uint64, result int32) {
-	Observed.Update(1, result)
+	Observed[1] = result
 }
 `,
 	})
