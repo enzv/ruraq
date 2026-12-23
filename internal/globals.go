@@ -51,15 +51,42 @@ type rodataSliceInfo struct {
 	stride   int64
 	align    int
 	offset   int64
+	raw      []byte
+}
+
+type rodataStructPtrInfo struct {
+	structType   *types.Struct
+	scalarFields map[int]constant.Value
+	sliceFields  map[int]rodataSliceInfo
+}
+
+type rodataStructPtrInit struct {
+	structType   *types.Struct
+	scalarFields map[int]constant.Value
+	sliceData    map[int][]byte
+	sliceLengths map[int]int64
+	sliceElems   map[int]types.Type
+}
+
+type rodataStringMapEntry struct {
+	key   string
+	value uint64
+}
+
+type rodataStringMapInfo struct {
+	valType types.Type
+	entries []rodataStringMapEntry
 }
 
 type globalLayout struct {
 	module *ModuleIR
 
-	netipValuesIR  map[*GlobalIR]any
-	rodataSlicesIR map[*GlobalIR]rodataSliceInfo
-	locations      map[*GlobalIR]globalAddress
-	usedIR         map[*GlobalIR]bool
+	netipValuesIR      map[*GlobalIR]any
+	rodataSlicesIR     map[*GlobalIR]rodataSliceInfo
+	rodataStructPtrsIR map[*GlobalIR]rodataStructPtrInfo
+	rodataStringMapsIR map[*GlobalIR]rodataStringMapInfo
+	locations          map[*GlobalIR]globalAddress
+	usedIR             map[*GlobalIR]bool
 
 	globalByObject map[*types.Var]*GlobalIR
 
@@ -78,15 +105,19 @@ type globalInitializer struct {
 	sliceElemType         types.Type
 	sliceLength           int64
 	sliceStride           int64
+	structPtrInit         *rodataStructPtrInit
+	stringMapInit         *rodataStringMapInfo
 }
 
 func newGlobalLayout() *globalLayout {
 	return &globalLayout{
-		netipValuesIR:  make(map[*GlobalIR]any),
-		rodataSlicesIR: make(map[*GlobalIR]rodataSliceInfo),
-		locations:      make(map[*GlobalIR]globalAddress),
-		usedIR:         make(map[*GlobalIR]bool),
-		globalByObject: make(map[*types.Var]*GlobalIR),
+		netipValuesIR:      make(map[*GlobalIR]any),
+		rodataSlicesIR:     make(map[*GlobalIR]rodataSliceInfo),
+		rodataStructPtrsIR: make(map[*GlobalIR]rodataStructPtrInfo),
+		rodataStringMapsIR: make(map[*GlobalIR]rodataStringMapInfo),
+		locations:          make(map[*GlobalIR]globalAddress),
+		usedIR:             make(map[*GlobalIR]bool),
+		globalByObject:     make(map[*types.Var]*GlobalIR),
 	}
 }
 
@@ -242,7 +273,9 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		}
 		usedByPackage[object.Pkg()][object] = true
 		isROSliceCandidate := isReadOnlySliceGlobalType(object.Type()) && !modified[global] && !rodataSliceElementModifiedIR(functions, global)
-		if !isMemoryType(object.Type()) && !isROSliceCandidate {
+		isROStructPtrCandidate := isReadOnlyStructPointerGlobalType(object.Type()) && !modified[global] && !rodataStructPtrModifiedIR(functions, global)
+		isROStringMapCandidate := isReadOnlyStringMapGlobalType(object.Type()) && !modified[global] && !rodataStringMapModifiedIR(functions, global)
+		if !isMemoryType(object.Type()) && !isROSliceCandidate && !isROStructPtrCandidate && !isROStringMapCandidate {
 			message := fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", global.Name, object.Type())
 			if _, pointer := types.Unalias(object.Type()).Underlying().(*types.Pointer); pointer {
 				message += "; pointer retention would require unsupported heap allocation"
@@ -281,7 +314,11 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 		if source == nil {
 			continue
 		}
-		initPlans[pkg] = planPackageInitializers(source, constants)
+		var initFilter map[*types.Var]bool
+		if pkg != root.Types {
+			initFilter = usedByPackage[pkg]
+		}
+		initPlans[pkg] = planPackageInitializersWithFilter(source, constants, initFilter)
 	}
 	for _, pkg := range orderedPackages {
 		plan := initPlans[pkg]
@@ -322,10 +359,52 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 				continue
 			}
 			isROSlice := isReadOnlySliceGlobalType(object.Type()) && !modified[irGlobal] && !rodataSliceElementModifiedIR(functions, irGlobal)
-			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || isMapDescriptorObject(object, source, ruraqPackagePath) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || (!isMemoryType(object.Type()) && !isROSlice) {
+			isROStructPtr := isReadOnlyStructPointerGlobalType(object.Type()) && !modified[irGlobal] && !rodataStructPtrModifiedIR(functions, irGlobal)
+			isROStringMap := isReadOnlyStringMapGlobalType(object.Type()) && !modified[irGlobal] && !rodataStringMapModifiedIR(functions, irGlobal)
+			if isMapDescriptorIR(irGlobal, ruraqPackagePath) || (!isROStringMap && isMapDescriptorObject(object, source, ruraqPackagePath)) || isChannelType(object.Type()) || isErrorType(object.Type()) || isNetipType(object.Type()) || (!isMemoryType(object.Type()) && !isROSlice && !isROStructPtr && !isROStringMap) {
 				continue
 			}
 			if _, isSentinel := sentinelErrorCodeObject(object, ruraqPackagePath); isSentinel && !modified[irGlobal] {
+				continue
+			}
+			if isROStringMap {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				smInit := initPlan.stringMaps[object]
+				if smInit == nil || len(smInit.entries) == 0 {
+					reason := initPlan.unsupported[object]
+					if reason == "" {
+						reason = "string map initializer is not a reproducible constant map"
+					}
+					return nil, globalSourceErrorIR(sources, irGlobal, fmt.Sprintf("package variable %s initializer is not reproducible: %s", name, reason))
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					stringMapInit:         smInit,
+				})
+				continue
+			}
+			if isROStructPtr {
+				if !layout.isUsed(irGlobal) {
+					continue
+				}
+				spInit := initPlan.structPtrs[object]
+				if spInit == nil {
+					reason := initPlan.unsupported[object]
+					if reason == "" {
+						reason = "struct pointer initializer is not a constant composite literal"
+					}
+					return nil, globalSourceErrorIR(sources, irGlobal, fmt.Sprintf("package variable %s initializer is not reproducible: %s", name, reason))
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					structPtrInit:         spInit,
+				})
 				continue
 			}
 			if isROSlice {
@@ -444,7 +523,61 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 	var rodata, data, bss []byte
 	var rodataVariables, dataVariables, bssVariables []objectDataVariable
 	rodataAlign, dataAlign, bssAlign := 1, 1, 1
+	rodataDedup := make(map[rodataKey]int64)
 	for _, item := range initializers {
+		if item.stringMapInit != nil {
+			layout.rodataStringMapsIR[item.global] = *item.stringMapInit
+			layout.setAddress(item.global, globalAddress{})
+			continue
+		}
+		if item.structPtrInit != nil {
+			source := sources[item.object.Pkg()]
+			sp := item.structPtrInit
+			info := rodataStructPtrInfo{
+				structType:   sp.structType,
+				scalarFields: sp.scalarFields,
+				sliceFields:  make(map[int]rodataSliceInfo, len(sp.sliceElems)),
+			}
+			for fieldIdx, elemType := range sp.sliceElems {
+				stride := source.TypesSizes.Sizeof(elemType)
+				alignment := int(source.TypesSizes.Alignof(elemType))
+				length := sp.sliceLengths[fieldIdx]
+				raw := sp.sliceData[fieldIdx]
+				if length <= 0 || len(raw) == 0 {
+					info.sliceFields[fieldIdx] = rodataSliceInfo{
+						elemType: elemType,
+						length:   0,
+						stride:   stride,
+						align:    max(1, alignment),
+						offset:   0,
+					}
+					continue
+				}
+				key := rodataKey{align: uint8(alignment), bytes: string(raw)}
+				off, exists := rodataDedup[key]
+				if !exists {
+					rodata = append(rodata, make([]byte, alignTo(len(rodata), alignment)-len(rodata))...)
+					off = int64(len(rodata))
+					rodata = append(rodata, raw...)
+					rodataAlign = max(rodataAlign, alignment)
+					rodataDedup[key] = off
+				}
+				info.sliceFields[fieldIdx] = rodataSliceInfo{
+					elemType: elemType,
+					length:   length,
+					stride:   stride,
+					align:    alignment,
+					offset:   off,
+					raw:      raw,
+				}
+			}
+			if len(rodata) == 0 {
+				rodata = append(rodata, 0)
+			}
+			layout.rodataStructPtrsIR[item.global] = info
+			layout.setAddress(item.global, globalAddress{section: ".rodata"})
+			continue
+		}
 		section := ".bss"
 		if !allZero(item.data) {
 			section = ".data"
@@ -493,6 +626,7 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 				stride:   item.sliceStride,
 				align:    item.align,
 				offset:   int64(offset),
+				raw:      item.data,
 			}
 		}
 		layout.setAddress(item.global, globalAddress{
@@ -851,6 +985,181 @@ func isReadOnlySliceGlobalType(typ types.Type) bool {
 		return false
 	}
 	return isMemoryType(slice.Elem())
+}
+
+func isReadOnlyStringMapGlobalType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	m, ok := types.Unalias(typ).Underlying().(*types.Map)
+	if !ok {
+		return false
+	}
+	return isStringType(m.Key()) && isScalar(m.Elem())
+}
+
+func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
+	if target == nil {
+		return false
+	}
+	for _, fn := range functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != IROpUnOp || inst.Token != token.MUL || len(inst.Args) != 1 {
+					continue
+				}
+				op := fn.Value(inst.Args[0])
+				if op == nil || op.Kind != ValGlobal || op.Global != target {
+					continue
+				}
+				v := fn.Value(inst.ID)
+				if v == nil {
+					continue
+				}
+				for _, u := range v.Users {
+					if u == nil {
+						continue
+					}
+					if u.Operation == IROpLookup && len(u.Args) >= 1 && u.Args[0] == inst.ID {
+						continue
+					}
+					if u.Operation == IROpCall && u.Call != nil && u.Call.Builtin == "len" {
+						continue
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isReadOnlyStructPointerGlobalType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct)
+	if !ok || st.NumFields() == 0 {
+		return false
+	}
+	hasSlice := false
+	for i := 0; i < st.NumFields(); i++ {
+		ft := st.Field(i).Type()
+		if isScalar(ft) {
+			continue
+		}
+		if isReadOnlySliceGlobalType(ft) {
+			hasSlice = true
+			continue
+		}
+		return false
+	}
+	return hasSlice
+}
+
+func rodataStructPtrModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
+	if target == nil {
+		return false
+	}
+	type paramKey struct {
+		fn *FunctionIR
+		id ValueID
+	}
+	seen := make(map[paramKey]bool)
+	var ptrValueModified func(fn *FunctionIR, id ValueID) bool
+	ptrValueModified = func(fn *FunctionIR, id ValueID) bool {
+		if fn == nil || id == NoValue {
+			return false
+		}
+		key := paramKey{fn: fn, id: id}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		v := fn.Value(id)
+		if v == nil {
+			return false
+		}
+		for _, u := range v.Users {
+			if u == nil {
+				continue
+			}
+			switch u.Operation {
+			case IROpFieldAddr:
+				fv := fn.Value(u.ID)
+				if fv == nil {
+					continue
+				}
+				for _, fu := range fv.Users {
+					if fu == nil {
+						continue
+					}
+					if fu.Operation == IROpUnOp && fu.Token == token.MUL && len(fu.Args) == 1 && fu.Args[0] == u.ID {
+						continue
+					}
+					return true
+				}
+			case IROpBinOp:
+				if u.Token == token.EQL || u.Token == token.NEQ {
+					continue
+				}
+				return true
+			case IROpPhi:
+				if ptrValueModified(fn, u.ID) {
+					return true
+				}
+			case IROpCall:
+				if u.Call != nil && u.Call.StaticCallee != nil && !u.Call.IsInvoke {
+					callee := u.Call.StaticCallee
+					for i, argID := range u.Call.Args {
+						if argID == id {
+							if i >= len(callee.Params) || ptrValueModified(callee, callee.Params[i]) {
+								return true
+							}
+						}
+					}
+					continue
+				}
+				return true
+			default:
+				return true
+			}
+		}
+		return false
+	}
+	for _, fn := range functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != IROpUnOp || inst.Token != token.MUL || len(inst.Args) != 1 {
+					continue
+				}
+				op := fn.Value(inst.Args[0])
+				if op == nil || op.Kind != ValGlobal || op.Global != target {
+					continue
+				}
+				if ptrValueModified(fn, inst.ID) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // rodataSliceElementModifiedIR reports whether any reachable function writes
@@ -1226,6 +1535,9 @@ func isGlobalDataSection(name string) bool {
 type initPlan struct {
 	values             map[*types.Var][]byte
 	sliceLengths       map[*types.Var]int64
+	structPtrs         map[*types.Var]*rodataStructPtrInit
+	stringMaps         map[*types.Var]*rodataStringMapInfo
+	stringArrays       map[*types.Var][]string
 	unsupported        map[*types.Var]string
 	constants          map[*types.Var]constant.Value
 	order              []*types.Var
@@ -1233,14 +1545,17 @@ type initPlan struct {
 	unsupportedInitPos token.Pos
 }
 
-func planPackageInitializers(source *sourcePackage, sharedConstants ...map[*types.Var]constant.Value) *initPlan {
+func planPackageInitializersWithFilter(source *sourcePackage, sharedConstants map[*types.Var]constant.Value, usedVars map[*types.Var]bool) *initPlan {
 	constants := make(map[*types.Var]constant.Value)
-	if len(sharedConstants) != 0 && sharedConstants[0] != nil {
-		constants = sharedConstants[0]
+	if sharedConstants != nil {
+		constants = sharedConstants
 	}
 	plan := &initPlan{
 		values:       make(map[*types.Var][]byte),
 		sliceLengths: make(map[*types.Var]int64),
+		structPtrs:   make(map[*types.Var]*rodataStructPtrInit),
+		stringMaps:   make(map[*types.Var]*rodataStringMapInfo),
+		stringArrays: make(map[*types.Var][]string),
 		unsupported:  make(map[*types.Var]string),
 		constants:    constants,
 	}
@@ -1278,16 +1593,70 @@ func planPackageInitializers(source *sourcePackage, sharedConstants ...map[*type
 			plan.constants[variable] = zeroStaticConstant(variable.Type())
 		}
 	}
-	planInitFunctions(plan, source)
+	planInitFunctions(plan, source, usedVars)
 
 	return plan
 }
 
-func planInitFunctions(plan *initPlan, source *sourcePackage) {
+func initFuncWritesUsedVar(body *ast.BlockStmt, info *types.Info, usedVars map[*types.Var]bool) bool {
+	if body == nil || info == nil || len(usedVars) == 0 {
+		return false
+	}
+	writes := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if writes {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				if id, ok := rootIdentOfExpr(lhs); ok {
+					if v, ok := info.Uses[id].(*types.Var); ok && usedVars[v] {
+						writes = true
+						return false
+					}
+				}
+			}
+		case *ast.IncDecStmt:
+			if id, ok := rootIdentOfExpr(s.X); ok {
+				if v, ok := info.Uses[id].(*types.Var); ok && usedVars[v] {
+					writes = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return writes
+}
+
+func rootIdentOfExpr(expr ast.Expr) (*ast.Ident, bool) {
+	for expr != nil {
+		expr = unparen(expr)
+		switch e := expr.(type) {
+		case *ast.Ident:
+			return e, true
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.SliceExpr:
+			expr = e.X
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func planInitFunctions(plan *initPlan, source *sourcePackage, usedVars map[*types.Var]bool) {
 	for _, file := range orderedPackageSyntax(source) {
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
 			if !ok || function.Recv != nil || function.Name.Name != "init" || function.Body == nil {
+				continue
+			}
+			if usedVars != nil && !initFuncWritesUsedVar(function.Body, source.TypesInfo, usedVars) {
 				continue
 			}
 			for _, statement := range function.Body.List {
@@ -1366,6 +1735,17 @@ func applyInitStatement(plan *initPlan, statement ast.Stmt, source *sourcePackag
 					// Channel initialization has its own lowering and validation path.
 					return nil
 				}
+				if variable, ok := source.TypesInfo.Uses[identifier].(*types.Var); ok && variable.Pkg() == source.Types && isReadOnlyStringMapGlobalType(variable.Type()) {
+					if call, ok := unparen(statement.Rhs[0]).(*ast.CallExpr); ok {
+						if fnID, ok := unparen(call.Fun).(*ast.Ident); ok && fnID.Name == "make" {
+							if m, ok := types.Unalias(variable.Type()).Underlying().(*types.Map); ok {
+								plan.stringMaps[variable] = &rodataStringMapInfo{valType: m.Elem()}
+								delete(plan.unsupported, variable)
+								return nil
+							}
+						}
+					}
+				}
 			}
 		}
 		variables := make([]*types.Var, len(statement.Lhs))
@@ -1424,9 +1804,128 @@ func applyInitStatement(plan *initPlan, statement ast.Stmt, source *sourcePackag
 		}
 		plan.values[variable] = data
 		return nil
+	case *ast.ForStmt:
+		if err := applyInitStringMapForLoop(plan, statement, source); err == nil {
+			return nil
+		}
+		return FormatError("init statement %T is not a statically reproducible global assignment", statement)
 	default:
 		return FormatError("init statement %T is not a statically reproducible global assignment", statement)
 	}
+}
+
+func applyInitStringMapForLoop(plan *initPlan, loop *ast.ForStmt, source *sourcePackage) error {
+	if loop == nil || loop.Init == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || len(loop.Body.List) != 1 {
+		return FormatError("unsupported init for-loop")
+	}
+	initAssign, ok := loop.Init.(*ast.AssignStmt)
+	if !ok || initAssign.Tok != token.DEFINE || len(initAssign.Lhs) != 1 || len(initAssign.Rhs) != 1 {
+		return FormatError("unsupported init for-loop header")
+	}
+	iterID, ok := initAssign.Lhs[0].(*ast.Ident)
+	if !ok {
+		return FormatError("unsupported init for-loop variable")
+	}
+	iterVar, ok := source.TypesInfo.Defs[iterID].(*types.Var)
+	if !ok {
+		return FormatError("unsupported init for-loop variable def")
+	}
+	startVal, err := evalStaticInitializer(initAssign.Rhs[0], source.TypesInfo, plan.constants)
+	if err != nil || startVal.Kind() != constant.Int {
+		return FormatError("non-constant init for-loop start")
+	}
+	startIdx, ok := constant.Int64Val(startVal)
+	if !ok {
+		return FormatError("non-int64 init for-loop start")
+	}
+	condBin, ok := unparen(loop.Cond).(*ast.BinaryExpr)
+	if !ok || (condBin.Op != token.LSS && condBin.Op != token.LEQ) {
+		return FormatError("unsupported init for-loop condition")
+	}
+	condLeft, ok := unparen(condBin.X).(*ast.Ident)
+	if !ok || source.TypesInfo.Uses[condLeft] != iterVar {
+		return FormatError("unsupported init for-loop condition variable")
+	}
+	endVal, err := evalStaticInitializer(condBin.Y, source.TypesInfo, plan.constants)
+	if err != nil || endVal.Kind() != constant.Int {
+		return FormatError("non-constant init for-loop bound")
+	}
+	endIdx, ok := constant.Int64Val(endVal)
+	if !ok {
+		return FormatError("non-int64 init for-loop bound")
+	}
+	if condBin.Op == token.LEQ {
+		endIdx++
+	}
+	if endIdx < startIdx || endIdx-startIdx > 256 {
+		return FormatError("init for-loop bound out of range")
+	}
+	postInc, ok := loop.Post.(*ast.IncDecStmt)
+	if !ok || postInc.Tok != token.INC {
+		return FormatError("unsupported init for-loop post")
+	}
+	postID, ok := unparen(postInc.X).(*ast.Ident)
+	if !ok || source.TypesInfo.Uses[postID] != iterVar {
+		return FormatError("unsupported init for-loop post variable")
+	}
+	bodyAssign, ok := loop.Body.List[0].(*ast.AssignStmt)
+	if !ok || bodyAssign.Tok != token.ASSIGN || len(bodyAssign.Lhs) != 1 || len(bodyAssign.Rhs) != 1 {
+		return FormatError("unsupported init for-loop body")
+	}
+	lhsIdx, ok := unparen(bodyAssign.Lhs[0]).(*ast.IndexExpr)
+	if !ok {
+		return FormatError("unsupported init for-loop map update")
+	}
+	mapID, ok := unparen(lhsIdx.X).(*ast.Ident)
+	if !ok {
+		return FormatError("unsupported init for-loop map target")
+	}
+	mapVar, ok := source.TypesInfo.Uses[mapID].(*types.Var)
+	if !ok || plan.stringMaps[mapVar] == nil {
+		return FormatError("init for-loop target is not a planned string map")
+	}
+	keyIdx, ok := unparen(lhsIdx.Index).(*ast.IndexExpr)
+	if !ok {
+		return FormatError("unsupported init for-loop key expression")
+	}
+	arrID, ok := unparen(keyIdx.X).(*ast.Ident)
+	if !ok {
+		return FormatError("unsupported init for-loop string array")
+	}
+	arrVar, ok := source.TypesInfo.Uses[arrID].(*types.Var)
+	if !ok || len(plan.stringArrays[arrVar]) == 0 {
+		return FormatError("init for-loop key source is not a constant string array")
+	}
+	keySubID, ok := unparen(keyIdx.Index).(*ast.Ident)
+	if !ok || source.TypesInfo.Uses[keySubID] != iterVar {
+		return FormatError("unsupported init for-loop key index")
+	}
+	arr := plan.stringArrays[arrVar]
+	sm := plan.stringMaps[mapVar]
+	origConst, hadOrig := plan.constants[iterVar]
+	defer func() {
+		if hadOrig {
+			plan.constants[iterVar] = origConst
+		} else {
+			delete(plan.constants, iterVar)
+		}
+	}()
+	for i := startIdx; i < endIdx; i++ {
+		if i < 0 || int(i) >= len(arr) {
+			return FormatError("init for-loop index %d out of range", i)
+		}
+		plan.constants[iterVar] = constant.MakeInt64(i)
+		valConst, err := evalStaticInitializer(bodyAssign.Rhs[0], source.TypesInfo, plan.constants)
+		if err != nil {
+			return err
+		}
+		bits, err := scalarConstantBits(valConst, sm.valType, source.TypesSizes)
+		if err != nil {
+			return err
+		}
+		sm.entries = append(sm.entries, rodataStringMapEntry{key: arr[i], value: bits})
+	}
+	return nil
 }
 
 func zeroStaticConstant(typ types.Type) constant.Value {
@@ -1437,8 +1936,21 @@ func zeroStaticConstant(typ types.Type) constant.Value {
 }
 
 func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast.Expr, source *sourcePackage) error {
+	if arr, ok := types.Unalias(variable.Type()).Underlying().(*types.Array); ok && isStringType(arr.Elem()) {
+		return planReadOnlyStringArrayInitializer(plan, variable, arr, expression, source)
+	}
+	if isReadOnlyStringMapGlobalType(variable.Type()) {
+		return planReadOnlyStringMapInitializer(plan, variable, expression, source)
+	}
 	if slice, ok := types.Unalias(variable.Type()).Underlying().(*types.Slice); ok && isMemoryType(slice.Elem()) {
 		return planReadOnlySliceInitializer(plan, variable, slice.Elem(), expression, source)
+	}
+	if isReadOnlyStructPointerGlobalType(variable.Type()) {
+		if ptr, ok := types.Unalias(variable.Type()).Underlying().(*types.Pointer); ok {
+			if st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok {
+				return planReadOnlyStructPtrInitializer(plan, variable, st, expression, source)
+			}
+		}
 	}
 	size := source.TypesSizes.Sizeof(variable.Type())
 	if size <= 0 || size > int64(^uint(0)>>1) {
@@ -1456,6 +1968,104 @@ func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast
 		}
 	}
 	return nil
+}
+
+func planReadOnlyStringArrayInitializer(plan *initPlan, variable *types.Var, arr *types.Array, expression ast.Expr, source *sourcePackage) error {
+	lit, ok := unparen(expression).(*ast.CompositeLit)
+	if !ok || arr.Len() <= 0 || arr.Len() > 4096 {
+		return FormatError("string array initializer must be a bounded composite literal")
+	}
+	elems := make([]string, arr.Len())
+	var nextIdx int64
+	for _, elt := range lit.Elts {
+		idx := nextIdx
+		valExpr := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			var err error
+			idx, err = staticArrayIndex(kv.Key, source.TypesInfo, plan.constants)
+			if err != nil {
+				return err
+			}
+			valExpr = kv.Value
+		}
+		if idx < 0 || idx >= arr.Len() {
+			return FormatError("string array index %d out of range", idx)
+		}
+		tv, ok := source.TypesInfo.Types[unparen(valExpr)]
+		if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
+			return FormatError("string array element %d is not a constant string", idx)
+		}
+		elems[idx] = constant.StringVal(tv.Value)
+		nextIdx = idx + 1
+	}
+	plan.stringArrays[variable] = elems
+	return nil
+}
+
+func planReadOnlyStringMapInitializer(plan *initPlan, variable *types.Var, expression ast.Expr, source *sourcePackage) error {
+	lit, ok := unparen(expression).(*ast.CompositeLit)
+	if !ok {
+		return FormatError("string map initializer must be a composite literal")
+	}
+	m, ok := types.Unalias(variable.Type()).Underlying().(*types.Map)
+	if !ok {
+		return FormatError("string map initializer has non-map type")
+	}
+	if len(lit.Elts) == 0 || len(lit.Elts) > 256 {
+		return FormatError("string map initializer size %d is unsupported", len(lit.Elts))
+	}
+	sm := &rodataStringMapInfo{valType: m.Elem(), entries: make([]rodataStringMapEntry, 0, len(lit.Elts))}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			return FormatError("string map literal element must be key: value")
+		}
+		ktv, ok := source.TypesInfo.Types[unparen(kv.Key)]
+		if !ok || ktv.Value == nil || ktv.Value.Kind() != constant.String {
+			return FormatError("string map key is not a constant string")
+		}
+		vConst, err := evalStaticInitializer(kv.Value, source.TypesInfo, plan.constants)
+		if err != nil {
+			return err
+		}
+		bits, err := scalarConstantBits(vConst, m.Elem(), source.TypesSizes)
+		if err != nil {
+			return err
+		}
+		sm.entries = append(sm.entries, rodataStringMapEntry{key: constant.StringVal(ktv.Value), value: bits})
+	}
+	plan.stringMaps[variable] = sm
+	return nil
+}
+
+func scalarConstantBits(value constant.Value, typ types.Type, sizes types.Sizes) (uint64, error) {
+	value = normalizeStaticConstant(value, typ, sizes)
+	typ = types.Unalias(typ)
+	basic, ok := typ.Underlying().(*types.Basic)
+	if !ok {
+		return 0, FormatError("scalar initializer has non-basic type %s", typ)
+	}
+	if basic.Info()&types.IsBoolean != 0 {
+		if value.Kind() != constant.Bool {
+			return 0, FormatError("boolean initializer has non-boolean value %s", value)
+		}
+		if constant.BoolVal(value) {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	if basic.Info()&types.IsUnsigned != 0 {
+		bits, ok := constant.Uint64Val(constant.ToInt(value))
+		if !ok {
+			return 0, FormatError("unsigned initializer %s is not representable as uint64", value)
+		}
+		return bits, nil
+	}
+	iv, ok := constant.Int64Val(constant.ToInt(value))
+	if !ok {
+		return 0, FormatError("signed initializer %s is not representable as int64", value)
+	}
+	return uint64(iv), nil
 }
 
 func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType types.Type, expression ast.Expr, source *sourcePackage) error {
@@ -1496,13 +2106,99 @@ func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType 
 			}
 		}
 	}
+	data, length, err := evalReadOnlySliceLiteral(elemType, expr, source, plan.constants, false)
+	if err != nil {
+		return err
+	}
+	plan.values[variable] = data
+	plan.sliceLengths[variable] = length
+	return nil
+}
+
+func planReadOnlyStructPtrInitializer(plan *initPlan, variable *types.Var, st *types.Struct, expression ast.Expr, source *sourcePackage) error {
+	expr := unparen(expression)
+	if id, ok := expr.(*ast.Ident); ok {
+		if refVar, ok := source.TypesInfo.Uses[id].(*types.Var); ok {
+			if refInit := plan.structPtrs[refVar]; refInit != nil {
+				plan.structPtrs[variable] = refInit
+				return nil
+			}
+		}
+	}
+	unary, ok := expr.(*ast.UnaryExpr)
+	if !ok || unary.Op != token.AND {
+		return FormatError("struct pointer initializer must be &StructLit{...} or an alias")
+	}
+	literal, ok := unparen(unary.X).(*ast.CompositeLit)
+	if !ok {
+		return FormatError("struct pointer initializer must be &StructLit{...}")
+	}
+	sp := &rodataStructPtrInit{
+		structType:   st,
+		scalarFields: make(map[int]constant.Value),
+		sliceData:    make(map[int][]byte),
+		sliceLengths: make(map[int]int64),
+		sliceElems:   make(map[int]types.Type),
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		ft := st.Field(i).Type()
+		if isScalar(ft) {
+			sp.scalarFields[i] = zeroStaticConstant(ft)
+		} else if sl, ok := types.Unalias(ft).Underlying().(*types.Slice); ok {
+			sp.sliceElems[i] = sl.Elem()
+			sp.sliceLengths[i] = 0
+		}
+	}
+	fieldPos := 0
+	for _, elt := range literal.Elts {
+		idx := fieldPos
+		valExpr := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			var err error
+			idx, err = staticStructFieldIndex(kv.Key, st, source.TypesInfo)
+			if err != nil {
+				return err
+			}
+			valExpr = kv.Value
+		} else {
+			fieldPos++
+		}
+		if idx < 0 || idx >= st.NumFields() {
+			return FormatError("struct field index %d is out of range", idx)
+		}
+		ft := st.Field(idx).Type()
+		if isScalar(ft) {
+			cv, err := evalStaticInitializer(valExpr, source.TypesInfo, plan.constants)
+			if err != nil {
+				return WrapError(fmt.Sprintf("field %s", st.Field(idx).Name()), err)
+			}
+			sp.scalarFields[idx] = normalizeStaticConstant(cv, ft, source.TypesSizes)
+		} else if sl, ok := types.Unalias(ft).Underlying().(*types.Slice); ok {
+			data, length, err := evalReadOnlySliceLiteral(sl.Elem(), valExpr, source, plan.constants, true)
+			if err != nil {
+				return WrapError(fmt.Sprintf("field %s", st.Field(idx).Name()), err)
+			}
+			sp.sliceData[idx] = data
+			sp.sliceLengths[idx] = length
+			sp.sliceElems[idx] = sl.Elem()
+		}
+	}
+	plan.structPtrs[variable] = sp
+	return nil
+}
+
+func evalReadOnlySliceLiteral(elemType types.Type, expr ast.Expr, source *sourcePackage, constants map[*types.Var]constant.Value, allowEmpty bool) ([]byte, int64, error) {
+	expr = unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok && id.Name == "nil" && allowEmpty {
+		return nil, 0, nil
+	}
 	literal, ok := expr.(*ast.CompositeLit)
 	if !ok {
-		return FormatError("slice initializer must be a composite literal")
+		return nil, 0, FormatError("slice initializer must be a composite literal")
 	}
 	stride := source.TypesSizes.Sizeof(elemType)
 	if stride <= 0 {
-		return FormatError("slice element has unsupported size %d", stride)
+		return nil, 0, FormatError("slice element has unsupported size %d", stride)
 	}
 	var nextIdx, maxIdx int64
 	hasElems := false
@@ -1516,14 +2212,14 @@ func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType 
 		valExpr := elt
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			var err error
-			idx, err = staticArrayIndex(kv.Key, source.TypesInfo, plan.constants)
+			idx, err = staticArrayIndex(kv.Key, source.TypesInfo, constants)
 			if err != nil {
-				return err
+				return nil, 0, err
 			}
 			valExpr = kv.Value
 		}
 		if idx < 0 {
-			return FormatError("slice initializer index %d is negative", idx)
+			return nil, 0, FormatError("slice initializer index %d is negative", idx)
 		}
 		if !hasElems || idx > maxIdx {
 			maxIdx = idx
@@ -1533,22 +2229,23 @@ func planReadOnlySliceInitializer(plan *initPlan, variable *types.Var, elemType 
 		elems = append(elems, indexedElem{idx: idx, expr: valExpr})
 	}
 	if !hasElems {
-		return FormatError("empty slice literal is not supported as a .rodata table")
+		if allowEmpty {
+			return nil, 0, nil
+		}
+		return nil, 0, FormatError("empty slice literal is not supported as a .rodata table")
 	}
 	length := maxIdx + 1
 	const maxRodataSliceBytes = 1 << 20
 	if length > maxRodataSliceBytes/stride {
-		return FormatError("slice initializer size %d exceeds 1 MiB .rodata limit", length*stride)
+		return nil, 0, FormatError("slice initializer size %d exceeds 1 MiB .rodata limit", length*stride)
 	}
 	data := make([]byte, int(length*stride))
 	for _, e := range elems {
-		if err := encodeGlobalValue(data, int(e.idx*stride), elemType, e.expr, source.TypesInfo, source.TypesSizes, plan.constants); err != nil {
-			return WrapError(fmt.Sprintf("slice element %d", e.idx), err)
+		if err := encodeGlobalValue(data, int(e.idx*stride), elemType, e.expr, source.TypesInfo, source.TypesSizes, constants); err != nil {
+			return nil, 0, WrapError(fmt.Sprintf("slice element %d", e.idx), err)
 		}
 	}
-	plan.values[variable] = data
-	plan.sliceLengths[variable] = length
-	return nil
+	return data, length, nil
 }
 
 func encodeGlobalValue(data []byte, base int, typ types.Type, expression ast.Expr, info *types.Info, sizes types.Sizes, globals map[*types.Var]constant.Value) error {

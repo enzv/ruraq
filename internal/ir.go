@@ -3371,11 +3371,7 @@ func canInlineCalleeIR(caller, callee *FunctionIR, call *InstructionIR, callSite
 		return false
 	}
 	if calleeNeedsProvenanceInlineIR(caller, callee, call) {
-		limit := maxInlineCalleeOps
-		if callee.Signature != nil && callee.Signature.Results().Len() > 1 {
-			limit = 512
-		}
-		if insns > limit {
+		if insns > 512 {
 			return false
 		}
 	} else if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
@@ -3426,7 +3422,7 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 			av := caller.Value(argID)
 			if av != nil && av.Def != nil && av.Def.Operation == IROpUnOp && av.Def.Token == token.MUL && len(av.Def.Args) == 1 {
 				if op := caller.Value(av.Def.Args[0]); op != nil && op.Kind == ValGlobal {
-					if _, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice); isSlice {
+					if _, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice); isSlice || isReadOnlyStructPointerGlobalType(av.Type) {
 						hasGlobalSliceArg = true
 						break
 					}
@@ -3514,7 +3510,7 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 		if pv == nil || pv.Type == nil {
 			continue
 		}
-		if _, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok {
+		if _, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok || isReadOnlyStructPointerGlobalType(pv.Type) {
 			return true
 		}
 	}
@@ -4291,6 +4287,7 @@ func isInlineSafeNonSliceParamTypeSeenIR(typ types.Type, seen map[types.Type]boo
 		return false
 	}
 	seen[typ] = true
+	defer delete(seen, typ)
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
 			return false
@@ -4332,6 +4329,7 @@ func isInlineSafeReturnTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool
 		return false
 	}
 	seen[typ] = true
+	defer delete(seen, typ)
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil {
 			if obj.Pkg() == nil && obj.Name() == "error" {
@@ -4380,6 +4378,7 @@ func isInlineSafeParamTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool 
 		return false
 	}
 	seen[typ] = true
+	defer delete(seen, typ)
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil {
 			if obj.Pkg() == nil && obj.Name() == "error" {

@@ -644,6 +644,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		goMaps:                  goMaps,
 		async:                   async,
 		analysis:                analysis,
+		globals:                 analysis.globals,
 		registersIR:             registersIR,
 		slotsIR:                 make(map[ValueID]int16),
 		localsIR:                make(map[ValueID]localStorage),
@@ -1702,6 +1703,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					continue
 				}
 				_, packetView := analysis.packetsIR[sliceIR.ID]
+				if _, _, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, sliceValueIR, b.globals); isROSlice {
+					continue
+				}
 				if _, static := staticSliceLayoutOfIR(b.irFunction, sliceValueIR, make(map[ValueID]bool)); !static && !packetView {
 					if _, proven := analysis.dynamicSliceBoundsIR[instructionIR]; !proven {
 						return nil, sourceError(fset, instructionIR.Position, "slice has no dynamic bounds proof")
@@ -4989,6 +4993,37 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if _, isROSlice := b.globals.rodataSlicesIR[operand.Global]; isROSlice {
 				return nil
 			}
+			if _, isROStructPtr := b.globals.rodataStructPtrsIR[operand.Global]; isROStructPtr {
+				return nil
+			}
+			if _, isROStringMap := b.globals.rodataStringMapsIR[operand.Global]; isROStringMap {
+				return nil
+			}
+		}
+		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && b.globals != nil {
+			if _, spInfo, isROStructPtr := rodataStructPtrGlobalForValueIR(b.irFunction, b.irFunction.Value(operand.Def.Args[0]), b.globals); isROStructPtr {
+				if _, isSliceField := spInfo.sliceFields[operand.Def.FieldIdx]; isSliceField {
+					return nil
+				}
+				if cv, isScalarField := spInfo.scalarFields[operand.Def.FieldIdx]; isScalarField && cv != nil {
+					var raw int64
+					if cv.Kind() == constant.Bool {
+						if constant.BoolVal(cv) {
+							raw = 1
+						}
+					} else if cv.Kind() == constant.Int {
+						if iv, ok := constant.Int64Val(cv); ok {
+							raw = iv
+						}
+					}
+					b.emit(asm.Mov.Imm(asm.R0, int32(raw)))
+					if raw != int64(int32(raw)) {
+						b.emit(asm.LoadImm(asm.R0, raw, asm.DWord))
+					}
+					b.normalize(asm.R0, instructionIR.Type)
+					return b.storeIR(instructionIR.ID, asm.R0)
+				}
+			}
 		}
 
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpIndexAddr {
@@ -5139,6 +5174,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if isEmbeddedContextMixin(instructionIR.Type, b.packagePath) {
 			return nil
 		}
+		if len(instructionIR.Args) == 1 {
+			if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(b.irFunction, b.irFunction.Value(instructionIR.Args[0]), b.globals); isROStructPtr {
+				return nil
+			}
+		}
 		return b.lowerFieldAddrIR(instructionIR)
 	case IROpField:
 		return b.lowerFieldIR(instructionIR)
@@ -5198,6 +5238,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if isStringType(sliced.Type) {
 			return b.lowerStringSlice(instructionIR)
 		}
+		if _, _, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.globals); isROSlice {
+			return nil
+		}
 		if _, copyStartPlanned := b.sliceStartSlotsIR[instructionIR.ID]; copyStartPlanned {
 			return b.lowerDynamicCopySliceIR(instructionIR)
 		}
@@ -5213,6 +5256,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpMapUpdate:
 		return b.lowerGoMapUpdateIR(instructionIR, b.goMapScratchIR[instructionIR])
 	case IROpLookup:
+		if _, info, isROStringMap := rodataStringMapForLookupIR(b.irFunction, instructionIR, b.globals); isROStringMap {
+			return b.lowerRodataStringMapLookupIR(instructionIR, info)
+		}
 		return b.lowerGoMapLookupIR(instructionIR, b.goMapScratchIR[instructionIR])
 	case IROpChangeInterface:
 		if isSentinelErrorPanicArgValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.packagePath) {

@@ -142,6 +142,13 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 					if nativeResourceType(mapValue.Type, path) {
 						continue
 					}
+					if mapValue.Def != nil && mapValue.Def.Operation == IROpUnOp && mapValue.Def.Token == token.MUL && len(mapValue.Def.Args) == 1 {
+						if op := function.Value(mapValue.Def.Args[0]); op != nil && op.Kind == ValGlobal && op.Global != nil &&
+							op.Global.Object != nil && isReadOnlyStringMapGlobalType(op.Global.Object.Type()) &&
+							!rodataStringMapModifiedIR(module.Functions, op.Global) {
+							continue
+						}
+					}
 					if isNilGoMapValueIR(function, instruction.Args[0]) {
 						return nil, goMapSemanticErrorIR(function, instruction.Position, rejectRuntime, "assignment to a nil Go map panics and cannot be represented without panic semantics")
 					}
@@ -178,6 +185,13 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 					}
 					if nativeResourceType(mapValue.Type, path) {
 						continue
+					}
+					if mapValue.Def != nil && mapValue.Def.Operation == IROpUnOp && mapValue.Def.Token == token.MUL && len(mapValue.Def.Args) == 1 {
+						if op := function.Value(mapValue.Def.Args[0]); op != nil && op.Kind == ValGlobal && op.Global != nil &&
+							op.Global.Object != nil && isReadOnlyStringMapGlobalType(op.Global.Object.Type()) &&
+							!rodataStringMapModifiedIR(module.Functions, op.Global) {
+							continue
+						}
 					}
 					if isNilGoMapValueIR(function, instruction.Args[0]) {
 						mapType, ok := types.Unalias(mapValue.Type).Underlying().(*types.Map)

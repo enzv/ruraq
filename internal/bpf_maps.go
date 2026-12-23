@@ -364,6 +364,23 @@ func mapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
 	return call.ExternalFunction()
 }
 
+func varHasMakeMapInit(obj *types.Var, pkg *sourcePackage) bool {
+	if obj == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	for _, init := range pkg.TypesInfo.InitOrder {
+		if len(init.Lhs) == 1 && init.Lhs[0] == obj {
+			call, ok := unparen(init.Rhs).(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			id, ok := unparen(call.Fun).(*ast.Ident)
+			return ok && id.Name == "make"
+		}
+	}
+	return false
+}
+
 func isMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 	if global == nil {
 		return false
@@ -666,6 +683,9 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 		typ := types.Unalias(global.Object.Type())
 		switch u := typ.(type) {
 		case *types.Map:
+			if global.MapDirective == nil && isReadOnlyStringMapGlobalType(u) && !varHasMakeMapInit(global.Object, pkg) && !rodataStringMapModifiedIR(module.Functions, global) {
+				continue
+			}
 			switch {
 			case isKernelTaskPointerType(u.Key(), ruraqPackagePath):
 				global.NativeMapKind = ebpf.TaskStorage

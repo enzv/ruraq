@@ -5353,6 +5353,26 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					setRangeIR(state, value, exactRange(new(big.Int)))
 				}
 			case token.MUL:
+				if analysis != nil {
+					if cv, ok := rodataStructPtrScalarFieldForValueIR(function, value, analysis.globals); ok && cv != nil {
+						if cv.Kind() == constant.Int {
+							if iv, ok := constant.Int64Val(cv); ok {
+								setRangeIR(state, value, exactRange(big.NewInt(iv)))
+								break
+							}
+						} else if cv.Kind() == constant.Bool {
+							if constant.BoolVal(cv) {
+								setRangeIR(state, value, exactRange(big.NewInt(1)))
+							} else {
+								setRangeIR(state, value, exactRange(new(big.Int)))
+							}
+							break
+						}
+					}
+					if rodataSliceElementFieldNonZeroIR(function, value, analysis.globals, sizes) {
+						state.nonZero[value.ID] = true
+					}
+				}
 				if pointer, ok := state.pointers[instruction.Args[0]]; ok && pointer.kind == pointerStack && pointer.offset.min != nil && pointer.offset.max != nil && pointer.offset.min.Cmp(pointer.offset.max) == 0 {
 					location := memoryLocationIR{allocation: pointer.allocation, origin: pointer.origin, offset: pointer.offset.min.Int64(), size: sizes.Sizeof(instruction.Type), typ: instruction.Type}
 					if stored, ok := state.memory[location]; ok {
@@ -5374,6 +5394,10 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					}
 				}
 			}
+		}
+	case IROpField:
+		if value != nil && analysis != nil && rodataSliceElementFieldNonZeroIR(function, value, analysis.globals, sizes) {
+			state.nonZero[value.ID] = true
 		}
 	case IROpConvert, IROpChangeType, IROpMultiConvert:
 		if value != nil && len(instruction.Args) == 1 {
@@ -7604,6 +7628,9 @@ func (analysis *functionAnalysis) provesNonZeroSeenIR(id ValueID, instruction *I
 		return false
 	}
 	if state.nonZero[id] {
+		return true
+	}
+	if rodataSliceElementFieldNonZeroIR(fn, value, analysis.globals, analysis.sizes) {
 		return true
 	}
 	valueRange := rangeOfValueIR(fn, id, state)

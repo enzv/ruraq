@@ -984,11 +984,22 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				if _, isROSlice := analysis.globals.rodataSlicesIR[operand.Global]; isROSlice {
 					return nil
 				}
+				if _, isROStructPtr := analysis.globals.rodataStructPtrsIR[operand.Global]; isROStructPtr {
+					return nil
+				}
+				if _, isROStringMap := analysis.globals.rodataStringMapsIR[operand.Global]; isROStringMap {
+					return nil
+				}
 				if _, constant := analysis.globals.netipValuesIR[operand.Global]; constant {
 					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
 						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {
 						return nil
 					}
+				}
+			}
+			if operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && analysis.globals != nil {
+				if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.globals); isROStructPtr {
+					return nil
 				}
 			}
 			if _, supported := analysis.kernelFieldsIR[instruction]; supported {
@@ -1085,6 +1096,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 			return nil
 		}
+		if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, base, analysis.globals); isROStructPtr {
+			return nil
+		}
 		if _, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); !ok {
 			return reject(rejectImplementation, "field access requires a pointer to a local struct")
 		}
@@ -1153,6 +1167,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if _, packet := analysis.packetViewForIR(instruction.ID); packet {
 			return nil
 		}
+		if _, _, isROSlice := rodataSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.globals); isROSlice {
+			return nil
+		}
 		if _, bounded := analysis.dynamicSliceBoundsIR[instruction]; !bounded {
 			if _, bounded = dynamicSliceProofForValueIR(function.Value(instruction.ID), analysis); !bounded {
 				if _, bounded = boundedSliceLengthIR(function.Value(instruction.ID), analysis, make(map[*ValueIR]bool)); !bounded {
@@ -1174,6 +1191,11 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "native map has no finite local table plan")
 		}
 	case IROpMapUpdate, IROpLookup:
+		if instruction.Operation == IROpLookup {
+			if _, _, isROStringMap := rodataStringMapForLookupIR(function, instruction, analysis.globals); isROStringMap {
+				return nil
+			}
+		}
 		if goMaps == nil {
 			return reject(rejectProof, "native map operation has no finite local table plan")
 		}
@@ -1417,6 +1439,13 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "slice-to-array-pointer conversion may panic because the slice length is not proven")
 		}
 	case IROpExtract:
+		if len(instruction.Args) == 1 {
+			if tuple := function.Value(instruction.Args[0]); tuple != nil && tuple.Def != nil && tuple.Def.Operation == IROpLookup && tuple.Def.CommaOk {
+				if _, _, isROStringMap := rodataStringMapForLookupIR(function, tuple.Def, analysis.globals); isROStringMap {
+					return nil
+				}
+			}
+		}
 		if !validTupleExtractIR(function, instruction, functions, channels, goMaps) {
 			return reject(rejectImplementation, "tuple extraction is supported only for a validated operation with a compiler plan")
 		}

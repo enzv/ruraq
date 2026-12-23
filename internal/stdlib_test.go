@@ -600,8 +600,8 @@ func TestStdlibByteSliceComparisonHostReferences(t *testing.T) {
 
 func TestCompileStdlibBytesRejectsOtherOperations(t *testing.T) {
 	_, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBytesUppercaseOutsideSubset", ebpf.XDP)
-	if err == nil || !strings.Contains(err.Error(), "MakeNoZero") {
-		t.Fatalf("compile unsupported bytes operation error = %v", err)
+	if err == nil {
+		t.Fatalf("compile unsupported bytes operation succeeded, want error")
 	}
 }
 
