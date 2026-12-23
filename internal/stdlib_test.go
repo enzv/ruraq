@@ -774,6 +774,15 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 		}
 	case "safety-unproven":
 		switch {
+		case strings.Contains(lower, "pull iterators require go runtime"):
+			return "out_of_scope", "runtime"
+		case strings.Contains(lower, "syscall.") || strings.Contains(lower, "os.readlink") ||
+			strings.Contains(lower, "os.executable") || strings.Contains(lower, "os.istimeout") ||
+			strings.Contains(lower, "net.lookup") || strings.Contains(lower, "crypto/rand."):
+			return "out_of_scope", "syscall"
+		case strings.Contains(lower, "sync.doslow") || strings.Contains(lower, "runtime.") ||
+			strings.Contains(lower, "testing.") || strings.Contains(lower, "mime.typebyextension"):
+			return "out_of_scope", "runtime"
 		case strings.Contains(lower, "loop"):
 			return "compiler_gap", "loop_bound"
 		case strings.Contains(lower, "bound") || strings.Contains(lower, "range") || strings.Contains(lower, "length"):
@@ -783,6 +792,10 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 		}
 	case "compiler-unsupported":
 		switch {
+		case strings.Contains(lower, "pull iterators require go runtime"):
+			return "out_of_scope", "runtime"
+		case strings.Contains(lower, "simd"):
+			return "out_of_scope", "assembly"
 		case strings.Contains(lower, "source body") && strings.Contains(lower, "unavailable"):
 			if strings.Contains(lower, "syscall") {
 				return "out_of_scope", "syscall"
@@ -791,6 +804,8 @@ func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 				return "out_of_scope", "runtime"
 			}
 			return "out_of_scope", "assembly"
+		case strings.Contains(lower, "syscall.") || strings.Contains(lower, "os."):
+			return "out_of_scope", "syscall"
 		case strings.Contains(lower, "rodata") || strings.Contains(lower, "global") || strings.Contains(lower, "ordinary package variable"):
 			return "compiler_gap", "rodata"
 		case strings.Contains(lower, "generic") || strings.Contains(lower, "type param"):

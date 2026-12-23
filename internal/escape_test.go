@@ -2180,6 +2180,13 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 				wordPacket(0xffffffff, 0x0f0f0f0f),
 			},
 		},
+		{
+			pkg: "crypto/fips140", symbols: []string{"Enabled"}, entry: "StdlibAuditFips140Enabled",
+			fn: fixtures.StdlibAuditFips140Enabled,
+			vectors: [][]byte{
+				wordPacket(0, 0, 0),
+			},
+		},
 	}
 }
 

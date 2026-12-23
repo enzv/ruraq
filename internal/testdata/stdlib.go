@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/fips140"
 	"crypto/subtle"
 	"encoding/ascii85"
 	"encoding/binary"
@@ -21,6 +22,7 @@ import (
 	"math/bits"
 	"net/netip"
 	"path"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +31,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"weak"
 
 	"golang.org/x/sys/unix"
 
@@ -1291,5 +1294,73 @@ func StdlibAuditSubtleXORBytes(x *ruraq.XDP) ruraq.Verdict {
 	n := subtle.XORBytes(dst[:], a[:], b[:])
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(n))
 	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
+	return ruraq.Pass
+}
+
+func StdlibAuditWeakPointer(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	v := binary.LittleEndian.Uint32(pkt[0:4])
+	wp := weak.Make(&v)
+	wp2 := weak.Make(&v)
+	var eq uint32
+	if wp == wp2 {
+		eq = 1
+	}
+	var nonZero uint32
+	if wp != (weak.Pointer[uint32]{}) {
+		nonZero = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], nonZero)
+	binary.LittleEndian.PutUint32(pkt[8:12], eq)
+	return ruraq.Pass
+}
+
+func StdlibAuditReflectTypeFor(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	t32 := reflect.TypeFor[uint32]()
+	t64 := reflect.TypeFor[uint64]()
+	sz := uint32(t32.Size()) + uint32(t64.Size())
+	al := uint32(t32.Align()) + uint32(t64.Align())
+	bitsSum := uint32(t32.Bits()) + uint32(t64.Bits())
+	binary.LittleEndian.PutUint32(pkt[4:8], sz)
+	binary.LittleEndian.PutUint32(pkt[8:12], al)
+	binary.LittleEndian.PutUint32(pkt[12:16], bitsSum)
+	return ruraq.Pass
+}
+
+func StdlibAuditFips140Enabled(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	var out uint32
+	if fips140.Enabled() {
+		out |= 1
+	}
+	if len(fips140.Version()) > 0 {
+		out |= 2
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], out)
+	return ruraq.Pass
+}
+
+func StdlibAuditByteSwapPeephole(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	v16 := binary.LittleEndian.Uint16(pkt[0:2])
+	v32 := binary.LittleEndian.Uint32(pkt[4:8])
+	manual16 := (v16 >> 8) | (v16 << 8)
+	manual32 := (v32>>24)&0xff | (v32>>8)&0xff00 | (v32&0xff00)<<8 | (v32&0xff)<<24
+	binary.LittleEndian.PutUint16(pkt[8:10], manual16^bits.ReverseBytes16(v16))
+	binary.LittleEndian.PutUint32(pkt[12:16], manual32)
+	binary.LittleEndian.PutUint32(pkt[16:20], bits.ReverseBytes32(v32))
 	return ruraq.Pass
 }
