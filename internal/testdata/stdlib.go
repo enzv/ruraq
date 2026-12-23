@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"hash/fnv"
+	"image"
 	"log/slog"
 	"math/bits"
 	"net/netip"
@@ -1124,5 +1125,33 @@ func StdlibAuditPathBase(x *ruraq.XDP) ruraq.Verdict {
 	base := path.Base(string(buf[:]))
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(base)))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(base[0]))
+	return ruraq.Pass
+}
+
+func StdlibAuditImagePtRect(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	x0 := int(int32(binary.LittleEndian.Uint32(pkt[0:4])))
+	y0 := int(int32(binary.LittleEndian.Uint32(pkt[4:8])))
+	x1 := int(int32(binary.LittleEndian.Uint32(pkt[8:12])))
+	y1 := int(int32(binary.LittleEndian.Uint32(pkt[12:16])))
+	pt := image.Pt(x0, y0)
+	rect := image.Rect(x0, y0, x1, y1)
+	binary.LittleEndian.PutUint32(pkt[16:20], uint32(pt.X+rect.Min.X+rect.Max.X))
+	binary.LittleEndian.PutUint32(pkt[20:24], uint32(pt.Y+rect.Min.Y+rect.Max.Y))
+	return ruraq.Pass
+}
+
+func StdlibAuditBitsUint(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	v := uint(binary.LittleEndian.Uint64(pkt[0:8]))
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(bits.Len(v)))
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(bits.LeadingZeros(v)))
+	binary.LittleEndian.PutUint32(pkt[16:20], uint32(bits.TrailingZeros(v)))
 	return ruraq.Pass
 }

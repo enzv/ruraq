@@ -3475,16 +3475,12 @@ func calleeNeedsProvenanceInlineIR(caller, callee *FunctionIR, call *Instruction
 	if callee.Signature != nil && callee.Signature.Variadic() {
 		return false
 	}
-	if returnsString && len(callee.TypeArgs) == 0 && !crossOrGeneric {
+	if returnsString && len(callee.TypeArgs) == 0 {
 		return false
 	}
 	if crossOrGeneric && callee.Signature != nil {
 		res := callee.Signature.Results()
-		hasErrorOrMulti := res.Len() > 1
-		if !hasErrorOrMulti && res.Len() == 1 && isErrorType(res.At(0).Type()) {
-			hasErrorOrMulti = true
-		}
-		if hasErrorOrMulti && countCalleeOpsIR(callee) <= 128 {
+		if res.Len() > 1 && countCalleeOpsIR(callee) <= 128 {
 			allSafe := true
 			for i := range res.Len() {
 				if !isInlineSafeReturnTypeIR(res.At(i).Type()) {

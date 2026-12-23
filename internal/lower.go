@@ -1645,11 +1645,19 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					return nil, sourceError(fset, instructionIR.Position, "slice allocation has an unsupported backing size or alignment")
 				}
 				backingSize := int(capacity * elementSize)
-				backingOffset, err := b.allocateAligned(backingSize, alignment)
-				if err != nil {
-					return nil, wrapSourceError(fset, instructionIR.Position, err)
+				var backing localStorage
+				if scratch, planned := b.scratchpadAlloc(instructionIR); planned {
+					backing = localStorage{
+						size: scratch.size, scratchMap: b.scratchpad.mapName,
+						scratchOffset: scratch.offset, scratchPointer: b.scratchPointerSlot,
+					}
+				} else {
+					backingOffset, err := b.allocateAligned(backingSize, alignment)
+					if err != nil {
+						return nil, wrapSourceError(fset, instructionIR.Position, err)
+					}
+					backing = localStorage{offset: backingOffset, size: backingSize}
 				}
-				backing := localStorage{offset: backingOffset, size: backingSize}
 				b.makeSliceStorageIR[instructionIR.ID] = backing
 				lengthOffset, err := b.allocate(8)
 				if err != nil {

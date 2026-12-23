@@ -5988,8 +5988,14 @@ func (analysis *functionAnalysis) collectInstructionProofsIR(instruction *Instru
 			if sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
 				capacityRange := rangeOfValueIR(function, instruction.Args[1], state)
 				stride := sizes.Sizeof(sliceType.Elem())
-				if capacityRange.min != nil && capacityRange.max != nil && capacityRange.min.Sign() >= 0 && capacityRange.max.IsInt64() && stride >= 0 && capacityRange.max.Int64() <= maxStackBytes/max(int64(1), stride) {
-					analysis.makeSliceBoundsIR[instruction] = capacityRange.max.Int64()
+				if capacityRange.min != nil && capacityRange.max != nil && capacityRange.min.Sign() >= 0 && capacityRange.max.IsInt64() && stride >= 0 {
+					maxCap := maxStackBytes / max(int64(1), stride)
+					if _, isConstCap := constantInt64IR(function, instruction.Args[1]); isConstCap {
+						maxCap = maxScratchpadValueSize / max(int64(1), stride)
+					}
+					if capacityRange.max.Int64() <= maxCap {
+						analysis.makeSliceBoundsIR[instruction] = capacityRange.max.Int64()
+					}
 				}
 			}
 		}

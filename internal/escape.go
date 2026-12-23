@@ -88,24 +88,45 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 		var localStackBytes int64
 		for _, block := range function.Blocks {
 			for _, allocation := range block.Instructions {
-				if allocation.Operation != IROpAlloc {
+				if allocation.Operation != IROpAlloc && allocation.Operation != IROpMakeSlice {
 					continue
 				}
 				value := function.Value(allocation.ID)
 				if value == nil {
 					continue
 				}
-				pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
-				if !ok || !isMemoryType(pointer.Elem()) || !pointerDoesNotEscapeIR(module, function, allocation) {
-					continue
+				var size, alignment int64
+				if allocation.Operation == IROpAlloc {
+					pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
+					if !ok || !isMemoryType(pointer.Elem()) || !pointerDoesNotEscapeIR(module, function, allocation) {
+						continue
+					}
+					size = source.TypesSizes.Sizeof(pointer.Elem())
+					alignment = source.TypesSizes.Alignof(pointer.Elem())
+				} else {
+					if len(allocation.Args) < 2 || !pointerDoesNotEscapeIR(module, function, allocation) {
+						continue
+					}
+					slice, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+					if !ok || !isMemoryType(slice.Elem()) {
+						continue
+					}
+					capVal, isConst := constantInt64IR(function, allocation.Args[1])
+					if !isConst || capVal <= 0 {
+						continue
+					}
+					elemSize := source.TypesSizes.Sizeof(slice.Elem())
+					if elemSize <= 0 || capVal > maxScratchpadValueSize/elemSize {
+						continue
+					}
+					size = capVal * elemSize
+					alignment = source.TypesSizes.Alignof(slice.Elem())
 				}
-				size := source.TypesSizes.Sizeof(pointer.Elem())
-				alignment := source.TypesSizes.Alignof(pointer.Elem())
 				if size <= 0 || size > maxScratchpadValueSize || alignment <= 0 || alignment > 8 {
 					if size <= largeLocalStackThreshold {
 						continue
 					}
-					return nil, sourceError(source.Fset, allocation.Position, FormatError("large local %v has unsupported scratchpad size %d or alignment %d", pointer.Elem(), size, alignment).Error())
+					return nil, sourceError(source.Fset, allocation.Position, FormatError("large local %v has unsupported scratchpad size %d or alignment %d", value.Type, size, alignment).Error())
 				}
 				localStackBytes = (localStackBytes+alignment-1)/alignment*alignment + size
 				candidates = append(candidates, localCandidate{allocation: allocation, size: int(size), alignment: int(alignment)})
@@ -177,7 +198,8 @@ func planLargeLocalScratchpadsIR(module *ModuleIR) (*scratchpadCompilation, erro
 }
 
 func pointerDoesNotEscapeIR(module *ModuleIR, function *FunctionIR, allocation *InstructionIR) bool {
-	if module == nil || function == nil || allocation == nil || allocation.Operation != IROpAlloc {
+	if module == nil || function == nil || allocation == nil ||
+		(allocation.Operation != IROpAlloc && allocation.Operation != IROpMakeSlice) {
 		return false
 	}
 	summary, ok := module.EscapeSummaries[function]

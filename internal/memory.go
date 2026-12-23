@@ -1158,13 +1158,27 @@ func (b *backend) lowerMakeSliceIR(makeSlice *InstructionIR) error {
 	if !hasLength || !hasCapacity {
 		return FormatError("slice allocation descriptor has no stack slots")
 	}
-	// A make expression inside a loop denotes fresh zero-valued storage on each
-	// execution. The backing is statically reserved, so clear it at the make
-	// site before publishing its pointer to subsequent SSA operations.
-	b.zeroMemory(backing.offset, backing.size)
-	b.emit(asm.Mov.Reg(asm.R0, asm.R10))
-	if backing.offset != 0 {
-		b.emit(asm.Add.Imm(asm.R0, int32(backing.offset)))
+	if backing.scratchMap != "" {
+		b.emit(asm.LoadMem(asm.R0, asm.R10, backing.scratchPointer, asm.DWord))
+		if backing.scratchOffset != 0 {
+			b.emit(asm.Add.Imm(asm.R0, int32(backing.scratchOffset)))
+		}
+		if err := b.zeroMemoryAt(asm.R0, 0, backing.size, 1); err != nil {
+			return err
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R10, backing.scratchPointer, asm.DWord))
+		if backing.scratchOffset != 0 {
+			b.emit(asm.Add.Imm(asm.R0, int32(backing.scratchOffset)))
+		}
+	} else {
+		// A make expression inside a loop denotes fresh zero-valued storage on each
+		// execution. The backing is statically reserved, so clear it at the make
+		// site before publishing its pointer to subsequent SSA operations.
+		b.zeroMemory(backing.offset, backing.size)
+		b.emit(asm.Mov.Reg(asm.R0, asm.R10))
+		if backing.offset != 0 {
+			b.emit(asm.Add.Imm(asm.R0, int32(backing.offset)))
+		}
 	}
 	if err := b.storeIR(makeSlice.ID, asm.R0); err != nil {
 		return err
