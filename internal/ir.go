@@ -647,6 +647,7 @@ type moduleIRBuilder struct {
 	instructions        map[*FunctionIR]map[ssa.Instruction]*InstructionIR
 	globals             map[*ssa.Global]*GlobalIR
 	interfaceParamTypes map[*ssa.Parameter]types.Type
+	hydratedAliases     map[*ssa.Function]*ssa.Function
 	boundedRecursion    map[*ssa.Call]boundedRecursiveCall
 }
 
@@ -757,8 +758,9 @@ func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourceP
 		functions:    make(map[*ssa.Function]*FunctionIR, len(functions)),
 		sources:      make(map[*FunctionIR]*ssa.Function, len(functions)),
 		values:       make(map[*FunctionIR]map[ssa.Value]ValueID, len(functions)),
-		instructions: make(map[*FunctionIR]map[ssa.Instruction]*InstructionIR, len(functions)),
-		globals:      make(map[*ssa.Global]*GlobalIR),
+		instructions:    make(map[*FunctionIR]map[ssa.Instruction]*InstructionIR, len(functions)),
+		globals:         make(map[*ssa.Global]*GlobalIR),
+		hydratedAliases: aliases,
 	}
 	for _, source := range functions {
 		if source == nil || source.Signature == nil {
@@ -1447,7 +1449,7 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 		return nil
 	}
 	if common.IsInvoke() && call != nil {
-		targets, resolved := resolveStaticInterfaceCallsWithParams(call, builder.interfaceParamTypes)
+		targets, resolved := resolveStaticInterfaceCallsWithAliases(call, builder.interfaceParamTypes, builder.hydratedAliases)
 		if !resolved || len(targets) == 0 {
 			return nil // reachableFunctions emits the source-located diagnostic.
 		}

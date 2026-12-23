@@ -685,6 +685,7 @@ func (compiler *Compiler) reachableModuleIR(loaded *compilePackage, entry *types
 	planning := frontendPlanningState{
 		boundedRecursion:    make(map[*ssa.Call]boundedRecursiveCall),
 		interfaceParamTypes: make(map[*ssa.Parameter]types.Type),
+		hydratedAliases:     hydratedAliases,
 	}
 	hydrate := func(callee *ssa.Function) (*ssa.Function, bool) {
 		depPath := ssaFunctionPackagePath(callee)
@@ -1146,6 +1147,7 @@ type frontendPlanningState struct {
 	blocks              map[*ssa.Function][]*ssa.BasicBlock
 	boundedRecursion    map[*ssa.Call]boundedRecursiveCall
 	interfaceParamTypes map[*ssa.Parameter]types.Type
+	hydratedAliases     map[*ssa.Function]*ssa.Function
 }
 
 func (planning *frontendPlanningState) reachableBlocks(function *ssa.Function) []*ssa.BasicBlock {
@@ -3693,11 +3695,11 @@ func isBinaryParametersFileFunction(fn *ExternalFunc) (types.Type, bool) {
 	return types.NewPointer(kfObj.Type()), true
 }
 
-func resolveStaticInterfaceCallsWithParams(call *ssa.Call, paramTypes map[*ssa.Parameter]types.Type) ([]staticInterfaceCall, bool) {
+func resolveStaticInterfaceCallsWithAliases(call *ssa.Call, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function) ([]staticInterfaceCall, bool) {
 	if call == nil || !call.Call.IsInvoke() || call.Call.Method == nil || call.Parent() == nil || call.Parent().Pkg == nil {
 		return nil, false
 	}
-	concreteType, directReceiver, payloadInSlot, ok := staticInterfaceConcreteValueWithParams(call.Call.Value, paramTypes)
+	concreteType, directReceiver, payloadInSlot, ok := staticInterfaceConcreteValueWithAliases(call.Call.Value, paramTypes, aliases, make(map[ssa.Value]bool))
 	if ok {
 		if payloadInSlot && directReceiver == nil {
 			directReceiver = call.Call.Value
@@ -3750,7 +3752,7 @@ func resolveStaticInterfaceCallsWithParams(call *ssa.Call, paramTypes map[*ssa.P
 func resolveInterfaceMethod(call *ssa.Call, concreteType types.Type, receiver ssa.Value, payloadInSlot bool) (staticInterfaceCall, bool) {
 	concreteType = types.Unalias(concreteType)
 	selection := types.NewMethodSet(concreteType).Lookup(call.Call.Method.Pkg(), call.Call.Method.Name())
-	if selection == nil || selection.Kind() != types.MethodVal || len(selection.Index()) != 1 {
+	if selection == nil || selection.Kind() != types.MethodVal || len(selection.Index()) == 0 {
 		return staticInterfaceCall{}, false
 	}
 	method, ok := selection.Obj().(*types.Func)
@@ -3762,7 +3764,7 @@ func resolveInterfaceMethod(call *ssa.Call, concreteType types.Type, receiver ss
 		function = call.Parent().Pkg.Prog.FuncValue(method)
 	}
 	if function == nil || function.Signature == nil || function.Signature.Recv() == nil || len(function.FreeVars) != 0 ||
-		!types.Identical(types.Unalias(function.Signature.Recv().Type()), concreteType) ||
+		!sameHydratedType(function.Signature.Recv().Type(), concreteType, make(map[[2]types.Type]bool)) ||
 		!identicalMethodSignature(function.Signature, call.Call.Signature()) {
 		return staticInterfaceCall{}, false
 	}
@@ -3834,7 +3836,12 @@ func staticInterfacePhiNeedsTag(phi *ssa.Phi) bool {
 	return len(typesSeen) > 1
 }
 
-func staticInterfaceConcreteValueWithParams(value ssa.Value, paramTypes map[*ssa.Parameter]types.Type) (types.Type, ssa.Value, bool, bool) {
+func staticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, seen map[ssa.Value]bool) (types.Type, ssa.Value, bool, bool) {
+	if value == nil || seen[value] {
+		return nil, nil, false, false
+	}
+	seen[value] = true
+	defer delete(seen, value)
 	switch value := value.(type) {
 	case *ssa.MakeInterface:
 		if !supportedStaticInterfaceConcreteValue(value.X.Type()) {
@@ -3867,11 +3874,11 @@ func staticInterfaceConcreteValueWithParams(value ssa.Value, paramTypes map[*ssa
 				if referrer.Addr != allocation {
 					return nil, nil, false, false
 				}
-				storedType, _, _, resolved := staticInterfaceConcreteValueWithParams(referrer.Val, paramTypes)
+				storedType, _, _, resolved := staticInterfaceConcreteValueWithAliases(referrer.Val, paramTypes, aliases, seen)
 				if !resolved || storedType == nil || !supportedStaticInterfaceConcreteValue(storedType) {
 					return nil, nil, false, false
 				}
-				if concreteType != nil && !types.Identical(types.Unalias(concreteType), types.Unalias(storedType)) {
+				if concreteType != nil && !sameHydratedType(concreteType, storedType, make(map[[2]types.Type]bool)) {
 					return nil, nil, false, false
 				}
 				concreteType = storedType
@@ -3889,24 +3896,35 @@ func staticInterfaceConcreteValueWithParams(value ssa.Value, paramTypes map[*ssa
 		}
 		return nil, nil, false, false
 	case *ssa.ChangeInterface:
-		return staticInterfaceConcreteValueWithParams(value.X, paramTypes)
+		return staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, seen)
 	case *ssa.ChangeType:
 		if _, interfaceType := types.Unalias(value.Type()).Underlying().(*types.Interface); interfaceType {
-			return staticInterfaceConcreteValueWithParams(value.X, paramTypes)
+			return staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, seen)
 		}
 		return nil, nil, false, false
 	case *ssa.Convert:
 		if _, interfaceType := types.Unalias(value.Type()).Underlying().(*types.Interface); interfaceType {
-			return staticInterfaceConcreteValueWithParams(value.X, paramTypes)
+			return staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, seen)
 		}
 		return nil, nil, false, false
 	case *ssa.Call:
 		if !value.Call.IsInvoke() {
-			if concreteType, ok := xdpFragmentReader(value.Call.StaticCallee()); ok {
+			callee := value.Call.StaticCallee()
+			if concreteType, ok := xdpFragmentReader(callee); ok {
 				return concreteType, value, true, true
 			}
-			if concreteType, ok := isBinaryParametersFileFunction(externalFunctionIR(value.Call.StaticCallee())); ok {
+			if concreteType, ok := isBinaryParametersFileFunction(externalFunctionIR(callee)); ok {
 				return concreteType, value, true, true
+			}
+			if callee != nil {
+				if len(callee.Blocks) == 0 && aliases != nil && aliases[callee] != nil {
+					callee = aliases[callee]
+				}
+				if len(callee.Blocks) > 0 {
+					if retType, ok := staticCalleeInterfaceReturnType(callee, paramTypes, aliases, seen); ok {
+						return retType, value, true, true
+					}
+				}
 			}
 		}
 		return nil, nil, false, false
@@ -3923,13 +3941,16 @@ func staticInterfaceConcreteValueWithParams(value ssa.Value, paramTypes map[*ssa
 		}
 		var concreteType types.Type
 		for _, edge := range value.Edges {
-			edgeType, _, _, ok := staticInterfaceConcreteValueWithParams(edge, paramTypes)
+			if c, isConst := edge.(*ssa.Const); isConst && c.IsNil() {
+				continue
+			}
+			edgeType, _, _, ok := staticInterfaceConcreteValueWithAliases(edge, paramTypes, aliases, seen)
 			if !ok || (!isScalar(edgeType) && !isPointerType(edgeType)) {
 				return nil, nil, false, false
 			}
 			if concreteType == nil {
 				concreteType = edgeType
-			} else if !types.Identical(types.Unalias(concreteType), types.Unalias(edgeType)) {
+			} else if !sameHydratedType(concreteType, edgeType, make(map[[2]types.Type]bool)) {
 				return nil, nil, false, false
 			}
 		}
@@ -3937,6 +3958,66 @@ func staticInterfaceConcreteValueWithParams(value ssa.Value, paramTypes map[*ssa
 	default:
 		return nil, nil, false, false
 	}
+}
+
+func staticCalleeInterfaceReturnType(callee *ssa.Function, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, seen map[ssa.Value]bool) (types.Type, bool) {
+	if callee == nil || len(callee.Blocks) == 0 {
+		return nil, false
+	}
+	reachable := make(map[*ssa.BasicBlock]bool, len(callee.Blocks))
+	queue := []*ssa.BasicBlock{callee.Blocks[0]}
+	reachable[callee.Blocks[0]] = true
+	for len(queue) > 0 {
+		b := queue[0]
+		queue = queue[1:]
+		if len(b.Instrs) > 0 {
+			if br, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If); ok && len(b.Succs) == 2 {
+				if c, isConst := br.Cond.(*ssa.Const); isConst && c.Value != nil && c.Value.Kind() == constant.Bool {
+					target := b.Succs[1]
+					if constant.BoolVal(c.Value) {
+						target = b.Succs[0]
+					}
+					if !reachable[target] {
+						reachable[target] = true
+						queue = append(queue, target)
+					}
+					continue
+				}
+			}
+		}
+		for _, succ := range b.Succs {
+			if !reachable[succ] {
+				reachable[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+	}
+	var concreteType types.Type
+	for _, b := range callee.Blocks {
+		if !reachable[b] {
+			continue
+		}
+		for _, inst := range b.Instrs {
+			ret, ok := inst.(*ssa.Return)
+			if !ok || len(ret.Results) != 1 {
+				continue
+			}
+			rv := ret.Results[0]
+			if c, isConst := rv.(*ssa.Const); isConst && c.IsNil() {
+				continue
+			}
+			rt, _, _, ok := staticInterfaceConcreteValueWithAliases(rv, paramTypes, aliases, seen)
+			if !ok || rt == nil {
+				return nil, false
+			}
+			if concreteType == nil {
+				concreteType = rt
+			} else if !sameHydratedType(concreteType, rt, make(map[[2]types.Type]bool)) {
+				return nil, false
+			}
+		}
+	}
+	return concreteType, concreteType != nil
 }
 
 func typeAssertExtractsIR(assertion *InstructionIR) (valueResult, okResult ValueID) {
@@ -8988,7 +9069,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 							continue
 						}
 					}
-					targets, resolved := resolveStaticInterfaceCallsWithParams(call, planning.interfaceParamTypes)
+					targets, resolved := resolveStaticInterfaceCallsWithAliases(call, planning.interfaceParamTypes, planning.hydratedAliases)
 					if !resolved {
 						message := "interface call has no statically proven concrete target set"
 						if _, parameter := common.Value.(*ssa.Parameter); parameter && isInterfaceType(common.Value.Type()) {
@@ -9072,10 +9153,10 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 								break
 							}
 							param := callee.Params[argIdx]
-							if !isSpecializableIOInterfaceType(param.Type()) {
+							if !isInterfaceType(param.Type()) {
 								continue
 							}
-							concreteType, _, _, ok := staticInterfaceConcreteValueWithParams(arg, planning.interfaceParamTypes)
+							concreteType, _, _, ok := staticInterfaceConcreteValueWithAliases(arg, planning.interfaceParamTypes, planning.hydratedAliases, make(map[ssa.Value]bool))
 							if !ok {
 								ambiguousInterfaceParams[param] = true
 								delete(planning.interfaceParamTypes, param)
