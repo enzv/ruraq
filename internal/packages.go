@@ -6299,6 +6299,9 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 		}
 		if hasHighConst {
 			high = exactRange(big.NewInt(highConst))
+			if highConst < remMax {
+				remMax = highConst
+			}
 		} else {
 			high = integerRange{min: new(big.Int), max: new(big.Int).Set(capMax)}
 		}
@@ -9153,7 +9156,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 								break
 							}
 							param := callee.Params[argIdx]
-							if !isInterfaceType(param.Type()) {
+							if !isInterfaceType(param.Type()) || (!isSpecializableIOInterfaceType(param.Type()) && callee.Pkg == function.Pkg) {
 								continue
 							}
 							concreteType, _, _, ok := staticInterfaceConcreteValueWithAliases(arg, planning.interfaceParamTypes, planning.hydratedAliases, make(map[ssa.Value]bool))

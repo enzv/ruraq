@@ -393,7 +393,7 @@ func planMonotonicForLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast
 			return !loopWritesOrEscapesObject(loop.Body, info, seqObj)
 		}
 		if bID, isID := rhs.(*ast.Ident); isID {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != postObj && !loopWritesOrEscapesObject(loop.Body, info, bObj) {
+			if bObj := info.Uses[bID]; bObj != nil && bObj != postObj && !loopWritesOrEscapesObject(functionBody, info, bObj) {
 				return true
 			}
 		}
