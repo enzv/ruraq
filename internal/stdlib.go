@@ -796,8 +796,12 @@ func resolveMathRandV2OperationIR(function *ExternalFunc) (mathRandV2Operation, 
 	switch operation.name {
 	case "Uint32":
 		operation.width = 32
-	case "Uint64":
+	case "Uint64", "Uint":
 		operation.width = 64
+	case "Int32":
+		operation.width, operation.signed = 32, true
+	case "Int64", "Int":
+		operation.width, operation.signed = 64, true
 	case "IntN", "UintN":
 		operation.width, operation.bounded, operation.signed = 64, true, operation.name == "IntN"
 	case "Int32N", "Uint32N":
@@ -822,11 +826,11 @@ func resolveMathRandV2OperationIR(function *ExternalFunc) (mathRandV2Operation, 
 		want = types.Typ[types.Int32]
 		if operation.width == 64 {
 			want = types.Typ[types.Int]
-			if operation.name == "Int64N" {
+			if operation.name == "Int64N" || operation.name == "Int64" {
 				want = types.Typ[types.Int64]
 			}
 		}
-	} else if operation.name == "UintN" {
+	} else if operation.name == "UintN" || operation.name == "Uint" {
 		want = types.Typ[types.Uint]
 	}
 	if !types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), want) {
@@ -1148,6 +1152,13 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 			b.emit(asm.Mod.Reg32(asm.R0, asm.R1))
 		} else {
 			b.emit(asm.Mod.Reg(asm.R0, asm.R1))
+		}
+	} else if operation.signed {
+		// math/rand/v2.{Int,Int32,Int64} return non-negative values in [0, 1<<(W-1)).
+		if operation.width == 32 {
+			b.emit(asm.RSh.Imm32(asm.R0, 1))
+		} else {
+			b.emit(asm.RSh.Imm(asm.R0, 1))
 		}
 	}
 	b.normalize(asm.R0, call.Type)

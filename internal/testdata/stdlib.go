@@ -8,9 +8,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/subtle"
+	"encoding/ascii85"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/token"
 	"hash"
 	"hash/fnv"
 	"image"
@@ -1153,5 +1156,86 @@ func StdlibAuditBitsUint(x *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint32(pkt[8:12], uint32(bits.Len(v)))
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(bits.LeadingZeros(v)))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(bits.TrailingZeros(v)))
+	return ruraq.Pass
+}
+
+func StdlibAuditUnicodeClass(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
+	var mask uint32
+	if unicode.IsUpper(r) {
+		mask |= 1 << 0
+	}
+	if unicode.IsLower(r) {
+		mask |= 1 << 1
+	}
+	if unicode.IsDigit(r) {
+		mask |= 1 << 2
+	}
+	if unicode.IsLetter(r) {
+		mask |= 1 << 3
+	}
+	if unicode.IsPunct(r) {
+		mask |= 1 << 4
+	}
+	binary.LittleEndian.PutUint32(pkt[8:12], mask)
+	return ruraq.Pass
+}
+
+func StdlibAuditGoToken(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	n := int(pkt[0])
+	if n > 8 {
+		n = 8
+	}
+	buf := [8]byte{pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7], pkt[8]}
+	ident := string(buf[:n])
+	tok := token.Lookup(ident)
+	var isKW uint32
+	if token.IsKeyword(ident) {
+		isKW = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[12:16], uint32(tok))
+	binary.LittleEndian.PutUint32(pkt[16:20], isKW)
+	return ruraq.Pass
+}
+
+func StdlibAuditHexDecode(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	src := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	var dst [4]byte
+	n, err := hex.Decode(dst[:], src[:])
+	var errFlag uint32
+	if err != nil {
+		errFlag = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(n)|(errFlag<<16))
+	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
+	return ruraq.Pass
+}
+
+func StdlibAuditAscii85Decode(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	src := [5]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4]}
+	var dst [4]byte
+	ndst, nsrc, err := ascii85.Decode(dst[:], src[:], true)
+	var errFlag uint32
+	if err != nil {
+		errFlag = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(ndst)|(uint32(nsrc)<<8)|(errFlag<<16))
+	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
 	return ruraq.Pass
 }

@@ -998,8 +998,69 @@ func isEBpfCompatibleType(typ types.Type, resolved map[*types.TypeParam]types.Ty
 	}
 }
 
+func isEBpfCompatibleCallback(sig *types.Signature, resolved map[*types.TypeParam]types.Type) bool {
+	if sig == nil || sig.Recv() != nil || sig.Variadic() {
+		return false
+	}
+	if sig.Params().Len() < 1 || sig.Params().Len() > 2 || sig.Results().Len() != 1 {
+		return false
+	}
+	for i := range sig.Params().Len() {
+		pt := substituteTypeParam(sig.Params().At(i).Type(), resolved)
+		b, ok := types.Unalias(pt.Underlying()).(*types.Basic)
+		if !ok || b.Info()&(types.IsBoolean|types.IsInteger|types.IsString) == 0 {
+			return false
+		}
+	}
+	rt := substituteTypeParam(sig.Results().At(0).Type(), resolved)
+	rb, ok := types.Unalias(rt.Underlying()).(*types.Basic)
+	if !ok || rb.Info()&(types.IsBoolean|types.IsInteger) == 0 {
+		return false
+	}
+	if rb.Info()&types.IsBoolean != 0 {
+		return true
+	}
+	if rb.Kind() == types.Int && sig.Params().Len() == 2 {
+		return types.Identical(
+			substituteTypeParam(sig.Params().At(0).Type(), resolved),
+			substituteTypeParam(sig.Params().At(1).Type(), resolved),
+		)
+	}
+	if sig.Params().Len() == 1 {
+		return types.Identical(rt, substituteTypeParam(sig.Params().At(0).Type(), resolved))
+	}
+	return false
+}
+
+func isEBpfCompatibleParamType(typ types.Type, resolved map[*types.TypeParam]types.Type) bool {
+	if isEBpfCompatibleType(typ, resolved, 0) {
+		return true
+	}
+	typ = substituteTypeParam(typ, resolved)
+	switch t := types.Unalias(typ).(type) {
+	case *types.Pointer:
+		return isEBpfCompatibleType(t.Elem(), resolved, 1)
+	case *types.Signature:
+		return isEBpfCompatibleCallback(t, resolved)
+	}
+	return false
+}
+
+func isEBpfCompatibleResultType(typ types.Type, resolved map[*types.TypeParam]types.Type) bool {
+	if isEBpfCompatibleType(typ, resolved, 0) {
+		return true
+	}
+	typ = substituteTypeParam(typ, resolved)
+	if named, ok := types.Unalias(typ).(*types.Named); ok && named.Obj() != nil && named.Obj().Exported() {
+		if _, isStruct := named.Underlying().(*types.Struct); isStruct {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyStdlibSignature reports whether a standard library function signature
-// belongs to the eBPF-compatible scalar/slice/struct subset.
+// belongs to the eBPF-compatible scalar/slice/struct/pointer/callback subset.
 func ClassifyStdlibSignature(sig *types.Signature) bool {
 	if sig == nil || sig.Recv() != nil {
 		return false
@@ -1009,12 +1070,12 @@ func ClassifyStdlibSignature(sig *types.Signature) bool {
 		return false
 	}
 	for i := range sig.Params().Len() {
-		if !isEBpfCompatibleType(sig.Params().At(i).Type(), resolved, 0) {
+		if !isEBpfCompatibleParamType(sig.Params().At(i).Type(), resolved) {
 			return false
 		}
 	}
 	for i := range sig.Results().Len() {
-		if !isEBpfCompatibleType(sig.Results().At(i).Type(), resolved, 0) {
+		if !isEBpfCompatibleResultType(sig.Results().At(i).Type(), resolved) {
 			return false
 		}
 	}
@@ -1196,6 +1257,29 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 	}
 	typ = substituteTypeParam(typ, p.resolved)
 	switch t := types.Unalias(typ).(type) {
+	case *types.Pointer:
+		elemExpr, ok := p.typeExpr(t.Elem())
+		if !ok {
+			return nil, false
+		}
+		initVal, ok := p.synthArg(t.Elem(), depth+1)
+		if !ok {
+			return nil, false
+		}
+		name := p.nextVar("p")
+		p.stmts = append(p.stmts, &ast.DeclStmt{
+			Decl: &ast.GenDecl{
+				Tok: token.VAR,
+				Specs: []ast.Spec{&ast.ValueSpec{
+					Names:  []*ast.Ident{ast.NewIdent(name)},
+					Type:   elemExpr,
+					Values: []ast.Expr{initVal},
+				}},
+			},
+		})
+		return &ast.UnaryExpr{Op: token.AND, X: ast.NewIdent(name)}, true
+	case *types.Signature:
+		return p.synthCallbackExpr(t)
 	case *types.Basic:
 		return p.synthBasicExpr(t)
 	case *types.Slice:
@@ -1327,6 +1411,77 @@ func (p *probeASTBuilder) synthArg(typ types.Type, depth int) (ast.Expr, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func (p *probeASTBuilder) synthCallbackExpr(sig *types.Signature) (ast.Expr, bool) {
+	if !isEBpfCompatibleCallback(sig, p.resolved) {
+		return nil, false
+	}
+	params := make([]*ast.Field, sig.Params().Len())
+	paramNames := make([]string, sig.Params().Len())
+	for i := range sig.Params().Len() {
+		pt := substituteTypeParam(sig.Params().At(i).Type(), p.resolved)
+		pe, ok := p.typeExpr(pt)
+		if !ok {
+			return nil, false
+		}
+		pname := "p" + strconv.Itoa(i)
+		paramNames[i] = pname
+		params[i] = &ast.Field{Names: []*ast.Ident{ast.NewIdent(pname)}, Type: pe}
+	}
+	rt := substituteTypeParam(sig.Results().At(0).Type(), p.resolved)
+	re, ok := p.typeExpr(rt)
+	if !ok {
+		return nil, false
+	}
+	rb, ok := types.Unalias(rt.Underlying()).(*types.Basic)
+	if !ok {
+		return nil, false
+	}
+	var body []ast.Stmt
+	if rb.Info()&types.IsBoolean != 0 {
+		if len(paramNames) == 2 {
+			body = []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{&ast.BinaryExpr{
+				X: ast.NewIdent(paramNames[0]), Op: token.EQL, Y: ast.NewIdent(paramNames[1]),
+			}}}}
+		} else {
+			p0b, ok := types.Unalias(substituteTypeParam(sig.Params().At(0).Type(), p.resolved).Underlying()).(*types.Basic)
+			if !ok {
+				return nil, false
+			}
+			var cond ast.Expr
+			switch {
+			case p0b.Info()&types.IsBoolean != 0:
+				cond = &ast.UnaryExpr{Op: token.NOT, X: ast.NewIdent(paramNames[0])}
+			case p0b.Info()&types.IsString != 0:
+				cond = &ast.BinaryExpr{X: ast.NewIdent(paramNames[0]), Op: token.EQL, Y: &ast.BasicLit{Kind: token.STRING, Value: `""`}}
+			default:
+				cond = &ast.BinaryExpr{X: ast.NewIdent(paramNames[0]), Op: token.EQL, Y: &ast.BasicLit{Kind: token.INT, Value: "0"}}
+			}
+			body = []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{cond}}}
+		}
+	} else if rb.Kind() == types.Int && len(paramNames) == 2 {
+		body = []ast.Stmt{
+			&ast.IfStmt{
+				Cond: &ast.BinaryExpr{X: ast.NewIdent(paramNames[0]), Op: token.LSS, Y: ast.NewIdent(paramNames[1])},
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{&ast.UnaryExpr{Op: token.SUB, X: &ast.BasicLit{Kind: token.INT, Value: "1"}}}}}},
+			},
+			&ast.IfStmt{
+				Cond: &ast.BinaryExpr{X: ast.NewIdent(paramNames[0]), Op: token.GTR, Y: ast.NewIdent(paramNames[1])},
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}}}}},
+			},
+			&ast.ReturnStmt{Results: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "0"}}},
+		}
+	} else {
+		body = []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{ast.NewIdent(paramNames[0])}}}
+	}
+	return &ast.FuncLit{
+		Type: &ast.FuncType{
+			Params:  &ast.FieldList{List: params},
+			Results: &ast.FieldList{List: []*ast.Field{{Type: re}}},
+		},
+		Body: &ast.BlockStmt{List: body},
+	}, true
 }
 
 func (p *probeASTBuilder) foldResult(id ast.Expr, typ types.Type) (ast.Stmt, bool) {

@@ -2107,6 +2107,45 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 				wordPacket(1000),
 			},
 		},
+		{
+			pkg: "unicode", symbols: []string{"IsUpper", "IsLower", "IsDigit", "IsLetter", "IsPunct"}, entry: "StdlibAuditUnicodeClass",
+			fn: fixtures.StdlibAuditUnicodeClass,
+			vectors: [][]byte{
+				wordPacket('A'),
+				wordPacket('z'),
+				wordPacket('7'),
+				wordPacket(0x03A9), // 'Ω' Greek capital letter omega
+				wordPacket(0x0663), // '٣' Arabic-Indic digit three
+				wordPacket(0x2014), // '—' Em dash (punctuation)
+			},
+		},
+		{
+			pkg: "go/token", symbols: []string{"Lookup", "IsKeyword"}, entry: "StdlibAuditGoToken",
+			fn: fixtures.StdlibAuditGoToken,
+			vectors: [][]byte{
+				func() []byte { b := make([]byte, 24); b[0] = 4; copy(b[1:], "func"); return b }(),
+				func() []byte { b := make([]byte, 24); b[0] = 6; copy(b[1:], "return"); return b }(),
+				func() []byte { b := make([]byte, 24); b[0] = 6; copy(b[1:], "foobar"); return b }(),
+			},
+		},
+		{
+			pkg: "encoding/hex", symbols: []string{"Decode"}, entry: "StdlibAuditHexDecode",
+			fn: fixtures.StdlibAuditHexDecode,
+			vectors: [][]byte{
+				bytesPacket("deadbeef"),
+				bytesPacket("01234567"),
+				bytesPacket("zzzzzzzz"),
+			},
+		},
+		{
+			pkg: "encoding/ascii85", symbols: []string{"Decode"}, entry: "StdlibAuditAscii85Decode",
+			fn: fixtures.StdlibAuditAscii85Decode,
+			vectors: [][]byte{
+				bytesPacket("87cUR"),
+				bytesPacket("!!!!!"),
+				bytesPacket("~~~~~"),
+			},
+		},
 	}
 }
 
