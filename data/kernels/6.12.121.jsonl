@@ -1,114 +1,146 @@
-{"Time":"2026-12-22T18:40:55.448787256Z","Action":"start","Package":"ruraq.dev/examples/audit"}
-{"Time":"2026-12-22T18:40:55.448947258Z","Action":"run","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit"}
-{"Time":"2026-12-22T18:40:55.448952476Z","Action":"output","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit","Output":"=== RUN   TestKernel_Audit\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.448976953Z","Action":"output","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit","Output":"--- PASS: TestKernel_Audit (0.03s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.448979507Z","Action":"pass","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit","Elapsed":0.03}
-{"Time":"2026-12-22T18:40:55.44898827Z","Action":"output","Package":"ruraq.dev/examples/audit","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.448991926Z","Action":"pass","Package":"ruraq.dev/examples/audit","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.486688374Z","Action":"start","Package":"ruraq.dev/examples/balance"}
-{"Time":"2026-12-22T18:40:55.486847214Z","Action":"run","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance"}
-{"Time":"2026-12-22T18:40:55.486852202Z","Action":"output","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance","Output":"=== RUN   TestKernel_Balance\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.486878241Z","Action":"output","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance","Output":"--- PASS: TestKernel_Balance (0.00s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.48688411Z","Action":"pass","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.486891842Z","Action":"output","Package":"ruraq.dev/examples/balance","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.486895567Z","Action":"pass","Package":"ruraq.dev/examples/balance","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.526146538Z","Action":"start","Package":"ruraq.dev/examples/dissect"}
-{"Time":"2026-12-22T18:40:55.526290967Z","Action":"run","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect"}
-{"Time":"2026-12-22T18:40:55.526295854Z","Action":"output","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect","Output":"=== RUN   TestKernel_Dissect\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.526312349Z","Action":"output","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect","Output":"--- PASS: TestKernel_Dissect (0.00s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.526318238Z","Action":"pass","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.52632571Z","Action":"output","Package":"ruraq.dev/examples/dissect","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.526329315Z","Action":"pass","Package":"ruraq.dev/examples/dissect","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.563793185Z","Action":"start","Package":"ruraq.dev/examples/enforce"}
-{"Time":"2026-12-22T18:40:55.563960088Z","Action":"run","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce"}
-{"Time":"2026-12-22T18:40:55.563964975Z","Action":"output","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce","Output":"=== RUN   TestKernel_Enforce\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.563982712Z","Action":"output","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce","Output":"--- PASS: TestKernel_Enforce (0.07s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.563988611Z","Action":"pass","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce","Elapsed":0.07}
-{"Time":"2026-12-22T18:40:55.563997324Z","Action":"output","Package":"ruraq.dev/examples/enforce","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.56400107Z","Action":"pass","Package":"ruraq.dev/examples/enforce","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.602856327Z","Action":"start","Package":"ruraq.dev/examples/extend"}
-{"Time":"2026-12-22T18:40:55.60300311Z","Action":"run","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend"}
-{"Time":"2026-12-22T18:40:55.603018453Z","Action":"output","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend","Output":"=== RUN   TestKernel_Extend\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.603035138Z","Action":"output","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend","Output":"--- PASS: TestKernel_Extend (0.11s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.603040977Z","Action":"pass","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend","Elapsed":0.11}
-{"Time":"2026-12-22T18:40:55.60304944Z","Action":"output","Package":"ruraq.dev/examples/extend","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.603053226Z","Action":"pass","Package":"ruraq.dev/examples/extend","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.641053558Z","Action":"start","Package":"ruraq.dev/examples/forward"}
-{"Time":"2026-12-22T18:40:55.641194221Z","Action":"run","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward"}
-{"Time":"2026-12-22T18:40:55.641198768Z","Action":"output","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward","Output":"=== RUN   TestKernel_Forward\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.641214952Z","Action":"output","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward","Output":"--- PASS: TestKernel_Forward (0.02s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.641220871Z","Action":"pass","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward","Elapsed":0.02}
-{"Time":"2026-12-22T18:40:55.641229594Z","Action":"output","Package":"ruraq.dev/examples/forward","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.64123308Z","Action":"pass","Package":"ruraq.dev/examples/forward","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.679836806Z","Action":"start","Package":"ruraq.dev/examples/isolate"}
-{"Time":"2026-12-22T18:40:55.67999133Z","Action":"run","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate"}
-{"Time":"2026-12-22T18:40:55.679996578Z","Action":"output","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate","Output":"=== RUN   TestKernel_Isolate\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.680015496Z","Action":"output","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate","Output":"--- PASS: TestKernel_Isolate (0.01s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.680021165Z","Action":"pass","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate","Elapsed":0.01}
-{"Time":"2026-12-22T18:40:55.680029558Z","Action":"output","Package":"ruraq.dev/examples/isolate","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.680035286Z","Action":"pass","Package":"ruraq.dev/examples/isolate","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.720207378Z","Action":"start","Package":"ruraq.dev/examples/measure"}
-{"Time":"2026-12-22T18:40:55.720358326Z","Action":"run","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure"}
-{"Time":"2026-12-22T18:40:55.720362773Z","Action":"output","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure","Output":"=== RUN   TestKernel_Measure\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.720378106Z","Action":"output","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure","Output":"--- PASS: TestKernel_Measure (0.10s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.720383514Z","Action":"pass","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure","Elapsed":0.1}
-{"Time":"2026-12-22T18:40:55.720391907Z","Action":"output","Package":"ruraq.dev/examples/measure","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.720395513Z","Action":"pass","Package":"ruraq.dev/examples/measure","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.759412175Z","Action":"start","Package":"ruraq.dev/examples/offload"}
-{"Time":"2026-12-22T18:40:55.759569863Z","Action":"run","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload"}
-{"Time":"2026-12-22T18:40:55.759574651Z","Action":"output","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Output":"=== RUN   TestKernel_Offload\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.759599408Z","Action":"output","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Output":"    main_test.go:84: kernel lacks required channel kfunc: assign values: field Inspect: program Inspect: fixing up kfuncs: kfunc \"bpf_res_spin_lock_irqsave\": not supported\n"}
-{"Time":"2026-12-22T18:40:55.759608001Z","Action":"output","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Output":"--- SKIP: TestKernel_Offload (0.04s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.759616744Z","Action":"skip","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Elapsed":0.04}
-{"Time":"2026-12-22T18:40:55.759626339Z","Action":"output","Package":"ruraq.dev/examples/offload","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.759630074Z","Action":"pass","Package":"ruraq.dev/examples/offload","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.800764843Z","Action":"start","Package":"ruraq.dev/examples/profile"}
-{"Time":"2026-12-22T18:40:55.800924024Z","Action":"run","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile"}
-{"Time":"2026-12-22T18:40:55.800928731Z","Action":"output","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile","Output":"=== RUN   TestKernel_Profile\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.800953279Z","Action":"output","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile","Output":"--- PASS: TestKernel_Profile (0.11s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.800959398Z","Action":"pass","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile","Elapsed":0.11}
-{"Time":"2026-12-22T18:40:55.800968632Z","Action":"output","Package":"ruraq.dev/examples/profile","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.800972388Z","Action":"pass","Package":"ruraq.dev/examples/profile","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.839919524Z","Action":"start","Package":"ruraq.dev/examples/redirect"}
-{"Time":"2026-12-22T18:40:55.840075239Z","Action":"run","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect"}
-{"Time":"2026-12-22T18:40:55.840080367Z","Action":"output","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect","Output":"=== RUN   TestKernel_Redirect\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.840098975Z","Action":"output","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect","Output":"--- PASS: TestKernel_Redirect (0.02s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.840104584Z","Action":"pass","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect","Elapsed":0.02}
-{"Time":"2026-12-22T18:40:55.840114068Z","Action":"output","Package":"ruraq.dev/examples/redirect","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.840117804Z","Action":"pass","Package":"ruraq.dev/examples/redirect","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.880107419Z","Action":"start","Package":"ruraq.dev/examples/rewrite"}
-{"Time":"2026-12-22T18:40:55.880264897Z","Action":"run","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite"}
-{"Time":"2026-12-22T18:40:55.880270085Z","Action":"output","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite","Output":"=== RUN   TestKernel_Rewrite\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.880291067Z","Action":"output","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite","Output":"--- PASS: TestKernel_Rewrite (0.03s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.880297817Z","Action":"pass","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite","Elapsed":0.03}
-{"Time":"2026-12-22T18:40:55.880303576Z","Action":"output","Package":"ruraq.dev/examples/rewrite","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.880307301Z","Action":"pass","Package":"ruraq.dev/examples/rewrite","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.922737778Z","Action":"start","Package":"ruraq.dev/examples/schedule"}
-{"Time":"2026-12-22T18:40:55.922900154Z","Action":"run","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule"}
-{"Time":"2026-12-22T18:40:55.922904841Z","Action":"output","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Output":"=== RUN   TestKernel_Schedule\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.922923399Z","Action":"output","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Output":"    main_test.go:45: kernel lacks CONFIG_SCHED_CLASS_EXT / sched_ext_ops support\n"}
-{"Time":"2026-12-22T18:40:55.922933925Z","Action":"output","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Output":"--- SKIP: TestKernel_Schedule (0.00s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.922939484Z","Action":"skip","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.922951522Z","Action":"output","Package":"ruraq.dev/examples/schedule","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.922958012Z","Action":"pass","Package":"ruraq.dev/examples/schedule","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.960964734Z","Action":"start","Package":"ruraq.dev/examples/share"}
-{"Time":"2026-12-22T18:40:55.961149423Z","Action":"run","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share"}
-{"Time":"2026-12-22T18:40:55.961154331Z","Action":"output","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share","Output":"=== RUN   TestKernel_Share\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.961170485Z","Action":"output","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share","Output":"--- PASS: TestKernel_Share (0.08s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.96117342Z","Action":"pass","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share","Elapsed":0.08}
-{"Time":"2026-12-22T18:40:55.96117995Z","Action":"output","Package":"ruraq.dev/examples/share","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.961183675Z","Action":"pass","Package":"ruraq.dev/examples/share","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.998820762Z","Action":"start","Package":"ruraq.dev/examples/steer"}
-{"Time":"2026-12-22T18:40:55.998980003Z","Action":"run","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer"}
-{"Time":"2026-12-22T18:40:55.99898456Z","Action":"output","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer","Output":"=== RUN   TestKernel_Steer\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.999001466Z","Action":"output","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer","Output":"--- PASS: TestKernel_Steer (0.00s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.99900429Z","Action":"pass","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer","Elapsed":0}
-{"Time":"2026-12-22T18:40:55.999014916Z","Action":"output","Package":"ruraq.dev/examples/steer","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:55.999019733Z","Action":"pass","Package":"ruraq.dev/examples/steer","Elapsed":0}
-{"Time":"2026-12-22T18:40:56.038900289Z","Action":"start","Package":"ruraq.dev/examples/trace"}
-{"Time":"2026-12-22T18:40:56.03904634Z","Action":"run","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace"}
-{"Time":"2026-12-22T18:40:56.039051278Z","Action":"output","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace","Output":"=== RUN   TestKernel_Trace\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:56.039067662Z","Action":"output","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace","Output":"--- PASS: TestKernel_Trace (0.10s)\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:56.039070467Z","Action":"pass","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace","Elapsed":0.1}
-{"Time":"2026-12-22T18:40:56.03907941Z","Action":"output","Package":"ruraq.dev/examples/trace","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-22T18:40:56.039083186Z","Action":"pass","Package":"ruraq.dev/examples/trace","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.049335229Z","Action":"start","Package":"ruraq.dev/internal/bpf"}
+{"Time":"2026-12-24T04:55:52.049520587Z","Action":"output","Package":"ruraq.dev/internal/bpf","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.049541432Z","Action":"output","Package":"ruraq.dev/internal/bpf","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.049545182Z","Action":"pass","Package":"ruraq.dev/internal/bpf","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.093319461Z","Action":"start","Package":"ruraq.dev/internal/check"}
+{"Time":"2026-12-24T04:55:52.093477712Z","Action":"output","Package":"ruraq.dev/internal/check","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.093498708Z","Action":"output","Package":"ruraq.dev/internal/check","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.09350264Z","Action":"pass","Package":"ruraq.dev/internal/check","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.133616555Z","Action":"start","Package":"ruraq.dev/internal/diag"}
+{"Time":"2026-12-24T04:55:52.13376829Z","Action":"output","Package":"ruraq.dev/internal/diag","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.133790781Z","Action":"output","Package":"ruraq.dev/internal/diag","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.133796073Z","Action":"pass","Package":"ruraq.dev/internal/diag","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.175113673Z","Action":"start","Package":"ruraq.dev/internal/isa"}
+{"Time":"2026-12-24T04:55:52.175270053Z","Action":"output","Package":"ruraq.dev/internal/isa","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.175286923Z","Action":"output","Package":"ruraq.dev/internal/isa","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.1752908Z","Action":"pass","Package":"ruraq.dev/internal/isa","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.216380919Z","Action":"start","Package":"ruraq.dev/internal/loader"}
+{"Time":"2026-12-24T04:55:52.216543092Z","Action":"output","Package":"ruraq.dev/internal/loader","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.216568459Z","Action":"output","Package":"ruraq.dev/internal/loader","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.216573359Z","Action":"pass","Package":"ruraq.dev/internal/loader","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.258199808Z","Action":"start","Package":"ruraq.dev/internal/mir"}
+{"Time":"2026-12-24T04:55:52.258354481Z","Action":"output","Package":"ruraq.dev/internal/mir","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.258374878Z","Action":"output","Package":"ruraq.dev/internal/mir","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.258378965Z","Action":"pass","Package":"ruraq.dev/internal/mir","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.30072316Z","Action":"start","Package":"ruraq.dev/internal/obj"}
+{"Time":"2026-12-24T04:55:52.300889381Z","Action":"output","Package":"ruraq.dev/internal/obj","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.300905582Z","Action":"output","Package":"ruraq.dev/internal/obj","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.300909504Z","Action":"pass","Package":"ruraq.dev/internal/obj","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.341709584Z","Action":"start","Package":"ruraq.dev/internal/testenv"}
+{"Time":"2026-12-24T04:55:52.341893517Z","Action":"output","Package":"ruraq.dev/internal/testenv","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-12-24T04:55:52.341910066Z","Action":"output","Package":"ruraq.dev/internal/testenv","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.341914059Z","Action":"pass","Package":"ruraq.dev/internal/testenv","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.382831459Z","Action":"start","Package":"ruraq.dev/examples/audit"}
+{"Time":"2026-12-24T04:55:52.383008143Z","Action":"run","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit"}
+{"Time":"2026-12-24T04:55:52.383013553Z","Action":"output","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit","Output":"=== RUN   TestKernel_Audit\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.383038674Z","Action":"output","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit","Output":"--- PASS: TestKernel_Audit (0.05s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.383041359Z","Action":"pass","Package":"ruraq.dev/examples/audit","Test":"TestKernel_Audit","Elapsed":0.05}
+{"Time":"2026-12-24T04:55:52.383047086Z","Action":"output","Package":"ruraq.dev/examples/audit","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.383050343Z","Action":"pass","Package":"ruraq.dev/examples/audit","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.425212507Z","Action":"start","Package":"ruraq.dev/examples/balance"}
+{"Time":"2026-12-24T04:55:52.42536546Z","Action":"run","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance"}
+{"Time":"2026-12-24T04:55:52.425370653Z","Action":"output","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance","Output":"=== RUN   TestKernel_Balance\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.425388024Z","Action":"output","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance","Output":"--- PASS: TestKernel_Balance (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.425397683Z","Action":"pass","Package":"ruraq.dev/examples/balance","Test":"TestKernel_Balance","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.425407859Z","Action":"output","Package":"ruraq.dev/examples/balance","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.425411153Z","Action":"pass","Package":"ruraq.dev/examples/balance","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.466058199Z","Action":"start","Package":"ruraq.dev/examples/dissect"}
+{"Time":"2026-12-24T04:55:52.466209291Z","Action":"run","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect"}
+{"Time":"2026-12-24T04:55:52.466214094Z","Action":"output","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect","Output":"=== RUN   TestKernel_Dissect\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.466232217Z","Action":"output","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect","Output":"--- PASS: TestKernel_Dissect (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.466238571Z","Action":"pass","Package":"ruraq.dev/examples/dissect","Test":"TestKernel_Dissect","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.466250117Z","Action":"output","Package":"ruraq.dev/examples/dissect","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.466254593Z","Action":"pass","Package":"ruraq.dev/examples/dissect","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.507384428Z","Action":"start","Package":"ruraq.dev/examples/enforce"}
+{"Time":"2026-12-24T04:55:52.507531583Z","Action":"run","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce"}
+{"Time":"2026-12-24T04:55:52.507536901Z","Action":"output","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce","Output":"=== RUN   TestKernel_Enforce\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.507555092Z","Action":"output","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce","Output":"--- PASS: TestKernel_Enforce (0.07s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.507561217Z","Action":"pass","Package":"ruraq.dev/examples/enforce","Test":"TestKernel_Enforce","Elapsed":0.07}
+{"Time":"2026-12-24T04:55:52.507566749Z","Action":"output","Package":"ruraq.dev/examples/enforce","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.507570081Z","Action":"pass","Package":"ruraq.dev/examples/enforce","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.550121126Z","Action":"start","Package":"ruraq.dev/examples/extend"}
+{"Time":"2026-12-24T04:55:52.550265444Z","Action":"run","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend"}
+{"Time":"2026-12-24T04:55:52.550272768Z","Action":"output","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend","Output":"=== RUN   TestKernel_Extend\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.550297344Z","Action":"output","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend","Output":"--- PASS: TestKernel_Extend (0.11s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.55030342Z","Action":"pass","Package":"ruraq.dev/examples/extend","Test":"TestKernel_Extend","Elapsed":0.11}
+{"Time":"2026-12-24T04:55:52.550309005Z","Action":"output","Package":"ruraq.dev/examples/extend","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.550312176Z","Action":"pass","Package":"ruraq.dev/examples/extend","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.591508887Z","Action":"start","Package":"ruraq.dev/examples/forward"}
+{"Time":"2026-12-24T04:55:52.59169977Z","Action":"run","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward"}
+{"Time":"2026-12-24T04:55:52.591705818Z","Action":"output","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward","Output":"=== RUN   TestKernel_Forward\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.591730682Z","Action":"output","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward","Output":"--- PASS: TestKernel_Forward (0.02s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.591739442Z","Action":"pass","Package":"ruraq.dev/examples/forward","Test":"TestKernel_Forward","Elapsed":0.02}
+{"Time":"2026-12-24T04:55:52.591745135Z","Action":"output","Package":"ruraq.dev/examples/forward","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.591748399Z","Action":"pass","Package":"ruraq.dev/examples/forward","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.6349308Z","Action":"start","Package":"ruraq.dev/examples/isolate"}
+{"Time":"2026-12-24T04:55:52.635096092Z","Action":"run","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate"}
+{"Time":"2026-12-24T04:55:52.635103042Z","Action":"output","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate","Output":"=== RUN   TestKernel_Isolate\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.635124137Z","Action":"output","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate","Output":"--- PASS: TestKernel_Isolate (0.01s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.635130374Z","Action":"pass","Package":"ruraq.dev/examples/isolate","Test":"TestKernel_Isolate","Elapsed":0.01}
+{"Time":"2026-12-24T04:55:52.635135982Z","Action":"output","Package":"ruraq.dev/examples/isolate","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.635139197Z","Action":"pass","Package":"ruraq.dev/examples/isolate","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.677421034Z","Action":"start","Package":"ruraq.dev/examples/measure"}
+{"Time":"2026-12-24T04:55:52.677584446Z","Action":"run","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure"}
+{"Time":"2026-12-24T04:55:52.677590468Z","Action":"output","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure","Output":"=== RUN   TestKernel_Measure\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.677608515Z","Action":"output","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure","Output":"--- PASS: TestKernel_Measure (0.11s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.677614534Z","Action":"pass","Package":"ruraq.dev/examples/measure","Test":"TestKernel_Measure","Elapsed":0.11}
+{"Time":"2026-12-24T04:55:52.677620229Z","Action":"output","Package":"ruraq.dev/examples/measure","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.677623427Z","Action":"pass","Package":"ruraq.dev/examples/measure","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.719796469Z","Action":"start","Package":"ruraq.dev/examples/offload"}
+{"Time":"2026-12-24T04:55:52.72008411Z","Action":"run","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload"}
+{"Time":"2026-12-24T04:55:52.720093816Z","Action":"output","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Output":"=== RUN   TestKernel_Offload\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.720124838Z","Action":"output","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Output":"    main_test.go:84: kernel lacks required channel kfunc: assign values: field Inspect: program Inspect: fixing up kfuncs: kfunc \"bpf_wq_set_callback\": not supported\n"}
+{"Time":"2026-12-24T04:55:52.720155971Z","Action":"output","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Output":"--- SKIP: TestKernel_Offload (0.06s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.720166586Z","Action":"skip","Package":"ruraq.dev/examples/offload","Test":"TestKernel_Offload","Elapsed":0.06}
+{"Time":"2026-12-24T04:55:52.720176629Z","Action":"output","Package":"ruraq.dev/examples/offload","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.720184055Z","Action":"pass","Package":"ruraq.dev/examples/offload","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.762219064Z","Action":"start","Package":"ruraq.dev/examples/profile"}
+{"Time":"2026-12-24T04:55:52.762378717Z","Action":"run","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile"}
+{"Time":"2026-12-24T04:55:52.762384482Z","Action":"output","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile","Output":"=== RUN   TestKernel_Profile\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.762403103Z","Action":"output","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile","Output":"--- PASS: TestKernel_Profile (0.11s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.76240958Z","Action":"pass","Package":"ruraq.dev/examples/profile","Test":"TestKernel_Profile","Elapsed":0.11}
+{"Time":"2026-12-24T04:55:52.762419338Z","Action":"output","Package":"ruraq.dev/examples/profile","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.762424189Z","Action":"pass","Package":"ruraq.dev/examples/profile","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.807959265Z","Action":"start","Package":"ruraq.dev/examples/redirect"}
+{"Time":"2026-12-24T04:55:52.808117082Z","Action":"run","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect"}
+{"Time":"2026-12-24T04:55:52.808122673Z","Action":"output","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect","Output":"=== RUN   TestKernel_Redirect\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.808145518Z","Action":"output","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect","Output":"--- PASS: TestKernel_Redirect (0.01s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.808151319Z","Action":"pass","Package":"ruraq.dev/examples/redirect","Test":"TestKernel_Redirect","Elapsed":0.01}
+{"Time":"2026-12-24T04:55:52.808156769Z","Action":"output","Package":"ruraq.dev/examples/redirect","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.808160357Z","Action":"pass","Package":"ruraq.dev/examples/redirect","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.85225616Z","Action":"start","Package":"ruraq.dev/examples/rewrite"}
+{"Time":"2026-12-24T04:55:52.852416208Z","Action":"run","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite"}
+{"Time":"2026-12-24T04:55:52.85242149Z","Action":"output","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite","Output":"=== RUN   TestKernel_Rewrite\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.852439343Z","Action":"output","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite","Output":"--- PASS: TestKernel_Rewrite (0.03s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.852445694Z","Action":"pass","Package":"ruraq.dev/examples/rewrite","Test":"TestKernel_Rewrite","Elapsed":0.03}
+{"Time":"2026-12-24T04:55:52.85245153Z","Action":"output","Package":"ruraq.dev/examples/rewrite","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.852454956Z","Action":"pass","Package":"ruraq.dev/examples/rewrite","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.896960232Z","Action":"start","Package":"ruraq.dev/examples/schedule"}
+{"Time":"2026-12-24T04:55:52.897120672Z","Action":"run","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule"}
+{"Time":"2026-12-24T04:55:52.897125645Z","Action":"output","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Output":"=== RUN   TestKernel_Schedule\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.897159588Z","Action":"output","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Output":"    main_test.go:45: kernel lacks CONFIG_SCHED_CLASS_EXT / sched_ext_ops support\n"}
+{"Time":"2026-12-24T04:55:52.897176501Z","Action":"output","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Output":"--- SKIP: TestKernel_Schedule (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.897182906Z","Action":"skip","Package":"ruraq.dev/examples/schedule","Test":"TestKernel_Schedule","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.897190958Z","Action":"output","Package":"ruraq.dev/examples/schedule","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.897194209Z","Action":"pass","Package":"ruraq.dev/examples/schedule","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.93922518Z","Action":"start","Package":"ruraq.dev/examples/share"}
+{"Time":"2026-12-24T04:55:52.93941864Z","Action":"run","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share"}
+{"Time":"2026-12-24T04:55:52.939423828Z","Action":"output","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share","Output":"=== RUN   TestKernel_Share\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.939443011Z","Action":"output","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share","Output":"--- PASS: TestKernel_Share (0.07s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.939445765Z","Action":"pass","Package":"ruraq.dev/examples/share","Test":"TestKernel_Share","Elapsed":0.07}
+{"Time":"2026-12-24T04:55:52.939454526Z","Action":"output","Package":"ruraq.dev/examples/share","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.939457907Z","Action":"pass","Package":"ruraq.dev/examples/share","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.980391609Z","Action":"start","Package":"ruraq.dev/examples/steer"}
+{"Time":"2026-12-24T04:55:52.980541882Z","Action":"run","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer"}
+{"Time":"2026-12-24T04:55:52.980547426Z","Action":"output","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer","Output":"=== RUN   TestKernel_Steer\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.98056528Z","Action":"output","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer","Output":"--- PASS: TestKernel_Steer (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.980568253Z","Action":"pass","Package":"ruraq.dev/examples/steer","Test":"TestKernel_Steer","Elapsed":0}
+{"Time":"2026-12-24T04:55:52.980572978Z","Action":"output","Package":"ruraq.dev/examples/steer","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:52.980576386Z","Action":"pass","Package":"ruraq.dev/examples/steer","Elapsed":0}
+{"Time":"2026-12-24T04:55:53.021732935Z","Action":"start","Package":"ruraq.dev/examples/trace"}
+{"Time":"2026-12-24T04:55:53.021910695Z","Action":"run","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace"}
+{"Time":"2026-12-24T04:55:53.021918075Z","Action":"output","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace","Output":"=== RUN   TestKernel_Trace\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:53.021938208Z","Action":"output","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace","Output":"--- PASS: TestKernel_Trace (0.07s)\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:53.021940895Z","Action":"pass","Package":"ruraq.dev/examples/trace","Test":"TestKernel_Trace","Elapsed":0.07}
+{"Time":"2026-12-24T04:55:53.02194638Z","Action":"output","Package":"ruraq.dev/examples/trace","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-24T04:55:53.021949696Z","Action":"pass","Package":"ruraq.dev/examples/trace","Elapsed":0}
