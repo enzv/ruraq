@@ -654,27 +654,27 @@ func hasUserMapResources(resources map[string]mapResource) bool {
 
 func addObjectDataSectionMap(specs map[string]*ebpf.MapSpec, resources map[string]mapResource, section objectDataSection) error {
 	section = normalizeObjectDataSection(section)
-	if !validObjectDataSectionName(section.name) {
-		return FormatError("ruraq: unsupported compiler data section %q", section.name)
+	if !validObjectDataSectionName(section.Name) {
+		return FormatError("ruraq: unsupported compiler data section %q", section.Name)
 	}
-	data := section.data
-	if sectionSize(section) == 0 || section.noBits && len(data) != 0 || !section.noBits && uint64(len(data)) != sectionSize(section) {
-		return FormatError("ruraq: build %s: data section is empty", section.name)
+	data := section.Data
+	if sectionSize(section) == 0 || section.NoBits && len(data) != 0 || !section.NoBits && uint64(len(data)) != sectionSize(section) {
+		return FormatError("ruraq: build %s: data section is empty", section.Name)
 	}
 	if sectionSize(section) > uint64(^uint32(0)) {
-		return FormatError("ruraq: data section %s exceeds the BPF map value limit", section.name)
+		return FormatError("ruraq: data section %s exceeds the BPF map value limit", section.Name)
 	}
 	const readonlyProgram = uint32(1 << 7)
 	flags := uint32(0)
-	if strings.HasPrefix(section.name, ".rodata") {
+	if strings.HasPrefix(section.Name, ".rodata") {
 		flags = readonlyProgram
 	}
 	var contents []ebpf.MapKV
-	if !section.noBits {
+	if !section.NoBits {
 		contents = []ebpf.MapKV{{Key: uint32(0), Value: data}}
 	}
-	specs[section.name] = &ebpf.MapSpec{
-		Name:       section.name,
+	specs[section.Name] = &ebpf.MapSpec{
+		Name:       section.Name,
 		Type:       ebpf.Array,
 		KeySize:    4,
 		ValueSize:  uint32(sectionSize(section)),
@@ -682,8 +682,8 @@ func addObjectDataSectionMap(specs map[string]*ebpf.MapSpec, resources map[strin
 		Flags:      flags,
 		Contents:   contents,
 	}
-	resources[section.name] = mapResource{
-		name:        section.name,
+	resources[section.Name] = mapResource{
+		name:        section.Name,
 		dataSection: true,
 		kind:        ebpf.Array,
 		keySize:     4,
@@ -1330,7 +1330,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	var existingRodata *objectDataSection
 	var nonRodataGlobalSections []objectDataSection
 	for i := range globalSections {
-		if globalSections[i].name == ".rodata" {
+		if globalSections[i].Name == ".rodata" {
 			sec := globalSections[i]
 			existingRodata = &sec
 		} else {
@@ -1424,7 +1424,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			logger.Debug("pass done", "pass", "semantic", "entry", entry, "duration_ms", time.Since(analysisStarted).Milliseconds())
 		}
 	}
-	if globalData.hasUsedWritableGlobals() && !allowMaps {
+	if globalData.hasUsedGlobals() && !allowMaps {
 		global := firstUsedAnyGlobalIR(globalData.usedIR, compiler.sourcePackagePath)
 		if global != nil {
 			object := global.Object

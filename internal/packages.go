@@ -3553,7 +3553,7 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 		result.program.Instructions[index] = instruction
 	}
 	for index := range result.dataSections {
-		oldName := result.dataSections[index].name
+		oldName := result.dataSections[index].Name
 		if isGlobalDataSection(oldName) {
 			continue
 		}
@@ -3568,7 +3568,7 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 			resource.name = newName
 			result.mapResources[newName] = resource
 		}
-		result.dataSections[index].name = newName
+		result.dataSections[index].Name = newName
 		for instructionIndex := range result.program.Instructions {
 			instruction := result.program.Instructions[instructionIndex]
 			if instruction.Reference() == oldName {
@@ -3580,8 +3580,8 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 		result.functionSymbols[index] = replacements[symbol]
 	}
 	for index := range result.coreRelocations {
-		if replacement := replacements[result.coreRelocations[index].symbol]; replacement != "" {
-			result.coreRelocations[index].symbol = replacement
+		if replacement := replacements[result.coreRelocations[index].Symbol]; replacement != "" {
+			result.coreRelocations[index].Symbol = replacement
 		}
 	}
 	if result.btfSources != nil {
@@ -9244,7 +9244,7 @@ func deriveKernelParameterProofsIR(module *ModuleIR, analyses map[*FunctionIR]*f
 			if caller != nil && index < len(edge.Arguments) {
 				argument := edge.Caller.Value(edge.Arguments[index])
 				if pointer, ok := caller.pointerAtIR(argument, edge.CallSite); ok && pointer.kind == pointerKernel && pointer.kernel != nil {
-					if pointer.kernel.identifies(parameter.Type, module.SourcePackagePath) ||
+					if pointer.kernel.Identifies(parameter.Type, module.SourcePackagePath) ||
 						(isKernelInterfaceParam && pointer.kernel == &kernelFileProjection) {
 						state := caller.stateBeforeIR[edge.CallSite]
 						proof = kernelPointerProof{

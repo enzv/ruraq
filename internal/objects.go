@@ -347,7 +347,7 @@ const (
 
 func taskOwnershipKfuncIR(function objectCallee, packagePath string) string {
 	if function.Name == "" || function.PkgPath != packagePath || function.Signature == nil ||
-		function.Signature.Recv() == nil || !taskProjection.identifies(function.Signature.Recv().Type(), packagePath) ||
+		function.Signature.Recv() == nil || !taskProjection.Identifies(function.Signature.Recv().Type(), packagePath) ||
 		function.Signature.Params().Len() != 0 {
 		return ""
 	}
@@ -357,7 +357,7 @@ func taskOwnershipKfuncIR(function objectCallee, packagePath string) string {
 	}
 	results := function.Signature.Results()
 	switch {
-	case objectCallTargetName(function) == "Acquire" && results.Len() == 1 && taskProjection.identifies(results.At(0).Type(), packagePath):
+	case objectCallTargetName(function) == "Acquire" && results.Len() == 1 && taskProjection.Identifies(results.At(0).Type(), packagePath):
 		return res.acquireKfunc
 	case objectCallTargetName(function) == "Close" && results.Len() == 1 && isErrorType(results.At(0).Type()):
 		return res.releaseKfunc
@@ -1277,7 +1277,7 @@ func dynamicObjectKfuncBTFTypes() []btf.Type {
 }
 
 func taskOwnershipBTFTypes() []btf.Type {
-	task := &btf.Pointer{Target: taskProjection.root}
+	task := &btf.Pointer{Target: taskProjection.Root}
 	params := []btf.FuncParam{{Name: "p", Type: task}}
 	return []btf.Type{
 		&btf.Func{Name: taskAcquireKfunc, Type: &btf.FuncProto{Return: task, Params: params}, Linkage: btf.ExternFunc},

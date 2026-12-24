@@ -1276,11 +1276,11 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 			return nil, globalSourceErrorIR(sources, item.global, err.Error())
 		}
 		*variables = append(*variables, objectDataVariable{
-			name:     globalDataSymbolName(item.object, root.Types.Path()),
-			offset:   uint32(offset),
-			size:     uint32(item.size),
-			typeName: types.TypeString(item.object.Type(), func(pkg *types.Package) string { return pkg.Path() }),
-			typ:      variableType,
+			Name:     globalDataSymbolName(item.object, root.Types.Path()),
+			Offset:   uint32(offset),
+			Size:     uint32(item.size),
+			TypeName: types.TypeString(item.object.Type(), func(pkg *types.Package) string { return pkg.Path() }),
+			Type:     variableType,
 		})
 		if item.isSlice {
 			layout.rodataSlicesIR[item.global] = rodataSliceInfo{
@@ -1301,17 +1301,17 @@ func planGlobalDataIR(layout *globalLayout, module *ModuleIR, packageModified ma
 	}
 	if len(rodata) != 0 {
 		layout.sections = append(layout.sections, objectDataSection{
-			name: ".rodata", data: rodata, size: uint64(len(rodata)), align: uint64(rodataAlign), variables: rodataVariables,
+			Name: ".rodata", Data: rodata, Size: uint64(len(rodata)), Align: uint64(rodataAlign), Variables: rodataVariables,
 		})
 	}
 	if len(data) != 0 {
 		layout.sections = append(layout.sections, objectDataSection{
-			name: ".data", data: data, size: uint64(len(data)), writable: true, align: uint64(dataAlign), variables: dataVariables,
+			Name: ".data", Data: data, Size: uint64(len(data)), Writable: true, Align: uint64(dataAlign), Variables: dataVariables,
 		})
 	}
 	if len(bss) != 0 {
 		layout.sections = append(layout.sections, objectDataSection{
-			name: ".bss", size: uint64(len(bss)), writable: true, noBits: true, align: uint64(bssAlign), variables: bssVariables,
+			Name: ".bss", Size: uint64(len(bss)), Writable: true, NoBits: true, Align: uint64(bssAlign), Variables: bssVariables,
 		})
 	}
 	return layout, nil
@@ -2672,7 +2672,7 @@ func (layout *globalLayout) sectionsForUsedGlobals() []objectDataSection {
 	}
 	var sections []objectDataSection
 	for _, section := range layout.sections {
-		if usedSections[section.name] {
+		if usedSections[section.Name] {
 			sections = append(sections, section)
 		}
 	}
@@ -2685,18 +2685,6 @@ func (layout *globalLayout) hasUsedGlobals() bool {
 	}
 	for global := range layout.usedIR {
 		if location, ok := layout.locations[global]; ok && location.section != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func (layout *globalLayout) hasUsedWritableGlobals() bool {
-	if layout == nil {
-		return false
-	}
-	for global := range layout.usedIR {
-		if location, ok := layout.locations[global]; ok && location.section != "" && location.section != ".rodata" {
 			return true
 		}
 	}

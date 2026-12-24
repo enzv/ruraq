@@ -2329,7 +2329,7 @@ func semanticUnsafePointerConversionIR(source, destination types.Type) bool {
 
 func semanticMixedKernelProjectionPhiIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, packagePath string) bool {
 	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil ||
-		!taskProjection.identifies(phi.Type, packagePath) && !isKernelTypeProjectionType(phi.Type, packagePath) {
+		!taskProjection.Identifies(phi.Type, packagePath) && !isKernelTypeProjectionType(phi.Type, packagePath) {
 		return false
 	}
 	var hasKernel, hasOther bool
@@ -2376,7 +2376,7 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 	case IROpCall:
 		if value.Def.Call != nil {
 			if operation, ok := kernelOperationForExternal(value.Def.Call.ExternalFunction(), packagePath); ok &&
-				operation.result != nil && operation.result.identifies(value.Type, packagePath) {
+				operation.result != nil && operation.result.Identifies(value.Type, packagePath) {
 				return true, false
 			}
 		}
@@ -2467,7 +2467,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			pointer, proven := analysis.pointerAtIR(receiver, instruction)
 			state := analysis.stateBeforeIR[instruction]
 			if !proven || receiver == nil || pointer.kind != pointerKernel || pointer.kernel == nil ||
-				!pointer.trusted || !pointer.kernel.identifies(receiver.Type, packagePath) ||
+				!pointer.trusted || !pointer.kernel.Identifies(receiver.Type, packagePath) ||
 				!isNonNilValueIR(receiver, pointer, state) {
 				return semanticError(fset, instruction.Position, rejectProof, "kernel projection method requires a trusted, non-nil borrowed reference")
 			}
@@ -3011,7 +3011,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				pointer, proven := analysis.pointerAtIR(validatedArgument, instruction)
 				state := analysis.stateBeforeIR[instruction]
 				if !proven || pointer.kind != pointerKernel || pointer.kernel == nil || !pointer.trusted ||
-					!pointer.kernel.identifies(parameterType, "ruraq.dev") ||
+					!pointer.kernel.Identifies(parameterType, "ruraq.dev") ||
 					!isNonNilValueIR(validatedArgument, pointer, state) {
 					return FormatError("task projection argument requires a trusted, non-nil borrowed reference")
 				}
@@ -3052,7 +3052,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 }
 
 func semanticIsTaskProjectionPointer(typ types.Type) bool {
-	return taskProjection.identifies(typ, "ruraq.dev")
+	return taskProjection.Identifies(typ, "ruraq.dev")
 }
 
 func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool) (dynamicSliceProofIR, bool) {

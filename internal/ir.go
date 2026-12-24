@@ -7680,7 +7680,7 @@ func isKnownFalseBoolGlobalIR(g *GlobalIR, globalData *globalLayout) bool {
 	if globalData != nil && globalData.locations != nil {
 		if addr, ok := globalData.locations[g]; ok && addr.section == ".rodata" && addr.size == 1 && addr.offset >= 0 {
 			for _, sec := range globalData.sections {
-				if sec.name == ".rodata" && addr.offset < int64(len(sec.data)) && sec.data[addr.offset] == 0 {
+				if sec.Name == ".rodata" && addr.offset < int64(len(sec.Data)) && sec.Data[addr.offset] == 0 {
 					return true
 				}
 			}

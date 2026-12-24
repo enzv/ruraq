@@ -58,10 +58,10 @@ func kernelOperationForExternal(function *ExternalFunc, packagePath string) (ker
 	result := function.Signature.Results().At(0).Type()
 	receiver := function.Signature.Recv()
 	switch {
-	case function.Name == "Task" && receiver != nil && isContextType(receiver.Type(), packagePath, "taskContext") && taskProjection.identifies(result, packagePath):
+	case function.Name == "Task" && receiver != nil && isContextType(receiver.Type(), packagePath, "taskContext") && taskProjection.Identifies(result, packagePath):
 		return kernelOperation{helper: asm.FnGetCurrentTaskBtf, result: &taskProjection, trusted: true, contextReceiver: true}, true
-	case function.Name == "Registers" && receiver != nil && taskProjection.identifies(receiver.Type(), packagePath) &&
-		registersProjection.identifies(result, packagePath):
+	case function.Name == "Registers" && receiver != nil && taskProjection.Identifies(receiver.Type(), packagePath) &&
+		registersProjection.Identifies(result, packagePath):
 		return kernelOperation{helper: asm.FnTaskPtRegs, receiver: &taskProjection, result: &registersProjection, trusted: true}, true
 	default:
 		return kernelOperation{}, false
@@ -107,7 +107,7 @@ func (b *backend) lowerNetfilterPacketLen(call *InstructionIR) error {
 		return err
 	}
 	b.loadNetfilterSKB(asm.R1)
-	b.emitCoreFieldLoad(asm.R0, asm.R1, netfilterPacketProjection.root, 0, asm.Word)
+	b.emitCoreFieldLoad(asm.R0, asm.R1, netfilterPacketProjection.Root, 0, asm.Word)
 	b.normalize(asm.R0, types.Typ[types.Uint32])
 	return b.storeIntrinsicCall(call, asm.R0)
 }
@@ -292,7 +292,7 @@ func validateKernelHelperLicense(instructions asm.Instructions, relocations []co
 		return nil
 	}
 	for _, relocation := range relocations {
-		if relocation.targetType == netfilterPacketProjection.root {
+		if relocation.TargetType == netfilterPacketProjection.Root {
 			return FormatError("Netfilter kernel packet reads require a GPL-compatible BPF object license")
 		}
 	}
@@ -330,7 +330,7 @@ func (b *backend) lowerKernelOperation(call *InstructionIR, operation kernelOper
 		b.mark(label)
 		b.emit(asm.LoadMem(asm.R0, asm.R1, int16(member.Offset.Bytes()), asm.DWord))
 		b.coreRelocations = append(b.coreRelocations, coreRelocation{
-			symbol: label, accessor: "0:0", kind: coreFieldByteOffset, targetType: operation.context,
+			Symbol: label, Accessor: "0:0", Kind: coreFieldByteOffset, TargetType: operation.context,
 		})
 		return b.storeIntrinsicCall(call, asm.R0)
 	}
@@ -363,14 +363,14 @@ func (b *backend) lowerKernelFieldExists(call *InstructionIR) error {
 	if err != nil {
 		placeholder := &btf.Int{Name: "uint8", Size: 1, Encoding: btf.Unsigned}
 		if strings.Contains(fieldPath, ".") {
-			if err := insertKernelBTFPath(projection.root, fieldPath, placeholder, projection.root.Size); err != nil {
+			if err := insertKernelBTFPath(projection.Root, fieldPath, placeholder, projection.Root.Size); err != nil {
 				return err
 			}
 		} else {
-			projection.root.Members = append(projection.root.Members, btf.Member{
-				Name: fieldPath, Type: placeholder, Offset: btf.Bits(projection.root.Size * 8),
+			projection.Root.Members = append(projection.Root.Members, btf.Member{
+				Name: fieldPath, Type: placeholder, Offset: btf.Bits(projection.Root.Size * 8),
 			})
-			projection.root.Size++
+			projection.Root.Size++
 		}
 		accessor, err = kernelProjectionFieldAccessor(projection, fieldPath)
 		if err != nil {
@@ -380,8 +380,8 @@ func (b *backend) lowerKernelFieldExists(call *InstructionIR) error {
 	label := b.valueLabelIR(call.ID, "core_field_exists")
 	b.emit(asm.Mov.Imm(asm.R0, 1).WithSymbol(label))
 	b.coreRelocations = append(b.coreRelocations, coreRelocation{
-		symbol: label, accessor: accessor, kind: coreFieldExists,
-		targetType: projection.root, validateTarget: true,
+		Symbol: label, Accessor: accessor, Kind: coreFieldExists,
+		TargetType: projection.Root, ValidateTarget: true,
 	})
 	return b.storeIntrinsicCall(call, asm.R0)
 }
@@ -2548,11 +2548,11 @@ func resolveFileReaderBTFLayout(spec *btf.Spec) (*fileReaderBTFLayout, error) {
 		return nil, FormatError("reference kernel BTF struct bpf_dynptr has size %d, want 16", dynptrStruct.Size)
 	}
 	requiredRelocs := []coreRelocation{
-		{kind: coreFieldByteOffset, targetType: binaryParametersProjection.root, accessor: "0:0"},
-		{kind: coreFieldByteOffset, targetType: kernelFileProjection.root, accessor: "0:0"},
-		{kind: coreFieldByteOffset, targetType: kernelFileProjection.root, accessor: "0:1"},
-		{kind: coreFieldByteOffset, targetType: kernelInodeProjection.root, accessor: "0:0"},
-		{kind: coreFieldByteOffset, targetType: kernelInodeProjection.root, accessor: "0:1"},
+		{Kind: coreFieldByteOffset, TargetType: binaryParametersProjection.Root, Accessor: "0:0"},
+		{Kind: coreFieldByteOffset, TargetType: kernelFileProjection.Root, Accessor: "0:0"},
+		{Kind: coreFieldByteOffset, TargetType: kernelFileProjection.Root, Accessor: "0:1"},
+		{Kind: coreFieldByteOffset, TargetType: kernelInodeProjection.Root, Accessor: "0:0"},
+		{Kind: coreFieldByteOffset, TargetType: kernelInodeProjection.Root, Accessor: "0:1"},
 	}
 	if err := validateKernelProjectionTypes(requiredRelocs, spec); err != nil {
 		return nil, err

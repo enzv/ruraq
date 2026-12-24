@@ -2779,12 +2779,12 @@ func (compilation *slogCompilation) addResources(resources map[string]mapResourc
 	}
 	compilation.dataSections = []objectDataSection{
 		{
-			name: ".rodata.slog", data: make([]byte, 4), size: 4, align: 4,
-			variables: []objectDataVariable{{name: "ruraq_slog_level", offset: 0, size: 4, typeName: "int32", typ: levelType}},
+			Name: ".rodata.slog", Data: make([]byte, 4), Size: 4, Align: 4,
+			Variables: []objectDataVariable{{Name: "ruraq_slog_level", Offset: 0, Size: 4, TypeName: "int32", Type: levelType}},
 		},
 		{
-			name: ".bss", size: 8, align: 8, writable: true, noBits: true,
-			variables: []objectDataVariable{{name: "ruraq_slog_dropped", offset: 0, size: 8, typeName: "uint64", typ: droppedType}},
+			Name: ".bss", Size: 8, Align: 8, Writable: true, NoBits: true,
+			Variables: []objectDataVariable{{Name: "ruraq_slog_dropped", Offset: 0, Size: 8, TypeName: "uint64", Type: droppedType}},
 		},
 	}
 	return nil
@@ -2796,7 +2796,7 @@ func (compilation *slogCompilation) mergeDataSections(sections []objectDataSecti
 	}
 	merged := append([]objectDataSection(nil), sections...)
 	for _, synthetic := range compilation.dataSections {
-		if synthetic.name == ".rodata.slog" {
+		if synthetic.Name == ".rodata.slog" {
 			if compilation.levelOffset != 0 {
 				return nil, FormatError("log/slog level variable has an invalid section offset")
 			}
@@ -2805,7 +2805,7 @@ func (compilation *slogCompilation) mergeDataSections(sections []objectDataSecti
 		}
 		index := -1
 		for candidate := range merged {
-			if merged[candidate].name == synthetic.name {
+			if merged[candidate].Name == synthetic.Name {
 				index = candidate
 				break
 			}
@@ -2815,39 +2815,39 @@ func (compilation *slogCompilation) mergeDataSections(sections []objectDataSecti
 			continue
 		}
 		section := &merged[index]
-		if section.noBits != synthetic.noBits || section.noBits && len(section.data) != 0 {
-			return nil, FormatError("log/slog cannot share incompatible %s data section", synthetic.name)
+		if section.NoBits != synthetic.NoBits || section.NoBits && len(section.Data) != 0 {
+			return nil, FormatError("log/slog cannot share incompatible %s data section", synthetic.Name)
 		}
-		align := max(uint64(1), synthetic.align)
+		align := max(uint64(1), synthetic.Align)
 		offset := alignDataSize(sectionSize(*section), align)
 		if offset > uint64(^uint32(0)) || sectionSize(synthetic) > uint64(^uint32(0))-offset {
-			return nil, FormatError("log/slog %s variables exceed the data section size limit", synthetic.name)
+			return nil, FormatError("log/slog %s variables exceed the data section size limit", synthetic.Name)
 		}
-		if !section.noBits {
-			section.data = append(section.data, make([]byte, int(offset)-len(section.data))...)
-			section.data = append(section.data, synthetic.data...)
+		if !section.NoBits {
+			section.Data = append(section.Data, make([]byte, int(offset)-len(section.Data))...)
+			section.Data = append(section.Data, synthetic.Data...)
 		}
-		section.size = offset + sectionSize(synthetic)
-		section.align = max(section.align, align)
-		section.writable = section.writable || synthetic.writable
-		for _, variable := range synthetic.variables {
-			variable.offset += uint32(offset)
-			section.variables = append(section.variables, variable)
-			switch variable.name {
+		section.Size = offset + sectionSize(synthetic)
+		section.Align = max(section.Align, align)
+		section.Writable = section.Writable || synthetic.Writable
+		for _, variable := range synthetic.Variables {
+			variable.Offset += uint32(offset)
+			section.Variables = append(section.Variables, variable)
+			switch variable.Name {
 			case "ruraq_slog_level":
-				compilation.levelOffset = variable.offset
+				compilation.levelOffset = variable.Offset
 			case "ruraq_slog_dropped":
-				compilation.droppedOffset = variable.offset
+				compilation.droppedOffset = variable.Offset
 			}
 		}
 	}
 	for _, section := range merged {
-		for _, variable := range section.variables {
-			switch variable.name {
+		for _, variable := range section.Variables {
+			switch variable.Name {
 			case "ruraq_slog_level":
-				compilation.levelOffset = variable.offset
+				compilation.levelOffset = variable.Offset
 			case "ruraq_slog_dropped":
-				compilation.droppedOffset = variable.offset
+				compilation.droppedOffset = variable.Offset
 			}
 		}
 	}
@@ -3840,7 +3840,7 @@ func (b *backend) lowerUnixPtraceRegsPC(call *InstructionIR) error {
 	if !b.coreEnabled {
 		return FormatError("unix.PtraceRegs.PC requires CO-RE")
 	}
-	b.emitCoreFieldLoad(asm.R0, asm.R1, registersProjection.root, 0, asm.DWord)
+	b.emitCoreFieldLoad(asm.R0, asm.R1, registersProjection.Root, 0, asm.DWord)
 	return b.storeIR(call.ID, asm.R0)
 }
 

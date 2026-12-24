@@ -5,6 +5,7 @@ package internal
 
 import (
 	"encoding/binary"
+	"go/token"
 	"go/types"
 	"io"
 	"log/slog"
@@ -152,73 +153,268 @@ func pointerRegAttr(class VerifierPointerClass, off int32, offsetKnown bool, ali
 }
 
 type (
-	ELFSectionInfo = obj.SectionInfo
-	ELFProgramInfo = obj.ProgramInfo
-	ELFMapInfo     = obj.MapInfo
-	ELFInspection  = obj.Inspection
-	SlogNote       = obj.SlogNote
-	SlogField      = obj.SlogField
-	SlogSite       = obj.SlogSite
-	rodataBuilder  = obj.RodataBuilder
+	ELFSectionInfo     = obj.SectionInfo
+	ELFProgramInfo     = obj.ProgramInfo
+	ELFMapInfo         = obj.MapInfo
+	ELFInspection      = obj.Inspection
+	SlogNote           = obj.SlogNote
+	SlogField          = obj.SlogField
+	SlogSite           = obj.SlogSite
+	rodataBuilder      = obj.RodataBuilder
+	coreRelocation     = obj.CORERelocation
+	kernelProjection   = obj.KernelProjection
+	btfSourceLocation  = obj.SourceLocation
+	objectDataSection  = obj.DataSection
+	objectDataVariable = obj.DataVariable
+	objectFunction     = obj.Function
+	objectRelocation   = obj.Relocation
 )
+
+const (
+	coreFieldByteOffset = obj.COREFieldByteOffset
+	coreFieldByteSize   = obj.COREFieldByteSize
+	coreFieldExists     = obj.COREFieldExists
+	coreFieldSigned     = obj.COREFieldSigned
+	coreFieldLShiftU64  = obj.COREFieldLShiftU64
+	coreFieldRShiftU64  = obj.COREFieldRShiftU64
+	coreTypeIDLocal     = obj.CORETypeIDLocal
+	coreTypeIDTarget    = obj.CORETypeIDTarget
+	coreTypeExists      = obj.CORETypeExists
+	coreTypeSize        = obj.CORETypeSize
+	coreEnumValueExists = obj.COREEnumValueExists
+	coreEnumValueValue  = obj.COREEnumValueValue
+	coreTypeMatches     = obj.CORETypeMatches
+
+	structOpsLinkSection = obj.StructOpsLinkSection
+	structOpsMapName     = obj.StructOpsMapName
+	slogNoteSection      = obj.SlogNoteSection
+
+	bpfFlagSleepable         uint32 = 0x10
+	bpfFlagXDPHasFrags       uint32 = 0x20
+	bpfFlagLink              uint32 = obj.BPFFlagLink
+	bpfMapUpdateAny          int32  = 0
+	bpfMapUpdateNoExist      int32  = 1
+	bpfLocalStorageGetCreate int32  = 1
+
+	linuxAFInet4       = 2
+	linuxAFInet6       = 10
+	linuxSockDgram     = 2
+	linuxIPProtoUDP    = 17
+	linuxEtherTypeIP   = 0x0800
+	linuxErrnoEIO      = 5
+	linuxErrnoEBADF    = 9
+	linuxErrnoEFAULT   = 14
+	linuxErrnoEEXIST   = 17
+	linuxErrnoEINVAL   = 22
+	linuxErrnoEMSGSIZE = 90
+)
+
+var (
+	taskProjection             = obj.TaskProjection
+	registersProjection        = obj.RegistersProjection
+	netfilterPacketProjection  = obj.NetfilterPacketProjection
+	netfilterContextBTF        = obj.NetfilterContextBTF
+	kernelInodeProjection      = obj.KernelInodeProjection
+	kernelFileProjection       = obj.KernelFileProjection
+	binaryParametersProjection = obj.BinaryParametersProjection
+)
+
+type objectProgram struct {
+	program         *ebpf.ProgramSpec
+	contract        *programContract
+	functionSymbols []string
+	dataSections    []objectDataSection
+	includeBTF      bool
+	coreRelocations []coreRelocation
+	btfTypes        []btf.Type
+	btfSources      map[string]btfSourceLocation
+	structOps       *btf.Struct
+	slogSites       []SlogSite
+}
+
+func toObjProgram(item objectProgram) obj.Program {
+	table := ""
+	if item.contract != nil {
+		table = item.contract.target.table
+	}
+	return obj.Program{
+		Program:         item.program,
+		HasContract:     item.contract != nil,
+		StructOpsTable:  table,
+		FunctionSymbols: item.functionSymbols,
+		DataSections:    item.dataSections,
+		IncludeBTF:      item.includeBTF,
+		CORERelocations: item.coreRelocations,
+		BTFTypes:        item.btfTypes,
+		BTFSources:      item.btfSources,
+		StructOps:       item.structOps,
+		SlogSites:       item.slogSites,
+	}
+}
+
+func toObjMapDescriptor(r mapResource) obj.MapDescriptor {
+	var inner *obj.MapDescriptor
+	if r.innerMap != nil {
+		d := toObjMapDescriptor(*r.innerMap)
+		inner = &d
+	}
+	return obj.MapDescriptor{
+		Name:           r.name,
+		Kind:           r.kind,
+		KeyType:        r.keyType,
+		ValueType:      r.valueType,
+		Sizes:          r.sizes,
+		KeyBTF:         r.keyBTF,
+		ValueBTF:       r.valueBTF,
+		MaxEntries:     r.maxEntries,
+		MapFlags:       r.mapFlags,
+		MapExtra:       r.mapExtra,
+		DataSection:    r.dataSection,
+		OmitBTFKey:     r.omitBTFKey,
+		OmitBTFValue:   r.omitBTFValue,
+		OmitMaxEntries: r.omitMaxEntries,
+		InnerMap:       inner,
+	}
+}
+
+func toObjMapDescriptors(resources map[string]mapResource) map[string]obj.MapDescriptor {
+	if resources == nil {
+		return nil
+	}
+	out := make(map[string]obj.MapDescriptor, len(resources))
+	for name, r := range resources {
+		out[name] = toObjMapDescriptor(r)
+	}
+	return out
+}
+
+func writeELFObject(program *ebpf.ProgramSpec, contract *programContract, functionSymbols []string, maps map[string]*ebpf.MapSpec, mapResources map[string]mapResource, dataSections []objectDataSection, byteOrder binary.ByteOrder, includeBTF bool, coreRelocations []coreRelocation, btfTypes []btf.Type, btfSources map[string]btfSourceLocation, sourcePackagePath string, structOps *btf.Struct, slogSiteLists ...[]SlogSite) ([]byte, error) {
+	table := ""
+	if contract != nil {
+		table = contract.target.table
+	}
+	return obj.WriteELFObject(program, contract != nil, table, functionSymbols, maps, toObjMapDescriptors(mapResources), dataSections, byteOrder, includeBTF, coreRelocations, btfTypes, btfSources, sourcePackagePath, structOps, slogSiteLists...)
+}
+
+func writeELFPrograms(programs []objectProgram, maps map[string]*ebpf.MapSpec, mapResources map[string]mapResource, byteOrder binary.ByteOrder, includeBTF bool, sourcePackagePath string) ([]byte, error) {
+	converted := make([]obj.Program, len(programs))
+	for i, p := range programs {
+		converted[i] = toObjProgram(p)
+	}
+	return obj.WriteELFPrograms(converted, maps, toObjMapDescriptors(mapResources), byteOrder, includeBTF, sourcePackagePath)
+}
+
+func marshalObjectFunction(function objectFunction, functionIndexes map[string]uint32, functionValues map[string]uint64, mapSymbols, dataSymbols, kfuncSymbols map[string]uint32, entrySymbol string, sectionOffset uint64, byteOrder binary.ByteOrder) ([]byte, []objectRelocation, error) {
+	return obj.MarshalObjectFunction(function, functionIndexes, functionValues, mapSymbols, dataSymbols, kfuncSymbols, entrySymbol, sectionOffset, byteOrder)
+}
+
+func restoreArenaAddressSpaceCasts(code asm.Instructions, encoded []byte, byteOrder binary.ByteOrder) error {
+	return obj.RestoreArenaAddressSpaceCasts(code, encoded, byteOrder)
+}
+
+func sourceLocationForBTF(function *FunctionIR, fileSet *token.FileSet) (btfSourceLocation, error) {
+	if function == nil {
+		return btfSourceLocation{}, FormatError("function has no source position for BTF line info")
+	}
+	return obj.SourceLocationForPos(function.Pos, function.PkgPath, fileSet)
+}
+
+func functionBTFMetadataWithLayout(function *FunctionIR, sourcePackagePath string, sizes types.Sizes, entry bool, plannedLayout *CallLayout) (*btf.Func, error) {
+	if function == nil || function.Signature == nil || function.Name == "" {
+		return nil, FormatError("cannot describe an unnamed or untyped BPF function in BTF")
+	}
+	sig := obj.FuncSignature{Name: function.Name}
+	if !entry {
+		if plannedLayout == nil {
+			return nil, FormatError("BPF function ABI is missing from the pre-codegen resource plan")
+		}
+		if plannedLayout.Kind == FrameABI {
+			sig.FrameABI = true
+			sig.ArgsFrameType = plannedLayout.Arguments.Type
+			sig.HasResultFrame = plannedLayout.HasResults
+			sig.ResultFrameType = plannedLayout.Results.Type
+			return obj.FunctionBTFMetadata(sig, sourcePackagePath, sizes)
+		}
+	}
+	if resultType, indirect := subprogramIndirectResultType(function.Signature); indirect {
+		sig.IndirectResult = resultType
+	}
+	if receiver := function.Signature.Recv(); receiver != nil {
+		sig.Params = append(sig.Params, obj.FuncParam{Name: receiver.Name(), Type: receiver.Type()})
+	}
+	for index := range function.Signature.Params().Len() {
+		p := function.Signature.Params().At(index)
+		sig.Params = append(sig.Params, obj.FuncParam{Name: p.Name(), Type: p.Type()})
+	}
+	if !subprogramUsesIndirectResult(function.Signature) && function.Signature.Results().Len() == 1 {
+		sig.Result = function.Signature.Results().At(0).Type()
+	}
+	return obj.FunctionBTFMetadata(sig, sourcePackagePath, sizes)
+}
+
+func uapiContextFieldLayout(fieldPath string) (contextFieldRead, bool) {
+	member, offset, size, ok := obj.UAPIContextFieldLayout(fieldPath)
+	if !ok {
+		return contextFieldRead{}, false
+	}
+	return contextFieldRead{member: member, offset: offset, size: asmSize(size), path: fieldPath}, true
+}
+
+func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
+	return obj.BTFTypeForGo(typ, sourcePackagePath, sizes)
+}
+
+func namedContextType(typ *types.Named, sourcePackagePath string) bool {
+	return obj.NamedContextType(typ, sourcePackagePath)
+}
+
+func insertKernelBTFPath(root *btf.Struct, fieldPath string, leaf btf.Type, rootOffset uint32) error {
+	return obj.InsertKernelBTFPath(root, fieldPath, leaf, rootOffset)
+}
+
+func kernelTypeRootName(typ types.Type, packagePath string) (string, bool) {
+	return obj.KernelTypeRootName(typ, packagePath)
+}
+
+func isKernelTypeMarker(typ types.Type, packagePath string) bool {
+	return obj.IsKernelTypeMarker(typ, packagePath)
+}
+
+func kernelProjectionFromGoType(typ types.Type, packagePath string, sizes types.Sizes) (*kernelProjection, error) {
+	return obj.KernelProjectionFromGoType(typ, packagePath, sizes)
+}
+
+func resolveKernelProjectionFromReference(projection *kernelProjection, reference btf.Type) error {
+	return obj.ResolveKernelProjectionFromReference(projection, reference)
+}
+
+func kernelProjectionFieldAccessor(projection *kernelProjection, fieldPath string) (string, error) {
+	return obj.KernelProjectionFieldAccessor(projection, fieldPath)
+}
+
+func validateKernelProjectionTypes(relocations []coreRelocation, reference *btf.Spec) error {
+	return obj.ValidateKernelProjectionTypes(relocations, reference)
+}
 
 func InspectELF(object []byte) (ELFInspection, error) { return obj.Inspect(object) }
 
 func ParseSlogSites(object []byte) ([]SlogSite, error) { return obj.ParseSlogSites(object) }
 
-func equalSlogSite(left, right SlogSite) bool { return obj.EqualSlogSite(left, right) }
-
-func encodeSlogNote(sites []SlogSite, byteOrder binary.ByteOrder) ([]byte, error) {
-	return obj.EncodeSlogNote(sites, byteOrder)
-}
-
 func newRodataBuilder(existing *objectDataSection) *rodataBuilder {
-	if existing == nil {
-		return obj.NewRodataBuilder(nil)
-	}
-	ds := toObjDataSection(*existing)
-	return obj.NewRodataBuilder(&ds)
-}
-
-func toObjDataSection(s objectDataSection) obj.DataSection {
-	vars := make([]obj.DataVariable, len(s.variables))
-	for i, v := range s.variables {
-		vars[i] = obj.DataVariable{Name: v.name, Offset: v.offset, Size: v.size, TypeName: v.typeName, Type: v.typ}
-	}
-	return obj.DataSection{
-		Name:      s.name,
-		Data:      s.data,
-		Size:      s.size,
-		Writable:  s.writable,
-		NoBits:    s.noBits,
-		Align:     s.align,
-		Variables: vars,
-	}
-}
-
-func fromObjDataSection(s obj.DataSection) objectDataSection {
-	vars := make([]objectDataVariable, len(s.Variables))
-	for i, v := range s.Variables {
-		vars[i] = objectDataVariable{name: v.Name, offset: v.Offset, size: v.Size, typeName: v.TypeName, typ: v.Type}
-	}
-	return objectDataSection{
-		name:      s.Name,
-		data:      s.Data,
-		size:      s.Size,
-		writable:  s.Writable,
-		noBits:    s.NoBits,
-		align:     s.Align,
-		variables: vars,
-	}
+	return obj.NewRodataBuilder(existing)
 }
 
 func rodataBuilderSection(b *rodataBuilder) (objectDataSection, bool) {
-	sec, ok := b.Section()
-	if !ok {
-		return objectDataSection{}, false
-	}
-	return fromObjDataSection(sec), true
+	return b.Section()
 }
+
+func normalizeObjectDataSection(section objectDataSection) objectDataSection {
+	return obj.NormalizeDataSection(section)
+}
+
+func validObjectDataSectionName(name string) bool { return obj.ValidDataSectionName(name) }
+
+func sectionSize(section objectDataSection) uint64 { return obj.SectionSize(section) }
 
 func rodataScalarElementSize(typ types.Type) (uint8, bool) {
 	return obj.RodataScalarElementSize(typ)

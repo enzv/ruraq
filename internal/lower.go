@@ -2775,8 +2775,8 @@ func (b *backend) lower() (asm.Instructions, error) {
 	}
 	coreSymbols := make(map[string]bool, len(b.coreRelocations))
 	for _, rel := range b.coreRelocations {
-		if rel.symbol != "" {
-			coreSymbols[rel.symbol] = true
+		if rel.Symbol != "" {
+			coreSymbols[rel.Symbol] = true
 		}
 	}
 	initRegs := initialVerifyRegsForContract(b.entry, b.contract.kind)
@@ -5146,11 +5146,11 @@ func (b *backend) resolveCoreRelocationSymbols() error {
 	}
 	for index := range b.coreRelocations {
 		relocation := &b.coreRelocations[index]
-		if alias, ok := b.symbolAliases[relocation.symbol]; ok {
-			relocation.symbol = alias
+		if alias, ok := b.symbolAliases[relocation.Symbol]; ok {
+			relocation.Symbol = alias
 		}
-		if _, ok := symbols[relocation.symbol]; !ok {
-			return FormatError("ruraq: CO-RE relocation label %q has no emitted instruction", relocation.symbol)
+		if _, ok := symbols[relocation.Symbol]; !ok {
+			return FormatError("ruraq: CO-RE relocation label %q has no emitted instruction", relocation.Symbol)
 		}
 	}
 	return nil
@@ -6892,10 +6892,10 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 		b.mark(label)
 		b.emit(asm.LoadImm(registers[0], 0, asm.DWord))
 		b.coreRelocations = append(b.coreRelocations, coreRelocation{
-			symbol:     label,
-			accessor:   "0",
-			kind:       coreTypeIDLocal,
-			targetType: operation.BTF,
+			Symbol:     label,
+			Accessor:   "0",
+			Kind:       coreTypeIDLocal,
+			TargetType: operation.BTF,
 		})
 		b.emit(asm.Mov.Imm(registers[1], 0), kfuncCall("bpf_obj_new_impl"))
 		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
@@ -7149,7 +7149,7 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 	b.emit(asm.StoreImm(asm.R10, b.ksockScratch+8, 0, asm.DWord))
 	b.mark(typeID)
 	b.emit(asm.LoadImm(asm.R1, 0, asm.DWord))
-	b.coreRelocations = append(b.coreRelocations, coreRelocation{symbol: typeID, accessor: "0", kind: coreTypeIDLocal, targetType: op.BTF})
+	b.coreRelocations = append(b.coreRelocations, coreRelocation{Symbol: typeID, Accessor: "0", Kind: coreTypeIDLocal, TargetType: op.BTF})
 	b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_new_impl"), asm.JEq.Imm(asm.R0, 0, unavailable), asm.StoreMem(asm.R10, b.ksockScratch+8, asm.R0, asm.DWord))
 	// Copy initialized value from the local *T allocation into the newly allocated kernel object.
 	if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
@@ -7511,10 +7511,10 @@ func (b *backend) emitCoreFieldLoad(dst, src asm.Register, root *btf.Struct, mem
 	b.mark(label)
 	b.emit(asm.LoadMem(dst, src, int16(root.Members[memberIndex].Offset.Bytes()), size))
 	b.coreRelocations = append(b.coreRelocations, coreRelocation{
-		symbol:     label,
-		accessor:   fmt.Sprintf("0:%d", memberIndex),
-		kind:       coreFieldByteOffset,
-		targetType: root,
+		Symbol:     label,
+		Accessor:   fmt.Sprintf("0:%d", memberIndex),
+		Kind:       coreFieldByteOffset,
+		TargetType: root,
 	})
 }
 
@@ -7528,7 +7528,7 @@ func (b *backend) lowerBinaryParametersFileIR(call *InstructionIR) error {
 		return err
 	}
 	b.emit(asm.JEq.Imm(asm.R1, 0, nilLabel))
-	b.emitCoreFieldLoad(asm.R0, asm.R1, binaryParametersProjection.root, 0, asm.DWord)
+	b.emitCoreFieldLoad(asm.R0, asm.R1, binaryParametersProjection.Root, 0, asm.DWord)
 	b.emit(asm.Ja.Label(doneLabel))
 	b.mark(nilLabel)
 	b.emit(asm.Mov.Imm(asm.R0, 0))
@@ -7582,7 +7582,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		return err
 	}
 	b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
-	b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.root, 0, asm.DWord)
+	b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.Root, 0, asm.DWord)
 	b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
 
 	// 3. Validate destination slice length; zero-length reads return (0, nil).
@@ -7616,26 +7616,26 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 			return err
 		}
 		b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
-		b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.root, 0, asm.DWord)
+		b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.Root, 0, asm.DWord)
 		b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
 
-		b.emitCoreFieldLoad(asm.R2, asm.R1, kernelFileProjection.root, 0, asm.Word)
+		b.emitCoreFieldLoad(asm.R2, asm.R1, kernelFileProjection.Root, 0, asm.Word)
 		b.emit(
 			asm.And.Imm(asm.R2, fmodeReadAndCanRead),
 			asm.JNE.Imm(asm.R2, fmodeReadAndCanRead, failEBADF),
 		)
 
-		b.emitCoreFieldLoad(asm.R3, asm.R1, kernelFileProjection.root, 1, asm.DWord)
+		b.emitCoreFieldLoad(asm.R3, asm.R1, kernelFileProjection.Root, 1, asm.DWord)
 		b.emit(asm.JEq.Imm(asm.R3, 0, failEIO))
 
-		b.emitCoreFieldLoad(asm.R2, asm.R3, kernelInodeProjection.root, 0, asm.Half)
+		b.emitCoreFieldLoad(asm.R2, asm.R3, kernelInodeProjection.Root, 0, asm.Half)
 		b.emit(
 			asm.And.Imm(asm.R2, sIfmtMask),
 			asm.JNE.Imm(asm.R2, sIfregVal, failEINVAL),
 		)
 
 		// 6. Compute bounded read amount against signed 64-bit inode.i_size.
-		b.emitCoreFieldLoad(asm.R4, asm.R3, kernelInodeProjection.root, 1, asm.DWord)
+		b.emitCoreFieldLoad(asm.R4, asm.R3, kernelInodeProjection.Root, 1, asm.DWord)
 		b.emit(
 			asm.JSLT.Imm(asm.R4, 0, failEIO),
 			asm.LoadMem(asm.R5, asm.R10, scratchOff, asm.DWord),

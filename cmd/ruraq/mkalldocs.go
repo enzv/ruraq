@@ -224,8 +224,8 @@ var specSections = []specSection{
 		Sources: []specSource{
 			{File: "internal/ir.go"},
 			{File: "internal/regalloc.go"},
-			{File: "internal/object.go"},
-			{File: "internal/btf.go"},
+			{File: "internal/obj/elf.go"},
+			{File: "internal/obj/btf.go"},
 		},
 	},
 	{
@@ -587,9 +587,37 @@ type headingSlice struct {
 }
 
 func renderSpecSections(root string) ([]renderedSpecSection, []specTOCEntry, error) {
-	internalSymbols, internalMethods, err := collectPackageSymbols(filepath.Join(root, "internal"))
-	if err != nil {
-		return nil, nil, err
+	internalSymbols := make(map[string]bool)
+	internalMethods := make(map[string]map[string]bool)
+	pkgDirs := []string{
+		filepath.Join(root, "internal"),
+		filepath.Join(root, "internal", "diag"),
+		filepath.Join(root, "internal", "isa"),
+		filepath.Join(root, "internal", "obj"),
+		filepath.Join(root, "internal", "mir"),
+		filepath.Join(root, "internal", "loader"),
+		filepath.Join(root, "internal", "check"),
+		filepath.Join(root, "internal", "bpf"),
+	}
+	for _, dir := range pkgDirs {
+		if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
+			continue
+		}
+		syms, meths, err := collectPackageSymbols(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		for name := range syms {
+			internalSymbols[name] = true
+		}
+		for recv, mset := range meths {
+			if internalMethods[recv] == nil {
+				internalMethods[recv] = make(map[string]bool)
+			}
+			for m := range mset {
+				internalMethods[recv][m] = true
+			}
+		}
 	}
 	docParser := comment.Parser{
 		LookupPackage: docPackagePath,

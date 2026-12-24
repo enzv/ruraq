@@ -213,7 +213,7 @@ func TestMarshalArenaAddressSpaceCast(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			instructions, _, err := marshalObjectFunction(
-				objectFunction{instructions: asm.Instructions{
+				objectFunction{Instructions: asm.Instructions{
 					asm.LoadImm(asm.R0, 1<<40, asm.DWord),
 					arenaAddressSpaceCast(asm.R1),
 				}},

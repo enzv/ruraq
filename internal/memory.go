@@ -59,7 +59,7 @@ func planKernelFieldAccessIR(address *InstructionIR, projection *kernelProjectio
 }
 
 func planKernelFieldAccessForType(addressType types.Type, fieldIndex int, projection *kernelProjection, packagePath string) (kernelFieldAccess, error) {
-	if projection == nil || !projection.identifies(addressType, packagePath) {
+	if projection == nil || !projection.Identifies(addressType, packagePath) {
 		return kernelFieldAccess{}, FormatError("kernel field requires the canonical Go projection for the proven BTF root")
 	}
 	pointer, ok := types.Unalias(addressType).(*types.Pointer)
@@ -71,11 +71,11 @@ func planKernelFieldAccessForType(addressType types.Type, fieldIndex int, projec
 		return kernelFieldAccess{}, FormatError("invalid field in kernel projection")
 	}
 	field := structure.Field(fieldIndex)
-	fieldPath := projection.fields[field.Name()]
+	fieldPath := projection.Fields[field.Name()]
 	if fieldPath == "" {
-		return kernelFieldAccess{}, FormatError("Go field %s has no btf projection tag in %s", field.Name(), projection.root.Name)
+		return kernelFieldAccess{}, FormatError("Go field %s has no btf projection tag in %s", field.Name(), projection.Root.Name)
 	}
-	steps, member, err := planKernelProjectionFieldSteps(projection.root, fieldPath)
+	steps, member, err := planKernelProjectionFieldSteps(projection.Root, fieldPath)
 	if err != nil {
 		return kernelFieldAccess{}, WrapError("plan kernel field "+field.Name(), err)
 	}
@@ -90,13 +90,13 @@ func planKernelFieldAccessForType(addressType types.Type, fieldIndex int, projec
 		}
 	}
 	if !ok || wantSize == 0 || int(integer.Size) != wantSize || integer.Encoding != wantEncoding || member.BitfieldSize != 0 || member.Offset%8 != 0 {
-		return kernelFieldAccess{}, FormatError("kernel field %s.%s does not match its Go integer projection", projection.root.Name, field.Name())
+		return kernelFieldAccess{}, FormatError("kernel field %s.%s does not match its Go integer projection", projection.Root.Name, field.Name())
 	}
 	size := asmSize(int(integer.Size))
 	if size.Sizeof() != int(integer.Size) {
-		return kernelFieldAccess{}, FormatError("kernel field %s.%s does not fit a direct BPF scalar load", projection.root.Name, field.Name())
+		return kernelFieldAccess{}, FormatError("kernel field %s.%s does not fit a direct BPF scalar load", projection.Root.Name, field.Name())
 	}
-	return kernelFieldAccess{steps: steps, size: size, validateTarget: projection.tagged}, nil
+	return kernelFieldAccess{steps: steps, size: size, validateTarget: projection.Tagged}, nil
 }
 
 func (b *backend) lowerKernelFieldReadIR(load, field *InstructionIR, access kernelFieldAccess) {
@@ -109,8 +109,8 @@ func (b *backend) lowerKernelFieldReadIR(load, field *InstructionIR, access kern
 		b.mark(label)
 		b.emit(asm.Add.Imm(asm.R1, int32(step.offset)))
 		b.coreRelocations = append(b.coreRelocations, coreRelocation{
-			symbol: label, accessor: step.accessor, kind: coreFieldByteOffset, targetType: step.root,
-			validateTarget: access.validateTarget,
+			Symbol: label, Accessor: step.accessor, Kind: coreFieldByteOffset, TargetType: step.root,
+			ValidateTarget: access.validateTarget,
 		})
 		if !step.pointer {
 			continue
@@ -4742,9 +4742,9 @@ func (b *backend) loadPacketEndIR(root ValueID, reg asm.Register) {
 	if b.contract.contextClass == contextNetfilter {
 		// Only the head (len - data_len) is contiguous in an sk_buff.
 		b.loadNetfilterSKB(reg)
-		b.emitCoreFieldLoad(asm.R3, reg, netfilterPacketProjection.root, 0, asm.Word)
-		b.emitCoreFieldLoad(asm.R4, reg, netfilterPacketProjection.root, 1, asm.Word)
-		b.emitCoreFieldLoad(reg, reg, netfilterPacketProjection.root, 2, asm.DWord)
+		b.emitCoreFieldLoad(asm.R3, reg, netfilterPacketProjection.Root, 0, asm.Word)
+		b.emitCoreFieldLoad(asm.R4, reg, netfilterPacketProjection.Root, 1, asm.Word)
+		b.emitCoreFieldLoad(reg, reg, netfilterPacketProjection.Root, 2, asm.DWord)
 		b.emit(asm.Sub.Reg(asm.R3, asm.R4), asm.Add.Reg(reg, asm.R3))
 		return
 	}
@@ -4799,7 +4799,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 			return
 		} else if _, isPacketData := a.packetViewForIR(instruction.ID); isPacketData && b.contract.contextClass == contextNetfilter {
 			b.loadNetfilterSKB(asm.R0)
-			b.emitCoreFieldLoad(asm.R0, asm.R0, netfilterPacketProjection.root, 2, asm.DWord)
+			b.emitCoreFieldLoad(asm.R0, asm.R0, netfilterPacketProjection.Root, 2, asm.DWord)
 		} else if _, isPacketData := a.packetViewForIR(instruction.ID); isPacketData {
 			layout := b.packetLayout()
 			if !layout.hasDirectData {

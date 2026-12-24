@@ -518,7 +518,7 @@ func bindTrampolineParam(contract *programContract, sourceIndex, slotIndex int, 
 			location:      loc,
 			typ:           got,
 			reference:     refType,
-			kernelPointer: projection.goName,
+			kernelPointer: projection.GoName,
 			projection:    projection,
 			nullable:      true,
 		}, nil

@@ -434,10 +434,11 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 func TestCompileStdlibBinaryEndianAccess(t *testing.T) {
 	for _, entry := range []string{"StdlibBinaryRead", "StdlibBinaryWrite"} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/stdlib.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
+			program := collection.Programs[entry]
 			if program == nil || len(program.Instructions) == 0 {
 				t.Fatalf("compiled program = %#v, want nonempty XDP program", program)
 			}
@@ -535,10 +536,11 @@ func TestCompileStdlibByteSliceComparisons(t *testing.T) {
 		"StdlibBytesNilEmpty",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/stdlib.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
+			program := collection.Programs[entry]
 			if program == nil || len(program.Instructions) == 0 {
 				t.Fatalf("compiled program = %#v, want nonempty XDP program", program)
 			}
@@ -623,10 +625,11 @@ func TestCompileMathBitsComputationalSubset(t *testing.T) {
 		"StdlibBitsReverseBytes32",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/stdlib.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
+			program := collection.Programs[entry]
 			if program == nil || len(program.Instructions) == 0 {
 				t.Fatalf("compiled program = %#v, want nonempty XDP program", program)
 			}
