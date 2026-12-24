@@ -69,7 +69,7 @@ sudo ./ports
 
 That program looks ordinary. That is the point.
 
-Behind those thirty lines of Go, Ruraq lowers Go SSA straight into eBPF bytecode, emits BTF type metadata and CO-RE relocations, and runs verifier-aware optimization passes covering SSA refinement, abstract interpretation of ranges and bitmasks, stack liveness, packet bounds, and superoptimization. Readable Go compiles into compact bytecode that the Linux verifier accepts without asking you to hand-tune registers or fight C headers.
+Behind those thirty lines of Go, Ruraq lowers Go SSA through a typed mid-level IR into eBPF bytecode, running verifier-aware passes for specialization, loop termination, range and bitmask tracking, memory bounds, stack liveness, and superoptimization before emitting BTF metadata and CO-RE relocations. Readable Go compiles into compact bytecode that the Linux verifier accepts without asking you to hand-tune registers or fight C headers.
 
 Most eBPF projects live across two languages, two compilers, two type systems, and a layer of glue to keep them aligned. You write the kernel half in restricted C, the user-space half in Go, and spend your time debugging the seam between them. Why not remove the bridge?
 
