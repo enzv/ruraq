@@ -654,7 +654,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		slotsIR:                 make(map[ValueID]int16),
 		localsIR:                make(map[ValueID]localStorage),
 		opaqueLocalIR:           make(map[ValueID]bool),
-		scratchpad:              scratchpads.function(analysis.irFunction),
+		scratchpad:              scratchpads.Function(analysis.irFunction),
 		aggregatesIR:            make(map[ValueID]localStorage),
 		makeSliceStorageIR:      make(map[ValueID]localStorage),
 		sliceLengthSlotsIR:      make(map[ValueID]int16),
@@ -1142,8 +1142,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					b.deferFlags[deferredIR] = offset
 				}
-				if b.functionPlan.Ownership != nil {
-					if _, isConsuming := b.functionPlan.Ownership.deferredRelease(deferredIR); isConsuming {
+				if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
+					if _, isConsuming := ownership.deferredRelease(deferredIR); isConsuming {
 						recvOffset, err := b.allocate(8)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1152,8 +1152,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						continue
 					}
 				}
-				if b.functionPlan.Arena != nil {
-					if _, isArenaRelease := b.functionPlan.Arena.Defers[deferredIR]; isArenaRelease {
+				if arena := functionPlanArena(b.functionPlan); arena != nil {
+					if _, isArenaRelease := arena.Defers[deferredIR]; isArenaRelease {
 						continue
 					}
 				}
@@ -1281,8 +1281,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 				}
 
-				if b.functionPlan.Ownership != nil {
-					if op, hasOp := b.functionPlan.Ownership.call(callIR); hasOp {
+				if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
+					if op, hasOp := ownership.call(callIR); hasOp {
 						switch op.Kind {
 						case dynamicObjectDialUDP, dynamicObjectSocketWrite, dynamicObjectFileReadAt:
 							var ptrOff, errOff int16
@@ -1323,8 +1323,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						switch op.Kind {
 						case dynamicObjectDialUDP:
 							scratchSize := 32
-							if b.functionPlan.Ownership.KsockLayout != nil && int(b.functionPlan.Ownership.KsockLayout.addrUnionSize) > scratchSize {
-								scratchSize = int(b.functionPlan.Ownership.KsockLayout.addrUnionSize)
+							if ownership.KsockLayout != nil && int(ownership.KsockLayout.addrUnionSize) > scratchSize {
+								scratchSize = int(ownership.KsockLayout.addrUnionSize)
 							}
 							scratchSize = alignTo(scratchSize, 8)
 							if b.ksockScratch == 0 {
@@ -1629,8 +1629,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 				if scratch, planned := b.scratchpadAlloc(instructionIR); planned {
 					b.localsIR[instructionIR.ID] = localStorage{
-						size: scratch.size, scratchMap: b.scratchpad.mapName,
-						scratchOffset: scratch.offset, scratchPointer: b.scratchPointerSlot,
+						size: scratch.Size, scratchMap: b.scratchpad.MapName,
+						scratchOffset: scratch.Offset, scratchPointer: b.scratchPointerSlot,
 					}
 					continue
 				}
@@ -1673,8 +1673,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				var backing localStorage
 				if scratch, planned := b.scratchpadAlloc(instructionIR); planned {
 					backing = localStorage{
-						size: scratch.size, scratchMap: b.scratchpad.mapName,
-						scratchOffset: scratch.offset, scratchPointer: b.scratchPointerSlot,
+						size: scratch.Size, scratchMap: b.scratchpad.MapName,
+						scratchOffset: scratch.Offset, scratchPointer: b.scratchPointerSlot,
 					}
 				} else {
 					backingOffset, err := b.allocateAligned(backingSize, alignment)
@@ -2010,13 +2010,13 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		b.callSaveOffset = offset
 		b.hasCallSaveArea = true
 	}
-	if b.functionPlan.Ownership != nil {
+	if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
 		for _, block := range b.irFunction.Blocks {
 			for _, instruction := range block.Instructions {
 				if instruction.Operation != IROpCall {
 					continue
 				}
-				if op, hasOp := b.functionPlan.Ownership.call(instruction); hasOp && op.Kind == dynamicObjectDialUDP {
+				if op, hasOp := ownership.call(instruction); hasOp && op.Kind == dynamicObjectDialUDP {
 					off, err := b.allocate(8)
 					if err != nil {
 						return nil, wrapSourceError(fset, instruction.Position, err)
@@ -2662,7 +2662,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 	if b.scratchpad != nil {
 		b.emit(
 			asm.StoreImm(asm.R10, b.scratchKeySlot, 0, asm.Word),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(b.scratchpad.mapName),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(b.scratchpad.MapName),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(b.scratchKeySlot)),
 			kernelHelperInstruction(asm.FnMapLookupElem),
@@ -3670,7 +3670,7 @@ func (b *backend) scratchpadAlloc(allocation *InstructionIR) (scratchpadLocal, b
 	if b == nil || b.scratchpad == nil || allocation == nil {
 		return scratchpadLocal{}, false
 	}
-	local, ok := b.scratchpad.allocations[allocation]
+	local, ok := b.scratchpad.Allocations[allocation]
 	return local, ok
 }
 
@@ -6124,13 +6124,13 @@ func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
 		b.emit(kernelHelperInstruction(asm.FnSpinUnlock))
 		return nil
 	}
-	if b.functionPlan.Arena != nil {
-		if operation, isArenaRelease := b.functionPlan.Arena.Defers[deferredIR]; isArenaRelease {
+	if arena := functionPlanArena(b.functionPlan); arena != nil {
+		if operation, isArenaRelease := arena.Defers[deferredIR]; isArenaRelease {
 			return b.lowerArenaDeferredCall(deferredIR, operation)
 		}
 	}
-	if b.functionPlan.Ownership != nil {
-		if defCall, isConsuming := b.functionPlan.Ownership.deferredRelease(deferredIR); isConsuming {
+	if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
+		if defCall, isConsuming := ownership.deferredRelease(deferredIR); isConsuming {
 			recvOff, ok := b.deferReceiverSlots[deferredIR]
 			if !ok {
 				return FormatError("deferred consuming release has no saved receiver slot")
@@ -6483,8 +6483,8 @@ func (b *backend) lowerCall(callIR *InstructionIR) error {
 		return b.lowerFragmentReadIR(callIR)
 	}
 	if callIR.Call.IsInvoke {
-		if b.functionPlan.Ownership != nil {
-			if op, ok := b.functionPlan.Ownership.call(callIR); ok {
+		if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
+			if op, ok := ownership.call(callIR); ok {
 				switch op.Kind {
 				case dynamicObjectSocketWrite:
 					return b.lowerKernelSocketWriteIR(callIR, callIR.Call.Value, callIR.Call.Args[0])
@@ -6859,10 +6859,11 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 }
 
 func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
-	if call == nil || call.Call == nil || b.functionPlan.Ownership == nil {
+	ownership := functionPlanOwnership(b.functionPlan)
+	if call == nil || call.Call == nil || ownership == nil {
 		return FormatError("dynamic BPF objects require object BTF and local type-ID relocation support")
 	}
-	operation, ok := b.functionPlan.Ownership.call(call)
+	operation, ok := ownership.call(call)
 	if !ok {
 		return FormatError("dynamic object call has no ownership proof in FunctionPlan")
 	}
@@ -6957,7 +6958,7 @@ func (b *backend) zeroValueStorageIR(value ValueID) {
 }
 
 func (b *backend) correlatedErrorBranchPointerIR(errValue ValueID) (ValueID, bool) {
-	if b == nil || b.functionPlan.Ownership == nil {
+	if b == nil || functionPlanOwnership(b.functionPlan) == nil {
 		return NoValue, false
 	}
 	value := b.irValue(errValue)
@@ -6978,7 +6979,7 @@ func (b *backend) correlatedErrorBranchPointerIR(errValue ValueID) (ValueID, boo
 	if call.Call == nil {
 		return NoValue, false
 	}
-	operation, found := b.functionPlan.Ownership.call(call)
+	operation, found := functionPlanOwnership(b.functionPlan).call(call)
 	if !found {
 		return NoValue, false
 	}
@@ -7209,10 +7210,11 @@ func (b *backend) lowerKptrClearIR(call *InstructionIR, op dynamicObjectCall) er
 }
 
 func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
-	if b.functionPlan.Ownership == nil || b.functionPlan.Ownership.KsockLayout == nil {
+	ownership := functionPlanOwnership(b.functionPlan)
+	if ownership == nil || ownership.KsockLayout == nil {
 		return FormatError("DialUDP requires reference kernel BTF with struct bpf_ksock, bpf_ksock_create_opts, and union bpf_ksock_addr")
 	}
-	layout := b.functionPlan.Ownership.KsockLayout
+	layout := ownership.KsockLayout
 	ptrOff, errOff, ok := b.tupleSlotsForIR(call)
 	if !ok {
 		return FormatError("DialUDP tuple storage was not allocated")
@@ -10035,5 +10037,58 @@ func (b *backend) lowerFrameCall(site *InstructionIR, callee *FunctionIR, argume
 			return err
 		}
 	}
+	return nil
+}
+
+// lowerBoundedRecursiveCall lowers a proven finite input domain to a sequence
+// of comparisons and precomputed results. The final zero case is unreachable
+// when the range proof used to create the plan is sound.
+func (b *backend) lowerBoundedRecursiveCall(call *InstructionIR, plan boundedRecursiveCall) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 1 || len(plan.Results) == 0 {
+		return FormatError("bounded recursive call has an invalid specialization plan")
+	}
+	if b.irFunction == nil {
+		return FormatError("bounded recursive call is missing from module IR")
+	}
+	callValue := b.irFunction.Value(call.ID)
+	if callValue == nil {
+		return FormatError("bounded recursive call result is missing from module IR")
+	}
+	resultRegister, ok := b.registersIR[callValue.ID]
+	if !ok {
+		return FormatError("bounded recursive call result has no allocated register")
+	}
+	argument := b.irFunction.Value(call.Call.Args[0])
+	if argument == nil {
+		return FormatError("bounded recursive call argument is missing from module IR")
+	}
+	if err := b.loadIR(call.Call.Args[0], asm.R0); err != nil {
+		return err
+	}
+	done := b.newLabel("bounded_recursion_done")
+	for index, result := range plan.Results {
+		if result == nil || result.Kind() != constant.Int {
+			return FormatError("bounded recursive result %d is not an integer constant", index)
+		}
+		next := b.newLabel("bounded_recursion_next")
+		input := plan.MinInput + int64(index)
+		inputID := b.irFunction.NewConst(constant.MakeInt64(input), argument.Type)
+		if err := b.loadIR(inputID, asm.R1); err != nil {
+			return err
+		}
+		b.emit(asm.JNE.Reg(asm.R0, asm.R1, next))
+		resultID := b.irFunction.NewConst(result, call.Type)
+		if err := b.loadIR(resultID, resultRegister); err != nil {
+			return err
+		}
+		b.emit(asm.Ja.Label(done))
+		b.mark(next)
+	}
+	// The call site's incoming value is proven to match one of the cases above.
+	zeroID := b.irFunction.NewConst(constant.MakeInt64(0), call.Type)
+	if err := b.loadIR(zeroID, resultRegister); err != nil {
+		return err
+	}
+	b.mark(done)
 	return nil
 }

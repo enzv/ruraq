@@ -168,8 +168,8 @@ var specSections = []specSection{
 		ID:    "Statements_and_control_flow",
 		Title: "Statements and control flow",
 		Sources: []specSource{
-			{File: "internal/loops.go"},
-			{File: "internal/recursion.go"},
+			{File: "internal/check/loops.go"},
+			{File: "internal/check/inline.go"},
 			{File: "internal/unwind.go"},
 		},
 	},
@@ -248,7 +248,7 @@ var specSections = []specSection{
 		ID:    "Implementation_restrictions",
 		Title: "Implementation restrictions",
 		Sources: []specSource{
-			{File: "internal/resources.go", PromoteHeading: true},
+			{File: "internal/check/budget.go", PromoteHeading: true},
 		},
 	},
 }

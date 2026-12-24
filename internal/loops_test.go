@@ -183,13 +183,13 @@ func mutated() {
 
 	staticFunction, staticLoop := loopFor("static")
 	staticPlan, ok := planSourceLoop(staticLoop, info, staticFunction.Body)
-	if !ok || !staticPlan.hasStaticMaximum || staticPlan.maximumIterations != 32 {
+	if !ok || !staticPlan.HasStaticMaximum || staticPlan.MaximumIterations != 32 {
 		t.Fatalf("static loop plan = (%+v, %t), want exactly 32 iterations", staticPlan, ok)
 	}
 
 	dynamicFunction, dynamicLoop := loopFor("dynamic")
 	dynamicPlan, ok := planSourceLoop(dynamicLoop, info, dynamicFunction.Body)
-	if !ok || dynamicPlan.hasStaticMaximum {
+	if !ok || dynamicPlan.HasStaticMaximum {
 		t.Fatalf("dynamic loop plan = (%+v, %t), want termination proof without static storage bound", dynamicPlan, ok)
 	}
 
@@ -253,7 +253,7 @@ func dynamicStringLength(value string) { for index := 0; index < len(value); ind
 			if ok != test.wantOK {
 				t.Fatalf("planSourceLoop() = (%+v, %t), want ok=%t", plan, ok, test.wantOK)
 			}
-			if ok && (plan.hasStaticMaximum != test.wantBound || test.wantBound && plan.maximumIterations != test.wantCount) {
+			if ok && (plan.HasStaticMaximum != test.wantBound || test.wantBound && plan.MaximumIterations != test.wantCount) {
 				t.Fatalf("loop plan = %+v, want static=%t count=%d", plan, test.wantBound, test.wantCount)
 			}
 		})
@@ -357,7 +357,7 @@ func inclusiveWrap() {
 			if gotOK != expect.ok {
 				t.Fatalf("planSourceLoop() = (%+v, %t), want ok=%t", plan, gotOK, expect.ok)
 			}
-			if gotOK && (plan.hasStaticMaximum != expect.bounded || expect.bounded && plan.maximumIterations != expect.count) {
+			if gotOK && (plan.HasStaticMaximum != expect.bounded || expect.bounded && plan.MaximumIterations != expect.count) {
 				t.Fatalf("loop plan = %+v, want static=%t count=%d", plan, expect.bounded, expect.count)
 			}
 		})

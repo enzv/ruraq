@@ -308,7 +308,7 @@ func TestCompileDeferMutatesNamedResultThroughClosures(t *testing.T) {
 		if function.Name != "deferredNamedResult$1" {
 			continue
 		}
-		if functionPlan, ok := compiled.resourcePlan.functionPlans[function]; ok && functionPlan.HasABI {
+		if functionPlan, ok := compiled.resourcePlan.FunctionPlans[function]; ok && functionPlan.HasABI {
 			closureABI, foundClosure = functionPlan.ABI, true
 		}
 		break

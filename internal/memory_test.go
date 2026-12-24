@@ -173,7 +173,7 @@ func TestCompiledFunctionPlanRetainsAnalysisProofsAndMeasurements(t *testing.T) 
 	if err != nil {
 		t.Fatalf("compile DynamicArrayIndex: %v", err)
 	}
-	functionPlan, ok := compiled.resourcePlan.functionPlans[compiled.moduleIR.Entry]
+	functionPlan, ok := compiled.resourcePlan.FunctionPlans[compiled.moduleIR.Entry]
 	if !ok {
 		t.Fatal("resource plan omitted entry FunctionPlan")
 	}

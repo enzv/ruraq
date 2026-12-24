@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+
+	"ruraq.dev/internal/check"
 )
 
 func TestConstantRecursionEvaluatorUsesModuleIR(t *testing.T) {
@@ -25,8 +27,7 @@ func TestConstantRecursionEvaluatorUsesModuleIR(t *testing.T) {
 		t.Fatal("IR fixture has no factorialRecursive function with source type sizes")
 	}
 
-	evaluator := constantRecursionEvaluator{sizes: recursive.Source.TypesSizes}
-	results, err := evaluator.call(recursive, []constant.Value{constant.MakeUint64(5)}, 0)
+	results, err := check.EvalConstantRecursion(recursive, recursive.Source.TypesSizes, []constant.Value{constant.MakeUint64(5)})
 	if err != nil {
 		t.Fatalf("evaluate factorialRecursive(5) in IR: %v", err)
 	}

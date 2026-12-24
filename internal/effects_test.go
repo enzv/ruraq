@@ -5,6 +5,8 @@ package internal
 
 import (
 	"testing"
+
+	"ruraq.dev/internal/check"
 )
 
 func TestEffectSummariesPropagatePreciseAliasRangesAcrossCalls(t *testing.T) {
@@ -97,9 +99,8 @@ func TestIntrinsicCopyAndClearExposeTheirMemoryEffects(t *testing.T) {
 				}
 				builtin := instruction.Call.Builtin
 				found[builtin] = true
-				builder := effectBuilder{module: module, function: function, resolver: resolver}
 				effects := newEffectSummary()
-				if err := builder.addCallEffects(&effects, instruction.Call); err != nil {
+				if err := check.AddCallEffects(module, function, resolver, &effects, instruction.Call, checkEffectHooks()); err != nil {
 					t.Fatalf("addCallEffects(%s): %v", builtin, err)
 				}
 				if effects.Unknown {

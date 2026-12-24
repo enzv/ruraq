@@ -695,10 +695,11 @@ func arenaKfuncBTFTypes() []btf.Type {
 }
 
 func (b *backend) lowerArenaCall(call *InstructionIR, resource mapResource) error {
-	if call == nil || resource.kind != ebpf.Arena || b.functionPlan.Arena == nil {
+	arena := functionPlanArena(b.functionPlan)
+	if call == nil || resource.kind != ebpf.Arena || arena == nil {
 		return FormatError("arena operation has no arena-map ownership plan")
 	}
-	operation, ok := b.functionPlan.Arena.call(call)
+	operation, ok := arena.call(call)
 	if !ok || operation.MapName != resource.name || operation.MapGlobal == nil || operation.Instruction == nil || operation.Instruction.Call == nil {
 		return FormatError("arena operation has no matching ownership proof")
 	}
@@ -762,10 +763,11 @@ func (b *backend) lowerArenaDeferredCall(deferred *InstructionIR, operation aren
 }
 
 func (b *backend) castArenaAllocationResultIR(value ValueID, register asm.Register) {
-	if b.functionPlan.Arena == nil {
+	arena := functionPlanArena(b.functionPlan)
+	if arena == nil {
 		return
 	}
-	for _, allocation := range b.functionPlan.Arena.Allocations {
+	for _, allocation := range arena.Allocations {
 		if value == allocation.ID {
 			b.emit(arenaAddressSpaceCast(register))
 			return

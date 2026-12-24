@@ -681,11 +681,11 @@ func goMapStaticRepeatCountIR(function *FunctionIR, position token.Pos, source *
 		}
 		foundLoop = true
 		plan, bounded := planSourceLoop(loop, source.TypesInfo, body)
-		if !bounded || !plan.hasStaticMaximum {
+		if !bounded || !plan.HasStaticMaximum {
 			valid = false
 			return false
 		}
-		iterations := plan.maximumIterations
+		iterations := plan.MaximumIterations
 		if iterations != 0 && repeatCount > math.MaxInt/iterations {
 			valid = false
 			return false

@@ -32,7 +32,7 @@
 // Acyclic defer statements are supported for direct scalar subprogram calls and XDP or
 // TC packet accesses. Deferred arguments evaluate at the defer site and execute in LIFO
 // order on every normal return.
-package internal
+package check
 
 import (
 	"go/ast"
@@ -42,14 +42,31 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+
+	"ruraq.dev/internal/mir"
 )
 
-// sourceLoopPlan records the termination proof shared by semantic validation
+// LoopPlan records the termination proof shared by semantic validation
 // and resource planners. A static maximum is required when a loop determines
 // storage capacity; a dynamic bound can still be valid for ordinary BPF code.
+type LoopPlan struct {
+	MaximumIterations int
+	HasStaticMaximum  bool
+}
+
 type sourceLoopPlan struct {
 	maximumIterations int
 	hasStaticMaximum  bool
+}
+
+// PlanSourceLoop proves termination for a source for-statement and reports
+// its static iteration maximum when known.
+func PlanSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (LoopPlan, bool) {
+	plan, ok := planSourceLoop(loop, info, functionBody)
+	return LoopPlan{
+		MaximumIterations: plan.maximumIterations,
+		HasStaticMaximum:  plan.hasStaticMaximum,
+	}, ok
 }
 
 func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
@@ -4183,6 +4200,11 @@ func loopWritesOrEscapesObject(body *ast.BlockStmt, info *types.Info, object typ
 	return changed
 }
 
+// ConstantInteger extracts a compile-time constant integer value from expression.
+func ConstantInteger(expression ast.Expr, info *types.Info) (*big.Int, bool) {
+	return constantInteger(expression, info)
+}
+
 func constantInteger(expression ast.Expr, info *types.Info) (*big.Int, bool) {
 	typeAndValue, ok := info.Types[expression]
 	if !ok || typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.Int {
@@ -4192,11 +4214,11 @@ func constantInteger(expression ast.Expr, info *types.Info) (*big.Int, bool) {
 	return value, ok
 }
 
-// rangeFuncProtocolPanicProvenIR recognizes compiler-generated protocol
+// RangeFuncProtocolPanicProvenIR recognizes compiler-generated protocol
 // guards associated with a statically resolved range-function callback.
 // User panics remain subject to ordinary panic validation.
-func rangeFuncProtocolPanicProvenIR(panicInstruction *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool {
-	if panicInstruction == nil || panicInstruction.Block == nil || panicInstruction.Operation != IROpPanic || len(panicInstruction.Args) != 1 {
+func RangeFuncProtocolPanicProvenIR(panicInstruction *mir.Inst, plans map[*mir.Value]mir.FunctionParameterPlan) bool {
+	if panicInstruction == nil || panicInstruction.Block == nil || panicInstruction.Operation != mir.OpPanic || len(panicInstruction.Args) != 1 {
 		return false
 	}
 	message, ok := rangeFuncProtocolPanicMessageIR(panicInstruction)
@@ -4205,7 +4227,7 @@ func rangeFuncProtocolPanicProvenIR(panicInstruction *InstructionIR, plans map[*
 	}
 	function := panicInstruction.Block.Function
 	for _, plan := range plans {
-		if !rangeFuncIteratorStopsOnFalseIR(plan) || plan.Target == nil {
+		if !mir.RangeFuncIteratorStopsOnFalse(plan) || plan.Target == nil {
 			continue
 		}
 		if message == "yield function called after range loop exit" && plan.Target == function && function.Synthetic == "range-over-func yield" && !sourceContainsExplicitPanic(function.Syntax, message) {
@@ -4218,29 +4240,31 @@ func rangeFuncProtocolPanicProvenIR(panicInstruction *InstructionIR, plans map[*
 	return false
 }
 
-func rangeFuncProtocolPanicMessageIR(panicInstruction *InstructionIR) (string, bool) {
+func rangeFuncProtocolPanicMessageIR(panicInstruction *mir.Inst) (string, bool) {
 	if panicInstruction == nil || panicInstruction.Block == nil || len(panicInstruction.Args) != 1 {
 		return "", false
 	}
 	function := panicInstruction.Block.Function
 	value := function.Value(panicInstruction.Args[0])
-	for value != nil && value.Kind == ValInstr && value.Def != nil &&
-		(value.Def.Operation == IROpMakeInterface || value.Def.Operation == IROpChangeInterface || value.Def.Operation == IROpChangeType) && len(value.Def.Args) == 1 {
+	for value != nil && value.Kind == mir.ValInstr && value.Def != nil &&
+		(value.Def.Operation == mir.OpMakeInterface || value.Def.Operation == mir.OpChangeInterface || value.Def.Operation == mir.OpChangeType) && len(value.Def.Args) == 1 {
 		value = function.Value(value.Def.Args[0])
 	}
-	if value == nil || value.Kind != ValConst || value.Const == nil || value.Const.Kind() != constant.String {
+	if value == nil || value.Kind != mir.ValConst || value.Const == nil || value.Const.Kind() != constant.String {
 		return "", false
 	}
 	return constant.StringVal(value.Const), true
 }
 
-func isRangeFuncProtocolPanicArgumentIR(value *ValueIR, plans map[*ValueIR]FunctionParameterPlanIR) bool {
+// IsRangeFuncProtocolPanicArgumentIR reports whether value is used exclusively
+// as the argument to a proven range-over-func protocol panic.
+func IsRangeFuncProtocolPanicArgumentIR(value *mir.Value, plans map[*mir.Value]mir.FunctionParameterPlan) bool {
 	if value == nil || value.Function == nil || len(value.Users) == 0 {
 		return false
 	}
 	found := false
 	for _, referrer := range value.Users {
-		if referrer == nil || referrer.Operation != IROpPanic || len(referrer.Args) != 1 || referrer.Args[0] != value.ID || !rangeFuncProtocolPanicProvenIR(referrer, plans) {
+		if referrer == nil || referrer.Operation != mir.OpPanic || len(referrer.Args) != 1 || referrer.Args[0] != value.ID || !RangeFuncProtocolPanicProvenIR(referrer, plans) {
 			return false
 		}
 		found = true
@@ -4271,4 +4295,96 @@ func sourceContainsExplicitPanic(syntax ast.Node, message string) bool {
 		return true
 	})
 	return found
+}
+
+func unparen(expr ast.Expr) ast.Expr {
+	for {
+		paren, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = paren.X
+	}
+}
+
+func reverseComparison(operator token.Token) token.Token {
+	switch operator {
+	case token.LSS:
+		return token.GTR
+	case token.LEQ:
+		return token.GEQ
+	case token.GTR:
+		return token.LSS
+	case token.GEQ:
+		return token.LEQ
+	default:
+		return operator
+	}
+}
+
+func isBool(typ types.Type) bool {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && (basic.Kind() == types.Bool || basic.Kind() == types.UntypedBool)
+}
+
+func isInteger(typ types.Type) bool {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	switch basic.Kind() {
+	case types.Int, types.Uint, types.Uintptr, types.Int8, types.Uint8,
+		types.Int16, types.Uint16, types.Int32, types.Uint32, types.Int64, types.Uint64:
+		return true
+	default:
+		return false
+	}
+}
+
+func isStringType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && (basic.Kind() == types.String || basic.Kind() == types.UntypedString)
+}
+
+func isSigned(typ types.Type) bool {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && (basic.Kind() == types.Int || basic.Kind() == types.Int8 || basic.Kind() == types.Int16 || basic.Kind() == types.Int32 || basic.Kind() == types.Int64)
+}
+
+func scalarWidth(typ types.Type) int {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	if !ok {
+		return 64
+	}
+	switch basic.Kind() {
+	case types.Int8, types.Uint8:
+		return 8
+	case types.Int16, types.Uint16:
+		return 16
+	case types.Int32, types.Uint32, types.Bool, types.Float32:
+		return 32
+	default:
+		return 64
+	}
+}
+
+type integerRange struct {
+	min *big.Int
+	max *big.Int
+}
+
+func fullRange(typ types.Type) integerRange {
+	if isBool(typ) {
+		return integerRange{min: new(big.Int), max: big.NewInt(1)}
+	}
+	width := scalarWidth(typ)
+	if isSigned(typ) {
+		limit := new(big.Int).Lsh(big.NewInt(1), uint(width-1))
+		return integerRange{min: new(big.Int).Neg(limit), max: new(big.Int).Sub(limit, big.NewInt(1))}
+	}
+	maxVal := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(width)), big.NewInt(1))
+	return integerRange{min: new(big.Int), max: maxVal}
 }

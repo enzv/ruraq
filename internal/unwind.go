@@ -815,7 +815,7 @@ func planRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*Bloc
 		return nil
 	}
 	loopPlan, ok := planSourceLoop(location.loop, info, body)
-	if !ok || !loopPlan.hasStaticMaximum || loopPlan.maximumIterations <= 0 || loopPlan.maximumIterations > maxRepeatedDefers {
+	if !ok || !loopPlan.HasStaticMaximum || loopPlan.MaximumIterations <= 0 || loopPlan.MaximumIterations > maxRepeatedDefers {
 		return nil
 	}
 	var deferred *InstructionIR
@@ -842,7 +842,7 @@ func planRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*Bloc
 		arguments = append(arguments, deferred.Call.Args[valArgIdx])
 	}
 	plan := repeatedDeferPlanIR{
-		maxCalls:      loopPlan.maximumIterations,
+		maxCalls:      loopPlan.MaximumIterations,
 		arguments:     arguments,
 		argumentTypes: make([]types.Type, len(arguments)),
 		argumentSizes: make([]int64, len(arguments)),

@@ -165,21 +165,21 @@ func TestPlanModuleResourcesPrecomputesSubprogramABIs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	registerPlan, ok := plan.functionPlans[module.Functions[1]]
+	registerPlan, ok := plan.FunctionPlans[module.Functions[1]]
 	if !ok || !registerPlan.HasABI {
 		t.Fatal("resource plan omitted register ABI")
 	}
 	if registerPlan.ABI.Kind != RegABI {
 		t.Errorf("register ABI kind = %v, want RegABI", registerPlan.ABI.Kind)
 	}
-	framePlan, ok := plan.functionPlans[module.Functions[2]]
+	framePlan, ok := plan.FunctionPlans[module.Functions[2]]
 	if !ok || !framePlan.HasABI {
 		t.Fatal("resource plan omitted frame ABI")
 	}
 	if framePlan.ABI.Kind != FrameABI || len(framePlan.ABI.Arguments.Fields) != 12 {
 		t.Errorf("frame ABI = kind %v with %d argument fields, want FrameABI with 12", framePlan.ABI.Kind, len(framePlan.ABI.Arguments.Fields))
 	}
-	pointerPlan, ok := plan.functionPlans[module.Functions[3]]
+	pointerPlan, ok := plan.FunctionPlans[module.Functions[3]]
 	if !ok || !pointerPlan.HasABI {
 		t.Fatal("resource plan omitted pointer-parameter ABI")
 	}
@@ -192,10 +192,10 @@ func TestPlanModuleResourcesPrecomputesSubprogramABIs(t *testing.T) {
 	if len(pointerPlan.Proofs) != 1 || pointerPlan.Proofs[0].Rule != ProofSubprogramABI {
 		t.Errorf("pointer FunctionPlan proofs = %+v, want its ABI proof", pointerPlan.Proofs)
 	}
-	if len(plan.proofs) != 3 {
-		t.Fatalf("ABI proof count = %d, want 3", len(plan.proofs))
+	if len(plan.Proofs) != 3 {
+		t.Fatalf("ABI proof count = %d, want 3", len(plan.Proofs))
 	}
-	for _, proof := range plan.proofs {
+	for _, proof := range plan.Proofs {
 		if proof.Rule != ProofSubprogramABI {
 			t.Errorf("proof rule = %v, want ProofSubprogramABI", proof.Rule)
 		}
@@ -216,14 +216,14 @@ func TestResourcePlanAccountsForSharedAndMeasuredResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.mapPayloadBytes != 8*32 || plan.mapEntries != 32 {
-		t.Errorf("map commitments = (%d bytes, %d entries), want (256 bytes, 32 entries)", plan.mapPayloadBytes, plan.mapEntries)
+	if plan.MapPayloadBytes != 8*32 || plan.MapEntries != 32 {
+		t.Errorf("map commitments = (%d bytes, %d entries), want (256 bytes, 32 entries)", plan.MapPayloadBytes, plan.MapEntries)
 	}
-	if plan.reentrancy != reentrancySharedState {
-		t.Errorf("reentrancy class = %v, want shared state", plan.reentrancy)
+	if plan.Reentrancy != reentrancySharedState {
+		t.Errorf("reentrancy class = %v, want shared state", plan.Reentrancy)
 	}
-	if plan.maxCallDepth != 1 || plan.stackPeak != 0 || plan.lockIntervals != 0 || plan.scratchSlots != 0 {
-		t.Errorf("initial resource peaks = depth %d, stack %d, locks %d, scratch %d; want (1, 0, 0, 0)", plan.maxCallDepth, plan.stackPeak, plan.lockIntervals, plan.scratchSlots)
+	if plan.MaxCallDepth != 1 || plan.StackPeak != 0 || plan.LockIntervals != 0 || plan.ScratchSlots != 0 {
+		t.Errorf("initial resource peaks = depth %d, stack %d, locks %d, scratch %d; want (1, 0, 0, 0)", plan.MaxCallDepth, plan.StackPeak, plan.LockIntervals, plan.ScratchSlots)
 	}
 
 	for index, function := range []*FunctionIR{entryIR} {
@@ -234,8 +234,8 @@ func TestResourcePlanAccountsForSharedAndMeasuredResources(t *testing.T) {
 	if err := plan.VerifyEmitted(23); err != nil {
 		t.Fatal(err)
 	}
-	if plan.stackPeak != 48 || plan.instructionEstimate != 23 {
-		t.Errorf("measured resource peaks = stack %d, instruction count %d; want (48, 23)", plan.stackPeak, plan.instructionEstimate)
+	if plan.StackPeak != 48 || plan.InstructionEstimate != 23 {
+		t.Errorf("measured resource peaks = stack %d, instruction count %d; want (48, 23)", plan.StackPeak, plan.InstructionEstimate)
 	}
 }
 
@@ -268,8 +268,8 @@ func TestResourcePlanChecksVerifierStackBoundary(t *testing.T) {
 			if err := plan.VerifyEmitted(1); err != nil {
 				t.Fatalf("VerifyEmitted() at %d stack bytes: %v", test.stackBytes, err)
 			}
-			if plan.stackPeak != test.stackBytes {
-				t.Fatalf("stack peak = %d, want %d", plan.stackPeak, test.stackBytes)
+			if plan.StackPeak != test.stackBytes {
+				t.Fatalf("stack peak = %d, want %d", plan.StackPeak, test.stackBytes)
 			}
 		})
 	}
@@ -303,8 +303,8 @@ func TestResourcePlanEnforcesCallDepthAtBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PlanModuleResources at call depth %d: %v", test.depth, err)
 			}
-			if plan.maxCallDepth != test.depth {
-				t.Fatalf("planned call depth = %d, want %d", plan.maxCallDepth, test.depth)
+			if plan.MaxCallDepth != test.depth {
+				t.Fatalf("planned call depth = %d, want %d", plan.MaxCallDepth, test.depth)
 			}
 		})
 	}
@@ -339,14 +339,14 @@ func TestFunctionPlanBindsIRSummariesProofsABIAndBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	helperPlan, ok := plan.functionPlans[helperIR]
+	helperPlan, ok := plan.FunctionPlans[helperIR]
 	if !ok {
 		t.Fatal("resource plan omitted helper FunctionPlan")
 	}
 	if helperPlan.Function != helperIR || !helperPlan.Effects.MayPanic {
 		t.Errorf("FunctionPlan lost its IR or effect summary: %+v", helperPlan)
 	}
-	entryPlan := plan.functionPlans[entryIR]
+	entryPlan := plan.FunctionPlans[entryIR]
 	if !entryPlan.Entry || helperPlan.Entry {
 		t.Errorf("FunctionPlan entry classifications = entry %t/helper %t, want true/false", entryPlan.Entry, helperPlan.Entry)
 	}
@@ -401,7 +401,7 @@ func TestFunctionPlanBindsIRSummariesProofsABIAndBudget(t *testing.T) {
 	if err := plan.VerifyEmitted(17); err != nil {
 		t.Fatal(err)
 	}
-	helperPlan = plan.functionPlans[helperIR]
+	helperPlan = plan.FunctionPlans[helperIR]
 	if !helperPlan.Budget.Measured || helperPlan.Budget.MeasuredStackBytes != 48 || helperPlan.Budget.MeasuredInstructionCount != 9 {
 		t.Errorf("FunctionPlan measured budget = %+v", helperPlan.Budget)
 	}
@@ -420,7 +420,7 @@ func TestResourcePlanCombinesMapAndLocalChannelStackReservations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	functionPlan := plan.functionPlans[entryIR]
+	functionPlan := plan.FunctionPlans[entryIR]
 	wantCommitted := 96 + localChannelSlotsOffset + 2*8
 	if functionPlan.Budget.CommittedStackBytes != wantCommitted {
 		t.Fatalf("committed stack bytes = %d, want %d", functionPlan.Budget.CommittedStackBytes, wantCommitted)

@@ -1,7 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package internal
+// # Bounded recursion
+//
+// Unbounded recursion is rejected. A pure scalar recursive strongly connected component
+// is accepted when every synchronous entry call takes one integer argument, returns one
+// integer result, has no captures, and has a flow-sensitive integer range of at most 16
+// distinct values that each terminate within 64 recursive calls and 100,000 IR
+// evaluation steps.
+//
+//	func fact(n uint32) uint32 {
+//		if n <= 1 {
+//			return 1
+//		}
+//		return n * fact(n-1)
+//	}
+//
+//	func Compute(ctx *ruraq.XDP) ruraq.XDPAction {
+//		packet := ctx.Bytes()
+//		if len(packet) == 0 {
+//			return ruraq.XDPDrop
+//		}
+//		n := uint32(packet[0])
+//		if n > 12 {
+//			return ruraq.XDPDrop
+//		}
+//		_ = fact(n) // valid: domain [0..12] has 13 <= 16 values; lowered to finite dispatch
+//		return ruraq.XDPPass
+//	}
+//
+// Every value in the proven domain is evaluated at compile time under Go integer wrap
+// semantics, and lowering emits a direct dispatch over the exact results with zero
+// recursive BPF frames.
+package check
 
 import (
 	"fmt"
@@ -9,108 +40,491 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"math/big"
+	"runtime"
 	"strings"
 
+	"ruraq.dev/internal/diag"
+	"ruraq.dev/internal/mir"
 )
 
-// resolveCallTarget is the single per-target call classification shared across
+// RecursionHooks supplies flow-sensitive range queries for bounded recursion
+// specialization until flow analysis migrates to check.
+type RecursionHooks struct {
+	RangeBefore func(module *mir.Module, caller *mir.Func, call *mir.Inst, arg mir.ValueID) (minVal, maxVal *big.Int, ok bool)
+}
+
+const (
+	// MaxRecursionDepth is the maximum depth used for constant recursion evaluation.
+	MaxRecursionDepth         = 64
+	maxConstantRecursionDepth = MaxRecursionDepth
+	maxConstantEvalSteps      = 100_000
+	maxSpecializedInputs      = 16
+)
+
+// PlanBoundedRecursiveCallsIR proves that every synchronous edge entering a
+// recursive component has a small integer input range and that every input
+// evaluates to one integer result. The returned plans are keyed by MIR call
+// instructions so recursion specialization is owned by the compiler IR.
+func PlanBoundedRecursiveCallsIR(module *mir.Module, cycle []*mir.CallEdge, hooks RecursionHooks) map[*mir.Inst]mir.BoundedRecursiveCall {
+	if module == nil || len(cycle) == 0 {
+		return nil
+	}
+	component := make(map[*mir.Func]bool, len(cycle)*2)
+	for _, edge := range cycle {
+		if edge == nil || edge.Caller == nil || edge.Callee == nil {
+			return nil
+		}
+		component[edge.Caller] = true
+		component[edge.Callee] = true
+	}
+	for function := range component {
+		if function.Signature == nil || function.Signature.Recv() != nil ||
+			len(function.FreeVars) != 0 || function.Signature.Params().Len() != 1 ||
+			function.Signature.Results().Len() != 1 ||
+			!isInteger(function.Signature.Params().At(0).Type()) ||
+			!isInteger(function.Signature.Results().At(0).Type()) {
+			return nil
+		}
+	}
+
+	evaluatorSizes := types.SizesFor("gc", runtime.GOARCH)
+	for _, function := range module.Functions {
+		if function != nil && function.Source != nil && function.Source.TypesSizes != nil {
+			evaluatorSizes = function.Source.TypesSizes
+			break
+		}
+	}
+	evaluator := constantRecursionEvaluator{sizes: evaluatorSizes}
+
+	plans := make(map[*mir.Inst]mir.BoundedRecursiveCall)
+	for _, edge := range module.CallEdges {
+		if edge == nil || edge.Callee == nil || edge.Caller == nil ||
+			!component[edge.Callee] || component[edge.Caller] {
+			continue
+		}
+		call := edge.CallSite
+		if edge.Kind == mir.CallAsynchronous || call == nil || call.Operation != mir.OpCall ||
+			call.Call == nil || call.Call.IsInvoke || call.Call.StaticCallee != edge.Callee ||
+			len(call.Call.Args) != 1 {
+			return nil
+		}
+		if _, duplicate := plans[call]; duplicate {
+			return nil
+		}
+		caller := edge.Caller
+		if caller.Source == nil || hooks.RangeBefore == nil {
+			return nil
+		}
+		sizes := caller.Source.TypesSizes
+		if sizes == nil {
+			sizes = types.SizesFor("gc", runtime.GOARCH)
+		}
+		argMin, argMax, ok := hooks.RangeBefore(module, caller, call, call.Call.Args[0])
+		if !ok || argMin == nil || argMax == nil || !argMin.IsInt64() || !argMax.IsInt64() {
+			return nil
+		}
+		span := new(big.Int).Sub(argMax, argMin)
+		if span.Sign() < 0 || !span.IsInt64() || span.Int64() >= maxSpecializedInputs {
+			return nil
+		}
+		minimum := argMin.Int64()
+		if !isInteger(call.Type) {
+			return nil
+		}
+		values := make([]constant.Value, int(span.Int64())+1)
+		for index := range values {
+			input := minimum + int64(index)
+			result, err := evaluator.call(edge.Callee, []constant.Value{constant.MakeInt64(input)}, 0)
+			if err != nil || len(result) != 1 || result[0] == nil || result[0].Kind() != constant.Int {
+				return nil
+			}
+			if _, err := normalizeRecursionConstant(result[0], call.Type, sizes); err != nil {
+				return nil
+			}
+			values[index] = result[0]
+		}
+		plans[call] = mir.BoundedRecursiveCall{MinInput: minimum, Results: values, MaxDepth: evaluator.maxDepth}
+	}
+	if len(plans) == 0 {
+		return nil
+	}
+	for _, edge := range module.CallEdges {
+		if edge == nil || edge.Callee == nil || edge.Caller == nil ||
+			!component[edge.Callee] || component[edge.Caller] {
+			continue
+		}
+		if edge.Kind == mir.CallAsynchronous || edge.CallSite == nil {
+			return nil
+		}
+		if _, planned := plans[edge.CallSite]; !planned {
+			return nil
+		}
+	}
+	return plans
+}
+
+// EvalConstantRecursion evaluates a pure scalar recursive MIR function on
+// constant arguments using the bounded constant recursion evaluator.
+func EvalConstantRecursion(fn *mir.Func, sizes types.Sizes, arguments []constant.Value) ([]constant.Value, error) {
+	evaluator := constantRecursionEvaluator{sizes: sizes}
+	return evaluator.call(fn, arguments, 0)
+}
+
+type constantRecursionEvaluator struct {
+	sizes    types.Sizes
+	steps    int
+	maxDepth int
+}
+
+func (evaluator *constantRecursionEvaluator) call(function *mir.Func, arguments []constant.Value, depth int) ([]constant.Value, error) {
+	if depth > evaluator.maxDepth {
+		evaluator.maxDepth = depth
+	}
+	if depth > maxConstantRecursionDepth {
+		return nil, diag.Errorf("constant recursion exceeds evaluation depth %d", maxConstantRecursionDepth)
+	}
+	if function == nil || len(function.Blocks) == 0 || len(function.FreeVars) != 0 || len(function.Params) != len(arguments) {
+		return nil, diag.Errorf("recursive function has an unsupported body or signature")
+	}
+	if evaluator.sizes == nil {
+		return nil, diag.Errorf("Go type sizes are unavailable")
+	}
+	if len(arguments) != len(function.Params) {
+		return nil, diag.Errorf("constant recursion argument count mismatch")
+	}
+	values := make(map[mir.ValueID]constant.Value, len(function.Params)+16)
+	tuples := make(map[mir.ValueID][]constant.Value)
+	for index, parameter := range function.Params {
+		parameterValue := function.Value(parameter)
+		if parameterValue == nil {
+			return nil, diag.Errorf("constant recursion parameter is missing from IR")
+		}
+		if index >= len(arguments) {
+			return nil, diag.Errorf("constant recursion argument count mismatch")
+		}
+		value, err := normalizeRecursionConstant(arguments[index], parameterValue.Type, evaluator.sizes) //nolint:gosec // length verified above
+		if err != nil {
+			return nil, err
+		}
+		values[parameter] = value
+	}
+
+	var predecessor *mir.Block
+	block := function.Blocks[0]
+	for block != nil {
+		var next *mir.Block
+		for _, instruction := range block.Instructions {
+			evaluator.steps++
+			if evaluator.steps > maxConstantEvalSteps {
+				return nil, diag.Errorf("constant recursion exceeds evaluation budget")
+			}
+			switch instruction.Operation {
+			case mir.OpPhi:
+				index := -1
+				for candidate, edge := range instruction.PhiEdges {
+					if edge.Pred == predecessor {
+						index = candidate
+						break
+					}
+				}
+				if index < 0 || index >= len(instruction.PhiEdges) {
+					return nil, diag.Errorf("constant recursion has an unresolved control-flow merge")
+				}
+				value, err := recursionValue(function, instruction.PhiEdges[index].Value, values)
+				if err != nil {
+					return nil, err
+				}
+				values[instruction.ID] = value
+			case mir.OpBinOp:
+				if len(instruction.Args) != 2 {
+					return nil, diag.Errorf("constant recursion has a malformed binary operation")
+				}
+				left, err := recursionValue(function, instruction.Args[0], values)
+				if err != nil {
+					return nil, err
+				}
+				right, err := recursionValue(function, instruction.Args[1], values)
+				if err != nil {
+					return nil, err
+				}
+				value, err := recursionBinaryOp(left, right, instruction.Token)
+				if err != nil {
+					return nil, err
+				}
+				value, err = normalizeRecursionConstant(value, instruction.Type, evaluator.sizes)
+				if err != nil {
+					return nil, err
+				}
+				values[instruction.ID] = value
+			case mir.OpUnOp:
+				if len(instruction.Args) != 1 {
+					return nil, diag.Errorf("constant recursion has a malformed unary operation")
+				}
+				operand, err := recursionValue(function, instruction.Args[0], values)
+				if err != nil {
+					return nil, err
+				}
+				var value constant.Value
+				switch instruction.Token {
+				case token.ADD:
+					value = operand
+				case token.SUB, token.XOR:
+					value = constant.UnaryOp(instruction.Token, operand, 0)
+				case token.NOT:
+					if operand.Kind() != constant.Bool {
+						return nil, diag.Errorf("constant recursion uses non-boolean negation")
+					}
+					value = constant.MakeBool(!constant.BoolVal(operand))
+				default:
+					return nil, diag.Errorf("constant recursion uses unsupported unary operation %s", instruction.Token)
+				}
+				value, err = normalizeRecursionConstant(value, instruction.Type, evaluator.sizes)
+				if err != nil {
+					return nil, err
+				}
+				values[instruction.ID] = value
+			case mir.OpChangeType:
+				if len(instruction.Args) != 1 {
+					return nil, diag.Errorf("constant recursion has a malformed type change")
+				}
+				operand, err := recursionValue(function, instruction.Args[0], values)
+				if err != nil {
+					return nil, err
+				}
+				values[instruction.ID] = operand
+			case mir.OpConvert, mir.OpMultiConvert:
+				if len(instruction.Args) != 1 {
+					return nil, diag.Errorf("constant recursion has a malformed conversion")
+				}
+				operand, err := recursionValue(function, instruction.Args[0], values)
+				if err != nil {
+					return nil, err
+				}
+				value, err := normalizeRecursionConstant(operand, instruction.Type, evaluator.sizes)
+				if err != nil {
+					return nil, err
+				}
+				values[instruction.ID] = value
+			case mir.OpCall:
+				if instruction.Call == nil {
+					return nil, diag.Errorf("constant recursion has an unresolved call")
+				}
+				callee := instruction.Call.StaticCallee
+				if callee == nil {
+					return nil, diag.Errorf("constant recursion calls an unresolved function")
+				}
+				callArguments := make([]constant.Value, len(instruction.Call.Args))
+				for index, argument := range instruction.Call.Args {
+					value, err := recursionValue(function, argument, values)
+					if err != nil {
+						return nil, err
+					}
+					callArguments[index] = value
+				}
+				result, err := evaluator.call(callee, callArguments, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				if len(result) == 1 {
+					values[instruction.ID] = result[0]
+				} else {
+					tuples[instruction.ID] = result
+				}
+			case mir.OpExtract:
+				if len(instruction.Args) != 1 {
+					return nil, diag.Errorf("constant recursion has a malformed tuple extraction")
+				}
+				result, ok := tuples[instruction.Args[0]]
+				if !ok || instruction.FieldIdx < 0 || instruction.FieldIdx >= len(result) {
+					return nil, diag.Errorf("constant recursion has an unresolved tuple result")
+				}
+				values[instruction.ID] = result[instruction.FieldIdx]
+			case mir.OpIf:
+				if len(instruction.Args) != 1 {
+					return nil, diag.Errorf("constant recursion has a malformed branch")
+				}
+				condition, err := recursionValue(function, instruction.Args[0], values)
+				if err != nil || condition.Kind() != constant.Bool || len(instruction.Targets) != 2 {
+					return nil, diag.Errorf("constant recursion has an unresolved branch condition")
+				}
+				if constant.BoolVal(condition) {
+					next = instruction.Targets[0]
+				} else {
+					next = instruction.Targets[1]
+				}
+			case mir.OpJump:
+				if len(instruction.Targets) != 1 {
+					return nil, diag.Errorf("constant recursion has an invalid jump")
+				}
+				next = instruction.Targets[0]
+			case mir.OpReturn:
+				results := make([]constant.Value, len(instruction.Args))
+				for index, result := range instruction.Args {
+					value, err := recursionValue(function, result, values)
+					if err != nil {
+						return nil, err
+					}
+					results[index] = value
+				}
+				return results, nil
+			default:
+				return nil, diag.Errorf("constant recursion uses unsupported IR operation %d", instruction.Operation)
+			}
+			if next != nil {
+				break
+			}
+		}
+		if next == nil {
+			return nil, diag.Errorf("constant recursion block has no supported terminator")
+		}
+		predecessor, block = block, next
+	}
+	return nil, diag.Errorf("constant recursion did not return")
+}
+
+func recursionValue(function *mir.Func, id mir.ValueID, values map[mir.ValueID]constant.Value) (constant.Value, error) {
+	if value := function.Value(id); value != nil && value.Kind == mir.ValConst {
+		if value.Const == nil {
+			return nil, diag.Errorf("constant recursion uses nil")
+		}
+		return value.Const, nil
+	}
+	if result, ok := values[id]; ok {
+		return result, nil
+	}
+	value := function.Value(id)
+	if value == nil {
+		return nil, diag.Errorf("constant recursion references missing IR value %d", id)
+	}
+	return nil, diag.Errorf("constant recursion uses a non-constant value %s", value.Name)
+}
+
+func recursionBinaryOp(left, right constant.Value, operation token.Token) (constant.Value, error) {
+	if operation == token.EQL || operation == token.NEQ || operation == token.LSS || operation == token.LEQ || operation == token.GTR || operation == token.GEQ {
+		if left.Kind() != constant.Int && left.Kind() != constant.Bool || right.Kind() != left.Kind() {
+			return nil, diag.Errorf("constant recursion compares unsupported values")
+		}
+		return constant.MakeBool(constant.Compare(left, operation, right)), nil
+	}
+	switch operation {
+	case token.ADD, token.SUB, token.MUL, token.QUO, token.REM,
+		token.AND, token.OR, token.XOR, token.AND_NOT, token.SHL, token.SHR:
+		if left.Kind() != constant.Int || right.Kind() != constant.Int {
+			return nil, diag.Errorf("constant recursion applies %s to non-integers", operation)
+		}
+		if (operation == token.QUO || operation == token.REM) && constant.Sign(right) == 0 {
+			return nil, diag.Errorf("constant recursion divides by zero")
+		}
+		if operation == token.SHL || operation == token.SHR {
+			shift, ok := constant.Uint64Val(right)
+			if !ok || shift > 64 {
+				return nil, diag.Errorf("constant recursion shift exceeds the evaluation bound")
+			}
+		}
+		return constant.BinaryOp(left, operation, right), nil
+	default:
+		return nil, diag.Errorf("constant recursion uses unsupported binary operation %s", operation)
+	}
+}
+
+func normalizeRecursionConstant(value constant.Value, typ types.Type, sizes types.Sizes) (constant.Value, error) {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	if !ok {
+		return nil, diag.Errorf("constant recursion uses unsupported type %s", typ)
+	}
+	if basic.Kind() == types.Bool {
+		if value.Kind() != constant.Bool {
+			return nil, diag.Errorf("constant recursion value is not representable as bool")
+		}
+		return value, nil
+	}
+	if basic.Info()&types.IsInteger == 0 || value.Kind() != constant.Int {
+		return nil, diag.Errorf("constant recursion uses unsupported value type %s", typ)
+	}
+	bits := sizes.Sizeof(typ) * 8
+	if bits < 1 || bits > 64 {
+		return nil, diag.Errorf("constant recursion integer width %d is unsupported", bits)
+	}
+	one := constant.MakeInt64(1)
+	modulus := constant.Shift(one, token.SHL, uint(bits))
+	wrapped := constant.BinaryOp(value, token.REM, modulus)
+	if constant.Sign(wrapped) < 0 {
+		wrapped = constant.BinaryOp(wrapped, token.ADD, modulus)
+	}
+	if basic.Info()&types.IsUnsigned == 0 {
+		half := constant.Shift(one, token.SHL, uint(bits-1))
+		if constant.Compare(wrapped, token.GEQ, half) {
+			wrapped = constant.BinaryOp(wrapped, token.SUB, modulus)
+		}
+	}
+	return wrapped, nil
+}
+
+// ResolveCallHooks supplies package-specific external call classifiers used by
+// ResolveCallTarget until those classifiers migrate to check.
+type ResolveCallHooks struct {
+	ClassifyExternal func(external *mir.ExternalFunc, ruraqPackagePath string) (mir.CallResolution, bool)
+}
+
+// ResolveCallTarget is the single per-target call classification shared across
 // SSA discovery, MIR edge construction, escape analysis, semantic validation,
 // and backend lowering. It binds only physically irreducible kernel, runtime,
 // and bodyless-leaf boundaries and never rejects or skips ordinary Go bodies
 // based on package path alone.
-func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody bool) callResolution {
+func ResolveCallTarget(external *mir.ExternalFunc, ruraqPackagePath string, hasBody bool, hooks ResolveCallHooks) mir.CallResolution {
 	if external == nil {
-		return callResolution{Kind: callResolveOrdinaryBody}
+		return mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
 	}
-	if isCompilerIntrinsic(external, ruraqPackagePath) {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractCompilerIntrinsic}
-	}
-	if _, ok := resolveSemanticOperationIR(external); ok {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSemanticOp}
+	if hooks.ClassifyExternal != nil {
+		if res, ok := hooks.ClassifyExternal(external, ruraqPackagePath); ok {
+			return res
+		}
 	}
 	if external.PkgPath == "context" && external.Name == "Background" {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractContextBackground}
-	}
-	if _, ok := resolveMathRandV2OperationIR(external); ok {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractMathRandV2}
-	}
-	if _, ok := resolveTimeStdlibOperationIR(external); ok {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractTimeStdlib}
-	}
-	if _, ok := resolveTaskIdentityCallIR(external); ok {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractTaskIdentity}
-	}
-	if isSlogAttrConstructorIR(external) {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSlog}
-	}
-	if _, ok := resolveSlogOperationIR(external); ok {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSlog}
-	}
-	if isUnsafeFunctionIR(external) {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractUnsafe}
-	}
-	if isMathFloatBitsFunction(external.Object) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractMathFloatBits}
-	}
-	if isBoolToUint8Intrinsic(external.Object) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractBoolToUint8}
-	}
-	if isFIPSIndicatorIntrinsic(external) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFIPSIndicator}
-	}
-	if isWriteString(external) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractWriteString}
-	}
-	if _, ok := resolveByteAlgLeafIR(external); ok {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractByteAlgLeaf}
-	}
-	if isErrorsIsFunctionIR(external) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractErrorsIs}
-	}
-	if fnvWidthIR(external) != 0 {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFNV}
-	}
-	if _, ok := resolveNetipOperationIR(external); ok {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractNetip}
-	}
-	if isRuntimeCallersIR(external) {
-		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractRuntimeCallers}
-	}
-	if isNetUDPAddrFromAddrPortIR(external) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractNetUDPAddr}
-	}
-	if _, supported := resolveRuntimeLeafOpIR(external); supported {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractCompilerIntrinsic}
-	}
-	if isUnixPtraceRegsPCIR(external) {
-		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractPtraceRegsPC}
+		return mir.CallResolution{Kind: mir.CallResolveNecessarySpecialization, Contract: mir.ExactContractContextBackground}
 	}
 	if external.PkgPath == "iter" && (external.Name == "Pull" || external.Name == "Pull2" ||
 		strings.HasPrefix(external.Name, "Pull[") || strings.HasPrefix(external.Name, "Pull2[") ||
 		external.Name == "newcoro" || external.Name == "coroswitch") {
-		return callResolution{
-			Kind:   callResolveUnavailableExternal,
+		return mir.CallResolution{
+			Kind:   mir.CallResolveUnavailableExternal,
 			Reason: "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)",
 		}
 	}
 	if external.PkgPath == "runtime" && (external.Name == "newcoro" || external.Name == "coroswitch") {
-		return callResolution{
-			Kind:   callResolveUnavailableExternal,
+		return mir.CallResolution{
+			Kind:   mir.CallResolveUnavailableExternal,
 			Reason: "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)",
 		}
 	}
 	if hasBody {
-		return callResolution{Kind: callResolveOrdinaryBody}
+		return mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
 	}
-	return callResolution{
-		Kind:   callResolveUnavailableExternal,
+	return mir.CallResolution{
+		Kind:   mir.CallResolveUnavailableExternal,
 		Reason: "declaration has no Go SSA body or exact compiler contract",
 	}
 }
 
+// RefineAnalysis provides the minimal analysis facts needed by RefineFunctionIR
+// to avoid disturbing omitted range checks or dynamic phi slices.
+type RefineAnalysis struct {
+	OmittedRangeInstrs map[*mir.Inst]bool
+	IsDynamicPhiSlice  func(*mir.Inst) bool
+}
 
-// Returns the number of simplified or eliminated instructions.
-func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
+// InlineHooks supplies package-specific type predicates used by subprogram
+// inlining and single-frame allocation promotion until those predicates migrate
+// to check.
+type InlineHooks struct {
+	IsMemoryType                      func(typ types.Type) bool
+	IsReadOnlyStructPointerGlobalType func(typ types.Type) bool
+}
+
+// RefineFunctionIR simplifies a single function's MIR in place and returns the
+// number of simplified or eliminated instructions.
+func RefineFunctionIR(fn *mir.Func, analysis *RefineAnalysis) int {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return 0
 	}
@@ -136,9 +550,9 @@ func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
 }
 
 // domTree stores immediate dominators, dominator-tree children, and dominance
-// frontiers for a FunctionIR using dense 0..n-1 block indices (Cooper-Harvey-Kennedy).
+// frontiers for a mir.Func using dense 0..n-1 block indices (Cooper-Harvey-Kennedy).
 type domTree struct {
-	blockIdx map[*BlockIR]int
+	blockIdx map[*mir.Block]int
 	rpo      []int
 	rpoPos   []int
 	idom     []int
@@ -146,10 +560,10 @@ type domTree struct {
 	df       [][]int
 }
 
-func buildDomTree(fn *FunctionIR) *domTree {
+func buildDomTree(fn *mir.Func) *domTree {
 	n := len(fn.Blocks)
 	dt := &domTree{
-		blockIdx: make(map[*BlockIR]int, n),
+		blockIdx: make(map[*mir.Block]int, n),
 		rpoPos:   make([]int, n),
 		idom:     make([]int, n),
 		children: make([][]int, n),
@@ -279,26 +693,26 @@ func (dt *domTree) dominates(a, b int) bool {
 	return true
 }
 
-// refineMultiBlockSROAIR promotes non-escaping integer IROpAlloc slots used
-// across multiple basic blocks to SSA values with IROpPhi nodes at dominance
+// refineMultiBlockSROAIR promotes non-escaping integer mir.OpAlloc slots used
+// across multiple basic blocks to SSA values with mir.OpPhi nodes at dominance
 // frontiers (mem2reg).
-func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
+func refineMultiBlockSROAIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 	if fn == nil || dt == nil || len(dt.rpo) == 0 {
 		return 0
 	}
 	type candidate struct {
-		alloc    *InstructionIR
+		alloc    *mir.Inst
 		elemType types.Type
-		zeroID   ValueID
+		zeroID   mir.ValueID
 		stores   []int // block indices containing stores
 	}
 	var cands []candidate
 	for _, blk := range fn.Blocks {
 		for _, inst := range blk.Instructions {
-			if inst.Operation != IROpAlloc || inst.Heap || inst.ID == NoValue {
+			if inst.Operation != mir.OpAlloc || inst.Heap || inst.ID == mir.NoValue {
 				continue
 			}
-			if analysis != nil && analysis.omittedRangeInstrsIR[inst] {
+			if analysis != nil && analysis.OmittedRangeInstrs[inst] {
 				continue
 			}
 			val := fn.Value(inst.ID)
@@ -326,14 +740,14 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 					multiBlock = true
 				}
 				switch u.Operation {
-				case IROpStore:
+				case mir.OpStore:
 					if len(u.Args) != 2 || u.Args[0] != inst.ID || u.Args[1] == inst.ID {
 						eligible = false
 					} else {
 						storeBlocks[bIdx] = true
 					}
-				case IROpUnOp:
-					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == NoValue {
+				case mir.OpUnOp:
+					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == mir.NoValue {
 						eligible = false
 					} else if uv := fn.Value(u.ID); uv == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(ptr.Elem())) {
 						eligible = false
@@ -348,10 +762,10 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 			if !eligible || !multiBlock || len(storeBlocks) == 0 {
 				continue
 			}
-			zeroID := ValueID(len(fn.Values))
-			fn.Values = append(fn.Values, &ValueIR{
+			zeroID := mir.ValueID(len(fn.Values))
+			fn.Values = append(fn.Values, &mir.Value{
 				ID:       zeroID,
-				Kind:     ValConst,
+				Kind:     mir.ValConst,
 				Type:     ptr.Elem(),
 				Function: fn,
 				Const:    constant.MakeInt64(0),
@@ -375,7 +789,7 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 	changed := 0
 	for _, cand := range cands {
 		allocID := cand.alloc.ID
-		hasPhi := make(map[int]*InstructionIR)
+		hasPhi := make(map[int]*mir.Inst)
 		inWork := make(map[int]bool)
 		work := append([]int(nil), cand.stores...)
 		for _, b := range work {
@@ -389,26 +803,26 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 					continue
 				}
 				fBlk := fn.Blocks[f]
-				phiID := ValueID(len(fn.Values))
-				edges := make([]PhiEdgeIR, len(fBlk.Predecessors))
+				phiID := mir.ValueID(len(fn.Values))
+				edges := make([]mir.PhiEdge, len(fBlk.Predecessors))
 				for i, p := range fBlk.Predecessors {
-					edges[i] = PhiEdgeIR{Pred: p, Value: cand.zeroID}
+					edges[i] = mir.PhiEdge{Pred: p, Value: cand.zeroID}
 				}
-				phi := &InstructionIR{
+				phi := &mir.Inst{
 					ID:        phiID,
-					Operation: IROpPhi,
+					Operation: mir.OpPhi,
 					Type:      cand.elemType,
 					Block:     fBlk,
 					PhiEdges:  edges,
 				}
-				fn.Values = append(fn.Values, &ValueIR{
+				fn.Values = append(fn.Values, &mir.Value{
 					ID:       phiID,
-					Kind:     ValInstr,
+					Kind:     mir.ValInstr,
 					Type:     cand.elemType,
 					Function: fn,
 					Def:      phi,
 				})
-				fBlk.Instructions = append([]*InstructionIR{phi}, fBlk.Instructions...)
+				fBlk.Instructions = append([]*mir.Inst{phi}, fBlk.Instructions...)
 				hasPhi[f] = phi
 				if !inWork[f] {
 					inWork[f] = true
@@ -418,8 +832,8 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 		}
 
 		// Preorder rename over dominator tree.
-		valStack := []ValueID{cand.zeroID}
-		removed := make(map[*InstructionIR]bool)
+		valStack := []mir.ValueID{cand.zeroID}
+		removed := make(map[*mir.Inst]bool)
 		var rename func(bIdx int)
 		rename = func(bIdx int) {
 			depth := len(valStack)
@@ -432,12 +846,12 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 					removed[inst] = true
 					continue
 				}
-				if inst.Operation == IROpStore && len(inst.Args) == 2 && inst.Args[0] == allocID {
+				if inst.Operation == mir.OpStore && len(inst.Args) == 2 && inst.Args[0] == allocID {
 					valStack = append(valStack, inst.Args[1])
 					removed[inst] = true
 					continue
 				}
-				if inst.Operation == IROpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 && inst.Args[0] == allocID {
+				if inst.Operation == mir.OpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 && inst.Args[0] == allocID {
 					replaceValueUsesIR(fn, inst.ID, valStack[len(valStack)-1])
 					removed[inst] = true
 				}
@@ -480,18 +894,18 @@ func refineMultiBlockSROAIR(fn *FunctionIR, dt *domTree, analysis *functionAnaly
 
 // refineGVNIR performs dominator-scoped Global Value Numbering / CSE for pure
 // scalar IR operations.
-func refineGVNIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
+func refineGVNIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 	if fn == nil || dt == nil || len(dt.rpo) == 0 {
 		return 0
 	}
 	type gvnKey struct {
-		op   IROperation
+		op   mir.Op
 		tok  token.Token
-		arg0 ValueID
-		arg1 ValueID
+		arg0 mir.ValueID
+		arg1 mir.ValueID
 	}
-	table := make(map[gvnKey]ValueID)
-	removed := make(map[*InstructionIR]bool)
+	table := make(map[gvnKey]mir.ValueID)
+	removed := make(map[*mir.Inst]bool)
 	changed := 0
 
 	var visit func(bIdx int)
@@ -499,10 +913,10 @@ func refineGVNIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
 		var inserted []gvnKey
 		blk := fn.Blocks[bIdx]
 		for _, inst := range blk.Instructions {
-			if inst.ID == NoValue || (analysis != nil && analysis.omittedRangeInstrsIR[inst]) {
+			if inst.ID == mir.NoValue || (analysis != nil && analysis.OmittedRangeInstrs[inst]) {
 				continue
 			}
-			if inst.Operation != IROpBinOp || len(inst.Args) != 2 {
+			if inst.Operation != mir.OpBinOp || len(inst.Args) != 2 {
 				continue
 			}
 			if inst.Token == token.QUO || inst.Token == token.REM {
@@ -556,7 +970,7 @@ func refineGVNIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
 
 // refineLICMIR hoists loop-invariant pure scalar binary expressions into a
 // unique dominating preheader block.
-func refineLICMIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
+func refineLICMIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 	if fn == nil || dt == nil || len(dt.rpo) == 0 {
 		return 0
 	}
@@ -588,7 +1002,7 @@ func refineLICMIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
 			}
 			// Find a unique external preheader whose sole successor is header.
 			header := fn.Blocks[hIdx]
-			var preheader *BlockIR
+			var preheader *mir.Block
 			validPreheader := true
 			for _, p := range header.Predecessors {
 				pIdx, ok := dt.blockIdx[p]
@@ -605,10 +1019,10 @@ func refineLICMIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
 				continue
 			}
 			// Collect values defined inside the loop.
-			defInLoop := make(map[ValueID]bool)
+			defInLoop := make(map[mir.ValueID]bool)
 			for lIdx := range inLoop {
 				for _, inst := range fn.Blocks[lIdx].Instructions {
-					if inst.ID != NoValue {
+					if inst.ID != mir.NoValue {
 						defInLoop[inst.ID] = true
 					}
 				}
@@ -621,9 +1035,9 @@ func refineLICMIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
 				lBlk := fn.Blocks[lIdx]
 				kept := lBlk.Instructions[:0]
 				for _, inst := range lBlk.Instructions {
-					if inst.ID != NoValue && inst.Operation == IROpBinOp && len(inst.Args) == 2 &&
+					if inst.ID != mir.NoValue && inst.Operation == mir.OpBinOp && len(inst.Args) == 2 &&
 						inst.Token != token.QUO && inst.Token != token.REM &&
-						(analysis == nil || !analysis.omittedRangeInstrsIR[inst]) {
+						(analysis == nil || !analysis.OmittedRangeInstrs[inst]) {
 						if val := fn.Value(inst.ID); val != nil && isInteger(val.Type) &&
 							!defInLoop[inst.Args[0]] && !defInLoop[inst.Args[1]] {
 							// Insert right before preheader terminator.
@@ -646,8 +1060,8 @@ func refineLICMIR(fn *FunctionIR, dt *domTree, analysis *functionAnalysis) int {
 	return changed
 }
 
-func replaceValueUsesIR(fn *FunctionIR, oldID, newID ValueID) {
-	if fn == nil || oldID == NoValue || newID == NoValue || oldID == newID {
+func replaceValueUsesIR(fn *mir.Func, oldID, newID mir.ValueID) {
+	if fn == nil || oldID == mir.NoValue || newID == mir.NoValue || oldID == newID {
 		return
 	}
 	for _, block := range fn.Blocks {
@@ -686,7 +1100,7 @@ func replaceValueUsesIR(fn *FunctionIR, oldID, newID ValueID) {
 	}
 }
 
-func rebuildValueUsersIR(fn *FunctionIR) {
+func rebuildValueUsersIR(fn *mir.Func) {
 	if fn == nil {
 		return
 	}
@@ -695,8 +1109,8 @@ func rebuildValueUsersIR(fn *FunctionIR) {
 			v.Users = v.Users[:0]
 		}
 	}
-	addUser := func(id ValueID, inst *InstructionIR) {
-		if id == NoValue {
+	addUser := func(id mir.ValueID, inst *mir.Inst) {
+		if id == mir.NoValue {
 			return
 		}
 		v := fn.Value(id)
@@ -734,18 +1148,18 @@ func rebuildValueUsersIR(fn *FunctionIR) {
 	}
 }
 
-// refineScalarSROAIR promotes non-escaping single-block scalar IROpAlloc slots
-// (whose only users are IROpStore and IROpUnOp(MUL) in the defining block)
+// refineScalarSROAIR promotes non-escaping single-block scalar mir.OpAlloc slots
+// (whose only users are mir.OpStore and mir.OpUnOp(MUL) in the defining block)
 // directly to SSA values.
-func refineScalarSROAIR(fn *FunctionIR, analysis *functionAnalysis) int {
+func refineScalarSROAIR(fn *mir.Func, analysis *RefineAnalysis) int {
 	changed := 0
 	for _, block := range fn.Blocks {
-		removed := make(map[*InstructionIR]bool)
+		removed := make(map[*mir.Inst]bool)
 		for _, inst := range block.Instructions {
-			if inst.Operation != IROpAlloc || inst.Heap || inst.ID == NoValue {
+			if inst.Operation != mir.OpAlloc || inst.Heap || inst.ID == mir.NoValue {
 				continue
 			}
-			if analysis != nil && analysis.omittedRangeInstrsIR[inst] {
+			if analysis != nil && analysis.OmittedRangeInstrs[inst] {
 				continue
 			}
 			val := fn.Value(inst.ID)
@@ -756,7 +1170,7 @@ func refineScalarSROAIR(fn *FunctionIR, analysis *functionAnalysis) int {
 			if !ok || !isScalar(ptr.Elem()) {
 				continue
 			}
-			// Check that all users are IROpStore (addr=inst.ID) or IROpUnOp(MUL) in the same block.
+			// Check that all users are mir.OpStore (addr=inst.ID) or mir.OpUnOp(MUL) in the same block.
 			eligible := len(val.Users) > 0
 			for _, u := range val.Users {
 				if u.Block != block {
@@ -764,12 +1178,12 @@ func refineScalarSROAIR(fn *FunctionIR, analysis *functionAnalysis) int {
 					break
 				}
 				switch u.Operation {
-				case IROpStore:
+				case mir.OpStore:
 					if len(u.Args) != 2 || u.Args[0] != inst.ID || u.Args[1] == inst.ID {
 						eligible = false
 					}
-				case IROpUnOp:
-					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == NoValue {
+				case mir.OpUnOp:
+					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == mir.NoValue {
 						eligible = false
 					}
 					if uv := fn.Value(u.ID); uv == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(ptr.Elem())) {
@@ -786,20 +1200,20 @@ func refineScalarSROAIR(fn *FunctionIR, analysis *functionAnalysis) int {
 				continue
 			}
 			// Simulate the single block to forward stored scalar values to loads.
-			var current ValueID
+			var current mir.ValueID
 			canEliminate := true
 			type replacement struct {
-				load *InstructionIR
-				src  ValueID
+				load *mir.Inst
+				src  mir.ValueID
 			}
 			var reps []replacement
-			var stores []*InstructionIR
+			var stores []*mir.Inst
 			for _, cur := range block.Instructions {
-				if cur.Operation == IROpStore && len(cur.Args) == 2 && cur.Args[0] == inst.ID {
+				if cur.Operation == mir.OpStore && len(cur.Args) == 2 && cur.Args[0] == inst.ID {
 					current = cur.Args[1]
 					stores = append(stores, cur)
-				} else if cur.Operation == IROpUnOp && cur.Token == token.MUL && len(cur.Args) == 1 && cur.Args[0] == inst.ID {
-					if current == NoValue {
+				} else if cur.Operation == mir.OpUnOp && cur.Token == token.MUL && len(cur.Args) == 1 && cur.Args[0] == inst.ID {
+					if current == mir.NoValue {
 						// Reads zero-initialized value before first store; skip SROA for safety.
 						canEliminate = false
 						break
@@ -835,21 +1249,21 @@ func refineScalarSROAIR(fn *FunctionIR, analysis *functionAnalysis) int {
 	return changed
 }
 
-// refineAlgebraicAndPhiIR simplifies trivial IROpPhi nodes and scalar binary
+// refineAlgebraicAndPhiIR simplifies trivial mir.OpPhi nodes and scalar binary
 // identities (x+0, x-0, x|0, x^0, x*1, x<<0, x>>0).
-func refineAlgebraicAndPhiIR(fn *FunctionIR, analysis *functionAnalysis) int {
+func refineAlgebraicAndPhiIR(fn *mir.Func, analysis *RefineAnalysis) int {
 	changed := 0
 	for _, block := range fn.Blocks {
-		removed := make(map[*InstructionIR]bool)
+		removed := make(map[*mir.Inst]bool)
 		for _, inst := range block.Instructions {
-			if inst.ID == NoValue {
+			if inst.ID == mir.NoValue {
 				continue
 			}
-			if analysis != nil && (analysis.omittedRangeInstrsIR[inst] || len(analysis.dynamicPhiSlicesIR) > 0 && inst.Operation == IROpPhi) {
-				if _, isDynPhi := analysis.dynamicPhiSlicesIR[inst]; isDynPhi {
+			if analysis != nil {
+				if inst.Operation == mir.OpPhi && analysis.IsDynamicPhiSlice != nil && analysis.IsDynamicPhiSlice(inst) {
 					continue
 				}
-				if analysis.omittedRangeInstrsIR[inst] {
+				if analysis.OmittedRangeInstrs[inst] {
 					continue
 				}
 			}
@@ -858,35 +1272,35 @@ func refineAlgebraicAndPhiIR(fn *FunctionIR, analysis *functionAnalysis) int {
 				continue
 			}
 			switch inst.Operation {
-			case IROpPhi:
+			case mir.OpPhi:
 				if len(inst.PhiEdges) == 0 {
 					continue
 				}
-				var unique ValueID
+				var unique mir.ValueID
 				trivial := true
 				for _, edge := range inst.PhiEdges {
 					if edge.Value == inst.ID {
 						continue
 					}
-					if edge.Value == NoValue {
+					if edge.Value == mir.NoValue {
 						trivial = false
 						break
 					}
-					if unique == NoValue {
+					if unique == mir.NoValue {
 						unique = edge.Value
 					} else if unique != edge.Value {
 						trivial = false
 						break
 					}
 				}
-				if trivial && unique != NoValue {
+				if trivial && unique != mir.NoValue {
 					if uv := fn.Value(unique); uv != nil && types.Identical(types.Unalias(uv.Type), types.Unalias(val.Type)) {
 						replaceValueUsesIR(fn, inst.ID, unique)
 						removed[inst] = true
 						changed++
 					}
 				}
-			case IROpBinOp:
+			case mir.OpBinOp:
 				if len(inst.Args) != 2 || !isInteger(val.Type) {
 					continue
 				}
@@ -894,7 +1308,7 @@ func refineAlgebraicAndPhiIR(fn *FunctionIR, analysis *functionAnalysis) int {
 				if lhs == nil || rhs == nil {
 					continue
 				}
-				if rep := simplifyScalarBinOpIR(inst.Token, lhs, rhs, val.Type); rep != NoValue {
+				if rep := simplifyScalarBinOpIR(inst.Token, lhs, rhs, val.Type); rep != mir.NoValue {
 					replaceValueUsesIR(fn, inst.ID, rep)
 					removed[inst] = true
 					changed++
@@ -914,8 +1328,8 @@ func refineAlgebraicAndPhiIR(fn *FunctionIR, analysis *functionAnalysis) int {
 	return changed
 }
 
-func simplifyScalarBinOpIR(op token.Token, lhs, rhs *ValueIR, resultType types.Type) ValueID {
-	sameType := func(v *ValueIR) bool {
+func simplifyScalarBinOpIR(op token.Token, lhs, rhs *mir.Value, resultType types.Type) mir.ValueID {
+	sameType := func(v *mir.Value) bool {
 		return v != nil && v.Type != nil && types.Identical(types.Unalias(v.Type), types.Unalias(resultType))
 	}
 	if rhs.IsConst() && rhs.Const != nil && rhs.Const.Kind() == constant.Int && sameType(lhs) {
@@ -946,25 +1360,25 @@ func simplifyScalarBinOpIR(op token.Token, lhs, rhs *ValueIR, resultType types.T
 			}
 		}
 	}
-	return NoValue
+	return mir.NoValue
 }
 
 // refineDeadPureIR removes pure scalar SSA instructions with zero users.
-func refineDeadPureIR(fn *FunctionIR, analysis *functionAnalysis) int {
+func refineDeadPureIR(fn *mir.Func, analysis *RefineAnalysis) int {
 	changed := 0
 	for _, block := range fn.Blocks {
 		kept := block.Instructions[:0]
 		for _, inst := range block.Instructions {
-			if inst.ID != NoValue && (analysis == nil || !analysis.omittedRangeInstrsIR[inst]) {
+			if inst.ID != mir.NoValue && (analysis == nil || !analysis.OmittedRangeInstrs[inst]) {
 				v := fn.Value(inst.ID)
 				if v != nil && len(v.Users) == 0 && isScalar(v.Type) {
 					switch inst.Operation {
-					case IROpBinOp:
+					case mir.OpBinOp:
 						if inst.Token != token.QUO && inst.Token != token.REM {
 							changed++
 							continue
 						}
-					case IROpUnOp:
+					case mir.OpUnOp:
 						if inst.Token != token.MUL && inst.Token != token.ARROW {
 							changed++
 							continue
@@ -982,14 +1396,14 @@ func refineDeadPureIR(fn *FunctionIR, analysis *functionAnalysis) int {
 // estimateFunctionStackIR conservatively estimates local stack bytes required
 // by fn so subprogram inlining enforces the 384-byte combined ceiling (leaving
 // 128 B headroom under Linux's 512-byte limit).
-func estimateFunctionStackIR(fn *FunctionIR, sizes types.Sizes) int {
+func estimateFunctionStackIR(fn *mir.Func, sizes types.Sizes) int {
 	if fn == nil || sizes == nil {
 		return 0
 	}
 	total := 32 // callee-saved / ABI frame headroom
 	for _, blk := range fn.Blocks {
 		for _, inst := range blk.Instructions {
-			if inst.Operation == IROpAlloc && inst.Type != nil {
+			if inst.Operation == mir.OpAlloc && inst.Type != nil {
 				if ptr, ok := types.Unalias(inst.Type).Underlying().(*types.Pointer); ok {
 					sz := int(sizes.Sizeof(ptr.Elem()))
 					if sz > 0 {
@@ -1002,7 +1416,7 @@ func estimateFunctionStackIR(fn *FunctionIR, sizes types.Sizes) int {
 	return total
 }
 
-func functionIRInsnCount(fn *FunctionIR) int {
+func functionIRInsnCount(fn *mir.Func) int {
 	if fn == nil {
 		return 0
 	}
@@ -1015,7 +1429,7 @@ func functionIRInsnCount(fn *FunctionIR) int {
 
 // canInlineCalleeIR decides whether callee is eligible for inlining into
 // caller under size, recursion, and 384-byte combined stack budgets.
-func canInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
+func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, callSiteCount int, recursive bool, sizes types.Sizes, hooks InlineHooks) bool {
 	if caller == nil || callee == nil || caller == callee || recursive {
 		return false
 	}
@@ -1026,7 +1440,7 @@ func canInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *Instr
 	// Unconditional micro-inlining (<= 32 IR ops, 0 allocs) bypasses caller
 	// size caps strictly for non-ABI callees (e.g. empty !windows
 	// filepathlite.postClean(out *lazybuf), (*strings.Builder).Cap).
-	if (calleeNeedsMandatoryNonABIInlineIR(module, caller, callee, call, sizes) || calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes)) &&
+	if (calleeNeedsMandatoryNonABIInlineIR(module, caller, callee, call, sizes) || calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks)) &&
 		isMicroInlineCalleeIR(module, caller, callee, call) {
 		return true
 	}
@@ -1041,7 +1455,7 @@ func canInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *Instr
 			return true
 		}
 	}
-	if calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes) {
+	if calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks) {
 		if insns > maxProvenanceInlineCalleeOps {
 			return false
 		}
@@ -1059,7 +1473,7 @@ func canInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *Instr
 // isMicroInlineCalleeIR reports whether callee is an empty function or tiny
 // pure helper (<= 32 IR ops, no local allocations or side-effecting runtime
 // operations) that should always inline regardless of caller size.
-func isMicroInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR) bool {
+func isMicroInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst) bool {
 	if callee == nil || len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
 	}
@@ -1082,7 +1496,7 @@ func isMicroInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *I
 		}
 		if res.Len() == 1 {
 			rt := types.Unalias(res.At(0).Type())
-			if isRoot && isInterfaceType(rt) && !isErrorType(rt) {
+			if isRoot && mir.IsInterfaceType(rt) && !isErrorType(rt) {
 				return false
 			}
 			if !isInlineSafeReturnTypeIR(rt) {
@@ -1106,11 +1520,11 @@ func isMicroInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *I
 				continue
 			}
 			switch inst.Operation {
-			case IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+			case mir.OpAlloc, mir.OpMakeSlice, mir.OpMakeMap, mir.OpMakeChan, mir.OpMakeClosure, mir.OpDefer, mir.OpGo, mir.OpPanic, mir.OpRunDefers:
 				return false
-			case IROpReturn:
+			case mir.OpReturn:
 				hasReturn = true
-			case IROpCall:
+			case mir.OpCall:
 				if inst.Call == nil || inst.Call.IsInvoke || inst.Call.Builtin == "recover" {
 					return false
 				}
@@ -1122,7 +1536,7 @@ func isMicroInlineCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *I
 
 // calleeReturnsFuncIR reports whether callee returns a function value
 // (such as iter.Seq / iter.Seq2 producers) that cannot cross the BPF ABI.
-func calleeReturnsFuncIR(callee *FunctionIR) bool {
+func calleeReturnsFuncIR(callee *mir.Func) bool {
 	if callee == nil || callee.Signature == nil {
 		return false
 	}
@@ -1138,7 +1552,7 @@ func calleeReturnsFuncIR(callee *FunctionIR) bool {
 // calleeHasSliceStructPointerParamIR reports whether callee takes a pointer to
 // a struct containing slice, string, or self-pointer fields (e.g. *strings.Builder,
 // *bytes.Buffer, *lazybuf).
-func calleeHasSliceStructPointerParamIR(callee *FunctionIR) bool {
+func calleeHasSliceStructPointerParamIR(callee *mir.Func) bool {
 	if callee == nil {
 		return false
 	}
@@ -1173,7 +1587,7 @@ func calleeHasSliceStructPointerParamIR(callee *FunctionIR) bool {
 // calleeNeedsMandatoryNonABIInlineIR identifies callees whose signature cannot
 // cross the BPF subprogram ABI (func returns, non-root pointer-to-slice-struct
 // receivers, slice returns, multi-word struct returns, or MakeClosure adapters).
-func calleeNeedsMandatoryNonABIInlineIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, sizes types.Sizes) bool {
+func calleeNeedsMandatoryNonABIInlineIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, sizes types.Sizes) bool {
 	if caller == nil || callee == nil {
 		return false
 	}
@@ -1205,7 +1619,7 @@ func calleeNeedsMandatoryNonABIInlineIR(module *ModuleIR, caller, callee *Functi
 	return false
 }
 
-func calleeHasStaticFuncArgIR(caller, callee *FunctionIR, call *InstructionIR) bool {
+func calleeHasStaticFuncArgIR(caller, callee *mir.Func, call *mir.Inst) bool {
 	if caller == nil || callee == nil || call == nil || call.Call == nil || len(call.Call.Args) != len(callee.Params) {
 		return false
 	}
@@ -1229,7 +1643,7 @@ func calleeHasStaticFuncArgIR(caller, callee *FunctionIR, call *InstructionIR) b
 // whose result does not escape caller via return. Inlining constructors keeps
 // the allocated struct on the caller's stack and exposes its concrete type to
 // interface devirtualization.
-func isConstructorCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR) bool {
+func isConstructorCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst) bool {
 	if caller == nil || callee == nil || call == nil || callee.Signature == nil ||
 		len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
@@ -1244,7 +1658,7 @@ func isConstructorCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *I
 		return false
 	}
 	rt := types.Unalias(res.At(0).Type())
-	isNonErrorIface := isInterfaceType(rt) && !isErrorType(rt)
+	isNonErrorIface := mir.IsInterfaceType(rt) && !isErrorType(rt)
 	if isNonErrorIface && module != nil && module.Entry != nil && callee.PkgPath == module.Entry.PkgPath {
 		return false
 	}
@@ -1262,10 +1676,10 @@ func isConstructorCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *I
 	}
 	// Never inline a pointer constructor if the caller immediately returns the
 	// pointer (preserves local-stack escape diagnostics).
-	if isStructPtr && call.ID != NoValue {
+	if isStructPtr && call.ID != mir.NoValue {
 		if cv := caller.Value(call.ID); cv != nil {
 			for _, u := range cv.Users {
-				if u != nil && u.Operation == IROpReturn {
+				if u != nil && u.Operation == mir.OpReturn {
 					return false
 				}
 			}
@@ -1317,7 +1731,7 @@ func scalarizedTypeWordsIR(typ types.Type, sizes types.Sizes) int {
 	}
 }
 
-func scalarizedParamWordsIR(fn *FunctionIR, sizes types.Sizes) int {
+func scalarizedParamWordsIR(fn *mir.Func, sizes types.Sizes) int {
 	if fn == nil {
 		return 0
 	}
@@ -1330,8 +1744,8 @@ func scalarizedParamWordsIR(fn *FunctionIR, sizes types.Sizes) int {
 	return words
 }
 
-func valueTracesToLocalPointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if fn == nil || id == NoValue || seen[id] {
+func valueTracesToLocalPointerIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool) bool {
+	if fn == nil || id == mir.NoValue || seen[id] {
 		return false
 	}
 	seen[id] = true
@@ -1339,20 +1753,20 @@ func valueTracesToLocalPointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]bo
 	if v == nil {
 		return false
 	}
-	if v.Kind == ValParam {
+	if v.Kind == mir.ValParam {
 		return true
 	}
 	if v.Def == nil {
 		return false
 	}
 	switch v.Def.Operation {
-	case IROpAlloc:
+	case mir.OpAlloc:
 		return true
-	case IROpFieldAddr, IROpIndexAddr, IROpChangeType, IROpConvert:
+	case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpChangeType, mir.OpConvert:
 		if len(v.Def.Args) > 0 {
 			return valueTracesToLocalPointerIR(fn, v.Def.Args[0], seen)
 		}
-	case IROpPhi:
+	case mir.OpPhi:
 		for _, e := range v.Def.PhiEdges {
 			if valueTracesToLocalPointerIR(fn, e.Value, seen) {
 				return true
@@ -1362,7 +1776,7 @@ func valueTracesToLocalPointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]bo
 	return false
 }
 
-func calleeHasLocalStructReceiverIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR) bool {
+func calleeHasLocalStructReceiverIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst) bool {
 	if callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil || len(callee.Params) == 0 {
 		return false
 	}
@@ -1383,10 +1797,10 @@ func calleeHasLocalStructReceiverIR(module *ModuleIR, caller, callee *FunctionIR
 	if call == nil || call.Call == nil || len(call.Call.Args) == 0 {
 		return false
 	}
-	return valueTracesToLocalPointerIR(caller, call.Call.Args[0], make(map[ValueID]bool))
+	return valueTracesToLocalPointerIR(caller, call.Call.Args[0], make(map[mir.ValueID]bool))
 }
 
-func calleeNeedsProvenanceInlineIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, sizes types.Sizes) bool {
+func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, sizes types.Sizes, hooks InlineHooks) bool {
 	if caller == nil || callee == nil {
 		return false
 	}
@@ -1418,9 +1832,9 @@ func calleeNeedsProvenanceInlineIR(module *ModuleIR, caller, callee *FunctionIR,
 	if call != nil && call.Call != nil {
 		for _, argID := range call.Call.Args {
 			av := caller.Value(argID)
-			if av != nil && av.Def != nil && av.Def.Operation == IROpUnOp && av.Def.Token == token.MUL && len(av.Def.Args) == 1 {
-				if op := caller.Value(av.Def.Args[0]); op != nil && op.Kind == ValGlobal {
-					if _, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice); isSlice || isReadOnlyStructPointerGlobalType(av.Type) {
+			if av != nil && av.Def != nil && av.Def.Operation == mir.OpUnOp && av.Def.Token == token.MUL && len(av.Def.Args) == 1 {
+				if op := caller.Value(av.Def.Args[0]); op != nil && op.Kind == mir.ValGlobal {
+					if _, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice); isSlice || (hooks.IsReadOnlyStructPointerGlobalType != nil && hooks.IsReadOnlyStructPointerGlobalType(av.Type)) {
 						hasGlobalSliceArg = true
 						break
 					}
@@ -1454,7 +1868,7 @@ func calleeNeedsProvenanceInlineIR(module *ModuleIR, caller, callee *FunctionIR,
 					if _, isPtr := types.Unalias(pv.Type).Underlying().(*types.Pointer); isPtr &&
 						call != nil && call.Call != nil && i < len(call.Call.Args) {
 						if av := caller.Value(call.Call.Args[i]); av != nil && av.Def != nil &&
-							(av.Def.Operation == IROpIndexAddr || av.Def.Operation == IROpPhi) {
+							(av.Def.Operation == mir.OpIndexAddr || av.Def.Operation == mir.OpPhi) {
 							needsABIInline = true
 							break
 						}
@@ -1511,7 +1925,7 @@ func calleeNeedsProvenanceInlineIR(module *ModuleIR, caller, callee *FunctionIR,
 		if pv == nil || pv.Type == nil {
 			continue
 		}
-		if _, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok || isReadOnlyStructPointerGlobalType(pv.Type) {
+		if _, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok || (hooks.IsReadOnlyStructPointerGlobalType != nil && hooks.IsReadOnlyStructPointerGlobalType(pv.Type)) {
 			return true
 		}
 	}
@@ -1528,7 +1942,7 @@ const (
 	maxInlinesPerCaller          = 64
 )
 
-func countCalleeOpsIR(fn *FunctionIR) int {
+func countCalleeOpsIR(fn *mir.Func) int {
 	if fn == nil {
 		return 0
 	}
@@ -1541,15 +1955,15 @@ func countCalleeOpsIR(fn *FunctionIR) int {
 	return n
 }
 
-func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
+func checkPostInlineCallDepthIR(module *mir.Module, maxDepth int) error {
 	if module == nil || module.Entry == nil || maxDepth <= 0 {
 		return nil
 	}
 	type edge struct {
-		callee *FunctionIR
+		callee *mir.Func
 		pos    token.Pos
 	}
-	adj := make(map[*FunctionIR][]edge, len(module.Functions))
+	adj := make(map[*mir.Func][]edge, len(module.Functions))
 	for _, fn := range module.Functions {
 		if fn == nil {
 			continue
@@ -1559,7 +1973,7 @@ func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpCall || inst.Call == nil {
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil {
 					continue
 				}
 				if inst.Call.StaticCallee != nil {
@@ -1573,10 +1987,10 @@ func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
 			}
 		}
 	}
-	memo := make(map[*FunctionIR][]edge, len(module.Functions))
-	visiting := make(map[*FunctionIR]bool, len(module.Functions))
-	var longest func(fn *FunctionIR) []edge
-	longest = func(fn *FunctionIR) []edge {
+	memo := make(map[*mir.Func][]edge, len(module.Functions))
+	visiting := make(map[*mir.Func]bool, len(module.Functions))
+	var longest func(fn *mir.Func) []edge
+	longest = func(fn *mir.Func) []edge {
 		if p, ok := memo[fn]; ok {
 			return p
 		}
@@ -1611,7 +2025,7 @@ func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
 	if caller != nil && caller.Source != nil {
 		fset = caller.Source.Fset
 	}
-	return semanticError(fset, tooDeep.pos, rejectImplementation, "static function call depth exceeds the eBPF limit")
+	return implementationError(fset, tooDeep.pos, "static function call depth exceeds the eBPF limit")
 }
 
 // refineInlineSubprogramsIR performs deterministic module-level SSA inlining
@@ -1619,18 +2033,18 @@ func checkPostInlineCallDepthIR(module *ModuleIR, maxDepth int) error {
 // SROA/GVN/LICM can dissolve local allocations that previously crossed the
 // call boundary.
 // devirtualizeKnownInterfaceCallsIR rewrites interface method invocations whose
-// receiver is a direct IROpMakeInterface of a concrete value (for example after
+// receiver is a direct mir.OpMakeInterface of a concrete value (for example after
 // inlining a constructor returning hash.Hash) into direct static calls so
 // subsequent inlining passes can inline the concrete method.
-func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
+func devirtualizeKnownInterfaceCallsIR(module *mir.Module) {
 	if module == nil {
 		return
 	}
 	// 1-hop concrete allocation propagation for non-root interface helpers
 	// (e.g. *bytes.Buffer / *strings.Builder passed to io.Writer helpers).
 	// Never propagates into root-package helpers (preserves TestStdlibFNV).
-	paramConcrete := make(map[*ValueIR]types.Type)
-	paramConflict := make(map[*ValueIR]bool)
+	paramConcrete := make(map[*mir.Value]types.Type)
+	paramConflict := make(map[*mir.Value]bool)
 	for _, caller := range module.Functions {
 		if caller == nil {
 			continue
@@ -1640,7 +2054,7 @@ func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpCall || inst.Call == nil ||
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil ||
 					inst.Call.IsInvoke || inst.Call.StaticCallee == nil {
 					continue
 				}
@@ -1653,12 +2067,12 @@ func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
 				}
 				for i, pID := range callee.Params {
 					pv := callee.Value(pID)
-					if pv == nil || !isInterfaceType(pv.Type) || isErrorType(pv.Type) {
+					if pv == nil || !mir.IsInterfaceType(pv.Type) || isErrorType(pv.Type) {
 						continue
 					}
 					argVal := caller.Value(inst.Call.Args[i])
 					var concreteType types.Type
-					if argVal != nil && argVal.Def != nil && argVal.Def.Operation == IROpMakeInterface && len(argVal.Def.Args) == 1 {
+					if argVal != nil && argVal.Def != nil && argVal.Def.Operation == mir.OpMakeInterface && len(argVal.Def.Args) == 1 {
 						if cv := caller.Value(argVal.Def.Args[0]); cv != nil && cv.Type != nil {
 							concreteType = cv.Type
 						}
@@ -1677,7 +2091,7 @@ func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
 		}
 	}
 	if module.InterfaceParamIR == nil {
-		module.InterfaceParamIR = make(map[*ValueIR]types.Type)
+		module.InterfaceParamIR = make(map[*mir.Value]types.Type)
 	}
 	for pv, ct := range paramConcrete {
 		if !paramConflict[pv] {
@@ -1695,19 +2109,19 @@ func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpCall || inst.Call == nil || !inst.Call.IsInvoke {
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil || !inst.Call.IsInvoke {
 					continue
 				}
 				if len(inst.Call.StaticTargets) != 1 || inst.Call.StaticTargets[0] == nil {
 					continue
 				}
 				recv := fn.Value(inst.Call.Value)
-				if recv == nil || recv.Def == nil || recv.Def.Operation != IROpMakeInterface || len(recv.Def.Args) != 1 {
+				if recv == nil || recv.Def == nil || recv.Def.Operation != mir.OpMakeInterface || len(recv.Def.Args) != 1 {
 					continue
 				}
 				concreteID := recv.Def.Args[0]
 				concreteVal := fn.Value(concreteID)
-				if concreteVal == nil || concreteVal.Def == nil || concreteVal.Def.Operation != IROpAlloc {
+				if concreteVal == nil || concreteVal.Def == nil || concreteVal.Def.Operation != mir.OpAlloc {
 					continue
 				}
 				target := inst.Call.StaticTargets[0]
@@ -1716,10 +2130,10 @@ func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
 				}
 				inst.Call.IsInvoke = false
 				inst.Call.Method = nil
-				inst.Call.Value = NoValue
+				inst.Call.Value = mir.NoValue
 				inst.Call.StaticCallee = target
-				inst.Call.Args = append([]ValueID{concreteID}, inst.Call.Args...)
-				inst.Args = append([]ValueID(nil), inst.Call.Args...)
+				inst.Call.Args = append([]mir.ValueID{concreteID}, inst.Call.Args...)
+				inst.Args = append([]mir.ValueID(nil), inst.Call.Args...)
 				changed = true
 			}
 		}
@@ -1729,19 +2143,28 @@ func devirtualizeKnownInterfaceCallsIR(module *ModuleIR) {
 	}
 }
 
-func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, sizes types.Sizes) int {
+// CheckPostInlineCallDepthIR verifies that the longest static call chain from
+// module.Entry does not exceed maxDepth frames.
+func CheckPostInlineCallDepthIR(module *mir.Module, maxDepth int) error {
+	return checkPostInlineCallDepthIR(module, maxDepth)
+}
+
+// RefineInlineSubprogramsIR performs deterministic module-level SSA inlining
+// of small non-recursive subprograms, followed by local allocation promotion
+// and unreachable-function pruning.
+func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, sizes types.Sizes, hooks InlineHooks) int {
 	if module == nil || len(module.Functions) < 2 {
 		return 0
 	}
 	totalInlined := 0
-	inlinesPerCaller := make(map[*FunctionIR]int, len(module.Functions))
+	inlinesPerCaller := make(map[*mir.Func]int, len(module.Functions))
 
 	for pass := 0; pass < maxInlinePasses; pass++ {
 		devirtualizeKnownInterfaceCallsIR(module)
 		if fused := fuseRangeYieldCallsIR(module, entrySet, false); fused > 0 {
 			totalInlined += fused
 		}
-		funcIdx := make(map[*FunctionIR]int, len(module.Functions))
+		funcIdx := make(map[*mir.Func]int, len(module.Functions))
 		for i, fn := range module.Functions {
 			if fn != nil {
 				funcIdx[fn] = i
@@ -1749,7 +2172,7 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 		}
 
 		// Step 1: count call sites and build deterministic adjacency list.
-		callSiteCount := make(map[*FunctionIR]int, len(module.Functions))
+		callSiteCount := make(map[*mir.Func]int, len(module.Functions))
 		adj := make([][]int, len(module.Functions))
 		for i, fn := range module.Functions {
 			if fn == nil {
@@ -1781,7 +2204,7 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 
 		// 3-color DFS (0=white, 1=gray, 2=black) to mark recursive cycles.
 		color := make([]uint8, len(module.Functions))
-		recursive := make(map[*FunctionIR]bool, len(module.Functions))
+		recursive := make(map[*mir.Func]bool, len(module.Functions))
 		var stack []int
 		var dfs func(u int)
 		dfs = func(u int) {
@@ -1815,7 +2238,7 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 			}
 			leafInlines := 0
 			for inlinesPerCaller[caller] < maxInlinesPerCaller && leafInlines < 128 {
-				callBlk, callIdx, callee := findNextInlinableCallIR(module, caller, funcIdx, entrySet, callSiteCount, recursive, sizes)
+				callBlk, callIdx, callee := findNextInlinableCallIR(module, caller, funcIdx, entrySet, callSiteCount, recursive, sizes, hooks)
 				if callBlk == nil || callee == nil {
 					break
 				}
@@ -1843,7 +2266,7 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 			}
 			promoteSingleFrameAllocsIR(fn)
 			elideSingleAssignAggregateCopiesIR(fn)
-			populateIRMemoryRefs(module, fn)
+			mir.PopulateMemoryRefs(module, fn)
 		}
 		pruneUnreachableFunctionsIR(module, entrySet)
 	}
@@ -1853,13 +2276,13 @@ func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, 
 // pruneUnreachableFunctionsIR removes non-entry functions that became
 // unreachable after inlining all of their call sites, keeping module.Functions
 // and module.CallEdges consistent with VerifyModuleIR.
-func pruneUnreachableFunctionsIR(module *ModuleIR, entrySet map[*FunctionIR]bool) {
+func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool) {
 	if module == nil || len(module.Functions) <= 1 {
 		return
 	}
-	reachable := make(map[*FunctionIR]bool, len(module.Functions))
-	queue := make([]*FunctionIR, 0, len(module.Functions))
-	mark := func(fn *FunctionIR) {
+	reachable := make(map[*mir.Func]bool, len(module.Functions))
+	queue := make([]*mir.Func, 0, len(module.Functions))
+	mark := func(fn *mir.Func) {
 		if fn != nil && !reachable[fn] {
 			reachable[fn] = true
 			queue = append(queue, fn)
@@ -1880,7 +2303,7 @@ func pruneUnreachableFunctionsIR(module *ModuleIR, entrySet map[*FunctionIR]bool
 			}
 		}
 		for _, v := range cur.Values {
-			if v != nil && v.Kind == ValFunc && v.Callee != nil && len(v.Users) > 0 {
+			if v != nil && v.Kind == mir.ValFunc && v.Callee != nil && len(v.Users) > 0 {
 				mark(v.Callee)
 			}
 		}
@@ -1899,7 +2322,7 @@ func pruneUnreachableFunctionsIR(module *ModuleIR, entrySet map[*FunctionIR]bool
 			}
 		}
 	}
-	keptFuncs := make([]*FunctionIR, 0, len(module.Functions))
+	keptFuncs := make([]*mir.Func, 0, len(module.Functions))
 	for _, fn := range module.Functions {
 		if reachable[fn] {
 			keptFuncs = append(keptFuncs, fn)
@@ -1909,7 +2332,7 @@ func pruneUnreachableFunctionsIR(module *ModuleIR, entrySet map[*FunctionIR]bool
 		return
 	}
 	module.Functions = keptFuncs
-	keptEdges := make([]*CallEdgeIR, 0, len(module.CallEdges))
+	keptEdges := make([]*mir.CallEdge, 0, len(module.CallEdges))
 	for _, edge := range module.CallEdges {
 		if edge != nil && reachable[edge.Caller] && (edge.Callee == nil || reachable[edge.Callee]) {
 			keptEdges = append(keptEdges, edge)
@@ -1924,14 +2347,15 @@ func pruneUnreachableFunctionsIR(module *ModuleIR, entrySet map[*FunctionIR]bool
 }
 
 func findNextInlinableCallIR(
-	module *ModuleIR,
-	caller *FunctionIR,
-	funcIdx map[*FunctionIR]int,
-	entrySet map[*FunctionIR]bool,
-	callSiteCount map[*FunctionIR]int,
-	recursive map[*FunctionIR]bool,
+	module *mir.Module,
+	caller *mir.Func,
+	funcIdx map[*mir.Func]int,
+	entrySet map[*mir.Func]bool,
+	callSiteCount map[*mir.Func]int,
+	recursive map[*mir.Func]bool,
 	sizes types.Sizes,
-) (*BlockIR, int, *FunctionIR) {
+	hooks InlineHooks,
+) (*mir.Block, int, *mir.Func) {
 	if caller.Synthetic != "" && len(caller.TypeArgs) == 0 {
 		return nil, -1, nil
 	}
@@ -1940,15 +2364,15 @@ func findNextInlinableCallIR(
 			continue
 		}
 		for idx, inst := range blk.Instructions {
-			if inst == nil || inst.Operation != IROpCall || inst.Call == nil {
+			if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil {
 				continue
 			}
 			if inst.Call.IsInvoke || inst.Call.StaticCallee == nil {
 				continue
 			}
 			// Only inline direct syntactic calls (not closed function-value calls).
-			if inst.Call.Value != NoValue {
-				if cv := caller.Value(inst.Call.Value); cv == nil || cv.Kind != ValFunc {
+			if inst.Call.Value != mir.NoValue {
+				if cv := caller.Value(inst.Call.Value); cv == nil || cv.Kind != mir.ValFunc {
 					continue
 				}
 			}
@@ -1959,7 +2383,7 @@ func findNextInlinableCallIR(
 			if entrySet[callee] || recursive[callee] {
 				continue
 			}
-			if !isInlineEligibleCalleeIR(module, caller, callee, inst, callSiteCount[callee], recursive[callee], sizes) {
+			if !isInlineEligibleCalleeIR(module, caller, callee, inst, callSiteCount[callee], recursive[callee], sizes, hooks) {
 				continue
 			}
 			return blk, idx, callee
@@ -1971,7 +2395,7 @@ func findNextInlinableCallIR(
 // matchEndianWriteCalleeIR recognizes any pure single-block leaf function
 // whose body writes a 16-, 32-, or 64-bit unsigned integer into a []byte
 // parameter in little- or big-endian byte order, regardless of package origin.
-func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
+func matchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
 	if !isByteSliceLeafCalleeIR(fn) {
 		return 0, false, -1, -1, false
 	}
@@ -1998,11 +2422,11 @@ func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx 
 	valParamID := fn.Params[valArgIdx]
 	shifts := make(map[int64]int64, width)
 	for _, inst := range fn.Blocks[0].Instructions {
-		if inst == nil || inst.Operation != IROpStore || len(inst.Args) != 2 {
+		if inst == nil || inst.Operation != mir.OpStore || len(inst.Args) != 2 {
 			continue
 		}
 		addr := fn.Value(inst.Args[0])
-		if addr == nil || addr.Def == nil || addr.Def.Operation != IROpIndexAddr || len(addr.Def.Args) != 2 || addr.Def.Args[0] != sliceParamID {
+		if addr == nil || addr.Def == nil || addr.Def.Operation != mir.OpIndexAddr || len(addr.Def.Args) != 2 || addr.Def.Args[0] != sliceParamID {
 			return 0, false, -1, -1, false
 		}
 		byteIdx, isConst := constantInt64ValueIR(fn.Value(addr.Def.Args[1]))
@@ -2010,7 +2434,7 @@ func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx 
 			return 0, false, -1, -1, false
 		}
 		stored := fn.Value(inst.Args[1])
-		if stored == nil || stored.Def == nil || stored.Def.Operation != IROpConvert || len(stored.Def.Args) != 1 {
+		if stored == nil || stored.Def == nil || stored.Def.Operation != mir.OpConvert || len(stored.Def.Args) != 1 {
 			return 0, false, -1, -1, false
 		}
 		src := fn.Value(stored.Def.Args[0])
@@ -2021,7 +2445,7 @@ func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx 
 			shifts[byteIdx] = 0
 			continue
 		}
-		if src.Def != nil && src.Def.Operation == IROpBinOp && src.Def.Token == token.SHR &&
+		if src.Def != nil && src.Def.Operation == mir.OpBinOp && src.Def.Token == token.SHR &&
 			len(src.Def.Args) == 2 && src.Def.Args[0] == valParamID {
 			sh, shConst := constantInt64ValueIR(fn.Value(src.Def.Args[1]))
 			if !shConst {
@@ -2059,7 +2483,7 @@ func matchEndianWriteCalleeIR(fn *FunctionIR) (width int, big bool, sliceArgIdx 
 // allocations or panics. Inlining these helpers avoids returning a stack-backed
 // string pointer through a caller-frame result slot, which the Linux BPF
 // verifier rejects ("cannot spill pointers to stack into stack frame of the caller").
-func isPureStringHelperCalleeIR(caller, callee *FunctionIR) bool {
+func isPureStringHelperCalleeIR(caller, callee *mir.Func) bool {
 	if callee == nil || len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
 	}
@@ -2097,7 +2521,7 @@ func isPureStringHelperCalleeIR(caller, callee *FunctionIR) bool {
 				continue
 			}
 			switch inst.Operation {
-			case IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+			case mir.OpAlloc, mir.OpMakeSlice, mir.OpMakeMap, mir.OpMakeChan, mir.OpMakeClosure, mir.OpDefer, mir.OpGo, mir.OpPanic, mir.OpRunDefers:
 				return false
 			}
 		}
@@ -2109,7 +2533,7 @@ func isPureStringHelperCalleeIR(caller, callee *FunctionIR) bool {
 // forwarding wrapper (`return target(params...)`), regardless of package
 // origin. Inlining forwarding wrappers eliminates redundant BPF call frames
 // (and avoids spilling stack pointers across caller frames).
-func isForwardingWrapperCalleeIR(callee *FunctionIR) bool {
+func isForwardingWrapperCalleeIR(callee *mir.Func) bool {
 	if callee == nil || len(callee.Blocks) != 1 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
 	}
@@ -2118,8 +2542,8 @@ func isForwardingWrapperCalleeIR(callee *FunctionIR) bool {
 		return false
 	}
 	call, ret := insns[0], insns[1]
-	if call == nil || ret == nil || call.Operation != IROpCall || call.Call == nil ||
-		call.Call.IsInvoke || call.Call.StaticCallee == nil || ret.Operation != IROpReturn {
+	if call == nil || ret == nil || call.Operation != mir.OpCall || call.Call == nil ||
+		call.Call.IsInvoke || call.Call.StaticCallee == nil || ret.Operation != mir.OpReturn {
 		return false
 	}
 	if len(call.Call.Args) != len(callee.Params) {
@@ -2131,7 +2555,7 @@ func isForwardingWrapperCalleeIR(callee *FunctionIR) bool {
 		}
 	}
 	if len(ret.Args) == 0 {
-		return call.ID == NoValue
+		return call.ID == mir.NoValue
 	}
 	return len(ret.Args) == 1 && ret.Args[0] == call.ID
 }
@@ -2141,7 +2565,7 @@ func isForwardingWrapperCalleeIR(callee *FunctionIR) bool {
 // or packet-header helper) with no calls, allocations, or control flow.
 // Inlining these leaves across packages preserves packet-view bounds proofs
 // without package-specific special cases.
-func isByteSliceLeafCalleeIR(callee *FunctionIR) bool {
+func isByteSliceLeafCalleeIR(callee *mir.Func) bool {
 	if callee == nil || len(callee.Blocks) != 1 || callee.Recover != nil || len(callee.FreeVars) != 0 {
 		return false
 	}
@@ -2163,26 +2587,26 @@ func isByteSliceLeafCalleeIR(callee *FunctionIR) bool {
 			continue
 		}
 		switch inst.Operation {
-		case IROpCall, IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+		case mir.OpCall, mir.OpAlloc, mir.OpMakeSlice, mir.OpMakeMap, mir.OpMakeChan, mir.OpMakeClosure, mir.OpDefer, mir.OpGo, mir.OpPanic, mir.OpRunDefers:
 			return false
 		}
 	}
 	return true
 }
 
-func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
+func calleeReturnsLocalBackingIR(callee *mir.Func) bool {
 	if callee == nil {
 		return false
 	}
 	// Collect local allocations and check if any returned string or slice
 	// traces back to a local alloc/makeslice inside callee.
-	localAllocs := make(map[ValueID]bool)
+	localAllocs := make(map[mir.ValueID]bool)
 	for _, blk := range callee.Blocks {
 		if blk == nil {
 			continue
 		}
 		for _, inst := range blk.Instructions {
-			if inst != nil && (inst.Operation == IROpAlloc || inst.Operation == IROpMakeSlice) && inst.ID != NoValue {
+			if inst != nil && (inst.Operation == mir.OpAlloc || inst.Operation == mir.OpMakeSlice) && inst.ID != mir.NoValue {
 				localAllocs[inst.ID] = true
 			}
 		}
@@ -2190,9 +2614,9 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 	if len(localAllocs) == 0 {
 		return false
 	}
-	var tracesToLocal func(id ValueID, seen map[ValueID]bool) bool
-	tracesToLocal = func(id ValueID, seen map[ValueID]bool) bool {
-		if id == NoValue || seen[id] {
+	var tracesToLocal func(id mir.ValueID, seen map[mir.ValueID]bool) bool
+	tracesToLocal = func(id mir.ValueID, seen map[mir.ValueID]bool) bool {
+		if id == mir.NoValue || seen[id] {
 			return false
 		}
 		if localAllocs[id] {
@@ -2204,11 +2628,11 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 			return false
 		}
 		switch v.Def.Operation {
-		case IROpSlice, IROpConvert, IROpChangeType, IROpIndexAddr, IROpFieldAddr:
+		case mir.OpSlice, mir.OpConvert, mir.OpChangeType, mir.OpIndexAddr, mir.OpFieldAddr:
 			if len(v.Def.Args) > 0 && tracesToLocal(v.Def.Args[0], seen) {
 				return true
 			}
-		case IROpPhi:
+		case mir.OpPhi:
 			for _, edge := range v.Def.PhiEdges {
 				if tracesToLocal(edge.Value, seen) {
 					return true
@@ -2222,7 +2646,7 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 			continue
 		}
 		for _, inst := range blk.Instructions {
-			if inst == nil || inst.Operation != IROpReturn {
+			if inst == nil || inst.Operation != mir.OpReturn {
 				continue
 			}
 			for _, arg := range inst.Args {
@@ -2232,7 +2656,7 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 				}
 				_, isSlice := types.Unalias(av.Type).Underlying().(*types.Slice)
 				_, isPtr := types.Unalias(av.Type).Underlying().(*types.Pointer)
-				if (isStringType(av.Type) || isSlice || isPtr) && tracesToLocal(arg, make(map[ValueID]bool)) {
+				if (isStringType(av.Type) || isSlice || isPtr) && tracesToLocal(arg, make(map[mir.ValueID]bool)) {
 					return true
 				}
 			}
@@ -2245,7 +2669,7 @@ func calleeReturnsLocalBackingIR(callee *FunctionIR) bool {
 // taking a string parameter and returning a scalar (such as a keyword lookup
 // or predicate). Inlining avoids spilling stack-backed string pointers across
 // BPF subprogram call frames.
-func isTinyStringToScalarCalleeIR(callee *FunctionIR) bool {
+func isTinyStringToScalarCalleeIR(callee *mir.Func) bool {
 	if callee == nil || len(callee.Blocks) == 0 || callee.Recover != nil || len(callee.FreeVars) != 0 ||
 		callee.Signature == nil || callee.Signature.Results().Len() != 1 || functionIRInsnCount(callee) > 32 {
 		return false
@@ -2277,7 +2701,7 @@ func isTinyStringToScalarCalleeIR(callee *FunctionIR) bool {
 				continue
 			}
 			switch inst.Operation {
-			case IROpAlloc, IROpMakeSlice, IROpMakeMap, IROpMakeChan, IROpMakeClosure, IROpDefer, IROpGo, IROpPanic, IROpRunDefers:
+			case mir.OpAlloc, mir.OpMakeSlice, mir.OpMakeMap, mir.OpMakeChan, mir.OpMakeClosure, mir.OpDefer, mir.OpGo, mir.OpPanic, mir.OpRunDefers:
 				return false
 			}
 		}
@@ -2285,8 +2709,8 @@ func isTinyStringToScalarCalleeIR(callee *FunctionIR) bool {
 	return true
 }
 
-func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call *InstructionIR, callSiteCount int, recursive bool, sizes types.Sizes) bool {
-	if !canInlineCalleeIR(module, caller, callee, call, callSiteCount, recursive, sizes) {
+func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, callSiteCount int, recursive bool, sizes types.Sizes, hooks InlineHooks) bool {
+	if !canInlineCalleeIR(module, caller, callee, call, callSiteCount, recursive, sizes, hooks) {
 		return false
 	}
 	mandatoryNonABI := calleeNeedsMandatoryNonABIInlineIR(module, caller, callee, call, sizes)
@@ -2294,7 +2718,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 	byteSliceLeaf := isByteSliceLeafCalleeIR(callee)
 	forwardingWrapper := isForwardingWrapperCalleeIR(callee)
 	stringHelper := isPureStringHelperCalleeIR(caller, callee) || isTinyStringToScalarCalleeIR(callee)
-	provenanceInline := calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes) || mandatoryNonABI
+	provenanceInline := calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks) || mandatoryNonABI
 	microInline := provenanceInline && isMicroInlineCalleeIR(module, caller, callee, call)
 	if caller.PkgPath != callee.PkgPath && !microInline && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false
@@ -2334,13 +2758,13 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 				}
 			}
 		}
-		if res.Len() > 1 && call.ID != NoValue {
+		if res.Len() > 1 && call.ID != mir.NoValue {
 			cv := caller.Value(call.ID)
 			if cv == nil {
 				return false
 			}
 			for _, u := range cv.Users {
-				if u == nil || u.Operation != IROpExtract || u.FieldIdx < 0 || u.FieldIdx >= res.Len() {
+				if u == nil || u.Operation != mir.OpExtract || u.FieldIdx < 0 || u.FieldIdx >= res.Len() {
 					return false
 				}
 			}
@@ -2353,7 +2777,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			}
 		}
 	}
-	resolver := memoryRegionResolver{Module: module, Sizes: sizes}
+	resolver := mir.RegionResolver{Module: module, Sizes: sizes}
 	for k, pID := range callee.Params {
 		pv := callee.Value(pID)
 		if pv == nil {
@@ -2373,7 +2797,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			}
 		} else if _, isSig := types.Unalias(pv.Type).Underlying().(*types.Signature); isSig {
 			av := caller.Value(call.Call.Args[k])
-			isStaticFunc := av != nil && av.Kind == ValFunc && av.Callee != nil
+			isStaticFunc := av != nil && av.Kind == mir.ValFunc && av.Callee != nil
 			if !isStaticFunc {
 				return false
 			}
@@ -2391,7 +2815,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 		if _, isPtr := types.Unalias(pv.Type).Underlying().(*types.Pointer); isPtr {
 			ref := resolver.Reference(caller, argID)
 			for _, reg := range ref.Regions {
-				if reg.Kind == RegionKernel || reg.Kernel != nil {
+				if reg.Kind == mir.RegionKernel || reg.Kernel != nil {
 					return false
 				}
 			}
@@ -2403,9 +2827,9 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			continue
 		}
 		for _, inst := range blk.Instructions {
-			if inst != nil && inst.Operation == IROpMakeClosure {
+			if inst != nil && inst.Operation == mir.OpMakeClosure {
 				for _, arg := range inst.Args {
-					if v := caller.Value(arg); v != nil && v.Kind == ValFunc && v.Callee == callee {
+					if v := caller.Value(arg); v != nil && v.Kind == mir.ValFunc && v.Callee == callee {
 						return false
 					}
 				}
@@ -2422,19 +2846,19 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 				continue
 			}
 			switch inst.Operation {
-			case IROpDefer, IROpGo, IROpRunDefers, IROpMakeChan:
+			case mir.OpDefer, mir.OpGo, mir.OpRunDefers, mir.OpMakeChan:
 				return false
-			case IROpMakeClosure:
+			case mir.OpMakeClosure:
 				if !returnsFunc {
 					return false
 				}
-			case IROpPanic:
+			case mir.OpPanic:
 				if !provenanceInline {
 					return false
 				}
-			case IROpReturn:
+			case mir.OpReturn:
 				hasReturn = true
-			case IROpCall:
+			case mir.OpCall:
 				if inst.Call == nil || inst.Call.IsInvoke || inst.Call.Builtin == "recover" {
 					return false
 				}
@@ -2615,25 +3039,25 @@ func isInlineSafeParamTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStr
 	}
 }
 
-func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, callIdx int, callee *FunctionIR) bool {
+func inlineCallSiteIR(module *mir.Module, caller *mir.Func, callBlock *mir.Block, callIdx int, callee *mir.Func) bool {
 	call := callBlock.Instructions[callIdx]
 	if len(caller.Values) == 0 {
-		caller.Values = []*ValueIR{nil}
+		caller.Values = []*mir.Value{nil}
 	}
 
-	valMap := make([]ValueID, len(callee.Values))
+	valMap := make([]mir.ValueID, len(callee.Values))
 	for k, pID := range callee.Params {
 		if int(pID) < len(valMap) {
 			valMap[pID] = call.Call.Args[k]
 		}
 	}
-	for id := ValueID(1); int(id) < len(callee.Values); id++ {
+	for id := mir.ValueID(1); int(id) < len(callee.Values); id++ {
 		v := callee.Values[id]
-		if v == nil || valMap[id] != NoValue || v.Kind == ValInstr || v.Kind == ValParam || v.Kind == ValFreeVar {
+		if v == nil || valMap[id] != mir.NoValue || v.Kind == mir.ValInstr || v.Kind == mir.ValParam || v.Kind == mir.ValFreeVar {
 			continue
 		}
-		newID := ValueID(len(caller.Values))
-		caller.Values = append(caller.Values, &ValueIR{
+		newID := mir.ValueID(len(caller.Values))
+		caller.Values = append(caller.Values, &mir.Value{
 			ID:       newID,
 			Kind:     v.Kind,
 			Name:     v.Name,
@@ -2651,19 +3075,19 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	}
 
 	// Split callBlock into before (stays in callBlock) and after (new afterBlock).
-	beforeInstrs := append([]*InstructionIR(nil), callBlock.Instructions[:callIdx]...)
-	afterInstrs := append([]*InstructionIR(nil), callBlock.Instructions[callIdx+1:]...)
-	afterBlock := &BlockIR{
+	beforeInstrs := append([]*mir.Inst(nil), callBlock.Instructions[:callIdx]...)
+	afterInstrs := append([]*mir.Inst(nil), callBlock.Instructions[callIdx+1:]...)
+	afterBlock := &mir.Block{
 		Function:     caller,
 		Instructions: afterInstrs,
-		Successors:   append([]*BlockIR(nil), callBlock.Successors...),
+		Successors:   append([]*mir.Block(nil), callBlock.Successors...),
 	}
 	for _, inst := range afterBlock.Instructions {
 		inst.Block = afterBlock
 	}
 	for _, succ := range afterBlock.Successors {
 		for _, inst := range succ.Instructions {
-			if inst.Operation == IROpPhi {
+			if inst.Operation == mir.OpPhi {
 				for eIdx := range inst.PhiEdges {
 					if inst.PhiEdges[eIdx].Pred == callBlock {
 						inst.PhiEdges[eIdx].Pred = afterBlock
@@ -2674,23 +3098,23 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	}
 
 	// Allocate cloned callee blocks and instructions (pass 1: ValueIDs).
-	clonedBlocks := make([]*BlockIR, len(callee.Blocks))
-	blockMap := make(map[*BlockIR]*BlockIR, len(callee.Blocks))
+	clonedBlocks := make([]*mir.Block, len(callee.Blocks))
+	blockMap := make(map[*mir.Block]*mir.Block, len(callee.Blocks))
 	for i, oldBlk := range callee.Blocks {
-		nb := &BlockIR{Function: caller}
+		nb := &mir.Block{Function: caller}
 		clonedBlocks[i] = nb
 		blockMap[oldBlk] = nb
 	}
 
-	instMap := make(map[*InstructionIR]*InstructionIR, functionIRInsnCount(callee))
+	instMap := make(map[*mir.Inst]*mir.Inst, functionIRInsnCount(callee))
 	for i, oldBlk := range callee.Blocks {
 		newBlk := clonedBlocks[i]
-		newBlk.Instructions = make([]*InstructionIR, 0, len(oldBlk.Instructions))
+		newBlk.Instructions = make([]*mir.Inst, 0, len(oldBlk.Instructions))
 		for _, oldInst := range oldBlk.Instructions {
-			if oldInst.Operation == IROpReturn {
+			if oldInst.Operation == mir.OpReturn {
 				continue
 			}
-			ci := &InstructionIR{
+			ci := &mir.Inst{
 				Token:     oldInst.Token,
 				CommaOk:   oldInst.CommaOk,
 				FieldIdx:  oldInst.FieldIdx,
@@ -2703,15 +3127,15 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 				Position:  oldInst.Position,
 				Block:     newBlk,
 			}
-			if oldInst.ID != NoValue {
-				newID := ValueID(len(caller.Values))
+			if oldInst.ID != mir.NoValue {
+				newID := mir.ValueID(len(caller.Values))
 				pos := oldInst.Position
 				if oldVal := callee.Value(oldInst.ID); oldVal != nil && oldVal.Pos.IsValid() {
 					pos = oldVal.Pos
 				}
-				caller.Values = append(caller.Values, &ValueIR{
+				caller.Values = append(caller.Values, &mir.Value{
 					ID:       newID,
-					Kind:     ValInstr,
+					Kind:     mir.ValInstr,
 					Type:     oldInst.Type,
 					Pos:      pos,
 					Function: caller,
@@ -2725,9 +3149,9 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 		}
 	}
 
-	mapVal := func(id ValueID) ValueID {
-		if id == NoValue || int(id) >= len(valMap) {
-			return NoValue
+	mapVal := func(id mir.ValueID) mir.ValueID {
+		if id == mir.NoValue || int(id) >= len(valMap) {
+			return mir.NoValue
 		}
 		return valMap[id]
 	}
@@ -2737,52 +3161,52 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	if callee.Signature != nil {
 		numResults = callee.Signature.Results().Len()
 	}
-	var returns []PhiEdgeIR
-	var multiReturns [][]PhiEdgeIR
+	var returns []mir.PhiEdge
+	var multiReturns [][]mir.PhiEdge
 	if numResults > 1 {
-		multiReturns = make([][]PhiEdgeIR, numResults)
+		multiReturns = make([][]mir.PhiEdge, numResults)
 	}
 	for i, oldBlk := range callee.Blocks {
 		newBlk := clonedBlocks[i]
 		hasReturn := false
 		for _, oldInst := range oldBlk.Instructions {
-			if oldInst.Operation == IROpReturn {
+			if oldInst.Operation == mir.OpReturn {
 				hasReturn = true
 				if numResults > 1 {
 					for f := 0; f < numResults; f++ {
-						var rv ValueID
+						var rv mir.ValueID
 						if f < len(oldInst.Args) {
 							rv = mapVal(oldInst.Args[f])
 						}
-						multiReturns[f] = append(multiReturns[f], PhiEdgeIR{Pred: newBlk, Value: rv})
+						multiReturns[f] = append(multiReturns[f], mir.PhiEdge{Pred: newBlk, Value: rv})
 					}
 				} else {
-					retVal := NoValue
+					retVal := mir.NoValue
 					if len(oldInst.Args) == 1 {
 						retVal = mapVal(oldInst.Args[0])
 					}
-					returns = append(returns, PhiEdgeIR{Pred: newBlk, Value: retVal})
+					returns = append(returns, mir.PhiEdge{Pred: newBlk, Value: retVal})
 				}
-				newBlk.Instructions = append(newBlk.Instructions, &InstructionIR{
-					Operation: IROpJump,
+				newBlk.Instructions = append(newBlk.Instructions, &mir.Inst{
+					Operation: mir.OpJump,
 					Position:  call.Position,
 					Block:     newBlk,
-					Targets:   []*BlockIR{afterBlock},
+					Targets:   []*mir.Block{afterBlock},
 				})
-				newBlk.Successors = []*BlockIR{afterBlock}
+				newBlk.Successors = []*mir.Block{afterBlock}
 				continue
 			}
 			ci := instMap[oldInst]
 			if len(oldInst.Args) > 0 {
-				ci.Args = make([]ValueID, len(oldInst.Args))
+				ci.Args = make([]mir.ValueID, len(oldInst.Args))
 				for k, a := range oldInst.Args {
 					ci.Args[k] = mapVal(a)
 				}
 			}
 			if len(oldInst.PhiEdges) > 0 {
-				ci.PhiEdges = make([]PhiEdgeIR, len(oldInst.PhiEdges))
+				ci.PhiEdges = make([]mir.PhiEdge, len(oldInst.PhiEdges))
 				for k, e := range oldInst.PhiEdges {
-					ci.PhiEdges[k] = PhiEdgeIR{
+					ci.PhiEdges[k] = mir.PhiEdge{
 						Pred:  blockMap[e.Pred],
 						Value: mapVal(e.Value),
 					}
@@ -2792,25 +3216,25 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 				cc := *oldInst.Call
 				cc.Value = mapVal(oldInst.Call.Value)
 				if len(oldInst.Call.Args) > 0 {
-					cc.Args = make([]ValueID, len(oldInst.Call.Args))
+					cc.Args = make([]mir.ValueID, len(oldInst.Call.Args))
 					for k, a := range oldInst.Call.Args {
 						cc.Args[k] = mapVal(a)
 					}
 				}
-				if cc.StaticCallee == nil && cc.StaticExt == nil && cc.Builtin == "" && !cc.IsInvoke && cc.Value != NoValue {
+				if cc.StaticCallee == nil && cc.StaticExt == nil && cc.Builtin == "" && !cc.IsInvoke && cc.Value != mir.NoValue {
 					if target := caller.Value(cc.Value); target != nil {
-						if target.Kind == ValFunc && target.Callee != nil {
-							cc.Value = NoValue
+						if target.Kind == mir.ValFunc && target.Callee != nil {
+							cc.Value = mir.NoValue
 							cc.StaticCallee = target.Callee
-							cc.StaticTargets = []*FunctionIR{target.Callee}
-							cc.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
-							cc.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
-						} else if target.Def != nil && target.Def.Operation == IROpMakeClosure && len(target.Def.Args) > 0 {
-							if fnVal := caller.Value(target.Def.Args[0]); fnVal != nil && fnVal.Kind == ValFunc && fnVal.Callee != nil {
+							cc.StaticTargets = []*mir.Func{target.Callee}
+							cc.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+							cc.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
+						} else if target.Def != nil && target.Def.Operation == mir.OpMakeClosure && len(target.Def.Args) > 0 {
+							if fnVal := caller.Value(target.Def.Args[0]); fnVal != nil && fnVal.Kind == mir.ValFunc && fnVal.Callee != nil {
 								cc.StaticCallee = fnVal.Callee
-								cc.StaticTargets = []*FunctionIR{fnVal.Callee}
-								cc.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
-								cc.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
+								cc.StaticTargets = []*mir.Func{fnVal.Callee}
+								cc.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+								cc.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
 							}
 						}
 					}
@@ -2819,9 +3243,9 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 				syncCallArgsIR(ci)
 			}
 			if oldInst.Select != nil {
-				sel := &SelectDataIR{
+				sel := &mir.SelectData{
 					Blocking: oldInst.Select.Blocking,
-					States:   make([]SelectStateIR, len(oldInst.Select.States)),
+					States:   make([]mir.SelectState, len(oldInst.Select.States)),
 				}
 				for k, st := range oldInst.Select.States {
 					st.Chan = mapVal(st.Chan)
@@ -2831,14 +3255,14 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 				ci.Select = sel
 			}
 			if len(oldInst.Targets) > 0 {
-				ci.Targets = make([]*BlockIR, len(oldInst.Targets))
+				ci.Targets = make([]*mir.Block, len(oldInst.Targets))
 				for k, t := range oldInst.Targets {
 					ci.Targets[k] = blockMap[t]
 				}
 			}
 		}
 		if !hasReturn && len(oldBlk.Successors) > 0 {
-			newBlk.Successors = make([]*BlockIR, len(oldBlk.Successors))
+			newBlk.Successors = make([]*mir.Block, len(oldBlk.Successors))
 			for k, s := range oldBlk.Successors {
 				newBlk.Successors[k] = blockMap[s]
 			}
@@ -2846,14 +3270,14 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	}
 
 	// Connect callBlock -> clonedBlocks[0].
-	beforeInstrs = append(beforeInstrs, &InstructionIR{
-		Operation: IROpJump,
+	beforeInstrs = append(beforeInstrs, &mir.Inst{
+		Operation: mir.OpJump,
 		Position:  call.Position,
 		Block:     callBlock,
-		Targets:   []*BlockIR{clonedBlocks[0]},
+		Targets:   []*mir.Block{clonedBlocks[0]},
 	})
 	callBlock.Instructions = beforeInstrs
-	callBlock.Successors = []*BlockIR{clonedBlocks[0]}
+	callBlock.Successors = []*mir.Block{clonedBlocks[0]}
 
 	// Insert clonedBlocks and afterBlock immediately after callBlock so
 	// caller.Blocks preserves RPO/dominator-before-use order for regalloc.
@@ -2864,13 +3288,13 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 			break
 		}
 	}
-	tail := append([]*BlockIR(nil), caller.Blocks[insertAt:]...)
+	tail := append([]*mir.Block(nil), caller.Blocks[insertAt:]...)
 	caller.Blocks = append(caller.Blocks[:insertAt], clonedBlocks...)
 	caller.Blocks = append(caller.Blocks, afterBlock)
 	caller.Blocks = append(caller.Blocks, tail...)
 
 	// Wire return value(s) into caller.
-	replaceCallUses := func(oldID, newID ValueID) {
+	replaceCallUses := func(oldID, newID mir.ValueID) {
 		replaceValueUsesIR(caller, oldID, newID)
 		for _, edge := range caller.Calls {
 			if edge == nil {
@@ -2888,31 +3312,31 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 			}
 		}
 	}
-	if call.ID != NoValue {
+	if call.ID != mir.NoValue {
 		if numResults > 1 {
 			cv := caller.Value(call.ID)
-			var extracts []*InstructionIR
+			var extracts []*mir.Inst
 			if cv != nil {
 				extracts = append(extracts, cv.Users...)
 			}
-			var phis []*InstructionIR
-			removeSet := make(map[*InstructionIR]bool, len(extracts))
+			var phis []*mir.Inst
+			removeSet := make(map[*mir.Inst]bool, len(extracts))
 			for _, ext := range extracts {
-				if ext == nil || ext.Operation != IROpExtract || ext.FieldIdx < 0 || ext.FieldIdx >= numResults {
+				if ext == nil || ext.Operation != mir.OpExtract || ext.FieldIdx < 0 || ext.FieldIdx >= numResults {
 					continue
 				}
 				removeSet[ext] = true
 				edges := multiReturns[ext.FieldIdx]
-				if len(edges) > 1 && edges[0].Value != NoValue {
-					phiEdges := append([]PhiEdgeIR(nil), edges...)
-					phiArgs := make([]ValueID, len(phiEdges))
+				if len(edges) > 1 && edges[0].Value != mir.NoValue {
+					phiEdges := append([]mir.PhiEdge(nil), edges...)
+					phiArgs := make([]mir.ValueID, len(phiEdges))
 					for k, edge := range phiEdges {
 						phiArgs[k] = edge.Value
 					}
-					phi := &InstructionIR{
+					phi := &mir.Inst{
 						ID:        ext.ID,
 						Args:      phiArgs,
-						Operation: IROpPhi,
+						Operation: mir.OpPhi,
 						Type:      ext.Type,
 						Position:  ext.Position,
 						Block:     afterBlock,
@@ -2922,10 +3346,10 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 					if ev := caller.Value(ext.ID); ev != nil {
 						ev.Def = phi
 					}
-				} else if len(edges) == 1 && edges[0].Value != NoValue {
+				} else if len(edges) == 1 && edges[0].Value != mir.NoValue {
 					replaceCallUses(ext.ID, edges[0].Value)
 					if ev := caller.Value(ext.ID); ev != nil {
-						ev.Kind = ValConst
+						ev.Kind = mir.ValConst
 						ev.Const = nil
 						ev.Def = nil
 						ev.Users = nil
@@ -2950,35 +3374,35 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 				afterBlock.Instructions = append(phis, afterBlock.Instructions...)
 			}
 			if cv != nil {
-				cv.Kind = ValConst
+				cv.Kind = mir.ValConst
 				cv.Const = nil
 				cv.Def = nil
 				cv.Users = nil
 			}
-		} else if len(returns) > 1 && returns[0].Value != NoValue {
-			phiArgs := make([]ValueID, len(returns))
+		} else if len(returns) > 1 && returns[0].Value != mir.NoValue {
+			phiArgs := make([]mir.ValueID, len(returns))
 			for k, edge := range returns {
 				phiArgs[k] = edge.Value
 			}
-			phi := &InstructionIR{
+			phi := &mir.Inst{
 				ID:        call.ID,
 				Args:      phiArgs,
-				Operation: IROpPhi,
+				Operation: mir.OpPhi,
 				Type:      call.Type,
 				Position:  call.Position,
 				Block:     afterBlock,
 				PhiEdges:  returns,
 			}
-			afterBlock.Instructions = append([]*InstructionIR{phi}, afterBlock.Instructions...)
+			afterBlock.Instructions = append([]*mir.Inst{phi}, afterBlock.Instructions...)
 			if v := caller.Value(call.ID); v != nil {
 				v.Def = phi
 			}
 		} else {
-			if len(returns) == 1 && returns[0].Value != NoValue {
+			if len(returns) == 1 && returns[0].Value != mir.NoValue {
 				replaceCallUses(call.ID, returns[0].Value)
 			}
 			if v := caller.Value(call.ID); v != nil {
-				v.Kind = ValConst
+				v.Kind = mir.ValConst
 				v.Const = nil
 				v.Def = nil
 				v.Users = nil
@@ -2987,7 +3411,7 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	}
 
 	// Update module.CallEdges and caller.Calls.
-	removedEdge := (*CallEdgeIR)(nil)
+	removedEdge := (*mir.CallEdge)(nil)
 	keptCallerCalls := caller.Calls[:0]
 	for _, edge := range caller.Calls {
 		if edge.CallSite == call {
@@ -3007,14 +3431,14 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 		}
 		module.CallEdges = keptModEdges
 	}
-	copiedSites := make(map[*InstructionIR]bool, len(callee.Calls))
+	copiedSites := make(map[*mir.Inst]bool, len(callee.Calls))
 	for _, oldEdge := range callee.Calls {
 		clonedSite, ok := instMap[oldEdge.CallSite]
 		if !ok {
 			continue
 		}
 		copiedSites[clonedSite] = true
-		newEdge := &CallEdgeIR{
+		newEdge := &mir.CallEdge{
 			Caller:     caller,
 			Callee:     oldEdge.Callee,
 			CallSite:   clonedSite,
@@ -3026,19 +3450,19 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 		if newEdge.Callee == nil && clonedSite.Call != nil && clonedSite.Call.StaticCallee != nil {
 			newEdge.Callee = clonedSite.Call.StaticCallee
 			newEdge.External = false
-			newEdge.Kind = CallDirect
+			newEdge.Kind = mir.CallDirect
 			newEdge.TargetName = qualifiedFunctionIR(newEdge.Callee)
 		}
 		if len(oldEdge.Arguments) > 0 {
-			newEdge.Arguments = make([]ValueID, len(oldEdge.Arguments))
+			newEdge.Arguments = make([]mir.ValueID, len(oldEdge.Arguments))
 			for k, a := range oldEdge.Arguments {
 				newEdge.Arguments[k] = mapVal(a)
 			}
 		} else if clonedSite.Call != nil && len(clonedSite.Call.Args) > 0 {
-			newEdge.Arguments = append([]ValueID(nil), clonedSite.Call.Args...)
+			newEdge.Arguments = append([]mir.ValueID(nil), clonedSite.Call.Args...)
 		}
 		if len(oldEdge.Captures) > 0 {
-			newEdge.Captures = make([]ValueID, len(oldEdge.Captures))
+			newEdge.Captures = make([]mir.ValueID, len(oldEdge.Captures))
 			for k, c := range oldEdge.Captures {
 				newEdge.Captures[k] = mapVal(c)
 			}
@@ -3049,15 +3473,15 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	for _, oldBlk := range callee.Blocks {
 		for _, oldInst := range oldBlk.Instructions {
 			ci, ok := instMap[oldInst]
-			if !ok || copiedSites[ci] || ci.Operation != IROpCall || ci.Call == nil || ci.Call.StaticCallee == nil {
+			if !ok || copiedSites[ci] || ci.Operation != mir.OpCall || ci.Call == nil || ci.Call.StaticCallee == nil {
 				continue
 			}
-			newEdge := &CallEdgeIR{
+			newEdge := &mir.CallEdge{
 				Caller:     caller,
 				Callee:     ci.Call.StaticCallee,
 				CallSite:   ci,
-				Kind:       CallDirect,
-				Arguments:  append([]ValueID(nil), ci.Call.Args...),
+				Kind:       mir.CallDirect,
+				Arguments:  append([]mir.ValueID(nil), ci.Call.Args...),
 				TargetName: qualifiedFunctionIR(ci.Call.StaticCallee),
 				Position:   call.Position,
 			}
@@ -3071,7 +3495,7 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 	return true
 }
 
-func hasNoInlineDirectiveIR(fn *FunctionIR) bool {
+func hasNoInlineDirectiveIR(fn *mir.Func) bool {
 	if fn == nil {
 		return false
 	}
@@ -3087,7 +3511,7 @@ func hasNoInlineDirectiveIR(fn *FunctionIR) bool {
 	return false
 }
 
-func rebuildCFGAndDomIR(fn *FunctionIR) {
+func rebuildCFGAndDomIR(fn *mir.Func) {
 	for i, blk := range fn.Blocks {
 		blk.Index = i
 		blk.Predecessors = blk.Predecessors[:0]
@@ -3100,14 +3524,14 @@ func rebuildCFGAndDomIR(fn *FunctionIR) {
 			succ.Predecessors = append(succ.Predecessors, blk)
 		}
 	}
-	// Align every IROpPhi's PhiEdges and Args with the exact Predecessors order.
+	// Align every mir.OpPhi's PhiEdges and Args with the exact Predecessors order.
 	for _, blk := range fn.Blocks {
 		for _, inst := range blk.Instructions {
-			if inst.Operation != IROpPhi || len(inst.PhiEdges) == 0 {
+			if inst.Operation != mir.OpPhi || len(inst.PhiEdges) == 0 {
 				continue
 			}
-			orderedEdges := make([]PhiEdgeIR, 0, len(blk.Predecessors))
-			orderedArgs := make([]ValueID, 0, len(blk.Predecessors))
+			orderedEdges := make([]mir.PhiEdge, 0, len(blk.Predecessors))
+			orderedArgs := make([]mir.ValueID, 0, len(blk.Predecessors))
 			for _, pred := range blk.Predecessors {
 				for _, edge := range inst.PhiEdges {
 					if edge.Pred == pred {
@@ -3131,8 +3555,8 @@ func rebuildCFGAndDomIR(fn *FunctionIR) {
 		}
 	}
 	clock := 0
-	var visit func(*BlockIR)
-	visit = func(block *BlockIR) {
+	var visit func(*mir.Block)
+	visit = func(block *mir.Block) {
 		clock++
 		pre := clock
 		for _, child := range block.Dominees {
@@ -3146,22 +3570,22 @@ func rebuildCFGAndDomIR(fn *FunctionIR) {
 	}
 }
 
-func syncCallArgsIR(inst *InstructionIR) {
+func syncCallArgsIR(inst *mir.Inst) {
 	if inst == nil || inst.Call == nil {
 		return
 	}
-	if inst.Call.Value != NoValue {
-		args := make([]ValueID, 0, 1+len(inst.Call.Args))
+	if inst.Call.Value != mir.NoValue {
+		args := make([]mir.ValueID, 0, 1+len(inst.Call.Args))
 		args = append(args, inst.Call.Value)
 		args = append(args, inst.Call.Args...)
 		inst.Args = args
 		return
 	}
-	inst.Args = append([]ValueID(nil), inst.Call.Args...)
+	inst.Args = append([]mir.ValueID(nil), inst.Call.Args...)
 }
 
-func isNonEscapingClosureIR(fn *FunctionIR, v *ValueIR, seen map[ValueID]bool) bool {
-	if fn == nil || v == nil || v.ID == NoValue {
+func isNonEscapingClosureIR(fn *mir.Func, v *mir.Value, seen map[mir.ValueID]bool) bool {
+	if fn == nil || v == nil || v.ID == mir.NoValue {
 		return false
 	}
 	if seen[v.ID] {
@@ -3173,11 +3597,11 @@ func isNonEscapingClosureIR(fn *FunctionIR, v *ValueIR, seen map[ValueID]bool) b
 			continue
 		}
 		switch u.Operation {
-		case IROpChangeType:
+		case mir.OpChangeType:
 			if len(u.Args) != 1 || u.Args[0] != v.ID || !isNonEscapingClosureIR(fn, fn.Value(u.ID), seen) {
 				return false
 			}
-		case IROpCall:
+		case mir.OpCall:
 			if u.Call == nil || u.Call.IsInvoke {
 				return false
 			}
@@ -3188,36 +3612,36 @@ func isNonEscapingClosureIR(fn *FunctionIR, v *ValueIR, seen map[ValueID]bool) b
 	return true
 }
 
-func resolveStaticFuncArgIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID, bool) {
-	seen := make(map[ValueID]bool)
-	for id != NoValue && !seen[id] {
+func resolveStaticFuncArgIR(fn *mir.Func, id mir.ValueID) (*mir.Func, []mir.ValueID, bool) {
+	seen := make(map[mir.ValueID]bool)
+	for id != mir.NoValue && !seen[id] {
 		seen[id] = true
 		v := fn.Value(id)
 		if v == nil {
 			return nil, nil, false
 		}
-		if v.Kind == ValFunc {
+		if v.Kind == mir.ValFunc {
 			if v.Callee != nil && len(v.Callee.Blocks) > 0 && len(v.Callee.FreeVars) == 0 &&
 				v.Callee.Synthetic != "range-over-func yield" {
 				return v.Callee, nil, true
 			}
 			return nil, nil, false
 		}
-		if v.Kind != ValInstr || v.Def == nil {
+		if v.Kind != mir.ValInstr || v.Def == nil {
 			return nil, nil, false
 		}
 		switch v.Def.Operation {
-		case IROpChangeType:
+		case mir.OpChangeType:
 			if len(v.Def.Args) != 1 {
 				return nil, nil, false
 			}
 			id = v.Def.Args[0]
-		case IROpMakeClosure:
-			if len(v.Def.Args) == 0 || !isNonEscapingClosureIR(fn, v, make(map[ValueID]bool)) {
+		case mir.OpMakeClosure:
+			if len(v.Def.Args) == 0 || !isNonEscapingClosureIR(fn, v, make(map[mir.ValueID]bool)) {
 				return nil, nil, false
 			}
 			fv := fn.Value(v.Def.Args[0])
-			if fv == nil || fv.Kind != ValFunc || fv.Callee == nil || len(fv.Callee.Blocks) == 0 ||
+			if fv == nil || fv.Kind != mir.ValFunc || fv.Callee == nil || len(fv.Callee.Blocks) == 0 ||
 				fv.Callee.Synthetic == "range-over-func yield" {
 				return nil, nil, false
 			}
@@ -3225,7 +3649,7 @@ func resolveStaticFuncArgIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID,
 			if len(caps) != len(fv.Callee.FreeVars) {
 				return nil, nil, false
 			}
-			return fv.Callee, append([]ValueID(nil), caps...), true
+			return fv.Callee, append([]mir.ValueID(nil), caps...), true
 		default:
 			return nil, nil, false
 		}
@@ -3233,14 +3657,14 @@ func resolveStaticFuncArgIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID,
 	return nil, nil, false
 }
 
-func funcParamCanSpecializeIR(fn *FunctionIR, pID ValueID) bool {
+func funcParamCanSpecializeIR(fn *mir.Func, pID mir.ValueID) bool {
 	pv := fn.Value(pID)
 	if pv == nil {
 		return false
 	}
-	seen := make(map[ValueID]bool)
-	var check func(id ValueID) bool
-	check = func(id ValueID) bool {
+	seen := make(map[mir.ValueID]bool)
+	var check func(id mir.ValueID) bool
+	check = func(id mir.ValueID) bool {
 		if seen[id] {
 			return true
 		}
@@ -3254,11 +3678,11 @@ func funcParamCanSpecializeIR(fn *FunctionIR, pID ValueID) bool {
 				continue
 			}
 			switch u.Operation {
-			case IROpChangeType:
+			case mir.OpChangeType:
 				if len(u.Args) != 1 || u.Args[0] != id || !check(u.ID) {
 					return false
 				}
-			case IROpCall:
+			case mir.OpCall:
 				if u.Call == nil || u.Call.IsInvoke {
 					return false
 				}
@@ -3287,9 +3711,9 @@ func funcParamCanSpecializeIR(fn *FunctionIR, pID ValueID) bool {
 	return check(pID)
 }
 
-func computeRecursiveFunctionsIR(m *ModuleIR) map[*FunctionIR]bool {
-	rec := make(map[*FunctionIR]bool, len(m.Functions))
-	idx := make(map[*FunctionIR]int, len(m.Functions))
+func computeRecursiveFunctionsIR(m *mir.Module) map[*mir.Func]bool {
+	rec := make(map[*mir.Func]bool, len(m.Functions))
+	idx := make(map[*mir.Func]int, len(m.Functions))
 	for i, fn := range m.Functions {
 		if fn != nil {
 			idx[fn] = i
@@ -3351,25 +3775,25 @@ func computeRecursiveFunctionsIR(m *ModuleIR) map[*FunctionIR]bool {
 }
 
 type funcParamBindingIR struct {
-	target       *FunctionIR
-	closedTarget *FunctionIR
-	captures     []ValueID
+	target       *mir.Func
+	closedTarget *mir.Func
+	captures     []mir.ValueID
 }
 
 // monomorphizeFuncParamsIR specializes reachable direct calls where an argument
-// has *types.Signature underlying type and resolves statically to a bare ValFunc
-// or a non-escaping IROpMakeClosure, propagating bindings transitively across
+// has *types.Signature underlying type and resolves statically to a bare mir.ValFunc
+// or a non-escaping mir.OpMakeClosure, propagating bindings transitively across
 // multiple hops while leaving recursive functions and range-over-func yield
 // callbacks untouched.
-func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
+func monomorphizeFuncParamsIR(m *mir.Module, skipMemoryRefs bool) {
 	if m == nil || len(m.Functions) == 0 {
 		return
 	}
 	recursive := computeRecursiveFunctionsIR(m)
-	closedClones := make(map[*FunctionIR]*FunctionIR)
-	specCache := make(map[string]*FunctionIR)
-	specializedOriginals := make(map[*FunctionIR]bool)
-	origOf := make(map[*FunctionIR]*FunctionIR, len(m.Functions))
+	closedClones := make(map[*mir.Func]*mir.Func)
+	specCache := make(map[string]*mir.Func)
+	specializedOriginals := make(map[*mir.Func]bool)
+	origOf := make(map[*mir.Func]*mir.Func, len(m.Functions))
 	for _, fn := range m.Functions {
 		if fn != nil {
 			origOf[fn] = fn
@@ -3378,14 +3802,14 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 	const maxSpecClones = 256
 	clonesCreated := 0
 
-	queue := append([]*FunctionIR(nil), m.Functions...)
-	inQueue := make(map[*FunctionIR]bool, len(queue))
+	queue := append([]*mir.Func(nil), m.Functions...)
+	inQueue := make(map[*mir.Func]bool, len(queue))
 	for _, fn := range queue {
 		if fn != nil {
 			inQueue[fn] = true
 		}
 	}
-	enqueue := func(fn *FunctionIR) {
+	enqueue := func(fn *mir.Func) {
 		if fn != nil && !inQueue[fn] {
 			inQueue[fn] = true
 			queue = append(queue, fn)
@@ -3406,7 +3830,7 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpCall || inst.Call == nil ||
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil ||
 					inst.Call.IsInvoke || inst.Call.StaticCallee == nil {
 					continue
 				}
@@ -3485,7 +3909,7 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 				}
 
 				// Rewrite call site in caller: unbound args + appended captures.
-				newArgs := make([]ValueID, 0, len(inst.Call.Args))
+				newArgs := make([]mir.ValueID, 0, len(inst.Call.Args))
 				for i, a := range inst.Call.Args {
 					if _, bound := bindings[i]; !bound {
 						newArgs = append(newArgs, a)
@@ -3496,11 +3920,11 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 						newArgs = append(newArgs, b.captures...)
 					}
 				}
-				inst.Call.Value = NoValue
+				inst.Call.Value = mir.NoValue
 				inst.Call.StaticCallee = specFn
-				inst.Call.StaticTargets = []*FunctionIR{specFn}
-				inst.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
-				inst.Call.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
+				inst.Call.StaticTargets = []*mir.Func{specFn}
+				inst.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
 				inst.Call.Args = newArgs
 				syncCallArgsIR(inst)
 
@@ -3509,20 +3933,20 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 					if edge != nil && edge.CallSite == inst {
 						edge.Callee = specFn
 						edge.External = false
-						edge.Kind = CallDirect
+						edge.Kind = mir.CallDirect
 						edge.TargetName = qualifiedFunctionIR(specFn)
-						edge.Arguments = append([]ValueID(nil), newArgs...)
+						edge.Arguments = append([]mir.ValueID(nil), newArgs...)
 						edge.Captures = nil
 						updatedEdge = true
 					}
 				}
 				if !updatedEdge {
-					edge := &CallEdgeIR{
+					edge := &mir.CallEdge{
 						Caller:     caller,
 						Callee:     specFn,
 						CallSite:   inst,
-						Kind:       CallDirect,
-						Arguments:  append([]ValueID(nil), newArgs...),
+						Kind:       mir.CallDirect,
+						Arguments:  append([]mir.ValueID(nil), newArgs...),
 						TargetName: qualifiedFunctionIR(specFn),
 						Position:   inst.Position,
 					}
@@ -3545,7 +3969,7 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 						}
 					}
 				}
-				populateIRMemoryRefs(m, caller)
+				mir.PopulateMemoryRefs(m, caller)
 			}
 		}
 	}
@@ -3554,8 +3978,8 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 	}
 }
 
-func cloneWithoutFreeVarsIR(m *ModuleIR, orig *FunctionIR, skipMemoryRefs bool) *FunctionIR {
-	nf := &FunctionIR{
+func cloneWithoutFreeVarsIR(m *mir.Module, orig *mir.Func, skipMemoryRefs bool) *mir.Func {
+	nf := &mir.Func{
 		ID:         len(m.Functions),
 		Name:       fmt.Sprintf("%s$closed%d", orig.Name, len(m.Functions)),
 		RelName:    fmt.Sprintf("%s$closed%d", orig.RelName, len(m.Functions)),
@@ -3567,7 +3991,7 @@ func cloneWithoutFreeVarsIR(m *ModuleIR, orig *FunctionIR, skipMemoryRefs bool) 
 		TypeArgs:   append([]types.Type(nil), orig.TypeArgs...),
 		TypeParams: orig.TypeParams,
 		Source:     orig.Source,
-		Values:     []*ValueIR{nil},
+		Values:     []*mir.Value{nil},
 	}
 	// Build signature with FreeVars appended as extra parameters.
 	var recv *types.Var
@@ -3591,13 +4015,13 @@ func cloneWithoutFreeVarsIR(m *ModuleIR, orig *FunctionIR, skipMemoryRefs bool) 
 	}
 	nf.Signature = types.NewSignatureType(recv, nil, nil, types.NewTuple(sigParams...), results, variadic)
 
-	valMap := make([]ValueID, len(orig.Values))
+	valMap := make([]mir.ValueID, len(orig.Values))
 	for _, pID := range orig.Params {
 		pv := orig.Value(pID)
-		newID := ValueID(len(nf.Values))
+		newID := mir.ValueID(len(nf.Values))
 		idx := len(nf.Params)
-		nf.Values = append(nf.Values, &ValueIR{
-			ID: newID, Kind: ValParam, Name: pv.Name, Type: pv.Type, Pos: pv.Pos,
+		nf.Values = append(nf.Values, &mir.Value{
+			ID: newID, Kind: mir.ValParam, Name: pv.Name, Type: pv.Type, Pos: pv.Pos,
 			Function: nf, Index: idx,
 		})
 		nf.Params = append(nf.Params, newID)
@@ -3605,10 +4029,10 @@ func cloneWithoutFreeVarsIR(m *ModuleIR, orig *FunctionIR, skipMemoryRefs bool) 
 	}
 	for _, fvID := range orig.FreeVars {
 		fv := orig.Value(fvID)
-		newID := ValueID(len(nf.Values))
+		newID := mir.ValueID(len(nf.Values))
 		idx := len(nf.Params)
-		nf.Values = append(nf.Values, &ValueIR{
-			ID: newID, Kind: ValParam, Name: fv.Name, Type: fv.Type, Pos: fv.Pos,
+		nf.Values = append(nf.Values, &mir.Value{
+			ID: newID, Kind: mir.ValParam, Name: fv.Name, Type: fv.Type, Pos: fv.Pos,
 			Function: nf, Index: idx,
 		})
 		nf.Params = append(nf.Params, newID)
@@ -3619,8 +4043,8 @@ func cloneWithoutFreeVarsIR(m *ModuleIR, orig *FunctionIR, skipMemoryRefs bool) 
 	return nf
 }
 
-func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[int]funcParamBindingIR, skipMemoryRefs bool) *FunctionIR {
-	nf := &FunctionIR{
+func specializeCalleeFuncParamsIR(m *mir.Module, orig *mir.Func, bindings map[int]funcParamBindingIR, skipMemoryRefs bool) *mir.Func {
+	nf := &mir.Func{
 		ID:         len(m.Functions),
 		Name:       fmt.Sprintf("%s$spec%d", orig.Name, len(m.Functions)),
 		RelName:    fmt.Sprintf("%s$spec%d", orig.RelName, len(m.Functions)),
@@ -3632,7 +4056,7 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 		TypeArgs:   append([]types.Type(nil), orig.TypeArgs...),
 		TypeParams: orig.TypeParams,
 		Source:     orig.Source,
-		Values:     []*ValueIR{nil},
+		Values:     []*mir.Value{nil},
 	}
 
 	var recv *types.Var
@@ -3642,16 +4066,16 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 		paramOffset = 1
 	}
 	var sigParams []*types.Var
-	valMap := make([]ValueID, len(orig.Values))
+	valMap := make([]mir.ValueID, len(orig.Values))
 	for i, pID := range orig.Params {
 		if _, bound := bindings[i]; bound {
 			continue
 		}
 		pv := orig.Value(pID)
-		newID := ValueID(len(nf.Values))
+		newID := mir.ValueID(len(nf.Values))
 		idx := len(nf.Params)
-		nf.Values = append(nf.Values, &ValueIR{
-			ID: newID, Kind: ValParam, Name: pv.Name, Type: pv.Type, Pos: pv.Pos,
+		nf.Values = append(nf.Values, &mir.Value{
+			ID: newID, Kind: mir.ValParam, Name: pv.Name, Type: pv.Type, Pos: pv.Pos,
 			Function: nf, Index: idx,
 		})
 		nf.Params = append(nf.Params, newID)
@@ -3663,7 +4087,7 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 		}
 	}
 
-	capParamIDs := make(map[int][]ValueID, len(bindings))
+	capParamIDs := make(map[int][]mir.ValueID, len(bindings))
 	for i := range orig.Params {
 		b, bound := bindings[i]
 		if !bound {
@@ -3671,10 +4095,10 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 		}
 		for _, fvID := range b.target.FreeVars {
 			fv := b.target.Value(fvID)
-			newID := ValueID(len(nf.Values))
+			newID := mir.ValueID(len(nf.Values))
 			idx := len(nf.Params)
-			nf.Values = append(nf.Values, &ValueIR{
-				ID: newID, Kind: ValParam, Name: fv.Name, Type: fv.Type, Pos: fv.Pos,
+			nf.Values = append(nf.Values, &mir.Value{
+				ID: newID, Kind: mir.ValParam, Name: fv.Name, Type: fv.Type, Pos: fv.Pos,
 				Function: nf, Index: idx,
 			})
 			nf.Params = append(nf.Params, newID)
@@ -3690,18 +4114,18 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 	}
 	nf.Signature = types.NewSignatureType(recv, nil, nil, types.NewTuple(sigParams...), results, variadic)
 
-	// Map bound params: ValFunc for 0-capture targets; for captured closures
+	// Map bound params: mir.ValFunc for 0-capture targets; for captured closures
 	// that are forwarded to another call, synthesize a local MakeClosure at
 	// nf.Blocks[0] so the worklist specializes the next hop too.
 	type pendingClosure struct {
-		origParamID ValueID
-		target      *FunctionIR
-		capIDs      []ValueID
+		origParamID mir.ValueID
+		target      *mir.Func
+		capIDs      []mir.ValueID
 		typ         types.Type
 		pos         token.Pos
 	}
 	var pendingClosures []pendingClosure
-	boundByOrigParam := make(map[ValueID]int, len(bindings))
+	boundByOrigParam := make(map[mir.ValueID]int, len(bindings))
 	for i := range orig.Params {
 		b, bound := bindings[i]
 		if !bound {
@@ -3711,16 +4135,16 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 		boundByOrigParam[pID] = i
 		pv := orig.Value(pID)
 		if len(b.target.FreeVars) == 0 {
-			fnValID := ValueID(len(nf.Values))
-			nf.Values = append(nf.Values, &ValueIR{
-				ID: fnValID, Kind: ValFunc, Name: b.closedTarget.Name, Type: pv.Type,
+			fnValID := mir.ValueID(len(nf.Values))
+			nf.Values = append(nf.Values, &mir.Value{
+				ID: fnValID, Kind: mir.ValFunc, Name: b.closedTarget.Name, Type: pv.Type,
 				Pos: pv.Pos, Function: nf, Callee: b.closedTarget,
 			})
 			valMap[pID] = fnValID
 		} else {
 			forwarded := false
 			for _, u := range pv.Users {
-				if u != nil && (u.Operation != IROpCall || u.Call == nil || u.Call.Value != pID) {
+				if u != nil && (u.Operation != mir.OpCall || u.Call == nil || u.Call.Value != pID) {
 					forwarded = true
 					break
 				}
@@ -3734,31 +4158,31 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 		}
 	}
 
-	var entryPrefix []*InstructionIR
+	var entryPrefix []*mir.Inst
 	for _, pc := range pendingClosures {
-		fnValID := ValueID(len(nf.Values))
-		nf.Values = append(nf.Values, &ValueIR{
-			ID: fnValID, Kind: ValFunc, Name: pc.target.Name, Type: pc.target.Signature,
+		fnValID := mir.ValueID(len(nf.Values))
+		nf.Values = append(nf.Values, &mir.Value{
+			ID: fnValID, Kind: mir.ValFunc, Name: pc.target.Name, Type: pc.target.Signature,
 			Pos: pc.pos, Function: nf, Callee: pc.target,
 		})
-		args := make([]ValueID, 0, 1+len(pc.capIDs))
+		args := make([]mir.ValueID, 0, 1+len(pc.capIDs))
 		args = append(args, fnValID)
 		args = append(args, pc.capIDs...)
-		cid := ValueID(len(nf.Values))
-		ci := &InstructionIR{
-			ID: cid, Args: args, Operation: IROpMakeClosure, Type: pc.typ, Position: pc.pos,
+		cid := mir.ValueID(len(nf.Values))
+		ci := &mir.Inst{
+			ID: cid, Args: args, Operation: mir.OpMakeClosure, Type: pc.typ, Position: pc.pos,
 		}
-		nf.Values = append(nf.Values, &ValueIR{
-			ID: cid, Kind: ValInstr, Type: pc.typ, Pos: pc.pos, Function: nf, Def: ci,
+		nf.Values = append(nf.Values, &mir.Value{
+			ID: cid, Kind: mir.ValInstr, Type: pc.typ, Pos: pc.pos, Function: nf, Def: ci,
 		})
 		valMap[pc.origParamID] = cid
 		entryPrefix = append(entryPrefix, ci)
 	}
 
-	cloneFunctionBodyIR(m, orig, nf, valMap, func(oldInst *InstructionIR) (funcParamBindingIR, []ValueID, bool) {
-		if oldInst == nil || oldInst.Operation != IROpCall || oldInst.Call == nil ||
+	cloneFunctionBodyIR(m, orig, nf, valMap, func(oldInst *mir.Inst) (funcParamBindingIR, []mir.ValueID, bool) {
+		if oldInst == nil || oldInst.Operation != mir.OpCall || oldInst.Call == nil ||
 			oldInst.Call.IsInvoke || oldInst.Call.StaticCallee != nil || oldInst.Call.StaticExt != nil ||
-			oldInst.Call.Builtin != "" || oldInst.Call.Value == NoValue {
+			oldInst.Call.Builtin != "" || oldInst.Call.Value == mir.NoValue {
 			return funcParamBindingIR{}, nil, false
 		}
 		// Trace through ChangeType to find if Call.Value is a bound param.
@@ -3768,7 +4192,7 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 				return bindings[idx], capParamIDs[idx], true
 			}
 			v := orig.Value(cur)
-			if v == nil || v.Def == nil || v.Def.Operation != IROpChangeType || len(v.Def.Args) != 1 {
+			if v == nil || v.Def == nil || v.Def.Operation != mir.OpChangeType || len(v.Def.Args) != 1 {
 				break
 			}
 			cur = v.Def.Args[0]
@@ -3781,22 +4205,22 @@ func specializeCalleeFuncParamsIR(m *ModuleIR, orig *FunctionIR, bindings map[in
 }
 
 func cloneFunctionBodyIR(
-	m *ModuleIR,
-	orig *FunctionIR,
-	nf *FunctionIR,
-	valMap []ValueID,
-	matchBoundIndirect func(*InstructionIR) (funcParamBindingIR, []ValueID, bool),
-	entryPrefix []*InstructionIR,
+	m *mir.Module,
+	orig *mir.Func,
+	nf *mir.Func,
+	valMap []mir.ValueID,
+	matchBoundIndirect func(*mir.Inst) (funcParamBindingIR, []mir.ValueID, bool),
+	entryPrefix []*mir.Inst,
 	skipMemoryRefs bool,
 ) {
 	// Copy non-instruction, non-param, non-freevar values.
-	for id := ValueID(1); int(id) < len(orig.Values); id++ {
+	for id := mir.ValueID(1); int(id) < len(orig.Values); id++ {
 		v := orig.Values[id]
-		if v == nil || valMap[id] != NoValue || v.Kind == ValInstr || v.Kind == ValParam || v.Kind == ValFreeVar {
+		if v == nil || valMap[id] != mir.NoValue || v.Kind == mir.ValInstr || v.Kind == mir.ValParam || v.Kind == mir.ValFreeVar {
 			continue
 		}
-		newID := ValueID(len(nf.Values))
-		nf.Values = append(nf.Values, &ValueIR{
+		newID := mir.ValueID(len(nf.Values))
+		nf.Values = append(nf.Values, &mir.Value{
 			ID: newID, Kind: v.Kind, Name: v.Name, Type: v.Type, Pos: v.Pos,
 			Function: nf, Index: v.Index, Const: v.Const, Global: v.Global,
 			Callee: v.Callee, ExtFunc: v.ExtFunc, Builtin: v.Builtin,
@@ -3804,10 +4228,10 @@ func cloneFunctionBodyIR(
 		valMap[id] = newID
 	}
 
-	nf.Blocks = make([]*BlockIR, len(orig.Blocks))
-	blockMap := make(map[*BlockIR]*BlockIR, len(orig.Blocks))
+	nf.Blocks = make([]*mir.Block, len(orig.Blocks))
+	blockMap := make(map[*mir.Block]*mir.Block, len(orig.Blocks))
 	for i, ob := range orig.Blocks {
-		nb := &BlockIR{Function: nf, Index: i}
+		nb := &mir.Block{Function: nf, Index: i}
 		nf.Blocks[i] = nb
 		blockMap[ob] = nb
 	}
@@ -3822,24 +4246,24 @@ func cloneFunctionBodyIR(
 	}
 
 	// Pass 1: create cloned instructions and allocate their ValueIDs.
-	instMap := make(map[*InstructionIR]*InstructionIR, functionIRInsnCount(orig))
+	instMap := make(map[*mir.Inst]*mir.Inst, functionIRInsnCount(orig))
 	for i, ob := range orig.Blocks {
 		nb := nf.Blocks[i]
 		for _, oi := range ob.Instructions {
-			ci := &InstructionIR{
+			ci := &mir.Inst{
 				Token: oi.Token, CommaOk: oi.CommaOk, FieldIdx: oi.FieldIdx,
 				Heap: oi.Heap, ChanDir: oi.ChanDir, IsString: oi.IsString,
 				Asserted: oi.Asserted, Operation: oi.Operation, Type: oi.Type,
 				Position: oi.Position, Block: nb,
 			}
-			if oi.ID != NoValue {
-				newID := ValueID(len(nf.Values))
+			if oi.ID != mir.NoValue {
+				newID := mir.ValueID(len(nf.Values))
 				pos := oi.Position
 				if ov := orig.Value(oi.ID); ov != nil && ov.Pos.IsValid() {
 					pos = ov.Pos
 				}
-				nf.Values = append(nf.Values, &ValueIR{
-					ID: newID, Kind: ValInstr, Type: oi.Type, Pos: pos, Function: nf, Def: ci,
+				nf.Values = append(nf.Values, &mir.Value{
+					ID: newID, Kind: mir.ValInstr, Type: oi.Type, Pos: pos, Function: nf, Def: ci,
 				})
 				ci.ID = newID
 				valMap[oi.ID] = newID
@@ -3849,15 +4273,15 @@ func cloneFunctionBodyIR(
 		}
 	}
 
-	mapVal := func(id ValueID) ValueID {
-		if id == NoValue || int(id) >= len(valMap) {
-			return NoValue
+	mapVal := func(id mir.ValueID) mir.ValueID {
+		if id == mir.NoValue || int(id) >= len(valMap) {
+			return mir.NoValue
 		}
 		return valMap[id]
 	}
 
 	// Pass 2: remap operands, phi edges, calls, targets, successors.
-	rewrittenIndirect := make(map[*InstructionIR]bool)
+	rewrittenIndirect := make(map[*mir.Inst]bool)
 	for i, ob := range orig.Blocks {
 		nb := nf.Blocks[i]
 		for _, oi := range ob.Instructions {
@@ -3865,26 +4289,26 @@ func cloneFunctionBodyIR(
 			if matchBoundIndirect != nil {
 				if b, capIDs, ok := matchBoundIndirect(oi); ok {
 					rewrittenIndirect[oi] = true
-					newArgs := make([]ValueID, 0, len(oi.Call.Args)+len(capIDs))
+					newArgs := make([]mir.ValueID, 0, len(oi.Call.Args)+len(capIDs))
 					for _, a := range oi.Call.Args {
 						newArgs = append(newArgs, mapVal(a))
 					}
 					newArgs = append(newArgs, capIDs...)
 					cc := *oi.Call
-					cc.Value = NoValue
+					cc.Value = mir.NoValue
 					cc.StaticCallee = b.closedTarget
-					cc.StaticTargets = []*FunctionIR{b.closedTarget}
-					cc.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
-					cc.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
+					cc.StaticTargets = []*mir.Func{b.closedTarget}
+					cc.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+					cc.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
 					cc.Args = newArgs
 					ci.Call = &cc
 					syncCallArgsIR(ci)
-					edge := &CallEdgeIR{
+					edge := &mir.CallEdge{
 						Caller:     nf,
 						Callee:     b.closedTarget,
 						CallSite:   ci,
-						Kind:       CallDirect,
-						Arguments:  append([]ValueID(nil), newArgs...),
+						Kind:       mir.CallDirect,
+						Arguments:  append([]mir.ValueID(nil), newArgs...),
 						TargetName: qualifiedFunctionIR(b.closedTarget),
 						Position:   ci.Position,
 					}
@@ -3894,22 +4318,22 @@ func cloneFunctionBodyIR(
 				}
 			}
 			if len(oi.Args) > 0 {
-				ci.Args = make([]ValueID, len(oi.Args))
+				ci.Args = make([]mir.ValueID, len(oi.Args))
 				for k, a := range oi.Args {
 					ci.Args[k] = mapVal(a)
 				}
 			}
 			if len(oi.PhiEdges) > 0 {
-				ci.PhiEdges = make([]PhiEdgeIR, len(oi.PhiEdges))
+				ci.PhiEdges = make([]mir.PhiEdge, len(oi.PhiEdges))
 				for k, e := range oi.PhiEdges {
-					ci.PhiEdges[k] = PhiEdgeIR{Pred: blockMap[e.Pred], Value: mapVal(e.Value)}
+					ci.PhiEdges[k] = mir.PhiEdge{Pred: blockMap[e.Pred], Value: mapVal(e.Value)}
 				}
 			}
 			if oi.Call != nil {
 				cc := *oi.Call
 				cc.Value = mapVal(oi.Call.Value)
 				if len(oi.Call.Args) > 0 {
-					cc.Args = make([]ValueID, len(oi.Call.Args))
+					cc.Args = make([]mir.ValueID, len(oi.Call.Args))
 					for k, a := range oi.Call.Args {
 						cc.Args[k] = mapVal(a)
 					}
@@ -3918,9 +4342,9 @@ func cloneFunctionBodyIR(
 				syncCallArgsIR(ci)
 			}
 			if oi.Select != nil {
-				sel := &SelectDataIR{
+				sel := &mir.SelectData{
 					Blocking: oi.Select.Blocking,
-					States:   make([]SelectStateIR, len(oi.Select.States)),
+					States:   make([]mir.SelectState, len(oi.Select.States)),
 				}
 				for k, st := range oi.Select.States {
 					st.Chan = mapVal(st.Chan)
@@ -3930,14 +4354,14 @@ func cloneFunctionBodyIR(
 				ci.Select = sel
 			}
 			if len(oi.Targets) > 0 {
-				ci.Targets = make([]*BlockIR, len(oi.Targets))
+				ci.Targets = make([]*mir.Block, len(oi.Targets))
 				for k, t := range oi.Targets {
 					ci.Targets[k] = blockMap[t]
 				}
 			}
 		}
 		if len(ob.Successors) > 0 {
-			nb.Successors = make([]*BlockIR, len(ob.Successors))
+			nb.Successors = make([]*mir.Block, len(ob.Successors))
 			for k, s := range ob.Successors {
 				nb.Successors[k] = blockMap[s]
 			}
@@ -3952,7 +4376,7 @@ func cloneFunctionBodyIR(
 		if !ok {
 			continue
 		}
-		ne := &CallEdgeIR{
+		ne := &mir.CallEdge{
 			Caller:     nf,
 			Callee:     oe.Callee,
 			CallSite:   cs,
@@ -3962,13 +4386,13 @@ func cloneFunctionBodyIR(
 			Position:   oe.Position,
 		}
 		if len(oe.Arguments) > 0 {
-			ne.Arguments = make([]ValueID, len(oe.Arguments))
+			ne.Arguments = make([]mir.ValueID, len(oe.Arguments))
 			for k, a := range oe.Arguments {
 				ne.Arguments[k] = mapVal(a)
 			}
 		}
 		if len(oe.Captures) > 0 {
-			ne.Captures = make([]ValueID, len(oe.Captures))
+			ne.Captures = make([]mir.ValueID, len(oe.Captures))
 			for k, c := range oe.Captures {
 				ne.Captures[k] = mapVal(c)
 			}
@@ -3980,11 +4404,11 @@ func cloneFunctionBodyIR(
 	rebuildCFGAndDomIR(nf)
 	rebuildValueUsersIR(nf)
 	if !skipMemoryRefs {
-		populateIRMemoryRefs(m, nf)
+		mir.PopulateMemoryRefs(m, nf)
 	}
 }
 
-func cleanupDeadClosuresIR(fn *FunctionIR) {
+func cleanupDeadClosuresIR(fn *mir.Func) {
 	if fn == nil {
 		return
 	}
@@ -3996,11 +4420,11 @@ func cleanupDeadClosuresIR(fn *FunctionIR) {
 			}
 			kept := blk.Instructions[:0]
 			for _, inst := range blk.Instructions {
-				if inst != nil && (inst.Operation == IROpMakeClosure || inst.Operation == IROpChangeType) && inst.ID != NoValue {
+				if inst != nil && (inst.Operation == mir.OpMakeClosure || inst.Operation == mir.OpChangeType) && inst.ID != mir.NoValue {
 					if v := fn.Value(inst.ID); v != nil && len(v.Users) == 0 {
-						if inst.Operation == IROpMakeClosure ||
+						if inst.Operation == mir.OpMakeClosure ||
 							(v.Type != nil && func() bool { _, ok := types.Unalias(v.Type).Underlying().(*types.Signature); return ok }()) {
-							v.Kind = ValConst
+							v.Kind = mir.ValConst
 							v.Const = nil
 							v.Def = nil
 							v.Users = nil
@@ -4020,12 +4444,12 @@ func cleanupDeadClosuresIR(fn *FunctionIR) {
 	}
 }
 
-func pruneSpecializedOriginalsIR(m *ModuleIR, originals map[*FunctionIR]bool) {
+func pruneSpecializedOriginalsIR(m *mir.Module, originals map[*mir.Func]bool) {
 	if m == nil || len(originals) == 0 {
 		return
 	}
 	for {
-		referenced := make(map[*FunctionIR]bool, len(m.Functions))
+		referenced := make(map[*mir.Func]bool, len(m.Functions))
 		referenced[m.Entry] = true
 		for _, fn := range m.Functions {
 			if fn == nil {
@@ -4037,7 +4461,7 @@ func pruneSpecializedOriginalsIR(m *ModuleIR, originals map[*FunctionIR]bool) {
 				}
 			}
 			for _, v := range fn.Values {
-				if v != nil && v.Kind == ValFunc && v.Callee != nil && v.Callee != fn && len(v.Users) > 0 {
+				if v != nil && v.Kind == mir.ValFunc && v.Callee != nil && v.Callee != fn && len(v.Users) > 0 {
 					referenced[v.Callee] = true
 				}
 			}
@@ -4060,8 +4484,8 @@ func pruneSpecializedOriginalsIR(m *ModuleIR, originals map[*FunctionIR]bool) {
 				}
 			}
 		}
-		removed := make(map[*FunctionIR]bool)
-		kept := make([]*FunctionIR, 0, len(m.Functions))
+		removed := make(map[*mir.Func]bool)
+		kept := make([]*mir.Func, 0, len(m.Functions))
 		for _, fn := range m.Functions {
 			if originals[fn] && !referenced[fn] {
 				removed[fn] = true
@@ -4073,7 +4497,7 @@ func pruneSpecializedOriginalsIR(m *ModuleIR, originals map[*FunctionIR]bool) {
 			break
 		}
 		m.Functions = kept
-		keptEdges := make([]*CallEdgeIR, 0, len(m.CallEdges))
+		keptEdges := make([]*mir.CallEdge, 0, len(m.CallEdges))
 		for _, edge := range m.CallEdges {
 			if edge != nil && !removed[edge.Caller] && !removed[edge.Callee] {
 				keptEdges = append(keptEdges, edge)
@@ -4092,12 +4516,12 @@ func pruneSpecializedOriginalsIR(m *ModuleIR, originals map[*FunctionIR]bool) {
 // *types.Signature (such as iter.Seq / iter.Seq2 producers) into their callers
 // and rewrites direct calls through local MakeClosure values into direct static
 // calls so range-over-func iterators fuse without closure allocation.
-func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
+func fuseFuncReturningProducersIR(m *mir.Module, skipMemoryRefs bool) int {
 	if m == nil || len(m.Functions) == 0 {
 		return 0
 	}
 	recursive := computeRecursiveFunctionsIR(m)
-	closedClones := make(map[*FunctionIR]*FunctionIR)
+	closedClones := make(map[*mir.Func]*mir.Func)
 	fused := 0
 
 	// Pass 1: inline func-returning producer functions (e.g. strings.SplitSeq,
@@ -4109,15 +4533,15 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 				continue
 			}
 			for {
-				var targetBlk *BlockIR
+				var targetBlk *mir.Block
 				targetIdx := -1
-				var targetCallee *FunctionIR
+				var targetCallee *mir.Func
 				for _, blk := range caller.Blocks {
 					if blk == nil {
 						continue
 					}
 					for idx, inst := range blk.Instructions {
-						if inst == nil || inst.Operation != IROpCall || inst.Call == nil ||
+						if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil ||
 							inst.Call.IsInvoke || inst.Call.StaticCallee == nil {
 							continue
 						}
@@ -4144,7 +4568,7 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 					break
 				}
 				if !skipMemoryRefs {
-					populateIRMemoryRefs(m, caller)
+					mir.PopulateMemoryRefs(m, caller)
 				}
 				passChanged++
 				fused++
@@ -4155,7 +4579,7 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 		}
 	}
 
-	// Pass 2: rewrite indirect calls through local IROpMakeClosure values
+	// Pass 2: rewrite indirect calls through local mir.OpMakeClosure values
 	// (`seq(yield)` where `seq = MakeClosure(splitSeq$1, s, sep, sepSave)`)
 	// into direct static calls `splitSeq$1$closed(yield, s, sep, sepSave)`.
 	for _, fn := range m.Functions {
@@ -4168,9 +4592,9 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpCall || inst.Call == nil ||
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil ||
 					inst.Call.IsInvoke || inst.Call.StaticCallee != nil || inst.Call.StaticExt != nil ||
-					inst.Call.Builtin != "" || inst.Call.Value == NoValue {
+					inst.Call.Builtin != "" || inst.Call.Value == mir.NoValue {
 					continue
 				}
 				target, caps, ok := resolveLocalClosureCallTargetIR(fn, inst.Call.Value)
@@ -4202,14 +4626,14 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 						closedClones[target] = closedTarget
 					}
 				}
-				newArgs := make([]ValueID, 0, len(inst.Call.Args)+len(caps))
+				newArgs := make([]mir.ValueID, 0, len(inst.Call.Args)+len(caps))
 				newArgs = append(newArgs, inst.Call.Args...)
 				newArgs = append(newArgs, caps...)
-				inst.Call.Value = NoValue
+				inst.Call.Value = mir.NoValue
 				inst.Call.StaticCallee = closedTarget
-				inst.Call.StaticTargets = []*FunctionIR{closedTarget}
-				inst.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
-				inst.Call.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
+				inst.Call.StaticTargets = []*mir.Func{closedTarget}
+				inst.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
 				inst.Call.Args = newArgs
 				syncCallArgsIR(inst)
 
@@ -4218,20 +4642,20 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 					if edge != nil && edge.CallSite == inst {
 						edge.Callee = closedTarget
 						edge.External = false
-						edge.Kind = CallDirect
+						edge.Kind = mir.CallDirect
 						edge.TargetName = qualifiedFunctionIR(closedTarget)
-						edge.Arguments = append([]ValueID(nil), newArgs...)
+						edge.Arguments = append([]mir.ValueID(nil), newArgs...)
 						edge.Captures = nil
 						updatedEdge = true
 					}
 				}
 				if !updatedEdge {
-					edge := &CallEdgeIR{
+					edge := &mir.CallEdge{
 						Caller:     fn,
 						Callee:     closedTarget,
 						CallSite:   inst,
-						Kind:       CallDirect,
-						Arguments:  append([]ValueID(nil), newArgs...),
+						Kind:       mir.CallDirect,
+						Arguments:  append([]mir.ValueID(nil), newArgs...),
 						TargetName: qualifiedFunctionIR(closedTarget),
 						Position:   inst.Position,
 					}
@@ -4254,46 +4678,46 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 						}
 					}
 				}
-				populateIRMemoryRefs(m, fn)
+				mir.PopulateMemoryRefs(m, fn)
 			}
 		}
 	}
 	return fused
 }
 
-func resolveLocalClosureCallTargetIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID, bool) {
-	seen := make(map[ValueID]bool)
-	for id != NoValue && !seen[id] {
+func resolveLocalClosureCallTargetIR(fn *mir.Func, id mir.ValueID) (*mir.Func, []mir.ValueID, bool) {
+	seen := make(map[mir.ValueID]bool)
+	for id != mir.NoValue && !seen[id] {
 		seen[id] = true
 		v := fn.Value(id)
 		if v == nil {
 			return nil, nil, false
 		}
-		if v.Kind == ValFunc && v.Callee != nil && len(v.Callee.Blocks) > 0 && len(v.Callee.FreeVars) == 0 {
+		if v.Kind == mir.ValFunc && v.Callee != nil && len(v.Callee.Blocks) > 0 && len(v.Callee.FreeVars) == 0 {
 			return v.Callee, nil, true
 		}
-		if v.Kind != ValInstr || v.Def == nil {
+		if v.Kind != mir.ValInstr || v.Def == nil {
 			return nil, nil, false
 		}
 		switch v.Def.Operation {
-		case IROpChangeType:
+		case mir.OpChangeType:
 			if len(v.Def.Args) != 1 {
 				return nil, nil, false
 			}
 			id = v.Def.Args[0]
-		case IROpMakeClosure:
+		case mir.OpMakeClosure:
 			if len(v.Def.Args) == 0 {
 				return nil, nil, false
 			}
 			fv := fn.Value(v.Def.Args[0])
-			if fv == nil || fv.Kind != ValFunc || fv.Callee == nil || len(fv.Callee.Blocks) == 0 {
+			if fv == nil || fv.Kind != mir.ValFunc || fv.Callee == nil || len(fv.Callee.Blocks) == 0 {
 				return nil, nil, false
 			}
 			caps := v.Def.Args[1:]
 			if len(caps) != len(fv.Callee.FreeVars) {
 				return nil, nil, false
 			}
-			return fv.Callee, append([]ValueID(nil), caps...), true
+			return fv.Callee, append([]mir.ValueID(nil), caps...), true
 		default:
 			return nil, nil, false
 		}
@@ -4305,17 +4729,17 @@ func resolveLocalClosureCallTargetIR(fn *FunctionIR, id ValueID) (*FunctionIR, [
 // `range-over-func yield` closure (during post-BuildModuleIR inlining) so that
 // `!yield(v)` inside push iterators becomes a direct static call to the yield
 // body and can be inlined in-place into the caller.
-func fuseRangeYieldCallsIR(m *ModuleIR, entrySet map[*FunctionIR]bool, skipMemoryRefs bool) int {
+func fuseRangeYieldCallsIR(m *mir.Module, entrySet map[*mir.Func]bool, skipMemoryRefs bool) int {
 	if m == nil || len(m.Functions) == 0 {
 		return 0
 	}
 	fused := fuseFuncReturningProducersIR(m, skipMemoryRefs)
 	recursive := computeRecursiveFunctionsIR(m)
-	closedClones := make(map[*FunctionIR]*FunctionIR)
-	specCache := make(map[string]*FunctionIR)
-	specializedOriginals := make(map[*FunctionIR]bool)
+	closedClones := make(map[*mir.Func]*mir.Func)
+	specCache := make(map[string]*mir.Func)
+	specializedOriginals := make(map[*mir.Func]bool)
 
-	for _, caller := range append([]*FunctionIR(nil), m.Functions...) {
+	for _, caller := range append([]*mir.Func(nil), m.Functions...) {
 		if caller == nil || len(caller.Blocks) == 0 {
 			continue
 		}
@@ -4325,7 +4749,7 @@ func fuseRangeYieldCallsIR(m *ModuleIR, entrySet map[*FunctionIR]bool, skipMemor
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpCall || inst.Call == nil ||
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil ||
 					inst.Call.IsInvoke || inst.Call.StaticCallee == nil {
 					continue
 				}
@@ -4393,7 +4817,7 @@ func fuseRangeYieldCallsIR(m *ModuleIR, entrySet map[*FunctionIR]bool, skipMemor
 					specCache[key] = specFn
 					specializedOriginals[callee] = true
 				}
-				newArgs := make([]ValueID, 0, len(inst.Call.Args))
+				newArgs := make([]mir.ValueID, 0, len(inst.Call.Args))
 				for i, a := range inst.Call.Args {
 					if _, bound := bindings[i]; !bound {
 						newArgs = append(newArgs, a)
@@ -4404,20 +4828,20 @@ func fuseRangeYieldCallsIR(m *ModuleIR, entrySet map[*FunctionIR]bool, skipMemor
 						newArgs = append(newArgs, b.captures...)
 					}
 				}
-				inst.Call.Value = NoValue
+				inst.Call.Value = mir.NoValue
 				inst.Call.StaticCallee = specFn
-				inst.Call.StaticTargets = []*FunctionIR{specFn}
-				inst.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
-				inst.Call.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
+				inst.Call.StaticTargets = []*mir.Func{specFn}
+				inst.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
 				inst.Call.Args = newArgs
 				syncCallArgsIR(inst)
 				for _, edge := range caller.Calls {
 					if edge != nil && edge.CallSite == inst {
 						edge.Callee = specFn
 						edge.External = false
-						edge.Kind = CallDirect
+						edge.Kind = mir.CallDirect
 						edge.TargetName = qualifiedFunctionIR(specFn)
-						edge.Arguments = append([]ValueID(nil), newArgs...)
+						edge.Arguments = append([]mir.ValueID(nil), newArgs...)
 						edge.Captures = nil
 					}
 				}
@@ -4436,26 +4860,26 @@ func fuseRangeYieldCallsIR(m *ModuleIR, entrySet map[*FunctionIR]bool, skipMemor
 	return fused
 }
 
-func resolveRangeYieldClosureArgIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID, bool) {
-	seen := make(map[ValueID]bool)
-	for id != NoValue && !seen[id] {
+func resolveRangeYieldClosureArgIR(fn *mir.Func, id mir.ValueID) (*mir.Func, []mir.ValueID, bool) {
+	seen := make(map[mir.ValueID]bool)
+	for id != mir.NoValue && !seen[id] {
 		seen[id] = true
 		v := fn.Value(id)
-		if v == nil || v.Kind != ValInstr || v.Def == nil {
+		if v == nil || v.Kind != mir.ValInstr || v.Def == nil {
 			return nil, nil, false
 		}
 		switch v.Def.Operation {
-		case IROpChangeType:
+		case mir.OpChangeType:
 			if len(v.Def.Args) != 1 {
 				return nil, nil, false
 			}
 			id = v.Def.Args[0]
-		case IROpMakeClosure:
-			if len(v.Def.Args) == 0 || !isNonEscapingClosureIR(fn, v, make(map[ValueID]bool)) {
+		case mir.OpMakeClosure:
+			if len(v.Def.Args) == 0 || !isNonEscapingClosureIR(fn, v, make(map[mir.ValueID]bool)) {
 				return nil, nil, false
 			}
 			fv := fn.Value(v.Def.Args[0])
-			if fv == nil || fv.Kind != ValFunc || fv.Callee == nil || len(fv.Callee.Blocks) == 0 ||
+			if fv == nil || fv.Kind != mir.ValFunc || fv.Callee == nil || len(fv.Callee.Blocks) == 0 ||
 				fv.Callee.Synthetic != "range-over-func yield" {
 				return nil, nil, false
 			}
@@ -4463,7 +4887,7 @@ func resolveRangeYieldClosureArgIR(fn *FunctionIR, id ValueID) (*FunctionIR, []V
 			if len(caps) != len(fv.Callee.FreeVars) {
 				return nil, nil, false
 			}
-			return fv.Callee, append([]ValueID(nil), caps...), true
+			return fv.Callee, append([]mir.ValueID(nil), caps...), true
 		default:
 			return nil, nil, false
 		}
@@ -4472,9 +4896,9 @@ func resolveRangeYieldClosureArgIR(fn *FunctionIR, id ValueID) (*FunctionIR, []V
 }
 
 // promoteSingleFrameAllocsIR scalarizes single-frame non-escaping scalar
-// IROpAlloc slots (including previously heap-flagged range-over-func jump-state
-// and return-slot allocs after yield inlining) into SSA values and IROpPhis.
-func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
+// mir.OpAlloc slots (including previously heap-flagged range-over-func jump-state
+// and return-slot allocs after yield inlining) into SSA values and mir.OpPhis.
+func promoteSingleFrameAllocsIR(fn *mir.Func) int {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return 0
 	}
@@ -4483,9 +4907,9 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 		return 0
 	}
 	type candidate struct {
-		alloc    *InstructionIR
+		alloc    *mir.Inst
 		elemType types.Type
-		zeroID   ValueID
+		zeroID   mir.ValueID
 		stores   []int
 	}
 	var cands []candidate
@@ -4494,7 +4918,7 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 			continue
 		}
 		for _, inst := range blk.Instructions {
-			if inst == nil || inst.Operation != IROpAlloc || inst.ID == NoValue {
+			if inst == nil || inst.Operation != mir.OpAlloc || inst.ID == mir.NoValue {
 				continue
 			}
 			val := fn.Value(inst.ID)
@@ -4524,14 +4948,14 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 					break
 				}
 				switch u.Operation {
-				case IROpStore:
+				case mir.OpStore:
 					if len(u.Args) != 2 || u.Args[0] != inst.ID || u.Args[1] == inst.ID {
 						eligible = false
 					} else {
 						storeBlocks[bIdx] = true
 					}
-				case IROpUnOp:
-					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == NoValue {
+				case mir.OpUnOp:
+					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == mir.NoValue {
 						eligible = false
 					} else if uv := fn.Value(u.ID); uv == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(elem)) {
 						eligible = false
@@ -4571,7 +4995,7 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 	changed := 0
 	for _, cand := range cands {
 		allocID := cand.alloc.ID
-		hasPhi := make(map[int]*InstructionIR)
+		hasPhi := make(map[int]*mir.Inst)
 		inWork := make(map[int]bool)
 		work := append([]int(nil), cand.stores...)
 		for _, b := range work {
@@ -4585,29 +5009,29 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 					continue
 				}
 				fBlk := fn.Blocks[f]
-				phiID := ValueID(len(fn.Values))
-				edges := make([]PhiEdgeIR, len(fBlk.Predecessors))
-				args := make([]ValueID, len(fBlk.Predecessors))
+				phiID := mir.ValueID(len(fn.Values))
+				edges := make([]mir.PhiEdge, len(fBlk.Predecessors))
+				args := make([]mir.ValueID, len(fBlk.Predecessors))
 				for i, p := range fBlk.Predecessors {
-					edges[i] = PhiEdgeIR{Pred: p, Value: cand.zeroID}
+					edges[i] = mir.PhiEdge{Pred: p, Value: cand.zeroID}
 					args[i] = cand.zeroID
 				}
-				phi := &InstructionIR{
+				phi := &mir.Inst{
 					ID:        phiID,
 					Args:      args,
-					Operation: IROpPhi,
+					Operation: mir.OpPhi,
 					Type:      cand.elemType,
 					Block:     fBlk,
 					PhiEdges:  edges,
 				}
-				fn.Values = append(fn.Values, &ValueIR{
+				fn.Values = append(fn.Values, &mir.Value{
 					ID:       phiID,
-					Kind:     ValInstr,
+					Kind:     mir.ValInstr,
 					Type:     cand.elemType,
 					Function: fn,
 					Def:      phi,
 				})
-				fBlk.Instructions = append([]*InstructionIR{phi}, fBlk.Instructions...)
+				fBlk.Instructions = append([]*mir.Inst{phi}, fBlk.Instructions...)
 				hasPhi[f] = phi
 				if !inWork[f] {
 					inWork[f] = true
@@ -4616,8 +5040,8 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 			}
 		}
 
-		valStack := []ValueID{cand.zeroID}
-		removed := make(map[*InstructionIR]bool)
+		valStack := []mir.ValueID{cand.zeroID}
+		removed := make(map[*mir.Inst]bool)
 		var rename func(bIdx int)
 		rename = func(bIdx int) {
 			depth := len(valStack)
@@ -4630,12 +5054,12 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 					removed[inst] = true
 					continue
 				}
-				if inst.Operation == IROpStore && len(inst.Args) == 2 && inst.Args[0] == allocID {
+				if inst.Operation == mir.OpStore && len(inst.Args) == 2 && inst.Args[0] == allocID {
 					valStack = append(valStack, inst.Args[1])
 					removed[inst] = true
 					continue
 				}
-				if inst.Operation == IROpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 && inst.Args[0] == allocID {
+				if inst.Operation == mir.OpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 && inst.Args[0] == allocID {
 					replaceValueUsesIR(fn, inst.ID, valStack[len(valStack)-1])
 					removed[inst] = true
 				}
@@ -4666,9 +5090,9 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 			kept := blk.Instructions[:0]
 			for _, inst := range blk.Instructions {
 				if removed[inst] {
-					if inst.ID != NoValue {
+					if inst.ID != mir.NoValue {
 						if v := fn.Value(inst.ID); v != nil {
-							v.Kind = ValConst
+							v.Kind = mir.ValConst
 							v.Const = nil
 							v.Def = nil
 							v.Users = nil
@@ -4696,7 +5120,7 @@ func promoteSingleFrameAllocsIR(fn *FunctionIR) int {
 //
 // When src dominates dst, src is never mutated after v := *src, and dst is
 // written only by `*dst = v` (never read before it), dst is replaced by src.
-func elideSingleAssignAggregateCopiesIR(fn *FunctionIR) int {
+func elideSingleAssignAggregateCopiesIR(fn *mir.Func) int {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return 0
 	}
@@ -4706,18 +5130,18 @@ func elideSingleAssignAggregateCopiesIR(fn *FunctionIR) int {
 			continue
 		}
 		for _, store := range blk.Instructions {
-			if store == nil || store.Operation != IROpStore || len(store.Args) != 2 {
+			if store == nil || store.Operation != mir.OpStore || len(store.Args) != 2 {
 				continue
 			}
 			dstVal := fn.Value(store.Args[0])
 			loadVal := fn.Value(store.Args[1])
-			if dstVal == nil || dstVal.Def == nil || dstVal.Def.Operation != IROpAlloc ||
-				loadVal == nil || loadVal.Def == nil || loadVal.Def.Operation != IROpUnOp ||
+			if dstVal == nil || dstVal.Def == nil || dstVal.Def.Operation != mir.OpAlloc ||
+				loadVal == nil || loadVal.Def == nil || loadVal.Def.Operation != mir.OpUnOp ||
 				loadVal.Def.Token != token.MUL || len(loadVal.Def.Args) != 1 || len(loadVal.Users) != 1 {
 				continue
 			}
 			srcVal := fn.Value(loadVal.Def.Args[0])
-			if srcVal == nil || srcVal.Def == nil || srcVal.Def.Operation != IROpAlloc || srcVal.ID == dstVal.ID {
+			if srcVal == nil || srcVal.Def == nil || srcVal.Def.Operation != mir.OpAlloc || srcVal.ID == dstVal.ID {
 				continue
 			}
 			if !types.Identical(types.Unalias(srcVal.Type), types.Unalias(dstVal.Type)) {
@@ -4749,11 +5173,11 @@ func elideSingleAssignAggregateCopiesIR(fn *FunctionIR) int {
 					dstSafe = false
 					break
 				}
-				if u.Operation == IROpMakeClosure || u.Operation == IROpCall {
+				if u.Operation == mir.OpMakeClosure || u.Operation == mir.OpCall {
 					dstSafe = false
 					break
 				}
-				if u.Operation == IROpStore && len(u.Args) >= 1 && u.Args[0] == dstVal.ID {
+				if u.Operation == mir.OpStore && len(u.Args) >= 1 && u.Args[0] == dstVal.ID {
 					dstSafe = false
 					break
 				}
@@ -4797,7 +5221,7 @@ func elideSingleAssignAggregateCopiesIR(fn *FunctionIR) int {
 			}
 
 			replaceValueUsesIR(fn, dstVal.ID, srcVal.ID)
-			removed := map[*InstructionIR]bool{dstAlloc: true, loadInst: true, store: true}
+			removed := map[*mir.Inst]bool{dstAlloc: true, loadInst: true, store: true}
 			for _, b := range fn.Blocks {
 				if b == nil {
 					continue
@@ -4805,9 +5229,9 @@ func elideSingleAssignAggregateCopiesIR(fn *FunctionIR) int {
 				kept := b.Instructions[:0]
 				for _, bi := range b.Instructions {
 					if removed[bi] {
-						if bi.ID != NoValue {
+						if bi.ID != mir.NoValue {
 							if v := fn.Value(bi.ID); v != nil {
-								v.Kind = ValConst
+								v.Kind = mir.ValConst
 								v.Const = nil
 								v.Def = nil
 								v.Users = nil
@@ -4827,7 +5251,7 @@ func elideSingleAssignAggregateCopiesIR(fn *FunctionIR) int {
 	return changed
 }
 
-func instructionIndexInBlockIR(blk *BlockIR, target *InstructionIR) int {
+func instructionIndexInBlockIR(blk *mir.Block, target *mir.Inst) int {
 	for i, inst := range blk.Instructions {
 		if inst == target {
 			return i
@@ -4836,14 +5260,14 @@ func instructionIndexInBlockIR(blk *BlockIR, target *InstructionIR) int {
 	return -1
 }
 
-// isLocalAllocStructTypeIR reports whether typ is a fixed-size type eligible
-// for non-escaping local IROpAlloc (scalars, pointers, fixed arrays, strings,
+// IsLocalAllocStructTypeIR reports whether typ is a fixed-size type eligible
+// for non-escaping local mir.OpAlloc (scalars, pointers, fixed arrays, strings,
 // slices, unique.Handle[T], [0]T, and closed-world tagged any/error fields).
-func isLocalAllocStructTypeIR(typ types.Type) bool {
-	return isLocalAllocStructTypeSeenIR(typ, make(map[types.Type]bool))
+func IsLocalAllocStructTypeIR(typ types.Type, isMemoryType func(types.Type) bool) bool {
+	return isLocalAllocStructTypeSeenIR(typ, make(map[types.Type]bool), isMemoryType)
 }
 
-func isLocalAllocStructTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool {
+func isLocalAllocStructTypeSeenIR(typ types.Type, seen map[types.Type]bool, isMemoryType func(types.Type) bool) bool {
 	if typ == nil {
 		return false
 	}
@@ -4853,24 +5277,24 @@ func isLocalAllocStructTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool
 	}
 	seen[typ] = true
 	defer delete(seen, typ)
-	if isMemoryType(typ) || isStringType(typ) || isErrorType(typ) {
+	if (isMemoryType != nil && isMemoryType(typ)) || isStringType(typ) || isErrorType(typ) {
 		return true
 	}
 	switch u := typ.Underlying().(type) {
 	case *types.Slice:
-		return isLocalAllocStructTypeSeenIR(u.Elem(), seen)
+		return isLocalAllocStructTypeSeenIR(u.Elem(), seen, isMemoryType)
 	case *types.Pointer:
-		return isLocalAllocStructTypeSeenIR(u.Elem(), seen)
+		return isLocalAllocStructTypeSeenIR(u.Elem(), seen, isMemoryType)
 	case *types.Array:
 		if u.Len() == 0 {
 			return true
 		}
-		return isLocalAllocStructTypeSeenIR(u.Elem(), seen)
+		return isLocalAllocStructTypeSeenIR(u.Elem(), seen, isMemoryType)
 	case *types.Interface:
 		return u.NumMethods() == 0
 	case *types.Struct:
 		for i := range u.NumFields() {
-			if !isLocalAllocStructTypeSeenIR(u.Field(i).Type(), seen) {
+			if !isLocalAllocStructTypeSeenIR(u.Field(i).Type(), seen, isMemoryType) {
 				return false
 			}
 		}
@@ -4882,7 +5306,7 @@ func isLocalAllocStructTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool
 
 // buildClosedWorldTypeTableIR assigns deterministic 1-based compile-time type
 // IDs to every concrete type boxed into an interface (any/error) across module.
-func buildClosedWorldTypeTableIR(module *ModuleIR) {
+func buildClosedWorldTypeTableIR(module *mir.Module) {
 	if module == nil {
 		return
 	}
@@ -4897,7 +5321,7 @@ func buildClosedWorldTypeTableIR(module *ModuleIR) {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpMakeInterface || len(inst.Args) != 1 {
+				if inst == nil || inst.Operation != mir.OpMakeInterface || len(inst.Args) != 1 {
 					continue
 				}
 				src := fn.Value(inst.Args[0])
@@ -4918,7 +5342,7 @@ func buildClosedWorldTypeTableIR(module *ModuleIR) {
 }
 
 // closedWorldTypeIDIR returns the deterministic compile-time type ID for typ.
-func closedWorldTypeIDIR(module *ModuleIR, typ types.Type) (uint64, bool) {
+func closedWorldTypeIDIR(module *mir.Module, typ types.Type) (uint64, bool) {
 	if module == nil || typ == nil || len(module.ClosedWorldTypeIDs) == 0 {
 		return 0, false
 	}
@@ -4928,7 +5352,7 @@ func closedWorldTypeIDIR(module *ModuleIR, typ types.Type) (uint64, bool) {
 
 // closedWorldInterfaceImplementersIR returns all concrete types in the module's
 // closed world that implement iface.
-func closedWorldInterfaceImplementersIR(module *ModuleIR, iface *types.Interface) []types.Type {
+func closedWorldInterfaceImplementersIR(module *mir.Module, iface *types.Interface) []types.Type {
 	if module == nil || iface == nil || len(module.ClosedWorldTypes) == 0 {
 		return nil
 	}
@@ -4944,7 +5368,7 @@ func closedWorldInterfaceImplementersIR(module *ModuleIR, iface *types.Interface
 // foldClosedWorldInterfaceOpsIR folds closed-world comma-ok TypeAsserts whose
 // asserted interface has zero reachable implementers (e.g. `Unwrap() error`,
 // `Unwrap() []error`, `As(any) bool`) or whose operand is a direct MakeInterface.
-func foldClosedWorldInterfaceOpsIR(module *ModuleIR) int {
+func foldClosedWorldInterfaceOpsIR(module *mir.Module) int {
 	if module == nil {
 		return 0
 	}
@@ -4959,19 +5383,19 @@ func foldClosedWorldInterfaceOpsIR(module *ModuleIR) int {
 			if blk == nil {
 				continue
 			}
-			removed := make(map[*InstructionIR]bool)
+			removed := make(map[*mir.Inst]bool)
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != IROpTypeAssert || !inst.CommaOk || len(inst.Args) != 1 || inst.ID == NoValue || inst.Asserted == nil {
+				if inst == nil || inst.Operation != mir.OpTypeAssert || !inst.CommaOk || len(inst.Args) != 1 || inst.ID == mir.NoValue || inst.Asserted == nil {
 					continue
 				}
 				asserted := types.Unalias(inst.Asserted)
 				foldKnown := false
 				matched := false
-				var matchedVal ValueID
+				var matchedVal mir.ValueID
 
 				src := fn.Value(inst.Args[0])
 				isRootFn := module.Entry != nil && fn.PkgPath == module.Entry.PkgPath
-				if src != nil && src.Def != nil && src.Def.Operation == IROpMakeInterface && len(src.Def.Args) == 1 {
+				if src != nil && src.Def != nil && src.Def.Operation == mir.OpMakeInterface && len(src.Def.Args) == 1 {
 					if !isRootFn || isErrorType(src.Type) || isErrorType(asserted) {
 						cv := fn.Value(src.Def.Args[0])
 						if cv != nil && cv.Type != nil {
@@ -4999,7 +5423,7 @@ func foldClosedWorldInterfaceOpsIR(module *ModuleIR) int {
 				}
 				allExtracts := true
 				for _, u := range tv.Users {
-					if u == nil || u.Operation != IROpExtract || (u.FieldIdx != 0 && u.FieldIdx != 1) {
+					if u == nil || u.Operation != mir.OpExtract || (u.FieldIdx != 0 && u.FieldIdx != 1) {
 						allExtracts = false
 						break
 					}
@@ -5007,12 +5431,12 @@ func foldClosedWorldInterfaceOpsIR(module *ModuleIR) int {
 				if !allExtracts {
 					continue
 				}
-				for _, u := range append([]*InstructionIR(nil), tv.Users...) {
+				for _, u := range append([]*mir.Inst(nil), tv.Users...) {
 					if u.FieldIdx == 1 {
 						cID := fn.NewConst(constant.MakeBool(matched), u.Type)
 						replaceValueUsesIR(fn, u.ID, cID)
 					} else {
-						if matched && matchedVal != NoValue {
+						if matched && matchedVal != mir.NoValue {
 							replaceValueUsesIR(fn, u.ID, matchedVal)
 						} else {
 							cID := fn.NewConst(nil, u.Type)
@@ -5033,9 +5457,9 @@ func foldClosedWorldInterfaceOpsIR(module *ModuleIR) int {
 					kept := b.Instructions[:0]
 					for _, bi := range b.Instructions {
 						if removed[bi] {
-							if bi.ID != NoValue {
+							if bi.ID != mir.NoValue {
 								if v := fn.Value(bi.ID); v != nil {
-									v.Kind = ValConst
+									v.Kind = mir.ValConst
 									v.Const = nil
 									v.Def = nil
 									v.Users = nil
@@ -5057,7 +5481,7 @@ func foldClosedWorldInterfaceOpsIR(module *ModuleIR) int {
 }
 
 
-func isKnownFalseBoolGlobalIR(g *GlobalIR, globalData *globalLayout) bool {
+func isKnownFalseBoolGlobalIR(g *mir.Global, globalData *mir.GlobalLayout) bool {
 	if g == nil || g.Object == nil {
 		return false
 	}
@@ -5085,10 +5509,10 @@ func isKnownFalseBoolGlobalIR(g *GlobalIR, globalData *globalLayout) bool {
 }
 
 // pruneDeadBranchesIR constant-folds boolean guards and immutable false globals
-// (such as fips140.Enabled and sys.DITSupported), rewrites constant IROpIf
-// terminators to IROpJump, and drops unreachable blocks (and their dead panics
+// (such as fips140.Enabled and sys.DITSupported), rewrites constant mir.OpIf
+// terminators to mir.OpJump, and drops unreachable blocks (and their dead panics
 // and call edges) before semantic validation.
-func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, globalData *globalLayout) int {
+func pruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, globalData *mir.GlobalLayout) int {
 	if module == nil {
 		return 0
 	}
@@ -5105,13 +5529,13 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 				if blk == nil {
 					continue
 				}
-				removed := make(map[*InstructionIR]bool)
+				removed := make(map[*mir.Inst]bool)
 				for _, inst := range blk.Instructions {
-					if inst == nil || inst.ID == NoValue {
+					if inst == nil || inst.ID == mir.NoValue {
 						continue
 					}
 					switch inst.Operation {
-					case IROpUnOp:
+					case mir.OpUnOp:
 						if len(inst.Args) != 1 {
 							continue
 						}
@@ -5124,13 +5548,13 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 							replaceValueUsesIR(fn, inst.ID, cID)
 							removed[inst] = true
 							folded = true
-						} else if inst.Token == token.MUL && op.Kind == ValGlobal && isKnownFalseBoolGlobalIR(op.Global, globalData) {
+						} else if inst.Token == token.MUL && op.Kind == mir.ValGlobal && isKnownFalseBoolGlobalIR(op.Global, globalData) {
 							cID := fn.NewConst(constant.MakeBool(false), inst.Type)
 							replaceValueUsesIR(fn, inst.ID, cID)
 							removed[inst] = true
 							folded = true
 						}
-					case IROpBinOp:
+					case mir.OpBinOp:
 						if len(inst.Args) != 2 || !isBool(inst.Type) {
 							continue
 						}
@@ -5159,9 +5583,9 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 					kept := blk.Instructions[:0]
 					for _, inst := range blk.Instructions {
 						if removed[inst] {
-							if inst.ID != NoValue {
+							if inst.ID != mir.NoValue {
 								if v := fn.Value(inst.ID); v != nil {
-									v.Kind = ValConst
+									v.Kind = mir.ValConst
 									v.Const = nil
 									v.Def = nil
 									v.Users = nil
@@ -5175,14 +5599,14 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 				}
 			}
 
-			// Rewrite constant IROpIf terminators to IROpJump.
+			// Rewrite constant mir.OpIf terminators to mir.OpJump.
 			rewroteBranch := false
 			for _, blk := range fn.Blocks {
 				if blk == nil || len(blk.Instructions) == 0 {
 					continue
 				}
 				term := blk.Instructions[len(blk.Instructions)-1]
-				if term == nil || term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+				if term == nil || term.Operation != mir.OpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
 					continue
 				}
 				cond := fn.Value(term.Args[0])
@@ -5193,18 +5617,18 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 				if constant.BoolVal(cond.Const) {
 					taken = term.Targets[0]
 				}
-				term.Operation = IROpJump
+				term.Operation = mir.OpJump
 				term.Args = nil
-				term.Targets = []*BlockIR{taken}
-				blk.Successors = []*BlockIR{taken}
+				term.Targets = []*mir.Block{taken}
+				blk.Successors = []*mir.Block{taken}
 				rewroteBranch = true
 				folded = true
 			}
 
 			if rewroteBranch {
 				// BFS reachable blocks from fn.Blocks[0].
-				reach := make(map[*BlockIR]bool, len(fn.Blocks))
-				queue := []*BlockIR{fn.Blocks[0]}
+				reach := make(map[*mir.Block]bool, len(fn.Blocks))
+				queue := []*mir.Block{fn.Blocks[0]}
 				reach[fn.Blocks[0]] = true
 				for len(queue) > 0 {
 					cur := queue[0]
@@ -5217,8 +5641,8 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 					}
 				}
 				if len(reach) < len(fn.Blocks) {
-					deadSites := make(map[*InstructionIR]bool)
-					keptBlocks := make([]*BlockIR, 0, len(reach))
+					deadSites := make(map[*mir.Inst]bool)
+					keptBlocks := make([]*mir.Block, 0, len(reach))
 					for _, blk := range fn.Blocks {
 						if reach[blk] {
 							keptBlocks = append(keptBlocks, blk)
@@ -5229,12 +5653,12 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 							if inst == nil {
 								continue
 							}
-							if isCallOperationIR(inst.Operation) {
+							if mir.IsCallOperation(inst.Operation) {
 								deadSites[inst] = true
 							}
-							if inst.ID != NoValue {
+							if inst.ID != mir.NoValue {
 								if v := fn.Value(inst.ID); v != nil {
-									v.Kind = ValConst
+									v.Kind = mir.ValConst
 									v.Const = nil
 									v.Def = nil
 									v.Users = nil
@@ -5243,11 +5667,11 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 						}
 					}
 					fn.Blocks = keptBlocks
-					removeCallEdgesForSitesIR(module, fn, deadSites)
+					mir.RemoveCallEdgesForSites(module, fn, deadSites)
 					// Trim phi edges from pruned predecessors.
 					for _, blk := range fn.Blocks {
 						for _, inst := range blk.Instructions {
-							if inst == nil || inst.Operation != IROpPhi || len(inst.PhiEdges) == 0 {
+							if inst == nil || inst.Operation != mir.OpPhi || len(inst.PhiEdges) == 0 {
 								continue
 							}
 							keptEdges := inst.PhiEdges[:0]
@@ -5282,4 +5706,99 @@ func pruneDeadBranchesIR(module *ModuleIR, entrySet map[*FunctionIR]bool, global
 		pruneUnreachableFunctionsIR(module, entrySet)
 	}
 	return totalPruned
+}
+
+// MonomorphizeFuncParamsIR specializes functions with statically resolved
+// function-valued parameters across m.
+func MonomorphizeFuncParamsIR(m *mir.Module, skipMemoryRefs bool) {
+	monomorphizeFuncParamsIR(m, skipMemoryRefs)
+}
+
+// FuseFuncReturningProducersIR fuses calls to functions that return closures or
+// function values into their callers.
+func FuseFuncReturningProducersIR(m *mir.Module, skipMemoryRefs bool) int {
+	return fuseFuncReturningProducersIR(m, skipMemoryRefs)
+}
+
+// FoldClosedWorldInterfaceOpsIR folds interface type assertions and switches
+// using the module's closed-world type table.
+func FoldClosedWorldInterfaceOpsIR(module *mir.Module) int {
+	return foldClosedWorldInterfaceOpsIR(module)
+}
+
+// ClosedWorldTypeIDIR looks up the deterministic 1-based closed-world type ID
+// for typ in module.
+func ClosedWorldTypeIDIR(module *mir.Module, typ types.Type) (uint64, bool) {
+	return closedWorldTypeIDIR(module, typ)
+}
+
+// PruneDeadBranchesIR folds statically known conditional branches and prunes
+// unreachable blocks and functions.
+func PruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, globalData *mir.GlobalLayout) int {
+	return pruneDeadBranchesIR(module, entrySet, globalData)
+}
+
+// MatchEndianWriteCalleeIR recognizes a pure single-block leaf function that
+// writes a 16-, 32-, or 64-bit unsigned integer into a []byte parameter.
+func MatchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
+	return matchEndianWriteCalleeIR(fn)
+}
+
+// RebuildCFGAndDomIR recomputes block predecessor/successor lists and indices.
+func RebuildCFGAndDomIR(fn *mir.Func) { rebuildCFGAndDomIR(fn) }
+
+// RebuildValueUsersIR recomputes Value.Users slices across fn.
+func RebuildValueUsersIR(fn *mir.Func) { rebuildValueUsersIR(fn) }
+
+// PromoteSingleFrameAllocsIR scalarizes single-frame non-escaping scalar allocs.
+func PromoteSingleFrameAllocsIR(fn *mir.Func) int { return promoteSingleFrameAllocsIR(fn) }
+
+// ElideSingleAssignAggregateCopiesIR eliminates redundant single-assignment
+// aggregate copies in fn.
+func ElideSingleAssignAggregateCopiesIR(fn *mir.Func) int {
+	return elideSingleAssignAggregateCopiesIR(fn)
+}
+
+func qualifiedFunctionIR(fn *mir.Func) string {
+	return fn.QualifiedName()
+}
+
+func isFloat(typ types.Type) bool {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && (basic.Kind() == types.Float32 || basic.Kind() == types.Float64)
+}
+
+func isScalar(typ types.Type) bool {
+	return isBool(typ) || isInteger(typ) || isFloat(typ)
+}
+
+func isByteType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && basic.Kind() == types.Uint8
+}
+
+func constantInt64ValueIR(value *mir.Value) (int64, bool) {
+	if value == nil || value.Kind != mir.ValConst || value.Const == nil {
+		return 0, false
+	}
+	return constant.Int64Val(constant.ToInt(value.Const))
+}
+
+func implementationError(fset *token.FileSet, pos token.Pos, message string) error {
+	specs := diag.Specs()
+	category := "is unsupported"
+	code := ""
+	if len(specs) > 1 {
+		category = specs[1].Category
+		code = specs[1].Code
+	}
+	cause := diag.Errorf("%s", message)
+	diagnostic := sourceError(fset, pos, diag.Errorf("%v (%s)", cause, category).Error())
+	diagnostic.Phase = diag.Analyze
+	diagnostic.Code = code
+	diagnostic.Cause = cause
+	return diagnostic
 }

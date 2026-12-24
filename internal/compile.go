@@ -167,31 +167,6 @@ import (
 	"ruraq.dev/internal/loader"
 )
 
-// CallSiteIRPlan is the lowering contract for one statically resolved call.
-// Its identities and operands are local to the caller's FunctionIR.
-type CallSiteIRPlan struct {
-	Site              *InstructionIR
-	Callee            *FunctionIR
-	Arguments         []ValueID
-	Captures          []ValueID
-	Layout            CallLayout
-	FunctionParameter *ValueIR
-}
-
-// CallSitePlan is the resource planner's IR call-edge contract for backend
-// lowering.
-type CallSitePlan struct {
-	Kind   CallKind
-	Layout CallLayout
-
-	IR                  CallSiteIRPlan
-	CallSiteIR          *InstructionIR
-	CalleeIR            *FunctionIR
-	ArgumentsIR         []ValueID
-	CapturesIR          []ValueID
-	FunctionParameterIR *ValueIR
-}
-
 func populateCallSiteIRPlans(module *ModuleIR, plans map[*FunctionIR]FunctionPlan) error {
 	if module == nil {
 		return FormatError("ruraq: call-site IR planning requires a module")
@@ -1087,7 +1062,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := scratchpads.addMaps(resources, mapSpecs, packageSources); err != nil {
+	if err := addScratchpadMaps(scratchpads, resources, mapSpecs); err != nil {
 		return nil, err
 	}
 	dynamicObjects, err := planDynamicObjectOwnership(moduleIR, resources, compiler.sourcePackagePath, implicitMapBTF)
@@ -1375,14 +1350,14 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := populateCallSiteIRPlans(moduleIR, plannedResources.functionPlans); err != nil {
+	if err := populateCallSiteIRPlans(moduleIR, plannedResources.FunctionPlans); err != nil {
 		return nil, err
 	}
 	for _, functionIR := range moduleIR.Functions {
 		if functionIR == nil {
 			return nil, FormatError("ruraq: resource plan contains a nil function")
 		}
-		if err := plannedResources.RecordFunctionAnalysis(functionIR, analysesIR[functionIR]); err != nil {
+		if err := recordFunctionAnalysis(plannedResources, functionIR, analysesIR[functionIR], channels); err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
 	}
@@ -1414,7 +1389,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		functionPackage := functionIR.Source
 		analysis := analysesIR[functionIR]
-		functionPlan := plannedResources.functionPlans[functionIR]
+		functionPlan := plannedResources.FunctionPlans[functionIR]
 		analysisStarted := time.Now()
 		if err := validateFunctionSemanticsIR(moduleIR, functionIR, resources, compiler.sourcePackagePath, functionSetIR, functionPackage.Fset, contract, enableCORE, functionPlan.Ownership != nil, analysis, async, channels, goMaps, &functionPlan, globalData); err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
@@ -1479,7 +1454,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			Contract:       contract,
 			CoreEnabled:    enableCORE,
 			CallSymbols:    functionIRSymbols,
-			FunctionPlans:  plannedResources.functionPlans,
+			FunctionPlans:  plannedResources.FunctionPlans,
 			MapResources:   resources,
 			StringLiterals: stringLiteralSymbols,
 			LocalRodata:    localRodata,
@@ -1509,9 +1484,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if lowerLogger.Enabled(stdcontext.Background(), logslog.LevelDebug) {
 			lowerLogger.Debug("function lowered", "func", functionIR.Name, "insns", len(functionInstructions), "maps", len(resources), "duration_ms", time.Since(lowerStarted).Milliseconds())
 		}
-		functionPlan := plannedResources.functionPlans[functionIR]
+		functionPlan := plannedResources.FunctionPlans[functionIR]
 		functionPlan.RequiredCapabilities = RequirementsForProgram(&ebpf.ProgramSpec{Instructions: functionInstructions}, nil)
-		plannedResources.functionPlans[functionIR] = functionPlan
+		plannedResources.FunctionPlans[functionIR] = functionPlan
 		if collectMetrics {
 			backend.metrics.function = symbol
 			backend.metrics.instructionCount = len(functionInstructions)
@@ -1540,7 +1515,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			}
 			var abi *CallLayout
 			if index != 0 {
-				functionPlan, ok := plannedResources.functionPlans[functionIR]
+				functionPlan, ok := plannedResources.FunctionPlans[functionIR]
 				if !ok || !functionPlan.HasABI {
 					return nil, sourceError(functionPackage.Fset, functionIR.Pos, "subprogram ABI is missing from the pre-codegen resource plan")
 				}
