@@ -4500,7 +4500,8 @@ func planPacketProofsIR(function *FunctionIR, localPackets map[ValueID]packetVie
 				return packetPlanIR{}, semanticError(fset, instruction.Position, rejectProof, "Bytes requires the original packet context")
 			}
 			if contract.ContextClass != contextXDP && contract.ContextClass != contextSKB && contract.ContextClass != contextFlowDissector &&
-				contract.ContextClass != contextNetfilter && contract.ContextClass != contextReusePort && contract.ContextClass != contextSkMsg {
+				contract.ContextClass != contextNetfilter && contract.ContextClass != contextReusePort && contract.ContextClass != contextSkMsg &&
+				contract.Kind != ebpf.CGroupSockopt {
 				return packetPlanIR{}, semanticError(fset, instruction.Position, rejectTarget, "linear packet data is unavailable on this hook")
 			}
 			value := function.Value(instruction.ID)
@@ -4669,6 +4670,10 @@ type packetContextLayout struct {
 }
 
 func (b *backend) packetLayout() packetContextLayout {
+	if b.contract.Kind == ebpf.CGroupSockopt {
+		// bpf_sockopt.optval/optval_end are pointers at offsets 8/16; optlen is s32 at 32.
+		return packetContextLayout{dataOffset: 8, dataEndOffset: 16, lengthOffset: 32, dataSize: asm.DWord, hasDirectData: true}
+	}
 	switch b.contract.ContextClass {
 	case contextXDP:
 		return packetContextLayout{dataOffset: 0, dataEndOffset: 4, dataSize: asm.Word, hasDirectData: true}

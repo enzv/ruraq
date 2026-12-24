@@ -1902,7 +1902,7 @@ func testCompileCollection(path, entry string, kind ebpf.ProgramType) (*ebpf.Col
 }
 
 func TestPublicCompileRoundTrip(t *testing.T) {
-	objects, err := ruraq.Compile(&ruraq.CompileOptions{
+	objects, err := ruraq.Compile(&ruraq.Options{
 		Dir:     "testdata",
 		Entry:   "XDPFilterMarker",
 		License: "GPL",

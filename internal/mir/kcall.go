@@ -502,7 +502,6 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "XDP", "AdjustTail", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnKptrXchg, "FnKptrXchg"),
 	kernelHelperCall(asm.FnDynptrRead, "FnDynptrRead"),
-	kernelHelperCall(asm.FnSkbLoadBytes, "FnSkbLoadBytes"),
 	kernelKfuncCall("bpf_obj_new_impl", "object", OwnershipAcquire, "bpf_obj_drop_impl", CallNullableReturn),
 	kernelKfuncCall("bpf_obj_drop_impl", "object", OwnershipRelease, "", CallDestructive),
 	kernelKfuncCall("bpf_arena_alloc_pages", "arena_allocation", OwnershipAcquire, "bpf_arena_free_pages", CallNullableReturn|CallArenaArg),

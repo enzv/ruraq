@@ -26,7 +26,7 @@ func (*RawTracepoint) Arg(i int) uint64 {
 }
 
 // Probe is the entry context of a kernel or user probe.
-// CompileOptions.KernelBTF supplies the target register layout.
+// Options.KernelBTF supplies the target register layout.
 type Probe struct{ _ opaque[Probe] }
 
 // Registers returns a borrowed, read-only view of the probe's saved registers.
@@ -44,7 +44,7 @@ func (*RetProbe) ReturnValue() uint64 {
 }
 
 // PerfEvent is the read-only entry context of a Linux perf event program.
-// CompileOptions.KernelBTF supplies its reference ABI.
+// Options.KernelBTF supplies its reference ABI.
 type PerfEvent struct{ _ opaque[PerfEvent] }
 
 // SamplePeriod returns the sample period reported by the current perf event

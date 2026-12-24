@@ -166,9 +166,7 @@ func (f *FlowDissector) Bytes() []byte { return f.Data }
 
 // SetFlow records IPv4 or IPv6 endpoints and transport metadata in the flow
 // keys. transportOffset is the byte offset of the transport header.
-func (*FlowDissector) SetFlow(transportOffset uint16, protocol uint8, src, dst netip.AddrPort) {
-	panic(errIntrinsic)
-}
+func (*FlowDissector) SetFlow(transportOffset uint16, protocol uint8, src, dst netip.AddrPort) {}
 
 // ReusePort identifies a packet selecting a socket in a reuseport group.
 type ReusePort struct {

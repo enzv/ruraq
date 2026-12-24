@@ -1188,7 +1188,7 @@ func PacketRegion(typ types.Type, path string) RegionKind {
 		IsContextType(typ, path, "ReusePort"),
 		IsContextType(typ, path, "SocketMessage"):
 		return RegionPacketRO
-	case IsContextType(typ, path, "TC"), IsContextType(typ, path, "XDP"):
+	case IsContextType(typ, path, "TC"), IsContextType(typ, path, "XDP"), IsContextType(typ, path, "SockOpt"):
 		return RegionPacketRW
 	}
 	return RegionUnknown

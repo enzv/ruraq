@@ -103,6 +103,22 @@ func CgroupSocketOptionPolicy(ctx *ruraq.SockOpt) bool {
 	return true
 }
 
+//ruraq:section cgroup/setsockopt
+func CgroupSetSockOptBytes(ctx *ruraq.SockOpt) bool {
+	cur := ctx.Bytes()
+	if len(cur) < 4 {
+		return true
+	}
+	if cur[0] == 0 {
+		var val [4]byte
+		val[0] = 1
+		if err := ctx.SetBytes(val[:]); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 var EstablishedPort [1]uint32
 
 func ObserveTCPConnect(ctx *ruraq.SockOps) bool {

@@ -20,9 +20,10 @@ type opaque[T any] struct{ _ [0]func(T) }
 type KernelType struct{ _ opaque[KernelType] }
 
 // FieldExists reports whether fieldPath exists in the target kernel's BTF for
-// the KernelType projection T. It is an eBPF compiler intrinsic and returns
-// false when called as ordinary Go code.
-func FieldExists[T any](fieldPath string) bool { return false }
+// the KernelType projection T. It panics when called as an ordinary Go function.
+func FieldExists[T any](fieldPath string) bool {
+	panic(errIntrinsic)
+}
 
 // Task is an opaque handle to Linux struct task_struct. References returned by
 // [CurrentTask], [TaskIter.Task], or [Task.Acquire] may be used in the current

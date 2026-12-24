@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 
 	ruraq "ruraq.dev"
@@ -100,6 +101,12 @@ func TestTCNetfilterAndSocketPackets(t *testing.T) {
 	if got := msg.Redirect(c1, false); got != ruraq.Pass {
 		t.Fatalf("SocketMessage.Redirect(conn) = %v, want Pass", got)
 	}
+
+	fd := &ruraq.FlowDissector{Data: data}
+	if got := fd.Bytes(); &got[0] != &data[0] {
+		t.Fatal("FlowDissector.Bytes did not return the backing packet buffer")
+	}
+	fd.SetFlow(34, 17, netip.MustParseAddrPort("192.0.2.1:1234"), netip.MustParseAddrPort("198.51.100.2:443"))
 }
 
 func ExampleXDP() {

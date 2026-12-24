@@ -7415,6 +7415,9 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if isSockAddrSetAddrPort(calleeExt, b.packagePath) {
 		return b.lowerSockAddrSetAddrPort(callIR)
 	}
+	if isSockOptSetBytes(calleeExt, b.packagePath) {
+		return b.lowerSockOptSetBytes(callIR)
+	}
 	if isSockOptSetRetVal(calleeExt, b.packagePath) {
 		return b.lowerSockOptSetRetVal(callIR)
 	}

@@ -757,6 +757,9 @@ func (b *backend) lowerCurrentComm(call *InstructionIR) error {
 			kernelHelperInstruction(asm.FnGetCurrentComm),
 		)
 	} else {
+		if !b.coreEnabled {
+			return FormatError("Task.Comm on a non-current task requires CompileObject with EnableCORE")
+		}
 		registers, err := currentBPF.Helper.Arguments(3)
 		if err != nil {
 			return err
@@ -875,7 +878,7 @@ func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 		isSyncMutex(function) ||
 		isCurrentCommIntrinsic(function, packagePath) ||
 		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
-		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
+		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetBytes(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
 		isCgroupReportCongestion(function, packagePath) || isCgroupBypassCap(function, packagePath) ||
 		isNetfilterPacketReadAtIntrinsic(function, packagePath) ||
 		isProbeRead ||
@@ -931,6 +934,17 @@ func isSockAddrSetAddrPort(function *ExternalFunc, packagePath string) bool {
 		isContextType(function.Signature.Recv().Type(), packagePath, "SockAddr") &&
 		function.Signature.Params().Len() == 1 && isNetipAddrPortType(function.Signature.Params().At(0).Type()) &&
 		function.Signature.Results().Len() == 1 && isErrorType(function.Signature.Results().At(0).Type())
+}
+
+func isSockOptSetBytes(function *ExternalFunc, packagePath string) bool {
+	if !isIntrinsicExternal(function, packagePath, "SetBytes") || function.Signature == nil ||
+		function.Signature.Recv() == nil || !isContextType(function.Signature.Recv().Type(), packagePath, "SockOpt") ||
+		function.Signature.Params().Len() != 1 || function.Signature.Results().Len() != 1 ||
+		!isErrorType(function.Signature.Results().At(0).Type()) {
+		return false
+	}
+	slice, ok := types.Unalias(function.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(slice.Elem()), types.Typ[types.Byte])
 }
 
 func isSockOptSetRetVal(function *ExternalFunc, packagePath string) bool {
@@ -1267,6 +1281,78 @@ func (b *backend) lowerSockAddrSetAddrPort(call *InstructionIR) error {
 	b.emit(asm.LoadMem(asm.R0, asm.R2, netipPortOffset, asm.Half))
 	b.emitByteSwap16(asm.R0, asm.R3)
 	b.emit(asm.StoreMem(asm.R1, 24, asm.R0, asm.Word), asm.Mov.Imm(asm.R0, 0), asm.Ja.Label(done))
+	b.mark(invalid)
+	b.emit(asm.LoadImm(asm.R0, int64(bpfErrorTagErrno|uint64(linuxErrnoEINVAL)), asm.DWord))
+	b.mark(done)
+	return b.storeIntrinsicCall(call, asm.R0)
+}
+
+func (b *backend) lowerSockOptSetBytes(call *InstructionIR) error {
+	if err := b.requireOriginalContext(call, "SetBytes"); err != nil {
+		return err
+	}
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+		return FormatError("SockOpt.SetBytes has invalid arguments")
+	}
+	src := b.irFunction.Value(call.Call.Args[1])
+	if src == nil {
+		return FormatError("SockOpt.SetBytes has invalid slice operand")
+	}
+	copyLen, bounded := boundedSliceLengthIR(src, b.analysis, make(map[*ValueIR]bool))
+	if !bounded || copyLen < 0 || copyLen > maxStackBytes {
+		return FormatError("SockOpt.SetBytes requires a statically bounded byte slice")
+	}
+	invalid := b.valueLabelIR(call.ID, "sockopt_setbytes_invalid")
+	done := b.valueLabelIR(call.ID, "sockopt_setbytes_done")
+	if copyLen > 0 {
+		// Load ctx->optval (R2) and ctx->optval_end (R3), prove optval + copyLen <= optval_end.
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.LoadMem(asm.R2, asm.R1, 8, asm.DWord),
+			asm.LoadMem(asm.R3, asm.R1, 16, asm.DWord),
+			asm.Mov.Reg(asm.R4, asm.R2),
+			asm.Add.Imm(asm.R4, int32(copyLen)),
+			asm.JGT.Reg(asm.R4, asm.R3, invalid),
+		)
+		if err := b.loadIR(src.ID, asm.R3); err != nil {
+			return err
+		}
+		for off := int64(0); off < copyLen; {
+			switch {
+			case copyLen-off >= 8:
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.DWord),
+					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.DWord),
+				)
+				off += 8
+			case copyLen-off >= 4:
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.Word),
+					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.Word),
+				)
+				off += 4
+			case copyLen-off >= 2:
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.Half),
+					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.Half),
+				)
+				off += 2
+			default:
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.Byte),
+					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.Byte),
+				)
+				off++
+			}
+		}
+	}
+	b.emit(
+		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+		asm.Mov.Imm(asm.R0, int32(copyLen)),
+		asm.StoreMem(asm.R1, 32, asm.R0, asm.Word),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Ja.Label(done),
+	)
 	b.mark(invalid)
 	b.emit(asm.LoadImm(asm.R0, int64(bpfErrorTagErrno|uint64(linuxErrnoEINVAL)), asm.DWord))
 	b.mark(done)
@@ -2099,7 +2185,6 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "XDP", "AdjustTail", callInvalidatesPacket, memoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnKptrXchg, "FnKptrXchg"),
 	kernelHelperCall(asm.FnDynptrRead, "FnDynptrRead"),
-	kernelHelperCall(asm.FnSkbLoadBytes, "FnSkbLoadBytes"),
 	kernelKfuncCall("bpf_obj_new_impl", "object", ownershipAcquire, "bpf_obj_drop_impl", callNullableReturn),
 	kernelKfuncCall("bpf_obj_drop_impl", "object", ownershipRelease, "", callDestructive),
 	kernelKfuncCall("bpf_arena_alloc_pages", "arena_allocation", ownershipAcquire, "bpf_arena_free_pages", callNullableReturn|callArenaArg),

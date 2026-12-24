@@ -33,8 +33,8 @@ const (
 
 const errIntrinsic = "ruraq: eBPF compiler intrinsic"
 
-// CompileOptions configures ahead-of-time eBPF compilation. License is required.
-type CompileOptions struct {
+// Options configures ahead-of-time eBPF compilation. License is required.
+type Options struct {
 	// Dir is the working directory used to resolve package patterns.
 	// An empty value defaults to the current directory (".").
 	Dir string
@@ -68,7 +68,7 @@ type CompileOptions struct {
 // import path to ELF bytes. An empty patterns slice selects the package in
 // opts.Dir. Callers needing *ebpf.CollectionSpec or kernel loading can pass
 // the returned bytes to ebpf.LoadCollectionSpecFromReader.
-func Compile(opts *CompileOptions, patterns ...string) (map[string][]byte, error) {
+func Compile(opts *Options, patterns ...string) (map[string][]byte, error) {
 	dir := "."
 	entry := ""
 	if opts != nil {
@@ -88,7 +88,7 @@ func Compile(opts *CompileOptions, patterns ...string) (map[string][]byte, error
 	return objects, nil
 }
 
-func compilerOptions(opts *CompileOptions) *internal.Options {
+func compilerOptions(opts *Options) *internal.Options {
 	if opts == nil {
 		return nil
 	}

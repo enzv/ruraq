@@ -27584,4 +27584,195 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 			t.Errorf("CurrentTask signature = %s, want func() *Task", sig)
 		}
 	}
+
+	// 7. AST invariants across root non-test *.go files.
+	rootEntries, err := os.ReadDir("..")
+	if err != nil {
+		t.Fatalf("os.ReadDir(..): %v", err)
+	}
+	fset := token.NewFileSet()
+	errIntrinsicDecls := 0
+	kernelIntrinsics := map[string]bool{
+		"CurrentCPU":                true,
+		"CurrentTask":               true,
+		"FieldExists":               true,
+		"ProbeReadKernel":           true,
+		"ProbeReadUser":             true,
+		"(*Task).Acquire":           true,
+		"(*Task).Close":             true,
+		"(*Task).Registers":         true,
+		"(*Task).Comm":              true,
+		"(*BinaryParameters).ReadAt": true,
+		"(Arena).Alloc":             true,
+		"(Arena).AllocPages":        true,
+		"(Arena).Free":              true,
+		"(CPUMap).Redirect":         true,
+		"(XSKMap).Redirect":         true,
+		"(*RawTracepoint).Arg":      true,
+		"(*Probe).Registers":        true,
+		"(*RetProbe).ReturnValue":   true,
+		"(*PerfEvent).SamplePeriod": true,
+		"(*TaskIter).Task":          true,
+		"(*LIRCMode2).Sample":       true,
+	}
+	hostTypes := map[string]bool{
+		"XDP":           true,
+		"TC":            true,
+		"Netfilter":     true,
+		"CgroupSKB":     true,
+		"SocketFilter":  true,
+		"LWT":           true,
+		"SKSKB":         true,
+		"FlowDissector": true,
+		"ReusePort":     true,
+		"SocketMessage": true,
+		"Sock":          true,
+		"SockAddr":      true,
+		"SockOpt":       true,
+		"SockOps":       true,
+		"SocketLookup":  true,
+		"CgroupDevice":  true,
+		"Sysctl":        true,
+	}
+	seenKernelIntrinsics := make(map[string]bool)
+
+	recvKey := func(fn *ast.FuncDecl) (recvType string, fullKey string) {
+		if fn.Recv == nil || len(fn.Recv.List) == 0 {
+			return "", fn.Name.Name
+		}
+		switch rt := fn.Recv.List[0].Type.(type) {
+		case *ast.StarExpr:
+			if id, ok := rt.X.(*ast.Ident); ok {
+				return id.Name, "(*" + id.Name + ")." + fn.Name.Name
+			}
+		case *ast.Ident:
+			return rt.Name, "(" + rt.Name + ")." + fn.Name.Name
+		}
+		return "", fn.Name.Name
+	}
+	isKfuncStub := func(fn *ast.FuncDecl) bool {
+		if fn.Doc == nil {
+			return false
+		}
+		for _, c := range fn.Doc.List {
+			if strings.HasPrefix(strings.TrimSpace(c.Text), "//ruraq:kfunc") {
+				return true
+			}
+		}
+		return false
+	}
+	isPanicErrIntrinsicBody := func(body *ast.BlockStmt) bool {
+		if body == nil || len(body.List) != 1 {
+			return false
+		}
+		es, ok := body.List[0].(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		call, ok := es.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return false
+		}
+		fnID, ok := call.Fun.(*ast.Ident)
+		argID, argOK := call.Args[0].(*ast.Ident)
+		return ok && argOK && fnID.Name == "panic" && argID.Name == "errIntrinsic"
+	}
+
+	for _, entry := range rootEntries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join("..", name), nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		// Track which string literal belongs to const errIntrinsic.
+		errIntrinsicLits := make(map[*ast.BasicLit]bool)
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, id := range vs.Names {
+					if id.Name == "errIntrinsic" {
+						errIntrinsicDecls++
+						if i < len(vs.Values) {
+							if lit, ok := vs.Values[i].(*ast.BasicLit); ok {
+								errIntrinsicLits[lit] = true
+							}
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING || errIntrinsicLits[lit] {
+				return true
+			}
+			if unq, err := strconv.Unquote(lit.Value); err == nil && strings.Contains(unq, "compiler intrinsic") {
+				t.Errorf("%s: string literal %s must not duplicate %q; use errIntrinsic", name, lit.Value, "compiler intrinsic")
+			}
+			return true
+		})
+
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			rt, key := recvKey(fn)
+			if kernelIntrinsics[key] || isKfuncStub(fn) {
+				seenKernelIntrinsics[key] = true
+				if !isPanicErrIntrinsicBody(fn.Body) {
+					t.Errorf("%s: kernel intrinsic %s must have body { panic(errIntrinsic) }", name, key)
+				}
+				continue
+			}
+			if key == "Compile" || (hostTypes[rt] && fn.Name.IsExported()) {
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "panic" {
+						t.Errorf("%s: host-executable %s must not call panic", name, key)
+					}
+					return true
+				})
+			}
+		}
+	}
+	if errIntrinsicDecls != 1 {
+		t.Errorf("found %d declarations of const errIntrinsic in root package, want 1", errIntrinsicDecls)
+	}
+	for key := range kernelIntrinsics {
+		if !seenKernelIntrinsics[key] {
+			t.Errorf("expected kernel intrinsic %s was not found in root package", key)
+		}
+	}
+}
+
+func TestCompileSockOptBytesAndSetBytes(t *testing.T) {
+	object, err := testCompileObject("testdata/tc.go", "CgroupSetSockOptBytes", ebpf.CGroupSockopt, &Options{
+		License: "GPL",
+		Section: "cgroup/setsockopt",
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(CgroupSetSockOptBytes): %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	prog := spec.Programs["CgroupSetSockOptBytes"]
+	if prog == nil || len(prog.Instructions) == 0 {
+		t.Fatalf("compiled CgroupSetSockOptBytes program = %#v, want non-empty instructions", prog)
+	}
 }
