@@ -4576,7 +4576,11 @@ func evalPureOnceFuncIR(plan *initPlan, cb *FunctionIR, shared *initSharedState)
 	if body == nil {
 		return FormatError("sync.Once callback has no body")
 	}
-	return evalPureOnceFuncAST(plan, body, cb.Source, shared)
+	var cbSrc *sourcePackage
+	if cb.Source != nil && cb.Source.Types != nil && shared != nil {
+		cbSrc = shared.sources[cb.Source.Types]
+	}
+	return evalPureOnceFuncAST(plan, body, cbSrc, shared)
 }
 
 func resolvePureOnceFuncBody(arg ast.Expr, src *sourcePackage, shared *initSharedState) (*ast.BlockStmt, *sourcePackage, error) {

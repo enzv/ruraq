@@ -52,16 +52,6 @@ const (
 	maxSpecializedInputs      = 16
 )
 
-// boundedRecursiveCall is a finite specialization of one recursive call site.
-// Every input in [minInput, minInput+len(results)) was evaluated with Go's
-// integer rules before lowering, and the call's argument range is proven to
-// stay inside that interval.
-type boundedRecursiveCall struct {
-	minInput int64
-	results  []constant.Value
-	maxDepth int
-}
-
 // planBoundedRecursiveCallsIR proves that every synchronous edge entering a
 // recursive component has a small integer input range and that every input
 // evaluates to one integer result. The returned plans are keyed by MIR call
@@ -149,7 +139,7 @@ func planBoundedRecursiveCallsIR(module *ModuleIR, cycle []*CallEdgeIR) map[*Ins
 			}
 			values[index] = result[0]
 		}
-		plans[call] = boundedRecursiveCall{minInput: minimum, results: values, maxDepth: evaluator.maxDepth}
+		plans[call] = boundedRecursiveCall{MinInput: minimum, Results: values, MaxDepth: evaluator.maxDepth}
 	}
 	if len(plans) == 0 {
 		return nil
@@ -463,7 +453,7 @@ func normalizeRecursionConstant(value constant.Value, typ types.Type, sizes type
 // of comparisons and precomputed results. The final zero case is unreachable
 // when the range proof used to create the plan is sound.
 func (b *backend) lowerBoundedRecursiveCall(call *InstructionIR, plan boundedRecursiveCall) error {
-	if call == nil || call.Call == nil || len(call.Call.Args) != 1 || len(plan.results) == 0 {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 1 || len(plan.Results) == 0 {
 		return FormatError("bounded recursive call has an invalid specialization plan")
 	}
 	if b.irFunction == nil {
@@ -485,12 +475,12 @@ func (b *backend) lowerBoundedRecursiveCall(call *InstructionIR, plan boundedRec
 		return err
 	}
 	done := b.newLabel("bounded_recursion_done")
-	for index, result := range plan.results {
+	for index, result := range plan.Results {
 		if result == nil || result.Kind() != constant.Int {
 			return FormatError("bounded recursive result %d is not an integer constant", index)
 		}
 		next := b.newLabel("bounded_recursion_next")
-		input := plan.minInput + int64(index)
+		input := plan.MinInput + int64(index)
 		inputID := b.irFunction.NewConst(constant.MakeInt64(input), argument.Type)
 		if err := b.loadIR(inputID, asm.R1); err != nil {
 			return err

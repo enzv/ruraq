@@ -1190,11 +1190,11 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
-						resultOffset, err := b.allocateAligned(resultLayout.size, resultLayout.alignment)
+						resultOffset, err := b.allocateAligned(resultLayout.Size, resultLayout.Alignment)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
-						b.deferResultStorage[deferredIR] = localStorage{offset: resultOffset, size: resultLayout.size}
+						b.deferResultStorage[deferredIR] = localStorage{offset: resultOffset, size: resultLayout.Size}
 					}
 				}
 				continue
@@ -1373,7 +1373,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 				}
 				if callIR.Call != nil &&
-					(callIR.Call.StaticResolution.contract == exactContractNetip || isResourceMethodIR(callIR.Call.StaticExt, b.packagePath)) && b.zeroAggregateScratch == 0 {
+					(callIR.Call.StaticResolution.Contract == exactContractNetip || isResourceMethodIR(callIR.Call.StaticExt, b.packagePath)) && b.zeroAggregateScratch == 0 {
 					for _, argID := range callIR.Call.Args {
 						arg := b.irFunction.Value(argID)
 						if arg != nil && arg.IsConst() && isAggregateType(arg.Type) {
@@ -1855,11 +1855,11 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
-				offset, err := b.allocateAligned(layout.size, layout.alignment)
+				offset, err := b.allocateAligned(layout.Size, layout.Alignment)
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
-				b.aggregatesIR[instructionIR.ID] = localStorage{offset: offset, size: layout.size}
+				b.aggregatesIR[instructionIR.ID] = localStorage{offset: offset, size: layout.Size}
 				resultStorageAllocated = true
 			} else if !resultStorageAllocated && (isAggregateType(instructionIR.Type) || isAggregateWithUniqueHandle(instructionIR.Type)) {
 				if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
@@ -9457,5 +9457,583 @@ func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
 	b.emitErrnoFromSignedR0(asm.R1, "fragment_errno")
 	b.emit(asm.StoreMem(asm.R10, errSlot, asm.R1, asm.DWord))
 	b.mark(done)
+	return nil
+}
+
+type callFrameKey struct {
+	site   *InstructionIR
+	callee *FunctionIR
+}
+
+type callFrameStorage struct {
+	layout    CallLayout
+	arguments localStorage
+	results   localStorage
+}
+
+func (b *backend) allocateCallFramesIR(site *InstructionIR, targets []*FunctionIR) error {
+	var sharedResults *localStorage
+	for _, target := range targets {
+		if target == nil || b.callSymbolsIR[target] == "" {
+			continue
+		}
+		callSitePlan, ok := b.plannedCallSiteIR(site, target)
+		if !ok {
+			return FormatError("callee ABI is missing from the pre-codegen resource plan")
+		}
+		layout := callSitePlan.Layout
+		if layout.Kind != FrameABI {
+			continue
+		}
+		if layout.Arguments.Size <= 0 {
+			return FormatError("frame ABI call has an empty argument frame")
+		}
+		argumentOffset, err := b.allocateAligned(layout.Arguments.Size, layout.Arguments.Alignment)
+		if err != nil {
+			return err
+		}
+		storage := callFrameStorage{layout: layout, arguments: localStorage{offset: argumentOffset, size: layout.Arguments.Size}}
+		if layout.HasResults {
+			if sharedResults != nil {
+				if sharedResults.size != layout.Results.Size {
+					return FormatError("closed call targets have incompatible result frame sizes")
+				}
+				storage.results = *sharedResults
+			} else {
+				resultOffset, err := b.allocateAligned(layout.Results.Size, layout.Results.Alignment)
+				if err != nil {
+					return err
+				}
+				storage.results = localStorage{offset: resultOffset, size: layout.Results.Size}
+				sharedResults = &storage.results
+			}
+		}
+		b.callFrames[callFrameKey{site: site, callee: target}] = storage
+	}
+	return nil
+}
+
+func (b *backend) plannedCallSiteIR(site *InstructionIR, callee *FunctionIR) (CallSiteIRPlan, bool) {
+	if b == nil || site == nil || callee == nil {
+		return CallSiteIRPlan{}, false
+	}
+	for _, callSite := range b.functionPlan.CallSites {
+		if callSite.IR.Site == site && callSite.IR.Callee == callee {
+			return callSite.IR, true
+		}
+	}
+	return CallSiteIRPlan{}, false
+}
+
+func equalValueIDs(left, right []ValueID) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *backend) plannedCallValuesIR(site *InstructionIR, callee *FunctionIR, arguments, captures []ValueID) ([]ValueID, []ValueID, error) {
+	plan, ok := b.plannedCallSiteIR(site, callee)
+	if !ok {
+		if callee != nil {
+			if _, sourceModuleCall := b.callSymbolsIR[callee]; sourceModuleCall {
+				return nil, nil, FormatError("call to %s has no pre-codegen CallSitePlan", callee.Name)
+			}
+		}
+		return arguments, captures, nil
+	}
+	if !equalValueIDs(arguments, plan.Arguments) || !equalValueIDs(captures, plan.Captures) {
+		return nil, nil, FormatError("call arguments or closure captures differ from the pre-codegen CallSitePlan for %s", callee.Name)
+	}
+	return plan.Arguments, plan.Captures, nil
+}
+
+func (b *backend) callFrameIR(site *InstructionIR, callee *FunctionIR) (callFrameStorage, bool) {
+	frame, ok := b.callFrames[callFrameKey{site: site, callee: callee}]
+	return frame, ok
+}
+
+func (b *backend) hasFrameCallIR(call *InstructionIR) bool {
+	if call == nil {
+		return false
+	}
+	for key, frame := range b.callFrames {
+		if key.site == call && frame.layout.Kind == FrameABI {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *backend) callFrameForResultsIR(call *InstructionIR) (callFrameStorage, bool) {
+	if call == nil {
+		return callFrameStorage{}, false
+	}
+	for key, frame := range b.callFrames {
+		if key.site == call && frame.layout.Kind == FrameABI {
+			return frame, true
+		}
+	}
+	return callFrameStorage{}, false
+}
+
+func (b *backend) emitFrameAddress(register asm.Register, storage localStorage, fieldOffset int64) error {
+	if fieldOffset < 0 || fieldOffset > math.MaxInt16 {
+		return FormatError("ABI frame field offset exceeds the BPF stack addressing range")
+	}
+	b.emit(asm.Mov.Reg(register, asm.R10))
+	offset := int32(storage.offset) + int32(fieldOffset)
+	if offset < math.MinInt16 || offset > math.MaxInt16 {
+		return FormatError("ABI frame address exceeds the BPF stack addressing range")
+	}
+	if offset != 0 {
+		b.emit(asm.Add.Imm(register, offset))
+	}
+	return nil
+}
+
+func (b *backend) marshalFrameValueIR(valueID ValueID, sourceType types.Type, field ABIField, frame localStorage) error {
+	valueIR := b.irFunction.Value(valueID)
+	if valueIR == nil || sourceType == nil {
+		return FormatError("ABI argument has no value or source type")
+	}
+	if field.Function != nil {
+		functionIR, captures, ok := resolveStaticFunctionArgumentIR(b.irFunction, valueID)
+		if !ok || functionIR != field.Function.TargetIR || len(captures) != len(field.Function.CaptureFields) {
+			return FormatError("callback argument does not match its planned target and capture layout")
+		}
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset+field.Function.TagOffset); err != nil {
+			return err
+		}
+		b.emit(asm.StoreImm(asm.R1, 0, 1, asm.Word))
+		for index, captureID := range captures {
+			captureField := field.Function.CaptureFields[index]
+			captureField.Offset += field.Offset
+			if b.irFunction.Value(captureID) == nil {
+				return FormatError("callback capture %d has no IR value", index+1)
+			}
+			if err := b.marshalFrameValueIR(captureID, captureField.SourceType, captureField, frame); err != nil {
+				return WrapError(fmt.Sprintf("callback capture %d", index+1), err)
+			}
+		}
+		return nil
+	}
+	if supportedSliceParameterType(sourceType) {
+		if field.Slice == nil {
+			return FormatError("slice argument has no descriptor layout")
+		}
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset+field.Slice.DataOffset); err != nil {
+			return err
+		}
+		if err := b.loadIR(valueID, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.DWord))
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset+field.Slice.LenOffset); err != nil {
+			return err
+		}
+		if err := b.loadSliceDescriptorIR(valueID, "len", asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.DWord))
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset+field.Slice.CapOffset); err != nil {
+			return err
+		}
+		if err := b.loadSliceDescriptorIR(valueID, "cap", asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.DWord))
+		return nil
+	}
+	if isStringType(sourceType) {
+		if field.String == nil {
+			return FormatError("string argument has no descriptor layout")
+		}
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset+field.String.DataOffset); err != nil {
+			return err
+		}
+		if err := b.loadIR(valueID, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.DWord))
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset+field.String.LenOffset); err != nil {
+			return err
+		}
+		if err := b.loadStringLength(valueIR, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.DWord))
+		return nil
+	}
+	if isAggregateType(sourceType) {
+		if field.Offset > math.MaxInt16 {
+			return FormatError("aggregate argument exceeds the BPF stack addressing range")
+		}
+		if err := b.emitFrameAddress(asm.R1, frame, field.Offset); err != nil {
+			return err
+		}
+		if valueIR.IsNil() {
+			return b.zeroMemoryAt(asm.R1, 0, int(b.sizes.Sizeof(sourceType)), int(b.sizes.Alignof(sourceType)))
+		}
+		if err := b.loadIR(valueID, asm.R0); err != nil {
+			return err
+		}
+		return b.copyMemory(sourceType, asm.R0, asm.R1)
+	}
+	if !isScalar(sourceType) && !mapParameterType(sourceType) && !isChannelType(sourceType) && !isPointerType(sourceType) && !isErrorType(sourceType) && !isInterfaceType(sourceType) {
+		return FormatError("argument type %s has no frame lowering", sourceType)
+	}
+	if err := b.loadIR(valueID, asm.R0); err != nil {
+		return err
+	}
+	if isScalar(sourceType) {
+		b.normalize(asm.R0, sourceType)
+	}
+	if err := b.emitFrameAddress(asm.R1, frame, field.Offset); err != nil {
+		return err
+	}
+	width := asm.DWord
+	if isScalar(sourceType) {
+		width = b.scalarSize(sourceType)
+	}
+	b.emit(asm.StoreMem(asm.R1, 0, asm.R0, width))
+	return nil
+}
+
+func (b *backend) loadFrameParameterIR(parameter *ValueIR, field ABIField, framePointerOffset int16) error {
+	if parameter == nil || parameter.Kind != ValParam {
+		return FormatError("frame parameter has no IR parameter value")
+	}
+	if field.Function != nil {
+		if callback, ok := b.functionPlan.FunctionParameters[parameter]; !ok || callback.Target != field.Function.TargetIR {
+			return FormatError("callback parameter does not match its planned frame descriptor")
+		}
+		return nil
+	}
+	if field.Offset > math.MaxInt16 {
+		return FormatError("parameter frame offset exceeds the BPF stack addressing range")
+	}
+	b.emit(asm.LoadMem(asm.R1, asm.R10, framePointerOffset, asm.DWord))
+	if field.Offset != 0 {
+		b.emit(asm.Add.Imm(asm.R1, int32(field.Offset)))
+	}
+	typ := parameter.Type
+	if supportedSliceParameterType(typ) {
+		if field.Slice == nil {
+			return FormatError("slice parameter has no descriptor layout")
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R1, int16(field.Slice.DataOffset), asm.DWord))
+		if err := b.storeIR(parameter.ID, asm.R0); err != nil {
+			return err
+		}
+		lengthOffset, hasLength := b.sliceLengthSlotsIR[parameter.ID]
+		capacityOffset, hasCapacity := b.sliceCapacitySlotsIR[parameter.ID]
+		if !hasLength || !hasCapacity {
+			return FormatError("slice parameter has no local descriptor storage")
+		}
+		b.emit(
+			asm.LoadMem(asm.R0, asm.R1, int16(field.Slice.LenOffset), asm.DWord),
+			asm.StoreMem(asm.R10, lengthOffset, asm.R0, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R1, int16(field.Slice.CapOffset), asm.DWord),
+			asm.StoreMem(asm.R10, capacityOffset, asm.R0, asm.DWord),
+		)
+		return nil
+	}
+	if isStringType(typ) {
+		if field.String == nil {
+			return FormatError("string parameter has no descriptor layout")
+		}
+		lengthOffset, hasLength := b.stringLengthSlotsIR[parameter.ID]
+		if !hasLength {
+			return FormatError("string parameter has no local length descriptor")
+		}
+		b.emit(
+			asm.LoadMem(asm.R0, asm.R1, int16(field.String.DataOffset), asm.DWord),
+		)
+		if err := b.storeIR(parameter.ID, asm.R0); err != nil {
+			return err
+		}
+		b.emit(
+			asm.LoadMem(asm.R0, asm.R1, int16(field.String.LenOffset), asm.DWord),
+			asm.StoreMem(asm.R10, lengthOffset, asm.R0, asm.DWord),
+		)
+		return nil
+	}
+	if isAggregateType(typ) {
+		if err := b.loadIR(parameter.ID, asm.R2); err != nil {
+			return WrapError("load aggregate parameter backing", err)
+		}
+		return b.copyMemory(typ, asm.R1, asm.R2)
+	}
+	if !isScalar(typ) && !mapParameterType(typ) && !isChannelType(typ) && !isPointerType(typ) && !isErrorType(typ) && !isInterfaceType(typ) {
+		return FormatError("parameter type %s has no frame lowering", typ)
+	}
+	width := asm.DWord
+	if isScalar(typ) {
+		width = b.scalarSize(typ)
+	}
+	b.emit(asm.LoadMem(asm.R0, asm.R1, 0, width))
+	if isScalar(typ) {
+		b.normalize(asm.R0, typ)
+	}
+	return b.storeIR(parameter.ID, asm.R0)
+}
+
+func (b *backend) lowerFrameABIPrologue(nilCaptureLabel string) error {
+	if b.functionABI.Kind != FrameABI || b.argumentFramePointer == 0 {
+		return FormatError("frame ABI prologue has no argument frame")
+	}
+	b.emit(asm.StoreMem(asm.R10, b.argumentFramePointer, asm.R1, asm.DWord))
+	if b.functionABI.HasResults {
+		if b.resultFramePointer == 0 {
+			return FormatError("frame ABI result pointer has no local storage")
+		}
+		b.emit(asm.StoreMem(asm.R10, b.resultFramePointer, asm.R2, asm.DWord))
+	}
+	if b.irFunction == nil {
+		return FormatError("frame ABI prologue has no function IR")
+	}
+	if len(b.irFunction.Params) != b.functionABI.SourceArgCount {
+		return FormatError("function has %d IR parameters for %d ABI arguments", len(b.irFunction.Params), b.functionABI.SourceArgCount)
+	}
+	for index, parameterID := range b.irFunction.Params {
+		parameter := b.irFunction.Value(parameterID)
+		if index >= len(b.functionABI.Arguments.Fields) {
+			return FormatError("parameter %d has no argument frame field", index+1)
+		}
+		if err := b.loadFrameParameterIR(parameter, b.functionABI.Arguments.Fields[index], b.argumentFramePointer); err != nil {
+			name := fmt.Sprintf("%d", index)
+			if parameter != nil && parameter.Name != "" {
+				name = parameter.Name
+			}
+			return WrapError(fmt.Sprintf("load parameter %s", name), err)
+		}
+	}
+	for index, freevarID := range b.irFunction.FreeVars {
+		freevar := b.irFunction.Value(freevarID)
+		if freevar == nil || freevar.Type == nil {
+			return FormatError("closure capture %d has no backend value", index+1)
+		}
+		fieldIndex := b.functionABI.SourceArgCount + index
+		if fieldIndex >= len(b.functionABI.Arguments.Fields) {
+			return FormatError("closure capture %d has no argument frame field", index+1)
+		}
+		field := b.functionABI.Arguments.Fields[fieldIndex]
+		if field.Offset > math.MaxInt16 {
+			return FormatError("closure capture exceeds the BPF stack addressing range")
+		}
+		b.emit(asm.LoadMem(asm.R1, asm.R10, b.argumentFramePointer, asm.DWord))
+		if field.Offset != 0 {
+			b.emit(asm.Add.Imm(asm.R1, int32(field.Offset)))
+		}
+		if isAggregateType(freevar.Type) {
+			if err := b.loadIR(freevar.ID, asm.R2); err != nil {
+				return WrapError("load aggregate closure capture backing", err)
+			}
+			if err := b.copyMemory(freevar.Type, asm.R1, asm.R2); err != nil {
+				return err
+			}
+			continue
+		}
+		width := asm.DWord
+		if isScalar(freevar.Type) {
+			width = b.scalarSize(freevar.Type)
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, width))
+		if isScalar(freevar.Type) {
+			b.normalize(asm.R0, freevar.Type)
+		}
+		if nilCaptureLabel != "" && closureCaptureNeedsNullGuardIR(b.irFunction, freevar) {
+			b.emit(asm.JEq.Imm(asm.R0, 0, nilCaptureLabel))
+		}
+		if err := b.storeIR(freevar.ID, asm.R0); err != nil {
+			return err
+		}
+	}
+	if b.functionABI.HasAsyncFailure {
+		fieldIndex := b.functionABI.AsyncFailureIndex
+		if fieldIndex >= len(b.functionABI.Arguments.Fields) {
+			return FormatError("async failure pointer has no argument frame field")
+		}
+		field := b.functionABI.Arguments.Fields[fieldIndex]
+		b.emit(asm.LoadMem(asm.R1, asm.R10, b.argumentFramePointer, asm.DWord))
+		if field.Offset != 0 {
+			b.emit(asm.Add.Imm(asm.R1, int32(field.Offset)))
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord), asm.StoreMem(asm.R10, b.asyncFailurePointer, asm.R0, asm.DWord))
+	}
+	return nil
+}
+
+func (b *backend) lowerFrameResults(results []ValueID) error {
+	if !b.functionABI.HasResults || b.resultFramePointer == 0 || len(results) != len(b.functionABI.Results.Fields) {
+		return FormatError("function results do not match its ABI result frame")
+	}
+	for index, valueID := range results {
+		value := b.irFunction.Value(valueID)
+		if value == nil {
+			return FormatError("function result %d has no IR value", index+1)
+		}
+		field := b.functionABI.Results.Fields[index]
+		if field.Offset > math.MaxInt16 {
+			return FormatError("result frame field exceeds the BPF stack addressing range")
+		}
+		b.emit(asm.LoadMem(asm.R1, asm.R10, b.resultFramePointer, asm.DWord))
+		if field.Offset != 0 {
+			b.emit(asm.Add.Imm(asm.R1, int32(field.Offset)))
+		}
+		if isAggregateType(field.SourceType) {
+			if value.IsNil() {
+				if err := b.zeroMemoryAt(asm.R1, 0, int(b.sizes.Sizeof(field.SourceType)), int(b.sizes.Alignof(field.SourceType))); err != nil {
+					return WrapError(fmt.Sprintf("zero result %d", index+1), err)
+				}
+				continue
+			}
+			if err := b.loadIR(valueID, asm.R0); err != nil {
+				return err
+			}
+			if err := b.copyMemory(field.SourceType, asm.R0, asm.R1); err != nil {
+				return WrapError(fmt.Sprintf("write result %d", index+1), err)
+			}
+			continue
+		}
+		if isStringType(field.SourceType) {
+			if field.String == nil {
+				return FormatError("string result %d has no descriptor layout", index+1)
+			}
+			if err := b.loadIR(valueID, asm.R0); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R1, int16(field.String.DataOffset), asm.R0, asm.DWord))
+			if err := b.loadStringLength(value, asm.R0); err != nil {
+				return WrapError(fmt.Sprintf("load string result %d length", index+1), err)
+			}
+			b.emit(asm.StoreMem(asm.R1, int16(field.String.LenOffset), asm.R0, asm.DWord))
+			continue
+		}
+		if !isScalar(field.SourceType) && !isChannelType(field.SourceType) && !isErrorType(field.SourceType) {
+			return FormatError("result type %s has no frame lowering", field.SourceType)
+		}
+		if err := b.loadIR(valueID, asm.R0); err != nil {
+			return err
+		}
+		width := asm.DWord
+		if isScalar(field.SourceType) {
+			b.normalize(asm.R0, field.SourceType)
+			width = b.scalarSize(field.SourceType)
+		}
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, width))
+	}
+	return nil
+}
+
+func (b *backend) lowerFrameCall(site *InstructionIR, callee *FunctionIR, arguments []ValueID, captures []ValueID, resultCall ValueID, resultOverride map[int]types.Type) error {
+	frame, ok := b.callFrameIR(site, callee)
+	if !ok || frame.layout.Kind != FrameABI {
+		return FormatError("call has no planned frame ABI")
+	}
+	argumentIDs, captureIDs, err := b.plannedCallValuesIR(site, callee, arguments, captures)
+	if err != nil {
+		return err
+	}
+	if len(argumentIDs) != frame.layout.SourceArgCount || len(captureIDs) != frame.layout.CaptureCount {
+		return FormatError("call has %d arguments and %d captures for ABI frame with %d arguments and %d captures", len(arguments), len(captures), frame.layout.SourceArgCount, frame.layout.CaptureCount)
+	}
+	if err := b.validateCallStorage(currentBPF.Subprogram); err != nil {
+		return err
+	}
+	for index, valueID := range argumentIDs {
+		typ := signatureArgumentType(callee.Signature, index)
+		if override, exists := resultOverride[index]; exists {
+			typ = override
+		}
+		if typ == nil || index >= len(frame.layout.Arguments.Fields) {
+			return FormatError("call argument %d has no frame field", index+1)
+		}
+		if err := b.marshalFrameValueIR(valueID, typ, frame.layout.Arguments.Fields[index], frame.arguments); err != nil {
+			return WrapError(fmt.Sprintf("marshal argument %d", index+1), err)
+		}
+	}
+	for index, captureID := range captureIDs {
+		fieldIndex := frame.layout.SourceArgCount + index
+		if fieldIndex >= len(frame.layout.Arguments.Fields) {
+			return FormatError("closure capture %d has no frame field", index+1)
+		}
+		field := frame.layout.Arguments.Fields[fieldIndex]
+		if err := b.marshalFrameValueIR(captureID, field.SourceType, field, frame.arguments); err != nil {
+			return WrapError(fmt.Sprintf("marshal closure capture %d", index+1), err)
+		}
+	}
+	if frame.layout.HasAsyncFailure {
+		field := frame.layout.Arguments.Fields[frame.layout.AsyncFailureIndex]
+		if err := b.emitFrameAddress(asm.R1, frame.arguments, field.Offset); err != nil {
+			return err
+		}
+		b.loadAsyncFailurePointer(asm.R0)
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.DWord))
+	}
+	if err := b.emitFrameAddress(asm.R1, frame.arguments, 0); err != nil {
+		return err
+	}
+	if frame.layout.HasResults {
+		if err := b.emitFrameAddress(asm.R2, frame.results, 0); err != nil {
+			return err
+		}
+	}
+	calleeSymbol := b.callSymbolsIR[callee]
+	if calleeSymbol == "" {
+		return FormatError("frame ABI callee has no backend symbol identity")
+	}
+	if err := b.emitSubprogramCall(calleeSymbol); err != nil {
+		return err
+	}
+	if resultCall != NoValue && callee.Signature.Results().Len() == 1 && !isAggregateType(callee.Signature.Results().At(0).Type()) {
+		field := frame.layout.Results.Fields[0]
+		resultType := callee.Signature.Results().At(0).Type()
+		if isStringType(resultType) {
+			if field.String == nil {
+				return FormatError("string result has no descriptor layout")
+			}
+			if err := b.emitFrameAddress(asm.R1, frame.results, field.Offset+field.String.DataOffset); err != nil {
+				return err
+			}
+			b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord))
+			if err := b.storeIR(resultCall, asm.R0); err != nil {
+				return err
+			}
+			if err := b.emitFrameAddress(asm.R1, frame.results, field.Offset+field.String.LenOffset); err != nil {
+				return err
+			}
+			b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord))
+			if b.irFunction.Value(resultCall) == nil {
+				return FormatError("string call result has no IR value for length lowering")
+			}
+			lengthOffset, ok := b.stringLengthSlotsIR[resultCall]
+			if !ok {
+				return FormatError("string call result has no local length descriptor")
+			}
+			b.emit(asm.StoreMem(asm.R10, lengthOffset, asm.R0, asm.DWord))
+			return nil
+		}
+		if err := b.emitFrameAddress(asm.R1, frame.results, field.Offset); err != nil {
+			return err
+		}
+		width := asm.DWord
+		if isScalar(resultType) {
+			width = b.scalarSize(resultType)
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, width))
+		if isScalar(resultType) {
+			b.normalize(asm.R0, resultType)
+		}
+		if err := b.storeIR(resultCall, asm.R0); err != nil {
+			return err
+		}
+	}
 	return nil
 }

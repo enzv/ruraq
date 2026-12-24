@@ -647,45 +647,6 @@ func (compilation *scratchpadCompilation) addMaps(resources map[string]mapResour
 	return nil
 }
 
-// EscapeSink identifies the lifetime boundary crossed by a reference-bearing
-// value. It describes source semantics; it is not a runtime allocation tag.
-type EscapeSink uint8
-
-const (
-	EscapeReturn EscapeSink = iota + 1
-	EscapePersistentStore
-	EscapeAsyncLaunch
-	EscapeChannelSend
-	EscapeUnknownCall
-	EscapeCallee
-)
-
-// EscapeFact connects an escaping IR value to its storage origin and the
-// instruction that extends its lifetime. The source value is retained for
-// compatibility with existing proof consumers. Unknown regions are
-// conservative and must never be consumed as proof of stack safety.
-type EscapeFact struct {
-	Origin   *ValueIR
-	Function *FunctionIR
-	Value    ValueID
-	Region   MemoryRegion
-	Position token.Pos
-	Sink     EscapeSink
-	Reason   string
-}
-
-// EscapeSummary describes values whose lifetime crosses a function boundary.
-// Parameter and capture indices use the function's IR parameter ordering.
-type EscapeSummary struct {
-	Parameters          map[int]struct{}
-	Captures            map[int]struct{}
-	Regions             map[MemoryRegion]struct{}
-	Facts               map[EscapeFact]struct{}
-	Values              bool
-	Unknown             bool
-	UnknownUnattributed bool
-}
-
 func newEscapeSummary() EscapeSummary {
 	return EscapeSummary{
 		Parameters: make(map[int]struct{}),
@@ -732,9 +693,9 @@ func ComputeEscapeSummariesIR(module *ModuleIR) (map[*FunctionIR]EscapeSummary, 
 		if function == nil {
 			return nil, FormatError("ruraq: escape analysis found a nil function")
 		}
-		resolver := memoryRegionResolver{module: module}
+		resolver := memoryRegionResolver{Module: module}
 		if function.Source != nil {
-			resolver.sizes = function.Source.TypesSizes
+			resolver.Sizes = function.Source.TypesSizes
 		}
 		summary := newEscapeSummary()
 		for _, block := range function.Blocks {
@@ -755,9 +716,9 @@ func ComputeEscapeSummariesIR(module *ModuleIR) (map[*FunctionIR]EscapeSummary, 
 		changed := false
 		for _, function := range module.Functions {
 			next := cloneEscapeSummary(direct[function])
-			resolver := memoryRegionResolver{module: module}
+			resolver := memoryRegionResolver{Module: module}
 			if function.Source != nil {
-				resolver.sizes = function.Source.TypesSizes
+				resolver.Sizes = function.Source.TypesSizes
 			}
 			for _, edge := range function.Calls {
 				if edge.Callee == nil {
@@ -846,7 +807,7 @@ func collectDirectEscapes(module *ModuleIR, function *FunctionIR, resolver memor
 		if stored == nil || !valueMayCarryReference(stored.Type) {
 			return nil
 		}
-		address := resolver.referenceIR(function, instruction.Args[0])
+		address := resolver.Reference(function, instruction.Args[0])
 		if persistentStoreTarget(address) {
 			recordEscapingValue(module, function, resolver, summary, instruction.Args[1], instruction.Position, EscapePersistentStore, "stored through memory that may outlive the current invocation")
 		}
@@ -857,7 +818,7 @@ func collectDirectEscapes(module *ModuleIR, function *FunctionIR, resolver memor
 			recordEscapingValue(module, function, resolver, summary, instruction.Args[1], instruction.Position, EscapeChannelSend, "value is transferred into channel state")
 		}
 	case IROpCall:
-		if module.BoundedRecursionIR[instruction].results != nil {
+		if module.BoundedRecursionIR[instruction].Results != nil {
 			return nil
 		}
 		if callMayRetainArguments(module, function, instruction) {
@@ -915,7 +876,7 @@ func callMayRetainArguments(module *ModuleIR, function *FunctionIR, instruction 
 		if isKnownNonRetainingIntrinsic(module.SourcePackagePath, call, calleeInfo) {
 			return false
 		}
-		return !call.StaticResolution.isNonRetainingContract() &&
+		return !call.StaticResolution.IsNonRetainingContract() &&
 			!isUnsafeSliceDataCallIR(call) &&
 			!isUnsafeSliceCallIR(call) &&
 			!isNonRetainingAtomicIR(callee)
@@ -928,7 +889,7 @@ func callMayRetainArguments(module *ModuleIR, function *FunctionIR, instruction 
 		if i < len(call.TargetResolutions) {
 			res = call.TargetResolutions[i]
 		}
-		if !res.isNonRetainingContract() && !isKernelSocketWriteExternalIR(ext, module.SourcePackagePath) {
+		if !res.IsNonRetainingContract() && !isKernelSocketWriteExternalIR(ext, module.SourcePackagePath) {
 			return true
 		}
 	}
@@ -1105,11 +1066,11 @@ func recordEscapingValueSeen(module *ModuleIR, function *FunctionIR, resolver me
 			}
 		}
 	}
-	ref := resolver.referenceIR(function, id)
+	ref := resolver.Reference(function, id)
 	if ref.Unknown || len(ref.Regions) == 0 {
 		summary.Unknown = true
 		summary.Values = true
-		region := MemoryRegion{Kind: RegionUnknown, Owner: irMemoryOwner{function: function, id: id}, Function: function, OwnerID: id, FunctionIR: function}
+		region := MemoryRegion{Kind: RegionUnknown, Owner: irMemoryOwner{Function: function, ID: id}, Function: function, OwnerID: id, FunctionIR: function}
 		fact := EscapeFact{Origin: value, Function: function, Value: id, Region: region, Position: position, Sink: sink, Reason: reason + "; storage origin is unknown"}
 		summary.Facts[fact] = struct{}{}
 		return
@@ -1314,7 +1275,7 @@ func recordUnknownEscapeOrigin(summary *EscapeSummary, origin escapeValueRef, po
 	value := origin.function.Value(origin.value)
 	summary.Unknown = true
 	summary.Values = true
-	region := MemoryRegion{Kind: RegionUnknown, Owner: irMemoryOwner{function: origin.function, id: origin.value}, Function: origin.function, OwnerID: origin.value, FunctionIR: origin.function}
+	region := MemoryRegion{Kind: RegionUnknown, Owner: irMemoryOwner{Function: origin.function, ID: origin.value}, Function: origin.function, OwnerID: origin.value, FunctionIR: origin.function}
 	summary.Facts[EscapeFact{
 		Origin: value, Function: origin.function, Value: origin.value, Region: region,
 		Position: position, Sink: sink, Reason: reason + "; storage origin is unknown",
@@ -1332,7 +1293,7 @@ func substituteEscapeSummary(destination *EscapeSummary, resolver memoryRegionRe
 			destination.UnknownUnattributed = true
 			continue
 		}
-		recordEscapingValue(resolver.module, edge.Caller, resolver, destination, edge.Arguments[index], edge.Position,
+		recordEscapingValue(resolver.Module, edge.Caller, resolver, destination, edge.Arguments[index], edge.Position,
 			EscapeCallee, fmt.Sprintf("callee %s retains parameter %d", edge.TargetName, index))
 	}
 	for index := range source.Captures {
@@ -1341,7 +1302,7 @@ func substituteEscapeSummary(destination *EscapeSummary, resolver memoryRegionRe
 			destination.UnknownUnattributed = true
 			continue
 		}
-		recordEscapingValue(resolver.module, edge.Caller, resolver, destination, edge.Captures[index], edge.Position,
+		recordEscapingValue(resolver.Module, edge.Caller, resolver, destination, edge.Captures[index], edge.Position,
 			EscapeCallee, fmt.Sprintf("callee %s retains capture %d", edge.TargetName, index))
 	}
 	for region := range source.Regions {

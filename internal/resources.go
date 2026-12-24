@@ -144,14 +144,14 @@ func PlanModuleResources(module *ModuleIR, programType ebpf.ProgramType, channel
 				CallDepth:        depths[function],
 			},
 		}
-		if module.Ownership != nil {
-			functionPlan.Ownership = module.Ownership.FunctionIRs[function]
+		if ownership := moduleOwnership(module); ownership != nil {
+			functionPlan.Ownership = ownership.FunctionIRs[function]
 			if functionPlan.Ownership != nil {
 				functionPlan.Proofs = append(functionPlan.Proofs, functionPlan.Ownership.Proofs...)
 			}
 		}
-		if module.Arena != nil {
-			functionPlan.Arena = module.Arena.Functions[function]
+		if arena := moduleArena(module); arena != nil {
+			functionPlan.Arena = arena.Functions[function]
 			if functionPlan.Arena != nil {
 				functionPlan.Proofs = append(functionPlan.Proofs, functionPlan.Arena.Proofs...)
 			}
@@ -539,15 +539,15 @@ func (plan *resourcePlan) VerifyEmitted(instructionCount int) error {
 }
 
 func countOwnedRegionReferences(module *ModuleIR) int {
-	if module != nil && (module.Ownership != nil || module.Arena != nil) {
+	if ownership, arena := moduleOwnership(module), moduleArena(module); ownership != nil || arena != nil {
 		count := 0
-		if module.Ownership != nil {
-			for _, function := range module.Ownership.FunctionIRs {
+		if ownership != nil {
+			for _, function := range ownership.FunctionIRs {
 				count += len(function.Allocations)
 			}
 		}
-		if module.Arena != nil {
-			for _, function := range module.Arena.Functions {
+		if arena != nil {
+			for _, function := range arena.Functions {
 				count += len(function.Allocations)
 			}
 		}

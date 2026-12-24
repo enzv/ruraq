@@ -359,7 +359,7 @@ func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, rura
 	return result, nil
 }
 
-func asyncSourcePackage(function *FunctionIR, packageSources sourcePackageMap) *sourcePackage {
+func asyncSourcePackage(function *FunctionIR, packageSources sourcePackageMap) *SourcePackage {
 	if function == nil {
 		return nil
 	}
@@ -367,7 +367,7 @@ func asyncSourcePackage(function *FunctionIR, packageSources sourcePackageMap) *
 		return function.Source
 	}
 	if function.Object != nil && function.Object.Pkg() != nil {
-		return packageSources[function.Object.Pkg()]
+		return packageSources[function.Object.Pkg()].mirSource()
 	}
 	return nil
 }

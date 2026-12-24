@@ -28,6 +28,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+
+	"ruraq.dev/internal/mir"
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
@@ -223,9 +225,9 @@ func TestCompileTracingBTFEntry(t *testing.T) {
 			}
 		})
 	}
-	origHostBTF := hostKernelBTFPath
-	hostKernelBTFPath = filepath.Join(t.TempDir(), "missing-vmlinux")
-	t.Cleanup(func() { hostKernelBTFPath = origHostBTF })
+	origHostBTF := mir.HostKernelBTFPath
+	mir.HostKernelBTFPath = filepath.Join(t.TempDir(), "missing-vmlinux")
+	t.Cleanup(func() { mir.HostKernelBTFPath = origHostBTF })
 	for _, test := range []struct {
 		section string
 		btf     *btf.Spec

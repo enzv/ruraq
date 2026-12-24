@@ -1,416 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Instruction encoding
-//
-// ruraq targets the standard 64-bit little-endian BPF ISA defined by RFC 9669. Emitted
-// code uses 64-bit basic instructions and 128-bit wide instructions.
-//
-// A basic instruction occupies 64 bits. On a little-endian host, dst_reg occupies the
-// low four bits of byte 1 and src_reg occupies the high four bits.
-//
-// The 64 bits contain these fields:
-//
-//	class      bits 0..2   instruction class, 0x00 through 0x07
-//	specific   bits 3..7   class-specific operation, source, or size modifier
-//	dst_reg    bits 8..11  destination register number, 0 through 10
-//	src_reg    bits 12..15 source register number, 0 through 10, or LDDW modifier
-//	off        bits 16..31 signed byte offset for memory, jump, or address-space cast
-//	imm        bits 32..63 signed 32-bit immediate value
-//
-// A wide instruction appends a second 64-bit word immediately following a basic LDDW
-// (0x18) instruction for 128 bits total. Bits 64..95 are reserved (0) and bits
-// 96..127 hold next_imm. Wide instructions are used exclusively for 64-bit immediate
-// loads, map file descriptor pointer loads, and function pointer references.
-//
-// # Instruction classes and conformance groups
-//
-// Programs emitted by ruraq require the RFC 9669 conformance groups base32, base64,
-// divmul32, and divmul64. Programs using asynchronous workqueue items additionally
-// require atomic32 or atomic64 for compare-and-exchange state transitions.
-//
-// The instruction classes cover loads, stores, arithmetic, jumps, and 64-bit arithmetic:
-//
-//	BPF_LD     (0x00) emits wide LDDW instructions for immediates, map pointers,
-//	                   and function references.
-//	BPF_LDX    (0x01) loads register-indirect values of width B, H, W, or DW.
-//	BPF_ST     (0x02) stores immediate values.
-//	BPF_STX    (0x03) stores register values and supports atomic CMPXCHG.
-//	BPF_ALU    (0x04) emits 32-bit arithmetic and conversion operations. END may
-//	                   also operate on 16-bit or 64-bit values.
-//	BPF_JMP    (0x05) emits 64-bit comparisons, unconditional jumps, calls, and exits.
-//	BPF_JMP32  (0x06) emits 32-bit comparisons.
-//	BPF_ALU64  (0x07) emits 64-bit arithmetic and bitwise operations.
-//
-// Deprecated classic BPF packet-load instructions (LD_ABS, LD_IND) are never
-// emitted. Arena address-space casts emit the Linux-reserved instruction formed
-// from BPF_ALU64, BPF_MOV, and BPF_X, with offset = 1.
 package internal
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
-	"slices"
-	"sort"
 	"strings"
 	"testing"
 
-	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/ssa"
 )
-
-// ModuleIR is the typed representation of the reachable source module used by
-// validation, planning, and code generation. It contains no frontend SSA
-// identities; those exist only while BuildModuleIR translates the source.
-type ModuleIR struct {
-	Entry               *FunctionIR
-	Functions           []*FunctionIR
-	Globals             []*GlobalIR
-	CallEdges           []*CallEdgeIR
-	FunctionParameterIR map[*ValueIR]FunctionParameterPlanIR
-	InterfaceParamIR    map[*ValueIR]types.Type
-	BoundedRecursionIR  map[*InstructionIR]boundedRecursiveCall
-	Proofs              []ProofWitness
-	EscapeSummaries     map[*FunctionIR]EscapeSummary
-	Ownership           *dynamicObjectCompilation
-	Arena               *arenaCompilation
-	FusedLPMLookups     map[*InstructionIR]bool
-	ClosedWorldTypeIDs  map[string]uint64
-	ClosedWorldTypes    []types.Type
-	SourcePackagePath   string
-}
-
-// ValueID identifies a value within one FunctionIR. NoValue represents an
-// absent value, such as an omitted slice bound or a void instruction result.
-type ValueID uint32
-
-const NoValue ValueID = 0
-
-type ValueKind uint8
-
-const (
-	ValInvalid ValueKind = iota
-	ValParam
-	ValFreeVar
-	ValConst
-	ValGlobal
-	ValFunc
-	ValBuiltin
-	ValInstr
-)
-
-// ValueIR is a value owned by a single function in ModuleIR. IDs are dense
-// within that function and can index FunctionIR.Values directly.
-type ValueIR struct {
-	ID       ValueID
-	Kind     ValueKind
-	Name     string
-	Type     types.Type
-	Pos      token.Pos
-	Function *FunctionIR
-	Def      *InstructionIR
-	Users    []*InstructionIR
-
-	Index   int
-	Const   constant.Value
-	Global  *GlobalIR
-	Callee  *FunctionIR
-	ExtFunc *ExternalFunc
-	Builtin string
-}
-
-func (v *ValueIR) IsConst() bool { return v != nil && v.Kind == ValConst }
-
-func (v *ValueIR) IsNil() bool {
-	return v != nil && v.Kind == ValConst && v.Const == nil
-}
-
-func (v *ValueIR) Int64() int64 {
-	if v == nil || v.Const == nil {
-		return 0
-	}
-	value, _ := constant.Int64Val(constant.ToInt(v.Const))
-	return value
-}
-
-func (v *ValueIR) Uint64() uint64 {
-	if v == nil || v.Const == nil {
-		return 0
-	}
-	value, _ := constant.Uint64Val(constant.ToInt(v.Const))
-	return value
-}
-
-func (v *ValueIR) Float64() float64 {
-	if v == nil || v.Const == nil {
-		return 0
-	}
-	value, _ := constant.Float64Val(constant.ToFloat(v.Const))
-	return value
-}
-
-func (v *ValueIR) Complex128() complex128 {
-	if v == nil || v.Const == nil {
-		return 0
-	}
-	real, _ := constant.Float64Val(constant.ToFloat(constant.Real(v.Const)))
-	imag, _ := constant.Float64Val(constant.ToFloat(constant.Imag(v.Const)))
-	return complex(real, imag)
-}
-
-func (v *ValueIR) String() string {
-	if v == nil {
-		return "<nil>"
-	}
-	if v.Kind == ValConst && v.Const != nil {
-		return v.Const.ExactString()
-	}
-	if v.Name != "" {
-		return v.Name
-	}
-	return fmt.Sprintf("v%d", v.ID)
-}
-
-// ExternalFunc identifies a statically referenced function which is not part
-// of the compiled module, such as a standard-library intrinsic.
-type ExternalFunc struct {
-	PkgPath    string
-	Name       string
-	RelName    string
-	Signature  *types.Signature
-	Object     *types.Func
-	Origin     *ExternalFunc
-	TypeArgs   []types.Type
-	TypeParams *types.TypeParamList
-	Synthetic  string
-}
-
-// GlobalIR describes one package-level variable referenced by the module.
-type GlobalIR struct {
-	Name          string
-	PkgPath       string
-	Type          types.Type
-	Object        *types.Var
-	Pos           token.Pos
-	MapDirective  *mapDirectiveBinding
-	NativeMapKind ebpf.MapType
-}
-
-// FunctionIR records one reachable function and its function-local values,
-// blocks, calls, and compiler analyses.
-type FunctionIR struct {
-	ID         int
-	Name       string
-	RelName    string
-	PkgPath    string
-	Signature  *types.Signature
-	Object     *types.Func
-	Pos        token.Pos
-	Synthetic  string
-	Origin     *FunctionIR
-	OriginExt  *ExternalFunc
-	TypeArgs   []types.Type
-	TypeParams *types.TypeParamList
-	Parent     *FunctionIR
-	Syntax     ast.Node
-	Params     []ValueID
-	FreeVars   []ValueID
-	Values     []*ValueIR
-	Blocks     []*BlockIR
-	Recover    *BlockIR
-	Source     *sourcePackage
-	Calls      []*CallEdgeIR
-	Effects    EffectSummary
-
-	BoundedRecursionIR map[*InstructionIR]boundedRecursiveCall
-}
-
-// Value returns the value with id, or nil if id is outside fn.
-func (fn *FunctionIR) Value(id ValueID) *ValueIR {
-	if fn == nil || id == NoValue || int(id) >= len(fn.Values) {
-		return nil
-	}
-	return fn.Values[id]
-}
-
-// NewConst adds a function-local constant to fn and returns its identifier.
-func (fn *FunctionIR) NewConst(value constant.Value, typ types.Type) ValueID {
-	if fn == nil {
-		return NoValue
-	}
-	if len(fn.Values) == 0 {
-		fn.Values = []*ValueIR{nil}
-	}
-	id := ValueID(len(fn.Values))
-	fn.Values = append(fn.Values, &ValueIR{
-		ID:       id,
-		Kind:     ValConst,
-		Type:     typ,
-		Const:    value,
-		Function: fn,
-	})
-	return id
-}
-
-// Dominates reports whether b dominates other in the function's CFG.
-func (b *BlockIR) Dominates(other *BlockIR) bool {
-	return b != nil && other != nil && b.Function == other.Function &&
-		b.domPre <= other.domPre && other.domPost <= b.domPost
-}
-
-// DomPreorder returns the dominator tree in deterministic preorder.
-func (fn *FunctionIR) DomPreorder() []*BlockIR {
-	if fn == nil || len(fn.Blocks) == 0 {
-		return nil
-	}
-	var result []*BlockIR
-	seen := make(map[*BlockIR]struct{}, len(fn.Blocks))
-	var visit func(*BlockIR)
-	visit = func(block *BlockIR) {
-		if block == nil {
-			return
-		}
-		if _, duplicate := seen[block]; duplicate {
-			return
-		}
-		seen[block] = struct{}{}
-		result = append(result, block)
-		for _, child := range block.Dominees {
-			visit(child)
-		}
-	}
-	visit(fn.Blocks[0])
-	return result
-}
-
-// BlockIR records a function's control-flow edges and dominator relationships.
-type BlockIR struct {
-	Function     *FunctionIR
-	Index        int
-	Instructions []*InstructionIR
-	Predecessors []*BlockIR
-	Successors   []*BlockIR
-	Idom         *BlockIR
-	Dominees     []*BlockIR
-	domPre       int
-	domPost      int
-}
-
-// InstructionIR records an operation, ordered ValueID operands, typed
-// operation data, and memory annotations for one source instruction.
-type InstructionIR struct {
-	ID       ValueID
-	Args     []ValueID
-	Token    token.Token
-	CommaOk  bool
-	FieldIdx int
-	Heap     bool
-	ChanDir  types.ChanDir
-	IsString bool
-	Asserted types.Type
-	Call     *CallCommonIR
-	PhiEdges []PhiEdgeIR
-	Select   *SelectDataIR
-	Targets  []*BlockIR
-
-	Operation IROperation
-	Type      types.Type
-	Position  token.Pos
-	Block     *BlockIR
-	Reads     []MemoryRef
-	Writes    []MemoryRef
-}
-
-type callResolutionKind uint8
-
-const (
-	callResolveOrdinaryBody callResolutionKind = iota
-	callResolveMandatoryBoundary
-	callResolveNecessarySpecialization
-	callResolveUnavailableExternal
-)
-
-type exactCallContract uint8
-
-const (
-	// exactContractNone denotes an ordinary Go call compiled from its reachable SSA body.
-	exactContractNone exactCallContract = iota
-	// exactContractCompilerIntrinsic binds ruraq.dev kernel helpers, kfuncs, maps, and context methods.
-	exactContractCompilerIntrinsic
-	// exactContractSemanticOp binds sync/atomic, sync.Mutex, and time.AfterFunc concurrency/memory boundaries.
-	exactContractSemanticOp
-	// exactContractMathRandV2 binds math/rand/v2 to bpf_get_prandom_u32 (kernel PRNG boundary).
-	exactContractMathRandV2
-	// exactContractTimeStdlib binds time.Now and monotonic clock ops to bpf_ktime_get_ns (kernel clock boundary).
-	exactContractTimeStdlib
-	// exactContractTaskIdentity binds os.Getpid/Getuid/Getgid and unix.Gettid to bpf_get_current_pid_tgid/uid_gid.
-	exactContractTaskIdentity
-	// exactContractSlog binds log/slog to BPF ringbuf/trace observability output.
-	exactContractSlog
-	// exactContractContextBackground binds context.Background as the static sentinel for slog.LogAttrs.
-	exactContractContextBackground
-	// exactContractUnsafe binds unsafe pointer/slice/string compiler primitives.
-	exactContractUnsafe
-	// exactContractMathFloatBits binds math.Float32bits/Float64bits unsafe bit-reinterpretation leaves.
-	exactContractMathFloatBits
-	// exactContractBoolToUint8 binds Go 1.27's compiler-intrinsicifying crypto/internal/constanttime.boolToUint8.
-	exactContractBoolToUint8
-	// exactContractFIPSIndicator binds Go 1.27's linkname FIPS service-indicator hooks.
-	exactContractFIPSIndicator
-	// exactContractWriteString binds io.WriteString for *ruraq.KernelSocket (bpf_ksock_send leaf).
-	exactContractWriteString
-	// exactContractByteAlgLeaf binds bodyless Go assembly leaves in internal/bytealg.
-	exactContractByteAlgLeaf
-	// exactContractErrorsIs binds errors.Is whose Go 1.27 body invokes internal/reflectlite reflection.
-	exactContractErrorsIs
-	// exactContractFNV binds hash/fnv constructors whose Go 1.27 bodies heap-allocate escaping hash.Hash interfaces.
-	exactContractFNV
-	// exactContractNetip binds net/netip value-type constructors/methods backed by unique.Handle and ruraq ABI types.
-	exactContractNetip
-	// exactContractRuntimeCallers binds runtime.Callers to bpf_get_stack.
-	exactContractRuntimeCallers
-	// exactContractNetUDPAddr binds net.UDPAddrFromAddrPort for net.DialUDP lowering.
-	exactContractNetUDPAddr
-	// exactContractPtraceRegsPC binds (*unix.PtraceRegs).PC to CO-RE pt_regs IP read.
-	exactContractPtraceRegsPC
-)
-
-type callResolution struct {
-	kind     callResolutionKind
-	contract exactCallContract
-	reason   string
-}
-
-func (r callResolution) visitsBody() bool {
-	return r.kind == callResolveOrdinaryBody
-}
-
-func (r callResolution) isNonRetainingContract() bool {
-	switch r.contract {
-	case exactContractMathRandV2,
-		exactContractTimeStdlib,
-		exactContractTaskIdentity,
-		exactContractSlog,
-		exactContractContextBackground,
-		exactContractMathFloatBits,
-		exactContractBoolToUint8,
-		exactContractFIPSIndicator,
-		exactContractByteAlgLeaf,
-		exactContractErrorsIs,
-		exactContractFNV,
-		exactContractNetip,
-		exactContractRuntimeCallers,
-		exactContractNetUDPAddr,
-		exactContractPtraceRegsPC:
-		return true
-	default:
-		return false
-	}
-}
 
 // resolveCallTarget is the single per-target call classification shared across
 // SSA discovery, MIR edge construction, escape analysis, semantic validation,
@@ -419,247 +22,92 @@ func (r callResolution) isNonRetainingContract() bool {
 // based on package path alone.
 func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody bool) callResolution {
 	if external == nil {
-		return callResolution{kind: callResolveOrdinaryBody}
+		return callResolution{Kind: callResolveOrdinaryBody}
 	}
 	if isCompilerIntrinsic(external, ruraqPackagePath) {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractCompilerIntrinsic}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractCompilerIntrinsic}
 	}
 	if _, ok := resolveSemanticOperationIR(external); ok {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSemanticOp}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSemanticOp}
 	}
 	if external.PkgPath == "context" && external.Name == "Background" {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractContextBackground}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractContextBackground}
 	}
 	if _, ok := resolveMathRandV2OperationIR(external); ok {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractMathRandV2}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractMathRandV2}
 	}
 	if _, ok := resolveTimeStdlibOperationIR(external); ok {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractTimeStdlib}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractTimeStdlib}
 	}
 	if _, ok := resolveTaskIdentityCallIR(external); ok {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractTaskIdentity}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractTaskIdentity}
 	}
 	if isSlogAttrConstructorIR(external) {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSlog}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSlog}
 	}
 	if _, ok := resolveSlogOperationIR(external); ok {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractSlog}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSlog}
 	}
 	if isUnsafeFunctionIR(external) {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractUnsafe}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractUnsafe}
 	}
 	if isMathFloatBitsFunction(external.Object) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractMathFloatBits}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractMathFloatBits}
 	}
 	if isBoolToUint8Intrinsic(external.Object) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractBoolToUint8}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractBoolToUint8}
 	}
 	if isFIPSIndicatorIntrinsic(external) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractFIPSIndicator}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFIPSIndicator}
 	}
 	if isWriteString(external) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractWriteString}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractWriteString}
 	}
 	if _, ok := resolveByteAlgLeafIR(external); ok {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractByteAlgLeaf}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractByteAlgLeaf}
 	}
 	if isErrorsIsFunctionIR(external) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractErrorsIs}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractErrorsIs}
 	}
 	if fnvWidthIR(external) != 0 {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractFNV}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFNV}
 	}
 	if _, ok := resolveNetipOperationIR(external); ok {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractNetip}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractNetip}
 	}
 	if isRuntimeCallersIR(external) {
-		return callResolution{kind: callResolveMandatoryBoundary, contract: exactContractRuntimeCallers}
+		return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractRuntimeCallers}
 	}
 	if isNetUDPAddrFromAddrPortIR(external) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractNetUDPAddr}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractNetUDPAddr}
 	}
 	if _, supported := resolveRuntimeLeafOpIR(external); supported {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractCompilerIntrinsic}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractCompilerIntrinsic}
 	}
 	if isUnixPtraceRegsPCIR(external) {
-		return callResolution{kind: callResolveNecessarySpecialization, contract: exactContractPtraceRegsPC}
+		return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractPtraceRegsPC}
 	}
 	if external.PkgPath == "iter" && (external.Name == "Pull" || external.Name == "Pull2" ||
 		strings.HasPrefix(external.Name, "Pull[") || strings.HasPrefix(external.Name, "Pull2[") ||
 		external.Name == "newcoro" || external.Name == "coroswitch") {
 		return callResolution{
-			kind:   callResolveUnavailableExternal,
-			reason: "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)",
+			Kind:   callResolveUnavailableExternal,
+			Reason: "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)",
 		}
 	}
 	if external.PkgPath == "runtime" && (external.Name == "newcoro" || external.Name == "coroswitch") {
 		return callResolution{
-			kind:   callResolveUnavailableExternal,
-			reason: "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)",
+			Kind:   callResolveUnavailableExternal,
+			Reason: "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)",
 		}
 	}
 	if hasBody {
-		return callResolution{kind: callResolveOrdinaryBody}
+		return callResolution{Kind: callResolveOrdinaryBody}
 	}
 	return callResolution{
-		kind:   callResolveUnavailableExternal,
-		reason: "declaration has no Go SSA body or exact compiler contract",
+		Kind:   callResolveUnavailableExternal,
+		Reason: "declaration has no Go SSA body or exact compiler contract",
 	}
-}
-
-type CallCommonIR struct {
-	IsInvoke          bool
-	Value             ValueID
-	Method            *types.Func
-	CallSignature     *types.Signature
-	TypeArgs          []types.Type
-	StaticCallee      *FunctionIR
-	StaticExt         *ExternalFunc
-	StaticResolution  callResolution
-	StaticTargets     []*FunctionIR
-	ExternalTargets   []*ExternalFunc
-	TargetResolutions []callResolution
-	Builtin           string
-	Args              []ValueID
-	Pos               token.Pos
-}
-
-type PhiEdgeIR struct {
-	Pred  *BlockIR
-	Value ValueID
-}
-
-type SelectDataIR struct {
-	Blocking bool
-	States   []SelectStateIR
-}
-
-type SelectStateIR struct {
-	Dir  types.ChanDir
-	Chan ValueID
-	Send ValueID
-	Pos  token.Pos
-}
-
-// CallEdgeIR records one statically known call target. A closed interface call
-// has one edge per possible target; a target outside the compiled module is
-// marked External and is handled by intrinsic or standard-library resolution.
-type CallEdgeIR struct {
-	Caller            *FunctionIR
-	Callee            *FunctionIR
-	CallSite          *InstructionIR
-	Kind              CallKind
-	Arguments         []ValueID
-	Captures          []ValueID
-	External          bool
-	TargetName        string
-	Position          token.Pos
-	FunctionParameter *ValueIR
-}
-
-// FunctionParameterPlanIR is the sealed IR form of a statically resolved
-// synchronous function parameter. It contains no frontend identities.
-type FunctionParameterPlanIR struct {
-	Parameter *ValueIR
-	Index     int
-	Target    *FunctionIR
-	FreeVars  []*ValueIR
-	Calls     []*InstructionIR
-}
-
-// IROperation identifies the SSA operation family consumed by compiler passes.
-type IROperation uint8
-
-const (
-	IROpUnknown IROperation = iota
-	IROpAlloc
-	IROpPhi
-	IROpCall
-	IROpGo
-	IROpDefer
-	IROpRunDefers
-	IROpStore
-	IROpUnOp
-	IROpBinOp
-	IROpConvert
-	IROpChangeType
-	IROpField
-	IROpFieldAddr
-	IROpIndex
-	IROpIndexAddr
-	IROpSlice
-	IROpMakeSlice
-	IROpMakeMap
-	IROpMakeChan
-	IROpMakeClosure
-	IROpSend
-	IROpSelect
-	IROpLookup
-	IROpMapUpdate
-	IROpRange
-	IROpNext
-	IROpIf
-	IROpJump
-	IROpReturn
-	IROpPanic
-	IROpExtract
-	IROpChangeInterface
-	IROpMakeInterface
-	IROpTypeAssert
-	IROpTypeSwitch
-	IROpMultiConvert
-	IROpSliceToArrayPointer
-)
-
-// CallKind distinguishes ordinary calls from operations with different
-// lifetime and effect rules.
-type CallKind uint8
-
-const (
-	CallDirect CallKind = iota
-	CallDeferred
-	CallAsynchronous
-	CallInterface
-)
-
-// ProofRule names the property established by a compiler proof pass.
-type ProofRule uint8
-
-const (
-	ProofStaticCallTarget ProofRule = iota + 1
-	ProofStableRegionIdentity
-	ProofPointerClassPreserved
-	ProofBoundedResource
-	ProofSubprogramABI
-	ProofMemoryRegion
-	ProofMemoryRange
-	ProofMemoryUnknown
-	ProofPointerClass
-	ProofEscapeAnalysis
-	ProofRepeatedDeferBound
-	ProofPanicRecovery
-	ProofOwnership
-)
-
-type MemoryAccessMode uint8
-
-const (
-	MemoryRead MemoryAccessMode = iota + 1
-	MemoryWrite
-)
-
-// ProofWitness retains the source site and reason for an established fact.
-type ProofWitness struct {
-	Rule            ProofRule
-	Function        string
-	Position        token.Pos
-	Subject         string
-	Reason          string
-	Origin          *ValueIR
-	AccessMode      MemoryAccessMode
-	MemoryAccess    MemoryAccess
-	HasMemoryAccess bool
-	Target          string
 }
 
 // BuildModuleIR creates the typed compiler view for the reachable functions.
@@ -750,7 +198,7 @@ func buildModuleIRWithOptions(functions []*ssa.Function, sources sourcePackageMa
 			return nil, err
 		}
 		if testing.Testing() {
-			if err := module.verify(); err != nil {
+			if err := module.Verify(); err != nil {
 				return nil, err
 			}
 		}
@@ -807,7 +255,7 @@ func buildModuleIRFrontendWithOptions(functions []*ssa.Function, sources sourceP
 			PkgPath: pkgPath, Signature: source.Signature, Object: object,
 			Pos: source.Pos(), Synthetic: source.Synthetic,
 			TypeArgs: append([]types.Type(nil), source.TypeArgs()...), TypeParams: source.TypeParams(),
-			Source: sourcePackageForFunction(source, sources), Syntax: functionSyntax(source),
+			Source: sourcePackageForFunction(source, sources).mirSource(), Syntax: functionSyntax(source),
 		}
 		builder.functions[source] = function
 		builder.sources[function] = source
@@ -1095,12 +543,12 @@ func buildIRDominatorTree(function *FunctionIR, blocks map[*ssa.BasicBlock]*Bloc
 	var visit func(*BlockIR)
 	visit = func(block *BlockIR) {
 		clock++
-		block.domPre = clock
+		pre := clock
 		for _, child := range block.Dominees {
 			visit(child)
 		}
 		clock++
-		block.domPost = clock
+		block.SetDomInterval(pre, clock)
 	}
 	if len(function.Blocks) != 0 {
 		visit(function.Blocks[0])
@@ -1465,7 +913,7 @@ func classifyIROperation(instruction ssa.Instruction) IROperation {
 }
 
 func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ssa.Instruction) error {
-	if call, ok := instruction.(*ssa.Call); ok && builder.boundedRecursion[call].results != nil {
+	if call, ok := instruction.(*ssa.Call); ok && builder.boundedRecursion[call].Results != nil {
 		return nil
 	}
 	common, kind, call := instructionCall(instruction)
@@ -1521,7 +969,7 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 		}
 		if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
 			callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
-			callIR.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
+			callIR.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
 		} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
 			callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
 		}
@@ -1554,7 +1002,7 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 		}
 		if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
 			callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
-			callIR.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
+			callIR.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
 		} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
 			callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
 		}
@@ -1570,7 +1018,7 @@ func addIRCallEdges(builder *moduleIRBuilder, caller *FunctionIR, instruction ss
 	if callIR := builder.instructionForSSA(caller, instruction); callIR != nil && callIR.Call != nil {
 		callIR.Call.StaticResolution = res
 	}
-	if !res.visitsBody() {
+	if !res.VisitsBody() {
 		return nil // Mandatory boundary or exact specialization is lowered directly.
 	}
 	closure, _ := common.Value.(*ssa.MakeClosure)
@@ -1664,815 +1112,8 @@ func appendIRCallEdge(builder *moduleIRBuilder, caller *FunctionIR, callsite ssa
 	return edge, nil
 }
 
-// VerifyModuleIR checks the structural invariants shared by semantic analysis,
-// resource planning, and code generation. It deliberately does not bless an
-// unknown operation; the semantic validator still decides whether that
-// operation has a supported lowering.
-func VerifyModuleIR(module *ModuleIR) error {
-	if module == nil || module.Entry == nil || len(module.Functions) == 0 {
-		return rejectIR("module has no entry function")
-	}
-	if module.Functions[0] != module.Entry {
-		return rejectIR("entry function is not first in deterministic function order")
-	}
-	proofs := indexModuleProofs(module.Proofs)
-
-	functions := make(map[*FunctionIR]struct{}, len(module.Functions))
-	moduleEdges := make(map[*CallEdgeIR]int, len(module.CallEdges))
-	for _, edge := range module.CallEdges {
-		if edge == nil {
-			return rejectIR("module contains a nil call edge")
-		}
-		moduleEdges[edge]++
-	}
-	for _, function := range module.Functions {
-		if function == nil {
-			return rejectIR("module contains a nil function")
-		}
-		if _, exists := functions[function]; exists {
-			return rejectIR("module contains a duplicate function")
-		}
-		functions[function] = struct{}{}
-	}
-	for _, function := range module.Functions {
-		if err := verifyFunctionIR(module, function, functions, proofs); err != nil {
-			return err
-		}
-		if err := verifyFunctionSealedIR(function); err != nil {
-			return err
-		}
-		if err := verifyFunctionEffectProofs(module, function, proofs); err != nil {
-			return err
-		}
-		if err := verifyFunctionEscapeProofs(module, function, proofs); err != nil {
-			return err
-		}
-	}
-	functionEdges := make(map[*CallEdgeIR]int, len(module.CallEdges))
-	for _, function := range module.Functions {
-		for _, edge := range function.Calls {
-			if edge == nil {
-				return rejectIR("function contains a nil call edge")
-			}
-			functionEdges[edge]++
-		}
-	}
-	for _, edge := range module.CallEdges {
-		if edge.Caller == nil || edge.CallSite == nil {
-			return rejectIR("module contains an incomplete call edge")
-		}
-		if moduleEdges[edge] != 1 || functionEdges[edge] != 1 {
-			return rejectIR("call edge is missing from or duplicated in its owning function")
-		}
-		if _, ok := functions[edge.Caller]; !ok {
-			return rejectIR("call edge caller is outside the module")
-		}
-		if edge.Callee != nil {
-			if _, ok := functions[edge.Callee]; !ok || edge.External {
-				return rejectIR("internal call edge has inconsistent target classification")
-			}
-		} else if !edge.External {
-			return rejectIR("unresolved call edge is not marked external")
-		}
-		if edge.CallSite.Block == nil || edge.CallSite.Block.Function != edge.Caller {
-			return rejectIR("call edge site is outside its caller")
-		}
-		if !isCallOperationIR(edge.CallSite.Operation) || !containsInstruction(edge.CallSite.Block.Instructions, edge.CallSite) {
-			return rejectIR("call edge site is not a call instruction in its caller")
-		}
-		for _, id := range edge.Arguments {
-			if edge.Caller.Value(id) == nil {
-				return rejectIR("call edge argument refers outside its caller")
-			}
-		}
-		for _, id := range edge.Captures {
-			if edge.Caller.Value(id) == nil {
-				return rejectIR("call edge capture refers outside its caller")
-			}
-		}
-		if edge.FunctionParameter != nil && (edge.FunctionParameter.Function != edge.Caller || edge.FunctionParameter.Kind != ValParam) {
-			return rejectIR("callback call edge parameter is outside its caller")
-		}
-	}
-	for edge := range functionEdges {
-		if moduleEdges[edge] != 1 {
-			return rejectIR("function call edge is absent from the module call list")
-		}
-	}
-	return nil
-}
-
-type moduleProofIndex struct {
-	memory  map[irMemoryProofKey]struct{}
-	escapes map[irEscapeProofKey]struct{}
-}
-
-type irMemoryProofKey struct {
-	rule       ProofRule
-	function   string
-	position   token.Pos
-	origin     *ValueIR
-	accessMode MemoryAccessMode
-	hasAccess  bool
-	access     MemoryAccess
-}
-
-type irEscapeProofKey struct {
-	function string
-	position token.Pos
-	origin   *ValueIR
-	subject  string
-	reason   string
-}
-
-func indexModuleProofs(proofs []ProofWitness) moduleProofIndex {
-	index := moduleProofIndex{
-		memory:  make(map[irMemoryProofKey]struct{}, len(proofs)),
-		escapes: make(map[irEscapeProofKey]struct{}),
-	}
-	for _, proof := range proofs {
-		switch proof.Rule {
-		case ProofMemoryUnknown:
-			index.memory[irMemoryProofKey{
-				rule: proof.Rule, function: proof.Function, position: proof.Position,
-				origin: proof.Origin, accessMode: proof.AccessMode,
-			}] = struct{}{}
-		case ProofMemoryRegion, ProofMemoryRange, ProofPointerClass:
-			index.memory[irMemoryProofKey{
-				rule: proof.Rule, function: proof.Function, position: proof.Position,
-				origin: proof.Origin, accessMode: proof.AccessMode,
-				hasAccess: proof.HasMemoryAccess, access: proof.MemoryAccess,
-			}] = struct{}{}
-		case ProofEscapeAnalysis:
-			index.escapes[irEscapeProofKey{
-				function: proof.Function, position: proof.Position, origin: proof.Origin,
-				subject: proof.Subject, reason: proof.Reason,
-			}] = struct{}{}
-		}
-	}
-	return index
-}
-
 func isCallOperationIR(operation IROperation) bool {
 	return operation == IROpCall || operation == IROpGo || operation == IROpDefer
-}
-
-func containsInstruction(instructions []*InstructionIR, target *InstructionIR) bool {
-	for _, instruction := range instructions {
-		if instruction == target {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyFunctionEscapeProofs(module *ModuleIR, function *FunctionIR, proofs moduleProofIndex) error {
-	if len(module.EscapeSummaries) == 0 {
-		return nil
-	}
-	summary, ok := module.EscapeSummaries[function]
-	if !ok {
-		return rejectIR("function is missing its escape summary")
-	}
-	for index := range summary.Parameters {
-		if index < 0 || index >= len(function.Params) {
-			return rejectIR("escape summary refers to a nonexistent parameter")
-		}
-	}
-	for index := range summary.Captures {
-		if index < 0 || index >= len(function.FreeVars) {
-			return rejectIR("escape summary refers to a nonexistent closure capture")
-		}
-	}
-	for region := range summary.Regions {
-		found := false
-		for fact := range summary.Facts {
-			if fact.Region == region {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return rejectIR("escape region has no source-value provenance")
-		}
-	}
-	for index := range summary.Parameters {
-		if !escapeSummaryHasFormalFact(summary, RegionBorrowed, index) {
-			return rejectIR("escaped parameter has no source-value provenance")
-		}
-	}
-	for index := range summary.Captures {
-		if !escapeSummaryHasFormalFact(summary, RegionCaptured, index) {
-			return rejectIR("escaped closure capture has no source-value provenance")
-		}
-	}
-	for fact := range summary.Facts {
-		origin := "<unknown>"
-		if fact.Origin != nil {
-			origin = fact.Origin.String()
-		}
-		subject := fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", origin, memoryRegionOwnerName(fact.Region))
-		_, found := proofs.escapes[irEscapeProofKey{
-			function: qualifiedFunctionIR(function), position: fact.Position, origin: fact.Origin,
-			subject: subject, reason: fact.Reason,
-		}]
-		if !found || fact.Origin == nil {
-			return rejectIR("escape fact lacks a source-located lifetime witness")
-		}
-	}
-	return nil
-}
-
-func escapeSummaryHasFormalFact(summary EscapeSummary, kind RegionKind, index int) bool {
-	for fact := range summary.Facts {
-		if fact.Region.Kind != kind {
-			continue
-		}
-		if kind == RegionBorrowed && fact.Region.ParameterIndex == index || kind == RegionCaptured && fact.Region.CaptureIndex == index {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyFunctionIR(module *ModuleIR, function *FunctionIR, moduleFunctions map[*FunctionIR]struct{}, proofs moduleProofIndex) error {
-	blocks := make(map[*BlockIR]struct{}, len(function.Blocks))
-	for index, block := range function.Blocks {
-		if block == nil || block.Index != index || block.Function != function {
-			return rejectIR("function block order or identity is invalid")
-		}
-		if _, exists := blocks[block]; exists {
-			return rejectIR("function contains a duplicate basic block")
-		}
-		blocks[block] = struct{}{}
-		for _, instructionIR := range block.Instructions {
-			if instructionIR == nil || instructionIR.Block != block {
-				return rejectIR("IR instruction order or parent block is invalid")
-			}
-			if err := verifyInstructionMemoryAnnotations(module, function, instructionIR); err != nil {
-				return err
-			}
-			// IROpUnknown is recorded for the semantic pass to reject at the source
-			// location if no operation-specific rule handles it.
-			for _, operandID := range instructionIR.Args {
-				if operandID == NoValue {
-					continue
-				}
-				operand := function.Value(operandID)
-				if operand == nil || operand.Type == nil {
-					return rejectIR("instruction has a nil or untyped operand")
-				}
-			}
-			if err := verifyMemoryRefs(instructionIR.Reads); err != nil {
-				return err
-			}
-			if err := verifyMemoryRefs(instructionIR.Writes); err != nil {
-				return err
-			}
-			if err := verifyMemoryRefProofs(proofs, function, instructionIR, instructionIR.Reads, MemoryRead); err != nil {
-				return err
-			}
-			if err := verifyMemoryRefProofs(proofs, function, instructionIR, instructionIR.Writes, MemoryWrite); err != nil {
-				return err
-			}
-		}
-	}
-	for _, block := range function.Blocks {
-		for _, instruction := range block.Instructions {
-			switch instruction.Operation {
-			case IROpIf:
-				if len(instruction.Targets) != 2 ||
-					!(len(block.Successors) == 2 && instruction.Targets[0] == block.Successors[0] && instruction.Targets[1] == block.Successors[1]) &&
-						!(len(block.Successors) == 1 && instruction.Targets[0] == block.Successors[0] && instruction.Targets[1] == block.Successors[0]) {
-					return rejectIR("if instruction targets do not match its two CFG successors")
-				}
-			case IROpJump:
-				if len(instruction.Targets) != 1 || len(block.Successors) != 1 || instruction.Targets[0] != block.Successors[0] {
-					return rejectIR("jump instruction target does not match its CFG successor")
-				}
-			default:
-				if len(instruction.Targets) != 0 {
-					return rejectIR("non-branch instruction contains control-flow targets")
-				}
-			}
-		}
-		for _, successor := range block.Successors {
-			if _, exists := blocks[successor]; successor == nil || !exists || successor.Function != function || !containsBlock(successor.Predecessors, block) {
-				return rejectIR("CFG successor and predecessor lists disagree")
-			}
-		}
-		for _, predecessor := range block.Predecessors {
-			if _, exists := blocks[predecessor]; predecessor == nil || !exists || predecessor.Function != function || !containsBlock(predecessor.Successors, block) {
-				return rejectIR("CFG predecessor and successor lists disagree")
-			}
-		}
-	}
-	for _, edge := range function.Calls {
-		if edge == nil {
-			return rejectIR("function contains a nil call edge")
-		}
-		if edge.Caller != function {
-			return rejectIR("function call edge has a different caller")
-		}
-		if edge.Callee != nil {
-			if _, ok := moduleFunctions[edge.Callee]; !ok {
-				return rejectIR("call edge target is outside the reachable function set")
-			}
-		}
-		for _, id := range edge.Arguments {
-			if function.Value(id) == nil {
-				return rejectIR("call edge argument refers outside its caller")
-			}
-		}
-		for _, id := range edge.Captures {
-			if function.Value(id) == nil {
-				return rejectIR("call edge capture refers outside its caller")
-			}
-		}
-	}
-	return nil
-}
-
-func verifyFunctionSealedIR(function *FunctionIR) error {
-	if function == nil || len(function.Values) == 0 || function.Values[0] != nil {
-		return rejectIR("function value table must reserve ValueID 0 for NoValue")
-	}
-	blocks := make(map[*BlockIR]struct{}, len(function.Blocks))
-	instructionOrder := make(map[*InstructionIR]int)
-	for _, block := range function.Blocks {
-		if block == nil || block.Function != function {
-			return rejectIR("block has no owning function")
-		}
-		blocks[block] = struct{}{}
-		for index, instruction := range block.Instructions {
-			if instruction == nil || instruction.Block != block {
-				return rejectIR("instruction has no owning block")
-			}
-			if _, duplicate := instructionOrder[instruction]; duplicate {
-				return rejectIR("instruction appears in multiple block positions")
-			}
-			instructionOrder[instruction] = index
-		}
-	}
-	for index, value := range function.Values {
-		if index == 0 {
-			continue
-		}
-		if value == nil || value.Function != function || value.ID != ValueID(index) || value.Kind == ValInvalid {
-			return rejectIR("function value table has an invalid or non-dense ValueID")
-		}
-		if value.Kind == ValInstr {
-			if value.Def == nil || value.Def.ID != value.ID || value.Def.Block == nil || value.Def.Block.Function != function {
-				return rejectIR("instruction value has no matching definition")
-			}
-			if _, present := instructionOrder[value.Def]; !present {
-				return rejectIR("instruction value definition is absent from its block")
-			}
-		} else if value.Def != nil {
-			return rejectIR("non-instruction value has an instruction definition")
-		}
-		switch value.Kind {
-		case ValParam:
-			if value.Index < 0 || value.Index >= len(function.Params) || function.Params[value.Index] != value.ID {
-				return rejectIR("parameter value has an invalid function index")
-			}
-		case ValFreeVar:
-			if value.Index < 0 || value.Index >= len(function.FreeVars) || function.FreeVars[value.Index] != value.ID {
-				return rejectIR("free variable value has an invalid function index")
-			}
-		case ValConst:
-			if value.Type == nil {
-				return rejectIR("constant value has no Go type")
-			}
-		case ValGlobal:
-			if value.Global == nil {
-				return rejectIR("global value has no global descriptor")
-			}
-		case ValFunc:
-			if value.Callee == nil && value.ExtFunc == nil {
-				return rejectIR("function value has no function descriptor")
-			}
-		}
-		seenUsers := make(map[*InstructionIR]struct{}, len(value.Users))
-		for _, user := range value.Users {
-			if user == nil || user.Block == nil || user.Block.Function != function {
-				return rejectIR("value use refers outside its owning function")
-			}
-			if _, duplicate := seenUsers[user]; duplicate {
-				return rejectIR("value use list contains a duplicate instruction")
-			}
-			seenUsers[user] = struct{}{}
-			found := false
-			for _, arg := range user.Args {
-				if arg == value.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return rejectIR("value user edge is not represented by an instruction argument")
-			}
-		}
-	}
-	for _, block := range function.Blocks {
-		if block == nil || block.Function != function {
-			return rejectIR("block has no owning function")
-		}
-		for _, instruction := range block.Instructions {
-			if instruction == nil || instruction.Operation == IROpUnknown {
-				return rejectIR("instruction is missing a supported operation")
-			}
-			if instruction.ID != NoValue {
-				value := function.Value(instruction.ID)
-				if value == nil || value.Def != instruction || !sameType(value.Type, instruction.Type) {
-					return rejectIR("instruction result ID does not match its value definition")
-				}
-			}
-			for _, arg := range instruction.Args {
-				if arg == NoValue {
-					continue
-				}
-				value := function.Value(arg)
-				if value == nil {
-					return rejectIR("instruction argument refers to an unknown ValueID")
-				}
-				foundUser := false
-				for _, user := range value.Users {
-					if user == instruction {
-						foundUser = true
-						break
-					}
-				}
-				if !foundUser {
-					return rejectIR("instruction argument has no matching value user edge")
-				}
-			}
-			if instruction.Operation != IROpPhi {
-				for _, arg := range instruction.Args {
-					if arg == NoValue {
-						continue
-					}
-					if !valueAvailableAtInstruction(function.Value(arg), instruction, instructionOrder) {
-						return rejectIR("instruction operand is not defined along every path to its use")
-					}
-				}
-			}
-			if instruction.Operation == IROpPhi {
-				if len(instruction.PhiEdges) != len(block.Predecessors) {
-					return rejectIR("phi edge count differs from block predecessor count")
-				}
-				if len(instruction.Args) != len(instruction.PhiEdges) {
-					return rejectIR("phi operand count differs from its incoming edge count")
-				}
-				for index, edge := range instruction.PhiEdges {
-					value := function.Value(edge.Value)
-					if edge.Pred != block.Predecessors[index] || value == nil || instruction.Args[index] != edge.Value {
-						return rejectIR("phi edge does not match its predecessor or value")
-					}
-					if !sameType(value.Type, instruction.Type) || !valueAvailableAtBlockEnd(value, edge.Pred, instructionOrder) {
-						return rejectIR("phi operand has an incompatible type or is unavailable on its incoming edge")
-					}
-				}
-			}
-			for _, target := range instruction.Targets {
-				if target == nil || target.Function != function || !containsBlock(block.Successors, target) {
-					return rejectIR("control-flow target is not a successor of its block")
-				}
-			}
-		}
-	}
-	domPreorder := function.DomPreorder()
-	if len(domPreorder) != len(function.Blocks) {
-		return rejectIR("dominator tree does not cover every function block")
-	}
-	if len(function.Blocks) != 0 && domPreorder[0] != function.Blocks[0] {
-		return rejectIR("dominator preorder does not start at the entry block")
-	}
-	preorderBlocks := make(map[*BlockIR]struct{}, len(domPreorder))
-	domineeParents := make(map[*BlockIR]int, len(function.Blocks))
-	preIntervals := make(map[int]*BlockIR, len(function.Blocks))
-	postIntervals := make(map[int]*BlockIR, len(function.Blocks))
-	for _, block := range domPreorder {
-		if _, exists := blocks[block]; !exists {
-			return rejectIR("dominator preorder contains a block outside its function")
-		}
-		if _, duplicate := preorderBlocks[block]; duplicate {
-			return rejectIR("dominator preorder contains a duplicate block")
-		}
-		preorderBlocks[block] = struct{}{}
-	}
-	if len(function.Blocks) != 0 && function.Blocks[0].Idom != nil {
-		return rejectIR("entry block has an immediate dominator")
-	}
-	for index, block := range function.Blocks {
-		if block.domPre <= 0 || block.domPost <= block.domPre {
-			return rejectIR("dominator interval is invalid")
-		}
-		if previous := preIntervals[block.domPre]; previous != nil && previous != block {
-			return rejectIR("dominator preorder intervals overlap at an entry timestamp")
-		}
-		if previous := postIntervals[block.domPost]; previous != nil && previous != block {
-			return rejectIR("dominator preorder intervals overlap at an exit timestamp")
-		}
-		preIntervals[block.domPre] = block
-		postIntervals[block.domPost] = block
-		if index != 0 && (block.Idom == nil || block.Idom.Function != function || !block.Idom.Dominates(block)) {
-			return rejectIR("non-entry block has no valid immediate dominator")
-		}
-		children := make(map[*BlockIR]struct{}, len(block.Dominees))
-		for _, child := range block.Dominees {
-			if child == nil || child.Function != function || child.Idom != block {
-				return rejectIR("dominator parent and child lists disagree")
-			}
-			if _, duplicate := children[child]; duplicate {
-				return rejectIR("dominator child is listed more than once")
-			}
-			children[child] = struct{}{}
-			if block.domPre >= child.domPre || child.domPost >= block.domPost {
-				return rejectIR("dominator child interval is outside its parent")
-			}
-			domineeParents[child]++
-		}
-		childrenByPreorder := append([]*BlockIR(nil), block.Dominees...)
-		sort.Slice(childrenByPreorder, func(i, j int) bool {
-			return childrenByPreorder[i].domPre < childrenByPreorder[j].domPre
-		})
-		for childIndex := 1; childIndex < len(childrenByPreorder); childIndex++ {
-			if childrenByPreorder[childIndex-1].domPost >= childrenByPreorder[childIndex].domPre {
-				return rejectIR("sibling dominator intervals overlap")
-			}
-		}
-	}
-	for index, block := range function.Blocks {
-		if index == 0 {
-			if domineeCount := domineeParents[block]; domineeCount != 0 {
-				return rejectIR("entry block is listed as a dominator child")
-			}
-		} else if domineeParents[block] != 1 {
-			return rejectIR("non-entry block is not listed exactly once under its immediate dominator")
-		}
-	}
-	return nil
-}
-
-func valueAvailableAtInstruction(value *ValueIR, use *InstructionIR, order map[*InstructionIR]int) bool {
-	if value == nil || use == nil || use.Block == nil || value.Function != use.Block.Function {
-		return false
-	}
-	if value.Kind != ValInstr {
-		return true
-	}
-	definition := value.Def
-	if definition == nil || definition.Block == nil {
-		return false
-	}
-	if definition.Block == use.Block {
-		definitionIndex, defined := order[definition]
-		useIndex, used := order[use]
-		return defined && used && definitionIndex < useIndex
-	}
-	return definition.Block.Dominates(use.Block)
-}
-
-func (m *ModuleIR) verify() error {
-	if m == nil {
-		return FormatError("ruraq: nil ModuleIR")
-	}
-	var errs []error
-	for _, fn := range m.Functions {
-		if err := fn.verify(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (fn *FunctionIR) verify() error {
-	if fn == nil || len(fn.Blocks) == 0 {
-		return nil
-	}
-	var errs []error
-	defBlock := make(map[ValueID]*BlockIR, len(fn.Values))
-	for _, v := range fn.Values {
-		if v != nil && v.Def != nil {
-			defBlock[v.ID] = v.Def.Block
-		}
-	}
-
-	for idx, blk := range fn.Blocks {
-		if blk.Function != fn || blk.Index != idx {
-			errs = append(errs, FormatError("%s: block[%d] metadata mismatch", fn.Name, idx))
-		}
-		for _, succ := range blk.Successors {
-			if !slices.Contains(succ.Predecessors, blk) {
-				errs = append(errs, FormatError("%s: block %d -> %d missing predecessor back-edge", fn.Name, blk.Index, succ.Index))
-			}
-		}
-		seenNonPhi := false
-		for _, inst := range blk.Instructions {
-			if inst.Block != blk {
-				errs = append(errs, FormatError("%s: inst %d block pointer mismatch", fn.Name, inst.ID))
-			}
-			if inst.Operation == IROpPhi {
-				if seenNonPhi {
-					errs = append(errs, FormatError("%s: block %d has Phi after non-Phi instruction", fn.Name, blk.Index))
-				}
-				if len(inst.PhiEdges) != len(blk.Predecessors) {
-					errs = append(errs, FormatError("%s: block %d Phi has %d edges, want %d predecessors", fn.Name, blk.Index, len(inst.PhiEdges), len(blk.Predecessors)))
-				}
-				continue
-			}
-			seenNonPhi = true
-			for _, arg := range inst.Args {
-				if defBlk := defBlock[arg]; defBlk != nil && !defBlk.Dominates(blk) {
-					errs = append(errs, FormatError("%s: value %d in block %d does not dominate use in block %d", fn.Name, arg, defBlk.Index, blk.Index))
-				}
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func valueAvailableAtBlockEnd(value *ValueIR, block *BlockIR, order map[*InstructionIR]int) bool {
-	if value == nil || block == nil || value.Function != block.Function {
-		return false
-	}
-	if value.Kind != ValInstr {
-		return true
-	}
-	definition := value.Def
-	if definition == nil || definition.Block == nil {
-		return false
-	}
-	if definition.Block == block {
-		_, defined := order[definition]
-		return defined
-	}
-	return definition.Block.Dominates(block)
-}
-
-func verifyInstructionMemoryAnnotations(module *ModuleIR, function *FunctionIR, instruction *InstructionIR) error {
-	expectedReads, expectedWrites := instructionMemoryOperandsIR(instruction)
-	if err := verifyMemoryOperandReferences(module, function, expectedReads, instruction.Reads); err != nil {
-		return &diagnosticError{Message: fmt.Sprintf("%v: read annotation for %v", err, instruction), Cause: err}
-	}
-	if err := verifyMemoryOperandReferences(module, function, expectedWrites, instruction.Writes); err != nil {
-		return &diagnosticError{Message: fmt.Sprintf("%v: write annotation for %v", err, instruction), Cause: err}
-	}
-	return nil
-}
-
-func verifyMemoryOperandReferences(module *ModuleIR, function *FunctionIR, values []ValueID, references []MemoryRef) error {
-	if len(values) != len(references) {
-		return rejectIR(fmt.Sprintf("memory instruction has %d IR operands but %d typed region references", len(values), len(references)))
-	}
-	resolver := memoryRegionResolver{module: module}
-	if function.Source != nil {
-		resolver.sizes = function.Source.TypesSizes
-	}
-	for index, value := range values {
-		got := references[index]
-		want := resolver.referenceIR(function, value)
-		if !equalMemoryRef(got, want) {
-			return rejectIR(fmt.Sprintf("memory operand %d lost or fabricated its typed region metadata", index))
-		}
-	}
-	return nil
-}
-
-func equalMemoryRef(left, right MemoryRef) bool {
-	if left.Origin != right.Origin || left.PointerClass != right.PointerClass ||
-		!sameType(left.Type, right.Type) || !sameType(left.ValueType, right.ValueType) ||
-		left.Size != right.Size || left.Range != right.Range || left.Alignment != right.Alignment ||
-		left.Lifetime != right.Lifetime || left.Mutable != right.Mutable || left.Nullable != right.Nullable ||
-		left.Unknown != right.Unknown || len(left.Regions) != len(right.Regions) {
-		return false
-	}
-	for index := range left.Regions {
-		if left.Regions[index] != right.Regions[index] {
-			return false
-		}
-	}
-	return true
-}
-
-func sameType(left, right types.Type) bool {
-	if left == nil || right == nil {
-		return left == nil && right == nil
-	}
-	return types.Identical(left, right) || sameHydratedType(left, right, make(map[[2]types.Type]bool))
-}
-
-func verifyMemoryRefProofs(proofs moduleProofIndex, function *FunctionIR, instruction *InstructionIR, refs []MemoryRef, mode MemoryAccessMode) error {
-	functionName := qualifiedFunctionIR(function)
-	for _, ref := range refs {
-		origin := memoryRefOriginValue(ref)
-		if ref.Unknown || len(ref.Regions) == 0 {
-			_, found := proofs.memory[irMemoryProofKey{
-				rule: ProofMemoryUnknown, function: functionName, position: instruction.Position,
-				origin: origin, accessMode: mode,
-			}]
-			if !found {
-				return rejectIR("unknown memory reference has no explicit conservative-alias witness")
-			}
-			continue
-		}
-		for _, region := range ref.Regions {
-			access := MemoryAccess{Region: region, Range: ref.Range}
-			for _, rule := range []ProofRule{ProofMemoryRegion, ProofMemoryRange} {
-				_, found := proofs.memory[irMemoryProofKey{
-					rule: rule, function: functionName, position: instruction.Position,
-					origin: origin, accessMode: mode, hasAccess: true, access: access,
-				}]
-				if !found {
-					return rejectIR("memory reference lacks its region or range witness")
-				}
-			}
-			if ref.PointerClass != VerifierScalar && ref.PointerClass != VerifierUnknownPointer {
-				_, found := proofs.memory[irMemoryProofKey{
-					rule: ProofPointerClass, function: functionName, position: instruction.Position,
-					origin: origin, accessMode: mode, hasAccess: true, access: access,
-				}]
-				if !found {
-					return rejectIR("memory reference lacks its pointer-class witness")
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func verifyFunctionEffectProofs(module *ModuleIR, function *FunctionIR, proofs moduleProofIndex) error {
-	functionName := qualifiedFunctionIR(function)
-	for _, effects := range []struct {
-		mode     MemoryAccessMode
-		accesses map[MemoryAccess]struct{}
-	}{
-		{mode: MemoryRead, accesses: function.Effects.ReadAccesses},
-		{mode: MemoryWrite, accesses: function.Effects.WriteAccesses},
-	} {
-		for access := range effects.accesses {
-			for _, rule := range []ProofRule{ProofMemoryRegion, ProofMemoryRange} {
-				_, found := proofs.memory[irMemoryProofKey{
-					rule: rule, function: functionName, position: function.Pos,
-					origin: memoryRegionOwnerValue(access.Region), accessMode: effects.mode,
-					hasAccess: true, access: access,
-				}]
-				if !found {
-					return rejectIR("function effect lacks its region or range witness")
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func verifyMemoryRefs(refs []MemoryRef) error {
-	for _, ref := range refs {
-		if ref.Size < 0 {
-			return rejectIR("memory reference has a negative access size")
-		}
-		if ref.Alignment < 0 {
-			return rejectIR("memory reference has a negative alignment")
-		}
-		if ref.Range.SizeKnown && ref.Range.Size < 0 {
-			return rejectIR("memory reference has a negative byte range")
-		}
-		if ref.Unknown && len(ref.Regions) != 0 {
-			return rejectIR("memory reference is both unknown and given a closed region set")
-		}
-		if ref.ValueType != nil {
-			_, isPointer := types.Unalias(ref.ValueType).Underlying().(*types.Pointer)
-			_, isSlice := types.Unalias(ref.ValueType).Underlying().(*types.Slice)
-			basic, isBasic := types.Unalias(ref.ValueType).Underlying().(*types.Basic)
-			isString := isBasic && basic.Kind() == types.String
-			if (isPointer || isSlice || isString) && ref.PointerClass == VerifierScalar {
-				return rejectIR("pointer-typed memory reference lost its verifier pointer class")
-			}
-		}
-		if ref.Mutable && len(ref.Regions) == 0 {
-			return rejectIR("unknown memory reference is marked mutable")
-		}
-		for _, region := range ref.Regions {
-			if region.Kind == RegionUnknown || region.Owner == nil && region.Global == nil {
-				return rejectIR("memory region has no stable SSA identity")
-			}
-		}
-	}
-	return nil
-}
-
-func containsBlock(blocks []*BlockIR, candidate *BlockIR) bool {
-	for _, block := range blocks {
-		if block == candidate {
-			return true
-		}
-	}
-	return false
-}
-
-func rejectIR(message string) error {
-	return FormatError("ruraq: compiler IR invariant failed: %s", message)
 }
 
 // refineFunctionIR performs semantics-preserving SSA IR refinements (Merlin
@@ -4722,7 +3363,7 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 			}
 		}
 	}
-	resolver := memoryRegionResolver{module: module, sizes: sizes}
+	resolver := memoryRegionResolver{Module: module, Sizes: sizes}
 	for k, pID := range callee.Params {
 		pv := callee.Value(pID)
 		if pv == nil {
@@ -4758,9 +3399,9 @@ func isInlineEligibleCalleeIR(module *ModuleIR, caller, callee *FunctionIR, call
 		// Never inline calls passing kernel-field/borrowed kernel pointers so
 		// kernel field escape diagnostics remain intact.
 		if _, isPtr := types.Unalias(pv.Type).Underlying().(*types.Pointer); isPtr {
-			ref := resolver.referenceIR(caller, argID)
+			ref := resolver.Reference(caller, argID)
 			for _, reg := range ref.Regions {
-				if reg.Kind == RegionKernel || reg.kernel != nil {
+				if reg.Kind == RegionKernel || reg.Kernel != nil {
 					return false
 				}
 			}
@@ -5172,14 +3813,14 @@ func inlineCallSiteIR(module *ModuleIR, caller *FunctionIR, callBlock *BlockIR, 
 							cc.Value = NoValue
 							cc.StaticCallee = target.Callee
 							cc.StaticTargets = []*FunctionIR{target.Callee}
-							cc.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
-							cc.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+							cc.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
+							cc.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
 						} else if target.Def != nil && target.Def.Operation == IROpMakeClosure && len(target.Def.Args) > 0 {
 							if fnVal := caller.Value(target.Def.Args[0]); fnVal != nil && fnVal.Kind == ValFunc && fnVal.Callee != nil {
 								cc.StaticCallee = fnVal.Callee
 								cc.StaticTargets = []*FunctionIR{fnVal.Callee}
-								cc.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
-								cc.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+								cc.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
+								cc.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
 							}
 						}
 					}
@@ -5462,8 +4103,7 @@ func rebuildCFGAndDomIR(fn *FunctionIR) {
 		blk.Predecessors = blk.Predecessors[:0]
 		blk.Idom = nil
 		blk.Dominees = blk.Dominees[:0]
-		blk.domPre = 0
-		blk.domPost = 0
+		blk.SetDomInterval(0, 0)
 	}
 	for _, blk := range fn.Blocks {
 		for _, succ := range blk.Successors {
@@ -5504,12 +4144,12 @@ func rebuildCFGAndDomIR(fn *FunctionIR) {
 	var visit func(*BlockIR)
 	visit = func(block *BlockIR) {
 		clock++
-		block.domPre = clock
+		pre := clock
 		for _, child := range block.Dominees {
 			visit(child)
 		}
 		clock++
-		block.domPost = clock
+		block.SetDomInterval(pre, clock)
 	}
 	if len(fn.Blocks) > 0 {
 		visit(fn.Blocks[0])
@@ -5869,8 +4509,8 @@ func monomorphizeFuncParamsIR(m *ModuleIR, skipMemoryRefs bool) {
 				inst.Call.Value = NoValue
 				inst.Call.StaticCallee = specFn
 				inst.Call.StaticTargets = []*FunctionIR{specFn}
-				inst.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
-				inst.Call.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+				inst.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
 				inst.Call.Args = newArgs
 				syncCallArgsIR(inst)
 
@@ -6244,8 +4884,8 @@ func cloneFunctionBodyIR(
 					cc.Value = NoValue
 					cc.StaticCallee = b.closedTarget
 					cc.StaticTargets = []*FunctionIR{b.closedTarget}
-					cc.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
-					cc.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+					cc.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
+					cc.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
 					cc.Args = newArgs
 					ci.Call = &cc
 					syncCallArgsIR(ci)
@@ -6578,8 +5218,8 @@ func fuseFuncReturningProducersIR(m *ModuleIR, skipMemoryRefs bool) int {
 				inst.Call.Value = NoValue
 				inst.Call.StaticCallee = closedTarget
 				inst.Call.StaticTargets = []*FunctionIR{closedTarget}
-				inst.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
-				inst.Call.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+				inst.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
 				inst.Call.Args = newArgs
 				syncCallArgsIR(inst)
 
@@ -6777,8 +5417,8 @@ func fuseRangeYieldCallsIR(m *ModuleIR, entrySet map[*FunctionIR]bool, skipMemor
 				inst.Call.Value = NoValue
 				inst.Call.StaticCallee = specFn
 				inst.Call.StaticTargets = []*FunctionIR{specFn}
-				inst.Call.StaticResolution = callResolution{kind: callResolveOrdinaryBody}
-				inst.Call.TargetResolutions = []callResolution{{kind: callResolveOrdinaryBody}}
+				inst.Call.StaticResolution = callResolution{Kind: callResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []callResolution{{Kind: callResolveOrdinaryBody}}
 				inst.Call.Args = newArgs
 				syncCallArgsIR(inst)
 				for _, edge := range caller.Calls {

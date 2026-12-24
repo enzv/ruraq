@@ -445,11 +445,11 @@ func wrapChannelCallPathIR(module *ModuleIR, function *FunctionIR, packageSource
 type channelDeclaration struct {
 	object      *types.Var
 	initializer ast.Expr
-	pkg         *sourcePackage
+	pkg         *SourcePackage
 }
 
 type channelMutation struct {
-	pkg *sourcePackage
+	pkg *SourcePackage
 	pos token.Pos
 }
 
@@ -878,7 +878,7 @@ func (channels *channelCompilation) validateLocalChannelBoundaries() error {
 func (channels *channelCompilation) validateLocalChannelCloses() error {
 	closeByChannel := make(map[*localChannelResource]*InstructionIR)
 	for call, resolution := range channels.closeOpsIR {
-		var pkg *sourcePackage
+		var pkg *SourcePackage
 		if call.Block != nil && call.Block.Function != nil {
 			pkg = call.Block.Function.Source
 		}
@@ -911,7 +911,7 @@ func (channels *channelCompilation) validateLocalChannelCloses() error {
 	return nil
 }
 
-func channelSemanticError(pkg *sourcePackage, position token.Pos, reason rejectionReason, message string) error {
+func channelSemanticError(pkg *SourcePackage, position token.Pos, reason rejectionReason, message string) error {
 	if pkg != nil && pkg.Fset != nil {
 		return semanticError(pkg.Fset, position, reason, message)
 	}
@@ -1297,7 +1297,7 @@ func (channels *channelCompilation) assignDiagnosticIDs() error {
 		_, _ = hash.Write([]byte(site.key))
 		id := hash.Sum32()
 		if previous, exists := ids[id]; exists && previous != site.key {
-			var pkg *sourcePackage
+			var pkg *SourcePackage
 			if site.instruction.Block != nil && site.instruction.Block.Function != nil {
 				pkg = site.instruction.Block.Function.Source
 			}
@@ -1417,7 +1417,7 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 					} else if len(valueSpec.Values) != 0 {
 						initializer = valueSpec.Values[0]
 					}
-					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg}
+					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg.mirSource()}
 				}
 			}
 		}
@@ -1425,16 +1425,16 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 			switch node := node.(type) {
 			case *ast.AssignStmt:
 				for _, left := range node.Lhs {
-					channels.recordChannelMutation(pkg, left)
+					channels.recordChannelMutation(pkg.mirSource(), left)
 				}
 			case *ast.RangeStmt:
 				if node.Tok == token.ASSIGN {
-					channels.recordChannelMutation(pkg, node.Key)
-					channels.recordChannelMutation(pkg, node.Value)
+					channels.recordChannelMutation(pkg.mirSource(), node.Key)
+					channels.recordChannelMutation(pkg.mirSource(), node.Value)
 				}
 			case *ast.UnaryExpr:
 				if node.Op == token.AND {
-					channels.recordChannelMutation(pkg, node.X)
+					channels.recordChannelMutation(pkg.mirSource(), node.X)
 				}
 			}
 			return true
@@ -1442,7 +1442,7 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 	}
 }
 
-func (channels *channelCompilation) recordChannelMutation(pkg *sourcePackage, expression ast.Expr) {
+func (channels *channelCompilation) recordChannelMutation(pkg *SourcePackage, expression ast.Expr) {
 	object := channelGlobalObject(pkg, expression)
 	if object == nil {
 		return
@@ -1453,7 +1453,7 @@ func (channels *channelCompilation) recordChannelMutation(pkg *sourcePackage, ex
 	channels.mutations[object] = channelMutation{pkg: pkg, pos: expression.Pos()}
 }
 
-func channelGlobalObject(pkg *sourcePackage, expression ast.Expr) *types.Var {
+func channelGlobalObject(pkg *SourcePackage, expression ast.Expr) *types.Var {
 	if pkg == nil || pkg.TypesInfo == nil || expression == nil {
 		return nil
 	}

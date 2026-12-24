@@ -156,18 +156,6 @@ func resolveBinaryEndianOperationIR(function *ExternalFunc) (binaryEndianOperati
 	return operation, true
 }
 
-func externalFunctionFromIR(function *FunctionIR) *ExternalFunc {
-	if function == nil {
-		return nil
-	}
-	return &ExternalFunc{
-		PkgPath: function.PkgPath, Name: function.Name, RelName: function.RelName,
-		Signature: function.Signature, Object: function.Object,
-		TypeArgs: append([]types.Type(nil), function.TypeArgs...), TypeParams: function.TypeParams,
-		Synthetic: function.Synthetic,
-	}
-}
-
 func isExternalPackageFunction(function *ExternalFunc, packagePath string) bool {
 	return function != nil && function.Object != nil && function.Object.Pkg() != nil &&
 		function.PkgPath == packagePath && function.Object.Pkg().Path() == packagePath
@@ -1982,7 +1970,7 @@ func netipInitializer(global *GlobalIR, module *ModuleIR) (any, error) {
 	return nil, FormatError("netip global requires a constant MustParse initializer")
 }
 
-func parseNetipInitializerExpr(source *sourcePackage, expression ast.Expr) (any, bool, error) {
+func parseNetipInitializerExpr(source *SourcePackage, expression ast.Expr) (any, bool, error) {
 	for {
 		parenthesized, ok := expression.(*ast.ParenExpr)
 		if !ok {
@@ -3006,8 +2994,16 @@ func planSlogSites(functions []*FunctionIR, analyses map[*FunctionIR]*functionAn
 				}
 				position := source.Fset.Position(instruction.Position)
 				file := position.Filename
-				if relative, err := filepath.Rel(source.Dir, file); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-					file = relative
+				sourceDir := ""
+				if len(source.GoFiles) > 0 {
+					sourceDir = filepath.Dir(source.GoFiles[0])
+				}
+				if sourceDir != "" {
+					if relative, err := filepath.Rel(sourceDir, file); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+						file = relative
+					} else {
+						file = filepath.Base(file)
+					}
 				} else {
 					file = filepath.Base(file)
 				}
@@ -3669,7 +3665,7 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 	if callIR == nil || callIR.Call == nil || calleeExt == nil || callIR.Call.StaticCallee != nil {
 		return false, nil
 	}
-	switch callIR.Call.StaticResolution.contract {
+	switch callIR.Call.StaticResolution.Contract {
 	case exactContractBoolToUint8:
 		if len(callIR.Call.Args) != 1 {
 			return true, FormatError("boolToUint8 intrinsic requires one argument")

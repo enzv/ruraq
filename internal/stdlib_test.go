@@ -74,17 +74,17 @@ func externalMethodForTest(t *testing.T, packagePath, typeName, methodName strin
 
 func TestStandardLibraryResolversUseExternalFunction(t *testing.T) {
 	randFn := externalFunctionForTest(t, "math/rand/v2", "IntN")
-	if res := resolveCallTarget(randFn, "ruraq.dev", false); res.contract != exactContractMathRandV2 {
+	if res := resolveCallTarget(randFn, "ruraq.dev", false); res.Contract != exactContractMathRandV2 {
 		t.Fatalf("resolveCallTarget(math/rand/v2.IntN) = %+v, want exactContractMathRandV2", res)
 	}
 	// Pure Go stdlib functions (math/bits, strings, encoding/binary) MUST
 	// resolve as ordinary Go bodies rather than compiler contracts.
 	bitsFn := externalFunctionForTest(t, "math/bits", "LeadingZeros32")
-	if res := resolveCallTarget(bitsFn, "ruraq.dev", true); res.contract != exactContractNone || res.kind != callResolveOrdinaryBody {
+	if res := resolveCallTarget(bitsFn, "ruraq.dev", true); res.Contract != exactContractNone || res.Kind != callResolveOrdinaryBody {
 		t.Fatalf("resolveCallTarget(math/bits.LeadingZeros32) = %+v, want ordinary body", res)
 	}
 	strFn := externalFunctionForTest(t, "strings", "HasPrefix")
-	if res := resolveCallTarget(strFn, "ruraq.dev", true); res.contract != exactContractNone || res.kind != callResolveOrdinaryBody {
+	if res := resolveCallTarget(strFn, "ruraq.dev", true); res.Contract != exactContractNone || res.Kind != callResolveOrdinaryBody {
 		t.Fatalf("resolveCallTarget(strings.HasPrefix) = %+v, want ordinary body", res)
 	}
 }

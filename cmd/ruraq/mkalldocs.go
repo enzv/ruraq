@@ -146,7 +146,7 @@ var specSections = []specSection{
 		ID:    "Memory_regions_and_lifetimes",
 		Title: "Memory regions and lifetimes",
 		Sources: []specSource{
-			{File: "internal/regions.go", PromoteHeading: true},
+			{File: "internal/mir/region.go", PromoteHeading: true},
 		},
 	},
 	{
@@ -215,14 +215,14 @@ var specSections = []specSection{
 		Title: "Calls and subprogram ABI",
 		Sources: []specSource{
 			{File: "internal/calls.go"},
-			{File: "internal/abi.go"},
+			{File: "internal/mir/abi.go"},
 		},
 	},
 	{
 		ID:    "Target_BPF_ISA_ELF_and_BTF_CORE",
 		Title: "Target BPF ISA, ELF, and BTF/CO-RE",
 		Sources: []specSource{
-			{File: "internal/ir.go"},
+			{File: "internal/mir/module.go"},
 			{File: "internal/regalloc.go"},
 			{File: "internal/obj/elf.go"},
 			{File: "internal/obj/btf.go"},

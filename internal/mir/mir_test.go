@@ -5,6 +5,9 @@ package mir
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/constant"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"strings"
@@ -438,7 +441,7 @@ func TestModuleDescriptors(t *testing.T) {
 	}
 
 	witness := ProofWitness{
-		Kind:            ProofMemoryRange,
+		Rule:            ProofMemoryRange,
 		Function:        "pkg.Handler",
 		Subject:         "v1",
 		Reason:          "bounded stack write",
@@ -450,7 +453,110 @@ func TestModuleDescriptors(t *testing.T) {
 			Range:  MemoryAccessRange{Offset: 0, Size: 8, OffsetKnown: true, SizeKnown: true, Align: 8},
 		},
 	}
-	if witness.Kind != ProofMemoryRange || witness.OriginID == NoValue || witness.AccessMode != MemoryWrite {
+	if witness.Rule != ProofMemoryRange || witness.OriginID == NoValue || witness.AccessMode != MemoryWrite {
 		t.Fatalf("unexpected ProofWitness: %+v", witness)
+	}
+}
+
+func TestFuncNewConst(t *testing.T) {
+	function := &Func{}
+	valueID := function.NewConst(constant.MakeInt64(42), types.Typ[types.Int64])
+	value := function.Value(valueID)
+	if valueID != 1 || value == nil || value.Kind != ValConst || value.Int64() != 42 || !value.IsConst() {
+		t.Fatalf("NewConst() produced %#v at ID %d, want int64 constant 42", value, valueID)
+	}
+	nilID := function.NewConst(nil, types.NewPointer(types.Typ[types.Int]))
+	if value := function.Value(nilID); value == nil || !value.IsNil() {
+		t.Fatal("NewConst(nil) did not preserve the typed nil constant")
+	}
+}
+
+func TestSourcePackageFileGoVersion(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "sample.go", "package sample\nfunc F() {}\n", 0)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	sp := &SourcePackage{
+		PkgPath:      "example.com/sample",
+		Name:         "sample",
+		Fset:         fset,
+		Syntax:       []*ast.File{file},
+		FileVersions: map[*ast.File]string{file: "go1.26"},
+		Root:         true,
+	}
+	if v, ok := sp.FileGoVersion(file); !ok || v != "go1.26" {
+		t.Fatalf("FileGoVersion = (%q, %v), want (go1.26, true)", v, ok)
+	}
+	if v, ok := sp.FileGoVersionForNode(file.Decls[0]); !ok || v != "go1.26" {
+		t.Fatalf("FileGoVersionForNode = (%q, %v), want (go1.26, true)", v, ok)
+	}
+	var nilSP *SourcePackage
+	if _, ok := nilSP.FileGoVersion(file); ok {
+		t.Fatal("nil SourcePackage.FileGoVersion returned ok=true")
+	}
+}
+
+func TestFormatAndVerifyModule(t *testing.T) {
+	fn := &Func{
+		ID:      0,
+		Name:    "Add",
+		PkgPath: "example.com/pkg",
+		Values:  []*Value{nil},
+	}
+	p0 := &Value{ID: 1, Kind: ValParam, Name: "a", Type: types.Typ[types.Uint64], Function: fn, Index: 0}
+	p1 := &Value{ID: 2, Kind: ValParam, Name: "b", Type: types.Typ[types.Uint64], Function: fn, Index: 1}
+	fn.Params = []ValueID{1, 2}
+	fn.Values = append(fn.Values, p0, p1)
+
+	blk := &Block{Function: fn, Index: 0}
+	blk.SetDomInterval(1, 2)
+	addInst := &Inst{
+		ID:        3,
+		Operation: OpBinOp,
+		Token:     token.ADD,
+		Args:      []ValueID{1, 2},
+		Type:      types.Typ[types.Uint64],
+		Block:     blk,
+	}
+	addVal := &Value{ID: 3, Kind: ValInstr, Name: "sum", Type: types.Typ[types.Uint64], Function: fn, Def: addInst}
+	fn.Values = append(fn.Values, addVal)
+	retInst := &Inst{
+		Operation: OpReturn,
+		Args:      []ValueID{3},
+		Block:     blk,
+	}
+	p0.Users = []*Inst{addInst}
+	p1.Users = []*Inst{addInst}
+	addVal.Users = []*Inst{retInst}
+	blk.Instructions = []*Inst{addInst, retInst}
+	fn.Blocks = []*Block{blk}
+
+	mod := &Module{Entry: fn, Functions: []*Func{fn}}
+	if err := VerifyModule(mod); err != nil {
+		t.Fatalf("VerifyModule(valid) failed: %v", err)
+	}
+	if err := mod.Verify(); err != nil {
+		t.Fatalf("Module.Verify(valid) failed: %v", err)
+	}
+
+	got := FormatModule(mod)
+	for _, want := range []string{"func example.com/pkg.Add(a uint64, b uint64)", "b0:", "sum = binop + a, b", "return sum"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("FormatModule output missing %q:\n%s", want, got)
+		}
+	}
+
+	// Negative case: drop a user edge and verify VerifyModule rejects it.
+	p0.Users = nil
+	if err := VerifyModule(mod); err == nil {
+		t.Fatal("VerifyModule accepted missing value user edge")
+	}
+	p0.Users = []*Inst{addInst}
+
+	// Negative case: nil call edge rejected.
+	mod.CallEdges = []*CallEdge{nil}
+	if err := VerifyModule(mod); err == nil {
+		t.Fatal("VerifyModule accepted nil call edge")
 	}
 }

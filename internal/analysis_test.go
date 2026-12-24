@@ -220,8 +220,8 @@ func TestMemoryRegionResolverTracksBuiltinNewAsStackStorage(t *testing.T) {
 	if allocation == NoValue {
 		t.Fatal("IR entry has no new(uint32) allocation")
 	}
-	resolver := memoryRegionResolver{module: module, sizes: function.Source.TypesSizes}
-	ref := resolver.referenceIR(function, allocation)
+	resolver := memoryRegionResolver{Module: module, Sizes: function.Source.TypesSizes}
+	ref := resolver.Reference(function, allocation)
 	if ref.Unknown || len(ref.Regions) != 1 || ref.Regions[0].Kind != RegionStack ||
 		ref.Regions[0].FunctionIR != function || ref.Regions[0].OwnerID != allocation {
 		t.Fatalf("new(expr) memory region = %+v, want its own stack region", ref)
@@ -312,7 +312,7 @@ func TestIRTracksInterproceduralPointerWritesAndClosureCaptures(t *testing.T) {
 			t.Errorf("%s effect summary does not report a write through parameter 0", name)
 		}
 	}
-	parameterRef := (memoryRegionResolver{module: module, sizes: module.Entry.Source.TypesSizes}).referenceIR(writerIR, writerIR.Params[0])
+	parameterRef := (memoryRegionResolver{Module: module, Sizes: module.Entry.Source.TypesSizes}).Reference(writerIR, writerIR.Params[0])
 	if parameterRef.Lifetime.Kind != LifetimeBorrowed || !parameterRef.Mutable || !parameterRef.Nullable || parameterRef.Alignment != 4 {
 		t.Errorf("pointer parameter metadata = %+v, want borrowed, mutable, nullable, 4-byte aligned storage", parameterRef)
 	}
@@ -376,8 +376,8 @@ func TestIRTracksInterproceduralPointerWritesAndClosureCaptures(t *testing.T) {
 	if launch == nil || len(launch.Arguments) != 1 {
 		t.Fatalf("entry IR lacks the forwarded slice call: %v", launch)
 	}
-	resolver := memoryRegionResolver{module: sliceModule, sizes: entryIR.Source.TypesSizes}
-	argumentRef := resolver.referenceIR(entryIR, launch.Arguments[0])
+	resolver := memoryRegionResolver{Module: sliceModule, Sizes: entryIR.Source.TypesSizes}
+	argumentRef := resolver.Reference(entryIR, launch.Arguments[0])
 	var backing ValueID
 	for _, region := range argumentRef.Regions {
 		if region.Kind == RegionStack && region.FunctionIR == entryIR {

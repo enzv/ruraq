@@ -1360,8 +1360,8 @@ func (b *backend) lowerIndirectResultsIR(results []ValueID) error {
 	if err != nil {
 		return err
 	}
-	if len(results) != len(layout.offsets) {
-		return FormatError("subprogram returned %d values for an ABI with %d result fields", len(results), len(layout.offsets))
+	if len(results) != len(layout.Offsets) {
+		return FormatError("subprogram returned %d values for an ABI with %d result fields", len(results), len(layout.Offsets))
 	}
 	for index, id := range results {
 		value := b.irValue(id)
@@ -1372,12 +1372,12 @@ func (b *backend) lowerIndirectResultsIR(results []ValueID) error {
 		if !isScalar(resultType) && !isAggregateType(resultType) && !isErrorType(resultType) {
 			return FormatError("subprogram result %d has no supported memory representation", index+1)
 		}
-		if layout.offsets[index] < 0 || layout.offsets[index] > math.MaxInt16 {
+		if layout.Offsets[index] < 0 || layout.Offsets[index] > math.MaxInt16 {
 			return FormatError("subprogram result %d exceeds the stack addressing range", index+1)
 		}
 		b.emit(asm.LoadMem(asm.R2, asm.R10, b.resultPointer, asm.DWord))
-		if layout.offsets[index] != 0 {
-			b.emit(asm.Add.Imm(asm.R2, int32(layout.offsets[index])))
+		if layout.Offsets[index] != 0 {
+			b.emit(asm.Add.Imm(asm.R2, int32(layout.Offsets[index])))
 		}
 		if isAggregateType(resultType) {
 			if value.IsNil() {
@@ -1449,7 +1449,7 @@ func (b *backend) lowerSubprogramResultExtractIR(extract, call *InstructionIR) e
 		b.emit(asm.StoreMem(asm.R10, lengthOffset, asm.R0, asm.DWord))
 		return nil
 	}
-	fieldOffset := layout.offsets[extract.FieldIdx]
+	fieldOffset := layout.Offsets[extract.FieldIdx]
 	if fieldOffset < 0 || fieldOffset > math.MaxInt16 {
 		return FormatError("subprogram result field exceeds the stack addressing range")
 	}
@@ -3174,7 +3174,7 @@ func callUsesBoundedNonRetainingSliceIR(call *InstructionIR, value *ValueIR, ana
 	if !usedAsArgument {
 		return false
 	}
-	if call.Call.StaticResolution.contract != exactContractByteAlgLeaf {
+	if call.Call.StaticResolution.Contract != exactContractByteAlgLeaf {
 		// hash/fnv.Write consumes its byte slice synchronously. Its exact call
 		// shape and bounded input are checked by validateHasher.
 		if fnvReceiver(call) == nil || call.Call.Method == nil || call.Call.Method.Name() != "Write" ||

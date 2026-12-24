@@ -858,10 +858,11 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 }
 
 func validatePlannedKernelCallContextIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, contract programContract, fset *token.FileSet) error {
-	if module == nil || module.Ownership == nil || function == nil || instruction == nil {
+	ownership := moduleOwnership(module)
+	if ownership == nil || function == nil || instruction == nil {
 		return nil
 	}
-	plan := module.Ownership.FunctionIRs[function]
+	plan := ownership.FunctionIRs[function]
 	if plan == nil {
 		return nil
 	}
@@ -2477,8 +2478,8 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	if err := validateSemanticKernelSocketExecutionIR(callee, packagePath, contract, module); err != nil {
 		return wrapSemanticError(fset, instruction.Position, rejectTarget, err)
 	}
-	if module != nil && module.Ownership != nil {
-		if ownership := module.Ownership.FunctionIRs[function]; ownership != nil {
+	if ownership := moduleOwnership(module); ownership != nil {
+		if ownership := ownership.FunctionIRs[function]; ownership != nil {
 			if planned, ok := ownership.call(instruction); ok && planned.Kind == dynamicObjectFileReadAt &&
 				planned.Kfunc == "bpf_dynptr_from_xdp" && isObjectReaderAt(objectCalleeForCall(module, function, instruction), packagePath) {
 				return nil
@@ -2523,7 +2524,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		}
 		return nil
 	}
-	if call.StaticResolution.contract == exactContractTaskIdentity {
+	if call.StaticResolution.Contract == exactContractTaskIdentity {
 		if helperContract, ok := resolveTaskIdentityCallIR(call.StaticExt); ok {
 			if !taskIdentityAdmittedInContract(contract) {
 				return semanticError(fset, instruction.Position, rejectTarget,
@@ -2786,8 +2787,8 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			taskOwnershipKfuncIR(callee, packagePath) != "" || func() bool { _, ok := effectKernelCallIR(external, packagePath); return ok }() {
 			return nil
 		}
-		if call.StaticResolution.kind == callResolveUnavailableExternal && call.StaticResolution.reason != "" {
-			return semanticError(fset, instruction.Position, rejectRuntime, call.StaticResolution.reason)
+		if call.StaticResolution.Kind == callResolveUnavailableExternal && call.StaticResolution.Reason != "" {
+			return semanticError(fset, instruction.Position, rejectRuntime, call.StaticResolution.Reason)
 		}
 		return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("%s.%s has no IR semantic validator", external.PkgPath, external.Name))
 	}
@@ -2813,8 +2814,8 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 		}
 		if len(seen) == 0 {
-			if module != nil && module.Ownership != nil {
-				if plan := module.Ownership.FunctionIRs[function]; plan != nil {
+			if ownership := moduleOwnership(module); ownership != nil {
+				if plan := ownership.FunctionIRs[function]; plan != nil {
 					if _, handled := plan.call(instruction); handled {
 						return nil
 					}
@@ -3663,7 +3664,7 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 		return function.Value(call.Args[index])
 	}
 
-	switch call.StaticResolution.contract {
+	switch call.StaticResolution.Contract {
 	case exactContractSlog:
 		if isSlogAttrConstructorIR(external) {
 			return true, rejectProof, nil

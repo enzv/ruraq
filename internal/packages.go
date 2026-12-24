@@ -33,6 +33,8 @@ import (
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
+
+	"ruraq.dev/internal/mir"
 )
 
 // ssaFunctionPackagePath is used only while loading or walking frontend
@@ -297,123 +299,6 @@ func (h *hydrationState) hydratePackage(pkgPath string) (*sourcePackage, *ssa.Pa
 	h.ssaPkgs[pkgPath] = ssaPkg
 	h.sources[pkgPath] = srcPkg
 	return srcPkg, ssaPkg, nil
-}
-
-func sameHydratedPkg(a, b *types.Package) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return a.Path() == b.Path()
-}
-
-func sameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	a, b = types.Unalias(a), types.Unalias(b)
-	if types.Identical(a, b) {
-		return true
-	}
-	key := [2]types.Type{a, b}
-	if seen[key] {
-		return true
-	}
-	seen[key] = true
-	switch ta := a.(type) {
-	case *types.Named:
-		tb, ok := b.(*types.Named)
-		if !ok || ta.Obj() == nil || tb.Obj() == nil {
-			return false
-		}
-		if ta.Obj().Name() != tb.Obj().Name() || !sameHydratedPkg(ta.Obj().Pkg(), tb.Obj().Pkg()) {
-			return false
-		}
-		argsA, argsB := ta.TypeArgs(), tb.TypeArgs()
-		if argsA.Len() != argsB.Len() {
-			return false
-		}
-		for i := range argsA.Len() {
-			if !sameHydratedType(argsA.At(i), argsB.At(i), seen) {
-				return false
-			}
-		}
-		return sameHydratedType(ta.Underlying(), tb.Underlying(), seen)
-	case *types.Pointer:
-		tb, ok := b.(*types.Pointer)
-		return ok && sameHydratedType(ta.Elem(), tb.Elem(), seen)
-	case *types.Slice:
-		tb, ok := b.(*types.Slice)
-		return ok && sameHydratedType(ta.Elem(), tb.Elem(), seen)
-	case *types.Array:
-		tb, ok := b.(*types.Array)
-		return ok && ta.Len() == tb.Len() && sameHydratedType(ta.Elem(), tb.Elem(), seen)
-	case *types.Map:
-		tb, ok := b.(*types.Map)
-		return ok && sameHydratedType(ta.Key(), tb.Key(), seen) && sameHydratedType(ta.Elem(), tb.Elem(), seen)
-	case *types.Chan:
-		tb, ok := b.(*types.Chan)
-		return ok && ta.Dir() == tb.Dir() && sameHydratedType(ta.Elem(), tb.Elem(), seen)
-	case *types.Tuple:
-		tb, ok := b.(*types.Tuple)
-		if !ok || ta.Len() != tb.Len() {
-			return false
-		}
-		for i := range ta.Len() {
-			if !sameHydratedType(ta.At(i).Type(), tb.At(i).Type(), seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Signature:
-		tb, ok := b.(*types.Signature)
-		if !ok || ta.Variadic() != tb.Variadic() {
-			return false
-		}
-		if (ta.Recv() == nil) != (tb.Recv() == nil) {
-			return false
-		}
-		if ta.Recv() != nil && !sameHydratedType(ta.Recv().Type(), tb.Recv().Type(), seen) {
-			return false
-		}
-		return sameHydratedType(ta.Params(), tb.Params(), seen) && sameHydratedType(ta.Results(), tb.Results(), seen)
-	case *types.Struct:
-		tb, ok := b.(*types.Struct)
-		if !ok || ta.NumFields() != tb.NumFields() {
-			return false
-		}
-		for i := range ta.NumFields() {
-			fa, fb := ta.Field(i), tb.Field(i)
-			if fa.Name() != fb.Name() || fa.Embedded() != fb.Embedded() || ta.Tag(i) != tb.Tag(i) {
-				return false
-			}
-			if !sameHydratedType(fa.Type(), fb.Type(), seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Interface:
-		tb, ok := b.(*types.Interface)
-		if !ok || ta.NumMethods() != tb.NumMethods() {
-			return false
-		}
-		for i := range ta.NumMethods() {
-			ma, mb := ta.Method(i), tb.Method(i)
-			if ma.Name() != mb.Name() || !sameHydratedType(ma.Type(), mb.Type(), seen) {
-				return false
-			}
-		}
-		return true
-	case *types.TypeParam:
-		tb, ok := b.(*types.TypeParam)
-		return ok && ta.Index() == tb.Index()
-	}
-	return false
 }
 
 func sameHydratedSignature(a, b *types.Signature) bool {
@@ -843,7 +728,7 @@ func bindFrontendModulePlansIR(module *ModuleIR, builder *moduleIRBuilder, plann
 			for _, instruction := range block.Instrs {
 				call, ok := instruction.(*ssa.Call)
 				if ok {
-					if plan, planned := planning.boundedRecursion[call]; planned && len(plan.results) != 0 {
+					if plan, planned := planning.boundedRecursion[call]; planned && len(plan.Results) != 0 {
 						value := owner.Value(builder.valueID(owner, call))
 						if value == nil || value.Def == nil {
 							return FormatError("ruraq: recursive call in %s has no MIR instruction", owner.RelName)
@@ -854,11 +739,11 @@ func bindFrontendModulePlansIR(module *ModuleIR, builder *moduleIRBuilder, plann
 							owner.BoundedRecursionIR = make(map[*InstructionIR]boundedRecursiveCall)
 						}
 						owner.BoundedRecursionIR[callIR] = plan
-						maximum := plan.minInput + int64(len(plan.results)-1)
+						maximum := plan.MinInput + int64(len(plan.Results)-1)
 						module.Proofs = append(module.Proofs, ProofWitness{
 							Rule: ProofBoundedResource, Function: qualifiedFunctionIR(owner),
 							Position: callIR.Position, Subject: "bounded recursive call",
-							Reason: fmt.Sprintf("argument range [%d, %d] was exhaustively evaluated; maximum recursive depth is %d and the call expands to %d finite cases", plan.minInput, maximum, plan.maxDepth, len(plan.results)),
+							Reason: fmt.Sprintf("argument range [%d, %d] was exhaustively evaluated; maximum recursive depth is %d and the call expands to %d finite cases", plan.MinInput, maximum, plan.MaxDepth, len(plan.Results)),
 						})
 					}
 					if call.Call.IsInvoke() {
@@ -1003,7 +888,10 @@ func qualifiedFunctionWithSourcesIR(function *FunctionIR, packageSources sourceP
 	if function == nil {
 		return "<unknown function>"
 	}
-	source := function.Source
+	var source *sourcePackage
+	if function.Source != nil && function.Source.Types != nil {
+		source = packageSources[function.Source.Types]
+	}
 	if source == nil {
 		return qualifiedFunctionIR(function)
 	}
@@ -1700,6 +1588,37 @@ type sourcePackage struct {
 	moduleGoVersion string
 	fileVersions    map[*ast.File]string
 	root            bool
+	mirPkg          *mir.SourcePackage
+}
+
+func (source *sourcePackage) mirSource() *mir.SourcePackage {
+	if source == nil {
+		return nil
+	}
+	if source.mirPkg != nil {
+		return source.mirPkg
+	}
+	sp := &mir.SourcePackage{
+		ModuleGoVersion: source.moduleGoVersion,
+		FileVersions:    source.fileVersions,
+		Root:            source.root,
+	}
+	if source.Package != nil {
+		sp.PkgPath = source.PkgPath
+		sp.Name = source.Name
+		if len(source.CompiledGoFiles) != 0 {
+			sp.GoFiles = source.CompiledGoFiles
+		} else {
+			sp.GoFiles = source.GoFiles
+		}
+		sp.Fset = source.Fset
+		sp.Syntax = source.Syntax
+		sp.Types = source.Types
+		sp.TypesInfo = source.TypesInfo
+		sp.TypesSizes = source.TypesSizes
+	}
+	source.mirPkg = sp
+	return sp
 }
 
 type sourcePackageMap map[*types.Package]*sourcePackage
@@ -1741,18 +1660,6 @@ func (source *sourcePackage) fileGoVersion(file *ast.File) (string, bool) {
 	}
 	version, ok := source.fileVersions[file]
 	return version, ok
-}
-
-func (source *sourcePackage) fileGoVersionForNode(node ast.Node) (string, bool) {
-	if source == nil || node == nil || !node.Pos().IsValid() || !node.End().IsValid() {
-		return "", false
-	}
-	for _, file := range source.Syntax {
-		if node.Pos() >= file.Pos() && node.End() <= file.End() {
-			return source.fileGoVersion(file)
-		}
-	}
-	return "", false
 }
 
 func functionSyntax(function *ssa.Function) ast.Node {
@@ -1816,7 +1723,7 @@ func compilationSourceFilesIR(functions []*FunctionIR, sourceRoot string) []stri
 		if source == nil {
 			continue
 		}
-		for _, path := range source.CompiledGoFiles {
+		for _, path := range source.GoFiles {
 			add(path)
 		}
 	}
@@ -3263,7 +3170,7 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 		return nil, err
 	}
 	includeBTF := opts.EnableBTF || opts.EnableCORE
-	hostBTFLoader := &kernelBTFLoader{explicit: opts.KernelBTF}
+	hostBTFLoader := &kernelBTFLoader{Explicit: opts.KernelBTF}
 	moduleBTFCache := make(map[string]*kernelBTFLoader)
 	compiled := make([]CompiledPackage, 0, len(loaded))
 	totalObjects := 0
@@ -3278,7 +3185,7 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 			} else {
 				defaultBTFPath := filepath.Join(pkg.root.Module.Dir, "vmlinux.btf")
 				if info, statErr := os.Stat(defaultBTFPath); statErr == nil && !info.IsDir() {
-					pkgBTFLoader = &kernelBTFLoader{path: defaultBTFPath}
+					pkgBTFLoader = &kernelBTFLoader{Path: defaultBTFPath}
 				}
 				moduleBTFCache[pkg.root.Module.Dir] = pkgBTFLoader
 			}
@@ -9754,7 +9661,7 @@ func (compiler *Compiler) reachableFunctionsWithPlanning(entry *ssa.Function, ru
 						continue
 					}
 					calleeExternal := externalFunctionIR(callee)
-					if !resolveCallTarget(calleeExternal, ruraqPackagePath, true).visitsBody() {
+					if !resolveCallTarget(calleeExternal, ruraqPackagePath, true).VisitsBody() {
 						continue
 					}
 					fset := functionPackage.Fset

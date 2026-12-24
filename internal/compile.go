@@ -152,6 +152,7 @@ import (
 	"go/types"
 	logslog "log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -550,7 +551,7 @@ func (compiler *Compiler) compileProgramObject(path, entry string, contract prog
 	}
 	includeBTF := opts.EnableBTF || opts.EnableCORE
 	contract.kernelBTF = opts.KernelBTF
-	contract.btfLoader = &kernelBTFLoader{explicit: opts.KernelBTF}
+	contract.btfLoader = &kernelBTFLoader{Explicit: opts.KernelBTF}
 	result, err := compiler.compile(CompileRequest{
 		Path:           path,
 		Entry:          entry,
@@ -1103,7 +1104,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if contract.kernelBTF != nil {
 			refBTF = contract.kernelBTF
 		} else if contract.btfLoader != nil {
-			refBTF, err = contract.btfLoader.load()
+			refBTF, err = contract.btfLoader.Load()
 			if err != nil {
 				return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
 			}
@@ -1231,7 +1232,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, wrapSourceError(functionPackage.Fset, functionIR.Pos, err))
 		}
 		if syntax, ok := functionIR.Syntax.(*ast.FuncDecl); ok {
-			if _, ok := functionPackage.fileGoVersionForNode(syntax); !ok {
+			if _, ok := functionPackage.FileGoVersionForNode(syntax); !ok {
 				return nil, FormatError("ruraq: Go file version for %s is unavailable", qualifiedFunctionWithSourcesIR(functionIR, packageSources, compiler.sourcePackagePath))
 			}
 			if err := validateSourceBodyIR(functionPackage.Fset, syntax, functionPackage.TypesInfo, functionIR); err != nil {
@@ -3311,16 +3312,6 @@ type structOpsMemberBinding struct {
 	pos       token.Pos
 }
 
-type mapDirectiveBinding struct {
-	varObj *types.Var
-	lru    bool
-	perCPU bool
-	queue  bool
-	perf   bool
-	bloom  bool
-	pos    token.Pos
-}
-
 type packageDirectives struct {
 	entries          map[*types.Func]directiveBinding
 	exports          map[*types.Func]exportBinding
@@ -3636,10 +3627,10 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 					if err != nil {
 						return result, err
 					}
-					if _, exists := result.mapDirectives[binding.varObj]; exists {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.varObj.Name()))
+					if _, exists := result.mapDirectives[binding.VarObj]; exists {
+						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.VarObj.Name()))
 					}
-					result.mapDirectives[binding.varObj] = binding
+					result.mapDirectives[binding.VarObj] = binding
 					continue
 				}
 
@@ -3899,34 +3890,34 @@ func parseMapDirective(
 	if len(args) != 1 || args[0].Arg == "" {
 		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom)")
 	}
-	binding := mapDirectiveBinding{varObj: varObj, pos: pos}
+	binding := mapDirectiveBinding{VarObj: varObj, Pos: pos}
 	for _, tokenStr := range strings.Split(args[0].Arg, ",") {
 		switch {
 		case tokenStr == "lru":
-			if binding.lru {
+			if binding.LRU {
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"lru\"")
 			}
-			binding.lru = true
+			binding.LRU = true
 		case tokenStr == "percpu":
-			if binding.perCPU {
+			if binding.PerCPU {
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"percpu\"")
 			}
-			binding.perCPU = true
+			binding.PerCPU = true
 		case tokenStr == "queue":
-			if binding.queue {
+			if binding.Queue {
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"queue\"")
 			}
-			binding.queue = true
+			binding.Queue = true
 		case tokenStr == "perf":
-			if binding.perf {
+			if binding.Perf {
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"perf\"")
 			}
-			binding.perf = true
+			binding.Perf = true
 		case tokenStr == "bloom":
-			if binding.bloom {
+			if binding.Bloom {
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"bloom\"")
 			}
-			binding.bloom = true
+			binding.Bloom = true
 		case strings.HasPrefix(tokenStr, "max="):
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> is not supported; declare capacity in Go syntax with make(..., N) or [N]T")
 		default:
@@ -3938,11 +3929,11 @@ func parseMapDirective(
 	typ := types.Unalias(varObj.Type())
 	switch u := typ.(type) {
 	case *types.Map:
-		if binding.queue || binding.perf {
+		if binding.Queue || binding.Perf {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map queue and perf are only valid on channel declarations")
 		}
-		if binding.bloom {
-			if binding.lru || binding.perCPU {
+		if binding.Bloom {
+			if binding.LRU || binding.PerCPU {
 				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map bloom cannot be combined with lru or percpu")
 			}
 			if !isEmptyStructType(u.Elem()) {
@@ -3965,7 +3956,7 @@ func parseMapDirective(
 		if u.Len() <= 0 {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a positive-length array")
 		}
-		if binding.lru || binding.queue || binding.perf || binding.bloom {
+		if binding.LRU || binding.Queue || binding.Perf || binding.Bloom {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map only percpu is supported on array maps")
 		}
 		elem := types.Unalias(u.Elem())
@@ -3979,10 +3970,10 @@ func parseMapDirective(
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on redirection arrays")
 		}
 	case *types.Chan:
-		if binding.lru || binding.perCPU || binding.bloom {
+		if binding.LRU || binding.PerCPU || binding.Bloom {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru, percpu, and bloom are not supported on channels")
 		}
-		if binding.queue && binding.perf {
+		if binding.Queue && binding.Perf {
 			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map queue and perf cannot be combined")
 		}
 		if u.Dir() == types.RecvOnly {
@@ -4039,10 +4030,10 @@ func collectPackageMapDirectives(pkg *sourcePackage, ruraqPackagePath string) (m
 				if err != nil {
 					return nil, err
 				}
-				if _, exists := result[binding.varObj]; exists {
-					return nil, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.varObj.Name()))
+				if _, exists := result[binding.VarObj]; exists {
+					return nil, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.VarObj.Name()))
 				}
-				result[binding.varObj] = binding
+				result[binding.VarObj] = binding
 			}
 		}
 	}
@@ -4357,4 +4348,407 @@ func entryContext(function *types.Func, sourcePackagePath string) string {
 		return "Tracing"
 	}
 	return ""
+}
+
+func (contract *programContract) ensureKernelBTF() (*btf.Spec, error) {
+	if contract.kernelBTF != nil {
+		return contract.kernelBTF, nil
+	}
+	spec, err := contract.btfLoader.Load()
+	if err != nil {
+		return nil, err
+	}
+	contract.kernelBTF = spec
+	return spec, nil
+}
+
+func (contract *programContract) resolveEntryABI() error {
+	if contract.contextBTF != "" {
+		return contract.resolveBTFContextABI()
+	}
+	if !contract.trampoline && contract.kind != ebpf.Extension {
+		return nil
+	}
+	if _, err := contract.ensureKernelBTF(); err != nil {
+		return err
+	}
+	if contract.kind == ebpf.StructOps {
+		return contract.resolveStructOpsABI()
+	}
+	target := contract.attachTo
+	var proto *btf.FuncProto
+	if contract.id == contractBTFTracepoint {
+		btfName := "btf_trace_" + target
+		typ, err := contract.kernelBTF.AnyTypeByName(btfName)
+		if err != nil {
+			return WrapError("ruraq: resolve BTF "+contract.name+" target "+btfName, err)
+		}
+		ptr, ok := btf.UnderlyingType(typ).(*btf.Pointer)
+		if !ok {
+			return FormatError("ruraq: BTF tracepoint %q (%s) is not a function pointer", target, btfName)
+		}
+		fp, ok := btf.UnderlyingType(ptr.Target).(*btf.FuncProto)
+		if !ok {
+			return FormatError("ruraq: BTF tracepoint %q (%s) has no function prototype", target, btfName)
+		}
+		// Strip the leading synthetic `void *__data` parameter.
+		trimmed := *fp
+		if len(trimmed.Params) > 0 {
+			trimmed.Params = trimmed.Params[1:]
+		}
+		proto = &trimmed
+	} else {
+		if contract.kind == ebpf.LSM {
+			target = "bpf_lsm_" + target
+		}
+		var function *btf.Func
+		if err := contract.kernelBTF.TypeByName(target, &function); err != nil {
+			return WrapError("ruraq: resolve BTF "+contract.name+" target "+target, err)
+		}
+		var ok bool
+		proto, ok = btf.UnderlyingType(function.Type).(*btf.FuncProto)
+		if !ok {
+			return FormatError("ruraq: %s target %q has no BTF function prototype", contract.name, target)
+		}
+		if contract.kind == ebpf.Extension {
+			if function.Linkage != btf.GlobalFunc {
+				return FormatError("ruraq: replacement target %q must be a global BPF function", contract.attachTo)
+			}
+			if trampolineBasicKind(proto.Return) != contract.result {
+				return FormatError("ruraq: replacement target %q must return %s", contract.attachTo, types.Typ[contract.result])
+			}
+			if len(proto.Params) > len(currentBPF.Subprogram.ArgumentRegisters) {
+				return FormatError("ruraq: replacement target %q exceeds the BPF register argument limit", contract.attachTo)
+			}
+		}
+	}
+	contract.btfProto = proto
+	arguments := make([]btf.Type, 0, len(proto.Params)+1)
+	for _, parameter := range proto.Params {
+		arguments = append(arguments, parameter.Type)
+	}
+	if contract.attachType == ebpf.AttachLSMMac {
+		if trampolineBasicKind(proto.Return) != types.Int32 {
+			return FormatError("ruraq: LSM hook %q must return int32", contract.attachTo)
+		}
+		// The MAC trampoline adds the previous decision after the hook
+		// arguments. A hook's reference BTF excludes this synthetic slot.
+		arguments = append(arguments, proto.Return)
+	} else if contract.attachType == ebpf.AttachTraceFExit {
+		if _, void := btf.UnderlyingType(proto.Return).(*btf.Void); !void {
+			arguments = append(arguments, proto.Return)
+		}
+	}
+	if len(arguments) > math.MaxInt16/trampolineSlotSize+1 {
+		return FormatError("ruraq: %s target %q exceeds the BPF argument offset range", contract.name, target)
+	}
+	contract.entryABI = make([]types.BasicKind, len(arguments))
+	for index, argument := range arguments {
+		contract.entryABI[index] = trampolineBasicKind(argument)
+	}
+	return nil
+}
+
+func (contract *programContract) resolveStructOpsABI() error {
+	typeName, memberName, ok := strings.Cut(contract.attachTo, ":")
+	if !ok || typeName == "" || memberName == "" {
+		return FormatError("ruraq: struct_ops target must identify an operations type and callback member")
+	}
+	var operations *btf.Struct
+	if err := contract.kernelBTF.TypeByName(typeName, &operations); err != nil {
+		return WrapError("ruraq: resolve struct_ops type "+typeName, err)
+	}
+	index := slices.IndexFunc(operations.Members, func(member btf.Member) bool {
+		return member.Name == memberName
+	})
+	if index < 0 {
+		return FormatError("ruraq: struct_ops target %q has no callback %q", typeName, memberName)
+	}
+	member := operations.Members[index]
+	const pointerSize = 8
+	if member.BitfieldSize != 0 || member.Offset%(pointerSize*8) != 0 ||
+		operations.Size < pointerSize || member.Offset.Bytes() > operations.Size-pointerSize {
+		return FormatError("ruraq: struct_ops callback %q lies outside an aligned pointer slot", contract.attachTo)
+	}
+	pointer, ok := btf.As[*btf.Pointer](member.Type)
+	if !ok {
+		return FormatError("ruraq: struct_ops member %q must be a function pointer", contract.attachTo)
+	}
+	proto, ok := btf.As[*btf.FuncProto](pointer.Target)
+	if !ok {
+		return FormatError("ruraq: struct_ops callback %q has no function prototype", contract.attachTo)
+	}
+	if _, void := btf.UnderlyingType(proto.Return).(*btf.Void); void {
+		contract.allowVoidReturn = true
+	} else if trampolineBasicKind(proto.Return) != contract.result {
+		return FormatError("ruraq: struct_ops callback %q must return %s", contract.attachTo, types.Typ[contract.result])
+	}
+	contract.btfProto = proto
+	contract.entryABI = make([]types.BasicKind, len(proto.Params))
+	for i, param := range proto.Params {
+		contract.entryABI[i] = trampolineBasicKind(param.Type)
+	}
+	// The loader matches this member by name against the target operations
+	// struct. Its offset in the compact ELF value is independent of that layout.
+	contract.structOps = &btf.Struct{Name: typeName, Size: pointerSize, Members: []btf.Member{
+		{Name: memberName, Type: pointer},
+	}}
+	return nil
+}
+
+func (contract *programContract) resolveBTFContextABI() error {
+	if _, err := contract.ensureKernelBTF(); err != nil {
+		return err
+	}
+	typ, err := contract.kernelBTF.AnyTypeByName(contract.contextBTF)
+	if err != nil {
+		return WrapError("ruraq: resolve BTF context "+contract.contextBTF, err)
+	}
+	context, ok := btf.UnderlyingType(typ).(*btf.Struct)
+	if !ok {
+		return FormatError("ruraq: BTF context %s must denote a struct", contract.contextBTF)
+	}
+	reads := slices.Clone(contract.contextFields)
+	for index, read := range reads {
+		if read.member == "" {
+			continue
+		}
+		indexOfMember := slices.IndexFunc(context.Members, func(member btf.Member) bool {
+			return member.Name == read.member
+		})
+		if indexOfMember < 0 {
+			return FormatError("ruraq: BTF context %s has no %s member", contract.contextBTF, read.member)
+		}
+		member := context.Members[indexOfMember]
+		integer, ok := btf.UnderlyingType(member.Type).(*btf.Int)
+		width := uint32(read.size.Sizeof())
+		if !ok || integer.Encoding != btf.Unsigned || integer.Size != width || member.BitfieldSize != 0 {
+			return FormatError("ruraq: BTF context %s.%s requires an unsigned %d-byte scalar", contract.contextBTF, read.member, width)
+		}
+		offset := member.Offset.Bytes()
+		if member.Offset%btf.Bits(width*8) != 0 || offset > math.MaxInt16 ||
+			offset > context.Size || width > context.Size-offset {
+			return FormatError("ruraq: BTF context %s.%s offset %d bits is outside the aligned BPF load range", contract.contextBTF, read.member, member.Offset)
+		}
+		reads[index].offset = int16(offset)
+	}
+	contract.contextFields = reads
+	return nil
+}
+
+func (contract *programContract) bindEntrySignature(signature *types.Signature, sourcePackagePath string) (*entryABIPlan, error) {
+	if contract.entryABI == nil {
+		return nil, nil
+	}
+	plan := &entryABIPlan{
+		external:      contract.abi,
+		priorVerdict:  -1,
+		variadicIndex: -1,
+		slotCount:     len(contract.entryABI),
+		slotKinds:     slices.Clone(contract.entryABI),
+	}
+
+	if contract.observes() && signature.Results().Len() != 0 {
+		return nil, FormatError("%s entry must have no return value", contract.section)
+	}
+	switch signature.Results().Len() {
+	case 0:
+		if !contract.allowVoidReturn {
+			return nil, FormatError("%s entry must return %s", contract.name, contract.entryResult())
+		}
+		plan.result = returnPlan{voidObserver: true, kind: types.Int32}
+	case 1:
+		if !contract.acceptsResult(signature.Results().At(0).Type(), sourcePackagePath) {
+			return nil, FormatError("%s entry must return %s", contract.name, contract.entryResult())
+		}
+		plan.result = returnPlan{kind: contract.result}
+	default:
+		return nil, FormatError("%s entry must return %s", contract.name, types.Typ[contract.result])
+	}
+
+	paramOffset := 0
+	if signature.Params().Len() > 0 && isContextType(signature.Params().At(0).Type(), sourcePackagePath, "Tracing") {
+		if contract.kind == ebpf.Extension || contract.kind == ebpf.StructOps {
+			return nil, FormatError("%s entry does not accept *ruraq.Tracing", contract.name)
+		}
+		plan.hasContext = true
+		contract.preserveContext = true
+		plan.params = append(plan.params, entryParameter{
+			sourceIndex: 0,
+			slotIndex:   -1,
+			role:        paramRoleContext,
+			location:    locationContextR1,
+			typ:         signature.Params().At(0).Type(),
+		})
+		paramOffset = 1
+	}
+
+	sourceArgCount := signature.Params().Len() - paramOffset
+	btfArgCount := len(contract.entryABI)
+	rawBTFParams := make([]btf.Type, 0, btfArgCount)
+	if contract.btfProto != nil {
+		for _, p := range contract.btfProto.Params {
+			rawBTFParams = append(rawBTFParams, p.Type)
+		}
+		if contract.attachType == ebpf.AttachLSMMac {
+			rawBTFParams = append(rawBTFParams, contract.btfProto.Return)
+		} else if contract.attachType == ebpf.AttachTraceFExit {
+			if _, void := btf.UnderlyingType(contract.btfProto.Return).(*btf.Void); !void {
+				rawBTFParams = append(rawBTFParams, contract.btfProto.Return)
+			}
+		}
+	}
+
+	allowsPrefix := contract.id == contractFentry || contract.id == contractSleepableFentry ||
+		contract.id == contractBTFTracepoint || contract.id == contractFexit || contract.id == contractSleepableFexit
+	allowsVariadic := contract.id == contractFentry || contract.id == contractSleepableFentry ||
+		contract.id == contractBTFTracepoint
+
+	if signature.Variadic() {
+		if !allowsVariadic {
+			return nil, FormatError("%s entry does not support variadic parameters", contract.name)
+		}
+		fixedCount := sourceArgCount - 1
+		if fixedCount > btfArgCount {
+			return nil, FormatError("%s entry for %q has %d fixed arguments, reference has %d", contract.name, contract.attachTo, fixedCount, btfArgCount)
+		}
+		for i := 0; i < fixedCount; i++ {
+			param, err := bindTrampolineParam(contract, paramOffset+i, i, signature.Params().At(paramOffset+i).Type(), rawBTFParams, sourcePackagePath)
+			if err != nil {
+				return nil, err
+			}
+			plan.params = append(plan.params, param)
+		}
+		variadicIdx := paramOffset + fixedCount
+		sliceType, ok := signature.Params().At(variadicIdx).Type().(*types.Slice)
+		if !ok {
+			return nil, FormatError("variadic parameter must be a slice")
+		}
+		elemKind := fixedWidthBasicKind(sliceType.Elem())
+		if elemKind == types.Invalid {
+			return nil, FormatError("%s variadic element type %s is not a supported fixed-width scalar", contract.name, sliceType.Elem())
+		}
+		remaining := btfArgCount - fixedCount
+		for slot := fixedCount; slot < btfArgCount; slot++ {
+			want := contract.entryABI[slot]
+			if want == types.Invalid || want != elemKind {
+				return nil, FormatError("%s variadic parameter expects homogeneous %s tail; slot %d does not match", contract.name, sliceType.Elem(), slot)
+			}
+		}
+		plan.variadicIndex = variadicIdx
+		plan.params = append(plan.params, entryParameter{
+			sourceIndex:   variadicIdx,
+			slotIndex:     fixedCount,
+			role:          paramRoleVariadic,
+			location:      locationTrampolineSlot,
+			typ:           sliceType,
+			basicKind:     elemKind,
+			variadicCount: remaining,
+		})
+		contract.abiPlan = plan
+		return plan, nil
+	}
+
+	if allowsPrefix {
+		if sourceArgCount > btfArgCount {
+			return nil, FormatError("%s entry for %q accepts at most %d BTF arguments; got %d", contract.name, contract.attachTo, btfArgCount, sourceArgCount)
+		}
+	} else if sourceArgCount != btfArgCount {
+		return nil, FormatError("%s entry for %q requires %d BTF arguments", contract.name, contract.attachTo, btfArgCount)
+	}
+
+	for i := 0; i < sourceArgCount; i++ {
+		param, err := bindTrampolineParam(contract, paramOffset+i, i, signature.Params().At(paramOffset+i).Type(), rawBTFParams, sourcePackagePath)
+		if err != nil {
+			return nil, err
+		}
+		if contract.attachType == ebpf.AttachLSMMac && i == btfArgCount-1 {
+			param.role = paramRolePriorVerdict
+			plan.priorVerdict = paramOffset + i
+		} else if contract.attachType == ebpf.AttachTraceFExit && contract.btfProto != nil && i == len(contract.btfProto.Params) {
+			param.role = paramRoleTargetResult
+		}
+		plan.params = append(plan.params, param)
+	}
+
+	contract.abiPlan = plan
+	return plan, nil
+}
+
+func bindTrampolineParam(contract *programContract, sourceIndex, slotIndex int, got types.Type, rawBTFParams []btf.Type, sourcePackagePath string) (entryParameter, error) {
+	loc := locationTrampolineSlot
+	if contract.kind == ebpf.Extension {
+		loc = locationDirectRegister
+	}
+	var refType btf.Type
+	if slotIndex < len(rawBTFParams) {
+		refType = rawBTFParams[slotIndex]
+	}
+	for _, proj := range [...]struct {
+		pkgPath    string
+		goName     string
+		structName string
+	}{
+		{sourcePackagePath, "Task", "task_struct"},
+		{sourcePackagePath, "Socket", "socket"},
+		{"golang.org/x/sys/unix", "RawSockaddr", "sockaddr"},
+		{sourcePackagePath, "BinaryParameters", "linux_binprm"},
+	} {
+		if isNamedPointerType(got, proj.pkgPath, proj.goName) {
+			if refType == nil || !isBTFStructPointerNamed(refType, proj.structName) {
+				return entryParameter{}, FormatError("%s entry for %q argument %d is *%s, but reference BTF is not struct %s *", contract.name, contract.attachTo, slotIndex+1, proj.goName, proj.structName)
+			}
+			return entryParameter{
+				sourceIndex:   sourceIndex,
+				slotIndex:     slotIndex,
+				role:          paramRoleArgument,
+				location:      loc,
+				typ:           got,
+				reference:     refType,
+				kernelPointer: proj.goName,
+				nullable:      true,
+			}, nil
+		}
+	}
+	if rootName, projectionType := kernelTypeRootName(got, sourcePackagePath); projectionType {
+		if refType == nil || !isBTFStructPointerNamed(refType, rootName) {
+			return entryParameter{}, FormatError("%s entry for %q argument %d is a KernelType projection of %s, but reference BTF does not supply struct %s *", contract.name, contract.attachTo, slotIndex+1, rootName, rootName)
+		}
+		sizes := types.SizesFor("gc", "amd64")
+		projection, err := kernelProjectionFromGoType(got, sourcePackagePath, sizes)
+		if err != nil {
+			return entryParameter{}, err
+		}
+		if err := resolveKernelProjectionFromReference(projection, refType); err != nil {
+			return entryParameter{}, err
+		}
+		return entryParameter{
+			sourceIndex:   sourceIndex,
+			slotIndex:     slotIndex,
+			role:          paramRoleArgument,
+			location:      loc,
+			typ:           got,
+			reference:     refType,
+			kernelPointer: projection.GoName,
+			projection:    projection,
+			nullable:      true,
+		}, nil
+	}
+	want := contract.entryABI[slotIndex]
+	if want == types.Invalid {
+		return entryParameter{}, FormatError("ruraq: %s target %q slot %d requires an unsupported BTF argument type", contract.name, contract.attachTo, slotIndex)
+	}
+	gotKind := fixedWidthBasicKind(got)
+	if gotKind != want {
+		return entryParameter{}, FormatError("%s entry for %q argument %d has type %s, want %s", contract.name, contract.attachTo, slotIndex+1, got, types.Typ[want])
+	}
+	return entryParameter{
+		sourceIndex: sourceIndex,
+		slotIndex:   slotIndex,
+		role:        paramRoleArgument,
+		location:    loc,
+		typ:         got,
+		basicKind:   want,
+		reference:   refType,
+	}, nil
 }

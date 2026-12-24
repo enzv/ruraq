@@ -64,8 +64,8 @@ func TestEffectSummariesSubstituteAliasedArgumentsToOneRegion(t *testing.T) {
 	if leftValue == nil || rightValue == nil {
 		t.Fatal("alias fixture operands were not translated to IR")
 	}
-	left := resolver.referenceIR(entry, leftValue.ID)
-	right := resolver.referenceIR(entry, rightValue.ID)
+	left := resolver.Reference(entry, leftValue.ID)
+	right := resolver.Reference(entry, rightValue.ID)
 	if !memoryRefsMayAlias(left, right) {
 		t.Fatalf("two slices of the same backing array were considered disjoint: left=%+v right=%+v", left, right)
 	}
@@ -108,7 +108,7 @@ func TestIntrinsicCopyAndClearExposeTheirMemoryEffects(t *testing.T) {
 				if len(instruction.Call.Args) == 0 {
 					t.Fatalf("%s call has no destination argument", builtin)
 				}
-				destination := resolver.referenceIR(function, instruction.Call.Args[0])
+				destination := resolver.Reference(function, instruction.Call.Args[0])
 				if !effectSummaryHasAccess(effects.WriteAccesses, destination) {
 					t.Fatalf("%s write effects = %+v, want argument 0's complete slice range %+v", builtin, effects.WriteAccesses, destination)
 				}
@@ -116,7 +116,7 @@ func TestIntrinsicCopyAndClearExposeTheirMemoryEffects(t *testing.T) {
 					if len(instruction.Call.Args) != 2 {
 						t.Fatalf("copy call has %d arguments, want 2", len(instruction.Call.Args))
 					}
-					source := resolver.referenceIR(function, instruction.Call.Args[1])
+					source := resolver.Reference(function, instruction.Call.Args[1])
 					if !effectSummaryHasAccess(effects.ReadAccesses, source) {
 						t.Fatalf("copy read effects = %+v, want argument 1's complete slice range %+v", effects.ReadAccesses, source)
 					}

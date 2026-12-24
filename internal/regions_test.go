@@ -15,7 +15,7 @@ func TestMemoryRegionResolverPreservesPhiBackingAndRanges(t *testing.T) {
 			_, ok := underlying.(*types.Pointer)
 			return ok
 		})
-		ref := fixtureMemoryResolver(module).referenceIR(module.Entry, phi)
+		ref := fixtureMemoryResolver(module).Reference(module.Entry, phi)
 		if ref.Unknown || len(ref.Regions) != 2 {
 			t.Fatalf("pointer Phi regions = %+v, unknown=%t; want two closed stack regions", ref.Regions, ref.Unknown)
 		}
@@ -40,7 +40,7 @@ func TestMemoryRegionResolverPreservesPhiBackingAndRanges(t *testing.T) {
 			_, ok := underlying.(*types.Slice)
 			return ok
 		})
-		ref := fixtureMemoryResolver(module).referenceIR(module.Entry, phi)
+		ref := fixtureMemoryResolver(module).Reference(module.Entry, phi)
 		if ref.Unknown || len(ref.Regions) != 1 || ref.Regions[0].Kind != RegionStack {
 			t.Fatalf("shared-backing slice Phi = %+v, unknown=%t; want one known stack region", ref, ref.Unknown)
 		}
@@ -67,7 +67,7 @@ func TestMemoryRegionResolverPreservesNullableMapValueClass(t *testing.T) {
 	if lookup == nil {
 		t.Fatal("UncheckedLookup has no IR Lookup instruction")
 	}
-	ref := fixtureMemoryResolver(module).referenceIR(function, lookup.ID)
+	ref := fixtureMemoryResolver(module).Reference(function, lookup.ID)
 	if ref.Unknown || len(ref.Regions) != 1 || ref.Regions[0].Kind != RegionMapValue {
 		t.Fatalf("Lookup result region = %+v, unknown=%t; want one map-value region", ref.Regions, ref.Unknown)
 	}
@@ -93,7 +93,7 @@ func TestMemoryRegionResolverClassifiesLargeLocalAsScratchpad(t *testing.T) {
 	if allocation == NoValue {
 		t.Fatal("LargeLocalScratchpad has no large local allocation")
 	}
-	ref := fixtureMemoryResolver(module).referenceIR(module.Entry, allocation)
+	ref := fixtureMemoryResolver(module).Reference(module.Entry, allocation)
 	if ref.Unknown || len(ref.Regions) != 1 || ref.Regions[0].Kind != RegionScratchpad {
 		t.Fatalf("large local region = %+v, unknown=%t; want one scratchpad region", ref.Regions, ref.Unknown)
 	}
@@ -119,7 +119,7 @@ func TestMemoryRegionResolverDoesNotRecoverPointerAfterIntegerRoundTrip(t *testi
 	if address == NoValue {
 		t.Fatal("unsafe pointer-roundtrip fixture has no uint32 store")
 	}
-	ref := fixtureMemoryResolver(module).referenceIR(module.Entry, address)
+	ref := fixtureMemoryResolver(module).Reference(module.Entry, address)
 	if !ref.Unknown || len(ref.Regions) != 0 || ref.PointerClass != VerifierUnknownPointer {
 		t.Fatalf("integer-roundtrip pointer provenance = %+v; want unknown without a fabricated verifier pointer", ref)
 	}
@@ -142,7 +142,7 @@ func fixtureMemoryResolver(module *ModuleIR) memoryRegionResolver {
 	if module != nil && module.Entry != nil && module.Entry.Source != nil {
 		sizes = module.Entry.Source.TypesSizes
 	}
-	return memoryRegionResolver{module: module, sizes: sizes}
+	return memoryRegionResolver{Module: module, Sizes: sizes}
 }
 
 func firstPhiOfUnderlying(t *testing.T, function *FunctionIR, match func(types.Type) bool) ValueID {

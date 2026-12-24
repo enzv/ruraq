@@ -717,15 +717,15 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				global.NativeMapKind = ebpf.DevMapHash
 			case isNetConnType(u.Elem()):
 				global.NativeMapKind = ebpf.SockHash
-			case global.MapDirective != nil && global.MapDirective.bloom:
+			case global.MapDirective != nil && global.MapDirective.Bloom:
 				global.NativeMapKind = ebpf.BloomFilter
 			case func() bool { _, ok := types.Unalias(u.Elem()).(*types.Map); return ok }():
 				global.NativeMapKind = ebpf.HashOfMaps
-			case global.MapDirective != nil && global.MapDirective.lru && global.MapDirective.perCPU:
+			case global.MapDirective != nil && global.MapDirective.LRU && global.MapDirective.PerCPU:
 				global.NativeMapKind = ebpf.LRUCPUHash
-			case global.MapDirective != nil && global.MapDirective.lru:
+			case global.MapDirective != nil && global.MapDirective.LRU:
 				global.NativeMapKind = ebpf.LRUHash
-			case global.MapDirective != nil && global.MapDirective.perCPU:
+			case global.MapDirective != nil && global.MapDirective.PerCPU:
 				global.NativeMapKind = ebpf.PerCPUHash
 			default:
 				global.NativeMapKind = ebpf.Hash
@@ -748,7 +748,7 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 			} else if _, ok := elem.(*types.Map); ok {
 				global.NativeMapKind = ebpf.ArrayOfMaps
 			} else if global.MapDirective != nil {
-				if global.MapDirective.perCPU {
+				if global.MapDirective.PerCPU {
 					global.NativeMapKind = ebpf.PerCPUArray
 				} else {
 					global.NativeMapKind = ebpf.Array
@@ -757,9 +757,9 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				global.NativeMapKind = ebpf.Array
 			}
 		case *types.Chan:
-			if global.MapDirective != nil && global.MapDirective.perf {
+			if global.MapDirective != nil && global.MapDirective.Perf {
 				global.NativeMapKind = ebpf.PerfEventArray
-			} else if global.MapDirective != nil && global.MapDirective.queue {
+			} else if global.MapDirective != nil && global.MapDirective.Queue {
 				global.NativeMapKind = ebpf.Queue
 			} else if u.Dir() == types.SendOnly {
 				global.NativeMapKind = ebpf.RingBuf

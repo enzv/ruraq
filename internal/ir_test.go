@@ -5,7 +5,6 @@ package internal
 
 import (
 	"go/ast"
-	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -84,19 +83,6 @@ func TestIRTestsDoNotUseFrontendBridgeFields(t *testing.T) {
 			}
 			return true
 		})
-	}
-}
-
-func TestFunctionIRNewConst(t *testing.T) {
-	function := &FunctionIR{}
-	valueID := function.NewConst(constant.MakeInt64(42), types.Typ[types.Int64])
-	value := function.Value(valueID)
-	if valueID != 1 || value == nil || value.Kind != ValConst || value.Int64() != 42 || !value.IsConst() {
-		t.Fatalf("NewConst() produced %#v at ID %d, want int64 constant 42", value, valueID)
-	}
-	nilID := function.NewConst(nil, types.NewPointer(types.Typ[types.Int]))
-	if value := function.Value(nilID); value == nil || !value.IsNil() {
-		t.Fatal("NewConst(nil) did not preserve the typed nil constant")
 	}
 }
 
@@ -405,7 +391,8 @@ func TestVerifyModuleIRRejectsIncompleteBranchTargets(t *testing.T) {
 
 func TestVerifyModuleIRRejectsUseBeforeDefinition(t *testing.T) {
 	function := &FunctionIR{ID: 0, Name: "invalid", RelName: "invalid", Values: []*ValueIR{nil}}
-	block := &BlockIR{Function: function, Index: 0, domPre: 1, domPost: 2}
+	block := &BlockIR{Function: function, Index: 0}
+	block.SetDomInterval(1, 2)
 	definition := &InstructionIR{ID: 1, Operation: IROpBinOp, Type: types.Typ[types.Int], Block: block}
 	use := &InstructionIR{ID: 2, Args: []ValueID{1}, Operation: IROpBinOp, Type: types.Typ[types.Int], Block: block}
 	function.Values = append(function.Values,

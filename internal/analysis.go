@@ -314,7 +314,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 					report(instruction.Position, FormatError("%s", message))
 				}
 				switch {
-				case (packageName == "os" && call.StaticResolution.contract != exactContractTaskIdentity) || packageName == "fmt" || packageName == "log" || packageName == "net/http" || packageName == "crypto/tls":
+				case (packageName == "os" && call.StaticResolution.Contract != exactContractTaskIdentity) || packageName == "fmt" || packageName == "log" || packageName == "net/http" || packageName == "crypto/tls":
 					report(instruction.Position, FormatError("%s.%s requires userspace", packageName, name))
 				case packageName == "log/slog" && (name == "New" || name == "SetDefault"):
 					report(instruction.Position, FormatError("log/slog.%s requires Go runtime semantics", name))
@@ -322,7 +322,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 					if _, supported := resolveTimeStdlibOperationIR(call.StaticExt); !supported {
 						report(instruction.Position, FormatError("time.%s requires Go runtime semantics because eBPF has no wall-clock calendar semantics", name))
 					}
-				case call.StaticResolution.contract == exactContractNetip && strings.HasPrefix(name, "MustParse"):
+				case call.StaticResolution.Contract == exactContractNetip && strings.HasPrefix(name, "MustParse"):
 					_, err := parseNetipConstantIR(instruction)
 					report(instruction.Position, err)
 				}
@@ -355,11 +355,10 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 }
 
 func analyzerReportLocalResourceAllocationsIR(function *FunctionIR, packagePath string, report func(token.Pos, error)) {
-	if function == nil || function.Object == nil || function.Source == nil || function.Source.Package == nil ||
-		function.Source.Package.TypesInfo == nil {
+	if function == nil || function.Object == nil || function.Source == nil || function.Source.TypesInfo == nil {
 		return
 	}
-	pkg := function.Source.Package
+	pkg := function.Source
 	for _, file := range pkg.Syntax {
 		for _, declaration := range file.Decls {
 			functionDecl, ok := declaration.(*ast.FuncDecl)
@@ -388,10 +387,10 @@ func analyzerReportLocalResourceAllocationsIR(function *FunctionIR, packagePath 
 
 func analyzerUnboundedSlogStringAttributeIR(function *FunctionIR, instruction *InstructionIR) (string, bool) {
 	if function == nil || instruction == nil || instruction.Call == nil || len(instruction.Call.Args) == 0 || instruction.Call.StaticExt == nil ||
-		function.Source == nil || function.Source.Package == nil || function.Source.Package.TypesInfo == nil {
+		function.Source == nil || function.Source.TypesInfo == nil {
 		return "", false
 	}
-	pkg := function.Source.Package
+	pkg := function.Source
 	for _, file := range pkg.Syntax {
 		for _, declaration := range file.Decls {
 			functionDecl, ok := declaration.(*ast.FuncDecl)

@@ -22,13 +22,15 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
+
+	"ruraq.dev/internal/mir"
 )
 
 func TestCompilePerfEventContextABI(t *testing.T) {
 	const source, entry = "testdata/tracepoint.go", "MeasurePerfSample"
-	origHostBTF := hostKernelBTFPath
-	hostKernelBTFPath = filepath.Join(t.TempDir(), "missing-vmlinux")
-	t.Cleanup(func() { hostKernelBTFPath = origHostBTF })
+	origHostBTF := mir.HostKernelBTFPath
+	mir.HostKernelBTFPath = filepath.Join(t.TempDir(), "missing-vmlinux")
+	t.Cleanup(func() { mir.HostKernelBTFPath = origHostBTF })
 	if _, err := testCompileObject(source, entry, ebpf.PerfEvent, &Options{License: "GPL"}); err == nil ||
 		!strings.Contains(err.Error(), "default kernel BTF") || !strings.Contains(err.Error(), "-kernel-btf") {
 		t.Fatalf("perf entry with missing default BTF = %v, want actionable missing-BTF diagnostic", err)
@@ -961,39 +963,39 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 		"fentry.go": "package testpkg\n//ruraq:section fentry/bpf_fentry_test1\nfunc Enter(a int32) {}\n",
 	})
 
-	origHostBTF := hostKernelBTFPath
-	t.Cleanup(func() { hostKernelBTFPath = origHostBTF })
+	origHostBTF := mir.HostKernelBTFPath
+	t.Cleanup(func() { mir.HostKernelBTFPath = origHostBTF })
 
 	// 1. Non-BTF program must compile lazily even when default BTF is missing or corrupt.
 	for _, path := range []string{missingPath, corruptPath} {
-		hostKernelBTFPath = path
+		mir.HostKernelBTFPath = path
 		if _, err := CompilePackageELFs(xdpDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err != nil {
 			t.Fatalf("XDP compile with default BTF %q = %v, want nil (lazy BTF)", path, err)
 		}
 	}
 
 	// 2. BTF-dependent program with missing default BTF produces actionable diagnostic.
-	hostKernelBTFPath = missingPath
+	mir.HostKernelBTFPath = missingPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err == nil ||
 		!strings.Contains(err.Error(), "default kernel BTF") || !strings.Contains(err.Error(), "-kernel-btf") {
 		t.Fatalf("fentry with missing default BTF = %v, want actionable diagnostic", err)
 	}
 
 	// 3. BTF-dependent program with corrupt default BTF produces load diagnostic.
-	hostKernelBTFPath = corruptPath
+	mir.HostKernelBTFPath = corruptPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err == nil ||
 		!strings.Contains(err.Error(), "load kernel BTF") {
 		t.Fatalf("fentry with corrupt default BTF = %v, want load diagnostic", err)
 	}
 
 	// 4. BTF-dependent program succeeds with valid default BTF and no explicit -kernel-btf.
-	hostKernelBTFPath = goodPath
+	mir.HostKernelBTFPath = goodPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err != nil {
 		t.Fatalf("fentry with valid default BTF = %v, want nil", err)
 	}
 
 	// 5. Explicit KernelBTF override takes precedence over an incompatible default BTF.
-	hostKernelBTFPath = badProtoPath
+	mir.HostKernelBTFPath = badProtoPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: goodBTF}); err != nil {
 		t.Fatalf("fentry with explicit KernelBTF override = %v, want nil", err)
 	}

@@ -1335,29 +1335,6 @@ func isCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *function
 	return name == "String" && ok && named.Obj().Name() == "Comm" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == analysis.packagePath
 }
 
-func (call *CallCommonIR) Signature() *types.Signature {
-	if call == nil {
-		return nil
-	}
-	if call.StaticCallee != nil {
-		return call.StaticCallee.Signature
-	}
-	if call.StaticExt != nil {
-		return call.StaticExt.Signature
-	}
-	return nil
-}
-
-func (call *CallCommonIR) ExternalFunction() *ExternalFunc {
-	if call == nil {
-		return nil
-	}
-	if call.StaticExt != nil {
-		return call.StaticExt
-	}
-	return externalFunctionFromIR(call.StaticCallee)
-}
-
 func constantInt64ValueIR(value *ValueIR) (int64, bool) {
 	if value == nil || value.Kind != ValConst || value.Const == nil {
 		return 0, false

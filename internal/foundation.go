@@ -424,7 +424,55 @@ func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder b
 	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }
 
-type memProvenance = mir.MemProvenance
+type (
+	memProvenance = mir.MemProvenance
+	SourcePackage = mir.SourcePackage
+
+	ModuleIR                = mir.Module
+	FunctionIR              = mir.Func
+	BlockIR                 = mir.Block
+	InstructionIR           = mir.Inst
+	ValueIR                 = mir.Value
+	ValueID                 = mir.ValueID
+	ValueKind               = mir.ValueKind
+	GlobalIR                = mir.Global
+	ExternalFunc            = mir.ExternalFunc
+	CallCommonIR            = mir.CallCommon
+	PhiEdgeIR               = mir.PhiEdge
+	SelectDataIR            = mir.SelectData
+	SelectStateIR           = mir.SelectState
+	CallEdgeIR              = mir.CallEdge
+	FunctionParameterPlanIR = mir.FunctionParameterPlan
+	IROperation             = mir.Op
+	CallKind                = mir.CallKind
+	callResolution          = mir.CallResolution
+	ProofRule               = mir.ProofKind
+	ProofWitness            = mir.ProofWitness
+	MemoryAccessMode        = mir.MemoryAccessMode
+	mapDirectiveBinding     = mir.MapDirectiveBinding
+	boundedRecursiveCall    = mir.BoundedRecursiveCall
+	EffectSummary           = mir.EffectSummary
+	EscapeSink              = mir.EscapeSink
+	EscapeFact              = mir.EscapeFact
+	EscapeSummary           = mir.EscapeSummary
+
+	RegionKind         = mir.RegionKind
+	MemoryLifetimeKind = mir.MemoryLifetimeKind
+	MemoryLifetime     = mir.MemoryLifetime
+	irMemoryOwner      = mir.IRMemoryOwner
+	MemoryRegion       = mir.MemoryRegion
+	MemoryRef          = mir.MemoryRef
+	MemoryAccessRange  = mir.MemoryAccessRange
+	MemoryAccess       = mir.MemoryAccess
+	memoryRegionResolver = mir.RegionResolver
+
+	kernelBTFLoader          = mir.KernelBTFLoader
+	ABIKind                  = mir.ABIKind
+	ABIField                 = mir.ABIField
+	ABIFrame                 = mir.ABIFrame
+	CallLayout               = mir.CallLayout
+	subprogramResultLayout   = mir.SubprogramResultLayout
+)
 
 const (
 	regionUnknown = mir.MemUnknown
@@ -435,7 +483,244 @@ const (
 	regionMapVal  = mir.MemMapVal
 	regionStack   = mir.MemStack
 	regionScratch = mir.MemScratch
+
+	NoValue = mir.NoValue
+
+	ValInvalid = mir.ValInvalid
+	ValParam   = mir.ValParam
+	ValFreeVar = mir.ValFreeVar
+	ValConst   = mir.ValConst
+	ValGlobal  = mir.ValGlobal
+	ValFunc    = mir.ValFunc
+	ValBuiltin = mir.ValBuiltin
+	ValInstr   = mir.ValInstr
+
+	IROpUnknown             = mir.OpUnknown
+	IROpAlloc               = mir.OpAlloc
+	IROpPhi                 = mir.OpPhi
+	IROpCall                = mir.OpCall
+	IROpGo                  = mir.OpGo
+	IROpDefer               = mir.OpDefer
+	IROpRunDefers           = mir.OpRunDefers
+	IROpStore               = mir.OpStore
+	IROpUnOp                = mir.OpUnOp
+	IROpBinOp               = mir.OpBinOp
+	IROpConvert             = mir.OpConvert
+	IROpChangeType          = mir.OpChangeType
+	IROpField               = mir.OpField
+	IROpFieldAddr           = mir.OpFieldAddr
+	IROpIndex               = mir.OpIndex
+	IROpIndexAddr           = mir.OpIndexAddr
+	IROpSlice               = mir.OpSlice
+	IROpMakeSlice           = mir.OpMakeSlice
+	IROpMakeMap             = mir.OpMakeMap
+	IROpMakeChan            = mir.OpMakeChan
+	IROpMakeClosure         = mir.OpMakeClosure
+	IROpSend                = mir.OpSend
+	IROpSelect              = mir.OpSelect
+	IROpLookup              = mir.OpLookup
+	IROpMapUpdate           = mir.OpMapUpdate
+	IROpRange               = mir.OpRange
+	IROpNext                = mir.OpNext
+	IROpIf                  = mir.OpIf
+	IROpJump                = mir.OpJump
+	IROpReturn              = mir.OpReturn
+	IROpPanic               = mir.OpPanic
+	IROpExtract             = mir.OpExtract
+	IROpChangeInterface     = mir.OpChangeInterface
+	IROpMakeInterface       = mir.OpMakeInterface
+	IROpTypeAssert          = mir.OpTypeAssert
+	IROpTypeSwitch          = mir.OpTypeSwitch
+	IROpMultiConvert        = mir.OpMultiConvert
+	IROpSliceToArrayPointer = mir.OpSliceToArrayPointer
+
+	CallDirect       = mir.CallDirect
+	CallDeferred     = mir.CallDeferred
+	CallAsynchronous = mir.CallAsynchronous
+	CallInterface    = mir.CallInterface
+
+	callResolveOrdinaryBody            = mir.CallResolveOrdinaryBody
+	callResolveMandatoryBoundary       = mir.CallResolveMandatoryBoundary
+	callResolveNecessarySpecialization = mir.CallResolveNecessarySpecialization
+	callResolveUnavailableExternal     = mir.CallResolveUnavailableExternal
+
+	exactContractNone              = mir.ExactContractNone
+	exactContractCompilerIntrinsic = mir.ExactContractCompilerIntrinsic
+	exactContractSemanticOp        = mir.ExactContractSemanticOp
+	exactContractMathRandV2        = mir.ExactContractMathRandV2
+	exactContractTimeStdlib        = mir.ExactContractTimeStdlib
+	exactContractTaskIdentity      = mir.ExactContractTaskIdentity
+	exactContractSlog              = mir.ExactContractSlog
+	exactContractContextBackground = mir.ExactContractContextBackground
+	exactContractUnsafe            = mir.ExactContractUnsafe
+	exactContractMathFloatBits     = mir.ExactContractMathFloatBits
+	exactContractBoolToUint8       = mir.ExactContractBoolToUint8
+	exactContractFIPSIndicator     = mir.ExactContractFIPSIndicator
+	exactContractWriteString       = mir.ExactContractWriteString
+	exactContractByteAlgLeaf       = mir.ExactContractByteAlgLeaf
+	exactContractErrorsIs          = mir.ExactContractErrorsIs
+	exactContractFNV               = mir.ExactContractFNV
+	exactContractNetip             = mir.ExactContractNetip
+	exactContractRuntimeCallers    = mir.ExactContractRuntimeCallers
+	exactContractNetUDPAddr        = mir.ExactContractNetUDPAddr
+	exactContractPtraceRegsPC      = mir.ExactContractPtraceRegsPC
+
+	ProofStaticCallTarget      = mir.ProofStaticCallTarget
+	ProofStableRegionIdentity  = mir.ProofStableRegionIdentity
+	ProofPointerClassPreserved = mir.ProofPointerClassPreserved
+	ProofBoundedResource       = mir.ProofBoundedResource
+	ProofSubprogramABI         = mir.ProofSubprogramABI
+	ProofMemoryRegion          = mir.ProofMemoryRegion
+	ProofMemoryRange           = mir.ProofMemoryRange
+	ProofMemoryUnknown         = mir.ProofMemoryUnknown
+	ProofPointerClass          = mir.ProofPointerClass
+	ProofEscapeAnalysis        = mir.ProofEscapeAnalysis
+	ProofRepeatedDeferBound    = mir.ProofRepeatedDeferBound
+	ProofPanicRecovery         = mir.ProofPanicRecovery
+	ProofOwnership             = mir.ProofOwnership
+
+	MemoryRead  = mir.MemoryRead
+	MemoryWrite = mir.MemoryWrite
+
+	EscapeReturn          = mir.EscapeReturn
+	EscapePersistentStore = mir.EscapePersistentStore
+	EscapeAsyncLaunch     = mir.EscapeAsyncLaunch
+	EscapeChannelSend     = mir.EscapeChannelSend
+	EscapeUnknownCall     = mir.EscapeUnknownCall
+	EscapeCallee          = mir.EscapeCallee
+
+	RegionUnknown      = mir.RegionUnknown
+	RegionStack        = mir.RegionStack
+	RegionBorrowed     = mir.RegionBorrowed
+	RegionCaptured     = mir.RegionCaptured
+	RegionGlobal       = mir.RegionGlobal
+	RegionMapValue     = mir.RegionMapValue
+	RegionLocalMap     = mir.RegionLocalMap
+	RegionChannel      = mir.RegionChannel
+	RegionSliceBacking = mir.RegionSliceBacking
+	RegionRegister     = mir.RegionRegister
+	RegionRodata       = mir.RegionRodata
+	RegionGlobalData   = mir.RegionGlobalData
+	RegionGlobalBSS    = mir.RegionGlobalBSS
+	RegionPacket       = mir.RegionPacket
+	RegionScratchpad   = mir.RegionScratchpad
+	regionPacketRO     = mir.RegionPacketRO
+	regionPacketRW     = mir.RegionPacketRW
+	RegionContext      = mir.RegionContext
+	RegionOwnedObject  = mir.RegionOwnedObject
+	RegionArena        = mir.RegionArena
+	RegionKernel       = mir.RegionKernel
+
+	LifetimeUnknown     = mir.LifetimeUnknown
+	LifetimeInstruction = mir.LifetimeInstruction
+	LifetimeFunction    = mir.LifetimeFunction
+	LifetimeBorrowed    = mir.LifetimeBorrowed
+	LifetimeCapture     = mir.LifetimeCapture
+	LifetimeProgram     = mir.LifetimeProgram
+	LifetimeMapValue    = mir.LifetimeMapValue
+	LifetimeCallback    = mir.LifetimeCallback
+	LifetimeOwnedObject = mir.LifetimeOwnedObject
+
+	trampolineSlotSize       = mir.TrampolineSlotSize
+	defaultHostKernelBTFPath = mir.DefaultHostKernelBTFPath
+	RegABI                   = mir.RegABI
+	FrameABI                 = mir.FrameABI
 )
+
+func moduleOwnership(m *ModuleIR) *dynamicObjectCompilation {
+	if m == nil || m.Ownership == nil {
+		return nil
+	}
+	v, _ := m.Ownership.(*dynamicObjectCompilation)
+	return v
+}
+
+func moduleArena(m *ModuleIR) *arenaCompilation {
+	if m == nil || m.Arena == nil {
+		return nil
+	}
+	v, _ := m.Arena.(*arenaCompilation)
+	return v
+}
+
+func VerifyModuleIR(module *ModuleIR) error                      { return mir.VerifyModule(module) }
+func qualifiedFunctionIR(fn *FunctionIR) string                  { return fn.QualifiedName() }
+func sameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
+	return mir.SameHydratedType(a, b, seen)
+}
+func sameType(l, r types.Type) bool { return mir.SameType(l, r) }
+
+func populateIRMemoryRefs(module *ModuleIR, function *FunctionIR) {
+	mir.PopulateMemoryRefs(module, function)
+}
+func firstIRArg(inst *InstructionIR) ValueID {
+	if inst == nil || len(inst.Args) == 0 {
+		return NoValue
+	}
+	return inst.Args[0]
+}
+func globalIRFromValue(fn *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
+	return mir.GlobalFromValue(fn, id, seen)
+}
+func appendUniqueMemoryProof(module *ModuleIR, candidate ProofWitness) {
+	mir.AppendUniqueMemoryProof(module, candidate)
+}
+func memoryRegionOwnerValue(region MemoryRegion) *ValueIR   { return mir.MemoryRegionOwnerValue(region) }
+func memoryRegionOwnerName(region MemoryRegion) string      { return mir.MemoryRegionOwnerName(region) }
+func memoryRangeWitnessReason(r MemoryAccessRange) string   { return mir.MemoryRangeWitnessReason(r) }
+func memoryRefsMayAlias(l, r MemoryRef) bool                { return mir.MemoryRefsMayAlias(l, r) }
+func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) {
+	return mir.ConstantInt64(fn, id)
+}
+func packetRegion(t types.Type, path string) RegionKind     { return mir.PacketRegion(t, path) }
+func preservesMemoryRepresentation(s, d types.Type) bool    { return mir.PreservesMemoryRepresentation(s, d) }
+func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool  { return mir.IsUnsafeBuiltinCall(c, n) }
+func isUnsafeSliceDataCallIR(c *CallCommonIR) bool          { return mir.IsUnsafeSliceDataCall(c) }
+func isUnsafeSliceCallIR(c *CallCommonIR) bool              { return mir.IsUnsafeSliceCall(c) }
+func isUnsafePointerConversionIR(s, d types.Type) bool      { return mir.IsUnsafePointerConversion(s, d) }
+
+func trampolineBasicKind(typ btf.Type) types.BasicKind          { return mir.TrampolineBasicKind(typ) }
+func isBTFStructPointerNamed(typ btf.Type, name string) bool    { return mir.IsBTFStructPointerNamed(typ, name) }
+func fixedWidthBasicKind(typ types.Type) types.BasicKind        { return mir.FixedWidthBasicKind(typ) }
+func planSubprogramABIWithFunctionParameterIR(fn *FunctionIR, sizes types.Sizes, asyncFailure bool, fp map[*ValueIR]FunctionParameterPlanIR, ri map[*ValueIR]types.Type) (CallLayout, error) {
+	return mir.PlanSubprogramABI(fn, sizes, asyncFailure, fp, ri)
+}
+func planSubprogramABISignatureIR(sig *types.Signature, freeVars []types.Type, sizes types.Sizes, asyncFailure bool, cb map[int]FunctionParameterPlanIR, fp map[int]bool, forceFrame ...bool) (CallLayout, error) {
+	return mir.PlanSubprogramABISignature(sig, freeVars, sizes, asyncFailure, cb, fp, forceFrame...)
+}
+func isInterfaceType(typ types.Type) bool                       { return mir.IsInterfaceType(typ) }
+func resolveStaticFunctionArgumentIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID, bool) {
+	return mir.ResolveStaticFunctionArgument(fn, id)
+}
+func closureCaptureNeedsNullGuardIR(fn *FunctionIR, fv *ValueIR) bool {
+	return mir.ClosureCaptureNeedsNullGuard(fn, fv)
+}
+func isBoundMethodThunkIR(fn *FunctionIR) bool                  { return mir.IsBoundMethodThunk(fn) }
+func validateSubprogramSignatureWithFunctionParameters(c callConvention, sig *types.Signature, fp map[int]bool) error {
+	return mir.ValidateSubprogramSignature(c, sig, fp)
+}
+func supportedStackPointerParameter(typ types.Type) bool        { return mir.SupportedStackPointerParameter(typ) }
+func subprogramUsesIndirectResult(sig *types.Signature) bool    { return mir.SubprogramUsesIndirectResult(sig) }
+func subprogramIndirectResultType(sig *types.Signature) (types.Type, bool) {
+	return mir.SubprogramIndirectResultType(sig)
+}
+func layoutSubprogramResults(sig *types.Signature, sizes types.Sizes) (subprogramResultLayout, error) {
+	return mir.LayoutSubprogramResults(sig, sizes)
+}
+func supportedSliceParameterType(typ types.Type) bool           { return mir.SupportedSliceParameterType(typ) }
+func signatureArgumentRegisterCount(sig *types.Signature) int   { return mir.SignatureArgumentRegisterCount(sig) }
+func signatureArgumentRegisterOffset(sig *types.Signature, index int) (int, error) {
+	return mir.SignatureArgumentRegisterOffset(sig, index)
+}
+func validateCall(c callConvention, sig *types.Signature, argCount int) error {
+	return mir.ValidateCall(c, sig, argCount)
+}
+func validateCallWithFunctionParameters(c callConvention, sig *types.Signature, argCount int, fp map[int]bool) error {
+	return mir.ValidateCallWithFunctionParameters(c, sig, argCount, fp)
+}
+func signatureArgumentType(sig *types.Signature, idx int) types.Type {
+	return mir.SignatureArgumentType(sig, idx)
+}
 
 func isHostLayoutMarkerType(typ types.Type) bool           { return mir.IsHostLayoutMarkerType(typ) }
 func isZeroSizedMarkerField(t types.Type, s types.Sizes) bool {

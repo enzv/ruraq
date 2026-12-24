@@ -290,7 +290,7 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 	return result, nil
 }
 
-func goMapDirectIndexUpdateIR(update *InstructionIR, source *sourcePackage, capacity int) bool {
+func goMapDirectIndexUpdateIR(update *InstructionIR, source *SourcePackage, capacity int) bool {
 	if update == nil || goMapFunctionOf(update) == nil || source == nil || source.TypesInfo == nil || capacity <= 0 {
 		return false
 	}
@@ -387,7 +387,7 @@ func isFixedGoMapKeyIR(function *FunctionIR, id ValueID) bool {
 	return value != nil && value.Kind == ValConst && value.Const != nil
 }
 
-func goMapUpdateUsesCurrentRangeKeyIR(update *InstructionIR, instance *goMapInstance, compilation *goMapCompilation, source *sourcePackage) bool {
+func goMapUpdateUsesCurrentRangeKeyIR(update *InstructionIR, instance *goMapInstance, compilation *goMapCompilation, source *SourcePackage) bool {
 	if update == nil || instance == nil || compilation == nil || source == nil || source.TypesInfo == nil || goMapFunctionOf(update) == nil {
 		return false
 	}
@@ -653,7 +653,7 @@ func blockHasCycleIR(block *BlockIR, blocks []*BlockIR) bool {
 	return false
 }
 
-func goMapStaticRepeatCountIR(function *FunctionIR, position token.Pos, source *sourcePackage) (int, bool) {
+func goMapStaticRepeatCountIR(function *FunctionIR, position token.Pos, source *SourcePackage) (int, bool) {
 	if function == nil || source == nil || source.TypesInfo == nil {
 		return 0, false
 	}

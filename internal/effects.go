@@ -11,25 +11,6 @@ import (
 	"strings"
 )
 
-// EffectSummary is a conservative summary of memory and control effects for a
-// function. Parameter and capture indices are expressed in the callee's IR
-// order, which lets a call site substitute its own region identities.
-type EffectSummary struct {
-	ReadRegions     map[MemoryRegion]struct{}
-	WriteRegions    map[MemoryRegion]struct{}
-	ReadParameters  map[int]struct{}
-	WriteParameters map[int]struct{}
-	ReadCaptures    map[int]struct{}
-	WriteCaptures   map[int]struct{}
-	ReadAccesses    map[MemoryAccess]struct{}
-	WriteAccesses   map[MemoryAccess]struct{}
-	EscapesValues   bool
-	MayBlock        bool
-	MayGo           bool
-	MayPanic        bool
-	Unknown         bool
-}
-
 type effectBuilder struct {
 	module   *ModuleIR
 	function *FunctionIR
@@ -49,9 +30,9 @@ func ComputeEffectSummaries(module *ModuleIR) (map[*FunctionIR]EffectSummary, er
 	for _, function := range module.Functions {
 		builder := effectBuilder{module: module, function: function}
 		if function.Source != nil {
-			builder.resolver.sizes = function.Source.TypesSizes
+			builder.resolver.Sizes = function.Source.TypesSizes
 		}
-		builder.resolver.module = module
+		builder.resolver.Module = module
 		summary := newEffectSummary()
 		for _, block := range function.Blocks {
 			for _, instruction := range block.Instructions {
@@ -80,9 +61,9 @@ func ComputeEffectSummaries(module *ModuleIR) (map[*FunctionIR]EffectSummary, er
 				}
 				builder := effectBuilder{module: module, function: function}
 				if function.Source != nil {
-					builder.resolver.sizes = function.Source.TypesSizes
+					builder.resolver.Sizes = function.Source.TypesSizes
 				}
-				builder.resolver.module = module
+				builder.resolver.Module = module
 				if err := builder.substituteCallEffects(&next, edge, summaries[edge.Callee]); err != nil {
 					return nil, err
 				}
@@ -224,7 +205,7 @@ func (builder effectBuilder) addInstructionEffects(summary *EffectSummary, instr
 
 	switch instruction.Operation {
 	case IROpCall:
-		if plan, ok := builder.module.BoundedRecursionIR[instruction]; ok && len(plan.results) != 0 {
+		if plan, ok := builder.module.BoundedRecursionIR[instruction]; ok && len(plan.Results) != 0 {
 			return nil
 		}
 		return builder.addCallEffects(summary, instruction.Call)
@@ -281,16 +262,16 @@ func (builder effectBuilder) addCallEffects(summary *EffectSummary, call *CallCo
 		switch call.Builtin {
 		case "copy":
 			if len(call.Args) == 2 {
-				addMemoryEffect(summary, builder.resolver.referenceIR(builder.function, call.Args[0]), true)
-				addMemoryEffect(summary, builder.resolver.referenceIR(builder.function, call.Args[1]), false)
+				addMemoryEffect(summary, builder.resolver.Reference(builder.function, call.Args[0]), true)
+				addMemoryEffect(summary, builder.resolver.Reference(builder.function, call.Args[1]), false)
 			}
 		case "clear", "delete", "close":
 			if len(call.Args) != 0 {
-				addMemoryEffect(summary, builder.resolver.referenceIR(builder.function, call.Args[0]), true)
+				addMemoryEffect(summary, builder.resolver.Reference(builder.function, call.Args[0]), true)
 			}
 		case "append":
 			for index, argument := range call.Args {
-				addMemoryEffect(summary, builder.resolver.referenceIR(builder.function, argument), index == 0)
+				addMemoryEffect(summary, builder.resolver.Reference(builder.function, argument), index == 0)
 			}
 		case "panic":
 			summary.MayPanic = true
@@ -318,12 +299,12 @@ func (builder effectBuilder) addExternalCallEffects(summary *EffectSummary, call
 	if callee == nil {
 		return
 	}
-	if res.contract == exactContractUnsafe && isUnsafeSliceDataExternal(callee) {
+	if res.Contract == exactContractUnsafe && isUnsafeSliceDataExternal(callee) {
 		return
 	}
-	if res.contract == exactContractSemanticOp {
+	if res.Contract == exactContractSemanticOp {
 		if operation, ok := syncAtomicOperationObject(callee.Object); ok && len(call.Args) != 0 {
-			ref := builder.resolver.referenceIR(builder.function, call.Args[0])
+			ref := builder.resolver.Reference(builder.function, call.Args[0])
 			if operation != atomicStore {
 				addMemoryEffect(summary, ref, false)
 			}
@@ -333,10 +314,10 @@ func (builder effectBuilder) addExternalCallEffects(summary *EffectSummary, call
 			return
 		}
 	}
-	if res.contract == exactContractCompilerIntrinsic {
+	if res.Contract == exactContractCompilerIntrinsic {
 		if reads, writes, ok := effectMapOperationIR(callee, builder.module.SourcePackagePath); ok {
 			if len(call.Args) != 0 {
-				ref := builder.resolver.referenceIR(builder.function, call.Args[0])
+				ref := builder.resolver.Reference(builder.function, call.Args[0])
 				if writes {
 					addMemoryEffect(summary, ref, true)
 				}
@@ -364,7 +345,7 @@ func (builder effectBuilder) substituteCallEffects(destination *EffectSummary, e
 			destination.Unknown = true
 			continue
 		}
-		ref := builder.resolver.referenceIR(builder.function, edge.Arguments[index])
+		ref := builder.resolver.Reference(builder.function, edge.Arguments[index])
 		addMemoryEffect(destination, ref, false)
 	}
 	for index := range source.WriteParameters {
@@ -375,7 +356,7 @@ func (builder effectBuilder) substituteCallEffects(destination *EffectSummary, e
 			destination.Unknown = true
 			continue
 		}
-		ref := builder.resolver.referenceIR(builder.function, edge.Arguments[index])
+		ref := builder.resolver.Reference(builder.function, edge.Arguments[index])
 		addMemoryEffect(destination, ref, true)
 	}
 	for index := range source.ReadCaptures {
@@ -386,7 +367,7 @@ func (builder effectBuilder) substituteCallEffects(destination *EffectSummary, e
 			destination.Unknown = true
 			continue
 		}
-		ref := builder.resolver.referenceIR(builder.function, edge.Captures[index])
+		ref := builder.resolver.Reference(builder.function, edge.Captures[index])
 		addMemoryEffect(destination, ref, false)
 	}
 	for index := range source.WriteCaptures {
@@ -397,7 +378,7 @@ func (builder effectBuilder) substituteCallEffects(destination *EffectSummary, e
 			destination.Unknown = true
 			continue
 		}
-		ref := builder.resolver.referenceIR(builder.function, edge.Captures[index])
+		ref := builder.resolver.Reference(builder.function, edge.Captures[index])
 		addMemoryEffect(destination, ref, true)
 	}
 	return nil
@@ -515,17 +496,17 @@ func addCallAccessEffect(destination *EffectSummary, edge *CallEdgeIR, access Me
 		} else {
 			destination.ReadAccesses[access] = struct{}{}
 		}
-		appendCallAccessProofs(resolver.module, edge, memoryRegionOwnerValue(access.Region), access, write)
+		appendCallAccessProofs(resolver.Module, edge, memoryRegionOwnerValue(access.Region), access, write)
 		return
 	}
 	if value == nil {
 		destination.Unknown = true
 		return
 	}
-	ref := resolver.referenceIR(edge.Caller, value.ID)
+	ref := resolver.Reference(edge.Caller, value.ID)
 	if ref.Unknown || len(ref.Regions) == 0 {
 		destination.Unknown = true
-		appendUniqueMemoryProof(resolver.module, ProofWitness{
+		appendUniqueMemoryProof(resolver.Module, ProofWitness{
 			Rule:       ProofMemoryUnknown,
 			Function:   qualifiedFunctionIR(edge.Caller),
 			Position:   edge.Position,
@@ -545,7 +526,7 @@ func addCallAccessEffect(destination *EffectSummary, edge *CallEdgeIR, access Me
 		} else {
 			destination.ReadAccesses[mapped] = struct{}{}
 		}
-		appendCallAccessProofs(resolver.module, edge, value, mapped, write)
+		appendCallAccessProofs(resolver.Module, edge, value, mapped, write)
 	}
 }
 
@@ -643,20 +624,6 @@ func memoryAccessLess(left, right MemoryAccess) bool {
 		return leftRange.Size < rightRange.Size
 	}
 	return !leftRange.ToEnd && rightRange.ToEnd
-}
-
-func qualifiedFunctionIR(function *FunctionIR) string {
-	if function == nil {
-		return "<unknown function>"
-	}
-	name := function.Name
-	if name == "" {
-		name = function.RelName
-	}
-	if function.PkgPath == "" {
-		return name
-	}
-	return function.PkgPath + "." + name
 }
 
 func memoryRegionOwnerPosition(region MemoryRegion) token.Pos {
@@ -917,7 +884,7 @@ func (builder effectBuilder) referenceEscapes(value *ValueIR) bool {
 	if value == nil {
 		return false
 	}
-	ref := builder.resolver.referenceIR(builder.function, value.ID)
+	ref := builder.resolver.Reference(builder.function, value.ID)
 	for _, region := range ref.Regions {
 		if region.Kind == RegionStack || region.Kind == RegionScratchpad || region.Kind == RegionSliceBacking || region.Kind == RegionLocalMap || region.Kind == RegionChannel {
 			return true
@@ -930,7 +897,7 @@ func (builder effectBuilder) valueMayEscapeThrough(address *ValueIR) bool {
 	if address == nil {
 		return false
 	}
-	ref := builder.resolver.referenceIR(builder.function, address.ID)
+	ref := builder.resolver.Reference(builder.function, address.ID)
 	for _, region := range ref.Regions {
 		if region.Kind == RegionGlobal || region.Kind == RegionMapValue || region.Kind == RegionBorrowed {
 			return true
