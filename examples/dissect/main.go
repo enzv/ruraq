@@ -5,10 +5,8 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"flag"
 	"fmt"
-	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -28,22 +26,19 @@ func sumMetric(objs *BPFObjects, idx uint32) (uint64, error) {
 	return total, nil
 }
 
-func run(ctx context.Context, netnsPath, srcIP string) error {
+func run(ctx context.Context, netnsPath string, vni uint) error {
+	if vni > 0xffffff {
+		return fmt.Errorf("invalid 24-bit VXLAN VNI %d", vni)
+	}
+
 	var objs BPFObjects
 	if err := LoadBPFObjects(&objs, nil); err != nil {
 		return fmt.Errorf("load BPF objects: %w", err)
 	}
 	defer func() { _ = objs.Close() }()
 
-	if srcIP != "" {
-		addr, err := netip.ParseAddr(srcIP)
-		if err != nil || !addr.Is4() {
-			return fmt.Errorf("invalid IPv4 source %q", srcIP)
-		}
-		raw := addr.As4()
-		if err := objs.KnownSources.Put(nil, binary.BigEndian.Uint32(raw[:])); err != nil {
-			return fmt.Errorf("insert source %s into BloomFilter: %w", srcIP, err)
-		}
+	if err := objs.TrustedVNIs.Put(nil, uint32(vni)); err != nil {
+		return fmt.Errorf("insert VNI %d into BloomFilter: %w", vni, err)
 	}
 
 	nsFile, err := os.Open(netnsPath)
@@ -69,11 +64,11 @@ func run(ctx context.Context, netnsPath, srcIP string) error {
 
 func main() {
 	netns := flag.String("netns", "/proc/self/ns/net", "network namespace path for flow_dissector")
-	srcIP := flag.String("src", "10.0.0.1", "IPv4 source address to track in BloomFilter")
+	vni := flag.Uint("vni", 100, "24-bit VXLAN VNI to allow in BloomFilter")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx, *netns, *srcIP)
+	err := run(ctx, *netns, *vni)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "dissect: %v\n", err)

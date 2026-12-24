@@ -6,9 +6,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -17,33 +21,64 @@ import (
 	"github.com/cilium/ebpf/ringbuf"
 )
 
-func run(ctx context.Context) error {
+func headerDigestFromFile(path string) ([32]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer func() { _ = f.Close() }()
+
+	var hdr [64]byte
+	_, err = io.ReadFull(f, hdr[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(hdr[:]), nil
+}
+
+func formatComm(comm [16]byte) string {
+	if idx := bytes.IndexByte(comm[:], 0); idx >= 0 {
+		return string(comm[:idx])
+	}
+	return string(comm[:])
+}
+
+func run(ctx context.Context, denyPath string) error {
 	var objs BPFObjects
 	if err := LoadBPFObjects(&objs, nil); err != nil {
 		return fmt.Errorf("load BPF objects: %w", err)
 	}
 	defer func() { _ = objs.Close() }()
 
-	tpLink, err := link.AttachRawTracepoint(link.RawTracepointOptions{
-		Name:    "sys_enter",
-		Program: objs.MarkTask,
+	if denyPath != "" {
+		digest, err := headerDigestFromFile(denyPath)
+		if err != nil {
+			return fmt.Errorf("hash %s: %w", denyPath, err)
+		}
+		if err := objs.DigestPolicy.Put(digest, policyDeny); err != nil {
+			return fmt.Errorf("insert denied digest: %w", err)
+		}
+	}
+
+	bprmLink, err := link.AttachLSM(link.LSMOptions{
+		Program: objs.VerifyBinary,
 	})
 	if err != nil {
-		return fmt.Errorf("attach raw_tp/sys_enter: %w", err)
+		return fmt.Errorf("attach lsm.s/bprm_check_security: %w", err)
 	}
-	defer func() { _ = tpLink.Close() }()
+	defer func() { _ = bprmLink.Close() }()
 
-	lsmLink, err := link.AttachLSM(link.LSMOptions{
+	mmapLink, err := link.AttachLSM(link.LSMOptions{
 		Program: objs.GuardMmap,
 	})
 	if err != nil {
 		return fmt.Errorf("attach lsm/mmap_addr: %w", err)
 	}
-	defer func() { _ = lsmLink.Close() }()
+	defer func() { _ = mmapLink.Close() }()
 
-	rd, err := ringbuf.NewReader(objs.Denies)
+	rd, err := ringbuf.NewReader(objs.Alerts)
 	if err != nil {
-		return fmt.Errorf("open denies ring buffer: %w", err)
+		return fmt.Errorf("open alerts ring buffer: %w", err)
 	}
 	defer func() { _ = rd.Close() }()
 
@@ -60,17 +95,21 @@ func run(ctx context.Context) error {
 			}
 			return fmt.Errorf("read ring buffer: %w", err)
 		}
-		var ev DenyEvent
+		var ev AuditAlert
 		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.LittleEndian, &ev); err != nil {
 			continue
 		}
-		fmt.Printf("denied mmap_addr pid=%d addr=%#x\n", ev.PID, ev.Address)
+		fmt.Printf("blocked reason=%d pid=%d comm=%q kind=%d addr=%#x digest=%s\n",
+			ev.Reason, ev.PID, formatComm(ev.Comm), ev.Kind, ev.Addr, hex.EncodeToString(ev.Digest[:]))
 	}
 }
 
 func main() {
+	denyBin := flag.String("deny-bin", "", "optional executable path whose 64-byte header digest is blocked")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx)
+	err := run(ctx, *denyBin)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enforce: %v\n", err)

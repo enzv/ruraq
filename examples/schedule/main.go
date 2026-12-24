@@ -5,12 +5,15 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 )
 
@@ -24,7 +27,19 @@ func readSchedExtState() (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-func run(ctx context.Context) error {
+func sumStat(m *ebpf.Map, idx uint32) uint64 {
+	var vals []uint64
+	if err := m.Lookup(idx, &vals); err != nil {
+		return 0
+	}
+	var total uint64
+	for _, v := range vals {
+		total += v
+	}
+	return total
+}
+
+func run(ctx context.Context, interval time.Duration) error {
 	var objs BPFObjects
 	if err := LoadBPFObjects(&objs, nil); err != nil {
 		return fmt.Errorf("load BPF objects: %w", err)
@@ -45,13 +60,30 @@ func run(ctx context.Context) error {
 	}
 	fmt.Printf("sched_ext state=%s\n", state)
 
-	<-ctx.Done()
-	return nil
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			fmt.Printf("interactive=%d batch=%d running=%d enabled=%d\n",
+				sumStat(objs.SchedStats, statInteractive),
+				sumStat(objs.SchedStats, statBatch),
+				sumStat(objs.SchedStats, statRunning),
+				sumStat(objs.SchedStats, statEnabled),
+			)
+		}
+	}
 }
 
 func main() {
+	interval := flag.Duration("interval", time.Second, "telemetry reporting interval")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx)
+	err := run(ctx, *interval)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "schedule: %v\n", err)

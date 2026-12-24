@@ -10,27 +10,21 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 )
 
-func run(ctx context.Context, cgroupPath string, denySockOpt, denyIngress bool) error {
+func run(ctx context.Context, cgroupPath string, cfg IsolateConfig) error {
 	var objs BPFObjects
 	if err := LoadBPFObjects(&objs, nil); err != nil {
 		return fmt.Errorf("load BPF objects: %w", err)
 	}
 	defer func() { _ = objs.Close() }()
 
-	if denySockOpt {
-		if err := objs.PolicyFlags.Put(policyDenySockOpt, uint8(1)); err != nil {
-			return fmt.Errorf("enable sockopt policy: %w", err)
-		}
-	}
-	if denyIngress {
-		if err := objs.PolicyFlags.Put(policyDenyIngress, uint8(1)); err != nil {
-			return fmt.Errorf("enable ingress policy: %w", err)
-		}
+	if err := objs.IsolateConfig.Put(uint32(0), cfg); err != nil {
+		return fmt.Errorf("configure isolate thresholds: %w", err)
 	}
 
 	devLink, err := link.AttachCgroup(link.CgroupOptions{
@@ -63,6 +57,16 @@ func run(ctx context.Context, cgroupPath string, denySockOpt, denyIngress bool) 
 	}
 	defer func() { _ = sockoptLink.Close() }()
 
+	egressLink, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    cgroupPath,
+		Attach:  ebpf.AttachCGroupInetEgress,
+		Program: objs.ShapeEgress,
+	})
+	if err != nil {
+		return fmt.Errorf("attach cgroup_skb/egress: %w", err)
+	}
+	defer func() { _ = egressLink.Close() }()
+
 	ingressLink, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cgroupPath,
 		Attach:  ebpf.AttachCGroupInetIngress,
@@ -79,12 +83,27 @@ func run(ctx context.Context, cgroupPath string, denySockOpt, denyIngress bool) 
 
 func main() {
 	cgroup := flag.String("cgroup", "/sys/fs/cgroup", "cgroup v2 directory path")
-	denySockOpt := flag.Bool("deny-sockopt", false, "deny setsockopt calls inside the cgroup")
+	maxSndBuf := flag.Uint("max-sndbuf", uint(defaultMaxSndBuf), "maximum allowed SO_SNDBUF in bytes")
+	softLimit := flag.Uint64("soft-limit", defaultSoftLimit, "egress ECN soft limit in bytes per window")
+	hardLimit := flag.Uint64("hard-limit", defaultHardLimit, "egress drop hard limit in bytes per window")
+	window := flag.Duration("window", time.Second, "egress sliding window duration")
 	denyIngress := flag.Bool("deny-ingress", false, "deny ingress packets inside the cgroup")
 	flag.Parse()
 
+	var denyFlag uint32
+	if *denyIngress {
+		denyFlag = 1
+	}
+	cfg := IsolateConfig{
+		MaxSndBuf:      uint32(*maxSndBuf),
+		DenyIngress:    denyFlag,
+		SoftLimitBytes: *softLimit,
+		HardLimitBytes: *hardLimit,
+		WindowNanos:    uint64(window.Nanoseconds()),
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx, *cgroup, *denySockOpt, *denyIngress)
+	err := run(ctx, *cgroup, cfg)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "isolate: %v\n", err)

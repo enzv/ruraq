@@ -1,38 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Steering packets and sockets with Netfilter, SkLookup, and spin locks
+// Nanosecond token-bucket and circuit-breaker steering with Netfilter, SkLookup, and spin locks
 //
-// Updating multiple related counters inside a shared BPF map value
-// requires mutual exclusion so user space never observes torn state.
-// This guide combines [ruraq.Netfilter] (Linux 6.4+) and
-// [ruraq.SocketLookup] with a standard [sync.Mutex] compiled directly
-// to bpf_spin_lock inside a native map[K]*V hash map.
+// Updating a multi-field token bucket and circuit breaker inside a shared
+// BPF map value requires mutual exclusion so concurrent CPUs never observe
+// torn token or cooldown state. This guide combines [ruraq.Netfilter]
+// (Linux 6.4+) with variable-offset [ruraq.Netfilter.ReadAt],
+// [ruraq.SocketLookup], and a standard [sync.Mutex] compiled directly to
+// bpf_spin_lock inside a native map[K]*V hash map.
 //
-// # Spin-lock protected map state
+// # Spin-lock protected token bucket and circuit breaker
 //
-// Embedding sync.Mutex as the first field of portStats compiles to a
-// kernel bpf_spin_lock, allowing atomic multi-field updates inside
-// portTable.
+// Embedding sync.Mutex inside portLimiter compiles to a kernel
+// bpf_spin_lock, allowing atomic refill, consumption, drop-streak
+// tracking, and cooldown updates inside portTable.
 //
-// snippet steer.go:portStats
+// snippet steer.go:portLimiter
 // snippet steer.go:portTable
 //
-// # Filtering in Netfilter and dispatching in SkLookup
+// # Enforcing quotas across Netfilter and SkLookup
 //
-// FilterNetfilter inspects IPv4 TCP/UDP destination ports at the
-// Netfilter hook, while LookupSocket enforces the same per-port policy
-// during socket lookup, both synchronizing through st.mu with
-// defer st.mu.Unlock().
+// FilterNetfilter reads the 20-byte IPv4 header via ReadAt, computes the
+// variable IHL to skip IP options, reads L4 ports with a second ReadAt,
+// and executes the token bucket and circuit breaker under st.mu.Lock()
+// with defer st.mu.Unlock(). LookupSocket applies the same quota during
+// socket lookup.
 //
+// snippet steer.go:allowPort
 // snippet steer.go:FilterNetfilter
 // snippet steer.go:LookupSocket
 //
 // # Attaching Netfilter and SkLookup in a network namespace
 //
-// User space loads both programs, attaches FilterNetfilter via
-// link.AttachNetfilter and LookupSocket via link.AttachNetNs, and exits
-// cleanly on SIGINT or SIGTERM.
+// User space configures a per-port rate limit in portTable, attaches
+// FilterNetfilter via link.AttachNetfilter and LookupSocket via
+// link.AttachNetNs, and exits cleanly on SIGINT or SIGTERM.
 //
 // snippet main.go:run
 package main

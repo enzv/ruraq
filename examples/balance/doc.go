@@ -1,37 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Balancing L4 traffic with XDP
+// Maglev L4 load balancing and IPIP DSR encapsulation in XDP
 //
-// Dropping bad traffic in XDP avoids allocating an sk_buff for every
-// unwanted packet. This guide builds a complete packet filter and L4
-// counter in plain Go using [ruraq.XDP], a native LPM trie
-// (map[netip.Prefix]uint8), hash map, and per-CPU array.
+// Balancing L4 connections at the XDP layer avoids allocating an sk_buff for
+// forwarded traffic. This guide implements a Katran-style Maglev consistent
+// hash load balancer in plain Go using [ruraq.XDP], an LPM trie ACL
+// (map[netip.Prefix]uint8), an LRU 5-tuple flow cache, a prime-sized Maglev
+// ring, pure-Go IPIP Direct Server Return (DSR) encapsulation via
+// AdjustHead(-20), and optional DevMap redirection ([4]net.Interface).
 //
-// # Declaring kernel state
+// # Declaring ACLs, Maglev ring, LRU flow cache, and DevMap ports
 //
-// Maps are ordinary package variables. The compiler infers BTF key and
-// value layouts directly from the Go types.
+// Host-layout structs describe VIP configuration, real backends, and 5-tuple
+// flow keys. aclPrefixes compiles to BPF_MAP_TYPE_LPM_TRIE, flowCache to
+// BPF_MAP_TYPE_LRU_HASH, and txPorts to BPF_MAP_TYPE_DEVMAP.
 //
-// snippet balance.go:blockedCIDRs
-// snippet balance.go:backendMap
-// snippet balance.go:packetCounts
+// snippet balance.go:VIPConfig
+// snippet balance.go:Backend
+// snippet balance.go:FlowKey
+// snippet balance.go:aclPrefixes
+// snippet balance.go:maglevRing
+// snippet balance.go:flowCache
+// snippet balance.go:txPorts
 //
-// # Parsing headers safely
+// # Consistent hashing, IPIP DSR encapsulation, and RFC 1071 checksum
 //
-// Calling p.Bytes() gives a Go slice bounded by data and data_end.
-// Checking len(pkt) < 34 proves both Ethernet and IPv4 bounds to Go SSA
-// and the Linux verifier before reading the source and destination
-// addresses, hashing the 5-tuple with hash/fnv, combining overrides via
-// cmp.Or, and sampling 1% canary traffic with math/rand/v2.
+// Balance drops denied source prefixes, hashes the 5-tuple with hash/fnv into
+// maglevRing on cache miss, expands packet headroom with x.AdjustHead(-20),
+// writes an outer IPv4 IPIP header with an exact RFC 1071 checksum, and
+// redirects via txPorts or falls back to XDP_TX.
 //
+// snippet balance.go:ipv4HeaderChecksum
+// snippet balance.go:buildOuterIPIPHeader
 // snippet balance.go:Balance
 //
-// # Loading and attaching from user space
+// # Building the Maglev permutation table and attaching from user space
 //
-// Running go generate emits standard cilium/ebpf bindings. User space
-// loads the object, populates initial CIDR rules, attaches the XDP
-// program to the interface, and exits cleanly on SIGINT or SIGTERM.
+// User space computes the Maglev permutation table over prime M = 251,
+// populates VIP, backend, ACL, and optional DevMap entries, attaches Balance
+// to the target interface, and exits cleanly on SIGINT or SIGTERM.
 //
+// snippet main.go:buildMaglevTable
 // snippet main.go:run
 package main

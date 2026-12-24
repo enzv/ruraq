@@ -7,6 +7,7 @@ package main
 
 import (
 	"math/bits"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -14,36 +15,78 @@ import (
 	"ruraq.dev"
 )
 
-const numBuckets = 32
+const (
+	hdrSubBits = 3
+	numBuckets = 256
+)
 
 var (
 	//ruraq:map lru
-	inFlight = make(map[uint32]time.Time, 4096)
+	inFlightStart = make(map[uint32]time.Time, 4096)
+	//ruraq:map lru
+	inFlightPC = make(map[uint32]uint64, 4096)
 	//ruraq:map percpu
 	latencyBuckets [numBuckets]uint64
+	successCount   atomic.Uint64
+	errorCount     atomic.Uint64
+	maxLatencyNs   atomic.Uint64
+	slowestPC      atomic.Uint64
 )
 
+// hdrBucket maps a nanosecond duration into an HDR Linear-Log2 bucket with
+// 3 linear sub-bucket bits (12.5% precision across ns, us, ms, and s scales).
+func hdrBucket(ns uint64) uint32 {
+	if ns < 16 {
+		return uint32(ns)
+	}
+	exp := uint32(bits.Len64(ns) - 1)
+	sub := uint32((ns >> (exp - hdrSubBits)) & 0x7)
+	bucket := ((exp - 2) << hdrSubBits) + sub
+	if bucket >= numBuckets {
+		return numBuckets - 1
+	}
+	return bucket
+}
+
 //ruraq:section uprobe/target_fn
-func EnterCall(_ *ruraq.Probe) {
-	inFlight[uint32(unix.Gettid())] = time.Now()
+func EnterCall(p *ruraq.Probe) {
+	tid := uint32(unix.Gettid())
+	inFlightStart[tid] = time.Now()
+	inFlightPC[tid] = p.Registers().PC()
 }
 
 //ruraq:section uretprobe/target_fn
-func ExitCall(_ *ruraq.RetProbe) {
+func ExitCall(rp *ruraq.RetProbe) {
 	tid := uint32(unix.Gettid())
-	started, ok := inFlight[tid]
+	started, ok := inFlightStart[tid]
 	if !ok {
 		return
 	}
-	delete(inFlight, tid)
+	delete(inFlightStart, tid)
+	callerPC := inFlightPC[tid]
+	delete(inFlightPC, tid)
 
 	elapsed := time.Since(started)
 	if elapsed < 0 {
 		return
 	}
-	bucket := uint32(bits.Len64(uint64(elapsed)))
-	if bucket >= numBuckets {
-		bucket = numBuckets - 1
+	ns := uint64(elapsed.Nanoseconds())
+	latencyBuckets[hdrBucket(ns)]++
+
+	if int64(rp.ReturnValue()) >= 0 {
+		successCount.Add(1)
+	} else {
+		errorCount.Add(1)
 	}
-	latencyBuckets[bucket]++
+
+	for range 4 {
+		cur := maxLatencyNs.Load()
+		if ns <= cur {
+			break
+		}
+		if maxLatencyNs.CompareAndSwap(cur, ns) {
+			slowestPC.Store(callerPC)
+			break
+		}
+	}
 }

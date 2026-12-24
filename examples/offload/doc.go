@@ -1,46 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Offloading burst work from XDP with goroutines, timers, and channels
+// Adaptive XDP DDoS quarantine with workqueue EWMA and timer leases
 //
-// An XDP program runs before the kernel allocates a socket buffer. Doing
-// heavy bookkeeping inside the packet path wastes cycles on every frame.
-// In Go, the natural boundary between a fast producer and deferred work
-// is a buffered [ruraq.Channel] paired with a goroutine (bpf_wq) and a
-// one-shot [time.AfterFunc] timer (bpf_timer).
+// An XDP program runs before the kernel allocates a socket buffer. Running
+// EWMA rate tracking and lease housekeeping on every frame wastes fast-path
+// cycles. Pairing a buffered channel with a goroutine (bpf_wq) and a
+// one-shot [time.AfterFunc] timer (bpf_timer) keeps packet drops in O(1)
+// while offloading burst analysis and automatic lease expiration.
 //
-// # Buffering alerts without blocking
+// # Fast-path quarantine table and burst channel
 //
-// Declare a fixed-capacity [ruraq.Channel] and package-level atomic
-// counters. The compiler lowers the channel to a lock-protected kernel
-// ring queue and the atomics to BPF_ATOMIC instructions.
+// bursts buffers per-/24 burst samples between XDP and the workqueue,
+// quarantine stores active /24 drop entries, and stats publishes
+// consolidated drop, quarantine, and lease-release counters.
 //
-// snippet offload.go:alerts
-// snippet offload.go:stats
+// snippet offload.go:BurstSample
+// snippet offload.go:QuarantineStats
+// snippet offload.go:bursts
+// snippet offload.go:quarantine
 //
-// # Dispatching from the packet path
+// # Enforcing drops and triggering burst evaluation in XDP
 //
-// The XDP entry point parses the UDP destination port, pushes an Alert
-// using a non-blocking select, and launches drainAlerts on a kernel
-// workqueue with the go statement. When CompareAndSwap flips the cooling
-// flag, time.AfterFunc arms a one-shot bpf_timer to reset the window.
-// When the queue saturates, slog.Warn emits a structured warning to
-// user space.
+// Mitigate masks each IPv4 source address to its /24 prefix, immediately
+// returns ruraq.Drop for quarantined subnets, and sends a BurstSample when
+// a prefix exceeds burstWatermark. CompareAndSwap ensures at most one
+// evaluateBursts workqueue job is scheduled at a time.
 //
-// snippet offload.go:Inspect
+// snippet offload.go:Mitigate
 //
-// # Draining work in a kernel workqueue
+// # Workqueue EWMA scoring and automatic timer-based lease release
 //
-// The workqueue callback runs outside softirq context. It drains queued
-// alerts with select and updates the consolidated summary slot without
-// delaying packet delivery.
+// evaluateBursts drains queued burst samples in sleepable workqueue context,
+// updates an integer EWMA per /24, promotes confirmed abusers into
+// quarantine with a slog.Warn alert, and arms time.AfterFunc to lift
+// expired leases automatically.
 //
-// snippet offload.go:drainAlerts
+// snippet offload.go:evaluateBursts
+// snippet offload.go:releaseExpiredLeases
 //
 // # Userspace lifecycle
 //
-// The loader attaches Inspect to the chosen interface with
-// link.AttachXDP and prints consolidated stats until SIGINT or SIGTERM.
+// The loader attaches Mitigate to the chosen interface with
+// link.AttachXDP, streams slog warnings, and prints consolidated stats
+// until SIGINT or SIGTERM.
 //
 // snippet main.go:run
 package main

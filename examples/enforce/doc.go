@@ -1,43 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Enforcing runtime policy with LSM and RawTracepoint
+// Enforcing binary integrity and mmap policy with BPF LSM and SHA-256
 //
-// Combining a raw syscall tracepoint with a Linux Security Module hook
-// lets a single Go package track per-task state in a native
-// map[*ruraq.Task]V (BPF_MAP_TYPE_TASK_STORAGE), deny unsafe operations
-// with [syscall.EPERM], and stream audit records to user space over a
-// send-only channel (BPF_MAP_TYPE_RINGBUF).
+// Combining a sleepable [ruraq.BinaryParameters] exec hook with an mmap LSM
+// gate lets a single Go package inspect executable headers directly from the
+// kernel, hash them with a compact FIPS 180-4 SHA-256 implementation inside
+// the 512-byte eBPF stack budget, match ELF magic bytes, propagate per-task
+// trust tiers through map[*ruraq.Task]V (BPF_MAP_TYPE_TASK_STORAGE), and
+// stream structured audit alerts over a send-only channel (BPF_MAP_TYPE_RINGBUF).
 //
-// # Per-task state and audit channel
+// # Digest policy, task storage, and audit ring buffer
 //
-// A package-level map[*ruraq.Task]V attaches typed values directly to
-// kernel task structs, and chan<- DenyEvent exposes a non-blocking Go
-// channel send for audit events.
+// digestPolicy maps 32-byte SHA-256 header digests to trust tiers, taskTrust
+// binds the active tier to each kernel task_struct, and alerts streams
+// AuditAlert records without blocking.
 //
-// snippet enforce.go:DenyEvent
-// snippet enforce.go:taskPolicy
-// snippet enforce.go:denies
+// snippet enforce.go:AuditAlert
+// snippet enforce.go:digestPolicy
+// snippet enforce.go:taskTrust
+// snippet enforce.go:alerts
 //
-// # Tagging tasks on syscall entry
+// # Verifying executable headers on exec
 //
-// MarkTask records the first observed syscall number per task in
-// taskPolicy.
+// VerifyBinary reads the first 64 bytes of the target binary via
+// BinaryParameters.ReadAt, classifies ELF executables versus scripts using
+// elfMagic, hashes the header with FIPS 180-4 SHA-256 (matching
+// crypto/sha256.Sum256 in user space), denies blocked digests with
+// syscall.EPERM, and records the trust tier on the current task.
 //
-// snippet enforce.go:MarkTask
+// snippet enforce.go:VerifyBinary
 //
-// # Denying low-address mappings in LSM
+// # Enforcing per-task mmap restrictions
 //
-// GuardMmap preserves any prior LSM verdict, uses errors.Is to match
-// syscall.EPERM, and records a DenyEvent when a low address is
-// requested.
+// GuardMmap respects prior LSM verdicts, denies low/null mappings below
+// 65536, enforces upper-address bounds for restricted tasks, and emits an
+// AuditAlert on every rejection.
 //
 // snippet enforce.go:GuardMmap
 //
-// # Loading and reading audit events from user space
+// # Loading policy and streaming alerts from user space
 //
-// User space attaches both programs and reads DenyEvent records from
-// the ring buffer until shutdown.
+// User space optionally hashes a target executable into DigestPolicy, attaches
+// both LSM hooks, and prints AuditAlert records until shutdown.
 //
 // snippet main.go:run
 package main

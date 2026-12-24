@@ -30,7 +30,7 @@ func run(ctx context.Context, ifaceName string, interval time.Duration) error {
 	defer func() { _ = objs.Close() }()
 
 	xdpLink, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.Inspect,
+		Program:   objs.Mitigate,
 		Interface: iface.Index,
 	})
 	if err != nil {
@@ -52,11 +52,12 @@ func run(ctx context.Context, ifaceName string, interval time.Duration) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			var sum Summary
-			if err := objs.Stats.Lookup(uint32(0), &sum); err != nil {
+			var st QuarantineStats
+			if err := objs.Stats.Lookup(uint32(0), &st); err != nil {
 				return fmt.Errorf("read stats: %w", err)
 			}
-			fmt.Printf("drained=%d last_len=%d\n", sum.Drained, sum.LastLen)
+			fmt.Printf("dropped=%d quarantined=%d released=%d last_net=0x%08x last_ewma=%d\n",
+				st.Dropped, st.Quarantined, st.Released, st.LastQuarantinedNet, st.LastEWMA)
 		}
 	}
 }

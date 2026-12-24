@@ -1,30 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Measuring user-space function latency with uprobes
+// HDR Linear-Log2 latency histogram and return-status split with uprobes
 //
-// Measuring latency of a user-space function without modifying or
-// recompiling the target binary requires correlating entry and return
-// events per thread. This guide pairs [ruraq.Probe] (uprobe) and
-// [ruraq.RetProbe] (uretprobe) with a //ruraq:map lru map, a
-// //ruraq:map percpu array, and [time.Now] to build a lock-free log2
-// latency histogram in pure Go.
+// Measuring user-space function latency and error rates without recompiling
+// the target binary requires correlating entry and return events per thread.
+// This guide pairs [ruraq.Probe] (uprobe) and [ruraq.RetProbe] (uretprobe)
+// with a //ruraq:map lru table, a //ruraq:map percpu HDR Linear-Log2
+// histogram, and lock-free atomic max-latency tracking.
 //
-// # Bounded in-flight state and log2 buckets
+// # Bounded in-flight state and HDR buckets
 //
-// An LRU hash map stores entry timestamps keyed by thread ID so threads
-// that exit before returning never leak map slots. A per-CPU array holds
-// 32 log2 nanosecond buckets without cross-CPU lock contention.
+// An LRU hash map stores entry timestamps and caller instruction pointers
+// keyed by thread ID so exited threads never leak slots. A per-CPU array
+// holds 256 HDR Linear-Log2 buckets with 3 linear sub-bucket bits.
 //
-// snippet measure.go:inFlight
+// snippet measure.go:inFlightStart
+// snippet measure.go:inFlightPC
 // snippet measure.go:latencyBuckets
 //
-// # Correlating entry and return by thread ID
+// # Correlating entry registers and return values
 //
-// EnterCall records time.Now() keyed by unix.Gettid(). ExitCall removes the
-// timestamp, computes elapsed nanoseconds via time.Since, and increments
-// the matching log2 bucket using math/bits.Len64.
+// EnterCall captures the entry timestamp and caller PC via p.Registers().PC().
+// ExitCall computes elapsed nanoseconds, updates the HDR bucket via hdrBucket,
+// splits success versus error counts using rp.ReturnValue(), and records the
+// slowest caller PC with atomic CompareAndSwap.
 //
+// snippet measure.go:hdrBucket
 // snippet measure.go:EnterCall
 // snippet measure.go:ExitCall
 //
@@ -32,7 +34,7 @@
 //
 // User space opens the target ELF binary with link.OpenExecutable,
 // attaches both uprobe and uretprobe to the requested symbol, and prints
-// the aggregated per-CPU histogram on shutdown.
+// the aggregated HDR histogram and return-status summary on shutdown.
 //
 // snippet main.go:run
 package main

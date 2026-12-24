@@ -17,13 +17,15 @@ import (
 	"ruraq.dev"
 )
 
-func buildUDPWatchFrame(srcIP [4]byte, dstPort uint16) []byte {
-	frame := make([]byte, 54)
+func buildIPv4BurstFrame(srcIP [4]byte, size int) []byte {
+	if size < ethHeaderLen+ipv4HeaderMin {
+		size = ethHeaderLen + ipv4HeaderMin
+	}
+	frame := make([]byte, size)
 	binary.BigEndian.PutUint16(frame[12:14], etherTypeIPv4)
 	frame[14] = 0x45 // IPv4, IHL 5 (20 bytes)
-	frame[23] = ipProtoUDP
+	frame[23] = 17   // UDP
 	copy(frame[26:30], srcIP[:])
-	binary.BigEndian.PutUint16(frame[36:38], dstPort)
 	return frame
 }
 
@@ -41,33 +43,90 @@ func TestLoadSpec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBPF(): %v", err)
 	}
-	if spec.Programs["Inspect"] == nil {
-		t.Fatal("spec missing Inspect program")
+	if spec.Programs["Mitigate"] == nil {
+		t.Fatal("spec missing Mitigate program")
 	}
-	if spec.Maps["stats"] == nil {
-		t.Fatal("spec missing stats map")
+	for _, name := range []string{"bursts", "quarantine", "stats"} {
+		if spec.Maps[name] == nil {
+			t.Fatalf("spec missing map %q", name)
+		}
 	}
 }
 
-func TestNative_Inspect(t *testing.T) {
-	cooling.Store(false)
-	drained.Store(0)
-
-	frame := buildUDPWatchFrame([4]byte{192, 0, 2, 10}, watchPort)
-	var ctx ruraq.XDP
-	ctx.Data = frame
-
-	if got := Inspect(&ctx); got != ruraq.Pass {
-		t.Fatalf("Inspect() = %v, want Pass", got)
+func TestNative_Offload(t *testing.T) {
+	// Verify /24 prefix masking groups hosts in the same subnet.
+	a := binary.BigEndian.Uint32([]byte{198, 51, 100, 10})
+	b := binary.BigEndian.Uint32([]byte{198, 51, 100, 200})
+	c := binary.BigEndian.Uint32([]byte{203, 0, 113, 10})
+	if subnetPrefix(a) != subnetPrefix(b) {
+		t.Fatalf("same /24 masked differently: %#x vs %#x", subnetPrefix(a), subnetPrefix(b))
 	}
-	deadline := time.Now().Add(coolingWindow + 100*time.Millisecond)
-	for time.Now().Before(deadline) {
-		if drained.Load() >= 1 && !cooling.Load() {
-			return
+	if subnetPrefix(a) == subnetPrefix(c) {
+		t.Fatalf("distinct /24 collided: %#x", subnetPrefix(a))
+	}
+
+	// Verify EWMA convergence: (prev*3 + rate) >> 2.
+	var ewma uint64
+	ewma = updateEWMA(ewma, 512)
+	if ewma != 128 {
+		t.Fatalf("first updateEWMA(0, 512) = %d, want 128", ewma)
+	}
+	ewma = updateEWMA(ewma, 512)
+	if ewma != 224 {
+		t.Fatalf("second updateEWMA(128, 512) = %d, want 224", ewma)
+	}
+	if ewma < ewmaThreshold {
+		t.Fatalf("ewma %d below threshold %d", ewma, ewmaThreshold)
+	}
+
+	// Verify fast-path XDP mitigation + synchronous worker quarantine + lease release natively.
+	clear(subnetCounters)
+	clear(subnetEWMA)
+	clear(quarantine)
+	activeLeases = [maxActiveLeases]uint32{}
+	stats[0] = QuarantineStats{}
+	droppedPackets.Store(0)
+	quarantinedTotal.Store(0)
+	releasedTotal.Store(0)
+	// Keep workerActive set while feeding Mitigate so the host test drives
+	// evaluateBursts and releaseExpiredLeases synchronously without map races.
+	workerActive.Store(true)
+
+	burstFrame := buildIPv4BurstFrame([4]byte{198, 51, 100, 7}, 128)
+	for i := range burstWatermark {
+		var ctx ruraq.XDP
+		ctx.Data = burstFrame
+		if got := Mitigate(&ctx); got != ruraq.Pass {
+			t.Fatalf("burst frame %d verdict = %v, want Pass", i+1, got)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("native drain did not complete: drained=%d cooling=%v", drained.Load(), cooling.Load())
+
+	evaluateBursts()
+	if quarantinedTotal.Load() < 1 {
+		t.Fatalf("subnet was not quarantined in native execution")
+	}
+
+	// Another host in the same /24 should be dropped while a clean /24 passes.
+	var sameNetCtx ruraq.XDP
+	sameNetCtx.Data = buildIPv4BurstFrame([4]byte{198, 51, 100, 99}, 128)
+	if got := Mitigate(&sameNetCtx); got != ruraq.Drop {
+		t.Fatalf("quarantined /24 verdict = %v, want Drop", got)
+	}
+
+	var cleanNetCtx ruraq.XDP
+	cleanNetCtx.Data = buildIPv4BurstFrame([4]byte{203, 0, 113, 5}, 128)
+	if got := Mitigate(&cleanNetCtx); got != ruraq.Pass {
+		t.Fatalf("clean /24 verdict = %v, want Pass", got)
+	}
+
+	// Release leases synchronously and verify traffic is admitted again.
+	releaseExpiredLeases()
+	if releasedTotal.Load() < 1 {
+		t.Fatalf("quarantine lease did not expire")
+	}
+	if got := Mitigate(&sameNetCtx); got != ruraq.Pass {
+		t.Fatalf("post-expiry verdict = %v, want Pass", got)
+	}
 }
 
 func TestKernel_Offload(t *testing.T) {
@@ -87,43 +146,65 @@ func TestKernel_Offload(t *testing.T) {
 	}
 	defer func() { _ = objs.Close() }()
 
-	frame := buildUDPWatchFrame([4]byte{192, 0, 2, 10}, watchPort)
-	ret, _, err := objs.Inspect.Test(frame)
-	if err != nil {
-		t.Fatalf("Inspect.Test(1): %v", err)
-	}
-	if ret != 2 {
-		t.Fatalf("Inspect(1) = %d, want XDP_PASS (2)", ret)
+	// Send burst from 198.51.100.0/24; initial burst passes and schedules bpf_wq.
+	burstFrame := buildIPv4BurstFrame([4]byte{198, 51, 100, 10}, 128)
+	for i := range burstWatermark {
+		ret, _, err := objs.Mitigate.Test(burstFrame)
+		if err != nil {
+			t.Fatalf("Mitigate.Test(burst %d): %v", i+1, err)
+		}
+		if ret != 2 {
+			t.Fatalf("Mitigate(burst %d) = %d, want XDP_PASS (2)", i+1, ret)
+		}
 	}
 
-	waitForDrained := func(want uint64) Summary {
-		deadline := time.Now().Add(300 * time.Millisecond)
-		var sum Summary
+	waitForStats := func(check func(QuarantineStats) bool, desc string) QuarantineStats {
+		deadline := time.Now().Add(400 * time.Millisecond)
+		var st QuarantineStats
 		for time.Now().Before(deadline) {
-			if err := objs.Stats.Lookup(uint32(0), &sum); err == nil && sum.Drained >= want {
-				return sum
+			if err := objs.Stats.Lookup(uint32(0), &st); err == nil && check(st) {
+				return st
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for drained >= %d (got %+v)", want, sum)
-		return sum
+		t.Fatalf("timed out waiting for %s (got %+v)", desc, st)
+		return st
 	}
 
-	sum := waitForDrained(1)
-	if sum.LastLen != uint32(len(frame)) {
-		t.Fatalf("summary.LastLen = %d, want %d", sum.LastLen, len(frame))
+	st := waitForStats(func(s QuarantineStats) bool { return s.Quarantined >= 1 }, "quarantined >= 1")
+	wantNet := subnetPrefix(binary.BigEndian.Uint32([]byte{198, 51, 100, 10}))
+	if st.LastQuarantinedNet != wantNet {
+		t.Fatalf("LastQuarantinedNet = %#x, want %#x", st.LastQuarantinedNet, wantNet)
 	}
 
-	// Wait past coolingWindow so bpf_timer resets cooling and permits a second cycle.
-	time.Sleep(coolingWindow + 25*time.Millisecond)
-	ret, _, err = objs.Inspect.Test(frame)
+	// Next packet from same /24 gets XDP_DROP (1), while a clean /24 gets XDP_PASS (2).
+	sameNetFrame := buildIPv4BurstFrame([4]byte{198, 51, 100, 99}, 128)
+	ret, _, err := objs.Mitigate.Test(sameNetFrame)
 	if err != nil {
-		t.Fatalf("Inspect.Test(2): %v", err)
+		t.Fatalf("Mitigate.Test(quarantined): %v", err)
+	}
+	if ret != 1 {
+		t.Fatalf("Mitigate(quarantined /24) = %d, want XDP_DROP (1)", ret)
+	}
+
+	cleanFrame := buildIPv4BurstFrame([4]byte{203, 0, 113, 5}, 128)
+	ret, _, err = objs.Mitigate.Test(cleanFrame)
+	if err != nil {
+		t.Fatalf("Mitigate.Test(clean): %v", err)
 	}
 	if ret != 2 {
-		t.Fatalf("Inspect(2) = %d, want XDP_PASS (2)", ret)
+		t.Fatalf("Mitigate(clean /24) = %d, want XDP_PASS (2)", ret)
 	}
-	waitForDrained(2)
+
+	// Wait for bpf_timer lease expiry and confirm the /24 returns to XDP_PASS (2).
+	waitForStats(func(s QuarantineStats) bool { return s.Released >= 1 }, "released >= 1")
+	ret, _, err = objs.Mitigate.Test(sameNetFrame)
+	if err != nil {
+		t.Fatalf("Mitigate.Test(post-expiry): %v", err)
+	}
+	if ret != 2 {
+		t.Fatalf("Mitigate(post-expiry) = %d, want XDP_PASS (2)", ret)
+	}
 }
 
 func BenchmarkKernel_Offload(b *testing.B) {
@@ -143,11 +224,11 @@ func BenchmarkKernel_Offload(b *testing.B) {
 	}
 	defer func() { _ = objs.Close() }()
 
-	frame := buildUDPWatchFrame([4]byte{192, 0, 2, 10}, watchPort)
+	frame := buildIPv4BurstFrame([4]byte{203, 0, 113, 10}, 64)
 	b.ResetTimer()
-	_, dur, err := objs.Inspect.Benchmark(frame, b.N, nil)
+	_, dur, err := objs.Mitigate.Benchmark(frame, b.N, nil)
 	if err != nil {
-		b.Fatalf("Inspect.Benchmark(): %v", err)
+		b.Fatalf("Mitigate.Benchmark(): %v", err)
 	}
 	b.ReportMetric(float64(dur.Nanoseconds()), "ns/pkt")
 }

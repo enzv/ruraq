@@ -18,7 +18,19 @@ import (
 	"github.com/cilium/ebpf/link"
 )
 
-func run(ctx context.Context, ifaceName, cgroupPath string, denyPort uint) error {
+func sumMeshStat(objs *BPFObjects, idx uint32) (uint64, error) {
+	var perCPU []uint64
+	if err := objs.MeshStats.Lookup(idx, &perCPU); err != nil {
+		return 0, err
+	}
+	var total uint64
+	for _, n := range perCPU {
+		total += n
+	}
+	return total, nil
+}
+
+func run(ctx context.Context, ifaceName, cgroupPath string, denyPort, meshPort, gatewayIf uint) error {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return fmt.Errorf("lookup interface %q: %w", ifaceName, err)
@@ -33,6 +45,16 @@ func run(ctx context.Context, ifaceName, cgroupPath string, denyPort uint) error
 	if denyPort > 0 && denyPort <= 65535 {
 		if err := objs.PolicyPorts.Put(uint16(denyPort), uint8(1)); err != nil {
 			return fmt.Errorf("configure policy port %d: %w", denyPort, err)
+		}
+	}
+	if meshPort > 0 && meshPort <= 65535 {
+		cfg := MeshConfig{
+			MeshPort:       uint16(meshPort),
+			TargetSlot:     1,
+			GatewayIfIndex: uint32(gatewayIf),
+		}
+		if err := objs.MeshConfig.Put(uint32(0), cfg); err != nil {
+			return fmt.Errorf("configure mesh port %d: %w", meshPort, err)
 		}
 	}
 
@@ -83,13 +105,15 @@ func run(ctx context.Context, ifaceName, cgroupPath string, denyPort uint) error
 }
 
 func main() {
-	iface := flag.String("iface", "lo", "network interface for TC ingress")
+	iface := flag.String("iface", "lo", "network interface for TCX ingress")
 	cgroup := flag.String("cgroup", "/sys/fs/cgroup", "cgroup v2 path for SockOps")
 	denyPort := flag.Uint("deny-port", 0, "optional TCP/UDP destination port to drop")
+	meshPort := flag.Uint("mesh-port", 15001, "internal service-mesh port to guard")
+	gatewayIf := flag.Uint("gateway-ifindex", 0, "optional gateway interface index for TCX redirect")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx, *iface, *cgroup, *denyPort)
+	err := run(ctx, *iface, *cgroup, *denyPort, *meshPort, *gatewayIf)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "redirect: %v\n", err)

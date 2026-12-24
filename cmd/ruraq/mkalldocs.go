@@ -1516,6 +1516,15 @@ func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
 	if strings.Contains(text, "KernelType") || strings.Contains(text, "FieldExists") {
 		feats["CO-RE"] = true
 	}
+	if strings.Contains(text, "FieldExists") {
+		feats["field-exists"] = true
+	}
+	if strings.Contains(text, "fentry/") && strings.Contains(text, "fexit/") {
+		feats["fentry-fexit"] = true
+	}
+	if strings.Contains(text, "ProbeReadUser") || strings.Contains(text, "ProbeReadKernel") {
+		feats["probe-read"] = true
+	}
 	if strings.Contains(text, "time.AfterFunc") {
 		feats["timers"] = true
 	}
@@ -1525,23 +1534,41 @@ func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
 	if strings.Contains(text, "raw_tp/sys_exit") {
 		feats["raw_tp_syscalls"] = true
 	}
-	if strings.Contains(text, "make(chan ") {
+	if strings.Contains(text, "make(chan ") || strings.Contains(text, "<-") {
 		feats["channels"] = true
+	}
+	if strings.Contains(text, "//ruraq:map queue") || strings.Contains(text, "make([]") {
+		feats["queue-stack"] = true
 	}
 	if strings.Contains(text, "ruraq.Arena") {
 		feats["arena"] = true
 	}
-	if strings.Contains(text, "ruraq.Kptr") {
+	if strings.Contains(text, "atomic.Pointer[") {
 		feats["kptr"] = true
 	}
-	if strings.Contains(text, "ruraq:structopstable") {
+	if strings.Contains(text, "ruraq:structopstable") || strings.Contains(text, "ruraq:struct_ops") {
 		feats["struct_ops"] = true
 	}
 	if strings.Contains(text, "\tgo ") {
 		feats["bpf_wq"] = true
 	}
-	if strings.Contains(text, "]map[") || strings.Contains(text, "]map[") {
+	if strings.Contains(text, "]map[") {
 		feats["map-in-map"] = true
+	}
+	if strings.Contains(text, "]func(*ruraq.") {
+		feats["tail-call"] = true
+	}
+	if strings.Contains(text, "*ruraq.BinaryParameters") || strings.Contains(text, `"crypto/sha256"`) {
+		feats["binary-reader"] = true
+	}
+	if strings.Contains(text, "//go:embed") {
+		feats["rodata-embed"] = true
+	}
+	if strings.Contains(text, "maps.All(") || strings.Contains(text, "maps.Keys(") || strings.Contains(text, "maps.Values(") {
+		feats["for-each-map"] = true
+	}
+	if strings.Contains(text, "net.DialUDP(") {
+		feats["ksock"] = true
 	}
 	if strings.Contains(text, "chan<- ") {
 		feats["ringbuf"] = true

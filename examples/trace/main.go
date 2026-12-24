@@ -15,10 +15,17 @@ import (
 	"github.com/cilium/ebpf/link"
 )
 
-func sumPerCPU(vals []uint64) uint64 {
-	var total uint64
+func sumOpenStats(vals []OpenStats) OpenStats {
+	var total OpenStats
 	for _, v := range vals {
-		total += v
+		total.Syscalls += v.Syscalls
+		total.Entered += v.Entered
+		total.Granted += v.Granted
+		total.Denied += v.Denied
+		total.RegularFiles += v.RegularFiles
+		total.ExecFiles += v.ExecFiles
+		total.WriteAttempts += v.WriteAttempts
+		total.TotalLatencyNs += v.TotalLatencyNs
 	}
 	return total
 }
@@ -35,11 +42,19 @@ func run(ctx context.Context, pid uint, interval time.Duration) error {
 		return fmt.Errorf("insert PID %d into BloomFilter: %w", targetPID, err)
 	}
 
+	openAtLink, err := link.AttachTracing(link.TracingOptions{
+		Program: objs.AuditOpenAt,
+	})
+	if err != nil {
+		return fmt.Errorf("attach fentry/do_sys_openat2: %w", err)
+	}
+	defer func() { _ = openAtLink.Close() }()
+
 	enterLink, err := link.AttachTracing(link.TracingOptions{
 		Program: objs.EnterOpen,
 	})
 	if err != nil {
-		return fmt.Errorf("attach fentry/do_sys_openat2: %w", err)
+		return fmt.Errorf("attach fentry/vfs_open: %w", err)
 	}
 	defer func() { _ = enterLink.Close() }()
 
@@ -47,7 +62,7 @@ func run(ctx context.Context, pid uint, interval time.Duration) error {
 		Program: objs.ExitOpen,
 	})
 	if err != nil {
-		return fmt.Errorf("attach fexit/do_sys_openat2: %w", err)
+		return fmt.Errorf("attach fexit/vfs_open: %w", err)
 	}
 	defer func() { _ = exitLink.Close() }()
 
@@ -59,9 +74,11 @@ func run(ctx context.Context, pid uint, interval time.Duration) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			var vals []uint64
-			if err := objs.CallCounts.Lookup(targetPID, &vals); err == nil {
-				fmt.Printf("pid=%d openat2_events=%d\n", targetPID, sumPerCPU(vals))
+			var vals []OpenStats
+			if err := objs.OpenStats.Lookup(targetPID, &vals); err == nil {
+				st := sumOpenStats(vals)
+				fmt.Printf("pid=%d syscalls=%d entered=%d granted=%d denied=%d regular=%d exec=%d writes=%d latency_ns=%d\n",
+					targetPID, st.Syscalls, st.Entered, st.Granted, st.Denied, st.RegularFiles, st.ExecFiles, st.WriteAttempts, st.TotalLatencyNs)
 			}
 		}
 	}

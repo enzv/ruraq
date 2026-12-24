@@ -1,43 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Transparent L4 service rewriting with cgroup/connect4 and map-in-map swaps
+// ClusterIP L4 Blue/Green rewriting and rootless privileged binds with cgroup/sock_addr
 //
-// Rewriting a destination address during connect(2) lets applications dial
-// a stable virtual IP while the kernel connects directly to a live backend.
-// Storing backend routes inside a [1]map[uint16]Backend (array of maps)
-// lets userspace prepare a new routing table and swap the active slot
-// atomically.
+// Rewriting destination addresses during connect(2) and sendmsg(2) lets
+// workloads dial a stable ClusterIP for both TCP and UDP while the kernel
+// distributes traffic across live replicas. Storing Blue (slot 0) and
+// Green (slot 1) tables inside a [2]map[VIPSlot]Backend array-of-maps lets
+// userspace stage a new generation and flip activeGen atomically.
 //
-// # Declaring a map-in-map routing table
+// # Declaring Blue/Green map-in-map generations and allowlist
 //
-// The outer array holds a single active slot pointing to an inner
-// hash map keyed by service port. Userspace builds a fresh inner map
-// and replaces slot 0 in one syscall.
+// generations holds two inner hash maps (Blue and Green) keyed by VIPSlot.
+// activeGen selects slot 0 or 1, serviceReplicas holds the replica count N
+// per VIPKey, rrCounter drives lock-free round-robin selection, and
+// bindAllowlist enables rootless binds on ports below 1024.
 //
+// snippet rewrite.go:VIPKey
+// snippet rewrite.go:VIPSlot
 // snippet rewrite.go:Backend
-// snippet rewrite.go:routes
-// snippet rewrite.go:lastLocalPort
+// snippet rewrite.go:generations
 //
-// # Rewriting connect(2) destinations
+// # Rewriting TCP connect(2) and UDP sendmsg(2) destinations
 //
-// Connect4 inspects the requested IPv4 address and port. When the active
-// inner table contains a matching Backend, SetAddrPort replaces the socket
-// target before the TCP handshake starts.
+// Connect4 and SendMsg4 share lookupBackend to pick the next replica from
+// the active generation and replace the socket destination via SetAddrPort.
 //
+// snippet rewrite.go:lookupBackend
 // snippet rewrite.go:Connect4
+// snippet rewrite.go:SendMsg4
 //
-// # Observing established sockets
+// # Permitting rootless privileged binds via BypassCap
 //
-// TrackEstablished attaches to sockops on the same cgroup and records the
-// local port whenever an active TCP connection reaches ESTABLISHED.
+// Bind4 inspects cgroup/bind4 requests and calls sa.BypassCap() when a
+// port below 1024 appears in bindAllowlist.
 //
-// snippet rewrite.go:TrackEstablished
+// snippet rewrite.go:Bind4
 //
-// # Atomic blue/green swap from userspace
+// # Installing generations and attaching cgroup hooks from userspace
 //
-// The loader creates an inner HashMap, populates its entries, writes its
-// file descriptor into slot 0 of Routes, and attaches both cgroup programs.
+// The loader populates an inner generation map, installs its FD into
+// generations[0], configures serviceReplicas and bindAllowlist,
+// and attaches Connect4, SendMsg4, and Bind4 to the cgroup.
 //
 // snippet main.go:run
 package main

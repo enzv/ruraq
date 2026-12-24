@@ -12,6 +12,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 )
 
 func TestLoadSpec(t *testing.T) {
@@ -24,10 +25,45 @@ func TestLoadSpec(t *testing.T) {
 			t.Fatalf("spec missing program %q", name)
 		}
 	}
-	for _, name := range []string{"targetPID", "events"} {
+	for _, name := range []string{"targetPID", "events", "inFlightStart", "inFlightNr", "pidStates"} {
 		if spec.Maps[name] == nil {
 			t.Fatalf("spec missing map %q", name)
 		}
+	}
+}
+
+func TestNative_Audit(t *testing.T) {
+	var st AuditState
+
+	// Benign syscall keeps stageNone and no alert.
+	st, alert := advanceAuditState(st, unix.SYS_GETPID, 1234)
+	if st.Stage != stageNone || alert != alertNone || st.PrevSyscallNr != unix.SYS_GETPID {
+		t.Fatalf("after getpid: state=%+v alert=%d", st, alert)
+	}
+
+	// Network socket creation transitions to stageNetworkSocket.
+	st, alert = advanceAuditState(st, unix.SYS_SOCKET, 3)
+	if st.Stage != stageNetworkSocket || alert != alertNone {
+		t.Fatalf("after socket: state=%+v alert=%d", st, alert)
+	}
+
+	// Subsequent execve triggers suspicious reverse-shell sequence alert.
+	st, alert = advanceAuditState(st, unix.SYS_EXECVE, 0)
+	if st.Stage != stageExecOrDup || alert != alertSuspiciousSequence {
+		t.Fatalf("after socket->execve: state=%+v alert=%d, want stage=%d alert=%d",
+			st, alert, stageExecOrDup, alertSuspiciousSequence)
+	}
+
+	// Privilege denial (-EPERM / -EACCES) increments DeniedCount and alerts.
+	st, alert = advanceAuditState(st, unix.SYS_OPENAT, -int64(syscall.EACCES))
+	if st.DeniedCount != 1 || alert != alertPrivilegeDenied {
+		t.Fatalf("after EACCES: state=%+v alert=%d, want DeniedCount=1 alert=%d",
+			st, alert, alertPrivilegeDenied)
+	}
+	st, alert = advanceAuditState(st, unix.SYS_KILL, -int64(syscall.EPERM))
+	if st.DeniedCount != 2 || alert != alertPrivilegeDenied {
+		t.Fatalf("after EPERM: state=%+v alert=%d, want DeniedCount=2 alert=%d",
+			st, alert, alertPrivilegeDenied)
 	}
 }
 
@@ -42,7 +78,7 @@ func TestKernel_Audit(t *testing.T) {
 	}
 	defer func() { _ = objs.Close() }()
 
-	// 1. Trigger iter/task and confirm tasksSeen > 0.
+	// 1. Trigger iter/task and confirm tasksSeen > 0 and task comm captured.
 	iterLink, err := link.AttachIter(link.IterOptions{Program: objs.WalkTasks})
 	if err != nil {
 		t.Fatalf("AttachIter(WalkTasks): %v", err)
@@ -67,7 +103,7 @@ func TestKernel_Audit(t *testing.T) {
 		t.Fatal("tasksSeen = 0 after draining iter/task, want > 0")
 	}
 
-	// 2. Capture raw sys_enter/sys_exit for our own PID via BPF_MAP_TYPE_QUEUE.
+	// 2. Capture correlated raw sys_enter/sys_exit events via BPF_MAP_TYPE_QUEUE.
 	selfPID := uint32(os.Getpid())
 	if err := objs.TargetPID.Put(uint32(0), selfPID); err != nil {
 		t.Fatalf("TargetPID.Put(%d): %v", selfPID, err)
@@ -91,7 +127,7 @@ func TestKernel_Audit(t *testing.T) {
 	}
 	defer func() { _ = exitLink.Close() }()
 
-	gotPID, _, _ := syscall.RawSyscall(syscall.SYS_GETPID, 0, 0, 0)
+	gotPID, _, _ := syscall.RawSyscall(unix.SYS_GETPID, 0, 0, 0)
 	if uint32(gotPID) != selfPID {
 		t.Fatalf("SYS_GETPID = %d, want %d", gotPID, selfPID)
 	}
@@ -101,24 +137,21 @@ func TestKernel_Audit(t *testing.T) {
 	_ = enterLink.Close()
 	_ = exitLink.Close()
 
-	var sawEnter, sawExit bool
+	var sawGetpid bool
 	for {
-		var rec SyscallRecord
-		err := objs.Events.LookupAndDelete(nil, &rec)
+		var ev AuditEvent
+		err := objs.Events.LookupAndDelete(nil, &ev)
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			break
 		}
 		if err != nil {
 			t.Fatalf("Events.LookupAndDelete(): %v", err)
 		}
-		if rec.Kind == 1 && rec.Number == syscall.SYS_GETPID {
-			sawEnter = true
-		}
-		if rec.Kind == 2 && rec.Result == int64(selfPID) {
-			sawExit = true
+		if ev.PID == selfPID && ev.SyscallNr == unix.SYS_GETPID && ev.Result == int64(selfPID) && commString(ev.Comm) != "" {
+			sawGetpid = true
 		}
 	}
-	if !sawEnter || !sawExit {
-		t.Fatalf("syscall audit queue incomplete: sawEnter=%v sawExit=%v", sawEnter, sawExit)
+	if !sawGetpid {
+		t.Fatal("syscall audit queue did not capture correlated SYS_GETPID AuditEvent")
 	}
 }

@@ -1,38 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Tracing kernel calls with fentry, fexit, CO-RE, and BloomFilter
+// Portable CO-RE VFS auditing with fentry, fexit, KernelType, and BloomFilter
 //
-// BTF trampolines (fentry and fexit) let Go programs instrument kernel
-// functions with minimal overhead while [ruraq.KernelType] and
+// BTF trampolines (fentry and fexit) pass typed kernel arguments directly
+// to Go programs with minimal overhead while [ruraq.KernelType] and
 // [ruraq.FieldExists] preserve Compile-Once Run-Everywhere (CO-RE)
-// portability across kernel releases. This guide pairs them with a
-// native Bloom filter (//ruraq:map bloom) for fast PID filtering and a
-// per-CPU hash map for contention-free counters.
+// portability across kernel releases. This guide pairs a //ruraq:map bloom
+// filter for O(1) PID filtering with CO-RE projections of struct path and
+// struct file to audit openat2 syscalls, write intent, regular versus
+// executable file opens, latency, and granted versus denied outcomes.
 //
-// # CO-RE type projection and kernel state
+// # CO-RE projections and audit maps
 //
-// Declaring a struct with an anonymous ruraq.KernelType field binds it
-// to vmlinux BTF without C headers.
+// kernelPath traverses dentry.d_inode.i_mode and kernelFile projects
+// f_flags via BTF field tags without C headers. watchedPIDs filters target
+// processes in O(1), inFlightStart correlates entry and exit timestamps per
+// thread, and openStats stores contention-free per-CPU counters.
 //
-// snippet trace.go:taskStruct
+// snippet trace.go:kernelPath
+// snippet trace.go:kernelFile
+// snippet trace.go:OpenStats
 // snippet trace.go:watchedPIDs
-// snippet trace.go:callCounts
+// snippet trace.go:openStats
 //
-// # Instrumenting function entry and exit
+// # Auditing VFS open flags, outcomes, and file modes
 //
-// EnterOpen checks BTF field availability with FieldExists, filters
-// the current PID through watchedPIDs, and increments callCounts.
-// ExitOpen tracks completed calls on the matching fexit trampoline.
+// AuditOpenAt counts openat2 syscalls for watched PIDs. EnterOpen guards
+// file.Flags with ruraq.FieldExists[kernelFile]("f_flags") to classify write
+// intent and starts the per-thread latency timer. ExitOpen correlates
+// latency, classifies granted versus denied opens, and inspects the opened
+// inode mode on fexit/vfs_open.
 //
+// snippet trace.go:AuditOpenAt
 // snippet trace.go:EnterOpen
 // snippet trace.go:ExitOpen
 //
 // # Loading and attaching from user space
 //
-// User space registers target PIDs in the Bloom filter, attaches both
-// tracing programs via link.AttachTracing, and reports counts on a
-// periodic ticker until shutdown.
+// User space registers target PIDs in the Bloom filter, attaches all three
+// tracing programs via link.AttachTracing, and reports aggregated per-CPU
+// OpenStats on a periodic ticker until shutdown.
 //
 // snippet main.go:run
 package main

@@ -5,6 +5,7 @@ package main
 
 import (
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,11 +30,30 @@ func TestLoadSpec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBPF(): %v", err)
 	}
-	if spec.Programs["Init"] == nil {
-		t.Fatal("spec missing Init program")
+	for _, name := range []string{"Init", "Enable", "Running", "Stopping", "Exit"} {
+		if spec.Programs[name] == nil {
+			t.Fatalf("spec missing program %q", name)
+		}
 	}
-	if spec.Maps["Ops"] == nil {
-		t.Fatal("spec missing Ops struct_ops map")
+	for _, name := range []string{"Ops", "runStart", "prevSwitches", "schedStats"} {
+		if spec.Maps[name] == nil {
+			t.Fatalf("spec missing map %q", name)
+		}
+	}
+}
+
+func TestNative_Schedule(t *testing.T) {
+	if !classifySlice(500*time.Microsecond, false, 1) {
+		t.Fatal("short voluntary sleep should classify as interactive")
+	}
+	if classifySlice(5*time.Millisecond, false, 1) {
+		t.Fatal("long slice >= 2ms should classify as batch")
+	}
+	if classifySlice(500*time.Microsecond, true, 1) {
+		t.Fatal("preempted runnable task should classify as batch")
+	}
+	if classifySlice(500*time.Microsecond, false, 0) {
+		t.Fatal("zero voluntary switches should classify as batch")
 	}
 }
 
@@ -72,18 +92,57 @@ func TestKernel_Schedule(t *testing.T) {
 		t.Fatalf("sched_ext state while attached = %q, want enabled", state)
 	}
 
+	// Drive both an interactive sleeper goroutine and a CPU-bound batch goroutine.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			time.Sleep(1 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		deadline := time.Now().Add(40 * time.Millisecond)
+		var acc uint64
+		for time.Now().Before(deadline) {
+			for i := range uint64(50000) {
+				acc += i * 7
+			}
+		}
+		_ = acc
+	}()
+	wg.Wait()
+
 	if err := opsLink.Close(); err != nil {
 		t.Fatalf("opsLink.Close(): %v", err)
 	}
 	closed = true
 
 	deadline := time.Now().Add(300 * time.Millisecond)
+	disabled := false
 	for time.Now().Before(deadline) {
 		state, err = readSchedExtState()
 		if err == nil && state == "disabled" {
-			return
+			disabled = true
+			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("sched_ext state after close = %q (err=%v), want disabled", state, err)
+	if !disabled {
+		t.Fatalf("sched_ext state after close = %q (err=%v), want disabled", state, err)
+	}
+
+	if got := sumStat(objs.SchedStats, statInit); got < 1 {
+		t.Fatalf("statInit = %d, want >= 1", got)
+	}
+	if got := sumStat(objs.SchedStats, statInteractive); got == 0 {
+		t.Fatal("statInteractive = 0, want > 0")
+	}
+	if got := sumStat(objs.SchedStats, statBatch); got == 0 {
+		t.Fatal("statBatch = 0, want > 0")
+	}
+	if got := sumStat(objs.SchedStats, statExit); got < 1 {
+		t.Fatalf("statExit = %d, want >= 1", got)
+	}
 }

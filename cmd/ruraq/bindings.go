@@ -454,7 +454,7 @@ func renderSlogBindingAdapters(stem, logReaderType, ringField, droppedField stri
 			return nil, fmt.Errorf("ruraq: slog source path for site %d contains a line break", site.ID)
 		}
 		fmt.Fprintf(&out, "var %sSlogPC%dOnce sync.Once\nvar %sSlogPC%dValue uintptr\n", prefix, site.ID, prefix, site.ID)
-		fmt.Fprintf(&out, "func %sSlogPC%d() uintptr { %sSlogPC%dOnce.Do(func() { var pcs [1]uintptr\n//line %s:%d\nruntime.Callers(1, pcs[:]); %sSlogPC%dValue = pcs[0] }); return %sSlogPC%dValue }\n", prefix, site.ID, prefix, site.ID, filepath.ToSlash(site.File), site.Line, prefix, site.ID, prefix, site.ID)
+		fmt.Fprintf(&out, "func %sSlogPC%d() uintptr { %sSlogPC%dOnce.Do(func() { var pcs [1]uintptr\n//line %s:%d\nruntime.Callers(1, pcs[:]) /*line zbpf.go:1*/\n%sSlogPC%dValue = pcs[0] }); return %sSlogPC%dValue }\n", prefix, site.ID, prefix, site.ID, filepath.ToSlash(site.File), site.Line, prefix, site.ID, prefix, site.ID)
 	}
 	fmt.Fprintf(&out, "func load%sObjectsWithLogs(spec *ebpf.CollectionSpec, obj any, opts *ebpf.CollectionOptions) error {\n", stem)
 	fmt.Fprintf(&out, "\tloaded, ok := obj.(*%sObjects)\n", stem)

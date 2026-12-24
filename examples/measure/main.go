@@ -64,9 +64,15 @@ func run(ctx context.Context, binaryPath, symbol string) error {
 	}
 	for b, n := range totals {
 		if n > 0 {
-			fmt.Printf("2^%-2d ns: %d\n", b, n)
+			fmt.Printf("hdr_bucket=%-3d count=%d\n", b, n)
 		}
 	}
+	var okCnt, errCnt, maxNs, slowPC uint64
+	_ = objs.SuccessCount.Get(&okCnt)
+	_ = objs.ErrorCount.Get(&errCnt)
+	_ = objs.MaxLatencyNs.Get(&maxNs)
+	_ = objs.SlowestPC.Get(&slowPC)
+	fmt.Printf("ok=%d err=%d max_ns=%d slowest_pc=0x%x\n", okCnt, errCnt, maxNs, slowPC)
 	return nil
 }
 

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -17,6 +18,13 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 )
+
+func commString(raw [16]byte) string {
+	if idx := bytes.IndexByte(raw[:], 0); idx >= 0 {
+		return string(raw[:idx])
+	}
+	return string(raw[:])
+}
 
 func run(ctx context.Context, pid uint) error {
 	var objs BPFObjects
@@ -73,15 +81,16 @@ func run(ctx context.Context, pid uint) error {
 			return nil
 		case <-ticker.C:
 			for {
-				var rec SyscallRecord
-				err := objs.Events.LookupAndDelete(nil, &rec)
+				var ev AuditEvent
+				err := objs.Events.LookupAndDelete(nil, &ev)
 				if errors.Is(err, ebpf.ErrKeyNotExist) {
 					break
 				}
 				if err != nil {
 					return fmt.Errorf("dequeue event: %w", err)
 				}
-				fmt.Printf("pid=%d kind=%d nr=%d res=%d\n", rec.PID, rec.Kind, rec.Number, rec.Result)
+				fmt.Printf("pid=%d comm=%q nr=%d prev=%d res=%d dur_ns=%d alert=%d\n",
+					ev.PID, commString(ev.Comm), ev.SyscallNr, ev.PrevSyscallNr, ev.Result, ev.DurationNs, ev.AlertKind)
 			}
 		}
 	}

@@ -1,50 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Hot-patching live eBPF programs with freplace and fmod_ret
+// Building a modular XDP tail-call pipeline with live freplace hot-patching and fmod_ret chaos injection
 //
-// Replacing a running eBPF program normally means detaching and
-// reattaching the hook. BPF extensions (freplace) let you swap a single
-// exported subfunction inside a live program without detaching it or
-// recreating maps. When the extension link closes, execution reverts to
-// the original body.
+// Replacing a running XDP pipeline normally requires detaching the hook and
+// losing live state. Combining a [N]func(*ruraq.XDP) ruraq.Verdict tail-call
+// program array (BPF_MAP_TYPE_PROG_ARRAY) with BPF extensions (freplace) lets
+// an entry stage dispatch into an L4/L7 inspector whose exported subfunction
+// can be hot-patched live with read-only //go:embed signatures, then reverted
+// simply by closing the extension link. An fmod_ret program in the same
+// package demonstrates targeted kernel error injection.
 //
-// # Exporting a replaceable subfunction
+// # Tail-call pipeline and exported policy hook
 //
-// The //ruraq:export directive marks PolicyVerdict with GlobalFunc
-// linkage in the base ELF's BTF so an extension can bind to its exact
-// signature.
+// IngressEntry validates Ethernet and IPv4/IPv6 headers, tallies per-CPU
+// protocol counters, and tail-calls stages[0] (InspectL4L7). InspectL4L7
+// extracts TCP flags, destination port, and a 4-byte L7 signature before
+// calling the //ruraq:export evaluate_payload subfunction.
 //
-// snippet extend.go:PolicyVerdict
+// snippet extend.go:stages
+// snippet extend.go:IngressEntry
+// snippet extend.go:InspectL4L7
+// snippet extend.go:EvaluatePayload
 //
-// # Calling the exported symbol from the entry point
+// # Targeted socket fault injection with fmod_ret
 //
-// Classify invokes PolicyVerdict like any normal Go function. By default
-// the base implementation rejects packets whose mode argument is zero.
+// OverrideSocketCreate intercepts security_socket_create and injects the
+// configured syscall.Errno for matching user-space PID and socket type when
+// ChaosRule.Enabled is set.
 //
-// snippet extend.go:Classify
+// snippet extend.go:ChaosRule
+// snippet extend.go:OverrideSocketCreate
 //
-// # Modifying kernel return values with fmod_ret
+// # Compiling an independent freplace hot-patch plugin
 //
-// A //ruraq:section fmod_ret/<fn> program intercepts an error-injectable
-// kernel function and returns nil or a syscall.Errno to override its
-// return value.
+// The plugin subpackage embeds amplification signatures in .rodata with
+// //go:embed and overrides evaluate_payload live without detaching XDP.
 //
-// snippet extend.go:OverrideKernelReturn
+// snippet plugin/plugin.go:blockedSignatures
+// snippet plugin/plugin.go:EvaluatePayloadHotPatch
 //
-// # Compiling an independent freplace plugin
+// # Wiring stages and hot-patching at runtime
 //
-// The plugin subpackage lives in its own directory so it builds into a
-// separate ELF referencing the base object's BTF. Its //ruraq:section
-// directive targets policy_verdict directly.
-//
-// snippet plugin/plugin.go:AllowAll
-//
-// # Swapping behavior at runtime
-//
-// The loader loads both ELFs, attaches AllowAll onto Classify via
-// link.AttachFreplace, and keeps the override active until SIGINT or
-// SIGTERM.
+// User space registers InspectL4L7 into stages[0], attaches IngressEntry, and
+// dynamically binds EvaluatePayloadHotPatch onto evaluate_payload until
+// SIGINT or SIGTERM.
 //
 // snippet main.go:run
 package main

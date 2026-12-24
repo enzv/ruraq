@@ -1,42 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Dynamic kernel memory with Arena pages and linear ownership
+// Count-Min Sketch in Arena memory with lock-free kptr publication
 //
-// eBPF programs have a 512-byte stack. When a program needs a
-// multi-kilobyte working buffer or acquires a kernel task reference,
-// [ruraq.Arena] (BPF_MAP_TYPE_ARENA) and linear ownership checking enforce
-// safe allocation and release at compile time without garbage collection.
+// eBPF programs have a 512-byte stack, far too small for a multi-kilobyte
+// sketch matrix. Pairing [ruraq.Arena] (BPF_MAP_TYPE_ARENA), linear task
+// ownership, and [atomic.Pointer] (BTF task_struct kptr via bpf_task_acquire
+// and bpf_kptr_xchg) lets a sleepable [ruraq.Syscall] program aggregate a
+// flow batch into a 4x256 Count-Min Sketch and record the winning
+// heavy-hitter report without leaks.
 //
-// # Declaring an Arena and a report map
+// # Declaring the Arena, flow batch, and kptr slot
 //
-// An [ruraq.Arena] reserves a virtual address window aligned to 64 KiB.
-// A regular [ruraq.Array] publishes the summarized result to user space.
+// An [ruraq.Arena] reserves a virtual address window for multi-page
+// allocations. flowBatch holds per-flow packet counts populated from user
+// space, lastOwner retains the last publishing task via a BTF kptr slot, and
+// reports mirrors the latest summary for inspection.
 //
+// snippet share.go:FlowEntry
+// snippet share.go:SketchWorkspace
+// snippet share.go:HeavyHitterReport
 // snippet share.go:scratch
-// snippet share.go:reports
+// snippet share.go:flowBatch
+// snippet share.go:lastOwner
 //
-// # Scoped multi-page scratchpad and task ownership
+// # Sketching flow batches and publishing atomically
 //
-// Publish allocates two 4 KiB pages from scratch with AllocPages, checks
-// for nil, aggregates 64 words in arena memory, and releases the pages
-// with Free. It then acquires a kernel reference to the current task via
-// ruraq.CurrentTask().Acquire() and closes it deterministically. The compiler
-// rejects leaks, double frees, escapes, and unchecked dereferences at
-// build time.
+// Publish acquires a kernel reference to the current task and transfers it
+// into lastOwner via bpf_kptr_xchg, allocates two 4 KiB Arena pages for
+// SketchWorkspace, scans flowBatch to compute four-row Count-Min Sketch
+// minimum estimates, publishes the summary report, and frees the Arena pages.
 //
 // snippet share.go:Publish
 //
-// # Single-page Arena allocation and reset
+// # Deterministic kptr release
 //
-// Reset allocates a single-page Summary with Alloc, releases it with
-// Free, and clears the published report.
+// Reset stores nil into lastOwner to release the retained task reference via
+// bpf_task_release and clears the summary slot.
 //
 // snippet share.go:Reset
 //
-// # Running sleepable syscall programs from userspace
+// # Running sleepable syscall programs from user space
 //
-// BPF_PROG_TYPE_SYSCALL programs execute on demand via BPF_PROG_TEST_RUN
+// BPF_PROG_TYPE_SYSCALL programs execute on demand via BPF_PROG_RUN
 // (prog.Run in cilium/ebpf) without attaching to a hook.
 //
 // snippet main.go:run

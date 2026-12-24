@@ -1,38 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Isolating cgroup v2 workloads across four BPF hooks
+// Hardening cgroup v2 workloads and shaping egress with ECN congestion signals
 //
-// Enforcing coherent isolation policies on a cgroup v2 workload spans
-// device access, sysctl writes, socket options, and ingress traffic.
-// This guide combines [ruraq.CgroupDevice], [ruraq.Sysctl],
-// [ruraq.SockOpt], and [ruraq.CgroupSKB] in one Go package backed by a
-// native Go hash map and a //ruraq:map percpu array.
+// Enforcing multi-tenant isolation on a cgroup v2 hierarchy combines device
+// gating, sysctl write validation, socket-option clamping, and sliding-window
+// egress congestion signaling. This guide unifies [ruraq.CgroupDevice],
+// [ruraq.Sysctl], [ruraq.SockOpt], and [ruraq.CgroupSKB] in one Go package
+// backed by a host-layout configuration array, atomic window counters, and a
+// //ruraq:map percpu array.
 //
-// # Shared policy and denial counters
+// # Shared configuration and telemetry state
 //
-// All four cgroup programs consult policyFlags using integer keys and
-// record blocked operations in denyCounts without cross-CPU locks.
+// IsolateConfig publishes runtime thresholds from user space while
+// windowStart, windowBytes, and hookCounters track egress volume and per-hook
+// enforcement outcomes without cross-CPU locks.
 //
-// snippet isolate.go:policyFlags
-// snippet isolate.go:denyCounts
-// snippet isolate.go:isDenied
+// snippet isolate.go:IsolateConfig
+// snippet isolate.go:isolateConfig
+// snippet isolate.go:hookCounters
 //
-// # Enforcing policy across four cgroup hooks
+// # Hardening device nodes, sysctl writes, and socket options
 //
-// Each hook inspects its typed kernel context and returns true to allow
-// or false to deny the operation.
+// GuardDevice blocks raw memory and host-escape device minors while permitting
+// standard pseudo-devices. GuardSysctl rejects partial lseek writes at
+// non-zero offsets. GuardSockOpt blocks SO_MARK, SO_BINDTODEVICE, and
+// IP_HDRINCL, and clamps oversized SO_SNDBUF requests in place via SetBytes.
 //
 // snippet isolate.go:GuardDevice
 // snippet isolate.go:GuardSysctl
 // snippet isolate.go:GuardSockOpt
+//
+// # Sliding-window egress shaping with ECN feedback
+//
+// ShapeEgress tracks bytes sent within each time window. Traffic below the
+// soft limit passes cleanly, ECN-capable packets between the soft and hard
+// limits trigger ReportCongestion (NET_XMIT_CN), and traffic exceeding the
+// hard limit is dropped. GuardIngress enforces optional ingress drops.
+//
+// snippet isolate.go:ShapeEgress
 // snippet isolate.go:GuardIngress
 //
-// # Attaching all four hooks to a cgroup v2 directory
+// # Attaching all five hooks to a cgroup v2 directory
 //
-// User space loads one BPFObjects struct, attaches all four programs to
-// the target cgroup v2 path, and detaches them cleanly in reverse order
-// on shutdown.
+// User space loads one BPFObjects struct, seeds IsolateConfig, attaches all
+// five programs to the target cgroup v2 path, and detaches them cleanly in
+// reverse order on shutdown.
 //
 // snippet main.go:run
 package main
