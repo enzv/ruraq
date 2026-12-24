@@ -349,7 +349,7 @@ func TestRodataBuilderDedupAlignAndEmpty(t *testing.T) {
 
 func TestRodataELFProperties(t *testing.T) {
 	// 1. Deduplication & instruction budget: 4 lookups into 256-byte pop8tab -> 256-byte .rodata, < 250 insns.
-	obj, err := testCompileObject("testdata/stdlib.go", "StdlibBitsOnesCount32", ebpf.XDP, &Options{License: "GPL"})
+	obj, err := testCompileObject("testdata/stdlib_math.go", "StdlibBitsOnesCount32", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile StdlibBitsOnesCount32: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestRodataELFProperties(t *testing.T) {
 	}
 
 	// 2. Alignment: 17-byte string + [64]uint32 -> array at offset 20 and emits LDXW.
-	alignObj, err := testCompileObject("testdata/stdlib.go", "RodataStringAndUint32Array", ebpf.XDP, &Options{License: "GPL"})
+	alignObj, err := testCompileObject("testdata/stdlib_bytes.go", "RodataStringAndUint32Array", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataStringAndUint32Array: %v", err)
 	}
@@ -392,7 +392,7 @@ func TestRodataELFProperties(t *testing.T) {
 	}
 
 	// 3. Constant-index folding: constStr[5] folds to immediate with no .rodata map.
-	foldObj, err := testCompileObject("testdata/stdlib.go", "RodataConstIndexFold", ebpf.XDP, &Options{License: "GPL"})
+	foldObj, err := testCompileObject("testdata/stdlib_bytes.go", "RodataConstIndexFold", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataConstIndexFold: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestRodataELFProperties(t *testing.T) {
 	}
 
 	// 4. Mutability guard: written package-level [32]uint32 stays in .data, not .rodata.
-	mutObj, err := testCompileObject("testdata/stdlib.go", "RodataMutableArrayNotFrozen", ebpf.XDP, &Options{License: "GPL"})
+	mutObj, err := testCompileObject("testdata/stdlib_bytes.go", "RodataMutableArrayNotFrozen", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataMutableArrayNotFrozen: %v", err)
 	}

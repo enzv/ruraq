@@ -4,7 +4,12 @@
 package internal
 
 import (
+	"encoding/binary"
 	"fmt"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,9 +19,16 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/ringbuf"
 
+	"ruraq.dev/internal/bpf"
+	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/loader"
+	"ruraq.dev/internal/mir"
+	"ruraq.dev/internal/obj"
 	"ruraq.dev/internal/testenv"
 )
 
@@ -82,41 +94,41 @@ const (
 	subjectSubprogramABI      = testenv.SubjectSubprogramABI
 	subjectTarget             = testenv.SubjectTarget
 
-	SubjectGenerics         = testenv.SubjectGenerics
-	SubjectDefer            = testenv.SubjectDefer
-	SubjectError            = testenv.SubjectError
-	SubjectInterface        = testenv.SubjectInterface
-	SubjectCalls            = testenv.SubjectCalls
-	SubjectControlFlow      = testenv.SubjectControlFlow
-	SubjectIntegers         = testenv.SubjectIntegers
-	SubjectFloat            = testenv.SubjectFloat
-	SubjectComplex          = testenv.SubjectComplex
-	SubjectStrings          = testenv.SubjectStrings
-	SubjectAtomics          = testenv.SubjectAtomics
-	SubjectChannels         = testenv.SubjectChannels
-	SubjectGoMaps           = testenv.SubjectGoMaps
-	SubjectRecursion        = testenv.SubjectRecursion
-	SubjectGlobals          = testenv.SubjectGlobals
-	SubjectMemory           = testenv.SubjectMemory
-	SubjectVariadic         = testenv.SubjectVariadic
-	SubjectMultipleReturns  = testenv.SubjectMultipleReturns
-	SubjectAsync            = testenv.SubjectAsync
-	SubjectPackages         = testenv.SubjectPackages
-	SubjectStdlibBinary     = testenv.SubjectStdlibBinary
-	SubjectStdlibBytes      = testenv.SubjectStdlibBytes
-	SubjectStdlibIO         = testenv.SubjectStdlibIO
-	SubjectStdlibMathBits   = testenv.SubjectStdlibMathBits
-	SubjectStdlibAudit      = testenv.SubjectStdlibAudit
-	SubjectProgramXDP       = testenv.SubjectProgramXDP
-	SubjectProgramTC        = testenv.SubjectProgramTC
-	SubjectMapHash          = testenv.SubjectMapHash
-	SubjectMapArray         = testenv.SubjectMapArray
-	SubjectMapRingBuffer    = testenv.SubjectMapRingBuffer
-	SubjectOwnership        = testenv.SubjectOwnership
-	SubjectBounds           = testenv.SubjectBounds
-	SubjectCORE             = testenv.SubjectCORE
-	SubjectSubprogramABI    = testenv.SubjectSubprogramABI
-	SubjectTarget           = testenv.SubjectTarget
+	SubjectGenerics        = testenv.SubjectGenerics
+	SubjectDefer           = testenv.SubjectDefer
+	SubjectError           = testenv.SubjectError
+	SubjectInterface       = testenv.SubjectInterface
+	SubjectCalls           = testenv.SubjectCalls
+	SubjectControlFlow     = testenv.SubjectControlFlow
+	SubjectIntegers        = testenv.SubjectIntegers
+	SubjectFloat           = testenv.SubjectFloat
+	SubjectComplex         = testenv.SubjectComplex
+	SubjectStrings         = testenv.SubjectStrings
+	SubjectAtomics         = testenv.SubjectAtomics
+	SubjectChannels        = testenv.SubjectChannels
+	SubjectGoMaps          = testenv.SubjectGoMaps
+	SubjectRecursion       = testenv.SubjectRecursion
+	SubjectGlobals         = testenv.SubjectGlobals
+	SubjectMemory          = testenv.SubjectMemory
+	SubjectVariadic        = testenv.SubjectVariadic
+	SubjectMultipleReturns = testenv.SubjectMultipleReturns
+	SubjectAsync           = testenv.SubjectAsync
+	SubjectPackages        = testenv.SubjectPackages
+	SubjectStdlibBinary    = testenv.SubjectStdlibBinary
+	SubjectStdlibBytes     = testenv.SubjectStdlibBytes
+	SubjectStdlibIO        = testenv.SubjectStdlibIO
+	SubjectStdlibMathBits  = testenv.SubjectStdlibMathBits
+	SubjectStdlibAudit     = testenv.SubjectStdlibAudit
+	SubjectProgramXDP      = testenv.SubjectProgramXDP
+	SubjectProgramTC       = testenv.SubjectProgramTC
+	SubjectMapHash         = testenv.SubjectMapHash
+	SubjectMapArray        = testenv.SubjectMapArray
+	SubjectMapRingBuffer   = testenv.SubjectMapRingBuffer
+	SubjectOwnership       = testenv.SubjectOwnership
+	SubjectBounds          = testenv.SubjectBounds
+	SubjectCORE            = testenv.SubjectCORE
+	SubjectSubprogramABI   = testenv.SubjectSubprogramABI
+	SubjectTarget          = testenv.SubjectTarget
 
 	compileOutcomeAccepted = testenv.CompileOutcomeAccepted
 	compileOutcomeRejected = testenv.CompileOutcomeRejected
@@ -130,32 +142,50 @@ const (
 	testTCRedirect = testenv.TCRedirect
 )
 
-func subject(t *testing.T, s testSubject)                              { testenv.SetSubject(t, s) }
-func Subject(t *testing.T, s TestSubject)                              { testenv.SetSubject(t, s) }
-func skipUnsupported(t testing.TB, capability, f string, args ...any)  { testenv.SkipUnsupported(t, capability, f, args...) }
-func skipUnavailable(t testing.TB, f string, args ...any)              { testenv.SkipUnavailable(t, f, args...) }
-func skipDisabled(t testing.TB, f string, args ...any)                 { testenv.SkipDisabled(t, f, args...) }
-func skipPermissionDenied(t testing.TB, f string, args ...any)         { testenv.SkipPermissionDenied(t, f, args...) }
-func requireKernelTests(t testing.TB)                                  { testenv.RequireKernel(t) }
-func RequireKernelTests(t *testing.T)                                  { testenv.RequireKernel(t) }
-func recordCompileOutcome(t *testing.T, outcome compileOutcome)        { testenv.RecordCompileOutcome(t, outcome) }
-func requireCompileRejection(t *testing.T, err error, want string)     { testenv.RequireCompileRejection(t, err, want) }
-func recordKernelObjectRoute(t *testing.T, route string)               { testenv.RecordKernelObjectRoute(t, route) }
-func recordKernelObjectSource(t *testing.T, source string)             { testenv.RecordKernelObjectSource(t, source) }
-func recordKernelObjectFixture(t *testing.T, fixture string)           { testenv.RecordKernelObjectFixture(t, fixture) }
-func recordKernelEnvironment(t *testing.T, rel, arch, goVer string)    { testenv.RecordKernelEnvironment(t, rel, arch, goVer) }
-func recordKernelLSMActive(t *testing.T, active string)                { testenv.RecordKernelLSMActive(t, active) }
-func recordFlowDissectorEncoding(t *testing.T, encoding string)        { testenv.RecordFlowDissectorEncoding(t, encoding) }
-func recordCollection(t *testing.T, spec *ebpf.CollectionSpec)         { testenv.RecordCollection(t, spec) }
-func RecordGoParity(t *testing.T, matched bool)                        { testenv.RecordGoParity(t, matched) }
-func recordKernelObject(t *testing.T, obj []byte, entries ...string)   { testenv.RecordKernelObject(t, obj, entries...) }
-func recordKernelVerifierOutcome(t *testing.T, err error)              { testenv.RecordVerifierOutcome(t, err) }
+func subject(t *testing.T, s testSubject) { testenv.SetSubject(t, s) }
+func Subject(t *testing.T, s TestSubject) { testenv.SetSubject(t, s) }
+func skipUnsupported(t testing.TB, capability, f string, args ...any) {
+	testenv.SkipUnsupported(t, capability, f, args...)
+}
+func skipUnavailable(t testing.TB, f string, args ...any) { testenv.SkipUnavailable(t, f, args...) }
+func skipDisabled(t testing.TB, f string, args ...any)    { testenv.SkipDisabled(t, f, args...) }
+func skipPermissionDenied(t testing.TB, f string, args ...any) {
+	testenv.SkipPermissionDenied(t, f, args...)
+}
+func requireKernelTests(t testing.TB) { testenv.RequireKernel(t) }
+func RequireKernelTests(t *testing.T) { testenv.RequireKernel(t) }
+func recordCompileOutcome(t *testing.T, outcome compileOutcome) {
+	testenv.RecordCompileOutcome(t, outcome)
+}
+func requireCompileRejection(t *testing.T, err error, want string) {
+	testenv.RequireCompileRejection(t, err, want)
+}
+func recordKernelObjectRoute(t *testing.T, route string) { testenv.RecordKernelObjectRoute(t, route) }
+func recordKernelObjectSource(t *testing.T, source string) {
+	testenv.RecordKernelObjectSource(t, source)
+}
+func recordKernelObjectFixture(t *testing.T, fixture string) {
+	testenv.RecordKernelObjectFixture(t, fixture)
+}
+func recordKernelEnvironment(t *testing.T, rel, arch, goVer string) {
+	testenv.RecordKernelEnvironment(t, rel, arch, goVer)
+}
+func recordKernelLSMActive(t *testing.T, active string) { testenv.RecordKernelLSMActive(t, active) }
+func recordFlowDissectorEncoding(t *testing.T, encoding string) {
+	testenv.RecordFlowDissectorEncoding(t, encoding)
+}
+func recordCollection(t *testing.T, spec *ebpf.CollectionSpec) { testenv.RecordCollection(t, spec) }
+func RecordGoParity(t *testing.T, matched bool)                { testenv.RecordGoParity(t, matched) }
+func recordKernelObject(t *testing.T, obj []byte, entries ...string) {
+	testenv.RecordKernelObject(t, obj, entries...)
+}
+func recordKernelVerifierOutcome(t *testing.T, err error) { testenv.RecordVerifierOutcome(t, err) }
 func recordKernelVerifierStats(t *testing.T, entry string, p *ebpf.Program) {
 	testenv.RecordVerifierStats(t, entry, p)
 }
-func permissionUnavailable(err error) bool                 { return testenv.PermissionUnavailable(err) }
-func networkTestRunPacket(data []byte) []byte              { return testenv.NetworkTestRunPacket(data) }
-func xdpPacketWords(words ...uint32) []byte                { return testenv.XDPPacketWords(words...) }
+func permissionUnavailable(err error) bool                      { return testenv.PermissionUnavailable(err) }
+func networkTestRunPacket(data []byte) []byte                   { return testenv.NetworkTestRunPacket(data) }
+func xdpPacketWords(words ...uint32) []byte                     { return testenv.XDPPacketWords(words...) }
 func logKernelPhase(t *testing.T, p, e string, d time.Duration) { testenv.LogKernelPhase(t, p, e, d) }
 func kernelProgramTest(t *testing.T, p *ebpf.Program, pkt []byte) (uint32, []byte, error) {
 	return testenv.ProgramTest(t, p, pkt)
@@ -181,8 +211,8 @@ func SkipOptIn(t *testing.T, reason string) {
 	t.Helper()
 	testenv.SkipOptIn(t, "%s", reason)
 }
-func XDPPacketWords(words ...uint32) []byte        { return testenv.XDPPacketWords(words...) }
-func NetworkTestRunPacket(payload []byte) []byte   { return testenv.NetworkTestRunPacket(payload) }
+func XDPPacketWords(words ...uint32) []byte      { return testenv.XDPPacketWords(words...) }
+func NetworkTestRunPacket(payload []byte) []byte { return testenv.NetworkTestRunPacket(payload) }
 func VerifyTestXDPObject(t *testing.T, obj []byte, entry string) error {
 	t.Helper()
 	return testenv.VerifyXDPObject(t, obj, entry)
@@ -489,4 +519,350 @@ func Complex128Inputs(includeDivision bool) []Complex128PairInput {
 		out[i] = Complex128PairInput{Name: v.name, LeftReal: v.leftReal, LeftImag: v.leftImag, RightReal: v.rightReal, RightImag: v.rightImag}
 	}
 	return out
+}
+
+// Test-only aliases and wrappers retired from foundation.go.
+
+type insnAttr = isa.InsnAttr
+
+func regMaskBit(r asm.Register) uint16 { return isa.RegMaskBit(r) }
+
+func verifyEmittedInstructions(insns asm.Instructions, frameUsed int16) error {
+	return isa.VerifyEmitted(insns, frameUsed)
+}
+
+func analyzeAndVerifyInstructions(insns asm.Instructions, frameUsed int16, entry bool) ([]insnAttr, error) {
+	return isa.AnalyzeAndVerify(insns, frameUsed, entry)
+}
+
+type ELFSectionInfo = obj.SectionInfo
+
+type ELFProgramInfo = obj.ProgramInfo
+
+type objectFunction = obj.Function
+
+type objectRelocation = obj.Relocation
+
+const coreFieldByteOffset = obj.COREFieldByteOffset
+
+const coreTypeIDLocal = obj.CORETypeIDLocal
+
+const structOpsMapName = obj.StructOpsMapName
+
+func marshalObjectFunction(function objectFunction, functionIndexes map[string]uint32, functionValues map[string]uint64, mapSymbols, dataSymbols, kfuncSymbols map[string]uint32, entrySymbol string, sectionOffset uint64, byteOrder binary.ByteOrder) ([]byte, []objectRelocation, error) {
+	return obj.MarshalObjectFunction(function, functionIndexes, functionValues, mapSymbols, dataSymbols, kfuncSymbols, entrySymbol, sectionOffset, byteOrder)
+}
+
+func restoreArenaAddressSpaceCasts(code asm.Instructions, encoded []byte, byteOrder binary.ByteOrder) error {
+	return obj.RestoreArenaAddressSpaceCasts(code, encoded, byteOrder)
+}
+
+func kernelProjectionFieldAccessor(projection *kernelProjection, fieldPath string) (string, error) {
+	return obj.KernelProjectionFieldAccessor(projection, fieldPath)
+}
+
+func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder binary.ByteOrder) ([]byte, uint8, bool) {
+	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
+}
+
+type memoryRegionResolver = mir.RegionResolver
+
+const callResolveOrdinaryBody = mir.CallResolveOrdinaryBody
+
+const exactContractNone = mir.ExactContractNone
+
+const regionPacketRW = mir.RegionPacketRW
+
+func memoryRefsMayAlias(l, r MemoryRef) bool { return mir.MemoryRefsMayAlias(l, r) }
+
+type globalAddress = mir.GlobalAddress
+
+type sourceLoopPlan = check.LoopPlan
+
+const largeLocalStackThreshold = check.LargeLocalStackThreshold
+
+const scratchFrameBudget = check.ScratchFrameBudget
+
+const reentrancySharedState = check.ReentrancySharedState
+
+func embedFileLess(x, y string) bool { return loader.EmbedFileLess(x, y) }
+
+func newGlobalLayout() *globalLayout { return mir.NewGlobalLayout() }
+
+func modifiedPackageGlobalsIR(functions []*FunctionIR) map[*GlobalIR]bool {
+	return loader.ModifiedPackageGlobalsIR(functions)
+}
+
+func planFunctionValueParametersIR(module *ModuleIR) (map[*ValueIR]FunctionParameterPlanIR, error) {
+	return loader.PlanFunctionValueParametersIR(module)
+}
+
+func callbackPlanningReachableFunctions(module *ModuleIR) map[*FunctionIR]bool {
+	return loader.CallbackPlanningReachableFunctions(module)
+}
+
+func rangeFuncIteratorStopsOnFalseIR(plan FunctionParameterPlanIR) bool {
+	return mir.RangeFuncIteratorStopsOnFalse(plan)
+}
+
+func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
+	return check.PlanSourceLoop(loop, info, functionBody)
+}
+
+func containsProof(proofs []ProofWitness, candidate ProofWitness) bool {
+	return check.ContainsProof(proofs, candidate)
+}
+
+func newEffectSummary() EffectSummary { return check.NewEffectSummary() }
+
+func newEscapeSummary() EscapeSummary { return check.NewEscapeSummary() }
+
+type flowStateIR = check.FlowStateIR
+
+type pointerFactIR = check.PointerFactIR
+
+type integerRange = check.IntegerRange
+
+type rejectionReason = check.RejectionReason
+
+type arenaFunctionPlan = check.ArenaFunctionPlan
+
+type arenaOperation = check.ArenaOperation
+
+type localChannelResource = check.LocalChannelResource
+
+type asyncKfuncIDs = check.AsyncKfuncIDs
+
+const pointerStack = check.PointerStack
+
+const pointerMapValue = check.PointerMapValue
+
+const rejectProof = check.RejectProof
+
+const taskReleaseKfunc = check.TaskReleaseKfunc
+
+const arenaAllocatePages = check.ArenaAllocatePages
+
+const asyncStateOffset = check.AsyncStateOffset
+
+const asyncStateUninitialized = check.AsyncStateUninitialized
+
+const asyncStateIdle = check.AsyncStateIdle
+
+const asyncStateBusy = check.AsyncStateBusy
+
+const bpfResLockKfunc = check.BPFResLockKfunc
+
+const bpfResUnlockKfunc = check.BPFResUnlockKfunc
+
+const bpfWQInitKfunc = check.BPFWQInitKfunc
+
+const bpfWQSetCallbackKfunc = check.BPFWQSetCallbackKfunc
+
+const bpfWQSetCallbackImpl = check.BPFWQSetCallbackImpl
+
+const bpfWQStartKfunc = check.BPFWQStartKfunc
+
+const channelSlotsOffset = check.ChannelSlotsOffset
+
+func exactRange(value *big.Int) integerRange { return check.ExactRange(value) }
+
+func workqueueKfuncMetadata() []*btf.Func { return check.WorkqueueKfuncMetadata() }
+
+func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
+	return check.ResolveAsyncKfuncIDs(kernelTypes)
+}
+
+type memoryLocationIR = check.MemoryLocationIR
+
+const bpfFlagNoPrealloc = check.BPFFlagNoPrealloc
+
+const bpfFlagMMapable = check.BPFFlagMMapable
+
+const taskAcquireKfunc = check.TaskAcquireKfunc
+
+const objectLifeNil = check.ObjectLifeNil
+
+const objectLifeOwned = check.ObjectLifeOwned
+
+const maxChannelDiagnostics = check.MaxChannelDiagnostics
+
+const channelDiagnosticsMap = check.ChannelDiagnosticsMap
+
+const channelMapReadOnlyUser = check.ChannelMapReadOnlyUser
+
+const bpfResSpinLockTypeName = check.BPFResSpinLockTypeName
+
+const asyncMapNamePrefix = check.AsyncMapNamePrefix
+
+const asyncPayloadOffset = check.AsyncPayloadOffset
+
+func fullRange(typ types.Type) integerRange { return check.FullRange(typ) }
+
+func convertRange(valueRange integerRange, destination types.Type) integerRange {
+	return check.ConvertRange(valueRange, destination)
+}
+
+func equalRange(left, right integerRange) bool { return check.EqualRange(left, right) }
+
+func rangeString(value integerRange) string { return check.RangeString(value) }
+
+func joinRange(left, right integerRange, typ types.Type, widen bool) integerRange {
+	return check.JoinRange(left, right, typ, widen)
+}
+
+func addRanges(left, right integerRange, typ types.Type) integerRange {
+	return check.AddRanges(left, right, typ)
+}
+
+func refineIntervals(left, right integerRange, operator token.Token) (integerRange, integerRange) {
+	return check.RefineIntervals(left, right, operator)
+}
+
+func invalidatePointerMemoryIR(state *flowStateIR, pointer pointerFactIR) {
+	check.InvalidatePointerMemoryIR(state, pointer)
+}
+
+func invalidateMapPointersForCallIR(state *flowStateIR, call *CallCommonIR, packagePath string, summaries map[*FunctionIR]EffectSummary) {
+	check.InvalidateMapPointersForCallIR(state, call, packagePath, summaries)
+}
+
+func wrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, err error) error {
+	return check.WrapSemanticError(fset, pos, reason, err)
+}
+
+func reachableBlocksIR(function *FunctionIR) []*BlockIR { return check.ReachableBlocksIR(function) }
+
+func arenaPageCount(function *FunctionIR, value ValueID, maxPages uint32) (uint32, error) {
+	return check.ArenaPageCount(function, value, maxPages)
+}
+
+func arenaAllocationOrigin(function *FunctionIR, value ValueID, plan *arenaFunctionPlan) *InstructionIR {
+	return check.ArenaAllocationOrigin(function, value, plan)
+}
+
+func arenaValueHasOrigin(function *FunctionIR, value ValueID, allocation ValueID, seen map[ValueID]bool) bool {
+	return check.ArenaValueHasOrigin(function, value, allocation, seen)
+}
+
+func splitArenaLife(function *FunctionIR, state check.ObjectLifeState, condition, allocation ValueID) (check.ObjectLifeState, check.ObjectLifeState) {
+	return check.SplitArenaLife(function, state, condition, allocation)
+}
+
+func arenaIsNilComparison(function *FunctionIR, instruction *InstructionIR, allocation ValueID) bool {
+	return check.ArenaIsNilComparison(function, instruction, allocation)
+}
+
+func asyncQualifiedFunction(function *FunctionIR) string {
+	return check.AsyncQualifiedFunction(function)
+}
+
+func asyncLaunchTargetIR(parent *FunctionIR, call *CallCommonIR) (*FunctionIR, *InstructionIR, error) {
+	return check.AsyncLaunchTargetIR(parent, call)
+}
+
+func asyncClosureBindings(closure *InstructionIR) []ValueID {
+	return check.AsyncClosureBindings(closure)
+}
+
+func supportedAsyncClosureIR(parent *FunctionIR, closure *InstructionIR, target *FunctionIR) bool {
+	return check.SupportedAsyncClosureIR(parent, closure, target)
+}
+
+func asyncStaticFunctionArgument(parent *FunctionIR, id ValueID) (*FunctionIR, *InstructionIR, bool) {
+	return check.AsyncStaticFunctionArgument(parent, id)
+}
+
+func isTimeAfterFuncCallIR(function *FunctionIR, call *CallCommonIR) bool {
+	return check.IsTimeAfterFuncCallIR(function, call)
+}
+
+func resolveTimeOperationExternal(function *ExternalFunc) (string, bool) {
+	return check.ResolveTimeOperationExternal(function)
+}
+
+func isTimeAfterFuncExternal(function *ExternalFunc) bool {
+	return check.IsTimeAfterFuncExternal(function)
+}
+
+const maxStackBytes = bpf.MaxStackBytes
+
+var calleeSavedRegisters = bpf.CalleeSavedRegisters()
+
+func canKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *functionAnalysis) bool {
+	return bpf.CanKeepNonEscapingAllocationOnStackIR(allocation, analysis)
+}
+
+func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (mir.StaticSliceLayout, bool) {
+	return bpf.StaticSliceLayoutOfIR(function, value, visiting)
+}
+
+func isArenaAddressSpaceCast(instruction asm.Instruction) bool {
+	return bpf.IsArenaAddressSpaceCast(instruction)
+}
+
+func arenaAddressSpaceCast(register asm.Register) asm.Instruction {
+	return bpf.ArenaAddressSpaceCast(register)
+}
+
+func asyncCompareAndSwapInstruction(dst, src asm.Register, size asm.Size, offset int16) asm.Instruction {
+	return bpf.AsyncCompareAndSwapInstruction(dst, src, size, offset)
+}
+
+func kfuncCall(symbol string) asm.Instruction { return bpf.KfuncCall(symbol) }
+
+func alignTo(value, align int) int { return bpf.AlignTo(value, align) }
+
+func atomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
+	return bpf.AtomicAddressAligned(pointer, storageType, sizes)
+}
+
+func scalarWidth(typ types.Type) int { return bpf.ScalarWidth(typ) }
+
+func hasControlFlowCycleIR(blocks []*BlockIR) bool { return bpf.HasControlFlowCycleIR(blocks) }
+
+func tupleResultsHaveSameBlockExtractsIR(fn *FunctionIR, instruction *InstructionIR) bool {
+	return bpf.TupleResultsHaveSameBlockExtractsIR(fn, instruction)
+}
+
+func normalizeIntegerConstant(value int64, typ types.Type) int64 {
+	return bpf.NormalizeIntegerConstant(value, typ)
+}
+
+func packetDataCallIR(call *CallCommonIR, packagePath string) bool {
+	return bpf.PacketDataCallIR(call, packagePath)
+}
+
+func packetGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, views map[ValueID]mir.PacketView) (mir.PacketGuard, bool) {
+	return bpf.PacketGuardForFunctionIR(branch, function, views)
+}
+
+func memoryCopyValueRegister(source, destination asm.Register) (asm.Register, bool) {
+	return bpf.MemoryCopyValueRegister(source, destination)
+}
+
+func validateKernelContractCatalog() error { return bpf.ValidateKernelContractCatalog() }
+
+func validateKernelHelperLicense(insns asm.Instructions, relocs []coreRelocation, license string) error {
+	return bpf.ValidateKernelHelperLicense(insns, relocs, license)
+}
+
+func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return bpf.BoundedStringLengthIR(value, analysis, seen)
+}
+
+func slogConstantStringIR(value *ValueIR) (string, bool) { return bpf.SlogConstantStringIR(value) }
+
+func slogConstantIntIR(value *ValueIR) (int64, bool) { return bpf.SlogConstantIntIR(value) }
+
+func isSlogAttrConstructorIR(function *ExternalFunc) bool {
+	return bpf.IsSlogAttrConstructorIR(function)
+}
+
+func parseNetipConstantIR(instruction *InstructionIR) (any, error) {
+	return bpf.ParseNetipConstantIR(instruction)
+}
+
+func validateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return bpf.ValidateStringSequenceCallIR(call, analysis)
 }

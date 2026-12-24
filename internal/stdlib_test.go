@@ -179,7 +179,7 @@ func TestSlogIRConstantPlanning(t *testing.T) {
 }
 
 func TestNetipIRConstantPlanning(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/stdlib.go", "StdlibPrefixValid")
+	module := buildIRFixtureFrom(t, "testdata/stdlib_netip.go", "StdlibPrefixValid")
 	for _, function := range module.Functions {
 		for _, block := range function.Blocks {
 			for _, instruction := range block.Instructions {
@@ -215,7 +215,7 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 		{entry: "StdlibSlogLogAttrs", wantFields: []string{"length"}},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			module := buildIRFixtureFrom(t, "testdata/stdlib.go", test.entry)
+			module := buildIRFixtureFrom(t, "testdata/stdlib_bytes.go", test.entry)
 			var function *FunctionIR
 			var call *InstructionIR
 			for _, candidate := range module.Functions {
@@ -262,7 +262,7 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 }
 
 func TestCompileStdlibSlogBinaryRecord(t *testing.T) {
-	object, err := testCompileObject("testdata/stdlib.go", "StdlibSlogScalar", ebpf.XDP, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/stdlib_bytes.go", "StdlibSlogScalar", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile slog object: %v", err)
 	}
@@ -322,7 +322,7 @@ func TestCompileStdlibSlogBinaryRecord(t *testing.T) {
 func TestCompileStdlibSlogGroupsAndLogAttrs(t *testing.T) {
 	for _, entry := range []string{"StdlibSlogGroup", "StdlibSlogLogAttrs", "StdlibSlogBackground"} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/stdlib.go", entry, ebpf.XDP, &Options{License: "GPL"})
+			object, err := testCompileObject("testdata/stdlib_bytes.go", entry, ebpf.XDP, &Options{License: "GPL"})
 			if err != nil {
 				t.Fatalf("compile slog object: %v", err)
 			}
@@ -345,7 +345,7 @@ func TestCompileStdlibSlogGroupsAndLogAttrs(t *testing.T) {
 }
 
 func TestCompileStdlibSlogAttributeKinds(t *testing.T) {
-	object, err := testCompileObject("testdata/stdlib.go", "StdlibSlogAllAttributeKinds", ebpf.TracePoint, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/stdlib_bytes.go", "StdlibSlogAllAttributeKinds", ebpf.TracePoint, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile slog attribute kinds: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestCompileStdlibSlogAttributeKinds(t *testing.T) {
 }
 
 func TestCompileStdlibWithoutSlogHasNoLoggingResources(t *testing.T) {
-	object, err := testCompileObject("testdata/stdlib.go", "StdlibBitsLeadingZeros32", ebpf.XDP, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/stdlib_math.go", "StdlibBitsLeadingZeros32", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile non-slog object: %v", err)
 	}
@@ -423,7 +423,7 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			_, err := testCompileObject("testdata/stdlib.go", test.entry, test.kind, &Options{License: "GPL"})
+			_, err := testCompileObject("testdata/stdlib_bytes.go", test.entry, test.kind, &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, test.want)
 			}
@@ -434,7 +434,7 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 func TestCompileStdlibBinaryEndianAccess(t *testing.T) {
 	for _, entry := range []string{"StdlibBinaryRead", "StdlibBinaryWrite"} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib_encoding.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -510,7 +510,7 @@ func TestStdlibBinaryEndianHostReferences(t *testing.T) {
 }
 
 func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
-	if prog, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBinaryAppendOutsideSubset", ebpf.XDP); err != nil || prog == nil || len(prog.Instructions) == 0 {
+	if prog, err := compileTestProgram(t, "testdata/stdlib_encoding.go", "StdlibBinaryAppendOutsideSubset", ebpf.XDP); err != nil || prog == nil || len(prog.Instructions) == 0 {
 		t.Fatalf("compile StdlibBinaryAppendOutsideSubset = (%v, %v), want compiled XDP program via provenance inlining", prog, err)
 	}
 	tests := []struct {
@@ -521,7 +521,7 @@ func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			_, err := compileTestProgram(t, "testdata/stdlib.go", test.entry, ebpf.XDP)
+			_, err := compileTestProgram(t, "testdata/stdlib_encoding.go", test.entry, ebpf.XDP)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, test.want)
 			}
@@ -536,7 +536,7 @@ func TestCompileStdlibByteSliceComparisons(t *testing.T) {
 		"StdlibBytesNilEmpty",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib_bytes.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -559,7 +559,7 @@ func TestCompileStdlibBoundedStrings(t *testing.T) {
 		{entry: "StdlibStringsCutSuffix", kind: ebpf.XDP},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/stdlib.go", test.entry, test.kind)
+			program, err := compileTestProgram(t, "testdata/stdlib_bytes.go", test.entry, test.kind)
 			if err != nil {
 				t.Fatalf("compile %s: %v", test.entry, err)
 			}
@@ -601,7 +601,7 @@ func TestStdlibByteSliceComparisonHostReferences(t *testing.T) {
 }
 
 func TestCompileStdlibBytesRejectsOtherOperations(t *testing.T) {
-	_, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBytesUppercaseOutsideSubset", ebpf.XDP)
+	_, err := compileTestProgram(t, "testdata/stdlib_bytes.go", "StdlibBytesUppercaseOutsideSubset", ebpf.XDP)
 	if err == nil {
 		t.Fatalf("compile unsupported bytes operation succeeded, want error")
 	}
@@ -625,7 +625,7 @@ func TestCompileMathBitsComputationalSubset(t *testing.T) {
 		"StdlibBitsReverseBytes32",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib_math.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -673,7 +673,7 @@ func TestMathBitsHostReferenceLiterals(t *testing.T) {
 }
 
 func TestCompileMathBitsAdd32ViaOrdinaryBody(t *testing.T) {
-	program, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBitsAddOutsideSubset", ebpf.XDP)
+	program, err := compileTestProgram(t, "testdata/stdlib_math.go", "StdlibBitsAddOutsideSubset", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("compile math/bits.Add32 via ordinary Go body: %v", err)
 	}
@@ -687,7 +687,7 @@ func TestStdlibPrefix(t *testing.T) {
 		entry, want string
 		kind        ebpf.ProgramType
 	}{{"StdlibPrefixValid", "", ebpf.XDP}, {"StdlibPrefixInvalid", "ParsePrefix", ebpf.TracePoint}, {"StdlibPrefixDynamic", "constant string", ebpf.TracePoint}} {
-		_, err := testCompileFile("testdata/stdlib.go", tc.entry, tc.kind)
+		_, err := testCompileFile("testdata/stdlib_netip.go", tc.entry, tc.kind)
 		if err == nil && tc.want != "" || err != nil && (tc.want == "" || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("%s = %v, want %q", tc.entry, err, tc.want)
 		}
@@ -696,7 +696,7 @@ func TestStdlibPrefix(t *testing.T) {
 
 func TestStdlibBoundedSequences(t *testing.T) {
 	for _, entry := range []string{"StdlibSequencesBytes", "StdlibSequencesSlices"} {
-		if _, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP); err != nil {
+		if _, err := testCompileCollection("testdata/stdlib_bytes.go", entry, ebpf.XDP); err != nil {
 			t.Errorf("%s: %v", entry, err)
 		}
 	}
@@ -707,7 +707,7 @@ func TestStdlibFNV(t *testing.T) {
 		entry string
 		kind  ebpf.ProgramType
 	}{{"StdlibFNVValid", ebpf.XDP}, {"StdlibFNVEscape", ebpf.TracePoint}, {"StdlibFNVReturn", ebpf.TracePoint}, {"StdlibFNVUnbounded", ebpf.XDP}} {
-		_, err := testCompileCollection("testdata/stdlib.go", tc.entry, tc.kind)
+		_, err := testCompileCollection("testdata/stdlib_crypto.go", tc.entry, tc.kind)
 		if (err == nil) != (tc.entry == "StdlibFNVValid") {
 			t.Errorf("%s: %v", tc.entry, err)
 		}

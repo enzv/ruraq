@@ -243,7 +243,7 @@ func PullRejected(_ *ruraq.XDP) ruraq.Verdict {
 }
 
 func TestByteSwapPeepholeEmitsBPFEnd(t *testing.T) {
-	spec, err := testCompileFile("testdata/stdlib.go", "StdlibAuditByteSwapPeephole", ebpf.XDP)
+	spec, err := testCompileFile("testdata/stdlib_math.go", "StdlibAuditByteSwapPeephole", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(StdlibAuditByteSwapPeephole) error = %v", err)
 	}

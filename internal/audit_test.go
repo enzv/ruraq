@@ -320,9 +320,37 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 	}
 }
 
+func stdlibFixtureFile(entry string) string {
+	switch {
+	case strings.HasPrefix(entry, "StdlibAuditCmp"),
+		strings.HasPrefix(entry, "StdlibAuditBits"),
+		strings.HasPrefix(entry, "StdlibAuditMathBits"),
+		entry == "StdlibAuditByteSwapPeephole":
+		return "stdlib_math.go"
+	case strings.HasPrefix(entry, "StdlibAuditHashFNV"),
+		strings.HasPrefix(entry, "StdlibAuditSubtle"),
+		entry == "StdlibAuditFips140Enabled":
+		return "stdlib_crypto.go"
+	case strings.HasPrefix(entry, "StdlibAuditBinary"),
+		strings.HasPrefix(entry, "StdlibAuditStrconv"),
+		strings.HasPrefix(entry, "StdlibAuditHex"),
+		strings.HasPrefix(entry, "StdlibAuditAscii85"):
+		return "stdlib_encoding.go"
+	case entry == "StdlibAuditNetipOps":
+		return "stdlib_netip.go"
+	case strings.HasPrefix(entry, "StdlibAuditUTF8"),
+		strings.HasPrefix(entry, "StdlibAuditUtf8"),
+		strings.HasPrefix(entry, "StdlibAuditUnicode"):
+		return "stdlib_unicode.go"
+	default:
+		return "stdlib_bytes.go"
+	}
+}
+
 func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym string, kernelEnabled bool) (outcome, reason string) {
 	t.Helper()
-	obj, err := internal.CompileTestObject("testdata/stdlib.go", fixture.entry, ebpf.XDP, &internal.Options{License: "GPL"})
+	file := stdlibFixtureFile(fixture.entry)
+	obj, err := internal.CompileTestObject("testdata/"+file, fixture.entry, ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
@@ -348,7 +376,7 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym 
 		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "compiled_only", "no_kernel")
 		return "compiled_only", "no_kernel"
 	}
-	prog, err := internal.KernelTestXDPProgram(t, "internal/testdata/stdlib.go", fixture.entry)
+	prog, err := internal.KernelTestXDPProgram(t, "internal/testdata/"+file, fixture.entry)
 	if err != nil {
 		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "compiled_only", "verifier_rejected")
 		t.Fatalf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
@@ -570,7 +598,7 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
 			t.Parallel()
-			prog := loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/"+stdlibFixtureFile(tc.entry), tc.entry)
 			for _, vec := range tc.vectors {
 				diffRunXDP(t, prog, tc.fn, vec)
 			}

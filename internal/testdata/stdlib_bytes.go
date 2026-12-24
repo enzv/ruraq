@@ -7,214 +7,25 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/fips140"
-	"crypto/subtle"
-	"encoding/ascii85"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/token"
-	"hash"
-	"hash/fnv"
 	"image"
 	"log/slog"
-	"math/bits"
-	"net/netip"
 	"path"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 	"weak"
 
 	"golang.org/x/sys/unix"
 
 	"ruraq.dev"
 )
-
-var (
-	stdlibPrefix       = netip.MustParsePrefix("10.1.2.3/8")
-	stdlibLeakedHasher hash.Hash32
-)
-
-func StdlibBitsLeadingZeros32(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Drop
-	}
-
-	value := binary.LittleEndian.Uint32(pkt[0:4])
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.LeadingZeros32(value)))
-	return ruraq.Pass
-}
-
-func StdlibBitsTrailingZeros64(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-
-	value := binary.LittleEndian.Uint64(pkt[0:8])
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.TrailingZeros64(value)))
-	return ruraq.Pass
-}
-
-func StdlibBitsLen16(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Drop
-	}
-
-	value := uint16(uint32(binary.LittleEndian.Uint16(pkt[0:2])))
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.Len16(value)))
-	return ruraq.Pass
-}
-
-func StdlibBitsOnesCount32(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Drop
-	}
-
-	value := binary.LittleEndian.Uint32(pkt[0:4])
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.OnesCount32(value)))
-	return ruraq.Pass
-}
-
-func StdlibBitsRotateLeft8(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 5 {
-		return ruraq.Drop
-	}
-
-	value := uint8(uint32(pkt[0]))
-	count := int(int32(binary.LittleEndian.Uint32(pkt[1:5])))
-	pkt[0] = byte(uint32(bits.RotateLeft8(value, count)))
-	return ruraq.Pass
-}
-
-func StdlibBitsReverse16(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 2 {
-		return ruraq.Drop
-	}
-
-	value := uint16(uint32(binary.LittleEndian.Uint16(pkt[0:2])))
-	binary.LittleEndian.PutUint16(pkt[0:2], uint16(uint32(bits.Reverse16(value))))
-	return ruraq.Pass
-}
-
-func StdlibBitsReverseBytes32(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Drop
-	}
-
-	value := binary.LittleEndian.Uint32(pkt[0:4])
-	binary.LittleEndian.PutUint32(pkt[0:4], bits.ReverseBytes32(value))
-	return ruraq.Pass
-}
-
-func StdlibBitsAddOutsideSubset(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-
-	_, carry := bits.Add32(binary.LittleEndian.Uint32(pkt[0:4]), binary.LittleEndian.Uint32(pkt[4:8]), 0)
-	binary.LittleEndian.PutUint32(pkt[0:4], carry)
-	return ruraq.Pass
-}
-
-func StdlibBinaryRead(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-
-	backing := [9]byte{0xa5, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0}
-	var value uint64
-	switch binary.LittleEndian.Uint32(pkt[0:4]) {
-	case 0:
-		value = uint64(binary.LittleEndian.Uint16(backing[1:]))
-	case 1:
-		value = uint64(binary.BigEndian.Uint16(backing[1:]))
-	case 2:
-		value = uint64(binary.LittleEndian.Uint32(backing[1:]))
-	case 3:
-		value = uint64(binary.BigEndian.Uint32(backing[1:]))
-	case 4:
-		value = binary.LittleEndian.Uint64(backing[1:])
-	case 5:
-		value = binary.BigEndian.Uint64(backing[1:])
-	default:
-		return ruraq.Drop
-	}
-	binary.LittleEndian.PutUint64(pkt[8:16], value)
-	return ruraq.Pass
-}
-
-func StdlibBinaryWrite(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 24 {
-		return ruraq.Drop
-	}
-
-	backing := [9]byte{}
-	value := binary.LittleEndian.Uint64(pkt[0:8])
-	var mode uint32
-	mode = binary.LittleEndian.Uint32(pkt[8:12])
-	switch mode {
-	case 0:
-		binary.LittleEndian.PutUint16(backing[1:], uint16(value))
-	case 1:
-		binary.BigEndian.PutUint16(backing[1:], uint16(value))
-	case 2:
-		binary.LittleEndian.PutUint32(backing[1:], uint32(value))
-	case 3:
-		binary.BigEndian.PutUint32(backing[1:], uint32(value))
-	case 4:
-		binary.LittleEndian.PutUint64(backing[1:], value)
-	case 5:
-		binary.BigEndian.PutUint64(backing[1:], value)
-	default:
-		return ruraq.Drop
-	}
-	result := uint64(backing[1])<<56 | uint64(backing[2])<<48 | uint64(backing[3])<<40 | uint64(backing[4])<<32 |
-		uint64(backing[5])<<24 | uint64(backing[6])<<16 | uint64(backing[7])<<8 | uint64(backing[8])
-	binary.LittleEndian.PutUint64(pkt[16:24], result)
-	return ruraq.Pass
-}
-
-func StdlibBinaryAppendOutsideSubset(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-
-	backing := [4]byte{}
-	appended := binary.LittleEndian.AppendUint32(backing[:0], binary.LittleEndian.Uint32(pkt[0:4]))
-	binary.LittleEndian.PutUint32(pkt[4:8], uint32(len(appended)))
-	return ruraq.Pass
-}
-
-func StdlibBinaryShortBufferRejected(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-
-	backing := [3]byte{0x12, 0x34, 0x56}
-	value := binary.BigEndian.Uint32(backing[:])
-	binary.LittleEndian.PutUint32(pkt[4:8], value)
-	return ruraq.Pass
-}
 
 func StdlibBytesEqual(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
@@ -340,29 +151,6 @@ func StdlibStringsCutSuffix(_ *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Drop
 }
 
-func StdlibPrefixValid(_ *ruraq.XDP) ruraq.Verdict {
-	address := netip.MustParseAddr("10.2.3.4")
-	endpoint := netip.MustParseAddrPort("[2001:db8::1]:9000")
-	prefix := netip.PrefixFrom(address, 12)
-	if prefix.IsValid() && prefix.Bits() == 12 && stdlibPrefix.Masked().Contains(prefix.Addr()) &&
-		endpoint.Port() == 9000 && netip.MustParsePrefix("2001:db8::/32").Contains(endpoint.Addr()) {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-
-func StdlibPrefixInvalid(_ *ruraq.Tracepoint) {
-	_ = netip.MustParsePrefix("invalid")
-}
-
-func stdlibDynamicPrefix(value string) {
-	_ = netip.MustParsePrefix(value)
-}
-
-func StdlibPrefixDynamic(_ *ruraq.Tracepoint) {
-	stdlibDynamicPrefix("::/0")
-}
-
 func StdlibSequencesBytes(_ *ruraq.XDP) ruraq.Verdict {
 	input := []byte{1, 2, 3, 0, 0}
 	trimmed := input[:3]
@@ -382,37 +170,6 @@ func StdlibSequencesSlices(_ *ruraq.XDP) ruraq.Verdict {
 		}
 	}
 	return ruraq.Drop
-}
-
-func StdlibFNVValid(_ *ruraq.XDP) ruraq.Verdict {
-	input := []byte{'a', 'b', 'c'}
-	hasher := fnv.New32a()
-	count, err := hasher.Write(input)
-	hasher64 := fnv.New64a()
-	_, _ = hasher64.Write(input[:1])
-	_, _ = hasher64.Write(input[1:])
-	if err == nil && count == 3 && hasher.Sum32() == 0x1a47e90b && hasher64.Sum64() == 0xe71fa2190541574b {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-
-func StdlibFNVEscape(_ *ruraq.Tracepoint) {
-	stdlibLeakedHasher = fnv.New32a()
-}
-
-func stdlibExposeHasher() hash.Hash32 {
-	return fnv.New32a()
-}
-
-func StdlibFNVReturn(_ *ruraq.Tracepoint) {
-	_ = stdlibExposeHasher()
-}
-
-func StdlibFNVUnbounded(packet *ruraq.XDP) ruraq.Verdict {
-	hasher := fnv.New32a()
-	_, _ = hasher.Write(packet.Bytes())
-	return ruraq.Pass
 }
 
 func StdlibSlogScalar(packet *ruraq.XDP) ruraq.Verdict {
@@ -482,8 +239,11 @@ func StdlibSlogBadFormattedPrint(_ *ruraq.XDP) ruraq.Verdict {
 }
 
 const stdlibSlogPayload16 = "0123456789abcdef"
+
 const stdlibSlogPayload256 = stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16 + stdlibSlogPayload16
+
 const stdlibSlogPayload1024 = stdlibSlogPayload256 + stdlibSlogPayload256 + stdlibSlogPayload256 + stdlibSlogPayload256
+
 const stdlibSlogPayload2048 = stdlibSlogPayload1024 + stdlibSlogPayload1024
 
 func StdlibSlogOversized(_ *ruraq.XDP) ruraq.Verdict {
@@ -519,125 +279,6 @@ func StdlibSlogAllAttributeKinds(tracepoint *ruraq.Tracepoint) {
 		slog.Duration("elapsed", time.Second),
 		slog.Any("command", comm),
 	)
-}
-
-func StdlibAuditCmpCompare(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 12 {
-		return ruraq.Drop
-	}
-	a := int32(binary.LittleEndian.Uint32(pkt[0:4]))
-	b := int32(binary.LittleEndian.Uint32(pkt[4:8]))
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(int32(cmp.Compare(a, b))))
-	return ruraq.Pass
-}
-
-func StdlibAuditCmpLess(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 12 {
-		return ruraq.Drop
-	}
-	a := binary.LittleEndian.Uint32(pkt[0:4])
-	b := binary.LittleEndian.Uint32(pkt[4:8])
-	var out uint32
-	if cmp.Less(a, b) {
-		out = 1
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], out)
-	return ruraq.Pass
-}
-
-func StdlibAuditCmpOr(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	a := binary.LittleEndian.Uint32(pkt[0:4])
-	b := binary.LittleEndian.Uint32(pkt[4:8])
-	c := binary.LittleEndian.Uint32(pkt[8:12])
-	binary.LittleEndian.PutUint32(pkt[12:16], cmp.Or(a, b, c))
-	return ruraq.Pass
-}
-
-func StdlibAuditBitsRotateLeft(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 24 {
-		return ruraq.Drop
-	}
-	v32 := binary.LittleEndian.Uint32(pkt[0:4])
-	k := int(int32(binary.LittleEndian.Uint32(pkt[4:8])))
-	v64 := binary.LittleEndian.Uint64(pkt[8:16])
-	binary.LittleEndian.PutUint32(pkt[0:4], bits.RotateLeft32(v32, k))
-	binary.LittleEndian.PutUint64(pkt[16:24], bits.RotateLeft64(v64, k))
-	return ruraq.Pass
-}
-
-func StdlibAuditBitsReverseBytes(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	v16 := binary.LittleEndian.Uint16(pkt[0:2])
-	v32 := binary.LittleEndian.Uint32(pkt[4:8])
-	v64 := binary.LittleEndian.Uint64(pkt[8:16])
-	binary.LittleEndian.PutUint16(pkt[0:2], bits.ReverseBytes16(v16))
-	binary.LittleEndian.PutUint32(pkt[4:8], bits.ReverseBytes32(v32))
-	binary.LittleEndian.PutUint64(pkt[8:16], bits.ReverseBytes64(v64))
-	return ruraq.Pass
-}
-
-func StdlibAuditBitsLeadingZeros(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	v32 := binary.LittleEndian.Uint32(pkt[0:4])
-	v64 := binary.LittleEndian.Uint64(pkt[8:16])
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.LeadingZeros32(v32)))
-	binary.LittleEndian.PutUint32(pkt[16:20], uint32(bits.LeadingZeros64(v64)))
-	return ruraq.Pass
-}
-
-func StdlibAuditBitsTrailingZeros(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	v32 := binary.LittleEndian.Uint32(pkt[0:4])
-	v64 := binary.LittleEndian.Uint64(pkt[8:16])
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.TrailingZeros32(v32)))
-	binary.LittleEndian.PutUint32(pkt[16:20], uint32(bits.TrailingZeros64(v64)))
-	return ruraq.Pass
-}
-
-func StdlibAuditBitsOnesCount(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	v32 := binary.LittleEndian.Uint32(pkt[0:4])
-	v64 := binary.LittleEndian.Uint64(pkt[8:16])
-	binary.LittleEndian.PutUint32(pkt[0:4], uint32(bits.OnesCount32(v32)))
-	binary.LittleEndian.PutUint32(pkt[16:20], uint32(bits.OnesCount64(v64)))
-	return ruraq.Pass
-}
-
-func StdlibAuditBitsAddSubMul(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 24 {
-		return ruraq.Drop
-	}
-	a := binary.LittleEndian.Uint32(pkt[0:4])
-	b := binary.LittleEndian.Uint32(pkt[4:8])
-	carry := binary.LittleEndian.Uint32(pkt[8:12]) & 1
-	sum, cOut := bits.Add32(a, b, carry)
-	diff, borrow := bits.Sub32(a, b, carry)
-	hi, lo := bits.Mul32(a, b)
-	binary.LittleEndian.PutUint32(pkt[0:4], sum^cOut)
-	binary.LittleEndian.PutUint32(pkt[12:16], diff^borrow)
-	binary.LittleEndian.PutUint32(pkt[16:20], hi)
-	binary.LittleEndian.PutUint32(pkt[20:24], lo)
-	return ruraq.Pass
 }
 
 func StdlibAuditSlicesEqualCompare(x *ruraq.XDP) ruraq.Verdict {
@@ -702,50 +343,6 @@ func StdlibAuditSlicesMinMax(x *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibAuditBinaryEndian(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 24 {
-		return ruraq.Drop
-	}
-	v16 := binary.BigEndian.Uint16(pkt[0:2])
-	v32 := binary.BigEndian.Uint32(pkt[4:8])
-	v64 := binary.BigEndian.Uint64(pkt[8:16])
-	binary.LittleEndian.PutUint16(pkt[0:2], v16)
-	binary.LittleEndian.PutUint32(pkt[4:8], v32)
-	binary.LittleEndian.PutUint64(pkt[16:24], v64)
-	return ruraq.Pass
-}
-
-func StdlibAuditHashFNV(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	input := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
-	h32 := fnv.New32a()
-	_, _ = h32.Write(input[:])
-	h64 := fnv.New64a()
-	_, _ = h64.Write(input[:])
-	binary.LittleEndian.PutUint32(pkt[8:12], h32.Sum32())
-	binary.LittleEndian.PutUint64(pkt[12:20], h64.Sum64())
-	return ruraq.Pass
-}
-
-func StdlibAuditUTF8ValidAndLen(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	r := rune(int32(binary.LittleEndian.Uint32(pkt[0:4])))
-	var valid uint32
-	if utf8.ValidRune(r) {
-		valid = 1
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], valid)
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(int32(utf8.RuneLen(r))))
-	return ruraq.Pass
-}
-
 func StdlibAuditBytesPrefixSuffix(x *ruraq.XDP) ruraq.Verdict {
 	pkt := x.Bytes()
 	if len(pkt) < 16 {
@@ -803,27 +400,6 @@ func StdlibAuditStringsOps(x *ruraq.XDP) ruraq.Verdict {
 	}
 	binary.LittleEndian.PutUint32(pkt[8:12], flags)
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(int32(strings.IndexByte(s, 'B'))))
-	return ruraq.Pass
-}
-
-func StdlibAuditNetipOps(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	ip := [4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}
-	port := binary.BigEndian.Uint16(pkt[4:6])
-	ap := netip.AddrPortFrom(netip.AddrFrom4(ip), port)
-	pref := netip.PrefixFrom(ap.Addr(), 24)
-	var flags uint32
-	if ap.IsValid() && ap.Addr().Is4() {
-		flags |= 1
-	}
-	if pref.IsValid() && pref.Bits() == 24 {
-		flags |= 2
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], flags)
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(ap.Port()))
 	return ruraq.Pass
 }
 
@@ -1020,50 +596,6 @@ func RodataLocalConstArray(x *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibAuditSubtleConstantTime(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	a := [4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}
-	b := [4]byte{pkt[4], pkt[5], pkt[6], pkt[7]}
-	eq := subtle.ConstantTimeCompare(a[:], b[:])
-	beq := subtle.ConstantTimeByteEq(pkt[0], pkt[4])
-	sel := subtle.ConstantTimeSelect(eq, 0x11223344, 0x55667788)
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(eq))
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(beq))
-	binary.LittleEndian.PutUint32(pkt[16:20], uint32(sel))
-	return ruraq.Pass
-}
-
-func StdlibAuditUnicodeCase(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
-	binary.LittleEndian.PutUint32(pkt[4:8], uint32(unicode.ToLower(r)))
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(unicode.ToUpper(r)))
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(unicode.SimpleFold(r)))
-	return ruraq.Pass
-}
-
-func StdlibAuditBinaryAppendVarint(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 24 {
-		return ruraq.Drop
-	}
-	u := binary.LittleEndian.Uint64(pkt[0:8])
-	s := int64(binary.LittleEndian.Uint64(pkt[8:16]))
-	var ubuf [16]byte
-	uout := binary.AppendUvarint(ubuf[:0], u)
-	var sbuf [16]byte
-	sout := binary.AppendVarint(sbuf[:0], s)
-	binary.LittleEndian.PutUint32(pkt[16:20], uint32(len(uout))|(uint32(uout[0])<<8))
-	binary.LittleEndian.PutUint32(pkt[20:24], uint32(len(sout))|(uint32(sout[0])<<8))
-	return ruraq.Pass
-}
-
 func StdlibAuditStringsCut(x *ruraq.XDP) ruraq.Verdict {
 	pkt := x.Bytes()
 	if len(pkt) < 20 {
@@ -1077,18 +609,6 @@ func StdlibAuditStringsCut(x *ruraq.XDP) ruraq.Verdict {
 		flag = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(before))|(uint32(len(after))<<8)|(flag<<16))
-	return ruraq.Pass
-}
-
-func StdlibAuditUtf8DecodeLastRune(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
-	r, sz := utf8.DecodeLastRuneInString(string(buf[:]))
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(r))
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(sz))
 	return ruraq.Pass
 }
 
@@ -1107,18 +627,6 @@ func StdlibAuditBytesCutAndLastIndex(x *ruraq.XDP) ruraq.Verdict {
 	}
 	binary.LittleEndian.PutUint32(pkt[12:16], uint32(len(before))|(uint32(len(after))<<8)|(flag<<16))
 	binary.LittleEndian.PutUint32(pkt[16:20], uint32(int32(last)))
-	return ruraq.Pass
-}
-
-func StdlibAuditStrconvAppendBool(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	var buf [16]byte
-	out := strconv.AppendBool(buf[:0], pkt[0] != 0)
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(len(out)))
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(out[0]))
 	return ruraq.Pass
 }
 
@@ -1150,46 +658,6 @@ func StdlibAuditImagePtRect(x *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibAuditBitsUint(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	v := uint(binary.LittleEndian.Uint64(pkt[0:8]))
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(bits.Len(v)))
-	binary.LittleEndian.PutUint32(pkt[12:16], uint32(bits.LeadingZeros(v)))
-	binary.LittleEndian.PutUint32(pkt[16:20], uint32(bits.TrailingZeros(v)))
-	return ruraq.Pass
-}
-
-func StdlibAuditUnicodeUpper(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
-	var v uint32
-	if unicode.IsUpper(r) {
-		v = 1
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], v)
-	return ruraq.Pass
-}
-
-func StdlibAuditUnicodeDigit(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	r := rune(binary.LittleEndian.Uint32(pkt[0:4]))
-	var v uint32
-	if unicode.IsDigit(r) {
-		v = 1
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], v)
-	return ruraq.Pass
-}
-
 func StdlibAuditGoToken(x *ruraq.XDP) ruraq.Verdict {
 	pkt := x.Bytes()
 	if len(pkt) < 20 {
@@ -1211,59 +679,6 @@ func StdlibAuditGoToken(x *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibAuditHexDecode(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	src := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
-	var dst [4]byte
-	n, err := hex.Decode(dst[:], src[:])
-	var errFlag uint32
-	if err != nil {
-		errFlag = 1
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(n)|(errFlag<<16))
-	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
-	return ruraq.Pass
-}
-
-func StdlibAuditAscii85Decode(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	src := [5]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4]}
-	var dst [4]byte
-	ndst, nsrc, err := ascii85.Decode(dst[:], src[:], true)
-	var errFlag uint32
-	if err != nil {
-		errFlag = 1
-	}
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(ndst)|(uint32(nsrc)<<8)|(errFlag<<16))
-	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
-	return ruraq.Pass
-}
-
-func StdlibAuditMathBitsDivRem(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 24 {
-		return ruraq.Drop
-	}
-	hi := binary.LittleEndian.Uint32(pkt[0:4])
-	lo := binary.LittleEndian.Uint32(pkt[4:8])
-	y := binary.LittleEndian.Uint32(pkt[8:12])
-	if y == 0 || y <= hi {
-		return ruraq.Drop
-	}
-	q, r := bits.Div32(hi, lo, y)
-	rem32 := bits.Rem32(hi, lo, y)
-	binary.LittleEndian.PutUint32(pkt[12:16], q)
-	binary.LittleEndian.PutUint32(pkt[16:20], r)
-	binary.LittleEndian.PutUint32(pkt[20:24], rem32)
-	return ruraq.Pass
-}
-
 func StdlibAuditSlicesContainsFunc(x *ruraq.XDP) ruraq.Verdict {
 	pkt := x.Bytes()
 	if len(pkt) < 24 {
@@ -1280,20 +695,6 @@ func StdlibAuditSlicesContainsFunc(x *ruraq.XDP) ruraq.Verdict {
 		found = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[16:20], found)
-	return ruraq.Pass
-}
-
-func StdlibAuditSubtleXORBytes(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 16 {
-		return ruraq.Drop
-	}
-	a := [4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}
-	b := [4]byte{pkt[4], pkt[5], pkt[6], pkt[7]}
-	var dst [4]byte
-	n := subtle.XORBytes(dst[:], a[:], b[:])
-	binary.LittleEndian.PutUint32(pkt[8:12], uint32(n))
-	binary.LittleEndian.PutUint32(pkt[12:16], binary.LittleEndian.Uint32(dst[:]))
 	return ruraq.Pass
 }
 
@@ -1331,36 +732,5 @@ func StdlibAuditReflectTypeFor(x *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint32(pkt[4:8], sz)
 	binary.LittleEndian.PutUint32(pkt[8:12], al)
 	binary.LittleEndian.PutUint32(pkt[12:16], bitsSum)
-	return ruraq.Pass
-}
-
-func StdlibAuditFips140Enabled(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 12 {
-		return ruraq.Drop
-	}
-	var out uint32
-	if fips140.Enabled() {
-		out |= 1
-	}
-	if len(fips140.Version()) > 0 {
-		out |= 2
-	}
-	binary.LittleEndian.PutUint32(pkt[4:8], out)
-	return ruraq.Pass
-}
-
-func StdlibAuditByteSwapPeephole(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 20 {
-		return ruraq.Drop
-	}
-	v16 := binary.LittleEndian.Uint16(pkt[0:2])
-	v32 := binary.LittleEndian.Uint32(pkt[4:8])
-	manual16 := (v16 >> 8) | (v16 << 8)
-	manual32 := (v32>>24)&0xff | (v32>>8)&0xff00 | (v32&0xff00)<<8 | (v32&0xff)<<24
-	binary.LittleEndian.PutUint16(pkt[8:10], manual16^bits.ReverseBytes16(v16))
-	binary.LittleEndian.PutUint32(pkt[12:16], manual32)
-	binary.LittleEndian.PutUint32(pkt[16:20], bits.ReverseBytes32(v32))
 	return ruraq.Pass
 }

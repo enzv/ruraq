@@ -1282,7 +1282,7 @@ func TestKernel_Stdlib_BinaryEndian(t *testing.T) {
 		t.Run(tc.entry+"/"+tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/stdlib_encoding.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			pkt := make([]byte, 24)
@@ -1322,7 +1322,7 @@ func TestKernel_Stdlib_ByteSliceComparison(t *testing.T) {
 		t.Run(tc.entry+"/"+tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/stdlib_bytes.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			pkt := make([]byte, 14)
@@ -1376,7 +1376,7 @@ func TestKernel_Stdlib_MathBits(t *testing.T) {
 		t.Run(tc.entry+"/"+tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/stdlib_math.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			diffRunXDP(t, prog, tc.fn, tc.input)

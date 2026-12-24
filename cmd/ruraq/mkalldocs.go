@@ -93,21 +93,21 @@ var specSections = []specSection{
 		ID:    "Introduction",
 		Title: "Introduction",
 		Sources: []specSource{
-			{File: "internal/compile.go", Headings: []string{"Introduction"}, PromoteHeading: true},
+			{File: "internal/doc.go", Headings: []string{"Introduction"}, PromoteHeading: true},
 		},
 	},
 	{
 		ID:    "Notation_and_conventions",
 		Title: "Notation and conventions",
 		Sources: []specSource{
-			{File: "internal/compile.go", Headings: []string{"Notation and conventions"}, PromoteHeading: true},
+			{File: "internal/doc.go", Headings: []string{"Notation and conventions"}, PromoteHeading: true},
 		},
 	},
 	{
 		ID:    "Compilation_model_and_diagnostics",
 		Title: "Compilation model and diagnostics",
 		Sources: []specSource{
-			{File: "internal/compile.go", Headings: []string{"Compilation model and reachability"}},
+			{File: "internal/compiler.go", Headings: []string{"Compilation model and reachability"}},
 			{File: "internal/diag/diag.go"},
 		},
 	},
@@ -116,7 +116,7 @@ var specSections = []specSection{
 		Title: "Entry points and execution contracts",
 		Sources: []specSource{
 			{
-				File: "internal/compile.go",
+				File: "internal/compiler.go",
 				Headings: []string{
 					"Entry points and execution contracts",
 					"Common entry contracts",
