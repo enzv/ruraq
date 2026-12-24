@@ -199,11 +199,11 @@ kernel kernel-experimental profile:
 		'bins="$$1"; parallel="$$2"; suite_rc=0' \
 		'while read -r idx pkg dir; do' \
 		'	[ -n "$$idx" ] || continue' \
-		'	printf "@@RURAQ_PKG_START %s@@\n" "$$pkg"' \
+		'	printf "\n@@RURAQ_PKG_START %s@@\n" "$$pkg"' \
 		'	(cd "$$dir" && "$$bins/$$idx.test" -test.v -test.count=1 -test.run "^TestKernel_" -test.parallel "$$parallel" 2>&1)' \
 		'	rc=$$?' \
 		'	if [ "$$rc" -ne 0 ]; then suite_rc=1; fi' \
-		'	printf "@@RURAQ_PKG_END %s %d@@\n" "$$pkg" "$$rc"' \
+		'	printf "\n@@RURAQ_PKG_END %s %d@@\n" "$$pkg" "$$rc"' \
 		'done < "$$bins/manifest.txt"' \
 		'exit "$$suite_rc"' > "$$bins/run-suite.sh"; \
 	chmod +x "$$bins/run-suite.sh"; \
@@ -211,6 +211,7 @@ kernel kernel-experimental profile:
 		'#!/bin/sh' \
 		'set -eu' \
 		'go_bin="$$1"; raw="$$2"; tmp="$$raw.pkg"' \
+		'cr=$$(printf "\r")' \
 		'pkg=""' \
 		'flush_pkg() {' \
 		'	if [ -n "$$pkg" ] && [ -f "$$tmp" ]; then' \
@@ -219,14 +220,15 @@ kernel kernel-experimental profile:
 		'	fi' \
 		'}' \
 		'while IFS= read -r line; do' \
+		'	line=$${line%"$$cr"}' \
 		'	case "$$line" in' \
-		'		"@@RURAQ_PKG_START "*"@@")' \
+		'		*"@@RURAQ_PKG_START "*"@@"*)' \
 		'			flush_pkg' \
-		'			pkg=$${line#"@@RURAQ_PKG_START "}' \
-		'			pkg=$${pkg%"@@"}' \
+		'			pkg=$${line#*"@@RURAQ_PKG_START "}' \
+		'			pkg=$${pkg%%"@@"*}' \
 		'			: > "$$tmp"' \
 		'			;;' \
-		'		"@@RURAQ_PKG_END "*"@@")' \
+		'		*"@@RURAQ_PKG_END "*"@@"*)' \
 		'			flush_pkg' \
 		'			pkg=""' \
 		'			;;' \
@@ -251,6 +253,10 @@ kernel kernel-experimental profile:
 			exec -- "$$bins/run-suite.sh" "$$bins" "$(KERNEL_TEST_PARALLEL)" < /dev/null > "$$raw" || rc=$$?; \
 		"$$bins/raw2jsonl.sh" "$(GO)" "$$raw" > "$$log"; \
 		rm -f "$$raw"; \
+		if ! grep -q '"Package":"ruraq.dev/internal"' "$$log"; then \
+			printf 'Linux %s (%s) missing ruraq.dev/internal evidence in %s\n' "$$ver" "$$kind" "$$log" >&2; \
+			rc=1; \
+		fi; \
 		if [ "$$rc" -eq 0 ]; then \
 			printf 'Linux %s (%s) passed\n' "$$ver" "$$kind"; \
 		else \
