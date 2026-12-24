@@ -186,7 +186,7 @@ func planBreakControlledLoop(loop *ast.ForStmt, info *types.Info, functionBody *
 		return sourceLoopPlan{}, false
 	}
 	indexRange := fullRange(indexObject.Type())
-	if start.Cmp(indexRange.min) < 0 || start.Cmp(indexRange.max) > 0 {
+	if start.Cmp(indexRange.Min) < 0 || start.Cmp(indexRange.Max) > 0 {
 		return sourceLoopPlan{}, false
 	}
 	step, updateObject, ok := loopPostStep(loop.Body.List[len(loop.Body.List)-1], info)
@@ -221,7 +221,7 @@ func planBreakControlledLoop(loop *ast.ForStmt, info *types.Info, functionBody *
 		condition: continueCondition, step: step,
 	}
 	if bound, constant := constantInteger(boundExpression, info); constant {
-		if bound.Cmp(indexRange.min) < 0 || bound.Cmp(indexRange.max) > 0 {
+		if bound.Cmp(indexRange.Min) < 0 || bound.Cmp(indexRange.Max) > 0 {
 			return sourceLoopPlan{}, false
 		}
 		induction.bound = bound
@@ -577,7 +577,7 @@ func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.
 		return loopInductionPlan{}, false
 	}
 	indexRange := fullRange(indexObject.Type())
-	if startConst && (start.Cmp(indexRange.min) < 0 || start.Cmp(indexRange.max) > 0) {
+	if startConst && (start.Cmp(indexRange.Min) < 0 || start.Cmp(indexRange.Max) > 0) {
 		return loopInductionPlan{}, false
 	}
 	condition, ok := extractIndexComparison(loop.Cond, info, indexObject)
@@ -627,7 +627,7 @@ func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.
 		condition: operator, step: step,
 	}
 	if bound, constant := constantInteger(boundExpression, info); constant {
-		if bound.Cmp(indexRange.min) < 0 || bound.Cmp(indexRange.max) > 0 {
+		if bound.Cmp(indexRange.Min) < 0 || bound.Cmp(indexRange.Max) > 0 {
 			return loopInductionPlan{}, false
 		}
 		induction.bound = bound
@@ -780,7 +780,7 @@ func constantInductionIterations(induction loopInductionPlan) (*big.Int, bool) {
 	final := new(big.Int).Mul(iterations, induction.step)
 	final.Add(final, induction.start)
 	indexRange := fullRange(induction.indexType)
-	if final.Cmp(indexRange.min) < 0 || final.Cmp(indexRange.max) > 0 {
+	if final.Cmp(indexRange.Min) < 0 || final.Cmp(indexRange.Max) > 0 {
 		return nil, false
 	}
 	return iterations, true
@@ -4295,96 +4295,4 @@ func sourceContainsExplicitPanic(syntax ast.Node, message string) bool {
 		return true
 	})
 	return found
-}
-
-func unparen(expr ast.Expr) ast.Expr {
-	for {
-		paren, ok := expr.(*ast.ParenExpr)
-		if !ok {
-			return expr
-		}
-		expr = paren.X
-	}
-}
-
-func reverseComparison(operator token.Token) token.Token {
-	switch operator {
-	case token.LSS:
-		return token.GTR
-	case token.LEQ:
-		return token.GEQ
-	case token.GTR:
-		return token.LSS
-	case token.GEQ:
-		return token.LEQ
-	default:
-		return operator
-	}
-}
-
-func isBool(typ types.Type) bool {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && (basic.Kind() == types.Bool || basic.Kind() == types.UntypedBool)
-}
-
-func isInteger(typ types.Type) bool {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	if !ok {
-		return false
-	}
-	switch basic.Kind() {
-	case types.Int, types.Uint, types.Uintptr, types.Int8, types.Uint8,
-		types.Int16, types.Uint16, types.Int32, types.Uint32, types.Int64, types.Uint64:
-		return true
-	default:
-		return false
-	}
-}
-
-func isStringType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && (basic.Kind() == types.String || basic.Kind() == types.UntypedString)
-}
-
-func isSigned(typ types.Type) bool {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && (basic.Kind() == types.Int || basic.Kind() == types.Int8 || basic.Kind() == types.Int16 || basic.Kind() == types.Int32 || basic.Kind() == types.Int64)
-}
-
-func scalarWidth(typ types.Type) int {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	if !ok {
-		return 64
-	}
-	switch basic.Kind() {
-	case types.Int8, types.Uint8:
-		return 8
-	case types.Int16, types.Uint16:
-		return 16
-	case types.Int32, types.Uint32, types.Bool, types.Float32:
-		return 32
-	default:
-		return 64
-	}
-}
-
-type integerRange struct {
-	min *big.Int
-	max *big.Int
-}
-
-func fullRange(typ types.Type) integerRange {
-	if isBool(typ) {
-		return integerRange{min: new(big.Int), max: big.NewInt(1)}
-	}
-	width := scalarWidth(typ)
-	if isSigned(typ) {
-		limit := new(big.Int).Lsh(big.NewInt(1), uint(width-1))
-		return integerRange{min: new(big.Int).Neg(limit), max: new(big.Int).Sub(limit, big.NewInt(1))}
-	}
-	maxVal := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(width)), big.NewInt(1))
-	return integerRange{min: new(big.Int), max: maxVal}
 }

@@ -880,6 +880,7 @@ func (source *SourcePackage) MIRSource() *mir.SourcePackage {
 		return source.mirPkg
 	}
 	sp := &mir.SourcePackage{
+		Dir:             source.Dir,
 		ModuleGoVersion: source.ModuleGoVersion,
 		FileVersions:    source.FileVersions,
 		Root:            source.Root,
@@ -887,6 +888,10 @@ func (source *SourcePackage) MIRSource() *mir.SourcePackage {
 	if source.Package != nil {
 		sp.PkgPath = source.PkgPath
 		sp.Name = source.Name
+		if source.Module != nil {
+			sp.ModulePath = source.Module.Path
+			sp.ModuleDir = source.Module.Dir
+		}
 		if len(source.CompiledGoFiles) != 0 {
 			sp.GoFiles = source.CompiledGoFiles
 		} else {

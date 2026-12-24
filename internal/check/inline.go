@@ -5759,19 +5759,6 @@ func ElideSingleAssignAggregateCopiesIR(fn *mir.Func) int {
 	return elideSingleAssignAggregateCopiesIR(fn)
 }
 
-func qualifiedFunctionIR(fn *mir.Func) string {
-	return fn.QualifiedName()
-}
-
-func isFloat(typ types.Type) bool {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && (basic.Kind() == types.Float32 || basic.Kind() == types.Float64)
-}
-
-func isScalar(typ types.Type) bool {
-	return isBool(typ) || isInteger(typ) || isFloat(typ)
-}
-
 func isByteType(typ types.Type) bool {
 	if typ == nil {
 		return false

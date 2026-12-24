@@ -412,8 +412,8 @@ func TestResourcePlanCombinesMapAndLocalChannelStackReservations(t *testing.T) {
 	module := &ModuleIR{Entry: entryIR, Functions: []*FunctionIR{entryIR}}
 	goMaps := &goMapCompilation{stackBytesIR: map[*FunctionIR]uint64{entryIR: 96}}
 	makeChannel := &InstructionIR{Operation: IROpMakeChan}
-	channels := &channelCompilation{byLocalIR: map[*InstructionIR]*localChannelResource{
-		makeChannel: {irFunction: entryIR, irMake: makeChannel, capacity: 2, elementSize: 8},
+	channels := &channelCompilation{ByLocalIR: map[*InstructionIR]*localChannelResource{
+		makeChannel: {IrFunction: entryIR, IrMake: makeChannel, Capacity: 2, ElementSize: 8},
 	}}
 
 	plan, err := PlanModuleResources(module, ebpf.XDP, channels, nil, nil, goMaps)

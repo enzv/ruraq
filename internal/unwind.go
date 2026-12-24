@@ -701,11 +701,11 @@ func deferredCallsForAnalysisIR(function *FunctionIR, analysis *functionAnalysis
 	if deferred, ok := deferredCallsForBlocksIR(function, function.Blocks); ok {
 		return deferred, true
 	}
-	if len(analysis.deferLoopPlansIR) != 1 {
+	if len(analysis.DeferLoopPlansIR) != 1 {
 		return nil, false
 	}
 	var repeated *InstructionIR
-	for candidate := range analysis.deferLoopPlansIR {
+	for candidate := range analysis.DeferLoopPlansIR {
 		repeated = candidate
 	}
 	count := 0
@@ -716,7 +716,7 @@ func deferredCallsForAnalysisIR(function *FunctionIR, analysis *functionAnalysis
 			}
 		}
 	}
-	if repeated == nil || count != 1 || analysis.deferLoopPlansIR[repeated].maxCalls <= 0 {
+	if repeated == nil || count != 1 || analysis.DeferLoopPlansIR[repeated].MaxCalls <= 0 {
 		return nil, false
 	}
 	return []*InstructionIR{repeated}, true

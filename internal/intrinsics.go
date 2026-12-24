@@ -2048,9 +2048,9 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelHelperCall(asm.FnSkRedirectHash, "FnSkRedirectHash"),
 	kernelHelperCall(asm.FnMsgRedirectMap, "FnMsgRedirectMap"),
 	kernelHelperCall(asm.FnMsgRedirectHash, "FnMsgRedirectHash"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "xdpPacket", "AdjustHead", callInvalidatesPacket, memoryEffects{writePacket: true}),
+	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "xdpPacket", "AdjustHead", callInvalidatesPacket, memoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnXdpGetBuffLen, "FnXdpGetBuffLen"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "xdpPacket", "AdjustTail", callInvalidatesPacket, memoryEffects{writePacket: true}),
+	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "xdpPacket", "AdjustTail", callInvalidatesPacket, memoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnKptrXchg, "FnKptrXchg"),
 	kernelHelperCall(asm.FnDynptrRead, "FnDynptrRead"),
 	kernelKfuncCall("bpf_obj_new_impl", "object", ownershipAcquire, "bpf_obj_drop_impl", callNullableReturn),
@@ -2098,31 +2098,6 @@ func resolveKernelResourceType(typ types.Type, packagePath string) (kernelResour
 		return lookupKernelResourceContract("KernelSocket")
 	}
 	return lookupKernelResourceContract(named.Obj().Name())
-}
-
-func isOpaqueNonAllocatableType(typ types.Type, packagePath string) (string, bool) {
-	if typ == nil {
-		return "", false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
-		return "", false
-	}
-	if named.Obj().Pkg().Path() == "net" && named.Obj().Name() == "UDPConn" {
-		return "net.UDPConn", true
-	}
-	if named.Obj().Pkg().Path() == "golang.org/x/sys/unix" && named.Obj().Name() == "RawSockaddr" {
-		return "unix.RawSockaddr", true
-	}
-	if named.Obj().Pkg().Path() != packagePath {
-		return "", false
-	}
-	switch named.Obj().Name() {
-	case "Socket", "BinaryParameters":
-		return named.Obj().Name(), true
-	default:
-		return "", false
-	}
 }
 
 func isKernelFilePointerType(typ types.Type, packagePath string) bool {

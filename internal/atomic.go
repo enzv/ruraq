@@ -74,7 +74,7 @@ type atomicCallPlan struct {
 }
 
 func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (atomicCallPlan, error) {
-	if call == nil || call.Call == nil || analysis == nil || analysis.irFunction == nil {
+	if call == nil || call.Call == nil || analysis == nil || analysis.IrFunction == nil {
 		return atomicCallPlan{}, FormatError("atomic operation has no call-site analysis")
 	}
 	callee := atomicCallObject(call.Call)
@@ -87,15 +87,15 @@ func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (atomicCa
 		return atomicCallPlan{}, FormatError("sync/atomic.%s has no storage operand", operation)
 	}
 
-	address := analysis.irFunction.Value(arguments[0])
+	address := analysis.IrFunction.Value(arguments[0])
 	if address == nil {
 		return atomicCallPlan{}, FormatError("sync/atomic.%s storage operand is missing from IR", operation)
 	}
-	storageType, valueType, addressDelta, err := atomicStorageIR(callee, address.Type, analysis.sizes)
+	storageType, valueType, addressDelta, err := atomicStorageIR(callee, address.Type, analysis.Sizes)
 	if err != nil {
 		return atomicCallPlan{}, err
 	}
-	width := int(analysis.sizes.Sizeof(storageType))
+	width := int(analysis.Sizes.Sizeof(storageType))
 	if width != 4 && width != 8 {
 		return atomicCallPlan{}, FormatError("sync/atomic.%s supports only 32-bit and 64-bit scalar storage in the local subset", operation)
 	}
@@ -105,19 +105,19 @@ func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (atomicCa
 	if addressDelta < 0 || addressDelta > math.MaxInt16 || addressDelta+int64(width) > math.MaxInt16 {
 		return atomicCallPlan{}, FormatError("sync/atomic.%s storage offset is outside the BPF stack addressing range", operation)
 	}
-	shared := analysis.hasGlobalPointerIR(address, call, addressDelta+int64(width))
-	if !shared && !analysis.hasStackPointerIR(address, call, addressDelta+int64(width)) {
+	shared := analysis.HasGlobalPointerIR(address, call, addressDelta+int64(width))
+	if !shared && !analysis.HasStackPointerIR(address, call, addressDelta+int64(width)) {
 		return atomicCallPlan{}, FormatError("sync/atomic.%s requires a proven stack or package-global storage location", operation)
 	}
-	pointer, ok := analysis.pointerAtIR(address, call)
-	if !ok || !atomicAddressAligned(pointer, storageType, analysis.sizes) {
+	pointer, ok := analysis.PointerAtIR(address, call)
+	if !ok || !atomicAddressAligned(pointer, storageType, analysis.Sizes) {
 		return atomicCallPlan{}, FormatError("sync/atomic.%s requires a fixed, correctly aligned storage address", operation)
 	}
 	if shared {
 		if !isTypedSyncAtomicMethodObject(callee) {
 			return atomicCallPlan{}, FormatError("sync/atomic.%s shared package storage requires a sync/atomic typed value", operation)
 		}
-		location, found := analysis.globals.Address(pointer.global)
+		location, found := analysis.Globals.Address(pointer.Global)
 		if !found || location.Section == ".rodata" {
 			return atomicCallPlan{}, FormatError("sync/atomic.%s requires writable package-global storage", operation)
 		}
@@ -126,7 +126,7 @@ func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (atomicCa
 	if !ok {
 		return atomicCallPlan{}, FormatError("sync/atomic.%s has no checked function signature", operation)
 	}
-	if err := validateAtomicArgumentsIR(operation, analysis.irFunction, arguments, valueType, signature.Results()); err != nil {
+	if err := validateAtomicArgumentsIR(operation, analysis.IrFunction, arguments, valueType, signature.Results()); err != nil {
 		return atomicCallPlan{}, err
 	}
 	return atomicCallPlan{
@@ -208,12 +208,12 @@ func isTypedSyncAtomicMethodObject(callee *types.Func) bool {
 }
 
 func atomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
-	if storageType == nil || sizes == nil || pointer.offset.min == nil || pointer.offset.max == nil ||
-		pointer.offset.min.Cmp(pointer.offset.max) != 0 {
+	if storageType == nil || sizes == nil || pointer.Offset.Min == nil || pointer.Offset.Max == nil ||
+		pointer.Offset.Min.Cmp(pointer.Offset.Max) != 0 {
 		return false
 	}
 	required := sizes.Alignof(storageType)
-	return required > 0 && pointer.alignment >= int(required)
+	return required > 0 && pointer.Alignment >= int(required)
 }
 
 func atomicStorageIR(callee *types.Func, addressType types.Type, sizes types.Sizes) (storageType, valueType types.Type, delta int64, err error) {
@@ -524,3 +524,11 @@ func atomicCallResultUsed(backend *backend, call *InstructionIR) bool {
 	result := backend.irValue(call.ID)
 	return result != nil && len(result.Users) != 0
 }
+
+func syncAtomicOperationExternal(function *ExternalFunc) (atomicOperationName, bool) {
+	if function == nil {
+		return "", false
+	}
+	return syncAtomicOperationObject(function.Object)
+}
+

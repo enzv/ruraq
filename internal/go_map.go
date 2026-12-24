@@ -22,6 +22,7 @@ import (
 	"math"
 	"math/big"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 )
 
@@ -130,7 +131,7 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 		blocks := blocksByFunction[function]
 		for _, block := range blocks {
 			for _, instruction := range block.Instructions {
-				if instruction == nil || result.persistent != nil && result.persistent.handlesIR(instruction) {
+				if instruction == nil || result.persistent != nil && result.persistent.HandlesIR(instruction) {
 					continue
 				}
 				switch instruction.Operation {
@@ -1419,8 +1420,1616 @@ func (l *goMapLowerer) reservedRegs(_ *FunctionIR) []asm.Register { return nil }
 func (l *goMapLowerer) reserveStack(_ *backend) error { return nil }
 
 func (l *goMapLowerer) lower(b *backend, _ *BlockIR, inst *InstructionIR) (bool, error) {
-	if l.compilation != nil && l.compilation.persistent.handlesIR(inst) {
+	if l.compilation != nil && l.compilation.persistent.HandlesIR(inst) {
 		return true, b.lowerResourceInstructionIR(inst)
 	}
 	return false, nil
 }
+
+func (b *backend) goMapStorageForIR(instance *goMapInstance) (localStorage, bool) {
+	if b == nil || instance == nil || instance.make == nil {
+		return localStorage{}, false
+	}
+	storage, ok := b.goMapStorageIR[instance.make]
+	return storage, ok
+}
+
+func goMapValueLabelIR(b *backend, value ValueID, suffix string) string {
+	return fmt.Sprintf("%s_irv%d_%s", b.functionSym, value, suffix)
+}
+
+type mapCallScratch struct {
+	key   int16
+	value int16
+}
+
+func (b *backend) mapScratchSizes() (int, int) {
+	var keySize, valueSize int
+	for _, block := range b.irFunction.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction.Operation != IROpCall || instruction.Call == nil {
+				continue
+			}
+			op, ok := resolveMapOperationIR(mapOperationFunctionIR(instruction.Call), b.packagePath)
+			if !ok || (!op.NeedsKeyScratch && !op.NeedsValueScratch) {
+				continue
+			}
+			resource, ok := b.mapResourceForInstructionIR(instruction)
+			if !ok {
+				continue
+			}
+			if op.NeedsKeyScratch && resource.KeySize > keySize {
+				keySize = resource.KeySize
+			}
+			if op.NeedsValueScratch {
+				valueSize = max(valueSize, resource.ValueSize, resource.EventSize)
+			}
+		}
+	}
+	return keySize, valueSize
+}
+
+func (b *backend) mapResourceForInstructionIR(call *InstructionIR) (mapResource, bool) {
+	if b.goMaps == nil || b.goMaps.persistent == nil {
+		return mapResource{}, false
+	}
+	if call == nil {
+		return mapResource{}, false
+	}
+	global := b.goMaps.persistent.GlobalForInstructionIR(call)
+	if global == nil {
+		return mapResource{}, false
+	}
+	resource, ok := b.mapResources[global.Name]
+	return resource, ok
+}
+
+// lowerMapCallIR lowers map method calls from the canonical MIR operands.
+func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) error {
+	if call == nil || call.Call == nil {
+		return FormatError("map method call has no MIR call data")
+	}
+	callee := mapOperationFunctionIR(call.Call)
+	op, ok := resolveMapOperationIR(callee, b.packagePath)
+	if !ok {
+		name := "<unknown>"
+		if callee != nil {
+			name = callee.Name
+		}
+		return FormatError("map method %q is not supported", name)
+	}
+	resource, ok := b.mapResourceForCallIR(call)
+	if !ok {
+		return FormatError("map declaration was not discovered")
+	}
+	if op.Op == mapOpAllocPages || op.Op == mapOpFreePages {
+		return b.lowerArenaCall(call, resource)
+	}
+	if resource.Kind == ebpf.LPMTrie {
+		return b.lowerLPMIR(call, resource, op, scratch)
+	}
+	args := call.Call.Args
+	signature := call.Call.Signature()
+	if signature == nil {
+		return FormatError("map method call has no signature")
+	}
+	if resource.HasKptr && (op.Op == mapOpUpdate || op.Op == mapOpDelete) {
+		return FormatError("map %s cannot modify Kptr fields; use Kptr.Swap to transfer ownership", callee.Name)
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	switch op.Op {
+	case mapOpRedirect:
+		if !b.entry || b.contract.kind != ebpf.XDP {
+			return FormatError("Redirect requires an XDP entry contract")
+		}
+		if len(args) != 3 || signature.Results().Len() != 1 ||
+			!isRURAQType(call.Type, b.packagePath, "Verdict") || !types.Identical(call.Type, b.irValue(args[2]).Type) {
+			return FormatError("Redirect requires (uint32, Verdict) -> Verdict signature")
+		}
+		if !validMapRedirectFallbackIR(b.irFunction, args[2]) {
+			return FormatError("Redirect fallback must be one of Aborted, Drop, Pass, or Tx")
+		}
+		registers, err := currentBPF.Helper.Arguments(3)
+		if err != nil {
+			return err
+		}
+		if err := b.loadIR(args[1], registers[1]); err != nil {
+			return err
+		}
+		b.normalize(registers[1], types.Typ[types.Uint32])
+		fallbackVal := b.irValue(args[2])
+		if err := b.loadIR(args[2], registers[2]); err != nil {
+			return err
+		}
+		b.emitVerdictABITranslation(registers[2], fallbackVal)
+		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), kernelHelperInstruction(asm.FnRedirectMap))
+		b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
+		b.abiVerdictValues[call.ID] = true
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
+	case mapOpPush, mapOpPop, mapOpPeek:
+		return b.lowerQueueStackOpIR(call, resource, op, scratch)
+	case mapOpBloomInsert, mapOpBloomContains:
+		return b.lowerBloomOpIR(call, resource, op, scratch)
+	case mapOpPerfOutput:
+		return b.lowerPerfEventOutputIR(call, resource, scratch)
+	case mapOpStackCapture:
+		return b.lowerStackCaptureIR(call, resource)
+	case mapOpSockRedirectSKB, mapOpSockRedirectMsg:
+		return b.lowerSockRedirectIR(call, resource, op, scratch)
+	case mapOpTaskStorageLookup, mapOpTaskStorageLoadOrStore, mapOpTaskStorageDelete:
+		return b.lowerTaskStorageOpIR(call, resource, op, scratch)
+	case mapOpLookup, mapOpUpdate, mapOpDelete:
+		return b.lowerSimpleMapCallIR(call, resource, op, scratch)
+	default:
+		return FormatError("map method %q is not supported", callee.Name)
+	}
+}
+
+// materializeMapCallOperandIR materializes one explicit map-call argument
+// directly from its MIR ValueID. The index includes the receiver, matching
+// CallCommonIR.Args and the existing map operation contracts.
+func (b *backend) materializeMapCallOperandIR(call *InstructionIR, index int, targetType types.Type, dstOffset int16) error {
+	if call == nil || call.Call == nil || index < 0 || index >= len(call.Call.Args) {
+		return FormatError("map method call has an invalid MIR operand")
+	}
+	return b.materializeMapOperandIR(call.Call.Args[index], targetType, dstOffset)
+}
+
+func (b *backend) materializePointerMapValueIR(value ValueID, elemType types.Type, elemSize int, dstOffset int16) error {
+	b.zeroMemory(dstOffset, elemSize)
+	if err := b.loadIR(value, asm.R1); err != nil {
+		return err
+	}
+	if isScalar(elemType) {
+		size := asmSize(elemSize)
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, size), asm.StoreMem(asm.R10, dstOffset, asm.R0, size))
+		return nil
+	}
+	return b.copyCanonicalFields(elemType, asm.R1, 0, dstOffset)
+}
+
+func (b *backend) mapResourceForCallIR(call *InstructionIR) (mapResource, bool) {
+	resource, ok := b.mapResourceForInstructionIR(call)
+	if !ok || b.goMaps == nil || b.goMaps.persistent == nil {
+		return resource, ok
+	}
+	if b.goMaps.persistent.InnerIR[call] != nil && resource.InnerMap != nil {
+		return *resource.InnerMap, true
+	}
+	return resource, true
+}
+
+func mapCallArgumentsIR(call *InstructionIR, count int) (*types.Signature, []ValueID, error) {
+	if call == nil || call.Call == nil {
+		return nil, nil, FormatError("map method call has no MIR call data")
+	}
+	signature := call.Call.Signature()
+	if signature == nil || len(call.Call.Args) != count {
+		return nil, nil, FormatError("map method call has an invalid argument signature")
+	}
+	return signature, call.Call.Args, nil
+}
+
+func (b *backend) mapCallUsesEntryContextIR(call *InstructionIR, argument int, context string) bool {
+	if b == nil || b.irFunction == nil || call == nil || call.Call == nil || argument < 0 || argument >= len(call.Call.Args) || len(b.irFunction.Params) == 0 {
+		return false
+	}
+	value := b.irFunction.Value(call.Call.Args[argument])
+	value = unwrapEmbeddedContextArgIR(b.irFunction, value, b.packagePath)
+	return value != nil && value.ID == b.irFunction.Params[0] && isContextType(value.Type, b.packagePath, context)
+}
+
+func (b *backend) lowerSimpleMapCallIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
+	want := 2
+	if op.Op == mapOpUpdate {
+		want = 3
+	}
+	signature, _, err := mapCallArgumentsIR(call, want)
+	if err != nil || signature.Results().Len() != 1 {
+		return FormatError("map operation has an invalid result signature")
+	}
+	if op.Op == mapOpLookup {
+		result, ok := types.Unalias(call.Type).Underlying().(*types.Pointer)
+		if !ok || (resource.Kind != ebpf.ArrayOfMaps && resource.Kind != ebpf.HashOfMaps &&
+			!types.Identical(types.Unalias(result.Elem()), types.Unalias(resource.ValueType))) {
+			return FormatError("map Lookup has an invalid result type")
+		}
+	} else if !isBool(call.Type) {
+		return FormatError("map %s has an invalid result type", mapOperationFunctionIR(call.Call).Name)
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if err := b.materializeMapCallOperandIR(call, 1, resource.KeyType, scratch.key); err != nil {
+		return err
+	}
+	// Materialization may use caller-saved registers, including helper args.
+	// Finish all stack operands before loading R1/R2.
+	if op.Op == mapOpUpdate {
+		if err := b.materializeMapCallOperandIR(call, 2, resource.ValueType, scratch.value); err != nil {
+			return err
+		}
+	}
+	registers, err := currentBPF.Helper.Arguments(2)
+	if err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.key)))
+	switch op.Op {
+	case mapOpLookup:
+		b.emit(kernelHelperInstruction(asm.FnMapLookupElem))
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
+	case mapOpDelete:
+		b.emit(kernelHelperInstruction(asm.FnMapDeleteElem))
+		b.emitHelperSuccess(call, "delete")
+		return nil
+	case mapOpUpdate:
+		registers, err := currentBPF.Helper.Arguments(4)
+		if err != nil {
+			return err
+		}
+		b.emit(asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.value)), asm.Mov.Imm(registers[3], 0), kernelHelperInstruction(asm.FnMapUpdateElem))
+		b.emitHelperSuccess(call, "update")
+		return nil
+	default:
+		return FormatError("map operation is not supported")
+	}
+}
+
+func (b *backend) lowerQueueStackOpIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
+	if op.Op == mapOpPush {
+		signature, _, err := mapCallArgumentsIR(call, 2)
+		if err != nil || signature.Results().Len() != 1 || !isErrorType(call.Type) {
+			return FormatError("map %s has an invalid signature", op.Kind.Name)
+		}
+		if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+			return err
+		}
+		if err := b.materializeMapCallOperandIR(call, 1, resource.ValueType, scratch.value); err != nil {
+			return err
+		}
+		registers, err := currentBPF.Helper.Arguments(3)
+		if err != nil {
+			return err
+		}
+		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.value)), asm.Mov.Imm(registers[2], 0), kernelHelperInstruction(asm.FnMapPushElem))
+		return b.storeHelperErrorIR(call)
+	}
+	signature, _, err := mapCallArgumentsIR(call, 1)
+	if err != nil || signature.Results().Len() != 2 || !types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Unalias(resource.ValueType)) || !isBool(signature.Results().At(1).Type()) {
+		return FormatError("map %s has an invalid signature", op.Kind.Name)
+	}
+	valueOffset, okOffset, ok := b.tupleSlotsForIR(call)
+	if !ok {
+		return FormatError("map Pop/Peek value slot was not allocated")
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.zeroMemory(valueOffset, resource.ValueSize)
+	registers, err := currentBPF.Helper.Arguments(2)
+	if err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(valueOffset)), kernelHelperInstruction(op.Helper))
+	failLabel, doneLabel := b.valueLabelIR(call.ID, "pop_fail"), b.valueLabelIR(call.ID, "pop_done")
+	b.emit(asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel), asm.StoreImm(asm.R10, okOffset, 1, asm.DWord), asm.Ja.Label(doneLabel))
+	b.mark(failLabel)
+	b.emit(asm.StoreImm(asm.R10, okOffset, 0, asm.DWord))
+	b.zeroMemory(valueOffset, resource.ValueSize)
+	b.mark(doneLabel)
+	return nil
+}
+
+func (b *backend) lowerBloomOpIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
+	signature, _, err := mapCallArgumentsIR(call, 2)
+	if err != nil || signature.Results().Len() != 1 || (op.Op == mapOpBloomInsert && !isErrorType(call.Type)) || (op.Op == mapOpBloomContains && !isBool(call.Type)) {
+		return FormatError("BloomFilter.%s has an invalid signature", mapOperationFunctionIR(call.Call).Name)
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if err := b.materializeMapCallOperandIR(call, 1, resource.ValueType, scratch.value); err != nil {
+		return err
+	}
+	argCount := 2
+	if op.Op == mapOpBloomInsert {
+		argCount = 3
+	}
+	registers, err := currentBPF.Helper.Arguments(argCount)
+	if err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.value)))
+	if op.Op == mapOpBloomInsert {
+		b.emit(asm.Mov.Imm(registers[2], 0), kernelHelperInstruction(asm.FnMapPushElem))
+		return b.storeHelperErrorIR(call)
+	}
+	b.emit(kernelHelperInstruction(asm.FnMapPeekElem))
+	b.emitHelperSuccess(call, "bloom_contains")
+	return nil
+}
+
+func (b *backend) lowerPerfEventOutputIR(call *InstructionIR, resource mapResource, scratch mapCallScratch) error {
+	signature, args, err := mapCallArgumentsIR(call, 3)
+	if err != nil || signature.Results().Len() != 1 || !isErrorType(call.Type) || !b.entry || b.contract.kind != ebpf.TracePoint || !b.mapCallUsesEntryContextIR(call, 1, "Tracepoint") {
+		return FormatError("PerfEventArray.Output requires the entry Tracepoint and matching event storage")
+	}
+	event := b.irValue(args[2])
+	if event == nil || !types.Identical(event.Type, resource.EventType) {
+		return FormatError("PerfEventArray.Output requires matching event storage")
+	}
+	if err := b.materializeMapCallOperandIR(call, 2, resource.EventType, scratch.value); err != nil {
+		return err
+	}
+	registers, err := currentBPF.Helper.Arguments(5)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name), asm.LoadImm(registers[2], bpfFlagCurrentCPU, asm.DWord), asm.Mov.Reg(registers[3], asm.R10), asm.Add.Imm(registers[3], int32(scratch.value)), asm.Mov.Imm(registers[4], int32(resource.EventSize)), kernelHelperInstruction(asm.FnPerfEventOutput))
+	return b.storeHelperErrorIR(call)
+}
+
+func (b *backend) lowerStackCaptureIR(call *InstructionIR, resource mapResource) error {
+	signature, _, err := mapCallArgumentsIR(call, 2)
+	if err != nil || signature.Results().Len() != 2 || !types.Identical(signature.Results().At(0).Type(), types.Typ[types.Uint32]) || !isErrorType(signature.Results().At(1).Type()) || !b.entry || b.contract.kind != ebpf.TracePoint || !b.mapCallUsesEntryContextIR(call, 1, "Tracepoint") {
+		return FormatError("StackTrace.Capture requires the entry Tracepoint")
+	}
+	idOffset, errorOffset, ok := b.tupleSlotsForIR(call)
+	if !ok {
+		return FormatError("StackTrace.Capture result slots were not allocated")
+	}
+	registers, err := currentBPF.Helper.Arguments(3)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name), asm.Mov.Imm(registers[2], 0), kernelHelperInstruction(asm.FnGetStackid))
+	b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Int32])
+	fail, done := b.valueLabelIR(call.ID, "stack_fail"), b.valueLabelIR(call.ID, "stack_done")
+	b.emit(asm.JSLT.Imm(asm.R0, 0, fail), asm.StoreMem(asm.R10, idOffset, asm.R0, asm.Word), asm.StoreImm(asm.R10, errorOffset, 0, asm.DWord), asm.Ja.Label(done))
+	b.mark(fail)
+	b.emitErrnoFromSignedR0(asm.R1, "stack_errno")
+	b.emit(asm.StoreImm(asm.R10, idOffset, 0, asm.Word), asm.StoreMem(asm.R10, errorOffset, asm.R1, asm.DWord))
+	b.mark(done)
+	return nil
+}
+
+func (b *backend) lowerSockRedirectIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
+	signature, args, err := mapCallArgumentsIR(call, 4)
+	if err != nil || signature.Results().Len() != 1 || !isRURAQType(call.Type, b.packagePath, "SKAction") {
+		return FormatError("socket map Redirect has an invalid signature")
+	}
+	context := "SKSKB"
+	programType := ebpf.SkSKB
+	if op.Op == mapOpSockRedirectMsg {
+		context, programType = "SocketMessage", ebpf.SkMsg
+	}
+	if !b.entry || b.contract.kind != programType || (programType == ebpf.SkSKB && b.contract.attachType != ebpf.AttachSkSKBStreamVerdict) || !b.mapCallUsesEntryContextIR(call, 1, context) {
+		return FormatError("socket map Redirect requires its matching entry context")
+	}
+	registers, err := currentBPF.Helper.Arguments(4)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if resource.Kind == ebpf.SockHash {
+		if err := b.materializeMapCallOperandIR(call, 2, resource.KeyType, scratch.key); err != nil {
+			return err
+		}
+		if err := b.loadIR(args[3], registers[3]); err != nil {
+			return err
+		}
+		b.normalize(registers[3], types.Typ[types.Bool])
+		b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name), asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.key)), kernelHelperInstruction(op.Helper))
+	} else {
+		if err := b.loadIR(args[2], registers[2]); err != nil {
+			return err
+		}
+		b.normalize(registers[2], types.Typ[types.Uint32])
+		if err := b.loadIR(args[3], registers[3]); err != nil {
+			return err
+		}
+		b.normalize(registers[3], types.Typ[types.Bool])
+		b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name), kernelHelperInstruction(op.Helper))
+	}
+	b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Int32])
+	return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
+}
+
+func (b *backend) lowerTaskStorageOpIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
+	if resource.Kind != ebpf.TaskStorage {
+		return FormatError("task storage operation requires a TaskStorage declaration")
+	}
+	if op.Op == mapOpTaskStorageLookup || op.Op == mapOpTaskStorageDelete {
+		_, args, err := mapCallArgumentsIR(call, 2)
+		if err != nil {
+			return err
+		}
+		registers, err := currentBPF.Helper.Arguments(2)
+		if err != nil {
+			return err
+		}
+		if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+			return err
+		}
+		if err := b.loadIR(args[1], registers[1]); err != nil {
+			return err
+		}
+		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name))
+		if op.Op == mapOpTaskStorageDelete {
+			b.emit(kernelHelperInstruction(asm.FnTaskStorageDelete))
+			b.emitHelperSuccess(call, "task_storage_delete")
+			return nil
+		}
+		b.emit(asm.Mov.Imm(asm.R3, 0), asm.Mov.Imm(asm.R4, 0), kernelHelperInstruction(asm.FnTaskStorageGet))
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
+	}
+	if op.Op != mapOpTaskStorageLoadOrStore {
+		return FormatError("unsupported TaskStorage operation")
+	}
+	_, args, err := mapCallArgumentsIR(call, 3)
+	if err != nil {
+		return err
+	}
+	if err := b.materializeMapCallOperandIR(call, 2, resource.ValueType, scratch.value); err != nil {
+		return err
+	}
+	registers, err := currentBPF.Helper.Arguments(4)
+	if err != nil {
+		return err
+	}
+	if err := b.loadIR(args[1], registers[1]); err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.value)), asm.Mov.Imm(registers[3], 1), kernelHelperInstruction(asm.FnTaskStorageGet))
+	return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
+}
+
+func (b *backend) lowerLPMIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) < 2 {
+		return FormatError("LPMTrie operation has an invalid call")
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	switch op.Op {
+	case mapOpUpdate:
+		if len(call.Call.Args) != 3 || call.Call.Signature() == nil || call.Call.Signature().Results().Len() != 1 || !isErrorType(call.Type) {
+			return FormatError("LPMTrie.Update has an invalid signature")
+		}
+		if err := b.materializeMapCallOperandIR(call, 2, resource.ValueType, scratch.value); err != nil {
+			return err
+		}
+	case mapOpDelete:
+		if len(call.Call.Args) != 2 || call.Call.Signature() == nil || call.Call.Signature().Results().Len() != 1 || !isErrorType(call.Type) {
+			return FormatError("LPMTrie.Delete has an invalid signature")
+		}
+	default:
+		if call.Call.Signature() == nil || call.Call.Signature().Results().Len() != 2 || !isBool(call.Call.Signature().Results().At(1).Type()) {
+			return FormatError("LPMTrie lookup has an invalid signature")
+		}
+	}
+	key := b.irValue(call.Call.Args[1])
+	if key == nil {
+		return FormatError("LPMTrie key is missing from MIR")
+	}
+	if err := b.loadAggregateAddress(key, asm.R1); err != nil {
+		return err
+	}
+	invalid, done := b.valueLabelIR(call.ID, "lpm_invalid"), b.valueLabelIR(call.ID, "lpm_done")
+	b.emit(asm.LoadMem(asm.R0, asm.R1, netipKindOffset, asm.Byte), asm.JEq.Imm(asm.R0, netipKindInvalid, invalid))
+	if isNetipPrefixType(key.Type) {
+		b.emit(asm.LoadMem(asm.R2, asm.R1, netipPrefixOffset, asm.Byte), asm.JEq.Imm(asm.R2, 0, invalid), asm.Sub.Imm(asm.R2, 1))
+	} else {
+		ready := b.valueLabelIR(call.ID, "address_width")
+		b.emit(asm.Mov.Imm(asm.R2, 32), asm.JEq.Imm(asm.R0, netipKindV4, ready), asm.Mov.Imm(asm.R2, 128))
+		b.mark(ready)
+	}
+	if resource.KeySize == 8 {
+		b.emit(asm.JNE.Imm(asm.R0, netipKindV4, invalid), asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), asm.StoreMem(asm.R10, scratch.key+4, asm.R3, asm.Word))
+	} else {
+		v6, ready := b.valueLabelIR(call.ID, "route_v6"), b.valueLabelIR(call.ID, "route_ready")
+		b.emit(asm.JNE.Imm(asm.R0, netipKindV4, v6), asm.Add.Imm(asm.R2, 96), asm.StoreImm(asm.R10, scratch.key+4, 0, asm.Word), asm.StoreImm(asm.R10, scratch.key+8, 0, asm.Word), asm.StoreImm(asm.R10, scratch.key+12, 0, asm.Half), asm.StoreImm(asm.R10, scratch.key+14, 65535, asm.Half), asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), asm.StoreMem(asm.R10, scratch.key+16, asm.R3, asm.Word), asm.Ja.Label(ready))
+		b.mark(v6)
+		for offset := int16(0); offset < 16; offset += 4 {
+			b.emit(asm.LoadMem(asm.R3, asm.R1, offset, asm.Word), asm.StoreMem(asm.R10, scratch.key+4+offset, asm.R3, asm.Word))
+		}
+		b.mark(ready)
+	}
+	b.emit(asm.StoreMem(asm.R10, scratch.key, asm.R2, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(scratch.key)))
+	if op.Op == mapOpUpdate {
+		b.emit(asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(scratch.value)), asm.Mov.Imm(asm.R4, 0))
+	}
+	b.emit(kernelHelperInstruction(op.Helper))
+	if op.Op == mapOpUpdate || op.Op == mapOpDelete {
+		b.emit(asm.Ja.Label(done))
+		b.mark(invalid)
+		b.emit(asm.Mov.Imm(asm.R0, -int32(linuxErrnoEINVAL)))
+		b.mark(done)
+		return b.storeHelperErrorIR(call)
+	}
+	valueOffset, okOffset, tupleOK := b.tupleSlotsForIR(call)
+	if !tupleOK {
+		return FormatError("LPMTrie lookup result slots were not allocated")
+	}
+	b.emit(asm.JEq.Imm(asm.R0, 0, invalid), asm.Mov.Reg(asm.R1, asm.R0))
+	if err := b.copyCanonicalFields(resource.ValueType, asm.R1, 0, valueOffset); err != nil {
+		return err
+	}
+	b.emit(asm.StoreImm(asm.R10, okOffset, 1, asm.DWord), asm.Ja.Label(done))
+	b.mark(invalid)
+	b.zeroMemory(valueOffset, resource.ValueSize)
+	b.emit(asm.StoreImm(asm.R10, okOffset, 0, asm.DWord))
+	b.mark(done)
+	return nil
+}
+
+func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *GlobalIR, index ValueID, signature *types.Signature) error {
+	if call == nil || call.Call == nil || global == nil || signature == nil || b.irFunction == nil ||
+		len(call.Call.Args) != 1 || signature.Params().Len() != 1 || signature.Results().Len() > 1 ||
+		!b.entry || b.contract.entryABI != nil || len(b.irFunction.Params) == 0 ||
+		call.Call.Args[0] != b.irFunction.Params[0] {
+		return FormatError("ProgramArray call requires the matching original entry context")
+	}
+	argument := b.irFunction.Value(call.Call.Args[0])
+	indexValue := b.irFunction.Value(index)
+	if argument == nil || indexValue == nil ||
+		!types.Identical(types.Unalias(argument.Type), types.Unalias(signature.Params().At(0).Type())) ||
+		!isContextType(signature.Params().At(0).Type(), b.packagePath, b.contract.context) {
+		return FormatError("ProgramArray call requires the matching original entry context")
+	}
+	if b.contract.observes() {
+		if signature.Results().Len() != 0 {
+			return FormatError("ProgramArray observation targets must not return a value")
+		}
+	} else if signature.Results().Len() != 1 || !b.contract.acceptsResult(signature.Results().At(0).Type(), b.packagePath) {
+		return FormatError("ProgramArray target return type does not match the entry contract")
+	}
+	resource, ok := b.mapResources[global.Name]
+	if !ok || resource.Kind != ebpf.ProgramArray {
+		return FormatError("ProgramArray call does not refer to a package-level ProgramArray")
+	}
+	if !isInteger(indexValue.Type) {
+		return FormatError("ProgramArray index must have integer type")
+	}
+	if scalarWidth(indexValue.Type) > 32 || isSigned(indexValue.Type) {
+		bounds := integerRange{}
+		if b.analysis != nil {
+			bounds = b.analysis.RangeBeforeIR(call, index)
+		}
+		if bounds.Min == nil || bounds.Max == nil || bounds.Min.Sign() < 0 || !bounds.Max.IsUint64() || bounds.Max.Uint64() > uint64(^uint32(0)) {
+			return FormatError("ProgramArray index must be proven within uint32 range")
+		}
+	}
+	registers, err := currentBPF.Helper.Arguments(3)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name))
+	if err := b.loadIR(index, registers[2]); err != nil {
+		return err
+	}
+	b.normalize(registers[2], indexValue.Type)
+	b.emit(kernelHelperInstruction(asm.FnTailCall))
+	if signature.Results().Len() == 1 {
+		fallback := int32(0)
+		if b.contract.kind == ebpf.XDP {
+			fallback = 2
+		}
+		b.emit(asm.Mov.Imm(asm.R0, fallback))
+		b.normalize(asm.R0, signature.Results().At(0).Type())
+		return b.storeIR(call.ID, asm.R0)
+	}
+	return nil
+}
+
+// validateLPMKeyLayout verifies that keyType is a struct with a host-order
+// uint32 prefix length at offset 0 followed by a contiguous [4]byte (IPv4) or
+// [16]byte (IPv6) address at offset 4 with no padding.
+func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
+	p := b.goMaps.persistent
+	if p == nil || instruction == nil || instruction.Block == nil || instruction.Block.Function == nil {
+		return FormatError("persistent BPF resource instruction has no MIR plan")
+	}
+	if p.OmittedIR[instruction] {
+		return nil
+	}
+	irGlobal := p.GlobalForInstructionIR(instruction)
+	if irGlobal == nil {
+		return FormatError("persistent BPF resource instruction %d has no planned global", instruction.Operation)
+	}
+	r, ok := b.mapResources[irGlobal.Name]
+	if !ok {
+		return FormatError("missing BPF resource declaration %q", irGlobal.Name)
+	}
+	if r.Kind == ebpf.ProgramArray {
+		switch instruction.Operation {
+		case IROpIndex, IROpIndexAddr:
+			// ProgramArray indices are verifier-side function targets, not
+			// runtime map values. A normal lookup is invalid for this map type.
+			return nil
+		case IROpUnOp:
+			if instruction.Token == token.MUL {
+				if _, _, element := programArrayElementIR(instruction.Block.Function, instruction.ID, p.PackagePath); element {
+					return nil
+				}
+			}
+		}
+	}
+	if r.Kind == ebpf.TaskStorage {
+		return b.lowerTaskStorageResourceInstructionIR(instruction, r)
+	}
+	if pushPlan, isPush := p.StackPushes[instruction]; isPush {
+		return b.lowerNativeStackPushIR(instruction, r, pushPlan)
+	}
+	if popPeekPlan, isPopPeek := p.StackPopPeeks[instruction]; isPopPeek {
+		return b.lowerNativeStackPopPeekIfIR(instruction, r, popPeekPlan)
+	}
+	if ifInst, isElemLoad := p.StackElemLoads[instruction]; isElemLoad {
+		return b.lowerNativeStackElemLoadIR(instruction, r, ifInst)
+	}
+	if redirPlan, isRedir := p.RedirectFusions[instruction]; isRedir {
+		return b.lowerFusedRedirectIR(instruction, r, redirPlan)
+	}
+	if r.Kind == ebpf.LPMTrie && (instruction.Operation == IROpLookup || instruction.Operation == IROpMapUpdate ||
+		(instruction.Operation == IROpCall && instruction.Call != nil && instruction.Call.Builtin == "delete")) {
+		return b.lowerNativeLPMResourceIR(instruction, r)
+	}
+	if r.Kind == ebpf.BloomFilter && (instruction.Operation == IROpLookup || instruction.Operation == IROpMapUpdate) {
+		return b.lowerNativeBloomResourceIR(instruction, r)
+	}
+	if r.Kind == ebpf.PerfEventArray && (instruction.Operation == IROpSend || instruction.Operation == IROpSelect) {
+		return b.lowerNativePerfSendIR(instruction, r)
+	}
+	// A package-level map global is represented in MIR as a pointer load. It
+	// has no BPF runtime representation, including when the map is an outer
+	// map-of-maps. Handle it before dispatching actual outer lookups below.
+	if instruction.Operation == IROpUnOp && instruction.Token == token.MUL && len(instruction.Args) != 0 {
+		address := instruction.Block.Function.Value(instruction.Args[0])
+		if address != nil && address.Kind == ValGlobal && isMapDescriptorIR(address.Global, p.PackagePath) {
+			return nil
+		}
+	}
+	innerIR := p.InnerIR[instruction]
+	if r.InnerMap != nil && innerIR != nil && instruction.Operation == IROpUnOp && instruction.Token == token.MUL {
+		if instruction.ID != NoValue {
+			offset, exists := b.tuplePtrSlotsIR[innerIR]
+			if !exists {
+				return FormatError("inner map handle has no outer lookup storage")
+			}
+			b.emit(asm.LoadMem(asm.R0, asm.R10, offset, asm.DWord))
+			return b.storeValueIR(instruction.ID, asm.R0)
+		}
+	}
+	if r.InnerMap != nil {
+		if innerIR == nil {
+			switch instruction.Operation {
+			case IROpCall, IROpLookup, IROpIndexAddr:
+				return b.lowerOuterLookupIR(instruction, r)
+			default:
+				return FormatError("unsupported outer map-of-maps lookup")
+			}
+		}
+		r = *r.InnerMap
+	}
+	fn := instruction.Block.Function
+	var key, value, result, present ValueID
+	var remove, indexAddress bool
+	switch instruction.Operation {
+	case IROpSelect:
+		if instruction.Select == nil || len(instruction.Select.States) != 1 || instruction.Select.Blocking {
+			return FormatError("ring buffer requires a single send case with default")
+		}
+		if instruction.Select.States[0].Dir != types.SendOnly && r.Kind != ebpf.Queue {
+			return FormatError("cannot receive from a BPF ring buffer")
+		}
+		if r.Kind == ebpf.Queue {
+			return b.lowerQueueSelect(instruction, r)
+		}
+		return b.lowerRingSend(instruction, r)
+	case IROpLookup:
+		if len(instruction.Args) < 2 {
+			return FormatError("map lookup has incomplete MIR operands")
+		}
+		key = instruction.Args[1]
+		if instruction.CommaOk {
+			result, present = resourceExtractsIR(fn, instruction)
+		} else {
+			result = instruction.ID
+		}
+	case IROpMapUpdate:
+		if len(instruction.Args) < 3 {
+			return FormatError("map update has incomplete MIR operands")
+		}
+		key, value = instruction.Args[1], instruction.Args[2]
+	case IROpCall:
+		if instruction.Call == nil {
+			return FormatError("persistent map call has no MIR call data")
+		}
+		if operation, ok := resolveMapOperationIR(mapOperationFunctionIR(instruction.Call), p.PackagePath); ok &&
+			operation.Op == mapOpUpdate && (r.Kind == ebpf.Array || r.Kind == ebpf.PerCPUArray) {
+			return b.lowerSimpleMapCallIR(instruction, r, operation, b.resourceScratch)
+		}
+		if _, ok := resolveMapOperationIR(mapOperationFunctionIR(instruction.Call), p.PackagePath); ok {
+			return b.lowerMapCallIR(instruction, b.resourceScratch)
+		}
+		if operation, ok := syncAtomicOperationObject(atomicCallObject(instruction.Call)); ok && operation == atomicAdd {
+			return b.lowerArrayAddIR(instruction, r)
+		}
+		if instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
+			b.emit(asm.LoadImm(asm.R0, int64(r.MaxEntries), asm.DWord))
+			return b.storeIR(instruction.ID, asm.R0)
+		}
+		if instruction.Call.Builtin == "delete" && len(instruction.Call.Args) == 2 {
+			key, remove = instruction.Call.Args[1], true
+		} else {
+			return FormatError("unsupported persistent map call")
+		}
+	case IROpUnOp:
+		if instruction.Token != token.MUL || len(instruction.Args) == 0 {
+			return FormatError("unsupported persistent map dereference")
+		}
+		address := fn.Value(instruction.Args[0])
+		if address != nil && address.Kind == ValGlobal && isMapDescriptorIR(address.Global, p.PackagePath) {
+			// A method call on an addressable package-level map can produce a
+			// receiver dereference in MIR. The map is a compile-time resource
+			// identity, so the receiver load itself has no BPF instruction.
+			return nil
+		}
+		if address == nil || address.Def == nil || address.Def.Operation != IROpIndexAddr || len(address.Def.Args) < 2 {
+			return FormatError("map value dereference has no index address")
+		}
+		key, result = address.Def.Args[1], instruction.ID
+	case IROpIndexAddr:
+		if len(instruction.Args) < 2 {
+			return FormatError("map index address has incomplete MIR operands")
+		}
+		key, result, indexAddress = instruction.Args[1], instruction.ID, true
+	case IROpStore:
+		if len(instruction.Args) < 2 {
+			return FormatError("map store has incomplete MIR operands")
+		}
+		address := fn.Value(instruction.Args[0])
+		if address == nil || address.Def == nil || address.Def.Operation != IROpIndexAddr || len(address.Def.Args) < 2 {
+			return FormatError("map store has no index address")
+		}
+		key, value = address.Def.Args[1], instruction.Args[1]
+	default:
+		return FormatError("unsupported BPF resource operation %d", instruction.Operation)
+	}
+	if r.HasKptr && !indexAddress {
+		return FormatError("Kptr map values cannot be copied")
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(key, r.KeyType, s.key); err != nil {
+		return err
+	}
+	args := func() {
+		if innerIR == nil {
+			b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name))
+		} else {
+			b.emit(asm.LoadMem(asm.R1, asm.R10, b.tuplePtrSlotsIR[innerIR], asm.DWord))
+		}
+		b.emit(asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(s.key)))
+	}
+	update := func(flags int32) {
+		args()
+		b.emit(asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(s.value)), asm.Mov.Imm(asm.R4, flags), kernelHelperInstruction(asm.FnMapUpdateElem))
+	}
+	if remove {
+		args()
+		b.emit(kernelHelperInstruction(asm.FnMapDeleteElem))
+		return nil
+	}
+	if op := p.DeltasIR[instruction]; op != nil {
+		if r.ValueSize != 4 && r.ValueSize != 8 {
+			return FormatError("atomic BPF map updates require 32-bit or 64-bit integers")
+		}
+		size := asmSize(r.ValueSize)
+		if len(op.Args) < 2 {
+			return FormatError("planned atomic map update has no delta operand")
+		}
+		if err := b.loadValueIR(op.Args[1], asm.R0); err != nil {
+			return err
+		}
+		if op.Token == token.SUB {
+			b.emit(asm.Neg.Reg(asm.R0, asm.R0))
+		}
+		b.emit(asm.StoreMem(asm.R10, s.value, asm.R0, size))
+		hit, done := b.newLabel("counter_hit"), b.newLabel("counter_done")
+		args()
+		b.emit(kernelHelperInstruction(asm.FnMapLookupElem), asm.JNE.Imm(asm.R0, 0, hit))
+		if r.Kind != ebpf.Array && r.Kind != ebpf.PerCPUArray {
+			// Insert the initial delta only if absent. A competing insertion
+			// requires exactly one more lookup to apply our increment.
+			update(bpfMapUpdateNoExist)
+			b.emit(asm.JNE.Imm(asm.R0, -int32(linuxErrnoEEXIST), done))
+			args()
+			b.emit(kernelHelperInstruction(asm.FnMapLookupElem))
+		}
+		b.emit(asm.JEq.Imm(asm.R0, 0, done))
+		b.mark(hit)
+		b.emit(asm.LoadMem(asm.R1, asm.R10, s.value, size))
+		switch r.Kind {
+		case ebpf.PerCPUArray, ebpf.PerCPUHash, ebpf.LRUCPUHash:
+			b.emit(asm.LoadMem(asm.R2, asm.R0, 0, size), asm.Add.Reg(asm.R1, asm.R2), asm.StoreMem(asm.R0, 0, asm.R1, size))
+		default:
+			b.emit(asm.StoreXAdd(asm.R0, asm.R1, size))
+		}
+		b.mark(done)
+		return nil
+	}
+	if value != NoValue {
+		if r.TimeValue {
+			if err := b.loadTimeNanos(fn.Value(value), asm.R0); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R10, s.value, asm.R0, asm.DWord))
+		} else if r.PointerValue {
+			if err := b.materializePointerMapValueIR(value, r.ValueType, r.ValueSize, s.value); err != nil {
+				return err
+			}
+		} else {
+			if err := b.materializeMapOperandIR(value, r.ValueType, s.value); err != nil {
+				return err
+			}
+		}
+		update(bpfMapUpdateAny)
+		return nil
+	}
+	args()
+	b.emit(kernelHelperInstruction(asm.FnMapLookupElem))
+	if indexAddress {
+		if b.scratchNilLabel == "" {
+			b.scratchNilLabel = b.newLabel("map_array_lookup_failed")
+		}
+		b.emit(asm.JEq.Imm(asm.R0, 0, b.scratchNilLabel))
+		return b.storeValueIR(result, asm.R0)
+	}
+	miss, done := b.newLabel("map_absent"), b.newLabel("map_result")
+	b.emit(asm.JEq.Imm(asm.R0, 0, miss))
+	if result != NoValue {
+		switch {
+		case r.PointerValue:
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		case r.TimeValue:
+			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, asm.DWord))
+			if err := b.storeTimeNanos(result, asm.R0); err != nil {
+				return err
+			}
+		case isScalar(r.ValueType):
+			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, asmSize(r.ValueSize)))
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		default:
+			storage, ok := b.aggregateStorageForIR(result)
+			if !ok {
+				return FormatError("map lookup result has no IR aggregate storage")
+			}
+			b.emit(asm.Mov.Reg(asm.R1, asm.R0))
+			if err := b.copyCanonicalFields(r.ValueType, asm.R1, 0, storage.offset); err != nil {
+				return err
+			}
+		}
+	}
+	if present != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		if err := b.storeValueIR(present, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Ja.Label(done))
+	b.mark(miss)
+	if result != NoValue {
+		switch {
+		case r.PointerValue:
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		case r.TimeValue:
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeTimeNanos(result, asm.R0); err != nil {
+				return err
+			}
+		case isScalar(r.ValueType):
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		default:
+			storage, ok := b.aggregateStorageForIR(result)
+			if !ok {
+				return FormatError("map lookup result has no IR aggregate storage")
+			}
+			b.zeroMemory(storage.offset, r.ValueSize)
+		}
+	}
+	if present != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		if err := b.storeValueIR(present, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.mark(done)
+	return nil
+}
+
+func (b *backend) lowerTaskStorageResourceInstructionIR(instruction *InstructionIR, resource mapResource) error {
+	if instruction == nil || instruction.Block == nil || instruction.Block.Function == nil {
+		return FormatError("TaskStorage operation has no MIR instruction")
+	}
+	function := instruction.Block.Function
+	var key, value, result, present ValueID
+	remove := false
+	switch instruction.Operation {
+	case IROpLookup:
+		if len(instruction.Args) < 2 {
+			return FormatError("TaskStorage lookup has incomplete MIR operands")
+		}
+		key = instruction.Args[1]
+		if instruction.CommaOk {
+			result, present = resourceExtractsIR(function, instruction)
+		} else {
+			result = instruction.ID
+		}
+	case IROpMapUpdate:
+		if len(instruction.Args) < 3 {
+			return FormatError("TaskStorage update has incomplete MIR operands")
+		}
+		key, value = instruction.Args[1], instruction.Args[2]
+	case IROpCall:
+		if instruction.Call == nil || instruction.Call.Builtin != "delete" || len(instruction.Call.Args) != 2 {
+			return FormatError("unsupported TaskStorage call")
+		}
+		key, remove = instruction.Call.Args[1], true
+	case IROpUnOp:
+		if instruction.Token != token.MUL || len(instruction.Args) == 0 {
+			return FormatError("unsupported TaskStorage dereference")
+		}
+		if global := resourceGlobalFromValueIR(function, instruction.Args[0], make(map[ValueID]bool)); global != nil && global.Name == resource.Name {
+			// The package-level TaskStorage value is a compile-time map identity.
+			return nil
+		}
+		return FormatError("TaskStorage dereference has no supported map identity")
+	default:
+		return FormatError("unsupported TaskStorage operation %d", instruction.Operation)
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if remove {
+		if err := b.loadIR(key, asm.R2); err != nil {
+			return err
+		}
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), kernelHelperInstruction(asm.FnTaskStorageDelete))
+		return nil
+	}
+	if value != NoValue {
+		if resource.TimeValue {
+			if err := b.loadTimeNanos(function.Value(value), asm.R0); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R10, b.resourceScratch.value, asm.R0, asm.DWord))
+		} else if resource.PointerValue {
+			if err := b.materializePointerMapValueIR(value, resource.ValueType, resource.ValueSize, b.resourceScratch.value); err != nil {
+				return err
+			}
+		} else if err := b.materializeMapOperandIR(value, resource.ValueType, b.resourceScratch.value); err != nil {
+			return err
+		}
+		if err := b.loadIR(key, asm.R2); err != nil {
+			return err
+		}
+		updateDone := b.newLabel("task_storage_update_done")
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name),
+			asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(b.resourceScratch.value)),
+			asm.Mov.Imm(asm.R4, bpfLocalStorageGetCreate), kernelHelperInstruction(asm.FnTaskStorageGet),
+			asm.JEq.Imm(asm.R0, 0, updateDone))
+		if isScalar(resource.ValueType) {
+			b.emit(asm.LoadMem(asm.R1, asm.R10, b.resourceScratch.value, asmSize(resource.ValueSize)), asm.StoreMem(asm.R0, 0, asm.R1, asmSize(resource.ValueSize)))
+		} else if err := b.copyCanonicalFields(resource.ValueType, asm.R10, int(b.resourceScratch.value), 0); err != nil {
+			return err
+		}
+		b.mark(updateDone)
+		return nil
+	}
+	if err := b.loadIR(key, asm.R2); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Imm(asm.R3, 0), asm.Mov.Imm(asm.R4, 0), kernelHelperInstruction(asm.FnTaskStorageGet))
+	miss, done := b.newLabel("task_storage_absent"), b.newLabel("task_storage_result")
+	b.emit(asm.JEq.Imm(asm.R0, 0, miss))
+	if result != NoValue {
+		if resource.PointerValue {
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		} else if resource.TimeValue {
+			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, asm.DWord))
+			if err := b.storeTimeNanos(result, asm.R0); err != nil {
+				return err
+			}
+		} else if isScalar(resource.ValueType) {
+			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, asmSize(resource.ValueSize)))
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		} else if storage, ok := b.aggregateStorageForIR(result); ok {
+			b.emit(asm.Mov.Reg(asm.R1, asm.R0))
+			if err := b.copyCanonicalFields(resource.ValueType, asm.R1, 0, storage.offset); err != nil {
+				return err
+			}
+		}
+	}
+	if present != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		if err := b.storeValueIR(present, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Ja.Label(done))
+	b.mark(miss)
+	if result != NoValue {
+		if resource.PointerValue || isScalar(resource.ValueType) {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeValueIR(result, asm.R0); err != nil {
+				return err
+			}
+		} else if resource.TimeValue {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeTimeNanos(result, asm.R0); err != nil {
+				return err
+			}
+		} else if storage, ok := b.aggregateStorageForIR(result); ok {
+			b.zeroMemory(storage.offset, storage.size)
+		}
+	}
+	if present != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		if err := b.storeValueIR(present, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.mark(done)
+	return nil
+}
+
+func (b *backend) lowerOuterLookupIR(instruction *InstructionIR, resource mapResource) error {
+	if instruction == nil || instruction.Block == nil || instruction.Block.Function == nil {
+		return FormatError("outer map lookup has no MIR instruction")
+	}
+	var key ValueID
+	switch instruction.Operation {
+	case IROpCall:
+		if instruction.Call == nil || len(instruction.Call.Args) < 2 {
+			return FormatError("outer map lookup has incomplete call operands")
+		}
+		key = instruction.Call.Args[1]
+	case IROpLookup, IROpIndexAddr:
+		if len(instruction.Args) < 2 {
+			return FormatError("outer map lookup has incomplete MIR operands")
+		}
+		key = instruction.Args[1]
+	default:
+		return FormatError("unsupported outer map lookup operation")
+	}
+	if err := b.materializeMapOperandIR(key, resource.KeyType, b.resourceScratch.key); err != nil {
+		return err
+	}
+	offset, hasPointer := b.tuplePtrSlotsIR[instruction]
+	if hasPointer {
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(b.resourceScratch.key)), kernelHelperInstruction(asm.FnMapLookupElem),
+			asm.StoreMem(asm.R10, offset, asm.R0, asm.DWord))
+	} else {
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(b.resourceScratch.key)), kernelHelperInstruction(asm.FnMapLookupElem))
+		if err := b.storeValueIR(instruction.ID, asm.R0); err != nil {
+			return err
+		}
+	}
+	_, present := resourceExtractsIR(instruction.Block.Function, instruction)
+	if present == NoValue {
+		return nil
+	}
+	miss, done := b.valueLabelIR(instruction.ID, "outer_map_absent"), b.valueLabelIR(instruction.ID, "outer_map_done")
+	b.emit(asm.JEq.Imm(asm.R0, 0, miss), asm.Mov.Imm(asm.R0, 1))
+	if err := b.storeValueIR(present, asm.R0); err != nil {
+		return err
+	}
+	b.emit(asm.Ja.Label(done))
+	b.mark(miss)
+	b.emit(asm.Mov.Imm(asm.R0, 0))
+	if err := b.storeValueIR(present, asm.R0); err != nil {
+		return err
+	}
+	b.mark(done)
+	return nil
+}
+
+func resourceExtractsIR(function *FunctionIR, instruction *InstructionIR) (ValueID, ValueID) {
+	if function == nil || instruction == nil || instruction.ID == NoValue {
+		return NoValue, NoValue
+	}
+	result := function.Value(instruction.ID)
+	if result == nil {
+		return NoValue, NoValue
+	}
+	var value, okValue ValueID
+	for _, user := range result.Users {
+		if user == nil || user.Operation != IROpExtract {
+			continue
+		}
+		switch user.FieldIdx {
+		case 0:
+			value = user.ID
+		case 1:
+			okValue = user.ID
+		}
+	}
+	return value, okValue
+}
+
+func mapIndexAddressIR(function *FunctionIR, id ValueID) *InstructionIR {
+	seen := make(map[ValueID]bool)
+	for id != NoValue && !seen[id] {
+		seen[id] = true
+		value := function.Value(id)
+		if value == nil || value.Def == nil {
+			return nil
+		}
+		instruction := value.Def
+		switch instruction.Operation {
+		case IROpIndexAddr:
+			return instruction
+		case IROpChangeType, IROpConvert, IROpMultiConvert, IROpUnOp:
+			if len(instruction.Args) == 0 {
+				return nil
+			}
+			id = instruction.Args[0]
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (b *backend) lowerArrayAddIR(call *InstructionIR, resource mapResource) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 || call.Block == nil || call.Block.Function == nil {
+		return FormatError("atomic array Add has invalid MIR operands")
+	}
+	function := call.Block.Function
+	address := function.Value(call.Call.Args[0])
+	index := mapIndexAddressIR(function, call.Call.Args[0])
+	callee := atomicCallObject(call.Call)
+	if address == nil || index == nil || len(index.Args) < 2 || callee == nil {
+		return FormatError("atomic array Add requires indexed array storage")
+	}
+	storage, _, delta, err := atomicStorageIR(callee, address.Type, b.sizes)
+	if err != nil {
+		return err
+	}
+	if delta != 0 || b.sizes.Sizeof(storage) != 8 || resource.ValueSize != 8 {
+		return FormatError("atomic array Add requires an aligned 64-bit integer")
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if err := b.materializeMapOperandIR(index.Args[1], resource.KeyType, b.resourceScratch.key); err != nil {
+		return err
+	}
+	done := b.newLabel("array_add_done")
+	b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Reg(asm.R2, asm.R10),
+		asm.Add.Imm(asm.R2, int32(b.resourceScratch.key)), kernelHelperInstruction(asm.FnMapLookupElem), asm.JEq.Imm(asm.R0, 0, done))
+	if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
+		return err
+	}
+	if !atomicCallResultUsed(b, call) {
+		b.emit(asm.StoreXAdd(asm.R0, asm.R1, asm.DWord))
+	} else {
+		fetch := asm.FetchAdd.Mem(asm.R0, asm.R1, asm.DWord, 0)
+		fetch.Constant = int64(asm.FetchAdd >> 8)
+		b.emit(asm.Mov.Reg(asm.R2, asm.R1), fetch, asm.Add.Reg(asm.R1, asm.R2), asm.Mov.Reg(asm.R0, asm.R1))
+	}
+	b.mark(done)
+	if atomicCallResultUsed(b, call) {
+		return b.storeValueIR(call.ID, asm.R0)
+	}
+	return nil
+}
+
+func (b *backend) lowerNativeStackPushIR(_ *InstructionIR, r mapResource, push stackPushPlan) error {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(push.Value, r.ValueType, s.value); err != nil {
+		return err
+	}
+	registers, err := currentBPF.Helper.Arguments(3)
+	if err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
+		asm.Mov.Reg(registers[1], asm.R10),
+		asm.Add.Imm(registers[1], int32(s.value)),
+		asm.Mov.Imm(registers[2], 0),
+		kernelHelperInstruction(asm.FnMapPushElem),
+	)
+	return nil
+}
+
+func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResource, plan stackPopPeekPlan) error {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	slot, ok := b.stackPopSlots[ifInst]
+	if !ok {
+		var err error
+		slot, err = b.allocate(r.ValueSize)
+		if err != nil {
+			return err
+		}
+		b.stackPopSlots[ifInst] = slot
+	}
+	registers, err := currentBPF.Helper.Arguments(2)
+	if err != nil {
+		return err
+	}
+	helper := asm.FnMapPeekElem
+	if plan.IsPop {
+		helper = asm.FnMapPopElem
+	}
+	b.emit(
+		asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
+		asm.Mov.Reg(registers[1], asm.R10),
+		asm.Add.Imm(registers[1], int32(slot)),
+		kernelHelperInstruction(helper),
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[0])),
+		asm.Ja.Label(b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])),
+	)
+	return nil
+}
+
+func (b *backend) lowerNativeStackElemLoadIR(elemLoad *InstructionIR, r mapResource, ifInst *InstructionIR) error {
+	slot, ok := b.stackPopSlots[ifInst]
+	if !ok {
+		return FormatError("BPF_MAP_TYPE_STACK pop/peek slot was not allocated")
+	}
+	if isScalar(r.ValueType) {
+		b.emit(asm.LoadMem(asm.R0, asm.R10, slot, b.scalarSize(r.ValueType)))
+		b.normalize(asm.R0, r.ValueType)
+		return b.storeIR(elemLoad.ID, asm.R0)
+	}
+	dst, ok := b.aggregateStorageForIR(elemLoad.ID)
+	if !ok {
+		return FormatError("BPF_MAP_TYPE_STACK aggregate element has no storage")
+	}
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(slot)),
+		asm.Mov.Reg(asm.R2, asm.R10),
+		asm.Add.Imm(asm.R2, int32(dst.offset)),
+	)
+	return b.copyMemory(r.ValueType, asm.R1, asm.R2)
+}
+
+func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, plan redirectFusionPlan) error {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if plan.IsDev {
+		if !b.entry || b.contract.kind != ebpf.XDP {
+			return FormatError("XDP.Redirect requires an XDP entry contract")
+		}
+		registers, err := currentBPF.Helper.Arguments(3)
+		if err != nil {
+			return err
+		}
+		if err := b.loadIR(plan.Key, registers[1]); err != nil {
+			return err
+		}
+		b.normalize(registers[1], types.Typ[types.Uint32])
+		fallbackVal := b.irValue(plan.Fallback)
+		if err := b.loadIR(plan.Fallback, registers[2]); err != nil {
+			return err
+		}
+		b.emitVerdictABITranslation(registers[2], fallbackVal)
+		b.emit(
+			asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
+			kernelHelperInstruction(asm.FnRedirectMap),
+		)
+		b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
+		b.emit(asm.Return())
+		return nil
+	}
+	// SockMap / SockHash redirect for SKSKB or SocketMessage.
+	wantKind := ebpf.SkSKB
+	helper := asm.FnSkRedirectMap
+	if r.Kind == ebpf.SockHash {
+		helper = asm.FnSkRedirectHash
+	}
+	if plan.IsMsg {
+		wantKind = ebpf.SkMsg
+		helper = asm.FnMsgRedirectMap
+		if r.Kind == ebpf.SockHash {
+			helper = asm.FnMsgRedirectHash
+		}
+	}
+	if !b.entry || b.contract.kind != wantKind || b.contextSlot == 0 {
+		return FormatError("socket Redirect requires the matching SKSKB or SocketMessage entry contract")
+	}
+	registers, err := currentBPF.Helper.Arguments(4)
+	if err != nil {
+		return err
+	}
+	if r.Kind == ebpf.SockHash {
+		s := b.resourceScratch
+		if err := b.materializeMapOperandIR(plan.Key, r.KeyType, s.key); err != nil {
+			return err
+		}
+		b.emit(asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(s.key)))
+	} else {
+		if err := b.loadIR(plan.Key, registers[2]); err != nil {
+			return err
+		}
+		b.normalize(registers[2], types.Typ[types.Uint32])
+	}
+	if err := b.loadIR(plan.Ingress, registers[3]); err != nil {
+		return err
+	}
+	b.normalize(registers[3], types.Typ[types.Bool])
+	b.emit(
+		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMapPtr(registers[1], 0).WithReference(r.Name),
+		kernelHelperInstruction(helper),
+	)
+	if plan.FalseDrop {
+		b.emit(asm.Return())
+		return nil
+	}
+	b.emit(
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeLabelIR(ifInst.Block, ifInst.Targets[1])),
+		asm.Return(),
+	)
+	return nil
+}
+
+func (b *backend) lowerNativeLPMResourceIR(instruction *InstructionIR, r mapResource) error {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	var keyID ValueID
+	var helper asm.BuiltinFunc
+	isUpdate := false
+	isDelete := false
+	switch instruction.Operation {
+	case IROpLookup:
+		keyID = instruction.Args[1]
+		helper = asm.FnMapLookupElem
+	case IROpMapUpdate:
+		keyID = instruction.Args[1]
+		helper = asm.FnMapUpdateElem
+		isUpdate = true
+		if err := b.materializeMapOperandIR(instruction.Args[2], r.ValueType, s.value); err != nil {
+			return err
+		}
+	case IROpCall:
+		keyID = instruction.Call.Args[1]
+		helper = asm.FnMapDeleteElem
+		isDelete = true
+	default:
+		return FormatError("unsupported LPMTrie operation")
+	}
+	key := b.irValue(keyID)
+	if key == nil {
+		return FormatError("LPMTrie key is missing from MIR")
+	}
+	if err := b.loadAggregateAddress(key, asm.R1); err != nil {
+		return err
+	}
+	invalid := b.valueLabelIR(instruction.ID, "lpm_invalid")
+	done := b.valueLabelIR(instruction.ID, "lpm_done")
+	b.emit(asm.LoadMem(asm.R0, asm.R1, netipKindOffset, asm.Byte), asm.JEq.Imm(asm.R0, netipKindInvalid, invalid))
+	if isNetipPrefixType(key.Type) {
+		b.emit(asm.LoadMem(asm.R2, asm.R1, netipPrefixOffset, asm.Byte), asm.JEq.Imm(asm.R2, 0, invalid), asm.Sub.Imm(asm.R2, 1))
+	} else {
+		ready := b.valueLabelIR(instruction.ID, "lpm_addr_width")
+		b.emit(asm.Mov.Imm(asm.R2, 32), asm.JEq.Imm(asm.R0, netipKindV4, ready), asm.Mov.Imm(asm.R2, 128))
+		b.mark(ready)
+	}
+	if r.KeySize == 8 {
+		b.emit(asm.JNE.Imm(asm.R0, netipKindV4, invalid), asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), asm.StoreMem(asm.R10, s.key+4, asm.R3, asm.Word))
+	} else {
+		v6, ready := b.valueLabelIR(instruction.ID, "lpm_v6"), b.valueLabelIR(instruction.ID, "lpm_ready")
+		b.emit(asm.JNE.Imm(asm.R0, netipKindV4, v6), asm.Add.Imm(asm.R2, 96), asm.StoreImm(asm.R10, s.key+4, 0, asm.Word), asm.StoreImm(asm.R10, s.key+8, 0, asm.Word), asm.StoreImm(asm.R10, s.key+12, 0, asm.Half), asm.StoreImm(asm.R10, s.key+14, 65535, asm.Half), asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), asm.StoreMem(asm.R10, s.key+16, asm.R3, asm.Word), asm.Ja.Label(ready))
+		b.mark(v6)
+		for offset := int16(0); offset < 16; offset += 4 {
+			b.emit(asm.LoadMem(asm.R3, asm.R1, offset, asm.Word), asm.StoreMem(asm.R10, s.key+4+offset, asm.R3, asm.Word))
+		}
+		b.mark(ready)
+	}
+	b.emit(asm.StoreMem(asm.R10, s.key, asm.R2, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(s.key)))
+	if isUpdate {
+		b.emit(asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(s.value)), asm.Mov.Imm(asm.R4, 0))
+	}
+	b.emit(kernelHelperInstruction(helper))
+	if isUpdate || isDelete {
+		b.mark(invalid)
+		b.mark(done)
+		return nil
+	}
+	resultID, presentID := resourceExtractsIR(instruction.Block.Function, instruction)
+	b.emit(asm.JEq.Imm(asm.R0, 0, invalid), asm.Mov.Reg(asm.R1, asm.R0))
+	if resultID != NoValue {
+		if isScalar(r.ValueType) {
+			b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(r.ValueType)))
+			b.normalize(asm.R0, r.ValueType)
+			if err := b.storeIR(resultID, asm.R0); err != nil {
+				return err
+			}
+		} else if dst, ok := b.aggregateStorageForIR(resultID); ok {
+			if err := b.copyCanonicalFields(r.ValueType, asm.R1, 0, dst.offset); err != nil {
+				return err
+			}
+		}
+	}
+	if presentID != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		if err := b.storeIR(presentID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Ja.Label(done))
+	b.mark(invalid)
+	if resultID != NoValue {
+		if isScalar(r.ValueType) {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeIR(resultID, asm.R0); err != nil {
+				return err
+			}
+		} else if dst, ok := b.aggregateStorageForIR(resultID); ok {
+			b.zeroMemory(dst.offset, r.ValueSize)
+		}
+	}
+	if presentID != NoValue {
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		if err := b.storeIR(presentID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.mark(done)
+	return nil
+}
+
+func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapResource) error {
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(instruction.Args[1], r.ValueType, s.value); err != nil {
+		return err
+	}
+	if instruction.Operation == IROpMapUpdate {
+		registers, err := currentBPF.Helper.Arguments(3)
+		if err != nil {
+			return err
+		}
+		b.emit(
+			asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
+			asm.Mov.Reg(registers[1], asm.R10),
+			asm.Add.Imm(registers[1], int32(s.value)),
+			asm.Mov.Imm(registers[2], 0),
+			kernelHelperInstruction(asm.FnMapPushElem),
+		)
+		return nil
+	}
+	registers, err := currentBPF.Helper.Arguments(2)
+	if err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
+		asm.Mov.Reg(registers[1], asm.R10),
+		asm.Add.Imm(registers[1], int32(s.value)),
+		kernelHelperInstruction(asm.FnMapPeekElem),
+	)
+	present := b.valueLabelIR(instruction.ID, "bloom_hit")
+	done := b.valueLabelIR(instruction.ID, "bloom_done")
+	b.emit(
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, present),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Ja.Label(done),
+	)
+	b.mark(present)
+	b.emit(asm.Mov.Imm(asm.R0, 1))
+	b.mark(done)
+	if instruction.CommaOk {
+		_, presentID := resourceExtractsIR(instruction.Block.Function, instruction)
+		if presentID != NoValue {
+			return b.storeIR(presentID, asm.R0)
+		}
+		return nil
+	}
+	return nil
+}
+
+func (b *backend) lowerNativePerfSendIR(instruction *InstructionIR, r mapResource) error {
+	if !b.entry || b.contextSlot == 0 {
+		return FormatError("perf event channel send requires a BPF entry context")
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	var eventVal ValueID
+	if instruction.Operation == IROpSend {
+		if len(instruction.Args) < 2 {
+			return FormatError("perf event send has incomplete operands")
+		}
+		eventVal = instruction.Args[1]
+	} else if instruction.Operation == IROpSelect && instruction.Select != nil && len(instruction.Select.States) == 1 && !instruction.Select.Blocking && instruction.Select.States[0].Dir == types.SendOnly {
+		eventVal = instruction.Select.States[0].Send
+	} else {
+		return FormatError("perf event channel requires a send or single non-blocking send select")
+	}
+	s := b.resourceScratch
+	if err := b.materializeMapOperandIR(eventVal, r.EventType, s.value); err != nil {
+		return err
+	}
+	registers, err := currentBPF.Helper.Arguments(5)
+	if err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMapPtr(registers[1], 0).WithReference(r.Name),
+		asm.LoadImm(registers[2], bpfFlagCurrentCPU, asm.DWord),
+		asm.Mov.Reg(registers[3], asm.R10),
+		asm.Add.Imm(registers[3], int32(s.value)),
+		asm.Mov.Imm(registers[4], int32(r.EventSize)),
+		kernelHelperInstruction(asm.FnPerfEventOutput),
+	)
+	if instruction.Operation == IROpSelect {
+		sent := b.valueLabelIR(instruction.ID, "perf_sent")
+		done := b.valueLabelIR(instruction.ID, "perf_done")
+		b.emit(asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, sent))
+		if err := b.setSelectResult(instruction, -1, 0); err != nil {
+			return err
+		}
+		b.emit(asm.Ja.Label(done))
+		b.mark(sent)
+		if err := b.setSelectResult(instruction, 0, 0); err != nil {
+			return err
+		}
+		b.mark(done)
+	}
+	return nil
+}
+
+// UniqueCanonicalMapName returns the deterministic ELF map name for a Tier-2
+// unique.Make[T] canonical hash map (".unique.<typeID>").

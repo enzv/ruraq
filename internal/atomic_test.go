@@ -196,9 +196,9 @@ func TestAtomicAddressRequiresFixedNaturalAlignment(t *testing.T) {
 	}
 	known := func(offset int64, alignment int) pointerFactIR {
 		return pointerFactIR{
-			kind:      pointerStack,
-			offset:    integerRange{min: big.NewInt(offset), max: big.NewInt(offset)},
-			alignment: alignment,
+			Kind:      pointerStack,
+			Offset:    integerRange{Min: big.NewInt(offset), Max: big.NewInt(offset)},
+			Alignment: alignment,
 		}
 	}
 	for _, test := range []struct {
@@ -208,7 +208,7 @@ func TestAtomicAddressRequiresFixedNaturalAlignment(t *testing.T) {
 	}{
 		{name: "aligned uint64", fact: known(0, 8), want: true},
 		{name: "under-aligned uint64", fact: known(4, 4), want: false},
-		{name: "unknown offset", fact: pointerFactIR{offset: integerRange{min: big.NewInt(0)}, alignment: 8}, want: false},
+		{name: "unknown offset", fact: pointerFactIR{Offset: integerRange{Min: big.NewInt(0)}, Alignment: 8}, want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := atomicAddressAligned(test.fact, types.Typ[types.Uint64], sizes); got != test.want {

@@ -1,9 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
+// # Concurrency model
+//
+// eBPF invocations cannot suspend or run a Go scheduler. [sync.WaitGroup.Wait],
+// blocking channel operations, [time.Sleep], and general goroutine lifecycles are
+// rejected. Bounded asynchronous calls and timer callbacks lower to persistent kernel
+// workqueue or timer resources with fixed-size captured arguments.
+//
+// # Bounded go statements
+//
+// In XDP and TC entries, go lowers a restricted subset of Go statements to persistent
+// bpf_wq work items. Each static launch site owns 16 reusable work items coordinated
+// by an internal CMPXCHG state machine. Targets must be statically known direct calls
+// or function literals with no receiver, no type parameters, no variadic parameters, no
+// results, and at most five argument registers. Arguments and read-only captures must be
+// boolean or integer scalars.
+//
+// Implementation restriction: if all 16 items are occupied or workqueue submission
+// fails, the entry returns XDP_DROP or TC_ACT_SHOT without canceling earlier accepted
+// work. Callbacks may start before the entry returns, and the entry never waits for
+// completion.
+//
+// # Timers
+//
+// [time.AfterFunc] lowers to kernel bpf_timer helpers in XDP and TC entries when given
+// a constant duration, a statically known capture-free zero-argument callback, and a
+// discarded *time.Timer result.
+//
+// Implementation restriction: each [time.AfterFunc] call site allocates a 16-slot
+// timer map; exhaustion or helper failure returns XDP_DROP or TC_ACT_SHOT.
+// [time.Timer.Stop], [time.Timer.Reset], channel-based timers, and [time.Sleep] are
+// rejected.
+//
 // # Buffered channels and select
 //
-// Package-level [ruraq.Channel] values initialized with make lower to
+// Package-level buffered channels (chan T) initialized with make lower to
 // compiler-generated array maps with a FIFO ring buffer and a bpf_res_spin_lock.
 // Channel-state maps are marked BPF_F_RDONLY for userspace. Multi-channel select
 // statements acquire locks in stable identity order and release in reverse order.
@@ -25,21 +57,21 @@
 //
 // # Persistent channel resources
 //
-// [ruraq.Channel], [ruraq.Queue], and [ruraq.RingBuffer] are defined over Go channels. Initialize
-// each resource at package scope with make and a positive constant capacity. Native Go
+// Persistent queues, ring buffers, and perf event streams are declared using native
+// Go channels at package scope with make and a positive constant capacity. Native Go
 // tests use ordinary buffered channels.
 //
-// [ruraq.Channel] lowers to a bounded FIFO map with a kernel spin lock. [ruraq.Queue] lowers
-// to BPF_MAP_TYPE_QUEUE and exposes Peek() (T, bool) as an intrinsic.
-// [ruraq.RingBuffer] lowers to BPF_MAP_TYPE_RINGBUF. Its capacity counts events and the
-// compiler rounds the storage to the required page size.
+// A send-only chan<- T lowers to BPF_MAP_TYPE_RINGBUF; its capacity counts events and
+// the compiler rounds the storage to the required page size. A bidirectional chan T
+// lowers to a bounded FIFO map with a kernel spin lock, to BPF_MAP_TYPE_QUEUE with
+// //ruraq:map queue, or to BPF_MAP_TYPE_PERF_EVENT_ARRAY with //ruraq:map perf.
 //
 // Use nonblocking select statements with default for BPF sends and receives. The
 // compiler lowers a ring-buffer send to reserve, write, and submit operations. The
 // compiler rejects ring-buffer receives. The kernel cannot block a BPF invocation on a
 // full or empty resource.
 //
-//	var events = make(ruraq.RingBuffer[DropEvent], 64)
+//	var events chan<- DropEvent = make(chan DropEvent, 64)
 //
 //	func emit(event DropEvent) {
 //		select {
@@ -47,9 +79,10 @@
 //		default:
 //		}
 //	}
-package internal
+package check
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -94,89 +127,64 @@ var channelResSpinLockBTF = &btf.Struct{
 }
 
 type channelResource struct {
-	global       *types.Var
+	Global       *types.Var
 	identityKey  string
-	identity     uint64
-	capacity     uint32
-	element      types.Type
-	elementSize  int
-	elementAlign int
-	mapResource  mapResource
+	Identity     uint64
+	Capacity     uint32
+	Element      types.Type
+	ElementSize  int
+	ElementAlign int
+	MapResource  mapResource
 }
 
 // localChannelResource describes one invocation-owned buffered channel. Its
 // queue state lives in a verifier-visible stack region and never crosses the
 // entry invocation that created it.
 type localChannelResource struct {
-	irMake       *InstructionIR
-	irFunction   *FunctionIR
-	identity     uint64
-	capacity     uint32 // Maximum proven capacity; determines the stack backing size.
-	minimum      uint32
-	dynamic      bool
-	element      types.Type
-	elementSize  int
-	elementAlign int
+	IrMake       *InstructionIR
+	IrFunction   *FunctionIR
+	Identity     uint64
+	Capacity     uint32 // Maximum proven capacity; determines the stack backing size.
+	Minimum      uint32
+	Dynamic      bool
+	Element      types.Type
+	ElementSize  int
+	ElementAlign int
 }
 
 type channelResolution struct {
-	resource *channelResource
-	local    *localChannelResource
-	nil      bool
-	ok       bool
+	Resource *channelResource
+	Local    *localChannelResource
+	Nil      bool
+	Ok       bool
 }
 
 type channelSelect struct {
-	cases      []channelCase
+	Cases      []channelCase
 	hasDefault bool
 }
 
 type channelCase struct {
-	channel      channelResolution
-	state        SelectStateIR
-	value        types.Type
-	caseIndex    int
-	receiveIndex int
-}
-
-type channelScratch struct {
-	key           int16
-	diagnosticKey int16
-	value         int16
-	flags         int16
-	errno         int16
-}
-
-type channelMapLockScratch struct {
-	resource *channelResource
-	value    int16
-	flags    int16
-}
-
-type channelSelectScratch struct {
-	key           int16
-	diagnosticKey int16
-	chosen        int16
-	best          int16
-	errno         int16
-	priorities    []int16
-	locks         []channelMapLockScratch
-	sendValues    []int16
+	Channel      channelResolution
+	State        SelectStateIR
+	Value        types.Type
+	CaseIndex    int
+	ReceiveIndex int
 }
 
 type channelCompilation struct {
 	moduleIR         *ModuleIR
 	sourcePath       string
-	byGlobal         map[*types.Var]*channelResource
-	byLocalIR        map[*InstructionIR]*localChannelResource
-	selectsIR        map[*InstructionIR]channelSelect
-	rangeReceivesIR  map[*InstructionIR]channelResolution
-	readySendsIR     map[*InstructionIR]channelResolution
-	panicSendsIR     map[*InstructionIR]channelResolution
-	readyReceivesIR  map[*InstructionIR]channelResolution
-	lengthsIR        map[*InstructionIR]channelResolution
-	closeOpsIR       map[*InstructionIR]channelResolution
-	closedReceivesIR map[*InstructionIR]channelResolution
+	ByGlobal         map[*types.Var]*channelResource
+	ByLocalIR        map[*InstructionIR]*localChannelResource
+	SelectsIR        map[*InstructionIR]channelSelect
+	RangeReceivesIR  map[*InstructionIR]channelResolution
+	ReadySendsIR     map[*InstructionIR]channelResolution
+	PanicSendsIR     map[*InstructionIR]channelResolution
+	ReadyReceivesIR  map[*InstructionIR]channelResolution
+	LengthsIR        map[*InstructionIR]channelResolution
+	CloseOpsIR       map[*InstructionIR]channelResolution
+	ClosedReceivesIR map[*InstructionIR]channelResolution
 	decls            map[*types.Var]channelDeclaration
 	mutations        map[*types.Var]channelMutation
 	indexedPackages  map[*types.Package]bool
@@ -186,8 +194,8 @@ type channelCompilation struct {
 	resolved         map[*types.Var]channelResolution
 	resolutionErrors map[*types.Var]error
 	usedNames        map[string]*types.Var
-	diagnosticMap    *mapResource
-	diagnosticIDsIR  map[*InstructionIR]uint32
+	DiagnosticMap    *mapResource
+	DiagnosticIDsIR  map[*InstructionIR]uint32
 	diagnosticSites  map[uint32]string
 }
 
@@ -195,16 +203,16 @@ func channelIdentityDescriptionIR(function *FunctionIR, id ValueID, channels *ch
 	if function == nil {
 		return "unknown channel operand"
 	}
-	resolution := channels.resolveIR(function, id)
-	if resolution.nil {
+	resolution := channels.ResolveIR(function, id)
+	if resolution.Nil {
 		return "nil channel"
 	}
-	if resolution.resource != nil && resolution.resource.global != nil {
-		return fmt.Sprintf("persistent channel %s", resolution.resource.global.Name())
+	if resolution.Resource != nil && resolution.Resource.Global != nil {
+		return fmt.Sprintf("persistent channel %s", resolution.Resource.Global.Name())
 	}
-	if resolution.local != nil {
+	if resolution.Local != nil {
 		return fmt.Sprintf("invocation-local channel from make(chan %s, capacity %d)",
-			types.TypeString(resolution.local.element, nil), resolution.local.capacity)
+			types.TypeString(resolution.Local.Element, nil), resolution.Local.Capacity)
 	}
 	value := function.Value(id)
 	if value == nil {
@@ -242,8 +250,8 @@ func channelBlockingSelectInSourceIR(function *FunctionIR, value ValueID, channe
 	if function == nil || function.Syntax == nil || function.Source == nil || function.Source.TypesInfo == nil {
 		return false
 	}
-	wanted := channels.resolveIR(function, value)
-	if !wanted.ok || wanted.resource == nil {
+	wanted := channels.ResolveIR(function, value)
+	if !wanted.Ok || wanted.Resource == nil {
 		return false
 	}
 	blocking := false
@@ -269,7 +277,7 @@ func channelBlockingSelectInSourceIR(function *FunctionIR, value ValueID, channe
 				continue
 			}
 			candidate := channels.resolveGlobal(object, make(map[*types.Var]bool))
-			if candidate.ok && sameChannelResolution(wanted, candidate) {
+			if candidate.Ok && sameChannelResolution(wanted, candidate) {
 				matches = true
 			}
 		}
@@ -301,7 +309,7 @@ func blockingSelectForChannelIR(function *FunctionIR, value ValueID, channels *c
 	if function == nil || value == NoValue {
 		return nil
 	}
-	wanted := channels.resolveIR(function, value)
+	wanted := channels.ResolveIR(function, value)
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
 			if instruction.Operation != IROpSelect || instruction.Select == nil || !instruction.Select.Blocking {
@@ -311,8 +319,8 @@ func blockingSelectForChannelIR(function *FunctionIR, value ValueID, channels *c
 				if state.Chan == value {
 					return instruction
 				}
-				candidate := channels.resolveIR(function, state.Chan)
-				if wanted.ok && candidate.ok && sameChannelResolution(wanted, candidate) {
+				candidate := channels.ResolveIR(function, state.Chan)
+				if wanted.Ok && candidate.Ok && sameChannelResolution(wanted, candidate) {
 					return instruction
 				}
 			}
@@ -476,16 +484,16 @@ func compileChannelsIR(
 	result := &channelCompilation{
 		moduleIR:         module,
 		sourcePath:       sourcePackagePath,
-		byGlobal:         make(map[*types.Var]*channelResource),
-		byLocalIR:        make(map[*InstructionIR]*localChannelResource),
-		selectsIR:        make(map[*InstructionIR]channelSelect),
-		rangeReceivesIR:  make(map[*InstructionIR]channelResolution),
-		readySendsIR:     make(map[*InstructionIR]channelResolution),
-		panicSendsIR:     make(map[*InstructionIR]channelResolution),
-		readyReceivesIR:  make(map[*InstructionIR]channelResolution),
-		lengthsIR:        make(map[*InstructionIR]channelResolution),
-		closeOpsIR:       make(map[*InstructionIR]channelResolution),
-		closedReceivesIR: make(map[*InstructionIR]channelResolution),
+		ByGlobal:         make(map[*types.Var]*channelResource),
+		ByLocalIR:        make(map[*InstructionIR]*localChannelResource),
+		SelectsIR:        make(map[*InstructionIR]channelSelect),
+		RangeReceivesIR:  make(map[*InstructionIR]channelResolution),
+		ReadySendsIR:     make(map[*InstructionIR]channelResolution),
+		PanicSendsIR:     make(map[*InstructionIR]channelResolution),
+		ReadyReceivesIR:  make(map[*InstructionIR]channelResolution),
+		LengthsIR:        make(map[*InstructionIR]channelResolution),
+		CloseOpsIR:       make(map[*InstructionIR]channelResolution),
+		ClosedReceivesIR: make(map[*InstructionIR]channelResolution),
 		decls:            make(map[*types.Var]channelDeclaration),
 		mutations:        make(map[*types.Var]channelMutation),
 		indexedPackages:  make(map[*types.Package]bool),
@@ -494,7 +502,7 @@ func compileChannelsIR(
 		resolved:         make(map[*types.Var]channelResolution),
 		resolutionErrors: make(map[*types.Var]error),
 		usedNames:        make(map[string]*types.Var),
-		diagnosticIDsIR:  make(map[*InstructionIR]uint32),
+		DiagnosticIDsIR:  make(map[*InstructionIR]uint32),
 		diagnosticSites:  make(map[uint32]string),
 	}
 	result.functionsIR = append(result.functionsIR, module.Functions...)
@@ -523,7 +531,7 @@ func compileChannelsIR(
 					return nil, wrapChannelCallPathIR(module, function, packageSources, sourcePackagePath,
 						wrapSemanticError(pkg.Fset, instruction.Position, rejectProof, err))
 				}
-				result.byLocalIR[instruction] = local
+				result.ByLocalIR[instruction] = local
 			}
 		}
 	}
@@ -551,10 +559,10 @@ func compileChannelsIR(
 			}
 			for _, block := range function.Blocks {
 				for _, instruction := range block.Instructions {
-					if selection, supported := result.selectsIR[instruction]; supported && selectionHasBufferedChannel(selection) {
+					if selection, supported := result.SelectsIR[instruction]; supported && selectionHasBufferedChannel(selection) {
 						return nil, channelSemanticError(function.Source, instruction.Position, rejectTarget, "buffered channel operations require an XDP or TC program because this target cannot use BPF spin locks")
 					}
-					if resolution := result.lengthsIR[instruction]; instruction.Call != nil && instruction.Call.Builtin == "len" && resolution.resource != nil {
+					if resolution := result.LengthsIR[instruction]; instruction.Call != nil && instruction.Call.Builtin == "len" && resolution.Resource != nil {
 						return nil, channelSemanticError(function.Source, instruction.Position, rejectTarget, "len of a buffered channel requires an XDP or TC program because this target cannot use BPF spin locks")
 					}
 				}
@@ -572,92 +580,92 @@ func compileChannelsIR(
 	identities := make(map[uint64]*types.Var, len(globals))
 	for _, global := range globals {
 		resolution := needed[global]
-		resource, err := result.resourceFor(resolution.resource)
+		resource, err := result.resourceFor(resolution.Resource)
 		if err != nil {
 			return nil, err
 		}
-		identity := channelIdentity(resolution.resource.identityKey)
+		identity := channelIdentity(resolution.Resource.identityKey)
 		if previous := identities[identity]; previous != nil && previous != global {
 			pkg := packageSources[global.Pkg()]
 			return nil, sourceError(pkg.Fset, global.Pos(), fmt.Sprintf("channel identity hash collides with %s", channelGlobalName(previous)))
 		}
 		identities[identity] = global
-		resource.identity = identity
-		result.byGlobal[global] = resource
+		resource.Identity = identity
+		result.ByGlobal[global] = resource
 	}
 	canonical := func(resolution channelResolution) channelResolution {
-		if resolution.resource == nil {
+		if resolution.Resource == nil {
 			return resolution
 		}
-		if resource := result.byGlobal[resolution.resource.global]; resource != nil {
-			resolution.resource = resource
+		if resource := result.ByGlobal[resolution.Resource.Global]; resource != nil {
+			resolution.Resource = resource
 		}
 		return resolution
 	}
 	for global := range result.resolved {
 		result.resolved[global] = canonical(result.resolved[global])
 	}
-	for selectStmt, selection := range result.selectsIR {
-		for index := range selection.cases {
-			selection.cases[index].channel = canonical(selection.cases[index].channel)
+	for selectStmt, selection := range result.SelectsIR {
+		for index := range selection.Cases {
+			selection.Cases[index].Channel = canonical(selection.Cases[index].Channel)
 		}
-		result.selectsIR[selectStmt] = selection
+		result.SelectsIR[selectStmt] = selection
 	}
-	for call, resolution := range result.lengthsIR {
-		result.lengthsIR[call] = canonical(resolution)
+	for call, resolution := range result.LengthsIR {
+		result.LengthsIR[call] = canonical(resolution)
 	}
 	if err := result.assignDiagnosticIDs(); err != nil {
 		return nil, err
 	}
 
-	for _, resource := range result.byGlobal {
-		name := resource.mapResource.name
-		if previous := resources[name]; previous.name != "" {
-			pkg := packageSources[resource.global.Pkg()]
-			return nil, sourceError(pkg.Fset, resource.global.Pos(), fmt.Sprintf("generated channel map name %q conflicts with another map", name))
+	for _, resource := range result.ByGlobal {
+		name := resource.MapResource.Name
+		if previous := resources[name]; previous.Name != "" {
+			pkg := packageSources[resource.Global.Pkg()]
+			return nil, sourceError(pkg.Fset, resource.Global.Pos(), fmt.Sprintf("generated channel map name %q conflicts with another map", name))
 		}
-		resources[name] = resource.mapResource
+		resources[name] = resource.MapResource
 		mapSpecs[name] = &ebpf.MapSpec{
 			Name:       name,
 			Type:       ebpf.Array,
 			KeySize:    4,
-			ValueSize:  uint32(resource.mapResource.valueSize),
+			ValueSize:  uint32(resource.MapResource.ValueSize),
 			MaxEntries: 1,
 			Flags:      channelMapReadOnlyUser,
-			Key:        resource.mapResource.keyBTF,
-			Value:      resource.mapResource.valueBTF,
+			Key:        resource.MapResource.KeyBTF,
+			Value:      resource.MapResource.ValueBTF,
 		}
 	}
-	if len(result.diagnosticIDsIR) != 0 {
-		if previous := resources[channelDiagnosticsMap]; previous.name != "" {
+	if len(result.DiagnosticIDsIR) != 0 {
+		if previous := resources[channelDiagnosticsMap]; previous.Name != "" {
 			return nil, FormatError("ruraq: generated channel diagnostic map name %q conflicts with another map", channelDiagnosticsMap)
 		}
-		first := result.byGlobal[globals[0]]
+		first := result.ByGlobal[globals[0]]
 		keyType := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
 		valueType := &btf.Int{Name: "int32", Size: 4, Encoding: btf.Signed}
 		resource := mapResource{
-			name:                   channelDiagnosticsMap,
-			kind:                   ebpf.Hash,
-			sizes:                  first.mapResource.sizes,
-			keyType:                types.Typ[types.Uint32],
-			valueType:              types.Typ[types.Int32],
-			keySize:                4,
-			valueSize:              4,
-			maxEntries:             maxChannelDiagnostics,
-			channelDiagnosticSites: maps.Clone(result.diagnosticSites),
-			keyBTF:                 keyType,
-			valueBTF:               valueType,
+			Name:                   channelDiagnosticsMap,
+			Kind:                   ebpf.Hash,
+			Sizes:                  first.MapResource.Sizes,
+			KeyType:                types.Typ[types.Uint32],
+			ValueType:              types.Typ[types.Int32],
+			KeySize:                4,
+			ValueSize:              4,
+			MaxEntries:             maxChannelDiagnostics,
+			ChannelDiagnosticSites: maps.Clone(result.diagnosticSites),
+			KeyBTF:                 keyType,
+			ValueBTF:               valueType,
 		}
-		result.diagnosticMap = &resource
-		resources[resource.name] = resource
-		mapSpecs[resource.name] = &ebpf.MapSpec{
-			Name:       resource.name,
+		result.DiagnosticMap = &resource
+		resources[resource.Name] = resource
+		mapSpecs[resource.Name] = &ebpf.MapSpec{
+			Name:       resource.Name,
 			Type:       ebpf.Hash,
 			KeySize:    4,
 			ValueSize:  4,
 			MaxEntries: maxChannelDiagnostics,
-			Key:        resource.keyBTF,
-			Value:      resource.valueBTF,
+			Key:        resource.KeyBTF,
+			Value:      resource.ValueBTF,
 		}
 	}
 	return result, nil
@@ -683,10 +691,10 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 							channelBlockingSelectDiagnosticIR(function, instruction, channels))
 						return nil, wrapChannelCallPathIR(channels.moduleIR, function, channels.sources, channels.sourcePath, err)
 					}
-					if persistent.handlesIR(instruction) {
+					if persistent.HandlesIR(instruction) {
 						continue
 					}
-					selection := channelSelect{hasDefault: true, cases: make([]channelCase, 0, len(instruction.Select.States))}
+					selection := channelSelect{hasDefault: true, Cases: make([]channelCase, 0, len(instruction.Select.States))}
 					receiveIndex := 0
 					valid := true
 					for caseIndex, state := range instruction.Select.States {
@@ -695,8 +703,8 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 							valid = false
 							break
 						}
-						resolution := channels.resolveIR(function, state.Chan)
-						if !resolution.ok {
+						resolution := channels.ResolveIR(function, state.Chan)
+						if !resolution.Ok {
 							if err := channels.globalResolutionErrorIR(function, state.Chan); err != nil {
 								return nil, err
 							}
@@ -731,16 +739,16 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 						if !valid {
 							break
 						}
-						selection.cases = append(selection.cases, channelCase{
-							channel: resolution, state: state, value: valueType,
-							caseIndex: caseIndex, receiveIndex: caseReceiveIndex,
+						selection.Cases = append(selection.Cases, channelCase{
+							Channel: resolution, State: state, Value: valueType,
+							CaseIndex: caseIndex, ReceiveIndex: caseReceiveIndex,
 						})
-						if resolution.resource != nil {
-							needed[resolution.resource.global] = resolution
+						if resolution.Resource != nil {
+							needed[resolution.Resource.Global] = resolution
 						}
 					}
 					if valid {
-						channels.selectsIR[instruction] = selection
+						channels.SelectsIR[instruction] = selection
 					}
 
 				case IROpCall:
@@ -753,29 +761,29 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 						continue
 					}
 					if builtin == "close" && isChannelType(argument.Type) {
-						resolution := channels.resolveIR(function, argument.ID)
-						if resolution.local == nil {
+						resolution := channels.ResolveIR(function, argument.ID)
+						if resolution.Local == nil {
 							if pkg == nil {
 								return nil, FormatError("close is supported only for a proven invocation-local buffered channel")
 							}
 							return nil, semanticError(pkg.Fset, instruction.Position, rejectRuntime, "close is supported only for a proven invocation-local buffered channel")
 						}
-						channels.closeOpsIR[instruction] = resolution
+						channels.CloseOpsIR[instruction] = resolution
 						continue
 					}
 					if builtin != "len" && builtin != "cap" || !isChannelType(argument.Type) {
 						continue
 					}
-					resolution := channels.resolveIR(function, argument.ID)
-					if !resolution.ok {
+					resolution := channels.ResolveIR(function, argument.ID)
+					if !resolution.Ok {
 						if err := channels.globalResolutionErrorIR(function, argument.ID); err != nil {
 							return nil, err
 						}
 						continue
 					}
-					channels.lengthsIR[instruction] = resolution
-					if builtin == "len" && resolution.resource != nil {
-						needed[resolution.resource.global] = resolution
+					channels.LengthsIR[instruction] = resolution
+					if builtin == "len" && resolution.Resource != nil {
+						needed[resolution.Resource.Global] = resolution
 					}
 				}
 			}
@@ -796,12 +804,12 @@ func (channels *channelCompilation) validateLocalChannelBoundaries() error {
 					if value == nil || !isChannelType(value.Type) {
 						return nil
 					}
-					resolution := channels.resolveIR(function, id)
-					if resolution.local == nil {
+					resolution := channels.ResolveIR(function, id)
+					if resolution.Local == nil {
 						return nil
 					}
-					if !position.IsValid() && resolution.local.irMake != nil {
-						position = resolution.local.irMake.Position
+					if !position.IsValid() && resolution.Local.IrMake != nil {
+						position = resolution.Local.IrMake.Position
 					}
 					return channelSemanticError(function.Source, position, rejectProof, "local channel identity cannot cross "+boundary+"; its backing is owned by the creating invocation")
 				}
@@ -845,7 +853,7 @@ func (channels *channelCompilation) validateLocalChannelBoundaries() error {
 						continue
 					}
 					value := function.Value(instruction.Args[1])
-					if value == nil || !isChannelType(value.Type) || channels.resolveIR(function, value.ID).local == nil {
+					if value == nil || !isChannelType(value.Type) || channels.ResolveIR(function, value.ID).Local == nil {
 						continue
 					}
 					address := function.Value(instruction.Args[0])
@@ -877,28 +885,28 @@ func (channels *channelCompilation) validateLocalChannelBoundaries() error {
 
 func (channels *channelCompilation) validateLocalChannelCloses() error {
 	closeByChannel := make(map[*localChannelResource]*InstructionIR)
-	for call, resolution := range channels.closeOpsIR {
+	for call, resolution := range channels.CloseOpsIR {
 		var pkg *SourcePackage
 		if call.Block != nil && call.Block.Function != nil {
 			pkg = call.Block.Function.Source
 		}
-		if resolution.nil || resolution.local == nil {
+		if resolution.Nil || resolution.Local == nil {
 			return channelSemanticError(pkg, call.Position, rejectRuntime, "closing a nil or non-local channel requires Go panic/runtime semantics")
 		}
 		if call.Block != nil && blockHasCycleIR(call.Block, call.Block.Function.Blocks) {
 			return channelSemanticError(pkg, call.Position, rejectProof, "local channel close may execute more than once through a loop")
 		}
-		if previous := closeByChannel[resolution.local]; previous != nil {
+		if previous := closeByChannel[resolution.Local]; previous != nil {
 			return channelSemanticError(pkg, call.Position, rejectRuntime, "multiple close sites for one local channel require Go panic/recovery semantics")
 		}
-		closeByChannel[resolution.local] = call
+		closeByChannel[resolution.Local] = call
 	}
-	for selectStmt, selection := range channels.selectsIR {
-		for _, communication := range selection.cases {
-			if communication.state.Dir != types.SendOnly || communication.channel.local == nil {
+	for selectStmt, selection := range channels.SelectsIR {
+		for _, communication := range selection.Cases {
+			if communication.State.Dir != types.SendOnly || communication.Channel.Local == nil {
 				continue
 			}
-			closeCall := closeByChannel[communication.channel.local]
+			closeCall := closeByChannel[communication.Channel.Local]
 			if closeCall == nil {
 				continue
 			}
@@ -932,10 +940,10 @@ func instructionIRDominates(dominator, instruction *InstructionIR) bool {
 // close dominates it. The receive can then drain the bounded local buffer and
 // observe the closed, empty state without suspending the BPF invocation.
 func (channels *channelCompilation) validateClosedLocalChannelReceives() error {
-	closeByChannel := make(map[*localChannelResource]*InstructionIR, len(channels.closeOpsIR))
-	for call, resolution := range channels.closeOpsIR {
-		if resolution.local != nil {
-			closeByChannel[resolution.local] = call
+	closeByChannel := make(map[*localChannelResource]*InstructionIR, len(channels.CloseOpsIR))
+	for call, resolution := range channels.CloseOpsIR {
+		if resolution.Local != nil {
+			closeByChannel[resolution.Local] = call
 		}
 	}
 	for _, function := range channels.functionsIR {
@@ -968,13 +976,13 @@ func (channels *channelCompilation) validateClosedLocalChannelReceives() error {
 						var closeCall *InstructionIR
 						if receive != nil {
 							if len(receive.Args) == 1 {
-								resolution = channels.resolveIR(function, receive.Args[0])
+								resolution = channels.ResolveIR(function, receive.Args[0])
 							}
-							if resolution.local != nil {
-								closeCall = closeByChannel[resolution.local]
+							if resolution.Local != nil {
+								closeCall = closeByChannel[resolution.Local]
 							}
 						}
-						if receive == nil || resolution.local == nil || closeCall == nil || !instructionIRDominates(closeCall, receive) {
+						if receive == nil || resolution.Local == nil || closeCall == nil || !instructionIRDominates(closeCall, receive) {
 							rangeErrorPos = rangeStmt.For
 							return false
 						}
@@ -982,7 +990,7 @@ func (channels *channelCompilation) validateClosedLocalChannelReceives() error {
 							rangeErrorPos = rangeStmt.For
 							return false
 						}
-						channels.rangeReceivesIR[receive] = resolution
+						channels.RangeReceivesIR[receive] = resolution
 					}
 					return true
 				})
@@ -1000,13 +1008,13 @@ func (channels *channelCompilation) validateClosedLocalChannelReceives() error {
 				if channelValue == nil || !isChannelType(channelValue.Type) {
 					continue
 				}
-				resolution := channels.resolveIR(function, receive.Args[0])
-				if !resolution.ok || resolution.local == nil {
+				resolution := channels.ResolveIR(function, receive.Args[0])
+				if !resolution.Ok || resolution.Local == nil {
 					continue
 				}
-				closeCall := closeByChannel[resolution.local]
+				closeCall := closeByChannel[resolution.Local]
 				if closeCall != nil && instructionIRDominates(closeCall, receive) {
-					channels.closedReceivesIR[receive] = resolution
+					channels.ClosedReceivesIR[receive] = resolution
 				}
 			}
 		}
@@ -1040,9 +1048,9 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 					if len(instruction.Args) != 2 {
 						continue
 					}
-					resolution := channels.resolveIR(function, instruction.Args[0])
-					if resolution.local != nil {
-						operations[resolution.local] = append(operations[resolution.local], operation{instruction: instruction, position: position})
+					resolution := channels.ResolveIR(function, instruction.Args[0])
+					if resolution.Local != nil {
+						operations[resolution.Local] = append(operations[resolution.Local], operation{instruction: instruction, position: position})
 					}
 				case IROpUnOp:
 					if instruction.Token != token.ARROW || len(instruction.Args) != 1 {
@@ -1052,25 +1060,25 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 					if channelValue == nil || !isChannelType(channelValue.Type) {
 						continue
 					}
-					resolution := channels.resolveIR(function, instruction.Args[0])
-					if resolution.local == nil {
+					resolution := channels.ResolveIR(function, instruction.Args[0])
+					if resolution.Local == nil {
 						continue
 					}
-					if channels.rangeReceivesIR[instruction].ok {
-						rangeUses[resolution.local] = instruction.Position
+					if channels.RangeReceivesIR[instruction].Ok {
+						rangeUses[resolution.Local] = instruction.Position
 						continue
 					}
-					operations[resolution.local] = append(operations[resolution.local], operation{instruction: instruction, position: position})
+					operations[resolution.Local] = append(operations[resolution.Local], operation{instruction: instruction, position: position})
 				case IROpSelect:
-					selection := channels.selectsIR[instruction]
-					for _, communication := range selection.cases {
-						if communication.channel.local != nil {
-							selectUses[communication.channel.local] = instruction.Position
+					selection := channels.SelectsIR[instruction]
+					for _, communication := range selection.Cases {
+						if communication.Channel.Local != nil {
+							selectUses[communication.Channel.Local] = instruction.Position
 						}
 					}
 				case IROpCall:
-					if resolution := channels.closeOpsIR[instruction]; resolution.local != nil {
-						closeCalls[resolution.local] = instruction
+					if resolution := channels.CloseOpsIR[instruction]; resolution.Local != nil {
+						closeCalls[resolution.Local] = instruction
 					}
 				}
 			}
@@ -1089,7 +1097,7 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 				return channelSemanticError(pkg, channelOperations[0].instruction.Position, rejectProof, "direct channel operations require a non-looping occupancy proof")
 			}
 			for _, operation := range channelOperations {
-				if operation.instruction.Block != block || local.irMake == nil || !instructionIRDominates(local.irMake, operation.instruction) {
+				if operation.instruction.Block != block || local.IrMake == nil || !instructionIRDominates(local.IrMake, operation.instruction) {
 					return channelSemanticError(pkg, operation.instruction.Position, rejectProof, "direct channel operations require one dominating allocation and a single linear control-flow block")
 				}
 			}
@@ -1098,13 +1106,13 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 				return channelSemanticError(pkg, closeCall.Position, rejectProof, "direct channel operations and close must share one linear control-flow block")
 			}
 
-			if local.minimum == 0 {
+			if local.Minimum == 0 {
 				return channelSemanticError(pkg, channelOperations[0].instruction.Position, rejectProof, "direct channel operations require a proven positive buffered capacity")
 			}
 			queued := uint32(0)
 			closed := false
 			for _, instruction := range block.Instructions {
-				if channels.closeOpsIR[instruction].local == local {
+				if channels.CloseOpsIR[instruction].Local == local {
 					closed = true
 				}
 				switch instruction.Operation {
@@ -1112,27 +1120,27 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 					if len(instruction.Args) != 2 {
 						continue
 					}
-					resolution := channels.resolveIR(function, instruction.Args[0])
-					if resolution.local != local {
+					resolution := channels.ResolveIR(function, instruction.Args[0])
+					if resolution.Local != local {
 						continue
 					}
 					if closed {
 						if _, supported := planClosedChannelSendRecoveryIR(function, function.Blocks, instruction); !supported {
 							return channelSemanticError(pkg, instruction.Position, rejectRuntime, "send to a closed channel requires one statically proven recovery defer that updates a named scalar result")
 						}
-						resolution := channelResolution{local: local, ok: true}
-						channels.panicSendsIR[instruction] = resolution
+						resolution := channelResolution{Local: local, Ok: true}
+						channels.PanicSendsIR[instruction] = resolution
 						continue
 					}
-					if queued >= local.minimum {
+					if queued >= local.Minimum {
 						return channelSemanticError(pkg, instruction.Position, rejectRuntime, channelBlockingDiagnosticIR(
 							"send", function, instruction.Args[0], channels,
 							"a local buffered channel has proven free capacity",
 							"free capacity is not proven on every reachable path",
 						))
 					}
-					resolution = channelResolution{local: local, ok: true}
-					channels.readySendsIR[instruction] = resolution
+					resolution = channelResolution{Local: local, Ok: true}
+					channels.ReadySendsIR[instruction] = resolution
 					queued++
 				case IROpUnOp:
 					if instruction.Token != token.ARROW || len(instruction.Args) != 1 {
@@ -1142,13 +1150,13 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 					if channelValue == nil || !isChannelType(channelValue.Type) {
 						continue
 					}
-					resolution := channels.resolveIR(function, instruction.Args[0])
-					if resolution.local != local || channels.rangeReceivesIR[instruction].ok {
+					resolution := channels.ResolveIR(function, instruction.Args[0])
+					if resolution.Local != local || channels.RangeReceivesIR[instruction].Ok {
 						continue
 					}
 					if queued != 0 {
-						resolution = channelResolution{local: local, ok: true}
-						channels.readyReceivesIR[instruction] = resolution
+						resolution = channelResolution{Local: local, Ok: true}
+						channels.ReadyReceivesIR[instruction] = resolution
 						queued--
 						continue
 					}
@@ -1159,8 +1167,8 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 							"queued data or closed state is not proven on every reachable path",
 						))
 					}
-					resolution = channelResolution{local: local, ok: true}
-					channels.closedReceivesIR[instruction] = resolution
+					resolution = channelResolution{Local: local, Ok: true}
+					channels.ClosedReceivesIR[instruction] = resolution
 				}
 			}
 		}
@@ -1269,7 +1277,7 @@ func (channels *channelCompilation) assignDiagnosticIDs() error {
 		key         string
 	}
 	var sites []diagnosticSite
-	for selectStmt, selection := range channels.selectsIR {
+	for selectStmt, selection := range channels.SelectsIR {
 		if !selectionHasPersistentChannel(selection) {
 			continue
 		}
@@ -1278,8 +1286,8 @@ func (channels *channelCompilation) assignDiagnosticIDs() error {
 			key:         channelDiagnosticSiteKeyIR(selectStmt),
 		})
 	}
-	for call, resolution := range channels.lengthsIR {
-		if call.Call == nil || call.Call.Builtin != "len" || resolution.resource == nil {
+	for call, resolution := range channels.LengthsIR {
+		if call.Call == nil || call.Call.Builtin != "len" || resolution.Resource == nil {
 			continue
 		}
 		sites = append(sites, diagnosticSite{
@@ -1307,7 +1315,7 @@ func (channels *channelCompilation) assignDiagnosticIDs() error {
 			return sourceError(pkg.Fset, site.instruction.Position, fmt.Sprintf("channel diagnostic identity collides with %s", previous))
 		}
 		ids[id] = site.key
-		channels.diagnosticIDsIR[site.instruction] = id
+		channels.DiagnosticIDsIR[site.instruction] = id
 		channels.diagnosticSites[id] = site.key
 	}
 	return nil
@@ -1344,8 +1352,8 @@ func supportsMapSpinLock(programType ebpf.ProgramType) bool {
 }
 
 func selectionHasBufferedChannel(selection channelSelect) bool {
-	for _, communication := range selection.cases {
-		if communication.channel.resource != nil || communication.channel.local != nil {
+	for _, communication := range selection.Cases {
+		if communication.Channel.Resource != nil || communication.Channel.Local != nil {
 			return true
 		}
 	}
@@ -1353,8 +1361,8 @@ func selectionHasBufferedChannel(selection channelSelect) bool {
 }
 
 func selectionHasPersistentChannel(selection channelSelect) bool {
-	for _, communication := range selection.cases {
-		if communication.channel.resource != nil {
+	for _, communication := range selection.Cases {
+		if communication.Channel.Resource != nil {
 			return true
 		}
 	}
@@ -1362,21 +1370,21 @@ func selectionHasPersistentChannel(selection channelSelect) bool {
 }
 
 func channelResolutionCapacity(resolution channelResolution) uint32 {
-	if resolution.resource != nil {
-		return resolution.resource.capacity
+	if resolution.Resource != nil {
+		return resolution.Resource.Capacity
 	}
-	if resolution.local != nil {
-		return resolution.local.capacity
+	if resolution.Local != nil {
+		return resolution.Local.Capacity
 	}
 	return 0
 }
 
 func channelResolutionElement(resolution channelResolution) (types.Type, int, int) {
-	if resolution.resource != nil {
-		return resolution.resource.element, resolution.resource.elementSize, resolution.resource.elementAlign
+	if resolution.Resource != nil {
+		return resolution.Resource.Element, resolution.Resource.ElementSize, resolution.Resource.ElementAlign
 	}
-	if resolution.local != nil {
-		return resolution.local.element, resolution.local.elementSize, resolution.local.elementAlign
+	if resolution.Local != nil {
+		return resolution.Local.Element, resolution.Local.ElementSize, resolution.Local.ElementAlign
 	}
 	return nil, 0, 0
 }
@@ -1417,7 +1425,7 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 					} else if len(valueSpec.Values) != 0 {
 						initializer = valueSpec.Values[0]
 					}
-					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg.MIRSource()}
+					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg}
 				}
 			}
 		}
@@ -1425,16 +1433,16 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 			switch node := node.(type) {
 			case *ast.AssignStmt:
 				for _, left := range node.Lhs {
-					channels.recordChannelMutation(pkg.MIRSource(), left)
+					channels.recordChannelMutation(pkg, left)
 				}
 			case *ast.RangeStmt:
 				if node.Tok == token.ASSIGN {
-					channels.recordChannelMutation(pkg.MIRSource(), node.Key)
-					channels.recordChannelMutation(pkg.MIRSource(), node.Value)
+					channels.recordChannelMutation(pkg, node.Key)
+					channels.recordChannelMutation(pkg, node.Value)
 				}
 			case *ast.UnaryExpr:
 				if node.Op == token.AND {
-					channels.recordChannelMutation(pkg.MIRSource(), node.X)
+					channels.recordChannelMutation(pkg, node.X)
 				}
 			}
 			return true
@@ -1474,7 +1482,7 @@ func channelGlobalObject(pkg *SourcePackage, expression ast.Expr) *types.Var {
 	return variable
 }
 
-func (channels *channelCompilation) resolveIR(function *FunctionIR, value ValueID) channelResolution {
+func (channels *channelCompilation) ResolveIR(function *FunctionIR, value ValueID) channelResolution {
 	return channels.resolveIRValue(function, value, make(map[*ValueIR]bool))
 }
 
@@ -1495,7 +1503,7 @@ func (channels *channelCompilation) resolveIRValue(function *FunctionIR, id Valu
 	switch value.Kind {
 	case ValConst:
 		if value.IsNil() {
-			return channelResolution{nil: true, ok: true}
+			return channelResolution{Nil: true, Ok: true}
 		}
 	case ValGlobal:
 		if value.Global != nil {
@@ -1510,8 +1518,8 @@ func (channels *channelCompilation) resolveIRValue(function *FunctionIR, id Valu
 		}
 		switch instruction.Operation {
 		case IROpMakeChan:
-			if local := channels.byLocalIR[instruction]; local != nil {
-				return channelResolution{local: local, ok: true}
+			if local := channels.ByLocalIR[instruction]; local != nil {
+				return channelResolution{Local: local, Ok: true}
 			}
 		case IROpChangeType, IROpConvert, IROpMultiConvert:
 			if len(instruction.Args) == 1 {
@@ -1525,7 +1533,7 @@ func (channels *channelCompilation) resolveIRValue(function *FunctionIR, id Valu
 					continue
 				}
 				candidate := channels.resolveIRValue(function, edge.Value, visiting)
-				if !candidate.ok || found && !sameChannelResolution(resolved, candidate) {
+				if !candidate.Ok || found && !sameChannelResolution(resolved, candidate) {
 					return channelResolution{}
 				}
 				resolved, found = candidate, true
@@ -1569,7 +1577,7 @@ func (channels *channelCompilation) resolveIRLoad(function *FunctionIR, load *In
 		}
 	}
 	if store == nil {
-		return channelResolution{nil: true, ok: true}
+		return channelResolution{Nil: true, Ok: true}
 	}
 	if store.Block != load.Block || !instructionIRPrecedes(store, load) {
 		return channelResolution{}
@@ -1617,7 +1625,7 @@ func (channels *channelCompilation) resolveIRParameter(function *FunctionIR, par
 				return channelResolution{}
 			}
 			candidate := channels.resolveIRValue(caller, arguments[index], visiting)
-			if !candidate.ok || candidate.local != nil || found && !sameChannelResolution(resolved, candidate) {
+			if !candidate.Ok || candidate.Local != nil || found && !sameChannelResolution(resolved, candidate) {
 				return channelResolution{}
 			}
 			resolved, found = candidate, true
@@ -1647,8 +1655,8 @@ func (channels *channelCompilation) localChannelArgumentToParameterIR(function *
 		if edge == nil || edge.Callee != function || edge.Caller == nil || edge.CallSite == nil || index >= len(edge.Arguments) {
 			continue
 		}
-		resolution := channels.resolveIR(edge.Caller, edge.Arguments[index])
-		if resolution.ok && resolution.local != nil {
+		resolution := channels.ResolveIR(edge.Caller, edge.Arguments[index])
+		if resolution.Ok && resolution.Local != nil {
 			return edge, true
 		}
 	}
@@ -1668,7 +1676,7 @@ func (channels *channelCompilation) resolveIRCallResult(call *InstructionIR, vis
 				continue
 			}
 			candidate := channels.resolveIRValue(callee, instruction.Args[0], visiting)
-			if !candidate.ok || candidate.local != nil || found && !sameChannelResolution(resolved, candidate) {
+			if !candidate.Ok || candidate.Local != nil || found && !sameChannelResolution(resolved, candidate) {
 				return channelResolution{}
 			}
 			resolved, found = candidate, true
@@ -1743,7 +1751,7 @@ func (channels *channelCompilation) globalResolutionErrorIR(function *FunctionIR
 func (channels *channelCompilation) resolveGlobalInitializer(declaration channelDeclaration) (channelResolution, error) {
 	initializer := unparen(declaration.initializer)
 	if initializer == nil || declaration.pkg.TypesInfo.Types[initializer].IsNil() || isNilChannelExpression(initializer) {
-		return channelResolution{nil: true, ok: true}, nil
+		return channelResolution{Nil: true, Ok: true}, nil
 	}
 	switch initializer := initializer.(type) {
 	case *ast.CallExpr:
@@ -1776,14 +1784,14 @@ func (channels *channelCompilation) resolveGlobalInitializer(declaration channel
 		if err != nil {
 			return channelResolution{}, channelGlobalError(declaration, err.Error())
 		}
-		return channelResolution{resource: resource, ok: true}, nil
+		return channelResolution{Resource: resource, Ok: true}, nil
 	case *ast.Ident, *ast.SelectorExpr:
 		object := channelGlobalObject(declaration.pkg, initializer)
 		if object == nil {
 			return channelResolution{}, channelGlobalError(declaration, "channel global initializer is not a static channel alias")
 		}
 		resolution := channels.resolveGlobal(object, make(map[*types.Var]bool))
-		if !resolution.ok {
+		if !resolution.Ok {
 			return channelResolution{}, channelGlobalError(declaration, "channel global alias does not resolve to one static buffered allocation")
 		}
 		return resolution, nil
@@ -1793,16 +1801,16 @@ func (channels *channelCompilation) resolveGlobalInitializer(declaration channel
 }
 
 func sameChannelResolution(left, right channelResolution) bool {
-	if !left.ok || !right.ok || left.nil != right.nil {
+	if !left.Ok || !right.Ok || left.Nil != right.Nil {
 		return false
 	}
-	if left.nil {
+	if left.Nil {
 		return true
 	}
-	if left.resource != nil || right.resource != nil {
-		return left.resource != nil && right.resource != nil && left.resource.global == right.resource.global
+	if left.Resource != nil || right.Resource != nil {
+		return left.Resource != nil && right.Resource != nil && left.Resource.Global == right.Resource.Global
 	}
-	return left.local != nil && left.local == right.local
+	return left.Local != nil && left.Local == right.Local
 }
 
 func (channels *channelCompilation) localResourceIR(function *FunctionIR, irMake *InstructionIR, analysis *functionAnalysis) (*localChannelResource, error) {
@@ -1833,20 +1841,20 @@ func (channels *channelCompilation) localResourceIR(function *FunctionIR, irMake
 	minimum := capacity
 	dynamic := false
 	if !isConstant {
-		if analysis == nil || analysis.irFunction != function {
+		if analysis == nil || analysis.IrFunction != function {
 			return nil, FormatError("local buffered channel capacity has no range analysis")
 		}
-		capacityRange := analysis.rangeBeforeIR(irMake, capacityValue.ID)
-		if capacityRange.min == nil || capacityRange.max == nil {
+		capacityRange := analysis.RangeBeforeIR(irMake, capacityValue.ID)
+		if capacityRange.Min == nil || capacityRange.Max == nil {
 			return nil, FormatError("local buffered channel capacity has no flow-state proof")
 		}
-		if capacityRange.min == nil || capacityRange.max == nil || !capacityRange.min.IsInt64() || !capacityRange.max.IsInt64() {
+		if capacityRange.Min == nil || capacityRange.Max == nil || !capacityRange.Min.IsInt64() || !capacityRange.Max.IsInt64() {
 			return nil, FormatError("local buffered channel capacity must have a statically proven positive bounded integer range")
 		}
-		if capacityRange.min.Sign() == 0 && capacityRange.max.Sign() == 0 {
+		if capacityRange.Min.Sign() == 0 && capacityRange.Max.Sign() == 0 {
 			return nil, FormatError("make chan without a positive buffer capacity is unbuffered and unsupported")
 		}
-		minimum, capacity = capacityRange.min.Int64(), capacityRange.max.Int64()
+		minimum, capacity = capacityRange.Min.Int64(), capacityRange.Max.Int64()
 		dynamic = true
 	}
 	if minimum <= 0 || capacity < minimum || capacity > math.MaxInt32 {
@@ -1867,36 +1875,36 @@ func (channels *channelCompilation) localResourceIR(function *FunctionIR, irMake
 	}
 	identityKey := channelDiagnosticSiteKeyIR(irMake)
 	return &localChannelResource{
-		irMake:       irMake,
-		irFunction:   function,
-		identity:     channelIdentity(identityKey),
-		capacity:     uint32(capacity),
-		minimum:      uint32(minimum),
-		dynamic:      dynamic,
-		element:      element,
-		elementSize:  int(elementSize),
-		elementAlign: int(elementAlign),
+		IrMake:       irMake,
+		IrFunction:   function,
+		Identity:     channelIdentity(identityKey),
+		Capacity:     uint32(capacity),
+		Minimum:      uint32(minimum),
+		Dynamic:      dynamic,
+		Element:      element,
+		ElementSize:  int(elementSize),
+		ElementAlign: int(elementAlign),
 	}, nil
 }
 
 func (channels *channelCompilation) resourceFor(source *channelResource) (*channelResource, error) {
-	if source == nil || source.global == nil {
+	if source == nil || source.Global == nil {
 		return nil, FormatError("ruraq: channel allocation has no static package identity")
 	}
 	resource := *source
-	resource.global = source.global
+	resource.Global = source.Global
 	if resource.identityKey == "" {
-		return nil, FormatError("ruraq: channel %s has no canonical allocation identity", channelGlobalName(resource.global))
+		return nil, FormatError("ruraq: channel %s has no canonical allocation identity", channelGlobalName(resource.Global))
 	}
 	name := generatedChannelMapName(resource.identityKey)
-	if previous := channels.usedNames[name]; previous != nil && previous != resource.global {
-		pkg := channels.sources[resource.global.Pkg()]
-		return nil, sourceError(pkg.Fset, resource.global.Pos(), fmt.Sprintf("generated channel map name %q collides with %s", name, channelGlobalName(previous)))
+	if previous := channels.usedNames[name]; previous != nil && previous != resource.Global {
+		pkg := channels.sources[resource.Global.Pkg()]
+		return nil, sourceError(pkg.Fset, resource.Global.Pos(), fmt.Sprintf("generated channel map name %q collides with %s", name, channelGlobalName(previous)))
 	}
-	channels.usedNames[name] = resource.global
-	resource.mapResource.name = name
-	resource.mapResource.kind = ebpf.Array
-	resource.mapResource.channelIdentity = resource.identityKey
+	channels.usedNames[name] = resource.Global
+	resource.MapResource.Name = name
+	resource.MapResource.Kind = ebpf.Array
+	resource.MapResource.ChannelIdentity = resource.identityKey
 	return &resource, nil
 }
 
@@ -1928,30 +1936,30 @@ func (channels *channelCompilation) makeResource(global *types.Var, capacity uin
 	valueType := &btf.Struct{Name: generatedChannelValueName(identityKey), Size: uint32(valueSize), Members: fields}
 	keyType := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
 	mapResource := mapResource{
-		name:            generatedChannelMapName(identityKey),
-		kind:            ebpf.Array,
-		channelIdentity: identityKey,
-		sizes:           sizes,
-		keyType:         types.Typ[types.Uint32],
-		keySize:         4,
-		valueSize:       valueSize,
-		maxEntries:      1,
-		keyBTF:          keyType,
-		valueBTF:        valueType,
+		Name:            generatedChannelMapName(identityKey),
+		Kind:            ebpf.Array,
+		ChannelIdentity: identityKey,
+		Sizes:           sizes,
+		KeyType:         types.Typ[types.Uint32],
+		KeySize:         4,
+		ValueSize:       valueSize,
+		MaxEntries:      1,
+		KeyBTF:          keyType,
+		ValueBTF:        valueType,
 	}
 	return &channelResource{
-		global:       global,
+		Global:       global,
 		identityKey:  identityKey,
-		capacity:     capacity,
-		element:      element,
-		elementSize:  elementSize,
-		elementAlign: elementAlign,
-		mapResource:  mapResource,
+		Capacity:     capacity,
+		Element:      element,
+		ElementSize:  elementSize,
+		ElementAlign: elementAlign,
+		MapResource:  mapResource,
 	}, nil
 }
 
 func channelKfuncBTFTypes(channels *channelCompilation) []btf.Type {
-	if channels == nil || len(channels.byGlobal) == 0 {
+	if channels == nil || len(channels.ByGlobal) == 0 {
 		return nil
 	}
 	intType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
@@ -2072,3 +2080,1005 @@ func isChannelType(typ types.Type) bool {
 	_, ok := channelTypeOf(typ)
 	return ok
 }
+
+
+const (
+	// MaxWorkqueueItems is the maximum workqueue item slots in one callback map.
+	MaxWorkqueueItems  = 16
+	asyncWorkItemCount = MaxWorkqueueItems
+	asyncStateOffset   = 16
+	asyncPayloadOffset = 24
+
+	asyncStateUninitialized = 0
+	asyncStateInitializing  = 1
+	asyncStateIdle          = 2
+	asyncStateBusy          = 3
+	asyncStateDead          = 4
+)
+
+const (
+	bpfWQInitKfunc          = "bpf_wq_init"
+	bpfWQSetCallbackKfunc   = "bpf_wq_set_callback"
+	bpfWQSetCallbackImpl    = "bpf_wq_set_callback_impl"
+	bpfWQStartKfunc         = "bpf_wq_start"
+	bpfWQCallbackTypeName   = "ruraq_bpf_wq_callback"
+	bpfWQCallbackMapArg     = "map"
+	bpfWQCallbackKeyArg     = "key"
+	bpfWQCallbackValueArg   = "value"
+	bpfWQCallbackReturn     = "int"
+	bpfWQCallbackStruct     = "bpf_wq"
+	asyncMapValuePrefix     = "ruraq_async_value_"
+	asyncMapNamePrefix      = "ruraqw_"
+	asyncCallbackNamePrefix = "ruraq_async_cb_"
+)
+
+type asyncArgument struct {
+	ValueID ValueID
+	Typ     types.Type
+	Offset  int16
+	Capture bool
+}
+
+type asyncSiteKind uint8
+
+const (
+	asyncWorkqueueSite asyncSiteKind = iota
+	asyncTimerSite
+)
+
+type asyncSite struct {
+	Kind                  asyncSiteKind
+	launchIR              *InstructionIR
+	timerCallIR           *InstructionIR
+	ParentIR              *FunctionIR
+	TargetIR              *FunctionIR
+	CallbackArgumentCount int
+	DelayNanos            int64
+	MapName               string
+	CallbackSymbol        string
+	Arguments             []asyncArgument
+	MapResource           mapResource
+	mapSpec               *ebpf.MapSpec
+	ValueType             *btf.Struct
+	ValueSize             int
+}
+
+func (site *asyncSite) Position() token.Pos {
+	if site == nil {
+		return token.NoPos
+	}
+	if site.launchIR != nil {
+		return site.launchIR.Position
+	}
+	if site.timerCallIR != nil {
+		return site.timerCallIR.Position
+	}
+	return token.NoPos
+}
+
+type asyncCompilation struct {
+	Sites              []*asyncSite
+	ByLaunchIR         map[*InstructionIR]*asyncSite
+	ByTimerCallIR      map[*InstructionIR]*asyncSite
+	CapturedValues     map[*ValueIR]struct{}
+	FailureFunctionsIR map[*FunctionIR]bool
+}
+
+// compileAsyncSitesIR plans asynchronous launches from the canonical module IR.
+func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
+	if module == nil || module.Entry == nil {
+		return nil, FormatError("ruraq: asynchronous planning requires a non-empty module IR")
+	}
+	result := &asyncCompilation{
+		ByLaunchIR:         make(map[*InstructionIR]*asyncSite),
+		ByTimerCallIR:      make(map[*InstructionIR]*asyncSite),
+		CapturedValues:     make(map[*ValueIR]struct{}),
+		FailureFunctionsIR: make(map[*FunctionIR]bool, len(module.Functions)),
+	}
+	if programType != ebpf.XDP && programType != ebpf.SchedCLS {
+		for _, function := range module.Functions {
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instructions {
+					if instruction.Operation == IROpGo {
+						pkg := asyncSourcePackage(function, packageSources)
+						if pkg == nil {
+							return nil, FormatError("ruraq: source package for %s is unavailable", asyncQualifiedFunction(function))
+						}
+						return nil, semanticError(pkg.Fset, instruction.Position, rejectTarget, "asynchronous work requires an XDP or TC entry so resource exhaustion can be returned as a packet drop")
+					}
+				}
+			}
+		}
+	}
+
+	usedCaptures := make(map[*ValueIR]token.Pos)
+	for _, function := range module.Functions {
+		for _, block := range function.Blocks {
+			for _, instruction := range block.Instructions {
+				if instruction.Operation != IROpGo || instruction.Call == nil {
+					continue
+				}
+				pkg := asyncSourcePackage(function, packageSources)
+				if pkg == nil {
+					return nil, FormatError("ruraq: source package for %s is unavailable", asyncQualifiedFunction(function))
+				}
+				target, closure, err := asyncLaunchTargetIR(function, instruction.Call)
+				if err != nil {
+					return nil, wrapSemanticError(pkg.Fset, instruction.Position, rejectProof, err)
+				}
+				if target.PkgPath == ruraqPackagePath {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, "go target must be a Go function with a BPF-compatible body")
+				}
+				if target.Signature == nil || target.Signature.Recv() != nil || target.Signature.Variadic() || typeContainsTypeParam(target.Signature, make(map[types.Type]bool)) {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, "asynchronous targets must be non-generic functions without receivers or variadic parameters")
+				}
+				if target.Signature.Results().Len() != 0 {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, "asynchronous targets must not return values")
+				}
+				if target.Syntax == nil || len(target.Blocks) == 0 {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, fmt.Sprintf("source body for asynchronous target %s is unavailable", asyncQualifiedFunction(target)))
+				}
+				if len(instruction.Call.Args) != target.Signature.Params().Len() {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "asynchronous call arguments do not match the statically resolved function")
+				}
+				if closure != nil && !supportedAsyncClosureIR(function, closure, target) {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "asynchronous closure must have one statically known launch and scalar local captures")
+				}
+				if closure == nil && len(target.FreeVars) != 0 {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "asynchronous function has free variables but no statically known closure")
+				}
+				registerCount := len(instruction.Call.Args) + len(target.FreeVars)
+				if registerCount > len(currentBPF.Subprogram.ArgumentRegisters) {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, fmt.Sprintf("asynchronous target needs %d BPF argument registers; the limit is %d", registerCount, len(currentBPF.Subprogram.ArgumentRegisters)))
+				}
+				for index, argumentID := range instruction.Call.Args {
+					argument := function.Value(argumentID)
+					parameter := target.Signature.Params().At(index).Type()
+					if argument == nil || !types.AssignableTo(argument.Type, parameter) || !isScalar(parameter) {
+						return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, fmt.Sprintf("asynchronous argument %d must be assignable to a boolean or integer scalar parameter", index+1))
+					}
+				}
+
+				site := &asyncSite{
+					Kind:                  asyncWorkqueueSite,
+					launchIR:              instruction,
+					ParentIR:              function,
+					TargetIR:              target,
+					CallbackArgumentCount: len(instruction.Call.Args),
+					CallbackSymbol:        fmt.Sprintf("ruraq_async_cb_%04x", len(result.Sites)),
+					Arguments:             make([]asyncArgument, 0, registerCount),
+				}
+				valueOffset := asyncPayloadOffset
+				for index, argumentID := range instruction.Call.Args {
+					parameterType := target.Signature.Params().At(index).Type()
+					valueOffset = alignTo(valueOffset, min(8, scalarWidth(parameterType)/8))
+					site.Arguments = append(site.Arguments, asyncArgument{
+						ValueID: argumentID,
+						Typ:     parameterType,
+						Offset:  int16(valueOffset),
+					})
+					valueOffset += max(1, scalarWidth(parameterType)/8)
+				}
+				if closure != nil {
+					if asyncHasControlFlowCycle(function.Blocks) {
+						return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "captured asynchronous closures inside loops cannot prove per-launch variable lifetime")
+					}
+					for index, bindingID := range asyncClosureBindings(closure) {
+						binding := function.Value(bindingID)
+						freevar := target.Value(target.FreeVars[index])
+						freevarPointer, ok := types.Unalias(freevar.Type).Underlying().(*types.Pointer)
+						allocOK := binding != nil && binding.Def != nil && binding.Def.Operation == IROpAlloc
+						bindingPointer, bindingOK := types.Unalias(binding.Type).Underlying().(*types.Pointer)
+						if !ok || !allocOK || !bindingOK || !isScalar(freevarPointer.Elem()) ||
+							!types.Identical(types.Unalias(freevarPointer.Elem()), types.Unalias(bindingPointer.Elem())) {
+							return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "asynchronous closures may capture only scalar values in local variables")
+						}
+						if err := validateAsyncCaptureIR(binding, instruction); err != nil {
+							return nil, wrapSemanticError(pkg.Fset, instruction.Position, rejectProof, err)
+						}
+						if previous, exists := usedCaptures[binding]; exists && previous != instruction.Position {
+							return nil, semanticError(pkg.Fset, instruction.Position, rejectProof, "one local variable cannot back multiple asynchronous closures")
+						}
+						usedCaptures[binding] = instruction.Position
+						result.CapturedValues[binding] = struct{}{}
+						valueOffset = alignTo(valueOffset, min(8, scalarWidth(freevarPointer.Elem())/8))
+						site.Arguments = append(site.Arguments, asyncArgument{
+							ValueID: bindingID,
+							Typ:     freevarPointer.Elem(),
+							Offset:  int16(valueOffset),
+							Capture: true,
+						})
+						valueOffset += max(1, scalarWidth(freevarPointer.Elem())/8)
+					}
+					if err := validateAsyncClosureReadOnlyIR(target); err != nil {
+						return nil, wrapSemanticError(pkg.Fset, instruction.Position, rejectProof, err)
+					}
+				}
+				if valueOffset > int(^uint16(0)>>1) {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, "asynchronous capture record is too large")
+				}
+				site.ValueSize = alignTo(valueOffset, 8)
+				if site.ValueSize > maxStackBytes*4 {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectImplementation, "asynchronous capture record exceeds the supported BPF map value size")
+				}
+				if err := addAsyncMap(site, resources, mapSpecs, packageSources, ruraqPackagePath); err != nil {
+					return nil, wrapSemanticError(pkg.Fset, instruction.Position, rejectImplementation, err)
+				}
+				result.Sites = append(result.Sites, site)
+				result.ByLaunchIR[instruction] = site
+			}
+		}
+	}
+	for _, function := range module.Functions {
+		for _, block := range function.Blocks {
+			for _, instruction := range block.Instructions {
+				if instruction.Operation != IROpCall || instruction.Call == nil || !isTimeAfterFuncCallIR(function, instruction.Call) {
+					continue
+				}
+				pkg := asyncSourcePackage(function, packageSources)
+				if pkg == nil {
+					return nil, FormatError("ruraq: source package for %s is unavailable", asyncQualifiedFunction(function))
+				}
+				if programType != ebpf.XDP && programType != ebpf.SchedCLS {
+					return nil, semanticError(pkg.Fset, instruction.Position, rejectTarget, "time.AfterFunc requires an XDP or TC entry so timer admission failure can be returned as a packet drop")
+				}
+				site, err := compileAfterFuncSiteIR(instruction, function, len(result.Sites), resources, mapSpecs, packageSources, ruraqPackagePath)
+				if err != nil {
+					return nil, wrapSemanticError(pkg.Fset, instruction.Position, rejectProof, err)
+				}
+				result.Sites = append(result.Sites, site)
+				result.ByTimerCallIR[instruction] = site
+			}
+		}
+	}
+	if len(result.Sites) == 0 {
+		return result, nil
+	}
+
+	for _, function := range module.Functions {
+		for _, block := range function.Blocks {
+			for _, instruction := range block.Instructions {
+				if result.ByLaunchIR[instruction] != nil || result.ByTimerCallIR[instruction] != nil {
+					result.FailureFunctionsIR[function] = true
+				}
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, function := range module.Functions {
+			if result.FailureFunctionsIR[function] {
+				continue
+			}
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instructions {
+					if instruction.Operation != IROpCall && instruction.Operation != IROpDefer {
+						continue
+					}
+					callee := instruction.Call
+					if callee != nil && callee.StaticCallee != nil && result.FailureFunctionsIR[callee.StaticCallee] {
+						result.FailureFunctionsIR[function] = true
+						changed = true
+						break
+					}
+				}
+				if result.FailureFunctionsIR[function] {
+					break
+				}
+			}
+		}
+	}
+	for _, site := range result.Sites {
+		if result.FailureFunctionsIR[site.TargetIR] {
+			pkg := asyncSourcePackage(site.ParentIR, packageSources)
+			return nil, semanticError(pkg.Fset, site.Position(), rejectTarget, "an asynchronous callback cannot launch further asynchronous work because it has no packet entry to report admission failure")
+		}
+	}
+	entry := module.Entry
+	for function := range result.FailureFunctionsIR {
+		if function == entry {
+			continue
+		}
+		registers := signatureArgumentRegisterCount(function.Signature) + len(function.FreeVars) + 1
+		if registers > len(currentBPF.Subprogram.ArgumentRegisters) {
+			pkg := asyncSourcePackage(function, packageSources)
+			return nil, semanticError(pkg.Fset, function.Pos, rejectImplementation, fmt.Sprintf("asynchronous admission reporting needs one hidden BPF argument; %s uses %d of %d argument registers", asyncQualifiedFunction(function), registers, len(currentBPF.Subprogram.ArgumentRegisters)))
+		}
+	}
+	return result, nil
+}
+
+func asyncSourcePackage(function *FunctionIR, packageSources sourcePackageMap) *SourcePackage {
+	if function == nil {
+		return nil
+	}
+	if function.Source != nil {
+		return function.Source
+	}
+	if function.Object != nil && function.Object.Pkg() != nil {
+		return packageSources[function.Object.Pkg()]
+	}
+	return nil
+}
+
+func asyncQualifiedFunction(function *FunctionIR) string {
+	if function == nil {
+		return "<nil>"
+	}
+	if function.RelName != "" {
+		return function.RelName
+	}
+	return function.Name
+}
+
+func asyncLaunchTargetIR(parent *FunctionIR, call *CallCommonIR) (*FunctionIR, *InstructionIR, error) {
+	if parent == nil || call == nil || call.IsInvoke {
+		return nil, nil, FormatError("go target must be a statically resolved direct function or function literal")
+	}
+	value := parent.Value(call.Value)
+	if value != nil && value.Def != nil && value.Def.Operation == IROpMakeClosure {
+		closure := value.Def
+		if len(closure.Args) == 0 {
+			return nil, nil, FormatError("go closure target is not statically resolved")
+		}
+		functionValue := parent.Value(closure.Args[0])
+		if functionValue == nil || functionValue.Kind != ValFunc || functionValue.Callee == nil {
+			return nil, nil, FormatError("go closure target is not statically resolved")
+		}
+		return functionValue.Callee, closure, nil
+	}
+	if call.StaticCallee != nil {
+		return call.StaticCallee, nil, nil
+	}
+	if value != nil && value.Kind == ValFunc && value.Callee != nil {
+		return value.Callee, nil, nil
+	}
+	return nil, nil, FormatError("go target must be a statically resolved direct function or function literal")
+}
+
+func asyncClosureBindings(closure *InstructionIR) []ValueID {
+	if closure == nil || closure.Operation != IROpMakeClosure || len(closure.Args) < 2 {
+		return nil
+	}
+	return closure.Args[1:]
+}
+
+func supportedAsyncClosureIR(parent *FunctionIR, closure *InstructionIR, target *FunctionIR) bool {
+	if parent == nil || closure == nil || target == nil || closure.Operation != IROpMakeClosure || len(closure.Args) == 0 {
+		return false
+	}
+	if _, ok := target.Syntax.(*ast.FuncLit); !ok || len(asyncClosureBindings(closure)) != len(target.FreeVars) {
+		return false
+	}
+	functionValue := parent.Value(closure.Args[0])
+	if functionValue == nil || functionValue.Kind != ValFunc || functionValue.Callee != target {
+		return false
+	}
+	for _, freeVarID := range target.FreeVars {
+		freeVar := target.Value(freeVarID)
+		if freeVar == nil {
+			return false
+		}
+		pointer, ok := types.Unalias(freeVar.Type).Underlying().(*types.Pointer)
+		if !ok || !isScalar(pointer.Elem()) {
+			return false
+		}
+	}
+	closureValue := parent.Value(closure.ID)
+	if closureValue == nil {
+		return false
+	}
+	for _, user := range closureValue.Users {
+		if user.Call == nil || user.Call.Value != closure.ID || user.Call.StaticCallee != target {
+			return false
+		}
+		if user.Operation != IROpCall && user.Operation != IROpGo && user.Operation != IROpDefer {
+			return false
+		}
+	}
+	return true
+}
+
+func asyncHasControlFlowCycle(blocks []*BlockIR) bool {
+	state := make(map[*BlockIR]uint8, len(blocks))
+	var visit func(*BlockIR) bool
+	visit = func(block *BlockIR) bool {
+		if state[block] == 1 {
+			return true
+		}
+		if state[block] == 2 {
+			return false
+		}
+		state[block] = 1
+		for _, successor := range block.Successors {
+			if visit(successor) {
+				return true
+			}
+		}
+		state[block] = 2
+		return false
+	}
+	for _, block := range blocks {
+		if state[block] == 0 && visit(block) {
+			return true
+		}
+	}
+	return false
+}
+
+func compileAfterFuncSiteIR(call *InstructionIR, parent *FunctionIR, index int, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec, packageSources sourcePackageMap, ruraqPackagePath string) (*asyncSite, error) {
+	if call == nil || call.Call == nil || parent == nil || len(call.Call.Args) != 2 {
+		return nil, FormatError("time.AfterFunc requires a duration and one callback")
+	}
+	if err := validateAfterFuncResultDiscardedIR(parent, call); err != nil {
+		return nil, err
+	}
+	delay := parent.Value(call.Call.Args[0])
+	if delay == nil || !delay.IsConst() || delay.Const == nil {
+		return nil, FormatError("time.AfterFunc duration must be a constant nanosecond value")
+	}
+	delayNanos, representable := constant.Int64Val(delay.Const)
+	if !representable {
+		return nil, FormatError("time.AfterFunc duration must fit in int64 nanoseconds")
+	}
+	if delayNanos < 0 {
+		delayNanos = 0
+	}
+	target, closure, ok := asyncStaticFunctionArgument(parent, call.Call.Args[1])
+	if !ok || closure != nil && len(asyncClosureBindings(closure)) != 0 || target == nil || target.Signature == nil {
+		return nil, FormatError("time.AfterFunc callback must be one statically known function with no captures")
+	}
+	if target.PkgPath == ruraqPackagePath || target.Signature.Recv() != nil || target.Signature.Variadic() ||
+		typeContainsTypeParam(target.Signature, make(map[types.Type]bool)) ||
+		target.Signature.Params().Len() != 0 || target.Signature.Results().Len() != 0 {
+		return nil, FormatError("time.AfterFunc callback must be a non-generic Go function with no arguments or results")
+	}
+	if len(target.FreeVars) != 0 || target.Syntax == nil || len(target.Blocks) == 0 {
+		return nil, FormatError("time.AfterFunc callback must have a source body and no closure captures")
+	}
+	if asyncFunctionHasNestedLaunchIR(target) {
+		return nil, FormatError("an asynchronous callback cannot schedule nested asynchronous work")
+	}
+	site := &asyncSite{
+		Kind:           asyncTimerSite,
+		timerCallIR:    call,
+		ParentIR:       parent,
+		TargetIR:       target,
+		DelayNanos:     delayNanos,
+		CallbackSymbol: fmt.Sprintf("ruraq_async_cb_%04x", index),
+		ValueSize:      alignTo(asyncPayloadOffset, 8),
+	}
+	if err := addAsyncMap(site, resources, mapSpecs, packageSources, ruraqPackagePath); err != nil {
+		return nil, err
+	}
+	return site, nil
+}
+
+func asyncStaticFunctionArgument(parent *FunctionIR, id ValueID) (*FunctionIR, *InstructionIR, bool) {
+	value := parent.Value(id)
+	if value == nil {
+		return nil, nil, false
+	}
+	if value.Def != nil && value.Def.Operation == IROpMakeClosure {
+		target, closure, err := asyncLaunchTargetIR(parent, &CallCommonIR{Value: id})
+		return target, closure, err == nil
+	}
+	if value.Kind == ValFunc && value.Callee != nil {
+		return value.Callee, nil, true
+	}
+	return nil, nil, false
+}
+
+func validateAfterFuncResultDiscardedIR(function *FunctionIR, call *InstructionIR) error {
+	if function == nil || call == nil {
+		return FormatError("time.AfterFunc call is unavailable")
+	}
+	if call.ID == NoValue {
+		return nil
+	}
+	value := function.Value(call.ID)
+	if value == nil {
+		return FormatError("time.AfterFunc result has no IR value")
+	}
+	if len(value.Users) != 0 {
+		return FormatError("time.AfterFunc timer result must be discarded until timer lifecycle operations are supported")
+	}
+	return nil
+}
+
+func asyncFunctionHasNestedLaunchIR(function *FunctionIR) bool {
+	if function == nil {
+		return false
+	}
+	for _, block := range function.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction.Operation == IROpGo || instruction.Operation == IROpCall && instruction.Call != nil && isTimeAfterFuncCallIR(function, instruction.Call) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTimeAfterFuncCallIR(function *FunctionIR, call *CallCommonIR) bool {
+	if call == nil {
+		return false
+	}
+	external := call.StaticExt
+	if external == nil && function != nil {
+		if value := function.Value(call.Value); value != nil {
+			external = value.ExtFunc
+		}
+	}
+	return isTimeAfterFuncExternal(external)
+}
+
+func validateAsyncBTFABIIR(module *ModuleIR, entry *FunctionIR, packageSources sourcePackageMap, sourcePackagePath string) error {
+	if module == nil {
+		return FormatError("ruraq: asynchronous work requires BTF-compatible source function signatures")
+	}
+	for _, function := range module.Functions {
+		if function == nil || function.Signature == nil {
+			return FormatError("ruraq: asynchronous work requires BTF-compatible source function signatures")
+		}
+		pkg := asyncSourcePackage(function, packageSources)
+		if pkg == nil {
+			return FormatError("ruraq: source package for %s is unavailable", asyncQualifiedFunction(function))
+		}
+		signature := function.Signature
+		if signature.Recv() != nil && !asyncBTFValueType(signature.Recv().Type()) {
+			return sourceError(pkg.Fset, function.Pos, "asynchronous entries require BTF-compatible scalar method receivers")
+		}
+		for index, parameterID := range function.Params {
+			parameter := function.Value(parameterID)
+			if function == entry && parameter != nil && isContextPointerType(parameter.Type, sourcePackagePath) {
+				continue
+			}
+			if parameter == nil || !asyncBTFValueType(parameter.Type) {
+				return FormatError("ruraq: asynchronous work cannot preserve BPF function metadata for %s parameter %d of type %s", asyncQualifiedFunction(function), index+1, signature.Params().At(index).Type())
+			}
+		}
+		if signature.Results().Len() > 1 || signature.Results().Len() == 1 && !isScalar(signature.Results().At(0).Type()) {
+			return FormatError("ruraq: asynchronous work cannot preserve BPF function metadata for the result of %s", asyncQualifiedFunction(function))
+		}
+		for _, freeVarID := range function.FreeVars {
+			freevar := function.Value(freeVarID)
+			if freevar == nil || !asyncBTFValueType(freevar.Type) {
+				return sourceError(pkg.Fset, function.Pos, "asynchronous closure requires BTF-compatible scalar captures")
+			}
+		}
+	}
+	return nil
+}
+
+func asyncBTFValueType(typ types.Type) bool {
+	if isScalar(typ) {
+		return true
+	}
+	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
+	return ok && isScalar(pointer.Elem())
+}
+
+func validateAsyncCaptureIR(allocation *ValueIR, launch *InstructionIR) error {
+	if allocation == nil || allocation.Def == nil || allocation.Def.Operation != IROpAlloc || launch == nil {
+		return FormatError("asynchronous closure capture has no provable local storage")
+	}
+	launchIndex := instructionIndexIR(launch)
+	if launchIndex < 0 {
+		return FormatError("asynchronous closure launch has no source block")
+	}
+	for _, user := range allocation.Users {
+		switch user.Operation {
+		case IROpMakeClosure:
+			continue
+		case IROpUnOp:
+			if user.Token != token.MUL || len(user.Args) == 0 || user.Args[0] != allocation.ID || !isScalar(user.Type) {
+				return FormatError("asynchronous closure capture must be read as one scalar value")
+			}
+		case IROpStore:
+			if len(user.Args) < 2 || user.Args[0] != allocation.ID || !isScalar(valueType(allocation.Function, user.Args[1])) {
+				return FormatError("asynchronous closure capture cannot be used as mutable or aggregate storage")
+			}
+			if user.Block != launch.Block || instructionIndexIR(user) >= launchIndex {
+				return FormatError("asynchronous closure capture is written outside the launch's straight-line block")
+			}
+		default:
+			return FormatError("asynchronous closure capture escapes its launch or has an unsupported use")
+		}
+	}
+	return nil
+}
+
+func validateAsyncClosureReadOnlyIR(function *FunctionIR) error {
+	if function == nil {
+		return nil
+	}
+	freeVars := make(map[ValueID]bool, len(function.FreeVars))
+	for _, id := range function.FreeVars {
+		freeVars[id] = true
+	}
+	for _, block := range function.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction.Operation == IROpStore && len(instruction.Args) > 0 && freeVars[instruction.Args[0]] {
+				return FormatError("asynchronous closure captures must be read-only")
+			}
+		}
+	}
+	return nil
+}
+
+func instructionIndexIR(instruction *InstructionIR) int {
+	if instruction == nil || instruction.Block == nil {
+		return -1
+	}
+	for index, candidate := range instruction.Block.Instructions {
+		if candidate == instruction {
+			return index
+		}
+	}
+	return -1
+}
+
+func valueType(function *FunctionIR, id ValueID) types.Type {
+	if function != nil {
+		if value := function.Value(id); value != nil {
+			return value.Type
+		}
+	}
+	return nil
+}
+
+func addAsyncMap(site *asyncSite, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec, packageSources sourcePackageMap, sourcePackagePath string) error {
+	index := len(resources) + len(site.CallbackSymbol)
+	for {
+		name := fmt.Sprintf("%s%08x", asyncMapNamePrefix, index)
+		if _, exists := resources[name]; !exists {
+			site.MapName = name
+			break
+		}
+		index++
+	}
+	if len(site.MapName) > 15 {
+		return FormatError("generated asynchronous map name exceeds the kernel's 15-byte limit")
+	}
+	keyType := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
+	valueType, err := asyncMapValueBTF(site, packageSources, sourcePackagePath)
+	if err != nil {
+		return err
+	}
+	resource := mapResource{
+		Name:       site.MapName,
+		Kind:       ebpf.Array,
+		KeyType:    types.Typ[types.Uint32],
+		ValueType:  nil,
+		KeySize:    4,
+		ValueSize:  site.ValueSize,
+		MaxEntries: asyncWorkItemCount,
+		KeyBTF:     keyType,
+		ValueBTF:   valueType,
+	}
+	site.MapResource = resource
+	site.ValueType = valueType
+	site.mapSpec = &ebpf.MapSpec{
+		Name:       site.MapName,
+		Type:       ebpf.Array,
+		KeySize:    4,
+		ValueSize:  uint32(site.ValueSize),
+		MaxEntries: asyncWorkItemCount,
+		Key:        keyType,
+		Value:      valueType,
+	}
+	resources[site.MapName] = resource
+	mapSpecs[site.MapName] = site.mapSpec
+	return nil
+}
+
+func asyncMapValueBTF(site *asyncSite, packageSources sourcePackageMap, sourcePackagePath string) (*btf.Struct, error) {
+	uint64Type := &btf.Int{Name: "uint64", Size: 8, Encoding: btf.Unsigned}
+	intType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	stateType := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
+	specialTypeName := bpfWQCallbackStruct
+	specialFieldName := "work"
+	if site.Kind == asyncTimerSite {
+		specialTypeName = "bpf_timer"
+		specialFieldName = "timer"
+	}
+	specialType := &btf.Struct{
+		Name: specialTypeName,
+		Size: 16,
+		Members: []btf.Member{{
+			Name:   "__opaque",
+			Type:   &btf.Array{Index: intType, Type: uint64Type, Nelems: 2},
+			Offset: 0,
+		}},
+	}
+	members := []btf.Member{
+		{Name: specialFieldName, Type: specialType, Offset: 0},
+		{Name: "state", Type: stateType, Offset: btf.Bits(asyncStateOffset * 8)},
+		{Name: "_reserved", Type: stateType, Offset: btf.Bits((asyncStateOffset + 4) * 8)},
+	}
+	for index, argument := range site.Arguments {
+		pkg := asyncSourcePackage(site.ParentIR, packageSources)
+		argumentType, err := btfTypeForGo(argument.Typ, sourcePackagePath, pkg.TypesSizes)
+		if err != nil {
+			return nil, WrapError("asynchronous argument type", err)
+		}
+		members = append(members, btf.Member{
+			Name:   fmt.Sprintf("arg_%d", index),
+			Type:   argumentType,
+			Offset: btf.Bits(uint32(argument.Offset) * 8),
+		})
+	}
+	return &btf.Struct{Name: fmt.Sprintf("%s%s", asyncMapValuePrefix, site.MapName), Size: uint32(site.ValueSize), Members: members}, nil
+}
+
+func asyncCallbackMetadata(site *asyncSite) *btf.Func {
+	intType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	keyType := intType
+	valueType := &btf.Pointer{Target: &btf.Void{}}
+	if site.Kind == asyncTimerSite {
+		keyType = &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
+		valueType = &btf.Pointer{Target: site.ValueType}
+	}
+	voidPointer := &btf.Pointer{Target: &btf.Void{}}
+	return &btf.Func{
+		Name:    site.CallbackSymbol,
+		Linkage: btf.StaticFunc,
+		Type: &btf.FuncProto{
+			Return: intType,
+			Params: []btf.FuncParam{
+				{Name: bpfWQCallbackMapArg, Type: voidPointer},
+				{Name: bpfWQCallbackKeyArg, Type: &btf.Pointer{Target: keyType}},
+				{Name: bpfWQCallbackValueArg, Type: valueType},
+			},
+		},
+	}
+}
+
+func asyncKfuncBTFTypes(async *asyncCompilation) []btf.Type {
+	if async == nil || len(async.Sites) == 0 {
+		return nil
+	}
+	usesWorkqueues := false
+	for _, site := range async.Sites {
+		if site.Kind == asyncWorkqueueSite {
+			usesWorkqueues = true
+			break
+		}
+	}
+	if !usesWorkqueues {
+		return nil
+	}
+	var types []btf.Type
+	for _, function := range workqueueKfuncMetadata() {
+		types = append(types, function)
+	}
+	return types
+}
+
+func workqueueKfuncMetadata() []*btf.Func {
+	intType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	uintType := &btf.Int{Name: "unsigned int", Size: 4, Encoding: btf.Unsigned}
+	uint64Type := &btf.Int{Name: "unsigned long long", Size: 8, Encoding: btf.Unsigned}
+	wqType := &btf.Struct{Name: bpfWQCallbackStruct, Size: 16, Members: []btf.Member{{
+		Name: "__opaque", Type: &btf.Array{Index: intType, Type: uint64Type, Nelems: 2}, Offset: 0,
+	}}}
+	voidPointer := &btf.Pointer{Target: &btf.Void{}}
+	callbackProto := &btf.FuncProto{
+		Return: intType,
+		Params: []btf.FuncParam{
+			{Name: "map", Type: voidPointer},
+			{Name: "key", Type: &btf.Pointer{Target: intType}},
+			{Name: "value", Type: voidPointer},
+		},
+	}
+	return []*btf.Func{
+		{Name: bpfWQInitKfunc, Linkage: btf.ExternFunc, Type: &btf.FuncProto{Return: intType, Params: []btf.FuncParam{
+			{Name: "wq", Type: &btf.Pointer{Target: wqType}},
+			{Name: "p__const_map", Type: voidPointer},
+			{Name: "flags", Type: uintType},
+		}}},
+		{Name: bpfWQSetCallbackKfunc, Linkage: btf.ExternFunc, Type: &btf.FuncProto{Return: intType, Params: []btf.FuncParam{
+			{Name: "wq", Type: &btf.Pointer{Target: wqType}},
+			{Name: "callback_fn", Type: &btf.Pointer{Target: callbackProto}},
+			{Name: "flags", Type: uintType},
+		}}},
+		{Name: bpfWQStartKfunc, Linkage: btf.ExternFunc, Type: &btf.FuncProto{Return: intType, Params: []btf.FuncParam{
+			{Name: "wq", Type: &btf.Pointer{Target: wqType}},
+			{Name: "flags", Type: uintType},
+		}}},
+		// The older implementation symbol exposes the injected argument in
+		// BTF. Linux 7.3 strips it from the public callback prototype.
+		{Name: bpfWQSetCallbackImpl, Linkage: btf.ExternFunc, Type: &btf.FuncProto{Return: intType, Params: []btf.FuncParam{
+			{Name: "wq", Type: &btf.Pointer{Target: wqType}},
+			{Name: "callback_fn", Type: &btf.Pointer{Target: callbackProto}},
+			{Name: "flags", Type: uintType},
+			{Name: "aux", Type: voidPointer},
+		}}},
+	}
+}
+
+type asyncKfuncIDs struct {
+	Init            btf.TypeID
+	SetCallback     btf.TypeID
+	setCallbackName string
+	Start           btf.TypeID
+}
+
+func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
+	lookup := func(name string) (btf.TypeID, error) {
+		var function *btf.Func
+		if err := kernelTypes.TypeByName(name, &function); err != nil {
+			return 0, WrapError(fmt.Sprintf("look up %s", name), err)
+		}
+		return kernelTypes.TypeID(function)
+	}
+	initID, err := lookup(bpfWQInitKfunc)
+	if err != nil {
+		return asyncKfuncIDs{}, err
+	}
+	setCallbackName := bpfWQSetCallbackKfunc
+	setCallbackID, err := lookup(setCallbackName)
+	if errors.Is(err, btf.ErrNotFound) {
+		setCallbackName = bpfWQSetCallbackImpl
+		setCallbackID, err = lookup(setCallbackName)
+	}
+	if err != nil {
+		return asyncKfuncIDs{}, err
+	}
+	startID, err := lookup(bpfWQStartKfunc)
+	if err != nil {
+		return asyncKfuncIDs{}, err
+	}
+	return asyncKfuncIDs{Init: initID, SetCallback: setCallbackID, setCallbackName: setCallbackName, Start: startID}, nil
+}
+
+func resolveTimeOperationExternal(function *ExternalFunc) (string, bool) {
+	if function == nil || function.PkgPath != "time" {
+		return "", false
+	}
+	name := function.Name
+	if function.Object != nil {
+		name = function.Object.Name()
+	}
+	signature := function.Signature
+	if signature == nil {
+		return "", false
+	}
+	if receiver := signature.Recv(); receiver != nil {
+		typ := types.Unalias(receiver.Type())
+		if pointer, ok := typ.(*types.Pointer); ok {
+			typ = types.Unalias(pointer.Elem())
+		}
+		named, ok := typ.(*types.Named)
+		if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "time" {
+			return "", false
+		}
+		switch named.Obj().Name() {
+		case "Time":
+			switch name {
+			case "Unix", "UnixNano", "UnixMicro", "Year", "Month", "Day", "Hour", "Minute", "Second", "Format", "UTC", "Local", "In":
+				return "time.Time." + name + " requires wall-clock calendar semantics; eBPF provides monotonic uptime only", true
+			}
+		case "Timer":
+			switch name {
+			case "Stop", "Reset":
+				return "time.Timer." + name + " requires Go timer lifecycle and in-flight callback semantics", true
+			}
+		case "Ticker":
+			if name == "Stop" {
+				return "time.Ticker.Stop requires Go timer lifecycle semantics", true
+			}
+		}
+		return "", false
+	}
+
+	switch name {
+	case "AfterFunc":
+		return "time.AfterFunc requires independent persistent timer storage and Go timer lifecycle semantics", true
+	case "After", "Tick", "NewTimer", "NewTicker":
+		return "time." + name + " requires Go runtime timer and channel semantics", true
+	case "Sleep":
+		return "time.Sleep requires goroutine suspension", true
+	default:
+		return "", false
+	}
+}
+
+func isTimeAfterFuncExternal(function *ExternalFunc) bool {
+	return function != nil && function.PkgPath == "time" && function.Name == "AfterFunc"
+}
+
+// Exported concurrency (channels, select, workqueues, timers) API for root package internal.
+type (
+	ChannelCompilation   = channelCompilation
+	ChannelResource      = channelResource
+	LocalChannelResource = localChannelResource
+	ChannelSelect        = channelSelect
+	ChannelCase          = channelCase
+	ChannelResolution    = channelResolution
+	AsyncCompilation     = asyncCompilation
+	AsyncSite            = asyncSite
+	AsyncKfuncIDs        = asyncKfuncIDs
+)
+
+const (
+	AsyncWorkItemCount         = asyncWorkItemCount
+	AsyncStateOffset           = asyncStateOffset
+	AsyncStateUninitialized    = asyncStateUninitialized
+	AsyncStateInitializing     = asyncStateInitializing
+	AsyncStateIdle             = asyncStateIdle
+	AsyncStateBusy             = asyncStateBusy
+	AsyncStateDead             = asyncStateDead
+	AsyncTimerSite             = asyncTimerSite
+	BPFResLockKfunc            = bpfResLockKfunc
+	BPFResUnlockKfunc          = bpfResUnlockKfunc
+	BPFWQInitKfunc             = bpfWQInitKfunc
+	BPFWQSetCallbackKfunc      = bpfWQSetCallbackKfunc
+	BPFWQSetCallbackImpl       = bpfWQSetCallbackImpl
+	BPFWQStartKfunc            = bpfWQStartKfunc
+	ChannelHeadOffset          = channelHeadOffset
+	ChannelTailOffset          = channelTailOffset
+	ChannelCountOffset         = channelCountOffset
+	ChannelSlotsOffset         = channelSlotsOffset
+	LocalChannelClosedOffset   = localChannelClosedOffset
+	LocalChannelCapacityOffset = localChannelCapacityOffset
+	LocalChannelSlotsOffset    = localChannelSlotsOffset
+	MaxChannelBufferBytes      = maxChannelBufferBytes
+	MaxChannelDiagnostics      = maxChannelDiagnostics
+	ChannelDiagnosticsMap      = channelDiagnosticsMap
+	ChannelMapReadOnlyUser     = channelMapReadOnlyUser
+	BPFResSpinLockTypeName     = bpfResSpinLockTypeName
+	AsyncMapNamePrefix         = asyncMapNamePrefix
+	AsyncPayloadOffset         = asyncPayloadOffset
+)
+
+func CompileChannelsIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec, analyses map[*FunctionIR]*functionAnalysis, persistent *persistentResourcePlan) (*channelCompilation, error) {
+	return compileChannelsIR(module, packageSources, ruraqPackagePath, programType, resources, mapSpecs, analyses, persistent)
+}
+func CompileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
+	return compileAsyncSitesIR(module, packageSources, ruraqPackagePath, programType, resources, mapSpecs)
+}
+func IsChannelType(typ types.Type) bool { return isChannelType(typ) }
+func ChannelResolutionCapacity(resolution channelResolution) uint32 {
+	return channelResolutionCapacity(resolution)
+}
+func ChannelResolutionElement(resolution channelResolution) (types.Type, int, int) {
+	return channelResolutionElement(resolution)
+}
+func SelectionHasBufferedChannel(selection channelSelect) bool {
+	return selectionHasBufferedChannel(selection)
+}
+func SelectionHasPersistentChannel(selection channelSelect) bool {
+	return selectionHasPersistentChannel(selection)
+}
+func ChannelKfuncBTFTypes(channels *channelCompilation) []btf.Type {
+	return channelKfuncBTFTypes(channels)
+}
+func ValidateAsyncBTFABIIR(module *ModuleIR, entry *FunctionIR, packageSources sourcePackageMap, sourcePackagePath string) error {
+	return validateAsyncBTFABIIR(module, entry, packageSources, sourcePackagePath)
+}
+func AsyncKfuncBTFTypes(async *asyncCompilation) []btf.Type { return asyncKfuncBTFTypes(async) }
+func AsyncCallbackMetadata(site *asyncSite) *btf.Func       { return asyncCallbackMetadata(site) }
+func WorkqueueKfuncMetadata() []*btf.Func                   { return workqueueKfuncMetadata() }
+func ResolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
+	return resolveAsyncKfuncIDs(kernelTypes)
+}
+func AsyncQualifiedFunction(function *FunctionIR) string { return asyncQualifiedFunction(function) }
+func AsyncLaunchTargetIR(parent *FunctionIR, call *CallCommonIR) (*FunctionIR, *InstructionIR, error) {
+	return asyncLaunchTargetIR(parent, call)
+}
+func AsyncClosureBindings(closure *InstructionIR) []ValueID { return asyncClosureBindings(closure) }
+func SupportedAsyncClosureIR(parent *FunctionIR, closure *InstructionIR, target *FunctionIR) bool {
+	return supportedAsyncClosureIR(parent, closure, target)
+}
+func AsyncStaticFunctionArgument(parent *FunctionIR, id ValueID) (*FunctionIR, *InstructionIR, bool) {
+	return asyncStaticFunctionArgument(parent, id)
+}
+func IsTimeAfterFuncCallIR(function *FunctionIR, call *CallCommonIR) bool {
+	return isTimeAfterFuncCallIR(function, call)
+}
+func ResolveTimeOperationExternal(function *ExternalFunc) (string, bool) {
+	return resolveTimeOperationExternal(function)
+}
+func IsTimeAfterFuncExternal(function *ExternalFunc) bool { return isTimeAfterFuncExternal(function) }

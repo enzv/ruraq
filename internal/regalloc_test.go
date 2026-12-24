@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf/asm"
+
+	"ruraq.dev/internal/check"
 )
 
 func TestSelectResultsShareLoweringDefinitionPosition(t *testing.T) {
@@ -138,10 +140,10 @@ func TestAllocateScalarsTracksImplicitPacketRootAndClosureCaptures(t *testing.T)
 	rebuildValueUsersIR(function)
 
 	analysis := &functionAnalysis{
-		packetsIR: map[ValueID]packetViewIR{
-			pkt.ID: {root: pkt.ID, start: 0, end: -1},
-			sub.ID: {root: pkt.ID, start: 0, end: 4},
-			idx.ID: {root: pkt.ID, start: 3, end: 4},
+		PacketsIR: map[ValueID]check.PacketView{
+			pkt.ID: {Root: pkt.ID, Start: 0, End: -1},
+			sub.ID: {Root: pkt.ID, Start: 0, End: 4},
+			idx.ID: {Root: pkt.ID, Start: 3, End: 4},
 		},
 	}
 

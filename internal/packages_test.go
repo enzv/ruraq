@@ -37,12 +37,12 @@ func TestMergeCompileMapsChecksChannelIdentity(t *testing.T) {
 			},
 		}, map[string]mapResource{
 			name: {
-				name:            name,
-				kind:            ebpf.Array,
-				keySize:         4,
-				valueSize:       16,
-				maxEntries:      1,
-				channelIdentity: identity,
+				Name:            name,
+				Kind:            ebpf.Array,
+				KeySize:         4,
+				ValueSize:       16,
+				MaxEntries:      1,
+				ChannelIdentity: identity,
 			},
 		}
 	}
@@ -102,12 +102,12 @@ func TestMergeCompileMapsChecksChannelDiagnosticIdentity(t *testing.T) {
 			},
 		}, map[string]mapResource{
 			name: {
-				name:                   name,
-				kind:                   ebpf.Hash,
-				keySize:                4,
-				valueSize:              4,
-				maxEntries:             maxChannelDiagnostics,
-				channelDiagnosticSites: sites,
+				Name:                   name,
+				Kind:                   ebpf.Hash,
+				KeySize:                4,
+				ValueSize:              4,
+				MaxEntries:             maxChannelDiagnostics,
+				ChannelDiagnosticSites: sites,
 			},
 		}
 	}
@@ -118,7 +118,7 @@ func TestMergeCompileMapsChecksChannelDiagnosticIdentity(t *testing.T) {
 		if err := mergeCompileMaps(firstSpecs, firstResources, secondSpecs, secondResources); err != nil {
 			t.Fatalf("merge diagnostic map: %v", err)
 		}
-		if got := len(firstResources[channelDiagnosticsMap].channelDiagnosticSites); got != 2 {
+		if got := len(firstResources[channelDiagnosticsMap].ChannelDiagnosticSites); got != 2 {
 			t.Fatalf("merged diagnostic sites = %d, want 2", got)
 		}
 	})
@@ -729,8 +729,8 @@ func TestCompileImportedMapUsesLoadedPackageSizesAndLayout(t *testing.T) {
 		t.Fatalf("layoutEvent underlying type = %T, want struct", eventType.Underlying())
 	}
 	expectedSize := policy.TypesSizes.Sizeof(eventType)
-	if resource.valueSize != int(expectedSize) {
-		t.Fatalf("ring buffer event size = %d, want loaded package size %d", resource.valueSize, expectedSize)
+	if resource.ValueSize != int(expectedSize) {
+		t.Fatalf("ring buffer event size = %d, want loaded package size %d", resource.ValueSize, expectedSize)
 	}
 	fields := make([]*types.Var, structure.NumFields())
 	for index := range fields {

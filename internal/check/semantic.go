@@ -67,7 +67,7 @@
 //	func shiftSigned(x uint32, n int) uint32 {
 //		return x << n // invalid: signed shift count
 //	}
-package internal
+package check
 
 import (
 	"errors"
@@ -258,7 +258,7 @@ func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources 
 	if function == nil || len(blocks) == 0 {
 		return nil
 	}
-	if !supportsMapSpinLock(contract.kind) {
+	if !supportsMapSpinLock(contract.Kind) {
 		for _, block := range blocks {
 			for _, instruction := range block.Instructions {
 				if (instruction.Operation == IROpCall || instruction.Operation == IROpDefer) && instruction.Call != nil {
@@ -293,8 +293,8 @@ func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources 
 					}
 					receiver := instruction.Call.Args[0]
 					resource := spinLockReceiverResourceIR(function, receiver, instruction, resources, packagePath, analysis)
-					if resource == nil || resource.kind != ebpf.Hash && resource.kind != ebpf.Array ||
-						syncMutexFieldCount(resource.valueType, make(map[types.Type]bool)) != 1 {
+					if resource == nil || resource.Kind != ebpf.Hash && resource.Kind != ebpf.Array ||
+						syncMutexFieldCount(resource.ValueType, make(map[types.Type]bool)) != 1 {
 						return wrapSemanticError(fset, instruction.Position, rejectTarget, FormatError("sync.Mutex requires a pointer to a supported map value containing exactly one lock"))
 					}
 					switch operation {
@@ -337,23 +337,23 @@ func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources 
 					continue
 				}
 				address := function.Value(instruction.Args[0])
-				pointer, proven := analysis.pointerAtIR(address, instruction)
-				if !proven || pointer.kind != pointerMapValue || pointer.mapGlobal == nil {
+				pointer, proven := analysis.PointerAtIR(address, instruction)
+				if !proven || pointer.Kind != pointerMapValue || pointer.MapGlobal == nil {
 					continue
 				}
-				resource, supported := resources[pointer.mapGlobal.Name]
-				if !supported || syncMutexFieldCount(resource.valueType, make(map[types.Type]bool)) == 0 {
+				resource, supported := resources[pointer.MapGlobal.Name]
+				if !supported || syncMutexFieldCount(resource.ValueType, make(map[types.Type]bool)) == 0 {
 					continue
 				}
-				if pointer.offset.min != nil && pointer.offset.max != nil && pointer.offset.min.Cmp(pointer.offset.max) == 0 {
-					for _, lockOffset := range syncMutexFieldOffsets(resource.valueType, analysis.sizes) {
-						if pointer.offset.min.Int64() == lockOffset {
+				if pointer.Offset.Min != nil && pointer.Offset.Max != nil && pointer.Offset.Min.Cmp(pointer.Offset.Max) == 0 {
+					for _, lockOffset := range syncMutexFieldOffsets(resource.ValueType, analysis.Sizes) {
+						if pointer.Offset.Min.Int64() == lockOffset {
 							return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("BPF spin-lock state cannot be written by Go code"))
 						}
 					}
 				}
-				lockPointer, lockKnown := analysis.pointerAtIR(function.Value(state.receiver), instruction)
-				if !state.locked || !lockKnown || pointer.origin != lockPointer.origin {
+				lockPointer, lockKnown := analysis.PointerAtIR(function.Value(state.receiver), instruction)
+				if !state.locked || !lockKnown || pointer.Origin != lockPointer.Origin {
 					return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("map value fields with sync.Mutex must be updated while holding that value's lock"))
 				}
 			case IROpUnOp:
@@ -432,8 +432,8 @@ func sameSpinLockReceiverIR(function *FunctionIR, left, right ValueID) bool {
 
 func spinLockReceiverResourceIR(function *FunctionIR, receiver ValueID, instruction *InstructionIR, resources map[string]mapResource, packagePath string, analysis *functionAnalysis) *mapResource {
 	if analysis != nil {
-		if pointer, proven := analysis.pointerAtIR(function.Value(receiver), instruction); proven && pointer.kind == pointerMapValue && pointer.mapGlobal != nil {
-			if resource, ok := resources[pointer.mapGlobal.Name]; ok {
+		if pointer, proven := analysis.PointerAtIR(function.Value(receiver), instruction); proven && pointer.Kind == pointerMapValue && pointer.MapGlobal != nil {
+			if resource, ok := resources[pointer.MapGlobal.Name]; ok {
 				return &resource
 			}
 		}
@@ -481,7 +481,7 @@ func semanticDeferredCallsForAnalysisIR(function *FunctionIR, analysis *function
 	}
 	blocks := reachableBlocksIR(function)
 	if unwind, ok := planExplicitPanicRecoveryIR(function, blocks); ok {
-		return unwind.defers, true
+		return unwind.Defers, true
 	}
 	if deferred, ok := deferredCallsForBlocksIR(function, blocks); ok {
 		return deferred, true
@@ -604,47 +604,47 @@ func functionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, 
 		channels = channelPlans[0]
 	}
 	if channels != nil {
-		for send, resolution := range channels.panicSendsIR {
-			if !resolution.ok || send == nil || send.Block == nil || send.Block.Function != function {
+		for send, resolution := range channels.PanicSendsIR {
+			if !resolution.Ok || send == nil || send.Block == nil || send.Block.Function != function {
 				continue
 			}
 			unwind, ok := planClosedChannelSendRecoveryIR(function, function.Blocks, send)
 			if ok {
 				add(ProofPanicRecovery, send.Position, "recovered send to closed local channel",
-					fmt.Sprintf("the linear channel proof establishes a closed-channel panic, then %d LIFO defers update one named scalar result and the last direct defer discards recover's payload", len(unwind.defers)),
+					fmt.Sprintf("the linear channel proof establishes a closed-channel panic, then %d LIFO defers update one named scalar result and the last direct defer discards recover's payload", len(unwind.Defers)),
 					"Go channel panic/recovery lowering")
 			}
 		}
 	}
 	if unwind, ok := planExplicitPanicRecoveryIR(function, function.Blocks); ok {
-		add(ProofPanicRecovery, unwind.panic.Position, "recovered explicit panic",
-			fmt.Sprintf("one constant panic is recovered by a direct deferred closure after %d LIFO defers update one named scalar result; the payload is discarded", len(unwind.defers)),
+		add(ProofPanicRecovery, unwind.Panic.Position, "recovered explicit panic",
+			fmt.Sprintf("one constant panic is recovered by a direct deferred closure after %d LIFO defers update one named scalar result; the payload is discarded", len(unwind.Defers)),
 			"Go panic/recovery lowering")
 	}
 	if parent := function.Parent; parent != nil {
-		if unwind, ok := planExplicitPanicRecoveryIR(parent, parent.Blocks); ok && unwind.recover != nil && unwind.recover.Block != nil && unwind.recover.Block.Function == function {
-			add(ProofPanicRecovery, unwind.recover.Position, "direct deferred recover",
+		if unwind, ok := planExplicitPanicRecoveryIR(parent, parent.Blocks); ok && unwind.Recover != nil && unwind.Recover.Block != nil && unwind.Recover.Block.Function == function {
+			add(ProofPanicRecovery, unwind.Recover.Position, "direct deferred recover",
 				"recover is called directly by the last registered closure in the proven explicit-panic defer stack, and its payload is discarded",
 				"Go panic/recovery lowering")
 		}
 		if channels != nil {
-			for send, resolution := range channels.panicSendsIR {
-				if !resolution.ok || send == nil || send.Block == nil || send.Block.Function != parent {
+			for send, resolution := range channels.PanicSendsIR {
+				if !resolution.Ok || send == nil || send.Block == nil || send.Block.Function != parent {
 					continue
 				}
 				unwind, ok := planClosedChannelSendRecoveryIR(parent, parent.Blocks, send)
-				if ok && unwind.recover != nil && unwind.recover.Block != nil && unwind.recover.Block.Function == function {
-					add(ProofPanicRecovery, unwind.recover.Position, "direct deferred recover",
+				if ok && unwind.Recover != nil && unwind.Recover.Block != nil && unwind.Recover.Block.Function == function {
+					add(ProofPanicRecovery, unwind.Recover.Position, "direct deferred recover",
 						"recover is called directly by the last registered closure in the proven closed-channel send defer stack, and its payload is discarded",
 						"Go channel panic/recovery lowering")
 				}
 			}
 		}
 	}
-	for deferred, plan := range analysis.deferLoopPlansIR {
+	for deferred, plan := range analysis.DeferLoopPlansIR {
 		if deferred != nil && deferred.Block != nil && deferred.Block.Function == function {
 			add(ProofRepeatedDeferBound, deferred.Position, "repeated defer stack",
-				fmt.Sprintf("one scalar packet-store defer executes at most %d times and has independent saved arguments per invocation", plan.maxCalls),
+				fmt.Sprintf("one scalar packet-store defer executes at most %d times and has independent saved arguments per invocation", plan.MaxCalls),
 				"BPF verifier memory model")
 		}
 	}
@@ -653,47 +653,47 @@ func functionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, 
 		if parameter == nil {
 			continue
 		}
-		if proof, ok := analysis.parameterSliceProofsIR[parameter]; ok {
-			add(ProofMemoryRange, parameter.Pos, "slice parameter backing", fmt.Sprintf("all reachable call sites provide a fixed backing with capacity at most %d elements", proof.capacityUpper), "BPF verifier memory model")
+		if proof, ok := analysis.ParameterSliceProofsIR[parameter]; ok {
+			add(ProofMemoryRange, parameter.Pos, "slice parameter backing", fmt.Sprintf("all reachable call sites provide a fixed backing with capacity at most %d elements", proof.CapacityUpper), "BPF verifier memory model")
 		}
-		if bound, ok := analysis.parameterStringBoundsIR[id]; ok {
+		if bound, ok := analysis.ParameterStringBoundsIR[id]; ok {
 			add(ProofMemoryRange, parameter.Pos, "string parameter byte length", fmt.Sprintf("all reachable call sites provide a string of at most %d bytes", bound), "BPF verifier memory model")
 		}
 	}
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
-			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+			if instruction == nil || analysis.OmittedRangeInstrsIR[instruction] {
 				continue
 			}
 			switch instruction.Operation {
 			case IROpMakeSlice:
-				if capacity, ok := analysis.makeSliceBoundsIR[instruction]; ok {
+				if capacity, ok := analysis.MakeSliceBoundsIR[instruction]; ok {
 					add(ProofMemoryRange, instruction.Position, "slice allocation bounds", fmt.Sprintf("local slice backing is bounded to %d elements", capacity), "BPF verifier memory model")
 				}
 			case IROpSlice:
-				if proof, ok := analysis.dynamicSliceBoundsIR[instruction]; ok {
-					add(ProofMemoryRange, instruction.Position, "dynamic slice bounds", fmt.Sprintf("fixed backing is preserved and capacity is at most %d elements", proof.capacityUpper), "BPF verifier memory model")
+				if proof, ok := analysis.DynamicSliceBoundsIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "dynamic slice bounds", fmt.Sprintf("fixed backing is preserved and capacity is at most %d elements", proof.CapacityUpper), "BPF verifier memory model")
 				}
 			case IROpPhi:
-				if proof, ok := analysis.dynamicPhiSlicesIR[instruction]; ok {
-					add(ProofMemoryRange, instruction.Position, "slice phi backing", fmt.Sprintf("all incoming values share a fixed backing with capacity at most %d elements", proof.capacityUpper), "BPF verifier memory model")
+				if proof, ok := analysis.DynamicPhiSlicesIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "slice phi backing", fmt.Sprintf("all incoming values share a fixed backing with capacity at most %d elements", proof.CapacityUpper), "BPF verifier memory model")
 				}
 			case IROpCall:
-				if proof, ok := analysis.dynamicAppendBoundsIR[instruction]; ok {
-					add(ProofMemoryRange, instruction.Position, "append result bounds", fmt.Sprintf("append result remains within a fixed backing; appended element count is at most %d", proof.appendSize), "BPF verifier memory model")
+				if proof, ok := analysis.DynamicAppendBoundsIR[instruction]; ok {
+					add(ProofMemoryRange, instruction.Position, "append result bounds", fmt.Sprintf("append result remains within a fixed backing; appended element count is at most %d", proof.AppendSize), "BPF verifier memory model")
 				}
 			case IROpIndexAddr:
-				if analysis.indexProofsIR[instruction] {
+				if analysis.IndexProofsIR[instruction] {
 					var indexType types.Type
 					if len(instruction.Args) > 1 {
 						if index := function.Value(instruction.Args[1]); index != nil {
 							indexType = index.Type
 						}
 					}
-					add(ProofMemoryRange, instruction.Position, "indexed memory access", fmt.Sprintf("index range %s is within the backing length", indexRangeDescription(analysis.indexRangesIR[instruction], indexType)), "BPF verifier memory model")
+					add(ProofMemoryRange, instruction.Position, "indexed memory access", fmt.Sprintf("index range %s is within the backing length", indexRangeDescription(analysis.IndexRangesIR[instruction], indexType)), "BPF verifier memory model")
 				}
 			case IROpIndex:
-				if analysis.indexValueProofsIR[instruction] {
+				if analysis.IndexValueProofsIR[instruction] {
 					subject, reason := "indexed value access", "index is proven within the backing length"
 					if len(instruction.Args) != 0 {
 						if base := function.Value(instruction.Args[0]); base != nil && isStringType(base.Type) {
@@ -703,7 +703,7 @@ func functionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, 
 					add(ProofMemoryRange, instruction.Position, subject, reason, "BPF verifier memory model")
 				}
 			case IROpUnOp:
-				if instruction.Token == token.MUL && analysis.safeDereferencesIR[instruction] {
+				if instruction.Token == token.MUL && analysis.SafeDereferencesIR[instruction] {
 					add(ProofPointerClass, instruction.Position, "dereference pointer validity", "pointer is non-nil on every reachable path", "BPF verifier memory model")
 				}
 			}
@@ -712,7 +712,7 @@ func functionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, 
 	return proofs
 }
 
-func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps *goMapCompilation, functionPlan *FunctionPlan, globalLayouts ...*globalLayout) error {
+func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps goMapCompilation, functionPlan *FunctionPlan, globalLayouts ...*globalLayout) error {
 	if module == nil || function == nil || functionPlan == nil || functionPlan.Function != function {
 		return semanticError(fset, token.NoPos, rejectProof, "function has no matching pre-codegen FunctionPlan")
 	}
@@ -738,7 +738,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 			return err
 		}
 	}
-	analysis.irFunction = function
+	analysis.IrFunction = function
 	if err := analysis.planPacketsIR(function, contract, functionPlan.Entry, fset); err != nil {
 		return err
 	}
@@ -750,7 +750,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 	// calls before less specific allocation or entry-return diagnostics.
 	for _, block := range blocks {
 		for _, instruction := range block.Instructions {
-			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+			if instruction == nil || analysis.OmittedRangeInstrsIR[instruction] {
 				continue
 			}
 			if instruction.Operation == IROpCall || instruction.Operation == IROpDefer {
@@ -765,7 +765,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 	}
 	for _, block := range blocks {
 		for _, instruction := range block.Instructions {
-			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+			if instruction == nil || analysis.OmittedRangeInstrsIR[instruction] {
 				continue
 			}
 			if instruction.Operation == IROpCall && instruction.Call != nil {
@@ -792,12 +792,12 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 				if channels == nil {
 					return semanticError(fset, instruction.Position, rejectProof, "channel send has no IR channel plan")
 				}
-				if !channels.readySendsIR[instruction].ok && !channels.panicSendsIR[instruction].ok && len(instruction.Args) > 1 {
+				if !channels.ReadySendsIR[instruction].Ok && !channels.PanicSendsIR[instruction].Ok && len(instruction.Args) > 1 {
 					return semanticError(fset, instruction.Position, rejectRuntime, channelBlockingDiagnosticIR("send", function, instruction.Args[0], channels, "a local buffered channel has proven free capacity", "free capacity is not proven on every reachable path"))
 				}
 			case IROpUnOp:
 				if instruction.Token == token.ARROW && channels != nil && len(instruction.Args) != 0 &&
-					!channels.readyReceivesIR[instruction].ok && !channels.closedReceivesIR[instruction].ok {
+					!channels.ReadyReceivesIR[instruction].Ok && !channels.ClosedReceivesIR[instruction].Ok {
 					channel := function.Value(instruction.Args[0])
 					if channel != nil && channel.Def != nil && channel.Def.Operation == IROpCall && channel.Def.Call != nil {
 						if external := channel.Def.Call.ExternalFunction(); external != nil {
@@ -811,7 +811,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 			}
 			if instruction.Operation == IROpCall && instruction.Call != nil {
 				if _, atomic := syncAtomicOperationObject(atomicCallObject(instruction.Call)); atomic &&
-					(goMaps == nil || goMaps.persistent == nil || !goMaps.persistent.handlesIR(instruction)) {
+					(goMaps == nil || goMaps.Persistent() == nil || !goMaps.Persistent().HandlesIR(instruction)) {
 					if _, err := planAtomicCallIR(instruction, analysis); err != nil {
 						reason := rejectProof
 						if strings.Contains(err.Error(), "shared storage needs target-validated sequentially consistent ordering") || strings.Contains(err.Error(), "target-validated sequentially consistent") {
@@ -821,11 +821,11 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 					}
 				}
 			}
-			if instruction.Operation == IROpPanic && !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) &&
+			if instruction.Operation == IROpPanic && !rangeFuncProtocolPanicProvenIR(instruction, analysis.FunctionParameterIR) &&
 				!panicIsStaticallyUnreachableIR(function, instruction, analysis) &&
 				!isSentinelErrorPanicIR(function, instruction, packagePath) {
 				plan, supported := planExplicitPanicRecoveryIR(function, blocks)
-				if !supported || plan.panic != instruction {
+				if !supported || plan.Panic != instruction {
 					return semanticError(fset, instruction.Position, rejectRuntime, "panic requires Go panic and recovery semantics")
 				}
 			}
@@ -838,7 +838,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 	}
 	for _, block := range blocks {
 		for _, instruction := range block.Instructions {
-			if instruction == nil || analysis.omittedRangeInstrsIR[instruction] {
+			if instruction == nil || analysis.OmittedRangeInstrsIR[instruction] {
 				continue
 			}
 			if err := rejectMutableGlobalIR(instruction, fset, packagePath, channels, globalLayouts...); err != nil {
@@ -866,7 +866,7 @@ func validatePlannedKernelCallContextIR(module *ModuleIR, function *FunctionIR, 
 	if plan == nil {
 		return nil
 	}
-	call, planned := plan.call(instruction)
+	call, planned := plan.Call(instruction)
 	if !planned || call.Kfunc == "" {
 		return nil
 	}
@@ -884,7 +884,7 @@ func validatePlannedKernelCallContextIR(module *ModuleIR, function *FunctionIR, 
 	return nil
 }
 
-func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps *goMapCompilation, functionPlan *FunctionPlan) error {
+func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps goMapCompilation, functionPlan *FunctionPlan) error {
 	if instruction == nil {
 		return nil
 	}
@@ -892,19 +892,19 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		return semanticError(fset, instruction.Position, reason, message)
 	}
 	if analysis.packetInstructionIR(instruction) {
-		if contract.contextClass == contextNetfilter && !coreEnabled {
+		if contract.ContextClass == contextNetfilter && !coreEnabled {
 			return reject(rejectTarget, "Netfilter packet slices require CO-RE")
 		}
 		return nil
 	}
-	if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.handlesIR(instruction) {
+	if goMaps != nil && goMaps.Persistent() != nil && goMaps.Persistent().HandlesIR(instruction) {
 		return nil
 	}
 	switch instruction.Operation {
 	case IROpAlloc:
 		value := function.Value(instruction.ID)
 		pointer, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer)
-		captured := value != nil && async != nil && async.capturedValues != nil && hasValueIR(async.capturedValues, value)
+		captured := value != nil && async != nil && async.CapturedValues != nil && hasValueIR(async.CapturedValues, value)
 		if instruction.Heap && !isContextPointerType(instruction.Type, packagePath) &&
 			semanticOpaqueContextCaptureAllocationIR(instruction, packagePath) {
 			return reject(rejectProof, "closure capture does not have proven local stack storage")
@@ -936,43 +936,43 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "store has an invalid IR operand")
 		}
 		if address.Def != nil {
-			if _, kernelField := analysis.kernelFieldsIR[address.Def]; kernelField {
+			if _, kernelField := analysis.KernelFieldsIR[address.Def]; kernelField {
 				return reject(rejectProof, "kernel fields are read-only")
 			}
 		}
-		if pointer, ok := analysis.pointerAtIR(value, instruction); ok && pointer.kind == pointerKernel {
+		if pointer, ok := analysis.PointerAtIR(value, instruction); ok && pointer.Kind == pointerKernel {
 			return reject(rejectProof, "borrowed kernel reference cannot be stored in Go memory")
 		}
-		pointer, pointerKnown := analysis.pointerAtIR(address, instruction)
+		pointer, pointerKnown := analysis.PointerAtIR(address, instruction)
 		prov := provenanceForValueIR(address, instruction, analysis)
 		if prov.ReadOnly {
 			return reject(rejectProof, "write through a read-only pointer or slice")
 		}
 		mutableByteElement := semanticMutableByteSliceElementIR(function, address, analysis)
 		writeWidth := int64(0)
-		if analysis.sizes != nil {
-			writeWidth = typeSizeof(value.Type, analysis.sizes)
+		if analysis.Sizes != nil {
+			writeWidth = typeSizeof(value.Type, analysis.Sizes)
 		}
 		writableProv := canWriteProvenance(prov, writeWidth)
-		if (!pointerKnown || !isAddressablePointerKind(pointer.kind)) && !mutableByteElement && !writableProv {
+		if (!pointerKnown || !isAddressablePointerKind(pointer.Kind)) && !mutableByteElement && !writableProv {
 			return reject(rejectProof, "write through a non-local pointer")
-		} else if pointerKnown && pointer.kind == pointerMapValue {
+		} else if pointerKnown && pointer.Kind == pointerMapValue {
 			resource, supported := mapResource{}, false
-			if pointer.mapGlobal != nil {
-				resource, supported = resources[pointer.mapGlobal.Name]
+			if pointer.MapGlobal != nil {
+				resource, supported = resources[pointer.MapGlobal.Name]
 			}
-			if !supported || resource.hasKptr || (!resource.pointerValue && resource.kind != ebpf.Array && resource.kind != ebpf.PerCPUArray) {
+			if !supported || resource.HasKptr || (!resource.PointerValue && resource.Kind != ebpf.Array && resource.Kind != ebpf.PerCPUArray) {
 				return reject(rejectProof, "map Lookup results are read-only; mutate a Kptr field only through Kptr.Swap")
 			}
-		} else if pointer.kind == pointerGlobalData && pointer.global != nil && analysis.globals != nil {
-			if location, found := analysis.globals.Address(pointer.global); found && strings.HasPrefix(location.Section, ".rodata") {
-				return reject(rejectProof, FormatError("package global %q is read-only in BPF", pointer.global.Name).Error())
+		} else if pointer.Kind == pointerGlobalData && pointer.Global != nil && analysis.Globals != nil {
+			if location, found := analysis.Globals.Address(pointer.Global); found && strings.HasPrefix(location.Section, ".rodata") {
+				return reject(rejectProof, FormatError("package global %q is read-only in BPF", pointer.Global.Name).Error())
 			}
 		}
 		if _, isKptr := kptrElementType(value.Type, packagePath); isKptr {
 			return reject(rejectProof, "Kptr: value copies are not supported; pass the slot by pointer")
 		}
-		if addressable := analysis != nil && analysis.hasAddressPointerIR(address, instruction, writeWidth); !addressable &&
+		if addressable := analysis != nil && analysis.HasAddressPointerIR(address, instruction, writeWidth); !addressable &&
 			!mutableByteElement && !writableProv && writeWidth != 0 {
 			return reject(rejectProof, "write through a pointer without a valid local-storage proof")
 		}
@@ -993,89 +993,89 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if isContextPointerType(operand.Type, packagePath) {
 				return reject(rejectImplementation, "pointer dereferences are not supported")
 			}
-			if operand.Kind == ValGlobal && operand.Global != nil && analysis.globals != nil {
-				if _, isROSlice := analysis.globals.RodataSlicesIR[operand.Global]; isROSlice {
+			if operand.Kind == ValGlobal && operand.Global != nil && analysis.Globals != nil {
+				if _, isROSlice := analysis.Globals.RodataSlicesIR[operand.Global]; isROSlice {
 					return nil
 				}
-				if _, isROStr := analysis.globals.RodataStringsIR[operand.Global]; isROStr {
+				if _, isROStr := analysis.Globals.RodataStringsIR[operand.Global]; isROStr {
 					return nil
 				}
-				if _, isROEmbed := analysis.globals.RodataEmbedFSIR[operand.Global]; isROEmbed {
+				if _, isROEmbed := analysis.Globals.RodataEmbedFSIR[operand.Global]; isROEmbed {
 					return nil
 				}
-				if _, isROErr := analysis.globals.RodataErrorSentinelsIR[operand.Global]; isROErr {
+				if _, isROErr := analysis.Globals.RodataErrorSentinelsIR[operand.Global]; isROErr {
 					return nil
 				}
-				if _, isDataSlice := analysis.globals.DataSlicesIR[operand.Global]; isDataSlice {
+				if _, isDataSlice := analysis.Globals.DataSlicesIR[operand.Global]; isDataSlice {
 					return nil
 				}
-				if _, isROMemPtr := analysis.globals.RodataMemPtrsIR[operand.Global]; isROMemPtr {
+				if _, isROMemPtr := analysis.Globals.RodataMemPtrsIR[operand.Global]; isROMemPtr {
 					return nil
 				}
-				if _, isROStructPtr := analysis.globals.RodataStructPtrsIR[operand.Global]; isROStructPtr {
+				if _, isROStructPtr := analysis.Globals.RodataStructPtrsIR[operand.Global]; isROStructPtr {
 					return nil
 				}
-				if _, isROStringMap := analysis.globals.RodataStringMapsIR[operand.Global]; isROStringMap {
+				if _, isROStringMap := analysis.Globals.RodataStringMapsIR[operand.Global]; isROStringMap {
 					return nil
 				}
-				if _, isROPtrSlice := analysis.globals.RodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
+				if _, isROPtrSlice := analysis.Globals.RodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
 					return nil
 				}
-				if _, isROStrSlice := analysis.globals.RodataStringSlicesIR[operand.Global]; isROStrSlice {
+				if _, isROStrSlice := analysis.Globals.RodataStringSlicesIR[operand.Global]; isROStrSlice {
 					return nil
 				}
-				if _, isROStructVal := analysis.globals.RodataStructValsIR[operand.Global]; isROStructVal {
+				if _, isROStructVal := analysis.Globals.RodataStructValsIR[operand.Global]; isROStructVal {
 					return nil
 				}
-				if _, isROHandle := analysis.globals.RodataUniqueHandlesIR[operand.Global]; isROHandle {
+				if _, isROHandle := analysis.Globals.RodataUniqueHandlesIR[operand.Global]; isROHandle {
 					return nil
 				}
-				if analysis.globals.FoldedOnceFuncsIR[operand.Global] || analysis.globals.FoldedSyncOnceIR[operand.Global] {
+				if analysis.Globals.FoldedOnceFuncsIR[operand.Global] || analysis.Globals.FoldedSyncOnceIR[operand.Global] {
 					return nil
 				}
-				if _, constant := analysis.globals.NetipValuesIR[operand.Global]; constant {
+				if _, constant := analysis.Globals.NetipValuesIR[operand.Global]; constant {
 					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
 						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {
 						return nil
 					}
 				}
 			}
-			if operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && analysis.globals != nil {
-				if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.globals); isROStructPtr {
+			if operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && analysis.Globals != nil {
+				if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.Globals); isROStructPtr {
 					return nil
 				}
-				if _, isROFieldPtr := rodataStructValFieldPtrForValueIR(function, function.Value(instruction.ID), analysis.globals); isROFieldPtr {
+				if _, isROFieldPtr := rodataStructValFieldPtrForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROFieldPtr {
 					return nil
 				}
-				if _, _, isROStructVal := rodataStructValGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.globals); isROStructVal {
+				if _, _, isROStructVal := rodataStructValGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.Globals); isROStructVal {
 					return nil
 				}
 			}
-			if _, _, isROHandle := rodataUniqueHandleGlobalForValueIR(function, function.Value(instruction.ID), analysis.globals); isROHandle {
+			if _, _, isROHandle := rodataUniqueHandleGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROHandle {
 				return nil
 			}
-			if _, _, isROStrSlice := rodataStringSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.globals); isROStrSlice {
+			if _, _, isROStrSlice := rodataStringSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROStrSlice {
 				return nil
 			}
-			if _, supported := analysis.kernelFieldsIR[instruction]; supported {
+			if _, supported := analysis.KernelFieldsIR[instruction]; supported {
 				return nil
 			}
-			if pointer, ok := analysis.pointerAtIR(operand, instruction); ok && pointer.kind == pointerKernel {
+			if pointer, ok := analysis.PointerAtIR(operand, instruction); ok && pointer.Kind == pointerKernel {
 				return reject(rejectProof, "borrowed kernel reference supports only projected scalar field reads")
 			}
-			safeDereference := analysis.safeDereferencesIR[instruction]
-			pointer, pointerKnown := analysis.pointerAtIR(operand, instruction)
+			safeDereference := analysis.SafeDereferencesIR[instruction]
+			pointer, pointerKnown := analysis.PointerAtIR(operand, instruction)
 			if !safeDereference && semanticMutableByteSliceElementIR(function, operand, analysis) {
 				safeDereference = true
 			}
-			if !safeDereference && pointerKnown && isAddressablePointerKind(pointer.kind) && analysis.sizes != nil {
-				safeDereference = analysis.hasAddressPointerIR(operand, instruction, analysis.sizes.Sizeof(instruction.Type))
+			if !safeDereference && pointerKnown && isAddressablePointerKind(pointer.Kind) && analysis.Sizes != nil {
+				safeDereference = analysis.HasAddressPointerIR(operand, instruction, analysis.Sizes.Sizeof(instruction.Type))
 			}
-			if pointerKnown && pointer.kind == pointerMapValue && !safeDereference {
+			if pointerKnown && pointer.Kind == pointerMapValue && !safeDereference {
 				return reject(rejectProof, "map lookup result is not checked against nil")
 			}
 			if !safeDereference && !isErrorType(instruction.Type) {
-				if _, reachable := analysis.stateBeforeIR[instruction]; !reachable {
+				if _, reachable := analysis.StateBeforeIR[instruction]; !reachable {
 					return nil
 				}
 				return reject(rejectProof, "stack pointer dereference has no valid allocation and bounds proof")
@@ -1134,14 +1134,14 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if base == nil {
 			return reject(rejectProof, "field address has no IR base value")
 		}
-		if pointer, ok := analysis.pointerAtIR(base, instruction); ok && pointer.kind == pointerKernel {
+		if pointer, ok := analysis.PointerAtIR(base, instruction); ok && pointer.Kind == pointerKernel {
 			if !pointer.trusted {
 				return reject(rejectProof, "kernel projection field requires a trusted, non-nil borrowed reference")
 			}
 			if !valueIRKnownNonNil(analysis, base, instruction) {
 				return reject(rejectProof, "kernel field access requires a non-nil borrowed reference")
 			}
-			if _, planned := analysis.kernelFieldsIR[instruction]; !planned {
+			if _, planned := analysis.KernelFieldsIR[instruction]; !planned {
 				if _, err := planKernelFieldAccessIR(instruction, pointer.kernel, packagePath); err != nil {
 					return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
 				}
@@ -1151,7 +1151,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 			return nil
 		}
-		if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, base, analysis.globals); isROStructPtr {
+		if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, base, analysis.Globals); isROStructPtr {
 			return nil
 		}
 		if _, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); !ok {
@@ -1178,8 +1178,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectProof, "ProgramArray elements may only be compared with nil or invoked directly")
 			}
 		}
-		if !analysis.indexProofsIR[instruction] {
-			if _, reachable := analysis.stateBeforeIR[instruction]; !reachable {
+		if !analysis.IndexProofsIR[instruction] {
+			if _, reachable := analysis.StateBeforeIR[instruction]; !reachable {
 				return nil
 			}
 			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
@@ -1199,8 +1199,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectProof, "ProgramArray elements may only be compared with nil or invoked directly")
 			}
 		}
-		if !analysis.indexValueProofsIR[instruction] && !semanticExactStringIndexProvenIR(function, instruction, analysis) {
-			if _, reachable := analysis.stateBeforeIR[instruction]; !reachable {
+		if !analysis.IndexValueProofsIR[instruction] && !semanticExactStringIndexProvenIR(function, instruction, analysis) {
+			if _, reachable := analysis.StateBeforeIR[instruction]; !reachable {
 				return nil
 			}
 			return reject(rejectProof, semanticIndexBoundsDiagnosticIR(function, instruction, analysis))
@@ -1222,10 +1222,10 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if _, packet := analysis.packetViewForIR(instruction.ID); packet {
 			return nil
 		}
-		if _, _, isROSlice := rodataSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.globals); isROSlice {
+		if _, _, isROSlice := rodataSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROSlice {
 			return nil
 		}
-		if _, bounded := analysis.dynamicSliceBoundsIR[instruction]; !bounded {
+		if _, bounded := analysis.DynamicSliceBoundsIR[instruction]; !bounded {
 			if _, bounded = dynamicSliceProofForValueIR(function.Value(instruction.ID), analysis); !bounded {
 				if _, bounded = boundedSliceLengthIR(function.Value(instruction.ID), analysis, make(map[*ValueIR]bool)); !bounded {
 					return reject(rejectProof, "slice bounds and fixed backing storage must be statically representable or proven safe")
@@ -1233,7 +1233,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 		}
 	case IROpMakeSlice:
-		if _, ok := analysis.makeSliceBoundsIR[instruction]; !ok {
+		if _, ok := analysis.MakeSliceBoundsIR[instruction]; !ok {
 			if _, proven := dynamicMakeSliceProofIR(function.Value(instruction.ID), analysis); !proven {
 				return reject(rejectProof, "slice allocation requires a nonnegative length and statically proven capacity within the eBPF stack budget")
 			}
@@ -1242,22 +1242,22 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if goMaps == nil {
 			return reject(rejectProof, "native map has no finite local table plan")
 		}
-		if instance, planned := goMaps.instanceForIR(instruction); !planned || instance == nil {
+		if !goMaps.HasInstance(instruction) {
 			return reject(rejectProof, "native map has no finite local table plan")
 		}
 	case IROpMapUpdate, IROpLookup:
 		if instruction.Operation == IROpLookup {
-			if _, _, isROStringMap := rodataStringMapForLookupIR(function, instruction, analysis.globals); isROStringMap {
+			if _, _, isROStringMap := rodataStringMapForLookupIR(function, instruction, analysis.Globals); isROStringMap {
 				return nil
 			}
 		}
 		if goMaps == nil {
 			return reject(rejectProof, "native map operation has no finite local table plan")
 		}
-		if goMaps.nilLookupsIR[instruction] {
+		if goMaps.IsNilLookup(instruction) {
 			return nil
 		}
-		if _, planned := goMaps.instanceForIR(instruction); !planned {
+		if !goMaps.HasInstance(instruction) {
 			return reject(rejectProof, "native map operation has no finite local table plan")
 		}
 	case IROpRange:
@@ -1275,7 +1275,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if goMaps == nil {
 				return reject(rejectProof, "map range requires one local finite map identity and a bounded table plan")
 			}
-			if _, planned := goMaps.instanceForIR(instruction); !planned {
+			if !goMaps.HasInstance(instruction) {
 				return reject(rejectProof, "map range requires one local finite map identity and a bounded table plan")
 			}
 		case *types.Basic:
@@ -1294,15 +1294,15 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if goMaps == nil {
 			return reject(rejectRuntime, "map iterator has no compiler-proven finite iteration plan")
 		}
-		if _, planned := goMaps.instanceForIR(instruction); !planned {
+		if !goMaps.HasInstance(instruction) {
 			return reject(rejectRuntime, "map iterator has no compiler-proven finite iteration plan")
 		}
 	case IROpMakeChan:
-		if channels == nil || channels.byLocalIR[instruction] == nil {
+		if channels == nil || channels.ByLocalIR[instruction] == nil {
 			return reject(rejectProof, "channel allocation must be a static package-level channel or a proven local make chan used by nonblocking select")
 		}
 	case IROpGo:
-		if async == nil || async.byLaunchIR[instruction] == nil {
+		if async == nil || async.ByLaunchIR[instruction] == nil {
 			return reject(rejectRuntime, "go requires a planned asynchronous launch")
 		}
 	case IROpDefer:
@@ -1312,11 +1312,11 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		return validateSemanticCallIR(module, function, instruction, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan)
 	case IROpPanic:
-		if !rangeFuncProtocolPanicProvenIR(instruction, analysis.functionParameterIR) &&
+		if !rangeFuncProtocolPanicProvenIR(instruction, analysis.FunctionParameterIR) &&
 			!panicIsStaticallyUnreachableIR(function, instruction, analysis) &&
 			!isSentinelErrorPanicIR(function, instruction, packagePath) {
 			plan, supported := planExplicitPanicRecoveryIR(function, function.Blocks)
-			if !supported || plan.panic != instruction {
+			if !supported || plan.Panic != instruction {
 				return reject(rejectRuntime, "panic requires Go panic and recovery semantics")
 			}
 		}
@@ -1326,7 +1326,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if instruction.Select == nil || instruction.Select.Blocking || channels == nil {
 			return reject(rejectProof, "select has no supported nonblocking IR plan")
 		}
-		if _, planned := channels.selectsIR[instruction]; !planned {
+		if _, planned := channels.SelectsIR[instruction]; !planned {
 			return reject(rejectProof, "select has no supported nonblocking IR plan")
 		}
 	case IROpRunDefers:
@@ -1349,13 +1349,13 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "Phi value has no supported scalar representation")
 		}
 		if _, slice := types.Unalias(instruction.Type).Underlying().(*types.Slice); slice {
-			if _, fixed := analysis.dynamicPhiSlicesIR[instruction]; !fixed {
+			if _, fixed := analysis.DynamicPhiSlicesIR[instruction]; !fixed {
 				proof, proven := semanticStaticSlicePhiProofIR(function, instruction, analysis, make(map[*InstructionIR]bool))
 				if !proven {
 					proof, proven = mergeDynamicSlicePhiProofIR(function.Value(instruction.ID), analysis, make(map[ValueID]bool))
 				}
 				if proven {
-					analysis.dynamicPhiSlicesIR[instruction] = proof
+					analysis.DynamicPhiSlicesIR[instruction] = proof
 				}
 				if !proven {
 					return reject(rejectProof, "slice phi requires one fixed backing across all incoming edges")
@@ -1387,7 +1387,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectProof, "closure capture does not match its FunctionIR target")
 			}
 			if pointer, ok := types.Unalias(freevar.Type).Underlying().(*types.Pointer); ok &&
-				!analysis.hasStackPointerIR(binding, instruction, analysis.sizes.Sizeof(pointer.Elem())) {
+				!analysis.HasStackPointerIR(binding, instruction, analysis.Sizes.Sizeof(pointer.Elem())) {
 				return reject(rejectProof, "closure capture does not have proven local stack storage")
 			}
 		}
@@ -1400,7 +1400,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			semanticInterfaceValueHasRuntimeOperationIR(module, function, instruction) ||
 			semanticInterfaceValueHasResolvedCallTargetsIR(module, function, instruction) ||
 			semanticExplicitPanicInterfaceArgumentIR(function, instruction) ||
-			isRangeFuncProtocolPanicArgumentIR(function.Value(instruction.ID), analysis.functionParameterIR) ||
+			isRangeFuncProtocolPanicArgumentIR(function.Value(instruction.ID), analysis.FunctionParameterIR) ||
 			isUnreachablePanicArgumentIR(function, function.Value(instruction.ID), analysis) ||
 			isSentinelErrorPanicArgValueIR(function, function.Value(instruction.ID), packagePath) {
 			return nil
@@ -1434,7 +1434,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 		}
 		if plan, supported := planStaticTypeAssertIR(instruction); supported {
-			if instruction.CommaOk || plan.alwaysSucceeds() {
+			if instruction.CommaOk || plan.AlwaysSucceeds() {
 				return nil
 			}
 			return reject(rejectRuntime, "type assertion may panic and requires Go panic/recovery semantics")
@@ -1478,8 +1478,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 					accessType = instruction.Type
 				}
 				accessSize := int64(0)
-				if pointer, ok := types.Unalias(accessType).Underlying().(*types.Pointer); ok && analysis.sizes != nil {
-					accessSize = typeSizeof(pointer.Elem(), analysis.sizes)
+				if pointer, ok := types.Unalias(accessType).Underlying().(*types.Pointer); ok && analysis.Sizes != nil {
+					accessSize = typeSizeof(pointer.Elem(), analysis.Sizes)
 				}
 				prov := provenanceForValueIR(source, instruction, analysis)
 				if prov.Region == regionPacket {
@@ -1496,7 +1496,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				if canReadProvenance(prov, accessSize) {
 					return nil
 				}
-				if accessSize <= 0 || !analysis.hasStackPointerIR(source, instruction, accessSize) {
+				if accessSize <= 0 || !analysis.HasStackPointerIR(source, instruction, accessSize) {
 					return reject(rejectProof, "unsafe.Pointer conversion requires a proven local stack pointer")
 				}
 				return nil
@@ -1531,7 +1531,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 	case IROpExtract:
 		if len(instruction.Args) == 1 {
 			if tuple := function.Value(instruction.Args[0]); tuple != nil && tuple.Def != nil && tuple.Def.Operation == IROpLookup && tuple.Def.CommaOk {
-				if _, _, isROStringMap := rodataStringMapForLookupIR(function, tuple.Def, analysis.globals); isROStringMap {
+				if _, _, isROStringMap := rodataStringMapForLookupIR(function, tuple.Def, analysis.Globals); isROStringMap {
 					return nil
 				}
 			}
@@ -1644,8 +1644,8 @@ func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR
 		return position >= 0 && position < length
 	}
 	if analysis != nil {
-		bounds := analysis.rangeBeforeIR(index, subscript.ID)
-		if bounds.min != nil && bounds.max != nil && bounds.min.Sign() >= 0 && bounds.max.IsInt64() && bounds.max.Int64() < length {
+		bounds := analysis.RangeBeforeIR(index, subscript.ID)
+		if bounds.Min != nil && bounds.Max != nil && bounds.Min.Sign() >= 0 && bounds.Max.IsInt64() && bounds.Max.Int64() < length {
 			return true
 		}
 	}
@@ -1781,35 +1781,35 @@ func panicIsStaticallyUnreachableIR(fn *FunctionIR, inst *InstructionIR, analysi
 		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
 			continue
 		}
-		state, ok := analysis.stateBeforeIR[term]
+		state, ok := analysis.StateBeforeIR[term]
 		if !ok {
 			continue
 		}
 		lhs := rangeOfValueIR(fn, cond.Def.Args[0], state)
 		rhs := rangeOfValueIR(fn, cond.Def.Args[1], state)
-		if lhs.min == nil || lhs.max == nil || rhs.min == nil || rhs.max == nil {
+		if lhs.Min == nil || lhs.Max == nil || rhs.Min == nil || rhs.Max == nil {
 			continue
 		}
 		var alwaysTrue, alwaysFalse bool
 		switch cond.Def.Token {
 		case token.LSS:
-			alwaysTrue = lhs.max.Cmp(rhs.min) < 0
-			alwaysFalse = lhs.min.Cmp(rhs.max) >= 0
+			alwaysTrue = lhs.Max.Cmp(rhs.Min) < 0
+			alwaysFalse = lhs.Min.Cmp(rhs.Max) >= 0
 		case token.LEQ:
-			alwaysTrue = lhs.max.Cmp(rhs.min) <= 0
-			alwaysFalse = lhs.min.Cmp(rhs.max) > 0
+			alwaysTrue = lhs.Max.Cmp(rhs.Min) <= 0
+			alwaysFalse = lhs.Min.Cmp(rhs.Max) > 0
 		case token.GTR:
-			alwaysTrue = lhs.min.Cmp(rhs.max) > 0
-			alwaysFalse = lhs.max.Cmp(rhs.min) <= 0
+			alwaysTrue = lhs.Min.Cmp(rhs.Max) > 0
+			alwaysFalse = lhs.Max.Cmp(rhs.Min) <= 0
 		case token.GEQ:
-			alwaysTrue = lhs.min.Cmp(rhs.max) >= 0
-			alwaysFalse = lhs.max.Cmp(rhs.min) < 0
+			alwaysTrue = lhs.Min.Cmp(rhs.Max) >= 0
+			alwaysFalse = lhs.Max.Cmp(rhs.Min) < 0
 		case token.EQL:
-			alwaysTrue = lhs.min.Cmp(lhs.max) == 0 && rhs.min.Cmp(rhs.max) == 0 && lhs.min.Cmp(rhs.min) == 0
-			alwaysFalse = lhs.max.Cmp(rhs.min) < 0 || lhs.min.Cmp(rhs.max) > 0
+			alwaysTrue = lhs.Min.Cmp(lhs.Max) == 0 && rhs.Min.Cmp(rhs.Max) == 0 && lhs.Min.Cmp(rhs.Min) == 0
+			alwaysFalse = lhs.Max.Cmp(rhs.Min) < 0 || lhs.Min.Cmp(rhs.Max) > 0
 		case token.NEQ:
-			alwaysTrue = lhs.max.Cmp(rhs.min) < 0 || lhs.min.Cmp(rhs.max) > 0
-			alwaysFalse = lhs.min.Cmp(lhs.max) == 0 && rhs.min.Cmp(rhs.max) == 0 && lhs.min.Cmp(rhs.min) == 0
+			alwaysTrue = lhs.Max.Cmp(rhs.Min) < 0 || lhs.Min.Cmp(rhs.Max) > 0
+			alwaysFalse = lhs.Min.Cmp(lhs.Max) == 0 && rhs.Min.Cmp(rhs.Max) == 0 && lhs.Min.Cmp(rhs.Min) == 0
 		}
 		if (term.Targets[0] == cur && alwaysFalse) || (term.Targets[1] == cur && alwaysTrue) {
 			return true
@@ -1836,9 +1836,9 @@ func semanticIndexBoundsDiagnosticIR(function *FunctionIR, instruction *Instruct
 	}
 	bounds, proven := integerRange{}, false
 	if analysis != nil {
-		bounds, proven = analysis.indexRangesIR[instruction]
+		bounds, proven = analysis.IndexRangesIR[instruction]
 		if !proven {
-			if state, ok := analysis.stateBeforeIR[instruction]; ok {
+			if state, ok := analysis.StateBeforeIR[instruction]; ok {
 				bounds = rangeOfValueIR(function, index.ID, state)
 				proven = true
 			}
@@ -1869,14 +1869,14 @@ func validateSemanticAppendCallIR(instruction *InstructionIR, analysis *function
 		return FormatError("built-in append requires a supported scalar slice element type")
 	}
 	if analysis != nil {
-		if _, ok := analysis.dynamicAppendBoundsIR[instruction]; ok {
+		if _, ok := analysis.DynamicAppendBoundsIR[instruction]; ok {
 			return nil
 		}
 	}
 	proof, proven := dynamicSliceProofForValueIR(result, analysis)
-	if !proven || proof.backing == NoValue || proof.element == nil ||
-		!types.Identical(types.Unalias(proof.element), types.Unalias(baseSlice.Elem())) || proof.length.max == nil ||
-		proof.capacity.min == nil || proof.length.max.Cmp(proof.capacity.min) > 0 {
+	if !proven || proof.Backing == NoValue || proof.Element == nil ||
+		!types.Identical(types.Unalias(proof.Element), types.Unalias(baseSlice.Elem())) || proof.Length.Max == nil ||
+		proof.Capacity.Min == nil || proof.Length.Max.Cmp(proof.Capacity.Min) > 0 {
 		return FormatError("built-in append requires fixed backing storage with a statically proven no-growth result")
 	}
 	return nil
@@ -1884,32 +1884,32 @@ func validateSemanticAppendCallIR(instruction *InstructionIR, analysis *function
 
 func semanticMutableByteSliceElementIR(function *FunctionIR, address *ValueIR, analysis *functionAnalysis) bool {
 	if function == nil || address == nil || address.Kind != ValInstr || address.Def == nil ||
-		address.Def.Operation != IROpIndexAddr || len(address.Def.Args) != 2 || analysis == nil || !analysis.indexProofsIR[address.Def] {
+		address.Def.Operation != IROpIndexAddr || len(address.Def.Args) != 2 || analysis == nil || !analysis.IndexProofsIR[address.Def] {
 		return false
 	}
 	base := function.Value(address.Def.Args[0])
 	if base == nil {
 		return false
 	}
-	if _, _, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.globals); isROSlice {
+	if _, _, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.Globals); isROSlice {
 		return false
 	}
 	if isByteSliceType(base.Type) && byteSliceBackingIsProven(base, analysis) {
 		return true
 	}
 	if isSliceType(base.Type) {
-		if proof, ok := dynamicSliceProofForValueIR(base, analysis); ok && proof.backing != NoValue && proof.capacityUpper > 0 {
+		if proof, ok := dynamicSliceProofForValueIR(base, analysis); ok && proof.Backing != NoValue && proof.CapacityUpper > 0 {
 			return true
 		}
 		if base.Kind == ValParam {
-			if proof, ok := analysis.parameterSliceProofsIR[base]; ok && proof.capacityUpper > 0 {
+			if proof, ok := analysis.ParameterSliceProofsIR[base]; ok && proof.CapacityUpper > 0 {
 				return true
 			}
 		}
 	}
 	if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
 		if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok && arr.Len() > 0 {
-			if pf, known := analysis.pointerAtIR(base, address.Def); known && pf.kind == pointerStack && !pf.invalidated {
+			if pf, known := analysis.PointerAtIR(base, address.Def); known && pf.Kind == pointerStack && !pf.Invalidated {
 				return true
 			}
 		}
@@ -1925,10 +1925,10 @@ func dominatingSliceLengthAtLeastIR(fn *FunctionIR, sliceID ValueID, at *Instruc
 		return true
 	}
 	if analysis != nil {
-		if state, ok := analysis.stateBeforeIR[at]; ok {
+		if state, ok := analysis.StateBeforeIR[at]; ok {
 			if observed := observedSliceLengthAtIR(fn, sliceID, at); observed != nil {
 				r := rangeOfValueIR(fn, observed.ID, state)
-				if r.min != nil && r.min.IsInt64() && r.min.Int64() >= want {
+				if r.Min != nil && r.Min.IsInt64() && r.Min.Int64() >= want {
 					return true
 				}
 			}
@@ -1989,14 +1989,14 @@ func semanticCopyFromBoundedStringIR(call *InstructionIR, analysis *functionAnal
 	if destination == nil || source == nil || !isByteSliceType(destination.Type) || !isStringType(source.Type) {
 		return false
 	}
-	if analysis.sizes == nil {
+	if analysis.Sizes == nil {
 		return false
 	}
 	if _, bounded := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool)); !bounded {
 		return false
 	}
-	layout, ok := localSliceMemoryLayoutOfIR(destination, analysis, analysis.sizes)
-	return ok && isByteType(layout.element)
+	layout, ok := localSliceMemoryLayoutOfIR(destination, analysis, analysis.Sizes)
+	return ok && isByteType(layout.Element)
 }
 
 func semanticExplicitPanicInterfaceArgumentIR(function *FunctionIR, boxed *InstructionIR) bool {
@@ -2004,7 +2004,7 @@ func semanticExplicitPanicInterfaceArgumentIR(function *FunctionIR, boxed *Instr
 		return false
 	}
 	unwind, ok := planExplicitPanicRecoveryIR(function, function.Blocks)
-	return ok && unwind.panic != nil && unwind.panic.Operation == IROpPanic && len(unwind.panic.Args) == 1 && unwind.panic.Args[0] == boxed.ID
+	return ok && unwind.Panic != nil && unwind.Panic.Operation == IROpPanic && len(unwind.Panic.Args) == 1 && unwind.Panic.Args[0] == boxed.ID
 }
 
 // staticInterfaceValueHasPlannedAssertionIR accepts interface boxing only when
@@ -2235,7 +2235,7 @@ func semanticStaticInterfaceConcreteValuesIR(function *FunctionIR, id ValueID, v
 	}
 }
 
-func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions map[*FunctionIR]struct{}, channels *channelCompilation, goMaps *goMapCompilation) bool {
+func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions map[*FunctionIR]struct{}, channels *channelCompilation, goMaps goMapCompilation) bool {
 	if function == nil || extract == nil || extract.Operation != IROpExtract || len(extract.Args) != 1 || extract.FieldIdx < 0 {
 		return false
 	}
@@ -2256,20 +2256,20 @@ func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions
 		if extract.FieldIdx > 1 || extract.FieldIdx == 1 && !producer.CommaOk {
 			return false
 		}
-		return goMaps != nil && (goMaps.nilLookupsIR[producer] || goMaps.supportsCallIR(producer) ||
-			goMaps.persistent != nil && goMaps.persistent.handlesIR(producer))
+		return goMaps != nil && (goMaps.IsNilLookup(producer) || goMaps.SupportsCall(producer) ||
+			goMaps.Persistent() != nil && goMaps.Persistent().HandlesIR(producer))
 	case IROpUnOp:
 		if producer.Token != token.ARROW || extract.FieldIdx > 1 || extract.FieldIdx == 1 && !producer.CommaOk || channels == nil {
 			return false
 		}
-		return channels.readyReceivesIR[producer].ok || channels.closedReceivesIR[producer].ok
+		return channels.ReadyReceivesIR[producer].Ok || channels.ClosedReceivesIR[producer].Ok
 	case IROpSelect:
 		if channels != nil {
-			if _, planned := channels.selectsIR[producer]; planned {
+			if _, planned := channels.SelectsIR[producer]; planned {
 				return true
 			}
 		}
-		return goMaps != nil && goMaps.persistent != nil && goMaps.persistent.handlesIR(producer)
+		return goMaps != nil && goMaps.Persistent() != nil && goMaps.Persistent().HandlesIR(producer)
 	case IROpTypeAssert:
 		return producer.CommaOk && extract.FieldIdx <= 1 || recoverTypeAssertAlwaysFailsIR(producer, functions) && extract.FieldIdx == 0
 	case IROpNext:
@@ -2279,8 +2279,7 @@ func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions
 		if goMaps == nil {
 			return false
 		}
-		_, planned := goMaps.instanceForIR(producer)
-		return planned && extract.FieldIdx < resultTypes.Len()
+		return goMaps.HasInstance(producer) && extract.FieldIdx < resultTypes.Len()
 	default:
 		return false
 	}
@@ -2311,8 +2310,8 @@ func valueIRKnownNonNil(analysis *functionAnalysis, value *ValueIR, instruction 
 	if analysis == nil || value == nil || instruction == nil {
 		return false
 	}
-	state, ok := analysis.stateBeforeIR[instruction]
-	return ok && state.nonNil[value.ID]
+	state, ok := analysis.StateBeforeIR[instruction]
+	return ok && state.NonNil[value.ID]
 }
 
 func semanticUnsafePointerConversionIR(source, destination types.Type) bool {
@@ -2351,16 +2350,16 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 	}
 	seen[value.ID] = true
 	defer delete(seen, value.ID)
-	if pointer, ok := analysis.pointerAtIR(value, at); ok {
-		if pointer.kind == pointerKernel && pointer.kernel != nil {
+	if pointer, ok := analysis.PointerAtIR(value, at); ok {
+		if pointer.Kind == pointerKernel && pointer.kernel != nil {
 			return true, false
 		}
-		if pointer.kind != pointerUnknown {
+		if pointer.Kind != pointerUnknown {
 			return false, true
 		}
 	}
 	if value.Kind == ValParam {
-		if proof, ok := analysis.kernelParametersIR[value]; ok && proof.projection != nil {
+		if proof, ok := analysis.KernelParametersIR[value]; ok && proof.projection != nil {
 			return true, false
 		}
 	}
@@ -2377,7 +2376,7 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 	case IROpCall:
 		if value.Def.Call != nil {
 			if operation, ok := kernelOperationForExternal(value.Def.Call.ExternalFunction(), packagePath); ok &&
-				operation.result != nil && operation.result.Identifies(value.Type, packagePath) {
+				operation.Result != nil && operation.Result.Identifies(value.Type, packagePath) {
 				return true, false
 			}
 		}
@@ -2452,22 +2451,22 @@ func programArrayElementUsesValidIR(function *FunctionIR, elementID ValueID, pac
 	return visit(elementID)
 }
 
-func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps *goMapCompilation, functionPlan *FunctionPlan) error {
+func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps goMapCompilation, functionPlan *FunctionPlan) error {
 	call := instruction.Call
 	if call == nil {
 		return semanticError(fset, instruction.Position, rejectProof, "call has no translated IR operands")
 	}
 	if external := call.ExternalFunction(); external != nil {
-		if operation, ok := kernelOperationForExternal(external, packagePath); ok && operation.receiver != nil {
+		if operation, ok := kernelOperationForExternal(external, packagePath); ok && operation.Receiver != nil {
 			var receiver *ValueIR
 			if len(call.Args) != 0 {
 				receiver = function.Value(call.Args[0])
 			} else if call.IsInvoke {
 				receiver = function.Value(call.Value)
 			}
-			pointer, proven := analysis.pointerAtIR(receiver, instruction)
-			state := analysis.stateBeforeIR[instruction]
-			if !proven || receiver == nil || pointer.kind != pointerKernel || pointer.kernel == nil ||
+			pointer, proven := analysis.PointerAtIR(receiver, instruction)
+			state := analysis.StateBeforeIR[instruction]
+			if !proven || receiver == nil || pointer.Kind != pointerKernel || pointer.kernel == nil ||
 				!pointer.trusted || !pointer.kernel.Identifies(receiver.Type, packagePath) ||
 				!isNonNilValueIR(receiver, pointer, state) {
 				return semanticError(fset, instruction.Position, rejectProof, "kernel projection method requires a trusted, non-nil borrowed reference")
@@ -2480,7 +2479,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	}
 	if ownership := moduleOwnership(module); ownership != nil {
 		if ownership := ownership.FunctionIRs[function]; ownership != nil {
-			if planned, ok := ownership.call(instruction); ok && planned.Kind == dynamicObjectFileReadAt &&
+			if planned, ok := ownership.Call(instruction); ok && planned.Kind == dynamicObjectFileReadAt &&
 				planned.Kfunc == "bpf_dynptr_from_xdp" && isObjectReaderAt(objectCalleeForCall(module, function, instruction), packagePath) {
 				return nil
 			}
@@ -2501,7 +2500,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	}
 	if !call.IsInvoke && programArrayInvocation && global != nil && supportedProgramArraySignature(signature, packagePath) {
 		resource, planned := resources[global.Name]
-		if !planned || resource.kind != ebpf.ProgramArray || signature == nil {
+		if !planned || resource.Kind != ebpf.ProgramArray || signature == nil {
 			return semanticError(fset, instruction.Position, rejectProof, "ProgramArray call requires a discovered static resource")
 		}
 		if len(call.Args) != signature.Params().Len() {
@@ -2515,7 +2514,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		}
 		return nil
 	}
-	if async != nil && async.byTimerCallIR[instruction] != nil {
+	if async != nil && async.ByTimerCallIR[instruction] != nil {
 		return nil
 	}
 	if constructor := fnvReceiver(instruction); constructor != nil {
@@ -2528,7 +2527,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		if helperContract, ok := resolveTaskIdentityCallIR(call.StaticExt); ok {
 			if !taskIdentityAdmittedInContract(contract) {
 				return semanticError(fset, instruction.Position, rejectTarget,
-					fmt.Sprintf("%s requires a task context and is not supported in %s hooks", helperContract.name, contract.name))
+					fmt.Sprintf("%s requires a task context and is not supported in %s hooks", helperContract.name, contract.Name))
 			}
 			return nil
 		}
@@ -2575,7 +2574,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			return nil
 		case "Sizeof", "Alignof", "Offsetof":
-			if _, ok := evalUnsafeSizeAlignOffsetIR(instruction, analysis.sizes); ok {
+			if _, ok := evalUnsafeSizeAlignOffsetIR(instruction, analysis.Sizes); ok {
 				return nil
 			}
 			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("unsafe.%s requires a statically known Go type layout", call.Builtin))
@@ -2594,12 +2593,12 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			return semanticError(fset, instruction.Position, rejectRuntime, "recover requires Go panic and recovery semantics")
 		case "close":
-			if channels != nil && channels.closeOpsIR[instruction].ok {
+			if channels != nil && channels.CloseOpsIR[instruction].Ok {
 				return nil
 			}
 			return semanticError(fset, instruction.Position, rejectRuntime, "close requires a proven invocation-local buffered channel with no send that may execute after close")
 		case "delete":
-			if goMaps != nil && goMaps.supportsCallIR(instruction) {
+			if goMaps != nil && goMaps.SupportsCall(instruction) {
 				return nil
 			}
 			return semanticError(fset, instruction.Position, rejectProof, "delete requires a finite local map identity and an assignable key")
@@ -2613,14 +2612,14 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			if call.Builtin == "len" {
 				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
-					if kind, ok := mapResourceTypeForGlobal(global, packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
+					if kind, ok := mapResourceTypeForGlobal(global, packagePath); ok && (kind.Kind == ebpf.Array || kind.Kind == ebpf.PerCPUArray) {
 						return nil
 					}
 				}
 				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil &&
 					isProgramArrayType(global.Type, packagePath) {
 					resource, planned := resources[global.Name]
-					if planned && resource.kind == ebpf.ProgramArray && resource.maxEntries > 0 {
+					if planned && resource.Kind == ebpf.ProgramArray && resource.MaxEntries > 0 {
 						return nil
 					}
 					return semanticError(fset, instruction.Position, rejectProof,
@@ -2628,7 +2627,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				}
 			}
 			if _, ok := types.Unalias(argument.Type).Underlying().(*types.Map); ok {
-				if call.Builtin == "len" && goMaps != nil && goMaps.supportsCallIR(instruction) {
+				if call.Builtin == "len" && goMaps != nil && goMaps.SupportsCall(instruction) {
 					return nil
 				}
 				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
@@ -2637,10 +2636,10 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				return semanticError(fset, instruction.Position, rejectProof, "len requires a finite local map identity")
 			}
 			if _, channel := channelTypeOf(argument.Type); channel {
-				if channels == nil || !channels.lengthsIR[instruction].ok {
+				if channels == nil || !channels.LengthsIR[instruction].Ok {
 					return semanticError(fset, instruction.Position, rejectProof, "channel operand must resolve to one static buffered channel identity")
 				}
-				if call.Builtin == "len" && channels.lengthsIR[instruction].resource != nil && !supportsChannelSpinLock(contract.kind) {
+				if call.Builtin == "len" && channels.LengthsIR[instruction].Resource != nil && !supportsChannelSpinLock(contract.Kind) {
 					return semanticError(fset, instruction.Position, rejectTarget, "len of a buffered channel requires XDP or TC because this target cannot use BPF spin locks")
 				}
 				return nil
@@ -2660,19 +2659,19 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			return semanticError(fset, instruction.Position, rejectProof, "slice length or capacity is not statically bounded")
 		case "clear":
-			if goMaps != nil && goMaps.supportsCallIR(instruction) {
+			if goMaps != nil && goMaps.SupportsCall(instruction) {
 				return nil
 			}
-			if len(call.Args) == 1 && analysis.sizes != nil {
+			if len(call.Args) == 1 && analysis.Sizes != nil {
 				argument := function.Value(call.Args[0])
 				prov := provenanceForValueIR(argument, instruction, analysis)
 				if prov.ReadOnly {
 					return semanticError(fset, instruction.Position, rejectProof, "built-in clear cannot mutate a read-only slice")
 				}
-				if _, fixed := localSliceMemoryLayoutOfIR(argument, analysis, analysis.sizes); fixed {
+				if _, fixed := localSliceMemoryLayoutOfIR(argument, analysis, analysis.Sizes); fixed {
 					return nil
 				}
-				if _, fixed := copySliceLayoutOfIR(argument, analysis, analysis.sizes); fixed && canWriteProvenance(prov, 0) {
+				if _, fixed := copySliceLayoutOfIR(argument, analysis, analysis.Sizes); fixed && canWriteProvenance(prov, 0) {
 					return nil
 				}
 			}
@@ -2722,7 +2721,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			return nil
 		}
 		if _, ok := isUnsafeSizeAlignOffsetCallIR(call); ok {
-			if _, valid := evalUnsafeSizeAlignOffsetIR(instruction, analysis.sizes); valid {
+			if _, valid := evalUnsafeSizeAlignOffsetIR(instruction, analysis.Sizes); valid {
 				return nil
 			}
 			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("unsafe.%s requires a statically known Go type layout", external.Name))
@@ -2816,7 +2815,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		if len(seen) == 0 {
 			if ownership := moduleOwnership(module); ownership != nil {
 				if plan := ownership.FunctionIRs[function]; plan != nil {
-					if _, handled := plan.call(instruction); handled {
+					if _, handled := plan.Call(instruction); handled {
 						return nil
 					}
 				}
@@ -2946,7 +2945,7 @@ func staticFunctionTargetForCallIR(module *ModuleIR, function *FunctionIR, value
 		}
 	}
 	if analysis != nil {
-		if plan, ok := analysis.functionParameterIR[value]; ok && plan.Target != nil {
+		if plan, ok := analysis.FunctionParameterIR[value]; ok && plan.Target != nil {
 			return plan.Target
 		}
 	}
@@ -3009,9 +3008,9 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				return FormatError("string argument has no statically proven byte-length bound")
 			}
 			if semanticIsTaskProjectionPointer(parameterType) {
-				pointer, proven := analysis.pointerAtIR(validatedArgument, instruction)
-				state := analysis.stateBeforeIR[instruction]
-				if !proven || pointer.kind != pointerKernel || pointer.kernel == nil || !pointer.trusted ||
+				pointer, proven := analysis.PointerAtIR(validatedArgument, instruction)
+				state := analysis.StateBeforeIR[instruction]
+				if !proven || pointer.Kind != pointerKernel || pointer.kernel == nil || !pointer.trusted ||
 					!pointer.kernel.Identifies(parameterType, "ruraq.dev") ||
 					!isNonNilValueIR(validatedArgument, pointer, state) {
 					return FormatError("task projection argument requires a trusted, non-nil borrowed reference")
@@ -3024,15 +3023,15 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 					return FormatError("stack pointer parameter has non-pointer type %s", parameterType)
 				}
 				if validatedArgument.Def != nil {
-					if _, kernelField := analysis.kernelFieldsIR[validatedArgument.Def]; kernelField {
+					if _, kernelField := analysis.KernelFieldsIR[validatedArgument.Def]; kernelField {
 						return FormatError("kernel fields are read-only and their addresses cannot escape")
 					}
 				}
-				elemSize := typeSizeof(pointer.Elem(), analysis.sizes)
+				elemSize := typeSizeof(pointer.Elem(), analysis.Sizes)
 				prov := provenanceForValueIR(validatedArgument, instruction, analysis)
 				nonNilRodataOrScratch := (prov.Region == regionRodata || prov.Region == regionScratch) &&
 					prov.MinOff >= 0 && (elemSize <= 0 || prov.MaxOff+elemSize <= prov.MaxExtent)
-				if !analysis.hasStackPointerIR(validatedArgument, instruction, elemSize) && !nonNilRodataOrScratch {
+				if !analysis.HasStackPointerIR(validatedArgument, instruction, elemSize) && !nonNilRodataOrScratch {
 					if target.Signature.Recv() != nil && index == 0 {
 						return FormatError("pointer receiver must reference proven non-nil local stack storage")
 					}
@@ -3041,7 +3040,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 			}
 			if supportedSliceParameterType(parameterType) {
 				_, packet := analysis.packetViewForIR(validatedArgument.ID)
-				_, parameter := analysis.parameterSliceProofsIR[validatedArgument]
+				_, parameter := analysis.ParameterSliceProofsIR[validatedArgument]
 				_, bounded := boundedSliceLengthIR(validatedArgument, analysis, make(map[*ValueIR]bool))
 				if !packet && !parameter && !bounded {
 					return FormatError("slice argument has no proven fixed local backing")
@@ -3073,9 +3072,9 @@ func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, ana
 			continue
 		}
 		proof, ok := semanticStaticSliceValueProofIR(function, value, analysis, visiting)
-		if !ok || proof.backing == NoValue || proof.element == nil || proof.length.min == nil || proof.length.max == nil ||
-			proof.capacity.min == nil || proof.capacity.max == nil || proof.startOffset.min == nil || proof.startOffset.max == nil ||
-			proof.backingEnd.min == nil || proof.backingEnd.max == nil {
+		if !ok || proof.Backing == NoValue || proof.Element == nil || proof.Length.Min == nil || proof.Length.Max == nil ||
+			proof.Capacity.Min == nil || proof.Capacity.Max == nil || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil ||
+			proof.BackingEnd.Min == nil || proof.BackingEnd.Max == nil {
 			return dynamicSliceProofIR{}, false
 		}
 		if !hasBase {
@@ -3083,25 +3082,25 @@ func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, ana
 			hasBase = true
 			continue
 		}
-		if result.backing != proof.backing || !types.Identical(types.Unalias(result.element), types.Unalias(proof.element)) ||
-			result.backingEnd.min.Cmp(proof.backingEnd.min) != 0 || result.backingEnd.max.Cmp(proof.backingEnd.max) != 0 {
+		if result.Backing != proof.Backing || !types.Identical(types.Unalias(result.Element), types.Unalias(proof.Element)) ||
+			result.BackingEnd.Min.Cmp(proof.BackingEnd.Min) != 0 || result.BackingEnd.Max.Cmp(proof.BackingEnd.Max) != 0 {
 			return dynamicSliceProofIR{}, false
 		}
-		result.length.min = minBig(result.length.min, proof.length.min)
-		result.length.max = maxBig(result.length.max, proof.length.max)
-		result.capacity.min = minBig(result.capacity.min, proof.capacity.min)
-		result.capacity.max = maxBig(result.capacity.max, proof.capacity.max)
-		result.capacityUpper = max(result.capacityUpper, proof.capacityUpper)
-		result.startOffset.min = minBig(result.startOffset.min, proof.startOffset.min)
-		result.startOffset.max = maxBig(result.startOffset.max, proof.startOffset.max)
+		result.Length.Min = minBig(result.Length.Min, proof.Length.Min)
+		result.Length.Max = maxBig(result.Length.Max, proof.Length.Max)
+		result.Capacity.Min = minBig(result.Capacity.Min, proof.Capacity.Min)
+		result.Capacity.Max = maxBig(result.Capacity.Max, proof.Capacity.Max)
+		result.CapacityUpper = max(result.CapacityUpper, proof.CapacityUpper)
+		result.StartOffset.Min = minBig(result.StartOffset.Min, proof.StartOffset.Min)
+		result.StartOffset.Max = maxBig(result.StartOffset.Max, proof.StartOffset.Max)
 	}
 	if !hasBase {
 		return dynamicSliceProofIR{}, false
 	}
 	if hasSelfShrink {
-		result.length.min = new(big.Int)
-		result.capacity.min = new(big.Int)
-		result.startOffset.max = new(big.Int).Set(result.backingEnd.max)
+		result.Length.Min = new(big.Int)
+		result.Capacity.Min = new(big.Int)
+		result.StartOffset.Max = new(big.Int).Set(result.BackingEnd.Max)
 	}
 	return result, true
 }
@@ -3110,28 +3109,28 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 	if function == nil || value == nil || analysis == nil {
 		return dynamicSliceProofIR{}, false
 	}
-	if layout, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); ok && layout.backing != NoValue {
-		start := big.NewInt(layout.offset)
-		capacity := big.NewInt(layout.capacity)
+	if layout, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); ok && layout.Backing != NoValue {
+		start := big.NewInt(layout.Offset)
+		capacity := big.NewInt(layout.Capacity)
 		return dynamicSliceProofIR{
-			backing: layout.backing, element: layout.element,
-			low: exactRange(new(big.Int)), length: exactRange(big.NewInt(layout.length)), capacity: exactRange(capacity),
-			capacityUpper: layout.capacity, startOffset: exactRange(start),
-			backingEnd: exactRange(big.NewInt(layout.offset + layout.capacity)),
+			Backing: layout.Backing, Element: layout.Element,
+			Low: exactRange(new(big.Int)), Length: exactRange(big.NewInt(layout.Length)), Capacity: exactRange(capacity),
+			CapacityUpper: layout.Capacity, StartOffset: exactRange(start),
+			BackingEnd: exactRange(big.NewInt(layout.Offset + layout.Capacity)),
 		}, true
 	}
 	if value.Kind == ValParam {
-		if proof, ok := analysis.parameterSliceProofsIR[value]; ok && proof.backing != NoValue {
+		if proof, ok := analysis.ParameterSliceProofsIR[value]; ok && proof.Backing != NoValue {
 			return proof, true
 		}
 	}
 	if value.Def == nil {
 		return dynamicSliceProofIR{}, false
 	}
-	if proof, ok := analysis.dynamicSliceBoundsIR[value.Def]; ok {
+	if proof, ok := analysis.DynamicSliceBoundsIR[value.Def]; ok {
 		return proof, true
 	}
-	if proof, ok := analysis.dynamicPhiSlicesIR[value.Def]; ok {
+	if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok {
 		return proof, true
 	}
 	if value.Def.Operation == IROpSlice && len(value.Def.Args) > 0 {
@@ -3147,12 +3146,12 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 		}
 		if lowZero {
 			if base, ok := semanticStaticSliceValueProofIR(function, function.Value(value.Def.Args[0]), analysis, visiting); ok &&
-				base.backing != NoValue && base.length.max != nil {
-				base.length.min = new(big.Int)
-				if analysis.dynamicSliceBoundsIR == nil {
-					analysis.dynamicSliceBoundsIR = make(map[*InstructionIR]dynamicSliceProofIR)
+				base.Backing != NoValue && base.Length.Max != nil {
+				base.Length.Min = new(big.Int)
+				if analysis.DynamicSliceBoundsIR == nil {
+					analysis.DynamicSliceBoundsIR = make(map[*InstructionIR]dynamicSliceProofIR)
 				}
-				analysis.dynamicSliceBoundsIR[value.Def] = base
+				analysis.DynamicSliceBoundsIR[value.Def] = base
 				return base, true
 			}
 		}
@@ -3160,12 +3159,12 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 	if value.Def.Operation == IROpPhi {
 		proof, ok := semanticStaticSlicePhiProofIR(function, value.Def, analysis, visiting)
 		if ok {
-			analysis.dynamicPhiSlicesIR[value.Def] = proof
+			analysis.DynamicPhiSlicesIR[value.Def] = proof
 		}
 		return proof, ok
 	}
-	if proof, ok := analysis.dynamicAppendBoundsIR[value.Def]; ok {
-		return proof.result, true
+	if proof, ok := analysis.DynamicAppendBoundsIR[value.Def]; ok {
+		return proof.Result, true
 	}
 	return dynamicSliceProofIR{}, false
 }
@@ -3239,18 +3238,18 @@ func attachSpecificMethodViolationIR(callee objectCallee, contract programContra
 	}
 	receiver := callee.Signature.Recv().Type()
 	switch {
-	case contract.context == "SockAddr" && isContextType(receiver, packagePath, "SockAddr") && callee.Name == "SetAddrPort":
-		switch contract.id {
+	case contract.Context == "SockAddr" && isContextType(receiver, packagePath, "SockAddr") && callee.Name == "SetAddrPort":
+		switch contract.ID {
 		case contractCgroupBind4, contractCgroupBind6,
 			contractCgroupConnect4, contractCgroupConnect6,
 			contractCgroupSendMsg4, contractCgroupSendMsg6,
 			contractCgroupRecvMsg4, contractCgroupRecvMsg6:
 			return ""
 		default:
-			return "SetAddrPort is not writable in //ruraq:section " + contract.section
+			return "SetAddrPort is not writable in //ruraq:section " + contract.Section
 		}
-	case contract.context == "SockOpt" && isContextType(receiver, packagePath, "SockOpt") && callee.Name == "SetRetVal":
-		if contract.id == contractCgroupGetSockOpt {
+	case contract.Context == "SockOpt" && isContextType(receiver, packagePath, "SockOpt") && callee.Name == "SetRetVal":
+		if contract.ID == contractCgroupGetSockOpt {
 			return ""
 		}
 		return "SetRetVal is only valid in //ruraq:section cgroup/getsockopt"
@@ -3340,8 +3339,8 @@ func semanticTCContextRedirectIR(call *CallCommonIR, packagePath string) bool {
 		return true
 	}
 	for _, candidate := range programContracts() {
-		if (candidate.kind == ebpf.SchedCLS || candidate.kind == ebpf.SchedACT) &&
-			candidate.contextClass == contextSKB && isContextType(receiver, packagePath, candidate.context) {
+		if (candidate.Kind == ebpf.SchedCLS || candidate.Kind == ebpf.SchedACT) &&
+			candidate.ContextClass == contextSKB && isContextType(receiver, packagePath, candidate.Context) {
 			return true
 		}
 	}
@@ -3444,7 +3443,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		return nil
 	}
 	if len(returned.Args) == 0 {
-		return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s entry must return a value", contract.section))
+		return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s entry must return a value", contract.Section))
 	}
 	result := function.Value(returned.Args[0])
 	if result == nil {
@@ -3460,29 +3459,29 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		if analysis == nil {
 			return integerRange{}
 		}
-		return analysis.rangeBeforeIR(returned, id)
+		return analysis.RangeBeforeIR(returned, id)
 	}
 	if isRURAQType(result.Type, packagePath, "Verdict") {
 		abiMap := contract.verdictABIMap()
 		if len(abiMap) == 0 {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not return ruraq.Verdict", contract.section))
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not return ruraq.Verdict", contract.Section))
 		}
 		values, ok := reachingVerdictsIR(function, returned.Args[0], rangeAtReturn, packagePath, make(map[ValueID]bool))
 		if !ok || len(values) == 0 {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s verdict is not statically proven to be a valid ruraq.Verdict for this hook", contract.section))
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s verdict is not statically proven to be a valid ruraq.Verdict for this hook", contract.Section))
 		}
 		for v := range values {
 			if _, allowed := abiMap[v]; !allowed {
-				return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not support ruraq.Verdict value %d", contract.section, v))
+				return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not support ruraq.Verdict value %d", contract.Section, v))
 			}
 		}
 		return nil
 	}
-	switch contract.returns {
+	switch contract.Returns {
 	case returnLSMMac:
 		priorIndex := len(function.Params) - 1
-		if contract.abiPlan != nil && contract.abiPlan.priorVerdict >= 0 {
-			priorIndex = contract.abiPlan.priorVerdict
+		if contract.PriorVerdict >= 0 {
+			priorIndex = contract.PriorVerdict
 		}
 		if priorIndex < 0 || priorIndex >= len(function.Params) {
 			return semanticError(fset, position, rejectProof, "LSM entry is missing the previous decision parameter")
@@ -3496,8 +3495,8 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		}
 	case returnLSMCgroup:
 		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 1 {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.section))
+		if bounds.Min == nil || bounds.Max == nil || bounds.Min.Sign() < 0 || !bounds.Max.IsInt64() || bounds.Max.Int64() > 1 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.Section))
 		}
 	case returnFlowDissector:
 		if result.Kind != ValConst || result.Const == nil || result.Const.Kind() != constant.Bool {
@@ -3508,13 +3507,13 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		}
 	case returnSocketFilter:
 		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.min == nil || bounds.min.Sign() < 0 {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be proven non-negative", contract.section))
+		if bounds.Min == nil || bounds.Min.Sign() < 0 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be proven non-negative", contract.Section))
 		}
 	case returnCgroupAllowDeny, returnSocketVerdict, returnCgroupEgress, returnCgroupBind:
 		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.min == nil || bounds.max == nil || bounds.min.Sign() < 0 || !bounds.max.IsInt64() || bounds.max.Int64() > 1 {
-			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.section))
+		if bounds.Min == nil || bounds.Max == nil || bounds.Min.Sign() < 0 || !bounds.Max.IsInt64() || bounds.Max.Int64() > 1 {
+			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.Section))
 		}
 	case returnStreamParser, returnFmodret, returnAny:
 		// Any scalar value of the entry result type is permitted.
@@ -3563,7 +3562,7 @@ func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(Val
 			if isSKContextRedirect(ext, packagePath) {
 				return map[int64]bool{verdictPass: true, verdictDrop: true}, true
 			}
-			if op, ok := resolveMapOperationIR(ext, packagePath); ok && op.op == mapOpRedirect {
+			if op, ok := resolveMapOperationIR(ext, packagePath); ok && op.Op == mapOpRedirect {
 				out := map[int64]bool{verdictRedirect: true}
 				if len(val.Def.Call.Args) >= 3 {
 					sub, subOK := reachingVerdictsIR(function, val.Def.Call.Args[2], rangeAtReturn, packagePath, visiting)
@@ -3600,8 +3599,8 @@ func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(Val
 	}
 	if rangeAtReturn != nil {
 		bounds := rangeAtReturn(id)
-		if bounds.min != nil && bounds.max != nil && bounds.min.IsInt64() && bounds.max.IsInt64() {
-			lo, hi := bounds.min.Int64(), bounds.max.Int64()
+		if bounds.Min != nil && bounds.Max != nil && bounds.Min.IsInt64() && bounds.Max.IsInt64() {
+			lo, hi := bounds.Min.Int64(), bounds.Max.Int64()
 			if lo >= 0 && hi <= verdictAborted {
 				out := make(map[int64]bool, hi-lo+1)
 				for v := lo; v <= hi; v++ {
@@ -3685,7 +3684,7 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 		}
 		pcsVal := function.Value(call.Args[1])
 		layout, hasLayout := staticSliceLayoutOfIR(function, pcsVal, make(map[ValueID]bool))
-		if !hasLayout || layout.backing == NoValue || layout.length <= 0 {
+		if !hasLayout || layout.Backing == NoValue || layout.Length <= 0 {
 			return true, rejectProof, FormatError("runtime.Callers requires a fixed-size local stack-backed []uintptr slice")
 		}
 		return true, rejectProof, nil
@@ -3841,7 +3840,7 @@ func validateComplexBuiltinIR(instruction *InstructionIR) error {
 
 func resolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool) {
 	if operation, ok := syncAtomicOperationObject(functionObject(function)); ok {
-		name := "sync/atomic." + string(operation)
+		name := "sync/atomic." + operation
 		return semanticOperation{
 			reason: name + " requires sequentially consistent ordering, which the selected BPF target does not guarantee",
 		}, true
@@ -4043,7 +4042,7 @@ func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, rura
 		if _, isSentinel := sentinelErrorCodeIR(global, ruraqPackagePath); isSentinel {
 			return nil
 		}
-		if channels != nil && channels.resolveIR(function, instruction.ID).ok {
+		if channels != nil && channels.ResolveIR(function, instruction.ID).Ok {
 			return nil
 		}
 	case IROpStore:
@@ -4357,6 +4356,81 @@ func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
 	diagnostic.Cause = err
 	return diagnostic
 }
+
+// RejectionReason classifies why semantic validation rejected an operation.
+type RejectionReason = rejectionReason
+
+const (
+	RejectProof          = rejectProof
+	RejectImplementation = rejectImplementation
+	RejectTarget         = rejectTarget
+	RejectRuntime        = rejectRuntime
+)
+
+func SourceError(fset *token.FileSet, pos token.Pos, message string) *diagnosticError {
+	return sourceError(fset, pos, message)
+}
+func WrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
+	return wrapSourceError(fset, pos, err)
+}
+func SemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
+	return semanticError(fset, pos, reason, message)
+}
+func SourceFileContextError(path, message string) error {
+	return sourceFileContextError(path, message)
+}
+func ValidateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps goMapCompilation, functionPlan *FunctionPlan, globalLayouts ...*globalLayout) error {
+	return validateFunctionSemanticsIR(module, function, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan, globalLayouts...)
+}
+func ValidateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, irFunction *FunctionIR) error {
+	return validateSourceBodyIR(fset, function, info, irFunction)
+}
+func FunctionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, channels *channelCompilation) []ProofWitness {
+	return functionAnalysisProofsIR(function, analysis, channels)
+}
+func ResolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool) {
+	return resolveSemanticOperationIR(function)
+}
+func SyncMutexOperationIR(call *CallCommonIR) (string, bool) { return syncMutexOperationIR(call) }
+func IsSyncMutexType(typ types.Type) bool                   { return isSyncMutexType(typ) }
+func HasSemanticReferrersIR(value *ValueIR) bool            { return hasSemanticReferrersIR(value) }
+func IsContextAllocationIR(instruction *InstructionIR, packagePath string) bool {
+	return isContextAllocationIR(instruction, packagePath)
+}
+func IsSupportedClosureFreeVarIR(function *FunctionIR, freevar *ValueIR) bool {
+	return isSupportedClosureFreeVarIR(function, freevar)
+}
+func IsEmptyRangeLoopIR(function *FunctionIR, block *BlockIR) bool {
+	return isEmptyRangeLoopIR(function, block)
+}
+func IsSentinelErrorPanicIR(function *FunctionIR, panicInstr *InstructionIR, packagePath string) bool {
+	return isSentinelErrorPanicIR(function, panicInstr, packagePath)
+}
+func IsSentinelErrorPanicArgValueIR(function *FunctionIR, arg *ValueIR, packagePath string) bool {
+	return isSentinelErrorPanicArgValueIR(function, arg, packagePath)
+}
+func IsUnreachablePanicArgumentIR(fn *FunctionIR, value *ValueIR, analysis *functionAnalysis) bool {
+	return isUnreachablePanicArgumentIR(fn, value, analysis)
+}
+func PanicIsStaticallyUnreachableIR(fn *FunctionIR, inst *InstructionIR, analysis *functionAnalysis) bool {
+	return panicIsStaticallyUnreachableIR(fn, inst, analysis)
+}
+func SemanticUnsafePointerConversionIR(source, destination types.Type) bool {
+	return semanticUnsafePointerConversionIR(source, destination)
+}
+func SupportedStaticInterfaceValueIR(function *FunctionIR, instruction *InstructionIR) bool {
+	return supportedStaticInterfaceValueIR(function, instruction)
+}
+func ValidateKernelProjectionDeclarations(pkg *types.Package, fset *token.FileSet, packagePath string) error {
+	return validateKernelProjectionDeclarations(pkg, fset, packagePath)
+}
+func ValidKernelBTFPath(path string, allowEmpty bool) bool {
+	return validKernelBTFPath(path, allowEmpty)
+}
+func WrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, err error) error {
+	return wrapSemanticError(fset, pos, reason, err)
+}
+func ReachableBlocksIR(function *FunctionIR) []*BlockIR { return reachableBlocksIR(function) }
 
 // semanticOperation is a Go operation whose implementation needs a target
 // contract that ordinary SSA lowering cannot provide.

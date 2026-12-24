@@ -132,7 +132,7 @@ var specSections = []specSection{
 		Title: "Types and representation",
 		Sources: []specSource{
 			{
-				File: "internal/semantic.go",
+				File: "internal/check/semantic.go",
 				Headings: []string{
 					"Booleans and integers",
 					"Floating-point values",
@@ -153,14 +153,14 @@ var specSections = []specSection{
 		ID:    "Safety_proofs_and_static_analysis",
 		Title: "Safety proofs and static analysis",
 		Sources: []specSource{
-			{File: "internal/analysis.go", PromoteHeading: true},
+			{File: "internal/check/analyzer.go", PromoteHeading: true},
 		},
 	},
 	{
 		ID:    "Expressions_operators_and_builtins",
 		Title: "Expressions, operators, and built-ins",
 		Sources: []specSource{
-			{File: "internal/semantic.go", Headings: []string{"Operators and shifts"}},
+			{File: "internal/check/semantic.go", Headings: []string{"Operators and shifts"}},
 			{File: "internal/stdlib.go", Headings: []string{"Built-in functions"}},
 		},
 	},
@@ -189,7 +189,7 @@ var specSections = []specSection{
 		Title: "Variables, globals, and maps",
 		Sources: []specSource{
 			{File: "internal/loader/staticinit.go"},
-			{File: "internal/bpf_maps.go"},
+			{File: "internal/check/mapplan.go"},
 			{File: "internal/go_map.go"},
 		},
 	},
@@ -197,8 +197,7 @@ var specSections = []specSection{
 		ID:    "Concurrency_timers_atomics_and_spin_locks",
 		Title: "Concurrency, timers, atomics, and spin locks",
 		Sources: []specSource{
-			{File: "internal/async.go"},
-			{File: "internal/channels.go"},
+			{File: "internal/check/conc.go"},
 			{File: "internal/atomic.go"},
 		},
 	},
@@ -206,8 +205,7 @@ var specSections = []specSection{
 		ID:    "Kernel_object_ownership_and_arenas",
 		Title: "Kernel object ownership and arenas",
 		Sources: []specSource{
-			{File: "internal/objects.go"},
-			{File: "internal/arena.go"},
+			{File: "internal/check/kptr.go"},
 		},
 	},
 	{

@@ -506,12 +506,12 @@ func recordTrimRightBoundsIR(call *InstructionIR, analysis *functionAnalysis) {
 		return
 	}
 	zero := exactRange(new(big.Int))
-	analysis.dynamicSliceBoundsIR[call] = dynamicSliceProofIR{
-		backing: layout.backing, element: layout.element, low: zero,
-		length:   integerRange{min: new(big.Int), max: big.NewInt(layout.length)},
-		capacity: exactRange(big.NewInt(layout.capacity)), capacityUpper: layout.capacity,
-		startOffset: exactRange(big.NewInt(layout.offset)),
-		backingEnd:  exactRange(big.NewInt(layout.offset + layout.capacity)),
+	analysis.DynamicSliceBoundsIR[call] = dynamicSliceProofIR{
+		Backing: layout.backing, Element: layout.element, Low: zero,
+		Length:   integerRange{Min: new(big.Int), Max: big.NewInt(layout.length)},
+		Capacity: exactRange(big.NewInt(layout.capacity)), CapacityUpper: layout.capacity,
+		StartOffset: exactRange(big.NewInt(layout.offset)),
+		BackingEnd:  exactRange(big.NewInt(layout.offset + layout.capacity)),
 	}
 }
 
@@ -611,9 +611,9 @@ func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen m
 		}
 		seen[value] = true
 		defer delete(seen, value)
-		if proof, ok := analysis.dynamicPhiSlicesIR[value.Def]; ok && proof.length.max != nil &&
-			proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
-			return proof.length.max.Int64(), true
+		if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok && proof.Length.Max != nil &&
+			proof.Length.Max.IsInt64() && proof.Length.Max.Sign() >= 0 {
+			return proof.Length.Max.Int64(), true
 		}
 		if value.Function != nil {
 			maximum := int64(0)
@@ -939,9 +939,9 @@ func validateMathRandV2Call(call *InstructionIR, analysis *functionAnalysis) err
 		argument := callArgumentValue(call, 0)
 		bounds := integerRange{}
 		if analysis != nil && argument != nil {
-			bounds = analysis.rangeBeforeIR(call, argument.ID)
+			bounds = analysis.RangeBeforeIR(call, argument.ID)
 		}
-		if bounds.max != nil && bounds.max.Sign() <= 0 {
+		if bounds.Max != nil && bounds.Max.Sign() <= 0 {
 			return FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
 		}
 	}
@@ -1237,9 +1237,9 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 		b.normalize(asm.R1, argument.Type)
 		bounds := integerRange{}
 		if b.analysis != nil {
-			bounds = b.analysis.rangeBeforeIR(call, argument.ID)
+			bounds = b.analysis.RangeBeforeIR(call, argument.ID)
 		}
-		if bounds.min == nil || bounds.min.Sign() <= 0 {
+		if bounds.Min == nil || bounds.Min.Sign() <= 0 {
 			okLabel := b.valueLabelIR(call.ID, "rand_bound_ok")
 			if operation.signed {
 				if operation.width == 32 {
@@ -2641,9 +2641,9 @@ func (b *backend) loadProvenSliceLengthIR(value *ValueIR, register asm.Register)
 		}
 	}
 	if proof, ok := dynamicSliceProofForValueIR(value, b.analysis); ok &&
-		proof.length.min != nil && proof.length.max != nil &&
-		proof.length.min.Cmp(proof.length.max) == 0 && proof.length.min.IsInt64() {
-		length := proof.length.min.Int64()
+		proof.Length.Min != nil && proof.Length.Max != nil &&
+		proof.Length.Min.Cmp(proof.Length.Max) == 0 && proof.Length.Min.IsInt64() {
+		length := proof.Length.Min.Int64()
 		if length < 0 || length > math.MaxInt32 {
 			return FormatError("proven slice length is outside the supported range")
 		}
@@ -2745,7 +2745,7 @@ func (compilation *slogCompilation) addResources(resources map[string]mapResourc
 		return FormatError("slog transport map name %q conflicts with a declared map", ringName)
 	}
 	const ringBytes = 256 << 10
-	resources[ringName] = mapResource{name: ringName, kind: ebpf.RingBuf, maxEntries: ringBytes, compilerManaged: true}
+	resources[ringName] = mapResource{Name: ringName, Kind: ebpf.RingBuf, MaxEntries: ringBytes, CompilerManaged: true}
 	specs[ringName] = &ebpf.MapSpec{Name: ringName, Type: ebpf.RingBuf, MaxEntries: ringBytes}
 	var root *sourcePackage
 	for _, source := range sources {
@@ -4505,7 +4505,7 @@ func (b *backend) lowerMapsSeqForEachIR(callIR *InstructionIR) error {
 	cbPtr.Src = asm.PseudoFunc
 	cbPtr = cbPtr.WithReference(callbackSym)
 	b.emit(
-		asm.LoadMapPtr(asm.R1, 0).WithReference(resource.name),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name),
 		cbPtr,
 		asm.Mov.Imm(asm.R3, 0),
 		asm.Mov.Imm(asm.R4, 0),

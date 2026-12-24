@@ -35,7 +35,7 @@ func TestArenaOwnershipUsesMIRValueIDs(t *testing.T) {
 		ID: 3, Kind: ValInstr, Function: function, Def: phi,
 		Type: types.NewPointer(types.Typ[types.Uint32]),
 	})
-	plan := &arenaFunctionPlan{calls: map[*InstructionIR]arenaOperation{
+	plan := &arenaFunctionPlan{Calls: map[*InstructionIR]arenaOperation{
 		allocation: {Kind: arenaAllocatePages},
 	}}
 

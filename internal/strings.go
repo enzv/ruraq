@@ -1058,8 +1058,8 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 	seen[value] = true
 	defer delete(seen, value)
 
-	if analysis != nil && analysis.globals != nil {
-		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.globals); ok {
+	if analysis != nil && analysis.Globals != nil {
+		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.Globals); ok {
 			return entry.Length, true
 		}
 	}
@@ -1078,7 +1078,7 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 		if analysis == nil {
 			return 0, false
 		}
-		maximum, ok := analysis.parameterStringBoundsIR[value.ID]
+		maximum, ok := analysis.ParameterStringBoundsIR[value.ID]
 		return maximum, ok
 	case ValInstr:
 		instruction := value.Def
@@ -1143,9 +1143,9 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 					src := value.Function.Value(ptr.Def.Call.Args[0])
 					if maxLen, ok := boundedSliceLengthWithParamsIR(src, analysis, paramBounds, make(map[*ValueIR]bool)); ok && maxLen >= 0 {
 						if analysis != nil {
-							nRange := analysis.rangeBeforeIR(instruction, call.Args[1])
-							if nRange.max != nil && nRange.max.IsInt64() && nRange.max.Sign() >= 0 && nRange.max.Int64() < maxLen {
-								maxLen = nRange.max.Int64()
+							nRange := analysis.RangeBeforeIR(instruction, call.Args[1])
+							if nRange.Max != nil && nRange.Max.IsInt64() && nRange.Max.Sign() >= 0 && nRange.Max.Int64() < maxLen {
+								maxLen = nRange.Max.Int64()
 							}
 						}
 						return maxLen, true
@@ -1324,15 +1324,15 @@ func isCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *function
 	} else if external != nil {
 		object, name, signature = external.Object, external.Name, external.Signature
 	}
-	if object == nil || signature == nil || signature.Recv() == nil || object.Pkg() == nil || object.Pkg().Path() != analysis.packagePath {
+	if object == nil || signature == nil || signature.Recv() == nil || object.Pkg() == nil || object.Pkg().Path() != analysis.PackagePath {
 		return false
 	}
 	receiver := types.Unalias(signature.Recv().Type())
 	if name == "Bytes" {
-		return isContextType(receiver, analysis.packagePath, "Comm")
+		return isContextType(receiver, analysis.PackagePath, "Comm")
 	}
 	named, ok := receiver.(*types.Named)
-	return name == "String" && ok && named.Obj().Name() == "Comm" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == analysis.packagePath
+	return name == "String" && ok && named.Obj().Name() == "Comm" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == analysis.PackagePath
 }
 
 func constantInt64ValueIR(value *ValueIR) (int64, bool) {
@@ -1524,7 +1524,7 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 	// If slicing s[low:] with low proven in [0, len(s)-1] by a dominating
 	// forward/reverse loop induction, 0 <= low < len(s) holds directly.
 	if slice.Args[1] != NoValue && slice.Args[2] == NoValue {
-		if state, ok := analysis.stateBeforeIR[slice]; ok {
+		if state, ok := analysis.StateBeforeIR[slice]; ok {
 			if _, ok := rangeIndexInductionRangeIR(fn, slice, base.ID, slice.Args[1], analysis, state); ok {
 				return true
 			}
@@ -1534,7 +1534,7 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 	var state flowStateIR
 	hasState := false
 	if analysis != nil {
-		state, hasState = analysis.stateBeforeIR[slice]
+		state, hasState = analysis.StateBeforeIR[slice]
 	}
 
 	// Collect all len(base) ValueIDs in fn so dominating order facts
@@ -1561,7 +1561,7 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 			return exactRange(big.NewInt(c))
 		}
 		if analysis != nil {
-			return analysis.rangeBeforeIR(slice, id)
+			return analysis.RangeBeforeIR(slice, id)
 		}
 		return integerRange{}
 	}
@@ -1581,7 +1581,7 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 			return true
 		}
 		r := rangeOf(id)
-		if r.min != nil && r.min.Sign() >= 0 {
+		if r.Min != nil && r.Min.Sign() >= 0 {
 			return true
 		}
 		if minVal, ok := dominatingVarLowerBoundIR(fn, slice, id); ok && minVal >= 0 {
@@ -1663,7 +1663,7 @@ func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnaly
 			}
 		}
 		r := rangeOf(id)
-		if hasExactBaseLen && r.max != nil && r.max.IsInt64() && r.max.Int64() <= exactBaseLen {
+		if hasExactBaseLen && r.Max != nil && r.Max.IsInt64() && r.Max.Int64() <= exactBaseLen {
 			return true
 		}
 		if hasState {
@@ -1937,7 +1937,7 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 		}
 	}
 	if analysis != nil {
-		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.globals); isROSlice {
+		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice {
 			return info.Length, true
 		}
 	}
@@ -1978,15 +1978,15 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 	}
 	if value.Kind != ValInstr || value.Def == nil || value.Function == nil || analysis == nil {
 		if value.Kind == ValParam && analysis != nil {
-			if proof, ok := analysis.parameterSliceProofsIR[value]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
-				return proof.length.max.Int64(), true
+			if proof, ok := analysis.ParameterSliceProofsIR[value]; ok && proof.Length.Max.IsInt64() && proof.Length.Max.Sign() >= 0 {
+				return proof.Length.Max.Int64(), true
 			}
 		}
 		return 0, false
 	}
 	instruction := value.Def
 	if instruction.Operation == IROpMakeSlice {
-		if maximum, ok := analysis.makeSliceBoundsIR[instruction]; ok {
+		if maximum, ok := analysis.MakeSliceBoundsIR[instruction]; ok {
 			return maximum, true
 		}
 		if len(instruction.Args) > 1 {
@@ -2002,11 +2002,11 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 		// only known at runtime.
 		return 16, true
 	}
-	if proof, ok := analysis.dynamicSliceBoundsIR[instruction]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
-		return proof.length.max.Int64(), true
+	if proof, ok := analysis.DynamicSliceBoundsIR[instruction]; ok && proof.Length.Max.IsInt64() && proof.Length.Max.Sign() >= 0 {
+		return proof.Length.Max.Int64(), true
 	}
-	if proof, ok := analysis.dynamicPhiSlicesIR[instruction]; ok && proof.length.max.IsInt64() && proof.length.max.Sign() >= 0 {
-		return proof.length.max.Int64(), true
+	if proof, ok := analysis.DynamicPhiSlicesIR[instruction]; ok && proof.Length.Max.IsInt64() && proof.Length.Max.Sign() >= 0 {
+		return proof.Length.Max.Int64(), true
 	}
 	if instruction.Operation == IROpPhi && len(instruction.PhiEdges) > 0 {
 		var maximum int64
@@ -2045,7 +2045,7 @@ func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
 	}
 	if analysis == nil || value.Kind != ValInstr || value.Def == nil {
 		if analysis != nil && value.Kind == ValParam {
-			_, ok := analysis.parameterSliceProofsIR[value]
+			_, ok := analysis.ParameterSliceProofsIR[value]
 			return ok
 		}
 		return false
@@ -2053,16 +2053,16 @@ func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
 	instruction := value.Def
 	switch instruction.Operation {
 	case IROpMakeSlice:
-		_, ok := analysis.makeSliceBoundsIR[instruction]
+		_, ok := analysis.MakeSliceBoundsIR[instruction]
 		return ok
 	case IROpSlice:
-		_, ok := analysis.dynamicSliceBoundsIR[instruction]
+		_, ok := analysis.DynamicSliceBoundsIR[instruction]
 		return ok
 	case IROpCall:
 		if instruction.Call == nil {
 			return false
 		}
-		if _, ok := analysis.dynamicAppendBoundsIR[instruction]; ok {
+		if _, ok := analysis.DynamicAppendBoundsIR[instruction]; ok {
 			return true
 		}
 		if isCommCallIR(instruction.Call.StaticCallee, instruction.Call.StaticExt, analysis) {
@@ -2070,7 +2070,7 @@ func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
 		}
 		return false
 	case IROpPhi:
-		_, ok := analysis.dynamicPhiSlicesIR[instruction]
+		_, ok := analysis.DynamicPhiSlicesIR[instruction]
 		return ok
 	case IROpConvert:
 		if len(instruction.Args) == 0 {

@@ -61,6 +61,9 @@ import (
 type SourcePackage struct {
 	PkgPath         string
 	Name            string
+	Dir             string
+	ModulePath      string
+	ModuleDir       string
 	GoFiles         []string
 	Fset            *token.FileSet
 	Syntax          []*ast.File

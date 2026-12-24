@@ -49,12 +49,12 @@ func TestAsyncPlannerUsesModuleIRCallTargets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("plan MIR asynchronous launch: %v", err)
 		}
-		site := planned.byLaunchIR[launch]
-		if site == nil || site.parentIR != parent || site.targetIR != target || len(site.arguments) != 1 {
+		site := planned.ByLaunchIR[launch]
+		if site == nil || site.ParentIR != parent || site.TargetIR != target || len(site.Arguments) != 1 {
 			t.Fatalf("MIR launch site = %#v, want parent/target and one argument", site)
 		}
-		argument := site.arguments[0]
-		if argument.valueID == NoValue || parent.Value(argument.valueID) == nil || argument.capture {
+		argument := site.Arguments[0]
+		if argument.ValueID == NoValue || parent.Value(argument.ValueID) == nil || argument.Capture {
 			t.Fatalf("MIR launch argument = %#v, want a source ValueID and no capture", argument)
 		}
 	})
@@ -75,8 +75,8 @@ func TestAsyncPlannerUsesModuleIRCallTargets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("plan MIR asynchronous closure: %v", err)
 		}
-		if len(planned.sites) != 1 || planned.byLaunchIR[launch] == nil || len(planned.capturedValues) != 1 || !planned.failureFunctionsIR[module.Entry] {
-			t.Fatalf("MIR async plan = sites %d, launches %d, captures %d, entry failure flag %t; want 1/1/1/true", len(planned.sites), len(planned.byLaunchIR), len(planned.capturedValues), planned.failureFunctionsIR[module.Entry])
+		if len(planned.Sites) != 1 || planned.ByLaunchIR[launch] == nil || len(planned.CapturedValues) != 1 || !planned.FailureFunctionsIR[module.Entry] {
+			t.Fatalf("MIR async plan = sites %d, launches %d, captures %d, entry failure flag %t; want 1/1/1/true", len(planned.Sites), len(planned.ByLaunchIR), len(planned.CapturedValues), planned.FailureFunctionsIR[module.Entry])
 		}
 	})
 

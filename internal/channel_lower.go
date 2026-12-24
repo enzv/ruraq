@@ -4,12 +4,46 @@
 package internal
 
 import (
+	"errors"
+	"fmt"
 	"go/types"
 	"sort"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
+
+type channelScratch struct {
+	key           int16
+	diagnosticKey int16
+	value         int16
+	flags         int16
+	errno         int16
+}
+
+type channelMapLockScratch struct {
+	resource *channelResource
+	value    int16
+	flags    int16
+}
+
+type channelSelectScratch struct {
+	key           int16
+	diagnosticKey int16
+	chosen        int16
+	best          int16
+	errno         int16
+	priorities    []int16
+	locks         []channelMapLockScratch
+	sendValues    []int16
+}
+
+type asyncLaunchScratch struct {
+	key       int16
+	value     int16
+	arguments []int16
+}
 
 func (b *backend) allocateChannelScratch(instruction *InstructionIR, _ channelResolution) (channelScratch, error) {
 	scratch := channelScratch{}
@@ -43,12 +77,12 @@ func (b *backend) allocateChannelSelectScratch(selectStmt *InstructionIR, select
 		return channelSelectScratch{}, err
 	}
 	if stackAfterScratch > maxStackBytes {
-		return channelSelectScratch{}, FormatError("buffered select resource limit: %d communication cases across %d channel maps require %d stack bytes total (%d additional bytes; %d already used; eBPF limit is %d)", len(selection.cases), distinctChannels, stackAfterScratch, stackAfterScratch-b.frame.bytes(), b.frame.bytes(), maxStackBytes)
+		return channelSelectScratch{}, FormatError("buffered select resource limit: %d communication cases across %d channel maps require %d stack bytes total (%d additional bytes; %d already used; eBPF limit is %d)", len(selection.Cases), distinctChannels, stackAfterScratch, stackAfterScratch-b.frame.bytes(), b.frame.bytes(), maxStackBytes)
 	}
 
 	scratch := channelSelectScratch{
-		priorities: make([]int16, len(selection.cases)),
-		sendValues: make([]int16, len(selection.cases)),
+		priorities: make([]int16, len(selection.Cases)),
+		sendValues: make([]int16, len(selection.Cases)),
 	}
 	if scratch.key, err = b.allocate(4); err != nil {
 		return channelSelectScratch{}, err
@@ -65,12 +99,12 @@ func (b *backend) allocateChannelSelectScratch(selectStmt *InstructionIR, select
 	if scratch.errno, err = b.allocate(4); err != nil {
 		return channelSelectScratch{}, err
 	}
-	for index, communication := range selection.cases {
+	for index, communication := range selection.Cases {
 		if scratch.priorities[index], err = b.allocate(4); err != nil {
 			return channelSelectScratch{}, err
 		}
-		_, elementSize, elementAlign := channelResolutionElement(communication.channel)
-		if communication.state.Dir != types.SendOnly || !communication.channel.ok || elementSize == 0 {
+		_, elementSize, elementAlign := channelResolutionElement(communication.Channel)
+		if communication.State.Dir != types.SendOnly || !communication.Channel.Ok || elementSize == 0 {
 			continue
 		}
 		if elementSize < 0 || elementSize > maxChannelBufferBytes || elementAlign <= 0 || elementAlign > 8 {
@@ -81,16 +115,16 @@ func (b *backend) allocateChannelSelectScratch(selectStmt *InstructionIR, select
 		}
 	}
 	resources := make(map[*channelResource]struct{})
-	for _, communication := range selection.cases {
-		if communication.channel.resource != nil {
-			resources[communication.channel.resource] = struct{}{}
+	for _, communication := range selection.Cases {
+		if communication.Channel.Resource != nil {
+			resources[communication.Channel.Resource] = struct{}{}
 		}
 	}
 	ordered := make([]*channelResource, 0, len(resources))
 	for resource := range resources {
 		ordered = append(ordered, resource)
 	}
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].identity < ordered[j].identity })
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Identity < ordered[j].Identity })
 	scratch.locks = make([]channelMapLockScratch, len(ordered))
 	for index, resource := range ordered {
 		value, err := b.allocate(8)
@@ -114,10 +148,10 @@ func channelSelectStackRequirement(current int, selection channelSelect) (requir
 	for _, size := range []int{4, 4, 8, 8, 4} {
 		reserve(size, 8)
 	}
-	for _, communication := range selection.cases {
+	for _, communication := range selection.Cases {
 		reserve(4, 8) // Random arbitration priority.
-		_, elementSize, elementAlign := channelResolutionElement(communication.channel)
-		if communication.state.Dir != types.SendOnly || !communication.channel.ok || elementSize == 0 {
+		_, elementSize, elementAlign := channelResolutionElement(communication.Channel)
+		if communication.State.Dir != types.SendOnly || !communication.Channel.Ok || elementSize == 0 {
 			continue
 		}
 		if elementSize < 0 || elementSize > maxChannelBufferBytes || elementAlign <= 0 || elementAlign > 8 {
@@ -126,9 +160,9 @@ func channelSelectStackRequirement(current int, selection channelSelect) (requir
 		reserve(elementSize, elementAlign)
 	}
 	resources := make(map[*channelResource]struct{})
-	for _, communication := range selection.cases {
-		if communication.channel.resource != nil {
-			resources[communication.channel.resource] = struct{}{}
+	for _, communication := range selection.Cases {
+		if communication.Channel.Resource != nil {
+			resources[communication.Channel.Resource] = struct{}{}
 		}
 	}
 	for range resources {
@@ -139,21 +173,21 @@ func channelSelectStackRequirement(current int, selection channelSelect) (requir
 }
 
 func (b *backend) lowerChannelSelect(selectStmt *InstructionIR) error {
-	selection, ok := b.channels.selectsIR[selectStmt]
+	selection, ok := b.channels.SelectsIR[selectStmt]
 	if !ok {
 		return FormatError("select has no validated static channel operation")
 	}
 	if err := b.initializeSelectResults(selectStmt); err != nil {
 		return err
 	}
-	if len(selection.cases) == 0 || !selectionHasBufferedChannel(selection) {
+	if len(selection.Cases) == 0 || !selectionHasBufferedChannel(selection) {
 		return nil
 	}
 	scratch, exists := b.channelSelectScratch[selectStmt]
 	if !exists {
 		return FormatError("select channel operation has no transaction scratch")
 	}
-	diagnosticID, hasDiagnostic := b.channels.diagnosticIDsIR[selectStmt]
+	diagnosticID, hasDiagnostic := b.channels.DiagnosticIDsIR[selectStmt]
 	if selectionHasPersistentChannel(selection) && !hasDiagnostic {
 		return FormatError("persistent select operation has no diagnostic identity")
 	}
@@ -161,9 +195,9 @@ func (b *backend) lowerChannelSelect(selectStmt *InstructionIR) error {
 		// The instruction's signed immediate preserves the 32-bit map key.
 		b.emit(asm.StoreImm(asm.R10, scratch.diagnosticKey, int64(int32(diagnosticID)), asm.Word))
 	}
-	for index, communication := range selection.cases {
-		if communication.state.Dir == types.SendOnly && !communication.channel.nil &&
-			(communication.channel.resource != nil || communication.channel.local != nil) {
+	for index, communication := range selection.Cases {
+		if communication.State.Dir == types.SendOnly && !communication.Channel.Nil &&
+			(communication.Channel.Resource != nil || communication.Channel.Local != nil) {
 			if err := b.snapshotChannelSend(communication, scratch.sendValues[index]); err != nil {
 				return err
 			}
@@ -198,19 +232,19 @@ func (b *backend) lowerChannelSelect(selectStmt *InstructionIR) error {
 
 	seenResources := make(map[*channelResource]bool)
 	seenLocals := make(map[*localChannelResource]bool)
-	for _, communication := range selection.cases {
-		resolution := communication.channel
+	for _, communication := range selection.Cases {
+		resolution := communication.Channel
 		switch {
-		case resolution.resource != nil:
-			if seenResources[resolution.resource] {
+		case resolution.Resource != nil:
+			if seenResources[resolution.Resource] {
 				continue
 			}
-			seenResources[resolution.resource] = true
-		case resolution.local != nil:
-			if seenLocals[resolution.local] {
+			seenResources[resolution.Resource] = true
+		case resolution.Local != nil:
+			if seenLocals[resolution.Local] {
 				continue
 			}
-			seenLocals[resolution.local] = true
+			seenLocals[resolution.Local] = true
 		default:
 			continue
 		}
@@ -222,27 +256,27 @@ func (b *backend) lowerChannelSelect(selectStmt *InstructionIR) error {
 
 	b.emit(asm.Mov.Imm(asm.R0, -1), asm.StoreMem(asm.R10, scratch.chosen, asm.R0, asm.DWord))
 	b.emit(asm.LoadImm(asm.R0, int64(uint64(1)<<32), asm.DWord), asm.StoreMem(asm.R10, scratch.best, asm.R0, asm.DWord))
-	for index, communication := range selection.cases {
-		if communication.channel.resource == nil && communication.channel.local == nil {
+	for index, communication := range selection.Cases {
+		if communication.Channel.Resource == nil && communication.Channel.Local == nil {
 			continue
 		}
-		if err := b.loadSelectChannelValue(scratch, communication.channel, asm.R1); err != nil {
+		if err := b.loadSelectChannelValue(scratch, communication.Channel, asm.R1); err != nil {
 			return err
 		}
-		capacity := channelResolutionCapacity(communication.channel)
+		capacity := channelResolutionCapacity(communication.Channel)
 		b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word))
 		notReady := b.newLabel("channel_case_not_ready")
-		if communication.state.Dir == types.SendOnly {
-			if communication.channel.local != nil {
+		if communication.State.Dir == types.SendOnly {
+			if communication.Channel.Local != nil {
 				b.emit(asm.LoadMem(asm.R0, asm.R1, localChannelClosedOffset, asm.Word), asm.JNE.Imm(asm.R0, 0, notReady))
 			}
-			if communication.channel.local != nil && communication.channel.local.dynamic {
+			if communication.Channel.Local != nil && communication.Channel.Local.Dynamic {
 				b.emit(asm.LoadMem(asm.R0, asm.R1, localChannelCapacityOffset, asm.Word), asm.JGE.Reg(asm.R2, asm.R0, notReady))
 			} else {
 				b.emit(asm.JEq.Imm(asm.R2, int32(capacity), notReady))
 			}
 		} else {
-			if communication.channel.local != nil {
+			if communication.Channel.Local != nil {
 				ready := b.newLabel("channel_closed_receive_ready")
 				b.emit(asm.JNE.Imm(asm.R2, 0, ready))
 				b.emit(asm.LoadMem(asm.R0, asm.R1, localChannelClosedOffset, asm.Word), asm.JEq.Imm(asm.R0, 0, notReady))
@@ -256,19 +290,19 @@ func (b *backend) lowerChannelSelect(selectStmt *InstructionIR) error {
 			asm.LoadMem(asm.R1, asm.R10, scratch.best, asm.DWord),
 			asm.JGE.Reg(asm.R0, asm.R1, notReady),
 			asm.StoreMem(asm.R10, scratch.best, asm.R0, asm.DWord),
-			asm.Mov.Imm(asm.R0, int32(communication.caseIndex)),
+			asm.Mov.Imm(asm.R0, int32(communication.CaseIndex)),
 			asm.StoreMem(asm.R10, scratch.chosen, asm.R0, asm.DWord),
 		)
 		b.mark(notReady)
 	}
 	b.emit(asm.LoadMem(asm.R0, asm.R10, scratch.chosen, asm.DWord), asm.JEq.Imm(asm.R0, -1, noReady))
-	caseLabels := make([]string, len(selection.cases))
-	for index, communication := range selection.cases {
+	caseLabels := make([]string, len(selection.Cases))
+	for index, communication := range selection.Cases {
 		caseLabels[index] = b.newLabel("channel_selected_case")
-		b.emit(asm.JEq.Imm(asm.R0, int32(communication.caseIndex), caseLabels[index]))
+		b.emit(asm.JEq.Imm(asm.R0, int32(communication.CaseIndex), caseLabels[index]))
 	}
 	b.emit(asm.Ja.Label(corrupt))
-	for index, communication := range selection.cases {
+	for index, communication := range selection.Cases {
 		b.mark(caseLabels[index])
 		if err := b.commitChannelCase(selectStmt, communication, scratch, index, corrupt); err != nil {
 			return err
@@ -377,7 +411,7 @@ func (b *backend) lookupSelectChannels(scratch channelSelectScratch, mapFailure 
 	b.emit(asm.StoreImm(asm.R10, scratch.key, 0, asm.Word))
 	for _, lock := range scratch.locks {
 		b.emit(
-			asm.LoadMapPtr(asm.R1, 0).WithReference(lock.resource.mapResource.name),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(lock.resource.MapResource.Name),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(scratch.key)),
 			kernelHelperInstruction(asm.FnMapLookupElem),
@@ -399,14 +433,14 @@ func (b *backend) loadSelectMapValue(scratch channelSelectScratch, resource *cha
 }
 
 func (b *backend) loadSelectChannelValue(scratch channelSelectScratch, resolution channelResolution, register asm.Register) error {
-	if resolution.resource != nil {
-		b.loadSelectMapValue(scratch, resolution.resource, register)
+	if resolution.Resource != nil {
+		b.loadSelectMapValue(scratch, resolution.Resource, register)
 		return nil
 	}
-	if resolution.local == nil || resolution.local.irMake == nil || resolution.local.irFunction != b.irFunction {
+	if resolution.Local == nil || resolution.Local.IrMake == nil || resolution.Local.IrFunction != b.irFunction {
 		return FormatError("local channel storage does not belong to the current function")
 	}
-	storage, ok := b.channelLocalStorageIR[resolution.local.irMake]
+	storage, ok := b.channelLocalStorageIR[resolution.Local.IrMake]
 	if !ok {
 		return FormatError("local channel has no stack backing")
 	}
@@ -427,16 +461,16 @@ func (b *backend) unlockSelectChannels(scratch channelSelectScratch, count int) 
 }
 
 func (b *backend) commitChannelCase(selectStmt *InstructionIR, communication channelCase, scratch channelSelectScratch, caseIndex int, corrupt string) error {
-	resolution := communication.channel
+	resolution := communication.Channel
 	element, elementSize, _ := channelResolutionElement(resolution)
 	capacity := channelResolutionCapacity(resolution)
-	if resolution.resource == nil && resolution.local == nil {
+	if resolution.Resource == nil && resolution.Local == nil {
 		return FormatError("selected nil channel case was reported ready")
 	}
 	if err := b.loadSelectChannelValue(scratch, resolution, asm.R1); err != nil {
 		return err
 	}
-	if communication.state.Dir == types.SendOnly {
+	if communication.State.Dir == types.SendOnly {
 		b.emit(
 			asm.LoadMem(asm.R2, asm.R1, channelTailOffset, asm.Word),
 			asm.JGE.Imm(asm.R2, int32(capacity), corrupt),
@@ -462,21 +496,21 @@ func (b *backend) commitChannelCase(selectStmt *InstructionIR, communication cha
 		b.emit(asm.StoreMem(asm.R1, channelTailOffset, asm.R2, asm.Word))
 		b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word), asm.Add.Imm(asm.R2, 1))
 		b.emit(asm.StoreMem(asm.R1, channelCountOffset, asm.R2, asm.Word))
-		return b.setSelectResult(selectStmt, int32(communication.caseIndex), 0)
+		return b.setSelectResult(selectStmt, int32(communication.CaseIndex), 0)
 	}
 
 	b.emit(
 		asm.LoadMem(asm.R2, asm.R1, channelHeadOffset, asm.Word),
 		asm.JGE.Imm(asm.R2, int32(capacity), corrupt),
 	)
-	if resolution.local != nil {
+	if resolution.Local != nil {
 		empty := b.newLabel("channel_closed_empty_receive")
 		done := b.newLabel("channel_receive_committed")
 		b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word), asm.JEq.Imm(asm.R2, 0, empty))
 		if err := b.emitBufferedChannelReceive(selectStmt, communication, resolution, element, elementSize, corrupt); err != nil {
 			return err
 		}
-		if err := b.setSelectResult(selectStmt, int32(communication.caseIndex), 1); err != nil {
+		if err := b.setSelectResult(selectStmt, int32(communication.CaseIndex), 1); err != nil {
 			return err
 		}
 		b.emit(asm.Ja.Label(done))
@@ -487,7 +521,7 @@ func (b *backend) commitChannelCase(selectStmt *InstructionIR, communication cha
 		)
 		// The receive extracts were zeroed before case arbitration, matching a
 		// receive from a closed, drained Go channel.
-		if err := b.setSelectResult(selectStmt, int32(communication.caseIndex), 0); err != nil {
+		if err := b.setSelectResult(selectStmt, int32(communication.CaseIndex), 0); err != nil {
 			return err
 		}
 		b.mark(done)
@@ -496,7 +530,7 @@ func (b *backend) commitChannelCase(selectStmt *InstructionIR, communication cha
 	if err := b.emitBufferedChannelReceive(selectStmt, communication, resolution, element, elementSize, corrupt); err != nil {
 		return err
 	}
-	return b.setSelectResult(selectStmt, int32(communication.caseIndex), 1)
+	return b.setSelectResult(selectStmt, int32(communication.CaseIndex), 1)
 }
 
 func (b *backend) emitBufferedChannelReceive(selectStmt *InstructionIR, communication channelCase, resolution channelResolution, element types.Type, elementSize int, corrupt string) error {
@@ -509,7 +543,7 @@ func (b *backend) emitBufferedChannelReceive(selectStmt *InstructionIR, communic
 	)
 	if elementSize != 0 {
 		b.channelSlotPointer(resolution, asm.R1, asm.R2, asm.R3)
-		if extract := selectExtract(selectStmt, 2+communication.receiveIndex); extract != nil {
+		if extract := selectExtract(selectStmt, 2+communication.ReceiveIndex); extract != nil {
 			if isScalar(element) {
 				b.emit(asm.LoadMem(asm.R0, asm.R3, 0, b.scalarSize(element)))
 				b.normalize(asm.R0, element)
@@ -612,25 +646,25 @@ func selectExtract(selectStmt *InstructionIR, index int) *InstructionIR {
 }
 
 func (b *backend) snapshotChannelSend(communication channelCase, destination int16) error {
-	_, elementSize, _ := channelResolutionElement(communication.channel)
-	if communication.channel.resource == nil && communication.channel.local == nil {
+	_, elementSize, _ := channelResolutionElement(communication.Channel)
+	if communication.Channel.Resource == nil && communication.Channel.Local == nil {
 		return FormatError("channel send has no static storage")
 	}
 	if elementSize == 0 {
 		return nil
 	}
-	if isScalar(communication.value) {
-		if err := b.loadIR(communication.state.Send, asm.R0); err != nil {
+	if isScalar(communication.Value) {
+		if err := b.loadIR(communication.State.Send, asm.R0); err != nil {
 			return err
 		}
-		b.emit(asm.StoreMem(asm.R10, destination, asm.R0, b.scalarSize(communication.value)))
+		b.emit(asm.StoreMem(asm.R10, destination, asm.R0, b.scalarSize(communication.Value)))
 		return nil
 	}
-	if err := b.loadIR(communication.state.Send, asm.R1); err != nil {
+	if err := b.loadIR(communication.State.Send, asm.R1); err != nil {
 		return err
 	}
 	b.emit(asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(destination)))
-	return b.copyChannelValue(communication.value, asm.R1, asm.R2)
+	return b.copyChannelValue(communication.Value, asm.R1, asm.R2)
 }
 
 // copyChannelValue copies fields rather than the Go struct's raw byte range.
@@ -718,7 +752,7 @@ func (b *backend) copyChannelFields(typ types.Type, source, destination asm.Regi
 func (b *backend) channelSlotPointer(resolution channelResolution, channelValue, index, destination asm.Register) {
 	_, elementSize, _ := channelResolutionElement(resolution)
 	slotsOffset := channelSlotsOffset
-	if resolution.local != nil {
+	if resolution.Local != nil {
 		slotsOffset = localChannelSlotsOffset
 	}
 	b.emit(asm.Mov.Reg(destination, index))
@@ -732,11 +766,11 @@ func (b *backend) channelSlotPointer(resolution channelResolution, channelValue,
 }
 
 func (b *backend) lowerChannelClose(call *InstructionIR) error {
-	resolution := b.channels.closeOpsIR[call]
-	if !resolution.ok || resolution.local == nil || resolution.local.irFunction != b.irFunction {
+	resolution := b.channels.CloseOpsIR[call]
+	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
 		return FormatError("close has no validated invocation-local channel")
 	}
-	storage, ok := b.channelLocalStorageIR[resolution.local.irMake]
+	storage, ok := b.channelLocalStorageIR[resolution.Local.IrMake]
 	if !ok {
 		return FormatError("closed local channel has no stack backing")
 	}
@@ -749,8 +783,8 @@ func (b *backend) lowerChannelClose(call *InstructionIR) error {
 }
 
 func (b *backend) lowerReadyLocalChannelSend(send *InstructionIR) error {
-	resolution := b.channels.readySendsIR[send]
-	if !resolution.ok || resolution.local == nil || resolution.local.irFunction != b.irFunction {
+	resolution := b.channels.ReadySendsIR[send]
+	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
 		return FormatError("channel send has no validated ready local-channel state")
 	}
 	element, elementSize, _ := channelResolutionElement(resolution)
@@ -764,13 +798,13 @@ func (b *backend) lowerReadyLocalChannelSend(send *InstructionIR) error {
 		asm.JNE.Imm(asm.R2, 0, corrupt),
 		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
 	)
-	if resolution.local.dynamic {
+	if resolution.Local.Dynamic {
 		b.emit(asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word), asm.JGE.Reg(asm.R2, asm.R0, corrupt))
 	} else {
 		b.emit(asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt))
 	}
 	b.emit(asm.LoadMem(asm.R2, base, channelTailOffset, asm.Word))
-	if resolution.local.dynamic {
+	if resolution.Local.Dynamic {
 		b.emit(
 			asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt),
 			asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word),
@@ -819,8 +853,8 @@ func (b *backend) lowerReadyLocalChannelSend(send *InstructionIR) error {
 }
 
 func (b *backend) lowerReadyLocalChannelReceive(receive *InstructionIR) error {
-	resolution := b.channels.readyReceivesIR[receive]
-	if !resolution.ok || resolution.local == nil || resolution.local.irFunction != b.irFunction {
+	resolution := b.channels.ReadyReceivesIR[receive]
+	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
 		return FormatError("channel receive has no validated ready local-channel state")
 	}
 	element, elementSize, _ := channelResolutionElement(resolution)
@@ -835,7 +869,7 @@ func (b *backend) lowerReadyLocalChannelReceive(receive *InstructionIR) error {
 		asm.JEq.Imm(asm.R2, 0, corrupt),
 		asm.LoadMem(asm.R2, base, channelHeadOffset, asm.Word),
 	)
-	if resolution.local.dynamic {
+	if resolution.Local.Dynamic {
 		b.emit(
 			asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt),
 			asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word),
@@ -894,8 +928,8 @@ func (b *backend) lowerReadyLocalChannelReceive(receive *InstructionIR) error {
 }
 
 func (b *backend) lowerClosedLocalChannelReceive(receive *InstructionIR) error {
-	resolution, ok := b.channels.closedReceivesIR[receive]
-	if !ok || resolution.local == nil || resolution.local.irFunction != b.irFunction {
+	resolution, ok := b.channels.ClosedReceivesIR[receive]
+	if !ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
 		return FormatError("channel receive has no closed local-channel proof")
 	}
 	element, elementSize, _ := channelResolutionElement(resolution)
@@ -918,7 +952,7 @@ func (b *backend) lowerClosedLocalChannelReceive(receive *InstructionIR) error {
 		asm.LoadMem(asm.R2, base, localChannelClosedOffset, asm.Word),
 		asm.JNE.Imm(asm.R2, 1, corrupt),
 	)
-	if _, isRangeReceive := b.channels.rangeReceivesIR[receive]; isRangeReceive {
+	if _, isRangeReceive := b.channels.RangeReceivesIR[receive]; isRangeReceive {
 		// The closed queue contains at most its proven capacity. Keep the
 		// induction variable in reserved R9 so the verifier can follow it across
 		// the range loop's backedge. The first receive after capacity values
@@ -1057,16 +1091,16 @@ func (b *backend) zeroChannelReceiveValue(value ValueID) error {
 }
 
 func (b *backend) lowerLocalChannelMake(makeChan *InstructionIR) error {
-	if b.channels == nil || b.channels.byLocalIR[makeChan] == nil {
+	if b.channels == nil || b.channels.ByLocalIR[makeChan] == nil {
 		return FormatError("local channel has no validated allocation plan")
 	}
-	local := b.channels.byLocalIR[makeChan]
-	storage, ok := b.channelLocalStorageIR[local.irMake]
+	local := b.channels.ByLocalIR[makeChan]
+	storage, ok := b.channelLocalStorageIR[local.IrMake]
 	if !ok {
 		return FormatError("local channel has no allocated stack backing")
 	}
 	b.zeroMemory(storage.offset, storage.size)
-	if local.dynamic {
+	if local.Dynamic {
 		if len(makeChan.Args) != 1 {
 			return FormatError("dynamic local channel has no capacity operand")
 		}
@@ -1092,7 +1126,7 @@ func (b *backend) lowerLocalChannelMake(makeChan *InstructionIR) error {
 // semantic validation, while its proven maximum remains the stack bound.
 func (b *backend) emitChannelStateValidation(resolution channelResolution, base asm.Register, corrupt string) {
 	capacity := channelResolutionCapacity(resolution)
-	if resolution.local != nil && resolution.local.dynamic {
+	if resolution.Local != nil && resolution.Local.Dynamic {
 		b.emit(
 			asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word),
 			asm.JEq.Imm(asm.R0, 0, corrupt),
@@ -1119,13 +1153,13 @@ func (b *backend) emitChannelStateValidation(resolution channelResolution, base 
 		asm.LoadMem(asm.R2, base, channelTailOffset, asm.Word),
 		asm.JGE.Imm(asm.R2, int32(capacity), corrupt),
 	)
-	if resolution.local != nil {
+	if resolution.Local != nil {
 		b.emit(asm.LoadMem(asm.R2, base, localChannelClosedOffset, asm.Word), asm.JGT.Imm(asm.R2, 1, corrupt))
 	}
 }
 
 func (b *backend) emitChannelIndexWrap(resolution channelResolution, base, index asm.Register, wrapped string) {
-	if resolution.local != nil && resolution.local.dynamic {
+	if resolution.Local != nil && resolution.Local.Dynamic {
 		b.emit(
 			asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word),
 			asm.JNE.Reg(index, asm.R0, wrapped),
@@ -1145,7 +1179,7 @@ func (b *backend) beginChannelCritical(resource *channelResource, scratch channe
 	}
 	b.emit(
 		asm.StoreImm(asm.R10, scratch.key, 0, asm.Word),
-		asm.LoadMapPtr(asm.R1, 0).WithReference(resource.mapResource.name),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(resource.MapResource.Name),
 		asm.Mov.Reg(asm.R2, asm.R10),
 		asm.Add.Imm(asm.R2, int32(scratch.key)),
 		kernelHelperInstruction(asm.FnMapLookupElem),
@@ -1174,14 +1208,14 @@ func (b *backend) emitChannelUnlock(scratch channelScratch) {
 }
 
 func (b *backend) recordChannelDiagnostic(keyOffset, errnoOffset int16) error {
-	if b.channels == nil || b.channels.diagnosticMap == nil {
+	if b.channels == nil || b.channels.DiagnosticMap == nil {
 		return FormatError("channel runtime failure has no diagnostic map")
 	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.emit(
-		asm.LoadMapPtr(asm.R1, 0).WithReference(b.channels.diagnosticMap.name),
+		asm.LoadMapPtr(asm.R1, 0).WithReference(b.channels.DiagnosticMap.Name),
 		asm.Mov.Reg(asm.R2, asm.R10),
 		asm.Add.Imm(asm.R2, int32(keyOffset)),
 		asm.Mov.Reg(asm.R3, asm.R10),
@@ -1230,15 +1264,15 @@ func (b *backend) emitChannelFailure() {
 }
 
 func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
-	resolution := b.channels.lengthsIR[call]
-	if !resolution.ok {
+	resolution := b.channels.LengthsIR[call]
+	if !resolution.Ok {
 		return FormatError("channel operand has no validated static identity")
 	}
-	if name == "cap" && resolution.local != nil && resolution.local.dynamic {
-		if resolution.local.irFunction != b.irFunction {
+	if name == "cap" && resolution.Local != nil && resolution.Local.Dynamic {
+		if resolution.Local.IrFunction != b.irFunction {
 			return FormatError("local channel capacity query crosses its allocating function")
 		}
-		storage, ok := b.channelLocalStorageIR[resolution.local.irMake]
+		storage, ok := b.channelLocalStorageIR[resolution.Local.IrMake]
 		if !ok {
 			return FormatError("local channel capacity query has no stack backing")
 		}
@@ -1252,7 +1286,7 @@ func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 		}
 		return nil
 	}
-	if name == "cap" || resolution.nil {
+	if name == "cap" || resolution.Nil {
 		capacity := int64(channelResolutionCapacity(resolution))
 		b.emit(asm.LoadImm(asm.R0, capacity, asm.DWord))
 		b.normalize(asm.R0, call.Type)
@@ -1261,11 +1295,11 @@ func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 		}
 		return nil
 	}
-	if resolution.local != nil {
-		if resolution.local.irFunction != b.irFunction {
+	if resolution.Local != nil {
+		if resolution.Local.IrFunction != b.irFunction {
 			return FormatError("local channel length query crosses its allocating function")
 		}
-		storage, ok := b.channelLocalStorageIR[resolution.local.irMake]
+		storage, ok := b.channelLocalStorageIR[resolution.Local.IrMake]
 		if !ok {
 			return FormatError("local channel length query has no stack backing")
 		}
@@ -1279,7 +1313,7 @@ func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 		}
 		return nil
 	}
-	resource := resolution.resource
+	resource := resolution.Resource
 	if resource == nil {
 		return FormatError("buffered channel len has no generated map")
 	}
@@ -1287,7 +1321,7 @@ func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 	if !ok {
 		return FormatError("channel len has no map lookup scratch")
 	}
-	diagnosticID, ok := b.channels.diagnosticIDsIR[call]
+	diagnosticID, ok := b.channels.DiagnosticIDsIR[call]
 	if !ok {
 		return FormatError("channel len operation has no diagnostic identity")
 	}
@@ -1301,9 +1335,9 @@ func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 	}
 	b.loadChannelMapValue(scratch, asm.R1)
 	b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word))
-	b.emit(asm.JGT.Imm(asm.R2, int32(resource.capacity), corrupt))
-	b.emit(asm.LoadMem(asm.R2, asm.R1, channelHeadOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.capacity), corrupt))
-	b.emit(asm.LoadMem(asm.R2, asm.R1, channelTailOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.capacity), corrupt))
+	b.emit(asm.JGT.Imm(asm.R2, int32(resource.Capacity), corrupt))
+	b.emit(asm.LoadMem(asm.R2, asm.R1, channelHeadOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.Capacity), corrupt))
+	b.emit(asm.LoadMem(asm.R2, asm.R1, channelTailOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.Capacity), corrupt))
 	b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word))
 	if err := b.storeIR(call.ID, asm.R2); err != nil {
 		return err
@@ -1337,13 +1371,13 @@ func (b *backend) lowerChannelValueLoad(instruction *InstructionIR) bool {
 	if instruction == nil || !isChannelType(instruction.Type) || b.channels == nil {
 		return false
 	}
-	resolution := b.channels.resolveIR(b.irFunction, instruction.ID)
-	if resolution.ok {
+	resolution := b.channels.ResolveIR(b.irFunction, instruction.ID)
+	if resolution.Ok {
 		var identity int64
-		if resolution.resource != nil {
-			identity = int64(resolution.resource.identity)
-		} else if resolution.local != nil {
-			identity = int64(resolution.local.identity)
+		if resolution.Resource != nil {
+			identity = int64(resolution.Resource.Identity)
+		} else if resolution.Local != nil {
+			identity = int64(resolution.Local.Identity)
 		}
 		b.emit(asm.LoadImm(asm.R0, identity, asm.DWord))
 		return b.storeIR(instruction.ID, asm.R0) == nil
@@ -1358,16 +1392,16 @@ func (b *backend) lowerRingSend(sel *InstructionIR, r mapResource) error {
 		return err
 	}
 	full, done := b.newLabel("ring_full"), b.newLabel("ring_done")
-	b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.name), asm.Mov.Imm(asm.R2, int32(r.valueSize)), asm.Mov.Imm(asm.R3, 0), kernelHelperInstruction(asm.FnRingbufReserve), asm.JEq.Imm(asm.R0, 0, full), asm.Mov.Reg(asm.R1, asm.R0))
+	b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name), asm.Mov.Imm(asm.R2, int32(r.ValueSize)), asm.Mov.Imm(asm.R3, 0), kernelHelperInstruction(asm.FnRingbufReserve), asm.JEq.Imm(asm.R0, 0, full), asm.Mov.Reg(asm.R1, asm.R0))
 	if sel.Select == nil || len(sel.Select.States) != 1 {
 		return FormatError("ring buffer has no single select communication state")
 	}
 	if err := b.loadIR(sel.Select.States[0].Send, asm.R2); err != nil {
 		return err
 	}
-	if isScalar(r.valueType) {
-		b.emit(asm.StoreMem(asm.R1, 0, asm.R2, asmSize(r.valueSize)))
-	} else if err := b.copyMemory(r.valueType, asm.R2, asm.R1); err != nil {
+	if isScalar(r.ValueType) {
+		b.emit(asm.StoreMem(asm.R1, 0, asm.R2, asmSize(r.ValueSize)))
+	} else if err := b.copyMemory(r.ValueType, asm.R2, asm.R1); err != nil {
 		return err
 	}
 	b.emit(asm.Mov.Imm(asm.R2, 0), kernelHelperInstruction(asm.FnRingbufSubmit))
@@ -1394,10 +1428,10 @@ func (b *backend) lowerQueueSelect(sel *InstructionIR, r mapResource) error {
 	miss, done := b.newLabel("queue_default"), b.newLabel("queue_done")
 	valueOffset := b.resourceScratch.value
 	if state.Dir == types.SendOnly {
-		if err := b.materializeMapOperandIR(state.Send, r.valueType, valueOffset); err != nil {
+		if err := b.materializeMapOperandIR(state.Send, r.ValueType, valueOffset); err != nil {
 			return err
 		}
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.name),
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name),
 			asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(valueOffset)),
 			asm.Mov.Imm(asm.R3, 0), kernelHelperInstruction(asm.FnMapPushElem), asm.JNE.Imm(asm.R0, 0, miss))
 		if err := b.setSelectResult(sel, 0, 0); err != nil {
@@ -1405,13 +1439,13 @@ func (b *backend) lowerQueueSelect(sel *InstructionIR, r mapResource) error {
 		}
 		b.emit(asm.Ja.Label(done))
 	} else {
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.name),
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name),
 			asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(valueOffset)),
 			kernelHelperInstruction(asm.FnMapPopElem), asm.JNE.Imm(asm.R0, 0, miss))
 		if extract := selectExtract(sel, 2); extract != nil {
-			if isScalar(r.valueType) {
-				b.emit(asm.LoadMem(asm.R0, asm.R10, valueOffset, asmSize(r.valueSize)))
-				b.normalize(asm.R0, r.valueType)
+			if isScalar(r.ValueType) {
+				b.emit(asm.LoadMem(asm.R0, asm.R10, valueOffset, asmSize(r.ValueSize)))
+				b.normalize(asm.R0, r.ValueType)
 				if err := b.storeIR(extract.ID, asm.R0); err != nil {
 					return err
 				}
@@ -1422,7 +1456,7 @@ func (b *backend) lowerQueueSelect(sel *InstructionIR, r mapResource) error {
 				}
 				b.emit(asm.Mov.Reg(asm.R1, asm.R10), asm.Add.Imm(asm.R1, int32(valueOffset)),
 					asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(destination.offset)))
-				if err := b.copyMemory(r.valueType, asm.R1, asm.R2); err != nil {
+				if err := b.copyMemory(r.ValueType, asm.R1, asm.R2); err != nil {
 					return err
 				}
 			}
@@ -1448,7 +1482,7 @@ func (l *channelLowerer) reservedRegs(fn *FunctionIR) []asm.Register {
 	if l.compilation == nil {
 		return nil
 	}
-	for receive := range l.compilation.rangeReceivesIR {
+	for receive := range l.compilation.RangeReceivesIR {
 		if receive.Block != nil && receive.Block.Function == fn {
 			return []asm.Register{asm.R9}
 		}
@@ -1459,5 +1493,224 @@ func (l *channelLowerer) reservedRegs(fn *FunctionIR) []asm.Register {
 func (l *channelLowerer) reserveStack(_ *backend) error { return nil }
 
 func (l *channelLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, error) {
+	return false, nil
+}
+
+func lowerAsyncCallback(site *asyncSite, targetSymbol string) (asm.Instructions, error) {
+	if site == nil || targetSymbol == "" {
+		return nil, FormatError("asynchronous callback has no target symbol")
+	}
+	registerCount := len(site.Arguments)
+	if registerCount > len(currentBPF.Subprogram.ArgumentRegisters) {
+		return nil, FormatError("asynchronous callback requires %d arguments but BPF subprograms support at most %d", registerCount, len(currentBPF.Subprogram.ArgumentRegisters))
+	}
+	code := asm.Instructions{
+		asm.Mov.Imm(asm.R6, 0).WithSymbol(site.CallbackSymbol),
+		asm.Mov.Imm(asm.R7, 0),
+		asm.Mov.Imm(asm.R8, 0),
+		asm.Mov.Imm(asm.R9, 0),
+		asm.StoreMem(asm.R10, -8, asm.R3, asm.DWord),
+		asm.Mov.Reg(asm.R6, asm.R3),
+	}
+	parameterCount := site.CallbackArgumentCount
+	for index := 0; index < parameterCount; index++ {
+		argument := site.Arguments[index]
+		register := currentBPF.Subprogram.ArgumentRegisters[index]
+		size := scalarASMSize(argument.Typ)
+		code = append(code, asm.LoadMem(register, asm.R6, argument.Offset, size))
+		code = append(code, scalarNormalizationInstructions(register, argument.Typ)...)
+	}
+	for index := parameterCount; index < len(site.Arguments); index++ {
+		argument := site.Arguments[index]
+		register := currentBPF.Subprogram.ArgumentRegisters[index]
+		code = append(code,
+			asm.Mov.Reg(register, asm.R6),
+			asm.Add.Imm(register, int32(argument.Offset)),
+		)
+	}
+	code = append(code,
+		asm.Call.Label(targetSymbol),
+		asm.LoadMem(asm.R6, asm.R10, -8, asm.DWord),
+		asm.StoreImm(asm.R6, asyncStateOffset, asyncStateIdle, asm.Word),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	)
+	return code, nil
+}
+
+func asyncCompareAndSwapInstruction(dst, src asm.Register, size asm.Size, offset int16) asm.Instruction {
+	// cilium/ebpf represents an atomic operation in OpCode, but its Marshal
+	// path snapshots Constant before extracting that operation. Preserve the
+	// BPF_CMPXCHG immediate here instead of emitting the zero-value BPF_ADD.
+	instruction := asm.CmpXchg.Mem(dst, src, size, offset)
+	instruction.Constant = int64(asm.CmpXchg >> 8)
+	return instruction
+}
+
+func scalarASMSize(typ types.Type) asm.Size {
+	switch scalarWidth(typ) {
+	case 8:
+		return asm.Byte
+	case 16:
+		return asm.Half
+	case 32:
+		return asm.Word
+	default:
+		return asm.DWord
+	}
+}
+
+func scalarNormalizationInstructions(register asm.Register, typ types.Type) asm.Instructions {
+	width := scalarWidth(typ)
+	if width == 64 {
+		return nil
+	}
+	instructions := asm.Instructions{asm.Mov.Reg32(register, register)}
+	if isSigned(typ) {
+		shift := int32(64 - width)
+		instructions = append(instructions, asm.LSh.Imm(register, shift), asm.ArSh.Imm(register, shift))
+	} else if width < 32 {
+		instructions = append(instructions, asm.And.Imm32(register, int32((uint64(1)<<width)-1)))
+	}
+	return instructions
+}
+
+func resolveAsyncKfuncObjectReferences(program *ebpf.ProgramSpec, kernelTypes *btf.Spec) error {
+	if program == nil {
+		return nil
+	}
+	var name string
+	for index, instruction := range program.Instructions {
+		if !instruction.IsKfuncCall() || instruction.Reference() != bpfWQSetCallbackKfunc {
+			continue
+		}
+		if name == "" {
+			var err error
+			name, err = workqueueCallbackObjectName(kernelTypes)
+			if err != nil {
+				return err
+			}
+		}
+		program.Instructions[index] = instruction.WithReference(name)
+	}
+	return nil
+}
+
+func workqueueCallbackObjectName(kernelTypes *btf.Spec) (string, error) {
+	if kernelTypes == nil {
+		return bpfWQSetCallbackKfunc, nil
+	}
+
+	for _, local := range workqueueKfuncMetadata() {
+		if local.Name != bpfWQSetCallbackKfunc && local.Name != bpfWQSetCallbackImpl {
+			continue
+		}
+		var target *btf.Func
+		err := kernelTypes.TypeByName(local.Name, &target)
+		if errors.Is(err, btf.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", WrapError(fmt.Sprintf("ruraq: resolve workqueue callback %s in reference BTF", local.Name), err)
+		}
+		if err := btf.CheckTypeCompatibility(local.Type, target.Type); err != nil {
+			return "", WrapError(fmt.Sprintf("ruraq: incompatible workqueue callback %s in reference BTF", local.Name), err)
+		}
+		return local.Name, nil
+	}
+	return "", FormatError("ruraq: reference BTF contains neither supported workqueue callback ABI")
+}
+
+func resolveAsyncKfuncCalls(program *ebpf.ProgramSpec) error {
+	var hasCalls bool
+	for _, instruction := range program.Instructions {
+		if instruction.Src == asm.PseudoKfuncCall && isCompilerKfuncName(instruction.Reference()) {
+			hasCalls = true
+			break
+		}
+	}
+	if !hasCalls {
+		return nil
+	}
+	kernelTypes, err := btf.LoadKernelSpec()
+	if err != nil {
+		return WrapError("ruraq: load kernel BTF for asynchronous workqueue kfuncs", err)
+	}
+	var ids asyncKfuncIDs
+	hasAsyncCalls := false
+	for _, instruction := range program.Instructions {
+		if instruction.Src == asm.PseudoKfuncCall && isAsyncKfuncName(instruction.Reference()) {
+			hasAsyncCalls = true
+			break
+		}
+	}
+	if hasAsyncCalls {
+		ids, err = resolveAsyncKfuncIDs(kernelTypes)
+		if err != nil {
+			return WrapError("ruraq: kernel does not provide the required BPF workqueue kfuncs", err)
+		}
+	}
+	for index := range program.Instructions {
+		instruction := &program.Instructions[index]
+		if instruction.Src != asm.PseudoKfuncCall || !isCompilerKfuncName(instruction.Reference()) {
+			continue
+		}
+		name := instruction.Reference()
+		switch name {
+		case bpfWQInitKfunc:
+			instruction.Constant = int64(ids.Init)
+		case bpfWQSetCallbackKfunc, bpfWQSetCallbackImpl:
+			instruction.Constant = int64(ids.SetCallback)
+		case bpfWQStartKfunc:
+			instruction.Constant = int64(ids.Start)
+		case bpfResLockKfunc, bpfResUnlockKfunc:
+			var function *btf.Func
+			if err := kernelTypes.TypeByName(name, &function); err != nil {
+				return WrapError(fmt.Sprintf("ruraq: kernel does not provide required channel kfunc %s", name), err)
+			}
+			id, err := kernelTypes.TypeID(function)
+			if err != nil {
+				return WrapError(fmt.Sprintf("ruraq: resolve kernel BTF ID for %s", name), err)
+			}
+			instruction.Constant = int64(id)
+		default:
+			return FormatError("ruraq: unknown asynchronous kfunc reference %q", name)
+		}
+		program.Instructions[index] = program.Instructions[index].WithReference("")
+	}
+	return nil
+}
+
+func isAsyncKfuncName(name string) bool {
+	call, ok := lookupKernelCallByBTF(name)
+	return ok && call.Resource == "workqueue"
+}
+
+func isCompilerKfuncName(name string) bool {
+	call, ok := lookupKernelCallByBTF(name)
+	return ok && (call.Resource == "workqueue" || call.Resource == "resource_spin_lock")
+}
+
+func kfuncCall(name string) asm.Instruction {
+	call, ok := lookupKernelCallByBTF(name)
+	if !ok {
+		panic(FormatError("BPF kfunc %q is missing from the kernel-call registry", name))
+	}
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call),
+		Src:      asm.PseudoKfuncCall,
+		Constant: -1,
+	}.WithReference(call.BTFSymbol)
+}
+
+type asyncLowerer struct {
+	compilation *asyncCompilation
+}
+
+func (l *asyncLowerer) reservedRegs(_ *FunctionIR) []asm.Register { return nil }
+
+func (l *asyncLowerer) reserveStack(_ *backend) error { return nil }
+
+func (l *asyncLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, error) {
 	return false, nil
 }

@@ -101,7 +101,7 @@ func TestIntegerRangeConversionsAndOverflow(t *testing.T) {
 		t.Fatalf("uint32 to uint8 range = %s, want full uint8 range", rangeString(full))
 	}
 
-	bounded := integerRange{min: big.NewInt(2), max: big.NewInt(7)}
+	bounded := integerRange{Min: big.NewInt(2), Max: big.NewInt(7)}
 	converted := convertRange(bounded, uint8)
 	if !equalRange(converted, bounded) {
 		t.Fatalf("nonwrapping conversion = %s, want %s", rangeString(converted), rangeString(bounded))
@@ -115,16 +115,16 @@ func TestIntegerRangeConversionsAndOverflow(t *testing.T) {
 
 func TestIntegerRangeJoinAndWiden(t *testing.T) {
 	uint32 := types.Typ[types.Uint32]
-	left := integerRange{min: big.NewInt(0), max: big.NewInt(2)}
-	right := integerRange{min: big.NewInt(1), max: big.NewInt(5)}
+	left := integerRange{Min: big.NewInt(0), Max: big.NewInt(2)}
+	right := integerRange{Min: big.NewInt(1), Max: big.NewInt(5)}
 	joined := joinRange(left, right, uint32, false)
-	wantJoin := integerRange{min: big.NewInt(0), max: big.NewInt(5)}
+	wantJoin := integerRange{Min: big.NewInt(0), Max: big.NewInt(5)}
 	if !equalRange(joined, wantJoin) {
 		t.Fatalf("joined range = %s, want %s", rangeString(joined), rangeString(wantJoin))
 	}
 
 	widened := joinRange(left, right, uint32, true)
-	wantWidened := integerRange{min: big.NewInt(0), max: fullRange(uint32).max}
+	wantWidened := integerRange{Min: big.NewInt(0), Max: fullRange(uint32).Max}
 	if !equalRange(widened, wantWidened) {
 		t.Fatalf("widened range = %s, want %s", rangeString(widened), rangeString(wantWidened))
 	}
@@ -133,14 +133,14 @@ func TestIntegerRangeJoinAndWiden(t *testing.T) {
 func TestComparisonRangeRefinement(t *testing.T) {
 	int32 := types.Typ[types.Int32]
 	refined, _ := refineIntervals(fullRange(int32), exactRange(big.NewInt(0)), token.GEQ)
-	want := integerRange{min: big.NewInt(0), max: fullRange(int32).max}
+	want := integerRange{Min: big.NewInt(0), Max: fullRange(int32).Max}
 	if !equalRange(refined, want) {
 		t.Fatalf("nonnegative refinement = %s, want %s", rangeString(refined), rangeString(want))
 	}
 
-	index := integerRange{min: big.NewInt(0), max: big.NewInt(10)}
+	index := integerRange{Min: big.NewInt(0), Max: big.NewInt(10)}
 	refined, _ = refineIntervals(index, exactRange(big.NewInt(4)), token.LSS)
-	want = integerRange{min: big.NewInt(0), max: big.NewInt(3)}
+	want = integerRange{Min: big.NewInt(0), Max: big.NewInt(3)}
 	if !equalRange(refined, want) {
 		t.Fatalf("less-than refinement = %s, want %s", rangeString(refined), rangeString(want))
 	}
@@ -151,50 +151,50 @@ func TestIRMapWritesInvalidateOnlyAliasingFacts(t *testing.T) {
 	callee := &FunctionIR{Effects: EffectSummary{WriteRegions: map[MemoryRegion]struct{}{
 		{Kind: RegionMapValue, GlobalIR: mapGlobal}: {},
 	}}}
-	location := memoryLocationIR{allocation: 2, offset: 0, size: 4, typ: types.Typ[types.Uint32]}
+	location := memoryLocationIR{Allocation: 2, Offset: 0, Size: 4, Typ: types.Typ[types.Uint32]}
 	state := flowStateIR{
-		function: &FunctionIR{},
-		pointers: map[ValueID]pointerFactIR{
-			1: {kind: pointerMapValue, mapGlobal: mapGlobal, origin: 1},
+		Function: &FunctionIR{},
+		Pointers: map[ValueID]pointerFactIR{
+			1: {Kind: pointerMapValue, MapGlobal: mapGlobal, Origin: 1},
 		},
-		nonNil:        map[ValueID]bool{1: true},
-		memory:        map[memoryLocationIR]integerRange{location: exactRange(big.NewInt(7))},
-		invalidMemory: make(map[ValueID]bool),
+		NonNil:        map[ValueID]bool{1: true},
+		Memory:        map[memoryLocationIR]integerRange{location: exactRange(big.NewInt(7))},
+		InvalidMemory: make(map[ValueID]bool),
 	}
 
 	invalidateMapPointersForCallIR(&state, &CallCommonIR{StaticCallee: callee}, "", nil)
-	if state.nonNil[1] || !state.pointers[1].invalidated {
+	if state.NonNil[1] || !state.Pointers[1].Invalidated {
 		t.Fatal("map write preserved a nonnull fact for an aliased map value")
 	}
-	if got := state.memory[location]; !equalRange(got, exactRange(big.NewInt(7))) {
+	if got := state.Memory[location]; !equalRange(got, exactRange(big.NewInt(7))) {
 		t.Fatalf("map write changed unrelated stack fact to %s", rangeString(got))
 	}
 }
 
 func TestIRStackMemoryInvalidationPreservesPointerProvenance(t *testing.T) {
 	fact := pointerFactIR{
-		kind: pointerStack, allocation: 1, allocationExtent: 16,
-		offset: exactRange(big.NewInt(0)), extent: 4, alignment: 4,
+		Kind: pointerStack, Allocation: 1, AllocationExtent: 16,
+		Offset: exactRange(big.NewInt(0)), Extent: 4, Alignment: 4,
 	}
-	location := memoryLocationIR{allocation: 1, offset: 0, size: 4, typ: types.Typ[types.Uint32]}
+	location := memoryLocationIR{Allocation: 1, Offset: 0, Size: 4, Typ: types.Typ[types.Uint32]}
 	state := flowStateIR{
-		function:      &FunctionIR{},
-		pointers:      map[ValueID]pointerFactIR{1: fact, 2: fact},
-		ranges:        map[ValueID]integerRange{3: exactRange(big.NewInt(7))},
-		memory:        map[memoryLocationIR]integerRange{location: exactRange(big.NewInt(7))},
-		invalidMemory: make(map[ValueID]bool),
+		Function:      &FunctionIR{},
+		Pointers:      map[ValueID]pointerFactIR{1: fact, 2: fact},
+		Ranges:        map[ValueID]integerRange{3: exactRange(big.NewInt(7))},
+		Memory:        map[memoryLocationIR]integerRange{location: exactRange(big.NewInt(7))},
+		InvalidMemory: make(map[ValueID]bool),
 	}
 
 	invalidatePointerMemoryIR(&state, fact)
 
-	if got, ok := state.pointers[2]; !ok || got.kind != pointerStack || got.allocation != 1 {
+	if got, ok := state.Pointers[2]; !ok || got.Kind != pointerStack || got.Allocation != 1 {
 		t.Fatalf("stack pointer provenance = (%+v, %t), want allocation-backed stack pointer", got, ok)
 	}
-	if !state.invalidMemory[1] {
+	if !state.InvalidMemory[1] {
 		t.Fatal("stack memory invalidation did not mark the allocation unknown")
 	}
-	if len(state.memory) != 0 || len(state.ranges) != 1 {
-		t.Fatalf("stack memory invalidation changed unrelated facts: memory=%v ranges=%v", state.memory, state.ranges)
+	if len(state.Memory) != 0 || len(state.Ranges) != 1 {
+		t.Fatalf("stack memory invalidation changed unrelated facts: memory=%v ranges=%v", state.Memory, state.Ranges)
 	}
 }
 

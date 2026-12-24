@@ -598,19 +598,19 @@ func compileBTFTypes(dynamicObjects *dynamicObjectCompilation, arena *arenaCompi
 	types = append(types, channelKfuncBTFTypes(channels)...)
 	if dynamicObjects != nil {
 		types = append(types, dynamicObjectKfuncBTFTypes()...)
-		if dynamicObjects.hasTaskOwnership {
+		if dynamicObjects.HasTaskOwnership {
 			types = append(types, taskOwnershipBTFTypes()...)
 		}
-		if dynamicObjects.hasKernelSocket {
+		if dynamicObjects.HasKernelSocket {
 			types = append(types, ksockKfuncBTFTypes()...)
 		}
-		if dynamicObjects.hasFragmentReader {
+		if dynamicObjects.HasFragmentReader {
 			types = append(types, fragmentDynptrBTF())
 		}
-		if dynamicObjects.hasFileReader {
+		if dynamicObjects.HasFileReader {
 			types = append(types, fileDynptrKfuncBTFTypes()...)
 		}
-		if dynamicObjects.hasRCU {
+		if dynamicObjects.HasRCU {
 			types = append(types, rcuKfuncBTFTypes()...)
 		}
 	}
@@ -622,7 +622,7 @@ func compileBTFTypes(dynamicObjects *dynamicObjectCompilation, arena *arenaCompi
 
 func hasUserMapResources(resources map[string]mapResource) bool {
 	for _, resource := range resources {
-		if !resource.dataSection {
+		if !resource.DataSection {
 			return true
 		}
 	}
@@ -660,12 +660,12 @@ func addObjectDataSectionMap(specs map[string]*ebpf.MapSpec, resources map[strin
 		Contents:   contents,
 	}
 	resources[section.Name] = mapResource{
-		name:        section.Name,
-		dataSection: true,
-		kind:        ebpf.Array,
-		keySize:     4,
-		valueSize:   int(sectionSize(section)),
-		maxEntries:  1,
+		Name:        section.Name,
+		DataSection: true,
+		Kind:        ebpf.Array,
+		KeySize:     4,
+		ValueSize:   int(sectionSize(section)),
+		MaxEntries:  1,
 	}
 	return nil
 }
@@ -1069,7 +1069,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dynamicObjects != nil && (dynamicObjects.hasKernelSocket || dynamicObjects.hasFileReader || dynamicObjects.hasRCU) {
+	if dynamicObjects != nil && (dynamicObjects.HasKernelSocket || dynamicObjects.HasFileReader || dynamicObjects.HasRCU) {
 		kfuncImports, err := collectPackageKfuncImports(pkg, compiler.sourcePackagePath)
 		if err != nil {
 			return nil, err
@@ -1087,7 +1087,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		for _, binding := range kfuncImports {
 			boundSymbols[binding.symbol] = true
 		}
-		if dynamicObjects.hasKernelSocket {
+		if dynamicObjects.HasKernelSocket {
 			requiredKfuncs := []string{"bpf_ksock_create", "bpf_ksock_connect", "bpf_ksock_acquire", "bpf_ksock_send", "bpf_ksock_release"}
 			for _, sym := range requiredKfuncs {
 				if !boundSymbols[sym] {
@@ -1101,12 +1101,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			if err != nil {
 				return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
 			}
-			dynamicObjects.ksockLayout = layout
+			dynamicObjects.KsockLayout = layout
 			for _, fnPlan := range dynamicObjects.FunctionIRs {
 				fnPlan.KsockLayout = layout
 			}
 		}
-		if dynamicObjects.hasFileReader {
+		if dynamicObjects.HasFileReader {
 			requiredKfuncs := []string{"bpf_dynptr_from_file", "bpf_dynptr_file_discard"}
 			for _, sym := range requiredKfuncs {
 				if !boundSymbols[sym] {
@@ -1125,12 +1125,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			if err != nil {
 				return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
 			}
-			dynamicObjects.fileLayout = fileLayout
+			dynamicObjects.FileLayout = fileLayout
 			for _, fnPlan := range dynamicObjects.FunctionIRs {
 				fnPlan.FileLayout = fileLayout
 			}
 		}
-		if dynamicObjects.hasRCU {
+		if dynamicObjects.HasRCU {
 			for _, sym := range []string{"bpf_rcu_read_lock", "bpf_rcu_read_unlock"} {
 				if _, err := validateKfuncBTFPrototype(sym, refBTF); err != nil {
 					return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
@@ -1189,7 +1189,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(async.sites) != 0 {
+	if len(async.Sites) != 0 {
 		if err := validateAsyncBTFABIIR(moduleIR, moduleIR.Entry, packageSources, compiler.sourcePackagePath); err != nil {
 			return nil, err
 		}
@@ -1223,7 +1223,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, wrapSourceError(functionPackage.Fset, functionIR.Pos, err))
 		}
-		analysis.functionParameterIR = moduleIR.FunctionParameterIR
+		analysis.FunctionParameterIR = moduleIR.FunctionParameterIR
 		analysesIR[functionIR] = analysis
 	}
 	parameterProofsConverged := false
@@ -1245,8 +1245,8 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		changed := false
 		for _, functionIR := range moduleIR.Functions {
 			analysisBefore := analysesIR[functionIR]
-			if equalParameterSliceProofsIR(analysisBefore.parameterSliceProofsIR, parameterProofs[functionIR]) &&
-				maps.Equal(analysisBefore.kernelParametersIR, kernelProofs[functionIR]) {
+			if equalParameterSliceProofsIR(analysisBefore.ParameterSliceProofsIR, parameterProofs[functionIR]) &&
+				maps.Equal(analysisBefore.KernelParametersIR, kernelProofs[functionIR]) {
 				continue
 			}
 			functionPackage := functionIR.Source
@@ -1254,7 +1254,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			if err != nil {
 				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, wrapSourceError(functionPackage.Fset, functionIR.Pos, err))
 			}
-			analysis.functionParameterIR = moduleIR.FunctionParameterIR
+			analysis.FunctionParameterIR = moduleIR.FunctionParameterIR
 			analysesIR[functionIR] = analysis
 			changed = true
 		}
@@ -1278,7 +1278,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 				return nil, FormatError("ruraq: slog analysis is missing for %s", function.RelName)
 			}
 			for instruction := range consumed {
-				analysis.omittedRangeInstrsIR[instruction] = true
+				analysis.OmittedRangeInstrsIR[instruction] = true
 			}
 		}
 		if err := slog.addResources(resources, mapSpecs, packageSources); err != nil {
@@ -1344,7 +1344,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	// subprogram, including the entry at instruction offset zero. Without this,
 	// the callback's first function record is at a nonzero offset and the kernel
 	// rejects the program before verifier analysis.
-	includeFunctionBTF := len(async.sites) != 0 || hasExportedSubprograms || includeBTF || (implicitBTF && bpfFunctionMetadataCompatibleIR(moduleIR.Functions, compiler.sourcePackagePath))
+	includeFunctionBTF := len(async.Sites) != 0 || hasExportedSubprograms || includeBTF || (implicitBTF && bpfFunctionMetadataCompatibleIR(moduleIR.Functions, compiler.sourcePackagePath))
 	functionSetIR := functionSetIR(moduleIR)
 	plannedResources, err := PlanModuleResources(moduleIR, kind, channels, async, mapSpecs, goMaps)
 	if err != nil {
@@ -1419,7 +1419,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		btfSources = make(map[string]btfSourceLocation, len(moduleIR.Functions))
 	}
 	functionIRSymbols := make(map[*FunctionIR]string, len(moduleIR.Functions))
-	orderedFunctionSymbols := make([]string, 0, len(moduleIR.Functions)+len(async.sites))
+	orderedFunctionSymbols := make([]string, 0, len(moduleIR.Functions)+len(async.Sites))
 	for index, functionIR := range moduleIR.Functions {
 		if functionIR == nil {
 			return nil, FormatError("ruraq: code generation function is nil")
@@ -1553,7 +1553,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 					metadata.Linkage = btf.StaticFunc
 				}
 			}
-			if len(async.sites) != 0 && (abi == nil || abi.Kind == RegABI) {
+			if len(async.Sites) != 0 && (abi == nil || abi.Kind == RegABI) {
 				proto, ok := metadata.Type.(*btf.FuncProto)
 				if !ok {
 					return nil, FormatError("ruraq: generated BTF for %s has no function prototype", qualifiedFunctionWithSourcesIR(functionIR, packageSources, compiler.sourcePackagePath))
@@ -1569,7 +1569,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 					}
 					proto.Params = append(proto.Params, btf.FuncParam{Name: fmt.Sprintf("__ruraq_capture_%d", captureIndex), Type: typ})
 				}
-				if index != 0 && async.failureFunctionsIR[functionIR] {
+				if index != 0 && async.FailureFunctionsIR[functionIR] {
 					proto.Params = append(proto.Params, btf.FuncParam{
 						Name: "__ruraq_async_failure",
 						Type: &btf.Pointer{Target: &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}},
@@ -1587,26 +1587,26 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			return nil, sourceError(functionPackage.Fset, functionIR.Pos, fmt.Sprintf("generated program exceeds %d instructions", maxProgramInstructions))
 		}
 	}
-	for _, site := range async.sites {
-		callback, err := lowerAsyncCallback(site, functionIRSymbols[site.targetIR])
+	for _, site := range async.Sites {
+		callback, err := lowerAsyncCallback(site, functionIRSymbols[site.TargetIR])
 		if err != nil {
-			pkg := site.parentIR.Source
-			return nil, wrapSourceError(pkg.Fset, site.position(), err)
+			pkg := site.ParentIR.Source
+			return nil, wrapSourceError(pkg.Fset, site.Position(), err)
 		}
 		callback[0] = btf.WithFuncMetadata(callback[0], asyncCallbackMetadata(site))
 		instructions = append(instructions, callback...)
-		orderedFunctionSymbols = append(orderedFunctionSymbols, site.callbackSymbol)
+		orderedFunctionSymbols = append(orderedFunctionSymbols, site.CallbackSymbol)
 		if includeBTF || implicitBTF {
-			pkg := site.parentIR.Source
-			functionIR := site.parentIR
+			pkg := site.ParentIR.Source
+			functionIR := site.ParentIR
 			if functionIR == nil {
 				return nil, FormatError("ruraq: async callback source is missing from compiler IR")
 			}
 			source, err := sourceLocationForBTF(functionIR, pkg.Fset)
 			if err != nil {
-				return nil, wrapSourceError(pkg.Fset, site.position(), err)
+				return nil, wrapSourceError(pkg.Fset, site.Position(), err)
 			}
-			btfSources[site.callbackSymbol] = source
+			btfSources[site.CallbackSymbol] = source
 		}
 	}
 	if err := plannedResources.VerifyEmitted(len(instructions)); err != nil {

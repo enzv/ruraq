@@ -6,13 +6,11 @@ package check
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"go/token"
 	"go/types"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
@@ -75,47 +73,15 @@ func (compilation *ScratchpadCompilation) Function(function *mir.Func) *Scratchp
 	return compilation.Functions[function]
 }
 
-func alignTo(value, alignment int) int {
-	return (value + alignment - 1) / alignment * alignment
-}
-
-func sourceError(fset *token.FileSet, pos token.Pos, message string) *diag.Error {
-	err := &diag.Error{Pos: pos, Operation: "ruraq", Message: message}
-	if strings.Contains(message, "directive") || strings.Contains(message, "//ruraq:") {
-		err.Phase = diag.Load
-		err.Code = "invalid-directive"
-	}
-	if pos != token.NoPos && fset != nil {
-		position := fset.Position(pos)
-		err.Position = position
-	}
-	return err
-}
-
-func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
-	diagnostic := sourceError(fset, pos, fmt.Sprint(err))
-	var cause *diag.Error
-	if errors.As(err, &cause) && cause != nil {
-		if diagnostic.Phase == "" {
-			diagnostic.Phase = cause.Phase
-		}
-		if diagnostic.Code == "" {
-			diagnostic.Code = cause.Code
-		}
-	}
-	diagnostic.Cause = err
-	return diagnostic
-}
-
 // AffineUpperBoundIR computes a conservative static upper bound for a
 // non-negative integer capacity expression used in mir.OpMakeSlice so dynamic
 // scratchpad allocations (such as make([]byte, len(s)) or make([]byte, len(s)*2))
 // can be promoted to per-CPU scratchpads before range analysis runs.
-func AffineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, hooks EscapeHooks) (int64, bool) {
-	return affineUpperBoundIR(fn, id, seen, hooks)
+func AffineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, _ EscapeHooks) (int64, bool) {
+	return affineUpperBoundIR(fn, id, seen)
 }
 
-func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, hooks EscapeHooks) (int64, bool) {
+func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool) (int64, bool) {
 	if fn == nil || id == mir.NoValue || seen[id] {
 		return 0, false
 	}
@@ -132,16 +98,16 @@ func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool,
 	switch inst.Operation {
 	case mir.OpConvert, mir.OpChangeType:
 		if len(inst.Args) == 1 {
-			return affineUpperBoundIR(fn, inst.Args[0], seen, hooks)
+			return affineUpperBoundIR(fn, inst.Args[0], seen)
 		}
 	case mir.OpCall:
-		if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") && len(inst.Call.Args) == 1 && hooks.StaticSequenceLength != nil {
-			if n, ok := hooks.StaticSequenceLength(fn, fn.Value(inst.Call.Args[0]), inst.Call.Builtin); ok && n >= 0 {
+		if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") && len(inst.Call.Args) == 1 {
+			if n, ok := staticSequenceLengthIR(fn, fn.Value(inst.Call.Args[0]), inst.Call.Builtin); ok && n >= 0 {
 				return n, true
 			}
 			// Bounded string conversion from a fixed-backing slice/array.
 			if arg := fn.Value(inst.Call.Args[0]); arg != nil && arg.Def != nil && arg.Def.Operation == mir.OpConvert && len(arg.Def.Args) == 1 {
-				if n, ok := hooks.StaticSequenceLength(fn, fn.Value(arg.Def.Args[0]), "len"); ok && n >= 0 {
+				if n, ok := staticSequenceLengthIR(fn, fn.Value(arg.Def.Args[0]), "len"); ok && n >= 0 {
 					return n, true
 				}
 			}
@@ -150,8 +116,8 @@ func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool,
 		if len(inst.Args) != 2 {
 			return 0, false
 		}
-		l, lok := affineUpperBoundIR(fn, inst.Args[0], seen, hooks)
-		r, rok := affineUpperBoundIR(fn, inst.Args[1], seen, hooks)
+		l, lok := affineUpperBoundIR(fn, inst.Args[0], seen)
+		r, rok := affineUpperBoundIR(fn, inst.Args[1], seen)
 		if !lok || !rok {
 			return 0, false
 		}
@@ -334,7 +300,7 @@ func PlanLargeLocalScratchpads(module *mir.Module, allowMaps bool, hooks EscapeH
 					}
 					capVal, isConst := mir.ConstantInt64(function, capID)
 					if !isConst {
-						capVal, isConst = affineUpperBoundIR(function, capID, make(map[mir.ValueID]bool), hooks)
+						capVal, isConst = affineUpperBoundIR(function, capID, make(map[mir.ValueID]bool))
 					}
 					if !isConst || capVal <= 0 {
 						continue

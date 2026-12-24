@@ -242,17 +242,17 @@ func forEachImplicitUse(function *FunctionIR, analysis *functionAnalysis, instru
 	}
 	if analysis != nil {
 		if instruction.ID != NoValue {
-			if view, ok := analysis.packetViewForIR(instruction.ID); ok && view.root != NoValue && view.root != instruction.ID {
+			if view, ok := analysisPacketViewForIR(analysis, instruction.ID); ok && view.root != NoValue && view.root != instruction.ID {
 				visit(view.root)
 			}
 		}
 		if instruction.Operation == IROpIf {
-			if guard, ok := analysis.packetGuardForInstructionIR(instruction); ok && guard.root != NoValue {
+			if guard, ok := analysisPacketGuardForInstructionIR(analysis, instruction); ok && guard.root != NoValue {
 				visit(guard.root)
 			}
 		}
 		if instruction.Operation == IROpCall && instruction.Call != nil && len(instruction.Call.Args) > 0 {
-			if view, ok := analysis.packetViewForIR(instruction.Call.Args[0]); ok && view.root != NoValue {
+			if view, ok := analysisPacketViewForIR(analysis, instruction.Call.Args[0]); ok && view.root != NoValue {
 				visit(view.root)
 			}
 			if ext := instruction.Call.ExternalFunction(); ext != nil && ext.PkgPath == "net" && ext.Name == "DialUDP" && len(instruction.Call.Args) == 3 {
@@ -330,7 +330,7 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 	}
 	var omitted map[*InstructionIR]bool
 	if analysis != nil {
-		omitted = analysis.omittedRangeInstrsIR
+		omitted = analysis.OmittedRangeInstrsIR
 	}
 	positions := make(map[*InstructionIR]int)
 	blockEnds := make(map[*BlockIR]int, len(function.Blocks))

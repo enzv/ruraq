@@ -15,15 +15,15 @@
 // the slice after [ruraq.XDP.AdjustHead] or [ruraq.XDP.AdjustTail].
 //
 //	// Go source
-//	func ethType(p *ruraq.XDP) ruraq.XDPAction {
+//	func ethType(p *ruraq.XDP) ruraq.Verdict {
 //		packet := p.Bytes()
 //		if len(packet) < 14 {
-//			return ruraq.XDPDrop
+//			return ruraq.Drop
 //		}
 //		if binary.BigEndian.Uint16(packet[12:14]) == 0x0800 {
-//			return ruraq.XDPPass
+//			return ruraq.Pass
 //		}
-//		return ruraq.XDPDrop
+//		return ruraq.Drop
 //	}
 //
 //	; Emitted BPF sequence (conceptual)
@@ -56,7 +56,7 @@
 //	func readSlotUnchecked(table [8]uint32, idx uint32) uint32 {
 //		return table[idx] // invalid: cannot be proven safe (index may exceed 7)
 //	}
-package internal
+package check
 
 import (
 	"bytes"
@@ -73,18 +73,33 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
-func runAnalyzer(pass *analysis.Pass) (any, error) {
-	compiler := NewCompiler("")
-	path := compiler.sourcePackagePath
+// AnalyzerHooks supplies the frontend/loader callbacks needed by RunAnalyzer
+// so package check stays decoupled from internal/loader, go/ssa, and go/packages.
+type AnalyzerHooks struct {
+	SourcePackagePath       string
+	SourcePackages          func(pass *analysis.Pass) map[*types.Package]*SourcePackage
+	BuildModuleIR           func(pass *analysis.Pass, entry *types.Func, sources map[*types.Package]*SourcePackage, packagePath string) (*ModuleIR, error)
+	ParsePackageDirectives  func(pkg *SourcePackage, packagePath string) (map[*types.Func]ContractView, error)
+	EntryContext            func(fn *types.Func, packagePath string) string
+	InferProgramForFunction func(context, section string, fn *types.Func, packagePath string) (ContractView, error)
+	ValidateEntrySignature  func(fn *types.Func, contract *ContractView, context, packagePath string) error
+}
+
+// RunAnalyzer executes the ruraq static analyzer pass using hooks.
+func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
+	path := hooks.SourcePackagePath
+	if path == "" {
+		path = "ruraq.dev"
+	}
 	if pass.Pkg != nil && pass.Pkg.Path() == path+"/internal/testdata" {
 		return nil, nil
 	}
 	if !analyzerPackageImportsRuraq(pass, path) {
 		return nil, nil
 	}
-	sources := analyzerSourcePackages(pass)
+	sources := hooks.SourcePackages(pass)
 	source := sources[pass.Pkg]
-	if source == nil || source.Package == nil {
+	if source == nil || source.Types == nil {
 		return nil, FormatError("ruraq: analyzer source package is unavailable")
 	}
 	reported := make(map[token.Pos]bool)
@@ -109,16 +124,16 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 		pass.Report(item)
 	}
 
-	directives, err := parsePackageDirectives(source, path)
+	directedEntries, err := hooks.ParsePackageDirectives(source, path)
 	if err != nil {
 		report(token.NoPos, err)
 	}
 	if err := validateKernelProjectionDeclarations(pass.Pkg, pass.Fset, path); err != nil {
 		report(token.NoPos, err)
 	}
-	entries := analyzerEntryObjects(pass.Pkg, directives, path)
+	entries := analyzerEntryObjects(pass.Pkg, directedEntries, path, hooks.EntryContext)
 	if len(entries) != 0 {
-		module, err := buildAnalyzerModuleIR(pass, entries[0], sources, path)
+		module, err := hooks.BuildModuleIR(pass, entries[0], sources, path)
 		if err != nil {
 			for _, entry := range entries {
 				report(entry.Pos(), err)
@@ -136,18 +151,17 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 					report(object.Pos(), FormatError("ruraq: analyzer entry %s is missing from ModuleIR", object.Name()))
 					continue
 				}
-				context := entryContext(object, path)
-				binding, directed := directives.entries[object]
-				contract := binding.contract
+				context := hooks.EntryContext(object, path)
+				contract, directed := directedEntries[object]
 				if !directed {
-					contract, err = inferProgramForFunction(context, "", object, path)
+					contract, err = hooks.InferProgramForFunction(context, "", object, path)
 					if err != nil {
 						report(object.Pos(), err)
 						continue
 					}
 				}
-				if contract.entryABI == nil && !(directed && (contract.abi == externalABITrampoline || contract.target.kind == targetFreplace)) {
-					if err := validateEntrySignature(object, &contract, context, path); err != nil {
+				if !contract.HasEntryABI && !(directed && (contract.ABI == externalABITrampoline || contract.TargetKind == targetFreplace)) {
+					if err := hooks.ValidateEntrySignature(object, &contract, context, path); err != nil {
 						report(object.Pos(), err)
 						continue
 					}
@@ -186,7 +200,7 @@ func analyzerPackageImportsRuraq(pass *analysis.Pass, packagePath string) bool {
 	return false
 }
 
-func analyzerEntryObjects(pkg *types.Package, directives packageDirectives, packagePath string) []*types.Func {
+func analyzerEntryObjects(pkg *types.Package, directedEntries map[*types.Func]ContractView, packagePath string, entryContextFn func(*types.Func, string) string) []*types.Func {
 	var entries []*types.Func
 	for _, name := range pkg.Scope().Names() {
 		function, ok := pkg.Scope().Lookup(name).(*types.Func)
@@ -197,8 +211,8 @@ func analyzerEntryObjects(pkg *types.Package, directives packageDirectives, pack
 		if !ok || signature.Recv() != nil || signature.Params().Len() == 0 {
 			continue
 		}
-		_, directed := directives.entries[function]
-		if directed || entryContext(function, packagePath) != "" {
+		_, directed := directedEntries[function]
+		if directed || entryContextFn(function, packagePath) != "" {
 			entries = append(entries, function)
 		}
 	}
@@ -220,7 +234,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 			report(global.Pos, err)
 			continue
 		}
-		resources[resource.name] = resource
+		resources[resource.Name] = resource
 	}
 	if err := validateAnalyzerResourcePlanIR(view, sources, path); err != nil {
 		report(entry.Pos, err)
@@ -241,7 +255,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 			report(function.Pos, err)
 			continue
 		}
-		flow.functionParameterIR = view.FunctionParameterIR
+		flow.FunctionParameterIR = view.FunctionParameterIR
 		analyses[function] = flow
 	}
 	if _, err := specializePacketParametersIR(functions, analyses, path); err != nil {
@@ -656,16 +670,16 @@ func analyzerAttachMethodViolationIR(call *CallCommonIR, contract programContrac
 		return ""
 	}
 	receiver := signature.Recv().Type()
-	if contract.context == "SockAddr" && isContextType(receiver, packagePath, "SockAddr") && name == "SetAddrPort" {
-		switch contract.id {
+	if contract.Context == "SockAddr" && isContextType(receiver, packagePath, "SockAddr") && name == "SetAddrPort" {
+		switch contract.ID {
 		case contractCgroupBind4, contractCgroupBind6, contractCgroupConnect4, contractCgroupConnect6,
 			contractCgroupSendMsg4, contractCgroupSendMsg6, contractCgroupRecvMsg4, contractCgroupRecvMsg6:
 			return ""
 		default:
-			return "SetAddrPort is not writable in //ruraq:section " + contract.section
+			return "SetAddrPort is not writable in //ruraq:section " + contract.Section
 		}
 	}
-	if contract.context == "SockOpt" && isContextType(receiver, packagePath, "SockOpt") && name == "SetRetVal" && contract.id != contractCgroupGetSockOpt {
+	if contract.Context == "SockOpt" && isContextType(receiver, packagePath, "SockOpt") && name == "SetRetVal" && contract.ID != contractCgroupGetSockOpt {
 		return "SetRetVal is only valid in //ruraq:section cgroup/getsockopt"
 	}
 	return ""

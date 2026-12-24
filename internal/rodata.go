@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"math"
+	"sort"
 
 	"github.com/cilium/ebpf/asm"
 )
@@ -600,8 +601,8 @@ func (b *backend) indexProvenInRodataRange(instruction *InstructionIR, indexValu
 		}
 	}
 	if b.analysis != nil {
-		rng := b.analysis.rangeBeforeIR(instruction, indexValue.ID)
-		if rng.min != nil && rng.max != nil && rng.min.Sign() >= 0 && rng.max.IsInt64() && rng.max.Int64() < length {
+		rng := b.analysis.RangeBeforeIR(instruction, indexValue.ID)
+		if rng.Min != nil && rng.Max != nil && rng.Min.Sign() >= 0 && rng.Max.IsInt64() && rng.Max.Int64() < length {
 			return true
 		}
 	}
@@ -710,4 +711,46 @@ func isConstantFoldedStringIndex(instruction *InstructionIR, function *FunctionI
 	return idx >= 0 && idx < int64(len(literal))
 }
 
+
+
+func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bool, rodata *rodataBuilder) (map[string]uint32, error) {
+	literals := make(map[string]struct{})
+	if module != nil {
+		for _, function := range module.Functions {
+			if function == nil {
+				continue
+			}
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instructions {
+					if omitted[instruction] {
+						continue
+					}
+					for argIdx, id := range instruction.Args {
+						if isConstantFoldedStringIndex(instruction, function, argIdx) {
+							continue
+						}
+						value := function.Value(id)
+						if value != nil && value.Kind == ValConst && value.Const != nil && value.Const.Kind() == constant.String {
+							literals[constant.StringVal(value.Const)] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+	ordered := make([]string, 0, len(literals))
+	for literal := range literals {
+		ordered = append(ordered, literal)
+	}
+	sort.Strings(ordered)
+	offsets := make(map[string]uint32, len(ordered))
+	for _, literal := range ordered {
+		offset, err := rodata.Intern(1, []byte(literal))
+		if err != nil {
+			return nil, err
+		}
+		offsets[literal] = offset
+	}
+	return offsets, nil
+}
 

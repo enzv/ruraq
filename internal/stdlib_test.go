@@ -241,7 +241,7 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 				t.Fatal("fixture has no structured logging call in module IR")
 			}
 			operation, _ := resolveSlogOperationIR(call.Call.ExternalFunction())
-			analysis := &functionAnalysis{irFunction: function, packagePath: module.SourcePackagePath}
+			analysis := &functionAnalysis{IrFunction: function, PackagePath: module.SourcePackagePath}
 			site, err := planSlogCallIR(call, operation, analysis)
 			if err != nil {
 				t.Fatalf("planSlogCallIR(): %v", err)
@@ -733,7 +733,7 @@ func TestStdlibStringsRejectsUnboundedArguments(t *testing.T) {
 		},
 	}
 	block.Instructions = []*InstructionIR{call}
-	err := validateStringSequenceCallIR(call, &functionAnalysis{irFunction: function})
+	err := validateStringSequenceCallIR(call, &functionAnalysis{IrFunction: function})
 	if err == nil || !strings.Contains(err.Error(), "strings.HasPrefix argument 2 has no fixed, live string bound") {
 		t.Fatalf("validateStringSequenceCallIR() = %v, want an unbounded-argument error", err)
 	}

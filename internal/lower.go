@@ -558,7 +558,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	if functionIR == nil {
 		return nil, sourceError(fset, token.NoPos, "function IR is missing for backend lowering")
 	}
-	if analysis == nil || analysis.irFunction != functionIR {
+	if analysis == nil || analysis.IrFunction != functionIR {
 		return nil, sourceError(fset, functionIR.Pos, "function analysis does not match the supplied function IR")
 	}
 	functionPlan, ok := functionPlans[functionIR]
@@ -575,16 +575,16 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	}
 	if async == nil {
 		async = &asyncCompilation{
-			byLaunchIR:         make(map[*InstructionIR]*asyncSite),
-			byTimerCallIR:      make(map[*InstructionIR]*asyncSite),
-			capturedValues:     make(map[*ValueIR]struct{}),
-			failureFunctionsIR: make(map[*FunctionIR]bool),
+			ByLaunchIR:         make(map[*InstructionIR]*asyncSite),
+			ByTimerCallIR:      make(map[*InstructionIR]*asyncSite),
+			CapturedValues:     make(map[*ValueIR]struct{}),
+			FailureFunctionsIR: make(map[*FunctionIR]bool),
 		}
 	}
-	asyncFailureFunctionsIR := async.failureFunctionsIR
+	asyncFailureFunctionsIR := async.FailureFunctionsIR
 	channelRangeEntries := make(map[*BlockIR]bool)
 	if channels != nil {
-		for receive := range channels.rangeReceivesIR {
+		for receive := range channels.RangeReceivesIR {
 			if receive.Block == nil || receive.Block.Function != functionIR {
 				continue
 			}
@@ -621,14 +621,14 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			functionSym:           functionSymbol,
 			symbolAliases:         make(map[string]string),
 			collectMetrics:        collectMetrics,
-			allowCanonicalElision: !hasControlFlowCycleIR(analysis.irFunction.Blocks),
+			allowCanonicalElision: !hasControlFlowCycleIR(analysis.IrFunction.Blocks),
 		},
 		frame: stackFrame{
 			limit:  functionPlan.Budget.StackLimit,
 			fnName: frameName,
 		},
 		features:                features,
-		irFunction:              analysis.irFunction,
+		irFunction:              analysis.IrFunction,
 		fset:                    fset,
 		sizes:                   sizes,
 		packagePath:             packagePath,
@@ -649,12 +649,12 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		goMaps:                  goMaps,
 		async:                   async,
 		analysis:                analysis,
-		globals:                 analysis.globals,
+		globals:                 analysis.Globals,
 		registersIR:             registersIR,
 		slotsIR:                 make(map[ValueID]int16),
 		localsIR:                make(map[ValueID]localStorage),
 		opaqueLocalIR:           make(map[ValueID]bool),
-		scratchpad:              scratchpads.Function(analysis.irFunction),
+		scratchpad:              scratchpads.Function(analysis.IrFunction),
 		aggregatesIR:            make(map[ValueID]localStorage),
 		makeSliceStorageIR:      make(map[ValueID]localStorage),
 		sliceLengthSlotsIR:      make(map[ValueID]int16),
@@ -713,7 +713,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	}
 	needsRandomScratch := false
 	maxUniqueKeySize := 0
-	for _, block := range analysis.irFunction.Blocks {
+	for _, block := range analysis.IrFunction.Blocks {
 		for _, instruction := range block.Instructions {
 			if instruction.Operation != IROpCall || instruction.Call == nil {
 				continue
@@ -727,7 +727,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					needsRandomScratch = true
 				case runtimeLeafUniqueMake:
 					if len(instruction.Call.Args) == 1 {
-						if arg := analysis.irFunction.Value(instruction.Call.Args[0]); arg != nil && arg.Type != nil {
+						if arg := analysis.IrFunction.Value(instruction.Call.Args[0]); arg != nil && arg.Type != nil {
 							sz := alignTo(int(sizes.Sizeof(arg.Type)), 8)
 							if sz > maxUniqueKeySize {
 								maxUniqueKeySize = sz
@@ -786,9 +786,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	}
 	b.scalarSpillColorsIR = spillColorsIR
 	b.spillSlots = make([]int16, spillColorCount)
-	allocColors, allocGroups := colorNonEscapingAllocs(functionIR, analysis.omittedRangeInstrsIR, sizes)
+	allocColors, allocGroups := colorNonEscapingAllocs(functionIR, analysis.OmittedRangeInstrsIR, sizes)
 	allocGroupOffsets := make([]int16, len(allocGroups))
-	aggColors, aggGroups := colorDisjointAggregates(functionIR, analysis.omittedRangeInstrsIR, sizes)
+	aggColors, aggGroups := colorDisjointAggregates(functionIR, analysis.OmittedRangeInstrsIR, sizes)
 	aggGroupOffsets := make([]int16, len(aggGroups))
 	entryParams := len(currentBPF.Entry.ArgumentRegisters)
 	if contract.abiPlan != nil {
@@ -802,15 +802,15 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	mapKeyScratchSize, mapValueScratchSize := b.mapScratchSizes()
 	if goMaps != nil && goMaps.persistent != nil {
 		var key, value int
-		for inst, g := range goMaps.persistent.operationsIR {
+		for inst, g := range goMaps.persistent.OperationsIR {
 			if inst != nil && inst.Block != nil && inst.Block.Function == b.irFunction {
 				r := mapResources[g.Name]
-				if goMaps.persistent.innerIR[inst] != nil && r.innerMap != nil {
-					r = *r.innerMap
+				if goMaps.persistent.InnerIR[inst] != nil && r.InnerMap != nil {
+					r = *r.InnerMap
 				}
-				key = max(key, r.keySize)
-				value = max(value, r.valueSize, r.eventSize)
-				if r.kind == ebpf.Queue {
+				key = max(key, r.KeySize)
+				value = max(value, r.ValueSize, r.EventSize)
+				if r.Kind == ebpf.Queue {
 					key = max(key, 4)
 				}
 			}
@@ -914,7 +914,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			b.slotsIR[parameterIR.ID] = offset
 		}
 	}
-	if async.failureFunctionsIR[b.irFunction] {
+	if async.FailureFunctionsIR[b.irFunction] {
 		b.asyncFailureFlag = true
 		if entry {
 			offset, err := b.allocate(4)
@@ -932,10 +932,10 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	}
 	if !entry {
 		allowedParams := functionParameterIndexesIR(b.irFunction, b.functionParameters)
-		if b.analysis != nil && len(b.analysis.interfaceParamTypesIR) != 0 {
+		if b.analysis != nil && len(b.analysis.InterfaceParamTypesIR) != 0 {
 			for idx, parameterID := range b.irFunction.Params {
 				parameter := b.irFunction.Value(parameterID)
-				if parameter != nil && b.analysis.interfaceParamTypesIR[parameter] != nil {
+				if parameter != nil && b.analysis.InterfaceParamTypesIR[parameter] != nil {
 					if allowedParams == nil {
 						allowedParams = make(map[int]bool)
 					}
@@ -1059,13 +1059,13 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 			var local *localChannelResource
 			if channels != nil {
-				local = channels.byLocalIR[instruction]
+				local = channels.ByLocalIR[instruction]
 			}
 			if local == nil {
 				return nil, sourceError(fset, instruction.Position, "local channel has no resource plan")
 			}
-			storageSize := localChannelSlotsOffset + int(local.capacity)*local.elementSize
-			offset, err := b.allocateAligned(storageSize, max(4, local.elementAlign))
+			storageSize := localChannelSlotsOffset + int(local.Capacity)*local.ElementSize
+			offset, err := b.allocateAligned(storageSize, max(4, local.ElementAlign))
 			if err != nil {
 				return nil, wrapSourceError(fset, instruction.Position, WrapError("local channel backing", err))
 			}
@@ -1078,11 +1078,11 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		label := b.newLabel("block")
 		b.labelsIR[blockIR] = label
 		for _, instructionIR := range blockIR.Instructions {
-			if b.analysis.omittedRangeInstrsIR[instructionIR] {
+			if b.analysis.OmittedRangeInstrsIR[instructionIR] {
 				continue
 			}
-			if instructionIR.Operation == IROpCall && goMaps != nil && goMaps.persistent.handlesIR(instructionIR) {
-				if g := goMaps.persistent.operationsIR[instructionIR]; g != nil && goMaps.persistent.innerIR[instructionIR] == nil && mapResources[g.Name].innerMap != nil {
+			if instructionIR.Operation == IROpCall && goMaps != nil && goMaps.persistent.HandlesIR(instructionIR) {
+				if g := goMaps.persistent.OperationsIR[instructionIR]; g != nil && goMaps.persistent.InnerIR[instructionIR] == nil && mapResources[g.Name].InnerMap != nil {
 					off, err := b.allocate(8)
 					if err != nil {
 						return nil, err
@@ -1093,7 +1093,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 			}
 			if goMaps != nil && goMaps.persistent != nil {
-				if global := goMaps.persistent.operationsIR[instructionIR]; global != nil && goMaps.persistent.innerIR[instructionIR] == nil && mapResources[global.Name].innerMap != nil {
+				if global := goMaps.persistent.OperationsIR[instructionIR]; global != nil && goMaps.persistent.InnerIR[instructionIR] == nil && mapResources[global.Name].InnerMap != nil {
 					switch instructionIR.Operation {
 					case IROpLookup, IROpIndexAddr:
 						off, err := b.allocate(8)
@@ -1129,7 +1129,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			if instructionIR.Operation == IROpDefer {
 				deferredIR := instructionIR
 				var err error
-				if plan, repeated := analysis.deferLoopPlansIR[deferredIR]; repeated {
+				if rawPlan, repeated := analysis.DeferLoopPlansIR[deferredIR]; repeated {
+					plan, _ := rawPlan.Raw.(repeatedDeferPlanIR)
 					offset, err := b.allocateAligned(int(plan.totalSize), int(plan.alignment))
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1143,7 +1144,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.deferFlags[deferredIR] = offset
 				}
 				if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
-					if _, isConsuming := ownership.deferredRelease(deferredIR); isConsuming {
+					if _, isConsuming := ownership.DeferredRelease(deferredIR); isConsuming {
 						recvOffset, err := b.allocate(8)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1282,7 +1283,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 
 				if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
-					if op, hasOp := ownership.call(callIR); hasOp {
+					if op, hasOp := ownership.Call(callIR); hasOp {
 						switch op.Kind {
 						case dynamicObjectDialUDP, dynamicObjectSocketWrite, dynamicObjectFileReadAt:
 							var ptrOff, errOff int16
@@ -1323,8 +1324,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						switch op.Kind {
 						case dynamicObjectDialUDP:
 							scratchSize := 32
-							if ownership.KsockLayout != nil && int(ownership.KsockLayout.addrUnionSize) > scratchSize {
-								scratchSize = int(ownership.KsockLayout.addrUnionSize)
+							if kl, ok := ownership.KsockLayout.(*ksockBTFLayout); ok && kl != nil && int(kl.addrUnionSize) > scratchSize {
+								scratchSize = int(kl.addrUnionSize)
 							}
 							scratchSize = alignTo(scratchSize, 8)
 							if b.ksockScratch == 0 {
@@ -1411,11 +1412,11 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 			}
 			if instructionIR.Operation == IROpGo {
-				site := async.byLaunchIR[instructionIR]
+				site := async.ByLaunchIR[instructionIR]
 				if site == nil {
 					return nil, sourceError(fset, instructionIR.Position, "asynchronous launch has no validated workqueue site")
 				}
-				scratch := asyncLaunchScratch{arguments: make([]int16, len(site.arguments))}
+				scratch := asyncLaunchScratch{arguments: make([]int16, len(site.Arguments))}
 				var err error
 				scratch.key, err = b.allocate(4)
 				if err != nil {
@@ -1425,8 +1426,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
-				for index, argument := range site.arguments {
-					width := max(1, scalarWidth(argument.typ)/8)
+				for index, argument := range site.Arguments {
+					width := max(1, scalarWidth(argument.Typ)/8)
 					scratch.arguments[index], err = b.allocateAligned(width, min(8, width))
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1435,7 +1436,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				b.asyncScratch[instructionIR] = scratch
 				continue
 			}
-			if instructionIR.Operation == IROpCall && async.byTimerCallIR[instructionIR] != nil {
+			if instructionIR.Operation == IROpCall && async.ByTimerCallIR[instructionIR] != nil {
 				scratch := asyncLaunchScratch{}
 				var err error
 				scratch.key, err = b.allocate(4)
@@ -1450,7 +1451,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 			if instructionIR.Operation == IROpSelect {
 				selectIR := instructionIR
-				selection, supported := channels.selectsIR[selectIR]
+				selection, supported := channels.SelectsIR[selectIR]
 				if !supported {
 					continue
 				}
@@ -1519,7 +1520,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				continue
 			}
 			if instructionIR.Operation == IROpFieldAddr {
-				if _, kernel := analysis.kernelFieldsIR[instructionIR]; kernel {
+				if _, kernel := analysis.KernelFieldsIR[instructionIR]; kernel {
 					continue
 				}
 			}
@@ -1601,15 +1602,15 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 			}
 			if instructionIR.Operation == IROpAlloc {
-				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.omittedIR[instructionIR] {
+				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.OmittedIR[instructionIR] {
 					continue
 				}
 				if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
 					continue
 				}
 				allocationValue := b.irFunction.Value(instructionIR.ID)
-				_, capturedForAsync := async.capturedValues[allocationValue]
-				callbackAllocation := callbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.functionParameterIR)
+				_, capturedForAsync := async.CapturedValues[allocationValue]
+				callbackAllocation := callbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.FunctionParameterIR)
 				deferredOpaqueCapture := deferredOpaqueContextCaptureIR(instructionIR, b.packagePath)
 				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !canKeepNonEscapingAllocationOnStackIR(instructionIR, analysis) && !isContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture {
 					return nil, sourceError(fset, instructionIR.Position, "heap allocation is not supported")
@@ -1656,7 +1657,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				continue
 			}
 			if instructionIR.Operation == IROpMakeSlice {
-				capacity, proven := analysis.makeSliceBoundsIR[instructionIR]
+				capacity, proven := analysis.MakeSliceBoundsIR[instructionIR]
 				if !proven {
 					return nil, sourceError(fset, instructionIR.Position, "slice allocation has no bounded backing proof")
 				}
@@ -1697,7 +1698,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 			}
 			if instructionIR.Operation == IROpSlice {
-				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.omittedIR[instructionIR] {
+				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.OmittedIR[instructionIR] {
 					continue
 				}
 				sliceIR := instructionIR
@@ -1726,7 +1727,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					continue
 				}
-				_, packetView := analysis.packetsIR[sliceIR.ID]
+				_, packetView := analysis.PacketsIR[sliceIR.ID]
 				if _, _, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, sliceValueIR, b.globals); isROSlice {
 					if _, assigned := b.registersIR[instructionIR.ID]; !assigned {
 						if _, exists := b.slotsIR[instructionIR.ID]; !exists {
@@ -1740,7 +1741,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					continue
 				}
 				if _, static := staticSliceLayoutOfIR(b.irFunction, sliceValueIR, make(map[ValueID]bool)); !static && !packetView {
-					if _, proven := analysis.dynamicSliceBoundsIR[instructionIR]; !proven {
+					if _, proven := analysis.DynamicSliceBoundsIR[instructionIR]; !proven {
 						return nil, sourceError(fset, instructionIR.Position, "slice has no dynamic bounds proof")
 					}
 					lengthOffset, err := b.allocate(8)
@@ -1754,8 +1755,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
 					b.rememberSliceDescriptorSlotsIR(sliceValueIR, lengthOffset, capacityOffset)
-					proof := analysis.dynamicSliceBoundsIR[instructionIR]
-					if sliceFeedsOnlyCopyIR(instructionIR) && proof.startOffset.min.Cmp(proof.startOffset.max) != 0 {
+					proof := analysis.DynamicSliceBoundsIR[instructionIR]
+					if sliceFeedsOnlyCopyIR(instructionIR) && proof.StartOffset.Min.Cmp(proof.StartOffset.Max) != 0 {
 						startOffset, err := b.allocate(8)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1786,7 +1787,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 				}
 				if channels != nil && callIR != nil && callIR.Call != nil && callIR.Call.Builtin == "len" {
-					if resolution := channels.lengthsIR[callIR]; resolution.resource != nil {
+					if resolution := channels.LengthsIR[callIR]; resolution.Resource != nil {
 						scratch, err := b.allocateChannelScratch(callIR, resolution)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1794,7 +1795,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						b.channelScratch[callIR] = scratch
 					}
 				}
-				if _, proven := analysis.dynamicAppendBoundsIR[instructionIR]; proven {
+				if _, proven := analysis.DynamicAppendBoundsIR[instructionIR]; proven {
 					lengthOffset, err := b.allocate(8)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1818,7 +1819,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						b.stringPhiScratchIR[instructionIR] = scratchLength
 					}
 				}
-				if _, proven := analysis.dynamicPhiSlicesIR[instructionIR]; proven {
+				if _, proven := analysis.DynamicPhiSlicesIR[instructionIR]; proven {
 					lengthOffset, err := b.allocate(8)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -1933,19 +1934,19 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				continue
 			}
 			op, isMapOp := resolveMapOperationIR(instructionIR.Call.StaticExt, b.packagePath)
-			if isMapOp && op.op == mapOpStackCapture {
+			if isMapOp && op.Op == mapOpStackCapture {
 				off, err := b.allocate(16)
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
 				b.rememberTupleSlots(instructionIR, off, off+8)
 			}
-			if isMapOp && (op.needsKeyScratch || op.needsValueScratch) {
+			if isMapOp && (op.NeedsKeyScratch || op.NeedsValueScratch) {
 				resource, found := b.mapResourceForInstructionIR(instructionIR)
 				if !found {
 					return nil, sourceError(fset, instructionIR.Position, "map declaration was not discovered")
 				}
-				needKey, needValue := resource.keySize, max(resource.valueSize, resource.eventSize)
+				needKey, needValue := resource.KeySize, max(resource.ValueSize, resource.EventSize)
 				if !sharedMapScratchAllocated {
 					var err error
 					if mapKeyScratchSize != 0 {
@@ -1963,20 +1964,20 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					sharedMapScratchAllocated = true
 				}
 				var callScratch mapCallScratch
-				if op.needsKeyScratch {
+				if op.NeedsKeyScratch {
 					if needKey > mapKeyScratchSize {
 						return nil, sourceError(fset, instructionIR.Position, "map key exceeds shared helper scratch")
 					}
 					callScratch.key = sharedMapScratch.key
 				}
-				if op.needsValueScratch {
+				if op.NeedsValueScratch {
 					if needValue > mapValueScratchSize {
 						return nil, sourceError(fset, instructionIR.Position, "map value exceeds shared helper scratch")
 					}
 					callScratch.value = sharedMapScratch.value
 				}
 				b.mapScratchIR[instructionIR] = callScratch
-				if op.op == mapOpPop || op.op == mapOpPeek || op.kind.kind == ebpf.LPMTrie && op.op == mapOpLookup {
+				if op.Op == mapOpPop || op.Op == mapOpPeek || op.Kind.Kind == ebpf.LPMTrie && op.Op == mapOpLookup {
 					errOff, err := b.allocate(8)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -2016,7 +2017,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if instruction.Operation != IROpCall {
 					continue
 				}
-				if op, hasOp := ownership.call(instruction); hasOp && op.Kind == dynamicObjectDialUDP {
+				if op, hasOp := ownership.Call(instruction); hasOp && op.Kind == dynamicObjectDialUDP {
 					off, err := b.allocate(8)
 					if err != nil {
 						return nil, wrapSourceError(fset, instruction.Position, err)
@@ -2081,10 +2082,10 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 			if instruction == nil || instruction.ID == NoValue {
 				continue
 			}
-			if b.analysis != nil && b.analysis.omittedRangeInstrsIR[instruction] {
+			if b.analysis != nil && b.analysis.OmittedRangeInstrsIR[instruction] {
 				continue
 			}
-			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.omittedIR[instruction] {
+			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.OmittedIR[instruction] {
 				continue
 			}
 			if b.localRodata != nil && b.localRodata.omitted[instruction] {
@@ -2110,7 +2111,7 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 				}
 			case IROpFieldAddr:
 				if b.analysis != nil {
-					if _, kernel := b.analysis.kernelFieldsIR[instruction]; kernel {
+					if _, kernel := b.analysis.KernelFieldsIR[instruction]; kernel {
 						continue
 					}
 				}
@@ -2699,13 +2700,13 @@ func (b *backend) lower() (asm.Instructions, error) {
 	for _, blockIR := range b.irFunction.Blocks {
 		b.mark(b.labelsIR[blockIR])
 		for _, instructionIR := range blockIR.Instructions {
-			if b.analysis.omittedRangeInstrsIR[instructionIR] {
+			if b.analysis.OmittedRangeInstrsIR[instructionIR] {
 				continue
 			}
 			if err := b.lowerInstruction(blockIR, instructionIR); err != nil {
 				return nil, wrapSourceError(b.fset, instructionIR.Position, err)
 			}
-			if instructionIR.Operation == IROpSend && b.channels != nil && b.channels.panicSendsIR[instructionIR].ok {
+			if instructionIR.Operation == IROpSend && b.channels != nil && b.channels.PanicSendsIR[instructionIR].Ok {
 				// A proven send to a closed channel never reaches the normal
 				// SSA continuation. Do not emit its return/cleanup tail: kernels
 				// reject unreachable instructions even when an earlier EXIT
@@ -3738,7 +3739,7 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 			// provenance and is unnecessary for aliases of the same table.
 			continue
 		}
-		if b.goMaps != nil && b.goMaps.persistent.handlesIR(phi) {
+		if b.goMaps != nil && b.goMaps.persistent.HandlesIR(phi) {
 			continue
 		}
 		sourceID, hasSource := phiEdge(phi)
@@ -3999,7 +4000,7 @@ func (b *backend) lowerBranchIR(block *BlockIR, branch *InstructionIR) error {
 					nilTarget, nonNilTarget = falseTarget, trueTarget
 				}
 				b.emit(asm.JEq.Imm(checkReg, 0, nilTarget), asm.Mov.Reg(asm.R1, checkReg))
-				if err := b.zeroMemoryAt(asm.R1, 0, result.valueSize, int(b.sizes.Alignof(result.valueType))); err != nil {
+				if err := b.zeroMemoryAt(asm.R1, 0, result.ValueSize, int(b.sizes.Alignof(result.ValueType))); err != nil {
 					return err
 				}
 				b.emit(asm.Ja.Label(nonNilTarget))
@@ -4083,16 +4084,16 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	if instructionIR == nil {
 		return FormatError("cannot lower a missing IR instruction")
 	}
-	if b.goMaps != nil && b.goMaps.persistent.handlesIR(instructionIR) {
+	if b.goMaps != nil && b.goMaps.persistent.HandlesIR(instructionIR) {
 		return b.lowerResourceInstructionIR(instructionIR)
 	}
-	if b.analysis.packetInstructionIR(instructionIR) &&
+	if analysisPacketInstructionIR(b.analysis, instructionIR) &&
 		!(instructionIR.Operation == IROpIf &&
 			(packetLengthIsTotalForContext(b.contract.kind) || b.contract.kind == ebpf.CGroupSKB)) {
 		b.lowerPacketInstructionIR(instructionIR)
 		return nil
 	}
-	if b.analysis.fusedPacketCheckIR(instructionIR.ID) {
+	if analysisFusedPacketCheckIR(b.analysis, instructionIR.ID) {
 		return nil
 	}
 	for _, feature := range b.features {
@@ -4151,7 +4152,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			pointer, ok := types.Unalias(addressValue.Type).Underlying().(*types.Pointer)
 			freevarScalar = ok && isScalar(pointer.Elem()) && isScalar(value.Type)
 		}
-		if !freevarScalar && !b.analysis.hasAddressPointerIR(addressValue, instructionIR, b.sizes.Sizeof(value.Type)) &&
+		if !freevarScalar && !b.analysis.HasAddressPointerIR(addressValue, instructionIR, b.sizes.Sizeof(value.Type)) &&
 			!b.exactConvertedByteSliceElementAddressIR(addressValue) {
 			return FormatError("writes through non-local pointers are not supported")
 		}
@@ -4180,14 +4181,14 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, b.scalarSize(value.Type)))
 		return nil
 	case IROpSend:
-		if b.channels != nil && b.channels.panicSendsIR[instructionIR].ok {
+		if b.channels != nil && b.channels.PanicSendsIR[instructionIR].Ok {
 			unwind, supported := planClosedChannelSendRecoveryIR(b.irFunction, b.irFunction.Blocks, instructionIR)
 			if !supported {
 				return FormatError("closed-channel send has no bounded recovery plan")
 			}
 			return b.lowerRecoveredPanic(unwind)
 		}
-		if b.channels != nil && b.channels.readySendsIR[instructionIR].ok {
+		if b.channels != nil && b.channels.ReadySendsIR[instructionIR].Ok {
 			return b.lowerReadyLocalChannelSend(instructionIR)
 		}
 		return FormatError("channel send has no nonblocking local-channel proof")
@@ -4321,15 +4322,17 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr {
 			fieldIR := operand.Def
-			if access, kernel := b.analysis.kernelFieldsIR[fieldIR]; kernel {
-				b.lowerKernelFieldReadIR(instructionIR, fieldIR, access)
-				return nil
+			if rawAccess, kernel := b.analysis.KernelFieldsIR[fieldIR]; kernel {
+				if access, ok := rawAccess.(kernelFieldAccess); ok {
+					b.lowerKernelFieldReadIR(instructionIR, fieldIR, access)
+					return nil
+				}
 			}
 		}
-		if instructionIR.Token == token.ARROW && b.channels != nil && b.channels.readyReceivesIR[instructionIR].ok {
+		if instructionIR.Token == token.ARROW && b.channels != nil && b.channels.ReadyReceivesIR[instructionIR].Ok {
 			return b.lowerReadyLocalChannelReceive(instructionIR)
 		}
-		if instructionIR.Token == token.ARROW && b.channels != nil && b.channels.closedReceivesIR[instructionIR].ok {
+		if instructionIR.Token == token.ARROW && b.channels != nil && b.channels.ClosedReceivesIR[instructionIR].Ok {
 			return b.lowerClosedLocalChannelReceive(instructionIR)
 		}
 		if instructionIR.Token == token.MUL && b.lowerChannelValueLoad(instructionIR) {
@@ -4392,23 +4395,23 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				return nil
 			}
 		}
-		pointer, hasPointer := b.analysis.pointerAtIR(operand, instructionIR)
+		pointer, hasPointer := b.analysis.PointerAtIR(operand, instructionIR)
 		zeroSizedGlobal := false
-		if hasPointer && pointer.kind == pointerGlobalData && pointer.global != nil && b.globals != nil && b.sizes.Sizeof(instructionIR.Type) == 0 {
-			if location, found := b.globals.Address(pointer.global); found {
+		if hasPointer && pointer.Kind == pointerGlobalData && pointer.Global != nil && b.globals != nil && b.sizes.Sizeof(instructionIR.Type) == 0 {
+			if location, found := b.globals.Address(pointer.Global); found {
 				zeroSizedGlobal = location.Size == 0
 			}
 		}
-		if !hasPointer || pointer.kind != pointerMapValue && !zeroSizedGlobal && !b.analysis.hasAddressPointerIR(operand, instructionIR, b.sizes.Sizeof(instructionIR.Type)) {
+		if !hasPointer || pointer.Kind != pointerMapValue && !zeroSizedGlobal && !b.analysis.HasAddressPointerIR(operand, instructionIR, b.sizes.Sizeof(instructionIR.Type)) {
 			if !b.exactConvertedByteSliceElementAddressIR(operand) {
 				if address := b.irValue(operandID); address != nil && address.Def != nil &&
 					address.Def.Operation == IROpIndexAddr && len(address.Def.Args) == 2 {
 					base := b.irFunction.Value(address.Def.Args[0])
 					if base != nil {
 						if proof, proven := dynamicSliceProofForValueIR(base, b.analysis); proven &&
-							proof.low.min != nil && proof.low.max != nil && proof.low.min.Cmp(proof.low.max) != 0 &&
-							proof.backing != NoValue {
-							backing := b.irFunction.Value(proof.backing)
+							proof.Low.Min != nil && proof.Low.Max != nil && proof.Low.Min.Cmp(proof.Low.Max) != 0 &&
+							proof.Backing != NoValue {
+							backing := b.irFunction.Value(proof.Backing)
 							if backing != nil {
 								if local, isLocal := b.localsIR[backing.ID]; isLocal && local.scratchMap != "" {
 									_ = b.loadIR(operandID, asm.R1)
@@ -4430,20 +4433,20 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			b.normalize(asm.R0, instructionIR.Type)
 			return b.storeIR(instructionIR.ID, asm.R0)
 		}
-		if pointer.kind == pointerMapValue && !b.analysis.safeDereferencesIR[instructionIR] {
+		if pointer.Kind == pointerMapValue && !b.analysis.SafeDereferencesIR[instructionIR] {
 			return FormatError("map lookup results must be checked against nil before dereferencing")
 		}
-		if isAddressablePointerKind(pointer.kind) && b.sizes.Sizeof(instructionIR.Type) == 0 && isAggregateType(instructionIR.Type) {
+		if isAddressablePointerKind(pointer.Kind) && b.sizes.Sizeof(instructionIR.Type) == 0 && isAggregateType(instructionIR.Type) {
 			return nil
 		}
-		if isAddressablePointerKind(pointer.kind) && !b.analysis.safeDereferencesIR[instructionIR] {
+		if isAddressablePointerKind(pointer.Kind) && !b.analysis.SafeDereferencesIR[instructionIR] {
 			return FormatError("stack pointer dereference has no valid allocation and bounds proof")
 		}
 		if !isScalar(instructionIR.Type) {
-			if isAddressablePointerKind(pointer.kind) && !hasSemanticReferrersIR(b.irFunction.Value(instructionIR.ID)) {
+			if isAddressablePointerKind(pointer.Kind) && !hasSemanticReferrersIR(b.irFunction.Value(instructionIR.ID)) {
 				return nil
 			}
-			if !isAddressablePointerKind(pointer.kind) || (!isAggregateType(instructionIR.Type) && !isAggregateWithUniqueHandle(instructionIR.Type)) {
+			if !isAddressablePointerKind(pointer.Kind) || (!isAggregateType(instructionIR.Type) && !isAggregateWithUniqueHandle(instructionIR.Type)) {
 				return FormatError("aggregate value loads require a fixed local array or struct")
 			}
 			_ = b.loadIR(operandID, asm.R1)
@@ -4608,7 +4611,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				return nil
 			}
 		}
-		if isRangeFuncProtocolPanicArgumentIR(b.irFunction.Value(instructionIR.ID), b.analysis.functionParameterIR) {
+		if isRangeFuncProtocolPanicArgumentIR(b.irFunction.Value(instructionIR.ID), b.analysis.FunctionParameterIR) {
 			return nil
 		}
 		if !supportedStaticInterfaceValueIR(b.irFunction, instructionIR) &&
@@ -4659,7 +4662,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpCall:
 		return b.lowerCall(instructionIR)
 	case IROpSelect:
-		if b.goMaps != nil && b.goMaps.persistent.handlesIR(instructionIR) {
+		if b.goMaps != nil && b.goMaps.persistent.HandlesIR(instructionIR) {
 			return b.lowerResourceInstructionIR(instructionIR)
 		}
 		return b.lowerChannelSelect(instructionIR)
@@ -4674,11 +4677,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		tupleIR := tupleValue.Def
 		switch tupleIR.Operation {
 		case IROpSelect:
-			if b.goMaps != nil && b.goMaps.persistent.handlesIR(tupleIR) {
+			if b.goMaps != nil && b.goMaps.persistent.HandlesIR(tupleIR) {
 				return nil
 			}
 			if b.channels != nil {
-				if _, supported := b.channels.selectsIR[tupleIR]; supported {
+				if _, supported := b.channels.SelectsIR[tupleIR]; supported {
 					return nil
 				}
 			}
@@ -4746,7 +4749,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			}
 		case IROpUnOp:
 			if tupleIR.Token == token.ARROW && b.channels != nil &&
-				(b.channels.readyReceivesIR[tupleIR].ok || b.channels.closedReceivesIR[tupleIR].ok) {
+				(b.channels.ReadyReceivesIR[tupleIR].Ok || b.channels.ClosedReceivesIR[tupleIR].Ok) {
 				return nil
 			}
 		case IROpNext:
@@ -4818,7 +4821,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpRunDefers:
 		return b.lowerDefers()
 	case IROpPanic:
-		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.functionParameterIR) &&
+		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.FunctionParameterIR) &&
 			!panicIsStaticallyUnreachableIR(b.irFunction, instructionIR, b.analysis) &&
 			!isSentinelErrorPanicIR(b.irFunction, instructionIR, b.packagePath) {
 			unwind, supported := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks)
@@ -5468,14 +5471,14 @@ func (b *backend) lowerMapPointerComparisonIR(operation *InstructionIR, left, ri
 
 func (b *backend) lowerLocalPointerEqualityIR(operation *InstructionIR, left, right *ValueIR) error {
 	if b.analysis != nil {
-		lp, lOK := b.analysis.pointerAtIR(left, operation)
-		rp, rOK := b.analysis.pointerAtIR(right, operation)
-		if lOK && rOK && lp.kind == rp.kind &&
-			lp.offset.min != nil && lp.offset.max != nil && lp.offset.min.Cmp(lp.offset.max) == 0 &&
-			rp.offset.min != nil && rp.offset.max != nil && rp.offset.min.Cmp(rp.offset.max) == 0 &&
-			lp.offset.min.Cmp(rp.offset.min) == 0 {
-			sameBase := (lp.kind == pointerStack && lp.allocation != NoValue && lp.allocation == rp.allocation) ||
-				(lp.kind == pointerGlobalData && lp.global != nil && lp.global == rp.global)
+		lp, lOK := b.analysis.PointerAtIR(left, operation)
+		rp, rOK := b.analysis.PointerAtIR(right, operation)
+		if lOK && rOK && lp.Kind == rp.Kind &&
+			lp.Offset.Min != nil && lp.Offset.Max != nil && lp.Offset.Min.Cmp(lp.Offset.Max) == 0 &&
+			rp.Offset.Min != nil && rp.Offset.Max != nil && rp.Offset.Min.Cmp(rp.Offset.Max) == 0 &&
+			lp.Offset.Min.Cmp(rp.Offset.Min) == 0 {
+			sameBase := (lp.Kind == pointerStack && lp.Allocation != NoValue && lp.Allocation == rp.Allocation) ||
+				(lp.Kind == pointerGlobalData && lp.Global != nil && lp.Global == rp.Global)
 			if sameBase {
 				res := int32(0)
 				if operation.Token == token.EQL {
@@ -5665,7 +5668,7 @@ func (b *backend) lowerDivision(operation *InstructionIR) error {
 		return b.lowerSoftFloatBinary(operation)
 	}
 	runtimeZeroTrap := false
-	if !b.analysis.provesNonZeroIR(operation.Args[1], operation) {
+	if !b.analysis.ProvesNonZeroIR(operation.Args[1], operation) {
 		isHydrated := (!b.entry && b.irFunction != nil && isStdlibPkgPath(b.irFunction.PkgPath)) ||
 			b.isHydratedNonRootPos(operation.Position)
 		if !isHydrated {
@@ -5810,7 +5813,7 @@ func (b *backend) lowerConvert(conversion *InstructionIR) error {
 			return FormatError("unsafe.Pointer conversion requires a proven local stack pointer")
 		}
 		accessSize := b.sizes.Sizeof(pointer.Elem())
-		if accessSize <= 0 || !b.analysis.hasStackPointerIR(source, conversion, accessSize) {
+		if accessSize <= 0 || !b.analysis.HasStackPointerIR(source, conversion, accessSize) {
 			return FormatError("unsafe.Pointer conversion requires a proven local stack pointer")
 		}
 		if err := b.loadIR(source.ID, asm.R0); err != nil {
@@ -6046,8 +6049,8 @@ func (b *backend) panicRecoveryPlan() (explicitPanicRecoveryPlanIR, bool) {
 		return unwind, true
 	}
 	if b.channels != nil {
-		for send, resolution := range b.channels.panicSendsIR {
-			if !resolution.ok || send == nil || send.Block == nil || send.Block.Function != b.irFunction {
+		for send, resolution := range b.channels.PanicSendsIR {
+			if !resolution.Ok || send == nil || send.Block == nil || send.Block.Function != b.irFunction {
 				continue
 			}
 			return planClosedChannelSendRecoveryIR(b.irFunction, b.irFunction.Blocks, send)
@@ -6130,7 +6133,7 @@ func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
 		}
 	}
 	if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
-		if defCall, isConsuming := ownership.deferredRelease(deferredIR); isConsuming {
+		if defCall, isConsuming := ownership.DeferredRelease(deferredIR); isConsuming {
 			recvOff, ok := b.deferReceiverSlots[deferredIR]
 			if !ok {
 				return FormatError("deferred consuming release has no saved receiver slot")
@@ -6152,15 +6155,15 @@ func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
 	common := deferredIR.Call
 	if width, big, sliceArgIdx, valArgIdx, ok := matchEndianWriteCalleeIR(common.StaticCallee); ok &&
 		sliceArgIdx < len(common.Args) && valArgIdx < len(common.Args) {
-		view, packet := b.analysis.packetsIR[common.Args[sliceArgIdx]]
+		view, packet := b.analysis.PacketsIR[common.Args[sliceArgIdx]]
 		if !packet {
 			return FormatError("deferred endian write has no packet proof")
 		}
-		if err := b.loadIR(view.root, asm.R2); err != nil {
+		if err := b.loadIR(view.Root, asm.R2); err != nil {
 			return err
 		}
-		if view.start != 0 {
-			b.emit(asm.Add.Imm(asm.R2, int32(view.start)))
+		if view.Start != 0 {
+			b.emit(asm.Add.Imm(asm.R2, int32(view.Start)))
 		}
 		if err := b.loadIR(common.Args[valArgIdx], asm.R0); err != nil {
 			return err
@@ -6484,7 +6487,7 @@ func (b *backend) lowerCall(callIR *InstructionIR) error {
 	}
 	if callIR.Call.IsInvoke {
 		if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
-			if op, ok := ownership.call(callIR); ok {
+			if op, ok := ownership.Call(callIR); ok {
 				switch op.Kind {
 				case dynamicObjectSocketWrite:
 					return b.lowerKernelSocketWriteIR(callIR, callIR.Call.Value, callIR.Call.Args[0])
@@ -6498,7 +6501,7 @@ func (b *backend) lowerCall(callIR *InstructionIR) error {
 		}
 		return b.lowerStaticInterfaceCallIR(callIR)
 	}
-	if site := b.async.byTimerCallIR[callIR]; site != nil {
+	if site := b.async.ByTimerCallIR[callIR]; site != nil {
 		return b.lowerAsyncTimerCall(callIR, site)
 	}
 	if callIR.Call.StaticCallee == nil && callIR.Call.StaticExt == nil {
@@ -6721,10 +6724,10 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		return FormatError("resolved call target %s has no function plan", qualifiedFunctionIR(calleeIR))
 	}
 	allowedParams := functionParameterIndexesIR(calleeIR, calleeFunctionPlan.FunctionParameters)
-	if b.analysis != nil && len(b.analysis.interfaceParamTypesIR) != 0 {
+	if b.analysis != nil && len(b.analysis.InterfaceParamTypesIR) != 0 {
 		for index, parameterID := range calleeIR.Params {
 			parameter := calleeIR.Value(parameterID)
-			if parameter != nil && b.analysis.interfaceParamTypesIR[parameter] != nil {
+			if parameter != nil && b.analysis.InterfaceParamTypesIR[parameter] != nil {
 				if allowedParams == nil {
 					allowedParams = make(map[int]bool)
 				}
@@ -6863,7 +6866,7 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 	if call == nil || call.Call == nil || ownership == nil {
 		return FormatError("dynamic BPF objects require object BTF and local type-ID relocation support")
 	}
-	operation, ok := ownership.call(call)
+	operation, ok := ownership.Call(call)
 	if !ok {
 		return FormatError("dynamic object call has no ownership proof in FunctionPlan")
 	}
@@ -6979,7 +6982,7 @@ func (b *backend) correlatedErrorBranchPointerIR(errValue ValueID) (ValueID, boo
 	if call.Call == nil {
 		return NoValue, false
 	}
-	operation, found := functionPlanOwnership(b.functionPlan).call(call)
+	operation, found := functionPlanOwnership(b.functionPlan).Call(call)
 	if !found {
 		return NoValue, false
 	}
@@ -7023,13 +7026,13 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 	done := b.valueLabelIR(call.ID, "kptr_acq_done")
 	empty := b.valueLabelIR(call.ID, "kptr_acq_empty")
 	unavail := b.valueLabelIR(call.ID, "kptr_acq_unavail")
-	useRCU := op.Slot.resource.requiresRCUOnKptrAcq && programContractIsSleepable(b.contract)
+	useRCU := op.Slot.Resource.RequiresRCUOnKptrAcq && programContractIsSleepable(b.contract)
 
 	// Step 1: Resolve slot pointer into R0.
-	if op.Slot.isGlobal {
+	if op.Slot.IsGlobal {
 		b.emit(
 			asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Word),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.mapName),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.MapName),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(b.ksockScratch)),
 			kernelHelperInstruction(asm.FnMapLookupElem),
@@ -7081,10 +7084,10 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 	done := b.valueLabelIR(call.ID, "kptr_xchg_done")
 
 	// Step 1: Resolve slot address into R1.
-	if op.Slot.isGlobal {
+	if op.Slot.IsGlobal {
 		b.emit(
 			asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Word),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.mapName),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.MapName),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(b.ksockScratch)),
 			kernelHelperInstruction(asm.FnMapLookupElem),
@@ -7160,8 +7163,8 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 	if err := b.copyMemory(op.Object, asm.R2, asm.R1); err != nil {
 		return err
 	}
-	if op.Slot.isGlobal {
-		b.emit(asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.mapName), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(b.ksockScratch)), kernelHelperInstruction(asm.FnMapLookupElem), asm.JEq.Imm(asm.R0, 0, unavailable), asm.Mov.Reg(asm.R1, asm.R0))
+	if op.Slot.IsGlobal {
+		b.emit(asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.MapName), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(b.ksockScratch)), kernelHelperInstruction(asm.FnMapLookupElem), asm.JEq.Imm(asm.R0, 0, unavailable), asm.Mov.Reg(asm.R1, asm.R0))
 	} else {
 		if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
 			return err
@@ -7191,8 +7194,8 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 
 func (b *backend) lowerKptrClearIR(call *InstructionIR, op dynamicObjectCall) error {
 	done := b.valueLabelIR(call.ID, "kptr_clear_done")
-	if op.Slot.isGlobal {
-		b.emit(asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.mapName), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(b.ksockScratch)), kernelHelperInstruction(asm.FnMapLookupElem), asm.JEq.Imm(asm.R0, 0, done), asm.Mov.Reg(asm.R1, asm.R0))
+	if op.Slot.IsGlobal {
+		b.emit(asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Word), asm.LoadMapPtr(asm.R1, 0).WithReference(op.Slot.MapName), asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(b.ksockScratch)), kernelHelperInstruction(asm.FnMapLookupElem), asm.JEq.Imm(asm.R0, 0, done), asm.Mov.Reg(asm.R1, asm.R0))
 	} else {
 		if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
 			return err
@@ -7214,7 +7217,7 @@ func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
 	if ownership == nil || ownership.KsockLayout == nil {
 		return FormatError("DialUDP requires reference kernel BTF with struct bpf_ksock, bpf_ksock_create_opts, and union bpf_ksock_addr")
 	}
-	layout := ownership.KsockLayout
+	layout, _ := ownership.KsockLayout.(*ksockBTFLayout)
 	ptrOff, errOff, ok := b.tupleSlotsForIR(call)
 	if !ok {
 		return FormatError("DialUDP tuple storage was not allocated")
@@ -7941,7 +7944,7 @@ func (b *backend) lowerFunctionParameterCallbackCall(call *InstructionIR, plan F
 }
 
 func (b *backend) lowerAsyncCall(launch *InstructionIR) error {
-	site := b.async.byLaunchIR[launch]
+	site := b.async.ByLaunchIR[launch]
 	scratch, hasScratch := b.asyncScratch[launch]
 	if site == nil || !hasScratch || !b.asyncFailureFlag {
 		return FormatError("asynchronous launch has incomplete admission state")
@@ -7960,22 +7963,22 @@ func (b *backend) lowerAsyncCall(launch *InstructionIR) error {
 
 	// Snapshot all arguments before looking for a work item. The callback never
 	// observes packet context or caller stack memory.
-	for index, argument := range site.arguments {
+	for index, argument := range site.Arguments {
 		// Captures name the closure's local allocation, whose backend location is
 		// its planned local storage rather than a scalar register or spill slot.
 		// Load through the MIR location planner before reading the captured scalar.
 		load := b.loadValueIR
-		if argument.capture {
+		if argument.Capture {
 			load = b.loadIR
 		}
-		if err := load(argument.valueID, asm.R0); err != nil {
+		if err := load(argument.ValueID, asm.R0); err != nil {
 			return err
 		}
-		if argument.capture {
-			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, b.scalarSize(argument.typ)))
+		if argument.Capture {
+			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, b.scalarSize(argument.Typ)))
 		}
-		b.normalize(asm.R0, argument.typ)
-		b.emit(asm.StoreMem(asm.R10, scratch.arguments[index], asm.R0, b.scalarSize(argument.typ)))
+		b.normalize(asm.R0, argument.Typ)
+		b.emit(asm.StoreMem(asm.R10, scratch.arguments[index], asm.R0, b.scalarSize(argument.Typ)))
 	}
 
 	for slot := 0; slot < asyncWorkItemCount; slot++ {
@@ -7987,7 +7990,7 @@ func (b *backend) lowerAsyncCall(launch *InstructionIR) error {
 		startFailed := b.newLabel("async_start_failed")
 		b.emit(
 			asm.StoreImm(asm.R10, scratch.key, int64(slot), asm.Word),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(site.mapName),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(site.MapName),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(scratch.key)),
 			kernelHelperInstruction(asm.FnMapLookupElem),
@@ -8010,14 +8013,14 @@ func (b *backend) lowerAsyncCall(launch *InstructionIR) error {
 		b.mark(initialize)
 		callbackPointer := asm.LoadImm(asm.R2, -1, asm.DWord)
 		callbackPointer.Src = asm.PseudoFunc
-		callbackPointer = callbackPointer.WithReference(site.callbackSymbol)
+		callbackPointer = callbackPointer.WithReference(site.CallbackSymbol)
 		b.emit(
 			asm.Mov.Imm(asm.R0, asyncStateUninitialized),
 			asm.Mov.Imm(asm.R2, asyncStateInitializing),
 			asyncCompareAndSwapInstruction(asm.R1, asm.R2, asm.Word, asyncStateOffset),
 			asm.JNE.Imm(asm.R0, asyncStateUninitialized, next),
 			asm.LoadMem(asm.R1, asm.R10, scratch.value, asm.DWord),
-			asm.LoadMapPtr(asm.R2, 0).WithReference(site.mapName),
+			asm.LoadMapPtr(asm.R2, 0).WithReference(site.MapName),
 			asm.Mov.Imm(asm.R3, 0),
 			kfuncCall(bpfWQInitKfunc),
 			asm.JNE.Imm(asm.R0, 0, initFailed),
@@ -8039,11 +8042,11 @@ func (b *backend) lowerAsyncCall(launch *InstructionIR) error {
 		b.emit(asm.Ja.Label(done))
 
 		b.mark(reserved)
-		for index, argument := range site.arguments {
+		for index, argument := range site.Arguments {
 			b.emit(
 				asm.LoadMem(asm.R1, asm.R10, scratch.value, asm.DWord),
-				asm.LoadMem(asm.R0, asm.R10, scratch.arguments[index], b.scalarSize(argument.typ)),
-				asm.StoreMem(asm.R1, argument.offset, asm.R0, b.scalarSize(argument.typ)),
+				asm.LoadMem(asm.R0, asm.R10, scratch.arguments[index], b.scalarSize(argument.Typ)),
+				asm.StoreMem(asm.R1, argument.Offset, asm.R0, b.scalarSize(argument.Typ)),
 			)
 		}
 		b.emit(
@@ -8069,7 +8072,7 @@ func (b *backend) lowerAsyncCall(launch *InstructionIR) error {
 
 func (b *backend) lowerAsyncTimerCall(call *InstructionIR, site *asyncSite) error {
 	scratch, hasScratch := b.asyncTimerScratch[call]
-	if site == nil || site.kind != asyncTimerSite || !hasScratch || !b.asyncFailureFlag {
+	if site == nil || site.Kind != asyncTimerSite || !hasScratch || !b.asyncFailureFlag {
 		return FormatError("time.AfterFunc has incomplete timer admission state")
 	}
 	done := b.newLabel("timer_done")
@@ -8093,11 +8096,11 @@ func (b *backend) lowerAsyncTimerCall(call *InstructionIR, site *asyncSite) erro
 		startFailed := b.newLabel("timer_start_failed")
 		callbackPointer := asm.LoadImm(asm.R2, -1, asm.DWord)
 		callbackPointer.Src = asm.PseudoFunc
-		callbackPointer = callbackPointer.WithReference(site.callbackSymbol)
+		callbackPointer = callbackPointer.WithReference(site.CallbackSymbol)
 
 		b.emit(
 			asm.StoreImm(asm.R10, scratch.key, int64(slot), asm.Word),
-			asm.LoadMapPtr(asm.R1, 0).WithReference(site.mapName),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(site.MapName),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(scratch.key)),
 			kernelHelperInstruction(asm.FnMapLookupElem),
@@ -8124,7 +8127,7 @@ func (b *backend) lowerAsyncTimerCall(call *InstructionIR, site *asyncSite) erro
 			asyncCompareAndSwapInstruction(asm.R1, asm.R2, asm.Word, asyncStateOffset),
 			asm.JNE.Imm(asm.R0, asyncStateUninitialized, next),
 			asm.LoadMem(asm.R1, asm.R10, scratch.value, asm.DWord),
-			asm.LoadMapPtr(asm.R2, 0).WithReference(site.mapName),
+			asm.LoadMapPtr(asm.R2, 0).WithReference(site.MapName),
 			asm.Mov.Imm(asm.R3, 1), // CLOCK_MONOTONIC
 			kernelHelperInstruction(asm.FnTimerInit),
 			asm.JNE.Imm(asm.R0, 0, initFailed),
@@ -8147,7 +8150,7 @@ func (b *backend) lowerAsyncTimerCall(call *InstructionIR, site *asyncSite) erro
 		b.mark(reserved)
 		b.emit(
 			asm.LoadMem(asm.R1, asm.R10, scratch.value, asm.DWord),
-			asm.LoadImm(asm.R2, site.delayNanos, asm.DWord),
+			asm.LoadImm(asm.R2, site.DelayNanos, asm.DWord),
 			asm.Mov.Imm(asm.R3, 0),
 			kernelHelperInstruction(asm.FnTimerStart),
 			asm.JNE.Imm(asm.R0, 0, startFailed),
@@ -8498,27 +8501,27 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 	if isProgramArrayType(value.Type, b.packagePath) {
 		global := value.Global
 		if global == nil && b.goMaps != nil && b.goMaps.persistent != nil {
-			global = b.goMaps.persistent.globalForValueIR(b.irFunction, value.ID)
+			global = b.goMaps.persistent.GlobalForValueIR(b.irFunction, value.ID)
 		}
 		if global == nil {
 			return FormatError("ProgramArray length requires a static package declaration")
 		}
 		resource, ok := b.mapResources[global.Name]
-		if !ok || resource.kind != ebpf.ProgramArray {
+		if !ok || resource.Kind != ebpf.ProgramArray {
 			return FormatError("ProgramArray length has no discovered map resource")
 		}
-		b.emit(asm.LoadImm(asm.R0, int64(resource.maxEntries), asm.DWord))
+		b.emit(asm.LoadImm(asm.R0, int64(resource.MaxEntries), asm.DWord))
 		b.normalize(asm.R0, call.Type)
 		_ = b.storeIR(call.ID, asm.R0)
 		return nil
 	}
 	if value.Kind == ValGlobal && isMapDescriptorIR(value.Global, b.packagePath) {
-		if kind, ok := mapResourceTypeForGlobal(value.Global, b.packagePath); ok && (kind.kind == ebpf.Array || kind.kind == ebpf.PerCPUArray) {
+		if kind, ok := mapResourceTypeForGlobal(value.Global, b.packagePath); ok && (kind.Kind == ebpf.Array || kind.Kind == ebpf.PerCPUArray) {
 			resource, exists := b.mapResources[value.Global.Name]
-			if !exists || resource.kind != kind.kind {
+			if !exists || resource.Kind != kind.Kind {
 				return FormatError("array map length has no discovered map resource")
 			}
-			b.emit(asm.LoadImm(asm.R0, int64(resource.maxEntries), asm.DWord))
+			b.emit(asm.LoadImm(asm.R0, int64(resource.MaxEntries), asm.DWord))
 			b.normalize(asm.R0, call.Type)
 			_ = b.storeIR(call.ID, asm.R0)
 			return nil
@@ -8631,7 +8634,7 @@ func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (lo
 func (b *backend) lowerBuiltinAppend(call *InstructionIR) error {
 	appended, ok := staticAppendLayoutForLowerIR(b.irFunction, call)
 	if !ok {
-		if proof, proven := b.analysis.dynamicAppendBoundsIR[call]; proven {
+		if proof, proven := b.analysis.DynamicAppendBoundsIR[call]; proven {
 			return b.lowerDynamicAppend(call, proof)
 		}
 		if handled, err := b.lowerZeroCapOrDeleteAppendIR(call); handled || err != nil {
@@ -8702,14 +8705,14 @@ func (b *backend) lowerBuiltinAppend(call *InstructionIR) error {
 }
 
 func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendProofIR) error {
-	if call == nil || call.Call == nil || proof.appendSize <= 0 ||
-		(!proof.fromSlice && !proof.fromString && len(call.Call.Args) != int(proof.appendSize)+1) ||
-		((proof.fromSlice || proof.fromString) && len(call.Call.Args) != 2) ||
-		!proof.base.length.min.IsInt64() || !proof.base.length.max.IsInt64() {
+	if call == nil || call.Call == nil || proof.AppendSize <= 0 ||
+		(!proof.FromSlice && !proof.FromString && len(call.Call.Args) != int(proof.AppendSize)+1) ||
+		((proof.FromSlice || proof.FromString) && len(call.Call.Args) != 2) ||
+		!proof.Base.Length.Min.IsInt64() || !proof.Base.Length.Max.IsInt64() {
 		return FormatError("dynamic append has an invalid no-growth proof")
 	}
-	stride := b.sizes.Sizeof(proof.base.element)
-	if stride <= 0 || (!isScalar(proof.base.element) && !isDescriptorSliceElement(proof.base.element)) {
+	stride := b.sizes.Sizeof(proof.Base.Element)
+	if stride <= 0 || (!isScalar(proof.Base.Element) && !isDescriptorSliceElement(proof.Base.Element)) {
 		return FormatError("dynamic append requires scalar or descriptor elements with a supported stride")
 	}
 	lengthSlot, hasLength := b.sliceLengthSlotsIR[call.ID]
@@ -8718,62 +8721,62 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 		return FormatError("dynamic append result has no slice descriptor slots")
 	}
 	base := call.Call.Args[0]
-	minimum := proof.base.length.min.Int64()
-	maximum := proof.base.length.max.Int64()
-	if proof.needsCapCheck {
-		maxAllowed := proof.base.capacityUpper - proof.appendSize
+	minimum := proof.Base.Length.Min.Int64()
+	maximum := proof.Base.Length.Max.Int64()
+	if proof.NeedsCapCheck {
+		maxAllowed := proof.Base.CapacityUpper - proof.AppendSize
 		if maximum > maxAllowed {
 			maximum = maxAllowed
 		}
 	}
-	if minimum < 0 || maximum < minimum || maximum >= proof.base.capacityUpper ||
+	if minimum < 0 || maximum < minimum || maximum >= proof.Base.CapacityUpper ||
 		maximum > math.MaxInt32 || stride > math.MaxInt16 ||
-		(maximum+proof.appendSize)*stride > math.MaxInt16 {
+		(maximum+proof.AppendSize)*stride > math.MaxInt16 {
 		return FormatError("dynamic append element offset exceeds the local stack addressing range")
 	}
 	if err := b.loadSliceDescriptorIR(base, "len", asm.R2); err != nil {
 		return err
 	}
 	done := b.newLabel("append_done")
-	if proof.needsCapCheck {
+	if proof.NeedsCapCheck {
 		if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
 			return err
 		}
 		b.emit(
 			asm.Mov.Reg(asm.R4, asm.R2),
-			asm.Add.Imm(asm.R4, int32(proof.appendSize)),
+			asm.Add.Imm(asm.R4, int32(proof.AppendSize)),
 			asm.JGT.Reg(asm.R4, asm.R0, done),
-			asm.JGT.Imm(asm.R4, int32(proof.base.capacityUpper), done),
+			asm.JGT.Imm(asm.R4, int32(proof.Base.CapacityUpper), done),
 		)
 	}
 	_ = b.loadIR(base, asm.R1)
-	if proof.fromSlice {
+	if proof.FromSlice {
 		_ = b.loadIR(call.Call.Args[1], asm.R3)
 	}
 	for length := minimum; length <= maximum; length++ {
 		next := b.newLabel("append_next")
 		b.emit(asm.JNE.Imm(asm.R2, int32(length), next))
-		if proof.fromString {
-			for index := int64(0); index < proof.appendSize; index++ {
+		if proof.FromString {
+			for index := int64(0); index < proof.AppendSize; index++ {
 				destinationOffset := (length + index) * stride
 				if destinationOffset < 0 || destinationOffset > math.MaxInt16 {
 					return FormatError("dynamic append element exceeds the stack addressing range")
 				}
-				b.emit(asm.StoreImm(asm.R1, int16(destinationOffset), int64(proof.stringVal[index]), asm.Byte))
+				b.emit(asm.StoreImm(asm.R1, int16(destinationOffset), int64(proof.StringVal[index]), asm.Byte))
 			}
-		} else if proof.fromSlice {
-			for index := int64(0); index < proof.appendSize; index++ {
+		} else if proof.FromSlice {
+			for index := int64(0); index < proof.AppendSize; index++ {
 				sourceOffset := index * stride
 				destinationOffset := (length + index) * stride
 				if sourceOffset < 0 || sourceOffset+stride > math.MaxInt16 || destinationOffset < 0 || destinationOffset+stride > math.MaxInt16 {
 					return FormatError("dynamic append element exceeds the stack addressing range")
 				}
-				if isDescriptorSliceElement(proof.base.element) {
+				if isDescriptorSliceElement(proof.Base.Element) {
 					b.emitDescriptorElementCopy(asm.R1, asm.R3, int16(destinationOffset), int16(sourceOffset), stride)
 				} else {
 					b.emit(
-						asm.LoadMem(asm.R0, asm.R3, int16(sourceOffset), b.scalarSize(proof.base.element)),
-						asm.StoreMem(asm.R1, int16(destinationOffset), asm.R0, b.scalarSize(proof.base.element)),
+						asm.LoadMem(asm.R0, asm.R3, int16(sourceOffset), b.scalarSize(proof.Base.Element)),
+						asm.StoreMem(asm.R1, int16(destinationOffset), asm.R0, b.scalarSize(proof.Base.Element)),
 					)
 				}
 			}
@@ -8783,14 +8786,14 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 				if offset < 0 || offset+stride > math.MaxInt16 {
 					return FormatError("dynamic append element exceeds the stack addressing range")
 				}
-				if isDescriptorSliceElement(proof.base.element) {
-					if err := b.emitDescriptorElementStore(asm.R1, int16(offset), valueID, proof.base.element); err != nil {
+				if isDescriptorSliceElement(proof.Base.Element) {
+					if err := b.emitDescriptorElementStore(asm.R1, int16(offset), valueID, proof.Base.Element); err != nil {
 						return err
 					}
 				} else {
 					_ = b.loadIR(valueID, asm.R0)
-					b.normalize(asm.R0, proof.base.element)
-					b.emit(asm.StoreMem(asm.R1, int16(offset), asm.R0, b.scalarSize(proof.base.element)))
+					b.normalize(asm.R0, proof.Base.Element)
+					b.emit(asm.StoreMem(asm.R1, int16(offset), asm.R0, b.scalarSize(proof.Base.Element)))
 				}
 			}
 		}
@@ -8807,7 +8810,7 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 	if err := b.loadSliceDescriptorIR(base, "len", asm.R0); err != nil {
 		return err
 	}
-	b.emit(asm.Add.Imm(asm.R0, int32(proof.appendSize)), asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
+	b.emit(asm.Add.Imm(asm.R0, int32(proof.AppendSize)), asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
 	if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
 		return err
 	}
@@ -9340,10 +9343,10 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 	}
 	for _, block := range b.irFunction.Blocks {
 		for _, instruction := range block.Instructions {
-			if b.analysis.omittedRangeInstrsIR[instruction] || instruction.ID == NoValue {
+			if b.analysis.OmittedRangeInstrsIR[instruction] || instruction.ID == NoValue {
 				continue
 			}
-			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.omittedIR[instruction] {
+			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.OmittedIR[instruction] {
 				continue
 			}
 			if b.localRodata != nil && b.localRodata.omitted[instruction] {
@@ -9359,7 +9362,7 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 				}
 			}
 			if instruction.Operation == IROpFieldAddr {
-				if _, kernel := b.analysis.kernelFieldsIR[instruction]; kernel {
+				if _, kernel := b.analysis.KernelFieldsIR[instruction]; kernel {
 					continue
 				}
 			}
@@ -10091,4 +10094,213 @@ func (b *backend) lowerBoundedRecursiveCall(call *InstructionIR, plan boundedRec
 	}
 	b.mark(done)
 	return nil
+}
+
+func (b *backend) interfaceTagSlotForIR(phi *InstructionIR) (int16, bool) {
+	if b == nil || b.irFunction == nil || phi == nil || phi.Operation != IROpPhi {
+		return 0, false
+	}
+	offset, ok := b.interfaceTagSlotsIR[phi]
+	return offset, ok
+}
+
+func (b *backend) lowerStaticTypeAssertIR(assertionIR *InstructionIR) error {
+	if assertionIR == nil || assertionIR.Operation != IROpTypeAssert || len(assertionIR.Args) != 1 {
+		return FormatError("type assertion has no MIR representation")
+	}
+	if recoverTypeAssertAlwaysFailsIR(assertionIR, b.callSymbolsIR) {
+		valueResult, okResult := typeAssertExtractsIR(assertionIR)
+		if valueResult != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeIR(valueResult, asm.R0); err != nil {
+				return err
+			}
+		}
+		if okResult != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeIR(okResult, asm.R0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	plan, supported := planStaticTypeAssertIR(assertionIR)
+	if !supported {
+		return FormatError("type assertion has no closed set of scalar concrete types")
+	}
+	valueResult := assertionIR.ID
+	okResult := NoValue
+	if assertionIR.CommaOk {
+		valueResult, okResult = typeAssertExtractsIR(assertionIR)
+		if valueResult != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeIR(valueResult, asm.R0); err != nil {
+				return err
+			}
+		}
+		if okResult != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			if err := b.storeIR(okResult, asm.R0); err != nil {
+				return err
+			}
+		}
+	}
+	if plan.AlwaysFails() {
+		return nil
+	}
+	storeResult := func() error {
+		if valueResult == NoValue {
+			return nil
+		}
+		return b.storeIR(valueResult, asm.R0)
+	}
+	if plan.TagPhi == nil || plan.AlwaysSucceeds() {
+		if err := b.loadIR(assertionIR.Args[0], asm.R0); err != nil {
+			return err
+		}
+		b.normalize(asm.R0, assertionIR.Asserted)
+		if err := storeResult(); err != nil {
+			return err
+		}
+		if okResult != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 1))
+			if err := b.storeIR(okResult, asm.R0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	tagOffset, ok := b.interfaceTagSlotForIR(plan.TagPhi)
+	if !ok {
+		return FormatError("type assertion has no concrete-type tag slot")
+	}
+	matches := plan.TagMatches()
+	labels := make([]string, len(matches))
+	for index := range labels {
+		labels[index] = b.newLabel("type_assert_match")
+	}
+	done := b.newLabel("type_assert_done")
+	b.emit(asm.LoadMem(asm.R0, asm.R10, tagOffset, asm.Byte))
+	for index, concreteIndex := range matches {
+		b.emit(asm.JEq.Imm(asm.R0, int32(concreteIndex), labels[index]))
+	}
+	b.emit(asm.Ja.Label(done))
+	for _, label := range labels {
+		b.mark(label)
+		if err := b.loadIR(assertionIR.Args[0], asm.R0); err != nil {
+			return err
+		}
+		b.normalize(asm.R0, assertionIR.Asserted)
+		if err := storeResult(); err != nil {
+			return err
+		}
+		if okResult != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 1))
+			if err := b.storeIR(okResult, asm.R0); err != nil {
+				return err
+			}
+		}
+		b.emit(asm.Ja.Label(done))
+	}
+	b.mark(done)
+	return nil
+}
+
+// arenaAddressSpaceCast converts an arena pointer into the verifier's arena
+// pointer register class. Emit it only after the source nil check because the
+// address-space conversion rebases the value.
+func arenaAddressSpaceCast(register asm.Register) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.Mov.Reg(register, register).OpCode,
+		Dst:      register,
+		Src:      register,
+		Offset:   1, // BPF_ADDR_SPACE_CAST
+		Constant: 1, // (dst_as << 16) | src_as == (0 << 16) | 1
+	}
+}
+
+func isArenaAddressSpaceCast(instruction asm.Instruction) bool {
+	return instruction.OpCode == asm.Mov.Reg(instruction.Dst, instruction.Dst).OpCode &&
+		instruction.Dst == instruction.Src && instruction.Offset == 1 && instruction.Constant == 1
+}
+
+func (b *backend) lowerArenaCall(call *InstructionIR, resource mapResource) error {
+	arena := functionPlanArena(b.functionPlan)
+	if call == nil || resource.Kind != ebpf.Arena || arena == nil {
+		return FormatError("arena operation has no arena-map ownership plan")
+	}
+	operation, ok := arena.Call(call)
+	if !ok || operation.MapName != resource.Name || operation.MapGlobal == nil || operation.Instruction == nil || operation.Instruction.Call == nil {
+		return FormatError("arena operation has no matching ownership proof")
+	}
+	instruction := operation.Instruction
+	registers, err := currentBPF.Helper.Arguments(5)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(operation.MapName))
+	switch operation.Kind {
+	case arenaAllocatePages:
+		b.emit(
+			asm.Mov.Imm(registers[1], 0),
+			asm.Mov.Imm(registers[2], int32(operation.Pages)),
+			asm.Mov.Imm(registers[3], -1), // NUMA_NO_NODE
+			asm.Mov.Imm(registers[4], 0),
+			kfuncCall("bpf_arena_alloc_pages"),
+		)
+		if err := b.storeIR(instruction.ID, currentBPF.Helper.ResultRegister); err != nil {
+			return err
+		}
+	case arenaFree:
+		if len(instruction.Call.Args) != 2 {
+			return FormatError("Arena.Free lost its checked arguments")
+		}
+		if err := b.loadIR(instruction.Call.Args[1], registers[1]); err != nil {
+			return err
+		}
+		b.castArenaAllocationResultIR(instruction.Call.Args[1], registers[1])
+		b.emit(asm.Mov.Imm(registers[2], int32(operation.Pages)), kfuncCall("bpf_arena_free_pages"))
+	default:
+		return FormatError("unknown arena operation %d", operation.Kind)
+	}
+	return nil
+}
+
+func (b *backend) lowerArenaDeferredCall(deferred *InstructionIR, operation arenaOperation) error {
+	if deferred == nil || operation.Kind != arenaFree || operation.MapGlobal == nil || operation.Origin == nil || operation.Instruction == nil || operation.Instruction.Call == nil || len(operation.Instruction.Call.Args) != 2 {
+		return FormatError("deferred Arena.Free has no matching ownership proof")
+	}
+	registers, err := currentBPF.Helper.Arguments(3)
+	if err != nil {
+		return err
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(operation.MapName))
+	if err := b.loadIR(operation.Instruction.Call.Args[1], registers[1]); err != nil {
+		return err
+	}
+	b.castArenaAllocationResultIR(operation.Instruction.Call.Args[1], registers[1])
+	b.emit(
+		asm.Mov.Imm(registers[2], int32(operation.Pages)),
+		kfuncCall("bpf_arena_free_pages"),
+	)
+	return nil
+}
+
+func (b *backend) castArenaAllocationResultIR(value ValueID, register asm.Register) {
+	arena := functionPlanArena(b.functionPlan)
+	if arena == nil {
+		return
+	}
+	for _, allocation := range arena.Allocations {
+		if value == allocation.ID {
+			b.emit(arenaAddressSpaceCast(register))
+			return
+		}
+	}
 }

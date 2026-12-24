@@ -17,6 +17,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+
+	"ruraq.dev/internal/check"
 )
 
 type localStorage struct {
@@ -248,7 +250,7 @@ func (b *backend) lowerFieldAddrIR(address *InstructionIR) error {
 	// proves a non-nil pointerKernel provenance and validates the projected field,
 	// so this does not relax the local/global storage proof below.
 	if b.analysis != nil {
-		if _, planned := b.analysis.kernelFieldsIR[address]; planned {
+		if _, planned := b.analysis.KernelFieldsIR[address]; planned {
 			return nil
 		}
 	}
@@ -259,7 +261,7 @@ func (b *backend) lowerFieldAddrIR(address *InstructionIR) error {
 		return b.storeIR(address.ID, asm.R0)
 	}
 	base := b.irValue(address.Args[0])
-	if base == nil || b.analysis == nil || !b.analysis.hasAddressPointerIR(base, address, 1) {
+	if base == nil || b.analysis == nil || !b.analysis.HasAddressPointerIR(base, address, 1) {
 		return FormatError("field access requires proven local or global storage")
 	}
 	pointer, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
@@ -357,7 +359,7 @@ func (b *backend) lowerIndexAddrIR(address *InstructionIR) error {
 	if !isMemoryType(elementType) {
 		return FormatError("index address uses an unsupported element type")
 	}
-	if !b.analysis.indexProofsIR[address] {
+	if !b.analysis.IndexProofsIR[address] {
 		return FormatError("array or slice index has no safety proof")
 	}
 	stride := b.sizes.Sizeof(elementType)
@@ -449,9 +451,9 @@ func (b *backend) sliceMaxLengthForLowerIR(base *ValueIR) (int64, bool) {
 	if _, info, ok := rodataSliceGlobalForValueIR(b.irFunction, base, b.globals); ok && info.Length > 0 {
 		return info.Length, true
 	}
-	if proof, ok := sliceProofForValueIR(base, b.analysis.parameterSliceProofsIR, b.analysis); ok &&
-		proof.length.max != nil && proof.length.max.IsInt64() && proof.length.max.Sign() > 0 {
-		return proof.length.max.Int64(), true
+	if proof, ok := sliceProofForValueIR(base, b.analysis.ParameterSliceProofsIR, b.analysis); ok &&
+		proof.Length.Max != nil && proof.Length.Max.IsInt64() && proof.Length.Max.Sign() > 0 {
+		return proof.Length.Max.Int64(), true
 	}
 	return 0, false
 }
@@ -533,7 +535,7 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 		}
 		return nil
 	}
-	proof, ok := b.analysis.dynamicSliceBoundsIR[slice]
+	proof, ok := b.analysis.DynamicSliceBoundsIR[slice]
 	if !ok {
 		return FormatError("slice requires proven dynamic bounds and fixed local backing storage")
 	}
@@ -542,15 +544,15 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 	if !hasLength || !hasCapacity {
 		return FormatError("dynamic slice descriptor has no stack slots")
 	}
-	stride := b.sizes.Sizeof(proof.element)
-	if stride < 0 || proof.low.min.Sign() < 0 || !proof.low.max.IsInt64() || stride > 0 && proof.low.max.Int64() > math.MaxInt32/stride {
+	stride := b.sizes.Sizeof(proof.Element)
+	if stride < 0 || proof.Low.Min.Sign() < 0 || !proof.Low.Max.IsInt64() || stride > 0 && proof.Low.Max.Int64() > math.MaxInt32/stride {
 		return FormatError("dynamic slice offset exceeds the local stack addressing range")
 	}
 	if startSlot, copyDispatch := b.sliceStartSlotsIR[slice.ID]; copyDispatch {
-		if proof.backing == NoValue {
+		if proof.Backing == NoValue {
 			return FormatError("copy slice has no fixed backing identity")
 		}
-		backing := b.irFunction.Value(proof.backing)
+		backing := b.irFunction.Value(proof.Backing)
 		if backing == nil {
 			return FormatError("copy slice backing is missing from module IR")
 		}
@@ -592,7 +594,7 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 	if err := b.loadIR(base.ID, asm.R0); err != nil {
 		return err
 	}
-	if slice.Args[1] != NoValue && proof.low.min.Cmp(proof.low.max) != 0 {
+	if slice.Args[1] != NoValue && proof.Low.Min.Cmp(proof.Low.Max) != 0 {
 		low := b.irValue(slice.Args[1])
 		if low == nil {
 			return FormatError("dynamic slice low bound is missing from module IR")
@@ -606,7 +608,7 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 		if isSigned(low.Type) {
 			b.emit(asm.JSLT.Imm(asm.R1, 0, oob))
 		}
-		b.emit(asm.JGT.Imm(asm.R1, int32(proof.capacityUpper), oob))
+		b.emit(asm.JGT.Imm(asm.R1, int32(proof.CapacityUpper), oob))
 		if stride != 1 {
 			b.emit(asm.Mul.Imm(asm.R1, int32(stride)))
 		}
@@ -615,7 +617,7 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 		b.emit(asm.Mov.Imm(asm.R1, 0))
 		b.mark(done)
 	} else {
-		offset := proof.low.min.Int64() * stride
+		offset := proof.Low.Min.Int64() * stride
 		if offset != 0 {
 			b.emit(asm.Add.Imm(asm.R0, int32(offset)))
 		}
@@ -647,14 +649,14 @@ func (b *backend) fixedSliceStartIR(value *ValueIR) (int64, bool) {
 		return layout.offset, true
 	}
 	if value.Def != nil {
-		if proof, found := b.analysis.dynamicSliceBoundsIR[value.Def]; found && proof.startOffset.min != nil &&
-			proof.startOffset.min.Cmp(proof.startOffset.max) == 0 && proof.startOffset.min.IsInt64() {
-			return proof.startOffset.min.Int64(), true
+		if proof, found := b.analysis.DynamicSliceBoundsIR[value.Def]; found && proof.StartOffset.Min != nil &&
+			proof.StartOffset.Min.Cmp(proof.StartOffset.Max) == 0 && proof.StartOffset.Min.IsInt64() {
+			return proof.StartOffset.Min.Int64(), true
 		}
 	}
-	if proof, found := b.analysis.parameterSliceProofsIR[value]; found && proof.startOffset.min != nil &&
-		proof.startOffset.min.Cmp(proof.startOffset.max) == 0 && proof.startOffset.min.IsInt64() {
-		return proof.startOffset.min.Int64(), true
+	if proof, found := b.analysis.ParameterSliceProofsIR[value]; found && proof.StartOffset.Min != nil &&
+		proof.StartOffset.Min.Cmp(proof.StartOffset.Max) == 0 && proof.StartOffset.Min.IsInt64() {
+		return proof.StartOffset.Min.Int64(), true
 	}
 	if value.Def != nil && value.Def.Operation == IROpMakeSlice {
 		return 0, true
@@ -853,14 +855,14 @@ func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functi
 	if instruction == nil || analysis == nil || instruction.Block == nil || instruction.Block.Function == nil {
 		return dynamicSliceProofIR{}, false
 	}
-	if proof, ok := analysis.dynamicSliceBoundsIR[instruction]; ok {
+	if proof, ok := analysis.DynamicSliceBoundsIR[instruction]; ok {
 		return proof, true
 	}
 	if instruction.Operation != IROpSlice {
 		return dynamicSliceProofIR{}, false
 	}
 	function := instruction.Block.Function
-	state, ok := analysis.stateBeforeIR[instruction]
+	state, ok := analysis.StateBeforeIR[instruction]
 	if !ok || len(instruction.Args) < 4 {
 		return dynamicSliceProofIR{}, false
 	}
@@ -869,12 +871,12 @@ func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functi
 		return dynamicSliceProofIR{}, false
 	}
 	base, ok := fixedBackingSliceProofSeenIR(baseValue, analysis, state, visiting)
-	if !ok || base.length.min == nil || base.length.max == nil || base.capacity.min == nil || base.capacity.max == nil {
+	if !ok || base.Length.Min == nil || base.Length.Max == nil || base.Capacity.Min == nil || base.Capacity.Max == nil {
 		return dynamicSliceProofIR{}, false
 	}
 	low := exactRange(new(big.Int))
-	high := copyRange(base.length)
-	maximum := copyRange(base.capacity)
+	high := copyRange(base.Length)
+	maximum := copyRange(base.Capacity)
 	if instruction.Args[1] != NoValue {
 		low = rangeOfValueIR(function, instruction.Args[1], state)
 	}
@@ -887,7 +889,7 @@ func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functi
 	if !validSliceBoundsIR(function, state, instruction.Args[0], instruction.Args[1], instruction.Args[2], instruction.Args[3], low, high, maximum, base) {
 		return dynamicSliceProofIR{}, false
 	}
-	element := base.element
+	element := base.Element
 	if element == nil {
 		sliceType, slice := types.Unalias(instruction.Type).Underlying().(*types.Slice)
 		if !slice {
@@ -895,29 +897,29 @@ func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functi
 		}
 		element = sliceType.Elem()
 	}
-	stride := analysis.sizes.Sizeof(element)
+	stride := analysis.Sizes.Sizeof(element)
 	if stride <= 0 {
 		return dynamicSliceProofIR{}, false
 	}
 	length := orderedDifferenceRangeIR(high, low)
 	capacity := orderedDifferenceRangeIR(maximum, low)
-	if length.min == nil || length.max == nil || capacity.min == nil || capacity.max == nil ||
-		length.min.Sign() < 0 || capacity.min.Sign() < 0 || !capacity.max.IsInt64() ||
-		capacity.max.Int64() > base.capacityUpper {
+	if length.Min == nil || length.Max == nil || capacity.Min == nil || capacity.Max == nil ||
+		length.Min.Sign() < 0 || capacity.Min.Sign() < 0 || !capacity.Max.IsInt64() ||
+		capacity.Max.Int64() > base.CapacityUpper {
 		return dynamicSliceProofIR{}, false
 	}
-	start := addExactRanges(base.startOffset, low)
+	start := addExactRanges(base.StartOffset, low)
 	proof := dynamicSliceProofIR{
-		backing: base.backing, element: element, low: low, length: length,
-		capacity: capacity, capacityUpper: base.capacityUpper, startOffset: start,
-		backingEnd: copyRange(base.backingEnd),
+		Backing: base.Backing, Element: element, Low: low, Length: length,
+		Capacity: capacity, CapacityUpper: base.CapacityUpper, StartOffset: start,
+		BackingEnd: copyRange(base.BackingEnd),
 	}
-	analysis.dynamicSliceBoundsIR[instruction] = proof
+	analysis.DynamicSliceBoundsIR[instruction] = proof
 	return proof, true
 }
 
 func fixedBackingSliceProofSeenIR(value *ValueIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
-	if value == nil || value.Function == nil || analysis == nil || analysis.sizes == nil {
+	if value == nil || value.Function == nil || analysis == nil || analysis.Sizes == nil {
 		return dynamicSliceProofIR{}, false
 	}
 	if _, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
@@ -936,28 +938,28 @@ func fixedBackingSliceProofSeenIR(value *ValueIR, analysis *functionAnalysis, st
 	if array == nil || !isMemoryType(array.Elem()) || array.Len() < 0 {
 		return dynamicSliceProofIR{}, false
 	}
-	if pointer, found := state.pointers[value.ID]; !found || pointer.kind != pointerStack ||
-		pointer.invalidated || pointer.allocationExtent < analysis.sizes.Sizeof(array) {
+	if pointer, found := state.Pointers[value.ID]; !found || pointer.Kind != pointerStack ||
+		pointer.Invalidated || pointer.AllocationExtent < analysis.Sizes.Sizeof(array) {
 		return dynamicSliceProofIR{}, false
 	}
 	length := exactRange(big.NewInt(array.Len()))
 	return dynamicSliceProofIR{
-		backing: value.ID, element: array.Elem(), low: exactRange(new(big.Int)),
-		length: copyRange(length), capacity: copyRange(length), capacityUpper: array.Len(),
-		startOffset: exactRange(new(big.Int)), backingEnd: copyRange(length),
+		Backing: value.ID, Element: array.Elem(), Low: exactRange(new(big.Int)),
+		Length: copyRange(length), Capacity: copyRange(length), CapacityUpper: array.Len(),
+		StartOffset: exactRange(new(big.Int)), BackingEnd: copyRange(length),
 	}, true
 }
 
 func validSliceBoundsIR(function *FunctionIR, state flowStateIR, baseID, lowID, highID, maximumID ValueID,
 	low, high, maximum integerRange, base dynamicSliceProofIR) bool {
-	if function == nil || low.min == nil || low.max == nil || high.min == nil || high.max == nil ||
-		maximum.min == nil || maximum.max == nil || low.min.Sign() < 0 || high.min.Sign() < 0 || maximum.min.Sign() < 0 {
+	if function == nil || low.Min == nil || low.Max == nil || high.Min == nil || high.Max == nil ||
+		maximum.Min == nil || maximum.Max == nil || low.Min.Sign() < 0 || high.Min.Sign() < 0 || maximum.Min.Sign() < 0 {
 		return false
 	}
 	if !rangeLessEqualIR(low, high) && !orderedValueLessEqualIR(state, lowID, highID) {
 		return false
 	}
-	if highID != NoValue && !rangeLessEqualIR(high, base.length) &&
+	if highID != NoValue && !rangeLessEqualIR(high, base.Length) &&
 		!orderedValueLessEqualIR(state, highID, sliceDescriptorValueIR(function, baseID, "len")) {
 		return false
 	}
@@ -965,11 +967,11 @@ func validSliceBoundsIR(function *FunctionIR, state flowStateIR, baseID, lowID, 
 		!orderedValueLessEqualIR(state, highID, maximumID) {
 		return false
 	}
-	if maximumID != NoValue && !rangeLessEqualIR(maximum, base.capacity) &&
+	if maximumID != NoValue && !rangeLessEqualIR(maximum, base.Capacity) &&
 		!orderedValueLessEqualIR(state, maximumID, sliceDescriptorValueIR(function, baseID, "cap")) {
 		// Rule B5: 3-index subslice s[lo:hi:hi] where high <= len(s) implies
 		// max == high <= len(s) <= cap(s).
-		if !(highID == maximumID && (rangeLessEqualIR(high, base.length) || orderedValueLessEqualIR(state, highID, sliceDescriptorValueIR(function, baseID, "len")))) {
+		if !(highID == maximumID && (rangeLessEqualIR(high, base.Length) || orderedValueLessEqualIR(state, highID, sliceDescriptorValueIR(function, baseID, "len")))) {
 			return false
 		}
 	}
@@ -1013,39 +1015,39 @@ func sliceDescriptorValueIR(function *FunctionIR, sliceID ValueID, builtin strin
 }
 
 func rangeLessEqualIR(left, right integerRange) bool {
-	return left.max != nil && right.min != nil && left.max.Cmp(right.min) <= 0
+	return left.Max != nil && right.Min != nil && left.Max.Cmp(right.Min) <= 0
 }
 
 func orderedValueLessEqualIR(state flowStateIR, left, right ValueID) bool {
-	return left != NoValue && right != NoValue && (left == right || state.orders[valueOrderIR{left: left, right: right}])
+	return left != NoValue && right != NoValue && (left == right || state.Orders[valueOrderIR{Left: left, Right: right}])
 }
 
 func orderedDifferenceRangeIR(high, low integerRange) integerRange {
-	if high.min == nil || high.max == nil || low.min == nil || low.max == nil {
+	if high.Min == nil || high.Max == nil || low.Min == nil || low.Max == nil {
 		return integerRange{}
 	}
-	minimum := new(big.Int).Sub(high.min, low.max)
-	maximum := new(big.Int).Sub(high.max, low.min)
+	minimum := new(big.Int).Sub(high.Min, low.Max)
+	maximum := new(big.Int).Sub(high.Max, low.Min)
 	if minimum.Sign() < 0 {
 		minimum.SetInt64(0)
 	}
-	return integerRange{min: minimum, max: maximum}
+	return integerRange{Min: minimum, Max: maximum}
 }
 
 func dynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
 	if value == nil || value.Function == nil || value.Def == nil || value.Def.Operation != IROpMakeSlice ||
-		analysis == nil || analysis.sizes == nil || len(value.Def.Args) < 2 {
+		analysis == nil || analysis.Sizes == nil || len(value.Def.Args) < 2 {
 		return dynamicSliceProofIR{}, false
 	}
 	sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
 	if !ok || !isScratchpadSliceElementType(sliceType.Elem()) {
 		return dynamicSliceProofIR{}, false
 	}
-	capacityUpper, bounded := analysis.makeSliceBoundsIR[value.Def]
+	capacityUpper, bounded := analysis.MakeSliceBoundsIR[value.Def]
 	if !bounded || capacityUpper < 0 {
 		return dynamicSliceProofIR{}, false
 	}
-	state, ok := analysis.stateBeforeIR[value.Def]
+	state, ok := analysis.StateBeforeIR[value.Def]
 	if !ok {
 		return dynamicSliceProofIR{}, false
 	}
@@ -1055,7 +1057,7 @@ func dynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynami
 	}
 	length := rangeOfValueIR(value.Function, value.Def.Args[0], state)
 	capacity := rangeOfValueIR(value.Function, capID, state)
-	stride := analysis.sizes.Sizeof(sliceType.Elem())
+	stride := analysis.Sizes.Sizeof(sliceType.Elem())
 	if stride <= 0 {
 		if isStringType(sliceType.Elem()) {
 			stride = 16
@@ -1063,31 +1065,31 @@ func dynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynami
 			stride = 24
 		}
 	}
-	if (capacity.max == nil || !capacity.max.IsInt64() || capacity.max.Int64() > capacityUpper) && capacityUpper >= 0 {
+	if (capacity.Max == nil || !capacity.Max.IsInt64() || capacity.Max.Int64() > capacityUpper) && capacityUpper >= 0 {
 		// When makeSliceBoundsIR was proven via affine/summary/capped capacity bound,
 		// tighten the capacity range upper bound to capacityUpper while keeping
 		// non-negativity checks intact.
-		if capacity.min != nil && capacity.min.Sign() >= 0 {
-			capacity.max = big.NewInt(capacityUpper)
+		if capacity.Min != nil && capacity.Min.Sign() >= 0 {
+			capacity.Max = big.NewInt(capacityUpper)
 		}
 	}
-	if length.min != nil && length.min.Sign() >= 0 && (length.max == nil || !length.max.IsInt64() || length.max.Int64() > capacityUpper) {
+	if length.Min != nil && length.Min.Sign() >= 0 && (length.Max == nil || !length.Max.IsInt64() || length.Max.Int64() > capacityUpper) {
 		if value.Def.Args[0] == capID || orderedValueLessEqualIR(state, value.Def.Args[0], capID) {
-			length.max = big.NewInt(capacityUpper)
+			length.Max = big.NewInt(capacityUpper)
 		}
 	}
-	lenLECap := value.Def.Args[0] == capID || (length.max != nil && capacity.min != nil && length.max.Cmp(capacity.min) <= 0) || orderedValueLessEqualIR(state, value.Def.Args[0], capID)
-	if length.min == nil || length.max == nil || capacity.min == nil || capacity.max == nil ||
-		length.min.Sign() < 0 || capacity.min.Sign() < 0 || capacity.max.Cmp(big.NewInt(capacityUpper)) > 0 ||
+	lenLECap := value.Def.Args[0] == capID || (length.Max != nil && capacity.Min != nil && length.Max.Cmp(capacity.Min) <= 0) || orderedValueLessEqualIR(state, value.Def.Args[0], capID)
+	if length.Min == nil || length.Max == nil || capacity.Min == nil || capacity.Max == nil ||
+		length.Min.Sign() < 0 || capacity.Min.Sign() < 0 || capacity.Max.Cmp(big.NewInt(capacityUpper)) > 0 ||
 		!lenLECap ||
 		stride < 0 || stride > 0 && capacityUpper > maxScratchpadValueSize/stride {
 		return dynamicSliceProofIR{}, false
 	}
 	zero := exactRange(new(big.Int))
 	proof := dynamicSliceProofIR{
-		backing: value.ID, element: sliceType.Elem(), low: copyRange(zero),
-		length: copyRange(length), capacity: copyRange(capacity), capacityUpper: capacityUpper,
-		startOffset: copyRange(zero), backingEnd: copyRange(capacity),
+		Backing: value.ID, Element: sliceType.Elem(), Low: copyRange(zero),
+		Length: copyRange(length), Capacity: copyRange(capacity), CapacityUpper: capacityUpper,
+		StartOffset: copyRange(zero), BackingEnd: copyRange(capacity),
 	}
 	refreshSliceIndexProofsIR(value, proof, analysis)
 	return proof, true
@@ -1135,11 +1137,11 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 		b.emit(asm.LoadImm(register, info.Length, asm.DWord))
 		return nil
 	}
-	if view, ok := b.analysis.packetsIR[id]; ok {
-		if view.root == NoValue {
+	if view, ok := b.analysis.PacketsIR[id]; ok {
+		if view.Root == NoValue {
 			return FormatError("packet view has no translated root")
 		}
-		b.loadPacketEndIR(view.root, register)
+		b.loadPacketEndIR(view.Root, register)
 		if builtin == "len" {
 			if err := b.loadIR(id, asm.R0); err != nil {
 				return err
@@ -1149,9 +1151,9 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 		return nil
 	}
 	if b.goMaps != nil && b.goMaps.persistent != nil {
-		if global := b.goMaps.persistent.globalForValueIR(b.irFunction, id); global != nil {
+		if global := b.goMaps.persistent.GlobalForValueIR(b.irFunction, id); global != nil {
 			if resource, ok := b.mapResources[global.Name]; ok {
-				b.emit(asm.LoadImm(register, int64(resource.maxEntries), asm.DWord))
+				b.emit(asm.LoadImm(register, int64(resource.MaxEntries), asm.DWord))
 				return nil
 			}
 		}
@@ -1241,7 +1243,7 @@ func (b *backend) lowerIndexIR(index *InstructionIR) error {
 	if isProgramArrayType(base.Type, b.packagePath) {
 		return nil
 	}
-	if !b.analysis.indexValueProofsIR[index] {
+	if !b.analysis.IndexValueProofsIR[index] {
 		return FormatError("array value index has no bounds proof")
 	}
 	var elementType types.Type
@@ -1527,9 +1529,9 @@ func (b *backend) lowerBuiltinCopyIR(call *InstructionIR) error {
 		return b.storeIR(call.ID, asm.R0)
 	}
 
-	exactCount := destination.length.min.Cmp(destination.length.max) == 0 && source.length.min.Cmp(source.length.max) == 0
+	exactCount := destination.length.Min.Cmp(destination.length.Max) == 0 && source.length.Min.Cmp(source.length.Max) == 0
 	if exactCount {
-		count := min(destination.length.min.Int64(), source.length.min.Int64())
+		count := min(destination.length.Min.Int64(), source.length.Min.Int64())
 		b.emit(asm.LoadImm(asm.R0, count, asm.DWord))
 	} else {
 		if err := b.loadSliceDescriptorIR(destinationValue.ID, "len", asm.R0); err != nil {
@@ -1637,8 +1639,8 @@ func dynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dy
 		// descriptor consumers such as len and cap see the same bound.
 		if value != nil && value.Def != nil && analysis != nil &&
 			(value.Def.Operation == IROpPhi || value.Def.Operation == IROpCall && value.Def.Call != nil && value.Def.Call.Builtin == "append") {
-			if _, exists := analysis.dynamicSliceBoundsIR[value.Def]; !exists {
-				analysis.dynamicSliceBoundsIR[value.Def] = proof
+			if _, exists := analysis.DynamicSliceBoundsIR[value.Def]; !exists {
+				analysis.DynamicSliceBoundsIR[value.Def] = proof
 			}
 		}
 		refreshSliceIndexProofsIR(value, proof, analysis)
@@ -1653,9 +1655,9 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 	}
 	visiting[value.ID] = true
 	defer delete(visiting, value.ID)
-	if pointer, ok := analysis.pointerAtIR(value, at); ok && pointer.kind == pointerStack && !pointer.invalidated &&
-		(pointer.allocation != NoValue || pointer.externalStack) && pointer.offset.min != nil && pointer.offset.max != nil &&
-		pointer.offset.min.Sign() >= 0 && pointer.allocationExtent > 0 {
+	if pointer, ok := analysis.PointerAtIR(value, at); ok && pointer.Kind == pointerStack && !pointer.Invalidated &&
+		(pointer.Allocation != NoValue || pointer.ExternalStack) && pointer.Offset.Min != nil && pointer.Offset.Max != nil &&
+		pointer.Offset.Min.Sign() >= 0 && pointer.AllocationExtent > 0 {
 		return pointer, true
 	}
 	function := value.Function
@@ -1678,17 +1680,17 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 			}
 			baseFact, ok := localStackPointerFactIR(base, at, analysis, visiting)
 			delta, constant := constantInt64IR(function, deltaValue.ID)
-			if !ok || !constant || baseFact.offset.min == nil || baseFact.offset.max == nil ||
-				baseFact.offset.min.Cmp(baseFact.offset.max) != 0 {
+			if !ok || !constant || baseFact.Offset.Min == nil || baseFact.Offset.Max == nil ||
+				baseFact.Offset.Min.Cmp(baseFact.Offset.Max) != 0 {
 				return pointerFactIR{}, false
 			}
-			offset := new(big.Int).Add(baseFact.offset.min, big.NewInt(delta))
-			if offset.Sign() < 0 || offset.Cmp(big.NewInt(baseFact.allocationExtent)) > 0 || !offset.IsInt64() {
+			offset := new(big.Int).Add(baseFact.Offset.Min, big.NewInt(delta))
+			if offset.Sign() < 0 || offset.Cmp(big.NewInt(baseFact.AllocationExtent)) > 0 || !offset.IsInt64() {
 				return pointerFactIR{}, false
 			}
-			baseFact.offset = exactRange(offset)
-			baseFact.extent = baseFact.allocationExtent - offset.Int64()
-			baseFact.alignment = gcd(baseFact.alignment, int(new(big.Int).Abs(big.NewInt(delta)).Int64()))
+			baseFact.Offset = exactRange(offset)
+			baseFact.Extent = baseFact.AllocationExtent - offset.Int64()
+			baseFact.Alignment = gcd(baseFact.Alignment, int(new(big.Int).Abs(big.NewInt(delta)).Int64()))
 			return baseFact, true
 		}
 		if isUnsafeSliceDataCallIR(call.Call) && len(call.Call.Args) == 1 {
@@ -1700,19 +1702,19 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 		}
 		if isUnsafeSliceCallIR(call.Call) {
 			_, pointer, ok := unsafeSliceProofIR(call, analysis)
-			return pointer, ok && pointer.kind == pointerStack
+			return pointer, ok && pointer.Kind == pointerStack
 		}
 	}
 	if _, slice := types.Unalias(value.Type).Underlying().(*types.Slice); !slice {
 		return pointerFactIR{}, false
 	}
 	proof, ok := dynamicSliceProofForValueSeenIR(value, analysis, make(map[ValueID]bool))
-	if !ok || proof.backing == NoValue || proof.element == nil || proof.capacityUpper <= 0 {
+	if !ok || proof.Backing == NoValue || proof.Element == nil || proof.CapacityUpper <= 0 {
 		return pointerFactIR{}, false
 	}
-	backing := function.Value(proof.backing)
+	backing := function.Value(proof.Backing)
 	if backing == nil || backing.ID == value.ID {
-		if pointer, ok := analysis.pointerAtIR(value, at); ok && pointer.kind == pointerStack {
+		if pointer, ok := analysis.PointerAtIR(value, at); ok && pointer.Kind == pointerStack {
 			return pointer, true
 		}
 		return pointerFactIR{}, false
@@ -1721,8 +1723,8 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 	if !ok {
 		return pointerFactIR{}, false
 	}
-	stride := analysis.sizes.Sizeof(proof.element)
-	if stride <= 0 || proof.capacityUpper > math.MaxInt64/stride {
+	stride := analysis.Sizes.Sizeof(proof.Element)
+	if stride <= 0 || proof.CapacityUpper > math.MaxInt64/stride {
 		return pointerFactIR{}, false
 	}
 	var offsetRange integerRange
@@ -1730,33 +1732,33 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 		if layout.offset < 0 || layout.offset > math.MaxInt64/stride {
 			return pointerFactIR{}, false
 		}
-		offsetRange = addExactOffset(base.offset, layout.offset*stride)
-	} else if proof.startOffset.min != nil && proof.startOffset.max != nil && proof.startOffset.min.Sign() >= 0 && proof.startOffset.max.IsInt64() &&
-		(proof.startOffset.min.Cmp(proof.startOffset.max) == 0 || value.Def.Operation == IROpPhi || base.externalStack) {
-		if proof.startOffset.max.Int64() > math.MaxInt64/stride {
+		offsetRange = addExactOffset(base.Offset, layout.offset*stride)
+	} else if proof.StartOffset.Min != nil && proof.StartOffset.Max != nil && proof.StartOffset.Min.Sign() >= 0 && proof.StartOffset.Max.IsInt64() &&
+		(proof.StartOffset.Min.Cmp(proof.StartOffset.Max) == 0 || value.Def.Operation == IROpPhi || base.ExternalStack) {
+		if proof.StartOffset.Max.Int64() > math.MaxInt64/stride {
 			return pointerFactIR{}, false
 		}
-		offsetRange = addExactRanges(base.offset, multiplyRange(proof.startOffset, stride))
+		offsetRange = addExactRanges(base.Offset, multiplyRange(proof.StartOffset, stride))
 	} else {
 		return pointerFactIR{}, false
 	}
-	if offsetRange.min == nil || offsetRange.max == nil || offsetRange.min.Sign() < 0 ||
-		offsetRange.max.Cmp(big.NewInt(base.allocationExtent)) > 0 || !offsetRange.max.IsInt64() {
+	if offsetRange.Min == nil || offsetRange.Max == nil || offsetRange.Min.Sign() < 0 ||
+		offsetRange.Max.Cmp(big.NewInt(base.AllocationExtent)) > 0 || !offsetRange.Max.IsInt64() {
 		return pointerFactIR{}, false
 	}
-	remaining := base.allocationExtent - offsetRange.min.Int64()
-	capacityBytes := proof.capacityUpper * stride
+	remaining := base.AllocationExtent - offsetRange.Min.Int64()
+	capacityBytes := proof.CapacityUpper * stride
 	if capacityBytes > remaining {
 		capacityBytes = remaining
 	}
-	base.offset = offsetRange
-	base.extent = capacityBytes
-	base.alignment = gcd(base.alignment, int(analysis.sizes.Alignof(proof.element)))
+	base.Offset = offsetRange
+	base.Extent = capacityBytes
+	base.Alignment = gcd(base.Alignment, int(analysis.Sizes.Alignof(proof.Element)))
 	return base, true
 }
 
 func seedSlicePointerFactIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
-	if value == nil || value.Def == nil || analysis == nil || proof.capacityUpper <= 0 {
+	if value == nil || value.Def == nil || analysis == nil || proof.CapacityUpper <= 0 {
 		return
 	}
 	if pointer, ok := localStackPointerFactIR(value, value.Def, analysis, make(map[ValueID]bool)); ok {
@@ -1766,8 +1768,8 @@ func seedSlicePointerFactIR(value *ValueIR, proof dynamicSliceProofIR, analysis 
 
 func rememberPointerFactAfterIR(definition *InstructionIR, id ValueID, pointer pointerFactIR, analysis *functionAnalysis) {
 	if definition == nil || definition.Block == nil || definition.Block.Function == nil || analysis == nil || id == NoValue ||
-		!isAddressablePointerKind(pointer.kind) || pointer.invalidated ||
-		(pointer.kind == pointerStack && pointer.allocation == NoValue && !pointer.externalStack) {
+		!isAddressablePointerKind(pointer.Kind) || pointer.Invalidated ||
+		(pointer.Kind == pointerStack && pointer.Allocation == NoValue && !pointer.ExternalStack) {
 		return
 	}
 	function := definition.Block.Function
@@ -1795,7 +1797,7 @@ func rememberPointerFactAfterIR(definition *InstructionIR, id ValueID, pointer p
 			if instruction == nil || instruction == definition || !instructionDominatedByIR(definition, instruction) {
 				continue
 			}
-			state, ok := analysis.stateBeforeIR[instruction]
+			state, ok := analysis.StateBeforeIR[instruction]
 			if !ok {
 				continue
 			}
@@ -1803,24 +1805,24 @@ func rememberPointerFactAfterIR(definition *InstructionIR, id ValueID, pointer p
 			for valueID, fact := range known {
 				value := function.Value(valueID)
 				if value == nil || value.Def == instruction || value.Def != nil && !instructionDominatedByIR(value.Def, instruction) ||
-					state.invalidMemory[fact.allocation] {
+					state.InvalidMemory[fact.Allocation] {
 					continue
 				}
-				state.pointers[valueID] = fact
-				state.nonNil[valueID] = true
+				state.Pointers[valueID] = fact
+				state.NonNil[valueID] = true
 				if instruction.Operation == IROpUnOp && instruction.Token == token.MUL && len(instruction.Args) == 1 &&
-					instruction.Args[0] == valueID && analysis.sizes != nil {
-					accessSize := analysis.sizes.Sizeof(instruction.Type)
-					if accessSize > 0 && fact.extent >= accessSize && fact.allocationExtent > 0 &&
-						fact.offset.min != nil && fact.offset.max != nil && fact.offset.min.Sign() >= 0 &&
-						new(big.Int).Add(fact.offset.max, big.NewInt(accessSize)).Cmp(big.NewInt(fact.allocationExtent)) <= 0 {
-						analysis.safeDereferencesIR[instruction] = true
+					instruction.Args[0] == valueID && analysis.Sizes != nil {
+					accessSize := analysis.Sizes.Sizeof(instruction.Type)
+					if accessSize > 0 && fact.Extent >= accessSize && fact.AllocationExtent > 0 &&
+						fact.Offset.Min != nil && fact.Offset.Max != nil && fact.Offset.Min.Sign() >= 0 &&
+						new(big.Int).Add(fact.Offset.Max, big.NewInt(accessSize)).Cmp(big.NewInt(fact.AllocationExtent)) <= 0 {
+						analysis.SafeDereferencesIR[instruction] = true
 					}
 				}
 				changed = true
 			}
 			if changed {
-				analysis.stateBeforeIR[instruction] = state
+				analysis.StateBeforeIR[instruction] = state
 			}
 		}
 	}
@@ -1831,11 +1833,11 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 		return pointerFactIR{}, false
 	}
 	function := value.Function
-	if value.Def.Operation == IROpIndexAddr && len(value.Def.Args) == 2 && analysis != nil && analysis.indexProofsIR[value.Def] {
+	if value.Def.Operation == IROpIndexAddr && len(value.Def.Args) == 2 && analysis != nil && analysis.IndexProofsIR[value.Def] {
 		baseValue := function.Value(value.Def.Args[0])
 		base, ok := known[value.Def.Args[0]]
-		if !ok || baseValue == nil || !isAddressablePointerKind(base.kind) || base.invalidated ||
-			(base.kind == pointerStack && base.allocation == NoValue && !base.externalStack) || base.offset.min == nil || base.offset.max == nil || base.allocationExtent <= 0 {
+		if !ok || baseValue == nil || !isAddressablePointerKind(base.Kind) || base.Invalidated ||
+			(base.Kind == pointerStack && base.Allocation == NoValue && !base.ExternalStack) || base.Offset.Min == nil || base.Offset.Max == nil || base.AllocationExtent <= 0 {
 			return pointerFactIR{}, false
 		}
 		var element types.Type
@@ -1849,14 +1851,14 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 		case *types.Array:
 			element = typ.Elem()
 		}
-		if !isMemoryType(element) || analysis.sizes == nil {
+		if !isMemoryType(element) || analysis.Sizes == nil {
 			return pointerFactIR{}, false
 		}
-		stride := analysis.sizes.Sizeof(element)
+		stride := analysis.Sizes.Sizeof(element)
 		if stride <= 0 {
 			return pointerFactIR{}, false
 		}
-		indexRange, proven := analysis.indexRangesIR[value.Def]
+		indexRange, proven := analysis.IndexRangesIR[value.Def]
 		if !proven {
 			index, constant := constantInt64IR(function, value.Def.Args[1])
 			if !constant {
@@ -1864,17 +1866,17 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 			}
 			indexRange = exactRange(big.NewInt(index))
 		}
-		if indexRange.min == nil || indexRange.max == nil || indexRange.min.Sign() < 0 {
+		if indexRange.Min == nil || indexRange.Max == nil || indexRange.Min.Sign() < 0 {
 			return pointerFactIR{}, false
 		}
-		offset := addExactRanges(base.offset, multiplyRange(indexRange, stride))
-		if offset.min == nil || offset.max == nil || offset.min.Sign() < 0 ||
-			new(big.Int).Add(offset.max, big.NewInt(stride)).Cmp(big.NewInt(base.allocationExtent)) > 0 {
+		offset := addExactRanges(base.Offset, multiplyRange(indexRange, stride))
+		if offset.Min == nil || offset.Max == nil || offset.Min.Sign() < 0 ||
+			new(big.Int).Add(offset.Max, big.NewInt(stride)).Cmp(big.NewInt(base.AllocationExtent)) > 0 {
 			return pointerFactIR{}, false
 		}
-		base.offset = offset
-		base.extent = stride
-		base.alignment = gcd(base.alignment, int(analysis.sizes.Alignof(element)))
+		base.Offset = offset
+		base.Extent = stride
+		base.Alignment = gcd(base.Alignment, int(analysis.Sizes.Alignof(element)))
 		return base, true
 	}
 	if (value.Def.Operation == IROpConvert || value.Def.Operation == IROpChangeType) && len(value.Def.Args) == 1 {
@@ -1894,13 +1896,13 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 				if !ok {
 					continue
 				}
-				if found.kind != 0 && !samePointerFactIR(found, candidate) {
+				if found.Kind != 0 && !samePointerFactIR(found, candidate) {
 					return pointerFactIR{}, false
 				}
 				found = candidate
 			}
 		}
-		return found, found.kind == pointerStack
+		return found, found.Kind == pointerStack
 	}
 	if value.Def.Operation == IROpPhi {
 		var found pointerFactIR
@@ -1909,42 +1911,42 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 			if !ok {
 				return pointerFactIR{}, false
 			}
-			if found.kind == 0 {
+			if found.Kind == 0 {
 				found = candidate
 				continue
 			}
 			merged, ok := joinPointerFactsIR(found, candidate, false)
-			if !ok || merged.kind != pointerStack {
+			if !ok || merged.Kind != pointerStack {
 				return pointerFactIR{}, false
 			}
 			found = merged
 		}
-		return found, found.kind == pointerStack
+		return found, found.Kind == pointerStack
 	}
 	if value.Def.Operation == IROpCall && value.Def.Call != nil && isUnsafeBuiltinCallIR(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
 		base, ok := known[value.Def.Call.Args[0]]
 		deltaValue := function.Value(value.Def.Call.Args[1])
 		delta, constant := constantInt64IR(function, value.Def.Call.Args[1])
-		if !ok || deltaValue == nil || !constant || base.offset.min == nil || base.offset.max == nil || base.offset.min.Cmp(base.offset.max) != 0 {
+		if !ok || deltaValue == nil || !constant || base.Offset.Min == nil || base.Offset.Max == nil || base.Offset.Min.Cmp(base.Offset.Max) != 0 {
 			return pointerFactIR{}, false
 		}
-		offset := new(big.Int).Add(base.offset.min, big.NewInt(delta))
-		if offset.Sign() < 0 || offset.Cmp(big.NewInt(base.allocationExtent)) > 0 || !offset.IsInt64() {
+		offset := new(big.Int).Add(base.Offset.Min, big.NewInt(delta))
+		if offset.Sign() < 0 || offset.Cmp(big.NewInt(base.AllocationExtent)) > 0 || !offset.IsInt64() {
 			return pointerFactIR{}, false
 		}
-		base.offset = exactRange(offset)
-		base.extent = base.allocationExtent - offset.Int64()
-		base.alignment = gcd(base.alignment, int(new(big.Int).Abs(big.NewInt(delta)).Int64()))
+		base.Offset = exactRange(offset)
+		base.Extent = base.AllocationExtent - offset.Int64()
+		base.Alignment = gcd(base.Alignment, int(new(big.Int).Abs(big.NewInt(delta)).Int64()))
 		return base, true
 	}
 	return pointerFactIR{}, false
 }
 
 func samePointerFactIR(left, right pointerFactIR) bool {
-	return left.kind == right.kind && left.allocation == right.allocation && left.externalStack == right.externalStack &&
-		left.allocationExtent == right.allocationExtent && left.offset.min != nil && right.offset.min != nil &&
-		left.offset.max != nil && right.offset.max != nil && left.offset.min.Cmp(right.offset.min) == 0 &&
-		left.offset.max.Cmp(right.offset.max) == 0 && left.extent == right.extent && !left.invalidated && !right.invalidated
+	return left.Kind == right.Kind && left.Allocation == right.Allocation && left.ExternalStack == right.ExternalStack &&
+		left.AllocationExtent == right.AllocationExtent && left.Offset.Min != nil && right.Offset.Min != nil &&
+		left.Offset.Max != nil && right.Offset.Max != nil && left.Offset.Min.Cmp(right.Offset.Min) == 0 &&
+		left.Offset.Max.Cmp(right.Offset.Max) == 0 && left.Extent == right.Extent && !left.Invalidated && !right.Invalidated
 }
 
 func instructionDominatedByIR(definition, instruction *InstructionIR) bool {
@@ -1972,7 +1974,7 @@ func instructionDominatedByIR(definition, instruction *InstructionIR) bool {
 // Use that later state only when it proves the complete index range is within
 // the slice's runtime length.
 func refreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
-	if value == nil || value.Function == nil || analysis == nil || proof.backing == NoValue || proof.element == nil {
+	if value == nil || value.Function == nil || analysis == nil || proof.Backing == NoValue || proof.Element == nil {
 		return
 	}
 	function := value.Function
@@ -1982,27 +1984,27 @@ func refreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analys
 				len(access.Args) != 2 || access.Args[0] != value.ID {
 				continue
 			}
-			state, ok := analysis.stateBeforeIR[access]
+			state, ok := analysis.StateBeforeIR[access]
 			if !ok {
 				continue
 			}
 			indexRange := rangeOfValueIR(function, access.Args[1], state)
 			lengthRange := sliceLengthRangeAtIR(value, proof, access, analysis, make(map[ValueID]bool))
-			if indexRange.min == nil || indexRange.max == nil || indexRange.min.Sign() < 0 {
+			if indexRange.Min == nil || indexRange.Max == nil || indexRange.Min.Sign() < 0 {
 				continue
 			}
-			withinLength := lengthRange.min != nil && indexRange.max.Cmp(lengthRange.min) < 0
+			withinLength := lengthRange.Min != nil && indexRange.Max.Cmp(lengthRange.Min) < 0
 			if !withinLength {
 				withinLength = sliceIndexGuardDominatesIR(function, value.ID, access.Args[1], access)
 			}
 			if !withinLength {
 				continue
 			}
-			analysis.indexRangesIR[access] = copyRange(indexRange)
+			analysis.IndexRangesIR[access] = copyRange(indexRange)
 			if access.Operation == IROpIndexAddr {
-				analysis.indexProofsIR[access] = true
+				analysis.IndexProofsIR[access] = true
 			} else {
-				analysis.indexValueProofsIR[access] = true
+				analysis.IndexValueProofsIR[access] = true
 			}
 		}
 	}
@@ -2012,7 +2014,7 @@ func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Instruc
 	if value == nil || at == nil || analysis == nil || at.Block == nil || at.Block.Function != value.Function || visiting[value.ID] {
 		return integerRange{}
 	}
-	state, ok := analysis.stateBeforeIR[at]
+	state, ok := analysis.StateBeforeIR[at]
 	if !ok {
 		return integerRange{}
 	}
@@ -2028,12 +2030,12 @@ func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Instruc
 	// slice-length range.
 	if observed := observedSliceLengthAtIR(value.Function, value.ID, at); observed != nil {
 		observedRange := rangeOfValueIR(value.Function, observed.ID, state)
-		if observedRange.min != nil && observedRange.max != nil {
-			bounded := intersectRange(observedRange, proof.length)
-			if bounded.min != nil && bounded.max != nil && state.nonZero[observed.ID] && bounded.min.Sign() == 0 {
-				bounded.min.SetInt64(1)
+		if observedRange.Min != nil && observedRange.Max != nil {
+			bounded := intersectRange(observedRange, proof.Length)
+			if bounded.Min != nil && bounded.Max != nil && state.NonZero[observed.ID] && bounded.Min.Sign() == 0 {
+				bounded.Min.SetInt64(1)
 			}
-			if bounded.min != nil && bounded.max != nil && bounded.min.Cmp(bounded.max) <= 0 {
+			if bounded.Min != nil && bounded.Max != nil && bounded.Min.Cmp(bounded.Max) <= 0 {
 				return bounded
 			}
 		}
@@ -2057,15 +2059,15 @@ func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Instruc
 					if value.Def.Args[2] != NoValue {
 						high = rangeOfValueIR(value.Function, value.Def.Args[2], state)
 					}
-					if low.min != nil && high.min != nil {
+					if low.Min != nil && high.Min != nil {
 						return orderedDifferenceRangeIR(high, low)
 					}
 				}
 			}
 		case IROpCall:
 			if value.Def.Call != nil && value.Def.Call.Builtin == "append" {
-				if proof.length.min != nil && proof.length.max != nil {
-					return copyRange(proof.length)
+				if proof.Length.Min != nil && proof.Length.Max != nil {
+					return copyRange(proof.Length)
 				}
 			}
 		}
@@ -2073,7 +2075,7 @@ func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Instruc
 	if lengthID := sliceDescriptorValueIR(value.Function, value.ID, "len"); lengthID != NoValue {
 		return rangeOfValueIR(value.Function, lengthID, state)
 	}
-	return copyRange(proof.length)
+	return copyRange(proof.Length)
 }
 
 func observedSliceLengthAtIR(function *FunctionIR, slice ValueID, at *InstructionIR) *ValueIR {
@@ -2154,18 +2156,18 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 				return dynamicSliceProofIR{}, false
 			}
 			return dynamicSliceProofIR{
-				backing: layout.backing, element: layout.element,
-				low:           exactRange(big.NewInt(0)),
-				length:        exactRange(big.NewInt(layout.length)),
-				capacity:      exactRange(big.NewInt(layout.capacity)),
-				capacityUpper: layout.capacity,
-				startOffset:   exactRange(big.NewInt(layout.offset)),
-				backingEnd:    exactRange(big.NewInt(layout.offset + layout.capacity)),
+				Backing: layout.backing, Element: layout.element,
+				Low:           exactRange(big.NewInt(0)),
+				Length:        exactRange(big.NewInt(layout.length)),
+				Capacity:      exactRange(big.NewInt(layout.capacity)),
+				CapacityUpper: layout.capacity,
+				StartOffset:   exactRange(big.NewInt(layout.offset)),
+				BackingEnd:    exactRange(big.NewInt(layout.offset + layout.capacity)),
 			}, true
 		}
 	}
 	if value.Kind == ValParam {
-		proof, ok := analysis.parameterSliceProofsIR[value]
+		proof, ok := analysis.ParameterSliceProofsIR[value]
 		return proof, ok
 	}
 	if value.Def == nil {
@@ -2173,11 +2175,11 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 	}
 	if value.Def.Operation == IROpCall && value.Def.Call != nil && isUnsafeSliceCallIR(value.Def.Call) {
 		if proof, _, ok := unsafeSliceProofIR(value.Def, analysis); ok {
-			analysis.dynamicSliceBoundsIR[value.Def] = proof
+			analysis.DynamicSliceBoundsIR[value.Def] = proof
 			return proof, true
 		}
 	}
-	if proof, ok := analysis.dynamicSliceBoundsIR[value.Def]; ok {
+	if proof, ok := analysis.DynamicSliceBoundsIR[value.Def]; ok {
 		return proof, true
 	}
 	if value.Def.Operation == IROpMakeSlice {
@@ -2190,7 +2192,7 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 			return proof, true
 		}
 	}
-	if proof, ok := analysis.dynamicPhiSlicesIR[value.Def]; ok {
+	if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok {
 		return proof, true
 	}
 	if value.Def.Operation == IROpPhi {
@@ -2198,8 +2200,8 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 			return proof, true
 		}
 	}
-	if proof, ok := analysis.dynamicAppendBoundsIR[value.Def]; ok {
-		return proof.result, true
+	if proof, ok := analysis.DynamicAppendBoundsIR[value.Def]; ok {
+		return proof.Result, true
 	}
 	return dynamicSliceProofIR{}, false
 }
@@ -2229,10 +2231,10 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 			continue
 		}
 		proof, ok := dynamicSliceProofForValueSeenIR(incoming, analysis, visiting)
-		if !ok || proof.backing == NoValue || proof.element == nil || proof.low.min == nil || proof.low.max == nil ||
-			proof.length.min == nil || proof.length.max == nil ||
-			proof.capacity.min == nil || proof.capacity.max == nil || proof.startOffset.min == nil || proof.startOffset.max == nil ||
-			proof.backingEnd.min == nil || proof.backingEnd.max == nil || proof.capacityUpper < 0 {
+		if !ok || proof.Backing == NoValue || proof.Element == nil || proof.Low.Min == nil || proof.Low.Max == nil ||
+			proof.Length.Min == nil || proof.Length.Max == nil ||
+			proof.Capacity.Min == nil || proof.Capacity.Max == nil || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil ||
+			proof.BackingEnd.Min == nil || proof.BackingEnd.Max == nil || proof.CapacityUpper < 0 {
 			return dynamicSliceProofIR{}, false
 		}
 		if !hasNonNil {
@@ -2240,34 +2242,34 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 			hasNonNil = true
 			continue
 		}
-		if merged.backing != proof.backing || !types.Identical(types.Unalias(merged.element), types.Unalias(proof.element)) {
+		if merged.Backing != proof.Backing || !types.Identical(types.Unalias(merged.Element), types.Unalias(proof.Element)) {
 			// Allow multi-backing slice Phi normalization when element types match
 			// and the phi does not simply join two plain fixed local stack arrays
 			// in a root function (preserving SliceDescriptorDifferentBackingPhiRejected).
-			if !types.Identical(types.Unalias(merged.element), types.Unalias(proof.element)) ||
-				!allowMultiBackingSlicePhiIR(value, merged.backing, proof.backing, analysis) {
+			if !types.Identical(types.Unalias(merged.Element), types.Unalias(proof.Element)) ||
+				!allowMultiBackingSlicePhiIR(value, merged.Backing, proof.Backing, analysis) {
 				return dynamicSliceProofIR{}, false
 			}
 		}
-		merged.startOffset = integerRange{min: minBig(merged.startOffset.min, proof.startOffset.min), max: maxBig(merged.startOffset.max, proof.startOffset.max)}
-		merged.backingEnd = integerRange{min: minBig(merged.backingEnd.min, proof.backingEnd.min), max: maxBig(merged.backingEnd.max, proof.backingEnd.max)}
-		merged.low = integerRange{min: minBig(merged.low.min, proof.low.min), max: maxBig(merged.low.max, proof.low.max)}
-		merged.length = integerRange{min: minBig(merged.length.min, proof.length.min), max: maxBig(merged.length.max, proof.length.max)}
-		merged.capacity = integerRange{min: minBig(merged.capacity.min, proof.capacity.min), max: maxBig(merged.capacity.max, proof.capacity.max)}
-		merged.capacityUpper = max(merged.capacityUpper, proof.capacityUpper)
+		merged.StartOffset = integerRange{Min: minBig(merged.StartOffset.Min, proof.StartOffset.Min), Max: maxBig(merged.StartOffset.Max, proof.StartOffset.Max)}
+		merged.BackingEnd = integerRange{Min: minBig(merged.BackingEnd.Min, proof.BackingEnd.Min), Max: maxBig(merged.BackingEnd.Max, proof.BackingEnd.Max)}
+		merged.Low = integerRange{Min: minBig(merged.Low.Min, proof.Low.Min), Max: maxBig(merged.Low.Max, proof.Low.Max)}
+		merged.Length = integerRange{Min: minBig(merged.Length.Min, proof.Length.Min), Max: maxBig(merged.Length.Max, proof.Length.Max)}
+		merged.Capacity = integerRange{Min: minBig(merged.Capacity.Min, proof.Capacity.Min), Max: maxBig(merged.Capacity.Max, proof.Capacity.Max)}
+		merged.CapacityUpper = max(merged.CapacityUpper, proof.CapacityUpper)
 	}
 	if !hasNonNil {
 		return dynamicSliceProofIR{}, false
 	}
 	if hasNil || hasSelfShrink {
-		merged.length.min = new(big.Int)
-		merged.capacity.min = new(big.Int)
-		if hasSelfShrink && merged.backingEnd.max != nil {
-			merged.startOffset.max = new(big.Int).Set(merged.backingEnd.max)
+		merged.Length.Min = new(big.Int)
+		merged.Capacity.Min = new(big.Int)
+		if hasSelfShrink && merged.BackingEnd.Max != nil {
+			merged.StartOffset.Max = new(big.Int).Set(merged.BackingEnd.Max)
 		}
 	}
-	if hasSelfAppend && merged.capacity.max != nil {
-		merged.length.max = new(big.Int).Set(merged.capacity.max)
+	if hasSelfAppend && merged.Capacity.Max != nil {
+		merged.Length.Max = new(big.Int).Set(merged.Capacity.Max)
 	}
 	return merged, true
 }
@@ -2321,19 +2323,19 @@ func localSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, size
 		}, true
 	}
 	proof, ok := dynamicSliceProofForValueIR(value, analysis)
-	if !ok || proof.startOffset.min == nil || proof.startOffset.max == nil || !proof.startOffset.min.IsInt64() ||
-		proof.startOffset.min.Cmp(proof.startOffset.max) != 0 || proof.length.min == nil || proof.length.max == nil ||
-		proof.length.min.Sign() < 0 || !proof.length.max.IsInt64() || proof.capacityUpper < 0 {
+	if !ok || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil || !proof.StartOffset.Min.IsInt64() ||
+		proof.StartOffset.Min.Cmp(proof.StartOffset.Max) != 0 || proof.Length.Min == nil || proof.Length.Max == nil ||
+		proof.Length.Min.Sign() < 0 || !proof.Length.Max.IsInt64() || proof.CapacityUpper < 0 {
 		return localSliceMemoryLayoutIR{}, false
 	}
-	maximum := proof.length.max.Int64()
-	if maximum > proof.capacityUpper {
+	maximum := proof.Length.Max.Int64()
+	if maximum > proof.CapacityUpper {
 		return localSliceMemoryLayoutIR{}, false
 	}
 	return localSliceMemoryLayoutIR{
-		backing: proof.backing, element: proof.element, startOffset: proof.startOffset.min.Int64(),
-		startRange: copyRange(proof.startOffset), length: copyRange(proof.length),
-		maximum: maximum, backingMaximum: proof.capacityUpper,
+		backing: proof.Backing, element: proof.Element, startOffset: proof.StartOffset.Min.Int64(),
+		startRange: copyRange(proof.StartOffset), length: copyRange(proof.Length),
+		maximum: maximum, backingMaximum: proof.CapacityUpper,
 	}, true
 }
 
@@ -2348,7 +2350,7 @@ func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types
 	if value.IsNil() {
 		return localSliceMemoryLayoutIR{element: sliceType.Elem(), startRange: exactRange(new(big.Int)), length: exactRange(new(big.Int))}, true
 	}
-	if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.globals); isROSlice && info.Length >= 0 {
+	if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice && info.Length >= 0 {
 		return localSliceMemoryLayoutIR{
 			backing: value.ID, element: sliceType.Elem(), startOffset: 0,
 			startRange: exactRange(new(big.Int)), length: exactRange(big.NewInt(info.Length)),
@@ -2363,13 +2365,13 @@ func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types
 		}, true
 	}
 	proof, ok := dynamicSliceProofForValueIR(value, analysis)
-	if !ok || proof.backing == NoValue || proof.startOffset.min == nil || proof.startOffset.max == nil ||
-		proof.startOffset.min.Sign() < 0 || !proof.startOffset.min.IsInt64() || !proof.startOffset.max.IsInt64() ||
-		proof.length.min == nil || proof.length.max == nil || proof.length.min.Sign() < 0 || !proof.length.max.IsInt64() ||
-		proof.backingEnd.min == nil || proof.backingEnd.max == nil || proof.backingEnd.min.Sign() < 0 || !proof.backingEnd.max.IsInt64() || proof.capacityUpper < 0 {
+	if !ok || proof.Backing == NoValue || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil ||
+		proof.StartOffset.Min.Sign() < 0 || !proof.StartOffset.Min.IsInt64() || !proof.StartOffset.Max.IsInt64() ||
+		proof.Length.Min == nil || proof.Length.Max == nil || proof.Length.Min.Sign() < 0 || !proof.Length.Max.IsInt64() ||
+		proof.BackingEnd.Min == nil || proof.BackingEnd.Max == nil || proof.BackingEnd.Min.Sign() < 0 || !proof.BackingEnd.Max.IsInt64() || proof.CapacityUpper < 0 {
 		return localSliceMemoryLayoutIR{}, false
 	}
-	backing := value.Function.Value(proof.backing)
+	backing := value.Function.Value(proof.Backing)
 	if backing == nil {
 		return localSliceMemoryLayoutIR{}, false
 	}
@@ -2377,19 +2379,19 @@ func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types
 	if layout, static := staticSliceLayoutOfIR(value.Function, backing, make(map[ValueID]bool)); static {
 		backingMaximum = layout.capacity
 	} else if backingProof, bounded := dynamicSliceProofForValueIR(backing, analysis); bounded {
-		backingMaximum = backingProof.capacityUpper
+		backingMaximum = backingProof.CapacityUpper
 	}
-	if backingMaximum < 0 || proof.backingEnd.max.Cmp(big.NewInt(backingMaximum)) > 0 {
+	if backingMaximum < 0 || proof.BackingEnd.Max.Cmp(big.NewInt(backingMaximum)) > 0 {
 		return localSliceMemoryLayoutIR{}, false
 	}
-	maximum := proof.length.max.Int64()
-	if maximum > proof.capacityUpper {
+	maximum := proof.Length.Max.Int64()
+	if maximum > proof.CapacityUpper {
 		return localSliceMemoryLayoutIR{}, false
 	}
 	return localSliceMemoryLayoutIR{
-		backing: proof.backing, element: proof.element, startOffset: proof.startOffset.min.Int64(),
-		startRange: copyRange(proof.startOffset), length: copyRange(proof.length), maximum: maximum,
-		backingMaximum: backingMaximum, dynamicStart: proof.startOffset.min.Cmp(proof.startOffset.max) != 0,
+		backing: proof.Backing, element: proof.Element, startOffset: proof.StartOffset.Min.Int64(),
+		startRange: copyRange(proof.StartOffset), length: copyRange(proof.Length), maximum: maximum,
+		backingMaximum: backingMaximum, dynamicStart: proof.StartOffset.Min.Cmp(proof.StartOffset.Max) != 0,
 	}, true
 }
 
@@ -2406,12 +2408,12 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (loca
 	if !destinationOK {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
-	destinationLayout, destinationOK := copySliceLayoutOfIR(destination, analysis, analysis.sizes)
+	destinationLayout, destinationOK := copySliceLayoutOfIR(destination, analysis, analysis.Sizes)
 	if !destinationOK {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
 	// Reject read-only destinations (e.g. .rodata or unsafe.StringData-derived slices).
-	if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.globals); isRODst {
+	if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.Globals); isRODst {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
 	if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
@@ -2426,7 +2428,7 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (loca
 		// reads the runtime string descriptor directly. The shared semantic
 		// proof still needs a compatible fixed upper bound for the source side,
 		// but no writable backing pointer exists for a Go string.
-		sourceLength := integerRange{min: new(big.Int), max: big.NewInt(maximum)}
+		sourceLength := integerRange{Min: new(big.Int), Max: big.NewInt(maximum)}
 		if exact, known := exactStringLength(source); known {
 			sourceLength = exactRange(big.NewInt(exact))
 		}
@@ -2440,7 +2442,7 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (loca
 	if !sourceOK || !types.Identical(types.Unalias(destinationType.Elem()), types.Unalias(sourceType.Elem())) {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
-	sourceLayout, sourceOK := copySliceLayoutOfIR(source, analysis, analysis.sizes)
+	sourceLayout, sourceOK := copySliceLayoutOfIR(source, analysis, analysis.Sizes)
 	if !destinationOK || !sourceOK || !types.Identical(types.Unalias(destinationLayout.element), types.Unalias(sourceLayout.element)) {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
@@ -2805,7 +2807,7 @@ func (b *backend) lowerBuiltinClearIR(call *InstructionIR) error {
 	if layout.maximum > math.MaxInt32 {
 		return FormatError("built-in clear exceeds the bounded unroll limit")
 	}
-	exactLength := layout.length.min.Cmp(layout.length.max) == 0
+	exactLength := layout.length.Min.Cmp(layout.length.Max) == 0
 	if err := b.loadIR(value.ID, asm.R1); err != nil {
 		return err
 	}
@@ -3409,8 +3411,8 @@ func (b *backend) loadIR(value ValueID, register asm.Register) error {
 		return nil
 	}
 	if b.goMaps != nil && b.goMaps.persistent != nil {
-		if global := b.goMaps.persistent.globalForValueIR(b.irFunction, value); global != nil {
-			isInnerMapResult := irValue.Def != nil && b.mapResources[global.Name].innerMap != nil
+		if global := b.goMaps.persistent.GlobalForValueIR(b.irFunction, value); global != nil {
+			isInnerMapResult := irValue.Def != nil && b.mapResources[global.Name].InnerMap != nil
 			if !isInnerMapResult {
 				if _, isMapVal := mapResourceType(irValue.Type, b.packagePath); isMapVal || mapParameterType(irValue.Type) || isChannelType(irValue.Type) {
 					b.emit(asm.Mov.Imm(register, 0))
@@ -3420,13 +3422,13 @@ func (b *backend) loadIR(value ValueID, register asm.Register) error {
 		}
 	}
 	if isChannelType(irValue.Type) && b.channels != nil {
-		resolution := b.channels.resolveIR(b.irFunction, value)
-		if resolution.ok {
+		resolution := b.channels.ResolveIR(b.irFunction, value)
+		if resolution.Ok {
 			var identity int64
-			if resolution.resource != nil {
-				identity = int64(resolution.resource.identity)
-			} else if resolution.local != nil {
-				identity = int64(resolution.local.identity)
+			if resolution.Resource != nil {
+				identity = int64(resolution.Resource.Identity)
+			} else if resolution.Local != nil {
+				identity = int64(resolution.Local.Identity)
 			}
 			b.emit(asm.LoadImm(register, identity, asm.DWord))
 			return nil
@@ -3768,7 +3770,7 @@ func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (i
 	if analysis == nil {
 		return 0, FormatError("unsafe.Add pointer has no local provenance proof")
 	}
-	state, ok := analysis.stateBeforeIR[call]
+	state, ok := analysis.StateBeforeIR[call]
 	if !ok {
 		return 0, FormatError("unsafe.Add pointer has no flow state at the call")
 	}
@@ -3789,11 +3791,11 @@ func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (i
 		return delta, nil
 	}
 	deltaRange := rangeOfValueIR(call.Block.Function, deltaValue.ID, state)
-	if deltaRange.min == nil || deltaRange.max == nil || !deltaRange.min.IsInt64() || !deltaRange.max.IsInt64() {
+	if deltaRange.Min == nil || deltaRange.Max == nil || !deltaRange.Min.IsInt64() || !deltaRange.Max.IsInt64() {
 		return 0, FormatError("unsafe.Add offset must be a representable integer constant or proven bounded offset")
 	}
 	if prov.Region != regionPacket {
-		if prov.MinOff+deltaRange.min.Int64() < 0 || prov.MaxOff+deltaRange.max.Int64() > prov.MaxExtent {
+		if prov.MinOff+deltaRange.Min.Int64() < 0 || prov.MaxOff+deltaRange.Max.Int64() > prov.MaxExtent {
 			return 0, FormatError("unsafe.Add offset must be a representable integer constant or proven bounded offset")
 		}
 	}
@@ -3813,33 +3815,33 @@ func unsafeAddPointerFactIR(call *InstructionIR, analysis *functionAnalysis) (po
 	if baseValue == nil || deltaValue == nil || !isUnsafePointerType(baseValue.Type) || !isUnsafePointerType(call.Type) || !isInteger(deltaValue.Type) {
 		return pointerFactIR{}, false
 	}
-	state, hasState := analysis.stateBeforeIR[call]
+	state, hasState := analysis.StateBeforeIR[call]
 	if !hasState {
 		return pointerFactIR{}, false
 	}
 	deltaRange := rangeOfValueIR(function, deltaValue.ID, state)
-	if deltaRange.min == nil || deltaRange.max == nil || !deltaRange.min.IsInt64() || !deltaRange.max.IsInt64() {
+	if deltaRange.Min == nil || deltaRange.Max == nil || !deltaRange.Min.IsInt64() || !deltaRange.Max.IsInt64() {
 		return pointerFactIR{}, false
 	}
 	pointer, ok := localStackPointerFactIR(baseValue, call, analysis, make(map[ValueID]bool))
 	if !ok {
-		pointer, ok = analysis.pointerAtIR(baseValue, call)
+		pointer, ok = analysis.PointerAtIR(baseValue, call)
 	}
-	if !ok || !isAddressablePointerKind(pointer.kind) || pointer.allocationExtent <= 0 ||
-		pointer.offset.min == nil || pointer.offset.max == nil {
+	if !ok || !isAddressablePointerKind(pointer.Kind) || pointer.AllocationExtent <= 0 ||
+		pointer.Offset.Min == nil || pointer.Offset.Max == nil {
 		return pointerFactIR{}, false
 	}
-	newMin := new(big.Int).Add(pointer.offset.min, deltaRange.min)
-	newMax := new(big.Int).Add(pointer.offset.max, deltaRange.max)
-	if newMin.Sign() < 0 || newMax.Cmp(big.NewInt(pointer.allocationExtent)) > 0 || !newMin.IsInt64() || !newMax.IsInt64() {
+	newMin := new(big.Int).Add(pointer.Offset.Min, deltaRange.Min)
+	newMax := new(big.Int).Add(pointer.Offset.Max, deltaRange.Max)
+	if newMin.Sign() < 0 || newMax.Cmp(big.NewInt(pointer.AllocationExtent)) > 0 || !newMin.IsInt64() || !newMax.IsInt64() {
 		return pointerFactIR{}, false
 	}
-	pointer.offset = integerRange{min: newMin, max: newMax}
-	pointer.extent = pointer.allocationExtent - newMin.Int64()
-	if deltaRange.min.Cmp(deltaRange.max) == 0 {
-		pointer.alignment = gcd(pointer.alignment, int(new(big.Int).Abs(deltaRange.min).Int64()))
+	pointer.Offset = integerRange{Min: newMin, Max: newMax}
+	pointer.Extent = pointer.AllocationExtent - newMin.Int64()
+	if deltaRange.Min.Cmp(deltaRange.Max) == 0 {
+		pointer.Alignment = gcd(pointer.Alignment, int(new(big.Int).Abs(deltaRange.Min).Int64()))
 	} else {
-		pointer.alignment = 1
+		pointer.Alignment = 1
 	}
 	return pointer, true
 }
@@ -3874,8 +3876,8 @@ func validateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) 
 		}
 		return FormatError("unsafe.Slice requires a live local pointer and a length within its allocation")
 	}
-	analysis.dynamicSliceBoundsIR[call] = proof
-	if isAddressablePointerKind(pointerFact.kind) {
+	analysis.DynamicSliceBoundsIR[call] = proof
+	if isAddressablePointerKind(pointerFact.Kind) {
 		rememberPointerFactAfterIR(call, call.ID, pointerFact, analysis)
 	}
 	if result := function.Value(call.ID); result != nil {
@@ -3902,7 +3904,7 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 	if !ok || !types.Identical(types.Unalias(sliceType.Elem()), types.Unalias(pointerType.Elem())) {
 		return dynamicSliceProofIR{}, pointerFactIR{}, false
 	}
-	stride := analysis.sizes.Sizeof(sliceType.Elem())
+	stride := analysis.Sizes.Sizeof(sliceType.Elem())
 	if stride <= 0 {
 		return dynamicSliceProofIR{}, pointerFactIR{}, false
 	}
@@ -3912,20 +3914,20 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 			return dynamicSliceProofIR{}, pointerFactIR{}, false
 		}
 		lengthRange = exactRange(big.NewInt(length))
-	} else if state, hasState := analysis.stateBeforeIR[call]; hasState {
+	} else if state, hasState := analysis.StateBeforeIR[call]; hasState {
 		r := rangeOfValueIR(function, lengthValue.ID, state)
-		if r.min == nil || r.max == nil || r.min.Sign() < 0 || !r.max.IsInt64() || r.max.Int64() > maxScratchpadValueSize/stride {
+		if r.Min == nil || r.Max == nil || r.Min.Sign() < 0 || !r.Max.IsInt64() || r.Max.Int64() > maxScratchpadValueSize/stride {
 			return dynamicSliceProofIR{}, pointerFactIR{}, false
 		}
 		lengthRange = r
 	} else {
 		return dynamicSliceProofIR{}, pointerFactIR{}, false
 	}
-	maxLen := lengthRange.max.Int64()
+	maxLen := lengthRange.Max.Int64()
 	proof := dynamicSliceProofIR{
-		backing: pointerValue.ID, element: sliceType.Elem(),
-		low: exactRange(new(big.Int)), length: copyRange(lengthRange), capacity: copyRange(lengthRange),
-		capacityUpper: maxLen, startOffset: exactRange(new(big.Int)), backingEnd: copyRange(lengthRange),
+		Backing: pointerValue.ID, Element: sliceType.Elem(),
+		Low: exactRange(new(big.Int)), Length: copyRange(lengthRange), Capacity: copyRange(lengthRange),
+		CapacityUpper: maxLen, StartOffset: exactRange(new(big.Int)), BackingEnd: copyRange(lengthRange),
 	}
 	if pointerValue.IsNil() {
 		return proof, pointerFactIR{}, maxLen == 0
@@ -3942,15 +3944,15 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 	}
 	pointer, ok := localStackPointerFactIR(pointerValue, call, analysis, make(map[ValueID]bool))
 	if !ok {
-		pointer, ok = analysis.pointerAtIR(pointerValue, call)
+		pointer, ok = analysis.PointerAtIR(pointerValue, call)
 	}
-	if ok && isAddressablePointerKind(pointer.kind) {
-		if maxLen > 0 && pointer.alignment > 0 && pointer.alignment < int(analysis.sizes.Alignof(sliceType.Elem())) {
+	if ok && isAddressablePointerKind(pointer.Kind) {
+		if maxLen > 0 && pointer.Alignment > 0 && pointer.Alignment < int(analysis.Sizes.Alignof(sliceType.Elem())) {
 			return dynamicSliceProofIR{}, pointerFactIR{}, false
 		}
-		pointer.extent = byteLength
-		pointer.readOnly = pointer.readOnly || prov.ReadOnly
-		pointer.alignment = gcd(pointer.alignment, int(analysis.sizes.Alignof(sliceType.Elem())))
+		pointer.Extent = byteLength
+		pointer.ReadOnly = pointer.ReadOnly || prov.ReadOnly
+		pointer.Alignment = gcd(pointer.Alignment, int(analysis.Sizes.Alignof(sliceType.Elem())))
 		return proof, pointer, true
 	}
 	// Rodata / StringData / Packet provenance without a stack pointerFactIR:
@@ -3960,13 +3962,13 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 			kind = pointerStack
 		}
 		fact := pointerFactIR{
-			kind:             kind,
-			origin:           pointerValue.ID,
-			offset:           integerRange{min: big.NewInt(prov.MinOff), max: big.NewInt(prov.MaxOff)},
-			extent:           byteLength,
-			allocationExtent: prov.MaxExtent,
-			alignment:        int(analysis.sizes.Alignof(sliceType.Elem())),
-			readOnly:         prov.ReadOnly,
+			Kind:             kind,
+			Origin:           pointerValue.ID,
+			Offset:           integerRange{Min: big.NewInt(prov.MinOff), Max: big.NewInt(prov.MaxOff)},
+			Extent:           byteLength,
+			AllocationExtent: prov.MaxExtent,
+			Alignment:        int(analysis.Sizes.Alignof(sliceType.Elem())),
+			ReadOnly:         prov.ReadOnly,
 		}
 		return proof, fact, true
 	}
@@ -3999,39 +4001,39 @@ func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalys
 	if analysis == nil {
 		return FormatError("unsafe.SliceData slice has no local backing proof")
 	}
-	if _, stateOK := analysis.stateBeforeIR[call]; !stateOK {
+	if _, stateOK := analysis.StateBeforeIR[call]; !stateOK {
 		return FormatError("unsafe.SliceData slice has no flow state at the call")
 	}
 	if allUsersAreUnsafeStringIR(call) && isByteSliceType(source.Type) {
 		if _, bounded := boundedByteSliceLengthIR(source, analysis, make(map[*ValueIR]bool)); bounded && byteSliceBackingIsProven(source, analysis) {
-			if ptr, ok := analysis.pointerAtIR(source, call); ok {
+			if ptr, ok := analysis.PointerAtIR(source, call); ok {
 				rememberPointerFactAfterIR(call, call.ID, ptr, analysis)
 			}
 			return nil
 		}
 	}
 	proof, ok := dynamicSliceProofForValueIR(source, analysis)
-	if !ok || proof.capacity.min == nil || proof.capacity.min.Sign() <= 0 || proof.capacityUpper <= 0 {
+	if !ok || proof.Capacity.Min == nil || proof.Capacity.Min.Sign() <= 0 || proof.CapacityUpper <= 0 {
 		return FormatError("unsafe.SliceData requires a proven positive slice capacity")
 	}
-	elementSize := analysis.sizes.Sizeof(slice.Elem())
+	elementSize := analysis.Sizes.Sizeof(slice.Elem())
 	if elementSize <= 0 || elementSize > maxStackBytes {
 		return FormatError("unsafe.SliceData element has no supported positive size")
 	}
 	pointerFact, ok := localStackPointerFactIR(source, call, analysis, make(map[ValueID]bool))
-	if !ok || !isAddressablePointerKind(pointerFact.kind) ||
-		pointerFact.offset.min == nil || pointerFact.offset.max == nil || pointerFact.offset.min.Sign() < 0 ||
-		pointerFact.extent < elementSize || pointerFact.allocationExtent <= 0 ||
-		new(big.Int).Add(pointerFact.offset.max, big.NewInt(elementSize)).Cmp(big.NewInt(pointerFact.allocationExtent)) > 0 {
+	if !ok || !isAddressablePointerKind(pointerFact.Kind) ||
+		pointerFact.Offset.Min == nil || pointerFact.Offset.Max == nil || pointerFact.Offset.Min.Sign() < 0 ||
+		pointerFact.Extent < elementSize || pointerFact.AllocationExtent <= 0 ||
+		new(big.Int).Add(pointerFact.Offset.Max, big.NewInt(elementSize)).Cmp(big.NewInt(pointerFact.AllocationExtent)) > 0 {
 		if prov := provenanceForValueIR(source, call, analysis); canReadProvenance(prov, elementSize) {
 			fact := pointerFactIR{
-				kind:             pointerGlobalData,
-				origin:           source.ID,
-				offset:           integerRange{min: big.NewInt(prov.MinOff), max: big.NewInt(prov.MaxOff)},
-				extent:           prov.MaxExtent - prov.MinOff,
-				allocationExtent: prov.MaxExtent,
-				alignment:        int(analysis.sizes.Alignof(slice.Elem())),
-				readOnly:         prov.ReadOnly,
+				Kind:             pointerGlobalData,
+				Origin:           source.ID,
+				Offset:           integerRange{Min: big.NewInt(prov.MinOff), Max: big.NewInt(prov.MaxOff)},
+				Extent:           prov.MaxExtent - prov.MinOff,
+				AllocationExtent: prov.MaxExtent,
+				Alignment:        int(analysis.Sizes.Alignof(slice.Elem())),
+				ReadOnly:         prov.ReadOnly,
 			}
 			rememberPointerFactAfterIR(call, call.ID, fact, analysis)
 			return nil
@@ -4060,13 +4062,13 @@ func validateUnsafeStringDataCallIR(call *InstructionIR, analysis *functionAnaly
 	}
 	if analysis != nil {
 		fact := pointerFactIR{
-			kind:             pointerGlobalData,
-			origin:           src.ID,
-			offset:           exactRange(new(big.Int)),
-			extent:           maxLen,
-			allocationExtent: maxLen,
-			alignment:        1,
-			readOnly:         true,
+			Kind:             pointerGlobalData,
+			Origin:           src.ID,
+			Offset:           exactRange(new(big.Int)),
+			Extent:           maxLen,
+			AllocationExtent: maxLen,
+			Alignment:        1,
+			ReadOnly:         true,
 		}
 		rememberPointerFactAfterIR(call, call.ID, fact, analysis)
 	}
@@ -4110,12 +4112,12 @@ func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis)
 	if prov.Region == regionUnknown || prov.Region == regionNull {
 		return FormatError("unsafe.String requires a pointer with proven memory backing")
 	}
-	if state, ok := analysis.stateBeforeIR[call]; ok {
+	if state, ok := analysis.StateBeforeIR[call]; ok {
 		lenRange := rangeOfValueIR(fn, length.ID, state)
-		if lenRange.min == nil || lenRange.max == nil || lenRange.min.Sign() < 0 || !lenRange.max.IsInt64() {
+		if lenRange.Min == nil || lenRange.Max == nil || lenRange.Min.Sign() < 0 || !lenRange.Max.IsInt64() {
 			return FormatError("unsafe.String requires a non-negative bounded length")
 		}
-		if prov.Region != regionPacket && prov.MaxOff+lenRange.max.Int64() > prov.MaxExtent {
+		if prov.Region != regionPacket && prov.MaxOff+lenRange.Max.Int64() > prov.MaxExtent {
 			return FormatError("unsafe.String length exceeds pointer backing extent")
 		}
 	}
@@ -4304,16 +4306,16 @@ func packetLengthIsTotalForContext(kind ebpf.ProgramType) bool {
 }
 
 // packetProofsIR snapshots the canonical MIR keyed packet caches.
-func (a *functionAnalysis) packetProofsIR(function *FunctionIR) packetPlanIR {
+func analysisPacketProofsIR(a *functionAnalysis, function *FunctionIR) packetPlanIR {
 	if a == nil || function == nil {
 		return packetPlanIR{views: make(map[ValueID]packetViewIR), guards: make(map[*InstructionIR]packetGuardIR)}
 	}
 	plan := packetPlanIR{views: make(map[ValueID]packetViewIR), guards: make(map[*InstructionIR]packetGuardIR)}
-	for id, view := range a.packetsIR {
-		plan.views[id] = view
+	for id, view := range a.PacketsIR {
+		plan.views[id] = packetViewIR{root: view.Root, region: view.Region, start: view.Start, end: view.End}
 	}
-	for branch, guard := range a.packetGuardsIR {
-		plan.guards[branch] = guard
+	for branch, guard := range a.PacketGuardsIR {
+		plan.guards[branch] = packetGuardIR{root: guard.Root, size: guard.Size, success: guard.Success}
 	}
 	return plan
 }
@@ -4425,23 +4427,29 @@ func unwrapEmbeddedContextArgIR(function *FunctionIR, value *ValueIR, packagePat
 // planPacketsIR is the compatibility adapter used by analysis owners that
 // still keep packet state on functionAnalysis. New IR owners can call
 // planPacketProofsIR directly and retain the returned IR keyed proof plan.
-func (a *functionAnalysis) planPacketsIR(function *FunctionIR, contract programContract, entry bool, fset *token.FileSet) error {
+func analysisPlanPacketsIR(a *functionAnalysis, function *FunctionIR, contract programContract, entry bool, fset *token.FileSet) error {
 	if function == nil {
 		return FormatError("packet planning requires a translated function")
 	}
-	localPackets := a.packetProofsIR(function).views
-	packetArguments := make(map[ValueID]bool, len(a.packetArgumentsIR))
-	for parameter := range a.packetArgumentsIR {
+	localPackets := analysisPacketProofsIR(a, function).views
+	packetArguments := make(map[ValueID]bool, len(a.PacketArgumentsIR))
+	for parameter := range a.PacketArgumentsIR {
 		if parameter != nil {
 			packetArguments[parameter.ID] = true
 		}
 	}
-	plan, err := planPacketProofsIR(function, localPackets, packetArguments, a.packagePath, contract, entry, fset)
+	plan, err := planPacketProofsIR(function, localPackets, packetArguments, a.PackagePath, contract, entry, fset)
 	if err != nil {
 		return err
 	}
-	a.packetsIR = plan.views
-	a.packetGuardsIR = plan.guards
+	a.PacketsIR = make(map[ValueID]check.PacketView, len(plan.views))
+	for id, view := range plan.views {
+		a.PacketsIR[id] = check.PacketView{Root: view.root, Region: view.region, Start: view.start, End: view.end}
+	}
+	a.PacketGuardsIR = make(map[*InstructionIR]check.PacketGuard, len(plan.guards))
+	for branch, guard := range plan.guards {
+		a.PacketGuardsIR[branch] = check.PacketGuard{Root: guard.root, Size: guard.size, Success: guard.success}
+	}
 	return nil
 }
 
@@ -4666,68 +4674,68 @@ func (b *backend) loadNetfilterSKB(reg asm.Register) {
 	b.emitCoreFieldLoad(reg, reg, netfilterContextBTF, 0, asm.DWord)
 }
 
-func (a *functionAnalysis) packetViewForIR(id ValueID) (packetViewIR, bool) {
-	if a == nil || a.irFunction == nil {
+func analysisPacketViewForIR(a *functionAnalysis, id ValueID) (packetViewIR, bool) {
+	if a == nil || a.IrFunction == nil {
 		return packetViewIR{}, false
 	}
-	return a.packetProofsIR(a.irFunction).viewIR(id)
+	return analysisPacketProofsIR(a, a.IrFunction).viewIR(id)
 }
 
-func (a *functionAnalysis) packetGuardForInstructionIR(branch *InstructionIR) (packetGuardIR, bool) {
-	if a == nil || a.irFunction == nil || branch == nil {
+func analysisPacketGuardForInstructionIR(a *functionAnalysis, branch *InstructionIR) (packetGuardIR, bool) {
+	if a == nil || a.IrFunction == nil || branch == nil {
 		return packetGuardIR{}, false
 	}
-	return packetGuardForFunctionIR(branch, a.irFunction, a.packetProofsIR(a.irFunction).views)
+	return packetGuardForFunctionIR(branch, a.IrFunction, analysisPacketProofsIR(a, a.IrFunction).views)
 }
 
-func (a *functionAnalysis) packetInstructionIR(instruction *InstructionIR) bool {
+func analysisPacketInstructionIR(a *functionAnalysis, instruction *InstructionIR) bool {
 	if instruction == nil {
 		return false
 	}
 	switch instruction.Operation {
 	case IROpIf:
-		_, ok := a.packetGuardForInstructionIR(instruction)
+		_, ok := analysisPacketGuardForInstructionIR(a, instruction)
 		return ok
 	case IROpStore:
 		if len(instruction.Args) != 0 {
-			_, ok := a.packetViewForIR(instruction.Args[0])
+			_, ok := analysisPacketViewForIR(a, instruction.Args[0])
 			return ok
 		}
 	case IROpUnOp:
 		if len(instruction.Args) != 0 {
-			_, ok := a.packetViewForIR(instruction.Args[0])
+			_, ok := analysisPacketViewForIR(a, instruction.Args[0])
 			return ok
 		}
 	case IROpCall:
-		if _, ok := a.packetViewForIR(instruction.ID); ok {
+		if _, ok := analysisPacketViewForIR(a, instruction.ID); ok {
 			return true
 		}
 		if instruction.Call != nil && instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
-			_, ok := a.packetViewForIR(instruction.Call.Args[0])
+			_, ok := analysisPacketViewForIR(a, instruction.Call.Args[0])
 			return ok
 		}
 	}
-	_, ok := a.packetViewForIR(instruction.ID)
+	_, ok := analysisPacketViewForIR(a, instruction.ID)
 	return ok
 }
 
-func (a *functionAnalysis) fusedPacketCheckIR(id ValueID) bool {
-	if a == nil || a.irFunction == nil {
+func analysisFusedPacketCheckIR(a *functionAnalysis, id ValueID) bool {
+	if a == nil || a.IrFunction == nil {
 		return false
 	}
-	value := a.irFunction.Value(id)
+	value := a.IrFunction.Value(id)
 	if value == nil || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil ||
 		value.Def.Call.Builtin != "len" || len(value.Def.Call.Args) != 1 || len(value.Users) != 1 {
 		return false
 	}
-	if _, packetView := a.packetViewForIR(value.Def.Call.Args[0]); !packetView {
+	if _, packetView := analysisPacketViewForIR(a, value.Def.Call.Args[0]); !packetView {
 		return false
 	}
 	branch := value.Users[0]
 	if branch.Operation != IROpIf {
 		return false
 	}
-	_, ok := a.packetGuardForInstructionIR(branch)
+	_, ok := analysisPacketGuardForInstructionIR(a, branch)
 	return ok
 }
 
@@ -4777,7 +4785,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 	a := b.analysis
 	switch instruction.Operation {
 	case IROpIf:
-		if guard, ok := a.packetGuardForInstructionIR(instruction); ok && !packetLengthIsTotalForContext(b.contract.kind) {
+		if guard, ok := analysisPacketGuardForInstructionIR(a, instruction); ok && !packetLengthIsTotalForContext(b.contract.kind) {
 			b.lowerPacketGuardIR(instruction, guard)
 		}
 		return
@@ -4793,14 +4801,14 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 		}
 		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.Byte))
 	case IROpCall:
-		if _, isPacketData := a.packetViewForIR(instruction.ID); isPacketData && b.contract.kind == ebpf.SocketFilter {
+		if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData && b.contract.kind == ebpf.SocketFilter {
 			// Socket filters may read __sk_buff.len but the verifier rejects
 			// direct access to __sk_buff.data/data_end.
 			return
-		} else if _, isPacketData := a.packetViewForIR(instruction.ID); isPacketData && b.contract.contextClass == contextNetfilter {
+		} else if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData && b.contract.contextClass == contextNetfilter {
 			b.loadNetfilterSKB(asm.R0)
 			b.emitCoreFieldLoad(asm.R0, asm.R0, netfilterPacketProjection.Root, 2, asm.DWord)
-		} else if _, isPacketData := a.packetViewForIR(instruction.ID); isPacketData {
+		} else if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData {
 			layout := b.packetLayout()
 			if !layout.hasDirectData {
 				return
@@ -4809,13 +4817,13 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 		} else {
 			// A packet length used only by its guard is emitted as part of the
 			// guard sequence, keeping the same fused verifier proof.
-			if a.fusedPacketCheckIR(instruction.ID) && !packetLengthIsTotalForContext(b.contract.kind) {
+			if analysisFusedPacketCheckIR(a, instruction.ID) && !packetLengthIsTotalForContext(b.contract.kind) {
 				return
 			}
 			if instruction.Call == nil || len(instruction.Call.Args) == 0 {
 				return
 			}
-			view, ok := a.packetViewForIR(instruction.Call.Args[0])
+			view, ok := analysisPacketViewForIR(a, instruction.Call.Args[0])
 			if !ok {
 				return
 			}
@@ -4836,7 +4844,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 			}
 		}
 	default:
-		view, ok := a.packetViewForIR(instruction.ID)
+		view, ok := analysisPacketViewForIR(a, instruction.ID)
 		if !ok || b.loadIR(view.root, asm.R0) != nil {
 			return
 		}
@@ -4932,11 +4940,11 @@ func specializePacketParametersIR(functions []*FunctionIR, analyses map[*Functio
 		if callee == nil {
 			continue
 		}
-		if callee.packetsIR == nil {
-			callee.packetsIR = make(map[ValueID]packetViewIR)
+		if callee.PacketsIR == nil {
+			callee.PacketsIR = make(map[ValueID]check.PacketView)
 		}
-		callee.packetsIR[plan.parameter.ID] = packetViewIR{
-			root: plan.parameter.ID, region: plan.region, end: -1,
+		callee.PacketsIR[plan.parameter.ID] = check.PacketView{
+			Root: plan.parameter.ID, Region: plan.region, End: -1,
 		}
 		for _, argument := range plan.arguments {
 			if argument == nil || argument.Function == nil {
@@ -4946,10 +4954,10 @@ func specializePacketParametersIR(functions []*FunctionIR, analyses map[*Functio
 			if caller == nil {
 				continue
 			}
-			if caller.packetArgumentsIR == nil {
-				caller.packetArgumentsIR = make(map[*ValueIR]bool)
+			if caller.PacketArgumentsIR == nil {
+				caller.PacketArgumentsIR = make(map[*ValueIR]bool)
 			}
-			caller.packetArgumentsIR[plan.parameter] = true
+			caller.PacketArgumentsIR[plan.parameter] = true
 		}
 	}
 	return plans, nil
@@ -4971,11 +4979,11 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 	if fn == nil && at != nil && at.Block != nil {
 		fn = at.Block.Function
 	}
-	if _, isPkt := analysis.packetViewForIR(value.ID); isPkt {
+	if _, isPkt := analysisPacketViewForIR(analysis, value.ID); isPkt {
 		return memProvenance{Region: regionPacket, AllocID: int(value.ID)}
 	}
-	if fn != nil && analysis.globals != nil {
-		if _, info, isRO := rodataSliceGlobalForValueIR(fn, value, analysis.globals); isRO {
+	if fn != nil && analysis.Globals != nil {
+		if _, info, isRO := rodataSliceGlobalForValueIR(fn, value, analysis.Globals); isRO {
 			return memProvenance{
 				Region:    regionRodata,
 				AllocID:   int(value.ID),
@@ -5046,11 +5054,11 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 							return baseProv
 						}
 						if at != nil {
-							if state, ok := analysis.stateBeforeIR[at]; ok {
+							if state, ok := analysis.StateBeforeIR[at]; ok {
 								dr := rangeOfValueIR(fn, value.Def.Call.Args[1], state)
-								if dr.min != nil && dr.max != nil && dr.min.IsInt64() && dr.max.IsInt64() {
-									baseProv.MinOff += dr.min.Int64()
-									baseProv.MaxOff += dr.max.Int64()
+								if dr.Min != nil && dr.Max != nil && dr.Min.IsInt64() && dr.Max.IsInt64() {
+									baseProv.MinOff += dr.Min.Int64()
+									baseProv.MaxOff += dr.Max.Int64()
 									return baseProv
 								}
 							}
@@ -5059,14 +5067,14 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				}
 			}
 		case IROpFieldAddr:
-			if len(value.Def.Args) == 1 && fn != nil && analysis.sizes != nil {
+			if len(value.Def.Args) == 1 && fn != nil && analysis.Sizes != nil {
 				baseVal := fn.Value(value.Def.Args[0])
 				baseProv := provenanceForValueSeenIR(baseVal, at, analysis, seen)
 				if baseProv.Region != regionUnknown && baseProv.Region != regionNull && baseVal != nil {
 					if ptr, ok := types.Unalias(baseVal.Type).Underlying().(*types.Pointer); ok {
 						if st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok &&
 							value.Def.FieldIdx >= 0 && value.Def.FieldIdx < st.NumFields() {
-							off := structOffsets(st, analysis.sizes)[value.Def.FieldIdx]
+							off := structOffsets(st, analysis.Sizes)[value.Def.FieldIdx]
 							baseProv.MinOff += off
 							baseProv.MaxOff += off
 							return baseProv
@@ -5075,7 +5083,7 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				}
 			}
 		case IROpIndexAddr:
-			if len(value.Def.Args) == 2 && fn != nil && analysis.sizes != nil {
+			if len(value.Def.Args) == 2 && fn != nil && analysis.Sizes != nil {
 				baseVal := fn.Value(value.Def.Args[0])
 				baseProv := provenanceForValueSeenIR(baseVal, at, analysis, seen)
 				if baseProv.Region != regionUnknown && baseProv.Region != regionNull && baseVal != nil {
@@ -5091,10 +5099,10 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 						elem = u.Elem()
 					}
 					if elem != nil {
-						stride := typeSizeof(elem, analysis.sizes)
-						if ir, ok := analysis.indexRangesIR[value.Def]; ok && ir.min != nil && ir.max != nil && ir.min.IsInt64() && ir.max.IsInt64() {
-							baseProv.MinOff += ir.min.Int64() * stride
-							baseProv.MaxOff += ir.max.Int64() * stride
+						stride := typeSizeof(elem, analysis.Sizes)
+						if ir, ok := analysis.IndexRangesIR[value.Def]; ok && ir.Min != nil && ir.Max != nil && ir.Min.IsInt64() && ir.Max.IsInt64() {
+							baseProv.MinOff += ir.Min.Int64() * stride
+							baseProv.MaxOff += ir.Max.Int64() * stride
 							return baseProv
 						}
 						if c, ok := constantInt64IR(fn, value.Def.Args[1]); ok && c >= 0 {
@@ -5109,11 +5117,11 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 			if len(value.Def.Args) >= 1 && fn != nil {
 				baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Args[0]), at, analysis, seen)
 				if baseProv.Region != regionUnknown && baseProv.Region != regionNull {
-					if proof, ok := analysis.dynamicSliceBoundsIR[value.Def]; ok && proof.element != nil && analysis.sizes != nil {
-						stride := typeSizeof(proof.element, analysis.sizes)
-						if proof.low.min != nil && proof.low.max != nil && proof.low.min.IsInt64() && proof.low.max.IsInt64() {
-							baseProv.MinOff += proof.low.min.Int64() * stride
-							baseProv.MaxOff += proof.low.max.Int64() * stride
+					if proof, ok := analysis.DynamicSliceBoundsIR[value.Def]; ok && proof.Element != nil && analysis.Sizes != nil {
+						stride := typeSizeof(proof.Element, analysis.Sizes)
+						if proof.Low.Min != nil && proof.Low.Max != nil && proof.Low.Min.IsInt64() && proof.Low.Max.IsInt64() {
+							baseProv.MinOff += proof.Low.Min.Int64() * stride
+							baseProv.MaxOff += proof.Low.Max.Int64() * stride
 						}
 					}
 					return baseProv
@@ -5122,33 +5130,33 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 		}
 	}
 	if at != nil {
-		if ptr, ok := analysis.pointerAtIR(value, at); ok && !ptr.invalidated {
+		if ptr, ok := analysis.PointerAtIR(value, at); ok && !ptr.Invalidated {
 			return provenanceFromPointerFactIR(ptr, analysis)
 		}
-		if ptr, ok := localStackPointerFactIR(value, at, analysis, make(map[ValueID]bool)); ok && !ptr.invalidated {
+		if ptr, ok := localStackPointerFactIR(value, at, analysis, make(map[ValueID]bool)); ok && !ptr.Invalidated {
 			return provenanceFromPointerFactIR(ptr, analysis)
 		}
 	}
 	if isSliceType(value.Type) {
-		if proof, ok := dynamicSliceProofForValueSeenIR(value, analysis, make(map[ValueID]bool)); ok && proof.element != nil && analysis.sizes != nil && proof.capacityUpper >= 0 {
-			stride := typeSizeof(proof.element, analysis.sizes)
+		if proof, ok := dynamicSliceProofForValueSeenIR(value, analysis, make(map[ValueID]bool)); ok && proof.Element != nil && analysis.Sizes != nil && proof.CapacityUpper >= 0 {
+			stride := typeSizeof(proof.Element, analysis.Sizes)
 			if stride <= 0 {
-				if isStringType(proof.element) {
+				if isStringType(proof.Element) {
 					stride = 16
-				} else if isByteSliceType(proof.element) {
+				} else if isByteSliceType(proof.Element) {
 					stride = 24
 				}
 			}
-			extent := proof.capacityUpper * stride
-			if proof.backing != NoValue && proof.backing != value.ID && fn != nil {
-				backProv := provenanceForValueSeenIR(fn.Value(proof.backing), at, analysis, seen)
+			extent := proof.CapacityUpper * stride
+			if proof.Backing != NoValue && proof.Backing != value.ID && fn != nil {
+				backProv := provenanceForValueSeenIR(fn.Value(proof.Backing), at, analysis, seen)
 				if backProv.Region != regionUnknown {
 					return backProv
 				}
 			}
 			return memProvenance{
 				Region:    regionScratch,
-				AllocID:   int(proof.backing),
+				AllocID:   int(proof.Backing),
 				MinOff:    0,
 				MaxOff:    0,
 				MaxExtent: extent,
@@ -5159,39 +5167,39 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 }
 
 func provenanceFromPointerFactIR(ptr pointerFactIR, analysis *functionAnalysis) memProvenance {
-	if ptr.invalidated {
+	if ptr.Invalidated {
 		return memProvenance{Region: regionUnknown}
 	}
 	prov := memProvenance{
-		AllocID:   int(ptr.allocation),
-		MaxExtent: ptr.allocationExtent,
-		ReadOnly:  ptr.readOnly,
+		AllocID:   int(ptr.Allocation),
+		MaxExtent: ptr.AllocationExtent,
+		ReadOnly:  ptr.ReadOnly,
 	}
 	if prov.AllocID == 0 {
-		prov.AllocID = int(ptr.origin)
+		prov.AllocID = int(ptr.Origin)
 	}
-	if ptr.offset.min != nil && ptr.offset.min.IsInt64() {
-		prov.MinOff = ptr.offset.min.Int64()
+	if ptr.Offset.Min != nil && ptr.Offset.Min.IsInt64() {
+		prov.MinOff = ptr.Offset.Min.Int64()
 	}
-	if ptr.offset.max != nil && ptr.offset.max.IsInt64() {
-		prov.MaxOff = ptr.offset.max.Int64()
+	if ptr.Offset.Max != nil && ptr.Offset.Max.IsInt64() {
+		prov.MaxOff = ptr.Offset.Max.Int64()
 	}
-	switch ptr.kind {
+	switch ptr.Kind {
 	case pointerStack:
-		if ptr.isScratch {
+		if ptr.IsScratch {
 			prov.Region = regionScratch
 		} else {
 			prov.Region = regionStack
 		}
 	case pointerGlobalData:
 		prov.Region = regionData
-		if ptr.global != nil && analysis != nil && analysis.globals != nil {
-			if loc, found := analysis.globals.Address(ptr.global); found && strings.HasPrefix(loc.Section, ".rodata") {
+		if ptr.Global != nil && analysis != nil && analysis.Globals != nil {
+			if loc, found := analysis.Globals.Address(ptr.Global); found && strings.HasPrefix(loc.Section, ".rodata") {
 				prov.Region = regionRodata
 				prov.ReadOnly = true
 			}
 		}
-		if ptr.readOnly {
+		if ptr.ReadOnly {
 			prov.Region = regionRodata
 		}
 	case pointerMapValue:
@@ -5243,8 +5251,8 @@ func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnal
 				if n, ok := boundedSliceLengthIR(arg, analysis, make(map[*ValueIR]bool)); ok && n >= 0 {
 					return n, true
 				}
-				if proof, ok := dynamicSliceProofForValueIR(arg, analysis); ok && proof.capacityUpper >= 0 {
-					return proof.capacityUpper, true
+				if proof, ok := dynamicSliceProofForValueIR(arg, analysis); ok && proof.CapacityUpper >= 0 {
+					return proof.CapacityUpper, true
 				}
 			}
 		}
