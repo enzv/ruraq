@@ -446,8 +446,8 @@ func (b *backend) sliceMaxLengthForLowerIR(base *ValueIR) (int64, bool) {
 	if layout, ok := staticSliceLayoutOfIR(b.irFunction, base, make(map[ValueID]bool)); ok && layout.length > 0 {
 		return layout.length, true
 	}
-	if _, info, ok := rodataSliceGlobalForValueIR(b.irFunction, base, b.globals); ok && info.length > 0 {
-		return info.length, true
+	if _, info, ok := rodataSliceGlobalForValueIR(b.irFunction, base, b.globals); ok && info.Length > 0 {
+		return info.Length, true
 	}
 	if proof, ok := sliceProofForValueIR(base, b.analysis.parameterSliceProofsIR, b.analysis); ok &&
 		proof.length.max != nil && proof.length.max.IsInt64() && proof.length.max.Sign() > 0 {
@@ -1132,7 +1132,7 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 		return FormatError("slice descriptor value is missing from module IR")
 	}
 	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
-		b.emit(asm.LoadImm(register, info.length, asm.DWord))
+		b.emit(asm.LoadImm(register, info.Length, asm.DWord))
 		return nil
 	}
 	if view, ok := b.analysis.packetsIR[id]; ok {
@@ -2348,11 +2348,11 @@ func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types
 	if value.IsNil() {
 		return localSliceMemoryLayoutIR{element: sliceType.Elem(), startRange: exactRange(new(big.Int)), length: exactRange(new(big.Int))}, true
 	}
-	if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.globals); isROSlice && info.length >= 0 {
+	if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.globals); isROSlice && info.Length >= 0 {
 		return localSliceMemoryLayoutIR{
 			backing: value.ID, element: sliceType.Elem(), startOffset: 0,
-			startRange: exactRange(new(big.Int)), length: exactRange(big.NewInt(info.length)),
-			maximum: info.length, backingMaximum: info.length,
+			startRange: exactRange(new(big.Int)), length: exactRange(big.NewInt(info.Length)),
+			maximum: info.Length, backingMaximum: info.Length,
 		}, true
 	}
 	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
@@ -3433,13 +3433,13 @@ func (b *backend) loadIR(value ValueID, register asm.Register) error {
 		}
 	}
 	if global := irValue.Global; irValue.Kind == ValGlobal && global != nil && b.globals != nil {
-		if address, found := b.globals.addressIR(global); found {
+		if address, found := b.globals.Address(global); found {
 			b.emit(asm.Instruction{
 				OpCode:   asm.LoadImmOp(asm.DWord),
 				Dst:      register,
 				Src:      asm.PseudoMapValue,
-				Constant: address.offset,
-			}.WithReference(address.section))
+				Constant: address.Offset,
+			}.WithReference(address.Section))
 			return nil
 		}
 	}
@@ -4981,7 +4981,7 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				AllocID:   int(value.ID),
 				MinOff:    0,
 				MaxOff:    0,
-				MaxExtent: info.length,
+				MaxExtent: info.Length,
 				ReadOnly:  true,
 			}
 		}
@@ -5186,7 +5186,7 @@ func provenanceFromPointerFactIR(ptr pointerFactIR, analysis *functionAnalysis) 
 	case pointerGlobalData:
 		prov.Region = regionData
 		if ptr.global != nil && analysis != nil && analysis.globals != nil {
-			if loc, found := analysis.globals.addressIR(ptr.global); found && strings.HasPrefix(loc.section, ".rodata") {
+			if loc, found := analysis.globals.Address(ptr.global); found && strings.HasPrefix(loc.Section, ".rodata") {
 				prov.Region = regionRodata
 				prov.ReadOnly = true
 			}

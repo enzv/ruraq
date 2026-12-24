@@ -305,15 +305,15 @@ func TestModifiedPackageGlobalsIRPropagatesThroughCalls(t *testing.T) {
 func TestGlobalLayoutStoresNativeAddresses(t *testing.T) {
 	global := &GlobalIR{Name: "counter"}
 	layout := newGlobalLayout()
-	want := globalAddress{section: ".bss", offset: 8, size: 4, alignment: 4}
-	layout.setAddress(global, want)
-	layout.markUsed(global)
+	want := globalAddress{Section: ".bss", Offset: 8, Size: 4, Alignment: 4}
+	layout.SetAddress(global, want)
+	layout.MarkUsed(global)
 
-	got, ok := layout.addressIR(global)
+	got, ok := layout.Address(global)
 	if !ok || got != want {
 		t.Fatalf("addressIR() = (%+v, %t), want (%+v, true)", got, ok, want)
 	}
-	if !layout.hasUsedGlobals() {
+	if !layout.HasUsedGlobals() {
 		t.Fatal("hasUsedGlobals() = false after marking a native global with a section")
 	}
 }

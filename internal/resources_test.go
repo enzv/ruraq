@@ -457,5 +457,5 @@ func resourceTestSource(sizes types.Sizes) *sourcePackage {
 }
 
 func testFunctionIR(name string, signature *types.Signature, source *sourcePackage) *FunctionIR {
-	return &FunctionIR{Name: name, Signature: signature, Source: source.mirSource()}
+	return &FunctionIR{Name: name, Signature: signature, Source: source.MIRSource()}
 }

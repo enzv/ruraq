@@ -175,14 +175,6 @@ func nativeMapKindContract(kind ebpf.MapType) (mapKindContract, bool) {
 	}
 }
 
-func isEmptyStructType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	return ok && st.NumFields() == 0
-}
-
 func isNetInterfaceType(typ types.Type) bool {
 	if typ == nil {
 		return false

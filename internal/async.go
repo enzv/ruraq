@@ -367,7 +367,7 @@ func asyncSourcePackage(function *FunctionIR, packageSources sourcePackageMap) *
 		return function.Source
 	}
 	if function.Object != nil && function.Object.Pkg() != nil {
-		return packageSources[function.Object.Pkg()].mirSource()
+		return packageSources[function.Object.Pkg()].MIRSource()
 	}
 	return nil
 }

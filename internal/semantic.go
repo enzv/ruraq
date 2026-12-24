@@ -965,7 +965,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectProof, "map Lookup results are read-only; mutate a Kptr field only through Kptr.Swap")
 			}
 		} else if pointer.kind == pointerGlobalData && pointer.global != nil && analysis.globals != nil {
-			if location, found := analysis.globals.addressIR(pointer.global); found && strings.HasPrefix(location.section, ".rodata") {
+			if location, found := analysis.globals.Address(pointer.global); found && strings.HasPrefix(location.Section, ".rodata") {
 				return reject(rejectProof, FormatError("package global %q is read-only in BPF", pointer.global.Name).Error())
 			}
 		}
@@ -994,46 +994,46 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectImplementation, "pointer dereferences are not supported")
 			}
 			if operand.Kind == ValGlobal && operand.Global != nil && analysis.globals != nil {
-				if _, isROSlice := analysis.globals.rodataSlicesIR[operand.Global]; isROSlice {
+				if _, isROSlice := analysis.globals.RodataSlicesIR[operand.Global]; isROSlice {
 					return nil
 				}
-				if _, isROStr := analysis.globals.rodataStringsIR[operand.Global]; isROStr {
+				if _, isROStr := analysis.globals.RodataStringsIR[operand.Global]; isROStr {
 					return nil
 				}
-				if _, isROEmbed := analysis.globals.rodataEmbedFSIR[operand.Global]; isROEmbed {
+				if _, isROEmbed := analysis.globals.RodataEmbedFSIR[operand.Global]; isROEmbed {
 					return nil
 				}
-				if _, isROErr := analysis.globals.rodataErrorSentinelsIR[operand.Global]; isROErr {
+				if _, isROErr := analysis.globals.RodataErrorSentinelsIR[operand.Global]; isROErr {
 					return nil
 				}
-				if _, isDataSlice := analysis.globals.dataSlicesIR[operand.Global]; isDataSlice {
+				if _, isDataSlice := analysis.globals.DataSlicesIR[operand.Global]; isDataSlice {
 					return nil
 				}
-				if _, isROMemPtr := analysis.globals.rodataMemPtrsIR[operand.Global]; isROMemPtr {
+				if _, isROMemPtr := analysis.globals.RodataMemPtrsIR[operand.Global]; isROMemPtr {
 					return nil
 				}
-				if _, isROStructPtr := analysis.globals.rodataStructPtrsIR[operand.Global]; isROStructPtr {
+				if _, isROStructPtr := analysis.globals.RodataStructPtrsIR[operand.Global]; isROStructPtr {
 					return nil
 				}
-				if _, isROStringMap := analysis.globals.rodataStringMapsIR[operand.Global]; isROStringMap {
+				if _, isROStringMap := analysis.globals.RodataStringMapsIR[operand.Global]; isROStringMap {
 					return nil
 				}
-				if _, isROPtrSlice := analysis.globals.rodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
+				if _, isROPtrSlice := analysis.globals.RodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
 					return nil
 				}
-				if _, isROStrSlice := analysis.globals.rodataStringSlicesIR[operand.Global]; isROStrSlice {
+				if _, isROStrSlice := analysis.globals.RodataStringSlicesIR[operand.Global]; isROStrSlice {
 					return nil
 				}
-				if _, isROStructVal := analysis.globals.rodataStructValsIR[operand.Global]; isROStructVal {
+				if _, isROStructVal := analysis.globals.RodataStructValsIR[operand.Global]; isROStructVal {
 					return nil
 				}
-				if _, isROHandle := analysis.globals.rodataUniqueHandlesIR[operand.Global]; isROHandle {
+				if _, isROHandle := analysis.globals.RodataUniqueHandlesIR[operand.Global]; isROHandle {
 					return nil
 				}
-				if analysis.globals.foldedOnceFuncsIR[operand.Global] || analysis.globals.foldedSyncOnceIR[operand.Global] {
+				if analysis.globals.FoldedOnceFuncsIR[operand.Global] || analysis.globals.FoldedSyncOnceIR[operand.Global] {
 					return nil
 				}
-				if _, constant := analysis.globals.netipValuesIR[operand.Global]; constant {
+				if _, constant := analysis.globals.NetipValuesIR[operand.Global]; constant {
 					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
 						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {
 						return nil
@@ -4063,7 +4063,7 @@ func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, rura
 		return nil
 	}
 	if len(globalLayouts) != 0 && globalLayouts[0] != nil {
-		if _, supported := globalLayouts[0].addressIR(global); supported {
+		if _, supported := globalLayouts[0].Address(global); supported {
 			return nil
 		}
 	}

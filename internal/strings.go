@@ -118,7 +118,7 @@ func (b *backend) loadStringLength(value *ValueIR, register asm.Register) error 
 		return nil
 	}
 	if _, entry, ok := RodataStringGlobalForValueIR(b.irFunction, value, b.globals); ok {
-		b.emit(asm.LoadImm(register, entry.length, asm.DWord))
+		b.emit(asm.LoadImm(register, entry.Length, asm.DWord))
 		return nil
 	}
 	if offset, ok := b.stringLengthSlotsIR[value.ID]; ok {
@@ -1060,7 +1060,7 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 
 	if analysis != nil && analysis.globals != nil {
 		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.globals); ok {
-			return entry.length, true
+			return entry.Length, true
 		}
 	}
 	switch value.Kind {
@@ -1938,7 +1938,7 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 	}
 	if analysis != nil {
 		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.globals); isROSlice {
-			return info.length, true
+			return info.Length, true
 		}
 	}
 	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {

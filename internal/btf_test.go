@@ -210,10 +210,10 @@ func loadKernelProjectionFixture(t *testing.T) (*types.Package, *token.FileSet) 
 	if err != nil {
 		t.Fatalf("load testdata/objects.go: %v", err)
 	}
-	if loaded.root == nil || loaded.root.Types == nil || loaded.root.Fset == nil {
+	if loaded.Root == nil || loaded.Root.Types == nil || loaded.Root.Fset == nil {
 		t.Fatal("testdata/objects.go package has incomplete type information")
 	}
-	return loaded.root.Types, loaded.root.Fset
+	return loaded.Root.Types, loaded.Root.Fset
 }
 
 func loadKernelProjectionArchiveFixture(t *testing.T, name string) (*types.Package, *token.FileSet) {

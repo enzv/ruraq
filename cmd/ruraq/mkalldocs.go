@@ -188,7 +188,7 @@ var specSections = []specSection{
 		ID:    "Variables_globals_and_maps",
 		Title: "Variables, globals, and maps",
 		Sources: []specSource{
-			{File: "internal/globals.go"},
+			{File: "internal/loader/staticinit.go"},
 			{File: "internal/bpf_maps.go"},
 			{File: "internal/go_map.go"},
 		},
@@ -214,7 +214,7 @@ var specSections = []specSection{
 		ID:    "Calls_and_subprogram_ABI",
 		Title: "Calls and subprogram ABI",
 		Sources: []specSource{
-			{File: "internal/calls.go"},
+			{File: "internal/loader/mirgen.go"},
 			{File: "internal/mir/abi.go"},
 		},
 	},

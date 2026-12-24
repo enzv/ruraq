@@ -2749,7 +2749,7 @@ func (compilation *slogCompilation) addResources(resources map[string]mapResourc
 	specs[ringName] = &ebpf.MapSpec{Name: ringName, Type: ebpf.RingBuf, MaxEntries: ringBytes}
 	var root *sourcePackage
 	for _, source := range sources {
-		if source.root {
+		if source.Root {
 			root = source
 			break
 		}

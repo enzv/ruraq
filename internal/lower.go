@@ -1528,7 +1528,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				isNetipType(value.Type) && b.globals != nil {
 				operand := b.irFunction.Value(instructionIR.Args[0])
 				constantNetipDereference = operand != nil && operand.Kind == ValGlobal && operand.Global != nil &&
-					b.globals.netipValuesIR[operand.Global] != nil
+					b.globals.NetipValuesIR[operand.Global] != nil
 			}
 			if value.IsConst() && !constantNetipDereference {
 				continue
@@ -4208,83 +4208,83 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if operand == nil {
 			return FormatError("unary operation has a missing IR operand")
 		}
-		if operand.Kind == ValGlobal && operand.Global != nil && b.globals != nil && b.globals.netipValuesIR[operand.Global] != nil {
-			return b.emitNetipConstant(instructionIR, b.globals.netipValuesIR[operand.Global])
+		if operand.Kind == ValGlobal && operand.Global != nil && b.globals != nil && b.globals.NetipValuesIR[operand.Global] != nil {
+			return b.emitNetipConstant(instructionIR, b.globals.NetipValuesIR[operand.Global])
 		}
 		if instructionIR.Token == token.MUL && operand.Kind == ValGlobal && operand.Global != nil && b.globals != nil {
-			if _, isROSlice := b.globals.rodataSlicesIR[operand.Global]; isROSlice {
+			if _, isROSlice := b.globals.RodataSlicesIR[operand.Global]; isROSlice {
 				return nil
 			}
-			if _, isROStructPtr := b.globals.rodataStructPtrsIR[operand.Global]; isROStructPtr {
+			if _, isROStructPtr := b.globals.RodataStructPtrsIR[operand.Global]; isROStructPtr {
 				return nil
 			}
-			if _, isROStringMap := b.globals.rodataStringMapsIR[operand.Global]; isROStringMap {
+			if _, isROStringMap := b.globals.RodataStringMapsIR[operand.Global]; isROStringMap {
 				return nil
 			}
-			if _, isROPtrSlice := b.globals.rodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
+			if _, isROPtrSlice := b.globals.RodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
 				return nil
 			}
-			if _, isROStrSlice := b.globals.rodataStringSlicesIR[operand.Global]; isROStrSlice {
+			if _, isROStrSlice := b.globals.RodataStringSlicesIR[operand.Global]; isROStrSlice {
 				return nil
 			}
-			if _, isROStructVal := b.globals.rodataStructValsIR[operand.Global]; isROStructVal {
+			if _, isROStructVal := b.globals.RodataStructValsIR[operand.Global]; isROStructVal {
 				return nil
 			}
-			if entry, isROStr := b.globals.rodataStringsIR[operand.Global]; isROStr {
+			if entry, isROStr := b.globals.RodataStringsIR[operand.Global]; isROStr {
 				b.emit(asm.Instruction{
 					OpCode:   asm.LoadImmOp(asm.DWord),
 					Dst:      asm.R0,
 					Src:      asm.PseudoMapValue,
-					Constant: entry.offset,
+					Constant: entry.Offset,
 				}.WithReference(".rodata"))
 				if offset, hasLen := b.stringLengthSlotsIR[instructionIR.ID]; hasLen {
-					b.emit(asm.LoadImm(asm.R1, entry.length, asm.DWord))
+					b.emit(asm.LoadImm(asm.R1, entry.Length, asm.DWord))
 					b.emit(asm.StoreMem(asm.R10, offset, asm.R1, asm.DWord))
 				}
 				return b.storeIR(instructionIR.ID, asm.R0)
 			}
-			if _, isROEmbed := b.globals.rodataEmbedFSIR[operand.Global]; isROEmbed {
+			if _, isROEmbed := b.globals.RodataEmbedFSIR[operand.Global]; isROEmbed {
 				return nil
 			}
-			if _, isDataSlice := b.globals.dataSlicesIR[operand.Global]; isDataSlice {
+			if _, isDataSlice := b.globals.DataSlicesIR[operand.Global]; isDataSlice {
 				return nil
 			}
-			if info, isROHandle := b.globals.rodataUniqueHandlesIR[operand.Global]; isROHandle {
-				if info.isNil {
+			if info, isROHandle := b.globals.RodataUniqueHandlesIR[operand.Global]; isROHandle {
+				if info.IsNil {
 					b.emit(asm.Mov.Imm(asm.R0, 0))
 				} else {
 					b.emit(asm.Instruction{
 						OpCode:   asm.LoadImmOp(asm.DWord),
 						Dst:      asm.R0,
 						Src:      asm.PseudoMapValue,
-						Constant: info.offset,
+						Constant: info.Offset,
 					}.WithReference(".rodata"))
 				}
 				return b.storeIR(instructionIR.ID, asm.R0)
 			}
-			if b.globals.foldedOnceFuncsIR[operand.Global] || b.globals.foldedSyncOnceIR[operand.Global] {
+			if b.globals.FoldedOnceFuncsIR[operand.Global] || b.globals.FoldedSyncOnceIR[operand.Global] {
 				return nil
 			}
 		}
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && b.globals != nil {
 			if fieldPtr, isROFieldPtr := rodataStructValFieldPtrForValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.globals); isROFieldPtr {
-				if fieldPtr.isNil {
+				if fieldPtr.IsNil {
 					b.emit(asm.Mov.Imm(asm.R0, 0))
 				} else {
 					b.emit(asm.Instruction{
 						OpCode:   asm.LoadImmOp(asm.DWord),
 						Dst:      asm.R0,
 						Src:      asm.PseudoMapValue,
-						Constant: fieldPtr.offset,
+						Constant: fieldPtr.Offset,
 					}.WithReference(".rodata"))
 				}
 				return b.storeIR(instructionIR.ID, asm.R0)
 			}
 			if _, spInfo, isROStructPtr := rodataStructPtrGlobalForValueIR(b.irFunction, b.irFunction.Value(operand.Def.Args[0]), b.globals); isROStructPtr {
-				if _, isSliceField := spInfo.sliceFields[operand.Def.FieldIdx]; isSliceField {
+				if _, isSliceField := spInfo.SliceFields[operand.Def.FieldIdx]; isSliceField {
 					return nil
 				}
-				if cv, isScalarField := spInfo.scalarFields[operand.Def.FieldIdx]; isScalarField && cv != nil {
+				if cv, isScalarField := spInfo.ScalarFields[operand.Def.FieldIdx]; isScalarField && cv != nil {
 					var raw int64
 					if cv.Kind() == constant.Bool {
 						if constant.BoolVal(cv) {
@@ -4337,7 +4337,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		if instructionIR.Token == token.MUL && isAggregateType(instructionIR.Type) && b.sizes.Sizeof(instructionIR.Type) == 0 {
 			if operand.Kind == ValGlobal && operand.Global != nil && b.globals != nil {
-				if location, found := b.globals.addressIR(operand.Global); found && location.size == 0 {
+				if location, found := b.globals.Address(operand.Global); found && location.Size == 0 {
 					return nil
 				}
 			}
@@ -4395,8 +4395,8 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		pointer, hasPointer := b.analysis.pointerAtIR(operand, instructionIR)
 		zeroSizedGlobal := false
 		if hasPointer && pointer.kind == pointerGlobalData && pointer.global != nil && b.globals != nil && b.sizes.Sizeof(instructionIR.Type) == 0 {
-			if location, found := b.globals.addressIR(pointer.global); found {
-				zeroSizedGlobal = location.size == 0
+			if location, found := b.globals.Address(pointer.global); found {
+				zeroSizedGlobal = location.Size == 0
 			}
 		}
 		if !hasPointer || pointer.kind != pointerMapValue && !zeroSizedGlobal && !b.analysis.hasAddressPointerIR(operand, instructionIR, b.sizes.Sizeof(instructionIR.Type)) {
@@ -8550,7 +8550,7 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 		return nil
 	}
 	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
-		b.emit(asm.LoadImm(asm.R0, info.length, asm.DWord))
+		b.emit(asm.LoadImm(asm.R0, info.Length, asm.DWord))
 		b.normalize(asm.R0, call.Type)
 		_ = b.storeIR(call.ID, asm.R0)
 		return nil

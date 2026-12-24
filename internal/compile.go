@@ -163,7 +163,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
-	"golang.org/x/tools/go/packages"
+
+	"ruraq.dev/internal/loader"
 )
 
 // CallSiteIRPlan is the lowering contract for one statically resolved call.
@@ -521,10 +522,10 @@ func (compiler *Compiler) inferSourceContract(path, entry string, kind ebpf.Prog
 	if err != nil {
 		return programContract{}, false, WrapError("ruraq: load package", err)
 	}
-	if loaded.root == nil || loaded.root.Types == nil {
+	if loaded.Root == nil || loaded.Root.Types == nil {
 		return programContract{}, false, FormatError("ruraq: source package has incomplete type information")
 	}
-	function, ok := loaded.root.Types.Scope().Lookup(entry).(*types.Func)
+	function, ok := loaded.Root.Types.Scope().Lookup(entry).(*types.Func)
 	if !ok {
 		return programContract{}, false, nil
 	}
@@ -847,14 +848,14 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, WrapError("ruraq: load package", err)
 	}
-	if len(loaded.loaded) != 1 || loaded.root == nil {
+	if len(loaded.Loaded) != 1 || loaded.Root == nil {
 		return nil, FormatError("ruraq: source file does not identify one package")
 	}
-	pkg := loaded.root
+	pkg := loaded.RootSource()
 	if !containsCompiledGoFile(pkg.CompiledGoFiles, absPath) {
 		return nil, sourceFileContextError(absPath, "requested source file is excluded by the current build context")
 	}
-	if err := collectUnconditionalPackageErrors(loaded.loaded); err != nil {
+	if err := loaded.CollectUnconditionalPackageErrors(); err != nil {
 		return nil, err
 	}
 	if pkg.Types == nil || pkg.TypesInfo == nil || pkg.Fset == nil {
@@ -863,8 +864,8 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err := validateKernelProjectionDeclarations(pkg.Types, pkg.Fset, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
-	packageSources := make(sourcePackageMap, len(loaded.sources))
-	for k, v := range loaded.sources {
+	packageSources := make(sourcePackageMap, len(loaded.Sources))
+	for k, v := range loaded.Sources {
 		packageSources[k] = v
 	}
 	moduleDir := filepath.Dir(absPath)
@@ -890,7 +891,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 	}
 	if selected == nil {
-		if err := collectPackageErrors(loaded.loaded); err != nil {
+		if err := loaded.CollectPackageErrors(); err != nil {
 			return nil, err
 		}
 		return nil, FormatError("ruraq: entry %q is not declared in %q", entry, path)
@@ -898,7 +899,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if pkg.Name == "main" && entry == "main" {
 		return nil, sourceError(pkg.Fset, selected.Pos(), "Go main function is a userspace process entry, not a BPF hook entry")
 	}
-	if _, ok := packageSources[pkg.Types].fileGoVersion(selectedFile); !ok {
+	if _, ok := packageSources[pkg.Types].FileGoVersion(selectedFile); !ok {
 		return nil, FormatError("ruraq: package loader returned no Go version for the selected source file")
 	}
 	directives, err := parsePackageDirectives(pkg, compiler.sourcePackagePath)
@@ -907,16 +908,14 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	}
 	object, ok := pkg.TypesInfo.Defs[selected.Name].(*types.Func)
 	if !ok || object.Pkg() != pkg.Types {
-		if err := collectPackageErrors(loaded.loaded); err != nil {
+		if err := loaded.CollectPackageErrors(); err != nil {
 			return nil, err
 		}
 		return nil, FormatError("ruraq: entry %q is not a package-level function", entry)
 	}
-	toleratedFuncs, err := collectReachablePackageErrors(loaded.loaded, []*types.Func{object})
-	if err != nil {
+	if err := loaded.CheckReachableErrors([]*types.Func{object}); err != nil {
 		return nil, err
 	}
-	loaded.recordToleratedFuncs(toleratedFuncs)
 	if binding, hasDirective := directives.entries[object]; hasDirective {
 		if contract.kind != ebpf.UnspecifiedProgram && binding.contract.kind != contract.kind {
 			return nil, sourceError(pkg.Fset, binding.pos, fmt.Sprintf("//ruraq:%s on %s produces %s, not %s", binding.directive, entry, binding.contract.name, contract.name))
@@ -1210,7 +1209,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			return nil, err
 		}
 	}
-	globalSections := globalData.sectionsForUsedGlobals()
+	globalSections := globalData.SectionsForUsedGlobals()
 	async, err := compileAsyncSitesIR(moduleIR, packageSources, compiler.sourcePackagePath, kind, resources, mapSpecs)
 	if err != nil {
 		return nil, err
@@ -1316,7 +1315,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		includeBTF = true
 	}
-	if err := globalData.addMaps(mapSpecs, resources, globalSections); err != nil {
+	if err := addGlobalLayoutMaps(mapSpecs, resources, globalSections); err != nil {
 		return nil, err
 	}
 	var omittedStringInstructions map[*InstructionIR]bool
@@ -1357,7 +1356,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if hasUserMapResources(resources) && !allowMaps {
 		return nil, FormatError("ruraq: entry depends on eBPF maps; use CompileCollection")
 	}
-	implicitBTF := implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.hasUsedGlobals())
+	implicitBTF := implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.HasUsedGlobals())
 	var dataSections []objectDataSection
 	if rodataSec, hasRodata := rodataBuilderSection(rodata); hasRodata {
 		if err := addObjectDataSectionMap(mapSpecs, resources, rodataSec); err != nil {
@@ -1425,8 +1424,8 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			logger.Debug("pass done", "pass", "semantic", "entry", entry, "duration_ms", time.Since(analysisStarted).Milliseconds())
 		}
 	}
-	if globalData.hasUsedGlobals() && !allowMaps {
-		global := firstUsedAnyGlobalIR(globalData.usedIR, compiler.sourcePackagePath)
+	if globalData.HasUsedGlobals() && !allowMaps {
+		global := firstUsedAnyGlobalIR(globalData.UsedIR, compiler.sourcePackagePath)
 		if global != nil {
 			object := global.Object
 			if object != nil {
@@ -3298,12 +3297,7 @@ type kfuncImportBinding struct {
 	contract kernelOperationContract
 }
 
-type structOpsTableBinding struct {
-	varObj  *types.Var
-	btfType string
-	decl    *ast.ValueSpec
-	pos     token.Pos
-}
+type structOpsTableBinding = loader.StructOpsTableBinding
 
 type structOpsMemberBinding struct {
 	function  *types.Func
@@ -3328,44 +3322,6 @@ func contractByID(id contractID) (programContract, bool) {
 		}
 	}
 	return programContract{}, false
-}
-
-func isValidDirectiveName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for index := 0; index < len(name); index++ {
-		c := name[index]
-		if index == 0 {
-			if c < 'a' || c > 'z' {
-				return false
-			}
-			continue
-		}
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
-}
-
-func validateDirectiveToken(arg string, allowWildcard, allowPath bool) error {
-	if arg == "" {
-		return FormatError("directive argument must not be empty")
-	}
-	if len(arg) > 256 {
-		return FormatError("directive argument exceeds maximum length")
-	}
-	if strings.ContainsAny(arg, "\x00\r\n") {
-		return FormatError("directive argument contains invalid control character")
-	}
-	if !allowPath && strings.ContainsRune(arg, '/') {
-		return FormatError("directive argument %q must not contain '/'", arg)
-	}
-	if !allowWildcard && strings.ContainsAny(arg, "*?[]") {
-		return FormatError("directive argument %q must not contain wildcards", arg)
-	}
-	return nil
 }
 
 func sectionDirectiveContract(section string, function *types.Func) (programContract, *structOpsMemberBinding, error) {
@@ -3559,7 +3515,7 @@ func sectionDirectiveContract(section string, function *types.Func) (programCont
 	return programContract{}, nil, FormatError("unknown //ruraq:section prefix %q; expected a standard ELF section name", prefix)
 }
 
-func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (packageDirectives, error) {
+func parsePackageDirectives(pkg *sourcePackage, sourcePackagePath string) (packageDirectives, error) {
 	result := packageDirectives{
 		entries:          make(map[*types.Func]directiveBinding),
 		exports:          make(map[*types.Func]exportBinding),
@@ -3572,233 +3528,47 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 		return result, nil
 	}
 
-	seenExports := make(map[string]token.Pos)
-	seenKfuncs := make(map[string]*types.Func)
-	for _, file := range pkg.Syntax {
-		filename := pkg.Fset.Position(file.Pos()).Filename
-		if filepath.Base(filename) == "zbpf.go" {
-			continue
+	raw, err := loader.ParseRawDirectives(pkg.Syntax, pkg.Fset, pkg.TypesInfo, pkg.Types, sourcePackagePath)
+	if err != nil {
+		return result, err
+	}
+	result.mapDirectives = raw.MapDirectives
+	result.structOpsTables = raw.StructOpsTables
+	for fn, exp := range raw.Exports {
+		result.exports[fn] = exportBinding{symbol: exp.Symbol, pos: exp.Pos}
+	}
+	for _, sec := range raw.Sections {
+		contract, memberBinding, err := sectionDirectiveContract(sec.Section, sec.Func)
+		if err != nil {
+			return result, wrapSourceError(pkg.Fset, sec.Pos, err)
 		}
-		docOwners := make(map[*ast.CommentGroup]ast.Decl)
-		varSpecOwners := make(map[*ast.CommentGroup]*ast.ValueSpec)
-		for _, decl := range file.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Doc != nil {
-					docOwners[d.Doc] = d
-				}
-			case *ast.GenDecl:
-				if d.Doc != nil {
-					docOwners[d.Doc] = d
-				}
-				if d.Tok == token.VAR && d.Lparen.IsValid() {
-					for _, spec := range d.Specs {
-						if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
-							varSpecOwners[vs.Doc] = vs
-						}
-					}
-				}
-			}
+		contract.explicitUserSection = true
+		if memberBinding != nil {
+			memberBinding.pos = sec.Pos
+			result.structOpsMembers[""] = append(result.structOpsMembers[""], *memberBinding)
 		}
-
-		for _, group := range file.Comments {
-			for _, comment := range group.List {
-				text := comment.Text
-				dir, ok := ast.ParseDirective(comment.Slash, text)
-				if !ok {
-					if strings.HasPrefix(text, "//ruraq:") {
-						return result, sourceError(pkg.Fset, comment.Slash, "malformed ruraq directive")
-					}
-					continue
-				}
-				if dir.Tool != "ruraq" {
-					continue
-				}
-				if !isValidDirectiveName(dir.Name) {
-					return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("unknown ruraq directive %q", dir.Name))
-				}
-				args, err := dir.ParseArgs()
-				if err != nil {
-					return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("malformed ruraq:%s directive: %v", dir.Name, err))
-				}
-
-				if dir.Name == "map" {
-					binding, err := parseMapDirective(pkg.Fset, pkg.TypesInfo, pkg.Types, group, comment.Slash, args, docOwners, varSpecOwners, sourcePackagePath)
-					if err != nil {
-						return result, err
-					}
-					if _, exists := result.mapDirectives[binding.VarObj]; exists {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.VarObj.Name()))
-					}
-					result.mapDirectives[binding.VarObj] = binding
-					continue
-				}
-
-				owner, attached := docOwners[group]
-				if !attached {
-					return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("ruraq:%s directive must immediately precede a package-level declaration", dir.Name))
-				}
-
-				if dir.Name == "structopstable" {
-					genDecl, isGen := owner.(*ast.GenDecl)
-					if !isGen || genDecl.Tok != token.VAR || len(genDecl.Specs) != 1 {
-						return result, sourceError(pkg.Fset, comment.Slash, "ruraq:structopstable must precede a single package-level var declaration")
-					}
-					valueSpec, isVal := genDecl.Specs[0].(*ast.ValueSpec)
-					if !isVal || len(valueSpec.Names) != 1 || valueSpec.Names[0].Name == "_" {
-						return result, sourceError(pkg.Fset, comment.Slash, "ruraq:structopstable must precede a single named package-level var declaration")
-					}
-					if len(args) != 1 {
-						return result, sourceError(pkg.Fset, comment.Slash, "ruraq:structopstable requires exactly one BTF struct type name")
-					}
-					if err := validateDirectiveToken(args[0].Arg, false, false); err != nil {
-						return result, wrapSourceError(pkg.Fset, args[0].Pos, err)
-					}
-					varObj, ok := pkg.TypesInfo.Defs[valueSpec.Names[0]].(*types.Var)
-					if !ok {
-						return result, sourceError(pkg.Fset, valueSpec.Pos(), "ruraq:structopstable target is not a package variable")
-					}
-					if _, exists := result.structOpsTables[varObj.Name()]; exists {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:structopstable directive on %s", varObj.Name()))
-					}
-					result.structOpsTables[varObj.Name()] = structOpsTableBinding{
-						varObj:  varObj,
-						btfType: args[0].Arg,
-						decl:    valueSpec,
-						pos:     comment.Slash,
-					}
-					continue
-				}
-
-				if dir.Name == "section" {
-					if len(args) != 1 {
-						return result, wrapSourceError(pkg.Fset, comment.Slash,
-							FormatError("//ruraq:section requires exactly one ELF section name"))
-					}
-					funcDecl, isFunc := owner.(*ast.FuncDecl)
-					if !isFunc {
-						return result, wrapSourceError(pkg.Fset, comment.Slash,
-							FormatError("//ruraq:section may only be applied to function declarations"))
-					}
-					if funcDecl.Recv != nil || funcDecl.Body == nil || funcDecl.Type.TypeParams != nil && funcDecl.Type.TypeParams.NumFields() != 0 {
-						return result, wrapSourceError(pkg.Fset, comment.Slash,
-							FormatError("//ruraq:section must precede a non-generic package-level function with a body"))
-					}
-					funcObj, ok := pkg.TypesInfo.Defs[funcDecl.Name].(*types.Func)
-					if !ok || funcObj.Pkg() != pkg.Types {
-						return result, wrapSourceError(pkg.Fset, funcDecl.Pos(),
-							FormatError("//ruraq:section target is not a package-level function"))
-					}
-					if _, exists := result.entries[funcObj]; exists {
-						return result, wrapSourceError(pkg.Fset, comment.Slash,
-							FormatError("multiple //ruraq:section directives on %s", funcObj.Name()))
-					}
-					if _, exists := result.exports[funcObj]; exists {
-						return result, wrapSourceError(pkg.Fset, comment.Slash,
-							FormatError("%s cannot have both ruraq:export and an execution contract", funcObj.Name()))
-					}
-					contract, memberBinding, err := sectionDirectiveContract(args[0].Arg, funcObj)
-					if err != nil {
-						return result, wrapSourceError(pkg.Fset, comment.Slash, err)
-					}
-					contract.explicitUserSection = true
-					if memberBinding != nil {
-						memberBinding.pos = comment.Slash
-						result.structOpsMembers[""] = append(result.structOpsMembers[""], *memberBinding)
-					}
-					result.entries[funcObj] = directiveBinding{
-						directive: "section",
-						contract:  contract,
-						pos:       comment.Slash,
-					}
-					continue
-				}
-
-				funcDecl, isFunc := owner.(*ast.FuncDecl)
-				if !isFunc || funcDecl.Recv != nil || funcDecl.Body == nil || (funcDecl.Type.TypeParams != nil && funcDecl.Type.TypeParams.NumFields() != 0) {
-					return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("ruraq:%s must precede a non-generic package-level function with a body", dir.Name))
-				}
-				funcObj, ok := pkg.TypesInfo.Defs[funcDecl.Name].(*types.Func)
-				if !ok || funcObj.Pkg() != pkg.Types {
-					return result, sourceError(pkg.Fset, funcDecl.Pos(), fmt.Sprintf("ruraq:%s target is not a package-level function", dir.Name))
-				}
-
-				if dir.Name == "kfunc" {
-					if len(args) != 1 {
-						return result, sourceError(pkg.Fset, comment.Slash, "ruraq:kfunc requires exactly one external kernel symbol")
-					}
-					symbol := args[0].Arg
-					if err := validateDirectiveToken(symbol, false, false); err != nil {
-						return result, wrapSourceError(pkg.Fset, args[0].Pos, err)
-					}
-					if !isValidKfuncSymbol(symbol) {
-						return result, sourceError(pkg.Fset, args[0].Pos, fmt.Sprintf("ruraq:kfunc %q is not a valid kernel symbol identifier", symbol))
-					}
-					sig, _ := funcObj.Type().(*types.Signature)
-					if sig == nil || sig.Variadic() {
-						return result, sourceError(pkg.Fset, funcDecl.Pos(), fmt.Sprintf("ruraq:kfunc %s must have a non-variadic signature", funcObj.Name()))
-					}
-					if !isCanonicalIntrinsicStubBody(funcDecl.Body) {
-						return result, sourceError(pkg.Fset, funcDecl.Body.Pos(), fmt.Sprintf("ruraq:kfunc %s must have a canonical intrinsic panic stub body", funcObj.Name()))
-					}
-					if _, hasEntry := result.entries[funcObj]; hasEntry {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("%s cannot have both an execution contract and ruraq:kfunc", funcObj.Name()))
-					}
-					if _, hasExport := result.exports[funcObj]; hasExport {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("%s cannot have both ruraq:export and ruraq:kfunc", funcObj.Name()))
-					}
-					if _, dup := result.kfuncImports[funcObj]; dup {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:kfunc directive on %s", funcObj.Name()))
-					}
-					if prev, dupSym := seenKfuncs[symbol]; dupSym && prev != funcObj {
-						return result, sourceError(pkg.Fset, args[0].Pos, fmt.Sprintf("ruraq:kfunc %s is already bound to %s", symbol, prev.Name()))
-					}
-					contract, known := lookupKernelOperationContract(symbol)
-					if !known {
-						return result, sourceError(pkg.Fset, args[0].Pos, fmt.Sprintf("ruraq:kfunc %s: no complete trusted kernel operation contract", symbol))
-					}
-					if pkg.Types == nil || pkg.Types.Path() != sourcePackagePath {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("ruraq:kfunc %s: kfunc imports are restricted to the canonical ruraq package", symbol))
-					}
-					if err := validateKfuncDeclarationSignature(sig, contract, sourcePackagePath); err != nil {
-						return result, wrapSourceError(pkg.Fset, funcDecl.Pos(), err)
-					}
-					seenKfuncs[symbol] = funcObj
-					result.kfuncImports[funcObj] = kfuncImportBinding{
-						symbol:   symbol,
-						pos:      comment.Slash,
-						contract: contract,
-					}
-					continue
-				}
-
-				if dir.Name == "export" {
-					if _, hasKfunc := result.kfuncImports[funcObj]; hasKfunc {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("%s cannot have both ruraq:kfunc and ruraq:export", funcObj.Name()))
-					}
-					if len(args) != 1 {
-						return result, sourceError(pkg.Fset, comment.Slash, "ruraq:export requires exactly one symbol name")
-					}
-					if err := validateDirectiveToken(args[0].Arg, false, false); err != nil {
-						return result, wrapSourceError(pkg.Fset, args[0].Pos, err)
-					}
-					if _, hasEntry := result.entries[funcObj]; hasEntry {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("%s cannot have both an execution contract and ruraq:export", funcObj.Name()))
-					}
-					if _, dup := result.exports[funcObj]; dup {
-						return result, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:export directive on %s", funcObj.Name()))
-					}
-					if _, dupSym := seenExports[args[0].Arg]; dupSym {
-						return result, sourceError(pkg.Fset, args[0].Pos, fmt.Sprintf("duplicate exported BPF symbol %q", args[0].Arg))
-					}
-					seenExports[args[0].Arg] = args[0].Pos
-					result.exports[funcObj] = exportBinding{symbol: args[0].Arg, pos: comment.Slash}
-					continue
-				}
-
-				return result, wrapSourceError(pkg.Fset, comment.Slash,
-					FormatError("unknown ruraq directive %q", dir.Name))
-			}
+		result.entries[sec.Func] = directiveBinding{
+			directive: "section",
+			contract:  contract,
+			pos:       sec.Pos,
+		}
+	}
+	for _, kf := range raw.Kfuncs {
+		sig, _ := kf.Func.Type().(*types.Signature)
+		contract, known := lookupKernelOperationContract(kf.Symbol)
+		if !known {
+			return result, sourceError(pkg.Fset, kf.ArgPos, fmt.Sprintf("ruraq:kfunc %s: no complete trusted kernel operation contract", kf.Symbol))
+		}
+		if pkg.Types == nil || pkg.Types.Path() != sourcePackagePath {
+			return result, sourceError(pkg.Fset, kf.Pos, fmt.Sprintf("ruraq:kfunc %s: kfunc imports are restricted to the canonical ruraq package", kf.Symbol))
+		}
+		if err := validateKfuncDeclarationSignature(sig, contract, sourcePackagePath); err != nil {
+			return result, wrapSourceError(pkg.Fset, kf.Decl.Pos(), err)
+		}
+		result.kfuncImports[kf.Func] = kfuncImportBinding{
+			symbol:   kf.Symbol,
+			pos:      kf.Pos,
+			contract: contract,
 		}
 	}
 
@@ -3826,8 +3596,8 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 			seenMembers[member.member] = member.pos
 			// Attach resolved BTF table type into the entry's contract.
 			binding := result.entries[member.function]
-			binding.contract.attachTo = table.btfType + ":" + member.member
-			binding.contract.target.name = table.btfType
+			binding.contract.attachTo = table.BTFType + ":" + member.member
+			binding.contract.target.name = table.BTFType
 			binding.contract.target.table = tableName
 			result.entries[member.function] = binding
 		}
@@ -3853,232 +3623,11 @@ func parsePackageDirectives(pkg *packages.Package, sourcePackagePath string) (pa
 	return result, nil
 }
 
-func parseMapDirective(
-	fset *token.FileSet,
-	typesInfo *types.Info,
-	pkgTypes *types.Package,
-	group *ast.CommentGroup,
-	pos token.Pos,
-	args []ast.DirectiveArg,
-	docOwners map[*ast.CommentGroup]ast.Decl,
-	varSpecOwners map[*ast.CommentGroup]*ast.ValueSpec,
-	ruraqPackagePath string,
-) (mapDirectiveBinding, error) {
-	var valueSpec *ast.ValueSpec
-	if vs, ok := varSpecOwners[group]; ok {
-		valueSpec = vs
-	} else if owner, attached := docOwners[group]; attached {
-		genDecl, isGen := owner.(*ast.GenDecl)
-		if !isGen || genDecl.Tok != token.VAR || genDecl.Lparen.IsValid() || len(genDecl.Specs) != 1 {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single package-level var declaration")
-		}
-		vs, isVal := genDecl.Specs[0].(*ast.ValueSpec)
-		if !isVal {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single package-level var declaration")
-		}
-		valueSpec = vs
-	} else {
-		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single package-level var declaration")
-	}
-	if len(valueSpec.Names) != 1 || valueSpec.Names[0].Name == "_" {
-		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map must immediately precede a single named package-level var declaration")
-	}
-	varObj, ok := typesInfo.Defs[valueSpec.Names[0]].(*types.Var)
-	if !ok || varObj.Pkg() != pkgTypes {
-		return mapDirectiveBinding{}, sourceError(fset, valueSpec.Pos(), "ruraq:map target is not a package-level variable")
-	}
-	if len(args) != 1 || args[0].Arg == "" {
-		return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom)")
-	}
-	binding := mapDirectiveBinding{VarObj: varObj, Pos: pos}
-	for _, tokenStr := range strings.Split(args[0].Arg, ",") {
-		switch {
-		case tokenStr == "lru":
-			if binding.LRU {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"lru\"")
-			}
-			binding.LRU = true
-		case tokenStr == "percpu":
-			if binding.PerCPU {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"percpu\"")
-			}
-			binding.PerCPU = true
-		case tokenStr == "queue":
-			if binding.Queue {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"queue\"")
-			}
-			binding.Queue = true
-		case tokenStr == "perf":
-			if binding.Perf {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"perf\"")
-			}
-			binding.Perf = true
-		case tokenStr == "bloom":
-			if binding.Bloom {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map contains duplicate option \"bloom\"")
-			}
-			binding.Bloom = true
-		case strings.HasPrefix(tokenStr, "max="):
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map max=<N> is not supported; declare capacity in Go syntax with make(..., N) or [N]T")
-		default:
-			return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map unknown or unsupported option %q", tokenStr))
-		}
-	}
-
-	// Validate option compatibility against the variable's declared Go type.
-	typ := types.Unalias(varObj.Type())
-	switch u := typ.(type) {
-	case *types.Map:
-		if binding.Queue || binding.Perf {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map queue and perf are only valid on channel declarations")
-		}
-		if binding.Bloom {
-			if binding.LRU || binding.PerCPU {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map bloom cannot be combined with lru or percpu")
-			}
-			if !isEmptyStructType(u.Elem()) {
-				return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map bloom requires a set map type map[V]struct{}")
-			}
-		}
-		if isKernelTaskPointerType(u.Key(), ruraqPackagePath) {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on task storage maps")
-		}
-		if isNetipPrefixType(u.Key()) {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on LPM trie maps")
-		}
-		if isNetInterfaceType(u.Elem()) || isNetConnType(u.Elem()) {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on redirection maps")
-		}
-		if _, isInnerMap := types.Unalias(u.Elem()).(*types.Map); isInnerMap {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on hash-of-maps")
-		}
-	case *types.Array:
-		if u.Len() <= 0 {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map requires a positive-length array")
-		}
-		if binding.LRU || binding.Queue || binding.Perf || binding.Bloom {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map only percpu is supported on array maps")
-		}
-		elem := types.Unalias(u.Elem())
-		if _, isSig := elem.(*types.Signature); isSig {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on program arrays")
-		}
-		if _, isMap := elem.(*types.Map); isMap {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on array-of-maps")
-		}
-		if isNetInterfaceType(elem) || isNetConnType(elem) {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map options are not supported on redirection arrays")
-		}
-	case *types.Chan:
-		if binding.LRU || binding.PerCPU || binding.Bloom {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map lru, percpu, and bloom are not supported on channels")
-		}
-		if binding.Queue && binding.Perf {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map queue and perf cannot be combined")
-		}
-		if u.Dir() == types.RecvOnly {
-			return mapDirectiveBinding{}, sourceError(fset, pos, "ruraq:map cannot be used on receive-only channels")
-		}
-	default:
-		return mapDirectiveBinding{}, sourceError(fset, pos, fmt.Sprintf("ruraq:map is only valid on native Go map, array, or channel declarations (got %s)", varObj.Type()))
-	}
-	return binding, nil
-}
-
 func collectPackageMapDirectives(pkg *sourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error) {
-	result := make(map[*types.Var]mapDirectiveBinding)
-	if pkg == nil || pkg.Fset == nil || pkg.TypesInfo == nil {
-		return result, nil
+	if pkg == nil {
+		return make(map[*types.Var]mapDirectiveBinding), nil
 	}
-	for _, file := range pkg.Syntax {
-		filename := pkg.Fset.Position(file.Pos()).Filename
-		if filepath.Base(filename) == "zbpf.go" {
-			continue
-		}
-		docOwners := make(map[*ast.CommentGroup]ast.Decl)
-		varSpecOwners := make(map[*ast.CommentGroup]*ast.ValueSpec)
-		for _, decl := range file.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Doc != nil {
-					docOwners[d.Doc] = d
-				}
-			case *ast.GenDecl:
-				if d.Doc != nil {
-					docOwners[d.Doc] = d
-				}
-				if d.Tok == token.VAR && d.Lparen.IsValid() {
-					for _, spec := range d.Specs {
-						if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
-							varSpecOwners[vs.Doc] = vs
-						}
-					}
-				}
-			}
-		}
-		for _, group := range file.Comments {
-			for _, comment := range group.List {
-				dir, ok := ast.ParseDirective(comment.Slash, comment.Text)
-				if !ok || dir.Tool != "ruraq" || dir.Name != "map" {
-					continue
-				}
-				args, err := dir.ParseArgs()
-				if err != nil {
-					return nil, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("malformed ruraq:map directive: %v", err))
-				}
-				binding, err := parseMapDirective(pkg.Fset, pkg.TypesInfo, pkg.Types, group, comment.Slash, args, docOwners, varSpecOwners, ruraqPackagePath)
-				if err != nil {
-					return nil, err
-				}
-				if _, exists := result[binding.VarObj]; exists {
-					return nil, sourceError(pkg.Fset, comment.Slash, fmt.Sprintf("duplicate ruraq:map directive on %s", binding.VarObj.Name()))
-				}
-				result[binding.VarObj] = binding
-			}
-		}
-	}
-	return result, nil
-}
-
-func isValidKfuncSymbol(symbol string) bool {
-	if symbol == "" {
-		return false
-	}
-	for i := 0; i < len(symbol); i++ {
-		c := symbol[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
-}
-
-func isCanonicalIntrinsicStubBody(body *ast.BlockStmt) bool {
-	if body == nil || len(body.List) != 1 {
-		return false
-	}
-	exprStmt, ok := body.List[0].(*ast.ExprStmt)
-	if !ok {
-		return false
-	}
-	call, ok := exprStmt.X.(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 {
-		return false
-	}
-	ident, ok := call.Fun.(*ast.Ident)
-	if !ok || ident.Name != "panic" {
-		return false
-	}
-	lit, ok := call.Args[0].(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return false
-	}
-	return strings.HasPrefix(lit.Value, `"ruraq: `)
+	return loader.CollectPackageMapDirectives(pkg.Syntax, pkg.Fset, pkg.TypesInfo, pkg.Types, ruraqPackagePath)
 }
 
 func validateKfuncDeclarationSignature(sig *types.Signature, contract kernelOperationContract, packagePath string) error {
@@ -4131,43 +3680,28 @@ func validateKfuncDeclarationSignature(sig *types.Signature, contract kernelOper
 	return nil
 }
 
-func collectPackageKfuncImports(pkg *packages.Package, sourcePackagePath string) (map[*types.Func]kfuncImportBinding, error) {
+func collectPackageKfuncImports(pkg *sourcePackage, sourcePackagePath string) (map[*types.Func]kfuncImportBinding, error) {
 	imports := make(map[*types.Func]kfuncImportBinding)
-	visited := make(map[*packages.Package]bool)
-	var walk func(p *packages.Package) error
-	walk = func(p *packages.Package) error {
-		if p == nil || visited[p] {
-			return nil
+	if pkg == nil {
+		return imports, nil
+	}
+	err := pkg.WalkImports(sourcePackagePath, func(p *sourcePackage) error {
+		dirs, err := parsePackageDirectives(p, sourcePackagePath)
+		if err != nil {
+			return err
 		}
-		visited[p] = true
-		if p.Types != nil && p.Types.Path() == sourcePackagePath {
-			if len(p.Syntax) == 0 {
-				if err := loadPackageDirectiveSource(p, nil); err != nil {
-					return err
-				}
-			}
-			dirs, err := parsePackageDirectives(p, sourcePackagePath)
-			if err != nil {
-				return err
-			}
-			for fn, binding := range dirs.kfuncImports {
-				imports[fn] = binding
-			}
-		}
-		for _, dep := range p.Imports {
-			if err := walk(dep); err != nil {
-				return err
-			}
+		for fn, binding := range dirs.kfuncImports {
+			imports[fn] = binding
 		}
 		return nil
-	}
-	if err := walk(pkg); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
 	return imports, nil
 }
 
-func packageEntryFunctions(pkg *packages.Package, selected, section, sourcePackagePath string) ([]packageEntry, error) {
+func packageEntryFunctions(pkg *sourcePackage, selected, section, sourcePackagePath string) ([]packageEntry, error) {
 	directives, err := parsePackageDirectives(pkg, sourcePackagePath)
 	if err != nil {
 		return nil, err

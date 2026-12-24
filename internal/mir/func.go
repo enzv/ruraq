@@ -1037,3 +1037,212 @@ func verifyMemoryRefs(refs []MemoryRef) error {
 func rejectIR(message string) error {
 	return diag.Errorf("ruraq: compiler IR invariant failed: %s", message)
 }
+
+// IsCallOperation reports whether operation is a direct, deferred, or
+// asynchronous call instruction.
+func IsCallOperation(operation Op) bool {
+	return operation == OpCall || operation == OpGo || operation == OpDefer
+}
+
+// RangeFuncIteratorStopsOnFalse proves that an iterator returns along every
+// path where a yield call returns false. Unsupported boolean transformations,
+// callback reuse, and cyclic false paths are rejected.
+func RangeFuncIteratorStopsOnFalse(plan FunctionParameterPlan) bool {
+	if plan.Parameter == nil || plan.Parameter.Function == nil || len(plan.Calls) == 0 {
+		return false
+	}
+	function := plan.Parameter.Function
+	callBlocks := make(map[*Block]bool, len(plan.Calls))
+	for _, call := range plan.Calls {
+		if call == nil || call.Block == nil || !IsBool(call.Type) || call.ID == NoValue {
+			return false
+		}
+		callBlocks[call.Block] = true
+	}
+	for _, call := range plan.Calls {
+		value := function.Value(call.ID)
+		if value == nil || len(value.Users) == 0 {
+			return false
+		}
+		falseSuccessors := make([]*Block, 0, 1)
+		for _, user := range value.Users {
+			if user == nil {
+				return false
+			}
+			switch user.Operation {
+			case OpIf:
+				if len(user.Args) == 1 && user.Args[0] == call.ID && len(user.Targets) == 2 {
+					falseSuccessors = append(falseSuccessors, user.Targets[1])
+				} else {
+					return false
+				}
+			case OpUnOp:
+				if user.Token != token.NOT || len(user.Args) != 1 || user.Args[0] != call.ID || user.ID == NoValue {
+					return false
+				}
+				negated := function.Value(user.ID)
+				if negated == nil || len(negated.Users) == 0 {
+					return false
+				}
+				for _, condition := range negated.Users {
+					if condition == nil || condition.Operation != OpIf || len(condition.Args) != 1 ||
+						condition.Args[0] != user.ID || len(condition.Targets) != 2 {
+						return false
+					}
+					falseSuccessors = append(falseSuccessors, condition.Targets[0])
+				}
+			default:
+				return false
+			}
+		}
+		if len(falseSuccessors) != 1 || !allPathsReturnBeforeCallback(falseSuccessors[0], callBlocks, make(map[*Block]bool), make(map[*Block]bool)) {
+			return false
+		}
+	}
+	return true
+}
+
+func allPathsReturnBeforeCallback(block *Block, callbackBlocks, visiting, complete map[*Block]bool) bool {
+	if block == nil || callbackBlocks[block] || visiting[block] {
+		return false
+	}
+	if complete[block] {
+		return true
+	}
+	visiting[block] = true
+	defer delete(visiting, block)
+	if len(block.Instructions) == 0 {
+		return false
+	}
+	if block.Instructions[len(block.Instructions)-1].Operation == OpReturn {
+		complete[block] = true
+		return true
+	}
+	if len(block.Successors) == 0 {
+		return false
+	}
+	for _, successor := range block.Successors {
+		if !allPathsReturnBeforeCallback(successor, callbackBlocks, visiting, complete) {
+			return false
+		}
+	}
+	complete[block] = true
+	return true
+}
+
+// ReplaceValueUses rewrites every use of oldID in fn to newID.
+func ReplaceValueUses(fn *Func, oldID, newID ValueID) {
+	if fn == nil || oldID == NoValue || newID == NoValue || oldID == newID {
+		return
+	}
+	for _, block := range fn.Blocks {
+		for _, inst := range block.Instructions {
+			for i, arg := range inst.Args {
+				if arg == oldID {
+					inst.Args[i] = newID
+				}
+			}
+			for i := range inst.PhiEdges {
+				if inst.PhiEdges[i].Value == oldID {
+					inst.PhiEdges[i].Value = newID
+				}
+			}
+			if inst.Call != nil {
+				if inst.Call.Value == oldID {
+					inst.Call.Value = newID
+				}
+				for i, arg := range inst.Call.Args {
+					if arg == oldID {
+						inst.Call.Args[i] = newID
+					}
+				}
+			}
+			if inst.Select != nil {
+				for i := range inst.Select.States {
+					if inst.Select.States[i].Chan == oldID {
+						inst.Select.States[i].Chan = newID
+					}
+					if inst.Select.States[i].Send == oldID {
+						inst.Select.States[i].Send = newID
+					}
+				}
+			}
+		}
+	}
+}
+
+// RebuildValueUsers recomputes every Value.Users slice in fn from its instructions.
+func RebuildValueUsers(fn *Func) {
+	if fn == nil {
+		return
+	}
+	for _, v := range fn.Values {
+		if v != nil {
+			v.Users = v.Users[:0]
+		}
+	}
+	addUser := func(id ValueID, inst *Inst) {
+		if id == NoValue {
+			return
+		}
+		v := fn.Value(id)
+		if v == nil {
+			return
+		}
+		for _, existing := range v.Users {
+			if existing == inst {
+				return
+			}
+		}
+		v.Users = append(v.Users, inst)
+	}
+	for _, block := range fn.Blocks {
+		for _, inst := range block.Instructions {
+			for _, arg := range inst.Args {
+				addUser(arg, inst)
+			}
+			for _, edge := range inst.PhiEdges {
+				addUser(edge.Value, inst)
+			}
+			if inst.Call != nil {
+				addUser(inst.Call.Value, inst)
+				for _, arg := range inst.Call.Args {
+					addUser(arg, inst)
+				}
+			}
+			if inst.Select != nil {
+				for _, state := range inst.Select.States {
+					addUser(state.Chan, inst)
+					addUser(state.Send, inst)
+				}
+			}
+		}
+	}
+}
+
+// RemoveCallEdgesForSites deletes call edges whose CallSite is in sites from fn and module.
+func RemoveCallEdgesForSites(module *Module, fn *Func, sites map[*Inst]bool) {
+	if module == nil || fn == nil || len(sites) == 0 {
+		return
+	}
+	removedEdges := make(map[*CallEdge]bool)
+	keptFn := fn.Calls[:0]
+	for _, edge := range fn.Calls {
+		if edge != nil && sites[edge.CallSite] {
+			removedEdges[edge] = true
+			continue
+		}
+		keptFn = append(keptFn, edge)
+	}
+	fn.Calls = keptFn
+	if len(removedEdges) > 0 {
+		keptMod := module.CallEdges[:0]
+		for _, edge := range module.CallEdges {
+			if removedEdges[edge] {
+				continue
+			}
+			keptMod = append(keptMod, edge)
+		}
+		module.CallEdges = keptMod
+	}
+}

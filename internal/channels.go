@@ -1417,7 +1417,7 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 					} else if len(valueSpec.Values) != 0 {
 						initializer = valueSpec.Values[0]
 					}
-					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg.mirSource()}
+					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg.MIRSource()}
 				}
 			}
 		}
@@ -1425,16 +1425,16 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 			switch node := node.(type) {
 			case *ast.AssignStmt:
 				for _, left := range node.Lhs {
-					channels.recordChannelMutation(pkg.mirSource(), left)
+					channels.recordChannelMutation(pkg.MIRSource(), left)
 				}
 			case *ast.RangeStmt:
 				if node.Tok == token.ASSIGN {
-					channels.recordChannelMutation(pkg.mirSource(), node.Key)
-					channels.recordChannelMutation(pkg.mirSource(), node.Value)
+					channels.recordChannelMutation(pkg.MIRSource(), node.Key)
+					channels.recordChannelMutation(pkg.MIRSource(), node.Value)
 				}
 			case *ast.UnaryExpr:
 				if node.Op == token.AND {
-					channels.recordChannelMutation(pkg.mirSource(), node.X)
+					channels.recordChannelMutation(pkg.MIRSource(), node.X)
 				}
 			}
 			return true

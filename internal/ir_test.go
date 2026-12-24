@@ -17,6 +17,8 @@ import (
 	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
+
+	"ruraq.dev/internal/loader"
 )
 
 func TestIRBoundaryNoSSALeak(t *testing.T) {
@@ -215,10 +217,10 @@ func TestIRSSAInstructionExhaustiveness(t *testing.T) {
 			t.Errorf("SSA instruction %s is missing from the translator and this test", name)
 			continue
 		}
-		if operation := classifyIROperation(sample); operation == IROpUnknown {
+		if operation := loader.ClassifyIROperation(sample); operation == IROpUnknown {
 			t.Errorf("SSA instruction %s is classified as IROpUnknown", name)
 		}
-		if _, err := instructionOperandsInIROrder(sample); err != nil {
+		if _, err := loader.InstructionOperandsInIROrder(sample); err != nil {
 			t.Errorf("SSA instruction %s has no ordered operand translation: %v", name, err)
 		}
 		delete(byName, name)
@@ -463,11 +465,11 @@ func buildIRFixtureFrom(t *testing.T, fixture, entryName string) *ModuleIR {
 	if err != nil {
 		t.Fatalf("load IR fixture: %v", err)
 	}
-	entryObj, ok := loaded.root.Types.Scope().Lookup(entryName).(*types.Func)
+	entryObj, ok := loaded.Root.Types.Scope().Lookup(entryName).(*types.Func)
 	if !ok || entryObj == nil {
 		t.Fatalf("package has no %q", entryName)
 	}
-	module, _, _, err := compiler.reachableModuleIR(loaded, entryObj, compiler.sourcePackagePath, loaded.sources)
+	module, _, _, err := compiler.reachableModuleIR(loaded, entryObj, compiler.sourcePackagePath, loaded.Sources)
 	if err != nil {
 		t.Fatalf("discover IR fixture call graph: %v", err)
 	}
@@ -496,7 +498,7 @@ func buildIRFixtureUnchecked(t *testing.T, fixture, entryName string) *ModuleIR 
 	if err != nil {
 		t.Fatalf("load IR fixture: %v", err)
 	}
-	ssaPackage, err := loaded.buildSSA()
+	ssaPackage, err := loaded.BuildSSA()
 	if err != nil {
 		t.Fatalf("build IR fixture SSA: %v", err)
 	}
@@ -504,7 +506,7 @@ func buildIRFixtureUnchecked(t *testing.T, fixture, entryName string) *ModuleIR 
 	if entry == nil {
 		t.Fatalf("SSA package has no %q", entryName)
 	}
-	if err := loaded.ensureFunctionBuilt(entry); err != nil {
+	if err := loaded.EnsureFunctionBuilt(entry); err != nil {
 		t.Fatalf("build IR fixture entry: %v", err)
 	}
 	var functions []*ssa.Function
@@ -514,14 +516,14 @@ func buildIRFixtureUnchecked(t *testing.T, fixture, entryName string) *ModuleIR 
 		if function == nil || seen[function] {
 			return
 		}
-		if err := loaded.ensureFunctionBuilt(function); err != nil {
+		if err := loaded.EnsureFunctionBuilt(function); err != nil {
 			t.Fatalf("build IR fixture function %s: %v", function.Name(), err)
 		}
 		seen[function] = true
 		functions = append(functions, function)
-		for _, block := range reachableBlocks(function) {
+		for _, block := range loader.ReachableBlocks(function) {
 			for _, instruction := range block.Instrs {
-				common, _, _ := instructionCall(instruction)
+				common, _, _ := loader.InstructionCall(instruction)
 				if common == nil {
 					continue
 				}
@@ -536,7 +538,7 @@ func buildIRFixtureUnchecked(t *testing.T, fixture, entryName string) *ModuleIR 
 		}
 	}
 	visit(entry)
-	module, err := BuildModuleIR(functions, loaded.sources, compiler.sourcePackagePath)
+	module, err := loader.BuildModuleIR(functions, loaded.Sources, compiler.sourcePackagePath, loaderBuildHooks())
 	if err != nil {
 		t.Fatalf("build unchecked IR fixture module: %v", err)
 	}

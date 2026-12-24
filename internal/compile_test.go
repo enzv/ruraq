@@ -833,7 +833,7 @@ func BenchmarkCompileObjects(b *testing.B) {
 			for request := range requests {
 				compiler := newCompiler()
 				compile(b, compiler, request)
-				packageLoads += compiler.packageLoads
+				packageLoads += compiler.PackageLoadCount()
 			}
 		}
 		b.StopTimer()
@@ -851,7 +851,7 @@ func BenchmarkCompileObjects(b *testing.B) {
 			for request := range requests {
 				compile(b, compiler, request)
 			}
-			packageLoads += compiler.packageLoads
+			packageLoads += compiler.PackageLoadCount()
 		}
 		b.StopTimer()
 		b.ReportMetric(float64(len(requests)), "objects/batch")

@@ -20,6 +20,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/txtar"
+
+	"ruraq.dev/internal/loader"
 )
 
 func TestMergeCompileMapsChecksChannelIdentity(t *testing.T) {
@@ -78,18 +80,12 @@ func TestCompilerReleasesFrontendSSAOnRequest(t *testing.T) {
 	if err != nil || program == nil {
 		t.Fatalf("CompileFile(FactorialConstants) = (%v, %v), want a compiled program", program, err)
 	}
-	retained := false
-	for _, loaded := range compiler.packages {
-		retained = retained || loaded.ssaPackages != nil
-	}
-	if !retained {
+	if !compiler.cache.HasRetainedSSA() {
 		t.Fatal("compiler discarded cached SSA before an explicit release")
 	}
 	compiler.ReleaseSSA()
-	for key, loaded := range compiler.packages {
-		if loaded.ssaPackages != nil || loaded.ssaByTypes != nil || loaded.ssaBuilt {
-			t.Errorf("compiler package cache %q retained frontend SSA after compile", key.dir)
-		}
+	if compiler.cache.HasRetainedSSA() {
+		t.Error("compiler package cache retained frontend SSA after ReleaseSSA")
 	}
 }
 
@@ -640,11 +636,11 @@ func TestCompilePackageVersionMetadataIsPackageScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := loadCompilePackages(absPath, nil, "ruraq.dev")
+	loaded, err := loader.LoadCompilePackages(absPath, nil, "ruraq.dev")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources := newSourcePackageMap(loaded)
+	sources := loader.NewSourcePackageMap(loaded)
 	var app, rules *sourcePackage
 	for _, source := range sources {
 		if source.Module == nil {
@@ -662,18 +658,18 @@ func TestCompilePackageVersionMetadataIsPackageScoped(t *testing.T) {
 			t.Fatalf("%s package was not present in the loaded source graph", name)
 		}
 		for _, syntax := range source.Syntax {
-			if _, ok := source.fileGoVersion(syntax); !ok {
+			if _, ok := source.FileGoVersion(syntax); !ok {
 				t.Errorf("%s package has no FileVersions entry for %s", name, source.Fset.Position(syntax.Pos()).Filename)
 			}
 		}
 	}
-	if app.moduleGoVersion != "1.27.0" || app.Module.GoVersion != "1.27.0" {
-		t.Errorf("app module Go version metadata = %q (module %q), want 1.27.0", app.moduleGoVersion, app.Module.GoVersion)
+	if app.ModuleGoVersion != "1.27.0" || app.Module.GoVersion != "1.27.0" {
+		t.Errorf("app module Go version metadata = %q (module %q), want 1.27.0", app.ModuleGoVersion, app.Module.GoVersion)
 	}
-	if rules.moduleGoVersion != "1.23.0" || rules.Module.GoVersion != "1.23.0" {
-		t.Errorf("rules module Go version metadata = %q (module %q), want 1.23.0", rules.moduleGoVersion, rules.Module.GoVersion)
+	if rules.ModuleGoVersion != "1.23.0" || rules.Module.GoVersion != "1.23.0" {
+		t.Errorf("rules module Go version metadata = %q (module %q), want 1.23.0", rules.ModuleGoVersion, rules.Module.GoVersion)
 	}
-	if app.moduleGoVersion == rules.moduleGoVersion {
+	if app.ModuleGoVersion == rules.ModuleGoVersion {
 		t.Fatal("app and rules module Go versions were collapsed into one value")
 	}
 	for _, test := range []struct {
@@ -682,7 +678,7 @@ func TestCompilePackageVersionMetadataIsPackageScoped(t *testing.T) {
 		version string
 	}{{"app", app, "go1.27.0"}, {"rules", rules, "go1.23.0"}} {
 		for _, syntax := range test.source.Syntax {
-			got, ok := test.source.fileGoVersion(syntax)
+			got, ok := test.source.FileGoVersion(syntax)
 			if !ok || got != test.version {
 				t.Errorf("%s file language version = %q, present %v; want %q", test.name, got, ok, test.version)
 			}
@@ -708,11 +704,11 @@ func TestCompileImportedMapUsesLoadedPackageSizesAndLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := loadCompilePackages(absPath, nil, "ruraq.dev")
+	loaded, err := loader.LoadCompilePackages(absPath, nil, "ruraq.dev")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources := newSourcePackageMap(loaded)
+	sources := loader.NewSourcePackageMap(loaded)
 	var policy *sourcePackage
 	for _, source := range sources {
 		if source.PkgPath == "example.org/rules/policy" {

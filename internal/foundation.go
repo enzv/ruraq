@@ -5,6 +5,8 @@ package internal
 
 import (
 	"encoding/binary"
+	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"golang.org/x/tools/go/analysis"
 
 	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
@@ -29,7 +32,6 @@ type (
 	DiagnosticSpec  = diag.Spec
 	Phase           = diag.Phase
 	diagnosticError = diag.Error
-	diagnosticCall  = diag.Call
 )
 
 const (
@@ -55,8 +57,6 @@ func wrapPackageDiagnostic(packagePath, operation string, cause error) error {
 }
 
 func FormatBuildError(dir string, err error) error { return diag.FormatBuild(dir, err) }
-
-func shortDiagnosticPath(dir, filename string) string { return diag.ShortPath(dir, filename) }
 
 func NewLogger(w io.Writer, level slog.Level, jsonFormat bool, phases ...Phase) *slog.Logger {
 	return diag.NewLogger(w, level, jsonFormat, phases...)
@@ -735,18 +735,33 @@ func canWriteProvenance(p memProvenance, width int64) bool  { return mir.CanWrit
 func canReadProvenance(p memProvenance, width int64) bool   { return mir.CanReadProvenance(p, width) }
 
 type (
-	EmbedEntry   = loader.EmbedEntry
-	embedVarPlan = loader.EmbedVarPlan
+	EmbedEntry = mir.EmbedEntry
+
+	sourcePackage    = loader.SourcePackage
+	sourcePackageMap = loader.SourcePackageMap
+	compilePackage   = loader.CompiledPkg
+
+	globalLayout             = mir.GlobalLayout
+	globalAddress            = mir.GlobalAddress
+	rodataSliceInfo          = mir.RodataSliceInfo
+	rodataStructPtrInfo      = mir.RodataStructPtrInfo
+	rodataStringEntry        = mir.RodataStringEntry
+	rodataStringSliceInfo    = mir.RodataStringSliceInfo
+	rodataStructPtrFieldInfo = mir.RodataStructPtrFieldInfo
+	rodataMemFieldInfo       = mir.RodataMemFieldInfo
+	rodataStructValInfo      = mir.RodataStructValInfo
+	rodataUniqueHandleInfo   = mir.RodataUniqueHandleInfo
+	rodataStringMapEntry     = mir.RodataStringMapEntry
+	rodataStringMapInfo      = mir.RodataStringMapInfo
+	RodataEmbedFSInfo        = mir.RodataEmbedFSInfo
+	RodataErrorSentinelInfo  = mir.RodataErrorSentinelInfo
 
 	reentrancyClass = check.ReentrancyClass
 	FunctionBudget  = check.FunctionBudget
 )
 
 const (
-	embedNone   = loader.EmbedNone
-	embedString = loader.EmbedString
-	embedBytes  = loader.EmbedBytes
-	embedFS     = loader.EmbedFS
+	maxRodataBlobBytes = mir.MaxRodataBlobBytes
 
 	MaxCallDepth            = check.MaxCallDepth
 	MaxFunctions            = check.MaxFunctions
@@ -757,3 +772,237 @@ const (
 )
 
 func embedFileLess(x, y string) bool { return loader.EmbedFileLess(x, y) }
+
+func newGlobalLayout() *globalLayout { return mir.NewGlobalLayout() }
+
+func isGlobalDataSection(name string) bool { return mir.IsGlobalDataSection(name) }
+
+func isCallOperationIR(op IROperation) bool { return mir.IsCallOperation(op) }
+
+func isIOReaderAtType(typ types.Type) bool { return mir.IsIOReaderAtType(typ) }
+
+func supportedInterfaceConcreteValue(typ types.Type) bool {
+	return mir.SupportedInterfaceConcreteValue(typ)
+}
+
+func containsIdenticalType(typesSeen []types.Type, typ types.Type) bool {
+	return mir.ContainsIdenticalType(typesSeen, typ)
+}
+
+func identicalFunctionTypes(left, right types.Type) bool {
+	return mir.IdenticalFunctionTypes(left, right)
+}
+
+func rodataStructPtrGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructPtrInfo, bool) {
+	return mir.RodataStructPtrGlobalForValue(fn, val, globals)
+}
+
+func rodataStringSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringSliceInfo, bool) {
+	return mir.RodataStringSliceGlobalForValue(fn, val, globals)
+}
+
+func rodataStructValGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructValInfo, bool) {
+	return mir.RodataStructValGlobalForValue(fn, val, globals)
+}
+
+func rodataStructValFieldPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (rodataStructPtrFieldInfo, bool) {
+	return mir.RodataStructValFieldPtrForValue(fn, val, globals)
+}
+
+func rodataUniqueHandleGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataUniqueHandleInfo, bool) {
+	return mir.RodataUniqueHandleGlobalForValue(fn, val, globals)
+}
+
+func rodataStructPtrScalarFieldForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (constant.Value, bool) {
+	return mir.RodataStructPtrScalarFieldForValue(fn, val, globals)
+}
+
+func rodataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
+	return mir.RodataSliceGlobalForValue(fn, val, globals)
+}
+
+func rodataStringMapForLookupIR(fn *FunctionIR, lookup *InstructionIR, globals *globalLayout) (*GlobalIR, rodataStringMapInfo, bool) {
+	return mir.RodataStringMapForLookup(fn, lookup, globals)
+}
+
+func rodataSliceElementFieldNonZeroIR(fn *FunctionIR, val *ValueIR, globals *globalLayout, sizes types.Sizes) bool {
+	return mir.RodataSliceElementFieldNonZero(fn, val, globals, sizes)
+}
+
+func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringEntry, bool) {
+	return mir.RodataStringGlobalForValue(fn, val, globals)
+}
+
+func RodataEmbedFSGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataEmbedFSInfo, bool) {
+	return mir.RodataEmbedFSGlobalForValue(fn, val, globals)
+}
+
+func DataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
+	return mir.DataSliceGlobalForValue(fn, val, globals)
+}
+
+func RodataErrorSentinelForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataErrorSentinelInfo, bool) {
+	return mir.RodataErrorSentinelForValue(fn, val, globals)
+}
+
+func RodataMemPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataMemFieldInfo, bool) {
+	return mir.RodataMemPtrForValue(fn, val, globals)
+}
+
+func HydratedFuncGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, ast.Expr, bool) {
+	return mir.HydratedFuncGlobalForValue(fn, val, globals)
+}
+
+func addGlobalLayoutMaps(specs map[string]*ebpf.MapSpec, resources map[string]mapResource, sources []objectDataSection) error {
+	for _, section := range sources {
+		if err := addObjectDataSectionMap(specs, resources, section); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func globalPlanHooks() loader.GlobalPlanHooks {
+	return loader.GlobalPlanHooks{
+		IsMapDescriptor:       isMapDescriptorIR,
+		IsMapDescriptorObject: isMapDescriptorObject,
+		ResolveNetipInit: func(layout *mir.GlobalLayout, global *mir.Global) (any, error) {
+			if layout == nil || global == nil {
+				return nil, FormatError("netip global requires a constant MustParse initializer")
+			}
+			return netipInitializer(global, layout.Module)
+		},
+		IsBPFArrayGlobal: func(global *mir.Global, ruraqPackagePath string) bool {
+			kind, ok := mapResourceTypeForGlobal(global, ruraqPackagePath)
+			return ok && kind.kind == ebpf.Array
+		},
+	}
+}
+
+func loaderBuildHooks() loader.BuildHooks {
+	return loader.BuildHooks{
+		ResolveCall: resolveCallTarget,
+		PostPreCallback: func(module *mir.Module, skipMemoryRefs bool) {
+			monomorphizeFuncParamsIR(module, skipMemoryRefs)
+			fuseFuncReturningProducersIR(module, skipMemoryRefs)
+		},
+		PostBuild: func(module *mir.Module, sources loader.SourcePackageMap, sourcePackagePath string) error {
+			if err := annotateGlobalMapDescriptorsIR(module, sources, sourcePackagePath); err != nil {
+				return err
+			}
+			fuseCanonicalLPMLoopsIR(module, sourcePackagePath)
+			return nil
+		},
+	}
+}
+
+func (compiler *Compiler) reachableHooks() loader.ReachableHooks {
+	return loader.ReachableHooks{
+		Build:                    loaderBuildHooks(),
+		Global:                   globalPlanHooks(),
+		Logger:                   compiler.log(PhaseMIR),
+		MaxFunctions:             maxFunctions,
+		PlanBoundedRecursion:     planBoundedRecursiveCallsIR,
+		SupportedProgramArraySig: supportedProgramArraySignature,
+		IsProgramArrayType:       isProgramArrayType,
+		BindDynamicObjectInterfaceCalls: bindDynamicObjectInterfaceExternalCalls,
+		BindXDPFragmentReadAtCalls:      bindXDPFragmentReadAtExternalCalls,
+		IsPackageEntry: func(root *loader.SourcePackage, fn *types.Func, packagePath string) bool {
+			directives, _ := parsePackageDirectives(root, packagePath)
+			_, directed := directives.entries[fn]
+			return directed || entryContext(fn, packagePath) != ""
+		},
+		ObjectConcreteType: func(module *mir.Module, fn *mir.Func, id mir.ValueID) types.Type {
+			return objectConcreteType(module, fn, id, make(map[mir.ValueID]bool))
+		},
+		IsObjectReaderAt: func(fn *mir.ExternalFunc, packagePath string) bool {
+			return isObjectReaderAt(objectCalleeFromExternal(fn), packagePath)
+		},
+	}
+}
+
+func planGlobalDataFromModuleIR(sources sourcePackageMap, module *ModuleIR, packageModified map[*types.Var]bool, ruraqPackagePath string) (*globalLayout, error) {
+	return loader.PlanGlobalDataFromModuleIR(sources, module, packageModified, ruraqPackagePath, globalPlanHooks())
+}
+
+func firstUsedAnyGlobalIR(used map[*GlobalIR]bool, ruraqPackagePath string) *GlobalIR {
+	return loader.FirstUsedAnyGlobalIR(used, ruraqPackagePath, globalPlanHooks())
+}
+
+func sentinelErrorCodeObject(object *types.Var, ruraqPackagePath string) (uint64, bool) {
+	return loader.SentinelErrorCodeObject(object, ruraqPackagePath)
+}
+
+func referencedPackageGlobalsIR(module *ModuleIR) map[*GlobalIR]bool {
+	return loader.ReferencedPackageGlobalsIR(module)
+}
+
+func modifiedPackageGlobalsIR(functions []*FunctionIR) map[*GlobalIR]bool {
+	return loader.ModifiedPackageGlobalsIR(functions)
+}
+
+func isReadOnlyStringMapGlobalType(typ types.Type) bool {
+	return loader.IsReadOnlyStringMapGlobalType(typ)
+}
+func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
+	return loader.RodataStringMapModifiedIR(functions, target)
+}
+func isReadOnlyStructPointerGlobalType(typ types.Type) bool {
+	return loader.IsReadOnlyStructPointerGlobalType(typ)
+}
+func findSyncOnceDoTargetsIR(functions []*FunctionIR, used map[*GlobalIR]bool) map[*GlobalIR]*FunctionIR {
+	return loader.FindSyncOnceDoTargetsIR(functions, used)
+}
+func isPointerType(typ types.Type) bool { return mir.IsPointerType(typ) }
+func removeCallEdgesForSitesIR(module *ModuleIR, fn *FunctionIR, sites map[*InstructionIR]bool) {
+	mir.RemoveCallEdgesForSites(module, fn, sites)
+}
+func packageInputs(dir string, patterns []string) ([]string, map[string][]byte, []string, string, error) {
+	return loader.PackageInputs(dir, patterns)
+}
+func globalOrParameterRootIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool) {
+	return loader.GlobalOrParameterRootIR(function, id, visiting)
+}
+func supportedStaticInterfaceConcreteValue(typ types.Type) bool {
+	return mir.SupportedInterfaceConcreteValue(typ)
+}
+
+func planFunctionValueParametersIR(module *ModuleIR) (map[*ValueIR]FunctionParameterPlanIR, error) {
+	return loader.PlanFunctionValueParametersIR(module)
+}
+
+func callbackPlanningReachableFunctions(module *ModuleIR) map[*FunctionIR]bool {
+	return loader.CallbackPlanningReachableFunctions(module)
+}
+
+func foldReflectTypeForIR(module *ModuleIR, sizes types.Sizes) int {
+	return loader.FoldReflectTypeForIR(module, sizes)
+}
+
+func compilationSourceFilesIR(functions []*FunctionIR, sourceRoot string) []string {
+	return loader.CompilationSourceFilesIR(functions, sourceRoot)
+}
+
+func packageFunctionSignature(function *types.Func) string {
+	return loader.PackageFunctionSignature(function)
+}
+
+func containsCompiledGoFile(files []string, requested string) bool {
+	return loader.ContainsCompiledGoFile(files, requested)
+}
+
+func samePath(a, b string) bool { return loader.SamePath(a, b) }
+
+func AnalyzerSSARequirements() []*analysis.Analyzer { return loader.AnalyzerSSARequirements() }
+
+func buildAnalyzerModuleIR(pass *analysis.Pass, entry *types.Func, sources sourcePackageMap, packagePath string) (*ModuleIR, error) {
+	return loader.BuildAnalyzerModuleIR(pass, entry, sources, packagePath, loaderBuildHooks())
+}
+
+func analyzerSourcePackages(pass *analysis.Pass) sourcePackageMap {
+	return loader.AnalyzerSourcePackages(pass)
+}
+
+func rangeFuncIteratorStopsOnFalseIR(plan FunctionParameterPlanIR) bool {
+	return mir.RangeFuncIteratorStopsOnFalse(plan)
+}

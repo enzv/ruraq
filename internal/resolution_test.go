@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+
+	"ruraq.dev/internal/loader"
 )
 
 func TestResolutionAdd32FourOrigins(t *testing.T) {
@@ -56,8 +58,8 @@ func TestResolutionTrimPrefixOrdinaryBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadPackage(testdata/resolution.go): %v", err)
 	}
-	sources := newSourcePackageMap(loaded.loaded)
-	entryObj, ok := loaded.root.Types.Scope().Lookup("ResolutionTrimBounded").(*types.Func)
+	sources := loader.NewSourcePackageMap(loaded.Loaded)
+	entryObj, ok := loaded.Root.Types.Scope().Lookup("ResolutionTrimBounded").(*types.Func)
 	if !ok || entryObj == nil {
 		t.Fatal("missing ResolutionTrimBounded function")
 	}
@@ -114,8 +116,8 @@ func TestResolutionEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources := newSourcePackageMap(loaded.loaded)
-	entryObj, ok := loaded.root.Types.Scope().Lookup("ResolutionEdgesAdd32").(*types.Func)
+	sources := loader.NewSourcePackageMap(loaded.Loaded)
+	entryObj, ok := loaded.Root.Types.Scope().Lookup("ResolutionEdgesAdd32").(*types.Func)
 	if !ok || entryObj == nil {
 		t.Fatal("missing ResolutionEdgesAdd32 function")
 	}

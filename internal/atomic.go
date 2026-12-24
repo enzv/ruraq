@@ -48,10 +48,6 @@ const (
 	atomicSwap           atomicOperationName = "Swap"
 )
 
-func atomicOperationWrites(operation atomicOperationName) bool {
-	return operation != atomicLoad
-}
-
 var atomicFunctionTypes = map[string]struct{}{
 	"Int32":   {},
 	"Int64":   {},
@@ -121,8 +117,8 @@ func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (atomicCa
 		if !isTypedSyncAtomicMethodObject(callee) {
 			return atomicCallPlan{}, FormatError("sync/atomic.%s shared package storage requires a sync/atomic typed value", operation)
 		}
-		location, found := analysis.globals.addressIR(pointer.global)
-		if !found || location.section == ".rodata" {
+		location, found := analysis.globals.Address(pointer.global)
+		if !found || location.Section == ".rodata" {
 			return atomicCallPlan{}, FormatError("sync/atomic.%s requires writable package-global storage", operation)
 		}
 	}

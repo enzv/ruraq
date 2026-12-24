@@ -87,7 +87,6 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 	if source == nil || source.Package == nil {
 		return nil, FormatError("ruraq: analyzer source package is unavailable")
 	}
-	pkg := source.Package
 	reported := make(map[token.Pos]bool)
 	report := func(pos token.Pos, err error) {
 		if err == nil {
@@ -110,7 +109,7 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 		pass.Report(item)
 	}
 
-	directives, err := parsePackageDirectives(pkg, path)
+	directives, err := parsePackageDirectives(source, path)
 	if err != nil {
 		report(token.NoPos, err)
 	}
