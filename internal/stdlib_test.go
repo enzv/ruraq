@@ -28,6 +28,9 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+
+	"ruraq.dev/internal/bpf"
+	"ruraq.dev/internal/check"
 )
 
 func externalFunctionForTest(t *testing.T, packagePath, name string) *ExternalFunc {
@@ -99,41 +102,38 @@ func TestStandardLibraryResolverIRCoverage(t *testing.T) {
 			name:     "random bounded call",
 			function: externalFunctionForTest(t, "math/rand/v2", "IntN"),
 			resolve: func(function *ExternalFunc) bool {
-				operation, ok := resolveMathRandV2OperationIR(function)
-				return ok && operation.name == "IntN" && operation.bounded && operation.signed
+				name, bounded, signed, ok := bpf.ResolveMathRandV2DetailsIR(function)
+				return ok && name == "IntN" && bounded && signed
 			},
 		},
 		{
 			name:     "time constructor",
 			function: externalFunctionForTest(t, "time", "Now"),
 			resolve: func(function *ExternalFunc) bool {
-				operation, ok := resolveTimeStdlibOperationIR(function)
-				return ok && operation == timeStdlibNow
+				operation, ok := bpf.ResolveTimeStdlibOperationCodeIR(function)
+				return ok && operation == check.TimeStdlibNow
 			},
 		},
 		{
 			name:     "time method",
 			function: externalMethodForTest(t, "time", "Time", "Sub"),
 			resolve: func(function *ExternalFunc) bool {
-				operation, ok := resolveTimeStdlibOperationIR(function)
-				return ok && operation == timeStdlibSub
+				operation, ok := bpf.ResolveTimeStdlibOperationCodeIR(function)
+				return ok && operation == check.TimeStdlibSub
 			},
 		},
 		{
 			name:     "netip constructor",
 			function: externalFunctionForTest(t, "net/netip", "MustParsePrefix"),
 			resolve: func(function *ExternalFunc) bool {
-				operation, ok := resolveNetipOperationIR(function)
-				return ok && operation == netipOpParse
+				operation, ok := bpf.ResolveNetipOperationCodeIR(function)
+				return ok && operation == check.NetipOpParse
 			},
 		},
 		{
 			name:     "slog call",
 			function: externalFunctionForTest(t, "log/slog", "LogAttrs"),
-			resolve: func(function *ExternalFunc) bool {
-				operation, ok := resolveSlogOperationIR(function)
-				return ok && operation.logAttrs
-			},
+			resolve:  bpf.ResolveSlogLogAttrsIR,
 		},
 		{
 			name:     "slog constructor",
@@ -186,8 +186,8 @@ func TestNetipIRConstantPlanning(t *testing.T) {
 				if instruction.Operation != IROpCall || instruction.Call == nil {
 					continue
 				}
-				operation, supported := resolveNetipOperationIR(instruction.Call.ExternalFunction())
-				if !supported || operation != netipOpParse || instruction.Call.ExternalFunction().Name != "MustParsePrefix" {
+				operation, supported := bpf.ResolveNetipOperationCodeIR(instruction.Call.ExternalFunction())
+				if !supported || operation != check.NetipOpParse || instruction.Call.ExternalFunction().Name != "MustParsePrefix" {
 					continue
 				}
 				value, err := parseNetipConstantIR(instruction)
@@ -224,7 +224,7 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 						if instruction.Operation != IROpCall || instruction.Call == nil {
 							continue
 						}
-						if _, supported := resolveSlogOperationIR(instruction.Call.ExternalFunction()); supported {
+						if _, supported := bpf.ResolveSlogOperationIR(instruction.Call.ExternalFunction()); supported {
 							function, call = candidate, instruction
 							break
 						}
@@ -240,20 +240,20 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 			if call == nil {
 				t.Fatal("fixture has no structured logging call in module IR")
 			}
-			operation, _ := resolveSlogOperationIR(call.Call.ExternalFunction())
+			operation, _ := bpf.ResolveSlogOperationIR(call.Call.ExternalFunction())
 			analysis := &functionAnalysis{IrFunction: function, PackagePath: module.SourcePackagePath}
-			site, err := planSlogCallIR(call, operation, analysis)
+			site, fieldRefs, err := bpf.PlanSlogCallSiteIR(call, operation, analysis)
 			if err != nil {
 				t.Fatalf("planSlogCallIR(): %v", err)
 			}
-			if len(site.site.Fields) != len(test.wantFields) {
-				t.Fatalf("planned fields = %+v; want keys %v", site.site.Fields, test.wantFields)
+			if len(site.Fields) != len(test.wantFields) {
+				t.Fatalf("planned fields = %+v; want keys %v", site.Fields, test.wantFields)
 			}
 			for index, key := range test.wantFields {
-				if site.site.Fields[index].Key != key {
-					t.Errorf("field %d key = %q, want %q", index, site.site.Fields[index].Key, key)
+				if site.Fields[index].Key != key {
+					t.Errorf("field %d key = %q, want %q", index, site.Fields[index].Key, key)
 				}
-				if site.fields[index].valueID == NoValue || site.fields[index].function != function {
+				if fieldRefs[index].ValueID == NoValue || fieldRefs[index].Function != function {
 					t.Errorf("field %q does not retain a function-local ValueID", key)
 				}
 			}

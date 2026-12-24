@@ -14,6 +14,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+
+	"ruraq.dev/internal/bpf"
 )
 
 func TestCompileGenericInstantiation(t *testing.T) {
@@ -250,16 +252,16 @@ func TestRepeatedDeferPlanProvesBoundAndArgumentStorage(t *testing.T) {
 			t.Fatalf("module IR has no %s entry", test.function)
 		}
 		source := functionIR.Source
-		plans := planRepeatedDefersIR(functionIR, source.TypesInfo, functionIR.Blocks, source.TypesSizes, module.SourcePackagePath)
+		plans := bpf.PlanRepeatedDeferArgsIR(functionIR, source.TypesInfo, functionIR.Blocks, source.TypesSizes, module.SourcePackagePath)
 		if len(plans) != 1 {
 			t.Fatalf("%s repeated defer plans = %d, want one", test.function, len(plans))
 		}
 		for _, plan := range plans {
-			if plan.maxCalls != test.maxCalls {
-				t.Errorf("%s maximum repeated calls = %d, want %d", test.function, plan.maxCalls, test.maxCalls)
+			if plan.MaxCalls != test.maxCalls {
+				t.Errorf("%s maximum repeated calls = %d, want %d", test.function, plan.MaxCalls, test.maxCalls)
 			}
-			if len(plan.arguments) != 1 || len(plan.argumentTypes) != 1 || plan.recordSize != 8 || plan.totalSize != test.total {
-				t.Errorf("%s defer record layout = args %d, types %d, record %d, total %d; want one changing scalar argument, 8-byte records, %d total bytes", test.function, len(plan.arguments), len(plan.argumentTypes), plan.recordSize, plan.totalSize, test.total)
+			if len(plan.Arguments) != 1 || plan.ArgumentTypes != 1 || plan.RecordSize != 8 || plan.TotalSize != test.total {
+				t.Errorf("%s defer record layout = args %d, types %d, record %d, total %d; want one changing scalar argument, 8-byte records, %d total bytes", test.function, len(plan.Arguments), plan.ArgumentTypes, plan.RecordSize, plan.TotalSize, test.total)
 			}
 		}
 	}
@@ -446,8 +448,8 @@ func TestIRTracksInterproceduralPointerWritesAndClosureCaptures(t *testing.T) {
 	if !ok {
 		t.Fatalf("forwarded slice argument has no fixed IR backing: value=%v", argument)
 	}
-	if layout.backing != backing {
-		t.Fatalf("forwarded slice IR backing = %d, want caller allocation %d", layout.backing, backing)
+	if layout.Backing != backing {
+		t.Fatalf("forwarded slice IR backing = %d, want caller allocation %d", layout.Backing, backing)
 	}
 	var hasCallerTailWrite bool
 	for access := range sliceEffects[entryIR].WriteAccesses {

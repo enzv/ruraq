@@ -15,7 +15,7 @@
 // updating that result with fixed-width scalar arithmetic, and one constant explicit
 // panic in a single straight-line block whose final registered closure calls recover
 // directly and discards the payload.
-package internal
+package bpf
 
 import (
 	"go/ast"

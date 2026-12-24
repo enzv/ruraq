@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+
+	"ruraq.dev/internal/bpf"
 )
 
 func TestRecoverOutsideDeferReturnsNil(t *testing.T) {
@@ -64,12 +66,12 @@ func TestMIRExplicitPanicRecoveryPlanUsesIR(t *testing.T) {
 	if helper == nil {
 		t.Fatal("existing unwind fixture has no recoverExplicitPanic helper in ModuleIR")
 	}
-	plan, ok := planExplicitPanicRecoveryIR(helper, helper.Blocks)
+	panicInst, recoverInst, defers, hasResult, ok := bpf.PlanExplicitPanicRecoveryDetailsIR(helper, helper.Blocks)
 	if !ok {
 		t.Fatal("MIR planner rejected the existing bounded explicit-recovery fixture")
 	}
-	if plan.panic == nil || plan.recover == nil || len(plan.defers) != 1 || plan.result == nil {
-		t.Fatalf("MIR recovery plan is incomplete: panic=%v recover=%v defers=%d result=%v", plan.panic, plan.recover, len(plan.defers), plan.result)
+	if panicInst == nil || recoverInst == nil || len(defers) != 1 || !hasResult {
+		t.Fatalf("MIR recovery plan is incomplete: panic=%v recover=%v defers=%d result=%v", panicInst, recoverInst, len(defers), hasResult)
 	}
 }
 
@@ -79,16 +81,16 @@ func TestMIRRepeatedDeferPlanUsesValueIDs(t *testing.T) {
 	if function == nil || function.Source == nil {
 		t.Fatal("compiled module has no source-backed entry FunctionIR")
 	}
-	plans := planRepeatedDefersIR(function, function.Source.TypesInfo, function.Blocks, function.Source.TypesSizes, function.PkgPath)
+	plans := bpf.PlanRepeatedDeferArgsIR(function, function.Source.TypesInfo, function.Blocks, function.Source.TypesSizes, function.PkgPath)
 	if len(plans) != 1 {
 		t.Fatalf("MIR repeated-defer plans = %d, want 1", len(plans))
 	}
 	for _, plan := range plans {
-		if plan.maxCalls <= 0 || len(plan.arguments) != 1 {
-			t.Fatalf("MIR repeated-defer plan has maxCalls=%d and %d arguments, want a bounded call with one dynamic argument", plan.maxCalls, len(plan.arguments))
+		if plan.MaxCalls <= 0 || len(plan.Arguments) != 1 {
+			t.Fatalf("MIR repeated-defer plan has maxCalls=%d and %d arguments, want a bounded call with one dynamic argument", plan.MaxCalls, len(plan.Arguments))
 		}
-		if plan.arguments[0] == NoValue || function.Value(plan.arguments[0]) == nil {
-			t.Fatalf("MIR repeated-defer argument ID %d is not defined in the entry function", plan.arguments[0])
+		if plan.Arguments[0] == NoValue || function.Value(plan.Arguments[0]) == nil {
+			t.Fatalf("MIR repeated-defer argument ID %d is not defined in the entry function", plan.Arguments[0])
 		}
 	}
 }
@@ -113,9 +115,9 @@ func TestMIRClosedChannelRecoveryPlanUsesIR(t *testing.T) {
 			}
 		}
 	}
-	plan, ok := planClosedChannelSendRecoveryIR(helper, helper.Blocks, send)
-	if !ok || plan.send != send || plan.recover == nil || len(plan.defers) != 1 {
-		t.Fatalf("MIR closed-channel recovery plan = (%#v, %t), want the send, one defer, and recover", plan, ok)
+	sendInst, recoverInst, defers, ok := bpf.PlanClosedChannelSendRecoveryDetailsIR(helper, helper.Blocks, send)
+	if !ok || sendInst != send || recoverInst == nil || len(defers) != 1 {
+		t.Fatalf("MIR closed-channel recovery plan = (%v, %v, %d, %t), want the send, one defer, and recover", sendInst, recoverInst, len(defers), ok)
 	}
 }
 

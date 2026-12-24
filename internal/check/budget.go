@@ -30,9 +30,9 @@ const (
 	// MaxProgramInstructions is the maximum emitted instruction budget.
 	MaxProgramInstructions = 100_000
 	// MaxCallDepth is the maximum subprogram call depth accepted by the compiler.
-	MaxCallDepth = 8
+	MaxCallDepth = mir.MaxCallDepth
 	// MaxFunctions is the maximum number of functions in one compiled call graph.
-	MaxFunctions = 256
+	MaxFunctions = mir.MaxFunctions
 )
 
 // ReentrancyClass classifies whether a compiled program's scratch storage is
@@ -45,119 +45,19 @@ const (
 )
 
 // FunctionBudget is the target-facing resource contract for one source
-// function. Static reservations are known before lowering; measured fields are
-// filled from emitted code and checked against the same limits.
-type FunctionBudget struct {
-	StackLimit               int
-	InstructionLimit         int
-	CallDepthLimit           int
-	CallDepth                int
-	ReservedGeneralRegisters int
-	CommittedStackBytes      int
-	RepeatedDeferBytes       int
-	MeasuredStackBytes       int
-	MeasuredInstructionCount int
-	Measured                 bool
-}
-
-// Validate checks that the function's static reservations, call depth, and
-// measured codegen usage satisfy its planned resource limits.
-func (b FunctionBudget) Validate(name string) error {
-	if name == "" {
-		name = "<anonymous>"
-	}
-	if b.StackLimit < 0 {
-		return diag.Errorf("ruraq: %s has negative stack limit %d", name, b.StackLimit)
-	}
-	if b.InstructionLimit < 0 {
-		return diag.Errorf("ruraq: %s has negative instruction limit %d", name, b.InstructionLimit)
-	}
-	if b.CallDepthLimit < 0 {
-		return diag.Errorf("ruraq: %s has negative call depth limit %d", name, b.CallDepthLimit)
-	}
-	if b.CallDepth < 0 {
-		return diag.Errorf("ruraq: %s has negative call depth %d", name, b.CallDepth)
-	}
-	if b.CommittedStackBytes < 0 {
-		return diag.Errorf("ruraq: %s has negative committed stack use %d", name, b.CommittedStackBytes)
-	}
-	if b.MeasuredStackBytes < 0 {
-		return diag.Errorf("ruraq: %s has negative measured stack use %d", name, b.MeasuredStackBytes)
-	}
-	if b.MeasuredInstructionCount < 0 {
-		return diag.Errorf("ruraq: %s has negative measured instruction count %d", name, b.MeasuredInstructionCount)
-	}
-
-	callDepthLimit := b.CallDepthLimit
-	if callDepthLimit == 0 {
-		callDepthLimit = MaxCallDepth
-	}
-	if b.CallDepth > callDepthLimit {
-		return diag.Errorf("ruraq: %s call depth %d exceeds planned limit %d", name, b.CallDepth, callDepthLimit)
-	}
-
-	if b.StackLimit > 0 {
-		if b.CommittedStackBytes > b.StackLimit {
-			return diag.Errorf("ruraq: %s committed stack use %d exceeds planned limit %d", name, b.CommittedStackBytes, b.StackLimit)
-		}
-		if b.MeasuredStackBytes > b.StackLimit {
-			return diag.Errorf("ruraq: %s measured stack use %d exceeds planned limit %d", name, b.MeasuredStackBytes, b.StackLimit)
-		}
-	}
-	if b.Measured && b.MeasuredStackBytes < b.CommittedStackBytes {
-		return diag.Errorf("ruraq: %s measured stack use %d is below committed reservation %d", name, b.MeasuredStackBytes, b.CommittedStackBytes)
-	}
-
-	if b.InstructionLimit > 0 && b.MeasuredInstructionCount > b.InstructionLimit {
-		return diag.Errorf("ruraq: %s measured instruction use %d exceeds planned limit %d", name, b.MeasuredInstructionCount, b.InstructionLimit)
-	}
-
-	return nil
-}
+// function.
+type FunctionBudget = mir.FunctionBudget
 
 // CallSiteIRPlan is the lowering contract for one statically resolved call.
-// Its identities and operands are local to the caller's mir.Func.
-type CallSiteIRPlan struct {
-	Site              *mir.Inst
-	Callee            *mir.Func
-	Arguments         []mir.ValueID
-	Captures          []mir.ValueID
-	Layout            mir.CallLayout
-	FunctionParameter *mir.Value
-}
+type CallSiteIRPlan = mir.CallSiteIRPlan
 
 // CallSitePlan is the resource planner's IR call-edge contract for backend
 // lowering.
-type CallSitePlan struct {
-	Kind   mir.CallKind
-	Layout mir.CallLayout
-
-	IR                  CallSiteIRPlan
-	CallSiteIR          *mir.Inst
-	CalleeIR            *mir.Func
-	ArgumentsIR         []mir.ValueID
-	CapturesIR          []mir.ValueID
-	FunctionParameterIR *mir.Value
-}
+type CallSitePlan = mir.CallSitePlan
 
 // FunctionPlan binds one function's verified IR, effects, lifetime facts,
-// calling convention, and resource budget so lowering cannot infer a second
-// ABI or budget independently.
-type FunctionPlan struct {
-	Function             *mir.Func
-	Entry                bool
-	Effects              mir.EffectSummary
-	Escapes              mir.EscapeSummary
-	Proofs               []mir.ProofWitness
-	ABI                  mir.CallLayout
-	HasABI               bool
-	CallSites            []CallSitePlan
-	FunctionParameters   map[*mir.Value]mir.FunctionParameterPlan
-	Ownership            any
-	Arena                any
-	Budget               FunctionBudget
-	RequiredCapabilities []isa.Requirement
-}
+// calling convention, and resource budget.
+type FunctionPlan = mir.FunctionPlan
 
 // SelectResourcePlan records the planned stack and channel requirements for
 // one buffered select statement.

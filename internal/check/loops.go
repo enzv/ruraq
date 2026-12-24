@@ -49,10 +49,7 @@ import (
 // LoopPlan records the termination proof shared by semantic validation
 // and resource planners. A static maximum is required when a loop determines
 // storage capacity; a dynamic bound can still be valid for ordinary BPF code.
-type LoopPlan struct {
-	MaximumIterations int
-	HasStaticMaximum  bool
-}
+type LoopPlan = mir.LoopPlan
 
 type sourceLoopPlan struct {
 	maximumIterations int

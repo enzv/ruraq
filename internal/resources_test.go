@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+
+	"ruraq.dev/internal/bpf"
 	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/go/packages"
 )
@@ -410,7 +412,7 @@ func TestFunctionPlanBindsIRSummariesProofsABIAndBudget(t *testing.T) {
 func TestResourcePlanCombinesMapAndLocalChannelStackReservations(t *testing.T) {
 	entryIR := testFunctionIR("Entry", testFunctionSignature(nil), nil)
 	module := &ModuleIR{Entry: entryIR, Functions: []*FunctionIR{entryIR}}
-	goMaps := &goMapCompilation{stackBytesIR: map[*FunctionIR]uint64{entryIR: 96}}
+	goMaps := bpf.NewGoMapCompilationWithStackBytes(map[*FunctionIR]uint64{entryIR: 96})
 	makeChannel := &InstructionIR{Operation: IROpMakeChan}
 	channels := &channelCompilation{ByLocalIR: map[*InstructionIR]*localChannelResource{
 		makeChannel: {IrFunction: entryIR, IrMake: makeChannel, Capacity: 2, ElementSize: 8},
@@ -435,7 +437,7 @@ func TestResourcePlanCombinesMapAndLocalChannelStackReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	goMaps.stackBytesIR[entryIR] = uint64(maxStackBytes - localChannelSlotsOffset - 2*8 + 1)
+	goMaps.StackBytesIR()[entryIR] = uint64(maxStackBytes - localChannelSlotsOffset - 2*8 + 1)
 	if _, err := PlanModuleResources(module, ebpf.XDP, channels, nil, nil, goMaps); err == nil {
 		t.Fatal("resource plan accepted combined map and channel reservations above the stack limit")
 	}

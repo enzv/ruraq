@@ -872,125 +872,27 @@ const (
 )
 
 // StaticSliceLayout describes a statically bounded slice backing layout.
-type StaticSliceLayout struct {
-	Backing  ValueID
-	Element  types.Type
-	Offset   int64
-	Length   int64
-	Capacity int64
-}
+type StaticSliceLayout = mir.StaticSliceLayout
 
-type staticSliceLayoutIR = StaticSliceLayout
+type StaticAppendLayout = mir.StaticAppendLayout
 
-// StaticAppendLayout describes a statically lowered append expression.
-type StaticAppendLayout struct {
-	Base   StaticSliceLayout
-	Result StaticSliceLayout
-}
+type LocalSliceMemoryLayout = mir.LocalSliceMemoryLayout
 
-// LocalSliceMemoryLayout describes a stack/local slice element layout.
-type LocalSliceMemoryLayout struct {
-	Element types.Type
-}
+type PacketView = mir.PacketView
 
-// PacketView describes a proven packet slice view in MIR.
-type PacketView struct {
-	Root   ValueID
-	Region RegionKind
-	Start  int64
-	End    int64
-}
+type PacketGuard = mir.PacketGuard
 
-type packetViewIR = PacketView
+type ExplicitPanicRecoveryPlan = mir.ExplicitPanicRecoveryPlan
 
-// PacketGuard describes a dominating packet bounds guard in MIR.
-type PacketGuard struct {
-	Root    ValueID
-	Size    int64
-	Success int
-}
+type RepeatedDeferPlan = mir.RepeatedDeferPlan
 
-type packetGuardIR = PacketGuard
+type KernelOperation = mir.KernelOperation
 
-// ExplicitPanicRecoveryPlan summarizes a proven local panic/recover unwind.
-type ExplicitPanicRecoveryPlan struct {
-	Panic   *InstructionIR
-	Recover *InstructionIR
-	Defers  []*InstructionIR
-}
+type KernelResourceContract = mir.KernelResourceContract
 
-// RepeatedDeferPlan summarizes a bounded repeated defer loop.
-type RepeatedDeferPlan struct {
-	MaxCalls int
-	Raw      any
-}
+type KernelOperationContract = mir.KernelOperationContract
 
-type repeatedDeferPlanIR = RepeatedDeferPlan
-
-// KernelOperation describes a kernel helper projection call.
-type KernelOperation struct {
-	Receiver        *kernelProjection
-	Result          *kernelProjection
-	Trusted         bool
-	ContextReceiver bool
-}
-
-// KernelResourceContract describes a kernel-managed resource type contract.
-type KernelResourceContract struct {
-	GoTypeName           string
-	BTFStructName        string
-	KernelManaged        bool
-	StackOnly            bool
-	KptrSupported        bool
-	AcquireKfunc         string
-	ReleaseKfunc         string
-	RequiresRCUOnKptrAcq bool
-	OpaqueNonAllocatable bool
-	ABIVariant           string
-}
-
-type kernelResourceContract = KernelResourceContract
-
-// KernelOperationContract describes a registered kfunc contract.
-type KernelOperationContract struct {
-	Symbol            string
-	Resource          string
-	Flags             mir.KfuncFlag
-	Ownership         mir.KfuncOwnershipEffect
-	MemoryEffect      string
-	Execution         mir.KfuncExecutionPolicy
-	RequiresGPL       bool
-	RequiresKernelBTF bool
-	ParamCount        int
-	ReturnsPointer    bool
-}
-
-// ContractView exposes the program contract metadata needed by semantic and
-// analyzer checks without depending on internal/compile.go's private types.
-type ContractView struct {
-	ID            int
-	Kind          ebpf.ProgramType
-	Name          string
-	Context       string
-	ContextClass  int
-	Returns       int
-	ABI           int
-	TargetKind    int
-	Section       string
-	Observes      bool
-	ReturnsErrno  bool
-	HasEntryABI   bool
-	PriorVerdict  int // >= 0 when abiPlan has an explicit priorVerdict index, else -1
-	VerdictABIMap map[int64]int32
-	Raw           any
-}
-
-func (c ContractView) contextRead(ext *ExternalFunc, packagePath string) (struct{}, bool) {
-	return struct{}{}, host.ContractContextRead(c, ext, packagePath)
-}
-func (c ContractView) observes() bool                 { return c.Observes }
-func (c ContractView) returnsErrno() bool          { return c.ReturnsErrno }
-func (c ContractView) verdictABIMap() map[int64]int32 { return c.VerdictABIMap }
+type ContractView = mir.ContractView
 
 type programContract = ContractView
 
@@ -1017,17 +919,17 @@ type GoMapView interface {
 
 type goMapCompilation = GoMapView
 
-// Contract and stdlib enum constants matching internal/compile.go and internal/stdlib.go.
+// Contract and stdlib enum constants matching mir.
 const (
-	ContractCgroupBind4 = iota + 1
-	ContractCgroupBind6
-	ContractCgroupConnect4
-	ContractCgroupConnect6
-	ContractCgroupSendMsg4
-	ContractCgroupSendMsg6
-	ContractCgroupRecvMsg4
-	ContractCgroupRecvMsg6
-	ContractCgroupGetSockOpt
+	ContractCgroupBind4      = mir.ContractCgroupBind4
+	ContractCgroupBind6      = mir.ContractCgroupBind6
+	ContractCgroupConnect4   = mir.ContractCgroupConnect4
+	ContractCgroupConnect6   = mir.ContractCgroupConnect6
+	ContractCgroupSendMsg4   = mir.ContractCgroupSendMsg4
+	ContractCgroupSendMsg6   = mir.ContractCgroupSendMsg6
+	ContractCgroupRecvMsg4   = mir.ContractCgroupRecvMsg4
+	ContractCgroupRecvMsg6   = mir.ContractCgroupRecvMsg6
+	ContractCgroupGetSockOpt = mir.ContractCgroupGetSockOpt
 )
 
 const (
@@ -1043,8 +945,8 @@ const (
 )
 
 const (
-	ContextSKB = iota + 1
-	ContextNetfilter
+	ContextSKB       = mir.ContextSKB
+	ContextNetfilter = mir.ContextNetfilter
 )
 
 const (
@@ -1053,17 +955,17 @@ const (
 )
 
 const (
-	ReturnAny = iota
-	ReturnSocketFilter
-	ReturnCgroupAllowDeny
-	ReturnCgroupEgress
-	ReturnCgroupBind
-	ReturnStreamParser
-	ReturnSocketVerdict
-	ReturnFlowDissector
-	ReturnLSMMac
-	ReturnLSMCgroup
-	ReturnFmodret
+	ReturnAny             = mir.ReturnAny
+	ReturnSocketFilter    = mir.ReturnSocketFilter
+	ReturnCgroupAllowDeny = mir.ReturnCgroupAllowDeny
+	ReturnCgroupEgress    = mir.ReturnCgroupEgress
+	ReturnCgroupBind      = mir.ReturnCgroupBind
+	ReturnStreamParser    = mir.ReturnStreamParser
+	ReturnSocketVerdict   = mir.ReturnSocketVerdict
+	ReturnFlowDissector   = mir.ReturnFlowDissector
+	ReturnLSMMac          = mir.ReturnLSMMac
+	ReturnLSMCgroup       = mir.ReturnLSMCgroup
+	ReturnFmodret         = mir.ReturnFmodret
 )
 
 const (
@@ -1081,8 +983,8 @@ const (
 )
 
 const (
-	ExternalABITrampoline = 1
-	TargetFreplace        = 1
+	ExternalABITrampoline = mir.ExternalABITrampoline
+	TargetFreplace        = mir.TargetFreplace
 )
 
 const (
@@ -1336,13 +1238,13 @@ func sliceFeedsStringConversionIR(value *ValueIR) bool {
 func specializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) (bool, error) {
 	return host.SpecializePacketParametersIR(functions, analyses, path)
 }
-func (analysis *functionAnalysis) planPacketsIR(function *FunctionIR, contract ContractView, isEntry bool, fset *token.FileSet) error {
+func planPacketsIR(analysis *functionAnalysis, function *FunctionIR, contract ContractView, isEntry bool, fset *token.FileSet) error {
 	return host.PlanPacketsIR(analysis, function, contract, isEntry, fset)
 }
-func (analysis *functionAnalysis) packetViewForIR(id ValueID) (PacketView, bool) {
+func packetViewForIR(analysis *functionAnalysis, id ValueID) (PacketView, bool) {
 	return host.PacketViewForIR(analysis, id)
 }
-func (analysis *functionAnalysis) packetInstructionIR(instruction *InstructionIR) bool {
+func packetInstructionIR(analysis *functionAnalysis, instruction *InstructionIR) bool {
 	return host.PacketInstructionIR(analysis, instruction)
 }
 func planKernelFieldAccessIR(address *InstructionIR, projection *kernelProjection, packagePath string) (any, error) {
@@ -1610,12 +1512,7 @@ func typeAssertExtractsIR(assertion *InstructionIR) (valueResult, okResult Value
 	return valueResult, okResult
 }
 
-type staticTypeAssertPlanIR struct {
-	assertedType types.Type
-	concrete     []types.Type
-	matches      []bool
-	TagPhi       *InstructionIR
-}
+type staticTypeAssertPlanIR = mir.StaticTypeAssertPlanIR
 
 func staticInterfaceAlternativesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]*InstructionIR, bool) {
 	if function == nil || id == NoValue || visiting[id] {
@@ -1696,7 +1593,7 @@ func planStaticTypeAssertIR(assertion *InstructionIR) (*staticTypeAssertPlanIR, 
 	if !ok || len(alternatives) == 0 {
 		return nil, false
 	}
-	plan := &staticTypeAssertPlanIR{assertedType: assertion.Asserted}
+	plan := &staticTypeAssertPlanIR{AssertedType: assertion.Asserted}
 	if source.Kind == ValInstr && source.Def != nil && staticInterfacePhiNeedsTagIR(function, source.Def) {
 		plan.TagPhi = source.Def
 	}
@@ -1708,47 +1605,13 @@ func planStaticTypeAssertIR(assertion *InstructionIR) (*staticTypeAssertPlanIR, 
 		if concrete == nil || !isScalar(concrete.Type) {
 			return nil, false
 		}
-		if containsIdenticalType(plan.concrete, concrete.Type) {
+		if containsIdenticalType(plan.Concrete, concrete.Type) {
 			continue
 		}
-		plan.concrete = append(plan.concrete, concrete.Type)
-		plan.matches = append(plan.matches, types.Identical(types.Unalias(concrete.Type), types.Unalias(assertion.Asserted)))
+		plan.Concrete = append(plan.Concrete, concrete.Type)
+		plan.Matches = append(plan.Matches, types.Identical(types.Unalias(concrete.Type), types.Unalias(assertion.Asserted)))
 	}
-	return plan, len(plan.concrete) != 0
-}
-
-func (plan *staticTypeAssertPlanIR) AlwaysSucceeds() bool {
-	if plan == nil || len(plan.matches) == 0 {
-		return false
-	}
-	for _, match := range plan.matches {
-		if !match {
-			return false
-		}
-	}
-	return true
-}
-
-func (plan *staticTypeAssertPlanIR) AlwaysFails() bool {
-	if plan == nil || len(plan.matches) == 0 {
-		return false
-	}
-	for _, match := range plan.matches {
-		if match {
-			return false
-		}
-	}
-	return true
-}
-
-func (plan *staticTypeAssertPlanIR) TagMatches() []int {
-	var indices []int
-	for index, match := range plan.matches {
-		if match {
-			indices = append(indices, index)
-		}
-	}
-	return indices
+	return plan, len(plan.Concrete) != 0
 }
 
 // result: it overrides a heap classification only when every closure binding
@@ -1952,100 +1815,19 @@ func isXDPFragmentReadAtExternal(external *ExternalFunc, packagePath string) boo
 const maxRangeAnalysisPasses = 256
 
 // flowStateIR is the compiler's canonical flow state. Values are identified by
-// function-local ValueID, and allocations, origins, and CFG facts never retain
-// frontend SSA objects.
-type flowStateIR struct {
-	Function      *FunctionIR
-	Ranges        map[ValueID]integerRange
-	Orders        map[valueOrderIR]bool
-	NonZero       map[ValueID]bool
-	Pointers      map[ValueID]pointerFactIR
-	NonNil        map[ValueID]bool
-	Memory        map[memoryLocationIR]integerRange
-	nonZeroMemory map[memoryLocationIR]bool
-	InvalidMemory map[ValueID]bool
-}
+type flowStateIR = mir.FlowStateIR
 
-type valueOrderIR struct {
-	Left  ValueID
-	Right ValueID
-}
+type valueOrderIR = mir.ValueOrderIR
 
-type memoryLocationIR struct {
-	Allocation ValueID
-	origin     ValueID
-	Offset     int64
-	Size       int64
-	Typ        types.Type
-}
+type memoryLocationIR = mir.MemoryLocationIR
 
-type dynamicSliceProofIR struct {
-	Backing       ValueID
-	Element       types.Type
-	Low           integerRange
-	Length        integerRange
-	Capacity      integerRange
-	CapacityUpper int64
-	StartOffset   integerRange
-	BackingEnd    integerRange
-}
+type dynamicSliceProofIR = mir.DynamicSliceProofIR
 
-type dynamicAppendProofIR struct {
-	Base          dynamicSliceProofIR
-	Result        dynamicSliceProofIR
-	AppendSize    int64
-	source        staticSliceLayoutIR
-	FromSlice     bool
-	FromString    bool
-	StringVal     string
-	NeedsCapCheck bool
-}
+type dynamicAppendProofIR = mir.DynamicAppendProofIR
 
-type pointerFactIR struct {
-	Kind             pointerKind
-	Allocation       ValueID
-	Global           *GlobalIR
-	AllocationExtent int64
-	ExternalStack    bool
-	MapGlobal        *GlobalIR
-	Origin           ValueID
-	Invalidated      bool
-	Offset           integerRange
-	Extent           int64
-	Alignment        int
-	kernel           *kernelProjection
-	trusted          bool
-	ReadOnly         bool
-	IsScratch        bool
-}
+type pointerFactIR = mir.PointerFactIR
 
-type functionAnalysis struct {
-	PacketArgumentsIR       map[*ValueIR]bool
-	PacketsIR               map[ValueID]packetViewIR
-	PacketGuardsIR          map[*InstructionIR]packetGuardIR
-	PackagePath             string
-	Sizes                   types.Sizes
-	Globals                 *globalLayout
-	ParameterSliceProofsIR  map[*ValueIR]dynamicSliceProofIR
-	KernelParametersIR      map[*ValueIR]kernelPointerProof
-	KernelFieldsIR          map[*InstructionIR]kernelFieldAccess
-	kernelPhisIR            map[*InstructionIR]bool
-	FunctionParameterIR     map[*ValueIR]FunctionParameterPlanIR
-	IrFunction              *FunctionIR
-	InterfaceParamTypesIR   map[*ValueIR]types.Type
-	ParameterStringBoundsIR map[ValueID]int64
-	DeferLoopPlansIR        map[*InstructionIR]repeatedDeferPlanIR
-	IndexProofsIR           map[*InstructionIR]bool
-	IndexRangesIR           map[*InstructionIR]integerRange
-	IndexValueProofsIR      map[*InstructionIR]bool
-	MakeSliceBoundsIR       map[*InstructionIR]int64
-	DynamicSliceBoundsIR    map[*InstructionIR]dynamicSliceProofIR
-	DynamicPhiSlicesIR      map[*InstructionIR]dynamicSliceProofIR
-	DynamicAppendBoundsIR   map[*InstructionIR]dynamicAppendProofIR
-	SafeDereferencesIR      map[*InstructionIR]bool
-	StateBeforeIR           map[*InstructionIR]flowStateIR
-	OmittedRangeInstrsIR    map[*InstructionIR]bool
-}
+type functionAnalysis = mir.FunctionAnalysis
 
 func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types.Sizes, info *types.Info, summaries map[*FunctionIR]EffectSummary, parameterSliceProofs map[*ValueIR]dynamicSliceProofIR, kernelParameters map[*ValueIR]kernelPointerProof, interfaceParamTypes map[*ValueIR]types.Type, globals *globalLayout) (*functionAnalysis, error) {
 	if function == nil {
@@ -2056,7 +1838,7 @@ func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types
 		ParameterSliceProofsIR: parameterSliceProofs, KernelParametersIR: kernelParameters,
 		InterfaceParamTypesIR: interfaceParamTypes,
 		KernelFieldsIR:        make(map[*InstructionIR]kernelFieldAccess),
-		kernelPhisIR:          make(map[*InstructionIR]bool),
+		KernelPhisIR:          make(map[*InstructionIR]bool),
 		FunctionParameterIR:   make(map[*ValueIR]FunctionParameterPlanIR),
 		DeferLoopPlansIR:      planRepeatedDefersIR(function, info, function.Blocks, sizes, packagePath),
 		IndexProofsIR:         make(map[*InstructionIR]bool),
@@ -2119,7 +1901,7 @@ func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types
 				continue
 			}
 			analysis.StateBeforeIR[instruction] = cloneFlowStateIR(state)
-			analysis.collectInstructionProofsIR(instruction, state, sizes)
+			collectInstructionProofsIR(analysis, instruction, state, sizes)
 			if err := validateMapPointerProofsIR(instruction, state, packagePath); err != nil {
 				if function.Source != nil && function.Source.Fset != nil {
 					return nil, sourceError(function.Source.Fset, instruction.Position, err.Error())
@@ -2137,7 +1919,7 @@ func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Si
 		Function: function, Ranges: make(map[ValueID]integerRange), Orders: make(map[valueOrderIR]bool),
 		NonZero: make(map[ValueID]bool), Pointers: make(map[ValueID]pointerFactIR),
 		NonNil: make(map[ValueID]bool), Memory: make(map[memoryLocationIR]integerRange),
-		nonZeroMemory: make(map[memoryLocationIR]bool), InvalidMemory: make(map[ValueID]bool),
+		NonZeroMemory: make(map[memoryLocationIR]bool), InvalidMemory: make(map[ValueID]bool),
 	}
 	if function == nil {
 		return state
@@ -2179,8 +1961,8 @@ func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Si
 			continue
 		}
 		if proof, ok := kernelProofs[parameter]; ok {
-			state.Pointers[id] = pointerFactIR{Kind: pointerKernel, Origin: id, kernel: proof.projection, trusted: proof.trusted}
-			if proof.nonNil {
+			state.Pointers[id] = pointerFactIR{Kind: pointerKernel, Origin: id, Kernel: proof.Projection, Trusted: proof.Trusted}
+			if proof.NonNil {
 				state.NonNil[id] = true
 			}
 			continue
@@ -2481,7 +2263,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 		for location := range state.Memory {
 			if location.Allocation == instruction.ID {
 				delete(state.Memory, location)
-				delete(state.nonZeroMemory, location)
+				delete(state.NonZeroMemory, location)
 			}
 		}
 	case IROpBinOp:
@@ -2520,7 +2302,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					}
 				}
 				if pointer, ok := state.Pointers[instruction.Args[0]]; ok && pointer.Kind == pointerStack && pointer.Offset.Min != nil && pointer.Offset.Max != nil && pointer.Offset.Min.Cmp(pointer.Offset.Max) == 0 {
-					location := memoryLocationIR{Allocation: pointer.Allocation, origin: pointer.Origin, Offset: pointer.Offset.Min.Int64(), Size: sizes.Sizeof(instruction.Type), Typ: instruction.Type}
+					location := memoryLocationIR{Allocation: pointer.Allocation, Origin: pointer.Origin, Offset: pointer.Offset.Min.Int64(), Size: sizes.Sizeof(instruction.Type), Typ: instruction.Type}
 					if stored, ok := state.Memory[location]; ok {
 						setRangeIR(state, value, stored)
 					} else if pointer.Allocation != NoValue && !state.InvalidMemory[pointer.Allocation] {
@@ -2535,7 +2317,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 							setRangeIR(state, value, exactRange(new(big.Int)))
 						}
 					}
-					if state.nonZeroMemory[location] {
+					if state.NonZeroMemory[location] {
 						state.NonZero[value.ID] = true
 					}
 				}
@@ -2560,7 +2342,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 	case IROpFieldAddr:
 		if value != nil && len(instruction.Args) == 1 {
 			baseID := instruction.Args[0]
-			if pointer, ok := state.Pointers[baseID]; ok && pointer.Kind == pointerKernel && pointer.kernel != nil {
+			if pointer, ok := state.Pointers[baseID]; ok && pointer.Kind == pointerKernel && pointer.Kernel != nil {
 				state.Pointers[value.ID] = pointer
 				if state.NonNil[baseID] || pointer.Origin != NoValue && state.NonNil[pointer.Origin] {
 					state.NonNil[value.ID] = true
@@ -2793,17 +2575,17 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 		if len(instruction.Args) == 2 {
 			pointer, stored := state.Pointers[instruction.Args[0]], function.Value(instruction.Args[1])
 			if stored != nil && pointer.Kind == pointerStack && pointer.Offset.Min != nil && pointer.Offset.Max != nil && pointer.Offset.Min.Cmp(pointer.Offset.Max) == 0 {
-				location := memoryLocationIR{Allocation: pointer.Allocation, origin: pointer.Origin, Offset: pointer.Offset.Min.Int64(), Size: sizes.Sizeof(stored.Type), Typ: stored.Type}
+				location := memoryLocationIR{Allocation: pointer.Allocation, Origin: pointer.Origin, Offset: pointer.Offset.Min.Int64(), Size: sizes.Sizeof(stored.Type), Typ: stored.Type}
 				for old := range state.Memory {
 					if sameMemoryRegionIR(old, location) && rangesOverlap(old.Offset, old.Size, location.Offset, location.Size) {
 						delete(state.Memory, old)
-						delete(state.nonZeroMemory, old)
+						delete(state.NonZeroMemory, old)
 					}
 				}
 				storedRange := rangeOfValueIR(function, stored.ID, state)
 				state.Memory[location] = storedRange
 				if storedRange.Min != nil && (storedRange.Min.Sign() > 0 || storedRange.Max.Sign() < 0) {
-					state.nonZeroMemory[location] = true
+					state.NonZeroMemory[location] = true
 				}
 			}
 		}
@@ -2875,7 +2657,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 				// fail. Preserve its trusted projection while keeping it nullable
 				// until the source program's nil check refines this flow state.
 				state.Pointers[value.ID] = pointerFactIR{
-					Kind: pointerKernel, Origin: value.ID, kernel: &taskProjection, trusted: true,
+					Kind: pointerKernel, Origin: value.ID, Kernel: &taskProjection, Trusted: true,
 				}
 				delete(state.NonNil, value.ID)
 			}
@@ -2889,7 +2671,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					argument := function.Value(call.Args[0])
 					packetLength := false
 					if builtin == "len" && analysis != nil && argument != nil {
-						if view, packet := analysis.packetViewForIR(argument.ID); packet {
+						if view, packet := packetViewForIR(analysis, argument.ID); packet {
 							if view.End >= 0 {
 								setRangeIR(state, value, exactRange(big.NewInt(view.End-view.Start)))
 							} else {
@@ -2952,7 +2734,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					setRangeIR(state, value, integerRange{Min: big.NewInt(-1), Max: maxIdx})
 				}
 			} else if operation, ok := kernelOperationForExternal(call.StaticExt, packagePath); ok {
-				state.Pointers[value.ID] = pointerFactIR{Kind: pointerKernel, Origin: value.ID, kernel: operation.Result, trusted: operation.Trusted}
+				state.Pointers[value.ID] = pointerFactIR{Kind: pointerKernel, Origin: value.ID, Kernel: operation.Result, Trusted: operation.Trusted}
 				state.NonNil[value.ID] = true
 			} else if call.StaticExt != nil {
 				operation, mapOperation := resolveMapCallOperationIR(function, call, packagePath)
@@ -2994,9 +2776,9 @@ func invalidatePointerMemoryIR(state *flowStateIR, pointer pointerFactIR) {
 	}
 	for location := range state.Memory {
 		if pointer.Allocation != NoValue && location.Allocation == pointer.Allocation ||
-			pointer.Allocation == NoValue && pointer.Origin != NoValue && location.origin == pointer.Origin {
+			pointer.Allocation == NoValue && pointer.Origin != NoValue && location.Origin == pointer.Origin {
 			delete(state.Memory, location)
-			delete(state.nonZeroMemory, location)
+			delete(state.NonZeroMemory, location)
 		}
 	}
 }
@@ -3108,7 +2890,7 @@ func mapWritesReachableIR(function *FunctionIR, packagePath string, seen map[*Fu
 					writes[global] = true
 				}
 			}
-			if operation, ok := resolveMapCallOperationIR(function, call, packagePath); ok && operation.writesMap && len(call.Args) != 0 {
+			if operation, ok := resolveMapCallOperationIR(function, call, packagePath); ok && operation.WritesMap && len(call.Args) != 0 {
 				if global := resourceGlobalFromValueIR(function, call.Args[0], make(map[ValueID]bool)); global != nil {
 					writes[global] = true
 				}
@@ -3144,7 +2926,7 @@ func invalidateMapPointersForCallIR(state *flowStateIR, call *CallCommonIR, pack
 	if call.Builtin == "delete" && len(call.Args) != 0 {
 		invalidate(resourceGlobalFromValueIR(state.Function, call.Args[0], make(map[ValueID]bool)))
 	}
-	if operation, ok := resolveMapCallOperationIR(state.Function, call, packagePath); ok && operation.writesMap && len(call.Args) != 0 {
+	if operation, ok := resolveMapCallOperationIR(state.Function, call, packagePath); ok && operation.WritesMap && len(call.Args) != 0 {
 		invalidate(resourceGlobalFromValueIR(state.Function, call.Args[0], make(map[ValueID]bool)))
 	}
 	var effects EffectSummary
@@ -3181,7 +2963,7 @@ func invalidateMapPointersForCallIR(state *flowStateIR, call *CallCommonIR, pack
 	}
 }
 
-func (analysis *functionAnalysis) collectInstructionProofsIR(instruction *InstructionIR, state flowStateIR, sizes types.Sizes) {
+func collectInstructionProofsIR(analysis *functionAnalysis, instruction *InstructionIR, state flowStateIR, sizes types.Sizes) {
 	if instruction == nil || analysis == nil || analysis.IrFunction == nil {
 		return
 	}
@@ -3344,7 +3126,7 @@ func (analysis *functionAnalysis) collectInstructionProofsIR(instruction *Instru
 		base := function.Value(instruction.Args[0])
 		pointer, known := state.Pointers[instruction.Args[0]]
 		if known && base != nil && pointer.Kind == pointerKernel {
-			access, err := planKernelFieldAccessIR(instruction, pointer.kernel, analysis.PackagePath)
+			access, err := planKernelFieldAccessIR(instruction, pointer.Kernel, analysis.PackagePath)
 			if err == nil {
 				analysis.KernelFieldsIR[instruction] = access
 			}
@@ -3424,7 +3206,7 @@ func dynamicAppendProofForCallIR(function *FunctionIR, call *InstructionIR, anal
 				return dynamicAppendProofIR{}, false
 			}
 			if source, static := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); static && isScratchpadSliceElementType(source.Element) && source.Backing != base.Backing {
-				proof.source = source
+				proof.Source = source
 				proof.FromSlice = true
 				appendSize = source.Length
 			} else if srcProof, srcOK := dynamicSliceProofForValueIR(value, analysis); srcOK && srcProof.CapacityUpper > 0 {
@@ -3677,7 +3459,7 @@ func proveDereferenceIR(function *FunctionIR, id ValueID, state flowStateIR, siz
 	case pointerMapValue:
 		return !pointer.Invalidated && (state.NonNil[id] || pointer.Origin != NoValue && state.NonNil[pointer.Origin])
 	case pointerKernel:
-		return pointer.kernel != nil && (state.NonNil[id] || pointer.Origin != NoValue && state.NonNil[pointer.Origin])
+		return pointer.Kernel != nil && (state.NonNil[id] || pointer.Origin != NoValue && state.NonNil[pointer.Origin])
 	case pointerOwnedObject:
 		return (state.NonNil[id] || pointer.Origin != NoValue && state.NonNil[pointer.Origin]) && pointer.Offset.Min != nil && pointer.Offset.Max != nil && pointer.Offset.Min.Sign() >= 0 && pointer.Extent > 0 && new(big.Int).Add(pointer.Offset.Max, big.NewInt(pointer.Extent)).Cmp(big.NewInt(pointer.AllocationExtent)) <= 0
 	case pointerArena:
@@ -3927,7 +3709,7 @@ func recordComparisonOrderIR(state *flowStateIR, function *FunctionIR, id ValueI
 		return
 	}
 	x, y, op := value.Def.Args[0], value.Def.Args[1], value.Def.Token
-	add := func(left, right ValueID) { state.Orders[valueOrderIR{left, right}] = true }
+	add := func(left, right ValueID) { state.Orders[valueOrderIR{Left: left, Right: right}] = true }
 	recordPlusOneLE := func(smaller, larger ValueID) {
 		// Rule B4: strict inequality `smaller < larger` implies `smaller + 1 <= larger`.
 		for _, cand := range function.Values {
@@ -3976,10 +3758,10 @@ func recordComparisonOrderIR(state *flowStateIR, function *FunctionIR, id ValueI
 	case token.NEQ:
 		// Rule B4: after loop exit `i <= len(s)` and `if i == len(s) { return }`,
 		// on the fallthrough edge `i != len(s)`, refine `i + 1 <= len(s)`.
-		if state.Orders[valueOrderIR{x, y}] {
+		if state.Orders[valueOrderIR{Left: x, Right: y}] {
 			recordPlusOneLE(x, y)
 		}
-		if state.Orders[valueOrderIR{y, x}] {
+		if state.Orders[valueOrderIR{Left: y, Right: x}] {
 			recordPlusOneLE(y, x)
 		}
 	}
@@ -4179,7 +3961,7 @@ func irConstantRange(value *ValueIR) (integerRange, bool) {
 }
 
 func joinPointerFactsIR(left, right pointerFactIR, widen bool) (pointerFactIR, bool) {
-	if left.Kind != right.Kind || left.Allocation != right.Allocation || left.Global != right.Global || left.ExternalStack != right.ExternalStack || left.MapGlobal != right.MapGlobal || left.Extent != right.Extent || left.kernel != right.kernel || left.Offset.Min == nil || right.Offset.Min == nil {
+	if left.Kind != right.Kind || left.Allocation != right.Allocation || left.Global != right.Global || left.ExternalStack != right.ExternalStack || left.MapGlobal != right.MapGlobal || left.Extent != right.Extent || left.Kernel != right.Kernel || left.Offset.Min == nil || right.Offset.Min == nil {
 		return pointerFactIR{}, false
 	}
 	left.Offset = joinRange(left.Offset, right.Offset, types.Typ[types.Int64], widen)
@@ -4188,7 +3970,7 @@ func joinPointerFactsIR(left, right pointerFactIR, widen bool) (pointerFactIR, b
 	}
 	left.Invalidated = left.Invalidated || right.Invalidated
 	left.Alignment = gcd(left.Alignment, right.Alignment)
-	left.trusted = left.trusted && right.trusted
+	left.Trusted = left.Trusted && right.Trusted
 	left.ReadOnly = left.ReadOnly || right.ReadOnly
 	left.IsScratch = left.IsScratch || right.IsScratch
 	return left, true
@@ -4244,9 +4026,9 @@ func joinFlowStatesIR(left, right flowStateIR, widen bool) flowStateIR {
 		}
 		joined.Memory[loc] = joinRange(leftMem, rightMem, types.Typ[types.Int64], widen)
 	}
-	for loc := range joined.nonZeroMemory {
-		if !right.nonZeroMemory[loc] {
-			delete(joined.nonZeroMemory, loc)
+	for loc := range joined.NonZeroMemory {
+		if !right.NonZeroMemory[loc] {
+			delete(joined.NonZeroMemory, loc)
 		}
 	}
 	for id := range right.InvalidMemory {
@@ -4313,9 +4095,9 @@ func widenFlowStateIR(old, cur flowStateIR) flowStateIR {
 		}
 		widened.Memory[loc] = joinRange(oldMem, curMem, types.Typ[types.Int64], true)
 	}
-	for loc := range widened.nonZeroMemory {
-		if !cur.nonZeroMemory[loc] {
-			delete(widened.nonZeroMemory, loc)
+	for loc := range widened.NonZeroMemory {
+		if !cur.NonZeroMemory[loc] {
+			delete(widened.NonZeroMemory, loc)
 		}
 	}
 	for id := range cur.InvalidMemory {
@@ -4325,7 +4107,7 @@ func widenFlowStateIR(old, cur flowStateIR) flowStateIR {
 }
 
 func cloneFlowStateIR(state flowStateIR) flowStateIR {
-	clone := flowStateIR{Function: state.Function, Ranges: make(map[ValueID]integerRange, len(state.Ranges)), Orders: make(map[valueOrderIR]bool, len(state.Orders)), NonZero: make(map[ValueID]bool, len(state.NonZero)), Pointers: make(map[ValueID]pointerFactIR, len(state.Pointers)), NonNil: make(map[ValueID]bool, len(state.NonNil)), Memory: make(map[memoryLocationIR]integerRange, len(state.Memory)), nonZeroMemory: make(map[memoryLocationIR]bool, len(state.nonZeroMemory)), InvalidMemory: make(map[ValueID]bool, len(state.InvalidMemory))}
+	clone := flowStateIR{Function: state.Function, Ranges: make(map[ValueID]integerRange, len(state.Ranges)), Orders: make(map[valueOrderIR]bool, len(state.Orders)), NonZero: make(map[ValueID]bool, len(state.NonZero)), Pointers: make(map[ValueID]pointerFactIR, len(state.Pointers)), NonNil: make(map[ValueID]bool, len(state.NonNil)), Memory: make(map[memoryLocationIR]integerRange, len(state.Memory)), NonZeroMemory: make(map[memoryLocationIR]bool, len(state.NonZeroMemory)), InvalidMemory: make(map[ValueID]bool, len(state.InvalidMemory))}
 	for id, r := range state.Ranges {
 		clone.Ranges[id] = copyRange(r)
 	}
@@ -4345,8 +4127,8 @@ func cloneFlowStateIR(state flowStateIR) flowStateIR {
 	for loc, r := range state.Memory {
 		clone.Memory[loc] = copyRange(r)
 	}
-	for loc := range state.nonZeroMemory {
-		clone.nonZeroMemory[loc] = true
+	for loc := range state.NonZeroMemory {
+		clone.NonZeroMemory[loc] = true
 	}
 	for id := range state.InvalidMemory {
 		clone.InvalidMemory[id] = true
@@ -4355,7 +4137,7 @@ func cloneFlowStateIR(state flowStateIR) flowStateIR {
 }
 
 func equalFlowStateIR(left, right flowStateIR) bool {
-	if len(left.Ranges) != len(right.Ranges) || len(left.Orders) != len(right.Orders) || len(left.NonZero) != len(right.NonZero) || len(left.Pointers) != len(right.Pointers) || len(left.NonNil) != len(right.NonNil) || len(left.Memory) != len(right.Memory) || len(left.nonZeroMemory) != len(right.nonZeroMemory) || len(left.InvalidMemory) != len(right.InvalidMemory) {
+	if len(left.Ranges) != len(right.Ranges) || len(left.Orders) != len(right.Orders) || len(left.NonZero) != len(right.NonZero) || len(left.Pointers) != len(right.Pointers) || len(left.NonNil) != len(right.NonNil) || len(left.Memory) != len(right.Memory) || len(left.NonZeroMemory) != len(right.NonZeroMemory) || len(left.InvalidMemory) != len(right.InvalidMemory) {
 		return false
 	}
 	for id, r := range left.Ranges {
@@ -4376,7 +4158,7 @@ func equalFlowStateIR(left, right flowStateIR) bool {
 	}
 	for id, p := range left.Pointers {
 		other, ok := right.Pointers[id]
-		if !ok || p.Kind != other.Kind || p.Allocation != other.Allocation || p.Global != other.Global || p.MapGlobal != other.MapGlobal || p.Origin != other.Origin || p.Invalidated != other.Invalidated || p.Extent != other.Extent || p.AllocationExtent != other.AllocationExtent || p.Alignment != other.Alignment || p.kernel != other.kernel || p.trusted != other.trusted || p.ReadOnly != other.ReadOnly || p.IsScratch != other.IsScratch || !equalRange(p.Offset, other.Offset) {
+		if !ok || p.Kind != other.Kind || p.Allocation != other.Allocation || p.Global != other.Global || p.MapGlobal != other.MapGlobal || p.Origin != other.Origin || p.Invalidated != other.Invalidated || p.Extent != other.Extent || p.AllocationExtent != other.AllocationExtent || p.Alignment != other.Alignment || p.Kernel != other.Kernel || p.Trusted != other.Trusted || p.ReadOnly != other.ReadOnly || p.IsScratch != other.IsScratch || !equalRange(p.Offset, other.Offset) {
 			return false
 		}
 	}
@@ -4391,8 +4173,8 @@ func equalFlowStateIR(left, right flowStateIR) bool {
 			return false
 		}
 	}
-	for loc := range left.nonZeroMemory {
-		if !right.nonZeroMemory[loc] {
+	for loc := range left.NonZeroMemory {
+		if !right.NonZeroMemory[loc] {
 			return false
 		}
 	}
@@ -4408,7 +4190,7 @@ func sameMemoryRegionIR(left, right memoryLocationIR) bool {
 	if left.Allocation != NoValue || right.Allocation != NoValue {
 		return left.Allocation != NoValue && left.Allocation == right.Allocation
 	}
-	return left.origin != NoValue && left.origin == right.origin
+	return left.Origin != NoValue && left.Origin == right.Origin
 }
 
 func proveIndexIR(function *FunctionIR, baseID, indexID ValueID, indexRange integerRange, sizes types.Sizes, analysis *functionAnalysis) bool {
@@ -5290,32 +5072,12 @@ form2:
 // Source identities stay in this packages.go adapter; the unsafe proof
 // routines receive only MIR instructions and values.
 
-// rangeBeforeIR exposes the flow range for one MIR value at one MIR
-// instruction. Range facts are still computed by the frontend flow pass, so
-// this method performs the narrow source-identity lookup at the packages.go
-// boundary and leaves callers with only IR identifiers.
-func (analysis *functionAnalysis) RangeBeforeIR(instruction *InstructionIR, id ValueID) integerRange {
-	if analysis == nil || analysis.IrFunction == nil || instruction == nil {
-		return integerRange{}
-	}
-	value := analysis.IrFunction.Value(id)
-	if value == nil {
-		return integerRange{}
-	}
-	state, ok := analysis.StateBeforeIR[instruction]
-	if !ok {
-		return integerRange{}
-	}
-	return rangeOfValueIR(analysis.IrFunction, id, state)
+// ProvesNonZeroIR reports whether flow analysis proves id is non-zero before instruction.
+func ProvesNonZeroIR(analysis *functionAnalysis, id ValueID, instruction *InstructionIR) bool {
+	return provesNonZeroSeenIR(analysis, id, instruction, make(map[ValueID]bool))
 }
 
-// provesNonZeroIR keeps the lowerer on IR identities while consulting the
-// frontend flow facts that still use source value keys internally.
-func (analysis *functionAnalysis) ProvesNonZeroIR(id ValueID, instruction *InstructionIR) bool {
-	return analysis.provesNonZeroSeenIR(id, instruction, make(map[ValueID]bool))
-}
-
-func (analysis *functionAnalysis) provesNonZeroSeenIR(id ValueID, instruction *InstructionIR, seen map[ValueID]bool) bool {
+func provesNonZeroSeenIR(analysis *functionAnalysis, id ValueID, instruction *InstructionIR, seen map[ValueID]bool) bool {
 	if analysis == nil || analysis.IrFunction == nil || instruction == nil || id == NoValue || seen[id] {
 		return false
 	}
@@ -5345,12 +5107,12 @@ func (analysis *functionAnalysis) provesNonZeroSeenIR(id ValueID, instruction *I
 	// Widening or same-width integer conversion preserves non-zero.
 	if value.Def.Operation == IROpConvert && len(value.Def.Args) == 1 && isInteger(value.Type) {
 		if src := fn.Value(value.Def.Args[0]); src != nil && isInteger(src.Type) && scalarWidth(value.Type) >= scalarWidth(src.Type) {
-			return analysis.provesNonZeroSeenIR(src.ID, instruction, seen)
+			return provesNonZeroSeenIR(analysis, src.ID, instruction, seen)
 		}
 	}
 	// Bitwise OR with any proven non-zero operand is non-zero.
 	if value.Def.Operation == IROpBinOp && value.Def.Token == token.OR && len(value.Def.Args) == 2 && isInteger(value.Type) {
-		if analysis.provesNonZeroSeenIR(value.Def.Args[0], instruction, seen) || analysis.provesNonZeroSeenIR(value.Def.Args[1], instruction, seen) {
+		if provesNonZeroSeenIR(analysis, value.Def.Args[0], instruction, seen) || provesNonZeroSeenIR(analysis, value.Def.Args[1], instruction, seen) {
 			return true
 		}
 	}
@@ -5364,7 +5126,7 @@ func (analysis *functionAnalysis) provesNonZeroSeenIR(id ValueID, instruction *I
 				lhs = fn.Value(lhs.Def.Args[0])
 			}
 			if lhs != nil && lhs.Def != nil && lhs.Def.Operation == IROpBinOp && lhs.Def.Token == token.SHL && len(lhs.Def.Args) == 2 {
-				if isLeadingZerosShiftIR(fn, lhs.Def.Args[1], lhs.Def.Args[0]) && analysis.provesNonZeroSeenIR(lhs.Def.Args[0], instruction, seen) {
+				if isLeadingZerosShiftIR(fn, lhs.Def.Args[1], lhs.Def.Args[0]) && provesNonZeroSeenIR(analysis, lhs.Def.Args[0], instruction, seen) {
 					return true
 				}
 			}
@@ -5666,10 +5428,7 @@ func valueUsesUnboundedStringParameterIR(value *ValueIR, valid map[*ValueIR]bool
 }
 
 
-type integerRange struct {
-	Min *big.Int
-	Max *big.Int
-}
+type integerRange = mir.IntegerRange
 
 func isZeroRange(value integerRange) bool {
 	return value.Min != nil && value.Max != nil && value.Min.Sign() == 0 && value.Max.Sign() == 0
@@ -6210,24 +5969,20 @@ func deriveSliceParameterProofsIR(module *ModuleIR, analyses map[*FunctionIR]*fu
 // exactStringLengthSSA keeps constant string length analysis on the Go frontend
 // side of the MIR boundary. Backend passes use exactStringLength on ValueIR.
 
-type pointerKind uint8
+type pointerKind = mir.PointerKind
 
 const (
-	pointerUnknown pointerKind = iota
-	pointerStack
-	pointerGlobalData
-	pointerMapValue
-	pointerContext
-	pointerOwnedObject
-	pointerArena
-	pointerKernel
+	pointerUnknown     = mir.PointerUnknown
+	pointerStack       = mir.PointerStack
+	pointerGlobalData  = mir.PointerGlobalData
+	pointerMapValue    = mir.PointerMapValue
+	pointerContext     = mir.PointerContext
+	pointerOwnedObject = mir.PointerOwnedObject
+	pointerArena       = mir.PointerArena
+	pointerKernel      = mir.PointerKernel
 )
 
-type kernelPointerProof struct {
-	projection *kernelProjection
-	trusted    bool
-	nonNil     bool
-}
+type kernelPointerProof = mir.KernelPointerProof
 
 func entryParameterProofsIR(function *FunctionIR, params []EntryParamProofInput) (map[*ValueIR]dynamicSliceProofIR, map[*ValueIR]kernelPointerProof) {
 	if function == nil || len(params) == 0 {
@@ -6248,9 +6003,9 @@ func entryParameterProofsIR(function *FunctionIR, params []EntryParamProofInput)
 				kernels = make(map[*ValueIR]kernelPointerProof)
 			}
 			kernels[parameter] = kernelPointerProof{
-				projection: param.Projection,
-				trusted:    true,
-				nonNil:     !param.Nullable,
+				Projection: param.Projection,
+				Trusted:    true,
+				NonNil:     !param.Nullable,
 			}
 		}
 		if param.IsVariadic {
@@ -6276,12 +6031,12 @@ func entryParameterProofsIR(function *FunctionIR, params []EntryParamProofInput)
 				kernels = make(map[*ValueIR]kernelPointerProof)
 			}
 			kernels[parameter] = kernelPointerProof{
-				projection: &taskProjection,
+				Projection: &taskProjection,
 				// bindTrampolineParam accepts this marker only after matching the
 				// source parameter against a BTF task_struct pointer. Preserve that
 				// entry provenance, while retaining the nullable check below.
-				trusted: isBTFStructPointerNamed(param.Reference, "task_struct"),
-				nonNil:  !param.Nullable,
+				Trusted: isBTFStructPointerNamed(param.Reference, "task_struct"),
+				NonNil:  !param.Nullable,
 			}
 		}
 		if param.KernelPointer == "BinaryParameters" {
@@ -6289,9 +6044,9 @@ func entryParameterProofsIR(function *FunctionIR, params []EntryParamProofInput)
 				kernels = make(map[*ValueIR]kernelPointerProof)
 			}
 			kernels[parameter] = kernelPointerProof{
-				projection: &binaryParametersProjection,
-				trusted:    true,
-				nonNil:     !param.Nullable,
+				Projection: &binaryParametersProjection,
+				Trusted:    true,
+				NonNil:     !param.Nullable,
 			}
 		}
 	}
@@ -6324,21 +6079,21 @@ func deriveKernelParameterProofsIR(module *ModuleIR, analyses map[*FunctionIR]*f
 			var proof kernelPointerProof
 			if caller != nil && index < len(edge.Arguments) {
 				argument := edge.Caller.Value(edge.Arguments[index])
-				if pointer, ok := caller.PointerAtIR(argument, edge.CallSite); ok && pointer.Kind == pointerKernel && pointer.kernel != nil {
-					if pointer.kernel.Identifies(parameter.Type, module.SourcePackagePath) ||
-						(isKernelInterfaceParam && pointer.kernel == &kernelFileProjection) {
+				if pointer, ok := caller.PointerAtIR(argument, edge.CallSite); ok && pointer.Kind == pointerKernel && pointer.Kernel != nil {
+					if pointer.Kernel.Identifies(parameter.Type, module.SourcePackagePath) ||
+						(isKernelInterfaceParam && pointer.Kernel == &kernelFileProjection) {
 						state := caller.StateBeforeIR[edge.CallSite]
 						proof = kernelPointerProof{
-							projection: pointer.kernel,
-							trusted:    pointer.trusted,
-							nonNil:     isNonNilValueIR(argument, pointer, state),
+							Projection: pointer.Kernel,
+							Trusted:    pointer.Trusted,
+							NonNil:     isNonNilValueIR(argument, pointer, state),
 						}
 					}
 				}
 			}
 
 			prior, known := results[callee][parameter]
-			if proof.projection == nil || known && prior.projection != proof.projection {
+			if proof.Projection == nil || known && prior.Projection != proof.Projection {
 				delete(results[callee], parameter)
 				rejected[parameter] = true
 				continue
@@ -6347,8 +6102,8 @@ func deriveKernelParameterProofsIR(module *ModuleIR, analyses map[*FunctionIR]*f
 				results[callee] = make(map[*ValueIR]kernelPointerProof)
 			}
 			if known {
-				proof.trusted = proof.trusted && prior.trusted
-				proof.nonNil = proof.nonNil && prior.nonNil
+				proof.Trusted = proof.Trusted && prior.Trusted
+				proof.NonNil = proof.NonNil && prior.NonNil
 			}
 			results[callee][parameter] = proof
 		}
@@ -6364,59 +6119,6 @@ func isNonNilValueIR(value *ValueIR, pointer pointerFactIR, state flowStateIR) b
 		return true
 	}
 	return pointer.Origin != NoValue && state.NonNil[pointer.Origin]
-}
-
-func (analysis *functionAnalysis) PointerAtIR(value *ValueIR, instruction *InstructionIR) (pointerFactIR, bool) {
-	if analysis == nil || value == nil || instruction == nil {
-		return pointerFactIR{}, false
-	}
-	state, ok := analysis.StateBeforeIR[instruction]
-	if !ok {
-		return pointerFactIR{}, false
-	}
-	fact, ok := state.Pointers[value.ID]
-	return fact, ok
-}
-
-func (analysis *functionAnalysis) HasStackPointerIR(value *ValueIR, instruction *InstructionIR, accessSize int64) bool {
-	pointer, ok := analysis.PointerAtIR(value, instruction)
-	if !ok || pointer.Kind != pointerStack || pointer.Allocation == NoValue && !pointer.ExternalStack ||
-		pointer.Offset.Min == nil || pointer.Offset.Min.Sign() < 0 || pointer.Extent < accessSize ||
-		pointer.AllocationExtent <= 0 || accessSize <= 0 || pointer.Offset.Max == nil {
-		return false
-	}
-	end := new(big.Int).Add(pointer.Offset.Max, big.NewInt(accessSize))
-	return end.Cmp(big.NewInt(pointer.AllocationExtent)) <= 0
-}
-
-func (analysis *functionAnalysis) HasGlobalPointerIR(value *ValueIR, instruction *InstructionIR, accessSize int64) bool {
-	pointer, ok := analysis.PointerAtIR(value, instruction)
-	if !ok || pointer.Kind != pointerGlobalData || pointer.Global == nil || pointer.Offset.Min == nil || pointer.Offset.Max == nil ||
-		pointer.Offset.Min.Sign() < 0 || pointer.Extent < accessSize || pointer.AllocationExtent <= 0 || accessSize <= 0 {
-		return false
-	}
-	end := new(big.Int).Add(pointer.Offset.Max, big.NewInt(accessSize))
-	return end.Cmp(big.NewInt(pointer.AllocationExtent)) <= 0
-}
-
-func (analysis *functionAnalysis) HasAddressPointerIR(value *ValueIR, instruction *InstructionIR, accessSize int64) bool {
-	if analysis == nil || value == nil || instruction == nil || accessSize <= 0 {
-		return false
-	}
-	if analysis.HasStackPointerIR(value, instruction, accessSize) || analysis.HasGlobalPointerIR(value, instruction, accessSize) {
-		return true
-	}
-	pointer, ok := analysis.PointerAtIR(value, instruction)
-	if !ok || pointer.Invalidated || (pointer.Kind != pointerMapValue && pointer.Kind != pointerOwnedObject && pointer.Kind != pointerArena) ||
-		pointer.Extent < accessSize || pointer.Offset.Min == nil || pointer.Offset.Max == nil || pointer.Offset.Min.Sign() < 0 ||
-		pointer.AllocationExtent < accessSize || pointer.Offset.Max.Cmp(big.NewInt(pointer.AllocationExtent-accessSize)) > 0 {
-		return false
-	}
-	state := analysis.StateBeforeIR[instruction]
-	if !state.NonNil[value.ID] && (pointer.Origin == NoValue || !state.NonNil[pointer.Origin]) {
-		return false
-	}
-	return true
 }
 
 func isAddressablePointerKind(kind pointerKind) bool {
@@ -6440,9 +6142,7 @@ func gcd(left, right int) int {
 	return left
 }
 
-type memoryEffects struct {
-	WritePacket bool
-}
+type memoryEffects = mir.MemoryEffects
 
 // buildAnalyzerModuleIR assembles the analyzer's package-local source graph at
 // the SSA boundary and returns only its typed MIR representation to analysis.go.

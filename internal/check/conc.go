@@ -97,25 +97,27 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+
+	"ruraq.dev/internal/mir"
 )
 
 const (
 	bpfResSpinLockTypeName = "bpf_res_spin_lock"
-	bpfResLockKfunc        = "bpf_res_spin_lock_irqsave"
-	bpfResUnlockKfunc      = "bpf_res_spin_unlock_irqrestore"
+	bpfResLockKfunc        = mir.BPFResLockKfunc
+	bpfResUnlockKfunc      = mir.BPFResUnlockKfunc
 	channelDiagnosticsMap  = "ruraq_cdiag"
 
 	channelLockOffset          = 0
-	channelHeadOffset          = 4
-	channelTailOffset          = 8
-	channelCountOffset         = 12
-	channelSlotsOffset         = 16
-	localChannelClosedOffset   = 16
-	localChannelSlotsOffset    = 20
-	maxChannelBufferBytes      = 1 << 20
+	channelHeadOffset          = mir.ChannelHeadOffset
+	channelTailOffset          = mir.ChannelTailOffset
+	channelCountOffset         = mir.ChannelCountOffset
+	channelSlotsOffset         = mir.ChannelSlotsOffset
+	localChannelClosedOffset   = mir.LocalChannelClosedOffset
+	localChannelSlotsOffset    = mir.LocalChannelSlotsOffset
+	maxChannelBufferBytes      = mir.MaxChannelBufferBytes
 	maxChannelDiagnostics      = 4096
 	channelMapReadOnlyUser     = 1 << 3 // BPF_F_RDONLY: userspace cannot mutate channel state.
-	localChannelCapacityOffset = 0
+	localChannelCapacityOffset = mir.LocalChannelCapacityOffset
 )
 
 var channelResSpinLockBTF = &btf.Struct{
@@ -126,84 +128,35 @@ var channelResSpinLockBTF = &btf.Struct{
 	}},
 }
 
-type channelResource struct {
-	Global       *types.Var
-	identityKey  string
-	Identity     uint64
-	Capacity     uint32
-	Element      types.Type
-	ElementSize  int
-	ElementAlign int
-	MapResource  mapResource
+type channelResource = mir.ChannelResource
+
+type localChannelResource = mir.LocalChannelResource
+
+type channelResolution = mir.ChannelResolution
+
+type channelSelect = mir.ChannelSelect
+
+type channelCase = mir.ChannelCase
+
+type channelCompilation = mir.ChannelCompilation
+
+type channelPlanner struct {
+	*channelCompilation
 }
 
-// localChannelResource describes one invocation-owned buffered channel. Its
-// queue state lives in a verifier-visible stack region and never crosses the
-// entry invocation that created it.
-type localChannelResource struct {
-	IrMake       *InstructionIR
-	IrFunction   *FunctionIR
-	Identity     uint64
-	Capacity     uint32 // Maximum proven capacity; determines the stack backing size.
-	Minimum      uint32
-	Dynamic      bool
-	Element      types.Type
-	ElementSize  int
-	ElementAlign int
-}
-
-type channelResolution struct {
-	Resource *channelResource
-	Local    *localChannelResource
-	Nil      bool
-	Ok       bool
-}
-
-type channelSelect struct {
-	Cases      []channelCase
-	hasDefault bool
-}
-
-type channelCase struct {
-	Channel      channelResolution
-	State        SelectStateIR
-	Value        types.Type
-	CaseIndex    int
-	ReceiveIndex int
-}
-
-type channelCompilation struct {
-	moduleIR         *ModuleIR
-	sourcePath       string
-	ByGlobal         map[*types.Var]*channelResource
-	ByLocalIR        map[*InstructionIR]*localChannelResource
-	SelectsIR        map[*InstructionIR]channelSelect
-	RangeReceivesIR  map[*InstructionIR]channelResolution
-	ReadySendsIR     map[*InstructionIR]channelResolution
-	PanicSendsIR     map[*InstructionIR]channelResolution
-	ReadyReceivesIR  map[*InstructionIR]channelResolution
-	LengthsIR        map[*InstructionIR]channelResolution
-	CloseOpsIR       map[*InstructionIR]channelResolution
-	ClosedReceivesIR map[*InstructionIR]channelResolution
-	decls            map[*types.Var]channelDeclaration
-	mutations        map[*types.Var]channelMutation
-	indexedPackages  map[*types.Package]bool
-	sources          sourcePackageMap
-	functionsIR      []*FunctionIR
-	resolving        map[*types.Var]bool
-	resolved         map[*types.Var]channelResolution
-	resolutionErrors map[*types.Var]error
-	usedNames        map[string]*types.Var
-	DiagnosticMap    *mapResource
-	DiagnosticIDsIR  map[*InstructionIR]uint32
-	diagnosticSites  map[uint32]string
+// ChannelResolveIR resolves a MIR channel value to its planned channel resource.
+func ChannelResolveIR(channels *channelCompilation, fn *FunctionIR, id ValueID) channelResolution {
+	if channels == nil {
+		return channelResolution{}
+	}
+	return (&channelPlanner{channels}).ResolveIR(fn, id)
 }
 
 func channelIdentityDescriptionIR(function *FunctionIR, id ValueID, channels *channelCompilation) string {
 	if function == nil {
 		return "unknown channel operand"
 	}
-	resolution := channels.ResolveIR(function, id)
+	resolution := ChannelResolveIR(channels, function, id)
 	if resolution.Nil {
 		return "nil channel"
 	}
@@ -250,7 +203,7 @@ func channelBlockingSelectInSourceIR(function *FunctionIR, value ValueID, channe
 	if function == nil || function.Syntax == nil || function.Source == nil || function.Source.TypesInfo == nil {
 		return false
 	}
-	wanted := channels.ResolveIR(function, value)
+	wanted := ChannelResolveIR(channels, function, value)
 	if !wanted.Ok || wanted.Resource == nil {
 		return false
 	}
@@ -276,7 +229,7 @@ func channelBlockingSelectInSourceIR(function *FunctionIR, value ValueID, channe
 			if object == nil {
 				continue
 			}
-			candidate := channels.resolveGlobal(object, make(map[*types.Var]bool))
+			candidate := (&channelPlanner{channels}).resolveGlobal(object, make(map[*types.Var]bool))
 			if candidate.Ok && sameChannelResolution(wanted, candidate) {
 				matches = true
 			}
@@ -309,7 +262,7 @@ func blockingSelectForChannelIR(function *FunctionIR, value ValueID, channels *c
 	if function == nil || value == NoValue {
 		return nil
 	}
-	wanted := channels.ResolveIR(function, value)
+	wanted := ChannelResolveIR(channels, function, value)
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
 			if instruction.Operation != IROpSelect || instruction.Select == nil || !instruction.Select.Blocking {
@@ -319,7 +272,7 @@ func blockingSelectForChannelIR(function *FunctionIR, value ValueID, channels *c
 				if state.Chan == value {
 					return instruction
 				}
-				candidate := channels.ResolveIR(function, state.Chan)
+				candidate := ChannelResolveIR(channels, function, state.Chan)
 				if wanted.Ok && candidate.Ok && sameChannelResolution(wanted, candidate) {
 					return instruction
 				}
@@ -450,16 +403,9 @@ func wrapChannelCallPathIR(module *ModuleIR, function *FunctionIR, packageSource
 	return withCallPathIR(channelCallPathIR(module, function), packageSources, sourcePackagePath, err)
 }
 
-type channelDeclaration struct {
-	object      *types.Var
-	initializer ast.Expr
-	pkg         *SourcePackage
-}
+type channelDeclaration = mir.ChannelDeclaration
 
-type channelMutation struct {
-	pkg *SourcePackage
-	pos token.Pos
-}
+type channelMutation = mir.ChannelMutation
 
 // compileChannels recognizes channel operations whose storage and identity can
 // be represented by one persistent kernel map value. It adds those generated
@@ -481,9 +427,9 @@ func compileChannelsIR(
 	if module.SourcePackagePath != "" && sourcePackagePath != "" && module.SourcePackagePath != sourcePackagePath {
 		return nil, FormatError("ruraq: channel planning source package %q does not match module package %q", sourcePackagePath, module.SourcePackagePath)
 	}
-	result := &channelCompilation{
-		moduleIR:         module,
-		sourcePath:       sourcePackagePath,
+	result := &channelPlanner{channelCompilation: &channelCompilation{
+		ModuleIR:         module,
+		SourcePath:       sourcePackagePath,
 		ByGlobal:         make(map[*types.Var]*channelResource),
 		ByLocalIR:        make(map[*InstructionIR]*localChannelResource),
 		SelectsIR:        make(map[*InstructionIR]channelSelect),
@@ -494,25 +440,25 @@ func compileChannelsIR(
 		LengthsIR:        make(map[*InstructionIR]channelResolution),
 		CloseOpsIR:       make(map[*InstructionIR]channelResolution),
 		ClosedReceivesIR: make(map[*InstructionIR]channelResolution),
-		decls:            make(map[*types.Var]channelDeclaration),
-		mutations:        make(map[*types.Var]channelMutation),
-		indexedPackages:  make(map[*types.Package]bool),
-		sources:          packageSources,
-		resolving:        make(map[*types.Var]bool),
-		resolved:         make(map[*types.Var]channelResolution),
-		resolutionErrors: make(map[*types.Var]error),
-		usedNames:        make(map[string]*types.Var),
+		Decls:            make(map[*types.Var]channelDeclaration),
+		Mutations:        make(map[*types.Var]channelMutation),
+		IndexedPackages:  make(map[*types.Package]bool),
+		Sources:          packageSources,
+		Resolving:        make(map[*types.Var]bool),
+		Resolved:         make(map[*types.Var]channelResolution),
+		ResolutionErrors: make(map[*types.Var]error),
+		UsedNames:        make(map[string]*types.Var),
 		DiagnosticIDsIR:  make(map[*InstructionIR]uint32),
-		diagnosticSites:  make(map[uint32]string),
-	}
-	result.functionsIR = append(result.functionsIR, module.Functions...)
+		DiagnosticSites:  make(map[uint32]string),
+	}}
+	result.FunctionsIR = append(result.FunctionsIR, module.Functions...)
 	analysisByFunction := make(map[*FunctionIR]*functionAnalysis, len(analyses))
 	for function, analysis := range analyses {
 		if function != nil && analysis != nil {
 			analysisByFunction[function] = analysis
 		}
 	}
-	for _, function := range result.functionsIR {
+	for _, function := range result.FunctionsIR {
 		if function == nil {
 			continue
 		}
@@ -553,7 +499,7 @@ func compileChannelsIR(
 		return nil, err
 	}
 	if len(needed) != 0 && !supportsChannelSpinLock(programType) {
-		for _, function := range result.functionsIR {
+		for _, function := range result.FunctionsIR {
 			if function == nil {
 				continue
 			}
@@ -584,7 +530,7 @@ func compileChannelsIR(
 		if err != nil {
 			return nil, err
 		}
-		identity := channelIdentity(resolution.Resource.identityKey)
+		identity := channelIdentity(resolution.Resource.IdentityKey)
 		if previous := identities[identity]; previous != nil && previous != global {
 			pkg := packageSources[global.Pkg()]
 			return nil, sourceError(pkg.Fset, global.Pos(), fmt.Sprintf("channel identity hash collides with %s", channelGlobalName(previous)))
@@ -602,8 +548,8 @@ func compileChannelsIR(
 		}
 		return resolution
 	}
-	for global := range result.resolved {
-		result.resolved[global] = canonical(result.resolved[global])
+	for global := range result.Resolved {
+		result.Resolved[global] = canonical(result.Resolved[global])
 	}
 	for selectStmt, selection := range result.SelectsIR {
 		for index := range selection.Cases {
@@ -652,7 +598,7 @@ func compileChannelsIR(
 			KeySize:                4,
 			ValueSize:              4,
 			MaxEntries:             maxChannelDiagnostics,
-			ChannelDiagnosticSites: maps.Clone(result.diagnosticSites),
+			ChannelDiagnosticSites: maps.Clone(result.DiagnosticSites),
 			KeyBTF:                 keyType,
 			ValueBTF:               valueType,
 		}
@@ -668,13 +614,13 @@ func compileChannelsIR(
 			Value:      resource.ValueBTF,
 		}
 	}
-	return result, nil
+	return result.channelCompilation, nil
 }
 
 // planIRChannelOperations discovers channel operations from the canonical MIR.
-func (channels *channelCompilation) planIRChannelOperations(persistent *persistentResourcePlan) (map[*types.Var]channelResolution, error) {
+func (channels *channelPlanner) planIRChannelOperations(persistent *persistentResourcePlan) (map[*types.Var]channelResolution, error) {
 	needed := make(map[*types.Var]channelResolution)
-	for _, function := range channels.functionsIR {
+	for _, function := range channels.FunctionsIR {
 		if function == nil {
 			continue
 		}
@@ -688,13 +634,13 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 					}
 					if instruction.Select.Blocking {
 						err := channelSemanticError(pkg, instruction.Position, rejectRuntime,
-							channelBlockingSelectDiagnosticIR(function, instruction, channels))
-						return nil, wrapChannelCallPathIR(channels.moduleIR, function, channels.sources, channels.sourcePath, err)
+							channelBlockingSelectDiagnosticIR(function, instruction, channels.channelCompilation))
+						return nil, wrapChannelCallPathIR(channels.ModuleIR, function, channels.Sources, channels.SourcePath, err)
 					}
-					if persistent.HandlesIR(instruction) {
+					if PersistentHandlesIR(persistent, instruction) {
 						continue
 					}
-					selection := channelSelect{hasDefault: true, Cases: make([]channelCase, 0, len(instruction.Select.States))}
+					selection := channelSelect{HasDefault: true, Cases: make([]channelCase, 0, len(instruction.Select.States))}
 					receiveIndex := 0
 					valid := true
 					for caseIndex, state := range instruction.Select.States {
@@ -711,11 +657,11 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 							if edge, escapes := channels.localChannelArgumentToParameterIR(function, state.Chan); escapes {
 								err := channelSemanticError(edge.Caller.Source, edge.CallSite.Position, rejectProof,
 									"local channel identity cannot cross a function call; its backing is owned by the creating invocation")
-								return nil, wrapChannelCallPathIR(channels.moduleIR, edge.Caller, channels.sources, channels.sourcePath, err)
+								return nil, wrapChannelCallPathIR(channels.ModuleIR, edge.Caller, channels.Sources, channels.SourcePath, err)
 							}
 							err := channelSemanticError(pkg, state.Pos, rejectProof,
-								channelAmbiguousIdentityDiagnosticIR(function, state.Chan, channels))
-							return nil, wrapChannelCallPathIR(channels.moduleIR, function, channels.sources, channels.sourcePath, err)
+								channelAmbiguousIdentityDiagnosticIR(function, state.Chan, channels.channelCompilation))
+							return nil, wrapChannelCallPathIR(channels.ModuleIR, function, channels.Sources, channels.SourcePath, err)
 						}
 						channelType, ok := channelTypeOf(channelValue.Type)
 						if !ok {
@@ -792,8 +738,8 @@ func (channels *channelCompilation) planIRChannelOperations(persistent *persiste
 	return needed, nil
 }
 
-func (channels *channelCompilation) validateLocalChannelBoundaries() error {
-	for _, function := range channels.functionsIR {
+func (channels *channelPlanner) validateLocalChannelBoundaries() error {
+	for _, function := range channels.FunctionsIR {
 		if function == nil {
 			continue
 		}
@@ -883,7 +829,7 @@ func (channels *channelCompilation) validateLocalChannelBoundaries() error {
 	return nil
 }
 
-func (channels *channelCompilation) validateLocalChannelCloses() error {
+func (channels *channelPlanner) validateLocalChannelCloses() error {
 	closeByChannel := make(map[*localChannelResource]*InstructionIR)
 	for call, resolution := range channels.CloseOpsIR {
 		var pkg *SourcePackage
@@ -939,14 +885,14 @@ func instructionIRDominates(dominator, instruction *InstructionIR) bool {
 // validateClosedLocalChannelReceives admits a receive only when one proven
 // close dominates it. The receive can then drain the bounded local buffer and
 // observe the closed, empty state without suspending the BPF invocation.
-func (channels *channelCompilation) validateClosedLocalChannelReceives() error {
+func (channels *channelPlanner) validateClosedLocalChannelReceives() error {
 	closeByChannel := make(map[*localChannelResource]*InstructionIR, len(channels.CloseOpsIR))
 	for call, resolution := range channels.CloseOpsIR {
 		if resolution.Local != nil {
 			closeByChannel[resolution.Local] = call
 		}
 	}
-	for _, function := range channels.functionsIR {
+	for _, function := range channels.FunctionsIR {
 		if function == nil {
 			continue
 		}
@@ -1028,12 +974,12 @@ func (channels *channelCompilation) validateClosedLocalChannelReceives() error {
 // non-looping block, and that channel must not also participate in select or a
 // channel range. This admits only operations whose readiness is statically
 // certain on every path reaching them.
-func (channels *channelCompilation) validateReadyLocalChannelOperations() error {
+func (channels *channelPlanner) validateReadyLocalChannelOperations() error {
 	type operation struct {
 		instruction *InstructionIR
 		position    int
 	}
-	for _, function := range channels.functionsIR {
+	for _, function := range channels.FunctionsIR {
 		if function == nil {
 			continue
 		}
@@ -1134,7 +1080,7 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 					}
 					if queued >= local.Minimum {
 						return channelSemanticError(pkg, instruction.Position, rejectRuntime, channelBlockingDiagnosticIR(
-							"send", function, instruction.Args[0], channels,
+							"send", function, instruction.Args[0], channels.channelCompilation,
 							"a local buffered channel has proven free capacity",
 							"free capacity is not proven on every reachable path",
 						))
@@ -1162,7 +1108,7 @@ func (channels *channelCompilation) validateReadyLocalChannelOperations() error 
 					}
 					if !closed {
 						return channelSemanticError(pkg, instruction.Position, rejectRuntime, channelBlockingDiagnosticIR(
-							"receive", function, instruction.Args[0], channels,
+							"receive", function, instruction.Args[0], channels.channelCompilation,
 							"a local buffered channel has proven queued data or closed state",
 							"queued data or closed state is not proven on every reachable path",
 						))
@@ -1202,7 +1148,7 @@ func rangeHasEnclosingLoop(root ast.Node, target *ast.RangeStmt) bool {
 	return repeated
 }
 
-func (channels *channelCompilation) localChannelHasSupportedUseIR(function *FunctionIR, allocation *InstructionIR) bool {
+func (channels *channelPlanner) localChannelHasSupportedUseIR(function *FunctionIR, allocation *InstructionIR) bool {
 	if function == nil || allocation == nil || allocation.Operation != IROpMakeChan {
 		return false
 	}
@@ -1271,7 +1217,7 @@ func (channels *channelCompilation) localChannelHasSupportedUseIR(function *Func
 	return false
 }
 
-func (channels *channelCompilation) assignDiagnosticIDs() error {
+func (channels *channelPlanner) assignDiagnosticIDs() error {
 	type diagnosticSite struct {
 		instruction *InstructionIR
 		key         string
@@ -1316,7 +1262,7 @@ func (channels *channelCompilation) assignDiagnosticIDs() error {
 		}
 		ids[id] = site.key
 		channels.DiagnosticIDsIR[site.instruction] = id
-		channels.diagnosticSites[id] = site.key
+		channels.DiagnosticSites[id] = site.key
 	}
 	return nil
 }
@@ -1389,12 +1335,12 @@ func channelResolutionElement(resolution channelResolution) (types.Type, int, in
 	return nil, 0, 0
 }
 
-func (channels *channelCompilation) indexDeclarations(typesPackage *types.Package) {
-	if typesPackage == nil || channels.indexedPackages[typesPackage] {
+func (channels *channelPlanner) indexDeclarations(typesPackage *types.Package) {
+	if typesPackage == nil || channels.IndexedPackages[typesPackage] {
 		return
 	}
-	channels.indexedPackages[typesPackage] = true
-	pkg := channels.sources[typesPackage]
+	channels.IndexedPackages[typesPackage] = true
+	pkg := channels.Sources[typesPackage]
 	if pkg == nil || pkg.TypesInfo == nil {
 		return
 	}
@@ -1425,7 +1371,7 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 					} else if len(valueSpec.Values) != 0 {
 						initializer = valueSpec.Values[0]
 					}
-					channels.decls[object] = channelDeclaration{object: object, initializer: initializer, pkg: pkg}
+					channels.Decls[object] = channelDeclaration{Object: object, Initializer: initializer, Pkg: pkg}
 				}
 			}
 		}
@@ -1450,15 +1396,15 @@ func (channels *channelCompilation) indexDeclarations(typesPackage *types.Packag
 	}
 }
 
-func (channels *channelCompilation) recordChannelMutation(pkg *SourcePackage, expression ast.Expr) {
+func (channels *channelPlanner) recordChannelMutation(pkg *SourcePackage, expression ast.Expr) {
 	object := channelGlobalObject(pkg, expression)
 	if object == nil {
 		return
 	}
-	if _, exists := channels.mutations[object]; exists {
+	if _, exists := channels.Mutations[object]; exists {
 		return
 	}
-	channels.mutations[object] = channelMutation{pkg: pkg, pos: expression.Pos()}
+	channels.Mutations[object] = channelMutation{Pkg: pkg, Pos: expression.Pos()}
 }
 
 func channelGlobalObject(pkg *SourcePackage, expression ast.Expr) *types.Var {
@@ -1482,14 +1428,14 @@ func channelGlobalObject(pkg *SourcePackage, expression ast.Expr) *types.Var {
 	return variable
 }
 
-func (channels *channelCompilation) ResolveIR(function *FunctionIR, value ValueID) channelResolution {
+func (channels *channelPlanner) ResolveIR(function *FunctionIR, value ValueID) channelResolution {
 	return channels.resolveIRValue(function, value, make(map[*ValueIR]bool))
 }
 
 // resolveIRValue follows channel identity through the sealed function IR. It
 // keeps lowering independent of the frontend value table and covers constants,
 // globals, conversions, phi nodes, local slots, calls, and parameters.
-func (channels *channelCompilation) resolveIRValue(function *FunctionIR, id ValueID, visiting map[*ValueIR]bool) channelResolution {
+func (channels *channelPlanner) resolveIRValue(function *FunctionIR, id ValueID, visiting map[*ValueIR]bool) channelResolution {
 	if function == nil {
 		return channelResolution{}
 	}
@@ -1552,7 +1498,7 @@ func (channels *channelCompilation) resolveIRValue(function *FunctionIR, id Valu
 	return channelResolution{}
 }
 
-func (channels *channelCompilation) resolveIRLoad(function *FunctionIR, load *InstructionIR, addressID ValueID, visiting map[*ValueIR]bool) channelResolution {
+func (channels *channelPlanner) resolveIRLoad(function *FunctionIR, load *InstructionIR, addressID ValueID, visiting map[*ValueIR]bool) channelResolution {
 	address := function.Value(addressID)
 	if address == nil {
 		return channelResolution{}
@@ -1602,7 +1548,7 @@ func instructionIRPrecedes(left, right *InstructionIR) bool {
 	return false
 }
 
-func (channels *channelCompilation) resolveIRParameter(function *FunctionIR, parameter *ValueIR, visiting map[*ValueIR]bool) channelResolution {
+func (channels *channelPlanner) resolveIRParameter(function *FunctionIR, parameter *ValueIR, visiting map[*ValueIR]bool) channelResolution {
 	index := -1
 	for candidate, id := range function.Params {
 		if id == parameter.ID {
@@ -1615,7 +1561,7 @@ func (channels *channelCompilation) resolveIRParameter(function *FunctionIR, par
 	}
 	var resolved channelResolution
 	found := false
-	for _, caller := range channels.functionsIR {
+	for _, caller := range channels.FunctionsIR {
 		for _, edge := range caller.Calls {
 			if edge.Callee != function || edge.CallSite == nil || edge.CallSite.Call == nil {
 				continue
@@ -1637,7 +1583,7 @@ func (channels *channelCompilation) resolveIRParameter(function *FunctionIR, par
 	return channelResolution{}
 }
 
-func (channels *channelCompilation) localChannelArgumentToParameterIR(function *FunctionIR, parameterID ValueID) (*CallEdgeIR, bool) {
+func (channels *channelPlanner) localChannelArgumentToParameterIR(function *FunctionIR, parameterID ValueID) (*CallEdgeIR, bool) {
 	if function == nil {
 		return nil, false
 	}
@@ -1651,7 +1597,7 @@ func (channels *channelCompilation) localChannelArgumentToParameterIR(function *
 	if index < 0 {
 		return nil, false
 	}
-	for _, edge := range channels.moduleIR.CallEdges {
+	for _, edge := range channels.ModuleIR.CallEdges {
 		if edge == nil || edge.Callee != function || edge.Caller == nil || edge.CallSite == nil || index >= len(edge.Arguments) {
 			continue
 		}
@@ -1663,7 +1609,7 @@ func (channels *channelCompilation) localChannelArgumentToParameterIR(function *
 	return nil, false
 }
 
-func (channels *channelCompilation) resolveIRCallResult(call *InstructionIR, visiting map[*ValueIR]bool) channelResolution {
+func (channels *channelPlanner) resolveIRCallResult(call *InstructionIR, visiting map[*ValueIR]bool) channelResolution {
 	if call == nil || call.Call == nil || call.Call.StaticCallee == nil {
 		return channelResolution{}
 	}
@@ -1688,43 +1634,43 @@ func (channels *channelCompilation) resolveIRCallResult(call *InstructionIR, vis
 	return channelResolution{}
 }
 
-func (channels *channelCompilation) resolveGlobal(object *types.Var, visiting map[*types.Var]bool) channelResolution {
-	if cached, ok := channels.resolved[object]; ok {
+func (channels *channelPlanner) resolveGlobal(object *types.Var, visiting map[*types.Var]bool) channelResolution {
+	if cached, ok := channels.Resolved[object]; ok {
 		return cached
 	}
-	if visiting[object] || channels.resolving[object] {
+	if visiting[object] || channels.Resolving[object] {
 		return channelResolution{}
 	}
 	channels.indexDeclarations(object.Pkg())
-	declaration, ok := channels.decls[object]
-	if !ok || declaration.pkg == nil {
+	declaration, ok := channels.Decls[object]
+	if !ok || declaration.Pkg == nil {
 		return channelResolution{}
 	}
 	visiting[object] = true
-	channels.resolving[object] = true
+	channels.Resolving[object] = true
 	defer delete(visiting, object)
-	defer delete(channels.resolving, object)
-	if mutation, mutated := channels.mutations[object]; mutated {
-		channels.resolutionErrors[object] = sourceError(
-			mutation.pkg.Fset,
-			mutation.pos,
+	defer delete(channels.Resolving, object)
+	if mutation, mutated := channels.Mutations[object]; mutated {
+		channels.ResolutionErrors[object] = sourceError(
+			mutation.Pkg.Fset,
+			mutation.Pos,
 			"ruraq: channel global mutation is unsupported because package initialization and later assignments are not modeled",
 		)
-		channels.resolved[object] = channelResolution{}
+		channels.Resolved[object] = channelResolution{}
 		return channelResolution{}
 	}
 
 	resolution, err := channels.resolveGlobalInitializer(declaration)
 	if err != nil {
-		channels.resolutionErrors[object] = err
-		channels.resolved[object] = channelResolution{}
+		channels.ResolutionErrors[object] = err
+		channels.Resolved[object] = channelResolution{}
 		return channelResolution{}
 	}
-	channels.resolved[object] = resolution
+	channels.Resolved[object] = resolution
 	return resolution
 }
 
-func (channels *channelCompilation) globalResolutionErrorIR(function *FunctionIR, id ValueID) error {
+func (channels *channelPlanner) globalResolutionErrorIR(function *FunctionIR, id ValueID) error {
 	if function == nil {
 		return nil
 	}
@@ -1745,25 +1691,25 @@ func (channels *channelCompilation) globalResolutionErrorIR(function *FunctionIR
 		return nil
 	}
 	channels.resolveGlobal(object, make(map[*types.Var]bool))
-	return channels.resolutionErrors[object]
+	return channels.ResolutionErrors[object]
 }
 
-func (channels *channelCompilation) resolveGlobalInitializer(declaration channelDeclaration) (channelResolution, error) {
-	initializer := unparen(declaration.initializer)
-	if initializer == nil || declaration.pkg.TypesInfo.Types[initializer].IsNil() || isNilChannelExpression(initializer) {
+func (channels *channelPlanner) resolveGlobalInitializer(declaration channelDeclaration) (channelResolution, error) {
+	initializer := unparen(declaration.Initializer)
+	if initializer == nil || declaration.Pkg.TypesInfo.Types[initializer].IsNil() || isNilChannelExpression(initializer) {
 		return channelResolution{Nil: true, Ok: true}, nil
 	}
 	switch initializer := initializer.(type) {
 	case *ast.CallExpr:
-		builtin, ok := declaration.pkg.TypesInfo.Uses[identifierOf(initializer.Fun)].(*types.Builtin)
+		builtin, ok := declaration.Pkg.TypesInfo.Uses[identifierOf(initializer.Fun)].(*types.Builtin)
 		if !ok || builtin.Name() != "make" || len(initializer.Args) != 2 {
 			return channelResolution{}, channelGlobalError(declaration, "channel global must be initialized by make(chan T, positiveConstant) or another channel global")
 		}
-		channelType, ok := channelTypeOf(declaration.object.Type())
+		channelType, ok := channelTypeOf(declaration.Object.Type())
 		if !ok {
 			return channelResolution{}, channelGlobalError(declaration, "channel global has an invalid channel type")
 		}
-		capacityValue := declaration.pkg.TypesInfo.Types[initializer.Args[1]].Value
+		capacityValue := declaration.Pkg.TypesInfo.Types[initializer.Args[1]].Value
 		if capacityValue == nil || capacityValue.Kind() != constant.Int {
 			return channelResolution{}, channelGlobalError(declaration, "channel capacity must be a positive compile-time integer constant")
 		}
@@ -1775,18 +1721,18 @@ func (channels *channelCompilation) resolveGlobalInitializer(declaration channel
 		if !isMemoryType(element) {
 			return channelResolution{}, channelGlobalError(declaration, "channel elements must be fixed-size values without pointers, slices, maps, interfaces, or channels")
 		}
-		sizes := declaration.pkg.TypesSizes
+		sizes := declaration.Pkg.TypesSizes
 		elementSize, elementAlign := int(sizes.Sizeof(element)), int(sizes.Alignof(element))
 		if elementSize < 0 || elementAlign <= 0 || elementAlign > 8 || elementSize > math.MaxInt16 || capacity > uint64((maxChannelBufferBytes-channelSlotsOffset)/max(1, elementSize)) {
 			return channelResolution{}, channelGlobalError(declaration, "channel buffer layout exceeds the supported BPF map value size or alignment")
 		}
-		resource, err := channels.makeResource(declaration.object, uint32(capacity), element, elementSize, elementAlign, sizes)
+		resource, err := channels.makeResource(declaration.Object, uint32(capacity), element, elementSize, elementAlign, sizes)
 		if err != nil {
 			return channelResolution{}, channelGlobalError(declaration, err.Error())
 		}
 		return channelResolution{Resource: resource, Ok: true}, nil
 	case *ast.Ident, *ast.SelectorExpr:
-		object := channelGlobalObject(declaration.pkg, initializer)
+		object := channelGlobalObject(declaration.Pkg, initializer)
 		if object == nil {
 			return channelResolution{}, channelGlobalError(declaration, "channel global initializer is not a static channel alias")
 		}
@@ -1813,7 +1759,7 @@ func sameChannelResolution(left, right channelResolution) bool {
 	return left.Local != nil && left.Local == right.Local
 }
 
-func (channels *channelCompilation) localResourceIR(function *FunctionIR, irMake *InstructionIR, analysis *functionAnalysis) (*localChannelResource, error) {
+func (channels *channelPlanner) localResourceIR(function *FunctionIR, irMake *InstructionIR, analysis *functionAnalysis) (*localChannelResource, error) {
 	if function == nil || irMake == nil || irMake.Operation != IROpMakeChan || irMake.Block == nil || irMake.Block.Function != function {
 		return nil, FormatError("local channel allocation has no function-local IR identity")
 	}
@@ -1887,28 +1833,28 @@ func (channels *channelCompilation) localResourceIR(function *FunctionIR, irMake
 	}, nil
 }
 
-func (channels *channelCompilation) resourceFor(source *channelResource) (*channelResource, error) {
+func (channels *channelPlanner) resourceFor(source *channelResource) (*channelResource, error) {
 	if source == nil || source.Global == nil {
 		return nil, FormatError("ruraq: channel allocation has no static package identity")
 	}
 	resource := *source
 	resource.Global = source.Global
-	if resource.identityKey == "" {
+	if resource.IdentityKey == "" {
 		return nil, FormatError("ruraq: channel %s has no canonical allocation identity", channelGlobalName(resource.Global))
 	}
-	name := generatedChannelMapName(resource.identityKey)
-	if previous := channels.usedNames[name]; previous != nil && previous != resource.Global {
-		pkg := channels.sources[resource.Global.Pkg()]
+	name := generatedChannelMapName(resource.IdentityKey)
+	if previous := channels.UsedNames[name]; previous != nil && previous != resource.Global {
+		pkg := channels.Sources[resource.Global.Pkg()]
 		return nil, sourceError(pkg.Fset, resource.Global.Pos(), fmt.Sprintf("generated channel map name %q collides with %s", name, channelGlobalName(previous)))
 	}
-	channels.usedNames[name] = resource.Global
+	channels.UsedNames[name] = resource.Global
 	resource.MapResource.Name = name
 	resource.MapResource.Kind = ebpf.Array
-	resource.MapResource.ChannelIdentity = resource.identityKey
+	resource.MapResource.ChannelIdentity = resource.IdentityKey
 	return &resource, nil
 }
 
-func (channels *channelCompilation) makeResource(global *types.Var, capacity uint32, element types.Type, elementSize, elementAlign int, sizes types.Sizes) (*channelResource, error) {
+func (channels *channelPlanner) makeResource(global *types.Var, capacity uint32, element types.Type, elementSize, elementAlign int, sizes types.Sizes) (*channelResource, error) {
 	identityKey := channels.canonicalIdentity(global)
 	elementBTF, err := btfTypeForGo(element, channels.sourcePackagePath(global), sizes)
 	if err != nil {
@@ -1949,7 +1895,7 @@ func (channels *channelCompilation) makeResource(global *types.Var, capacity uin
 	}
 	return &channelResource{
 		Global:       global,
-		identityKey:  identityKey,
+		IdentityKey:  identityKey,
 		Capacity:     capacity,
 		Element:      element,
 		ElementSize:  elementSize,
@@ -1986,21 +1932,21 @@ func channelKfuncBTFTypes(channels *channelCompilation) []btf.Type {
 	}
 }
 
-func (channels *channelCompilation) sourcePackagePath(global *types.Var) string {
+func (channels *channelPlanner) sourcePackagePath(global *types.Var) string {
 	if global != nil && global.Pkg() != nil {
 		return global.Pkg().Path()
 	}
 	return ""
 }
 
-func (channels *channelCompilation) canonicalIdentity(global *types.Var) string {
+func (channels *channelPlanner) canonicalIdentity(global *types.Var) string {
 	if global == nil || global.Pkg() == nil {
 		return ""
 	}
 
 	owner := global.Pkg().Path()
 	file, offset := "", 0
-	if source := channels.sources[global.Pkg()]; source != nil && source.Fset != nil {
+	if source := channels.Sources[global.Pkg()]; source != nil && source.Fset != nil {
 		position := source.Fset.Position(global.Pos())
 		file, offset = filepath.Base(position.Filename), position.Offset
 		if source.Dir != "" {
@@ -2016,7 +1962,7 @@ func (channels *channelCompilation) canonicalIdentity(global *types.Var) string 
 }
 
 func channelGlobalError(declaration channelDeclaration, message string) error {
-	return sourceError(declaration.pkg.Fset, declaration.object.Pos(), "ruraq: "+message)
+	return sourceError(declaration.Pkg.Fset, declaration.Object.Pos(), "ruraq: "+message)
 }
 
 func channelGlobalName(object *types.Var) string {
@@ -2084,16 +2030,16 @@ func isChannelType(typ types.Type) bool {
 
 const (
 	// MaxWorkqueueItems is the maximum workqueue item slots in one callback map.
-	MaxWorkqueueItems  = 16
-	asyncWorkItemCount = MaxWorkqueueItems
-	asyncStateOffset   = 16
+	MaxWorkqueueItems  = mir.MaxWorkqueueItems
+	asyncWorkItemCount = mir.AsyncWorkItemCount
+	asyncStateOffset   = mir.AsyncStateOffset
 	asyncPayloadOffset = 24
 
-	asyncStateUninitialized = 0
-	asyncStateInitializing  = 1
-	asyncStateIdle          = 2
-	asyncStateBusy          = 3
-	asyncStateDead          = 4
+	asyncStateUninitialized = mir.AsyncStateUninitialized
+	asyncStateInitializing  = mir.AsyncStateInitializing
+	asyncStateIdle          = mir.AsyncStateIdle
+	asyncStateBusy          = mir.AsyncStateBusy
+	asyncStateDead          = mir.AsyncStateDead
 )
 
 const (
@@ -2112,57 +2058,16 @@ const (
 	asyncCallbackNamePrefix = "ruraq_async_cb_"
 )
 
-type asyncArgument struct {
-	ValueID ValueID
-	Typ     types.Type
-	Offset  int16
-	Capture bool
-}
-
-type asyncSiteKind uint8
+type asyncArgument = mir.AsyncArgument
 
 const (
-	asyncWorkqueueSite asyncSiteKind = iota
-	asyncTimerSite
+	asyncWorkqueueSite = mir.AsyncWorkqueueSite
+	asyncTimerSite     = mir.AsyncTimerSite
 )
 
-type asyncSite struct {
-	Kind                  asyncSiteKind
-	launchIR              *InstructionIR
-	timerCallIR           *InstructionIR
-	ParentIR              *FunctionIR
-	TargetIR              *FunctionIR
-	CallbackArgumentCount int
-	DelayNanos            int64
-	MapName               string
-	CallbackSymbol        string
-	Arguments             []asyncArgument
-	MapResource           mapResource
-	mapSpec               *ebpf.MapSpec
-	ValueType             *btf.Struct
-	ValueSize             int
-}
+type asyncSite = mir.AsyncSite
 
-func (site *asyncSite) Position() token.Pos {
-	if site == nil {
-		return token.NoPos
-	}
-	if site.launchIR != nil {
-		return site.launchIR.Position
-	}
-	if site.timerCallIR != nil {
-		return site.timerCallIR.Position
-	}
-	return token.NoPos
-}
-
-type asyncCompilation struct {
-	Sites              []*asyncSite
-	ByLaunchIR         map[*InstructionIR]*asyncSite
-	ByTimerCallIR      map[*InstructionIR]*asyncSite
-	CapturedValues     map[*ValueIR]struct{}
-	FailureFunctionsIR map[*FunctionIR]bool
-}
+type asyncCompilation = mir.AsyncCompilation
 
 // compileAsyncSitesIR plans asynchronous launches from the canonical module IR.
 func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
@@ -2241,7 +2146,7 @@ func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, rura
 
 				site := &asyncSite{
 					Kind:                  asyncWorkqueueSite,
-					launchIR:              instruction,
+					LaunchIR:              instruction,
 					ParentIR:              function,
 					TargetIR:              target,
 					CallbackArgumentCount: len(instruction.Call.Args),
@@ -2541,7 +2446,7 @@ func compileAfterFuncSiteIR(call *InstructionIR, parent *FunctionIR, index int, 
 	}
 	site := &asyncSite{
 		Kind:           asyncTimerSite,
-		timerCallIR:    call,
+		TimerCallIR:    call,
 		ParentIR:       parent,
 		TargetIR:       target,
 		DelayNanos:     delayNanos,
@@ -2759,7 +2664,7 @@ func addAsyncMap(site *asyncSite, resources map[string]mapResource, mapSpecs map
 	}
 	site.MapResource = resource
 	site.ValueType = valueType
-	site.mapSpec = &ebpf.MapSpec{
+	site.MapSpec = &ebpf.MapSpec{
 		Name:       site.MapName,
 		Type:       ebpf.Array,
 		KeySize:    4,
@@ -2769,7 +2674,7 @@ func addAsyncMap(site *asyncSite, resources map[string]mapResource, mapSpecs map
 		Value:      valueType,
 	}
 	resources[site.MapName] = resource
-	mapSpecs[site.MapName] = site.mapSpec
+	mapSpecs[site.MapName] = site.MapSpec
 	return nil
 }
 
@@ -2898,12 +2803,7 @@ func workqueueKfuncMetadata() []*btf.Func {
 	}
 }
 
-type asyncKfuncIDs struct {
-	Init            btf.TypeID
-	SetCallback     btf.TypeID
-	setCallbackName string
-	Start           btf.TypeID
-}
+type asyncKfuncIDs = mir.AsyncKfuncIDs
 
 func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
 	lookup := func(name string) (btf.TypeID, error) {
@@ -2930,7 +2830,7 @@ func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
 	if err != nil {
 		return asyncKfuncIDs{}, err
 	}
-	return asyncKfuncIDs{Init: initID, SetCallback: setCallbackID, setCallbackName: setCallbackName, Start: startID}, nil
+	return asyncKfuncIDs{Init: initID, SetCallback: setCallbackID, SetCallbackName: setCallbackName, Start: startID}, nil
 }
 
 func resolveTimeOperationExternal(function *ExternalFunc) (string, bool) {

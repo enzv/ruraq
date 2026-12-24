@@ -25,7 +25,7 @@
 // do not support them. TracePoint, Kprobe, and PerfEvent programs cannot use the
 // helper, and helper, kfunc, map, or channel calls are rejected while holding a spin
 // lock.
-package internal
+package bpf
 
 import (
 	"go/types"

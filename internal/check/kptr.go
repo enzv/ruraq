@@ -133,6 +133,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+
+	"ruraq.dev/internal/mir"
 )
 
 type kptrMethodKind uint8
@@ -146,14 +148,7 @@ const (
 	kptrMethodClear
 )
 
-type objectCallee struct {
-	PkgPath    string
-	Name       string
-	OriginName string
-	Signature  *types.Signature
-	Object     *types.Func
-	TypeArgs   []types.Type
-}
+type objectCallee = mir.ObjectCallee
 
 func objectCalleeForCall(module *ModuleIR, function *FunctionIR, instruction *InstructionIR) objectCallee {
 	if instruction == nil || instruction.Call == nil {
@@ -920,17 +915,7 @@ func dynamicObjectType(typ types.Type) (types.Type, error) {
 	return objectType, nil
 }
 
-// kptrSlotTarget describes a validated persistent Kptr[T] slot, either a
-// zero-initialized package-level Kptr variable (lowered to a 1-entry Array
-// map) or a top-level Kptr field inside a supported HashMap/Array lookup value.
-type kptrSlotTarget struct {
-	IsGlobal   bool
-	MapName    string
-	ObjectType types.Type
-	Resource   kernelResourceContract
-	IsKernel   bool
-	fieldIndex int
-}
+type kptrSlotTarget = mir.KptrSlotTarget
 
 func validateKptrSlot(module *ModuleIR, function *FunctionIR, slot *ValueIR, resources map[string]mapResource, packagePath string) (kptrSlotTarget, error) {
 	if slot == nil {
@@ -952,10 +937,10 @@ func validateKptrSlot(module *ModuleIR, function *FunctionIR, slot *ValueIR, res
 	// Case 1: Package-level global Kptr[T] lowered to a 1-entry Array map.
 	if global := objectGlobal(slot); global != nil {
 		resource, ok := resources[global.Name]
-		if !ok || !resource.isGlobalKptr {
+		if !ok || !resource.IsGlobalKptr {
 			return kptrSlotTarget{}, FormatError("global %q is not a persistent Kptr resource", global.Name)
 		}
-		if !types.Identical(types.Unalias(resource.kptrElemType), types.Unalias(objectType)) {
+		if !types.Identical(types.Unalias(resource.KptrElemType), types.Unalias(objectType)) {
 			return kptrSlotTarget{}, FormatError("Kptr slot element type does not match its global declaration")
 		}
 		return kptrSlotTarget{
@@ -1034,7 +1019,7 @@ func validateKptrSlot(module *ModuleIR, function *FunctionIR, slot *ValueIR, res
 		ObjectType: objectType,
 		Resource:   resContract,
 		IsKernel:   isKernel,
-		fieldIndex: field.FieldIdx,
+		FieldIndex: field.FieldIdx,
 	}, nil
 }
 
@@ -1418,74 +1403,29 @@ func rcuKfuncBTFTypes() []btf.Type {
 	}
 }
 
-type dynamicObjectCallKind uint8
+type dynamicObjectCallKind = mir.DynamicObjectCallKind
 
 const (
-	dynamicObjectAllocate dynamicObjectCallKind = iota + 1
-	dynamicObjectRelease
-	dynamicObjectKptrAcquire
-	dynamicObjectKptrSwap
-	dynamicObjectKptrStore
-	dynamicObjectKptrSet
-	dynamicObjectKptrClear
-	dynamicObjectDialUDP
-	dynamicObjectSocketWrite
-	dynamicObjectSocketRelease
-	dynamicObjectFragmentReader
-	dynamicObjectBinaryFile
-	dynamicObjectFileReadAt
+	dynamicObjectAllocate       = mir.DynamicObjectAllocate
+	dynamicObjectRelease        = mir.DynamicObjectRelease
+	dynamicObjectKptrAcquire    = mir.DynamicObjectKptrAcquire
+	dynamicObjectKptrSwap       = mir.DynamicObjectKptrSwap
+	dynamicObjectKptrStore      = mir.DynamicObjectKptrStore
+	dynamicObjectKptrSet        = mir.DynamicObjectKptrSet
+	dynamicObjectKptrClear      = mir.DynamicObjectKptrClear
+	dynamicObjectDialUDP        = mir.DynamicObjectDialUDP
+	dynamicObjectSocketWrite    = mir.DynamicObjectSocketWrite
+	dynamicObjectSocketRelease  = mir.DynamicObjectSocketRelease
+	dynamicObjectFragmentReader = mir.DynamicObjectFragmentReader
+	dynamicObjectBinaryFile     = mir.DynamicObjectBinaryFile
+	dynamicObjectFileReadAt     = mir.DynamicObjectFileReadAt
 )
 
-type dynamicObjectCall struct {
-	Kind         dynamicObjectCallKind
-	Object       types.Type
-	BTF          btf.Type
-	Origin       *InstructionIR
-	Kfunc        string
-	Slot         kptrSlotTarget
-	PtrExtractIR *InstructionIR
-	ErrExtractIR *InstructionIR
-	InputNil     bool
-}
+type dynamicObjectCall = mir.DynamicObjectCall
 
-// objectOwnershipFunctionPlan connects each source intrinsic to its typed BTF
-// object and records the control-flow proof consumed by lowering.
-type objectOwnershipFunctionPlan struct {
-	CallsIR            map[*InstructionIR]dynamicObjectCall
-	DeferredReleasesIR map[*InstructionIR]dynamicObjectCall
-	Allocations        []*InstructionIR
-	Proofs             []ProofWitness
-	MaxLive            int
-	KsockLayout        any
-	FileLayout         any
-}
+type objectOwnershipFunctionPlan = mir.ObjectOwnershipFunctionPlan
 
-type dynamicObjectCompilation struct {
-	FunctionIRs       map[*FunctionIR]*objectOwnershipFunctionPlan
-	HasTaskOwnership  bool
-	HasKernelSocket   bool
-	HasFileReader     bool
-	HasFragmentReader bool
-	HasRCU            bool
-	KsockLayout       any
-	FileLayout        any
-}
-
-func (plan *objectOwnershipFunctionPlan) Call(call *InstructionIR) (dynamicObjectCall, bool) {
-	if plan == nil {
-		return dynamicObjectCall{}, false
-	}
-	operation, ok := plan.CallsIR[call]
-	return operation, ok
-}
-
-func (plan *objectOwnershipFunctionPlan) DeferredRelease(call *InstructionIR) (dynamicObjectCall, bool) {
-	if plan == nil {
-		return dynamicObjectCall{}, false
-	}
-	operation, ok := plan.DeferredReleasesIR[call]
-	return operation, ok
-}
+type dynamicObjectCompilation = mir.DynamicObjectCompilation
 
 type objectLifeState uint8
 
@@ -1950,43 +1890,16 @@ func fragmentDynptrBTF() *btf.Func {
 }
 
 
-type arenaOperationKind uint8
-
 const (
-	arenaAllocatePages arenaOperationKind = iota + 1
-	arenaFree
+	arenaAllocatePages = mir.ArenaAllocatePages
+	arenaFree          = mir.ArenaFree
 )
 
-type arenaOperation struct {
-	Kind        arenaOperationKind
-	MapName     string
-	MapGlobal   *GlobalIR
-	ValueType   types.Type
-	Pages       uint32
-	Origin      *InstructionIR
-	Instruction *InstructionIR
-}
+type arenaOperation = mir.ArenaOperation
 
-type arenaFunctionPlan struct {
-	Function    *FunctionIR
-	Calls       map[*InstructionIR]arenaOperation
-	defers      map[*InstructionIR]arenaOperation
-	Defers      map[*InstructionIR]arenaOperation
-	Allocations []*InstructionIR
-	Proofs      []ProofWitness
-}
+type arenaFunctionPlan = mir.ArenaFunctionPlan
 
-type arenaCompilation struct {
-	Functions map[*FunctionIR]*arenaFunctionPlan
-}
-
-func (plan *arenaFunctionPlan) Call(call *InstructionIR) (arenaOperation, bool) {
-	if plan == nil {
-		return arenaOperation{}, false
-	}
-	operation, ok := plan.Calls[call]
-	return operation, ok
-}
+type arenaCompilation = mir.ArenaCompilation
 
 func isArenaResourceMethod(target any, packagePath string) bool {
 	var signature *types.Signature
@@ -2068,7 +1981,6 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pack
 		functionPlan := &arenaFunctionPlan{
 			Function: functionIR,
 			Calls:    make(map[*InstructionIR]arenaOperation),
-			defers:   make(map[*InstructionIR]arenaOperation),
 			Defers:   make(map[*InstructionIR]arenaOperation),
 		}
 		compilation.Functions[functionIR] = functionPlan
@@ -2119,7 +2031,7 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pack
 					Kind: arenaAllocatePages, MapName: resource.Name, MapGlobal: global,
 					ValueType: objectType, Pages: pages, Instruction: call,
 				}
-				functionPlan.addCall(call, operation)
+				arenaAddCall(functionPlan, call, operation)
 				functionPlan.Allocations = append(functionPlan.Allocations, call)
 				continue
 			}
@@ -2130,7 +2042,7 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pack
 			if err != nil {
 				return nil, err
 			}
-			functionPlan.addCall(call, operation)
+			arenaAddCall(functionPlan, call, operation)
 		}
 		for _, deferred := range defers {
 			if arenaCallMethodName(deferred.Call) != "Free" || len(deferred.Call.Args) != 2 || arenaCallResults(deferred.Call) != 0 {
@@ -2148,7 +2060,7 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pack
 			if err != nil {
 				return nil, err
 			}
-			functionPlan.addDefer(deferred, operation)
+			arenaAddDefer(functionPlan, deferred, operation)
 		}
 		for _, allocation := range functionPlan.Allocations {
 			if err := validateArenaLifetime(functionIR, functionPlan, allocation); err != nil {
@@ -2170,20 +2082,20 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pack
 	return compilation, nil
 }
 
-func (plan *arenaFunctionPlan) addCall(instruction *InstructionIR, operation arenaOperation) {
+func arenaAddCall(plan *arenaFunctionPlan, instruction *InstructionIR, operation arenaOperation) {
 	plan.Calls[instruction] = operation
 }
 
-func (plan *arenaFunctionPlan) addDefer(instruction *InstructionIR, operation arenaOperation) {
-	plan.defers[instruction] = operation
+func arenaAddDefer(plan *arenaFunctionPlan, instruction *InstructionIR, operation arenaOperation) {
+	plan.Defers[instruction] = operation
 	plan.Defers[instruction] = operation
 }
 
-func (plan *arenaFunctionPlan) deferOperation(instruction *InstructionIR) (arenaOperation, bool) {
+func arenaDeferOperation(plan *arenaFunctionPlan, instruction *InstructionIR) (arenaOperation, bool) {
 	if plan == nil {
 		return arenaOperation{}, false
 	}
-	operation, ok := plan.defers[instruction]
+	operation, ok := plan.Defers[instruction]
 	return operation, ok
 }
 
@@ -2307,7 +2219,7 @@ func validateArenaLifetime(function *FunctionIR, plan *arenaFunctionPlan, alloca
 					continue
 				}
 			case IROpDefer:
-				if operation, ok := plan.deferOperation(instruction); ok && operation.Origin == allocation {
+				if operation, ok := arenaDeferOperation(plan, instruction); ok && operation.Origin == allocation {
 					continue
 				}
 			}
@@ -2359,7 +2271,7 @@ func validateArenaFlow(function *FunctionIR, plan *arenaFunctionPlan, allocation
 		}
 		for _, instruction := range block.Instructions {
 			if instruction.Operation == IROpDefer {
-				if operation, ok := plan.deferOperation(instruction); ok && operation.Origin == allocation {
+				if operation, ok := arenaDeferOperation(plan, instruction); ok && operation.Origin == allocation {
 					if state != objectLifeOwned {
 						message := "deferred Arena.Free requires a nil-check proving the allocation is live"
 						if state&objectLifeDeferred != 0 {
@@ -2424,7 +2336,7 @@ func validateArenaFlow(function *FunctionIR, plan *arenaFunctionPlan, allocation
 func transferArenaLife(block *BlockIR, state objectLifeState, plan *arenaFunctionPlan, allocation *InstructionIR) objectLifeState {
 	for _, instruction := range block.Instructions {
 		if instruction.Operation == IROpDefer {
-			if operation, ok := plan.deferOperation(instruction); ok && operation.Origin == allocation {
+			if operation, ok := arenaDeferOperation(plan, instruction); ok && operation.Origin == allocation {
 				state &^= objectLifeOwned
 				state |= objectLifeDeferred
 				continue

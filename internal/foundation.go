@@ -22,6 +22,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/packages"
 
+	"ruraq.dev/internal/bpf"
 	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
@@ -68,14 +69,11 @@ func NewLogger(w io.Writer, level slog.Level, jsonFormat bool, phases ...Phase) 
 }
 
 type (
-	callConvention        = isa.CallConvention
 	ExecutionCapability   = isa.Capability
 	CapabilityRequirement = isa.Requirement
 	CapabilityError       = isa.CapabilityError
 	VerifyResult          = isa.VerifyResult
-	bpfVMState            = isa.VMState
 	VerifierPointerClass  = isa.VerifierPointerClass
-	bpfRegAttr            = isa.RegAttr
 	insnAttr              = isa.InsnAttr
 )
 
@@ -96,26 +94,7 @@ const (
 	VerifierPacketEndPointer = isa.VerifierPacketEndPointer
 	VerifierBTFPointer       = isa.VerifierBTFPointer
 	VerifierArenaPointer     = isa.VerifierArenaPointer
-
-	helperOpaque    = isa.HelperOpaque
-	helperPure      = isa.HelperPure
-	helperReadOnly  = isa.HelperReadOnly
-	helperMapLookup = isa.HelperMapLookup
-	helperMapUpdate = isa.HelperMapUpdate
-	helperMapDelete = isa.HelperMapDelete
 )
-
-func classifyHelperEffect(fn asm.BuiltinFunc) isa.HelperEffectKind {
-	return isa.ClassifyHelperEffect(fn)
-}
-
-func evalPacketBoundsBranch(inst asm.Instruction, state insnAttr) (known bool, taken bool) {
-	return isa.EvalPacketBoundsBranch(inst, state)
-}
-
-func alignAfterAdd(align uint8, delta int64) uint8 {
-	return isa.AlignAfterAdd(align, delta)
-}
 
 var currentBPF = isa.Current
 
@@ -127,52 +106,31 @@ func RequirementsForProgram(program *ebpf.ProgramSpec, maps map[string]*ebpf.Map
 	return isa.RequirementsForProgram(program, maps)
 }
 
-func regMaskBit(r asm.Register) uint16          { return isa.RegMaskBit(r) }
-func insnReadMask(inst asm.Instruction) uint16  { return isa.InsnReadMask(inst) }
-func insnWriteMask(inst asm.Instruction) uint16 { return isa.InsnWriteMask(inst) }
-
-func interpretBPF(insns asm.Instructions, state *bpfVMState, maxSteps int) error {
-	return isa.Interpret(insns, state, maxSteps)
-}
+func regMaskBit(r asm.Register) uint16 { return isa.RegMaskBit(r) }
 
 func verifyEmittedInstructions(insns asm.Instructions, frameUsed int16) error {
 	return isa.VerifyEmitted(insns, frameUsed)
-}
-
-func initialVerifyRegsForContract(entry bool, kind ebpf.ProgramType) [11]bpfRegAttr {
-	return isa.InitialVerifyRegsForContract(entry, kind)
 }
 
 func analyzeAndVerifyInstructions(insns asm.Instructions, frameUsed int16, entry bool) ([]insnAttr, error) {
 	return isa.AnalyzeAndVerify(insns, frameUsed, entry)
 }
 
-func analyzeAndVerifyInstructionsWithInit(insns asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr) ([]insnAttr, error) {
-	return isa.AnalyzeAndVerifyWithInit(insns, frameUsed, initRegs)
-}
-
-func scalarRegAttr() bpfRegAttr { return isa.ScalarRegAttr() }
-
-func pointerRegAttr(class VerifierPointerClass, off int32, offsetKnown bool, align uint8) bpfRegAttr {
-	return isa.PointerRegAttr(class, off, offsetKnown, align)
-}
-
 type (
-	ELFSectionInfo     = obj.SectionInfo
-	ELFProgramInfo     = obj.ProgramInfo
-	ELFMapInfo         = obj.MapInfo
-	ELFInspection      = obj.Inspection
-	SlogNote           = obj.SlogNote
-	SlogField          = obj.SlogField
-	SlogSite           = obj.SlogSite
-	rodataBuilder      = obj.RodataBuilder
-	coreRelocation     = obj.CORERelocation
-	kernelProjection   = obj.KernelProjection
-	btfSourceLocation  = obj.SourceLocation
-	objectDataSection  = obj.DataSection
-	objectDataVariable = obj.DataVariable
-	objectFunction     = obj.Function
-	objectRelocation   = obj.Relocation
+	ELFSectionInfo    = obj.SectionInfo
+	ELFProgramInfo    = obj.ProgramInfo
+	ELFMapInfo        = obj.MapInfo
+	ELFInspection     = obj.Inspection
+	SlogNote          = obj.SlogNote
+	SlogField         = obj.SlogField
+	SlogSite          = obj.SlogSite
+	rodataBuilder     = obj.RodataBuilder
+	coreRelocation    = obj.CORERelocation
+	kernelProjection  = obj.KernelProjection
+	btfSourceLocation = obj.SourceLocation
+	objectDataSection = obj.DataSection
+	objectFunction    = obj.Function
+	objectRelocation  = obj.Relocation
 )
 
 const (
@@ -200,28 +158,6 @@ const (
 	bpfMapUpdateAny          int32  = 0
 	bpfMapUpdateNoExist      int32  = 1
 	bpfLocalStorageGetCreate int32  = 1
-
-	linuxAFInet4       = 2
-	linuxAFInet6       = 10
-	linuxSockDgram     = 2
-	linuxIPProtoUDP    = 17
-	linuxEtherTypeIP   = 0x0800
-	linuxErrnoEIO      = 5
-	linuxErrnoEBADF    = 9
-	linuxErrnoEFAULT   = 14
-	linuxErrnoEEXIST   = 17
-	linuxErrnoEINVAL   = 22
-	linuxErrnoEMSGSIZE = 90
-)
-
-var (
-	taskProjection             = obj.TaskProjection
-	registersProjection        = obj.RegistersProjection
-	netfilterPacketProjection  = obj.NetfilterPacketProjection
-	netfilterContextBTF        = obj.NetfilterContextBTF
-	kernelInodeProjection      = obj.KernelInodeProjection
-	kernelFileProjection       = obj.KernelFileProjection
-	binaryParametersProjection = obj.BinaryParametersProjection
 )
 
 type objectProgram struct {
@@ -357,24 +293,12 @@ func functionBTFMetadataWithLayout(function *FunctionIR, sourcePackagePath strin
 	return obj.FunctionBTFMetadata(sig, sourcePackagePath, sizes)
 }
 
-func uapiContextFieldLayout(fieldPath string) (contextFieldRead, bool) {
-	member, offset, size, ok := obj.UAPIContextFieldLayout(fieldPath)
-	if !ok {
-		return contextFieldRead{}, false
-	}
-	return contextFieldRead{member: member, offset: offset, size: asmSize(size), path: fieldPath}, true
-}
-
 func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
 	return obj.BTFTypeForGo(typ, sourcePackagePath, sizes)
 }
 
 func namedContextType(typ *types.Named, sourcePackagePath string) bool {
 	return obj.NamedContextType(typ, sourcePackagePath)
-}
-
-func insertKernelBTFPath(root *btf.Struct, fieldPath string, leaf btf.Type, rootOffset uint32) error {
-	return obj.InsertKernelBTFPath(root, fieldPath, leaf, rootOffset)
 }
 
 func kernelTypeRootName(typ types.Type, packagePath string) (string, bool) {
@@ -417,16 +341,11 @@ func validObjectDataSectionName(name string) bool { return obj.ValidDataSectionN
 
 func sectionSize(section objectDataSection) uint64 { return obj.SectionSize(section) }
 
-func rodataScalarElementSize(typ types.Type) (uint8, bool) {
-	return obj.RodataScalarElementSize(typ)
-}
-
 func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder binary.ByteOrder) ([]byte, uint8, bool) {
 	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }
 
 type (
-	memProvenance = mir.MemProvenance
 	SourcePackage = mir.SourcePackage
 
 	ModuleIR                = mir.Module
@@ -471,17 +390,9 @@ type (
 	ABIField                 = mir.ABIField
 	ABIFrame                 = mir.ABIFrame
 	CallLayout               = mir.CallLayout
-	subprogramResultLayout   = mir.SubprogramResultLayout
 )
 
 const (
-	regionUnknown = mir.MemUnknown
-	regionNull    = mir.MemNull
-	regionPacket  = mir.MemPacket
-	regionRodata  = mir.MemRodata
-	regionData    = mir.MemData
-	regionMapVal  = mir.MemMapVal
-	regionStack   = mir.MemStack
 	regionScratch = mir.MemScratch
 
 	NoValue = mir.NoValue
@@ -674,27 +585,15 @@ func closureCaptureNeedsNullGuardIR(fn *FunctionIR, fv *ValueIR) bool {
 	return mir.ClosureCaptureNeedsNullGuard(fn, fv)
 }
 func isBoundMethodThunkIR(fn *FunctionIR) bool                  { return mir.IsBoundMethodThunk(fn) }
-func validateSubprogramSignatureWithFunctionParameters(c callConvention, sig *types.Signature, fp map[int]bool) error {
-	return mir.ValidateSubprogramSignature(c, sig, fp)
-}
 func supportedStackPointerParameter(typ types.Type) bool        { return mir.SupportedStackPointerParameter(typ) }
 func subprogramUsesIndirectResult(sig *types.Signature) bool    { return mir.SubprogramUsesIndirectResult(sig) }
 func subprogramIndirectResultType(sig *types.Signature) (types.Type, bool) {
 	return mir.SubprogramIndirectResultType(sig)
 }
-func layoutSubprogramResults(sig *types.Signature, sizes types.Sizes) (subprogramResultLayout, error) {
-	return mir.LayoutSubprogramResults(sig, sizes)
-}
 func supportedSliceParameterType(typ types.Type) bool           { return mir.SupportedSliceParameterType(typ) }
 func signatureArgumentRegisterCount(sig *types.Signature) int   { return mir.SignatureArgumentRegisterCount(sig) }
 func signatureArgumentRegisterOffset(sig *types.Signature, index int) (int, error) {
 	return mir.SignatureArgumentRegisterOffset(sig, index)
-}
-func validateCall(c callConvention, sig *types.Signature, argCount int) error {
-	return mir.ValidateCall(c, sig, argCount)
-}
-func validateCallWithFunctionParameters(c callConvention, sig *types.Signature, argCount int, fp map[int]bool) error {
-	return mir.ValidateCallWithFunctionParameters(c, sig, argCount, fp)
 }
 func signatureArgumentType(sig *types.Signature, idx int) types.Type {
 	return mir.SignatureArgumentType(sig, idx)
@@ -704,7 +603,6 @@ func typeSizeof(typ types.Type, sizes types.Sizes) int64    { return mir.TypeSiz
 func structOffsets(st *types.Struct, sizes types.Sizes) []int64 {
 	return mir.StructOffsets(st, sizes)
 }
-func canReadProvenance(p memProvenance, width int64) bool   { return mir.CanReadProvenance(p, width) }
 
 type (
 	EmbedEntry = mir.EmbedEntry
@@ -1078,11 +976,11 @@ func effectMapOperationIR(function *ExternalFunc, packagePath string) (reads, wr
 func checkEffectHooks() check.EffectHooks {
 	return check.EffectHooks{
 		AtomicEffect: func(obj *types.Func) (reads, writes, ok bool) {
-			op, ok := syncAtomicOperationObject(obj)
+			op, ok := bpf.SyncAtomicOperationObject(obj)
 			if !ok {
 				return false, false, false
 			}
-			return op != atomicStore, op != atomicLoad, true
+			return op != "Store", op != "Load", true
 		},
 		MapEffect: effectMapOperationIR,
 		KernelCallEffect: func(callee *mir.ExternalFunc, packagePath string) (writesPacket, ok bool) {
@@ -1090,13 +988,13 @@ func checkEffectHooks() check.EffectHooks {
 			return desc.Effects.WritePacket, registered
 		},
 		IsKnownExternalPure: func(function *mir.ExternalFunc) bool {
-			if _, supported := resolveMathRandV2OperationIR(function); supported {
+			if _, _, supported := bpf.ResolveMathRandV2OperationIR(function); supported {
 				return true
 			}
-			if _, supported := resolveFloatBitsOperation(function.Object); supported {
+			if bpf.ResolveFloatBitsOperation(function.Object) {
 				return true
 			}
-			if _, supported := resolveByteAlgLeafIR(function); supported {
+			if bpf.ResolveByteAlgLeafIR(function) {
 				return true
 			}
 			return false
@@ -1293,8 +1191,9 @@ func functionPlanArena(plan FunctionPlan) *arenaFunctionPlan {
 func PlanModuleResources(module *ModuleIR, programType ebpf.ProgramType, channels *channelCompilation, async *asyncCompilation, maps map[string]*ebpf.MapSpec, goMaps ...*goMapCompilation) (*resourcePlan, error) {
 	var input check.ResourcePlanInput
 	if len(goMaps) != 0 && goMaps[0] != nil {
-		input.GoMapStackBytes = make(map[*mir.Func]uint64, len(goMaps[0].stackBytesIR))
-		for fn, size := range goMaps[0].stackBytesIR {
+		stackBytes := goMaps[0].StackBytesIR()
+		input.GoMapStackBytes = make(map[*mir.Func]uint64, len(stackBytes))
+		for fn, size := range stackBytes {
 			if fn == nil {
 				input.HasNilGoMapOwner = true
 				continue
@@ -1413,13 +1312,7 @@ func recordFunctionAnalysis(plan *resourcePlan, function *FunctionIR, analysis *
 	if plan == nil || function == nil || analysis == nil {
 		return FormatError("ruraq: missing function plan or analysis while recording proofs")
 	}
-	rawPlans := make(map[*InstructionIR]repeatedDeferPlanIR, len(analysis.DeferLoopPlansIR))
-	for k, v := range analysis.DeferLoopPlansIR {
-		if rp, ok := v.Raw.(repeatedDeferPlanIR); ok {
-			rawPlans[k] = rp
-		}
-	}
-	deferBytes, err := repeatedDeferStorageBytesIR(rawPlans)
+	deferBytes, err := bpf.RepeatedDeferStorageBytesFromPlansIR(analysis.DeferLoopPlansIR)
 	if err != nil {
 		return WrapError(fmt.Sprintf("ruraq: %s", qualifiedFunctionIR(function)), err)
 	}
@@ -1430,64 +1323,64 @@ func recordFunctionAnalysis(plan *resourcePlan, function *FunctionIR, analysis *
 func checkResolveCallHooks() check.ResolveCallHooks {
 	return check.ResolveCallHooks{
 		ClassifyExternal: func(external *mir.ExternalFunc, ruraqPackagePath string) (mir.CallResolution, bool) {
-			if isCompilerIntrinsic(external, ruraqPackagePath) {
+			if bpf.IsCompilerIntrinsic(external, ruraqPackagePath) {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractCompilerIntrinsic}, true
 			}
 			if _, ok := resolveSemanticOperationIR(external); ok {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSemanticOp}, true
 			}
-			if _, ok := resolveMathRandV2OperationIR(external); ok {
+			if _, _, ok := bpf.ResolveMathRandV2OperationIR(external); ok {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractMathRandV2}, true
 			}
-			if _, ok := resolveTimeStdlibOperationIR(external); ok {
+			if _, ok := bpf.ResolveTimeStdlibOperationCodeIR(external); ok {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractTimeStdlib}, true
 			}
-			if _, ok := resolveTaskIdentityCallIR(external); ok {
+			if _, ok := bpf.ResolveTaskIdentityCallIR(external); ok {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractTaskIdentity}, true
 			}
-			if isSlogAttrConstructorIR(external) {
+			if bpf.IsSlogAttrConstructorIR(external) {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSlog}, true
 			}
-			if _, ok := resolveSlogOperationIR(external); ok {
+			if _, ok := bpf.ResolveSlogOperationIR(external); ok {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractSlog}, true
 			}
-			if isUnsafeFunctionIR(external) {
+			if bpf.IsUnsafeFunctionIR(external) {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractUnsafe}, true
 			}
-			if isMathFloatBitsFunction(external.Object) {
+			if bpf.IsMathFloatBitsFunction(external.Object) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractMathFloatBits}, true
 			}
-			if isBoolToUint8Intrinsic(external.Object) {
+			if bpf.IsBoolToUint8Intrinsic(external.Object) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractBoolToUint8}, true
 			}
-			if isFIPSIndicatorIntrinsic(external) {
+			if bpf.IsFIPSIndicatorIntrinsic(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFIPSIndicator}, true
 			}
-			if isWriteString(external) {
+			if bpf.IsWriteString(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractWriteString}, true
 			}
-			if _, ok := resolveByteAlgLeafIR(external); ok {
+			if bpf.ResolveByteAlgLeafIR(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractByteAlgLeaf}, true
 			}
-			if isErrorsIsFunctionIR(external) {
+			if bpf.IsErrorsIsFunctionIR(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractErrorsIs}, true
 			}
-			if fnvWidthIR(external) != 0 {
+			if bpf.FNVWidthIR(external) != 0 {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFNV}, true
 			}
-			if _, ok := resolveNetipOperationIR(external); ok {
+			if _, ok := bpf.ResolveNetipOperationCodeIR(external); ok {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractNetip}, true
 			}
-			if isRuntimeCallersIR(external) {
+			if bpf.IsRuntimeCallersIR(external) {
 				return callResolution{Kind: callResolveMandatoryBoundary, Contract: exactContractRuntimeCallers}, true
 			}
-			if isNetUDPAddrFromAddrPortIR(external) {
+			if bpf.IsNetUDPAddrFromAddrPortIR(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractNetUDPAddr}, true
 			}
-			if _, supported := resolveRuntimeLeafOpIR(external); supported {
+			if bpf.ResolveRuntimeLeafOpIR(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractCompilerIntrinsic}, true
 			}
-			if isUnixPtraceRegsPCIR(external) {
+			if bpf.IsUnixPtraceRegsPCIR(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractPtraceRegsPC}, true
 			}
 			return callResolution{}, false
@@ -1709,75 +1602,130 @@ func toMIRSources(sources sourcePackageMap) map[*types.Package]*mir.SourcePackag
 	return out
 }
 
+func toEntryABIPlan(plan *entryABIPlan) *mir.EntryABIPlan {
+	if plan == nil {
+		return nil
+	}
+	params := make([]mir.EntryParameter, len(plan.params))
+	for i, p := range plan.params {
+		params[i] = mir.EntryParameter{
+			SourceIndex:   p.sourceIndex,
+			SlotIndex:     p.slotIndex,
+			Role:          mir.ParameterRole(p.role),
+			Location:      mir.ExternalLocation(p.location),
+			Typ:           p.typ,
+			BasicKind:     p.basicKind,
+			Reference:     p.reference,
+			VariadicCount: p.variadicCount,
+			KernelPointer: p.kernelPointer,
+			Projection:    p.projection,
+			Nullable:      p.nullable,
+		}
+	}
+	return &mir.EntryABIPlan{
+		External:      int(plan.external),
+		Params:        params,
+		Result:        mir.ReturnPlan{VoidObserver: plan.result.voidObserver, Kind: plan.result.kind},
+		HasContext:    plan.hasContext,
+		PriorVerdict:  plan.priorVerdict,
+		VariadicIndex: plan.variadicIndex,
+		SlotCount:     plan.slotCount,
+		SlotKinds:     plan.slotKinds,
+	}
+}
+
 func toContractView(c programContract) check.ContractView {
 	view := check.ContractView{
-		Kind:          c.kind,
-		Name:          c.name,
-		Context:       c.context,
-		Section:       c.section,
-		Observes:      c.observes(),
-		ReturnsErrno:  c.returnsErrno(),
-		HasEntryABI:   c.entryABI != nil,
-		PriorVerdict:  -1,
-		VerdictABIMap: c.verdictABIMap(),
-		Raw:           c,
+		Kind:            c.kind,
+		AttachType:      c.attachType,
+		Name:            c.name,
+		Context:         c.context,
+		Section:         c.section,
+		AttachTo:        c.attachTo,
+		TargetName:      c.target.name,
+		Flags:           c.flags,
+		PreserveContext: c.preserveContext,
+		RawScalar:       c.rawScalar,
+		RawSlot:         c.rawSlot,
+		Observes:        c.observes(),
+		ReturnsErrno:    c.returnsErrno(),
+		HasEntryABI:     c.entryABI != nil,
+		EntryABI:        c.entryABI,
+		ABIPlan:         toEntryABIPlan(c.abiPlan),
+		ContextFields:   c.contextFields,
+		VerdictType:     c.verdictType(),
+		PriorVerdict:    -1,
+		VerdictABIMap:   c.verdictABIMap(),
+		Raw:             c,
 	}
 	if c.abiPlan != nil {
 		view.PriorVerdict = c.abiPlan.priorVerdict
 	}
 	switch c.id {
 	case contractCgroupBind4:
-		view.ID = check.ContractCgroupBind4
+		view.ID = mir.ContractCgroupBind4
 	case contractCgroupBind6:
-		view.ID = check.ContractCgroupBind6
+		view.ID = mir.ContractCgroupBind6
 	case contractCgroupConnect4:
-		view.ID = check.ContractCgroupConnect4
+		view.ID = mir.ContractCgroupConnect4
 	case contractCgroupConnect6:
-		view.ID = check.ContractCgroupConnect6
+		view.ID = mir.ContractCgroupConnect6
 	case contractCgroupSendMsg4:
-		view.ID = check.ContractCgroupSendMsg4
+		view.ID = mir.ContractCgroupSendMsg4
 	case contractCgroupSendMsg6:
-		view.ID = check.ContractCgroupSendMsg6
+		view.ID = mir.ContractCgroupSendMsg6
 	case contractCgroupRecvMsg4:
-		view.ID = check.ContractCgroupRecvMsg4
+		view.ID = mir.ContractCgroupRecvMsg4
 	case contractCgroupRecvMsg6:
-		view.ID = check.ContractCgroupRecvMsg6
+		view.ID = mir.ContractCgroupRecvMsg6
 	case contractCgroupGetSockOpt:
-		view.ID = check.ContractCgroupGetSockOpt
+		view.ID = mir.ContractCgroupGetSockOpt
+	case contractCgroupGetSockName6:
+		view.ID = mir.ContractCgroupGetSockName6
+	case contractCgroupGetPeerName6:
+		view.ID = mir.ContractCgroupGetPeerName6
 	}
 	switch c.contextClass {
+	case contextXDP:
+		view.ContextClass = mir.ContextXDP
 	case contextSKB:
-		view.ContextClass = check.ContextSKB
+		view.ContextClass = mir.ContextSKB
 	case contextNetfilter:
-		view.ContextClass = check.ContextNetfilter
+		view.ContextClass = mir.ContextNetfilter
+	case contextReusePort:
+		view.ContextClass = mir.ContextReusePort
+	case contextSkMsg:
+		view.ContextClass = mir.ContextSkMsg
+	case contextFlowDissector:
+		view.ContextClass = mir.ContextFlowDissector
 	}
 	switch c.returns {
 	case returnSocketFilter:
-		view.Returns = check.ReturnSocketFilter
+		view.Returns = mir.ReturnSocketFilter
 	case returnCgroupAllowDeny:
-		view.Returns = check.ReturnCgroupAllowDeny
+		view.Returns = mir.ReturnCgroupAllowDeny
 	case returnCgroupEgress:
-		view.Returns = check.ReturnCgroupEgress
+		view.Returns = mir.ReturnCgroupEgress
 	case returnCgroupBind:
-		view.Returns = check.ReturnCgroupBind
+		view.Returns = mir.ReturnCgroupBind
 	case returnStreamParser:
-		view.Returns = check.ReturnStreamParser
+		view.Returns = mir.ReturnStreamParser
 	case returnSocketVerdict:
-		view.Returns = check.ReturnSocketVerdict
+		view.Returns = mir.ReturnSocketVerdict
 	case returnFlowDissector:
-		view.Returns = check.ReturnFlowDissector
+		view.Returns = mir.ReturnFlowDissector
 	case returnLSMMac:
-		view.Returns = check.ReturnLSMMac
+		view.Returns = mir.ReturnLSMMac
 	case returnLSMCgroup:
-		view.Returns = check.ReturnLSMCgroup
+		view.Returns = mir.ReturnLSMCgroup
 	case returnFmodret:
-		view.Returns = check.ReturnFmodret
+		view.Returns = mir.ReturnFmodret
 	}
 	if c.abi == externalABITrampoline {
-		view.ABI = check.ExternalABITrampoline
+		view.ABI = mir.ExternalABITrampoline
 	}
 	if c.target.kind == targetFreplace {
-		view.TargetKind = check.TargetFreplace
+		view.TargetKind = mir.TargetFreplace
 	}
 	return view
 }
@@ -1802,56 +1750,104 @@ func toEntryParamProofInputs(plan *entryABIPlan) []check.EntryParamProofInput {
 	return out
 }
 
-func (g *goMapCompilation) HasInstance(inst *InstructionIR) bool {
-	if g == nil {
-		return false
-	}
-	instance, ok := g.instanceForIR(inst)
-	return ok && instance != nil
-}
-func (g *goMapCompilation) IsNilLookup(inst *InstructionIR) bool {
-	return g != nil && g.nilLookupsIR[inst]
-}
-func (g *goMapCompilation) Persistent() *persistentResourcePlan {
-	if g == nil {
-		return nil
-	}
-	return g.persistent
-}
-func (g *goMapCompilation) SupportsCall(inst *InstructionIR) bool {
-	return g != nil && g.supportsCallIR(inst)
-}
-
-func toCheckStaticSliceLayout(l staticSliceLayoutIR) check.StaticSliceLayout {
-	return check.StaticSliceLayout{
-		Backing: l.backing, Element: l.element, Offset: l.offset, Length: l.length, Capacity: l.capacity,
-	}
-}
-
-func toCheckKernelResourceContract(c kernelResourceContract) check.KernelResourceContract {
-	return check.KernelResourceContract{
-		GoTypeName: c.goTypeName, BTFStructName: c.btfStructName, KernelManaged: c.kernelManaged,
-		StackOnly: c.stackOnly, KptrSupported: c.kptrSupported, AcquireKfunc: c.acquireKfunc,
-		ReleaseKfunc: c.releaseKfunc, RequiresRCUOnKptrAcq: c.requiresRCUOnKptrAcq,
-		OpaqueNonAllocatable: c.opaqueNonAllocatable, ABIVariant: c.abiVariant,
-	}
-}
-
-func toCheckKernelOperationContract(c kernelOperationContract) check.KernelOperationContract {
-	return check.KernelOperationContract{
-		Symbol: c.symbol, Resource: c.resource, Flags: mir.KfuncFlag(c.flags), Ownership: mir.KfuncOwnershipEffect(c.ownership),
-		MemoryEffect: c.memoryEffect,
-		Execution: mir.KfuncExecutionPolicy{
-			AllowedKinds: c.execution.allowedKinds, AllowedHooks: c.execution.allowedHooks,
-			RequireSleepable: c.execution.requireSleepable, ForbiddenHooks: c.execution.forbiddenHooks,
-			ForbidInRCU: c.execution.forbidInRCU,
-		},
-		RequiresGPL: c.requiresGPL, RequiresKernelBTF: c.requiresKernelBTF,
-		ParamCount: c.paramCount, ReturnsPointer: c.returnsPointer,
-	}
-}
-
 func init() {
+	bpf.RegisterHost(bpf.Host{
+		ProvesNonZeroIR:                           check.ProvesNonZeroIR,
+		ExactRange:                                check.ExactRange,
+		CopyRange:                                 check.CopyRange,
+		AddExactRanges:                            check.AddExactRanges,
+		AddExactOffset:                            check.AddExactOffset,
+		MultiplyRange:                             check.MultiplyRange,
+		IntersectRange:                            check.IntersectRange,
+		MinBig:                                    check.MinBig,
+		MaxBig:                                    check.MaxBig,
+		GCD:                                       check.GCD,
+		ReverseComparison:                         check.ReverseComparison,
+		InverseComparison:                         check.InverseComparison,
+		IsAddressablePointerKind:                  check.IsAddressablePointerKind,
+		JoinPointerFactsIR:                        check.JoinPointerFactsIR,
+		SliceProofForValueIR:                      check.SliceProofForValueIR,
+		RangeIndexInductionRangeIR:                check.RangeIndexInductionRangeIR,
+		FeasibleEdgeIR:                            check.FeasibleEdgeIR,
+		ConstantBoolIR:                            check.ConstantBoolIR,
+		TypeAssertExtractsIR:                      check.TypeAssertExtractsIR,
+		StaticInterfaceAlternativesIR:             check.StaticInterfaceAlternativesIR,
+		StaticInterfacePhiNeedsTagIR:              check.StaticInterfacePhiNeedsTagIR,
+		PlanStaticTypeAssertIR:                    check.PlanStaticTypeAssertIR,
+		CallbackClosureAllocationCanStayOnStackIR: check.CallbackClosureAllocationCanStayOnStackIR,
+		AppendUniqueFunctionIR:                    check.AppendUniqueFunctionIR,
+		SourceError:                               check.SourceError,
+		WrapSourceError:                           check.WrapSourceError,
+		SemanticError:                             check.SemanticError,
+		SyncMutexOperationIR:                      check.SyncMutexOperationIR,
+		IsSyncMutexType:                           check.IsSyncMutexType,
+		HasSemanticReferrersIR:                    check.HasSemanticReferrersIR,
+		IsContextAllocationIR:                     check.IsContextAllocationIR,
+		IsSupportedClosureFreeVarIR:               check.IsSupportedClosureFreeVarIR,
+		IsEmptyRangeLoopIR:                        check.IsEmptyRangeLoopIR,
+		IsSentinelErrorPanicIR:                    check.IsSentinelErrorPanicIR,
+		IsSentinelErrorPanicArgValueIR:            check.IsSentinelErrorPanicArgValueIR,
+		IsUnreachablePanicArgumentIR:              check.IsUnreachablePanicArgumentIR,
+		PanicIsStaticallyUnreachableIR:            check.PanicIsStaticallyUnreachableIR,
+		SemanticUnsafePointerConversionIR:         check.SemanticUnsafePointerConversionIR,
+		SupportedStaticInterfaceValueIR:           check.SupportedStaticInterfaceValueIR,
+		PlanSourceLoop:                            check.PlanSourceLoop,
+		ConstantInteger:                           check.ConstantInteger,
+		RangeFuncProtocolPanicProvenIR:            check.RangeFuncProtocolPanicProvenIR,
+		IsRangeFuncProtocolPanicArgumentIR:        check.IsRangeFuncProtocolPanicArgumentIR,
+		RefineFunctionIR:                          refineFunctionIR,
+		MatchEndianWriteCalleeIR:                  check.MatchEndianWriteCalleeIR,
+		PersistentHandlesIR:                       check.PersistentHandlesIR,
+		PersistentGlobalForInstructionIR:          check.PersistentGlobalForInstructionIR,
+		PersistentGlobalForValueIR:                check.PersistentGlobalForValueIR,
+		ResolveMapOperationIR:                     check.ResolveMapOperationIR,
+		MapOperationFunctionIR:                    check.MapOperationFunctionIR,
+		MapResourceType:                           check.MapResourceType,
+		MapResourceTypeForGlobal:                  check.MapResourceTypeForGlobal,
+		NativeResourceType:                        check.NativeResourceType,
+		IsMapDescriptorIR:                         check.IsMapDescriptorIR,
+		IsProgramArrayType:                        check.IsProgramArrayType,
+		IsNetInterfaceType:                        check.IsNetInterfaceType,
+		IsNetConnType:                             check.IsNetConnType,
+		MapParameterType:                          check.MapParameterType,
+		IsNilableValueIR:                          check.IsNilableValueIR,
+		ResourceGlobalFromValueIR:                 check.ResourceGlobalFromValueIR,
+		ProgramArrayElementIR:                     check.ProgramArrayElementIR,
+		ProgramArrayInvocationIR:                  check.ProgramArrayInvocationIR,
+		ProgramArrayNonNilGuardIR:                 check.ProgramArrayNonNilGuardIR,
+		ValidMapRedirectFallbackIR:                check.ValidMapRedirectFallbackIR,
+		UniqueCanonicalMapName:                    check.UniqueCanonicalMapName,
+		RegisterSlogRingBufMap:                    check.RegisterSlogRingBufMap,
+		IsDynamicObjectIntrinsicIR:                check.IsDynamicObjectIntrinsicIR,
+		IsObjectReaderAt:                          check.IsObjectReaderAt,
+		ValidKernelBTFPath:                        check.ValidKernelBTFPath,
+		ChannelResolveIR:                          check.ChannelResolveIR,
+		IsChannelType:                             check.IsChannelType,
+		ChannelResolutionCapacity:                 check.ChannelResolutionCapacity,
+		ChannelResolutionElement:                  check.ChannelResolutionElement,
+		SelectionHasBufferedChannel:               check.SelectionHasBufferedChannel,
+		SelectionHasPersistentChannel:             check.SelectionHasPersistentChannel,
+		ResolveAsyncKfuncIDs:                      check.ResolveAsyncKfuncIDs,
+		WorkqueueKfuncMetadata:                    check.WorkqueueKfuncMetadata,
+		IsReadOnlyStringMapGlobalType:             loader.IsReadOnlyStringMapGlobalType,
+		RodataStringMapModifiedIR:                 loader.RodataStringMapModifiedIR,
+		SentinelErrorCodeObject:                   loader.SentinelErrorCodeObject,
+		ProgramContracts: func() []mir.ContractView {
+			all := programContracts()
+			out := make([]mir.ContractView, len(all))
+			for i, c := range all {
+				out[i] = toContractView(c)
+			}
+			return out
+		},
+		AcceptsResult: func(contract mir.ContractView, result types.Type, path string) bool {
+			raw, _ := contract.Raw.(programContract)
+			return raw.acceptsResult(result, path)
+		},
+		IsRURAQType:               isRURAQType,
+		XDPFragmentReaderIR:       xdpFragmentReaderIR,
+		XDPFragmentReaderExternal: xdpFragmentReaderExternal,
+	})
 	check.RegisterHost(check.Host{
 		WithCallPathIR: func(callPath []*FunctionIR, packageSources map[*types.Package]*mir.SourcePackage, sourcePackagePath string, err error) error {
 			if err == nil || len(callPath) < 2 {
@@ -1885,257 +1881,117 @@ func init() {
 		FindSyncOnceDoTargetsIR:       findSyncOnceDoTargetsIR,
 		IsLocalAllocStructTypeIR:      isLocalAllocStructTypeIR,
 
-		StaticSliceLayoutOfIR: func(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (check.StaticSliceLayout, bool) {
-			l, ok := staticSliceLayoutOfIR(function, value, visiting)
-			return toCheckStaticSliceLayout(l), ok
-		},
-		StaticAppendLayoutForLowerIR: func(function *FunctionIR, call *InstructionIR) (check.StaticAppendLayout, bool) {
-			l, ok := staticAppendLayoutForLowerIR(function, call)
-			return check.StaticAppendLayout{Base: toCheckStaticSliceLayout(l.base), Result: toCheckStaticSliceLayout(l.result)}, ok
-		},
-		StaticSequenceLengthIR: staticSequenceLengthIR,
-		LocalSliceMemoryLayoutOfIR: func(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (check.LocalSliceMemoryLayout, bool) {
-			l, ok := localSliceMemoryLayoutOfIR(value, analysis, sizes)
-			return check.LocalSliceMemoryLayout{Element: l.element}, ok
-		},
-		CopySliceLayoutOfIR: func(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (check.LocalSliceMemoryLayout, bool) {
-			l, ok := copySliceLayoutOfIR(value, analysis, sizes)
-			return check.LocalSliceMemoryLayout{Element: l.element}, ok
-		},
-		CopySliceLayoutsOfIR: func(call *InstructionIR, analysis *functionAnalysis) (check.LocalSliceMemoryLayout, check.LocalSliceMemoryLayout, bool) {
-			a, b, ok := copySliceLayoutsOfIR(call, analysis)
-			return check.LocalSliceMemoryLayout{Element: a.element}, check.LocalSliceMemoryLayout{Element: b.element}, ok
-		},
-		DynamicSliceProofForValueIR:  dynamicSliceProofForValueIR,
-		DynamicMakeSliceProofIR:      dynamicMakeSliceProofIR,
-		EnsureDynamicSliceBoundsIR:   ensureDynamicSliceBoundsIR,
-		MergeDynamicSlicePhiProofIR:  mergeDynamicSlicePhiProofIR,
-		MakeSliceCapacityBoundIR:     makeSliceCapacityBoundIR,
-		RefreshSliceIndexProofsIR:    refreshSliceIndexProofsIR,
-		ObservedSliceLengthAtIR:      observedSliceLengthAtIR,
-		LocalStackPointerFactIR:      localStackPointerFactIR,
-		ProvenanceForValueIR:         provenanceForValueIR,
-		SliceFeedsStringConversionIR: sliceFeedsStringConversionIR,
-		SpecializePacketParametersIR: func(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) (bool, error) {
-			plans, err := specializePacketParametersIR(functions, analyses, path)
-			return len(plans) != 0, err
-		},
-		PlanPacketsIR: func(analysis *functionAnalysis, function *FunctionIR, contract check.ContractView, isEntry bool, fset *token.FileSet) error {
-			raw, _ := contract.Raw.(programContract)
-			return analysisPlanPacketsIR(analysis, function, raw, isEntry, fset)
-		},
-		PacketViewForIR: func(analysis *functionAnalysis, id ValueID) (check.PacketView, bool) {
-			v, ok := analysisPacketViewForIR(analysis, id)
-			return check.PacketView{Root: v.root, Region: v.region, Start: v.start, End: v.end}, ok
-		},
-		PacketInstructionIR: analysisPacketInstructionIR,
-		PlanKernelFieldAccessIR: func(address *InstructionIR, projection *kernelProjection, packagePath string) (any, error) {
-			return planKernelFieldAccessIR(address, projection, packagePath)
-		},
-		XDPFragmentReadAtCallIR: xdpFragmentReadAtCallIR,
-		IsCommMethodCallIR:      isCommMethodCallIR,
+		StaticSliceLayoutOfIR:        bpf.StaticSliceLayoutOfIR,
+		StaticAppendLayoutForLowerIR: bpf.StaticAppendLayoutForLowerIR,
+		StaticSequenceLengthIR:       bpf.StaticSequenceLengthIR,
+		LocalSliceMemoryLayoutOfIR:   bpf.LocalSliceMemoryLayoutOfIR,
+		CopySliceLayoutOfIR:          bpf.CopySliceLayoutOfIR,
+		CopySliceLayoutsOfIR:         bpf.CopySliceLayoutsOfIR,
+		DynamicSliceProofForValueIR:  bpf.DynamicSliceProofForValueIR,
+		DynamicMakeSliceProofIR:      bpf.DynamicMakeSliceProofIR,
+		EnsureDynamicSliceBoundsIR:   bpf.EnsureDynamicSliceBoundsIR,
+		MergeDynamicSlicePhiProofIR:  bpf.MergeDynamicSlicePhiProofIR,
+		MakeSliceCapacityBoundIR:     bpf.MakeSliceCapacityBoundIR,
+		RefreshSliceIndexProofsIR:    bpf.RefreshSliceIndexProofsIR,
+		ObservedSliceLengthAtIR:      bpf.ObservedSliceLengthAtIR,
+		LocalStackPointerFactIR:      bpf.LocalStackPointerFactIR,
+		ProvenanceForValueIR:         bpf.ProvenanceForValueIR,
+		SliceFeedsStringConversionIR: bpf.SliceFeedsStringConversionIR,
+		SpecializePacketParametersIR: bpf.SpecializePacketParametersIR,
+		PlanPacketsIR:                bpf.AnalysisPlanPacketsIR,
+		PacketViewForIR:              bpf.AnalysisPacketViewForIR,
+		PacketInstructionIR:          bpf.AnalysisPacketInstructionIR,
+		PlanKernelFieldAccessIR:      bpf.PlanKernelFieldAccessIR,
+		XDPFragmentReadAtCallIR:      bpf.XDPFragmentReadAtCallIR,
+		IsCommMethodCallIR:           bpf.IsCommMethodCallIR,
 
-		IsUnsafeFunctionIR:             isUnsafeFunctionIR,
-		IsUnsafeNoEscapeFunctionIR:     isUnsafeNoEscapeFunctionIR,
-		IsUnsafeSliceFunctionIR:        isUnsafeSliceFunctionIR,
-		IsUnsafeSliceDataFunctionIR:    isUnsafeSliceDataFunctionIR,
-		IsUnsafeStringFunctionIR:       isUnsafeStringFunctionIR,
-		IsUnsafeStringDataFunctionIR:   isUnsafeStringDataFunctionIR,
-		IsUnsafeSizeAlignOffsetCallIR:  isUnsafeSizeAlignOffsetCallIR,
-		EvalUnsafeSizeAlignOffsetIR:    evalUnsafeSizeAlignOffsetIR,
-		ValidateUnsafeAddCallIR:        validateUnsafeAddCallIR,
-		ValidateUnsafeSliceCallIR:      validateUnsafeSliceCallIR,
-		ValidateUnsafeSliceDataCallIR:  validateUnsafeSliceDataCallIR,
-		ValidateUnsafeStringCallIR:     validateUnsafeStringCallIR,
-		ValidateUnsafeStringDataCallIR: validateUnsafeStringDataCallIR,
+		IsUnsafeFunctionIR:             bpf.IsUnsafeFunctionIR,
+		IsUnsafeNoEscapeFunctionIR:     bpf.IsUnsafeNoEscapeFunctionIR,
+		IsUnsafeSliceFunctionIR:        bpf.IsUnsafeSliceFunctionIR,
+		IsUnsafeSliceDataFunctionIR:    bpf.IsUnsafeSliceDataFunctionIR,
+		IsUnsafeStringFunctionIR:       bpf.IsUnsafeStringFunctionIR,
+		IsUnsafeStringDataFunctionIR:   bpf.IsUnsafeStringDataFunctionIR,
+		IsUnsafeSizeAlignOffsetCallIR:  bpf.IsUnsafeSizeAlignOffsetCallIR,
+		EvalUnsafeSizeAlignOffsetIR:    bpf.EvalUnsafeSizeAlignOffsetIR,
+		ValidateUnsafeAddCallIR:        bpf.ValidateUnsafeAddCallIR,
+		ValidateUnsafeSliceCallIR:      bpf.ValidateUnsafeSliceCallIR,
+		ValidateUnsafeSliceDataCallIR:  bpf.ValidateUnsafeSliceDataCallIR,
+		ValidateUnsafeStringCallIR:     bpf.ValidateUnsafeStringCallIR,
+		ValidateUnsafeStringDataCallIR: bpf.ValidateUnsafeStringDataCallIR,
 
-		BoundedStringLengthIR:         boundedStringLengthIR,
-		BoundedStringValueIR:          boundedStringValueIR,
-		BoundedSliceLengthIR:          boundedSliceLengthIR,
-		BoundedByteSliceLengthIR:      boundedByteSliceLengthIR,
-		ByteSliceBackingIsProven:      byteSliceBackingIsProven,
-		ExactStringLength:             exactStringLength,
-		StringSliceBoundsWithAnalysis: stringSliceBoundsWithAnalysis,
-		IsSelfShrinkingSubsequenceIR:  isSelfShrinkingSubsequenceIR,
-		IsCommCallIR:                  isCommCallIR,
+		BoundedStringLengthIR:         bpf.BoundedStringLengthIR,
+		BoundedStringValueIR:          bpf.BoundedStringValueIR,
+		BoundedSliceLengthIR:          bpf.BoundedSliceLengthIR,
+		BoundedByteSliceLengthIR:      bpf.BoundedByteSliceLengthIR,
+		ByteSliceBackingIsProven:      bpf.ByteSliceBackingIsProven,
+		ExactStringLength:             bpf.ExactStringLength,
+		StringSliceBoundsWithAnalysis: bpf.StringSliceBoundsWithAnalysis,
+		IsSelfShrinkingSubsequenceIR:  bpf.IsSelfShrinkingSubsequenceIR,
+		IsCommCallIR:                  bpf.IsCommCallIR,
 
-		PlanExplicitPanicRecoveryIR: func(function *FunctionIR, blocks []*BlockIR) (check.ExplicitPanicRecoveryPlan, bool) {
-			p, ok := planExplicitPanicRecoveryIR(function, blocks)
-			return check.ExplicitPanicRecoveryPlan{Panic: p.panic, Recover: p.recover, Defers: p.defers}, ok
-		},
-		PlanClosedChannelSendRecoveryIR: func(function *FunctionIR, blocks []*BlockIR, send *InstructionIR) (check.ExplicitPanicRecoveryPlan, bool) {
-			p, ok := planClosedChannelSendRecoveryIR(function, blocks, send)
-			return check.ExplicitPanicRecoveryPlan{Panic: p.panic, Recover: p.recover, Defers: p.defers}, ok
-		},
-		PlanRepeatedDefersIR: func(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]check.RepeatedDeferPlan {
-			raw := planRepeatedDefersIR(function, info, blocks, sizes, packagePath)
-			if len(raw) == 0 {
-				return nil
-			}
-			out := make(map[*InstructionIR]check.RepeatedDeferPlan, len(raw))
-			for k, v := range raw {
-				out[k] = check.RepeatedDeferPlan{MaxCalls: v.maxCalls, Raw: v}
-			}
-			return out
-		},
-		DeferredCallsForAnalysisIR:             deferredCallsForAnalysisIR,
-		DeferredCallsForBlocksIR:               deferredCallsForBlocksIR,
-		IsRecoverBuiltinCallIR:                 isRecoverBuiltinCallIR,
-		RecoverAlwaysReturnsNilIR:              recoverAlwaysReturnsNilIR[struct{}],
-		RecoverTypeAssertAlwaysFailsIR:         recoverTypeAssertAlwaysFailsIR[struct{}],
-		RecoverNilComparisonIR:                 recoverNilComparisonIR[struct{}],
-		RecoverResultUsesSupportedOperationsIR: recoverResultUsesSupportedOperationsIR[struct{}],
-		RecoverCallHasExplicitPanicPlanIR:      recoverCallHasExplicitPanicPlanIR[struct{}],
+		PlanExplicitPanicRecoveryIR:            bpf.PlanExplicitPanicRecoveryIR,
+		PlanClosedChannelSendRecoveryIR:        bpf.PlanClosedChannelSendRecoveryIR,
+		PlanRepeatedDefersIR:                   bpf.PlanRepeatedDefersIR,
+		DeferredCallsForAnalysisIR:             bpf.DeferredCallsForAnalysisIR,
+		DeferredCallsForBlocksIR:               bpf.DeferredCallsForBlocksIR,
+		IsRecoverBuiltinCallIR:                 bpf.IsRecoverBuiltinCallIR,
+		RecoverAlwaysReturnsNilIR:              bpf.RecoverAlwaysReturnsNilIR,
+		RecoverTypeAssertAlwaysFailsIR:         bpf.RecoverTypeAssertAlwaysFailsIR,
+		RecoverNilComparisonIR:                 bpf.RecoverNilComparisonIR,
+		RecoverResultUsesSupportedOperationsIR: bpf.RecoverResultUsesSupportedOperationsIR,
+		RecoverCallHasExplicitPanicPlanIR:      bpf.RecoverCallHasExplicitPanicPlanIR,
 
-		AtomicCallObject: atomicCallObject,
-		SyncAtomicOperationObject: func(object *types.Func) (string, bool) {
-			op, ok := syncAtomicOperationObject(object)
-			return string(op), ok
-		},
-		PlanAtomicCallIR: func(call *InstructionIR, analysis *functionAnalysis) error {
-			_, err := planAtomicCallIR(call, analysis)
-			return err
-		},
+		AtomicCallObject:          bpf.AtomicCallObject,
+		SyncAtomicOperationObject: bpf.SyncAtomicOperationObject,
+		PlanAtomicCallIR:          bpf.PlanAtomicCallIR,
 
-		ResolveSlogOperationIR: func(function *ExternalFunc) (any, bool) {
-			return resolveSlogOperationIR(function)
-		},
-		IsSlogAttrConstructorIR: isSlogAttrConstructorIR,
-		PlanSlogCallIR: func(instruction *InstructionIR, operation any, analysis *functionAnalysis) error {
-			op, _ := operation.(slogOperation)
-			_, err := planSlogCallIR(instruction, op, analysis)
-			return err
-		},
-		SlogConstantStringIR: slogConstantStringIR,
-		ResolveNetipOperationIR: func(function *ExternalFunc) (int, bool) {
-			op, ok := resolveNetipOperationIR(function)
-			if !ok {
-				return 0, false
-			}
-			switch op {
-			case netipOpAddrFrom4:
-				return check.NetipOpAddrFrom4, true
-			case netipOpAddrPortFrom:
-				return check.NetipOpAddrPortFrom, true
-			case netipOpAddrUnmap:
-				return check.NetipOpAddrUnmap, true
-			case netipOpAddrBitLen:
-				return check.NetipOpAddrBitLen, true
-			case netipOpAddrPrefix:
-				return check.NetipOpAddrPrefix, true
-			case netipOpAddrPortAddr:
-				return check.NetipOpAddrPortAddr, true
-			case netipOpParse:
-				return check.NetipOpParse, true
-			case netipOpPrefixFrom:
-				return check.NetipOpPrefixFrom, true
-			default:
-				return 100 + int(op), true
-			}
-		},
-		ValidateNetipCall:    validateNetipCall,
-		ParseNetipConstantIR: parseNetipConstantIR,
-		ResolveTimeStdlibOperationIR: func(function *ExternalFunc) (int, bool) {
-			op, ok := resolveTimeStdlibOperationIR(function)
-			if !ok {
-				return 0, false
-			}
-			switch op {
-			case timeStdlibNow:
-				return check.TimeStdlibNow, true
-			case timeStdlibSince:
-				return check.TimeStdlibSince, true
-			case timeStdlibSub:
-				return check.TimeStdlibSub, true
-			case timeStdlibAdd:
-				return check.TimeStdlibAdd, true
-			case timeStdlibBefore:
-				return check.TimeStdlibBefore, true
-			case timeStdlibAfter:
-				return check.TimeStdlibAfter, true
-			case timeStdlibEqual:
-				return check.TimeStdlibEqual, true
-			case timeStdlibNanoseconds:
-				return check.TimeStdlibNanoseconds, true
-			case timeStdlibMicroseconds:
-				return check.TimeStdlibMicroseconds, true
-			case timeStdlibMilliseconds:
-				return check.TimeStdlibMilliseconds, true
-			default:
-				return 100 + int(op), true
-			}
-		},
-		ResolveMathRandV2OperationIR: func(function *ExternalFunc) (string, bool, bool) {
-			op, ok := resolveMathRandV2OperationIR(function)
-			return op.name, op.bounded, ok
-		},
-		ResolveRuntimeLeafOpIR: func(ext *ExternalFunc) bool {
-			_, ok := resolveRuntimeLeafOpIR(ext)
-			return ok
-		},
-		ResolveStringSequenceOperationIR: func(function *ExternalFunc) bool {
-			_, ok := resolveStringSequenceOperationIR(function)
-			return ok
-		},
-		ValidateStringSequenceCallIR: validateStringSequenceCallIR,
-		ValidateByteAlgLeafCallIR:    validateByteAlgLeafCallIR,
-		ValidateFloatBitsCall:        validateFloatBitsCall,
-		ValidateHasher:               validateHasher,
-		FNVWidthIR:                   fnvWidthIR,
-		FNVReceiver:                  fnvReceiver,
-		SentinelErrorCodeIR:          sentinelErrorCodeIR,
-		IsWriteStringIR:              isWriteStringIR,
-		IsSequenceIndexCallIR:        isSequenceIndexCallIR,
-		IsByteIndexSearchCallIR:      isByteIndexSearchCallIR,
+		ResolveSlogOperationIR:           bpf.ResolveSlogOperationIR,
+		IsSlogAttrConstructorIR:          bpf.IsSlogAttrConstructorIR,
+		PlanSlogCallIR:                   bpf.PlanSlogCallIR,
+		SlogConstantStringIR:             bpf.SlogConstantStringIR,
+		ResolveNetipOperationIR:          bpf.ResolveNetipOperationCodeIR,
+		ValidateNetipCall:                bpf.ValidateNetipCall,
+		ParseNetipConstantIR:             bpf.ParseNetipConstantIR,
+		ResolveTimeStdlibOperationIR:     bpf.ResolveTimeStdlibOperationCodeIR,
+		ResolveMathRandV2OperationIR:     bpf.ResolveMathRandV2OperationIR,
+		ResolveRuntimeLeafOpIR:           bpf.ResolveRuntimeLeafOpIR,
+		ResolveStringSequenceOperationIR: bpf.ResolveStringSequenceOperationIR,
+		ValidateStringSequenceCallIR:     bpf.ValidateStringSequenceCallIR,
+		ValidateByteAlgLeafCallIR:        bpf.ValidateByteAlgLeafCallIR,
+		ValidateFloatBitsCall:            bpf.ValidateFloatBitsCall,
+		ValidateHasher:                   bpf.ValidateHasher,
+		FNVWidthIR:                       bpf.FNVWidthIR,
+		FNVReceiver:                      bpf.FNVReceiver,
+		SentinelErrorCodeIR:              bpf.SentinelErrorCodeIR,
+		IsWriteStringIR:                  bpf.IsWriteStringIR,
+		IsSequenceIndexCallIR:            bpf.IsSequenceIndexCallIR,
+		IsByteIndexSearchCallIR:          bpf.IsByteIndexSearchCallIR,
 
-		IsCompilerIntrinsic:  isCompilerIntrinsic,
-		IsXDPContextRedirect: isXDPContextRedirect,
-		IsSKContextRedirect:  isSKContextRedirect,
-		KernelOperationForExternal: func(function *ExternalFunc, packagePath string) (check.KernelOperation, bool) {
-			op, ok := kernelOperationForExternal(function, packagePath)
-			return check.KernelOperation{
-				Receiver: op.receiver, Result: op.result, Trusted: op.trusted, ContextReceiver: op.contextReceiver,
-			}, ok
-		},
+		IsCompilerIntrinsic:        bpf.IsCompilerIntrinsic,
+		IsXDPContextRedirect:       bpf.IsXDPContextRedirect,
+		IsSKContextRedirect:        bpf.IsSKContextRedirect,
+		KernelOperationForExternal: bpf.KernelOperationForExternal,
 		ResolveKernelResourceType: func(typ types.Type, packagePath string) (check.KernelResourceContract, bool) {
-			c, ok := resolveKernelResourceType(typ, packagePath)
-			return toCheckKernelResourceContract(c), ok
+			c, ok := bpf.ResolveKernelResourceType(typ, packagePath)
+			return bpf.ToMIRKernelResourceContract(c), ok
 		},
 		LookupKernelResourceContract: func(goTypeName string) (check.KernelResourceContract, bool) {
-			c, ok := lookupKernelResourceContract(goTypeName)
-			return toCheckKernelResourceContract(c), ok
+			c, ok := bpf.LookupKernelResourceContract(goTypeName)
+			return bpf.ToMIRKernelResourceContract(c), ok
 		},
 		LookupKernelOperationContract: func(symbol string) (check.KernelOperationContract, bool) {
-			c, ok := lookupKernelOperationContract(symbol)
-			return toCheckKernelOperationContract(c), ok
+			c, ok := bpf.LookupKernelOperationContract(symbol)
+			return bpf.ToMIRKernelOperationContract(c), ok
 		},
 		ValidateKfuncExecutionContract: func(op check.KernelOperationContract, prog check.ContractView, entryName string) error {
-			rawOp := kernelOperationContract{
-				symbol: op.Symbol, resource: op.Resource, flags: kfuncFlag(op.Flags), ownership: kfuncOwnershipEffect(op.Ownership),
-				memoryEffect: op.MemoryEffect,
-				execution: kfuncExecutionPolicy{
-					allowedKinds: op.Execution.AllowedKinds, allowedHooks: op.Execution.AllowedHooks,
-					requireSleepable: op.Execution.RequireSleepable, forbiddenHooks: op.Execution.ForbiddenHooks,
-					forbidInRCU: op.Execution.ForbidInRCU,
-				},
-				requiresGPL: op.RequiresGPL, requiresKernelBTF: op.RequiresKernelBTF,
-				paramCount: op.ParamCount, returnsPointer: op.ReturnsPointer,
-			}
-			rawProg, _ := prog.Raw.(programContract)
-			return validateKfuncExecutionContract(rawOp, rawProg, entryName)
+			return bpf.ValidateKfuncExecutionContract(bpf.FromMIRKernelOperationContract(op), prog, entryName)
 		},
 		EffectKernelCallKnownIR: func(function *ExternalFunc, packagePath string) bool {
 			_, ok := effectKernelCallIR(function, packagePath)
 			return ok
 		},
-		ResolveTaskIdentityCallIR: func(function *ExternalFunc) (string, bool) {
-			c, ok := resolveTaskIdentityCallIR(function)
-			return c.name, ok
-		},
-		TaskIdentityAdmittedInContract: func(contract check.ContractView) bool {
-			raw, _ := contract.Raw.(programContract)
-			return taskIdentityAdmittedInContract(raw)
-		},
+		ResolveTaskIdentityCallIR:      bpf.ResolveTaskIdentityCallIR,
+		TaskIdentityAdmittedInContract: bpf.TaskIdentityAdmittedInContract,
 		ProgramContracts: func() []check.ContractView {
 			all := programContracts()
 			out := make([]check.ContractView, len(all))
@@ -2145,8 +2001,7 @@ func init() {
 			return out
 		},
 		ContractContextRead: func(contract check.ContractView, ext *ExternalFunc, packagePath string) bool {
-			raw, _ := contract.Raw.(programContract)
-			_, ok := raw.contextRead(ext, packagePath)
+			_, ok := bpf.ContractContextRead(contract, ext, packagePath)
 			return ok
 		},
 		CollectPackageMapDirectives: func(pkg *mir.SourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error) {
@@ -2577,3 +2432,201 @@ func resolveTimeOperationExternal(function *ExternalFunc) (string, bool) {
 	return check.ResolveTimeOperationExternal(function)
 }
 func isTimeAfterFuncExternal(function *ExternalFunc) bool { return check.IsTimeAfterFuncExternal(function) }
+
+// --- Stage 5 bridges for internal/bpf ---
+
+const (
+	MaxStackBytes          = bpf.MaxStackBytes
+	MaxProgramInstructions = bpf.MaxProgramInstructions
+	maxStackBytes          = bpf.MaxStackBytes
+	maxProgramInstructions = bpf.MaxProgramInstructions
+)
+
+type (
+	BackendConfig           = bpf.BackendConfig
+	backend                 = bpf.Backend
+	backendMetrics          = bpf.BackendMetrics
+	goMapCompilation        = bpf.GoMapCompilation
+	contextFieldRead        = mir.ContextFieldRead
+	KernelCallSpec          = bpf.KernelCallSpec
+	kernelOperationContract = bpf.KernelOperationContract
+	kernelResourceContract  = bpf.KernelResourceContract
+)
+
+func KernelCalls() []KernelCallSpec { return bpf.KernelCalls() }
+
+func newBackend(cfg BackendConfig) (*backend, error) { return bpf.NewBackend(cfg) }
+
+func validateInstructionEncoding(instructions asm.Instructions, kind ebpf.ProgramType) error {
+	return bpf.ValidateInstructionEncoding(instructions, kind)
+}
+
+func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePlan, packagePath string) (*goMapCompilation, error) {
+	return bpf.BuildGoMapCompilationIR(module, persistent, packagePath)
+}
+
+func preflightSlogCalls(entry *FunctionIR, sources sourcePackageMap) error {
+	return bpf.PreflightSlogCalls(entry, toMIRSources(sources))
+}
+
+func planSlogSites(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, sources sourcePackageMap) (*bpf.SlogCompilation, error) {
+	return bpf.PlanSlogSites(functions, analyses, toMIRSources(sources))
+}
+
+func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bool, rodata *rodataBuilder) (map[string]uint32, error) {
+	return bpf.InternStringLiteralsFromIR(module, omitted, rodata)
+}
+
+func planLocalRodataArraysIR(module *ModuleIR, byteOrder binary.ByteOrder, rodata *rodataBuilder) (*bpf.LocalRodataPlan, error) {
+	return bpf.PlanLocalRodataArraysIR(module, byteOrder, rodata)
+}
+
+func specializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) (bool, error) {
+	return bpf.SpecializePacketParametersIR(functions, analyses, path)
+}
+
+func lowerAsyncCallback(site *asyncSite, targetSymbol string) (asm.Instructions, error) {
+	return bpf.LowerAsyncCallback(site, targetSymbol)
+}
+
+func resolveAsyncKfuncCalls(program *ebpf.ProgramSpec) error {
+	return bpf.ResolveAsyncKfuncCalls(program)
+}
+
+func resolveAsyncKfuncObjectReferences(program *ebpf.ProgramSpec, kernelBTF *btf.Spec) error {
+	return bpf.ResolveAsyncKfuncObjectReferences(program, kernelBTF)
+}
+
+func channelSelectStackRequirement(localChannelBytes int, selection channelSelect) (int, int, error) {
+	return bpf.ChannelSelectStackRequirement(localChannelBytes, selection)
+}
+
+func lookupKernelCallByGoName(receiver, name string) (KernelCallSpec, bool) {
+	return bpf.LookupKernelCallByGoName(receiver, name)
+}
+
+func lookupKernelOperationContract(symbol string) (kernelOperationContract, bool) {
+	return bpf.LookupKernelOperationContract(symbol)
+}
+
+func resolveKernelResourceType(typ types.Type, packagePath string) (kernelResourceContract, bool) {
+	return bpf.ResolveKernelResourceType(typ, packagePath)
+}
+
+func kernelOperationForExternal(function *ExternalFunc, packagePath string) (mir.KernelOperation, bool) {
+	return bpf.KernelOperationForExternal(function, packagePath)
+}
+
+func validateKfuncBTFPrototype(symbol string, kernelBTF *btf.Spec) (*btf.Func, error) {
+	return bpf.ValidateKfuncBTFPrototype(symbol, kernelBTF)
+}
+
+func validateKfuncExecutionContract(op kernelOperationContract, prog programContract, entryName string) error {
+	return bpf.ValidateKfuncExecutionContract(op, toContractView(prog), entryName)
+}
+
+func resolveKsockBTFLayout(kernelBTF *btf.Spec) (any, error) {
+	return bpf.ResolveKsockBTFLayout(kernelBTF)
+}
+
+func resolveFileReaderBTFLayout(kernelBTF *btf.Spec) (any, error) {
+	return bpf.ResolveFileReaderBTFLayout(kernelBTF)
+}
+
+func objectCalleeFromExternal(fn *ExternalFunc) objectCallee {
+	return bpf.ObjectCalleeFromExternal(fn)
+}
+
+func netipInitializer(global *GlobalIR, module *ModuleIR) (any, error) {
+	return bpf.NetipInitializer(global, module)
+}
+
+func isContextType(typ types.Type, packagePath, name string) bool {
+	return bpf.IsContextType(typ, packagePath, name)
+}
+func isErrorType(typ types.Type) bool { return bpf.IsErrorType(typ) }
+func isNamedPointerType(typ types.Type, packagePath, name string) bool {
+	return bpf.IsNamedPointerType(typ, packagePath, name)
+}
+func isKernelSocketPointerType(typ types.Type, packagePath string) bool {
+	return bpf.IsKernelSocketPointerType(typ, packagePath)
+}
+func isKernelFilePointerType(typ types.Type, packagePath string) bool {
+	return bpf.IsKernelFilePointerType(typ, packagePath)
+}
+func isFileDynptrPointerType(typ types.Type, packagePath string) bool {
+	return bpf.IsFileDynptrPointerType(typ, packagePath)
+}
+func isMemoryType(typ types.Type) bool                 { return bpf.IsMemoryType(typ) }
+func isScratchpadSliceElementType(typ types.Type) bool { return bpf.IsScratchpadSliceElementType(typ) }
+func isScalar(typ types.Type) bool                     { return bpf.IsScalar(typ) }
+func staticSequenceLengthIR(function *FunctionIR, value *ValueIR, builtin string) (int64, bool) {
+	return bpf.StaticSequenceLengthIR(function, value, builtin)
+}
+func fnvReceiver(call *InstructionIR) *InstructionIR { return bpf.FNVReceiver(call) }
+func fnvWidthIR(fn *ExternalFunc) int                { return bpf.FNVWidthIR(fn) }
+func syncAtomicOperationObject(object *types.Func) (string, bool) {
+	return bpf.SyncAtomicOperationObject(object)
+}
+
+// Test-helper aliases bridging internal/*_test.go to internal/bpf.
+var calleeSavedRegisters = bpf.CalleeSavedRegisters()
+
+func canKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *functionAnalysis) bool {
+	return bpf.CanKeepNonEscapingAllocationOnStackIR(allocation, analysis)
+}
+func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (mir.StaticSliceLayout, bool) {
+	return bpf.StaticSliceLayoutOfIR(function, value, visiting)
+}
+func isArenaAddressSpaceCast(instruction asm.Instruction) bool {
+	return bpf.IsArenaAddressSpaceCast(instruction)
+}
+func arenaAddressSpaceCast(register asm.Register) asm.Instruction {
+	return bpf.ArenaAddressSpaceCast(register)
+}
+func asyncCompareAndSwapInstruction(dst, src asm.Register, size asm.Size, offset int16) asm.Instruction {
+	return bpf.AsyncCompareAndSwapInstruction(dst, src, size, offset)
+}
+func kfuncCall(symbol string) asm.Instruction { return bpf.KfuncCall(symbol) }
+func alignTo(value, align int) int            { return bpf.AlignTo(value, align) }
+func atomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
+	return bpf.AtomicAddressAligned(pointer, storageType, sizes)
+}
+func scalarWidth(typ types.Type) int { return bpf.ScalarWidth(typ) }
+func hasControlFlowCycleIR(blocks []*BlockIR) bool { return bpf.HasControlFlowCycleIR(blocks) }
+func tupleResultsHaveSameBlockExtractsIR(fn *FunctionIR, instruction *InstructionIR) bool {
+	return bpf.TupleResultsHaveSameBlockExtractsIR(fn, instruction)
+}
+func normalizeIntegerConstant(value int64, typ types.Type) int64 {
+	return bpf.NormalizeIntegerConstant(value, typ)
+}
+func packetDataCallIR(call *CallCommonIR, packagePath string) bool {
+	return bpf.PacketDataCallIR(call, packagePath)
+}
+func packetGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, views map[ValueID]mir.PacketView) (mir.PacketGuard, bool) {
+	return bpf.PacketGuardForFunctionIR(branch, function, views)
+}
+func memoryCopyValueRegister(source, destination asm.Register) (asm.Register, bool) {
+	return bpf.MemoryCopyValueRegister(source, destination)
+}
+func validateKernelContractCatalog() error { return bpf.ValidateKernelContractCatalog() }
+func validateKernelHelperLicense(insns asm.Instructions, relocs []coreRelocation, license string) error {
+	return bpf.ValidateKernelHelperLicense(insns, relocs, license)
+}
+func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return bpf.BoundedStringLengthIR(value, analysis, seen)
+}
+func slogConstantStringIR(value *ValueIR) (string, bool) { return bpf.SlogConstantStringIR(value) }
+func slogConstantIntIR(value *ValueIR) (int64, bool)     { return bpf.SlogConstantIntIR(value) }
+func isSlogAttrConstructorIR(function *ExternalFunc) bool {
+	return bpf.IsSlogAttrConstructorIR(function)
+}
+func parseNetipConstantIR(instruction *InstructionIR) (any, error) {
+	return bpf.ParseNetipConstantIR(instruction)
+}
+func validateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return bpf.ValidateStringSequenceCallIR(call, analysis)
+}
+func planRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]mir.RepeatedDeferPlan {
+	return bpf.PlanRepeatedDefersIR(function, info, blocks, sizes, packagePath)
+}

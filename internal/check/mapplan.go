@@ -51,7 +51,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
-	"github.com/cilium/ebpf/btf"
+
+	"ruraq.dev/internal/mir"
 )
 
 const bpfFlagNoPrealloc uint32 = 1 << 0
@@ -63,113 +64,89 @@ const uniqueCanonMapMaxEntries uint32 = 1024
 const slogRingBufMapName = ".ruraq.slog"
 const slogRingBufDefaultBytes uint32 = 256 << 10
 
-type mapOpKind uint8
-
 const (
-	mapOpNone mapOpKind = iota
-	mapOpLookup
-	mapOpUpdate
-	mapOpDelete
-	mapOpPerfOutput
-	mapOpAllocPages
-	mapOpFreePages
-	mapOpRedirect
-	mapOpPush
-	mapOpPop
-	mapOpPeek
-	mapOpBloomInsert
-	mapOpBloomContains
-	mapOpStackCapture
-	mapOpSockRedirectSKB
-	mapOpSockRedirectMsg
-	mapOpTaskStorageLookup
-	mapOpTaskStorageLoadOrStore
-	mapOpTaskStorageDelete
+	mapOpNone                   = mir.MapOpNone
+	mapOpLookup                 = mir.MapOpLookup
+	mapOpUpdate                 = mir.MapOpUpdate
+	mapOpDelete                 = mir.MapOpDelete
+	mapOpPerfOutput             = mir.MapOpPerfOutput
+	mapOpAllocPages             = mir.MapOpAllocPages
+	mapOpFreePages              = mir.MapOpFreePages
+	mapOpRedirect               = mir.MapOpRedirect
+	mapOpPush                   = mir.MapOpPush
+	mapOpPop                    = mir.MapOpPop
+	mapOpPeek                   = mir.MapOpPeek
+	mapOpBloomInsert            = mir.MapOpBloomInsert
+	mapOpBloomContains          = mir.MapOpBloomContains
+	mapOpStackCapture           = mir.MapOpStackCapture
+	mapOpSockRedirectSKB        = mir.MapOpSockRedirectSKB
+	mapOpSockRedirectMsg        = mir.MapOpSockRedirectMsg
+	mapOpTaskStorageLookup      = mir.MapOpTaskStorageLookup
+	mapOpTaskStorageLoadOrStore = mir.MapOpTaskStorageLoadOrStore
+	mapOpTaskStorageDelete      = mir.MapOpTaskStorageDelete
 )
 
-type mapKindContract struct {
-	Name           string
-	Kind           ebpf.MapType
-	typeArgs       int
-	capacityField  string
-	defaultFlags   uint32
-	fixedUint32Key bool
-	keyless        bool
-	OmitBTFKey     bool
-	OmitBTFValue   bool
-	OmitMaxEntries bool
-	allowKptr      bool
-	allowDelete    bool
-	noCapacity     bool
-}
+type mapKindContract = mir.MapKindContract
 
-type mapOperationContract struct {
-	Kind              mapKindContract
-	Op                mapOpKind
-	readsMap          bool
-	writesMap         bool
-	NeedsKeyScratch   bool
-	NeedsValueScratch bool
-	Helper            asm.BuiltinFunc
-}
+type mapOperationContract = mir.MapOperationContract
 
 var mapKindContracts = map[string]mapKindContract{
 	"CPUMap": {
-		Name: "CPUMap", Kind: ebpf.CPUMap, typeArgs: 0, capacityField: "MaxEntries",
-		fixedUint32Key: true,
+		Name: "CPUMap", Kind: ebpf.CPUMap, TypeArgs: 0, CapacityField: "MaxEntries",
+		FixedUint32Key: true,
 	},
 	"XSKMap": {
-		Name: "XSKMap", Kind: ebpf.XSKMap, typeArgs: 0, capacityField: "MaxEntries",
-		fixedUint32Key: true,
+		Name: "XSKMap", Kind: ebpf.XSKMap, TypeArgs: 0, CapacityField: "MaxEntries",
+		FixedUint32Key: true,
 	},
 	"Arena": {
-		Name: "Arena", Kind: ebpf.Arena, capacityField: "MaxPages",
-		defaultFlags: bpfFlagMMapable, OmitBTFKey: true, OmitBTFValue: true,
+		Name: "Arena", Kind: ebpf.Arena, CapacityField: "MaxPages",
+		DefaultFlags: bpfFlagMMapable, OmitBTFKey: true, OmitBTFValue: true,
 	},
 }
 
 func nativeMapKindContract(kind ebpf.MapType) (mapKindContract, bool) {
 	switch kind {
 	case ebpf.Hash:
-		return mapKindContract{Name: "map", Kind: ebpf.Hash, capacityField: "MaxEntries", allowKptr: true, allowDelete: true}, true
+		return mapKindContract{Name: "map", Kind: ebpf.Hash, CapacityField: "MaxEntries", AllowKptr: true, AllowDelete: true}, true
 	case ebpf.PerCPUHash:
-		return mapKindContract{Name: "percpu map", Kind: ebpf.PerCPUHash, capacityField: "MaxEntries", allowDelete: true}, true
+		return mapKindContract{Name: "percpu map", Kind: ebpf.PerCPUHash, CapacityField: "MaxEntries", AllowDelete: true}, true
 	case ebpf.LRUHash:
-		return mapKindContract{Name: "lru map", Kind: ebpf.LRUHash, capacityField: "MaxEntries", allowDelete: true}, true
+		return mapKindContract{Name: "lru map", Kind: ebpf.LRUHash, CapacityField: "MaxEntries", AllowDelete: true}, true
 	case ebpf.LRUCPUHash:
-		return mapKindContract{Name: "lru,percpu map", Kind: ebpf.LRUCPUHash, capacityField: "MaxEntries", allowDelete: true}, true
+		return mapKindContract{Name: "lru,percpu map", Kind: ebpf.LRUCPUHash, CapacityField: "MaxEntries", AllowDelete: true}, true
 	case ebpf.Array:
-		return mapKindContract{Name: "array", Kind: ebpf.Array, fixedUint32Key: true, allowKptr: true, noCapacity: true}, true
+		return mapKindContract{Name: "array", Kind: ebpf.Array, FixedUint32Key: true, AllowKptr: true, NoCapacity: true}, true
 	case ebpf.PerCPUArray:
-		return mapKindContract{Name: "percpu array", Kind: ebpf.PerCPUArray, fixedUint32Key: true, noCapacity: true}, true
+		return mapKindContract{Name: "percpu array", Kind: ebpf.PerCPUArray, FixedUint32Key: true, NoCapacity: true}, true
 	case ebpf.RingBuf:
-		return mapKindContract{Name: "chan<-", Kind: ebpf.RingBuf, capacityField: "Size", keyless: true, OmitBTFKey: true, OmitBTFValue: true}, true
+		return mapKindContract{Name: "chan<-", Kind: ebpf.RingBuf, CapacityField: "Size", Keyless: true, OmitBTFKey: true, OmitBTFValue: true}, true
 	case ebpf.Queue:
-		return mapKindContract{Name: "chan", Kind: ebpf.Queue, capacityField: "MaxEntries", keyless: true, OmitBTFKey: true}, true
+		return mapKindContract{Name: "chan", Kind: ebpf.Queue, CapacityField: "MaxEntries", Keyless: true, OmitBTFKey: true}, true
 	case ebpf.Stack:
-		return mapKindContract{Name: "stack", Kind: ebpf.Stack, capacityField: "MaxEntries", keyless: true, OmitBTFKey: true}, true
+		return mapKindContract{Name: "stack", Kind: ebpf.Stack, CapacityField: "MaxEntries", Keyless: true, OmitBTFKey: true}, true
 	case ebpf.LPMTrie:
-		return mapKindContract{Name: "LPMTrie", Kind: ebpf.LPMTrie, capacityField: "MaxEntries", defaultFlags: bpfFlagNoPrealloc, allowDelete: true}, true
+		return mapKindContract{Name: "LPMTrie", Kind: ebpf.LPMTrie, CapacityField: "MaxEntries", DefaultFlags: bpfFlagNoPrealloc, AllowDelete: true}, true
 	case ebpf.BloomFilter:
-		return mapKindContract{Name: "bloom", Kind: ebpf.BloomFilter, capacityField: "MaxEntries", keyless: true, OmitBTFKey: true}, true
+		return mapKindContract{Name: "bloom", Kind: ebpf.BloomFilter, CapacityField: "MaxEntries", Keyless: true, OmitBTFKey: true}, true
 	case ebpf.PerfEventArray:
-		return mapKindContract{Name: "perf", Kind: ebpf.PerfEventArray, capacityField: "MaxEntries", fixedUint32Key: true}, true
+		return mapKindContract{Name: "perf", Kind: ebpf.PerfEventArray, CapacityField: "MaxEntries", FixedUint32Key: true}, true
 	case ebpf.DevMap:
-		return mapKindContract{Name: "devmap", Kind: ebpf.DevMap, fixedUint32Key: true, noCapacity: true}, true
+		return mapKindContract{Name: "devmap", Kind: ebpf.DevMap, FixedUint32Key: true, NoCapacity: true}, true
 	case ebpf.DevMapHash:
-		return mapKindContract{Name: "devmap hash", Kind: ebpf.DevMapHash, capacityField: "MaxEntries", fixedUint32Key: true}, true
+		return mapKindContract{Name: "devmap hash", Kind: ebpf.DevMapHash, CapacityField: "MaxEntries", FixedUint32Key: true}, true
 	case ebpf.SockMap:
-		return mapKindContract{Name: "sockmap", Kind: ebpf.SockMap, fixedUint32Key: true, noCapacity: true}, true
+		return mapKindContract{Name: "sockmap", Kind: ebpf.SockMap, FixedUint32Key: true, NoCapacity: true}, true
 	case ebpf.SockHash:
-		return mapKindContract{Name: "sockhash", Kind: ebpf.SockHash, capacityField: "MaxEntries"}, true
+		return mapKindContract{Name: "sockhash", Kind: ebpf.SockHash, CapacityField: "MaxEntries"}, true
 	case ebpf.ProgramArray:
-		return mapKindContract{Name: "program array", Kind: ebpf.ProgramArray, fixedUint32Key: true, noCapacity: true}, true
+		return mapKindContract{Name: "program array", Kind: ebpf.ProgramArray, FixedUint32Key: true, NoCapacity: true}, true
 	case ebpf.ArrayOfMaps:
-		return mapKindContract{Name: "array of maps", Kind: ebpf.ArrayOfMaps, fixedUint32Key: true, OmitBTFValue: true, noCapacity: true}, true
+		return mapKindContract{Name: "array of maps", Kind: ebpf.ArrayOfMaps, FixedUint32Key: true, OmitBTFValue: true, NoCapacity: true}, true
 	case ebpf.HashOfMaps:
-		return mapKindContract{Name: "map of maps", Kind: ebpf.HashOfMaps, capacityField: "MaxEntries", OmitBTFValue: true}, true
+		return mapKindContract{Name: "map of maps", Kind: ebpf.HashOfMaps, CapacityField: "MaxEntries", OmitBTFValue: true}, true
 	case ebpf.TaskStorage:
-		return mapKindContract{Name: "task storage", Kind: ebpf.TaskStorage, defaultFlags: bpfFlagNoPrealloc, OmitMaxEntries: true, noCapacity: true}, true
+		return mapKindContract{Name: "task storage", Kind: ebpf.TaskStorage, DefaultFlags: bpfFlagNoPrealloc, OmitMaxEntries: true, NoCapacity: true}, true
 	default:
 		return mapKindContract{}, false
 	}
@@ -246,49 +223,20 @@ func resolveMapOperationSignature(functionName string, signature *types.Signatur
 	switch kindContract.Name {
 	case "CPUMap", "XSKMap":
 		if name == "Redirect" {
-			return mapOperationContract{Kind: kindContract, Op: mapOpRedirect, readsMap: true, Helper: asm.FnRedirectMap}, true
+			return mapOperationContract{Kind: kindContract, Op: mapOpRedirect, ReadsMap: true, Helper: asm.FnRedirectMap}, true
 		}
 	case "Arena":
 		switch name {
 		case "Alloc", "AllocPages":
-			return mapOperationContract{Kind: kindContract, Op: mapOpAllocPages, writesMap: true}, true
+			return mapOperationContract{Kind: kindContract, Op: mapOpAllocPages, WritesMap: true}, true
 		case "Free":
-			return mapOperationContract{Kind: kindContract, Op: mapOpFreePages, writesMap: true}, true
+			return mapOperationContract{Kind: kindContract, Op: mapOpFreePages, WritesMap: true}, true
 		}
 	}
 	return mapOperationContract{}, false
 }
 
-type mapResource struct {
-	Name                   string
-	DataSection            bool
-	Kind                   ebpf.MapType
-	ChannelIdentity        string
-	ChannelDiagnosticSites map[uint32]string
-	Sizes                  types.Sizes
-	KeyType                types.Type
-	ValueType              types.Type
-	EventType              types.Type
-	KeySize                int
-	ValueSize              int
-	EventSize              int
-	lpmMaxPrefixBits       uint32
-	MaxEntries             uint32
-	MapExtra               uint64
-	MapFlags               uint32
-	CompilerManaged        bool
-	PointerValue           bool
-	TimeValue              bool
-	HasKptr                bool
-	isGlobalKptr           bool
-	kptrElemType           types.Type
-	OmitBTFKey             bool
-	OmitBTFValue           bool
-	OmitMaxEntries         bool
-	InnerMap               *mapResource
-	KeyBTF                 btf.Type
-	ValueBTF               btf.Type
-}
+type mapResource = mir.MapResource
 
 func isSyncMutexType(typ types.Type) bool {
 	named, ok := types.Unalias(typ).(*types.Named)
@@ -970,7 +918,7 @@ func DiscoverMapsIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPack
 		if resource.Kind == ebpf.LPMTrie && !wideLPM[global] {
 			resource.KeyType = lpmKeyType(4)
 			resource.KeySize = 8
-			resource.lpmMaxPrefixBits = 32
+			resource.LPMMaxPrefixBits = 32
 		}
 		if _, exists := resources[resource.Name]; exists {
 			pkg := packageSources[global.Object.Pkg()]
@@ -1360,8 +1308,8 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 			ValueSize:    8,
 			MaxEntries:   1,
 			HasKptr:      true,
-			isGlobalKptr: true,
-			kptrElemType: elemType,
+			IsGlobalKptr: true,
+			KptrElemType: elemType,
 		}, nil
 	}
 	var contract mapKindContract
@@ -1383,15 +1331,15 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		if !ok {
 			return mapResource{}, mapError("ruraq: global %q is not a supported eBPF map", global.Name)
 		}
-		if named.TypeArgs().Len() != contract.typeArgs {
-			return mapResource{}, mapError("ruraq: %s %q requires %d type arguments", contract.Name, global.Name, contract.typeArgs)
+		if named.TypeArgs().Len() != contract.TypeArgs {
+			return mapResource{}, mapError("ruraq: %s %q requires %d type arguments", contract.Name, global.Name, contract.TypeArgs)
 		}
 	}
 	resource := mapResource{
 		Name:           global.Name,
 		Sizes:          pkg.TypesSizes,
 		Kind:           contract.Kind,
-		MapFlags:       contract.defaultFlags,
+		MapFlags:       contract.DefaultFlags,
 		OmitBTFKey:     contract.OmitBTFKey,
 		OmitBTFValue:   contract.OmitBTFValue,
 		OmitMaxEntries: contract.OmitMaxEntries,
@@ -1608,7 +1556,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		resource.KeySize = 4
 		resource.ValueSize = 4
 		resource.EventSize = int(eventSize)
-	case contract.keyless:
+	case contract.Keyless:
 		if !isFixedLayoutBPFType(resource.ValueType, make(map[types.Type]bool)) {
 			return mapResource{}, mapError("ruraq: map %q requires fixed-layout values composed of fixed-width scalar fields", global.Name)
 		}
@@ -1623,10 +1571,10 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 			if err != nil {
 				return mapResource{}, mapError("ruraq: LPMTrie %q key: %v", global.Name, err)
 			}
-			resource.lpmMaxPrefixBits = maxBits
+			resource.LPMMaxPrefixBits = maxBits
 		}
 		keyOK := isFixedLayoutBPFType(resource.KeyType, make(map[types.Type]bool))
-		valueSupported, hasKptr := bpfMapValueTypeSupported(resource.ValueType, ruraqPackagePath, contract.allowKptr, make(map[types.Type]bool))
+		valueSupported, hasKptr := bpfMapValueTypeSupported(resource.ValueType, ruraqPackagePath, contract.AllowKptr, make(map[types.Type]bool))
 		if !keyOK || !valueSupported {
 			return mapResource{}, mapError("ruraq: map %q requires fixed-layout keys and values composed of fixed-width scalar fields", global.Name)
 		}
@@ -1641,8 +1589,8 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		}
 	}
 
-	if !contract.noCapacity {
-		maxEntries, err := mapCapacity(object, pkg, contract.capacityField)
+	if !contract.NoCapacity {
+		maxEntries, err := mapCapacity(object, pkg, contract.CapacityField)
 		if err != nil {
 			return mapResource{}, err
 		}
@@ -2016,45 +1964,40 @@ func validateTaskStorageCapacity(object *types.Var, pkg *sourcePackage) error {
 	return sourceError(pkg.Fset, object.Pos(), FormatError("TaskStorage must be initialized with make and no capacity hint").Error())
 }
 
-type stackPushPlan struct {
-	Global *GlobalIR
-	Value  ValueID
+type stackPushPlan = mir.StackPushPlan
+
+type stackPopPeekPlan = mir.StackPopPeekPlan
+
+type redirectFusionPlan = mir.RedirectFusionPlan
+
+type persistentResourcePlan = mir.PersistentResourcePlan
+
+type persistentPlanner struct {
+	*persistentResourcePlan
 }
 
-type stackPopPeekPlan struct {
-	Global   *GlobalIR
-	IsPop    bool
-	elemLoad *InstructionIR
+// PersistentHandlesIR reports whether i belongs to a persistent map operation.
+func PersistentHandlesIR(p *persistentResourcePlan, i *InstructionIR) bool {
+	if p == nil {
+		return false
+	}
+	return (&persistentPlanner{p}).HandlesIR(i)
 }
 
-type redirectFusionPlan struct {
-	Global    *GlobalIR
-	Key       ValueID
-	Fallback  ValueID
-	Ingress   ValueID
-	IsMsg     bool
-	IsDev     bool
-	redirCall *InstructionIR
-	FalseDrop bool
+// PersistentGlobalForInstructionIR returns the persistent map global for i.
+func PersistentGlobalForInstructionIR(p *persistentResourcePlan, i *InstructionIR) *GlobalIR {
+	if p == nil {
+		return nil
+	}
+	return (&persistentPlanner{p}).GlobalForInstructionIR(i)
 }
 
-// persistentResourcePlan separates global BPF identities from invocation-local Go maps.
-// Descriptors have no runtime representation. Every incoming edge must name
-// the same declaration before a parameter or phi can be specialized.
-type persistentResourcePlan struct {
-	PackagePath     string
-	identitiesIR    map[*ValueIR]*GlobalIR
-	parameterIR     map[*ValueIR]*GlobalIR
-	ambiguousIR     map[*ValueIR]bool
-	OperationsIR    map[*InstructionIR]*GlobalIR
-	OmittedIR       map[*InstructionIR]bool
-	InnerIR         map[*InstructionIR]*InstructionIR
-	DeltasIR        map[*InstructionIR]*InstructionIR
-	fusedLPMLookups map[*InstructionIR]bool
-	StackPushes     map[*InstructionIR]stackPushPlan
-	StackPopPeeks   map[*InstructionIR]stackPopPeekPlan
-	StackElemLoads  map[*InstructionIR]*InstructionIR
-	RedirectFusions map[*InstructionIR]redirectFusionPlan
+// PersistentGlobalForValueIR returns the persistent map global for value id.
+func PersistentGlobalForValueIR(p *persistentResourcePlan, fn *FunctionIR, id ValueID) *GlobalIR {
+	if p == nil {
+		return nil
+	}
+	return (&persistentPlanner{p}).GlobalForValueIR(fn, id)
 }
 
 func nativeResourceType(t types.Type, path string) bool {
@@ -2169,21 +2112,21 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 	if module == nil {
 		return nil, FormatError("ruraq: cannot plan persistent resources without compiler IR")
 	}
-	plan := &persistentResourcePlan{
+	plan := &persistentPlanner{persistentResourcePlan: &persistentResourcePlan{
 		PackagePath:     path,
-		identitiesIR:    make(map[*ValueIR]*GlobalIR),
-		parameterIR:     make(map[*ValueIR]*GlobalIR),
-		ambiguousIR:     make(map[*ValueIR]bool),
+		IdentitiesIR:    make(map[*ValueIR]*GlobalIR),
+		ParameterIR:     make(map[*ValueIR]*GlobalIR),
+		AmbiguousIR:     make(map[*ValueIR]bool),
 		OperationsIR:    make(map[*InstructionIR]*GlobalIR),
 		OmittedIR:       make(map[*InstructionIR]bool),
 		InnerIR:         make(map[*InstructionIR]*InstructionIR),
 		DeltasIR:        make(map[*InstructionIR]*InstructionIR),
-		fusedLPMLookups: module.FusedLPMLookups,
+		FusedLPMLookups: module.FusedLPMLookups,
 		StackPushes:     make(map[*InstructionIR]stackPushPlan),
 		StackPopPeeks:   make(map[*InstructionIR]stackPopPeekPlan),
 		StackElemLoads:  make(map[*InstructionIR]*InstructionIR),
 		RedirectFusions: make(map[*InstructionIR]redirectFusionPlan),
-	}
+	}}
 	// Resource globals are identity tokens at run time. Record their canonical
 	// ValueIR keys up front so downstream loads never need the source-side map.
 	for _, function := range module.Functions {
@@ -2192,7 +2135,7 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 		}
 		for _, value := range function.Values {
 			if value != nil && value.Kind == ValGlobal && isMapDescriptorIR(value.Global, path) {
-				plan.identitiesIR[value] = value.Global
+				plan.IdentitiesIR[value] = value.Global
 			}
 		}
 	}
@@ -2346,7 +2289,7 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 						return nil, reject(fn, instruction, "BPF_MAP_TYPE_STACK only supports LIFO push (s = append(s, v)), pop (if len(s) > 0 { v := s[len(s)-1]; s = s[:len(s)-1] }), and peek; use [N]V for indexed storage")
 					}
 					if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.Kind == ebpf.LPMTrie && instruction.Operation == IROpLookup {
-						if !plan.fusedLPMLookups[instruction] {
+						if !plan.FusedLPMLookups[instruction] {
 							return nil, reject(fn, instruction, "direct lookup on map[netip.Prefix]V is not supported; use the canonical descending prefix-walk loop (for bits := addr.BitLen(); bits >= 0; bits-- { ... }) for longest-prefix match")
 						}
 					}
@@ -2390,10 +2333,10 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 			}
 		}
 	}
-	return plan, nil
+	return plan.persistentResourcePlan, nil
 }
 
-func (p *persistentResourcePlan) planMapDeltaIR(function *FunctionIR, update *InstructionIR, global *GlobalIR) {
+func (p *persistentPlanner) planMapDeltaIR(function *FunctionIR, update *InstructionIR, global *GlobalIR) {
 	if p == nil || function == nil || update == nil || global == nil {
 		return
 	}
@@ -2446,7 +2389,7 @@ func (p *persistentResourcePlan) planMapDeltaIR(function *FunctionIR, update *In
 	p.DeltasIR[update] = value.Def
 }
 
-func (p *persistentResourcePlan) propagateParameterIdentitiesIR(module *ModuleIR) {
+func (p *persistentPlanner) propagateParameterIdentitiesIR(module *ModuleIR) {
 	if p == nil || module == nil {
 		return
 	}
@@ -2461,22 +2404,22 @@ func (p *persistentResourcePlan) propagateParameterIdentitiesIR(module *ModuleIR
 					break
 				}
 				parameter := edge.Callee.Value(parameterID)
-				if parameter == nil || p.ambiguousIR[parameter] {
+				if parameter == nil || p.AmbiguousIR[parameter] {
 					continue
 				}
 				global := p.GlobalForValueIR(edge.Caller, edge.Arguments[index])
 				if !isMapDescriptorIR(global, p.PackagePath) || !resourceAssignableToParameterIR(global, parameter.Type) {
 					continue
 				}
-				if previous := p.parameterIR[parameter]; previous != nil {
+				if previous := p.ParameterIR[parameter]; previous != nil {
 					if previous != global {
-						delete(p.parameterIR, parameter)
-						p.ambiguousIR[parameter] = true
+						delete(p.ParameterIR, parameter)
+						p.AmbiguousIR[parameter] = true
 						changed = true
 					}
 					continue
 				}
-				p.parameterIR[parameter] = global
+				p.ParameterIR[parameter] = global
 				changed = true
 			}
 		}
@@ -2496,7 +2439,7 @@ func resourceAssignableToParameterIR(global *GlobalIR, parameter types.Type) boo
 		types.Identical(types.Unalias(globalType).Underlying(), types.Unalias(parameter).Underlying())
 }
 
-func (p *persistentResourcePlan) markInnerOperationIR(function *FunctionIR, instruction *InstructionIR, base ValueID, global *GlobalIR) {
+func (p *persistentPlanner) markInnerOperationIR(function *FunctionIR, instruction *InstructionIR, base ValueID, global *GlobalIR) {
 	if p == nil || function == nil || instruction == nil || base == NoValue || global == nil {
 		return
 	}
@@ -2556,7 +2499,7 @@ func mapInstructionBaseIsOuterIR(function *FunctionIR, instruction *InstructionI
 	return ok && (kind.Kind == ebpf.ArrayOfMaps || kind.Kind == ebpf.HashOfMaps)
 }
 
-func (p *persistentResourcePlan) outerMapLookupOriginIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) (*GlobalIR, *InstructionIR) {
+func (p *persistentPlanner) outerMapLookupOriginIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) (*GlobalIR, *InstructionIR) {
 	if p == nil || function == nil || id == NoValue || seen[id] {
 		return nil, nil
 	}
@@ -2633,7 +2576,7 @@ func (p *persistentResourcePlan) outerMapLookupOriginIR(function *FunctionIR, id
 
 // handlesIR reports whether a MIR instruction belongs to a persistent map
 // operation. IDs are resolved in the instruction's owning function.
-func (p *persistentResourcePlan) HandlesIR(i *InstructionIR) bool {
+func (p *persistentPlanner) HandlesIR(i *InstructionIR) bool {
 	if p == nil || i == nil || i.Block == nil || i.Block.Function == nil {
 		return false
 	}
@@ -2683,7 +2626,7 @@ func (p *persistentResourcePlan) HandlesIR(i *InstructionIR) bool {
 
 // lowerResourceInstructionIR lowers persistent map syntax using only MIR
 // instructions and ValueIDs.
-func (p *persistentResourcePlan) GlobalForInstructionIR(instruction *InstructionIR) *GlobalIR {
+func (p *persistentPlanner) GlobalForInstructionIR(instruction *InstructionIR) *GlobalIR {
 	if p == nil || instruction == nil || instruction.Block == nil || instruction.Block.Function == nil {
 		return nil
 	}
@@ -2735,7 +2678,7 @@ func (p *persistentResourcePlan) GlobalForInstructionIR(instruction *Instruction
 	return nil
 }
 
-func (p *persistentResourcePlan) GlobalForValueIR(function *FunctionIR, id ValueID) *GlobalIR {
+func (p *persistentPlanner) GlobalForValueIR(function *FunctionIR, id ValueID) *GlobalIR {
 	if p == nil || function == nil || id == NoValue {
 		return nil
 	}
@@ -2743,13 +2686,13 @@ func (p *persistentResourcePlan) GlobalForValueIR(function *FunctionIR, id Value
 		if value.Global != nil {
 			return value.Global
 		}
-		if p.ambiguousIR[value] {
+		if p.AmbiguousIR[value] {
 			return nil
 		}
-		if global := p.parameterIR[value]; global != nil {
+		if global := p.ParameterIR[value]; global != nil {
 			return global
 		}
-		if global := p.identitiesIR[value]; global != nil {
+		if global := p.IdentitiesIR[value]; global != nil {
 			return global
 		}
 	}
@@ -3170,7 +3113,7 @@ func fuseCanonicalLPMLoopAtHeader(module *ModuleIR, fn *FunctionIR, header *Bloc
 	return true
 }
 
-func (p *persistentResourcePlan) planStackOpsIR(module *ModuleIR) error {
+func (p *persistentPlanner) planStackOpsIR(module *ModuleIR) error {
 	for _, fn := range module.Functions {
 		if fn == nil {
 			continue
@@ -3228,7 +3171,7 @@ func (p *persistentResourcePlan) planStackOpsIR(module *ModuleIR) error {
 						continue
 					}
 					popInstrs, isPop := matchStackPopResliceIR(fn, trueBlk, g, stackGlobalOf)
-					p.StackPopPeeks[inst] = stackPopPeekPlan{Global: g, IsPop: isPop, elemLoad: elemLoad}
+					p.StackPopPeeks[inst] = stackPopPeekPlan{Global: g, IsPop: isPop, ElemLoad: elemLoad}
 					p.StackElemLoads[elemLoad] = inst
 					p.OperationsIR[inst] = g
 					p.OperationsIR[elemLoad] = g
@@ -3398,7 +3341,7 @@ func matchStackPopResliceIR(fn *FunctionIR, blk *BlockIR, g *GlobalIR, stackGlob
 	return nil, false
 }
 
-func (p *persistentResourcePlan) planRedirectMapOpsIR(module *ModuleIR, path string) error {
+func (p *persistentPlanner) planRedirectMapOpsIR(module *ModuleIR, path string) error {
 	for _, fn := range module.Functions {
 		if fn == nil {
 			continue
@@ -3447,7 +3390,7 @@ func (p *persistentResourcePlan) planRedirectMapOpsIR(module *ModuleIR, path str
 				Key:       keyID,
 				IsDev:     isDev,
 				IsMsg:     isMsg,
-				redirCall: redirCall,
+				RedirCall: redirCall,
 			}
 			if isDev {
 				// Extract fallback Verdict from falseBlk's return instruction.
@@ -3489,7 +3432,7 @@ func (p *persistentResourcePlan) planRedirectMapOpsIR(module *ModuleIR, path str
 	return nil
 }
 
-func (p *persistentResourcePlan) matchRedirectLookupIR(fn *FunctionIR, valID, condID ValueID, isDev bool) (*GlobalIR, ValueID, []*InstructionIR) {
+func (p *persistentPlanner) matchRedirectLookupIR(fn *FunctionIR, valID, condID ValueID, isDev bool) (*GlobalIR, ValueID, []*InstructionIR) {
 	v := fn.Value(valID)
 	if v == nil || v.Def == nil {
 		return nil, NoValue, nil

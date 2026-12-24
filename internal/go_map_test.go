@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"ruraq.dev/internal/bpf"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 )
@@ -314,21 +315,21 @@ func TestPlanGoMapKeyPartsIncludesFloatFieldsAndExcludesPadding(t *testing.T) {
 		types.NewField(token.NoPos, nil, "Large", types.Typ[types.Float64], false),
 	}, []string{"", "", ""})
 
-	parts, ok := planGoMapKeyParts(keyType, sizes)
+	parts, ok := bpf.PlanGoMapKeyParts(keyType, sizes)
 	if !ok {
 		t.Fatal("planGoMapKeyParts() rejected a comparable struct containing float32 and float64 fields")
 	}
-	want := []goMapKeyPart{
-		{offset: 0, size: 1, typ: types.Typ[types.Uint8]},
-		{offset: 4, size: 4, typ: types.Typ[types.Float32]},
-		{offset: 8, size: 8, typ: types.Typ[types.Float64]},
+	want := []bpf.GoMapKeyPart{
+		{Offset: 0, Size: 1, Typ: types.Typ[types.Uint8]},
+		{Offset: 4, Size: 4, Typ: types.Typ[types.Float32]},
+		{Offset: 8, Size: 8, Typ: types.Typ[types.Float64]},
 	}
 	if len(parts) != len(want) {
 		t.Fatalf("key parts = %+v, want %+v", parts, want)
 	}
 	for index := range want {
-		if parts[index].offset != want[index].offset || parts[index].size != want[index].size ||
-			!types.Identical(parts[index].typ, want[index].typ) {
+		if parts[index].Offset != want[index].Offset || parts[index].Size != want[index].Size ||
+			!types.Identical(parts[index].Typ, want[index].Typ) {
 			t.Errorf("key part %d = %+v, want %+v", index, parts[index], want[index])
 		}
 	}
@@ -337,8 +338,8 @@ func TestPlanGoMapKeyPartsIncludesFloatFieldsAndExcludesPadding(t *testing.T) {
 func TestPlanGoMapKeyPartsSupportsScalarFloatWidths(t *testing.T) {
 	sizes := types.SizesFor("gc", "amd64")
 	for _, typ := range []types.Type{types.Typ[types.Float32], types.Typ[types.Float64]} {
-		parts, ok := planGoMapKeyParts(typ, sizes)
-		if !ok || len(parts) != 1 || parts[0].offset != 0 || parts[0].size != scalarWidth(typ)/8 {
+		parts, ok := bpf.PlanGoMapKeyParts(typ, sizes)
+		if !ok || len(parts) != 1 || parts[0].Offset != 0 || parts[0].Size != scalarWidth(typ)/8 {
 			t.Errorf("planGoMapKeyParts(%s) = (%+v, %t), want one width-matched part", typ, parts, ok)
 		}
 	}

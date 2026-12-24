@@ -161,7 +161,7 @@ var specSections = []specSection{
 		Title: "Expressions, operators, and built-ins",
 		Sources: []specSource{
 			{File: "internal/check/semantic.go", Headings: []string{"Operators and shifts"}},
-			{File: "internal/stdlib.go", Headings: []string{"Built-in functions"}},
+			{File: "internal/bpf/builtin.go", Headings: []string{"Built-in functions"}},
 		},
 	},
 	{
@@ -170,7 +170,7 @@ var specSections = []specSection{
 		Sources: []specSource{
 			{File: "internal/check/loops.go"},
 			{File: "internal/check/inline.go"},
-			{File: "internal/unwind.go"},
+			{File: "internal/bpf/unwind.go"},
 		},
 	},
 	{
@@ -178,7 +178,7 @@ var specSections = []specSection{
 		Title: "Standard library lowering",
 		Sources: []specSource{
 			{
-				File:           "internal/stdlib.go",
+				File:           "internal/bpf/builtin.go",
 				Headings:       []string{"Standard library lowering", "Structured logging with log/slog"},
 				PromoteHeading: true,
 			},
@@ -190,7 +190,7 @@ var specSections = []specSection{
 		Sources: []specSource{
 			{File: "internal/loader/staticinit.go"},
 			{File: "internal/check/mapplan.go"},
-			{File: "internal/go_map.go"},
+			{File: "internal/bpf/map.go"},
 		},
 	},
 	{
@@ -198,7 +198,7 @@ var specSections = []specSection{
 		Title: "Concurrency, timers, atomics, and spin locks",
 		Sources: []specSource{
 			{File: "internal/check/conc.go"},
-			{File: "internal/atomic.go"},
+			{File: "internal/bpf/atomic.go"},
 		},
 	},
 	{
@@ -221,7 +221,7 @@ var specSections = []specSection{
 		Title: "Target BPF ISA, ELF, and BTF/CO-RE",
 		Sources: []specSource{
 			{File: "internal/mir/module.go"},
-			{File: "internal/regalloc.go"},
+			{File: "internal/bpf/regalloc.go"},
 			{File: "internal/obj/elf.go"},
 			{File: "internal/obj/btf.go"},
 		},
@@ -230,7 +230,7 @@ var specSections = []specSection{
 		ID:    "Kernel_helpers_and_kfuncs",
 		Title: "Kernel helpers and kfuncs",
 		Sources: []specSource{
-			{File: "internal/intrinsics.go", PromoteHeading: true},
+			{File: "internal/bpf/intrinsic.go", PromoteHeading: true},
 		},
 	},
 	{

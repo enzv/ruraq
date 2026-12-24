@@ -13,39 +13,6 @@ import (
 	"github.com/cilium/ebpf/asm"
 )
 
-func TestNormalizeElidesOnlyCurrentCanonicalRegisterValues(t *testing.T) {
-	var backend backend
-	backend.collectMetrics = true
-	backend.allowCanonicalElision = true
-	backend.symbolAliases = make(map[string]string)
-	type_ := types.Typ[types.Uint8]
-
-	backend.rememberCanonical(asm.R0, type_)
-	backend.normalize(asm.R0, type_)
-	if len(backend.code) != 0 {
-		t.Fatalf("canonical value emitted %d instructions, want none", len(backend.code))
-	}
-	if backend.metrics.normalizationRequests != 1 || backend.metrics.normalizationElided != 2 {
-		t.Fatalf("metrics after elision = %+v, want one request and two elided instructions", backend.metrics)
-	}
-
-	backend.emit(asm.Mov.Imm(asm.R0, 0x100))
-	backend.normalize(asm.R0, type_)
-	if got, want := len(backend.code), 3; got != want {
-		t.Fatalf("instructions after register write = %d, want %d", got, want)
-	}
-	if backend.metrics.normalizations != 1 || backend.metrics.normalizationInstructions != 2 {
-		t.Fatalf("metrics after register write = %+v, want one normalization of two instructions", backend.metrics)
-	}
-
-	backend.rememberCanonical(asm.R0, type_)
-	backend.mark("join")
-	backend.normalize(asm.R0, type_)
-	if got, want := len(backend.code), 5; got != want {
-		t.Fatalf("instructions after control-flow join = %d, want %d", got, want)
-	}
-}
-
 func TestHasControlFlowCycle(t *testing.T) {
 	newFunction := func(blockCount int) (*FunctionIR, []*BlockIR) {
 		function := &FunctionIR{}
@@ -106,36 +73,6 @@ func TestHasControlFlowCycle(t *testing.T) {
 				t.Fatalf("hasControlFlowCycleIR() = %t, want %t", got, test.want)
 			}
 		})
-	}
-}
-
-func TestLoweringEmitsOnlyReferencedPhiEdgeStubs(t *testing.T) {
-	function := &FunctionIR{}
-	from := &BlockIR{Function: function, Index: 0}
-	selected := &BlockIR{Function: function, Index: 1}
-	unselected := &BlockIR{Function: function, Index: 2}
-	function.Blocks = []*BlockIR{from, selected, unselected}
-	selected.Predecessors = []*BlockIR{from}
-	unselected.Predecessors = []*BlockIR{from}
-	selected.Instructions = []*InstructionIR{{
-		Operation: IROpPhi,
-		PhiEdges:  []PhiEdgeIR{{Pred: from, Value: 1}},
-	}}
-	unselected.Instructions = []*InstructionIR{{
-		Operation: IROpPhi,
-		PhiEdges:  []PhiEdgeIR{{Pred: from, Value: 1}},
-	}}
-
-	backend := &backend{edgeLabels: make(map[string]string)}
-	used := backend.edgeLabelIR(from, selected)
-	if used == "" {
-		t.Fatal("selected phi edge has no stub label")
-	}
-	if got := backend.emittedEdgeLabelIR(from, selected); got != used {
-		t.Fatalf("selected edge label = %q, want %q", got, used)
-	}
-	if got := backend.emittedEdgeLabelIR(from, unselected); got != "" {
-		t.Fatalf("unselected edge unexpectedly has an emitted stub label %q", got)
 	}
 }
 

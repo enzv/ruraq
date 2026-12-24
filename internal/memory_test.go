@@ -15,24 +15,26 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+
+	"ruraq.dev/internal/bpf"
+	"ruraq.dev/internal/mir"
 )
 
 func TestPacketContextLayouts(t *testing.T) {
 	tests := []struct {
 		name     string
 		contract programContract
-		want     packetContextLayout
+		want     bpf.PacketContextLayout
 	}{
-		{name: "xdp", contract: programContract{contextClass: contextXDP, kind: ebpf.XDP}, want: packetContextLayout{dataOffset: 0, dataEndOffset: 4, dataSize: asm.Word, hasDirectData: true}},
-		{name: "skb", contract: programContract{contextClass: contextSKB, kind: ebpf.SkSKB}, want: packetContextLayout{dataOffset: 76, dataEndOffset: 80, lengthOffset: 0, dataSize: asm.Word, hasDirectData: true}},
-		{name: "socket filter", contract: programContract{contextClass: contextSKB, kind: ebpf.SocketFilter}, want: packetContextLayout{dataOffset: 76, dataEndOffset: 80, lengthOffset: 0, dataSize: asm.Word}},
-		{name: "reuseport", contract: programContract{contextClass: contextReusePort, kind: ebpf.SkReuseport}, want: packetContextLayout{dataOffset: 0, dataEndOffset: 8, lengthOffset: 16, dataSize: asm.DWord, hasDirectData: true}},
-		{name: "sk msg", contract: programContract{contextClass: contextSkMsg, kind: ebpf.SkMsg}, want: packetContextLayout{dataOffset: 0, dataEndOffset: 8, lengthOffset: 68, dataSize: asm.DWord, hasDirectData: true}},
+		{name: "xdp", contract: programContract{contextClass: contextXDP, kind: ebpf.XDP}, want: bpf.PacketContextLayout{DataOffset: 0, DataEndOffset: 4, DataSize: asm.Word, HasDirectData: true}},
+		{name: "skb", contract: programContract{contextClass: contextSKB, kind: ebpf.SkSKB}, want: bpf.PacketContextLayout{DataOffset: 76, DataEndOffset: 80, LengthOffset: 0, DataSize: asm.Word, HasDirectData: true}},
+		{name: "socket filter", contract: programContract{contextClass: contextSKB, kind: ebpf.SocketFilter}, want: bpf.PacketContextLayout{DataOffset: 76, DataEndOffset: 80, LengthOffset: 0, DataSize: asm.Word}},
+		{name: "reuseport", contract: programContract{contextClass: contextReusePort, kind: ebpf.SkReuseport}, want: bpf.PacketContextLayout{DataOffset: 0, DataEndOffset: 8, LengthOffset: 16, DataSize: asm.DWord, HasDirectData: true}},
+		{name: "sk msg", contract: programContract{contextClass: contextSkMsg, kind: ebpf.SkMsg}, want: bpf.PacketContextLayout{DataOffset: 0, DataEndOffset: 8, LengthOffset: 68, DataSize: asm.DWord, HasDirectData: true}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			backend := &backend{contract: test.contract}
-			if got := backend.packetLayout(); got != test.want {
+			if got := bpf.PacketLayoutForContract(toContractView(test.contract)); got != test.want {
 				t.Fatalf("packetLayout() = %+v, want %+v", got, test.want)
 			}
 		})
@@ -49,8 +51,7 @@ func TestAllocateAlignedEnforcesVerifierStackBoundary(t *testing.T) {
 		{size: 513, wantErr: true},
 	} {
 		t.Run(fmt.Sprintf("%d_bytes", test.size), func(t *testing.T) {
-			backend := &backend{}
-			offset, err := backend.allocateAligned(test.size, 1)
+			offset, frameBytes, err := bpf.AllocateAlignedForTest(FunctionPlan{}, test.size, 1)
 			if test.wantErr {
 				if err == nil {
 					t.Fatalf("allocateAligned(%d, 1) succeeded with offset %d; want stack-limit rejection", test.size, offset)
@@ -63,22 +64,22 @@ func TestAllocateAlignedEnforcesVerifierStackBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("allocateAligned(%d, 1): %v", test.size, err)
 			}
-			if want := int16(-test.size); offset != want || backend.frame.bytes() != test.size {
-				t.Fatalf("allocated offset/stack size = %d/%d, want %d/%d", offset, backend.frame.bytes(), want, test.size)
+			if want := int16(-test.size); offset != want || frameBytes != test.size {
+				t.Fatalf("allocated offset/stack size = %d/%d, want %d/%d", offset, frameBytes, want, test.size)
 			}
 		})
 	}
 }
 
 func TestAllocateAlignedUsesFunctionPlanStackBudget(t *testing.T) {
-	backend := &backend{functionPlan: FunctionPlan{
+	plan := FunctionPlan{
 		Function: &FunctionIR{Name: "budgeted", RelName: "budgeted"},
 		Budget:   FunctionBudget{StackLimit: 24},
-	}}
-	if _, err := backend.allocateAligned(24, 8); err != nil {
+	}
+	if _, _, err := bpf.AllocateAlignedForTest(plan, 24, 8); err != nil {
 		t.Fatalf("allocateAligned() within planned budget: %v", err)
 	}
-	if _, err := backend.allocateAligned(1, 1); err == nil || !strings.Contains(err.Error(), "budgeted stack frame requires 25 bytes; FunctionPlan limit is 24") {
+	if _, _, err := bpf.AllocateAlignedForTest(plan, 25, 1); err == nil || !strings.Contains(err.Error(), "budgeted stack frame requires 25 bytes; FunctionPlan limit is 24") {
 		t.Fatalf("allocateAligned() beyond FunctionPlan budget error = %v", err)
 	}
 }
@@ -108,8 +109,8 @@ func TestPacketGuardPlanningReadsMIR(t *testing.T) {
 	if packet == nil {
 		t.Fatal("FunctionIR has no translated packet Bytes call")
 	}
-	views := map[ValueID]packetViewIR{
-		packet.ID: {root: packet.ID, region: regionPacketRW, end: -1},
+	views := map[ValueID]mir.PacketView{
+		packet.ID: {Root: packet.ID, Region: regionPacketRW, End: -1},
 	}
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
@@ -120,7 +121,7 @@ func TestPacketGuardPlanningReadsMIR(t *testing.T) {
 			if !ok {
 				continue
 			}
-			if guard.root != packet.ID || guard.size != 18 || guard.success != 1 {
+			if guard.Root != packet.ID || guard.Size != 18 || guard.Success != 1 {
 				t.Fatalf("MIR packet guard = %+v, want 18-byte true-branch proof for Bytes()", guard)
 			}
 			return

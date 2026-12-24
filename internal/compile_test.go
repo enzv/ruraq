@@ -919,9 +919,9 @@ func inspectBenchmarkObject(t testing.TB, object []byte, entry string, metrics b
 		if program.Name != entry {
 			continue
 		}
-		if program.Instructions == 0 || program.Instructions != metrics.instructionCount || program.InstructionSlots != uint64(metrics.instructionSlots) {
+		if program.Instructions == 0 || program.Instructions != metrics.InstructionCount || program.InstructionSlots != uint64(metrics.InstructionSlots) {
 			t.Fatalf("%s ELF has %d instructions and %d slots, backend reports %d instructions and %d slots",
-				entry, program.Instructions, program.InstructionSlots, metrics.instructionCount, metrics.instructionSlots)
+				entry, program.Instructions, program.InstructionSlots, metrics.InstructionCount, metrics.InstructionSlots)
 		}
 		return inspection, program
 	}
@@ -931,23 +931,23 @@ func inspectBenchmarkObject(t testing.TB, object []byte, entry string, metrics b
 
 func addBackendMetrics(total backendMetrics, functions []backendMetrics) backendMetrics {
 	for _, metrics := range functions {
-		total.instructionCount += metrics.instructionCount
-		total.instructionSlots += metrics.instructionSlots
-		total.normalizationRequests += metrics.normalizationRequests
-		total.normalizations += metrics.normalizations
-		total.normalizationInstructions += metrics.normalizationInstructions
-		total.normalizationElided += metrics.normalizationElided
-		total.registerMoves += metrics.registerMoves
-		total.stackLoads += metrics.stackLoads
-		total.stackStores += metrics.stackStores
-		total.stackBytes += metrics.stackBytes
-		if metrics.maxStackBytes > total.maxStackBytes {
-			total.maxStackBytes = metrics.maxStackBytes
+		total.InstructionCount += metrics.InstructionCount
+		total.InstructionSlots += metrics.InstructionSlots
+		total.NormalizationRequests += metrics.NormalizationRequests
+		total.Normalizations += metrics.Normalizations
+		total.NormalizationInstructions += metrics.NormalizationInstructions
+		total.NormalizationElided += metrics.NormalizationElided
+		total.RegisterMoves += metrics.RegisterMoves
+		total.StackLoads += metrics.StackLoads
+		total.StackStores += metrics.StackStores
+		total.StackBytes += metrics.StackBytes
+		if metrics.MaxStackBytes > total.MaxStackBytes {
+			total.MaxStackBytes = metrics.MaxStackBytes
 		}
-		total.ssaStackValues += metrics.ssaStackValues
-		total.scalarSpillValues += metrics.scalarSpillValues
-		total.scalarSpillSlots += metrics.scalarSpillSlots
-		total.superoptRulesApplied += metrics.superoptRulesApplied
+		total.SSAStackValues += metrics.SSAStackValues
+		total.ScalarSpillValues += metrics.ScalarSpillValues
+		total.ScalarSpillSlots += metrics.ScalarSpillSlots
+		total.SuperoptRulesApplied += metrics.SuperoptRulesApplied
 	}
 	return total
 }
@@ -957,29 +957,29 @@ func reportBackendMetrics(b *testing.B, metrics backendMetrics, iterations int) 
 		return
 	}
 	batches := float64(iterations)
-	b.ReportMetric(float64(metrics.instructionCount)/batches, "instructions/batch")
-	b.ReportMetric(float64(metrics.instructionSlots)/batches, "bpf-slots/batch")
-	b.ReportMetric(float64(metrics.registerMoves)/batches, "reg-moves/batch")
-	b.ReportMetric(float64(metrics.stackLoads)/batches, "stack-loads/batch")
-	b.ReportMetric(float64(metrics.stackStores)/batches, "stack-stores/batch")
+	b.ReportMetric(float64(metrics.InstructionCount)/batches, "instructions/batch")
+	b.ReportMetric(float64(metrics.InstructionSlots)/batches, "bpf-slots/batch")
+	b.ReportMetric(float64(metrics.RegisterMoves)/batches, "reg-moves/batch")
+	b.ReportMetric(float64(metrics.StackLoads)/batches, "stack-loads/batch")
+	b.ReportMetric(float64(metrics.StackStores)/batches, "stack-stores/batch")
 	reportBackendDiagnostics(b, metrics, "/batch", batches)
 }
 
 func reportBackendDiagnostics(b *testing.B, metrics backendMetrics, scope string, count float64) {
-	b.ReportMetric(float64(metrics.normalizationRequests)/count, "normalize-requests"+scope)
-	b.ReportMetric(float64(metrics.normalizations)/count, "normalizations"+scope)
-	b.ReportMetric(float64(metrics.normalizationInstructions)/count, "normalize-insns"+scope)
-	b.ReportMetric(float64(metrics.normalizationElided)/count, "normalize-insns-elided"+scope)
+	b.ReportMetric(float64(metrics.NormalizationRequests)/count, "normalize-requests"+scope)
+	b.ReportMetric(float64(metrics.Normalizations)/count, "normalizations"+scope)
+	b.ReportMetric(float64(metrics.NormalizationInstructions)/count, "normalize-insns"+scope)
+	b.ReportMetric(float64(metrics.NormalizationElided)/count, "normalize-insns-elided"+scope)
 	stackUnit, maxStackUnit := "stack-frame-B/prog", "max-frame-B/prog"
 	if scope == "/batch" {
 		stackUnit, maxStackUnit = "stack-bytes/batch", "max-function-stack/batch"
 	}
-	b.ReportMetric(float64(metrics.stackBytes)/count, stackUnit)
-	b.ReportMetric(float64(metrics.maxStackBytes)/count, maxStackUnit)
-	b.ReportMetric(float64(metrics.ssaStackValues)/count, "ssa-stack-values"+scope)
-	b.ReportMetric(float64(metrics.scalarSpillValues)/count, "scalar-spill-values"+scope)
-	b.ReportMetric(float64(metrics.scalarSpillSlots)/count, "scalar-spill-slots"+scope)
-	b.ReportMetric(float64(metrics.superoptRulesApplied)/count, "superopt-rules"+scope)
+	b.ReportMetric(float64(metrics.StackBytes)/count, stackUnit)
+	b.ReportMetric(float64(metrics.MaxStackBytes)/count, maxStackUnit)
+	b.ReportMetric(float64(metrics.SSAStackValues)/count, "ssa-stack-values"+scope)
+	b.ReportMetric(float64(metrics.ScalarSpillValues)/count, "scalar-spill-values"+scope)
+	b.ReportMetric(float64(metrics.ScalarSpillSlots)/count, "scalar-spill-slots"+scope)
+	b.ReportMetric(float64(metrics.SuperoptRulesApplied)/count, "superopt-rules"+scope)
 }
 
 func TestKernel_ELF_TracepointAttach(t *testing.T) {

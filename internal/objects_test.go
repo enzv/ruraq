@@ -22,6 +22,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+
+	"ruraq.dev/internal/bpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
@@ -801,15 +803,10 @@ func TestCompileKfuncContractCompleteness(t *testing.T) {
 	if err := validateKernelContractCatalog(); err != nil {
 		t.Fatalf("validateKernelContractCatalog() = %v", err)
 	}
-	bad := kernelOperationContract{symbol: "bpf_bad", requiresGPL: true, abiVariant: "v1"}
-	if err := validateKernelOperationContract("bpf_bad", bad); err == nil || !strings.Contains(err.Error(), "missing explicit memory effect") {
+	if err := bpf.ValidateKernelOperationContractForTest("bpf_bad", "", "v1", true, false, 0, 0); err == nil || !strings.Contains(err.Error(), "missing explicit memory effect") {
 		t.Fatalf("expected missing memory effect error, got %v", err)
 	}
-	contradictory := kernelOperationContract{
-		symbol: "bpf_bad2", memoryEffect: "none", abiVariant: "v1", requiresGPL: true,
-		flags: kfAcquire, ownership: kfuncOwnershipNone, returnsVoid: true,
-	}
-	if err := validateKernelOperationContract("bpf_bad2", contradictory); err == nil || !strings.Contains(err.Error(), "contradictory acquire") {
+	if err := bpf.ValidateKernelOperationContractForTest("bpf_bad2", "none", "v1", true, true, bpf.KfuncAcquire, bpf.KfuncOwnershipNone); err == nil || !strings.Contains(err.Error(), "contradictory acquire") {
 		t.Fatalf("expected contradictory acquire error, got %v", err)
 	}
 }

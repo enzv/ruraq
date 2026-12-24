@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package internal
+package bpf
 
 import (
 	"flag"
@@ -18,9 +18,20 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+
+	"ruraq.dev/internal/isa"
 )
+
+type bpfVMState = isa.VMState
+
+func interpretBPF(insns asm.Instructions, state *bpfVMState, maxSteps int) error {
+	return isa.Interpret(insns, state, maxSteps)
+}
+func pointerRegAttr(class VerifierPointerClass, off int32, offsetKnown bool, align uint8) bpfRegAttr {
+	return isa.PointerRegAttr(class, off, offsetKnown, align)
+}
+func scalarRegAttr() bpfRegAttr { return isa.ScalarRegAttr() }
 
 var (
 	epsoBudget  = flag.Duration("epso.budget", 2*time.Second, "max wall-clock budget for post-test EPSO rule mining")
@@ -626,30 +637,31 @@ func TestEPSOOptionalMCMC(t *testing.T) {
 }
 
 func BenchmarkEPSOCoverage(b *testing.B) {
-	var collector bytecodeCollector
-	onRefinedBytecode = collector.record
-	defer func() { onRefinedBytecode = nil }()
-
-	entries := []struct {
-		file  string
-		entry string
-		kind  ebpf.ProgramType
-	}{
-		{"testdata/integers.go", "ScalarBoundaries", ebpf.XDP},
-		{"testdata/integers.go", "IntegerBitwiseMask", ebpf.XDP},
-		{"testdata/control_flow.go", "DynamicBoundedLoop", ebpf.XDP},
+	corpus := []asm.Instructions{
+		{
+			asm.Mov.Imm(asm.R0, 1),
+			asm.Add.Imm(asm.R0, 2),
+			asm.Add.Imm(asm.R0, 3),
+			asm.Return(),
+		},
+		{
+			asm.Mov.Reg(asm.R2, asm.R1),
+			asm.And.Imm(asm.R2, 0xff),
+			asm.Or.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R0, asm.R2),
+			asm.Return(),
+		},
 	}
-	for _, e := range entries {
-		if _, err := testCompileFile(e.file, e.entry, e.kind); err != nil {
-			b.Fatalf("compile %s: %v", e.entry, err)
-		}
+	total := 0
+	for _, p := range corpus {
+		total += len(p)
 	}
 
 	cfg := epsoConfig{budget: *epsoBudget, topK: *epsoTop, minFreq: *epsoMinFreq, maxLen: *epsoMaxLen}
 	b.ResetTimer()
 	var last epsoReport
 	for i := 0; i < b.N; i++ {
-		last = mineEPSOCandidates(collector.programs, collector.insns, cfg)
+		last = mineEPSOCandidates(corpus, total, cfg)
 	}
 	var totalSave int
 	for _, c := range last.candidates {

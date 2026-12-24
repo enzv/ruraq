@@ -84,25 +84,18 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf"
+
+	"ruraq.dev/internal/mir"
 )
 
-type rejectionReason uint8
+type rejectionReason = mir.RejectionReason
 
 const (
-	rejectRuntime rejectionReason = iota + 1
-	rejectImplementation
-	rejectTarget
-	rejectProof
+	rejectRuntime        = mir.RejectRuntime
+	rejectImplementation = mir.RejectImplementation
+	rejectTarget         = mir.RejectTarget
+	rejectProof          = mir.RejectProof
 )
-
-func (reason rejectionReason) String() string {
-	specs := Diagnostics()
-	index := int(reason) - 1
-	if index >= 0 && index < len(specs) {
-		return specs[index].Category
-	}
-	return "is unsupported"
-}
 
 func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
 	return wrapSemanticError(fset, pos, reason, FormatError("%s", message))
@@ -739,7 +732,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 		}
 	}
 	analysis.IrFunction = function
-	if err := analysis.planPacketsIR(function, contract, functionPlan.Entry, fset); err != nil {
+	if err := planPacketsIR(analysis, function, contract, functionPlan.Entry, fset); err != nil {
 		return err
 	}
 	blocks := function.Blocks
@@ -811,7 +804,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 			}
 			if instruction.Operation == IROpCall && instruction.Call != nil {
 				if _, atomic := syncAtomicOperationObject(atomicCallObject(instruction.Call)); atomic &&
-					(goMaps == nil || goMaps.Persistent() == nil || !goMaps.Persistent().HandlesIR(instruction)) {
+					(goMaps == nil || goMaps.Persistent() == nil || !PersistentHandlesIR(goMaps.Persistent(), instruction)) {
 					if _, err := planAtomicCallIR(instruction, analysis); err != nil {
 						reason := rejectProof
 						if strings.Contains(err.Error(), "shared storage needs target-validated sequentially consistent ordering") || strings.Contains(err.Error(), "target-validated sequentially consistent") {
@@ -891,13 +884,13 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 	reject := func(reason rejectionReason, message string) error {
 		return semanticError(fset, instruction.Position, reason, message)
 	}
-	if analysis.packetInstructionIR(instruction) {
+	if packetInstructionIR(analysis, instruction) {
 		if contract.ContextClass == contextNetfilter && !coreEnabled {
 			return reject(rejectTarget, "Netfilter packet slices require CO-RE")
 		}
 		return nil
 	}
-	if goMaps != nil && goMaps.Persistent() != nil && goMaps.Persistent().HandlesIR(instruction) {
+	if goMaps != nil && goMaps.Persistent() != nil && PersistentHandlesIR(goMaps.Persistent(), instruction) {
 		return nil
 	}
 	switch instruction.Operation {
@@ -1135,14 +1128,14 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "field address has no IR base value")
 		}
 		if pointer, ok := analysis.PointerAtIR(base, instruction); ok && pointer.Kind == pointerKernel {
-			if !pointer.trusted {
+			if !pointer.Trusted {
 				return reject(rejectProof, "kernel projection field requires a trusted, non-nil borrowed reference")
 			}
 			if !valueIRKnownNonNil(analysis, base, instruction) {
 				return reject(rejectProof, "kernel field access requires a non-nil borrowed reference")
 			}
 			if _, planned := analysis.KernelFieldsIR[instruction]; !planned {
-				if _, err := planKernelFieldAccessIR(instruction, pointer.kernel, packagePath); err != nil {
+				if _, err := planKernelFieldAccessIR(instruction, pointer.Kernel, packagePath); err != nil {
 					return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
 				}
 			}
@@ -1219,7 +1212,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 			return nil
 		}
-		if _, packet := analysis.packetViewForIR(instruction.ID); packet {
+		if _, packet := packetViewForIR(analysis, instruction.ID); packet {
 			return nil
 		}
 		if _, _, isROSlice := rodataSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROSlice {
@@ -2257,7 +2250,7 @@ func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions
 			return false
 		}
 		return goMaps != nil && (goMaps.IsNilLookup(producer) || goMaps.SupportsCall(producer) ||
-			goMaps.Persistent() != nil && goMaps.Persistent().HandlesIR(producer))
+			goMaps.Persistent() != nil && PersistentHandlesIR(goMaps.Persistent(), producer))
 	case IROpUnOp:
 		if producer.Token != token.ARROW || extract.FieldIdx > 1 || extract.FieldIdx == 1 && !producer.CommaOk || channels == nil {
 			return false
@@ -2269,7 +2262,7 @@ func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions
 				return true
 			}
 		}
-		return goMaps != nil && goMaps.Persistent() != nil && goMaps.Persistent().HandlesIR(producer)
+		return goMaps != nil && goMaps.Persistent() != nil && PersistentHandlesIR(goMaps.Persistent(), producer)
 	case IROpTypeAssert:
 		return producer.CommaOk && extract.FieldIdx <= 1 || recoverTypeAssertAlwaysFailsIR(producer, functions) && extract.FieldIdx == 0
 	case IROpNext:
@@ -2351,7 +2344,7 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 	seen[value.ID] = true
 	defer delete(seen, value.ID)
 	if pointer, ok := analysis.PointerAtIR(value, at); ok {
-		if pointer.Kind == pointerKernel && pointer.kernel != nil {
+		if pointer.Kind == pointerKernel && pointer.Kernel != nil {
 			return true, false
 		}
 		if pointer.Kind != pointerUnknown {
@@ -2359,7 +2352,7 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 		}
 	}
 	if value.Kind == ValParam {
-		if proof, ok := analysis.KernelParametersIR[value]; ok && proof.projection != nil {
+		if proof, ok := analysis.KernelParametersIR[value]; ok && proof.Projection != nil {
 			return true, false
 		}
 	}
@@ -2466,8 +2459,8 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			}
 			pointer, proven := analysis.PointerAtIR(receiver, instruction)
 			state := analysis.StateBeforeIR[instruction]
-			if !proven || receiver == nil || pointer.Kind != pointerKernel || pointer.kernel == nil ||
-				!pointer.trusted || !pointer.kernel.Identifies(receiver.Type, packagePath) ||
+			if !proven || receiver == nil || pointer.Kind != pointerKernel || pointer.Kernel == nil ||
+				!pointer.Trusted || !pointer.Kernel.Identifies(receiver.Type, packagePath) ||
 				!isNonNilValueIR(receiver, pointer, state) {
 				return semanticError(fset, instruction.Position, rejectProof, "kernel projection method requires a trusted, non-nil borrowed reference")
 			}
@@ -2780,7 +2773,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			return nil
 		}
 		if _, supported := resolveMapOperationIR(external, packagePath); supported ||
-			func() bool { _, ok := contract.contextRead(external, packagePath); return ok }() ||
+			host.ContractContextRead(contract, external, packagePath) ||
 			func() bool { _, ok := resolveKernelSocketOpIR(callee, packagePath); return ok }() ||
 			func() bool { _, _, ok := resolveKptrMethodIR(callee, packagePath); return ok }() ||
 			taskOwnershipKfuncIR(callee, packagePath) != "" || func() bool { _, ok := effectKernelCallIR(external, packagePath); return ok }() {
@@ -3010,8 +3003,8 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 			if semanticIsTaskProjectionPointer(parameterType) {
 				pointer, proven := analysis.PointerAtIR(validatedArgument, instruction)
 				state := analysis.StateBeforeIR[instruction]
-				if !proven || pointer.Kind != pointerKernel || pointer.kernel == nil || !pointer.trusted ||
-					!pointer.kernel.Identifies(parameterType, "ruraq.dev") ||
+				if !proven || pointer.Kind != pointerKernel || pointer.Kernel == nil || !pointer.Trusted ||
+					!pointer.Kernel.Identifies(parameterType, "ruraq.dev") ||
 					!isNonNilValueIR(validatedArgument, pointer, state) {
 					return FormatError("task projection argument requires a trusted, non-nil borrowed reference")
 				}
@@ -3039,7 +3032,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				}
 			}
 			if supportedSliceParameterType(parameterType) {
-				_, packet := analysis.packetViewForIR(validatedArgument.ID)
+				_, packet := packetViewForIR(analysis, validatedArgument.ID)
 				_, parameter := analysis.ParameterSliceProofsIR[validatedArgument]
 				_, bounded := boundedSliceLengthIR(validatedArgument, analysis, make(map[*ValueIR]bool))
 				if !packet && !parameter && !bounded {
@@ -3436,7 +3429,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		return nil
 	}
 	position := returned.Position
-	if contract.observes() {
+	if contract.Observes {
 		if len(returned.Args) != 0 {
 			return semanticError(fset, position, rejectTarget, "observation entry must have no return value")
 		}
@@ -3449,7 +3442,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 	if result == nil {
 		return semanticError(fset, position, rejectProof, "entry return value is missing from semantic IR")
 	}
-	if contract.returnsErrno() && !semanticErrnoResultIR(function, returned.Args[0], make(map[ValueID]bool)) {
+	if contract.ReturnsErrno && !semanticErrnoResultIR(function, returned.Args[0], make(map[ValueID]bool)) {
 		return semanticError(fset, position, rejectTarget, "entry error must be nil or syscall.Errno in the Linux errno range")
 	}
 	if len(returned.Args) == 1 && isBool(result.Type) {
@@ -3462,7 +3455,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		return analysis.RangeBeforeIR(returned, id)
 	}
 	if isRURAQType(result.Type, packagePath, "Verdict") {
-		abiMap := contract.verdictABIMap()
+		abiMap := contract.VerdictABIMap
 		if len(abiMap) == 0 {
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s does not return ruraq.Verdict", contract.Section))
 		}
@@ -4042,7 +4035,7 @@ func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, rura
 		if _, isSentinel := sentinelErrorCodeIR(global, ruraqPackagePath); isSentinel {
 			return nil
 		}
-		if channels != nil && channels.ResolveIR(function, instruction.ID).Ok {
+		if channels != nil && ChannelResolveIR(channels, function, instruction.ID).Ok {
 			return nil
 		}
 	case IROpStore:

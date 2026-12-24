@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package internal
+package bpf
 
 import (
 	"go/types"
 	"testing"
 
 	"github.com/cilium/ebpf/asm"
-
-	"ruraq.dev/internal/check"
 )
 
 func TestSelectResultsShareLoweringDefinitionPosition(t *testing.T) {
@@ -137,10 +135,26 @@ func TestAllocateScalarsTracksImplicitPacketRootAndClosureCaptures(t *testing.T)
 	// 9: sink using midPhi, idx, call so all intervals are live.
 	_ = addInstr(IROpBinOp, u32, midPhi.ID, idx.ID, call.ID)
 
-	rebuildValueUsersIR(function)
+	for _, inst := range block.Instructions {
+		for _, arg := range inst.Args {
+			if v := function.Value(arg); v != nil {
+				v.Users = append(v.Users, inst)
+			}
+		}
+		if inst.Call != nil {
+			if v := function.Value(inst.Call.Value); v != nil {
+				v.Users = append(v.Users, inst)
+			}
+			for _, arg := range inst.Call.Args {
+				if v := function.Value(arg); v != nil {
+					v.Users = append(v.Users, inst)
+				}
+			}
+		}
+	}
 
 	analysis := &functionAnalysis{
-		PacketsIR: map[ValueID]check.PacketView{
+		PacketsIR: map[ValueID]PacketView{
 			pkt.ID: {Root: pkt.ID, Start: 0, End: -1},
 			sub.ID: {Root: pkt.ID, Start: 0, End: 4},
 			idx.ID: {Root: pkt.ID, Start: 3, End: 4},

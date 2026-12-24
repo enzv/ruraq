@@ -12,7 +12,7 @@
 // Lookup, update, comma-ok, len, delete, clear, nil-map reads, and read-only range
 // follow Go map semantics within the invocation. Writes to a nil map and mutation
 // during range are rejected.
-package internal
+package bpf
 
 import (
 	"fmt"
@@ -131,7 +131,7 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 		blocks := blocksByFunction[function]
 		for _, block := range blocks {
 			for _, instruction := range block.Instructions {
-				if instruction == nil || result.persistent != nil && result.persistent.HandlesIR(instruction) {
+				if instruction == nil || result.persistent != nil && persistentHandlesIR(result.persistent, instruction) {
 					continue
 				}
 				switch instruction.Operation {
@@ -1420,7 +1420,7 @@ func (l *goMapLowerer) reservedRegs(_ *FunctionIR) []asm.Register { return nil }
 func (l *goMapLowerer) reserveStack(_ *backend) error { return nil }
 
 func (l *goMapLowerer) lower(b *backend, _ *BlockIR, inst *InstructionIR) (bool, error) {
-	if l.compilation != nil && l.compilation.persistent.HandlesIR(inst) {
+	if l.compilation != nil && persistentHandlesIR(l.compilation.persistent, inst) {
 		return true, b.lowerResourceInstructionIR(inst)
 	}
 	return false, nil
@@ -1476,7 +1476,7 @@ func (b *backend) mapResourceForInstructionIR(call *InstructionIR) (mapResource,
 	if call == nil {
 		return mapResource{}, false
 	}
-	global := b.goMaps.persistent.GlobalForInstructionIR(call)
+	global := persistentGlobalForInstructionIR(b.goMaps.persistent, call)
 	if global == nil {
 		return mapResource{}, false
 	}
@@ -1521,7 +1521,7 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 	}
 	switch op.Op {
 	case mapOpRedirect:
-		if !b.entry || b.contract.kind != ebpf.XDP {
+		if !b.entry || b.contract.Kind != ebpf.XDP {
 			return FormatError("Redirect requires an XDP entry contract")
 		}
 		if len(args) != 3 || signature.Results().Len() != 1 ||
@@ -1754,7 +1754,7 @@ func (b *backend) lowerBloomOpIR(call *InstructionIR, resource mapResource, op m
 
 func (b *backend) lowerPerfEventOutputIR(call *InstructionIR, resource mapResource, scratch mapCallScratch) error {
 	signature, args, err := mapCallArgumentsIR(call, 3)
-	if err != nil || signature.Results().Len() != 1 || !isErrorType(call.Type) || !b.entry || b.contract.kind != ebpf.TracePoint || !b.mapCallUsesEntryContextIR(call, 1, "Tracepoint") {
+	if err != nil || signature.Results().Len() != 1 || !isErrorType(call.Type) || !b.entry || b.contract.Kind != ebpf.TracePoint || !b.mapCallUsesEntryContextIR(call, 1, "Tracepoint") {
 		return FormatError("PerfEventArray.Output requires the entry Tracepoint and matching event storage")
 	}
 	event := b.irValue(args[2])
@@ -1777,7 +1777,7 @@ func (b *backend) lowerPerfEventOutputIR(call *InstructionIR, resource mapResour
 
 func (b *backend) lowerStackCaptureIR(call *InstructionIR, resource mapResource) error {
 	signature, _, err := mapCallArgumentsIR(call, 2)
-	if err != nil || signature.Results().Len() != 2 || !types.Identical(signature.Results().At(0).Type(), types.Typ[types.Uint32]) || !isErrorType(signature.Results().At(1).Type()) || !b.entry || b.contract.kind != ebpf.TracePoint || !b.mapCallUsesEntryContextIR(call, 1, "Tracepoint") {
+	if err != nil || signature.Results().Len() != 2 || !types.Identical(signature.Results().At(0).Type(), types.Typ[types.Uint32]) || !isErrorType(signature.Results().At(1).Type()) || !b.entry || b.contract.Kind != ebpf.TracePoint || !b.mapCallUsesEntryContextIR(call, 1, "Tracepoint") {
 		return FormatError("StackTrace.Capture requires the entry Tracepoint")
 	}
 	idOffset, errorOffset, ok := b.tupleSlotsForIR(call)
@@ -1812,7 +1812,7 @@ func (b *backend) lowerSockRedirectIR(call *InstructionIR, resource mapResource,
 	if op.Op == mapOpSockRedirectMsg {
 		context, programType = "SocketMessage", ebpf.SkMsg
 	}
-	if !b.entry || b.contract.kind != programType || (programType == ebpf.SkSKB && b.contract.attachType != ebpf.AttachSkSKBStreamVerdict) || !b.mapCallUsesEntryContextIR(call, 1, context) {
+	if !b.entry || b.contract.Kind != programType || (programType == ebpf.SkSKB && b.contract.AttachType != ebpf.AttachSkSKBStreamVerdict) || !b.mapCallUsesEntryContextIR(call, 1, context) {
 		return FormatError("socket map Redirect requires its matching entry context")
 	}
 	registers, err := currentBPF.Helper.Arguments(4)
@@ -1980,7 +1980,7 @@ func (b *backend) lowerLPMIR(call *InstructionIR, resource mapResource, op mapOp
 func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *GlobalIR, index ValueID, signature *types.Signature) error {
 	if call == nil || call.Call == nil || global == nil || signature == nil || b.irFunction == nil ||
 		len(call.Call.Args) != 1 || signature.Params().Len() != 1 || signature.Results().Len() > 1 ||
-		!b.entry || b.contract.entryABI != nil || len(b.irFunction.Params) == 0 ||
+		!b.entry || b.contract.EntryABI != nil || len(b.irFunction.Params) == 0 ||
 		call.Call.Args[0] != b.irFunction.Params[0] {
 		return FormatError("ProgramArray call requires the matching original entry context")
 	}
@@ -1988,14 +1988,14 @@ func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *Glo
 	indexValue := b.irFunction.Value(index)
 	if argument == nil || indexValue == nil ||
 		!types.Identical(types.Unalias(argument.Type), types.Unalias(signature.Params().At(0).Type())) ||
-		!isContextType(signature.Params().At(0).Type(), b.packagePath, b.contract.context) {
+		!isContextType(signature.Params().At(0).Type(), b.packagePath, b.contract.Context) {
 		return FormatError("ProgramArray call requires the matching original entry context")
 	}
-	if b.contract.observes() {
+	if b.contract.Observes {
 		if signature.Results().Len() != 0 {
 			return FormatError("ProgramArray observation targets must not return a value")
 		}
-	} else if signature.Results().Len() != 1 || !b.contract.acceptsResult(signature.Results().At(0).Type(), b.packagePath) {
+	} else if signature.Results().Len() != 1 || !host.AcceptsResult(b.contract, signature.Results().At(0).Type(), b.packagePath) {
 		return FormatError("ProgramArray target return type does not match the entry contract")
 	}
 	resource, ok := b.mapResources[global.Name]
@@ -2029,7 +2029,7 @@ func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *Glo
 	b.emit(kernelHelperInstruction(asm.FnTailCall))
 	if signature.Results().Len() == 1 {
 		fallback := int32(0)
-		if b.contract.kind == ebpf.XDP {
+		if b.contract.Kind == ebpf.XDP {
 			fallback = 2
 		}
 		b.emit(asm.Mov.Imm(asm.R0, fallback))
@@ -2050,7 +2050,7 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 	if p.OmittedIR[instruction] {
 		return nil
 	}
-	irGlobal := p.GlobalForInstructionIR(instruction)
+	irGlobal := persistentGlobalForInstructionIR(p, instruction)
 	if irGlobal == nil {
 		return FormatError("persistent BPF resource instruction %d has no planned global", instruction.Operation)
 	}
@@ -2743,7 +2743,7 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 		return err
 	}
 	if plan.IsDev {
-		if !b.entry || b.contract.kind != ebpf.XDP {
+		if !b.entry || b.contract.Kind != ebpf.XDP {
 			return FormatError("XDP.Redirect requires an XDP entry contract")
 		}
 		registers, err := currentBPF.Helper.Arguments(3)
@@ -2780,7 +2780,7 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 			helper = asm.FnMsgRedirectHash
 		}
 	}
-	if !b.entry || b.contract.kind != wantKind || b.contextSlot == 0 {
+	if !b.entry || b.contract.Kind != wantKind || b.contextSlot == 0 {
 		return FormatError("socket Redirect requires the matching SKSKB or SocketMessage entry contract")
 	}
 	registers, err := currentBPF.Helper.Arguments(4)

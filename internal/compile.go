@@ -164,6 +164,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 
+	"ruraq.dev/internal/bpf"
 	"ruraq.dev/internal/loader"
 )
 
@@ -391,24 +392,7 @@ type Options struct {
 }
 
 // BackendMetrics describes emitted instructions and stack use for one function.
-type BackendMetrics struct {
-	Function                  string
-	InstructionCount          int
-	InstructionSlots          int
-	NormalizationRequests     int
-	Normalizations            int
-	NormalizationInstructions int
-	NormalizationElided       int
-	RegisterMoves             int
-	StackLoads                int
-	StackStores               int
-	StackBytes                int
-	MaxStackBytes             int
-	SSAStackValues            int
-	ScalarSpillValues         int
-	ScalarSpillSlots          int
-	SuperoptRulesApplied      int
-}
+type BackendMetrics = bpf.BackendMetrics
 
 // CompileObject compiles one supported entry into a standard ELF relocatable
 // object. The object contains that program and the maps, BTF, and relocations
@@ -427,32 +411,7 @@ func (compiler *Compiler) CompileObject(path, entry string, kind ebpf.ProgramTyp
 
 // CompileObjectWithMetrics compiles an object and returns per-function backend metrics.
 func (compiler *Compiler) CompileObjectWithMetrics(path, entry string, kind ebpf.ProgramType, opts *Options) ([]byte, []BackendMetrics, error) {
-	object, metrics, err := compiler.compileObjectWithMetrics(path, entry, kind, opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	result := make([]BackendMetrics, len(metrics))
-	for index, metric := range metrics {
-		result[index] = BackendMetrics{
-			Function:                  metric.function,
-			InstructionCount:          metric.instructionCount,
-			InstructionSlots:          metric.instructionSlots,
-			NormalizationRequests:     metric.normalizationRequests,
-			Normalizations:            metric.normalizations,
-			NormalizationInstructions: metric.normalizationInstructions,
-			NormalizationElided:       metric.normalizationElided,
-			RegisterMoves:             metric.registerMoves,
-			StackLoads:                metric.stackLoads,
-			StackStores:               metric.stackStores,
-			StackBytes:                metric.stackBytes,
-			MaxStackBytes:             metric.maxStackBytes,
-			SSAStackValues:            metric.ssaStackValues,
-			ScalarSpillValues:         metric.scalarSpillValues,
-			ScalarSpillSlots:          metric.scalarSpillSlots,
-			SuperoptRulesApplied:      metric.superoptRulesApplied,
-		}
-	}
-	return object, result, nil
+	return compiler.compileObjectWithMetrics(path, entry, kind, opts)
 }
 
 func (compiler *Compiler) compileObject(path, entry string, kind ebpf.ProgramType, opts *Options) ([]byte, error) {
@@ -1272,7 +1231,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		return nil, err
 	}
 	if slog != nil {
-		for function, consumed := range slog.consumed {
+		for function, consumed := range slog.Consumed() {
 			analysis := analysesIR[function]
 			if analysis == nil {
 				return nil, FormatError("ruraq: slog analysis is missing for %s", function.RelName)
@@ -1281,10 +1240,10 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 				analysis.OmittedRangeInstrsIR[instruction] = true
 			}
 		}
-		if err := slog.addResources(resources, mapSpecs, packageSources); err != nil {
+		if err := slog.AddResources(resources, mapSpecs, toMIRSources(packageSources)); err != nil {
 			return nil, err
 		}
-		globalSections, err = slog.mergeDataSections(globalSections)
+		globalSections, err = slog.MergeDataSections(globalSections)
 		if err != nil {
 			return nil, err
 		}
@@ -1296,7 +1255,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	var omittedStringInstructions map[*InstructionIR]bool
 	if slog != nil {
 		omittedStringInstructions = make(map[*InstructionIR]bool)
-		for _, instructions := range slog.stringLiteralOmissions() {
+		for _, instructions := range slog.StringLiteralOmissions() {
 			for instruction := range instructions {
 				omittedStringInstructions[instruction] = true
 			}
@@ -1324,7 +1283,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if _, err := specializePacketParametersIR(moduleIR.Functions, analysesIR, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
-	channels, err := compileChannelsIR(moduleIR, packageSources, compiler.sourcePackagePath, kind, resources, mapSpecs, analysesIR, goMaps.persistent)
+	channels, err := compileChannelsIR(moduleIR, packageSources, compiler.sourcePackagePath, kind, resources, mapSpecs, analysesIR, goMaps.Persistent())
 	if err != nil {
 		return nil, err
 	}
@@ -1451,7 +1410,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			PackagePath:    compiler.sourcePackagePath,
 			FunctionSym:    symbol,
 			Entry:          index == 0,
-			Contract:       contract,
+			Contract:       toContractView(contract),
 			CoreEnabled:    enableCORE,
 			CallSymbols:    functionIRSymbols,
 			FunctionPlans:  plannedResources.FunctionPlans,
@@ -1471,12 +1430,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		regallocLogger := compiler.log(PhaseRegalloc)
 		if regallocLogger.Enabled(stdcontext.Background(), logslog.LevelDebug) {
-			regallocLogger.Debug("registers allocated", "func", functionIR.Name, "stack_bytes", backend.frame.bytes(), "spills", len(backend.scalarSpillColorsIR), "duration_ms", time.Since(regallocStarted).Milliseconds())
+			regallocLogger.Debug("registers allocated", "func", functionIR.Name, "stack_bytes", backend.FrameBytes(), "spills", backend.SpillCount(), "duration_ms", time.Since(regallocStarted).Milliseconds())
 		}
-		backend.irFunction = functionIR
-		backend.globals = globalData
+		backend.SetIRFunction(functionIR)
+		backend.SetGlobals(globalData)
 		lowerStarted := time.Now()
-		functionInstructions, err := backend.lower()
+		functionInstructions, err := backend.Lower()
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
@@ -1488,15 +1447,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		functionPlan.RequiredCapabilities = RequirementsForProgram(&ebpf.ProgramSpec{Instructions: functionInstructions}, nil)
 		plannedResources.FunctionPlans[functionIR] = functionPlan
 		if collectMetrics {
-			backend.metrics.function = symbol
-			backend.metrics.instructionCount = len(functionInstructions)
-			backend.metrics.instructionSlots = int(functionInstructions.Size() / 8)
-			backend.metrics.stackBytes = backend.frame.bytes()
-			backend.metrics.maxStackBytes = backend.frame.bytes()
-			backend.metrics.ssaStackValues = len(backend.slotsIR) + len(backend.aggregatesIR)
-			measuredBackendMetrics = append(measuredBackendMetrics, backend.metrics)
+			measuredBackendMetrics = append(measuredBackendMetrics, backend.FinishMetrics(symbol, functionInstructions))
 		}
-		if err := plannedResources.RecordFunctionUsage(functionIR, backend.frame.bytes(), len(functionInstructions)); err != nil {
+		if err := plannedResources.RecordFunctionUsage(functionIR, backend.FrameBytes(), len(functionInstructions)); err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
 		if includeBTF || implicitBTF {
@@ -1582,7 +1535,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			functionInstructions[0] = btf.WithFuncMetadata(functionInstructions[0], metadata)
 		}
 		instructions = append(instructions, functionInstructions...)
-		allCoreRelocations = append(allCoreRelocations, backend.coreRelocations...)
+		allCoreRelocations = append(allCoreRelocations, backend.CORERelocations()...)
 		if len(instructions) > maxProgramInstructions {
 			return nil, sourceError(functionPackage.Fset, functionIR.Pos, fmt.Sprintf("generated program exceeds %d instructions", maxProgramInstructions))
 		}
@@ -1647,7 +1600,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		resourcePlan:    plannedResources,
 		globals:         globalData,
 		sourceFiles:     inputSourceFiles,
-		slogSites:       slog.sites(),
+		slogSites:       slog.Sites(),
 	}, nil
 }
 
@@ -2157,10 +2110,10 @@ func ProgramContracts() []map[string]any {
 }
 
 func programContracts() []programContract {
-	ptRegsIP := []contextFieldRead{{method: "InstructionPointer", member: "ip", size: asm.DWord}}
+	ptRegsIP := []contextFieldRead{{Method: "InstructionPointer", Member: "ip", Size: asm.DWord}}
 	ptRegsRet := []contextFieldRead{
-		{method: "InstructionPointer", member: "ip", size: asm.DWord},
-		{method: "ReturnValue", member: "ax", size: asm.DWord},
+		{Method: "InstructionPointer", Member: "ip", Size: asm.DWord},
+		{Method: "ReturnValue", Member: "ax", Size: asm.DWord},
 	}
 	return []programContract{
 		{
@@ -2189,7 +2142,7 @@ func programContracts() []programContract {
 			opaqueContext:   true,
 			preserveContext: true,
 			contextBTF:      "bpf_perf_event_data",
-			contextFields:   []contextFieldRead{{method: "SamplePeriod", member: "sample_period", size: asm.DWord}},
+			contextFields:   []contextFieldRead{{Method: "SamplePeriod", Member: "sample_period", Size: asm.DWord}},
 		},
 		{
 			id:              contractKprobe,
@@ -2775,7 +2728,7 @@ func programContracts() []programContract {
 			contextClass: contextLIRCMode2, result: types.Int32, returns: returnAny, bindingMode: "closed",
 			section: "lirc_mode2", attachType: ebpf.AttachLircMode2,
 			hasAttachType: true, opaqueContext: true, preserveContext: true,
-			contextFields: []contextFieldRead{{method: "Sample", size: asm.Word}},
+			contextFields: []contextFieldRead{{Method: "Sample", Size: asm.Word}},
 		},
 		{
 			id:           contractSyscall,
@@ -3606,53 +3559,7 @@ func collectPackageMapDirectives(pkg *sourcePackage, ruraqPackagePath string) (m
 }
 
 func validateKfuncDeclarationSignature(sig *types.Signature, contract kernelOperationContract, packagePath string) error {
-	if sig.Recv() != nil {
-		return FormatError("ruraq:kfunc %s must not have a receiver", contract.symbol)
-	}
-	if sig.Params().Len() != contract.paramCount {
-		return FormatError("ruraq:kfunc %s has %d parameters; expected %d", contract.symbol, sig.Params().Len(), contract.paramCount)
-	}
-	if contract.returnsVoid {
-		if sig.Results().Len() != 0 {
-			return FormatError("ruraq:kfunc %s must not return a value", contract.symbol)
-		}
-	} else {
-		if sig.Results().Len() != 1 {
-			return FormatError("ruraq:kfunc %s must return exactly one value", contract.symbol)
-		}
-		resType := sig.Results().At(0).Type()
-		if contract.returnsPointer {
-			if _, ok := types.Unalias(resType).Underlying().(*types.Pointer); !ok {
-				return FormatError("ruraq:kfunc %s must return a pointer", contract.symbol)
-			}
-			if contract.resource != "" {
-				res, ok := resolveKernelResourceType(resType, packagePath)
-				if !ok || res.goTypeName != contract.resource {
-					return FormatError("ruraq:kfunc %s return type must be *%s", contract.symbol, contract.resource)
-				}
-			}
-		} else if !types.Identical(types.Unalias(resType), types.Typ[types.Int32]) {
-			return FormatError("ruraq:kfunc %s must return int32", contract.symbol)
-		}
-	}
-	if contract.resource != "" && (contract.ownership == kfuncOwnershipBorrow || contract.ownership == kfuncOwnershipRelease || contract.ownership == kfuncOwnershipReleaseSlot || contract.flags&kfRCU != 0) && sig.Params().Len() >= 1 {
-		res, ok := resolveKernelResourceType(sig.Params().At(0).Type(), packagePath)
-		if !ok || res.goTypeName != contract.resource {
-			return FormatError("ruraq:kfunc %s parameter 0 must be *%s", contract.symbol, contract.resource)
-		}
-	}
-	if contract.ownership == kfuncOwnershipInitSlot && sig.Params().Len() == 3 {
-		if !isKernelFilePointerType(sig.Params().At(0).Type(), packagePath) {
-			return FormatError("ruraq:kfunc %s parameter 0 must be *kernelFile", contract.symbol)
-		}
-		if !types.Identical(types.Unalias(sig.Params().At(1).Type()), types.Typ[types.Uint32]) {
-			return FormatError("ruraq:kfunc %s parameter 1 must be uint32", contract.symbol)
-		}
-		if !isFileDynptrPointerType(sig.Params().At(2).Type(), packagePath) {
-			return FormatError("ruraq:kfunc %s parameter 2 must be *fileDynptr", contract.symbol)
-		}
-	}
-	return nil
+	return bpf.ValidateKfuncDeclarationSignature(sig, contract, packagePath)
 }
 
 func collectPackageKfuncImports(pkg *sourcePackage, sourcePackagePath string) (map[*types.Func]kfuncImportBinding, error) {
@@ -4019,27 +3926,27 @@ func (contract *programContract) resolveBTFContextABI() error {
 	}
 	reads := slices.Clone(contract.contextFields)
 	for index, read := range reads {
-		if read.member == "" {
+		if read.Member == "" {
 			continue
 		}
 		indexOfMember := slices.IndexFunc(context.Members, func(member btf.Member) bool {
-			return member.Name == read.member
+			return member.Name == read.Member
 		})
 		if indexOfMember < 0 {
-			return FormatError("ruraq: BTF context %s has no %s member", contract.contextBTF, read.member)
+			return FormatError("ruraq: BTF context %s has no %s member", contract.contextBTF, read.Member)
 		}
 		member := context.Members[indexOfMember]
 		integer, ok := btf.UnderlyingType(member.Type).(*btf.Int)
-		width := uint32(read.size.Sizeof())
+		width := uint32(read.Size.Sizeof())
 		if !ok || integer.Encoding != btf.Unsigned || integer.Size != width || member.BitfieldSize != 0 {
-			return FormatError("ruraq: BTF context %s.%s requires an unsigned %d-byte scalar", contract.contextBTF, read.member, width)
+			return FormatError("ruraq: BTF context %s.%s requires an unsigned %d-byte scalar", contract.contextBTF, read.Member, width)
 		}
 		offset := member.Offset.Bytes()
 		if member.Offset%btf.Bits(width*8) != 0 || offset > math.MaxInt16 ||
 			offset > context.Size || width > context.Size-offset {
-			return FormatError("ruraq: BTF context %s.%s offset %d bits is outside the aligned BPF load range", contract.contextBTF, read.member, member.Offset)
+			return FormatError("ruraq: BTF context %s.%s offset %d bits is outside the aligned BPF load range", contract.contextBTF, read.Member, member.Offset)
 		}
-		reads[index].offset = int16(offset)
+		reads[index].Offset = int16(offset)
 	}
 	contract.contextFields = reads
 	return nil

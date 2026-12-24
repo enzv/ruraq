@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package internal
+package bpf
 
 import (
 	"errors"
@@ -1229,10 +1229,10 @@ func (b *backend) recordChannelDiagnostic(keyOffset, errnoOffset int16) error {
 func (b *backend) emitChannelFailure() {
 	if b.entry {
 		failureAction := int32(2)
-		if b.contract.kind == ebpf.XDP {
+		if b.contract.Kind == ebpf.XDP {
 			failureAction = 1
 		}
-		if b.contract.kind == ebpf.SchedCLS {
+		if b.contract.Kind == ebpf.SchedCLS {
 			failureAction = 2
 		}
 		b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, failureAction), asm.Return())
@@ -1371,7 +1371,7 @@ func (b *backend) lowerChannelValueLoad(instruction *InstructionIR) bool {
 	if instruction == nil || !isChannelType(instruction.Type) || b.channels == nil {
 		return false
 	}
-	resolution := b.channels.ResolveIR(b.irFunction, instruction.ID)
+	resolution := channelResolveIR(b.channels, b.irFunction, instruction.ID)
 	if resolution.Ok {
 		var identity int64
 		if resolution.Resource != nil {

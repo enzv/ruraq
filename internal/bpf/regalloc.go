@@ -27,7 +27,7 @@
 //
 // Every compiled program must satisfy the compiler budgets before object emission. A
 // specific Linux kernel verifier may enforce tighter runtime or complexity limits.
-package internal
+package bpf
 
 import (
 	"go/token"

@@ -7,7 +7,7 @@
 // stable numeric BPF call IDs; kfuncs emit BTF-resolved calls. Each operation also
 // carries the compiler's ownership, sleepability, program-type, and nullability
 // contracts used by semantic analysis and lowering.
-package internal
+package bpf
 
 import (
 	"encoding/json"
@@ -451,7 +451,7 @@ func resolveTaskIdentityCallIR(function *ExternalFunc) (scalarHelperContract, bo
 }
 
 func taskIdentityAdmittedInContract(contract programContract) bool {
-	switch contract.kind {
+	switch contract.Kind {
 	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter, ebpf.FlowDissector,
 		ebpf.SkLookup, ebpf.LircMode2, ebpf.SocketFilter, ebpf.SkSKB, ebpf.SkReuseport,
 		ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
@@ -759,14 +759,14 @@ func isPacketData(fn *ExternalFunc, path string) bool {
 
 func (b *backend) lowerXDPAdjust(call *InstructionIR) error {
 	callee := call.Call.ExternalFunction()
-	if !b.entry || b.contract.kind != ebpf.XDP || callee == nil || callee.Signature == nil ||
+	if !b.entry || b.contract.Kind != ebpf.XDP || callee == nil || callee.Signature == nil ||
 		len(call.Call.Args) != 2 || callee.Signature.Params().Len() != 1 || callee.Signature.Results().Len() != 1 ||
 		b.irFunction.Value(call.ID) == nil || !isErrorType(b.irFunction.Value(call.ID).Type) {
 		return FormatError("XDP packet adjust requires an XDP entry context and an int32 delta")
 	}
 	receiver := unwrapEmbeddedContextArgIR(b.irFunction, b.irFunction.Value(call.Call.Args[0]), b.packagePath)
-	if receiver == nil || len(b.irFunction.Params) != 1 || receiver.ID != b.irFunction.Params[0] || !isContextType(receiver.Type, b.packagePath, b.contract.context) {
-		return FormatError("XDP packet adjust requires the entry %s", b.contract.context)
+	if receiver == nil || len(b.irFunction.Params) != 1 || receiver.ID != b.irFunction.Params[0] || !isContextType(receiver.Type, b.packagePath, b.contract.Context) {
+		return FormatError("XDP packet adjust requires the entry %s", b.contract.Context)
 	}
 	delta := b.irFunction.Value(call.Call.Args[1])
 	if delta == nil || !types.Identical(types.Unalias(delta.Type), types.Typ[types.Int32]) {
@@ -938,7 +938,7 @@ func (b *backend) emitByteSwap16(dst, tmp asm.Register) {
 
 func (b *backend) lowerIPv4FlowWrite(call *InstructionIR) error {
 	args := call.Call.Args
-	if !b.entry || b.contract.kind != ebpf.FlowDissector || len(args) != 5 || len(b.irFunction.Params) == 0 || args[0] != b.irFunction.Params[0] {
+	if !b.entry || b.contract.Kind != ebpf.FlowDissector || len(args) != 5 || len(b.irFunction.Params) == 0 || args[0] != b.irFunction.Params[0] {
 		return FormatError("SetIPv4Flow requires the original flow dissector context")
 	}
 	b.emit(
@@ -1049,7 +1049,7 @@ func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
 		asm.Mov.Reg(asm.R2, asm.R10),
 		asm.Add.Imm(asm.R2, int32(dst.offset)),
 	)
-	if b.contract.kind == ebpf.SkLookup {
+	if b.contract.Kind == ebpf.SkLookup {
 		// struct bpf_sk_lookup: family@8, local_ip4@40, local_ip6[4]@44..56, local_port@60 (host order)
 		if needsAddr {
 			v6Label := b.valueLabelIR(call.ID, "sklookup_v6")
@@ -1085,7 +1085,7 @@ func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
 		callee := call.Call.ExternalFunction()
 		isV6 := callee != nil && callee.Signature != nil && callee.Signature.Recv() != nil &&
 			(isContextType(callee.Signature.Recv().Type(), b.packagePath, "sockAddr6") ||
-				isContextType(callee.Signature.Recv().Type(), b.packagePath, "SockAddr") && sockAddrContractIsIPv6(b.contract.id))
+				isContextType(callee.Signature.Recv().Type(), b.packagePath, "SockAddr") && sockAddrContractIsIPv6(b.contract.ID))
 		if isV6 {
 			for i := int16(0); i < 4; i++ {
 				b.emit(
@@ -1130,9 +1130,9 @@ func (b *backend) lowerSockAddrContextPort(call *InstructionIR) error {
 		return err
 	}
 	b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord))
-	if b.contract.kind == ebpf.SkLookup {
+	if b.contract.Kind == ebpf.SkLookup {
 		b.emit(asm.LoadMem(asm.R0, asm.R1, 60, asm.Word))
-	} else if b.contract.kind == ebpf.SockOps {
+	} else if b.contract.Kind == ebpf.SockOps {
 		// struct bpf_sock_ops.local_port is a host-byte-order __u32 at offset 68.
 		b.emit(asm.LoadMem(asm.R0, asm.R1, 68, asm.Word))
 	} else {
@@ -1151,16 +1151,16 @@ func (b *backend) lowerSockAddrSetAddrPort(call *InstructionIR) error {
 	if !b.entry || b.contextSlot == 0 || len(call.Call.Args) != 2 || !b.hasOriginalContextIR(call) {
 		return FormatError("SetAddrPort requires the original entry context")
 	}
-	if b.contract.context != "SockAddr" {
+	if b.contract.Context != "SockAddr" {
 		return FormatError("SetAddrPort requires a cgroup sock_addr entry point")
 	}
 	isV6 := false
-	switch b.contract.id {
+	switch b.contract.ID {
 	case contractCgroupBind4, contractCgroupConnect4, contractCgroupSendMsg4, contractCgroupRecvMsg4:
 	case contractCgroupBind6, contractCgroupConnect6, contractCgroupSendMsg6, contractCgroupRecvMsg6:
 		isV6 = true
 	default:
-		return FormatError("SetAddrPort is not writable in //ruraq:section %s", b.contract.section)
+		return FormatError("SetAddrPort is not writable in //ruraq:section %s", b.contract.Section)
 	}
 	invalid := b.valueLabelIR(call.ID, "sockaddr_set_invalid")
 	done := b.valueLabelIR(call.ID, "sockaddr_set_done")
@@ -1197,7 +1197,7 @@ func (b *backend) lowerSockOptSetRetVal(call *InstructionIR) error {
 	if err := b.requireOriginalContext(call, "SetRetVal"); err != nil {
 		return err
 	}
-	if b.contract.id != contractCgroupGetSockOpt {
+	if b.contract.ID != contractCgroupGetSockOpt {
 		return FormatError("SetRetVal is only valid in //ruraq:section cgroup/getsockopt")
 	}
 	b.emit(
@@ -1217,23 +1217,14 @@ func (b *backend) requireOriginalContext(call *InstructionIR, name string) error
 	return nil
 }
 
-// contextFieldRead describes a verifier-approved read in a fixed context ABI.
-type contextFieldRead struct {
-	method string
-	member string
-	offset int16
-	size   asm.Size
-	path   string
-}
-
-func (contract programContract) contextRead(function *ExternalFunc, packagePath string) (contextFieldRead, bool) {
+func contractContextRead(contract programContract, function *ExternalFunc, packagePath string) (contextFieldRead, bool) {
 	if field, ok := taggedUAPIContextField(function, packagePath); ok &&
-		uapiContextMatchesProgram(contract.context, field.path) {
+		uapiContextMatchesProgram(contract.Context, field.Path) {
 		return field, true
 	}
-	for _, field := range contract.contextFields {
-		if function.Name == field.method &&
-			(isContextType(function.Signature.Recv().Type(), packagePath, contract.context) ||
+	for _, field := range contract.ContextFields {
+		if function.Name == field.Method &&
+			(isContextType(function.Signature.Recv().Type(), packagePath, contract.Context) ||
 				isEmbeddedContextMixin(function.Signature.Recv().Type(), packagePath)) {
 			return field, true
 		}
@@ -1247,7 +1238,7 @@ func contextFieldReadIntrinsic(function *ExternalFunc, packagePath string) bool 
 		return false
 	}
 	for _, contract := range programContracts() {
-		if _, ok := contract.contextRead(function, packagePath); ok {
+		if _, ok := contractContextRead(contract, function, packagePath); ok {
 			return true
 		}
 	}
@@ -1285,7 +1276,7 @@ func taggedUAPIContextField(function *ExternalFunc, packagePath string) (context
 		if !ok {
 			return contextFieldRead{}, false
 		}
-		return contextFieldRead{method: function.Name, offset: layout.offset, size: layout.size, path: path}, true
+		return contextFieldRead{Method: function.Name, Offset: layout.Offset, Size: layout.Size, Path: path}, true
 	}
 	return contextFieldRead{}, false
 }
@@ -1311,13 +1302,13 @@ func uapiContextMatchesProgram(context, fieldPath string) bool {
 }
 
 func (b *backend) lowerContextScalar(call *InstructionIR) error {
-	field, ok := b.contract.contextRead(call.Call.ExternalFunction(), b.packagePath)
+	field, ok := contractContextRead(b.contract, call.Call.ExternalFunction(), b.packagePath)
 	if !ok || !b.entry || b.contextSlot == 0 || len(call.Call.Args) != 1 || !b.hasOriginalContextIR(call) {
 		return FormatError("context field access requires the original entry context")
 	}
 	b.emit(
 		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-		asm.LoadMem(asm.R0, asm.R1, field.offset, field.size),
+		asm.LoadMem(asm.R0, asm.R1, field.Offset, field.Size),
 	)
 	return b.storeIntrinsicCall(call, asm.R0)
 }
@@ -1347,8 +1338,8 @@ func isTCContextRedirect(function *ExternalFunc, packagePath string) bool {
 		return true
 	}
 	for _, contract := range programContracts() {
-		if (contract.kind == ebpf.SchedCLS || contract.kind == ebpf.SchedACT) &&
-			contract.contextClass == contextSKB && isContextType(recv, packagePath, contract.context) {
+		if (contract.Kind == ebpf.SchedCLS || contract.Kind == ebpf.SchedACT) &&
+			contract.ContextClass == contextSKB && isContextType(recv, packagePath, contract.Context) {
 			return true
 		}
 	}
@@ -1361,16 +1352,16 @@ func (b *backend) lowerRawTracepointScalar(call *InstructionIR) error {
 		return FormatError("raw tracepoint scalar method is missing from module IR")
 	}
 	name := callee.Name
-	writable := b.contract.kind == ebpf.RawTracepointWritable
+	writable := b.contract.Kind == ebpf.RawTracepointWritable
 	arguments := 1
 	if writable {
 		arguments = 2
 	}
-	if !b.entry || b.contract.rawScalar != name || len(call.Call.Args) != arguments ||
+	if !b.entry || b.contract.RawScalar != name || len(call.Call.Args) != arguments ||
 		len(b.irFunction.Params) == 0 || call.Call.Args[0] != b.irFunction.Params[0] {
-		return FormatError("%s requires the entry %s", name, b.contract.context)
+		return FormatError("%s requires the entry %s", name, b.contract.Context)
 	}
-	slot := int16(b.contract.rawSlot) * 8
+	slot := int16(b.contract.RawSlot) * 8
 	if writable {
 		if err := b.loadIntrinsicArgument(call, 1, asm.R0); err != nil {
 			return err
@@ -1398,18 +1389,18 @@ func (b *backend) lowerRawTracepointScalar(call *InstructionIR) error {
 
 func (b *backend) lowerRedirect(call *InstructionIR) error {
 	callee := call.Call.ExternalFunction()
-	if (b.contract.kind != ebpf.SchedCLS && b.contract.kind != ebpf.SchedACT) || !b.entry || callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
+	if (b.contract.Kind != ebpf.SchedCLS && b.contract.Kind != ebpf.SchedACT) || !b.entry || callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
 		callee.Signature.Params().Len() != 1 || callee.Signature.Results().Len() != 1 || len(call.Call.Args) != 2 {
 		return FormatError("Redirect requires a TC entry context and one interface index")
 	}
 	receiver := unwrapEmbeddedContextArgIR(b.irFunction, b.irFunction.Value(call.Call.Args[0]), b.packagePath)
-	if receiver == nil || len(b.irFunction.Params) != 1 || receiver.ID != b.irFunction.Params[0] || !isContextType(receiver.Type, b.packagePath, b.contract.context) {
-		return FormatError("Redirect requires the entry %s", b.contract.context)
+	if receiver == nil || len(b.irFunction.Params) != 1 || receiver.ID != b.irFunction.Params[0] || !isContextType(receiver.Type, b.packagePath, b.contract.Context) {
+		return FormatError("Redirect requires the entry %s", b.contract.Context)
 	}
 	index := b.irFunction.Value(call.Call.Args[1])
 	parameterType := callee.Signature.Params().At(0).Type()
 	result := b.irFunction.Value(call.ID)
-	if index == nil || result == nil || !isInteger(index.Type) || isSigned(index.Type) || scalarWidth(index.Type) > 32 || !types.AssignableTo(index.Type, parameterType) || !isRURAQType(result.Type, b.packagePath, b.contract.verdictType()) {
+	if index == nil || result == nil || !isInteger(index.Type) || isSigned(index.Type) || scalarWidth(index.Type) > 32 || !types.AssignableTo(index.Type, parameterType) || !isRURAQType(result.Type, b.packagePath, b.contract.VerdictType) {
 		return FormatError("Redirect requires an unsigned 32-bit interface index and the hook verdict type")
 	}
 	registers, err := currentBPF.Helper.Arguments(2)
@@ -2247,10 +2238,10 @@ func validateKernelOperationContract(symbol string, op kernelOperationContract) 
 }
 
 func programContractIsSleepable(contract programContract) bool {
-	if contract.kind == ebpf.Syscall {
+	if contract.Kind == ebpf.Syscall {
 		return true
 	}
-	return contract.flags&bpfFlagSleepable != 0
+	return contract.Flags&bpfFlagSleepable != 0
 }
 
 func validateKfuncExecutionContract(op kernelOperationContract, prog programContract, entryName string) error {
@@ -2258,32 +2249,32 @@ func validateKfuncExecutionContract(op kernelOperationContract, prog programCont
 	if len(policy.allowedKinds) != 0 {
 		allowed := false
 		for _, kind := range policy.allowedKinds {
-			if prog.kind == kind {
+			if prog.Kind == kind {
 				allowed = true
 				break
 			}
 		}
 		if !allowed {
-			return FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.symbol, entryName, prog.kind)
+			return FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.symbol, entryName, prog.Kind)
 		}
 	}
 	if policy.requireSleepable && !programContractIsSleepable(prog) {
-		return FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.symbol, entryName, prog.section)
+		return FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.symbol, entryName, prog.Section)
 	}
 	if len(policy.allowedHooks) != 0 {
 		hookAllowed := false
 		for _, allowed := range policy.allowedHooks {
-			if prog.attachTo == allowed || prog.target.name == allowed {
+			if prog.AttachTo == allowed || prog.TargetName == allowed {
 				hookAllowed = true
 				break
 			}
 		}
 		if !hookAllowed {
-			return FormatError("%s: hook %q is not in the admitted hook set (%s)", op.symbol, prog.attachTo, strings.Join(policy.allowedHooks, ", "))
+			return FormatError("%s: hook %q is not in the admitted hook set (%s)", op.symbol, prog.AttachTo, strings.Join(policy.allowedHooks, ", "))
 		}
 	}
 	for _, forbidden := range policy.forbiddenHooks {
-		if prog.attachTo == forbidden || prog.target.name == forbidden {
+		if prog.AttachTo == forbidden || prog.TargetName == forbidden {
 			return FormatError("%s: socket kfunc set is not permitted for LSM hook %s", op.symbol, forbidden)
 		}
 	}

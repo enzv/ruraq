@@ -28,7 +28,7 @@ const (
 	scratchSmallAllocMinBytes = 64
 	scratchTinyAllocMinBytes  = 16
 	// MaxScratchpadValueSize is the maximum per-CPU scratchpad value size in bytes.
-	MaxScratchpadValueSize = 32 << 10
+	MaxScratchpadValueSize = mir.MaxScratchpadValueSize
 	maxScratchpadValueSize = MaxScratchpadValueSize
 )
 
@@ -46,32 +46,15 @@ type EscapeHooks struct {
 
 // ScratchpadLocal describes one local allocation placed inside a per-CPU
 // scratchpad map value.
-type ScratchpadLocal struct {
-	Offset int
-	Size   int
-}
+type ScratchpadLocal = mir.ScratchpadLocal
 
 // ScratchpadFunction describes the per-CPU scratchpad map backing promoted
 // locals for one function.
-type ScratchpadFunction struct {
-	MapName     string
-	ValueSize   int
-	Allocations map[*mir.Inst]ScratchpadLocal
-}
+type ScratchpadFunction = mir.ScratchpadFunction
 
 // ScratchpadCompilation maps compiled functions to their planned per-CPU
 // scratchpad layouts.
-type ScratchpadCompilation struct {
-	Functions map[*mir.Func]*ScratchpadFunction
-}
-
-// Function returns the scratchpad plan for fn, or nil if fn has none.
-func (compilation *ScratchpadCompilation) Function(function *mir.Func) *ScratchpadFunction {
-	if compilation == nil || function == nil {
-		return nil
-	}
-	return compilation.Functions[function]
-}
+type ScratchpadCompilation = mir.ScratchpadCompilation
 
 // AffineUpperBoundIR computes a conservative static upper bound for a
 // non-negative integer capacity expression used in mir.OpMakeSlice so dynamic

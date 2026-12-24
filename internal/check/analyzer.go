@@ -269,7 +269,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 		if flow == nil {
 			continue
 		}
-		if err := flow.planPacketsIR(function, contract, function == entry, fset); err != nil {
+		if err := planPacketsIR(flow, function, contract, function == entry, fset); err != nil {
 			report(function.Pos, err)
 		}
 		for _, block := range function.Blocks {
@@ -287,7 +287,7 @@ func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContrac
 						}
 					}
 				}
-				if instruction.Operation == IROpReturn && function == entry && contract.returnsErrno() && len(instruction.Args) == 1 &&
+				if instruction.Operation == IROpReturn && function == entry && contract.ReturnsErrno && len(instruction.Args) == 1 &&
 					!errnoResultIR(function, instruction.Args[0], make(map[ValueID]bool)) {
 					report(instruction.Position, FormatError("entry error must be nil or syscall.Errno"))
 				}
