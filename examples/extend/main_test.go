@@ -73,8 +73,8 @@ func TestLoadSpec(t *testing.T) {
 		t.Fatalf("plugin.LoadBPF(): %v", err)
 	}
 	prog := extSpec.Programs["EvaluatePayloadHotPatch"]
-	if prog == nil || prog.SectionName != "freplace/evaluate_payload" {
-		t.Fatalf("plugin EvaluatePayloadHotPatch = %+v, want section freplace/evaluate_payload", prog)
+	if prog == nil || prog.SectionName != "freplace/EvaluatePayload" {
+		t.Fatalf("plugin EvaluatePayloadHotPatch = %+v, want section freplace/EvaluatePayload", prog)
 	}
 	if extSpec.Maps[".rodata"] == nil {
 		t.Fatal("plugin spec missing .rodata map for embedded signatures")
@@ -174,7 +174,7 @@ func TestKernel_Extend(t *testing.T) {
 		t.Fatalf("plugin.LoadBPF(): %v", err)
 	}
 	extSpec.Programs["EvaluatePayloadHotPatch"].AttachTarget = freplaceTarget
-	extSpec.Programs["EvaluatePayloadHotPatch"].AttachTo = "evaluate_payload"
+	extSpec.Programs["EvaluatePayloadHotPatch"].AttachTo = "EvaluatePayload"
 
 	var ext plugin.BPFObjects
 	if err := extSpec.LoadAndAssign(&ext, nil); err != nil {
@@ -182,7 +182,7 @@ func TestKernel_Extend(t *testing.T) {
 	}
 	defer func() { _ = ext.Close() }()
 
-	freplaceLink, err := link.AttachFreplace(freplaceTarget, "evaluate_payload", ext.EvaluatePayloadHotPatch)
+	freplaceLink, err := link.AttachFreplace(freplaceTarget, "EvaluatePayload", ext.EvaluatePayloadHotPatch)
 	if err != nil {
 		t.Fatalf("AttachFreplace: %v", err)
 	}

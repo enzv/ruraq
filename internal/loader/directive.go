@@ -972,11 +972,20 @@ func ParseRawDirectives(files []*ast.File, fset *token.FileSet, typesInfo *types
 					if seenKfuncFuncs[funcObj] {
 						return result, directiveSourceError(fset, comment.Slash, fmt.Sprintf("%s cannot have both ruraq:kfunc and ruraq:export", funcObj.Name()))
 					}
-					if len(args) != 1 {
-						return result, directiveSourceError(fset, comment.Slash, "ruraq:export requires exactly one symbol name")
+					if len(args) > 1 {
+						return result, directiveSourceError(fset, comment.Slash, "ruraq:export accepts at most one symbol name")
 					}
-					if err := ValidateDirectiveToken(args[0].Arg, false, false); err != nil {
-						return result, wrapDirectiveSourceError(fset, args[0].Pos, err)
+					symbol := funcObj.Name()
+					symbolPos := comment.Slash
+					if len(args) == 1 {
+						symbol = args[0].Arg
+						symbolPos = args[0].Pos
+					}
+					if err := ValidateDirectiveToken(symbol, false, false); err != nil {
+						return result, wrapDirectiveSourceError(fset, symbolPos, err)
+					}
+					if !IsValidKfuncSymbol(symbol) {
+						return result, directiveSourceError(fset, symbolPos, fmt.Sprintf("ruraq:export %q is not a valid BPF symbol identifier", symbol))
 					}
 					if seenSections[funcObj] {
 						return result, directiveSourceError(fset, comment.Slash, fmt.Sprintf("%s cannot have both an execution contract and ruraq:export", funcObj.Name()))
@@ -984,11 +993,11 @@ func ParseRawDirectives(files []*ast.File, fset *token.FileSet, typesInfo *types
 					if _, dup := result.Exports[funcObj]; dup {
 						return result, directiveSourceError(fset, comment.Slash, fmt.Sprintf("duplicate ruraq:export directive on %s", funcObj.Name()))
 					}
-					if _, dupSym := seenExports[args[0].Arg]; dupSym {
-						return result, directiveSourceError(fset, args[0].Pos, fmt.Sprintf("duplicate exported BPF symbol %q", args[0].Arg))
+					if _, dupSym := seenExports[symbol]; dupSym {
+						return result, directiveSourceError(fset, symbolPos, fmt.Sprintf("duplicate exported BPF symbol %q", symbol))
 					}
-					seenExports[args[0].Arg] = args[0].Pos
-					result.Exports[funcObj] = ExportDirective{Func: funcObj, Symbol: args[0].Arg, Pos: comment.Slash}
+					seenExports[symbol] = symbolPos
+					result.Exports[funcObj] = ExportDirective{Func: funcObj, Symbol: symbol, Pos: comment.Slash}
 					continue
 				}
 

@@ -44,7 +44,7 @@ var (
 	chaosConfig [1]ChaosRule
 )
 
-//ruraq:export evaluate_payload
+//ruraq:export
 func EvaluatePayload(protoAndFlags, _, _ uint32) int32 {
 	proto := protoAndFlags & 0xff
 	flags := (protoAndFlags >> 8) & 0xff

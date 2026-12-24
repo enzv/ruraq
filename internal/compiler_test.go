@@ -5676,6 +5676,98 @@ func ReplaceVerdict(mode int32) int32 {
 		t.Fatalf("ext program = %+v, want freplace/packet_verdict", prog)
 	}
 
+	// Bare //ruraq:export defaults the BTF GlobalFunc symbol to the Go function name.
+	bareBaseDir := writeTempRURAQModule(t, map[string]string{
+		"base.go": `package testpkg
+
+import "ruraq.dev"
+
+//ruraq:export
+func EvaluatePayload(mode int32) int32 {
+	return mode
+}
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	if EvaluatePayload(1) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+`,
+	})
+	bareBaseObjs, err := CompilePackageELFs(bareBaseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
+	if err != nil {
+		t.Fatalf("compile bare export base: %v", err)
+	}
+	bareBaseELF := bareBaseObjs[0].Object
+	bareBTF, err := btf.LoadSpecFromReader(bytes.NewReader(bareBaseELF))
+	if err != nil {
+		t.Fatalf("load bare export base BTF: %v", err)
+	}
+	var bareExportedFn *btf.Func
+	if err := bareBTF.TypeByName("EvaluatePayload", &bareExportedFn); err != nil {
+		t.Fatalf("exported EvaluatePayload missing from BTF: %v", err)
+	}
+	if bareExportedFn.Linkage != btf.GlobalFunc {
+		t.Fatalf("EvaluatePayload linkage = %v, want GlobalFunc", bareExportedFn.Linkage)
+	}
+	bareExtDir := writeTempRURAQModule(t, map[string]string{
+		"ext.go": `package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section freplace/EvaluatePayload
+func ReplacePayload(mode int32) int32 {
+	return int32(ruraq.Pass)
+}
+`,
+	})
+	if err := os.WriteFile(filepath.Join(bareExtDir, "base.bpf.o"), bareBaseELF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bareExtObjs, err := CompilePackageELFs(bareExtDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
+	if err != nil {
+		t.Fatalf("compile bare freplace extension: %v", err)
+	}
+	bareExtSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(bareExtObjs[0].Object))
+	if err != nil {
+		t.Fatalf("load bare ext spec: %v", err)
+	}
+	if prog := bareExtSpec.Programs["ReplacePayload"]; prog == nil || prog.SectionName != "freplace/EvaluatePayload" {
+		t.Fatalf("bare ext program = %+v, want freplace/EvaluatePayload", prog)
+	}
+
+	// Directive validation rejections for //ruraq:export.
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "too_many_args",
+			src:  "package testpkg\nimport \"ruraq.dev\"\n//ruraq:export a b\nfunc Foo(x int32) int32 { return x }\nfunc Entry(_ *ruraq.XDP) ruraq.Verdict { _ = Foo(1); return ruraq.Pass }\n",
+			want: "ruraq:export accepts at most one symbol name",
+		},
+		{
+			name: "invalid_identifier",
+			src:  "package testpkg\nimport \"ruraq.dev\"\n//ruraq:export 123bad\nfunc Foo(x int32) int32 { return x }\nfunc Entry(_ *ruraq.XDP) ruraq.Verdict { _ = Foo(1); return ruraq.Pass }\n",
+			want: "not a valid BPF symbol identifier",
+		},
+		{
+			name: "duplicate_resolved_symbol",
+			src:  "package testpkg\nimport \"ruraq.dev\"\n//ruraq:export\nfunc Foo(x int32) int32 { return x }\n//ruraq:export Foo\nfunc Bar(x int32) int32 { return x }\nfunc Entry(_ *ruraq.XDP) ruraq.Verdict { _ = Foo(1) + Bar(1); return ruraq.Pass }\n",
+			want: `duplicate exported BPF symbol "Foo"`,
+		},
+	} {
+		t.Run("export_"+tc.name, func(t *testing.T) {
+			badDir := writeTempRURAQModule(t, map[string]string{"bad.go": tc.src})
+			_, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("CompilePackageELFs error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
 	// Verify standard ELF program attributes decoded by cilium/ebpf.
 	i32 := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
 	goodBuilder, _ := btf.NewBuilder([]btf.Type{

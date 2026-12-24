@@ -16,7 +16,7 @@
 // IngressEntry validates Ethernet and IPv4/IPv6 headers, tallies per-CPU
 // protocol counters, and tail-calls stages[0] (InspectL4L7). InspectL4L7
 // extracts TCP flags, destination port, and a 4-byte L7 signature before
-// calling the //ruraq:export evaluate_payload subfunction.
+// calling the //ruraq:export EvaluatePayload subfunction.
 //
 // snippet extend.go:stages
 // snippet extend.go:IngressEntry
@@ -35,7 +35,8 @@
 // # Compiling an independent freplace hot-patch plugin
 //
 // The plugin subpackage embeds amplification signatures in .rodata with
-// //go:embed and overrides evaluate_payload live without detaching XDP.
+// //go:embed and overrides EvaluatePayload via freplace/EvaluatePayload live
+// without detaching XDP.
 //
 // snippet plugin/plugin.go:blockedSignatures
 // snippet plugin/plugin.go:EvaluatePayloadHotPatch
@@ -43,7 +44,7 @@
 // # Wiring stages and hot-patching at runtime
 //
 // User space registers InspectL4L7 into stages[0], attaches IngressEntry, and
-// dynamically binds EvaluatePayloadHotPatch onto evaluate_payload until
+// dynamically binds EvaluatePayloadHotPatch onto EvaluatePayload until
 // SIGINT or SIGTERM.
 //
 // snippet main.go:run

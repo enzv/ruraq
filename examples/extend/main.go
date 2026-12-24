@@ -50,7 +50,7 @@ func run(ctx context.Context, ifaceName string, enableHotPatch bool) error {
 			return fmt.Errorf("load plugin spec: %w", err)
 		}
 		spec.Programs["EvaluatePayloadHotPatch"].AttachTarget = base.InspectL4L7
-		spec.Programs["EvaluatePayloadHotPatch"].AttachTo = "evaluate_payload"
+		spec.Programs["EvaluatePayloadHotPatch"].AttachTo = "EvaluatePayload"
 
 		var ext plugin.BPFObjects
 		if err := spec.LoadAndAssign(&ext, &ebpf.CollectionOptions{}); err != nil {
@@ -58,12 +58,12 @@ func run(ctx context.Context, ifaceName string, enableHotPatch bool) error {
 		}
 		defer func() { _ = ext.Close() }()
 
-		freplaceLink, err := link.AttachFreplace(base.InspectL4L7, "evaluate_payload", ext.EvaluatePayloadHotPatch)
+		freplaceLink, err := link.AttachFreplace(base.InspectL4L7, "EvaluatePayload", ext.EvaluatePayloadHotPatch)
 		if err != nil {
 			return fmt.Errorf("attach freplace: %w", err)
 		}
 		defer func() { _ = freplaceLink.Close() }()
-		fmt.Println("freplace active: evaluate_payload hot-patched live (Ctrl+C to revert)")
+		fmt.Println("freplace active: EvaluatePayload hot-patched live (Ctrl+C to revert)")
 	}
 
 	<-ctx.Done()
@@ -72,7 +72,7 @@ func run(ctx context.Context, ifaceName string, enableHotPatch bool) error {
 
 func main() {
 	iface := flag.String("iface", "", "optional network interface to attach XDP pipeline")
-	hotPatch := flag.Bool("hot-patch", true, "attach freplace signature hot-patch onto evaluate_payload")
+	hotPatch := flag.Bool("hot-patch", true, "attach freplace signature hot-patch onto EvaluatePayload")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
