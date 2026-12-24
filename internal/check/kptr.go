@@ -470,10 +470,7 @@ func isObjectReaderAt(callee objectCallee, packagePath string) bool {
 		return false
 	}
 	receiver := callee.Signature.Recv().Type()
-	if isContextType(receiver, packagePath, "fragmentReader") {
-		return true
-	}
-	if !isKernelFilePointerType(receiver, packagePath) {
+	if !isContextType(receiver, packagePath, "XDP") && !isKernelFilePointerType(receiver, packagePath) {
 		return false
 	}
 	sig := callee.Signature
@@ -500,16 +497,8 @@ func isObjectBinaryFile(callee objectCallee, packagePath string) bool {
 	return ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "BinaryParameters"
 }
 
-func isObjectFragmentReader(callee objectCallee, packagePath string) bool {
-	if callee.Name != "Packet" || callee.PkgPath != packagePath || callee.Signature == nil || callee.Signature.Recv() == nil ||
-		callee.Signature.Params().Len() != 0 || callee.Signature.Results().Len() != 1 || !isIOReaderAtType(callee.Signature.Results().At(0).Type()) {
-		return false
-	}
-	return isContextType(callee.Signature.Recv().Type(), packagePath, "XDP")
-}
-
 func isObjectFileReaderIntrinsic(callee objectCallee, packagePath string) bool {
-	return isObjectBinaryFile(callee, packagePath) || isObjectFragmentReader(callee, packagePath) || isObjectReaderAt(callee, packagePath)
+	return isObjectBinaryFile(callee, packagePath) || isObjectReaderAt(callee, packagePath)
 }
 
 func objectConcreteValueType(module *ModuleIR, function *FunctionIR, id ValueID) types.Type {
@@ -653,17 +642,13 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 			}
 			if call.Call.IsInvoke && call.Call.Method != nil && call.Call.Method.Name() == "ReadAt" && isObjectReaderAt(callee, packagePath) {
 				kfunc := "bpf_dynptr_from_file"
-				if callee.Signature != nil && callee.Signature.Recv() != nil && isContextType(callee.Signature.Recv().Type(), packagePath, "fragmentReader") {
+				if callee.Signature != nil && callee.Signature.Recv() != nil && isContextType(callee.Signature.Recv().Type(), packagePath, "XDP") {
 					kfunc = "bpf_dynptr_from_xdp"
 					compilation.HasFragmentReader = true
 				} else {
 					compilation.HasFileReader = true
 				}
 				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectFileReadAt, Kfunc: kfunc})
-				continue
-			}
-			if isObjectFragmentReader(callee, packagePath) {
-				recordDynamicObjectCall(plan, call, dynamicObjectCall{Kind: dynamicObjectFragmentReader})
 				continue
 			}
 			if isObjectBinaryFile(callee, packagePath) {
@@ -673,7 +658,7 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 			}
 			if isObjectReaderAt(callee, packagePath) {
 				kfunc := "bpf_dynptr_from_file"
-				if callee.Signature.Recv() != nil && isContextType(callee.Signature.Recv().Type(), packagePath, "fragmentReader") {
+				if callee.Signature.Recv() != nil && isContextType(callee.Signature.Recv().Type(), packagePath, "XDP") {
 					kfunc = "bpf_dynptr_from_xdp"
 					compilation.HasFragmentReader = true
 				} else {
@@ -1506,6 +1491,12 @@ func validateDynamicObjectUse(function *FunctionIR, plan *objectOwnershipFunctio
 				return nil
 			}
 		}
+		if instruction.Call != nil && len(instruction.Call.Args) == 1 &&
+			dynamicObjectOrigin(function, instruction.Call.Args[0], plan) == allocation {
+			if name := callTargetName(instruction.Call); name == "Comm" || name == "Registers" {
+				return nil
+			}
+		}
 	case IROpDefer:
 		if deferred, ok := plan.DeferredRelease(instruction); ok && deferred.Origin == allocation {
 			return nil
@@ -1743,6 +1734,11 @@ func validateDynamicObjectFlow(function *FunctionIR, plan *objectOwnershipFuncti
 						continue
 					}
 					if state != objectLifeOwned && state != objectLifeDeferred {
+						return dynamicObjectSourceError(function, instruction.Position, "owned object dereference requires a preceding non-nil check and a live ownership reference")
+					}
+				case IROpCall:
+					if name := callTargetName(instruction.Call); (name == "Comm" || name == "Registers") &&
+						state != objectLifeOwned && state != objectLifeDeferred {
 						return dynamicObjectSourceError(function, instruction.Position, "owned object dereference requires a preceding non-nil check and a live ownership reference")
 					}
 				}

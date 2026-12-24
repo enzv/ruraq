@@ -6,6 +6,7 @@ package main
 //go:generate go tool ruraq build
 
 import (
+	"os"
 	"syscall"
 
 	"ruraq.dev"
@@ -41,7 +42,7 @@ var (
 
 // Publish allocates a multi-page Arena scratchpad, acquires a reference to the
 // current task, computes a batch checksum, and records the result.
-func Publish(sc *ruraq.Syscall) error {
+func Publish(_ *ruraq.Syscall) error {
 	batch := scratch.AllocPages[ScratchBatch](2)
 	if batch == nil {
 		return syscall.ENOMEM
@@ -58,11 +59,11 @@ func Publish(sc *ruraq.Syscall) error {
 	batch.Count = batchLen
 	scratch.Free(batch)
 
-	task := sc.Task().Acquire()
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return syscall.EIO
 	}
-	pid := uint32(task.PID)
+	pid := uint32(os.Getpid())
 	_ = task.Close()
 
 	runs := reports[0].Runs

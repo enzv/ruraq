@@ -1310,16 +1310,10 @@ func TestCompileRawTracepointRejectsUnsupportedContracts(t *testing.T) {
 		want    string
 	}{
 		{
-			name:    "different target",
-			entry:   "TracepointSyscallNumber",
-			section: "raw_tp/sys_exit",
-			want:    "raw_tp/sys_exit",
-		},
-		{
 			name:    "unproven receiver",
 			entry:   "TracepointUnprovenRawContext",
 			section: "raw_tp/sys_enter",
-			want:    "SyscallNumber requires the entry RawTracepoint",
+			want:    "Arg requires the entry RawTracepoint",
 		},
 		{
 			name:  "forwarded context",
@@ -1329,7 +1323,7 @@ func TestCompileRawTracepointRejectsUnsupportedContracts(t *testing.T) {
 		{
 			name:  "tracepoint context",
 			entry: "TracepointProcessEvent",
-			want:  "uses *ruraq.Tracepoint (tracepoint), not requested program type RawTracepoint",
+			want:  "raw tracepoint entry must be func(*ruraq.RawTracepoint)",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1431,7 +1425,7 @@ func TestKernel_Hooks_WritableRawTracepoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run(40 + (os.Getpid() & 7))
+	run(0)
 	if err := attachment.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -3895,7 +3889,6 @@ func TestPacketReadOnly(t *testing.T) {
 		{"ReadOnlySocketFilter", "socket", ebpf.SocketFilter},
 		{"ReadOnlyCgroupSKBIngress", "cgroup_skb/ingress", ebpf.CGroupSKB},
 		{"ReadOnlyFlowDissector", "flow_dissector", ebpf.FlowDissector},
-		{"ReadOnlyNetfilter", "netfilter", ebpf.Netfilter},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
 			_, err := testCompileObject("testdata/bpf_maps.go", tc.entry, tc.kind, &Options{License: "GPL", Section: tc.section, EnableCORE: true})
@@ -5547,7 +5540,16 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 	dir := writeTempRURAQModule(t, map[string]string{
 		"trampoline.go": `package testpkg
 
-import "ruraq.dev"
+import (
+	"unsafe"
+
+	"ruraq.dev"
+)
+
+type localTask struct {
+	_   ruraq.KernelType ` + "`btf:\"task_struct\"`" + `
+	PID int32            ` + "`btf:\"pid\"`" + `
+}
 
 var Sums [4]uint64
 var PIDs [4]int32
@@ -5573,7 +5575,7 @@ func ObserveFixedAndVariadic(first uint64, rest ...uint64) {
 //ruraq:section fentry/wake_task
 func ObserveTask(task *ruraq.Task) {
 	if task != nil {
-		PIDs[0] = task.PID
+		PIDs[0] = (*localTask)(unsafe.Pointer(task)).PID
 	}
 }
 `,
@@ -18240,7 +18242,7 @@ func TestKernel_Objects_TaskOwnership(t *testing.T) {
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	want := uint32(unix.Gettid())
+	want := uint32(os.Getpid())
 	result, err := kernelSyscallProgramRun(t, collection.Programs[entry])
 	if err != nil || result != 0 {
 		t.Fatalf("task program = (%d, %v)", int32(result), err)
@@ -27455,5 +27457,131 @@ func TestKernel_Unwind_RecoverClosedChannelSend(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("packet result = %d, want %d from native Go send-to-closed panic recovery", got, want)
+	}
+}
+
+func TestPublicAPISurfaceInvariants(t *testing.T) {
+	t.Parallel()
+	cfg := &packages.Config{
+		Dir:  "..",
+		Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesInfo,
+	}
+	pkgs, err := packages.Load(cfg, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("packages.Load(ruraq.dev): %v", err)
+	}
+	if len(pkgs) != 1 || pkgs[0].Types == nil {
+		t.Fatalf("loaded %d packages, want 1 typed package", len(pkgs))
+	}
+	pkg := pkgs[0].Types
+	scope := pkg.Scope()
+
+	retiredMethods := map[string]bool{
+		"SocketType":         true,
+		"OptVal":             true,
+		"OptLen":             true,
+		"SetOptVal":          true,
+		"Packet":             true,
+		"PacketLen":          true,
+		"SetIPv4Flow":        true,
+		"SyscallNumber":      true,
+		"SyscallResult":      true,
+		"SetStatus":          true,
+		"InstructionPointer": true,
+	}
+	opaqueTypes := map[string]bool{
+		"Task":             true,
+		"Socket":           true,
+		"BinaryParameters": true,
+	}
+	zeroMethodTypes := map[string]bool{
+		"Socket":     true,
+		"Tracepoint": true,
+		"Tracing":    true,
+		"Syscall":    true,
+	}
+
+	ioPkgs, err := packages.Load(&packages.Config{Mode: packages.NeedTypes}, "io")
+	if err != nil || len(ioPkgs) != 1 || ioPkgs[0].Types == nil {
+		t.Fatalf("load io package: %v", err)
+	}
+	readerAtObj := ioPkgs[0].Types.Scope().Lookup("ReaderAt")
+	if readerAtObj == nil {
+		t.Fatal("io.ReaderAt not found")
+	}
+	readerAtIface := readerAtObj.Type().Underlying().(*types.Interface)
+
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		tn, ok := obj.(*types.TypeName)
+		if !ok || !tn.Exported() {
+			continue
+		}
+		named, ok := tn.Type().(*types.Named)
+		if !ok {
+			continue
+		}
+		if st, ok := named.Underlying().(*types.Struct); ok {
+			// 1. No exported fields promoted from unexported embedded structs.
+			for field := range st.Fields() {
+				if field.Embedded() && !field.Exported() {
+					if embStruct, ok := field.Type().Underlying().(*types.Struct); ok {
+						for ef := range embStruct.Fields() {
+							if ef.Exported() {
+								t.Errorf("exported struct %s embeds unexported %s containing exported field %s", name, field.Name(), ef.Name())
+							}
+						}
+					}
+				}
+				// 2. Opaque kernel handles must expose zero exported fields.
+				if opaqueTypes[name] && field.Exported() {
+					t.Errorf("opaque handle %s exposes exported field %s", name, field.Name())
+				}
+			}
+		}
+
+		// 3. No retired methods on any exported type (value or pointer method set).
+		mset := types.NewMethodSet(types.NewPointer(named))
+		for sel := range mset.Methods() {
+			mname := sel.Obj().Name()
+			if retiredMethods[mname] {
+				t.Errorf("type *%s still exports retired method %s", name, mname)
+			}
+		}
+
+		// 4. Zero-method handle/context types.
+		if zeroMethodTypes[name] && mset.Len() != 0 {
+			var methods []string
+			for sel := range mset.Methods() {
+				methods = append(methods, sel.Obj().Name())
+			}
+			t.Errorf("type *%s must have zero exported methods, got %v", name, methods)
+		}
+	}
+
+	// 5. XDP, Netfilter, and BinaryParameters must satisfy io.ReaderAt.
+	for _, name := range []string{"XDP", "Netfilter", "BinaryParameters"} {
+		obj := scope.Lookup(name)
+		if obj == nil {
+			t.Errorf("missing exported type %s", name)
+			continue
+		}
+		if !types.Implements(types.NewPointer(obj.Type()), readerAtIface) {
+			t.Errorf("*%s does not implement io.ReaderAt", name)
+		}
+	}
+
+	// 6. CurrentTask() *Task must be exported at package level.
+	ct := scope.Lookup("CurrentTask")
+	if ct == nil {
+		t.Errorf("missing exported function CurrentTask() *Task")
+	} else if fn, ok := ct.(*types.Func); !ok {
+		t.Errorf("CurrentTask is not a function")
+	} else {
+		sig := fn.Signature()
+		taskObj := scope.Lookup("Task")
+		if sig.Params().Len() != 0 || sig.Results().Len() != 1 || taskObj == nil || !types.Identical(sig.Results().At(0).Type(), types.NewPointer(taskObj.Type())) {
+			t.Errorf("CurrentTask signature = %s, want func() *Task", sig)
+		}
 	}
 }

@@ -525,9 +525,25 @@ type compileResult struct {
 	slogSites       []SlogSite
 }
 
-func compileBTFTypes(dynamicObjects *dynamicObjectCompilation, arena *arenaCompilation, async *asyncCompilation, channels *channelCompilation) []btf.Type {
+func skbDynptrBTF() *btf.Func {
+	return &btf.Func{Name: "bpf_dynptr_from_skb", Linkage: btf.ExternFunc, Type: &btf.FuncProto{
+		Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+		Params: []btf.FuncParam{
+			{Name: "s", Type: &btf.Pointer{Target: &btf.Struct{Name: "__sk_buff"}}},
+			{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
+			{Name: "ptr__uninit", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr"}}},
+		}}}
+}
+
+func compileBTFTypes(dynamicObjects *dynamicObjectCompilation, arena *arenaCompilation, async *asyncCompilation, channels *channelCompilation, instructions asm.Instructions) []btf.Type {
 	types := asyncKfuncBTFTypes(async)
 	types = append(types, channelKfuncBTFTypes(channels)...)
+	for _, kfunc := range obj.ReferencedKfuncNames(instructions) {
+		if kfunc == "bpf_dynptr_from_skb" {
+			types = append(types, skbDynptrBTF())
+			break
+		}
+	}
 	if dynamicObjects != nil {
 		types = append(types, dynamicObjectKfuncBTFTypes()...)
 		if dynamicObjects.HasTaskOwnership {
@@ -1564,7 +1580,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		backendMetrics:  measuredBackendMetrics,
 		includeBTF:      includeBTF || implicitBTF,
 		coreRelocations: allCoreRelocations,
-		btfTypes:        compileBTFTypes(dynamicObjects, arena, async, channels),
+		btfTypes:        compileBTFTypes(dynamicObjects, arena, async, channels, instructions),
 		btfSources:      btfSources,
 		async:           async,
 		moduleIR:        moduleIR,
@@ -1590,6 +1606,15 @@ func inferXDPFragmentContract(contract *programContract, module *ModuleIR, fset 
 				}
 				if xdpFragmentReaderIR(instruction.Call.StaticCallee) || xdpFragmentReaderExternal(instruction.Call.StaticExt) {
 					usesFragments = true
+					break
+				}
+				for _, target := range instruction.Call.ExternalTargets {
+					if xdpFragmentReaderExternal(target) {
+						usesFragments = true
+						break
+					}
+				}
+				if usesFragments {
 					break
 				}
 			}
@@ -1619,7 +1644,7 @@ func inferXDPFragmentContract(contract *programContract, module *ModuleIR, fset 
 		return nil
 	}
 	if contract.explicitUserSection && (contract.section == "xdp" || contract.section == "xdp/devmap" || contract.section == "xdp/cpumap") {
-		return wrapSourceError(fset, pos, FormatError("explicit //ruraq:section %s conflicts with nonlinear Packet() access; remove the directive or use the matching xdp.frags section", contract.section))
+		return wrapSourceError(fset, pos, FormatError("explicit //ruraq:section %s conflicts with nonlinear ReadAt access; remove the directive or use the matching xdp.frags section", contract.section))
 	}
 	resolved, ok := contractByID(target)
 	if !ok {
@@ -1644,14 +1669,17 @@ func xdpFragmentReaderExternal(function *ExternalFunc) bool {
 	return xdpFragmentReaderSignature(function.Name, function.PkgPath, function.Signature, function.Object)
 }
 
-func xdpFragmentReaderSignature(name, packagePath string, signature *types.Signature, object *types.Func) bool {
-	if name != "Packet" || signature == nil || signature.Recv() == nil || signature.Results().Len() != 1 || !isIOReaderAtType(signature.Results().At(0).Type()) || !isContextType(signature.Recv().Type(), packagePath, "XDP") {
+func xdpFragmentReaderSignature(name, packagePath string, signature *types.Signature, _ *types.Func) bool {
+	if name != "ReadAt" || signature == nil || signature.Recv() == nil ||
+		signature.Params().Len() != 2 || signature.Results().Len() != 2 ||
+		!isContextType(signature.Recv().Type(), packagePath, "XDP") {
 		return false
 	}
-	if object == nil || object.Pkg() == nil {
-		return false
-	}
-	return object.Pkg().Scope().Lookup("fragmentReader") != nil
+	buffer, ok := types.Unalias(signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buffer.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Typ[types.Int]) &&
+		isErrorType(signature.Results().At(1).Type())
 }
 
 // PackageObject is an ELF object compiled from one or more supported package entries.
@@ -1690,6 +1718,7 @@ var extraStandardELFSections = map[string]bool{
 }
 
 var extraStandardELFPrefixes = []string{
+	"raw_tp/",
 	"raw_tp.w/",
 	"struct_ops/",
 	"struct_ops.s/",
@@ -1744,8 +1773,6 @@ func isStandardELFSection(section string) bool {
 	return false
 }
 
-const rawSysEnterTarget = "sys_enter"
-
 type contractID uint16
 
 const (
@@ -1764,8 +1791,6 @@ const (
 	contractUprobeMulti
 	contractUretprobeMulti
 	contractRawTracepoint
-	contractRawSysEnter
-	contractRawSysExit
 	contractRawTracepointWritable
 	contractRawTestFinish
 	contractXDP
@@ -2008,8 +2033,6 @@ type programContract struct {
 	btfProto            *btf.FuncProto
 	entryABI            []types.BasicKind
 	abiPlan             *entryABIPlan
-	rawScalar           string
-	rawSlot             uint8
 	contextBTF          string
 	contextFields       []contextFieldRead
 }
@@ -2083,9 +2106,7 @@ func ProgramContracts() []map[string]any {
 }
 
 func programContracts() []programContract {
-	ptRegsIP := []contextFieldRead{{Method: "InstructionPointer", Member: "ip", Size: asm.DWord}}
 	ptRegsRet := []contextFieldRead{
-		{Method: "InstructionPointer", Member: "ip", Size: asm.DWord},
 		{Method: "ReturnValue", Member: "ax", Size: asm.DWord},
 	}
 	return []programContract{
@@ -2132,7 +2153,6 @@ func programContracts() []programContract {
 			preserveContext: true,
 			target:          targetIdentity{kind: targetKprobe, runtimeBound: true},
 			contextBTF:      "bpf_user_pt_regs_t",
-			contextFields:   ptRegsIP,
 		},
 		{
 			id:              contractKretprobe,
@@ -2166,7 +2186,6 @@ func programContracts() []programContract {
 			preserveContext: true,
 			explicitSection: true,
 			contextBTF:      "bpf_user_pt_regs_t",
-			contextFields:   ptRegsIP,
 		},
 		{
 			id:              contractUretprobe,
@@ -2186,31 +2205,6 @@ func programContracts() []programContract {
 			contextFields:   ptRegsRet,
 		},
 		{
-			id:              contractRawSysEnter,
-			kind:            ebpf.RawTracepoint,
-			name:            "raw_tracepoint",
-			context:         "RawTracepoint",
-			contextClass:    contextRawTracepoint,
-			result:          types.Int32,
-			returns:         returnAny,
-			bindingMode:     "closed",
-			section:         "raw_tp/" + rawSysEnterTarget,
-			attachTo:        rawSysEnterTarget,
-			rawScalar:       "SyscallNumber",
-			rawSlot:         1,
-			entryLabel:      "raw tracepoint",
-			opaqueContext:   true,
-			preserveContext: true,
-			explicitSection: true,
-		},
-		{
-			id: contractRawSysExit, kind: ebpf.RawTracepoint, name: "raw_tracepoint", context: "RawTracepoint",
-			contextClass: contextRawTracepoint, result: types.Int32, returns: returnAny, bindingMode: "closed",
-			section: "raw_tp/sys_exit", attachTo: "sys_exit",
-			rawScalar: "SyscallResult", rawSlot: 1, entryLabel: "raw tracepoint",
-			opaqueContext: true, preserveContext: true, explicitSection: true,
-		},
-		{
 			id: contractRawTracepoint, kind: ebpf.RawTracepoint, name: "raw_tracepoint", context: "RawTracepoint",
 			contextClass: contextRawTracepoint, result: types.Int32, returns: returnAny, bindingMode: "runtime",
 			section: "raw_tp", entryLabel: "raw tracepoint", opaqueContext: true, preserveContext: true,
@@ -2220,7 +2214,7 @@ func programContracts() []programContract {
 			id: contractRawTestFinish, kind: ebpf.RawTracepointWritable, name: "raw_tracepoint_writable", context: "RawTracepoint",
 			contextClass: contextRawTracepointWritable, result: types.Int32, returns: returnAny, bindingMode: "closed",
 			section: "raw_tp.w/bpf_test_finish", attachTo: "bpf_test_finish",
-			rawScalar: "SetStatus", rawSlot: 0, entryLabel: "writable raw tracepoint",
+			entryLabel: "writable raw tracepoint",
 			opaqueContext: true, preserveContext: true, explicitSection: true,
 		},
 		{
@@ -3258,12 +3252,6 @@ func sectionDirectiveContract(section string, function *types.Func) (programCont
 		contract.section, contract.attachTo = section, event
 		contract.bindingMode = "static"
 		contract.target = targetIdentity{kind: targetRawTracepoint, name: event}
-		switch event {
-		case "sys_enter":
-			contract.id, contract.rawScalar, contract.rawSlot = contractRawSysEnter, "SyscallNumber", 1
-		case "sys_exit":
-			contract.id, contract.rawScalar, contract.rawSlot = contractRawSysExit, "SyscallResult", 1
-		}
 		return contract, nil, nil
 	}
 	if strings.HasPrefix(section, "raw_tp.w/") {
@@ -3920,6 +3908,22 @@ func (contract *programContract) resolveBTFContextABI() error {
 			return FormatError("ruraq: BTF context %s.%s offset %d bits is outside the aligned BPF load range", contract.contextBTF, read.Member, member.Offset)
 		}
 		reads[index].Offset = int16(offset)
+	}
+	if contract.contextBTF == "bpf_user_pt_regs_t" {
+		for _, member := range context.Members {
+			integer, ok := btf.UnderlyingType(member.Type).(*btf.Int)
+			if !ok || integer.Encoding != btf.Unsigned || integer.Size != 8 || member.BitfieldSize != 0 {
+				continue
+			}
+			offset := member.Offset.Bytes()
+			if member.Offset%btf.Bits(64) != 0 || offset > math.MaxInt16 || offset > context.Size || 8 > context.Size-offset {
+				continue
+			}
+			if slices.ContainsFunc(reads, func(r contextFieldRead) bool { return r.Member == member.Name }) {
+				continue
+			}
+			reads = append(reads, contextFieldRead{Member: member.Name, Offset: int16(offset), Size: asm.DWord})
+		}
 	}
 	contract.contextFields = reads
 	return nil
@@ -5623,8 +5627,6 @@ const maxScratchpadValueSize = check.MaxScratchpadValueSize
 
 func isGlobalDataSection(name string) bool { return mir.IsGlobalDataSection(name) }
 
-func isIOReaderAtType(typ types.Type) bool { return mir.IsIOReaderAtType(typ) }
-
 func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringEntry, bool) {
 	return mir.RodataStringGlobalForValue(fn, val, globals)
 }
@@ -5991,10 +5993,10 @@ func isKnownNonRetainingIntrinsic(packagePath string, call *CallCommonIR, callee
 		return true
 	}
 	switch callee.Name {
-	case "Bytes", "String", "Packet", "PacketLen", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetOptVal", "SetRetVal",
+	case "Bytes", "String", "ReadAt", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetBytes", "SetRetVal",
 		"ReportCongestion", "BypassCap",
-		"CurrentCPU", "CurrentComm", "Task", "Registers", "Family", "Protocol", "SocketType",
-		"LocalPort", "RemotePort", "Operation", "SyscallNumber", "SyscallResult", "FieldExists", "SetIPv4Flow",
+		"CurrentCPU", "CurrentTask", "Comm", "Task", "Registers", "Family", "Protocol", "Type",
+		"LocalPort", "RemotePort", "Operation", "Arg", "FieldExists", "SetFlow",
 		"Acquire", "Close", "Alloc", "AllocPages", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":
 		return true
 	}
@@ -6035,6 +6037,12 @@ func checkEscapeHooks() check.EscapeHooks {
 				return false
 			}
 			if _, ok := syncAtomicOperationObject(ext.Object); ok {
+				return true
+			}
+			if ext.PkgPath == packagePath && ext.Name == "ReadAt" {
+				return true
+			}
+			if ext.PkgPath == "sync" && (ext.Name == "Lock" || ext.Name == "Unlock") {
 				return true
 			}
 			return isKernelSocketWriteExternalIR(ext, packagePath)
@@ -6452,8 +6460,6 @@ func toContractView(c programContract) check.ContractView {
 		TargetName:      c.target.name,
 		Flags:           c.flags,
 		PreserveContext: c.preserveContext,
-		RawScalar:       c.rawScalar,
-		RawSlot:         c.rawSlot,
 		Observes:        c.observes(),
 		ReturnsErrno:    c.returnsErrno(),
 		HasEntryABI:     c.entryABI != nil,

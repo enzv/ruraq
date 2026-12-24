@@ -41,7 +41,7 @@ func OnSysEnter(rt *ruraq.RawTracepoint) {
 	case events <- SyscallRecord{
 		PID:    pid,
 		Kind:   1,
-		Number: rt.SyscallNumber(),
+		Number: int64(rt.Arg(1)),
 	}:
 	default:
 	}
@@ -57,7 +57,7 @@ func OnSysExit(rt *ruraq.RawTracepoint) {
 	case events <- SyscallRecord{
 		PID:    pid,
 		Kind:   2,
-		Result: rt.SyscallResult(),
+		Result: int64(rt.Arg(1)),
 	}:
 	default:
 	}

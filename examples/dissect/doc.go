@@ -21,7 +21,7 @@
 //
 // Dissect validates Ethernet, IPv4, and UDP headers with bytes.Equal,
 // checks the source IP against knownSources, and populates the kernel
-// flow keys via SetIPv4Flow.
+// flow keys via SetFlow.
 //
 // snippet dissect.go:Dissect
 //

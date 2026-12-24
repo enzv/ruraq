@@ -106,6 +106,20 @@ func (b *backend) lowerKernelFieldReadIR(load, field *InstructionIR, access kern
 	if load == nil || field == nil || len(field.Args) == 0 || b.loadIR(field.Args[0], asm.R1) != nil {
 		return
 	}
+	if !b.coreEnabled && len(access.steps) == 1 && access.steps[0].root == registersProjection.Root {
+		if idx, err := strconv.Atoi(strings.TrimPrefix(access.steps[0].accessor, "0:")); err == nil &&
+			idx >= 0 && idx < len(registersProjection.Root.Members) {
+			memberName := registersProjection.Root.Members[idx].Name
+			for _, cf := range b.contract.ContextFields {
+				if cf.Member == memberName {
+					b.emit(asm.LoadMem(asm.R0, asm.R1, cf.Offset, access.size))
+					b.normalize(asm.R0, load.Type)
+					_ = b.storeIR(load.ID, asm.R0)
+					return
+				}
+			}
+		}
+	}
 	var nilLabel, doneLabel string
 	for index, step := range access.steps {
 		label := b.newLabel("core_field_offset")

@@ -152,6 +152,6 @@ linters:
         linters:
           - errcheck
           - gosec
-      - path: ^(prog|types)\.go$
+      - path: ^(socket|kernel)\.go$
         linters:
           - unused

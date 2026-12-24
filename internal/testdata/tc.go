@@ -5,6 +5,7 @@ package fixtures
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 
 	"golang.org/x/sys/unix"
@@ -25,8 +26,11 @@ func SocketFilterByte(ctx *ruraq.SocketFilter) int {
 
 func NetfilterPacketPolicy(ctx *ruraq.Netfilter) ruraq.Verdict {
 	// An IPv4 UDP packet with a seven-byte payload carries 35 bytes at LOCAL_OUT.
-	if ctx.PacketLen() == 35 {
-		return ruraq.Drop
+	var buf [36]byte
+	if _, err := ctx.ReadAt(buf[:35], 0); err == nil {
+		if _, err := ctx.ReadAt(buf[:], 0); err != nil {
+			return ruraq.Drop
+		}
 	}
 	return ruraq.Pass
 }
@@ -75,7 +79,7 @@ func CgroupSysctlPolicy(ctx *ruraq.Sysctl) bool {
 
 //ruraq:section cgroup/sock_create
 func CgroupSocketPolicy(ctx *ruraq.Sock) bool {
-	if ctx.SocketType() == unix.SOCK_DGRAM {
+	if ctx.Type() == unix.SOCK_DGRAM {
 		return false
 	}
 	return true
@@ -162,7 +166,7 @@ func SelectFlowDissector(ctx *ruraq.FlowDissector) bool {
 	dstPort := uint16(pkt[36])<<8 | uint16(pkt[37])
 	src := netip.AddrPortFrom(netip.AddrFrom4(srcIP), srcPort)
 	dst := netip.AddrPortFrom(netip.AddrFrom4(dstIP), dstPort)
-	ctx.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
+	ctx.SetFlow(34, unix.IPPROTO_UDP, src, dst)
 	return true
 }
 
@@ -203,7 +207,7 @@ func TCDNAT(ctx *ruraq.TC) ruraq.Verdict {
 	sum = (sum & 0xffff) + (sum >> 16)
 	sum = (sum & 0xffff) + (sum >> 16)
 	binary.LittleEndian.PutUint16(pkt[24:], ^uint16(sum))
-	return ctx.Redirect(1)
+	return ctx.Redirect(net.Interface{Index: 1})
 }
 
 func TCReverseNAT(ctx *ruraq.TC) ruraq.Verdict {

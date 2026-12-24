@@ -879,27 +879,44 @@ var (
 		GoName: "Task",
 		Root: &btf.Struct{
 			Name: "task_struct",
-			Size: 8,
+			Size: 16,
 			Members: []btf.Member{
-				{Name: "pid", Type: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}},
-				{Name: "tgid", Type: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}, Offset: 32},
+				{Name: "comm", Type: &btf.Array{
+					Index:  &btf.Int{Name: "__ARRAY_SIZE_TYPE__", Size: 4},
+					Type:   &btf.Int{Name: "char", Size: 1, Encoding: btf.Signed},
+					Nelems: 16,
+				}},
 			},
 		},
-		Fields: map[string]string{"PID": "pid", "TGID": "tgid"},
 	}
 	RegistersProjection = KernelProjection{
 		GoName: "PtraceRegs",
 		Root: &btf.Struct{
 			Name: "pt_regs",
-			Size: 8,
+			Size: 88,
 			Members: []btf.Member{
 				{Name: "ip", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}},
+				{Name: "ax", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 64},
+				{Name: "orig_ax", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 128},
+				{Name: "di", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 192},
+				{Name: "si", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 256},
+				{Name: "dx", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 320},
+				{Name: "cx", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 384},
+				{Name: "r8", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 448},
+				{Name: "r9", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 512},
+				{Name: "sp", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 576},
+				{Name: "bp", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 640},
 			},
 		},
-		Fields: map[string]string{"Rip": "ip", "Pc": "ip"},
+		Fields: map[string]string{
+			"Rip": "ip", "Pc": "ip",
+			"Rax": "ax", "Orig_rax": "orig_ax",
+			"Rdi": "di", "Rsi": "si", "Rdx": "dx", "Rcx": "cx",
+			"R8": "r8", "R9": "r9", "Rsp": "sp", "Rbp": "bp",
+		},
 	}
 	NetfilterPacketProjection = KernelProjection{
-		GoName: "netfilterPacket",
+		GoName: "Netfilter",
 		Root: &btf.Struct{
 			Name: "sk_buff",
 			Size: 16,
@@ -909,7 +926,6 @@ var (
 				{Name: "data", Offset: 64, Type: &btf.Pointer{Target: &btf.Int{Name: "unsigned char", Size: 1}}},
 			},
 		},
-		Fields: map[string]string{"Length": "len"},
 	}
 	NetfilterContextBTF = &btf.Struct{
 		Name: "bpf_nf_ctx",
@@ -1130,7 +1146,19 @@ func matchesKernelProjectionMember(local, target btf.Type) bool {
 	switch want := local.(type) {
 	case *btf.Int:
 		got, ok := btf.As[*btf.Int](target)
-		return ok && got.Size == want.Size && got.Encoding == want.Encoding
+		if !ok || got.Size != want.Size {
+			return false
+		}
+		if got.Encoding == want.Encoding {
+			return true
+		}
+		if want.Size == 1 && (want.Name == "char" || got.Name == "char") {
+			return true
+		}
+		return false
+	case *btf.Array:
+		got, ok := btf.As[*btf.Array](target)
+		return ok && got.Nelems == want.Nelems && matchesKernelProjectionMember(want.Type, got.Type)
 	case *btf.Pointer:
 		got, ok := btf.As[*btf.Pointer](target)
 		if !ok {

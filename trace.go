@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Ruraq
+
+package ruraq
+
+import "golang.org/x/sys/unix"
+
+// Tracing is an optional first parameter for BTF-based tracing programs
+// (fentry, fexit, btftracepoint, fmodret, lsm) when the program needs the raw
+// trampoline context pointer for a context-taking intrinsic.
+type Tracing struct{ _ opaque[Tracing] }
+
+// Tracepoint identifies the context parameter of a tracepoint program.
+// Its fields are not accessible in v1.
+type Tracepoint struct{ _ opaque[Tracepoint] }
+
+// RawTracepoint identifies a non-sleepable Linux raw tracepoint context.
+// The selected event determines which arguments are available.
+type RawTracepoint struct{ _ opaque[RawTracepoint] }
+
+// Arg returns the i-th 64-bit raw tracepoint argument from
+// bpf_raw_tracepoint_args.args[i]. i must be a non-negative compile-time
+// constant. It panics when called as an ordinary Go method.
+func (*RawTracepoint) Arg(i int) uint64 {
+	panic(errIntrinsic)
+}
+
+// Probe is the entry context of a kernel or user probe.
+// CompileOptions.KernelBTF supplies the target register layout.
+type Probe struct{ _ opaque[Probe] }
+
+// Registers returns a borrowed, read-only view of the probe's saved registers.
+// It panics when called as an ordinary Go method.
+func (*Probe) Registers() *unix.PtraceRegs {
+	panic(errIntrinsic)
+}
+
+// RetProbe is the return context of a kernel or user probe.
+type RetProbe struct{ Probe }
+
+// ReturnValue returns the captured function return register (ax on x86_64).
+func (*RetProbe) ReturnValue() uint64 {
+	panic(errIntrinsic)
+}
+
+// PerfEvent is the read-only entry context of a Linux perf event program.
+// CompileOptions.KernelBTF supplies its reference ABI.
+type PerfEvent struct{ _ opaque[PerfEvent] }
+
+// SamplePeriod returns the sample period reported by the current perf event
+// in that event's counter units. It panics when called as an ordinary Go method.
+func (*PerfEvent) SamplePeriod() uint64 {
+	panic(errIntrinsic)
+}
+
+// TaskIter identifies a Linux task iterator (iter/task) context.
+type TaskIter struct{ _ opaque[TaskIter] }
+
+// Task returns the current task_struct pointer, or nil at the terminal
+// end-of-iteration callback.
+func (*TaskIter) Task() *Task {
+	panic(errIntrinsic)
+}
+
+// Syscall identifies the opaque context parameter of a sleepable BPF
+// syscall program. The compiler does not expose fields on this context; use it
+// for programs that need a sleepable execution context and run through
+// BPF_PROG_RUN.
+type Syscall struct{ _ opaque[Syscall] }
+
+// LIRCMode2 identifies one encoded Linux LIRC_MODE2 sample.
+type LIRCMode2 struct{ _ opaque[LIRCMode2] }
+
+// Sample returns the encoded sample, including the LIRC mode and value bits.
+func (*LIRCMode2) Sample() uint32 {
+	panic(errIntrinsic)
+}
+
+// CurrentCPU returns the logical CPU identifier executing the current BPF
+// invocation via bpf_get_smp_processor_id. It panics when called as an
+// ordinary Go function.
+func CurrentCPU() uint32 {
+	panic(errIntrinsic)
+}
+
+// CurrentTask returns a trusted reference to the current task via
+// bpf_get_current_task_btf. It is only valid in task-aware hooks and panics
+// when called as an ordinary Go function.
+func CurrentTask() *Task {
+	panic(errIntrinsic)
+}
+
+// ProbeReadKernel reads a fixed-layout integer or aggregate value from kernel
+// memory address via bpf_probe_read_kernel. T must not contain pointers,
+// strings, slices, or booleans. Requires a GPL-compatible license.
+func ProbeReadKernel[T any](address uintptr) (T, error) {
+	panic(errIntrinsic)
+}
+
+// ProbeReadUser reads a fixed-layout integer or aggregate value from user-space
+// memory address via bpf_probe_read_user. T must not contain pointers, strings,
+// slices, or booleans. Requires a GPL-compatible license.
+func ProbeReadUser[T any](address uintptr) (T, error) {
+	panic(errIntrinsic)
+}

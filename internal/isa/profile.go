@@ -339,6 +339,7 @@ var Current = Target{
 			asm.FnXdpAdjustTail,
 			asm.FnKptrXchg,
 			asm.FnDynptrRead,
+			asm.FnSkbLoadBytes,
 		},
 		WideImmediateLoads: true,
 		FunctionReferences: true,

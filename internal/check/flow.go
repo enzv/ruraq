@@ -248,6 +248,7 @@ const (
 var (
 	currentBPF                 = isa.Current
 	taskProjection             = obj.TaskProjection
+	registersProjection        = obj.RegistersProjection
 	kernelFileProjection       = obj.KernelFileProjection
 	binaryParametersProjection = obj.BinaryParametersProjection
 )
@@ -1802,7 +1803,7 @@ func isXDPFragmentReadAtExternal(external *ExternalFunc, packagePath string) boo
 	callee := objectCallee{
 		PkgPath: external.PkgPath, Name: external.Name, Signature: external.Signature, Object: external.Object,
 	}
-	if !isObjectReaderAt(callee, packagePath) || !isContextType(external.Signature.Recv().Type(), packagePath, "fragmentReader") {
+	if !isObjectReaderAt(callee, packagePath) || !isContextType(external.Signature.Recv().Type(), packagePath, "XDP") {
 		return false
 	}
 	buffer, ok := types.Unalias(external.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
@@ -2332,6 +2333,28 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 			setRangeIR(state, value, convertRange(rangeOfValueIR(function, instruction.Args[0], state), instruction.Type))
 			if source := function.Value(instruction.Args[0]); source != nil && (preservesMemoryRepresentation(source.Type, instruction.Type) || isUnsafePointerConversionIR(source.Type, instruction.Type)) {
 				if pointer, ok := state.Pointers[source.ID]; ok {
+					if pointer.Kind == pointerKernel && pointer.Kernel != nil && pointer.Kernel.Root != nil && isUnsafePointerType(source.Type) {
+						if rootName, ok := kernelTypeRootName(instruction.Type, packagePath); ok && rootName == pointer.Kernel.Root.Name {
+							var proj *obj.KernelProjection
+							if analysis != nil {
+								if analysis.KernelProjections == nil {
+									analysis.KernelProjections = make(map[types.Type]*obj.KernelProjection)
+								}
+								proj = analysis.KernelProjections[instruction.Type]
+							}
+							if proj == nil {
+								if built, err := obj.KernelProjectionFromGoType(instruction.Type, packagePath, sizes); err == nil {
+									proj = built
+									if analysis != nil {
+										analysis.KernelProjections[instruction.Type] = proj
+									}
+								}
+							}
+							if proj != nil {
+								pointer.Kernel = proj
+							}
+						}
+					}
 					state.Pointers[value.ID] = pointer
 					if state.NonNil[source.ID] {
 						state.NonNil[value.ID] = true

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Ruraq
+
+package ruraq
+
+import (
+	"io"
+
+	"golang.org/x/sys/unix"
+)
+
+// opaque prevents accidental conversion from struct{} or between distinct
+// opaque handle types and disables value comparison (==) at zero byte cost.
+type opaque[T any] struct{ _ [0]func(T) }
+
+// KernelType marks a struct as a partial projection of a kernel BTF type.
+// Embed it as a blank field and set its btf tag to the kernel struct name.
+// Every other field in the projection must have a btf tag naming its kernel
+// field or field path.
+type KernelType struct{ _ opaque[KernelType] }
+
+// FieldExists reports whether fieldPath exists in the target kernel's BTF for
+// the KernelType projection T. It is an eBPF compiler intrinsic and returns
+// false when called as ordinary Go code.
+func FieldExists[T any](fieldPath string) bool { return false }
+
+// Task is an opaque handle to Linux struct task_struct. References returned by
+// [CurrentTask], [TaskIter.Task], or [Task.Acquire] may be used in the current
+// BPF invocation. To read arbitrary task_struct fields via CO-RE, define a
+// local [KernelType] projection tagged with `btf:"task_struct"`.
+type Task struct{ _ opaque[Task] }
+
+// Comm returns the task's NUL-padded 16-byte command name.
+// It panics when called as an ordinary Go method.
+func (t *Task) Comm() ([16]byte, error) {
+	panic(errIntrinsic)
+}
+
+// Registers returns a borrowed, read-only view of the task's saved registers.
+// The receiver must be a trusted task reference. Registers requires a
+// GPL-compatible BPF object, CO-RE, and the bpf_task_pt_regs kernel helper.
+// It panics when called as an ordinary Go method.
+func (t *Task) Registers() *unix.PtraceRegs {
+	panic(errIntrinsic)
+}
+
+// Acquire obtains a reference that the current BPF invocation owns. The
+// receiver must be a trusted borrowed task reference. A nil result needs no
+// cleanup. A non-nil result must be released by this invocation.
+// Acquire panics when called as an ordinary Go method.
+func (t *Task) Acquire() *Task {
+	panic(errIntrinsic)
+}
+
+var _ io.Closer = (*Task)(nil)
+
+// Close releases a live non-nil reference returned by Acquire and returns nil.
+// It panics when called as an ordinary Go method.
+func (t *Task) Close() error {
+	panic(errIntrinsic)
+}
+
+// Socket is an opaque, non-allocatable kernel projection of Linux struct socket
+// used as a typed hook argument (for example in LSM socket_bind).
+type Socket struct{ _ opaque[Socket] }
+
+// BinaryParameters is a borrowed projection of Linux struct linux_binprm.
+// Its lifetime is limited to the current supported kernel invocation.
+// It implements io.ReaderAt to read bytes from the executable file.
+type BinaryParameters struct{ _ opaque[BinaryParameters] }
+
+var _ io.ReaderAt = (*BinaryParameters)(nil)
+
+// ReadAt reads bytes from the executable file at offset off into p.
+func (b *BinaryParameters) ReadAt(p []byte, off int64) (int, error) {
+	panic(errIntrinsic)
+}
+
+type kernelFile struct{}
+
+type fileDynptr struct {
+	opaque [2]uint64
+}
+
+//ruraq:kfunc bpf_dynptr_from_file
+func fileDynptrFromFile(f *kernelFile, flags uint32, d *fileDynptr) int32 {
+	panic(errIntrinsic)
+}
+
+//ruraq:kfunc bpf_dynptr_file_discard
+func fileDynptrDiscard(d *fileDynptr) int32 {
+	panic(errIntrinsic)
+}
+
+// Arena declares a BPF_MAP_TYPE_ARENA. MaxPages is a positive compile-time
+// capacity in kernel pages. MaxPages cannot exceed 65536, which keeps the
+// address range within 4 GiB for supported kernel page sizes. MapExtra
+// optionally selects a user mapping address aligned to 64 KiB; the mapping
+// must remain within one 4 GiB address window. Arena storage is explicit
+// shared BPF memory; it is not Go-managed memory.
+//
+// The compiler currently accepts only fixed scalar, array, and struct fields
+// whose complete layout fits within one 4 KiB page. Allocate and release each
+// page allocation on every reachable path. Allocation counts must be positive
+// compile-time constants no larger than MaxPages.
+type Arena struct {
+	MaxPages uint32
+	MapExtra uint64
+}
+
+// Alloc allocates one fixed-layout value in the arena.
+func (Arena) Alloc[T any]() *T {
+	panic(errIntrinsic)
+}
+
+// AllocPages allocates a fixed number of pages from this arena. It returns nil
+// on allocation failure. The compiler verifies the constant page count,
+// nullable use, pointer bounds, and exactly-once release.
+func (Arena) AllocPages[T any](pages uint32) *T {
+	panic(errIntrinsic)
+}
+
+// Free releases an allocation returned by Alloc or AllocPages. The compiler
+// tracks its page count and rejects unproven aliases, double release, leaks,
+// and use after release.
+func (Arena) Free[T any](object *T) {
+	panic(errIntrinsic)
+}
+
+// CPUMap declares a BPF_MAP_TYPE_CPUMAP for XDP CPU redirection.
+type CPUMap struct {
+	MaxEntries uint32
+}
+
+// Redirect requests XDP redirection to the CPU entry at key via
+// bpf_redirect_map, returning fallback (Aborted, Drop, Pass, or Tx) if missing.
+func (CPUMap) Redirect(key uint32, fallback Verdict) Verdict {
+	panic(errIntrinsic)
+}
+
+// XSKMap declares a BPF_MAP_TYPE_XSKMAP for XDP AF_XDP socket redirection.
+type XSKMap struct {
+	MaxEntries uint32
+}
+
+// Redirect requests XDP redirection to the AF_XDP socket at key via
+// bpf_redirect_map, returning fallback (Aborted, Drop, Pass, or Tx) if missing.
+func (XSKMap) Redirect(key uint32, fallback Verdict) Verdict {
+	panic(errIntrinsic)
+}

@@ -62,7 +62,7 @@ func Dissect(f *ruraq.FlowDissector) bool {
 
 	src := netip.AddrPortFrom(netip.AddrFrom4(srcRaw), srcPort)
 	dst := netip.AddrPortFrom(netip.AddrFrom4(dstRaw), dstPort)
-	f.SetIPv4Flow(34, unix.IPPROTO_UDP, src, dst)
+	f.SetFlow(34, unix.IPPROTO_UDP, src, dst)
 	bump(metricParsed)
 	return true
 }

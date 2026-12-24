@@ -1139,10 +1139,6 @@ func installRURAQIntrinsicExportTypes(pkg *types.Package) {
 	if pkg.Scope().Lookup("kernelFile") == nil {
 		installReaderAtIntrinsicType(pkg, "kernelFile", nil)
 	}
-	if pkg.Scope().Lookup("fragmentReader") == nil {
-		field := types.NewVar(token.NoPos, pkg, "data", types.NewSlice(types.Typ[types.Byte]))
-		installReaderAtIntrinsicType(pkg, "fragmentReader", []*types.Var{field})
-	}
 }
 
 func installNamedMarkerType(pkg *types.Package, name string, underlying types.Type) {

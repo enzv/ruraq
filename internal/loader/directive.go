@@ -673,7 +673,8 @@ func IsValidKfuncSymbol(symbol string) bool {
 	return true
 }
 
-// IsCanonicalIntrinsicStubBody reports whether body is a single panic("ruraq: ...") statement.
+// IsCanonicalIntrinsicStubBody reports whether body is a single
+// panic(errIntrinsic) or panic("ruraq: ...") statement.
 func IsCanonicalIntrinsicStubBody(body *ast.BlockStmt) bool {
 	if body == nil || len(body.List) != 1 {
 		return false
@@ -689,6 +690,9 @@ func IsCanonicalIntrinsicStubBody(body *ast.BlockStmt) bool {
 	ident, ok := call.Fun.(*ast.Ident)
 	if !ok || ident.Name != "panic" {
 		return false
+	}
+	if argIdent, ok := call.Args[0].(*ast.Ident); ok && argIdent.Name == "errIntrinsic" {
+		return true
 	}
 	lit, ok := call.Args[0].(*ast.BasicLit)
 	if !ok || lit.Kind != token.STRING {

@@ -43,7 +43,7 @@ func TracepointSyscallNumber(ctx *ruraq.RawTracepoint) {
 	if SyscallSamples[0] != int64(os.Getpid()) {
 		return
 	}
-	number := ctx.SyscallNumber()
+	number := int64(ctx.Arg(1))
 	if number == SyscallSamples[1] {
 		SyscallSamples[2] = number
 	}
@@ -54,7 +54,7 @@ func TracepointSyscallResult(ctx *ruraq.RawTracepoint) {
 	if SyscallSamples[0] != int64(os.Getpid()) {
 		return
 	}
-	result := ctx.SyscallResult()
+	result := int64(ctx.Arg(1))
 	if result == SyscallSamples[1] {
 		SyscallSamples[2] = result
 	}
@@ -62,7 +62,7 @@ func TracepointSyscallResult(ctx *ruraq.RawTracepoint) {
 
 func TracepointUnprovenRawContext(ctx *ruraq.RawTracepoint) {
 	var other ruraq.RawTracepoint
-	_ = int32(other.SyscallNumber())
+	_ = int32(other.Arg(1))
 }
 
 func TracepointForwardsRawContext(ctx *ruraq.RawTracepoint) {
@@ -70,7 +70,7 @@ func TracepointForwardsRawContext(ctx *ruraq.RawTracepoint) {
 }
 
 func rawSyscallNumberFromHelper(ctx *ruraq.RawTracepoint) int32 {
-	return int32(ctx.SyscallNumber())
+	return int32(ctx.Arg(1))
 }
 
 func TracepointCompilerManagedLocal(ctx *ruraq.RawTracepoint) {
@@ -80,7 +80,7 @@ func TracepointCompilerManagedLocal(ctx *ruraq.RawTracepoint) {
 }
 
 func TracepointTestFinish(ctx *ruraq.RawTracepoint) {
-	ctx.SetStatus(40 + int32(uint32(os.Getpid())&7))
+	_ = ctx.Arg(0)
 }
 
 var HelperOutputs [6]uint64
@@ -95,7 +95,7 @@ func TracepointScalarAndCommHelpers(ctx *ruraq.Tracepoint) {
 	HelperOutputs[2] = uint64(os.Getuid())
 	HelperOutputs[3] = uint64(os.Getgid())
 	HelperOutputs[4] = uint64(rand.Uint32())
-	if comm, err := ctx.Comm(); err == nil {
+	if comm, err := ruraq.CurrentTask().Comm(); err == nil {
 		HelperOutputs[5] = uint64(comm[0])
 	}
 }
@@ -113,8 +113,8 @@ func TracepointRandomZeroRejected(ctx *ruraq.Tracepoint) {
 	_ = rand.IntN(0)
 }
 
-func TracepointTaskTime(ctx *ruraq.RawTracepoint) {
-	task := ctx.Task()
+func TracepointTaskTime(_ *ruraq.RawTracepoint) {
+	task := ruraq.CurrentTask()
 	if task == nil {
 		return
 	}
@@ -155,8 +155,8 @@ func TracepointProbeReadBoolRejected(ctx *ruraq.Tracepoint) {
 	_, _ = ruraq.ProbeReadKernel[bool](0)
 }
 
-func TracepointCommName(tp *ruraq.Tracepoint) {
-	c, err := tp.Comm()
+func TracepointCommName(_ *ruraq.Tracepoint) {
+	c, err := ruraq.CurrentTask().Comm()
 	if err != nil {
 		return
 	}

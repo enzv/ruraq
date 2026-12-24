@@ -10,8 +10,31 @@ import (
 	"ruraq.dev/internal"
 )
 
-// Options configures ahead-of-time eBPF compilation. License is required.
-type Options struct {
+// Verdict is the unified return verdict of packet, socket, netfilter, and
+// cgroup eBPF programs. The zero value (Drop) is fail-closed. The compiler
+// validates at compile time that every reaching Verdict is supported by the
+// enclosing hook and lowers it to that hook's Linux kernel ABI integer.
+type Verdict uint8
+
+const (
+	// Drop discards the packet or denies the operation.
+	Drop Verdict = iota
+	// Pass permits the packet or operation.
+	Pass
+	// Next continues evaluation with the next program in a TCX or netkit chain.
+	Next
+	// Tx transmits the packet back out the receiving XDP interface.
+	Tx
+	// Redirect redirects the packet to a configured target.
+	Redirect
+	// Aborted reports an XDP program error.
+	Aborted
+)
+
+const errIntrinsic = "ruraq: eBPF compiler intrinsic"
+
+// CompileOptions configures ahead-of-time eBPF compilation. License is required.
+type CompileOptions struct {
 	// Dir is the working directory used to resolve package patterns.
 	// An empty value defaults to the current directory (".").
 	Dir string
@@ -45,7 +68,7 @@ type Options struct {
 // import path to ELF bytes. An empty patterns slice selects the package in
 // opts.Dir. Callers needing *ebpf.CollectionSpec or kernel loading can pass
 // the returned bytes to ebpf.LoadCollectionSpecFromReader.
-func Compile(opts *Options, patterns ...string) (map[string][]byte, error) {
+func Compile(opts *CompileOptions, patterns ...string) (map[string][]byte, error) {
 	dir := "."
 	entry := ""
 	if opts != nil {
@@ -65,7 +88,7 @@ func Compile(opts *Options, patterns ...string) (map[string][]byte, error) {
 	return objects, nil
 }
 
-func compilerOptions(opts *Options) *internal.Options {
+func compilerOptions(opts *CompileOptions) *internal.Options {
 	if opts == nil {
 		return nil
 	}

@@ -27,12 +27,12 @@ var (
 
 //ruraq:section raw_tp/sys_enter
 func MarkTask(rt *ruraq.RawTracepoint) {
-	task := rt.Task()
+	task := ruraq.CurrentTask()
 	if task == nil {
 		return
 	}
 	if _, ok := taskPolicy[task]; !ok {
-		taskPolicy[task] = uint32(rt.SyscallNumber())
+		taskPolicy[task] = uint32(rt.Arg(1))
 	}
 }
 

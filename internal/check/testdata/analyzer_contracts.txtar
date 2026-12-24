@@ -53,13 +53,13 @@ func Reachable(*ruraq.Tracepoint) { helper() }
 func Host() { fmt.Println(os.Getpid()) }
 
 func DynamicSlogMessage(p *ruraq.Tracepoint) {
-	comm, _ := p.Comm()
+	comm, _ := ruraq.CurrentTask().Comm()
 	message := unix.ByteSliceToString(comm[:])
 	slog.Info(message) // want `log/slog message must be a compile-time string constant`
 }
 
 func DynamicSlogKey(p *ruraq.Tracepoint) {
-	comm, _ := p.Comm()
+	comm, _ := ruraq.CurrentTask().Comm()
 	key := unix.ByteSliceToString(comm[:])
 	slog.Info("packet", key, uint32(1)) // want `log/slog attribute keys must be compile-time string constants`
 }
@@ -117,7 +117,7 @@ func Stale(p *ruraq.XDP) ruraq.Verdict {
 }
 
 func Leaked(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return nil
 	}
@@ -125,7 +125,7 @@ func Leaked(ctx *ruraq.Syscall) error {
 }
 
 func Double(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return nil
 	}
@@ -239,7 +239,7 @@ func SpinBadByValue(*ruraq.XDP) ruraq.Verdict {
 var analyzerTaskSpinByValue = make(map[*ruraq.Task]AnalyzerSpinStats) // want `not supported by task storage map values`
 
 func SpinBadTaskByValue(p *ruraq.Tracepoint) {
-	task := p.Task()
+	task := ruraq.CurrentTask()
 	if task == nil {
 		return
 	}
@@ -303,13 +303,13 @@ func Reachable(*ruraq.Tracepoint) { helper() }
 func Host()                       { fmt.Println(os.Getpid()) }
 
 func DynamicSlogMessage(p *ruraq.Tracepoint) {
-	comm, _ := p.Comm()
+	comm, _ := ruraq.CurrentTask().Comm()
 	message := unix.ByteSliceToString(comm[:])
 	slog.Info(message) // want `log/slog message must be a compile-time string constant`
 }
 
 func DynamicSlogKey(p *ruraq.Tracepoint) {
-	comm, _ := p.Comm()
+	comm, _ := ruraq.CurrentTask().Comm()
 	key := unix.ByteSliceToString(comm[:])
 	slog.Info("packet", key, uint32(1)) // want `log/slog attribute keys must be compile-time string constants`
 }
@@ -368,7 +368,7 @@ func Stale(p *ruraq.XDP) ruraq.Verdict {
 }
 
 func Leaked(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return nil
 	}
@@ -376,7 +376,7 @@ func Leaked(ctx *ruraq.Syscall) error {
 }
 
 func Double(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return nil
 	}
@@ -498,7 +498,7 @@ func SpinBadByValue(*ruraq.XDP) ruraq.Verdict {
 var analyzerTaskSpinByValue = make(map[*ruraq.Task]AnalyzerSpinStats) // want `not supported by task storage map values`
 
 func SpinBadTaskByValue(p *ruraq.Tracepoint) {
-	task := p.Task()
+	task := ruraq.CurrentTask()
 	if task == nil {
 		return
 	}

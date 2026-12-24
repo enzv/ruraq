@@ -58,40 +58,24 @@ func kernelOperationForExternal(function *ExternalFunc, packagePath string) (ker
 	result := function.Signature.Results().At(0).Type()
 	receiver := function.Signature.Recv()
 	switch {
-	case function.Name == "Task" && receiver != nil && isContextType(receiver.Type(), packagePath, "taskContext") && taskProjection.Identifies(result, packagePath):
-		return kernelOperation{helper: asm.FnGetCurrentTaskBtf, result: &taskProjection, trusted: true, contextReceiver: true}, true
+	case function.Name == "CurrentTask" && receiver == nil && taskProjection.Identifies(result, packagePath):
+		return kernelOperation{helper: asm.FnGetCurrentTaskBtf, result: &taskProjection, trusted: true}, true
 	case function.Name == "Registers" && receiver != nil && taskProjection.Identifies(receiver.Type(), packagePath) &&
 		registersProjection.Identifies(result, packagePath):
 		return kernelOperation{helper: asm.FnTaskPtRegs, receiver: &taskProjection, result: &registersProjection, trusted: true}, true
+	case function.Name == "Registers" && receiver != nil &&
+		(isContextType(receiver.Type(), packagePath, "Probe") || isContextType(receiver.Type(), packagePath, "RetProbe")) &&
+		registersProjection.Identifies(result, packagePath):
+		return kernelOperation{result: &registersProjection, trusted: true, contextReceiver: true}, true
 	default:
 		return kernelOperation{}, false
 	}
 }
 
-func isNetfilterPacketLenIntrinsic(function *ExternalFunc, packagePath string) bool {
-	if function == nil || function.PkgPath != packagePath || function.Name != "PacketLen" ||
-		function.Signature == nil || function.Signature.Recv() == nil ||
-		!isContextType(function.Signature.Recv().Type(), packagePath, "Netfilter") ||
-		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
-		return false
-	}
-	return types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint32])
-}
-
-func isNetfilterPacketReaderIntrinsic(function *ExternalFunc, packagePath string) bool {
-	if function == nil || function.PkgPath != packagePath || function.Name != "Packet" ||
-		function.Signature == nil || function.Signature.Recv() == nil ||
-		!isContextType(function.Signature.Recv().Type(), packagePath, "Netfilter") ||
-		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
-		return false
-	}
-	return isIOReaderAtType(function.Signature.Results().At(0).Type())
-}
-
 func isNetfilterPacketReadAtIntrinsic(function *ExternalFunc, packagePath string) bool {
 	if function == nil || function.PkgPath != packagePath || function.Name != "ReadAt" ||
 		function.Signature == nil || function.Signature.Recv() == nil ||
-		!isContextType(function.Signature.Recv().Type(), packagePath, "netfilterPacket") ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "Netfilter") ||
 		function.Signature.Params().Len() != 2 || function.Signature.Results().Len() != 2 {
 		return false
 	}
@@ -102,47 +86,75 @@ func isNetfilterPacketReadAtIntrinsic(function *ExternalFunc, packagePath string
 		isErrorType(function.Signature.Results().At(1).Type())
 }
 
-func (b *backend) lowerNetfilterPacketLen(call *InstructionIR) error {
-	if err := b.requireOriginalContext(call, "PacketLen"); err != nil {
-		return err
+func isXDPReadAtExternal(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Name != "ReadAt" ||
+		function.Signature == nil || function.Signature.Recv() == nil ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "XDP") ||
+		function.Signature.Params().Len() != 2 || function.Signature.Results().Len() != 2 {
+		return false
 	}
-	b.loadNetfilterSKB(asm.R1)
-	b.emitCoreFieldLoad(asm.R0, asm.R1, netfilterPacketProjection.Root, 0, asm.Word)
-	b.normalize(asm.R0, types.Typ[types.Uint32])
-	return b.storeIntrinsicCall(call, asm.R0)
+	buf, ok := types.Unalias(function.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buf.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(function.Signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Int]) &&
+		isErrorType(function.Signature.Results().At(1).Type())
 }
 
 func (b *backend) lowerNetfilterPacketReadAt(call *InstructionIR) error {
-	if call == nil || call.Call == nil || len(call.Call.Args) < 3 {
-		return FormatError("Netfilter.Packet().ReadAt has invalid arguments")
+	if call == nil || call.Call == nil {
+		return FormatError("Netfilter.ReadAt has invalid arguments")
 	}
-	buf := b.irFunction.Value(call.Call.Args[1])
-	off := b.irFunction.Value(call.Call.Args[2])
+	var bufID, offID ValueID
+	switch {
+	case call.Call.IsInvoke && len(call.Call.Args) == 2:
+		bufID, offID = call.Call.Args[0], call.Call.Args[1]
+	case !call.Call.IsInvoke && len(call.Call.Args) == 3:
+		if err := b.requireOriginalContext(call, "Netfilter.ReadAt"); err != nil {
+			return err
+		}
+		bufID, offID = call.Call.Args[1], call.Call.Args[2]
+	default:
+		return FormatError("Netfilter.ReadAt has invalid arguments")
+	}
+	buf := b.irFunction.Value(bufID)
+	off := b.irFunction.Value(offID)
 	if buf == nil || off == nil {
-		return FormatError("Netfilter.Packet().ReadAt has invalid operands")
+		return FormatError("Netfilter.ReadAt has invalid operands")
 	}
 	maxLen, bounded := boundedSliceLengthIR(buf, b.analysis, make(map[*ValueIR]bool))
 	if !bounded || maxLen <= 0 || maxLen > maxStackBytes {
-		return FormatError("Netfilter.Packet().ReadAt requires a statically bounded non-empty byte slice")
+		return FormatError("Netfilter.ReadAt requires a statically bounded non-empty byte slice")
 	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	// bpf_skb_load_bytes(skb, offset, to, len)
-	b.loadNetfilterSKB(asm.R1)
-	if err := b.loadIR(off.ID, asm.R2); err != nil {
-		return err
+	if b.fileDynptrSlot == 0 {
+		return FormatError("Netfilter.ReadAt dynptr stack slot was not allocated")
 	}
-	if err := b.loadIR(buf.ID, asm.R3); err != nil {
-		return err
-	}
-	b.emit(
-		asm.LoadImm(asm.R4, maxLen, asm.DWord),
-		kernelHelperInstruction(asm.FnSkbLoadBytes),
-	)
 	done := b.valueLabelIR(call.ID, "nf_readat_done")
 	failed := b.valueLabelIR(call.ID, "nf_readat_err")
+	// bpf_dynptr_from_skb(skb, 0, &dynptr)
+	b.loadNetfilterSKB(asm.R1)
 	b.emit(
+		asm.Mov.Imm(asm.R2, 0),
+		asm.Mov.Reg(asm.R3, asm.R10),
+		asm.Add.Imm(asm.R3, int32(b.fileDynptrSlot)),
+		kfuncCall("bpf_dynptr_from_skb"),
+		asm.JNE.Imm(asm.R0, 0, failed),
+	)
+	// bpf_dynptr_read(dst, len, &dynptr, offset, 0)
+	if err := b.loadIR(buf.ID, asm.R1); err != nil {
+		return err
+	}
+	if err := b.loadIR(off.ID, asm.R4); err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadImm(asm.R2, maxLen, asm.DWord),
+		asm.Mov.Reg(asm.R3, asm.R10),
+		asm.Add.Imm(asm.R3, int32(b.fileDynptrSlot)),
+		asm.Mov.Imm(asm.R5, 0),
+		kernelHelperInstruction(asm.FnDynptrRead),
 		asm.JNE.Imm(asm.R0, 0, failed),
 		asm.LoadImm(asm.R0, maxLen, asm.DWord),
 		asm.Mov.Imm(asm.R1, 0),
@@ -157,7 +169,7 @@ func (b *backend) lowerNetfilterPacketReadAt(call *InstructionIR) error {
 	dataSlot, hasData := b.tuplePtrSlotsIR[call]
 	errSlot, hasErr := b.tupleErrSlotsIR[call]
 	if !hasData || !hasErr {
-		return FormatError("Netfilter.Packet().ReadAt result tuple storage was not allocated")
+		return FormatError("Netfilter.ReadAt result tuple storage was not allocated")
 	}
 	b.emit(
 		asm.StoreMem(asm.R10, dataSlot, asm.R0, asm.DWord),
@@ -334,6 +346,21 @@ func (b *backend) lowerKernelOperation(call *InstructionIR, operation kernelOper
 		})
 		return b.storeIntrinsicCall(call, asm.R0)
 	}
+	if operation.contextReceiver && operation.helper == 0 {
+		if err := b.requireOriginalContext(call, "Registers"); err != nil {
+			return err
+		}
+		b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord))
+		return b.storeIntrinsicCall(call, asm.R0)
+	}
+	if operation.helper == asm.FnGetCurrentTaskBtf {
+		if !taskIdentityAdmittedInContract(b.contract) {
+			return FormatError("CurrentTask requires a task context and is not supported in %s hooks", b.contract.Name)
+		}
+		if b.currentTaskOnlyUsedByComm(call) {
+			return nil
+		}
+	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
@@ -342,13 +369,26 @@ func (b *backend) lowerKernelOperation(call *InstructionIR, operation kernelOper
 			return err
 		}
 	}
-	if operation.contextReceiver {
-		if err := b.requireOriginalContext(call, "Task"); err != nil {
-			return err
-		}
-	}
 	b.emit(kernelHelperInstruction(operation.helper))
 	return b.storeIntrinsicCall(call, currentBPF.Helper.ResultRegister)
+}
+
+func (b *backend) currentTaskOnlyUsedByComm(call *InstructionIR) bool {
+	if call == nil || b.irFunction == nil {
+		return false
+	}
+	value := b.irFunction.Value(call.ID)
+	if value == nil || len(value.Users) == 0 {
+		return false
+	}
+	for _, user := range value.Users {
+		if user == nil || user.Operation != IROpCall || user.Call == nil ||
+			!isCurrentCommIntrinsic(user.Call.ExternalFunction(), b.packagePath) ||
+			len(user.Call.Args) != 1 || user.Call.Args[0] != call.ID {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *backend) lowerKernelFieldExists(call *InstructionIR) error {
@@ -386,21 +426,18 @@ func (b *backend) lowerKernelFieldExists(call *InstructionIR) error {
 	return b.storeIntrinsicCall(call, asm.R0)
 }
 
-func isRawTracepointScalar(function *ExternalFunc, packagePath string) bool {
+func isRawTracepointArg(function *ExternalFunc, packagePath string) bool {
 	if function == nil || function.Signature == nil || function.Signature.Recv() == nil {
 		return false
 	}
-	receiver := function.Signature.Recv().Type()
-	if isIntrinsicExternal(function, packagePath, "SetStatus") {
-		return isContextType(receiver, packagePath, "RawTracepoint")
+	if !isIntrinsicExternal(function, packagePath, "Arg") ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "RawTracepoint") {
+		return false
 	}
-	if isIntrinsicExternal(function, packagePath, "SyscallNumber") {
-		return isContextType(receiver, packagePath, "RawTracepoint")
-	}
-	if isIntrinsicExternal(function, packagePath, "SyscallResult") {
-		return isContextType(receiver, packagePath, "RawTracepoint")
-	}
-	return false
+	return function.Signature.Params().Len() == 1 &&
+		types.Identical(types.Unalias(function.Signature.Params().At(0).Type()), types.Typ[types.Int]) &&
+		function.Signature.Results().Len() == 1 &&
+		types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint64])
 }
 
 type scalarHelperContract struct {
@@ -454,7 +491,7 @@ func taskIdentityAdmittedInContract(contract programContract) bool {
 	switch contract.Kind {
 	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter, ebpf.FlowDissector,
 		ebpf.SkLookup, ebpf.LircMode2, ebpf.SocketFilter, ebpf.SkSKB, ebpf.SkReuseport,
-		ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
+		ebpf.SockOps, ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
 		return false
 	default:
 		return true
@@ -662,8 +699,21 @@ func (b *backend) lowerCommView(call *InstructionIR) error {
 func isCurrentCommIntrinsic(function *ExternalFunc, packagePath string) bool {
 	return function != nil && function.PkgPath == packagePath && function.Signature != nil &&
 		function.Name == "Comm" && function.Signature.Recv() != nil && function.Signature.Params().Len() == 0 &&
-		function.Signature.Results().Len() == 2 && isContextType(function.Signature.Recv().Type(), packagePath, "taskContext") &&
+		function.Signature.Results().Len() == 2 && taskProjection.Identifies(function.Signature.Recv().Type(), packagePath) &&
 		isCommType(function.Signature.Results().At(0).Type()) && isErrorType(function.Signature.Results().At(1).Type())
+}
+
+func isCurrentTaskValue(function *FunctionIR, id ValueID, packagePath string) bool {
+	if function == nil || id == NoValue {
+		return false
+	}
+	value := function.Value(id)
+	if value == nil || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil {
+		return false
+	}
+	callee := value.Def.Call.ExternalFunction()
+	return callee != nil && callee.PkgPath == packagePath && callee.Name == "CurrentTask" &&
+		callee.Signature != nil && callee.Signature.Recv() == nil
 }
 
 func isCommType(typ types.Type) bool {
@@ -676,16 +726,13 @@ func isCommType(typ types.Type) bool {
 }
 
 func (b *backend) lowerCurrentComm(call *InstructionIR) error {
-	if err := b.requireOriginalContext(call, "Comm"); err != nil {
-		return err
-	}
 	sig := intrinsicCallSignature(call)
 	if sig == nil || sig.Recv() == nil || sig.Params().Len() != 0 ||
 		len(call.Call.Args) != 1 || sig.Results().Len() != 2 {
 		return FormatError("Comm has an invalid receiver or result signature")
 	}
 	if !isCommType(sig.Results().At(0).Type()) {
-		return FormatError("Comm first result must be ruraq.Comm")
+		return FormatError("Comm first result must be [16]byte")
 	}
 	if !isErrorType(sig.Results().At(1).Type()) {
 		return FormatError("Comm second result must be error")
@@ -694,20 +741,42 @@ func (b *backend) lowerCurrentComm(call *InstructionIR) error {
 	if !ok {
 		return FormatError("Comm tuple storage was not allocated")
 	}
-	registers, err := currentBPF.Helper.Arguments(2)
-	if err != nil {
-		return err
-	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	b.zeroMemory(valOff, 16)
-	b.emit(
-		asm.Mov.Reg(registers[0], asm.R10),
-		asm.Add.Imm(registers[0], int32(valOff)),
-		asm.Mov.Imm(registers[1], 16),
-		kernelHelperInstruction(asm.FnGetCurrentComm),
-	)
+	if isCurrentTaskValue(b.irFunction, call.Call.Args[0], b.packagePath) {
+		registers, err := currentBPF.Helper.Arguments(2)
+		if err != nil {
+			return err
+		}
+		b.emit(
+			asm.Mov.Reg(registers[0], asm.R10),
+			asm.Add.Imm(registers[0], int32(valOff)),
+			asm.Mov.Imm(registers[1], 16),
+			kernelHelperInstruction(asm.FnGetCurrentComm),
+		)
+	} else {
+		registers, err := currentBPF.Helper.Arguments(3)
+		if err != nil {
+			return err
+		}
+		if err := b.loadIntrinsicArgument(call, 0, registers[2]); err != nil {
+			return err
+		}
+		label := b.newLabel("core_task_comm")
+		b.mark(label)
+		b.emit(asm.Add.Imm(registers[2], 0))
+		b.coreRelocations = append(b.coreRelocations, coreRelocation{
+			Symbol: label, Accessor: "0:0", Kind: coreFieldByteOffset, TargetType: taskProjection.Root,
+		})
+		b.emit(
+			asm.Mov.Reg(registers[0], asm.R10),
+			asm.Add.Imm(registers[0], int32(valOff)),
+			asm.Mov.Imm(registers[1], 16),
+			kernelHelperInstruction(asm.FnProbeReadKernel),
+		)
+	}
 	failLabel := b.valueLabelIR(call.ID, "comm_fail")
 	doneLabel := b.valueLabelIR(call.ID, "comm_done")
 	b.emit(
@@ -794,10 +863,8 @@ func (b *backend) lowerXDPAdjust(call *InstructionIR) error {
 
 func isFileReaderIntrinsic(function *ExternalFunc, packagePath string) bool {
 	return isBinaryParametersFileExternal(function, packagePath) ||
-		xdpFragmentReaderExternal(function) && function.PkgPath == packagePath ||
-		isKernelFileReadAtExternal(function, packagePath) ||
-		isNetfilterPacketReaderIntrinsic(function, packagePath) ||
-		isNetfilterPacketReadAtIntrinsic(function, packagePath)
+		isXDPReadAtExternal(function, packagePath) ||
+		isKernelFileReadAtExternal(function, packagePath)
 }
 
 func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
@@ -810,15 +877,15 @@ func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
 		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
 		isCgroupReportCongestion(function, packagePath) || isCgroupBypassCap(function, packagePath) ||
-		isNetfilterPacketLenIntrinsic(function, packagePath) ||
+		isNetfilterPacketReadAtIntrinsic(function, packagePath) ||
 		isProbeRead ||
 		isXDPAdjustIntrinsic(function, packagePath) ||
 		isDynamicObjectIntrinsicIR(objectCalleeFromExternal(function), packagePath) ||
 		isFileReaderIntrinsic(function, packagePath) ||
 		isResourceMethodIR(function, packagePath) ||
 		isTCContextRedirect(function, packagePath) || isXDPContextRedirect(function, packagePath) || isSKContextRedirect(function, packagePath) || kernelOperation ||
-		isRawTracepointScalar(function, packagePath) || contextFieldReadIntrinsic(function, packagePath) ||
-		isIPv4FlowWrite(function, packagePath)
+		isRawTracepointArg(function, packagePath) || contextFieldReadIntrinsic(function, packagePath) ||
+		isFlowWrite(function, packagePath)
 }
 
 func isFieldExistsIntrinsic(function *ExternalFunc, packagePath string) bool {
@@ -920,8 +987,8 @@ func isSKContextRedirect(function *ExternalFunc, packagePath string) bool {
 		isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
 }
 
-func isIPv4FlowWrite(function *ExternalFunc, packagePath string) bool {
-	return isIntrinsicExternal(function, packagePath, "SetIPv4Flow") && function.Signature != nil &&
+func isFlowWrite(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "SetFlow") && function.Signature != nil &&
 		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "FlowDissector")
 }
 
@@ -936,16 +1003,15 @@ func (b *backend) emitByteSwap16(dst, tmp asm.Register) {
 	)
 }
 
-func (b *backend) lowerIPv4FlowWrite(call *InstructionIR) error {
+func (b *backend) lowerFlowWrite(call *InstructionIR) error {
 	args := call.Call.Args
 	if !b.entry || b.contract.Kind != ebpf.FlowDissector || len(args) != 5 || len(b.irFunction.Params) == 0 || args[0] != b.irFunction.Params[0] {
-		return FormatError("SetIPv4Flow requires the original flow dissector context")
+		return FormatError("SetFlow requires the original flow dissector context")
 	}
 	b.emit(
 		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
 		// __sk_buff.flow_keys is a verifier-tracked writable bpf_flow_keys pointer.
 		asm.LoadMem(asm.R2, asm.R1, 144, asm.DWord),
-		asm.StoreImm(asm.R2, 4, linuxEtherTypeIP, asm.Half),
 	)
 	// transportOffset (uint16 at +2), protocol (uint8 at +9)
 	if err := b.loadIR(args[1], asm.R0); err != nil {
@@ -956,35 +1022,49 @@ func (b *backend) lowerIPv4FlowWrite(call *InstructionIR) error {
 		return err
 	}
 	b.emit(asm.StoreMem(asm.R2, 9, asm.R0, asm.Byte))
-	// src netip.AddrPort: [0..3] IPv4 bytes -> +16, [20..21] host port -> bswap16 -> +12
+	// src netip.AddrPort: port -> bswap16 -> +12
 	if err := b.loadIR(args[3], asm.R3); err != nil {
 		return err
 	}
-	b.emit(
-		asm.LoadMem(asm.R0, asm.R3, 0, asm.Word),
-		asm.StoreMem(asm.R2, 16, asm.R0, asm.Word),
-		asm.LoadMem(asm.R0, asm.R3, netipPortOffset, asm.Half),
-	)
+	b.emit(asm.LoadMem(asm.R0, asm.R3, netipPortOffset, asm.Half))
 	b.emitByteSwap16(asm.R0, asm.R4)
 	b.emit(asm.StoreMem(asm.R2, 12, asm.R0, asm.Half))
-	// dst netip.AddrPort: [0..3] IPv4 bytes -> +20, [20..21] host port -> bswap16 -> +14
-	if err := b.loadIR(args[4], asm.R3); err != nil {
+	// dst netip.AddrPort: port -> bswap16 -> +14
+	if err := b.loadIR(args[4], asm.R5); err != nil {
 		return err
 	}
-	b.emit(
-		asm.LoadMem(asm.R0, asm.R3, 0, asm.Word),
-		asm.StoreMem(asm.R2, 20, asm.R0, asm.Word),
-		asm.LoadMem(asm.R0, asm.R3, netipPortOffset, asm.Half),
-	)
+	b.emit(asm.LoadMem(asm.R0, asm.R5, netipPortOffset, asm.Half))
 	b.emitByteSwap16(asm.R0, asm.R4)
 	b.emit(asm.StoreMem(asm.R2, 14, asm.R0, asm.Half))
+	// Branch on src address family (IPv4 vs IPv6).
+	v6Label := b.valueLabelIR(call.ID, "flow_v6")
+	doneLabel := b.valueLabelIR(call.ID, "flow_done")
+	b.emit(
+		asm.LoadMem(asm.R0, asm.R3, netipKindOffset, asm.Byte),
+		asm.JNE.Imm(asm.R0, netipKindV4, v6Label),
+		asm.StoreImm(asm.R2, 4, linuxEtherTypeIP, asm.Half),
+		asm.LoadMem(asm.R0, asm.R3, 0, asm.Word),
+		asm.StoreMem(asm.R2, 16, asm.R0, asm.Word),
+		asm.LoadMem(asm.R0, asm.R5, 0, asm.Word),
+		asm.StoreMem(asm.R2, 20, asm.R0, asm.Word),
+		asm.Ja.Label(doneLabel),
+	)
+	b.mark(v6Label)
+	b.emit(asm.StoreImm(asm.R2, 4, linuxEtherTypeIPv6, asm.Half))
+	for i := int16(0); i < 4; i++ {
+		b.emit(
+			asm.LoadMem(asm.R0, asm.R3, i*4, asm.Word),
+			asm.StoreMem(asm.R2, 16+i*4, asm.R0, asm.Word),
+			asm.LoadMem(asm.R0, asm.R5, i*4, asm.Word),
+			asm.StoreMem(asm.R2, 32+i*4, asm.R0, asm.Word),
+		)
+	}
+	b.mark(doneLabel)
 	return nil
 }
 
 func isEmbeddedContextMixin(typ types.Type, packagePath string) bool {
-	return packetRegion(typ, packagePath) != RegionUnknown || isContextType(typ, packagePath, "taskContext") ||
-		isContextType(typ, packagePath, "sockMeta") || isContextType(typ, packagePath, "sockAddrMeta") ||
-		isContextType(typ, packagePath, "sockAddr4") || isContextType(typ, packagePath, "sockAddr6")
+	return isContextType(typ, packagePath, "Probe")
 }
 
 func isSockAddrContextAddrPort(function *ExternalFunc, packagePath string) bool {
@@ -1265,7 +1345,7 @@ func taggedUAPIContextField(function *ExternalFunc, packagePath string) (context
 	fieldName := lowerFirst(function.Name)
 	for index := 0; index < structure.NumFields(); index++ {
 		field := structure.Field(index)
-		if field.Name() != fieldName {
+		if field.Name() != fieldName && !(function.Name == "Type" && field.Name() == "socketType") {
 			continue
 		}
 		path, ok := reflect.StructTag(structure.Tag(index)).Lookup("btf")
@@ -1334,9 +1414,6 @@ func isTCContextRedirect(function *ExternalFunc, packagePath string) bool {
 		return false
 	}
 	recv := receiver.Type()
-	if isContextType(recv, packagePath, "tcPacket") {
-		return true
-	}
 	for _, contract := range programContracts() {
 		if (contract.Kind == ebpf.SchedCLS || contract.Kind == ebpf.SchedACT) &&
 			contract.ContextClass == contextSKB && isContextType(recv, packagePath, contract.Context) {
@@ -1346,43 +1423,18 @@ func isTCContextRedirect(function *ExternalFunc, packagePath string) bool {
 	return false
 }
 
-func (b *backend) lowerRawTracepointScalar(call *InstructionIR) error {
-	callee := call.Call.ExternalFunction()
-	if callee == nil {
-		return FormatError("raw tracepoint scalar method is missing from module IR")
+func (b *backend) lowerRawTracepointArg(call *InstructionIR) error {
+	if !b.entry || (b.contract.Kind != ebpf.RawTracepoint && b.contract.Kind != ebpf.RawTracepointWritable) ||
+		len(call.Call.Args) != 2 || len(b.irFunction.Params) == 0 || call.Call.Args[0] != b.irFunction.Params[0] {
+		return FormatError("Arg requires the entry RawTracepoint")
 	}
-	name := callee.Name
-	writable := b.contract.Kind == ebpf.RawTracepointWritable
-	arguments := 1
-	if writable {
-		arguments = 2
+	index, ok := constantInt64IR(b.irFunction, call.Call.Args[1])
+	if !ok || index < 0 || index >= 6 {
+		return FormatError("RawTracepoint.Arg requires a constant index in [0, 5]")
 	}
-	if !b.entry || b.contract.RawScalar != name || len(call.Call.Args) != arguments ||
-		len(b.irFunction.Params) == 0 || call.Call.Args[0] != b.irFunction.Params[0] {
-		return FormatError("%s requires the entry %s", name, b.contract.Context)
-	}
-	slot := int16(b.contract.RawSlot) * 8
-	if writable {
-		if err := b.loadIntrinsicArgument(call, 1, asm.R0); err != nil {
-			return err
-		}
-		// bpf_test_finish exposes only a pointer to its four-byte status.
-		b.emit(
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			asm.LoadMem(asm.R1, asm.R1, slot, asm.DWord),
-			asm.StoreMem(asm.R1, 0, asm.R0, asm.Word),
-		)
-		return nil
-	}
-	if b.sizes.Sizeof(types.Typ[types.Int]) != 8 {
-		return FormatError("%s requires a 64-bit Linux source ABI", name)
-	}
-
-	// Linux places raw tracepoint arguments in consecutive __u64 slots.
-	// The resolved event contract identifies the permitted scalar slot.
 	b.emit(
 		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-		asm.LoadMem(asm.R0, asm.R1, slot, asm.DWord),
+		asm.LoadMem(asm.R0, asm.R1, int16(index*8), asm.DWord),
 	)
 	return b.storeIntrinsicCall(call, asm.R0)
 }
@@ -1391,17 +1443,16 @@ func (b *backend) lowerRedirect(call *InstructionIR) error {
 	callee := call.Call.ExternalFunction()
 	if (b.contract.Kind != ebpf.SchedCLS && b.contract.Kind != ebpf.SchedACT) || !b.entry || callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
 		callee.Signature.Params().Len() != 1 || callee.Signature.Results().Len() != 1 || len(call.Call.Args) != 2 {
-		return FormatError("Redirect requires a TC entry context and one interface index")
+		return FormatError("Redirect requires a TC entry context and one net.Interface")
 	}
 	receiver := unwrapEmbeddedContextArgIR(b.irFunction, b.irFunction.Value(call.Call.Args[0]), b.packagePath)
 	if receiver == nil || len(b.irFunction.Params) != 1 || receiver.ID != b.irFunction.Params[0] || !isContextType(receiver.Type, b.packagePath, b.contract.Context) {
 		return FormatError("Redirect requires the entry %s", b.contract.Context)
 	}
-	index := b.irFunction.Value(call.Call.Args[1])
-	parameterType := callee.Signature.Params().At(0).Type()
+	dev := b.irFunction.Value(call.Call.Args[1])
 	result := b.irFunction.Value(call.ID)
-	if index == nil || result == nil || !isInteger(index.Type) || isSigned(index.Type) || scalarWidth(index.Type) > 32 || !types.AssignableTo(index.Type, parameterType) || !isRURAQType(result.Type, b.packagePath, b.contract.VerdictType) {
-		return FormatError("Redirect requires an unsigned 32-bit interface index and the hook verdict type")
+	if dev == nil || result == nil || !isNetInterfaceType(dev.Type) || !isRURAQType(result.Type, b.packagePath, b.contract.VerdictType) {
+		return FormatError("Redirect requires a net.Interface and the hook verdict type")
 	}
 	registers, err := currentBPF.Helper.Arguments(2)
 	if err != nil {
@@ -1410,10 +1461,14 @@ func (b *backend) lowerRedirect(call *InstructionIR) error {
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	if err := b.loadIR(index.ID, registers[0]); err != nil {
-		return err
+	if dev.Kind == ValConst {
+		b.emit(asm.Mov.Imm(registers[0], 0))
+	} else {
+		if err := b.loadIR(dev.ID, registers[0]); err != nil {
+			return err
+		}
+		b.normalize(registers[0], types.Typ[types.Uint32])
 	}
-	b.normalize(registers[0], parameterType)
 	b.emit(asm.Mov.Imm(registers[1], 0), kernelHelperInstruction(asm.FnRedirect))
 	b.abiVerdictValues[call.ID] = true
 	return b.storeIntrinsicCall(call, currentBPF.Helper.ResultRegister)
@@ -2039,11 +2094,12 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelHelperCall(asm.FnSkRedirectHash, "FnSkRedirectHash"),
 	kernelHelperCall(asm.FnMsgRedirectMap, "FnMsgRedirectMap"),
 	kernelHelperCall(asm.FnMsgRedirectHash, "FnMsgRedirectHash"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "xdpPacket", "AdjustHead", callInvalidatesPacket, memoryEffects{WritePacket: true}),
+	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "XDP", "AdjustHead", callInvalidatesPacket, memoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnXdpGetBuffLen, "FnXdpGetBuffLen"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "xdpPacket", "AdjustTail", callInvalidatesPacket, memoryEffects{WritePacket: true}),
+	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "XDP", "AdjustTail", callInvalidatesPacket, memoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnKptrXchg, "FnKptrXchg"),
 	kernelHelperCall(asm.FnDynptrRead, "FnDynptrRead"),
+	kernelHelperCall(asm.FnSkbLoadBytes, "FnSkbLoadBytes"),
 	kernelKfuncCall("bpf_obj_new_impl", "object", ownershipAcquire, "bpf_obj_drop_impl", callNullableReturn),
 	kernelKfuncCall("bpf_obj_drop_impl", "object", ownershipRelease, "", callDestructive),
 	kernelKfuncCall("bpf_arena_alloc_pages", "arena_allocation", ownershipAcquire, "bpf_arena_free_pages", callNullableReturn|callArenaArg),
@@ -2055,6 +2111,7 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelKfuncCall(bpfWQSetCallbackImpl, "workqueue", ownershipNone, "", 0),
 	kernelKfuncCall(bpfWQStartKfunc, "workqueue", ownershipNone, "", callSleepable),
 	kernelKfuncCall("bpf_dynptr_from_xdp", "xdp_dynptr", ownershipNone, "", 0),
+	kernelKfuncCall("bpf_dynptr_from_skb", "skb_dynptr", ownershipNone, "", 0),
 }
 
 func lookupKernelOperationContract(symbol string) (kernelOperationContract, bool) {

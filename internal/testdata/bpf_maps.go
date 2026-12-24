@@ -505,8 +505,8 @@ func NestedHashHandleEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func TaskStorageOp(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func TaskStorageOp(_ *ruraq.Tracepoint) {
+	task := ruraq.CurrentTask()
 	if task == nil {
 		return
 	}
@@ -523,15 +523,15 @@ func TaskStorageUntrusted(ctx *ruraq.Tracepoint) {
 	_ = TaskData[fake]
 }
 
-func TaskStorageCapacityRejected(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func TaskStorageCapacityRejected(_ *ruraq.Tracepoint) {
+	task := ruraq.CurrentTask()
 	if task != nil {
 		TaskDataSized[task] = 1
 	}
 }
 
-func TaskStorageMissingMakeRejected(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func TaskStorageMissingMakeRejected(_ *ruraq.Tracepoint) {
+	task := ruraq.CurrentTask()
 	if task != nil {
 		TaskDataNoMake[task] = 1
 	}
@@ -663,8 +663,8 @@ func SpinLockMissingUnlock(xdp *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func SpinLockTaskStorage(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func SpinLockTaskStorage(_ *ruraq.Tracepoint) {
+	task := ruraq.CurrentTask()
 	stats, ok := SpinTask[task]
 	if !ok {
 		return
@@ -816,7 +816,7 @@ func PacketViewsStaleBranch(p *ruraq.XDP) ruraq.Verdict {
 
 func XDPFragsReaderAt(p *ruraq.XDP) ruraq.Verdict {
 	var header [4]byte
-	n, err := p.Packet().ReadAt(header[:], 18)
+	n, err := p.ReadAt(header[:], 18)
 	if err != nil || n != len(header) || header[0] != 1 {
 		return ruraq.Drop
 	}
@@ -845,14 +845,6 @@ func ReadOnlyFlowDissector(p *ruraq.FlowDissector) bool {
 		pkt[0] = 1
 	}
 	return false
-}
-
-func ReadOnlyNetfilter(p *ruraq.Netfilter) ruraq.Verdict {
-	pkt := p.Bytes()
-	if len(pkt) > 0 {
-		pkt[0] = 1
-	}
-	return ruraq.Drop
 }
 
 var (

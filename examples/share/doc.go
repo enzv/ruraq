@@ -21,7 +21,7 @@
 // Publish allocates two 4 KiB pages from scratch with AllocPages, checks
 // for nil, aggregates 64 words in arena memory, and releases the pages
 // with Free. It then acquires a kernel reference to the current task via
-// ctx.Task().Acquire() and closes it deterministically. The compiler
+// ruraq.CurrentTask().Acquire() and closes it deterministically. The compiler
 // rejects leaks, double frees, escapes, and unchecked dereferences at
 // build time.
 //

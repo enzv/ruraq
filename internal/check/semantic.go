@@ -1076,7 +1076,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if isChannelType(instruction.Type) {
 				return nil
 			}
-			if !isScalar(instruction.Type) && !isAggregateType(instruction.Type) && !isErrorType(instruction.Type) {
+			if !isScalar(instruction.Type) && !isAggregateType(instruction.Type) && !isErrorType(instruction.Type) && !isNetInterfaceType(instruction.Type) {
 				return reject(rejectImplementation, "map value type")
 			}
 			return nil
@@ -1139,7 +1139,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 					return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
 				}
 			}
-			if !coreEnabled {
+			if !coreEnabled && !(pointer.Kernel == &registersProjection && (contract.Context == "Probe" || contract.Context == "RetProbe")) {
 				return reject(rejectTarget, "kernel field access requires CompileObject with CompileOptions.EnableCORE")
 			}
 			return nil
@@ -1488,6 +1488,29 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				}
 				if canReadProvenance(prov, accessSize) {
 					return nil
+				}
+				if ptr, ok := analysis.PointerAtIR(source, instruction); ok && ptr.Kind == pointerKernel && ptr.Kernel != nil && ptr.Kernel.Root != nil {
+					if isUnsafePointerType(instruction.Type) {
+						val := function.Value(instruction.ID)
+						allCast := val != nil && len(val.Users) > 0
+						for _, user := range val.Users {
+							if user == nil || user.Operation != IROpConvert || len(user.Args) != 1 || user.Args[0] != instruction.ID {
+								allCast = false
+								break
+							}
+							if rootName, ok := kernelTypeRootName(user.Type, packagePath); !ok || rootName != ptr.Kernel.Root.Name {
+								allCast = false
+								break
+							}
+						}
+						if allCast {
+							return nil
+						}
+					} else if isUnsafePointerType(source.Type) {
+						if rootName, ok := kernelTypeRootName(instruction.Type, packagePath); ok && rootName == ptr.Kernel.Root.Name {
+							return nil
+						}
+					}
 				}
 				if accessSize <= 0 || !analysis.HasStackPointerIR(source, instruction, accessSize) {
 					return reject(rejectProof, "unsafe.Pointer conversion requires a proven local stack pointer")
@@ -2450,7 +2473,29 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		return semanticError(fset, instruction.Position, rejectProof, "call has no translated IR operands")
 	}
 	if external := call.ExternalFunction(); external != nil {
-		if operation, ok := kernelOperationForExternal(external, packagePath); ok && operation.Receiver != nil {
+		if operation, ok := kernelOperationForExternal(external, packagePath); ok {
+			if external.Name == "CurrentTask" && !taskIdentityAdmittedInContract(contract) {
+				return semanticError(fset, instruction.Position, rejectTarget,
+					fmt.Sprintf("CurrentTask requires a task context and is not supported in %s hooks", contract.Name))
+			}
+			if operation.Receiver != nil {
+				var receiver *ValueIR
+				if len(call.Args) != 0 {
+					receiver = function.Value(call.Args[0])
+				} else if call.IsInvoke {
+					receiver = function.Value(call.Value)
+				}
+				pointer, proven := analysis.PointerAtIR(receiver, instruction)
+				state := analysis.StateBeforeIR[instruction]
+				if !proven || receiver == nil || pointer.Kind != pointerKernel || pointer.Kernel == nil ||
+					!pointer.Trusted || !pointer.Kernel.Identifies(receiver.Type, packagePath) ||
+					!isNonNilValueIR(receiver, pointer, state) {
+					return semanticError(fset, instruction.Position, rejectProof, "kernel projection method requires a trusted, non-nil borrowed reference")
+				}
+			}
+		}
+		if external.PkgPath == packagePath && external.Name == "Comm" && external.Signature != nil &&
+			external.Signature.Recv() != nil && taskProjection.Identifies(external.Signature.Recv().Type(), packagePath) {
 			var receiver *ValueIR
 			if len(call.Args) != 0 {
 				receiver = function.Value(call.Args[0])
@@ -2462,7 +2507,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			if !proven || receiver == nil || pointer.Kind != pointerKernel || pointer.Kernel == nil ||
 				!pointer.Trusted || !pointer.Kernel.Identifies(receiver.Type, packagePath) ||
 				!isNonNilValueIR(receiver, pointer, state) {
-				return semanticError(fset, instruction.Position, rejectProof, "kernel projection method requires a trusted, non-nil borrowed reference")
+				return semanticError(fset, instruction.Position, rejectProof, "Task.Comm requires a trusted, non-nil task reference")
 			}
 		}
 	}
@@ -3328,9 +3373,6 @@ func semanticTCContextRedirectIR(call *CallCommonIR, packagePath string) bool {
 		return false
 	}
 	receiver := signature.Recv().Type()
-	if isContextType(receiver, packagePath, "tcPacket") {
-		return true
-	}
 	for _, candidate := range programContracts() {
 		if (candidate.Kind == ebpf.SchedCLS || candidate.Kind == ebpf.SchedACT) &&
 			candidate.ContextClass == contextSKB && isContextType(receiver, packagePath, candidate.Context) {
@@ -3496,7 +3538,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 			return semanticError(fset, position, rejectTarget, "flow dissector result must be a constant bool (true or false)")
 		}
 		if constant.BoolVal(result.Const) && !flowKeysSetBeforeIR(returned, blocks, packagePath) {
-			return semanticError(fset, position, rejectProof, "successful flow dissection requires a proven SetIPv4Flow call")
+			return semanticError(fset, position, rejectProof, "successful flow dissection requires a proven SetFlow call")
 		}
 	case returnSocketFilter:
 		bounds := rangeAtReturn(returned.Args[0])
@@ -3618,7 +3660,7 @@ func flowKeysSetBeforeIR(returned *InstructionIR, blocks []*BlockIR, packagePath
 			if instruction == returned {
 				break
 			}
-			if instruction.Operation == IROpCall && semanticCallIsIR(instruction.Call, packagePath, "SetIPv4Flow") {
+			if instruction.Operation == IROpCall && semanticCallIsIR(instruction.Call, packagePath, "SetFlow") {
 				signature := instruction.Call.StaticCallee
 				if signature != nil && signature.Signature != nil && signature.Signature.Recv() != nil &&
 					isContextType(signature.Signature.Recv().Type(), packagePath, "FlowDissector") {
@@ -4103,7 +4145,7 @@ func semanticXDPFragmentReadAtIntrinsicIR(module *ModuleIR, function *FunctionIR
 		Signature: function.Signature,
 		Object:    function.Object,
 	}
-	if !isObjectReaderAt(callee, function.PkgPath) || !isContextType(function.Signature.Recv().Type(), function.PkgPath, "fragmentReader") {
+	if !isObjectReaderAt(callee, function.PkgPath) || !isContextType(function.Signature.Recv().Type(), function.PkgPath, "XDP") {
 		return false
 	}
 	found := false

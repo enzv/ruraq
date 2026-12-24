@@ -80,7 +80,7 @@ func PerfSampleFromFabricatedContext(ctx *ruraq.PerfEvent) {
 }
 
 func MeasureKprobeIP(ctx *ruraq.Probe) {
-	event := HelloTraceEvent{PID: uint32(os.Getpid()), Kind: 6, Value: ctx.InstructionPointer()}
+	event := HelloTraceEvent{PID: uint32(os.Getpid()), Kind: 6, Value: ctx.Registers().PC()}
 	select {
 	case HelloEvents <- event:
 	default:

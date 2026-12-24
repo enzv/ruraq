@@ -630,9 +630,12 @@ func kernelProjectionCallResult(function *ExternalFunc, packagePath string) (*ob
 	result := function.Signature.Results().At(0).Type()
 	receiver := function.Signature.Recv()
 	switch {
-	case function.Name == "Task" && receiver != nil && IsContextType(receiver.Type(), packagePath, "taskContext") && obj.TaskProjection.Identifies(result, packagePath):
+	case function.Name == "CurrentTask" && receiver == nil && obj.TaskProjection.Identifies(result, packagePath):
 		return &obj.TaskProjection, true, true
-	case function.Name == "Registers" && receiver != nil && obj.TaskProjection.Identifies(receiver.Type(), packagePath) &&
+	case function.Name == "Registers" && receiver != nil &&
+		(obj.TaskProjection.Identifies(receiver.Type(), packagePath) ||
+			IsContextType(receiver.Type(), packagePath, "Probe") ||
+			IsContextType(receiver.Type(), packagePath, "RetProbe")) &&
 		obj.RegistersProjection.Identifies(result, packagePath):
 		return &obj.RegistersProjection, true, true
 	default:
@@ -762,7 +765,7 @@ func IsUnsafePointerConversion(source, destination types.Type) bool {
 		return false
 	}
 	other := source
-	if targetUnsafe {
+	if sourceUnsafe {
 		other = destination
 	}
 	_, isPointer := types.Unalias(other).Underlying().(*types.Pointer)
@@ -1177,9 +1180,15 @@ func IndexAddressElementType(typ types.Type) (types.Type, bool) {
 // PacketRegion classifies a ruraq packet context type as read-only or read-write.
 func PacketRegion(typ types.Type, path string) RegionKind {
 	switch {
-	case IsContextType(typ, path, "roPacket"):
+	case IsContextType(typ, path, "CgroupSKB"),
+		IsContextType(typ, path, "SocketFilter"),
+		IsContextType(typ, path, "LWT"),
+		IsContextType(typ, path, "SKSKB"),
+		IsContextType(typ, path, "FlowDissector"),
+		IsContextType(typ, path, "ReusePort"),
+		IsContextType(typ, path, "SocketMessage"):
 		return RegionPacketRO
-	case IsContextType(typ, path, "tcPacket"), IsContextType(typ, path, "xdpPacket"):
+	case IsContextType(typ, path, "TC"), IsContextType(typ, path, "XDP"):
 		return RegionPacketRW
 	}
 	return RegionUnknown

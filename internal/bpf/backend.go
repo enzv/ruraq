@@ -150,6 +150,7 @@ const (
 	linuxSockDgram     = 2
 	linuxIPProtoUDP    = 17
 	linuxEtherTypeIP   = 0x0800
+	linuxEtherTypeIPv6 = 0x86dd
 	linuxErrnoEIO      = 5
 	linuxErrnoEBADF    = 9
 	linuxErrnoEFAULT   = 14
@@ -780,10 +781,6 @@ func sentinelErrorCodeObject(object *types.Var, ruraqPackagePath string) (uint64
 func programContracts() []programContract { return host.ProgramContracts() }
 func isRURAQType(typ types.Type, packagePath, name string) bool {
 	return host.IsRURAQType(typ, packagePath, name)
-}
-func xdpFragmentReaderIR(function *FunctionIR) bool { return host.XDPFragmentReaderIR(function) }
-func xdpFragmentReaderExternal(function *ExternalFunc) bool {
-	return host.XDPFragmentReaderExternal(function)
 }
 
 const (
@@ -2134,6 +2131,15 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 						}
 					}
 				}
+				if callIR.Call != nil && b.fileDynptrSlot == 0 &&
+					(isNetfilterPacketReadAtIntrinsic(callIR.Call.StaticExt, b.packagePath) ||
+						(callIR.Call.IsInvoke && callIR.Call.Method != nil && callIR.Call.Method.Name() == "ReadAt" && b.contract.Kind == ebpf.Netfilter)) {
+					off, err := b.allocateAligned(16, 8)
+					if err != nil {
+						return nil, wrapSourceError(fset, callIR.Position, err)
+					}
+					b.fileDynptrSlot = off
+				}
 				if callIR.Call != nil &&
 					(callIR.Call.StaticResolution.Contract == exactContractNetip || isResourceMethodIR(callIR.Call.StaticExt, b.packagePath)) && b.zeroAggregateScratch == 0 {
 					for _, argID := range callIR.Call.Args {
@@ -2381,7 +2387,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.opaqueLocalIR[instructionIR.ID] = true
 					continue
 				}
-				if !ok || !isMemoryType(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isUniqueHandleWordType(pointer.Elem()) && !isAggregateWithUniqueHandle(pointer.Elem()) {
+				if !ok || !isMemoryType(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isUniqueHandleWordType(pointer.Elem()) && !isAggregateWithUniqueHandle(pointer.Elem()) && !isNetInterfaceType(pointer.Elem()) {
 					return nil, sourceError(fset, instructionIR.Position, fmt.Sprintf("local values of type %s are not supported", instructionIR.Type))
 				}
 				size := int(sizes.Sizeof(pointer.Elem()))
@@ -5204,6 +5210,13 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			return FormatError("stack pointer dereference has no valid allocation and bounds proof")
 		}
 		if !isScalar(instructionIR.Type) {
+			if isAddressablePointerKind(pointer.Kind) && isNetInterfaceType(instructionIR.Type) {
+				_ = b.loadIR(operandID, asm.R1)
+				b.castArenaAllocationResultIR(operandID, asm.R1)
+				b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord))
+				_ = b.storeIR(instructionIR.ID, asm.R0)
+				return nil
+			}
 			if isAddressablePointerKind(pointer.Kind) && !hasSemanticReferrersIR(b.irFunction.Value(instructionIR.ID)) {
 				return nil
 			}
@@ -6574,7 +6587,11 @@ func (b *backend) lowerConvert(conversion *InstructionIR) error {
 			return FormatError("unsafe.Pointer conversion requires a proven local stack pointer")
 		}
 		accessSize := b.sizes.Sizeof(pointer.Elem())
-		if accessSize <= 0 || !b.analysis.HasStackPointerIR(source, conversion, accessSize) {
+		isKernelCast := false
+		if ptr, ok := b.analysis.PointerAtIR(source, conversion); ok && ptr.Kind == pointerKernel && ptr.Kernel != nil {
+			isKernelCast = true
+		}
+		if !isKernelCast && (accessSize <= 0 || !b.analysis.HasStackPointerIR(source, conversion, accessSize)) {
 			return FormatError("unsafe.Pointer conversion requires a proven local stack pointer")
 		}
 		if err := b.loadIR(source.ID, asm.R0); err != nil {
@@ -7097,7 +7114,7 @@ func xdpFragmentReadAtIntrinsicIR(function *FunctionIR, plans map[*FunctionIR]Fu
 		Signature: function.Signature,
 		Object:    function.Object,
 	}
-	if !isObjectReaderAt(callee, ownerPackagePath) || !isContextType(function.Signature.Recv().Type(), ownerPackagePath, "fragmentReader") {
+	if !isObjectReaderAt(callee, ownerPackagePath) || !isContextType(function.Signature.Recv().Type(), ownerPackagePath, "XDP") {
 		return false
 	}
 	found := false
@@ -7116,15 +7133,17 @@ func xdpFragmentReadAtIntrinsicIR(function *FunctionIR, plans map[*FunctionIR]Fu
 }
 
 func xdpFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
-	if function == nil || call == nil || call.Operation != IROpCall || call.Call == nil || !call.Call.IsInvoke ||
-		call.Call.Method == nil || call.Call.Method.Name() != "ReadAt" || len(call.Call.Args) != 2 {
+	if function == nil || call == nil || call.Operation != IROpCall || call.Call == nil {
 		return false
 	}
-	receiver := function.Value(call.Call.Value)
-	if receiver == nil || !isIOReaderAtType(receiver.Type) || receiver.Def == nil || receiver.Def.Operation != IROpCall || receiver.Def.Call == nil {
+	callee := call.Call.ExternalFunction()
+	if callee == nil || !isXDPReadAtExternal(callee, callee.PkgPath) {
 		return false
 	}
-	return xdpFragmentReaderIR(receiver.Def.Call.StaticCallee) || xdpFragmentReaderExternal(receiver.Def.Call.StaticExt)
+	if call.Call.IsInvoke {
+		return call.Call.Method != nil && call.Call.Method.Name() == "ReadAt" && len(call.Call.Args) == 2
+	}
+	return len(call.Call.Args) == 3
 }
 
 func invalidStringReturnLifetimeIR(function *FunctionIR) bool {
@@ -7381,21 +7400,14 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if operation, ok := kernelOperationForExternal(calleeExt, b.packagePath); ok {
 		return b.lowerKernelOperation(callIR, operation)
 	}
-	if isRawTracepointScalar(calleeExt, b.packagePath) {
-		return b.lowerRawTracepointScalar(callIR)
+	if isRawTracepointArg(calleeExt, b.packagePath) {
+		return b.lowerRawTracepointArg(callIR)
 	}
 	if isSockAddrContextAddrPort(calleeExt, b.packagePath) {
 		return b.lowerSockAddrContextAddrPort(callIR)
 	}
 	if isSockOpsLocalPort(calleeExt, b.packagePath) {
 		return b.lowerSockAddrContextPort(callIR)
-	}
-	if isNetfilterPacketLenIntrinsic(calleeExt, b.packagePath) {
-		return b.lowerNetfilterPacketLen(callIR)
-	}
-	if isNetfilterPacketReaderIntrinsic(calleeExt, b.packagePath) {
-		// Netfilter.Packet() is a zero-cost marker whose ReadAt calls lower directly.
-		return b.storeIR(callIR.ID, asm.R0)
 	}
 	if isNetfilterPacketReadAtIntrinsic(calleeExt, b.packagePath) {
 		return b.lowerNetfilterPacketReadAt(callIR)
@@ -7429,8 +7441,8 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		b.emit(asm.StoreImm(asm.R10, b.cgroupFlagSlot, 2, asm.Word))
 		return nil
 	}
-	if isIPv4FlowWrite(calleeExt, b.packagePath) {
-		return b.lowerIPv4FlowWrite(callIR)
+	if isFlowWrite(calleeExt, b.packagePath) {
+		return b.lowerFlowWrite(callIR)
 	}
 	if calleeExt != nil && calleeExt.PkgPath == b.packagePath {
 		if isXDPAdjustIntrinsic(calleeExt, b.packagePath) {
@@ -9246,10 +9258,21 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 // lowerFragmentReadIR limits the transfer to the bytes remaining in the packet.
 // A short read reports both the transferred count and io.EOF.
 func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
-	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+	if call == nil || call.Call == nil {
 		return FormatError("fragment ReadAt requires a destination and offset")
 	}
-	dst, offset := call.Call.Args[0], call.Call.Args[1]
+	var dst, offset ValueID
+	switch {
+	case call.Call.IsInvoke && len(call.Call.Args) == 2:
+		dst, offset = call.Call.Args[0], call.Call.Args[1]
+	case !call.Call.IsInvoke && len(call.Call.Args) == 3:
+		if err := b.requireOriginalContext(call, "XDP.ReadAt"); err != nil {
+			return err
+		}
+		dst, offset = call.Call.Args[1], call.Call.Args[2]
+	default:
+		return FormatError("fragment ReadAt requires a destination and offset")
+	}
 	dstIR := b.irFunction.Value(dst)
 	maxLen, ok := boundedByteSliceLength(dstIR, b.analysis)
 	if !ok || maxLen < 0 || maxLen > maxStackBytes || !byteSliceBackingIsProven(dstIR, b.analysis) {

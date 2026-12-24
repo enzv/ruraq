@@ -1267,9 +1267,6 @@ func staticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ss
 	case *ssa.Call:
 		if !value.Call.IsInvoke() {
 			callee := value.Call.StaticCallee()
-			if concreteType, ok := xdpFragmentReader(callee); ok {
-				return concreteType, value, true, true
-			}
 			if concreteType, ok := isBinaryParametersFileFunction(ExternalFunctionIR(callee)); ok {
 				return concreteType, value, true, true
 			}
@@ -1632,59 +1629,23 @@ func containsFunction(functions []*ssa.Function, target *ssa.Function) bool {
 	return false
 }
 
-func xdpFragmentReader(fn *ssa.Function) (types.Type, bool) {
-	if fn == nil || fn.Name() != "Packet" || fn.Signature.Recv() == nil || fn.Signature.Results().Len() != 1 || !mir.IsIOReaderAtType(fn.Signature.Results().At(0).Type()) {
-		return nil, false
-	}
-	object := fn.Object()
-	if object == nil || object.Pkg() == nil {
-		return nil, false
-	}
-	path := SSAFunctionPackagePath(fn)
-	recv := fn.Signature.Recv().Type()
-	if mir.IsContextType(recv, path, "XDP") {
-		obj := object.Pkg().Scope().Lookup("fragmentReader")
-		if obj == nil {
-			return nil, false
-		}
-		return types.NewPointer(obj.Type()), true
-	}
-	if mir.IsContextType(recv, path, "Netfilter") {
-		obj := object.Pkg().Scope().Lookup("netfilterPacket")
-		if obj == nil {
-			return nil, false
-		}
-		return types.NewPointer(obj.Type()), true
-	}
-	return nil, false
-}
-
-// isXDPFragmentReadAtCall recognizes only ReadAt invoked on the ReaderAt
-// returned directly by this package's XDP.Packet method. The compiler lowers
-// that call as a packet-read intrinsic, so its private fragmentReader receiver
-// does not use the ordinary subprogram receiver ABI.
-func isXDPFragmentReadAtCall(call *ssa.Call, callee *ssa.Function, packagePath string, hooks ReachableHooks) bool {
-	if call == nil || callee == nil || !call.Call.IsInvoke() || call.Call.Method == nil ||
-		call.Call.Method.Name() != "ReadAt" || len(call.Call.Args) != 2 || callee.Signature == nil ||
+// isPacketReadAtIntrinsic recognizes ReadAt invoked on *ruraq.XDP or
+// *ruraq.Netfilter. The compiler lowers those calls as packet-read intrinsics,
+// so their Go method bodies are not BPF subprograms.
+func isPacketReadAtIntrinsic(callee *ssa.Function, packagePath string) bool {
+	if callee == nil || callee.Name() != "ReadAt" || callee.Signature == nil ||
 		callee.Signature.Recv() == nil || callee.Signature.Params().Len() != 2 || callee.Signature.Results().Len() != 2 {
 		return false
 	}
-	if hooks.IsObjectReaderAt == nil || !hooks.IsObjectReaderAt(ExternalFunctionIR(callee), packagePath) || !mir.IsContextType(callee.Signature.Recv().Type(), packagePath, "fragmentReader") {
+	recv := callee.Signature.Recv().Type()
+	if !mir.IsContextType(recv, packagePath, "XDP") && !mir.IsContextType(recv, packagePath, "Netfilter") {
 		return false
 	}
 	buffer, ok := types.Unalias(callee.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
-	if !ok || !types.Identical(types.Unalias(buffer.Elem()), types.Typ[types.Byte]) ||
-		!types.Identical(types.Unalias(callee.Signature.Params().At(1).Type()), types.Typ[types.Int64]) ||
-		!types.Identical(types.Unalias(callee.Signature.Results().At(0).Type()), types.Typ[types.Int]) ||
-		!mir.IsErrorType(callee.Signature.Results().At(1).Type()) {
-		return false
-	}
-	reader, ok := call.Call.Value.(*ssa.Call)
-	if !ok || reader.Call.IsInvoke() {
-		return false
-	}
-	_, ok = xdpFragmentReader(reader.Call.StaticCallee())
-	return ok && mir.IsIOReaderAtType(call.Call.Value.Type())
+	return ok && types.Identical(types.Unalias(buffer.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(callee.Signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(callee.Signature.Results().At(0).Type()), types.Typ[types.Int]) &&
+		mir.IsErrorType(callee.Signature.Results().At(1).Type())
 }
 
 // bindDynamicObjectInterfaceExternalCalls records a single statically
@@ -1977,7 +1938,7 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 					return proofErrorReject(functionPackage.Fset, position, rejectProofPlaceholder, "call target is not statically resolvable")
 				}
 				for _, callee := range callees {
-					if isXDPFragmentReadAtCall(call, callee, ruraqPackagePath, hooks) {
+					if isPacketReadAtIntrinsic(callee, ruraqPackagePath) {
 						// ReadAt is lowered directly from the packet intrinsic at the
 						// call site, so its Go method body is not a BPF subprogram.
 						continue

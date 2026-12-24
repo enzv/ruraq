@@ -10,17 +10,28 @@ import (
 	"ruraq.dev"
 )
 
+type coreTaskStruct struct {
+	_    ruraq.KernelType `btf:"task_struct"`
+	PID  int32            `btf:"pid"`
+	TGID int32            `btf:"tgid"`
+}
+
+type localTaskStruct struct {
+	PID int32
+}
+
 var CoreTaskIDs [3]uint32
 
 var CoreTaskIP [1]uint64
 
-func CoreTaskPortability(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
-	pid := uint32(task.PID)
+func CoreTaskPortability(_ *ruraq.Tracepoint) {
+	task := ruraq.CurrentTask()
+	fields := (*coreTaskStruct)(unsafe.Pointer(task))
+	pid := uint32(fields.PID)
 	if CoreTaskIDs[0] != pid {
 		return
 	}
-	tgid := uint32(task.TGID)
+	tgid := uint32(fields.TGID)
 	CoreTaskIDs[1] = pid
 	CoreTaskIDs[2] = tgid
 	CoreTaskIP[0] = taskInstructionPointer(task)
@@ -32,15 +43,15 @@ func taskInstructionPointer(task *ruraq.Task) uint64 {
 }
 
 func CoreTaskLocalMemory(_ *ruraq.Tracepoint) {
-	task := new(ruraq.Task)
+	task := new(localTaskStruct)
 	task.PID = 17
 	_ = task.PID
 }
 
-func CoreTaskBranch(ctx *ruraq.Tracepoint) {
-	var task *ruraq.Task
+func CoreTaskBranch(_ *ruraq.Tracepoint) {
+	var task *coreTaskStruct
 	if os.Getpid() != 0 {
-		task = ctx.Task()
+		task = (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
 	}
 	if task == nil {
 		return
@@ -48,24 +59,24 @@ func CoreTaskBranch(ctx *ruraq.Tracepoint) {
 	_ = task.PID
 }
 
-func CoreTaskUncheckedNil(ctx *ruraq.Tracepoint) {
-	var task *ruraq.Task
+func CoreTaskUncheckedNil(_ *ruraq.Tracepoint) {
+	var task *coreTaskStruct
 	if os.Getpid() != 0 {
-		task = ctx.Task()
+		task = (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
 	}
 	_ = task.PID
 }
 
-func CoreTaskMixedProvenance(ctx *ruraq.Tracepoint) {
+func CoreTaskMixedProvenance(_ *ruraq.Tracepoint) {
 	task := new(ruraq.Task)
 	if os.Getpid() != 0 {
-		task = ctx.Task()
+		task = ruraq.CurrentTask()
 	}
-	_ = task.PID
+	_ = task.Registers().PC()
 }
 
-func CoreTaskWrite(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func CoreTaskWrite(_ *ruraq.Tracepoint) {
+	task := (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
 	task.PID = 1
 }
 
@@ -74,13 +85,13 @@ func CoreTaskFabricated(_ *ruraq.Tracepoint) {
 	_ = int32(task.Registers().PC())
 }
 
-func CoreTaskUnsafe(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func CoreTaskUnsafe(_ *ruraq.Tracepoint) {
+	task := ruraq.CurrentTask()
 	_ = *(*int32)(unsafe.Add(unsafe.Pointer(task), 4))
 }
 
-func CoreTaskAddressEscape(ctx *ruraq.Tracepoint) {
-	task := ctx.Task()
+func CoreTaskAddressEscape(_ *ruraq.Tracepoint) {
+	task := (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
 	_ = coreScalar(&task.PID)
 }
 

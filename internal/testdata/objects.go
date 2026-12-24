@@ -6,6 +6,7 @@ package fixtures
 import (
 	"net"
 	"net/netip"
+	"os"
 	"sync/atomic"
 	"syscall"
 
@@ -39,53 +40,53 @@ func KernelSocketDoubleClose(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func TaskAcquireRelease(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+func TaskAcquireRelease(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return syscall.EIO
 	}
-	pid := task.PID
+	_, _ = task.Comm()
 	task.Close()
-	TaskPID[0] = uint32(pid)
+	TaskPID[0] = uint32(os.Getpid())
 	return nil
 }
 
-func TaskReleaseBorrowed(ctx *ruraq.Syscall) error {
-	ctx.Task().Close()
+func TaskReleaseBorrowed(_ *ruraq.Syscall) error {
+	ruraq.CurrentTask().Close()
 	return syscall.EIO
 }
 
-func TaskAcquireLeak(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+func TaskAcquireLeak(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return syscall.EIO
 	}
-	_ = task.PID
+	_, _ = task.Comm()
 	return nil
 }
 
-func TaskDoubleRelease(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
-	if task == nil {
-		return syscall.EIO
-	}
-	task.Close()
-	task.Close()
-	return nil
-}
-
-func TaskReadReleased(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+func TaskDoubleRelease(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return syscall.EIO
 	}
 	task.Close()
-	_ = task.PID
+	task.Close()
 	return nil
 }
 
-func TaskReleaseUnchecked(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+func TaskReadReleased(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask().Acquire()
+	if task == nil {
+		return syscall.EIO
+	}
+	task.Close()
+	_, _ = task.Comm()
+	return nil
+}
+
+func TaskReleaseUnchecked(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask().Acquire()
 	task.Close()
 	return nil
 }
@@ -380,12 +381,12 @@ func KptrMapUpdateRejected(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func TaskDeferredClose(ctx *ruraq.Syscall) error {
-	task := ctx.Task().Acquire()
+func TaskDeferredClose(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask().Acquire()
 	if task == nil {
 		return syscall.EIO
 	}
 	defer task.Close()
-	_ = task.PID
+	_, _ = task.Comm()
 	return nil
 }

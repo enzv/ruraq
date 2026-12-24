@@ -497,11 +497,12 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelHelperCall(asm.FnSkRedirectHash, "FnSkRedirectHash"),
 	kernelHelperCall(asm.FnMsgRedirectMap, "FnMsgRedirectMap"),
 	kernelHelperCall(asm.FnMsgRedirectHash, "FnMsgRedirectHash"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "xdpPacket", "AdjustHead", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
+	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "XDP", "AdjustHead", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnXdpGetBuffLen, "FnXdpGetBuffLen"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "xdpPacket", "AdjustTail", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
+	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "XDP", "AdjustTail", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
 	kernelHelperCall(asm.FnKptrXchg, "FnKptrXchg"),
 	kernelHelperCall(asm.FnDynptrRead, "FnDynptrRead"),
+	kernelHelperCall(asm.FnSkbLoadBytes, "FnSkbLoadBytes"),
 	kernelKfuncCall("bpf_obj_new_impl", "object", OwnershipAcquire, "bpf_obj_drop_impl", CallNullableReturn),
 	kernelKfuncCall("bpf_obj_drop_impl", "object", OwnershipRelease, "", CallDestructive),
 	kernelKfuncCall("bpf_arena_alloc_pages", "arena_allocation", OwnershipAcquire, "bpf_arena_free_pages", CallNullableReturn|CallArenaArg),
@@ -513,6 +514,7 @@ var kernelCallTable = [...]KernelCallSpec{
 	kernelKfuncCall(bpfWQSetCallbackImpl, "workqueue", OwnershipNone, "", 0),
 	kernelKfuncCall(bpfWQStartKfunc, "workqueue", OwnershipNone, "", CallSleepable),
 	kernelKfuncCall("bpf_dynptr_from_xdp", "xdp_dynptr", OwnershipNone, "", 0),
+	kernelKfuncCall("bpf_dynptr_from_skb", "skb_dynptr", OwnershipNone, "", 0),
 }
 
 // KernelCallSpecs returns the compiler's helper and kfunc registry. The

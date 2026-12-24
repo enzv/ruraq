@@ -168,8 +168,6 @@ type ContractView struct {
 	AttachTo        string
 	Flags           uint32
 	PreserveContext bool
-	RawScalar       string
-	RawSlot         uint8
 	Observes        bool
 	ReturnsErrno    bool
 	HasEntryABI     bool
@@ -393,6 +391,7 @@ type FunctionAnalysis struct {
 	ParameterSliceProofsIR  map[*Value]DynamicSliceProofIR
 	KernelParametersIR      map[*Value]KernelPointerProof
 	KernelFieldsIR          map[*Inst]any
+	KernelProjections       map[types.Type]*obj.KernelProjection
 	KernelPhisIR            map[*Inst]bool
 	FunctionParameterIR     map[*Value]FunctionParameterPlan
 	IrFunction              *Func

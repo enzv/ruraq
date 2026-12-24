@@ -2978,6 +2978,12 @@ func (b *backend) lowerUnixPtraceRegsPC(call *InstructionIR) error {
 		return err
 	}
 	if !b.coreEnabled {
+		for _, cf := range b.contract.ContextFields {
+			if cf.Member == "ip" {
+				b.emit(asm.LoadMem(asm.R0, asm.R1, cf.Offset, asm.DWord))
+				return b.storeIR(call.ID, asm.R0)
+			}
+		}
 		return FormatError("unix.PtraceRegs.PC requires CO-RE")
 	}
 	b.emitCoreFieldLoad(asm.R0, asm.R1, registersProjection.Root, 0, asm.DWord)

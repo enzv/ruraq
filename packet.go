@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Authors of Ruraq
+
+package ruraq
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+)
+
+// XDP identifies the context parameter of an XDP program. The context
+// is opaque; use its packet read methods to access data with bounds checks.
+type XDP struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	// The compiler replaces Bytes with the packet pointers from the BPF context.
+	Data []byte
+}
+
+var _ io.ReaderAt = (*XDP)(nil)
+
+// Bytes returns the linear packet bytes. Reacquire them after either resize operation.
+func (x *XDP) Bytes() []byte { return x.Data }
+
+// AdjustHead moves the start by delta bytes and invalidates previous packet views.
+func (x *XDP) AdjustHead(delta int32) error {
+	if delta < 0 || int64(delta) > int64(len(x.Data)) {
+		return syscall.EINVAL
+	}
+	x.Data = x.Data[delta:]
+	return nil
+}
+
+// AdjustTail moves the end by delta bytes and invalidates previous packet views.
+func (x *XDP) AdjustTail(delta int32) error {
+	length := int64(len(x.Data)) + int64(delta)
+	if length < 0 || length > int64(cap(x.Data)) {
+		return syscall.EINVAL
+	}
+	x.Data = x.Data[:int(length)]
+	return nil
+}
+
+// Redirect requests XDP redirection to dev. In eBPF, lookup-and-redirect over
+// a package-level [N]net.Interface or map[uint32]net.Interface fuses into
+// bpf_redirect_map.
+func (*XDP) Redirect(dev net.Interface) Verdict {
+	if dev.Index == 0 {
+		return Drop
+	}
+	return Redirect
+}
+
+// ReadAt reads packet bytes starting at offset off into p, including
+// non-linear XDP fragments. Programs using ReadAt are compiled with XDP
+// fragment support.
+func (x *XDP) ReadAt(p []byte, off int64) (n int, err error) {
+	return bytes.NewReader(x.Data).ReadAt(p, off)
+}
+
+// TC identifies the opaque __sk_buff context used by supported packet
+// hooks. The selected hook determines which methods can be used.
+type TC struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns the writable linear part of the packet.
+func (t *TC) Bytes() []byte { return t.Data }
+
+// Redirect requests that the TC classifier redirect the packet to dev.
+func (*TC) Redirect(dev net.Interface) Verdict {
+	if dev.Index == 0 {
+		return Drop
+	}
+	return Redirect
+}
+
+// CgroupSKB identifies a read-only cgroup socket-buffer program. Its
+// ingress or egress attach type is selected by the ELF section.
+type CgroupSKB struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data       []byte
+	congestion bool
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (c *CgroupSKB) Bytes() []byte { return c.Data }
+
+// ReportCongestion signals ECN/congestion on cgroup_skb/egress by setting
+// bit 1 of the program's return verdict before exit.
+func (c *CgroupSKB) ReportCongestion() {
+	c.congestion = true
+}
+
+// SocketFilter identifies a socket filter program (socket).
+type SocketFilter struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (s *SocketFilter) Bytes() []byte { return s.Data }
+
+// LWT identifies a lightweight-tunnel packet program. Its operation is
+// selected by the ELF section.
+type LWT struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (l *LWT) Bytes() []byte { return l.Data }
+
+// SKSKB identifies an sk_skb parser or verdict program. The ELF section
+// selects the operation.
+type SKSKB struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (s *SKSKB) Bytes() []byte { return s.Data }
+
+// Redirect redirects the socket buffer to c. In eBPF, lookup-and-redirect over
+// a package-level [N]net.Conn or map[K]net.Conn fuses into bpf_sk_redirect_map
+// or bpf_sk_redirect_hash.
+func (*SKSKB) Redirect(c net.Conn, ingress bool) Verdict {
+	if c == nil {
+		return Drop
+	}
+	return Pass
+}
+
+// Netfilter identifies an IPv4 or IPv6 Netfilter hook invocation.
+type Netfilter struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+var _ io.ReaderAt = (*Netfilter)(nil)
+
+// ReadAt reads packet bytes starting at offset off into p. In eBPF, it
+// requires CO-RE and a GPL-compatible BPF object.
+func (n *Netfilter) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(len(n.Data)) {
+		return 0, io.EOF
+	}
+	copied := copy(p, n.Data[off:])
+	if copied < len(p) {
+		return copied, io.EOF
+	}
+	return copied, nil
+}
+
+// FlowDissector identifies the packet view of a flow dissector.
+type FlowDissector struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (f *FlowDissector) Bytes() []byte { return f.Data }
+
+// SetFlow records IPv4 or IPv6 endpoints and transport metadata in the flow
+// keys. transportOffset is the byte offset of the transport header.
+func (*FlowDissector) SetFlow(transportOffset uint16, protocol uint8, src, dst netip.AddrPort) {
+	panic(errIntrinsic)
+}
+
+// ReusePort identifies a packet selecting a socket in a reuseport group.
+type ReusePort struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (r *ReusePort) Bytes() []byte { return r.Data }
+
+// SocketMessage identifies a message sent on a sockmap socket.
+type SocketMessage struct {
+	// Data is the host-side packet buffer used by tests and native examples.
+	Data []byte
+}
+
+// Bytes returns a read-only view of the linear part of the packet.
+func (s *SocketMessage) Bytes() []byte { return s.Data }
+
+// Redirect redirects the socket message to c. In eBPF, lookup-and-redirect
+// over a package-level [N]net.Conn or map[K]net.Conn fuses into
+// bpf_msg_redirect_map or bpf_msg_redirect_hash.
+func (*SocketMessage) Redirect(c net.Conn, ingress bool) Verdict {
+	if c == nil {
+		return Drop
+	}
+	return Pass
+}

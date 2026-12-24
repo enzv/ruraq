@@ -86,12 +86,12 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 		return b.lowerKernelSocketWriteIR(call, call.Call.Args[0], call.Call.Args[1])
 	case dynamicObjectSocketRelease:
 		return b.lowerKernelSocketReleaseIR(call)
-	case dynamicObjectFragmentReader:
-		b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord))
-		return b.storeIR(call.ID, asm.R0)
 	case dynamicObjectBinaryFile:
 		return b.lowerBinaryParametersFileIR(call)
 	case dynamicObjectFileReadAt:
+		if operation.Kfunc == "bpf_dynptr_from_xdp" {
+			return b.lowerFragmentReadIR(call)
+		}
 		if len(call.Call.Args) != 3 {
 			return FormatError("kernelFile.ReadAt requires a receiver, destination, and offset")
 		}

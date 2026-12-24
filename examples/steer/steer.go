@@ -24,12 +24,12 @@ var portTable = make(map[uint16]*portStats, 256)
 // FilterNetfilter enforces per-port drop policy at IPv4 Netfilter hooks while
 // updating packet and drop counters atomically under bpf_spin_lock.
 func FilterNetfilter(nf *ruraq.Netfilter) ruraq.Verdict {
-	pkt := nf.Bytes()
-	if len(pkt) < 24 {
+	var hdr [24]byte
+	if _, err := nf.ReadAt(hdr[:], 0); err != nil {
 		return ruraq.Pass
 	}
 	// IPv4 without options (20 bytes) + TCP/UDP destination port at [22:24].
-	dstPort := binary.BigEndian.Uint16(pkt[22:24])
+	dstPort := binary.BigEndian.Uint16(hdr[22:24])
 	st, ok := portTable[dstPort]
 	if !ok {
 		return ruraq.Pass

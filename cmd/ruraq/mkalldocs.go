@@ -1522,7 +1522,7 @@ func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
 	if strings.Contains(text, "sync.Mutex") {
 		feats["spin-lock"] = true
 	}
-	if strings.Contains(text, "SyscallResult()") {
+	if strings.Contains(text, "raw_tp/sys_exit") {
 		feats["raw_tp_syscalls"] = true
 	}
 	if strings.Contains(text, "make(chan ") {
