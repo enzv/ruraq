@@ -934,7 +934,7 @@ func (f *stackFrame) alloc(size, alignment int) (int16, error) {
 	if limit <= 0 || limit > maxStackBytes {
 		limit = maxStackBytes
 	}
-	next := alignTo(f.used, alignment) + size
+	next := alignTo(f.used+size, alignment)
 	if next > limit {
 		fn := f.fnName
 		if fn == "" {
@@ -1575,14 +1575,14 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		}
 		if key > 0 {
 			var err error
-			b.resourceScratch.key, err = b.allocate(key)
+			b.resourceScratch.key, err = b.allocateAligned(key, 8)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if value > 0 {
 			var err error
-			b.resourceScratch.value, err = b.allocate(value)
+			b.resourceScratch.value, err = b.allocateAligned(value, 8)
 			if err != nil {
 				return nil, err
 			}
@@ -2623,9 +2623,23 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
-				offset, err := b.allocateAligned(layout.Size, layout.Alignment)
-				if err != nil {
-					return nil, wrapSourceError(fset, instructionIR.Position, err)
+				var offset int16
+				if color, colored := aggColors[instructionIR.ID]; colored &&
+					aggGroups[color].size >= layout.Size && aggGroups[color].alignment >= layout.Alignment {
+					offset = aggGroupOffsets[color]
+					if offset == 0 {
+						group := aggGroups[color]
+						offset, err = b.allocateAligned(group.size, group.alignment)
+						if err != nil {
+							return nil, wrapSourceError(fset, instructionIR.Position, err)
+						}
+						aggGroupOffsets[color] = offset
+					}
+				} else {
+					offset, err = b.allocateAligned(layout.Size, layout.Alignment)
+					if err != nil {
+						return nil, wrapSourceError(fset, instructionIR.Position, err)
+					}
 				}
 				b.aggregatesIR[instructionIR.ID] = localStorage{offset: offset, size: layout.Size}
 				resultStorageAllocated = true
@@ -2670,6 +2684,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				if _, assigned := b.registersIR[instructionIR.ID]; !assigned {
 					if _, exists := b.slotsIR[instructionIR.ID]; !exists {
 						valueIR := b.irFunction.Value(instructionIR.ID)
+						if b.canSkipDeadValueSlotIR(instructionIR, valueIR) {
+							continue
+						}
 						offset, err := b.allocateValueSlotIR(valueIR)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -2896,6 +2913,9 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 			if value == nil || value.Kind == ValConst {
 				continue
 			}
+			if b.canSkipDeadValueSlotIR(instruction, value) {
+				continue
+			}
 			if _, staticFn := staticFunctionValueTargetsIR(value, make(map[ValueID]bool)); staticFn {
 				continue
 			}
@@ -3020,7 +3040,33 @@ func (b *backend) storeValueIR(id ValueID, register asm.Register) error {
 		b.emit(asm.StoreMem(asm.R10, offset, register, asm.DWord))
 		return nil
 	}
+	if len(value.Users) == 0 && (isScalar(value.Type) || isPointerType(value.Type)) {
+		return nil
+	}
 	return FormatError("IR value %d has no backend register or stack slot", id)
+}
+
+func (b *backend) canSkipDeadValueSlotIR(inst *InstructionIR, value *ValueIR) bool {
+	if inst == nil || value == nil || len(value.Users) != 0 {
+		return false
+	}
+	if !isScalar(value.Type) && !isPointerType(value.Type) {
+		return false
+	}
+	switch inst.Operation {
+	case IROpAlloc, IROpSlice, IROpMakeClosure, IROpPhi:
+		return false
+	}
+	if _, isPkt := analysisPacketViewForIR(b.analysis, value.ID); isPkt {
+		return false
+	}
+	if inst.Operation == IROpCall && inst.Call != nil && inst.Call.Builtin == "copy" {
+		dst, src, ok := copySliceLayoutsOfIR(inst, b.analysis)
+		if !ok || dst.length.Min.Cmp(dst.length.Max) != 0 || src.length.Min.Cmp(src.length.Max) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *backend) valueLabelIR(id ValueID, suffix string) string {
@@ -4231,7 +4277,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			if (class == asm.ALU64Class || class == asm.ALUClass) && op.ALUOp() == asm.Mov && op.Source() == asm.ImmSource &&
 				nextClass == asm.StXClass && nextOp.Mode() == asm.MemMode && next.Src == inst.Dst && next.Dst != inst.Dst {
 				baseClass := attrs[i+1].Regs[next.Dst].Class
-				if baseClass != VerifierContextPointer && attrs[i+1].LiveOutRegs&regMaskBit(inst.Dst) == 0 {
+				if (baseClass == VerifierStackPointer || baseClass == isa.VerifierMapValuePointer) && attrs[i+1].LiveOutRegs&regMaskBit(inst.Dst) == 0 {
 					imm := inst.Constant
 					if class == asm.ALUClass {
 						imm = int64(int32(uint32(imm)))
@@ -4512,6 +4558,42 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 		sourceID, hasSource := phiEdge(phi)
 		if !hasSource {
 			return FormatError("ruraq: inconsistent IR phi node")
+		}
+		if destStorage, isAgg := b.aggregatesIR[phi.ID]; isAgg {
+			if sourceID == phi.ID || destStorage.size <= 0 {
+				continue
+			}
+			srcVal := b.irFunction.Value(sourceID)
+			if srcVal != nil && srcVal.IsConst() {
+				b.zeroMemory(destStorage.offset, destStorage.size)
+				continue
+			}
+			if srcStorage, hasSrc := b.aggregatesIR[sourceID]; hasSrc {
+				if srcStorage.offset == destStorage.offset {
+					continue
+				}
+				for copied := 0; copied < destStorage.size; {
+					rem := destStorage.size - copied
+					srcOff := srcStorage.offset + int16(copied)
+					dstOff := destStorage.offset + int16(copied)
+					switch {
+					case rem >= 8 && int(srcOff)%8 == 0 && int(dstOff)%8 == 0:
+						b.emit(asm.LoadMem(asm.R0, asm.R10, srcOff, asm.DWord), asm.StoreMem(asm.R10, dstOff, asm.R0, asm.DWord))
+						copied += 8
+					case rem >= 4 && int(srcOff)%4 == 0 && int(dstOff)%4 == 0:
+						b.emit(asm.LoadMem(asm.R0, asm.R10, srcOff, asm.Word), asm.StoreMem(asm.R10, dstOff, asm.R0, asm.Word))
+						copied += 4
+					case rem >= 2 && int(srcOff)%2 == 0 && int(dstOff)%2 == 0:
+						b.emit(asm.LoadMem(asm.R0, asm.R10, srcOff, asm.Half), asm.StoreMem(asm.R10, dstOff, asm.R0, asm.Half))
+						copied += 2
+					default:
+						b.emit(asm.LoadMem(asm.R0, asm.R10, srcOff, asm.Byte), asm.StoreMem(asm.R10, dstOff, asm.R0, asm.Byte))
+						copied++
+					}
+				}
+				continue
+			}
+			return FormatError("aggregate phi edge %d -> %d has no stack storage", sourceID, phi.ID)
 		}
 		if sourceID != phi.ID {
 			copies = append(copies, phiEdgeCopy{destination: phi.ID, source: sourceID})
@@ -4856,11 +4938,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	}
 	if analysisPacketInstructionIR(b.analysis, instructionIR) &&
 		!(instructionIR.Operation == IROpIf &&
-			(packetLengthIsTotalForContext(b.contract.Kind) || b.contract.Kind == ebpf.CGroupSKB)) {
+			b.usesPacketTotalLengthGuard()) {
 		b.lowerPacketInstructionIR(instructionIR)
 		return nil
 	}
-	if analysisFusedPacketCheckIR(b.analysis, instructionIR.ID) {
+	if analysisFusedPacketCheckIR(b.analysis, instructionIR.ID) && !b.usesPacketTotalLengthGuard() {
 		return nil
 	}
 	for _, feature := range b.features {
@@ -5708,10 +5790,13 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			b.normalize(resultRegister, result.Type)
 		}
 		if b.entry && b.cgroupFlagSlot != 0 {
+			done := b.newLabel("cgroup_flag_done")
 			b.emit(
 				asm.LoadMem(asm.R1, asm.R10, b.cgroupFlagSlot, asm.Word),
-				asm.Or.Reg(resultRegister, asm.R1),
+				asm.JEq.Imm(asm.R1, 0, done),
+				asm.Or.Imm(resultRegister, 2),
 			)
+			b.mark(done)
 		}
 		if b.entry && b.asyncFailureFlag {
 			success := b.newLabel("async_admitted")
@@ -9234,6 +9319,9 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 			}
 			value := b.irFunction.Value(instruction.ID)
 			if value == nil || value.Kind == ValConst {
+				continue
+			}
+			if b.canSkipDeadValueSlotIR(instruction, value) {
 				continue
 			}
 			if _, staticFunctionValue := staticFunctionValueTargetsIR(value, make(map[ValueID]bool)); staticFunctionValue {

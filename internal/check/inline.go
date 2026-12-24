@@ -1815,12 +1815,16 @@ func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func,
 	if calleeHasLocalStructReceiverIR(module, caller, callee, call) {
 		return true
 	}
+	hasSliceParam := false
 	hasNonScalarSliceParam := false
 	for _, pID := range callee.Params {
 		if pv := callee.Value(pID); pv != nil && pv.Type != nil {
-			if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok && !isScalar(sl.Elem()) {
-				hasNonScalarSliceParam = true
-				break
+			if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok {
+				hasSliceParam = true
+				if !isScalar(sl.Elem()) {
+					hasNonScalarSliceParam = true
+					break
+				}
 			}
 		}
 	}
@@ -1846,7 +1850,7 @@ func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func,
 		// Still allow same-package callees that cannot cross the BPF subprogram
 		// ABI boundary: slice-returning callees in non-root packages,
 		// multi-return slice-returning callees, multi-word struct returns in
-		// non-root packages, and indexed/phi pointer parameters.
+		// non-root packages or slice-parameter helpers, and indexed/phi pointer parameters.
 		needsABIInline := false
 		if callee.Signature != nil {
 			res := callee.Signature.Results()
@@ -1856,7 +1860,7 @@ func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func,
 					needsABIInline = true
 					break
 				}
-				if nonRoot && isMultiWordStructTypeIR(rt, sizes) {
+				if (nonRoot || (hasSliceParam && res.Len() > 1)) && isMultiWordStructTypeIR(rt, sizes) {
 					needsABIInline = true
 					break
 				}
@@ -1891,7 +1895,7 @@ func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func,
 			if _, ok := types.Unalias(rt).Underlying().(*types.Pointer); ok {
 				return true
 			}
-			if nonRoot && isMultiWordStructTypeIR(rt, sizes) {
+			if (nonRoot || (hasSliceParam && res.Len() > 1)) && isMultiWordStructTypeIR(rt, sizes) {
 				return true
 			}
 			if isStringType(rt) {

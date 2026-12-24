@@ -324,6 +324,44 @@ func forEachInstructionUse(function *FunctionIR, analysis *functionAnalysis, ins
 // conservative linear intervals for values that need stack slots. CFG liveness extends
 // intervals across branches and loop backedges. Pointer values and phi results stay in
 // dedicated stack slots so their verifier type and edge-copy semantics remain explicit.
+// rpoBlocks returns the blocks of function in reverse post-order starting from
+// entry (with any unreachable blocks appended deterministically). Ordering
+// linear-scan positions in RPO keeps inlined subgraphs contiguous within their
+// caller branch and places loop exits after loop bodies.
+func rpoBlocks(blocks []*BlockIR) []*BlockIR {
+	if len(blocks) <= 1 {
+		return blocks
+	}
+	inFunc := make(map[*BlockIR]bool, len(blocks))
+	for _, b := range blocks {
+		inFunc[b] = true
+	}
+	visited := make(map[*BlockIR]bool, len(blocks))
+	post := make([]*BlockIR, 0, len(blocks))
+	var dfs func(*BlockIR)
+	dfs = func(b *BlockIR) {
+		if b == nil || !inFunc[b] || visited[b] {
+			return
+		}
+		visited[b] = true
+		for _, succ := range b.Successors {
+			dfs(succ)
+		}
+		post = append(post, b)
+	}
+	dfs(blocks[0])
+	rpo := make([]*BlockIR, 0, len(blocks))
+	for i := len(post) - 1; i >= 0; i-- {
+		rpo = append(rpo, post[i])
+	}
+	for _, b := range blocks {
+		if !visited[b] {
+			rpo = append(rpo, b)
+		}
+	}
+	return rpo
+}
+
 func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedRegisters ...asm.Register) scalarAllocation {
 	if function == nil {
 		return scalarAllocation{}
@@ -332,11 +370,14 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 	if analysis != nil {
 		omitted = analysis.OmittedRangeInstrsIR
 	}
+	orderedBlocks := rpoBlocks(function.Blocks)
 	positions := make(map[*InstructionIR]int)
-	blockEnds := make(map[*BlockIR]int, len(function.Blocks))
+	blockStarts := make(map[*BlockIR]int, len(orderedBlocks))
+	blockEnds := make(map[*BlockIR]int, len(orderedBlocks))
 	implicitUsers := make(map[ValueID][]*InstructionIR)
 	position := 0
-	for _, block := range function.Blocks {
+	for _, block := range orderedBlocks {
+		blockStart := position
 		for _, instruction := range block.Instructions {
 			if omitted[instruction] {
 				continue
@@ -347,21 +388,36 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 				implicitUsers[used] = append(implicitUsers[used], instruction)
 			})
 		}
+		blockStarts[block] = blockStart
 		blockEnds[block] = position - 1
 	}
 	if position == 0 {
 		return scalarAllocation{}
 	}
 	liveIn, liveOut := computeBlockLiveness(function, analysis, omitted)
+	firstLiveBlockStart := make([]int, len(function.Values))
+	for i := range firstLiveBlockStart {
+		firstLiveBlockStart[i] = position
+	}
 	lastLiveBlockEnd := make([]int, len(function.Values))
-	for _, block := range function.Blocks {
+	for _, block := range orderedBlocks {
+		start := blockStarts[block]
 		end := blockEnds[block]
+		if end < start {
+			continue
+		}
 		liveIn[block].forEach(func(value ValueID) {
+			if int(value) < len(firstLiveBlockStart) && start < firstLiveBlockStart[value] {
+				firstLiveBlockStart[value] = start
+			}
 			if int(value) < len(lastLiveBlockEnd) && end > lastLiveBlockEnd[value] {
 				lastLiveBlockEnd[value] = end
 			}
 		})
 		liveOut[block].forEach(func(value ValueID) {
+			if int(value) < len(firstLiveBlockStart) && start < firstLiveBlockStart[value] {
+				firstLiveBlockStart[value] = start
+			}
 			if int(value) < len(lastLiveBlockEnd) && end > lastLiveBlockEnd[value] {
 				lastLiveBlockEnd[value] = end
 			}
@@ -462,14 +518,24 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 					if edge.Value != id || edge.Pred == nil {
 						continue
 					}
-					if usePosition, ok := lastInstructionPosition(edge.Pred, positions); ok && usePosition > end {
-						end = usePosition
+					if usePosition, ok := lastInstructionPosition(edge.Pred, positions); ok {
+						if usePosition < start {
+							start = usePosition
+						}
+						if usePosition > end {
+							end = usePosition
+						}
 					}
 				}
 				return
 			}
-			if usePosition, ok := positions[user]; ok && usePosition > end {
-				end = usePosition
+			if usePosition, ok := positions[user]; ok {
+				if usePosition < start {
+					start = usePosition
+				}
+				if usePosition > end {
+					end = usePosition
+				}
 			}
 		}
 		for _, user := range value.Users {
@@ -477,6 +543,9 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		}
 		for _, user := range implicitUsers[id] {
 			extendEnd(user)
+		}
+		if int(id) < len(firstLiveBlockStart) && firstLiveBlockStart[id] < start {
+			start = firstLiveBlockStart[id]
 		}
 		if int(id) < len(lastLiveBlockEnd) && lastLiveBlockEnd[id] > end {
 			end = lastLiveBlockEnd[id]
@@ -672,46 +741,194 @@ func colorSpilledScalars(intervals []liveInterval, registers map[ValueID]asm.Reg
 type allocColorGroup struct {
 	size      int
 	alignment int
-	end       int
+}
+
+// cfgReachability stores transitive block reachability (reflexive) in an
+// acyclic CFG for exact path-based liveness and mutual-exclusion coloring.
+type cfgReachability struct {
+	index map[*BlockIR]int
+	reach [][]bool // reach[u][v] is true iff block v is reachable from block u (u == v included)
+}
+
+func computeCFGReachability(blocks []*BlockIR) cfgReachability {
+	n := len(blocks)
+	idx := make(map[*BlockIR]int, n)
+	for i, b := range blocks {
+		idx[b] = i
+	}
+	reach := make([][]bool, n)
+	for i := range n {
+		row := make([]bool, n)
+		row[i] = true
+		queue := []int{i}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, succ := range blocks[cur].Successors {
+				if j, ok := idx[succ]; ok && !row[j] {
+					row[j] = true
+					queue = append(queue, j)
+				}
+			}
+		}
+		reach[i] = row
+	}
+	return cfgReachability{index: idx, reach: reach}
+}
+
+// cfgLiveSpan captures the exact per-block live intervals of one stack object
+// (non-escaping alloc or aggregate value) in an acyclic CFG.
+type cfgLiveSpan struct {
+	id        ValueID
+	size      int
+	alignment int
+	// spans[blockIdx] = [start, end] inclusive instruction indices within blockIdx
+	// (0 for live-in, len(block.Instructions) for live-out); missing means dead.
+	spans map[int][2]int
+}
+
+func buildCFGLiveSpan(
+	id ValueID,
+	size, alignment int,
+	defSites map[int]int, // blockIdx -> earliest def instruction index in that block
+	useSites map[int]int, // blockIdx -> latest use instruction index in that block
+	blocks []*BlockIR,
+	cfg cfgReachability,
+) cfgLiveSpan {
+	n := len(blocks)
+	spans := make(map[int][2]int)
+	for b := range n {
+		fromDef := false
+		strictFromDef := false
+		for d := range defSites {
+			if cfg.reach[d][b] {
+				fromDef = true
+				if d != b {
+					strictFromDef = true
+				}
+			}
+		}
+		if !fromDef {
+			continue
+		}
+		toUse := false
+		strictToUse := false
+		for u := range useSites {
+			if cfg.reach[b][u] {
+				toUse = true
+				if u != b {
+					strictToUse = true
+				}
+			}
+		}
+		if !toUse {
+			if dIdx, isDef := defSites[b]; isDef {
+				spans[b] = [2]int{dIdx, dIdx}
+			}
+			continue
+		}
+		start := 0
+		if !strictFromDef {
+			if dIdx, isDef := defSites[b]; isDef {
+				start = dIdx
+			}
+		}
+		end := len(blocks[b].Instructions)
+		if !strictToUse {
+			if uIdx, isUse := useSites[b]; isUse {
+				end = uIdx
+			}
+		}
+		if end < start {
+			end = start
+		}
+		spans[b] = [2]int{start, end}
+	}
+	return cfgLiveSpan{id: id, size: size, alignment: alignment, spans: spans}
+}
+
+func cfgLiveSpansInterfere(a, b cfgLiveSpan) bool {
+	if len(a.spans) > len(b.spans) {
+		a, b = b, a
+	}
+	for blk, sa := range a.spans {
+		if sb, ok := b.spans[blk]; ok {
+			if sa[0] <= sb[1] && sb[0] <= sa[1] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func colorCFGLiveSpans(items []cfgLiveSpan) (map[ValueID]int, []allocColorGroup) {
+	if len(items) < 2 {
+		return nil, nil
+	}
+	// Color larger items first so big structs/arrays share with each other rather
+	// than inflating small 4-byte slots.
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].size != items[j].size {
+			return items[i].size > items[j].size
+		}
+		if items[i].alignment != items[j].alignment {
+			return items[i].alignment > items[j].alignment
+		}
+		return items[i].id < items[j].id
+	})
+	colors := make(map[ValueID]int, len(items))
+	var groups []allocColorGroup
+	var members [][]cfgLiveSpan
+	for _, item := range items {
+		chosen := -1
+		for g := range groups {
+			conflict := false
+			for _, m := range members[g] {
+				if cfgLiveSpansInterfere(item, m) {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				chosen = g
+				break
+			}
+		}
+		if chosen == -1 {
+			chosen = len(groups)
+			groups = append(groups, allocColorGroup{size: item.size, alignment: item.alignment})
+			members = append(members, []cfgLiveSpan{item})
+		} else {
+			if item.size > groups[chosen].size {
+				groups[chosen].size = item.size
+			}
+			if item.alignment > groups[chosen].alignment {
+				groups[chosen].alignment = item.alignment
+			}
+			members[chosen] = append(members[chosen], item)
+		}
+		colors[item.id] = chosen
+	}
+	return colors, groups
 }
 
 // colorNonEscapingAllocs assigns disjoint non-escaping local IROpAlloc
 // instructions to shared aligned stack regions. Allocations used by defer or
 // with cycle-wrapped lifetimes are left uncolored (dedicated slots).
 func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
-	if function == nil || sizes == nil {
+	if function == nil || sizes == nil || hasControlFlowCycleIR(function.Blocks) {
 		return nil, nil
 	}
-	positions := make(map[*InstructionIR]int)
-	position := 0
+	cfg := computeCFGReachability(function.Blocks)
+	instPos := make(map[*InstructionIR]int)
 	for _, block := range function.Blocks {
-		for _, instruction := range block.Instructions {
-			if omitted[instruction] {
-				continue
-			}
-			positions[instruction] = position
-			position++
+		for idx, inst := range block.Instructions {
+			instPos[inst] = idx
 		}
 	}
-	if position == 0 {
-		return nil, nil
-	}
-	if hasControlFlowCycleIR(function.Blocks) {
-		// In functions with loops, keep local allocations distinct unless
-		// proven loop-local to avoid cross-iteration aliasing.
-		return nil, nil
-	}
-
-	type allocItem struct {
-		id        ValueID
-		start     int
-		end       int
-		size      int
-		alignment int
-	}
-	var items []allocItem
-	for _, block := range function.Blocks {
-		for _, inst := range block.Instructions {
+	var items []cfgLiveSpan
+	for bIdx, block := range function.Blocks {
+		for iIdx, inst := range block.Instructions {
 			if omitted[inst] || inst.Operation != IROpAlloc || inst.ID == NoValue {
 				continue
 			}
@@ -728,11 +945,8 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 			if sz <= 0 || align <= 0 || align > 8 {
 				continue
 			}
-			start, ok := positions[inst]
-			if !ok {
-				continue
-			}
-			end := start
+			defSites := map[int]int{bIdx: iIdx}
+			useSites := map[int]int{bIdx: iIdx}
 			// Transitively trace all derived pointers from this alloc.
 			seen := map[ValueID]bool{inst.ID: true}
 			work := []*ValueIR{val}
@@ -748,8 +962,13 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 						unsafe = true
 						break
 					}
-					if pos, found := positions[user]; found && pos > end {
-						end = pos
+					if user.Block != nil {
+						if ub, ok := cfg.index[user.Block]; ok {
+							uIdx := instPos[user]
+							if prev, exists := useSites[ub]; !exists || uIdx > prev {
+								useSites[ub] = uIdx
+							}
+						}
 					}
 					if user.ID != NoValue && !seen[user.ID] {
 						switch user.Operation {
@@ -768,91 +987,34 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 			if unsafe {
 				continue
 			}
-			items = append(items, allocItem{
-				id:        inst.ID,
-				start:     start,
-				end:       end,
-				size:      sz,
-				alignment: align,
-			})
+			items = append(items, buildCFGLiveSpan(inst.ID, sz, align, defSites, useSites, function.Blocks, cfg))
 		}
 	}
-	if len(items) < 2 {
-		return nil, nil
-	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].start != items[j].start {
-			return items[i].start < items[j].start
-		}
-		return items[i].id < items[j].id
-	})
-	colors := make(map[ValueID]int, len(items))
-	var groups []allocColorGroup
-	for _, item := range items {
-		chosen := -1
-		for idx := range groups {
-			if groups[idx].end < item.start {
-				chosen = idx
-				break
-			}
-		}
-		if chosen == -1 {
-			chosen = len(groups)
-			groups = append(groups, allocColorGroup{
-				size:      item.size,
-				alignment: item.alignment,
-				end:       item.end,
-			})
-		} else {
-			if item.size > groups[chosen].size {
-				groups[chosen].size = item.size
-			}
-			if item.alignment > groups[chosen].alignment {
-				groups[chosen].alignment = item.alignment
-			}
-			groups[chosen].end = item.end
-		}
-		colors[item.id] = chosen
-	}
-	return colors, groups
+	return colorCFGLiveSpans(items)
 }
 
 // colorDisjointAggregates assigns disjoint aggregate-valued SSA instructions
-// (e.g. map lookup value copies, struct loads, extracts) to shared aligned
-// stack regions when the function has no control-flow cycles.
+// (e.g. map lookup value copies, struct loads, netip values, extracts, phis) to
+// shared aligned stack regions when the function has no control-flow cycles.
 func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
 	if function == nil || sizes == nil || hasControlFlowCycleIR(function.Blocks) {
 		return nil, nil
 	}
-	positions := make(map[*InstructionIR]int)
-	position := 0
+	cfg := computeCFGReachability(function.Blocks)
+	instPos := make(map[*InstructionIR]int)
 	for _, block := range function.Blocks {
-		for _, instruction := range block.Instructions {
-			if omitted[instruction] {
-				continue
-			}
-			positions[instruction] = position
-			position++
+		for idx, inst := range block.Instructions {
+			instPos[inst] = idx
 		}
 	}
-	if position == 0 {
-		return nil, nil
-	}
-	type aggItem struct {
-		id        ValueID
-		start     int
-		end       int
-		size      int
-		alignment int
-	}
-	var items []aggItem
-	for _, block := range function.Blocks {
-		for _, inst := range block.Instructions {
-			if omitted[inst] || inst.ID == NoValue || inst.Operation == IROpAlloc || inst.Operation == IROpPhi {
+	var items []cfgLiveSpan
+	for bIdx, block := range function.Blocks {
+		for iIdx, inst := range block.Instructions {
+			if omitted[inst] || inst.ID == NoValue || inst.Operation == IROpAlloc {
 				continue
 			}
 			val := function.Value(inst.ID)
-			if val == nil || val.Type == nil || !isAggregateType(val.Type) {
+			if val == nil || val.Type == nil || (!isAggregateType(val.Type) && !isAggregateWithUniqueHandle(val.Type)) {
 				continue
 			}
 			sz := int(sizes.Sizeof(val.Type))
@@ -860,64 +1022,60 @@ func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bo
 			if sz <= 0 || align <= 0 || align > 8 {
 				continue
 			}
-			start, ok := positions[inst]
-			if !ok {
-				continue
+			defSites := map[int]int{bIdx: iIdx}
+			useSites := map[int]int{bIdx: iIdx}
+			if inst.Operation == IROpPhi {
+				for _, edge := range inst.PhiEdges {
+					if edge.Pred == nil {
+						continue
+					}
+					if pb, ok := cfg.index[edge.Pred]; ok {
+						pEnd := len(edge.Pred.Instructions)
+						if prev, exists := defSites[pb]; !exists || pEnd < prev {
+							defSites[pb] = pEnd
+						}
+					}
+				}
 			}
-			end := start
 			unsafe := false
 			for _, user := range val.Users {
 				if omitted[user] {
 					continue
 				}
-				if user.Operation == IROpDefer || user.Operation == IROpPhi {
+				if user.Operation == IROpDefer {
 					unsafe = true
 					break
 				}
-				if pos, found := positions[user]; found && pos > end {
-					end = pos
+				if user.Operation == IROpPhi {
+					for _, edge := range user.PhiEdges {
+						if edge.Value != inst.ID || edge.Pred == nil {
+							continue
+						}
+						if pb, ok := cfg.index[edge.Pred]; ok {
+							pEnd := len(edge.Pred.Instructions)
+							if prev, exists := useSites[pb]; !exists || pEnd > prev {
+								useSites[pb] = pEnd
+							}
+						}
+					}
+					continue
+				}
+				if user.Block != nil {
+					if ub, ok := cfg.index[user.Block]; ok {
+						uIdx := instPos[user]
+						if prev, exists := useSites[ub]; !exists || uIdx > prev {
+							useSites[ub] = uIdx
+						}
+					}
 				}
 			}
 			if unsafe {
 				continue
 			}
-			items = append(items, aggItem{id: inst.ID, start: start, end: end, size: sz, alignment: align})
+			items = append(items, buildCFGLiveSpan(inst.ID, sz, align, defSites, useSites, function.Blocks, cfg))
 		}
 	}
-	if len(items) < 2 {
-		return nil, nil
-	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].start != items[j].start {
-			return items[i].start < items[j].start
-		}
-		return items[i].id < items[j].id
-	})
-	colors := make(map[ValueID]int, len(items))
-	var groups []allocColorGroup
-	for _, item := range items {
-		chosen := -1
-		for idx := range groups {
-			if groups[idx].end < item.start {
-				chosen = idx
-				break
-			}
-		}
-		if chosen == -1 {
-			chosen = len(groups)
-			groups = append(groups, allocColorGroup{size: item.size, alignment: item.alignment, end: item.end})
-		} else {
-			if item.size > groups[chosen].size {
-				groups[chosen].size = item.size
-			}
-			if item.alignment > groups[chosen].alignment {
-				groups[chosen].alignment = item.alignment
-			}
-			groups[chosen].end = item.end
-		}
-		colors[item.id] = chosen
-	}
-	return colors, groups
+	return colorCFGLiveSpans(items)
 }
 
 func verifyScalarAllocation(alloc scalarAllocation, spills map[ValueID]int, reserved ...asm.Register) error {

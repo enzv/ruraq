@@ -2252,7 +2252,7 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 			return err
 		}
 		if op.Token == token.SUB {
-			b.emit(asm.Neg.Reg(asm.R0, asm.R0))
+			b.emit(asm.Neg.Imm(asm.R0, 0))
 		}
 		b.emit(asm.StoreMem(asm.R10, s.value, asm.R0, size))
 		hit, done := b.newLabel("counter_hit"), b.newLabel("counter_done")
@@ -2813,7 +2813,7 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 		return nil
 	}
 	b.emit(
-		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeLabelIR(ifInst.Block, ifInst.Targets[1])),
+		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])),
 		asm.Return(),
 	)
 	return nil

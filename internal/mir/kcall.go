@@ -202,7 +202,7 @@ var kernelResourceCatalog = map[string]KernelResourceContract{
 		GoTypeName:           "Task",
 		BTFStructName:        "task_struct",
 		KernelManaged:        true,
-		KptrSupported:        false,
+		KptrSupported:        true,
 		AcquireKfunc:         "bpf_task_acquire",
 		ReleaseKfunc:         "bpf_task_release",
 		RequiresRCUOnKptrAcq: false,

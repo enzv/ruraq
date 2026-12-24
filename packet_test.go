@@ -109,6 +109,26 @@ func TestTCNetfilterAndSocketPackets(t *testing.T) {
 	fd.SetFlow(34, 17, netip.MustParseAddrPort("192.0.2.1:1234"), netip.MustParseAddrPort("198.51.100.2:443"))
 }
 
+func TestVerdictString(t *testing.T) {
+	cases := []struct {
+		v    ruraq.Verdict
+		want string
+	}{
+		{ruraq.Drop, "Drop"},
+		{ruraq.Pass, "Pass"},
+		{ruraq.Next, "Next"},
+		{ruraq.Tx, "Tx"},
+		{ruraq.Redirect, "Redirect"},
+		{ruraq.Aborted, "Aborted"},
+		{ruraq.Verdict(99), "Verdict(99)"},
+	}
+	for _, tc := range cases {
+		if got := tc.v.String(); got != tc.want {
+			t.Errorf("Verdict(%d).String() = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+}
+
 func ExampleXDP() {
 	pkt := &ruraq.XDP{Data: []byte("ruraq-xdp")}
 	var prefix [5]byte

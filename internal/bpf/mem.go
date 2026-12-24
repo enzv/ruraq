@@ -2419,6 +2419,14 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (loca
 	if destination == nil || source == nil {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
+	dstView, dstIsPacket := analysisPacketViewForIR(analysis, destination.ID)
+	srcView, srcIsPacket := analysisPacketViewForIR(analysis, source.ID)
+	if dstIsPacket && srcIsPacket {
+		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+	}
+	if dstIsPacket || srcIsPacket {
+		return packetCopySliceLayoutsOfIR(call, analysis, destination, source, dstView, dstIsPacket, srcView, srcIsPacket)
+	}
 	destinationType, destinationOK := types.Unalias(destination.Type).Underlying().(*types.Slice)
 	if !destinationOK {
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
@@ -2462,6 +2470,74 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (loca
 		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 	}
 	return destinationLayout, sourceLayout, true
+}
+
+func packetCopySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis, destination, source *ValueIR, dstView packetViewIR, dstIsPacket bool, srcView packetViewIR, srcIsPacket bool) (localSliceMemoryLayoutIR, localSliceMemoryLayoutIR, bool) {
+	if !isByteSliceType(destination.Type) || !isByteSliceType(source.Type) {
+		return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+	}
+	function := call.Block.Function
+	proofs := analysisPacketProofsIR(analysis, function)
+	if dstIsPacket {
+		if dstView.region != regionPacketRW {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		srcLayout, ok := copySliceLayoutOfIR(source, analysis, analysis.Sizes)
+		if !ok || !isByteType(srcLayout.element) || srcLayout.dynamicStart || srcLayout.length.Min.Cmp(srcLayout.length.Max) != 0 {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		count := srcLayout.length.Min.Int64()
+		if dstView.end >= 0 {
+			if pktLen := dstView.end - dstView.start; pktLen < count {
+				count = pktLen
+			}
+		}
+		if count < 0 || !proofs.coversIR(dstView, call, count) {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		dstLayout := localSliceMemoryLayoutIR{
+			backing:        destination.ID,
+			element:        srcLayout.element,
+			startOffset:    0,
+			startRange:     exactRange(new(big.Int)),
+			length:         exactRange(big.NewInt(count)),
+			maximum:        count,
+			backingMaximum: count,
+		}
+		return dstLayout, srcLayout, true
+	}
+	if srcIsPacket {
+		if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.Globals); isRODst {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		dstLayout, ok := copySliceLayoutOfIR(destination, analysis, analysis.Sizes)
+		if !ok || !isByteType(dstLayout.element) || dstLayout.dynamicStart || dstLayout.length.Min.Cmp(dstLayout.length.Max) != 0 {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		count := dstLayout.length.Min.Int64()
+		if srcView.end >= 0 {
+			if pktLen := srcView.end - srcView.start; pktLen < count {
+				count = pktLen
+			}
+		}
+		if count < 0 || !proofs.coversIR(srcView, call, count) {
+			return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
+		}
+		srcLayout := localSliceMemoryLayoutIR{
+			backing:        source.ID,
+			element:        dstLayout.element,
+			startOffset:    0,
+			startRange:     exactRange(new(big.Int)),
+			length:         exactRange(big.NewInt(count)),
+			maximum:        count,
+			backingMaximum: count,
+		}
+		return dstLayout, srcLayout, true
+	}
+	return localSliceMemoryLayoutIR{}, localSliceMemoryLayoutIR{}, false
 }
 
 func (b *backend) addSliceStartOffset(register asm.Register, start, elementSize int64) error {
@@ -3597,6 +3673,9 @@ func (b *backend) storeIR(id ValueID, register asm.Register) error {
 		b.emit(asm.StoreMem(asm.R10, offset, register, asm.DWord))
 		return nil
 	}
+	if len(value.Users) == 0 && (isScalar(value.Type) || isPointerType(value.Type)) {
+		return nil
+	}
 	return FormatError("IR value %d has no backend register or stack slot", id)
 }
 
@@ -4320,6 +4399,64 @@ func packetLengthIsTotalForContext(kind ebpf.ProgramType) bool {
 	}
 }
 
+func analysisHasDirectPacketAccessIR(a *functionAnalysis) bool {
+	if a == nil || a.IrFunction == nil {
+		return false
+	}
+	for _, block := range a.IrFunction.Blocks {
+		for _, inst := range block.Instructions {
+			switch inst.Operation {
+			case IROpIndexAddr, IROpUnOp, IROpStore:
+				if len(inst.Args) != 0 {
+					if _, ok := analysisPacketViewForIR(a, inst.Args[0]); ok {
+						return true
+					}
+				}
+			case IROpCall:
+				if inst.Call == nil {
+					continue
+				}
+				if inst.Call.Builtin == "copy" && len(inst.Call.Args) == 2 {
+					if _, ok := analysisPacketViewForIR(a, inst.Call.Args[0]); ok {
+						return true
+					}
+					if _, ok := analysisPacketViewForIR(a, inst.Call.Args[1]); ok {
+						return true
+					}
+				}
+				if _, ok := resolveBinaryEndianOperationIR(inst.Call.ExternalFunction()); ok && len(inst.Call.Args) > 1 {
+					if _, isPkt := analysisPacketViewForIR(a, inst.Call.Args[1]); isPkt {
+						return true
+					}
+				}
+				if inst.Call.StaticCallee != nil {
+					for i, argID := range inst.Call.Args {
+						if i < len(inst.Call.StaticCallee.Params) {
+							param := inst.Call.StaticCallee.Value(inst.Call.StaticCallee.Params[i])
+							if param != nil && a.PacketArgumentsIR[param] {
+								if _, isPkt := analysisPacketViewForIR(a, argID); isPkt {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (b *backend) usesPacketTotalLengthGuard() bool {
+	if packetLengthIsTotalForContext(b.contract.Kind) {
+		return true
+	}
+	if b.contract.Kind != ebpf.CGroupSKB {
+		return false
+	}
+	return !analysisHasDirectPacketAccessIR(b.analysis)
+}
+
 // packetProofsIR snapshots the canonical MIR keyed packet caches.
 func analysisPacketProofsIR(a *functionAnalysis, function *FunctionIR) packetPlanIR {
 	if a == nil || function == nil {
@@ -4453,7 +4590,7 @@ func analysisPlanPacketsIR(a *functionAnalysis, function *FunctionIR, contract p
 			packetArguments[parameter.ID] = true
 		}
 	}
-	plan, err := planPacketProofsIR(function, localPackets, packetArguments, a.PackagePath, contract, entry, fset)
+	plan, err := planPacketProofsIR(a, function, localPackets, packetArguments, a.PackagePath, contract, entry, fset)
 	if err != nil {
 		return err
 	}
@@ -4471,7 +4608,7 @@ func analysisPlanPacketsIR(a *functionAnalysis, function *FunctionIR, contract p
 // planPacketProofsIR is the canonical packet planning API. Inputs and the
 // returned views are keyed by translated function-local ValueID; guards use
 // translated InstructionIR identities.
-func planPacketProofsIR(function *FunctionIR, localPackets map[ValueID]packetViewIR, packetArguments map[ValueID]bool, packagePath string, contract programContract, entry bool, fset *token.FileSet) (packetPlanIR, error) {
+func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localPackets map[ValueID]packetViewIR, packetArguments map[ValueID]bool, packagePath string, contract programContract, entry bool, fset *token.FileSet) (packetPlanIR, error) {
 	views := make(map[ValueID]packetViewIR, len(localPackets))
 	for id, view := range localPackets {
 		views[id] = view
@@ -4623,6 +4760,39 @@ func planPacketProofsIR(function *FunctionIR, localPackets map[ValueID]packetVie
 						return packetPlanIR{}, reject("packet view cannot grow or escape through this call")
 					}
 					if call.Builtin == "len" && len(call.Args) == 1 && call.Args[0] == operandID && isByteSliceType(value.Type) {
+						continue
+					}
+					if call.Builtin == "copy" && len(call.Args) == 2 && isByteSliceType(value.Type) {
+						dstID, srcID := call.Args[0], call.Args[1]
+						_, dstIsPkt := localPackets[dstID]
+						_, srcIsPkt := localPackets[srcID]
+						if dstIsPkt && srcIsPkt {
+							return packetPlanIR{}, reject("packet view cannot grow or escape through this call")
+						}
+						if operandID == dstID && view.region != regionPacketRW {
+							return packetPlanIR{}, reject("cannot mutate a read-only packet")
+						}
+						otherID := srcID
+						if operandID == srcID {
+							otherID = dstID
+						}
+						other := function.Value(otherID)
+						if other == nil || !isByteSliceType(other.Type) || analysis == nil {
+							return packetPlanIR{}, reject("packet view cannot grow or escape through this call")
+						}
+						otherLayout, ok := copySliceLayoutOfIR(other, analysis, analysis.Sizes)
+						if !ok || !isByteType(otherLayout.element) || otherLayout.dynamicStart || otherLayout.length.Min.Cmp(otherLayout.length.Max) != 0 {
+							return packetPlanIR{}, reject("packet view cannot grow or escape through this call")
+						}
+						need := otherLayout.length.Min.Int64()
+						if view.end >= 0 {
+							if pktLen := view.end - view.start; pktLen < need {
+								need = pktLen
+							}
+						}
+						if need < 0 || !plan.coversIR(view, instruction, need) {
+							return packetPlanIR{}, reject("built-in copy exceeds proven packet bounds")
+						}
 						continue
 					}
 					operation, binaryOperation := resolveBinaryEndianOperationIR(call.ExternalFunction())
@@ -4805,7 +4975,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 	a := b.analysis
 	switch instruction.Operation {
 	case IROpIf:
-		if guard, ok := analysisPacketGuardForInstructionIR(a, instruction); ok && !packetLengthIsTotalForContext(b.contract.Kind) {
+		if guard, ok := analysisPacketGuardForInstructionIR(a, instruction); ok && !b.usesPacketTotalLengthGuard() {
 			b.lowerPacketGuardIR(instruction, guard)
 		}
 		return
@@ -4837,7 +5007,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 		} else {
 			// A packet length used only by its guard is emitted as part of the
 			// guard sequence, keeping the same fused verifier proof.
-			if analysisFusedPacketCheckIR(a, instruction.ID) && !packetLengthIsTotalForContext(b.contract.Kind) {
+			if analysisFusedPacketCheckIR(a, instruction.ID) && !b.usesPacketTotalLengthGuard() {
 				return
 			}
 			if instruction.Call == nil || len(instruction.Call.Args) == 0 {
@@ -4849,7 +5019,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 			}
 			if view.end < 0 {
 				switch {
-				case view.start == 0 && (b.contract.Kind == ebpf.SocketFilter || b.contract.Kind == ebpf.SkSKB || b.contract.Kind == ebpf.SkReuseport || b.contract.Kind == ebpf.SkMsg || b.contract.Kind == ebpf.CGroupSKB):
+				case b.entry && b.contextSlot != 0 && view.start == 0 && (b.contract.Kind == ebpf.SocketFilter || b.contract.Kind == ebpf.SkSKB || b.contract.Kind == ebpf.SkReuseport || b.contract.Kind == ebpf.SkMsg || b.contract.Kind == ebpf.CGroupSKB):
 					layout := b.packetLayout()
 					b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, layout.lengthOffset, asm.Word))
 				default:
@@ -4923,6 +5093,30 @@ func specializePacketParametersIR(functions []*FunctionIR, analyses map[*Functio
 	}
 	for changed := true; changed; {
 		changed = false
+		for _, function := range functions {
+			if function == nil {
+				continue
+			}
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instructions {
+					if instruction.Operation != IROpSlice || len(instruction.Args) == 0 {
+						continue
+					}
+					dst := function.Value(instruction.ID)
+					base := function.Value(instruction.Args[0])
+					if dst == nil || base == nil || !isByteSliceType(dst.Type) {
+						continue
+					}
+					if _, ok := modes[dst]; ok {
+						continue
+					}
+					if mode, ok := modes[base]; ok {
+						modes[dst] = mode
+						changed = true
+					}
+				}
+			}
+		}
 		for param, values := range args {
 			if _, ok := modes[param]; ok {
 				continue

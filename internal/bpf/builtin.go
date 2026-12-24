@@ -1599,11 +1599,13 @@ func (b *backend) lowerNetipCall(call *InstructionIR, op netipOp) error {
 		if err := b.loadCallAggregateAddress(call, 0, asm.R1); err != nil {
 			return err
 		}
-		b.emit(
-			asm.LoadMem(asm.R0, asm.R1, 0, asm.Word),
-			asm.StoreMem(asm.R10, dst.offset, asm.R0, asm.Word),
-			asm.StoreImm(asm.R10, dst.offset+netipKindOffset, netipKindV4, asm.Byte),
-		)
+		for off := int16(0); off < 4; off++ {
+			b.emit(
+				asm.LoadMem(asm.R0, asm.R1, off, asm.Byte),
+				asm.StoreMem(asm.R10, dst.offset+off, asm.R0, asm.Byte),
+			)
+		}
+		b.emit(asm.StoreImm(asm.R10, dst.offset+netipKindOffset, netipKindV4, asm.Byte))
 		return nil
 
 	case netipOpAddrFrom16:
@@ -1615,11 +1617,15 @@ func (b *backend) lowerNetipCall(call *InstructionIR, op netipOp) error {
 		if err := b.loadCallAggregateAddress(call, 0, asm.R1); err != nil {
 			return err
 		}
+		for off := int16(0); off < 16; off++ {
+			b.emit(
+				asm.LoadMem(asm.R0, asm.R1, off, asm.Byte),
+				asm.StoreMem(asm.R10, dst.offset+off, asm.R0, asm.Byte),
+			)
+		}
 		b.emit(
-			asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord),
-			asm.StoreMem(asm.R10, dst.offset, asm.R0, asm.DWord),
-			asm.LoadMem(asm.R2, asm.R1, 8, asm.DWord),
-			asm.StoreMem(asm.R10, dst.offset+8, asm.R2, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R10, dst.offset, asm.DWord),
+			asm.LoadMem(asm.R2, asm.R10, dst.offset+8, asm.DWord),
 		)
 		// Check for IPv4-mapped IPv6 prefix ::ffff:0:0/96:
 		// bytes [0..7] == 0, bytes [8..9] == 0, bytes [10..11] == 0xff 0xff.

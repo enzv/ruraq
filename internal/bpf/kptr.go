@@ -311,7 +311,7 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 		return err
 	}
 	b.emit(asm.LoadMem(asm.R1, asm.R10, b.ksockScratch+8, asm.DWord))
-	if err := b.copyMemory(op.Object, asm.R2, asm.R1); err != nil {
+	if err := b.copyAggregateFieldsZeroPadded(op.Object, asm.R2, 0, asm.R1, 0); err != nil {
 		return err
 	}
 	if op.Slot.IsGlobal {

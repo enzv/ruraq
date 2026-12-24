@@ -816,6 +816,14 @@ func MarshalObjectFunction(function Function, functionIndexes map[string]uint32,
 		}
 	}
 
+	// Work around cilium/ebpf asm.Instruction.Marshal reading ins.Constant
+	// before extracting the atomic sub-op immediate from ins.OpCode.
+	for i := range code {
+		if atomic := code[i].OpCode.AtomicOp(); atomic != asm.InvalidAtomic {
+			code[i].Constant = int64(atomic >> 8)
+		}
+	}
+
 	var encoded bytes.Buffer
 	if err := code.Marshal(&encoded, byteOrder); err != nil {
 		return nil, nil, err

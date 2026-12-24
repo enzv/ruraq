@@ -1359,6 +1359,9 @@ func kernelKptrStructName(typ types.Type, packagePath string) (string, bool) {
 	if pkgPath == packagePath && (name == "KernelSocket" || name == "kernelSocket") {
 		return "bpf_ksock", true
 	}
+	if pkgPath == packagePath && name == "Task" {
+		return "task_struct", true
+	}
 	return "", false
 }
 

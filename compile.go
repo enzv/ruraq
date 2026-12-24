@@ -5,6 +5,7 @@ package ruraq
 
 import (
 	"encoding/binary"
+	"strconv"
 
 	"github.com/cilium/ebpf/btf"
 	"ruraq.dev/internal"
@@ -30,6 +31,26 @@ const (
 	// Aborted reports an XDP program error.
 	Aborted
 )
+
+// String returns the Go name of the verdict.
+func (v Verdict) String() string {
+	switch v {
+	case Drop:
+		return "Drop"
+	case Pass:
+		return "Pass"
+	case Next:
+		return "Next"
+	case Tx:
+		return "Tx"
+	case Redirect:
+		return "Redirect"
+	case Aborted:
+		return "Aborted"
+	default:
+		return "Verdict(" + strconv.Itoa(int(v)) + ")"
+	}
+}
 
 const errIntrinsic = "ruraq: eBPF compiler intrinsic"
 

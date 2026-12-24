@@ -70,6 +70,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/analysis"
 )
 
@@ -160,7 +161,7 @@ func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
 						continue
 					}
 				}
-				if !contract.HasEntryABI && !(directed && (contract.ABI == externalABITrampoline || contract.TargetKind == targetFreplace)) {
+				if !contract.HasEntryABI && !(directed && (contract.ABI == externalABITrampoline || contract.TargetKind == targetFreplace || contract.Kind == ebpf.StructOps)) {
 					if err := hooks.ValidateEntrySignature(object, &contract, context, path); err != nil {
 						report(object.Pos(), err)
 						continue
@@ -731,6 +732,29 @@ func errnoResultIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool
 		}
 		concrete := function.Value(value.Def.Args[0])
 		return concrete != nil && isSyscallErrnoType(concrete.Type)
+	case IROpUnOp:
+		if value.Def.Token != token.MUL || len(value.Def.Args) != 1 {
+			return false
+		}
+		slot := function.Value(value.Def.Args[0])
+		if slot == nil || slot.Def == nil || slot.Def.Operation != IROpAlloc || slot.Def.Heap {
+			return false
+		}
+		for _, use := range slot.Users {
+			switch use.Operation {
+			case IROpStore:
+				if len(use.Args) != 2 || use.Args[0] != slot.ID || !errnoResultIR(function, use.Args[1], seen) {
+					return false
+				}
+			case IROpUnOp:
+				if use.Token != token.MUL {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
 	case IROpPhi:
 		if len(value.Def.PhiEdges) == 0 {
 			return false

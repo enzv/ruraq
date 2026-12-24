@@ -831,6 +831,8 @@ var rewriteRules = []superoptRule{
 				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(ld0.Offset))%2 != 0 {
 					return nil, false
 				}
+			} else if isa.AlignAfterAdd(baseAttr.Align, int64(ld0.Offset)) < 2 {
+				return nil, false
 			}
 			return asm.Instructions{asm.LoadMem(ld0.Dst, ld0.Src, ld0.Offset, asm.Half)}, true
 		},
@@ -868,10 +870,18 @@ var rewriteRules = []superoptRule{
 			}
 			wide := superoptAsmSize(int(step * 2))
 			wideBytes := int64(step * 2)
-			if srcAttr.Class == isa.VerifierStackPointer && (!srcAttr.OffsetKnown || (int64(srcAttr.Offset)+int64(ld0.Offset))%wideBytes != 0) {
+			if srcAttr.Class == isa.VerifierStackPointer {
+				if !srcAttr.OffsetKnown || (int64(srcAttr.Offset)+int64(ld0.Offset))%wideBytes != 0 {
+					return nil, false
+				}
+			} else if isa.AlignAfterAdd(srcAttr.Align, int64(ld0.Offset)) < uint8(wideBytes) {
 				return nil, false
 			}
-			if dstAttr.Class == isa.VerifierStackPointer && (!dstAttr.OffsetKnown || (int64(dstAttr.Offset)+int64(st0.Offset))%wideBytes != 0) {
+			if dstAttr.Class == isa.VerifierStackPointer {
+				if !dstAttr.OffsetKnown || (int64(dstAttr.Offset)+int64(st0.Offset))%wideBytes != 0 {
+					return nil, false
+				}
+			} else if isa.AlignAfterAdd(dstAttr.Align, int64(st0.Offset)) < uint8(wideBytes) {
 				return nil, false
 			}
 			return asm.Instructions{

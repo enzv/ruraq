@@ -3086,9 +3086,20 @@ func TestCompileLWTPacketContracts(t *testing.T) {
 				t.Fatalf("loader metadata = %+v, want %s in %q with route-based attachment", got, test.kind, test.section)
 			}
 			hook := "LWT"
-			dir := writeTempRURAQModule(t, map[string]string{"bad.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Bad(p *ruraq.%s) int32 {pkt:=p.Bytes();if len(pkt)>0{pkt[0]=0};return 0}\n", hook)})
+			dir := writeTempRURAQModule(t, map[string]string{"bad.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Bad(p *ruraq.%s) ruraq.Verdict {pkt:=p.Bytes();if len(pkt)>0{pkt[0]=0};return ruraq.Pass}\n", hook)})
 			if _, err := testCompileObject(filepath.Join(dir, "bad.go"), "Bad", test.kind, opts); err == nil || !strings.Contains(err.Error(), "read-only packet") {
 				t.Fatalf("read-only packet write error = %v", err)
+			}
+			for _, verdict := range []string{"Next", "Tx", "Aborted", "Redirect"} {
+				vdir := writeTempRURAQModule(t, map[string]string{"v.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Entry(_ *ruraq.LWT) ruraq.Verdict { return ruraq.%s }\n", verdict)})
+				_, err := testCompileObject(filepath.Join(vdir, "v.go"), "Entry", test.kind, opts)
+				if verdict == "Redirect" && test.kind == ebpf.LWTXmit {
+					if err != nil {
+						t.Fatalf("lwt_xmit rejected ruraq.Redirect: %v", err)
+					}
+				} else if err == nil {
+					t.Fatalf("%s unexpectedly accepted ruraq.%s", test.section, verdict)
+				}
 			}
 		})
 	}
@@ -27616,6 +27627,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*LIRCMode2).Sample":       true,
 	}
 	hostTypes := map[string]bool{
+		"Verdict":       true,
 		"XDP":           true,
 		"TC":            true,
 		"Netfilter":     true,

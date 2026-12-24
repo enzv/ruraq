@@ -3061,6 +3061,17 @@ func (contract programContract) verdictABIMap() map[int64]int32 {
 			verdictDrop: 0,
 			verdictPass: 1,
 		}
+	case ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTSeg6Local:
+		return map[int64]int32{
+			verdictPass: 0,
+			verdictDrop: 2,
+		}
+	case ebpf.LWTXmit:
+		return map[int64]int32{
+			verdictPass:     0,
+			verdictDrop:     2,
+			verdictRedirect: 7,
+		}
 	case ebpf.SkSKB, ebpf.SkMsg:
 		if contract.returns == returnSocketVerdict {
 			return map[int64]int32{
@@ -3082,7 +3093,8 @@ func (contract programContract) verdictABIMap() map[int64]int32 {
 // verdictType names the public Go type independently of the kernel result width.
 func (contract programContract) verdictType() string {
 	switch contract.kind {
-	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter:
+	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter,
+		ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
 		return "Verdict"
 	case ebpf.SkSKB, ebpf.SkMsg:
 		if contract.returns == returnSocketVerdict {

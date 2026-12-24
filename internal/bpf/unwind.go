@@ -728,7 +728,7 @@ func deferredCallsForBlocksIR(function *FunctionIR, blocks []*BlockIR) ([]*Instr
 	}
 	orderedBlocks, ok := topologicalUnwindBlocksIR(function, blocks)
 	if !ok {
-		return nil, false
+		return deferredCallsWithLoopsIR(function, blocks)
 	}
 	reachable := make(map[*BlockIR]bool, len(blocks))
 	for _, block := range blocks {
@@ -795,6 +795,123 @@ func deferredCallsForBlocksIR(function *FunctionIR, blocks []*BlockIR) ([]*Instr
 		return nil, false
 	}
 	return ordered, true
+}
+
+// deferredCallsWithLoopsIR handles non-loop defer statements in functions whose
+// CFG contains loops elsewhere. Every defer and RunDefers site must lie outside
+// all cycles, execute at most once before normal return, and obey a unique
+// dominance order so LIFO execution is statically unambiguous.
+func deferredCallsWithLoopsIR(function *FunctionIR, blocks []*BlockIR) ([]*InstructionIR, bool) {
+	if function == nil || len(blocks) == 0 {
+		return nil, false
+	}
+	reachable := make(map[*BlockIR]bool, len(blocks))
+	for _, block := range blocks {
+		reachable[block] = true
+	}
+	canReach := func(src, dst *BlockIR) bool {
+		if src == nil || dst == nil {
+			return false
+		}
+		visited := make(map[*BlockIR]bool, len(blocks))
+		queue := make([]*BlockIR, 0, len(src.Successors))
+		for _, succ := range src.Successors {
+			if reachable[succ] && !visited[succ] {
+				visited[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == dst {
+				return true
+			}
+			for _, succ := range cur.Successors {
+				if reachable[succ] && !visited[succ] {
+					visited[succ] = true
+					queue = append(queue, succ)
+				}
+			}
+		}
+		return false
+	}
+
+	var defers []*InstructionIR
+	var runs []*InstructionIR
+	instIndex := make(map[*InstructionIR]int)
+	seenReturn := false
+	for _, block := range blocks {
+		seenRunInBlock := false
+		blockReturns := false
+		for idx, inst := range block.Instructions {
+			instIndex[inst] = idx
+			switch inst.Operation {
+			case IROpDefer:
+				if seenRunInBlock || canReach(block, block) {
+					return nil, false
+				}
+				defers = append(defers, inst)
+			case IROpRunDefers:
+				if seenRunInBlock || canReach(block, block) {
+					return nil, false
+				}
+				seenRunInBlock = true
+				runs = append(runs, inst)
+			case IROpReturn:
+				seenReturn = true
+				blockReturns = true
+				if !seenRunInBlock {
+					return nil, false
+				}
+			case IROpPanic:
+				if len(block.Successors) != 0 {
+					return nil, false
+				}
+				blockReturns = true
+			}
+		}
+		if len(block.Successors) == 0 && !blockReturns {
+			return nil, false
+		}
+	}
+	if len(defers) == 0 || !seenReturn {
+		return nil, false
+	}
+	for _, run := range runs {
+		for _, d := range defers {
+			if canReach(run.Block, d.Block) {
+				return nil, false
+			}
+		}
+		for _, otherRun := range runs {
+			if canReach(run.Block, otherRun.Block) {
+				return nil, false
+			}
+		}
+	}
+	if len(defers) > 1 {
+		// Require a strict total dominance order across all defer sites.
+		for i := 0; i < len(defers); i++ {
+			for j := i + 1; j < len(defers); j++ {
+				a, b := defers[i], defers[j]
+				if a.Block == b.Block {
+					continue
+				}
+				if !a.Block.Dominates(b.Block) && !b.Block.Dominates(a.Block) {
+					return nil, false
+				}
+			}
+		}
+		sort.SliceStable(defers, func(i, j int) bool {
+			a, b := defers[i], defers[j]
+			if a.Block == b.Block {
+				return instIndex[a] < instIndex[b]
+			}
+			return a.Block.Dominates(b.Block)
+		})
+	}
+	return defers, true
 }
 
 func planRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]repeatedDeferPlanIR {
