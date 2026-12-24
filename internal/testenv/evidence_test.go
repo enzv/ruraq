@@ -323,7 +323,7 @@ func TestEvidenceConventions(t *testing.T) {
 			rel = path
 		}
 		relSlash := filepath.ToSlash(rel)
-		isAuthorizedFile := relSlash == "helpers_test.go" || relSlash == "testenv/evidence.go"
+		isAuthorizedFile := relSlash == "compiler_test.go" || relSlash == "testenv/evidence.go"
 
 		file, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
