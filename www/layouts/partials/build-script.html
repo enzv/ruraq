@@ -41,7 +41,7 @@ const RURAQ_SET_ATTRS = new Set([
 function kernelReleaseMatches(actual, expected) {
   if (!expected) return true;
   if (!actual) return false;
-  if (actual === expected || actual.startsWith(`${expected}-`)) return true;
+  if (actual === expected || actual === `${expected}.0` || actual.startsWith(`${expected}-`)) return true;
   const dash = expected.indexOf('-');
   if (dash > 0) {
     const before = expected.slice(0, dash);

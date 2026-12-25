@@ -1,11 +1,11 @@
-github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91 h1:SlZ75uu0FpUAbaLBfveM7yppdZmJhs2391oT7tiWq1M=
-github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91/go.mod h1:wHA6f4AdIPhSViRuNiEe2wkbkAB2EBdOLZQIVje40Rs=
+github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5 h1:EthnEjo+wEiXgaaIqawvp7QKLqQqIkZRDvfqfjA4hGY=
+github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5/go.mod h1:eoUKYnoLhwmi5gzMjlIG0TAzpvvBOctJD+5B4h02ecM=
 github.com/go-quicktest/qt v1.102.0 h1:HSQxCeh5YZH3EL3W39ixjtyaEhcWSXQHtHnMBzSs474=
 github.com/go-quicktest/qt v1.102.0/go.mod h1:p4lGIVX+8Wa6ZPNDvqcxq36XpUDLh42FLetFU7odllI=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
-github.com/jsimonetti/rtnetlink/v2 v2.2.0 h1:/KfZ310gOAFrXXol5VwnFEt+ucldD/0dsSRZwpHCP9w=
-github.com/jsimonetti/rtnetlink/v2 v2.2.0/go.mod h1:lbjDHxC+5RJ08lzPeA90Ls2pEoId3F08MoEMlhfHxeI=
+github.com/jsimonetti/rtnetlink/v2 v2.3.0 h1:RcO6g+rsiPuHB5oGXi4V1Gnq1FW3wY/OeJFxq/mDoEA=
+github.com/jsimonetti/rtnetlink/v2 v2.3.0/go.mod h1:vhjO1m9rZR3EhuoaiTJy+pTfcFn2911lLXs2++/syos=
 github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
 github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
 github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=

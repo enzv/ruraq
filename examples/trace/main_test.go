@@ -93,9 +93,16 @@ func TestKernel_Trace(t *testing.T) {
 	}
 	defer func() { _ = exitLink.Close() }()
 
-	// 1. Create an executable regular file, then open it read-write via openat2
-	// so vfs_open observes write intent on an existing executable regular file.
-	probePath := filepath.Join(t.TempDir(), "probe.sh")
+	// 1. Create an executable regular file on /tmp (avoiding 9pfs atomic_open
+	// mounts that bypass vfs_open in Linux 7.4+), then open it read-write via
+	// openat2 so vfs_open observes write intent on an existing regular file.
+	probeDir, err := os.MkdirTemp("/tmp", "ruraq-trace-*")
+	if err != nil {
+		probeDir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(probeDir) })
+	}
+	probePath := filepath.Join(probeDir, "probe.sh")
 	if err := os.WriteFile(probePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

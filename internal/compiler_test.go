@@ -3361,7 +3361,7 @@ go 1.27.0
 
 require (
 	ruraq.dev v0.0.0
-	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
 	golang.org/x/mod v0.43.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
@@ -27288,7 +27288,7 @@ func TestKernel_Targets_KernelEnvironment(t *testing.T) {
 }
 
 func kernelReleaseMatches(release, want string) bool {
-	if release == want || strings.HasPrefix(release, want+"-") {
+	if release == want || release == want+".0" || strings.HasPrefix(release, want+"-") {
 		return true
 	}
 	if before, after, ok := strings.Cut(want, "-"); ok && release == before+".0-"+after {

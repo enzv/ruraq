@@ -6,7 +6,7 @@ tool ruraq.dev/cmd/ruraq
 
 require (
 	// Preserves arena address-space casts when loading ELF objects.
-	github.com/cilium/ebpf v0.22.1-0.20261008140520-cc4947e88a91
+	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
 	golang.org/x/sys v0.50.0
 	golang.org/x/tools v0.53.0
 )
