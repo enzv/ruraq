@@ -5,6 +5,7 @@
 /.artifacts/
 /_artifacts/
 /www/static/data/kernels/
+/www/static/data/stdlib.jsonl
 /www/data/docs/
 /www/public/
 /www/resources/

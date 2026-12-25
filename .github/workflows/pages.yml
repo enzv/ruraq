@@ -91,6 +91,13 @@ jobs:
           merge-multiple: true
           path: .artifacts
 
+      - name: Download stdlib audit evidence from this workflow run
+        if: inputs.download_evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: stdlib-evidence
+          path: .artifacts
+
       - name: Download kernel evidence from a GitHub Release
         if: ${{ !inputs.download_evidence && inputs.release_tag != '' }}
         env:
@@ -109,15 +116,25 @@ jobs:
         run: |
           mkdir -p .artifacts
           if [ -d deploy_root/data/kernels ]; then
-            find deploy_root/data/kernels -maxdepth 1 -type f -name '*.jsonl' -exec cp {} .artifacts/ \;
+            find deploy_root/data/kernels -maxdepth 1 -type f -name '[0-9]*.jsonl' -exec cp {} .artifacts/ \;
+          fi
+          if [ -f deploy_root/data/stdlib.jsonl ]; then
+            cp deploy_root/data/stdlib.jsonl .artifacts/stdlib-audit.jsonl
           fi
 
       - name: Resolve version and build site
         shell: bash
         env:
+          DOWNLOAD_EVIDENCE: ${{ inputs.download_evidence }}
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          REQUIRE_STDLIB=0
+          if [[ "$DOWNLOAD_EVIDENCE" == "true" || -n "$RELEASE_TAG_INPUT" ]]; then
+            REQUIRE_STDLIB=1
+            test -s .artifacts/stdlib-audit.jsonl
+          fi
+
           if [[ -n "$RELEASE_TAG_INPUT" ]]; then
             TAG="$RELEASE_TAG_INPUT"
             IS_TAG=1
@@ -129,7 +146,7 @@ jobs:
             IS_TAG=0
           fi
           MAJOR="$(printf '%s' "$TAG" | sed -E 's/^(v[0-9]+).*$/\1/')"
-          echo "Resolved TAG=${TAG} MAJOR=${MAJOR} IS_TAG=${IS_TAG}"
+          echo "Resolved TAG=${TAG} MAJOR=${MAJOR} IS_TAG=${IS_TAG} REQUIRE_STDLIB=${REQUIRE_STDLIB}"
 
           # Keep the root release current and retain existing major-version snapshots.
           find deploy_root -mindepth 1 -maxdepth 1 \
@@ -139,13 +156,13 @@ jobs:
             -exec rm -rf {} +
 
           HUGO_PARAMS_VERSION="${MAJOR}" \
-          make site HUGO_FLAGS="--gc --minify --baseURL https://ruraq.dev/ -d ${PWD}/deploy_root"
+          make site REQUIRE_STDLIB="${REQUIRE_STDLIB}" HUGO_FLAGS="--gc --minify --baseURL https://ruraq.dev/ -d ${PWD}/deploy_root"
 
           if [ "${IS_TAG}" = 1 ]; then
             rm -rf "deploy_root/${MAJOR}"
             HUGO_PARAMS_VERSION="${MAJOR}" \
             HUGO_PARAMS_ARCHIVED=true \
-            make site HUGO_FLAGS="--gc --minify --baseURL https://ruraq.dev/${MAJOR}/ -d ${PWD}/deploy_root/${MAJOR}"
+            make site REQUIRE_STDLIB="${REQUIRE_STDLIB}" HUGO_FLAGS="--gc --minify --baseURL https://ruraq.dev/${MAJOR}/ -d ${PWD}/deploy_root/${MAJOR}"
           fi
 
           versions="$(
@@ -169,6 +186,19 @@ jobs:
             }
           ' > deploy_root/versions.json
           cat deploy_root/versions.json
+
+      - name: Verify pre-deploy site artifacts
+        shell: bash
+        env:
+          DOWNLOAD_EVIDENCE: ${{ inputs.download_evidence }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test ! -e deploy_root/data/kernels/stdlib-audit.jsonl
+          if [[ "$DOWNLOAD_EVIDENCE" == "true" || -n "$RELEASE_TAG_INPUT" ]]; then
+            test -s deploy_root/data/stdlib.jsonl
+            test -s deploy_root/ref/stdlib/index.html
+          fi
 
       - name: Commit and push site snapshots
         env:

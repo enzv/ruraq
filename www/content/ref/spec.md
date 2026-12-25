@@ -525,7 +525,26 @@ Implementation restriction: Linux restricts spin-lock fields to hash and array m
 
 ## Standard library lowering {#Standard_library_lowering}
 
-The standard library frontend recognizes selected functions by their resolved package and object identity. Each lowering is bounded by fixed layout and verifier constraints, and is chosen only when its behavior matches the Go contract for the values used by the BPF program.
+ruraq does not maintain a manual allowlist of pure standard library packages. Any reachable standard library function whose SSA call graph contains only supported Go operations is compiled directly from its Go body (`CallResolveOrdinaryBody`), identically to user code, provided it does not depend on garbage collection, dynamic goroutines, or userspace system calls.
+
+Explicit compiler contracts are reserved for operations that cross the Linux kernel boundary or replace runtime-specific internals (such as reflection, assembly stubs, or escaping interface allocations) with fixed-layout BPF equivalents. Each contract is matched by resolved package and object identity, checked against verifier and memory-safety constraints, and applied only when its semantics match Go for the accepted value domain.
+
+| Package / symbol | Recognized operations | Kernel boundary / lowering |
+| --- | --- | --- |
+| `time` | [`time.Now`](https://pkg.go.dev/time/#Now), monotonic clock ops (`Since`, `Add`, `Sub`), [`time.AfterFunc`](https://pkg.go.dev/time/#AfterFunc) | Monotonic uptime via `bpf_ktime_get_ns`; constant-duration callbacks via `bpf_timer` |
+| `log/slog` | [`slog.Debug`](https://pkg.go.dev/log/slog/#Debug), [`slog.Info`](https://pkg.go.dev/log/slog/#Info), [`slog.Warn`](https://pkg.go.dev/log/slog/#Warn), [`slog.Error`](https://pkg.go.dev/log/slog/#Error), [`slog.LogAttrs`](https://pkg.go.dev/log/slog/#LogAttrs) | Compiler-generated `BPF_MAP_TYPE_RINGBUF` event stream and userspace schema |
+| `math/rand/v2` | `rand.UintN`, `rand.Uint32`, `rand.Uint64`, and bounded top-level helpers | Kernel PRNG via `bpf_get_prandom_u32` |
+| `sync/atomic` | Scalar atomic ops (`Int32`, `Uint32`, `Int64`, `Uint64`, `Bool`) and `atomic.Pointer[T]` | Native BPF atomic instructions and BTF-tagged `kptr` slots (`bpf_kptr_xchg`) |
+| `sync.Mutex` | `Lock` and `Unlock` on map value fields | `bpf_spin_lock` / `bpf_spin_unlock` in hash and array map values |
+| `net/netip` | `Addr`, `AddrPort`, and `Prefix` value-type constructors and methods | Private invocation-local value representation without `unique.Handle` |
+| `os` | [`os.Getpid`](https://pkg.go.dev/os/#Getpid), [`os.Getuid`](https://pkg.go.dev/os/#Getuid), [`os.Getgid`](https://pkg.go.dev/os/#Getgid) | Current task identity via `bpf_get_current_pid_tgid` and `bpf_get_current_uid_gid` |
+| `io.WriteString` | [`io.WriteString`](https://pkg.go.dev/io/#WriteString) targeting `*ruraq.KernelSocket` | Direct kernel socket transmit via `bpf_ksock_send` |
+| `context.Background` | [`context.Background`](https://pkg.go.dev/context/#Background) | Static zero-cost sentinel for [`slog.LogAttrs`](https://pkg.go.dev/log/slog/#LogAttrs) |
+| `runtime.Callers` | [`runtime.Callers`](https://pkg.go.dev/runtime/#Callers) | Kernel or user stack capture via `bpf_get_stack` |
+| `errors.Is` | [`errors.Is`](https://pkg.go.dev/errors/#Is) | Static sentinel error comparison over the closed error domain without reflection |
+| `hash/fnv` | [`fnv.New32a`](https://pkg.go.dev/hash/fnv/#New32a), [`fnv.New64a`](https://pkg.go.dev/hash/fnv/#New64a) | Non-escaping stack-local FNV-1a hasher lowering |
+
+For the full empirical compilation and Linux BPF verifier matrix generated automatically in CI, see [Standard Library Coverage](/ref/stdlib/).
 
 ### Structured logging with `log/slog` {#Structured_logging_with_log_slog}
 

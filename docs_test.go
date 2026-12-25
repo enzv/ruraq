@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -857,4 +858,171 @@ func parseExportedStructTypes(t *testing.T, srcPath string) []string {
 		}
 	}
 	return names
+}
+
+func TestSpecCoversStdlibContracts(t *testing.T) {
+	specBytes, err := os.ReadFile(filepath.Join("www", "content", "ref", "spec.md"))
+	if err != nil {
+		t.Fatalf("read spec.md: %v", err)
+	}
+	spec := string(specBytes)
+
+	const sectionHeading = "## Standard library lowering {#Standard_library_lowering}"
+	start := strings.Index(spec, sectionHeading)
+	if start < 0 {
+		t.Fatalf("spec.md missing heading %q", sectionHeading)
+	}
+	section := spec[start:]
+	if next := strings.Index(section[len(sectionHeading):], "\n## "); next >= 0 {
+		section = section[:len(sectionHeading)+next]
+	}
+
+	if !strings.Contains(section, "CallResolveOrdinaryBody") {
+		t.Errorf("spec.md Standard library lowering section must document CallResolveOrdinaryBody reachability")
+	}
+	if !strings.Contains(section, "/ref/stdlib/") {
+		t.Errorf("spec.md Standard library lowering section must link to /ref/stdlib/")
+	}
+
+	contracts := parseExactCallContracts(t, filepath.Join("internal", "mir", "module.go"))
+	if len(contracts) == 0 {
+		t.Fatal("parsed 0 ExactCallContract constants from internal/mir/module.go")
+	}
+
+	// Internal compiler plumbing and non-stdlib contracts excluded from the
+	// user-facing stdlib lowering table.
+	excluded := map[string]bool{
+		"ExactContractNone":              true,
+		"ExactContractCompilerIntrinsic": true,
+		"ExactContractBoolToUint8":       true,
+		"ExactContractFIPSIndicator":     true,
+		"ExactContractByteAlgLeaf":       true,
+		"ExactContractPtraceRegsPC":      true,
+	}
+
+	// Contracts documented in the Standard library lowering section of spec.md.
+	stdlibSectionContracts := map[string][]string{
+		"ExactContractSemanticOp":        {"sync/atomic", "sync.Mutex", "time.AfterFunc"},
+		"ExactContractMathRandV2":        {"math/rand/v2"},
+		"ExactContractTimeStdlib":        {"time", "time.Now"},
+		"ExactContractTaskIdentity":      {"os.Getpid"},
+		"ExactContractSlog":              {"log/slog"},
+		"ExactContractContextBackground": {"context.Background"},
+		"ExactContractWriteString":       {"io.WriteString"},
+		"ExactContractErrorsIs":          {"errors.Is"},
+		"ExactContractFNV":               {"hash/fnv"},
+		"ExactContractNetip":             {"net/netip"},
+		"ExactContractRuntimeCallers":    {"runtime.Callers"},
+	}
+
+	// User-facing contracts documented elsewhere in spec.md.
+	otherSpecContracts := map[string][]string{
+		"ExactContractUnsafe":        {"unsafe.Sizeof", "unsafe.Alignof", "unsafe.Offsetof"},
+		"ExactContractMathFloatBits": {"math.Float32bits", "math.Float64bits"},
+		"ExactContractNetUDPAddr":    {"net.DialUDP"},
+	}
+
+	for _, name := range contracts {
+		if excluded[name] {
+			continue
+		}
+		if tokens, ok := stdlibSectionContracts[name]; ok {
+			for _, tok := range tokens {
+				if !strings.Contains(section, tok) {
+					t.Errorf("spec.md Standard library lowering section missing token %q for %s", tok, name)
+				}
+			}
+			continue
+		}
+		if tokens, ok := otherSpecContracts[name]; ok {
+			for _, tok := range tokens {
+				if !strings.Contains(spec, tok) {
+					t.Errorf("spec.md missing token %q for %s", tok, name)
+				}
+			}
+			continue
+		}
+		t.Errorf("unclassified ExactCallContract %s in internal/mir/module.go: document it in www/content/ref/spec.md or add it to the excluded plumbing list", name)
+	}
+}
+
+func parseExactCallContracts(t *testing.T, path string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	var names []string
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for _, ident := range vs.Names {
+				if strings.HasPrefix(ident.Name, "ExactContract") {
+					names = append(names, ident.Name)
+				}
+			}
+		}
+	}
+	return names
+}
+
+var (
+	makefileGOOSGOARCHRe  = regexp.MustCompile(`\bGOOS=([a-z0-9]+)\s+GOARCH=([a-z0-9]+)\b`)
+	makefileLinuxArchesRe = regexp.MustCompile(`(?m)^LINUX_GOARCHES\s*:?=\s*(.+)$`)
+)
+
+func TestInstallCoversCrossTargets(t *testing.T) {
+	makefileBytes, err := os.ReadFile("Makefile")
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	makefile := string(makefileBytes)
+
+	installBytes, err := os.ReadFile(filepath.Join("www", "content", "doc", "install.md"))
+	if err != nil {
+		t.Fatalf("read install.md: %v", err)
+	}
+	installDoc := string(installBytes)
+
+	targets := make(map[string]bool)
+
+	explicitMatches := makefileGOOSGOARCHRe.FindAllStringSubmatch(makefile, -1)
+	if len(explicitMatches) == 0 {
+		t.Fatal("no explicit GOOS=<os> GOARCH=<arch> pairs found in Makefile")
+	}
+	for _, m := range explicitMatches {
+		targets[m[1]+"/"+m[2]] = true
+	}
+
+	linuxArchMatch := makefileLinuxArchesRe.FindStringSubmatch(makefile)
+	if len(linuxArchMatch) < 2 {
+		t.Fatal("LINUX_GOARCHES definition not found in Makefile")
+	}
+	linuxArches := strings.Fields(linuxArchMatch[1])
+	if len(linuxArches) == 0 {
+		t.Fatal("LINUX_GOARCHES in Makefile is empty")
+	}
+	for _, arch := range linuxArches {
+		targets["linux/"+arch] = true
+	}
+
+	sortedTargets := make([]string, 0, len(targets))
+	for target := range targets {
+		sortedTargets = append(sortedTargets, target)
+	}
+	sort.Strings(sortedTargets)
+
+	for _, target := range sortedTargets {
+		if !strings.Contains(installDoc, target) {
+			t.Errorf("www/content/doc/install.md missing cross-build target %q declared in Makefile", target)
+		}
+	}
 }

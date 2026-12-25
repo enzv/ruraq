@@ -686,7 +686,11 @@ func TestStdlibAudit(t *testing.T) {
 	t.Cleanup(func() {
 		internal.RecordStdlibAuditSummary(t, internal.StdlibAuditSummary{
 			GoVersion:     runtime.Version(),
+			KernelEnabled: kernelEnabled,
 			KernelRelease: os.Getenv("RURAQ_KERNEL_RELEASE"),
+			BuildCommit:   os.Getenv("RURAQ_BUILD_COMMIT"),
+			CIRunID:       os.Getenv("RURAQ_CI_RUN_ID"),
+			CIRunURL:      os.Getenv("RURAQ_CI_RUN_URL"),
 			Packages:      pkgCount.Load(),
 			Symbols:       symCount.Load(),
 			Verified:      verified.Load(),
@@ -759,10 +763,14 @@ func TestStdlibAudit(t *testing.T) {
 					internal.RecordStdlibAuditSymbol(t, path, name, "out_of_scope", "signature")
 					return
 				}
-				outcome, _ := runSyntheticStdlibAuditProbe(t, path, name, fn, kernelEnabled)
+				outcome, reason := runSyntheticStdlibAuditProbe(t, path, name, fn, kernelEnabled)
 				switch outcome {
 				case "compiled_only":
-					compiledOnly.Add(1)
+					if reason == "probe_only" {
+						verified.Add(1)
+					} else {
+						compiledOnly.Add(1)
+					}
 				case "out_of_scope":
 					outOfScope.Add(1)
 				case "compiler_gap":

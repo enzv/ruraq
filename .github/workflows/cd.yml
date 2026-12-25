@@ -81,6 +81,11 @@ jobs:
           pattern: kernel-evidence-*
           merge-multiple: true
           path: .artifacts
+      - name: Download stdlib audit evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: stdlib-evidence
+          path: .artifacts
       - name: Download per-kernel BPF objects
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -96,9 +101,10 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          compgen -G '.artifacts/*.jsonl' >/dev/null
+          compgen -G '.artifacts/[0-9]*.jsonl' >/dev/null
+          test -s .artifacts/stdlib-audit.jsonl
           test -s .artifacts/core.o
-          cp .artifacts/*.jsonl dist/
+          cp .artifacts/[0-9]*.jsonl .artifacts/stdlib-audit.jsonl dist/
           cp .artifacts/core.o .artifacts/objects/core.o
           tar -cJf dist/objects.tar.xz -C .artifacts/objects .
           (

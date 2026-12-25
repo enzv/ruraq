@@ -41,8 +41,14 @@ For offline cross-checks against a reference `vmlinux.btf` without kernel privil
 go tool ruraq verify -kernel-btf /path/to/vmlinux.btf filter.bpf.o
 ```
 
+## Supported platforms
+
+**Compiler host (`ruraq` CLI binaries):** CI cross-build checks (`make check`) validate the `ruraq` CLI and examples on `linux/amd64` and `linux/arm64`. Prebuilt static release binaries (`make release`) are built for Linux across all Go Linux architectures (`LINUX_GOARCHES`): `linux/386`, `linux/amd64`, `linux/arm`, `linux/arm64`, `linux/loong64`, `linux/mips`, `linux/mips64`, `linux/mips64le`, `linux/mipsle`, `linux/ppc64`, `linux/ppc64le`, `linux/riscv64`, and `linux/s390x`. On any supported Go toolchain host, `ruraq` can also be installed directly from source with `go get -tool`.
+
+**Target eBPF bytecode:** `ruraq` emits relocatable 64-bit little-endian eBPF ELF objects (`bpfel`, RFC 9669) with BTF and CO-RE metadata. See the [Release Build Matrix](/build/) for the Linux kernel versions verified in CI.
+
 ## Command overview
 
 {{< ref-table "cli" "usage" >}}
 
-For complete flag details, split plans, and `-elf-only` exports, see [Command Documentation](/doc/cmd/). For the language subset, safety proofs, and `zbpf.go` guarantees, see the [Compilation Specification](/ref/spec/).
+For complete flag details, split plans, and `-elf-only` exports, see [Command Documentation](/doc/cmd/). For the language subset, safety proofs, and `zbpf.go` guarantees, see the [Compilation Specification](/ref/spec/) and [Standard Library Coverage](/ref/stdlib/).

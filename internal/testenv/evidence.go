@@ -608,10 +608,62 @@ func RecordRunCall(t *testing.T, err error) {
 func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, outcome, reason string) {
 	t.Helper()
 	t.Attr("stdlib.package", pkg)
+	t.Attr("stdlib.pkg", pkg)
 	t.Attr("stdlib.symbol", sym)
+	t.Attr("stdlib.mode", stdlibAuditMode(pkg))
 	t.Attr("stdlib.outcome", outcome)
+	t.Attr("stdlib.status", stdlibAuditStatus(outcome, reason))
 	if reason != "" {
-		t.Attr("stdlib.reason", reason)
+		clean := strings.Join(strings.Fields(reason), " ")
+		if runes := []rune(clean); len(runes) > 160 {
+			clean = string(runes[:160])
+		}
+		if clean != "" {
+			t.Attr("stdlib.reason", clean)
+		}
+	}
+}
+
+func stdlibAuditMode(pkg string) string {
+	switch pkg {
+	case "time",
+		"log/slog",
+		"math/rand/v2",
+		"sync/atomic",
+		"sync",
+		"net/netip",
+		"os",
+		"io",
+		"context",
+		"runtime",
+		"hash/fnv",
+		"errors",
+		"net",
+		"math":
+		return "contract"
+	default:
+		return "ssa"
+	}
+}
+
+func stdlibAuditStatus(outcome, reason string) string {
+	switch outcome {
+	case "verified":
+		return "verified"
+	case "compiled_only":
+		switch reason {
+		case "probe_only":
+			return "verified"
+		case "verifier_rejected":
+			return "gap"
+		default:
+			return "compiled"
+		}
+	case "compiler_gap", "diverged", "panic", "untested":
+		return "gap"
+	default:
+		// Includes "out_of_scope".
+		return "unsupported"
 	}
 }
 
@@ -620,7 +672,9 @@ func RecordStdlibAuditCompiler(t *testing.T, outcome string, insns int) {
 	t.Helper()
 	t.Attr("compiler.outcome", outcome)
 	if insns > 0 {
-		t.Attr("program.insns", strconv.Itoa(insns))
+		n := strconv.Itoa(insns)
+		t.Attr("program.insns", n)
+		t.Attr("stdlib.insns", n)
 	}
 }
 
@@ -660,7 +714,11 @@ func RecordStdlibAuditRun(t *testing.T, outcome string) {
 // StdlibAuditSummary aggregates counts for a stdlib audit sweep.
 type StdlibAuditSummary struct {
 	GoVersion     string
+	KernelEnabled bool
 	KernelRelease string
+	BuildCommit   string
+	CIRunID       string
+	CIRunURL      string
 	Packages      int64
 	Symbols       int64
 	Verified      int64
@@ -675,11 +733,23 @@ type StdlibAuditSummary struct {
 // RecordStdlibAuditSummary records summary counts for a stdlib audit sweep.
 func RecordStdlibAuditSummary(t *testing.T, s StdlibAuditSummary) {
 	t.Helper()
-	if s.GoVersion != "" {
-		t.Attr("go.version", s.GoVersion)
+	if goVersion := strings.TrimSpace(s.GoVersion); goVersion != "" {
+		t.Attr("go.version", goVersion)
+		t.Attr("stdlib.go_version", goVersion)
 	}
-	if s.KernelRelease != "" {
-		t.Attr("kernel.release", s.KernelRelease)
+	t.Attr("stdlib.kernel_enabled", strconv.FormatBool(s.KernelEnabled))
+	if kernelRelease := strings.TrimSpace(s.KernelRelease); kernelRelease != "" {
+		t.Attr("kernel.release", kernelRelease)
+		t.Attr("stdlib.kernel_release", kernelRelease)
+	}
+	if commit := strings.TrimSpace(s.BuildCommit); commit != "" {
+		t.Attr("build.commit", commit)
+	}
+	if runID := strings.TrimSpace(s.CIRunID); runID != "" {
+		t.Attr("ci.run.id", runID)
+	}
+	if runURL := strings.TrimSpace(s.CIRunURL); runURL != "" {
+		t.Attr("ci.run.url", runURL)
 	}
 	t.Attr("stdlib.audit.packages", strconv.FormatInt(s.Packages, 10))
 	t.Attr("stdlib.audit.symbols", strconv.FormatInt(s.Symbols, 10))
