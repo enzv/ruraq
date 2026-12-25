@@ -2853,3 +2853,174 @@ func Temp(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
 		}
 	})
 }
+
+func TestFastNonBPFVetUnitAndMixedModuleVet(t *testing.T) {
+	t.Run("bypass_ignores_func_bodies_and_writes_vetx", func(t *testing.T) {
+		dir := t.TempDir()
+		srcPath := filepath.Join(dir, "helper.go")
+		src := `package helper
+
+type Code uint32
+
+func Valid() Code {
+	_ = undefinedSymbolOnlyInFuncBody
+	return 7
+}
+`
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		vetxOut := filepath.Join(dir, "helper.vetx")
+		stdoutFile := filepath.Join(dir, "stdout.txt")
+		cfgPath := filepath.Join(dir, "unit.cfg")
+		cfgJSON := fmt.Sprintf(`{
+	"ID": "example.com/app/helper",
+	"ImportPath": "example.com/app/helper",
+	"GoVersion": "go1.27",
+	"GoFiles": [%q],
+	"ImportMap": {},
+	"PackageVetx": {},
+	"VetxOnly": true,
+	"VetxOutput": %q,
+	"Stdout": %q
+}`, srcPath, vetxOut, stdoutFile)
+		if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if !tryFastNonBPFVetUnit(cfgPath) {
+			t.Fatal("tryFastNonBPFVetUnit returned false for non-BPF unit")
+		}
+		data, err := os.ReadFile(vetxOut)
+		if err != nil {
+			t.Fatalf("read vetx output: %v", err)
+		}
+		if len(data) < 12 || string(data[:4]) != vetxMagic {
+			t.Fatalf("invalid vetx header: %q", data[:min(len(data), 12)])
+		}
+		if _, err := os.Stat(stdoutFile); err != nil {
+			t.Fatalf("expected stdout file to be created: %v", err)
+		}
+	})
+
+	t.Run("go_vet_mixed_module", func(t *testing.T) {
+		ruraqBin := filepath.Join(t.TempDir(), "ruraq")
+		buildCmd := exec.Command("go", "build", "-o", ruraqBin, ".")
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("build ruraq binary: %v\n%s", err, out)
+		}
+
+		dir := buildModule(t, map[string]string{
+			"helper/helper.go": `package helper
+
+type VerdictCode uint32
+
+const Allow VerdictCode = 2
+
+func Decide(v VerdictCode) uint32 {
+	if v == Allow {
+		return 1
+	}
+	return 0
+}
+`,
+			"bpfpkg/filter.go": `package bpfpkg
+
+import (
+	"example.com/buildapp/helper"
+	"ruraq.dev"
+)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	if helper.Decide(helper.Allow) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+`,
+			"exportlib/lib.go": `package exportlib
+
+//ruraq:export score_flow
+func ScoreFlow(x uint32) uint32 {
+	return x + 1
+}
+`,
+			"unrelated/unrelated.go": `package unrelated
+
+import "fmt"
+
+func Format(n int) string {
+	return fmt.Sprintf("value=%d", n)
+}
+`,
+		})
+
+		vetCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./...")
+		vetCmd.Dir = dir
+		if out, err := vetCmd.CombinedOutput(); err != nil {
+			t.Fatalf("clean mixed module go vet failed: %v\n%s", err, out)
+		}
+
+		// Verify directive-only //ruraq:export package without import "ruraq.dev"
+		// still enters unitchecker.Main and reports diagnostics.
+		badExport := `package exportlib
+
+//ruraq:export score_flow
+func ScoreFlow(x uint32) uint32 {
+	ch := make(chan uint32)
+	return <-ch + x
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "exportlib", "lib.go"), []byte(badExport), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badExportCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./exportlib")
+		badExportCmd.Dir = dir
+		out, err := badExportCmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected go vet diagnostic on invalid //ruraq:export package, got nil\n%s", out)
+		}
+		if !strings.Contains(string(out), "blocking channel receive") {
+			t.Fatalf("go vet output for invalid //ruraq:export = %q, want blocking channel receive diagnostic", out)
+		}
+
+		// Restore exportlib and verify BPF package importing helper still catches diagnostics.
+		goodExport := `package exportlib
+
+//ruraq:export score_flow
+func ScoreFlow(x uint32) uint32 {
+	return x + 1
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "exportlib", "lib.go"), []byte(goodExport), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badBPF := `package bpfpkg
+
+import (
+	"example.com/buildapp/helper"
+	"ruraq.dev"
+)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	ch := make(chan uint32)
+	if helper.Decide(helper.Allow)+<-ch == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "bpfpkg", "filter.go"), []byte(badBPF), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badBPFCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./...")
+		badBPFCmd.Dir = dir
+		out, err = badBPFCmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected go vet diagnostic on invalid BPF package, got nil\n%s", out)
+		}
+		if !strings.Contains(string(out), "blocking channel receive") {
+			t.Fatalf("go vet output for invalid BPF package = %q, want blocking channel receive diagnostic", out)
+		}
+	})
+}
