@@ -276,7 +276,11 @@ func (b *backend) lowerFieldAddrIR(address *InstructionIR) error {
 		return b.storeIR(address.ID, asm.R0)
 	}
 	base := b.irValue(address.Args[0])
-	if base == nil || b.analysis == nil || !b.analysis.HasAddressPointerIR(base, address, 1) {
+	isFoldedOncePtr := false
+	if base != nil && b.globals != nil {
+		_, _, isFoldedOncePtr = foldedOnceValuePtrAddressForValueIR(b.irFunction, base, b.globals)
+	}
+	if base == nil || (!isFoldedOncePtr && (b.analysis == nil || !b.analysis.HasAddressPointerIR(base, address, 1))) {
 		return FormatError("field access requires proven local or global storage")
 	}
 	pointer, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
@@ -1150,6 +1154,10 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 	}
 	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
 		b.emit(asm.LoadImm(register, info.Length, asm.DWord))
+		return nil
+	}
+	if _, ssInfo, isROStrSlice := rodataStringSliceGlobalForValueIR(b.irFunction, value, b.globals); isROStrSlice {
+		b.emit(asm.LoadImm(register, int64(len(ssInfo.Elems)), asm.DWord))
 		return nil
 	}
 	if view, ok := b.analysis.PacketsIR[id]; ok {
@@ -5207,6 +5215,26 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				ReadOnly:  true,
 			}
 		}
+		if _, entry, isROStr := RodataStringGlobalForValueIR(fn, value, analysis.Globals); isROStr {
+			return memProvenance{
+				Region:    regionRodata,
+				AllocID:   int(value.ID),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: entry.Length,
+				ReadOnly:  true,
+			}
+		}
+		if _, memInfo, isROMemPtr := rodataMemPtrForValueIR(fn, value, analysis.Globals); isROMemPtr {
+			return memProvenance{
+				Region:    regionRodata,
+				AllocID:   int(value.ID),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: memInfo.Size,
+				ReadOnly:  true,
+			}
+		}
 	}
 	if value.Def != nil {
 		switch value.Def.Operation {
@@ -5323,6 +5351,13 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 							baseProv.MinOff += c * stride
 							baseProv.MaxOff += c * stride
 							return baseProv
+						}
+					}
+					if baseProv.ReadOnly {
+						return memProvenance{
+							Region:   baseProv.Region,
+							AllocID:  baseProv.AllocID,
+							ReadOnly: true,
 						}
 					}
 				}
@@ -5815,6 +5850,10 @@ func (b *backend) loadSliceLengthIR(value *ValueIR, register asm.Register) error
 	}
 	if value.IsNil() {
 		b.emit(asm.Mov.Imm(register, 0))
+		return nil
+	}
+	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
+		b.emit(asm.LoadImm(register, info.Length, asm.DWord))
 		return nil
 	}
 	if offset, ok := b.sliceLengthSlotsIR[value.ID]; ok {
@@ -6753,12 +6792,34 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 				isStringType(call.StaticCallee.Signature.Results().At(0).Type()) {
 				return boundedCallResultStringLengthIR(call.StaticCallee, 0, call.Args, value.Function, analysis, paramBounds, seen)
 			}
+		case IROpLookup:
+			if analysis != nil && analysis.Globals != nil {
+				if _, info, ok := rodataStringMapForLookupIR(value.Function, instruction, analysis.Globals); ok && isStringType(info.ValType) {
+					var maxLen int64
+					for _, e := range info.Entries {
+						maxLen = max(maxLen, int64(len(e.StrValue)))
+					}
+					return maxLen, true
+				}
+			}
 		case IROpExtract:
 			if instruction.FieldIdx < 0 || len(instruction.Args) == 0 {
 				return 0, false
 			}
 			tuple := value.Function.Value(instruction.Args[0])
-			if tuple == nil || tuple.Def == nil || tuple.Def.Operation != IROpCall || tuple.Def.Call == nil {
+			if tuple == nil || tuple.Def == nil {
+				return 0, false
+			}
+			if tuple.Def.Operation == IROpLookup && instruction.FieldIdx == 0 && analysis != nil && analysis.Globals != nil {
+				if _, info, ok := rodataStringMapForLookupIR(value.Function, tuple.Def, analysis.Globals); ok && isStringType(info.ValType) {
+					var maxLen int64
+					for _, e := range info.Entries {
+						maxLen = max(maxLen, int64(len(e.StrValue)))
+					}
+					return maxLen, true
+				}
+			}
+			if tuple.Def.Operation != IROpCall || tuple.Def.Call == nil {
 				return 0, false
 			}
 			call := tuple.Def.Call
@@ -7521,6 +7582,9 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 	if analysis != nil {
 		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice {
 			return info.Length, true
+		}
+		if _, ssInfo, isROStrSlice := rodataStringSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROStrSlice {
+			return int64(len(ssInfo.Elems)), true
 		}
 	}
 	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
@@ -8315,6 +8379,11 @@ func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodat
 		if err := b.storeIR(valueResult, asm.R0); err != nil {
 			return err
 		}
+		if isStringType(info.ValType) {
+			if lenSlot, hasLen := b.stringLengthSlotsIR[valueResult]; hasLen {
+				b.emit(asm.StoreMem(asm.R10, lenSlot, asm.R0, asm.DWord))
+			}
+		}
 	}
 	if okResult != NoValue {
 		if err := b.storeIR(okResult, asm.R0); err != nil {
@@ -8359,16 +8428,34 @@ func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodat
 				}
 				b.emit(asm.JNE.Imm(asm.R0, int32(entry.Key[byteIdx]), nextEntry))
 			}
-			raw := int64(entry.Value)
-			if raw == int64(int32(raw)) {
-				b.emit(asm.Mov.Imm(asm.R0, int32(raw)))
+			if isStringType(info.ValType) {
+				b.emit(asm.Instruction{
+					OpCode:   asm.LoadImmOp(asm.DWord),
+					Dst:      asm.R0,
+					Src:      asm.PseudoMapValue,
+					Constant: entry.StrOffset,
+				}.WithReference(".rodata"))
+				if valueResult != NoValue {
+					if err := b.storeIR(valueResult, asm.R0); err != nil {
+						return err
+					}
+					if lenSlot, hasLen := b.stringLengthSlotsIR[valueResult]; hasLen {
+						b.emit(asm.LoadImm(asm.R1, int64(len(entry.StrValue)), asm.DWord))
+						b.emit(asm.StoreMem(asm.R10, lenSlot, asm.R1, asm.DWord))
+					}
+				}
 			} else {
-				b.emit(asm.LoadImm(asm.R0, raw, asm.DWord))
-			}
-			b.normalize(asm.R0, info.ValType)
-			if valueResult != NoValue {
-				if err := b.storeIR(valueResult, asm.R0); err != nil {
-					return err
+				raw := int64(entry.Value)
+				if raw == int64(int32(raw)) {
+					b.emit(asm.Mov.Imm(asm.R0, int32(raw)))
+				} else {
+					b.emit(asm.LoadImm(asm.R0, raw, asm.DWord))
+				}
+				b.normalize(asm.R0, info.ValType)
+				if valueResult != NoValue {
+					if err := b.storeIR(valueResult, asm.R0); err != nil {
+						return err
+					}
 				}
 			}
 			if okResult != NoValue {

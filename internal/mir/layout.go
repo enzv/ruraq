@@ -749,6 +749,43 @@ type RodataErrorSentinelInfo struct {
 	ObjOffset int64
 }
 
+// FoldedOnceValueKind classifies one frozen return slot of a package-level
+// sync.OnceValue[T] or sync.OnceValues[T1, T2] global.
+type FoldedOnceValueKind int
+
+const (
+	FoldedOnceValueNil FoldedOnceValueKind = iota
+	FoldedOnceValueScalar
+	FoldedOnceValueString
+	FoldedOnceValueMem
+	FoldedOnceValuePtr
+	FoldedOnceValueSlice
+	FoldedOnceValueStringSlice
+	FoldedOnceValueStringMap
+)
+
+// FoldedOnceValueResult describes one compile-time frozen return value of a
+// folded sync.OnceValue or sync.OnceValues package global.
+type FoldedOnceValueResult struct {
+	Kind        FoldedOnceValueKind
+	Type        types.Type
+	IsNil       bool
+	Scalar      constant.Value
+	ScalarBits  uint64
+	String      RodataStringEntry
+	Mem         RodataMemFieldInfo
+	Align       int
+	Slice       RodataSliceInfo
+	StringSlice RodataStringSliceInfo
+	StringMap   RodataStringMapInfo
+}
+
+// FoldedOnceValueInfo describes the frozen return values of a compile-time
+// evaluated sync.OnceValue (1 result) or sync.OnceValues (2 results) global.
+type FoldedOnceValueInfo struct {
+	Results []FoldedOnceValueResult
+}
+
 // GlobalLayout holds the static global variable layout and frozen .rodata
 // metadata produced by the loader and consumed by analysis and lowering.
 type GlobalLayout struct {
@@ -770,6 +807,7 @@ type GlobalLayout struct {
 	RodataStringMapsIR      map[*Global]RodataStringMapInfo
 	FoldedSyncOnceIR        map[*Global]bool
 	FoldedOnceFuncsIR       map[*Global]bool
+	FoldedOnceValuesIR      map[*Global]FoldedOnceValueInfo
 	Locations               map[*Global]GlobalAddress
 	UsedIR                  map[*Global]bool
 
@@ -797,6 +835,7 @@ func NewGlobalLayout() *GlobalLayout {
 		RodataStringMapsIR:      make(map[*Global]RodataStringMapInfo),
 		FoldedSyncOnceIR:        make(map[*Global]bool),
 		FoldedOnceFuncsIR:       make(map[*Global]bool),
+		FoldedOnceValuesIR:      make(map[*Global]FoldedOnceValueInfo),
 		Locations:               make(map[*Global]GlobalAddress),
 		UsedIR:                  make(map[*Global]bool),
 		GlobalByObject:          make(map[*types.Var]*Global),
@@ -1014,10 +1053,13 @@ func RodataStructPtrSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLay
 
 // RodataStringSliceGlobalForValue returns the global and metadata when val is
 // a load (*global) of an immutable package-level []string slice stored in
-// .rodata, or a constant subslice thereof.
+// .rodata, a folded sync.OnceValue []string result, or a constant subslice thereof.
 func RodataStringSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStringSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataStringSlicesIR) == 0 || val.Def == nil {
+	if fn == nil || val == nil || globals == nil || (len(globals.RodataStringSlicesIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) || val.Def == nil {
 		return nil, RodataStringSliceInfo{}, false
+	}
+	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValueStringSlice {
+		return g, res.StringSlice, true
 	}
 	if val.Def.Operation == OpSlice && len(val.Def.Args) >= 1 {
 		g, baseInfo, ok := RodataStringSliceGlobalForValue(fn, fn.Value(val.Def.Args[0]), globals)
@@ -1154,7 +1196,8 @@ func RodataStructPtrScalarFieldForValue(fn *Func, val *Value, globals *GlobalLay
 }
 
 // RodataConstantInt64 returns an exact int64 constant from val, including
-// scalar fields of immutable .rodata struct pointer globals.
+// scalar fields of immutable .rodata struct pointer globals and folded
+// sync.OnceValue integer results.
 func RodataConstantInt64(fn *Func, val *Value, globals *GlobalLayout) (int64, bool) {
 	if v, ok := ConstantInt64Value(val); ok {
 		return v, true
@@ -1164,19 +1207,30 @@ func RodataConstantInt64(fn *Func, val *Value, globals *GlobalLayout) (int64, bo
 			return v, true
 		}
 	}
+	if _, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok &&
+		res.Kind == FoldedOnceValueScalar && res.Scalar != nil && res.Scalar.Kind() == constant.Int {
+		if v, ok := constant.Int64Val(res.Scalar); ok {
+			return v, true
+		}
+	}
 	return 0, false
 }
 
 // RodataSliceGlobalForValue returns the global and metadata when val is a
 // load (*global) of an immutable package-level slice stored in .rodata, a slice
-// field loaded from an immutable .rodata struct pointer, or a constant subslice
-// of either.
+// field loaded from an immutable .rodata struct pointer, a folded
+// sync.OnceValue slice result, or a constant subslice of any of them.
 func RodataSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.RodataSlicesIR) == 0 && len(globals.RodataStructPtrsIR) == 0 && len(globals.RodataStructPtrSlicesIR) == 0) {
+	if fn == nil || val == nil || globals == nil ||
+		(len(globals.RodataSlicesIR) == 0 && len(globals.RodataStructPtrsIR) == 0 &&
+			len(globals.RodataStructPtrSlicesIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
 		return nil, RodataSliceInfo{}, false
 	}
 	if val.Def == nil {
 		return nil, RodataSliceInfo{}, false
+	}
+	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValueSlice {
+		return g, res.Slice, true
 	}
 	if val.Def.Operation == OpSlice && len(val.Def.Args) >= 1 {
 		g, baseInfo, ok := RodataSliceGlobalForValue(fn, fn.Value(val.Def.Args[0]), globals)
@@ -1241,14 +1295,21 @@ func RodataSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Gl
 }
 
 // RodataStringMapForLookup returns the global and entries when lookup queries
-// an immutable package-level map[string]V constant table.
+// an immutable package-level map[string]V constant table or a folded
+// sync.OnceValue map[string]V result.
 func RodataStringMapForLookup(fn *Func, lookup *Inst, globals *GlobalLayout) (*Global, RodataStringMapInfo, bool) {
 	if fn == nil || lookup == nil || lookup.Operation != OpLookup || len(lookup.Args) != 2 ||
-		globals == nil || len(globals.RodataStringMapsIR) == 0 {
+		globals == nil || (len(globals.RodataStringMapsIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
 		return nil, RodataStringMapInfo{}, false
 	}
 	mapVal := fn.Value(lookup.Args[0])
-	if mapVal == nil || mapVal.Def == nil || mapVal.Def.Operation != OpUnOp || mapVal.Def.Token != token.MUL || len(mapVal.Def.Args) != 1 {
+	if mapVal == nil || mapVal.Def == nil {
+		return nil, RodataStringMapInfo{}, false
+	}
+	if g, res, ok := FoldedOnceValueResultForValue(fn, mapVal, globals); ok && res.Kind == FoldedOnceValueStringMap {
+		return g, res.StringMap, true
+	}
+	if mapVal.Def.Operation != OpUnOp || mapVal.Def.Token != token.MUL || len(mapVal.Def.Args) != 1 {
 		return nil, RodataStringMapInfo{}, false
 	}
 	op := fn.Value(mapVal.Def.Args[0])
@@ -1373,10 +1434,14 @@ func RodataSliceElementFieldNonZero(fn *Func, val *Value, globals *GlobalLayout,
 }
 
 // RodataStringGlobalForValue returns the global and .rodata string entry when
-// val loads an immutable package-level embedded string global.
+// val loads an immutable package-level embedded string global or a folded
+// sync.OnceValue string result.
 func RodataStringGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStringEntry, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataStringsIR) == 0 {
+	if fn == nil || val == nil || globals == nil || (len(globals.RodataStringsIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
 		return nil, RodataStringEntry{}, false
+	}
+	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValueString {
+		return g, res.String, true
 	}
 	if val.Kind == ValGlobal && val.Global != nil {
 		if info, ok := globals.RodataStringsIR[val.Global]; ok {
@@ -1456,10 +1521,14 @@ func RodataErrorSentinelForValue(fn *Func, val *Value, globals *GlobalLayout) (*
 }
 
 // RodataMemPtrForValue returns the global and .rodata backing metadata when
-// val loads a folded package-global *T pointer.
+// val loads a folded package-global *T pointer or a non-nil folded
+// sync.OnceValue pointer result.
 func RodataMemPtrForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataMemFieldInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataMemPtrsIR) == 0 {
+	if fn == nil || val == nil || globals == nil || (len(globals.RodataMemPtrsIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
 		return nil, RodataMemFieldInfo{}, false
+	}
+	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValuePtr && !res.IsNil {
+		return g, res.Mem, true
 	}
 	if val.Kind == ValGlobal && val.Global != nil {
 		if info, ok := globals.RodataMemPtrsIR[val.Global]; ok {
@@ -1472,6 +1541,110 @@ func RodataMemPtrForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global,
 			if info, ok := globals.RodataMemPtrsIR[op.Global]; ok {
 				return op.Global, info, true
 			}
+		}
+	}
+	return nil, RodataMemFieldInfo{}, false
+}
+
+// FoldedOnceValueCallForInst returns the global and frozen return metadata
+// when inst is a zero-argument call to a folded sync.OnceValue or
+// sync.OnceValues package global.
+func FoldedOnceValueCallForInst(fn *Func, inst *Inst, globals *GlobalLayout) (*Global, FoldedOnceValueInfo, bool) {
+	if fn == nil || inst == nil || inst.Operation != OpCall || inst.Call == nil ||
+		globals == nil || len(globals.FoldedOnceValuesIR) == 0 {
+		return nil, FoldedOnceValueInfo{}, false
+	}
+	call := inst.Call
+	if call.IsInvoke || call.Builtin != "" || call.StaticCallee != nil || call.StaticExt != nil || len(call.Args) != 0 {
+		return nil, FoldedOnceValueInfo{}, false
+	}
+	callee := fn.Value(call.Value)
+	if callee == nil || callee.Def == nil || callee.Def.Operation != OpUnOp ||
+		callee.Def.Token != token.MUL || len(callee.Def.Args) != 1 {
+		return nil, FoldedOnceValueInfo{}, false
+	}
+	op := fn.Value(callee.Def.Args[0])
+	if op == nil || op.Kind != ValGlobal || op.Global == nil {
+		return nil, FoldedOnceValueInfo{}, false
+	}
+	info, ok := globals.FoldedOnceValuesIR[op.Global]
+	if !ok || len(info.Results) == 0 {
+		return nil, FoldedOnceValueInfo{}, false
+	}
+	return op.Global, info, true
+}
+
+// FoldedOnceValueResultForValue returns the global and single frozen result
+// metadata when val is a 1-result call to a folded sync.OnceValue global or an
+// OpExtract (#0 or #1) from a 2-result call to a folded sync.OnceValues global.
+func FoldedOnceValueResultForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, FoldedOnceValueResult, bool) {
+	if fn == nil || val == nil || val.Def == nil || globals == nil || len(globals.FoldedOnceValuesIR) == 0 {
+		return nil, FoldedOnceValueResult{}, false
+	}
+	switch val.Def.Operation {
+	case OpCall:
+		g, info, ok := FoldedOnceValueCallForInst(fn, val.Def, globals)
+		if !ok || len(info.Results) != 1 {
+			return nil, FoldedOnceValueResult{}, false
+		}
+		return g, info.Results[0], true
+	case OpExtract:
+		if len(val.Def.Args) != 1 || val.Def.FieldIdx < 0 {
+			return nil, FoldedOnceValueResult{}, false
+		}
+		tuple := fn.Value(val.Def.Args[0])
+		if tuple == nil || tuple.Def == nil {
+			return nil, FoldedOnceValueResult{}, false
+		}
+		g, info, ok := FoldedOnceValueCallForInst(fn, tuple.Def, globals)
+		if !ok || val.Def.FieldIdx >= len(info.Results) {
+			return nil, FoldedOnceValueResult{}, false
+		}
+		return g, info.Results[val.Def.FieldIdx], true
+	}
+	return nil, FoldedOnceValueResult{}, false
+}
+
+// FoldedOnceValuePtrAddressForValue reports whether addr is a non-nil pointer
+// returned by a folded sync.OnceValue / sync.OnceValues global or a chain of
+// field/index/type projections derived from one.
+func FoldedOnceValuePtrAddressForValue(fn *Func, addr *Value, globals *GlobalLayout) (*Global, RodataMemFieldInfo, bool) {
+	if fn == nil || addr == nil || globals == nil || len(globals.FoldedOnceValuesIR) == 0 {
+		return nil, RodataMemFieldInfo{}, false
+	}
+	cur := addr
+	for range 16 {
+		if cur == nil || cur.Def == nil {
+			return nil, RodataMemFieldInfo{}, false
+		}
+		if g, res, ok := FoldedOnceValueResultForValue(fn, cur, globals); ok {
+			if res.Kind == FoldedOnceValuePtr && !res.IsNil {
+				return g, res.Mem, true
+			}
+			return nil, RodataMemFieldInfo{}, false
+		}
+		switch cur.Def.Operation {
+		case OpFieldAddr:
+			if len(cur.Def.Args) != 1 {
+				return nil, RodataMemFieldInfo{}, false
+			}
+			cur = fn.Value(cur.Def.Args[0])
+		case OpIndexAddr:
+			if len(cur.Def.Args) != 2 {
+				return nil, RodataMemFieldInfo{}, false
+			}
+			cur = fn.Value(cur.Def.Args[0])
+		case OpConvert, OpChangeType:
+			if len(cur.Def.Args) != 1 {
+				return nil, RodataMemFieldInfo{}, false
+			}
+			src := fn.Value(cur.Def.Args[0])
+			if src == nil || (!PreservesMemoryRepresentation(src.Type, cur.Type) && !IsUnsafePointerConversion(src.Type, cur.Type)) {
+				return nil, RodataMemFieldInfo{}, false
+			}
+			cur = src
+		default:
+			return nil, RodataMemFieldInfo{}, false
 		}
 	}
 	return nil, RodataMemFieldInfo{}, false

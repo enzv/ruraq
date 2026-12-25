@@ -114,7 +114,7 @@ const (
 	exactContractUnsafe            = mir.ExactContractUnsafe
 	exactContractMathFloatBits     = mir.ExactContractMathFloatBits
 	exactContractBoolToUint8       = mir.ExactContractBoolToUint8
-	exactContractFIPSIndicator     = mir.ExactContractFIPSIndicator
+	exactContractEnvTelemetry      = mir.ExactContractEnvTelemetry
 	exactContractWriteString       = mir.ExactContractWriteString
 	exactContractByteAlgLeaf       = mir.ExactContractByteAlgLeaf
 	exactContractErrorsIs          = mir.ExactContractErrorsIs

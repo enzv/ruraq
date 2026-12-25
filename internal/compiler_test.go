@@ -15121,8 +15121,8 @@ func TestCompilePackageGlobalsRejectUnsupportedInitAtSource(t *testing.T) {
 	if err == nil || collection != nil {
 		t.Fatalf("CompileCollection() = (%v, %v), want source-located unsupported-init error", collection, err)
 	}
-	if !strings.Contains(err.Error(), "state.go:") || !strings.Contains(err.Error(), "init assignment to value") || !strings.Contains(err.Error(), "*ast.CallExpr") {
-		t.Fatalf("CompileCollection() error = %v, want source-located rejection of calculate() in init", err)
+	if !strings.Contains(err.Error(), "state.go:") || !strings.Contains(err.Error(), "os.Getpid") {
+		t.Fatalf("CompileCollection() error = %v, want source-located rejection of impure calculate() in init", err)
 	}
 }
 

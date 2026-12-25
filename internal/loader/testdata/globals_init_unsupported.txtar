@@ -19,8 +19,12 @@ replace ruraq.dev => __RURAQ_ROOT__
 -- app/kernel/state.go --
 package kernel
 
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"os"
+
+	"ruraq.dev"
+)
 
 var value uint32 = 1
 
@@ -29,7 +33,7 @@ func init() {
 }
 
 func calculate() uint32 {
-	return value + 1
+	return uint32(os.Getpid()) + value
 }
 
 func ReadInitializedGlobal(ctx *ruraq.XDP) ruraq.Verdict {

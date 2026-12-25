@@ -4,6 +4,7 @@
 package loader
 
 import (
+	"encoding/binary"
 	"go/ast"
 	"go/importer"
 	"go/parser"
@@ -17,7 +18,11 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/txtar"
+
+	"ruraq.dev/internal/mir"
 )
 
 func TestSplitEmbedPath(t *testing.T) {
@@ -324,4 +329,730 @@ func TestTestdataTxtarArchivesParse(t *testing.T) {
 			t.Errorf("txtar archive %q contains no files", archivePath)
 		}
 	}
+}
+
+func writeTestFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+}
+
+func typecheckSyntheticPkg(t *testing.T, fset *token.FileSet, pkgPath string, files []string, imports map[string]*types.Package) *packages.Package {
+	t.Helper()
+	sizes := types.SizesFor("gc", "amd64")
+	pkg := &packages.Package{
+		PkgPath:         pkgPath,
+		Dir:             filepath.Dir(files[0]),
+		CompiledGoFiles: files,
+		Fset:            fset,
+		TypesSizes:      sizes,
+		Imports:         make(map[string]*packages.Package, len(imports)),
+	}
+	for p, tp := range imports {
+		pkg.Imports[p] = &packages.Package{PkgPath: p, Types: tp}
+	}
+	if err := typecheckLoadedRoot(pkg, nil); err != nil {
+		t.Fatalf("typecheck %s: %v", pkgPath, err)
+	}
+	if pkg.IllTyped || pkg.Types == nil {
+		t.Fatalf("typecheck %s ill-typed: %v", pkgPath, pkg.Errors)
+	}
+	pkg.Name = pkg.Types.Name()
+	return pkg
+}
+
+func TestHydratePuregoAndGenericFallback(t *testing.T) {
+	gorootSrc := filepath.Join(t.TempDir(), "src")
+	writeTestFiles(t, gorootSrc, map[string]string{
+		"fakecrypto/pure/types.go": `package pure
+type State struct {
+	A uint32
+	B uint64
+}
+`,
+		"fakecrypto/pure/pure_amd64.go": `//go:build amd64 && !purego
+
+package pure
+
+func Mix(x uint32) uint32
+`,
+		"fakecrypto/pure/pure_amd64.s": `//go:build amd64 && !purego
+
+TEXT ·Mix(SB),$0
+	RET
+`,
+		"fakecrypto/pure/pure_noasm.go": `//go:build purego || !amd64
+
+package pure
+
+func Mix(x uint32) uint32 {
+	return x ^ 0x55
+}
+`,
+		"fakecrypto/dep/dep.go": `package dep
+
+func Combine(x uint32) uint32 {
+	return x + 7
+}
+`,
+		"fakecrypto/gen/types.go": `package gen
+
+type Digest struct {
+	Sum uint32
+}
+`,
+		"fakecrypto/gen/gen_arch.go": `//go:build amd64 || arm64
+
+package gen
+
+func Hash(x uint32) uint32
+`,
+		"fakecrypto/gen/gen_arch.s": `//go:build amd64 || arm64
+
+TEXT ·Hash(SB),$0
+	RET
+`,
+		"fakecrypto/gen/gen_generic.go": `//go:build !amd64 && !arm64
+
+package gen
+
+import "fakecrypto/dep"
+
+func Hash(x uint32) uint32 {
+	return dep.Combine(x)
+}
+`,
+		"fakecrypto/badlayout/bad_amd64.go": `//go:build amd64 && !purego
+
+package badlayout
+
+type Header struct {
+	A uint32
+	B uint64
+}
+
+func Marker() int { return 1 }
+`,
+		"fakecrypto/badlayout/bad_purego.go": `//go:build purego || !amd64
+
+package badlayout
+
+type Header struct {
+	A uint64
+	B uint32
+}
+
+func Marker() int { return 2 }
+`,
+	})
+
+	fset := token.NewFileSet()
+	pureOrig := typecheckSyntheticPkg(t, fset, "fakecrypto/pure", []string{
+		filepath.Join(gorootSrc, "fakecrypto/pure/types.go"),
+		filepath.Join(gorootSrc, "fakecrypto/pure/pure_amd64.go"),
+	}, nil)
+	genOrig := typecheckSyntheticPkg(t, fset, "fakecrypto/gen", []string{
+		filepath.Join(gorootSrc, "fakecrypto/gen/types.go"),
+		filepath.Join(gorootSrc, "fakecrypto/gen/gen_arch.go"),
+	}, nil)
+	badOrig := typecheckSyntheticPkg(t, fset, "fakecrypto/badlayout", []string{
+		filepath.Join(gorootSrc, "fakecrypto/badlayout/bad_amd64.go"),
+	}, nil)
+
+	h := NewHydrationState([]*packages.Package{pureOrig, genOrig, badOrig}, fset)
+	h.gorootSrc = gorootSrc
+	h.targetArch = "amd64"
+
+	t.Run("purego_attempt1", func(t *testing.T) {
+		srcPkg, ssaPkg, err := h.hydratePackage("fakecrypto/pure")
+		if err != nil || ssaPkg == nil {
+			t.Fatalf("hydratePackage(fakecrypto/pure) failed: %v", err)
+		}
+		fn := ssaPkg.Func("Mix")
+		if fn == nil || len(fn.Blocks) == 0 {
+			t.Fatalf("Mix should have hydrated Go body via purego, got %v", fn)
+		}
+		foundNoAsm := false
+		for _, f := range srcPkg.CompiledGoFiles {
+			if filepath.Base(f) == "pure_noasm.go" {
+				foundNoAsm = true
+			}
+		}
+		if !foundNoAsm {
+			t.Fatalf("expected pure_noasm.go in selected files, got %v", srcPkg.CompiledGoFiles)
+		}
+	})
+
+	t.Run("generic_attempt2_with_ondemand_stdlib_import", func(t *testing.T) {
+		if h.typePkgs["fakecrypto/dep"] != nil {
+			t.Fatalf("fakecrypto/dep should not be preloaded before hydrating fakecrypto/gen")
+		}
+		srcPkg, ssaPkg, err := h.hydratePackage("fakecrypto/gen")
+		if err != nil || ssaPkg == nil {
+			t.Fatalf("hydratePackage(fakecrypto/gen) failed: %v", err)
+		}
+		fn := ssaPkg.Func("Hash")
+		if fn == nil || len(fn.Blocks) == 0 {
+			t.Fatalf("Hash should have hydrated Go body via GOARCH=generic fallback, got %v", fn)
+		}
+		foundGeneric := false
+		for _, f := range srcPkg.CompiledGoFiles {
+			if filepath.Base(f) == "gen_generic.go" {
+				foundGeneric = true
+			}
+		}
+		if !foundGeneric {
+			t.Fatalf("expected gen_generic.go in selected files, got %v", srcPkg.CompiledGoFiles)
+		}
+		if h.typePkgs["fakecrypto/dep"] == nil {
+			t.Fatalf("expected on-demand stdlib import fakecrypto/dep to be registered in typePkgs")
+		}
+		_, depSSA, err := h.hydratePackage("fakecrypto/dep")
+		if err != nil || depSSA == nil {
+			t.Fatalf("hydratePackage(fakecrypto/dep) failed: %v", err)
+		}
+		if combine := depSSA.Func("Combine"); combine == nil || len(combine.Blocks) == 0 {
+			t.Fatalf("dep.Combine should have a hydrated Go body, got %v", combine)
+		}
+	})
+
+	t.Run("layout_gate_rejects_struct_divergence", func(t *testing.T) {
+		badPurego := typecheckSyntheticPkg(t, fset, "fakecrypto/badlayout", []string{
+			filepath.Join(gorootSrc, "fakecrypto/badlayout/bad_purego.go"),
+		}, nil)
+		if err := verifyHydratedLayout(badOrig.Types, badPurego.Types, types.SizesFor("gc", "amd64")); err == nil {
+			t.Fatalf("verifyHydratedLayout unexpectedly accepted divergent struct layout")
+		}
+		srcPkg, ssaPkg, err := h.hydratePackage("fakecrypto/badlayout")
+		if err != nil || ssaPkg == nil {
+			t.Fatalf("hydratePackage(fakecrypto/badlayout) fallback failed: %v", err)
+		}
+		for _, f := range srcPkg.CompiledGoFiles {
+			if filepath.Base(f) == "bad_purego.go" {
+				t.Fatalf("bad_purego.go should have been rejected by verifyHydratedLayout; got %v", srcPkg.CompiledGoFiles)
+			}
+		}
+		hdr := ssaPkg.Pkg.Scope().Lookup("Header").Type().Underlying().(*types.Struct)
+		if hdr.Field(0).Type() != types.Typ[types.Uint32] {
+			t.Fatalf("Header.A = %s, want uint32 (original layout preserved)", hdr.Field(0).Type())
+		}
+	})
+}
+
+func TestHydrateTargetAxiomPrunesDeadAsm(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"cpu/cpu.go": `package cpu
+
+var X86 struct {
+	HasAVX512 bool
+}
+`,
+		"simd/simd.go": `package simd
+
+import "internal/cpu"
+
+func deadAsm(x uint32) uint32
+
+func helperHasSIMD() bool {
+	return cpu.X86.HasAVX512
+}
+
+func DirectBranch(x uint32) uint32 {
+	if cpu.X86.HasAVX512 {
+		return deadAsm(x)
+	}
+	return x + 1
+}
+
+func IndirectBranch(x uint32) uint32 {
+	if helperHasSIMD() {
+		return deadAsm(x)
+	}
+	return x + 2
+}
+`,
+	})
+
+	fset := token.NewFileSet()
+	cpuPkg := typecheckSyntheticPkg(t, fset, "internal/cpu", []string{filepath.Join(dir, "cpu/cpu.go")}, nil)
+	simdPkg := typecheckSyntheticPkg(t, fset, "example.com/simd", []string{filepath.Join(dir, "simd/simd.go")}, map[string]*types.Package{
+		"internal/cpu": cpuPkg.Types,
+	})
+
+	prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+	prog.CreatePackage(cpuPkg.Types, nil, nil, true)
+	simdSSA := prog.CreatePackage(simdPkg.Types, simdPkg.Syntax, simdPkg.TypesInfo, true)
+	simdSSA.Build()
+
+	sources := SourcePackageMap{
+		simdPkg.Types: {Package: simdPkg, Root: true, FileVersions: simdPkg.TypesInfo.FileVersions},
+	}
+	noopBuild := func(*ssa.Function) error { return nil }
+
+	for _, entryName := range []string{"DirectBranch", "IndirectBranch"} {
+		t.Run(entryName, func(t *testing.T) {
+			entryFn := simdSSA.Func(entryName)
+			if entryFn == nil {
+				t.Fatalf("missing SSA function %s", entryName)
+			}
+			planning := &FrontendPlanningState{
+				foldedConds:    make(map[*ssa.If]bool),
+				packageSources: sources,
+			}
+			reachable, _, err := ReachableFunctionsWithPlanning(entryFn, "ruraq.dev", sources, planning, noopBuild, nil, ReachableHooks{})
+			if err != nil {
+				t.Fatalf("ReachableFunctionsWithPlanning(%s) failed: %v", entryName, err)
+			}
+			for _, fn := range reachable {
+				if fn.Name() == "deadAsm" {
+					t.Fatalf("deadAsm should have been pruned from reachable set for %s", entryName)
+				}
+			}
+			if len(planning.foldedConds) == 0 {
+				t.Fatalf("expected at least one folded *ssa.If condition for %s", entryName)
+			}
+			for _, folded := range planning.foldedConds {
+				if folded {
+					t.Fatalf("expected folded condition to be false for %s", entryName)
+				}
+			}
+			module, _, err := BuildModuleIRFrontendWithPlanning(reachable, sources, "example.com/simd", planning, BuildHooks{})
+			if err != nil {
+				t.Fatalf("BuildModuleIRFrontendWithPlanning(%s) failed: %v", entryName, err)
+			}
+			if err := mir.VerifyModule(module); err != nil {
+				t.Fatalf("VerifyModule(%s) failed: %v", entryName, err)
+			}
+			if err := module.Verify(); err != nil {
+				t.Fatalf("module.Verify(%s) failed: %v", entryName, err)
+			}
+			var jumpCount, ifCount, deadCalls int
+			for _, blk := range module.Entry.Blocks {
+				for _, inst := range blk.Instructions {
+					switch inst.Operation {
+					case mir.OpJump:
+						jumpCount++
+					case mir.OpIf:
+						ifCount++
+					case mir.OpCall:
+						if inst.Call != nil && ((inst.Call.StaticCallee != nil && inst.Call.StaticCallee.Name == "deadAsm") ||
+							(inst.Call.StaticExt != nil && inst.Call.StaticExt.Name == "deadAsm")) {
+							deadCalls++
+						}
+					}
+				}
+			}
+			if ifCount != 0 {
+				t.Errorf("%s: expected 0 mir.OpIf instructions after SCCP folding, got %d", entryName, ifCount)
+			}
+			if jumpCount == 0 {
+				t.Errorf("%s: expected mir.OpJump from folded branch, got 0", entryName)
+			}
+			if deadCalls != 0 {
+				t.Errorf("%s: expected 0 calls to deadAsm in MIR, got %d", entryName, deadCalls)
+			}
+		})
+	}
+}
+
+func TestHydrateIntraStdlibLinkname(t *testing.T) {
+	gorootSrc := filepath.Join(t.TempDir(), "src")
+	writeTestFiles(t, gorootSrc, map[string]string{
+		"fakestd/impl/impl.go": `package impl
+
+func pureHelper(x uint32) uint32 {
+	return x * 3
+}
+`,
+		"runtime/rt.go": `package runtime
+
+func nanotime() int64 {
+	return 42
+}
+`,
+		"syscall/sys.go": `package syscall
+
+func getpid() int {
+	return 99
+}
+`,
+		"fakestd/caller/caller.go": `package caller
+
+import _ "unsafe"
+
+//go:linkname linkedPure fakestd/impl.pureHelper
+func linkedPure(x uint32) uint32
+
+//go:linkname linkedRuntime runtime.nanotime
+func linkedRuntime() int64
+
+//go:linkname linkedSyscall syscall.getpid
+func linkedSyscall() int
+`,
+	})
+
+	fset := token.NewFileSet()
+	callerOrig := typecheckSyntheticPkg(t, fset, "fakestd/caller", []string{
+		filepath.Join(gorootSrc, "fakestd/caller/caller.go"),
+	}, map[string]*types.Package{
+		"unsafe": types.Unsafe,
+	})
+
+	h := NewHydrationState([]*packages.Package{callerOrig}, fset)
+	h.gorootSrc = gorootSrc
+	h.targetArch = "amd64"
+
+	_, callerSSA, err := h.hydratePackage("fakestd/caller")
+	if err != nil || callerSSA == nil {
+		t.Fatalf("hydratePackage(fakestd/caller) failed: %v", err)
+	}
+
+	resolvedPure := h.resolveFunction(callerSSA, callerSSA.Func("linkedPure"))
+	if resolvedPure == nil || len(resolvedPure.Blocks) == 0 {
+		t.Fatalf("expected linkedPure to resolve to pure stdlib helper body, got %v", resolvedPure)
+	}
+	if SSAFunctionPackagePath(resolvedPure) != "fakestd/impl" || resolvedPure.Name() != "pureHelper" {
+		t.Fatalf("linkedPure resolved to %s.%s, want fakestd/impl.pureHelper", SSAFunctionPackagePath(resolvedPure), resolvedPure.Name())
+	}
+
+	resolvedRT := h.resolveFunction(callerSSA, callerSSA.Func("linkedRuntime"))
+	if resolvedRT != nil && len(resolvedRT.Blocks) > 0 {
+		t.Fatalf("denylisted runtime linkname was unexpectedly followed to %s.%s", SSAFunctionPackagePath(resolvedRT), resolvedRT.Name())
+	}
+
+	resolvedSys := h.resolveFunction(callerSSA, callerSSA.Func("linkedSyscall"))
+	if resolvedSys != nil && len(resolvedSys.Blocks) > 0 {
+		t.Fatalf("denylisted syscall linkname was unexpectedly followed to %s.%s", SSAFunctionPackagePath(resolvedSys), resolvedSys.Name())
+	}
+}
+
+func TestHydrateUnexportedAndFuncArgGenerics(t *testing.T) {
+	dir := t.TempDir()
+	genFile := filepath.Join(dir, "genpkg.go")
+	writeTestFiles(t, dir, map[string]string{
+		"genpkg.go": `package genpkg
+
+type pairItem struct {
+	Key uint32
+}
+
+func sortPair[E any](a, b E, cmp func(x, y E) int) E {
+	if cmp(a, b) <= 0 {
+		return a
+	}
+	return b
+}
+
+func Apply[T any, F func(a, b T) int](a, b T, f F) int {
+	return f(a, b)
+}
+
+func cmpItem(a, b pairItem) int {
+	if a.Key < b.Key {
+		return -1
+	}
+	if a.Key > b.Key {
+		return 1
+	}
+	return 0
+}
+
+func cmpU32(a, b uint32) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func EntryUnexported(a, b uint32) uint32 {
+	res := sortPair(pairItem{Key: a}, pairItem{Key: b}, cmpItem)
+	return res.Key
+}
+
+func EntryFuncArg(a, b uint32) int {
+	return Apply[uint32, func(a, b uint32) int](a, b, cmpU32)
+}
+`,
+	})
+
+	fset := token.NewFileSet()
+	origPkg := typecheckSyntheticPkg(t, fset, "example.com/genpkg", []string{genFile}, nil)
+
+	// Build a separate SSA program to obtain instantiated generic call targets
+	// (simulating targets discovered from an external caller / export-data SSA).
+	refProg := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+	refSSA := refProg.CreatePackage(origPkg.Types, origPkg.Syntax, origPkg.TypesInfo, true)
+	refSSA.Build()
+
+	findGenericCallTarget := func(callerName, originName string) *ssa.Function {
+		t.Helper()
+		caller := refSSA.Func(callerName)
+		if caller == nil {
+			t.Fatalf("missing caller %s", callerName)
+		}
+		for _, blk := range caller.Blocks {
+			for _, inst := range blk.Instrs {
+				call, ok := inst.(*ssa.Call)
+				if !ok {
+					continue
+				}
+				if callee := call.Call.StaticCallee(); callee != nil && callee.Origin() != nil && callee.Origin().Name() == originName {
+					return callee
+				}
+			}
+		}
+		t.Fatalf("could not find generic call to %s in %s", originName, callerName)
+		return nil
+	}
+
+	sortPairTarget := findGenericCallTarget("EntryUnexported", "sortPair")
+	applyTarget := findGenericCallTarget("EntryFuncArg", "Apply")
+
+	h := NewHydrationState([]*packages.Package{origPkg}, fset)
+	_, hydratedSSA, err := h.hydratePackage("example.com/genpkg")
+	if err != nil || hydratedSSA == nil {
+		t.Fatalf("hydratePackage(example.com/genpkg) failed: %v", err)
+	}
+
+	resolvedSort := h.resolveFunction(hydratedSSA, sortPairTarget)
+	if resolvedSort == nil || len(resolvedSort.Blocks) == 0 {
+		t.Fatalf("unexported generic sortPair[pairItem] failed to instantiate, got %v", resolvedSort)
+	}
+	if !identicalParamAndResultTypes(resolvedSort.Signature, sortPairTarget.Signature) {
+		t.Fatalf("sortPair signature mismatch: got %s, want %s", resolvedSort.Signature, sortPairTarget.Signature)
+	}
+	if SourcePackageForFunction(resolvedSort, h.extraSources) == nil {
+		t.Fatalf("expected cloned SourcePackage to be registered in extraSources for unexported instantiation")
+	}
+
+	resolvedApply := h.resolveFunction(hydratedSSA, applyTarget)
+	if resolvedApply == nil || len(resolvedApply.Blocks) == 0 {
+		t.Fatalf("generic Apply[uint32, func(a, b uint32) int] failed to instantiate, got %v", resolvedApply)
+	}
+	if !identicalParamAndResultTypes(resolvedApply.Signature, applyTarget.Signature) {
+		t.Fatalf("Apply signature mismatch: got %s, want %s", resolvedApply.Signature, applyTarget.Signature)
+	}
+}
+
+func TestStaticInitBackwardSliceAndOnceValue(t *testing.T) {
+	t.Run("backward_slice_prunes_dead_impure", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFiles(t, dir, map[string]string{
+			"dep/dep.go": `package dep
+
+func impure() uint32
+
+var Table [16]uint32
+var dead uint32
+
+func init() {
+	for i := range Table {
+		Table[i] = uint32(i*3 + 1)
+	}
+	dead = impure()
+}
+`,
+			"root/root.go": `package root
+
+import "example.com/dep"
+
+func Entry(idx uint32) uint32 {
+	if idx >= 16 {
+		return 0
+	}
+	return dep.Table[idx]
+}
+`,
+		})
+		fset := token.NewFileSet()
+		depPkg := typecheckSyntheticPkg(t, fset, "example.com/dep", []string{filepath.Join(dir, "dep/dep.go")}, nil)
+		rootPkg := typecheckSyntheticPkg(t, fset, "example.com/root", []string{filepath.Join(dir, "root/root.go")}, map[string]*types.Package{
+			"example.com/dep": depPkg.Types,
+		})
+		prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+		prog.CreatePackage(depPkg.Types, depPkg.Syntax, depPkg.TypesInfo, true)
+		rootSSA := prog.CreatePackage(rootPkg.Types, rootPkg.Syntax, rootPkg.TypesInfo, true)
+		rootSSA.Build()
+
+		sources := SourcePackageMap{
+			depPkg.Types:  {Package: depPkg, FileVersions: depPkg.TypesInfo.FileVersions},
+			rootPkg.Types: {Package: rootPkg, Root: true, FileVersions: rootPkg.TypesInfo.FileVersions},
+		}
+		module, err := BuildModuleIR([]*ssa.Function{rootSSA.Func("Entry")}, sources, "ruraq.dev", BuildHooks{})
+		if err != nil {
+			t.Fatalf("BuildModuleIR failed: %v", err)
+		}
+		layout, err := PlanGlobalDataFromModuleIR(sources, module, nil, "ruraq.dev", GlobalPlanHooks{})
+		if err != nil {
+			t.Fatalf("PlanGlobalDataFromModuleIR failed (dead impure stmt should be sliced away): %v", err)
+		}
+		tableVar := depPkg.Types.Scope().Lookup("Table").(*types.Var)
+		tableGlobal := layout.GlobalForObject(tableVar)
+		addr, ok := layout.Address(tableGlobal)
+		if !ok {
+			t.Fatalf("expected Table global address in layout")
+		}
+		var rodata []byte
+		for _, sec := range layout.Sections {
+			if sec.Name == ".rodata" {
+				rodata = sec.Data
+				break
+			}
+		}
+		if int(addr.Offset)+16*4 > len(rodata) {
+			t.Fatalf("Table out of bounds in .rodata (offset=%d, len=%d)", addr.Offset, len(rodata))
+		}
+		for i := range 16 {
+			got := binary.LittleEndian.Uint32(rodata[int(addr.Offset)+i*4:])
+			want := uint32(i*3 + 1)
+			if got != want {
+				t.Fatalf("Table[%d] = %d, want %d", i, got, want)
+			}
+		}
+	})
+
+	t.Run("fail_closed_on_aliasing", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFiles(t, dir, map[string]string{
+			"depalias/depalias.go": `package depalias
+
+func impurePtr(p *[16]uint32)
+
+var Table [16]uint32
+
+func init() {
+	for i := range Table {
+		Table[i] = uint32(i + 1)
+	}
+	impurePtr(&Table)
+}
+`,
+			"root/root.go": `package root
+
+import "example.com/depalias"
+
+func Entry(idx uint32) uint32 {
+	if idx >= 16 {
+		return 0
+	}
+	return depalias.Table[idx]
+}
+`,
+		})
+		fset := token.NewFileSet()
+		depPkg := typecheckSyntheticPkg(t, fset, "example.com/depalias", []string{filepath.Join(dir, "depalias/depalias.go")}, nil)
+		rootPkg := typecheckSyntheticPkg(t, fset, "example.com/root", []string{filepath.Join(dir, "root/root.go")}, map[string]*types.Package{
+			"example.com/depalias": depPkg.Types,
+		})
+		prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+		prog.CreatePackage(depPkg.Types, depPkg.Syntax, depPkg.TypesInfo, true)
+		rootSSA := prog.CreatePackage(rootPkg.Types, rootPkg.Syntax, rootPkg.TypesInfo, true)
+		rootSSA.Build()
+
+		sources := SourcePackageMap{
+			depPkg.Types:  {Package: depPkg, FileVersions: depPkg.TypesInfo.FileVersions},
+			rootPkg.Types: {Package: rootPkg, Root: true, FileVersions: rootPkg.TypesInfo.FileVersions},
+		}
+		module, err := BuildModuleIR([]*ssa.Function{rootSSA.Func("Entry")}, sources, "ruraq.dev", BuildHooks{})
+		if err != nil {
+			t.Fatalf("BuildModuleIR failed: %v", err)
+		}
+		if _, err := PlanGlobalDataFromModuleIR(sources, module, nil, "ruraq.dev", GlobalPlanHooks{}); err == nil {
+			t.Fatalf("expected fail-closed error when impurePtr aliases live Table in init()")
+		}
+	})
+
+	t.Run("sync_once_value_table", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFiles(t, dir, map[string]string{
+			"oncedep/oncedep.go": `package oncedep
+
+import "sync"
+
+var GetTable = sync.OnceValue(func() [16]uint32 {
+	var t [16]uint32
+	for i := range t {
+		t[i] = uint32(i*5 + 2)
+	}
+	return t
+})
+`,
+			"root/root.go": `package root
+
+import "example.com/oncedep"
+
+func Entry(idx uint32) uint32 {
+	if idx >= 16 {
+		return 0
+	}
+	t := oncedep.GetTable()
+	return t[idx]
+}
+`,
+		})
+		syncPkg, err := importer.Default().Import("sync")
+		if err != nil {
+			t.Fatalf("import sync: %v", err)
+		}
+		fset := token.NewFileSet()
+		depPkg := typecheckSyntheticPkg(t, fset, "example.com/oncedep", []string{filepath.Join(dir, "oncedep/oncedep.go")}, map[string]*types.Package{
+			"sync": syncPkg,
+		})
+		rootPkg := typecheckSyntheticPkg(t, fset, "example.com/root", []string{filepath.Join(dir, "root/root.go")}, map[string]*types.Package{
+			"example.com/oncedep": depPkg.Types,
+		})
+		prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+		prog.CreatePackage(syncPkg, nil, nil, true)
+		prog.CreatePackage(depPkg.Types, depPkg.Syntax, depPkg.TypesInfo, true)
+		rootSSA := prog.CreatePackage(rootPkg.Types, rootPkg.Syntax, rootPkg.TypesInfo, true)
+		rootSSA.Build()
+
+		sources := SourcePackageMap{
+			depPkg.Types:  {Package: depPkg, FileVersions: depPkg.TypesInfo.FileVersions},
+			rootPkg.Types: {Package: rootPkg, Root: true, FileVersions: rootPkg.TypesInfo.FileVersions},
+		}
+		module, err := BuildModuleIR([]*ssa.Function{rootSSA.Func("Entry")}, sources, "ruraq.dev", BuildHooks{})
+		if err != nil {
+			t.Fatalf("BuildModuleIR failed: %v", err)
+		}
+		layout, err := PlanGlobalDataFromModuleIR(sources, module, nil, "ruraq.dev", GlobalPlanHooks{})
+		if err != nil {
+			t.Fatalf("PlanGlobalDataFromModuleIR(sync.OnceValue) failed: %v", err)
+		}
+		getTableVar := depPkg.Types.Scope().Lookup("GetTable").(*types.Var)
+		getTableGlobal := layout.GlobalForObject(getTableVar)
+		info, ok := layout.FoldedOnceValuesIR[getTableGlobal]
+		if !ok || len(info.Results) != 1 || info.Results[0].Kind != mir.FoldedOnceValueMem {
+			t.Fatalf("expected FoldedOnceValuesIR mem result for GetTable, got ok=%v info=%+v", ok, info)
+		}
+		var rodata []byte
+		for _, sec := range layout.Sections {
+			if sec.Name == ".rodata" {
+				rodata = sec.Data
+				break
+			}
+		}
+		off := int(info.Results[0].Mem.Offset)
+		if off+16*4 > len(rodata) {
+			t.Fatalf("OnceValue table out of bounds in .rodata (offset=%d, len=%d)", off, len(rodata))
+		}
+		for i := range 16 {
+			got := binary.LittleEndian.Uint32(rodata[off+i*4:])
+			want := uint32(i*5 + 2)
+			if got != want {
+				t.Fatalf("OnceValue table[%d] = %d, want %d", i, got, want)
+			}
+		}
+	})
 }

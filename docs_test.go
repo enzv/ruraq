@@ -897,7 +897,7 @@ func TestSpecCoversStdlibContracts(t *testing.T) {
 		"ExactContractNone":              true,
 		"ExactContractCompilerIntrinsic": true,
 		"ExactContractBoolToUint8":       true,
-		"ExactContractFIPSIndicator":     true,
+		"ExactContractEnvTelemetry":      true,
 		"ExactContractByteAlgLeaf":       true,
 		"ExactContractPtraceRegsPC":      true,
 	}

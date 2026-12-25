@@ -4,6 +4,8 @@
 package check
 
 import (
+	"go/token"
+	"go/types"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -262,5 +264,294 @@ func TestTestdataTxtarArchives(t *testing.T) {
 				t.Fatalf("txtar archive %q has no files", path)
 			}
 		})
+	}
+}
+
+func TestResolveCallTargetEnvTelemetry(t *testing.T) {
+	godebugPkg := types.NewPackage("internal/godebug", "godebug")
+	settingTypeName := types.NewTypeName(token.NoPos, godebugPkg, "Setting", nil)
+	settingType := types.NewNamed(settingTypeName, types.NewStruct(nil, nil), nil)
+	settingPtr := types.NewPointer(settingType)
+
+	otherTypeName := types.NewTypeName(token.NoPos, godebugPkg, "Other", nil)
+	otherPtr := types.NewPointer(types.NewNamed(otherTypeName, types.NewStruct(nil, nil), nil))
+
+	foreignPkg := types.NewPackage("example.com/other", "other")
+	foreignSettingName := types.NewTypeName(token.NoPos, foreignPkg, "Setting", nil)
+	foreignSettingPtr := types.NewPointer(types.NewNamed(foreignSettingName, types.NewStruct(nil, nil), nil))
+
+	errType := types.Universe.Lookup("error").Type()
+	byteSliceType := types.NewSlice(types.Typ[types.Byte])
+
+	makeSig := func(recv *types.Var, results ...types.Type) *types.Signature {
+		var vars []*types.Var
+		for _, typ := range results {
+			vars = append(vars, types.NewParam(token.NoPos, nil, "", typ))
+		}
+		return types.NewSignatureType(recv, nil, nil, nil, types.NewTuple(vars...), false)
+	}
+
+	telemetryPkgs := []string{
+		"internal/godebug",
+		"internal/race",
+		"internal/asan",
+		"internal/msan",
+		"crypto/internal/fips140",
+	}
+
+	// 1. Arbitrary private void and bool functions in all 5 packages resolve to
+	// CallResolveMandatoryBoundary + ExactContractEnvTelemetry, even when hasBody=true.
+	for _, pkgPath := range telemetryPkgs {
+		if !mir.IsEnvTelemetryPackage(pkgPath) {
+			t.Fatalf("IsEnvTelemetryPackage(%q) = false, want true", pkgPath)
+		}
+		for _, tc := range []struct {
+			name string
+			sig  *types.Signature
+		}{
+			{"privateVoidObserver", makeSig(nil)},
+			{"privateBoolObserver", makeSig(nil, types.Typ[types.Bool])},
+		} {
+			for _, hasBody := range []bool{false, true} {
+				ext := &mir.ExternalFunc{
+					PkgPath:   pkgPath,
+					Name:      tc.name,
+					Signature: tc.sig,
+				}
+				res := ResolveCallTarget(ext, "ruraq.dev", hasBody, ResolveCallHooks{})
+				if res.Kind != mir.CallResolveMandatoryBoundary || res.Contract != mir.ExactContractEnvTelemetry {
+					t.Errorf("ResolveCallTarget(%s.%s, hasBody=%v) = %+v, want MandatoryBoundary/ExactContractEnvTelemetry",
+						pkgPath, tc.name, hasBody, res)
+				}
+				if !res.IsNonRetainingContract() {
+					t.Errorf("ExactContractEnvTelemetry must be non-retaining")
+				}
+			}
+		}
+	}
+
+	// 2. internal/godebug functions and methods returning string or *godebug.Setting.
+	settingRecv := types.NewParam(token.NoPos, godebugPkg, "s", settingPtr)
+	for _, tc := range []struct {
+		name string
+		sig  *types.Signature
+	}{
+		{"New", makeSig(nil, settingPtr)},
+		{"Value", makeSig(settingRecv, types.Typ[types.String])},
+		{"IncNonDefault", makeSig(settingRecv)},
+	} {
+		ext := &mir.ExternalFunc{
+			PkgPath:   "internal/godebug",
+			Name:      tc.name,
+			Signature: tc.sig,
+		}
+		res := ResolveCallTarget(ext, "ruraq.dev", true, ResolveCallHooks{})
+		if res.Kind != mir.CallResolveMandatoryBoundary || res.Contract != mir.ExactContractEnvTelemetry {
+			t.Errorf("ResolveCallTarget(internal/godebug.%s) = %+v, want MandatoryBoundary/ExactContractEnvTelemetry", tc.name, res)
+		}
+	}
+
+	// 3. Bodyless functions in the 5 packages returning data fail closed to
+	// CallResolveUnavailableExternal (and never match ExactContractEnvTelemetry).
+	for _, pkgPath := range telemetryPkgs {
+		for _, tc := range []struct {
+			name string
+			sig  *types.Signature
+		}{
+			{"returnsInt", makeSig(nil, types.Typ[types.Int])},
+			{"returnsError", makeSig(nil, errType)},
+			{"returnsBytes", makeSig(nil, byteSliceType)},
+			{"returnsTwoBools", makeSig(nil, types.Typ[types.Bool], types.Typ[types.Bool])},
+			{"returnsOtherPtr", makeSig(nil, otherPtr)},
+			{"returnsForeignSetting", makeSig(nil, foreignSettingPtr)},
+		} {
+			ext := &mir.ExternalFunc{
+				PkgPath:   pkgPath,
+				Name:      tc.name,
+				Signature: tc.sig,
+			}
+			if mir.IsEnvTelemetrySignature(pkgPath, tc.sig) {
+				t.Errorf("IsEnvTelemetrySignature(%q, %s) = true, want false", pkgPath, tc.name)
+			}
+			res := ResolveCallTarget(ext, "ruraq.dev", false, ResolveCallHooks{})
+			if res.Kind != mir.CallResolveUnavailableExternal || res.Contract != mir.ExactContractNone {
+				t.Errorf("ResolveCallTarget(%s.%s, hasBody=false) = %+v, want UnavailableExternal/ExactContractNone",
+					pkgPath, tc.name, res)
+			}
+		}
+	}
+
+	// String-returning functions outside internal/godebug (e.g. crypto/internal/fips140.Version)
+	// must NOT match ExactContractEnvTelemetry: ordinary body when hasBody=true, unavailable when false.
+	fipsVersion := &mir.ExternalFunc{
+		PkgPath:   "crypto/internal/fips140",
+		Name:      "Version",
+		Signature: makeSig(nil, types.Typ[types.String]),
+	}
+	if mir.IsEnvTelemetrySignature(fipsVersion.PkgPath, fipsVersion.Signature) {
+		t.Fatalf("IsEnvTelemetrySignature(crypto/internal/fips140.Version) = true, want false")
+	}
+	if res := ResolveCallTarget(fipsVersion, "ruraq.dev", true, ResolveCallHooks{}); res.Kind != mir.CallResolveOrdinaryBody || res.Contract != mir.ExactContractNone {
+		t.Fatalf("ResolveCallTarget(crypto/internal/fips140.Version, hasBody=true) = %+v, want OrdinaryBody", res)
+	}
+	if res := ResolveCallTarget(fipsVersion, "ruraq.dev", false, ResolveCallHooks{}); res.Kind != mir.CallResolveUnavailableExternal {
+		t.Fatalf("ResolveCallTarget(crypto/internal/fips140.Version, hasBody=false) = %+v, want UnavailableExternal", res)
+	}
+
+	// 4. Subpackages are explicitly excluded from IsEnvTelemetryPackage (no prefix matching).
+	for _, subPkg := range []string{
+		"crypto/internal/fips140/sha256",
+		"crypto/internal/fips140/subtle",
+		"internal/godebug/sub",
+		"internal/race/sub",
+		"internal/asan/sub",
+		"internal/msan/sub",
+		"crypto/fips140",
+	} {
+		if mir.IsEnvTelemetryPackage(subPkg) {
+			t.Errorf("IsEnvTelemetryPackage(%q) = true, want false", subPkg)
+		}
+		ext := &mir.ExternalFunc{
+			PkgPath:   subPkg,
+			Name:      "noop",
+			Signature: makeSig(nil),
+		}
+		if mir.IsEnvTelemetrySignature(subPkg, ext.Signature) {
+			t.Errorf("IsEnvTelemetrySignature(%q, func()) = true, want false", subPkg)
+		}
+		res := ResolveCallTarget(ext, "ruraq.dev", false, ResolveCallHooks{})
+		if res.Kind != mir.CallResolveUnavailableExternal || res.Contract != mir.ExactContractNone {
+			t.Errorf("ResolveCallTarget(%s.noop, hasBody=false) = %+v, want UnavailableExternal/ExactContractNone", subPkg, res)
+		}
+	}
+}
+
+func TestEnvTelemetryEffectsPure(t *testing.T) {
+	sig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	ext := &mir.ExternalFunc{
+		PkgPath:   "crypto/internal/fips140",
+		Name:      "RecordApproved",
+		Signature: sig,
+	}
+	fn := &mir.Func{Name: "Caller", PkgPath: "example.com/app"}
+	blk := &mir.Block{Function: fn, Index: 0}
+	callInst := &mir.Inst{
+		Block:     blk,
+		Operation: mir.OpCall,
+		Call: &mir.CallCommon{
+			StaticExt: ext,
+			StaticResolution: mir.CallResolution{
+				Kind:     mir.CallResolveMandatoryBoundary,
+				Contract: mir.ExactContractEnvTelemetry,
+			},
+		},
+	}
+	blk.Instructions = []*mir.Inst{callInst}
+	fn.Blocks = []*mir.Block{blk}
+	edge := &mir.CallEdge{
+		Caller:     fn,
+		CallSite:   callInst,
+		External:   true,
+		TargetName: "crypto/internal/fips140.RecordApproved",
+	}
+	fn.Calls = []*mir.CallEdge{edge}
+	mod := &mir.Module{
+		Entry:             fn,
+		Functions:         []*mir.Func{fn},
+		CallEdges:         []*mir.CallEdge{edge},
+		SourcePackagePath: "ruraq.dev",
+	}
+
+	summaries, err := ComputeEffectSummaries(mod, EffectHooks{})
+	if err != nil {
+		t.Fatalf("ComputeEffectSummaries: %v", err)
+	}
+	summary := summaries[fn]
+	if summary.Unknown || summary.EscapesValues || len(summary.WriteRegions) != 0 {
+		t.Fatalf("unexpected effects for ExactContractEnvTelemetry call: %+v", summary)
+	}
+}
+
+func TestPruneDeadBranchesEnvGlobalsAndCPUField(t *testing.T) {
+	for _, pkgPath := range []string{"crypto/internal/fips140", "internal/race", "internal/asan", "internal/msan"} {
+		pkg := types.NewPackage(pkgPath, "p")
+		v := types.NewVar(token.NoPos, pkg, "Enabled", types.Typ[types.Bool])
+		g := &mir.Global{Name: "Enabled", PkgPath: pkgPath, Type: types.Typ[types.Bool], Object: v}
+		if !isKnownFalseBoolGlobalIR(g, nil) {
+			t.Errorf("isKnownFalseBoolGlobalIR(%s.Enabled) = false, want true", pkgPath)
+		}
+	}
+
+	// Verify bool field read rooted in internal/cpu folds to false and prunes the true branch.
+	cpuPkg := types.NewPackage("internal/cpu", "cpu")
+	hasAVX2 := types.NewField(token.NoPos, cpuPkg, "HasAVX2", types.Typ[types.Bool], false)
+	x86Struct := types.NewStruct([]*types.Var{hasAVX2}, nil)
+	x86Var := types.NewVar(token.NoPos, cpuPkg, "X86", x86Struct)
+	x86Global := &mir.Global{Name: "X86", PkgPath: "internal/cpu", Type: x86Struct, Object: x86Var}
+
+	fn := &mir.Func{Name: "CheckCPU", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+	entryBlk := &mir.Block{Function: fn, Index: 0}
+	trueBlk := &mir.Block{Function: fn, Index: 1}
+	falseBlk := &mir.Block{Function: fn, Index: 2}
+	entryBlk.Successors = []*mir.Block{trueBlk, falseBlk}
+	trueBlk.Predecessors = []*mir.Block{entryBlk}
+	falseBlk.Predecessors = []*mir.Block{entryBlk}
+
+	globalVal := mir.ValueID(len(fn.Values))
+	fn.Values = append(fn.Values, &mir.Value{
+		ID:       globalVal,
+		Kind:     mir.ValGlobal,
+		Type:     types.NewPointer(x86Struct),
+		Global:   x86Global,
+		Function: fn,
+	})
+	fieldAddrID := mir.ValueID(len(fn.Values))
+	fieldAddr := &mir.Inst{
+		ID:        fieldAddrID,
+		Block:     entryBlk,
+		Operation: mir.OpFieldAddr,
+		Type:      types.NewPointer(types.Typ[types.Bool]),
+		Args:      []mir.ValueID{globalVal},
+		FieldIdx:  0,
+	}
+	fn.Values = append(fn.Values, &mir.Value{
+		ID:       fieldAddrID,
+		Kind:     mir.ValInstr,
+		Type:     fieldAddr.Type,
+		Def:      fieldAddr,
+		Function: fn,
+	})
+	loadBoolID := mir.ValueID(len(fn.Values))
+	loadBool := &mir.Inst{
+		ID:        loadBoolID,
+		Block:     entryBlk,
+		Operation: mir.OpUnOp,
+		Token:     token.MUL,
+		Type:      types.Typ[types.Bool],
+		Args:      []mir.ValueID{fieldAddr.ID},
+	}
+	fn.Values = append(fn.Values, &mir.Value{
+		ID:       loadBoolID,
+		Kind:     mir.ValInstr,
+		Type:     loadBool.Type,
+		Def:      loadBool,
+		Function: fn,
+	})
+	condBranch := &mir.Inst{
+		Block:     entryBlk,
+		Operation: mir.OpIf,
+		Args:      []mir.ValueID{loadBool.ID},
+		Targets:   []*mir.Block{trueBlk, falseBlk},
+	}
+	entryBlk.Instructions = []*mir.Inst{fieldAddr, loadBool, condBranch}
+	trueBlk.Instructions = []*mir.Inst{{Block: trueBlk, Operation: mir.OpPanic}}
+	falseBlk.Instructions = []*mir.Inst{{Block: falseBlk, Operation: mir.OpReturn}}
+	fn.Blocks = []*mir.Block{entryBlk, trueBlk, falseBlk}
+	rebuildValueUsersIR(fn)
+
+	mod := &mir.Module{Entry: fn, Functions: []*mir.Func{fn}}
+	pruned := pruneDeadBranchesIR(mod, map[*mir.Func]bool{fn: true}, nil)
+	if pruned != 1 || len(fn.Blocks) != 2 {
+		t.Fatalf("pruneDeadBranchesIR pruned=%d blocks=%d, want pruned=1 blocks=2", pruned, len(fn.Blocks))
 	}
 }

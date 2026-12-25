@@ -589,6 +589,9 @@ func (builder effectBuilder) addExternalCallEffects(summary *mir.EffectSummary, 
 	if callee == nil {
 		return
 	}
+	if res.Contract == mir.ExactContractEnvTelemetry {
+		return
+	}
 	if res.Contract == mir.ExactContractUnsafe && isUnsafeSliceDataExternal(callee) {
 		return
 	}
@@ -1027,9 +1030,15 @@ func knownCallEdgeEffect(module *mir.Module, edge *mir.CallEdge, hooks EffectHoo
 	if common.Builtin != "" {
 		return true // Builtin effects were handled directly.
 	}
+	if common.StaticResolution.Contract == mir.ExactContractEnvTelemetry {
+		return true
+	}
 	function := common.StaticExt
 	if function == nil {
 		return false
+	}
+	if mir.IsEnvTelemetrySignature(function.PkgPath, function.Signature) {
+		return true
 	}
 	if isSupportedTimeCallIR(function) {
 		return true

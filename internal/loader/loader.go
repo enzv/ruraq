@@ -207,7 +207,10 @@ func (c *PackageCache) LoadPackage(absPath string, buildTags []string, logger *s
 	loadedPackages, err := LoadCompilePackages(absPath, buildTags, c.sourcePackagePath)
 	var loaded *CompiledPkg
 	if err == nil {
-		loaded = &CompiledPkg{Loaded: loadedPackages}
+		loaded = &CompiledPkg{
+			Loaded:    loadedPackages,
+			BuildTags: NormalizeBuildTags(buildTags),
+		}
 		if len(loadedPackages) == 1 {
 			loaded.Root = loadedPackages[0]
 			loaded.Sources = NewSourcePackageMap(loadedPackages)
@@ -298,9 +301,10 @@ func (c *PackageCache) LoadPackagePatterns(dir string, patterns, buildTags []str
 			}
 		}
 		compiled := &CompiledPkg{
-			Loaded:  []*packages.Package{pkg},
-			Root:    pkg,
-			Sources: NewSourcePackageMap([]*packages.Package{pkg}),
+			Loaded:    []*packages.Package{pkg},
+			Root:      pkg,
+			Sources:   NewSourcePackageMap([]*packages.Package{pkg}),
+			BuildTags: NormalizeBuildTags(buildTags),
 		}
 		loaded = append(loaded, compiled)
 		if len(resolvedOverlay) == 0 && len(explicitFiles) == 0 {
@@ -516,6 +520,7 @@ type CompiledPkg struct {
 	Loaded           []*packages.Package
 	Root             *packages.Package
 	Sources          SourcePackageMap
+	BuildTags        []string
 	ssaMu            sync.Mutex
 	ssaPackages      []*ssa.Package
 	ssaByTypes       map[*types.Package]*ssa.Package

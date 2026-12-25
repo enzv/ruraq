@@ -43,7 +43,55 @@ type ModuleIRBuilder struct {
 	interfaceParamTypes map[*ssa.Parameter]types.Type
 	hydratedAliases     map[*ssa.Function]*ssa.Function
 	boundedRecursion    map[*ssa.Call]mir.BoundedRecursiveCall
+	planning            *FrontendPlanningState
 	resolveCall         CallResolver
+}
+
+func (builder *ModuleIRBuilder) foldedCond(ifInst *ssa.If) (bool, bool) {
+	if builder == nil || builder.planning == nil || ifInst == nil || len(builder.planning.foldedConds) == 0 {
+		return false, false
+	}
+	cond, ok := builder.planning.foldedConds[ifInst]
+	return cond, ok
+}
+
+func (builder *ModuleIRBuilder) liveSuccessors(sourceBlock *ssa.BasicBlock) []*ssa.BasicBlock {
+	if sourceBlock == nil {
+		return nil
+	}
+	if len(sourceBlock.Instrs) != 0 {
+		if ifInst, ok := sourceBlock.Instrs[len(sourceBlock.Instrs)-1].(*ssa.If); ok && len(sourceBlock.Succs) == 2 {
+			if cond, folded := builder.foldedCond(ifInst); folded {
+				if cond {
+					return sourceBlock.Succs[:1]
+				}
+				return sourceBlock.Succs[1:]
+			}
+		}
+	}
+	return sourceBlock.Succs
+}
+
+func (builder *ModuleIRBuilder) isLivePredEdge(pred, succ *ssa.BasicBlock, predOccurrence int) bool {
+	if pred == nil || succ == nil || len(pred.Instrs) == 0 {
+		return true
+	}
+	if ifInst, ok := pred.Instrs[len(pred.Instrs)-1].(*ssa.If); ok && len(pred.Succs) == 2 {
+		if cond, folded := builder.foldedCond(ifInst); folded {
+			if pred.Succs[0] == pred.Succs[1] {
+				if cond {
+					return predOccurrence == 0
+				}
+				return predOccurrence == 1
+			}
+			liveTarget := pred.Succs[1]
+			if cond {
+				liveTarget = pred.Succs[0]
+			}
+			return succ == liveTarget
+		}
+	}
+	return true
 }
 
 func (builder *ModuleIRBuilder) resolveCallTarget(external *mir.ExternalFunc, ruraqPackagePath string, hasBody bool) mir.CallResolution {
@@ -138,14 +186,26 @@ func BuildModuleIRWithOptions(functions []*ssa.Function, sources SourcePackageMa
 }
 
 func BuildModuleIRFrontend(functions []*ssa.Function, sources SourcePackageMap, sourcePackagePath string, hooks BuildHooks) (*mir.Module, *ModuleIRBuilder, error) {
-	return BuildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, false, nil, hooks)
+	return buildModuleIRFrontend(functions, sources, sourcePackagePath, false, nil, nil, hooks)
 }
 
 func BuildModuleIRFrontendWithAliases(functions []*ssa.Function, sources SourcePackageMap, sourcePackagePath string, aliases map[*ssa.Function]*ssa.Function, hooks BuildHooks) (*mir.Module, *ModuleIRBuilder, error) {
-	return BuildModuleIRFrontendWithOptions(functions, sources, sourcePackagePath, false, aliases, hooks)
+	return buildModuleIRFrontend(functions, sources, sourcePackagePath, false, aliases, nil, hooks)
+}
+
+func BuildModuleIRFrontendWithPlanning(functions []*ssa.Function, sources SourcePackageMap, sourcePackagePath string, planning *FrontendPlanningState, hooks BuildHooks) (*mir.Module, *ModuleIRBuilder, error) {
+	var aliases map[*ssa.Function]*ssa.Function
+	if planning != nil {
+		aliases = planning.hydratedAliases
+	}
+	return buildModuleIRFrontend(functions, sources, sourcePackagePath, false, aliases, planning, hooks)
 }
 
 func BuildModuleIRFrontendWithOptions(functions []*ssa.Function, sources SourcePackageMap, sourcePackagePath string, skipMemoryRefs bool, aliases map[*ssa.Function]*ssa.Function, hooks BuildHooks) (*mir.Module, *ModuleIRBuilder, error) {
+	return buildModuleIRFrontend(functions, sources, sourcePackagePath, skipMemoryRefs, aliases, nil, hooks)
+}
+
+func buildModuleIRFrontend(functions []*ssa.Function, sources SourcePackageMap, sourcePackagePath string, skipMemoryRefs bool, aliases map[*ssa.Function]*ssa.Function, planning *FrontendPlanningState, hooks BuildHooks) (*mir.Module, *ModuleIRBuilder, error) {
 	if len(functions) == 0 || functions[0] == nil {
 		return nil, nil, diag.Errorf("ruraq: cannot build compiler IR without an entry function")
 	}
@@ -166,6 +226,7 @@ func BuildModuleIRFrontendWithOptions(functions []*ssa.Function, sources SourceP
 		instructions:    make(map[*mir.Func]map[ssa.Instruction]*mir.Inst, len(functions)),
 		globals:         make(map[*ssa.Global]*mir.Global),
 		hydratedAliases: aliases,
+		planning:        planning,
 		resolveCall:     hooks.ResolveCall,
 	}
 	for _, source := range functions {
@@ -255,7 +316,12 @@ func BuildModuleIRFrontendWithOptions(functions []*ssa.Function, sources SourceP
 func buildFunctionIR(builder *ModuleIRBuilder, function *mir.Func, skipMemoryRefs bool) error {
 	module := builder.module
 	source := builder.sources[function]
-	blocks := ReachableBlocks(source)
+	var blocks []*ssa.BasicBlock
+	if builder.planning != nil {
+		blocks = builder.planning.ReachableBlocks(source)
+	} else {
+		blocks = ReachableBlocks(source)
+	}
 	bySourceBlock := make(map[*ssa.BasicBlock]*mir.Block, len(blocks))
 	function.Blocks = make([]*mir.Block, 0, len(blocks))
 	function.Values = []*mir.Value{nil}
@@ -269,12 +335,18 @@ func buildFunctionIR(builder *ModuleIRBuilder, function *mir.Func, skipMemoryRef
 	}
 	for _, sourceBlock := range blocks {
 		block := bySourceBlock[sourceBlock]
+		seenPred := make(map[*ssa.BasicBlock]int, len(sourceBlock.Preds))
 		for _, predecessor := range sourceBlock.Preds {
+			occ := seenPred[predecessor]
+			seenPred[predecessor] = occ + 1
+			if !builder.isLivePredEdge(predecessor, sourceBlock, occ) {
+				continue
+			}
 			if translated := bySourceBlock[predecessor]; translated != nil {
 				block.Predecessors = append(block.Predecessors, translated)
 			}
 		}
-		for _, successor := range sourceBlock.Succs {
+		for _, successor := range builder.liveSuccessors(sourceBlock) {
 			if translated := bySourceBlock[successor]; translated != nil {
 				block.Successors = append(block.Successors, translated)
 			}
@@ -463,14 +535,77 @@ func functionDescriptorIR(function *ssa.Function) *mir.Func {
 	}
 }
 
-func buildIRDominatorTree(function *mir.Func, blocks map[*ssa.BasicBlock]*mir.Block, sourceBlocks []*ssa.BasicBlock) {
-	for _, sourceBlock := range sourceBlocks {
-		block := blocks[sourceBlock]
-		if idom := sourceBlock.Idom(); idom != nil {
-			block.Idom = blocks[idom]
-			if block.Idom != nil {
-				block.Idom.Dominees = append(block.Idom.Dominees, block)
+func buildIRDominatorTree(function *mir.Func, _ map[*ssa.BasicBlock]*mir.Block, _ []*ssa.BasicBlock) {
+	if function == nil || len(function.Blocks) == 0 {
+		return
+	}
+	entry := function.Blocks[0]
+	for _, block := range function.Blocks {
+		block.Idom = nil
+		block.Dominees = nil
+	}
+	// Compute reverse postorder from entry over the live MIR CFG.
+	visited := make(map[*mir.Block]bool, len(function.Blocks))
+	postorder := make([]*mir.Block, 0, len(function.Blocks))
+	var dfs func(*mir.Block)
+	dfs = func(block *mir.Block) {
+		visited[block] = true
+		for _, succ := range block.Successors {
+			if succ != nil && !visited[succ] {
+				dfs(succ)
 			}
+		}
+		postorder = append(postorder, block)
+	}
+	dfs(entry)
+	rpo := make([]*mir.Block, len(postorder))
+	rpoNum := make(map[*mir.Block]int, len(postorder))
+	for i := range postorder {
+		blk := postorder[len(postorder)-1-i]
+		rpo[i] = blk
+		rpoNum[blk] = i
+	}
+	idom := make(map[*mir.Block]*mir.Block, len(rpo))
+	idom[entry] = entry
+	intersect := func(b1, b2 *mir.Block) *mir.Block {
+		for b1 != b2 {
+			for rpoNum[b1] > rpoNum[b2] {
+				b1 = idom[b1]
+			}
+			for rpoNum[b2] > rpoNum[b1] {
+				b2 = idom[b2]
+			}
+		}
+		return b1
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, blk := range rpo[1:] {
+			var newIDom *mir.Block
+			for _, pred := range blk.Predecessors {
+				if idom[pred] == nil {
+					continue
+				}
+				if newIDom == nil {
+					newIDom = pred
+				} else {
+					newIDom = intersect(pred, newIDom)
+				}
+			}
+			if newIDom != nil && idom[blk] != newIDom {
+				idom[blk] = newIDom
+				changed = true
+			}
+		}
+	}
+	for _, blk := range function.Blocks {
+		if blk == entry {
+			continue
+		}
+		if dom := idom[blk]; dom != nil {
+			blk.Idom = dom
+			dom.Dominees = append(dom.Dominees, blk)
 		}
 	}
 	clock := 0
@@ -484,9 +619,7 @@ func buildIRDominatorTree(function *mir.Func, blocks map[*ssa.BasicBlock]*mir.Bl
 		clock++
 		block.SetDomInterval(pre, clock)
 	}
-	if len(function.Blocks) != 0 {
-		visit(function.Blocks[0])
-	}
+	visit(entry)
 }
 
 func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instruction ssa.Instruction, block *mir.Block, blocks map[*ssa.BasicBlock]*mir.Block, valueFor func(ssa.Value) (mir.ValueID, error)) (*mir.Inst, error) {
@@ -519,7 +652,13 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 		if len(predecessors) != len(phi.Edges) {
 			return nil, diag.Errorf("ruraq: phi in %s has %d incoming values for %d predecessors", function.RelName, len(phi.Edges), len(predecessors))
 		}
+		seenPred := make(map[*ssa.BasicBlock]int, len(predecessors))
 		for index, sourcePredecessor := range predecessors {
+			occ := seenPred[sourcePredecessor]
+			seenPred[sourcePredecessor] = occ + 1
+			if !builder.isLivePredEdge(sourcePredecessor, instruction.Block(), occ) {
+				continue
+			}
 			predecessor := blocks[sourcePredecessor]
 			if predecessor == nil {
 				continue
@@ -530,6 +669,29 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 			}
 			result.Args = append(result.Args, id)
 			result.PhiEdges = append(result.PhiEdges, mir.PhiEdge{Pred: predecessor, Value: id})
+		}
+	} else if ifInst, isIf := instruction.(*ssa.If); isIf && len(ifInst.Block().Succs) == 2 {
+		if cond, folded := builder.foldedCond(ifInst); folded {
+			liveTargetSSA := ifInst.Block().Succs[1]
+			if cond {
+				liveTargetSSA = ifInst.Block().Succs[0]
+			}
+			result.Operation = mir.OpJump
+			if target := blocks[liveTargetSSA]; target != nil {
+				result.Targets = []*mir.Block{target}
+			}
+			return result, nil
+		}
+		operands, err := InstructionOperandsInIROrder(instruction)
+		if err != nil {
+			return nil, err
+		}
+		for _, operand := range operands {
+			id, err := valueFor(operand)
+			if err != nil {
+				return nil, err
+			}
+			result.Args = append(result.Args, id)
 		}
 	} else {
 		operands, err := InstructionOperandsInIROrder(instruction)

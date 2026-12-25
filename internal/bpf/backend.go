@@ -218,7 +218,7 @@ const (
 	exactContractTimeStdlib     = mir.ExactContractTimeStdlib
 	exactContractTaskIdentity   = mir.ExactContractTaskIdentity
 	exactContractBoolToUint8    = mir.ExactContractBoolToUint8
-	exactContractFIPSIndicator  = mir.ExactContractFIPSIndicator
+	exactContractEnvTelemetry   = mir.ExactContractEnvTelemetry
 	exactContractByteAlgLeaf    = mir.ExactContractByteAlgLeaf
 	exactContractErrorsIs       = mir.ExactContractErrorsIs
 	exactContractNetip          = mir.ExactContractNetip
@@ -466,6 +466,15 @@ func rodataStringMapForLookupIR(fn *FunctionIR, lookup *InstructionIR, globals *
 }
 func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringEntry, bool) {
 	return mir.RodataStringGlobalForValue(fn, val, globals)
+}
+func rodataStringSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataStringSliceInfo, bool) {
+	return mir.RodataStringSliceGlobalForValue(fn, val, globals)
+}
+func rodataMemPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataMemFieldInfo, bool) {
+	return mir.RodataMemPtrForValue(fn, val, globals)
+}
+func foldedOnceValuePtrAddressForValueIR(fn *FunctionIR, addr *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataMemFieldInfo, bool) {
+	return mir.FoldedOnceValuePtrAddressForValue(fn, addr, globals)
 }
 func functionPlanOwnership(plan FunctionPlan) *objectOwnershipFunctionPlan {
 	if plan.Ownership == nil {
@@ -2291,6 +2300,18 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					continue
 				}
 			}
+			if instructionIR.Operation == IROpUnOp && instructionIR.Token == token.MUL && len(instructionIR.Args) == 1 && b.globals != nil {
+				if operand := b.irFunction.Value(instructionIR.Args[0]); operand != nil && operand.Kind == ValGlobal && operand.Global != nil {
+					if _, isFoldedOnceVal := b.globals.FoldedOnceValuesIR[operand.Global]; isFoldedOnceVal {
+						continue
+					}
+				}
+			}
+			if instructionIR.Operation == IROpCall && b.globals != nil {
+				if _, info, isFoldedOnceVal := mir.FoldedOnceValueCallForInst(b.irFunction, instructionIR, b.globals); isFoldedOnceVal && len(info.Results) > 1 {
+					continue
+				}
+			}
 			constantNetipDereference := false
 			if instructionIR.Operation == IROpUnOp && instructionIR.Token == token.MUL && len(instructionIR.Args) == 1 &&
 				isNetipType(value.Type) && b.globals != nil {
@@ -2610,15 +2631,19 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 			}
 			resultStorageAllocated := false
+			isFoldedOnceValCall := false
+			if instructionIR.Operation == IROpCall && b.globals != nil {
+				_, _, isFoldedOnceValCall = mir.FoldedOnceValueCallForInst(b.irFunction, instructionIR, b.globals)
+			}
 			callSignature := callSignatureIR(b.irFunction, instructionIR)
-			if instructionIR.Operation == IROpCall && callSignature != nil {
+			if !isFoldedOnceValCall && instructionIR.Operation == IROpCall && callSignature != nil {
 				if frame, found := b.callFrameForResultsIR(instructionIR); found && frame.layout.HasResults &&
 					(callSignature.Results().Len() > 1 || isAggregateType(instructionIR.Type)) {
 					b.aggregatesIR[instructionIR.ID] = frame.results
 					resultStorageAllocated = true
 				}
 			}
-			if instructionIR.Operation == IROpCall && callSignature != nil && !resultStorageAllocated && subprogramUsesIndirectResult(callSignature) && !b.hasFrameCallIR(instructionIR) {
+			if !isFoldedOnceValCall && instructionIR.Operation == IROpCall && callSignature != nil && !resultStorageAllocated && subprogramUsesIndirectResult(callSignature) && !b.hasFrameCallIR(instructionIR) {
 				layout, err := layoutSubprogramResults(callSignature, sizes)
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -5115,6 +5140,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if b.globals.FoldedOnceFuncsIR[operand.Global] || b.globals.FoldedSyncOnceIR[operand.Global] {
 				return nil
 			}
+			if _, isFoldedOnceVal := b.globals.FoldedOnceValuesIR[operand.Global]; isFoldedOnceVal {
+				return nil
+			}
 		}
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && b.globals != nil {
 			if fieldPtr, isROFieldPtr := rodataStructValFieldPtrForValueIR(b.irFunction, b.irFunction.Value(instructionIR.ID), b.globals); isROFieldPtr {
@@ -5242,6 +5270,34 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if _, ok := b.mapResources[operand.Global.Name]; ok {
 				// The package global is a static map descriptor, not runtime data.
 				return nil
+			}
+		}
+		if b.globals != nil {
+			if _, _, isFoldedPtr := mir.FoldedOnceValuePtrAddressForValue(b.irFunction, operand, b.globals); isFoldedPtr {
+				if b.sizes.Sizeof(instructionIR.Type) == 0 && isAggregateType(instructionIR.Type) {
+					return nil
+				}
+				if !isScalar(instructionIR.Type) {
+					if !hasSemanticReferrersIR(b.irFunction.Value(instructionIR.ID)) {
+						return nil
+					}
+					if !isAggregateType(instructionIR.Type) && !isAggregateWithUniqueHandle(instructionIR.Type) {
+						return FormatError("aggregate value loads require a fixed local array or struct")
+					}
+					if err := b.loadIR(operandID, asm.R1); err != nil {
+						return err
+					}
+					if err := b.loadIR(instructionIR.ID, asm.R2); err != nil {
+						return err
+					}
+					return b.copyMemory(instructionIR.Type, asm.R1, asm.R2)
+				}
+				if err := b.loadIR(operandID, asm.R1); err != nil {
+					return err
+				}
+				b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(instructionIR.Type)))
+				b.normalize(asm.R0, instructionIR.Type)
+				return b.storeIR(instructionIR.ID, asm.R0)
 			}
 		}
 		pointer, hasPointer := b.analysis.PointerAtIR(operand, instructionIR)
@@ -5546,6 +5602,14 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				return nil
 			}
 		case IROpCall:
+			if b.globals != nil {
+				if _, info, isFoldedOnceVal := mir.FoldedOnceValueCallForInst(b.irFunction, tupleIR, b.globals); isFoldedOnceVal {
+					if instructionIR.FieldIdx < 0 || instructionIR.FieldIdx >= len(info.Results) {
+						return FormatError("folded sync.OnceValues extract index %d out of range", instructionIR.FieldIdx)
+					}
+					return b.lowerFoldedOnceValueResultIR(instructionIR, info.Results[instructionIR.FieldIdx])
+				}
+			}
 			if ptrOff, errOff, hasPtr := b.tupleSlotsForIR(tupleIR); hasPtr {
 				if instructionIR.FieldIdx == 0 {
 					if isStringType(instructionIR.Type) {
@@ -7369,6 +7433,14 @@ func (b *backend) lowerCall(callIR *InstructionIR) error {
 	if site := b.async.ByTimerCallIR[callIR]; site != nil {
 		return b.lowerAsyncTimerCall(callIR, site)
 	}
+	if b.globals != nil {
+		if _, info, isFoldedOnceVal := mir.FoldedOnceValueCallForInst(b.irFunction, callIR, b.globals); isFoldedOnceVal {
+			if len(info.Results) == 1 {
+				return b.lowerFoldedOnceValueResultIR(callIR, info.Results[0])
+			}
+			return nil
+		}
+	}
 	if callIR.Call.StaticCallee == nil && callIR.Call.StaticExt == nil {
 		if builtin := callIR.Call.Builtin; builtin != "" {
 			switch builtin {
@@ -7785,6 +7857,122 @@ func (b *backend) lowerCallWithStaticFunctionTargetIR(call *InstructionIR, targe
 		return FormatError("static function call target is missing from module IR")
 	}
 	return b.lowerResolvedCall(call, target)
+}
+
+func (b *backend) lowerFoldedOnceValueResultIR(dst *InstructionIR, res mir.FoldedOnceValueResult) error {
+	if dst == nil {
+		return FormatError("folded sync.OnceValue result has no IR instruction")
+	}
+	if val := b.irFunction.Value(dst.ID); val != nil && len(val.Users) == 0 {
+		return nil
+	}
+	switch res.Kind {
+	case mir.FoldedOnceValueNil:
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		return b.storeIR(dst.ID, asm.R0)
+	case mir.FoldedOnceValueScalar:
+		if isFloat(dst.Type) {
+			if scalarWidth(dst.Type) == 32 {
+				b.emit(asm.Mov.Imm32(asm.R0, int32(uint32(res.ScalarBits))))
+			} else {
+				b.emit(asm.LoadImm(asm.R0, int64(res.ScalarBits), asm.DWord))
+			}
+			return b.storeIR(dst.ID, asm.R0)
+		}
+		raw := int64(res.ScalarBits)
+		if res.Scalar != nil && res.Scalar.Kind() == constant.Int {
+			if iv, ok := constantInt64(res.Scalar); ok {
+				raw = normalizeIntegerConstant(iv, dst.Type)
+			}
+		}
+		if int64(int32(raw)) == raw {
+			b.emit(asm.Mov.Imm(asm.R0, int32(raw)))
+		} else if uint64(raw) <= math.MaxUint32 {
+			b.emit(asm.Mov.Imm32(asm.R0, int32(uint32(raw))))
+		} else {
+			b.emit(asm.LoadImm(asm.R0, raw, asm.DWord))
+		}
+		return b.storeIR(dst.ID, asm.R0)
+	case mir.FoldedOnceValueString:
+		b.emit(asm.Instruction{
+			OpCode:   asm.LoadImmOp(asm.DWord),
+			Dst:      asm.R0,
+			Src:      asm.PseudoMapValue,
+			Constant: res.String.Offset,
+		}.WithReference(".rodata"))
+		if offset, hasLen := b.stringLengthSlotsIR[dst.ID]; hasLen {
+			b.emit(asm.LoadImm(asm.R1, res.String.Length, asm.DWord))
+			b.emit(asm.StoreMem(asm.R10, offset, asm.R1, asm.DWord))
+		}
+		return b.storeIR(dst.ID, asm.R0)
+	case mir.FoldedOnceValueMem:
+		if res.Mem.Size <= 0 {
+			return nil
+		}
+		b.emit(asm.Instruction{
+			OpCode:   asm.LoadImmOp(asm.DWord),
+			Dst:      asm.R1,
+			Src:      asm.PseudoMapValue,
+			Constant: res.Mem.Offset,
+		}.WithReference(".rodata"))
+		if err := b.loadIR(dst.ID, asm.R2); err != nil {
+			return err
+		}
+		return b.copyMemory(dst.Type, asm.R1, asm.R2)
+	case mir.FoldedOnceValuePtr:
+		if res.IsNil {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+		} else {
+			b.emit(asm.Instruction{
+				OpCode:   asm.LoadImmOp(asm.DWord),
+				Dst:      asm.R0,
+				Src:      asm.PseudoMapValue,
+				Constant: res.Mem.Offset,
+			}.WithReference(".rodata"))
+		}
+		return b.storeIR(dst.ID, asm.R0)
+	case mir.FoldedOnceValueSlice:
+		if res.IsNil {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+		} else {
+			b.emit(asm.Instruction{
+				OpCode:   asm.LoadImmOp(asm.DWord),
+				Dst:      asm.R0,
+				Src:      asm.PseudoMapValue,
+				Constant: res.Slice.Offset,
+			}.WithReference(".rodata"))
+		}
+		if offset, hasLen := b.sliceLengthSlotsIR[dst.ID]; hasLen {
+			b.emit(asm.LoadImm(asm.R1, res.Slice.Length, asm.DWord))
+			b.emit(asm.StoreMem(asm.R10, offset, asm.R1, asm.DWord))
+		}
+		if offset, hasCap := b.sliceCapacitySlotsIR[dst.ID]; hasCap {
+			b.emit(asm.LoadImm(asm.R1, res.Slice.Length, asm.DWord))
+			b.emit(asm.StoreMem(asm.R10, offset, asm.R1, asm.DWord))
+		}
+		return b.storeIR(dst.ID, asm.R0)
+	case mir.FoldedOnceValueStringSlice:
+		if res.IsNil {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+		} else {
+			b.emit(asm.Instruction{
+				OpCode:   asm.LoadImmOp(asm.DWord),
+				Dst:      asm.R0,
+				Src:      asm.PseudoMapValue,
+				Constant: 0,
+			}.WithReference(".rodata"))
+		}
+		return b.storeIR(dst.ID, asm.R0)
+	case mir.FoldedOnceValueStringMap:
+		if res.IsNil {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+		} else {
+			b.emit(asm.Mov.Imm(asm.R0, 1))
+		}
+		return b.storeIR(dst.ID, asm.R0)
+	default:
+		return FormatError("unsupported folded sync.OnceValue result kind %d", res.Kind)
+	}
 }
 
 func (b *backend) lowerFunctionParameterCallbackCall(call *InstructionIR, plan FunctionParameterPlanIR, field ABIField) error {
@@ -8495,6 +8683,12 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 	}
 	if _, info, isROSlice := rodataSliceGlobalForValueIR(b.irFunction, value, b.globals); isROSlice {
 		b.emit(asm.LoadImm(asm.R0, info.Length, asm.DWord))
+		b.normalize(asm.R0, call.Type)
+		_ = b.storeIR(call.ID, asm.R0)
+		return nil
+	}
+	if _, ssInfo, isROStrSlice := rodataStringSliceGlobalForValueIR(b.irFunction, value, b.globals); isROStrSlice {
+		b.emit(asm.LoadImm(asm.R0, int64(len(ssInfo.Elems)), asm.DWord))
 		b.normalize(asm.R0, call.Type)
 		_ = b.storeIR(call.ID, asm.R0)
 		return nil
@@ -10706,7 +10900,6 @@ func IsWriteStringIR(fn *ExternalFunc) bool               { return isWriteString
 func IsSequenceIndexCallIR(call *CallCommonIR) bool       { return isSequenceIndexCallIR(call) }
 func IsByteIndexSearchCallIR(call *CallCommonIR) bool     { return isByteIndexSearchCallIR(call) }
 func IsBoolToUint8Intrinsic(object *types.Func) bool      { return isBoolToUint8Intrinsic(object) }
-func IsFIPSIndicatorIntrinsic(external *ExternalFunc) bool { return isFIPSIndicatorIntrinsic(external) }
 func IsErrorsIsFunctionIR(function *ExternalFunc) bool    { return isErrorsIsFunctionIR(function) }
 func IsRuntimeCallersIR(fn *ExternalFunc) bool            { return isRuntimeCallersIR(fn) }
 func IsNetUDPAddrFromAddrPortIR(fn *ExternalFunc) bool    { return isNetUDPAddrFromAddrPortIR(fn) }

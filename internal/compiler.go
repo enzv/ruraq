@@ -5991,8 +5991,6 @@ const exactContractMathFloatBits = mir.ExactContractMathFloatBits
 
 const exactContractBoolToUint8 = mir.ExactContractBoolToUint8
 
-const exactContractFIPSIndicator = mir.ExactContractFIPSIndicator
-
 const exactContractWriteString = mir.ExactContractWriteString
 
 const exactContractByteAlgLeaf = mir.ExactContractByteAlgLeaf
@@ -6482,6 +6480,9 @@ func checkEffectHooks() check.EffectHooks {
 			if bpf.ResolveByteAlgLeafIR(function) {
 				return true
 			}
+			if mir.IsEnvTelemetrySignature(function.PkgPath, function.Signature) {
+				return true
+			}
 			return false
 		},
 	}
@@ -6827,9 +6828,6 @@ func checkResolveCallHooks() check.ResolveCallHooks {
 			}
 			if bpf.IsBoolToUint8Intrinsic(external.Object) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractBoolToUint8}, true
-			}
-			if bpf.IsFIPSIndicatorIntrinsic(external) {
-				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractFIPSIndicator}, true
 			}
 			if bpf.IsWriteString(external) {
 				return callResolution{Kind: callResolveNecessarySpecialization, Contract: exactContractWriteString}, true

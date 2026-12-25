@@ -7,14 +7,19 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"log/slog"
+	"os"
 	pathpkg "path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -215,17 +220,69 @@ func GlobalModificationFunctions(loaded *CompiledPkg, sources SourcePackageMap, 
 
 
 
+type pendingStdlibPkg struct {
+	cp     *packages.Package
+	ssaPkg *ssa.Package
+}
+
 // HydrationState maintains a single shared ssa.Program and type universe for
 // on-demand hydration of export-data-only packages (Go stdlib or cached
 // modules) during one reachableModuleIR invocation.
 type HydrationState struct {
-	fset     *token.FileSet
-	roots    []*packages.Package
-	program  *ssa.Program
-	typePkgs map[string]*types.Package
-	ssaPkgs  map[string]*ssa.Package
-	sources  map[string]*SourcePackage
-	instSeq  int
+	fset          *token.FileSet
+	roots         []*packages.Package
+	program       *ssa.Program
+	typePkgs      map[string]*types.Package
+	ssaPkgs       map[string]*ssa.Package
+	sources       map[string]*SourcePackage
+	extraSources  map[*types.Package]*SourcePackage
+	pendingStdlib map[string]*pendingStdlibPkg
+	instSeq       int
+	gorootSrc     string
+	targetArch    string
+	buildTags     []string
+	linknames     map[[2]string][2]string
+	resolveCall   CallResolver
+	ruraqPkgPath  string
+}
+
+func deriveGorootSrc(roots []*packages.Package) string {
+	var preferred string
+	var fallback string
+	packages.Visit(roots, func(pkg *packages.Package) bool {
+		if pkg == nil || pkg.PkgPath == "" || len(pkg.CompiledGoFiles) == 0 {
+			return true
+		}
+		if pkg.Module != nil {
+			return true
+		}
+		dir := filepath.Dir(pkg.CompiledGoFiles[0])
+		slashDir := filepath.ToSlash(filepath.Clean(dir))
+		suffix := "/" + pkg.PkgPath
+		if !strings.HasSuffix(slashDir, suffix) {
+			return true
+		}
+		candidate := filepath.Clean(filepath.FromSlash(strings.TrimSuffix(slashDir, suffix)))
+		if candidate == "" {
+			return true
+		}
+		if pkg.PkgPath == "runtime" || pkg.PkgPath == "errors" {
+			preferred = candidate
+		} else if fallback == "" {
+			fallback = candidate
+		}
+		return true
+	}, nil)
+	if preferred != "" {
+		return preferred
+	}
+	if fallback != "" {
+		return fallback
+	}
+	if build.Default.GOROOT != "" {
+		return filepath.Join(build.Default.GOROOT, "src")
+	}
+	return ""
 }
 
 func NewHydrationState(roots []*packages.Package, fset *token.FileSet) *HydrationState {
@@ -241,13 +298,22 @@ func NewHydrationState(roots []*packages.Package, fset *token.FileSet) *Hydratio
 		}
 		return true
 	}, nil)
+	targetArch := build.Default.GOARCH
+	if targetArch == "" {
+		targetArch = runtime.GOARCH
+	}
 	return &HydrationState{
-		fset:     fset,
-		roots:    roots,
-		program:  ssa.NewProgram(fset, ssa.InstantiateGenerics),
-		typePkgs: typePkgs,
-		ssaPkgs:  make(map[string]*ssa.Package),
-		sources:  make(map[string]*SourcePackage),
+		fset:          fset,
+		roots:         roots,
+		program:       ssa.NewProgram(fset, ssa.InstantiateGenerics),
+		typePkgs:      typePkgs,
+		ssaPkgs:       make(map[string]*ssa.Package),
+		sources:       make(map[string]*SourcePackage),
+		extraSources:  make(map[*types.Package]*SourcePackage),
+		pendingStdlib: make(map[string]*pendingStdlibPkg),
+		gorootSrc:     deriveGorootSrc(roots),
+		targetArch:    targetArch,
+		linknames:     make(map[[2]string][2]string),
 	}
 }
 
@@ -264,38 +330,591 @@ func (h *HydrationState) addDepStubs(pkg *types.Package, visited map[*types.Pack
 	}
 }
 
+func isUnderDir(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	cleanRoot := filepath.Clean(root)
+	if rel, err := filepath.Rel(cleanRoot, cleanPath); err == nil &&
+		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	resolvedPath, errP := filepath.EvalSymlinks(cleanPath)
+	resolvedRoot, errR := filepath.EvalSymlinks(cleanRoot)
+	if errP == nil && errR == nil {
+		if rel, err := filepath.Rel(resolvedRoot, resolvedPath); err == nil &&
+			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func dirExists(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+func (h *HydrationState) isEligibleStdlib(pkgPath string, orig *packages.Package) (string, bool) {
+	if h.gorootSrc == "" || pkgPath == "" || pkgPath == "C" || pkgPath == "unsafe" {
+		return "", false
+	}
+	if orig == nil {
+		pkgDir := filepath.Join(h.gorootSrc, filepath.FromSlash(pkgPath))
+		if dirExists(pkgDir) {
+			return pkgDir, true
+		}
+		return "", false
+	}
+	pkgDir := orig.Dir
+	if len(orig.CompiledGoFiles) > 0 {
+		pkgDir = filepath.Dir(orig.CompiledGoFiles[0])
+	}
+	if pkgDir != "" && isUnderDir(pkgDir, h.gorootSrc) {
+		return pkgDir, true
+	}
+	return "", false
+}
+
+func (h *HydrationState) defaultTypesSizes() types.Sizes {
+	for _, root := range h.roots {
+		if root != nil && root.TypesSizes != nil {
+			return root.TypesSizes
+		}
+	}
+	arch := h.targetArch
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	if sz := types.SizesFor("gc", arch); sz != nil {
+		return sz
+	}
+	return types.SizesFor("gc", runtime.GOARCH)
+}
+
+func (h *HydrationState) selectPortableStdlibFiles(pkgDir, goarch string) ([]string, bool, error) {
+	bctx := build.Default
+	bctx.GOOS = "linux"
+	bctx.GOARCH = goarch
+	bctx.CgoEnabled = false
+	bctx.ReleaseTags = append([]string(nil), build.Default.ReleaseTags...)
+	if h.gorootSrc != "" {
+		bctx.GOROOT = filepath.Dir(h.gorootSrc)
+	}
+	tags := make([]string, 0, len(h.buildTags)+2)
+	tags = append(tags, h.buildTags...)
+	tags = append(tags, "purego", "math_big_pure_go")
+	bctx.BuildTags = NormalizeBuildTags(tags)
+	bpkg, err := bctx.ImportDir(pkgDir, 0)
+	if err != nil {
+		return nil, false, err
+	}
+	files := make([]string, 0, len(bpkg.GoFiles))
+	for _, name := range bpkg.GoFiles {
+		files = append(files, filepath.Join(pkgDir, name))
+	}
+	sort.Strings(files)
+	return files, len(bpkg.SFiles) > 0, nil
+}
+
+func equalFileLists(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ac := make([]string, len(a))
+	bc := make([]string, len(b))
+	for i := range a {
+		ac[i] = filepath.Clean(a[i])
+		bc[i] = filepath.Clean(b[i])
+	}
+	sort.Strings(ac)
+	sort.Strings(bc)
+	return slices.Equal(ac, bc)
+}
+
+func parseSelectedImports(files []string) ([]string, error) {
+	seen := make(map[string]bool)
+	fset := token.NewFileSet()
+	for _, filename := range files {
+		file, err := parser.ParseFile(fset, filename, nil, parser.ImportsOnly)
+		if err != nil {
+			return nil, err
+		}
+		for _, imp := range file.Imports {
+			if imp == nil || imp.Path == nil {
+				continue
+			}
+			impPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || impPath == "" {
+				continue
+			}
+			seen[impPath] = true
+		}
+	}
+	result := make([]string, 0, len(seen))
+	for p := range seen {
+		result = append(result, p)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func isDeniedLinknameTargetPkg(targetPkg string) bool {
+	return targetPkg == "runtime" ||
+		strings.HasPrefix(targetPkg, "runtime/") ||
+		targetPkg == "syscall" ||
+		strings.HasPrefix(targetPkg, "internal/syscall/")
+}
+
+func parseLinknameComment(text string) (localName, targetPkg, targetName string, ok bool) {
+	if !strings.HasPrefix(text, "//go:linkname") {
+		return "", "", "", false
+	}
+	rest := text[len("//go:linkname"):]
+	if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+		return "", "", "", false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) != 2 {
+		return "", "", "", false
+	}
+	localName = fields[0]
+	target := fields[1]
+	lastDot := strings.LastIndexByte(target, '.')
+	if lastDot <= 0 || lastDot >= len(target)-1 {
+		return "", "", "", false
+	}
+	targetPkg = target[:lastDot]
+	targetName = target[lastDot+1:]
+	if localName == "" || targetPkg == "" || targetName == "" {
+		return "", "", "", false
+	}
+	return localName, targetPkg, targetName, true
+}
+
+func (h *HydrationState) scanLinknames(pkgPath string, files []*ast.File) {
+	if pkgPath == "" || len(files) == 0 {
+		return
+	}
+	if h.linknames == nil {
+		h.linknames = make(map[[2]string][2]string)
+	}
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		for _, cg := range file.Comments {
+			if cg == nil {
+				continue
+			}
+			for _, c := range cg.List {
+				if c == nil {
+					continue
+				}
+				localName, targetPkg, targetName, ok := parseLinknameComment(c.Text)
+				if !ok || isDeniedLinknameTargetPkg(targetPkg) {
+					continue
+				}
+				h.linknames[[2]string{pkgPath, localName}] = [2]string{targetPkg, targetName}
+			}
+		}
+	}
+}
+
+func collectLinknamedLocals(files []*ast.File) map[string]bool {
+	locals := make(map[string]bool)
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		for _, cg := range file.Comments {
+			if cg == nil {
+				continue
+			}
+			for _, c := range cg.List {
+				if c == nil {
+					continue
+				}
+				if localName, _, _, ok := parseLinknameComment(c.Text); ok {
+					locals[localName] = true
+				}
+			}
+		}
+	}
+	return locals
+}
+
+func (h *HydrationState) hasUnhandledBodylessFunc(pkgPath string, cp *packages.Package) bool {
+	if cp == nil || len(cp.Syntax) == 0 {
+		return false
+	}
+	linknamed := collectLinknamedLocals(cp.Syntax)
+	for _, file := range cp.Syntax {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fnDecl, ok := decl.(*ast.FuncDecl)
+			if !ok || fnDecl.Body != nil || fnDecl.Name == nil {
+				continue
+			}
+			if linknamed[fnDecl.Name.Name] {
+				continue
+			}
+			var fnObj *types.Func
+			var sig *types.Signature
+			if cp.TypesInfo != nil {
+				if obj, ok := cp.TypesInfo.Defs[fnDecl.Name].(*types.Func); ok && obj != nil {
+					fnObj = obj
+					sig, _ = obj.Type().(*types.Signature)
+				}
+			}
+			if mir.IsEnvTelemetrySignature(pkgPath, sig) {
+				continue
+			}
+			if h.resolveCall != nil {
+				ext := &mir.ExternalFunc{
+					PkgPath:   pkgPath,
+					Name:      fnDecl.Name.Name,
+					Signature: sig,
+					Object:    fnObj,
+				}
+				res := h.resolveCall(ext, h.ruraqPkgPath, false)
+				if res.Kind != mir.CallResolveUnavailableExternal && !res.VisitsBody() {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// verifyHydratedLayout enforces fail-closed API and memory layout equivalence
+// between the export-data package origTypes and a portable re-selected candidate
+// candTypes. Any missing exported symbol, type mismatch, constant divergence,
+// or struct size/align/field-offset mismatch rejects the candidate.
+func verifyHydratedLayout(origTypes, candTypes *types.Package, sizes types.Sizes) error {
+	if origTypes == nil {
+		return nil
+	}
+	if candTypes == nil {
+		return diag.Errorf("ruraq: hydrated candidate for %s has nil types", origTypes.Path())
+	}
+	if sizes == nil {
+		sizes = types.SizesFor("gc", runtime.GOARCH)
+	}
+	origScope := origTypes.Scope()
+	candScope := candTypes.Scope()
+	if origScope == nil || candScope == nil {
+		return diag.Errorf("ruraq: hydrated candidate for %s has incomplete scope", origTypes.Path())
+	}
+	for _, name := range origScope.Names() {
+		if !token.IsExported(name) {
+			continue
+		}
+		origObj := origScope.Lookup(name)
+		candObj := candScope.Lookup(name)
+		if candObj == nil {
+			return diag.Errorf("ruraq: hydrated %s missing exported symbol %s", origTypes.Path(), name)
+		}
+		if !mir.SameHydratedType(origObj.Type(), candObj.Type(), make(map[[2]types.Type]bool)) {
+			return diag.Errorf("ruraq: hydrated %s symbol %s type diverged (%s vs %s)", origTypes.Path(), name, origObj.Type(), candObj.Type())
+		}
+		switch oo := origObj.(type) {
+		case *types.Const:
+			co, ok := candObj.(*types.Const)
+			if !ok {
+				return diag.Errorf("ruraq: hydrated %s symbol %s changed object kind", origTypes.Path(), name)
+			}
+			if oo.Val() != nil && co.Val() != nil {
+				if oo.Val().Kind() != co.Val().Kind() || !constant.Compare(oo.Val(), token.EQL, co.Val()) {
+					return diag.Errorf("ruraq: hydrated %s const %s value diverged (%v vs %v)", origTypes.Path(), name, oo.Val(), co.Val())
+				}
+			}
+		case *types.Var:
+			if _, ok := candObj.(*types.Var); !ok {
+				return diag.Errorf("ruraq: hydrated %s symbol %s changed object kind", origTypes.Path(), name)
+			}
+		case *types.Func:
+			if _, ok := candObj.(*types.Func); !ok {
+				return diag.Errorf("ruraq: hydrated %s symbol %s changed object kind", origTypes.Path(), name)
+			}
+		case *types.TypeName:
+			if _, ok := candObj.(*types.TypeName); !ok {
+				return diag.Errorf("ruraq: hydrated %s symbol %s changed object kind", origTypes.Path(), name)
+			}
+			origT := oo.Type()
+			candT := candObj.Type()
+			if mir.TypeContainsTypeParam(origT, make(map[types.Type]bool)) ||
+				mir.TypeContainsTypeParam(candT, make(map[types.Type]bool)) {
+				continue
+			}
+			if sizes.Sizeof(origT) != sizes.Sizeof(candT) {
+				return diag.Errorf("ruraq: hydrated %s type %s size diverged (%d vs %d)", origTypes.Path(), name, sizes.Sizeof(origT), sizes.Sizeof(candT))
+			}
+			if sizes.Alignof(origT) != sizes.Alignof(candT) {
+				return diag.Errorf("ruraq: hydrated %s type %s alignment diverged (%d vs %d)", origTypes.Path(), name, sizes.Alignof(origT), sizes.Alignof(candT))
+			}
+			origSt, isOrigStruct := types.Unalias(origT).Underlying().(*types.Struct)
+			candSt, isCandStruct := types.Unalias(candT).Underlying().(*types.Struct)
+			if isOrigStruct != isCandStruct {
+				return diag.Errorf("ruraq: hydrated %s type %s structness diverged", origTypes.Path(), name)
+			}
+			if isOrigStruct {
+				if origSt.NumFields() != candSt.NumFields() {
+					return diag.Errorf("ruraq: hydrated %s struct %s field count diverged (%d vs %d)", origTypes.Path(), name, origSt.NumFields(), candSt.NumFields())
+				}
+				origFields := make([]*types.Var, origSt.NumFields())
+				candFields := make([]*types.Var, candSt.NumFields())
+				for i := range origSt.NumFields() {
+					origFields[i] = origSt.Field(i)
+					candFields[i] = candSt.Field(i)
+					if origFields[i].Name() != candFields[i].Name() ||
+						origFields[i].Embedded() != candFields[i].Embedded() ||
+						origSt.Tag(i) != candSt.Tag(i) {
+						return diag.Errorf("ruraq: hydrated %s struct %s field %d diverged", origTypes.Path(), name, i)
+					}
+				}
+				if !slices.Equal(sizes.Offsetsof(origFields), sizes.Offsetsof(candFields)) {
+					return diag.Errorf("ruraq: hydrated %s struct %s field offsets diverged", origTypes.Path(), name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (h *HydrationState) ensureStdlibTypes(impPath string, visiting map[string]bool) (*types.Package, error) {
+	if impPath == "unsafe" {
+		return types.Unsafe, nil
+	}
+	if existing := h.typePkgs[impPath]; existing != nil && existing.Complete() {
+		return existing, nil
+	}
+	if visiting[impPath] {
+		return nil, diag.Errorf("ruraq: stdlib import cycle involving %q", impPath)
+	}
+	pkgDir := filepath.Join(h.gorootSrc, filepath.FromSlash(impPath))
+	if h.gorootSrc == "" || !dirExists(pkgDir) {
+		return nil, diag.Errorf("ruraq: stdlib package %q unavailable under %s", impPath, h.gorootSrc)
+	}
+	visiting[impPath] = true
+	defer delete(visiting, impPath)
+	cp, err := h.selectAndTypecheckStdlib(impPath, nil, pkgDir, visiting)
+	if err != nil || cp == nil || cp.Types == nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, diag.Errorf("ruraq: failed to load stdlib types for %s", impPath)
+	}
+	h.typePkgs[impPath] = cp.Types
+	h.scanLinknames(impPath, cp.Syntax)
+	visited := map[*types.Package]bool{cp.Types: true}
+	for _, imp := range cp.Types.Imports() {
+		h.addDepStubs(imp, visited)
+	}
+	ssaPkg := h.program.CreatePackage(cp.Types, cp.Syntax, cp.TypesInfo, true)
+	h.pendingStdlib[impPath] = &pendingStdlibPkg{cp: cp, ssaPkg: ssaPkg}
+	return cp.Types, nil
+}
+
+func (h *HydrationState) tryTypecheckFiles(pkgPath string, orig *packages.Package, files []string, visiting map[string]bool) (*packages.Package, error) {
+	if len(files) == 0 {
+		return nil, diag.Errorf("ruraq: no Go files selected for %s", pkgPath)
+	}
+	imports, err := parseSelectedImports(files)
+	if err != nil {
+		return nil, err
+	}
+	mergedImports := make(map[string]*packages.Package)
+	if orig != nil {
+		for impPath, impPkg := range orig.Imports {
+			if impPkg == nil {
+				continue
+			}
+			impCopy := *impPkg
+			if shared := h.typePkgs[impPath]; shared != nil {
+				impCopy.Types = shared
+			}
+			mergedImports[impPath] = &impCopy
+		}
+	}
+	for _, impPath := range imports {
+		if impPath == "C" || impPath == "unsafe" {
+			continue
+		}
+		if cur := mergedImports[impPath]; cur != nil && cur.Types != nil && cur.Types.Complete() {
+			continue
+		}
+		if shared := h.typePkgs[impPath]; shared != nil && shared.Complete() {
+			mergedImports[impPath] = &packages.Package{PkgPath: impPath, Types: shared}
+			continue
+		}
+		if h.gorootSrc != "" && dirExists(filepath.Join(h.gorootSrc, filepath.FromSlash(impPath))) {
+			impTypes, err := h.ensureStdlibTypes(impPath, visiting)
+			if err != nil {
+				return nil, err
+			}
+			mergedImports[impPath] = &packages.Package{PkgPath: impPath, Types: impTypes}
+		}
+	}
+	var cp packages.Package
+	if orig != nil {
+		cp = *orig
+	} else {
+		cp.PkgPath = pkgPath
+		cp.Dir = filepath.Dir(files[0])
+	}
+	cp.Fset = h.fset
+	cp.CompiledGoFiles = append([]string(nil), files...)
+	cp.Imports = mergedImports
+	if cp.TypesSizes == nil {
+		cp.TypesSizes = h.defaultTypesSizes()
+	}
+	if err := typecheckLoadedRoot(&cp, nil); err != nil {
+		return nil, err
+	}
+	if cp.IllTyped || cp.Types == nil {
+		return nil, diag.Errorf("ruraq: hydrate %s failed typecheck: %v", pkgPath, cp.Errors)
+	}
+	if cp.Name == "" {
+		cp.Name = cp.Types.Name()
+	}
+	return &cp, nil
+}
+
+func (h *HydrationState) selectAndTypecheckStdlib(pkgPath string, orig *packages.Package, pkgDir string, visiting map[string]bool) (*packages.Package, error) {
+	arch := h.targetArch
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	var origFiles []string
+	var origTypes *types.Package
+	sizes := h.defaultTypesSizes()
+	if orig != nil {
+		origFiles = orig.CompiledGoFiles
+		origTypes = orig.Types
+		if orig.TypesSizes != nil {
+			sizes = orig.TypesSizes
+		}
+	}
+
+	// Attempt 1: Target Arch + upstream portable tags (purego, math_big_pure_go).
+	var cp1 *packages.Package
+	var lastErr error
+	files1, hasSFiles1, err1 := h.selectPortableStdlibFiles(pkgDir, arch)
+	if err1 != nil {
+		lastErr = err1
+	} else if len(files1) > 0 {
+		cand1, tcErr := h.tryTypecheckFiles(pkgPath, orig, files1, visiting)
+		if tcErr != nil {
+			lastErr = tcErr
+		} else if origTypes == nil || equalFileLists(files1, origFiles) || verifyHydratedLayout(origTypes, cand1.Types, sizes) == nil {
+			cp1 = cand1
+		} else {
+			lastErr = verifyHydratedLayout(origTypes, cand1.Types, sizes)
+		}
+	}
+
+	// Attempt 2: GOARCH="generic" fallback only if Attempt 1 still has assembly
+	// files, failed, or left an unhandled bodyless declaration.
+	needGeneric := cp1 == nil || hasSFiles1 || h.hasUnhandledBodylessFunc(pkgPath, cp1)
+	if needGeneric {
+		files2, _, err2 := h.selectPortableStdlibFiles(pkgDir, "generic")
+		if err2 == nil && len(files2) > 0 && !equalFileLists(files2, files1) {
+			cand2, tcErr2 := h.tryTypecheckFiles(pkgPath, orig, files2, visiting)
+			if tcErr2 == nil && cand2 != nil {
+				if origTypes == nil || equalFileLists(files2, origFiles) || verifyHydratedLayout(origTypes, cand2.Types, sizes) == nil {
+					return cand2, nil
+				}
+			}
+		}
+	}
+
+	if cp1 != nil {
+		return cp1, nil
+	}
+	// Fail-closed fallback to orig.CompiledGoFiles if portable candidates failed
+	// type-checking or layout equivalence.
+	if orig != nil && len(orig.CompiledGoFiles) > 0 {
+		return h.tryTypecheckFiles(pkgPath, orig, orig.CompiledGoFiles, visiting)
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, diag.Errorf("ruraq: source files for %s are unavailable", pkgPath)
+}
+
 func (h *HydrationState) hydratePackage(pkgPath string) (*SourcePackage, *ssa.Package, error) {
 	if ssaPkg, ok := h.ssaPkgs[pkgPath]; ok {
 		return h.sources[pkgPath], ssaPkg, nil
 	}
+	if pending, ok := h.pendingStdlib[pkgPath]; ok && pending != nil {
+		delete(h.pendingStdlib, pkgPath)
+		pending.ssaPkg.Build()
+		srcPkg := &SourcePackage{
+			Package:      pending.cp,
+			FileVersions: pending.cp.TypesInfo.FileVersions,
+		}
+		if pending.cp.Module != nil {
+			srcPkg.ModuleGoVersion = pending.cp.Module.GoVersion
+		}
+		h.ssaPkgs[pkgPath] = pending.ssaPkg
+		h.sources[pkgPath] = srcPkg
+		return srcPkg, pending.ssaPkg, nil
+	}
 	orig := FindPackageByPath(h.roots, pkgPath)
-	if orig == nil || len(orig.CompiledGoFiles) == 0 {
-		h.ssaPkgs[pkgPath] = nil
-		return nil, nil, diag.Errorf("ruraq: source files for %s are unavailable", pkgPath)
-	}
-	cp := *orig
-	cp.Fset = h.fset
-	// Reuse the existing loaded *types.Package universe for all imports so
-	// types.Identical holds across hydrated packages and the root graph.
-	mergedImports := make(map[string]*packages.Package, len(orig.Imports))
-	for impPath, impPkg := range orig.Imports {
-		if impPkg == nil {
-			continue
+	pkgDir, eligibleStdlib := h.isEligibleStdlib(pkgPath, orig)
+	var cp *packages.Package
+	if eligibleStdlib {
+		var err error
+		cp, err = h.selectAndTypecheckStdlib(pkgPath, orig, pkgDir, map[string]bool{pkgPath: true})
+		if err != nil || cp == nil || cp.Types == nil {
+			h.ssaPkgs[pkgPath] = nil
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, diag.Errorf("ruraq: source files for %s are unavailable", pkgPath)
 		}
-		impCopy := *impPkg
-		if shared := h.typePkgs[impPath]; shared != nil {
-			impCopy.Types = shared
+		h.scanLinknames(pkgPath, cp.Syntax)
+		if orig == nil {
+			h.typePkgs[pkgPath] = cp.Types
 		}
-		mergedImports[impPath] = &impCopy
-	}
-	cp.Imports = mergedImports
-	if err := typecheckLoadedRoot(&cp, nil); err != nil {
-		h.ssaPkgs[pkgPath] = nil
-		return nil, nil, err
-	}
-	if cp.IllTyped {
-		h.ssaPkgs[pkgPath] = nil
-		return nil, nil, diag.Errorf("ruraq: hydrate %s failed typecheck: %v", pkgPath, cp.Errors)
+	} else {
+		if orig == nil || len(orig.CompiledGoFiles) == 0 {
+			h.ssaPkgs[pkgPath] = nil
+			return nil, nil, diag.Errorf("ruraq: source files for %s are unavailable", pkgPath)
+		}
+		cpCopy := *orig
+		cpCopy.Fset = h.fset
+		// Reuse the existing loaded *types.Package universe for all imports so
+		// types.Identical holds across hydrated packages and the root graph.
+		mergedImports := make(map[string]*packages.Package, len(orig.Imports))
+		for impPath, impPkg := range orig.Imports {
+			if impPkg == nil {
+				continue
+			}
+			impCopy := *impPkg
+			if shared := h.typePkgs[impPath]; shared != nil {
+				impCopy.Types = shared
+			}
+			mergedImports[impPath] = &impCopy
+		}
+		cpCopy.Imports = mergedImports
+		if err := typecheckLoadedRoot(&cpCopy, nil); err != nil {
+			h.ssaPkgs[pkgPath] = nil
+			return nil, nil, err
+		}
+		if cpCopy.IllTyped {
+			h.ssaPkgs[pkgPath] = nil
+			return nil, nil, diag.Errorf("ruraq: hydrate %s failed typecheck: %v", pkgPath, cpCopy.Errors)
+		}
+		cp = &cpCopy
 	}
 	visited := map[*types.Package]bool{cp.Types: true}
 	for _, imp := range cp.Types.Imports() {
@@ -304,7 +923,7 @@ func (h *HydrationState) hydratePackage(pkgPath string) (*SourcePackage, *ssa.Pa
 	ssaPkg := h.program.CreatePackage(cp.Types, cp.Syntax, cp.TypesInfo, true)
 	ssaPkg.Build()
 	srcPkg := &SourcePackage{
-		Package:      &cp,
+		Package:      cp,
 		FileVersions: cp.TypesInfo.FileVersions,
 	}
 	if cp.Module != nil {
@@ -384,6 +1003,373 @@ func (h *HydrationState) resolveMethod(ssaPkg *ssa.Package, target *ssa.Function
 	return nil
 }
 
+func needsSamePackageInstantiation(originName, pkgPath string, typeArgs []types.Type) bool {
+	if !token.IsExported(originName) {
+		return true
+	}
+	seen := make(map[types.Type]bool)
+	var walk func(types.Type) bool
+	walk = func(t types.Type) bool {
+		if t == nil {
+			return false
+		}
+		t = types.Unalias(t)
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		switch u := t.(type) {
+		case *types.Named:
+			if u.Obj() != nil && u.Obj().Pkg() != nil && !token.IsExported(u.Obj().Name()) {
+				return true
+			}
+			if targs := u.TypeArgs(); targs != nil {
+				for i := range targs.Len() {
+					if walk(targs.At(i)) {
+						return true
+					}
+				}
+			}
+		case *types.Slice:
+			return walk(u.Elem())
+		case *types.Array:
+			return walk(u.Elem())
+		case *types.Pointer:
+			return walk(u.Elem())
+		case *types.Map:
+			return walk(u.Key()) || walk(u.Elem())
+		case *types.Chan:
+			return walk(u.Elem())
+		case *types.Signature:
+			for i := range u.Params().Len() {
+				if walk(u.Params().At(i).Type()) {
+					return true
+				}
+			}
+			for i := range u.Results().Len() {
+				if walk(u.Results().At(i).Type()) {
+					return true
+				}
+			}
+		case *types.Struct:
+			for i := range u.NumFields() {
+				if !token.IsExported(u.Field(i).Name()) && u.Field(i).Pkg() != nil && u.Field(i).Pkg().Path() == pkgPath {
+					return true
+				}
+				if walk(u.Field(i).Type()) {
+					return true
+				}
+			}
+		case *types.Interface:
+			for i := range u.NumExplicitMethods() {
+				if walk(u.ExplicitMethod(i).Type()) {
+					return true
+				}
+			}
+			for i := range u.NumEmbeddeds() {
+				et := u.EmbeddedType(i)
+				if union, ok := et.(*types.Union); ok {
+					for j := range union.Len() {
+						if walk(union.Term(j).Type()) {
+							return true
+						}
+					}
+				} else if walk(et) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, ta := range typeArgs {
+		if walk(ta) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatGenericTypeExpr(t types.Type, samePkgPath string, imports map[string]string, pkgObjs map[string]*types.Package, impCounter *int) (string, bool) {
+	var format func(types.Type) (string, bool)
+	format = func(typ types.Type) (string, bool) {
+		if typ == nil {
+			return "", false
+		}
+		typ = types.Unalias(typ)
+		switch u := typ.(type) {
+		case *types.Basic:
+			if u.Kind() == types.UnsafePointer {
+				alias, exists := imports["unsafe"]
+				if !exists {
+					*impCounter++
+					alias = fmt.Sprintf("_ruraq_p%d", *impCounter)
+					imports["unsafe"] = alias
+				}
+				return alias + ".Pointer", true
+			}
+			if u.Kind() == types.Invalid || u.Info()&types.IsUntyped != 0 {
+				return "", false
+			}
+			return u.Name(), true
+		case *types.Slice:
+			elem, ok := format(u.Elem())
+			if !ok {
+				return "", false
+			}
+			return "[]" + elem, true
+		case *types.Array:
+			elem, ok := format(u.Elem())
+			if !ok {
+				return "", false
+			}
+			return fmt.Sprintf("[%d]%s", u.Len(), elem), true
+		case *types.Pointer:
+			elem, ok := format(u.Elem())
+			if !ok {
+				return "", false
+			}
+			return "*" + elem, true
+		case *types.Map:
+			k, ok := format(u.Key())
+			if !ok {
+				return "", false
+			}
+			v, ok := format(u.Elem())
+			if !ok {
+				return "", false
+			}
+			return "map[" + k + "]" + v, true
+		case *types.Chan:
+			elem, ok := format(u.Elem())
+			if !ok {
+				return "", false
+			}
+			switch u.Dir() {
+			case types.SendRecv:
+				return "chan " + elem, true
+			case types.SendOnly:
+				if strings.HasPrefix(elem, "<-") {
+					return "chan<- (" + elem + ")", true
+				}
+				return "chan<- " + elem, true
+			case types.RecvOnly:
+				return "<-chan " + elem, true
+			default:
+				return "", false
+			}
+		case *types.Signature:
+			params := u.Params()
+			paramStrs := make([]string, params.Len())
+			for i := range params.Len() {
+				pt := params.At(i).Type()
+				if u.Variadic() && i == params.Len()-1 {
+					if sl, ok := types.Unalias(pt).(*types.Slice); ok {
+						es, ok := format(sl.Elem())
+						if !ok {
+							return "", false
+						}
+						paramStrs[i] = "..." + es
+						continue
+					}
+				}
+				ps, ok := format(pt)
+				if !ok {
+					return "", false
+				}
+				paramStrs[i] = ps
+			}
+			results := u.Results()
+			resStrs := make([]string, results.Len())
+			for i := range results.Len() {
+				rs, ok := format(results.At(i).Type())
+				if !ok {
+					return "", false
+				}
+				resStrs[i] = rs
+			}
+			sig := "func(" + strings.Join(paramStrs, ", ") + ")"
+			if len(resStrs) == 1 {
+				sig += " " + resStrs[0]
+			} else if len(resStrs) > 1 {
+				sig += " (" + strings.Join(resStrs, ", ") + ")"
+			}
+			return sig, true
+		case *types.Struct:
+			if u.NumFields() == 0 {
+				return "struct{}", true
+			}
+			fields := make([]string, u.NumFields())
+			for i := range u.NumFields() {
+				f := u.Field(i)
+				ft, ok := format(f.Type())
+				if !ok {
+					return "", false
+				}
+				var fb strings.Builder
+				if f.Embedded() {
+					fb.WriteString(ft)
+				} else {
+					fb.WriteString(f.Name())
+					fb.WriteByte(' ')
+					fb.WriteString(ft)
+				}
+				if tag := u.Tag(i); tag != "" {
+					fb.WriteByte(' ')
+					fb.WriteString(strconv.Quote(tag))
+				}
+				fields[i] = fb.String()
+			}
+			return "struct{ " + strings.Join(fields, "; ") + " }", true
+		case *types.Interface:
+			if u.Empty() {
+				return "any", true
+			}
+			elems := make([]string, 0, u.NumExplicitMethods()+u.NumEmbeddeds())
+			for i := range u.NumExplicitMethods() {
+				m := u.ExplicitMethod(i)
+				sig, ok := m.Type().(*types.Signature)
+				if !ok {
+					return "", false
+				}
+				fs, ok := format(sig)
+				if !ok {
+					return "", false
+				}
+				elems = append(elems, m.Name()+strings.TrimPrefix(fs, "func"))
+			}
+			for i := range u.NumEmbeddeds() {
+				et := u.EmbeddedType(i)
+				if union, ok := et.(*types.Union); ok {
+					terms := make([]string, union.Len())
+					for j := range union.Len() {
+						term := union.Term(j)
+						ts, ok := format(term.Type())
+						if !ok {
+							return "", false
+						}
+						if term.Tilde() {
+							ts = "~" + ts
+						}
+						terms[j] = ts
+					}
+					elems = append(elems, strings.Join(terms, " | "))
+				} else {
+					es, ok := format(et)
+					if !ok {
+						return "", false
+					}
+					elems = append(elems, es)
+				}
+			}
+			return "interface{ " + strings.Join(elems, "; ") + " }", true
+		case *types.Named:
+			if u.Obj() == nil {
+				return "", false
+			}
+			var base string
+			if u.Obj().Pkg() == nil {
+				base = u.Obj().Name()
+			} else {
+				p := u.Obj().Pkg().Path()
+				if !token.IsExported(u.Obj().Name()) && p != samePkgPath {
+					return "", false
+				}
+				if p == samePkgPath {
+					base = u.Obj().Name()
+				} else {
+					alias, exists := imports[p]
+					if !exists {
+						*impCounter++
+						alias = fmt.Sprintf("_ruraq_p%d", *impCounter)
+						imports[p] = alias
+					}
+					if pkgObjs != nil && pkgObjs[p] == nil {
+						pkgObjs[p] = u.Obj().Pkg()
+					}
+					base = alias + "." + u.Obj().Name()
+				}
+			}
+			if targs := u.TypeArgs(); targs != nil && targs.Len() > 0 {
+				parts := make([]string, targs.Len())
+				for i := range targs.Len() {
+					ps, ok := format(targs.At(i))
+					if !ok {
+						return "", false
+					}
+					parts[i] = ps
+				}
+				return base + "[" + strings.Join(parts, ", ") + "]", true
+			}
+			return base, true
+		default:
+			return "", false
+		}
+	}
+	return format(t)
+}
+
+func extractInstantiatedFuncFromInit(prog *ssa.Program, initFn *ssa.Function, varName, originName string, targetSig *types.Signature) *ssa.Function {
+	if initFn == nil {
+		return nil
+	}
+	unwrapFn := func(v ssa.Value) *ssa.Function {
+		for steps := 0; steps < 4 && v != nil; steps++ {
+			switch x := v.(type) {
+			case *ssa.Function:
+				return x
+			case *ssa.ChangeType:
+				v = x.X
+			case *ssa.MakeClosure:
+				v = x.Fn
+			default:
+				return nil
+			}
+		}
+		return nil
+	}
+	// Prefer the exact synthetic variable store when present.
+	if varName != "" {
+		for _, blk := range initFn.Blocks {
+			for _, inst := range blk.Instrs {
+				st, ok := inst.(*ssa.Store)
+				if !ok {
+					continue
+				}
+				g, ok := st.Addr.(*ssa.Global)
+				if !ok || g.Name() != varName {
+					continue
+				}
+				if fn := unwrapFn(st.Val); fn != nil && fn.Origin() != nil && fn.Origin().Name() == originName {
+					if len(fn.Blocks) == 0 {
+						prog.Build()
+					}
+					if len(fn.Blocks) > 0 && identicalParamAndResultTypes(fn.Signature, targetSig) {
+						return fn
+					}
+				}
+			}
+		}
+	}
+	for _, blk := range initFn.Blocks {
+		for _, inst := range blk.Instrs {
+			for _, op := range inst.Operands(nil) {
+				if op == nil || *op == nil {
+					continue
+				}
+				if fn, ok := (*op).(*ssa.Function); ok && fn.Origin() != nil && fn.Origin().Name() == originName {
+					if len(fn.Blocks) == 0 {
+						prog.Build()
+					}
+					if len(fn.Blocks) > 0 && identicalParamAndResultTypes(fn.Signature, targetSig) {
+						return fn
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Function) *ssa.Function {
 	if ssaPkg == nil || target == nil || target.Origin() == nil || len(target.TypeArgs()) == 0 {
 		return nil
@@ -395,62 +1381,34 @@ func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Fun
 	if ssaPkg.Func(originName) == nil {
 		return nil
 	}
-	// Synthesize a tiny type-checked instantiation stub inside the shared
-	// hydration ssa.Program so x/tools/go/ssa instantiates the generic body
-	// natively with full go/types identity.
+	pkgPath := ssaPkg.Pkg.Path()
+	if needsSamePackageInstantiation(originName, pkgPath, target.TypeArgs()) {
+		return h.instantiateGenericSamePackage(ssaPkg, originName, target)
+	}
+	// Fast external-stub path for exported generic functions and exported/predeclared
+	// type arguments: synthesize a tiny package inside the shared hydration ssa.Program.
 	h.instSeq++
 	pkgName := fmt.Sprintf("ruraq_inst_%d", h.instSeq)
-	imports := map[string]string{ssaPkg.Pkg.Path(): "_target"}
+	imports := map[string]string{pkgPath: "_target"}
+	pkgObjs := make(map[string]*types.Package)
 	var impCounter int
-	typeExpr := func(t types.Type) (string, bool) {
-		var format func(types.Type) (string, bool)
-		format = func(typ types.Type) (string, bool) {
-			typ = types.Unalias(typ)
-			switch u := typ.(type) {
-			case *types.Basic:
-				return u.Name(), true
-			case *types.Slice:
-				elem, ok := format(u.Elem())
-				return "[]" + elem, ok
-			case *types.Array:
-				elem, ok := format(u.Elem())
-				return fmt.Sprintf("[%d]%s", u.Len(), elem), ok
-			case *types.Pointer:
-				elem, ok := format(u.Elem())
-				return "*" + elem, ok
-			case *types.Named:
-				if u.Obj() == nil {
-					return "", false
-				}
-				if u.Obj().Pkg() == nil {
-					return u.Obj().Name(), true
-				}
-				p := u.Obj().Pkg().Path()
-				alias, exists := imports[p]
-				if !exists {
-					impCounter++
-					alias = fmt.Sprintf("_p%d", impCounter)
-					imports[p] = alias
-				}
-				return alias + "." + u.Obj().Name(), true
-			default:
-				return "", false
-			}
-		}
-		return format(t)
-	}
 	argStrs := make([]string, len(target.TypeArgs()))
 	for i, ta := range target.TypeArgs() {
-		s, ok := typeExpr(ta)
+		s, ok := formatGenericTypeExpr(ta, "", imports, pkgObjs, &impCounter)
 		if !ok {
 			return nil
 		}
 		argStrs[i] = s
 	}
+	impPaths := make([]string, 0, len(imports))
+	for p := range imports {
+		impPaths = append(impPaths, p)
+	}
+	sort.Strings(impPaths)
 	var src strings.Builder
 	fmt.Fprintf(&src, "package %s\n", pkgName)
-	for p, alias := range imports {
-		fmt.Fprintf(&src, "import %s %q\n", alias, p)
+	for _, p := range impPaths {
+		fmt.Fprintf(&src, "import %s %q\n", imports[p], p)
 	}
 	fmt.Fprintf(&src, "var _fn = _target.%s[%s]\n", originName, strings.Join(argStrs, ", "))
 
@@ -460,10 +1418,14 @@ func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Fun
 	}
 	impMap := make(map[string]*types.Package, len(imports))
 	for p := range imports {
-		if p == ssaPkg.Pkg.Path() {
+		if p == "unsafe" {
+			impMap[p] = types.Unsafe
+		} else if p == pkgPath {
 			impMap[p] = ssaPkg.Pkg
 		} else if existing := h.typePkgs[p]; existing != nil {
 			impMap[p] = existing
+		} else if fallback := pkgObjs[p]; fallback != nil {
+			impMap[p] = fallback
 		}
 	}
 	info := &types.Info{
@@ -477,6 +1439,7 @@ func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Fun
 	}
 	conf := &types.Config{
 		Importer: hydrationImporter(impMap),
+		Sizes:    h.defaultTypesSizes(),
 	}
 	stubTypes, err := conf.Check(pkgName, h.fset, []*ast.File{file}, info)
 	if err != nil || stubTypes == nil {
@@ -488,38 +1451,152 @@ func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Fun
 	}
 	stubSSA := h.program.CreatePackage(stubTypes, []*ast.File{file}, info, true)
 	stubSSA.Build()
-	// Locate the instantiated function in stubSSA's init function.
-	initFn := stubSSA.Func("init")
-	if initFn == nil {
+	return extractInstantiatedFuncFromInit(h.program, stubSSA.Func("init"), "_fn", originName, target.Signature)
+}
+
+func (h *HydrationState) instantiateGenericSamePackage(ssaPkg *ssa.Package, originName string, target *ssa.Function) *ssa.Function {
+	pkgPath := ssaPkg.Pkg.Path()
+	srcPkg := h.sources[pkgPath]
+	if srcPkg == nil || len(srcPkg.Syntax) == 0 {
 		return nil
 	}
-	for _, blk := range initFn.Blocks {
-		for _, inst := range blk.Instrs {
-			for _, op := range inst.Operands(nil) {
-				if op == nil || *op == nil {
-					continue
-				}
-				if fn, ok := (*op).(*ssa.Function); ok && fn.Origin() != nil && fn.Origin().Name() == originName {
-					if len(fn.Blocks) == 0 {
-						h.program.Build()
-					}
-					if len(fn.Blocks) > 0 && identicalParamAndResultTypes(fn.Signature, target.Signature) {
-						return fn
-					}
-				}
-			}
+	h.instSeq++
+	varName := fmt.Sprintf("_ruraq_inst_%d", h.instSeq)
+	imports := make(map[string]string)
+	pkgObjs := make(map[string]*types.Package)
+	var impCounter int
+	argStrs := make([]string, len(target.TypeArgs()))
+	for i, ta := range target.TypeArgs() {
+		s, ok := formatGenericTypeExpr(ta, pkgPath, imports, pkgObjs, &impCounter)
+		if !ok {
+			return nil
+		}
+		argStrs[i] = s
+	}
+	impPaths := make([]string, 0, len(imports))
+	for p := range imports {
+		impPaths = append(impPaths, p)
+	}
+	sort.Strings(impPaths)
+	var src strings.Builder
+	fmt.Fprintf(&src, "package %s\n", ssaPkg.Pkg.Name())
+	for _, p := range impPaths {
+		fmt.Fprintf(&src, "import %s %q\n", imports[p], p)
+	}
+	fmt.Fprintf(&src, "var %s = %s[%s]\n", varName, originName, strings.Join(argStrs, ", "))
+
+	synthName := fmt.Sprintf("%s_ruraq_inst_%d.go", ssaPkg.Pkg.Name(), h.instSeq)
+	synthFile, err := parser.ParseFile(h.fset, synthName, src.String(), parser.SkipObjectResolution)
+	if err != nil {
+		return nil
+	}
+	files := make([]*ast.File, len(srcPkg.Syntax)+1)
+	copy(files, srcPkg.Syntax)
+	files[len(srcPkg.Syntax)] = synthFile
+
+	impMap := make(map[string]*types.Package, len(srcPkg.Imports)+len(imports))
+	for p, impPkg := range srcPkg.Imports {
+		if impPkg != nil && impPkg.Types != nil {
+			impMap[p] = impPkg.Types
+		}
+		if shared := h.typePkgs[p]; shared != nil {
+			impMap[p] = shared
 		}
 	}
-	return nil
+	for p := range imports {
+		if p == "unsafe" {
+			impMap[p] = types.Unsafe
+		} else if existing := h.typePkgs[p]; existing != nil {
+			impMap[p] = existing
+		} else if fallback := pkgObjs[p]; fallback != nil {
+			impMap[p] = fallback
+		}
+	}
+	info := &types.Info{
+		Types:        make(map[ast.Expr]types.TypeAndValue),
+		Defs:         make(map[*ast.Ident]types.Object),
+		Uses:         make(map[*ast.Ident]types.Object),
+		Implicits:    make(map[ast.Node]types.Object),
+		Instances:    make(map[*ast.Ident]types.Instance),
+		Scopes:       make(map[ast.Node]*types.Scope),
+		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
+		FileVersions: make(map[*ast.File]string),
+	}
+	sizes := srcPkg.TypesSizes
+	if sizes == nil {
+		sizes = h.defaultTypesSizes()
+	}
+	conf := &types.Config{
+		Importer: hydrationImporter(impMap),
+		Sizes:    sizes,
+	}
+	if srcPkg.Module != nil && srcPkg.Module.GoVersion != "" {
+		conf.GoVersion = "go" + srcPkg.Module.GoVersion
+	}
+	cloneTypes, err := conf.Check(pkgPath, h.fset, files, info)
+	if err != nil || cloneTypes == nil {
+		return nil
+	}
+	visited := map[*types.Package]bool{cloneTypes: true}
+	for _, imp := range cloneTypes.Imports() {
+		h.addDepStubs(imp, visited)
+	}
+	cloneSSA := h.program.CreatePackage(cloneTypes, files, info, true)
+	cloneSSA.Build()
+	fn := extractInstantiatedFuncFromInit(h.program, cloneSSA.Func("init"), varName, originName, target.Signature)
+	if fn == nil {
+		return nil
+	}
+	clonePkg := *srcPkg.Package
+	clonePkg.Types = cloneTypes
+	clonePkg.Syntax = files
+	clonePkg.TypesInfo = info
+	clonePkg.TypesSizes = sizes
+	h.extraSources[cloneTypes] = &SourcePackage{
+		Package:         &clonePkg,
+		ModuleGoVersion: srcPkg.ModuleGoVersion,
+		FileVersions:    info.FileVersions,
+	}
+	return fn
 }
 
 type hydrationImporter map[string]*types.Package
 
 func (m hydrationImporter) Import(path string) (*types.Package, error) {
+	if path == "unsafe" {
+		return types.Unsafe, nil
+	}
 	if pkg, ok := m[path]; ok && pkg != nil {
 		return pkg, nil
 	}
 	return nil, fmt.Errorf("hydration importer: package %q not in loaded universe", path)
+}
+
+func (h *HydrationState) resolveLinkname(pkgPath, funcName string, wantSig *types.Signature, seen map[[2]string]bool) *ssa.Function {
+	key := [2]string{pkgPath, funcName}
+	if seen[key] {
+		return nil
+	}
+	seen[key] = true
+	target, ok := h.linknames[key]
+	if !ok || isDeniedLinknameTargetPkg(target[0]) {
+		return nil
+	}
+	_, targetSSA, err := h.hydratePackage(target[0])
+	if err != nil || targetSSA == nil {
+		return nil
+	}
+	targetFn := targetSSA.Func(target[1])
+	if targetFn == nil {
+		return nil
+	}
+	if len(targetFn.Blocks) == 0 {
+		return h.resolveLinkname(target[0], target[1], wantSig, seen)
+	}
+	if !identicalParamAndResultTypes(targetFn.Signature, wantSig) {
+		return nil
+	}
+	return targetFn
 }
 
 func (h *HydrationState) resolveFunction(ssaPkg *ssa.Package, target *ssa.Function) *ssa.Function {
@@ -532,19 +1609,29 @@ func (h *HydrationState) resolveFunction(ssaPkg *ssa.Package, target *ssa.Functi
 	if target.Signature != nil && target.Signature.Recv() != nil {
 		return h.resolveMethod(ssaPkg, target)
 	}
+	var resolved *ssa.Function
+	wantSig := target.Signature
 	if target.Signature != nil && target.Signature.Recv() == nil {
 		if fn := ssaPkg.Func(target.Name()); fn != nil && sameHydratedSignature(fn.Signature, target.Signature) {
-			return fn
+			resolved = fn
 		}
 	}
-	if obj, ok := target.Object().(*types.Func); ok && obj.Type() != nil {
-		if sig, ok := obj.Type().(*types.Signature); ok && sig.Recv() == nil {
-			if fn := ssaPkg.Func(obj.Name()); fn != nil && sameHydratedSignature(fn.Signature, sig) {
-				return fn
+	if resolved == nil {
+		if obj, ok := target.Object().(*types.Func); ok && obj.Type() != nil {
+			if sig, ok := obj.Type().(*types.Signature); ok && sig.Recv() == nil {
+				if fn := ssaPkg.Func(obj.Name()); fn != nil && sameHydratedSignature(fn.Signature, sig) {
+					resolved = fn
+					wantSig = sig
+				}
 			}
 		}
 	}
-	return nil
+	if resolved != nil && len(resolved.Blocks) == 0 && ssaPkg.Pkg != nil {
+		if linked := h.resolveLinkname(ssaPkg.Pkg.Path(), resolved.Name(), wantSig, make(map[[2]string]bool)); linked != nil {
+			return linked
+		}
+	}
+	return resolved
 }
 
 // ReachableModuleIR is the compiler frontend boundary for entry-point
@@ -577,6 +1664,9 @@ func ReachableModuleIR(loaded *CompiledPkg, entry *types.Func, ruraqPackagePath 
 		activeSources[k] = v
 	}
 	hydration := NewHydrationState(loaded.Loaded, loaded.Root.Fset)
+	hydration.buildTags = loaded.BuildTags
+	hydration.resolveCall = hooks.Build.ResolveCall
+	hydration.ruraqPkgPath = ruraqPackagePath
 	hydratedAliases := make(map[*ssa.Function]*ssa.Function)
 	activeBuild := func(fn *ssa.Function) error {
 		if fn != nil && fn.Prog == hydration.program {
@@ -584,31 +1674,46 @@ func ReachableModuleIR(loaded *CompiledPkg, entry *types.Func, ruraqPackagePath 
 		}
 		return loaded.EnsureFunctionBuilt(fn)
 	}
+	syncHydratedSources := func() {
+		for _, sp := range hydration.sources {
+			if sp != nil && sp.Types != nil {
+				activeSources[sp.Types] = sp
+				sources[sp.Types] = sp
+			}
+		}
+		for pkg, sp := range hydration.extraSources {
+			if pkg != nil && sp != nil {
+				activeSources[pkg] = sp
+				sources[pkg] = sp
+			}
+		}
+	}
 	planning := FrontendPlanningState{
+		foldedConds:         make(map[*ssa.If]bool),
 		boundedRecursion:    make(map[*ssa.Call]mir.BoundedRecursiveCall),
 		interfaceParamTypes: make(map[*ssa.Parameter]types.Type),
 		hydratedAliases:     hydratedAliases,
+		packageSources:      activeSources,
 	}
 	hydrate := func(callee *ssa.Function) (*ssa.Function, bool) {
 		depPath := SSAFunctionPackagePath(callee)
 		if depPath == "" || depPath == ruraqPackagePath || depPath == "ruraq.dev" {
 			return nil, false
 		}
-		srcPkg, ssaPkg, err := hydration.hydratePackage(depPath)
+		_, ssaPkg, err := hydration.hydratePackage(depPath)
 		if err != nil || ssaPkg == nil {
 			return nil, false
 		}
-		if srcPkg != nil && srcPkg.Types != nil {
-			activeSources[srcPkg.Types] = srcPkg
-			sources[srcPkg.Types] = srcPkg
-		}
+		syncHydratedSources()
 		resolved := hydration.resolveFunction(ssaPkg, callee)
+		syncHydratedSources()
 		if resolved == nil || len(resolved.Blocks) == 0 {
 			return nil, false
 		}
 		hydratedAliases[callee] = resolved
 		return resolved, true
 	}
+	planning.hydrate = hydrate
 	reachable, sourcePaths, err := ReachableFunctionsWithPlanning(frontendEntry, ruraqPackagePath, activeSources, &planning, activeBuild, hydrate, hooks)
 	if err != nil {
 		return nil, nil, nil, err
@@ -616,7 +1721,7 @@ func ReachableModuleIR(loaded *CompiledPkg, entry *types.Func, ruraqPackagePath 
 	if logger.Enabled(context.Background(), slog.LevelDebug) {
 		logger.Debug("reachable resolved", "entry", entry.Name(), "funcs", len(reachable), "duration_ms", time.Since(started).Milliseconds())
 	}
-	module, builder, err := BuildModuleIRFrontendWithAliases(reachable, activeSources, ruraqPackagePath, hydratedAliases, hooks.Build)
+	module, builder, err := BuildModuleIRFrontendWithPlanning(reachable, activeSources, ruraqPackagePath, &planning, hooks.Build)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -899,7 +2004,7 @@ func linkExternalGenericOriginsIR(module *mir.Module) {
 // reachability pass to hand it to BuildModuleIR, which translates it to an
 // mir.Inst-keyed plan before compiler passes consume it.
 func planBoundedRecursiveCalls(functions []*ssa.Function, cycle []CallEdge, packageSources SourcePackageMap, planning *FrontendPlanningState, ruraqPackagePath string, hooks ReachableHooks) int {
-	module, builder, err := BuildModuleIRFrontend(functions, packageSources, ruraqPackagePath, hooks.Build)
+	module, builder, err := BuildModuleIRFrontendWithPlanning(functions, packageSources, ruraqPackagePath, planning, hooks.Build)
 	if err != nil {
 		return 0
 	}
@@ -948,14 +2053,42 @@ func planBoundedRecursiveCalls(functions []*ssa.Function, cycle []CallEdge, pack
 // Compiler owns the source-package cache for a batch of compilations. Package
 // loads and SSA function builds are synchronized independently so concurrent
 
+const (
+	sccpTop uint8 = iota
+	sccpConst
+	sccpBottom
+)
+
+type sccpVal struct {
+	state uint8
+	val   constant.Value
+}
+
+type immGlobalEval struct {
+	known bool
+	val   constant.Value
+}
+
+type purePredEval struct {
+	known bool
+	val   constant.Value
+}
+
 // FrontendPlanningState holds source identities only while packages.go walks
 // the frontend call graph. reachableModuleIR translates its completed plans
 // onto mir.Module before returning to compilation.
 type FrontendPlanningState struct {
 	blocks              map[*ssa.Function][]*ssa.BasicBlock
+	foldedConds         map[*ssa.If]bool
 	boundedRecursion    map[*ssa.Call]mir.BoundedRecursiveCall
 	interfaceParamTypes map[*ssa.Parameter]types.Type
 	hydratedAliases     map[*ssa.Function]*ssa.Function
+	packageSources      SourcePackageMap
+	buildFunction       func(*ssa.Function) error
+	hydrate             func(*ssa.Function) (*ssa.Function, bool)
+	immGlobals          map[*types.Var]immGlobalEval
+	purePreds           map[*ssa.Function]purePredEval
+	purePredVisiting    map[*ssa.Function]bool
 }
 
 func (planning *FrontendPlanningState) ReachableBlocks(function *ssa.Function) []*ssa.BasicBlock {
@@ -968,9 +2101,941 @@ func (planning *FrontendPlanningState) ReachableBlocks(function *ssa.Function) [
 	if blocks, ok := planning.blocks[function]; ok {
 		return blocks
 	}
-	blocks := ReachableBlocks(function)
+	blocks, _ := planning.runSCCP(function, 0, true)
 	planning.blocks[function] = blocks
 	return blocks
+}
+
+func sccpConstantEqual(a, b constant.Value) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Kind() != b.Kind() || a.Kind() == constant.Unknown {
+		return false
+	}
+	return constant.Compare(a, token.EQL, b)
+}
+
+func sccpMeet(a, b sccpVal) sccpVal {
+	if a.state == sccpTop {
+		return b
+	}
+	if b.state == sccpTop {
+		return a
+	}
+	if a.state == sccpBottom || b.state == sccpBottom {
+		return sccpVal{state: sccpBottom}
+	}
+	if sccpConstantEqual(a.val, b.val) {
+		return a
+	}
+	return sccpVal{state: sccpBottom}
+}
+
+func sccpBasicIntSpec(typ types.Type) (bits uint, signed bool, ok bool) {
+	basic, isBasic := types.Unalias(typ).Underlying().(*types.Basic)
+	if !isBasic || basic.Info()&types.IsInteger == 0 {
+		return 0, false, false
+	}
+	switch basic.Kind() {
+	case types.Int8:
+		return 8, true, true
+	case types.Int16:
+		return 16, true, true
+	case types.Int32:
+		return 32, true, true
+	case types.Int64, types.Int:
+		return 64, true, true
+	case types.Uint8:
+		return 8, false, true
+	case types.Uint16:
+		return 16, false, true
+	case types.Uint32:
+		return 32, false, true
+	case types.Uint64, types.Uint, types.Uintptr:
+		return 64, false, true
+	default:
+		return 0, false, false
+	}
+}
+
+func truncateIntConstant(val constant.Value, typ types.Type) (constant.Value, bool) {
+	if val == nil || val.Kind() != constant.Int {
+		return nil, false
+	}
+	bits, signed, ok := sccpBasicIntSpec(typ)
+	if !ok {
+		return val, true
+	}
+	var raw uint64
+	if i64, ok := constant.Int64Val(val); ok {
+		raw = uint64(i64)
+	} else if u64, ok := constant.Uint64Val(val); ok {
+		raw = u64
+	} else {
+		return nil, false
+	}
+	if bits < 64 {
+		mask := (uint64(1) << bits) - 1
+		raw &= mask
+		if signed {
+			signBit := uint64(1) << (bits - 1)
+			if raw&signBit != 0 {
+				return constant.MakeInt64(int64(raw | ^mask)), true
+			}
+			return constant.MakeInt64(int64(raw)), true
+		}
+		return constant.MakeUint64(raw), true
+	}
+	if signed {
+		return constant.MakeInt64(int64(raw)), true
+	}
+	return constant.MakeUint64(raw), true
+}
+
+func evalConstantUnOp(op token.Token, val constant.Value, resultType types.Type) (constant.Value, bool) {
+	if val == nil || val.Kind() == constant.Unknown {
+		return nil, false
+	}
+	switch op {
+	case token.NOT:
+		if val.Kind() != constant.Bool {
+			return nil, false
+		}
+		return constant.MakeBool(!constant.BoolVal(val)), true
+	case token.ADD:
+		if val.Kind() != constant.Int && val.Kind() != constant.Float {
+			return nil, false
+		}
+		return val, true
+	case token.SUB:
+		if val.Kind() == constant.Int {
+			return truncateIntConstant(constant.UnaryOp(token.SUB, val, 0), resultType)
+		}
+		if val.Kind() == constant.Float {
+			return constant.UnaryOp(token.SUB, val, 0), true
+		}
+		return nil, false
+	case token.XOR:
+		if val.Kind() != constant.Int {
+			return nil, false
+		}
+		bits, signed, ok := sccpBasicIntSpec(resultType)
+		if !ok {
+			return nil, false
+		}
+		var prec uint
+		if !signed {
+			prec = bits
+		}
+		return truncateIntConstant(constant.UnaryOp(token.XOR, val, prec), resultType)
+	default:
+		return nil, false
+	}
+}
+
+func evalConstantBinOp(op token.Token, x, y constant.Value, resultType types.Type) (constant.Value, bool) {
+	if x == nil || y == nil || x.Kind() == constant.Unknown || y.Kind() == constant.Unknown {
+		return nil, false
+	}
+	switch op {
+	case token.LAND:
+		if x.Kind() == constant.Bool && y.Kind() == constant.Bool {
+			return constant.MakeBool(constant.BoolVal(x) && constant.BoolVal(y)), true
+		}
+		return nil, false
+	case token.LOR:
+		if x.Kind() == constant.Bool && y.Kind() == constant.Bool {
+			return constant.MakeBool(constant.BoolVal(x) || constant.BoolVal(y)), true
+		}
+		return nil, false
+	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+		if x.Kind() != y.Kind() {
+			return nil, false
+		}
+		if x.Kind() == constant.Bool && op != token.EQL && op != token.NEQ {
+			return nil, false
+		}
+		return constant.MakeBool(constant.Compare(x, op, y)), true
+	case token.SHL, token.SHR:
+		if x.Kind() != constant.Int || y.Kind() != constant.Int {
+			return nil, false
+		}
+		shift, ok := constant.Uint64Val(y)
+		if !ok || shift >= 64 {
+			if ok && shift >= 64 {
+				if op == token.SHL {
+					return truncateIntConstant(constant.MakeInt64(0), resultType)
+				}
+				_, signed, intOK := sccpBasicIntSpec(resultType)
+				if !intOK {
+					return nil, false
+				}
+				if signed && constant.Sign(x) < 0 {
+					return constant.MakeInt64(-1), true
+				}
+				return truncateIntConstant(constant.MakeInt64(0), resultType)
+			}
+			return nil, false
+		}
+		return truncateIntConstant(constant.Shift(x, op, uint(shift)), resultType)
+	case token.ADD:
+		if x.Kind() == constant.String && y.Kind() == constant.String {
+			return constant.BinaryOp(x, token.ADD, y), true
+		}
+		if x.Kind() == constant.Int && y.Kind() == constant.Int {
+			return truncateIntConstant(constant.BinaryOp(x, token.ADD, y), resultType)
+		}
+		return nil, false
+	case token.SUB, token.MUL, token.AND, token.OR, token.XOR, token.AND_NOT:
+		if x.Kind() != constant.Int || y.Kind() != constant.Int {
+			return nil, false
+		}
+		return truncateIntConstant(constant.BinaryOp(x, op, y), resultType)
+	case token.QUO:
+		if x.Kind() != constant.Int || y.Kind() != constant.Int || constant.Sign(y) == 0 {
+			return nil, false
+		}
+		return truncateIntConstant(constant.BinaryOp(x, token.QUO_ASSIGN, y), resultType)
+	case token.REM:
+		if x.Kind() != constant.Int || y.Kind() != constant.Int || constant.Sign(y) == 0 {
+			return nil, false
+		}
+		return truncateIntConstant(constant.BinaryOp(x, token.REM, y), resultType)
+	default:
+		return nil, false
+	}
+}
+
+func evalConstantConvert(val constant.Value, dstType types.Type) (constant.Value, bool) {
+	if val == nil || val.Kind() == constant.Unknown || dstType == nil {
+		return nil, false
+	}
+	basic, ok := types.Unalias(dstType).Underlying().(*types.Basic)
+	if !ok {
+		return nil, false
+	}
+	switch {
+	case basic.Kind() == types.Bool && val.Kind() == constant.Bool:
+		return val, true
+	case basic.Kind() == types.String && val.Kind() == constant.String:
+		return val, true
+	case basic.Kind() == types.String && val.Kind() == constant.Int:
+		if r, ok := constant.Int64Val(val); ok {
+			return constant.MakeString(string(rune(r))), true
+		}
+		return nil, false
+	case basic.Info()&types.IsInteger != 0 && val.Kind() == constant.Int:
+		return truncateIntConstant(val, dstType)
+	default:
+		return nil, false
+	}
+}
+
+func isSCCPBoolType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && basic.Kind() == types.Bool
+}
+
+func isSCCPScalarOrStringType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && basic.Info()&(types.IsBoolean|types.IsInteger|types.IsString) != 0
+}
+
+func isZeroEnabledEnvPackage(pkgPath string) bool {
+	switch pkgPath {
+	case "internal/race", "internal/asan", "internal/msan", "crypto/internal/fips140":
+		return true
+	default:
+		return false
+	}
+}
+
+func (planning *FrontendPlanningState) findSourcePackageForVar(v *types.Var) (*SourcePackage, *types.Var) {
+	if planning == nil || v == nil || v.Pkg() == nil || len(planning.packageSources) == 0 {
+		return nil, nil
+	}
+	if src := planning.packageSources[v.Pkg()]; src != nil && src.TypesInfo != nil && len(src.Syntax) > 0 {
+		return src, v
+	}
+	targetPath := v.Pkg().Path()
+	for pkg, src := range planning.packageSources {
+		if pkg == nil || src == nil || src.TypesInfo == nil || len(src.Syntax) == 0 || pkg.Path() != targetPath {
+			continue
+		}
+		if matched, ok := pkg.Scope().Lookup(v.Name()).(*types.Var); ok && matched != nil {
+			return src, matched
+		}
+	}
+	return nil, nil
+}
+
+func astExprRefersToVar(expr ast.Expr, info *types.Info, target *types.Var) bool {
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return info.Uses[e] == target || info.Defs[e] == target
+	case *ast.SelectorExpr:
+		return info.Uses[e.Sel] == target
+	default:
+		return false
+	}
+}
+
+func packageMutatesVar(src *SourcePackage, target *types.Var) bool {
+	if src == nil || src.TypesInfo == nil || target == nil {
+		return true
+	}
+	mutated := false
+	for _, file := range src.Syntax {
+		if file == nil || mutated {
+			continue
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			if mutated || n == nil {
+				return false
+			}
+			switch node := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range node.Lhs {
+					if astExprRefersToVar(lhs, src.TypesInfo, target) {
+						mutated = true
+						return false
+					}
+				}
+			case *ast.IncDecStmt:
+				if astExprRefersToVar(node.X, src.TypesInfo, target) {
+					mutated = true
+					return false
+				}
+			case *ast.UnaryExpr:
+				if node.Op == token.AND && astExprRefersToVar(node.X, src.TypesInfo, target) {
+					mutated = true
+					return false
+				}
+			}
+			return true
+		})
+	}
+	return mutated
+}
+
+func findVarValueSpecInit(src *SourcePackage, target *types.Var) (expr ast.Expr, found bool) {
+	if src == nil || src.TypesInfo == nil || target == nil {
+		return nil, false
+	}
+	for _, file := range src.Syntax {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for idx, name := range vs.Names {
+					if src.TypesInfo.Defs[name] != target {
+						continue
+					}
+					if len(vs.Values) == 0 {
+						return nil, true
+					}
+					if idx < len(vs.Values) && len(vs.Values) == len(vs.Names) {
+						return vs.Values[idx], true
+					}
+					return nil, false
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func selectorRootPkg(expr ast.Expr, info *types.Info) *types.Package {
+	cur := unparen(expr)
+	for steps := 0; steps < 8 && cur != nil; steps++ {
+		switch e := cur.(type) {
+		case *ast.Ident:
+			if obj := info.Uses[e]; obj != nil {
+				if pkgName, ok := obj.(*types.PkgName); ok {
+					return pkgName.Imported()
+				}
+				return obj.Pkg()
+			}
+			return nil
+		case *ast.SelectorExpr:
+			if obj := info.Uses[e.Sel]; obj != nil && obj.Pkg() != nil {
+				return obj.Pkg()
+			}
+			cur = unparen(e.X)
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (planning *FrontendPlanningState) evalImmutableInitExpr(expr ast.Expr, src *SourcePackage, visiting map[*types.Var]bool) (constant.Value, bool) {
+	if expr == nil || src == nil || src.TypesInfo == nil {
+		return nil, false
+	}
+	expr = unparen(expr)
+	if tv, ok := src.TypesInfo.Types[expr]; ok && tv.Value != nil {
+		return tv.Value, true
+	}
+	exprType := src.TypesInfo.TypeOf(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if obj, ok := src.TypesInfo.Uses[e].(*types.Var); ok && obj != nil && !obj.IsField() {
+			return planning.evalImmutableScalarGlobalRec(obj, visiting)
+		}
+	case *ast.SelectorExpr:
+		if isSCCPBoolType(exprType) {
+			if rootPkg := selectorRootPkg(e, src.TypesInfo); rootPkg != nil {
+				if rootPkg.Path() == "internal/cpu" {
+					return constant.MakeBool(false), true
+				}
+				if isZeroEnabledEnvPackage(rootPkg.Path()) && e.Sel.Name == "Enabled" {
+					return constant.MakeBool(false), true
+				}
+			}
+		}
+		if obj, ok := src.TypesInfo.Uses[e.Sel].(*types.Var); ok && obj != nil && !obj.IsField() {
+			return planning.evalImmutableScalarGlobalRec(obj, visiting)
+		}
+	case *ast.UnaryExpr:
+		x, ok := planning.evalImmutableInitExpr(e.X, src, visiting)
+		if !ok {
+			return nil, false
+		}
+		return evalConstantUnOp(e.Op, x, exprType)
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND || e.Op == token.LOR {
+			x, ok := planning.evalImmutableInitExpr(e.X, src, visiting)
+			if ok && x.Kind() == constant.Bool {
+				bv := constant.BoolVal(x)
+				if (e.Op == token.LAND && !bv) || (e.Op == token.LOR && bv) {
+					return x, true
+				}
+				y, yOK := planning.evalImmutableInitExpr(e.Y, src, visiting)
+				if yOK && y.Kind() == constant.Bool {
+					return y, true
+				}
+			}
+			return nil, false
+		}
+		x, xOK := planning.evalImmutableInitExpr(e.X, src, visiting)
+		y, yOK := planning.evalImmutableInitExpr(e.Y, src, visiting)
+		if !xOK || !yOK {
+			return nil, false
+		}
+		return evalConstantBinOp(e.Op, x, y, exprType)
+	case *ast.CallExpr:
+		if tv, ok := src.TypesInfo.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
+			x, ok := planning.evalImmutableInitExpr(e.Args[0], src, visiting)
+			if !ok {
+				return nil, false
+			}
+			return evalConstantConvert(x, exprType)
+		}
+		if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok {
+			if fnObj, ok := src.TypesInfo.Uses[sel.Sel].(*types.Func); ok && fnObj != nil && fnObj.Pkg() != nil {
+				pkgPath := fnObj.Pkg().Path()
+				if mir.IsEnvTelemetryPackage(pkgPath) {
+					if isSCCPBoolType(exprType) {
+						return constant.MakeBool(false), true
+					}
+					if pkgPath == "internal/godebug" {
+						if basic, ok := types.Unalias(exprType).Underlying().(*types.Basic); ok && basic.Kind() == types.String {
+							return constant.MakeString(""), true
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func (planning *FrontendPlanningState) evalImmutableScalarGlobal(v *types.Var) (constant.Value, bool) {
+	return planning.evalImmutableScalarGlobalRec(v, make(map[*types.Var]bool))
+}
+
+func (planning *FrontendPlanningState) evalImmutableScalarGlobalRec(v *types.Var, visiting map[*types.Var]bool) (constant.Value, bool) {
+	if planning == nil || v == nil || v.Pkg() == nil || !isSCCPScalarOrStringType(v.Type()) {
+		return nil, false
+	}
+	if planning.immGlobals == nil {
+		planning.immGlobals = make(map[*types.Var]immGlobalEval)
+	}
+	if cached, ok := planning.immGlobals[v]; ok {
+		return cached.val, cached.known
+	}
+	if visiting[v] {
+		return nil, false
+	}
+	visiting[v] = true
+	defer delete(visiting, v)
+
+	src, matchedVar := planning.findSourcePackageForVar(v)
+	if src == nil || matchedVar == nil {
+		planning.immGlobals[v] = immGlobalEval{}
+		return nil, false
+	}
+	if packageMutatesVar(src, matchedVar) {
+		planning.immGlobals[v] = immGlobalEval{}
+		return nil, false
+	}
+	if token.IsExported(matchedVar.Name()) {
+		for _, otherSrc := range planning.packageSources {
+			if otherSrc == nil || otherSrc == src {
+				continue
+			}
+			if packageMutatesVar(otherSrc, v) || (matchedVar != v && packageMutatesVar(otherSrc, matchedVar)) {
+				planning.immGlobals[v] = immGlobalEval{}
+				return nil, false
+			}
+		}
+	}
+	initExpr, found := findVarValueSpecInit(src, matchedVar)
+	if !found {
+		planning.immGlobals[v] = immGlobalEval{}
+		return nil, false
+	}
+	var val constant.Value
+	var ok bool
+	if initExpr == nil {
+		basic, isBasic := types.Unalias(matchedVar.Type()).Underlying().(*types.Basic)
+		if !isBasic {
+			planning.immGlobals[v] = immGlobalEval{}
+			return nil, false
+		}
+		switch {
+		case basic.Kind() == types.Bool:
+			val, ok = constant.MakeBool(false), true
+		case basic.Kind() == types.String:
+			val, ok = constant.MakeString(""), true
+		case basic.Info()&types.IsInteger != 0:
+			val, ok = constant.MakeInt64(0), true
+		}
+	} else {
+		val, ok = planning.evalImmutableInitExpr(initExpr, src, visiting)
+	}
+	if !ok || val == nil {
+		planning.immGlobals[v] = immGlobalEval{}
+		return nil, false
+	}
+	planning.immGlobals[v] = immGlobalEval{known: true, val: val}
+	return val, true
+}
+
+func (planning *FrontendPlanningState) evalTargetLoadAxiom(unop *ssa.UnOp) (constant.Value, bool) {
+	if unop == nil || unop.Op != token.MUL {
+		return nil, false
+	}
+	cur := unop.X
+	sawFieldAddr := false
+	for steps := 0; steps < 8 && cur != nil; steps++ {
+		switch x := cur.(type) {
+		case *ssa.FieldAddr:
+			sawFieldAddr = true
+			cur = x.X
+		case *ssa.ChangeType:
+			cur = x.X
+		case *ssa.Convert:
+			cur = x.X
+		case *ssa.Global:
+			pkgPath := ""
+			if x.Pkg != nil && x.Pkg.Pkg != nil {
+				pkgPath = x.Pkg.Pkg.Path()
+			} else if v, ok := x.Object().(*types.Var); ok && v.Pkg() != nil {
+				pkgPath = v.Pkg().Path()
+			}
+			if pkgPath == "internal/cpu" && isSCCPBoolType(unop.Type()) {
+				return constant.MakeBool(false), true
+			}
+			if !sawFieldAddr && isSCCPBoolType(unop.Type()) && x.Name() == "Enabled" && isZeroEnabledEnvPackage(pkgPath) {
+				return constant.MakeBool(false), true
+			}
+			if !sawFieldAddr {
+				if v, ok := x.Object().(*types.Var); ok && v != nil {
+					if c, ok := planning.evalImmutableScalarGlobal(v); ok {
+						return c, true
+					}
+				}
+			}
+			return nil, false
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func isPureZeroArgPredicateBody(fn *ssa.Function) bool {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return false
+	}
+	const maxInstrBudget = 512
+	count := 0
+	for _, blk := range fn.Blocks {
+		for _, inst := range blk.Instrs {
+			count++
+			if count > maxInstrBudget {
+				return false
+			}
+			switch inst.(type) {
+			case *ssa.Store, *ssa.MapUpdate, *ssa.Send, *ssa.Go, *ssa.Defer:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (planning *FrontendPlanningState) evalTargetCallAxiom(call *ssa.Call, depth int) (constant.Value, bool) {
+	if call == nil || call.Call.IsInvoke() {
+		return nil, false
+	}
+	callee := staticCallTarget(&call.Call)
+	if callee == nil || callee.Signature == nil {
+		return nil, false
+	}
+	pkgPath := SSAFunctionPackagePath(callee)
+	if mir.IsEnvTelemetryPackage(pkgPath) && callee.Signature.Results().Len() == 1 {
+		resType := types.Unalias(callee.Signature.Results().At(0).Type())
+		if isSCCPBoolType(resType) {
+			return constant.MakeBool(false), true
+		}
+		if pkgPath == "internal/godebug" {
+			if basic, ok := resType.Underlying().(*types.Basic); ok && basic.Kind() == types.String {
+				return constant.MakeString(""), true
+			}
+		}
+	}
+	const maxPredicateDepth = 3
+	if depth >= maxPredicateDepth || len(call.Call.Args) != 0 || len(callee.FreeVars) != 0 ||
+		callee.Signature.Recv() != nil || callee.Signature.Params().Len() != 0 ||
+		callee.Signature.Results().Len() != 1 || !isSCCPScalarOrStringType(callee.Signature.Results().At(0).Type()) {
+		return nil, false
+	}
+	if planning == nil {
+		return nil, false
+	}
+	if len(callee.Blocks) == 0 && planning.buildFunction != nil {
+		_ = planning.buildFunction(callee)
+	}
+	if len(callee.Blocks) == 0 {
+		if alias := planning.hydratedAliases[callee]; alias != nil && len(alias.Blocks) > 0 {
+			callee = alias
+		} else if planning.hydrate != nil {
+			if hydrated, ok := planning.hydrate(callee); ok && hydrated != nil && len(hydrated.Blocks) > 0 {
+				callee = hydrated
+			}
+		}
+	}
+	if !isPureZeroArgPredicateBody(callee) {
+		return nil, false
+	}
+	if planning.purePreds == nil {
+		planning.purePreds = make(map[*ssa.Function]purePredEval)
+	}
+	if cached, ok := planning.purePreds[callee]; ok {
+		return cached.val, cached.known
+	}
+	if planning.purePredVisiting == nil {
+		planning.purePredVisiting = make(map[*ssa.Function]bool)
+	}
+	if planning.purePredVisiting[callee] {
+		return nil, false
+	}
+	planning.purePredVisiting[callee] = true
+	defer delete(planning.purePredVisiting, callee)
+
+	blocks, lat := planning.runSCCP(callee, depth+1, false)
+	var result constant.Value
+	foundRet := false
+	for _, blk := range blocks {
+		for _, inst := range blk.Instrs {
+			ret, ok := inst.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			if len(ret.Results) != 1 {
+				planning.purePreds[callee] = purePredEval{}
+				return nil, false
+			}
+			rv := evalSCCPValue(ret.Results[0], lat)
+			if rv.state != sccpConst || rv.val == nil {
+				planning.purePreds[callee] = purePredEval{}
+				return nil, false
+			}
+			if !foundRet {
+				result = rv.val
+				foundRet = true
+			} else if !sccpConstantEqual(result, rv.val) {
+				planning.purePreds[callee] = purePredEval{}
+				return nil, false
+			}
+		}
+	}
+	if !foundRet {
+		planning.purePreds[callee] = purePredEval{}
+		return nil, false
+	}
+	planning.purePreds[callee] = purePredEval{known: true, val: result}
+	return result, true
+}
+
+func evalSCCPValue(v ssa.Value, lat map[ssa.Value]sccpVal) sccpVal {
+	if v == nil {
+		return sccpVal{state: sccpBottom}
+	}
+	switch x := v.(type) {
+	case *ssa.Const:
+		if x.Value != nil {
+			return sccpVal{state: sccpConst, val: x.Value}
+		}
+		return sccpVal{state: sccpBottom}
+	case *ssa.Parameter, *ssa.FreeVar, *ssa.Global, *ssa.Function, *ssa.Builtin:
+		return sccpVal{state: sccpBottom}
+	default:
+		if cur, ok := lat[v]; ok {
+			return cur
+		}
+		return sccpVal{state: sccpTop}
+	}
+}
+
+func (planning *FrontendPlanningState) evalTargetSSAConst(inst ssa.Instruction, lat map[ssa.Value]sccpVal, depth int) sccpVal {
+	switch x := inst.(type) {
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			if c, ok := planning.evalTargetLoadAxiom(x); ok {
+				return sccpVal{state: sccpConst, val: c}
+			}
+			return sccpVal{state: sccpBottom}
+		}
+		op := evalSCCPValue(x.X, lat)
+		if op.state != sccpConst {
+			return op
+		}
+		if c, ok := evalConstantUnOp(x.Op, op.val, x.Type()); ok {
+			return sccpVal{state: sccpConst, val: c}
+		}
+		return sccpVal{state: sccpBottom}
+	case *ssa.BinOp:
+		lx := evalSCCPValue(x.X, lat)
+		ly := evalSCCPValue(x.Y, lat)
+		if x.Op == token.LAND || x.Op == token.LOR {
+			if lx.state == sccpConst && lx.val != nil && lx.val.Kind() == constant.Bool {
+				bv := constant.BoolVal(lx.val)
+				if (x.Op == token.LAND && !bv) || (x.Op == token.LOR && bv) {
+					return lx
+				}
+			}
+			if ly.state == sccpConst && ly.val != nil && ly.val.Kind() == constant.Bool {
+				bv := constant.BoolVal(ly.val)
+				if (x.Op == token.LAND && !bv) || (x.Op == token.LOR && bv) {
+					return ly
+				}
+			}
+		}
+		if lx.state == sccpBottom || ly.state == sccpBottom {
+			return sccpVal{state: sccpBottom}
+		}
+		if lx.state == sccpTop || ly.state == sccpTop {
+			return sccpVal{state: sccpTop}
+		}
+		if c, ok := evalConstantBinOp(x.Op, lx.val, ly.val, x.Type()); ok {
+			return sccpVal{state: sccpConst, val: c}
+		}
+		return sccpVal{state: sccpBottom}
+	case *ssa.Convert:
+		op := evalSCCPValue(x.X, lat)
+		if op.state != sccpConst {
+			return op
+		}
+		if c, ok := evalConstantConvert(op.val, x.Type()); ok {
+			return sccpVal{state: sccpConst, val: c}
+		}
+		return sccpVal{state: sccpBottom}
+	case *ssa.Call:
+		if c, ok := planning.evalTargetCallAxiom(x, depth); ok {
+			return sccpVal{state: sccpConst, val: c}
+		}
+		return sccpVal{state: sccpBottom}
+	default:
+		return sccpVal{state: sccpBottom}
+	}
+}
+
+func (planning *FrontendPlanningState) runSCCP(function *ssa.Function, depth int, recordFolded bool) ([]*ssa.BasicBlock, map[ssa.Value]sccpVal) {
+	if function == nil || len(function.Blocks) == 0 {
+		return nil, nil
+	}
+	type cfgEdge struct {
+		from *ssa.BasicBlock
+		to   *ssa.BasicBlock
+	}
+	execEdges := make(map[[2]int]bool)
+	execBlocks := make(map[*ssa.BasicBlock]bool, len(function.Blocks))
+	lat := make(map[ssa.Value]sccpVal)
+	cfgWorklist := []cfgEdge{{from: nil, to: function.Blocks[0]}}
+	var ssaWorklist []ssa.Instruction
+
+	updateVal := func(v ssa.Value, next sccpVal) {
+		prev := lat[v]
+		merged := sccpMeet(prev, next)
+		if merged.state == prev.state && (merged.state != sccpConst || sccpConstantEqual(merged.val, prev.val)) {
+			return
+		}
+		lat[v] = merged
+		if refs := v.Referrers(); refs != nil {
+			for _, ref := range *refs {
+				if ref != nil && execBlocks[ref.Block()] {
+					ssaWorklist = append(ssaWorklist, ref)
+				}
+			}
+		}
+	}
+
+	visitPhi := func(phi *ssa.Phi) {
+		blk := phi.Block()
+		var acc sccpVal
+		for i, pred := range blk.Preds {
+			if i >= len(phi.Edges) || pred == nil {
+				continue
+			}
+			if !execEdges[[2]int{pred.Index, blk.Index}] {
+				continue
+			}
+			acc = sccpMeet(acc, evalSCCPValue(phi.Edges[i], lat))
+			if acc.state == sccpBottom {
+				break
+			}
+		}
+		updateVal(phi, acc)
+	}
+
+	visitInst := func(inst ssa.Instruction) {
+		switch x := inst.(type) {
+		case *ssa.Phi:
+			visitPhi(x)
+		case *ssa.If:
+			blk := x.Block()
+			if len(blk.Succs) != 2 {
+				for _, succ := range blk.Succs {
+					cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: succ})
+				}
+				return
+			}
+			if isEmptyRangeLoop(blk) {
+				cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: blk.Succs[1]})
+				return
+			}
+			cond := evalSCCPValue(x.Cond, lat)
+			if cond.state == sccpTop {
+				return
+			}
+			if cond.state == sccpConst && cond.val != nil && cond.val.Kind() == constant.Bool {
+				if constant.BoolVal(cond.val) {
+					cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: blk.Succs[0]})
+				} else {
+					cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: blk.Succs[1]})
+				}
+				return
+			}
+			cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: blk.Succs[0]})
+			cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: blk.Succs[1]})
+		case *ssa.Jump:
+			blk := x.Block()
+			for _, succ := range blk.Succs {
+				cfgWorklist = append(cfgWorklist, cfgEdge{from: blk, to: succ})
+			}
+		default:
+			if val, ok := inst.(ssa.Value); ok {
+				updateVal(val, planning.evalTargetSSAConst(inst, lat, depth))
+			}
+		}
+	}
+
+	for len(cfgWorklist) > 0 || len(ssaWorklist) > 0 {
+		for len(cfgWorklist) > 0 {
+			edge := cfgWorklist[0]
+			cfgWorklist = cfgWorklist[1:]
+			if edge.to == nil {
+				continue
+			}
+			if edge.from != nil {
+				key := [2]int{edge.from.Index, edge.to.Index}
+				if execEdges[key] {
+					continue
+				}
+				execEdges[key] = true
+			}
+			if !execBlocks[edge.to] {
+				execBlocks[edge.to] = true
+				for _, inst := range edge.to.Instrs {
+					visitInst(inst)
+				}
+			} else {
+				for _, inst := range edge.to.Instrs {
+					phi, ok := inst.(*ssa.Phi)
+					if !ok {
+						break
+					}
+					visitPhi(phi)
+				}
+			}
+		}
+		for len(ssaWorklist) > 0 {
+			inst := ssaWorklist[0]
+			ssaWorklist = ssaWorklist[1:]
+			if inst == nil || !execBlocks[inst.Block()] {
+				continue
+			}
+			visitInst(inst)
+		}
+	}
+
+	blocks := make([]*ssa.BasicBlock, 0, len(execBlocks))
+	for _, blk := range function.Blocks {
+		if !execBlocks[blk] {
+			continue
+		}
+		blocks = append(blocks, blk)
+		if recordFolded && planning != nil && len(blk.Instrs) > 0 && len(blk.Succs) == 2 {
+			if ifInst, ok := blk.Instrs[len(blk.Instrs)-1].(*ssa.If); ok {
+				if isEmptyRangeLoop(blk) {
+					if planning.foldedConds == nil {
+						planning.foldedConds = make(map[*ssa.If]bool)
+					}
+					planning.foldedConds[ifInst] = false
+					continue
+				}
+				cond := evalSCCPValue(ifInst.Cond, lat)
+				if cond.state == sccpConst && cond.val != nil && cond.val.Kind() == constant.Bool {
+					if planning.foldedConds == nil {
+						planning.foldedConds = make(map[*ssa.If]bool)
+					}
+					planning.foldedConds[ifInst] = constant.BoolVal(cond.val)
+				}
+			}
+		}
+	}
+	return blocks, lat
 }
 
 
@@ -1820,6 +3885,18 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 	}
 	if planning.blocks == nil {
 		planning.blocks = make(map[*ssa.Function][]*ssa.BasicBlock)
+	}
+	if planning.foldedConds == nil {
+		planning.foldedConds = make(map[*ssa.If]bool)
+	}
+	if planning.packageSources == nil {
+		planning.packageSources = packageSources
+	}
+	if planning.buildFunction == nil {
+		planning.buildFunction = buildFunction
+	}
+	if planning.hydrate == nil {
+		planning.hydrate = hydrate
 	}
 	planning.interfaceParamTypes = make(map[*ssa.Parameter]types.Type)
 	functions := []*ssa.Function{entry}

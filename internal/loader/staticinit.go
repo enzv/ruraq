@@ -154,6 +154,24 @@ type rodataUniqueHandleInit struct {
 
 
 
+type foldedOnceValueEntry struct {
+	kind        pureValKind
+	typ         types.Type
+	cval        constant.Value
+	bytes       []byte
+	align       int
+	elemType    types.Type
+	sliceLen    int64
+	sliceStride int64
+	strSlice    []string
+	strMap      *mir.RodataStringMapInfo
+	isNil       bool
+}
+
+type foldedOnceValueInit struct {
+	results []foldedOnceValueEntry
+}
+
 type globalInitializer struct {
 	global                *mir.Global
 	object                *types.Var
@@ -181,6 +199,7 @@ type globalInitializer struct {
 	hydratedFuncExpr      ast.Expr
 	godebugSetting        bool
 	foldedOnceFunc        bool
+	foldedOnceValue       *foldedOnceValueInit
 }
 
 
@@ -372,30 +391,63 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, module *mir.Module, packageModif
 			return nil, globalSourceErrorIR(sources, global, message)
 		}
 	}
+	liveByPackage := make(map[*types.Package]map[*types.Var]bool, len(usedByPackage))
+	for pkg, vars := range usedByPackage {
+		cp := make(map[*types.Var]bool, len(vars))
+		for v := range vars {
+			cp[v] = true
+		}
+		liveByPackage[pkg] = cp
+	}
 	var pending []*types.Package
+	inQueue := make(map[*types.Package]bool, len(neededPackages))
 	for pkg := range neededPackages {
 		pending = append(pending, pkg)
+		inQueue[pkg] = true
 	}
 	visitedPackages := make(map[*types.Package]bool)
 	for len(pending) != 0 {
 		pkg := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if visitedPackages[pkg] {
-			continue
-		}
-		visitedPackages[pkg] = true
+		delete(inQueue, pkg)
 		source := sources[pkg]
 		if source == nil {
+			visitedPackages[pkg] = true
 			continue
 		}
-		for _, dependency := range packageGlobalInitializationDependencies(source) {
-			if !neededPackages[dependency] {
-				neededPackages[dependency] = true
+		var liveVars map[*types.Var]bool
+		if pkg != root.Types {
+			liveVars = liveByPackage[pkg]
+			if liveVars == nil {
+				liveVars = map[*types.Var]bool{}
 			}
-			pending = append(pending, dependency)
+		}
+		depVars := packageGlobalInitDepVars(source, liveVars)
+		visitedPackages[pkg] = true
+		for depPkg, vars := range depVars {
+			added := false
+			if !neededPackages[depPkg] {
+				neededPackages[depPkg] = true
+				added = true
+			}
+			if depPkg != root.Types {
+				if liveByPackage[depPkg] == nil {
+					liveByPackage[depPkg] = make(map[*types.Var]bool, len(vars))
+				}
+				for v := range vars {
+					if !liveByPackage[depPkg][v] {
+						liveByPackage[depPkg][v] = true
+						added = true
+					}
+				}
+			}
+			if (added || !visitedPackages[depPkg]) && !inQueue[depPkg] {
+				pending = append(pending, depPkg)
+				inQueue[depPkg] = true
+			}
 		}
 	}
-	orderedPackages := orderedGlobalInitializationPackages(root.Types, neededPackages, sources)
+	orderedPackages := orderedGlobalInitializationPackages(root.Types, neededPackages, sources, liveByPackage)
 	shared := newInitSharedState(sources)
 	initPlans := make(map[*types.Package]*initPlan, len(orderedPackages))
 	for _, pkg := range orderedPackages {
@@ -405,7 +457,10 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, module *mir.Module, packageModif
 		}
 		var initFilter map[*types.Var]bool
 		if pkg != root.Types {
-			initFilter = usedByPackage[pkg]
+			initFilter = liveByPackage[pkg]
+			if initFilter == nil {
+				initFilter = map[*types.Var]bool{}
+			}
 		}
 		initPlans[pkg] = planPackageInitializersWithState(source, shared, initFilter)
 	}
@@ -547,11 +602,24 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, module *mir.Module, packageModif
 			isUniqueHandle = isUniqueHandle && !modified[irGlobal]
 			isGodebug := isGodebugSettingPtrType(object.Type()) && !modified[irGlobal]
 			isOnceFunc := isSyncOnceFuncType(object.Type()) && !modified[irGlobal]
+			isOnceValue := initPlan.foldedOnceValues[object] != nil && !modified[irGlobal]
 			isHydratedFunc := isHydratedFuncGlobalType(object.Type()) && !modified[irGlobal] && initPlan.hydratedFuncGlobals[object] != nil
-			if hooks.isMapDescriptor(irGlobal, ruraqPackagePath) || (!isROStringMap && hooks.isMapDescriptorObject(object, source, ruraqPackagePath)) || mir.IsChannelType(object.Type()) || mir.IsErrorType(object.Type()) || mir.IsNetipType(object.Type()) || (!mir.IsMemoryType(object.Type()) && !isROSlice && !isROStringSlice && !isROStructPtr && !isROStructPtrSlice && !isROStructVal && !isROStringMap && !isROMemPtr && !isUniqueHandle && !isGodebug && !isOnceFunc && !isHydratedFunc) {
+			if hooks.isMapDescriptor(irGlobal, ruraqPackagePath) || (!isROStringMap && hooks.isMapDescriptorObject(object, source, ruraqPackagePath)) || mir.IsChannelType(object.Type()) || mir.IsErrorType(object.Type()) || mir.IsNetipType(object.Type()) || (!mir.IsMemoryType(object.Type()) && !isROSlice && !isROStringSlice && !isROStructPtr && !isROStructPtrSlice && !isROStructVal && !isROStringMap && !isROMemPtr && !isUniqueHandle && !isGodebug && !isOnceFunc && !isOnceValue && !isHydratedFunc) {
 				continue
 			}
 			if _, isSentinel := SentinelErrorCodeObject(object, ruraqPackagePath); isSentinel && !modified[irGlobal] {
+				continue
+			}
+			if isOnceValue {
+				if !layout.IsUsed(irGlobal) {
+					continue
+				}
+				initializers = append(initializers, globalInitializer{
+					global:                irGlobal,
+					object:                object,
+					explicitlyInitialized: true,
+					foldedOnceValue:       initPlan.foldedOnceValues[object],
+				})
 				continue
 			}
 			if isHydratedFunc {
@@ -1015,6 +1083,192 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, module *mir.Module, packageModif
 		if item.foldedOnceFunc {
 			layout.FoldedOnceFuncsIR[item.global] = true
 			layout.SetAddress(item.global, mir.GlobalAddress{})
+			continue
+		}
+		if item.foldedOnceValue != nil {
+			internBlob := func(raw []byte, al int) int64 {
+				if len(raw) == 0 {
+					return 0
+				}
+				al = max(1, al)
+				key := mir.RodataKey{Align: al, Data: string(raw)}
+				off, exists := rodataDedup[key]
+				if !exists {
+					rodata = append(rodata, make([]byte, alignTo(len(rodata), al)-len(rodata))...)
+					off = int64(len(rodata))
+					rodata = append(rodata, raw...)
+					rodataAlign = max(rodataAlign, al)
+					rodataDedup[key] = off
+				}
+				return off
+			}
+			results := make([]mir.FoldedOnceValueResult, len(item.foldedOnceValue.results))
+			usesRodata := false
+			for i, entry := range item.foldedOnceValue.results {
+				switch {
+				case entry.kind == pureValNil:
+					results[i] = mir.FoldedOnceValueResult{
+						Kind:  mir.FoldedOnceValueNil,
+						Type:  entry.typ,
+						IsNil: true,
+					}
+				case entry.kind == pureValScalar && mir.IsStringType(entry.typ):
+					se := internRodataString(string(entry.bytes), &rodata, &rodataAlign, rodataDedup)
+					usesRodata = true
+					results[i] = mir.FoldedOnceValueResult{
+						Kind:   mir.FoldedOnceValueString,
+						Type:   entry.typ,
+						String: se,
+						Align:  1,
+					}
+				case entry.kind == pureValScalar:
+					var bits uint64
+					for bi, bv := range entry.bytes {
+						bits |= uint64(bv) << (8 * uint(bi))
+					}
+					results[i] = mir.FoldedOnceValueResult{
+						Kind:       mir.FoldedOnceValueScalar,
+						Type:       entry.typ,
+						Scalar:     entry.cval,
+						ScalarBits: bits,
+						Align:      max(1, entry.align),
+					}
+				case entry.kind == pureValMem:
+					al := max(1, entry.align)
+					var off int64
+					if len(entry.bytes) > 0 {
+						off = internBlob(entry.bytes, al)
+						usesRodata = true
+					}
+					results[i] = mir.FoldedOnceValueResult{
+						Kind:  mir.FoldedOnceValueMem,
+						Type:  entry.typ,
+						Align: al,
+						Mem: mir.RodataMemFieldInfo{
+							Type:   entry.typ,
+							Offset: off,
+							Size:   int64(len(entry.bytes)),
+							Raw:    append([]byte(nil), entry.bytes...),
+						},
+					}
+				case entry.kind == pureValPtr:
+					al := max(1, entry.align)
+					if entry.isNil {
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:  mir.FoldedOnceValuePtr,
+							Type:  entry.typ,
+							IsNil: true,
+							Align: al,
+							Mem:   mir.RodataMemFieldInfo{Type: entry.elemType},
+						}
+					} else {
+						off := internBlob(entry.bytes, al)
+						usesRodata = true
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:  mir.FoldedOnceValuePtr,
+							Type:  entry.typ,
+							Align: al,
+							Mem: mir.RodataMemFieldInfo{
+								Type:   entry.elemType,
+								Offset: off,
+								Size:   int64(len(entry.bytes)),
+								Raw:    append([]byte(nil), entry.bytes...),
+							},
+						}
+					}
+				case entry.kind == pureValSlice:
+					al := max(1, entry.align)
+					if entry.isNil {
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:  mir.FoldedOnceValueSlice,
+							Type:  entry.typ,
+							IsNil: true,
+							Align: al,
+							Slice: mir.RodataSliceInfo{
+								ElemType: entry.elemType,
+								Length:   0,
+								Stride:   entry.sliceStride,
+								Align:    al,
+							},
+						}
+					} else {
+						off := internBlob(entry.bytes, al)
+						usesRodata = true
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:  mir.FoldedOnceValueSlice,
+							Type:  entry.typ,
+							Align: al,
+							Slice: mir.RodataSliceInfo{
+								ElemType: entry.elemType,
+								Length:   entry.sliceLen,
+								Stride:   entry.sliceStride,
+								Align:    al,
+								Offset:   off,
+								Raw:      append([]byte(nil), entry.bytes...),
+							},
+						}
+					}
+				case entry.kind == pureValStringSlice:
+					if entry.isNil {
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:  mir.FoldedOnceValueStringSlice,
+							Type:  entry.typ,
+							IsNil: true,
+							StringSlice: mir.RodataStringSliceInfo{
+								ElemType: types.Typ[types.String],
+							},
+						}
+					} else {
+						elems := make([]mir.RodataStringEntry, len(entry.strSlice))
+						for j, s := range entry.strSlice {
+							elems[j] = internRodataString(s, &rodata, &rodataAlign, rodataDedup)
+						}
+						usesRodata = true
+						results[i] = mir.FoldedOnceValueResult{
+							Kind: mir.FoldedOnceValueStringSlice,
+							Type: entry.typ,
+							StringSlice: mir.RodataStringSliceInfo{
+								ElemType: types.Typ[types.String],
+								Elems:    elems,
+							},
+						}
+					}
+				case entry.kind == pureValStringMap:
+					if entry.isNil || entry.strMap == nil {
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:  mir.FoldedOnceValueStringMap,
+							Type:  entry.typ,
+							IsNil: true,
+						}
+					} else {
+						sm := *entry.strMap
+						if mir.IsStringType(sm.ValType) {
+							entries := make([]mir.RodataStringMapEntry, len(sm.Entries))
+							for j, e := range sm.Entries {
+								se := internRodataString(e.StrValue, &rodata, &rodataAlign, rodataDedup)
+								e.StrOffset = se.Offset
+								entries[j] = e
+							}
+							sm.Entries = entries
+							usesRodata = true
+						}
+						results[i] = mir.FoldedOnceValueResult{
+							Kind:      mir.FoldedOnceValueStringMap,
+							Type:      entry.typ,
+							StringMap: sm,
+						}
+					}
+				}
+			}
+			layout.FoldedOnceValuesIR[item.global] = mir.FoldedOnceValueInfo{Results: results}
+			if usesRodata {
+				if len(rodata) == 0 {
+					rodata = append(rodata, 0)
+				}
+				layout.SetAddress(item.global, mir.GlobalAddress{Section: ".rodata"})
+			} else {
+				layout.SetAddress(item.global, mir.GlobalAddress{})
+			}
 			continue
 		}
 		if item.stringMapInit != nil {
@@ -2509,7 +2763,7 @@ func addrHasWriteUserIR(functions []*mir.Func, fn *mir.Func, addrID mir.ValueID,
 	return false
 }
 
-func orderedGlobalInitializationPackages(root *types.Package, needed map[*types.Package]bool, sources SourcePackageMap) []*types.Package {
+func orderedGlobalInitializationPackages(root *types.Package, needed map[*types.Package]bool, sources SourcePackageMap, liveByPackage map[*types.Package]map[*types.Var]bool) []*types.Package {
 	packages := make([]*types.Package, 0, len(needed))
 	for pkg := range needed {
 		packages = append(packages, pkg)
@@ -2533,7 +2787,14 @@ func orderedGlobalInitializationPackages(root *types.Package, needed map[*types.
 		}
 		state[pkg] = 1
 		if source := sources[pkg]; source != nil {
-			for _, dependency := range packageGlobalInitializationDependencies(source) {
+			var liveVars map[*types.Var]bool
+			if pkg != root {
+				liveVars = liveByPackage[pkg]
+				if liveVars == nil {
+					liveVars = map[*types.Var]bool{}
+				}
+			}
+			for _, dependency := range packageGlobalInitializationDependencies(source, liveVars) {
 				visit(dependency)
 			}
 		}
@@ -2569,30 +2830,34 @@ func allZero(data []byte) bool {
 
 
 type initSharedState struct {
-	sources         SourcePackageMap
-	constants       map[*types.Var]constant.Value
-	sliceValues     map[*types.Var][]byte
-	sliceLengths    map[*types.Var]int64
-	structPtrs      map[*types.Var]*rodataStructPtrInit
-	structPtrSlices map[*types.Var][]*rodataStructPtrInit
-	stringSlices    map[*types.Var][]string
-	structVals      map[*types.Var]*rodataStructValInit
-	ptrAllocs       map[*types.Var]*rodataPtrAlloc
-	uniqueHandles   map[*types.Var]*rodataUniqueHandleInit
+	sources          SourcePackageMap
+	constants        map[*types.Var]constant.Value
+	sliceValues      map[*types.Var][]byte
+	sliceLengths     map[*types.Var]int64
+	structPtrs       map[*types.Var]*rodataStructPtrInit
+	structPtrSlices  map[*types.Var][]*rodataStructPtrInit
+	stringSlices     map[*types.Var][]string
+	stringArrays     map[*types.Var][]string
+	structVals       map[*types.Var]*rodataStructValInit
+	ptrAllocs        map[*types.Var]*rodataPtrAlloc
+	uniqueHandles    map[*types.Var]*rodataUniqueHandleInit
+	foldedOnceValues map[*types.Var]*foldedOnceValueInit
 }
 
 func newInitSharedState(sources SourcePackageMap) *initSharedState {
 	return &initSharedState{
-		sources:         sources,
-		constants:       make(map[*types.Var]constant.Value),
-		sliceValues:     make(map[*types.Var][]byte),
-		sliceLengths:    make(map[*types.Var]int64),
-		structPtrs:      make(map[*types.Var]*rodataStructPtrInit),
-		structPtrSlices: make(map[*types.Var][]*rodataStructPtrInit),
-		stringSlices:    make(map[*types.Var][]string),
-		structVals:      make(map[*types.Var]*rodataStructValInit),
-		ptrAllocs:       make(map[*types.Var]*rodataPtrAlloc),
-		uniqueHandles:   make(map[*types.Var]*rodataUniqueHandleInit),
+		sources:          sources,
+		constants:        make(map[*types.Var]constant.Value),
+		sliceValues:      make(map[*types.Var][]byte),
+		sliceLengths:     make(map[*types.Var]int64),
+		structPtrs:       make(map[*types.Var]*rodataStructPtrInit),
+		structPtrSlices:  make(map[*types.Var][]*rodataStructPtrInit),
+		stringSlices:     make(map[*types.Var][]string),
+		stringArrays:     make(map[*types.Var][]string),
+		structVals:       make(map[*types.Var]*rodataStructValInit),
+		ptrAllocs:        make(map[*types.Var]*rodataPtrAlloc),
+		uniqueHandles:    make(map[*types.Var]*rodataUniqueHandleInit),
+		foldedOnceValues: make(map[*types.Var]*foldedOnceValueInit),
 	}
 }
 
@@ -2616,6 +2881,7 @@ type initPlan struct {
 	godebugSettings     map[*types.Var]bool
 	foldedSyncOnce      map[*types.Var]bool
 	foldedOnceFuncs     map[*types.Var]bool
+	foldedOnceValues    map[*types.Var]*foldedOnceValueInit
 	unsupported         map[*types.Var]string
 	constants           map[*types.Var]constant.Value
 	order               []*types.Var
@@ -2645,6 +2911,7 @@ func planPackageInitializersWithState(source *SourcePackage, shared *initSharedS
 		godebugSettings:     make(map[*types.Var]bool),
 		foldedSyncOnce:      make(map[*types.Var]bool),
 		foldedOnceFuncs:     make(map[*types.Var]bool),
+		foldedOnceValues:    make(map[*types.Var]*foldedOnceValueInit),
 		unsupported:         make(map[*types.Var]string),
 		constants:           shared.constants,
 	}
@@ -2687,49 +2954,280 @@ func planPackageInitializersWithState(source *SourcePackage, shared *initSharedS
 	return plan
 }
 
-func initFuncWritesUsedVar(body *ast.BlockStmt, info *types.Info, usedVars map[*types.Var]bool) bool {
-	if body == nil || info == nil || len(usedVars) == 0 {
+func isEnvTelemetryPkg(pkgPath string) bool {
+	switch pkgPath {
+	case "internal/godebug",
+		"internal/race",
+		"internal/asan",
+		"internal/msan",
+		"crypto/internal/fips140":
+		return true
+	default:
 		return false
 	}
-	writes := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if writes {
-			return false
-		}
-		switch s := n.(type) {
-		case *ast.AssignStmt:
-			for _, lhs := range s.Lhs {
-				if id, ok := rootIdentOfExpr(lhs); ok {
-					if v, ok := info.Uses[id].(*types.Var); ok && usedVars[v] {
-						writes = true
-						return false
-					}
-				}
-			}
-		case *ast.IncDecStmt:
-			if id, ok := rootIdentOfExpr(s.X); ok {
-				if v, ok := info.Uses[id].(*types.Var); ok && usedVars[v] {
-					writes = true
-					return false
-				}
-			}
-		}
-		return true
-	})
-	return writes
 }
 
-func rootIdentOfExpr(expr ast.Expr) (*ast.Ident, bool) {
+func isDisabledRuntimeFeaturePkg(pkgPath string) bool {
+	switch pkgPath {
+	case "internal/race",
+		"internal/asan",
+		"internal/msan",
+		"crypto/internal/fips140":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTargetAxiomPkg(pkgPath string) bool {
+	return pkgPath == "internal/cpu" || isEnvTelemetryPkg(pkgPath)
+}
+
+func isRootedInInternalCPU(expr ast.Expr, info *types.Info) bool {
+	if expr == nil || info == nil {
+		return false
+	}
 	for expr != nil {
 		expr = unparen(expr)
 		switch e := expr.(type) {
 		case *ast.Ident:
-			return e, true
+			if obj := info.Uses[e]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "internal/cpu" {
+				return true
+			}
+			return false
+		case *ast.SelectorExpr:
+			if obj := info.Uses[e.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "internal/cpu" {
+				return true
+			}
+			if baseTyp := info.TypeOf(e.X); baseTyp != nil {
+				t := types.Unalias(baseTyp)
+				if ptr, ok := t.(*types.Pointer); ok {
+					t = types.Unalias(ptr.Elem())
+				}
+				if named, ok := t.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "internal/cpu" {
+					return true
+				}
+			}
+			expr = e.X
 		case *ast.IndexExpr:
 			expr = e.X
-		case *ast.SelectorExpr:
+		case *ast.StarExpr:
 			expr = e.X
-		case *ast.SliceExpr:
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isDisabledFeatureEnabledVar(obj *types.Var) bool {
+	return obj != nil && !obj.IsField() && obj.Pkg() != nil &&
+		isDisabledRuntimeFeaturePkg(obj.Pkg().Path()) &&
+		obj.Name() == "Enabled" && mir.IsBool(obj.Type())
+}
+
+func isPackageLocalVar(v *types.Var, pkg *types.Package) bool {
+	return v != nil && pkg != nil && !v.IsField() && v.Pkg() == pkg && v.Parent() == pkg.Scope()
+}
+
+func isRefType(typ types.Type) bool {
+	return isRefTypeSeen(typ, make(map[types.Type]bool))
+}
+
+func isRefTypeSeen(typ types.Type, seen map[types.Type]bool) bool {
+	if typ == nil {
+		return false
+	}
+	u := types.Unalias(typ)
+	if seen[u] {
+		return false
+	}
+	seen[u] = true
+	switch t := u.Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Interface, *types.Signature:
+		return true
+	case *types.Basic:
+		return t.Kind() == types.UnsafePointer
+	case *types.Array:
+		return t.Len() > 0 && isRefTypeSeen(t.Elem(), seen)
+	case *types.Struct:
+		for i := 0; i < t.NumFields(); i++ {
+			if isRefTypeSeen(t.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func collectLocalFuncDecls(source *SourcePackage) map[*types.Func]*ast.FuncDecl {
+	funcs := make(map[*types.Func]*ast.FuncDecl)
+	if source == nil || source.TypesInfo == nil {
+		return funcs
+	}
+	for _, file := range source.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || fd.Name == nil {
+				continue
+			}
+			if fnObj, ok := source.TypesInfo.Defs[fd.Name].(*types.Func); ok {
+				funcs[fnObj] = fd
+			}
+		}
+	}
+	return funcs
+}
+
+func collectInitFuncDecls(source *SourcePackage) []*ast.FuncDecl {
+	if source == nil {
+		return nil
+	}
+	var inits []*ast.FuncDecl
+	for _, file := range orderedPackageSyntax(source) {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if ok && fd.Recv == nil && fd.Name != nil && fd.Name.Name == "init" && fd.Body != nil {
+				inits = append(inits, fd)
+			}
+		}
+	}
+	return inits
+}
+
+func resolveCalledFunc(call *ast.CallExpr, info *types.Info) (*types.Func, bool) {
+	if call == nil || info == nil {
+		return nil, false
+	}
+	fun := unparen(call.Fun)
+	switch f := fun.(type) {
+	case *ast.IndexExpr:
+		fun = unparen(f.X)
+	case *ast.IndexListExpr:
+		fun = unparen(f.X)
+	}
+	switch f := fun.(type) {
+	case *ast.Ident:
+		fn, ok := info.Uses[f].(*types.Func)
+		return fn, ok
+	case *ast.SelectorExpr:
+		fn, ok := info.Uses[f.Sel].(*types.Func)
+		return fn, ok
+	default:
+		return nil, false
+	}
+}
+
+func isBuiltinCall(call *ast.CallExpr, info *types.Info) (string, bool) {
+	if call == nil || info == nil {
+		return "", false
+	}
+	id, ok := unparen(call.Fun).(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	b, ok := info.Uses[id].(*types.Builtin)
+	if !ok {
+		return "", false
+	}
+	return b.Name(), true
+}
+
+func isTypeConversionCall(call *ast.CallExpr, info *types.Info) bool {
+	if call == nil || info == nil {
+		return false
+	}
+	tv, ok := info.Types[call.Fun]
+	return ok && tv.IsType()
+}
+
+type varOriginInfo struct {
+	hasUnknownOrigin map[*types.Var]bool
+	pointsTo         map[*types.Var]map[*types.Var]bool
+}
+
+func (vo *varOriginInfo) addPointsTo(dst, target *types.Var) {
+	if dst == nil || target == nil {
+		return
+	}
+	if vo.pointsTo[dst] == nil {
+		vo.pointsTo[dst] = make(map[*types.Var]bool)
+	}
+	vo.pointsTo[dst][target] = true
+}
+
+func isFreshAllocExpr(expr ast.Expr, info *types.Info) bool {
+	if expr == nil || info == nil {
+		return false
+	}
+	expr = unparen(expr)
+	if tv, ok := info.Types[expr]; ok && tv.Value != nil {
+		return true
+	}
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		return true
+	case *ast.Ident:
+		return e.Name == "nil" && info.Uses[e] == types.Universe.Lookup("nil")
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			_, isLit := unparen(e.X).(*ast.CompositeLit)
+			return isLit
+		}
+		return false
+	case *ast.CallExpr:
+		if name, ok := isBuiltinCall(e, info); ok {
+			return name == "make" || name == "new"
+		}
+		if isTypeConversionCall(e, info) && len(e.Args) == 1 {
+			if tv := info.Types[e.Fun]; tv.IsType() {
+				if sl, ok := types.Unalias(tv.Type).Underlying().(*types.Slice); ok && isByteType(sl.Elem()) {
+					if argTyp := info.TypeOf(e.Args[0]); argTyp != nil && mir.IsStringType(argTyp) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// directValueRootVar walks value-only projections (struct fields and fixed
+// arrays, no pointer/slice/map indirection) to find the rooted *types.Var.
+func directValueRootVar(expr ast.Expr, info *types.Info) (*types.Var, bool) {
+	for expr != nil {
+		expr = unparen(expr)
+		switch e := expr.(type) {
+		case *ast.Ident:
+			v, ok := info.Uses[e].(*types.Var)
+			if !ok {
+				v, ok = info.Defs[e].(*types.Var)
+			}
+			return v, ok
+		case *ast.SelectorExpr:
+			if v, ok := info.Uses[e.Sel].(*types.Var); ok && !v.IsField() {
+				return v, true
+			}
+			baseTyp := info.TypeOf(e.X)
+			if baseTyp == nil {
+				return nil, false
+			}
+			if _, isPtr := types.Unalias(baseTyp).Underlying().(*types.Pointer); isPtr {
+				return nil, false
+			}
+			expr = e.X
+		case *ast.IndexExpr:
+			baseTyp := info.TypeOf(e.X)
+			if baseTyp == nil {
+				return nil, false
+			}
+			if _, isArr := types.Unalias(baseTyp).Underlying().(*types.Array); !isArr {
+				return nil, false
+			}
 			expr = e.X
 		default:
 			return nil, false
@@ -2738,25 +3236,881 @@ func rootIdentOfExpr(expr ast.Expr) (*ast.Ident, bool) {
 	return nil, false
 }
 
-func planInitFunctions(plan *initPlan, source *SourcePackage, usedVars map[*types.Var]bool) {
-	for _, file := range orderedPackageSyntax(source) {
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Recv != nil || function.Name.Name != "init" || function.Body == nil {
-				continue
+func singleAddressOrSliceTarget(expr ast.Expr, info *types.Info) (*types.Var, bool) {
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			return directValueRootVar(e.X, info)
+		}
+	case *ast.SliceExpr:
+		if baseTyp := info.TypeOf(e.X); baseTyp != nil {
+			if _, isArr := types.Unalias(baseTyp).Underlying().(*types.Array); isArr {
+				return directValueRootVar(e.X, info)
 			}
-			if usedVars != nil && !initFuncWritesUsedVar(function.Body, source.TypesInfo, usedVars) {
-				continue
+		}
+		return lookupVarRef(e.X, info)
+	}
+	return nil, false
+}
+
+func collectVarOrigins(source *SourcePackage, localFuncs map[*types.Func]*ast.FuncDecl, initFuncs []*ast.FuncDecl) *varOriginInfo {
+	vo := &varOriginInfo{
+		hasUnknownOrigin: make(map[*types.Var]bool),
+		pointsTo:         make(map[*types.Var]map[*types.Var]bool),
+	}
+	if source == nil || source.TypesInfo == nil {
+		return vo
+	}
+	info := source.TypesInfo
+	recordAssign := func(v *types.Var, rhs ast.Expr) {
+		if v == nil || !isRefType(v.Type()) {
+			return
+		}
+		if rhs == nil {
+			vo.hasUnknownOrigin[v] = true
+			return
+		}
+		if isFreshAllocExpr(rhs, info) {
+			return
+		}
+		if target, ok := singleAddressOrSliceTarget(rhs, info); ok {
+			vo.addPointsTo(v, target)
+			return
+		}
+		if srcVar, ok := lookupVarRef(rhs, info); ok {
+			vo.addPointsTo(v, srcVar)
+			return
+		}
+		vo.hasUnknownOrigin[v] = true
+	}
+	for _, initEntry := range source.TypesInfo.InitOrder {
+		if len(initEntry.Lhs) == 1 {
+			recordAssign(initEntry.Lhs[0], initEntry.Rhs)
+		} else {
+			for _, v := range initEntry.Lhs {
+				recordAssign(v, nil)
 			}
-			for _, statement := range function.Body.List {
-				if err := applyInitStatement(plan, statement, source); err != nil {
-					plan.unsupportedInit = err.Error()
-					plan.unsupportedInitPos = statement.Pos()
+		}
+	}
+	inspectNode := func(root ast.Node) {
+		ast.Inspect(root, func(n ast.Node) bool {
+			switch s := n.(type) {
+			case *ast.ValueSpec:
+				for i, name := range s.Names {
+					v, ok := info.Defs[name].(*types.Var)
+					if !ok || !isRefType(v.Type()) {
+						continue
+					}
+					if len(s.Values) == 0 {
+						continue
+					}
+					if len(s.Values) == len(s.Names) {
+						recordAssign(v, s.Values[i])
+					} else {
+						recordAssign(v, nil)
+					}
+				}
+			case *ast.AssignStmt:
+				for i, lhs := range s.Lhs {
+					id, ok := unparen(lhs).(*ast.Ident)
+					if !ok || id.Name == "_" {
+						continue
+					}
+					v, ok := info.Defs[id].(*types.Var)
+					if !ok {
+						v, ok = info.Uses[id].(*types.Var)
+					}
+					if !ok || !isRefType(v.Type()) {
+						continue
+					}
+					if len(s.Rhs) == len(s.Lhs) {
+						recordAssign(v, s.Rhs[i])
+					} else {
+						recordAssign(v, nil)
+					}
+				}
+			case *ast.RangeStmt:
+				for _, target := range []ast.Expr{s.Key, s.Value} {
+					if id, ok := unparen(target).(*ast.Ident); ok && id.Name != "_" {
+						v, ok := info.Defs[id].(*types.Var)
+						if !ok {
+							v, ok = info.Uses[id].(*types.Var)
+						}
+						if ok && isRefType(v.Type()) {
+							vo.hasUnknownOrigin[v] = true
+						}
+					}
+				}
+			case *ast.UnaryExpr:
+				if s.Op == token.AND {
+					if id, ok := unparen(s.X).(*ast.Ident); ok {
+						if v, ok := info.Uses[id].(*types.Var); ok && isRefType(v.Type()) {
+							vo.hasUnknownOrigin[v] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	for _, fn := range initFuncs {
+		inspectNode(fn.Body)
+	}
+	for _, fd := range localFuncs {
+		if fd.Type != nil && fd.Type.Params != nil {
+			for _, field := range fd.Type.Params.List {
+				for _, name := range field.Names {
+					if v, ok := info.Defs[name].(*types.Var); ok && isRefType(v.Type()) {
+						vo.hasUnknownOrigin[v] = true
+					}
+				}
+			}
+		}
+		if fd.Recv != nil {
+			for _, field := range fd.Recv.List {
+				for _, name := range field.Names {
+					if v, ok := info.Defs[name].(*types.Var); ok && isRefType(v.Type()) {
+						vo.hasUnknownOrigin[v] = true
+					}
+				}
+			}
+		}
+		inspectNode(fd.Body)
+	}
+	return vo
+}
+
+type initSliceResult struct {
+	relevant      map[*types.Var]bool
+	keptInitOrder []bool
+	initFuncs     []*ast.FuncDecl
+	keptStmts     [][]bool
+	localFuncs    map[*types.Func]*ast.FuncDecl
+}
+
+func stmtContainsTopLevelReturn(stmt ast.Stmt) bool {
+	hasRet := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if hasRet {
+			return false
+		}
+		switch n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			hasRet = true
+			return false
+		}
+		return true
+	})
+	return hasRet
+}
+
+type stmtEffect struct {
+	writtenPkg   map[*types.Var]bool
+	writtenLocal map[*types.Var]bool
+	readPkg      map[*types.Var]bool
+	readLocal    map[*types.Var]bool
+	failClosed   bool
+}
+
+func exprDerivedFromSet(expr ast.Expr, info *types.Info, relevant, relevantLocals, mayAlias map[*types.Var]bool) bool {
+	if expr == nil || info == nil {
+		return false
+	}
+	derived := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if derived {
+			return false
+		}
+		switch e := n.(type) {
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				if exprMentionsAnyVar(e.X, info, relevant, relevantLocals, mayAlias) {
+					derived = true
+					return false
+				}
+			}
+		case *ast.SliceExpr:
+			if exprMentionsAnyVar(e.X, info, relevant, relevantLocals, mayAlias) {
+				derived = true
+				return false
+			}
+		case *ast.Ident:
+			if v, ok := info.Uses[e].(*types.Var); ok && !v.IsField() {
+				if mayAlias[v] || ((relevant[v] || relevantLocals[v]) && isRefType(v.Type())) {
+					derived = true
+					return false
+				}
+			}
+		case *ast.SelectorExpr:
+			if v, ok := info.Uses[e.Sel].(*types.Var); ok && !v.IsField() {
+				if mayAlias[v] || ((relevant[v] || relevantLocals[v]) && isRefType(v.Type())) {
+					derived = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return derived
+}
+
+func exprMentionsAnyVar(expr ast.Expr, info *types.Info, relevant, relevantLocals, mayAlias map[*types.Var]bool) bool {
+	if expr == nil || info == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch e := n.(type) {
+		case *ast.Ident:
+			if v, ok := info.Uses[e].(*types.Var); ok && !v.IsField() {
+				if relevant[v] || relevantLocals[v] || mayAlias[v] {
+					found = true
+					return false
+				}
+			}
+		case *ast.SelectorExpr:
+			if v, ok := info.Uses[e.Sel].(*types.Var); ok && !v.IsField() {
+				if relevant[v] || relevantLocals[v] || mayAlias[v] {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func paramVarsOfDecl(fd *ast.FuncDecl, info *types.Info) []*types.Var {
+	if fd == nil || fd.Type == nil || fd.Type.Params == nil || info == nil {
+		return nil
+	}
+	var params []*types.Var
+	for _, field := range fd.Type.Params.List {
+		if len(field.Names) == 0 {
+			params = append(params, nil)
+			continue
+		}
+		for _, name := range field.Names {
+			v, _ := info.Defs[name].(*types.Var)
+			params = append(params, v)
+		}
+	}
+	return params
+}
+
+type effectVisitState struct {
+	active map[*types.Func]bool
+	visits map[*types.Func]int
+}
+
+func newEffectVisitState() *effectVisitState {
+	return &effectVisitState{
+		active: make(map[*types.Func]bool),
+		visits: make(map[*types.Func]int),
+	}
+}
+
+func analyzeNodeEffects(
+	node ast.Node,
+	source *SourcePackage,
+	localFuncs map[*types.Func]*ast.FuncDecl,
+	origins *varOriginInfo,
+	relevant map[*types.Var]bool,
+	relevantLocals map[*types.Var]bool,
+	mayAlias map[*types.Var]bool,
+	paramBinding map[*types.Var]ast.Expr,
+	visitState *effectVisitState,
+	eff *stmtEffect,
+) {
+	if node == nil || source == nil || source.TypesInfo == nil {
+		return
+	}
+	info := source.TypesInfo
+	pkg := source.Types
+
+	recordWriteVar := func(v *types.Var) {
+		if v == nil || v.IsField() {
+			return
+		}
+		if isPackageLocalVar(v, pkg) {
+			eff.writtenPkg[v] = true
+		} else if v.Pkg() == pkg {
+			eff.writtenLocal[v] = true
+		}
+	}
+
+	recordReadVar := func(v *types.Var) {
+		if v == nil || v.IsField() {
+			return
+		}
+		if isPackageLocalVar(v, pkg) {
+			eff.readPkg[v] = true
+		} else if v.Pkg() == pkg {
+			eff.readLocal[v] = true
+		}
+	}
+
+	var checkIndirectBase func(base ast.Expr)
+	checkIndirectBase = func(base ast.Expr) {
+		base = unparen(base)
+		if base == nil {
+			eff.failClosed = true
+			return
+		}
+		switch b := base.(type) {
+		case *ast.UnaryExpr:
+			if b.Op == token.AND {
+				if rootVar, ok := directValueRootVar(b.X, info); ok && rootVar != nil {
+					recordWriteVar(rootVar)
+					if mayAlias[rootVar] {
+						eff.failClosed = true
+					}
 					return
+				}
+			}
+			eff.failClosed = true
+		case *ast.SliceExpr:
+			if baseTyp := info.TypeOf(b.X); baseTyp != nil {
+				if _, isArr := types.Unalias(baseTyp).Underlying().(*types.Array); isArr {
+					if rootVar, ok := directValueRootVar(b.X, info); ok && rootVar != nil {
+						recordWriteVar(rootVar)
+						if mayAlias[rootVar] {
+							eff.failClosed = true
+						}
+						return
+					}
+				}
+			}
+			checkIndirectBase(b.X)
+		case *ast.Ident:
+			v, ok := info.Uses[b].(*types.Var)
+			if !ok {
+				eff.failClosed = true
+				return
+			}
+			if boundArg, isParam := paramBinding[v]; isParam {
+				checkIndirectBase(boundArg)
+				return
+			}
+			if relevant[v] || relevantLocals[v] {
+				recordWriteVar(v)
+				return
+			}
+			if mayAlias[v] || origins.hasUnknownOrigin[v] {
+				eff.failClosed = true
+				return
+			}
+			for target := range origins.pointsTo[v] {
+				if relevant[target] || relevantLocals[target] || mayAlias[target] {
+					eff.failClosed = true
+					return
+				}
+			}
+			// Provably disjoint from relevant and relevantLocals.
+			recordWriteVar(v)
+		default:
+			eff.failClosed = true
+		}
+	}
+
+	var analyzeWriteTarget func(lhs ast.Expr)
+	analyzeWriteTarget = func(lhs ast.Expr) {
+		lhs = unparen(lhs)
+		if lhs == nil {
+			return
+		}
+		switch l := lhs.(type) {
+		case *ast.Ident:
+			if l.Name == "_" {
+				return
+			}
+			v, ok := info.Defs[l].(*types.Var)
+			if !ok {
+				v, ok = info.Uses[l].(*types.Var)
+			}
+			if ok {
+				recordWriteVar(v)
+			}
+		case *ast.StarExpr:
+			checkIndirectBase(l.X)
+		case *ast.SelectorExpr:
+			if v, ok := info.Uses[l.Sel].(*types.Var); ok && !v.IsField() {
+				recordWriteVar(v)
+				return
+			}
+			baseTyp := info.TypeOf(l.X)
+			if baseTyp == nil {
+				eff.failClosed = true
+				return
+			}
+			if _, isPtr := types.Unalias(baseTyp).Underlying().(*types.Pointer); isPtr {
+				checkIndirectBase(l.X)
+				return
+			}
+			analyzeWriteTarget(l.X)
+		case *ast.IndexExpr:
+			baseTyp := info.TypeOf(l.X)
+			if baseTyp == nil {
+				eff.failClosed = true
+				return
+			}
+			if _, isArr := types.Unalias(baseTyp).Underlying().(*types.Array); isArr {
+				analyzeWriteTarget(l.X)
+				return
+			}
+			checkIndirectBase(l.X)
+		default:
+			eff.failClosed = true
+		}
+	}
+
+	var analyzeCall func(call *ast.CallExpr)
+
+	inspectExprReads := func(expr ast.Expr) {
+		if expr == nil {
+			return
+		}
+		ast.Inspect(expr, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.Ident:
+				if v, ok := info.Uses[x].(*types.Var); ok {
+					recordReadVar(v)
+				}
+			case *ast.CallExpr:
+				analyzeCall(x)
+			}
+			return true
+		})
+	}
+
+	inspectFuncCallback := func(arg ast.Expr) {
+		arg = unparen(arg)
+		switch a := arg.(type) {
+		case *ast.FuncLit:
+			if a.Body != nil {
+				analyzeNodeEffects(a.Body, source, localFuncs, origins, relevant, relevantLocals, mayAlias, nil, visitState, eff)
+			}
+		case *ast.Ident:
+			if fnObj, ok := info.Uses[a].(*types.Func); ok {
+				if fd := localFuncs[fnObj]; fd != nil && !visitState.active[fnObj] && visitState.visits[fnObj] < 1 {
+					visitState.visits[fnObj]++
+					visitState.active[fnObj] = true
+					analyzeNodeEffects(fd.Body, source, localFuncs, origins, relevant, relevantLocals, mayAlias, nil, visitState, eff)
+					delete(visitState.active, fnObj)
+				}
+			}
+		case *ast.SelectorExpr:
+			if fnObj, ok := info.Uses[a.Sel].(*types.Func); ok {
+				if fd := localFuncs[fnObj]; fd != nil && !visitState.active[fnObj] && visitState.visits[fnObj] < 1 {
+					visitState.visits[fnObj]++
+					visitState.active[fnObj] = true
+					analyzeNodeEffects(fd.Body, source, localFuncs, origins, relevant, relevantLocals, mayAlias, nil, visitState, eff)
+					delete(visitState.active, fnObj)
 				}
 			}
 		}
 	}
+
+	analyzeCall = func(call *ast.CallExpr) {
+		if call == nil {
+			return
+		}
+		if isTypeConversionCall(call, info) {
+			return
+		}
+		if bname, ok := isBuiltinCall(call, info); ok {
+			switch bname {
+			case "copy":
+				if len(call.Args) >= 1 {
+					checkIndirectBase(call.Args[0])
+				}
+			case "clear", "delete":
+				if len(call.Args) >= 1 {
+					checkIndirectBase(call.Args[0])
+				}
+			}
+			return
+		}
+		// Immediate function literal invocation.
+		if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok && lit.Body != nil {
+			analyzeNodeEffects(lit.Body, source, localFuncs, origins, relevant, relevantLocals, mayAlias, nil, visitState, eff)
+			return
+		}
+		fnObj, hasFn := resolveCalledFunc(call, info)
+		if hasFn {
+			// Local package function or method with inspectable body.
+			if fd := localFuncs[fnObj]; fd != nil {
+				if visitState.active[fnObj] {
+					return
+				}
+				params := paramVarsOfDecl(fd, info)
+				childBind := make(map[*types.Var]ast.Expr, len(params))
+				for i, p := range params {
+					if p != nil && i < len(call.Args) {
+						childBind[p] = call.Args[i]
+					}
+				}
+				if fd.Recv != nil {
+					if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
+						for _, field := range fd.Recv.List {
+							for _, name := range field.Names {
+								if rv, ok := info.Defs[name].(*types.Var); ok {
+									childBind[rv] = sel.X
+								}
+							}
+						}
+					}
+				}
+				limit := 1
+				if len(childBind) > 0 {
+					limit = 4
+				}
+				if visitState.visits[fnObj] >= limit {
+					for _, arg := range call.Args {
+						if exprDerivedFromSet(arg, info, relevant, relevantLocals, mayAlias) {
+							eff.failClosed = true
+						}
+					}
+					if fd.Recv != nil {
+						if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
+							if exprMentionsAnyVar(sel.X, info, relevant, relevantLocals, mayAlias) {
+								eff.failClosed = true
+							}
+						}
+					}
+					return
+				}
+				visitState.visits[fnObj]++
+				visitState.active[fnObj] = true
+				analyzeNodeEffects(fd.Body, source, localFuncs, origins, relevant, relevantLocals, mayAlias, childBind, visitState, eff)
+				delete(visitState.active, fnObj)
+				return
+			}
+			// Known environmental telemetry calls are pure/no-op.
+			if fnObj.Pkg() != nil && isEnvTelemetryPkg(fnObj.Pkg().Path()) {
+				return
+			}
+			// sync.Once.Do(fn) / sync.OnceFunc(fn) / sync.OnceValue(fn) / sync.OnceValues(fn):
+			// inspect the callback body and record sync.Once receiver as written.
+			if fnObj.Pkg() != nil && fnObj.Pkg().Path() == "sync" {
+				if fnObj.Name() == "Do" && len(call.Args) == 1 {
+					if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
+						analyzeWriteTarget(sel.X)
+					}
+					inspectFuncCallback(call.Args[0])
+					return
+				}
+				if (fnObj.Name() == "OnceFunc" || fnObj.Name() == "OnceValue" || fnObj.Name() == "OnceValues") && len(call.Args) == 1 {
+					inspectFuncCallback(call.Args[0])
+					return
+				}
+			}
+			// sync/atomic write methods/functions.
+			if isSyncAtomicWriteObject(fnObj) {
+				if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && info.Selections[sel] != nil {
+					analyzeWriteTarget(sel.X)
+					return
+				}
+				if len(call.Args) >= 1 {
+					checkIndirectBase(call.Args[0])
+					return
+				}
+			}
+		}
+		// Unknown or external call: inspect any local function callbacks passed
+		// as arguments AND enforce the fail-closed aliasing rule!
+		for _, arg := range call.Args {
+			inspectFuncCallback(arg)
+			if exprDerivedFromSet(arg, info, relevant, relevantLocals, mayAlias) {
+				eff.failClosed = true
+			}
+		}
+		// Also check method receiver on external/interface method calls.
+		if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
+			if info.Selections[sel] != nil {
+				if exprMentionsAnyVar(sel.X, info, relevant, relevantLocals, mayAlias) {
+					eff.failClosed = true
+				}
+			}
+		}
+	}
+
+	// Track LHS direct identifiers so we do not falsely mark a pure write target
+	// as a read (for compound assigns, index exprs, and deref bases we still read).
+	lhsPureDefOrWrite := make(map[*ast.Ident]bool)
+
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.FuncLit:
+			// Closures are analyzed when invoked or passed to a call, not on definition.
+			return false
+		case *ast.ValueSpec:
+			for _, name := range s.Names {
+				if v, ok := info.Defs[name].(*types.Var); ok {
+					recordWriteVar(v)
+				}
+			}
+			for _, val := range s.Values {
+				inspectExprReads(val)
+			}
+			return false
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				analyzeWriteTarget(lhs)
+				if s.Tok == token.ASSIGN || s.Tok == token.DEFINE {
+					if id, ok := unparen(lhs).(*ast.Ident); ok {
+						lhsPureDefOrWrite[id] = true
+					}
+				}
+			}
+			// Index expressions and pointer bases inside LHS are read (e.g. a[i] = v reads i; *p = v reads p).
+			for _, lhs := range s.Lhs {
+				if id, ok := unparen(lhs).(*ast.Ident); ok && lhsPureDefOrWrite[id] {
+					continue
+				}
+				inspectExprReads(lhs)
+			}
+			for _, rhs := range s.Rhs {
+				inspectExprReads(rhs)
+			}
+			return false
+		case *ast.IncDecStmt:
+			analyzeWriteTarget(s.X)
+			inspectExprReads(s.X)
+			return false
+		case *ast.RangeStmt:
+			if s.Key != nil {
+				analyzeWriteTarget(s.Key)
+			}
+			if s.Value != nil {
+				analyzeWriteTarget(s.Value)
+			}
+			inspectExprReads(s.X)
+			if s.Body != nil {
+				analyzeNodeEffects(s.Body, source, localFuncs, origins, relevant, relevantLocals, mayAlias, paramBinding, visitState, eff)
+			}
+			return false
+		case *ast.CallExpr:
+			analyzeCall(s)
+		case *ast.Ident:
+			if !lhsPureDefOrWrite[s] {
+				if v, ok := info.Uses[s].(*types.Var); ok {
+					recordReadVar(v)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func relevantLocalVars(source *SourcePackage, liveVars map[*types.Var]bool) map[*types.Var]bool {
+	return computeInitSlice(source, liveVars).relevant
+}
+
+func computeInitSlice(source *SourcePackage, liveVars map[*types.Var]bool) *initSliceResult {
+	res := &initSliceResult{
+		relevant: make(map[*types.Var]bool),
+	}
+	if source == nil || source.Types == nil || source.TypesInfo == nil {
+		return res
+	}
+	res.localFuncs = collectLocalFuncDecls(source)
+	res.initFuncs = collectInitFuncDecls(source)
+	res.keptInitOrder = make([]bool, len(source.TypesInfo.InitOrder))
+	res.keptStmts = make([][]bool, len(res.initFuncs))
+	relevantLocals := make([]map[*types.Var]bool, len(res.initFuncs))
+	for i, fn := range res.initFuncs {
+		res.keptStmts[i] = make([]bool, len(fn.Body.List))
+		relevantLocals[i] = make(map[*types.Var]bool)
+	}
+	for v := range liveVars {
+		if isPackageLocalVar(v, source.Types) {
+			res.relevant[v] = true
+		}
+	}
+	origins := collectVarOrigins(source, res.localFuncs, res.initFuncs)
+
+	computeMayAlias := func(curLocals map[*types.Var]bool) map[*types.Var]bool {
+		mayAlias := make(map[*types.Var]bool)
+		for v := range res.relevant {
+			if isRefType(v.Type()) {
+				mayAlias[v] = true
+			}
+		}
+		for v := range curLocals {
+			if isRefType(v.Type()) {
+				mayAlias[v] = true
+			}
+		}
+		changed := true
+		for changed {
+			changed = false
+			for dst, targets := range origins.pointsTo {
+				if mayAlias[dst] {
+					continue
+				}
+				for t := range targets {
+					if res.relevant[t] || curLocals[t] || mayAlias[t] {
+						mayAlias[dst] = true
+						changed = true
+						break
+					}
+				}
+			}
+		}
+		return mayAlias
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		pkgMayAlias := computeMayAlias(nil)
+
+		// Fixed-point step over InitOrder initializers.
+		for i, initEntry := range source.TypesInfo.InitOrder {
+			if res.keptInitOrder[i] {
+				continue
+			}
+			hitsRelevant := false
+			for _, lhs := range initEntry.Lhs {
+				if res.relevant[lhs] {
+					hitsRelevant = true
+					break
+				}
+			}
+			eff := &stmtEffect{
+				writtenPkg:   make(map[*types.Var]bool),
+				writtenLocal: make(map[*types.Var]bool),
+				readPkg:      make(map[*types.Var]bool),
+				readLocal:    make(map[*types.Var]bool),
+			}
+			analyzeNodeEffects(initEntry.Rhs, source, res.localFuncs, origins, res.relevant, nil, pkgMayAlias, nil, newEffectVisitState(), eff)
+			if !hitsRelevant {
+				for w := range eff.writtenPkg {
+					if res.relevant[w] {
+						hitsRelevant = true
+						break
+					}
+				}
+			}
+			if hitsRelevant || eff.failClosed {
+				res.keptInitOrder[i] = true
+				changed = true
+				for r := range eff.readPkg {
+					if !res.relevant[r] {
+						res.relevant[r] = true
+					}
+				}
+			}
+		}
+
+		// Fixed-point step over func init() top-level statements (backward slicing).
+		for fi, fn := range res.initFuncs {
+			curLocals := relevantLocals[fi]
+			mayAlias := computeMayAlias(curLocals)
+			hasKeptLater := false
+			for si := len(fn.Body.List) - 1; si >= 0; si-- {
+				if res.keptStmts[fi][si] {
+					hasKeptLater = true
+					continue
+				}
+				stmt := fn.Body.List[si]
+				eff := &stmtEffect{
+					writtenPkg:   make(map[*types.Var]bool),
+					writtenLocal: make(map[*types.Var]bool),
+					readPkg:      make(map[*types.Var]bool),
+					readLocal:    make(map[*types.Var]bool),
+				}
+				analyzeNodeEffects(stmt, source, res.localFuncs, origins, res.relevant, curLocals, mayAlias, nil, newEffectVisitState(), eff)
+				keep := eff.failClosed || (hasKeptLater && stmtContainsTopLevelReturn(stmt))
+				if !keep {
+					for w := range eff.writtenPkg {
+						if res.relevant[w] {
+							keep = true
+							break
+						}
+					}
+				}
+				if !keep {
+					for w := range eff.writtenLocal {
+						if curLocals[w] {
+							keep = true
+							break
+						}
+					}
+				}
+				if keep {
+					res.keptStmts[fi][si] = true
+					hasKeptLater = true
+					changed = true
+					for r := range eff.readPkg {
+						res.relevant[r] = true
+					}
+					for r := range eff.readLocal {
+						curLocals[r] = true
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
+func planInitFunctions(plan *initPlan, source *SourcePackage, usedVars map[*types.Var]bool) {
+	if source == nil || source.Types == nil || source.TypesInfo == nil || source.TypesSizes == nil {
+		return
+	}
+	if usedVars == nil {
+		for _, fn := range collectInitFuncDecls(source) {
+			if pos, err := execInitStatements(plan, fn.Body.List, source); err != nil {
+				plan.unsupportedInit = err.Error()
+				plan.unsupportedInitPos = pos
+				return
+			}
+		}
+		return
+	}
+	slice := computeInitSlice(source, usedVars)
+	for fi, fn := range slice.initFuncs {
+		var kept []ast.Stmt
+		for si, stmt := range fn.Body.List {
+			if slice.keptStmts[fi][si] {
+				kept = append(kept, stmt)
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		if pos, err := execInitStatements(plan, kept, source); err != nil {
+			plan.unsupportedInit = err.Error()
+			plan.unsupportedInitPos = pos
+			return
+		}
+	}
+}
+
+func execInitStatements(plan *initPlan, stmts []ast.Stmt, source *SourcePackage) (token.Pos, error) {
+	ev := newPureInitEval(plan, plan.shared, source, true)
+	ev.pushScope()
+	defer ev.popScope()
+	for _, stmt := range stmts {
+		flow, err := ev.execStmt(stmt)
+		if err != nil {
+			return stmt.Pos(), err
+		}
+		if flow == pureFlowReturn {
+			break
+		}
+	}
+	ev.commit()
+	return token.NoPos, nil
 }
 
 func orderedPackageSyntax(source *SourcePackage) []*ast.File {
@@ -2775,280 +4129,78 @@ func orderedPackageSyntax(source *SourcePackage) []*ast.File {
 	return files
 }
 
-func packageGlobalInitializationDependencies(source *SourcePackage) []*types.Package {
+func packageGlobalInitDepVars(source *SourcePackage, liveVars map[*types.Var]bool) map[*types.Package]map[*types.Var]bool {
 	if source == nil || source.Types == nil || source.TypesInfo == nil {
 		return nil
 	}
-	dependencies := make(map[*types.Package]bool)
-	inspect := func(node ast.Node) {
-		ast.Inspect(node, func(node ast.Node) bool {
-			identifier, ok := node.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			variable, ok := source.TypesInfo.Uses[identifier].(*types.Var)
-			if ok && variable.Pkg() != nil && variable.Pkg() != source.Types {
-				dependencies[variable.Pkg()] = true
+	deps := make(map[*types.Package]map[*types.Var]bool)
+	localFuncs := collectLocalFuncDecls(source)
+	visitedFuncs := make(map[*types.Func]bool)
+
+	var inspect func(node ast.Node)
+	inspect = func(node ast.Node) {
+		if node == nil {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if x, ok := n.(*ast.Ident); ok {
+				if variable, ok := source.TypesInfo.Uses[x].(*types.Var); ok && !variable.IsField() &&
+					variable.Pkg() != nil && variable.Pkg() != source.Types &&
+					!isTargetAxiomPkg(variable.Pkg().Path()) {
+					if deps[variable.Pkg()] == nil {
+						deps[variable.Pkg()] = make(map[*types.Var]bool)
+					}
+					deps[variable.Pkg()][variable] = true
+				}
+				if fnObj, ok := source.TypesInfo.Uses[x].(*types.Func); ok && !visitedFuncs[fnObj] {
+					if fd := localFuncs[fnObj]; fd != nil {
+						visitedFuncs[fnObj] = true
+						inspect(fd.Body)
+					}
+				}
 			}
 			return true
 		})
 	}
-	for _, initializer := range source.TypesInfo.InitOrder {
-		inspect(initializer.Rhs)
+
+	if liveVars == nil {
+		for _, initializer := range source.TypesInfo.InitOrder {
+			inspect(initializer.Rhs)
+		}
+		for _, fn := range collectInitFuncDecls(source) {
+			inspect(fn.Body)
+		}
+		return deps
 	}
-	for _, file := range orderedPackageSyntax(source) {
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if ok && function.Recv == nil && function.Name.Name == "init" && function.Body != nil {
-				inspect(function.Body)
+
+	relevant := relevantLocalVars(source, liveVars)
+	slice := computeInitSlice(source, relevant)
+	for i, initializer := range source.TypesInfo.InitOrder {
+		if slice.keptInitOrder[i] {
+			inspect(initializer.Rhs)
+		}
+	}
+	for fi, fn := range slice.initFuncs {
+		for si, stmt := range fn.Body.List {
+			if slice.keptStmts[fi][si] {
+				inspect(stmt)
 			}
 		}
 	}
-	result := make([]*types.Package, 0, len(dependencies))
-	for dependency := range dependencies {
+	return deps
+}
+
+func packageGlobalInitializationDependencies(source *SourcePackage, liveVars map[*types.Var]bool) []*types.Package {
+	depVars := packageGlobalInitDepVars(source, liveVars)
+	if len(depVars) == 0 {
+		return nil
+	}
+	result := make([]*types.Package, 0, len(depVars))
+	for dependency := range depVars {
 		result = append(result, dependency)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Path() < result[j].Path() })
 	return result
-}
-
-func applyInitStatement(plan *initPlan, statement ast.Stmt, source *SourcePackage) error {
-	switch statement := statement.(type) {
-	case *ast.AssignStmt:
-		if statement.Tok != token.ASSIGN || len(statement.Lhs) != len(statement.Rhs) {
-			return diag.Errorf("init assignment must be a one-to-one assignment to package globals")
-		}
-		if len(statement.Lhs) == 1 {
-			if identifier, ok := unparen(statement.Lhs[0]).(*ast.Ident); ok {
-				if variable, ok := source.TypesInfo.Uses[identifier].(*types.Var); ok && variable.Pkg() == source.Types && mir.IsChannelType(variable.Type()) {
-					// Channel initialization has its own lowering and validation path.
-					return nil
-				}
-				if variable, ok := source.TypesInfo.Uses[identifier].(*types.Var); ok && variable.Pkg() == source.Types && IsReadOnlyStringMapGlobalType(variable.Type()) {
-					if call, ok := unparen(statement.Rhs[0]).(*ast.CallExpr); ok {
-						if fnID, ok := unparen(call.Fun).(*ast.Ident); ok && fnID.Name == "make" {
-							if m, ok := types.Unalias(variable.Type()).Underlying().(*types.Map); ok {
-								plan.stringMaps[variable] = &mir.RodataStringMapInfo{ValType: m.Elem()}
-								delete(plan.unsupported, variable)
-								return nil
-							}
-						}
-					}
-				}
-			}
-		}
-		variables := make([]*types.Var, len(statement.Lhs))
-		values := make([]constant.Value, len(statement.Rhs))
-		for index, left := range statement.Lhs {
-			identifier, ok := unparen(left).(*ast.Ident)
-			if !ok {
-				return diag.Errorf("init assignment target must be a package-level scalar variable")
-			}
-			variable, ok := source.TypesInfo.Uses[identifier].(*types.Var)
-			if !ok || variable.Pkg() != source.Types || variable.IsField() || !mir.IsScalar(variable.Type()) {
-				return diag.Errorf("init assignment target %s is not a supported package-level scalar", identifier.Name)
-			}
-			if plan.unsupported[variable] != "" {
-				return diag.Errorf("init assignment depends on unsupported initializer for %s", variable.Name())
-			}
-			variables[index] = variable
-			value, err := EvalStaticInitializer(statement.Rhs[index], source.TypesInfo, plan.constants)
-			if err != nil {
-				return diag.Wrap(fmt.Sprintf("init assignment to %s", variable.Name()), err)
-			}
-			values[index] = NormalizeStaticConstant(value, variable.Type(), source.TypesSizes)
-		}
-		for index, variable := range variables {
-			plan.constants[variable] = values[index]
-			data := make([]byte, source.TypesSizes.Sizeof(variable.Type()))
-			if err := WriteGlobalScalar(data, 0, variable.Type(), values[index], source.TypesSizes); err != nil {
-				return diag.Wrap(fmt.Sprintf("init assignment to %s", variable.Name()), err)
-			}
-			plan.values[variable] = data
-		}
-		return nil
-	case *ast.IncDecStmt:
-		identifier, ok := unparen(statement.X).(*ast.Ident)
-		if !ok {
-			return diag.Errorf("init increment target must be a package-level integer variable")
-		}
-		variable, ok := source.TypesInfo.Uses[identifier].(*types.Var)
-		if !ok || variable.Pkg() != source.Types || variable.IsField() || !mir.IsInteger(variable.Type()) {
-			return diag.Errorf("init increment target %s is not a supported package-level integer", identifier.Name)
-		}
-		current, ok := plan.constants[variable]
-		if !ok || current.Kind() != constant.Int {
-			return diag.Errorf("init increment target %s has no statically known value", variable.Name())
-		}
-		delta := constant.MakeInt64(1)
-		operator := token.ADD
-		if statement.Tok == token.DEC {
-			operator = token.SUB
-		}
-		value := NormalizeStaticConstant(constant.BinaryOp(current, operator, delta), variable.Type(), source.TypesSizes)
-		plan.constants[variable] = value
-		data := make([]byte, source.TypesSizes.Sizeof(variable.Type()))
-		if err := WriteGlobalScalar(data, 0, variable.Type(), value, source.TypesSizes); err != nil {
-			return diag.Wrap(fmt.Sprintf("init increment of %s", variable.Name()), err)
-		}
-		plan.values[variable] = data
-		return nil
-	case *ast.IfStmt:
-		if statement.Init == nil {
-			condVal, err := EvalStaticInitializer(statement.Cond, source.TypesInfo, plan.constants)
-			if err == nil && condVal != nil && condVal.Kind() == constant.Bool {
-				if constant.BoolVal(condVal) {
-					if statement.Body != nil {
-						for _, s := range statement.Body.List {
-							if err := applyInitStatement(plan, s, source); err != nil {
-								return err
-							}
-						}
-					}
-					return nil
-				}
-				if statement.Else != nil {
-					if blk, ok := statement.Else.(*ast.BlockStmt); ok {
-						for _, s := range blk.List {
-							if err := applyInitStatement(plan, s, source); err != nil {
-								return err
-							}
-						}
-						return nil
-					}
-					return applyInitStatement(plan, statement.Else, source)
-				}
-				return nil
-			}
-		}
-		return diag.Errorf("init statement %T is not a statically reproducible global assignment", statement)
-	case *ast.ExprStmt:
-		if err := applyInitSyncOnceDo(plan, statement.X, source); err == nil {
-			return nil
-		}
-		return diag.Errorf("init statement %T is not a statically reproducible global assignment", statement)
-	case *ast.ForStmt:
-		if err := applyInitStringMapForLoop(plan, statement, source); err == nil {
-			return nil
-		}
-		return diag.Errorf("init statement %T is not a statically reproducible global assignment", statement)
-	default:
-		return diag.Errorf("init statement %T is not a statically reproducible global assignment", statement)
-	}
-}
-
-func applyInitStringMapForLoop(plan *initPlan, loop *ast.ForStmt, source *SourcePackage) error {
-	if loop == nil || loop.Init == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || len(loop.Body.List) != 1 {
-		return diag.Errorf("unsupported init for-loop")
-	}
-	initAssign, ok := loop.Init.(*ast.AssignStmt)
-	if !ok || initAssign.Tok != token.DEFINE || len(initAssign.Lhs) != 1 || len(initAssign.Rhs) != 1 {
-		return diag.Errorf("unsupported init for-loop header")
-	}
-	iterID, ok := initAssign.Lhs[0].(*ast.Ident)
-	if !ok {
-		return diag.Errorf("unsupported init for-loop variable")
-	}
-	iterVar, ok := source.TypesInfo.Defs[iterID].(*types.Var)
-	if !ok {
-		return diag.Errorf("unsupported init for-loop variable def")
-	}
-	startVal, err := EvalStaticInitializer(initAssign.Rhs[0], source.TypesInfo, plan.constants)
-	if err != nil || startVal.Kind() != constant.Int {
-		return diag.Errorf("non-constant init for-loop start")
-	}
-	startIdx, ok := constant.Int64Val(startVal)
-	if !ok {
-		return diag.Errorf("non-int64 init for-loop start")
-	}
-	condBin, ok := unparen(loop.Cond).(*ast.BinaryExpr)
-	if !ok || (condBin.Op != token.LSS && condBin.Op != token.LEQ) {
-		return diag.Errorf("unsupported init for-loop condition")
-	}
-	condLeft, ok := unparen(condBin.X).(*ast.Ident)
-	if !ok || source.TypesInfo.Uses[condLeft] != iterVar {
-		return diag.Errorf("unsupported init for-loop condition variable")
-	}
-	endVal, err := EvalStaticInitializer(condBin.Y, source.TypesInfo, plan.constants)
-	if err != nil || endVal.Kind() != constant.Int {
-		return diag.Errorf("non-constant init for-loop bound")
-	}
-	endIdx, ok := constant.Int64Val(endVal)
-	if !ok {
-		return diag.Errorf("non-int64 init for-loop bound")
-	}
-	if condBin.Op == token.LEQ {
-		endIdx++
-	}
-	if endIdx < startIdx || endIdx-startIdx > 256 {
-		return diag.Errorf("init for-loop bound out of range")
-	}
-	postInc, ok := loop.Post.(*ast.IncDecStmt)
-	if !ok || postInc.Tok != token.INC {
-		return diag.Errorf("unsupported init for-loop post")
-	}
-	postID, ok := unparen(postInc.X).(*ast.Ident)
-	if !ok || source.TypesInfo.Uses[postID] != iterVar {
-		return diag.Errorf("unsupported init for-loop post variable")
-	}
-	bodyAssign, ok := loop.Body.List[0].(*ast.AssignStmt)
-	if !ok || bodyAssign.Tok != token.ASSIGN || len(bodyAssign.Lhs) != 1 || len(bodyAssign.Rhs) != 1 {
-		return diag.Errorf("unsupported init for-loop body")
-	}
-	lhsIdx, ok := unparen(bodyAssign.Lhs[0]).(*ast.IndexExpr)
-	if !ok {
-		return diag.Errorf("unsupported init for-loop map update")
-	}
-	mapID, ok := unparen(lhsIdx.X).(*ast.Ident)
-	if !ok {
-		return diag.Errorf("unsupported init for-loop map target")
-	}
-	mapVar, ok := source.TypesInfo.Uses[mapID].(*types.Var)
-	if !ok || plan.stringMaps[mapVar] == nil {
-		return diag.Errorf("init for-loop target is not a planned string map")
-	}
-	keyIdx, ok := unparen(lhsIdx.Index).(*ast.IndexExpr)
-	if !ok {
-		return diag.Errorf("unsupported init for-loop key expression")
-	}
-	arrID, ok := unparen(keyIdx.X).(*ast.Ident)
-	if !ok {
-		return diag.Errorf("unsupported init for-loop string array")
-	}
-	arrVar, ok := source.TypesInfo.Uses[arrID].(*types.Var)
-	if !ok || len(plan.stringArrays[arrVar]) == 0 {
-		return diag.Errorf("init for-loop key source is not a constant string array")
-	}
-	keySubID, ok := unparen(keyIdx.Index).(*ast.Ident)
-	if !ok || source.TypesInfo.Uses[keySubID] != iterVar {
-		return diag.Errorf("unsupported init for-loop key index")
-	}
-	arr := plan.stringArrays[arrVar]
-	sm := plan.stringMaps[mapVar]
-	origConst, hadOrig := plan.constants[iterVar]
-	defer func() {
-		if hadOrig {
-			plan.constants[iterVar] = origConst
-		} else {
-			delete(plan.constants, iterVar)
-		}
-	}()
-	for i := startIdx; i < endIdx; i++ {
-		if i < 0 || int(i) >= len(arr) {
-			return diag.Errorf("init for-loop index %d out of range", i)
-		}
-		plan.constants[iterVar] = constant.MakeInt64(i)
-		valConst, err := EvalStaticInitializer(bodyAssign.Rhs[0], source.TypesInfo, plan.constants)
-		if err != nil {
-			return err
-		}
-		bits, err := scalarConstantBits(valConst, sm.ValType, source.TypesSizes)
-		if err != nil {
-			return err
-		}
-		sm.Entries = append(sm.Entries, mir.RodataStringMapEntry{Key: arr[i], Value: bits})
-	}
-	return nil
 }
 
 func zeroStaticConstant(typ types.Type) constant.Value {
@@ -3071,6 +4223,9 @@ func planVariableInitializer(plan *initPlan, variable *types.Var, expression ast
 	}
 	if isSyncOnceFuncType(variable.Type()) {
 		return planSyncOnceFuncInitializer(plan, variable, expression, source)
+	}
+	if call, arity, ok := syncOnceValueCall(expression, source.TypesInfo); ok {
+		return planSyncOnceValueInitializer(plan, variable, call, arity, source)
 	}
 	if elemType, ok := IsUniqueHandleType(variable.Type()); ok {
 		return planUniqueHandleInitializer(plan, variable, elemType, expression, source)
@@ -3154,6 +4309,9 @@ func planReadOnlyStringArrayInitializer(plan *initPlan, variable *types.Var, arr
 		nextIdx = idx + 1
 	}
 	plan.stringArrays[variable] = elems
+	if plan.shared != nil {
+		plan.shared.stringArrays[variable] = elems
+	}
 	return nil
 }
 
@@ -4165,12 +5323,24 @@ func EvalStaticInitializer(expression ast.Expr, info *types.Info, globals map[*t
 			if value, ok := globals[object]; ok {
 				return value, nil
 			}
+			if isDisabledFeatureEnabledVar(object) {
+				return constant.MakeBool(false), nil
+			}
+			if object.Pkg() != nil && object.Pkg().Path() == "internal/cpu" && mir.IsBool(object.Type()) {
+				return constant.MakeBool(false), nil
+			}
 		}
 	case *ast.SelectorExpr:
 		if object, ok := info.Uses[expression.Sel].(*types.Var); ok {
 			if value, found := globals[object]; found {
 				return value, nil
 			}
+			if isDisabledFeatureEnabledVar(object) {
+				return constant.MakeBool(false), nil
+			}
+		}
+		if ft := info.TypeOf(expression); ft != nil && mir.IsBool(ft) && isRootedInInternalCPU(expression, info) {
+			return constant.MakeBool(false), nil
 		}
 	case *ast.ParenExpr:
 		return EvalStaticInitializer(expression.X, info, globals)
@@ -4219,6 +5389,17 @@ func EvalStaticInitializer(expression ast.Expr, info *types.Info, globals map[*t
 	case *ast.CallExpr:
 		if isGodebugSettingValueCall(expression, info) {
 			return constant.MakeString(""), nil
+		}
+		if fnObj, ok := resolveCalledFunc(expression, info); ok && fnObj.Pkg() != nil && isEnvTelemetryPkg(fnObj.Pkg().Path()) {
+			if sig, ok := fnObj.Type().(*types.Signature); ok && sig.Results().Len() == 1 {
+				resTyp := sig.Results().At(0).Type()
+				if mir.IsBool(resTyp) {
+					return constant.MakeBool(false), nil
+				}
+				if fnObj.Pkg().Path() == "internal/godebug" && mir.IsStringType(resTyp) {
+					return constant.MakeString(""), nil
+				}
+			}
 		}
 		if len(expression.Args) == 1 {
 			if id, ok := unparen(expression.Fun).(*ast.Ident); ok && info.Uses[id] == types.Universe.Lookup("len") {
@@ -4352,6 +5533,44 @@ const (
 	maxPureCallDepth        = 8
 )
 
+func syncOnceValueCall(expr ast.Expr, info *types.Info) (*ast.CallExpr, int, bool) {
+	if expr == nil || info == nil {
+		return nil, 0, false
+	}
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return nil, 0, false
+	}
+	fun := unparen(call.Fun)
+	switch f := fun.(type) {
+	case *ast.IndexExpr:
+		fun = unparen(f.X)
+	case *ast.IndexListExpr:
+		fun = unparen(f.X)
+	}
+	var id *ast.Ident
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		id = f.Sel
+	case *ast.Ident:
+		id = f
+	default:
+		return nil, 0, false
+	}
+	fnObj, ok := info.Uses[id].(*types.Func)
+	if !ok || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "sync" {
+		return nil, 0, false
+	}
+	switch fnObj.Name() {
+	case "OnceValue":
+		return call, 1, true
+	case "OnceValues":
+		return call, 2, true
+	default:
+		return nil, 0, false
+	}
+}
+
 func planSyncOnceFuncInitializer(plan *initPlan, variable *types.Var, expression ast.Expr, source *SourcePackage) error {
 	call, ok := unparen(expression).(*ast.CallExpr)
 	if !ok || len(call.Args) != 1 {
@@ -4365,43 +5584,213 @@ func planSyncOnceFuncInitializer(plan *initPlan, variable *types.Var, expression
 	if !ok || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "sync" {
 		return diag.Errorf("func() initializer must call sync.OnceFunc")
 	}
-	body, fnSrc, err := resolvePureOnceFuncBody(call.Args[0], source, plan.shared)
+	body, fnType, fnSrc, err := resolvePureOnceFuncBodyWithType(call.Args[0], source, plan.shared)
 	if err != nil {
 		return err
 	}
-	if err := evalPureOnceFuncAST(plan, body, fnSrc, plan.shared); err != nil {
+	if _, err := evalPureOnceFuncASTWithResults(plan, body, fnType, fnSrc, plan.shared); err != nil {
 		return err
 	}
 	plan.foldedOnceFuncs[variable] = true
 	return nil
 }
 
-func applyInitSyncOnceDo(plan *initPlan, expr ast.Expr, source *SourcePackage) error {
-	call, ok := unparen(expr).(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 {
-		return diag.Errorf("init call is not sync.Once.Do")
+func planSyncOnceValueInitializer(plan *initPlan, variable *types.Var, call *ast.CallExpr, arity int, source *SourcePackage) error {
+	sig, ok := types.Unalias(variable.Type()).Underlying().(*types.Signature)
+	if !ok || sig.Recv() != nil || sig.Params().Len() != 0 || sig.Results().Len() != arity {
+		return diag.Errorf("sync.OnceValue%s target has unexpected signature %s", onceValueSuffix(arity), variable.Type())
 	}
-	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Do" {
-		return diag.Errorf("init call is not sync.Once.Do")
-	}
-	fnObj, ok := source.TypesInfo.Uses[sel.Sel].(*types.Func)
-	if !ok || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "sync" {
-		return diag.Errorf("init call is not (*sync.Once).Do")
-	}
-	onceVar, ok := lookupVarRef(sel.X, source.TypesInfo)
-	if !ok || onceVar.Pkg() != source.Types || !IsSyncOnceType(onceVar.Type()) {
-		return diag.Errorf("sync.Once.Do receiver must be a package-level sync.Once")
-	}
-	body, fnSrc, err := resolvePureOnceFuncBody(call.Args[0], source, plan.shared)
+	body, fnType, fnSrc, err := resolvePureOnceFuncBodyWithType(call.Args[0], source, plan.shared)
 	if err != nil {
 		return err
 	}
-	if err := evalPureOnceFuncAST(plan, body, fnSrc, plan.shared); err != nil {
+	retVals, err := evalPureOnceFuncASTWithResults(plan, body, fnType, fnSrc, plan.shared)
+	if err != nil {
 		return err
 	}
-	plan.foldedSyncOnce[onceVar] = true
+	if len(retVals) != arity {
+		return diag.Errorf("sync.OnceValue%s callback returned %d values; want %d", onceValueSuffix(arity), len(retVals), arity)
+	}
+	entries := make([]foldedOnceValueEntry, arity)
+	for i := range arity {
+		resTyp := sig.Results().At(i).Type()
+		entry, err := freezePureValForOnceValue(retVals[i], resTyp, fnSrc.TypesSizes)
+		if err != nil {
+			return diag.Wrap(fmt.Sprintf("sync.OnceValue%s result %d", onceValueSuffix(arity), i), err)
+		}
+		entries[i] = entry
+	}
+	initVal := &foldedOnceValueInit{results: entries}
+	plan.foldedOnceValues[variable] = initVal
+	if plan.shared != nil {
+		plan.shared.foldedOnceValues[variable] = initVal
+	}
 	return nil
+}
+
+func onceValueSuffix(arity int) string {
+	if arity == 2 {
+		return "s"
+	}
+	return ""
+}
+
+func freezePureValForOnceValue(val pureVal, resTyp types.Type, sizes types.Sizes) (foldedOnceValueEntry, error) {
+	switch {
+	case mir.IsScalar(resTyp):
+		if val.kind != pureValScalar {
+			return foldedOnceValueEntry{}, diag.Errorf("expected scalar value for type %s", resTyp)
+		}
+		sz := sizes.Sizeof(resTyp)
+		al := int(sizes.Alignof(resTyp))
+		if sz <= 0 || sz > 8 || al <= 0 || al > 8 {
+			return foldedOnceValueEntry{}, diag.Errorf("unsupported scalar size %d or align %d for %s", sz, al, resTyp)
+		}
+		norm := NormalizeStaticConstant(val.cval, resTyp, sizes)
+		data := make([]byte, int(sz))
+		if err := WriteGlobalScalar(data, 0, resTyp, norm, sizes); err != nil {
+			return foldedOnceValueEntry{}, err
+		}
+		return foldedOnceValueEntry{
+			kind:  pureValScalar,
+			typ:   resTyp,
+			cval:  norm,
+			bytes: data,
+			align: al,
+		}, nil
+	case mir.IsStringType(resTyp):
+		if val.kind != pureValScalar || val.cval == nil || val.cval.Kind() != constant.String {
+			return foldedOnceValueEntry{}, diag.Errorf("expected constant string value for type %s", resTyp)
+		}
+		s := constant.StringVal(val.cval)
+		return foldedOnceValueEntry{
+			kind:  pureValScalar,
+			typ:   resTyp,
+			cval:  val.cval,
+			bytes: []byte(s),
+			align: 1,
+		}, nil
+	case mir.IsErrorType(resTyp):
+		if val.kind == pureValNil {
+			return foldedOnceValueEntry{kind: pureValNil, typ: resTyp, isNil: true}, nil
+		}
+		return foldedOnceValueEntry{}, diag.Errorf("non-nil error return is not supported in sync.OnceValue")
+	case mir.IsMemoryType(resTyp):
+		if val.kind != pureValMem {
+			return foldedOnceValueEntry{}, diag.Errorf("expected aggregate memory value for type %s", resTyp)
+		}
+		sz := sizes.Sizeof(resTyp)
+		al := int(sizes.Alignof(resTyp))
+		if sz < 0 || sz > maxFoldedOnceTableBytes || int64(len(val.bytes)) != sz || al <= 0 || al > 8 {
+			return foldedOnceValueEntry{}, diag.Errorf("unsupported memory value size %d for %s", len(val.bytes), resTyp)
+		}
+		return foldedOnceValueEntry{
+			kind:  pureValMem,
+			typ:   resTyp,
+			bytes: append([]byte(nil), val.bytes...),
+			align: al,
+		}, nil
+	case isReadOnlyMemPtrGlobalType(resTyp):
+		ptr, _ := types.Unalias(resTyp).Underlying().(*types.Pointer)
+		if val.kind == pureValNil || (val.kind == pureValPtr && val.bytes == nil) {
+			return foldedOnceValueEntry{kind: pureValPtr, typ: resTyp, elemType: ptr.Elem(), isNil: true}, nil
+		}
+		if val.kind != pureValPtr {
+			return foldedOnceValueEntry{}, diag.Errorf("expected pointer value for type %s", resTyp)
+		}
+		al := int(sizes.Alignof(ptr.Elem()))
+		if al <= 0 || al > 8 {
+			al = 1
+		}
+		return foldedOnceValueEntry{
+			kind:     pureValPtr,
+			typ:      resTyp,
+			elemType: ptr.Elem(),
+			bytes:    append([]byte(nil), val.bytes...),
+			align:    al,
+		}, nil
+	case isReadOnlySliceGlobalType(resTyp):
+		sl, _ := types.Unalias(resTyp).Underlying().(*types.Slice)
+		stride := sizes.Sizeof(sl.Elem())
+		al := int(sizes.Alignof(sl.Elem()))
+		if stride <= 0 || al <= 0 || al > 8 {
+			return foldedOnceValueEntry{}, diag.Errorf("unsupported slice element type %s", sl.Elem())
+		}
+		if val.kind == pureValNil || (val.kind == pureValSlice && val.isNil) {
+			return foldedOnceValueEntry{kind: pureValSlice, typ: resTyp, elemType: sl.Elem(), sliceStride: stride, align: al, isNil: true}, nil
+		}
+		if val.kind != pureValSlice {
+			return foldedOnceValueEntry{}, diag.Errorf("expected slice value for type %s", resTyp)
+		}
+		return foldedOnceValueEntry{
+			kind:        pureValSlice,
+			typ:         resTyp,
+			elemType:    sl.Elem(),
+			bytes:       append([]byte(nil), val.bytes...),
+			sliceLen:    val.sliceLen,
+			sliceStride: stride,
+			align:       al,
+		}, nil
+	case isReadOnlyStringSliceGlobalType(resTyp):
+		if val.kind == pureValNil {
+			return foldedOnceValueEntry{kind: pureValStringSlice, typ: resTyp, isNil: true}, nil
+		}
+		if val.kind != pureValStringSlice {
+			return foldedOnceValueEntry{}, diag.Errorf("expected string slice value for type %s", resTyp)
+		}
+		return foldedOnceValueEntry{
+			kind:     pureValStringSlice,
+			typ:      resTyp,
+			strSlice: append([]string(nil), val.strSlice...),
+		}, nil
+	case IsReadOnlyStringMapGlobalType(resTyp):
+		if val.kind == pureValNil || (val.kind == pureValStringMap && val.strMap == nil) {
+			return foldedOnceValueEntry{kind: pureValStringMap, typ: resTyp, isNil: true}, nil
+		}
+		if val.kind != pureValStringMap {
+			return foldedOnceValueEntry{}, diag.Errorf("expected string map value for type %s", resTyp)
+		}
+		return foldedOnceValueEntry{
+			kind:   pureValStringMap,
+			typ:    resTyp,
+			strMap: val.strMap,
+		}, nil
+	default:
+		return foldedOnceValueEntry{}, diag.Errorf("type %s is not a freezeable scalar, struct, pointer, or slice", resTyp)
+	}
+}
+
+func pureValFromFoldedOnceEntry(entry foldedOnceValueEntry) pureVal {
+	if entry.isNil {
+		switch entry.kind {
+		case pureValPtr:
+			return pureVal{kind: pureValPtr, typ: entry.typ, elemType: entry.elemType, isNil: true}
+		case pureValSlice:
+			return pureVal{kind: pureValSlice, typ: entry.typ, elemType: entry.elemType, sliceStride: entry.sliceStride, isNil: true}
+		case pureValStringSlice:
+			return pureVal{kind: pureValStringSlice, typ: entry.typ, isNil: true}
+		case pureValStringMap:
+			return pureVal{kind: pureValStringMap, typ: entry.typ, isNil: true}
+		default:
+			return pureVal{kind: pureValNil, typ: entry.typ, isNil: true}
+		}
+	}
+	switch entry.kind {
+	case pureValScalar:
+		return pureVal{kind: pureValScalar, typ: entry.typ, cval: entry.cval}
+	case pureValMem:
+		return pureVal{kind: pureValMem, typ: entry.typ, bytes: append([]byte(nil), entry.bytes...)}
+	case pureValPtr:
+		return pureVal{kind: pureValPtr, typ: entry.typ, elemType: entry.elemType, bytes: append([]byte(nil), entry.bytes...)}
+	case pureValSlice:
+		return pureVal{kind: pureValSlice, typ: entry.typ, elemType: entry.elemType, bytes: append([]byte(nil), entry.bytes...), sliceLen: entry.sliceLen, sliceStride: entry.sliceStride}
+	case pureValStringSlice:
+		return pureVal{kind: pureValStringSlice, typ: entry.typ, strSlice: append([]string(nil), entry.strSlice...)}
+	case pureValStringMap:
+		return pureVal{kind: pureValStringMap, typ: entry.typ, strMap: entry.strMap}
+	default:
+		return pureVal{kind: pureValNil, typ: entry.typ, isNil: true}
+	}
 }
 
 func evalPureOnceFuncIR(plan *initPlan, cb *mir.Func, shared *initSharedState) error {
@@ -4409,14 +5798,17 @@ func evalPureOnceFuncIR(plan *initPlan, cb *mir.Func, shared *initSharedState) e
 		return diag.Errorf("sync.Once callback has no source AST")
 	}
 	var body *ast.BlockStmt
+	var fnType *ast.FuncType
 	switch s := cb.Syntax.(type) {
 	case *ast.FuncDecl:
 		if s.Type != nil && (s.Type.Params != nil && len(s.Type.Params.List) > 0 || s.Type.Results != nil && len(s.Type.Results.List) > 0) {
 			return diag.Errorf("sync.Once callback must take no parameters and return no values")
 		}
 		body = s.Body
+		fnType = s.Type
 	case *ast.FuncLit:
 		body = s.Body
+		fnType = s.Type
 	default:
 		return diag.Errorf("sync.Once callback has unsupported syntax %T", cb.Syntax)
 	}
@@ -4427,13 +5819,14 @@ func evalPureOnceFuncIR(plan *initPlan, cb *mir.Func, shared *initSharedState) e
 	if cb.Source != nil && cb.Source.Types != nil && shared != nil {
 		cbSrc = shared.sources[cb.Source.Types]
 	}
-	return evalPureOnceFuncAST(plan, body, cbSrc, shared)
+	_, err := evalPureOnceFuncASTWithResults(plan, body, fnType, cbSrc, shared)
+	return err
 }
 
-func resolvePureOnceFuncBody(arg ast.Expr, src *SourcePackage, shared *initSharedState) (*ast.BlockStmt, *SourcePackage, error) {
+func resolvePureOnceFuncBodyWithType(arg ast.Expr, src *SourcePackage, shared *initSharedState) (*ast.BlockStmt, *ast.FuncType, *SourcePackage, error) {
 	arg = unparen(arg)
 	if lit, ok := arg.(*ast.FuncLit); ok && lit.Body != nil {
-		return lit.Body, src, nil
+		return lit.Body, lit.Type, src, nil
 	}
 	var fnObj *types.Func
 	switch e := arg.(type) {
@@ -4443,13 +5836,13 @@ func resolvePureOnceFuncBody(arg ast.Expr, src *SourcePackage, shared *initShare
 		fnObj, _ = src.TypesInfo.Uses[e.Sel].(*types.Func)
 	}
 	if fnObj == nil {
-		return nil, nil, diag.Errorf("sync.Once callback must be a static function or function literal")
+		return nil, nil, nil, diag.Errorf("sync.Once callback must be a static function or function literal")
 	}
 	decl, fnSrc := findFuncDeclInSources(fnObj, src, shared)
 	if decl == nil || decl.Body == nil {
-		return nil, nil, diag.Errorf("sync.Once callback %s has no inspectable source body", fnObj.Name())
+		return nil, nil, nil, diag.Errorf("sync.Once callback %s has no inspectable source body", fnObj.Name())
 	}
-	return decl.Body, fnSrc, nil
+	return decl.Body, decl.Type, fnSrc, nil
 }
 
 func findFuncDeclInSources(fnObj *types.Func, cur *SourcePackage, shared *initSharedState) (*ast.FuncDecl, *SourcePackage) {
@@ -4484,20 +5877,26 @@ const (
 	pureValScalar pureValKind = iota
 	pureValMem
 	pureValPtr
+	pureValSlice
 	pureValFunc
 	pureValStringSlice
 	pureValStringMap
+	pureValNil
 )
 
 type pureVal struct {
-	kind     pureValKind
-	typ      types.Type
-	cval     constant.Value
-	bytes    []byte
-	elemType types.Type
-	funcExpr ast.Expr
-	strSlice []string
-	strMap   *mir.RodataStringMapInfo
+	kind        pureValKind
+	typ         types.Type
+	cval        constant.Value
+	bytes       []byte
+	elemType    types.Type
+	sliceLen    int64
+	sliceStride int64
+	funcExpr    ast.Expr
+	strSlice    []string
+	strMap      *mir.RodataStringMapInfo
+	isNil       bool
+	globalOwner *types.Var
 }
 
 type pureFlow uint8
@@ -4510,65 +5909,143 @@ const (
 )
 
 type pureInitEval struct {
-	plan     *initPlan
-	shared   *initSharedState
-	src      *SourcePackage
-	steps    int
-	depth    int
-	scopes   []map[*types.Var]*pureVal
-	gBytes   map[*types.Var][]byte
-	gConst   map[*types.Var]constant.Value
-	gPtrs    map[*types.Var]*rodataPtrAlloc
-	gFuncs   map[*types.Var]ast.Expr
-	gStrMaps map[*types.Var]*mir.RodataStringMapInfo
-	written  map[*types.Var]bool
-	retVals  []pureVal
+	plan          *initPlan
+	shared        *initSharedState
+	src           *SourcePackage
+	inPackageInit bool
+	steps         int
+	depth         int
+	scopes        []map[*types.Var]*pureVal
+	namedResults  []*types.Var
+	gBytes        map[*types.Var][]byte
+	gSliceLens    map[*types.Var]int64
+	gConst        map[*types.Var]constant.Value
+	gPtrs         map[*types.Var]*rodataPtrAlloc
+	gFuncs        map[*types.Var]ast.Expr
+	gStrMaps      map[*types.Var]*mir.RodataStringMapInfo
+	gFoldedOnce   map[*types.Var]bool
+	gGodebug      map[*types.Var]bool
+	written       map[*types.Var]bool
+	retVals       []pureVal
 }
 
-func evalPureOnceFuncAST(plan *initPlan, body *ast.BlockStmt, src *SourcePackage, shared *initSharedState) error {
-	if plan == nil || body == nil || src == nil || src.TypesInfo == nil || src.TypesSizes == nil {
-		return diag.Errorf("pure once evaluator missing package metadata")
+func newPureInitEval(plan *initPlan, shared *initSharedState, src *SourcePackage, inPackageInit bool) *pureInitEval {
+	return &pureInitEval{
+		plan:          plan,
+		shared:        shared,
+		src:           src,
+		inPackageInit: inPackageInit,
+		gBytes:        make(map[*types.Var][]byte),
+		gSliceLens:    make(map[*types.Var]int64),
+		gConst:        make(map[*types.Var]constant.Value),
+		gPtrs:         make(map[*types.Var]*rodataPtrAlloc),
+		gFuncs:        make(map[*types.Var]ast.Expr),
+		gStrMaps:      make(map[*types.Var]*mir.RodataStringMapInfo),
+		gFoldedOnce:   make(map[*types.Var]bool),
+		gGodebug:      make(map[*types.Var]bool),
+		written:       make(map[*types.Var]bool),
 	}
-	ev := &pureInitEval{
-		plan:     plan,
-		shared:   shared,
-		src:      src,
-		gBytes:   make(map[*types.Var][]byte),
-		gConst:   make(map[*types.Var]constant.Value),
-		gPtrs:    make(map[*types.Var]*rodataPtrAlloc),
-		gFuncs:   make(map[*types.Var]ast.Expr),
-		gStrMaps: make(map[*types.Var]*mir.RodataStringMapInfo),
-		written:  make(map[*types.Var]bool),
+}
+
+func (e *pureInitEval) initNamedResults(fnType *ast.FuncType) error {
+	if fnType == nil || fnType.Results == nil {
+		return nil
 	}
-	ev.pushScope()
-	defer ev.popScope()
-	if _, err := ev.execStmts(body.List); err != nil {
-		return err
-	}
-	// Commit staged writes transactionally.
-	for v := range ev.written {
-		if raw, ok := ev.gBytes[v]; ok {
-			plan.values[v] = append([]byte(nil), raw...)
-			delete(plan.unsupported, v)
-		}
-		if cv, ok := ev.gConst[v]; ok {
-			plan.constants[v] = cv
-			delete(plan.unsupported, v)
-		}
-		if pa, ok := ev.gPtrs[v]; ok {
-			plan.memPtrs[v] = pa
-			delete(plan.unsupported, v)
-		}
-		if fnExpr, ok := ev.gFuncs[v]; ok {
-			plan.hydratedFuncGlobals[v] = fnExpr
-			delete(plan.unsupported, v)
-		}
-		if sm, ok := ev.gStrMaps[v]; ok {
-			plan.stringMaps[v] = sm
-			delete(plan.unsupported, v)
+	for _, field := range fnType.Results.List {
+		for _, name := range field.Names {
+			v, ok := e.src.TypesInfo.Defs[name].(*types.Var)
+			if !ok {
+				continue
+			}
+			zv, err := e.zeroVal(v.Type())
+			if err != nil {
+				return err
+			}
+			e.defineLocal(v, zv)
+			e.namedResults = append(e.namedResults, v)
 		}
 	}
 	return nil
+}
+
+func (e *pureInitEval) collectNamedResults() {
+	if len(e.namedResults) == 0 {
+		return
+	}
+	e.retVals = e.retVals[:0]
+	for _, rv := range e.namedResults {
+		if pv, ok := e.lookupLocal(rv); ok {
+			e.retVals = append(e.retVals, *pv)
+		}
+	}
+}
+
+func (e *pureInitEval) commit() {
+	plan := e.plan
+	for v := range e.written {
+		if raw, ok := e.gBytes[v]; ok {
+			cp := append([]byte(nil), raw...)
+			plan.values[v] = cp
+			if slLen, isSlice := e.gSliceLens[v]; isSlice {
+				plan.sliceLengths[v] = slLen
+				if plan.shared != nil {
+					plan.shared.sliceValues[v] = cp
+					plan.shared.sliceLengths[v] = slLen
+				}
+			} else if mir.IsScalar(v.Type()) {
+				if _, hasConst := e.gConst[v]; !hasConst {
+					if cv, err := e.readMemScalar(cp, 0, v.Type()); err == nil {
+						plan.constants[v] = NormalizeStaticConstant(cv, v.Type(), e.src.TypesSizes)
+					}
+				}
+			}
+			delete(plan.unsupported, v)
+		}
+		if cv, ok := e.gConst[v]; ok {
+			plan.constants[v] = cv
+			delete(plan.unsupported, v)
+		}
+		if pa, ok := e.gPtrs[v]; ok {
+			plan.memPtrs[v] = pa
+			delete(plan.unsupported, v)
+		}
+		if fnExpr, ok := e.gFuncs[v]; ok {
+			plan.hydratedFuncGlobals[v] = fnExpr
+			delete(plan.unsupported, v)
+		}
+		if sm, ok := e.gStrMaps[v]; ok {
+			plan.stringMaps[v] = sm
+			delete(plan.unsupported, v)
+		}
+		if e.gGodebug[v] {
+			plan.godebugSettings[v] = true
+			delete(plan.unsupported, v)
+		}
+	}
+	for onceVar := range e.gFoldedOnce {
+		plan.foldedSyncOnce[onceVar] = true
+	}
+}
+
+func evalPureOnceFuncASTWithResults(plan *initPlan, body *ast.BlockStmt, fnType *ast.FuncType, src *SourcePackage, shared *initSharedState) ([]pureVal, error) {
+	if plan == nil || body == nil || src == nil || src.TypesInfo == nil || src.TypesSizes == nil {
+		return nil, diag.Errorf("pure once evaluator missing package metadata")
+	}
+	ev := newPureInitEval(plan, shared, src, false)
+	ev.pushScope()
+	defer ev.popScope()
+	if err := ev.initNamedResults(fnType); err != nil {
+		return nil, err
+	}
+	flow, err := ev.execStmts(body.List)
+	if err != nil {
+		return nil, err
+	}
+	if flow != pureFlowReturn && len(ev.namedResults) > 0 {
+		ev.collectNamedResults()
+	}
+	ev.commit()
+	return ev.retVals, nil
 }
 
 func (e *pureInitEval) tick() error {
@@ -4613,6 +6090,9 @@ func (e *pureInitEval) zeroVal(typ types.Type) (pureVal, error) {
 	if mir.IsStringType(typ) {
 		return pureVal{kind: pureValScalar, typ: typ, cval: constant.MakeString("")}, nil
 	}
+	if mir.IsErrorType(typ) {
+		return pureVal{kind: pureValNil, typ: typ, isNil: true}, nil
+	}
 	if mir.IsMemoryType(typ) {
 		sz := e.src.TypesSizes.Sizeof(typ)
 		if sz < 0 || sz > maxFoldedOnceTableBytes {
@@ -4620,7 +6100,25 @@ func (e *pureInitEval) zeroVal(typ types.Type) (pureVal, error) {
 		}
 		return pureVal{kind: pureValMem, typ: typ, bytes: make([]byte, int(sz))}, nil
 	}
-	return pureVal{}, diag.Errorf("unsupported type %s in pure sync.Once initializer", typ)
+	if ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
+		return pureVal{kind: pureValPtr, typ: typ, elemType: ptr.Elem(), isNil: true}, nil
+	}
+	if sl, ok := types.Unalias(typ).Underlying().(*types.Slice); ok {
+		if mir.IsStringType(sl.Elem()) {
+			return pureVal{kind: pureValStringSlice, typ: typ, isNil: true}, nil
+		}
+		if mir.IsMemoryType(sl.Elem()) {
+			stride := e.src.TypesSizes.Sizeof(sl.Elem())
+			return pureVal{kind: pureValSlice, typ: typ, elemType: sl.Elem(), sliceStride: stride, isNil: true}, nil
+		}
+	}
+	if IsReadOnlyStringMapGlobalType(typ) {
+		return pureVal{kind: pureValStringMap, typ: typ, isNil: true}, nil
+	}
+	if isHydratedFuncGlobalType(typ) {
+		return pureVal{kind: pureValFunc, typ: typ, isNil: true}, nil
+	}
+	return pureVal{}, diag.Errorf("unsupported type %s in pure init evaluator", typ)
 }
 
 func (e *pureInitEval) ensureGlobalBytes(v *types.Var) ([]byte, error) {
@@ -4823,6 +6321,10 @@ func (e *pureInitEval) execStmt(stmt ast.Stmt) (pureFlow, error) {
 		}
 		return pureFlowNone, diag.Errorf("unsupported branch %s in pure sync.Once", s.Tok)
 	case *ast.ReturnStmt:
+		if len(s.Results) == 0 && len(e.namedResults) > 0 {
+			e.collectNamedResults()
+			return pureFlowReturn, nil
+		}
 		e.retVals = e.retVals[:0]
 		for _, r := range s.Results {
 			v, err := e.evalExpr(r)
@@ -4849,29 +6351,47 @@ func (e *pureInitEval) execRange(s *ast.RangeStmt) (pureFlow, error) {
 	}
 	var count int64
 	var xVal pureVal
-	var isArr, isStr, isStrSlice bool
+	var isArr, isMemSlice, isStr, isStrSlice bool
 	switch u := types.Unalias(xType).Underlying().(type) {
 	case *types.Array:
 		count = u.Len()
-		isArr = true
-		var err error
-		if s.Value != nil {
-			xVal, err = e.evalExpr(s.X)
-			if err != nil {
-				return pureFlowNone, err
+		if mir.IsStringType(u.Elem()) {
+			v, err := e.evalExpr(s.X)
+			if err != nil || v.kind != pureValStringSlice {
+				return pureFlowNone, diag.Errorf("range string array is not constant")
+			}
+			xVal = v
+			isStrSlice = true
+			count = int64(len(v.strSlice))
+		} else {
+			isArr = true
+			var err error
+			if s.Value != nil {
+				xVal, err = e.evalExpr(s.X)
+				if err != nil {
+					return pureFlowNone, err
+				}
 			}
 		}
 	case *types.Slice:
-		if !mir.IsStringType(u.Elem()) {
-			return pureFlowNone, diag.Errorf("unsupported slice range type %s in pure sync.Once", xType)
-		}
 		v, err := e.evalExpr(s.X)
-		if err != nil || v.kind != pureValStringSlice {
-			return pureFlowNone, diag.Errorf("range string slice is not constant")
+		if err != nil {
+			return pureFlowNone, err
 		}
-		xVal = v
-		isStrSlice = true
-		count = int64(len(v.strSlice))
+		if mir.IsStringType(u.Elem()) {
+			if v.kind != pureValStringSlice {
+				return pureFlowNone, diag.Errorf("range string slice is not constant")
+			}
+			xVal = v
+			isStrSlice = true
+			count = int64(len(v.strSlice))
+		} else if mir.IsMemoryType(u.Elem()) && v.kind == pureValSlice {
+			xVal = v
+			isMemSlice = true
+			count = v.sliceLen
+		} else {
+			return pureFlowNone, diag.Errorf("unsupported slice range type %s in pure init", xType)
+		}
 	case *types.Basic:
 		if u.Info()&types.IsInteger != 0 {
 			v, err := e.evalExpr(s.X)
@@ -4941,6 +6461,18 @@ func (e *pureInitEval) execRange(s *ast.RangeStmt) (pureFlow, error) {
 					vv = pureVal{kind: pureValScalar, typ: arr.Elem(), cval: cv}
 				} else {
 					vv = pureVal{kind: pureValMem, typ: arr.Elem(), bytes: append([]byte(nil), xVal.bytes[off:off+stride]...)}
+				}
+			} else if isMemSlice {
+				stride := int(xVal.sliceStride)
+				off := int(i) * stride
+				if mir.IsScalar(xVal.elemType) {
+					cv, err := e.readMemScalar(xVal.bytes, off, xVal.elemType)
+					if err != nil {
+						return pureFlowNone, err
+					}
+					vv = pureVal{kind: pureValScalar, typ: xVal.elemType, cval: cv}
+				} else {
+					vv = pureVal{kind: pureValMem, typ: xVal.elemType, bytes: append([]byte(nil), xVal.bytes[off:off+stride]...)}
 				}
 			} else if isStr {
 				str := constant.StringVal(xVal.cval)
@@ -5030,16 +6562,39 @@ func (e *pureInitEval) execSwitch(s *ast.SwitchStmt) (pureFlow, error) {
 }
 
 func (e *pureInitEval) execAssign(s *ast.AssignStmt) error {
-	if len(s.Lhs) != len(s.Rhs) {
-		return diag.Errorf("multi-return assignment not supported in pure sync.Once")
+	if e.inPackageInit && s.Tok == token.ASSIGN && len(s.Lhs) == 1 && len(s.Rhs) == 1 {
+		if id, ok := unparen(s.Lhs[0]).(*ast.Ident); ok {
+			if variable, ok := e.src.TypesInfo.Uses[id].(*types.Var); ok && variable.Pkg() == e.src.Types && mir.IsChannelType(variable.Type()) {
+				// Channel initialization has its own lowering and validation path.
+				return nil
+			}
+		}
 	}
-	rhsVals := make([]pureVal, len(s.Rhs))
-	for i, r := range s.Rhs {
-		v, err := e.evalExpr(r)
+	var rhsVals []pureVal
+	if len(s.Lhs) == len(s.Rhs) {
+		rhsVals = make([]pureVal, len(s.Rhs))
+		for i, r := range s.Rhs {
+			v, err := e.evalExpr(r)
+			if err != nil {
+				return err
+			}
+			rhsVals[i] = v
+		}
+	} else if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
+		call, ok := unparen(s.Rhs[0]).(*ast.CallExpr)
+		if !ok {
+			return diag.Errorf("multi-return assignment requires a call expression")
+		}
+		vals, err := e.evalCallMulti(call)
 		if err != nil {
 			return err
 		}
-		rhsVals[i] = v
+		if len(vals) != len(s.Lhs) {
+			return diag.Errorf("multi-return assignment count mismatch: got %d, want %d", len(vals), len(s.Lhs))
+		}
+		rhsVals = vals
+	} else {
+		return diag.Errorf("assignment arity mismatch")
 	}
 	if s.Tok == token.DEFINE {
 		for i, lhs := range s.Lhs {
@@ -5131,23 +6686,47 @@ func (e *pureInitEval) resolveLValue(expr ast.Expr) (buf []byte, off int, typ ty
 		}
 		if pv, ok := e.lookupLocal(v); ok {
 			if pv.kind == pureValMem {
-				return pv.bytes, 0, v.Type(), nil, v, nil
+				return pv.bytes, 0, v.Type(), pv.globalOwner, v, nil
 			}
 			if pv.kind == pureValPtr && pv.bytes != nil {
-				return pv.bytes, 0, pv.elemType, nil, v, nil
+				return pv.bytes, 0, pv.elemType, pv.globalOwner, v, nil
 			}
-			return nil, 0, v.Type(), nil, v, nil
+			if pv.kind == pureValSlice && pv.bytes != nil {
+				return pv.bytes, 0, v.Type(), pv.globalOwner, v, nil
+			}
+			return nil, 0, v.Type(), pv.globalOwner, v, nil
 		}
 		if v.Pkg() != e.src.Types || v.IsField() {
-			return nil, 0, nil, nil, nil, diag.Errorf("cannot write to external variable %s in pure sync.Once", v.Name())
+			return nil, 0, nil, nil, nil, diag.Errorf("cannot write to external variable %s in pure init", v.Name())
 		}
 		if isReadOnlyMemPtrGlobalType(v.Type()) {
 			if pa, ok := e.gPtrs[v]; ok && pa != nil && pa.data != nil {
 				return pa.data, 0, pa.elemType, v, nil, nil
 			}
+			if pa, ok := e.plan.memPtrs[v]; ok && pa != nil && pa.data != nil {
+				cp := &rodataPtrAlloc{
+					elemType: pa.elemType,
+					data:     append([]byte(nil), pa.data...),
+					align:    pa.align,
+				}
+				e.gPtrs[v] = cp
+				return cp.data, 0, cp.elemType, v, nil, nil
+			}
 			return nil, 0, v.Type(), v, nil, nil
 		}
-		if isHydratedFuncGlobalType(v.Type()) || IsReadOnlyStringMapGlobalType(v.Type()) {
+		if isReadOnlySliceGlobalType(v.Type()) {
+			if raw, ok := e.gBytes[v]; ok {
+				return raw, 0, v.Type(), v, nil, nil
+			}
+			if existing, ok := e.plan.values[v]; ok && e.plan.sliceLengths[v] > 0 {
+				raw := append([]byte(nil), existing...)
+				e.gBytes[v] = raw
+				e.gSliceLens[v] = e.plan.sliceLengths[v]
+				return raw, 0, v.Type(), v, nil, nil
+			}
+			return nil, 0, v.Type(), v, nil, nil
+		}
+		if isHydratedFuncGlobalType(v.Type()) || IsReadOnlyStringMapGlobalType(v.Type()) || isGodebugSettingPtrType(v.Type()) {
 			return nil, 0, v.Type(), v, nil, nil
 		}
 		raw, err := e.ensureGlobalBytes(v)
@@ -5166,20 +6745,33 @@ func (e *pureInitEval) resolveLValue(expr ast.Expr) (buf []byte, off int, typ ty
 		if err != nil || baseBuf == nil {
 			return nil, 0, nil, nil, nil, diag.Errorf("indexed target is not addressable memory")
 		}
-		arr, ok := types.Unalias(baseTyp).Underlying().(*types.Array)
-		if !ok {
-			return nil, 0, nil, nil, nil, diag.Errorf("indexed target type %s is not a fixed array", baseTyp)
-		}
 		idxVal, err := e.evalExpr(x.Index)
 		if err != nil || idxVal.kind != pureValScalar {
-			return nil, 0, nil, nil, nil, diag.Errorf("array index is not a scalar")
+			return nil, 0, nil, nil, nil, diag.Errorf("index is not a scalar")
 		}
 		idx, ok := constant.Int64Val(constant.ToInt(idxVal.cval))
-		if !ok || idx < 0 || idx >= arr.Len() {
-			return nil, 0, nil, nil, nil, diag.Errorf("array index %d out of bounds [0, %d)", idx, arr.Len())
+		if !ok || idx < 0 {
+			return nil, 0, nil, nil, nil, diag.Errorf("index %d is negative or invalid", idx)
 		}
-		stride := int(e.src.TypesSizes.Sizeof(arr.Elem()))
-		return baseBuf, baseOff + int(idx)*stride, arr.Elem(), gv, lv, nil
+		switch u := types.Unalias(baseTyp).Underlying().(type) {
+		case *types.Array:
+			if idx >= u.Len() {
+				return nil, 0, nil, nil, nil, diag.Errorf("array index %d out of bounds [0, %d)", idx, u.Len())
+			}
+			stride := int(e.src.TypesSizes.Sizeof(u.Elem()))
+			return baseBuf, baseOff + int(idx)*stride, u.Elem(), gv, lv, nil
+		case *types.Slice:
+			if !mir.IsMemoryType(u.Elem()) {
+				return nil, 0, nil, nil, nil, diag.Errorf("indexed slice element %s is not a memory type", u.Elem())
+			}
+			stride := int(e.src.TypesSizes.Sizeof(u.Elem()))
+			if stride <= 0 || baseOff+int(idx+1)*stride > len(baseBuf) {
+				return nil, 0, nil, nil, nil, diag.Errorf("slice index %d out of bounds", idx)
+			}
+			return baseBuf, baseOff + int(idx)*stride, u.Elem(), gv, lv, nil
+		default:
+			return nil, 0, nil, nil, nil, diag.Errorf("indexed target type %s is not a fixed array or slice", baseTyp)
+		}
 	case *ast.SelectorExpr:
 		baseBuf, baseOff, baseTyp, gv, lv, err := e.resolveLValue(x.X)
 		if err != nil || baseBuf == nil {
@@ -5196,7 +6788,7 @@ func (e *pureInitEval) resolveLValue(expr ast.Expr) (buf []byte, off int, typ ty
 		offsets := e.src.TypesSizes.Offsetsof(mir.StructFields(st))
 		return baseBuf, baseOff + int(offsets[idx]), st.Field(idx).Type(), gv, lv, nil
 	default:
-		return nil, 0, nil, nil, nil, diag.Errorf("unsupported assignment target %T in pure sync.Once", expr)
+		return nil, 0, nil, nil, nil, diag.Errorf("unsupported assignment target %T in pure init", expr)
 	}
 }
 
@@ -5205,19 +6797,24 @@ func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
 		if id, ok := unparen(idxExpr.X).(*ast.Ident); ok {
 			if mapVar, ok := e.src.TypesInfo.Uses[id].(*types.Var); ok && mapVar.Pkg() == e.src.Types && IsReadOnlyStringMapGlobalType(mapVar.Type()) {
 				sm := e.gStrMaps[mapVar]
-				if sm == nil {
-					sm = e.plan.stringMaps[mapVar]
+				if sm == nil && e.plan.stringMaps[mapVar] != nil {
+					orig := e.plan.stringMaps[mapVar]
+					sm = &mir.RodataStringMapInfo{
+						ValType: orig.ValType,
+						Entries: append([]mir.RodataStringMapEntry(nil), orig.Entries...),
+					}
+					e.gStrMaps[mapVar] = sm
 				}
 				if sm == nil {
-					return diag.Errorf("map %s not initialized in pure sync.Once", mapVar.Name())
+					return diag.Errorf("map %s not initialized in pure init", mapVar.Name())
 				}
 				keyVal, err := e.evalExpr(idxExpr.Index)
 				if err != nil || keyVal.kind != pureValScalar || keyVal.cval.Kind() != constant.String {
-					return diag.Errorf("map key in pure sync.Once must be a constant string")
+					return diag.Errorf("map key in pure init must be a constant string")
 				}
 				keyStr := constant.StringVal(keyVal.cval)
 				if val.kind != pureValScalar {
-					return diag.Errorf("map value in pure sync.Once must be a scalar or string")
+					return diag.Errorf("map value in pure init must be a scalar or string")
 				}
 				var entry mir.RodataStringMapEntry
 				entry.Key = keyStr
@@ -5251,7 +6848,15 @@ func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
 		}
 	}
 	if id, ok := unparen(lhs).(*ast.Ident); ok {
-		if v, ok := e.src.TypesInfo.Uses[id].(*types.Var); ok && v.Pkg() == e.src.Types && !v.IsField() {
+		if v, ok := e.src.TypesInfo.Uses[id].(*types.Var); ok && isPackageLocalVar(v, e.src.Types) {
+			if e.inPackageInit && mir.IsScalar(v.Type()) && e.plan.unsupported[v] != "" && !e.written[v] {
+				return diag.Errorf("init assignment depends on unsupported initializer for %s", v.Name())
+			}
+			if val.kind == pureValPtr && isGodebugSettingPtrType(v.Type()) {
+				e.gGodebug[v] = true
+				e.written[v] = true
+				return nil
+			}
 			if val.kind == pureValPtr && isReadOnlyMemPtrGlobalType(v.Type()) {
 				al := int(e.src.TypesSizes.Alignof(val.elemType))
 				if al <= 0 || al > 8 {
@@ -5262,6 +6867,12 @@ func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
 					data:     append([]byte(nil), val.bytes...),
 					align:    al,
 				}
+				e.written[v] = true
+				return nil
+			}
+			if val.kind == pureValSlice && isReadOnlySliceGlobalType(v.Type()) {
+				e.gBytes[v] = append([]byte(nil), val.bytes...)
+				e.gSliceLens[v] = val.sliceLen
 				e.written[v] = true
 				return nil
 			}
@@ -5288,11 +6899,23 @@ func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
 			pv.typ = typ
 			return nil
 		}
-		if val.kind == pureValPtr {
+		if mir.IsStringType(typ) && val.kind == pureValScalar && val.cval.Kind() == constant.String {
+			pv.cval = val.cval
+			pv.typ = typ
+			return nil
+		}
+		if val.kind == pureValPtr || val.kind == pureValSlice || val.kind == pureValStringSlice || val.kind == pureValStringMap || val.kind == pureValFunc || val.kind == pureValNil {
 			*pv = val
 			return nil
 		}
-		return diag.Errorf("cannot assign non-scalar to local scalar %s", lv.Name())
+		return diag.Errorf("cannot assign non-scalar to local %s", lv.Name())
+	}
+	if lv != nil && (val.kind == pureValSlice || val.kind == pureValPtr) {
+		if _, isIdent := unparen(lhs).(*ast.Ident); isIdent {
+			pv, _ := e.lookupLocal(lv)
+			*pv = val
+			return nil
+		}
 	}
 	if mir.IsScalar(typ) {
 		if val.kind != pureValScalar {
@@ -5324,6 +6947,247 @@ func (e *pureInitEval) assignTarget(lhs ast.Expr, val pureVal) error {
 	return nil
 }
 
+func (e *pureInitEval) lookupGlobalVal(obj *types.Var) (pureVal, bool, error) {
+	if obj == nil || obj.IsField() {
+		return pureVal{}, false, nil
+	}
+	if isDisabledFeatureEnabledVar(obj) {
+		return pureVal{kind: pureValScalar, typ: obj.Type(), cval: constant.MakeBool(false)}, true, nil
+	}
+	if obj.Pkg() != nil && obj.Pkg().Path() == "internal/cpu" && mir.IsBool(obj.Type()) {
+		return pureVal{kind: pureValScalar, typ: obj.Type(), cval: constant.MakeBool(false)}, true, nil
+	}
+	if isGodebugSettingPtrType(obj.Type()) {
+		ptr, _ := types.Unalias(obj.Type()).Underlying().(*types.Pointer)
+		return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: ptr.Elem(), isNil: true}, true, nil
+	}
+	if pa, ok := e.gPtrs[obj]; ok && pa != nil {
+		return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: pa.elemType, bytes: pa.data, globalOwner: obj}, true, nil
+	}
+	if pa, ok := e.plan.memPtrs[obj]; ok && pa != nil {
+		return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: pa.elemType, bytes: pa.data, globalOwner: obj}, true, nil
+	}
+	if sm, ok := e.gStrMaps[obj]; ok {
+		return pureVal{kind: pureValStringMap, typ: obj.Type(), strMap: sm, isNil: sm == nil, globalOwner: obj}, true, nil
+	}
+	if sm, ok := e.plan.stringMaps[obj]; ok {
+		return pureVal{kind: pureValStringMap, typ: obj.Type(), strMap: sm, isNil: sm == nil, globalOwner: obj}, true, nil
+	}
+	if sa, ok := e.plan.stringArrays[obj]; ok {
+		return pureVal{kind: pureValStringSlice, typ: obj.Type(), strSlice: sa}, true, nil
+	}
+	if e.shared != nil {
+		if sa, ok := e.shared.stringArrays[obj]; ok {
+			return pureVal{kind: pureValStringSlice, typ: obj.Type(), strSlice: sa}, true, nil
+		}
+	}
+	if ss, ok := e.plan.stringSlices[obj]; ok {
+		return pureVal{kind: pureValStringSlice, typ: obj.Type(), strSlice: ss}, true, nil
+	}
+	if e.shared != nil {
+		if ss, ok := e.shared.stringSlices[obj]; ok {
+			return pureVal{kind: pureValStringSlice, typ: obj.Type(), strSlice: ss}, true, nil
+		}
+	}
+	if cv, ok := e.gConst[obj]; ok {
+		return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, true, nil
+	}
+	if raw, ok := e.gBytes[obj]; ok {
+		if slLen, isSlice := e.gSliceLens[obj]; isSlice {
+			sl, _ := types.Unalias(obj.Type()).Underlying().(*types.Slice)
+			stride := e.src.TypesSizes.Sizeof(sl.Elem())
+			return pureVal{kind: pureValSlice, typ: obj.Type(), elemType: sl.Elem(), bytes: raw, sliceLen: slLen, sliceStride: stride, globalOwner: obj}, true, nil
+		}
+		if mir.IsScalar(obj.Type()) {
+			cv, err := e.readMemScalar(raw, 0, obj.Type())
+			if err != nil {
+				return pureVal{}, true, err
+			}
+			return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, true, nil
+		}
+		return pureVal{kind: pureValMem, typ: obj.Type(), bytes: raw, globalOwner: obj}, true, nil
+	}
+	if reason := e.plan.unsupported[obj]; reason != "" && !e.written[obj] {
+		return pureVal{}, true, diag.Errorf("variable %s has unsupported initializer: %s", obj.Name(), reason)
+	}
+	if cv, ok := e.plan.constants[obj]; ok {
+		return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, true, nil
+	}
+	if raw, ok := e.plan.values[obj]; ok {
+		if slLen, isSlice := e.plan.sliceLengths[obj]; isSlice && isReadOnlySliceGlobalType(obj.Type()) {
+			sl, _ := types.Unalias(obj.Type()).Underlying().(*types.Slice)
+			stride := e.src.TypesSizes.Sizeof(sl.Elem())
+			return pureVal{kind: pureValSlice, typ: obj.Type(), elemType: sl.Elem(), bytes: raw, sliceLen: slLen, sliceStride: stride, globalOwner: obj}, true, nil
+		}
+		if mir.IsScalar(obj.Type()) {
+			cv, err := e.readMemScalar(raw, 0, obj.Type())
+			if err != nil {
+				return pureVal{}, true, err
+			}
+			return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, true, nil
+		}
+		return pureVal{kind: pureValMem, typ: obj.Type(), bytes: raw, globalOwner: obj}, true, nil
+	}
+	if e.shared != nil {
+		if raw, ok := e.shared.sliceValues[obj]; ok && isReadOnlySliceGlobalType(obj.Type()) {
+			sl, _ := types.Unalias(obj.Type()).Underlying().(*types.Slice)
+			stride := e.src.TypesSizes.Sizeof(sl.Elem())
+			return pureVal{kind: pureValSlice, typ: obj.Type(), elemType: sl.Elem(), bytes: raw, sliceLen: e.shared.sliceLengths[obj], sliceStride: stride}, true, nil
+		}
+	}
+	if obj.Pkg() == e.src.Types {
+		if isReadOnlyMemPtrGlobalType(obj.Type()) {
+			ptr, _ := types.Unalias(obj.Type()).Underlying().(*types.Pointer)
+			return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: ptr.Elem(), isNil: true}, true, nil
+		}
+		if IsReadOnlyStringMapGlobalType(obj.Type()) {
+			return pureVal{kind: pureValStringMap, typ: obj.Type(), isNil: true}, true, nil
+		}
+		if isReadOnlySliceGlobalType(obj.Type()) {
+			sl, _ := types.Unalias(obj.Type()).Underlying().(*types.Slice)
+			stride := e.src.TypesSizes.Sizeof(sl.Elem())
+			return pureVal{kind: pureValSlice, typ: obj.Type(), elemType: sl.Elem(), sliceStride: stride, isNil: true}, true, nil
+		}
+		if mir.IsMemoryType(obj.Type()) {
+			raw, err := e.ensureGlobalBytes(obj)
+			if err != nil {
+				return pureVal{}, true, err
+			}
+			if mir.IsScalar(obj.Type()) {
+				cv, err := e.readMemScalar(raw, 0, obj.Type())
+				if err != nil {
+					return pureVal{}, true, err
+				}
+				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, true, nil
+			}
+			return pureVal{kind: pureValMem, typ: obj.Type(), bytes: raw, globalOwner: obj}, true, nil
+		}
+	}
+	return pureVal{}, false, nil
+}
+
+func isPureValNil(v pureVal) bool {
+	switch v.kind {
+	case pureValNil:
+		return true
+	case pureValPtr:
+		return v.isNil || v.bytes == nil
+	case pureValSlice:
+		return v.isNil
+	case pureValStringSlice:
+		return v.isNil
+	case pureValStringMap:
+		return v.isNil || v.strMap == nil
+	case pureValFunc:
+		return v.isNil || v.funcExpr == nil
+	default:
+		return false
+	}
+}
+
+func (e *pureInitEval) encodePureCompositeLit(data []byte, base int, typ types.Type, expr ast.Expr) error {
+	typ = types.Unalias(typ)
+	if expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	switch u := typ.Underlying().(type) {
+	case *types.Basic:
+		v, err := e.evalExpr(expr)
+		if err != nil || v.kind != pureValScalar {
+			return diag.Errorf("composite literal scalar element is not a constant scalar")
+		}
+		norm := NormalizeStaticConstant(v.cval, typ, e.src.TypesSizes)
+		return WriteGlobalScalar(data, base, typ, norm, e.src.TypesSizes)
+	case *types.Array:
+		if u.Len() == 0 {
+			return nil
+		}
+		lit, ok := expr.(*ast.CompositeLit)
+		if !ok {
+			v, err := e.evalExpr(expr)
+			if err != nil || v.kind != pureValMem {
+				return diag.Errorf("array element initializer must be a composite literal or array value")
+			}
+			sz := int(e.src.TypesSizes.Sizeof(typ))
+			if len(v.bytes) != sz || base < 0 || base+sz > len(data) {
+				return diag.Errorf("array value size mismatch")
+			}
+			copy(data[base:base+sz], v.bytes)
+			return nil
+		}
+		stride := e.src.TypesSizes.Sizeof(u.Elem())
+		var nextIdx int64
+		for _, elt := range lit.Elts {
+			idx := nextIdx
+			valExpr := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				kvIdx, err := e.evalExpr(kv.Key)
+				if err != nil || kvIdx.kind != pureValScalar {
+					return diag.Errorf("array literal index is not scalar")
+				}
+				i64, ok := constant.Int64Val(constant.ToInt(kvIdx.cval))
+				if !ok {
+					return diag.Errorf("array literal index is not int64")
+				}
+				idx = i64
+				valExpr = kv.Value
+			}
+			if idx < 0 || idx >= u.Len() {
+				return diag.Errorf("array literal index %d out of bounds [0, %d)", idx, u.Len())
+			}
+			if err := e.encodePureCompositeLit(data, base+int(idx*stride), u.Elem(), valExpr); err != nil {
+				return err
+			}
+			nextIdx = idx + 1
+		}
+		return nil
+	case *types.Struct:
+		lit, ok := expr.(*ast.CompositeLit)
+		if !ok {
+			v, err := e.evalExpr(expr)
+			if err != nil || v.kind != pureValMem {
+				return diag.Errorf("struct element initializer must be a composite literal or struct value")
+			}
+			sz := int(e.src.TypesSizes.Sizeof(typ))
+			if len(v.bytes) != sz || base < 0 || base+sz > len(data) {
+				return diag.Errorf("struct value size mismatch")
+			}
+			copy(data[base:base+sz], v.bytes)
+			return nil
+		}
+		offsets := e.src.TypesSizes.Offsetsof(mir.StructFields(u))
+		fieldPos := 0
+		for _, elt := range lit.Elts {
+			idx := fieldPos
+			valExpr := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				var err error
+				idx, err = staticStructFieldIndex(kv.Key, u, e.src.TypesInfo)
+				if err != nil {
+					return err
+				}
+				valExpr = kv.Value
+			} else {
+				fieldPos++
+			}
+			if idx < 0 || idx >= u.NumFields() {
+				return diag.Errorf("struct field index %d out of bounds", idx)
+			}
+			ft := u.Field(idx).Type()
+			if isZeroSizedArrayType(ft) || IsZeroSizedStructType(ft) {
+				continue
+			}
+			if err := e.encodePureCompositeLit(data, base+int(offsets[idx]), ft, valExpr); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return diag.Errorf("unsupported composite literal element type %s", typ)
+	}
+}
+
 func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 	if err := e.tick(); err != nil {
 		return pureVal{}, err
@@ -5336,6 +7200,9 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 	case *ast.FuncLit:
 		return pureVal{kind: pureValFunc, typ: e.src.TypesInfo.TypeOf(x), funcExpr: x}, nil
 	case *ast.Ident:
+		if x.Name == "nil" && e.src.TypesInfo.Uses[x] == types.Universe.Lookup("nil") {
+			return pureVal{kind: pureValNil, typ: e.src.TypesInfo.TypeOf(x), isNil: true}, nil
+		}
 		switch obj := e.src.TypesInfo.Uses[x].(type) {
 		case *types.Func:
 			return pureVal{kind: pureValFunc, typ: obj.Type(), funcExpr: x}, nil
@@ -5345,54 +7212,11 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			if pv, ok := e.lookupLocal(obj); ok {
 				return *pv, nil
 			}
-			if pa, ok := e.gPtrs[obj]; ok && pa != nil {
-				return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: pa.elemType, bytes: pa.data}, nil
-			}
-			if pa, ok := e.plan.memPtrs[obj]; ok && pa != nil {
-				return pureVal{kind: pureValPtr, typ: obj.Type(), elemType: pa.elemType, bytes: pa.data}, nil
-			}
-			if cv, ok := e.gConst[obj]; ok {
-				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
-			}
-			if raw, ok := e.gBytes[obj]; ok {
-				if mir.IsScalar(obj.Type()) {
-					cv, err := e.readMemScalar(raw, 0, obj.Type())
-					if err != nil {
-						return pureVal{}, err
-					}
-					return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
-				}
-				return pureVal{kind: pureValMem, typ: obj.Type(), bytes: raw}, nil
-			}
-			if cv, ok := e.plan.constants[obj]; ok {
-				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
-			}
-			if raw, ok := e.plan.values[obj]; ok {
-				if mir.IsScalar(obj.Type()) {
-					cv, err := e.readMemScalar(raw, 0, obj.Type())
-					if err != nil {
-						return pureVal{}, err
-					}
-					return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
-				}
-				return pureVal{kind: pureValMem, typ: obj.Type(), bytes: raw}, nil
-			}
-			if obj.Pkg() == e.src.Types && mir.IsMemoryType(obj.Type()) {
-				raw, err := e.ensureGlobalBytes(obj)
-				if err != nil {
-					return pureVal{}, err
-				}
-				if mir.IsScalar(obj.Type()) {
-					cv, err := e.readMemScalar(raw, 0, obj.Type())
-					if err != nil {
-						return pureVal{}, err
-					}
-					return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
-				}
-				return pureVal{kind: pureValMem, typ: obj.Type(), bytes: raw}, nil
+			if val, found, err := e.lookupGlobalVal(obj); found {
+				return val, err
 			}
 		}
-		return pureVal{}, diag.Errorf("unresolved identifier %s in pure sync.Once", x.Name)
+		return pureVal{}, diag.Errorf("unresolved identifier %s in pure init", x.Name)
 	case *ast.SelectorExpr:
 		if obj, ok := e.src.TypesInfo.Uses[x.Sel].(*types.Func); ok {
 			return pureVal{kind: pureValFunc, typ: obj.Type(), funcExpr: x}, nil
@@ -5401,23 +7225,16 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			return pureVal{kind: pureValScalar, typ: obj.Type(), cval: obj.Val()}, nil
 		}
 		if obj, ok := e.src.TypesInfo.Uses[x.Sel].(*types.Var); ok && !obj.IsField() {
-			if cv, ok := e.plan.constants[obj]; ok {
-				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: cv}, nil
-			}
-			if obj.Pkg() != nil && obj.Pkg().Path() == "internal/cpu" && mir.IsBool(obj.Type()) {
-				return pureVal{kind: pureValScalar, typ: obj.Type(), cval: constant.MakeBool(false)}, nil
+			if val, found, err := e.lookupGlobalVal(obj); found {
+				return val, err
 			}
 		}
-		if ft := e.src.TypesInfo.TypeOf(x); ft != nil && mir.IsBool(ft) {
-			if baseTyp := e.src.TypesInfo.TypeOf(x.X); baseTyp != nil {
-				if named, ok := types.Unalias(baseTyp).(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "internal/cpu" {
-					return pureVal{kind: pureValScalar, typ: ft, cval: constant.MakeBool(false)}, nil
-				}
-			}
+		if ft := e.src.TypesInfo.TypeOf(x); ft != nil && mir.IsBool(ft) && isRootedInInternalCPU(x, e.src.TypesInfo) {
+			return pureVal{kind: pureValScalar, typ: ft, cval: constant.MakeBool(false)}, nil
 		}
 		base, err := e.evalExpr(x.X)
 		if err != nil || (base.kind != pureValMem && base.kind != pureValPtr) {
-			return pureVal{}, diag.Errorf("unsupported selector %s in pure sync.Once", x.Sel.Name)
+			return pureVal{}, diag.Errorf("unsupported selector %s in pure init", x.Sel.Name)
 		}
 		baseTyp := base.typ
 		if base.kind == pureValPtr {
@@ -5463,6 +7280,27 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			}
 			return pureVal{kind: pureValScalar, typ: types.Typ[types.Byte], cval: constant.MakeUint64(uint64(s[idx]))}, nil
 		}
+		if base.kind == pureValStringSlice {
+			if int(idx) >= len(base.strSlice) {
+				return pureVal{}, diag.Errorf("string slice/array index %d out of bounds", idx)
+			}
+			return pureVal{kind: pureValScalar, typ: types.Typ[types.String], cval: constant.MakeString(base.strSlice[idx])}, nil
+		}
+		if base.kind == pureValSlice {
+			if idx >= base.sliceLen {
+				return pureVal{}, diag.Errorf("slice index %d out of bounds [0, %d)", idx, base.sliceLen)
+			}
+			stride := int(base.sliceStride)
+			off := int(idx) * stride
+			if mir.IsScalar(base.elemType) {
+				cv, err := e.readMemScalar(base.bytes, off, base.elemType)
+				if err != nil {
+					return pureVal{}, err
+				}
+				return pureVal{kind: pureValScalar, typ: base.elemType, cval: cv}, nil
+			}
+			return pureVal{kind: pureValMem, typ: base.elemType, bytes: base.bytes[off : off+stride]}, nil
+		}
 		baseTyp := base.typ
 		if base.kind == pureValPtr {
 			baseTyp = base.elemType
@@ -5481,10 +7319,103 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			return pureVal{kind: pureValScalar, typ: arr.Elem(), cval: cv}, nil
 		}
 		return pureVal{kind: pureValMem, typ: arr.Elem(), bytes: base.bytes[off : off+stride]}, nil
+	case *ast.SliceExpr:
+		base, err := e.evalExpr(x.X)
+		if err != nil {
+			return pureVal{}, err
+		}
+		var length int64
+		switch base.kind {
+		case pureValScalar:
+			if base.cval.Kind() != constant.String {
+				return pureVal{}, diag.Errorf("cannot slice non-string scalar")
+			}
+			length = int64(len(constant.StringVal(base.cval)))
+		case pureValSlice:
+			length = base.sliceLen
+		case pureValStringSlice:
+			length = int64(len(base.strSlice))
+		case pureValMem, pureValPtr:
+			bt := base.typ
+			if base.kind == pureValPtr {
+				bt = base.elemType
+			}
+			arr, ok := types.Unalias(bt).Underlying().(*types.Array)
+			if !ok {
+				return pureVal{}, diag.Errorf("cannot slice non-array type %s", bt)
+			}
+			length = arr.Len()
+		default:
+			return pureVal{}, diag.Errorf("unsupported slice base in pure init")
+		}
+		lo := int64(0)
+		hi := length
+		if x.Low != nil {
+			lv, err := e.evalExpr(x.Low)
+			if err != nil || lv.kind != pureValScalar {
+				return pureVal{}, diag.Errorf("slice low index is not scalar")
+			}
+			var ok bool
+			lo, ok = constant.Int64Val(constant.ToInt(lv.cval))
+			if !ok {
+				return pureVal{}, diag.Errorf("slice low index is not int64")
+			}
+		}
+		if x.High != nil {
+			hv, err := e.evalExpr(x.High)
+			if err != nil || hv.kind != pureValScalar {
+				return pureVal{}, diag.Errorf("slice high index is not scalar")
+			}
+			var ok bool
+			hi, ok = constant.Int64Val(constant.ToInt(hv.cval))
+			if !ok {
+				return pureVal{}, diag.Errorf("slice high index is not int64")
+			}
+		}
+		if lo < 0 || hi < lo || hi > length {
+			return pureVal{}, diag.Errorf("slice bounds [%d:%d] out of range [0:%d]", lo, hi, length)
+		}
+		switch base.kind {
+		case pureValScalar:
+			s := constant.StringVal(base.cval)
+			return pureVal{kind: pureValScalar, typ: types.Typ[types.String], cval: constant.MakeString(s[lo:hi])}, nil
+		case pureValStringSlice:
+			return pureVal{kind: pureValStringSlice, typ: e.src.TypesInfo.TypeOf(x), strSlice: base.strSlice[lo:hi]}, nil
+		case pureValSlice:
+			stride := base.sliceStride
+			return pureVal{
+				kind:        pureValSlice,
+				typ:         e.src.TypesInfo.TypeOf(x),
+				elemType:    base.elemType,
+				bytes:       base.bytes[lo*stride : hi*stride],
+				sliceLen:    hi - lo,
+				sliceStride: stride,
+				globalOwner: base.globalOwner,
+			}, nil
+		default:
+			bt := base.typ
+			if base.kind == pureValPtr {
+				bt = base.elemType
+			}
+			arr, ok := types.Unalias(bt).Underlying().(*types.Array)
+			if !ok {
+				return pureVal{}, diag.Errorf("cannot slice non-array type %s", bt)
+			}
+			stride := e.src.TypesSizes.Sizeof(arr.Elem())
+			return pureVal{
+				kind:        pureValSlice,
+				typ:         types.NewSlice(arr.Elem()),
+				elemType:    arr.Elem(),
+				bytes:       base.bytes[lo*stride : hi*stride],
+				sliceLen:    hi - lo,
+				sliceStride: stride,
+				globalOwner: base.globalOwner,
+			}, nil
+		}
 	case *ast.StarExpr:
 		v, err := e.evalExpr(x.X)
 		if err != nil || v.kind != pureValPtr || v.bytes == nil {
-			return pureVal{}, diag.Errorf("unsupported pointer deref in pure sync.Once")
+			return pureVal{}, diag.Errorf("unsupported pointer deref in pure init")
 		}
 		if mir.IsScalar(v.elemType) {
 			cv, err := e.readMemScalar(v.bytes, 0, v.elemType)
@@ -5496,25 +7427,32 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 		return pureVal{kind: pureValMem, typ: v.elemType, bytes: append([]byte(nil), v.bytes...)}, nil
 	case *ast.UnaryExpr:
 		if x.Op == token.AND {
-			buf, off, typ, _, _, err := e.resolveLValue(x.X)
+			if lit, ok := unparen(x.X).(*ast.CompositeLit); ok {
+				v, err := e.evalExpr(lit)
+				if err != nil || v.kind != pureValMem {
+					return pureVal{}, diag.Errorf("unsupported address-of composite literal in pure init")
+				}
+				return pureVal{kind: pureValPtr, typ: types.NewPointer(v.typ), elemType: v.typ, bytes: v.bytes}, nil
+			}
+			buf, off, typ, gv, _, err := e.resolveLValue(x.X)
 			if err != nil || buf == nil {
-				return pureVal{}, diag.Errorf("unsupported address-of in pure sync.Once")
+				return pureVal{}, diag.Errorf("unsupported address-of in pure init")
 			}
 			sz := int(e.src.TypesSizes.Sizeof(typ))
 			if sz < 0 || off < 0 || off+sz > len(buf) {
-				return pureVal{}, diag.Errorf("address-of out of bounds in pure sync.Once")
+				return pureVal{}, diag.Errorf("address-of out of bounds in pure init")
 			}
-			return pureVal{kind: pureValPtr, typ: types.NewPointer(typ), elemType: typ, bytes: buf[off : off+sz]}, nil
+			return pureVal{kind: pureValPtr, typ: types.NewPointer(typ), elemType: typ, bytes: buf[off : off+sz], globalOwner: gv}, nil
 		}
 		v, err := e.evalExpr(x.X)
 		if err != nil || v.kind != pureValScalar {
-			return pureVal{}, diag.Errorf("unsupported unary op %s in pure sync.Once", x.Op)
+			return pureVal{}, diag.Errorf("unsupported unary op %s in pure init", x.Op)
 		}
 		if x.Op == token.ADD || x.Op == token.SUB || x.Op == token.NOT || x.Op == token.XOR {
 			res := NormalizeStaticConstant(constant.UnaryOp(x.Op, v.cval, 0), e.src.TypesInfo.TypeOf(x), e.src.TypesSizes)
 			return pureVal{kind: pureValScalar, typ: e.src.TypesInfo.TypeOf(x), cval: res}, nil
 		}
-		return pureVal{}, diag.Errorf("unsupported unary op %s in pure sync.Once", x.Op)
+		return pureVal{}, diag.Errorf("unsupported unary op %s in pure init", x.Op)
 	case *ast.BinaryExpr:
 		if x.Op == token.LAND || x.Op == token.LOR {
 			l, err := e.evalExpr(x.X)
@@ -5535,11 +7473,24 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 			return pureVal{kind: pureValScalar, typ: types.Typ[types.Bool], cval: r.cval}, nil
 		}
 		l, err := e.evalExpr(x.X)
-		if err != nil || l.kind != pureValScalar {
-			return pureVal{}, diag.Errorf("binary op left operand is not scalar")
+		if err != nil {
+			return pureVal{}, err
 		}
 		r, err := e.evalExpr(x.Y)
-		if err != nil || r.kind != pureValScalar {
+		if err != nil {
+			return pureVal{}, err
+		}
+		if (x.Op == token.EQL || x.Op == token.NEQ) && (l.kind == pureValNil || r.kind == pureValNil) {
+			eq := isPureValNil(l) == isPureValNil(r)
+			if x.Op == token.NEQ {
+				eq = !eq
+			}
+			return pureVal{kind: pureValScalar, typ: types.Typ[types.Bool], cval: constant.MakeBool(eq)}, nil
+		}
+		if l.kind != pureValScalar {
+			return pureVal{}, diag.Errorf("binary op left operand is not scalar")
+		}
+		if r.kind != pureValScalar {
 			return pureVal{}, diag.Errorf("binary op right operand is not scalar")
 		}
 		resTyp := e.src.TypesInfo.TypeOf(x)
@@ -5551,21 +7502,72 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 	case *ast.CompositeLit:
 		typ := e.src.TypesInfo.TypeOf(x)
 		if typ == nil {
-			return pureVal{}, diag.Errorf("composite literal has no type in pure sync.Once")
+			return pureVal{}, diag.Errorf("composite literal has no type in pure init")
 		}
-		if sl, ok := types.Unalias(typ).Underlying().(*types.Slice); ok && mir.IsStringType(sl.Elem()) {
-			elems := make([]string, 0, len(x.Elts))
-			for _, elt := range x.Elts {
-				ev, err := e.evalExpr(elt)
-				if err != nil || ev.kind != pureValScalar || ev.cval.Kind() != constant.String {
-					return pureVal{}, diag.Errorf("string slice literal element is not constant")
+		if sl, ok := types.Unalias(typ).Underlying().(*types.Slice); ok {
+			if mir.IsStringType(sl.Elem()) {
+				elems := make([]string, 0, len(x.Elts))
+				for _, elt := range x.Elts {
+					ev, err := e.evalExpr(elt)
+					if err != nil || ev.kind != pureValScalar || ev.cval.Kind() != constant.String {
+						return pureVal{}, diag.Errorf("string slice literal element is not constant")
+					}
+					elems = append(elems, constant.StringVal(ev.cval))
 				}
-				elems = append(elems, constant.StringVal(ev.cval))
+				return pureVal{kind: pureValStringSlice, typ: typ, strSlice: elems}, nil
 			}
-			return pureVal{kind: pureValStringSlice, typ: typ, strSlice: elems}, nil
+			if mir.IsMemoryType(sl.Elem()) {
+				stride := e.src.TypesSizes.Sizeof(sl.Elem())
+				if stride <= 0 {
+					return pureVal{}, diag.Errorf("slice literal element has unsupported size %d", stride)
+				}
+				type keyedItem struct {
+					idx  int64
+					expr ast.Expr
+				}
+				var nextIdx, maxIdx int64
+				hasElems := false
+				items := make([]keyedItem, 0, len(x.Elts))
+				for _, elt := range x.Elts {
+					idx := nextIdx
+					valExpr := elt
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						iv, err := e.evalExpr(kv.Key)
+						if err != nil || iv.kind != pureValScalar {
+							return pureVal{}, diag.Errorf("slice literal index is not scalar")
+						}
+						i64, ok := constant.Int64Val(constant.ToInt(iv.cval))
+						if !ok || i64 < 0 {
+							return pureVal{}, diag.Errorf("invalid slice literal index")
+						}
+						idx = i64
+						valExpr = kv.Value
+					}
+					if !hasElems || idx > maxIdx {
+						maxIdx = idx
+						hasElems = true
+					}
+					nextIdx = idx + 1
+					items = append(items, keyedItem{idx: idx, expr: valExpr})
+				}
+				var length int64
+				if hasElems {
+					length = maxIdx + 1
+				}
+				if length > maxFoldedOnceTableBytes/stride {
+					return pureVal{}, diag.Errorf("slice literal size exceeds %d-byte limit", maxFoldedOnceTableBytes)
+				}
+				buf := make([]byte, int(length*stride))
+				for _, it := range items {
+					if err := e.encodePureCompositeLit(buf, int(it.idx*stride), sl.Elem(), it.expr); err != nil {
+						return pureVal{}, err
+					}
+				}
+				return pureVal{kind: pureValSlice, typ: typ, elemType: sl.Elem(), bytes: buf, sliceLen: length, sliceStride: stride}, nil
+			}
 		}
 		if !mir.IsMemoryType(typ) {
-			return pureVal{}, diag.Errorf("unsupported composite literal %s in pure sync.Once", typ)
+			return pureVal{}, diag.Errorf("unsupported composite literal %s in pure init", typ)
 		}
 		sz := e.src.TypesSizes.Sizeof(typ)
 		if sz < 0 || sz > maxFoldedOnceTableBytes {
@@ -5573,7 +7575,7 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 		}
 		buf := make([]byte, int(sz))
 		if len(x.Elts) > 0 {
-			if err := encodeGlobalValue(buf, 0, typ, x, e.src.TypesInfo, e.src.TypesSizes, e.plan.constants); err != nil {
+			if err := e.encodePureCompositeLit(buf, 0, typ, x); err != nil {
 				return pureVal{}, err
 			}
 		}
@@ -5581,75 +7583,170 @@ func (e *pureInitEval) evalExpr(expr ast.Expr) (pureVal, error) {
 	case *ast.CallExpr:
 		return e.evalCall(x)
 	default:
-		return pureVal{}, diag.Errorf("unsupported expression %T in pure sync.Once", expr)
+		return pureVal{}, diag.Errorf("unsupported expression %T in pure init", expr)
 	}
 }
 
 func (e *pureInitEval) evalCall(call *ast.CallExpr) (pureVal, error) {
+	vals, err := e.evalCallMulti(call)
+	if err != nil {
+		return pureVal{}, err
+	}
+	if len(vals) == 0 {
+		return pureVal{}, nil
+	}
+	if len(vals) == 1 {
+		return vals[0], nil
+	}
+	return pureVal{}, diag.Errorf("multi-value return used in single-value context in pure init")
+}
+
+func (e *pureInitEval) evalCallMulti(call *ast.CallExpr) ([]pureVal, error) {
 	if isGodebugSettingValueCall(call, e.src.TypesInfo) {
-		return pureVal{kind: pureValScalar, typ: types.Typ[types.String], cval: constant.MakeString("")}, nil
+		return []pureVal{{kind: pureValScalar, typ: types.Typ[types.String], cval: constant.MakeString("")}}, nil
 	}
 	if len(call.Args) == 1 {
 		if tv := e.src.TypesInfo.Types[call.Fun]; tv.IsType() {
 			v, err := e.evalExpr(call.Args[0])
-			if err != nil || v.kind != pureValScalar {
-				return pureVal{}, diag.Errorf("unsupported type conversion in pure sync.Once")
+			if err != nil {
+				return nil, err
 			}
-			return pureVal{kind: pureValScalar, typ: tv.Type, cval: NormalizeStaticConstant(v.cval, tv.Type, e.src.TypesSizes)}, nil
+			if sl, ok := types.Unalias(tv.Type).Underlying().(*types.Slice); ok && isByteType(sl.Elem()) {
+				if v.kind == pureValScalar && v.cval.Kind() == constant.String {
+					b := []byte(constant.StringVal(v.cval))
+					return []pureVal{{kind: pureValSlice, typ: tv.Type, elemType: sl.Elem(), bytes: b, sliceLen: int64(len(b)), sliceStride: 1}}, nil
+				}
+			}
+			if mir.IsStringType(tv.Type) {
+				if v.kind == pureValSlice && isByteType(v.elemType) {
+					return []pureVal{{kind: pureValScalar, typ: tv.Type, cval: constant.MakeString(string(v.bytes))}}, nil
+				}
+				if v.kind == pureValScalar && v.cval.Kind() == constant.Int {
+					if r, ok := constant.Int64Val(v.cval); ok {
+						return []pureVal{{kind: pureValScalar, typ: tv.Type, cval: constant.MakeString(string(rune(r)))}}, nil
+					}
+				}
+			}
+			if v.kind != pureValScalar {
+				return nil, diag.Errorf("unsupported type conversion in pure init")
+			}
+			return []pureVal{{kind: pureValScalar, typ: tv.Type, cval: NormalizeStaticConstant(v.cval, tv.Type, e.src.TypesSizes)}}, nil
 		}
 		if id, ok := unparen(call.Fun).(*ast.Ident); ok {
 			if e.src.TypesInfo.Uses[id] == types.Universe.Lookup("new") {
 				argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
 				if argTyp == nil || !mir.IsMemoryType(argTyp) {
-					return pureVal{}, diag.Errorf("new(%s) is not a supported memory type in pure sync.Once", argTyp)
+					return nil, diag.Errorf("new(%s) is not a supported memory type in pure init", argTyp)
 				}
 				sz := e.src.TypesSizes.Sizeof(argTyp)
 				if sz < 0 || sz > maxFoldedOnceTableBytes {
-					return pureVal{}, diag.Errorf("new(%s) size %d exceeds %d-byte limit", argTyp, sz, maxFoldedOnceTableBytes)
+					return nil, diag.Errorf("new(%s) size %d exceeds %d-byte limit", argTyp, sz, maxFoldedOnceTableBytes)
 				}
-				return pureVal{
+				return []pureVal{{
 					kind:     pureValPtr,
 					typ:      types.NewPointer(argTyp),
 					elemType: argTyp,
 					bytes:    make([]byte, int(sz)),
-				}, nil
+				}}, nil
 			}
 			if e.src.TypesInfo.Uses[id] == types.Universe.Lookup("make") {
 				argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
 				if m, ok := types.Unalias(argTyp).Underlying().(*types.Map); ok && IsReadOnlyStringMapGlobalType(argTyp) {
-					return pureVal{
+					return []pureVal{{
 						kind:   pureValStringMap,
 						typ:    argTyp,
 						strMap: &mir.RodataStringMapInfo{ValType: m.Elem()},
-					}, nil
+					}}, nil
 				}
 			}
 			if e.src.TypesInfo.Uses[id] == types.Universe.Lookup("len") || e.src.TypesInfo.Uses[id] == types.Universe.Lookup("cap") {
 				argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
 				if arr, ok := types.Unalias(argTyp).Underlying().(*types.Array); ok {
-					return pureVal{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(arr.Len())}, nil
+					return []pureVal{{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(arr.Len())}}, nil
 				}
 				if ptr, ok := types.Unalias(argTyp).Underlying().(*types.Pointer); ok {
 					if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
-						return pureVal{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(arr.Len())}, nil
+						return []pureVal{{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(arr.Len())}}, nil
 					}
 				}
 				v, err := e.evalExpr(call.Args[0])
-				if err == nil && v.kind == pureValScalar && v.cval.Kind() == constant.String {
-					return pureVal{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(int64(len(constant.StringVal(v.cval))))}, nil
+				if err == nil {
+					switch v.kind {
+					case pureValScalar:
+						if v.cval.Kind() == constant.String {
+							return []pureVal{{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(int64(len(constant.StringVal(v.cval))))}}, nil
+						}
+					case pureValSlice:
+						return []pureVal{{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(v.sliceLen)}}, nil
+					case pureValStringSlice:
+						return []pureVal{{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(int64(len(v.strSlice)))}}, nil
+					}
 				}
 			}
 		}
 	}
-	if len(call.Args) == 2 {
+	if len(call.Args) == 2 || len(call.Args) == 3 {
 		if id, ok := unparen(call.Fun).(*ast.Ident); ok && e.src.TypesInfo.Uses[id] == types.Universe.Lookup("make") {
 			argTyp := e.src.TypesInfo.TypeOf(call.Args[0])
-			if m, ok := types.Unalias(argTyp).Underlying().(*types.Map); ok && IsReadOnlyStringMapGlobalType(argTyp) {
-				return pureVal{
-					kind:   pureValStringMap,
-					typ:    argTyp,
-					strMap: &mir.RodataStringMapInfo{ValType: m.Elem()},
-				}, nil
+			if len(call.Args) == 2 {
+				if m, ok := types.Unalias(argTyp).Underlying().(*types.Map); ok && IsReadOnlyStringMapGlobalType(argTyp) {
+					return []pureVal{{
+						kind:   pureValStringMap,
+						typ:    argTyp,
+						strMap: &mir.RodataStringMapInfo{ValType: m.Elem()},
+					}}, nil
+				}
+			}
+			if sl, ok := types.Unalias(argTyp).Underlying().(*types.Slice); ok && mir.IsMemoryType(sl.Elem()) {
+				lv, err := e.evalExpr(call.Args[1])
+				if err != nil || lv.kind != pureValScalar {
+					return nil, diag.Errorf("make slice length is not a constant scalar")
+				}
+				n, ok := constant.Int64Val(constant.ToInt(lv.cval))
+				if !ok || n < 0 {
+					return nil, diag.Errorf("invalid make slice length")
+				}
+				stride := e.src.TypesSizes.Sizeof(sl.Elem())
+				if stride <= 0 || n > maxFoldedOnceTableBytes/stride {
+					return nil, diag.Errorf("make slice size exceeds %d-byte limit", maxFoldedOnceTableBytes)
+				}
+				return []pureVal{{
+					kind:        pureValSlice,
+					typ:         argTyp,
+					elemType:    sl.Elem(),
+					bytes:       make([]byte, int(n*stride)),
+					sliceLen:    n,
+					sliceStride: stride,
+				}}, nil
+			}
+		}
+		if len(call.Args) == 2 {
+			if id, ok := unparen(call.Fun).(*ast.Ident); ok && e.src.TypesInfo.Uses[id] == types.Universe.Lookup("copy") {
+				dst, err := e.evalExpr(call.Args[0])
+				if err != nil || dst.kind != pureValSlice {
+					return nil, diag.Errorf("copy destination must be a slice in pure init")
+				}
+				src, err := e.evalExpr(call.Args[1])
+				if err != nil {
+					return nil, err
+				}
+				var copied int64
+				if src.kind == pureValScalar && src.cval.Kind() == constant.String && isByteType(dst.elemType) {
+					s := constant.StringVal(src.cval)
+					n := min(int(dst.sliceLen), len(s))
+					copy(dst.bytes[:n], s[:n])
+					copied = int64(n)
+				} else if src.kind == pureValSlice && dst.sliceStride == src.sliceStride {
+					n := min(dst.sliceLen, src.sliceLen)
+					copy(dst.bytes[:n*dst.sliceStride], src.bytes[:n*src.sliceStride])
+					copied = n
+				} else {
+					return nil, diag.Errorf("unsupported copy source in pure init")
+				}
+				if dst.globalOwner != nil {
+					e.written[dst.globalOwner] = true
+				}
+				return []pureVal{{kind: pureValScalar, typ: types.Typ[types.Int], cval: constant.MakeInt64(copied)}}, nil
 			}
 		}
 	}
@@ -5658,67 +7755,121 @@ func (e *pureInitEval) evalCall(call *ast.CallExpr) (pureVal, error) {
 			if recvVar, ok := lookupVarRef(sel.X, e.src.TypesInfo); ok && recvVar.Pkg() == e.src.Types {
 				val, err := e.evalExpr(call.Args[0])
 				if err != nil || val.kind != pureValScalar {
-					return pureVal{}, diag.Errorf("atomic.Store value is not a constant scalar")
+					return nil, diag.Errorf("atomic.Store value is not a constant scalar")
 				}
 				if raw, err := e.ensureGlobalBytes(recvVar); err == nil {
 					if err := WriteGlobalScalar(raw, 0, val.typ, val.cval, e.src.TypesSizes); err == nil {
 						e.written[recvVar] = true
-						return pureVal{}, nil
+						return nil, nil
 					}
 				}
 			}
 		}
 	}
-	if e.depth >= maxPureCallDepth {
-		return pureVal{}, diag.Errorf("pure sync.Once exceeded call depth limit %d", maxPureCallDepth)
-	}
-	var fnObj *types.Func
-	switch f := unparen(call.Fun).(type) {
-	case *ast.Ident:
-		fnObj, _ = e.src.TypesInfo.Uses[f].(*types.Func)
-	case *ast.SelectorExpr:
-		fnObj, _ = e.src.TypesInfo.Uses[f.Sel].(*types.Func)
-	}
-	if fnObj == nil {
-		return pureVal{}, diag.Errorf("impure or dynamic call not allowed in pure sync.Once")
-	}
-	if strings.HasPrefix(fnObj.Name(), "archAvailable") && len(call.Args) == 0 {
-		if sig, ok := fnObj.Type().(*types.Signature); ok && sig.Results().Len() == 1 && mir.IsBool(sig.Results().At(0).Type()) {
-			return pureVal{kind: pureValScalar, typ: sig.Results().At(0).Type(), cval: constant.MakeBool(false)}, nil
+	// Handle (*sync.Once).Do(fn) inside func init() or nested callbacks.
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Do" && len(call.Args) == 1 {
+		if fnObj, ok := e.src.TypesInfo.Uses[sel.Sel].(*types.Func); ok && fnObj.Pkg() != nil && fnObj.Pkg().Path() == "sync" {
+			if onceVar, ok := lookupVarRef(sel.X, e.src.TypesInfo); ok && onceVar.Pkg() == e.src.Types && IsSyncOnceType(onceVar.Type()) {
+				if e.gFoldedOnce[onceVar] || e.plan.foldedSyncOnce[onceVar] {
+					return nil, nil
+				}
+				body, fnType, fnSrc, err := resolvePureOnceFuncBodyWithType(call.Args[0], e.src, e.shared)
+				if err != nil {
+					return nil, err
+				}
+				if e.depth >= maxPureCallDepth {
+					return nil, diag.Errorf("pure init exceeded call depth limit %d", maxPureCallDepth)
+				}
+				callee := e.spawnCallee(fnSrc)
+				callee.pushScope()
+				if err := callee.initNamedResults(fnType); err != nil {
+					return nil, err
+				}
+				if _, err := callee.execStmts(body.List); err != nil {
+					return nil, err
+				}
+				e.steps = callee.steps
+				e.gFoldedOnce[onceVar] = true
+				return nil, nil
+			}
 		}
+	}
+	// Handle calls to folded sync.OnceValue / sync.OnceValues globals at compile time.
+	if len(call.Args) == 0 {
+		if varObj, ok := lookupVarRef(call.Fun, e.src.TypesInfo); ok {
+			fov := e.plan.foldedOnceValues[varObj]
+			if fov == nil && e.shared != nil {
+				fov = e.shared.foldedOnceValues[varObj]
+			}
+			if fov != nil {
+				out := make([]pureVal, len(fov.results))
+				for i, entry := range fov.results {
+					out[i] = pureValFromFoldedOnceEntry(entry)
+				}
+				return out, nil
+			}
+		}
+	}
+	if e.depth >= maxPureCallDepth {
+		return nil, diag.Errorf("pure init exceeded call depth limit %d", maxPureCallDepth)
+	}
+	fnObj, hasFn := resolveCalledFunc(call, e.src.TypesInfo)
+	if !hasFn || fnObj == nil {
+		return nil, diag.Errorf("impure or dynamic call not allowed in pure init")
+	}
+	// Principled handling of calls to the 5 closed environmental telemetry packages.
+	if fnObj.Pkg() != nil && isEnvTelemetryPkg(fnObj.Pkg().Path()) {
+		sig, ok := fnObj.Type().(*types.Signature)
+		if !ok {
+			return nil, diag.Errorf("external call %s not allowed in pure init", fnObj.FullName())
+		}
+		if sig.Results().Len() == 0 {
+			return nil, nil
+		}
+		if sig.Results().Len() == 1 {
+			resTyp := sig.Results().At(0).Type()
+			if mir.IsBool(resTyp) {
+				return []pureVal{{kind: pureValScalar, typ: resTyp, cval: constant.MakeBool(false)}}, nil
+			}
+			if fnObj.Pkg().Path() == "internal/godebug" {
+				if mir.IsStringType(resTyp) {
+					return []pureVal{{kind: pureValScalar, typ: resTyp, cval: constant.MakeString("")}}, nil
+				}
+				if isGodebugSettingPtrType(resTyp) {
+					ptr, _ := types.Unalias(resTyp).Underlying().(*types.Pointer)
+					return []pureVal{{kind: pureValPtr, typ: resTyp, elemType: ptr.Elem(), isNil: true}}, nil
+				}
+			}
+		}
+		return nil, diag.Errorf("external telemetry call %s with unsupported result signature not allowed in pure init", fnObj.FullName())
 	}
 	decl, fnSrc := findFuncDeclInSources(fnObj, e.src, e.shared)
 	if decl == nil || decl.Body == nil || decl.Recv != nil {
-		return pureVal{}, diag.Errorf("external call %s not allowed in pure sync.Once", fnObj.FullName())
+		return nil, diag.Errorf("external call %s not allowed in pure init", fnObj.FullName())
 	}
 	args := make([]pureVal, len(call.Args))
 	for i, a := range call.Args {
 		v, err := e.evalExpr(a)
 		if err != nil {
-			return pureVal{}, err
+			return nil, err
 		}
 		args[i] = v
 	}
-	callee := &pureInitEval{
-		plan:     e.plan,
-		shared:   e.shared,
-		src:      fnSrc,
-		steps:    e.steps,
-		depth:    e.depth + 1,
-		gBytes:   e.gBytes,
-		gConst:   e.gConst,
-		gPtrs:    e.gPtrs,
-		gFuncs:   e.gFuncs,
-		gStrMaps: e.gStrMaps,
-		written:  e.written,
-	}
+	callee := e.spawnCallee(fnSrc)
 	callee.pushScope()
 	argIdx := 0
 	if decl.Type != nil && decl.Type.Params != nil {
 		for _, field := range decl.Type.Params.List {
+			if len(field.Names) == 0 {
+				if argIdx >= len(args) {
+					return nil, diag.Errorf("call argument count mismatch")
+				}
+				argIdx++
+				continue
+			}
 			for _, name := range field.Names {
 				if argIdx >= len(args) {
-					return pureVal{}, diag.Errorf("call argument count mismatch")
+					return nil, diag.Errorf("call argument count mismatch")
 				}
 				if v, ok := fnSrc.TypesInfo.Defs[name].(*types.Var); ok {
 					callee.defineLocal(v, args[argIdx])
@@ -5727,17 +7878,37 @@ func (e *pureInitEval) evalCall(call *ast.CallExpr) (pureVal, error) {
 			}
 		}
 	}
-	if _, err := callee.execStmts(decl.Body.List); err != nil {
-		return pureVal{}, err
+	if err := callee.initNamedResults(decl.Type); err != nil {
+		return nil, err
+	}
+	flow, err := callee.execStmts(decl.Body.List)
+	if err != nil {
+		return nil, err
+	}
+	if flow != pureFlowReturn && len(callee.namedResults) > 0 {
+		callee.collectNamedResults()
 	}
 	e.steps = callee.steps
-	if len(callee.retVals) == 0 {
-		return pureVal{}, nil
+	return callee.retVals, nil
+}
+
+func (e *pureInitEval) spawnCallee(fnSrc *SourcePackage) *pureInitEval {
+	return &pureInitEval{
+		plan:        e.plan,
+		shared:      e.shared,
+		src:         fnSrc,
+		steps:       e.steps,
+		depth:       e.depth + 1,
+		gBytes:      e.gBytes,
+		gSliceLens:  e.gSliceLens,
+		gConst:      e.gConst,
+		gPtrs:       e.gPtrs,
+		gFuncs:      e.gFuncs,
+		gStrMaps:    e.gStrMaps,
+		gFoldedOnce: e.gFoldedOnce,
+		gGodebug:    e.gGodebug,
+		written:     e.written,
 	}
-	if len(callee.retVals) == 1 {
-		return callee.retVals[0], nil
-	}
-	return pureVal{}, diag.Errorf("multi-value return not supported in pure sync.Once")
 }
 
 func evalPureBinaryOp(op token.Token, l, r constant.Value, typ types.Type, sizes types.Sizes) (constant.Value, error) {
@@ -5831,17 +8002,7 @@ func planReadOnlyMemPtrInitializer(plan *initPlan, variable *types.Var, expressi
 	if !ok {
 		return diag.Errorf("memory pointer initializer has non-pointer type %s", variable.Type())
 	}
-	ev := &pureInitEval{
-		plan:     plan,
-		shared:   plan.shared,
-		src:      source,
-		gBytes:   make(map[*types.Var][]byte),
-		gConst:   make(map[*types.Var]constant.Value),
-		gPtrs:    make(map[*types.Var]*rodataPtrAlloc),
-		gFuncs:   make(map[*types.Var]ast.Expr),
-		gStrMaps: make(map[*types.Var]*mir.RodataStringMapInfo),
-		written:  make(map[*types.Var]bool),
-	}
+	ev := newPureInitEval(plan, plan.shared, source, false)
 	ev.pushScope()
 	defer ev.popScope()
 	val, err := ev.evalExpr(expression)

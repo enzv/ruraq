@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf/asm"
+
+	"ruraq.dev/internal/mir"
 )
 
 type binaryEndianOperation struct {
@@ -2668,20 +2670,6 @@ func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
 	}
 }
 
-func isFIPSIndicatorIntrinsic(external *ExternalFunc) bool {
-	if external == nil || external.Signature == nil || external.Signature.Recv() != nil {
-		return false
-	}
-	if isExternalPackageFunction(external, "crypto/internal/fips140") &&
-		(external.Name == "getIndicator" || external.Name == "setIndicator") {
-		return true
-	}
-	if isExternalPackageFunction(external, "crypto/fips140") && external.Name == "isBypassed" {
-		return true
-	}
-	return false
-}
-
 func isSequenceIndexCallIR(call *CallCommonIR) bool {
 	if call == nil {
 		return false
@@ -2761,12 +2749,8 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 		}
 		b.emit(asm.And.Imm32(asm.R0, 1))
 		return true, b.storeIR(callIR.ID, asm.R0)
-	case exactContractFIPSIndicator:
-		if calleeExt.Name == "setIndicator" {
-			return true, nil
-		}
-		b.emit(asm.Mov.Imm(asm.R0, 0))
-		return true, b.storeIR(callIR.ID, asm.R0)
+	case exactContractEnvTelemetry:
+		return true, b.lowerEnvTelemetryCall(callIR, calleeExt)
 	case exactContractMathRandV2:
 		return true, b.lowerMathRandV2Call(callIR)
 	case exactContractTimeStdlib:
@@ -2811,6 +2795,29 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 	default:
 		return b.lowerRuntimeLeafCallIR(callIR, calleeExt)
 	}
+}
+
+func (b *backend) lowerEnvTelemetryCall(callIR *InstructionIR, calleeExt *ExternalFunc) error {
+	if callIR == nil || calleeExt == nil || !mir.IsEnvTelemetrySignature(calleeExt.PkgPath, calleeExt.Signature) {
+		return FormatError("environment telemetry call has an unsupported signature")
+	}
+	results := calleeExt.Signature.Results()
+	if results.Len() == 0 || callIR.ID == NoValue {
+		return nil
+	}
+	resType := types.Unalias(results.At(0).Type())
+	if isStringType(resType) {
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		if err := b.storeIR(callIR.ID, asm.R0); err != nil {
+			return err
+		}
+		if lenSlot, ok := b.stringLengthSlotsIR[callIR.ID]; ok {
+			b.storeStringUint64(lenSlot, 0)
+		}
+		return nil
+	}
+	b.emit(asm.Mov.Imm(asm.R0, 0))
+	return b.storeIR(callIR.ID, asm.R0)
 }
 
 func isRuntimeCallersIR(fn *ExternalFunc) bool {

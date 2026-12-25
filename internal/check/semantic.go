@@ -875,6 +875,11 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if prov.ReadOnly {
 			return reject(rejectProof, "write through a read-only pointer or slice")
 		}
+		if analysis.Globals != nil {
+			if _, _, isFoldedPtr := mir.FoldedOnceValuePtrAddressForValue(function, address, analysis.Globals); isFoldedPtr {
+				return reject(rejectProof, "write through a read-only pointer or slice")
+			}
+		}
 		mutableByteElement := semanticMutableByteSliceElementIR(function, address, analysis)
 		writeWidth := int64(0)
 		if analysis.Sizes != nil {
@@ -960,6 +965,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				if analysis.Globals.FoldedOnceFuncsIR[operand.Global] || analysis.Globals.FoldedSyncOnceIR[operand.Global] {
 					return nil
 				}
+				if _, isFoldedOnceVal := analysis.Globals.FoldedOnceValuesIR[operand.Global]; isFoldedOnceVal {
+					return nil
+				}
 				if _, constant := analysis.Globals.NetipValuesIR[operand.Global]; constant {
 					if pointer, ok := types.Unalias(operand.Type).Underlying().(*types.Pointer); ok &&
 						types.Identical(types.Unalias(pointer.Elem()), types.Unalias(instruction.Type)) {
@@ -992,6 +1000,11 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 			safeDereference := analysis.SafeDereferencesIR[instruction]
 			pointer, pointerKnown := analysis.PointerAtIR(operand, instruction)
+			if !safeDereference && analysis.Globals != nil {
+				if _, _, isFoldedPtr := mir.FoldedOnceValuePtrAddressForValue(function, operand, analysis.Globals); isFoldedPtr {
+					safeDereference = true
+				}
+			}
 			if !safeDereference && semanticMutableByteSliceElementIR(function, operand, analysis) {
 				safeDereference = true
 			}
@@ -1480,9 +1493,17 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 	case IROpExtract:
 		if len(instruction.Args) == 1 {
-			if tuple := function.Value(instruction.Args[0]); tuple != nil && tuple.Def != nil && tuple.Def.Operation == IROpLookup && tuple.Def.CommaOk {
-				if _, _, isROStringMap := rodataStringMapForLookupIR(function, tuple.Def, analysis.Globals); isROStringMap {
-					return nil
+			if tuple := function.Value(instruction.Args[0]); tuple != nil && tuple.Def != nil {
+				if tuple.Def.Operation == IROpLookup && tuple.Def.CommaOk {
+					if _, _, isROStringMap := rodataStringMapForLookupIR(function, tuple.Def, analysis.Globals); isROStringMap {
+						return nil
+					}
+				}
+				if tuple.Def.Operation == IROpCall && analysis != nil && analysis.Globals != nil {
+					if _, info, isFoldedOnceVal := mir.FoldedOnceValueCallForInst(function, tuple.Def, analysis.Globals); isFoldedOnceVal &&
+						instruction.FieldIdx >= 0 && instruction.FieldIdx < len(info.Results) {
+						return nil
+					}
 				}
 			}
 		}
@@ -2488,6 +2509,11 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	}
 	if async != nil && async.ByTimerCallIR[instruction] != nil {
 		return nil
+	}
+	if analysis != nil && analysis.Globals != nil {
+		if _, _, isFoldedOnceVal := mir.FoldedOnceValueCallForInst(function, instruction, analysis.Globals); isFoldedOnceVal {
+			return nil
+		}
 	}
 	if constructor := fnvReceiver(instruction); constructor != nil {
 		if err := validateHasher(constructor, analysis); err != nil {
@@ -3681,7 +3707,10 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 			return true, rejectProof, FormatError("boolToUint8 intrinsic requires a bool operand")
 		}
 		return true, rejectProof, nil
-	case exactContractFIPSIndicator:
+	case exactContractEnvTelemetry:
+		if !mir.IsEnvTelemetrySignature(external.PkgPath, external.Signature) {
+			return true, rejectImplementation, FormatError("%s.%s has an unsupported environment telemetry signature", external.PkgPath, external.Name)
+		}
 		return true, rejectProof, nil
 	case exactContractMathFloatBits:
 		argumentTypes := make([]types.Type, len(call.Args))

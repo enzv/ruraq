@@ -450,6 +450,12 @@ func ResolveCallTarget(external *mir.ExternalFunc, ruraqPackagePath string, hasB
 			return res
 		}
 	}
+	if mir.IsEnvTelemetrySignature(external.PkgPath, external.Signature) {
+		return mir.CallResolution{
+			Kind:     mir.CallResolveMandatoryBoundary,
+			Contract: mir.ExactContractEnvTelemetry,
+		}
+	}
 	if external.PkgPath == "context" && external.Name == "Background" {
 		return mir.CallResolution{Kind: mir.CallResolveNecessarySpecialization, Contract: mir.ExactContractContextBackground}
 	}
@@ -5514,11 +5520,17 @@ func isKnownFalseBoolGlobalIR(g *mir.Global, globalData *mir.GlobalLayout) bool 
 	if !isBool(g.Object.Type()) {
 		return false
 	}
-	if pkg := g.Object.Pkg(); pkg != nil {
-		if pkg.Path() == "crypto/internal/fips140" && g.Object.Name() == "Enabled" {
+	pkgPath := g.PkgPath
+	if pkgPath == "" && g.Object.Pkg() != nil {
+		pkgPath = g.Object.Pkg().Path()
+	}
+	switch pkgPath {
+	case "crypto/internal/fips140", "internal/race", "internal/asan", "internal/msan":
+		if g.Object.Name() == "Enabled" {
 			return true
 		}
-		if pkg.Path() == "internal/runtime/sys" && g.Object.Name() == "DITSupported" {
+	case "internal/runtime/sys":
+		if g.Object.Name() == "DITSupported" {
 			return true
 		}
 	}
@@ -5529,6 +5541,40 @@ func isKnownFalseBoolGlobalIR(g *mir.Global, globalData *mir.GlobalLayout) bool 
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func isInternalCPUGlobalRootIR(fn *mir.Func, val *mir.Value) bool {
+	for steps := 0; steps < 8 && val != nil; steps++ {
+		switch val.Kind {
+		case mir.ValGlobal:
+			g := val.Global
+			if g == nil {
+				return false
+			}
+			if g.PkgPath == "internal/cpu" {
+				return true
+			}
+			return g.Object != nil && g.Object.Pkg() != nil && g.Object.Pkg().Path() == "internal/cpu"
+		case mir.ValInstr:
+			if val.Def == nil || len(val.Def.Args) != 1 {
+				return false
+			}
+			switch val.Def.Operation {
+			case mir.OpFieldAddr, mir.OpField:
+				val = fn.Value(val.Def.Args[0])
+			case mir.OpUnOp:
+				if val.Def.Token != token.MUL {
+					return false
+				}
+				val = fn.Value(val.Def.Args[0])
+			default:
+				return false
+			}
+		default:
+			return false
 		}
 	}
 	return false
@@ -5574,7 +5620,19 @@ func pruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 							replaceValueUsesIR(fn, inst.ID, cID)
 							removed[inst] = true
 							folded = true
-						} else if inst.Token == token.MUL && op.Kind == mir.ValGlobal && isKnownFalseBoolGlobalIR(op.Global, globalData) {
+						} else if inst.Token == token.MUL && isBool(inst.Type) &&
+							((op.Kind == mir.ValGlobal && isKnownFalseBoolGlobalIR(op.Global, globalData)) ||
+								(op.Kind == mir.ValInstr && op.Def != nil && op.Def.Operation == mir.OpFieldAddr && isInternalCPUGlobalRootIR(fn, op))) {
+							cID := fn.NewConst(constant.MakeBool(false), inst.Type)
+							replaceValueUsesIR(fn, inst.ID, cID)
+							removed[inst] = true
+							folded = true
+						}
+					case mir.OpField:
+						if len(inst.Args) != 1 || !isBool(inst.Type) {
+							continue
+						}
+						if isInternalCPUGlobalRootIR(fn, fn.Value(inst.Args[0])) {
 							cID := fn.NewConst(constant.MakeBool(false), inst.Type)
 							replaceValueUsesIR(fn, inst.ID, cID)
 							removed[inst] = true

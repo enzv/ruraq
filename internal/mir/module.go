@@ -234,8 +234,10 @@ const (
 	ExactContractMathFloatBits
 	// ExactContractBoolToUint8 binds Go 1.27's compiler-intrinsicifying crypto/internal/constanttime.boolToUint8.
 	ExactContractBoolToUint8
-	// ExactContractFIPSIndicator binds Go 1.27's linkname FIPS service-indicator hooks.
-	ExactContractFIPSIndicator
+	// ExactContractEnvTelemetry binds pure environment/telemetry observer calls
+	// in internal/godebug, internal/race, internal/asan, internal/msan, and
+	// crypto/internal/fips140 to zero/no-op defaults in eBPF.
+	ExactContractEnvTelemetry
 	// ExactContractWriteString binds io.WriteString for *ruraq.KernelSocket (bpf_ksock_send leaf).
 	ExactContractWriteString
 	// ExactContractByteAlgLeaf binds bodyless Go assembly leaves in internal/bytealg.
@@ -277,7 +279,7 @@ func (r CallResolution) IsNonRetainingContract() bool {
 		ExactContractContextBackground,
 		ExactContractMathFloatBits,
 		ExactContractBoolToUint8,
-		ExactContractFIPSIndicator,
+		ExactContractEnvTelemetry,
 		ExactContractByteAlgLeaf,
 		ExactContractErrorsIs,
 		ExactContractFNV,
@@ -289,6 +291,52 @@ func (r CallResolution) IsNonRetainingContract() bool {
 	default:
 		return false
 	}
+}
+
+// IsEnvTelemetryPackage reports whether pkgPath is one of the closed set of
+// Go runtime/environment telemetry packages whose observer functions have
+// safe zero/no-op defaults in eBPF. Subpackages are intentionally excluded.
+func IsEnvTelemetryPackage(pkgPath string) bool {
+	switch pkgPath {
+	case "internal/godebug", "internal/race", "internal/asan", "internal/msan", "crypto/internal/fips140":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsEnvTelemetrySignature reports whether a function or method in pkgPath with
+// signature sig is a pure environment/telemetry observer eligible for
+// ExactContractEnvTelemetry. Unrecognized signatures fail closed.
+func IsEnvTelemetrySignature(pkgPath string, sig *types.Signature) bool {
+	if !IsEnvTelemetryPackage(pkgPath) || sig == nil {
+		return false
+	}
+	results := sig.Results()
+	if results.Len() == 0 {
+		return true
+	}
+	if results.Len() != 1 {
+		return false
+	}
+	resType := types.Unalias(results.At(0).Type())
+	if basic, ok := resType.Underlying().(*types.Basic); ok && basic.Kind() == types.Bool {
+		return true
+	}
+	if pkgPath == "internal/godebug" {
+		if basic, ok := resType.(*types.Basic); ok && basic.Kind() == types.String {
+			return true
+		}
+		if ptr, ok := resType.(*types.Pointer); ok {
+			if named, ok := types.Unalias(ptr.Elem()).(*types.Named); ok {
+				obj := named.Obj()
+				if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "internal/godebug" && obj.Name() == "Setting" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // CallCommon records call operands, static targets, and resolution contracts.
