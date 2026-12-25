@@ -3,7 +3,7 @@ examples/
 What belongs here?
 
 Real programs, end to end.
-Not snippets. Snippets live in www/content/ and are verified by mkalldocs.
+Not snippets. Snippets live in www/content/ and are verified by go test.
 
 Every directory here does two jobs. It tests the ruraq compiler under
 real conditions, and it generates an example on ruraq.dev/examples/.
@@ -65,10 +65,10 @@ up, records instruction count, stack bytes, and verifier processed
 instructions, and publishes them straight to ruraq.dev.
 
 Write doc.go like an example, not a man page.
-It is the package comment parsed by cmd/ruraq/mkalldocs.go with
+It is the package comment parsed by www/gendoc.go with
 go/doc/comment. Explain the problem, walk through the architecture,
 and show how to run it. Do not repeat metadata the compiler already
-infers. Every [ruraq.Symbol] link must resolve, and go generate on
-cmd/ruraq must leave www/data/docs/examples.json clean under git diff.
+infers. Every [ruraq.Symbol] link must resolve, and running
+www/gendoc.go must succeed cleanly.
 
 Fewer programs. Higher bar. Every one earns its place.
