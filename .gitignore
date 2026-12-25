@@ -14,3 +14,6 @@ examples/*/zbpf.go
 examples/*/*.bpf.o
 examples/*/*/zbpf.go
 examples/*/*/*.bpf.o
+bench.old
+bench.new
+*.pprof

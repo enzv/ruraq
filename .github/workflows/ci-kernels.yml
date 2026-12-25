@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t versions < <(make -s print-kernels)
+          mapfile -t versions < <(make -s _print-kernels)
           mandatory="${versions[0]:-}"
           experimental="${versions[1]:-}"
           matrix="$(jq -cn --arg mandatory "$mandatory" --arg experimental "$experimental" '
@@ -89,7 +89,7 @@ jobs:
           RURAQ_CI_RUN_ID: ${{ github.run_id }}
           RURAQ_CI_RUN_ATTEMPT: ${{ github.run_attempt }}
           RURAQ_CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-        run: make ${{ matrix.experimental && 'kernel-experimental' || 'kernel' }} KERNEL_ONLY='${{ matrix.kernel }}'
+        run: make kernel ${{ matrix.experimental && 'EXPERIMENTAL=1' || '' }} KERNEL_ONLY='${{ matrix.kernel }}'
       - name: Upload kernel evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
