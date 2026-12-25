@@ -4,6 +4,9 @@
 package check
 
 import (
+	"go/ast"
+	"go/importer"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"path/filepath"
@@ -11,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/txtar"
 
 	"ruraq.dev/internal/mir"
@@ -249,6 +253,7 @@ func TestTestdataTxtarArchives(t *testing.T) {
 		filepath.Join("testdata", "channel_cross_package.txtar"),
 		filepath.Join("testdata", "channel_select_resource.txtar"),
 		filepath.Join("testdata", "compiler_rejections.txtar"),
+		filepath.Join("testdata", "external_abi_layout.txtar"),
 		filepath.Join("testdata", "kptr_runtime.txtar"),
 	}
 	if !slices.Equal(matches, want) {
@@ -636,6 +641,151 @@ func TestPruneDeadBranchesPreservesExportedRootRodataBool(t *testing.T) {
 		pruned := pruneDeadBranchesIR(mod, map[*mir.Func]bool{fn: true}, layout)
 		if pruned != 1 || len(fn.Blocks) != 2 {
 			t.Fatalf("imported exported .rodata bool: pruned=%d blocks=%d, want 1 and 2", pruned, len(fn.Blocks))
+		}
+	})
+}
+
+type staticPkgImporter struct {
+	pkgs map[string]*types.Package
+	base types.Importer
+}
+
+func (s staticPkgImporter) Import(path string) (*types.Package, error) {
+	if pkg, ok := s.pkgs[path]; ok {
+		return pkg, nil
+	}
+	return s.base.Import(path)
+}
+
+func runAnalyzerOnSnippet(t *testing.T, src string) []analysis.Diagnostic {
+	t.Helper()
+	fset := token.NewFileSet()
+	ruraqPkg := types.NewPackage("ruraq.dev", "ruraq")
+	xdpName := types.NewTypeName(token.NoPos, ruraqPkg, "XDP", nil)
+	ruraqPkg.Scope().Insert(xdpName)
+	types.NewNamed(xdpName, types.NewStruct(nil, nil), nil)
+	cpuMapName := types.NewTypeName(token.NoPos, ruraqPkg, "CPUMap", nil)
+	ruraqPkg.Scope().Insert(cpuMapName)
+	types.NewNamed(cpuMapName, types.NewStruct(nil, nil), nil)
+	ruraqPkg.MarkComplete()
+
+	file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}
+	sizes := types.SizesFor("gc", "amd64")
+	conf := types.Config{
+		Importer: staticPkgImporter{
+			pkgs: map[string]*types.Package{"ruraq.dev": ruraqPkg},
+			base: importer.Default(),
+		},
+		Sizes: sizes,
+	}
+	pkg, err := conf.Check("example.com/app", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+
+	var diags []analysis.Diagnostic
+	pass := &analysis.Pass{
+		Fset:       fset,
+		Files:      []*ast.File{file},
+		Pkg:        pkg,
+		TypesInfo:  info,
+		TypesSizes: sizes,
+		Report: func(d analysis.Diagnostic) {
+			diags = append(diags, d)
+		},
+	}
+	hooks := AnalyzerHooks{
+		SourcePackagePath: "ruraq.dev",
+		SourcePackages: func(p *analysis.Pass) map[*types.Package]*SourcePackage {
+			return map[*types.Package]*SourcePackage{
+				p.Pkg: {
+					PkgPath:    p.Pkg.Path(),
+					Types:      p.Pkg,
+					TypesInfo:  p.TypesInfo,
+					TypesSizes: p.TypesSizes,
+					Fset:       p.Fset,
+					Syntax:     p.Files,
+					Root:       true,
+				},
+			}
+		},
+		ParsePackageDirectives: func(*SourcePackage, string) (map[*types.Func]ContractView, error) {
+			return nil, nil
+		},
+		EntryContext: func(*types.Func, string) string { return "" },
+	}
+	if _, err := RunAnalyzer(pass, hooks); err != nil {
+		t.Fatalf("RunAnalyzer: %v", err)
+	}
+	return diags
+}
+
+func TestExternalABILayoutDiagnostics(t *testing.T) {
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "external_abi_layout.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/external_abi_layout.txtar: %v", err)
+	}
+	fixtures := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		fixtures[f.Name] = string(f.Data)
+	}
+	readFixture := func(t *testing.T, name string) string {
+		t.Helper()
+		src, ok := fixtures[name]
+		if !ok {
+			t.Fatalf("missing %q in testdata/external_abi_layout.txtar", name)
+		}
+		return src
+	}
+
+	t.Run("runtime_descriptor_on_all_three_boundaries", func(t *testing.T) {
+		diags := runAnalyzerOnSnippet(t, readFixture(t, "runtime_descriptor.go"))
+		if len(diags) != 3 {
+			t.Fatalf("got %d diagnostics (%v), want 3", len(diags), diags)
+		}
+		wants := []string{
+			`exported global ExportedBad`,
+			`exported function CheckPayload parameter arg`,
+			`pinned map PinnedMap value`,
+		}
+		for i, want := range wants {
+			if !strings.Contains(diags[i].Message, want) || !strings.Contains(diags[i].Message, "no direct C-ABI representation") {
+				t.Errorf("diag[%d] = %q, want %q and C-ABI representation notice", i, diags[i].Message, want)
+			}
+		}
+	})
+
+	t.Run("flat_divergent_without_host_layout", func(t *testing.T) {
+		diags := runAnalyzerOnSnippet(t, readFixture(t, "flat_divergent.go"))
+		if len(diags) != 4 {
+			t.Fatalf("got %d diagnostics (%v), want 4", len(diags), diags)
+		}
+		for i, d := range diags {
+			if !strings.Contains(d.Message, "structs.HostLayout") {
+				t.Errorf("diag[%d] = %q, want suggestion for structs.HostLayout", i, d.Message)
+			}
+		}
+	})
+
+	t.Run("same_struct_with_host_layout_clean", func(t *testing.T) {
+		diags := runAnalyzerOnSnippet(t, readFixture(t, "host_layout_clean.go"))
+		if len(diags) != 0 {
+			t.Fatalf("got unexpected diagnostics with structs.HostLayout: %v", diags)
+		}
+	})
+
+	t.Run("matching_go_and_c_layout_without_host_layout_clean", func(t *testing.T) {
+		diags := runAnalyzerOnSnippet(t, readFixture(t, "matching_clean.go"))
+		if len(diags) != 0 {
+			t.Fatalf("got unexpected diagnostics for matching/non-boundary types: %v", diags)
 		}
 	})
 }

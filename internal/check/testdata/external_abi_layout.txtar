@@ -1,0 +1,126 @@
+External BPF C-ABI layout diagnostic fixtures for go vet -vettool.
+
+-- runtime_descriptor.go --
+package app
+
+import _ "ruraq.dev"
+
+type WithString struct {
+	Name  string
+	Count uint32
+}
+
+type WithBytes struct {
+	Buf []byte
+}
+
+type NestedSlice struct {
+	Inner WithBytes
+}
+
+var ExportedBad WithString
+
+//ruraq:export check_payload
+func CheckPayload(arg *WithBytes) int32 {
+	_ = arg
+	return 0
+}
+
+//ruraq:map percpu,pin
+var PinnedMap = make(map[uint32]NestedSlice, 16)
+-- flat_divergent.go --
+package app
+
+import _ "ruraq.dev"
+
+type TrailingZero struct {
+	A uint32
+	Z [0]byte
+}
+
+type NestedDivergent struct {
+	In TrailingZero
+	B  uint32
+}
+
+var BadGlobal TrailingZero
+
+//ruraq:export eval_hdr
+func EvalHdr(h *TrailingZero) int32 {
+	_ = h
+	return 0
+}
+
+//ruraq:map pin
+var PinnedDivergent = make(map[TrailingZero]uint64, 8)
+
+//ruraq:map pin
+var PinnedNested = make(map[uint32]NestedDivergent, 8)
+-- host_layout_clean.go --
+package app
+
+import (
+	"structs"
+
+	_ "ruraq.dev"
+)
+
+type FixedTrailingZero struct {
+	_ structs.HostLayout
+	A uint32
+	Z [0]byte
+}
+
+var GoodGlobal FixedTrailingZero
+
+//ruraq:export eval_fixed
+func EvalFixed(h *FixedTrailingZero) int32 {
+	_ = h
+	return 0
+}
+
+//ruraq:map pin
+var PinnedGood = make(map[FixedTrailingZero]uint64, 8)
+-- matching_clean.go --
+package app
+
+import (
+	"sync"
+
+	"ruraq.dev"
+)
+
+type MatchingLayout struct {
+	A   uint64
+	B   uint32
+	Pad uint32
+}
+
+type PrivateString struct {
+	S string
+}
+
+type PrivateDivergent struct {
+	A uint32
+	Z [0]byte
+}
+
+var MatchingGlobal MatchingLayout
+var Ops struct{}
+var Lock sync.Mutex
+var CPUs ruraq.CPUMap
+
+var privateStr PrivateString
+var privateDiv PrivateDivergent
+
+//ruraq:map percpu
+var NonPinnedMap = make(map[uint32]PrivateDivergent, 8)
+
+//ruraq:export eval_match
+func EvalMatch(m *MatchingLayout) int32 {
+	_ = m
+	return 0
+}
+
+//ruraq:map pin
+var PinnedMatching = make(map[uint32]MatchingLayout, 16)

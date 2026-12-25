@@ -17,6 +17,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/analysis"
+
+	"ruraq.dev/internal/obj"
 )
 
 // AnalyzerHooks supplies the frontend/loader callbacks needed by RunAnalyzer
@@ -77,6 +79,7 @@ func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
 	if err := validateKernelProjectionDeclarations(pass.Pkg, pass.Fset, path); err != nil {
 		report(token.NoPos, err)
 	}
+	validateExternalABILayouts(pass, path, report)
 	entries := analyzerEntryObjects(pass.Pkg, directedEntries, path, hooks.EntryContext)
 	if len(entries) != 0 {
 		module, err := hooks.BuildModuleIR(pass, entries[0], sources, path)
@@ -1598,6 +1601,444 @@ func (w *worklist[T]) push(item T) {
 	}
 	w.inQ[item] = struct{}{}
 	w.queue = append(w.queue, item)
+}
+
+// validateExternalABILayouts audits struct types crossing explicit external
+// BPF ABI boundaries (pinned maps, //ruraq:export parameters, and exported
+// package-level data globals) for Go runtime descriptors and Go-vs-C layout
+// divergence.
+func validateExternalABILayouts(pass *analysis.Pass, packagePath string, report func(token.Pos, error)) {
+	if pass == nil || pass.Pkg == nil || pass.TypesInfo == nil {
+		return
+	}
+	sizes := pass.TypesSizes
+	if sizes == nil {
+		sizes = types.SizesFor("gc", "amd64")
+	}
+
+	for _, file := range pass.Files {
+		if file == nil {
+			continue
+		}
+		docOwners := make(map[*ast.CommentGroup]ast.Decl)
+		varSpecOwners := make(map[*ast.CommentGroup]*ast.ValueSpec)
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Doc != nil {
+					docOwners[d.Doc] = d
+				}
+			case *ast.GenDecl:
+				if d.Doc != nil {
+					docOwners[d.Doc] = d
+				}
+				if d.Tok == token.VAR && d.Lparen.IsValid() {
+					for _, spec := range d.Specs {
+						if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
+							varSpecOwners[vs.Doc] = vs
+						}
+					}
+				}
+			}
+		}
+
+		pinnedMaps := make(map[*types.Var]bool)
+		structOpsTables := make(map[*types.Var]bool)
+		embedVars := make(map[*types.Var]bool)
+		exportedFuncs := make(map[*types.Func]bool)
+
+		for _, group := range file.Comments {
+			if group == nil {
+				continue
+			}
+			for _, comment := range group.List {
+				dir, ok := ast.ParseDirective(comment.Slash, comment.Text)
+				if !ok {
+					continue
+				}
+				if dir.Tool == "go" && dir.Name == "embed" {
+					if vs := analyzerCommentValueSpec(group, docOwners, varSpecOwners); vs != nil && len(vs.Names) == 1 {
+						if v, ok := pass.TypesInfo.Defs[vs.Names[0]].(*types.Var); ok && v != nil {
+							embedVars[v] = true
+						}
+					}
+					continue
+				}
+				if dir.Tool != "ruraq" {
+					continue
+				}
+				args, err := dir.ParseArgs()
+				if err != nil {
+					continue
+				}
+				switch dir.Name {
+				case "map":
+					if directiveHasOption(args, "pin") {
+						if vs := analyzerCommentValueSpec(group, docOwners, varSpecOwners); vs != nil && len(vs.Names) == 1 && vs.Names[0].Name != "_" {
+							if v, ok := pass.TypesInfo.Defs[vs.Names[0]].(*types.Var); ok && v != nil && v.Pkg() == pass.Pkg {
+								pinnedMaps[v] = true
+							}
+						}
+					}
+				case "structopstable":
+					if vs := analyzerCommentValueSpec(group, docOwners, varSpecOwners); vs != nil && len(vs.Names) == 1 {
+						if v, ok := pass.TypesInfo.Defs[vs.Names[0]].(*types.Var); ok && v != nil {
+							structOpsTables[v] = true
+						}
+					}
+				case "export":
+					if owner, attached := docOwners[group]; attached {
+						if fd, isFunc := owner.(*ast.FuncDecl); isFunc && fd.Recv == nil && fd.Name != nil {
+							if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok && fn != nil && fn.Pkg() == pass.Pkg {
+								exportedFuncs[fn] = true
+							}
+						}
+					}
+				}
+			}
+		}
+
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, ident := range vs.Names {
+						if ident == nil || ident.Name == "_" {
+							continue
+						}
+						v, ok := pass.TypesInfo.Defs[ident].(*types.Var)
+						if !ok || v == nil || v.Pkg() != pass.Pkg {
+							continue
+						}
+						if pinnedMaps[v] {
+							auditPinnedMapABILayout(v, ident.Pos(), packagePath, sizes, report)
+							continue
+						}
+						if !v.Exported() || structOpsTables[v] || embedVars[v] {
+							continue
+						}
+						if isExternalGlobalStructBoundary(v.Type(), packagePath) {
+							if err := checkExternalABIStructLayout(v.Type(), "exported global "+v.Name(), sizes); err != nil {
+								report(ident.Pos(), err)
+							}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv != nil || d.Name == nil {
+					continue
+				}
+				fn, ok := pass.TypesInfo.Defs[d.Name].(*types.Func)
+				if !ok || !exportedFuncs[fn] {
+					continue
+				}
+				sig, ok := fn.Type().(*types.Signature)
+				if !ok || sig.Params() == nil {
+					continue
+				}
+				for i := range sig.Params().Len() {
+					param := sig.Params().At(i)
+					if param == nil {
+						continue
+					}
+					pt := types.Unalias(param.Type())
+					if isContextPointerType(pt, packagePath) || isKernelTypeProjectionType(pt, packagePath) {
+						continue
+					}
+					elem := pt
+					if ptr, isPtr := pt.Underlying().(*types.Pointer); isPtr {
+						elem = types.Unalias(ptr.Elem())
+					}
+					if isKernelTypeProjectionType(elem, packagePath) {
+						continue
+					}
+					if _, isStruct := elem.Underlying().(*types.Struct); !isStruct {
+						continue
+					}
+					pos := param.Pos()
+					if !pos.IsValid() {
+						pos = d.Name.Pos()
+					}
+					label := "exported function " + fn.Name() + " parameter"
+					if param.Name() != "" {
+						label += " " + param.Name()
+					}
+					if err := checkExternalABIStructLayout(elem, label, sizes); err != nil {
+						report(pos, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+func analyzerCommentValueSpec(group *ast.CommentGroup, docOwners map[*ast.CommentGroup]ast.Decl, varSpecOwners map[*ast.CommentGroup]*ast.ValueSpec) *ast.ValueSpec {
+	if vs, ok := varSpecOwners[group]; ok {
+		return vs
+	}
+	if owner, attached := docOwners[group]; attached {
+		genDecl, isGen := owner.(*ast.GenDecl)
+		if !isGen || genDecl.Tok != token.VAR || genDecl.Lparen.IsValid() || len(genDecl.Specs) != 1 {
+			return nil
+		}
+		if vs, ok := genDecl.Specs[0].(*ast.ValueSpec); ok {
+			return vs
+		}
+	}
+	return nil
+}
+
+func directiveHasOption(args []ast.DirectiveArg, option string) bool {
+	for _, arg := range args {
+		for _, part := range strings.Split(arg.Arg, ",") {
+			if strings.TrimSpace(part) == option {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func auditPinnedMapABILayout(v *types.Var, pos token.Pos, packagePath string, sizes types.Sizes, report func(token.Pos, error)) {
+	if v == nil {
+		return
+	}
+	checkElem := func(typ types.Type, role string) bool {
+		if typ == nil {
+			return false
+		}
+		elem := types.Unalias(typ)
+		if isKernelTaskPointerType(elem, packagePath) || isNetipPrefixType(elem) || isNetInterfaceType(elem) || isNetConnType(elem) {
+			return false
+		}
+		if ptr, isPtr := elem.Underlying().(*types.Pointer); isPtr {
+			elem = types.Unalias(ptr.Elem())
+		}
+		if isKernelTypeProjectionType(elem, packagePath) {
+			return false
+		}
+		if _, isStruct := elem.Underlying().(*types.Struct); !isStruct {
+			return false
+		}
+		if err := checkExternalABIStructLayout(elem, "pinned map "+v.Name()+" "+role, sizes); err != nil {
+			report(pos, err)
+			return true
+		}
+		return false
+	}
+
+	switch u := types.Unalias(v.Type()).Underlying().(type) {
+	case *types.Map:
+		if !checkElem(u.Key(), "key") {
+			checkElem(u.Elem(), "value")
+		}
+	case *types.Array:
+		checkElem(u.Elem(), "value")
+	case *types.Chan:
+		checkElem(u.Elem(), "element")
+	case *types.Slice:
+		checkElem(u.Elem(), "element")
+	}
+}
+
+func isExternalGlobalStructBoundary(typ types.Type, packagePath string) bool {
+	if typ == nil {
+		return false
+	}
+	unaliased := types.Unalias(typ)
+	st, ok := unaliased.Underlying().(*types.Struct)
+	if !ok || st.NumFields() == 0 {
+		return false
+	}
+	if isKernelTypeProjectionType(unaliased, packagePath) {
+		return false
+	}
+	if named, ok := unaliased.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
+		switch named.Obj().Pkg().Path() {
+		case packagePath, "sync", "sync/atomic", "embed", "unique", "net/netip", "time":
+			return false
+		}
+	}
+	return true
+}
+
+func checkExternalABIStructLayout(typ types.Type, boundary string, sizes types.Sizes) error {
+	if typ == nil {
+		return nil
+	}
+	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
+	if !ok {
+		return nil
+	}
+	if fieldPath, badType, found := findGoRuntimeDescriptorField(st, "", make(map[types.Type]bool)); found {
+		return FormatError("%s struct %s field %q has Go runtime descriptor type %s with no direct C-ABI representation", boundary, typ, fieldPath, badType)
+	}
+	if !isFlatCABIMemoryType(st, make(map[types.Type]bool)) {
+		return nil
+	}
+	if obj.HasHostLayout(st) {
+		return nil
+	}
+	goSize := sizes.Sizeof(st)
+	cSize := cABITypeSizeof(st, sizes)
+	goOffsets := sizes.Offsetsof(structFields(st))
+	cOffsets := cABIStructOffsets(st, sizes)
+	if goSize != cSize {
+		return FormatError("%s struct %s has Go size %d vs C-ABI size %d; add `_ structs.HostLayout` to enforce C-ABI layout", boundary, typ, goSize, cSize)
+	}
+	for i := range st.NumFields() {
+		if i < len(goOffsets) && i < len(cOffsets) && goOffsets[i] != cOffsets[i] {
+			return FormatError("%s struct %s field %q has Go offset %d vs C-ABI offset %d; add `_ structs.HostLayout` to enforce C-ABI layout", boundary, typ, st.Field(i).Name(), goOffsets[i], cOffsets[i])
+		}
+	}
+	return nil
+}
+
+func findGoRuntimeDescriptorField(st *types.Struct, prefix string, seen map[types.Type]bool) (string, types.Type, bool) {
+	if st == nil || seen[st] {
+		return "", nil, false
+	}
+	seen[st] = true
+	defer delete(seen, st)
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		ft := f.Type()
+		if obj.IsZeroSizedMarkerField(ft, nil) {
+			continue
+		}
+		path := f.Name()
+		if prefix != "" {
+			path = prefix + "." + path
+		}
+		if fp, bad, found := findGoRuntimeDescriptorType(ft, path, seen); found {
+			return fp, bad, true
+		}
+	}
+	return "", nil, false
+}
+
+func findGoRuntimeDescriptorType(typ types.Type, path string, seen map[types.Type]bool) (string, types.Type, bool) {
+	if typ == nil {
+		return "", nil, false
+	}
+	u := types.Unalias(typ).Underlying()
+	switch t := u.(type) {
+	case *types.Basic:
+		if t.Kind() == types.String || t.Kind() == types.UntypedString {
+			return path, typ, true
+		}
+		return "", nil, false
+	case *types.Slice, *types.Interface, *types.Chan, *types.Map, *types.Signature:
+		return path, typ, true
+	case *types.Array:
+		if t.Len() == 0 {
+			return "", nil, false
+		}
+		return findGoRuntimeDescriptorType(t.Elem(), path+"[]", seen)
+	case *types.Struct:
+		return findGoRuntimeDescriptorField(t, path, seen)
+	default:
+		return "", nil, false
+	}
+}
+
+func isFlatCABIMemoryType(typ types.Type, seen map[types.Type]bool) bool {
+	if typ == nil {
+		return false
+	}
+	if isScalar(typ) || isComplex(typ) {
+		return true
+	}
+	u := types.Unalias(typ).Underlying()
+	if seen[u] {
+		return false
+	}
+	switch t := u.(type) {
+	case *types.Array:
+		if t.Len() == 0 {
+			return true
+		}
+		return isFlatCABIMemoryType(t.Elem(), seen)
+	case *types.Struct:
+		seen[u] = true
+		defer delete(seen, u)
+		for i := range t.NumFields() {
+			ft := t.Field(i).Type()
+			if obj.IsZeroSizedMarkerField(ft, nil) {
+				continue
+			}
+			if !isFlatCABIMemoryType(ft, seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func cABITypeSizeof(typ types.Type, sizes types.Sizes) int64 {
+	if typ == nil || sizes == nil {
+		return 0
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Array:
+		if u.Len() == 0 {
+			return 0
+		}
+		return u.Len() * cABITypeSizeof(u.Elem(), sizes)
+	case *types.Struct:
+		var offset int64
+		maxAlign := int64(1)
+		for i := range u.NumFields() {
+			ft := u.Field(i).Type()
+			align := sizes.Alignof(ft)
+			if align <= 0 {
+				align = 1
+			}
+			if align > maxAlign {
+				maxAlign = align
+			}
+			offset = (offset + align - 1) &^ (align - 1)
+			offset += cABITypeSizeof(ft, sizes)
+		}
+		if offset == 0 {
+			return 0
+		}
+		return (offset + maxAlign - 1) &^ (maxAlign - 1)
+	default:
+		return sizes.Sizeof(typ)
+	}
+}
+
+func cABIStructOffsets(st *types.Struct, sizes types.Sizes) []int64 {
+	if st == nil || sizes == nil {
+		return nil
+	}
+	n := st.NumFields()
+	if n == 0 {
+		return nil
+	}
+	offsets := make([]int64, n)
+	var offset int64
+	for i := range n {
+		ft := st.Field(i).Type()
+		align := sizes.Alignof(ft)
+		if align <= 0 {
+			align = 1
+		}
+		offset = (offset + align - 1) &^ (align - 1)
+		offsets[i] = offset
+		offset += cABITypeSizeof(ft, sizes)
+	}
+	return offsets
 }
 
 func (w *worklist[T]) pop() (T, bool) {
