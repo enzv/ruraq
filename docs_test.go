@@ -708,12 +708,12 @@ func TestSpecCoversRejectionCategories(t *testing.T) {
 func TestSpecCoversDirectives(t *testing.T) {
 	t.Parallel()
 
-	directives := parseRecognizedDirectives(t, filepath.Join("internal", "loader", "directive.go"))
+	directives := parseRecognizedDirectives(t, filepath.Join("internal", "loader", "loader.go"))
 	if len(directives) == 0 {
-		t.Fatal("extracted zero recognized //ruraq:* directives from internal/loader/directive.go")
+		t.Fatal("extracted zero recognized //ruraq:* directives from internal/loader/loader.go")
 	}
 	if got := compiler.Directives(); !slices.Equal(got, directives) {
-		t.Errorf("compiler.Directives() = %v, want %v (from internal/loader/directive.go)", got, directives)
+		t.Errorf("compiler.Directives() = %v, want %v (from internal/loader/loader.go)", got, directives)
 	}
 
 	targets := []string{
@@ -744,31 +744,41 @@ func parseRecognizedDirectives(t *testing.T, directiveFile string) []string {
 		t.Fatalf("parse %s: %v", directiveFile, err)
 	}
 
-	var parseFn *ast.FuncDecl
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if ok && fn.Recv == nil && fn.Name.Name == "ParseRawDirectives" {
-			parseFn = fn
-			break
-		}
-	}
-	if parseFn == nil || parseFn.Body == nil {
-		t.Fatalf("ParseRawDirectives not found in %s", directiveFile)
-	}
-
 	seen := make(map[string]struct{})
-	ast.Inspect(parseFn.Body, func(node ast.Node) bool {
-		bin, ok := node.(*ast.BinaryExpr)
-		if !ok || bin.Op != token.EQL {
-			return true
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
 		}
-		if name, ok := matchDirectiveNameComparison(bin.X, bin.Y); ok {
-			seen[name] = struct{}{}
-		} else if name, ok := matchDirectiveNameComparison(bin.Y, bin.X); ok {
-			seen[name] = struct{}{}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "ruraqGrammar" || i >= len(vs.Values) {
+					continue
+				}
+				cl, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					lit, ok := kv.Key.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					if val, err := strconv.Unquote(lit.Value); err == nil && val != "" {
+						seen[val] = struct{}{}
+					}
+				}
+			}
 		}
-		return true
-	})
+	}
 
 	directives := make([]string, 0, len(seen))
 	for name := range seen {
@@ -776,26 +786,6 @@ func parseRecognizedDirectives(t *testing.T, directiveFile string) []string {
 	}
 	slices.Sort(directives)
 	return directives
-}
-
-func matchDirectiveNameComparison(lhs, rhs ast.Expr) (string, bool) {
-	sel, ok := lhs.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Name" {
-		return "", false
-	}
-	ident, ok := sel.X.(*ast.Ident)
-	if !ok || ident.Name != "dir" {
-		return "", false
-	}
-	lit, ok := rhs.(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return "", false
-	}
-	val, err := strconv.Unquote(lit.Value)
-	if err != nil || val == "" {
-		return "", false
-	}
-	return val, true
 }
 
 func TestSpecCoversProgramTypes(t *testing.T) {
