@@ -256,7 +256,7 @@ var (
 
 func FormatError(format string, args ...any) error  { return diag.Errorf(format, args...) }
 func WrapError(operation string, cause error) error { return diag.Wrap(operation, cause) }
-func DiagnosticCode(err error) string               { return diag.Code(err) }
+func DiagnosticCode(err error) string               { return diag.CodeString(err) }
 
 func qualifiedFunctionIR(fn *FunctionIR) string { return fn.QualifiedName() }
 func isPointerType(typ types.Type) bool         { return mir.IsPointerType(typ) }

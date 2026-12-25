@@ -6244,7 +6244,7 @@ const PhaseVerify = diag.Verify
 
 func Diagnostics() []DiagnosticSpec { return diag.Specs() }
 
-func DiagnosticCode(err error) string { return diag.Code(err) }
+func DiagnosticCode(err error) string { return diag.CodeString(err) }
 
 func FormatError(format string, args ...any) error { return diag.Errorf(format, args...) }
 

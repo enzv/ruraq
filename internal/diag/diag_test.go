@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -71,13 +72,13 @@ func TestErrorfAndWrap(t *testing.T) {
 	if wrapped.Error() != "ruraq: lower: boom" {
 		t.Fatalf("Wrap().Error() = %q, want %q", wrapped.Error(), "ruraq: lower: boom")
 	}
-	if got := Code(wrapped); got != "" {
-		t.Fatalf("Code(Wrap(lower)) = %q, want empty", got)
+	if got := CodeString(wrapped); got != "" {
+		t.Fatalf("CodeString(Wrap(lower)) = %q, want empty", got)
 	}
 
 	loadWrapped := Wrap("ruraq: load package foo", root)
-	if got := Code(loadWrapped); got != "package-load" {
-		t.Fatalf("Code(Wrap(load package)) = %q, want package-load", got)
+	if got := CodeString(loadWrapped); got != "package-load" {
+		t.Fatalf("CodeString(Wrap(load package)) = %q, want package-load", got)
 	}
 	var loadErr *Error
 	if !errors.As(loadWrapped, &loadErr) || loadErr.Phase != Load {
@@ -88,31 +89,152 @@ func TestErrorfAndWrap(t *testing.T) {
 	if !errors.Is(pkgWrapped, root) {
 		t.Fatalf("WrapPackage() does not unwrap to root")
 	}
-	if got := Code(pkgWrapped); got != "package-load" {
-		t.Fatalf("Code(WrapPackage) = %q, want package-load", got)
+	if got := CodeString(pkgWrapped); got != "package-load" {
+		t.Fatalf("CodeString(WrapPackage) = %q, want package-load", got)
 	}
 }
 
-func TestCode(t *testing.T) {
-	if got := Code(nil); got != "" {
-		t.Fatalf("Code(nil) = %q, want empty", got)
+func TestCodeString(t *testing.T) {
+	if got := CodeString(nil); got != "" {
+		t.Fatalf("CodeString(nil) = %q, want empty", got)
 	}
-	if got := Code(errors.New("plain")); got != "" {
-		t.Fatalf("Code(plain) = %q, want empty", got)
+	if got := CodeString(errors.New("plain")); got != "" {
+		t.Fatalf("CodeString(plain) = %q, want empty", got)
 	}
 
 	inner := &Error{Code: "safety-unproven", Phase: Analyze, Message: "unbounded loop"}
 	outer := &Error{Message: "outer", Cause: fmt.Errorf("std wrap: %w", inner)}
-	if got := Code(outer); got != "safety-unproven" {
-		t.Fatalf("Code(outer) = %q, want safety-unproven", got)
+	if got := CodeString(outer); got != "safety-unproven" {
+		t.Fatalf("CodeString(outer) = %q, want safety-unproven", got)
+	}
+
+	// Typed CodedError takes precedence over legacy string code.
+	coded := WrapCode(CodeLoopBound, outer)
+	if got := CodeString(coded); got != "loop-bound" {
+		t.Fatalf("CodeString(coded) = %q, want loop-bound", got)
+	}
+
+	// Zero-code CodedError falls back to inner legacy *Error.Code.
+	zeroCoded := &CodedError{Code: CodeUnknown, Err: inner}
+	if got := CodeString(zeroCoded); got != "safety-unproven" {
+		t.Fatalf("CodeString(zeroCoded) = %q, want safety-unproven", got)
 	}
 
 	// Cyclic cause must terminate safely.
 	a := &Error{Message: "a"}
 	b := &Error{Message: "b", Cause: a}
 	a.Cause = b
-	if got := Code(a); got != "" {
-		t.Fatalf("Code(cycle) = %q, want empty", got)
+	if got := CodeString(a); got != "" {
+		t.Fatalf("CodeString(cycle) = %q, want empty", got)
+	}
+}
+
+func TestTypedCodesAndCodedError(t *testing.T) {
+	allCodes := []struct {
+		code Code
+		want string
+	}{
+		{CodeUnknown, "unknown"},
+		{CodeBounds, "bounds"},
+		{CodeLoopBound, "loop-bound"},
+		{CodeStackBudget, "stack-budget"},
+		{CodeCallDepth, "call-depth"},
+		{CodeMapPlan, "map-plan"},
+		{CodeEscape, "escape"},
+		{CodeABI, "abi"},
+		{CodeTypeLayout, "type-layout"},
+		{CodeUnsupported, "unsupported"},
+		{CodeConcurrency, "concurrency"},
+		{CodeOwnership, "ownership"},
+		{CodeCapability, "capability"},
+		{CodeDirective, "directive"},
+		{CodeVerifier, "verifier"},
+		{Code(999), "code(999)"},
+	}
+	for _, tc := range allCodes {
+		if got := tc.code.String(); got != tc.want {
+			t.Errorf("Code(%d).String() = %q, want %q", tc.code, got, tc.want)
+		}
+	}
+
+	if got := WrapCode(CodeBounds, nil); got != nil {
+		t.Fatalf("WrapCode(CodeBounds, nil) = %v, want nil", got)
+	}
+
+	root := errors.New("slice index out of range")
+	if got := WrapCode(CodeUnknown, root); !errors.Is(got, root) || CodeOf(got) != CodeUnknown {
+		t.Fatalf("WrapCode(CodeUnknown, root) = %v, want root unchanged", got)
+	}
+
+	wrapped := WrapCode(CodeBounds, root)
+	if wrapped.Error() != root.Error() {
+		t.Fatalf("CodedError.Error() = %q, want %q", wrapped.Error(), root.Error())
+	}
+	if !errors.Is(wrapped, root) {
+		t.Fatalf("errors.Is(wrapped, root) = false, want true")
+	}
+	if !errors.Is(wrapped, &CodedError{Code: CodeBounds}) {
+		t.Fatalf("errors.Is(wrapped, CodeBounds) = false, want true")
+	}
+	if errors.Is(wrapped, &CodedError{Code: CodeEscape}) {
+		t.Fatalf("errors.Is(wrapped, CodeEscape) = true, want false")
+	}
+	if !errors.Is(wrapped, &CodedError{Code: CodeBounds, Err: root}) {
+		t.Fatalf("errors.Is(wrapped, CodeBounds+root) = false, want true")
+	}
+	if errors.Is(wrapped, &CodedError{Code: CodeBounds, Err: errors.New("other")}) {
+		t.Fatalf("errors.Is(wrapped, CodeBounds+other) = true, want false")
+	}
+
+	deep := fmt.Errorf("compile: %w", WrapCode(CodeVerifier, wrapped))
+	var ce *CodedError
+	if !errors.As(deep, &ce) || ce.Code != CodeVerifier {
+		t.Fatalf("errors.As(deep) = %#v, want CodeVerifier", ce)
+	}
+	if got := CodeOf(deep); got != CodeVerifier {
+		t.Fatalf("CodeOf(deep) = %v, want CodeVerifier", got)
+	}
+	if !HasCode(deep, CodeVerifier) || !HasCode(deep, CodeBounds) {
+		t.Fatalf("HasCode(deep) did not detect both nested codes")
+	}
+	if HasCode(deep, CodeABI) || HasCode(deep, CodeUnknown) || HasCode(nil, CodeBounds) {
+		t.Fatalf("HasCode returned unexpected true")
+	}
+	if got := CodeOf(nil); got != CodeUnknown {
+		t.Fatalf("CodeOf(nil) = %v, want CodeUnknown", got)
+	}
+	if got := CodeOf(root); got != CodeUnknown {
+		t.Fatalf("CodeOf(root) = %v, want CodeUnknown", got)
+	}
+
+	// Nil and bare CodedError edge cases.
+	var nilCE *CodedError
+	if nilCE.Error() != "" || nilCE.Unwrap() != nil || nilCE.Is(&CodedError{Code: CodeBounds}) {
+		t.Fatalf("nil *CodedError behaved unexpectedly")
+	}
+	bare := &CodedError{Code: CodeStackBudget}
+	if bare.Error() != "stack-budget" || bare.Unwrap() != nil {
+		t.Fatalf("bare *CodedError = (%q, %v)", bare.Error(), bare.Unwrap())
+	}
+
+	// Cyclic zero-code CodedError must terminate safely.
+	c1 := &CodedError{}
+	c2 := &CodedError{Err: c1}
+	c1.Err = c2
+	if got := CodeOf(c1); got != CodeUnknown {
+		t.Fatalf("CodeOf(cycle) = %v, want CodeUnknown", got)
+	}
+
+	// errors.Join multi-unwrap traversal.
+	joined := errors.Join(errors.New("first"), WrapCode(CodeMapPlan, errors.New("map overflow")), WrapCode(CodeOwnership, errors.New("moved")))
+	if got := CodeOf(joined); got != CodeMapPlan {
+		t.Fatalf("CodeOf(joined) = %v, want CodeMapPlan", got)
+	}
+	if !HasCode(joined, CodeMapPlan) || !HasCode(joined, CodeOwnership) || HasCode(joined, CodeABI) {
+		t.Fatalf("HasCode(joined) unexpected result")
+	}
+	if got := CodeString(joined); got != "map-plan" {
+		t.Fatalf("CodeString(joined) = %q, want map-plan", got)
 	}
 }
 
@@ -179,8 +301,8 @@ func TestFormatBuild(t *testing.T) {
 	if stubFormatted.Error() != stub.msg {
 		t.Fatalf("FormatBuild(stub) = %q, want %q", stubFormatted.Error(), stub.msg)
 	}
-	if got := Code(stubFormatted); got != "package-load" {
-		t.Fatalf("Code(FormatBuild(stub)) = %q, want package-load", got)
+	if got := CodeString(stubFormatted); got != "package-load" {
+		t.Fatalf("CodeString(FormatBuild(stub)) = %q, want package-load", got)
 	}
 
 	// Plain error is returned unchanged.
@@ -298,5 +420,22 @@ func TestNewLoggerPhaseFiltering(t *testing.T) {
 	}
 	if entry["msg"] != "emitted" || entry["phase"] != string(Emit) {
 		t.Errorf("unexpected JSON entry: %#v", entry)
+	}
+
+	// Concurrent text info and warning writes must be race-free.
+	var raceBuf bytes.Buffer
+	raceLogger := NewLogger(&raceBuf, slog.LevelDebug, false)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			raceLogger.Info("info", "id", id)
+			raceLogger.Warn("warn")
+		}(i)
+	}
+	wg.Wait()
+	if !strings.Contains(raceBuf.String(), "warn\n") {
+		t.Errorf("expected concurrent warn output, got:\n%s", raceBuf.String())
 	}
 }
