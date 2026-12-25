@@ -8,6 +8,7 @@ package main
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -20,6 +21,11 @@ const (
 	maxRefillWindowNs    uint64 = 10 * nsPerSec
 	circuitTripThreshold uint64 = 5
 	circuitCooldownNs    uint64 = 5 * nsPerSec
+
+	flagBreakerOpen uint32 = 1 << 0
+	flagAlertArmed  uint32 = 1 << 1
+	flagHookNF      uint32 = 1 << 2
+	flagHookLookup  uint32 = 1 << 3
 )
 
 // portLimiter holds a per-port nanosecond token bucket and circuit breaker
@@ -39,7 +45,34 @@ type portLimiter struct {
 var (
 	portTable  = make(map[uint16]*portLimiter, 256)
 	clockEpoch = make(map[uint32]time.Time, 1)
+	steerFlags atomic.Uint32
 )
+
+// markBreakerOpen atomically transitions the lock-free steerFlags bitmask via
+// a bounded CompareAndSwap loop. It returns true only for the caller that
+// transitions flagBreakerOpen from 0 to 1.
+func markBreakerOpen(hookFlag uint32) bool {
+	addMask := flagBreakerOpen | flagAlertArmed | hookFlag
+	for range 4 {
+		cur := steerFlags.Load()
+		next := cur | addMask
+		if next == cur {
+			return false
+		}
+		if steerFlags.CompareAndSwap(cur, next) {
+			return cur&flagBreakerOpen == 0
+		}
+	}
+	return false
+}
+
+// clearBreakerOpen atomically clears the active breaker and per-hook flags via
+// BPF_FETCH|BPF_AND while preserving flagAlertArmed for user-space inspection,
+// returning the bitmask observed before the clear.
+func clearBreakerOpen() uint32 {
+	clearMask := ^(flagBreakerOpen | flagHookNF | flagHookLookup)
+	return steerFlags.And(clearMask)
+}
 
 func monotonicNowNs() uint64 {
 	now := time.Now()
@@ -55,10 +88,10 @@ func monotonicNowNs() uint64 {
 	return uint64(elapsed) + 1
 }
 
-func allowPort(port uint16, nowNs uint64) bool {
+func evalPort(port uint16, nowNs uint64) (allowed, tripped, recovered bool) {
 	st, ok := portTable[port]
 	if !ok {
-		return true
+		return true, false, false
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -67,10 +100,11 @@ func allowPort(port uint16, nowNs uint64) bool {
 	if st.TrippedUntilNs != 0 {
 		if nowNs < st.TrippedUntilNs {
 			st.Dropped++
-			return false
+			return false, true, false
 		}
 		st.TrippedUntilNs = 0
 		st.DroppedStreak = 0
+		recovered = true
 	}
 
 	if st.LastNs == 0 {
@@ -93,15 +127,27 @@ func allowPort(port uint16, nowNs uint64) bool {
 	if st.Tokens > 0 {
 		st.Tokens--
 		st.DroppedStreak = 0
-		return true
+		return true, false, recovered
 	}
 
 	st.Dropped++
 	st.DroppedStreak++
 	if st.DroppedStreak >= circuitTripThreshold {
 		st.TrippedUntilNs = nowNs + circuitCooldownNs
+		return false, true, recovered
 	}
-	return false
+	return false, false, recovered
+}
+
+func allowPort(port uint16, nowNs uint64, hookFlag uint32) bool {
+	allowed, tripped, recovered := evalPort(port, nowNs)
+	if recovered {
+		clearBreakerOpen()
+	}
+	if tripped {
+		markBreakerOpen(hookFlag)
+	}
+	return allowed
 }
 
 // FilterNetfilter reads the IPv4 header and variable-offset L4 ports via
@@ -130,7 +176,7 @@ func FilterNetfilter(nf *ruraq.Netfilter) ruraq.Verdict {
 	}
 	dstPort := binary.BigEndian.Uint16(ports[2:4])
 	nowNs := monotonicNowNs()
-	if !allowPort(dstPort, nowNs) {
+	if !allowPort(dstPort, nowNs, flagHookNF) {
 		return ruraq.Drop
 	}
 	return ruraq.Pass
@@ -140,5 +186,5 @@ func FilterNetfilter(nf *ruraq.Netfilter) ruraq.Verdict {
 // quota during incoming socket lookup.
 func LookupSocket(sk *ruraq.SocketLookup) bool {
 	nowNs := monotonicNowNs()
-	return allowPort(sk.AddrPort().Port(), nowNs)
+	return allowPort(sk.AddrPort().Port(), nowNs, flagHookLookup)
 }

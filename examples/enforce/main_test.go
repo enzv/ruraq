@@ -45,7 +45,7 @@ func TestLoadSpec(t *testing.T) {
 			t.Fatalf("spec missing program %q", name)
 		}
 	}
-	for _, name := range []string{"digestPolicy", "taskTrust", "alerts", ".rodata"} {
+	for _, name := range []string{"digestPolicy", "commPolicy", "taskTrust", "alerts", ".rodata"} {
 		if spec.Maps[name] == nil {
 			t.Fatalf("spec missing map %q", name)
 		}
@@ -87,6 +87,114 @@ func TestNative_Enforce(t *testing.T) {
 	}
 	if got := checkMmapPolicy(maxRestrictedMmapAddr+4096, policyRestrict); got != alertMmapRestricted {
 		t.Fatalf("checkMmapPolicy(high, restrict) = %d, want %d", got, alertMmapRestricted)
+	}
+	if got := checkMmapPolicy(maxRestrictedMmapAddr+4096, policyDeny); got != alertMmapRestricted {
+		t.Fatalf("checkMmapPolicy(high, deny) = %d, want %d", got, alertMmapRestricted)
+	}
+}
+
+func TestNative_NormalizeComm(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  [16]byte
+		want string
+	}{
+		{
+			name: "lowercase_with_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "curl.bin"); return }(),
+			want: "curl",
+		},
+		{
+			name: "mixed_case_with_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "Worker.bin"); return }(),
+			want: "worker",
+		},
+		{
+			name: "uppercase_with_uppercase_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "AGENT.BIN"); return }(),
+			want: "agent",
+		},
+		{
+			name: "mixed_case_with_mixed_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "Helper.BiN"); return }(),
+			want: "helper",
+		},
+		{
+			name: "uppercase_without_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "CURL"); return }(),
+			want: "curl",
+		},
+		{
+			name: "mixed_case_without_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "Blocked-Target"); return }(),
+			want: "blocked-target",
+		},
+		{
+			name: "lowercase_without_suffix",
+			raw:  func() (b [16]byte) { copy(b[:], "daemon"); return }(),
+			want: "daemon",
+		},
+		{
+			name: "suffix_in_middle_preserved",
+			raw:  func() (b [16]byte) { copy(b[:], "MY.BIN.SH"); return }(),
+			want: "my.bin.sh",
+		},
+		{
+			name: "suffix_only_becomes_empty",
+			raw:  func() (b [16]byte) { copy(b[:], ".BIN"); return }(),
+			want: "",
+		},
+		{
+			name: "full_16_bytes_with_suffix",
+			raw:  [16]byte{'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', '.', 'B', 'I', 'N'},
+			want: "abcdefghijkl",
+		},
+		{
+			name: "trailing_bytes_after_nul_cleared",
+			raw:  [16]byte{'A', 'P', 'P', '.', 'B', 'I', 'N', 0, 'X', 'Y', 'Z'},
+			want: "app",
+		},
+		{
+			name: "empty",
+			raw:  [16]byte{},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alertScratch[0].Comm = tc.raw
+			normalizeAlertComm()
+			got := alertScratch[0].Comm
+			var wantBuf [16]byte
+			copy(wantBuf[:], tc.want)
+			if got != wantBuf {
+				t.Fatalf("normalizeAlertComm(%q) = %q (%x), want %q (%x)",
+					formatComm(tc.raw), formatComm(got), got, tc.want, wantBuf)
+			}
+		})
+	}
+
+	// Verify normalized comm lookup matches across case and suffix variants.
+	key := normalizeCommName("Worker.BIN")
+	commPolicy[key] = policyRestrict
+	t.Cleanup(func() { delete(commPolicy, key) })
+
+	for _, variant := range []string{"worker", "WORKER", "Worker.bin", "worker.BIN"} {
+		var raw [16]byte
+		copy(raw[:], variant)
+		alertScratch[0].Comm = raw
+		normalizeAlertComm()
+		if got := lookupCommPolicy(); got != policyRestrict {
+			t.Fatalf("lookupCommPolicy(%q) = %d, want %d", variant, got, policyRestrict)
+		}
+	}
+
+	alertScratch[0].Comm = [16]byte{}
+	copy(alertScratch[0].Comm[:], "Other.bin")
+	normalizeAlertComm()
+	if got := lookupCommPolicy(); got != policyAllow {
+		t.Fatalf("lookupCommPolicy(Other.bin) = %d, want %d", got, policyAllow)
 	}
 }
 
@@ -183,6 +291,10 @@ func TestKernel_Enforce(t *testing.T) {
 		if ev.Reason == alertExecDenied && ev.Digest == wantDigest {
 			if ev.Kind != binaryKindELF {
 				t.Fatalf("AuditAlert.Kind = %d, want %d (ELF)", ev.Kind, binaryKindELF)
+			}
+			comm := formatComm(ev.Comm)
+			if comm != strings.ToLower(comm) || strings.HasSuffix(comm, commBinSuffix) {
+				t.Fatalf("AuditAlert.Comm = %q, want lowercased without %q suffix", comm, commBinSuffix)
 			}
 			return
 		}

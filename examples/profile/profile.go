@@ -8,6 +8,7 @@ package main
 import (
 	"encoding/binary"
 	"hash/fnv"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"time"
@@ -25,7 +26,8 @@ type ProfileKey struct {
 }
 
 var (
-	stacks = make(map[uint64][maxStackDepth]uint64, 4096)
+	sampleRate [1]uint64
+	stacks     = make(map[uint64][maxStackDepth]uint64, 4096)
 	//ruraq:map percpu
 	onCPU = make(map[ProfileKey]uint64, 4096)
 	//ruraq:map lru
@@ -35,6 +37,16 @@ var (
 	//ruraq:map lru
 	taskComms = make(map[[16]byte]uint64, 4096)
 )
+
+// shouldSample reports whether the current event should be recorded for a
+// configured 1-in-rate probabilistic sampling policy. A rate of 0 or 1 records
+// every event so the zero value of sampleRate is immediately useful.
+func shouldSample(rate uint) bool {
+	if rate <= 1 {
+		return true
+	}
+	return rand.UintN(rate) == 0 //nolint:gosec // non-cryptographic probabilistic profiling sampling
+}
 
 func foldStack(pcs []uintptr, depth int) uint64 {
 	if depth > len(pcs) {
@@ -52,10 +64,15 @@ func foldStack(pcs []uintptr, depth int) uint64 {
 	return h.Sum64()
 }
 
-// SampleCPU unwinds up to 16 kernel frames on each perf-event sample, folds
+// SampleCPU unwinds up to 16 kernel frames on each sampled perf event, folds
 // them into a deterministic FNV-1a stack ID, stores the frame table, and
-// attributes the sample period to the running PID.
+// attributes the sample period to the running PID. When sampleRate[0] > 1,
+// probabilistic 1-in-N gating skips stack unwinding and map writes for
+// unsampled events.
 func SampleCPU(pe *ruraq.PerfEvent) {
+	if !shouldSample(uint(sampleRate[0])) {
+		return
+	}
 	var pcs [maxStackDepth]uintptr
 	depth := runtime.Callers(0, pcs[:])
 	if depth <= 0 {
@@ -87,7 +104,7 @@ func CaptureSwitch(_ *ruraq.Tracepoint) {
 	now := time.Now()
 	if prev, ok := sleepStart[pid]; ok {
 		ns := now.Sub(prev).Nanoseconds()
-		if ns > 0 {
+		if ns > 0 && shouldSample(uint(sampleRate[0])) {
 			offCPUNanos[pid] += uint64(ns)
 		}
 	}

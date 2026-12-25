@@ -57,8 +57,9 @@ func run(ctx context.Context, netnsPath string, vni uint) error {
 
 	parsed, _ := sumMetric(&objs, metricParsed)
 	matched, _ := sumMetric(&objs, metricMatched)
+	tagged, _ := sumMetric(&objs, metricTagged)
 	rejected, _ := sumMetric(&objs, metricRejected)
-	fmt.Printf("parsed=%d matched=%d rejected=%d\n", parsed, matched, rejected)
+	fmt.Printf("parsed=%d matched=%d tagged=%d rejected=%d\n", parsed, matched, tagged, rejected)
 	return nil
 }
 

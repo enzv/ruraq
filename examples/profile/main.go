@@ -54,12 +54,16 @@ func attachPerfCPUs(progFD int, freq uint64) ([]int, error) {
 	return fds, nil
 }
 
-func run(ctx context.Context, interval time.Duration, freq uint64) error {
+func run(ctx context.Context, interval time.Duration, freq, rate uint64) error {
 	var objs BPFObjects
 	if err := LoadBPFObjects(&objs, nil); err != nil {
 		return fmt.Errorf("load BPF objects: %w", err)
 	}
 	defer func() { _ = objs.Close() }()
+
+	if err := objs.SampleRate.Put(uint32(0), rate); err != nil {
+		return fmt.Errorf("set sample rate: %w", err)
+	}
 
 	perfFDs, err := attachPerfCPUs(objs.SampleCPU.FD(), freq)
 	if err != nil {
@@ -132,10 +136,11 @@ func run(ctx context.Context, interval time.Duration, freq uint64) error {
 func main() {
 	interval := flag.Duration("interval", time.Second, "summary reporting interval")
 	freq := flag.Uint64("freq", 99, "perf-event CPU sampling frequency in Hz")
+	rate := flag.Uint64("sample-rate", 1, "probabilistic 1-in-N sampling rate (0 or 1 records every event)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx, *interval, *freq)
+	err := run(ctx, *interval, *freq, *rate)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "profile: %v\n", err)

@@ -9,8 +9,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"structs"
 	"syscall"
+	"unicode"
 
 	"ruraq.dev"
 )
@@ -31,7 +33,8 @@ const (
 	minSafeMmapAddr       uint64 = 65536
 	maxRestrictedMmapAddr uint64 = 0x0000_7fff_0000_0000
 
-	elfMagic = "\x7fELF"
+	elfMagic      = "\x7fELF"
+	commBinSuffix = ".bin"
 )
 
 // AuditAlert is emitted over the ring buffer when VerifyBinary or GuardMmap
@@ -56,9 +59,10 @@ type shaState struct {
 }
 
 var (
-	digestPolicy              = make(map[[32]byte]uint8, 256)
-	taskTrust                 = make(map[*ruraq.Task]uint8)
-	alerts chan<- AuditAlert = make(chan AuditAlert, 4096)
+	digestPolicy                   = make(map[[32]byte]uint8, 256)
+	commPolicy                     = make(map[[16]byte]uint8, 256)
+	taskTrust                      = make(map[*ruraq.Task]uint8)
+	alerts       chan<- AuditAlert = make(chan AuditAlert, 4096)
 	//ruraq:map percpu
 	alertScratch [1]AuditAlert
 	//ruraq:map percpu
@@ -200,19 +204,68 @@ func checkMmapPolicy(addr uint64, tier uint8) uint8 {
 	if addr < minSafeMmapAddr {
 		return alertMmapNullPage
 	}
-	if tier == policyRestrict && addr > maxRestrictedMmapAddr {
+	if tier >= policyRestrict && addr > maxRestrictedMmapAddr {
 		return alertMmapRestricted
 	}
 	return 0
 }
 
 //go:noinline
-func lookupDigestPolicy(hdr *[64]byte) uint8 {
+func captureCurrentComm() {
+	alertScratch[0].Comm, _ = ruraq.CurrentTask().Comm()
+}
+
+//go:noinline
+func lowerAlertComm() int {
+	comm := &alertScratch[0].Comm
+	n := 0
+	for i := range len(comm) {
+		b := comm[i]
+		if b == 0 {
+			break
+		}
+		if b < 128 {
+			comm[i] = byte(unicode.ToLower(rune(b)))
+		}
+		n++
+	}
+	return n
+}
+
+//go:noinline
+func trimAlertCommSuffix(n int) {
+	comm := &alertScratch[0].Comm
+	if n < 0 {
+		n = 0
+	}
+	if n > len(comm) {
+		n = len(comm)
+	}
+	trimmed := strings.TrimSuffix(string(comm[:n]), commBinSuffix)
+	for i := range len(comm) {
+		if i >= len(trimmed) {
+			comm[i] = 0
+		}
+	}
+}
+
+// normalizeAlertComm canonicalizes alertScratch[0].Comm by lowercasing ASCII
+// runes via unicode.ToLower and stripping commBinSuffix via strings.TrimSuffix.
+func normalizeAlertComm() {
+	n := lowerAlertComm()
+	trimAlertCommSuffix(n)
+}
+
+//go:noinline
+func lookupExecPolicy(hdr *[64]byte) uint8 {
 	var digest [32]byte
 	for i := range 32 {
 		digest[i] = hdr[i]
 	}
 	tier := digestPolicy[digest]
+	if commTier := commPolicy[alertScratch[0].Comm]; commTier > tier {
+		tier = commTier
+	}
 	if tier != policyDeny {
 		if task := ruraq.CurrentTask(); task != nil {
 			taskTrust[task] = tier
@@ -222,19 +275,36 @@ func lookupDigestPolicy(hdr *[64]byte) uint8 {
 }
 
 //go:noinline
+func lookupCommPolicy() uint8 {
+	return commPolicy[alertScratch[0].Comm]
+}
+
+//go:noinline
 func stageExecAlert(kind uint8, hdr *[64]byte) {
 	ev := &alertScratch[0]
+	ev.Addr = 0
 	ev.PID = uint32(os.Getpid())
 	ev.Reason = alertExecDenied
 	ev.Kind = kind
-	ev.Comm, _ = ruraq.CurrentTask().Comm()
 	for i := range 32 {
 		ev.Digest[i] = hdr[i]
 	}
 }
 
 //go:noinline
-func flushExecAlert() {
+func stageMmapAlert(addr uint64, reason uint8) {
+	ev := &alertScratch[0]
+	ev.Addr = addr
+	ev.PID = uint32(os.Getpid())
+	ev.Reason = reason
+	ev.Kind = 0
+	for i := range 32 {
+		ev.Digest[i] = 0
+	}
+}
+
+//go:noinline
+func flushAlert() {
 	select {
 	case alerts <- alertScratch[0]:
 	default:
@@ -253,9 +323,11 @@ func VerifyBinary(bprm *ruraq.BinaryParameters, prev int32) error {
 	}
 	kind := classifyHeader(&hdr, n)
 	hashHeader(&hdr)
-	if lookupDigestPolicy(&hdr) == policyDeny {
+	captureCurrentComm()
+	normalizeAlertComm()
+	if lookupExecPolicy(&hdr) == policyDeny {
 		stageExecAlert(kind, &hdr)
-		flushExecAlert()
+		flushAlert()
 		return syscall.EPERM
 	}
 	return nil
@@ -271,18 +343,15 @@ func GuardMmap(addr uint64, prev int32) error {
 	if task != nil {
 		tier = taskTrust[task]
 	}
+	captureCurrentComm()
+	normalizeAlertComm()
+	if commTier := lookupCommPolicy(); commTier > tier {
+		tier = commTier
+	}
 	reason := checkMmapPolicy(addr, tier)
 	if reason != 0 {
-		comm, _ := ruraq.CurrentTask().Comm()
-		select {
-		case alerts <- AuditAlert{
-			Addr:   addr,
-			PID:    uint32(os.Getpid()),
-			Reason: reason,
-			Comm:   comm,
-		}:
-		default:
-		}
+		stageMmapAlert(addr, reason)
+		flushAlert()
 		return syscall.EPERM
 	}
 	return nil

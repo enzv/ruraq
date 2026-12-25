@@ -43,7 +43,15 @@ func formatComm(comm [16]byte) string {
 	return string(comm[:])
 }
 
-func run(ctx context.Context, denyPath string) error {
+func normalizeCommName(name string) [16]byte {
+	var raw [16]byte
+	copy(raw[:], name)
+	alertScratch[0].Comm = raw
+	normalizeAlertComm()
+	return alertScratch[0].Comm
+}
+
+func run(ctx context.Context, denyPath, denyComm string) error {
 	var objs BPFObjects
 	if err := LoadBPFObjects(&objs, nil); err != nil {
 		return fmt.Errorf("load BPF objects: %w", err)
@@ -57,6 +65,12 @@ func run(ctx context.Context, denyPath string) error {
 		}
 		if err := objs.DigestPolicy.Put(digest, policyDeny); err != nil {
 			return fmt.Errorf("insert denied digest: %w", err)
+		}
+	}
+	if denyComm != "" {
+		key := normalizeCommName(denyComm)
+		if err := objs.CommPolicy.Put(key, policyDeny); err != nil {
+			return fmt.Errorf("insert denied comm: %w", err)
 		}
 	}
 
@@ -106,10 +120,11 @@ func run(ctx context.Context, denyPath string) error {
 
 func main() {
 	denyBin := flag.String("deny-bin", "", "optional executable path whose 64-byte header digest is blocked")
+	denyComm := flag.String("deny-comm", "", "optional task comm name (normalized) whose execution is blocked")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx, *denyBin)
+	err := run(ctx, *denyBin, *denyComm)
 	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enforce: %v\n", err)

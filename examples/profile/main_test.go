@@ -25,7 +25,7 @@ func TestLoadSpec(t *testing.T) {
 			t.Fatalf("spec missing program %q", name)
 		}
 	}
-	for _, name := range []string{"stacks", "onCPU", "sleepStart", "offCPUNanos", "taskComms"} {
+	for _, name := range []string{"sampleRate", "stacks", "onCPU", "sleepStart", "offCPUNanos", "taskComms"} {
 		if spec.Maps[name] == nil {
 			t.Fatalf("spec missing map %q", name)
 		}
@@ -49,6 +49,41 @@ func TestNative_Profile(t *testing.T) {
 	}
 }
 
+func TestNative_SampleRate(t *testing.T) {
+	const trials = 4000
+
+	for _, rate := range []uint{0, 1} {
+		for i := range 100 {
+			if !shouldSample(rate) {
+				t.Fatalf("shouldSample(%d) returned false on call %d; want always true", rate, i)
+			}
+		}
+	}
+
+	var hits10 int
+	for range trials {
+		if shouldSample(10) {
+			hits10++
+		}
+	}
+	if hits10 == 0 || hits10 >= trials {
+		t.Fatalf("shouldSample(10) hits = %d out of %d; want strictly between 0 and %d", hits10, trials, trials)
+	}
+	if hits10 < 200 || hits10 > 700 {
+		t.Fatalf("shouldSample(10) hits = %d out of %d; outside bounded expectation [200, 700]", hits10, trials)
+	}
+
+	var hits100 int
+	for range trials {
+		if shouldSample(100) {
+			hits100++
+		}
+	}
+	if hits100 == 0 || hits100 >= hits10 {
+		t.Fatalf("shouldSample(100) hits = %d out of %d; want strictly between 0 and hits10 (%d)", hits100, trials, hits10)
+	}
+}
+
 func TestKernel_Profile(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
@@ -59,6 +94,10 @@ func TestKernel_Profile(t *testing.T) {
 		t.Fatalf("LoadBPFObjects(): %v", err)
 	}
 	defer func() { _ = objs.Close() }()
+
+	if err := objs.SampleRate.Put(uint32(0), uint64(1)); err != nil {
+		t.Fatalf("SampleRate.Put(1): %v", err)
+	}
 
 	perfFDs, perfErr := attachPerfCPUs(objs.SampleCPU.FD(), 500)
 	if perfErr == nil {
@@ -103,11 +142,11 @@ func TestKernel_Profile(t *testing.T) {
 	}
 	_ = sink
 
+	var totalPer uint64
 	if perfErr == nil {
 		var (
 			key       ProfileKey
 			vals      []uint64
-			totalPer  uint64
 			foundStks bool
 		)
 		iter := objs.OnCPU.Iterate()
@@ -170,5 +209,62 @@ func TestKernel_Profile(t *testing.T) {
 	}
 	if !foundComm {
 		t.Fatal("no task command names captured by WalkTasks")
+	}
+
+	// Exercise probabilistic sampling (rate > 1) in the kernel datapath.
+	const sampledRate uint64 = 4
+	if err := objs.SampleRate.Put(uint32(0), sampledRate); err != nil {
+		t.Fatalf("SampleRate.Put(%d): %v", sampledRate, err)
+	}
+	var gotRate uint64
+	if err := objs.SampleRate.Lookup(uint32(0), &gotRate); err != nil {
+		t.Fatalf("SampleRate.Lookup(): %v", err)
+	}
+	if gotRate != sampledRate {
+		t.Fatalf("SampleRate = %d; want %d", gotRate, sampledRate)
+	}
+
+	deadline = time.Now().Add(60 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		for i := range uint64(10000) {
+			sink += i * 3
+		}
+		runtime.Gosched()
+		time.Sleep(2 * time.Millisecond)
+	}
+	_ = sink
+
+	if perfErr == nil {
+		var (
+			key           ProfileKey
+			vals          []uint64
+			totalPerAfter uint64
+		)
+		iterAfter := objs.OnCPU.Iterate()
+		for iterAfter.Next(&key, &vals) {
+			for _, v := range vals {
+				totalPerAfter += v
+			}
+		}
+		if err := iterAfter.Err(); err != nil {
+			t.Fatalf("OnCPU.Iterate() after rate=%d: %v", sampledRate, err)
+		}
+		if totalPerAfter < totalPer {
+			t.Fatalf("on-CPU total regressed after rate=%d: %d < %d", sampledRate, totalPerAfter, totalPer)
+		}
+	}
+
+	var totalOffAfter uint64
+	offIterAfter := objs.OffCPUNanos.Iterate()
+	for offIterAfter.Next(&pid, &offVals) {
+		for _, v := range offVals {
+			totalOffAfter += v
+		}
+	}
+	if err := offIterAfter.Err(); err != nil {
+		t.Fatalf("OffCPUNanos.Iterate() after rate=%d: %v", sampledRate, err)
+	}
+	if totalOffAfter < totalOff {
+		t.Fatalf("off-CPU total regressed after rate=%d: %d < %d", sampledRate, totalOffAfter, totalOff)
 	}
 }
