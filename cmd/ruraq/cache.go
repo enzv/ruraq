@@ -8,14 +8,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"go/ast"
+	"go/parser"
 	"go/scanner"
 	"go/token"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -23,6 +22,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	compiler "ruraq.dev/internal"
+	"ruraq.dev/internal/loader"
 )
 
 const defaultKernelBTFPath = "/sys/kernel/btf/vmlinux"
@@ -35,49 +37,23 @@ type cacheEntry struct {
 type buildCacheKey struct {
 	dir    string
 	key    string
-	target *listPackage
+	target *loader.DiscoveredPackage
 }
 
 type buildCandidate struct {
-	pkg      listPackage
+	pkg      *loader.DiscoveredPackage
 	cacheKey string
 }
 
 type buildDiscovery struct {
 	cacheDir        string
+	closure         *loader.LoadedClosure
 	candidates      []buildCandidate
 	emptyOwned      []emptyOwnedPackage
-	uncachedTargets []listPackage
+	uncachedTargets []*loader.DiscoveredPackage
 }
 
-type listPackage struct {
-	Dir        string      `json:"Dir"`
-	ImportPath string      `json:"ImportPath"`
-	Name       string      `json:"Name"`
-	Standard   bool        `json:"Standard"`
-	DepOnly    bool        `json:"DepOnly"`
-	BuildID    string      `json:"BuildID"`
-	GoFiles    []string    `json:"GoFiles"`
-	EmbedFiles []string    `json:"EmbedFiles"`
-	Imports    []string    `json:"Imports"`
-	Deps       []string    `json:"Deps"`
-	Module     *listModule `json:"Module"`
-	Error      *struct {
-		Err string
-	} `json:"Error"`
-}
-
-type listModule struct {
-	Path    string      `json:"Path"`
-	Main    bool        `json:"Main"`
-	GoMod   string      `json:"GoMod"`
-	Replace *listModule `json:"Replace"`
-}
-
-type goToolchainEnv struct {
-	GoVersion string `json:"GOVERSION"`
-	GOROOT    string `json:"GOROOT"`
-}
+type goToolchainEnv = loader.ToolchainEnv
 
 var (
 	selfHashOnce            sync.Once
@@ -139,7 +115,7 @@ func hashFileSHA256(path string) (string, error) {
 // fileHasRuraqDirective reports whether path contains a lexical //ruraq:
 // directive comment without constructing an AST.
 func fileHasRuraqDirective(path string) (bool, error) {
-	src, err := os.ReadFile(path) //nolint:gosec // path originates from go list or go vet unit config
+	src, err := os.ReadFile(path) //nolint:gosec // path originates from package discovery or go vet unit config
 	if err != nil {
 		return false, err
 	}
@@ -163,18 +139,22 @@ func fileHasRuraqDirective(path string) (bool, error) {
 	}
 }
 
-func isBPFCandidate(pkg listPackage) (bool, error) {
+func isBPFCandidate(pkg *loader.DiscoveredPackage) (bool, error) {
+	if pkg == nil {
+		return false, nil
+	}
 	if slices.Contains(pkg.Imports, "ruraq.dev") {
 		return true, nil
 	}
-	if pkg.Dir == "" {
-		return false, nil
-	}
-	for _, name := range pkg.GoFiles {
-		if name == generatedGoFileName {
+	for _, path := range pkg.GoFiles {
+		if filepath.Base(path) == generatedGoFileName {
 			continue
 		}
-		hasDir, err := fileHasRuraqDirective(filepath.Join(pkg.Dir, name))
+		fullPath := path
+		if !filepath.IsAbs(fullPath) && pkg.Dir != "" {
+			fullPath = filepath.Join(pkg.Dir, fullPath)
+		}
+		hasDir, err := fileHasRuraqDirective(fullPath)
 		if err != nil {
 			return false, err
 		}
@@ -229,8 +209,8 @@ func cacheHashPrefix(workingDir string, opts buildOptions, tags []string) ([]byt
 	return buf.Bytes(), true
 }
 
-func hashPackageClosure(prefix []byte, pkgs []listPackage, goModCache map[string]goModHash) (string, *listPackage, bool) {
-	sorted := append([]listPackage(nil), pkgs...)
+func hashPackageClosure(prefix []byte, pkgs []*loader.DiscoveredPackage, goModCache map[string]goModHash, exportHashCache map[string]string) (string, *loader.DiscoveredPackage, bool) {
+	sorted := append([]*loader.DiscoveredPackage(nil), pkgs...)
 	sort.Slice(sorted, func(i, j int) bool {
 		if sorted[i].ImportPath != sorted[j].ImportPath {
 			return sorted[i].ImportPath < sorted[j].ImportPath
@@ -238,13 +218,16 @@ func hashPackageClosure(prefix []byte, pkgs []listPackage, goModCache map[string
 		return sorted[i].Dir < sorted[j].Dir
 	})
 
-	var target *listPackage
-	for i := range sorted {
-		if !sorted[i].DepOnly {
+	var target *loader.DiscoveredPackage
+	for _, pkg := range sorted {
+		if pkg == nil {
+			return "", nil, false
+		}
+		if !pkg.DepOnly {
 			if target != nil {
 				return "", nil, false
 			}
-			target = &sorted[i]
+			target = pkg
 		}
 	}
 	if target == nil || target.Dir == "" || len(target.GoFiles) == 0 {
@@ -298,12 +281,27 @@ func hashPackageClosure(prefix []byte, pkgs []listPackage, goModCache map[string
 		writeField(pkg.ImportPath)
 		writeField(strconv.FormatBool(pkg.DepOnly))
 		immutable := pkg.Standard || (pkg.Module != nil && !pkg.Module.Main && pkg.Module.Replace == nil)
-		if immutable && pkg.BuildID != "" {
-			writeField("buildid")
-			writeField(pkg.BuildID)
+		if immutable && pkg.ExportFile != "" {
+			sum, cached := exportHashCache[pkg.ExportFile]
+			if !cached {
+				var err error
+				sum, err = hashFileSHA256(pkg.ExportFile)
+				if err != nil {
+					return "", nil, false
+				}
+				if exportHashCache != nil {
+					exportHashCache[pkg.ExportFile] = sum
+				}
+			}
+			writeField("export")
+			writeField(sum)
 			continue
 		}
-		if pkg.Dir == "" {
+		if pkg.Standard && len(pkg.GoFiles) == 0 && len(pkg.EmbedFiles) == 0 {
+			writeField("std-builtin")
+			continue
+		}
+		if pkg.Dir == "" && len(pkg.GoFiles) == 0 {
 			return "", nil, false
 		}
 		writeField("go")
@@ -319,62 +317,98 @@ func hashPackageClosure(prefix []byte, pkgs []listPackage, goModCache map[string
 	return hex.EncodeToString(h.Sum(nil)), target, true
 }
 
-func computeBuildCacheKey(workingDir string, opts buildOptions, buildTags []string) (buildCacheKey, bool) {
-	dir := resolveCacheDir()
-	if dir == "" || isMultiplePackageRequest(opts.patterns) {
-		return buildCacheKey{}, false
-	}
+func loadFileListClosure(comp *compiler.Compiler, workingDir string, opts buildOptions, buildTags []string) (buildCacheKey, *loader.LoadedClosure, bool) {
 	tags := normalizeBuildTags(buildTags)
+	closure, err := comp.LoadClosurePackages(workingDir, opts.patterns, tags, nil)
+	if err != nil {
+		return buildCacheKey{}, nil, false
+	}
+	roots := closure.Roots()
+	if len(roots) != 1 || roots[0] == nil || roots[0].HasErrors {
+		return buildCacheKey{}, nil, false
+	}
+	if _, ok := closureCoversPackages(closure, roots); !ok {
+		return buildCacheKey{}, nil, false
+	}
+	dir := resolveCacheDir()
+	if dir == "" {
+		return buildCacheKey{}, closure, false
+	}
 	prefix, ok := cacheHashPrefix(workingDir, opts, tags)
 	if !ok {
-		return buildCacheKey{}, false
+		return buildCacheKey{}, closure, false
 	}
-	var overlayPath string
-	if path, cleanup, err := writeHideGeneratedOverlay(workingDir, opts.patterns); err == nil && path != "" {
-		defer cleanup()
-		overlayPath = path
+	closurePkgs, exists := closure.ClosureFor(roots[0].ImportPath)
+	if !exists {
+		return buildCacheKey{}, closure, false
 	}
-	pkgs, err := runGoList(workingDir, true, opts.patterns, tags, overlayPath)
-	if err != nil {
-		return buildCacheKey{}, false
-	}
-	key, target, ok := hashPackageClosure(prefix, pkgs, nil)
+	key, target, ok := hashPackageClosure(prefix, closurePkgs, nil, make(map[string]string))
 	if !ok {
-		return buildCacheKey{}, false
+		return buildCacheKey{}, closure, false
 	}
 	return buildCacheKey{
 		dir:    dir,
 		key:    key,
 		target: target,
-	}, true
+	}, closure, true
 }
 
-// discoverBuildTargets performs two-phase discovery for package patterns:
-// Phase 1 runs lightweight go list without -export or -deps to identify BPF
-// candidates and previously managed packages, and Phase 2 computes individual
-// per-candidate cache keys with a single scoped go list -export -deps call.
-func discoverBuildTargets(workingDir string, opts buildOptions, buildTags []string, checkEmptyOwned bool) (buildDiscovery, bool, error) {
+// discoverBuildTargets discovers BPF build targets and computes per-package
+// cache keys using comp's unified package loader. Single-package builds issue a
+// single ClosureMode load and reuse the returned LoadedClosure on cache misses.
+// Multi-package builds run lightweight DiscoverMode first to filter candidates,
+// then issue one ClosureMode load for the matched candidates.
+func discoverBuildTargets(comp *compiler.Compiler, workingDir string, opts buildOptions, buildTags []string, checkEmptyOwned bool) (buildDiscovery, bool, error) {
 	if allGoFiles(opts.patterns) {
 		return buildDiscovery{}, false, nil
 	}
 	tags := normalizeBuildTags(buildTags)
-	var phase1Overlay string
-	if path, cleanup, err := writeHideGeneratedOverlay(workingDir, opts.patterns); err == nil && path != "" {
-		defer cleanup()
-		phase1Overlay = path
-	}
-
-	roots, err := runGoList(workingDir, false, opts.patterns, tags, phase1Overlay)
-	if err != nil {
-		return buildDiscovery{}, false, nil
-	}
-
 	multiplePackageRequest := isMultiplePackageRequest(opts.patterns)
 	disc := buildDiscovery{
 		cacheDir: resolveCacheDir(),
 	}
+
+	if !multiplePackageRequest {
+		overlay, _ := buildHideGeneratedOverlay(workingDir, opts.patterns)
+		closure, err := comp.LoadClosurePackages(workingDir, opts.patterns, tags, overlay)
+		if err != nil {
+			return buildDiscovery{}, false, nil
+		}
+		roots := closure.Roots()
+		if len(roots) == 0 {
+			return buildDiscovery{}, false, nil
+		}
+		disc.closure = closure
+		for _, pkg := range roots {
+			if pkg == nil {
+				continue
+			}
+			if pkg.ImportPath == "" || pkg.Dir == "" || len(pkg.GoFiles) == 0 {
+				disc.uncachedTargets = append(disc.uncachedTargets, pkg)
+				continue
+			}
+			candidate, candErr := isBPFCandidate(pkg)
+			if candErr != nil || !candidate {
+				disc.uncachedTargets = append(disc.uncachedTargets, pkg)
+				continue
+			}
+			disc.candidates = append(disc.candidates, buildCandidate{pkg: pkg})
+		}
+		populateCandidateCacheKeys(&disc, workingDir, opts, tags)
+		return disc, true, nil
+	}
+
+	phase1Overlay, _ := buildHideGeneratedOverlay(workingDir, opts.patterns)
+	roots, err := comp.DiscoverPackages(workingDir, opts.patterns, tags, phase1Overlay)
+	if err != nil {
+		return buildDiscovery{}, false, nil
+	}
+
 	for _, pkg := range roots {
-		if pkg.Error != nil {
+		if pkg == nil {
+			continue
+		}
+		if pkg.HasErrors {
 			disc.uncachedTargets = append(disc.uncachedTargets, pkg)
 			continue
 		}
@@ -385,10 +419,6 @@ func discoverBuildTargets(workingDir string, opts buildOptions, buildTags []stri
 		}
 		if candidate {
 			disc.candidates = append(disc.candidates, buildCandidate{pkg: pkg})
-			continue
-		}
-		if !multiplePackageRequest {
-			disc.uncachedTargets = append(disc.uncachedTargets, pkg)
 			continue
 		}
 		if checkEmptyOwned {
@@ -402,61 +432,27 @@ func discoverBuildTargets(workingDir string, opts buildOptions, buildTags []stri
 		}
 	}
 
-	if disc.cacheDir != "" && len(disc.candidates) > 0 {
-		if prefix, ok := cacheHashPrefix(workingDir, opts, tags); ok {
-			candidatePaths := make([]string, 0, len(disc.candidates))
-			candidateDirs := make([]string, 0, len(disc.candidates))
-			for _, cand := range disc.candidates {
-				if cand.pkg.ImportPath != "" {
-					candidatePaths = append(candidatePaths, cand.pkg.ImportPath)
-				}
-				if cand.pkg.Dir != "" {
-					candidateDirs = append(candidateDirs, cand.pkg.Dir)
-				}
+	if len(disc.candidates) > 0 {
+		candidatePatterns := make([]string, 0, len(disc.candidates))
+		candidateDirs := make([]string, 0, len(disc.candidates))
+		for _, cand := range disc.candidates {
+			if p := packagePatternForDiscovered(workingDir, cand.pkg); p != "" {
+				candidatePatterns = append(candidatePatterns, p)
 			}
-			if len(candidatePaths) == len(disc.candidates) {
-				var phase2Overlay string
-				if path, cleanup, ovErr := writeHideGeneratedOverlayForDirs(candidateDirs); ovErr == nil && path != "" {
-					defer cleanup()
-					phase2Overlay = path
-				}
-				if closurePkgs, listErr := runGoList(workingDir, true, candidatePaths, tags, phase2Overlay); listErr == nil {
-					byImportPath := make(map[string]listPackage, len(closurePkgs))
-					for _, p := range closurePkgs {
-						byImportPath[p.ImportPath] = p
-					}
-					goModCache := make(map[string]goModHash)
-					for i := range disc.candidates {
-						ip := disc.candidates[i].pkg.ImportPath
-						root, exists := byImportPath[ip]
-						if !exists {
-							continue
-						}
-						disc.candidates[i].pkg = root
-						closure := make([]listPackage, 0, 1+len(root.Deps))
-						rootCopy := root
-						rootCopy.DepOnly = false
-						closure = append(closure, rootCopy)
-						complete := true
-						for _, depPath := range root.Deps {
-							if depPath == ip {
-								continue
-							}
-							dep, depOK := byImportPath[depPath]
-							if !depOK {
-								complete = false
-								break
-							}
-							dep.DepOnly = true
-							closure = append(closure, dep)
-						}
-						if complete {
-							if key, _, hashed := hashPackageClosure(prefix, closure, goModCache); hashed {
-								disc.candidates[i].cacheKey = key
-							}
-						}
+			if cand.pkg.Dir != "" {
+				candidateDirs = append(candidateDirs, cand.pkg.Dir)
+			}
+		}
+		if len(candidatePatterns) == len(disc.candidates) {
+			phase2Overlay, _ := buildHideGeneratedOverlayForDirs(candidateDirs)
+			if closure, loadErr := comp.LoadClosurePackages(workingDir, candidatePatterns, tags, phase2Overlay); loadErr == nil {
+				disc.closure = closure
+				for i := range disc.candidates {
+					if updated := closure.PackageByPath(disc.candidates[i].pkg.ImportPath); updated != nil {
+						disc.candidates[i].pkg = updated
 					}
 				}
+				populateCandidateCacheKeys(&disc, workingDir, opts, tags)
 			}
 		}
 	}
@@ -464,7 +460,32 @@ func discoverBuildTargets(workingDir string, opts buildOptions, buildTags []stri
 	return disc, true, nil
 }
 
-func packagePatternForListPackage(workingDir string, pkg listPackage) string {
+func populateCandidateCacheKeys(disc *buildDiscovery, workingDir string, opts buildOptions, tags []string) {
+	if disc.cacheDir == "" || disc.closure == nil || len(disc.candidates) == 0 {
+		return
+	}
+	prefix, ok := cacheHashPrefix(workingDir, opts, tags)
+	if !ok {
+		return
+	}
+	goModCache := make(map[string]goModHash)
+	exportHashCache := make(map[string]string)
+	for i := range disc.candidates {
+		ip := disc.candidates[i].pkg.ImportPath
+		closurePkgs, exists := disc.closure.ClosureFor(ip)
+		if !exists {
+			continue
+		}
+		if key, _, hashed := hashPackageClosure(prefix, closurePkgs, goModCache, exportHashCache); hashed {
+			disc.candidates[i].cacheKey = key
+		}
+	}
+}
+
+func packagePatternForDiscovered(workingDir string, pkg *loader.DiscoveredPackage) string {
+	if pkg == nil {
+		return ""
+	}
 	if pkg.Dir != "" {
 		if rel, err := filepath.Rel(workingDir, pkg.Dir); err == nil && filepath.IsLocal(rel) {
 			if rel == "." {
@@ -479,106 +500,119 @@ func packagePatternForListPackage(workingDir string, pkg listPackage) string {
 	return pkg.Dir
 }
 
+func closureCoversPackages(closure *loader.LoadedClosure, pkgs []*loader.DiscoveredPackage) ([]string, bool) {
+	if closure == nil || len(pkgs) == 0 {
+		return nil, false
+	}
+	roots := closure.Roots()
+	rootByPath := make(map[string]bool, len(roots))
+	rootByDir := make(map[string]bool, len(roots))
+	for _, r := range roots {
+		if r == nil {
+			continue
+		}
+		if r.ImportPath != "" {
+			rootByPath[r.ImportPath] = true
+		}
+		if r.Dir != "" {
+			rootByDir[r.Dir] = true
+		}
+	}
+	dirs := make([]string, 0, len(pkgs))
+	seen := make(map[string]bool, len(pkgs))
+	for _, p := range pkgs {
+		if p == nil || p.HasErrors {
+			return nil, false
+		}
+		for _, depPath := range p.Deps {
+			if dep := closure.PackageByPath(depPath); dep != nil && dep.HasErrors {
+				return nil, false
+			}
+		}
+		var key string
+		switch {
+		case p.Dir != "" && rootByDir[p.Dir]:
+			key = p.Dir
+		case p.ImportPath != "" && rootByPath[p.ImportPath]:
+			key = p.ImportPath
+		default:
+			return nil, false
+		}
+		if !seen[key] {
+			seen[key] = true
+			dirs = append(dirs, key)
+		}
+	}
+	return dirs, true
+}
+
 func queryGoToolchainEnv(workingDir string) (goToolchainEnv, error) {
-	cmd := exec.Command("go", "env", "-json", "GOVERSION", "GOROOT") //nolint:gosec // invokes active Go toolchain
-	cmd.Dir = workingDir
-	out, err := cmd.Output()
-	if err != nil {
-		return goToolchainEnv{}, err
-	}
-	var env goToolchainEnv
-	if err := json.Unmarshal(out, &env); err != nil {
-		return goToolchainEnv{}, err
-	}
-	env.GoVersion = strings.TrimSpace(env.GoVersion)
-	env.GOROOT = strings.TrimSpace(env.GOROOT)
-	if env.GoVersion == "" || env.GOROOT == "" {
-		return goToolchainEnv{}, errors.New("incomplete go env output")
-	}
-	return env, nil
+	return loader.ResolveToolchainEnv(workingDir)
 }
 
-func runGoList(workingDir string, exportDeps bool, patterns, tags []string, overlayPath string) ([]listPackage, error) {
-	args := []string{"list", "-e", "-json"}
-	if exportDeps {
-		args = append(args, "-export", "-deps")
-	}
-	if len(tags) > 0 {
-		args = append(args, "-tags="+strings.Join(tags, ","))
-	}
-	if overlayPath != "" {
-		args = append(args, "-overlay="+overlayPath)
-	}
-	args = append(args, patterns...)
-
-	cmd := exec.Command("go", args...) //nolint:gosec // invokes the Go toolchain with caller package patterns
-	cmd.Dir = workingDir
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-
-	dec := json.NewDecoder(bytes.NewReader(out))
-	var pkgs []listPackage
-	for {
-		var pkg listPackage
-		err := dec.Decode(&pkg)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		pkgs = append(pkgs, pkg)
-	}
-	return pkgs, nil
-}
-
-// writeHideGeneratedOverlay hides existing ruraq-owned zbpf.go files from go list
-// so imports introduced by zbpf.go do not change the package graph between builds.
-func writeHideGeneratedOverlay(workingDir string, patterns []string) (string, func(), error) {
+// buildHideGeneratedOverlay constructs an in-memory go/packages overlay that
+// replaces owned zbpf.go files with minimal package stubs (avoiding EOF parse
+// errors and preventing generated imports from altering the package graph
+// between builds) and stubs pure userspace main.go loaders for bootstrapping.
+func buildHideGeneratedOverlay(workingDir string, patterns []string) (map[string][]byte, error) {
 	if allGoFiles(patterns) {
-		return "", nil, nil
+		return nil, nil
 	}
 	dirs, err := candidateLocalPackageDirs(workingDir, patterns)
 	if err != nil || len(dirs) == 0 {
-		return "", nil, err
+		return nil, err
 	}
-	return writeHideGeneratedOverlayForDirs(dirs)
+	return buildHideGeneratedOverlayForDirs(dirs)
 }
 
-func writeHideGeneratedOverlayForDirs(dirs []string) (string, func(), error) {
-	replace := make(map[string]string)
+func buildHideGeneratedOverlayForDirs(dirs []string) (map[string][]byte, error) {
+	overlay := make(map[string][]byte)
+	seen := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
 		if d == "" {
 			continue
 		}
-		goFile := filepath.Join(d, generatedGoFileName)
+		absDir, err := filepath.Abs(d)
+		if err != nil {
+			absDir = d
+		}
+		if seen[absDir] {
+			continue
+		}
+		seen[absDir] = true
+
+		mainPath := filepath.Join(absDir, "main.go")
+		if stub, ok := bootstrapMissingGeneratedMain(mainPath); ok {
+			overlay[mainPath] = stub
+		}
+
+		goFile := filepath.Join(absDir, generatedGoFileName)
 		info, statErr := os.Lstat(goFile)
 		if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		if _, owned, parseErr := parseOwnedGeneratedGo(goFile); parseErr == nil && owned {
-			replace[goFile] = ""
+		if _, owned, parseErr := parseOwnedGeneratedGo(goFile); parseErr != nil || !owned {
+			continue
 		}
+		pkgName, nameErr := packageNameOfFile(goFile)
+		if nameErr != nil || pkgName == "" {
+			continue
+		}
+		overlay[goFile] = []byte("package " + pkgName + "\n")
 	}
-	if len(replace) == 0 {
-		return "", nil, nil
+	if len(overlay) == 0 {
+		return nil, nil
 	}
-	f, err := os.CreateTemp("", "ruraq-list-overlay-*.json")
-	if err != nil {
-		return "", nil, err
+	return overlay, nil
+}
+
+func packageNameOfFile(path string) (string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly)
+	if err != nil || file.Name == nil {
+		return "", err
 	}
-	path := f.Name()
-	err = json.NewEncoder(f).Encode(struct {
-		Replace map[string]string `json:"Replace"`
-	}{Replace: replace})
-	closeErr := f.Close()
-	if err != nil || closeErr != nil {
-		_ = os.Remove(path)
-		return "", nil, errors.Join(err, closeErr)
-	}
-	return path, func() { _ = os.Remove(path) }, nil
+	return file.Name.Name, nil
 }
 
 func hashBTFInput(writeField func(string), workingDir, rawPath string) error {
@@ -624,17 +658,39 @@ func hashBTFInput(writeField func(string), workingDir, rawPath string) error {
 }
 
 func hashPkgFiles(writeField func(string), dir string, files []string) error {
-	sorted := append([]string(nil), files...)
-	sort.Strings(sorted)
-	for _, name := range sorted {
-		if isRuraqGeneratedArtifact(name) {
+	type pkgFile struct {
+		rel  string
+		full string
+	}
+	resolved := make([]pkgFile, 0, len(files))
+	for _, name := range files {
+		full := name
+		if !filepath.IsAbs(full) && dir != "" {
+			full = filepath.Join(dir, full)
+		}
+		rel := name
+		if dir != "" {
+			if r, err := filepath.Rel(dir, full); err == nil {
+				rel = r
+			} else {
+				rel = filepath.Base(full)
+			}
+		}
+		rel = filepath.ToSlash(rel)
+		if isRuraqGeneratedArtifact(rel) {
 			continue
 		}
-		sum, err := hashFileSHA256(filepath.Join(dir, name))
+		resolved = append(resolved, pkgFile{rel: rel, full: full})
+	}
+	sort.Slice(resolved, func(i, j int) bool {
+		return resolved[i].rel < resolved[j].rel
+	})
+	for _, f := range resolved {
+		sum, err := hashFileSHA256(f.full)
 		if err != nil {
 			return err
 		}
-		writeField(name)
+		writeField(f.rel)
 		writeField(sum)
 	}
 	return nil

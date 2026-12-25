@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,11 +21,158 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+	"ruraq.dev"
 	compiler "ruraq.dev/internal"
+	"ruraq.dev/internal/loader"
 )
 
 // buildCompileCount tracks full compiler invocations for tests verifying cache hits.
 var buildCompileCount atomic.Int64
+
+// buildPackageLoadCount tracks go/packages loads across the build pipeline for
+// tests verifying closure reuse on cache misses.
+var buildPackageLoadCount atomic.Int64
+
+type cliLoggingOptions struct {
+	verbose   bool
+	debug     string
+	debugSet  bool
+	logFormat string
+}
+
+func addLoggingFlags(flags *flag.FlagSet, opts *cliLoggingOptions) {
+	flags.BoolVar(&opts.verbose, "v", false, "enable Info logs (build also prints compiled entries and outputs)")
+	flags.StringVar(&opts.debug, "debug", "", "enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)")
+	flags.StringVar(&opts.logFormat, "log-format", "text", "log format: text or json")
+}
+
+func configureCLILogger(opts cliLoggingOptions, stderr io.Writer, debugWasSet bool) (*slog.Logger, error) {
+	if !debugWasSet {
+		opts.debug = os.Getenv("RURAQ_DEBUG")
+	}
+	level := slog.LevelWarn
+	if opts.verbose {
+		level = slog.LevelInfo
+	}
+	var phases []compiler.Phase
+	if opts.debug != "" {
+		level = slog.LevelDebug
+		if opts.debug != "all" {
+			for _, name := range strings.Split(opts.debug, ",") {
+				name = strings.TrimSpace(name)
+				phase, ok := cliPhase(name)
+				if !ok {
+					return nil, compiler.FormatError("ruraq: unknown debug phase %q", name)
+				}
+				phases = append(phases, phase)
+			}
+		}
+	}
+	jsonFormat := false
+	switch opts.logFormat {
+	case "", "text":
+	case "json":
+		jsonFormat = true
+	default:
+		return nil, compiler.FormatError("ruraq: unknown log format %q (want text or json)", opts.logFormat)
+	}
+	return compiler.NewLogger(stderr, level, jsonFormat, phases...), nil
+}
+
+func cliPhase(name string) (compiler.Phase, bool) {
+	switch name {
+	case "load":
+		return compiler.PhaseLoad, true
+	case "mir":
+		return compiler.PhaseMIR, true
+	case "analyze":
+		return compiler.PhaseAnalyze, true
+	case "lower":
+		return compiler.PhaseLower, true
+	case "regalloc":
+		return compiler.PhaseRegalloc, true
+	case "emit":
+		return compiler.PhaseEmit, true
+	case "verify":
+		return compiler.PhaseVerify, true
+	default:
+		return "", false
+	}
+}
+
+// cliLoggerFromArgs provides the error boundary with the requested format even
+// when a subcommand fails while parsing its flags. The command parser replaces
+// it with the same logger after validating its options.
+func cliLoggerFromArgs(args []string, stderr io.Writer) *slog.Logger {
+	opts := cliLoggingOptions{logFormat: "text"}
+	debugWasSet := false
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		switch name {
+		case "v":
+			opts.verbose = !hasValue || value == "true"
+		case "debug":
+			debugWasSet = true
+			if hasValue {
+				opts.debug = value
+			} else if i+1 < len(args) {
+				i++
+				opts.debug = args[i]
+			}
+		case "log-format":
+			if hasValue {
+				opts.logFormat = value
+			} else if i+1 < len(args) {
+				i++
+				opts.logFormat = args[i]
+			}
+		}
+	}
+	logger, err := configureCLILogger(opts, stderr, debugWasSet)
+	if err != nil {
+		return compiler.NewLogger(stderr, slog.LevelWarn, false)
+	}
+	return logger
+}
+
+func flagSetWasSet(flags *flag.FlagSet, wanted string) bool {
+	set := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == wanted {
+			set = true
+		}
+	})
+	return set
+}
+
+func resolveWorkingDir(dir string) (string, error) {
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", compiler.WrapError("ruraq: get working directory", err)
+		}
+		return wd, nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", compiler.WrapError("ruraq: resolve working directory", err)
+	}
+	return abs, nil
+}
+
+func newCompiler() *compiler.Compiler {
+	return compiler.NewCompiler(reflect.TypeOf(ruraq.Tracepoint{}).PkgPath())
+}
+
+func newCompilerWithLogger(logger *slog.Logger) *compiler.Compiler {
+	c := newCompiler()
+	c.SetLogger(logger)
+	return c
+}
 
 type buildOptions struct {
 	cliLoggingOptions
@@ -149,12 +297,12 @@ func populateKernelBTF(workingDir, kernelBTFPath string, options *compiler.Optio
 	return nil
 }
 
-func missPatternsAndDirs(workingDir string, missPkgs []listPackage, fallbackPatterns []string) (patterns, dirs []string, usedFallback bool) {
+func missPatternsAndDirs(workingDir string, missPkgs []*loader.DiscoveredPackage, fallbackPatterns []string) (patterns, dirs []string, usedFallback bool) {
 	seenPatterns := make(map[string]bool, len(missPkgs))
 	patterns = make([]string, 0, len(missPkgs))
 	dirs = make([]string, 0, len(missPkgs))
 	for _, pkg := range missPkgs {
-		p := packagePatternForListPackage(workingDir, pkg)
+		p := packagePatternForDiscovered(workingDir, pkg)
 		if p == "" {
 			return fallbackPatterns, nil, true
 		}
@@ -162,7 +310,7 @@ func missPatternsAndDirs(workingDir string, missPkgs []listPackage, fallbackPatt
 			seenPatterns[p] = true
 			patterns = append(patterns, p)
 		}
-		if pkg.Dir != "" {
+		if pkg != nil && pkg.Dir != "" {
 			dirs = append(dirs, pkg.Dir)
 		}
 	}
@@ -183,7 +331,11 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 		mode = artifactModeSplit
 	}
 
-	disc, discovered, err := discoverBuildTargets(workingDir, opts, options.BuildTags, true)
+	comp := newCompilerWithLogger(logger)
+	defer comp.ReleaseSSA()
+	defer func() { buildPackageLoadCount.Add(int64(comp.PackageLoadCount())) }()
+
+	disc, discovered, err := discoverBuildTargets(comp, workingDir, opts, options.BuildTags, true)
 	if err != nil {
 		return err
 	}
@@ -191,6 +343,7 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 	var plans []packagePlan
 	cachedPlanPaths := make(map[string]bool)
 	var emptyOwned []emptyOwnedPackage
+	var missPkgs []*loader.DiscoveredPackage
 	var missPatterns []string
 	var missDirs []string
 	useFallbackOverlay := !discovered
@@ -208,12 +361,11 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 		}
 
 		emptyOwned = append(emptyOwned, disc.emptyOwned...)
-		var missPkgs []listPackage
 		for i := range disc.candidates {
 			cand := &disc.candidates[i]
 			if disc.cacheDir != "" && cand.cacheKey != "" && !opts.forceRebuild {
 				if entries, ok := readCacheTar(disc.cacheDir, cand.cacheKey); ok {
-					plan, handled, planErr := planCachedGeneratedPackage(&cand.pkg, opts, entries)
+					plan, handled, planErr := planCachedGeneratedPackage(cand.pkg, opts, entries)
 					if planErr != nil {
 						return planErr
 					}
@@ -248,19 +400,25 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 			return err
 		}
 
-		var overlay map[string][]byte
-		if useFallbackOverlay {
-			overlay, err = buildBootstrapOverlay(workingDir, missPatterns)
+		var pkgs []compiler.CompiledPackage
+		if subsetDirs, ok := closureCoversPackages(disc.closure, missPkgs); ok {
+			buildCompileCount.Add(1)
+			pkgs, err = comp.CompileClosureSubset(disc.closure, subsetDirs, opts.entry, opts.split, options)
 		} else {
-			overlay, err = buildBootstrapOverlayForDirs(missDirs)
-		}
-		if err != nil {
-			return err
-		}
-		options.Overlay = overlay
+			var overlay map[string][]byte
+			if useFallbackOverlay {
+				overlay, err = buildBootstrapOverlay(workingDir, missPatterns)
+			} else {
+				overlay, err = buildBootstrapOverlayForDirs(missDirs)
+			}
+			if err != nil {
+				return err
+			}
+			options.Overlay = overlay
 
-		buildCompileCount.Add(1)
-		pkgs, err := newCompilerWithLogger(logger).CompilePackages(workingDir, missPatterns, opts.entry, opts.split, options)
+			buildCompileCount.Add(1)
+			pkgs, err = comp.CompilePackages(workingDir, missPatterns, opts.entry, opts.split, options)
+		}
 		if err != nil {
 			return compiler.FormatBuildError(workingDir, err)
 		}
@@ -377,7 +535,7 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 	return nil
 }
 
-func planCachedGeneratedPackage(target *listPackage, opts buildOptions, entries []cacheEntry) (packagePlan, bool, error) {
+func planCachedGeneratedPackage(target *loader.DiscoveredPackage, opts buildOptions, entries []cacheEntry) (packagePlan, bool, error) {
 	if target == nil || target.Dir == "" || target.Name == "" || target.Module == nil || !target.Module.Main {
 		return packagePlan{}, false, nil
 	}
@@ -563,16 +721,20 @@ func runBuildELFOnly(workingDir string, opts buildOptions, options *compiler.Opt
 		return errors.New("ruraq: multi-package -elf-only builds require an explicit output directory (-o dir/)")
 	}
 
+	comp := newCompilerWithLogger(logger)
+	defer comp.ReleaseSSA()
+	defer func() { buildPackageLoadCount.Add(int64(comp.PackageLoadCount())) }()
+
 	if allGoFiles(opts.patterns) {
-		return runBuildELFOnlySingleTarget(workingDir, opts, options, stderr, logger)
+		return runBuildELFOnlySingleTarget(comp, workingDir, opts, options, stderr)
 	}
 
-	disc, discovered, err := discoverBuildTargets(workingDir, opts, options.BuildTags, false)
+	disc, discovered, err := discoverBuildTargets(comp, workingDir, opts, options.BuildTags, false)
 	if err != nil {
 		return err
 	}
 	if !discovered {
-		return runBuildELFOnlyUncached(workingDir, opts, options, stderr, logger)
+		return compileAndWriteELFOnlySingle(comp, nil, workingDir, opts, options, buildCacheKey{}, false, stderr)
 	}
 	if len(disc.candidates) == 0 && len(disc.uncachedTargets) == 0 {
 		if opts.entry != "" {
@@ -586,22 +748,32 @@ func runBuildELFOnly(workingDir string, opts buildOptions, options *compiler.Opt
 			cand := &disc.candidates[0]
 			if disc.cacheDir != "" && cand.cacheKey != "" && !opts.forceRebuild {
 				if entries, ok := readCacheTar(disc.cacheDir, cand.cacheKey); ok {
-					if handled, applyErr := applyCachedELFOnlyBuild(workingDir, &cand.pkg, opts, entries, stderr); handled {
+					if handled, applyErr := applyCachedELFOnlyBuild(workingDir, cand.pkg, opts, entries, stderr); handled {
 						return applyErr
 					}
 				}
 			}
-			key := buildCacheKey{dir: disc.cacheDir, key: cand.cacheKey, target: &cand.pkg}
-			return compileAndWriteELFOnlySingle(workingDir, opts, options, key, disc.cacheDir != "" && cand.cacheKey != "", stderr, logger)
+			key := buildCacheKey{dir: disc.cacheDir, key: cand.cacheKey, target: cand.pkg}
+			var closure *loader.LoadedClosure
+			if _, ok := closureCoversPackages(disc.closure, []*loader.DiscoveredPackage{cand.pkg}); ok {
+				closure = disc.closure
+			}
+			return compileAndWriteELFOnlySingle(comp, closure, workingDir, opts, options, key, disc.cacheDir != "" && cand.cacheKey != "", stderr)
 		}
-		return runBuildELFOnlyUncached(workingDir, opts, options, stderr, logger)
+		var closure *loader.LoadedClosure
+		if len(disc.candidates) == 0 {
+			if _, ok := closureCoversPackages(disc.closure, disc.uncachedTargets); ok {
+				closure = disc.closure
+			}
+		}
+		return compileAndWriteELFOnlySingle(comp, closure, workingDir, opts, options, buildCacheKey{}, false, stderr)
 	}
 
-	return runBuildELFOnlyMulti(workingDir, opts, options, disc, stderr, logger)
+	return runBuildELFOnlyMulti(comp, workingDir, opts, options, disc, stderr)
 }
 
-func runBuildELFOnlySingleTarget(workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer, logger *slog.Logger) error {
-	cacheKey, hasCacheKey := computeBuildCacheKey(workingDir, opts, options.BuildTags)
+func runBuildELFOnlySingleTarget(comp *compiler.Compiler, workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer) error {
+	cacheKey, closure, hasCacheKey := loadFileListClosure(comp, workingDir, opts, options.BuildTags)
 	if hasCacheKey && !opts.forceRebuild {
 		if entries, ok := readCacheTar(cacheKey.dir, cacheKey.key); ok {
 			if handled, err := applyCachedELFOnlyBuild(workingDir, cacheKey.target, opts, entries, stderr); handled {
@@ -609,20 +781,22 @@ func runBuildELFOnlySingleTarget(workingDir string, opts buildOptions, options *
 			}
 		}
 	}
-	return compileAndWriteELFOnlySingle(workingDir, opts, options, cacheKey, hasCacheKey, stderr, logger)
+	return compileAndWriteELFOnlySingle(comp, closure, workingDir, opts, options, cacheKey, hasCacheKey, stderr)
 }
 
-func runBuildELFOnlyUncached(workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer, logger *slog.Logger) error {
-	return compileAndWriteELFOnlySingle(workingDir, opts, options, buildCacheKey{}, false, stderr, logger)
-}
-
-func compileAndWriteELFOnlySingle(workingDir string, opts buildOptions, options *compiler.Options, cacheKey buildCacheKey, hasCacheKey bool, stderr io.Writer, logger *slog.Logger) error {
+func compileAndWriteELFOnlySingle(comp *compiler.Compiler, closure *loader.LoadedClosure, workingDir string, opts buildOptions, options *compiler.Options, cacheKey buildCacheKey, hasCacheKey bool, stderr io.Writer) error {
 	if err := populateKernelBTF(workingDir, opts.kernelBTFPath, options); err != nil {
 		return err
 	}
 
 	buildCompileCount.Add(1)
-	pkgs, err := newCompilerWithLogger(logger).CompilePackages(workingDir, opts.patterns, opts.entry, opts.split, options)
+	var pkgs []compiler.CompiledPackage
+	var err error
+	if closure != nil {
+		pkgs, err = comp.CompileClosureSubset(closure, nil, opts.entry, opts.split, options)
+	} else {
+		pkgs, err = comp.CompilePackages(workingDir, opts.patterns, opts.entry, opts.split, options)
+	}
 	if err != nil {
 		return compiler.FormatBuildError(workingDir, err)
 	}
@@ -727,9 +901,9 @@ func compileAndWriteELFOnlySingle(workingDir string, opts buildOptions, options 
 	return nil
 }
 
-func runBuildELFOnlyMulti(workingDir string, opts buildOptions, options *compiler.Options, disc buildDiscovery, stderr io.Writer, logger *slog.Logger) error {
+func runBuildELFOnlyMulti(comp *compiler.Compiler, workingDir string, opts buildOptions, options *compiler.Options, disc buildDiscovery, stderr io.Writer) error {
 	var cachedOutputs []cachedELFOutput
-	var missPkgs []listPackage
+	var missPkgs []*loader.DiscoveredPackage
 	missKeys := make(map[string]string)
 
 	for i := range disc.candidates {
@@ -757,12 +931,19 @@ func runBuildELFOnlyMulti(workingDir string, opts buildOptions, options *compile
 	var freshCacheWrites []elfOnlyCacheWrite
 
 	if len(missPkgs) > 0 {
-		missPatterns, _, _ := missPatternsAndDirs(workingDir, missPkgs, opts.patterns)
 		if err := populateKernelBTF(workingDir, opts.kernelBTFPath, options); err != nil {
 			return err
 		}
-		buildCompileCount.Add(1)
-		pkgs, err := newCompilerWithLogger(logger).CompilePackages(workingDir, missPatterns, opts.entry, opts.split, options)
+		var pkgs []compiler.CompiledPackage
+		var err error
+		if subsetDirs, ok := closureCoversPackages(disc.closure, missPkgs); ok {
+			buildCompileCount.Add(1)
+			pkgs, err = comp.CompileClosureSubset(disc.closure, subsetDirs, opts.entry, opts.split, options)
+		} else {
+			missPatterns, _, _ := missPatternsAndDirs(workingDir, missPkgs, opts.patterns)
+			buildCompileCount.Add(1)
+			pkgs, err = comp.CompilePackages(workingDir, missPatterns, opts.entry, opts.split, options)
+		}
 		if err != nil {
 			return compiler.FormatBuildError(workingDir, err)
 		}
@@ -971,7 +1152,7 @@ func runBuildELFOnlyMulti(workingDir string, opts buildOptions, options *compile
 	return nil
 }
 
-func applyCachedELFOnlyBuild(workingDir string, target *listPackage, opts buildOptions, entries []cacheEntry, stderr io.Writer) (bool, error) {
+func applyCachedELFOnlyBuild(workingDir string, target *loader.DiscoveredPackage, opts buildOptions, entries []cacheEntry, stderr io.Writer) (bool, error) {
 	if len(entries) == 0 || (!opts.split && len(entries) != 1) {
 		return false, nil
 	}

@@ -1,9 +1,9 @@
-//go:build ignore
+//go:build mkdoc
 
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// mkalldocs regenerates doc.go from "ruraq help documentation".
+// mkalldocs regenerates doc.go from the CLI command and topic help entries.
 package main
 
 import (
@@ -11,23 +11,19 @@ import (
 	"fmt"
 	"go/format"
 	"os"
-	"os/exec"
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := generateDoc(); err != nil {
 		fmt.Fprintln(os.Stderr, "mkalldocs:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	cmd := exec.Command("go", "run", ".", "help", "documentation")
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("run ruraq help documentation: %w\n%s", err, errBuf.String())
+func generateDoc() error {
+	var out bytes.Buffer
+	if err := writeDocumentation(&out); err != nil {
+		return fmt.Errorf("write documentation: %w", err)
 	}
 	formatted, err := format.Source(out.Bytes())
 	if err != nil {

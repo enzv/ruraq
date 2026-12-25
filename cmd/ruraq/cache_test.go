@@ -2849,6 +2849,72 @@ func Temp(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
 	})
 }
 
+func TestBuildClosureReuseLoadCount(t *testing.T) {
+	dir := buildModule(t, map[string]string{
+		"alpha/filter.go": `package alpha
+import "ruraq.dev"
+func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+`,
+		"beta/filter.go": `package beta
+import "ruraq.dev"
+func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+`,
+		"plain/plain.go": `package plain
+func Add(a, b int) int { return a + b }
+`,
+	})
+
+	runStep := func(label string, args ...string) (compiles, loads int64, stderr string) {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		beforeCompiles := buildCompileCount.Load()
+		beforeLoads := buildPackageLoadCount.Load()
+		if err := runInDir(dir, append([]string{"build"}, args...), &outBuf, &errBuf); err != nil {
+			t.Fatalf("%s (%v): %v\nstderr: %s", label, args, err, errBuf.String())
+		}
+		return buildCompileCount.Load() - beforeCompiles, buildPackageLoadCount.Load() - beforeLoads, errBuf.String()
+	}
+
+	// Single-package cold miss: 1 compile, 1 go/packages load (closure reused).
+	cache1 := t.TempDir()
+	t.Setenv("RURAQ_CACHE", cache1)
+	if c, l, out := runStep("cold single ./alpha", "-v", "./alpha"); c != 1 || l != 1 || strings.Contains(out, "(cached)") {
+		t.Fatalf("cold single ./alpha: compiles=%d loads=%d (want 1, 1)\nstderr: %s", c, l, out)
+	}
+
+	// Single-package warm hit: 0 compiles, 1 go/packages load.
+	if c, l, out := runStep("warm single ./alpha", "-v", "./alpha"); c != 0 || l != 1 || !strings.Contains(out, "(cached)") {
+		t.Fatalf("warm single ./alpha: compiles=%d loads=%d (want 0, 1 cached)\nstderr: %s", c, l, out)
+	}
+
+	// Recursive build on the same cache: alpha hits cache, beta misses and reuses
+	// the Phase 2 closure -> 1 compile, 2 go/packages loads (Discover + Closure).
+	if c, l, out := runStep("mixed ./...", "-v", "./..."); c != 1 || l != 2 || !strings.Contains(out, "(cached)") {
+		t.Fatalf("mixed ./...: compiles=%d loads=%d (want 1, 2 with cached alpha)\nstderr: %s", c, l, out)
+	}
+
+	// Fresh cache: cold recursive ./... compiles both via reused Phase 2 closure
+	// in exactly 2 go/packages loads, and subsequent single-package ./beta hits
+	// the exact same cache key with 0 compiles and 1 load.
+	cache2 := t.TempDir()
+	t.Setenv("RURAQ_CACHE", cache2)
+	if c, l, out := runStep("cold ./...", "-v", "./..."); c != 1 || l != 2 || strings.Contains(out, "(cached)") {
+		t.Fatalf("cold ./...: compiles=%d loads=%d (want 1, 2)\nstderr: %s", c, l, out)
+	}
+	if c, l, out := runStep("warm ./beta after cold ./...", "-v", "./beta"); c != 0 || l != 1 || !strings.Contains(out, "(cached)") {
+		t.Fatalf("warm ./beta after cold ./...: compiles=%d loads=%d (want 0, 1 cached)\nstderr: %s", c, l, out)
+	}
+	if c, l, out := runStep("warm -check ./...", "-check", "-v", "./..."); c != 0 || l != 2 || !strings.Contains(out, "(cached)") {
+		t.Fatalf("warm -check ./...: compiles=%d loads=%d (want 0, 2 cached)\nstderr: %s", c, l, out)
+	}
+
+	// -elf-only single-package cold miss also reuses its single closure load.
+	outELF := filepath.Join(t.TempDir(), "alpha.o")
+	if c, l, _ := runStep("cold elf-only ./alpha", "-elf-only", "-o", outELF, "./alpha"); c != 1 || l != 1 {
+		t.Fatalf("cold elf-only ./alpha: compiles=%d loads=%d (want 1, 1)", c, l)
+	}
+}
+
 func TestFastNonBPFVetUnitAndMixedModuleVet(t *testing.T) {
 	t.Run("bypass_ignores_func_bodies_and_writes_vetx", func(t *testing.T) {
 		dir := t.TempDir()
