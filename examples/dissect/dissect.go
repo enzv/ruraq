@@ -83,17 +83,34 @@ func checkL7UTF8(packed uint64) bool {
 	if first == utf8.RuneError || !utf8.ValidRune(first) {
 		return false
 	}
-	last, _ := utf8.DecodeLastRuneInString(s)
-	if last == utf8.RuneError || !utf8.ValidRune(last) {
-		return false
-	}
-	for i := range n {
+	var needCont int
+	for i := range l7LabelLen {
+		if i >= n {
+			break
+		}
 		b := buf[1+i]
-		if b == 0xc0 || b == 0xc1 || b >= 0xf5 {
+		if needCont > 0 {
+			if utf8.RuneStart(b) {
+				return false
+			}
+			needCont--
+			continue
+		}
+		if b < utf8.RuneSelf {
+			continue
+		}
+		switch {
+		case b >= 0xc2 && b <= 0xdf:
+			needCont = 1
+		case b >= 0xe0 && b <= 0xef:
+			needCont = 2
+		case b >= 0xf0 && b <= 0xf4:
+			needCont = 3
+		default:
 			return false
 		}
 	}
-	return true
+	return needCont == 0
 }
 
 // countL7Runes counts UTF-8 runes in a trimmed L7 flow tag using

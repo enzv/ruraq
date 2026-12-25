@@ -1471,6 +1471,12 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 	if functionIRInsnCount(caller) > maxInlineCallerOps {
 		return false
 	}
+	// Tiny zero-alloc, call-free, phi-free leaf helpers (for example
+	// utf8.RuneStart and utf8.ValidRune) save a 32-byte BPF subprogram
+	// frame and caller-saved spills when inlined.
+	if isPureLeafMicroCalleeIR(module, caller, callee, call) {
+		return true
+	}
 	if calleeNeedsMandatoryNonABIInlineIR(module, caller, callee, call, sizes) {
 		if insns > maxMandatoryNonABIInlineOps {
 			return false
@@ -1560,6 +1566,34 @@ func isMicroInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *m
 		}
 	}
 	return hasReturn
+}
+
+// isPureLeafMicroCalleeIR reports whether callee is a tiny, zero-allocation,
+// call-free, phi-free pure leaf function (<= 24 IR ops). Inlining such leaves
+// eliminates a BPF subprogram call frame (32+ bytes in the Linux verifier)
+// without adding local stack allocations.
+func isPureLeafMicroCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst) bool {
+	if !isMicroInlineCalleeIR(module, caller, callee, call) {
+		return false
+	}
+	if functionIRInsnCount(callee) > 24 {
+		return false
+	}
+	for _, blk := range callee.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil {
+				continue
+			}
+			switch inst.Operation {
+			case mir.OpCall, mir.OpLookup, mir.OpMapUpdate, mir.OpSelect, mir.OpSend, mir.OpStore, mir.OpPhi:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // calleeReturnsFuncIR reports whether callee returns a function value
@@ -2752,7 +2786,8 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 	stringHelper := isPureStringHelperCalleeIR(caller, callee) || isTinyStringToScalarCalleeIR(callee)
 	provenanceInline := calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks) || mandatoryNonABI
 	microInline := provenanceInline && isMicroInlineCalleeIR(module, caller, callee, call)
-	if caller.PkgPath != callee.PkgPath && !microInline && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
+	pureLeafMicro := isPureLeafMicroCalleeIR(module, caller, callee, call)
+	if caller.PkgPath != callee.PkgPath && !microInline && !pureLeafMicro && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
 		return false
 	}
 	if (callee.Synthetic != "" && (!provenanceInline || len(callee.TypeArgs) == 0)) || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || callee.Recover != nil {
