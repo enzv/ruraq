@@ -191,6 +191,8 @@ Floating-point `min` and `max` propagate NaN, prefer `-0` for `min` and `+0` for
 
 Canonical `for` loops use a zero-based induction variable incremented by one against a stable `<` bound of the same integer type. `range` is supported over integers, fixed arrays (preserving copy semantics and Go's constant-length index-only evaluation rule), pointers to arrays, and fixed-backed slices.
 
+Loop lowering uses a hybrid strategy based on loop bounds and target kernel BTF capabilities. Small constant-bounded loops (at most 64 iterations and at most 2,048 estimated instructions) always lower to classic portable BPF jumps, preserving compatibility with Linux 5.15 and 6.1. When target BTF provides Linux 6.4+ open-coded numeric iterators (`struct bpf_iter_num` together with `bpf_iter_num_new`, `bpf_iter_num_next`, and `bpf_iter_num_destroy`), larger static loops and runtime-bounded ascending unit-stride counted loops with proven bounds `0 <= start <= end <= 1_000_000` (and no `defer` registered inside the loop body) lower to `bpf_iter_num`. The compiler reserves an 8-byte-aligned stack iterator slot per loop and emits `bpf_iter_num_destroy` in LIFO order along every exit edge, `break`, and early return before running enclosing `defer` calls. When target BTF lacks `bpf_iter_num`, classic lowering is used for feasible small bounds and loops exceeding classic verifier limits are rejected with a diagnostic requesting a smaller constant bound or Linux 6.4+ `-kernel-btf`.
+
 ```go
 func sumBytes(buf [16]byte, n uint32) uint32 {
 	if n > 16 {

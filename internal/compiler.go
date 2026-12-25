@@ -440,9 +440,12 @@ func skbDynptrBTF() *btf.Func {
 		}}}
 }
 
-func compileBTFTypes(dynamicObjects *dynamicObjectCompilation, arena *arenaCompilation, async *asyncCompilation, channels *channelCompilation, instructions asm.Instructions) []btf.Type {
+func compileBTFTypes(dynamicObjects *dynamicObjectCompilation, arena *arenaCompilation, async *asyncCompilation, channels *channelCompilation, instructions asm.Instructions, usesIterNum bool) []btf.Type {
 	types := asyncKfuncBTFTypes(async)
 	types = append(types, channelKfuncBTFTypes(channels)...)
+	if usesIterNum {
+		types = append(types, bpf.IterNumKfuncBTFTypes()...)
+	}
 	for _, kfunc := range obj.ReferencedKfuncNames(instructions) {
 		if kfunc == "bpf_dynptr_from_skb" {
 			types = append(types, skbDynptrBTF())
@@ -1192,6 +1195,13 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := planModuleIterNumLoops(moduleIR, analysesIR, contract, callPathsIR, packageSources, compiler.sourcePackagePath); err != nil {
+		return nil, err
+	}
+	if moduleIR.UsesIterNum {
+		// Open-coded bpf_iter_num kfuncs require .BTF extern declarations.
+		includeBTF = true
+	}
 	if hasUserMapResources(resources) && !allowMaps {
 		return nil, FormatError("ruraq: entry depends on eBPF maps; use CompileCollection")
 	}
@@ -1295,6 +1305,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		functionIRSymbols[functionIR] = symbol
 		orderedFunctionSymbols = append(orderedFunctionSymbols, symbol)
 	}
+	usesIterNum := moduleIR.UsesIterNum
 	for index, functionIR := range moduleIR.Functions {
 		if isDeferredOnlyEndianWrite(functionIR) {
 			if err := plannedResources.RecordFunctionUsage(functionIR, 0, 0); err != nil {
@@ -1329,6 +1340,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			GoMaps:         goMaps,
 			Scratchpads:    scratchpads,
 			Slog:           slog,
+			IterNumLoops:   moduleIR.FunctionIterNumLoops(functionIR),
 		})
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
@@ -1343,6 +1355,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		functionInstructions, err := backend.Lower()
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
+		}
+		if backend.UsesIterNum() {
+			usesIterNum = true
 		}
 		lowerLogger := compiler.log(PhaseLower)
 		if lowerLogger.Enabled(stdcontext.Background(), logslog.LevelDebug) {
@@ -1506,9 +1521,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		dataSections:           dataSections,
 		functionSymbols:        orderedFunctionSymbols,
 		backendMetrics:         measuredBackendMetrics,
-		includeBTF:             includeBTF || implicitBTF,
+		includeBTF:             includeBTF || implicitBTF || usesIterNum,
 		coreRelocations:        allCoreRelocations,
-		btfTypes:               compileBTFTypes(dynamicObjects, arena, async, channels, instructions),
+		btfTypes:               compileBTFTypes(dynamicObjects, arena, async, channels, instructions, usesIterNum),
 		btfSources:             btfSources,
 		async:                  async,
 		channels:               channels,
@@ -1525,6 +1540,182 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		sourceFiles:            inputSourceFiles,
 		slogSites:              slogSites,
 	}, nil
+}
+
+const classicMaxLoopIterations = 4096
+
+func planModuleIterNumLoops(
+	module *ModuleIR,
+	analyses map[*FunctionIR]*functionAnalysis,
+	contract programContract,
+	callPaths map[*FunctionIR][]*FunctionIR,
+	sources sourcePackageMap,
+	sourcePackagePath string,
+) error {
+	if module == nil {
+		return nil
+	}
+	var explicitBTF *btf.Spec
+	if contract.btfLoader != nil {
+		explicitBTF = contract.btfLoader.Explicit
+	}
+	if explicitBTF != nil {
+		if check.HasIterNumBTF(explicitBTF, contract.kind) {
+			if err := check.PlanIterNumLoopsIR(module, analyses, explicitBTF, contract.kind); err != nil {
+				return err
+			}
+		}
+		return rejectUnfeasibleClassicLoops(module, analyses, callPaths, sources, sourcePackagePath)
+	}
+
+	// Without an explicit -kernel-btf target, preserve classic portable lowering
+	// for loops within classic verifier bounds (preserving Linux 5.15/6.1
+	// portability and byte parity). Lazily probe host BTF only when a loop
+	// exceeds classic bounds.
+	if err := rejectUnfeasibleClassicLoops(module, analyses, callPaths, sources, sourcePackagePath); err == nil {
+		return nil
+	}
+	if contract.btfLoader != nil {
+		if hostBTF, loadErr := contract.btfLoader.Load(); loadErr == nil && check.HasIterNumBTF(hostBTF, contract.kind) {
+			if err := check.PlanIterNumLoopsIR(module, analyses, hostBTF, contract.kind); err != nil {
+				return err
+			}
+		}
+	}
+	return rejectUnfeasibleClassicLoops(module, analyses, callPaths, sources, sourcePackagePath)
+}
+
+func rejectUnfeasibleClassicLoops(
+	module *ModuleIR,
+	analyses map[*FunctionIR]*functionAnalysis,
+	callPaths map[*FunctionIR][]*FunctionIR,
+	sources sourcePackageMap,
+	sourcePackagePath string,
+) error {
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		var analysis *functionAnalysis
+		if analyses != nil {
+			analysis = analyses[fn]
+		}
+		candidates, err := check.PlanFunctionIterNumLoopsIR(fn, analysis, true)
+		if err != nil {
+			return err
+		}
+		for header, loop := range candidates {
+			if module.IterNumLoops != nil && module.IterNumLoops[header] != nil {
+				continue
+			}
+			maxIters, ok := iterNumLoopMaxIterations(fn, loop, analysis)
+			if !ok || maxIters <= classicMaxLoopIterations {
+				continue
+			}
+			pos := fn.Pos
+			if loop.CondInst != nil && loop.CondInst.Position != token.NoPos {
+				pos = loop.CondInst.Position
+			} else if header != nil && len(header.Instructions) > 0 && header.Instructions[0].Position != token.NoPos {
+				pos = header.Instructions[0].Position
+			}
+			var fset *token.FileSet
+			if fn.Source != nil {
+				fset = fn.Source.Fset
+			}
+			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations); use a constant bound <= %d or provide Linux >= 6.4 -kernel-btf for bpf_iter_num", maxIters, classicMaxLoopIterations)
+			return withCallPathIR(callPaths[fn], sources, sourcePackagePath, sourceError(fset, pos, msg))
+		}
+	}
+	return nil
+}
+
+func iterNumLoopMaxIterations(fn *FunctionIR, loop *mir.IterNumLoop, analysis *functionAnalysis) (int64, bool) {
+	if fn == nil || loop == nil || loop.Header == nil || len(loop.Header.Instructions) == 0 {
+		return 0, false
+	}
+	headerTerm := loop.Header.Instructions[len(loop.Header.Instructions)-1]
+	startMin, _, startOK := iterNumValueBound(fn, loop.Start, headerTerm, loop.Preheader, analysis)
+	_, endMax, endOK := iterNumValueBound(fn, loop.End, headerTerm, loop.Preheader, analysis)
+	if !startOK || !endOK {
+		return 0, false
+	}
+	effEnd := endMax
+	if loop.EndInclusive {
+		effEnd++
+	}
+	iters := effEnd - startMin
+	if iters < 0 {
+		return 0, true
+	}
+	return iters, true
+}
+
+func iterNumValueBound(fn *FunctionIR, id ValueID, headerTerm *InstructionIR, preheader *BlockIR, analysis *functionAnalysis) (int64, int64, bool) {
+	if c, ok := mir.ConstantInt64(fn, id); ok {
+		return c, c, true
+	}
+	var lo, hi int64
+	haveRange := false
+	tighten := func(rMin, rMax int64) {
+		if !haveRange {
+			lo, hi, haveRange = rMin, rMax, true
+			return
+		}
+		if rMin > lo {
+			lo = rMin
+		}
+		if rMax < hi {
+			hi = rMax
+		}
+	}
+	if analysis != nil {
+		var checkInsts []*InstructionIR
+		if headerTerm != nil {
+			checkInsts = append(checkInsts, headerTerm)
+		}
+		if preheader != nil && len(preheader.Instructions) > 0 {
+			checkInsts = append(checkInsts, preheader.Instructions[len(preheader.Instructions)-1])
+		}
+		for _, inst := range checkInsts {
+			state, exists := analysis.StateBeforeIR[inst]
+			if !exists {
+				continue
+			}
+			r := mir.RangeOfValueIR(fn, id, state)
+			if r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() {
+				tighten(r.Min.Int64(), r.Max.Int64())
+			}
+		}
+	}
+	if val := fn.Value(id); val != nil {
+		if r := mir.FullRange(val.Type); r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() {
+			tighten(r.Min.Int64(), r.Max.Int64())
+		}
+		if val.Def != nil {
+			switch val.Def.Operation {
+			case mir.OpBinOp:
+				if val.Def.Token == token.AND && len(val.Def.Args) == 2 {
+					if m, ok := mir.ConstantInt64(fn, val.Def.Args[1]); ok && m >= 0 {
+						tighten(0, m)
+					} else if m, ok := mir.ConstantInt64(fn, val.Def.Args[0]); ok && m >= 0 {
+						tighten(0, m)
+					}
+				}
+			case mir.OpConvert, mir.OpChangeType:
+				if len(val.Def.Args) == 1 {
+					if src := fn.Value(val.Def.Args[0]); src != nil {
+						if r := mir.FullRange(src.Type); r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() && r.Min.Int64() >= 0 {
+							tighten(r.Min.Int64(), r.Max.Int64())
+						}
+					}
+				}
+			}
+		}
+	}
+	if !haveRange || lo > hi {
+		return 0, 0, false
+	}
+	return lo, hi, true
 }
 
 func inferXDPFragmentContract(contract *programContract, module *ModuleIR, fset *token.FileSet, pos token.Pos) error {
@@ -5367,6 +5558,9 @@ func packageObjectFeatures(results []*compileResult, mapSpecs map[string]*ebpf.M
 			if result.dynamicObjects.HasFileReader {
 				add("binary-reader")
 			}
+		}
+		if result.moduleIR != nil && result.moduleIR.UsesIterNum {
+			add("iter-num")
 		}
 		if resultHasAtomicCAS(result) {
 			add("atomic-cas")

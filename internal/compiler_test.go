@@ -29339,3 +29339,255 @@ func sortedKeys(m map[string]bool) []string {
 	sort.Strings(out)
 	return out
 }
+
+func TestCompileIterNumHybridSelection(t *testing.T) {
+	t.Parallel()
+
+	// Build a synthetic Linux >= 6.4 BTF spec providing struct bpf_iter_num (8 bytes)
+	// and bpf_iter_num_{new,next,destroy}.
+	builder64, err := btf.NewBuilder(bpf.IterNumKfuncBTFTypes(), nil)
+	if err != nil {
+		t.Fatalf("btf.NewBuilder(6.4): %v", err)
+	}
+	btf64, err := builder64.Spec()
+	if err != nil {
+		t.Fatalf("builder64.Spec(): %v", err)
+	}
+
+	// Build a synthetic Linux 5.15 BTF spec lacking bpf_iter_num.
+	builder515, err := btf.NewBuilder([]btf.Type{
+		&btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+	}, nil)
+	if err != nil {
+		t.Fatalf("btf.NewBuilder(5.15): %v", err)
+	}
+	btf515, err := builder515.Spec()
+	if err != nil {
+		t.Fatalf("builder515.Spec(): %v", err)
+	}
+
+	dir := writeTempRURAQModule(t, map[string]string{
+		"loops.go": `package iternumtest
+
+import (
+	"encoding/binary"
+
+	"ruraq.dev"
+)
+
+func LargeConstantLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	var sum uint64
+	for i := 0; i < 50_000; i++ {
+		sum += uint64(i)
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], sum)
+	return ruraq.Pass
+}
+
+func DynamicBoundedLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	n := binary.LittleEndian.Uint32(pkt[0:4])
+	if n > 100_000 {
+		return ruraq.Drop
+	}
+	var sum uint32
+	for i := uint32(0); i < n; i++ {
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+
+func SmallConstantLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+	var sum uint32
+	for i := 0; i < 16; i++ {
+		sum += uint32(i)
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func BreakDeferLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	limit := binary.LittleEndian.Uint32(pkt[0:4])
+	if limit > 100_000 {
+		return ruraq.Drop
+	}
+	defer binary.LittleEndian.PutUint32(pkt[8:12], 0xdeadbeef)
+	var sum uint32
+	for i := uint32(0); i < limit; i++ {
+		if i == 10_000 {
+			break
+		}
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+`,
+	})
+	srcPath := filepath.Join(dir, "loops.go")
+
+	referencedKfuncs := func(t *testing.T, raw []byte, entry string) []string {
+		t.Helper()
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader(%s): %v", entry, err)
+		}
+		prog := spec.Programs[entry]
+		if prog == nil {
+			t.Fatalf("compiled ELF missing program %q", entry)
+		}
+		return obj.ReferencedKfuncNames(prog.Instructions)
+	}
+
+	t.Run("large_constant_loop_uses_iter_num_on_6_4_btf", func(t *testing.T) {
+		raw, err := CompileObject(srcPath, "LargeConstantLoop", ebpf.XDP, &Options{
+			License:   "GPL",
+			KernelBTF: btf64,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(LargeConstantLoop, 6.4): %v", err)
+		}
+		kfuncs := referencedKfuncs(t, raw, "LargeConstantLoop")
+		for _, want := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
+			if !slices.Contains(kfuncs, want) {
+				t.Fatalf("LargeConstantLoop kfuncs = %v, missing %q", kfuncs, want)
+			}
+		}
+
+		// Verify emitted .BTF carries struct bpf_iter_num and extern kfunc funcs.
+		btfSpec, _, err := btf.LoadSpecAndExtInfosFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("btf.LoadSpecAndExtInfosFromReader: %v", err)
+		}
+		var iterStruct *btf.Struct
+		if err := btfSpec.TypeByName(mir.BPFIterNumStructName, &iterStruct); err != nil || iterStruct.Size != 8 {
+			t.Fatalf("emitted .BTF struct bpf_iter_num = (%+v, %v), want size 8", iterStruct, err)
+		}
+		for _, sym := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
+			var fn *btf.Func
+			if err := btfSpec.TypeByName(sym, &fn); err != nil || fn.Linkage != btf.ExternFunc {
+				t.Fatalf("emitted .BTF func %q = (%+v, %v), want ExternFunc", sym, fn, err)
+			}
+		}
+
+		if _, err := VerifyObject(raw, "LargeConstantLoop", btf64); err != nil {
+			t.Fatalf("VerifyObject(LargeConstantLoop, 6.4): %v", err)
+		}
+
+		if bpftoolPath, lookErr := exec.LookPath("bpftool"); lookErr == nil {
+			objPath := filepath.Join(t.TempDir(), "large_loop.bpf.o")
+			if err := os.WriteFile(objPath, raw, 0o600); err != nil {
+				t.Fatalf("write %s: %v", objPath, err)
+			}
+			out, err := exec.Command(bpftoolPath, "btf", "dump", "file", objPath).CombinedOutput()
+			if err != nil {
+				t.Fatalf("bpftool btf dump: %v\n%s", err, out)
+			}
+			for _, want := range []string{mir.BPFIterNumStructName, mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("bpftool btf dump missing %q:\n%s", want, out)
+				}
+			}
+		}
+	})
+
+	t.Run("dynamic_bounded_loop_uses_iter_num_on_6_4_btf", func(t *testing.T) {
+		raw, err := CompileObject(srcPath, "DynamicBoundedLoop", ebpf.XDP, &Options{
+			License:   "GPL",
+			KernelBTF: btf64,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(DynamicBoundedLoop, 6.4): %v", err)
+		}
+		kfuncs := referencedKfuncs(t, raw, "DynamicBoundedLoop")
+		for _, want := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
+			if !slices.Contains(kfuncs, want) {
+				t.Fatalf("DynamicBoundedLoop kfuncs = %v, missing %q", kfuncs, want)
+			}
+		}
+		if _, err := VerifyObject(raw, "DynamicBoundedLoop", btf64); err != nil {
+			t.Fatalf("VerifyObject(DynamicBoundedLoop, 6.4): %v", err)
+		}
+	})
+
+	t.Run("break_and_defer_loop_uses_iter_num_on_6_4_btf", func(t *testing.T) {
+		raw, err := CompileObject(srcPath, "BreakDeferLoop", ebpf.XDP, &Options{
+			License:   "GPL",
+			KernelBTF: btf64,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(BreakDeferLoop, 6.4): %v", err)
+		}
+		kfuncs := referencedKfuncs(t, raw, "BreakDeferLoop")
+		for _, want := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
+			if !slices.Contains(kfuncs, want) {
+				t.Fatalf("BreakDeferLoop kfuncs = %v, missing %q", kfuncs, want)
+			}
+		}
+		if _, err := VerifyObject(raw, "BreakDeferLoop", btf64); err != nil {
+			t.Fatalf("VerifyObject(BreakDeferLoop, 6.4): %v", err)
+		}
+	})
+
+	t.Run("small_constant_loop_stays_classic_on_6_4_btf", func(t *testing.T) {
+		raw, err := CompileObject(srcPath, "SmallConstantLoop", ebpf.XDP, &Options{
+			License:   "GPL",
+			KernelBTF: btf64,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(SmallConstantLoop, 6.4): %v", err)
+		}
+		kfuncs := referencedKfuncs(t, raw, "SmallConstantLoop")
+		for _, name := range kfuncs {
+			if strings.HasPrefix(name, "bpf_iter_num_") {
+				t.Fatalf("SmallConstantLoop unexpectedly emitted %q (kfuncs=%v)", name, kfuncs)
+			}
+		}
+	})
+
+	t.Run("legacy_5_15_btf_keeps_small_classic_and_rejects_unfeasible", func(t *testing.T) {
+		raw, err := CompileObject(srcPath, "SmallConstantLoop", ebpf.XDP, &Options{
+			License:   "GPL",
+			KernelBTF: btf515,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(SmallConstantLoop, 5.15): %v", err)
+		}
+		kfuncs := referencedKfuncs(t, raw, "SmallConstantLoop")
+		for _, name := range kfuncs {
+			if strings.HasPrefix(name, "bpf_iter_num_") {
+				t.Fatalf("SmallConstantLoop on 5.15 unexpectedly emitted %q", name)
+			}
+		}
+
+		for _, entry := range []string{"LargeConstantLoop", "DynamicBoundedLoop"} {
+			_, err := CompileObject(srcPath, entry, ebpf.XDP, &Options{
+				License:   "GPL",
+				KernelBTF: btf515,
+			})
+			if err == nil {
+				t.Fatalf("CompileObject(%s, 5.15) succeeded, want error requiring constant bound or Linux >= 6.4 -kernel-btf", entry)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "constant bound") || !strings.Contains(msg, "-kernel-btf") {
+				t.Fatalf("CompileObject(%s, 5.15) error = %q, want mention of constant bound and -kernel-btf", entry, msg)
+			}
+		}
+	})
+}

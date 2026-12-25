@@ -71,6 +71,18 @@ An execution contract defines what ruraq compiles for a given Linux BPF hook, in
 
 To verify that a compiled ELF object is accepted on a specific kernel, run `go tool ruraq verify object.o`. Without flags, `ruraq verify` checks program types, map types, and helper availability on the running kernel via `cilium/ebpf/features` and performs an isolated verifier load without attaching or pinning. For offline cross-checks, pass `-kernel-btf path` to validate BTF types and kfuncs directly against a reference `vmlinux.btf`.
 
+### How should I run `go vet -vettool` in a large monorepo?
+
+`go vet` spawns the analyzer binary once per package in the transitive dependency graph. In a large monorepo, running `go vet -vettool` across `./...` from a cold cache incurs one `fork/exec` per transitive package even when most packages contain no BPF entries.
+
+Scope `go vet -vettool` to the packages that own your datapath code (for example, `go vet -vettool=$(go tool -n ruraq) ./pkg/datapath/...`) and persist `GOCACHE` across CI runs so `cmd/go` reuses cached vet actions for unchanged dependencies.
+
+### How are large and runtime-bounded loops lowered?
+
+Ruraq uses a hybrid loop lowering strategy. Small constant-bounded loops (at most 64 iterations and at most 2,048 estimated instructions) stay on classic portable BPF jumps so compiled objects remain compatible with Linux 5.15 and 6.1 and preserve minimal instruction overhead.
+
+When target BTF provides Linux 6.4+ open-coded numeric iterators (`struct bpf_iter_num` and `bpf_iter_num_new`, `bpf_iter_num_next`, `bpf_iter_num_destroy`), large static loops and runtime-bounded counted loops with proven bounds (`0 <= start <= end <= 1,000,000`) lower automatically to `bpf_iter_num` with LIFO iterator cleanup on every exit path, including `break`, early `return`, and `defer`. When targeting older BTF without `bpf_iter_num`, small static loops remain classic BPF jumps while loops exceeding classic verifier limits fail compilation with a diagnostic suggesting a smaller constant bound or Linux 6.4+ `-kernel-btf`.
+
 ## Types and Values
 
 ### What is the size of int, uint, and uintptr in ruraq?

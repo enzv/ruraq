@@ -25,6 +25,7 @@ import (
 
 	"ruraq.dev"
 	"ruraq.dev/internal"
+	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/isa"
 	fixtures "ruraq.dev/internal/testdata"
 	"ruraq.dev/internal/testenv"
@@ -3046,6 +3047,107 @@ func TestKernel_InteropABI(t *testing.T) {
 		}
 		if handle != nil {
 			t.Cleanup(func() { _ = handle.Close() })
+		}
+	})
+}
+
+func TestKernel_IterNumLoops(t *testing.T) {
+	internal.Subject(t, internal.SubjectControlFlow)
+	t.Parallel()
+	internal.RequireKernelTests(t)
+
+	kernelBTF, err := testenv.KernelBTF()
+	if err != nil {
+		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+	}
+	if !check.HasIterNumBTF(kernelBTF, ebpf.XDP) {
+		testenv.SkipUnsupported(t, "kfunc:bpf_iter_num", "kernel does not support bpf_iter_num")
+	}
+
+	srcPath := filepath.Join("testdata", "iternum_kernel.go")
+
+	loadProg := func(t *testing.T, entry string) *ebpf.Program {
+		t.Helper()
+		raw, err := internal.CompileObject(srcPath, entry, ebpf.XDP, &internal.Options{
+			License:   "GPL",
+			KernelBTF: kernelBTF,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(%s): %v", entry, err)
+		}
+		testenv.RecordKernelObject(t, raw, entry)
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader(%s): %v", entry, err)
+		}
+		testenv.RecordCollection(t, spec)
+		col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+			Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+		})
+		testenv.RecordVerifierOutcome(t, err)
+		if internal.PermissionUnavailable(err) {
+			t.Fatalf("kernel XDP loading unavailable in the enabled integration job: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("load %s:\n%s", entry, testenv.FormatKernelLoadError(err))
+		}
+		t.Cleanup(col.Close)
+		prog := col.Programs[entry]
+		if prog == nil {
+			t.Fatalf("missing program %q in loaded collection", entry)
+		}
+		testenv.RecordVerifierStats(t, entry, prog)
+		return prog
+	}
+
+	t.Run("sum_50k", func(t *testing.T) {
+		prog := loadProg(t, "IterNumSum50K")
+		action, out, err := internal.KernelProgramTest(t, prog, internal.XDPPacketWords(0, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN: %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action = %d, want %d (XDP_PASS)", action, testenv.XDPPass)
+		}
+		const want uint64 = 49_999 * 50_000 / 2
+		if got := binary.LittleEndian.Uint64(out[0:8]); got != want {
+			t.Fatalf("sum(0..49999) = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("break_and_defer", func(t *testing.T) {
+		prog := loadProg(t, "IterNumBreakDefer")
+
+		// Case 1: limit = 50_000 hits break at i == 10_000, destroys iterator, runs defer.
+		action, out, err := internal.KernelProgramTest(t, prog, internal.XDPPacketWords(50_000, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN(50000): %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action(50000) = %d, want %d", action, testenv.XDPPass)
+		}
+		const wantBreak uint32 = 9_999 * 10_000 / 2
+		if got := binary.LittleEndian.Uint32(out[4:8]); got != wantBreak {
+			t.Fatalf("break sum = %d, want %d", got, wantBreak)
+		}
+		if got := binary.LittleEndian.Uint32(out[8:12]); got != 0xdeadbeef {
+			t.Fatalf("defer sentinel = %#x, want 0xdeadbeef", got)
+		}
+
+		// Case 2: limit = 200 completes normally, destroys iterator, runs defer.
+		action, out, err = internal.KernelProgramTest(t, prog, internal.XDPPacketWords(200, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN(200): %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action(200) = %d, want %d", action, testenv.XDPPass)
+		}
+		const wantFull uint32 = 199 * 200 / 2
+		if got := binary.LittleEndian.Uint32(out[4:8]); got != wantFull {
+			t.Fatalf("full sum = %d, want %d", got, wantFull)
+		}
+		if got := binary.LittleEndian.Uint32(out[8:12]); got != 0xdeadbeef {
+			t.Fatalf("defer sentinel = %#x, want 0xdeadbeef", got)
 		}
 	})
 }
