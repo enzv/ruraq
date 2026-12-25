@@ -727,12 +727,16 @@ func (v *verifier) memRefs(in *Inst, want []ValueID, refs []MemoryRef, mode Memo
 	for i, id := range want {
 		l, r := refs[i], v.res.Reference(v.fn, id)
 		pc, vt, regs := l.PointerClass, l.ValueType, l.Regions
+		var b *types.Basic
+		if vt != nil {
+			b, _ = types.Unalias(vt).Underlying().(*types.Basic)
+		}
 		if !v.req(l.Origin == r.Origin && pc == r.PointerClass && SameType(l.Type, r.Type) && SameType(vt, r.ValueType) &&
 			l.Size == r.Size && l.Range == r.Range && l.Alignment == r.Alignment && l.Lifetime == r.Lifetime &&
 			l.Mutable == r.Mutable && l.Nullable == r.Nullable && l.Unknown == r.Unknown && slices.Equal(regs, r.Regions) &&
 			l.Size >= 0 && l.Alignment >= 0 && (!l.Range.SizeKnown || l.Range.Size >= 0) &&
 			(!l.Unknown || len(regs) == 0) && (!l.Mutable || len(regs) > 0) &&
-			(pc != isa.VerifierScalar || !IsPointerType(vt) && !IsSliceType(vt) && !IsStringType(vt)), "bad mem") {
+			(pc != isa.VerifierScalar || !IsPointerType(vt) && !IsSliceType(vt) && (b == nil || b.Kind() != types.String)), "bad mem") {
 			return
 		}
 		k := memKey{fn: v.fnName, pos: in.Position, origin: MemoryRefOriginValue(l), mode: mode}
