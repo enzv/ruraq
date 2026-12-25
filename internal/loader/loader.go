@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/scanner"
@@ -20,10 +21,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/tools/go/analysis"
@@ -47,6 +51,280 @@ const LoadMode = packages.NeedName |
 	packages.NeedTypesSizes |
 	packages.NeedEmbedFiles |
 	packages.NeedEmbedPatterns
+
+// DiscoverMode is the lightweight go/packages load mode used for Phase 1
+// candidate discovery without computing transitive dependencies or export files.
+const DiscoverMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedImports |
+	packages.NeedModule
+
+// ClosureMode is the go/packages load mode used for Phase 2 closure loading,
+// resolving transitive dependencies and compiler export files while deferring
+// source parsing and typechecking until compilation is required.
+const ClosureMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedEmbedFiles |
+	packages.NeedEmbedPatterns |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedExportFile |
+	packages.NeedTypesSizes |
+	packages.NeedModule
+
+// ToolchainEnv holds the resolved Go toolchain version and GOROOT directory.
+type ToolchainEnv struct {
+	GoVersion string
+	GOROOT    string
+}
+
+type toolchainEnvKey struct {
+	goroot string
+	path   string
+}
+
+type toolchainEnvEntry struct {
+	env ToolchainEnv
+	err error
+}
+
+var (
+	toolchainEnvMu    sync.RWMutex
+	toolchainEnvCache = make(map[toolchainEnvKey]toolchainEnvEntry)
+)
+
+// ResolveToolchainEnv resolves the active Go toolchain version and GOROOT
+// without spawning a subprocess. Results are memoized per (GOROOT, PATH)
+// environment tuple.
+func ResolveToolchainEnv(workingDir string) (ToolchainEnv, error) {
+	_ = workingDir
+	key := toolchainEnvKey{
+		goroot: os.Getenv("GOROOT"),
+		path:   os.Getenv("PATH"),
+	}
+	toolchainEnvMu.RLock()
+	if cached, ok := toolchainEnvCache[key]; ok {
+		toolchainEnvMu.RUnlock()
+		return cached.env, cached.err
+	}
+	toolchainEnvMu.RUnlock()
+
+	env, err := resolveToolchainEnvUncached(key.goroot, key.path)
+
+	toolchainEnvMu.Lock()
+	toolchainEnvCache[key] = toolchainEnvEntry{env: env, err: err}
+	toolchainEnvMu.Unlock()
+	return env, err
+}
+
+func resolveToolchainEnvUncached(envGOROOT, envPATH string) (ToolchainEnv, error) {
+	goroot := strings.TrimSpace(envGOROOT)
+	if goroot != "" {
+		goroot = filepath.Clean(goroot)
+	}
+	if goroot == "" {
+		goroot = findGOROOTInPATH(envPATH)
+	}
+	if goroot == "" {
+		if candidate := strings.TrimSpace(build.Default.GOROOT); candidate != "" {
+			goroot = filepath.Clean(candidate)
+		}
+	}
+	if goroot == "" {
+		if candidate := strings.TrimSpace(runtime.GOROOT()); candidate != "" {
+			goroot = filepath.Clean(candidate)
+		}
+	}
+	if goroot == "" {
+		return ToolchainEnv{}, diag.Errorf("ruraq: could not determine GOROOT")
+	}
+	goVersion := readGOROOTVersion(goroot)
+	if goVersion == "" {
+		goVersion = strings.TrimSpace(runtime.Version())
+	}
+	if goVersion == "" {
+		return ToolchainEnv{}, diag.Errorf("ruraq: could not determine Go toolchain version for %s", goroot)
+	}
+	return ToolchainEnv{
+		GoVersion: goVersion,
+		GOROOT:    goroot,
+	}, nil
+}
+
+func findGOROOTInPATH(envPATH string) string {
+	binName := "go"
+	if runtime.GOOS == "windows" {
+		binName = "go.exe"
+	}
+	for _, dir := range filepath.SplitList(envPATH) {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, binName)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+			continue
+		}
+		realBin, err := filepath.EvalSymlinks(candidate)
+		if err != nil {
+			realBin = candidate
+		}
+		root := filepath.Clean(filepath.Join(realBin, "..", ".."))
+		if isValidGOROOT(root) {
+			return root
+		}
+	}
+	return ""
+}
+
+func isValidGOROOT(root string) bool {
+	if root == "" {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(root, "VERSION")); err == nil && !info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(root, "src", "runtime")); err == nil && info.IsDir() {
+		return true
+	}
+	return false
+}
+
+func readGOROOTVersion(goroot string) string {
+	data, err := os.ReadFile(filepath.Join(goroot, "VERSION")) //nolint:gosec // goroot is resolved from toolchain environment
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	return strings.TrimSpace(line)
+}
+
+// DiscoveredModule describes a Go module returned by DiscoverPackages or
+// LoadClosurePackages without exposing go/packages types.
+type DiscoveredModule struct {
+	Path      string
+	Main      bool
+	Dir       string
+	GoMod     string
+	GoVersion string
+	Replace   *DiscoveredModule
+}
+
+// DiscoveredPackage describes a Go package returned by DiscoverPackages or
+// LoadClosurePackages. GoFiles, CompiledGoFiles, and EmbedFiles contain
+// absolute paths as reported by go/packages.
+type DiscoveredPackage struct {
+	Dir             string
+	ImportPath      string
+	Name            string
+	Standard        bool
+	DepOnly         bool
+	ExportFile      string
+	GoFiles         []string
+	CompiledGoFiles []string
+	EmbedFiles      []string
+	Imports         []string
+	Deps            []string
+	Module          *DiscoveredModule
+	HasErrors       bool
+	ErrorMsg        string
+}
+
+// LoadedClosure holds the raw go/packages roots and pre-extracted metadata
+// views from a single ClosureMode load before source parsing or typechecking.
+// Callers inspect flat metadata views to compute build cache keys and pass only
+// cache-miss roots to MaterializeClosureSubset without triggering another load.
+type LoadedClosure struct {
+	dir           string
+	buildTags     []string
+	overlay       map[string][]byte
+	explicitFiles []string
+	rawRoots      []*packages.Package
+	roots         []*DiscoveredPackage
+	byImportPath  map[string]*DiscoveredPackage
+	allPackages   []*DiscoveredPackage
+
+	mu           sync.Mutex
+	typechecked  map[*packages.Package]bool
+	materialized map[*packages.Package]*CompiledPkg
+}
+
+// Roots returns the flat metadata views for the matched root packages in lc.
+func (lc *LoadedClosure) Roots() []*DiscoveredPackage {
+	if lc == nil {
+		return nil
+	}
+	return lc.roots
+}
+
+// PackageByPath returns the flat metadata view for importPath across all roots
+// and transitive dependencies in lc, or nil if not present.
+func (lc *LoadedClosure) PackageByPath(importPath string) *DiscoveredPackage {
+	if lc == nil {
+		return nil
+	}
+	return lc.byImportPath[importPath]
+}
+
+// AllPackages returns flat metadata views for every unique package (roots and
+// transitive dependencies) in lc in deterministic order.
+func (lc *LoadedClosure) AllPackages() []*DiscoveredPackage {
+	if lc == nil {
+		return nil
+	}
+	return lc.allPackages
+}
+
+// ClosureFor returns the transitive package closure rooted at importPath with
+// the root marked DepOnly=false and all transitive dependencies marked
+// DepOnly=true. It returns false if importPath or any of its dependencies is
+// missing from lc.
+func (lc *LoadedClosure) ClosureFor(importPath string) ([]*DiscoveredPackage, bool) {
+	if lc == nil {
+		return nil, false
+	}
+	root := lc.byImportPath[importPath]
+	if root == nil {
+		return nil, false
+	}
+	closure := make([]*DiscoveredPackage, 0, 1+len(root.Deps))
+	rootCopy := *root
+	rootCopy.DepOnly = false
+	closure = append(closure, &rootCopy)
+	for _, depPath := range root.Deps {
+		if depPath == importPath {
+			continue
+		}
+		dep := lc.byImportPath[depPath]
+		if dep == nil {
+			return nil, false
+		}
+		depCopy := *dep
+		depCopy.DepOnly = true
+		closure = append(closure, &depCopy)
+	}
+	return closure, true
+}
+
+// ExplicitFiles returns any explicit .go files requested when lc was loaded.
+func (lc *LoadedClosure) ExplicitFiles() []string {
+	if lc == nil {
+		return nil
+	}
+	return slices.Clone(lc.explicitFiles)
+}
+
+// BuildTags returns the normalized build tags used to load lc.
+func (lc *LoadedClosure) BuildTags() []string {
+	if lc == nil {
+		return nil
+	}
+	return slices.Clone(lc.buildTags)
+}
 
 // NormalizeBuildTags returns a deterministically sorted, deduplicated slice of
 // non-empty build tags. The input slice is not modified.
@@ -93,7 +371,6 @@ func PackageConfig(dir string, tags []string, overlay map[string][]byte) *packag
 	return cfg
 }
 
-
 // PackageCache owns a thread-safe cache of loaded Go packages and their lazily
 // built SSA representations so concurrent compilations share frontend work.
 type PackageCache struct {
@@ -102,6 +379,7 @@ type PackageCache struct {
 	packages          map[PackageKey]*CompiledPkg
 	loading           map[PackageKey]*packageLoad
 	packageLoads      int
+	sharedLoads       *atomic.Int64
 }
 
 // NewPackageCache creates a PackageCache bound to sourcePackagePath.
@@ -110,7 +388,43 @@ func NewPackageCache(sourcePackagePath string) *PackageCache {
 		sourcePackagePath: sourcePackagePath,
 		packages:          make(map[PackageKey]*CompiledPkg),
 		loading:           make(map[PackageKey]*packageLoad),
+		sharedLoads:       &atomic.Int64{},
 	}
+}
+
+// NewChildView returns an isolated PackageCache view that shares load counters
+// with c while keeping its own package map for scoped or overlaid builds.
+func (c *PackageCache) NewChildView() *PackageCache {
+	if c == nil {
+		return NewPackageCache("ruraq.dev")
+	}
+	c.mu.Lock()
+	if c.sharedLoads == nil {
+		c.sharedLoads = &atomic.Int64{}
+		c.sharedLoads.Store(int64(c.packageLoads))
+	}
+	loads := c.sharedLoads
+	srcPath := c.sourcePackagePath
+	c.mu.Unlock()
+	return &PackageCache{
+		sourcePackagePath: srcPath,
+		packages:          make(map[PackageKey]*CompiledPkg),
+		loading:           make(map[PackageKey]*packageLoad),
+		sharedLoads:       loads,
+	}
+}
+
+func (c *PackageCache) addPackageLoad() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.sharedLoads != nil {
+		c.sharedLoads.Add(1)
+	} else {
+		c.packageLoads++
+	}
+	c.mu.Unlock()
 }
 
 // PackageLoadCount returns the total number of go/packages loads performed.
@@ -120,6 +434,9 @@ func (c *PackageCache) PackageLoadCount() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.sharedLoads != nil {
+		return int(c.sharedLoads.Load())
+	}
 	return c.packageLoads
 }
 
@@ -225,7 +542,11 @@ func (c *PackageCache) LoadPackage(absPath string, buildTags []string, logger *s
 			loaded = cached
 		} else {
 			c.packages[key] = loaded
-			c.packageLoads++
+			if c.sharedLoads != nil {
+				c.sharedLoads.Add(1)
+			} else {
+				c.packageLoads++
+			}
 		}
 	}
 	inflight.loaded = loaded
@@ -320,11 +641,191 @@ func (c *PackageCache) LoadPackagePatterns(dir string, patterns, buildTags []str
 			}
 		}
 	}
-	c.mu.Lock()
-	c.packageLoads++
-	c.mu.Unlock()
+	c.addPackageLoad()
 	logger.Debug("package patterns loaded", "dir", resolvedDir, "patterns", strings.Join(patterns, ","), "packages", len(loaded), "duration", time.Since(started))
 	return loaded, nil
+}
+
+// DiscoverPackages runs a lightweight Phase 1 go/packages load using
+// DiscoverMode (without NeedDeps or NeedExportFile) and returns flat metadata
+// for every matched root package.
+func DiscoverPackages(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*DiscoveredPackage, error) {
+	return discoverPackagesRaw(dir, patterns, buildTags, overlay)
+}
+
+// DiscoverPackages runs a lightweight Phase 1 go/packages load using
+// DiscoverMode and increments c's package load count.
+func (c *PackageCache) DiscoverPackages(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*DiscoveredPackage, error) {
+	pkgs, err := discoverPackagesRaw(dir, patterns, buildTags, overlay)
+	if err != nil {
+		return nil, err
+	}
+	c.addPackageLoad()
+	return pkgs, nil
+}
+
+// LoadClosurePackages runs a Phase 2 go/packages load using ClosureMode
+// (including NeedDeps and NeedExportFile) without parsing or typechecking
+// source files, returning an opaque LoadedClosure suitable for cache key
+// computation and lazy subset materialization.
+func LoadClosurePackages(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
+	return loadClosurePackagesRaw(dir, patterns, buildTags, overlay)
+}
+
+// LoadClosurePackages runs a Phase 2 go/packages load using ClosureMode and
+// increments c's package load count.
+func (c *PackageCache) LoadClosurePackages(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
+	closure, err := loadClosurePackagesRaw(dir, patterns, buildTags, overlay)
+	if err != nil {
+		return nil, err
+	}
+	c.addPackageLoad()
+	return closure, nil
+}
+
+// MaterializeClosureSubset typechecks and caches only the selected subset of
+// roots from closure without issuing any additional go/packages load. Passing
+// rootDirs == nil materializes every root in closure; keys in rootDirs may be
+// package directories or import paths.
+func (c *PackageCache) MaterializeClosureSubset(closure *LoadedClosure, rootDirs map[string]bool, logger *slog.Logger) ([]*CompiledPkg, error) {
+	if closure == nil {
+		return nil, diag.Errorf("ruraq: nil package closure")
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	started := time.Now()
+
+	closure.mu.Lock()
+	defer closure.mu.Unlock()
+
+	if rootDirs != nil && len(rootDirs) == 0 {
+		return nil, nil
+	}
+
+	var selected []*packages.Package
+	if rootDirs == nil {
+		selected = append(selected, closure.rawRoots...)
+	} else {
+		canonDirs := make(map[string]bool, len(rootDirs))
+		for key, want := range rootDirs {
+			if !want {
+				continue
+			}
+			canonDirs[key] = true
+			if abs, err := filepath.Abs(key); err == nil {
+				canonDirs[filepath.Clean(abs)] = true
+				if resolved, resolveErr := filepath.EvalSymlinks(abs); resolveErr == nil {
+					canonDirs[filepath.Clean(resolved)] = true
+				}
+			}
+		}
+		for _, pkg := range closure.rawRoots {
+			if pkg == nil {
+				continue
+			}
+			if matchesClosureRoot(pkg, rootDirs, canonDirs) {
+				selected = append(selected, pkg)
+			}
+		}
+	}
+	selected = UniqueListedPackages(selected)
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	if err := CollectUnconditionalPackageErrors(selected); err != nil {
+		return nil, err
+	}
+
+	sourcePkgPath := "ruraq.dev"
+	if c != nil && c.sourcePackagePath != "" {
+		sourcePkgPath = c.sourcePackagePath
+	}
+	if err := loadDependencyExportTypes(selected, sourcePkgPath); err != nil {
+		return nil, err
+	}
+	if closure.typechecked == nil {
+		closure.typechecked = make(map[*packages.Package]bool)
+	}
+	if err := typecheckLoadedPackagesWithMemo(selected, closure.overlay, sourcePkgPath, closure.typechecked); err != nil {
+		return nil, err
+	}
+	if err := CollectUnconditionalPackageErrors(selected); err != nil {
+		return nil, err
+	}
+
+	if closure.materialized == nil {
+		closure.materialized = make(map[*packages.Package]*CompiledPkg, len(selected))
+	}
+	loaded := make([]*CompiledPkg, 0, len(selected))
+	for _, pkg := range selected {
+		if pkg == nil || pkg.Types == nil {
+			continue
+		}
+		if len(closure.explicitFiles) != 0 {
+			for _, file := range closure.explicitFiles {
+				if !ContainsCompiledGoFile(pkg.CompiledGoFiles, file) {
+					return nil, diag.Errorf("file %s is not included in loaded package %s", file, pkg.PkgPath)
+				}
+			}
+		}
+		compiled := closure.materialized[pkg]
+		if compiled == nil {
+			compiled = &CompiledPkg{
+				Loaded:    []*packages.Package{pkg},
+				Root:      pkg,
+				Sources:   NewSourcePackageMap([]*packages.Package{pkg}),
+				BuildTags: slices.Clone(closure.buildTags),
+			}
+			closure.materialized[pkg] = compiled
+		}
+		loaded = append(loaded, compiled)
+		if c != nil && len(closure.overlay) == 0 && len(closure.explicitFiles) == 0 && len(pkg.Syntax) != 0 {
+			if file := FirstCompiledFile(pkg); file != "" {
+				key := PackageKeyFor(filepath.Dir(file), closure.buildTags)
+				c.mu.Lock()
+				if c.packages == nil {
+					c.packages = make(map[PackageKey]*CompiledPkg)
+				}
+				if _, exists := c.packages[key]; !exists {
+					c.packages[key] = compiled
+				}
+				c.mu.Unlock()
+			}
+		}
+	}
+	logger.Debug("closure subset materialized", "dir", closure.dir, "packages", len(loaded), "duration", time.Since(started))
+	return loaded, nil
+}
+
+func matchesClosureRoot(pkg *packages.Package, rootDirs, canonDirs map[string]bool) bool {
+	if pkg == nil {
+		return false
+	}
+	if rootDirs[pkg.PkgPath] || rootDirs[pkg.Dir] {
+		return true
+	}
+	dir := pkg.Dir
+	if dir == "" {
+		if file := FirstCompiledFile(pkg); file != "" {
+			dir = filepath.Dir(file)
+		}
+	}
+	if dir == "" {
+		return false
+	}
+	if canonDirs[filepath.Clean(dir)] {
+		return true
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		if canonDirs[filepath.Clean(abs)] {
+			return true
+		}
+		if resolved, resolveErr := filepath.EvalSymlinks(abs); resolveErr == nil && canonDirs[filepath.Clean(resolved)] {
+			return true
+		}
+	}
+	return false
 }
 
 // RootSource returns the SourcePackage for the root of loaded.
@@ -512,7 +1013,6 @@ type packageLoad struct {
 	err    error
 }
 
-
 type PackageKey struct {
 	dir       string
 	buildTags string
@@ -618,7 +1118,6 @@ func AnalyzerFunctions(pass *analysis.Pass) []*ssa.Function {
 	}
 	return functions
 }
-
 
 func PackageKeyFor(dir string, buildTags []string) PackageKey {
 	tags := append([]string(nil), buildTags...)
@@ -903,6 +1402,31 @@ type SourcePackage struct {
 	mirPkg          *mir.SourcePackage
 }
 
+// NewSyntheticSourcePackage constructs a SourcePackage backed by an in-memory
+// go/packages view from MIR source metadata so callers outside internal/loader
+// never need to import golang.org/x/tools/go/packages.
+func NewSyntheticSourcePackage(pkg *mir.SourcePackage) *SourcePackage {
+	if pkg == nil {
+		return nil
+	}
+	return &SourcePackage{
+		Package: &packages.Package{
+			PkgPath:    pkg.PkgPath,
+			Name:       pkg.Name,
+			Dir:        pkg.Dir,
+			GoFiles:    pkg.GoFiles,
+			Fset:       pkg.Fset,
+			Syntax:     pkg.Syntax,
+			Types:      pkg.Types,
+			TypesInfo:  pkg.TypesInfo,
+			TypesSizes: pkg.TypesSizes,
+		},
+		ModuleGoVersion: pkg.ModuleGoVersion,
+		FileVersions:    pkg.FileVersions,
+		Root:            pkg.Root,
+	}
+}
+
 func (source *SourcePackage) MIRSource() *mir.SourcePackage {
 	if source == nil {
 		return nil
@@ -979,7 +1503,6 @@ func (source *SourcePackage) FileGoVersion(file *ast.File) (string, bool) {
 	return version, ok
 }
 
-
 func CompilationSourceFilesIR(functions []*mir.Func, sourceRoot string) []string {
 	root, err := filepath.Abs(sourceRoot)
 	if err != nil {
@@ -1020,11 +1543,7 @@ func CompilationSourceFilesIR(functions []*mir.Func, sourceRoot string) []string
 	return result
 }
 
-func LoadCompilePackages(absPath string, buildTags []string, ruraqPackagePath string) ([]*packages.Package, error) {
-	return LoadGoPackages(filepath.Dir(absPath), []string{"."}, buildTags, nil, ruraqPackagePath)
-}
-
-func LoadGoPackages(dir string, patterns, buildTags []string, overlay map[string][]byte, ruraqPackagePath string) ([]*packages.Package, error) {
+func loadRawPackages(dir string, mode packages.LoadMode, patterns, buildTags []string, overlay map[string][]byte) ([]*packages.Package, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, diag.Wrap("resolve package directory", err)
@@ -1032,24 +1551,250 @@ func LoadGoPackages(dir string, patterns, buildTags []string, overlay map[string
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	load := func(mode packages.LoadMode) ([]*packages.Package, error) {
-		config := &packages.Config{
-			Mode:    mode | packages.NeedTypesSizes | packages.NeedModule | packages.NeedEmbedFiles | packages.NeedEmbedPatterns,
-			Dir:     absDir,
-			Tests:   false,
-			Overlay: overlay,
-			ParseFile: func(fset *token.FileSet, filename string, source []byte) (*ast.File, error) {
-				return parser.ParseFile(fset, filename, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
-			},
-		}
-		if len(buildTags) != 0 {
-			config.BuildFlags = []string{"-tags=" + strings.Join(buildTags, ",")}
-		}
-		return packages.Load(config, patterns...)
+	config := &packages.Config{
+		Mode:    mode,
+		Dir:     absDir,
+		Tests:   false,
+		Overlay: overlay,
+		ParseFile: func(fset *token.FileSet, filename string, source []byte) (*ast.File, error) {
+			return parser.ParseFile(fset, filename, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
+		},
 	}
-	const exportDataMode = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
-		packages.NeedImports | packages.NeedDeps | packages.NeedExportFile
-	roots, err := load(exportDataMode)
+	if normalized := NormalizeBuildTags(buildTags); len(normalized) != 0 {
+		config.BuildFlags = []string{"-tags=" + strings.Join(normalized, ",")}
+	}
+	return packages.Load(config, patterns...)
+}
+
+func resolvePatternsWithOverlay(dir string, patterns []string, overlay map[string][]byte) (loadDir string, resolvedPatterns []string, resolvedOverlay map[string][]byte, explicitFiles []string, err error) {
+	if dir == "" {
+		dir = "."
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", nil, nil, nil, diag.Wrap("resolve package directory", err)
+	}
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	resolvedOverlay = make(map[string][]byte, len(overlay))
+	for path, content := range overlay {
+		resolvedOverlay[path] = content
+	}
+	var fileOverlay map[string][]byte
+	resolvedPatterns, fileOverlay, explicitFiles, loadDir, err = PackageInputs(absDir, patterns)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	for path, content := range fileOverlay {
+		if _, exists := resolvedOverlay[path]; !exists {
+			resolvedOverlay[path] = content
+		}
+	}
+	return loadDir, resolvedPatterns, resolvedOverlay, explicitFiles, nil
+}
+
+func discoverPackagesRaw(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*DiscoveredPackage, error) {
+	loadDir, resolvedPatterns, resolvedOverlay, _, err := resolvePatternsWithOverlay(dir, patterns, overlay)
+	if err != nil {
+		return nil, err
+	}
+	rawRoots, err := loadRawPackages(loadDir, DiscoverMode, resolvedPatterns, buildTags, resolvedOverlay)
+	if err != nil {
+		return nil, err
+	}
+	roots := UniqueListedPackages(append([]*packages.Package(nil), rawRoots...))
+	gorootSrc := resolveGOROOTSrcForDiscovery(loadDir, roots)
+	result := make([]*DiscoveredPackage, 0, len(roots))
+	for _, pkg := range roots {
+		if pkg == nil {
+			continue
+		}
+		result = append(result, discoveredPackageFromRaw(pkg, false, gorootSrc, nil))
+	}
+	return result, nil
+}
+
+func loadClosurePackagesRaw(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
+	loadDir, resolvedPatterns, resolvedOverlay, explicitFiles, err := resolvePatternsWithOverlay(dir, patterns, overlay)
+	if err != nil {
+		return nil, err
+	}
+	rawRoots, err := loadRawPackages(loadDir, ClosureMode, resolvedPatterns, buildTags, resolvedOverlay)
+	if err != nil {
+		return nil, err
+	}
+	roots := UniqueListedPackages(append([]*packages.Package(nil), rawRoots...))
+	gorootSrc := resolveGOROOTSrcForDiscovery(loadDir, roots)
+
+	rootSet := make(map[*packages.Package]bool, len(roots))
+	for _, root := range roots {
+		if root != nil {
+			rootSet[root] = true
+		}
+	}
+
+	depsMemo := make(map[*packages.Package][]string)
+	computeDeps := func(start *packages.Package) []string {
+		if cached, ok := depsMemo[start]; ok {
+			return cached
+		}
+		seen := make(map[*packages.Package]bool)
+		paths := make(map[string]struct{})
+		var walk func(*packages.Package)
+		walk = func(p *packages.Package) {
+			if p == nil || seen[p] {
+				return
+			}
+			seen[p] = true
+			for _, imp := range p.Imports {
+				if imp == nil {
+					continue
+				}
+				if imp.PkgPath != "" && imp.PkgPath != start.PkgPath {
+					paths[imp.PkgPath] = struct{}{}
+				}
+				walk(imp)
+			}
+		}
+		walk(start)
+		deps := make([]string, 0, len(paths))
+		for p := range paths {
+			deps = append(deps, p)
+		}
+		sort.Strings(deps)
+		depsMemo[start] = deps
+		return deps
+	}
+
+	byPtr := make(map[*packages.Package]*DiscoveredPackage)
+	byImportPath := make(map[string]*DiscoveredPackage)
+	var allPackages []*DiscoveredPackage
+
+	packages.Visit(roots, func(pkg *packages.Package) bool {
+		if pkg == nil {
+			return false
+		}
+		if _, exists := byPtr[pkg]; exists {
+			return false
+		}
+		dp := discoveredPackageFromRaw(pkg, !rootSet[pkg], gorootSrc, computeDeps(pkg))
+		byPtr[pkg] = dp
+		if dp.ImportPath != "" {
+			if prev, exists := byImportPath[dp.ImportPath]; !exists || (prev.DepOnly && !dp.DepOnly) {
+				byImportPath[dp.ImportPath] = dp
+			}
+		}
+		allPackages = append(allPackages, dp)
+		return true
+	}, nil)
+
+	sort.Slice(allPackages, func(i, j int) bool {
+		if allPackages[i].ImportPath != allPackages[j].ImportPath {
+			return allPackages[i].ImportPath < allPackages[j].ImportPath
+		}
+		return allPackages[i].Dir < allPackages[j].Dir
+	})
+
+	rootsView := make([]*DiscoveredPackage, 0, len(roots))
+	for _, root := range roots {
+		if dp := byPtr[root]; dp != nil {
+			rootsView = append(rootsView, dp)
+		}
+	}
+
+	return &LoadedClosure{
+		dir:           loadDir,
+		buildTags:     NormalizeBuildTags(buildTags),
+		overlay:       resolvedOverlay,
+		explicitFiles: explicitFiles,
+		rawRoots:      roots,
+		roots:         rootsView,
+		byImportPath:  byImportPath,
+		allPackages:   allPackages,
+	}, nil
+}
+
+func resolveGOROOTSrcForDiscovery(dir string, roots []*packages.Package) string {
+	if src := deriveGorootSrc(roots); src != "" {
+		return src
+	}
+	if env, err := ResolveToolchainEnv(dir); err == nil && env.GOROOT != "" {
+		return filepath.Join(env.GOROOT, "src")
+	}
+	return ""
+}
+
+func discoveredModuleFromRaw(mod *packages.Module) *DiscoveredModule {
+	if mod == nil {
+		return nil
+	}
+	return &DiscoveredModule{
+		Path:      mod.Path,
+		Main:      mod.Main,
+		Dir:       mod.Dir,
+		GoMod:     mod.GoMod,
+		GoVersion: mod.GoVersion,
+		Replace:   discoveredModuleFromRaw(mod.Replace),
+	}
+}
+
+func discoveredPackageFromRaw(pkg *packages.Package, depOnly bool, gorootSrc string, deps []string) *DiscoveredPackage {
+	dir := pkg.Dir
+	if dir == "" {
+		if file := FirstCompiledFile(pkg); file != "" {
+			dir = filepath.Dir(file)
+		}
+	}
+	var errMsg string
+	if len(pkg.Errors) > 0 {
+		msgs := make([]string, len(pkg.Errors))
+		for i, e := range pkg.Errors {
+			msgs[i] = e.Error()
+		}
+		errMsg = strings.Join(msgs, "; ")
+	}
+	return &DiscoveredPackage{
+		Dir:             dir,
+		ImportPath:      pkg.PkgPath,
+		Name:            pkg.Name,
+		Standard:        isStandardPackage(pkg, dir, gorootSrc),
+		DepOnly:         depOnly,
+		ExportFile:      pkg.ExportFile,
+		GoFiles:         slices.Clone(pkg.GoFiles),
+		CompiledGoFiles: slices.Clone(pkg.CompiledGoFiles),
+		EmbedFiles:      slices.Clone(pkg.EmbedFiles),
+		Imports:         PackageImports(pkg),
+		Deps:            slices.Clone(deps),
+		Module:          discoveredModuleFromRaw(pkg.Module),
+		HasErrors:       len(pkg.Errors) > 0,
+		ErrorMsg:        errMsg,
+	}
+}
+
+func isStandardPackage(pkg *packages.Package, dir, gorootSrc string) bool {
+	if pkg == nil || pkg.Module != nil {
+		return false
+	}
+	if pkg.PkgPath == "unsafe" {
+		return true
+	}
+	if gorootSrc != "" && dir != "" {
+		return isUnderDir(dir, gorootSrc)
+	}
+	if pkg.PkgPath == "" {
+		return false
+	}
+	first, _, _ := strings.Cut(pkg.PkgPath, "/")
+	return !strings.Contains(first, ".")
+}
+
+func LoadCompilePackages(absPath string, buildTags []string, ruraqPackagePath string) ([]*packages.Package, error) {
+	return LoadGoPackages(filepath.Dir(absPath), []string{"."}, buildTags, nil, ruraqPackagePath)
+}
+
+func LoadGoPackages(dir string, patterns, buildTags []string, overlay map[string][]byte, ruraqPackagePath string) ([]*packages.Package, error) {
+	roots, err := loadRawPackages(dir, ClosureMode, patterns, buildTags, overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -1286,6 +2031,10 @@ func neededPackagesForTypecheck(roots []*packages.Package, overlay map[string][]
 }
 
 func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string) error {
+	return typecheckLoadedPackagesWithMemo(roots, overlay, ruraqPackagePath, nil)
+}
+
+func typecheckLoadedPackagesWithMemo(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string, checked map[*packages.Package]bool) error {
 	rootSet := make(map[*packages.Package]bool, len(roots))
 	mainModules := make(map[string]bool)
 	for _, root := range roots {
@@ -1309,6 +2058,10 @@ func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byt
 	var visit func(*packages.Package) error
 	visit = func(pkg *packages.Package) error {
 		if pkg == nil || visited[pkg] {
+			return nil
+		}
+		if checked != nil && checked[pkg] {
+			visited[pkg] = true
 			return nil
 		}
 		visited[pkg] = true
@@ -1344,10 +2097,22 @@ func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byt
 			}
 		}
 		if rootSet[pkg] || localSource {
-			return typecheckLoadedRoot(pkg, overlay)
+			if err := typecheckLoadedRoot(pkg, overlay); err != nil {
+				return err
+			}
+			if checked != nil {
+				checked[pkg] = true
+			}
+			return nil
 		}
 		if pkg.PkgPath == ruraqPackagePath || pkg.PkgPath == "ruraq.dev" {
-			return LoadPackageDirectiveSource(pkg, overlay)
+			if err := LoadPackageDirectiveSource(pkg, overlay); err != nil {
+				return err
+			}
+			if checked != nil {
+				checked[pkg] = true
+			}
+			return nil
 		}
 		return nil
 	}
@@ -2099,7 +2864,6 @@ func PackageInputs(dir string, patterns []string) ([]string, map[string][]byte, 
 	return []string{"."}, overlay, files, commonDir, nil
 }
 
-
 func FirstCompiledFile(pkg *packages.Package) string {
 	if pkg == nil {
 		return ""
@@ -2113,7 +2877,6 @@ func FirstCompiledFile(pkg *packages.Package) string {
 	return ""
 }
 
-
 func UniqueListedPackages(roots []*packages.Package) []*packages.Package {
 	unique := roots[:0]
 	seen := make(map[string]bool, len(roots))
@@ -2126,7 +2889,6 @@ func UniqueListedPackages(roots []*packages.Package) []*packages.Package {
 	}
 	return unique
 }
-
 
 func PackageFunctionPositions(pkg *packages.Package) map[*types.Func]token.Position {
 	positions := make(map[*types.Func]token.Position)
@@ -2191,7 +2953,6 @@ func PackageNameQualifier(pkg *types.Package) string {
 	return pkg.Name()
 }
 
-
 // NewAnalyzerModuleBuilder returns a per-pass module builder that constructs
 // SSA lazily on first use and reuses it across entries in the same RunAnalyzer
 // invocation.
@@ -2248,5 +3009,3 @@ func AnalyzerSourcePackages(pass *analysis.Pass) SourcePackageMap {
 	}
 	return SourcePackageMap{pass.Pkg: &SourcePackage{Package: pkg, Root: true}}
 }
-
-

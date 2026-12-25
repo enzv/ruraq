@@ -29,7 +29,6 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/packages"
 
 	"ruraq.dev/internal/bpf"
 	"ruraq.dev/internal/check"
@@ -2186,7 +2185,7 @@ func buildProgramContracts() []programContract {
 			id: contractRawTestFinish, kind: ebpf.RawTracepointWritable, name: "raw_tracepoint_writable", context: "RawTracepoint",
 			contextClass: contextRawTracepointWritable, result: types.Int32, returns: returnAny, bindingMode: "closed",
 			section: "raw_tp.w/bpf_test_finish", attachTo: "bpf_test_finish",
-			entryLabel: "writable raw tracepoint",
+			entryLabel:    "writable raw tracepoint",
 			opaqueContext: true, preserveContext: true, explicitSection: true,
 		},
 		{
@@ -4653,6 +4652,76 @@ func (compiler *Compiler) CompilePackageELFs(dir string, patterns []string, entr
 	return objects, nil
 }
 
+// DiscoverPackages performs a lightweight Phase 1 go/packages discovery load
+// through compiler's package cache without computing transitive dependencies or
+// compiler export files.
+func (compiler *Compiler) DiscoverPackages(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*loader.DiscoveredPackage, error) {
+	return compiler.cache.DiscoverPackages(dir, patterns, buildTags, overlay)
+}
+
+// LoadClosurePackages performs a Phase 2 go/packages closure load through
+// compiler's package cache without parsing or typechecking source files.
+func (compiler *Compiler) LoadClosurePackages(dir string, patterns, buildTags []string, overlay map[string][]byte) (*loader.LoadedClosure, error) {
+	return compiler.cache.LoadClosurePackages(dir, patterns, buildTags, overlay)
+}
+
+// CompilePackageELFsFromClosure compiles supported entries for the selected
+// subset of roots from closure into one ELF per package without issuing
+// another go/packages load.
+func (compiler *Compiler) CompilePackageELFsFromClosure(closure *loader.LoadedClosure, dirs []string, entry string, opts *Options) ([]PackageObject, error) {
+	pkgs, err := compiler.CompileClosureSubset(closure, dirs, entry, false, opts)
+	if err != nil {
+		return nil, err
+	}
+	var objects []PackageObject
+	for _, pkg := range pkgs {
+		objects = append(objects, pkg.Objects...)
+	}
+	return objects, nil
+}
+
+// CompileClosureSubset materializes and compiles the selected subset of roots
+// from closure without issuing another go/packages load. Passing dirs == nil
+// compiles every root in closure; entries in dirs may be package directories or
+// import paths.
+func (compiler *Compiler) CompileClosureSubset(closure *loader.LoadedClosure, dirs []string, entry string, split bool, opts *Options) ([]CompiledPackage, error) {
+	if opts != nil && opts.Logger != nil {
+		compiler.SetLogger(opts.Logger)
+	}
+	if opts == nil || strings.TrimSpace(opts.License) == "" {
+		return nil, FormatError("ruraq: object compilation requires an explicit license")
+	}
+	if closure == nil {
+		return nil, FormatError("ruraq: package closure is nil")
+	}
+	var rootDirs map[string]bool
+	if dirs != nil {
+		if len(dirs) == 0 {
+			return nil, nil
+		}
+		rootDirs = make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			rootDirs[dir] = true
+		}
+	}
+	loaded, err := compiler.cache.MaterializeClosureSubset(closure, rootDirs, compiler.log(PhaseLoad))
+	if err != nil {
+		return nil, err
+	}
+	if len(loaded) == 0 {
+		return nil, FormatError("ruraq: no Go packages matched closure subset")
+	}
+	if err := loader.CollectLoadedUnconditionalErrors(loaded); err != nil {
+		return nil, err
+	}
+	for _, file := range closure.ExplicitFiles() {
+		if !containsCompiledGoFile(loaded[0].Root.CompiledGoFiles, file) {
+			return nil, wrapPackageDiagnostic(loaded[0].Root.PkgPath, "", sourceFileContextError(file, "requested source file is excluded by the current build context"))
+		}
+	}
+	return compiler.compileLoadedPackages(loaded, entry, split, opts, true)
+}
+
 // CompilePackages compiles supported entries in each matched Go package into
 // either one grouped ELF per package (split == false) or one ELF per entry
 // (split == true). Every matched package is returned, including packages with
@@ -4693,30 +4762,6 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 	if len(loaded) == 0 {
 		return nil, FormatError("ruraq: no Go packages matched %s", strings.Join(patterns, ", "))
 	}
-	programCompiler := compiler
-	if len(overlay) != 0 {
-		// Named-file and user-overlay packages are intentionally not inserted
-		// into the reusable directory cache. Compile each entry against the
-		// exact loaded package graph instead of reloading the directory without
-		// its overlay in compileProgram.
-		programCompiler = &Compiler{
-			sourcePackagePath: compiler.sourcePackagePath,
-			logger:            compiler.currentLogger(),
-			cache:             loader.NewPackageCache(compiler.sourcePackagePath),
-		}
-		for _, pkg := range loaded {
-			if pkg == nil || pkg.Root == nil {
-				continue
-			}
-			rootFile := pkg.RootSource().FirstFile()
-			if rootFile == "" {
-				continue
-			}
-			key := loader.PackageKeyFor(filepath.Dir(rootFile), opts.BuildTags)
-			programCompiler.cache.SeedPackage(key, pkg)
-		}
-		defer programCompiler.ReleaseSSA()
-	}
 	if err := loader.CollectLoadedUnconditionalErrors(loaded); err != nil {
 		return nil, err
 	}
@@ -4727,6 +4772,27 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 			}
 		}
 	}
+	return compiler.compileLoadedPackages(loaded, entry, split, opts, len(overlay) != 0)
+}
+
+func (compiler *Compiler) newScopedPackageCompiler(pkg *compilePackage, buildTags []string) *Compiler {
+	workerCache := compiler.cache.NewChildView()
+	if pkg != nil && pkg.Root != nil {
+		if rootFile := pkg.RootSource().FirstFile(); rootFile != "" {
+			workerCache.SeedPackage(loader.PackageKeyFor(filepath.Dir(rootFile), buildTags), pkg)
+		}
+		if pkg.Root.Dir != "" {
+			workerCache.SeedPackage(loader.PackageKeyFor(pkg.Root.Dir, buildTags), pkg)
+		}
+	}
+	return &Compiler{
+		sourcePackagePath: compiler.sourcePackagePath,
+		logger:            compiler.currentLogger(),
+		cache:             workerCache,
+	}
+}
+
+func (compiler *Compiler) compileLoadedPackages(loaded []*compilePackage, entry string, split bool, opts *Options, seedChildCache bool) ([]CompiledPackage, error) {
 	byteOrder, err := objectByteOrder(opts.ByteOrder)
 	if err != nil {
 		return nil, err
@@ -4734,384 +4800,34 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 	includeBTF := opts.EnableBTF || opts.EnableCORE
 	hostBTFLoader := &kernelBTFLoader{Explicit: opts.KernelBTF}
 	moduleBTFCache := make(map[string]*kernelBTFLoader)
+	pkgBTFLoaders := make([]*kernelBTFLoader, len(loaded))
+	for i, pkg := range loaded {
+		pkgBTFLoader := hostBTFLoader
+		if opts.KernelBTF == nil && pkg != nil && pkg.Root != nil && pkg.Root.Module != nil && pkg.Root.Module.Dir != "" {
+			if cached, ok := moduleBTFCache[pkg.Root.Module.Dir]; ok {
+				pkgBTFLoader = cached
+			} else {
+				defaultBTFPath := filepath.Join(pkg.Root.Module.Dir, "vmlinux.btf")
+				if info, statErr := os.Stat(defaultBTFPath); statErr == nil && !info.IsDir() {
+					pkgBTFLoader = &kernelBTFLoader{Path: defaultBTFPath}
+				}
+				moduleBTFCache[pkg.Root.Module.Dir] = pkgBTFLoader
+			}
+		}
+		pkgBTFLoaders[i] = pkgBTFLoader
+	}
 	compiled := make([]CompiledPackage, 0, len(loaded))
 	totalObjects := 0
-	for _, pkg := range loaded {
-		pkgResult, pkgObjects, err := func() (CompiledPackage, int, error) {
-			defer func() {
-				pkg.ReleaseSSA()
-				if programCompiler != compiler {
-					programCompiler.ReleaseSSA()
-				}
-			}()
-			if pkg.Root.Types == nil || pkg.Root.TypesInfo == nil || pkg.Root.Fset == nil {
-				return CompiledPackage{}, 0, FormatError("ruraq: package loader returned incomplete type information for %s", pkg.Root.PkgPath)
-			}
-			pkgBTFLoader := hostBTFLoader
-			if opts.KernelBTF == nil && pkg.Root.Module != nil && pkg.Root.Module.Dir != "" {
-				if cached, ok := moduleBTFCache[pkg.Root.Module.Dir]; ok {
-					pkgBTFLoader = cached
-				} else {
-					defaultBTFPath := filepath.Join(pkg.Root.Module.Dir, "vmlinux.btf")
-					if info, statErr := os.Stat(defaultBTFPath); statErr == nil && !info.IsDir() {
-						pkgBTFLoader = &kernelBTFLoader{Path: defaultBTFPath}
-					}
-					moduleBTFCache[pkg.Root.Module.Dir] = pkgBTFLoader
-				}
-			}
-			pkgDir := pkg.Root.Dir
-			if pkgDir == "" {
-				pkgDir = filepath.Dir(pkg.RootSource().FirstFile())
-			}
-			isMainModule := pkg.Root.Module != nil && pkg.Root.Module.Main
-			pkgResult := CompiledPackage{
-				PackagePath:  pkg.Root.PkgPath,
-				PackageName:  pkg.Root.Name,
-				PackageDir:   pkgDir,
-				IsMainModule: isMainModule,
-			}
-			candidates, err := packageEntryFunctions(pkg.RootSource(), entry, opts.Section, compiler.sourcePackagePath)
-			if err != nil {
-				if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
-					return CompiledPackage{}, 0, errPkg
-				}
-				return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
-			}
-			if len(candidates) == 0 {
-				exportCandidates, isExportLib, err := packageExportLibraryFunctions(pkg.RootSource(), entry, compiler.sourcePackagePath)
-				if err != nil {
-					if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
-						return CompiledPackage{}, 0, errPkg
-					}
-					return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
-				}
-				if !isExportLib || len(exportCandidates) == 0 {
-					if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
-						return CompiledPackage{}, 0, errPkg
-					}
-					return pkgResult, 0, nil
-				}
-				if opts.Section != "" && opts.Section != ".text" {
-					return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", FormatError("ruraq: section %q is incompatible with //ruraq:export library package %s", opts.Section, pkg.Root.PkgPath))
-				}
-				exportFuncs := make([]*types.Func, 0, len(exportCandidates))
-				for _, candidate := range exportCandidates {
-					exportFuncs = append(exportFuncs, candidate.function)
-				}
-				if err := pkg.CheckReachableErrors(exportFuncs); err != nil {
-					return CompiledPackage{}, 0, err
-				}
-				results := make([]*compileResult, len(exportCandidates))
-				for index, candidate := range exportCandidates {
-					name := candidate.function.Name()
-					position := pkg.Root.Fset.Position(candidate.function.Pos())
-					contract := exportLibraryContract(candidate.symbol)
-					contract.kernelBTF = opts.KernelBTF
-					contract.btfLoader = pkgBTFLoader
-					result, err := programCompiler.compile(CompileRequest{
-						Path:           position.Filename,
-						Entry:          name,
-						Contract:       contract,
-						AllowMaps:      true,
-						BuildTags:      opts.BuildTags,
-						IncludeBTF:     true,
-						EnableCORE:     opts.EnableCORE,
-						ImplicitMapBTF: true,
-					})
-					if err != nil {
-						return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
-					}
-					if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
-						return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
-					}
-					results[index] = result
-				}
-				pkgResult.Library = true
-				if split {
-					pkgObjects := 0
-					for index, candidate := range exportCandidates {
-						result := results[index]
-						result.program.License = opts.License
-						result.program.ByteOrder = byteOrder
-						result.program.SectionName = ".text"
-						result.program.Name = candidate.symbol
-						result.program.Type = ebpf.UnspecifiedProgram
-						prog := objectProgram{
-							program:         result.program,
-							contract:        nil,
-							functionSymbols: result.functionSymbols,
-							dataSections:    result.dataSections,
-							includeBTF:      true,
-							coreRelocations: result.coreRelocations,
-							btfTypes:        result.btfTypes,
-							btfSources:      result.btfSources,
-							slogSites:       result.slogSites,
-						}
-						object, err := writeELFPrograms([]objectProgram{prog}, result.maps, result.mapResources, byteOrder, true, compiler.sourcePackagePath)
-						if err != nil {
-							return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, candidate.symbol), err)
-						}
-						singleResults := []*compileResult{result}
-						singlePrograms := []PackageObjectProgram{packageObjectProgram(candidate.symbol, result)}
-						pkgResult.Objects = append(pkgResult.Objects, PackageObject{
-							PackagePath:  pkg.Root.PkgPath,
-							PackageName:  pkg.Root.Name,
-							PackageDir:   pkgDir,
-							IsMainModule: isMainModule,
-							Library:      true,
-							SourceFiles:  uniqueSortedPaths(append([]string(nil), result.sourceFiles...)),
-							Entry:        candidate.symbol,
-							ProgramType:  ebpf.UnspecifiedProgram,
-							Programs:     singlePrograms,
-							Maps:         packageObjectMaps(result.maps, singleResults),
-							Features:     packageObjectFeatures(singleResults, result.maps, len(singlePrograms)),
-							Stdlib:       packageObjectStdlib(singleResults),
-							Object:       object,
-						})
-						pkgObjects++
-					}
-					return pkgResult, pkgObjects, nil
-				}
-
-				programs := make([]objectProgram, 0, len(exportCandidates))
-				mapSpecs := make(map[string]*ebpf.MapSpec)
-				mapResources := make(map[string]mapResource)
-				packagePrograms := make([]PackageObjectProgram, 0, len(exportCandidates))
-				for index, candidate := range exportCandidates {
-					result := results[index]
-					result.program.License = opts.License
-					result.program.ByteOrder = byteOrder
-					result.program.SectionName = ".text"
-					result.program.Name = candidate.symbol
-					result.program.Type = ebpf.UnspecifiedProgram
-					if err := namespaceCompileResult(result, fmt.Sprintf("ruraq_program_%03d_", index)); err != nil {
-						return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: namespace %s.%s", pkg.Root.PkgPath, candidate.symbol), err)
-					}
-					if err := mergeCompileMaps(mapSpecs, mapResources, result.maps, result.mapResources); err != nil {
-						return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: merge maps for %s.%s", pkg.Root.PkgPath, candidate.symbol), err)
-					}
-					programs = append(programs, objectProgram{
-						program:         result.program,
-						contract:        nil,
-						functionSymbols: result.functionSymbols,
-						dataSections:    result.dataSections,
-						includeBTF:      true,
-						coreRelocations: result.coreRelocations,
-						btfTypes:        result.btfTypes,
-						btfSources:      result.btfSources,
-						slogSites:       result.slogSites,
-					})
-					packagePrograms = append(packagePrograms, packageObjectProgram(candidate.symbol, result))
-				}
-				sort.Slice(packagePrograms, func(i, j int) bool {
-					return packagePrograms[i].Entry < packagePrograms[j].Entry
-				})
-				object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, true, compiler.sourcePackagePath)
-				if err != nil {
-					return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
-				}
-				var sourceFiles []string
-				for _, result := range results {
-					sourceFiles = append(sourceFiles, result.sourceFiles...)
-				}
-				item := PackageObject{
-					PackagePath:  pkg.Root.PkgPath,
-					PackageName:  pkg.Root.Name,
-					PackageDir:   pkgDir,
-					IsMainModule: isMainModule,
-					Library:      true,
-					SourceFiles:  uniqueSortedPaths(sourceFiles),
-					Programs:     packagePrograms,
-					Maps:         packageObjectMaps(mapSpecs, results),
-					Features:     packageObjectFeatures(results, mapSpecs, len(packagePrograms)),
-					Stdlib:       packageObjectStdlib(results),
-					Object:       object,
-				}
-				if len(packagePrograms) == 1 {
-					item.Entry = packagePrograms[0].Entry
-					item.ProgramType = ebpf.UnspecifiedProgram
-				}
-				pkgResult.Objects = []PackageObject{item}
-				return pkgResult, 1, nil
-			}
-			entryFuncs := make([]*types.Func, 0, len(candidates))
-			for _, candidate := range candidates {
-				entryFuncs = append(entryFuncs, candidate.function)
-			}
-			if err := pkg.CheckReachableErrors(entryFuncs); err != nil {
-				return CompiledPackage{}, 0, err
-			}
-			if err := validateStructOpsTableSelection(pkg.RootSource(), candidates, entry, split, compiler.sourcePackagePath); err != nil {
-				return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
-			}
-
-			results := make([]*compileResult, len(candidates))
-			sectionErrors := make([]error, len(candidates))
-			packageNeedsBTF := includeBTF
-			for index, candidate := range candidates {
-				name := candidate.function.Name()
-				position := pkg.Root.Fset.Position(candidate.function.Pos())
-				// Resolve before lowering. Package compilation has historically reported
-				// semantic and target errors before section errors.
-				contract, sectionErr := candidate.contract.resolveSection(opts.Section, name)
-				contract.kernelBTF = opts.KernelBTF
-				contract.btfLoader = pkgBTFLoader
-				candidates[index].contract = contract
-				sectionErrors[index] = sectionErr
-				result, err := programCompiler.compile(CompileRequest{
-					Path:           position.Filename,
-					Entry:          name,
-					Contract:       contract,
-					AllowMaps:      true,
-					BuildTags:      opts.BuildTags,
-					IncludeBTF:     includeBTF,
-					EnableCORE:     opts.EnableCORE,
-					ImplicitMapBTF: true,
-				})
-				if err != nil {
-					return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
-				}
-				if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
-					return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
-				}
-				results[index] = result
-				packageNeedsBTF = packageNeedsBTF || result.includeBTF
-			}
-
-			if split {
-				pkgObjects := 0
-				for index, candidate := range candidates {
-					name := candidate.function.Name()
-					result := results[index]
-					if err := sectionErrors[index]; err != nil {
-						return CompiledPackage{}, 0, err
-					}
-					result.program.License = opts.License
-					candidate.contract = result.contract
-					candidate.contract.setELFMetadata(result.program)
-					result.program.ByteOrder = byteOrder
-					prog := objectProgram{
-						program:         result.program,
-						contract:        &result.contract,
-						functionSymbols: result.functionSymbols,
-						dataSections:    result.dataSections,
-						includeBTF:      result.includeBTF,
-						coreRelocations: result.coreRelocations,
-						btfTypes:        result.btfTypes,
-						btfSources:      result.btfSources,
-						structOps:       result.contract.structOps,
-						slogSites:       result.slogSites,
-					}
-					object, err := writeELFPrograms([]objectProgram{prog}, result.maps, result.mapResources, byteOrder, result.includeBTF, compiler.sourcePackagePath)
-					if err != nil {
-						return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, name), err)
-					}
-					singleResults := []*compileResult{result}
-					singlePrograms := []PackageObjectProgram{packageObjectProgram(name, result)}
-					pkgResult.Objects = append(pkgResult.Objects, PackageObject{
-						PackagePath:  pkg.Root.PkgPath,
-						PackageName:  pkg.Root.Name,
-						PackageDir:   pkgDir,
-						IsMainModule: isMainModule,
-						SourceFiles:  uniqueSortedPaths(append([]string(nil), result.sourceFiles...)),
-						Entry:        name,
-						ProgramType:  result.program.Type,
-						Programs:     singlePrograms,
-						Maps:         packageObjectMaps(result.maps, singleResults),
-						Features:     packageObjectFeatures(singleResults, result.maps, len(singlePrograms)),
-						Stdlib:       packageObjectStdlib(singleResults),
-						Object:       object,
-					})
-					pkgObjects++
-				}
-				return pkgResult, pkgObjects, nil
-			}
-
-			if packageNeedsBTF {
-				for index, candidate := range candidates {
-					if results[index].includeBTF {
-						continue
-					}
-					position := pkg.Root.Fset.Position(candidate.function.Pos())
-					result, err := compiler.compile(CompileRequest{
-						Path:           position.Filename,
-						Entry:          candidate.function.Name(),
-						Contract:       candidate.contract,
-						AllowMaps:      true,
-						BuildTags:      opts.BuildTags,
-						IncludeBTF:     true,
-						EnableCORE:     opts.EnableCORE,
-						ImplicitMapBTF: true,
-					})
-					if err != nil {
-						return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile BTF for %s.%s", pkg.Root.PkgPath, candidate.function.Name()), err)
-					}
-					if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
-						return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: compile BTF for %s.%s", pkg.Root.PkgPath, candidate.function.Name()), err)
-					}
-					results[index] = result
-				}
-			}
-
-			programs := make([]objectProgram, 0, len(candidates))
-			mapSpecs := make(map[string]*ebpf.MapSpec)
-			mapResources := make(map[string]mapResource)
-			packagePrograms := make([]PackageObjectProgram, 0, len(candidates))
-			for index, candidate := range candidates {
-				name := candidate.function.Name()
-				result := results[index]
-				if err := sectionErrors[index]; err != nil {
-					return CompiledPackage{}, 0, err
-				}
-				result.program.License = opts.License
-				candidate.contract = result.contract
-				candidate.contract.setELFMetadata(result.program)
-				result.program.ByteOrder = byteOrder
-				if err := namespaceCompileResult(result, fmt.Sprintf("ruraq_program_%03d_", index)); err != nil {
-					return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: namespace %s.%s", pkg.Root.PkgPath, name), err)
-				}
-				if err := mergeCompileMaps(mapSpecs, mapResources, result.maps, result.mapResources); err != nil {
-					return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: merge maps for %s.%s", pkg.Root.PkgPath, name), err)
-				}
-				programs = append(programs, objectProgram{
-					program: result.program, contract: &result.contract, functionSymbols: result.functionSymbols,
-					dataSections: result.dataSections,
-					includeBTF:   result.includeBTF, coreRelocations: result.coreRelocations,
-					btfTypes: result.btfTypes, btfSources: result.btfSources,
-					structOps: result.contract.structOps, slogSites: result.slogSites,
-				})
-				packagePrograms = append(packagePrograms, packageObjectProgram(name, result))
-			}
-			sort.Slice(packagePrograms, func(i, j int) bool {
-				return packagePrograms[i].Entry < packagePrograms[j].Entry
-			})
-			object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, packageNeedsBTF, compiler.sourcePackagePath)
-			if err != nil {
-				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
-			}
-			var sourceFiles []string
-			for _, result := range results {
-				sourceFiles = append(sourceFiles, result.sourceFiles...)
-			}
-			item := PackageObject{
-				PackagePath:  pkg.Root.PkgPath,
-				PackageName:  pkg.Root.Name,
-				PackageDir:   pkgDir,
-				IsMainModule: isMainModule,
-				SourceFiles:  uniqueSortedPaths(sourceFiles),
-				Programs:     packagePrograms,
-				Maps:         packageObjectMaps(mapSpecs, results),
-				Features:     packageObjectFeatures(results, mapSpecs, len(packagePrograms)),
-				Stdlib:       packageObjectStdlib(results),
-				Object:       object,
-			}
-			if len(packagePrograms) == 1 {
-				item.Entry = packagePrograms[0].Entry
-				item.ProgramType = packagePrograms[0].ProgramType
-			}
-			pkgResult.Objects = []PackageObject{item}
-			return pkgResult, 1, nil
-		}()
+	for i, pkg := range loaded {
+		pkgCompiler := compiler
+		if seedChildCache {
+			pkgCompiler = compiler.newScopedPackageCompiler(pkg, opts.BuildTags)
+		}
+		pkgResult, pkgObjects, err := pkgCompiler.compileSingleLoadedPackage(pkg, pkgBTFLoaders[i], entry, split, opts, byteOrder, includeBTF)
+		pkg.ReleaseSSA()
+		if pkgCompiler != compiler {
+			pkgCompiler.ReleaseSSA()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -5125,6 +4841,364 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 		return nil, FormatError("ruraq: entry %q not found in the selected Go packages", entry)
 	}
 	return compiled, nil
+}
+
+func (compiler *Compiler) compileSingleLoadedPackage(pkg *compilePackage, pkgBTFLoader *kernelBTFLoader, entry string, split bool, opts *Options, byteOrder binary.ByteOrder, includeBTF bool) (CompiledPackage, int, error) {
+	if pkg.Root.Types == nil || pkg.Root.TypesInfo == nil || pkg.Root.Fset == nil {
+		return CompiledPackage{}, 0, FormatError("ruraq: package loader returned incomplete type information for %s", pkg.Root.PkgPath)
+	}
+	pkgDir := pkg.Root.Dir
+	if pkgDir == "" {
+		pkgDir = filepath.Dir(pkg.RootSource().FirstFile())
+	}
+	isMainModule := pkg.Root.Module != nil && pkg.Root.Module.Main
+	pkgResult := CompiledPackage{
+		PackagePath:  pkg.Root.PkgPath,
+		PackageName:  pkg.Root.Name,
+		PackageDir:   pkgDir,
+		IsMainModule: isMainModule,
+	}
+	candidates, err := packageEntryFunctions(pkg.RootSource(), entry, opts.Section, compiler.sourcePackagePath)
+	if err != nil {
+		if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
+			return CompiledPackage{}, 0, errPkg
+		}
+		return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
+	}
+	if len(candidates) == 0 {
+		exportCandidates, isExportLib, err := packageExportLibraryFunctions(pkg.RootSource(), entry, compiler.sourcePackagePath)
+		if err != nil {
+			if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
+				return CompiledPackage{}, 0, errPkg
+			}
+			return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
+		}
+		if !isExportLib || len(exportCandidates) == 0 {
+			if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
+				return CompiledPackage{}, 0, errPkg
+			}
+			return pkgResult, 0, nil
+		}
+		if opts.Section != "" && opts.Section != ".text" {
+			return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", FormatError("ruraq: section %q is incompatible with //ruraq:export library package %s", opts.Section, pkg.Root.PkgPath))
+		}
+		exportFuncs := make([]*types.Func, 0, len(exportCandidates))
+		for _, candidate := range exportCandidates {
+			exportFuncs = append(exportFuncs, candidate.function)
+		}
+		if err := pkg.CheckReachableErrors(exportFuncs); err != nil {
+			return CompiledPackage{}, 0, err
+		}
+		results := make([]*compileResult, len(exportCandidates))
+		for index, candidate := range exportCandidates {
+			name := candidate.function.Name()
+			position := pkg.Root.Fset.Position(candidate.function.Pos())
+			contract := exportLibraryContract(candidate.symbol)
+			contract.kernelBTF = opts.KernelBTF
+			contract.btfLoader = pkgBTFLoader
+			result, err := compiler.compile(CompileRequest{
+				Path:           position.Filename,
+				Entry:          name,
+				Contract:       contract,
+				AllowMaps:      true,
+				BuildTags:      opts.BuildTags,
+				IncludeBTF:     true,
+				EnableCORE:     opts.EnableCORE,
+				ImplicitMapBTF: true,
+			})
+			if err != nil {
+				return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
+			}
+			if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
+				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
+			}
+			results[index] = result
+		}
+		pkgResult.Library = true
+		if split {
+			pkgObjects := 0
+			for index, candidate := range exportCandidates {
+				result := results[index]
+				result.program.License = opts.License
+				result.program.ByteOrder = byteOrder
+				result.program.SectionName = ".text"
+				result.program.Name = candidate.symbol
+				result.program.Type = ebpf.UnspecifiedProgram
+				prog := objectProgram{
+					program:         result.program,
+					contract:        nil,
+					functionSymbols: result.functionSymbols,
+					dataSections:    result.dataSections,
+					includeBTF:      true,
+					coreRelocations: result.coreRelocations,
+					btfTypes:        result.btfTypes,
+					btfSources:      result.btfSources,
+					slogSites:       result.slogSites,
+				}
+				object, err := writeELFPrograms([]objectProgram{prog}, result.maps, result.mapResources, byteOrder, true, compiler.sourcePackagePath)
+				if err != nil {
+					return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, candidate.symbol), err)
+				}
+				singleResults := []*compileResult{result}
+				singlePrograms := []PackageObjectProgram{packageObjectProgram(candidate.symbol, result)}
+				pkgResult.Objects = append(pkgResult.Objects, PackageObject{
+					PackagePath:  pkg.Root.PkgPath,
+					PackageName:  pkg.Root.Name,
+					PackageDir:   pkgDir,
+					IsMainModule: isMainModule,
+					Library:      true,
+					SourceFiles:  uniqueSortedPaths(append([]string(nil), result.sourceFiles...)),
+					Entry:        candidate.symbol,
+					ProgramType:  ebpf.UnspecifiedProgram,
+					Programs:     singlePrograms,
+					Maps:         packageObjectMaps(result.maps, singleResults),
+					Features:     packageObjectFeatures(singleResults, result.maps, len(singlePrograms)),
+					Stdlib:       packageObjectStdlib(singleResults),
+					Object:       object,
+				})
+				pkgObjects++
+			}
+			return pkgResult, pkgObjects, nil
+		}
+
+		programs := make([]objectProgram, 0, len(exportCandidates))
+		mapSpecs := make(map[string]*ebpf.MapSpec)
+		mapResources := make(map[string]mapResource)
+		packagePrograms := make([]PackageObjectProgram, 0, len(exportCandidates))
+		for index, candidate := range exportCandidates {
+			result := results[index]
+			result.program.License = opts.License
+			result.program.ByteOrder = byteOrder
+			result.program.SectionName = ".text"
+			result.program.Name = candidate.symbol
+			result.program.Type = ebpf.UnspecifiedProgram
+			if err := namespaceCompileResult(result, fmt.Sprintf("ruraq_program_%03d_", index)); err != nil {
+				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: namespace %s.%s", pkg.Root.PkgPath, candidate.symbol), err)
+			}
+			if err := mergeCompileMaps(mapSpecs, mapResources, result.maps, result.mapResources); err != nil {
+				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: merge maps for %s.%s", pkg.Root.PkgPath, candidate.symbol), err)
+			}
+			programs = append(programs, objectProgram{
+				program:         result.program,
+				contract:        nil,
+				functionSymbols: result.functionSymbols,
+				dataSections:    result.dataSections,
+				includeBTF:      true,
+				coreRelocations: result.coreRelocations,
+				btfTypes:        result.btfTypes,
+				btfSources:      result.btfSources,
+				slogSites:       result.slogSites,
+			})
+			packagePrograms = append(packagePrograms, packageObjectProgram(candidate.symbol, result))
+		}
+		sort.Slice(packagePrograms, func(i, j int) bool {
+			return packagePrograms[i].Entry < packagePrograms[j].Entry
+		})
+		object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, true, compiler.sourcePackagePath)
+		if err != nil {
+			return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
+		}
+		var sourceFiles []string
+		for _, result := range results {
+			sourceFiles = append(sourceFiles, result.sourceFiles...)
+		}
+		item := PackageObject{
+			PackagePath:  pkg.Root.PkgPath,
+			PackageName:  pkg.Root.Name,
+			PackageDir:   pkgDir,
+			IsMainModule: isMainModule,
+			Library:      true,
+			SourceFiles:  uniqueSortedPaths(sourceFiles),
+			Programs:     packagePrograms,
+			Maps:         packageObjectMaps(mapSpecs, results),
+			Features:     packageObjectFeatures(results, mapSpecs, len(packagePrograms)),
+			Stdlib:       packageObjectStdlib(results),
+			Object:       object,
+		}
+		if len(packagePrograms) == 1 {
+			item.Entry = packagePrograms[0].Entry
+			item.ProgramType = ebpf.UnspecifiedProgram
+		}
+		pkgResult.Objects = []PackageObject{item}
+		return pkgResult, 1, nil
+	}
+	entryFuncs := make([]*types.Func, 0, len(candidates))
+	for _, candidate := range candidates {
+		entryFuncs = append(entryFuncs, candidate.function)
+	}
+	if err := pkg.CheckReachableErrors(entryFuncs); err != nil {
+		return CompiledPackage{}, 0, err
+	}
+	if err := validateStructOpsTableSelection(pkg.RootSource(), candidates, entry, split, compiler.sourcePackagePath); err != nil {
+		return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
+	}
+
+	results := make([]*compileResult, len(candidates))
+	sectionErrors := make([]error, len(candidates))
+	packageNeedsBTF := includeBTF
+	for index, candidate := range candidates {
+		name := candidate.function.Name()
+		position := pkg.Root.Fset.Position(candidate.function.Pos())
+		// Resolve before lowering. Package compilation has historically reported
+		// semantic and target errors before section errors.
+		contract, sectionErr := candidate.contract.resolveSection(opts.Section, name)
+		contract.kernelBTF = opts.KernelBTF
+		contract.btfLoader = pkgBTFLoader
+		candidates[index].contract = contract
+		sectionErrors[index] = sectionErr
+		result, err := compiler.compile(CompileRequest{
+			Path:           position.Filename,
+			Entry:          name,
+			Contract:       contract,
+			AllowMaps:      true,
+			BuildTags:      opts.BuildTags,
+			IncludeBTF:     includeBTF,
+			EnableCORE:     opts.EnableCORE,
+			ImplicitMapBTF: true,
+		})
+		if err != nil {
+			return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
+		}
+		if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
+			return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
+		}
+		results[index] = result
+		packageNeedsBTF = packageNeedsBTF || result.includeBTF
+	}
+
+	if split {
+		pkgObjects := 0
+		for index, candidate := range candidates {
+			name := candidate.function.Name()
+			result := results[index]
+			if err := sectionErrors[index]; err != nil {
+				return CompiledPackage{}, 0, err
+			}
+			result.program.License = opts.License
+			candidate.contract = result.contract
+			candidate.contract.setELFMetadata(result.program)
+			result.program.ByteOrder = byteOrder
+			prog := objectProgram{
+				program:         result.program,
+				contract:        &result.contract,
+				functionSymbols: result.functionSymbols,
+				dataSections:    result.dataSections,
+				includeBTF:      result.includeBTF,
+				coreRelocations: result.coreRelocations,
+				btfTypes:        result.btfTypes,
+				btfSources:      result.btfSources,
+				structOps:       result.contract.structOps,
+				slogSites:       result.slogSites,
+			}
+			object, err := writeELFPrograms([]objectProgram{prog}, result.maps, result.mapResources, byteOrder, result.includeBTF, compiler.sourcePackagePath)
+			if err != nil {
+				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, name), err)
+			}
+			singleResults := []*compileResult{result}
+			singlePrograms := []PackageObjectProgram{packageObjectProgram(name, result)}
+			pkgResult.Objects = append(pkgResult.Objects, PackageObject{
+				PackagePath:  pkg.Root.PkgPath,
+				PackageName:  pkg.Root.Name,
+				PackageDir:   pkgDir,
+				IsMainModule: isMainModule,
+				SourceFiles:  uniqueSortedPaths(append([]string(nil), result.sourceFiles...)),
+				Entry:        name,
+				ProgramType:  result.program.Type,
+				Programs:     singlePrograms,
+				Maps:         packageObjectMaps(result.maps, singleResults),
+				Features:     packageObjectFeatures(singleResults, result.maps, len(singlePrograms)),
+				Stdlib:       packageObjectStdlib(singleResults),
+				Object:       object,
+			})
+			pkgObjects++
+		}
+		return pkgResult, pkgObjects, nil
+	}
+
+	if packageNeedsBTF {
+		for index, candidate := range candidates {
+			if results[index].includeBTF {
+				continue
+			}
+			position := pkg.Root.Fset.Position(candidate.function.Pos())
+			result, err := compiler.compile(CompileRequest{
+				Path:           position.Filename,
+				Entry:          candidate.function.Name(),
+				Contract:       candidate.contract,
+				AllowMaps:      true,
+				BuildTags:      opts.BuildTags,
+				IncludeBTF:     true,
+				EnableCORE:     opts.EnableCORE,
+				ImplicitMapBTF: true,
+			})
+			if err != nil {
+				return CompiledPackage{}, 0, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile BTF for %s.%s", pkg.Root.PkgPath, candidate.function.Name()), err)
+			}
+			if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
+				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: compile BTF for %s.%s", pkg.Root.PkgPath, candidate.function.Name()), err)
+			}
+			results[index] = result
+		}
+	}
+
+	programs := make([]objectProgram, 0, len(candidates))
+	mapSpecs := make(map[string]*ebpf.MapSpec)
+	mapResources := make(map[string]mapResource)
+	packagePrograms := make([]PackageObjectProgram, 0, len(candidates))
+	for index, candidate := range candidates {
+		name := candidate.function.Name()
+		result := results[index]
+		if err := sectionErrors[index]; err != nil {
+			return CompiledPackage{}, 0, err
+		}
+		result.program.License = opts.License
+		candidate.contract = result.contract
+		candidate.contract.setELFMetadata(result.program)
+		result.program.ByteOrder = byteOrder
+		if err := namespaceCompileResult(result, fmt.Sprintf("ruraq_program_%03d_", index)); err != nil {
+			return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: namespace %s.%s", pkg.Root.PkgPath, name), err)
+		}
+		if err := mergeCompileMaps(mapSpecs, mapResources, result.maps, result.mapResources); err != nil {
+			return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: merge maps for %s.%s", pkg.Root.PkgPath, name), err)
+		}
+		programs = append(programs, objectProgram{
+			program: result.program, contract: &result.contract, functionSymbols: result.functionSymbols,
+			dataSections: result.dataSections,
+			includeBTF:   result.includeBTF, coreRelocations: result.coreRelocations,
+			btfTypes: result.btfTypes, btfSources: result.btfSources,
+			structOps: result.contract.structOps, slogSites: result.slogSites,
+		})
+		packagePrograms = append(packagePrograms, packageObjectProgram(name, result))
+	}
+	sort.Slice(packagePrograms, func(i, j int) bool {
+		return packagePrograms[i].Entry < packagePrograms[j].Entry
+	})
+	object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, packageNeedsBTF, compiler.sourcePackagePath)
+	if err != nil {
+		return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
+	}
+	var sourceFiles []string
+	for _, result := range results {
+		sourceFiles = append(sourceFiles, result.sourceFiles...)
+	}
+	item := PackageObject{
+		PackagePath:  pkg.Root.PkgPath,
+		PackageName:  pkg.Root.Name,
+		PackageDir:   pkgDir,
+		IsMainModule: isMainModule,
+		SourceFiles:  uniqueSortedPaths(sourceFiles),
+		Programs:     packagePrograms,
+		Maps:         packageObjectMaps(mapSpecs, results),
+		Features:     packageObjectFeatures(results, mapSpecs, len(packagePrograms)),
+		Stdlib:       packageObjectStdlib(results),
+		Object:       object,
+	}
+	if len(packagePrograms) == 1 {
+		item.Entry = packagePrograms[0].Entry
+		item.ProgramType = packagePrograms[0].ProgramType
+	}
+	pkgResult.Objects = []PackageObject{item}
+	return pkgResult, 1, nil
 }
 
 func packageObjectProgram(entry string, result *compileResult) PackageObjectProgram {
@@ -7612,7 +7686,7 @@ func init() {
 		IsReadOnlyStringMapGlobalType:             loader.IsReadOnlyStringMapGlobalType,
 		RodataStringMapModifiedIR:                 loader.RodataStringMapModifiedIR,
 		SentinelErrorCodeObject:                   loader.SentinelErrorCodeObject,
-		ProgramContracts:              programContractViews,
+		ProgramContracts:                          programContractViews,
 		AcceptsResult: func(contract mir.ContractView, result types.Type, path string) bool {
 			raw, _ := contract.Raw.(programContract)
 			return raw.acceptsResult(result, path)
@@ -7774,21 +7848,7 @@ func init() {
 			if pkg == nil {
 				return nil, nil
 			}
-			sp := &sourcePackage{
-				Package: &packages.Package{
-					PkgPath:    pkg.PkgPath,
-					Name:       pkg.Name,
-					Dir:        pkg.Dir,
-					GoFiles:    pkg.GoFiles,
-					Fset:       pkg.Fset,
-					Syntax:     pkg.Syntax,
-					Types:      pkg.Types,
-					TypesInfo:  pkg.TypesInfo,
-					TypesSizes: pkg.TypesSizes,
-				},
-				Root: pkg.Root,
-			}
-			return collectPackageMapDirectives(sp, ruraqPackagePath)
+			return collectPackageMapDirectives(loader.NewSyntheticSourcePackage(pkg), ruraqPackagePath)
 		},
 	})
 }

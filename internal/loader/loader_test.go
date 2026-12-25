@@ -1397,3 +1397,267 @@ func Compute(x uint32) uint32 { return dep.Shared(x) }
 		}
 	}
 }
+
+func TestResolveToolchainEnv(t *testing.T) {
+	t.Run("explicit_goroot_version_file", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeRoot, "VERSION"), []byte("go1.99.3\ntime 2026-01-01T00:00:00Z\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOROOT", fakeRoot)
+		t.Setenv("PATH", "")
+
+		got, err := ResolveToolchainEnv(fakeRoot)
+		if err != nil {
+			t.Fatalf("ResolveToolchainEnv failed: %v", err)
+		}
+		if got.GOROOT != filepath.Clean(fakeRoot) {
+			t.Errorf("GOROOT = %q, want %q", got.GOROOT, filepath.Clean(fakeRoot))
+		}
+		if got.GoVersion != "go1.99.3" {
+			t.Errorf("GoVersion = %q, want %q", got.GoVersion, "go1.99.3")
+		}
+		// Second call hits the memoized entry.
+		got2, err := ResolveToolchainEnv(fakeRoot)
+		if err != nil {
+			t.Fatalf("second ResolveToolchainEnv failed: %v", err)
+		}
+		if got2 != got {
+			t.Errorf("memoized result = %+v, want %+v", got2, got)
+		}
+	})
+
+	t.Run("path_symlink_without_exec", func(t *testing.T) {
+		base := t.TempDir()
+		fakeRoot := filepath.Join(base, "toolchain")
+		if err := os.MkdirAll(filepath.Join(fakeRoot, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(fakeRoot, "src", "runtime"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fakeRoot, "VERSION"), []byte("go1.88.1\ntime 2026-06-01T00:00:00Z\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Write a non-executable-format placeholder with +x mode to prove
+		// ResolveToolchainEnv inspects the filesystem without executing go.
+		realGo := filepath.Join(fakeRoot, "bin", "go")
+		if err := os.WriteFile(realGo, []byte("not-a-real-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pathBinDir := filepath.Join(base, "usr-bin")
+		if err := os.MkdirAll(pathBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkGo := filepath.Join(pathBinDir, "go")
+		if err := os.Symlink(realGo, linkGo); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("GOROOT", "")
+		t.Setenv("PATH", pathBinDir)
+
+		got, err := ResolveToolchainEnv(base)
+		if err != nil {
+			t.Fatalf("ResolveToolchainEnv via PATH symlink failed: %v", err)
+		}
+		wantRoot, err := filepath.EvalSymlinks(fakeRoot)
+		if err != nil {
+			wantRoot = fakeRoot
+		}
+		if got.GOROOT != filepath.Clean(wantRoot) {
+			t.Errorf("GOROOT = %q, want %q", got.GOROOT, filepath.Clean(wantRoot))
+		}
+		if got.GoVersion != "go1.88.1" {
+			t.Errorf("GoVersion = %q, want %q", got.GoVersion, "go1.88.1")
+		}
+	})
+
+	t.Run("missing_version_falls_back_to_runtime", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		t.Setenv("GOROOT", fakeRoot)
+		t.Setenv("PATH", "")
+
+		got, err := ResolveToolchainEnv(fakeRoot)
+		if err != nil {
+			t.Fatalf("ResolveToolchainEnv without VERSION failed: %v", err)
+		}
+		if got.GOROOT != filepath.Clean(fakeRoot) {
+			t.Errorf("GOROOT = %q, want %q", got.GOROOT, filepath.Clean(fakeRoot))
+		}
+		if got.GoVersion == "" {
+			t.Errorf("GoVersion is empty, want runtime fallback")
+		}
+	})
+}
+
+func TestDiscoverAndLoadClosurePackages(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"go.mod": `module example.com/twostage
+
+go 1.24
+`,
+		"dep/dep.go": `package dep
+
+import "encoding/binary"
+
+func ReadU32(b []byte) uint32 {
+	if len(b) < 4 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(b)
+}
+`,
+		"pkga/pkga.go": `package pkga
+
+import "example.com/twostage/dep"
+
+//ruraq:export
+func EvalA(b []byte) uint32 { return dep.ReadU32(b) + 1 }
+`,
+		"pkga/zbpf.go": `package pkga
+
+import "fmt"
+
+func GeneratedStub() string { return fmt.Sprint("generated") }
+`,
+		"pkgb/pkgb.go": `package pkgb
+
+import "example.com/twostage/dep"
+
+//ruraq:export
+func EvalB(b []byte) uint32 { return dep.ReadU32(b) + 2 }
+`,
+	})
+
+	zbpfPath := filepath.Join(dir, "pkga", "zbpf.go")
+	overlay := map[string][]byte{
+		zbpfPath: []byte("package pkga\n"),
+	}
+
+	cache := NewPackageCache("ruraq.dev")
+
+	// Phase 1: lightweight discovery without NeedDeps or NeedExportFile.
+	discovered, err := cache.DiscoverPackages(dir, []string{"./..."}, nil, overlay)
+	if err != nil {
+		t.Fatalf("DiscoverPackages failed: %v", err)
+	}
+	if got := cache.PackageLoadCount(); got != 1 {
+		t.Fatalf("PackageLoadCount after DiscoverPackages = %d, want 1", got)
+	}
+	discByPath := make(map[string]*DiscoveredPackage, len(discovered))
+	for _, dp := range discovered {
+		discByPath[dp.ImportPath] = dp
+		if dp.ExportFile != "" {
+			t.Errorf("DiscoverPackages(%s) populated ExportFile %q, want empty", dp.ImportPath, dp.ExportFile)
+		}
+		if dp.HasErrors {
+			t.Errorf("DiscoverPackages(%s) unexpected error: %s", dp.ImportPath, dp.ErrorMsg)
+		}
+		if dp.Standard {
+			t.Errorf("DiscoverPackages(%s) Standard = true, want false", dp.ImportPath)
+		}
+		if dp.Module == nil || !dp.Module.Main {
+			t.Errorf("DiscoverPackages(%s) Module = %+v, want Main=true", dp.ImportPath, dp.Module)
+		}
+	}
+	pkgADisc := discByPath["example.com/twostage/pkga"]
+	if pkgADisc == nil {
+		t.Fatalf("missing pkga in DiscoverPackages output: %v", discByPath)
+	}
+	if slices.Contains(pkgADisc.Imports, "fmt") {
+		t.Errorf("zbpf.go overlay failed to hide fmt import from pkga: imports=%v", pkgADisc.Imports)
+	}
+	if !slices.Contains(pkgADisc.Imports, "example.com/twostage/dep") {
+		t.Errorf("pkga missing expected dep import: imports=%v", pkgADisc.Imports)
+	}
+
+	// Phase 2: closure load with NeedDeps + NeedExportFile, without typechecking.
+	closure, err := cache.LoadClosurePackages(dir, []string{"./pkga", "./pkgb"}, nil, overlay)
+	if err != nil {
+		t.Fatalf("LoadClosurePackages failed: %v", err)
+	}
+	if got := cache.PackageLoadCount(); got != 2 {
+		t.Fatalf("PackageLoadCount after LoadClosurePackages = %d, want 2", got)
+	}
+	if len(closure.Roots()) != 2 {
+		t.Fatalf("len(closure.Roots()) = %d, want 2", len(closure.Roots()))
+	}
+	binPkg := closure.PackageByPath("encoding/binary")
+	if binPkg == nil {
+		t.Fatalf("closure missing transitive stdlib dependency encoding/binary")
+	}
+	if !binPkg.Standard || !binPkg.DepOnly {
+		t.Errorf("encoding/binary Standard=%v DepOnly=%v, want true/true", binPkg.Standard, binPkg.DepOnly)
+	}
+	if binPkg.ExportFile == "" {
+		t.Errorf("encoding/binary ExportFile is empty in closure load")
+	}
+	aClosure, ok := closure.ClosureFor("example.com/twostage/pkga")
+	if !ok {
+		t.Fatalf("ClosureFor(pkga) returned false")
+	}
+	var sawRootA, sawDep, sawBin bool
+	for _, p := range aClosure {
+		switch p.ImportPath {
+		case "example.com/twostage/pkga":
+			sawRootA = !p.DepOnly
+		case "example.com/twostage/dep":
+			sawDep = p.DepOnly
+		case "encoding/binary":
+			sawBin = p.DepOnly
+		}
+	}
+	if !sawRootA || !sawDep || !sawBin {
+		t.Errorf("ClosureFor(pkga) missing expected entries: rootA=%v dep=%v binary=%v", sawRootA, sawDep, sawBin)
+	}
+	for _, raw := range closure.rawRoots {
+		if raw.Types != nil || len(raw.Syntax) != 0 {
+			t.Errorf("raw closure root %s should not be typechecked before MaterializeClosureSubset", raw.PkgPath)
+		}
+	}
+
+	// Materialize only pkga; pkgb remains un-typechecked and 0 extra loads happen.
+	pkgADir := filepath.Join(dir, "pkga")
+	compiledA, err := cache.MaterializeClosureSubset(closure, map[string]bool{pkgADir: true}, nil)
+	if err != nil {
+		t.Fatalf("MaterializeClosureSubset(pkga) failed: %v", err)
+	}
+	if got := cache.PackageLoadCount(); got != 2 {
+		t.Fatalf("PackageLoadCount after MaterializeClosureSubset = %d, want 2 (0 extra loads)", got)
+	}
+	if len(compiledA) != 1 || compiledA[0].Root.PkgPath != "example.com/twostage/pkga" {
+		t.Fatalf("MaterializeClosureSubset(pkga) = %+v, want single pkga", compiledA)
+	}
+	if compiledA[0].Root.Types == nil || compiledA[0].Root.Types.Scope().Lookup("EvalA") == nil {
+		t.Fatalf("pkga was not typechecked cleanly")
+	}
+	if compiledA[0].Root.Types.Scope().Lookup("GeneratedStub") != nil {
+		t.Fatalf("zbpf.go overlay was not preserved during MaterializeClosureSubset")
+	}
+
+	// Verify pkgb has not been typechecked yet.
+	for _, raw := range closure.rawRoots {
+		if raw.PkgPath == "example.com/twostage/pkgb" && raw.Types != nil {
+			t.Fatalf("pkgb should not be typechecked when only pkga was materialized")
+		}
+	}
+
+	// Materialize pkgb in a second subset call and verify shared dep identity + 0 extra loads.
+	compiledB, err := cache.MaterializeClosureSubset(closure, map[string]bool{"example.com/twostage/pkgb": true}, nil)
+	if err != nil {
+		t.Fatalf("MaterializeClosureSubset(pkgb) failed: %v", err)
+	}
+	if got := cache.PackageLoadCount(); got != 2 {
+		t.Fatalf("PackageLoadCount after second MaterializeClosureSubset = %d, want 2", got)
+	}
+	if len(compiledB) != 1 || compiledB[0].Root.Types == nil || compiledB[0].Root.Types.Scope().Lookup("EvalB") == nil {
+		t.Fatalf("pkgb was not typechecked cleanly")
+	}
+	depFromA := compiledA[0].Root.Imports["example.com/twostage/dep"].Types
+	depFromB := compiledB[0].Root.Imports["example.com/twostage/dep"].Types
+	if depFromA == nil || depFromA != depFromB {
+		t.Fatalf("shared dep *types.Package diverged across subset materializations: %p vs %p", depFromA, depFromB)
+	}
+}
