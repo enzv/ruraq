@@ -1371,11 +1371,38 @@ func estimateFunctionStackIR(fn *mir.Func, sizes types.Sizes) int {
 	}
 	total := 32 // callee-saved / ABI frame headroom
 	for _, blk := range fn.Blocks {
+		total += len(blk.Instructions) * 2 // conservative spill headroom
 		for _, inst := range blk.Instructions {
-			if inst.Operation == mir.OpAlloc && inst.Type != nil {
-				if ptr, ok := types.Unalias(inst.Type).Underlying().(*types.Pointer); ok {
-					sz := int(sizes.Sizeof(ptr.Elem()))
-					if sz > 0 {
+			switch inst.Operation {
+			case mir.OpAlloc:
+				if inst.Type != nil {
+					if ptr, ok := types.Unalias(inst.Type).Underlying().(*types.Pointer); ok {
+						if sz := int(sizes.Sizeof(ptr.Elem())); sz > 0 {
+							total += alignTo(sz, 8)
+						}
+					}
+				}
+			case mir.OpLookup, mir.OpMapUpdate:
+				if len(inst.Args) >= 1 {
+					if mv := fn.Value(inst.Args[0]); mv != nil && mv.Type != nil {
+						if mt, ok := types.Unalias(mv.Type).Underlying().(*types.Map); ok {
+							total += alignTo(int(sizes.Sizeof(mt.Key())), 8) + alignTo(int(sizes.Sizeof(mt.Elem())), 8)
+						}
+					}
+				}
+			case mir.OpSelect:
+				if inst.Select != nil {
+					for _, st := range inst.Select.States {
+						if ch := fn.Value(st.Chan); ch != nil && ch.Type != nil {
+							if ct, ok := types.Unalias(ch.Type).Underlying().(*types.Chan); ok {
+								total += alignTo(int(sizes.Sizeof(ct.Elem())), 8)
+							}
+						}
+					}
+				}
+			case mir.OpCall:
+				if inst.Type != nil {
+					if sz := int(sizes.Sizeof(inst.Type)); sz > 8 {
 						total += alignTo(sz, 8)
 					}
 				}
@@ -1396,8 +1423,30 @@ func functionIRInsnCount(fn *mir.Func) int {
 	return n
 }
 
+func maxOtherCalleeStackIR(caller, skip *mir.Func, sizes types.Sizes) int {
+	if caller == nil {
+		return 0
+	}
+	maxStack := 0
+	for _, blk := range caller.Blocks {
+		for _, inst := range blk.Instructions {
+			if inst.Operation != mir.OpCall || inst.Call == nil || inst.Call.StaticCallee == nil {
+				continue
+			}
+			other := inst.Call.StaticCallee
+			if other == caller || other == skip {
+				continue
+			}
+			if s := estimateFunctionStackIR(other, sizes); s > maxStack {
+				maxStack = s
+			}
+		}
+	}
+	return maxStack
+}
+
 // canInlineCalleeIR decides whether callee is eligible for inlining into
-// caller under size, recursion, and 384-byte combined stack budgets.
+// caller under size, recursion, and combined-stack budgets.
 func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, callSiteCount int, recursive bool, sizes types.Sizes, hooks InlineHooks) bool {
 	if caller == nil || callee == nil || caller == callee || recursive {
 		return false
@@ -1436,7 +1485,11 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 	} else if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
 		return false
 	}
-	return estimateFunctionStackIR(caller, sizes)+estimateFunctionStackIR(callee, sizes) <= 384
+	budget := 384
+	if caller.PkgPath == callee.PkgPath {
+		budget -= maxOtherCalleeStackIR(caller, callee, sizes)
+	}
+	return estimateFunctionStackIR(caller, sizes)+estimateFunctionStackIR(callee, sizes) <= budget
 }
 
 // isMicroInlineCalleeIR reports whether callee is an empty function or tiny

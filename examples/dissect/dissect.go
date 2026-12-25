@@ -55,8 +55,6 @@ var (
 // trimL7Tag strips leading and trailing ASCII whitespace from a packed L7 flow
 // tag (high byte = length 1..7, low 7 bytes = payload) using
 // net/textproto.TrimString.
-//
-//go:noinline
 func trimL7Tag(packed uint64) uint64 {
 	var in [8]byte
 	binary.BigEndian.PutUint64(in[:], packed)
@@ -73,8 +71,6 @@ func trimL7Tag(packed uint64) uint64 {
 // checkL7UTF8 verifies that a trimmed L7 flow tag starts on a UTF-8 rune
 // boundary (RuneStart), decodes a valid non-replacement leading rune
 // (DecodeRuneInString + ValidRune), and contains no illegal UTF-8 bytes.
-//
-//go:noinline
 func checkL7UTF8(packed uint64) bool {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], packed)
@@ -102,8 +98,6 @@ func checkL7UTF8(packed uint64) bool {
 
 // countL7Runes counts UTF-8 runes in a trimmed L7 flow tag using
 // unicode/utf8.RuneCountInString.
-//
-//go:noinline
 func countL7Runes(packed uint64) int {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], packed)
@@ -131,7 +125,6 @@ func validateL7Label(raw [l7LabelLen]byte) (int, bool) {
 	return runes, true
 }
 
-//go:noinline
 func readL7Tag(pkt []byte, ethType, l3Off uint16) uint64 {
 	var buf [8]byte
 	buf[0] = l7LabelLen
@@ -175,7 +168,6 @@ func readL7Tag(pkt []byte, ethType, l3Off uint16) uint64 {
 	return 0
 }
 
-//go:noinline
 func decapOuter(pkt []byte) uint64 {
 	if len(pkt) < ethHeaderLen {
 		return 0
@@ -245,7 +237,6 @@ type ipv6Flow struct {
 	dstPort uint16
 }
 
-//go:noinline
 func parseIPv4At(pkt []byte, l3Off uint16) (flow ipv4Flow, ok bool) {
 	var hdr [ipv4MinLen + 4]byte
 	switch l3Off {
@@ -293,7 +284,6 @@ func parseIPv4At(pkt []byte, l3Off uint16) (flow ipv4Flow, ok bool) {
 	return flow, true
 }
 
-//go:noinline
 func parseIPv6At(pkt []byte, l3Off uint16) (flow ipv6Flow, ok bool) {
 	var hdr [ipv6HeaderLen + 4]byte
 	switch l3Off {

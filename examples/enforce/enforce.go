@@ -71,7 +71,6 @@ var (
 	shaH [1]shaState
 )
 
-//go:noinline
 func classifyHeader(hdr *[64]byte, n int) uint8 {
 	if n >= 4 &&
 		hdr[0] == elfMagic[0] && hdr[1] == elfMagic[1] &&
@@ -95,7 +94,6 @@ var sha256K = [64]uint32{
 	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 }
 
-//go:noinline
 func hashInitBlock(hdr *[64]byte) {
 	hs := &shaH[0]
 	hs.H[0] = 0x6a09e667
@@ -112,7 +110,6 @@ func hashInitBlock(hdr *[64]byte) {
 	}
 }
 
-//go:noinline
 func hashPadBlock() {
 	w := &shaW[0]
 	for i := range 16 {
@@ -122,7 +119,6 @@ func hashPadBlock() {
 	w.W[15] = 64 * 8
 }
 
-//go:noinline
 func hashCompressBlock() {
 	w := &shaW[0]
 	hs := &shaH[0]
@@ -178,7 +174,6 @@ func hashCompressBlock() {
 	hs.H[7] += h
 }
 
-//go:noinline
 func hashWriteDigest(hdr *[64]byte) {
 	hs := &shaH[0]
 	for i := range 8 {
@@ -210,12 +205,10 @@ func checkMmapPolicy(addr uint64, tier uint8) uint8 {
 	return 0
 }
 
-//go:noinline
 func captureCurrentComm() {
 	alertScratch[0].Comm, _ = ruraq.CurrentTask().Comm()
 }
 
-//go:noinline
 func lowerAlertComm() int {
 	comm := &alertScratch[0].Comm
 	n := 0
@@ -232,7 +225,6 @@ func lowerAlertComm() int {
 	return n
 }
 
-//go:noinline
 func trimAlertCommSuffix(n int) {
 	comm := &alertScratch[0].Comm
 	if n < 0 {
@@ -256,14 +248,13 @@ func normalizeAlertComm() {
 	trimAlertCommSuffix(n)
 }
 
-//go:noinline
 func lookupExecPolicy(hdr *[64]byte) uint8 {
-	var digest [32]byte
+	ev := &alertScratch[0]
 	for i := range 32 {
-		digest[i] = hdr[i]
+		ev.Digest[i] = hdr[i]
 	}
-	tier := digestPolicy[digest]
-	if commTier := commPolicy[alertScratch[0].Comm]; commTier > tier {
+	tier := digestPolicy[ev.Digest]
+	if commTier := commPolicy[ev.Comm]; commTier > tier {
 		tier = commTier
 	}
 	if tier != policyDeny {
@@ -274,12 +265,10 @@ func lookupExecPolicy(hdr *[64]byte) uint8 {
 	return tier
 }
 
-//go:noinline
 func lookupCommPolicy() uint8 {
 	return commPolicy[alertScratch[0].Comm]
 }
 
-//go:noinline
 func stageExecAlert(kind uint8, hdr *[64]byte) {
 	ev := &alertScratch[0]
 	ev.Addr = 0
@@ -291,7 +280,6 @@ func stageExecAlert(kind uint8, hdr *[64]byte) {
 	}
 }
 
-//go:noinline
 func stageMmapAlert(addr uint64, reason uint8) {
 	ev := &alertScratch[0]
 	ev.Addr = addr
@@ -303,7 +291,6 @@ func stageMmapAlert(addr uint64, reason uint8) {
 	}
 }
 
-//go:noinline
 func flushAlert() {
 	select {
 	case alerts <- alertScratch[0]:
@@ -324,7 +311,7 @@ func VerifyBinary(bprm *ruraq.BinaryParameters, prev int32) error {
 	kind := classifyHeader(&hdr, n)
 	hashHeader(&hdr)
 	captureCurrentComm()
-	normalizeAlertComm()
+	trimAlertCommSuffix(lowerAlertComm())
 	if lookupExecPolicy(&hdr) == policyDeny {
 		stageExecAlert(kind, &hdr)
 		flushAlert()
