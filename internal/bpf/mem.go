@@ -19,7 +19,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
-
 )
 
 type localStorage struct {
@@ -1879,15 +1878,13 @@ func rememberPointerFactAfterIR(definition *InstructionIR, id ValueID, pointer p
 			if !ok {
 				continue
 			}
-			changed := false
 			for valueID, fact := range known {
 				value := function.Value(valueID)
 				if value == nil || value.Def == instruction || value.Def != nil && !instructionDominatedByIR(value.Def, instruction) ||
 					state.InvalidMemory[fact.Allocation] {
 					continue
 				}
-				state.Pointers[valueID] = fact
-				state.NonNil[valueID] = true
+				analysis.RecordBeforePointerFactIR(instruction, valueID, fact, true)
 				if instruction.Operation == IROpUnOp && instruction.Token == token.MUL && len(instruction.Args) == 1 &&
 					instruction.Args[0] == valueID && analysis.Sizes != nil {
 					accessSize := analysis.Sizes.Sizeof(instruction.Type)
@@ -1897,10 +1894,6 @@ func rememberPointerFactAfterIR(definition *InstructionIR, id ValueID, pointer p
 						analysis.SafeDereferencesIR[instruction] = true
 					}
 				}
-				changed = true
-			}
-			if changed {
-				analysis.StateBeforeIR[instruction] = state
 			}
 		}
 	}
@@ -2130,7 +2123,7 @@ func evalSliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Ins
 		if observedRange.Min != nil && observedRange.Max != nil {
 			bounded := intersectRange(observedRange, proof.Length)
 			if bounded.Min != nil && bounded.Max != nil && state.NonZero[observed.ID] && bounded.Min.Sign() == 0 {
-				bounded.Min.SetInt64(1)
+				bounded.Min = big.NewInt(1)
 			}
 			if bounded.Min != nil && bounded.Max != nil && bounded.Min.Cmp(bounded.Max) <= 0 {
 				return bounded
@@ -8170,7 +8163,6 @@ func (l *stringLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, e
 	return false, nil
 }
 
-
 const (
 	minRodataTableBytes = 16
 )
@@ -8890,8 +8882,6 @@ func isConstantFoldedStringIndex(instruction *InstructionIR, function *FunctionI
 	return idx >= 0 && idx < int64(len(literal))
 }
 
-
-
 func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]bool, rodata *rodataBuilder) (map[string]uint32, error) {
 	literals := make(map[string]struct{})
 	if module != nil {
@@ -8932,4 +8922,3 @@ func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]boo
 	}
 	return offsets, nil
 }
-

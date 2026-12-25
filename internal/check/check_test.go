@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/analysis"
@@ -1169,14 +1170,18 @@ func TestCloneFlowStateIRPresizeAndNilMapSafety(t *testing.T) {
 		t.Fatalf("cloneFlowStateIR(empty) allocs = %v, want 0", allocs)
 	}
 
-	// snapshotFlowStateIR must leave optional maps nil while keeping Pointers and NonNil writable.
-	snap := snapshotFlowStateIR(empty)
-	if snap.Ranges != nil || snap.Orders != nil || snap.NonZero != nil || snap.Memory != nil ||
-		snap.NonZeroMemory != nil || snap.InvalidMemory != nil {
-		t.Fatalf("snapshotFlowStateIR(empty) allocated unexpected optional maps: %+v", snap)
+	// snapshotFlowStateIR must leave all nil maps nil and share without allocating.
+	snap := snapshotFlowStateIR(&empty)
+	if snap.Ranges != nil || snap.Orders != nil || snap.NonZero != nil || snap.Pointers != nil ||
+		snap.NonNil != nil || snap.Memory != nil || snap.NonZeroMemory != nil || snap.InvalidMemory != nil {
+		t.Fatalf("snapshotFlowStateIR(empty) allocated unexpected non-nil maps: %+v", snap)
 	}
-	if snap.Pointers == nil || snap.NonNil == nil {
-		t.Fatalf("snapshotFlowStateIR(empty) must initialize Pointers and NonNil for downstream writes")
+	if snap.Shared != mir.FlowShareAll || empty.Shared != mir.FlowShareAll {
+		t.Fatalf("snapshotFlowStateIR(empty) shared bits = (snap:%#x, empty:%#x), want (%#x, %#x)",
+			snap.Shared, empty.Shared, mir.FlowShareAll, mir.FlowShareAll)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = snapshotFlowStateIR(&empty) }); allocs != 0 {
+		t.Fatalf("snapshotFlowStateIR(empty) allocs = %v, want 0", allocs)
 	}
 
 	// Mutating a cloned nil-map state via every flow mutator must lazily initialize without panicking.
@@ -1202,5 +1207,254 @@ func TestCloneFlowStateIRPresizeAndNilMapSafety(t *testing.T) {
 	}
 	if !equalFlowStateIR(cloned, cloneFlowStateIR(cloned)) {
 		t.Fatalf("equalFlowStateIR(cloned, cloneFlowStateIR(cloned)) = false, want true")
+	}
+}
+
+func TestFlowStateCOWSnapshotInvariance(t *testing.T) {
+	fn := &mir.Func{Name: "FlowCOW", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+	blk := &mir.Block{Function: fn, Index: 0}
+	fn.Blocks = []*mir.Block{blk}
+
+	addParam := func(typ types.Type) *mir.Value {
+		id := mir.ValueID(len(fn.Values))
+		val := &mir.Value{ID: id, Kind: mir.ValParam, Type: typ, Function: fn}
+		fn.Values = append(fn.Values, val)
+		return val
+	}
+
+	v1 := addParam(types.Typ[types.Int64])
+	v2 := addParam(types.Typ[types.Int64])
+	v3 := addParam(types.Typ[types.Int64])
+
+	ptrFact1 := pointerFactIR{Kind: pointerStack, Allocation: v1.ID, Offset: exactRange(big.NewInt(0)), Extent: 8, AllocationExtent: 16}
+	ptrFact2 := pointerFactIR{Kind: pointerStack, Allocation: v2.ID, Offset: exactRange(big.NewInt(8)), Extent: 8, AllocationExtent: 16}
+	loc1 := memoryLocationIR{Allocation: v1.ID, Offset: 0, Size: 8, Typ: types.Typ[types.Int64]}
+	loc2 := memoryLocationIR{Allocation: v2.ID, Offset: 8, Size: 8, Typ: types.Typ[types.Int64]}
+	ord1 := valueOrderIR{Left: v1.ID, Right: v2.ID}
+	ord2 := valueOrderIR{Left: v2.ID, Right: v3.ID}
+
+	state := flowStateIR{Function: fn}
+	setRangeIR(&state, v1, integerRange{Min: big.NewInt(1), Max: big.NewInt(10)})
+	setFlowOrderIR(&state, ord1)
+	setFlowNonZeroIR(&state, v1.ID)
+	setFlowPointerIR(&state, v1.ID, ptrFact1)
+	setFlowNonNilIR(&state, v1.ID)
+	setFlowMemoryIR(&state, loc1, exactRange(big.NewInt(42)))
+	setFlowNonZeroMemoryIR(&state, loc1)
+	setFlowInvalidMemoryIR(&state, v1.ID)
+
+	// snapshotFlowStateIR on a populated state must allocate zero heap objects.
+	if allocs := testing.AllocsPerRun(100, func() { _ = snapshotFlowStateIR(&state) }); allocs != 0 {
+		t.Fatalf("snapshotFlowStateIR(populated) allocs = %v, want 0", allocs)
+	}
+
+	snap := snapshotFlowStateIR(&state)
+	expected := cloneFlowStateIR(state)
+
+	// Mutate (overwrite + insert) every one of the 8 maps on state after snapshot.
+	setRangeIR(&state, v1, integerRange{Min: big.NewInt(5), Max: big.NewInt(20)})
+	setRangeIR(&state, v2, integerRange{Min: big.NewInt(0), Max: big.NewInt(3)})
+	setFlowOrderIR(&state, ord2)
+	setFlowNonZeroIR(&state, v2.ID)
+	setFlowPointerIR(&state, v1.ID, ptrFact2)
+	setFlowPointerIR(&state, v2.ID, ptrFact2)
+	setFlowNonNilIR(&state, v2.ID)
+	setFlowMemoryIR(&state, loc1, exactRange(big.NewInt(99)))
+	setFlowMemoryIR(&state, loc2, exactRange(big.NewInt(100)))
+	setFlowNonZeroMemoryIR(&state, loc2)
+	setFlowInvalidMemoryIR(&state, v2.ID)
+
+	if !equalFlowStateIR(snap, expected) {
+		t.Fatalf("mutating state after snapshotFlowStateIR altered snapshot")
+	}
+
+	// Take a second snapshot and delete from every one of the 8 maps on state.
+	snap2 := snapshotFlowStateIR(&state)
+	expected2 := cloneFlowStateIR(state)
+
+	deleteFlowRangeIR(&state, v1.ID)
+	deleteFlowOrderIR(&state, ord1)
+	deleteFlowNonZeroIR(&state, v1.ID)
+	deleteFlowPointerIR(&state, v1.ID)
+	deleteFlowNonNilIR(&state, v1.ID)
+	deleteFlowMemoryIR(&state, loc1)
+	deleteFlowNonZeroMemoryIR(&state, loc1)
+	deleteFlowInvalidMemoryIR(&state, v1.ID)
+
+	if !equalFlowStateIR(snap2, expected2) {
+		t.Fatalf("deleting from state after snapshotFlowStateIR altered snapshot")
+	}
+	if _, ok := state.Ranges[v1.ID]; ok {
+		t.Fatalf("deleteFlowRangeIR did not remove v1 from live state")
+	}
+	if _, ok := snap2.Ranges[v1.ID]; !ok {
+		t.Fatalf("deleteFlowRangeIR removed v1 from snapshot")
+	}
+
+	// RecordBeforePointerFactIR on one instruction must not alter a sibling
+	// instruction whose StateBeforeIR snapshot shares the same backing maps.
+	inst1 := &mir.Inst{ID: 100, Block: blk, Operation: mir.OpUnOp, Token: token.MUL}
+	inst2 := &mir.Inst{ID: 101, Block: blk, Operation: mir.OpUnOp, Token: token.MUL}
+	shared := cloneFlowStateIR(expected)
+	analysis := &mir.FunctionAnalysis{
+		IrFunction: fn,
+		StateBeforeIR: map[*mir.Inst]mir.FlowStateIR{
+			inst1: snapshotFlowStateIR(&shared),
+			inst2: snapshotFlowStateIR(&shared),
+		},
+	}
+	analysis.RecordBeforePointerFactIR(inst1, v3.ID, ptrFact2, true)
+
+	if got, ok := analysis.StateBeforeIR[inst1].Pointers[v3.ID]; !ok || !equalPointerFactIR(got, ptrFact2) {
+		t.Fatalf("RecordBeforePointerFactIR did not record pointer fact on target instruction")
+	}
+	if !analysis.StateBeforeIR[inst1].NonNil[v3.ID] {
+		t.Fatalf("RecordBeforePointerFactIR did not record NonNil fact on target instruction")
+	}
+	if _, leaked := analysis.StateBeforeIR[inst2].Pointers[v3.ID]; leaked {
+		t.Fatalf("RecordBeforePointerFactIR leaked pointer fact into sibling instruction snapshot")
+	}
+	if analysis.StateBeforeIR[inst2].NonNil[v3.ID] {
+		t.Fatalf("RecordBeforePointerFactIR leaked NonNil fact into sibling instruction snapshot")
+	}
+}
+
+func TestFlowAnalysis4000InstructionsPerformance(t *testing.T) {
+	const numInsns = 4000
+
+	prevHost := host
+	host.PlanRepeatedDefersIR = func(*mir.Func, *types.Info, []*mir.Block, types.Sizes, string) map[*mir.Inst]mir.RepeatedDeferPlan {
+		return nil
+	}
+	t.Cleanup(func() { host = prevHost })
+
+	fn := &mir.Func{Name: "LargeFlow4000", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+	blk := &mir.Block{Function: fn, Index: 0}
+	fn.Blocks = []*mir.Block{blk}
+
+	addConstInt64 := func(v int64) mir.ValueID {
+		id := mir.ValueID(len(fn.Values))
+		fn.Values = append(fn.Values, &mir.Value{
+			ID:       id,
+			Kind:     mir.ValConst,
+			Type:     types.Typ[types.Int64],
+			Const:    constant.MakeInt64(v),
+			Function: fn,
+		})
+		return id
+	}
+
+	paramID := mir.ValueID(len(fn.Values))
+	fn.Values = append(fn.Values, &mir.Value{
+		ID:       paramID,
+		Kind:     mir.ValParam,
+		Type:     types.Typ[types.Int64],
+		Function: fn,
+	})
+	fn.Params = []mir.ValueID{paramID}
+
+	maskConst := addConstInt64(0xff)
+	oneConst := addConstInt64(1)
+
+	// Instruction 0: stack allocation for pointer/memory facts.
+	allocID := mir.ValueID(len(fn.Values))
+	allocInst := &mir.Inst{
+		ID:        allocID,
+		Block:     blk,
+		Operation: mir.OpAlloc,
+		Type:      types.NewPointer(types.Typ[types.Int64]),
+	}
+	fn.Values = append(fn.Values, &mir.Value{ID: allocID, Kind: mir.ValInstr, Type: allocInst.Type, Def: allocInst, Function: fn})
+	blk.Instructions = append(blk.Instructions, allocInst)
+
+	// Instruction 1: bounded mask value (param & 0xff -> [0, 255]).
+	maskedID := mir.ValueID(len(fn.Values))
+	maskedInst := &mir.Inst{
+		ID:        maskedID,
+		Block:     blk,
+		Operation: mir.OpBinOp,
+		Token:     token.AND,
+		Type:      types.Typ[types.Int64],
+		Args:      []mir.ValueID{paramID, maskConst},
+	}
+	fn.Values = append(fn.Values, &mir.Value{ID: maskedID, Kind: mir.ValInstr, Type: maskedInst.Type, Def: maskedInst, Function: fn})
+	blk.Instructions = append(blk.Instructions, maskedInst)
+
+	// Instruction 2: store bounded value to stack allocation.
+	storeInst := &mir.Inst{
+		ID:        mir.NoValue,
+		Block:     blk,
+		Operation: mir.OpStore,
+		Args:      []mir.ValueID{allocID, maskedID},
+	}
+	blk.Instructions = append(blk.Instructions, storeInst)
+
+	// Remaining instructions: realistic straight-line mix of unbounded arithmetic
+	// and periodic bounded/memory operations totaling 4,000 instructions.
+	prevUnbounded := paramID
+	var lastBoundedID mir.ValueID = maskedID
+	for len(blk.Instructions) < numInsns {
+		id := mir.ValueID(len(fn.Values))
+		var inst *mir.Inst
+		switch len(blk.Instructions) % 16 {
+		case 0:
+			// Dereference stack allocation: inherits stored range [0, 255].
+			inst = &mir.Inst{
+				ID:        id,
+				Block:     blk,
+				Operation: mir.OpUnOp,
+				Token:     token.MUL,
+				Type:      types.Typ[types.Int64],
+				Args:      []mir.ValueID{allocID},
+			}
+			lastBoundedID = id
+		default:
+			// Unbounded int64 arithmetic: range stays fullRange so Ranges map is
+			// not mutated and COW snapshot shares without cloning.
+			inst = &mir.Inst{
+				ID:        id,
+				Block:     blk,
+				Operation: mir.OpBinOp,
+				Token:     token.ADD,
+				Type:      types.Typ[types.Int64],
+				Args:      []mir.ValueID{prevUnbounded, oneConst},
+			}
+			prevUnbounded = id
+		}
+		fn.Values = append(fn.Values, &mir.Value{ID: id, Kind: mir.ValInstr, Type: inst.Type, Def: inst, Function: fn})
+		blk.Instructions = append(blk.Instructions, inst)
+	}
+
+	sizes := types.SizesFor("gc", "amd64")
+	start := time.Now()
+	analysis, err := newFunctionAnalysisIR(fn, "example.com/app", sizes, nil, nil, nil, nil, nil, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("newFunctionAnalysisIR(4000 insns) error = %v", err)
+	}
+	t.Logf("newFunctionAnalysisIR(4000 insns) elapsed = %v", elapsed)
+	if elapsed >= time.Second {
+		t.Fatalf("newFunctionAnalysisIR(4000 insns) took %v, want < 1s", elapsed)
+	}
+	if len(analysis.StateBeforeIR) != numInsns {
+		t.Fatalf("len(StateBeforeIR) = %d, want %d", len(analysis.StateBeforeIR), numInsns)
+	}
+
+	// Verify exact range and pointer facts at early, middle, and final instructions.
+	lastInst := blk.Instructions[numInsns-1]
+	maskedRange := analysis.RangeBeforeIR(lastInst, maskedID)
+	if !equalRange(maskedRange, integerRange{Min: big.NewInt(0), Max: big.NewInt(255)}) {
+		t.Fatalf("RangeBeforeIR(last, masked) = %s, want [0, 255]", rangeString(maskedRange))
+	}
+	loadedRange := analysis.RangeBeforeIR(lastInst, lastBoundedID)
+	if !equalRange(loadedRange, integerRange{Min: big.NewInt(0), Max: big.NewInt(255)}) {
+		t.Fatalf("RangeBeforeIR(last, lastLoaded) = %s, want [0, 255]", rangeString(loadedRange))
+	}
+	if _, ok := analysis.PointerAtIR(fn.Value(allocID), lastInst); !ok {
+		t.Fatalf("PointerAtIR(alloc, last) = false, want true")
+	}
+	// StateBeforeIR[allocInst] must NOT contain allocID's pointer fact (allocated after).
+	if _, ok := analysis.PointerAtIR(fn.Value(allocID), allocInst); ok {
+		t.Fatalf("PointerAtIR(alloc, allocInst) = true, want false (COW leaked future write)")
 	}
 }

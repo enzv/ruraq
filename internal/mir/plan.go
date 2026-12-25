@@ -8,6 +8,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"math/big"
 
 	"github.com/cilium/ebpf"
@@ -321,6 +322,19 @@ type KernelPointerProof struct {
 	NonNil     bool
 }
 
+// FlowStateIR map-sharing bitmask flags for copy-on-write snapshots.
+const (
+	FlowShareRanges uint8 = 1 << iota
+	FlowShareOrders
+	FlowShareNonZero
+	FlowSharePointers
+	FlowShareNonNil
+	FlowShareMemory
+	FlowShareNonZeroMemory
+	FlowShareInvalidMemory
+	FlowShareAll uint8 = 0xff
+)
+
 // FlowStateIR holds abstract flow facts at a single program point in MIR.
 type FlowStateIR struct {
 	Function      *Func
@@ -332,6 +346,7 @@ type FlowStateIR struct {
 	Memory        map[MemoryLocationIR]IntegerRange
 	NonZeroMemory map[MemoryLocationIR]bool
 	InvalidMemory map[ValueID]bool
+	Shared        uint8
 }
 
 // StaticTypeAssertPlanIR describes a statically resolved scalar type assertion.
@@ -494,6 +509,38 @@ func (analysis *FunctionAnalysis) PointerAtIR(value *Value, instruction *Inst) (
 	}
 	fact, ok := state.Pointers[value.ID]
 	return fact, ok
+}
+
+// RecordBeforePointerFactIR records a derived pointer fact (and optional
+// non-nil proof) into analysis.StateBeforeIR[instruction], cloning any
+// copy-on-write shared maps before mutation so sibling snapshots stay isolated.
+func (analysis *FunctionAnalysis) RecordBeforePointerFactIR(instruction *Inst, valueID ValueID, fact PointerFactIR, nonNil bool) {
+	if analysis == nil || instruction == nil {
+		return
+	}
+	state, ok := analysis.StateBeforeIR[instruction]
+	if !ok {
+		return
+	}
+	if state.Shared&FlowSharePointers != 0 {
+		state.Pointers = maps.Clone(state.Pointers)
+		state.Shared &^= FlowSharePointers
+	}
+	if state.Pointers == nil {
+		state.Pointers = make(map[ValueID]PointerFactIR)
+	}
+	state.Pointers[valueID] = fact
+	if nonNil {
+		if state.Shared&FlowShareNonNil != 0 {
+			state.NonNil = maps.Clone(state.NonNil)
+			state.Shared &^= FlowShareNonNil
+		}
+		if state.NonNil == nil {
+			state.NonNil = make(map[ValueID]bool)
+		}
+		state.NonNil[valueID] = true
+	}
+	analysis.StateBeforeIR[instruction] = state
 }
 
 // HasStackPointerIR reports whether value is proven to point into a valid stack allocation.
