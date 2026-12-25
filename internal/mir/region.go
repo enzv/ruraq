@@ -235,7 +235,7 @@ type RegionResolver struct {
 
 // Reference resolves the backing memory regions and range metadata for value in fn.
 func (resolver RegionResolver) Reference(function *Func, value ValueID) MemoryRef {
-	return resolver.referenceSeen(function, value, make(map[ValueID]bool))
+	return resolver.referenceMemo(function, value, make(map[ValueID]bool), make(map[ValueID]MemoryRef))
 }
 
 func isSizedTypeForSizeof(typ types.Type) bool {
@@ -269,8 +269,14 @@ func IsMapPointerValueGlobal(global *Global) bool {
 	return isPtr
 }
 
-func (resolver RegionResolver) referenceSeen(function *Func, id ValueID, seen map[ValueID]bool) MemoryRef {
-	if function == nil || id == NoValue || seen[id] {
+func (resolver RegionResolver) referenceMemo(function *Func, id ValueID, visiting map[ValueID]bool, memo map[ValueID]MemoryRef) MemoryRef {
+	if function == nil || id == NoValue {
+		return MemoryRef{Unknown: true, PointerClass: isa.VerifierUnknownPointer}
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
 		return MemoryRef{Unknown: true, PointerClass: isa.VerifierUnknownPointer}
 	}
 	value := function.Value(id)
@@ -278,9 +284,15 @@ func (resolver RegionResolver) referenceSeen(function *Func, id ValueID, seen ma
 		return MemoryRef{OriginID: id, FunctionIR: function, Unknown: true, PointerClass: isa.VerifierUnknownPointer}
 	}
 
-	seen[id] = true
-	defer delete(seen, id)
+	visiting[id] = true
+	ref := resolver.computeReference(function, value, visiting, memo)
+	delete(visiting, id)
+	memo[id] = ref
+	return ref
+}
 
+func (resolver RegionResolver) computeReference(function *Func, value *Value, visiting map[ValueID]bool, memo map[ValueID]MemoryRef) MemoryRef {
+	id := value.ID
 	valueType := types.Unalias(value.Type)
 	ref := MemoryRef{
 		Origin: value, OriginID: id, FunctionIR: function,
@@ -341,7 +353,7 @@ func (resolver RegionResolver) referenceSeen(function *Func, id ValueID, seen ma
 	case instruction != nil && instruction.Operation == OpPhi:
 		firstRange := true
 		for _, edge := range instruction.PhiEdges {
-			edgeRef := resolver.referenceSeen(function, edge.Value, seen)
+			edgeRef := resolver.referenceMemo(function, edge.Value, visiting, memo)
 			regions = append(regions, edgeRef.Regions...)
 			if firstRange {
 				ref.Range = edgeRef.Range
@@ -351,32 +363,32 @@ func (resolver RegionResolver) referenceSeen(function *Func, id ValueID, seen ma
 			}
 		}
 	case instruction != nil && instruction.Operation == OpFieldAddr:
-		base := resolver.referenceSeen(function, firstArg(instruction), seen)
+		base := resolver.referenceMemo(function, firstArg(instruction), visiting, memo)
 		regions = base.Regions
 		if len(regions) == 0 || regions[0].Kernel == nil {
 			ref.Range = resolver.fieldRange(function, instruction, base.Range)
 		}
 	case instruction != nil && instruction.Operation == OpIndexAddr:
-		base := resolver.referenceSeen(function, firstArg(instruction), seen)
+		base := resolver.referenceMemo(function, firstArg(instruction), visiting, memo)
 		regions = base.Regions
 		ref.Range = resolver.indexRange(function, instruction, base.Range)
 	case instruction != nil && instruction.Operation == OpSlice:
-		base := resolver.referenceSeen(function, firstArg(instruction), seen)
+		base := resolver.referenceMemo(function, firstArg(instruction), visiting, memo)
 		regions = base.Regions
 		ref.Range = resolver.sliceRange(function, instruction, base.Range)
 	case instruction != nil && instruction.Operation == OpChangeType:
 		if source := function.Value(firstArg(instruction)); source != nil && PreservesMemoryRepresentation(source.Type, value.Type) {
-			base := resolver.referenceSeen(function, source.ID, seen)
+			base := resolver.referenceMemo(function, source.ID, visiting, memo)
 			regions, ref.Range = base.Regions, base.Range
 		}
 	case instruction != nil && (instruction.Operation == OpConvert || instruction.Operation == OpMultiConvert):
 		if source := function.Value(firstArg(instruction)); source != nil &&
 			(PreservesMemoryRepresentation(source.Type, value.Type) || IsUnsafePointerConversion(source.Type, value.Type)) {
-			base := resolver.referenceSeen(function, source.ID, seen)
+			base := resolver.referenceMemo(function, source.ID, visiting, memo)
 			regions, ref.Range = base.Regions, base.Range
 		}
 	case instruction != nil && instruction.Operation == OpCall:
-		regions = resolver.callResultRegions(function, instruction, seen)
+		regions = resolver.callResultRegions(function, instruction, visiting, memo)
 		if IsUnsafeSliceDataCall(instruction.Call) {
 			ref.Range = MemoryAccessRange{}
 		} else if IsUnsafeBuiltinCall(instruction.Call, "Add") {
@@ -497,7 +509,7 @@ func stripTypeArgSuffix(name string) string {
 	return name
 }
 
-func (resolver RegionResolver) callResultRegions(function *Func, instruction *Inst, seen map[ValueID]bool) []MemoryRegion {
+func (resolver RegionResolver) callResultRegions(function *Func, instruction *Inst, visiting map[ValueID]bool, memo map[ValueID]MemoryRef) []MemoryRegion {
 	call := instruction.Call
 	if call == nil {
 		return nil
@@ -518,19 +530,19 @@ func (resolver RegionResolver) callResultRegions(function *Func, instruction *In
 		switch call.Builtin {
 		case "SliceData":
 			if len(call.Args) == 1 {
-				return resolver.referenceSeen(function, call.Args[0], seen).Regions
+				return resolver.referenceMemo(function, call.Args[0], visiting, memo).Regions
 			}
 		case "Add":
 			if len(call.Args) == 2 {
-				return resolver.referenceSeen(function, call.Args[0], seen).Regions
+				return resolver.referenceMemo(function, call.Args[0], visiting, memo).Regions
 			}
 		case "Slice":
 			if len(call.Args) == 2 {
-				return resolver.referenceSeen(function, call.Args[0], seen).Regions
+				return resolver.referenceMemo(function, call.Args[0], visiting, memo).Regions
 			}
 		case "append":
 			if len(call.Args) != 0 {
-				return resolver.referenceSeen(function, call.Args[0], seen).Regions
+				return resolver.referenceMemo(function, call.Args[0], visiting, memo).Regions
 			}
 		}
 	}
@@ -552,10 +564,10 @@ func (resolver RegionResolver) callResultRegions(function *Func, instruction *In
 		return []MemoryRegion{region}
 	}
 	if IsUnsafeSliceDataCall(call) && len(call.Args) == 1 {
-		return resolver.referenceSeen(function, call.Args[0], seen).Regions
+		return resolver.referenceMemo(function, call.Args[0], visiting, memo).Regions
 	}
 	if IsUnsafeSliceCall(call) && len(call.Args) == 2 {
-		return resolver.referenceSeen(function, call.Args[0], seen).Regions
+		return resolver.referenceMemo(function, call.Args[0], visiting, memo).Regions
 	}
 	baseName := stripTypeArgSuffix(callee.Name)
 	if baseName == "NewObject" && callee.PkgPath == pkgPath && callee.Signature != nil && callee.Signature.Recv() == nil {
@@ -643,11 +655,33 @@ func isPacketBytesExternal(function *ExternalFunc, packagePath string) bool {
 // GlobalFromValue traces value through representation-preserving conversions
 // and pointer dereferences to a package-level Global, if any.
 func GlobalFromValue(function *Func, id ValueID, seen map[ValueID]bool) *Global {
-	if function == nil || id == NoValue || seen[id] {
+	if function == nil || id == NoValue {
 		return nil
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return globalFromValueMemo(function, id, seen, make(map[ValueID]*Global))
+}
+
+func globalFromValueMemo(function *Func, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*Global) *Global {
+	if function == nil || id == NoValue {
+		return nil
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
+		return nil
+	}
+	visiting[id] = true
+	res := computeGlobalFromValue(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeGlobalFromValue(function *Func, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*Global) *Global {
 	value := function.Value(id)
 	if value == nil {
 		return nil
@@ -661,10 +695,10 @@ func GlobalFromValue(function *Func, id ValueID, seen map[ValueID]bool) *Global 
 	instruction := value.Def
 	switch instruction.Operation {
 	case OpChangeType, OpConvert, OpMultiConvert:
-		return GlobalFromValue(function, firstArg(instruction), seen)
+		return globalFromValueMemo(function, firstArg(instruction), visiting, memo)
 	case OpUnOp:
 		if instruction.Token == token.MUL {
-			return GlobalFromValue(function, firstArg(instruction), seen)
+			return globalFromValueMemo(function, firstArg(instruction), visiting, memo)
 		}
 	}
 	return nil

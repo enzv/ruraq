@@ -1999,62 +1999,102 @@ func semanticInterfaceValueHasRuntimeOperationIR(module *ModuleIR, function *Fun
 	}
 	found := false
 	visiting := make(map[ValueID]bool)
+	memo := make(map[ValueID]bool)
 	var walk func(ValueID) bool
 	walk = func(id ValueID) bool {
-		if id == NoValue || visiting[id] {
+		if id == NoValue {
+			return false
+		}
+		if cached, ok := memo[id]; ok {
+			return cached
+		}
+		if visiting[id] {
 			return false
 		}
 		value := function.Value(id)
 		if value == nil || len(value.Users) == 0 {
+			memo[id] = false
 			return false
 		}
 		visiting[id] = true
-		defer delete(visiting, id)
+		ok := true
 		for _, user := range value.Users {
 			if user == nil {
-				return false
+				ok = false
+				break
 			}
 			switch user.Operation {
 			case IROpPhi, IROpChangeInterface:
 				if !isInterfaceType(user.Type) || !walk(user.ID) {
-					return false
+					ok = false
 				}
 			case IROpTypeAssert:
 				if _, supported := planStaticTypeAssertIR(user); supported {
-					return false
+					ok = false
+				} else {
+					found = true
 				}
-				found = true
 			case IROpTypeSwitch:
 				if semanticTypeSwitchHasStaticRepresentationIR(module, function, user) {
-					return false
+					ok = false
+				} else {
+					found = true
 				}
-				found = true
 			case IROpCall:
 				call := user.Call
 				if call == nil || !call.IsInvoke || call.Value != id ||
 					len(call.StaticTargets) != 0 && len(call.ExternalTargets) == 0 {
-					return false
+					ok = false
+				} else {
+					found = true
 				}
-				found = true
 			default:
-				return false
+				ok = false
+			}
+			if !ok {
+				break
 			}
 		}
-		return true
+		delete(visiting, id)
+		memo[id] = ok
+		return ok
 	}
 	return walk(boxed.ID) && found
 }
 
 func staticInterfaceAssertionUsesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
-	if function == nil || id == NoValue || visiting[id] {
+	if function == nil || id == NoValue {
+		return false
+	}
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return staticInterfaceAssertionUsesMemoIR(function, id, visiting, make(map[ValueID]bool))
+}
+
+func staticInterfaceAssertionUsesMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
+		return false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
 		return false
 	}
 	value := function.Value(id)
 	if value == nil || len(value.Users) == 0 {
+		memo[id] = false
 		return false
 	}
 	visiting[id] = true
-	defer delete(visiting, id)
+	res := computeStaticInterfaceAssertionUsesIR(function, value, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeStaticInterfaceAssertionUsesIR(function *FunctionIR, value *ValueIR, visiting, memo map[ValueID]bool) bool {
 	for _, user := range value.Users {
 		if user == nil {
 			return false
@@ -2065,11 +2105,11 @@ func staticInterfaceAssertionUsesIR(function *FunctionIR, id ValueID, visiting m
 				return false
 			}
 		case IROpPhi:
-			if !isInterfaceType(user.Type) || !staticInterfaceAssertionUsesIR(function, user.ID, visiting) {
+			if !isInterfaceType(user.Type) || !staticInterfaceAssertionUsesMemoIR(function, user.ID, visiting, memo) {
 				return false
 			}
 		case IROpChangeInterface:
-			if !staticInterfaceAssertionUsesIR(function, user.ID, visiting) {
+			if !staticInterfaceAssertionUsesMemoIR(function, user.ID, visiting, memo) {
 				return false
 			}
 		default:
@@ -2107,8 +2147,29 @@ func semanticTypeSwitchHasStaticRepresentationIR(module *ModuleIR, function *Fun
 	return ok && len(concreteTypes) != 0
 }
 
+type interfaceTypesResult struct {
+	types []types.Type
+	ok    bool
+}
+
 func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]types.Type, bool) {
-	if module == nil || function == nil || id == NoValue || visiting[id] {
+	if module == nil || function == nil || id == NoValue {
+		return nil, false
+	}
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return semanticStaticInterfaceConcreteTypesMemoIR(module, function, id, visiting, make(map[ValueID]interfaceTypesResult))
+}
+
+func semanticStaticInterfaceConcreteTypesMemoIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]interfaceTypesResult) ([]types.Type, bool) {
+	if module == nil || function == nil || id == NoValue {
+		return nil, false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached.types, cached.ok
+	}
+	if visiting[id] {
 		return nil, false
 	}
 	value := function.Value(id)
@@ -2116,13 +2177,22 @@ func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *Function
 		return nil, false
 	}
 	if concrete := module.InterfaceParamIR[value]; concrete != nil {
-		return []types.Type{concrete}, supportedInterfaceConcreteValue(concrete)
+		res := interfaceTypesResult{types: []types.Type{concrete}, ok: supportedInterfaceConcreteValue(concrete)}
+		memo[id] = res
+		return res.types, res.ok
 	}
 	if value.Kind != ValInstr || value.Def == nil {
+		memo[id] = interfaceTypesResult{}
 		return nil, false
 	}
 	visiting[id] = true
-	defer delete(visiting, id)
+	typs, ok := computeSemanticStaticInterfaceConcreteTypesIR(module, function, value, visiting, memo)
+	delete(visiting, id)
+	memo[id] = interfaceTypesResult{types: typs, ok: ok}
+	return typs, ok
+}
+
+func computeSemanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]interfaceTypesResult) ([]types.Type, bool) {
 	switch instruction := value.Def; instruction.Operation {
 	case IROpMakeInterface:
 		if len(instruction.Args) != 1 {
@@ -2139,7 +2209,7 @@ func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *Function
 		}
 		var concreteTypes []types.Type
 		for _, edge := range instruction.PhiEdges {
-			typesForEdge, ok := semanticStaticInterfaceConcreteTypesIR(module, function, edge.Value, visiting)
+			typesForEdge, ok := semanticStaticInterfaceConcreteTypesMemoIR(module, function, edge.Value, visiting, memo)
 			if !ok {
 				return nil, false
 			}
@@ -2154,22 +2224,50 @@ func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *Function
 		if len(instruction.Args) != 1 {
 			return nil, false
 		}
-		return semanticStaticInterfaceConcreteTypesIR(module, function, instruction.Args[0], visiting)
+		return semanticStaticInterfaceConcreteTypesMemoIR(module, function, instruction.Args[0], visiting, memo)
 	default:
 		return nil, false
 	}
 }
 
+type interfaceValuesResult struct {
+	values []*ValueIR
+	ok     bool
+}
+
 func semanticStaticInterfaceConcreteValuesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]*ValueIR, bool) {
-	if function == nil || id == NoValue || visiting[id] {
+	if function == nil || id == NoValue {
+		return nil, false
+	}
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return semanticStaticInterfaceConcreteValuesMemoIR(function, id, visiting, make(map[ValueID]interfaceValuesResult))
+}
+
+func semanticStaticInterfaceConcreteValuesMemoIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]interfaceValuesResult) ([]*ValueIR, bool) {
+	if function == nil || id == NoValue {
+		return nil, false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached.values, cached.ok
+	}
+	if visiting[id] {
 		return nil, false
 	}
 	value := function.Value(id)
 	if value == nil || value.Def == nil {
+		memo[id] = interfaceValuesResult{}
 		return nil, false
 	}
 	visiting[id] = true
-	defer delete(visiting, id)
+	vals, ok := computeSemanticStaticInterfaceConcreteValuesIR(function, value, visiting, memo)
+	delete(visiting, id)
+	memo[id] = interfaceValuesResult{values: vals, ok: ok}
+	return vals, ok
+}
+
+func computeSemanticStaticInterfaceConcreteValuesIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]interfaceValuesResult) ([]*ValueIR, bool) {
 	switch instruction := value.Def; instruction.Operation {
 	case IROpMakeInterface:
 		if len(instruction.Args) != 1 {
@@ -2184,7 +2282,7 @@ func semanticStaticInterfaceConcreteValuesIR(function *FunctionIR, id ValueID, v
 		var concreteValues []*ValueIR
 		seen := make(map[ValueID]bool)
 		for _, edge := range instruction.PhiEdges {
-			values, ok := semanticStaticInterfaceConcreteValuesIR(function, edge.Value, visiting)
+			values, ok := semanticStaticInterfaceConcreteValuesMemoIR(function, edge.Value, visiting, memo)
 			if !ok {
 				return nil, false
 			}
@@ -2200,7 +2298,7 @@ func semanticStaticInterfaceConcreteValuesIR(function *FunctionIR, id ValueID, v
 		if len(instruction.Args) != 1 {
 			return nil, false
 		}
-		return semanticStaticInterfaceConcreteValuesIR(function, instruction.Args[0], visiting)
+		return semanticStaticInterfaceConcreteValuesMemoIR(function, instruction.Args[0], visiting, memo)
 	default:
 		return nil, false
 	}
@@ -2298,15 +2396,22 @@ func semanticUnsafePointerConversionIR(source, destination types.Type) bool {
 	return ok
 }
 
+type kernelPointerKindsResult struct {
+	kernel bool
+	other  bool
+}
+
 func semanticMixedKernelProjectionPhiIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, packagePath string) bool {
 	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil ||
 		!taskProjection.Identifies(phi.Type, packagePath) && !isKernelTypeProjectionType(phi.Type, packagePath) {
 		return false
 	}
 	var hasKernel, hasOther bool
+	visiting := make(map[ValueID]bool)
+	memo := make(map[ValueID]kernelPointerKindsResult)
 	for _, edge := range phi.PhiEdges {
 		value := function.Value(edge.Value)
-		kernel, other := semanticKernelPointerKindsIR(function, value, phi, analysis, packagePath, make(map[ValueID]bool))
+		kernel, other := semanticKernelPointerKindsMemoIR(function, value, phi, analysis, packagePath, visiting, memo)
 		hasKernel, hasOther = hasKernel || kernel, hasOther || other
 		if hasKernel && hasOther {
 			return true
@@ -2315,12 +2420,24 @@ func semanticMixedKernelProjectionPhiIR(function *FunctionIR, phi *InstructionIR
 	return false
 }
 
-func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *InstructionIR, analysis *functionAnalysis, packagePath string, seen map[ValueID]bool) (kernel, other bool) {
-	if function == nil || value == nil || at == nil || analysis == nil || seen[value.ID] {
+func semanticKernelPointerKindsMemoIR(function *FunctionIR, value *ValueIR, at *InstructionIR, analysis *functionAnalysis, packagePath string, visiting map[ValueID]bool, memo map[ValueID]kernelPointerKindsResult) (kernel, other bool) {
+	if function == nil || value == nil || at == nil || analysis == nil {
 		return false, false
 	}
-	seen[value.ID] = true
-	defer delete(seen, value.ID)
+	if cached, ok := memo[value.ID]; ok {
+		return cached.kernel, cached.other
+	}
+	if visiting[value.ID] {
+		return false, false
+	}
+	visiting[value.ID] = true
+	k, o := computeSemanticKernelPointerKindsIR(function, value, at, analysis, packagePath, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = kernelPointerKindsResult{kernel: k, other: o}
+	return k, o
+}
+
+func computeSemanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *InstructionIR, analysis *functionAnalysis, packagePath string, visiting map[ValueID]bool, memo map[ValueID]kernelPointerKindsResult) (kernel, other bool) {
 	if pointer, ok := analysis.PointerAtIR(value, at); ok {
 		if pointer.Kind == pointerKernel && pointer.Kernel != nil {
 			return true, false
@@ -2342,7 +2459,7 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 		return false, true
 	case IROpConvert, IROpChangeType:
 		if len(value.Def.Args) == 1 {
-			return semanticKernelPointerKindsIR(function, function.Value(value.Def.Args[0]), at, analysis, packagePath, seen)
+			return semanticKernelPointerKindsMemoIR(function, function.Value(value.Def.Args[0]), at, analysis, packagePath, visiting, memo)
 		}
 	case IROpCall:
 		if value.Def.Call != nil {
@@ -2353,7 +2470,7 @@ func semanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *Inst
 		}
 	case IROpPhi:
 		for _, edge := range value.Def.PhiEdges {
-			k, o := semanticKernelPointerKindsIR(function, function.Value(edge.Value), at, analysis, packagePath, seen)
+			k, o := semanticKernelPointerKindsMemoIR(function, function.Value(edge.Value), at, analysis, packagePath, visiting, memo)
 			kernel, other = kernel || k, other || o
 		}
 		return kernel, other
@@ -3053,12 +3170,36 @@ func semanticIsTaskProjectionPointer(typ types.Type) bool {
 	return taskProjection.Identifies(typ, "ruraq.dev")
 }
 
+type slicePhiProofResult struct {
+	proof dynamicSliceProofIR
+	ok    bool
+}
+
 func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool) (dynamicSliceProofIR, bool) {
-	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil || len(phi.PhiEdges) == 0 || visiting[phi] {
+	if visiting == nil {
+		visiting = make(map[*InstructionIR]bool)
+	}
+	return semanticStaticSlicePhiProofMemoIR(function, phi, analysis, visiting, make(map[*InstructionIR]slicePhiProofResult))
+}
+
+func semanticStaticSlicePhiProofMemoIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool, memo map[*InstructionIR]slicePhiProofResult) (dynamicSliceProofIR, bool) {
+	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil || len(phi.PhiEdges) == 0 {
+		return dynamicSliceProofIR{}, false
+	}
+	if cached, ok := memo[phi]; ok {
+		return cached.proof, cached.ok
+	}
+	if visiting[phi] {
 		return dynamicSliceProofIR{}, false
 	}
 	visiting[phi] = true
-	defer delete(visiting, phi)
+	proof, ok := computeSemanticStaticSlicePhiProofIR(function, phi, analysis, visiting, memo)
+	delete(visiting, phi)
+	memo[phi] = slicePhiProofResult{proof: proof, ok: ok}
+	return proof, ok
+}
+
+func computeSemanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool, memo map[*InstructionIR]slicePhiProofResult) (dynamicSliceProofIR, bool) {
 	phiVal := function.Value(phi.ID)
 	var result dynamicSliceProofIR
 	hasBase := false
@@ -3069,7 +3210,7 @@ func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, ana
 			hasSelfShrink = true
 			continue
 		}
-		proof, ok := semanticStaticSliceValueProofIR(function, value, analysis, visiting)
+		proof, ok := semanticStaticSliceValueProofIR(function, value, analysis, visiting, memo)
 		if !ok || proof.Backing == NoValue || proof.Element == nil || proof.Length.Min == nil || proof.Length.Max == nil ||
 			proof.Capacity.Min == nil || proof.Capacity.Max == nil || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil ||
 			proof.BackingEnd.Min == nil || proof.BackingEnd.Max == nil {
@@ -3103,7 +3244,7 @@ func semanticStaticSlicePhiProofIR(function *FunctionIR, phi *InstructionIR, ana
 	return result, true
 }
 
-func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool) (dynamicSliceProofIR, bool) {
+func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analysis *functionAnalysis, visiting map[*InstructionIR]bool, memo map[*InstructionIR]slicePhiProofResult) (dynamicSliceProofIR, bool) {
 	if function == nil || value == nil || analysis == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -3143,7 +3284,7 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 			}
 		}
 		if lowZero {
-			if base, ok := semanticStaticSliceValueProofIR(function, function.Value(value.Def.Args[0]), analysis, visiting); ok &&
+			if base, ok := semanticStaticSliceValueProofIR(function, function.Value(value.Def.Args[0]), analysis, visiting, memo); ok &&
 				base.Backing != NoValue && base.Length.Max != nil {
 				base.Length.Min = new(big.Int)
 				if analysis.DynamicSliceBoundsIR == nil {
@@ -3155,7 +3296,7 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 		}
 	}
 	if value.Def.Operation == IROpPhi {
-		proof, ok := semanticStaticSlicePhiProofIR(function, value.Def, analysis, visiting)
+		proof, ok := semanticStaticSlicePhiProofMemoIR(function, value.Def, analysis, visiting, memo)
 		if ok {
 			analysis.DynamicPhiSlicesIR[value.Def] = proof
 		}
@@ -3175,19 +3316,32 @@ func semanticInterfaceValueHasResolvedCallTargetsIR(module *ModuleIR, function *
 	if concrete == nil || !supportedInterfaceConcreteValue(concrete.Type) {
 		return false
 	}
-	return semanticResolvedInterfaceUsesIR(module, function, boxed.ID, make(map[ValueID]bool))
+	return semanticResolvedInterfaceUsesMemoIR(module, function, boxed.ID, make(map[ValueID]bool), make(map[ValueID]bool))
 }
 
-func semanticResolvedInterfaceUsesIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
-	if module == nil || function == nil || id == NoValue || visiting[id] {
+func semanticResolvedInterfaceUsesMemoIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if module == nil || function == nil || id == NoValue {
+		return false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
 		return false
 	}
 	value := function.Value(id)
 	if value == nil || len(value.Users) == 0 {
+		memo[id] = false
 		return false
 	}
 	visiting[id] = true
-	defer delete(visiting, id)
+	res := computeSemanticResolvedInterfaceUsesIR(module, function, id, value, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeSemanticResolvedInterfaceUsesIR(module *ModuleIR, function *FunctionIR, id ValueID, value *ValueIR, visiting, memo map[ValueID]bool) bool {
 	for _, user := range value.Users {
 		if user == nil {
 			return false
@@ -3198,11 +3352,11 @@ func semanticResolvedInterfaceUsesIR(module *ModuleIR, function *FunctionIR, id 
 			for _, edge := range user.PhiEdges {
 				found = found || edge.Value == id
 			}
-			if !found || !isInterfaceType(user.Type) || !semanticResolvedInterfaceUsesIR(module, function, user.ID, visiting) {
+			if !found || !isInterfaceType(user.Type) || !semanticResolvedInterfaceUsesMemoIR(module, function, user.ID, visiting, memo) {
 				return false
 			}
 		case IROpChangeInterface:
-			if !semanticResolvedInterfaceUsesIR(module, function, user.ID, visiting) {
+			if !semanticResolvedInterfaceUsesMemoIR(module, function, user.ID, visiting, memo) {
 				return false
 			}
 		case IROpCall:
@@ -3516,8 +3670,29 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 	return nil
 }
 
+type reachingVerdictsResult struct {
+	verdicts map[int64]bool
+	ok       bool
+}
+
 func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool) (map[int64]bool, bool) {
-	if function == nil || id == NoValue || visiting[id] {
+	if function == nil || id == NoValue {
+		return nil, true
+	}
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return reachingVerdictsMemoIR(function, id, rangeAtReturn, packagePath, visiting, make(map[ValueID]reachingVerdictsResult))
+}
+
+func reachingVerdictsMemoIR(function *FunctionIR, id ValueID, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool, memo map[ValueID]reachingVerdictsResult) (map[int64]bool, bool) {
+	if function == nil || id == NoValue {
+		return nil, true
+	}
+	if cached, ok := memo[id]; ok {
+		return cached.verdicts, cached.ok
+	}
+	if visiting[id] {
 		return nil, true
 	}
 	val := function.Value(id)
@@ -3526,20 +3701,30 @@ func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(Val
 	}
 	if val.Kind == ValConst && val.Const != nil {
 		if v, ok := constant.Int64Val(val.Const); ok {
-			return map[int64]bool{v: true}, true
+			res := map[int64]bool{v: true}
+			memo[id] = reachingVerdictsResult{verdicts: res, ok: true}
+			return res, true
 		}
+		memo[id] = reachingVerdictsResult{}
 		return nil, false
 	}
 	if val.Def == nil {
+		memo[id] = reachingVerdictsResult{}
 		return nil, false
 	}
 	visiting[id] = true
-	defer delete(visiting, id)
+	verdicts, ok := computeReachingVerdictsIR(function, id, val, rangeAtReturn, packagePath, visiting, memo)
+	delete(visiting, id)
+	memo[id] = reachingVerdictsResult{verdicts: verdicts, ok: ok}
+	return verdicts, ok
+}
+
+func computeReachingVerdictsIR(function *FunctionIR, id ValueID, val *ValueIR, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool, memo map[ValueID]reachingVerdictsResult) (map[int64]bool, bool) {
 	switch val.Def.Operation {
 	case IROpPhi:
 		out := make(map[int64]bool)
 		for _, edge := range val.Def.PhiEdges {
-			sub, ok := reachingVerdictsIR(function, edge.Value, rangeAtReturn, packagePath, visiting)
+			sub, ok := reachingVerdictsMemoIR(function, edge.Value, rangeAtReturn, packagePath, visiting, memo)
 			if !ok {
 				return nil, false
 			}
@@ -3560,7 +3745,7 @@ func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(Val
 			if op, ok := resolveMapOperationIR(ext, packagePath); ok && op.Op == mapOpRedirect {
 				out := map[int64]bool{verdictRedirect: true}
 				if len(val.Def.Call.Args) >= 3 {
-					sub, subOK := reachingVerdictsIR(function, val.Def.Call.Args[2], rangeAtReturn, packagePath, visiting)
+					sub, subOK := reachingVerdictsMemoIR(function, val.Def.Call.Args[2], rangeAtReturn, packagePath, visiting, memo)
 					if !subOK {
 						return nil, false
 					}

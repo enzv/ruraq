@@ -5,10 +5,12 @@ package check
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"math/big"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -962,4 +964,243 @@ func TestOuterMapOriginDiamondMemoAndO1Lookup(t *testing.T) {
 			t.Fatalf("PersistentGlobalForValueIR(conflict) = %v, want nil", got)
 		}
 	})
+}
+
+func TestMemoizedValueDAGDiamondReconvergence(t *testing.T) {
+	const depth = 40
+
+	newTestFunc := func(name string) (*mir.Func, *mir.Block, func(*mir.Value) mir.ValueID, func(*mir.Inst) mir.ValueID) {
+		fn := &mir.Func{Name: name, PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+		blk := &mir.Block{Function: fn, Index: 0}
+		fn.Blocks = []*mir.Block{blk}
+		addVal := func(v *mir.Value) mir.ValueID {
+			v.ID = mir.ValueID(len(fn.Values))
+			v.Function = fn
+			fn.Values = append(fn.Values, v)
+			return v.ID
+		}
+		addInst := func(inst *mir.Inst) mir.ValueID {
+			inst.Block = blk
+			id := addVal(&mir.Value{Kind: mir.ValInstr, Type: inst.Type, Def: inst})
+			inst.ID = id
+			blk.Instructions = append(blk.Instructions, inst)
+			return id
+		}
+		return fn, blk, addVal, addInst
+	}
+
+	buildPhiDiamond := func(blk *mir.Block, addInst func(*mir.Inst) mir.ValueID, root mir.ValueID, typ types.Type) mir.ValueID {
+		cur := root
+		for range depth {
+			left := addInst(&mir.Inst{Operation: mir.OpChangeType, Type: typ, Args: []mir.ValueID{cur}})
+			right := addInst(&mir.Inst{Operation: mir.OpConvert, Type: typ, Args: []mir.ValueID{cur}})
+			cur = addInst(&mir.Inst{
+				Operation: mir.OpPhi,
+				Type:      typ,
+				Args:      []mir.ValueID{left, right},
+				PhiEdges: []mir.PhiEdge{
+					{Pred: blk, Value: left},
+					{Pred: blk, Value: right},
+				},
+			})
+		}
+		return cur
+	}
+
+	t.Run("validMapRedirectFallbackIR", func(t *testing.T) {
+		fn, blk, addVal, addInst := newTestFunc("RedirectFallbackDiamond")
+		passConst := addVal(&mir.Value{Kind: mir.ValConst, Type: types.Typ[types.Int64], Const: constant.MakeInt64(verdictPass)})
+		tip := buildPhiDiamond(blk, addInst, passConst, types.Typ[types.Int64])
+		if !validMapRedirectFallbackIR(fn, tip) {
+			t.Fatalf("validMapRedirectFallbackIR(pass diamond) = false, want true")
+		}
+		badConst := addVal(&mir.Value{Kind: mir.ValConst, Type: types.Typ[types.Int64], Const: constant.MakeInt64(verdictRedirect)})
+		badTip := addInst(&mir.Inst{
+			Operation: mir.OpPhi,
+			Type:      types.Typ[types.Int64],
+			Args:      []mir.ValueID{tip, badConst},
+		})
+		if validMapRedirectFallbackIR(fn, badTip) {
+			t.Fatalf("validMapRedirectFallbackIR(redirect fallback) = true, want false")
+		}
+	})
+
+	t.Run("staticallyNilResourceKeyIR", func(t *testing.T) {
+		ptrType := types.NewPointer(types.Typ[types.Uint64])
+		fn, blk, addVal, addInst := newTestFunc("NilKeyDiamond")
+		nilVal := addVal(&mir.Value{Kind: mir.ValConst, Type: ptrType})
+		tip := buildPhiDiamond(blk, addInst, nilVal, ptrType)
+		if !staticallyNilResourceKeyIR(fn, tip, nil) {
+			t.Fatalf("staticallyNilResourceKeyIR(nil diamond) = false, want true")
+		}
+		alloc := addInst(&mir.Inst{Operation: mir.OpAlloc, Type: ptrType})
+		mixed := addInst(&mir.Inst{Operation: mir.OpPhi, Type: ptrType, Args: []mir.ValueID{tip, alloc}})
+		if staticallyNilResourceKeyIR(fn, mixed, nil) {
+			t.Fatalf("staticallyNilResourceKeyIR(mixed diamond) = true, want false")
+		}
+	})
+
+	t.Run("isLocalStackValuePointerIR", func(t *testing.T) {
+		ptrType := types.NewPointer(types.Typ[types.Uint64])
+		fn, blk, _, addInst := newTestFunc("StackPtrDiamond")
+		alloc := addInst(&mir.Inst{Operation: mir.OpAlloc, Type: ptrType})
+		tip := buildPhiDiamond(blk, addInst, alloc, ptrType)
+		if !isLocalStackValuePointerIR(fn, tip, nil) {
+			t.Fatalf("isLocalStackValuePointerIR(alloc diamond) = false, want true")
+		}
+	})
+
+	t.Run("affineUpperBoundIR", func(t *testing.T) {
+		fn, _, addVal, addInst := newTestFunc("AffineBoundDiamond")
+		cur := addVal(&mir.Value{Kind: mir.ValConst, Type: types.Typ[types.Int], Const: constant.MakeInt64(64)})
+		for range depth {
+			// SUB evaluates both left and right operands while keeping the upper bound at 64.
+			cur = addInst(&mir.Inst{
+				Operation: mir.OpBinOp,
+				Token:     token.SUB,
+				Type:      types.Typ[types.Int],
+				Args:      []mir.ValueID{cur, cur},
+			})
+		}
+		got, ok := affineUpperBoundIR(fn, cur, nil)
+		if !ok || got != 64 {
+			t.Fatalf("affineUpperBoundIR(diamond) = (%d, %v), want (64, true)", got, ok)
+		}
+	})
+
+	t.Run("constantFlowBoolIR", func(t *testing.T) {
+		fn, _, addVal, addInst := newTestFunc("ConstBoolDiamond")
+		cur := addVal(&mir.Value{Kind: mir.ValConst, Type: types.Typ[types.Bool], Const: constant.MakeBool(true)})
+		for range depth {
+			// true && true evaluates both left and right arms on every layer.
+			cur = addInst(&mir.Inst{
+				Operation: mir.OpBinOp,
+				Token:     token.LAND,
+				Type:      types.Typ[types.Bool],
+				Args:      []mir.ValueID{cur, cur},
+			})
+		}
+		got, ok := constantFlowBoolIR(fn, cur)
+		if !ok || !got {
+			t.Fatalf("constantFlowBoolIR(diamond) = (%v, %v), want (true, true)", got, ok)
+		}
+	})
+
+	t.Run("regionResolverReference", func(t *testing.T) {
+		ptrType := types.NewPointer(types.Typ[types.Uint64])
+		fn, blk, _, addInst := newTestFunc("RegionDiamond")
+		alloc := addInst(&mir.Inst{Operation: mir.OpAlloc, Type: ptrType})
+		tip := buildPhiDiamond(blk, addInst, alloc, ptrType)
+		resolver := mir.RegionResolver{Sizes: types.SizesFor("gc", "amd64")}
+		ref := resolver.Reference(fn, tip)
+		if ref.Unknown || len(ref.Regions) != 1 || ref.Regions[0].Kind != mir.RegionStack || ref.Regions[0].OwnerID != alloc {
+			t.Fatalf("Reference(diamond) = %+v, want single RegionStack owned by %v", ref, alloc)
+		}
+	})
+
+	t.Run("dynamicObjectOrigin", func(t *testing.T) {
+		ptrType := types.NewPointer(types.Typ[types.Uint64])
+		fn, blk, _, addInst := newTestFunc("DynObjDiamond")
+		allocID := addInst(&mir.Inst{Operation: mir.OpCall, Type: ptrType})
+		allocInst := fn.Value(allocID).Def
+		plan := &objectOwnershipFunctionPlan{
+			CallsIR: map[*mir.Inst]dynamicObjectCall{
+				allocInst: {Kind: dynamicObjectAllocate},
+			},
+		}
+		tip := buildPhiDiamond(blk, addInst, allocID, ptrType)
+		if got := dynamicObjectOrigin(fn, tip, plan); got != allocInst {
+			t.Fatalf("dynamicObjectOrigin(diamond) = %v, want %v", got, allocInst)
+		}
+	})
+
+	t.Run("reachingVerdictsIR", func(t *testing.T) {
+		fn, blk, addVal, addInst := newTestFunc("ReachingVerdictsDiamond")
+		cur := addVal(&mir.Value{Kind: mir.ValConst, Type: types.Typ[types.Int64], Const: constant.MakeInt64(verdictPass)})
+		for range depth {
+			cur = addInst(&mir.Inst{
+				Operation: mir.OpPhi,
+				Type:      types.Typ[types.Int64],
+				Args:      []mir.ValueID{cur, cur},
+				PhiEdges: []mir.PhiEdge{
+					{Pred: blk, Value: cur},
+					{Pred: blk, Value: cur},
+				},
+			})
+		}
+		got, ok := reachingVerdictsIR(fn, cur, nil, "ruraq.dev", nil)
+		if !ok || len(got) != 1 || !got[verdictPass] {
+			t.Fatalf("reachingVerdictsIR(diamond) = (%v, %v), want ({%d: true}, true)", got, ok, verdictPass)
+		}
+	})
+}
+
+func TestCloneFlowStateIRPresizeAndNilMapSafety(t *testing.T) {
+	fn := &mir.Func{Name: "FlowClone", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+	blk := &mir.Block{Function: fn, Index: 0}
+	fn.Blocks = []*mir.Block{blk}
+
+	v1ID := mir.ValueID(len(fn.Values))
+	v1 := &mir.Value{ID: v1ID, Kind: mir.ValParam, Type: types.Typ[types.Int64], Function: fn}
+	fn.Values = append(fn.Values, v1)
+
+	v2ID := mir.ValueID(len(fn.Values))
+	v2 := &mir.Value{ID: v2ID, Kind: mir.ValParam, Type: types.Typ[types.Int64], Function: fn}
+	fn.Values = append(fn.Values, v2)
+
+	cmpID := mir.ValueID(len(fn.Values))
+	cmpInst := &mir.Inst{
+		ID:        cmpID,
+		Block:     blk,
+		Operation: mir.OpBinOp,
+		Token:     token.LSS,
+		Type:      types.Typ[types.Bool],
+		Args:      []mir.ValueID{v1ID, v2ID},
+	}
+	fn.Values = append(fn.Values, &mir.Value{ID: cmpID, Kind: mir.ValInstr, Type: cmpInst.Type, Def: cmpInst, Function: fn})
+
+	empty := flowStateIR{Function: fn}
+	cloned := cloneFlowStateIR(empty)
+	if cloned.Ranges != nil || cloned.Orders != nil || cloned.NonZero != nil || cloned.Pointers != nil ||
+		cloned.NonNil != nil || cloned.Memory != nil || cloned.NonZeroMemory != nil || cloned.InvalidMemory != nil {
+		t.Fatalf("cloneFlowStateIR(empty) allocated unexpected non-nil maps: %+v", cloned)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = cloneFlowStateIR(empty) }); allocs != 0 {
+		t.Fatalf("cloneFlowStateIR(empty) allocs = %v, want 0", allocs)
+	}
+
+	// snapshotFlowStateIR must leave optional maps nil while keeping Pointers and NonNil writable.
+	snap := snapshotFlowStateIR(empty)
+	if snap.Ranges != nil || snap.Orders != nil || snap.NonZero != nil || snap.Memory != nil ||
+		snap.NonZeroMemory != nil || snap.InvalidMemory != nil {
+		t.Fatalf("snapshotFlowStateIR(empty) allocated unexpected optional maps: %+v", snap)
+	}
+	if snap.Pointers == nil || snap.NonNil == nil {
+		t.Fatalf("snapshotFlowStateIR(empty) must initialize Pointers and NonNil for downstream writes")
+	}
+
+	// Mutating a cloned nil-map state via every flow mutator must lazily initialize without panicking.
+	setRangeIR(&cloned, v1, integerRange{Min: big.NewInt(1), Max: big.NewInt(10)})
+	recordComparisonOrderIR(&cloned, fn, cmpID, true)
+	refineConditionIR(&cloned, cmpID, true)
+	setFlowNonZeroIR(&cloned, v1ID)
+	setFlowPointerIR(&cloned, v1ID, pointerFactIR{Kind: pointerStack, Allocation: v1ID, Offset: exactRange(new(big.Int)), Extent: 8, AllocationExtent: 8})
+	setFlowNonNilIR(&cloned, v1ID)
+	loc := memoryLocationIR{Allocation: v1ID, Offset: 0, Size: 8, Typ: types.Typ[types.Int64]}
+	setFlowMemoryIR(&cloned, loc, exactRange(big.NewInt(7)))
+	setFlowNonZeroMemoryIR(&cloned, loc)
+	invalidatePointerMemoryIR(&cloned, pointerFactIR{Kind: pointerStack, Allocation: v1ID})
+
+	// Joining and widening an empty (all-nil) left state with a populated right state must not panic.
+	joined := joinFlowStatesIR(empty, cloned, false)
+	if !joined.InvalidMemory[v1ID] {
+		t.Fatalf("joinFlowStatesIR(empty, populated) lost InvalidMemory fact")
+	}
+	widened := widenFlowStateIR(empty, cloned)
+	if !widened.InvalidMemory[v1ID] {
+		t.Fatalf("widenFlowStateIR(empty, populated) lost InvalidMemory fact")
+	}
+	if !equalFlowStateIR(cloned, cloneFlowStateIR(cloned)) {
+		t.Fatalf("equalFlowStateIR(cloned, cloneFlowStateIR(cloned)) = false, want true")
+	}
 }

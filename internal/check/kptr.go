@@ -74,11 +74,33 @@ func objectPackagePath(function *types.Func) string {
 }
 
 func objectConcreteType(module *ModuleIR, function *FunctionIR, id ValueID, seen map[ValueID]bool) types.Type {
-	if function == nil || id == NoValue || seen[id] {
+	if function == nil || id == NoValue {
 		return nil
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return objectConcreteTypeMemo(module, function, id, seen, make(map[ValueID]types.Type))
+}
+
+func objectConcreteTypeMemo(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]types.Type) types.Type {
+	if function == nil || id == NoValue {
+		return nil
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
+		return nil
+	}
+	visiting[id] = true
+	res := computeObjectConcreteType(module, function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeObjectConcreteType(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]types.Type) types.Type {
 	value := function.Value(id)
 	if value == nil {
 		return nil
@@ -116,7 +138,7 @@ func objectConcreteType(module *ModuleIR, function *FunctionIR, id ValueID, seen
 						if stored != nil && stored.IsNil() {
 							continue
 						}
-						candidate := objectConcreteType(module, function, user.Args[1], seen)
+						candidate := objectConcreteTypeMemo(module, function, user.Args[1], visiting, memo)
 						if candidate == nil || concrete != nil && !types.Identical(types.Unalias(concrete), types.Unalias(candidate)) {
 							return nil
 						}
@@ -130,7 +152,7 @@ func objectConcreteType(module *ModuleIR, function *FunctionIR, id ValueID, seen
 		case IROpPhi:
 			var concrete types.Type
 			for _, edge := range value.Def.PhiEdges {
-				candidate := objectConcreteType(module, function, edge.Value, seen)
+				candidate := objectConcreteTypeMemo(module, function, edge.Value, visiting, memo)
 				if candidate == nil {
 					return nil
 				}
@@ -990,18 +1012,27 @@ func isOwnershipProducerKind(kind dynamicObjectCallKind) bool {
 }
 
 func dynamicObjectOrigin(function *FunctionIR, id ValueID, plan *objectOwnershipFunctionPlan) *InstructionIR {
-	return dynamicObjectOriginSeen(function, id, plan, make(map[ValueID]bool))
+	return dynamicObjectOriginMemo(function, id, plan, make(map[ValueID]bool), make(map[ValueID]*InstructionIR))
 }
 
-func dynamicObjectOriginSeen(function *FunctionIR, id ValueID, plan *objectOwnershipFunctionPlan, seen map[ValueID]bool) *InstructionIR {
+func dynamicObjectOriginMemo(function *FunctionIR, id ValueID, plan *objectOwnershipFunctionPlan, visiting map[ValueID]bool, memo map[ValueID]*InstructionIR) *InstructionIR {
 	if function == nil || plan == nil || id == NoValue {
 		return nil
 	}
-	if seen[id] {
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
 		return nil
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	visiting[id] = true
+	res := computeDynamicObjectOrigin(function, id, plan, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeDynamicObjectOrigin(function *FunctionIR, id ValueID, plan *objectOwnershipFunctionPlan, visiting map[ValueID]bool, memo map[ValueID]*InstructionIR) *InstructionIR {
 	value := function.Value(id)
 	if value == nil || value.Def == nil {
 		return nil
@@ -1015,28 +1046,28 @@ func dynamicObjectOriginSeen(function *FunctionIR, id ValueID, plan *objectOwner
 		}
 	case IROpExtract:
 		if instruction.FieldIdx == 0 && len(instruction.Args) != 0 {
-			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+			return dynamicObjectOriginMemo(function, instruction.Args[0], plan, visiting, memo)
 		}
 	case IROpMakeInterface, IROpChangeInterface, IROpChangeType, IROpConvert:
 		if len(instruction.Args) != 0 {
-			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+			return dynamicObjectOriginMemo(function, instruction.Args[0], plan, visiting, memo)
 		}
 	case IROpFieldAddr:
 		if instruction.FieldIdx == 0 && len(instruction.Args) != 0 && isKernelSocketPointerType(instruction.Type, "") {
-			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+			return dynamicObjectOriginMemo(function, instruction.Args[0], plan, visiting, memo)
 		}
 	case IROpUnOp:
 		if instruction.Token == token.MUL && len(instruction.Args) != 0 {
 			loaded := function.Value(instruction.Args[0])
 			if loaded != nil && loaded.Def != nil && loaded.Def.Operation == IROpAlloc {
-				return localStoredObjectOrigin(function, loaded.ID, plan, seen)
+				return localStoredObjectOrigin(function, loaded.ID, plan, visiting, memo)
 			}
-			return dynamicObjectOriginSeen(function, instruction.Args[0], plan, seen)
+			return dynamicObjectOriginMemo(function, instruction.Args[0], plan, visiting, memo)
 		}
 	case IROpPhi:
 		var origin *InstructionIR
 		for _, edge := range instruction.PhiEdges {
-			candidate := dynamicObjectOriginSeen(function, edge.Value, plan, seen)
+			candidate := dynamicObjectOriginMemo(function, edge.Value, plan, visiting, memo)
 			if candidate == nil || origin != nil && origin != candidate {
 				return nil
 			}
@@ -1047,7 +1078,7 @@ func dynamicObjectOriginSeen(function *FunctionIR, id ValueID, plan *objectOwner
 	return nil
 }
 
-func localStoredObjectOrigin(function *FunctionIR, storage ValueID, plan *objectOwnershipFunctionPlan, seen map[ValueID]bool) *InstructionIR {
+func localStoredObjectOrigin(function *FunctionIR, storage ValueID, plan *objectOwnershipFunctionPlan, visiting map[ValueID]bool, memo map[ValueID]*InstructionIR) *InstructionIR {
 	value := function.Value(storage)
 	if value == nil || value.Def == nil || value.Def.Operation != IROpAlloc || value.Def.Heap {
 		return nil
@@ -1061,7 +1092,7 @@ func localStoredObjectOrigin(function *FunctionIR, storage ValueID, plan *object
 		if stored != nil && stored.IsNil() {
 			continue
 		}
-		candidate := dynamicObjectOriginSeen(function, user.Args[1], plan, seen)
+		candidate := dynamicObjectOriginMemo(function, user.Args[1], plan, visiting, memo)
 		if candidate == nil || origin != nil && origin != candidate {
 			return nil
 		}
@@ -1362,7 +1393,7 @@ func validateDynamicObjectUse(function *FunctionIR, plan *objectOwnershipFunctio
 		if instruction.Token == token.MUL && len(instruction.Args) != 0 &&
 			(dynamicObjectOrigin(function, instruction.Args[0], plan) == allocation ||
 				arenaValueHasOrigin(function, instruction.Args[0], tokenValue, make(map[ValueID]bool)) ||
-				localStoredObjectOrigin(function, instruction.Args[0], plan, make(map[ValueID]bool)) == allocation) {
+				localStoredObjectOrigin(function, instruction.Args[0], plan, make(map[ValueID]bool), make(map[ValueID]*InstructionIR)) == allocation) {
 			return nil
 		}
 	case IROpCall:
@@ -1405,7 +1436,23 @@ func supportedStaticInterfaceValueIR(function *FunctionIR, instruction *Instruct
 }
 
 func staticInterfaceValueUsedOnlyByCallsIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
-	if id == NoValue || visiting[id] {
+	if function == nil || id == NoValue {
+		return false
+	}
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return staticInterfaceValueUsedOnlyByCallsMemoIR(function, id, visiting, make(map[ValueID]bool))
+}
+
+func staticInterfaceValueUsedOnlyByCallsMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if id == NoValue {
+		return false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
 		return false
 	}
 	value := function.Value(id)
@@ -1413,7 +1460,13 @@ func staticInterfaceValueUsedOnlyByCallsIR(function *FunctionIR, id ValueID, vis
 		return false
 	}
 	visiting[id] = true
-	defer delete(visiting, id)
+	res := computeStaticInterfaceValueUsedOnlyByCallsIR(function, id, value, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeStaticInterfaceValueUsedOnlyByCallsIR(function *FunctionIR, id ValueID, value *ValueIR, visiting, memo map[ValueID]bool) bool {
 	foundCall := false
 	for _, user := range value.Users {
 		if user == nil {
@@ -1451,7 +1504,7 @@ func staticInterfaceValueUsedOnlyByCallsIR(function *FunctionIR, id ValueID, vis
 					break
 				}
 			}
-			if !containsValue || !staticInterfaceValueUsedOnlyByCallsIR(function, user.ID, visiting) {
+			if !containsValue || !staticInterfaceValueUsedOnlyByCallsMemoIR(function, user.ID, visiting, memo) {
 				return false
 			}
 			foundCall = true

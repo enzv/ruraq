@@ -711,15 +711,27 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 }
 
 func netipValueProvenIPv4IR(function *FunctionIR, id ValueID) bool {
-	return netipValueProvenIPv4IRSeen(function, id, make(map[ValueID]bool))
+	return netipValueProvenIPv4IRMemo(function, id, make(map[ValueID]bool), make(map[ValueID]bool))
 }
 
-func netipValueProvenIPv4IRSeen(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue || seen[id] {
+func netipValueProvenIPv4IRMemo(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
 		return false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
+		return false
+	}
+	visiting[id] = true
+	res := computeNetipValueProvenIPv4IR(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeNetipValueProvenIPv4IR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
 	value := function.Value(id)
 	if value == nil || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil {
 		return false
@@ -756,11 +768,11 @@ func netipValueProvenIPv4IRSeen(function *FunctionIR, id ValueID, seen map[Value
 			return err == nil && prefix.Addr().Is4()
 		}
 	case netipOpAddrPortAddr, netipOpAddrPortFrom, netipOpPrefixFrom:
-		return len(args) != 0 && netipValueProvenIPv4IRSeen(function, args[0], seen)
+		return len(args) != 0 && netipValueProvenIPv4IRMemo(function, args[0], visiting, memo)
 	case netipOpAddrFrom4:
 		return true
 	case netipOpAddrUnmap:
-		return len(args) == 1 && netipValueProvenIPv4IRSeen(function, args[0], seen)
+		return len(args) == 1 && netipValueProvenIPv4IRMemo(function, args[0], visiting, memo)
 	}
 	return false
 }
@@ -1041,15 +1053,27 @@ func programArrayNonNilGuardIR(operation *InstructionIR, packagePath string) boo
 // actions; XDPRedirect is not a valid fallback because it would recurse into
 // another redirect operation.
 func validMapRedirectFallbackIR(function *FunctionIR, id ValueID) bool {
-	return validMapRedirectFallbackValueIR(function, id, make(map[ValueID]bool))
+	return validMapRedirectFallbackValueMemoIR(function, id, make(map[ValueID]bool), make(map[ValueID]bool))
 }
 
-func validMapRedirectFallbackValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue || seen[id] {
+func validMapRedirectFallbackValueMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
 		return false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
+		return false
+	}
+	visiting[id] = true
+	res := computeValidMapRedirectFallbackValueIR(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeValidMapRedirectFallbackValueIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
 	value := function.Value(id)
 	if value == nil {
 		return false
@@ -1068,13 +1092,13 @@ func validMapRedirectFallbackValueIR(function *FunctionIR, id ValueID, seen map[
 	}
 	switch value.Def.Operation {
 	case IROpChangeType, IROpConvert, IROpMultiConvert:
-		return len(value.Def.Args) == 1 && validMapRedirectFallbackValueIR(function, value.Def.Args[0], seen)
+		return len(value.Def.Args) == 1 && validMapRedirectFallbackValueMemoIR(function, value.Def.Args[0], visiting, memo)
 	case IROpPhi:
 		if len(value.Def.Args) == 0 {
 			return true
 		}
 		for _, candidate := range value.Def.Args {
-			if !validMapRedirectFallbackValueIR(function, candidate, seen) {
+			if !validMapRedirectFallbackValueMemoIR(function, candidate, visiting, memo) {
 				// A dynamic branch is not enough evidence to reject a
 				// fallback; the helper accepts a runtime XDP action.
 				candidateValue := function.Value(candidate)
@@ -1120,11 +1144,33 @@ func taskStorageKeyIR(instruction *InstructionIR) ValueID {
 // staticallyNilResourceKeyIR identifies a key known to be nil through the
 // type-only conversions generated for Go map expressions.
 func staticallyNilResourceKeyIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue || seen[id] {
+	if function == nil || id == NoValue {
 		return false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return staticallyNilResourceKeyMemoIR(function, id, seen, make(map[ValueID]bool))
+}
+
+func staticallyNilResourceKeyMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
+		return false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
+		return false
+	}
+	visiting[id] = true
+	res := computeStaticallyNilResourceKeyIR(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeStaticallyNilResourceKeyIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
 	value := function.Value(id)
 	if value == nil {
 		return false
@@ -1135,13 +1181,13 @@ func staticallyNilResourceKeyIR(function *FunctionIR, id ValueID, seen map[Value
 	if value.Def != nil {
 		switch value.Def.Operation {
 		case IROpChangeType, IROpConvert, IROpMultiConvert:
-			return len(value.Def.Args) == 1 && staticallyNilResourceKeyIR(function, value.Def.Args[0], seen)
+			return len(value.Def.Args) == 1 && staticallyNilResourceKeyMemoIR(function, value.Def.Args[0], visiting, memo)
 		case IROpPhi:
 			if len(value.Def.Args) == 0 {
 				return false
 			}
 			for _, candidate := range value.Def.Args {
-				if !staticallyNilResourceKeyIR(function, candidate, seen) {
+				if !staticallyNilResourceKeyMemoIR(function, candidate, visiting, memo) {
 					return false
 				}
 			}
@@ -2078,11 +2124,33 @@ func isMapPointerValueGlobal(global *GlobalIR, path string) bool {
 }
 
 func isLocalStackValuePointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if fn == nil || id == NoValue || seen[id] {
+	if fn == nil || id == NoValue {
 		return false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return isLocalStackValuePointerMemoIR(fn, id, seen, make(map[ValueID]bool))
+}
+
+func isLocalStackValuePointerMemoIR(fn *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if fn == nil || id == NoValue {
+		return false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	if visiting[id] {
+		return false
+	}
+	visiting[id] = true
+	res := computeIsLocalStackValuePointerIR(fn, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeIsLocalStackValuePointerIR(fn *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
 	val := fn.Value(id)
 	if val == nil || val.Def == nil {
 		return false
@@ -2092,13 +2160,13 @@ func isLocalStackValuePointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]boo
 	case IROpAlloc:
 		return true
 	case IROpChangeType, IROpConvert, IROpMultiConvert:
-		return len(inst.Args) == 1 && isLocalStackValuePointerIR(fn, inst.Args[0], seen)
+		return len(inst.Args) == 1 && isLocalStackValuePointerMemoIR(fn, inst.Args[0], visiting, memo)
 	case IROpPhi:
 		if len(inst.Args) == 0 {
 			return false
 		}
 		for _, arg := range inst.Args {
-			if !isLocalStackValuePointerIR(fn, arg, seen) {
+			if !isLocalStackValuePointerMemoIR(fn, arg, visiting, memo) {
 				return false
 			}
 		}

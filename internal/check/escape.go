@@ -64,12 +64,39 @@ func AffineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool,
 	return affineUpperBoundIR(fn, id, seen)
 }
 
+type affineBoundResult struct {
+	bound int64
+	ok    bool
+}
+
 func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool) (int64, bool) {
-	if fn == nil || id == mir.NoValue || seen[id] {
+	if fn == nil || id == mir.NoValue {
 		return 0, false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if seen == nil {
+		seen = make(map[mir.ValueID]bool)
+	}
+	return affineUpperBoundMemoIR(fn, id, seen, make(map[mir.ValueID]affineBoundResult))
+}
+
+func affineUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, visiting map[mir.ValueID]bool, memo map[mir.ValueID]affineBoundResult) (int64, bool) {
+	if fn == nil || id == mir.NoValue {
+		return 0, false
+	}
+	if cached, ok := memo[id]; ok {
+		return cached.bound, cached.ok
+	}
+	if visiting[id] {
+		return 0, false
+	}
+	visiting[id] = true
+	bound, ok := computeAffineUpperBoundIR(fn, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = affineBoundResult{bound: bound, ok: ok}
+	return bound, ok
+}
+
+func computeAffineUpperBoundIR(fn *mir.Func, id mir.ValueID, visiting map[mir.ValueID]bool, memo map[mir.ValueID]affineBoundResult) (int64, bool) {
 	if c, ok := mir.ConstantInt64(fn, id); ok {
 		return c, c >= 0
 	}
@@ -81,7 +108,7 @@ func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool)
 	switch inst.Operation {
 	case mir.OpConvert, mir.OpChangeType:
 		if len(inst.Args) == 1 {
-			return affineUpperBoundIR(fn, inst.Args[0], seen)
+			return affineUpperBoundMemoIR(fn, inst.Args[0], visiting, memo)
 		}
 	case mir.OpCall:
 		if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") && len(inst.Call.Args) == 1 {
@@ -99,8 +126,8 @@ func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool)
 		if len(inst.Args) != 2 {
 			return 0, false
 		}
-		l, lok := affineUpperBoundIR(fn, inst.Args[0], seen)
-		r, rok := affineUpperBoundIR(fn, inst.Args[1], seen)
+		l, lok := affineUpperBoundMemoIR(fn, inst.Args[0], visiting, memo)
+		r, rok := affineUpperBoundMemoIR(fn, inst.Args[1], visiting, memo)
 		if !lok || !rok {
 			return 0, false
 		}
@@ -475,18 +502,28 @@ func markSynchronousRangeYieldAllocationsIR(module *mir.Module, hooks EscapeHook
 	}
 }
 
-func rangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, visiting, complete map[*mir.Value]bool, foundRangeCapture *bool, hooks EscapeHooks) bool {
+func rangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, visiting, memo map[*mir.Value]bool, foundRangeCapture *bool, hooks EscapeHooks) bool {
 	if value == nil || value.Function == nil || value.ID == mir.NoValue {
 		return false
 	}
-	if complete[value] || visiting[value] {
+	if cached, ok := memo[value]; ok {
+		return cached
+	}
+	if visiting[value] {
 		return true
 	}
 	if len(value.Users) == 0 {
+		memo[value] = false
 		return false
 	}
 	visiting[value] = true
-	defer delete(visiting, value)
+	res := computeRangeYieldAllocationUsesAreLocalIR(value, module, visiting, memo, foundRangeCapture, hooks)
+	delete(visiting, value)
+	memo[value] = res
+	return res
+}
+
+func computeRangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, visiting, memo map[*mir.Value]bool, foundRangeCapture *bool, hooks EscapeHooks) bool {
 	function := value.Function
 	for _, user := range value.Users {
 		if user == nil || user.Block == nil || user.Block.Function != function {
@@ -495,7 +532,7 @@ func rangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, vi
 		switch user.Operation {
 		case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpSlice:
 			if len(user.Args) == 0 || user.Args[0] != value.ID ||
-				!rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, complete, foundRangeCapture, hooks) {
+				!rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, memo, foundRangeCapture, hooks) {
 				return false
 			}
 		case mir.OpUnOp:
@@ -515,13 +552,13 @@ func rangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, vi
 			for _, edge := range user.PhiEdges {
 				containsValue = containsValue || edge.Value == value.ID
 			}
-			if !containsValue || !rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, complete, foundRangeCapture, hooks) {
+			if !containsValue || !rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, memo, foundRangeCapture, hooks) {
 				return false
 			}
 		case mir.OpChangeType:
 			if len(user.Args) != 1 || user.Args[0] != value.ID ||
 				!types.Identical(types.Unalias(user.Type), types.Unalias(value.Type)) ||
-				!rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, complete, foundRangeCapture, hooks) {
+				!rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, memo, foundRangeCapture, hooks) {
 				return false
 			}
 		case mir.OpBinOp:
@@ -544,7 +581,6 @@ func rangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, vi
 			return false
 		}
 	}
-	complete[value] = true
 	return true
 }
 
@@ -892,23 +928,35 @@ func persistentStoreTarget(address mir.MemoryRef) bool {
 	return false
 }
 
-func recordEscapingValue(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, value mir.ValueID, position token.Pos, sink mir.EscapeSink, reason string) {
-	recordEscapingValueSeen(module, function, resolver, summary, value, position, sink, reason, make(map[mir.ValueID]bool))
+type escapeVisitKey struct {
+	id     mir.ValueID
+	reason string
 }
 
-func recordEscapingValueSeen(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, id mir.ValueID, position token.Pos, sink mir.EscapeSink, reason string, seen map[mir.ValueID]bool) {
+func recordEscapingValue(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, value mir.ValueID, position token.Pos, sink mir.EscapeSink, reason string) {
+	recordEscapingValueMemo(module, function, resolver, summary, value, position, sink, reason, make(map[mir.ValueID]bool), make(map[escapeVisitKey]bool))
+}
+
+func recordEscapingValueMemo(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, id mir.ValueID, position token.Pos, sink mir.EscapeSink, reason string, visiting map[mir.ValueID]bool, done map[escapeVisitKey]bool) {
 	value := function.Value(id)
 	if value == nil || !valueMayCarryReference(value.Type) {
 		return
 	}
-	if seen[id] {
+	key := escapeVisitKey{id: id, reason: reason}
+	if done[key] || visiting[id] {
 		return
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	visiting[id] = true
+	recordEscapingValueBody(module, function, resolver, summary, value, position, sink, reason, visiting, done)
+	delete(visiting, id)
+	done[key] = true
+}
+
+func recordEscapingValueBody(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, value *mir.Value, position token.Pos, sink mir.EscapeSink, reason string, visiting map[mir.ValueID]bool, done map[escapeVisitKey]bool) {
+	id := value.ID
 	if value.Def != nil && value.Def.Operation == mir.OpMakeClosure {
 		for _, binding := range value.Def.Args[1:] {
-			recordEscapingValueSeen(module, function, resolver, summary, binding, position, sink, reason+" (closure capture)", seen)
+			recordEscapingValueMemo(module, function, resolver, summary, binding, position, sink, reason+" (closure capture)", visiting, done)
 		}
 		return
 	}
@@ -917,24 +965,24 @@ func recordEscapingValueSeen(module *mir.Module, function *mir.Func, resolver mi
 		switch instruction.Operation {
 		case mir.OpMakeInterface, mir.OpChangeInterface, mir.OpChangeType:
 			if len(instruction.Args) != 0 {
-				recordEscapingValueSeen(module, function, resolver, summary, instruction.Args[0], position, sink, reason, seen)
+				recordEscapingValueMemo(module, function, resolver, summary, instruction.Args[0], position, sink, reason, visiting, done)
 				return
 			}
 		case mir.OpPhi:
 			for _, edge := range instruction.PhiEdges {
-				recordEscapingValueSeen(module, function, resolver, summary, edge.Value, position, sink, reason, seen)
+				recordEscapingValueMemo(module, function, resolver, summary, edge.Value, position, sink, reason, visiting, done)
 			}
 			return
 		case mir.OpConvert, mir.OpMultiConvert:
 			if len(instruction.Args) != 0 {
 				source := function.Value(instruction.Args[0])
 				if source != nil && (mir.PreservesMemoryRepresentation(source.Type, value.Type) || mir.IsUnsafePointerConversion(source.Type, value.Type)) {
-					recordEscapingValueSeen(module, function, resolver, summary, source.ID, position, sink, reason, seen)
+					recordEscapingValueMemo(module, function, resolver, summary, source.ID, position, sink, reason, visiting, done)
 					return
 				}
 			}
 		case mir.OpCall:
-			if recordCallResultOrigins(module, function, resolver, summary, instruction, position, sink, reason, seen) {
+			if recordCallResultOrigins(module, function, resolver, summary, instruction, position, sink, reason, visiting, done) {
 				return
 			}
 		}
@@ -964,17 +1012,17 @@ func recordEscapingValueSeen(module *mir.Module, function *mir.Func, resolver mi
 	}
 }
 
-func recordCallResultOrigins(module *mir.Module, caller *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, instruction *mir.Inst, position token.Pos, sink mir.EscapeSink, reason string, seen map[mir.ValueID]bool) bool {
+func recordCallResultOrigins(module *mir.Module, caller *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, instruction *mir.Inst, position token.Pos, sink mir.EscapeSink, reason string, visiting map[mir.ValueID]bool, done map[escapeVisitKey]bool) bool {
 	if instruction == nil || instruction.Call == nil {
 		return false
 	}
 	call := instruction.Call
 	if mir.IsUnsafeSliceCall(call) && len(call.Args) == 2 {
-		recordEscapingValueSeen(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (backing returned by unsafe.Slice)", seen)
+		recordEscapingValueMemo(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (backing returned by unsafe.Slice)", visiting, done)
 		return true
 	}
 	if mir.IsUnsafeBuiltinCall(call, "Add") && len(call.Args) == 2 {
-		recordEscapingValueSeen(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (pointer returned by unsafe.Add)", seen)
+		recordEscapingValueMemo(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (pointer returned by unsafe.Add)", visiting, done)
 		return true
 	}
 	callee := call.StaticCallee
@@ -982,17 +1030,18 @@ func recordCallResultOrigins(module *mir.Module, caller *mir.Func, resolver mir.
 		return false
 	}
 	if mir.IsUnsafeSliceDataCall(call) && len(call.Args) == 1 {
-		recordEscapingValueSeen(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (backing returned by unsafe.SliceData)", seen)
+		recordEscapingValueMemo(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (backing returned by unsafe.SliceData)", visiting, done)
 		return true
 	}
 	foundReturn := false
+	originMemo := make(map[escapeValueRef]returnedOriginsResult)
 	for _, block := range callee.Blocks {
 		for _, returned := range block.Instructions {
 			if returned.Operation != mir.OpReturn || len(returned.Args) == 0 {
 				continue
 			}
 			foundReturn = true
-			origins, known := returnedReferenceOrigins(callee, returned.Args[0], make(map[escapeValueRef]bool))
+			origins, known := returnedReferenceOriginsMemo(callee, returned.Args[0], make(map[escapeValueRef]bool), originMemo)
 			if !known {
 				summary.Unknown = true
 				summary.Values = true
@@ -1011,7 +1060,7 @@ func recordCallResultOrigins(module *mir.Module, caller *mir.Func, resolver mir.
 					recordUnknownEscapeOrigin(summary, bound, position, sink, reason+" (returned by a statically known callee)")
 					continue
 				}
-				recordEscapingValueSeen(module, caller, resolver, summary, bound.value, position, sink, reason+" (returned by a statically known callee)", seen)
+				recordEscapingValueMemo(module, caller, resolver, summary, bound.value, position, sink, reason+" (returned by a statically known callee)", visiting, done)
 			}
 		}
 	}
@@ -1023,24 +1072,38 @@ type escapeValueRef struct {
 	value    mir.ValueID
 }
 
-func returnedReferenceOrigins(function *mir.Func, id mir.ValueID, seen map[escapeValueRef]bool) ([]escapeValueRef, bool) {
+type returnedOriginsResult struct {
+	origins []escapeValueRef
+	known   bool
+}
+
+func returnedReferenceOriginsMemo(function *mir.Func, id mir.ValueID, visiting map[escapeValueRef]bool, memo map[escapeValueRef]returnedOriginsResult) ([]escapeValueRef, bool) {
 	ref := escapeValueRef{function: function, value: id}
+	if cached, ok := memo[ref]; ok {
+		return cached.origins, cached.known
+	}
 	value := function.Value(id)
 	if value == nil {
 		return nil, false
 	}
-	if seen[ref] {
+	if visiting[ref] {
 		return nil, true
 	}
-	seen[ref] = true
-	defer delete(seen, ref)
+	visiting[ref] = true
+	origins, known := computeReturnedReferenceOrigins(function, value, ref, visiting, memo)
+	delete(visiting, ref)
+	memo[ref] = returnedOriginsResult{origins: origins, known: known}
+	return origins, known
+}
+
+func computeReturnedReferenceOrigins(function *mir.Func, value *mir.Value, ref escapeValueRef, visiting map[escapeValueRef]bool, memo map[escapeValueRef]returnedOriginsResult) ([]escapeValueRef, bool) {
 	if value.Def != nil {
 		instruction := value.Def
 		switch instruction.Operation {
 		case mir.OpPhi:
 			var origins []escapeValueRef
 			for _, edge := range instruction.PhiEdges {
-				edgeOrigins, known := returnedReferenceOrigins(function, edge.Value, seen)
+				edgeOrigins, known := returnedReferenceOriginsMemo(function, edge.Value, visiting, memo)
 				if !known {
 					return nil, false
 				}
@@ -1049,20 +1112,20 @@ func returnedReferenceOrigins(function *mir.Func, id mir.ValueID, seen map[escap
 			return uniqueEscapeValues(origins), true
 		case mir.OpChangeType, mir.OpMakeInterface, mir.OpChangeInterface:
 			if len(instruction.Args) != 0 {
-				return returnedReferenceOrigins(function, instruction.Args[0], seen)
+				return returnedReferenceOriginsMemo(function, instruction.Args[0], visiting, memo)
 			}
 		case mir.OpConvert, mir.OpMultiConvert:
 			if len(instruction.Args) != 0 {
 				source := function.Value(instruction.Args[0])
 				if source != nil && (mir.PreservesMemoryRepresentation(source.Type, value.Type) || mir.IsUnsafePointerConversion(source.Type, value.Type)) {
-					return returnedReferenceOrigins(function, source.ID, seen)
+					return returnedReferenceOriginsMemo(function, source.ID, visiting, memo)
 				}
 			}
 		case mir.OpCall:
 			call := instruction.Call
 			if call != nil {
 				if mir.IsUnsafeSliceCall(call) && len(call.Args) == 2 || mir.IsUnsafeSliceDataCall(call) && len(call.Args) == 1 {
-					return returnedReferenceOrigins(function, call.Args[0], seen)
+					return returnedReferenceOriginsMemo(function, call.Args[0], visiting, memo)
 				}
 				callee := call.StaticCallee
 				if callee == nil {
@@ -1076,7 +1139,7 @@ func returnedReferenceOrigins(function *mir.Func, id mir.ValueID, seen map[escap
 							continue
 						}
 						found = true
-						returnedOrigins, known := returnedReferenceOrigins(callee, returned.Args[0], seen)
+						returnedOrigins, known := returnedReferenceOriginsMemo(callee, returned.Args[0], visiting, memo)
 						if !known {
 							return nil, false
 						}
