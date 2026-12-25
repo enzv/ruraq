@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
@@ -44,7 +45,7 @@ func main() {
 	os.Args = append([]string{os.Args[0]}, args...)
 
 	if len(args) > 0 && (args[0] == "-flags" || args[0] == "-V=full" || strings.HasSuffix(args[len(args)-1], ".cfg")) {
-		if len(args) == 1 && strings.HasSuffix(args[0], ".cfg") && tryFastNonBPFVetUnit(args[0]) {
+		if cfgPath, jsonOut, ok := parseFastVetArgs(args); ok && tryFastNonBPFVetUnit(cfgPath, jsonOut) {
 			stopDiag()
 			return
 		}
@@ -70,6 +71,7 @@ const vetxMagic = "vetx"
 
 type vetUnitConfig struct {
 	ID                        string            `json:"ID"`
+	Dir                       string            `json:"Dir"`
 	ImportPath                string            `json:"ImportPath"`
 	GoVersion                 string            `json:"GoVersion"`
 	GoFiles                   []string          `json:"GoFiles"`
@@ -88,13 +90,73 @@ type vetImporterFunc func(path string) (*types.Package, error)
 
 func (f vetImporterFunc) Import(path string) (*types.Package, error) { return f(path) }
 
+func parseFastVetArgs(args []string) (cfgPath string, jsonOut, ok bool) {
+	switch len(args) {
+	case 1:
+		if strings.HasSuffix(args[0], ".cfg") {
+			return args[0], false, true
+		}
+	case 2:
+		if (args[0] == "-json" || args[0] == "-json=true") && strings.HasSuffix(args[1], ".cfg") {
+			return args[1], true, true
+		}
+		if args[0] == "-json=false" && strings.HasSuffix(args[1], ".cfg") {
+			return args[1], false, true
+		}
+	}
+	return "", false, false
+}
+
+// isVetTestLeaf reports whether cfg describes a non-VetxOnly [*.test] leaf unit
+// that cannot be imported by any downstream vet action. External test packages
+// (*_test) are always leaves; internal test variants are leaves whenever the
+// package directory contains no sibling *_test.go files outside cfg.
+func isVetTestLeaf(cfg *vetUnitConfig) bool {
+	if cfg.VetxOnly || !strings.HasSuffix(cfg.ID, ".test]") {
+		return false
+	}
+	if strings.HasSuffix(cfg.ImportPath, "_test") {
+		return true
+	}
+	dir := cfg.Dir
+	if dir == "" && len(cfg.GoFiles) > 0 {
+		dir = filepath.Dir(cfg.GoFiles[0])
+	}
+	if dir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	inUnit := make(map[string]bool, len(cfg.GoFiles)+len(cfg.IgnoredFiles))
+	for _, f := range cfg.GoFiles {
+		inUnit[filepath.Base(f)] = true
+	}
+	for _, f := range cfg.IgnoredFiles {
+		inUnit[filepath.Base(f)] = true
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasSuffix(name, "_test.go") && !inUnit[name] {
+			return false
+		}
+	}
+	return true
+}
+
 // tryFastNonBPFVetUnit handles a go vet unitchecker invocation for packages
-// that neither import ruraq.dev nor contain //ruraq: directives. It skips
-// function-body typechecking, CFG/SSA construction, and analyzer execution,
-// exporting only package-level types in unitchecker's vetx format when
-// VetxOutput is requested. Any unexpected error returns false to fall back to
+// that neither import ruraq.dev nor contain //ruraq: directives. For leaf
+// [*.test] units it emits an empty completed package without parsing GoFiles
+// or reading PackageVetx. For importable units it skips function-body
+// typechecking, CFG/SSA construction, and analyzer execution, exporting only
+// package-level types in unitchecker's vetx format when VetxOutput is
+// requested. Any unexpected error returns false to fall back to
 // unitchecker.Main.
-func tryFastNonBPFVetUnit(cfgPath string) bool {
+func tryFastNonBPFVetUnit(cfgPath string, jsonOut bool) bool {
 	raw, err := os.ReadFile(cfgPath) //nolint:gosec // cfgPath is the go vet unitchecker config path
 	if err != nil {
 		return false
@@ -109,12 +171,26 @@ func tryFastNonBPFVetUnit(cfgPath string) bool {
 	}
 
 	if cfg.VetxOutput != "" {
-		if err := writeFastVetxOutput(&cfg); err != nil {
+		var writeErr error
+		if isVetTestLeaf(&cfg) {
+			writeErr = writeEmptyFastVetxOutput(&cfg)
+		} else {
+			writeErr = writeFastVetxOutput(&cfg)
+		}
+		if writeErr != nil {
 			return false
 		}
 	}
+	var stdoutData []byte
+	if jsonOut {
+		stdoutData = []byte("{}\n")
+	}
 	if cfg.Stdout != "" {
-		if err := os.WriteFile(cfg.Stdout, nil, 0o600); err != nil {
+		if err := os.WriteFile(cfg.Stdout, stdoutData, 0o600); err != nil {
+			return false
+		}
+	} else if len(stdoutData) > 0 {
+		if _, err := os.Stdout.Write(stdoutData); err != nil {
 			return false
 		}
 	}
@@ -161,6 +237,13 @@ func readVetxTypes(filename string) ([]byte, error) {
 	return data[12 : 12+typesLen], nil
 }
 
+func writeEmptyFastVetxOutput(cfg *vetUnitConfig) error {
+	fset := token.NewFileSet()
+	pkg := types.NewPackage(cfg.ImportPath, "test")
+	pkg.MarkComplete()
+	return writeVetxPackage(cfg.VetxOutput, fset, pkg)
+}
+
 func writeFastVetxOutput(cfg *vetUnitConfig) error {
 	fset := token.NewFileSet()
 	files := make([]*ast.File, 0, len(cfg.GoFiles))
@@ -168,6 +251,11 @@ func writeFastVetxOutput(cfg *vetUnitConfig) error {
 		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return err
+		}
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Body != nil {
+				fd.Body.List = nil
+			}
 		}
 		files = append(files, f)
 	}
@@ -203,12 +291,16 @@ func writeFastVetxOutput(cfg *vetUnitConfig) error {
 		Sizes:            types.SizesFor("gc", build.Default.GOARCH),
 		GoVersion:        cfg.GoVersion,
 		IgnoreFuncBodies: true,
+		FakeImportC:      true,
 	}
 	pkg, err := tc.Check(cfg.ImportPath, fset, files, nil)
 	if err != nil {
 		return err
 	}
+	return writeVetxPackage(cfg.VetxOutput, fset, pkg)
+}
 
+func writeVetxPackage(outPath string, fset *token.FileSet, pkg *types.Package) error {
 	var exportBuf bytes.Buffer
 	if err := gcexportdata.Write(&exportBuf, fset, pkg); err != nil {
 		return err
@@ -227,7 +319,7 @@ func writeFastVetxOutput(cfg *vetUnitConfig) error {
 	binary.LittleEndian.PutUint32(out[4:8], uint32(len(typesData)))
 	binary.LittleEndian.PutUint32(out[8:12], 0)
 	copy(out[12:], typesData)
-	return os.WriteFile(cfg.VetxOutput, out, 0o600)
+	return os.WriteFile(outPath, out, 0o600)
 }
 
 // startProcessDiagnostics consumes leading internal profile flags before a

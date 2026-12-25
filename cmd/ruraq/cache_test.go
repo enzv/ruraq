@@ -14,6 +14,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"io/fs"
 	"os"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+	"golang.org/x/tools/go/gcexportdata" //nolint:depguard // round-trip test verifies unitchecker vetx encoding
 	"golang.org/x/tools/txtar"
 )
 
@@ -2949,7 +2951,7 @@ func Valid() Code {
 			t.Fatal(err)
 		}
 
-		if !tryFastNonBPFVetUnit(cfgPath) {
+		if !tryFastNonBPFVetUnit(cfgPath, false) {
 			t.Fatal("tryFastNonBPFVetUnit returned false for non-BPF unit")
 		}
 		data, err := os.ReadFile(vetxOut)
@@ -2965,11 +2967,12 @@ func Valid() Code {
 	})
 
 	t.Run("go_vet_mixed_module", func(t *testing.T) {
-		ruraqBin := filepath.Join(t.TempDir(), "ruraq")
-		buildCmd := exec.Command("go", "build", "-o", ruraqBin, ".")
-		if out, err := buildCmd.CombinedOutput(); err != nil {
-			t.Fatalf("build ruraq binary: %v\n%s", err, out)
+		selfTestBin, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
 		}
+		ruraqBin := filepath.Join(t.TempDir(), "ruraq")
+		linkSweetRuraqBinary(t, selfTestBin, ruraqBin)
 
 		dir := buildModule(t, map[string]string{
 			"helper/helper.go": `package helper
@@ -3082,6 +3085,296 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict {
 		}
 		if !strings.Contains(string(out), "blocking channel receive") {
 			t.Fatalf("go vet output for invalid BPF package = %q, want blocking channel receive diagnostic", out)
+		}
+	})
+}
+
+func TestFastVetxCodecCompatibilityWithUnitchecker(t *testing.T) {
+	selfTestBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ruraqBin := filepath.Join(t.TempDir(), "ruraq")
+	linkSweetRuraqBinary(t, selfTestBin, ruraqBin)
+
+	t.Run("fast_to_unitchecker_generics_aliases_cgo", func(t *testing.T) {
+		dir := t.TempDir()
+		nonBPFSrc := `package nonbpf
+
+import "C"
+
+type VerdictAlias = uint32
+
+const Allow VerdictAlias = 1
+
+type Box[T comparable] struct {
+	Val T
+}
+
+func (b Box[T]) Get() T {
+	_ = undefinedMethodBodySymbolSkippedByFastVetx
+	return b.Val
+}
+
+func Unbox[T comparable](b Box[T]) T {
+	_ = undefinedSymbolSkippedByFastVetx
+	return b.Val
+}
+
+type Base struct {
+	ID uint32
+}
+
+type Derived struct {
+	Base
+	Flags uint32
+}
+
+func (d Derived) Sum() uint32 {
+	_ = anotherUndefinedBodySymbol
+	return d.ID + d.Flags
+}
+`
+		nonBPFPath := filepath.Join(dir, "nonbpf.go")
+		if err := os.WriteFile(nonBPFPath, []byte(nonBPFSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		nonBPFVetx := filepath.Join(dir, "nonbpf.vetx")
+		nonBPFCfg := &vetUnitConfig{
+			ID:         "example.com/codec/nonbpf",
+			ImportPath: "example.com/codec/nonbpf",
+			GoVersion:  "go1.27",
+			GoFiles:    []string{nonBPFPath},
+			ImportMap:  map[string]string{},
+			VetxOnly:   true,
+			VetxOutput: nonBPFVetx,
+		}
+		if err := writeFastVetxOutput(nonBPFCfg); err != nil {
+			t.Fatalf("writeFastVetxOutput(nonbpf): %v", err)
+		}
+
+		bpfSrc := `package bpfpkg
+
+import "example.com/codec/nonbpf"
+
+//ruraq:export eval_codec
+func EvalCodec(x nonbpf.VerdictAlias) uint32 {
+	b := nonbpf.Box[uint32]{Val: x}
+	d := nonbpf.Derived{Base: nonbpf.Base{ID: nonbpf.Unbox(b) + b.Get()}, Flags: nonbpf.Allow}
+	return d.Sum()
+}
+`
+		bpfPath := filepath.Join(dir, "bpfpkg.go")
+		if err := os.WriteFile(bpfPath, []byte(bpfSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bpfVetx := filepath.Join(dir, "bpfpkg.vetx")
+		bpfCfgPath := filepath.Join(dir, "bpfpkg.cfg")
+		bpfCfg := fmt.Sprintf(`{
+	"ID": "example.com/codec/bpfpkg",
+	"ImportPath": "example.com/codec/bpfpkg",
+	"GoVersion": "go1.27",
+	"GoFiles": [%q],
+	"ImportMap": {"example.com/codec/nonbpf": "example.com/codec/nonbpf"},
+	"PackageVetx": {"example.com/codec/nonbpf": %q},
+	"VetxOnly": false,
+	"VetxOutput": %q
+}`, bpfPath, nonBPFVetx, bpfVetx)
+		if err := os.WriteFile(bpfCfgPath, []byte(bpfCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command(ruraqBin, bpfCfgPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("unitchecker failed importing fast vetx: %v\n%s", err, out)
+		}
+
+		// Verify unitchecker actively analyzes the BPF package after importing fast vetx.
+		badBPFSrc := `package bpfpkg
+
+import "example.com/codec/nonbpf"
+
+//ruraq:export eval_codec
+func EvalCodec(x nonbpf.VerdictAlias) uint32 {
+	ch := make(chan uint32)
+	return <-ch + nonbpf.Allow + x
+}
+`
+		if err := os.WriteFile(bpfPath, []byte(badBPFSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badCmd := exec.Command(ruraqBin, bpfCfgPath)
+		out, err := badCmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected unitchecker diagnostic on invalid BPF package importing fast vetx, got nil\n%s", out)
+		}
+		if !strings.Contains(string(out), "blocking channel receive") {
+			t.Fatalf("unitchecker output = %q, want blocking channel receive", out)
+		}
+	})
+
+	t.Run("unitchecker_to_fast_consumer", func(t *testing.T) {
+		dir := buildModule(t, map[string]string{
+			"bpfmod/prog.go": `package bpfmod
+
+import "ruraq.dev"
+
+type FlowKey struct {
+	Src uint32
+	Dst uint32
+}
+
+const DefaultVerdict = ruraq.Pass
+
+func Ingress(_ *ruraq.XDP) ruraq.Verdict {
+	return DefaultVerdict
+}
+`,
+			"consumer/consumer.go": `package consumer
+
+import "example.com/buildapp/bpfmod"
+
+type Summary struct {
+	Key     bpfmod.FlowKey
+	Verdict uint32
+}
+
+func Make(k bpfmod.FlowKey) Summary {
+	return Summary{Key: k, Verdict: uint32(bpfmod.DefaultVerdict)}
+}
+`,
+		})
+
+		// Vetting ./consumer runs unitchecker with VetxOnly=true on bpfmod
+		// (because bpfmod imports ruraq.dev), then runs writeFastVetxOutput on
+		// consumer (a non-BPF package without test files) importing bpfmod's
+		// unitchecker-emitted vetx.
+		vetCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./consumer")
+		vetCmd.Dir = dir
+		if out, err := vetCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go vet ./consumer failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("test_leaf_bypass_and_sibling_xtest_safety", func(t *testing.T) {
+		// External *_test and standalone internal [*.test] leaf units emit an
+		// empty valid vetx without parsing GoFiles or reading PackageVetx.
+		for _, tc := range []struct {
+			name       string
+			id         string
+			importPath string
+			jsonOut    bool
+		}{
+			{
+				name:       "internal_test_leaf",
+				id:         "example.com/app/leaf [example.com/app/leaf.test]",
+				importPath: "example.com/app/leaf",
+				jsonOut:    false,
+			},
+			{
+				name:       "external_test_leaf_json",
+				id:         "example.com/app/leaf_test [example.com/app/leaf.test]",
+				importPath: "example.com/app/leaf_test",
+				jsonOut:    true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				leafDir := t.TempDir()
+				srcPath := filepath.Join(leafDir, "broken_test.go")
+				// Unparseable Go syntax (without //ruraq:) plus a missing
+				// PackageVetx path proves neither parser.ParseFile nor
+				// PackageVetx is opened on the test-leaf fast path.
+				if err := os.WriteFile(srcPath, []byte("package leaf\nfunc Broken( {\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				vetxOut := filepath.Join(leafDir, "leaf.vetx")
+				stdoutFile := filepath.Join(leafDir, "stdout.txt")
+				cfgPath := filepath.Join(leafDir, "leaf.cfg")
+				cfgJSON := fmt.Sprintf(`{
+	"ID": %q,
+	"Dir": %q,
+	"ImportPath": %q,
+	"GoVersion": "go1.27",
+	"GoFiles": [%q],
+	"ImportMap": {"example.com/missing": "example.com/missing"},
+	"PackageVetx": {"example.com/missing": %q},
+	"VetxOnly": false,
+	"VetxOutput": %q,
+	"Stdout": %q
+}`, tc.id, leafDir, tc.importPath, srcPath, filepath.Join(leafDir, "does-not-exist.vetx"), vetxOut, stdoutFile)
+				if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				if !tryFastNonBPFVetUnit(cfgPath, tc.jsonOut) {
+					t.Fatalf("tryFastNonBPFVetUnit(%s) = false, want true", tc.name)
+				}
+				typesData, err := readVetxTypes(vetxOut)
+				if err != nil {
+					t.Fatalf("readVetxTypes(%s): %v", tc.name, err)
+				}
+				prefixed := append([]byte{'i'}, typesData...)
+				pkg, err := gcexportdata.Read(bytes.NewReader(prefixed), token.NewFileSet(), make(map[string]*types.Package), tc.importPath)
+				if err != nil {
+					t.Fatalf("gcexportdata.Read(%s): %v", tc.name, err)
+				}
+				if !pkg.Complete() {
+					t.Fatalf("decoded leaf package %s is not marked complete", tc.name)
+				}
+				stdoutRaw, err := os.ReadFile(stdoutFile)
+				if err != nil {
+					t.Fatalf("read stdout file: %v", err)
+				}
+				wantStdout := ""
+				if tc.jsonOut {
+					wantStdout = "{}\n"
+				}
+				if string(stdoutRaw) != wantStdout {
+					t.Fatalf("stdout = %q, want %q", stdoutRaw, wantStdout)
+				}
+			})
+		}
+
+		// When a non-BPF package has both internal tests and an external
+		// package_test that imports both the package and ruraq.dev, the
+		// internal [pkg.test] unit must still export real types so the
+		// external test unit typechecks cleanly.
+		dualDir := buildModule(t, map[string]string{
+			"dual/lib.go": `package dual
+type Token uint32
+const Ready Token = 7
+`,
+			"dual/lib_test.go": `package dual
+import "testing"
+func TestInternal(t *testing.T) {
+	if Ready != 7 {
+		t.Fatal("unexpected")
+	}
+}
+`,
+			"dual/ext_test.go": `package dual_test
+import (
+	"testing"
+	"example.com/buildapp/dual"
+	"ruraq.dev"
+)
+func TestExternal(t *testing.T) {
+	var _ dual.Token = dual.Ready
+	var _ ruraq.Verdict = ruraq.Pass
+}
+`,
+		})
+		vetCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./dual")
+		vetCmd.Dir = dualDir
+		if out, err := vetCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go vet ./dual with internal + BPF external tests failed: %v\n%s", err, out)
+		}
+
+		// Also verify -json succeeds through go vet on non-BPF test packages.
+		jsonCmd := exec.Command("go", "vet", "-json", "-vettool="+ruraqBin, "./dual")
+		jsonCmd.Dir = dualDir
+		if out, err := jsonCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go vet -json ./dual failed: %v\n%s", err, out)
 		}
 	})
 }

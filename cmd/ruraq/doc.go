@@ -41,6 +41,11 @@
 // Go build tags are passed with -tags. Use -entry to select an entry function,
 // -license to set the BPF license, and -kernel-btf to provide reference BTF.
 //
+// When running go vet -vettool=$(go tool -n ruraq) across large monorepos,
+// scoping the command to datapath package subtrees (for example
+// ./pkg/datapath/...) or persisting GOCACHE in CI avoids redundant cmd/go
+// vet-action overhead on unrelated packages.
+//
 //	-a	force rebuilding of packages that are already up-to-date
 //	-check
 //		verify generated artifacts match disk without writing
