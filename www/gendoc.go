@@ -7,9 +7,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/doc"
@@ -17,6 +19,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -33,13 +36,44 @@ import (
 const modulePath = "ruraq.dev"
 
 func main() {
-	if err := run(); err != nil {
+	requireStdlib := flag.Bool("require-stdlib", false, "fail if www/static/data/stdlib.jsonl is missing or has failing audit subtests")
+	parseStdlibPath := flag.String("parse-stdlib", "", "parse a stdlib audit JSONL stream and print JSON to stdout")
+	flag.Parse()
+
+	if *parseStdlibPath != "" {
+		if err := runParseStdlib(*parseStdlibPath, *requireStdlib); err != nil {
+			fmt.Fprintln(os.Stderr, "gendoc:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := run(*requireStdlib); err != nil {
 		fmt.Fprintln(os.Stderr, "gendoc:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func runParseStdlib(path string, require bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	doc, err := parseStdlibAudit(f)
+	if err != nil {
+		return err
+	}
+	if require && doc.Summary != nil && doc.Summary.FailedSymbols > 0 {
+		return fmt.Errorf("%s contains %d failing stdlib audit subtest(s)", path, doc.Summary.FailedSymbols)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(doc)
+}
+
+func run(requireStdlib bool) error {
 	root, err := findRepoRoot()
 	if err != nil {
 		return err
@@ -60,6 +94,9 @@ func run() error {
 	}
 	if err := generateReferenceData(root, www); err != nil {
 		return fmt.Errorf("generate reference data: %w", err)
+	}
+	if err := generateStdlibData(root, www, requireStdlib); err != nil {
+		return fmt.Errorf("generate stdlib data: %w", err)
 	}
 	return nil
 }
@@ -1156,4 +1193,355 @@ func writeIfChanged(path string, contents []byte) error {
 		return err
 	}
 	return os.WriteFile(path, contents, 0o644)
+}
+
+type goTestEvent struct {
+	Time    string  `json:"Time"`
+	Action  string  `json:"Action"`
+	Package string  `json:"Package"`
+	Test    string  `json:"Test"`
+	Key     string  `json:"Key"`
+	Value   string  `json:"Value"`
+	Output  string  `json:"Output"`
+	Elapsed float64 `json:"Elapsed"`
+}
+
+type stdlibDoc struct {
+	Available     bool            `json:"available"`
+	GoVersion     string          `json:"goVersion,omitempty"`
+	KernelEnabled bool            `json:"kernelEnabled,omitempty"`
+	KernelRelease string          `json:"kernelRelease,omitempty"`
+	Commit        string          `json:"commit,omitempty"`
+	RunID         string          `json:"runId,omitempty"`
+	RunURL        string          `json:"runUrl,omitempty"`
+	GeneratedAt   string          `json:"generatedAt,omitempty"`
+	RawPath       string          `json:"rawPath,omitempty"`
+	Summary       *stdlibSummary  `json:"summary,omitempty"`
+	Packages      []stdlibPackage `json:"packages"`
+}
+
+type stdlibSummary struct {
+	TotalPackages      int `json:"totalPackages"`
+	SupportedPackages  int `json:"supportedPackages"`
+	PartialPackages    int `json:"partialPackages"`
+	TotalSymbols       int `json:"totalSymbols"`
+	VerifiedSymbols    int `json:"verifiedSymbols"`
+	CompiledSymbols    int `json:"compiledSymbols"`
+	GapSymbols         int `json:"gapSymbols"`
+	UnsupportedSymbols int `json:"unsupportedSymbols"`
+	FailedSymbols      int `json:"failedSymbols,omitempty"`
+}
+
+type stdlibPackage struct {
+	Path        string         `json:"path"`
+	Mode        string         `json:"mode"`
+	Status      string         `json:"status"`
+	Verified    int            `json:"verified"`
+	Compiled    int            `json:"compiled"`
+	Gaps        int            `json:"gaps"`
+	Unsupported int            `json:"unsupported"`
+	Symbols     []stdlibSymbol `json:"symbols"`
+}
+
+type stdlibSymbol struct {
+	Name         string `json:"name"`
+	Mode         string `json:"mode"`
+	Status       string `json:"status"`
+	Instructions int    `json:"instructions,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+func generateStdlibData(_, www string, require bool) error {
+	collisionPath := filepath.Join(www, "static", "data", "kernels", "stdlib-audit.jsonl")
+	if _, err := os.Stat(collisionPath); err == nil {
+		return fmt.Errorf("stdlib evidence collision: %s must not exist inside static/data/kernels/", collisionPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", collisionPath, err)
+	}
+
+	inPath := filepath.Join(www, "static", "data", "stdlib.jsonl")
+	outPath := filepath.Join(www, "data", "docs", "stdlib.json")
+
+	f, err := os.Open(inPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if require {
+				return fmt.Errorf("missing required stdlib audit evidence: %s", inPath)
+			}
+			empty := stdlibDoc{
+				Available: false,
+				Packages:  []stdlibPackage{},
+			}
+			if writeErr := writeJSON(outPath, empty); writeErr != nil {
+				return fmt.Errorf("write %s: %w", outPath, writeErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("open %s: %w", inPath, err)
+	}
+	defer f.Close()
+
+	doc, err := parseStdlibAudit(f)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", inPath, err)
+	}
+	if require && doc.Summary != nil && doc.Summary.FailedSymbols > 0 {
+		return fmt.Errorf("%s contains %d failing stdlib audit subtest(s)", inPath, doc.Summary.FailedSymbols)
+	}
+	if err := writeJSON(outPath, doc); err != nil {
+		return fmt.Errorf("write %s: %w", outPath, err)
+	}
+	return nil
+}
+
+type rawStdlibSubtest struct {
+	pkg     string
+	symbol  string
+	mode    string
+	status  string
+	outcome string
+	reason  string
+	errMsg  string
+	insns   int
+	action  string
+}
+
+func parseStdlibAudit(r io.Reader) (stdlibDoc, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+
+	doc := stdlibDoc{
+		Available: true,
+		RawPath:   "data/stdlib.jsonl",
+		Packages:  []stdlibPackage{},
+	}
+	subtests := make(map[string]*rawStdlibSubtest)
+	var lastTime string
+	lineNo := 0
+
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ev goTestEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			return stdlibDoc{}, fmt.Errorf("line %d: decode go test event: %w", lineNo, err)
+		}
+		if ev.Time != "" {
+			lastTime = ev.Time
+		}
+
+		if ev.Test == "TestStdlibAudit" && ev.Action == "attr" {
+			switch ev.Key {
+			case "stdlib.go_version":
+				doc.GoVersion = ev.Value
+			case "go.version":
+				if doc.GoVersion == "" {
+					doc.GoVersion = ev.Value
+				}
+			case "stdlib.kernel_enabled":
+				doc.KernelEnabled = ev.Value == "true"
+			case "stdlib.kernel_release":
+				doc.KernelRelease = ev.Value
+			case "kernel.release":
+				if doc.KernelRelease == "" {
+					doc.KernelRelease = ev.Value
+				}
+			case "build.commit":
+				doc.Commit = ev.Value
+			case "ci.run.id":
+				doc.RunID = ev.Value
+			case "ci.run.url":
+				doc.RunURL = ev.Value
+			}
+			continue
+		}
+
+		if !strings.HasPrefix(ev.Test, "TestStdlibAudit/") {
+			continue
+		}
+		st := subtests[ev.Test]
+		if st == nil {
+			st = &rawStdlibSubtest{}
+			subtests[ev.Test] = st
+		}
+
+		switch ev.Action {
+		case "attr":
+			switch ev.Key {
+			case "stdlib.pkg":
+				st.pkg = ev.Value
+			case "stdlib.package":
+				if st.pkg == "" {
+					st.pkg = ev.Value
+				}
+			case "stdlib.symbol":
+				st.symbol = ev.Value
+			case "stdlib.mode":
+				st.mode = ev.Value
+			case "stdlib.status":
+				st.status = ev.Value
+			case "stdlib.outcome":
+				st.outcome = ev.Value
+			case "stdlib.reason":
+				st.reason = ev.Value
+			case "stdlib.insns":
+				if n, err := strconv.Atoi(ev.Value); err == nil && n > 0 {
+					st.insns = n
+				}
+			case "program.insns":
+				if st.insns == 0 {
+					if n, err := strconv.Atoi(ev.Value); err == nil && n > 0 {
+						st.insns = n
+					}
+				}
+			case "verifier.error", "compiler.error":
+				if st.errMsg == "" {
+					st.errMsg = ev.Value
+				}
+			}
+		case "pass", "fail", "skip":
+			st.action = ev.Action
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return stdlibDoc{}, fmt.Errorf("scan stdlib audit stream: %w", err)
+	}
+
+	doc.GeneratedAt = lastTime
+	summary := &stdlibSummary{}
+	byPkg := make(map[string][]stdlibSymbol)
+
+	for _, st := range subtests {
+		if st.pkg == "" || st.symbol == "" {
+			continue
+		}
+		if st.action == "fail" {
+			summary.FailedSymbols++
+		}
+		mode := st.mode
+		if mode != "contract" {
+			mode = "ssa"
+		}
+		status := normalizeStdlibStatus(st.status, st.outcome, st.reason)
+		var reason string
+		if status == "gap" || status == "unsupported" {
+			reason = compactReason(st.reason)
+			if reason == "" {
+				reason = compactReason(st.errMsg)
+			}
+		}
+		byPkg[st.pkg] = append(byPkg[st.pkg], stdlibSymbol{
+			Name:         st.symbol,
+			Mode:         mode,
+			Status:       status,
+			Instructions: st.insns,
+			Reason:       reason,
+		})
+	}
+
+	pkgPaths := make([]string, 0, len(byPkg))
+	for pkg := range byPkg {
+		pkgPaths = append(pkgPaths, pkg)
+	}
+	sort.Strings(pkgPaths)
+
+	doc.Packages = make([]stdlibPackage, 0, len(pkgPaths))
+	for _, pkgPath := range pkgPaths {
+		syms := byPkg[pkgPath]
+		sort.Slice(syms, func(i, j int) bool {
+			if syms[i].Name != syms[j].Name {
+				return syms[i].Name < syms[j].Name
+			}
+			if syms[i].Status != syms[j].Status {
+				return syms[i].Status < syms[j].Status
+			}
+			return syms[i].Mode < syms[j].Mode
+		})
+
+		p := stdlibPackage{
+			Path:    pkgPath,
+			Mode:    "ssa",
+			Symbols: syms,
+		}
+		for _, s := range syms {
+			if s.Mode == "contract" {
+				p.Mode = "contract"
+			}
+			switch s.Status {
+			case "verified":
+				p.Verified++
+			case "compiled":
+				p.Compiled++
+			case "gap":
+				p.Gaps++
+			default:
+				p.Unsupported++
+			}
+		}
+		compiling := p.Verified + p.Compiled
+		nonCompiling := p.Gaps + p.Unsupported
+		switch {
+		case compiling == 0:
+			p.Status = "unsupported"
+		case nonCompiling > 0:
+			p.Status = "partial"
+		case p.Compiled > 0:
+			p.Status = "compiled"
+		default:
+			p.Status = "verified"
+		}
+
+		summary.TotalPackages++
+		switch p.Status {
+		case "verified", "compiled":
+			summary.SupportedPackages++
+		case "partial":
+			summary.PartialPackages++
+		}
+		summary.TotalSymbols += len(syms)
+		summary.VerifiedSymbols += p.Verified
+		summary.CompiledSymbols += p.Compiled
+		summary.GapSymbols += p.Gaps
+		summary.UnsupportedSymbols += p.Unsupported
+
+		doc.Packages = append(doc.Packages, p)
+	}
+
+	doc.Summary = summary
+	return doc, nil
+}
+
+func normalizeStdlibStatus(status, outcome, reason string) string {
+	switch status {
+	case "verified", "compiled", "gap", "unsupported":
+		return status
+	}
+	switch outcome {
+	case "verified":
+		return "verified"
+	case "compiled_only":
+		switch reason {
+		case "probe_only":
+			return "verified"
+		case "verifier_rejected":
+			return "gap"
+		default:
+			return "compiled"
+		}
+	case "compiler_gap", "diverged", "panic", "untested":
+		return "gap"
+	default:
+		return "unsupported"
+	}
+}
+
+func compactReason(raw string) string {
+	clean := strings.Join(strings.Fields(raw), " ")
+	if runes := []rune(clean); len(runes) > 160 {
+		return string(runes[:160])
+	}
+	return clean
 }

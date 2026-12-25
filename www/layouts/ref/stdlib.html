@@ -1,0 +1,178 @@
+{{ define "main" }}
+{{- $data := hugo.Data.docs.stdlib -}}
+<div class="page-banner page-banner-wide">
+  <div class="wrap">
+    <p class="page-crumb">/ref/stdlib/{{ partial "version.html" . }}</p>
+    <h1>{{ .Title }}</h1>
+    {{ .Content }}
+  </div>
+</div>
+
+<div class="gobuild-page" id="stdlibDashboard">
+  {{ if and $data $data.available }}
+    {{- $s := $data.summary -}}
+    {{- $rawPath := $data.rawPath | default "data/stdlib.jsonl" -}}
+    <div class="gobuild-controls">
+      <div class="wrap gobuild-controls-inner">
+        <label class="gobuild-control-label">
+          Filter:
+          <input type="search" id="stdlibFilter" class="gobuild-search" placeholder="package or symbol..." />
+        </label>
+        <label class="gobuild-control-label">
+          Mode:
+          <select id="stdlibModeSelect" class="gobuild-select">
+            <option value="all" selected>all</option>
+            <option value="ssa">ssa</option>
+            <option value="contract">contract</option>
+          </select>
+        </label>
+        <label class="gobuild-control-label">
+          Status:
+          <select id="stdlibStatusSelect" class="gobuild-select">
+            <option value="all" selected>all</option>
+            <option value="ok">{{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end }}</option>
+            <option value="partial">partial</option>
+            <option value="gap">gap</option>
+            <option value="unsupported">unsupported</option>
+          </select>
+        </label>
+        <span class="gobuild-summary" id="stdlibSummary">
+          {{- len $data.packages }} packages, {{ add $s.verifiedSymbols $s.compiledSymbols }}/{{ $s.totalSymbols }} {{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end -}}
+          {{- if and $data.kernelEnabled $data.kernelRelease }}, Linux {{ $data.kernelRelease }}{{ end -}}
+        </span>
+      </div>
+    </div>
+
+    <div class="wrap gobuild-table-wrap">
+      <table class="build" id="stdlibTable">
+        <thead>
+          <tr>
+            <th class="col-head-left">Package</th>
+            <th>Mode</th>
+            <th>Status</th>
+            <th>Symbols</th>
+            <th class="col-head-left">Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{ range $idx, $pkg := $data.packages }}
+            {{- $compiled := add $pkg.verified $pkg.compiled -}}
+            {{- $total := len $pkg.symbols -}}
+            {{- $symNames := slice -}}
+            {{- range $pkg.symbols -}}{{- $symNames = $symNames | append .name -}}{{- end -}}
+            {{- $statusClass := "noise" -}}
+            {{- if or (eq $pkg.status "verified") (eq $pkg.status "compiled") -}}{{- $statusClass = "ok" -}}
+            {{- else if eq $pkg.status "partial" -}}{{- $statusClass = "mixed" -}}
+            {{- else if eq $pkg.status "gap" -}}{{- $statusClass = "warn" -}}{{- end -}}
+            <tr class="build-row"
+                data-pkg-id="{{ $idx }}"
+                data-pkg="{{ $pkg.path | lower }}"
+                data-symbols="{{ delimit $symNames " " | lower }}"
+                data-status="{{ $pkg.status }}"
+                data-mode="{{ $pkg.mode }}"
+                data-has-gap="{{ if gt $pkg.gaps 0 }}true{{ else }}false{{ end }}">
+              <td class="subject-name">
+                <a href="https://pkg.go.dev/{{ $pkg.path }}" target="_blank" rel="noopener noreferrer">{{ $pkg.path }}</a>
+              </td>
+              <td class="result"><span class="ns">{{ $pkg.mode }}</span></td>
+              <td class="result"><span class="{{ $statusClass }}">{{ $pkg.status }}</span></td>
+              <td class="result"><span class="count">{{ $compiled }}/{{ $total }}</span></td>
+              <td class="count">{{ if gt $pkg.gaps 0 }}{{ $pkg.gaps }} gap{{ if gt $pkg.gaps 1 }}s{{ end }}{{ else }}{{ $total }} probe{{ if gt $total 1 }}s{{ end }}{{ end }}</td>
+            </tr>
+            {{ range $pkg.symbols }}
+              {{- $symClass := "noise" -}}
+              {{- if or (eq .status "verified") (eq .status "compiled") -}}{{- $symClass = "ok" -}}
+              {{- else if eq .status "gap" -}}{{- $symClass = "warn" -}}{{- end -}}
+              <tr class="build-case-row" data-parent-pkg="{{ $idx }}" hidden>
+                <td class="case-name">{{ .name }}</td>
+                <td class="result"><span class="noise">{{ if gt .instructions 0 }}{{ .instructions }} insns{{ else }}-{{ end }}</span></td>
+                <td class="result"><span class="{{ $symClass }}">{{ .status }}</span></td>
+                <td class="result"></td>
+                <td class="count">{{ with .reason }}{{ . }}{{ else }}-{{ end }}</td>
+              </tr>
+            {{ end }}
+          {{ end }}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="wrap">
+      <div class="gobuild-legend">
+        <span><span class="ok">{{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end }}</span> compiles to BPF ELF{{ if $data.kernelEnabled }} and passes verifier{{ end }}</span>
+        <span><span class="mixed">partial</span> some symbols compile</span>
+        <span><span class="warn">gap</span> compiler limitation on in-scope operation</span>
+        <span><span class="noise">unsupported</span> userspace / runtime operation</span>
+        {{ with $data.commit }}
+          {{- $short := . -}}
+          {{- if gt (len .) 8 -}}{{- $short = substr . 0 8 -}}{{- end -}}
+          <span>commit {{ if $data.runUrl }}<a href="{{ $data.runUrl }}" target="_blank" rel="noopener noreferrer"><code>{{ $short }}</code></a>{{ else }}<code>{{ $short }}</code>{{ end }}</span>
+        {{ end }}
+        {{ with $data.generatedAt }}
+          {{- $ts := . -}}
+          {{- if ge (len .) 19 -}}{{- $ts = printf "%s UTC" (replace (substr . 0 19) "T" " ") -}}{{- end -}}
+          <span>generated <code>{{ $ts }}</code></span>
+        {{ end }}
+        <span><a href="{{ $rawPath | relURL }}">[raw stdlib.jsonl]</a></span>
+      </div>
+    </div>
+
+    <script>
+    (() => {
+      const q = document.getElementById('stdlibFilter');
+      const modeSel = document.getElementById('stdlibModeSelect');
+      const statusSel = document.getElementById('stdlibStatusSelect');
+      const summary = document.getElementById('stdlibSummary');
+      const pkgRows = Array.from(document.querySelectorAll('#stdlibTable tbody > tr.build-row'));
+      const childrenByPkg = new Map();
+      for (const cr of document.querySelectorAll('#stdlibTable tbody > tr.build-case-row')) {
+        const id = cr.dataset.parentPkg;
+        if (!childrenByPkg.has(id)) childrenByPkg.set(id, []);
+        childrenByPkg.get(id).push(cr);
+      }
+      const expanded = new Set();
+      const baseSuffix = summary ? summary.textContent.replace(/^\d+ packages/, '') : '';
+
+      const apply = () => {
+        const needle = (q.value || '').trim().toLowerCase();
+        const mode = modeSel.value;
+        const status = statusSel.value;
+        let shown = 0;
+        for (const r of pkgRows) {
+          const textOk = !needle || r.dataset.pkg.includes(needle) || r.dataset.symbols.includes(needle);
+          const modeOk = mode === 'all' || r.dataset.mode === mode;
+          const statusOk = status === 'all' ||
+            (status === 'ok' && (r.dataset.status === 'verified' || r.dataset.status === 'compiled')) ||
+            (status === 'partial' && r.dataset.status === 'partial') ||
+            (status === 'gap' && r.dataset.hasGap === 'true') ||
+            (status === 'unsupported' && r.dataset.status === 'unsupported');
+          const visible = textOk && modeOk && statusOk;
+          r.hidden = !visible;
+          const kids = childrenByPkg.get(r.dataset.pkgId) || [];
+          const showKids = visible && (expanded.has(r.dataset.pkgId) || (needle !== '' && !r.dataset.pkg.includes(needle)));
+          for (const k of kids) k.hidden = !showKids;
+          if (visible) shown++;
+        }
+        if (summary) summary.textContent = shown + ' packages' + baseSuffix;
+      };
+
+      for (const r of pkgRows) {
+        r.addEventListener('click', (e) => {
+          if (e.target.closest('a')) return;
+          const id = r.dataset.pkgId;
+          if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+          apply();
+        });
+      }
+      q.addEventListener('input', apply);
+      modeSel.addEventListener('change', apply);
+      statusSel.addEventListener('change', apply);
+    })();
+    </script>
+  {{ else }}
+    <div class="wrap gobuild-table-wrap">
+      <p>No stdlib audit artifact is staged in this local build. Generate one with:</p>
+      <pre><code>make test AUDIT=1 && make site</code></pre>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

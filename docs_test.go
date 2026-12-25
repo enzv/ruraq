@@ -4,6 +4,7 @@
 package ruraq_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -1025,4 +1027,116 @@ func TestInstallCoversCrossTargets(t *testing.T) {
 			t.Errorf("www/content/doc/install.md missing cross-build target %q declared in Makefile", target)
 		}
 	}
+}
+
+func TestStdlibAuditParser(t *testing.T) {
+	t.Run("valid stream", func(t *testing.T) {
+		lines := strings.Join([]string{
+			`{"Time":"2026-12-24T10:00:00Z","Action":"run","Package":"ruraq.dev/internal","Test":"TestStdlibAudit"}`,
+			`{"Time":"2026-12-24T10:00:01Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/time/Now","Key":"stdlib.pkg","Value":"time"}`,
+			`{"Time":"2026-12-24T10:00:01Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/time/Now","Key":"stdlib.symbol","Value":"Now"}`,
+			`{"Time":"2026-12-24T10:00:01Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/time/Now","Key":"stdlib.mode","Value":"contract"}`,
+			`{"Time":"2026-12-24T10:00:01Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/time/Now","Key":"stdlib.status","Value":"verified"}`,
+			`{"Time":"2026-12-24T10:00:01Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/time/Now","Key":"stdlib.insns","Value":"12"}`,
+			`{"Time":"2026-12-24T10:00:01Z","Action":"pass","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/time/Now"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint","Key":"stdlib.pkg","Value":"encoding/binary"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint","Key":"stdlib.symbol","Value":"Varint"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint","Key":"stdlib.mode","Value":"ssa"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint","Key":"stdlib.status","Value":"compiled"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint","Key":"stdlib.insns","Value":"42"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint","Key":"stdlib.reason","Value":"no_kernel"}`,
+			`{"Time":"2026-12-24T10:00:02Z","Action":"skip","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Varint"}`,
+			`{"Time":"2026-12-24T10:00:03Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Append","Key":"stdlib.pkg","Value":"encoding/binary"}`,
+			`{"Time":"2026-12-24T10:00:03Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Append","Key":"stdlib.symbol","Value":"Append"}`,
+			`{"Time":"2026-12-24T10:00:03Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Append","Key":"stdlib.mode","Value":"ssa"}`,
+			`{"Time":"2026-12-24T10:00:03Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Append","Key":"stdlib.status","Value":"gap"}`,
+			`{"Time":"2026-12-24T10:00:03Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Append","Key":"stdlib.reason","Value":"bounds_proof"}`,
+			`{"Time":"2026-12-24T10:00:03Z","Action":"pass","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/encoding/binary/Append"}`,
+			`{"Time":"2026-12-24T10:00:04Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/os/Open","Key":"stdlib.pkg","Value":"os"}`,
+			`{"Time":"2026-12-24T10:00:04Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/os/Open","Key":"stdlib.symbol","Value":"Open"}`,
+			`{"Time":"2026-12-24T10:00:04Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/os/Open","Key":"stdlib.mode","Value":"contract"}`,
+			`{"Time":"2026-12-24T10:00:04Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/os/Open","Key":"stdlib.status","Value":"unsupported"}`,
+			`{"Time":"2026-12-24T10:00:04Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/os/Open","Key":"stdlib.reason","Value":"signature"}`,
+			`{"Time":"2026-12-24T10:00:04Z","Action":"pass","Package":"ruraq.dev/internal","Test":"TestStdlibAudit/os/Open"}`,
+			`{"Time":"2026-12-24T10:00:05Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.go_version","Value":"go1.27.4"}`,
+			`{"Time":"2026-12-24T10:00:05Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.kernel_enabled","Value":"true"}`,
+			`{"Time":"2026-12-24T10:00:05Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.kernel_release","Value":"7.3.8"}`,
+			`{"Time":"2026-12-24T10:00:05Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"build.commit","Value":"abcdef0123456789"}`,
+			`{"Time":"2026-12-24T10:00:05Z","Action":"pass","Package":"ruraq.dev/internal","Test":"TestStdlibAudit"}`,
+		}, "\n") + "\n"
+
+		inFile := filepath.Join(t.TempDir(), "stdlib.jsonl")
+		if err := os.WriteFile(inFile, []byte(lines), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+
+		cmd := exec.Command("go", "run", filepath.Join("www", "gendoc.go"), "-parse-stdlib", inFile)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("gendoc -parse-stdlib failed: %v\n%s", err, out)
+		}
+
+		var got struct {
+			Available     bool   `json:"available"`
+			GoVersion     string `json:"goVersion"`
+			KernelEnabled bool   `json:"kernelEnabled"`
+			KernelRelease string `json:"kernelRelease"`
+			Commit        string `json:"commit"`
+			RawPath       string `json:"rawPath"`
+			Summary       struct {
+				TotalPackages      int `json:"totalPackages"`
+				SupportedPackages  int `json:"supportedPackages"`
+				PartialPackages    int `json:"partialPackages"`
+				TotalSymbols       int `json:"totalSymbols"`
+				VerifiedSymbols    int `json:"verifiedSymbols"`
+				CompiledSymbols    int `json:"compiledSymbols"`
+				GapSymbols         int `json:"gapSymbols"`
+				UnsupportedSymbols int `json:"unsupportedSymbols"`
+			} `json:"summary"`
+			Packages []struct {
+				Path    string `json:"path"`
+				Mode    string `json:"mode"`
+				Status  string `json:"status"`
+				Symbols []struct {
+					Name         string `json:"name"`
+					Status       string `json:"status"`
+					Instructions int    `json:"instructions"`
+					Reason       string `json:"reason"`
+				} `json:"symbols"`
+			} `json:"packages"`
+		}
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("unmarshal parsed stdlib JSON: %v\n%s", err, out)
+		}
+
+		if !got.Available || got.GoVersion != "go1.27.4" || !got.KernelEnabled || got.KernelRelease != "7.3.8" || got.Commit != "abcdef0123456789" || got.RawPath != "data/stdlib.jsonl" {
+			t.Fatalf("unexpected top-level metadata: %+v", got)
+		}
+		if got.Summary.TotalPackages != 3 || got.Summary.SupportedPackages != 1 || got.Summary.PartialPackages != 1 ||
+			got.Summary.TotalSymbols != 4 || got.Summary.VerifiedSymbols != 1 || got.Summary.CompiledSymbols != 1 ||
+			got.Summary.GapSymbols != 1 || got.Summary.UnsupportedSymbols != 1 {
+			t.Fatalf("unexpected summary counts: %+v", got.Summary)
+		}
+		if len(got.Packages) != 3 || got.Packages[0].Path != "encoding/binary" || got.Packages[1].Path != "os" || got.Packages[2].Path != "time" {
+			t.Fatalf("packages not deterministically sorted: %+v", got.Packages)
+		}
+		if got.Packages[0].Status != "partial" || got.Packages[1].Status != "unsupported" || got.Packages[2].Status != "verified" {
+			t.Fatalf("unexpected package statuses: %+v", got.Packages)
+		}
+		ebSyms := got.Packages[0].Symbols
+		if len(ebSyms) != 2 || ebSyms[0].Name != "Append" || ebSyms[0].Reason != "bounds_proof" || ebSyms[1].Name != "Varint" || ebSyms[1].Reason != "" || ebSyms[1].Instructions != 42 {
+			t.Fatalf("unexpected encoding/binary symbols: %+v", ebSyms)
+		}
+	})
+
+	t.Run("corrupt json rejected", func(t *testing.T) {
+		badFile := filepath.Join(t.TempDir(), "corrupt.jsonl")
+		if err := os.WriteFile(badFile, []byte("{not valid json\n"), 0o600); err != nil {
+			t.Fatalf("write corrupt fixture: %v", err)
+		}
+		cmd := exec.Command("go", "run", filepath.Join("www", "gendoc.go"), "-parse-stdlib", badFile)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected error for corrupt JSONL, got success:\n%s", out)
+		}
+	})
 }
