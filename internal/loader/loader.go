@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// Package loader provides Go package loading, on-demand SSA hydration, AST
-// directive parsing, static global initialization, and SSA-to-MIR construction
-// for the Ruraq compiler frontend.
 package loader
 
 import (
 	"bytes"
+	"cmp"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -19,7 +18,9 @@ import (
 	"go/types"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -39,281 +40,178 @@ import (
 	"ruraq.dev/internal/mir"
 )
 
-// LoadMode is the standard go/packages load mode requested by Ruraq.
-const LoadMode = packages.NeedName |
-	packages.NeedFiles |
-	packages.NeedCompiledGoFiles |
-	packages.NeedImports |
-	packages.NeedDeps |
-	packages.NeedTypes |
-	packages.NeedSyntax |
-	packages.NeedTypesInfo |
-	packages.NeedTypesSizes |
-	packages.NeedEmbedFiles |
-	packages.NeedEmbedPatterns
-
-// DiscoverMode is the lightweight go/packages load mode used for Phase 1
-// candidate discovery without computing transitive dependencies or export files.
-const DiscoverMode = packages.NeedName |
-	packages.NeedFiles |
-	packages.NeedImports |
-	packages.NeedModule
-
-// ClosureMode is the go/packages load mode used for Phase 2 closure loading,
-// resolving transitive dependencies and compiler export files while deferring
-// source parsing and typechecking until compilation is required.
-const ClosureMode = packages.NeedName |
-	packages.NeedFiles |
-	packages.NeedCompiledGoFiles |
-	packages.NeedEmbedFiles |
-	packages.NeedEmbedPatterns |
-	packages.NeedImports |
-	packages.NeedDeps |
-	packages.NeedExportFile |
-	packages.NeedTypesSizes |
-	packages.NeedModule
-
-// ToolchainEnv holds the resolved Go toolchain version and GOROOT directory.
-type ToolchainEnv struct {
-	GoVersion string
-	GOROOT    string
-}
-
-type toolchainEnvKey struct {
-	goroot string
-	path   string
-}
-
-type toolchainEnvEntry struct {
-	env ToolchainEnv
-	err error
-}
-
-var (
-	toolchainEnvMu    sync.RWMutex
-	toolchainEnvCache = make(map[toolchainEnvKey]toolchainEnvEntry)
+const (
+	LoadMode = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+		packages.NeedImports | packages.NeedDeps | packages.NeedTypes | packages.NeedSyntax |
+		packages.NeedTypesInfo | packages.NeedTypesSizes | packages.NeedEmbedFiles | packages.NeedEmbedPatterns
+	DiscoverMode = packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedModule
+	ClosureMode  = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+		packages.NeedEmbedFiles | packages.NeedEmbedPatterns | packages.NeedImports |
+		packages.NeedDeps | packages.NeedExportFile | packages.NeedTypesSizes | packages.NeedModule
+	parseFlags = parser.AllErrors | parser.ParseComments | parser.SkipObjectResolution
 )
 
-// ResolveToolchainEnv resolves the active Go toolchain version and GOROOT
-// without spawning a subprocess. Results are memoized per (GOROOT, PATH)
-// environment tuple.
-func ResolveToolchainEnv(workingDir string) (ToolchainEnv, error) {
-	_ = workingDir
-	key := toolchainEnvKey{
-		goroot: os.Getenv("GOROOT"),
-		path:   os.Getenv("PATH"),
-	}
-	toolchainEnvMu.RLock()
-	if cached, ok := toolchainEnvCache[key]; ok {
-		toolchainEnvMu.RUnlock()
-		return cached.env, cached.err
-	}
-	toolchainEnvMu.RUnlock()
+func errf(f string, a ...any) error             { return diag.Errorf(f, a...) }
+func wrap(m string, e error) error              { return diag.Wrap(m, e) }
+func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
 
-	env, err := resolveToolchainEnvUncached(key.goroot, key.path)
-
-	toolchainEnvMu.Lock()
-	toolchainEnvCache[key] = toolchainEnvEntry{env: env, err: err}
-	toolchainEnvMu.Unlock()
-	return env, err
+type fc struct {
+	b bool
+	m string
 }
 
-func resolveToolchainEnvUncached(envGOROOT, envPATH string) (ToolchainEnv, error) {
-	goroot := strings.TrimSpace(envGOROOT)
-	if goroot != "" {
-		goroot = filepath.Clean(goroot)
-	}
-	if goroot == "" {
-		goroot = findGOROOTInPATH(envPATH)
-	}
-	if goroot == "" {
-		if candidate := strings.TrimSpace(build.Default.GOROOT); candidate != "" {
-			goroot = filepath.Clean(candidate)
-		}
-	}
-	if goroot == "" {
-		return ToolchainEnv{}, diag.Errorf("ruraq: could not determine GOROOT")
-	}
-	goVersion := readGOROOTVersion(goroot)
-	if goVersion == "" {
-		goVersion = strings.TrimSpace(runtime.Version())
-	}
-	if goVersion == "" {
-		return ToolchainEnv{}, diag.Errorf("ruraq: could not determine Go toolchain version for %s", goroot)
-	}
-	return ToolchainEnv{
-		GoVersion: goVersion,
-		GOROOT:    goroot,
-	}, nil
-}
-
-func findGOROOTInPATH(envPATH string) string {
-	binName := "go"
-	if runtime.GOOS == "windows" {
-		binName = "go.exe"
-	}
-	for _, dir := range filepath.SplitList(envPATH) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, binName)
-		info, err := os.Stat(candidate)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
-			continue
-		}
-		realBin, err := filepath.EvalSymlinks(candidate)
-		if err != nil {
-			realBin = candidate
-		}
-		root := filepath.Clean(filepath.Join(realBin, "..", ".."))
-		if isValidGOROOT(root) {
-			return root
+func firstFail(cs ...fc) string {
+	for _, c := range cs {
+		if c.b {
+			return c.m
 		}
 	}
 	return ""
 }
 
-func isValidGOROOT(root string) bool {
-	if root == "" {
-		return false
+func cacheGet[K comparable, V any](mu *sync.RWMutex, m map[K]V, hits *atomic.Int64, k K, load func() V) V {
+	mu.RLock()
+	if v, ok := m[k]; ok {
+		if hits != nil {
+			hits.Add(1)
+		}
+		mu.RUnlock()
+		return v
 	}
-	if info, err := os.Stat(filepath.Join(root, "VERSION")); err == nil && !info.IsDir() {
-		return true
+	mu.RUnlock()
+	v := load()
+	mu.Lock()
+	if ex, ok := m[k]; ok {
+		mu.Unlock()
+		return ex
 	}
-	if info, err := os.Stat(filepath.Join(root, "src", "runtime")); err == nil && info.IsDir() {
-		return true
+	m[k] = v
+	mu.Unlock()
+	return v
+}
+
+type (
+	ToolchainEnv struct{ GoVersion, GOROOT string }
+	tcKey        struct{ gr, path string }
+	tcEntry      struct {
+		env ToolchainEnv
+		err error
 	}
-	return false
+)
+
+var (
+	tcMu    sync.RWMutex
+	tcCache = map[tcKey]tcEntry{}
+)
+
+func ResolveToolchainEnv(_ string) (ToolchainEnv, error) {
+	k := tcKey{os.Getenv("GOROOT"), os.Getenv("PATH")}
+	e := cacheGet(&tcMu, tcCache, nil, k, func() tcEntry {
+		gr := strings.TrimSpace(k.gr)
+		if gr != "" {
+			gr = filepath.Clean(gr)
+		}
+		if gr == "" {
+			bin := "go"
+			if runtime.GOOS == "windows" {
+				bin = "go.exe"
+			}
+			for _, d := range filepath.SplitList(k.path) {
+				if d == "" {
+					continue
+				}
+				cand := filepath.Join(d, bin)
+				if fi, err := os.Stat(cand); err != nil || fi.IsDir() || (runtime.GOOS != "windows" && fi.Mode()&0o111 == 0) {
+					continue
+				}
+				rb, err := filepath.EvalSymlinks(cand)
+				if err != nil {
+					rb = cand
+				}
+				root := filepath.Clean(filepath.Join(rb, "..", ".."))
+				if vi, err := os.Stat(filepath.Join(root, "VERSION")); err == nil && !vi.IsDir() {
+					gr = root
+					break
+				}
+				if si, err := os.Stat(filepath.Join(root, "src", "runtime")); err == nil && si.IsDir() {
+					gr = root
+					break
+				}
+			}
+		}
+		if gr == "" {
+			if c := strings.TrimSpace(build.Default.GOROOT); c != "" {
+				gr = filepath.Clean(c)
+			}
+		}
+		if gr == "" {
+			return tcEntry{err: errf("ruraq: could not determine GOROOT")}
+		}
+		ver := ""
+		if data, err := os.ReadFile(filepath.Join(gr, "VERSION")); err == nil {
+			line, _, _ := strings.Cut(string(data), "\n")
+			ver = strings.TrimSpace(line)
+		}
+		if ver = cmp.Or(ver, strings.TrimSpace(runtime.Version())); ver == "" {
+			return tcEntry{err: errf("ruraq: could not determine Go toolchain version for %s", gr)}
+		}
+		return tcEntry{env: ToolchainEnv{ver, gr}}
+	})
+	return e.env, e.err
 }
 
-func readGOROOTVersion(goroot string) string {
-	data, err := os.ReadFile(filepath.Join(goroot, "VERSION")) //nolint:gosec // goroot is resolved from toolchain environment
-	if err != nil {
-		return ""
+type (
+	DiscoveredModule struct {
+		Path, Dir, GoMod, GoVersion string
+		Main                        bool
+		Replace                     *DiscoveredModule
 	}
-	line, _, _ := strings.Cut(string(data), "\n")
-	return strings.TrimSpace(line)
-}
+	DiscoveredPackage struct {
+		Dir, ImportPath, Name, ExportFile, ErrorMsg string
+		Standard, DepOnly, HasErrors                bool
+		GoFiles, CompiledGoFiles, EmbedFiles        []string
+		Imports, Deps                               []string
+		Module                                      *DiscoveredModule
+	}
+	LoadedClosure struct {
+		dir           string
+		buildTags     []string
+		overlay       map[string][]byte
+		explicitFiles []string
+		rawRoots      []*packages.Package
+		roots         []*DiscoveredPackage
+		byImportPath  map[string]*DiscoveredPackage
+		allPackages   []*DiscoveredPackage
+		mu            sync.Mutex
+		typechecked   map[*packages.Package]bool
+		materialized  map[*packages.Package]*CompiledPkg
+	}
+)
 
-// DiscoveredModule describes a Go module returned by DiscoverPackages or
-// LoadClosurePackages without exposing go/packages types.
-type DiscoveredModule struct {
-	Path      string
-	Main      bool
-	Dir       string
-	GoMod     string
-	GoVersion string
-	Replace   *DiscoveredModule
-}
-
-// DiscoveredPackage describes a Go package returned by DiscoverPackages or
-// LoadClosurePackages. GoFiles, CompiledGoFiles, and EmbedFiles contain
-// absolute paths as reported by go/packages.
-type DiscoveredPackage struct {
-	Dir             string
-	ImportPath      string
-	Name            string
-	Standard        bool
-	DepOnly         bool
-	ExportFile      string
-	GoFiles         []string
-	CompiledGoFiles []string
-	EmbedFiles      []string
-	Imports         []string
-	Deps            []string
-	Module          *DiscoveredModule
-	HasErrors       bool
-	ErrorMsg        string
-}
-
-// LoadedClosure holds the raw go/packages roots and pre-extracted metadata
-// views from a single ClosureMode load before source parsing or typechecking.
-// Callers inspect flat metadata views to compute build cache keys and pass only
-// cache-miss roots to MaterializeClosureSubset without triggering another load.
-type LoadedClosure struct {
-	dir           string
-	buildTags     []string
-	overlay       map[string][]byte
-	explicitFiles []string
-	rawRoots      []*packages.Package
-	roots         []*DiscoveredPackage
-	byImportPath  map[string]*DiscoveredPackage
-	allPackages   []*DiscoveredPackage
-
-	mu           sync.Mutex
-	typechecked  map[*packages.Package]bool
-	materialized map[*packages.Package]*CompiledPkg
-}
-
-// Roots returns the flat metadata views for the matched root packages in lc.
 func (lc *LoadedClosure) Roots() []*DiscoveredPackage {
 	if lc == nil {
 		return nil
 	}
 	return lc.roots
 }
-
-// PackageByPath returns the flat metadata view for importPath across all roots
-// and transitive dependencies in lc, or nil if not present.
-func (lc *LoadedClosure) PackageByPath(importPath string) *DiscoveredPackage {
+func (lc *LoadedClosure) PackageByPath(p string) *DiscoveredPackage {
 	if lc == nil {
 		return nil
 	}
-	return lc.byImportPath[importPath]
+	return lc.byImportPath[p]
 }
-
-// AllPackages returns flat metadata views for every unique package (roots and
-// transitive dependencies) in lc in deterministic order.
 func (lc *LoadedClosure) AllPackages() []*DiscoveredPackage {
 	if lc == nil {
 		return nil
 	}
 	return lc.allPackages
 }
-
-// ClosureFor returns the transitive package closure rooted at importPath with
-// the root marked DepOnly=false and all transitive dependencies marked
-// DepOnly=true. It returns false if importPath or any of its dependencies is
-// missing from lc.
-func (lc *LoadedClosure) ClosureFor(importPath string) ([]*DiscoveredPackage, bool) {
-	if lc == nil {
-		return nil, false
-	}
-	root := lc.byImportPath[importPath]
-	if root == nil {
-		return nil, false
-	}
-	closure := make([]*DiscoveredPackage, 0, 1+len(root.Deps))
-	rootCopy := *root
-	rootCopy.DepOnly = false
-	closure = append(closure, &rootCopy)
-	for _, depPath := range root.Deps {
-		if depPath == importPath {
-			continue
-		}
-		dep := lc.byImportPath[depPath]
-		if dep == nil {
-			return nil, false
-		}
-		depCopy := *dep
-		depCopy.DepOnly = true
-		closure = append(closure, &depCopy)
-	}
-	return closure, true
-}
-
-// ExplicitFiles returns any explicit .go files requested when lc was loaded.
 func (lc *LoadedClosure) ExplicitFiles() []string {
 	if lc == nil {
 		return nil
 	}
 	return slices.Clone(lc.explicitFiles)
 }
-
-// BuildTags returns the normalized build tags used to load lc.
 func (lc *LoadedClosure) BuildTags() []string {
 	if lc == nil {
 		return nil
@@ -321,143 +219,100 @@ func (lc *LoadedClosure) BuildTags() []string {
 	return slices.Clone(lc.buildTags)
 }
 
-// NormalizeBuildTags returns a deterministically sorted, deduplicated slice of
-// non-empty build tags. The input slice is not modified.
-func NormalizeBuildTags(tags []string) []string {
-	if len(tags) == 0 {
-		return nil
+func (lc *LoadedClosure) ClosureFor(importPath string) ([]*DiscoveredPackage, bool) {
+	if lc == nil || lc.byImportPath[importPath] == nil {
+		return nil, false
 	}
-	cleaned := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
+	root := lc.byImportPath[importPath]
+	out := make([]*DiscoveredPackage, 0, 1+len(root.Deps))
+	rc := *root
+	rc.DepOnly = false
+	out = append(out, &rc)
+	for _, dp := range root.Deps {
+		if dp == importPath {
 			continue
 		}
-		cleaned = append(cleaned, tag)
-	}
-	if len(cleaned) == 0 {
-		return nil
-	}
-	sort.Strings(cleaned)
-	unique := cleaned[:0]
-	for _, tag := range cleaned {
-		if len(unique) == 0 || unique[len(unique)-1] != tag {
-			unique = append(unique, tag)
+		dep := lc.byImportPath[dp]
+		if dep == nil {
+			return nil, false
 		}
+		dc := *dep
+		dc.DepOnly = true
+		out = append(out, &dc)
 	}
-	return unique
+	return out, true
 }
 
-// PackageConfig constructs the standard go/packages.Config for loading Go
-// packages from dir with normalized build tags and an optional file overlay.
+func NormalizeBuildTags(tags []string) []string {
+	var out []string
+	for _, t := range tags {
+		if t = strings.TrimSpace(t); t != "" {
+			out = append(out, t)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func PackageConfig(dir string, tags []string, overlay map[string][]byte) *packages.Config {
+	return newPkgConfig(dir, LoadMode, tags, overlay)
+}
+
+func newPkgConfig(dir string, mode packages.LoadMode, tags []string, ov map[string][]byte) *packages.Config {
 	cfg := &packages.Config{
-		Mode:    LoadMode,
-		Dir:     dir,
-		Tests:   false,
-		Overlay: overlay,
-		ParseFile: func(fset *token.FileSet, filename string, source []byte) (*ast.File, error) {
-			return parser.ParseFile(fset, filename, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
+		Mode: mode, Dir: dir, Overlay: ov,
+		ParseFile: func(fset *token.FileSet, fn string, src []byte) (*ast.File, error) {
+			return parser.ParseFile(fset, fn, src, parseFlags)
 		},
 	}
-	if normalized := NormalizeBuildTags(tags); len(normalized) != 0 {
-		cfg.BuildFlags = []string{"-tags=" + strings.Join(normalized, ",")}
+	if n := NormalizeBuildTags(tags); len(n) != 0 {
+		cfg.BuildFlags = []string{"-tags=" + strings.Join(n, ",")}
 	}
 	return cfg
 }
 
-type stdlibDirKey struct {
-	pkgDir  string
-	goarch  string
-	tagsKey string
-}
-
-type stdlibDirEntry struct {
-	files     []string
-	hasSFiles bool
-	err       error
-}
-
-type stdlibFileEntry struct {
-	data []byte
-	err  error
-}
-
-// stdlibSourceCache is a thread-safe read-only cache of $GOROOT/src file
-// selections and raw source bytes shared across compilations in a PackageCache.
-// AST nodes are never cached so parallel workers parse into independent FileSets.
-type stdlibSourceCache struct {
-	mu       sync.RWMutex
-	dirs     map[stdlibDirKey]stdlibDirEntry
-	files    map[string]stdlibFileEntry
-	dirHits  atomic.Int64
-	fileHits atomic.Int64
-}
-
-func newStdlibSourceCache() *stdlibSourceCache {
-	return &stdlibSourceCache{
-		dirs:  make(map[stdlibDirKey]stdlibDirEntry),
-		files: make(map[string]stdlibFileEntry),
+type (
+	stdlibDirKey   struct{ pkgDir, goarch, tagsKey string }
+	stdlibDirEntry struct {
+		files     []string
+		hasSFiles bool
+		err       error
 	}
-}
+	stdlibFileEntry struct {
+		data []byte
+		err  error
+	}
+	stdlibSourceCache struct {
+		mu                sync.RWMutex
+		dirs              map[stdlibDirKey]stdlibDirEntry
+		files             map[string]stdlibFileEntry
+		dirHits, fileHits atomic.Int64
+	}
+)
 
-func (sc *stdlibSourceCache) selectFiles(key stdlibDirKey, load func() ([]string, bool, error)) ([]string, bool, error) {
+func (sc *stdlibSourceCache) selectFiles(k stdlibDirKey, load func() ([]string, bool, error)) ([]string, bool, error) {
 	if sc == nil {
 		return load()
 	}
-	sc.mu.RLock()
-	if entry, ok := sc.dirs[key]; ok {
-		sc.dirHits.Add(1)
-		sc.mu.RUnlock()
-		return slices.Clone(entry.files), entry.hasSFiles, entry.err
-	}
-	sc.mu.RUnlock()
-
-	files, hasSFiles, err := load()
-	stored := stdlibDirEntry{
-		files:     slices.Clone(files),
-		hasSFiles: hasSFiles,
-		err:       err,
-	}
-
-	sc.mu.Lock()
-	if existing, ok := sc.dirs[key]; ok {
-		sc.mu.Unlock()
-		return slices.Clone(existing.files), existing.hasSFiles, existing.err
-	}
-	sc.dirs[key] = stored
-	sc.mu.Unlock()
-	return slices.Clone(stored.files), stored.hasSFiles, stored.err
+	e := cacheGet(&sc.mu, sc.dirs, &sc.dirHits, k, func() stdlibDirEntry {
+		f, s, err := load()
+		return stdlibDirEntry{slices.Clone(f), s, err}
+	})
+	return slices.Clone(e.files), e.hasSFiles, e.err
 }
 
-func (sc *stdlibSourceCache) readFile(filename string) ([]byte, error) {
+func (sc *stdlibSourceCache) readFile(fn string) ([]byte, error) {
 	if sc == nil {
-		return os.ReadFile(filename) //nolint:gosec // filename originates from $GOROOT/src hydration
+		return os.ReadFile(fn)
 	}
-	clean := filepath.Clean(filename)
-	sc.mu.RLock()
-	if entry, ok := sc.files[clean]; ok {
-		sc.fileHits.Add(1)
-		sc.mu.RUnlock()
-		return entry.data, entry.err
-	}
-	sc.mu.RUnlock()
-
-	data, err := os.ReadFile(clean) //nolint:gosec // filename originates from $GOROOT/src hydration
-	stored := stdlibFileEntry{data: data, err: err}
-
-	sc.mu.Lock()
-	if existing, ok := sc.files[clean]; ok {
-		sc.mu.Unlock()
-		return existing.data, existing.err
-	}
-	sc.files[clean] = stored
-	sc.mu.Unlock()
-	return stored.data, stored.err
+	clean := filepath.Clean(fn)
+	e := cacheGet(&sc.mu, sc.files, &sc.fileHits, clean, func() stdlibFileEntry {
+		d, err := os.ReadFile(clean)
+		return stdlibFileEntry{d, err}
+	})
+	return e.data, e.err
 }
 
-// PackageCache owns a thread-safe cache of loaded Go packages and their lazily
-// built SSA representations so concurrent compilations share frontend work.
 type PackageCache struct {
 	mu                sync.Mutex
 	sourcePackagePath string
@@ -468,14 +323,25 @@ type PackageCache struct {
 	stdlibSources     *stdlibSourceCache
 }
 
-// NewPackageCache creates a PackageCache bound to sourcePackagePath.
 func NewPackageCache(sourcePackagePath string) *PackageCache {
 	return &PackageCache{
 		sourcePackagePath: sourcePackagePath,
-		packages:          make(map[PackageKey]*CompiledPkg),
-		loading:           make(map[PackageKey]*packageLoad),
+		packages:          map[PackageKey]*CompiledPkg{},
+		loading:           map[PackageKey]*packageLoad{},
 		sharedLoads:       &atomic.Int64{},
-		stdlibSources:     newStdlibSourceCache(),
+		stdlibSources:     &stdlibSourceCache{dirs: map[stdlibDirKey]stdlibDirEntry{}, files: map[string]stdlibFileEntry{}},
+	}
+}
+
+func (c *PackageCache) initLocked() {
+	if c.packages == nil {
+		c.packages = map[PackageKey]*CompiledPkg{}
+	}
+	if c.loading == nil {
+		c.loading = map[PackageKey]*packageLoad{}
+	}
+	if c.stdlibSources == nil {
+		c.stdlibSources = &stdlibSourceCache{dirs: map[stdlibDirKey]stdlibDirEntry{}, files: map[string]stdlibFileEntry{}}
 	}
 }
 
@@ -484,56 +350,45 @@ func (c *PackageCache) sourceCache() *stdlibSourceCache {
 		return nil
 	}
 	c.mu.Lock()
-	if c.stdlibSources == nil {
-		c.stdlibSources = newStdlibSourceCache()
-	}
+	c.initLocked()
 	sc := c.stdlibSources
 	c.mu.Unlock()
 	return sc
 }
 
-// NewChildView returns an isolated PackageCache view that shares load counters
-// and the stdlib source cache with c while keeping its own package map for
-// scoped or overlaid builds.
 func (c *PackageCache) NewChildView() *PackageCache {
 	if c == nil {
 		return NewPackageCache("ruraq.dev")
 	}
 	c.mu.Lock()
+	c.initLocked()
 	if c.sharedLoads == nil {
 		c.sharedLoads = &atomic.Int64{}
 		c.sharedLoads.Store(int64(c.packageLoads))
 	}
-	if c.stdlibSources == nil {
-		c.stdlibSources = newStdlibSourceCache()
-	}
-	loads := c.sharedLoads
-	sc := c.stdlibSources
-	srcPath := c.sourcePackagePath
+	loads, sc, sp := c.sharedLoads, c.stdlibSources, c.sourcePackagePath
 	c.mu.Unlock()
 	return &PackageCache{
-		sourcePackagePath: srcPath,
-		packages:          make(map[PackageKey]*CompiledPkg),
-		loading:           make(map[PackageKey]*packageLoad),
-		sharedLoads:       loads,
-		stdlibSources:     sc,
+		sourcePackagePath: sp, packages: map[PackageKey]*CompiledPkg{}, loading: map[PackageKey]*packageLoad{},
+		sharedLoads: loads, stdlibSources: sc,
 	}
 }
 
-func (c *PackageCache) addPackageLoad() {
+func (c *PackageCache) bumpLoad(locked bool) {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
+	if !locked {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	}
 	if c.sharedLoads != nil {
 		c.sharedLoads.Add(1)
 	} else {
 		c.packageLoads++
 	}
-	c.mu.Unlock()
 }
 
-// PackageLoadCount returns the total number of go/packages loads performed.
 func (c *PackageCache) PackageLoadCount() int {
 	if c == nil {
 		return 0
@@ -546,7 +401,6 @@ func (c *PackageCache) PackageLoadCount() int {
 	return c.packageLoads
 }
 
-// CachedPackageCount returns the number of cached packages.
 func (c *PackageCache) CachedPackageCount() int {
 	if c == nil {
 		return 0
@@ -556,424 +410,601 @@ func (c *PackageCache) CachedPackageCount() int {
 	return len(c.packages)
 }
 
-// HasRetainedSSA reports whether any cached package currently holds built SSA state.
 func (c *PackageCache) HasRetainedSSA() bool {
 	if c == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, pkg := range c.packages {
-		pkg.ssaMu.Lock()
-		retained := pkg.ssaPackages != nil || pkg.ssaByTypes != nil || pkg.ssaBuilt
-		pkg.ssaMu.Unlock()
-		if retained {
+	for _, p := range c.packages {
+		p.ssaMu.Lock()
+		r := p.ssaPackages != nil || p.ssaByTypes != nil || p.ssaBuilt
+		p.ssaMu.Unlock()
+		if r {
 			return true
 		}
 	}
 	return false
 }
 
-// ReleaseSSA drops cached SSA graphs owned by c.
 func (c *PackageCache) ReleaseSSA() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	loaded := make([]*CompiledPkg, 0, len(c.packages))
-	for _, pkg := range c.packages {
-		loaded = append(loaded, pkg)
-	}
+	pkgs := slices.Collect(maps.Values(c.packages))
 	c.mu.Unlock()
-	for _, pkg := range loaded {
-		pkg.ReleaseSSA()
+	for _, p := range pkgs {
+		p.ReleaseSSA()
 	}
 }
 
-// LoadPackage loads and caches the package containing absPath with buildTags.
-func (c *PackageCache) LoadPackage(absPath string, buildTags []string, logger *slog.Logger) (*CompiledPkg, error) {
-	started := time.Now()
-	dir := filepath.Dir(absPath)
-	key := PackageKeyFor(dir, buildTags)
+func (c *PackageCache) SeedPackage(key PackageKey, pkg *CompiledPkg) {
+	if c != nil && pkg != nil {
+		c.mu.Lock()
+		c.initLocked()
+		c.packages[key] = pkg
+		c.mu.Unlock()
+	}
+}
 
+func (c *PackageCache) wrapCompiled(pkgs []*packages.Package, tags []string, ov map[string][]byte, exp []string, memo map[*packages.Package]*CompiledPkg) ([]*CompiledPkg, error) {
+	normTags, sc := NormalizeBuildTags(tags), c.sourceCache()
+	out := make([]*CompiledPkg, 0, len(pkgs))
+	for _, p := range pkgs {
+		if p == nil || p.Types == nil {
+			continue
+		}
+		for _, f := range exp {
+			if !ContainsCompiledGoFile(p.CompiledGoFiles, f) {
+				return nil, errf("file %s is not included in loaded package %s", f, p.PkgPath)
+			}
+		}
+		var cp *CompiledPkg
+		if memo != nil {
+			cp = memo[p]
+		}
+		if cp == nil {
+			cp = &CompiledPkg{
+				Loaded: []*packages.Package{p}, Root: p,
+				Sources: NewSourcePackageMap([]*packages.Package{p}), BuildTags: normTags, sourceCache: sc,
+			}
+			if memo != nil {
+				memo[p] = cp
+			}
+		} else {
+			cp.sourceCache = cmp.Or(cp.sourceCache, sc)
+		}
+		out = append(out, cp)
+		if c != nil && len(ov) == 0 && len(exp) == 0 && len(p.Syntax) != 0 {
+			if f := FirstCompiledFile(p); f != "" {
+				k := PackageKeyFor(filepath.Dir(f), tags)
+				c.mu.Lock()
+				c.initLocked()
+				if _, ex := c.packages[k]; !ex {
+					c.packages[k] = cp
+				}
+				c.mu.Unlock()
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *PackageCache) LoadPackage(absPath string, buildTags []string, logger *slog.Logger) (*CompiledPkg, error) {
+	started, dir := time.Now(), filepath.Dir(absPath)
+	key := PackageKeyFor(dir, buildTags)
 	c.mu.Lock()
-	if c.packages == nil {
-		c.packages = make(map[PackageKey]*CompiledPkg)
-	}
-	if c.loading == nil {
-		c.loading = make(map[PackageKey]*packageLoad)
-	}
+	c.initLocked()
 	if cached := c.packages[key]; cached != nil {
 		c.mu.Unlock()
-		pkg := ""
-		if cached.Root != nil {
-			pkg = cached.Root.PkgPath
-		}
-		logger.Debug("package loaded from cache", "pkg", pkg, "dir", dir, "cached", true, "duration", time.Since(started))
 		return cached, nil
 	}
-	if inflight := c.loading[key]; inflight != nil {
+	if in := c.loading[key]; in != nil {
 		c.mu.Unlock()
-		<-inflight.done
-		if inflight.err != nil {
-			return nil, inflight.err
-		}
-		pkg := ""
-		if inflight.loaded != nil && inflight.loaded.Root != nil {
-			pkg = inflight.loaded.Root.PkgPath
-		}
-		logger.Debug("package loaded from cache", "pkg", pkg, "dir", dir, "cached", true, "duration", time.Since(started))
-		return inflight.loaded, nil
+		<-in.done
+		return in.loaded, in.err
 	}
-	inflight := &packageLoad{done: make(chan struct{})}
-	c.loading[key] = inflight
+	in := &packageLoad{done: make(chan struct{})}
+	c.loading[key] = in
 	c.mu.Unlock()
 
-	loadedPackages, err := LoadCompilePackages(absPath, buildTags, c.sourcePackagePath)
+	pkgs, err := LoadCompilePackages(absPath, buildTags, c.sourcePackagePath)
 	var loaded *CompiledPkg
 	if err == nil {
-		loaded = &CompiledPkg{
-			Loaded:      loadedPackages,
-			BuildTags:   NormalizeBuildTags(buildTags),
-			sourceCache: c.sourceCache(),
-		}
-		if len(loadedPackages) == 1 {
-			loaded.Root = loadedPackages[0]
-			loaded.Sources = NewSourcePackageMap(loadedPackages)
+		loaded = &CompiledPkg{Loaded: pkgs, BuildTags: NormalizeBuildTags(buildTags), sourceCache: c.sourceCache()}
+		if len(pkgs) == 1 {
+			loaded.Root, loaded.Sources = pkgs[0], NewSourcePackageMap(pkgs)
 		}
 	}
-
 	c.mu.Lock()
 	if err == nil {
 		if cached := c.packages[key]; cached != nil {
 			loaded = cached
 		} else {
 			c.packages[key] = loaded
-			if c.sharedLoads != nil {
-				c.sharedLoads.Add(1)
-			} else {
-				c.packageLoads++
-			}
+			c.bumpLoad(true)
 		}
 	}
-	inflight.loaded = loaded
-	inflight.err = err
+	in.loaded, in.err = loaded, err
 	delete(c.loading, key)
-	close(inflight.done)
+	close(in.done)
 	c.mu.Unlock()
-	if err != nil {
-		return nil, err
+	if err == nil && logger != nil && loaded != nil && loaded.Root != nil {
+		logger.Debug("package loaded", "pkg", loaded.Root.PkgPath, "dir", dir, "files", len(loaded.Root.CompiledGoFiles), "duration", time.Since(started))
 	}
-	pkg := ""
-	files := 0
-	if loaded != nil && loaded.Root != nil {
-		pkg = loaded.Root.PkgPath
-		files = len(loaded.Root.CompiledGoFiles)
-	}
-	logger.Debug("package loaded", "pkg", pkg, "dir", dir, "cached", false, "files", files, "duration", time.Since(started))
-	return loaded, nil
+	return loaded, err
 }
 
-// LoadPackagePatterns loads all packages matched by patterns in dir with optional overlay.
 func (c *PackageCache) LoadPackagePatterns(dir string, patterns, buildTags []string, overlay map[string][]byte, logger *slog.Logger) ([]*CompiledPkg, error) {
 	started := time.Now()
-	resolvedDir, err := filepath.Abs(dir)
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return nil, diag.Wrap("resolve package directory", err)
+		return nil, wrap("resolve package directory", err)
 	}
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
 	if len(overlay) == 0 && len(patterns) == 1 && patterns[0] == "." {
-		key := PackageKeyFor(resolvedDir, buildTags)
 		c.mu.Lock()
-		cached, ok := c.packages[key]
+		cached, ok := c.packages[PackageKeyFor(absDir, buildTags)]
 		c.mu.Unlock()
 		if ok {
-			logger.Debug("package pattern loaded from cache", "pkg", cached.Root.PkgPath, "dir", resolvedDir, "cached", true, "duration", time.Since(started))
 			return []*CompiledPkg{cached}, nil
 		}
 	}
-	resolvedOverlay := make(map[string][]byte, len(overlay))
-	for path, content := range overlay {
-		resolvedOverlay[path] = content
-	}
-	resolvedPatterns, fileOverlay, explicitFiles, loadDir, err := PackageInputs(resolvedDir, patterns)
+	_, ov, exp, roots, _, err := loadUniqueRaw(absDir, ClosureMode, patterns, buildTags, overlay)
 	if err != nil {
 		return nil, err
 	}
-	for path, content := range fileOverlay {
-		if _, exists := resolvedOverlay[path]; !exists {
-			resolvedOverlay[path] = content
-		}
-	}
-	roots, err := LoadGoPackages(loadDir, resolvedPatterns, buildTags, resolvedOverlay, c.sourcePackagePath)
-	if err != nil {
+	if err := typecheckSelected(roots, ov, c.sourcePackagePath, nil); err != nil {
 		return nil, err
 	}
 	if err := CollectUnconditionalPackageErrors(roots); err != nil {
 		return nil, err
 	}
-	unique := UniqueListedPackages(roots)
-	if len(unique) == 0 {
-		return nil, diag.Errorf("no Go packages matched %s", strings.Join(patterns, ", "))
+	if len(roots) == 0 {
+		return nil, errf("no Go packages matched %s", strings.Join(patterns, ", "))
 	}
-	loaded := make([]*CompiledPkg, 0, len(unique))
-	for _, pkg := range unique {
-		if pkg == nil || pkg.Types == nil {
-			continue
-		}
-		if len(explicitFiles) != 0 {
-			for _, file := range explicitFiles {
-				if !ContainsCompiledGoFile(pkg.CompiledGoFiles, file) {
-					return nil, diag.Errorf("file %s is not included in loaded package %s", file, pkg.PkgPath)
-				}
-			}
-		}
-		compiled := &CompiledPkg{
-			Loaded:      []*packages.Package{pkg},
-			Root:        pkg,
-			Sources:     NewSourcePackageMap([]*packages.Package{pkg}),
-			BuildTags:   NormalizeBuildTags(buildTags),
-			sourceCache: c.sourceCache(),
-		}
-		loaded = append(loaded, compiled)
-		if len(resolvedOverlay) == 0 && len(explicitFiles) == 0 && len(pkg.Syntax) != 0 {
-			if file := FirstCompiledFile(pkg); file != "" {
-				key := PackageKeyFor(filepath.Dir(file), buildTags)
-				c.mu.Lock()
-				if _, exists := c.packages[key]; !exists {
-					c.packages[key] = compiled
-				}
-				c.mu.Unlock()
-			}
-		}
+	loaded, err := c.wrapCompiled(roots, buildTags, ov, exp, nil)
+	if err != nil {
+		return nil, err
 	}
-	c.addPackageLoad()
-	logger.Debug("package patterns loaded", "dir", resolvedDir, "patterns", strings.Join(patterns, ","), "packages", len(loaded), "duration", time.Since(started))
+	c.bumpLoad(false)
+	if logger != nil {
+		logger.Debug("package patterns loaded", "dir", absDir, "packages", len(loaded), "duration", time.Since(started))
+	}
 	return loaded, nil
 }
 
-// DiscoverPackages runs a lightweight Phase 1 go/packages load using
-// DiscoverMode (without NeedDeps or NeedExportFile) and returns flat metadata
-// for every matched root package.
 func DiscoverPackages(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*DiscoveredPackage, error) {
-	return discoverPackagesRaw(dir, patterns, buildTags, overlay)
+	_, _, _, roots, gs, err := loadUniqueRaw(dir, DiscoverMode, patterns, buildTags, overlay)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*DiscoveredPackage, 0, len(roots))
+	for _, p := range roots {
+		if p != nil {
+			out = append(out, discoveredPkgFromRaw(p, false, gs, nil))
+		}
+	}
+	return out, nil
 }
 
-// DiscoverPackages runs a lightweight Phase 1 go/packages load using
-// DiscoverMode and increments c's package load count.
 func (c *PackageCache) DiscoverPackages(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*DiscoveredPackage, error) {
-	pkgs, err := discoverPackagesRaw(dir, patterns, buildTags, overlay)
-	if err != nil {
-		return nil, err
+	pkgs, err := DiscoverPackages(dir, patterns, buildTags, overlay)
+	if err == nil {
+		c.bumpLoad(false)
 	}
-	c.addPackageLoad()
-	return pkgs, nil
+	return pkgs, err
 }
 
-// LoadClosurePackages runs a Phase 2 go/packages load using ClosureMode
-// (including NeedDeps and NeedExportFile) without parsing or typechecking
-// source files, returning an opaque LoadedClosure suitable for cache key
-// computation and lazy subset materialization.
 func LoadClosurePackages(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
-	return loadClosurePackagesRaw(dir, patterns, buildTags, overlay)
-}
-
-// LoadClosurePackages runs a Phase 2 go/packages load using ClosureMode and
-// increments c's package load count.
-func (c *PackageCache) LoadClosurePackages(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
-	closure, err := loadClosurePackagesRaw(dir, patterns, buildTags, overlay)
+	loadDir, resOv, exp, roots, gs, err := loadUniqueRaw(dir, ClosureMode, patterns, buildTags, overlay)
 	if err != nil {
 		return nil, err
 	}
-	c.addPackageLoad()
-	return closure, nil
+	rootSet := map[*packages.Package]bool{}
+	for _, r := range roots {
+		rootSet[r] = true
+	}
+	depsMemo := map[*packages.Package][]string{}
+	computeDeps := func(start *packages.Package) []string {
+		if c, ok := depsMemo[start]; ok {
+			return c
+		}
+		seen, paths := map[*packages.Package]bool{}, map[string]struct{}{}
+		var walk func(*packages.Package)
+		walk = func(p *packages.Package) {
+			if p == nil || seen[p] {
+				return
+			}
+			seen[p] = true
+			for _, imp := range p.Imports {
+				if imp != nil {
+					if imp.PkgPath != "" && imp.PkgPath != start.PkgPath {
+						paths[imp.PkgPath] = struct{}{}
+					}
+					walk(imp)
+				}
+			}
+		}
+		walk(start)
+		d := sortedKeys(paths)
+		depsMemo[start] = d
+		return d
+	}
+	byPtr, byPath := map[*packages.Package]*DiscoveredPackage{}, map[string]*DiscoveredPackage{}
+	var all []*DiscoveredPackage
+	packages.Visit(roots, func(p *packages.Package) bool {
+		if p == nil || byPtr[p] != nil {
+			return false
+		}
+		dp := discoveredPkgFromRaw(p, !rootSet[p], gs, computeDeps(p))
+		byPtr[p] = dp
+		if dp.ImportPath != "" {
+			if prev := byPath[dp.ImportPath]; prev == nil || (prev.DepOnly && !dp.DepOnly) {
+				byPath[dp.ImportPath] = dp
+			}
+		}
+		all = append(all, dp)
+		return true
+	}, nil)
+	sort.Slice(all, func(i, j int) bool {
+		return cmp.Or(cmp.Compare(all[i].ImportPath, all[j].ImportPath), cmp.Compare(all[i].Dir, all[j].Dir)) < 0
+	})
+	rv := make([]*DiscoveredPackage, 0, len(roots))
+	for _, r := range roots {
+		if dp := byPtr[r]; dp != nil {
+			rv = append(rv, dp)
+		}
+	}
+	return &LoadedClosure{
+		dir: loadDir, buildTags: NormalizeBuildTags(buildTags), overlay: resOv, explicitFiles: exp,
+		rawRoots: roots, roots: rv, byImportPath: byPath, allPackages: all,
+	}, nil
 }
 
-// MaterializeClosureSubset typechecks and caches only the selected subset of
-// roots from closure without issuing any additional go/packages load. Passing
-// rootDirs == nil materializes every root in closure; keys in rootDirs may be
-// package directories or import paths.
+func (c *PackageCache) LoadClosurePackages(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
+	cl, err := LoadClosurePackages(dir, patterns, buildTags, overlay)
+	if err == nil {
+		c.bumpLoad(false)
+	}
+	return cl, err
+}
+
+func canonVariants(p string) (out []string) {
+	if p == "" {
+		return nil
+	}
+	out = append(out, p, filepath.Clean(p))
+	if abs, err := filepath.Abs(p); err == nil {
+		out = append(out, filepath.Clean(abs))
+		if res, err := filepath.EvalSymlinks(abs); err == nil {
+			out = append(out, filepath.Clean(res))
+		}
+	}
+	return out
+}
+
 func (c *PackageCache) MaterializeClosureSubset(closure *LoadedClosure, rootDirs map[string]bool, logger *slog.Logger) ([]*CompiledPkg, error) {
 	if closure == nil {
-		return nil, diag.Errorf("ruraq: nil package closure")
-	}
-	if logger == nil {
-		logger = slog.New(slog.DiscardHandler)
+		return nil, errf("ruraq: nil package closure")
 	}
 	started := time.Now()
-
 	closure.mu.Lock()
 	defer closure.mu.Unlock()
-
 	if rootDirs != nil && len(rootDirs) == 0 {
 		return nil, nil
 	}
-
-	var selected []*packages.Package
+	var sel []*packages.Package
 	if rootDirs == nil {
-		selected = append(selected, closure.rawRoots...)
+		sel = slices.Clone(closure.rawRoots)
 	} else {
-		canonDirs := make(map[string]bool, len(rootDirs))
-		for key, want := range rootDirs {
-			if !want {
-				continue
-			}
-			canonDirs[key] = true
-			if abs, err := filepath.Abs(key); err == nil {
-				canonDirs[filepath.Clean(abs)] = true
-				if resolved, resolveErr := filepath.EvalSymlinks(abs); resolveErr == nil {
-					canonDirs[filepath.Clean(resolved)] = true
+		canon := map[string]bool{}
+		for k, want := range rootDirs {
+			if want {
+				for _, v := range canonVariants(k) {
+					canon[v] = true
 				}
 			}
 		}
-		for _, pkg := range closure.rawRoots {
-			if pkg == nil {
-				continue
-			}
-			if matchesClosureRoot(pkg, rootDirs, canonDirs) {
-				selected = append(selected, pkg)
+		for _, p := range closure.rawRoots {
+			if p != nil && (rootDirs[p.PkgPath] || rootDirs[p.Dir] || slices.ContainsFunc(canonVariants(pkgDirOf(p)), func(v string) bool { return canon[v] })) {
+				sel = append(sel, p)
 			}
 		}
 	}
-	selected = UniqueListedPackages(selected)
-	if len(selected) == 0 {
+	sel = UniqueListedPackages(sel)
+	if len(sel) == 0 {
 		return nil, nil
 	}
-	if err := CollectUnconditionalPackageErrors(selected); err != nil {
+	if err := CollectUnconditionalPackageErrors(sel); err != nil {
 		return nil, err
 	}
-
-	sourcePkgPath := "ruraq.dev"
+	sp := "ruraq.dev"
 	if c != nil && c.sourcePackagePath != "" {
-		sourcePkgPath = c.sourcePackagePath
-	}
-	if err := loadDependencyExportTypes(selected, sourcePkgPath); err != nil {
-		return nil, err
+		sp = c.sourcePackagePath
 	}
 	if closure.typechecked == nil {
-		closure.typechecked = make(map[*packages.Package]bool)
+		closure.typechecked = map[*packages.Package]bool{}
 	}
-	if err := typecheckLoadedPackagesWithMemo(selected, closure.overlay, sourcePkgPath, closure.typechecked); err != nil {
+	if err := typecheckSelected(sel, closure.overlay, sp, closure.typechecked); err != nil {
 		return nil, err
 	}
-	if err := CollectUnconditionalPackageErrors(selected); err != nil {
+	if err := CollectUnconditionalPackageErrors(sel); err != nil {
 		return nil, err
 	}
-
 	if closure.materialized == nil {
-		closure.materialized = make(map[*packages.Package]*CompiledPkg, len(selected))
+		closure.materialized = make(map[*packages.Package]*CompiledPkg, len(sel))
 	}
-	loaded := make([]*CompiledPkg, 0, len(selected))
-	for _, pkg := range selected {
-		if pkg == nil || pkg.Types == nil {
+	loaded, err := c.wrapCompiled(sel, closure.buildTags, closure.overlay, closure.explicitFiles, closure.materialized)
+	if err == nil && logger != nil {
+		logger.Debug("closure subset materialized", "dir", closure.dir, "packages", len(loaded), "duration", time.Since(started))
+	}
+	return loaded, err
+}
+
+func pkgDirOf(p *packages.Package) string {
+	if p == nil {
+		return ""
+	}
+	if p.Dir != "" {
+		return p.Dir
+	}
+	if f := FirstCompiledFile(p); f != "" {
+		return filepath.Dir(f)
+	}
+	return ""
+}
+
+type (
+	packageLoad struct {
+		done   chan struct{}
+		loaded *CompiledPkg
+		err    error
+	}
+	PackageKey  struct{ dir, buildTags string }
+	CompiledPkg struct {
+		Loaded           []*packages.Package
+		Root             *packages.Package
+		Sources          SourcePackageMap
+		BuildTags        []string
+		sourceCache      *stdlibSourceCache
+		ssaMu            sync.Mutex
+		ssaPackages      []*ssa.Package
+		ssaByTypes       map[*types.Package]*ssa.Package
+		builtSSAPackages map[*ssa.Package]bool
+		toleratedFuncs   map[*ast.FuncDecl]bool
+		ssaBuilt         bool
+		mutationMu       sync.Mutex
+		mutationsOK      bool
+		mutations        map[*types.Var]bool
+		mutationErr      error
+	}
+)
+
+func (l *CompiledPkg) RootSource() *SourcePackage {
+	if l == nil || l.Root == nil {
+		return nil
+	}
+	return cmp.Or(l.Sources[l.Root.Types], &SourcePackage{Package: l.Root, Root: true})
+}
+func (l *CompiledPkg) CollectPackageErrors() error {
+	if l == nil {
+		return nil
+	}
+	return CollectPackageErrors(l.Loaded)
+}
+func (l *CompiledPkg) CollectUnconditionalPackageErrors() error {
+	if l == nil {
+		return nil
+	}
+	return CollectUnconditionalPackageErrors(l.Loaded)
+}
+func (l *CompiledPkg) CheckReachableErrors(entries []*types.Func) error {
+	if l == nil {
+		return nil
+	}
+	tol, err := CollectReachablePackageErrors(l.Loaded, entries)
+	if err == nil {
+		l.RecordToleratedFuncs(tol)
+	}
+	return err
+}
+func (l *CompiledPkg) RecordToleratedFuncs(tol map[*ast.FuncDecl]bool) {
+	if l == nil || len(tol) == 0 {
+		return
+	}
+	l.ssaMu.Lock()
+	if l.toleratedFuncs == nil {
+		l.toleratedFuncs = make(map[*ast.FuncDecl]bool, len(tol))
+	}
+	maps.Copy(l.toleratedFuncs, tol)
+	l.ssaMu.Unlock()
+}
+func (l *CompiledPkg) SSAPackage(pkg *types.Package) *ssa.Package {
+	if l == nil || pkg == nil {
+		return nil
+	}
+	l.ssaMu.Lock()
+	defer l.ssaMu.Unlock()
+	return l.ssaByTypes[pkg]
+}
+func (l *CompiledPkg) SSAPackageMap() map[*types.Package]*ssa.Package {
+	l.ssaMu.Lock()
+	defer l.ssaMu.Unlock()
+	return maps.Clone(l.ssaByTypes)
+}
+func (l *CompiledPkg) ReleaseSSA() {
+	if l != nil {
+		l.ssaMu.Lock()
+		l.ssaPackages, l.ssaByTypes, l.builtSSAPackages, l.ssaBuilt = nil, nil, nil, false
+		l.ssaMu.Unlock()
+	}
+}
+
+func (l *CompiledPkg) BuildSSA() (*ssa.Package, error) {
+	if l == nil || l.Root == nil {
+		return nil, errf("ruraq: source file does not identify one package")
+	}
+	l.ssaMu.Lock()
+	defer l.ssaMu.Unlock()
+	if l.ssaPackages == nil {
+		prog := buildSSAProgram(l.Loaded, l.toleratedFuncs)
+		if prog == nil {
+			return nil, errf("ruraq: could not construct package SSA")
+		}
+		l.ssaPackages = prog.AllPackages()
+		l.ssaByTypes, l.builtSSAPackages = make(map[*types.Package]*ssa.Package, len(l.ssaPackages)), map[*ssa.Package]bool{}
+		for _, p := range l.ssaPackages {
+			if p != nil && p.Pkg != nil {
+				l.ssaByTypes[p.Pkg] = p
+			}
+		}
+	}
+	if root := l.ssaByTypes[l.Root.Types]; root != nil {
+		return root, nil
+	}
+	return nil, errf("ruraq: could not construct SSA for package %s", l.Root.PkgPath)
+}
+
+func buildSSAProgram(roots []*packages.Package, tol map[*ast.FuncDecl]bool) *ssa.Program {
+	if len(roots) == 0 || roots[0] == nil || roots[0].Fset == nil {
+		return nil
+	}
+	prog := ssa.NewProgram(roots[0].Fset, ssa.InstantiateGenerics)
+	rootSet := map[*packages.Package]bool{}
+	for _, r := range roots {
+		rootSet[r] = true
+	}
+	srcTypes := map[*types.Package]*packages.Package{}
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p != nil && p.Types != nil && (rootSet[p] || (p.PkgPath != "ruraq.dev" && len(p.Syntax) != 0)) {
+			srcTypes[p.Types] = p
+		}
+	})
+	vis := map[*types.Package]bool{}
+	var ensureDep func(*types.Package)
+	ensureDep = func(tp *types.Package) {
+		if tp == nil || vis[tp] || srcTypes[tp] != nil {
+			return
+		}
+		vis[tp] = true
+		for _, imp := range tp.Imports() {
+			ensureDep(imp)
+		}
+		if prog.Package(tp) == nil {
+			prog.CreatePackage(tp, nil, nil, true)
+		}
+	}
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p == nil || p.Types == nil || (p.IllTyped && (len(tol) == 0 || len(p.Syntax) == 0)) {
+			return
+		}
+		for _, imp := range p.Types.Imports() {
+			ensureDep(imp)
+		}
+		if prog.Package(p.Types) != nil {
+			return
+		}
+		var files []*ast.File
+		var info *types.Info
+		if srcTypes[p.Types] == p {
+			files, info = stripToleratedBodies(p.Syntax, tol), p.TypesInfo
+		}
+		prog.CreatePackage(p.Types, files, info, true)
+	})
+	return prog
+}
+
+func stripToleratedBodies(files []*ast.File, tol map[*ast.FuncDecl]bool) []*ast.File {
+	if len(tol) == 0 || len(files) == 0 {
+		return files
+	}
+	out := make([]*ast.File, len(files))
+	for i, f := range files {
+		if f == nil || !slices.ContainsFunc(f.Decls, func(d ast.Decl) bool { fn, ok := d.(*ast.FuncDecl); return ok && tol[fn] && fn.Body != nil }) {
+			out[i] = f
 			continue
 		}
-		if len(closure.explicitFiles) != 0 {
-			for _, file := range closure.explicitFiles {
-				if !ContainsCompiledGoFile(pkg.CompiledGoFiles, file) {
-					return nil, diag.Errorf("file %s is not included in loaded package %s", file, pkg.PkgPath)
-				}
+		fc := *f
+		fc.Decls = slices.Clone(f.Decls)
+		for j, d := range fc.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && tol[fn] && fn.Body != nil {
+				c := *fn
+				c.Body = nil
+				fc.Decls[j] = &c
 			}
 		}
-		compiled := closure.materialized[pkg]
-		if compiled == nil {
-			compiled = &CompiledPkg{
-				Loaded:      []*packages.Package{pkg},
-				Root:        pkg,
-				Sources:     NewSourcePackageMap([]*packages.Package{pkg}),
-				BuildTags:   slices.Clone(closure.buildTags),
-				sourceCache: c.sourceCache(),
-			}
-			closure.materialized[pkg] = compiled
-		} else if compiled.sourceCache == nil {
-			compiled.sourceCache = c.sourceCache()
-		}
-		loaded = append(loaded, compiled)
-		if c != nil && len(closure.overlay) == 0 && len(closure.explicitFiles) == 0 && len(pkg.Syntax) != 0 {
-			if file := FirstCompiledFile(pkg); file != "" {
-				key := PackageKeyFor(filepath.Dir(file), closure.buildTags)
-				c.mu.Lock()
-				if c.packages == nil {
-					c.packages = make(map[PackageKey]*CompiledPkg)
-				}
-				if _, exists := c.packages[key]; !exists {
-					c.packages[key] = compiled
-				}
-				c.mu.Unlock()
-			}
-		}
+		out[i] = &fc
 	}
-	logger.Debug("closure subset materialized", "dir", closure.dir, "packages", len(loaded), "duration", time.Since(started))
-	return loaded, nil
+	return out
 }
 
-func matchesClosureRoot(pkg *packages.Package, rootDirs, canonDirs map[string]bool) bool {
-	if pkg == nil {
-		return false
+func (l *CompiledPkg) EnsureFunctionBuilt(fn *ssa.Function) error {
+	if l == nil || fn == nil {
+		return errf("ruraq: cannot build a nil SSA function")
 	}
-	if rootDirs[pkg.PkgPath] || rootDirs[pkg.Dir] {
-		return true
+	l.ssaMu.Lock()
+	defer l.ssaMu.Unlock()
+	if l.ssaPackages == nil {
+		return errf("ruraq: SSA package was released before function build")
 	}
-	dir := pkg.Dir
-	if dir == "" {
-		if file := FirstCompiledFile(pkg); file != "" {
-			dir = filepath.Dir(file)
+	owner := fn.Pkg
+	if owner == nil && fn.Origin() != nil {
+		owner = fn.Origin().Pkg
+	}
+	if owner == nil {
+		if obj, ok := fn.Object().(*types.Func); ok && obj.Pkg() != nil {
+			owner = l.ssaByTypes[obj.Pkg()]
 		}
 	}
-	if dir == "" {
-		return false
+	if owner == nil {
+		return errf("ruraq: SSA function %q has no owning package", fn.Name())
 	}
-	if canonDirs[filepath.Clean(dir)] {
-		return true
-	}
-	if abs, err := filepath.Abs(dir); err == nil {
-		if canonDirs[filepath.Clean(abs)] {
-			return true
-		}
-		if resolved, resolveErr := filepath.EvalSymlinks(abs); resolveErr == nil && canonDirs[filepath.Clean(resolved)] {
-			return true
+	if !l.builtSSAPackages[owner] {
+		owner.Build()
+		l.builtSSAPackages[owner] = true
+		if l.Root != nil && owner.Pkg == l.Root.Types {
+			l.ssaBuilt = true
 		}
 	}
-	return false
+	return nil
 }
 
-// RootSource returns the SourcePackage for the root of loaded.
-func (loaded *CompiledPkg) RootSource() *SourcePackage {
-	if loaded == nil || loaded.Root == nil {
+type (
+	SourcePackage struct {
+		*packages.Package
+		ModuleGoVersion string
+		FileVersions    map[*ast.File]string
+		Root            bool
+		mirPkg          *mir.SourcePackage
+	}
+	SourcePackageMap map[*types.Package]*SourcePackage
+)
+
+func (s *SourcePackage) WalkImports(targetPath string, fn func(*SourcePackage) error) error {
+	if s == nil || s.Package == nil {
 		return nil
 	}
-	if src := loaded.Sources[loaded.Root.Types]; src != nil {
-		return src
-	}
-	return &SourcePackage{Package: loaded.Root, Root: true}
-}
-
-// WalkImports traverses pkg and its transitive imports, invoking fn on each
-// package once. When ensureSyntax is true and pkg's path matches targetPath,
-// directive source ASTs are loaded on demand.
-func (source *SourcePackage) WalkImports(targetPath string, fn func(pkg *SourcePackage) error) error {
-	if source == nil || source.Package == nil {
-		return nil
-	}
-	visited := make(map[*packages.Package]bool)
-	var walk func(p *packages.Package) error
+	seen := map[*packages.Package]bool{}
+	var walk func(*packages.Package) error
 	walk = func(p *packages.Package) error {
-		if p == nil || visited[p] {
+		if p == nil || seen[p] {
 			return nil
 		}
-		visited[p] = true
+		seen[p] = true
 		if p.Types != nil && p.Types.Path() == targetPath {
-			targetPkg := p
+			t := p
 			if len(p.Syntax) == 0 {
-				pCopy := *p
-				if err := LoadPackageDirectiveSource(&pCopy, nil); err != nil {
+				cp := *p
+				if err := LoadPackageDirectiveSource(&cp, nil); err != nil {
 					return err
 				}
-				targetPkg = &pCopy
+				t = &cp
 			}
-			if err := fn(&SourcePackage{Package: targetPkg}); err != nil {
+			if err := fn(&SourcePackage{Package: t}); err != nil {
 				return err
 			}
 		}
@@ -984,87 +1015,123 @@ func (source *SourcePackage) WalkImports(targetPath string, fn func(pkg *SourceP
 		}
 		return nil
 	}
-	return walk(source.Package)
+	return walk(s.Package)
 }
 
-// CheckReachableErrors filters deferred type errors on loaded against entries
-// and records any tolerated function declarations so SSA building omits them.
-func (loaded *CompiledPkg) CheckReachableErrors(entries []*types.Func) error {
-	if loaded == nil {
+func (s *SourcePackage) FunctionPositions() map[*types.Func]token.Position {
+	if s == nil {
 		return nil
 	}
-	tolerated, err := CollectReachablePackageErrors(loaded.Loaded, entries)
-	if err != nil {
-		return err
-	}
-	loaded.RecordToleratedFuncs(tolerated)
-	return nil
+	return PackageFunctionPositions(s.Package)
 }
-
-// CollectPackageErrors returns all package load/type errors on loaded.
-func (loaded *CompiledPkg) CollectPackageErrors() error {
-	if loaded == nil {
+func (s *SourcePackage) GoFileNames() []string {
+	if s == nil {
 		return nil
 	}
-	return CollectPackageErrors(loaded.Loaded)
+	return PackageGoFiles(s.Package)
 }
-
-// CollectUnconditionalPackageErrors returns non-type load/parse errors on loaded.
-func (loaded *CompiledPkg) CollectUnconditionalPackageErrors() error {
-	if loaded == nil {
+func (s *SourcePackage) ImportPaths() []string {
+	if s == nil {
 		return nil
 	}
-	return CollectUnconditionalPackageErrors(loaded.Loaded)
+	return PackageImports(s.Package)
 }
-
-// FunctionPositions returns source positions for every top-level function in source.
-func (source *SourcePackage) FunctionPositions() map[*types.Func]token.Position {
-	if source == nil {
+func (s *SourcePackage) CollectPackageErrors() error {
+	if s == nil || s.Package == nil {
 		return nil
 	}
-	return PackageFunctionPositions(source.Package)
+	return CollectPackageErrors([]*packages.Package{s.Package})
 }
-
-// GoFileNames returns the compiled Go file names for source.
-func (source *SourcePackage) GoFileNames() []string {
-	if source == nil {
+func (s *SourcePackage) CheckReachableErrors(entries []*types.Func) error {
+	if s == nil || s.Package == nil {
 		return nil
 	}
-	return PackageGoFiles(source.Package)
+	_, err := CollectReachablePackageErrors([]*packages.Package{s.Package}, entries)
+	return err
+}
+func (s *SourcePackage) FirstFile() string {
+	if s == nil {
+		return ""
+	}
+	return FirstCompiledFile(s.Package)
+}
+func (s *SourcePackage) FileGoVersion(f *ast.File) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	v, ok := s.FileVersions[f]
+	return v, ok
 }
 
-// ImportPaths returns sorted import paths for source.
-func (source *SourcePackage) ImportPaths() []string {
-	if source == nil {
+func NewSyntheticSourcePackage(p *mir.SourcePackage) *SourcePackage {
+	if p == nil {
 		return nil
 	}
-	return PackageImports(source.Package)
-}
-
-// SeedPackage inserts a preloaded package into the cache under key.
-func (c *PackageCache) SeedPackage(key PackageKey, pkg *CompiledPkg) {
-	if c == nil || pkg == nil {
-		return
+	return &SourcePackage{
+		Package: &packages.Package{
+			PkgPath: p.PkgPath, Name: p.Name, Dir: p.Dir, GoFiles: p.GoFiles,
+			Fset: p.Fset, Syntax: p.Syntax, Types: p.Types, TypesInfo: p.TypesInfo, TypesSizes: p.TypesSizes,
+		},
+		ModuleGoVersion: p.ModuleGoVersion, FileVersions: p.FileVersions, Root: p.Root,
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.packages[key] = pkg
 }
 
-// CollectLoadedUnconditionalErrors returns the first unconditional load/parse
-// error across all loaded packages.
+func (s *SourcePackage) MIRSource() *mir.SourcePackage {
+	if s == nil {
+		return nil
+	}
+	if s.mirPkg != nil {
+		return s.mirPkg
+	}
+	sp := &mir.SourcePackage{Dir: s.Dir, ModuleGoVersion: s.ModuleGoVersion, FileVersions: s.FileVersions, Root: s.Root}
+	if s.Package != nil {
+		sp.PkgPath, sp.Name, sp.GoFiles = s.PkgPath, s.Name, s.GoFiles
+		if s.Module != nil {
+			sp.ModulePath, sp.ModuleDir = s.Module.Path, s.Module.Dir
+		}
+		if len(s.CompiledGoFiles) != 0 {
+			sp.GoFiles = s.CompiledGoFiles
+		}
+		sp.Fset, sp.Syntax, sp.Types, sp.TypesInfo, sp.TypesSizes = s.Fset, s.Syntax, s.Types, s.TypesInfo, s.TypesSizes
+	}
+	s.mirPkg = sp
+	return sp
+}
+
+func NewSourcePackageMap(roots []*packages.Package) SourcePackageMap {
+	sources, rootSet := SourcePackageMap{}, map[*types.Package]bool{}
+	for _, p := range roots {
+		if p != nil && p.Types != nil {
+			rootSet[p.Types] = true
+		}
+	}
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p.Types == nil {
+			return
+		}
+		mv := ""
+		if p.Module != nil {
+			mv = p.Module.GoVersion
+		}
+		var fv map[*ast.File]string
+		if p.TypesInfo != nil {
+			fv = p.TypesInfo.FileVersions
+		}
+		sources[p.Types] = &SourcePackage{Package: p, ModuleGoVersion: mv, FileVersions: fv, Root: rootSet[p.Types]}
+	})
+	return sources
+}
+
 func CollectLoadedUnconditionalErrors(loaded []*CompiledPkg) error {
 	roots := make([]*packages.Package, 0, len(loaded))
-	for _, pkg := range loaded {
-		if pkg != nil && pkg.Root != nil {
-			roots = append(roots, pkg.Root)
+	for _, p := range loaded {
+		if p != nil && p.Root != nil {
+			roots = append(roots, p.Root)
 		}
 	}
 	return CollectUnconditionalPackageErrors(roots)
 }
 
-// ListLoadedPackages loads packages matched by patterns in dir with optional
-// overlay and returns their root SourcePackages.
 func ListLoadedPackages(dir string, patterns, buildTags []string, overlay map[string][]byte, sourcePackagePath string) ([]*SourcePackage, error) {
 	roots, err := LoadGoPackages(dir, patterns, buildTags, overlay, sourcePackagePath)
 	if err != nil {
@@ -1073,538 +1140,86 @@ func ListLoadedPackages(dir string, patterns, buildTags []string, overlay map[st
 	if err := CollectUnconditionalPackageErrors(roots); err != nil {
 		return nil, err
 	}
-	unique := UniqueListedPackages(roots)
-	result := make([]*SourcePackage, 0, len(unique))
-	for _, pkg := range unique {
-		result = append(result, &SourcePackage{Package: pkg, Root: true})
+	uniq := UniqueListedPackages(roots)
+	out := make([]*SourcePackage, len(uniq))
+	for i, p := range uniq {
+		out[i] = &SourcePackage{Package: p, Root: true}
 	}
-	return result, nil
-}
-
-// CollectPackageErrors returns all package load/type errors on source.
-func (source *SourcePackage) CollectPackageErrors() error {
-	if source == nil || source.Package == nil {
-		return nil
-	}
-	return CollectPackageErrors([]*packages.Package{source.Package})
-}
-
-// CheckReachableErrors filters deferred type errors on source against entries.
-func (source *SourcePackage) CheckReachableErrors(entries []*types.Func) error {
-	if source == nil || source.Package == nil {
-		return nil
-	}
-	_, err := CollectReachablePackageErrors([]*packages.Package{source.Package}, entries)
-	return err
-}
-
-// FirstFile returns the first compiled Go file path for source.
-func (source *SourcePackage) FirstFile() string {
-	if source == nil {
-		return ""
-	}
-	return FirstCompiledFile(source.Package)
+	return out, nil
 }
 
 func FindPackageByPath(roots []*packages.Package, pkgPath string) *packages.Package {
 	var found *packages.Package
-	packages.Visit(roots, func(pkg *packages.Package) bool {
-		if found != nil || pkg == nil {
-			return false
+	packages.Visit(roots, func(p *packages.Package) bool {
+		if found == nil && p != nil && p.PkgPath == pkgPath {
+			found = p
 		}
-		if pkg.PkgPath == pkgPath {
-			found = pkg
-			return false
-		}
-		return true
+		return found == nil && p != nil
 	}, nil)
 	return found
 }
 
-type packageLoad struct {
-	done   chan struct{}
-	loaded *CompiledPkg
-	err    error
-}
-
-type PackageKey struct {
-	dir       string
-	buildTags string
-}
-
-type CompiledPkg struct {
-	Loaded           []*packages.Package
-	Root             *packages.Package
-	Sources          SourcePackageMap
-	BuildTags        []string
-	sourceCache      *stdlibSourceCache
-	ssaMu            sync.Mutex
-	ssaPackages      []*ssa.Package
-	ssaByTypes       map[*types.Package]*ssa.Package
-	builtSSAPackages map[*ssa.Package]bool
-	toleratedFuncs   map[*ast.FuncDecl]bool
-	ssaBuilt         bool
-	mutationMu       sync.Mutex
-	mutationsOK      bool
-	mutations        map[*types.Var]bool
-	mutationErr      error
-}
-
-func (loaded *CompiledPkg) RecordToleratedFuncs(tolerated map[*ast.FuncDecl]bool) {
-	if loaded == nil || len(tolerated) == 0 {
-		return
-	}
-	loaded.ssaMu.Lock()
-	defer loaded.ssaMu.Unlock()
-	if loaded.toleratedFuncs == nil {
-		loaded.toleratedFuncs = make(map[*ast.FuncDecl]bool, len(tolerated))
-	}
-	for fn := range tolerated {
-		loaded.toleratedFuncs[fn] = true
-	}
-}
-
-// AnalyzerFunctions builds package-local SSA on demand directly from pass.
-// Building directly without buildssa avoids running CFG/SSA construction on
-// non-BPF packages and avoids ctrlflow no-return truncation after intrinsic
-// userspace panics.
 func AnalyzerFunctions(pass *analysis.Pass) []*ssa.Function {
 	if pass == nil || pass.Pkg == nil || pass.Fset == nil || pass.TypesInfo == nil {
 		return nil
 	}
-	prog := ssa.NewProgram(pass.Fset, ssa.InstantiateGenerics)
-	created := make(map[*types.Package]bool)
-	var addImports func(pkgs []*types.Package)
-	addImports = func(pkgs []*types.Package) {
+	prog, created := ssa.NewProgram(pass.Fset, ssa.InstantiateGenerics), map[*types.Package]bool{}
+	var addImp func([]*types.Package)
+	addImp = func(pkgs []*types.Package) {
 		for _, imp := range pkgs {
-			if imp == nil || imp == types.Unsafe || imp == pass.Pkg || created[imp] {
-				continue
+			if imp != nil && imp != types.Unsafe && imp != pass.Pkg && !created[imp] {
+				created[imp] = true
+				addImp(imp.Imports())
+				prog.CreatePackage(imp, nil, nil, true)
 			}
-			created[imp] = true
-			addImports(imp.Imports())
-			prog.CreatePackage(imp, nil, nil, true)
 		}
 	}
-	addImports(pass.Pkg.Imports())
-
+	addImp(pass.Pkg.Imports())
 	ssaPkg := prog.CreatePackage(pass.Pkg, pass.Files, pass.TypesInfo, true)
 	ssaPkg.Build()
-
-	var functions []*ssa.Function
-	seen := make(map[*ssa.Function]bool)
-	var addWithAnons func(f *ssa.Function)
-	addWithAnons = func(f *ssa.Function) {
-		if f == nil || seen[f] {
-			return
-		}
-		seen[f] = true
-		functions = append(functions, f)
-		for _, anon := range f.AnonFuncs {
-			addWithAnons(anon)
+	var fns, inst []*ssa.Function
+	seen := map[*ssa.Function]bool{}
+	var add func(*ssa.Function)
+	add = func(f *ssa.Function) {
+		if f != nil && !seen[f] {
+			seen[f] = true
+			fns = append(fns, f)
+			for _, a := range f.AnonFuncs {
+				add(a)
+			}
 		}
 	}
-	for _, file := range pass.Files {
-		if file == nil {
-			continue
-		}
-		for _, decl := range file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Name == nil {
-				continue
+	for _, f := range pass.Files {
+		if f != nil {
+			for _, d := range f.Decls {
+				if fd, ok := d.(*ast.FuncDecl); ok && fd.Name != nil {
+					if obj, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok && obj != nil {
+						add(prog.FuncValue(obj))
+					}
+				}
 			}
-			fnObj, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
-			if !ok || fnObj == nil {
-				continue
-			}
-			addWithAnons(prog.FuncValue(fnObj))
 		}
 	}
-	var instantiated []*ssa.Function
 	for fn := range ssautil.AllFunctions(prog) {
 		if fn != nil && fn.Pkg == ssaPkg && fn.Origin() != nil && !seen[fn] {
-			instantiated = append(instantiated, fn)
+			inst = append(inst, fn)
 		}
 	}
-	sort.Slice(instantiated, func(i, j int) bool {
-		return instantiated[i].RelString(nil) < instantiated[j].RelString(nil)
-	})
-	for _, fn := range instantiated {
-		addWithAnons(fn)
+	sort.Slice(inst, func(i, j int) bool { return inst[i].RelString(nil) < inst[j].RelString(nil) })
+	for _, fn := range inst {
+		add(fn)
 	}
-	return functions
+	return fns
 }
 
 func PackageKeyFor(dir string, buildTags []string) PackageKey {
-	tags := append([]string(nil), buildTags...)
-	sort.Strings(tags)
-	uniqueTags := tags[:0]
-	for _, tag := range tags {
-		if len(uniqueTags) == 0 || uniqueTags[len(uniqueTags)-1] != tag {
-			uniqueTags = append(uniqueTags, tag)
-		}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
 	}
-	absDir, err := filepath.Abs(dir)
-	if err == nil {
-		dir = absDir
+	if res, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = res
 	}
-	if resolved, resolveErr := filepath.EvalSymlinks(dir); resolveErr == nil {
-		dir = resolved
-	}
-	return PackageKey{
-		dir:       filepath.Clean(dir),
-		buildTags: strings.Join(uniqueTags, "\x00"),
-	}
-}
-
-func (loaded *CompiledPkg) BuildSSA() (*ssa.Package, error) {
-	if loaded == nil || loaded.Root == nil {
-		return nil, diag.Errorf("ruraq: source file does not identify one package")
-	}
-	loaded.ssaMu.Lock()
-	defer loaded.ssaMu.Unlock()
-	if loaded.ssaPackages == nil {
-		var program *ssa.Program
-		var packages []*ssa.Package
-		if packagesHaveSourceDependencies(loaded.Loaded) {
-			program, packages = ssaPackagesFromLoaded(loaded.Loaded, loaded.toleratedFuncs)
-		} else {
-			program, packages = ssaPackagesFromExportData(loaded.Loaded, loaded.toleratedFuncs)
-		}
-		if program == nil || len(packages) == 0 {
-			return nil, diag.Errorf("ruraq: could not construct package SSA")
-		}
-		loaded.ssaPackages = program.AllPackages()
-		loaded.ssaByTypes = make(map[*types.Package]*ssa.Package, len(loaded.ssaPackages))
-		loaded.builtSSAPackages = make(map[*ssa.Package]bool)
-		for _, pkg := range loaded.ssaPackages {
-			if pkg != nil && pkg.Pkg != nil {
-				loaded.ssaByTypes[pkg.Pkg] = pkg
-			}
-		}
-	}
-	root := loaded.ssaByTypes[loaded.Root.Types]
-	if root == nil {
-		return nil, diag.Errorf("ruraq: could not construct SSA for package %s", loaded.Root.PkgPath)
-	}
-	return root, nil
-}
-
-// ssaPackagesFromLoaded constructs an SSA program over roots and their
-// transitive dependencies without mutating any shared *packages.Package fields
-// so concurrent compilations sharing a loaded package graph remain race-free.
-func ssaPackagesFromLoaded(roots []*packages.Package, tolerated map[*ast.FuncDecl]bool) (*ssa.Program, []*ssa.Package) {
-	if len(roots) == 0 || roots[0] == nil || roots[0].Fset == nil {
-		return nil, nil
-	}
-	prog := ssa.NewProgram(roots[0].Fset, ssa.InstantiateGenerics)
-	rootSet := make(map[*packages.Package]bool, len(roots))
-	for _, p := range roots {
-		if p != nil {
-			rootSet[p] = true
-		}
-	}
-	ssamap := make(map[*packages.Package]*ssa.Package)
-	packages.Visit(roots, nil, func(p *packages.Package) {
-		if p == nil || p.Types == nil {
-			return
-		}
-		if p.IllTyped && (len(tolerated) == 0 || len(p.Syntax) == 0) {
-			return
-		}
-		var files []*ast.File
-		var info *types.Info
-		if rootSet[p] || p.PkgPath != "ruraq.dev" {
-			files = ssaSyntaxWithoutToleratedBodies(p.Syntax, tolerated)
-			info = p.TypesInfo
-		}
-		ssamap[p] = prog.CreatePackage(p.Types, files, info, true)
-	})
-	ssapkgs := make([]*ssa.Package, 0, len(roots))
-	for _, p := range roots {
-		ssapkgs = append(ssapkgs, ssamap[p])
-	}
-	return prog, ssapkgs
-}
-
-func ssaSyntaxWithoutToleratedBodies(files []*ast.File, tolerated map[*ast.FuncDecl]bool) []*ast.File {
-	if len(tolerated) == 0 || len(files) == 0 {
-		return files
-	}
-	clonedFiles := make([]*ast.File, len(files))
-	for i, file := range files {
-		if file == nil {
-			continue
-		}
-		changed := false
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && tolerated[fn] && fn.Body != nil {
-				changed = true
-				break
-			}
-		}
-		if !changed {
-			clonedFiles[i] = file
-			continue
-		}
-		fileCopy := *file
-		declsCopy := make([]ast.Decl, len(file.Decls))
-		for j, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && tolerated[fn] && fn.Body != nil {
-				fnCopy := *fn
-				fnCopy.Body = nil
-				declsCopy[j] = &fnCopy
-				continue
-			}
-			declsCopy[j] = decl
-		}
-		fileCopy.Decls = declsCopy
-		clonedFiles[i] = &fileCopy
-	}
-	return clonedFiles
-}
-
-func ssaPackagesFromExportData(roots []*packages.Package, tolerated map[*ast.FuncDecl]bool) (*ssa.Program, []*ssa.Package) {
-	if len(roots) == 0 || roots[0] == nil || roots[0].Fset == nil {
-		return nil, nil
-	}
-	program := ssa.NewProgram(roots[0].Fset, ssa.InstantiateGenerics)
-	rootTypes := make(map[*types.Package]bool, len(roots))
-	for _, root := range roots {
-		if root != nil && root.Types != nil {
-			rootTypes[root.Types] = true
-		}
-	}
-	visited := make(map[*types.Package]bool)
-	var addDependency func(*types.Package)
-	addDependency = func(pkg *types.Package) {
-		if pkg == nil || visited[pkg] || rootTypes[pkg] {
-			return
-		}
-		visited[pkg] = true
-		for _, imported := range pkg.Imports() {
-			addDependency(imported)
-		}
-		if program.Package(pkg) == nil {
-			program.CreatePackage(pkg, nil, nil, true)
-		}
-	}
-	for _, root := range roots {
-		if root == nil || root.Types == nil || root.Fset == nil {
-			continue
-		}
-		for _, imported := range root.Types.Imports() {
-			addDependency(imported)
-		}
-	}
-	result := make([]*ssa.Package, 0, len(roots))
-	for _, root := range roots {
-		if root == nil || root.Types == nil {
-			result = append(result, nil)
-			continue
-		}
-		if program.Package(root.Types) == nil {
-			syntax := ssaSyntaxWithoutToleratedBodies(root.Syntax, tolerated)
-			result = append(result, program.CreatePackage(root.Types, syntax, root.TypesInfo, true))
-		} else {
-			result = append(result, program.Package(root.Types))
-		}
-	}
-	return program, result
-}
-
-func (loaded *CompiledPkg) SSAPackage(pkg *types.Package) *ssa.Package {
-	if loaded == nil || pkg == nil {
-		return nil
-	}
-	loaded.ssaMu.Lock()
-	defer loaded.ssaMu.Unlock()
-	return loaded.ssaByTypes[pkg]
-}
-
-func (loaded *CompiledPkg) SSAPackageMap() map[*types.Package]*ssa.Package {
-	loaded.ssaMu.Lock()
-	defer loaded.ssaMu.Unlock()
-	result := make(map[*types.Package]*ssa.Package, len(loaded.ssaByTypes))
-	for pkg, ssaPackage := range loaded.ssaByTypes {
-		result[pkg] = ssaPackage
-	}
-	return result
-}
-
-func packagesHaveSourceDependencies(roots []*packages.Package) bool {
-	rootSet := make(map[*packages.Package]bool, len(roots))
-	for _, root := range roots {
-		if root != nil {
-			rootSet[root] = true
-		}
-	}
-	found := false
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if !rootSet[pkg] && pkg != nil && pkg.Types != nil && pkg.PkgPath != "ruraq.dev" && len(pkg.Syntax) != 0 {
-			found = true
-		}
-	})
-	return found
-}
-
-func (loaded *CompiledPkg) EnsureFunctionBuilt(function *ssa.Function) error {
-	if loaded == nil || function == nil {
-		return diag.Errorf("ruraq: cannot build a nil SSA function")
-	}
-	loaded.ssaMu.Lock()
-	defer loaded.ssaMu.Unlock()
-	if loaded.ssaPackages == nil {
-		return diag.Errorf("ruraq: SSA package was released before function build")
-	}
-	owner := function.Pkg
-	if owner == nil {
-		if origin := function.Origin(); origin != nil {
-			owner = origin.Pkg
-		}
-	}
-	if owner == nil {
-		if object, ok := function.Object().(*types.Func); ok && object.Pkg() != nil {
-			owner = loaded.ssaByTypes[object.Pkg()]
-		}
-	}
-	if owner == nil {
-		return diag.Errorf("ruraq: SSA function %q has no owning package", function.Name())
-	}
-	if !loaded.builtSSAPackages[owner] {
-		// x/tools/go/ssa exposes Package.Build, not Function.Build. Build each
-		// source package once and keep the graph for subsequent package entries.
-		owner.Build()
-		loaded.builtSSAPackages[owner] = true
-		if loaded.Root != nil && owner.Pkg == loaded.Root.Types {
-			loaded.ssaBuilt = true
-		}
-	}
-	return nil
-}
-
-func (loaded *CompiledPkg) ReleaseSSA() {
-	if loaded == nil {
-		return
-	}
-	loaded.ssaMu.Lock()
-	defer loaded.ssaMu.Unlock()
-	loaded.ssaPackages = nil
-	loaded.ssaByTypes = nil
-	loaded.builtSSAPackages = nil
-	loaded.ssaBuilt = false
-}
-
-// SourcePackage keeps package identity and version metadata together. File
-// versions are keyed by the exact syntax nodes returned by go/packages, while
-// the module Go directive remains separate package metadata. In particular,
-// neither value is inferred from an SSA function, which may not have source.
-type SourcePackage struct {
-	*packages.Package
-	ModuleGoVersion string
-	FileVersions    map[*ast.File]string
-	Root            bool
-	mirPkg          *mir.SourcePackage
-}
-
-// NewSyntheticSourcePackage constructs a SourcePackage backed by an in-memory
-// go/packages view from MIR source metadata so callers outside internal/loader
-// never need to import golang.org/x/tools/go/packages.
-func NewSyntheticSourcePackage(pkg *mir.SourcePackage) *SourcePackage {
-	if pkg == nil {
-		return nil
-	}
-	return &SourcePackage{
-		Package: &packages.Package{
-			PkgPath:    pkg.PkgPath,
-			Name:       pkg.Name,
-			Dir:        pkg.Dir,
-			GoFiles:    pkg.GoFiles,
-			Fset:       pkg.Fset,
-			Syntax:     pkg.Syntax,
-			Types:      pkg.Types,
-			TypesInfo:  pkg.TypesInfo,
-			TypesSizes: pkg.TypesSizes,
-		},
-		ModuleGoVersion: pkg.ModuleGoVersion,
-		FileVersions:    pkg.FileVersions,
-		Root:            pkg.Root,
-	}
-}
-
-func (source *SourcePackage) MIRSource() *mir.SourcePackage {
-	if source == nil {
-		return nil
-	}
-	if source.mirPkg != nil {
-		return source.mirPkg
-	}
-	sp := &mir.SourcePackage{
-		Dir:             source.Dir,
-		ModuleGoVersion: source.ModuleGoVersion,
-		FileVersions:    source.FileVersions,
-		Root:            source.Root,
-	}
-	if source.Package != nil {
-		sp.PkgPath = source.PkgPath
-		sp.Name = source.Name
-		if source.Module != nil {
-			sp.ModulePath = source.Module.Path
-			sp.ModuleDir = source.Module.Dir
-		}
-		if len(source.CompiledGoFiles) != 0 {
-			sp.GoFiles = source.CompiledGoFiles
-		} else {
-			sp.GoFiles = source.GoFiles
-		}
-		sp.Fset = source.Fset
-		sp.Syntax = source.Syntax
-		sp.Types = source.Types
-		sp.TypesInfo = source.TypesInfo
-		sp.TypesSizes = source.TypesSizes
-	}
-	source.mirPkg = sp
-	return sp
-}
-
-type SourcePackageMap map[*types.Package]*SourcePackage
-
-func NewSourcePackageMap(roots []*packages.Package) SourcePackageMap {
-	sources := make(SourcePackageMap)
-	rootPackages := make(map[*types.Package]struct{}, len(roots))
-	for _, pkg := range roots {
-		if pkg != nil && pkg.Types != nil {
-			rootPackages[pkg.Types] = struct{}{}
-		}
-	}
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if pkg.Types == nil {
-			return
-		}
-		moduleGoVersion := ""
-		if pkg.Module != nil {
-			moduleGoVersion = pkg.Module.GoVersion
-		}
-		var fileVersions map[*ast.File]string
-		if pkg.TypesInfo != nil {
-			fileVersions = pkg.TypesInfo.FileVersions
-		}
-		_, root := rootPackages[pkg.Types]
-		sources[pkg.Types] = &SourcePackage{
-			Package:         pkg,
-			ModuleGoVersion: moduleGoVersion,
-			FileVersions:    fileVersions,
-			Root:            root,
-		}
-	})
-	return sources
-}
-
-func (source *SourcePackage) FileGoVersion(file *ast.File) (string, bool) {
-	if source == nil {
-		return "", false
-	}
-	version, ok := source.FileVersions[file]
-	return version, ok
+	return PackageKey{filepath.Clean(dir), strings.Join(NormalizeBuildTags(buildTags), "\x00")}
 }
 
 func CompilationSourceFilesIR(functions []*mir.Func, sourceRoot string) []string {
@@ -1612,480 +1227,294 @@ func CompilationSourceFilesIR(functions []*mir.Func, sourceRoot string) []string
 	if err != nil {
 		return nil
 	}
-	files := make(map[string]struct{})
-	add := func(path string) {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return
-		}
-		relative, err := filepath.Rel(root, absolute)
-		if err == nil && filepath.IsLocal(relative) {
-			files[absolute] = struct{}{}
+	files := map[string]struct{}{}
+	add := func(p string) {
+		if abs, err := filepath.Abs(p); err == nil {
+			if rel, err := filepath.Rel(root, abs); err == nil && filepath.IsLocal(rel) {
+				if _, err := os.Stat(abs); err == nil {
+					files[abs] = struct{}{}
+				}
+			}
 		}
 	}
-	for _, function := range functions {
-		if function == nil {
-			continue
-		}
-		source := function.Source
-		if source == nil {
-			continue
-		}
-		for _, path := range source.GoFiles {
-			add(path)
+	for _, fn := range functions {
+		if fn != nil && fn.Source != nil {
+			for _, p := range fn.Source.GoFiles {
+				add(p)
+			}
 		}
 	}
 	add(filepath.Join(root, "go.mod"))
 	add(filepath.Join(root, "go.sum"))
-	result := make([]string, 0, len(files))
-	for path := range files {
-		if _, err := os.Stat(path); err == nil {
-			result = append(result, path)
-		}
-	}
-	sort.Strings(result)
-	return result
+	return sortedKeys(files)
 }
 
-func loadRawPackages(dir string, mode packages.LoadMode, patterns, buildTags []string, overlay map[string][]byte) ([]*packages.Package, error) {
-	absDir, err := filepath.Abs(dir)
+func loadUniqueRaw(dir string, mode packages.LoadMode, pats, tags []string, ov map[string][]byte) (string, map[string][]byte, []string, []*packages.Package, string, error) {
+	absDir, err := filepath.Abs(cmp.Or(dir, "."))
 	if err != nil {
-		return nil, diag.Wrap("resolve package directory", err)
+		return "", nil, nil, nil, "", wrap("resolve package directory", err)
 	}
-	if len(patterns) == 0 {
-		patterns = []string{"."}
+	if len(pats) == 0 {
+		pats = []string{"."}
 	}
-	config := &packages.Config{
-		Mode:    mode,
-		Dir:     absDir,
-		Tests:   false,
-		Overlay: overlay,
-		ParseFile: func(fset *token.FileSet, filename string, source []byte) (*ast.File, error) {
-			return parser.ParseFile(fset, filename, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
-		},
-	}
-	if normalized := NormalizeBuildTags(buildTags); len(normalized) != 0 {
-		config.BuildFlags = []string{"-tags=" + strings.Join(normalized, ",")}
-	}
-	return packages.Load(config, patterns...)
-}
-
-func resolvePatternsWithOverlay(dir string, patterns []string, overlay map[string][]byte) (loadDir string, resolvedPatterns []string, resolvedOverlay map[string][]byte, explicitFiles []string, err error) {
-	if dir == "" {
-		dir = "."
-	}
-	absDir, err := filepath.Abs(dir)
+	resOv := make(map[string][]byte, len(ov))
+	maps.Copy(resOv, ov)
+	resPats, fileOv, exp, loadDir, err := PackageInputs(absDir, pats)
 	if err != nil {
-		return "", nil, nil, nil, diag.Wrap("resolve package directory", err)
+		return "", nil, nil, nil, "", err
 	}
-	if len(patterns) == 0 {
-		patterns = []string{"."}
+	for p, b := range fileOv {
+		if _, ex := resOv[p]; !ex {
+			resOv[p] = b
+		}
 	}
-	resolvedOverlay = make(map[string][]byte, len(overlay))
-	for path, content := range overlay {
-		resolvedOverlay[path] = content
-	}
-	var fileOverlay map[string][]byte
-	resolvedPatterns, fileOverlay, explicitFiles, loadDir, err = PackageInputs(absDir, patterns)
+	absLoad, err := filepath.Abs(loadDir)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, nil, "", wrap("resolve package directory", err)
 	}
-	for path, content := range fileOverlay {
-		if _, exists := resolvedOverlay[path]; !exists {
-			resolvedOverlay[path] = content
-		}
+	if len(resPats) == 0 {
+		resPats = []string{"."}
 	}
-	return loadDir, resolvedPatterns, resolvedOverlay, explicitFiles, nil
-}
-
-func discoverPackagesRaw(dir string, patterns, buildTags []string, overlay map[string][]byte) ([]*DiscoveredPackage, error) {
-	loadDir, resolvedPatterns, resolvedOverlay, _, err := resolvePatternsWithOverlay(dir, patterns, overlay)
+	raw, err := packages.Load(newPkgConfig(absLoad, mode, tags, resOv), resPats...)
 	if err != nil {
-		return nil, err
+		return "", nil, nil, nil, "", err
 	}
-	rawRoots, err := loadRawPackages(loadDir, DiscoverMode, resolvedPatterns, buildTags, resolvedOverlay)
-	if err != nil {
-		return nil, err
-	}
-	roots := UniqueListedPackages(append([]*packages.Package(nil), rawRoots...))
-	gorootSrc := resolveGOROOTSrcForDiscovery(loadDir, roots)
-	result := make([]*DiscoveredPackage, 0, len(roots))
-	for _, pkg := range roots {
-		if pkg == nil {
-			continue
+	roots := UniqueListedPackages(slices.Clone(raw))
+	gs := deriveGorootSrc(roots)
+	if gs == "" {
+		if env, err := ResolveToolchainEnv(loadDir); err == nil && env.GOROOT != "" {
+			gs = filepath.Join(env.GOROOT, "src")
 		}
-		result = append(result, discoveredPackageFromRaw(pkg, false, gorootSrc, nil))
 	}
-	return result, nil
+	return loadDir, resOv, exp, roots, gs, nil
 }
 
-func loadClosurePackagesRaw(dir string, patterns, buildTags []string, overlay map[string][]byte) (*LoadedClosure, error) {
-	loadDir, resolvedPatterns, resolvedOverlay, explicitFiles, err := resolvePatternsWithOverlay(dir, patterns, overlay)
-	if err != nil {
-		return nil, err
+func discoveredPkgFromRaw(p *packages.Package, depOnly bool, gs string, deps []string) *DiscoveredPackage {
+	dir := pkgDirOf(p)
+	ms := make([]string, len(p.Errors))
+	for i, e := range p.Errors {
+		ms[i] = e.Error()
 	}
-	rawRoots, err := loadRawPackages(loadDir, ClosureMode, resolvedPatterns, buildTags, resolvedOverlay)
-	if err != nil {
-		return nil, err
-	}
-	roots := UniqueListedPackages(append([]*packages.Package(nil), rawRoots...))
-	gorootSrc := resolveGOROOTSrcForDiscovery(loadDir, roots)
-
-	rootSet := make(map[*packages.Package]bool, len(roots))
-	for _, root := range roots {
-		if root != nil {
-			rootSet[root] = true
-		}
-	}
-
-	depsMemo := make(map[*packages.Package][]string)
-	computeDeps := func(start *packages.Package) []string {
-		if cached, ok := depsMemo[start]; ok {
-			return cached
-		}
-		seen := make(map[*packages.Package]bool)
-		paths := make(map[string]struct{})
-		var walk func(*packages.Package)
-		walk = func(p *packages.Package) {
-			if p == nil || seen[p] {
-				return
-			}
-			seen[p] = true
-			for _, imp := range p.Imports {
-				if imp == nil {
-					continue
-				}
-				if imp.PkgPath != "" && imp.PkgPath != start.PkgPath {
-					paths[imp.PkgPath] = struct{}{}
-				}
-				walk(imp)
-			}
-		}
-		walk(start)
-		deps := make([]string, 0, len(paths))
-		for p := range paths {
-			deps = append(deps, p)
-		}
-		sort.Strings(deps)
-		depsMemo[start] = deps
-		return deps
-	}
-
-	byPtr := make(map[*packages.Package]*DiscoveredPackage)
-	byImportPath := make(map[string]*DiscoveredPackage)
-	var allPackages []*DiscoveredPackage
-
-	packages.Visit(roots, func(pkg *packages.Package) bool {
-		if pkg == nil {
-			return false
-		}
-		if _, exists := byPtr[pkg]; exists {
-			return false
-		}
-		dp := discoveredPackageFromRaw(pkg, !rootSet[pkg], gorootSrc, computeDeps(pkg))
-		byPtr[pkg] = dp
-		if dp.ImportPath != "" {
-			if prev, exists := byImportPath[dp.ImportPath]; !exists || (prev.DepOnly && !dp.DepOnly) {
-				byImportPath[dp.ImportPath] = dp
-			}
-		}
-		allPackages = append(allPackages, dp)
-		return true
-	}, nil)
-
-	sort.Slice(allPackages, func(i, j int) bool {
-		if allPackages[i].ImportPath != allPackages[j].ImportPath {
-			return allPackages[i].ImportPath < allPackages[j].ImportPath
-		}
-		return allPackages[i].Dir < allPackages[j].Dir
-	})
-
-	rootsView := make([]*DiscoveredPackage, 0, len(roots))
-	for _, root := range roots {
-		if dp := byPtr[root]; dp != nil {
-			rootsView = append(rootsView, dp)
-		}
-	}
-
-	return &LoadedClosure{
-		dir:           loadDir,
-		buildTags:     NormalizeBuildTags(buildTags),
-		overlay:       resolvedOverlay,
-		explicitFiles: explicitFiles,
-		rawRoots:      roots,
-		roots:         rootsView,
-		byImportPath:  byImportPath,
-		allPackages:   allPackages,
-	}, nil
-}
-
-func resolveGOROOTSrcForDiscovery(dir string, roots []*packages.Package) string {
-	if src := deriveGorootSrc(roots); src != "" {
-		return src
-	}
-	if env, err := ResolveToolchainEnv(dir); err == nil && env.GOROOT != "" {
-		return filepath.Join(env.GOROOT, "src")
-	}
-	return ""
-}
-
-func discoveredModuleFromRaw(mod *packages.Module) *DiscoveredModule {
-	if mod == nil {
-		return nil
-	}
-	return &DiscoveredModule{
-		Path:      mod.Path,
-		Main:      mod.Main,
-		Dir:       mod.Dir,
-		GoMod:     mod.GoMod,
-		GoVersion: mod.GoVersion,
-		Replace:   discoveredModuleFromRaw(mod.Replace),
-	}
-}
-
-func discoveredPackageFromRaw(pkg *packages.Package, depOnly bool, gorootSrc string, deps []string) *DiscoveredPackage {
-	dir := pkg.Dir
-	if dir == "" {
-		if file := FirstCompiledFile(pkg); file != "" {
-			dir = filepath.Dir(file)
-		}
-	}
-	var errMsg string
-	if len(pkg.Errors) > 0 {
-		msgs := make([]string, len(pkg.Errors))
-		for i, e := range pkg.Errors {
-			msgs[i] = e.Error()
-		}
-		errMsg = strings.Join(msgs, "; ")
-	}
-	return &DiscoveredPackage{
-		Dir:             dir,
-		ImportPath:      pkg.PkgPath,
-		Name:            pkg.Name,
-		Standard:        isStandardPackage(pkg, dir, gorootSrc),
-		DepOnly:         depOnly,
-		ExportFile:      pkg.ExportFile,
-		GoFiles:         slices.Clone(pkg.GoFiles),
-		CompiledGoFiles: slices.Clone(pkg.CompiledGoFiles),
-		EmbedFiles:      slices.Clone(pkg.EmbedFiles),
-		Imports:         PackageImports(pkg),
-		Deps:            slices.Clone(deps),
-		Module:          discoveredModuleFromRaw(pkg.Module),
-		HasErrors:       len(pkg.Errors) > 0,
-		ErrorMsg:        errMsg,
-	}
-}
-
-func isStandardPackage(pkg *packages.Package, dir, gorootSrc string) bool {
-	if pkg == nil || pkg.Module != nil {
-		return false
-	}
-	if pkg.PkgPath == "unsafe" {
-		return true
-	}
-	if gorootSrc != "" && dir != "" {
-		return isUnderDir(dir, gorootSrc)
-	}
-	if pkg.PkgPath == "" {
-		return false
-	}
-	first, _, _ := strings.Cut(pkg.PkgPath, "/")
-	return !strings.Contains(first, ".")
-}
-
-func LoadCompilePackages(absPath string, buildTags []string, ruraqPackagePath string) ([]*packages.Package, error) {
-	return LoadGoPackages(filepath.Dir(absPath), []string{"."}, buildTags, nil, ruraqPackagePath)
-}
-
-func LoadGoPackages(dir string, patterns, buildTags []string, overlay map[string][]byte, ruraqPackagePath string) ([]*packages.Package, error) {
-	roots, err := loadRawPackages(dir, ClosureMode, patterns, buildTags, overlay)
-	if err != nil {
-		return nil, err
-	}
-	if err := loadDependencyExportTypes(roots, ruraqPackagePath); err != nil {
-		return nil, err
-	}
-	if err := typecheckLoadedPackages(roots, overlay, ruraqPackagePath); err != nil {
-		return nil, err
-	}
-	return roots, nil
-}
-
-// loadDependencyExportTypes hydrates imported package APIs from the export
-// files already discovered by go/packages. Root and local source packages are
-// checked exactly once by typecheckLoadedRoot below.
-func loadDependencyExportTypes(roots []*packages.Package, ruraqPackagePath string) error {
-	rootSet := make(map[*packages.Package]bool, len(roots))
-	mainModules := make(map[string]bool)
-	for _, root := range roots {
-		if root != nil {
-			rootSet[root] = true
-			if root.Module != nil && root.Module.Main {
-				mainModules[root.Module.Path] = true
-			}
-		}
-	}
-	isLocalSource := func(pkg *packages.Package) bool {
-		if pkg == nil {
-			return false
-		}
-		modulePath := ""
-		if pkg.Module != nil {
-			modulePath = pkg.Module.Path
-		}
-		localReplacement := pkg.Module != nil && pkg.Module.Replace != nil && pkg.Module.Replace.Dir != ""
-		return (mainModules[modulePath] || localReplacement) &&
-			pkg.PkgPath != ruraqPackagePath && pkg.PkgPath != "ruraq.dev" && len(pkg.CompiledGoFiles) != 0
-	}
-	exportByPath := make(map[string]string)
-	packages.Visit(roots, func(pkg *packages.Package) bool {
-		if pkg == nil {
-			return false
-		}
-		if !rootSet[pkg] && !isLocalSource(pkg) && pkg.PkgPath != "" && pkg.ExportFile != "" {
-			if _, exists := exportByPath[pkg.PkgPath]; !exists {
-				exportByPath[pkg.PkgPath] = pkg.ExportFile
-			}
-		}
-		return true
-	}, nil)
-
-	exportFset := token.NewFileSet()
-	var activePkg *packages.Package
-	lookup := func(path string) (io.ReadCloser, error) {
-		if activePkg != nil && activePkg.PkgPath == path && activePkg.ExportFile != "" {
-			return os.Open(activePkg.ExportFile)
-		}
-		if exp := exportByPath[path]; exp != "" {
-			return os.Open(exp)
-		}
-		return nil, diag.Errorf("ruraq: dependency %q has no compiler export data", path)
-	}
-	gcImp := importer.ForCompiler(exportFset, "gc", lookup)
-
-	state := make(map[*packages.Package]uint8)
-	var visit func(*packages.Package) error
-	visit = func(pkg *packages.Package) error {
-		if pkg == nil || state[pkg] == 2 {
+	var convMod func(*packages.Module) *DiscoveredModule
+	convMod = func(m *packages.Module) *DiscoveredModule {
+		if m == nil {
 			return nil
 		}
-		if state[pkg] == 1 {
-			return diag.Errorf("ruraq: import cycle while reading export data for %q", pkg.PkgPath)
+		return &DiscoveredModule{m.Path, m.Dir, m.GoMod, m.GoVersion, m.Main, convMod(m.Replace)}
+	}
+	std := false
+	if p.Module == nil {
+		first, _, _ := strings.Cut(p.PkgPath, "/")
+		std = p.PkgPath == "unsafe" || (gs != "" && dir != "" && isUnderDir(dir, gs)) || (gs == "" && p.PkgPath != "" && !strings.Contains(first, "."))
+	}
+	return &DiscoveredPackage{
+		Dir: dir, ImportPath: p.PkgPath, Name: p.Name, Standard: std, DepOnly: depOnly,
+		ExportFile: p.ExportFile, GoFiles: slices.Clone(p.GoFiles),
+		CompiledGoFiles: slices.Clone(p.CompiledGoFiles), EmbedFiles: slices.Clone(p.EmbedFiles),
+		Imports: PackageImports(p), Deps: slices.Clone(deps), Module: convMod(p.Module),
+		HasErrors: len(p.Errors) > 0, ErrorMsg: strings.Join(ms, "; "),
+	}
+}
+
+func LoadCompilePackages(absPath string, buildTags []string, ruraqPkg string) ([]*packages.Package, error) {
+	return LoadGoPackages(filepath.Dir(absPath), []string{"."}, buildTags, nil, ruraqPkg)
+}
+
+func LoadGoPackages(dir string, patterns, buildTags []string, overlay map[string][]byte, ruraqPkg string) ([]*packages.Package, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, wrap("resolve package directory", err)
+	}
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	roots, err := packages.Load(newPkgConfig(absDir, ClosureMode, buildTags, overlay), patterns...)
+	if err != nil {
+		return nil, err
+	}
+	return roots, typecheckSelected(roots, overlay, ruraqPkg, nil)
+}
+
+func typecheckSelected(roots []*packages.Package, ov map[string][]byte, ruraqPkg string, checked map[*packages.Package]bool) error {
+	if err := loadDependencyExportTypes(roots, ruraqPkg); err != nil {
+		return err
+	}
+	return typecheckLoadedPackagesWithMemo(roots, ov, ruraqPkg, checked)
+}
+
+func isRuraqPkg(p, ruraqPkg string) bool { return p == ruraqPkg || p == "ruraq.dev" }
+
+func rootAndMainMods(roots []*packages.Package) (map[*packages.Package]bool, map[string]bool) {
+	rs, mm := make(map[*packages.Package]bool, len(roots)), map[string]bool{}
+	for _, r := range roots {
+		if r != nil {
+			rs[r] = true
+			if r.Module != nil && r.Module.Main {
+				mm[r.Module.Path] = true
+			}
 		}
-		state[pkg] = 1
-		paths := make([]string, 0, len(pkg.Imports))
-		for importPath := range pkg.Imports {
-			paths = append(paths, importPath)
+	}
+	return rs, mm
+}
+
+func isLocalSrcPkg(p *packages.Package, mm map[string]bool, ruraqPkg string) bool {
+	return p != nil && p.Module != nil && !isRuraqPkg(p.PkgPath, ruraqPkg) &&
+		(mm[p.Module.Path] || (p.Module.Replace != nil && p.Module.Replace.Dir != ""))
+}
+
+func loadDependencyExportTypes(roots []*packages.Package, ruraqPkg string) error {
+	rootSet, mainMods := rootAndMainMods(roots)
+	isLocal := func(p *packages.Package) bool {
+		return isLocalSrcPkg(p, mainMods, ruraqPkg) && len(p.CompiledGoFiles) != 0
+	}
+	expByPath := map[string]string{}
+	packages.Visit(roots, func(p *packages.Package) bool {
+		if p != nil && !rootSet[p] && !isLocal(p) && p.PkgPath != "" && p.ExportFile != "" {
+			if _, ex := expByPath[p.PkgPath]; !ex {
+				expByPath[p.PkgPath] = p.ExportFile
+			}
 		}
-		sort.Strings(paths)
-		for _, importPath := range paths {
-			if err := visit(pkg.Imports[importPath]); err != nil {
+		return p != nil
+	}, nil)
+	var active *packages.Package
+	gcImp := importer.ForCompiler(token.NewFileSet(), "gc", func(p string) (io.ReadCloser, error) {
+		if active != nil && active.PkgPath == p && active.ExportFile != "" {
+			return os.Open(active.ExportFile)
+		}
+		if exp := expByPath[p]; exp != "" {
+			return os.Open(exp)
+		}
+		return nil, errf("ruraq: dependency %q has no compiler export data", p)
+	})
+	state := map[*packages.Package]uint8{}
+	var visit func(*packages.Package) error
+	visit = func(p *packages.Package) error {
+		if p == nil || state[p] == 2 {
+			return nil
+		}
+		if state[p] == 1 {
+			return errf("ruraq: import cycle while reading export data for %q", p.PkgPath)
+		}
+		state[p] = 1
+		for _, ip := range PackageImports(p) {
+			if err := visit(p.Imports[ip]); err != nil {
 				return err
 			}
 		}
-		if rootSet[pkg] || isLocalSource(pkg) {
-			state[pkg] = 2
-			return nil
+		switch {
+		case rootSet[p] || isLocal(p):
+		case p.PkgPath == "unsafe":
+			p.Types = types.Unsafe
+		case p.Types != nil && p.Types.Complete():
+		case p.ExportFile == "":
+			return errf("ruraq: dependency %q has no compiler export data", p.PkgPath)
+		default:
+			active = p
+			tp, err := gcImp.Import(p.PkgPath)
+			active = nil
+			if err != nil {
+				return wrap(fmt.Sprintf("ruraq: decode export data for %q", p.PkgPath), err)
+			}
+			p.Types = tp
+			if isRuraqPkg(p.PkgPath, ruraqPkg) {
+				installRURAQIntrinsicExportTypes(tp)
+			}
 		}
-		if pkg.PkgPath == "unsafe" {
-			pkg.Types = types.Unsafe
-			state[pkg] = 2
-			return nil
-		}
-		if pkg.Types != nil && pkg.Types.Complete() {
-			state[pkg] = 2
-			return nil
-		}
-		if pkg.ExportFile == "" {
-			return diag.Errorf("ruraq: dependency %q has no compiler export data", pkg.PkgPath)
-		}
-		activePkg = pkg
-		typesPackage, err := gcImp.Import(pkg.PkgPath)
-		activePkg = nil
-		if err != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: decode export data for %q", pkg.PkgPath), err)
-		}
-		pkg.Types = typesPackage
-		if pkg.PkgPath == ruraqPackagePath || pkg.PkgPath == "ruraq.dev" {
-			installRURAQIntrinsicExportTypes(typesPackage)
-		}
-		state[pkg] = 2
+		state[p] = 2
 		return nil
 	}
-	for _, root := range roots {
-		if err := visit(root); err != nil {
+	for _, r := range roots {
+		if err := visit(r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// installRURAQIntrinsicExportTypes restores the private concrete ReaderAt
-// implementations omitted from export data. Their source bodies are compiler
-// intrinsics; only the concrete named types and method sets are needed for
-// static interface specialization.
 func installRURAQIntrinsicExportTypes(pkg *types.Package) {
 	if pkg == nil || pkg.Scope() == nil {
 		return
 	}
-	installNamedMarkerType(pkg, "kernelSocket", types.NewStruct(nil, nil))
-	installNamedMarkerType(pkg, "ksockCreateOpts", types.NewStruct(nil, nil))
-	installNamedMarkerType(pkg, "ksockAddr", types.NewStruct(nil, nil))
-	installNamedMarkerType(pkg, "fileDynptr", types.NewStruct(nil, nil))
-	if pkg.Scope().Lookup("kernelFile") == nil {
-		installReaderAtIntrinsicType(pkg, "kernelFile", nil)
-	}
-}
-
-func installNamedMarkerType(pkg *types.Package, name string, underlying types.Type) {
-	if pkg == nil || pkg.Scope().Lookup(name) != nil {
-		return
-	}
-	object := types.NewTypeName(token.NoPos, pkg, name, nil)
-	pkg.Scope().Insert(object)
-	types.NewNamed(object, underlying, nil)
-}
-
-func installReaderAtIntrinsicType(pkg *types.Package, name string, fields []*types.Var) {
-	object := types.NewTypeName(token.NoPos, pkg, name, nil)
-	named := types.NewNamed(object, types.NewStruct(fields, nil), nil)
-	pkg.Scope().Insert(object)
-	receiver := types.NewVar(token.NoPos, pkg, "r", types.NewPointer(named))
-	parameters := types.NewTuple(
-		types.NewVar(token.NoPos, pkg, "p", types.NewSlice(types.Typ[types.Byte])),
-		types.NewVar(token.NoPos, pkg, "off", types.Typ[types.Int64]),
-	)
-	results := types.NewTuple(
-		types.NewVar(token.NoPos, pkg, "n", types.Typ[types.Int]),
-		types.NewVar(token.NoPos, pkg, "err", types.Universe.Lookup("error").Type()),
-	)
-	signature := types.NewSignatureType(receiver, nil, nil, parameters, results, false)
-	named.AddMethod(types.NewFunc(token.NoPos, pkg, "ReadAt", signature))
-}
-
-func rootHasRuraqDirective(root *packages.Package, overlay map[string][]byte) bool {
-	for _, filename := range root.CompiledGoFiles {
-		source, ok := packageOverlayFile(overlay, filename)
-		if !ok {
-			var err error
-			source, err = os.ReadFile(filename) //nolint:gosec // filename comes from go/packages CompiledGoFiles
-			if err != nil {
-				// Conservatively retain the package so typecheckLoadedRoot reports the exact read error.
-				return true
-			}
+	mk := func(n string) *types.Named {
+		if pkg.Scope().Lookup(n) != nil {
+			return nil
 		}
-		if !bytes.Contains(source, []byte("//ruraq:")) {
+		obj := types.NewTypeName(token.NoPos, pkg, n, nil)
+		pkg.Scope().Insert(obj)
+		return types.NewNamed(obj, types.NewStruct(nil, nil), nil)
+	}
+	for _, n := range []string{"kernelSocket", "ksockCreateOpts", "ksockAddr", "fileDynptr"} {
+		mk(n)
+	}
+	if kf := mk("kernelFile"); kf != nil {
+		v := func(n string, t types.Type) *types.Var { return types.NewVar(token.NoPos, pkg, n, t) }
+		kf.AddMethod(types.NewFunc(token.NoPos, pkg, "ReadAt", types.NewSignatureType(
+			v("r", types.NewPointer(kf)), nil, nil,
+			types.NewTuple(v("p", types.NewSlice(types.Typ[types.Byte])), v("off", types.Typ[types.Int64])),
+			types.NewTuple(v("n", types.Typ[types.Int]), v("err", types.Universe.Lookup("error").Type())), false,
+		)))
+	}
+}
+
+func readOverlayOrFile(ov map[string][]byte, fn string, rf func(string) ([]byte, error)) ([]byte, error) {
+	if s, ok := ov[fn]; ok {
+		return s, nil
+	}
+	clean := filepath.Clean(fn)
+	for p, s := range ov {
+		if filepath.Clean(p) == clean {
+			return s, nil
+		}
+		if abs, err := filepath.Abs(p); err == nil && filepath.Clean(abs) == clean {
+			return s, nil
+		}
+	}
+	if rf == nil {
+		rf = os.ReadFile
+	}
+	return rf(fn)
+}
+
+func parsePkgFiles(fset *token.FileSet, fns []string, ov map[string][]byte, rf func(string) ([]byte, error), kind string) ([]*ast.File, error) {
+	out := make([]*ast.File, 0, len(fns))
+	for _, fn := range fns {
+		src, err := readOverlayOrFile(ov, fn, rf)
+		if err != nil {
+			return nil, wrap(fmt.Sprintf("ruraq: read %s %q", kind, fn), err)
+		}
+		f, err := parser.ParseFile(fset, fn, src, parseFlags)
+		if err != nil {
+			return nil, wrap(fmt.Sprintf("ruraq: parse %s %q", kind, fn), err)
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+func isBPFCandidateRoot(r *packages.Package, ov map[string][]byte, ruraqPkg string) bool {
+	if r == nil {
+		return false
+	}
+	if isRuraqPkg(r.PkgPath, ruraqPkg) || len(r.Errors) > 0 || r.Imports[ruraqPkg] != nil || r.Imports["ruraq.dev"] != nil {
+		return true
+	}
+	for _, imp := range r.Imports {
+		if imp != nil && isRuraqPkg(imp.PkgPath, ruraqPkg) {
+			return true
+		}
+	}
+	for _, fn := range r.CompiledGoFiles {
+		src, err := readOverlayOrFile(ov, fn, os.ReadFile)
+		if err != nil {
+			return true
+		}
+		if !bytes.Contains(src, []byte("//ruraq:")) {
 			continue
 		}
 		fset := token.NewFileSet()
-		file := fset.AddFile(filename, fset.Base(), len(source))
-		var s scanner.Scanner
-		s.Init(file, source, nil, scanner.ScanComments)
-		for {
-			pos, tok, lit := s.Scan()
-			if tok == token.EOF {
-				break
-			}
+		var sc scanner.Scanner
+		sc.Init(fset.AddFile(fn, fset.Base(), len(src)), src, nil, scanner.ScanComments)
+		for pos, tok, lit := sc.Scan(); tok != token.EOF; pos, tok, lit = sc.Scan() {
 			if tok == token.COMMENT {
 				if dir, ok := ast.ParseDirective(pos, lit); ok && dir.Tool == "ruraq" {
 					return true
@@ -2096,634 +1525,425 @@ func rootHasRuraqDirective(root *packages.Package, overlay map[string][]byte) bo
 	return false
 }
 
-func isBPFCandidateRoot(root *packages.Package, overlay map[string][]byte, ruraqPackagePath string) bool {
-	if root == nil {
-		return false
-	}
-	if root.PkgPath == ruraqPackagePath || root.PkgPath == "ruraq.dev" || len(root.Errors) > 0 {
-		return true
-	}
-	if root.Imports[ruraqPackagePath] != nil || root.Imports["ruraq.dev"] != nil {
-		return true
-	}
-	for _, imp := range root.Imports {
-		if imp != nil && (imp.PkgPath == ruraqPackagePath || imp.PkgPath == "ruraq.dev") {
-			return true
-		}
-	}
-	return rootHasRuraqDirective(root, overlay)
-}
-
-func neededPackagesForTypecheck(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string) map[*packages.Package]bool {
-	needed := make(map[*packages.Package]bool)
-	var mark func(*packages.Package)
-	mark = func(pkg *packages.Package) {
-		if pkg == nil || needed[pkg] {
-			return
-		}
-		needed[pkg] = true
-		for _, dep := range pkg.Imports {
-			mark(dep)
-		}
-	}
-	for _, root := range roots {
-		if isBPFCandidateRoot(root, overlay, ruraqPackagePath) {
-			mark(root)
-		}
-	}
-	return needed
-}
-
-func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string) error {
-	return typecheckLoadedPackagesWithMemo(roots, overlay, ruraqPackagePath, nil)
-}
-
-func typecheckLoadedPackagesWithMemo(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string, checked map[*packages.Package]bool) error {
-	rootSet := make(map[*packages.Package]bool, len(roots))
-	mainModules := make(map[string]bool)
-	for _, root := range roots {
-		if root == nil {
-			continue
-		}
-		rootSet[root] = true
-		if root.Module != nil && root.Module.Main {
-			mainModules[root.Module.Path] = true
-		}
-	}
-	// In multi-root batch loads (for example, ./...), skip parsing and
-	// typechecking roots that neither import ruraq nor contain //ruraq:
-	// directives, along with local dependencies reachable only from them.
-	// Single-root loads are always explicitly requested and typechecked in full.
+func typecheckLoadedPackagesWithMemo(roots []*packages.Package, ov map[string][]byte, ruraqPkg string, checked map[*packages.Package]bool) error {
+	rootSet, mainMods := rootAndMainMods(roots)
 	var needed map[*packages.Package]bool
 	if len(roots) > 1 {
-		needed = neededPackagesForTypecheck(roots, overlay, ruraqPackagePath)
+		needed = map[*packages.Package]bool{}
+		var mark func(*packages.Package)
+		mark = func(p *packages.Package) {
+			if p != nil && !needed[p] {
+				needed[p] = true
+				for _, d := range p.Imports {
+					mark(d)
+				}
+			}
+		}
+		for _, r := range roots {
+			if isBPFCandidateRoot(r, ov, ruraqPkg) {
+				mark(r)
+			}
+		}
 	}
-	visited := make(map[*packages.Package]bool)
+	vis := map[*packages.Package]bool{}
 	var visit func(*packages.Package) error
-	visit = func(pkg *packages.Package) error {
-		if pkg == nil || visited[pkg] {
+	visit = func(p *packages.Package) error {
+		if p == nil || vis[p] || (checked != nil && checked[p]) {
+			vis[p] = true
 			return nil
 		}
-		if checked != nil && checked[pkg] {
-			visited[pkg] = true
-			return nil
-		}
-		visited[pkg] = true
-		modulePath := ""
-		if pkg.Module != nil {
-			modulePath = pkg.Module.Path
-		}
-		localReplacement := pkg.Module != nil && pkg.Module.Replace != nil && pkg.Module.Replace.Dir != ""
-		localSource := (mainModules[modulePath] || localReplacement) &&
-			pkg.PkgPath != ruraqPackagePath && pkg.PkgPath != "ruraq.dev"
-		if needed != nil && !needed[pkg] {
-			if rootSet[pkg] || localSource {
-				stub := types.NewPackage(pkg.PkgPath, pkg.Name)
+		vis[p] = true
+		local := isLocalSrcPkg(p, mainMods, ruraqPkg)
+		if needed != nil && !needed[p] {
+			if rootSet[p] || local {
+				stub := types.NewPackage(p.PkgPath, p.Name)
 				stub.MarkComplete()
-				pkg.Types = stub
-				if pkg.Fset == nil {
-					pkg.Fset = token.NewFileSet()
-				}
-				if pkg.TypesInfo == nil {
-					pkg.TypesInfo = &types.Info{}
-				}
+				p.Types, p.Fset, p.TypesInfo = stub, cmp.Or(p.Fset, token.NewFileSet()), cmp.Or(p.TypesInfo, &types.Info{})
 			}
 			return nil
 		}
-		paths := make([]string, 0, len(pkg.Imports))
-		for importPath := range pkg.Imports {
-			paths = append(paths, importPath)
-		}
-		sort.Strings(paths)
-		for _, importPath := range paths {
-			if err := visit(pkg.Imports[importPath]); err != nil {
+		for _, ip := range PackageImports(p) {
+			if err := visit(p.Imports[ip]); err != nil {
 				return err
 			}
 		}
-		if rootSet[pkg] || localSource {
-			if err := typecheckLoadedRoot(pkg, overlay); err != nil {
-				return err
-			}
-			if checked != nil {
-				checked[pkg] = true
-			}
+		var err error
+		if rootSet[p] || local {
+			err = typecheckLoadedRoot(p, ov)
+		} else if isRuraqPkg(p.PkgPath, ruraqPkg) {
+			err = LoadPackageDirectiveSource(p, ov)
+		} else {
 			return nil
 		}
-		if pkg.PkgPath == ruraqPackagePath || pkg.PkgPath == "ruraq.dev" {
-			if err := LoadPackageDirectiveSource(pkg, overlay); err != nil {
-				return err
-			}
-			if checked != nil {
-				checked[pkg] = true
-			}
-			return nil
+		if err == nil && checked != nil {
+			checked[p] = true
 		}
-		return nil
+		return err
 	}
-	for _, root := range roots {
-		if err := visit(root); err != nil {
+	for _, r := range roots {
+		if err := visit(r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func LoadPackageDirectiveSource(pkg *packages.Package, overlay map[string][]byte) error {
+func LoadPackageDirectiveSource(pkg *packages.Package, ov map[string][]byte) error {
 	if pkg == nil || pkg.Types == nil || pkg.Types.Scope() == nil {
 		return nil
 	}
-	fset := token.NewFileSet()
-	filenames := pkg.CompiledGoFiles
-	if len(filenames) == 0 {
-		filenames = pkg.GoFiles
+	fset, fns := token.NewFileSet(), pkg.CompiledGoFiles
+	if len(fns) == 0 {
+		fns = pkg.GoFiles
 	}
-	syntax := make([]*ast.File, 0, len(filenames))
-	info := &types.Info{Defs: make(map[*ast.Ident]types.Object)}
-	for _, filename := range filenames {
-		source, ok := packageOverlayFile(overlay, filename)
-		if !ok {
-			var err error
-			source, err = os.ReadFile(filename)
-			if err != nil {
-				return diag.Wrap(fmt.Sprintf("ruraq: read directive source %q", filename), err)
-			}
+	syntax, err := parsePkgFiles(fset, fns, ov, os.ReadFile, "directive source")
+	if err != nil {
+		return err
+	}
+	installRURAQIntrinsicExportTypes(pkg.Types)
+	info := &types.Info{Defs: map[*ast.Ident]types.Object{}}
+	bind := func(id *ast.Ident) {
+		if obj := pkg.Types.Scope().Lookup(id.Name); obj != nil {
+			info.Defs[id] = obj
 		}
-		file, err := parser.ParseFile(fset, filename, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
-		if err != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: parse directive source %q", filename), err)
-		}
-		syntax = append(syntax, file)
-		for _, declaration := range file.Decls {
-			switch decl := declaration.(type) {
+	}
+	for _, file := range syntax {
+		for _, d := range file.Decls {
+			switch decl := d.(type) {
 			case *ast.FuncDecl:
-				if object := pkg.Types.Scope().Lookup(decl.Name.Name); object != nil {
-					info.Defs[decl.Name] = object
+				bind(decl.Name)
+				if decl.Doc != nil && slices.ContainsFunc(decl.Doc.List, func(c *ast.Comment) bool {
+					return strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(c.Text, "//")), "ruraq:kfunc ")
+				}) {
+					if err := installKfuncExportDecl(pkg.Types, info, decl); err != nil {
+						return wrap(fmt.Sprintf("ruraq: import kfunc declaration %s", decl.Name.Name), err)
+					}
 				}
 			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					switch item := spec.(type) {
+				for _, s := range decl.Specs {
+					switch it := s.(type) {
 					case *ast.ValueSpec:
-						for _, name := range item.Names {
-							if object := pkg.Types.Scope().Lookup(name.Name); object != nil {
-								info.Defs[name] = object
-							}
+						for _, id := range it.Names {
+							bind(id)
 						}
 					case *ast.TypeSpec:
-						if object := pkg.Types.Scope().Lookup(item.Name.Name); object != nil {
-							info.Defs[item.Name] = object
-						}
+						bind(it.Name)
 					}
 				}
 			}
 		}
 	}
-	installRURAQIntrinsicExportTypes(pkg.Types)
-	for _, file := range syntax {
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Doc == nil {
-				continue
-			}
-			for _, comment := range function.Doc.List {
-				line := strings.TrimSpace(strings.TrimPrefix(comment.Text, "//"))
-				if !strings.HasPrefix(line, "ruraq:kfunc ") {
-					continue
-				}
-				if err := installKfuncExportDeclaration(pkg.Types, info, function); err != nil {
-					return diag.Wrap(fmt.Sprintf("ruraq: import kfunc declaration %s", function.Name.Name), err)
-				}
-				break
-			}
-		}
-	}
-	pkg.Fset = fset
-	pkg.Syntax = syntax
-	pkg.TypesInfo = info
+	pkg.Fset, pkg.Syntax, pkg.TypesInfo = fset, syntax, info
 	return nil
 }
 
-func installKfuncExportDeclaration(pkg *types.Package, info *types.Info, declaration *ast.FuncDecl) error {
-	if pkg == nil || info == nil || declaration == nil || declaration.Type == nil {
-		return diag.Errorf("incomplete kfunc declaration")
+func installKfuncExportDecl(pkg *types.Package, info *types.Info, decl *ast.FuncDecl) error {
+	if pkg == nil || info == nil || decl == nil || decl.Type == nil {
+		return errf("incomplete kfunc declaration")
 	}
-	if existing := pkg.Scope().Lookup(declaration.Name.Name); existing != nil {
-		function, ok := existing.(*types.Func)
+	if ex := pkg.Scope().Lookup(decl.Name.Name); ex != nil {
+		fn, ok := ex.(*types.Func)
 		if !ok {
-			return diag.Errorf("kfunc name %q conflicts with a non-function export", declaration.Name.Name)
+			return errf("kfunc name %q conflicts with a non-function export", decl.Name.Name)
 		}
-		info.Defs[declaration.Name] = function
+		info.Defs[decl.Name] = fn
 		return nil
 	}
-	makeTuple := func(fields *ast.FieldList) (*types.Tuple, error) {
-		if fields == nil {
-			return types.NewTuple(), nil
-		}
-		var variables []*types.Var
-		for _, field := range fields.List {
-			typ, err := kfuncExportType(pkg, field.Type)
+	var kfType func(ast.Expr) (types.Type, error)
+	kfType = func(expr ast.Expr) (types.Type, error) {
+		switch e := expr.(type) {
+		case *ast.Ident:
+			for _, sc := range []*types.Scope{pkg.Scope(), types.Universe} {
+				if tn, ok := sc.Lookup(e.Name).(*types.TypeName); ok {
+					return tn.Type(), nil
+				}
+			}
+			return nil, errf("unknown type %q in kfunc declaration", e.Name)
+		case *ast.StarExpr:
+			elt, err := kfType(e.X)
 			if err != nil {
 				return nil, err
 			}
-			if len(field.Names) == 0 {
-				variables = append(variables, types.NewVar(field.Pos(), pkg, "", typ))
-				continue
+			return types.NewPointer(elt), nil
+		case *ast.ArrayType, *ast.Ellipsis:
+			var eltExpr ast.Expr
+			if a, ok := e.(*ast.ArrayType); ok {
+				if a.Len != nil {
+					return nil, errf("fixed arrays are not supported in kfunc declarations")
+				}
+				eltExpr = a.Elt
+			} else if el, ok := e.(*ast.Ellipsis); ok {
+				eltExpr = el.Elt
 			}
-			for _, name := range field.Names {
-				variables = append(variables, types.NewVar(name.Pos(), pkg, name.Name, typ))
+			elt, err := kfType(eltExpr)
+			if err != nil {
+				return nil, err
+			}
+			return types.NewSlice(elt), nil
+		}
+		return nil, errf("unsupported type expression %T in kfunc declaration", expr)
+	}
+	mkTuple := func(fl *ast.FieldList) (*types.Tuple, error) {
+		var vars []*types.Var
+		if fl != nil {
+			for _, f := range fl.List {
+				t, err := kfType(f.Type)
+				if err != nil {
+					return nil, err
+				}
+				if len(f.Names) == 0 {
+					vars = append(vars, types.NewVar(f.Pos(), pkg, "", t))
+				}
+				for _, n := range f.Names {
+					vars = append(vars, types.NewVar(n.Pos(), pkg, n.Name, t))
+				}
 			}
 		}
-		return types.NewTuple(variables...), nil
+		return types.NewTuple(vars...), nil
 	}
-	parameters, err := makeTuple(declaration.Type.Params)
+	params, err := mkTuple(decl.Type.Params)
 	if err != nil {
 		return err
 	}
-	results, err := makeTuple(declaration.Type.Results)
+	results, err := mkTuple(decl.Type.Results)
 	if err != nil {
 		return err
 	}
-	signature := types.NewSignatureType(nil, nil, nil, parameters, results, declaration.Type.Params != nil && declaration.Type.Params.NumFields() > 0 && isEllipsisField(declaration.Type.Params.List[len(declaration.Type.Params.List)-1]))
-	function := types.NewFunc(declaration.Name.Pos(), pkg, declaration.Name.Name, signature)
-	pkg.Scope().Insert(function)
-	info.Defs[declaration.Name] = function
+	variadic := false
+	if p := decl.Type.Params; p != nil && len(p.List) > 0 {
+		_, variadic = p.List[len(p.List)-1].Type.(*ast.Ellipsis)
+	}
+	fn := types.NewFunc(decl.Name.Pos(), pkg, decl.Name.Name, types.NewSignatureType(nil, nil, nil, params, results, variadic))
+	pkg.Scope().Insert(fn)
+	info.Defs[decl.Name] = fn
 	return nil
-}
-
-func isEllipsisField(field *ast.Field) bool {
-	if field == nil {
-		return false
-	}
-	_, ok := field.Type.(*ast.Ellipsis)
-	return ok
-}
-
-func kfuncExportType(pkg *types.Package, expression ast.Expr) (types.Type, error) {
-	switch expression := expression.(type) {
-	case *ast.Ident:
-		if object := pkg.Scope().Lookup(expression.Name); object != nil {
-			if typeName, ok := object.(*types.TypeName); ok {
-				return typeName.Type(), nil
-			}
-		}
-		if object := types.Universe.Lookup(expression.Name); object != nil {
-			if typeName, ok := object.(*types.TypeName); ok {
-				return typeName.Type(), nil
-			}
-		}
-		return nil, diag.Errorf("unknown type %q in kfunc declaration", expression.Name)
-	case *ast.StarExpr:
-		element, err := kfuncExportType(pkg, expression.X)
-		if err != nil {
-			return nil, err
-		}
-		return types.NewPointer(element), nil
-	case *ast.ArrayType:
-		element, err := kfuncExportType(pkg, expression.Elt)
-		if err != nil {
-			return nil, err
-		}
-		if expression.Len == nil {
-			return types.NewSlice(element), nil
-		}
-		return nil, diag.Errorf("fixed arrays are not supported in kfunc declarations")
-	case *ast.Ellipsis:
-		element, err := kfuncExportType(pkg, expression.Elt)
-		if err != nil {
-			return nil, err
-		}
-		return types.NewSlice(element), nil
-	default:
-		return nil, diag.Errorf("unsupported type expression %T in kfunc declaration", expression)
-	}
 }
 
 type packageImportMap map[string]*packages.Package
 
-func (imports packageImportMap) Import(path string) (*types.Package, error) {
-	if path == "unsafe" {
+func (m packageImportMap) Import(p string) (*types.Package, error) {
+	if p == "unsafe" {
 		return types.Unsafe, nil
 	}
-	pkg := imports[path]
-	if pkg == nil || pkg.Types == nil || !pkg.Types.Complete() {
-		return nil, diag.Errorf("ruraq: imported package %q has no complete export data", path)
+	if pkg := m[p]; pkg != nil && pkg.Types != nil && pkg.Types.Complete() {
+		return pkg.Types, nil
 	}
-	return pkg.Types, nil
+	return nil, errf("ruraq: imported package %q has no complete export data", p)
 }
 
-func typecheckLoadedRoot(root *packages.Package, overlay map[string][]byte) error {
-	return typecheckLoadedRootWithReader(root, overlay, os.ReadFile)
+func typecheckLoadedRoot(r *packages.Package, ov map[string][]byte) error {
+	return typecheckLoadedRootWithReader(r, ov, os.ReadFile)
 }
 
-func typecheckLoadedRootWithReader(root *packages.Package, overlay map[string][]byte, readFile func(string) ([]byte, error)) error {
-	if root == nil || root.PkgPath == "" {
-		return diag.Errorf("ruraq: package loader returned incomplete root metadata")
+func typecheckLoadedRootWithReader(r *packages.Package, ov map[string][]byte, rf func(string) ([]byte, error)) error {
+	if r == nil || r.PkgPath == "" {
+		return errf("ruraq: package loader returned incomplete root metadata")
 	}
-	if readFile == nil {
-		readFile = os.ReadFile
+	r.Fset, r.Errors = cmp.Or(r.Fset, token.NewFileSet()), nil
+	syntax, err := parsePkgFiles(r.Fset, r.CompiledGoFiles, ov, rf, "source file")
+	if err != nil {
+		return err
 	}
-	if root.Fset == nil {
-		root.Fset = token.NewFileSet()
-	}
-	// NeedTypes may attach diagnostics produced before an overlay is applied to
-	// the returned package. Rechecking the exact source below is authoritative
-	// for roots and local source dependencies, so discard those stale diagnostics
-	// before collecting the fresh parser and go/types results.
-	root.Errors = nil
-	root.Syntax = make([]*ast.File, 0, len(root.CompiledGoFiles))
-	for _, filename := range root.CompiledGoFiles {
-		source, ok := packageOverlayFile(overlay, filename)
-		if !ok {
-			var err error
-			source, err = readFile(filename)
-			if err != nil {
-				return diag.Wrap(fmt.Sprintf("ruraq: read source file %q", filename), err)
-			}
-		}
-		file, err := parser.ParseFile(root.Fset, filename, source, parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution)
-		if err != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: parse source file %q", filename), err)
-		}
-		root.Syntax = append(root.Syntax, file)
-	}
+	r.Syntax = syntax
 	info := &types.Info{
-		Types:        make(map[ast.Expr]types.TypeAndValue),
-		Defs:         make(map[*ast.Ident]types.Object),
-		Uses:         make(map[*ast.Ident]types.Object),
-		Implicits:    make(map[ast.Node]types.Object),
-		Instances:    make(map[*ast.Ident]types.Instance),
-		Scopes:       make(map[ast.Node]*types.Scope),
-		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
-		FileVersions: make(map[*ast.File]string),
+		Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{},
+		Uses: map[*ast.Ident]types.Object{}, Implicits: map[ast.Node]types.Object{},
+		Instances: map[*ast.Ident]types.Instance{}, Scopes: map[ast.Node]*types.Scope{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{}, FileVersions: map[*ast.File]string{},
 	}
-	config := &types.Config{
-		Importer: packageImportMap(root.Imports),
-		Sizes:    root.TypesSizes,
+	cfg := &types.Config{
+		Importer: packageImportMap(r.Imports), Sizes: r.TypesSizes,
 		Error: func(err error) {
-			position := "-"
-			message := err.Error()
-			var typeErr types.Error
-			if errors.As(err, &typeErr) {
-				if typeErr.Pos.IsValid() {
-					position = root.Fset.Position(typeErr.Pos).String()
+			pos, msg := "-", err.Error()
+			var te types.Error
+			if errors.As(err, &te) {
+				if te.Pos.IsValid() {
+					pos = r.Fset.Position(te.Pos).String()
 				}
-				message = typeErr.Msg
+				msg = te.Msg
 			}
-			// print and println are compiler intrinsics whose argument rules are
-			// deliberately checked by ruraq so diagnostics stay consistent with
-			// BPF lowering, including aggregate-value rejection.
-			if strings.HasPrefix(message, "illegal types for operand: println") {
-				return
+			if !strings.HasPrefix(msg, "illegal types for operand: println") {
+				r.Errors = append(r.Errors, packages.Error{Pos: pos, Msg: msg, Kind: packages.TypeError})
 			}
-			root.Errors = append(root.Errors, packages.Error{Pos: position, Msg: message, Kind: packages.TypeError})
 		},
 	}
-	if root.Module != nil && root.Module.GoVersion != "" {
-		config.GoVersion = "go" + root.Module.GoVersion
+	if r.Module != nil && r.Module.GoVersion != "" {
+		cfg.GoVersion = "go" + r.Module.GoVersion
 	}
-	typedPackage, err := config.Check(root.PkgPath, root.Fset, root.Syntax, info)
-	if typedPackage != nil {
-		root.Types = typedPackage
+	if tp, err := cfg.Check(r.PkgPath, r.Fset, r.Syntax, info); tp != nil {
+		r.Types, r.IllTyped = tp, err != nil
+	} else {
+		r.IllTyped = err != nil
 	}
-	root.TypesInfo = info
-	root.IllTyped = err != nil
+	r.TypesInfo = info
 	return nil
 }
 
-func packageOverlayFile(overlay map[string][]byte, filename string) ([]byte, bool) {
-	if source, ok := overlay[filename]; ok {
-		return source, true
+func ContainsCompiledGoFile(files []string, req string) bool {
+	return slices.ContainsFunc(files, func(f string) bool { return SamePath(f, req) })
+}
+
+type (
+	packageDiagnostic struct {
+		packagePath string
+		problem     packages.Error
 	}
-	clean := filepath.Clean(filename)
-	for path, source := range overlay {
-		if filepath.Clean(path) == clean {
-			return source, true
-		}
-		if absolute, err := filepath.Abs(path); err == nil && filepath.Clean(absolute) == clean {
-			return source, true
-		}
+	PackageLoadError struct{ diagnostics []packageDiagnostic }
+)
+
+func (e *PackageLoadError) Error() string {
+	ms := make([]string, len(e.diagnostics))
+	for i, d := range e.diagnostics {
+		ms[i] = d.problem.Error()
 	}
-	return nil, false
+	slices.Sort(ms)
+	return "ruraq: package load failed: " + strings.Join(ms, "; ")
 }
 
-func ContainsCompiledGoFile(files []string, requested string) bool {
-	for _, file := range files {
-		if SamePath(file, requested) {
-			return true
-		}
-	}
-	return false
-}
-
-type packageDiagnostic struct {
-	packagePath string
-	problem     packages.Error
-}
-
-type PackageLoadError struct {
-	diagnostics []packageDiagnostic
-}
-
-func (err *PackageLoadError) Error() string {
-	messages := make([]string, 0, len(err.diagnostics))
-	for _, diagnostic := range err.diagnostics {
-		messages = append(messages, diagnostic.problem.Error())
-	}
-	sort.Strings(messages)
-	return "ruraq: package load failed: " + strings.Join(messages, "; ")
-}
-
-func (err *PackageLoadError) FormatBuild(dir string) (string, bool) {
-	groups := make(map[string]map[string]struct{})
-	for _, diagnostic := range err.diagnostics {
-		if diagnostic.problem.Kind != packages.ParseError && diagnostic.problem.Kind != packages.TypeError {
+func (e *PackageLoadError) FormatBuild(dir string) (string, bool) {
+	groups := map[string]map[string]struct{}{}
+	for _, d := range e.diagnostics {
+		if d.problem.Kind != packages.ParseError && d.problem.Kind != packages.TypeError {
 			continue
 		}
-		position := diagnostic.problem.Pos
-		if position != "" && position != "-" {
-			position = shortPackagePosition(dir, position) + ": "
-		} else {
-			position = ""
+		pos := ""
+		if p := d.problem.Pos; p != "" && p != "-" {
+			end := len(p)
+			for range 2 {
+				sep := strings.LastIndexByte(p[:end], ':')
+				if sep < 0 {
+					break
+				}
+				if _, err := strconv.Atoi(p[sep+1 : end]); err != nil {
+					break
+				}
+				end = sep
+			}
+			pos = diag.ShortPath(dir, p[:end]) + p[end:] + ": "
 		}
-		line := position + diagnostic.problem.Msg
-		if groups[diagnostic.packagePath] == nil {
-			groups[diagnostic.packagePath] = make(map[string]struct{})
+		if groups[d.packagePath] == nil {
+			groups[d.packagePath] = map[string]struct{}{}
 		}
-		groups[diagnostic.packagePath][line] = struct{}{}
+		groups[d.packagePath][pos+d.problem.Msg] = struct{}{}
 	}
 	if len(groups) == 0 {
 		return "", false
 	}
-	packagesByPath := make([]string, 0, len(groups))
-	for packagePath := range groups {
-		packagesByPath = append(packagesByPath, packagePath)
-	}
-	sort.Strings(packagesByPath)
-	var output strings.Builder
-	for _, packagePath := range packagesByPath {
-		fmt.Fprintln(&output, "#", packagePath)
-		lines := make([]string, 0, len(groups[packagePath]))
-		for line := range groups[packagePath] {
-			lines = append(lines, line)
-		}
-		sort.Strings(lines)
-		for _, line := range lines {
-			fmt.Fprintln(&output, line)
+	var out strings.Builder
+	for _, p := range sortedKeys(groups) {
+		fmt.Fprintln(&out, "#", p)
+		for _, l := range sortedKeys(groups[p]) {
+			fmt.Fprintln(&out, l)
 		}
 	}
-	return strings.TrimSuffix(output.String(), "\n"), true
+	return strings.TrimSuffix(out.String(), "\n"), true
 }
 
-func shortPackagePosition(dir, position string) string {
-	// packages.Error stores the filename and numeric line and column together.
-	end := len(position)
-	for range 2 {
-		separator := strings.LastIndexByte(position[:end], ':')
-		if separator < 0 {
-			break
-		}
-		if _, err := strconv.Atoi(position[separator+1 : end]); err != nil {
-			break
-		}
-		end = separator
+func addDiag(diags *[]packageDiagnostic, seen map[string]struct{}, pkgPath string, pe packages.Error) {
+	k := fmt.Sprintf("%s\x00%d\x00%s\x00%s", pkgPath, pe.Kind, pe.Pos, pe.Msg)
+	if _, dup := seen[k]; !dup {
+		seen[k] = struct{}{}
+		*diags = append(*diags, packageDiagnostic{pkgPath, pe})
 	}
-	return diag.ShortPath(dir, position[:end]) + position[end:]
 }
 
-func CollectPackageErrors(roots []*packages.Package) error {
-	var diagnostics []packageDiagnostic
-	seen := make(map[string]struct{})
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		for _, packageErr := range pkg.Errors {
-			key := fmt.Sprintf("%s\x00%d\x00%s\x00%s", pkg.PkgPath, packageErr.Kind, packageErr.Pos, packageErr.Msg)
-			if _, duplicate := seen[key]; duplicate {
-				continue
+func collectPkgErrs(roots []*packages.Package, skipType bool) error {
+	var diags []packageDiagnostic
+	seen := map[string]struct{}{}
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		for _, pe := range p.Errors {
+			if !skipType || pe.Kind != packages.TypeError {
+				addDiag(&diags, seen, p.PkgPath, pe)
 			}
-			seen[key] = struct{}{}
-			diagnostics = append(diagnostics, packageDiagnostic{packagePath: pkg.PkgPath, problem: packageErr})
 		}
 	})
-	if len(diagnostics) == 0 {
+	if len(diags) == 0 {
 		return nil
 	}
-	return &PackageLoadError{diagnostics: diagnostics}
+	return &PackageLoadError{diags}
 }
 
+func CollectPackageErrors(roots []*packages.Package) error { return collectPkgErrs(roots, false) }
 func CollectUnconditionalPackageErrors(roots []*packages.Package) error {
-	var diagnostics []packageDiagnostic
-	seen := make(map[string]struct{})
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		for _, packageErr := range pkg.Errors {
-			if packageErr.Kind == packages.TypeError {
-				continue
-			}
-			key := fmt.Sprintf("%s\x00%d\x00%s\x00%s", pkg.PkgPath, packageErr.Kind, packageErr.Pos, packageErr.Msg)
-			if _, duplicate := seen[key]; duplicate {
-				continue
-			}
-			seen[key] = struct{}{}
-			diagnostics = append(diagnostics, packageDiagnostic{packagePath: pkg.PkgPath, problem: packageErr})
-		}
-	})
-	if len(diagnostics) == 0 {
-		return nil
-	}
-	return &PackageLoadError{diagnostics: diagnostics}
+	return collectPkgErrs(roots, true)
 }
 
 func HasPackageErrors(roots []*packages.Package) bool {
 	found := false
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if len(pkg.Errors) > 0 {
-			found = true
-		}
-	})
+	packages.Visit(roots, nil, func(p *packages.Package) { found = found || len(p.Errors) > 0 })
 	return found
 }
 
-func resolvePackageErrorPos(pkg *packages.Package, posStr string) token.Pos {
-	if pkg == nil || pkg.Fset == nil || posStr == "" || posStr == "-" {
+func resolvePkgErrPos(p *packages.Package, posStr string) token.Pos {
+	if p == nil || p.Fset == nil || posStr == "" || posStr == "-" {
 		return token.NoPos
 	}
-	// Format is "filename:line:col" or "filename:line".
-	end := len(posStr)
-	lastSep := strings.LastIndexByte(posStr[:end], ':')
-	if lastSep < 0 {
+	sep := strings.LastIndexByte(posStr, ':')
+	if sep < 0 {
 		return token.NoPos
 	}
-	n1, err1 := strconv.Atoi(posStr[lastSep+1 : end])
-	if err1 != nil {
+	n1, err := strconv.Atoi(posStr[sep+1:])
+	if err != nil {
 		return token.NoPos
 	}
-	filename := posStr[:lastSep]
-	line, col := n1, 1
-	if prevSep := strings.LastIndexByte(filename, ':'); prevSep >= 0 {
-		if n2, err2 := strconv.Atoi(filename[prevSep+1:]); err2 == nil {
-			filename = filename[:prevSep]
-			line, col = n2, n1
+	fn, line, col := posStr[:sep], n1, 1
+	if prev := strings.LastIndexByte(fn, ':'); prev >= 0 {
+		if n2, err2 := strconv.Atoi(fn[prev+1:]); err2 == nil {
+			fn, line, col = fn[:prev], n2, n1
 		}
 	}
-	resolved := token.NoPos
-	pkg.Fset.Iterate(func(f *token.File) bool {
-		if !SamePath(f.Name(), filename) {
+	res := token.NoPos
+	p.Fset.Iterate(func(f *token.File) bool {
+		if !SamePath(f.Name(), fn) {
 			return true
 		}
 		if line >= 1 && line <= f.LineCount() {
-			p := f.LineStart(line)
-			if col > 1 {
-				offset := col - 1
-				if int(p)+offset <= f.Base()+f.Size() {
-					p += token.Pos(offset)
-				}
+			pos := f.LineStart(line)
+			if col > 1 && int(pos)+col-1 <= f.Base()+f.Size() {
+				pos += token.Pos(col - 1)
 			}
-			resolved = p
+			res = pos
 		}
 		return false
 	})
-	return resolved
+	return res
 }
 
 func CollectBPFReachableFuncs(roots []*packages.Package, entries []*types.Func) map[*types.Func]bool {
-	type funcEntry struct {
-		pkg  *packages.Package
-		decl *ast.FuncDecl
+	type pkgNode struct {
+		p *packages.Package
+		n ast.Node
 	}
-	type specEntry struct {
-		pkg  *packages.Package
-		node ast.Node
-	}
-	funcDecls := make(map[*types.Func]funcEntry)
-	methodsByName := make(map[string][]*types.Func)
-	objNodes := make(map[types.Object]specEntry)
-
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if pkg == nil || pkg.TypesInfo == nil || len(pkg.Syntax) == 0 {
+	nodes, methods := map[types.Object]pkgNode{}, map[string][]*types.Func{}
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p == nil || p.TypesInfo == nil {
 			return
 		}
-		for _, file := range pkg.Syntax {
-			if file == nil {
+		for _, f := range p.Syntax {
+			if f == nil {
 				continue
 			}
-			for _, decl := range file.Decls {
-				switch d := decl.(type) {
+			for _, d := range f.Decls {
+				switch d := d.(type) {
 				case *ast.FuncDecl:
-					if fnObj, ok := pkg.TypesInfo.Defs[d.Name].(*types.Func); ok && fnObj != nil {
-						funcDecls[fnObj] = funcEntry{pkg: pkg, decl: d}
+					if fn, ok := p.TypesInfo.Defs[d.Name].(*types.Func); ok && fn != nil {
+						nodes[fn] = pkgNode{p, d}
 						if d.Recv != nil {
-							methodsByName[fnObj.Name()] = append(methodsByName[fnObj.Name()], fnObj)
+							methods[fn.Name()] = append(methods[fn.Name()], fn)
 						}
 					}
 				case *ast.GenDecl:
-					for _, spec := range d.Specs {
-						switch s := spec.(type) {
+					for _, sp := range d.Specs {
+						switch s := sp.(type) {
 						case *ast.ValueSpec:
-							for _, name := range s.Names {
-								if obj := pkg.TypesInfo.Defs[name]; obj != nil {
-									objNodes[obj] = specEntry{pkg: pkg, node: s}
+							for _, id := range s.Names {
+								if o := p.TypesInfo.Defs[id]; o != nil {
+									nodes[o] = pkgNode{p, s}
 								}
 							}
 						case *ast.TypeSpec:
-							if obj := pkg.TypesInfo.Defs[s.Name]; obj != nil {
-								objNodes[obj] = specEntry{pkg: pkg, node: s}
+							if o := p.TypesInfo.Defs[s.Name]; o != nil {
+								nodes[o] = pkgNode{p, s}
 							}
 						}
 					}
@@ -2731,39 +1951,32 @@ func CollectBPFReachableFuncs(roots []*packages.Package, entries []*types.Func) 
 			}
 		}
 	})
-
-	visitedObjs := make(map[types.Object]bool)
-	reachableFuncs := make(map[*types.Func]bool)
-	queue := make([]types.Object, 0, len(entries))
-	enqueue := func(obj types.Object) {
-		if obj == nil || visitedObjs[obj] {
+	vis, reach := map[types.Object]bool{}, map[*types.Func]bool{}
+	var q []types.Object
+	enq := func(o types.Object) {
+		if o != nil && !vis[o] {
+			vis[o] = true
+			q = append(q, o)
+		}
+	}
+	for _, e := range entries {
+		enq(e)
+	}
+	walk := func(p *packages.Package, n ast.Node) {
+		if p == nil || p.TypesInfo == nil || n == nil {
 			return
 		}
-		visitedObjs[obj] = true
-		queue = append(queue, obj)
-	}
-	for _, entry := range entries {
-		enqueue(entry)
-	}
-
-	walkNode := func(pkg *packages.Package, node ast.Node) {
-		if pkg == nil || pkg.TypesInfo == nil || node == nil {
-			return
-		}
-		ast.Inspect(node, func(n ast.Node) bool {
-			switch x := n.(type) {
+		ast.Inspect(n, func(x ast.Node) bool {
+			switch x := x.(type) {
 			case *ast.Ident:
-				if used := pkg.TypesInfo.Uses[x]; used != nil {
-					enqueue(used)
-				}
+				enq(p.TypesInfo.Uses[x])
 			case *ast.SelectorExpr:
-				if sel := pkg.TypesInfo.Selections[x]; sel != nil && sel.Obj() != nil {
-					obj := sel.Obj()
-					enqueue(obj)
+				if sel := p.TypesInfo.Selections[x]; sel != nil && sel.Obj() != nil {
+					enq(sel.Obj())
 					if sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr {
-						if _, isIface := types.Unalias(sel.Recv()).Underlying().(*types.Interface); isIface {
-							for _, m := range methodsByName[obj.Name()] {
-								enqueue(m)
+						if _, ok := types.Unalias(sel.Recv()).Underlying().(*types.Interface); ok {
+							for _, m := range methods[sel.Obj().Name()] {
+								enq(m)
 							}
 						}
 					}
@@ -2772,30 +1985,24 @@ func CollectBPFReachableFuncs(roots []*packages.Package, entries []*types.Func) 
 			return true
 		})
 	}
-
-	for len(queue) > 0 {
-		obj := queue[0]
-		queue = queue[1:]
-		if fnObj, ok := obj.(*types.Func); ok {
-			reachableFuncs[fnObj] = true
-			if fe, ok := funcDecls[fnObj]; ok {
-				walkNode(fe.pkg, fe.decl.Type)
-				walkNode(fe.pkg, fe.decl.Body)
-			}
-			continue
+	for len(q) > 0 {
+		o := q[0]
+		q = q[1:]
+		if fn, ok := o.(*types.Func); ok {
+			reach[fn] = true
 		}
-		if se, ok := objNodes[obj]; ok {
-			walkNode(se.pkg, se.node)
+		if pn, ok := nodes[o]; ok {
+			if fd, ok := pn.n.(*ast.FuncDecl); ok {
+				walk(pn.p, fd.Type)
+				walk(pn.p, fd.Body)
+			} else {
+				walk(pn.p, pn.n)
+			}
 		}
 	}
-	return reachableFuncs
+	return reach
 }
 
-// CollectReachablePackageErrors filters packages.TypeError diagnostics by
-// static BPF reachability from entries. Parse, list, and import errors always
-// fail unconditionally; TypeErrors strictly inside the body of a non-BPF-
-// reachable userspace function (and resulting unused-import errors in that same
-// file) are tolerated so single-file `go generate` can bootstrap bindings.
 func CollectReachablePackageErrors(roots []*packages.Package, entries []*types.Func) (map[*ast.FuncDecl]bool, error) {
 	if err := CollectUnconditionalPackageErrors(roots); err != nil {
 		return nil, err
@@ -2806,306 +2013,236 @@ func CollectReachablePackageErrors(roots []*packages.Package, entries []*types.F
 	if len(entries) == 0 {
 		return nil, CollectPackageErrors(roots)
 	}
-	reachableFuncs := CollectBPFReachableFuncs(roots, entries)
-
-	toleratedFuncs := make(map[*ast.FuncDecl]bool)
-	var diagnostics []packageDiagnostic
-	seen := make(map[string]struct{})
-	addDiag := func(pkgPath string, problem packages.Error) {
-		key := fmt.Sprintf("%s\x00%d\x00%s\x00%s", pkgPath, problem.Kind, problem.Pos, problem.Msg)
-		if _, duplicate := seen[key]; duplicate {
+	reach, tolFuncs, seen := CollectBPFReachableFuncs(roots, entries), map[*ast.FuncDecl]bool{}, map[string]struct{}{}
+	var diags []packageDiagnostic
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p == nil || len(p.Errors) == 0 {
 			return
 		}
-		seen[key] = struct{}{}
-		diagnostics = append(diagnostics, packageDiagnostic{packagePath: pkgPath, problem: problem})
-	}
-
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if pkg == nil || len(pkg.Errors) == 0 {
-			return
+		tolFiles := map[*ast.File]bool{}
+		type unusedItem struct {
+			f *ast.File
+			e packages.Error
 		}
-		toleratedFiles := make(map[*ast.File]bool)
-		type deferredUnused struct {
-			file *ast.File
-			err  packages.Error
-		}
-		var unusedImportErrs []deferredUnused
-
-		for _, packageErr := range pkg.Errors {
-			if packageErr.Kind != packages.TypeError {
-				addDiag(pkg.PkgPath, packageErr)
+		var unused []unusedItem
+		for _, pe := range p.Errors {
+			pos := token.NoPos
+			if pe.Kind == packages.TypeError && p.TypesInfo != nil {
+				pos = resolvePkgErrPos(p, pe.Pos)
+			}
+			var ef *ast.File
+			if pos.IsValid() {
+				for _, f := range p.Syntax {
+					if f != nil && pos >= f.Pos() && pos <= f.End() {
+						ef = f
+						break
+					}
+				}
+			}
+			if ef == nil {
+				addDiag(&diags, seen, p.PkgPath, pe)
 				continue
 			}
-			pos := resolvePackageErrorPos(pkg, packageErr.Pos)
-			if !pos.IsValid() || pkg.TypesInfo == nil {
-				addDiag(pkg.PkgPath, packageErr)
-				continue
-			}
-			var enclosingFile *ast.File
-			for _, f := range pkg.Syntax {
-				if f != nil && pos >= f.Pos() && pos <= f.End() {
-					enclosingFile = f
+			var efn *ast.FuncDecl
+			for _, d := range ef.Decls {
+				if fn, ok := d.(*ast.FuncDecl); ok && fn.Body != nil && pos >= fn.Body.Pos() && pos <= fn.Body.End() {
+					efn = fn
 					break
 				}
 			}
-			if enclosingFile == nil {
-				addDiag(pkg.PkgPath, packageErr)
-				continue
-			}
-			var enclosingFn *ast.FuncDecl
-			for _, decl := range enclosingFile.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if ok && fn.Body != nil && pos >= fn.Body.Pos() && pos <= fn.Body.End() {
-					enclosingFn = fn
-					break
-				}
-			}
-			if enclosingFn != nil {
-				fnObj, _ := pkg.TypesInfo.Defs[enclosingFn.Name].(*types.Func)
-				if fnObj == nil || !reachableFuncs[fnObj] {
-					toleratedFuncs[enclosingFn] = true
-					toleratedFiles[enclosingFile] = true
+			if efn != nil {
+				if fnObj, _ := p.TypesInfo.Defs[efn.Name].(*types.Func); fnObj == nil || !reach[fnObj] {
+					tolFuncs[efn], tolFiles[ef] = true, true
 					continue
 				}
-				addDiag(pkg.PkgPath, packageErr)
+			} else if strings.Contains(pe.Msg, "imported and not used") {
+				unused = append(unused, unusedItem{ef, pe})
 				continue
 			}
-			if strings.Contains(packageErr.Msg, "imported and not used") {
-				unusedImportErrs = append(unusedImportErrs, deferredUnused{file: enclosingFile, err: packageErr})
-				continue
-			}
-			addDiag(pkg.PkgPath, packageErr)
+			addDiag(&diags, seen, p.PkgPath, pe)
 		}
-		for _, item := range unusedImportErrs {
-			if toleratedFiles[item.file] {
-				continue
+		for _, u := range unused {
+			if !tolFiles[u.f] {
+				addDiag(&diags, seen, p.PkgPath, u.e)
 			}
-			addDiag(pkg.PkgPath, item.err)
 		}
 	})
-	if len(diagnostics) != 0 {
-		return nil, &PackageLoadError{diagnostics: diagnostics}
+	if len(diags) != 0 {
+		return nil, &PackageLoadError{diags}
 	}
-	return toleratedFuncs, nil
+	return tolFuncs, nil
 }
 
 func SamePath(a, b string) bool {
 	if filepath.Clean(a) == filepath.Clean(b) {
 		return true
 	}
-	resolvedA, errA := filepath.EvalSymlinks(a)
-	resolvedB, errB := filepath.EvalSymlinks(b)
-	return errA == nil && errB == nil && resolvedA == resolvedB
+	ra, ea := filepath.EvalSymlinks(a)
+	rb, eb := filepath.EvalSymlinks(b)
+	return ea == nil && eb == nil && ra == rb
 }
 
-func PackageInputs(dir string, patterns []string) ([]string, map[string][]byte, []string, string, error) {
-	if len(patterns) == 0 {
-		patterns = []string{"."}
+func PackageInputs(dir string, pats []string) ([]string, map[string][]byte, []string, string, error) {
+	if len(pats) == 0 {
+		pats = []string{"."}
 	}
-	fileCount := 0
-	for _, pattern := range patterns {
-		if filepath.Ext(pattern) == ".go" {
-			fileCount++
+	fcnt := 0
+	for _, p := range pats {
+		if filepath.Ext(p) == ".go" {
+			fcnt++
 		}
 	}
-	if fileCount == 0 {
-		return patterns, nil, nil, dir, nil
+	if fcnt == 0 {
+		return pats, nil, nil, dir, nil
 	}
-	if fileCount != len(patterns) {
-		return nil, nil, nil, "", diag.Errorf("ruraq: Go source files cannot be mixed with package patterns")
+	bad := func(e error) ([]string, map[string][]byte, []string, string, error) { return nil, nil, nil, "", e }
+	if fcnt != len(pats) {
+		return bad(errf("ruraq: Go source files cannot be mixed with package patterns"))
 	}
-
-	files := make([]string, 0, len(patterns))
-	packageName := ""
-	commonDir := ""
-	for _, pattern := range patterns {
-		file := pattern
-		if !filepath.IsAbs(file) {
-			file = filepath.Join(dir, file)
+	files, pkgName, commonDir := make([]string, 0, len(pats)), "", ""
+	for _, p := range pats {
+		f := p
+		if !filepath.IsAbs(f) {
+			f = filepath.Join(dir, f)
 		}
-		file, err := filepath.Abs(file)
+		f, err := filepath.Abs(f)
 		if err != nil {
-			return nil, nil, nil, "", diag.Wrap(fmt.Sprintf("ruraq: resolve source file %q", pattern), err)
+			return bad(wrap(fmt.Sprintf("ruraq: resolve source file %q", p), err))
 		}
-		if strings.HasSuffix(file, "_test.go") {
-			return nil, nil, nil, "", diag.Errorf("ruraq: test source file %q cannot be compiled", pattern)
+		if strings.HasSuffix(f, "_test.go") {
+			return bad(errf("ruraq: test source file %q cannot be compiled", p))
 		}
-		info, err := os.Stat(file)
+		info, err := os.Stat(f)
 		if err != nil {
-			return nil, nil, nil, "", diag.Wrap(fmt.Sprintf("ruraq: source file %q", pattern), err)
+			return bad(wrap(fmt.Sprintf("ruraq: source file %q", p), err))
 		}
 		if info.IsDir() {
-			return nil, nil, nil, "", diag.Errorf("ruraq: source path %q is a directory", pattern)
+			return bad(errf("ruraq: source path %q is a directory", p))
 		}
-		fileDir := filepath.Dir(file)
-		if commonDir != "" && commonDir != fileDir {
-			return nil, nil, nil, "", diag.Errorf("ruraq: named Go files must all be in one directory")
+		if fd := filepath.Dir(f); commonDir != "" && commonDir != fd {
+			return bad(errf("ruraq: named Go files must all be in one directory"))
+		} else {
+			commonDir = fd
 		}
-		commonDir = fileDir
-		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.PackageClauseOnly)
+		parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.PackageClauseOnly)
 		if err != nil {
-			return nil, nil, nil, "", diag.Wrap(fmt.Sprintf("ruraq: parse source file %q", pattern), err)
+			return bad(wrap(fmt.Sprintf("ruraq: parse source file %q", p), err))
 		}
-		if packageName != "" && parsed.Name.Name != packageName {
-			return nil, nil, nil, "", diag.Errorf("ruraq: named Go files have different package clauses")
+		if pkgName != "" && parsed.Name.Name != pkgName {
+			return bad(errf("ruraq: named Go files have different package clauses"))
 		}
-		packageName = parsed.Name.Name
-		files = append(files, file)
+		pkgName = parsed.Name.Name
+		files = append(files, f)
 	}
-	selected := make(map[string]bool, len(files))
-	for _, file := range files {
-		selected[file] = true
+	sel := make(map[string]bool, len(files))
+	for _, f := range files {
+		sel[f] = true
 	}
 	entries, err := os.ReadDir(commonDir)
 	if err != nil {
-		return nil, nil, nil, "", diag.Wrap(fmt.Sprintf("ruraq: read source directory %q", commonDir), err)
+		return bad(wrap(fmt.Sprintf("ruraq: read source directory %q", commonDir), err))
 	}
-	overlay := make(map[string][]byte)
-	for _, entry := range entries {
-		name := entry.Name()
-		if filepath.Ext(name) != ".go" || strings.HasSuffix(name, "_test.go") {
-			continue
+	ov := map[string][]byte{}
+	for _, e := range entries {
+		if n := e.Name(); filepath.Ext(n) == ".go" && !strings.HasSuffix(n, "_test.go") {
+			if f := filepath.Join(commonDir, n); !sel[f] {
+				ov[f] = []byte("package " + pkgName + "\n")
+			}
 		}
-		file := filepath.Join(commonDir, name)
-		if selected[file] {
-			continue
-		}
-		overlay[file] = []byte("package " + packageName + "\n")
 	}
-	return []string{"."}, overlay, files, commonDir, nil
+	return []string{"."}, ov, files, commonDir, nil
 }
 
-func FirstCompiledFile(pkg *packages.Package) string {
-	if pkg == nil {
+func FirstCompiledFile(p *packages.Package) string {
+	if p == nil {
 		return ""
 	}
-	if len(pkg.CompiledGoFiles) != 0 {
-		return pkg.CompiledGoFiles[0]
+	if len(p.CompiledGoFiles) != 0 {
+		return p.CompiledGoFiles[0]
 	}
-	if len(pkg.GoFiles) != 0 {
-		return filepath.Join(pkg.Dir, pkg.GoFiles[0])
+	if len(p.GoFiles) != 0 {
+		return filepath.Join(p.Dir, p.GoFiles[0])
 	}
 	return ""
 }
 
 func UniqueListedPackages(roots []*packages.Package) []*packages.Package {
-	unique := roots[:0]
-	seen := make(map[string]bool, len(roots))
-	for _, pkg := range roots {
-		key := pkg.ID + "\x00" + pkg.PkgPath + "\x00" + pkg.Dir
-		if !seen[key] {
-			seen[key] = true
-			unique = append(unique, pkg)
+	out, seen := roots[:0], make(map[string]bool, len(roots))
+	for _, p := range roots {
+		k := p.ID + "\x00" + p.PkgPath + "\x00" + p.Dir
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, p)
 		}
 	}
-	return unique
+	return out
 }
 
-func PackageFunctionPositions(pkg *packages.Package) map[*types.Func]token.Position {
-	positions := make(map[*types.Func]token.Position)
-	for _, file := range pkg.Syntax {
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Recv != nil {
-				continue
+func PackageFunctionPositions(p *packages.Package) map[*types.Func]token.Position {
+	pos := map[*types.Func]token.Position{}
+	for _, f := range p.Syntax {
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil {
+				if obj, ok := p.TypesInfo.Defs[fn.Name].(*types.Func); ok {
+					pos[obj] = p.Fset.Position(fn.Pos())
+				}
 			}
-			object, ok := pkg.TypesInfo.Defs[function.Name].(*types.Func)
-			if !ok {
-				continue
-			}
-			positions[object] = pkg.Fset.Position(function.Pos())
 		}
 	}
-	return positions
+	return pos
 }
 
-func PackageFunctionSignature(function *types.Func) string {
-	signature, ok := function.Type().(*types.Signature)
+func PackageFunctionSignature(fn *types.Func) string {
+	sig, ok := fn.Type().(*types.Signature)
 	if !ok {
 		return ""
 	}
-	unnamedTuple := func(tuple *types.Tuple) *types.Tuple {
-		variables := make([]*types.Var, tuple.Len())
-		for index := range variables {
-			variables[index] = types.NewVar(token.NoPos, nil, "", tuple.At(index).Type())
+	un := func(t *types.Tuple) *types.Tuple {
+		vs := make([]*types.Var, t.Len())
+		for i := range vs {
+			vs[i] = types.NewVar(token.NoPos, nil, "", t.At(i).Type())
 		}
-		return types.NewTuple(variables...)
+		return types.NewTuple(vs...)
 	}
-	unnamed := types.NewSignatureType(
-		nil,
-		nil,
-		nil,
-		unnamedTuple(signature.Params()),
-		unnamedTuple(signature.Results()),
-		signature.Variadic(),
-	)
-	return types.TypeString(unnamed, PackageNameQualifier)
+	return types.TypeString(types.NewSignatureType(nil, nil, nil, un(sig.Params()), un(sig.Results()), sig.Variadic()), PackageNameQualifier)
 }
 
-func PackageGoFiles(pkg *packages.Package) []string {
-	files := make([]string, 0, len(pkg.GoFiles))
-	for _, file := range pkg.GoFiles {
-		files = append(files, filepath.Base(file))
+func PackageGoFiles(p *packages.Package) []string {
+	out := make([]string, len(p.GoFiles))
+	for i, f := range p.GoFiles {
+		out[i] = filepath.Base(f)
 	}
-	sort.Strings(files)
-	return files
+	slices.Sort(out)
+	return out
 }
 
-func PackageImports(pkg *packages.Package) []string {
-	imports := make([]string, 0, len(pkg.Imports))
-	for importPath := range pkg.Imports {
-		imports = append(imports, importPath)
-	}
-	sort.Strings(imports)
-	return imports
-}
+func PackageImports(p *packages.Package) []string  { return sortedKeys(p.Imports) }
+func PackageNameQualifier(p *types.Package) string { return p.Name() }
 
-func PackageNameQualifier(pkg *types.Package) string {
-	return pkg.Name()
-}
-
-// NewAnalyzerModuleBuilder returns a per-pass module builder that constructs
-// SSA lazily on first use and reuses it across entries in the same RunAnalyzer
-// invocation.
-func NewAnalyzerModuleBuilder(pass *analysis.Pass, hooks BuildHooks) func(entry *types.Func, sources SourcePackageMap, packagePath string) (*mir.Module, error) {
-	var (
-		ssaBuilt        bool
-		sourceFunctions []*ssa.Function
-	)
-	return func(entry *types.Func, sources SourcePackageMap, packagePath string) (*mir.Module, error) {
+func NewAnalyzerModuleBuilder(pass *analysis.Pass, hooks BuildHooks) func(*types.Func, SourcePackageMap, string) (*mir.Module, error) {
+	var built bool
+	var srcFns []*ssa.Function
+	return func(entry *types.Func, sources SourcePackageMap, pkgPath string) (*mir.Module, error) {
 		if pass == nil || entry == nil {
-			return nil, diag.Errorf("ruraq: analyzer entry has no source function")
+			return nil, errf("ruraq: analyzer entry has no source function")
 		}
-		if !ssaBuilt {
-			sourceFunctions = AnalyzerFunctions(pass)
-			ssaBuilt = true
+		if !built {
+			srcFns, built = AnalyzerFunctions(pass), true
 		}
-		entryFunction := (*ssa.Function)(nil)
-		for _, function := range sourceFunctions {
-			object, _ := function.Object().(*types.Func)
-			if object == entry {
-				entryFunction = function
-				break
-			}
+		idx := slices.IndexFunc(srcFns, func(fn *ssa.Function) bool { obj, ok := fn.Object().(*types.Func); return ok && obj == entry })
+		if idx < 0 {
+			return nil, errf("ruraq: analyzer could not build SSA for entry %s", entry.Name())
 		}
-		if entryFunction == nil {
-			return nil, diag.Errorf("ruraq: analyzer could not build SSA for entry %s", entry.Name())
-		}
-		functions := make([]*ssa.Function, 0, len(sourceFunctions))
-		functions = append(functions, entryFunction)
-		for _, function := range sourceFunctions {
-			if function != nil && function != entryFunction {
-				functions = append(functions, function)
-			}
-		}
-		module, _, err := BuildModuleIRFrontend(functions, sources, packagePath, hooks)
+		entryFn := srcFns[idx]
+		fns := append([]*ssa.Function{entryFn}, slices.DeleteFunc(slices.Clone(srcFns), func(f *ssa.Function) bool { return f == nil || f == entryFn })...)
+		mod, _, err := BuildModuleIRFrontend(fns, sources, pkgPath, hooks)
 		if err != nil {
 			return nil, err
 		}
-		if err := mir.VerifyModule(module); err != nil {
+		if err := mir.VerifyModule(mod); err != nil {
 			return nil, err
 		}
-		return module, nil
+		return mod, nil
 	}
 }
 
@@ -3113,10 +2250,913 @@ func AnalyzerSourcePackages(pass *analysis.Pass) SourcePackageMap {
 	if pass == nil || pass.Pkg == nil {
 		return nil
 	}
-	pkg := &packages.Package{
+	p := &packages.Package{
 		Name: pass.Pkg.Name(), PkgPath: pass.Pkg.Path(), Types: pass.Pkg,
-		TypesInfo: pass.TypesInfo, TypesSizes: pass.TypesSizes,
-		Syntax: pass.Files, Fset: pass.Fset,
+		TypesInfo: pass.TypesInfo, TypesSizes: pass.TypesSizes, Syntax: pass.Files, Fset: pass.Fset,
 	}
-	return SourcePackageMap{pass.Pkg: &SourcePackage{Package: pkg, Root: true}}
+	return SourcePackageMap{pass.Pkg: &SourcePackage{Package: p, Root: true}}
+}
+
+// --- //go:embed ---
+
+type (
+	EmbedKind    uint8
+	EmbedEntry   = mir.EmbedEntry
+	EmbedVarPlan struct {
+		Obj     *types.Var
+		Kind    EmbedKind
+		Entries []EmbedEntry
+	}
+)
+
+const (
+	EmbedNone EmbedKind = iota
+	EmbedString
+	EmbedBytes
+	EmbedFS
+)
+
+func SplitEmbedPath(name string) (dir, elem string, isDir bool) {
+	if len(name) > 0 && name[len(name)-1] == '/' {
+		isDir, name = true, name[:len(name)-1]
+	}
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		return name[:i], name[i+1:], isDir
+	}
+	return ".", name, isDir
+}
+
+func EmbedFileLess(x, y string) bool {
+	xd, xe, _ := SplitEmbedPath(x)
+	yd, ye, _ := SplitEmbedPath(y)
+	return xd < yd || (xd == yd && xe < ye)
+}
+
+func ValidateEmbedPattern(pat string) error { _, _, err := validateEmbedPattern(pat); return err }
+
+func ParsePackageEmbeds(files []*ast.File, fset *token.FileSet, info *types.Info) (map[*types.Var]EmbedVarPlan, error) {
+	if len(files) == 0 || fset == nil || info == nil {
+		return nil, nil
+	}
+	ordered := slices.Clone(files)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i] == nil || ordered[j] == nil {
+			return ordered[i] != nil
+		}
+		return fset.Position(ordered[i].Pos()).Filename < fset.Position(ordered[j].Pos()).Filename
+	})
+	var res map[*types.Var]EmbedVarPlan
+	for _, f := range ordered {
+		if f == nil || len(f.Comments) == 0 {
+			continue
+		}
+		pkgDir := filepath.Dir(fset.Position(f.Pos()).Filename)
+		hasImp := slices.ContainsFunc(f.Imports, func(imp *ast.ImportSpec) bool {
+			if imp == nil || imp.Path == nil {
+				return false
+			}
+			u, err := strconv.Unquote(imp.Path.Value)
+			return err == nil && u == "embed"
+		})
+		attach := func(vs *ast.ValueSpec, dirs []string, pos token.Pos) error {
+			if !hasImp {
+				return embedErr(fset, pos, `//go:embed requires importing "embed"`)
+			}
+			plan, err := buildEmbedVarPlan(fset, info, pkgDir, vs, dirs, pos)
+			if err != nil {
+				return err
+			}
+			if res == nil {
+				res = map[*types.Var]EmbedVarPlan{}
+			}
+			res[plan.Obj] = plan
+			return nil
+		}
+		for i, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			prev := f.Name.End()
+			if i > 0 {
+				prev = f.Decls[i-1].End()
+			}
+			if dirs, pos := collectEmbedDirs(f, fset, prev, gd.Pos()); len(dirs) > 0 {
+				if gd.Lparen != token.NoPos {
+					return nil, embedErr(fset, pos, "//go:embed cannot apply to a var block")
+				}
+				if !hasImp {
+					return nil, embedErr(fset, pos, `//go:embed requires importing "embed"`)
+				}
+				if len(gd.Specs) != 1 {
+					return nil, embedErr(fset, pos, "//go:embed cannot apply to multiple vars")
+				}
+				vs, ok := gd.Specs[0].(*ast.ValueSpec)
+				if !ok {
+					return nil, embedErr(fset, pos, "//go:embed must apply to a var declaration")
+				}
+				if err := attach(vs, dirs, pos); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if gd.Lparen == token.NoPos {
+				continue
+			}
+			for j, sp := range gd.Specs {
+				vs, ok := sp.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				spPrev := gd.Lparen
+				if j > 0 {
+					spPrev = gd.Specs[j-1].End()
+				}
+				if dirs, pos := collectEmbedDirs(f, fset, spPrev, vs.Pos()); len(dirs) > 0 {
+					if err := attach(vs, dirs, pos); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	return res, nil
+}
+
+func embedErr(fset *token.FileSet, pos token.Pos, msg string) error {
+	e := &diag.Error{Pos: pos, Operation: "ruraq", Message: msg, Phase: diag.Load, Code: "invalid-directive"}
+	if pos != token.NoPos && fset != nil {
+		e.Position = fset.Position(pos)
+	}
+	return e
+}
+
+func collectEmbedDirs(f *ast.File, fset *token.FileSet, after, target token.Pos) ([]string, token.Pos) {
+	if f == nil || fset == nil || !target.IsValid() {
+		return nil, token.NoPos
+	}
+	var dirs []string
+	first, afterLine, targetLine := token.NoPos, 0, fset.Position(target).Line
+	if after.IsValid() {
+		afterLine = fset.Position(after).Line
+	}
+	for _, cg := range f.Comments {
+		if cg == nil {
+			continue
+		}
+		for _, c := range cg.List {
+			if c == nil || c.Pos() <= after || c.End() > target {
+				continue
+			}
+			if l := fset.Position(c.Pos()).Line; l <= afterLine || l >= targetLine {
+				continue
+			}
+			if strings.HasPrefix(c.Text, "/*") {
+				dirs, first = nil, token.NoPos
+			} else if strings.HasPrefix(c.Text, "//go:embed") && (len(c.Text) == 10 || c.Text[10] == ' ' || c.Text[10] == '\t') {
+				if !first.IsValid() {
+					first = c.Pos()
+				}
+				dirs = append(dirs, c.Text)
+			}
+		}
+	}
+	return dirs, first
+}
+
+func buildEmbedVarPlan(fset *token.FileSet, info *types.Info, pkgDir string, vs *ast.ValueSpec, dirs []string, pos token.Pos) (EmbedVarPlan, error) {
+	if m := firstFail(
+		fc{len(vs.Names) != 1, "//go:embed cannot apply to multiple vars"},
+		fc{len(vs.Values) != 0, "//go:embed cannot apply to var with initializer"},
+	); m != "" {
+		return EmbedVarPlan{}, embedErr(fset, pos, m)
+	}
+	obj, ok := info.Defs[vs.Names[0]].(*types.Var)
+	if !ok || obj == nil {
+		return EmbedVarPlan{}, embedErr(fset, pos, "//go:embed target is not a package variable")
+	}
+	kind := EmbedNone
+	switch {
+	case isNamedType(obj.Type(), "embed", "FS"):
+		kind = EmbedFS
+	case obj.Type() != nil:
+		if b, ok := obj.Type().Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+			kind = EmbedString
+		} else if s, ok := obj.Type().Underlying().(*types.Slice); ok {
+			if b, ok := s.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+				kind = EmbedBytes
+			}
+		}
+	}
+	if kind == EmbedNone {
+		return EmbedVarPlan{}, embedErr(fset, pos, fmt.Sprintf("//go:embed cannot apply to var of type %s", obj.Type()))
+	}
+	var pats []string
+	for _, line := range dirs {
+		lp, err := parseEmbedPatterns(line)
+		if err != nil {
+			return EmbedVarPlan{}, embedErr(fset, pos, err.Error())
+		}
+		pats = append(pats, lp...)
+	}
+	entries, err := resolveEmbedPatterns(pkgDir, pats, kind)
+	if err != nil {
+		return EmbedVarPlan{}, embedErr(fset, pos, err.Error())
+	}
+	return EmbedVarPlan{obj, kind, entries}, nil
+}
+
+func parseEmbedPatterns(line string) ([]string, error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "//go:embed"))
+	var pats []string
+	for rest = strings.TrimLeft(rest, " \t"); len(rest) > 0; rest = strings.TrimLeft(rest, " \t") {
+		if rest[0] == '"' || rest[0] == '`' {
+			q, err := strconv.QuotedPrefix(rest)
+			if err != nil {
+				return nil, errf("invalid quoted //go:embed pattern: %v", err)
+			}
+			u, err := strconv.Unquote(q)
+			if err != nil {
+				return nil, errf("invalid quoted //go:embed pattern: %v", err)
+			}
+			pats, rest = append(pats, u), rest[len(q):]
+			continue
+		}
+		end := strings.IndexAny(rest, " \t")
+		if end < 0 {
+			end = len(rest)
+		}
+		tok := rest[:end]
+		if strings.ContainsAny(tok, "\"`") {
+			return nil, errf("unexpected quote in //go:embed pattern %q", rest)
+		}
+		pats, rest = append(pats, tok), rest[end:]
+	}
+	if len(pats) == 0 {
+		return nil, errf("invalid //go:embed directive: missing pattern")
+	}
+	return pats, nil
+}
+
+func validateEmbedPattern(raw string) (string, bool, error) {
+	pat, hidden := strings.CutPrefix(raw, "all:")
+	if pat == "" {
+		return "", false, errf("pattern %s: empty embed pattern", raw)
+	}
+	if strings.HasPrefix(pat, "/") || strings.HasSuffix(pat, "/") || strings.ContainsRune(pat, '\\') {
+		return "", false, errf("pattern %s: invalid pattern syntax", raw)
+	}
+	for _, s := range strings.Split(pat, "/") {
+		if s == "" || s == "." || s == ".." {
+			return "", false, errf("pattern %s: invalid pattern syntax", raw)
+		}
+		if s == ".git" || s == "vendor" {
+			return "", false, errf("pattern %s: cannot embed %s", raw, s)
+		}
+	}
+	if _, err := path.Match(pat, ""); err != nil {
+		return "", false, errf("pattern %s: %v", raw, err)
+	}
+	return pat, hidden, nil
+}
+
+func collectEmbedPath(pkgDir, rel string, hidden, allowDir bool, byName map[string]EmbedEntry) (int, error) {
+	abs := filepath.Join(pkgDir, filepath.FromSlash(rel))
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return 0, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return 0, errf("cannot embed irregular file %s (symlink)", rel)
+	}
+	if fi.IsDir() {
+		if !allowDir {
+			return 0, errf("cannot embed directory %s into non-embed.FS variable", rel)
+		}
+		if _, err := os.Lstat(filepath.Join(abs, "go.mod")); err == nil {
+			return 0, errf("cannot embed directory %s: contains nested go.mod", rel)
+		}
+		des, err := os.ReadDir(abs)
+		if err != nil {
+			return 0, err
+		}
+		count := 0
+		for _, de := range des {
+			if n := de.Name(); n != ".git" && n != "vendor" && (hidden || (n[0] != '.' && n[0] != '_')) {
+				k, err := collectEmbedPath(pkgDir, rel+"/"+n, hidden, true, byName)
+				if err != nil {
+					return 0, err
+				}
+				count += k
+			}
+		}
+		return count, nil
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, errf("cannot embed irregular file %s", rel)
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return 0, err
+	}
+	sum := sha256.Sum256(data)
+	byName[rel] = EmbedEntry{Name: rel, Data: data, Hash: [16]byte(sum[:16])}
+	return 1, nil
+}
+
+func resolveEmbedPatterns(pkgDir string, pats []string, kind EmbedKind) ([]EmbedEntry, error) {
+	byName := map[string]EmbedEntry{}
+	for _, raw := range pats {
+		pe := func(err error) error { return errf("pattern %s: %v", raw, err) }
+		pat, hidden, err := validateEmbedPattern(raw)
+		if err != nil {
+			return nil, err
+		}
+		matches, err := filepath.Glob(filepath.Join(pkgDir, filepath.FromSlash(pat)))
+		if err != nil {
+			return nil, pe(err)
+		}
+		slices.Sort(matches)
+		matched := 0
+		for _, abs := range matches {
+			relOS, err := filepath.Rel(pkgDir, abs)
+			if err != nil {
+				return nil, pe(err)
+			}
+			rel, cur := filepath.ToSlash(relOS), pkgDir
+			for _, part := range strings.Split(rel, "/") {
+				if part == "" || part == "." || part == ".." {
+					return nil, pe(errf("invalid embed path %q", rel))
+				}
+				if part == ".git" || part == "vendor" {
+					return nil, pe(errf("cannot embed %s in %q", part, rel))
+				}
+				cur = filepath.Join(cur, part)
+				fi, err := os.Lstat(cur)
+				if err != nil {
+					return nil, pe(err)
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return nil, pe(errf("cannot embed irregular file %s (symlink)", rel))
+				}
+				if fi.IsDir() {
+					if _, err := os.Lstat(filepath.Join(cur, "go.mod")); err == nil {
+						return nil, pe(errf("cannot embed directory %s: contains nested go.mod", rel))
+					}
+				}
+			}
+			n, err := collectEmbedPath(pkgDir, rel, hidden, kind == EmbedFS, byName)
+			if err != nil {
+				return nil, pe(err)
+			}
+			matched += n
+		}
+		if matched == 0 {
+			return nil, errf("pattern %s: no matching files found", raw)
+		}
+	}
+	if len(byName) == 0 {
+		return nil, errf("//go:embed matched no files")
+	}
+	if kind == EmbedString || kind == EmbedBytes {
+		if len(byName) != 1 {
+			return nil, errf("//go:embed matched %d files; string and []byte require exactly 1 file", len(byName))
+		}
+		for _, e := range byName {
+			if e.Data == nil {
+				return nil, errf("//go:embed matched directory %s; string and []byte require a regular file", e.Name)
+			}
+			return []EmbedEntry{e}, nil
+		}
+	}
+	for _, name := range sortedKeys(byName) {
+		for d := path.Dir(name); d != "." && d != "/"; d = path.Dir(d) {
+			if _, ok := byName[d+"/"]; !ok {
+				byName[d+"/"] = EmbedEntry{Name: d + "/"}
+			}
+		}
+	}
+	entries := slices.Collect(maps.Values(byName))
+	sort.Slice(entries, func(i, j int) bool { return EmbedFileLess(entries[i].Name, entries[j].Name) })
+	return entries, nil
+}
+
+// --- //ruraq:* table-driven directive parser ---
+
+type (
+	StructOpsTableBinding struct {
+		VarObj  *types.Var
+		BTFType string
+		Decl    *ast.ValueSpec
+		Pos     token.Pos
+	}
+	SectionDirective struct {
+		Func    *types.Func
+		Section string
+		Pos     token.Pos
+	}
+	ExportDirective struct {
+		Func   *types.Func
+		Symbol string
+		Pos    token.Pos
+	}
+	KfuncDirective struct {
+		Func        *types.Func
+		Decl        *ast.FuncDecl
+		Symbol      string
+		ArgPos, Pos token.Pos
+	}
+	RawDirectives struct {
+		Sections        []SectionDirective
+		Exports         map[*types.Func]ExportDirective
+		Kfuncs          []KfuncDirective
+		StructOpsTables map[string]StructOpsTableBinding
+		MapDirectives   map[*types.Var]mir.MapDirectiveBinding
+	}
+)
+
+func IsValidDirectiveName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		if c := name[i]; (c < 'a' || c > 'z') && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func ValidateDirectiveToken(arg string, allowWildcard, allowPath bool) error {
+	if m := firstFail(
+		fc{arg == "", "directive argument must not be empty"},
+		fc{len(arg) > 256, "directive argument exceeds maximum length"},
+		fc{strings.ContainsAny(arg, "\x00\r\n"), "directive argument contains invalid control character"},
+		fc{!allowPath && strings.ContainsRune(arg, '/'), fmt.Sprintf("directive argument %q must not contain '/'", arg)},
+		fc{!allowWildcard && strings.ContainsAny(arg, "*?[]"), fmt.Sprintf("directive argument %q must not contain wildcards", arg)},
+	); m != "" {
+		return errf("%s", m)
+	}
+	return nil
+}
+
+func IsValidKfuncSymbol(sym string) bool {
+	if sym == "" {
+		return false
+	}
+	for i := range len(sym) {
+		c := sym[i]
+		az := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		if !az && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func IsCanonicalIntrinsicStubBody(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) != 1 {
+		return false
+	}
+	es, ok := body.List[0].(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "panic" {
+		return false
+	}
+	if a, ok := call.Args[0].(*ast.Ident); ok && a.Name == "errIntrinsic" {
+		return true
+	}
+	lit, ok := call.Args[0].(*ast.BasicLit)
+	return ok && lit.Kind == token.STRING && strings.HasPrefix(lit.Value, `"ruraq: `)
+}
+
+func directiveSourceError(fset *token.FileSet, pos token.Pos, msg string) error {
+	e := &diag.Error{Pos: pos, Operation: "ruraq", Message: msg}
+	if pos != token.NoPos && fset != nil {
+		e.Position = fset.Position(pos)
+	}
+	return e
+}
+
+func wrapDirectiveSourceError(fset *token.FileSet, pos token.Pos, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	var de *diag.Error
+	if errors.As(cause, &de) {
+		if de.Pos == token.NoPos && pos != token.NoPos {
+			de.Pos = pos
+		}
+		if de.Position.Filename == "" && pos != token.NoPos && fset != nil {
+			de.Position = fset.Position(pos)
+		}
+		return de
+	}
+	e := &diag.Error{Pos: pos, Operation: "ruraq", Message: cause.Error(), Cause: cause}
+	if pos != token.NoPos && fset != nil {
+		e.Position = fset.Position(pos)
+	}
+	return e
+}
+
+func isNamedType(t types.Type, pkgPath, name string) bool {
+	if t == nil {
+		return false
+	}
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj() != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == pkgPath && n.Obj().Name() == name
+}
+
+type (
+	declOwners struct {
+		docs map[*ast.CommentGroup]ast.Decl
+		vars map[*ast.CommentGroup]*ast.ValueSpec
+	}
+	dirCtx struct {
+		fset       *token.FileSet
+		info       *types.Info
+		pkg        *types.Package
+		srcPkg     string
+		res        RawDirectives
+		seenSec    map[*types.Func]bool
+		seenExp    map[string]token.Pos
+		seenKf     map[string]*types.Func
+		seenKfFunc map[*types.Func]bool
+	}
+	dirHit struct {
+		name   string
+		pos    token.Pos
+		group  *ast.CommentGroup
+		args   []ast.DirectiveArg
+		owners declOwners
+	}
+	dirRule struct {
+		needDoc, isFunc, secStyle bool
+		apply                     func(*dirCtx, dirHit, ast.Decl, *types.Func) error
+	}
+)
+
+func (st *dirCtx) err(pos token.Pos, f string, a ...any) error {
+	return directiveSourceError(st.fset, pos, fmt.Sprintf(f, a...))
+}
+
+func (st *dirCtx) checkSym(pos token.Pos, dir, kind, sym string) error {
+	if err := ValidateDirectiveToken(sym, false, false); err != nil {
+		return wrapDirectiveSourceError(st.fset, pos, err)
+	}
+	if !IsValidKfuncSymbol(sym) {
+		return st.err(pos, "ruraq:%s %q is not a valid %s symbol identifier", dir, sym, kind)
+	}
+	return nil
+}
+
+var ruraqGrammar = map[string]dirRule{
+	"map": {apply: func(st *dirCtx, h dirHit, _ ast.Decl, _ *types.Func) error {
+		b, err := parseMapDirective(st.fset, st.info, st.pkg, h.group, h.pos, h.args, h.owners, st.srcPkg)
+		if err != nil {
+			return err
+		}
+		if _, dup := st.res.MapDirectives[b.VarObj]; dup {
+			return st.err(h.pos, "duplicate ruraq:map directive on %s", b.VarObj.Name())
+		}
+		st.res.MapDirectives[b.VarObj] = b
+		return nil
+	}},
+	"structopstable": {needDoc: true, apply: func(st *dirCtx, h dirHit, owner ast.Decl, _ *types.Func) error {
+		gd, ok := owner.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR || len(gd.Specs) != 1 {
+			return st.err(h.pos, "ruraq:structopstable must precede a single package-level var declaration")
+		}
+		vs, ok := gd.Specs[0].(*ast.ValueSpec)
+		if !ok || len(vs.Names) != 1 || vs.Names[0].Name == "_" {
+			return st.err(h.pos, "ruraq:structopstable must precede a single named package-level var declaration")
+		}
+		if len(h.args) != 1 {
+			return st.err(h.pos, "ruraq:structopstable requires exactly one BTF struct type name")
+		}
+		if err := ValidateDirectiveToken(h.args[0].Arg, false, false); err != nil {
+			return wrapDirectiveSourceError(st.fset, h.args[0].Pos, err)
+		}
+		vo, ok := st.info.Defs[vs.Names[0]].(*types.Var)
+		if !ok {
+			return st.err(vs.Pos(), "ruraq:structopstable target is not a package variable")
+		}
+		if _, dup := st.res.StructOpsTables[vo.Name()]; dup {
+			return st.err(h.pos, "duplicate ruraq:structopstable directive on %s", vo.Name())
+		}
+		st.res.StructOpsTables[vo.Name()] = StructOpsTableBinding{vo, h.args[0].Arg, vs, h.pos}
+		return nil
+	}},
+	"section": {needDoc: true, isFunc: true, secStyle: true, apply: func(st *dirCtx, h dirHit, _ ast.Decl, fn *types.Func) error {
+		if m := firstFail(
+			fc{st.seenSec[fn], "multiple //ruraq:section directives on " + fn.Name()},
+			fc{st.res.Exports[fn].Func != nil, fn.Name() + " cannot have both ruraq:export and an execution contract"},
+		); m != "" {
+			return st.err(h.pos, "%s", m)
+		}
+		st.seenSec[fn] = true
+		st.res.Sections = append(st.res.Sections, SectionDirective{fn, h.args[0].Arg, h.pos})
+		return nil
+	}},
+	"kfunc": {needDoc: true, isFunc: true, apply: func(st *dirCtx, h dirHit, owner ast.Decl, fn *types.Func) error {
+		if len(h.args) != 1 {
+			return st.err(h.pos, "ruraq:kfunc requires exactly one external kernel symbol")
+		}
+		fd, _ := owner.(*ast.FuncDecl)
+		sym, sp := h.args[0].Arg, h.args[0].Pos
+		if err := st.checkSym(sp, "kfunc", "kernel", sym); err != nil {
+			return err
+		}
+		if sig, _ := fn.Type().(*types.Signature); sig == nil || sig.Variadic() {
+			return st.err(fd.Pos(), "ruraq:kfunc %s must have a non-variadic signature", fn.Name())
+		}
+		if !IsCanonicalIntrinsicStubBody(fd.Body) {
+			return st.err(fd.Body.Pos(), "ruraq:kfunc %s must have a canonical intrinsic panic stub body", fn.Name())
+		}
+		if m := firstFail(
+			fc{st.seenSec[fn], fn.Name() + " cannot have both an execution contract and ruraq:kfunc"},
+			fc{st.res.Exports[fn].Func != nil, fn.Name() + " cannot have both ruraq:export and ruraq:kfunc"},
+			fc{st.seenKfFunc[fn], "duplicate ruraq:kfunc directive on " + fn.Name()},
+		); m != "" {
+			return st.err(h.pos, "%s", m)
+		}
+		if prev, dup := st.seenKf[sym]; dup && prev != fn {
+			return st.err(sp, "ruraq:kfunc %s is already bound to %s", sym, prev.Name())
+		}
+		st.seenKf[sym], st.seenKfFunc[fn] = fn, true
+		st.res.Kfuncs = append(st.res.Kfuncs, KfuncDirective{fn, fd, sym, sp, h.pos})
+		return nil
+	}},
+	"export": {needDoc: true, isFunc: true, apply: func(st *dirCtx, h dirHit, _ ast.Decl, fn *types.Func) error {
+		if st.seenKfFunc[fn] {
+			return st.err(h.pos, "%s cannot have both ruraq:kfunc and ruraq:export", fn.Name())
+		}
+		if len(h.args) > 1 {
+			return st.err(h.pos, "ruraq:export accepts at most one symbol name")
+		}
+		sym, sp := fn.Name(), h.pos
+		if len(h.args) == 1 {
+			sym, sp = h.args[0].Arg, h.args[0].Pos
+		}
+		if err := st.checkSym(sp, "export", "BPF", sym); err != nil {
+			return err
+		}
+		if m := firstFail(
+			fc{st.seenSec[fn], fn.Name() + " cannot have both an execution contract and ruraq:export"},
+			fc{st.res.Exports[fn].Func != nil, "duplicate ruraq:export directive on " + fn.Name()},
+		); m != "" {
+			return st.err(h.pos, "%s", m)
+		}
+		if _, dup := st.seenExp[sym]; dup {
+			return st.err(sp, "duplicate exported BPF symbol %q", sym)
+		}
+		st.seenExp[sym] = sp
+		st.res.Exports[fn] = ExportDirective{fn, sym, h.pos}
+		return nil
+	}},
+}
+
+func scanRuraqDirectives(files []*ast.File, fset *token.FileSet, onlyMap bool, onHit func(dirHit) error) error {
+	for _, f := range files {
+		if filepath.Base(fset.Position(f.Pos()).Filename) == "zbpf.go" {
+			continue
+		}
+		owners := declOwners{map[*ast.CommentGroup]ast.Decl{}, map[*ast.CommentGroup]*ast.ValueSpec{}}
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Doc != nil {
+					owners.docs[d.Doc] = d
+				}
+			case *ast.GenDecl:
+				if d.Doc != nil {
+					owners.docs[d.Doc] = d
+				}
+				if d.Tok == token.VAR && d.Lparen.IsValid() {
+					for _, s := range d.Specs {
+						if vs, ok := s.(*ast.ValueSpec); ok && vs.Doc != nil {
+							owners.vars[vs.Doc] = vs
+						}
+					}
+				}
+			}
+		}
+		for _, g := range f.Comments {
+			for _, c := range g.List {
+				dir, ok := ast.ParseDirective(c.Slash, c.Text)
+				if !ok {
+					if !onlyMap && strings.HasPrefix(c.Text, "//ruraq:") {
+						return directiveSourceError(fset, c.Slash, "malformed ruraq directive")
+					}
+					continue
+				}
+				if dir.Tool != "ruraq" || (onlyMap && dir.Name != "map") {
+					continue
+				}
+				if !onlyMap && !IsValidDirectiveName(dir.Name) {
+					return directiveSourceError(fset, c.Slash, fmt.Sprintf("unknown ruraq directive %q", dir.Name))
+				}
+				args, err := dir.ParseArgs()
+				if err != nil {
+					return directiveSourceError(fset, c.Slash, fmt.Sprintf("malformed ruraq:%s directive: %v", dir.Name, err))
+				}
+				if err := onHit(dirHit{dir.Name, c.Slash, g, args, owners}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func ParseRawDirectives(files []*ast.File, fset *token.FileSet, info *types.Info, pkg *types.Package, srcPkg string) (RawDirectives, error) {
+	st := dirCtx{
+		fset: fset, info: info, pkg: pkg, srcPkg: srcPkg,
+		res: RawDirectives{
+			Exports:         map[*types.Func]ExportDirective{},
+			StructOpsTables: map[string]StructOpsTableBinding{},
+			MapDirectives:   map[*types.Var]mir.MapDirectiveBinding{},
+		},
+		seenSec: map[*types.Func]bool{}, seenExp: map[string]token.Pos{},
+		seenKf: map[string]*types.Func{}, seenKfFunc: map[*types.Func]bool{},
+	}
+	if fset == nil || info == nil {
+		return st.res, nil
+	}
+	err := scanRuraqDirectives(files, fset, false, func(h dirHit) error {
+		rule, ok := ruraqGrammar[h.name]
+		if !ok {
+			return st.err(h.pos, "unknown ruraq directive %q", h.name)
+		}
+		var owner ast.Decl
+		if rule.needDoc {
+			if owner, ok = h.owners.docs[h.group]; !ok {
+				return st.err(h.pos, "ruraq:%s directive must immediately precede a package-level declaration", h.name)
+			}
+		}
+		if rule.secStyle && len(h.args) != 1 {
+			return st.err(h.pos, "//ruraq:section requires exactly one ELF section name")
+		}
+		var fnObj *types.Func
+		if rule.isFunc {
+			pfx := "ruraq:" + h.name
+			if rule.secStyle {
+				pfx = "//ruraq:section"
+			}
+			fd, ok := owner.(*ast.FuncDecl)
+			if !ok {
+				if rule.secStyle {
+					return st.err(h.pos, "//ruraq:section may only be applied to function declarations")
+				}
+				return st.err(h.pos, "%s must precede a non-generic package-level function with a body", pfx)
+			}
+			if fd.Recv != nil || fd.Body == nil || (fd.Type.TypeParams != nil && fd.Type.TypeParams.NumFields() != 0) {
+				return st.err(h.pos, "%s must precede a non-generic package-level function with a body", pfx)
+			}
+			if fnObj, ok = info.Defs[fd.Name].(*types.Func); !ok || fnObj.Pkg() != pkg {
+				return st.err(fd.Pos(), "%s target is not a package-level function", pfx)
+			}
+		}
+		return rule.apply(&st, h, owner, fnObj)
+	})
+	return st.res, err
+}
+
+func parseMapDirective(fset *token.FileSet, info *types.Info, pkg *types.Package, g *ast.CommentGroup, pos token.Pos, args []ast.DirectiveArg, owners declOwners, ruraqPkg string) (mir.MapDirectiveBinding, error) {
+	fail := func(msg string) (mir.MapDirectiveBinding, error) {
+		return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map "+msg)
+	}
+	var vs *ast.ValueSpec
+	if sp, ok := owners.vars[g]; ok {
+		vs = sp
+	} else if o, ok := owners.docs[g]; ok {
+		if gd, ok := o.(*ast.GenDecl); ok && gd.Tok == token.VAR && !gd.Lparen.IsValid() && len(gd.Specs) == 1 {
+			vs, _ = gd.Specs[0].(*ast.ValueSpec)
+		}
+	}
+	if vs == nil {
+		return fail("must immediately precede a single package-level var declaration")
+	}
+	if len(vs.Names) != 1 || vs.Names[0].Name == "_" {
+		return fail("must immediately precede a single named package-level var declaration")
+	}
+	vo, ok := info.Defs[vs.Names[0]].(*types.Var)
+	if !ok || vo.Pkg() != pkg {
+		return mir.MapDirectiveBinding{}, directiveSourceError(fset, vs.Pos(), "ruraq:map target is not a package-level variable")
+	}
+	const optErr = "requires a comma-separated option list (lru, percpu, queue, perf, bloom, pin)"
+	if len(args) == 0 {
+		return fail(optErr)
+	}
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if a.Arg == "" || (i > 0 && !strings.HasSuffix(args[i-1].Arg, ",") && !strings.HasPrefix(a.Arg, ",")) {
+			return fail(optErr)
+		}
+		parts[i] = a.Arg
+	}
+	b := mir.MapDirectiveBinding{VarObj: vo, Pos: pos}
+	opts := map[string]*bool{"lru": &b.LRU, "percpu": &b.PerCPU, "queue": &b.Queue, "perf": &b.Perf, "bloom": &b.Bloom, "pin": &b.Pin}
+	for _, tok := range strings.Split(strings.Join(parts, ""), ",") {
+		if f, ok := opts[tok]; ok {
+			if *f {
+				return fail(fmt.Sprintf("contains duplicate option %q", tok))
+			}
+			*f = true
+		} else if strings.HasPrefix(tok, "max=") {
+			return fail("max=<N> is not supported; declare capacity in Go syntax with make(..., N) or [N]T")
+		} else {
+			return fail(fmt.Sprintf("unknown or unsupported option %q", tok))
+		}
+	}
+	hasVar, typ := b.LRU || b.PerCPU || b.Queue || b.Perf || b.Bloom, types.Unalias(vo.Type())
+	isRedir := func(t types.Type) bool { return isNamedType(t, "net", "Interface") || isNamedType(t, "net", "Conn") }
+	noOpt := func(s string) string { return "options are not supported on " + s }
+	badType := fmt.Sprintf("is only valid on native Go map, array, or channel declarations (got %s)", vo.Type())
+	var msg string
+	switch u := typ.(type) {
+	case *types.Map:
+		_, isInner := types.Unalias(u.Elem()).(*types.Map)
+		st, isStruct := types.Unalias(u.Elem()).Underlying().(*types.Struct)
+		msg = firstFail(
+			fc{b.Queue || b.Perf, "queue and perf are only valid on channel declarations"},
+			fc{b.Bloom && (b.LRU || b.PerCPU), "bloom cannot be combined with lru or percpu"},
+			fc{b.Bloom && !(isStruct && st.NumFields() == 0), "bloom requires a set map type map[V]struct{}"},
+			fc{hasVar && mir.IsNamedPointerType(u.Key(), ruraqPkg, "Task"), noOpt("task storage maps")},
+			fc{hasVar && isNamedType(u.Key(), "net/netip", "Prefix"), noOpt("LPM trie maps")},
+			fc{hasVar && isRedir(u.Elem()), noOpt("redirection maps")},
+			fc{hasVar && isInner, noOpt("hash-of-maps")},
+		)
+	case *types.Array:
+		elem := types.Unalias(u.Elem())
+		_, isSig := elem.(*types.Signature)
+		_, isMap := elem.(*types.Map)
+		redir := isRedir(elem)
+		msg = firstFail(
+			fc{u.Len() <= 0, "requires a positive-length array"},
+			fc{b.LRU || b.Queue || b.Perf || b.Bloom, "only percpu is supported on array maps"},
+			fc{isSig && hasVar, noOpt("program arrays")},
+			fc{isMap && hasVar, noOpt("array-of-maps")},
+			fc{redir && hasVar, noOpt("redirection arrays")},
+			fc{!(isSig || isMap || redir) && len(vs.Values) != 0, "cannot be applied to initialized array variables"},
+		)
+	case *types.Chan:
+		msg = firstFail(
+			fc{b.LRU || b.PerCPU || b.Bloom, "lru, percpu, and bloom are not supported on channels"},
+			fc{b.Queue && b.Perf, "queue and perf cannot be combined"},
+			fc{u.Dir() == types.RecvOnly, "cannot be used on receive-only channels"},
+		)
+	case *types.Slice:
+		isStack := false
+		if len(vs.Values) == 1 {
+			if call, ok := ast.Unparen(vs.Values[0]).(*ast.CallExpr); ok && len(call.Args) == 3 {
+				if id, ok := call.Fun.(*ast.Ident); ok && info.Uses[id] == types.Universe.Lookup("make") {
+					lv, cv := info.Types[call.Args[1]].Value, info.Types[call.Args[2]].Value
+					isStack = lv != nil && cv != nil && lv.ExactString() == "0" && cv.ExactString() != "0" && !strings.HasPrefix(cv.ExactString(), "-")
+				}
+			}
+		}
+		msg = firstFail(fc{!isStack, badType}, fc{hasVar, noOpt("stack maps")})
+	default:
+		if n, ok := typ.(*types.Named); ok && n.Obj() != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == ruraqPkg &&
+			slices.Contains([]string{"CPUMap", "XSKMap", "Arena", "Kptr"}, n.Obj().Name()) {
+			if hasVar {
+				msg = noOpt(n.Obj().Name() + " maps")
+			}
+		} else {
+			msg = badType
+		}
+	}
+	if msg != "" {
+		return fail(msg)
+	}
+	return b, nil
+}
+
+func CollectPackageMapDirectives(files []*ast.File, fset *token.FileSet, info *types.Info, pkg *types.Package, ruraqPkg string) (map[*types.Var]mir.MapDirectiveBinding, error) {
+	res := map[*types.Var]mir.MapDirectiveBinding{}
+	if fset == nil || info == nil {
+		return res, nil
+	}
+	err := scanRuraqDirectives(files, fset, true, func(h dirHit) error {
+		b, err := parseMapDirective(fset, info, pkg, h.group, h.pos, h.args, h.owners, ruraqPkg)
+		if err != nil {
+			return err
+		}
+		if _, dup := res[b.VarObj]; dup {
+			return directiveSourceError(fset, h.pos, fmt.Sprintf("duplicate ruraq:map directive on %s", b.VarObj.Name()))
+		}
+		res[b.VarObj] = b
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
