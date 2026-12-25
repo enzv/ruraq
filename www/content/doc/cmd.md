@@ -151,7 +151,7 @@ Explicit kernel primitives in package ruraq cover BPF map types with no direct G
 
 	var counters [4]uint64
 	var routes = make(map[netip.Prefix]uint32, 256)
-	var events = make(chan<- Event, 4096)
+	var events chan<- Event = make(chan Event, 4096)
 
 Map iteration with range and len on persistent hash maps are not supported in BPF and are rejected at compile time.
 
@@ -177,16 +177,17 @@ Ruraq does not use a package allowlist or blocklist. Standard library packages, 
 
 Pure Go functions whose reachable operations fit within BPF limits compile directly from source. Functions without a Go SSA body (such as assembly stubs or runtime-linked symbols) are rejected unless they are explicitly recognized kernel lowerings.
 
-Recognized standard library lowerings (matched by resolved package and object identity):
+Recognized standard library kernel-boundary and runtime lowerings (matched by resolved package and object identity):
 
-  - time: monotonic time.Now(), time.Since(), and time.Duration arithmetic.
+  - time: monotonic time.Now(), time.Since(), time.Duration arithmetic, and constant-duration time.AfterFunc timers.
   - log/slog: slog.Debug, slog.Info, slog.Warn, slog.Error, slog.LogAttrs, and slog.Group lower to a compiler-generated ring buffer filtered by the .rodata variable ruraq\_slog\_level.
-  - sync/atomic and sync.Mutex: lower to BPF atomic instructions and bpf\_spin\_lock / bpf\_spin\_unlock intervals.
+  - sync/atomic and sync.Mutex: lower to BPF atomic instructions, kptr slots, and bpf\_spin\_lock / bpf\_spin\_unlock intervals.
   - math/rand/v2: pseudo-random generation lowered to bpf\_get\_prandom\_u32.
-  - math/bits: bit-manipulation helpers lowered directly to BPF ALU operations.
-  - encoding/binary: fixed-width big-endian and little-endian integer loads and stores on bounded byte slices.
   - net/netip: netip.Addr, netip.AddrPort, and netip.Prefix operations, including LPM trie map keys.
-  - crypto/sha256, io, and maps: bounded pure-Go and recognized helper operations over fixed-size buffers and maps.
+  - os.Getpid, os.Getuid, os.Getgid, and runtime.Callers: task identity and stack capture via kernel helpers.
+  - errors.Is, hash/fnv, and io.WriteString (on \*net.UDPConn): fixed-layout lowerings avoiding reflection or heap-escaping interfaces.
+
+Pure-Go packages such as math/bits, encoding/binary, crypto/sha256, strings, unicode/utf8, slices, and maps compile directly from their Go SSA bodies when their reachable operations fit within BPF limits.
 
 When a reachable call hits an unsupported operation, Ruraq reports the source file and line of the failing operation followed by an indented call chain showing how it was called from the entry function:
 

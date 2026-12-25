@@ -38,8 +38,8 @@ Some declarations, such as kernel-only kfunc intrinsics, represent kernel operat
 Their Go bodies deliberately call `panic` so that accidentally invoking a kernel intrinsic from userspace fails loudly instead of silently returning a fabricated zero or doing nothing.
 
 ```go
-func ReplaceEntry(tag uint32) bool {
-	return exampleSlot.Set(ExampleEntry{Tag: tag})
+func currentTaskName() ([16]byte, error) {
+	return ruraq.CurrentTask().Comm()
 }
 ```
 
@@ -79,11 +79,11 @@ Native `int`, `uint`, and `uintptr` values require a 64-bit source ABI and are a
 
 Operations on narrower fixed-width types (`int8`, `int16`, `int32`, `uint8`, `uint16`, `uint32`) emit explicit width normalization (masking or sign extension) whenever needed so wraparound, right shifts, and comparisons match Go's exact arithmetic rules rather than leaking upper 64-bit register bits.
 
-### Why are floating-point comparisons supported while floating-point arithmetic is rejected?
+### How are floating-point and complex numbers supported without BPF FP hardware?
 
-The BPF ISA defines no floating-point registers and no hardware floating-point instructions. For `float32` and `float64`, relational comparisons, `min`, `max`, and raw IEEE 754 bit conversions (`math.Float32bits`, `math.Float32frombits`, `math.Float64bits`, `math.Float64frombits`) admit a small, exact software lowering that maps non-NaN IEEE bit patterns to total-order signed integer keys while treating NaN as unordered and equating `-0` with `+0`.
+The BPF ISA defines no floating-point registers and no hardware floating-point instructions. Ruraq lowers `float32`, `float64`, `complex64`, and `complex128` in software on 64-bit integer registers and stack slots, covering IEEE 754 arithmetic (`+`, `-`, `*`, `/`, unary `-`), relational comparisons, `min` and `max`, integer and float-width conversions, raw bit conversions (`math.Float32bits`, `math.Float32frombits`, `math.Float64bits`, `math.Float64frombits`), and the `real`, `imag`, and `complex` built-ins.
 
-Full floating-point arithmetic, numeric conversions, and complex numbers require substantially larger software lowerings and remain rejected until their exact Go rounding, NaN, and infinity behavior is backed by complete lowering and multi-kernel execution evidence.
+Comparisons map non-NaN IEEE 754 bit patterns to total-order signed integer keys while treating NaN as unordered and equating `-0` with `+0`. Because floating-point and complex values are lowered purely in software inside an invocation, they are excluded from cross-domain BPF map key and value layouts.
 
 ### When should I check `ok` after a persistent map lookup?
 
@@ -119,11 +119,11 @@ func CollectBounded(n uint32) uint32 {
 
 Unbounded `append` growth, dynamic reslice low offsets, and slices whose backing storage escapes the entry function are rejected.
 
-### Why do package-level mutable globals work with CompileObject but fail with CompileFile?
+### How are package-level globals and `init` functions compiled?
 
-Supported package-level mutable globals (booleans, integers, and fixed arrays or structs of those scalars, along with straight-line `init` assignments folded at compile time) lower to compiler-generated `.data` and `.bss` BPF maps.
+Supported package-level mutable globals (booleans, integers, and fixed arrays or structs of those scalars) lower to compiler-generated `.data` and `.bss` BPF maps, while immutable globals and `//go:embed` data live in `.rodata`. Pure `init` bodies (including bounded loops, lookup tables, and pure helpers) and `sync.OnceValue` / `sync.OnceValues` initializers are evaluated at compile time and frozen into those sections so Go initialization code never runs in the kernel.
 
-Use `ruraq.Compile` or `ruraq build` whenever an entry uses package globals, static maps, channels, or asynchronous workqueues so the compiler can emit the backing map sections into the ELF object.
+`ruraq build` and `ruraq.Compile` emit those backing sections into the ELF object automatically, and `.rodata` scalars can be overridden before load via `CollectionSpec.Variables`.
 
 ## Pointers and Allocation
 
@@ -135,7 +135,7 @@ Because eBPF has no Go heap garbage collector, ruraq distinguishes local stack a
 
 `sync/atomic.Pointer[T]` stores a kernel-owned BTF kptr object in a persistent map value. `Store(&value)` allocates and stores an object, then drops the previous value. `Store(nil)` removes and drops the current object. `Swap` exchanges and returns the old owned reference.
 
-`ruraq.Arena` provides explicit shared page-backed memory. Use it when userspace must share the allocation or when code needs explicit page control. `Alloc[T]` and `AllocPages[T]` return nullable pointers. Check the pointer and release it with `defer arena.Free(pointer)`.
+`ruraq.Arena` provides explicit shared page-backed memory. Use it when userspace must share the allocation or when code needs explicit page control. `Alloc[T]` and `AllocPages[T]` return nullable pointers. Check the pointer and release it with `defer arena.Free(pointer)`. Accessing arena memory emits the reserved `MOV64` address-space cast (`offset = 1`), so load arena programs directly from the raw ELF bytes emitted by `ruraq build` or `ruraq.Compile` rather than re-marshaling individual instructions.
 
 ```go
 func ReplaceEntry(tag uint32) {
@@ -148,10 +148,6 @@ func ReplaceEntry(tag uint32) {
 The register allocator runs control-flow-graph liveness analysis across branches, loop backedges, and `RunDefers` sites. Scalar SSA values with non-overlapping live intervals are assigned to callee-saved registers `R6` through `R9`, which subprograms save and restore across calls. Remaining scalar intervals spill to stack slots.
 
 Pointer values and SSA `Phi` results always stay in dedicated 8-byte stack slots rather than registers. Keeping pointers and `Phi` joins in explicit stack slots ensures that Linux verifier pointer types, nullability refinements, and edge-copy semantics remain predictable across complex control-flow graphs.
-
-### Why do CompileFile and CompileCollection reject ruraq.Arena programs?
-
-Accessing Linux BPF arena memory requires emitting the reserved `MOV64` address-space cast instruction (`offset = 1`) immediately after the nil check. Loaders that parse an instruction-level `ProgramSpec` and re-marshal instructions can normalize `MOV64` and silently clear the reserved offset, causing verifier rejection. Requiring `CompileObject` guarantees that the raw ELF instruction bytes preserve `offset = 1` through loading.
 
 ## Concurrency
 
@@ -182,7 +178,7 @@ func EnqueueDrop(event DropEvent) {
 }
 ```
 
-Use `select` with `default` for BPF sends and receives. A ring buffer supports BPF sends and userspace receives. A BPF queue supports both directions and `Peek`.
+Use `select` with `default` for BPF sends and receives. A ring buffer supports BPF sends and userspace receives. A BPF queue (`//ruraq:map queue`) supports nonblocking sends and receives in both directions.
 
 Invocation-local buffered channels stored on the BPF stack also support `close`, capacity-bounded `range` when a single `close` dominates the loop outside nested loops, and direct send or receive inside a single linear block where queue occupancy is statically proven at every step.
 
@@ -195,9 +191,9 @@ attribute types need a fixed-size encoding, strings need a proven bound, and a
 record may not exceed 4096 bytes. The generated `LogReader` yields
 `slog.Record` values, forwards them to a standard `slog.Handler`, reports the
 drop counter, and implements `io.Closer`. Its reads use short deadlines to
-notice context cancellation without a background goroutine. The generated
-`Options.LogLevel` is a `.rodata` variable set before loading through the
-pinned `cilium/ebpf` variable API. Disabled call sites take a level guard; the
+notice context cancellation without a background goroutine. The minimum log level is stored in the `.rodata` variable `ruraq_slog_level`
+and can be set before loading through the pinned `cilium/ebpf`
+`CollectionSpec.Variables` API. Disabled call sites take a level guard; the
 kernel verifier may simplify it, but dead-code elimination is not guaranteed.
 
 ### How does multi-case select avoid deadlocks and preserve Go's random choice?
@@ -260,7 +256,7 @@ The BPF ISA provides exactly five argument registers (`R1` through `R5`) for eve
 
 Go packages frequently define multiple BPF entries that work together, such as an XDP ingress filter and a TC egress classifier sharing a hash map, folded `.data` globals, or a persistent channel. Emitting one ELF object per function would duplicate map definitions and prevent entries loaded together from sharing map instances automatically. Merging all entries into one BPF function would destroy independent attach points, return types, and execution lifetimes.
 
-By default, `ruraq build` (`CompilePackageELFs`) emits one relocatable ELF per Go package. Each entry remains an independent ELF function symbol in its own program section, while package-level maps and globals are emitted once in deterministic declaration order and shared across every entry loaded from that object. Single-entry compilation remains available via `-entry` or `CompileObject`.
+By default, `ruraq build` and `ruraq.Compile` emit one relocatable ELF per Go package. Each entry remains an independent ELF function symbol in its own program section, while package-level maps and globals are emitted once in deterministic declaration order and shared across every entry loaded from that object. Single-entry compilation remains available via `-entry` (or `Options.Entry`).
 
 ### Why are helper subprograms not deduplicated across entries?
 

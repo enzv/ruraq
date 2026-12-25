@@ -1140,3 +1140,99 @@ func TestStdlibAuditParser(t *testing.T) {
 		}
 	})
 }
+
+var (
+	mdPkgGoDevInternalRe = regexp.MustCompile(`https://pkg\.go\.dev/ruraq\.dev/internal\b`)
+	mdPkgGoDevRootSymRe  = regexp.MustCompile(`https://pkg\.go\.dev/ruraq\.dev/?#([A-Za-z0-9_.]+)`)
+)
+
+func TestMarkdownPublicAPILinksValid(t *testing.T) {
+	fset := token.NewFileSet()
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob root Go files: %v", err)
+	}
+	slices.Sort(matches)
+
+	var files []*ast.File
+	for _, name := range matches {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, parseErr := parser.ParseFile(fset, name, nil, parser.ParseComments)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", name, parseErr)
+		}
+		files = append(files, file)
+	}
+	rootPkg, err := doc.NewFromFiles(fset, files, "ruraq.dev", doc.PreserveAST|doc.AllMethods)
+	if err != nil {
+		t.Fatalf("build root go/doc package: %v", err)
+	}
+	lookupSym := rootPkg.Parser().LookupSym
+
+	contentDir := filepath.Join("www", "content")
+	walkErr := filepath.WalkDir(contentDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+			return err
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			if mdPkgGoDevInternalRe.MatchString(line) {
+				t.Errorf("%s:%d: public markdown links to ruraq.dev/internal", path, i+1)
+			}
+			for _, m := range mdPkgGoDevRootSymRe.FindAllStringSubmatch(line, -1) {
+				sym := m[1]
+				recv, name, hasDot := strings.Cut(sym, ".")
+				var ok bool
+				if hasDot {
+					ok = lookupSym(recv, name)
+				} else {
+					ok = lookupSym("", sym)
+				}
+				if !ok {
+					t.Errorf("%s:%d: broken pkg.go.dev/ruraq.dev symbol link #%s", path, i+1, sym)
+				}
+			}
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("walk %s: %v", contentDir, walkErr)
+	}
+
+	blocks, err := extractMarkdownGoBlocks(contentDir)
+	if err != nil {
+		t.Fatalf("extract markdown Go blocks: %v", err)
+	}
+	for _, blk := range blocks {
+		if blk.nocheck {
+			continue
+		}
+		src := blk.code
+		if !strings.HasPrefix(strings.TrimSpace(src), "package ") {
+			src = "package snippet\n" + src
+		}
+		file, parseErr := parser.ParseFile(token.NewFileSet(), blk.sourcePath, src, 0)
+		if parseErr != nil {
+			continue
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok || id.Name != "ruraq" || !sel.Sel.IsExported() {
+				return true
+			}
+			if !lookupSym("", sel.Sel.Name) {
+				t.Errorf("%s:%d: Go snippet references nonexistent ruraq.%s", blk.sourcePath, blk.startLine, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+}

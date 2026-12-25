@@ -50,7 +50,7 @@ Declarations without a Go SSA body (assembly stubs or runtime-linked functions) 
 
 ### Entry points and execution contracts {#Entry_points_and_execution_contracts}
 
-An entry function binds a Go function to a Linux BPF program type through its Go signature and ELF section. Entry contracts define the program type, context type, return ABI, ELF section, target binding, and context-field permissions. Semantic validation and code generation consume the same registry; [`ProgramContracts`](https://pkg.go.dev/ruraq.dev/internal#ProgramContracts) exposes a JSON-ready projection of that registry for generated reference pages.
+An entry function binds a Go function to a Linux BPF program type through its Go signature and ELF section. Entry contracts define the program type, context type, return ABI, ELF section, target binding, and context-field permissions. Semantic validation, code generation, and the generated reference tables below all consume the same registry.
 
 The `main` function of `package main` is a userspace entry point and is rejected as a BPF hook.
 
@@ -72,7 +72,7 @@ Package `ruraq` defines typed context parameters across packet hooks (`XDP`, `TC
 
 #### Raw syscall tracepoints {#Raw_syscall_tracepoints}
 
-An entry of type `func(*ruraq.RawTracepoint)` compiles for the non-sleepable `sys_enter` raw tracepoint under section `raw_tp/sys_enter` or `raw_tracepoint/sys_enter`. Calling `tp.SyscallNumber()` reads the 64-bit syscall number on a 64-bit source ABI and 64-bit kernel while leaving the preceding register frame slot opaque. Selecting `raw_tp/sys_exit` or `raw_tracepoint/sys_exit` enables `tp.SyscallResult()`.
+An entry of type `func(*ruraq.RawTracepoint)` compiles for the non-sleepable `sys_enter` raw tracepoint under section `raw_tp/sys_enter` or `raw_tracepoint/sys_enter`. Calling [`ruraq.RawTracepoint.Arg`](https://pkg.go.dev/ruraq.dev/#RawTracepoint.Arg) with index `1` reads the 64-bit syscall number on `sys_enter` (or the syscall return value under `raw_tp/sys_exit` / `raw_tracepoint/sys_exit`), while leaving the preceding register frame slot opaque.
 
 Implementation restriction: kfunc calls are rejected in raw syscall tracepoint entries.
 
@@ -121,11 +121,11 @@ Call planning resolves reachable functions, static function values, interfaces, 
 
 Booleans, fixed-width signed integers (`int8` through `int64`), fixed-width unsigned integers (`uint8` through `uint64`), and native `int`, `uint`, and `uintptr` are supported on a 64-bit source ABI. Operations on sub-64-bit integers normalize results to preserve exact Go truncation and sign-extension semantics.
 
-### Floating-point values {#Floating_point_values}
+### Floating-point and complex values {#Floating_point_values}
 
-`float32` and `float64` support relational comparisons, `min` and `max`, and IEEE 754 raw bit conversions via `math.Float32bits`, `math.Float32frombits`, `math.Float64bits`, and `math.Float64frombits`.
+`float32` and `float64` support IEEE 754 software arithmetic (`+`, `-`, `*`, `/`, unary `-`), relational comparisons, `min` and `max`, integer and float-width conversions, and raw bit conversions via `math.Float32bits`, `math.Float32frombits`, `math.Float64bits`, and `math.Float64frombits`.
 
-Comparisons lower in software by mapping non-NaN IEEE 754 bit patterns to signed integer order keys, classifying NaN as unordered, and equating negative zero with positive zero. Complex arithmetic and the `real`, `imag`, and `complex` built-ins use fixed-layout software lowering.
+Comparisons map non-NaN IEEE 754 bit patterns to signed integer order keys, classify NaN as unordered, and equate negative zero with positive zero. `complex64` and `complex128` arithmetic (`+`, `-`, `*`, `/`, unary `-`), conversions, and the `real`, `imag`, and `complex` built-ins lower in software on fixed-layout stack storage. Floating-point and complex values are excluded from cross-domain BPF map key and value layouts.
 
 ### Arrays and structs {#Arrays_and_structs}
 
@@ -135,9 +135,9 @@ Promoted field keys in struct literals and promoted field selectors through nest
 
 ### Closed Go error and address subsets {#Closed_Go_error_and_address_subsets}
 
-The built-in `error` interface is supported over a closed dynamic-type domain: `nil`, [`syscall.Errno`](https://pkg.go.dev/syscall/#Errno) (preserving `error(syscall.Errno(0)) != nil`), [`ruraq.ErrEmpty`](https://pkg.go.dev/ruraq.dev/#ErrEmpty), [`ruraq.ErrUnavailable`](https://pkg.go.dev/ruraq.dev/#ErrUnavailable), [`io.ErrShortWrite`](https://pkg.go.dev/io/#ErrShortWrite), and [`io.EOF`](https://pkg.go.dev/io/#EOF), together with `==`/`!=` and [`errors.Is`](https://pkg.go.dev/errors/#Is). Unsupported dynamic error types are rejected.
+The built-in `error` interface is supported over a closed dynamic-type domain: `nil`, [`syscall.Errno`](https://pkg.go.dev/syscall/#Errno) (preserving `error(syscall.Errno(0)) != nil`), [`io.ErrShortWrite`](https://pkg.go.dev/io/#ErrShortWrite), and [`io.EOF`](https://pkg.go.dev/io/#EOF), together with `==`/`!=` and [`errors.Is`](https://pkg.go.dev/errors/#Is). Unsupported dynamic error types are rejected.
 
-The bounded `net/netip` subset supports address and prefix inspection, constant `MustParseAddr`, `MustParseAddrPort`, and `MustParsePrefix`, and zero values using a private invocation-local representation that is rejected in public map ABI and unsafe operations. Socket hooks expose host-order `Port()` and typed [`ruraq.SockAddr.Addr`](https://pkg.go.dev/ruraq.dev/#SockAddr.Addr) and [`ruraq.SockAddr.AddrPort`](https://pkg.go.dev/ruraq.dev/#SockAddr.AddrPort) values. The supported `time` subset represents [`time.Now`](https://pkg.go.dev/time/#Now) as monotonic uptime and supports `Since`, `Add`, `Sub`, comparisons, and integer duration accessors; wall-clock formatting and sleeping require Go runtime semantics.
+The bounded `net/netip` subset supports address and prefix inspection, constant `MustParseAddr`, `MustParseAddrPort`, and `MustParsePrefix`, and zero values using a private invocation-local representation that is rejected in public map ABI and unsafe operations. Socket hooks expose typed [`ruraq.SockAddr.AddrPort`](https://pkg.go.dev/ruraq.dev/#SockAddr.AddrPort) and host-order [`ruraq.SockOps.LocalPort`](https://pkg.go.dev/ruraq.dev/#SockOps.LocalPort) values. The supported `time` subset represents [`time.Now`](https://pkg.go.dev/time/#Now) as monotonic uptime and supports `Since`, `Add`, `Sub`, comparisons, and integer duration accessors; wall-clock formatting and sleeping require Go runtime semantics.
 
 ### Operators and shifts {#Operators_and_shifts}
 
@@ -225,17 +225,17 @@ func fact(n uint32) uint32 {
 	return n * fact(n-1)
 }
 
-func Compute(ctx *ruraq.XDP) ruraq.XDPAction {
+func Compute(ctx *ruraq.XDP) ruraq.Verdict {
 	packet := ctx.Bytes()
 	if len(packet) == 0 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	n := uint32(packet[0])
 	if n > 12 {
-		return ruraq.XDPDrop
+		return ruraq.Drop
 	}
 	_ = fact(n) // valid: domain [0..12] has 13 <= 16 values; lowered to finite dispatch
-	return ruraq.XDPPass
+	return ruraq.Pass
 }
 ```
 
@@ -263,7 +263,7 @@ Local storage includes [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena
 
 Map values come from native map or slice indexing and from `.data` and `.bss` globals. Check the map lookup's `ok` result before using a value. Borrowed kernel objects from [`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) and [`ruraq.Task.Registers`](https://pkg.go.dev/ruraq.dev/#Task.Registers) allow read-only CO-RE field loads; mutation and escape are rejected.
 
-Owned handles from [`ruraq.Kptr.Set`](https://pkg.go.dev/ruraq.dev/#Kptr.Set), [`ruraq.Task.Acquire`](https://pkg.go.dev/ruraq.dev/#Task.Acquire), and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) require a `nil` check and exactly one release through [`ruraq.Kptr.Clear`](https://pkg.go.dev/ruraq.dev/#Kptr.Clear), [`ruraq.Task.Close`](https://pkg.go.dev/ruraq.dev/#Task.Close), or [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free).
+Owned handles from [`atomic.Pointer.Load`](https://pkg.go.dev/sync/atomic/#Pointer.Load), [`atomic.Pointer.Swap`](https://pkg.go.dev/sync/atomic/#Pointer.Swap), [`ruraq.Task.Acquire`](https://pkg.go.dev/ruraq.dev/#Task.Acquire), and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) require a `nil` check and exactly one release (via [`ruraq.Task.Close`](https://pkg.go.dev/ruraq.dev/#Task.Close), [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free), [`net.UDPConn.Close`](https://pkg.go.dev/net/#UDPConn.Close), or storing the pointer back into a kptr slot).
 
 ### Slices {#Slices}
 
@@ -389,11 +389,11 @@ In `//ruraq:section lsm.s/bprm_check_security`, [`ruraq.BinaryParameters`](https
 
 Each `ReadAt(p []byte, off int64) (int, error)` call requires a proven live, writable, statically bounded destination slice, validates signed 64-bit offsets and readable regular-file metadata via CO-RE (`linux_binprm.file`, `file.f_mode`, `file.f_inode`, `inode.i_mode`, `inode.i_size`), allocates a dedicated 16-byte 8-byte-aligned stack `struct bpf_dynptr` slot, invokes `bpf_dynptr_from_file`, reads via `bpf_dynptr_read` (`FnDynptrRead`), and unconditionally invokes `bpf_dynptr_file_discard` on every path after initialization (including constructor errors). Pre-initialization failures (`off < 0`, `nil` file payload, zero-length read, unreadable or non-regular file, `off >= i_size`) return without invoking `bpf_dynptr_from_file` or `bpf_dynptr_file_discard`.
 
-Ordinary Go packages written against [`io.ReaderAt`](https://pkg.go.dev/io/#ReaderAt) (such as executable header or magic inspectors) can be imported both by host Go binaries (passing `*`[`os.File`](https://pkg.go.dev/os/#File) or `*bytes.Reader`) and by `//ruraq:section lsm.s/bprm_check_security` programs (passing `bprm.File()`). No BPF-specific imports or build tags are required in the shared package. The generated BPF ELF records `lsm.s/bprm_check_security` with `BPF_F_SLEEPABLE`, CO-RE field relocations, and external kfunc relocations so standard `bpf2go` bindings and `link.AttachLSM` load and attach the program without manual metadata.
+Ordinary Go packages written against [`io.ReaderAt`](https://pkg.go.dev/io/#ReaderAt) (such as executable header or magic inspectors) can be imported both by host Go binaries (passing `*`[`os.File`](https://pkg.go.dev/os/#File) or `*bytes.Reader`) and by `//ruraq:section lsm.s/bprm_check_security` programs (passing `bprm` directly). No BPF-specific imports or build tags are required in the shared package. The generated BPF ELF records `lsm.s/bprm_check_security` with `BPF_F_SLEEPABLE`, CO-RE field relocations, and external kfunc relocations so standard `bpf2go` bindings and `link.AttachLSM` load and attach the program without manual metadata.
 
 ### Borrowed tasks {#Borrowed_tasks}
 
-On task-aware hooks, `ctx.Task()` returns a borrowed read-only `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) backed by `task_struct` BTF identity and CO-RE relocations (requiring a GPL-compatible license; controlled by `Options.EnableCORE` in the compiler API). `ctx.PID()` reports the process ID (TGID), while `ctx.TID()` reports the thread ID (PID). XDP and Netfilter contexts omit task identity methods. Mutation, escapes, and unsafe conversions of borrowed references are rejected.
+On task-aware hooks, [`ruraq.CurrentTask`](https://pkg.go.dev/ruraq.dev/#CurrentTask) (and [`ruraq.TaskIter.Task`](https://pkg.go.dev/ruraq.dev/#TaskIter.Task) in task iterators) returns a borrowed read-only `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) backed by `task_struct` BTF identity and CO-RE relocations (requiring a GPL-compatible license; controlled by `Options.EnableCORE` in the compiler API). [`os.Getpid`](https://pkg.go.dev/os/#Getpid) reports the process ID (TGID), while `unix.Gettid` reports the thread ID (PID). XDP and Netfilter contexts cannot access current-task identity. Mutation, escapes, and unsafe conversions of borrowed references are rejected.
 
 ### Arena memory {#Arena_memory}
 
@@ -401,17 +401,17 @@ On task-aware hooks, `ctx.Task()` returns a borrowed read-only `*`[`ruraq.Task`]
 
 Lowering emits the Linux arena address-space cast (`MOV64` with `offset = 1`) after the `nil` check.
 
-Implementation restriction: because some loaders strip this reserved offset when re-marshaling instructions, arena entries must be compiled with `CompileObject` and loaded from raw ELF bytes.
+Implementation restriction: because some loaders strip this reserved offset when re-marshaling individual instruction slices, arena programs must be loaded from raw ELF bytes (for example via `ruraq build` and `LoadBPFObjects`, or [`ruraq.Compile`](https://pkg.go.dev/ruraq.dev/#Compile)).
 
 ## Maps, local maps, helpers, and kfuncs {#Variables_globals_and_maps}
 
 ### Global variables and initialization {#Global_variables_and_initialization}
 
-Package-level mutable globals are supported for booleans, integers, fixed arrays, and fixed structs composed of those scalar types. Initializers may reference compile-time constants, earlier scalar package values, and fixed composite literals. Immutable initialized scalars and fixed arrays are placed in `.rodata`; configure them by Go variable name with `CollectionSpec.Variables[name].Set(value)` before loading the collection. BTF describes these sections for userspace inspection and load-time constant rewriting.
+Package-level mutable globals are supported for booleans, integers, fixed arrays, and fixed structs composed of those scalar types. Initializers may reference compile-time constants, earlier scalar package values, and fixed composite literals. Immutable initialized scalars, fixed arrays, strings, and `//go:embed` data are placed in `.rodata`; configure exported `.rodata` scalars by Go variable name with `CollectionSpec.Variables[name].Set(value)` before loading the collection. BTF describes these sections for userspace inspection and load-time constant rewriting.
 
-Direct reads and writes lower to compiler-generated `.data` maps (nonzero initial bytes) and `.bss` maps (zero-initialized bytes). Package-level `sync/atomic` values lower to BPF atomic operations. Straight-line `init` bodies that assign package-level boolean or integer scalars or apply `++` and `--` are folded at compile time; Go initialization code never runs in the kernel.
+Direct reads and writes lower to compiler-generated `.data` maps (nonzero initial bytes) and `.bss` maps (zero-initialized bytes). Package-level `sync/atomic` values lower to BPF atomic operations. Pure `init` bodies (including bounded `for`/`range` loops, `switch`, lookup tables, and pure local helpers) and `sync.OnceValue` / `sync.OnceValues` initializers are evaluated at compile time and frozen into `.rodata`, `.data`, or `.bss`; Go initialization code never runs in the kernel.
 
-Implementation restriction: entries referencing ordinary package globals must be compiled with `CompileCollection` or `CompileObject`; `CompileFile` rejects them. Pointers, strings, floating-point globals, dynamic initializers, and control flow or calls inside `init` are rejected.
+Implementation restriction: mutable pointers, strings, floating-point globals, and `init` statements with impure side effects or unresolvable aliasing on live globals are rejected.
 
 ### Static BPF maps {#Static_BPF_maps}
 
@@ -454,7 +454,7 @@ Lookup, update, comma-ok, `len`, `delete`, `clear`, nil-map reads, and read-only
 
 ### Kernel helpers and kfuncs {#Kernel_helpers_and_kfuncs}
 
-[`KernelCalls`](https://pkg.go.dev/ruraq.dev/internal#KernelCalls) describes the kernel operations recognized by the compiler. Helpers emit stable numeric BPF call IDs; kfuncs emit BTF-resolved calls. Each operation also carries the compiler's ownership, sleepability, program-type, and nullability contracts used by semantic analysis and lowering.
+The tables below list the Linux BPF helpers and kfuncs recognized by the compiler. Helpers emit stable numeric BPF call IDs; kfuncs emit BTF-resolved calls. Each operation also carries the compiler's ownership, sleepability, program-type, and nullability contracts used by semantic analysis and lowering.
 
 ### Linux BPF helpers {#Linux_BPF_helpers}
 
@@ -519,9 +519,9 @@ Package-level [`atomic.Int32`](https://pkg.go.dev/sync/atomic/#Int32), [`atomic.
 
 ### Spin locks in map values {#Spin_locks_in_map_values}
 
-[`sync.Mutex`](https://pkg.go.dev/sync/#Mutex) fields lower to `bpf_spin_lock` only in [`ruraq.HashMap`](https://pkg.go.dev/ruraq.dev/#HashMap) and addressable [`ruraq.Array`](https://pkg.go.dev/ruraq.dev/#Array) elements on program types that permit the helper. A map value can contain at most one mutex. Check a map lookup before locking its value, lock one mutex at a time, and release it on every return path. A deferred `Unlock` is supported. Ordinary Go tests use the real [`sync.Mutex`](https://pkg.go.dev/sync/#Mutex) implementation.
+[`sync.Mutex`](https://pkg.go.dev/sync/#Mutex) fields lower to `bpf_spin_lock` only in `map[K]*V` hash maps and addressable `[N]V` array elements on program types that permit the helper. A map value can contain at most one mutex. Check a map lookup before locking its value, lock one mutex at a time, and release it on every return path. A deferred `Unlock` is supported. Ordinary Go tests use the real [`sync.Mutex`](https://pkg.go.dev/sync/#Mutex) implementation.
 
-Implementation restriction: Linux restricts spin-lock fields to hash and array maps; [`ruraq.TaskStorage`](https://pkg.go.dev/ruraq.dev/#TaskStorage) values, per-CPU maps, LRU maps, queues, stacks, and ring buffers do not support them. `TracePoint`, `Kprobe`, and `PerfEvent` programs cannot use the helper, and helper, kfunc, map, or channel calls are rejected while holding a spin lock.
+Implementation restriction: Linux restricts spin-lock fields to hash and array maps; `make(map[*ruraq.Task]V)` task-storage values, per-CPU maps, LRU maps, queues, stacks, and ring buffers do not support them. `Tracepoint`, `Probe`, `RetProbe`, and `PerfEvent` programs cannot use the helper, and helper, kfunc, map, or channel calls are rejected while holding a spin lock.
 
 ## Standard library lowering {#Standard_library_lowering}
 
@@ -537,8 +537,8 @@ Explicit compiler contracts are reserved for operations that cross the Linux ker
 | `sync/atomic` | Scalar atomic ops (`Int32`, `Uint32`, `Int64`, `Uint64`, `Bool`) and `atomic.Pointer[T]` | Native BPF atomic instructions and BTF-tagged `kptr` slots (`bpf_kptr_xchg`) |
 | `sync.Mutex` | `Lock` and `Unlock` on map value fields | `bpf_spin_lock` / `bpf_spin_unlock` in hash and array map values |
 | `net/netip` | `Addr`, `AddrPort`, and `Prefix` value-type constructors and methods | Private invocation-local value representation without `unique.Handle` |
-| `os` | [`os.Getpid`](https://pkg.go.dev/os/#Getpid), [`os.Getuid`](https://pkg.go.dev/os/#Getuid), [`os.Getgid`](https://pkg.go.dev/os/#Getgid) | Current task identity via `bpf_get_current_pid_tgid` and `bpf_get_current_uid_gid` |
-| `io.WriteString` | [`io.WriteString`](https://pkg.go.dev/io/#WriteString) targeting `*ruraq.KernelSocket` | Direct kernel socket transmit via `bpf_ksock_send` |
+| `os` / `unix` | [`os.Getpid`](https://pkg.go.dev/os/#Getpid), [`os.Getuid`](https://pkg.go.dev/os/#Getuid), [`os.Getgid`](https://pkg.go.dev/os/#Getgid), `unix.Gettid` | Current task identity via `bpf_get_current_pid_tgid` and `bpf_get_current_uid_gid` |
+| `io.WriteString` | [`io.WriteString`](https://pkg.go.dev/io/#WriteString) targeting `*`[`net.UDPConn`](https://pkg.go.dev/net/#UDPConn) | Direct kernel socket transmit via `bpf_ksock_send` |
 | `context.Background` | [`context.Background`](https://pkg.go.dev/context/#Background) | Static zero-cost sentinel for [`slog.LogAttrs`](https://pkg.go.dev/log/slog/#LogAttrs) |
 | `runtime.Callers` | [`runtime.Callers`](https://pkg.go.dev/runtime/#Callers) | Kernel or user stack capture via `bpf_get_stack` |
 | `errors.Is` | [`errors.Is`](https://pkg.go.dev/errors/#Is) | Static sentinel error comparison over the closed error domain without reflection |
@@ -548,13 +548,13 @@ For the full empirical compilation and Linux BPF verifier matrix generated autom
 
 ### Structured logging with `log/slog` {#Structured_logging_with_log_slog}
 
-Reachable calls to [`slog.Debug`](https://pkg.go.dev/log/slog/#Debug), [`slog.Info`](https://pkg.go.dev/log/slog/#Info), [`slog.Warn`](https://pkg.go.dev/log/slog/#Warn), [`slog.Error`](https://pkg.go.dev/log/slog/#Error), and [`slog.LogAttrs`](https://pkg.go.dev/log/slog/#LogAttrs) use a compiler-generated ring buffer. Messages, attribute keys, source locations, and group names are stored in the generated userspace schema; kernel records carry only fixed-size dynamic values. Supported attributes include booleans, integer scalars, durations, [`netip.Addr`](https://pkg.go.dev/net/netip/#Addr), [`netip.AddrPort`](https://pkg.go.dev/net/netip/#AddrPort), [`ruraq.Comm`](https://pkg.go.dev/ruraq.dev/#Comm), [`syscall.Errno`](https://pkg.go.dev/syscall/#Errno), bounded strings, and nested [`slog.Group`](https://pkg.go.dev/log/slog/#Group) values. Messages and keys must be compile-time constants. Dynamic strings and each record are statically bounded; records over 4096 bytes are rejected. Raw byte slices and arbitrary structs are not encodable.
+Reachable calls to [`slog.Debug`](https://pkg.go.dev/log/slog/#Debug), [`slog.Info`](https://pkg.go.dev/log/slog/#Info), [`slog.Warn`](https://pkg.go.dev/log/slog/#Warn), [`slog.Error`](https://pkg.go.dev/log/slog/#Error), and [`slog.LogAttrs`](https://pkg.go.dev/log/slog/#LogAttrs) use a compiler-generated ring buffer. Messages, attribute keys, source locations, and group names are stored in the generated userspace schema; kernel records carry only fixed-size dynamic values. Supported attributes include booleans, integer scalars, durations, [`netip.Addr`](https://pkg.go.dev/net/netip/#Addr), [`netip.AddrPort`](https://pkg.go.dev/net/netip/#AddrPort), `[16]byte` task comm values (such as from [`ruraq.Task.Comm`](https://pkg.go.dev/ruraq.dev/#Task.Comm)), [`syscall.Errno`](https://pkg.go.dev/syscall/#Errno), bounded strings, and nested [`slog.Group`](https://pkg.go.dev/log/slog/#Group) values. Messages and keys must be compile-time constants. Dynamic strings and each record are statically bounded; records over 4096 bytes are rejected. Raw byte slices and arbitrary structs are not encodable.
 
 ```go
 //ruraq:section cgroup/connect4
-func GuardConnect(c *ruraq.SockAddr) bool {
-	slog.Info("blocked connect", "dst", c.AddrPort(), "pid", c.PID())
-	return false
+func GuardConnect(c *ruraq.SockAddr) ruraq.Verdict {
+	slog.Info("blocked connect", "dst", c.AddrPort(), "pid", os.Getpid())
+	return ruraq.Drop
 }
 ```
 
@@ -629,13 +629,13 @@ The allocator computes control-flow-graph liveness across conditional branches, 
 
 ### Stack frame layout and compiler budgets {#Stack_frame_layout_and_compiler_budgets}
 
-Each BPF function frame grows downward from `R10` with a hard ceiling of [`MaxStackBytes`](https://pkg.go.dev/ruraq.dev/internal#MaxStackBytes) (512 bytes), and the final instruction stream is checked against [`MaxProgramInstructions`](https://pkg.go.dev/ruraq.dev/internal#MaxProgramInstructions). Frame regions are allocated in negative offset order from `0` down to `-512`. Frames may contain saved registers, the entry context pointer, phi and pointer slots, spilled scalars, local aggregates, slice backing, result buffers, or asynchronous state.
+Each BPF function frame grows downward from `R10` with a hard ceiling of 512 bytes, and the final instruction stream is checked against the compiler's 100,000-instruction budget (see [Implementation restrictions](#Implementation_restrictions)). Frame regions are allocated in negative offset order from `0` down to `-512`. Frames may contain saved registers, the entry context pointer, phi and pointer slots, spilled scalars, local aggregates, slice backing, result buffers, or asynchronous state.
 
 Every compiled program must satisfy the compiler budgets before object emission. A specific Linux kernel verifier may enforce tighter runtime or complexity limits.
 
 ### ELF sections and relocations {#ELF_sections_and_relocations}
 
-[`CompilePackageELFs`](https://pkg.go.dev/ruraq.dev/internal#CompilePackageELFs) emits 64-bit little-endian relocatable BPF ELF objects consumed by `cilium/ebpf` and other BPF loaders. Emission does not claim that a kernel has accepted or executed the program. Each entry keeps its own ELF function symbol and program section, while helper subprograms remain namespaced per entry. Package-level maps and `.data`/`.bss` globals used by multiple entries are emitted once in deterministic declaration order.
+`ruraq build` and [`ruraq.Compile`](https://pkg.go.dev/ruraq.dev/#Compile) emit 64-bit little-endian relocatable BPF ELF objects consumed by `cilium/ebpf` and other BPF loaders. Emission does not claim that a kernel has accepted or executed the program. Each entry keeps its own ELF function symbol and program section, while helper subprograms remain namespaced per entry. Package-level maps and `.data`/`.bss` globals used by multiple entries are emitted once in deterministic declaration order.
 
 The object uses these ELF sections:
 
@@ -660,7 +660,7 @@ Relocations follow the Linux BPF ELF ABI:
 
 Generating `ebpf-go` loading scaffolding does not by itself define a cross-domain binary layout proof for Go map keys, map values, or ring-buffer records. Typed value interoperability governs field alignment, host byte order, signedness, 1-byte `bool` encoding, fixed-length arrays, and zeroed canonical padding, explicitly accounting for differences between `encoding/binary.Size` and `unsafe.Sizeof`.
 
-Types containing Go pointers, slices, strings, maps, channels, interfaces, or kernel-only pointers ([`ruraq.Kptr`](https://pkg.go.dev/ruraq.dev/#Kptr)) are not binary-interchangeable userspace values, though they remain valid inside compiled BPF programs wherever permitted by this specification. [`netip.AddrPort`](https://pkg.go.dev/net/netip/#AddrPort) and `error` use private compiler representations and are not portable map values; userspace configuration maps must use explicit fixed-width pointer-free structs.
+Types containing Go pointers, slices, strings, maps, channels, interfaces, or kptr slots ([`atomic.Pointer`](https://pkg.go.dev/sync/atomic/#Pointer)) are not binary-interchangeable userspace values, though they remain valid inside compiled BPF programs wherever permitted by this specification. [`netip.AddrPort`](https://pkg.go.dev/net/netip/#AddrPort) and `error` use private compiler representations and are not portable map values; userspace configuration maps must use explicit fixed-width pointer-free structs.
 
 ### BTF and CO-RE {#BTF_and_CO_RE}
 
@@ -776,7 +776,7 @@ Generate once before referencing `LoadBPF`, `BPFSpecs`, or `BPFObjects` from non
 
 ### Compiler diagnostics {#Compiler_diagnostics}
 
-Diagnostics preserve source positions and wrap lower-level causes so both the analyzer and the build command can report actionable errors. [`FormatError`](https://pkg.go.dev/ruraq.dev/internal#FormatError) creates compiler-owned errors. [`WrapError`](https://pkg.go.dev/ruraq.dev/internal#WrapError) adds operation context to an existing error. Build output shortens source paths without changing the underlying diagnostic.
+Diagnostics preserve source positions and wrap lower-level causes so both the analyzer and the build command can report actionable errors. Build output shortens source paths without changing the underlying diagnostic.
 
 ### Rejection categories {#Rejection_categories}
 
