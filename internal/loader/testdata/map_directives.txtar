@@ -239,3 +239,97 @@ var (
 func Entry(_ *ruraq.XDP) ruraq.Verdict {
 	a[0]++; return ruraq.Pass
 }
+-- valid/pin_combinations.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:map pin
+var pinnedHash = make(map[uint32]uint64, 16)
+
+var plainHash = make(map[uint32]uint64, 16)
+
+//ruraq:map lru, pin
+var pinnedLRU = make(map[uint32]uint64, 32)
+
+//ruraq:map pin, lru
+var pinFirstLRU = make(map[uint32]uint64, 32)
+
+//ruraq:map percpu, pin
+var pinnedPerCPU [8]uint64
+
+//ruraq:map pin
+var pinnedRing chan<- uint32 = make(chan uint32, 64)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	pinnedHash[1] = 1
+	plainHash[1] = 2
+	pinnedLRU[1] = 3
+	pinFirstLRU[1] = 4
+	pinnedPerCPU[0]++
+	select {
+	case pinnedRing <- 7:
+	default:
+	}
+	return ruraq.Pass
+}
+-- invalid/dup_pin_spaced.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map pin, pin
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/dup_pin_compact.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map pin,pin
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/missing_comma_pin.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map lru pin
+var m = make(map[uint32]uint64, 8)
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	m[1] = 1
+	return ruraq.Pass
+}
+-- invalid/pin_on_scalar.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map pin
+var count uint64
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	count++
+	return ruraq.Pass
+}
+-- invalid/pin_on_init_array.go --
+package p
+
+import "ruraq.dev"
+
+//ruraq:map pin
+var lut = [4]uint64{1, 2, 3, 4}
+
+func Entry(_ *ruraq.XDP) ruraq.Verdict {
+	_ = lut[0]
+	return ruraq.Pass
+}

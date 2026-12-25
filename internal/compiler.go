@@ -5651,11 +5651,19 @@ func toObjProgram(item objectProgram) obj.Program {
 	}
 }
 
-func toObjMapDescriptor(r mapResource) obj.MapDescriptor {
+func toObjMapDescriptor(r mapResource, spec *ebpf.MapSpec) obj.MapDescriptor {
 	var inner *obj.MapDescriptor
 	if r.InnerMap != nil {
-		d := toObjMapDescriptor(*r.InnerMap)
+		var innerSpec *ebpf.MapSpec
+		if spec != nil {
+			innerSpec = spec.InnerMap
+		}
+		d := toObjMapDescriptor(*r.InnerMap, innerSpec)
 		inner = &d
+	}
+	var pinning ebpf.PinType
+	if spec != nil {
+		pinning = spec.Pinning
 	}
 	return obj.MapDescriptor{
 		Name:           r.Name,
@@ -5668,6 +5676,7 @@ func toObjMapDescriptor(r mapResource) obj.MapDescriptor {
 		MaxEntries:     r.MaxEntries,
 		MapFlags:       r.MapFlags,
 		MapExtra:       r.MapExtra,
+		Pinning:        pinning,
 		DataSection:    r.DataSection,
 		OmitBTFKey:     r.OmitBTFKey,
 		OmitBTFValue:   r.OmitBTFValue,
@@ -5676,13 +5685,13 @@ func toObjMapDescriptor(r mapResource) obj.MapDescriptor {
 	}
 }
 
-func toObjMapDescriptors(resources map[string]mapResource) map[string]obj.MapDescriptor {
+func toObjMapDescriptors(resources map[string]mapResource, specs map[string]*ebpf.MapSpec) map[string]obj.MapDescriptor {
 	if resources == nil {
 		return nil
 	}
 	out := make(map[string]obj.MapDescriptor, len(resources))
 	for name, r := range resources {
-		out[name] = toObjMapDescriptor(r)
+		out[name] = toObjMapDescriptor(r, specs[name])
 	}
 	return out
 }
@@ -5692,7 +5701,7 @@ func writeELFObject(program *ebpf.ProgramSpec, contract *programContract, functi
 	if contract != nil {
 		table = contract.target.table
 	}
-	return obj.WriteELFObject(program, contract != nil, table, functionSymbols, maps, toObjMapDescriptors(mapResources), dataSections, byteOrder, includeBTF, coreRelocations, btfTypes, btfSources, sourcePackagePath, structOps, slogSiteLists...)
+	return obj.WriteELFObject(program, contract != nil, table, functionSymbols, maps, toObjMapDescriptors(mapResources, maps), dataSections, byteOrder, includeBTF, coreRelocations, btfTypes, btfSources, sourcePackagePath, structOps, slogSiteLists...)
 }
 
 func writeELFPrograms(programs []objectProgram, maps map[string]*ebpf.MapSpec, mapResources map[string]mapResource, byteOrder binary.ByteOrder, includeBTF bool, sourcePackagePath string) ([]byte, error) {
@@ -5700,7 +5709,7 @@ func writeELFPrograms(programs []objectProgram, maps map[string]*ebpf.MapSpec, m
 	for i, p := range programs {
 		converted[i] = toObjProgram(p)
 	}
-	return obj.WriteELFPrograms(converted, maps, toObjMapDescriptors(mapResources), byteOrder, includeBTF, sourcePackagePath)
+	return obj.WriteELFPrograms(converted, maps, toObjMapDescriptors(mapResources, maps), byteOrder, includeBTF, sourcePackagePath)
 }
 
 func sourceLocationForBTF(function *FunctionIR, fileSet *token.FileSet) (btfSourceLocation, error) {

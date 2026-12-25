@@ -9642,6 +9642,88 @@ func TestMapDirectiveGrammarAndAntiAbuse(t *testing.T) {
 	}
 }
 
+func TestMapDirectivePinning(t *testing.T) {
+	archive, err := txtar.ParseFile(filepath.Join("loader", "testdata", "map_directives.txtar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]string, len(archive.Files))
+	for _, f := range archive.Files {
+		files[f.Name] = strings.TrimSpace(string(f.Data)) + "\n"
+	}
+
+	t.Run("valid_combinations", func(t *testing.T) {
+		src, ok := files["valid/pin_combinations.go"]
+		if !ok {
+			t.Fatal("missing valid/pin_combinations.go in loader/testdata/map_directives.txtar")
+		}
+		dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+		objBytes, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
+		if err != nil {
+			t.Fatalf("compile pinned maps: %v", err)
+		}
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objBytes))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		cases := []struct {
+			name    string
+			wantTyp ebpf.MapType
+			wantPin ebpf.PinType
+		}{
+			{"pinnedHash", ebpf.Hash, ebpf.PinByName},
+			{"plainHash", ebpf.Hash, ebpf.PinNone},
+			{"pinnedLRU", ebpf.LRUHash, ebpf.PinByName},
+			{"pinFirstLRU", ebpf.LRUHash, ebpf.PinByName},
+			{"pinnedPerCPU", ebpf.PerCPUArray, ebpf.PinByName},
+			{"pinnedRing", ebpf.RingBuf, ebpf.PinByName},
+		}
+		for _, tc := range cases {
+			ms := spec.Maps[tc.name]
+			if ms == nil {
+				t.Fatalf("missing map %q in decoded spec", tc.name)
+			}
+			if ms.Type != tc.wantTyp {
+				t.Errorf("map %q type = %v, want %v", tc.name, ms.Type, tc.wantTyp)
+			}
+			if ms.Pinning != tc.wantPin {
+				t.Errorf("map %q pinning = %v, want %v", tc.name, ms.Pinning, tc.wantPin)
+			}
+		}
+		isolated := isa.IsolateSingleProgramSpec(spec, "Entry")
+		for _, tc := range cases {
+			if got := isolated.Maps[tc.name].Pinning; got != ebpf.PinNone {
+				t.Errorf("isolated map %q pinning = %v, want PinNone", tc.name, got)
+			}
+		}
+	})
+
+	invalid := []struct {
+		name string
+		file string
+		want string
+	}{
+		{name: "duplicate_pin_spaced", file: "invalid/dup_pin_spaced.go", want: `duplicate option "pin"`},
+		{name: "duplicate_pin_compact", file: "invalid/dup_pin_compact.go", want: `duplicate option "pin"`},
+		{name: "missing_comma", file: "invalid/missing_comma_pin.go", want: "comma-separated option list"},
+		{name: "pin_on_scalar_var", file: "invalid/pin_on_scalar.go", want: "ruraq:map is only valid on"},
+		{name: "pin_on_initialized_array", file: "invalid/pin_on_init_array.go", want: "initialized array"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			src, ok := files[tc.file]
+			if !ok {
+				t.Fatalf("missing %s in loader/testdata/map_directives.txtar", tc.file)
+			}
+			dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+			_, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("compile %s error = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestNativePointerMapValue(t *testing.T) {
 	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapInPlace", ebpf.XDP, &Options{License: "GPL"}); err != nil {
 		t.Fatalf("NativePointerMapInPlace compile error: %v", err)

@@ -83,6 +83,7 @@ type MapDirectiveBinding struct {
 	Queue  bool
 	Perf   bool
 	Bloom  bool
+	Pin    bool
 	Pos    token.Pos
 }
 

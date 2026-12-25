@@ -1044,11 +1044,21 @@ func parseMapDirective(
 	if !ok || varObj.Pkg() != pkgTypes {
 		return mir.MapDirectiveBinding{}, directiveSourceError(fset, valueSpec.Pos(), "ruraq:map target is not a package-level variable")
 	}
-	if len(args) != 1 || args[0].Arg == "" {
-		return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom)")
+	if len(args) == 0 {
+		return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom, pin)")
+	}
+	rawParts := make([]string, 0, len(args))
+	for index, arg := range args {
+		if arg.Arg == "" {
+			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom, pin)")
+		}
+		if index > 0 && !strings.HasSuffix(args[index-1].Arg, ",") && !strings.HasPrefix(arg.Arg, ",") {
+			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map requires a comma-separated option list (lru, percpu, queue, perf, bloom, pin)")
+		}
+		rawParts = append(rawParts, arg.Arg)
 	}
 	binding := mir.MapDirectiveBinding{VarObj: varObj, Pos: pos}
-	for _, tokenStr := range strings.Split(args[0].Arg, ",") {
+	for _, tokenStr := range strings.Split(strings.Join(rawParts, ""), ",") {
 		switch {
 		case tokenStr == "lru":
 			if binding.LRU {
@@ -1075,12 +1085,19 @@ func parseMapDirective(
 				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map contains duplicate option \"bloom\"")
 			}
 			binding.Bloom = true
+		case tokenStr == "pin":
+			if binding.Pin {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map contains duplicate option \"pin\"")
+			}
+			binding.Pin = true
 		case strings.HasPrefix(tokenStr, "max="):
 			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map max=<N> is not supported; declare capacity in Go syntax with make(..., N) or [N]T")
 		default:
 			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, fmt.Sprintf("ruraq:map unknown or unsupported option %q", tokenStr))
 		}
 	}
+
+	hasVariant := binding.LRU || binding.PerCPU || binding.Queue || binding.Perf || binding.Bloom
 
 	// Validate option compatibility against the variable's declared Go type.
 	typ := types.Unalias(varObj.Type())
@@ -1097,17 +1114,19 @@ func parseMapDirective(
 				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map bloom requires a set map type map[V]struct{}")
 			}
 		}
-		if isKernelTaskPointerType(u.Key(), ruraqPackagePath) {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on task storage maps")
-		}
-		if isNetipPrefixType(u.Key()) {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on LPM trie maps")
-		}
-		if isNetInterfaceType(u.Elem()) || isNetConnType(u.Elem()) {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on redirection maps")
-		}
-		if _, isInnerMap := types.Unalias(u.Elem()).(*types.Map); isInnerMap {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on hash-of-maps")
+		if hasVariant {
+			if isKernelTaskPointerType(u.Key(), ruraqPackagePath) {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on task storage maps")
+			}
+			if isNetipPrefixType(u.Key()) {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on LPM trie maps")
+			}
+			if isNetInterfaceType(u.Elem()) || isNetConnType(u.Elem()) {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on redirection maps")
+			}
+			if _, isInnerMap := types.Unalias(u.Elem()).(*types.Map); isInnerMap {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on hash-of-maps")
+			}
 		}
 	case *types.Array:
 		if u.Len() <= 0 {
@@ -1117,14 +1136,27 @@ func parseMapDirective(
 			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map only percpu is supported on array maps")
 		}
 		elem := types.Unalias(u.Elem())
+		isSpecialArray := false
 		if _, isSig := elem.(*types.Signature); isSig {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on program arrays")
+			isSpecialArray = true
+			if hasVariant {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on program arrays")
+			}
 		}
 		if _, isMap := elem.(*types.Map); isMap {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on array-of-maps")
+			isSpecialArray = true
+			if hasVariant {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on array-of-maps")
+			}
 		}
 		if isNetInterfaceType(elem) || isNetConnType(elem) {
-			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on redirection arrays")
+			isSpecialArray = true
+			if hasVariant {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on redirection arrays")
+			}
+		}
+		if !isSpecialArray && len(valueSpec.Values) != 0 {
+			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map cannot be applied to initialized array variables")
 		}
 	case *types.Chan:
 		if binding.LRU || binding.PerCPU || binding.Bloom {
@@ -1136,10 +1168,55 @@ func parseMapDirective(
 		if u.Dir() == types.RecvOnly {
 			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map cannot be used on receive-only channels")
 		}
+	case *types.Slice:
+		if !isStackMakeSliceValueSpec(valueSpec, typesInfo) {
+			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, fmt.Sprintf("ruraq:map is only valid on native Go map, array, or channel declarations (got %s)", varObj.Type()))
+		}
+		if hasVariant {
+			return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, "ruraq:map options are not supported on stack maps")
+		}
 	default:
+		if named, ok := typ.(*types.Named); ok && isNamedRuraqMapType(named, ruraqPackagePath) {
+			if hasVariant {
+				return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, fmt.Sprintf("ruraq:map options are not supported on %s maps", named.Obj().Name()))
+			}
+			return binding, nil
+		}
 		return mir.MapDirectiveBinding{}, directiveSourceError(fset, pos, fmt.Sprintf("ruraq:map is only valid on native Go map, array, or channel declarations (got %s)", varObj.Type()))
 	}
 	return binding, nil
+}
+
+func isNamedRuraqMapType(named *types.Named, ruraqPackagePath string) bool {
+	if named == nil || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != ruraqPackagePath {
+		return false
+	}
+	switch named.Obj().Name() {
+	case "CPUMap", "XSKMap", "Arena", "Kptr":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStackMakeSliceValueSpec(vs *ast.ValueSpec, info *types.Info) bool {
+	if vs == nil || info == nil || len(vs.Values) != 1 {
+		return false
+	}
+	call, ok := ast.Unparen(vs.Values[0]).(*ast.CallExpr)
+	if !ok || len(call.Args) != 3 {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok || info.Uses[id] != types.Universe.Lookup("make") {
+		return false
+	}
+	lenVal := info.Types[call.Args[1]].Value
+	capVal := info.Types[call.Args[2]].Value
+	if lenVal == nil || capVal == nil {
+		return false
+	}
+	return lenVal.ExactString() == "0" && capVal.ExactString() != "0" && !strings.HasPrefix(capVal.ExactString(), "-")
 }
 
 // CollectPackageMapDirectives extracts all //ruraq:map directives from a package's ASTs.

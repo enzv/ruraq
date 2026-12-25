@@ -700,6 +700,12 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				}
 			}
 		}
+		if global.MapDirective != nil && global.MapDirective.Pin && !isMapDescriptorIR(global, ruraqPackagePath) {
+			if pkg != nil {
+				return sourceError(pkg.Fset, global.MapDirective.Pos, fmt.Sprintf("ruraq:map pin cannot be applied to %s because it does not compile to a named BPF map", global.Name))
+			}
+			return FormatError("ruraq:map pin cannot be applied to %s because it does not compile to a named BPF map", global.Name)
+		}
 	}
 	return nil
 }
@@ -905,6 +911,10 @@ func DiscoverMapsIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPack
 				Flags:      resource.InnerMap.MapFlags,
 			}
 		}
+		var pinning ebpf.PinType
+		if global.MapDirective != nil && global.MapDirective.Pin {
+			pinning = ebpf.PinByName
+		}
 		mapSpecs[resource.Name] = &ebpf.MapSpec{
 			Name:       resource.Name,
 			Type:       resource.Kind,
@@ -913,6 +923,7 @@ func DiscoverMapsIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPack
 			MaxEntries: resource.MaxEntries,
 			Flags:      resource.MapFlags,
 			MapExtra:   resource.MapExtra,
+			Pinning:    pinning,
 			Key:        resource.KeyBTF,
 			Value:      resource.ValueBTF,
 			InnerMap:   innerSpec,
