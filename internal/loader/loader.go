@@ -371,6 +371,96 @@ func PackageConfig(dir string, tags []string, overlay map[string][]byte) *packag
 	return cfg
 }
 
+type stdlibDirKey struct {
+	pkgDir  string
+	goarch  string
+	tagsKey string
+}
+
+type stdlibDirEntry struct {
+	files     []string
+	hasSFiles bool
+	err       error
+}
+
+type stdlibFileEntry struct {
+	data []byte
+	err  error
+}
+
+// stdlibSourceCache is a thread-safe read-only cache of $GOROOT/src file
+// selections and raw source bytes shared across compilations in a PackageCache.
+// AST nodes are never cached so parallel workers parse into independent FileSets.
+type stdlibSourceCache struct {
+	mu       sync.RWMutex
+	dirs     map[stdlibDirKey]stdlibDirEntry
+	files    map[string]stdlibFileEntry
+	dirHits  atomic.Int64
+	fileHits atomic.Int64
+}
+
+func newStdlibSourceCache() *stdlibSourceCache {
+	return &stdlibSourceCache{
+		dirs:  make(map[stdlibDirKey]stdlibDirEntry),
+		files: make(map[string]stdlibFileEntry),
+	}
+}
+
+func (sc *stdlibSourceCache) selectFiles(key stdlibDirKey, load func() ([]string, bool, error)) ([]string, bool, error) {
+	if sc == nil {
+		return load()
+	}
+	sc.mu.RLock()
+	if entry, ok := sc.dirs[key]; ok {
+		sc.dirHits.Add(1)
+		sc.mu.RUnlock()
+		return slices.Clone(entry.files), entry.hasSFiles, entry.err
+	}
+	sc.mu.RUnlock()
+
+	files, hasSFiles, err := load()
+	stored := stdlibDirEntry{
+		files:     slices.Clone(files),
+		hasSFiles: hasSFiles,
+		err:       err,
+	}
+
+	sc.mu.Lock()
+	if existing, ok := sc.dirs[key]; ok {
+		sc.mu.Unlock()
+		return slices.Clone(existing.files), existing.hasSFiles, existing.err
+	}
+	sc.dirs[key] = stored
+	sc.mu.Unlock()
+	return slices.Clone(stored.files), stored.hasSFiles, stored.err
+}
+
+func (sc *stdlibSourceCache) readFile(filename string) ([]byte, error) {
+	if sc == nil {
+		return os.ReadFile(filename) //nolint:gosec // filename originates from $GOROOT/src hydration
+	}
+	clean := filepath.Clean(filename)
+	sc.mu.RLock()
+	if entry, ok := sc.files[clean]; ok {
+		sc.fileHits.Add(1)
+		sc.mu.RUnlock()
+		return entry.data, entry.err
+	}
+	sc.mu.RUnlock()
+
+	data, err := os.ReadFile(clean) //nolint:gosec // filename originates from $GOROOT/src hydration
+	stored := stdlibFileEntry{data: data, err: err}
+
+	sc.mu.Lock()
+	if existing, ok := sc.files[clean]; ok {
+		sc.mu.Unlock()
+		return existing.data, existing.err
+	}
+	sc.files[clean] = stored
+	sc.mu.Unlock()
+	return stored.data, stored.err
+}
+
 // PackageCache owns a thread-safe cache of loaded Go packages and their lazily
 // built SSA representations so concurrent compilations share frontend work.
 type PackageCache struct {
@@ -380,6 +470,7 @@ type PackageCache struct {
 	loading           map[PackageKey]*packageLoad
 	packageLoads      int
 	sharedLoads       *atomic.Int64
+	stdlibSources     *stdlibSourceCache
 }
 
 // NewPackageCache creates a PackageCache bound to sourcePackagePath.
@@ -389,11 +480,26 @@ func NewPackageCache(sourcePackagePath string) *PackageCache {
 		packages:          make(map[PackageKey]*CompiledPkg),
 		loading:           make(map[PackageKey]*packageLoad),
 		sharedLoads:       &atomic.Int64{},
+		stdlibSources:     newStdlibSourceCache(),
 	}
 }
 
+func (c *PackageCache) sourceCache() *stdlibSourceCache {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.stdlibSources == nil {
+		c.stdlibSources = newStdlibSourceCache()
+	}
+	sc := c.stdlibSources
+	c.mu.Unlock()
+	return sc
+}
+
 // NewChildView returns an isolated PackageCache view that shares load counters
-// with c while keeping its own package map for scoped or overlaid builds.
+// and the stdlib source cache with c while keeping its own package map for
+// scoped or overlaid builds.
 func (c *PackageCache) NewChildView() *PackageCache {
 	if c == nil {
 		return NewPackageCache("ruraq.dev")
@@ -403,7 +509,11 @@ func (c *PackageCache) NewChildView() *PackageCache {
 		c.sharedLoads = &atomic.Int64{}
 		c.sharedLoads.Store(int64(c.packageLoads))
 	}
+	if c.stdlibSources == nil {
+		c.stdlibSources = newStdlibSourceCache()
+	}
 	loads := c.sharedLoads
+	sc := c.stdlibSources
 	srcPath := c.sourcePackagePath
 	c.mu.Unlock()
 	return &PackageCache{
@@ -411,6 +521,7 @@ func (c *PackageCache) NewChildView() *PackageCache {
 		packages:          make(map[PackageKey]*CompiledPkg),
 		loading:           make(map[PackageKey]*packageLoad),
 		sharedLoads:       loads,
+		stdlibSources:     sc,
 	}
 }
 
@@ -527,8 +638,9 @@ func (c *PackageCache) LoadPackage(absPath string, buildTags []string, logger *s
 	var loaded *CompiledPkg
 	if err == nil {
 		loaded = &CompiledPkg{
-			Loaded:    loadedPackages,
-			BuildTags: NormalizeBuildTags(buildTags),
+			Loaded:      loadedPackages,
+			BuildTags:   NormalizeBuildTags(buildTags),
+			sourceCache: c.sourceCache(),
 		}
 		if len(loadedPackages) == 1 {
 			loaded.Root = loadedPackages[0]
@@ -624,10 +736,11 @@ func (c *PackageCache) LoadPackagePatterns(dir string, patterns, buildTags []str
 			}
 		}
 		compiled := &CompiledPkg{
-			Loaded:    []*packages.Package{pkg},
-			Root:      pkg,
-			Sources:   NewSourcePackageMap([]*packages.Package{pkg}),
-			BuildTags: NormalizeBuildTags(buildTags),
+			Loaded:      []*packages.Package{pkg},
+			Root:        pkg,
+			Sources:     NewSourcePackageMap([]*packages.Package{pkg}),
+			BuildTags:   NormalizeBuildTags(buildTags),
+			sourceCache: c.sourceCache(),
 		}
 		loaded = append(loaded, compiled)
 		if len(resolvedOverlay) == 0 && len(explicitFiles) == 0 && len(pkg.Syntax) != 0 {
@@ -772,12 +885,15 @@ func (c *PackageCache) MaterializeClosureSubset(closure *LoadedClosure, rootDirs
 		compiled := closure.materialized[pkg]
 		if compiled == nil {
 			compiled = &CompiledPkg{
-				Loaded:    []*packages.Package{pkg},
-				Root:      pkg,
-				Sources:   NewSourcePackageMap([]*packages.Package{pkg}),
-				BuildTags: slices.Clone(closure.buildTags),
+				Loaded:      []*packages.Package{pkg},
+				Root:        pkg,
+				Sources:     NewSourcePackageMap([]*packages.Package{pkg}),
+				BuildTags:   slices.Clone(closure.buildTags),
+				sourceCache: c.sourceCache(),
 			}
 			closure.materialized[pkg] = compiled
+		} else if compiled.sourceCache == nil {
+			compiled.sourceCache = c.sourceCache()
 		}
 		loaded = append(loaded, compiled)
 		if c != nil && len(closure.overlay) == 0 && len(closure.explicitFiles) == 0 && len(pkg.Syntax) != 0 {
@@ -854,12 +970,15 @@ func (source *SourcePackage) WalkImports(targetPath string, fn func(pkg *SourceP
 		}
 		visited[p] = true
 		if p.Types != nil && p.Types.Path() == targetPath {
+			targetPkg := p
 			if len(p.Syntax) == 0 {
-				if err := LoadPackageDirectiveSource(p, nil); err != nil {
+				pCopy := *p
+				if err := LoadPackageDirectiveSource(&pCopy, nil); err != nil {
 					return err
 				}
+				targetPkg = &pCopy
 			}
-			if err := fn(&SourcePackage{Package: p}); err != nil {
+			if err := fn(&SourcePackage{Package: targetPkg}); err != nil {
 				return err
 			}
 		}
@@ -1023,6 +1142,7 @@ type CompiledPkg struct {
 	Root             *packages.Package
 	Sources          SourcePackageMap
 	BuildTags        []string
+	sourceCache      *stdlibSourceCache
 	ssaMu            sync.Mutex
 	ssaPackages      []*ssa.Package
 	ssaByTypes       map[*types.Package]*ssa.Package
@@ -1151,10 +1271,7 @@ func (loaded *CompiledPkg) BuildSSA() (*ssa.Package, error) {
 		var program *ssa.Program
 		var packages []*ssa.Package
 		if packagesHaveSourceDependencies(loaded.Loaded) {
-			discardIntrinsicDependencySyntax(loaded.Loaded)
-			restore := swapToleratedSyntaxBodies(loaded.Loaded, loaded.toleratedFuncs)
-			program, packages = ssautil.AllPackages(loaded.Loaded, ssa.InstantiateGenerics)
-			restore()
+			program, packages = ssaPackagesFromLoaded(loaded.Loaded, loaded.toleratedFuncs)
 		} else {
 			program, packages = ssaPackagesFromExportData(loaded.Loaded, loaded.toleratedFuncs)
 		}
@@ -1177,22 +1294,41 @@ func (loaded *CompiledPkg) BuildSSA() (*ssa.Package, error) {
 	return root, nil
 }
 
-// discardIntrinsicDependencySyntax keeps the partial syntax parsed solely for
-// compiler directives out of SSA package construction. Those packages are
-// represented by complete export-data types and have no user subprogram bodies.
-func discardIntrinsicDependencySyntax(roots []*packages.Package) {
+// ssaPackagesFromLoaded constructs an SSA program over roots and their
+// transitive dependencies without mutating any shared *packages.Package fields
+// so concurrent compilations sharing a loaded package graph remain race-free.
+func ssaPackagesFromLoaded(roots []*packages.Package, tolerated map[*ast.FuncDecl]bool) (*ssa.Program, []*ssa.Package) {
+	if len(roots) == 0 || roots[0] == nil || roots[0].Fset == nil {
+		return nil, nil
+	}
+	prog := ssa.NewProgram(roots[0].Fset, ssa.InstantiateGenerics)
 	rootSet := make(map[*packages.Package]bool, len(roots))
-	for _, root := range roots {
-		if root != nil {
-			rootSet[root] = true
+	for _, p := range roots {
+		if p != nil {
+			rootSet[p] = true
 		}
 	}
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if pkg != nil && !rootSet[pkg] && pkg.PkgPath == "ruraq.dev" {
-			pkg.Syntax = nil
-			pkg.TypesInfo = nil
+	ssamap := make(map[*packages.Package]*ssa.Package)
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		if p == nil || p.Types == nil {
+			return
 		}
+		if p.IllTyped && (len(tolerated) == 0 || len(p.Syntax) == 0) {
+			return
+		}
+		var files []*ast.File
+		var info *types.Info
+		if rootSet[p] || p.PkgPath != "ruraq.dev" {
+			files = ssaSyntaxWithoutToleratedBodies(p.Syntax, tolerated)
+			info = p.TypesInfo
+		}
+		ssamap[p] = prog.CreatePackage(p.Types, files, info, true)
 	})
+	ssapkgs := make([]*ssa.Package, 0, len(roots))
+	for _, p := range roots {
+		ssapkgs = append(ssapkgs, ssamap[p])
+	}
+	return prog, ssapkgs
 }
 
 func ssaSyntaxWithoutToleratedBodies(files []*ast.File, tolerated map[*ast.FuncDecl]bool) []*ast.File {
@@ -1230,33 +1366,6 @@ func ssaSyntaxWithoutToleratedBodies(files []*ast.File, tolerated map[*ast.FuncD
 		clonedFiles[i] = &fileCopy
 	}
 	return clonedFiles
-}
-
-func swapToleratedSyntaxBodies(roots []*packages.Package, tolerated map[*ast.FuncDecl]bool) func() {
-	if len(tolerated) == 0 {
-		return func() {}
-	}
-	type savedSyntax struct {
-		pkg      *packages.Package
-		syntax   []*ast.File
-		illTyped bool
-	}
-	var saved []savedSyntax
-	packages.Visit(roots, nil, func(pkg *packages.Package) {
-		if pkg == nil || len(pkg.Syntax) == 0 {
-			return
-		}
-		stripped := ssaSyntaxWithoutToleratedBodies(pkg.Syntax, tolerated)
-		saved = append(saved, savedSyntax{pkg: pkg, syntax: pkg.Syntax, illTyped: pkg.IllTyped})
-		pkg.Syntax = stripped
-		pkg.IllTyped = false
-	})
-	return func() {
-		for _, item := range saved {
-			item.pkg.Syntax = item.syntax
-			item.pkg.IllTyped = item.illTyped
-		}
-	}
 }
 
 func ssaPackagesFromExportData(roots []*packages.Package, tolerated map[*ast.FuncDecl]bool) (*ssa.Program, []*ssa.Package) {
@@ -2307,8 +2416,15 @@ func (imports packageImportMap) Import(path string) (*types.Package, error) {
 }
 
 func typecheckLoadedRoot(root *packages.Package, overlay map[string][]byte) error {
+	return typecheckLoadedRootWithReader(root, overlay, os.ReadFile)
+}
+
+func typecheckLoadedRootWithReader(root *packages.Package, overlay map[string][]byte, readFile func(string) ([]byte, error)) error {
 	if root == nil || root.PkgPath == "" {
 		return diag.Errorf("ruraq: package loader returned incomplete root metadata")
+	}
+	if readFile == nil {
+		readFile = os.ReadFile
 	}
 	if root.Fset == nil {
 		root.Fset = token.NewFileSet()
@@ -2323,7 +2439,7 @@ func typecheckLoadedRoot(root *packages.Package, overlay map[string][]byte) erro
 		source, ok := packageOverlayFile(overlay, filename)
 		if !ok {
 			var err error
-			source, err = os.ReadFile(filename)
+			source, err = readFile(filename)
 			if err != nil {
 				return diag.Wrap(fmt.Sprintf("ruraq: read source file %q", filename), err)
 			}

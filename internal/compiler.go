@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -4816,23 +4817,60 @@ func (compiler *Compiler) compileLoadedPackages(loaded []*compilePackage, entry 
 		}
 		pkgBTFLoaders[i] = pkgBTFLoader
 	}
-	compiled := make([]CompiledPackage, 0, len(loaded))
+	compiled := make([]CompiledPackage, len(loaded))
+	counts := make([]int, len(loaded))
+	workers := min(len(loaded), min(runtime.GOMAXPROCS(0), 4))
+	if len(loaded) <= 1 || workers <= 1 {
+		for i, pkg := range loaded {
+			pkgCompiler := compiler
+			if seedChildCache {
+				pkgCompiler = compiler.newScopedPackageCompiler(pkg, opts.BuildTags)
+			}
+			pkgResult, pkgObjects, err := pkgCompiler.compileSingleLoadedPackage(pkg, pkgBTFLoaders[i], entry, split, opts, byteOrder, includeBTF)
+			pkg.ReleaseSSA()
+			if pkgCompiler != compiler {
+				pkgCompiler.ReleaseSSA()
+			}
+			if err != nil {
+				return nil, err
+			}
+			compiled[i] = pkgResult
+			counts[i] = pkgObjects
+		}
+	} else {
+		errs := make([]error, len(loaded))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(loaded) {
+						return
+					}
+					pkg := loaded[idx]
+					workerCompiler := compiler.newScopedPackageCompiler(pkg, opts.BuildTags)
+					pkgResult, pkgObjects, err := workerCompiler.compileSingleLoadedPackage(pkg, pkgBTFLoaders[idx], entry, split, opts, byteOrder, includeBTF)
+					pkg.ReleaseSSA()
+					workerCompiler.ReleaseSSA()
+					compiled[idx] = pkgResult
+					counts[idx] = pkgObjects
+					errs[idx] = err
+				}
+			}()
+		}
+		wg.Wait()
+		for i := range errs {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+		}
+	}
 	totalObjects := 0
-	for i, pkg := range loaded {
-		pkgCompiler := compiler
-		if seedChildCache {
-			pkgCompiler = compiler.newScopedPackageCompiler(pkg, opts.BuildTags)
-		}
-		pkgResult, pkgObjects, err := pkgCompiler.compileSingleLoadedPackage(pkg, pkgBTFLoaders[i], entry, split, opts, byteOrder, includeBTF)
-		pkg.ReleaseSSA()
-		if pkgCompiler != compiler {
-			pkgCompiler.ReleaseSSA()
-		}
-		if err != nil {
-			return nil, err
-		}
-		totalObjects += pkgObjects
-		compiled = append(compiled, pkgResult)
+	for _, n := range counts {
+		totalObjects += n
 	}
 	if entry != "" && totalObjects == 0 {
 		if len(loaded) == 1 {
@@ -6334,7 +6372,31 @@ type MemoryAccessRange = mir.MemoryAccessRange
 
 type MemoryAccess = mir.MemoryAccess
 
-type kernelBTFLoader = mir.KernelBTFLoader
+// kernelBTFLoader wraps mir.KernelBTFLoader with sync.Once so parallel package
+// workers sharing a module or host BTF loader remain race-free.
+type kernelBTFLoader struct {
+	Explicit *btf.Spec
+	Path     string
+
+	once sync.Once
+	spec *btf.Spec
+	err  error
+}
+
+func (l *kernelBTFLoader) Load() (*btf.Spec, error) {
+	if l != nil && l.Explicit != nil {
+		return l.Explicit, nil
+	}
+	if l == nil {
+		var tmp mir.KernelBTFLoader
+		return tmp.Load()
+	}
+	l.once.Do(func() {
+		inner := mir.KernelBTFLoader{Path: l.Path}
+		l.spec, l.err = inner.Load()
+	})
+	return l.spec, l.err
+}
 
 type ABIKind = mir.ABIKind
 

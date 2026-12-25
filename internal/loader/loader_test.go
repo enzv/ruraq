@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -1659,5 +1660,176 @@ func EvalB(b []byte) uint32 { return dep.ReadU32(b) + 2 }
 	depFromB := compiledB[0].Root.Imports["example.com/twostage/dep"].Types
 	if depFromA == nil || depFromA != depFromB {
 		t.Fatalf("shared dep *types.Package diverged across subset materializations: %p vs %p", depFromA, depFromB)
+	}
+}
+
+func TestStdlibSourceCacheConcurrentHydration(t *testing.T) {
+	gorootSrc := filepath.Join(t.TempDir(), "src")
+	writeTestFiles(t, gorootSrc, map[string]string{
+		"fakecrypto/pure/types.go": `package pure
+
+type State struct {
+	A uint32
+	B uint64
+}
+`,
+		"fakecrypto/pure/pure_amd64.go": `//go:build amd64 && !purego
+
+package pure
+
+func Mix(x uint32) uint32
+`,
+		"fakecrypto/pure/pure_amd64.s": `//go:build amd64 && !purego
+
+TEXT ·Mix(SB),$0
+	RET
+`,
+		"fakecrypto/pure/pure_noasm.go": `//go:build purego || !amd64
+
+package pure
+
+func Mix(x uint32) uint32 {
+	return x ^ 0x55
+}
+`,
+	})
+
+	parentCache := NewPackageCache("ruraq.dev")
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			// Each worker parses into its own FileSet while sharing the parent's
+			// stdlib source cache through a child view.
+			fset := token.NewFileSet()
+			orig := typecheckSyntheticPkg(t, fset, "fakecrypto/pure", []string{
+				filepath.Join(gorootSrc, "fakecrypto/pure/types.go"),
+				filepath.Join(gorootSrc, "fakecrypto/pure/pure_amd64.go"),
+			}, nil)
+			childCache := parentCache.NewChildView()
+			h := NewHydrationState([]*packages.Package{orig}, fset)
+			h.gorootSrc = gorootSrc
+			h.targetArch = "amd64"
+			h.sourceCache = childCache.sourceCache()
+
+			_, ssaPkg, err := h.hydratePackage("fakecrypto/pure")
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if ssaPkg == nil {
+				errs[idx] = os.ErrNotExist
+				return
+			}
+			fn := ssaPkg.Func("Mix")
+			if fn == nil || len(fn.Blocks) == 0 {
+				errs[idx] = os.ErrInvalid
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d failed: %v", i, err)
+		}
+	}
+	sc := parentCache.sourceCache()
+	if got := sc.dirHits.Load(); got == 0 {
+		t.Errorf("stdlib source cache dirHits = 0, want > 0 across %d workers", workers)
+	}
+	if got := sc.fileHits.Load(); got == 0 {
+		t.Errorf("stdlib source cache fileHits = 0, want > 0 across %d workers", workers)
+	}
+}
+
+func TestConcurrentMaterializeClosureAndBuildSSA(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"go.mod": `module example.com/parssa
+
+go 1.24
+`,
+		"shared/shared.go": `package shared
+
+import "encoding/binary"
+
+func Sum(b []byte) uint32 {
+	if len(b) < 4 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(b)
+}
+`,
+		"p1/p1.go": `package p1
+import "example.com/parssa/shared"
+//ruraq:export
+func F1(b []byte) uint32 { return shared.Sum(b) + 1 }
+`,
+		"p2/p2.go": `package p2
+import "example.com/parssa/shared"
+//ruraq:export
+func F2(b []byte) uint32 { return shared.Sum(b) + 2 }
+`,
+		"p3/p3.go": `package p3
+import "example.com/parssa/shared"
+//ruraq:export
+func F3(b []byte) uint32 { return shared.Sum(b) + 3 }
+`,
+		"p4/p4.go": `package p4
+import "example.com/parssa/shared"
+//ruraq:export
+func F4(b []byte) uint32 { return shared.Sum(b) + 4 }
+`,
+	})
+
+	cache := NewPackageCache("ruraq.dev")
+	closure, err := cache.LoadClosurePackages(dir, []string{"./p1", "./p2", "./p3", "./p4"}, nil, nil)
+	if err != nil {
+		t.Fatalf("LoadClosurePackages failed: %v", err)
+	}
+	compiled, err := cache.MaterializeClosureSubset(closure, nil, nil)
+	if err != nil {
+		t.Fatalf("MaterializeClosureSubset failed: %v", err)
+	}
+	if len(compiled) != 4 {
+		t.Fatalf("len(compiled) = %d, want 4", len(compiled))
+	}
+	if got := cache.PackageLoadCount(); got != 1 {
+		t.Fatalf("PackageLoadCount = %d, want 1", got)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(compiled))
+	for i, pkg := range compiled {
+		wg.Add(1)
+		go func(idx int, p *CompiledPkg) {
+			defer wg.Done()
+			defer p.ReleaseSSA()
+			ssaPkg, err := p.BuildSSA()
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			for _, member := range ssaPkg.Members {
+				if fn, ok := member.(*ssa.Function); ok {
+					if err := p.EnsureFunctionBuilt(fn); err != nil {
+						errs[idx] = err
+						return
+					}
+				}
+			}
+		}(i, pkg)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("package %d BuildSSA failed: %v", i, err)
+		}
+	}
+	if cache.HasRetainedSSA() {
+		t.Errorf("cache still retains SSA after all workers released")
 	}
 }

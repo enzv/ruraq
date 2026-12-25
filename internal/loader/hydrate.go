@@ -130,7 +130,6 @@ func SSAFunctionPackagePath(function *ssa.Function) string {
 	return ""
 }
 
-
 // programArrayInvocationSource is used during frontend reachability, before
 // the call has an mir.Inst and the canonical programArrayInvocationIR
 // can classify it.
@@ -162,7 +161,6 @@ func programArrayInvocationSource(call *ssa.Call, packagePath string, hooks Reac
 	}
 	return false
 }
-
 
 func GlobalModificationFunctions(loaded *CompiledPkg, sources SourcePackageMap, root *SourcePackage, packagePath string, hooks ReachableHooks) ([]*ssa.Function, error) {
 	known := make(map[*ssa.Function]bool)
@@ -218,8 +216,6 @@ func GlobalModificationFunctions(loaded *CompiledPkg, sources SourcePackageMap, 
 	return result, nil
 }
 
-
-
 type pendingStdlibPkg struct {
 	cp     *packages.Package
 	ssaPkg *ssa.Package
@@ -244,6 +240,7 @@ type HydrationState struct {
 	linknames     map[[2]string][2]string
 	resolveCall   CallResolver
 	ruraqPkgPath  string
+	sourceCache   *stdlibSourceCache
 }
 
 func deriveGorootSrc(roots []*packages.Package) string {
@@ -396,29 +393,49 @@ func (h *HydrationState) defaultTypesSizes() types.Sizes {
 	return types.SizesFor("gc", runtime.GOARCH)
 }
 
-func (h *HydrationState) selectPortableStdlibFiles(pkgDir, goarch string) ([]string, bool, error) {
-	bctx := build.Default
-	bctx.GOOS = "linux"
-	bctx.GOARCH = goarch
-	bctx.CgoEnabled = false
-	bctx.ReleaseTags = append([]string(nil), build.Default.ReleaseTags...)
-	if h.gorootSrc != "" {
-		bctx.GOROOT = filepath.Dir(h.gorootSrc)
+func (h *HydrationState) readSourceFile(filename string) ([]byte, error) {
+	if h != nil && h.sourceCache != nil && h.gorootSrc != "" && isUnderDir(filename, h.gorootSrc) {
+		return h.sourceCache.readFile(filename)
 	}
+	return os.ReadFile(filename) //nolint:gosec // filename originates from package compilation inputs
+}
+
+func (h *HydrationState) selectPortableStdlibFiles(pkgDir, goarch string) ([]string, bool, error) {
 	tags := make([]string, 0, len(h.buildTags)+2)
 	tags = append(tags, h.buildTags...)
 	tags = append(tags, "purego", "math_big_pure_go")
-	bctx.BuildTags = NormalizeBuildTags(tags)
-	bpkg, err := bctx.ImportDir(pkgDir, 0)
-	if err != nil {
-		return nil, false, err
+	normalizedTags := NormalizeBuildTags(tags)
+
+	load := func() ([]string, bool, error) {
+		bctx := build.Default
+		bctx.GOOS = "linux"
+		bctx.GOARCH = goarch
+		bctx.CgoEnabled = false
+		bctx.ReleaseTags = append([]string(nil), build.Default.ReleaseTags...)
+		if h.gorootSrc != "" {
+			bctx.GOROOT = filepath.Dir(h.gorootSrc)
+		}
+		bctx.BuildTags = normalizedTags
+		bpkg, err := bctx.ImportDir(pkgDir, 0)
+		if err != nil {
+			return nil, false, err
+		}
+		files := make([]string, 0, len(bpkg.GoFiles))
+		for _, name := range bpkg.GoFiles {
+			files = append(files, filepath.Join(pkgDir, name))
+		}
+		sort.Strings(files)
+		return files, len(bpkg.SFiles) > 0, nil
 	}
-	files := make([]string, 0, len(bpkg.GoFiles))
-	for _, name := range bpkg.GoFiles {
-		files = append(files, filepath.Join(pkgDir, name))
+	if h.sourceCache != nil {
+		key := stdlibDirKey{
+			pkgDir:  filepath.Clean(pkgDir),
+			goarch:  goarch,
+			tagsKey: strings.Join(normalizedTags, "\x00"),
+		}
+		return h.sourceCache.selectFiles(key, load)
 	}
-	sort.Strings(files)
-	return files, len(bpkg.SFiles) > 0, nil
+	return load()
 }
 
 func equalFileLists(a, b []string) bool {
@@ -436,11 +453,15 @@ func equalFileLists(a, b []string) bool {
 	return slices.Equal(ac, bc)
 }
 
-func parseSelectedImports(files []string) ([]string, error) {
+func (h *HydrationState) parseSelectedImports(files []string) ([]string, error) {
 	seen := make(map[string]bool)
 	fset := token.NewFileSet()
 	for _, filename := range files {
-		file, err := parser.ParseFile(fset, filename, nil, parser.ImportsOnly)
+		src, err := h.readSourceFile(filename)
+		if err != nil {
+			return nil, err
+		}
+		file, err := parser.ParseFile(fset, filename, src, parser.ImportsOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -727,7 +748,7 @@ func (h *HydrationState) tryTypecheckFiles(pkgPath string, orig *packages.Packag
 	if len(files) == 0 {
 		return nil, diag.Errorf("ruraq: no Go files selected for %s", pkgPath)
 	}
-	imports, err := parseSelectedImports(files)
+	imports, err := h.parseSelectedImports(files)
 	if err != nil {
 		return nil, err
 	}
@@ -776,7 +797,7 @@ func (h *HydrationState) tryTypecheckFiles(pkgPath string, orig *packages.Packag
 	if cp.TypesSizes == nil {
 		cp.TypesSizes = h.defaultTypesSizes()
 	}
-	if err := typecheckLoadedRoot(&cp, nil); err != nil {
+	if err := typecheckLoadedRootWithReader(&cp, nil, h.readSourceFile); err != nil {
 		return nil, err
 	}
 	if cp.IllTyped || cp.Types == nil {
@@ -906,7 +927,7 @@ func (h *HydrationState) hydratePackage(pkgPath string) (*SourcePackage, *ssa.Pa
 			mergedImports[impPath] = &impCopy
 		}
 		cpCopy.Imports = mergedImports
-		if err := typecheckLoadedRoot(&cpCopy, nil); err != nil {
+		if err := typecheckLoadedRootWithReader(&cpCopy, nil, h.readSourceFile); err != nil {
 			h.ssaPkgs[pkgPath] = nil
 			return nil, nil, err
 		}
@@ -1667,6 +1688,7 @@ func ReachableModuleIR(loaded *CompiledPkg, entry *types.Func, ruraqPackagePath 
 	hydration.buildTags = loaded.BuildTags
 	hydration.resolveCall = hooks.Build.ResolveCall
 	hydration.ruraqPkgPath = ruraqPackagePath
+	hydration.sourceCache = loaded.sourceCache
 	hydratedAliases := make(map[*ssa.Function]*ssa.Function)
 	activeBuild := func(fn *ssa.Function) error {
 		if fn != nil && fn.Prog == hydration.program {
@@ -1729,8 +1751,12 @@ func ReachableModuleIR(loaded *CompiledPkg, entry *types.Func, ruraqPackagePath 
 		return nil, nil, nil, err
 	}
 	bindStaticReaderAtParameterTypesIR(module, hooks)
-	if hooks.BindXDPFragmentReadAtCalls != nil { hooks.BindXDPFragmentReadAtCalls(module) }
-	if hooks.BindDynamicObjectInterfaceCalls != nil { hooks.BindDynamicObjectInterfaceCalls(module) }
+	if hooks.BindXDPFragmentReadAtCalls != nil {
+		hooks.BindXDPFragmentReadAtCalls(module)
+	}
+	if hooks.BindDynamicObjectInterfaceCalls != nil {
+		hooks.BindDynamicObjectInterfaceCalls(module)
+	}
 	linkExternalGenericOriginsIR(module)
 	paths := make(map[*mir.Func][]*mir.Func, len(sourcePaths))
 	for function, sourcePath := range sourcePaths {
@@ -1998,7 +2024,6 @@ func linkExternalGenericOriginsIR(module *mir.Module) {
 	}
 }
 
-
 // Range analysis is performed on the temporary mir.Module built here. The plan
 // remains keyed by the source *ssa.Call only long enough for the next frontend
 // reachability pass to hand it to BuildModuleIR, which translates it to an
@@ -2038,7 +2063,7 @@ func planBoundedRecursiveCalls(functions []*ssa.Function, cycle []CallEdge, pack
 		if instruction == nil || instruction.Block == nil || instruction.Block.Function == nil {
 			return 0
 		}
-		source, ok := builder.SourceInstructionForIR( instruction.Block.Function, instruction).(*ssa.Call)
+		source, ok := builder.SourceInstructionForIR(instruction.Block.Function, instruction).(*ssa.Call)
 		if !ok || source == nil {
 			return 0
 		}
@@ -3045,7 +3070,6 @@ func (planning *FrontendPlanningState) runSCCP(function *ssa.Function, depth int
 	return blocks, lat
 }
 
-
 func FunctionSyntax(function *ssa.Function) ast.Node {
 	if function == nil {
 		return nil
@@ -3082,7 +3106,6 @@ func SourcePackageForFunction(function *ssa.Function, packageSources SourcePacka
 	}
 	return nil
 }
-
 
 type staticInterfaceCall struct {
 	function      *ssa.Function
@@ -3490,7 +3513,6 @@ func staticCalleeInterfaceReturnType(callee *ssa.Function, paramTypes map[*ssa.P
 	}
 	return concreteType, concreteType != nil
 }
-
 
 func resolveStaticFunctionArgument(value ssa.Value) (*ssa.Function, []ssa.Value, bool) {
 	switch value := value.(type) {
@@ -4594,4 +4616,3 @@ func isBoundMethodThunk(function *ssa.Function) bool {
 	}
 	return len(returned.Results) == 1 && returned.Results[0] == call
 }
-
