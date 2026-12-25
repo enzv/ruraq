@@ -5,11 +5,13 @@ package mir
 
 import (
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 	"testing"
 
@@ -558,5 +560,449 @@ func TestFormatAndVerifyModule(t *testing.T) {
 	mod.CallEdges = []*CallEdge{nil}
 	if err := VerifyModule(mod); err == nil {
 		t.Fatal("VerifyModule accepted nil call edge")
+	}
+}
+
+func TestIndexInstsAndValueHelpers(t *testing.T) {
+	var nilFn *Func
+	if nilFn.IndexInsts() != 0 || nilFn.NumValues() != 0 || nilFn.MaxValueID() != NoValue {
+		t.Fatal("nil Func helpers did not return zero values")
+	}
+
+	empty := &Func{}
+	if empty.IndexInsts() != 0 || empty.NumValues() != 0 || empty.MaxValueID() != NoValue {
+		t.Fatal("empty Func helpers did not return zero values")
+	}
+
+	fn := &Func{Name: "F", Values: []*Value{nil}}
+	fn.NewConst(constant.MakeInt64(1), types.Typ[types.Int64])
+	fn.NewConst(constant.MakeInt64(2), types.Typ[types.Int64])
+	if fn.NumValues() != 3 || fn.MaxValueID() != 2 {
+		t.Fatalf("NumValues=%d MaxValueID=%d, want 3 and 2", fn.NumValues(), fn.MaxValueID())
+	}
+
+	i0 := &Inst{Operation: OpBinOp}
+	i1 := &Inst{Operation: OpJump}
+	i2 := &Inst{Operation: OpReturn}
+	b0 := &Block{Function: fn, Index: 0, Instructions: []*Inst{i0, nil, i1}}
+	b1 := &Block{Function: fn, Index: 1}
+	b2 := &Block{Function: fn, Index: 2, Instructions: []*Inst{i2}}
+	fn.Blocks = []*Block{b0, nil, b1, b2}
+
+	if got := fn.IndexInsts(); got != 3 {
+		t.Fatalf("IndexInsts() = %d, want 3", got)
+	}
+	if i0.Index != 0 || i1.Index != 1 || i2.Index != 2 {
+		t.Fatalf("instruction indices = [%d %d %d], want [0 1 2]", i0.Index, i1.Index, i2.Index)
+	}
+}
+
+func TestEvalValue(t *testing.T) {
+	u64 := types.Typ[types.Uint64]
+	fn := &Func{Name: "DAG", Values: []*Value{nil}}
+	addVal := func(v *Value) ValueID {
+		id := ValueID(len(fn.Values))
+		v.ID, v.Function, v.Type = id, fn, u64
+		fn.Values = append(fn.Values, v)
+		return id
+	}
+
+	// Build a 4-level diamond DAG where naive recursion would evaluate leaf 16 times.
+	leaf := addVal(&Value{Kind: ValParam, Name: "x"})
+	cur := leaf
+	for range 4 {
+		inst := &Inst{Operation: OpBinOp, Token: token.ADD, Args: []ValueID{cur, cur}}
+		id := addVal(&Value{Kind: ValInstr, Def: inst})
+		inst.ID = id
+		cur = id
+	}
+
+	calls := make([]int, fn.NumValues())
+	got := EvalValue(fn, cur, int64(-1), func(v *Value, rec func(ValueID) int64) int64 {
+		calls[v.ID]++
+		if v.Kind == ValParam {
+			return 3
+		}
+		return rec(v.Def.Args[0]) + rec(v.Def.Args[1])
+	})
+	if got != 48 {
+		t.Fatalf("EvalValue(DAG) = %d, want 48", got)
+	}
+	for id := ValueID(1); id <= fn.MaxValueID(); id++ {
+		if calls[id] != 1 {
+			t.Fatalf("EvalValue visited v%d %d times, want 1", id, calls[id])
+		}
+	}
+
+	// Cycle test: phi <-> conv must return onCycle without looping.
+	phiInst := &Inst{Operation: OpPhi}
+	phiID := addVal(&Value{Kind: ValInstr, Def: phiInst})
+	phiInst.ID = phiID
+	convInst := &Inst{Operation: OpConvert, Args: []ValueID{phiID}}
+	convID := addVal(&Value{Kind: ValInstr, Def: convInst})
+	convInst.ID = convID
+	phiInst.Args = []ValueID{leaf, convID}
+
+	cycCalls := make([]int, fn.NumValues())
+	const cycleSentinel = -999
+	cycGot := EvalValue(fn, phiID, cycleSentinel, func(v *Value, rec func(ValueID) int) int {
+		cycCalls[v.ID]++
+		if v.Kind == ValParam {
+			return 10
+		}
+		if v.Def.Operation == OpConvert {
+			return rec(v.Def.Args[0])
+		}
+		return rec(v.Def.Args[0]) + rec(v.Def.Args[1])
+	})
+	if cycGot != 10+cycleSentinel {
+		t.Fatalf("EvalValue(cycle) = %d, want %d", cycGot, 10+cycleSentinel)
+	}
+	if cycCalls[phiID] != 1 || cycCalls[convID] != 1 {
+		t.Fatalf("EvalValue(cycle) call counts phi=%d conv=%d, want 1 and 1", cycCalls[phiID], cycCalls[convID])
+	}
+
+	// Defensive edge cases.
+	if EvalValue[int](nil, 1, -1, func(*Value, func(ValueID) int) int { return 1 }) != 0 {
+		t.Fatal("EvalValue(nil) != 0")
+	}
+	if EvalValue[int](fn, NoValue, -1, func(*Value, func(ValueID) int) int { return 1 }) != 0 {
+		t.Fatal("EvalValue(NoValue) != 0")
+	}
+	if EvalValue[int](fn, cur, -1, nil) != 0 {
+		t.Fatal("EvalValue(nil step) != 0")
+	}
+}
+
+func TestOrigins(t *testing.T) {
+	u64 := types.Typ[types.Uint64]
+	fn := &Func{Name: "Origins", Values: []*Value{nil}}
+	addVal := func(v *Value) ValueID {
+		id := ValueID(len(fn.Values))
+		v.ID, v.Function, v.Type = id, fn, u64
+		fn.Values = append(fn.Values, v)
+		return id
+	}
+	addOp := func(op Op, args ...ValueID) ValueID {
+		inst := &Inst{Operation: op, Args: args}
+		id := addVal(&Value{Kind: ValInstr, Def: inst})
+		inst.ID = id
+		return id
+	}
+
+	p0 := addVal(&Value{Kind: ValParam, Name: "p0"})
+	c1 := fn.NewConst(constant.MakeInt64(7), u64)
+	alloc := addOp(OpAlloc)
+
+	chg := addOp(OpChangeType, p0)
+	convP0 := addOp(OpConvert, chg)
+	convC1 := addOp(OpConvert, c1)
+
+	// Phi with PhiEdges plus duplicate path to p0.
+	b0, b1, b2 := &Block{Index: 0}, &Block{Index: 1}, &Block{Index: 2}
+	phi1Inst := &Inst{
+		Operation: OpPhi,
+		PhiEdges:  []PhiEdge{{Pred: b0, Value: convP0}, {Pred: b1, Value: convC1}, {Pred: b2, Value: p0}},
+	}
+	phi1 := addVal(&Value{Kind: ValInstr, Def: phi1Inst})
+	phi1Inst.ID = phi1
+
+	// Args-only Phi joining phi1 and alloc.
+	phi2 := addOp(OpPhi, phi1, alloc)
+
+	collect := func(root ValueID) []ValueID {
+		var ids []ValueID
+		for v := range Origins(fn, root) {
+			ids = append(ids, v.ID)
+		}
+		return ids
+	}
+
+	want := []ValueID{p0, c1, alloc}
+	if got := collect(phi2); !slices.Equal(got, want) {
+		t.Fatalf("Origins(phi2) = %v, want %v", got, want)
+	}
+	// Reusing the same iter.Seq yields identical results.
+	seq := Origins(fn, phi2)
+	var first, second []ValueID
+	for v := range seq {
+		first = append(first, v.ID)
+	}
+	for v := range seq {
+		second = append(second, v.ID)
+	}
+	if !slices.Equal(first, want) || !slices.Equal(second, want) {
+		t.Fatalf("reused Origins seq = %v / %v, want %v", first, second, want)
+	}
+
+	// Early break stops immediately after the first leaf.
+	var broken []ValueID
+	for v := range Origins(fn, phi2) {
+		broken = append(broken, v.ID)
+		break
+	}
+	if !slices.Equal(broken, []ValueID{p0}) {
+		t.Fatalf("early-break Origins = %v, want [%d]", broken, p0)
+	}
+
+	// Cycle with a leaf terminates and yields only the leaf.
+	cycPhiInst := &Inst{Operation: OpPhi}
+	cycPhi := addVal(&Value{Kind: ValInstr, Def: cycPhiInst})
+	cycPhiInst.ID = cycPhi
+	cycConv := addOp(OpConvert, cycPhi)
+	cycPhiInst.PhiEdges = []PhiEdge{{Pred: b0, Value: cycConv}, {Pred: b1, Value: p0}}
+	if got := collect(cycPhi); !slices.Equal(got, []ValueID{p0}) {
+		t.Fatalf("Origins(cycle+leaf) = %v, want [%d]", got, p0)
+	}
+
+	// Pure cycle terminates with zero leaves.
+	purePhiInst := &Inst{Operation: OpPhi}
+	purePhi := addVal(&Value{Kind: ValInstr, Def: purePhiInst})
+	purePhiInst.ID = purePhi
+	purePhiInst.Args = []ValueID{addOp(OpChangeType, purePhi)}
+	if got := collect(purePhi); len(got) != 0 {
+		t.Fatalf("Origins(pure cycle) = %v, want empty", got)
+	}
+
+	// Nil / NoValue / out-of-range are safe no-ops.
+	for range Origins(nil, 1) {
+		t.Fatal("Origins(nil) yielded a value")
+	}
+	for range Origins(fn, NoValue) {
+		t.Fatal("Origins(NoValue) yielded a value")
+	}
+	for range Origins(fn, ValueID(999)) {
+		t.Fatal("Origins(out-of-range) yielded a value")
+	}
+}
+
+func TestSolveCFG(t *testing.T) {
+	t.Run("RPO diamond convergence", func(t *testing.T) {
+		// 0 -> {3, 1}, 1 -> 2, 2 -> 3. Even with 3 listed before 1, RPO visits 1 and 2 before 3.
+		adj := [][]int{{3, 1}, {2}, {3}, nil}
+		steps := make([]int, 4)
+		var joinVisits []uint8
+		states, err := SolveCFG[uint8](4, func(b int) []int { return adj[b] }, 0, 1,
+			func(dst *uint8, src uint8, visits uint8) bool {
+				joinVisits = append(joinVisits, visits)
+				old := *dst
+				*dst |= src
+				return *dst != old
+			},
+			func(b int, in uint8, emit func(int, uint8)) error {
+				steps[b]++
+				out := in | (1 << uint(b))
+				for _, s := range adj[b] {
+					emit(s, out)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("SolveCFG failed: %v", err)
+		}
+		if steps[3] != 1 {
+			t.Fatalf("merge block 3 stepped %d times, want 1 in RPO order", steps[3])
+		}
+		if len(joinVisits) != 1 || joinVisits[0] != 0 {
+			t.Fatalf("diamond join visits = %v, want [0]", joinVisits)
+		}
+		want := []uint8{0b0001, 0b0001, 0b0011, 0b0111}
+		if !slices.Equal(states, want) {
+			t.Fatalf("states = %04b, want %04b", states, want)
+		}
+	})
+
+	t.Run("backward liveness", func(t *testing.T) {
+		// Forward CFG: 0 -> {1, 2}, 1 -> 3, 2 -> 3. Run backward from 3.
+		preds := [][]int{nil, {0}, {0}, {1, 2}}
+		states, err := SolveCFG[uint8](4, func(b int) []int { return preds[b] }, 3, 0b1000,
+			func(dst *uint8, src uint8, _ uint8) bool {
+				old := *dst
+				*dst |= src
+				return *dst != old
+			},
+			func(b int, in uint8, emit func(int, uint8)) error {
+				out := in | (1 << uint(b))
+				for _, p := range preds[b] {
+					emit(p, out)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("backward SolveCFG failed: %v", err)
+		}
+		if states[0] != 0b1110 {
+			t.Fatalf("backward entry state = %04b, want 1110", states[0])
+		}
+	})
+
+	t.Run("loop widening with visit counter", func(t *testing.T) {
+		type interval struct{ lo, hi int }
+		const inf = 1 << 30
+		// 0 -> 1, 1 -> {2, 3}, 2 -> 1.
+		adj := [][]int{{1}, {2, 3}, {1}, nil}
+		var joinVisits []uint8
+		stepCounts := make([]int, 4)
+		states, err := SolveCFG(4, func(b int) []int { return adj[b] }, 0, interval{0, 0},
+			func(dst *interval, src interval, visits uint8) bool {
+				joinVisits = append(joinVisits, visits)
+				next := interval{min(dst.lo, src.lo), max(dst.hi, src.hi)}
+				if visits >= 3 && next.hi > dst.hi {
+					next.hi = inf
+				}
+				if next == *dst {
+					return false
+				}
+				*dst = next
+				return true
+			},
+			func(b int, in interval, emit func(int, interval)) error {
+				stepCounts[b]++
+				switch b {
+				case 0:
+					emit(1, in)
+				case 1:
+					emit(2, in)
+					emit(3, in)
+				case 2:
+					hi := in.hi
+					if hi < inf {
+						hi++
+					}
+					emit(1, interval{in.lo, hi})
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("loop SolveCFG failed: %v", err)
+		}
+		wantHeader := interval{0, inf}
+		if states[1] != wantHeader || states[3] != wantHeader {
+			t.Fatalf("loop states header=%+v exit=%+v, want %+v", states[1], states[3], wantHeader)
+		}
+		if stepCounts[1] != 4 {
+			t.Fatalf("header stepped %d times, want 4 (3 exact + 1 widened)", stepCounts[1])
+		}
+		for _, wantV := range []uint8{1, 2, 3} {
+			if !slices.Contains(joinVisits, wantV) {
+				t.Fatalf("join visits %v missing expected visit count %d", joinVisits, wantV)
+			}
+		}
+	})
+
+	t.Run("visit counter saturates at 255", func(t *testing.T) {
+		adj := [][]int{{0}}
+		var maxSeen uint8
+		var sawWrap bool
+		states, err := SolveCFG(1, func(int) []int { return adj[0] }, 0, 0,
+			func(dst *int, src int, visits uint8) bool {
+				if visits < maxSeen {
+					sawWrap = true
+				}
+				maxSeen = max(maxSeen, visits)
+				if src > 265 || src == *dst {
+					return false
+				}
+				*dst = src
+				return true
+			},
+			func(_ int, in int, emit func(int, int)) error {
+				emit(0, in+1)
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("saturation SolveCFG failed: %v", err)
+		}
+		if sawWrap || maxSeen != 255 || states[0] != 265 {
+			t.Fatalf("saturation got wrap=%v maxSeen=%d state=%d, want false, 255, 265", sawWrap, maxSeen, states[0])
+		}
+	})
+
+	t.Run("error propagation", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		adj := [][]int{{1}, {2}, nil}
+		visited2 := false
+		states, err := SolveCFG(3, func(b int) []int { return adj[b] }, 0, 1, nil,
+			func(b int, in int, emit func(int, int)) error {
+				if b == 1 {
+					return wantErr
+				}
+				if b == 2 {
+					visited2 = true
+				}
+				for _, s := range adj[b] {
+					emit(s, in)
+				}
+				return nil
+			},
+		)
+		if !errors.Is(err, wantErr) || states != nil || visited2 {
+			t.Fatalf("error propagation got states=%v err=%v visited2=%v, want nil, boom, false", states, err, visited2)
+		}
+	})
+
+	t.Run("edge cases", func(t *testing.T) {
+		if st, err := SolveCFG[int](0, nil, 0, 1, nil, nil); st != nil || err != nil {
+			t.Fatalf("SolveCFG(0) = (%v, %v), want (nil, nil)", st, err)
+		}
+		if st, err := SolveCFG[int](2, nil, -1, 1, nil, nil); len(st) != 2 || err != nil {
+			t.Fatalf("SolveCFG(bad entry) = (%v, %v), want len 2, nil", st, err)
+		}
+	})
+}
+
+func TestFormattingDetails(t *testing.T) {
+	if len(opNames) != int(OpSliceToArrayPointer)+1 {
+		t.Fatalf("len(opNames) = %d, want %d", len(opNames), int(OpSliceToArrayPointer)+1)
+	}
+	seen := make(map[string]Op, len(opNames))
+	for op := OpUnknown; op <= OpSliceToArrayPointer; op++ {
+		s := op.String()
+		if s == "" || strings.HasPrefix(s, "op(") {
+			t.Fatalf("Op(%d).String() = %q, want canonical name", op, s)
+		}
+		if prev, dup := seen[s]; dup {
+			t.Fatalf("duplicate op mnemonic %q for %d and %d", s, prev, op)
+		}
+		seen[s] = op
+	}
+	if got := Op(250).String(); got != "op(250)" {
+		t.Fatalf("Op(250).String() = %q, want op(250)", got)
+	}
+	if FormatModule(nil) != "<nil module>" || FormatFunc(nil) != "<nil func>" {
+		t.Fatal("nil FormatModule/FormatFunc mismatch")
+	}
+	if (*Block)(nil).String() != "<nil block>" || (*Inst)(nil).String() != "<nil inst>" || (*Value)(nil).String() != "<nil>" {
+		t.Fatal("nil String() receiver mismatch")
+	}
+
+	fn := &Func{Name: "PhiIf", Values: []*Value{nil}}
+	p0 := &Value{ID: 1, Kind: ValParam, Name: "cond", Type: types.Typ[types.Bool], Function: fn}
+	fn.Values = append(fn.Values, p0)
+	b0, b1 := &Block{Function: fn, Index: 0}, &Block{Function: fn, Index: 1}
+	phi := &Inst{
+		ID:        2,
+		Operation: OpPhi,
+		Block:     b1,
+		PhiEdges:  []PhiEdge{{Pred: b0, Value: 1}, {Pred: nil, Value: NoValue}},
+	}
+	br := &Inst{
+		Operation: OpIf,
+		Args:      []ValueID{1},
+		Targets:   []*Block{b1, nil},
+		Block:     b0,
+	}
+	if got := phi.String(); got != "v2 = phi [b0: cond], [<nil>: _]" {
+		t.Fatalf("phi.String() = %q", got)
+	}
+	if got := br.String(); got != "if cond -> b1, <nil>" {
+		t.Fatalf("br.String() = %q", got)
+	}
+	if b0.String() != "b0" {
+		t.Fatalf("b0.String() = %q, want b0", b0.String())
 	}
 }

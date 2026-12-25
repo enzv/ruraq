@@ -4,21 +4,22 @@
 package mir
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
+	"iter"
 	"slices"
-	"sort"
+	"strings"
 
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
 )
 
-// Value is a value owned by a single function in Module. IDs are dense
-// within that function and can index Func.Values directly.
+// Value is a function-local SSA value whose dense ID indexes Func.Values.
 type Value struct {
 	ID       ValueID
 	Kind     ValueKind
@@ -37,52 +38,50 @@ type Value struct {
 	Builtin string
 }
 
-// IsConst reports whether v is a compile-time constant value.
+// IsConst reports whether v is a constant.
 func (v *Value) IsConst() bool { return v != nil && v.Kind == ValConst }
 
 // IsNil reports whether v is a typed nil constant.
-func (v *Value) IsNil() bool {
-	return v != nil && v.Kind == ValConst && v.Const == nil
-}
+func (v *Value) IsNil() bool { return v != nil && v.Kind == ValConst && v.Const == nil }
 
-// Int64 returns the signed 64-bit integer value of a constant Value.
+// Int64 returns the int64 value of a constant.
 func (v *Value) Int64() int64 {
 	if v == nil || v.Const == nil {
 		return 0
 	}
-	value, _ := constant.Int64Val(constant.ToInt(v.Const))
-	return value
+	n, _ := constant.Int64Val(constant.ToInt(v.Const))
+	return n
 }
 
-// Uint64 returns the unsigned 64-bit integer value of a constant Value.
+// Uint64 returns the uint64 value of a constant.
 func (v *Value) Uint64() uint64 {
 	if v == nil || v.Const == nil {
 		return 0
 	}
-	value, _ := constant.Uint64Val(constant.ToInt(v.Const))
-	return value
+	n, _ := constant.Uint64Val(constant.ToInt(v.Const))
+	return n
 }
 
-// Float64 returns the float64 value of a constant Value.
+// Float64 returns the float64 value of a constant.
 func (v *Value) Float64() float64 {
 	if v == nil || v.Const == nil {
 		return 0
 	}
-	value, _ := constant.Float64Val(constant.ToFloat(v.Const))
-	return value
+	f, _ := constant.Float64Val(constant.ToFloat(v.Const))
+	return f
 }
 
-// Complex128 returns the complex128 value of a constant Value.
+// Complex128 returns the complex128 value of a constant.
 func (v *Value) Complex128() complex128 {
 	if v == nil || v.Const == nil {
 		return 0
 	}
-	realPart, _ := constant.Float64Val(constant.ToFloat(constant.Real(v.Const)))
-	imagPart, _ := constant.Float64Val(constant.ToFloat(constant.Imag(v.Const)))
-	return complex(realPart, imagPart)
+	re, _ := constant.Float64Val(constant.ToFloat(constant.Real(v.Const)))
+	im, _ := constant.Float64Val(constant.ToFloat(constant.Imag(v.Const)))
+	return complex(re, im)
 }
 
-// String formats v for diagnostics and MIR dumps.
+// String formats v for diagnostics and dumps.
 func (v *Value) String() string {
 	if v == nil {
 		return "<nil>"
@@ -96,8 +95,7 @@ func (v *Value) String() string {
 	return fmt.Sprintf("v%d", v.ID)
 }
 
-// Func records one reachable function and its function-local values,
-// blocks, calls, and compiler analyses.
+// Func records one reachable function and its values, blocks, calls, and analyses.
 type Func struct {
 	ID         int
 	Name       string
@@ -125,22 +123,19 @@ type Func struct {
 	BoundedRecursionIR map[*Inst]BoundedRecursiveCall
 }
 
-// QualifiedName returns the package-qualified display name of fn.
+// QualifiedName returns the package-qualified name of fn.
 func (fn *Func) QualifiedName() string {
 	if fn == nil {
 		return "<unknown function>"
 	}
-	name := fn.Name
-	if name == "" {
-		name = fn.RelName
-	}
+	name := cmp.Or(fn.Name, fn.RelName)
 	if fn.PkgPath == "" {
 		return name
 	}
 	return fn.PkgPath + "." + name
 }
 
-// Value returns the value with id, or nil if id is outside fn.
+// Value returns the value with id, or nil if out of range.
 func (fn *Func) Value(id ValueID) *Value {
 	if fn == nil || id == NoValue || int(id) >= len(fn.Values) {
 		return nil
@@ -148,7 +143,42 @@ func (fn *Func) Value(id ValueID) *Value {
 	return fn.Values[id]
 }
 
-// NewConst adds a function-local constant to fn and returns its identifier.
+// NumValues returns len(fn.Values) for sizing ValueID slices.
+func (fn *Func) NumValues() int {
+	if fn == nil {
+		return 0
+	}
+	return len(fn.Values)
+}
+
+// MaxValueID returns the highest ValueID in fn, or NoValue when empty.
+func (fn *Func) MaxValueID() ValueID {
+	if fn == nil || len(fn.Values) == 0 {
+		return NoValue
+	}
+	return ValueID(len(fn.Values) - 1)
+}
+
+// IndexInsts assigns dense 0..N-1 indices to instructions in block order and returns N.
+func (fn *Func) IndexInsts() int {
+	if fn == nil {
+		return 0
+	}
+	var n int32
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instructions {
+			if in != nil {
+				in.Index, n = n, n+1
+			}
+		}
+	}
+	return int(n)
+}
+
+// NewConst appends a constant to fn and returns its ValueID.
 func (fn *Func) NewConst(value constant.Value, typ types.Type) ValueID {
 	if fn == nil {
 		return NoValue
@@ -157,13 +187,7 @@ func (fn *Func) NewConst(value constant.Value, typ types.Type) ValueID {
 		fn.Values = []*Value{nil}
 	}
 	id := ValueID(len(fn.Values))
-	fn.Values = append(fn.Values, &Value{
-		ID:       id,
-		Kind:     ValConst,
-		Type:     typ,
-		Const:    value,
-		Function: fn,
-	})
+	fn.Values = append(fn.Values, &Value{ID: id, Kind: ValConst, Type: typ, Const: value, Function: fn})
 	return id
 }
 
@@ -172,27 +196,23 @@ func (fn *Func) DomPreorder() []*Block {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return nil
 	}
-	var result []*Block
-	seen := make(map[*Block]struct{}, len(fn.Blocks))
+	res, seen := make([]*Block, 0, len(fn.Blocks)), map[*Block]bool{}
 	var visit func(*Block)
-	visit = func(block *Block) {
-		if block == nil {
+	visit = func(b *Block) {
+		if b == nil || seen[b] {
 			return
 		}
-		if _, duplicate := seen[block]; duplicate {
-			return
-		}
-		seen[block] = struct{}{}
-		result = append(result, block)
-		for _, child := range block.Dominees {
-			visit(child)
+		seen[b] = true
+		res = append(res, b)
+		for _, c := range b.Dominees {
+			visit(c)
 		}
 	}
 	visit(fn.Blocks[0])
-	return result
+	return res
 }
 
-// Block records a function's control-flow edges and dominator relationships.
+// Block records a basic block's instructions, CFG edges, and dominators.
 type Block struct {
 	Function     *Func
 	Index        int
@@ -205,21 +225,19 @@ type Block struct {
 	domPost      int
 }
 
-// Dominates reports whether b dominates other in the function's CFG.
+// Dominates reports whether b dominates other in fn's CFG.
 func (b *Block) Dominates(other *Block) bool {
-	return b != nil && other != nil && b.Function == other.Function &&
-		b.domPre <= other.domPre && other.domPost <= b.domPost
+	return b != nil && other != nil && b.Function == other.Function && b.domPre <= other.domPre && other.domPost <= b.domPost
 }
 
-// SetDomInterval sets the dominator tree DFS entry/exit timestamps on b.
+// SetDomInterval sets the dominator DFS timestamps on b.
 func (b *Block) SetDomInterval(pre, post int) {
 	if b != nil {
-		b.domPre = pre
-		b.domPost = post
+		b.domPre, b.domPost = pre, post
 	}
 }
 
-// DomPre returns the dominator tree DFS entry timestamp.
+// DomPre returns the dominator DFS entry timestamp.
 func (b *Block) DomPre() int {
 	if b == nil {
 		return 0
@@ -227,7 +245,7 @@ func (b *Block) DomPre() int {
 	return b.domPre
 }
 
-// DomPost returns the dominator tree DFS exit timestamp.
+// DomPost returns the dominator DFS exit timestamp.
 func (b *Block) DomPost() int {
 	if b == nil {
 		return 0
@@ -235,23 +253,22 @@ func (b *Block) DomPost() int {
 	return b.domPost
 }
 
-// Inst records an operation, ordered ValueID operands, typed
-// operation data, and memory annotations for one source instruction.
+// Inst records one MIR instruction with operands, metadata, and memory refs.
 type Inst struct {
-	ID       ValueID
-	Args     []ValueID
-	Token    token.Token
-	CommaOk  bool
-	FieldIdx int
-	Heap     bool
-	ChanDir  types.ChanDir
-	IsString bool
-	Asserted types.Type
-	Call     *CallCommon
-	PhiEdges []PhiEdge
-	Select   *SelectData
-	Targets  []*Block
-
+	ID        ValueID
+	Index     int32
+	Args      []ValueID
+	Token     token.Token
+	CommaOk   bool
+	FieldIdx  int
+	Heap      bool
+	ChanDir   types.ChanDir
+	IsString  bool
+	Asserted  types.Type
+	Call      *CallCommon
+	PhiEdges  []PhiEdge
+	Select    *SelectData
+	Targets   []*Block
 	Operation Op
 	Type      types.Type
 	Position  token.Pos
@@ -260,874 +277,600 @@ type Inst struct {
 	Writes    []MemoryRef
 }
 
-// VerifyModule checks structural, SSA, dominator, call-graph, memory-region,
-// effect, and escape invariants for module.
-func VerifyModule(module *Module) error {
-	if module == nil || module.Entry == nil || len(module.Functions) == 0 {
-		return rejectIR("module has no entry function")
+// EvalValue evaluates step over the value DAG at root in O(V+E) using flat slices, returning onCycle on cycles.
+func EvalValue[T any](fn *Func, root ValueID, onCycle T, step func(v *Value, rec func(ValueID) T) T) T {
+	var zero T
+	if fn == nil || step == nil || fn.Value(root) == nil {
+		return zero
 	}
-	if module.Functions[0] != module.Entry {
-		return rejectIR("entry function is not first in deterministic function order")
+	st, memo := make([]uint8, len(fn.Values)), make([]T, len(fn.Values))
+	var rec func(ValueID) T
+	rec = func(id ValueID) T {
+		v := fn.Value(id)
+		if v == nil {
+			return zero
+		}
+		if st[id] == 2 {
+			return memo[id]
+		}
+		if st[id] == 1 {
+			return onCycle
+		}
+		st[id] = 1
+		memo[id] = step(v, rec)
+		st[id] = 2
+		return memo[id]
 	}
-	proofs := indexModuleProofs(module.Proofs)
-
-	functions := make(map[*Func]struct{}, len(module.Functions))
-	moduleEdges := make(map[*CallEdge]int, len(module.CallEdges))
-	for _, edge := range module.CallEdges {
-		if edge == nil {
-			return rejectIR("module contains a nil call edge")
-		}
-		moduleEdges[edge]++
-	}
-	for _, function := range module.Functions {
-		if function == nil {
-			return rejectIR("module contains a nil function")
-		}
-		if _, exists := functions[function]; exists {
-			return rejectIR("module contains a duplicate function")
-		}
-		functions[function] = struct{}{}
-	}
-	for _, function := range module.Functions {
-		if err := verifyFunction(module, function, functions, proofs); err != nil {
-			return err
-		}
-		if err := verifyFunctionSealed(function); err != nil {
-			return err
-		}
-		if err := verifyFunctionEffectProofs(function, proofs); err != nil {
-			return err
-		}
-		if err := verifyFunctionEscapeProofs(module, function, proofs); err != nil {
-			return err
-		}
-	}
-	functionEdges := make(map[*CallEdge]int, len(module.CallEdges))
-	for _, function := range module.Functions {
-		for _, edge := range function.Calls {
-			if edge == nil {
-				return rejectIR("function contains a nil call edge")
-			}
-			functionEdges[edge]++
-		}
-	}
-	for _, edge := range module.CallEdges {
-		if edge.Caller == nil || edge.CallSite == nil {
-			return rejectIR("module contains an incomplete call edge")
-		}
-		if moduleEdges[edge] != 1 || functionEdges[edge] != 1 {
-			return rejectIR("call edge is missing from or duplicated in its owning function")
-		}
-		if _, ok := functions[edge.Caller]; !ok {
-			return rejectIR("call edge caller is outside the module")
-		}
-		if edge.Callee != nil {
-			if _, ok := functions[edge.Callee]; !ok || edge.External {
-				return rejectIR("internal call edge has inconsistent target classification")
-			}
-		} else if !edge.External {
-			return rejectIR("unresolved call edge is not marked external")
-		}
-		if edge.CallSite.Block == nil || edge.CallSite.Block.Function != edge.Caller {
-			return rejectIR("call edge site is outside its caller")
-		}
-		if !isCallOp(edge.CallSite.Operation) || !containsInst(edge.CallSite.Block.Instructions, edge.CallSite) {
-			return rejectIR("call edge site is not a call instruction in its caller")
-		}
-		for _, id := range edge.Arguments {
-			if edge.Caller.Value(id) == nil {
-				return rejectIR("call edge argument refers outside its caller")
-			}
-		}
-		for _, id := range edge.Captures {
-			if edge.Caller.Value(id) == nil {
-				return rejectIR("call edge capture refers outside its caller")
-			}
-		}
-		if edge.FunctionParameter != nil && (edge.FunctionParameter.Function != edge.Caller || edge.FunctionParameter.Kind != ValParam) {
-			return rejectIR("callback call edge parameter is outside its caller")
-		}
-	}
-	for edge := range functionEdges {
-		if moduleEdges[edge] != 1 {
-			return rejectIR("function call edge is absent from the module call list")
-		}
-	}
-	return nil
+	return rec(root)
 }
 
-// Verify runs lightweight SSA dominance and CFG consistency checks across m.
+// Origins yields reachable leaf Values from root without allocating result slices, peeling OpChangeType, OpConvert, and OpPhi.
+func Origins(fn *Func, root ValueID) iter.Seq[*Value] {
+	return func(yield func(*Value) bool) {
+		if fn == nil || fn.Value(root) == nil {
+			return
+		}
+		seen := make([]uint64, (len(fn.Values)+63)/64)
+		var walk func(ValueID) bool
+		walk = func(id ValueID) bool {
+			v := fn.Value(id)
+			if v == nil || seen[id>>6]&(1<<(id&63)) != 0 {
+				return true
+			}
+			seen[id>>6] |= 1 << (id & 63)
+			if d := v.Def; d != nil {
+				if (d.Operation == OpChangeType || d.Operation == OpConvert) && len(d.Args) > 0 {
+					return walk(d.Args[0])
+				}
+				if d.Operation == OpPhi {
+					if len(d.PhiEdges) > 0 {
+						return !slices.ContainsFunc(d.PhiEdges, func(e PhiEdge) bool { return !walk(e.Value) })
+					}
+					if len(d.Args) > 0 {
+						return !slices.ContainsFunc(d.Args, func(a ValueID) bool { return !walk(a) })
+					}
+				}
+			}
+			return yield(v)
+		}
+		walk(root)
+	}
+}
+
+// SolveCFG runs RPO abstract interpretation over an n-node CFG with a circular worklist and saturating uint8 visit counts.
+func SolveCFG[S any](n int, succs func(int) []int, entry int, init S, join func(dst *S, src S, visits uint8) bool, step func(blockIdx int, in S, emitEdge func(to int, out S)) error) ([]S, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	states := make([]S, n)
+	if entry < 0 || entry >= n || step == nil {
+		return states, nil
+	}
+	const fSeen, fReach, fQ = 1, 2, 4
+	fl, vis, rank, q := make([]uint8, n), make([]uint8, n), make([]int, n), make([]int, n)
+	for i := range rank {
+		rank[i] = n
+	}
+	rank[entry] = 0
+	if succs != nil {
+		r := n
+		var dfs func(int)
+		dfs = func(b int) {
+			fl[b] |= fSeen
+			for _, nx := range succs(b) {
+				if nx >= 0 && nx < n && fl[nx]&fSeen == 0 {
+					dfs(nx)
+				}
+			}
+			r--
+			rank[b] = r
+		}
+		dfs(entry)
+	}
+	hd, tl, cnt := 0, 0, 0
+	enq := func(b int) {
+		if fl[b]&fQ != 0 {
+			return
+		}
+		fl[b] |= fQ
+		if cnt > 0 && rank[b] < rank[q[hd]] {
+			hd = (hd + n - 1) % n
+			q[hd] = b
+		} else {
+			q[tl], tl = b, (tl+1)%n
+		}
+		cnt++
+	}
+	emit := func(to int, out S) {
+		if to < 0 || to >= n {
+			return
+		}
+		if fl[to]&fReach == 0 {
+			states[to], fl[to] = out, fl[to]|fReach
+			enq(to)
+		} else if join != nil && join(&states[to], out, vis[to]) {
+			enq(to)
+		}
+	}
+	states[entry], fl[entry] = init, fl[entry]|fReach
+	for enq(entry); cnt > 0; {
+		b := q[hd]
+		hd, cnt, fl[b] = (hd+1)%n, cnt-1, fl[b]&^fQ
+		if vis[b] < 255 {
+			vis[b]++
+		}
+		if err := step(b, states[b], emit); err != nil {
+			return nil, err
+		}
+	}
+	return states, nil
+}
+
+// VerifyModule checks structural, SSA, dominator, call-graph, memory, effect, and escape invariants.
+func VerifyModule(module *Module) error {
+	v := verifier{m: module, funcs: map[*Func]bool{}, mem: map[memKey]bool{}, esc: map[escKey]bool{}}
+	if !v.req(module != nil && module.Entry != nil && len(module.Functions) > 0 && module.Functions[0] == module.Entry, "bad entry") {
+		return v.err
+	}
+	for _, p := range module.Proofs {
+		switch p.Rule {
+		case ProofMemoryUnknown, ProofMemoryRegion, ProofMemoryRange, ProofPointerClass:
+			k := memKey{p.Rule, p.Function, p.Position, p.Origin, p.AccessMode, false, MemoryAccess{}}
+			if p.Rule != ProofMemoryUnknown {
+				k.hasAcc, k.acc = p.HasMemoryAccess, p.MemoryAccess
+			}
+			v.mem[k] = true
+		case ProofEscapeAnalysis:
+			v.esc[escKey{p.Function, p.Subject, p.Reason, p.Position, p.Origin}] = true
+		}
+	}
+	for _, fn := range module.Functions {
+		if !v.req(fn != nil && !v.funcs[fn], "nil or dup func") {
+			return v.err
+		}
+		v.funcs[fn] = true
+		if v.funcIR(fn); v.err != nil {
+			return v.err
+		}
+	}
+	v.callEdges()
+	return v.err
+}
+
+// Verify runs lightweight SSA dominance and CFG checks across m.
 func (m *Module) Verify() error {
 	if m == nil {
 		return diag.Errorf("ruraq: nil ModuleIR")
 	}
-	var errs []error
+	errs := make([]error, 0, len(m.Functions))
 	for _, fn := range m.Functions {
-		if err := fn.Verify(); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, fn.Verify())
 	}
 	return errors.Join(errs...)
 }
 
-// Verify runs lightweight SSA dominance and CFG consistency checks on fn.
+// Verify runs lightweight SSA dominance and CFG checks on fn.
 func (fn *Func) Verify() error {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return nil
 	}
 	var errs []error
-	defBlock := make(map[ValueID]*Block, len(fn.Values))
+	add := func(f string, a ...any) { errs = append(errs, diag.Errorf(f, a...)) }
+	def := make([]*Block, len(fn.Values))
 	for _, v := range fn.Values {
-		if v != nil && v.Def != nil {
-			defBlock[v.ID] = v.Def.Block
+		if v != nil && v.Def != nil && int(v.ID) < len(def) {
+			def[v.ID] = v.Def.Block
 		}
 	}
-
-	for idx, blk := range fn.Blocks {
-		if blk.Function != fn || blk.Index != idx {
-			errs = append(errs, diag.Errorf("%s: block[%d] metadata mismatch", fn.Name, idx))
+	for i, b := range fn.Blocks {
+		if b.Function != fn || b.Index != i {
+			add("%s: b%d meta", fn.Name, i)
 		}
-		for _, succ := range blk.Successors {
-			if !slices.Contains(succ.Predecessors, blk) {
-				errs = append(errs, diag.Errorf("%s: block %d -> %d missing predecessor back-edge", fn.Name, blk.Index, succ.Index))
-			}
+		if slices.ContainsFunc(b.Successors, func(s *Block) bool { return !slices.Contains(s.Predecessors, b) }) {
+			add("%s: b%d pred", fn.Name, b.Index)
 		}
-		seenNonPhi := false
-		for _, inst := range blk.Instructions {
-			if inst.Block != blk {
-				errs = append(errs, diag.Errorf("%s: inst %d block pointer mismatch", fn.Name, inst.ID))
+		nonPhi := false
+		for _, in := range b.Instructions {
+			if in.Block != b {
+				add("%s: i%d blk", fn.Name, in.ID)
 			}
-			if inst.Operation == OpPhi {
-				if seenNonPhi {
-					errs = append(errs, diag.Errorf("%s: block %d has Phi after non-Phi instruction", fn.Name, blk.Index))
-				}
-				if len(inst.PhiEdges) != len(blk.Predecessors) {
-					errs = append(errs, diag.Errorf("%s: block %d Phi has %d edges, want %d predecessors", fn.Name, blk.Index, len(inst.PhiEdges), len(blk.Predecessors)))
+			if in.Operation == OpPhi {
+				if nonPhi || len(in.PhiEdges) != len(b.Predecessors) {
+					add("%s: b%d phi", fn.Name, b.Index)
 				}
 				continue
 			}
-			seenNonPhi = true
-			for _, arg := range inst.Args {
-				if defBlk := defBlock[arg]; defBlk != nil && !defBlk.Dominates(blk) {
-					errs = append(errs, diag.Errorf("%s: value %d in block %d does not dominate use in block %d", fn.Name, arg, defBlk.Index, blk.Index))
-				}
+			nonPhi = true
+			if slices.ContainsFunc(in.Args, func(a ValueID) bool { return int(a) < len(def) && def[a] != nil && !def[a].Dominates(b) }) {
+				add("%s: b%d dom", fn.Name, b.Index)
 			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-type moduleProofIndex struct {
-	memory  map[memoryProofKey]struct{}
-	escapes map[escapeProofKey]struct{}
+type memKey struct {
+	rule   ProofKind
+	fn     string
+	pos    token.Pos
+	origin *Value
+	mode   MemoryAccessMode
+	hasAcc bool
+	acc    MemoryAccess
 }
 
-type memoryProofKey struct {
-	rule       ProofKind
-	function   string
-	position   token.Pos
-	origin     *Value
-	accessMode MemoryAccessMode
-	hasAccess  bool
-	access     MemoryAccess
+type escKey struct {
+	fn, subj, reason string
+	pos              token.Pos
+	origin           *Value
 }
 
-type escapeProofKey struct {
-	function string
-	position token.Pos
-	origin   *Value
-	subject  string
-	reason   string
+type verifier struct {
+	m      *Module
+	fn     *Func
+	funcs  map[*Func]bool
+	mem    map[memKey]bool
+	esc    map[escKey]bool
+	blocks map[*Block]bool
+	ord    map[*Inst]int
+	fnName string
+	res    RegionResolver
+	err    error
 }
 
-func indexModuleProofs(proofs []ProofWitness) moduleProofIndex {
-	index := moduleProofIndex{
-		memory:  make(map[memoryProofKey]struct{}, len(proofs)),
-		escapes: make(map[escapeProofKey]struct{}),
+func (v *verifier) req(ok bool, msg string) bool {
+	if !ok && v.err == nil {
+		v.err = diag.Errorf("ruraq: compiler IR invariant failed: %s", msg)
 	}
-	for _, proof := range proofs {
-		switch proof.Rule {
-		case ProofMemoryUnknown:
-			index.memory[memoryProofKey{
-				rule: proof.Rule, function: proof.Function, position: proof.Position,
-				origin: proof.Origin, accessMode: proof.AccessMode,
-			}] = struct{}{}
-		case ProofMemoryRegion, ProofMemoryRange, ProofPointerClass:
-			index.memory[memoryProofKey{
-				rule: proof.Rule, function: proof.Function, position: proof.Position,
-				origin: proof.Origin, accessMode: proof.AccessMode,
-				hasAccess: proof.HasMemoryAccess, access: proof.MemoryAccess,
-			}] = struct{}{}
-		case ProofEscapeAnalysis:
-			index.escapes[escapeProofKey{
-				function: proof.Function, position: proof.Position, origin: proof.Origin,
-				subject: proof.Subject, reason: proof.Reason,
-			}] = struct{}{}
-		}
-	}
-	return index
+	return v.err == nil
 }
 
-func isCallOp(operation Op) bool {
-	return operation == OpCall || operation == OpGo || operation == OpDefer
-}
-
-func containsInst(instructions []*Inst, target *Inst) bool {
-	return slices.Contains(instructions, target)
-}
-
-func containsBlock(blocks []*Block, candidate *Block) bool {
-	return slices.Contains(blocks, candidate)
-}
-
-func verifyFunctionEscapeProofs(module *Module, function *Func, proofs moduleProofIndex) error {
-	if len(module.EscapeSummaries) == 0 {
-		return nil
-	}
-	summary, ok := module.EscapeSummaries[function]
-	if !ok {
-		return rejectIR("function is missing its escape summary")
-	}
-	for index := range summary.Parameters {
-		if index < 0 || index >= len(function.Params) {
-			return rejectIR("escape summary refers to a nonexistent parameter")
-		}
-	}
-	for index := range summary.Captures {
-		if index < 0 || index >= len(function.FreeVars) {
-			return rejectIR("escape summary refers to a nonexistent closure capture")
-		}
-	}
-	for region := range summary.Regions {
-		found := false
-		for fact := range summary.Facts {
-			if fact.Region == region {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return rejectIR("escape region has no source-value provenance")
-		}
-	}
-	for index := range summary.Parameters {
-		if !escapeSummaryHasFormalFact(summary, RegionBorrowed, index) {
-			return rejectIR("escaped parameter has no source-value provenance")
-		}
-	}
-	for index := range summary.Captures {
-		if !escapeSummaryHasFormalFact(summary, RegionCaptured, index) {
-			return rejectIR("escaped closure capture has no source-value provenance")
-		}
-	}
-	for fact := range summary.Facts {
-		origin := "<unknown>"
-		if fact.Origin != nil {
-			origin = fact.Origin.String()
-		}
-		subject := fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", origin, MemoryRegionOwnerName(fact.Region))
-		_, found := proofs.escapes[escapeProofKey{
-			function: function.QualifiedName(), position: fact.Position, origin: fact.Origin,
-			subject: subject, reason: fact.Reason,
-		}]
-		if !found || fact.Origin == nil {
-			return rejectIR("escape fact lacks a source-located lifetime witness")
-		}
-	}
-	return nil
-}
-
-func escapeSummaryHasFormalFact(summary EscapeSummary, kind RegionKind, index int) bool {
-	for fact := range summary.Facts {
-		if fact.Region.Kind != kind {
-			continue
-		}
-		if kind == RegionBorrowed && fact.Region.ParameterIndex == index || kind == RegionCaptured && fact.Region.CaptureIndex == index {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyFunction(module *Module, function *Func, moduleFunctions map[*Func]struct{}, proofs moduleProofIndex) error {
-	blocks := make(map[*Block]struct{}, len(function.Blocks))
-	for index, block := range function.Blocks {
-		if block == nil || block.Index != index || block.Function != function {
-			return rejectIR("function block order or identity is invalid")
-		}
-		if _, exists := blocks[block]; exists {
-			return rejectIR("function contains a duplicate basic block")
-		}
-		blocks[block] = struct{}{}
-		for _, instruction := range block.Instructions {
-			if instruction == nil || instruction.Block != block {
-				return rejectIR("IR instruction order or parent block is invalid")
-			}
-			if err := verifyInstructionMemoryAnnotations(module, function, instruction); err != nil {
-				return err
-			}
-			for _, operandID := range instruction.Args {
-				if operandID == NoValue {
-					continue
-				}
-				operand := function.Value(operandID)
-				if operand == nil || operand.Type == nil {
-					return rejectIR("instruction has a nil or untyped operand")
-				}
-			}
-			if err := verifyMemoryRefs(instruction.Reads); err != nil {
-				return err
-			}
-			if err := verifyMemoryRefs(instruction.Writes); err != nil {
-				return err
-			}
-			if err := verifyMemoryRefProofs(proofs, function, instruction, instruction.Reads, MemoryRead); err != nil {
-				return err
-			}
-			if err := verifyMemoryRefProofs(proofs, function, instruction, instruction.Writes, MemoryWrite); err != nil {
-				return err
-			}
-		}
-	}
-	for _, block := range function.Blocks {
-		for _, instruction := range block.Instructions {
-			switch instruction.Operation {
-			case OpIf:
-				if len(instruction.Targets) != 2 ||
-					!(len(block.Successors) == 2 && instruction.Targets[0] == block.Successors[0] && instruction.Targets[1] == block.Successors[1]) &&
-						!(len(block.Successors) == 1 && instruction.Targets[0] == block.Successors[0] && instruction.Targets[1] == block.Successors[0]) {
-					return rejectIR("if instruction targets do not match its two CFG successors")
-				}
-			case OpJump:
-				if len(instruction.Targets) != 1 || len(block.Successors) != 1 || instruction.Targets[0] != block.Successors[0] {
-					return rejectIR("jump instruction target does not match its CFG successor")
-				}
-			default:
-				if len(instruction.Targets) != 0 {
-					return rejectIR("non-branch instruction contains control-flow targets")
-				}
-			}
-		}
-		for _, successor := range block.Successors {
-			if _, exists := blocks[successor]; successor == nil || !exists || successor.Function != function || !containsBlock(successor.Predecessors, block) {
-				return rejectIR("CFG successor and predecessor lists disagree")
-			}
-		}
-		for _, predecessor := range block.Predecessors {
-			if _, exists := blocks[predecessor]; predecessor == nil || !exists || predecessor.Function != function || !containsBlock(predecessor.Successors, block) {
-				return rejectIR("CFG predecessor and successor lists disagree")
-			}
-		}
-	}
-	for _, edge := range function.Calls {
-		if edge == nil {
-			return rejectIR("function contains a nil call edge")
-		}
-		if edge.Caller != function {
-			return rejectIR("function call edge has a different caller")
-		}
-		if edge.Callee != nil {
-			if _, ok := moduleFunctions[edge.Callee]; !ok {
-				return rejectIR("call edge target is outside the reachable function set")
-			}
-		}
-		for _, id := range edge.Arguments {
-			if function.Value(id) == nil {
-				return rejectIR("call edge argument refers outside its caller")
-			}
-		}
-		for _, id := range edge.Captures {
-			if function.Value(id) == nil {
-				return rejectIR("call edge capture refers outside its caller")
-			}
-		}
-	}
-	return nil
-}
-
-func verifyFunctionSealed(function *Func) error {
-	if function == nil || len(function.Values) == 0 || function.Values[0] != nil {
-		return rejectIR("function value table must reserve ValueID 0 for NoValue")
-	}
-	blocks := make(map[*Block]struct{}, len(function.Blocks))
-	instructionOrder := make(map[*Inst]int)
-	for _, block := range function.Blocks {
-		if block == nil || block.Function != function {
-			return rejectIR("block has no owning function")
-		}
-		blocks[block] = struct{}{}
-		for index, instruction := range block.Instructions {
-			if instruction == nil || instruction.Block != block {
-				return rejectIR("instruction has no owning block")
-			}
-			if _, duplicate := instructionOrder[instruction]; duplicate {
-				return rejectIR("instruction appears in multiple block positions")
-			}
-			instructionOrder[instruction] = index
-		}
-	}
-	for index, value := range function.Values {
-		if index == 0 {
-			continue
-		}
-		if value == nil || value.Function != function || value.ID != ValueID(index) || value.Kind == ValInvalid {
-			return rejectIR("function value table has an invalid or non-dense ValueID")
-		}
-		if value.Kind == ValInstr {
-			if value.Def == nil || value.Def.ID != value.ID || value.Def.Block == nil || value.Def.Block.Function != function {
-				return rejectIR("instruction value has no matching definition")
-			}
-			if _, present := instructionOrder[value.Def]; !present {
-				return rejectIR("instruction value definition is absent from its block")
-			}
-		} else if value.Def != nil {
-			return rejectIR("non-instruction value has an instruction definition")
-		}
-		switch value.Kind {
-		case ValParam:
-			if value.Index < 0 || value.Index >= len(function.Params) || function.Params[value.Index] != value.ID {
-				return rejectIR("parameter value has an invalid function index")
-			}
-		case ValFreeVar:
-			if value.Index < 0 || value.Index >= len(function.FreeVars) || function.FreeVars[value.Index] != value.ID {
-				return rejectIR("free variable value has an invalid function index")
-			}
-		case ValConst:
-			if value.Type == nil {
-				return rejectIR("constant value has no Go type")
-			}
-		case ValGlobal:
-			if value.Global == nil {
-				return rejectIR("global value has no global descriptor")
-			}
-		case ValFunc:
-			if value.Callee == nil && value.ExtFunc == nil {
-				return rejectIR("function value has no function descriptor")
-			}
-		}
-		seenUsers := make(map[*Inst]struct{}, len(value.Users))
-		for _, user := range value.Users {
-			if user == nil || user.Block == nil || user.Block.Function != function {
-				return rejectIR("value use refers outside its owning function")
-			}
-			if _, duplicate := seenUsers[user]; duplicate {
-				return rejectIR("value use list contains a duplicate instruction")
-			}
-			seenUsers[user] = struct{}{}
-			if !slices.Contains(user.Args, value.ID) {
-				return rejectIR("value user edge is not represented by an instruction argument")
-			}
-		}
-	}
-	for _, block := range function.Blocks {
-		if block == nil || block.Function != function {
-			return rejectIR("block has no owning function")
-		}
-		for _, instruction := range block.Instructions {
-			if instruction == nil || instruction.Operation == OpUnknown {
-				return rejectIR("instruction is missing a supported operation")
-			}
-			if instruction.ID != NoValue {
-				value := function.Value(instruction.ID)
-				if value == nil || value.Def != instruction || !SameType(value.Type, instruction.Type) {
-					return rejectIR("instruction result ID does not match its value definition")
-				}
-			}
-			for _, arg := range instruction.Args {
-				if arg == NoValue {
-					continue
-				}
-				value := function.Value(arg)
-				if value == nil {
-					return rejectIR("instruction argument refers to an unknown ValueID")
-				}
-				if !slices.Contains(value.Users, instruction) {
-					return rejectIR("instruction argument has no matching value user edge")
-				}
-			}
-			if instruction.Operation != OpPhi {
-				for _, arg := range instruction.Args {
-					if arg == NoValue {
-						continue
-					}
-					if !valueAvailableAtInstruction(function.Value(arg), instruction, instructionOrder) {
-						return rejectIR("instruction operand is not defined along every path to its use")
-					}
-				}
-			}
-			if instruction.Operation == OpPhi {
-				if len(instruction.PhiEdges) != len(block.Predecessors) {
-					return rejectIR("phi edge count differs from block predecessor count")
-				}
-				if len(instruction.Args) != len(instruction.PhiEdges) {
-					return rejectIR("phi operand count differs from its incoming edge count")
-				}
-				for index, edge := range instruction.PhiEdges {
-					value := function.Value(edge.Value)
-					if edge.Pred != block.Predecessors[index] || value == nil || instruction.Args[index] != edge.Value {
-						return rejectIR("phi edge does not match its predecessor or value")
-					}
-					if !SameType(value.Type, instruction.Type) || !valueAvailableAtBlockEnd(value, edge.Pred, instructionOrder) {
-						return rejectIR("phi operand has an incompatible type or is unavailable on its incoming edge")
-					}
-				}
-			}
-			for _, target := range instruction.Targets {
-				if target == nil || target.Function != function || !containsBlock(block.Successors, target) {
-					return rejectIR("control-flow target is not a successor of its block")
-				}
-			}
-		}
-	}
-	domPreorder := function.DomPreorder()
-	if len(domPreorder) != len(function.Blocks) {
-		return rejectIR("dominator tree does not cover every function block")
-	}
-	if len(function.Blocks) != 0 && domPreorder[0] != function.Blocks[0] {
-		return rejectIR("dominator preorder does not start at the entry block")
-	}
-	preorderBlocks := make(map[*Block]struct{}, len(domPreorder))
-	domineeParents := make(map[*Block]int, len(function.Blocks))
-	preIntervals := make(map[int]*Block, len(function.Blocks))
-	postIntervals := make(map[int]*Block, len(function.Blocks))
-	for _, block := range domPreorder {
-		if _, exists := blocks[block]; !exists {
-			return rejectIR("dominator preorder contains a block outside its function")
-		}
-		if _, duplicate := preorderBlocks[block]; duplicate {
-			return rejectIR("dominator preorder contains a duplicate block")
-		}
-		preorderBlocks[block] = struct{}{}
-	}
-	if len(function.Blocks) != 0 && function.Blocks[0].Idom != nil {
-		return rejectIR("entry block has an immediate dominator")
-	}
-	for index, block := range function.Blocks {
-		if block.domPre <= 0 || block.domPost <= block.domPre {
-			return rejectIR("dominator interval is invalid")
-		}
-		if previous := preIntervals[block.domPre]; previous != nil && previous != block {
-			return rejectIR("dominator preorder intervals overlap at an entry timestamp")
-		}
-		if previous := postIntervals[block.domPost]; previous != nil && previous != block {
-			return rejectIR("dominator preorder intervals overlap at an exit timestamp")
-		}
-		preIntervals[block.domPre] = block
-		postIntervals[block.domPost] = block
-		if index != 0 && (block.Idom == nil || block.Idom.Function != function || !block.Idom.Dominates(block)) {
-			return rejectIR("non-entry block has no valid immediate dominator")
-		}
-		children := make(map[*Block]struct{}, len(block.Dominees))
-		for _, child := range block.Dominees {
-			if child == nil || child.Function != function || child.Idom != block {
-				return rejectIR("dominator parent and child lists disagree")
-			}
-			if _, duplicate := children[child]; duplicate {
-				return rejectIR("dominator child is listed more than once")
-			}
-			children[child] = struct{}{}
-			if block.domPre >= child.domPre || child.domPost >= block.domPost {
-				return rejectIR("dominator child interval is outside its parent")
-			}
-			domineeParents[child]++
-		}
-		childrenByPreorder := append([]*Block(nil), block.Dominees...)
-		sort.Slice(childrenByPreorder, func(i, j int) bool {
-			return childrenByPreorder[i].domPre < childrenByPreorder[j].domPre
-		})
-		for childIndex := 1; childIndex < len(childrenByPreorder); childIndex++ {
-			if childrenByPreorder[childIndex-1].domPost >= childrenByPreorder[childIndex].domPre {
-				return rejectIR("sibling dominator intervals overlap")
-			}
-		}
-	}
-	for index, block := range function.Blocks {
-		if index == 0 {
-			if domineeCount := domineeParents[block]; domineeCount != 0 {
-				return rejectIR("entry block is listed as a dominator child")
-			}
-		} else if domineeParents[block] != 1 {
-			return rejectIR("non-entry block is not listed exactly once under its immediate dominator")
-		}
-	}
-	return nil
-}
-
-func valueAvailableAtInstruction(value *Value, use *Inst, order map[*Inst]int) bool {
-	if value == nil || use == nil || use.Block == nil || value.Function != use.Block.Function {
-		return false
-	}
-	if value.Kind != ValInstr {
-		return true
-	}
-	definition := value.Def
-	if definition == nil || definition.Block == nil {
-		return false
-	}
-	if definition.Block == use.Block {
-		definitionIndex, defined := order[definition]
-		useIndex, used := order[use]
-		return defined && used && definitionIndex < useIndex
-	}
-	return definition.Block.Dominates(use.Block)
-}
-
-func valueAvailableAtBlockEnd(value *Value, block *Block, order map[*Inst]int) bool {
-	if value == nil || block == nil || value.Function != block.Function {
-		return false
-	}
-	if value.Kind != ValInstr {
-		return true
-	}
-	definition := value.Def
-	if definition == nil || definition.Block == nil {
-		return false
-	}
-	if definition.Block == block {
-		_, defined := order[definition]
-		return defined
-	}
-	return definition.Block.Dominates(block)
-}
-
-func verifyInstructionMemoryAnnotations(module *Module, function *Func, instruction *Inst) error {
-	expectedReads, expectedWrites := InstructionMemoryOperands(instruction)
-	if err := verifyMemoryOperandReferences(module, function, expectedReads, instruction.Reads); err != nil {
-		return &diag.Error{Message: fmt.Sprintf("%v: read annotation for %v", err, instruction), Cause: err}
-	}
-	if err := verifyMemoryOperandReferences(module, function, expectedWrites, instruction.Writes); err != nil {
-		return &diag.Error{Message: fmt.Sprintf("%v: write annotation for %v", err, instruction), Cause: err}
-	}
-	return nil
-}
-
-func verifyMemoryOperandReferences(module *Module, function *Func, values []ValueID, references []MemoryRef) error {
-	if len(values) != len(references) {
-		return rejectIR(fmt.Sprintf("memory instruction has %d IR operands but %d typed region references", len(values), len(references)))
-	}
-	resolver := RegionResolver{Module: module}
-	if function.Source != nil {
-		resolver.Sizes = function.Source.TypesSizes
-	}
-	for index, value := range values {
-		got := references[index]
-		want := resolver.Reference(function, value)
-		if !equalMemoryRef(got, want) {
-			return rejectIR(fmt.Sprintf("memory operand %d lost or fabricated its typed region metadata", index))
-		}
-	}
-	return nil
-}
-
-func equalMemoryRef(left, right MemoryRef) bool {
-	if left.Origin != right.Origin || left.PointerClass != right.PointerClass ||
-		!SameType(left.Type, right.Type) || !SameType(left.ValueType, right.ValueType) ||
-		left.Size != right.Size || left.Range != right.Range || left.Alignment != right.Alignment ||
-		left.Lifetime != right.Lifetime || left.Mutable != right.Mutable || left.Nullable != right.Nullable ||
-		left.Unknown != right.Unknown || len(left.Regions) != len(right.Regions) {
-		return false
-	}
-	for index := range left.Regions {
-		if left.Regions[index] != right.Regions[index] {
+func (v *verifier) has(k memKey, rules ...ProofKind) bool {
+	for _, r := range rules {
+		if k.rule = r; !v.mem[k] {
 			return false
 		}
 	}
 	return true
 }
 
-func verifyMemoryRefProofs(proofs moduleProofIndex, function *Func, instruction *Inst, refs []MemoryRef, mode MemoryAccessMode) error {
-	functionName := function.QualifiedName()
-	for _, ref := range refs {
-		origin := MemoryRefOriginValue(ref)
-		if ref.Unknown || len(ref.Regions) == 0 {
-			_, found := proofs.memory[memoryProofKey{
-				rule: ProofMemoryUnknown, function: functionName, position: instruction.Position,
-				origin: origin, accessMode: mode,
-			}]
-			if !found {
-				return rejectIR("unknown memory reference has no explicit conservative-alias witness")
+func (v *verifier) callEdges() {
+	modE, fnE := map[*CallEdge]int{}, map[*CallEdge]int{}
+	for _, e := range v.m.CallEdges {
+		if !v.req(e != nil, "nil call") {
+			return
+		}
+		modE[e]++
+	}
+	for _, fn := range v.m.Functions {
+		for _, e := range fn.Calls {
+			if !v.req(e != nil && e.Caller == fn, "bad call") {
+				return
 			}
+			fnE[e]++
+		}
+	}
+	for _, e := range v.m.CallEdges {
+		c, cs, fp := e.Caller, e.CallSite, e.FunctionParameter
+		badArg := func(id ValueID) bool { return c.Value(id) == nil }
+		v.req(cs != nil && modE[e] == 1 && fnE[e] == 1 && v.funcs[c] &&
+			(e.Callee == nil && e.External || e.Callee != nil && v.funcs[e.Callee] && !e.External) &&
+			cs.Block != nil && cs.Block.Function == c && IsCallOperation(cs.Operation) && slices.Contains(cs.Block.Instructions, cs) &&
+			(fp == nil || fp.Function == c && fp.Kind == ValParam) &&
+			!slices.ContainsFunc(e.Arguments, badArg) && !slices.ContainsFunc(e.Captures, badArg), "bad call")
+	}
+	v.req(len(fnE) == len(modE), "missing call")
+}
+
+func (v *verifier) funcIR(fn *Func) {
+	if !v.req(len(fn.Values) > 0 && fn.Values[0] == nil, "no ValueID 0") {
+		return
+	}
+	v.fn, v.fnName, v.res = fn, fn.QualifiedName(), RegionResolver{Module: v.m}
+	if fn.Source != nil {
+		v.res.Sizes = fn.Source.TypesSizes
+	}
+	v.blocks, v.ord = map[*Block]bool{}, map[*Inst]int{}
+	for i, b := range fn.Blocks {
+		if !v.req(b != nil && !v.blocks[b] && b.Index == i && b.Function == fn, "bad blk") {
+			return
+		}
+		v.blocks[b] = true
+		for j, in := range b.Instructions {
+			_, dup := v.ord[in]
+			if !v.req(!dup && in != nil && in.Block == b && in.Operation != OpUnknown, "bad inst") {
+				return
+			}
+			v.ord[in] = j
+			wR, wW := InstructionMemoryOperands(in)
+			v.memRefs(in, wR, in.Reads, MemoryRead)
+			v.memRefs(in, wW, in.Writes, MemoryWrite)
+		}
+	}
+	for i, val := range fn.Values[1:] {
+		id := ValueID(i + 1)
+		if !v.req(val != nil && val.Function == fn && val.ID == id, "bad id") {
+			return
+		}
+		d, idx := val.Def, val.Index
+		bad := val.Kind != ValInstr && d != nil
+		switch val.Kind {
+		case ValInstr:
+			_, ok := v.ord[d]
+			bad = !ok || d.ID != id
+		case ValParam:
+			bad = bad || idx < 0 || idx >= len(fn.Params) || fn.Params[idx] != id
+		case ValFreeVar:
+			bad = bad || idx < 0 || idx >= len(fn.FreeVars) || fn.FreeVars[idx] != id
+		case ValConst:
+			bad = bad || val.Type == nil
+		case ValGlobal:
+			bad = bad || val.Global == nil
+		case ValFunc:
+			bad = bad || val.Callee == nil && val.ExtFunc == nil
+		case ValInvalid:
+			bad = true
+		}
+		v.req(!bad, "bad val")
+		seenU := map[*Inst]bool{}
+		for _, u := range val.Users {
+			v.req(!seenU[u] && u != nil && v.blocks[u.Block] && slices.Contains(u.Args, id), "bad user")
+			seenU[u] = true
+		}
+	}
+	for _, b := range fn.Blocks {
+		v.req(!slices.ContainsFunc(b.Successors, func(s *Block) bool { return !v.blocks[s] || !slices.Contains(s.Predecessors, b) }) &&
+			!slices.ContainsFunc(b.Predecessors, func(p *Block) bool { return !v.blocks[p] || !slices.Contains(p.Successors, b) }), "bad CFG")
+		for _, in := range b.Instructions {
+			v.instSSA(b, in)
+		}
+	}
+	v.dom()
+	for i, accs := range [2]map[MemoryAccess]struct{}{fn.Effects.ReadAccesses, fn.Effects.WriteAccesses} {
+		k := memKey{fn: v.fnName, pos: fn.Pos, mode: MemoryRead + MemoryAccessMode(i), hasAcc: true}
+		for acc := range accs {
+			k.origin, k.acc = MemoryRegionOwnerValue(acc.Region), acc
+			v.req(v.has(k, ProofMemoryRegion, ProofMemoryRange), "effect witness")
+		}
+	}
+	v.escapes()
+}
+
+func (v *verifier) instSSA(b *Block, in *Inst) {
+	fn := v.fn
+	if in.ID != NoValue {
+		val := fn.Value(in.ID)
+		v.req(val != nil && val.Def == in && SameType(val.Type, in.Type), "bad res")
+	}
+	for _, a := range in.Args {
+		if a != NoValue {
+			val := fn.Value(a)
+			v.req(val != nil && val.Type != nil && slices.Contains(val.Users, in) && (in.Operation == OpPhi || v.avail(val, b, in)), "bad arg")
+		}
+	}
+	s, t := b.Successors, in.Targets
+	switch in.Operation {
+	case OpPhi:
+		if !v.req(len(in.PhiEdges) == len(b.Predecessors) && len(in.Args) == len(in.PhiEdges) && len(t) == 0, "bad phi") {
+			return
+		}
+		for i, e := range in.PhiEdges {
+			val := fn.Value(e.Value)
+			v.req(e.Pred == b.Predecessors[i] && val != nil && in.Args[i] == e.Value && SameType(val.Type, in.Type) && v.avail(val, e.Pred, nil), "bad phi")
+		}
+	case OpIf:
+		v.req(len(t) == 2 && (len(s) == 2 && t[0] == s[0] && t[1] == s[1] || len(s) == 1 && t[0] == s[0] && t[1] == s[0]), "bad if")
+	case OpJump:
+		v.req(len(t) == 1 && len(s) == 1 && t[0] == s[0], "bad jump")
+	default:
+		v.req(len(t) == 0, "bad tgts")
+	}
+}
+
+func (v *verifier) dom() {
+	fn, blks := v.fn, v.blocks
+	dp := fn.DomPreorder()
+	if !v.req(len(dp) == len(fn.Blocks) && (len(fn.Blocks) == 0 || dp[0] == fn.Blocks[0] && fn.Blocks[0].Idom == nil) &&
+		!slices.ContainsFunc(dp, func(b *Block) bool { return !blks[b] }), "bad dom") {
+		return
+	}
+	par, pre, post := make([]int, len(fn.Blocks)), map[int]bool{}, map[int]bool{}
+	for i, b := range fn.Blocks {
+		if !v.req(b.domPre > 0 && b.domPost > b.domPre && !pre[b.domPre] && !post[b.domPost] &&
+			(i == 0 || blks[b.Idom] && b.Idom.Dominates(b)), "bad dom") {
+			return
+		}
+		pre[b.domPre], post[b.domPost] = true, true
+		seenC := map[*Block]bool{}
+		for _, c := range b.Dominees {
+			if !v.req(!seenC[c] && blks[c] && c.Idom == b && b.domPre < c.domPre && c.domPost < b.domPost, "bad dom") {
+				return
+			}
+			seenC[c] = true
+			par[c.Index]++
+		}
+		if len(b.Dominees) > 1 {
+			s := slices.Clone(b.Dominees)
+			slices.SortFunc(s, func(x, y *Block) int { return cmp.Compare(x.domPre, y.domPre) })
+			for j := 1; j < len(s); j++ {
+				v.req(s[j-1].domPost < s[j].domPre, "bad dom")
+			}
+		}
+	}
+	for i, p := range par {
+		v.req(i == 0 && p == 0 || i != 0 && p == 1, "bad dom")
+	}
+}
+
+func (v *verifier) avail(val *Value, b *Block, use *Inst) bool {
+	if val == nil || b == nil || val.Function != b.Function {
+		return false
+	}
+	if val.Kind != ValInstr {
+		return true
+	}
+	d := val.Def
+	if d == nil || d.Block == nil {
+		return false
+	}
+	if d.Block != b {
+		return d.Block.Dominates(b)
+	}
+	di, ok := v.ord[d]
+	return ok && (use == nil || di < v.ord[use])
+}
+
+func (v *verifier) memRefs(in *Inst, want []ValueID, refs []MemoryRef, mode MemoryAccessMode) {
+	if !v.req(len(want) == len(refs), "mem count") {
+		return
+	}
+	for i, id := range want {
+		l, r := refs[i], v.res.Reference(v.fn, id)
+		pc, vt, regs := l.PointerClass, l.ValueType, l.Regions
+		if !v.req(l.Origin == r.Origin && pc == r.PointerClass && SameType(l.Type, r.Type) && SameType(vt, r.ValueType) &&
+			l.Size == r.Size && l.Range == r.Range && l.Alignment == r.Alignment && l.Lifetime == r.Lifetime &&
+			l.Mutable == r.Mutable && l.Nullable == r.Nullable && l.Unknown == r.Unknown && slices.Equal(regs, r.Regions) &&
+			l.Size >= 0 && l.Alignment >= 0 && (!l.Range.SizeKnown || l.Range.Size >= 0) &&
+			(!l.Unknown || len(regs) == 0) && (!l.Mutable || len(regs) > 0) &&
+			(pc != isa.VerifierScalar || !IsPointerType(vt) && !IsSliceType(vt) && !IsStringType(vt)), "bad mem") {
+			return
+		}
+		k := memKey{fn: v.fnName, pos: in.Position, origin: MemoryRefOriginValue(l), mode: mode}
+		if l.Unknown || len(regs) == 0 {
+			v.req(v.has(k, ProofMemoryUnknown), "mem witness")
 			continue
 		}
-		for _, region := range ref.Regions {
-			access := MemoryAccess{Region: region, Range: ref.Range}
-			for _, rule := range []ProofKind{ProofMemoryRegion, ProofMemoryRange} {
-				_, found := proofs.memory[memoryProofKey{
-					rule: rule, function: functionName, position: instruction.Position,
-					origin: origin, accessMode: mode, hasAccess: true, access: access,
-				}]
-				if !found {
-					return rejectIR("memory reference lacks its region or range witness")
-				}
-			}
-			if ref.PointerClass != isa.VerifierScalar && ref.PointerClass != isa.VerifierUnknownPointer {
-				_, found := proofs.memory[memoryProofKey{
-					rule: ProofPointerClass, function: functionName, position: instruction.Position,
-					origin: origin, accessMode: mode, hasAccess: true, access: access,
-				}]
-				if !found {
-					return rejectIR("memory reference lacks its pointer-class witness")
-				}
-			}
+		k.hasAcc = true
+		for _, reg := range regs {
+			v.req(reg.Kind != RegionUnknown && (reg.Owner != nil || reg.Global != nil), "bad region")
+			k.acc = MemoryAccess{Region: reg, Range: l.Range}
+			v.req(v.has(k, ProofMemoryRegion, ProofMemoryRange) &&
+				(pc == isa.VerifierScalar || pc == isa.VerifierUnknownPointer || v.has(k, ProofPointerClass)), "mem witness")
 		}
 	}
-	return nil
 }
 
-func verifyFunctionEffectProofs(function *Func, proofs moduleProofIndex) error {
-	functionName := function.QualifiedName()
-	for _, effects := range []struct {
-		mode     MemoryAccessMode
-		accesses map[MemoryAccess]struct{}
-	}{
-		{mode: MemoryRead, accesses: function.Effects.ReadAccesses},
-		{mode: MemoryWrite, accesses: function.Effects.WriteAccesses},
-	} {
-		for access := range effects.accesses {
-			for _, rule := range []ProofKind{ProofMemoryRegion, ProofMemoryRange} {
-				_, found := proofs.memory[memoryProofKey{
-					rule: rule, function: functionName, position: function.Pos,
-					origin: MemoryRegionOwnerValue(access.Region), accessMode: effects.mode,
-					hasAccess: true, access: access,
-				}]
-				if !found {
-					return rejectIR("function effect lacks its region or range witness")
-				}
-			}
-		}
+func (v *verifier) escapes() {
+	if len(v.m.EscapeSummaries) == 0 {
+		return
 	}
-	return nil
-}
-
-func verifyMemoryRefs(refs []MemoryRef) error {
-	for _, ref := range refs {
-		if ref.Size < 0 {
-			return rejectIR("memory reference has a negative access size")
-		}
-		if ref.Alignment < 0 {
-			return rejectIR("memory reference has a negative alignment")
-		}
-		if ref.Range.SizeKnown && ref.Range.Size < 0 {
-			return rejectIR("memory reference has a negative byte range")
-		}
-		if ref.Unknown && len(ref.Regions) != 0 {
-			return rejectIR("memory reference is both unknown and given a closed region set")
-		}
-		if ref.ValueType != nil {
-			_, isPointer := types.Unalias(ref.ValueType).Underlying().(*types.Pointer)
-			_, isSlice := types.Unalias(ref.ValueType).Underlying().(*types.Slice)
-			basic, isBasic := types.Unalias(ref.ValueType).Underlying().(*types.Basic)
-			isString := isBasic && basic.Kind() == types.String
-			if (isPointer || isSlice || isString) && ref.PointerClass == isa.VerifierScalar {
-				return rejectIR("pointer-typed memory reference lost its verifier pointer class")
-			}
-		}
-		if ref.Mutable && len(ref.Regions) == 0 {
-			return rejectIR("unknown memory reference is marked mutable")
-		}
-		for _, region := range ref.Regions {
-			if region.Kind == RegionUnknown || region.Owner == nil && region.Global == nil {
-				return rejectIR("memory region has no stable SSA identity")
-			}
-		}
+	fn := v.fn
+	s, ok := v.m.EscapeSummaries[fn]
+	if !v.req(ok, "no escape") {
+		return
 	}
-	return nil
+	seenR, seenP, seenC := map[MemoryRegion]bool{}, map[int]bool{}, map[int]bool{}
+	for f := range s.Facts {
+		if !v.req(f.Origin != nil, "lifetime witness") {
+			return
+		}
+		rg := f.Region
+		seenR[rg] = true
+		if rg.Kind == RegionBorrowed {
+			seenP[rg.ParameterIndex] = true
+		} else if rg.Kind == RegionCaptured {
+			seenC[rg.CaptureIndex] = true
+		}
+		v.req(v.esc[escKey{v.fnName, fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", f.Origin, MemoryRegionOwnerName(rg)), f.Reason, f.Position, f.Origin}], "lifetime witness")
+	}
+	for r := range s.Regions {
+		v.req(seenR[r], "esc region")
+	}
+	for i := range s.Parameters {
+		v.req(i >= 0 && i < len(fn.Params) && seenP[i], "esc param")
+	}
+	for i := range s.Captures {
+		v.req(i >= 0 && i < len(fn.FreeVars) && seenC[i], "esc cap")
+	}
 }
 
-func rejectIR(message string) error {
-	return diag.Errorf("ruraq: compiler IR invariant failed: %s", message)
-}
+// IsCallOperation reports whether op is a direct, deferred, or async call.
+func IsCallOperation(op Op) bool { return op == OpCall || op == OpGo || op == OpDefer }
 
-// IsCallOperation reports whether operation is a direct, deferred, or
-// asynchronous call instruction.
-func IsCallOperation(operation Op) bool {
-	return operation == OpCall || operation == OpGo || operation == OpDefer
-}
-
-// RangeFuncIteratorStopsOnFalse proves that an iterator returns along every
-// path where a yield call returns false. Unsupported boolean transformations,
-// callback reuse, and cyclic false paths are rejected.
+// RangeFuncIteratorStopsOnFalse proves an iterator returns whenever yield returns false.
 func RangeFuncIteratorStopsOnFalse(plan FunctionParameterPlan) bool {
 	if plan.Parameter == nil || plan.Parameter.Function == nil || len(plan.Calls) == 0 {
 		return false
 	}
-	function := plan.Parameter.Function
-	callBlocks := make(map[*Block]bool, len(plan.Calls))
-	for _, call := range plan.Calls {
-		if call == nil || call.Block == nil || !IsBool(call.Type) || call.ID == NoValue {
+	fn, callBlks := plan.Parameter.Function, map[*Block]bool{}
+	for _, c := range plan.Calls {
+		if c == nil || c.Block == nil || !IsBool(c.Type) || c.ID == NoValue {
 			return false
 		}
-		callBlocks[call.Block] = true
+		callBlks[c.Block] = true
 	}
-	for _, call := range plan.Calls {
-		value := function.Value(call.ID)
-		if value == nil || len(value.Users) == 0 {
+	st := map[*Block]uint8{}
+	var allRet func(*Block) bool
+	allRet = func(b *Block) bool {
+		if b == nil || callBlks[b] || st[b] == 1 || len(b.Instructions) == 0 {
 			return false
 		}
-		falseSuccessors := make([]*Block, 0, 1)
-		for _, user := range value.Users {
-			if user == nil {
+		if st[b] == 2 || b.Instructions[len(b.Instructions)-1].Operation == OpReturn {
+			st[b] = 2
+			return true
+		}
+		st[b] = 1
+		if len(b.Successors) == 0 || slices.ContainsFunc(b.Successors, func(s *Block) bool { return !allRet(s) }) {
+			return false
+		}
+		st[b] = 2
+		return true
+	}
+	for _, c := range plan.Calls {
+		v := fn.Value(c.ID)
+		if v == nil || len(v.Users) == 0 {
+			return false
+		}
+		var tgt *Block
+		for _, u := range v.Users {
+			if u == nil || len(u.Args) != 1 || u.Args[0] != c.ID {
 				return false
 			}
-			switch user.Operation {
-			case OpIf:
-				if len(user.Args) == 1 && user.Args[0] == call.ID && len(user.Targets) == 2 {
-					falseSuccessors = append(falseSuccessors, user.Targets[1])
-				} else {
-					return false
-				}
-			case OpUnOp:
-				if user.Token != token.NOT || len(user.Args) != 1 || user.Args[0] != call.ID || user.ID == NoValue {
-					return false
-				}
-				negated := function.Value(user.ID)
-				if negated == nil || len(negated.Users) == 0 {
-					return false
-				}
-				for _, condition := range negated.Users {
-					if condition == nil || condition.Operation != OpIf || len(condition.Args) != 1 ||
-						condition.Args[0] != user.ID || len(condition.Targets) != 2 {
-						return false
-					}
-					falseSuccessors = append(falseSuccessors, condition.Targets[0])
-				}
-			default:
+			if u.Operation == OpIf && len(u.Targets) == 2 && u.Targets[1] != nil && tgt == nil {
+				tgt = u.Targets[1]
+				continue
+			}
+			neg := fn.Value(u.ID)
+			if u.Operation != OpUnOp || u.Token != token.NOT || neg == nil || len(neg.Users) == 0 {
 				return false
+			}
+			for _, k := range neg.Users {
+				if k == nil || k.Operation != OpIf || len(k.Args) != 1 || k.Args[0] != u.ID || len(k.Targets) != 2 || k.Targets[0] == nil || tgt != nil {
+					return false
+				}
+				tgt = k.Targets[0]
 			}
 		}
-		if len(falseSuccessors) != 1 || !allPathsReturnBeforeCallback(falseSuccessors[0], callBlocks, make(map[*Block]bool), make(map[*Block]bool)) {
+		if tgt == nil || !allRet(tgt) {
 			return false
 		}
 	}
 	return true
 }
 
-func allPathsReturnBeforeCallback(block *Block, callbackBlocks, visiting, complete map[*Block]bool) bool {
-	if block == nil || callbackBlocks[block] || visiting[block] {
-		return false
-	}
-	if complete[block] {
-		return true
-	}
-	visiting[block] = true
-	defer delete(visiting, block)
-	if len(block.Instructions) == 0 {
-		return false
-	}
-	if block.Instructions[len(block.Instructions)-1].Operation == OpReturn {
-		complete[block] = true
-		return true
-	}
-	if len(block.Successors) == 0 {
-		return false
-	}
-	for _, successor := range block.Successors {
-		if !allPathsReturnBeforeCallback(successor, callbackBlocks, visiting, complete) {
-			return false
+func forEachInstVal(fn *Func, f func(*Inst, *ValueID)) {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instructions {
+			for i := range in.Args {
+				f(in, &in.Args[i])
+			}
+			for i := range in.PhiEdges {
+				f(in, &in.PhiEdges[i].Value)
+			}
+			if c := in.Call; c != nil {
+				f(in, &c.Value)
+				for i := range c.Args {
+					f(in, &c.Args[i])
+				}
+			}
+			if s := in.Select; s != nil {
+				for i := range s.States {
+					f(in, &s.States[i].Chan)
+					f(in, &s.States[i].Send)
+				}
+			}
 		}
 	}
-	complete[block] = true
-	return true
 }
 
 // ReplaceValueUses rewrites every use of oldID in fn to newID.
@@ -1135,40 +878,11 @@ func ReplaceValueUses(fn *Func, oldID, newID ValueID) {
 	if fn == nil || oldID == NoValue || newID == NoValue || oldID == newID {
 		return
 	}
-	for _, block := range fn.Blocks {
-		for _, inst := range block.Instructions {
-			for i, arg := range inst.Args {
-				if arg == oldID {
-					inst.Args[i] = newID
-				}
-			}
-			for i := range inst.PhiEdges {
-				if inst.PhiEdges[i].Value == oldID {
-					inst.PhiEdges[i].Value = newID
-				}
-			}
-			if inst.Call != nil {
-				if inst.Call.Value == oldID {
-					inst.Call.Value = newID
-				}
-				for i, arg := range inst.Call.Args {
-					if arg == oldID {
-						inst.Call.Args[i] = newID
-					}
-				}
-			}
-			if inst.Select != nil {
-				for i := range inst.Select.States {
-					if inst.Select.States[i].Chan == oldID {
-						inst.Select.States[i].Chan = newID
-					}
-					if inst.Select.States[i].Send == oldID {
-						inst.Select.States[i].Send = newID
-					}
-				}
-			}
+	forEachInstVal(fn, func(_ *Inst, p *ValueID) {
+		if *p == oldID {
+			*p = newID
 		}
-	}
+	})
 }
 
 // RebuildValueUsers recomputes every Value.Users slice in fn from its instructions.
@@ -1181,43 +895,11 @@ func RebuildValueUsers(fn *Func) {
 			v.Users = v.Users[:0]
 		}
 	}
-	addUser := func(id ValueID, inst *Inst) {
-		if id == NoValue {
-			return
+	forEachInstVal(fn, func(inst *Inst, p *ValueID) {
+		if v := fn.Value(*p); v != nil && !slices.Contains(v.Users, inst) {
+			v.Users = append(v.Users, inst)
 		}
-		v := fn.Value(id)
-		if v == nil {
-			return
-		}
-		for _, existing := range v.Users {
-			if existing == inst {
-				return
-			}
-		}
-		v.Users = append(v.Users, inst)
-	}
-	for _, block := range fn.Blocks {
-		for _, inst := range block.Instructions {
-			for _, arg := range inst.Args {
-				addUser(arg, inst)
-			}
-			for _, edge := range inst.PhiEdges {
-				addUser(edge.Value, inst)
-			}
-			if inst.Call != nil {
-				addUser(inst.Call.Value, inst)
-				for _, arg := range inst.Call.Args {
-					addUser(arg, inst)
-				}
-			}
-			if inst.Select != nil {
-				for _, state := range inst.Select.States {
-					addUser(state.Chan, inst)
-					addUser(state.Send, inst)
-				}
-			}
-		}
-	}
+	})
 }
 
 // RemoveCallEdgesForSites deletes call edges whose CallSite is in sites from fn and module.
@@ -1225,24 +907,146 @@ func RemoveCallEdgesForSites(module *Module, fn *Func, sites map[*Inst]bool) {
 	if module == nil || fn == nil || len(sites) == 0 {
 		return
 	}
-	removedEdges := make(map[*CallEdge]bool)
-	keptFn := fn.Calls[:0]
-	for _, edge := range fn.Calls {
-		if edge != nil && sites[edge.CallSite] {
-			removedEdges[edge] = true
+	rem := map[*CallEdge]bool{}
+	fn.Calls = slices.DeleteFunc(fn.Calls, func(e *CallEdge) bool {
+		if e != nil && sites[e.CallSite] {
+			rem[e] = true
+			return true
+		}
+		return false
+	})
+	if len(rem) > 0 {
+		module.CallEdges = slices.DeleteFunc(module.CallEdges, func(e *CallEdge) bool { return rem[e] })
+	}
+}
+
+var opNames = strings.Fields("unknown alloc phi call go defer rundefers store unop binop convert changetype field fieldaddr index indexaddr slice makeslice makemap makechan makeclosure send select lookup mapupdate range next if jump return panic extract changeinterface makeinterface typeassert typeswitch multiconvert slicetoarrayptr")
+
+// String returns the canonical mnemonic for op.
+func (op Op) String() string {
+	if int(op) < len(opNames) {
+		return opNames[op]
+	}
+	return fmt.Sprintf("op(%d)", op)
+}
+
+// FormatModule returns a deterministic representation of m.
+func FormatModule(m *Module) string {
+	if m == nil {
+		return "<nil module>"
+	}
+	out := make([]string, len(m.Functions))
+	for i, fn := range m.Functions {
+		out[i] = FormatFunc(fn)
+	}
+	return strings.Join(out, "\n")
+}
+
+// String formats m using FormatModule.
+func (m *Module) String() string { return FormatModule(m) }
+
+// FormatFunc returns a deterministic representation of fn.
+func FormatFunc(fn *Func) string {
+	if fn == nil {
+		return "<nil func>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "func %s(", fn.QualifiedName())
+	for i, pid := range fn.Params {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if v := fn.Value(pid); v != nil {
+			fmt.Fprintf(&b, "%s %v", v, v.Type)
+		} else {
+			fmt.Fprintf(&b, "v%d", pid)
+		}
+	}
+	b.WriteString(") {\n")
+	for _, bl := range fn.Blocks {
+		if bl == nil {
 			continue
 		}
-		keptFn = append(keptFn, edge)
-	}
-	fn.Calls = keptFn
-	if len(removedEdges) > 0 {
-		keptMod := module.CallEdges[:0]
-		for _, edge := range module.CallEdges {
-			if removedEdges[edge] {
-				continue
+		fmt.Fprintf(&b, "b%d:\n", bl.Index)
+		for _, in := range bl.Instructions {
+			if in != nil {
+				fmt.Fprintf(&b, "  %s\n", formatInst(fn, in))
 			}
-			keptMod = append(keptMod, edge)
 		}
-		module.CallEdges = keptMod
 	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// String formats fn using FormatFunc.
+func (fn *Func) String() string { return FormatFunc(fn) }
+
+// String formats b as its block label.
+func (b *Block) String() string {
+	if b == nil {
+		return "<nil block>"
+	}
+	return fmt.Sprintf("b%d", b.Index)
+}
+
+// String formats in deterministically.
+func (in *Inst) String() string {
+	if in == nil {
+		return "<nil inst>"
+	}
+	if in.Block != nil {
+		return formatInst(in.Block.Function, in)
+	}
+	return formatInst(nil, in)
+}
+
+func blkRef(b *Block) string {
+	if b == nil {
+		return "<nil>"
+	}
+	return b.String()
+}
+
+func formatInst(fn *Func, in *Inst) string {
+	var b strings.Builder
+	if in.ID != NoValue {
+		fmt.Fprintf(&b, "%s = ", valRef(fn, in.ID))
+	}
+	b.WriteString(in.Operation.String())
+	if in.Token != 0 {
+		fmt.Fprintf(&b, " %s", in.Token)
+	}
+	sep := func(i int, p string) {
+		if i == 0 {
+			b.WriteString(p)
+		} else {
+			b.WriteString(", ")
+		}
+	}
+	if in.Operation == OpPhi && len(in.PhiEdges) > 0 {
+		for i, e := range in.PhiEdges {
+			sep(i, " ")
+			fmt.Fprintf(&b, "[%s: %s]", blkRef(e.Pred), valRef(fn, e.Value))
+		}
+	} else {
+		for i, a := range in.Args {
+			sep(i, " ")
+			b.WriteString(valRef(fn, a))
+		}
+	}
+	for i, t := range in.Targets {
+		sep(i, " -> ")
+		b.WriteString(blkRef(t))
+	}
+	return b.String()
+}
+
+func valRef(fn *Func, id ValueID) string {
+	if id == NoValue {
+		return "_"
+	}
+	if v := fn.Value(id); v != nil {
+		return v.String()
+	}
+	return fmt.Sprintf("v%d", id)
 }
