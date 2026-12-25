@@ -1,0 +1,51 @@
+Exported vs unexported .rodata variable folding fixtures.
+
+-- dep/dep.go --
+package dep
+
+var DepLimit uint32 = 32
+-- app/app.go --
+package app
+
+import "example.com/dep"
+
+var MaxBurst uint32 = 32
+var EnableDebug bool = false
+var defaultLimit uint32 = 32
+
+const DefaultConst uint32 = 32
+
+func CheckExportedScalar() uint32 {
+	if MaxBurst > 10 {
+		return 1
+	}
+	return 2
+}
+
+func CheckExportedBool() uint32 {
+	if EnableDebug {
+		return 1
+	}
+	return 2
+}
+
+func CheckUnexportedScalar() uint32 {
+	if defaultLimit > 10 {
+		return 1
+	}
+	return 2
+}
+
+func CheckConst() uint32 {
+	if DefaultConst > 10 {
+		return 1
+	}
+	return 2
+}
+
+func CheckImportedExported() uint32 {
+	if dep.DepLimit > 10 {
+		return 1
+	}
+	return 2
+}

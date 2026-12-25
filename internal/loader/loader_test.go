@@ -316,8 +316,8 @@ func TestTestdataTxtarArchivesParse(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(matches)
-	if len(matches) != 8 {
-		t.Fatalf("found %d testdata/*.txtar archives, want 8: %v", len(matches), matches)
+	if len(matches) != 9 {
+		t.Fatalf("found %d testdata/*.txtar archives, want 9: %v", len(matches), matches)
 	}
 	for _, archivePath := range matches {
 		ar, err := txtar.ParseFile(archivePath)
@@ -1055,4 +1055,145 @@ func Entry(idx uint32) uint32 {
 			}
 		}
 	})
+}
+
+func TestExportedRootRodataVarsNotFolded(t *testing.T) {
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "rodata_exported_vars.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/rodata_exported_vars.txtar: %v", err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	dir := t.TempDir()
+	writeTestFiles(t, dir, files)
+
+	fset := token.NewFileSet()
+	depPkg := typecheckSyntheticPkg(t, fset, "example.com/dep", []string{filepath.Join(dir, "dep/dep.go")}, nil)
+	appPkg := typecheckSyntheticPkg(t, fset, "example.com/app", []string{filepath.Join(dir, "app/app.go")}, map[string]*types.Package{
+		"example.com/dep": depPkg.Types,
+	})
+
+	prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+	prog.CreatePackage(depPkg.Types, depPkg.Syntax, depPkg.TypesInfo, true)
+	appSSA := prog.CreatePackage(appPkg.Types, appPkg.Syntax, appPkg.TypesInfo, true)
+	appSSA.Build()
+
+	sources := SourcePackageMap{
+		depPkg.Types: {Package: depPkg, FileVersions: depPkg.TypesInfo.FileVersions},
+		appPkg.Types: {Package: appPkg, Root: true, FileVersions: appPkg.TypesInfo.FileVersions},
+	}
+	noopBuild := func(*ssa.Function) error { return nil }
+
+	countIfs := func(mod *mir.Module) int {
+		n := 0
+		for _, blk := range mod.Entry.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst.Operation == mir.OpIf {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	t.Run("exported_root_scalar_stays_rodata_and_unfolded", func(t *testing.T) {
+		planning := &FrontendPlanningState{
+			foldedConds:    make(map[*ssa.If]bool),
+			packageSources: sources,
+		}
+		reachable, _, err := ReachableFunctionsWithPlanning(appSSA.Func("CheckExportedScalar"), "ruraq.dev", sources, planning, noopBuild, nil, ReachableHooks{})
+		if err != nil {
+			t.Fatalf("ReachableFunctionsWithPlanning: %v", err)
+		}
+		if len(planning.foldedConds) != 0 {
+			t.Fatalf("expected exported root var MaxBurst not to fold branches, got %d foldedConds", len(planning.foldedConds))
+		}
+		mod, _, err := BuildModuleIRFrontendWithPlanning(reachable, sources, "ruraq.dev", planning, BuildHooks{})
+		if err != nil {
+			t.Fatalf("BuildModuleIRFrontendWithPlanning: %v", err)
+		}
+		if got := countIfs(mod); got != 1 {
+			t.Fatalf("expected 1 mir.OpIf for CheckExportedScalar, got %d", got)
+		}
+		layout, err := PlanGlobalDataFromModuleIR(sources, mod, nil, "ruraq.dev", GlobalPlanHooks{})
+		if err != nil {
+			t.Fatalf("PlanGlobalDataFromModuleIR: %v", err)
+		}
+		v := appPkg.Types.Scope().Lookup("MaxBurst").(*types.Var)
+		g := layout.GlobalForObject(v)
+		addr, ok := layout.Address(g)
+		if !ok || addr.Section != ".rodata" || addr.Size != 4 {
+			t.Fatalf("MaxBurst addr = (%+v, %v), want .rodata size 4", addr, ok)
+		}
+		foundVar := false
+		for _, sec := range layout.Sections {
+			if sec.Name != ".rodata" {
+				continue
+			}
+			if got := binary.LittleEndian.Uint32(sec.Data[addr.Offset:]); got != 32 {
+				t.Fatalf("MaxBurst .rodata initial value = %d, want 32", got)
+			}
+			for _, dv := range sec.Variables {
+				if dv.Name == "MaxBurst" && dv.Offset == uint32(addr.Offset) && dv.Size == 4 {
+					foundVar = true
+				}
+			}
+		}
+		if !foundVar {
+			t.Fatalf("expected .rodata DataVariable for MaxBurst")
+		}
+	})
+
+	t.Run("exported_root_bool_stays_rodata_and_unfolded", func(t *testing.T) {
+		planning := &FrontendPlanningState{
+			foldedConds:    make(map[*ssa.If]bool),
+			packageSources: sources,
+		}
+		reachable, _, err := ReachableFunctionsWithPlanning(appSSA.Func("CheckExportedBool"), "ruraq.dev", sources, planning, noopBuild, nil, ReachableHooks{})
+		if err != nil {
+			t.Fatalf("ReachableFunctionsWithPlanning: %v", err)
+		}
+		if len(planning.foldedConds) != 0 {
+			t.Fatalf("expected exported root var EnableDebug not to fold branches, got %d foldedConds", len(planning.foldedConds))
+		}
+		mod, _, err := BuildModuleIRFrontendWithPlanning(reachable, sources, "ruraq.dev", planning, BuildHooks{})
+		if err != nil {
+			t.Fatalf("BuildModuleIRFrontendWithPlanning: %v", err)
+		}
+		if got := countIfs(mod); got != 1 {
+			t.Fatalf("expected 1 mir.OpIf for CheckExportedBool, got %d", got)
+		}
+		layout, err := PlanGlobalDataFromModuleIR(sources, mod, nil, "ruraq.dev", GlobalPlanHooks{})
+		if err != nil {
+			t.Fatalf("PlanGlobalDataFromModuleIR: %v", err)
+		}
+		v := appPkg.Types.Scope().Lookup("EnableDebug").(*types.Var)
+		g := layout.GlobalForObject(v)
+		addr, ok := layout.Address(g)
+		if !ok || addr.Section != ".rodata" || addr.Size != 1 {
+			t.Fatalf("EnableDebug addr = (%+v, %v), want .rodata size 1", addr, ok)
+		}
+	})
+
+	for _, entryName := range []string{"CheckUnexportedScalar", "CheckConst", "CheckImportedExported"} {
+		t.Run(entryName+"_still_folds", func(t *testing.T) {
+			planning := &FrontendPlanningState{
+				foldedConds:    make(map[*ssa.If]bool),
+				packageSources: sources,
+			}
+			reachable, _, err := ReachableFunctionsWithPlanning(appSSA.Func(entryName), "ruraq.dev", sources, planning, noopBuild, nil, ReachableHooks{})
+			if err != nil {
+				t.Fatalf("ReachableFunctionsWithPlanning(%s): %v", entryName, err)
+			}
+			mod, _, err := BuildModuleIRFrontendWithPlanning(reachable, sources, "ruraq.dev", planning, BuildHooks{})
+			if err != nil {
+				t.Fatalf("BuildModuleIRFrontendWithPlanning(%s): %v", entryName, err)
+			}
+			if got := countIfs(mod); got != 0 {
+				t.Fatalf("%s: expected 0 mir.OpIf after constant folding, got %d", entryName, got)
+			}
+		})
+	}
 }

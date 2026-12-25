@@ -2593,6 +2593,13 @@ func (planning *FrontendPlanningState) evalImmutableScalarGlobalRec(v *types.Var
 		planning.immGlobals[v] = immGlobalEval{}
 		return nil, false
 	}
+	// Exported scalar variables in the compiled root package are load-time
+	// configurable (.rodata/.bss) for external BPF loaders and must not be
+	// constant-folded during frontend SCCP.
+	if src.Root && matchedVar.Exported() && mir.IsScalar(matchedVar.Type()) {
+		planning.immGlobals[v] = immGlobalEval{}
+		return nil, false
+	}
 	if packageMutatesVar(src, matchedVar) {
 		planning.immGlobals[v] = immGlobalEval{}
 		return nil, false

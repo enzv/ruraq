@@ -5549,6 +5549,17 @@ func foldClosedWorldInterfaceOpsIR(module *mir.Module) int {
 
 
 func isKnownFalseBoolGlobalIR(g *mir.Global, globalData *mir.GlobalLayout) bool {
+	return isKnownFalseBoolGlobalInPackageIR(g, globalData, rootPackagePathFromLayout(globalData))
+}
+
+func rootPackagePathFromLayout(globalData *mir.GlobalLayout) string {
+	if globalData != nil && globalData.Module != nil && globalData.Module.Entry != nil {
+		return globalData.Module.Entry.PkgPath
+	}
+	return ""
+}
+
+func isKnownFalseBoolGlobalInPackageIR(g *mir.Global, globalData *mir.GlobalLayout, rootPkgPath string) bool {
 	if g == nil || g.Object == nil {
 		return false
 	}
@@ -5568,6 +5579,11 @@ func isKnownFalseBoolGlobalIR(g *mir.Global, globalData *mir.GlobalLayout) bool 
 		if g.Object.Name() == "DITSupported" {
 			return true
 		}
+	}
+	// Exported booleans in the compiled root package are load-time configurable
+	// in .rodata and must not be constant-folded to false.
+	if g.Object.Exported() && rootPkgPath != "" && pkgPath == rootPkgPath {
+		return false
 	}
 	if globalData != nil && globalData.Locations != nil {
 		if addr, ok := globalData.Locations[g]; ok && addr.Section == ".rodata" && addr.Size == 1 && addr.Offset >= 0 {
@@ -5623,6 +5639,13 @@ func pruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 	if module == nil {
 		return 0
 	}
+	rootPkgPath := ""
+	if module.Entry != nil {
+		rootPkgPath = module.Entry.PkgPath
+	}
+	if rootPkgPath == "" {
+		rootPkgPath = rootPackagePathFromLayout(globalData)
+	}
 	totalPruned := 0
 	for _, fn := range module.Functions {
 		if fn == nil || len(fn.Blocks) == 0 {
@@ -5656,7 +5679,7 @@ func pruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 							removed[inst] = true
 							folded = true
 						} else if inst.Token == token.MUL && isBool(inst.Type) &&
-							((op.Kind == mir.ValGlobal && isKnownFalseBoolGlobalIR(op.Global, globalData)) ||
+							((op.Kind == mir.ValGlobal && isKnownFalseBoolGlobalInPackageIR(op.Global, globalData, rootPkgPath)) ||
 								(op.Kind == mir.ValInstr && op.Def != nil && op.Def.Operation == mir.OpFieldAddr && isInternalCPUGlobalRootIR(fn, op))) {
 							cID := fn.NewConst(constant.MakeBool(false), inst.Type)
 							replaceValueUsesIR(fn, inst.ID, cID)

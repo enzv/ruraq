@@ -14,6 +14,7 @@ import (
 	"golang.org/x/tools/txtar"
 
 	"ruraq.dev/internal/mir"
+	"ruraq.dev/internal/obj"
 )
 
 func TestFunctionBudgetValidate(t *testing.T) {
@@ -554,4 +555,87 @@ func TestPruneDeadBranchesEnvGlobalsAndCPUField(t *testing.T) {
 	if pruned != 1 || len(fn.Blocks) != 2 {
 		t.Fatalf("pruneDeadBranchesIR pruned=%d blocks=%d, want pruned=1 blocks=2", pruned, len(fn.Blocks))
 	}
+}
+
+func TestPruneDeadBranchesPreservesExportedRootRodataBool(t *testing.T) {
+	buildMod := func(globalPkgPath, globalName string) (*mir.Module, *mir.Func, *mir.GlobalLayout) {
+		varPkg := types.NewPackage(globalPkgPath, "p")
+		v := types.NewVar(token.NoPos, varPkg, globalName, types.Typ[types.Bool])
+		g := &mir.Global{Name: globalName, PkgPath: globalPkgPath, Type: types.Typ[types.Bool], Object: v}
+
+		fn := &mir.Func{Name: "Entry", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+		entryBlk := &mir.Block{Function: fn, Index: 0}
+		trueBlk := &mir.Block{Function: fn, Index: 1}
+		falseBlk := &mir.Block{Function: fn, Index: 2}
+		entryBlk.Successors = []*mir.Block{trueBlk, falseBlk}
+		trueBlk.Predecessors = []*mir.Block{entryBlk}
+		falseBlk.Predecessors = []*mir.Block{entryBlk}
+
+		globalVal := mir.ValueID(len(fn.Values))
+		fn.Values = append(fn.Values, &mir.Value{
+			ID:       globalVal,
+			Kind:     mir.ValGlobal,
+			Type:     types.NewPointer(types.Typ[types.Bool]),
+			Global:   g,
+			Function: fn,
+		})
+		loadID := mir.ValueID(len(fn.Values))
+		loadInst := &mir.Inst{
+			ID:        loadID,
+			Block:     entryBlk,
+			Operation: mir.OpUnOp,
+			Token:     token.MUL,
+			Type:      types.Typ[types.Bool],
+			Args:      []mir.ValueID{globalVal},
+		}
+		fn.Values = append(fn.Values, &mir.Value{
+			ID:       loadID,
+			Kind:     mir.ValInstr,
+			Type:     types.Typ[types.Bool],
+			Def:      loadInst,
+			Function: fn,
+		})
+		condBranch := &mir.Inst{
+			Block:     entryBlk,
+			Operation: mir.OpIf,
+			Args:      []mir.ValueID{loadID},
+			Targets:   []*mir.Block{trueBlk, falseBlk},
+		}
+		entryBlk.Instructions = []*mir.Inst{loadInst, condBranch}
+		trueBlk.Instructions = []*mir.Inst{{Block: trueBlk, Operation: mir.OpReturn}}
+		falseBlk.Instructions = []*mir.Inst{{Block: falseBlk, Operation: mir.OpReturn}}
+		fn.Blocks = []*mir.Block{entryBlk, trueBlk, falseBlk}
+		rebuildValueUsersIR(fn)
+
+		mod := &mir.Module{Entry: fn, Functions: []*mir.Func{fn}, Globals: []*mir.Global{g}}
+		layout := mir.NewGlobalLayout()
+		layout.BindModuleGlobals(mod)
+		layout.SetAddress(g, mir.GlobalAddress{Section: ".rodata", Offset: 0, Size: 1, Alignment: 1})
+		layout.Sections = []obj.DataSection{{Name: ".rodata", Data: []byte{0}, Size: 1, Align: 1}}
+		return mod, fn, layout
+	}
+
+	t.Run("exported_root_bool_not_pruned", func(t *testing.T) {
+		mod, fn, layout := buildMod("example.com/app", "EnableDebug")
+		pruned := pruneDeadBranchesIR(mod, map[*mir.Func]bool{fn: true}, layout)
+		if pruned != 0 || len(fn.Blocks) != 3 {
+			t.Fatalf("exported root .rodata bool was pruned: pruned=%d blocks=%d, want 0 and 3", pruned, len(fn.Blocks))
+		}
+	})
+
+	t.Run("unexported_root_bool_still_pruned", func(t *testing.T) {
+		mod, fn, layout := buildMod("example.com/app", "debugPrivate")
+		pruned := pruneDeadBranchesIR(mod, map[*mir.Func]bool{fn: true}, layout)
+		if pruned != 1 || len(fn.Blocks) != 2 {
+			t.Fatalf("unexported root .rodata bool: pruned=%d blocks=%d, want 1 and 2", pruned, len(fn.Blocks))
+		}
+	})
+
+	t.Run("imported_exported_bool_still_pruned", func(t *testing.T) {
+		mod, fn, layout := buildMod("example.com/dep", "FeatureEnabled")
+		pruned := pruneDeadBranchesIR(mod, map[*mir.Func]bool{fn: true}, layout)
+		if pruned != 1 || len(fn.Blocks) != 2 {
+			t.Fatalf("imported exported .rodata bool: pruned=%d blocks=%d, want 1 and 2", pruned, len(fn.Blocks))
+		}
+	})
 }
