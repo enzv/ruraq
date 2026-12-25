@@ -763,12 +763,51 @@ type staticSliceLayoutIR struct {
 	capacity int64
 }
 
+type staticSliceLayoutResult struct {
+	layout staticSliceLayoutIR
+	ok     bool
+}
+
+type int64BoolResult struct {
+	val int64
+	ok  bool
+}
+
+type pointerFactResult struct {
+	fact pointerFactIR
+	ok   bool
+}
+
+type dynamicSliceProofResult struct {
+	proof dynamicSliceProofIR
+	ok    bool
+}
+
 func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (staticSliceLayoutIR, bool) {
-	if function == nil || value == nil || visiting[value.ID] {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return staticSliceLayoutOfMemoIR(function, value, visiting, make(map[ValueID]staticSliceLayoutResult))
+}
+
+func staticSliceLayoutOfMemoIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]staticSliceLayoutResult) (staticSliceLayoutIR, bool) {
+	if function == nil || value == nil {
+		return staticSliceLayoutIR{}, false
+	}
+	if res, ok := memo[value.ID]; ok {
+		return res.layout, res.ok
+	}
+	if visiting[value.ID] {
 		return staticSliceLayoutIR{}, false
 	}
 	visiting[value.ID] = true
-	defer delete(visiting, value.ID)
+	layout, ok := evalStaticSliceLayoutOfIR(function, value, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = staticSliceLayoutResult{layout: layout, ok: ok}
+	return layout, ok
+}
+
+func evalStaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]staticSliceLayoutResult) (staticSliceLayoutIR, bool) {
 	switch {
 	case value.Def != nil && value.Def.Operation == IROpAlloc:
 		pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
@@ -795,7 +834,7 @@ func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[Va
 		}, true
 	case value.Def != nil && value.Def.Operation == IROpSlice && len(value.Def.Args) >= 4:
 		base := function.Value(value.Def.Args[0])
-		layout, ok := staticSliceLayoutOfIR(function, base, visiting)
+		layout, ok := staticSliceLayoutOfMemoIR(function, base, visiting, memo)
 		if !ok {
 			return staticSliceLayoutIR{}, false
 		}
@@ -867,10 +906,10 @@ func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[Va
 // later semantic and lowering queries useful when a proof was not copied into
 // the side table, without weakening the backing or bounds requirements.
 func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return ensureDynamicSliceBoundsSeenIR(instruction, analysis, nil)
+	return ensureDynamicSliceBoundsMemoIR(instruction, analysis, make(map[ValueID]bool), make(map[ValueID]dynamicSliceProofResult))
 }
 
-func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+func ensureDynamicSliceBoundsMemoIR(instruction *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
 	if instruction == nil || analysis == nil || instruction.Block == nil || instruction.Block.Function == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -889,7 +928,7 @@ func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functi
 	if baseValue == nil {
 		return dynamicSliceProofIR{}, false
 	}
-	base, ok := fixedBackingSliceProofSeenIR(baseValue, analysis, state, visiting)
+	base, ok := fixedBackingSliceProofMemoIR(baseValue, analysis, state, visiting, memo)
 	if !ok || base.Length.Min == nil || base.Length.Max == nil || base.Capacity.Min == nil || base.Capacity.Max == nil {
 		return dynamicSliceProofIR{}, false
 	}
@@ -937,15 +976,12 @@ func ensureDynamicSliceBoundsSeenIR(instruction *InstructionIR, analysis *functi
 	return proof, true
 }
 
-func fixedBackingSliceProofSeenIR(value *ValueIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+func fixedBackingSliceProofMemoIR(value *ValueIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
 	if value == nil || value.Function == nil || analysis == nil || analysis.Sizes == nil {
 		return dynamicSliceProofIR{}, false
 	}
 	if _, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
-		if visiting != nil {
-			return dynamicSliceProofForValueSeenIR(value, analysis, visiting)
-		}
-		return dynamicSliceProofForValueIR(value, analysis)
+		return dynamicSliceProofForValueMemoIR(value, analysis, visiting, memo)
 	}
 	var array *types.Array
 	switch typ := types.Unalias(value.Type).Underlying().(type) {
@@ -1673,11 +1709,30 @@ func dynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dy
 }
 
 func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (pointerFactIR, bool) {
-	if value == nil || value.Function == nil || at == nil || analysis == nil || visiting[value.ID] {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return localStackPointerFactMemoIR(value, at, analysis, visiting, make(map[ValueID]pointerFactResult))
+}
+
+func localStackPointerFactMemoIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]pointerFactResult) (pointerFactIR, bool) {
+	if value == nil || value.Function == nil || at == nil || analysis == nil {
+		return pointerFactIR{}, false
+	}
+	if res, ok := memo[value.ID]; ok {
+		return res.fact, res.ok
+	}
+	if visiting[value.ID] {
 		return pointerFactIR{}, false
 	}
 	visiting[value.ID] = true
-	defer delete(visiting, value.ID)
+	fact, ok := evalLocalStackPointerFactIR(value, at, analysis, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = pointerFactResult{fact: fact, ok: ok}
+	return fact, ok
+}
+
+func evalLocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]pointerFactResult) (pointerFactIR, bool) {
 	if pointer, ok := analysis.PointerAtIR(value, at); ok && pointer.Kind == pointerStack && !pointer.Invalidated &&
 		(pointer.Allocation != NoValue || pointer.ExternalStack) && pointer.Offset.Min != nil && pointer.Offset.Max != nil &&
 		pointer.Offset.Min.Sign() >= 0 && pointer.AllocationExtent > 0 {
@@ -1690,7 +1745,7 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 	if (value.Def.Operation == IROpConvert || value.Def.Operation == IROpChangeType) && len(value.Def.Args) == 1 {
 		source := function.Value(value.Def.Args[0])
 		if source != nil && (isUnsafePointerType(value.Type) || isUnsafePointerType(source.Type) || isSliceType(value.Type)) {
-			return localStackPointerFactIR(source, at, analysis, visiting)
+			return localStackPointerFactMemoIR(source, at, analysis, visiting, memo)
 		}
 	}
 	if value.Def.Operation == IROpCall && value.Def.Call != nil {
@@ -1701,7 +1756,7 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 			if base == nil || deltaValue == nil || !isInteger(deltaValue.Type) {
 				return pointerFactIR{}, false
 			}
-			baseFact, ok := localStackPointerFactIR(base, at, analysis, visiting)
+			baseFact, ok := localStackPointerFactMemoIR(base, at, analysis, visiting, memo)
 			delta, constant := constantInt64IR(function, deltaValue.ID)
 			if !ok || !constant || baseFact.Offset.Min == nil || baseFact.Offset.Max == nil ||
 				baseFact.Offset.Min.Cmp(baseFact.Offset.Max) != 0 {
@@ -1721,7 +1776,7 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 			if source == nil {
 				return pointerFactIR{}, false
 			}
-			return localStackPointerFactIR(source, at, analysis, visiting)
+			return localStackPointerFactMemoIR(source, at, analysis, visiting, memo)
 		}
 		if isUnsafeSliceCallIR(call.Call) {
 			_, pointer, ok := unsafeSliceProofIR(call, analysis)
@@ -1742,7 +1797,7 @@ func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functi
 		}
 		return pointerFactIR{}, false
 	}
-	base, ok := localStackPointerFactIR(backing, at, analysis, visiting)
+	base, ok := localStackPointerFactMemoIR(backing, at, analysis, visiting, memo)
 	if !ok {
 		return pointerFactIR{}, false
 	}
@@ -2034,7 +2089,20 @@ func refreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analys
 }
 
 func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) integerRange {
-	if value == nil || at == nil || analysis == nil || at.Block == nil || at.Block.Function != value.Function || visiting[value.ID] {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return sliceLengthRangeAtMemoIR(value, proof, at, analysis, visiting, make(map[ValueID]integerRange))
+}
+
+func sliceLengthRangeAtMemoIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]integerRange) integerRange {
+	if value == nil || at == nil || analysis == nil || at.Block == nil || at.Block.Function != value.Function {
+		return integerRange{}
+	}
+	if res, ok := memo[value.ID]; ok {
+		return copyRange(res)
+	}
+	if visiting[value.ID] {
 		return integerRange{}
 	}
 	state, ok := analysis.StateBeforeIR[at]
@@ -2042,7 +2110,13 @@ func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Instruc
 		return integerRange{}
 	}
 	visiting[value.ID] = true
-	defer delete(visiting, value.ID)
+	res := evalSliceLengthRangeAtIR(value, proof, at, analysis, state, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = copyRange(res)
+	return res
+}
+
+func evalSliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]integerRange) integerRange {
 	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
 		return exactRange(big.NewInt(layout.length))
 	}
@@ -2074,7 +2148,7 @@ func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Instruc
 				baseValue := value.Function.Value(value.Def.Args[0])
 				baseProof, bounded := dynamicSliceProofForValueSeenIR(baseValue, analysis, make(map[ValueID]bool))
 				if bounded {
-					baseLength := sliceLengthRangeAtIR(baseValue, baseProof, at, analysis, visiting)
+					baseLength := sliceLengthRangeAtMemoIR(baseValue, baseProof, at, analysis, visiting, memo)
 					low, high := exactRange(new(big.Int)), baseLength
 					if value.Def.Args[1] != NoValue {
 						low = rangeOfValueIR(value.Function, value.Def.Args[1], state)
@@ -2159,14 +2233,30 @@ func sliceIndexGuardDominatesIR(function *FunctionIR, slice, index ValueID, acce
 }
 
 func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return dynamicSliceProofForValueMemoIR(value, analysis, visiting, make(map[ValueID]dynamicSliceProofResult))
+}
+
+func dynamicSliceProofForValueMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
 	if value == nil || analysis == nil {
 		return dynamicSliceProofIR{}, false
+	}
+	if res, ok := memo[value.ID]; ok {
+		return res.proof, res.ok
 	}
 	if visiting[value.ID] {
 		return dynamicSliceProofIR{}, false
 	}
 	visiting[value.ID] = true
-	defer delete(visiting, value.ID)
+	proof, ok := evalDynamicSliceProofForValueIR(value, analysis, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = dynamicSliceProofResult{proof: proof, ok: ok}
+	return proof, ok
+}
+
+func evalDynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
 	// Static MIR slice layouts are proofs too. The SSA analysis had this
 	// fast-path in dynamicSliceProofOfWithParameters, but the MIR lookup used by
 	// call-argument and descriptor planning only checked the dynamic sidecars.
@@ -2211,7 +2301,7 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 		}
 	}
 	if value.Def.Operation == IROpSlice {
-		if proof, ok := ensureDynamicSliceBoundsSeenIR(value.Def, analysis, visiting); ok {
+		if proof, ok := ensureDynamicSliceBoundsMemoIR(value.Def, analysis, visiting, memo); ok {
 			return proof, true
 		}
 	}
@@ -2219,7 +2309,7 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 		return proof, true
 	}
 	if value.Def.Operation == IROpPhi {
-		if proof, ok := mergeDynamicSlicePhiProofIR(value, analysis, visiting); ok {
+		if proof, ok := mergeDynamicSlicePhiProofMemoIR(value, analysis, visiting, memo); ok {
 			return proof, true
 		}
 	}
@@ -2230,6 +2320,13 @@ func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis,
 }
 
 func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return mergeDynamicSlicePhiProofMemoIR(value, analysis, visiting, make(map[ValueID]dynamicSliceProofResult))
+}
+
+func mergeDynamicSlicePhiProofMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
 	if value == nil || value.Def == nil || value.Def.Operation != IROpPhi || value.Function == nil || analysis == nil ||
 		len(value.Def.PhiEdges) == 0 {
 		return dynamicSliceProofIR{}, false
@@ -2253,7 +2350,7 @@ func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, vis
 			hasSelfAppend = true
 			continue
 		}
-		proof, ok := dynamicSliceProofForValueSeenIR(incoming, analysis, visiting)
+		proof, ok := dynamicSliceProofForValueMemoIR(incoming, analysis, visiting, memo)
 		if !ok || proof.Backing == NoValue || proof.Element == nil || proof.Low.Min == nil || proof.Low.Max == nil ||
 			proof.Length.Min == nil || proof.Length.Max == nil ||
 			proof.Capacity.Min == nil || proof.Capacity.Max == nil || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil ||
@@ -3116,21 +3213,37 @@ func canKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *
 }
 
 func pointerDoesNotEscapeValueIR(value *ValueIR, visiting map[*ValueIR]bool, analysis *functionAnalysis) bool {
+	if visiting == nil {
+		visiting = make(map[*ValueIR]bool)
+	}
+	return pointerDoesNotEscapeValueMemoIR(value, visiting, make(map[*ValueIR]bool), analysis)
+}
+
+func pointerDoesNotEscapeValueMemoIR(value *ValueIR, visiting, memo map[*ValueIR]bool, analysis *functionAnalysis) bool {
 	if value == nil {
 		return false
+	}
+	if res, ok := memo[value]; ok {
+		return res
 	}
 	if visiting[value] {
 		return true
 	}
 	visiting[value] = true
-	defer delete(visiting, value)
+	res := evalPointerDoesNotEscapeValueIR(value, visiting, memo, analysis)
+	delete(visiting, value)
+	memo[value] = res
+	return res
+}
+
+func evalPointerDoesNotEscapeValueIR(value *ValueIR, visiting, memo map[*ValueIR]bool, analysis *functionAnalysis) bool {
 	for _, user := range value.Users {
 		if user == nil {
 			return false
 		}
 		switch user.Operation {
 		case IROpFieldAddr, IROpIndexAddr, IROpSlice:
-			if len(user.Args) == 0 || user.Args[0] != value.ID || !pointerDoesNotEscapeValueIR(value.Function.Value(user.ID), visiting, analysis) {
+			if len(user.Args) == 0 || user.Args[0] != value.ID || !pointerDoesNotEscapeValueMemoIR(value.Function.Value(user.ID), visiting, memo, analysis) {
 				return false
 			}
 		case IROpConvert:
@@ -3139,7 +3252,7 @@ func pointerDoesNotEscapeValueIR(value *ValueIR, visiting map[*ValueIR]bool, ana
 			}
 			converted := value.Function.Value(user.ID)
 			slice, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice)
-			if isUnsafePointerConversionIR(value.Type, user.Type) && pointerDoesNotEscapeValueIR(converted, visiting, analysis) {
+			if isUnsafePointerConversionIR(value.Type, user.Type) && pointerDoesNotEscapeValueMemoIR(converted, visiting, memo, analysis) {
 				continue
 			}
 			if converted == nil || !isStringType(user.Type) || !isSlice || !isByteType(slice.Elem()) {
@@ -3186,7 +3299,7 @@ func pointerDoesNotEscapeValueIR(value *ValueIR, visiting map[*ValueIR]bool, ana
 			if call.Builtin == "copy" && len(call.Args) == 2 && (call.Args[0] == value.ID || call.Args[1] == value.ID) {
 				continue
 			}
-			if pointerArgumentDoesNotEscapeIR(user, value.ID, visiting, analysis) {
+			if pointerArgumentDoesNotEscapeIR(user, value.ID, visiting, memo, analysis) {
 				continue
 			}
 			if call.IsInvoke && call.Method != nil && (call.Method.Name() == "Write" || call.Method.Name() == "ReadAt") {
@@ -3213,7 +3326,7 @@ func pointerDoesNotEscapeValueIR(value *ValueIR, visiting map[*ValueIR]bool, ana
 					continue
 				}
 			}
-			if call.Builtin != "append" || !containsValueID(call.Args, value.ID) || !pointerDoesNotEscapeValueIR(value.Function.Value(user.ID), visiting, analysis) {
+			if call.Builtin != "append" || !containsValueID(call.Args, value.ID) || !pointerDoesNotEscapeValueMemoIR(value.Function.Value(user.ID), visiting, memo, analysis) {
 				return false
 			}
 		case IROpPhi:
@@ -3221,7 +3334,7 @@ func pointerDoesNotEscapeValueIR(value *ValueIR, visiting map[*ValueIR]bool, ana
 			for _, edge := range user.PhiEdges {
 				containsValue = containsValue || edge.Value == value.ID
 			}
-			if !containsValue || !pointerDoesNotEscapeValueIR(value.Function.Value(user.ID), visiting, analysis) {
+			if !containsValue || !pointerDoesNotEscapeValueMemoIR(value.Function.Value(user.ID), visiting, memo, analysis) {
 				return false
 			}
 		case IROpUnOp:
@@ -3301,7 +3414,7 @@ func callUsesBoundedNonRetainingSliceIR(call *InstructionIR, value *ValueIR, ana
 	return false
 }
 
-func pointerArgumentDoesNotEscapeIR(call *InstructionIR, id ValueID, visiting map[*ValueIR]bool, analysis *functionAnalysis) bool {
+func pointerArgumentDoesNotEscapeIR(call *InstructionIR, id ValueID, visiting, memo map[*ValueIR]bool, analysis *functionAnalysis) bool {
 	if call == nil || call.Call == nil || call.Call.IsInvoke || call.Call.StaticCallee == nil ||
 		len(call.Call.StaticCallee.Blocks) == 0 || len(call.Call.StaticCallee.Params) != len(call.Call.Args) {
 		return false
@@ -3315,7 +3428,7 @@ func pointerArgumentDoesNotEscapeIR(call *InstructionIR, id ValueID, visiting ma
 		found = true
 		parameterType := signatureArgumentType(callee.Signature, index)
 		parameter := callee.Value(callee.Params[index])
-		if parameter == nil || !supportedStackPointerParameter(parameterType) || !pointerDoesNotEscapeValueIR(parameter, visiting, analysis) {
+		if parameter == nil || !supportedStackPointerParameter(parameterType) || !pointerDoesNotEscapeValueMemoIR(parameter, visiting, memo, analysis) {
 			return false
 		}
 	}
@@ -5464,11 +5577,30 @@ func provenanceFromPointerFactIR(ptr pointerFactIR, analysis *functionAnalysis) 
 // expressions (a*x+b, x-c, x/k, x>>k), min(a, b), and pure length-bounded
 // callee summaries (utf8.RuneCount, hex.DecodedLen/EncodedLen, strings.Count).
 func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
-	if fn == nil || id == NoValue || seen[id] {
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return makeSliceCapacityBoundMemoIR(fn, id, analysis, state, seen, make(map[ValueID]int64BoolResult))
+}
+
+func makeSliceCapacityBoundMemoIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]int64BoolResult) (int64, bool) {
+	if fn == nil || id == NoValue {
 		return 0, false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if res, ok := memo[id]; ok {
+		return res.val, res.ok
+	}
+	if visiting[id] {
+		return 0, false
+	}
+	visiting[id] = true
+	val, ok := evalMakeSliceCapacityBoundIR(fn, id, analysis, state, visiting, memo)
+	delete(visiting, id)
+	memo[id] = int64BoolResult{val: val, ok: ok}
+	return val, ok
+}
+
+func evalMakeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]int64BoolResult) (int64, bool) {
 	if c, ok := constantInt64IR(fn, id); ok {
 		return c, c >= 0
 	}
@@ -5480,7 +5612,7 @@ func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnal
 	switch inst.Operation {
 	case IROpConvert, IROpChangeType:
 		if len(inst.Args) == 1 {
-			return makeSliceCapacityBoundIR(fn, inst.Args[0], analysis, state, seen)
+			return makeSliceCapacityBoundMemoIR(fn, inst.Args[0], analysis, state, visiting, memo)
 		}
 	case IROpCall:
 		if inst.Call == nil {
@@ -5508,7 +5640,7 @@ func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnal
 		if inst.Call.Builtin == "min" && len(inst.Call.Args) >= 1 {
 			best := int64(-1)
 			for _, argID := range inst.Call.Args {
-				if n, ok := makeSliceCapacityBoundIR(fn, argID, analysis, state, seen); ok && n >= 0 {
+				if n, ok := makeSliceCapacityBoundMemoIR(fn, argID, analysis, state, visiting, memo); ok && n >= 0 {
 					if best < 0 || n < best {
 						best = n
 					}
@@ -5529,11 +5661,11 @@ func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnal
 					return boundedSliceLengthIR(arg, analysis, make(map[*ValueIR]bool))
 				}
 			case ext.PkgPath == "encoding/hex" && ext.Name == "DecodedLen" && len(inst.Call.Args) == 1:
-				if n, ok := makeSliceCapacityBoundIR(fn, inst.Call.Args[0], analysis, state, seen); ok && n >= 0 {
+				if n, ok := makeSliceCapacityBoundMemoIR(fn, inst.Call.Args[0], analysis, state, visiting, memo); ok && n >= 0 {
 					return n / 2, true
 				}
 			case ext.PkgPath == "encoding/hex" && ext.Name == "EncodedLen" && len(inst.Call.Args) == 1:
-				if n, ok := makeSliceCapacityBoundIR(fn, inst.Call.Args[0], analysis, state, seen); ok && n >= 0 && n <= maxScratchpadValueSize/2 {
+				if n, ok := makeSliceCapacityBoundMemoIR(fn, inst.Call.Args[0], analysis, state, visiting, memo); ok && n >= 0 && n <= maxScratchpadValueSize/2 {
 					return n * 2, true
 				}
 			case (ext.PkgPath == "strings" || ext.PkgPath == "bytes") && ext.Name == "Count" && len(inst.Call.Args) >= 1:
@@ -5554,8 +5686,8 @@ func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnal
 		if len(inst.Args) != 2 {
 			return 0, false
 		}
-		l, lok := makeSliceCapacityBoundIR(fn, inst.Args[0], analysis, state, seen)
-		r, rok := makeSliceCapacityBoundIR(fn, inst.Args[1], analysis, state, seen)
+		l, lok := makeSliceCapacityBoundMemoIR(fn, inst.Args[0], analysis, state, visiting, memo)
+		r, rok := makeSliceCapacityBoundMemoIR(fn, inst.Args[1], analysis, state, visiting, memo)
 		switch inst.Token {
 		case token.ADD:
 			if lok && rok && l <= maxScratchpadValueSize-r {
@@ -5591,7 +5723,7 @@ func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnal
 	case IROpPhi:
 		best := int64(-1)
 		for _, edge := range inst.PhiEdges {
-			n, ok := makeSliceCapacityBoundIR(fn, edge.Value, analysis, state, seen)
+			n, ok := makeSliceCapacityBoundMemoIR(fn, edge.Value, analysis, state, visiting, memo)
 			if !ok || n < 0 {
 				return 0, false
 			}
@@ -6673,12 +6805,30 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 }
 
 func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
-	if value == nil || value.ID == NoValue || seen[value] || !isStringType(value.Type) {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return boundedStringLengthWithParamsMemoIR(value, analysis, paramBounds, seen, make(map[*ValueIR]int64BoolResult))
+}
+
+func boundedStringLengthWithParamsMemoIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if value == nil || value.ID == NoValue || !isStringType(value.Type) {
 		return 0, false
 	}
-	seen[value] = true
-	defer delete(seen, value)
+	if res, ok := memo[value]; ok {
+		return res.val, res.ok
+	}
+	if visiting[value] {
+		return 0, false
+	}
+	visiting[value] = true
+	val, ok := evalBoundedStringLengthWithParamsIR(value, analysis, paramBounds, visiting, memo)
+	delete(visiting, value)
+	memo[value] = int64BoolResult{val: val, ok: ok}
+	return val, ok
+}
 
+func evalBoundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
 	if analysis != nil && analysis.Globals != nil {
 		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.Globals); ok {
 			return entry.Length, true
@@ -6746,8 +6896,8 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			if instruction.Token != token.ADD {
 				return 0, false
 			}
-			left, leftOK := boundedStringLengthWithParamsIR(arg(0), analysis, paramBounds, seen)
-			right, rightOK := boundedStringLengthWithParamsIR(arg(1), analysis, paramBounds, seen)
+			left, leftOK := boundedStringLengthWithParamsMemoIR(arg(0), analysis, paramBounds, visiting, memo)
+			right, rightOK := boundedStringLengthWithParamsMemoIR(arg(1), analysis, paramBounds, visiting, memo)
 			if !leftOK || !rightOK || left > math.MaxInt64-right {
 				return 0, false
 			}
@@ -6779,7 +6929,7 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			if (call.Builtin == "min" || call.Builtin == "max") && len(call.Args) != 0 {
 				var maximum int64
 				for _, id := range call.Args {
-					length, ok := boundedStringLengthWithParamsIR(value.Function.Value(id), analysis, paramBounds, seen)
+					length, ok := boundedStringLengthWithParamsMemoIR(value.Function.Value(id), analysis, paramBounds, visiting, memo)
 					if !ok {
 						return 0, false
 					}
@@ -6790,7 +6940,7 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			if call.StaticCallee != nil && call.StaticCallee.Signature != nil &&
 				call.StaticCallee.Signature.Results().Len() == 1 &&
 				isStringType(call.StaticCallee.Signature.Results().At(0).Type()) {
-				return boundedCallResultStringLengthIR(call.StaticCallee, 0, call.Args, value.Function, analysis, paramBounds, seen)
+				return boundedCallResultStringLengthIR(call.StaticCallee, 0, call.Args, value.Function, analysis, paramBounds, visiting, memo)
 			}
 		case IROpLookup:
 			if analysis != nil && analysis.Globals != nil {
@@ -6832,9 +6982,9 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 			if callee == nil {
 				return 0, false
 			}
-			return boundedCallResultStringLengthIR(callee, instruction.FieldIdx, call.Args, value.Function, analysis, paramBounds, seen)
+			return boundedCallResultStringLengthIR(callee, instruction.FieldIdx, call.Args, value.Function, analysis, paramBounds, visiting, memo)
 		case IROpSlice:
-			maximum, ok := boundedStringLengthWithParamsIR(arg(0), analysis, paramBounds, seen)
+			maximum, ok := boundedStringLengthWithParamsMemoIR(arg(0), analysis, paramBounds, visiting, memo)
 			if !ok {
 				return 0, false
 			}
@@ -6860,7 +7010,7 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 				if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
 					continue
 				}
-				length, ok := boundedStringLengthWithParamsIR(ev, analysis, paramBounds, seen)
+				length, ok := boundedStringLengthWithParamsMemoIR(ev, analysis, paramBounds, visiting, memo)
 				if !ok {
 					return 0, false
 				}
@@ -6905,7 +7055,7 @@ func isSelfShrinkingSubsequenceIR(val, targetPhi *ValueIR, seen map[*ValueIR]boo
 	return false
 }
 
-func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, arguments []ValueID, caller *FunctionIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
+func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, arguments []ValueID, caller *FunctionIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
 	if callee == nil || caller == nil {
 		return 0, false
 	}
@@ -6921,7 +7071,7 @@ func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, argume
 				ok     bool
 			)
 			if isStringType(param.Type) {
-				length, ok = boundedStringLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, seen)
+				length, ok = boundedStringLengthWithParamsMemoIR(caller.Value(arguments[index]), analysis, paramBounds, visiting, memo)
 			} else if _, isSlice := types.Unalias(param.Type).Underlying().(*types.Slice); isSlice {
 				length, ok = boundedSliceLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, make(map[*ValueIR]bool))
 			}
@@ -6934,6 +7084,7 @@ func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, argume
 			calleeParamBounds[param] = length
 		}
 	}
+	calleeMemo := make(map[*ValueIR]int64BoolResult)
 	var maximum int64
 	returns := 0
 	for _, block := range callee.Blocks {
@@ -6944,7 +7095,7 @@ func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, argume
 		if returned.Operation != IROpReturn || resultIndex >= len(returned.Args) {
 			continue
 		}
-		length, bounded := boundedStringLengthWithParamsIR(callee.Value(returned.Args[resultIndex]), nil, calleeParamBounds, seen)
+		length, bounded := boundedStringLengthWithParamsMemoIR(callee.Value(returned.Args[resultIndex]), nil, calleeParamBounds, visiting, calleeMemo)
 		if !bounded {
 			return 0, false
 		}
@@ -7074,11 +7225,30 @@ func exactStringLengthSeen(value *ValueIR, seen map[*ValueIR]bool) (int64, bool)
 }
 
 func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
-	if value == nil || seen[value] || !isStringType(value.Type) {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return stringHasSafeReturnLifetimeMemo(value, seen, make(map[*ValueIR]bool))
+}
+
+func stringHasSafeReturnLifetimeMemo(value *ValueIR, visiting, memo map[*ValueIR]bool) bool {
+	if value == nil || !isStringType(value.Type) {
 		return false
 	}
-	seen[value] = true
-	defer delete(seen, value)
+	if res, ok := memo[value]; ok {
+		return res
+	}
+	if visiting[value] {
+		return false
+	}
+	visiting[value] = true
+	res := evalStringHasSafeReturnLifetime(value, visiting, memo)
+	delete(visiting, value)
+	memo[value] = res
+	return res
+}
+
+func evalStringHasSafeReturnLifetime(value *ValueIR, visiting, memo map[*ValueIR]bool) bool {
 	if value.Kind == ValConst || value.Kind == ValParam {
 		return true
 	}
@@ -7095,7 +7265,7 @@ func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
 			return false
 		}
 		source := value.Function.Value(value.Def.Args[0])
-		return source != nil && isStringType(source.Type) && stringHasSafeReturnLifetime(source, seen)
+		return source != nil && isStringType(source.Type) && stringHasSafeReturnLifetimeMemo(source, visiting, memo)
 	case IROpPhi:
 		if len(value.Def.PhiEdges) == 0 {
 			return false
@@ -7104,7 +7274,7 @@ func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
 			if edge.Value == value.ID {
 				continue
 			}
-			if !stringHasSafeReturnLifetime(value.Function.Value(edge.Value), seen) {
+			if !stringHasSafeReturnLifetimeMemo(value.Function.Value(edge.Value), visiting, memo) {
 				return false
 			}
 		}
@@ -7564,16 +7734,36 @@ func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*
 }
 
 func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
-	if value == nil || value.ID == NoValue || seen[value] {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return boundedSliceLengthWithParamsMemoIR(value, analysis, paramBounds, seen, make(map[*ValueIR]int64BoolResult))
+}
+
+func boundedSliceLengthWithParamsMemoIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if value == nil || value.ID == NoValue {
+		return 0, false
+	}
+	if res, ok := memo[value]; ok {
+		return res.val, res.ok
+	}
+	if visiting[value] {
 		return 0, false
 	}
 	if value.IsNil() {
 		if _, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
+			memo[value] = int64BoolResult{0, true}
 			return 0, true
 		}
 	}
-	seen[value] = true
-	defer delete(seen, value)
+	visiting[value] = true
+	val, ok := evalBoundedSliceLengthWithParamsIR(value, analysis, paramBounds, visiting, memo)
+	delete(visiting, value)
+	memo[value] = int64BoolResult{val: val, ok: ok}
+	return val, ok
+}
+
+func evalBoundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
 	if value.Kind == ValParam && paramBounds != nil {
 		if maximum, ok := paramBounds[value]; ok {
 			return maximum, true
@@ -7594,7 +7784,7 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 		switch value.Def.Operation {
 		case IROpSlice:
 			if len(value.Def.Args) > 0 {
-				if maximum, ok := boundedSliceLengthWithParamsIR(value.Function.Value(value.Def.Args[0]), analysis, paramBounds, seen); ok {
+				if maximum, ok := boundedSliceLengthWithParamsMemoIR(value.Function.Value(value.Def.Args[0]), analysis, paramBounds, visiting, memo); ok {
 					return maximum, true
 				}
 			}
@@ -7608,7 +7798,7 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 					if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
 						continue
 					}
-					edgeMax, ok := boundedSliceLengthWithParamsIR(ev, analysis, paramBounds, seen)
+					edgeMax, ok := boundedSliceLengthWithParamsMemoIR(ev, analysis, paramBounds, visiting, memo)
 					if !ok {
 						allOK = false
 						break
@@ -7663,7 +7853,7 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 			if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
 				continue
 			}
-			edgeMax, ok := boundedSliceLengthWithParamsIR(ev, analysis, paramBounds, seen)
+			edgeMax, ok := boundedSliceLengthWithParamsMemoIR(ev, analysis, paramBounds, visiting, memo)
 			if !ok {
 				allOK = false
 				break

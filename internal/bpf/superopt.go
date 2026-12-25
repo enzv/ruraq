@@ -38,30 +38,28 @@ func Superoptimize(insns asm.Instructions, frameUsed int16, entry bool, kind ebp
 	}
 	initRegs := isa.InitialVerifyRegsForContract(entry, kind)
 	cur := insns
+	attrs, err := isa.AnalyzeAndVerifyWithInit(cur, frameUsed, initRegs)
+	if err != nil {
+		return nil, err
+	}
 	for iter := 0; iter < 4; iter++ {
-		attrs, err := isa.AnalyzeAndVerifyWithInit(cur, frameUsed, initRegs)
-		if err != nil {
-			return nil, err
-		}
 		sup, applied := ApplySuperopt(cur, attrs, nil)
 		if applied == 0 {
 			return cur, nil
 		}
-		if _, verifyErr := isa.AnalyzeAndVerifyWithInit(sup, frameUsed, initRegs); verifyErr == nil {
-			cur = sup
+		if nextAttrs, verifyErr := isa.AnalyzeAndVerifyWithInit(sup, frameUsed, initRegs); verifyErr == nil {
+			cur, attrs = sup, nextAttrs
 			continue
 		}
 		fallback, fbApplied := ApplySuperoptContiguous(cur, attrs, nil)
 		if fbApplied == 0 {
 			return cur, nil
 		}
-		if _, verifyErr := isa.AnalyzeAndVerifyWithInit(fallback, frameUsed, initRegs); verifyErr != nil {
+		fbAttrs, verifyErr := isa.AnalyzeAndVerifyWithInit(fallback, frameUsed, initRegs)
+		if verifyErr != nil {
 			return cur, nil
 		}
-		cur = fallback
-	}
-	if _, err := isa.AnalyzeAndVerifyWithInit(cur, frameUsed, initRegs); err != nil {
-		return nil, err
+		cur, attrs = fallback, fbAttrs
 	}
 	return cur, nil
 }
@@ -268,7 +266,7 @@ func extractDefUseSlices(block asm.Instructions, maxWindow int) []superoptSlice 
 	if n == 0 {
 		return nil
 	}
-	lastDef := make([]int, 11)
+	var lastDef [11]int
 	for i := range lastDef {
 		lastDef[i] = -1
 	}
@@ -351,8 +349,7 @@ func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
 		adj[u] = append(adj[u], v)
 		inDeg[v]++
 	}
-	lastWrite := make([]int, 11)
-	lastRead := make([]int, 11)
+	var lastWrite, lastRead [11]int
 	for i := range lastWrite {
 		lastWrite[i] = -1
 		lastRead[i] = -1

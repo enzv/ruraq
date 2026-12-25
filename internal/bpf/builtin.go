@@ -513,18 +513,34 @@ func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, expecte
 }
 
 func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return boundedByteSliceLengthMemoIR(value, analysis, seen, make(map[*ValueIR]int64BoolResult))
+}
+
+func boundedByteSliceLengthMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
 	if value == nil {
+		return 0, false
+	}
+	if res, ok := memo[value]; ok {
+		return res.val, res.ok
+	}
+	if visiting[value] {
 		return 0, false
 	}
 	if value.IsNil() {
 		if _, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
+			memo[value] = int64BoolResult{0, true}
 			return 0, true
 		}
 	}
 	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpConvert && len(value.Def.Args) == 1 {
 		source := value.Function.Value(value.Def.Args[0])
 		if source != nil && isStringType(source.Type) && isByteSliceType(value.Type) {
-			return boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool))
+			val, ok := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool))
+			memo[value] = int64BoolResult{val, ok}
+			return val, ok
 		}
 	}
 	// bytes.TrimRight returns a view of its first argument. Its runtime length
@@ -533,37 +549,49 @@ func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen m
 		value.Def.Call != nil && len(value.Def.Call.Args) == 2 {
 		operation, supported := resolveByteSliceOperationIR(value.Def.Call.ExternalFunction())
 		if supported && operation == byteSliceTrim {
-			return boundedByteSliceLengthIR(value.Function.Value(value.Def.Call.Args[0]), analysis, seen)
+			visiting[value] = true
+			val, ok := boundedByteSliceLengthMemoIR(value.Function.Value(value.Def.Call.Args[0]), analysis, visiting, memo)
+			delete(visiting, value)
+			memo[value] = int64BoolResult{val, ok}
+			return val, ok
 		}
 	}
 	// A slice phi may select among different fixed-length views of the same
 	// backing array. The semantic pass records the merged MIR proof; use its
 	// maximum length for verifier-bounded stdlib loops.
 	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpPhi && analysis != nil {
-		if seen[value] {
-			return 0, false
-		}
-		seen[value] = true
-		defer delete(seen, value)
 		if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok && proof.Length.Max != nil &&
 			proof.Length.Max.IsInt64() && proof.Length.Max.Sign() >= 0 {
-			return proof.Length.Max.Int64(), true
+			val := proof.Length.Max.Int64()
+			memo[value] = int64BoolResult{val, true}
+			return val, true
 		}
-		if value.Function != nil {
+		if value.Function != nil && len(value.Def.PhiEdges) != 0 {
+			visiting[value] = true
 			maximum := int64(0)
+			allOK := true
 			for _, edge := range value.Def.PhiEdges {
-				length, ok := boundedByteSliceLengthIR(value.Function.Value(edge.Value), analysis, seen)
+				length, ok := boundedByteSliceLengthMemoIR(value.Function.Value(edge.Value), analysis, visiting, memo)
 				if !ok {
-					return 0, false
+					allOK = false
+					break
 				}
 				maximum = max(maximum, length)
 			}
-			if len(value.Def.PhiEdges) != 0 {
-				return maximum, true
+			delete(visiting, value)
+			if !allOK {
+				memo[value] = int64BoolResult{}
+				return 0, false
 			}
+			memo[value] = int64BoolResult{maximum, true}
+			return maximum, true
 		}
+		memo[value] = int64BoolResult{}
+		return 0, false
 	}
-	return boundedSliceLengthIR(value, analysis, seen)
+	val, ok := boundedSliceLengthIR(value, analysis, visiting)
+	memo[value] = int64BoolResult{val, ok}
+	return val, ok
 }
 
 func (b *backend) lowerByteSearch(call *InstructionIR, maximum int64, reverse bool) error {
@@ -1964,63 +1992,102 @@ func isPackageInitializerIR(name string) bool {
 }
 
 func irAddressTargetsGlobal(value *ValueIR, global *GlobalIR, seen map[ValueID]bool) bool {
-	if value == nil || global == nil || value.Function == nil || seen[value.ID] {
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return irAddressTargetsGlobalMemo(value, global, seen, make(map[ValueID]bool))
+}
+
+func irAddressTargetsGlobalMemo(value *ValueIR, global *GlobalIR, visiting, memo map[ValueID]bool) bool {
+	if value == nil || global == nil || value.Function == nil {
 		return false
 	}
-	seen[value.ID] = true
-	defer delete(seen, value.ID)
+	if res, ok := memo[value.ID]; ok {
+		return res
+	}
+	if visiting[value.ID] {
+		return false
+	}
+	visiting[value.ID] = true
+	res := false
 	if value.Kind == ValGlobal && value.Global != nil {
 		if value.Global == global {
-			return true
+			res = true
+		} else {
+			res = value.Global.Object != nil && global.Object != nil && value.Global.Object == global.Object
 		}
-		return value.Global.Object != nil && global.Object != nil && value.Global.Object == global.Object
+	} else if value.Def != nil && len(value.Def.Args) > 0 {
+		switch value.Def.Operation {
+		case IROpConvert, IROpChangeType, IROpFieldAddr, IROpIndexAddr:
+			res = irAddressTargetsGlobalMemo(value.Function.Value(value.Def.Args[0]), global, visiting, memo)
+		}
 	}
-	if value.Def == nil || len(value.Def.Args) == 0 {
-		return false
-	}
-	switch value.Def.Operation {
-	case IROpConvert, IROpChangeType, IROpFieldAddr, IROpIndexAddr:
-		return irAddressTargetsGlobal(value.Function.Value(value.Def.Args[0]), global, seen)
-	default:
-		return false
-	}
+	delete(visiting, value.ID)
+	memo[value.ID] = res
+	return res
+}
+
+type netipInitResult struct {
+	val any
+	ok  bool
+	err error
 }
 
 func netipInitializerValueIR(value *ValueIR, seen map[ValueID]bool) (any, bool, error) {
-	if value == nil || value.Function == nil || seen[value.ID] {
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return netipInitializerValueMemoIR(value, seen, make(map[ValueID]netipInitResult))
+}
+
+func netipInitializerValueMemoIR(value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]netipInitResult) (any, bool, error) {
+	if value == nil || value.Function == nil {
 		return nil, false, nil
 	}
-	seen[value.ID] = true
-	defer delete(seen, value.ID)
-	if value.Def == nil {
+	if res, ok := memo[value.ID]; ok {
+		return res.val, res.ok, res.err
+	}
+	if visiting[value.ID] {
 		return nil, false, nil
+	}
+	visiting[value.ID] = true
+	res := evalNetipInitializerValueIR(value, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = res
+	return res.val, res.ok, res.err
+}
+
+func evalNetipInitializerValueIR(value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]netipInitResult) netipInitResult {
+	if value.Def == nil {
+		return netipInitResult{}
 	}
 	if value.Def.Operation == IROpCall && value.Def.Call != nil {
 		if operation, supported := resolveNetipOperationIR(value.Def.Call.ExternalFunction()); supported && operation == netipOpParse {
 			parsed, err := parseNetipConstantIR(value.Def)
-			return parsed, true, err
+			return netipInitResult{val: parsed, ok: true, err: err}
 		}
 	}
 	if value.Def.Operation == IROpConvert || value.Def.Operation == IROpChangeType {
 		if len(value.Def.Args) == 1 {
-			return netipInitializerValueIR(value.Function.Value(value.Def.Args[0]), seen)
+			val, ok, err := netipInitializerValueMemoIR(value.Function.Value(value.Def.Args[0]), visiting, memo)
+			return netipInitResult{val: val, ok: ok, err: err}
 		}
 	}
 	if value.Def.Operation == IROpPhi && len(value.Def.PhiEdges) != 0 {
 		var parsed any
 		for index, edge := range value.Def.PhiEdges {
-			candidate, ok, err := netipInitializerValueIR(value.Function.Value(edge.Value), seen)
+			candidate, ok, err := netipInitializerValueMemoIR(value.Function.Value(edge.Value), visiting, memo)
 			if err != nil || !ok {
-				return nil, ok, err
+				return netipInitResult{ok: ok, err: err}
 			}
 			if index != 0 && !netipValuesEqual(parsed, candidate) {
-				return nil, false, nil
+				return netipInitResult{}
 			}
 			parsed = candidate
 		}
-		return parsed, true, nil
+		return netipInitResult{val: parsed, ok: true}
 	}
-	return nil, false, nil
+	return netipInitResult{}
 }
 
 func netipValuesEqual(left, right any) bool {

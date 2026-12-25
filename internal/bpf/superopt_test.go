@@ -4,6 +4,8 @@
 package bpf
 
 import (
+	"go/constant"
+	"go/types"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/mir"
 )
 
 // TestSuperoptRulesEquivalenceAndSafety verifies every rule in rewriteRules
@@ -550,4 +553,109 @@ func TestMatchAbstractRuleImmediateSrcZero(t *testing.T) {
 	if got[0].Dst != asm.R4 || got[0].Src != asm.R0 || got[0].Constant != 255 {
 		t.Fatalf("rewritten MOV_IMM = (dst=%v src=%v imm=%d), want (R4, R0, 255)", got[0].Dst, got[0].Src, got[0].Constant)
 	}
+}
+
+func TestMemoizedValueWalksDiamondDAG(t *testing.T) {
+	const depth = 40
+
+	t.Run("makeSliceCapacityBoundIR", func(t *testing.T) {
+		fn := &FunctionIR{Values: make([]*ValueIR, depth+2)}
+		fn.Values[1] = &ValueIR{
+			ID:       1,
+			Kind:     ValConst,
+			Type:     types.Typ[types.Int],
+			Function: fn,
+			Const:    constant.MakeInt64(7),
+		}
+		for i := 2; i <= depth+1; i++ {
+			prev := ValueID(i - 1)
+			inst := &InstructionIR{
+				ID:        ValueID(i),
+				Operation: IROpPhi,
+				PhiEdges:  []mir.PhiEdge{{Value: prev}, {Value: prev}},
+			}
+			fn.Values[i] = &ValueIR{
+				ID:       ValueID(i),
+				Kind:     ValInstr,
+				Type:     types.Typ[types.Int],
+				Function: fn,
+				Def:      inst,
+			}
+		}
+		got, ok := makeSliceCapacityBoundIR(fn, ValueID(depth+1), nil, flowStateIR{}, make(map[ValueID]bool))
+		if !ok || got != 7 {
+			t.Fatalf("makeSliceCapacityBoundIR(diamond) = (%d, %v), want (7, true)", got, ok)
+		}
+
+		// Verify cycle terminates cleanly.
+		cycInst := &InstructionIR{
+			ID:        1,
+			Operation: IROpPhi,
+			PhiEdges:  []mir.PhiEdge{{Value: 1}},
+		}
+		cycFn := &FunctionIR{Values: []*ValueIR{nil, {ID: 1, Kind: ValInstr, Type: types.Typ[types.Int], Def: cycInst}}}
+		cycFn.Values[1].Function = cycFn
+		if _, ok := makeSliceCapacityBoundIR(cycFn, 1, nil, flowStateIR{}, make(map[ValueID]bool)); ok {
+			t.Fatal("makeSliceCapacityBoundIR(cycle) = true, want false")
+		}
+	})
+
+	t.Run("boundedStringLengthIR", func(t *testing.T) {
+		fn := &FunctionIR{Values: make([]*ValueIR, depth+2)}
+		fn.Values[1] = &ValueIR{
+			ID:       1,
+			Kind:     ValConst,
+			Type:     types.Typ[types.String],
+			Function: fn,
+			Const:    constant.MakeString("hello"),
+		}
+		for i := 2; i <= depth+1; i++ {
+			prev := ValueID(i - 1)
+			inst := &InstructionIR{
+				ID:        ValueID(i),
+				Operation: IROpPhi,
+				PhiEdges:  []mir.PhiEdge{{Value: prev}, {Value: prev}},
+			}
+			fn.Values[i] = &ValueIR{
+				ID:       ValueID(i),
+				Kind:     ValInstr,
+				Type:     types.Typ[types.String],
+				Function: fn,
+				Def:      inst,
+			}
+		}
+		got, ok := boundedStringLengthIR(fn.Values[depth+1], nil, make(map[*ValueIR]bool))
+		if !ok || got != 5 {
+			t.Fatalf("boundedStringLengthIR(diamond) = (%d, %v), want (5, true)", got, ok)
+		}
+	})
+
+	t.Run("isNilGoMapValueIR", func(t *testing.T) {
+		mapType := types.NewMap(types.Typ[types.Int], types.Typ[types.Int])
+		fn := &FunctionIR{Values: make([]*ValueIR, depth+2)}
+		fn.Values[1] = &ValueIR{
+			ID:       1,
+			Kind:     ValConst,
+			Type:     mapType,
+			Function: fn,
+		}
+		for i := 2; i <= depth+1; i++ {
+			prev := ValueID(i - 1)
+			inst := &InstructionIR{
+				ID:        ValueID(i),
+				Operation: IROpPhi,
+				Args:      []ValueID{prev, prev},
+			}
+			fn.Values[i] = &ValueIR{
+				ID:       ValueID(i),
+				Kind:     ValInstr,
+				Type:     mapType,
+				Function: fn,
+				Def:      inst,
+			}
+		}
+		if !isNilGoMapValueIR(fn, ValueID(depth+1)) {
+			t.Fatal("isNilGoMapValueIR(diamond) = false, want true")
+		}
+	})
 }

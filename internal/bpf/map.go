@@ -451,15 +451,27 @@ func supportedGoMapScalar(typ types.Type) bool {
 }
 
 func isNilGoMapValueIR(function *FunctionIR, id ValueID) bool {
-	return isNilGoMapValueIRSeen(function, id, make(map[ValueID]bool))
+	return isNilGoMapValueIRMemo(function, id, make(map[ValueID]bool), make(map[ValueID]bool))
 }
 
-func isNilGoMapValueIRSeen(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue || seen[id] {
+func isNilGoMapValueIRMemo(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
 		return false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if res, ok := memo[id]; ok {
+		return res
+	}
+	if visiting[id] {
+		return false
+	}
+	visiting[id] = true
+	res := evalNilGoMapValueIR(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func evalNilGoMapValueIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
 	value := function.Value(id)
 	if value == nil {
 		return false
@@ -473,13 +485,13 @@ func isNilGoMapValueIRSeen(function *FunctionIR, id ValueID, seen map[ValueID]bo
 	}
 	switch instruction.Operation {
 	case IROpChangeType, IROpConvert:
-		return len(instruction.Args) == 1 && isNilGoMapValueIRSeen(function, instruction.Args[0], seen)
+		return len(instruction.Args) == 1 && isNilGoMapValueIRMemo(function, instruction.Args[0], visiting, memo)
 	case IROpPhi:
 		if len(instruction.Args) == 0 {
 			return false
 		}
 		for _, edge := range instruction.Args {
-			if !isNilGoMapValueIRSeen(function, edge, seen) {
+			if !isNilGoMapValueIRMemo(function, edge, visiting, memo) {
 				return false
 			}
 		}
@@ -497,7 +509,7 @@ func isNilGoMapValueIRSeen(function *FunctionIR, id ValueID, seen map[ValueID]bo
 				if candidate.Operation != IROpStore || len(candidate.Args) != 2 || candidate.Args[0] != allocation.ID {
 					continue
 				}
-				if !isNilGoMapValueIRSeen(function, candidate.Args[1], seen) {
+				if !isNilGoMapValueIRMemo(function, candidate.Args[1], visiting, memo) {
 					return false
 				}
 			}
@@ -539,11 +551,30 @@ func (compilation *goMapCompilation) resolveIR(function *FunctionIR, id ValueID)
 }
 
 func resolveGoMapMakeIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *InstructionIR {
-	if function == nil || id == NoValue || seen[id] {
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return resolveGoMapMakeMemoIR(function, id, seen, make(map[ValueID]*InstructionIR))
+}
+
+func resolveGoMapMakeMemoIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*InstructionIR) *InstructionIR {
+	if function == nil || id == NoValue {
 		return nil
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if res, ok := memo[id]; ok {
+		return res
+	}
+	if visiting[id] {
+		return nil
+	}
+	visiting[id] = true
+	res := evalResolveGoMapMakeIR(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func evalResolveGoMapMakeIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*InstructionIR) *InstructionIR {
 	value := function.Value(id)
 	if value == nil || value.Def == nil {
 		return nil
@@ -555,7 +586,7 @@ func resolveGoMapMakeIR(function *FunctionIR, id ValueID, seen map[ValueID]bool)
 	case IROpPhi:
 		var identity *InstructionIR
 		for _, edge := range instruction.Args {
-			candidate := resolveGoMapMakeIR(function, edge, seen)
+			candidate := resolveGoMapMakeMemoIR(function, edge, visiting, memo)
 			if candidate == nil || identity != nil && identity != candidate {
 				return nil
 			}
@@ -564,7 +595,7 @@ func resolveGoMapMakeIR(function *FunctionIR, id ValueID, seen map[ValueID]bool)
 		return identity
 	case IROpChangeType, IROpConvert:
 		if len(instruction.Args) == 1 {
-			return resolveGoMapMakeIR(function, instruction.Args[0], seen)
+			return resolveGoMapMakeMemoIR(function, instruction.Args[0], visiting, memo)
 		}
 	case IROpUnOp:
 		if instruction.Token != token.MUL || len(instruction.Args) != 1 {
@@ -580,7 +611,7 @@ func resolveGoMapMakeIR(function *FunctionIR, id ValueID, seen map[ValueID]bool)
 				if candidate.Operation != IROpStore || len(candidate.Args) != 2 || candidate.Args[0] != allocation.ID {
 					continue
 				}
-				makeCandidate := resolveGoMapMakeIR(function, candidate.Args[1], seen)
+				makeCandidate := resolveGoMapMakeMemoIR(function, candidate.Args[1], visiting, memo)
 				if makeCandidate == nil || identity != nil && identity != makeCandidate {
 					return nil
 				}
@@ -598,11 +629,30 @@ func resolveGoMapMakeIR(function *FunctionIR, id ValueID, seen map[ValueID]bool)
 // choice; this check preserves that resolver's behavior while improving the
 // rejection at the operation site.
 func goMapPhiMixesPackageAndLocalIdentityIR(function *FunctionIR, id ValueID, path string, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue || seen[id] {
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return goMapPhiMixesPackageAndLocalIdentityMemoIR(function, id, path, seen, make(map[ValueID]bool))
+}
+
+func goMapPhiMixesPackageAndLocalIdentityMemoIR(function *FunctionIR, id ValueID, path string, visiting, memo map[ValueID]bool) bool {
+	if function == nil || id == NoValue {
 		return false
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if res, ok := memo[id]; ok {
+		return res
+	}
+	if visiting[id] {
+		return false
+	}
+	visiting[id] = true
+	res := evalGoMapPhiMixesPackageAndLocalIdentityIR(function, id, path, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func evalGoMapPhiMixesPackageAndLocalIdentityIR(function *FunctionIR, id ValueID, path string, visiting, memo map[ValueID]bool) bool {
 	value := function.Value(id)
 	if value == nil || value.Def == nil {
 		return false
@@ -619,14 +669,14 @@ func goMapPhiMixesPackageAndLocalIdentityIR(function *FunctionIR, id ValueID, pa
 				packageMap = true
 				continue
 			}
-			if goMapPhiMixesPackageAndLocalIdentityIR(function, incoming, path, seen) {
+			if goMapPhiMixesPackageAndLocalIdentityMemoIR(function, incoming, path, visiting, memo) {
 				return true
 			}
 		}
 		return local && packageMap
 	}
 	if len(value.Def.Args) == 1 {
-		return goMapPhiMixesPackageAndLocalIdentityIR(function, value.Def.Args[0], path, seen)
+		return goMapPhiMixesPackageAndLocalIdentityMemoIR(function, value.Def.Args[0], path, visiting, memo)
 	}
 	return false
 }
