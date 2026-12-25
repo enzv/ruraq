@@ -658,6 +658,7 @@ type RedirectFusionPlan struct {
 // PersistentResourcePlan separates global BPF identities from invocation-local Go maps.
 type PersistentResourcePlan struct {
 	PackagePath     string
+	HasOuterMaps    bool
 	IdentitiesIR    map[*Value]*Global
 	ParameterIR     map[*Value]*Global
 	AmbiguousIR     map[*Value]bool

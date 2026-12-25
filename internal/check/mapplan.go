@@ -1948,8 +1948,15 @@ type redirectFusionPlan = mir.RedirectFusionPlan
 
 type persistentResourcePlan = mir.PersistentResourcePlan
 
+type outerOriginResult struct {
+	global *GlobalIR
+	lookup *InstructionIR
+}
+
 type persistentPlanner struct {
 	*persistentResourcePlan
+	outerOrigins map[*ValueIR]outerOriginResult
+	visitingOrig map[*ValueIR]bool
 }
 
 // PersistentHandlesIR reports whether i belongs to a persistent map operation.
@@ -1957,7 +1964,7 @@ func PersistentHandlesIR(p *persistentResourcePlan, i *InstructionIR) bool {
 	if p == nil {
 		return false
 	}
-	return (&persistentPlanner{p}).HandlesIR(i)
+	return (&persistentPlanner{persistentResourcePlan: p}).HandlesIR(i)
 }
 
 // PersistentGlobalForInstructionIR returns the persistent map global for i.
@@ -1965,7 +1972,7 @@ func PersistentGlobalForInstructionIR(p *persistentResourcePlan, i *InstructionI
 	if p == nil {
 		return nil
 	}
-	return (&persistentPlanner{p}).GlobalForInstructionIR(i)
+	return (&persistentPlanner{persistentResourcePlan: p}).GlobalForInstructionIR(i)
 }
 
 // PersistentGlobalForValueIR returns the persistent map global for value id.
@@ -1973,7 +1980,24 @@ func PersistentGlobalForValueIR(p *persistentResourcePlan, fn *FunctionIR, id Va
 	if p == nil {
 		return nil
 	}
-	return (&persistentPlanner{p}).GlobalForValueIR(fn, id)
+	return (&persistentPlanner{persistentResourcePlan: p}).GlobalForValueIR(fn, id)
+}
+
+func outerMapOriginCandidateType(t types.Type, path string) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if pointer, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(pointer.Elem())
+	}
+	if tuple, ok := t.(*types.Tuple); ok && tuple.Len() > 0 {
+		t = types.Unalias(tuple.At(0).Type())
+	}
+	if _, ok := t.Underlying().(*types.Map); ok {
+		return true
+	}
+	return nativeResourceType(t, path)
 }
 
 func nativeResourceType(t types.Type, path string) bool {
@@ -2088,21 +2112,32 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 	if module == nil {
 		return nil, FormatError("ruraq: cannot plan persistent resources without compiler IR")
 	}
-	plan := &persistentPlanner{persistentResourcePlan: &persistentResourcePlan{
-		PackagePath:     path,
-		IdentitiesIR:    make(map[*ValueIR]*GlobalIR),
-		ParameterIR:     make(map[*ValueIR]*GlobalIR),
-		AmbiguousIR:     make(map[*ValueIR]bool),
-		OperationsIR:    make(map[*InstructionIR]*GlobalIR),
-		OmittedIR:       make(map[*InstructionIR]bool),
-		InnerIR:         make(map[*InstructionIR]*InstructionIR),
-		DeltasIR:        make(map[*InstructionIR]*InstructionIR),
-		FusedLPMLookups: module.FusedLPMLookups,
-		StackPushes:     make(map[*InstructionIR]stackPushPlan),
-		StackPopPeeks:   make(map[*InstructionIR]stackPopPeekPlan),
-		StackElemLoads:  make(map[*InstructionIR]*InstructionIR),
-		RedirectFusions: make(map[*InstructionIR]redirectFusionPlan),
-	}}
+	plan := &persistentPlanner{
+		persistentResourcePlan: &persistentResourcePlan{
+			PackagePath:     path,
+			IdentitiesIR:    make(map[*ValueIR]*GlobalIR),
+			ParameterIR:     make(map[*ValueIR]*GlobalIR),
+			AmbiguousIR:     make(map[*ValueIR]bool),
+			OperationsIR:    make(map[*InstructionIR]*GlobalIR),
+			OmittedIR:       make(map[*InstructionIR]bool),
+			InnerIR:         make(map[*InstructionIR]*InstructionIR),
+			DeltasIR:        make(map[*InstructionIR]*InstructionIR),
+			FusedLPMLookups: module.FusedLPMLookups,
+			StackPushes:     make(map[*InstructionIR]stackPushPlan),
+			StackPopPeeks:   make(map[*InstructionIR]stackPopPeekPlan),
+			StackElemLoads:  make(map[*InstructionIR]*InstructionIR),
+			RedirectFusions: make(map[*InstructionIR]redirectFusionPlan),
+		},
+		outerOrigins: make(map[*ValueIR]outerOriginResult),
+		visitingOrig: make(map[*ValueIR]bool),
+	}
+	for _, global := range module.Globals {
+		if kind, ok := mapResourceTypeForGlobal(global, path); ok &&
+			(kind.Kind == ebpf.ArrayOfMaps || kind.Kind == ebpf.HashOfMaps) {
+			plan.HasOuterMaps = true
+			break
+		}
+	}
 	// Resource globals are identity tokens at run time. Record their canonical
 	// ValueIR keys up front so downstream loads never need the source-side map.
 	for _, function := range module.Functions {
@@ -2112,6 +2147,22 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 		for _, value := range function.Values {
 			if value != nil && value.Kind == ValGlobal && isMapDescriptorIR(value.Global, path) {
 				plan.IdentitiesIR[value] = value.Global
+				if !plan.HasOuterMaps {
+					if kind, ok := mapResourceTypeForGlobal(value.Global, path); ok &&
+						(kind.Kind == ebpf.ArrayOfMaps || kind.Kind == ebpf.HashOfMaps) {
+						plan.HasOuterMaps = true
+					}
+				}
+			}
+		}
+		visiting := make(map[ValueID]bool)
+		memo := make(map[ValueID]*GlobalIR)
+		for _, value := range function.Values {
+			if value == nil || plan.IdentitiesIR[value] != nil {
+				continue
+			}
+			if global := resourceGlobalFromValueMemoIR(function, value.ID, visiting, memo); global != nil && isMapDescriptorIR(global, path) {
+				plan.IdentitiesIR[value] = global
 			}
 		}
 	}
@@ -2309,6 +2360,23 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 			}
 		}
 	}
+	if plan.HasOuterMaps {
+		for _, fn := range module.Functions {
+			if fn == nil {
+				continue
+			}
+			for _, val := range fn.Values {
+				if val == nil || val.Type == nil || !outerMapOriginCandidateType(val.Type, path) {
+					continue
+				}
+				if plan.IdentitiesIR[val] == nil && !plan.AmbiguousIR[val] {
+					if origGlobal, _ := plan.outerMapLookupOriginIR(fn, val.ID); origGlobal != nil {
+						plan.IdentitiesIR[val] = origGlobal
+					}
+				}
+			}
+		}
+	}
 	return plan.persistentResourcePlan, nil
 }
 
@@ -2399,6 +2467,9 @@ func (p *persistentPlanner) propagateParameterIdentitiesIR(module *ModuleIR) {
 				changed = true
 			}
 		}
+		if changed && p.HasOuterMaps && p.outerOrigins != nil {
+			clear(p.outerOrigins)
+		}
 	}
 }
 
@@ -2431,7 +2502,7 @@ func (p *persistentPlanner) markInnerOperationIR(function *FunctionIR, instructi
 		(baseKind.Kind == ebpf.ArrayOfMaps || baseKind.Kind == ebpf.HashOfMaps) {
 		return
 	}
-	originGlobal, origin := p.outerMapLookupOriginIR(function, base, make(map[ValueID]bool))
+	originGlobal, origin := p.outerMapLookupOriginIR(function, base)
 	if originGlobal == global && origin != nil {
 		p.InnerIR[instruction] = origin
 	}
@@ -2475,16 +2546,28 @@ func mapInstructionBaseIsOuterIR(function *FunctionIR, instruction *InstructionI
 	return ok && (kind.Kind == ebpf.ArrayOfMaps || kind.Kind == ebpf.HashOfMaps)
 }
 
-func (p *persistentPlanner) outerMapLookupOriginIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) (*GlobalIR, *InstructionIR) {
-	if p == nil || function == nil || id == NoValue || seen[id] {
+func (p *persistentPlanner) outerMapLookupOriginIR(function *FunctionIR, id ValueID) (*GlobalIR, *InstructionIR) {
+	if p == nil || !p.HasOuterMaps || p.outerOrigins == nil || function == nil || id == NoValue {
 		return nil, nil
 	}
-	seen[id] = true
-	defer delete(seen, id)
 	value := function.Value(id)
 	if value == nil || value.Def == nil {
 		return nil, nil
 	}
+	if res, ok := p.outerOrigins[value]; ok {
+		return res.global, res.lookup
+	}
+	if p.visitingOrig[value] {
+		return nil, nil
+	}
+	p.visitingOrig[value] = true
+	res := p.computeOuterMapLookupOriginIR(function, value)
+	delete(p.visitingOrig, value)
+	p.outerOrigins[value] = res
+	return res.global, res.lookup
+}
+
+func (p *persistentPlanner) computeOuterMapLookupOriginIR(function *FunctionIR, value *ValueIR) outerOriginResult {
 	instruction := value.Def
 	switch instruction.Operation {
 	case IROpLookup, IROpIndexAddr:
@@ -2495,44 +2578,46 @@ func (p *persistentPlanner) outerMapLookupOriginIR(function *FunctionIR, id Valu
 				(kind.Kind == ebpf.ArrayOfMaps || kind.Kind == ebpf.HashOfMaps) {
 				global := p.GlobalForValueIR(function, baseID)
 				if global != nil {
-					return global, instruction
+					return outerOriginResult{global: global, lookup: instruction}
 				}
 			}
 		}
-		return p.outerMapLookupOriginIR(function, baseID, seen)
+		global, lookup := p.outerMapLookupOriginIR(function, baseID)
+		return outerOriginResult{global: global, lookup: lookup}
 	case IROpExtract:
 		if len(instruction.Args) != 0 {
-			return p.outerMapLookupOriginIR(function, instruction.Args[0], seen)
+			global, lookup := p.outerMapLookupOriginIR(function, instruction.Args[0])
+			return outerOriginResult{global: global, lookup: lookup}
 		}
 	case IROpChangeType, IROpConvert, IROpMultiConvert, IROpPhi:
 		var foundGlobal *GlobalIR
 		var foundLookup *InstructionIR
 		for _, candidate := range instruction.Args {
-			global, lookup := p.outerMapLookupOriginIR(function, candidate, seen)
+			global, lookup := p.outerMapLookupOriginIR(function, candidate)
 			if global == nil || lookup == nil {
 				continue
 			}
 			if foundGlobal != nil && (foundGlobal != global || foundLookup != lookup) {
-				return nil, nil
+				return outerOriginResult{}
 			}
 			foundGlobal, foundLookup = global, lookup
 		}
-		return foundGlobal, foundLookup
+		return outerOriginResult{global: foundGlobal, lookup: foundLookup}
 	case IROpUnOp:
 		if instruction.Token != token.MUL || len(instruction.Args) == 0 {
-			return nil, nil
+			return outerOriginResult{}
 		}
 		addressID := instruction.Args[0]
 		// A map-of-maps index is an address in MIR and its load is the
 		// actual outer lookup result. Preserve that origin so subsequent
 		// accesses through a local inner-map variable can use the inner map
 		// template instead of trying to lower the load as another outer op.
-		if global, lookup := p.outerMapLookupOriginIR(function, addressID, seen); global != nil && lookup != nil {
-			return global, lookup
+		if global, lookup := p.outerMapLookupOriginIR(function, addressID); global != nil && lookup != nil {
+			return outerOriginResult{global: global, lookup: lookup}
 		}
 		address := function.Value(addressID)
 		if address == nil {
-			return nil, nil
+			return outerOriginResult{}
 		}
 		for _, block := range function.Blocks {
 			if block == nil {
@@ -2540,14 +2625,14 @@ func (p *persistentPlanner) outerMapLookupOriginIR(function *FunctionIR, id Valu
 			}
 			for _, user := range block.Instructions {
 				if user != nil && user.Operation == IROpStore && len(user.Args) >= 2 && user.Args[0] == addressID {
-					if global, lookup := p.outerMapLookupOriginIR(function, user.Args[1], seen); global != nil {
-						return global, lookup
+					if global, lookup := p.outerMapLookupOriginIR(function, user.Args[1]); global != nil {
+						return outerOriginResult{global: global, lookup: lookup}
 					}
 				}
 			}
 		}
 	}
-	return nil, nil
+	return outerOriginResult{}
 }
 
 // handlesIR reports whether a MIR instruction belongs to a persistent map
@@ -2624,7 +2709,7 @@ func (p *persistentPlanner) GlobalForInstructionIR(instruction *InstructionIR) *
 		}
 	case IROpUnOp:
 		if instruction.Token == token.MUL && len(instruction.Args) != 0 {
-			if global, _ := p.outerMapLookupOriginIR(function, instruction.ID, make(map[ValueID]bool)); global != nil {
+			if global := p.GlobalForValueIR(function, instruction.ID); global != nil {
 				return global
 			}
 			return p.GlobalForValueIR(function, instruction.Args[0])
@@ -2658,33 +2743,57 @@ func (p *persistentPlanner) GlobalForValueIR(function *FunctionIR, id ValueID) *
 	if p == nil || function == nil || id == NoValue {
 		return nil
 	}
-	if value := function.Value(id); value != nil {
-		if value.Global != nil {
-			return value.Global
-		}
-		if p.AmbiguousIR[value] {
-			return nil
-		}
-		if global := p.ParameterIR[value]; global != nil {
-			return global
-		}
-		if global := p.IdentitiesIR[value]; global != nil {
-			return global
-		}
+	value := function.Value(id)
+	if value == nil {
+		return nil
 	}
-	if global := resourceGlobalFromValueIR(function, id, make(map[ValueID]bool)); global != nil {
+	if value.Global != nil {
+		return value.Global
+	}
+	if p.AmbiguousIR[value] {
+		return nil
+	}
+	if global := p.ParameterIR[value]; global != nil {
 		return global
 	}
-	global, _ := p.outerMapLookupOriginIR(function, id, make(map[ValueID]bool))
-	return global
+	if global := p.IdentitiesIR[value]; global != nil {
+		return global
+	}
+	if p.HasOuterMaps && p.outerOrigins != nil && value.Type != nil && outerMapOriginCandidateType(value.Type, p.PackagePath) {
+		global, _ := p.outerMapLookupOriginIR(function, id)
+		return global
+	}
+	return nil
 }
 
 func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
-	if function == nil || id == NoValue || seen[id] {
+	if function == nil || id == NoValue {
 		return nil
 	}
-	seen[id] = true
-	defer delete(seen, id)
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return resourceGlobalFromValueMemoIR(function, id, seen, make(map[ValueID]*GlobalIR))
+}
+
+func resourceGlobalFromValueMemoIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*GlobalIR) *GlobalIR {
+	if function == nil || id == NoValue {
+		return nil
+	}
+	if global, ok := memo[id]; ok {
+		return global
+	}
+	if visiting[id] {
+		return nil
+	}
+	visiting[id] = true
+	res := computeResourceGlobalFromValueIR(function, id, visiting, memo)
+	delete(visiting, id)
+	memo[id] = res
+	return res
+}
+
+func computeResourceGlobalFromValueIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*GlobalIR) *GlobalIR {
 	value := function.Value(id)
 	if value == nil {
 		return nil
@@ -2697,14 +2806,12 @@ func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueI
 	}
 	instruction := value.Def
 	switch instruction.Operation {
-	case IROpChangeType, IROpConvert, IROpMultiConvert, IROpUnOp, IROpIndexAddr, IROpLookup, IROpMapUpdate:
-		return resourceGlobalFromValueIR(function, firstIRArg(instruction), seen)
-	case IROpExtract:
-		return resourceGlobalFromValueIR(function, firstIRArg(instruction), seen)
+	case IROpChangeType, IROpConvert, IROpMultiConvert, IROpUnOp, IROpIndexAddr, IROpLookup, IROpMapUpdate, IROpExtract:
+		return resourceGlobalFromValueMemoIR(function, firstIRArg(instruction), visiting, memo)
 	case IROpPhi:
 		var identity *GlobalIR
 		for _, argument := range instruction.Args {
-			global := resourceGlobalFromValueIR(function, argument, seen)
+			global := resourceGlobalFromValueMemoIR(function, argument, visiting, memo)
 			if global == nil || identity != nil && identity != global {
 				return nil
 			}

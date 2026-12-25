@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/txtar"
 
@@ -799,6 +800,166 @@ func TestExternalABILayoutDiagnostics(t *testing.T) {
 		}
 		if !strings.Contains(diags[1].Message, "exported function EvalMeta parameter m") || !strings.Contains(diags[1].Message, "structs.HostLayout") {
 			t.Errorf("diag[1] = %q, want exported function HostLayout diagnostic", diags[1].Message)
+		}
+	})
+}
+
+func TestOuterMapOriginDiamondMemoAndO1Lookup(t *testing.T) {
+	innerMapType := types.NewMap(types.Typ[types.Uint32], types.Typ[types.Uint64])
+	outerMapType := types.NewMap(types.Typ[types.Uint32], innerMapType)
+	pkg := types.NewPackage("example.com/app", "app")
+	outerVar := types.NewVar(token.NoPos, pkg, "NestedHash", outerMapType)
+	outerGlobal := &mir.Global{
+		Name:          "NestedHash",
+		PkgPath:       "example.com/app",
+		Type:          outerMapType,
+		Object:        outerVar,
+		NativeMapKind: ebpf.HashOfMaps,
+	}
+	otherVar := types.NewVar(token.NoPos, pkg, "OtherHash", outerMapType)
+	otherGlobal := &mir.Global{
+		Name:          "OtherHash",
+		PkgPath:       "example.com/app",
+		Type:          outerMapType,
+		Object:        otherVar,
+		NativeMapKind: ebpf.HashOfMaps,
+	}
+
+	buildDiamondFn := func(conflict bool) (*mir.Func, mir.ValueID, *mir.Inst) {
+		fn := &mir.Func{Name: "DiamondOuter", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
+		blk := &mir.Block{Function: fn, Index: 0}
+		fn.Blocks = []*mir.Block{blk}
+
+		addVal := func(v *mir.Value) mir.ValueID {
+			v.ID = mir.ValueID(len(fn.Values))
+			v.Function = fn
+			fn.Values = append(fn.Values, v)
+			return v.ID
+		}
+		addInst := func(inst *mir.Inst) mir.ValueID {
+			inst.Block = blk
+			id := addVal(&mir.Value{Kind: mir.ValInstr, Type: inst.Type, Def: inst})
+			inst.ID = id
+			blk.Instructions = append(blk.Instructions, inst)
+			return id
+		}
+
+		outerValID := addVal(&mir.Value{
+			Kind:   mir.ValGlobal,
+			Type:   types.NewPointer(outerMapType),
+			Global: outerGlobal,
+		})
+		keyID := addVal(&mir.Value{Kind: mir.ValConst, Type: types.Typ[types.Uint32]})
+		nilInnerID := addVal(&mir.Value{Kind: mir.ValConst, Type: innerMapType})
+
+		lookupID := addInst(&mir.Inst{
+			Operation: mir.OpLookup,
+			Type:      innerMapType,
+			Args:      []mir.ValueID{outerValID, keyID},
+		})
+		lookupInst := fn.Value(lookupID).Def
+
+		// Seed a phi mixing the outer lookup with a nil branch so resourceGlobalFromValueIR
+		// alone returns nil and outerMapLookupOriginIR must resolve the diamond.
+		cur := addInst(&mir.Inst{
+			Operation: mir.OpPhi,
+			Type:      innerMapType,
+			Args:      []mir.ValueID{lookupID, nilInnerID},
+		})
+
+		// Build a 40-level diamond (2^40 distinct paths without memoization).
+		const depth = 40
+		for range depth {
+			left := addInst(&mir.Inst{
+				Operation: mir.OpChangeType,
+				Type:      innerMapType,
+				Args:      []mir.ValueID{cur},
+			})
+			right := addInst(&mir.Inst{
+				Operation: mir.OpConvert,
+				Type:      innerMapType,
+				Args:      []mir.ValueID{cur},
+			})
+			cur = addInst(&mir.Inst{
+				Operation: mir.OpPhi,
+				Type:      innerMapType,
+				Args:      []mir.ValueID{left, right},
+			})
+		}
+
+		if conflict {
+			otherValID := addVal(&mir.Value{
+				Kind:   mir.ValGlobal,
+				Type:   types.NewPointer(outerMapType),
+				Global: otherGlobal,
+			})
+			otherLookupID := addInst(&mir.Inst{
+				Operation: mir.OpLookup,
+				Type:      innerMapType,
+				Args:      []mir.ValueID{otherValID, keyID},
+			})
+			cur = addInst(&mir.Inst{
+				Operation: mir.OpPhi,
+				Type:      innerMapType,
+				Args:      []mir.ValueID{cur, otherLookupID},
+			})
+		}
+		return fn, cur, lookupInst
+	}
+
+	t.Run("reconverging_diamond_preserves_origin_and_o1_lookup", func(t *testing.T) {
+		fn, tipID, wantLookup := buildDiamondFn(false)
+		mod := &mir.Module{
+			Entry:     fn,
+			Functions: []*mir.Func{fn},
+			Globals:   []*mir.Global{outerGlobal},
+		}
+		plan, err := PlanResourcesIR(mod, nil, "ruraq.dev")
+		if err != nil {
+			t.Fatalf("PlanResourcesIR: %v", err)
+		}
+		if !plan.HasOuterMaps {
+			t.Fatalf("plan.HasOuterMaps = false, want true")
+		}
+		if got := PersistentGlobalForValueIR(plan, fn, tipID); got != outerGlobal {
+			t.Fatalf("PersistentGlobalForValueIR(tip) = %v, want %v", got, outerGlobal)
+		}
+
+		// Verify outerMapLookupOriginIR memoizes and returns exact (global, lookup).
+		planner := &persistentPlanner{
+			persistentResourcePlan: plan,
+			outerOrigins:           make(map[*ValueIR]outerOriginResult),
+			visitingOrig:           make(map[*ValueIR]bool),
+		}
+		gotGlobal, gotLookup := planner.outerMapLookupOriginIR(fn, tipID)
+		if gotGlobal != outerGlobal || gotLookup != wantLookup {
+			t.Fatalf("outerMapLookupOriginIR(tip) = (%v, %v), want (%v, %v)", gotGlobal, gotLookup, outerGlobal, wantLookup)
+		}
+
+		// PersistentGlobalForValueIR must be O(1) with zero allocations post-planning.
+		allocs := testing.AllocsPerRun(100, func() {
+			if g := PersistentGlobalForValueIR(plan, fn, tipID); g != outerGlobal {
+				t.Fatalf("unexpected global %v", g)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("PersistentGlobalForValueIR allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("conflicting_outer_origins_return_nil", func(t *testing.T) {
+		fn, tipID, _ := buildDiamondFn(true)
+		mod := &mir.Module{
+			Entry:     fn,
+			Functions: []*mir.Func{fn},
+			Globals:   []*mir.Global{outerGlobal, otherGlobal},
+		}
+		plan, err := PlanResourcesIR(mod, nil, "ruraq.dev")
+		if err != nil {
+			t.Fatalf("PlanResourcesIR: %v", err)
+		}
+		if got := PersistentGlobalForValueIR(plan, fn, tipID); got != nil {
+			t.Fatalf("PersistentGlobalForValueIR(conflict) = %v, want nil", got)
 		}
 	})
 }
