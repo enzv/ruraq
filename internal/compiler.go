@@ -4369,10 +4369,9 @@ type Compiler struct {
 
 // Analyzer checks exported BPF entries and their reachable Go helpers.
 var Analyzer = &analysis.Analyzer{
-	Name:     "ruraq",
-	Doc:      "check ruraq hook signatures, packet access, resources and kernel ownership",
-	Requires: loader.AnalyzerSSARequirements(),
-	Run:      runAnalyzer,
+	Name: "ruraq",
+	Doc:  "check ruraq hook signatures, packet access, resources and kernel ownership",
+	Run:  runAnalyzer,
 }
 
 func newCompiler() *Compiler {
@@ -6747,12 +6746,6 @@ func containsCompiledGoFile(files []string, requested string) bool {
 
 func samePath(a, b string) bool { return loader.SamePath(a, b) }
 
-func AnalyzerSSARequirements() []*analysis.Analyzer { return loader.AnalyzerSSARequirements() }
-
-func buildAnalyzerModuleIR(pass *analysis.Pass, entry *types.Func, sources sourcePackageMap, packagePath string) (*ModuleIR, error) {
-	return loader.BuildAnalyzerModuleIR(pass, entry, sources, packagePath, loaderBuildHooks())
-}
-
 func analyzerSourcePackages(pass *analysis.Pass) sourcePackageMap {
 	return loader.AnalyzerSourcePackages(pass)
 }
@@ -7803,17 +7796,30 @@ func init() {
 func runAnalyzer(pass *analysis.Pass) (any, error) {
 	compiler := NewCompiler("")
 	path := compiler.sourcePackagePath
+	var (
+		sources    sourcePackageMap
+		mirSources map[*types.Package]*mir.SourcePackage
+	)
+	getSources := func() sourcePackageMap {
+		if sources == nil {
+			sources = analyzerSourcePackages(pass)
+		}
+		return sources
+	}
+	buildModule := loader.NewAnalyzerModuleBuilder(pass, loaderBuildHooks())
 	return check.RunAnalyzer(pass, check.AnalyzerHooks{
 		SourcePackagePath: path,
-		SourcePackages: func(pass *analysis.Pass) map[*types.Package]*mir.SourcePackage {
-			return toMIRSources(analyzerSourcePackages(pass))
+		SourcePackages: func(*analysis.Pass) map[*types.Package]*mir.SourcePackage {
+			if mirSources == nil {
+				mirSources = toMIRSources(getSources())
+			}
+			return mirSources
 		},
-		BuildModuleIR: func(pass *analysis.Pass, entry *types.Func, _ map[*types.Package]*mir.SourcePackage, packagePath string) (*ModuleIR, error) {
-			return buildAnalyzerModuleIR(pass, entry, analyzerSourcePackages(pass), packagePath)
+		BuildModuleIR: func(_ *analysis.Pass, entry *types.Func, _ map[*types.Package]*mir.SourcePackage, packagePath string) (*ModuleIR, error) {
+			return buildModule(entry, getSources(), packagePath)
 		},
-		ParsePackageDirectives: func(pkg *mir.SourcePackage, packagePath string) (map[*types.Func]check.ContractView, error) {
-			sources := analyzerSourcePackages(pass)
-			src := sources[pass.Pkg]
+		ParsePackageDirectives: func(_ *mir.SourcePackage, packagePath string) (map[*types.Func]check.ContractView, error) {
+			src := getSources()[pass.Pkg]
 			directives, err := parsePackageDirectives(src, packagePath)
 			out := make(map[*types.Func]check.ContractView, len(directives.entries))
 			for fn, binding := range directives.entries {

@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/passes/buildssa"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -550,48 +549,72 @@ func (loaded *CompiledPkg) RecordToleratedFuncs(tolerated map[*ast.FuncDecl]bool
 	}
 }
 
-// AnalyzerSSARequirements lists the analysis passes needed to build the
-// frontend SSA consumed by the compiler analyzer.
-func AnalyzerSSARequirements() []*analysis.Analyzer {
-	return []*analysis.Analyzer{buildssa.Analyzer}
-}
-
-
-// AnalyzerFunctions obtains functions from buildssa. Its no-return facts can
-// truncate control flow after an intrinsic's userspace panic, so rebuild the
-// package only when that synthetic panic appears.
+// AnalyzerFunctions builds package-local SSA on demand directly from pass.
+// Building directly without buildssa avoids running CFG/SSA construction on
+// non-BPF packages and avoids ctrlflow no-return truncation after intrinsic
+// userspace panics.
 func AnalyzerFunctions(pass *analysis.Pass) []*ssa.Function {
-	ssaResult, ok := pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA)
-	if !ok {
+	if pass == nil || pass.Pkg == nil || pass.Fset == nil || pass.TypesInfo == nil {
 		return nil
 	}
-	functions := ssaResult.SrcFuncs
-	for _, function := range functions {
-		for _, block := range function.Blocks {
-			if len(block.Instrs) == 0 {
+	prog := ssa.NewProgram(pass.Fset, ssa.InstantiateGenerics)
+	created := make(map[*types.Package]bool)
+	var addImports func(pkgs []*types.Package)
+	addImports = func(pkgs []*types.Package) {
+		for _, imp := range pkgs {
+			if imp == nil || imp == types.Unsafe || imp == pass.Pkg || created[imp] {
 				continue
 			}
-			if _, ok := block.Instrs[len(block.Instrs)-1].(*ssa.Panic); !ok {
-				continue
-			}
-			program := ssa.NewProgram(pass.Fset, 0)
-			for _, imported := range pass.Pkg.Imports() {
-				program.CreatePackage(imported, nil, nil, true)
-			}
-			pkg := program.CreatePackage(pass.Pkg, pass.Files, pass.TypesInfo, false)
-			pkg.Build()
-			var result []*ssa.Function
-			for _, candidate := range functions {
-				object, ok := candidate.Object().(*types.Func)
-				if !ok || candidate.Parent() != nil {
-					continue
-				}
-				if rebuilt := program.FuncValue(object); rebuilt != nil {
-					result = append(result, rebuilt)
-				}
-			}
-			return result
+			created[imp] = true
+			addImports(imp.Imports())
+			prog.CreatePackage(imp, nil, nil, true)
 		}
+	}
+	addImports(pass.Pkg.Imports())
+
+	ssaPkg := prog.CreatePackage(pass.Pkg, pass.Files, pass.TypesInfo, true)
+	ssaPkg.Build()
+
+	var functions []*ssa.Function
+	seen := make(map[*ssa.Function]bool)
+	var addWithAnons func(f *ssa.Function)
+	addWithAnons = func(f *ssa.Function) {
+		if f == nil || seen[f] {
+			return
+		}
+		seen[f] = true
+		functions = append(functions, f)
+		for _, anon := range f.AnonFuncs {
+			addWithAnons(anon)
+		}
+	}
+	for _, file := range pass.Files {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil {
+				continue
+			}
+			fnObj, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
+			if !ok || fnObj == nil {
+				continue
+			}
+			addWithAnons(prog.FuncValue(fnObj))
+		}
+	}
+	var instantiated []*ssa.Function
+	for fn := range ssautil.AllFunctions(prog) {
+		if fn != nil && fn.Pkg == ssaPkg && fn.Origin() != nil && !seen[fn] {
+			instantiated = append(instantiated, fn)
+		}
+	}
+	sort.Slice(instantiated, func(i, j int) bool {
+		return instantiated[i].RelString(nil) < instantiated[j].RelString(nil)
+	})
+	for _, fn := range instantiated {
+		addWithAnons(fn)
 	}
 	return functions
 }
@@ -2169,37 +2192,49 @@ func PackageNameQualifier(pkg *types.Package) string {
 }
 
 
-func BuildAnalyzerModuleIR(pass *analysis.Pass, entry *types.Func, sources SourcePackageMap, packagePath string, hooks BuildHooks) (*mir.Module, error) {
-	if pass == nil || entry == nil {
-		return nil, diag.Errorf("ruraq: analyzer entry has no source function")
-	}
-	sourceFunctions := AnalyzerFunctions(pass)
-	entryFunction := (*ssa.Function)(nil)
-	for _, function := range sourceFunctions {
-		object, _ := function.Object().(*types.Func)
-		if object == entry {
-			entryFunction = function
-			break
+// NewAnalyzerModuleBuilder returns a per-pass module builder that constructs
+// SSA lazily on first use and reuses it across entries in the same RunAnalyzer
+// invocation.
+func NewAnalyzerModuleBuilder(pass *analysis.Pass, hooks BuildHooks) func(entry *types.Func, sources SourcePackageMap, packagePath string) (*mir.Module, error) {
+	var (
+		ssaBuilt        bool
+		sourceFunctions []*ssa.Function
+	)
+	return func(entry *types.Func, sources SourcePackageMap, packagePath string) (*mir.Module, error) {
+		if pass == nil || entry == nil {
+			return nil, diag.Errorf("ruraq: analyzer entry has no source function")
 		}
-	}
-	if entryFunction == nil {
-		return nil, diag.Errorf("ruraq: analyzer could not build SSA for entry %s", entry.Name())
-	}
-	functions := make([]*ssa.Function, 0, len(sourceFunctions))
-	functions = append(functions, entryFunction)
-	for _, function := range sourceFunctions {
-		if function != nil && function != entryFunction {
-			functions = append(functions, function)
+		if !ssaBuilt {
+			sourceFunctions = AnalyzerFunctions(pass)
+			ssaBuilt = true
 		}
+		entryFunction := (*ssa.Function)(nil)
+		for _, function := range sourceFunctions {
+			object, _ := function.Object().(*types.Func)
+			if object == entry {
+				entryFunction = function
+				break
+			}
+		}
+		if entryFunction == nil {
+			return nil, diag.Errorf("ruraq: analyzer could not build SSA for entry %s", entry.Name())
+		}
+		functions := make([]*ssa.Function, 0, len(sourceFunctions))
+		functions = append(functions, entryFunction)
+		for _, function := range sourceFunctions {
+			if function != nil && function != entryFunction {
+				functions = append(functions, function)
+			}
+		}
+		module, _, err := BuildModuleIRFrontend(functions, sources, packagePath, hooks)
+		if err != nil {
+			return nil, err
+		}
+		if err := mir.VerifyModule(module); err != nil {
+			return nil, err
+		}
+		return module, nil
 	}
-	module, _, err := BuildModuleIRFrontend(functions, sources, packagePath, hooks)
-	if err != nil {
-		return nil, err
-	}
-	if err := mir.VerifyModule(module); err != nil {
-		return nil, err
-	}
-	return module, nil
 }
 
 func AnalyzerSourcePackages(pass *analysis.Pass) SourcePackageMap {

@@ -3924,6 +3924,82 @@ func TestAnalyzerReportsMissingRequiredSection(t *testing.T) {
 	analysistest.Run(t, filepath.Join(root, "app"), Analyzer, "./missing_section")
 }
 
+func TestAnalyzerOnDemandSSAAndDirectiveOnly(t *testing.T) {
+	if len(Analyzer.Requires) != 0 {
+		t.Fatalf("len(Analyzer.Requires) = %d, want 0 (on-demand SSA)", len(Analyzer.Requires))
+	}
+
+	root := materializeModule(t, "analyzer_contracts")
+	appDir := filepath.Join(root, "app")
+	files := map[string]string{
+		"multihook/clean.go": `package multihook
+
+import "ruraq.dev"
+
+func helper(x uint32) uint32 { return x + 1 }
+
+func HookA(ctx *ruraq.XDP) ruraq.Verdict {
+	if helper(1) == 2 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func HookB(ctx *ruraq.TC) ruraq.Verdict {
+	if helper(2) == 3 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+`,
+		"multihook_bad/bad.go": `package multihook_bad
+
+import (
+	"fmt"
+	"ruraq.dev"
+)
+
+func GoodHook(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func BadHook(ctx *ruraq.TC) ruraq.Verdict {
+	fmt.Println("nope") // want "fmt.Println requires userspace"
+	return ruraq.Pass
+}
+`,
+		"exportonly/exportonly.go": `package exportonly
+
+import "fmt"
+
+//ruraq:export
+func BadExport(x uint32) uint32 {
+	fmt.Println(x) // want "fmt.Println requires userspace"
+	return x
+}
+`,
+		"plain/plain.go": `package plain
+
+import "fmt"
+
+func Userspace(x int) {
+	fmt.Println(x)
+}
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(appDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	analysistest.Run(t, appDir, Analyzer, "./multihook", "./multihook_bad", "./exportonly", "./plain")
+}
+
 func TestTaskIdentityAndAddrPortDeadLoad(t *testing.T) {
 	if _, err := testCompileObject("testdata/tracepoint.go", "TaskIdentityTracepoint", ebpf.TracePoint, &Options{License: "GPL"}); err != nil {
 		t.Fatalf("TaskIdentityTracepoint compile error: %v", err)
