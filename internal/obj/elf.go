@@ -5,14 +5,14 @@ package obj
 
 import (
 	"bytes"
+	"cmp"
 	"debug/elf"
 	"encoding/binary"
-	"fmt"
+	"go/types"
 	"io"
 	stdmaps "maps"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -22,38 +22,177 @@ import (
 	"ruraq.dev/internal/diag"
 )
 
+func errf(format string, args ...any) error { return diag.Errorf(format, args...) }
+func wrap(msg string, err error) error      { return diag.Wrap(msg, err) }
+
 const (
-	ELFHeaderSize  = 64
-	ELFSectionSize = 64
-	ELFSymbolSize  = 24
-	ELFRelSize     = 16
-
-	BPFRel64_32   = 10
-	BPFRel64_64   = 1
-	BPFRel64Abs64 = 2
-
+	ELFHeaderSize        = 64
+	ELFSectionSize       = 64
+	ELFSymbolSize        = 24
+	ELFRelSize           = 16
+	BPFRel64_32          = 10
+	BPFRel64_64          = 1
+	BPFRel64Abs64        = 2
 	StructOpsLinkSection = ".struct_ops.link"
 	StructOpsMapName     = "ruraq_ops"
+	MaxRodataBlobBytes   = 256 * 1024
 )
 
-// Section describes one raw ELF section being assembled into a BPF object.
-type Section struct {
-	Name      string
-	Type      elf.SectionType
-	Flags     elf.SectionFlag
-	Data      []byte
-	Size      uint64
-	Align     uint64
-	Link      uint32
-	Info      uint32
-	EntrySize uint64
-	Offset    uint64
+type DataVariable struct {
+	Name, TypeName string
+	Offset, Size   uint32
+	Type           btf.Type
 }
 
-// Function describes one compiled BPF function or subprogram emitted into an ELF.
+type DataSection struct {
+	Name             string
+	Data             []byte
+	Size, Align      uint64
+	Writable, NoBits bool
+	Variables        []DataVariable
+}
+
+type rodataKey struct {
+	align uint8
+	bytes string
+}
+
+type RodataBuilder struct {
+	buf   []byte
+	align uint64
+	offs  map[rodataKey]uint32
+	vars  []DataVariable
+}
+
+func NewRodataBuilder(ex *DataSection) *RodataBuilder {
+	b := &RodataBuilder{align: 1, offs: map[rodataKey]uint32{}}
+	if ex != nil && len(ex.Data) > 0 {
+		b.buf, b.align, b.vars = append([]byte(nil), ex.Data...), max(1, ex.Align), append([]DataVariable(nil), ex.Variables...)
+	}
+	return b
+}
+
+func (b *RodataBuilder) Intern(align uint8, raw []byte) (uint32, error) {
+	align = max(1, align)
+	if len(raw) == 0 {
+		raw = []byte{0}
+	}
+	k := rodataKey{align, string(raw)}
+	if o, ok := b.offs[k]; ok {
+		return o, nil
+	}
+	b.buf = AlignBytes(b.buf, uint64(align))
+	if uint64(len(b.buf))+uint64(len(raw)) > math.MaxUint32 {
+		return 0, errf(".rodata exceeds 32-bit limit")
+	}
+	o := uint32(len(b.buf))
+	b.buf, b.align, b.offs[k] = append(b.buf, raw...), max(b.align, uint64(align)), o
+	return o, nil
+}
+
+func (b *RodataBuilder) Section() (DataSection, bool) {
+	if b == nil || len(b.buf) == 0 {
+		return DataSection{}, false
+	}
+	return DataSection{Name: ".rodata", Data: b.buf, Size: uint64(len(b.buf)), Align: b.align, Variables: b.vars}, true
+}
+
+func NormalizeDataSection(s DataSection) DataSection {
+	if s.Size == 0 {
+		s.Size = uint64(len(s.Data))
+	}
+	s.Align = max(1, s.Align)
+	if strings.HasPrefix(s.Name, ".rodata") {
+		s.Writable = false
+	} else if strings.HasPrefix(s.Name, ".bss") {
+		s.Writable = true
+	}
+	return s
+}
+
+func BuildDataSectionBTF(secs []DataSection) ([]btf.Type, error) {
+	var out []btf.Type
+	for _, s := range secs {
+		if len(s.Variables) == 0 {
+			continue
+		}
+		if SectionSize(s) > math.MaxUint32 {
+			return nil, errf("data section %s exceeds BTF limit", s.Name)
+		}
+		vars := make([]btf.VarSecinfo, len(s.Variables))
+		for i, v := range s.Variables {
+			if v.Type == nil {
+				return nil, errf("data var %q missing BTF type", v.Name)
+			}
+			vars[i] = btf.VarSecinfo{Type: &btf.Var{Name: v.Name, Type: v.Type, Linkage: btf.GlobalVar}, Offset: v.Offset, Size: v.Size}
+		}
+		out = append(out, &btf.Datasec{Name: s.Name, Size: uint32(SectionSize(s)), Vars: vars})
+	}
+	return out, nil
+}
+
+func ValidDataSectionName(n string) bool {
+	return n == ".data" || n == ".bss" || strings.HasPrefix(n, ".rodata") || strings.HasPrefix(n, ".bss.")
+}
+
+func SectionSize(s DataSection) uint64 {
+	if s.Size != 0 {
+		return s.Size
+	}
+	return uint64(len(s.Data))
+}
+
+func badDataSec(s DataSection) bool {
+	sz := SectionSize(s)
+	return sz == 0 || (s.NoBits && len(s.Data) != 0) || (!s.NoBits && uint64(len(s.Data)) != sz)
+}
+
+func RodataScalarElementSize(typ types.Type) (uint8, bool) {
+	if b, ok := unGo(typ).Underlying().(*types.Basic); ok && b.Kind() != types.Bool {
+		if s, ok := btfBasicInts[b.Kind()]; ok {
+			return uint8(s.sz), true
+		}
+	}
+	return 0, false
+}
+
+func SerializeRodataScalarArray(elemType types.Type, vals []int64, bo binary.ByteOrder) ([]byte, uint8, bool) {
+	sz, ok := RodataScalarElementSize(elemType)
+	if !ok {
+		return nil, 0, false
+	}
+	if bo == nil {
+		bo = binary.LittleEndian
+	}
+	out := make([]byte, len(vals)*int(sz))
+	for i, v := range vals {
+		o := i * int(sz)
+		switch sz {
+		case 1:
+			out[o] = byte(v)
+		case 2:
+			bo.PutUint16(out[o:], uint16(v))
+		case 4:
+			bo.PutUint32(out[o:], uint32(v))
+		case 8:
+			bo.PutUint64(out[o:], uint64(v))
+		}
+	}
+	return out, sz, true
+}
+
+type Section struct {
+	Name              string
+	Type              elf.SectionType
+	Flags             elf.SectionFlag
+	Data              []byte
+	Size, Align       uint64
+	EntrySize, Offset uint64
+	Link, Info        uint32
+}
+
 type Function struct {
-	Name         string
-	Symbol       string
+	Name, Symbol string
 	Section      string
 	Value        uint64
 	Code         []byte
@@ -62,7 +201,6 @@ type Function struct {
 	Global       bool
 }
 
-// Program describes one entry program and its metadata for ELF object assembly.
 type Program struct {
 	Program         *ebpf.ProgramSpec
 	HasContract     bool
@@ -77,1317 +215,796 @@ type Program struct {
 	SlogSites       []SlogSite
 }
 
-// Relocation describes one SHT_REL entry in a BPF ELF object.
 type Relocation struct {
-	Offset      uint64
-	SymbolIndex uint32
-	TypeID      uint32
+	Offset              uint64
+	SymbolIndex, TypeID uint32
 }
 
-// MapSymbol describes one map symbol emitted into the .maps section.
 type MapSymbol struct {
-	Name   string
-	Offset uint64
-	Size   uint64
+	Name         string
+	Offset, Size uint64
 }
 
-// StructOpsReloc records a callback relocation inside a .struct_ops.link table.
-type StructOpsReloc struct {
-	MemberOffset uint64
-	EntryName    string
+type opsTable struct {
+	name      string
+	st        *btf.Struct
+	off       uint32
+	callbacks []string
 }
 
-// StructOpsTableEmission describes one struct_ops callback table to emit into
-// .struct_ops.link along with its BTF struct and callback relocations.
-type StructOpsTableEmission struct {
-	MapName   string
-	BTFStruct *btf.Struct
-	Offset    uint32
-	Relocs    []StructOpsReloc
-}
-
-// GPLCompatibleLicense reports whether license is recognized by the Linux
-// kernel BPF verifier as GPL-compatible.
-func GPLCompatibleLicense(license string) bool {
-	switch license {
+func GPLCompatibleLicense(lic string) bool {
+	switch lic {
 	case "GPL", "GPL v2", "GPL and additional rights", "Dual BSD/GPL", "Dual MIT/GPL", "Dual MPL/GPL":
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-// ValidateKernelHelperLicense verifies that GPL-only helpers, kfuncs, and
-// netfilter packet reads are only emitted in objects with a GPL-compatible license.
-func ValidateKernelHelperLicense(instructions asm.Instructions, relocations []CORERelocation, license string) error {
-	if GPLCompatibleLicense(license) {
+func validateLicense(p *ebpf.ProgramSpec, relos []CORERelocation) error {
+	if GPLCompatibleLicense(p.License) {
 		return nil
 	}
-	for _, relocation := range relocations {
-		if relocation.TargetType == NetfilterPacketProjection.Root {
-			return diag.Errorf("Netfilter kernel packet reads require a GPL-compatible BPF object license")
+	if p.Type == ebpf.LSM {
+		return errf("ruraq: LSM programs require a GPL-compatible BPF object license")
+	}
+	if p.Type == ebpf.StructOps {
+		return errf("ruraq: struct_ops requires a GPL-compatible BPF object license")
+	}
+	for _, r := range relos {
+		if r.TargetType == NetfilterPacketProjection.Root {
+			return errf("Netfilter kernel packet reads require a GPL-compatible BPF object license")
 		}
 	}
-	for _, instruction := range instructions {
-		// Linux's verifier requires a GPL-compatible license for every kfunc.
-		if instruction.IsKfuncCall() {
-			return diag.Errorf("%s requires a GPL-compatible BPF object license", instruction.Reference())
+	for _, ins := range p.Instructions {
+		if ins.IsKfuncCall() {
+			return errf("%s requires a GPL-compatible BPF object license", ins.Reference())
 		}
-		if !instruction.IsBuiltinCall() {
-			continue
-		}
-		helper := asm.BuiltinFunc(instruction.Constant)
-		switch helper {
-		case asm.FnGetCurrentTaskBtf, asm.FnTaskPtRegs, asm.FnTracePrintk, asm.FnTimerInit, asm.FnTimerSetCallback, asm.FnTimerStart,
-			asm.FnProbeReadKernel, asm.FnProbeReadUser, asm.FnTaskStorageGet, asm.FnTaskStorageDelete:
-			return diag.Errorf("%s requires a GPL-compatible BPF object license", helper)
+		if ins.IsBuiltinCall() {
+			switch h := asm.BuiltinFunc(ins.Constant); h {
+			case asm.FnGetCurrentTaskBtf, asm.FnTaskPtRegs, asm.FnTracePrintk, asm.FnTimerInit,
+				asm.FnTimerSetCallback, asm.FnTimerStart, asm.FnProbeReadKernel, asm.FnProbeReadUser,
+				asm.FnTaskStorageGet, asm.FnTaskStorageDelete:
+				return errf("%s requires a GPL-compatible BPF object license", h)
+			}
 		}
 	}
 	return nil
 }
 
-func collectSlogSites(programs []Program) ([]SlogSite, error) {
-	slogByID := make(map[uint16]SlogSite)
+func collectSlogSites(progs []Program) ([]SlogSite, error) {
+	byID := map[uint16]SlogSite{}
 	var sites []SlogSite
-	for _, item := range programs {
-		if !item.HasContract || item.Program == nil {
-			continue
-		}
-		for _, site := range item.SlogSites {
-			if previous, ok := slogByID[site.ID]; ok {
-				if !EqualSlogSite(previous, site) {
-					return nil, diag.Errorf("ruraq: slog site ID %d identifies more than one call site", site.ID)
+	for _, p := range progs {
+		for _, s := range p.SlogSites {
+			if !p.HasContract || p.Program == nil {
+				break
+			}
+			if prev, ok := byID[s.ID]; ok {
+				if !EqualSlogSite(prev, s) {
+					return nil, errf("duplicate slog ID %d", s.ID)
 				}
 				continue
 			}
-			slogByID[site.ID] = site
-			sites = append(sites, site)
+			byID[s.ID], sites = s, append(sites, s)
 		}
 	}
-	if len(sites) == 0 {
-		return nil, nil
-	}
-	sort.Slice(sites, func(i, j int) bool { return sites[i].ID < sites[j].ID })
+	slices.SortFunc(sites, func(a, b SlogSite) int { return cmp.Compare(a.ID, b.ID) })
 	return sites, nil
 }
 
-func buildStructOpsTables(programs []Program, objectMaps map[string]*ebpf.MapSpec) ([]StructOpsTableEmission, *btf.Datasec, error) {
-	type tableBuilder struct {
-		mapName string
-		btfName string
-		members []btf.Member
-		relocs  []StructOpsReloc
-	}
-	builders := make(map[string]*tableBuilder)
-	var order []string
-	for _, item := range programs {
-		if item.Program == nil || item.Program.Type != ebpf.StructOps {
+func buildOpsTables(progs []Program, objMaps map[string]*ebpf.MapSpec) ([]opsTable, *btf.Datasec, error) {
+	blds := map[string]*opsTable{}
+	for _, p := range progs {
+		if p.Program == nil || p.Program.Type != ebpf.StructOps {
 			continue
 		}
-		if item.StructOps == nil || len(item.StructOps.Members) != 1 {
-			return nil, nil, diag.Errorf("ruraq: struct_ops requires a resolved callback member")
+		if p.StructOps == nil || len(p.StructOps.Members) != 1 {
+			return nil, nil, errf("struct_ops requires callback")
 		}
-		tableName := StructOpsMapName
-		if item.StructOpsTable != "" {
-			tableName = item.StructOpsTable
+		tbl := p.StructOpsTable
+		if tbl == "" {
+			tbl = StructOpsMapName
 		}
-		b := builders[tableName]
+		b := blds[tbl]
 		if b == nil {
-			if _, exists := objectMaps[tableName]; exists {
-				return nil, nil, diag.Errorf("ruraq: map name %q is reserved by struct_ops table", tableName)
+			if _, dup := objMaps[tbl]; dup {
+				return nil, nil, errf("map %q reserved by struct_ops", tbl)
 			}
-			b = &tableBuilder{mapName: tableName, btfName: item.StructOps.Name}
-			builders[tableName] = b
-			order = append(order, tableName)
+			b = &opsTable{name: tbl, st: kpS(p.StructOps.Name, 0)}
+			blds[tbl] = b
 		}
-		if b.btfName != item.StructOps.Name {
-			return nil, nil, diag.Errorf("ruraq: struct_ops table %q has conflicting BTF types %q and %q", tableName, b.btfName, item.StructOps.Name)
+		if b.st.Name != p.StructOps.Name {
+			return nil, nil, errf("struct_ops %q conflicting types", tbl)
 		}
-		member := item.StructOps.Members[0]
-		memberOffsetBytes := uint64(len(b.members) * 8)
-		member.Offset = btf.Bits(memberOffsetBytes * 8)
-		b.members = append(b.members, member)
-		b.relocs = append(b.relocs, StructOpsReloc{
-			MemberOffset: memberOffsetBytes,
-			EntryName:    item.Program.Name,
-		})
+		m := p.StructOps.Members[0]
+		m.Offset = btf.Bits(len(b.st.Members) * 64)
+		b.st.Members, b.callbacks = append(b.st.Members, m), append(b.callbacks, p.Program.Name)
 	}
-	if len(order) == 0 {
+	if len(blds) == 0 {
 		return nil, nil, nil
 	}
-	slices.Sort(order)
-	tables := make([]StructOpsTableEmission, 0, len(order))
+	var tables []opsTable
 	var vars []btf.VarSecinfo
-	var currentOffset uint32
-	for _, name := range order {
-		b := builders[name]
-		size := uint32(len(b.members) * 8)
-		st := &btf.Struct{
-			Name:    b.btfName,
-			Size:    size,
-			Members: b.members,
-		}
-		tables = append(tables, StructOpsTableEmission{
-			MapName:   b.mapName,
-			BTFStruct: st,
-			Offset:    currentOffset,
-			Relocs:    b.relocs,
-		})
-		vars = append(vars, btf.VarSecinfo{
-			Type:   &btf.Var{Name: b.mapName, Type: st, Linkage: btf.GlobalVar},
-			Offset: currentOffset,
-			Size:   size,
-		})
-		currentOffset += size
+	var off uint32
+	for _, n := range sortedKeys(blds) {
+		b := blds[n]
+		sz := uint32(len(b.st.Members) * 8)
+		b.st.Size, b.off = sz, off
+		tables = append(tables, *b)
+		vars = append(vars, btf.VarSecinfo{Type: &btf.Var{Name: b.name, Type: b.st, Linkage: btf.GlobalVar}, Offset: off, Size: sz})
+		off += sz
 	}
-	datasec := &btf.Datasec{
-		Name: StructOpsLinkSection,
-		Size: currentOffset,
-		Vars: vars,
-	}
-	return tables, datasec, nil
+	return tables, &btf.Datasec{Name: StructOpsLinkSection, Size: off, Vars: vars}, nil
 }
 
-// MergeDataSections merges and validates data sections across all programs in an object.
-func MergeDataSections(programs []Program) ([]DataSection, error) {
-	merged := make(map[string]DataSection)
-	for _, program := range programs {
-		for _, section := range program.DataSections {
-			section = NormalizeDataSection(section)
-			if !ValidDataSectionName(section.Name) {
-				return nil, diag.Errorf("ruraq: unsupported data section %q", section.Name)
+func mergeDataSecs(progs []Program) ([]DataSection, error) {
+	merged := map[string]DataSection{}
+	for _, p := range progs {
+		for _, s := range p.DataSections {
+			s = NormalizeDataSection(s)
+			if !ValidDataSectionName(s.Name) || badDataSec(s) {
+				return nil, errf("invalid data section %q", s.Name)
 			}
-			if SectionSize(section) == 0 || section.NoBits && len(section.Data) != 0 || !section.NoBits && uint64(len(section.Data)) != SectionSize(section) {
-				return nil, diag.Errorf("ruraq: data section %s is empty", section.Name)
-			}
-			if previous, exists := merged[section.Name]; exists {
-				if !EqualDataSections(previous, section) {
-					return nil, diag.Errorf("ruraq: data section %q has conflicting contents", section.Name)
+			if prev, ok := merged[s.Name]; ok {
+				if SectionSize(prev) != SectionSize(s) || prev.Writable != s.Writable || prev.NoBits != s.NoBits || prev.Align != s.Align || !bytes.Equal(prev.Data, s.Data) ||
+					!slices.EqualFunc(prev.Variables, s.Variables, func(a, b DataVariable) bool {
+						return a.Name == b.Name && a.Offset == b.Offset && a.Size == b.Size && a.TypeName == b.TypeName
+					}) {
+					return nil, errf("conflicting data section %q", s.Name)
 				}
 				continue
 			}
-			section.Data = append([]byte(nil), section.Data...)
-			merged[section.Name] = section
+			s.Data = append([]byte(nil), s.Data...)
+			merged[s.Name] = s
 		}
 	}
-
-	sections := make([]DataSection, 0, len(merged))
-	for _, section := range merged {
-		sections = append(sections, section)
+	out := make([]DataSection, 0, len(merged))
+	for _, n := range sortedKeys(merged) {
+		out = append(out, merged[n])
 	}
-	sort.Slice(sections, func(i, j int) bool { return sections[i].Name < sections[j].Name })
-	return sections, nil
+	return out, nil
 }
 
-// NormalizeDataSectionMaps updates map specs and map descriptors for global
-// data sections (.data, .rodata, .bss).
-func NormalizeDataSectionMaps(maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor, sections []DataSection) (map[string]*ebpf.MapSpec, map[string]MapDescriptor, error) {
-	resultMaps := make(map[string]*ebpf.MapSpec, len(maps))
-	for name, spec := range maps {
-		resultMaps[name] = spec.Copy()
+func normDataMaps(maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor, secs []DataSection) (map[string]*ebpf.MapSpec, map[string]MapDescriptor, error) {
+	rm, rd := make(map[string]*ebpf.MapSpec, len(maps)), stdmaps.Clone(descs)
+	for k, v := range maps {
+		rm[k] = v.Copy()
 	}
-	resultDescs := make(map[string]MapDescriptor, len(descs))
-	for name, desc := range descs {
-		resultDescs[name] = desc
+	if len(rm) != len(rd) {
+		return nil, nil, errf("map specs/metadata mismatch")
 	}
-	if len(resultMaps) != len(resultDescs) {
-		return nil, nil, diag.Errorf("ruraq: map specs and map metadata differ in size")
-	}
-	for _, section := range sections {
-		data := section.Data
-		if SectionSize(section) == 0 || section.NoBits && len(data) != 0 || !section.NoBits && uint64(len(data)) != SectionSize(section) {
-			return nil, nil, diag.Errorf("ruraq: build %s: data section is empty", section.Name)
+	for _, s := range secs {
+		sp, d := rm[s.Name], rd[s.Name]
+		if badDataSec(s) || sp == nil || !d.DataSection || SectionSize(s) > math.MaxUint32 {
+			return nil, nil, errf("invalid map metadata %s", s.Name)
 		}
-		spec := resultMaps[section.Name]
-		desc, ok := resultDescs[section.Name]
-		if spec == nil || !ok || !desc.DataSection {
-			return nil, nil, diag.Errorf("ruraq: %s data section has no matching map metadata", section.Name)
+		sp.ValueSize, sp.MaxEntries, sp.Contents = uint32(SectionSize(s)), 1, nil
+		if !s.NoBits {
+			sp.Contents = []ebpf.MapKV{{Key: uint32(0), Value: s.Data}}
 		}
-		if SectionSize(section) > uint64(^uint32(0)) {
-			return nil, nil, diag.Errorf("ruraq: %s data exceeds the map value limit", section.Name)
-		}
-		const readonlyProgram = uint32(1 << 7)
-		spec.ValueSize = uint32(SectionSize(section))
-		spec.MaxEntries = 1
-		spec.Contents = nil
-		if !section.NoBits {
-			spec.Contents = []ebpf.MapKV{{Key: uint32(0), Value: data}}
-		}
-		if strings.HasPrefix(section.Name, ".rodata") {
-			spec.Flags |= readonlyProgram
+		if strings.HasPrefix(s.Name, ".rodata") {
+			sp.Flags |= 1 << 7
 		} else {
-			spec.Flags &^= readonlyProgram
+			sp.Flags &^= 1 << 7
 		}
-		desc.MaxEntries = 1
-		resultDescs[section.Name] = desc
+		d.MaxEntries = 1
+		rd[s.Name] = d
 	}
-	return resultMaps, resultDescs, nil
+	return rm, rd, nil
 }
 
-// WriteELFObject writes a Cilium and libbpf compatible ELF object for one
-// program, its maps, and its BPF subprograms.
-func WriteELFObject(program *ebpf.ProgramSpec, hasContract bool, structOpsTable string, functionSymbols []string, maps map[string]*ebpf.MapSpec, mapDescs map[string]MapDescriptor, dataSections []DataSection, byteOrder binary.ByteOrder, includeBTF bool, coreRelocations []CORERelocation, btfTypes []btf.Type, btfSources map[string]SourceLocation, sourcePackagePath string, structOps *btf.Struct, slogSiteLists ...[]SlogSite) ([]byte, error) {
-	var slogSites []SlogSite
-	if len(slogSiteLists) != 0 {
-		slogSites = slogSiteLists[0]
+// WriteELFObject delegates single-program ELF emission to WriteELFPrograms.
+func WriteELFObject(p *ebpf.ProgramSpec, hc bool, opsTbl string, fnSyms []string, maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor, ds []DataSection, bo binary.ByteOrder, btfOn bool, relos []CORERelocation, btfTypes []btf.Type, srcs map[string]SourceLocation, srcPkg string, ops *btf.Struct, slogs ...[]SlogSite) ([]byte, error) {
+	var ss []SlogSite
+	if len(slogs) != 0 {
+		ss = slogs[0]
 	}
-	return WriteELFPrograms([]Program{{
-		Program:         program,
-		HasContract:     hasContract,
-		StructOpsTable:  structOpsTable,
-		FunctionSymbols: functionSymbols,
-		DataSections:    dataSections,
-		IncludeBTF:      includeBTF,
-		CORERelocations: coreRelocations,
-		BTFTypes:        btfTypes,
-		BTFSources:      btfSources,
-		StructOps:       structOps,
-		SlogSites:       slogSites,
-	}}, maps, mapDescs, byteOrder, includeBTF, sourcePackagePath)
+	return WriteELFPrograms([]Program{{p, hc, opsTbl, fnSyms, ds, btfOn, relos, btfTypes, srcs, ops, ss}}, maps, descs, bo, btfOn, srcPkg)
 }
 
-// WriteELFPrograms writes a Cilium and libbpf compatible ELF object for one or
-// more programs, their shared maps, data sections, and BTF/CO-RE metadata.
-func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDescs map[string]MapDescriptor, byteOrder binary.ByteOrder, includeBTF bool, sourcePackagePath string) ([]byte, error) {
-	if len(programs) == 0 {
-		return nil, diag.Errorf("ruraq: object has no programs")
+// WriteELFPrograms writes a Cilium- and libbpf-compatible ELF64 BPF object.
+func WriteELFPrograms(progs []Program, maps map[string]*ebpf.MapSpec, mapDescs map[string]MapDescriptor, bo binary.ByteOrder, includeBTF bool, srcPkg string) ([]byte, error) {
+	if len(progs) == 0 || progs[0].Program == nil || len(maps) != len(mapDescs) {
+		return nil, errf("ruraq: empty program or map metadata mismatch")
 	}
-	if programs[0].Program == nil {
-		return nil, diag.Errorf("ruraq: cannot write an empty program object")
+	lic := progs[0].Program.License
+	if strings.ContainsRune(lic, '\x00') {
+		return nil, errf("ruraq: license contains NUL")
 	}
-	if len(maps) != len(mapDescs) {
-		return nil, diag.Errorf("ruraq: map specs and map metadata differ in size")
+	dataSecs, err := mergeDataSecs(progs)
+	if err != nil {
+		return nil, err
 	}
-	license := programs[0].Program.License
-	if strings.ContainsRune(license, '\x00') {
-		return nil, diag.Errorf("ruraq: license contains a NUL byte")
+	objMaps, objDescs, err := normDataMaps(maps, mapDescs, dataSecs)
+	if err != nil {
+		return nil, err
+	}
+	opsTables, opsDS, err := buildOpsTables(progs, objMaps)
+	if err != nil {
+		return nil, err
+	}
+	var allBTF []btf.Type
+	if opsDS != nil {
+		allBTF, includeBTF = append(allBTF, opsDS), true
+	}
+	if dataBTF, err := BuildDataSectionBTF(dataSecs); err != nil {
+		return nil, err
+	} else if len(dataBTF) != 0 {
+		allBTF, includeBTF = append(allBTF, dataBTF...), true
 	}
 
-	sectionOrder := make([]string, 0, len(programs))
-	sectionSet := make(map[string]struct{}, len(programs))
-	programNames := make(map[string]struct{}, len(programs))
-	var functions []Function
-	var allCoreRelocations []CORERelocation
-	var allBTFTypes []btf.Type
-	btfFuncsByName := make(map[string]*btf.Func)
-	for _, item := range programs {
-		for _, typ := range item.BTFTypes {
-			if fn, ok := typ.(*btf.Func); ok && fn.Name != "" {
-				btfFuncsByName[fn.Name] = fn
-			}
+	var fns []Function
+	var progSecs []string
+	var allRelos []CORERelocation
+	progNames, kfSet := map[string]bool{}, map[string]bool{}
+	for _, it := range progs {
+		p := it.Program
+		if p == nil || len(p.Instructions) == 0 || p.License != lic {
+			return nil, errf("ruraq: empty program or mismatched license")
 		}
-	}
-	dataSections, err := MergeDataSections(programs)
-	if err != nil {
-		return nil, err
-	}
-	objectMaps, objectMapDescs, err := NormalizeDataSectionMaps(maps, mapDescs, dataSections)
-	if err != nil {
-		return nil, err
-	}
-	structOpsTables, structOpsDatasec, err := buildStructOpsTables(programs, objectMaps)
-	if err != nil {
-		return nil, err
-	}
-	if structOpsDatasec != nil {
-		allBTFTypes = append(allBTFTypes, structOpsDatasec)
-		includeBTF = true
-	}
-	dataBTFTypes, err := BuildDataSectionBTF(dataSections)
-	if err != nil {
-		return nil, err
-	}
-	if len(dataBTFTypes) != 0 {
-		allBTFTypes = append(allBTFTypes, dataBTFTypes...)
-		includeBTF = true
-	}
-	for _, item := range programs {
-		program := item.Program
-		if program == nil || len(program.Instructions) == 0 {
-			return nil, diag.Errorf("ruraq: cannot write an empty program object")
-		}
-		if program.License != license {
-			return nil, diag.Errorf("ruraq: programs in one ELF must use the same license")
-		}
-		if program.Type == ebpf.LSM && !GPLCompatibleLicense(program.License) {
-			return nil, diag.Errorf("ruraq: LSM programs require a GPL-compatible BPF object license")
-		}
-		if program.Type == ebpf.StructOps {
-			if !GPLCompatibleLicense(program.License) {
-				return nil, diag.Errorf("ruraq: struct_ops requires a GPL-compatible BPF object license")
-			}
-		}
-		if err := ValidateKernelHelperLicense(program.Instructions, item.CORERelocations, program.License); err != nil {
+		if err := validateLicense(p, it.CORERelocations); err != nil {
 			return nil, err
 		}
-		isTextLibrary := program.SectionName == ".text" && !item.HasContract
-		if program.SectionName == "" || (program.SectionName == ".text" && item.HasContract) {
-			return nil, diag.Errorf("ruraq: program section is empty or reserved")
+		isLib := p.SectionName == ".text" && !it.HasContract
+		if p.SectionName == "" || (p.SectionName == ".text" && it.HasContract) || len(it.FunctionSymbols) == 0 {
+			return nil, errf("ruraq: invalid section or entry symbol")
 		}
-		if len(item.FunctionSymbols) == 0 {
-			return nil, diag.Errorf("ruraq: object has no entry function symbol")
+		entry := p.Name
+		if isLib && entry == "" {
+			entry = it.FunctionSymbols[0]
 		}
-		entryName := program.Name
-		if isTextLibrary && entryName == "" {
-			entryName = item.FunctionSymbols[0]
+		if entry == "" || strings.ContainsRune(entry, '\x00') || progNames[entry] {
+			return nil, errf("ruraq: invalid or duplicate program %q", entry)
 		}
-		if strings.ContainsRune(entryName, '\x00') || entryName == "" {
-			return nil, diag.Errorf("ruraq: program name is empty or contains a NUL byte")
+		progNames[entry] = true
+		if !isLib && !slices.Contains(progSecs, p.SectionName) {
+			progSecs = append(progSecs, p.SectionName)
 		}
-		if _, exists := programNames[entryName]; exists {
-			return nil, diag.Errorf("ruraq: duplicate program name %q", entryName)
-		}
-		programNames[entryName] = struct{}{}
-		if !isTextLibrary {
-			if _, exists := sectionSet[program.SectionName]; !exists {
-				sectionSet[program.SectionName] = struct{}{}
-				sectionOrder = append(sectionOrder, program.SectionName)
-			}
-		}
-		part, err := SplitObjectFunctions(program.Instructions, item.FunctionSymbols, entryName, item.BTFSources)
+		part, err := splitFuncs(p.Instructions, it.FunctionSymbols, entry, it.BTFSources)
 		if err != nil {
 			return nil, err
 		}
-		for index := range part {
-			if index == 0 {
-				part[index].Section = program.SectionName
-			} else {
-				part[index].Section = ".text"
+		for i := range part {
+			part[i].Section = ".text"
+			if i == 0 {
+				part[i].Section, part[i].Global = p.SectionName, !isLib
 			}
-			isHookEntry := index == 0 && !isTextLibrary
-			part[index].Global = resolveFunctionGlobal(part[index], isHookEntry, btfFuncsByName)
 		}
-		functions = append(functions, part...)
-		allCoreRelocations = append(allCoreRelocations, item.CORERelocations...)
-		allBTFTypes = append(allBTFTypes, item.BTFTypes...)
-		includeBTF = includeBTF || item.IncludeBTF
+		for _, n := range ReferencedKfuncNames(p.Instructions) {
+			kfSet[n] = true
+		}
+		fns, allRelos, allBTF, includeBTF = append(fns, part...), append(allRelos, it.CORERelocations...), append(allBTF, it.BTFTypes...), includeBTF || it.IncludeBTF
 	}
 
-	sectionCode := make(map[string][]byte, len(sectionOrder)+1)
-	sectionOffsets := make(map[string]uint64, len(sectionOrder)+1)
-	seenFunctionSymbols := make(map[string]struct{}, len(functions))
-	for index := range functions {
-		function := &functions[index]
-		if _, exists := seenFunctionSymbols[function.Symbol]; exists {
-			return nil, diag.Errorf("ruraq: duplicate object function symbol %q", function.Symbol)
+	btfFns := map[string]*btf.Func{}
+	for _, t := range allBTF {
+		if fn, ok := t.(*btf.Func); ok && fn.Name != "" {
+			btfFns[fn.Name] = fn
 		}
-		seenFunctionSymbols[function.Symbol] = struct{}{}
-		function.Value = sectionOffsets[function.Section]
-		sectionOffsets[function.Section] += function.Instructions.Size()
+	}
+	secOff, seenSyms := map[string]uint64{}, map[string]bool{}
+	for i := range fns {
+		fn := &fns[i]
+		if seenSyms[fn.Symbol] {
+			return nil, errf("duplicate symbol %q", fn.Symbol)
+		}
+		if !fn.Global {
+			for _, f := range [3]*btf.Func{btf.FuncMetadata(&fn.Instructions[0]), btfFns[fn.Name], btfFns[fn.Symbol]} {
+				if f != nil && f.Linkage != btf.ExternFunc {
+					fn.Global = f.Linkage == btf.GlobalFunc
+					break
+				}
+			}
+		}
+		seenSyms[fn.Symbol], fn.Value = true, secOff[fn.Section]
+		secOff[fn.Section] += fn.Instructions.Size()
 	}
 
-	mapData, mapSymbols, err := EncodeMapDefinitions(objectMapDescs, sourcePackagePath)
+	mapData, mapSyms, err := EncodeMapDefinitions(objDescs, srcPkg)
 	if err != nil {
-		return nil, diag.Wrap("ruraq: encode BTF map definitions", err)
+		return nil, wrap("encode maps", err)
 	}
-	kfuncSet := make(map[string]struct{})
-	for _, item := range programs {
-		for _, name := range ReferencedKfuncNames(item.Program.Instructions) {
-			kfuncSet[name] = struct{}{}
-		}
-	}
-	kfuncNames := slices.Sorted(stdmaps.Keys(kfuncSet))
-	layout := planELFSymbolLayout(functions, dataSections, mapSymbols, kfuncNames, structOpsTables)
-	sectionRelocations := make(map[string][]Relocation, len(sectionOrder)+1)
-	var metadataSections []Section
-	localTypeIDs := make(map[string]uint32)
-	if len(allCoreRelocations) != 0 && !includeBTF {
-		return nil, diag.Errorf("ruraq: CO-RE relocations require BTF metadata")
-	}
-	if includeBTF {
-		btfData, extData, resolvedTypeIDs, err := BuildBTFObjectSections(functions, allCoreRelocations, allBTFTypes, kfuncNames, objectMapDescs, byteOrder, sourcePackagePath)
-		if err != nil {
-			return nil, diag.Wrap("ruraq: generate BTF metadata", err)
-		}
-		localTypeIDs = resolvedTypeIDs
-		metadataSections = append(metadataSections,
-			Section{Name: ".BTF", Type: elf.SHT_PROGBITS, Data: btfData, Align: 4},
-			Section{Name: ".BTF.ext", Type: elf.SHT_PROGBITS, Data: extData, Align: 4},
-		)
-	}
-	if err := applyLocalTypeIDRelocations(programs, functions, allCoreRelocations, localTypeIDs); err != nil {
-		return nil, err
-	}
-	funcTargets := make(map[string]functionRelocTarget, len(functions))
-	for _, function := range functions {
-		if function.Global {
-			funcTargets[function.Symbol] = functionRelocTarget{
-				SymbolIndex: layout.functionSymbolIndexes[function.Symbol],
-				Value:       function.Value,
-				Local:       false,
-			}
-		} else {
-			funcTargets[function.Symbol] = functionRelocTarget{
-				SymbolIndex: layout.codeSectionSymbolIndexes[function.Section],
-				Value:       function.Value,
-				Local:       true,
-			}
-		}
-	}
-	entrySymbol := ""
-	if functions[0].Section != ".text" {
-		entrySymbol = functions[0].Symbol
-	}
-	for index := range functions {
-		function := &functions[index]
-		var relocations []Relocation
-		function.Code, relocations, err = marshalObjectFunction(*function, funcTargets, layout.mapSymbolIndexes, layout.dataSymbolIndexes, layout.kfuncSymbolIndexes, entrySymbol, function.Value, byteOrder)
-		if err != nil {
-			return nil, diag.Wrap(fmt.Sprintf("ruraq: encode function %s", function.Name), err)
-		}
-		sectionCode[function.Section] = append(sectionCode[function.Section], function.Code...)
-		sectionRelocations[function.Section] = append(sectionRelocations[function.Section], relocations...)
-	}
-	object, err := buildELFPrograms(programs, functions, layout, sectionOrder, sectionCode, sectionRelocations, mapData, mapSymbols, dataSections, kfuncNames, metadataSections, byteOrder, structOpsTables)
-	if err != nil {
-		return nil, err
-	}
-	wantPrograms := make(map[string]*ebpf.ProgramSpec, len(programs))
-	for _, item := range programs {
-		if item.Program.SectionName != ".text" {
-			wantPrograms[item.Program.Name] = item.Program
-		}
-	}
-	wantObjectMaps := expectedCiliumObjectMaps(objectMaps, objectMapDescs, dataSections, layout.dataSymbolIndexes, sectionRelocations)
-	for _, tbl := range structOpsTables {
-		wantObjectMaps[tbl.MapName] = &ebpf.MapSpec{
-			Type: ebpf.StructOpsMap, KeySize: 4, ValueSize: tbl.BTFStruct.Size, MaxEntries: 1, Flags: BPFFlagLink,
-		}
-	}
-	if err := ValidateCiliumProgramsObject(object, wantPrograms, wantObjectMaps); err != nil {
-		return nil, err
-	}
-	return object, nil
-}
+	kfuncs := sortedKeys(kfSet)
 
-func resolveFunctionGlobal(fn Function, isHookEntry bool, btfFuncs map[string]*btf.Func) bool {
-	if fn.Global {
-		return true
+	// Plan .symtab: STB_LOCAL (< shInfo) then STB_GLOBAL (>= shInfo).
+	type symEnt struct {
+		name, dup, sec string
+		info           byte
+		val, sz        uint64
 	}
-	if len(fn.Instructions) > 0 {
-		if metadata := btf.FuncMetadata(&fn.Instructions[0]); metadata != nil {
-			if metadata.Linkage == btf.GlobalFunc {
-				return true
-			}
-			if metadata.Linkage == btf.StaticFunc {
-				return isHookEntry
-			}
+	syms, shInfo := []symEnt{{}}, uint32(0)
+	addSym := func(name, dup, sec string, typ elf.SymType, val, sz uint64) uint32 {
+		bind := elf.STB_LOCAL
+		if shInfo != 0 {
+			bind = elf.STB_GLOBAL
+		}
+		syms = append(syms, symEnt{name, dup, sec, elf.ST_INFO(bind, typ), val, sz})
+		return uint32(len(syms) - 1)
+	}
+	dSyms, cSyms, fnByName, mSyms, kSyms := map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}
+	fnSymIdx, targets := make([]uint32, len(fns)), make(map[string]fnTarget, len(fns))
+	for _, s := range dataSecs {
+		dSyms[s.Name] = addSym("", "", s.Name, elf.STT_SECTION, 0, 0)
+	}
+	for _, fn := range fns {
+		if !fn.Global && cSyms[fn.Section] == 0 {
+			cSyms[fn.Section] = addSym("", "", fn.Section, elf.STT_SECTION, 0, 0)
 		}
 	}
-	if btfFunc := btfFuncs[fn.Name]; btfFunc != nil {
-		if btfFunc.Linkage == btf.GlobalFunc {
-			return true
-		}
-		if btfFunc.Linkage == btf.StaticFunc {
-			return isHookEntry
+	for i, fn := range fns {
+		if !fn.Global {
+			idx := addSym(fn.Name, "object", fn.Section, elf.STT_FUNC, fn.Value, fn.Instructions.Size())
+			fnSymIdx[i], fnByName[fn.Name], targets[fn.Symbol] = idx, idx, fnTarget{cSyms[fn.Section], fn.Value, true}
 		}
 	}
-	if btfFunc := btfFuncs[fn.Symbol]; btfFunc != nil {
-		if btfFunc.Linkage == btf.GlobalFunc {
-			return true
-		}
-		if btfFunc.Linkage == btf.StaticFunc {
-			return isHookEntry
+	shInfo = uint32(len(syms))
+	for _, s := range dataSecs {
+		for _, v := range s.Variables {
+			addSym(v.Name, "data variable", s.Name, elf.STT_OBJECT, uint64(v.Offset), uint64(v.Size))
 		}
 	}
-	return isHookEntry
-}
-
-type elfSymbolLayout struct {
-	codeSectionSymbols       []string
-	localFunctions           []int
-	globalFunctions          []int
-	dataSymbolIndexes        map[string]uint32
-	codeSectionSymbolIndexes map[string]uint32
-	functionSymbolIndexes    map[string]uint32
-	functionSymbolByName     map[string]uint32
-	mapSymbolIndexes         map[string]uint32
-	kfuncSymbolIndexes       map[string]uint32
-	shInfo                   uint32
-	dataVariableCount        int
-	symbolCount              int
-}
-
-func planELFSymbolLayout(functions []Function, dataSections []DataSection, mapSymbols []MapSymbol, kfuncNames []string, structOpsTables []StructOpsTableEmission) elfSymbolLayout {
-	layout := elfSymbolLayout{
-		dataSymbolIndexes:        make(map[string]uint32, len(dataSections)),
-		codeSectionSymbolIndexes: make(map[string]uint32),
-		functionSymbolIndexes:    make(map[string]uint32, len(functions)),
-		functionSymbolByName:     make(map[string]uint32, len(functions)),
-		mapSymbolIndexes:         make(map[string]uint32, len(mapSymbols)),
-		kfuncSymbolIndexes:       make(map[string]uint32, len(kfuncNames)),
-	}
-	for index, fn := range functions {
+	for i, fn := range fns {
 		if fn.Global {
-			layout.globalFunctions = append(layout.globalFunctions, index)
-		} else {
-			layout.localFunctions = append(layout.localFunctions, index)
+			idx := addSym(fn.Name, "object", fn.Section, elf.STT_FUNC, fn.Value, fn.Instructions.Size())
+			fnSymIdx[i], fnByName[fn.Name], targets[fn.Symbol] = idx, idx, fnTarget{idx, fn.Value, false}
 		}
+	}
+	for _, ms := range mapSyms {
+		mSyms[ms.Name] = addSym(ms.Name, "object", ".maps", elf.STT_OBJECT, ms.Offset, ms.Size)
+	}
+	for _, n := range kfuncs {
+		kSyms[n] = addSym(n, "", "", elf.STT_NOTYPE, 0, 0)
+	}
+	for _, tbl := range opsTables {
+		addSym(tbl.name, "struct_ops", StructOpsLinkSection, elf.STT_OBJECT, uint64(tbl.off), uint64(tbl.st.Size))
 	}
 
-	// Slot 0 is STN_UNDEF; slots 1..S are STB_LOCAL STT_SECTION symbols for
-	// data and code sections needing relocations.
-	next := uint32(1)
-	for _, section := range dataSections {
-		layout.dataSymbolIndexes[section.Name] = next
-		layout.dataVariableCount += len(section.Variables)
-		next++
+	if len(allRelos) != 0 && !includeBTF {
+		return nil, errf("CO-RE relocations require BTF")
 	}
-	for _, fnIndex := range layout.localFunctions {
-		sectionName := functions[fnIndex].Section
-		if _, exists := layout.codeSectionSymbolIndexes[sectionName]; exists {
-			continue
+	var btfData, extData []byte
+	localIDs := map[string]uint32{}
+	if includeBTF {
+		if btfData, extData, localIDs, err = BuildBTFObjectSections(fns, allRelos, allBTF, kfuncs, objDescs, bo, srcPkg); err != nil {
+			return nil, wrap("generate BTF", err)
 		}
-		layout.codeSectionSymbols = append(layout.codeSectionSymbols, sectionName)
-		layout.codeSectionSymbolIndexes[sectionName] = next
-		next++
+	}
+	if err := patchLocalTypeIDs(fns, allRelos, localIDs); err != nil {
+		return nil, err
 	}
 
-	// Slots S+1..S+L are STB_LOCAL STT_FUNC private helper functions.
-	for _, fnIndex := range layout.localFunctions {
-		fn := functions[fnIndex]
-		layout.functionSymbolIndexes[fn.Symbol] = next
-		layout.functionSymbolByName[fn.Name] = next
-		next++
+	entrySym := ""
+	if fns[0].Section != ".text" {
+		entrySym = fns[0].Symbol
+	}
+	secCode, secRels := map[string][]byte{}, map[string][]Relocation{}
+	for i := range fns {
+		fn := &fns[i]
+		var rels []Relocation
+		if fn.Code, rels, err = marshalFunc(*fn, targets, mSyms, dSyms, kSyms, entrySym, fn.Value, bo); err != nil {
+			return nil, wrap("encode "+fn.Name, err)
+		}
+		syms[fnSymIdx[i]].sz = uint64(len(fn.Code))
+		secCode[fn.Section], secRels[fn.Section] = append(secCode[fn.Section], fn.Code...), append(secRels[fn.Section], rels...)
 	}
 
-	// ELF64 SHT_SYMTAB invariant: sh_info is the index of the first non-local symbol.
-	layout.shInfo = next
-
-	// Slots sh_info.. are STB_GLOBAL symbols: data variables, global functions,
-	// maps, kfunc externs, and struct_ops tables.
-	next += uint32(layout.dataVariableCount)
-	for _, fnIndex := range layout.globalFunctions {
-		fn := functions[fnIndex]
-		layout.functionSymbolIndexes[fn.Symbol] = next
-		layout.functionSymbolByName[fn.Name] = next
-		next++
+	secs, secIdx := []Section{{}}, map[string]uint16{}
+	addSec := func(s Section) uint16 {
+		idx := uint16(len(secs))
+		secs = append(secs, s)
+		secIdx[s.Name] = idx
+		return idx
 	}
-	for _, symbol := range mapSymbols {
-		layout.mapSymbolIndexes[symbol.Name] = next
-		next++
+	addS := func(n string, t elf.SectionType, f elf.SectionFlag, d []byte, al uint64) uint16 {
+		return addSec(Section{Name: n, Type: t, Flags: f, Data: d, Align: al})
 	}
-	for _, name := range kfuncNames {
-		layout.kfuncSymbolIndexes[name] = next
-		next++
+	addS("license", elf.SHT_PROGBITS, elf.SHF_ALLOC, append([]byte(lic), 0), 1)
+	for _, n := range progSecs {
+		addS(n, elf.SHT_PROGBITS, elf.SHF_ALLOC|elf.SHF_EXECINSTR, secCode[n], 8)
 	}
-	next += uint32(len(structOpsTables))
-	layout.symbolCount = int(next)
-	return layout
-}
-
-// expectedCiliumObjectMaps returns maps the ELF reader materializes. Explicit
-// BPF maps are represented in .maps. Data sections are materialized when they
-// have a variable symbol or a relocation from program code; unreferenced
-// anonymous sections are discarded by the Cilium ELF reader.
-func expectedCiliumObjectMaps(maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor, dataSections []DataSection, dataSectionSymbols map[string]uint32, relocations map[string][]Relocation) map[string]*ebpf.MapSpec {
-	referencedSymbols := make(map[uint32]bool)
-	for _, sectionRelocations := range relocations {
-		for _, relocation := range sectionRelocations {
-			referencedSymbols[relocation.SymbolIndex] = true
-		}
+	if tc := secCode[".text"]; len(tc) != 0 {
+		addS(".text", elf.SHT_PROGBITS, elf.SHF_ALLOC|elf.SHF_EXECINSTR, tc, 8)
 	}
-	dataSectionsByName := make(map[string]DataSection, len(dataSections))
-	for _, section := range dataSections {
-		dataSectionsByName[section.Name] = section
-	}
-
-	want := make(map[string]*ebpf.MapSpec, len(maps))
-	for name, spec := range maps {
-		desc, ok := descs[name]
-		if !ok {
-			continue
+	for _, ds := range dataSecs {
+		typ, fl := elf.SHT_PROGBITS, elf.SHF_ALLOC
+		if ds.Writable {
+			fl |= elf.SHF_WRITE
 		}
-		if !desc.DataSection {
-			want[name] = spec
-			continue
-		}
-		section := dataSectionsByName[name]
-		if len(section.Variables) != 0 || referencedSymbols[dataSectionSymbols[name]] {
-			want[name] = spec
-		}
-	}
-	return want
-}
-
-func applyLocalTypeIDRelocations(programs []Program, functions []Function, relocations []CORERelocation, localTypeIDs map[string]uint32) error {
-	for _, relocation := range relocations {
-		if !relocation.UsesTypeIDImmediate() {
-			continue
-		}
-		localTypeID, ok := localTypeIDs[relocation.Symbol]
-		if !ok || localTypeID == 0 {
-			return diag.Errorf("ruraq: local type-ID relocation %q has no BTF type ID", relocation.Symbol)
-		}
-		functionMatches := 0
-		for functionIndex := range functions {
-			for instructionIndex := range functions[functionIndex].Instructions {
-				instruction := &functions[functionIndex].Instructions[instructionIndex]
-				if instruction.Symbol() != relocation.Symbol {
-					continue
-				}
-				if !instruction.OpCode.IsDWordLoad() {
-					return diag.Errorf("ruraq: local type-ID relocation %q does not name a 64-bit immediate load", relocation.Symbol)
-				}
-				instruction.Constant = int64(localTypeID)
-				functionMatches++
-			}
-		}
-		if functionMatches != 1 {
-			return diag.Errorf("ruraq: local type-ID relocation %q names %d object instructions, want one", relocation.Symbol, functionMatches)
-		}
-		programMatches := 0
-		for _, program := range programs {
-			for instructionIndex := range program.Program.Instructions {
-				instruction := &program.Program.Instructions[instructionIndex]
-				if instruction.Symbol() != relocation.Symbol {
-					continue
-				}
-				instruction.Constant = int64(localTypeID)
-				programMatches++
-			}
-		}
-		if programMatches != 1 {
-			return diag.Errorf("ruraq: local type-ID relocation %q appears in %d program instruction streams, want one", relocation.Symbol, programMatches)
-		}
-	}
-	return nil
-}
-
-// ReferencedKfuncNames returns the sorted, deduplicated kfunc symbol names
-// referenced by instructions.
-func ReferencedKfuncNames(instructions asm.Instructions) []string {
-	set := make(map[string]struct{})
-	for _, instruction := range instructions {
-		if instruction.IsKfuncCall() && instruction.Reference() != "" {
-			set[instruction.Reference()] = struct{}{}
-		}
-	}
-	return slices.Sorted(stdmaps.Keys(set))
-}
-
-// SplitObjectFunctions partitions a flat instruction stream into entry and
-// subprogram Function slices according to symbols.
-func SplitObjectFunctions(instructions asm.Instructions, symbols []string, entryName string, btfSources map[string]SourceLocation) ([]Function, error) {
-	known := make(map[string]struct{}, len(symbols))
-	for index, symbol := range symbols {
-		if symbol == "" {
-			return nil, diag.Errorf("ruraq: empty function symbol at index %d", index)
-		}
-		if _, exists := known[symbol]; exists {
-			return nil, diag.Errorf("ruraq: duplicate function symbol %q", symbol)
-		}
-		known[symbol] = struct{}{}
-	}
-
-	starts := make([]int, 0, len(symbols))
-	startByName := make(map[string]int, len(symbols))
-	for index, instruction := range instructions {
-		if _, ok := known[instruction.Symbol()]; !ok {
-			continue
-		}
-		name := instruction.Symbol()
-		if _, exists := startByName[name]; exists {
-			return nil, diag.Errorf("ruraq: function symbol %q occurs more than once", name)
-		}
-		startByName[name] = index
-		starts = append(starts, index)
-	}
-	if len(starts) != len(symbols) {
-		return nil, diag.Errorf("ruraq: instruction stream has %d function symbols, expected %d", len(starts), len(symbols))
-	}
-	for _, name := range symbols {
-		if _, ok := startByName[name]; !ok {
-			return nil, diag.Errorf("ruraq: function symbol %q is missing from instruction stream", name)
-		}
-	}
-	if startByName[symbols[0]] != 0 {
-		return nil, diag.Errorf("ruraq: entry function is not first in instruction stream")
-	}
-	for index := 1; index < len(starts); index++ {
-		if starts[index-1] >= starts[index] {
-			return nil, diag.Errorf("ruraq: function symbols are not ordered in instruction stream")
-		}
-	}
-
-	endByName := make(map[string]int, len(symbols))
-	for index, start := range starts {
-		end := len(instructions)
-		if index+1 < len(starts) {
-			end = starts[index+1]
-		}
-		endByName[instructions[start].Symbol()] = end
-	}
-
-	functions := make([]Function, len(symbols))
-	for index, name := range symbols {
-		start := startByName[name]
-		end := endByName[name]
-		functions[index] = Function{
-			Name:         name,
-			Symbol:       name,
-			Instructions: instructions[start:end],
-			Source:       btfSources[name],
-		}
-	}
-	functions[0].Name = entryName
-	return functions, nil
-}
-
-type functionRelocTarget struct {
-	SymbolIndex uint32
-	Value       uint64
-	Local       bool
-}
-
-// MarshalObjectFunction encodes one Function's BPF instructions and collects
-// its ELF relocations.
-func MarshalObjectFunction(function Function, functionIndexes map[string]uint32, functionValues map[string]uint64, mapSymbols, dataSymbols, kfuncSymbols map[string]uint32, entrySymbol string, sectionOffset uint64, byteOrder binary.ByteOrder) ([]byte, []Relocation, error) {
-	funcTargets := make(map[string]functionRelocTarget, len(functionIndexes))
-	for symbol, index := range functionIndexes {
-		funcTargets[symbol] = functionRelocTarget{
-			SymbolIndex: index,
-			Value:       functionValues[symbol],
-			Local:       false,
-		}
-	}
-	return marshalObjectFunction(function, funcTargets, mapSymbols, dataSymbols, kfuncSymbols, entrySymbol, sectionOffset, byteOrder)
-}
-
-func marshalObjectFunction(function Function, funcTargets map[string]functionRelocTarget, mapSymbols, dataSymbols, kfuncSymbols map[string]uint32, entrySymbol string, sectionOffset uint64, byteOrder binary.ByteOrder) ([]byte, []Relocation, error) {
-	code := append(asm.Instructions(nil), function.Instructions...)
-	emittedName := function.Name
-	var relocations []Relocation
-	iterator := code.Iterate()
-	for iterator.Next() {
-		instruction := *iterator.Ins
-		if instruction.Symbol() == function.Symbol && emittedName != function.Symbol {
-			code[iterator.Index] = instruction.WithSymbol(emittedName)
-			instruction = code[iterator.Index]
-		}
-		reference := instruction.Reference()
-		if reference == "" {
-			continue
-		}
-		if instruction.IsKfuncCall() {
-			symbolIndex, ok := kfuncSymbols[reference]
-			if !ok {
-				return nil, nil, diag.Errorf("kfunc call references unknown symbol %q", reference)
-			}
-			relocations = append(relocations, Relocation{
-				Offset:      sectionOffset + iterator.Offset.Bytes(),
-				SymbolIndex: symbolIndex,
-				TypeID:      BPFRel64_32,
-			})
-			code[iterator.Index] = instruction.WithReference("")
-			continue
-		}
-		if instruction.IsFunctionReference() && instruction.Src == asm.PseudoFunc {
-			target, ok := funcTargets[reference]
-			if !ok {
-				return nil, nil, diag.Errorf("callback reference names unknown subprogram %q", reference)
-			}
-			if target.Local {
-				if target.Value > math.MaxInt64 {
-					return nil, nil, diag.Errorf("callback reference %q has no representable instruction offset", reference)
-				}
-				instruction.Constant = int64(target.Value)
-			} else {
-				instruction.Constant = 0
-			}
-			relocations = append(relocations, Relocation{
-				Offset:      sectionOffset + iterator.Offset.Bytes(),
-				SymbolIndex: target.SymbolIndex,
-				TypeID:      BPFRel64_64,
-			})
-			code[iterator.Index] = instruction.WithReference("")
-			continue
-		}
-		if instruction.OpCode.JumpOp() == asm.Call {
-			target, ok := funcTargets[reference]
-			if !ok || (entrySymbol != "" && reference == entrySymbol) {
-				return nil, nil, diag.Errorf("call references unknown or invalid subprogram %q", reference)
-			}
-			if target.Local {
-				if target.Value%asm.InstructionSize != 0 || target.Value/asm.InstructionSize > math.MaxInt32 {
-					return nil, nil, diag.Errorf("call target %q has no representable instruction offset", reference)
-				}
-				instruction.Constant = int64(target.Value/asm.InstructionSize) - 1
-			}
-			relocations = append(relocations, Relocation{
-				Offset:      sectionOffset + iterator.Offset.Bytes(),
-				SymbolIndex: target.SymbolIndex,
-				TypeID:      BPFRel64_32,
-			})
-			code[iterator.Index] = instruction.WithReference("")
-			continue
-		}
-		if instruction.IsLoadFromMap() {
-			symbolIndex, ok := dataSymbols[reference]
-			if !ok {
-				symbolIndex, ok = mapSymbols[reference]
-			}
-			if !ok {
-				return nil, nil, diag.Errorf("map or data load references unknown symbol %q", reference)
-			}
-			relocations = append(relocations, Relocation{
-				Offset:      sectionOffset + iterator.Offset.Bytes(),
-				SymbolIndex: symbolIndex,
-				TypeID:      BPFRel64_64,
-			})
-			code[iterator.Index] = instruction.WithReference("")
-			continue
-		}
-		if reference == function.Symbol && emittedName != function.Symbol {
-			code[iterator.Index] = instruction.WithReference(emittedName)
-		}
-	}
-
-	// Work around cilium/ebpf asm.Instruction.Marshal reading ins.Constant
-	// before extracting the atomic sub-op immediate from ins.OpCode.
-	for i := range code {
-		if atomic := code[i].OpCode.AtomicOp(); atomic != asm.InvalidAtomic {
-			code[i].Constant = int64(atomic >> 8)
-		}
-	}
-
-	var encoded bytes.Buffer
-	if err := code.Marshal(&encoded, byteOrder); err != nil {
-		return nil, nil, err
-	}
-	if encoded.Len() == 0 || encoded.Len()%8 != 0 {
-		return nil, nil, diag.Errorf("encoded instruction stream has invalid size %d", encoded.Len())
-	}
-	encodedCode := encoded.Bytes()
-	if err := RestoreArenaAddressSpaceCasts(code, encodedCode, byteOrder); err != nil {
-		return nil, nil, err
-	}
-	return encodedCode, relocations, nil
-}
-
-func isArenaAddressSpaceCast(instruction asm.Instruction) bool {
-	return instruction.OpCode == asm.Mov.Reg(instruction.Dst, instruction.Dst).OpCode &&
-		instruction.Dst == instruction.Src && instruction.Offset == 1 && instruction.Constant == 1
-}
-
-// RestoreArenaAddressSpaceCasts restores the reserved instruction fields that
-// Cilium's asm encoder normalizes as ordinary MOV fields. The object writer
-// emits the kernel ABI instruction directly so fixture modules that select
-// their own Cilium version still produce a loadable arena object.
-func RestoreArenaAddressSpaceCasts(code asm.Instructions, encoded []byte, byteOrder binary.ByteOrder) error {
-	iterator := code.Iterate()
-	for iterator.Next() {
-		instruction := *iterator.Ins
-		if !isArenaAddressSpaceCast(instruction) {
-			continue
-		}
-
-		offset := iterator.Offset.Bytes()
-		end := offset + asm.InstructionSize
-		if end > uint64(len(encoded)) {
-			return diag.Errorf("arena address-space cast at instruction %d exceeds encoded stream", iterator.Index)
-		}
-		if instruction.Constant < 0 || instruction.Constant > math.MaxUint32 {
-			return diag.Errorf("arena address-space cast has invalid address-space encoding %d", instruction.Constant)
-		}
-
-		byteOrder.PutUint16(encoded[offset+2:offset+4], uint16(instruction.Offset))
-		byteOrder.PutUint32(encoded[offset+4:offset+8], uint32(instruction.Constant))
-	}
-	return nil
-}
-
-func buildELFPrograms(programs []Program, functions []Function, layout elfSymbolLayout, programSections []string, code map[string][]byte, relocations map[string][]Relocation, mapData []byte, mapSymbols []MapSymbol, dataSections []DataSection, kfuncNames []string, metadataSections []Section, byteOrder binary.ByteOrder, structOpsTables []StructOpsTableEmission) ([]byte, error) {
-	for section, instructions := range code {
-		if section == "" || len(instructions)%8 != 0 {
-			return nil, diag.Errorf("ruraq: encoded instruction stream for %q has invalid size %d", section, len(instructions))
-		}
-	}
-	if len(programs) == 0 || programs[0].Program == nil {
-		return nil, diag.Errorf("ruraq: object has no programs")
-	}
-	sections := []Section{
-		{},
-		{Name: "license", Type: elf.SHT_PROGBITS, Flags: elf.SHF_ALLOC, Data: append([]byte(programs[0].Program.License), 0), Align: 1},
-	}
-	sectionIndexes := make(map[string]uint16, len(programSections)+1)
-	for _, name := range programSections {
-		sectionIndexes[name] = uint16(len(sections))
-		sections = append(sections, Section{Name: name, Type: elf.SHT_PROGBITS, Flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, Data: code[name], Align: 8})
-	}
-	if textCode := code[".text"]; len(textCode) != 0 {
-		sectionIndexes[".text"] = uint16(len(sections))
-		sections = append(sections, Section{Name: ".text", Type: elf.SHT_PROGBITS, Flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, Data: textCode, Align: 8})
-	}
-	dataIndexes := make(map[string]uint16, len(dataSections))
-	for _, dataSection := range dataSections {
-		if SectionSize(dataSection) == 0 || dataSection.NoBits && len(dataSection.Data) != 0 || !dataSection.NoBits && uint64(len(dataSection.Data)) != SectionSize(dataSection) {
-			return nil, diag.Errorf("ruraq: encode %s: empty data section", dataSection.Name)
-		}
-		dataIndexes[dataSection.Name] = uint16(len(sections))
-		typ := elf.SHT_PROGBITS
-		flags := elf.SHF_ALLOC
-		if dataSection.Writable {
-			flags |= elf.SHF_WRITE
-		}
-		if dataSection.NoBits {
+		if ds.NoBits {
 			typ = elf.SHT_NOBITS
 		}
-		sections = append(sections, Section{
-			Name: dataSection.Name, Type: typ, Flags: flags, Data: dataSection.Data,
-			Size: SectionSize(dataSection), Align: max(uint64(1), dataSection.Align),
-		})
+		addSec(Section{Name: ds.Name, Type: typ, Flags: fl, Data: ds.Data, Size: SectionSize(ds), Align: max(1, ds.Align)})
 	}
-	mapSectionIndex := uint16(0)
-	if len(mapSymbols) != 0 {
-		mapSectionIndex = uint16(len(sections))
-		sections = append(sections, Section{Name: ".maps", Type: elf.SHT_PROGBITS, Flags: elf.SHF_ALLOC | elf.SHF_WRITE, Data: mapData, Align: 8})
+	if len(mapSyms) != 0 {
+		addS(".maps", elf.SHT_PROGBITS, elf.SHF_ALLOC|elf.SHF_WRITE, mapData, 8)
 	}
-	relocatableSections := append(append([]string(nil), programSections...), ".text")
-	if len(structOpsTables) != 0 {
-		var totalSize uint32
-		var tableRelocs []Relocation
-		for _, tbl := range structOpsTables {
-			if end := tbl.Offset + tbl.BTFStruct.Size; end > totalSize {
-				totalSize = end
-			}
-			for _, rel := range tbl.Relocs {
-				symIdx, ok := layout.functionSymbolByName[rel.EntryName]
+	relocSecs := append(append([]string(nil), progSecs...), ".text")
+	if len(opsTables) != 0 {
+		var totalSz uint32
+		var tblRels []Relocation
+		for _, tbl := range opsTables {
+			totalSz = max(totalSz, tbl.off+tbl.st.Size)
+			for i, cb := range tbl.callbacks {
+				idx, ok := fnByName[cb]
 				if !ok {
-					return nil, diag.Errorf("ruraq: struct_ops callback %q has no ELF function symbol", rel.EntryName)
+					return nil, errf("struct_ops callback %q missing", cb)
 				}
-				tableRelocs = append(tableRelocs, Relocation{
-					Offset:      uint64(tbl.Offset) + rel.MemberOffset,
-					SymbolIndex: symIdx,
-					TypeID:      BPFRel64Abs64,
-				})
+				tblRels = append(tblRels, Relocation{uint64(tbl.off) + uint64(i*8), idx, BPFRel64Abs64})
 			}
 		}
-		sectionIndexes[StructOpsLinkSection] = uint16(len(sections))
-		sections = append(sections, Section{
-			Name: StructOpsLinkSection, Type: elf.SHT_PROGBITS, Flags: elf.SHF_ALLOC | elf.SHF_WRITE,
-			Data: make([]byte, totalSize), Align: 8,
-		})
-		relocations[StructOpsLinkSection] = tableRelocs
-		relocatableSections = append(relocatableSections, StructOpsLinkSection)
+		addS(StructOpsLinkSection, elf.SHT_PROGBITS, elf.SHF_ALLOC|elf.SHF_WRITE, make([]byte, totalSz), 8)
+		secRels[StructOpsLinkSection], relocSecs = tblRels, append(relocSecs, StructOpsLinkSection)
 	}
-	sectionsByName := make(map[string]uint32, len(programSections)+1)
-	for _, section := range relocatableSections {
-		if len(relocations[section]) == 0 {
-			continue
+	relSecIdx := map[string]uint32{}
+	for _, n := range relocSecs {
+		if len(secRels[n]) != 0 {
+			relSecIdx[n] = uint32(addSec(Section{Name: ".rel" + n, Type: elf.SHT_REL, Data: EncodeRelocations(secRels[n], bo), Align: 8, EntrySize: ELFRelSize}))
 		}
-		sectionsByName[section] = uint32(len(sections))
-		sections = append(sections, Section{Name: ".rel" + section, Type: elf.SHT_REL, Data: EncodeRelocations(relocations[section], byteOrder), Align: 8, EntrySize: ELFRelSize})
 	}
-	sections = append(sections, metadataSections...)
+	if includeBTF {
+		addS(".BTF", elf.SHT_PROGBITS, 0, btfData, 4)
+		addS(".BTF.ext", elf.SHT_PROGBITS, 0, extData, 4)
+	}
 
-	stringTable := []byte{0}
-	stringOffsets := make(map[string]uint32, len(functions)+len(mapSymbols)+len(kfuncNames)+layout.dataVariableCount)
-	addString := func(name string) uint32 {
-		if offset, exists := stringOffsets[name]; exists {
-			return offset
-		}
-		offset := uint32(len(stringTable))
-		stringOffsets[name] = offset
-		stringTable = append(stringTable, name...)
-		stringTable = append(stringTable, 0)
-		return offset
-	}
-	for _, function := range functions {
-		if _, exists := stringOffsets[function.Name]; exists {
-			return nil, diag.Errorf("ruraq: duplicate object symbol %q", function.Name)
-		}
-		addString(function.Name)
-	}
-	for _, dataSection := range dataSections {
-		for _, variable := range dataSection.Variables {
-			if _, exists := stringOffsets[variable.Name]; exists {
-				return nil, diag.Errorf("ruraq: duplicate data variable symbol %q", variable.Name)
+	strTab, strOff, symTab := []byte{0}, map[string]uint32{}, make([]byte, len(syms)*ELFSymbolSize)
+	for i, e := range syms[1:] {
+		var off uint32
+		if e.name != "" {
+			if prev, ok := strOff[e.name]; ok {
+				if e.dup != "" {
+					return nil, errf("duplicate %s symbol %q", e.dup, e.name)
+				}
+				off = prev
+			} else {
+				off = uint32(len(strTab))
+				strOff[e.name], strTab = off, append(append(strTab, e.name...), 0)
 			}
-			addString(variable.Name)
 		}
-	}
-	for _, mapSymbol := range mapSymbols {
-		if _, exists := stringOffsets[mapSymbol.Name]; exists {
-			return nil, diag.Errorf("ruraq: duplicate object symbol %q", mapSymbol.Name)
+		var shndx uint16
+		if e.sec != "" {
+			if shndx = secIdx[e.sec]; shndx == 0 {
+				return nil, errf("symbol %q missing section %q", e.name, e.sec)
+			}
 		}
-		addString(mapSymbol.Name)
+		s := symTab[(i+1)*ELFSymbolSize:]
+		bo.PutUint32(s[0:], off)
+		s[4] = e.info
+		bo.PutUint16(s[6:], shndx)
+		bo.PutUint64(s[8:], e.val)
+		bo.PutUint64(s[16:], e.sz)
 	}
-	for _, name := range kfuncNames {
-		addString(name)
+	strtabIdx := uint32(addS(".strtab", elf.SHT_STRTAB, 0, strTab, 1))
+	symtabIdx := uint32(addSec(Section{Name: ".symtab", Type: elf.SHT_SYMTAB, Data: symTab, Align: 8, Link: strtabIdx, Info: shInfo, EntrySize: ELFSymbolSize}))
+	for n, rIdx := range relSecIdx {
+		secs[rIdx].Link, secs[rIdx].Info = symtabIdx, uint32(secIdx[n])
 	}
-	for _, tbl := range structOpsTables {
-		if _, exists := stringOffsets[tbl.MapName]; exists {
-			return nil, diag.Errorf("ruraq: duplicate struct_ops symbol %q", tbl.MapName)
-		}
-		addString(tbl.MapName)
-	}
-	strtabIndex := uint32(len(sections))
-	sections = append(sections, Section{Name: ".strtab", Type: elf.SHT_STRTAB, Data: stringTable, Align: 1})
-	symtabIndex := uint32(len(sections))
-
-	symbolTable := make([]byte, layout.symbolCount*ELFSymbolSize)
-	writeSymbol := func(index uint32) []byte {
-		return symbolTable[int(index)*ELFSymbolSize : (int(index)+1)*ELFSymbolSize]
-	}
-
-	// Slots 1..S: STB_LOCAL STT_SECTION symbols for data and code sections.
-	nextSym := uint32(1)
-	for _, dataSection := range dataSections {
-		symbol := writeSymbol(nextSym)
-		symbol[4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
-		byteOrder.PutUint16(symbol[6:8], dataIndexes[dataSection.Name])
-		nextSym++
-	}
-	for _, secName := range layout.codeSectionSymbols {
-		sectionIndex := sectionIndexes[secName]
-		if sectionIndex == 0 {
-			return nil, diag.Errorf("ruraq: missing ELF section %q for local symbol relocations", secName)
-		}
-		symbol := writeSymbol(nextSym)
-		symbol[4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
-		byteOrder.PutUint16(symbol[6:8], sectionIndex)
-		nextSym++
-	}
-
-	// Slots S+1..S+L: STB_LOCAL STT_FUNC private helper functions.
-	for _, fnIndex := range layout.localFunctions {
-		function := functions[fnIndex]
-		symbol := writeSymbol(nextSym)
-		byteOrder.PutUint32(symbol[0:4], stringOffsets[function.Name])
-		symbol[4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_FUNC)
-		sectionIndex := sectionIndexes[function.Section]
-		if sectionIndex == 0 {
-			return nil, diag.Errorf("ruraq: function %q refers to missing ELF section %q", function.Name, function.Section)
-		}
-		byteOrder.PutUint16(symbol[6:8], sectionIndex)
-		byteOrder.PutUint64(symbol[8:16], function.Value)
-		byteOrder.PutUint64(symbol[16:24], uint64(len(function.Code)))
-		nextSym++
-	}
-
-	// Slots sh_info..: STB_GLOBAL symbols (data variables, global functions,
-	// maps, kfunc externs, and struct_ops tables).
-	for _, dataSection := range dataSections {
-		for _, variable := range dataSection.Variables {
-			symbol := writeSymbol(nextSym)
-			byteOrder.PutUint32(symbol[0:4], stringOffsets[variable.Name])
-			symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
-			byteOrder.PutUint16(symbol[6:8], dataIndexes[dataSection.Name])
-			byteOrder.PutUint64(symbol[8:16], uint64(variable.Offset))
-			byteOrder.PutUint64(symbol[16:24], uint64(variable.Size))
-			nextSym++
-		}
-	}
-	for _, fnIndex := range layout.globalFunctions {
-		function := functions[fnIndex]
-		symbol := writeSymbol(nextSym)
-		byteOrder.PutUint32(symbol[0:4], stringOffsets[function.Name])
-		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC)
-		sectionIndex := sectionIndexes[function.Section]
-		if sectionIndex == 0 {
-			return nil, diag.Errorf("ruraq: function %q refers to missing ELF section %q", function.Name, function.Section)
-		}
-		byteOrder.PutUint16(symbol[6:8], sectionIndex)
-		byteOrder.PutUint64(symbol[8:16], function.Value)
-		byteOrder.PutUint64(symbol[16:24], uint64(len(function.Code)))
-		nextSym++
-	}
-	for _, mapSymbol := range mapSymbols {
-		symbol := writeSymbol(nextSym)
-		byteOrder.PutUint32(symbol[0:4], stringOffsets[mapSymbol.Name])
-		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
-		byteOrder.PutUint16(symbol[6:8], mapSectionIndex)
-		byteOrder.PutUint64(symbol[8:16], mapSymbol.Offset)
-		byteOrder.PutUint64(symbol[16:24], mapSymbol.Size)
-		nextSym++
-	}
-	for _, name := range kfuncNames {
-		symbol := writeSymbol(nextSym)
-		byteOrder.PutUint32(symbol[0:4], stringOffsets[name])
-		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_NOTYPE)
-		// SHN_UNDEF (zero) keeps the kfunc as a linker-resolved kernel symbol.
-		nextSym++
-	}
-	for _, tbl := range structOpsTables {
-		symbol := writeSymbol(nextSym)
-		byteOrder.PutUint32(symbol[0:4], stringOffsets[tbl.MapName])
-		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
-		byteOrder.PutUint16(symbol[6:8], sectionIndexes[StructOpsLinkSection])
-		byteOrder.PutUint64(symbol[8:16], uint64(tbl.Offset))
-		byteOrder.PutUint64(symbol[16:24], uint64(tbl.BTFStruct.Size))
-		nextSym++
-	}
-	sections[strtabIndex].Data = stringTable
-	sections = append(sections, Section{Name: ".symtab", Type: elf.SHT_SYMTAB, Data: symbolTable, Align: 8, Link: strtabIndex, Info: layout.shInfo, EntrySize: ELFSymbolSize})
-	for section, relocationIndex := range sectionsByName {
-		sections[relocationIndex].Link = symtabIndex
-		sections[relocationIndex].Info = uint32(sectionIndexes[section])
-	}
-
-	// Only emit a slog note when at least one program uses log/slog.
-	// Programs without slog produce 100% standard BPF ELF objects.
-	if sites, err := collectSlogSites(programs); err != nil {
+	if sites, err := collectSlogSites(progs); err != nil {
 		return nil, err
 	} else if len(sites) > 0 {
-		noteBytes, err := EncodeSlogNote(sites, byteOrder)
+		note, err := EncodeSlogNote(sites, bo)
 		if err != nil {
 			return nil, err
 		}
-		sections = append(sections, Section{
-			Name:  SlogNoteSection,
-			Type:  elf.SHT_NOTE,
-			Data:  noteBytes,
-			Align: 4,
-		})
+		addS(SlogNoteSection, elf.SHT_NOTE, 0, note, 4)
 	}
 
-	sectionNameTable := []byte{0}
-	sectionNameOffsets := make([]uint32, len(sections)+1)
-	for index := 1; index < len(sections); index++ {
-		sectionNameOffsets[index] = uint32(len(sectionNameTable))
-		sectionNameTable = append(sectionNameTable, sections[index].Name...)
-		sectionNameTable = append(sectionNameTable, 0)
-	}
-	sectionNameIndex := uint16(len(sections))
-	sections = append(sections, Section{Name: ".shstrtab", Type: elf.SHT_STRTAB, Data: sectionNameTable, Align: 1})
-	sectionNameOffsets[sectionNameIndex] = uint32(len(sectionNameTable))
-	sectionNameTable = append(sectionNameTable, ".shstrtab"...)
-	sectionNameTable = append(sectionNameTable, 0)
-	sections[sectionNameIndex].Data = sectionNameTable
-
-	file := make([]byte, ELFHeaderSize)
-	for index := 1; index < len(sections); index++ {
-		section := &sections[index]
-		file = AlignBytes(file, section.Align)
-		section.Offset = uint64(len(file))
-		if section.Type != elf.SHT_NOBITS {
-			file = append(file, section.Data...)
+	shstrIdx := addS(".shstrtab", elf.SHT_STRTAB, 0, nil, 1)
+	shstr, shNameOff, file := []byte{0}, make([]uint32, len(secs)), make([]byte, ELFHeaderSize)
+	for i := 1; i < len(secs); i++ {
+		shNameOff[i], shstr = uint32(len(shstr)), append(append(shstr, secs[i].Name...), 0)
+		if i == int(shstrIdx) {
+			secs[i].Data = shstr
+		}
+		file = AlignBytes(file, secs[i].Align)
+		secs[i].Offset = uint64(len(file))
+		if secs[i].Type != elf.SHT_NOBITS {
+			file = append(file, secs[i].Data...)
 		}
 	}
 	file = AlignBytes(file, 8)
-	sectionHeaderOffset := uint64(len(file))
-	for index := range sections {
-		file = AppendSectionHeader(file, sections[index], sectionNameOffsets[index], byteOrder)
+	shoff := uint64(len(file))
+	for i := range secs {
+		file = AppendSectionHeader(file, secs[i], shNameOff[i], bo)
 	}
-	WriteELFHeader(file[:ELFHeaderSize], sectionHeaderOffset, uint16(len(sections)), sectionNameIndex, byteOrder)
+	WriteELFHeader(file[:ELFHeaderSize], shoff, uint16(len(secs)), shstrIdx, bo)
 	if err := ValidateELFReader(bytes.NewReader(file)); err != nil {
+		return nil, err
+	}
+
+	wantProgs, wantMaps, refd := map[string]*ebpf.ProgramSpec{}, map[string]*ebpf.MapSpec{}, map[uint32]bool{}
+	for _, it := range progs {
+		if it.Program.SectionName != ".text" {
+			wantProgs[it.Program.Name] = it.Program
+		}
+	}
+	for _, list := range secRels {
+		for _, r := range list {
+			refd[r.SymbolIndex] = true
+		}
+	}
+	for n, sp := range objMaps {
+		if !objDescs[n].DataSection {
+			wantMaps[n] = sp
+		}
+	}
+	for _, s := range dataSecs {
+		if len(s.Variables) != 0 || refd[dSyms[s.Name]] {
+			wantMaps[s.Name] = objMaps[s.Name]
+		}
+	}
+	for _, tbl := range opsTables {
+		wantMaps[tbl.name] = &ebpf.MapSpec{Type: ebpf.StructOpsMap, KeySize: 4, ValueSize: tbl.st.Size, MaxEntries: 1, Flags: BPFFlagLink}
+	}
+	if err := validateCilium(file, wantProgs, wantMaps); err != nil {
 		return nil, err
 	}
 	return file, nil
 }
 
-// EncodeRelocations serializes relocations into raw 64-bit ELF SHT_REL entries.
-func EncodeRelocations(relocations []Relocation, byteOrder binary.ByteOrder) []byte {
-	data := make([]byte, 0, len(relocations)*ELFRelSize)
-	for _, relocation := range relocations {
-		var entry [ELFRelSize]byte
-		byteOrder.PutUint64(entry[0:8], relocation.Offset)
-		// The symbol table starts with the null symbol, then the entry function.
-		// Helper symbols therefore have indices starting at 2.
-		byteOrder.PutUint64(entry[8:16], uint64(relocation.SymbolIndex)<<32|uint64(relocation.TypeID))
-		data = append(data, entry[:]...)
-	}
-	return data
-}
-
-// AlignBytes appends zero padding bytes to data until its length is a multiple
-// of alignment.
-func AlignBytes(data []byte, alignment uint64) []byte {
-	if alignment <= 1 {
-		return data
-	}
-	padding := (int(alignment) - len(data)%int(alignment)) % int(alignment)
-	return append(data, make([]byte, padding)...)
-}
-
-// AppendSectionHeader appends one 64-bit ELF section header for section to data.
-func AppendSectionHeader(data []byte, section Section, nameOffset uint32, byteOrder binary.ByteOrder) []byte {
-	var header [ELFSectionSize]byte
-	byteOrder.PutUint32(header[0:4], nameOffset)
-	byteOrder.PutUint32(header[4:8], uint32(section.Type))
-	byteOrder.PutUint64(header[8:16], uint64(section.Flags))
-	byteOrder.PutUint64(header[24:32], section.Offset)
-	size := section.Size
-	if size == 0 {
-		size = uint64(len(section.Data))
-	}
-	byteOrder.PutUint64(header[32:40], size)
-	byteOrder.PutUint32(header[40:44], section.Link)
-	byteOrder.PutUint32(header[44:48], section.Info)
-	byteOrder.PutUint64(header[48:56], section.Align)
-	byteOrder.PutUint64(header[56:64], section.EntrySize)
-	return append(data, header[:]...)
-}
-
-// WriteELFHeader populates a 64-byte relocatable BPF ELF file header in header.
-func WriteELFHeader(header []byte, sectionOffset uint64, sectionCount, sectionNameIndex uint16, byteOrder binary.ByteOrder) {
-	copy(header[:4], []byte{0x7f, 'E', 'L', 'F'})
-	header[elf.EI_CLASS] = byte(elf.ELFCLASS64)
-	header[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
-	header[elf.EI_VERSION] = byte(elf.EV_CURRENT)
-	header[elf.EI_OSABI] = byte(elf.ELFOSABI_NONE)
-	byteOrder.PutUint16(header[16:18], uint16(elf.ET_REL))
-	byteOrder.PutUint16(header[18:20], uint16(elf.EM_BPF))
-	byteOrder.PutUint32(header[20:24], uint32(elf.EV_CURRENT))
-	byteOrder.PutUint64(header[40:48], sectionOffset)
-	byteOrder.PutUint16(header[52:54], ELFHeaderSize)
-	byteOrder.PutUint16(header[58:60], ELFSectionSize)
-	byteOrder.PutUint16(header[60:62], sectionCount)
-	byteOrder.PutUint16(header[62:64], sectionNameIndex)
-}
-
-// ValidateELFReader verifies that reader contains a structurally valid ELF file.
-func ValidateELFReader(reader io.ReaderAt) error {
-	if _, err := elf.NewFile(reader); err != nil {
-		return diag.Wrap("ruraq: generated invalid ELF", err)
+func patchLocalTypeIDs(fns []Function, relos []CORERelocation, localIDs map[string]uint32) error {
+	for _, r := range relos {
+		if !r.UsesTypeIDImmediate() {
+			continue
+		}
+		id := localIDs[r.Symbol]
+		if id == 0 {
+			return errf("local type-ID %q missing BTF ID", r.Symbol)
+		}
+		n := 0
+		for i := range fns {
+			for j := range fns[i].Instructions {
+				if ins := &fns[i].Instructions[j]; ins.Symbol() == r.Symbol {
+					if !ins.OpCode.IsDWordLoad() {
+						return errf("local type-ID %q not 64-bit load", r.Symbol)
+					}
+					ins.Constant, n = int64(id), n+1
+				}
+			}
+		}
+		if n != 1 {
+			return errf("local type-ID %q matched %d insns", r.Symbol, n)
+		}
 	}
 	return nil
 }
 
-// ValidateCiliumProgramsObject verifies that object parses with Cilium's
-// collection loader and preserves all expected programs, maps, and subprogram
-// references.
-func ValidateCiliumProgramsObject(object []byte, want map[string]*ebpf.ProgramSpec, wantMaps map[string]*ebpf.MapSpec) error {
-	collection, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+func ReferencedKfuncNames(insns asm.Instructions) []string {
+	set := map[string]bool{}
+	for _, ins := range insns {
+		if ins.IsKfuncCall() && ins.Reference() != "" {
+			set[ins.Reference()] = true
+		}
+	}
+	return sortedKeys(set)
+}
+
+func splitFuncs(insns asm.Instructions, syms []string, entryName string, srcs map[string]SourceLocation) ([]Function, error) {
+	known, startBy, endBy := map[string]bool{}, map[string]int{}, map[string]int{}
+	for _, s := range syms {
+		if s == "" || known[s] {
+			return nil, errf("invalid/duplicate symbol %q", s)
+		}
+		known[s] = true
+	}
+	prev := ""
+	for i, ins := range insns {
+		if n := ins.Symbol(); known[n] {
+			if _, dup := startBy[n]; dup {
+				return nil, errf("duplicate symbol %q", n)
+			}
+			if prev != "" {
+				endBy[prev] = i
+			}
+			startBy[n], prev = i, n
+		}
+	}
+	if len(startBy) != len(syms) || startBy[syms[0]] != 0 {
+		return nil, errf("invalid function symbol layout")
+	}
+	endBy[prev] = len(insns)
+	fns := make([]Function, len(syms))
+	for i, n := range syms {
+		fns[i] = Function{Name: n, Symbol: n, Instructions: insns[startBy[n]:endBy[n]], Source: srcs[n]}
+	}
+	fns[0].Name = entryName
+	return fns, nil
+}
+
+type fnTarget struct {
+	sym   uint32
+	val   uint64
+	local bool
+}
+
+func MarshalObjectFunction(fn Function, fnIdx map[string]uint32, fnVal map[string]uint64, mapSyms, dataSyms, kfuncSyms map[string]uint32, entrySym string, secOff uint64, bo binary.ByteOrder) ([]byte, []Relocation, error) {
+	ts := make(map[string]fnTarget, len(fnIdx))
+	for s, idx := range fnIdx {
+		ts[s] = fnTarget{idx, fnVal[s], false}
+	}
+	return marshalFunc(fn, ts, mapSyms, dataSyms, kfuncSyms, entrySym, secOff, bo)
+}
+
+func marshalFunc(fn Function, targets map[string]fnTarget, mapSyms, dataSyms, kfuncSyms map[string]uint32, entrySym string, secOff uint64, bo binary.ByteOrder) ([]byte, []Relocation, error) {
+	code := append(asm.Instructions(nil), fn.Instructions...)
+	var rels []Relocation
+	it := code.Iterate()
+	for it.Next() {
+		ins := *it.Ins
+		if a := ins.OpCode.AtomicOp(); a != asm.InvalidAtomic {
+			ins.Constant = int64(a >> 8)
+			code[it.Index] = ins
+		}
+		if ins.Symbol() == fn.Symbol && fn.Name != fn.Symbol {
+			ins = ins.WithSymbol(fn.Name)
+			code[it.Index] = ins
+		}
+		ref := ins.Reference()
+		if ref == "" {
+			continue
+		}
+		var symIdx, typID uint32
+		switch {
+		case ins.IsKfuncCall():
+			idx, ok := kfuncSyms[ref]
+			if !ok {
+				return nil, nil, errf("unknown kfunc %q", ref)
+			}
+			symIdx, typID = idx, BPFRel64_32
+		case ins.IsFunctionReference() && ins.Src == asm.PseudoFunc:
+			t, ok := targets[ref]
+			if !ok {
+				return nil, nil, errf("unknown callback %q", ref)
+			}
+			ins.Constant = 0
+			if t.local {
+				if t.val > math.MaxInt64 {
+					return nil, nil, errf("callback %q overflow", ref)
+				}
+				ins.Constant = int64(t.val)
+			}
+			symIdx, typID = t.sym, BPFRel64_64
+		case ins.OpCode.JumpOp() == asm.Call:
+			t, ok := targets[ref]
+			if !ok || (entrySym != "" && ref == entrySym) {
+				return nil, nil, errf("invalid call %q", ref)
+			}
+			if t.local {
+				if t.val%asm.InstructionSize != 0 || t.val/asm.InstructionSize > math.MaxInt32 {
+					return nil, nil, errf("call %q overflow", ref)
+				}
+				ins.Constant = int64(t.val/asm.InstructionSize) - 1
+			}
+			symIdx, typID = t.sym, BPFRel64_32
+		case ins.IsLoadFromMap():
+			idx, ok := dataSyms[ref]
+			if !ok {
+				idx, ok = mapSyms[ref]
+			}
+			if !ok {
+				return nil, nil, errf("unknown map %q", ref)
+			}
+			symIdx, typID = idx, BPFRel64_64
+		default:
+			if ref == fn.Symbol && fn.Name != fn.Symbol {
+				code[it.Index] = ins.WithReference(fn.Name)
+			}
+			continue
+		}
+		rels, code[it.Index] = append(rels, Relocation{secOff + it.Offset.Bytes(), symIdx, typID}), ins.WithReference("")
+	}
+	var buf bytes.Buffer
+	if err := code.Marshal(&buf, bo); err != nil {
+		return nil, nil, err
+	}
+	if buf.Len() == 0 || buf.Len()%8 != 0 {
+		return nil, nil, errf("bad code size %d", buf.Len())
+	}
+	out := buf.Bytes()
+	if err := RestoreArenaAddressSpaceCasts(code, out, bo); err != nil {
+		return nil, nil, err
+	}
+	return out, rels, nil
+}
+
+func RestoreArenaAddressSpaceCasts(code asm.Instructions, enc []byte, bo binary.ByteOrder) error {
+	it := code.Iterate()
+	for it.Next() {
+		ins := *it.Ins
+		if ins.OpCode != asm.Mov.Reg(ins.Dst, ins.Dst).OpCode || ins.Dst != ins.Src || ins.Offset != 1 || ins.Constant != 1 {
+			continue
+		}
+		o := it.Offset.Bytes()
+		if o+asm.InstructionSize > uint64(len(enc)) {
+			return errf("arena cast at %d exceeds stream", it.Index)
+		}
+		bo.PutUint16(enc[o+2:], uint16(ins.Offset))
+		bo.PutUint32(enc[o+4:], uint32(ins.Constant))
+	}
+	return nil
+}
+
+func EncodeRelocations(rels []Relocation, bo binary.ByteOrder) []byte {
+	d := make([]byte, len(rels)*ELFRelSize)
+	for i, r := range rels {
+		o := i * ELFRelSize
+		bo.PutUint64(d[o:], r.Offset)
+		bo.PutUint64(d[o+8:], uint64(r.SymbolIndex)<<32|uint64(r.TypeID))
+	}
+	return d
+}
+
+func AlignBytes(d []byte, a uint64) []byte {
+	if a <= 1 {
+		return d
+	}
+	return append(d, make([]byte, (int(a)-len(d)%int(a))%int(a))...)
+}
+
+func AppendSectionHeader(d []byte, s Section, nameOff uint32, bo binary.ByteOrder) []byte {
+	var h [ELFSectionSize]byte
+	sz := s.Size
+	if sz == 0 {
+		sz = uint64(len(s.Data))
+	}
+	bo.PutUint32(h[0:], nameOff)
+	bo.PutUint32(h[4:], uint32(s.Type))
+	bo.PutUint64(h[8:], uint64(s.Flags))
+	bo.PutUint64(h[24:], s.Offset)
+	bo.PutUint64(h[32:], sz)
+	bo.PutUint32(h[40:], s.Link)
+	bo.PutUint32(h[44:], s.Info)
+	bo.PutUint64(h[48:], s.Align)
+	bo.PutUint64(h[56:], s.EntrySize)
+	return append(d, h[:]...)
+}
+
+func WriteELFHeader(h []byte, shoff uint64, shnum, shstrndx uint16, bo binary.ByteOrder) {
+	copy(h[:8], []byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT), byte(elf.ELFOSABI_NONE)})
+	bo.PutUint16(h[16:], uint16(elf.ET_REL))
+	bo.PutUint16(h[18:], uint16(elf.EM_BPF))
+	bo.PutUint32(h[20:], uint32(elf.EV_CURRENT))
+	bo.PutUint64(h[40:], shoff)
+	bo.PutUint16(h[52:], ELFHeaderSize)
+	bo.PutUint16(h[58:], ELFSectionSize)
+	bo.PutUint16(h[60:], shnum)
+	bo.PutUint16(h[62:], shstrndx)
+}
+
+func ValidateELFReader(r io.ReaderAt) error {
+	if _, err := elf.NewFile(r); err != nil {
+		return wrap("invalid ELF", err)
+	}
+	return nil
+}
+
+func validateCilium(obj []byte, want map[string]*ebpf.ProgramSpec, wantMaps map[string]*ebpf.MapSpec) error {
+	col, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
 	if err != nil {
-		return diag.Wrap("ruraq: generated ELF is not readable by Cilium", err)
+		return wrap("ELF unreadable by Cilium", err)
 	}
-	if len(collection.Programs) != len(want) || len(collection.Maps) != len(wantMaps) {
-		return diag.Errorf("ruraq: generated ELF has %d programs and maps %v, want %d programs and maps %v", len(collection.Programs), mapNames(collection.Maps), len(want), mapNames(wantMaps))
+	if len(col.Programs) != len(want) || len(col.Maps) != len(wantMaps) {
+		return errf("ELF progs/maps count mismatch")
 	}
-	for name, expected := range wantMaps {
-		actual := collection.Maps[name]
-		valueMatches := actual != nil && (actual.ValueSize == expected.ValueSize || (expected.Type == ebpf.PerfEventArray && actual.ValueSize == 0))
-		if actual == nil || actual.Type != expected.Type || actual.KeySize != expected.KeySize || !valueMatches || actual.MaxEntries != expected.MaxEntries {
-			return diag.Errorf("ruraq: generated ELF did not preserve map %q metadata (got %+v, want type=%v key=%d val=%d max=%d)",
-				name, actual, expected.Type, expected.KeySize, expected.ValueSize, expected.MaxEntries)
-		}
-		if expected.Type == ebpf.StructOpsMap && actual.Flags != expected.Flags {
-			return diag.Errorf("ruraq: generated ELF did not preserve struct_ops map %q link flags", name)
+	for n, e := range wantMaps {
+		g := col.Maps[n]
+		if g == nil || g.Type != e.Type || g.KeySize != e.KeySize || (g.ValueSize != e.ValueSize && (e.Type != ebpf.PerfEventArray || g.ValueSize != 0)) || g.MaxEntries != e.MaxEntries || (e.Type == ebpf.StructOpsMap && g.Flags != e.Flags) {
+			return errf("ELF map %q mismatch", n)
 		}
 	}
-	for name, expected := range want {
-		program := collection.Programs[name]
-		if program == nil || program.Type != expected.Type || program.SectionName != expected.SectionName || program.License != expected.License {
-			return diag.Errorf("ruraq: generated ELF did not preserve program metadata for %q", name)
+	for n, e := range want {
+		p := col.Programs[n]
+		if p == nil || p.Type != e.Type || p.SectionName != e.SectionName || p.License != e.License || p.AttachTo != e.AttachTo || p.AttachType != e.AttachType || p.Flags != e.Flags {
+			return errf("ELF program %q mismatch", n)
 		}
-		if program.AttachTo != expected.AttachTo || program.AttachType != expected.AttachType || program.Flags != expected.Flags {
-			return diag.Errorf("ruraq: generated ELF did not preserve attach target, attach type, or flags for %q", name)
-		}
-		symbols, err := program.Instructions.SymbolOffsets()
+		syms, err := p.Instructions.SymbolOffsets()
 		if err != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: generated ELF program %q has duplicate instruction symbols", name), err)
+			return wrap("duplicate symbols in "+n, err)
 		}
-		for _, reference := range program.Instructions.FunctionReferences() {
-			if _, ok := symbols[reference]; !ok {
-				return diag.Errorf("ruraq: generated ELF program %q has unresolved subprogram reference %q", name, reference)
+		for _, ref := range p.Instructions.FunctionReferences() {
+			if _, ok := syms[ref]; !ok {
+				return errf("program %q unresolved %q", n, ref)
 			}
 		}
 	}
 	return nil
-}
-
-func mapNames(specs map[string]*ebpf.MapSpec) []string {
-	return slices.Sorted(stdmaps.Keys(specs))
 }

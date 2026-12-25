@@ -12,21 +12,19 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	stdmaps "maps"
 	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
-
-	"ruraq.dev/internal/diag"
 )
 
 const (
@@ -45,23 +43,49 @@ const (
 	CORETypeMatches
 )
 
-const (
-	BPFFlagLink uint32 = 0x2000
+const BPFFlagLink uint32 = 0x2000
 
+const (
 	BTFHeaderLen    = 24
 	BTFExtHeaderLen = 32
 	BTFMagic        = 0xeb9f
 	BTFCoreReloSize = 16
 )
 
-// HasHostLayout reports whether st directly declares a structs.HostLayout
-// marker field (including type aliases and defined wrapper structs whose
-// underlying struct has a single unexported blank structs.hostLayout field).
-func HasHostLayout(st *types.Struct) bool {
-	if st == nil {
-		return false
+var btfUInt = btfInt("unsigned int", 4, 0)
+
+func btfInt(n string, sz uint32, enc btf.IntEncoding) *btf.Int {
+	return &btf.Int{Name: n, Size: sz, Encoding: enc}
+}
+func btfPtr(t btf.Type) *btf.Pointer { return &btf.Pointer{Target: t} }
+func btfArr(elem btf.Type, n uint32) *btf.Array {
+	return &btf.Array{Index: btfInt("int", 4, btf.Signed), Type: elem, Nelems: n}
+}
+func kpS(n string, sz uint32, ms ...btf.Member) *btf.Struct {
+	return &btf.Struct{Name: n, Size: sz, Members: ms}
+}
+func kpM(n string, off uint32, t btf.Type) btf.Member {
+	return btf.Member{Name: n, Type: t, Offset: btf.Bits(off)}
+}
+func kp(goN, btfN string, sz uint32, ms ...btf.Member) KernelProjection {
+	return KernelProjection{GoName: goN, Root: kpS(btfN, sz, ms...)}
+}
+func unBTF(t btf.Type) btf.Type                 { return btf.UnderlyingType(t) }
+func unGo(t types.Type) types.Type              { return types.Unalias(t) }
+func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(stdmaps.Keys(m)) }
+func alignUp(v, a int64) int64                  { a = max(1, a); return (v + a - 1) &^ (a - 1) }
+
+func derefGo(t types.Type) types.Type {
+	if t != nil {
+		if p, ok := unGo(t).Underlying().(*types.Pointer); ok {
+			return p.Elem()
+		}
 	}
-	for i := range st.NumFields() {
+	return t
+}
+
+func HasHostLayout(st *types.Struct) bool {
+	for i := 0; st != nil && i < st.NumFields(); i++ {
 		if IsHostLayoutMarkerType(st.Field(i).Type()) {
 			return true
 		}
@@ -69,32 +93,17 @@ func HasHostLayout(st *types.Struct) bool {
 	return false
 }
 
-// IsHostLayoutMarkerType reports whether typ is structs.HostLayout or a
-// defined/aliased wrapper struct containing a single unexported blank
-// structs.hostLayout field.
 func IsHostLayoutMarkerType(typ types.Type) bool {
-	if typ == nil {
-		return false
+	if typ != nil {
+		if u, ok := unGo(typ).Underlying().(*types.Struct); ok && u.NumFields() == 1 {
+			f := u.Field(0)
+			pp, nm, ok := namedPkg(f.Type())
+			return f.Name() == "_" && ok && pp == "structs" && nm == "hostLayout"
+		}
 	}
-	u, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok || u.NumFields() != 1 {
-		return false
-	}
-	f := u.Field(0)
-	if f.Exported() || f.Name() != "_" {
-		return false
-	}
-	named, ok := types.Unalias(f.Type()).(*types.Named)
-	if !ok || named.Obj() == nil {
-		return false
-	}
-	pkg := named.Obj().Pkg()
-	return pkg != nil && pkg.Path() == "structs" && named.Obj().Name() == "hostLayout"
+	return false
 }
 
-// IsZeroSizedMarkerField reports whether a struct field is a zero-sized marker
-// such as structs.HostLayout, [0]func(), [0]T, or struct{} that should be
-// omitted from BTF_KIND_STRUCT member tables while preserving member offsets.
 func IsZeroSizedMarkerField(typ types.Type, sizes types.Sizes) bool {
 	if typ == nil {
 		return false
@@ -102,263 +111,167 @@ func IsZeroSizedMarkerField(typ types.Type, sizes types.Sizes) bool {
 	if IsHostLayoutMarkerType(typ) {
 		return true
 	}
-	switch u := types.Unalias(typ).Underlying().(type) {
+	switch u := unGo(typ).Underlying().(type) {
 	case *types.Array:
 		return u.Len() == 0
 	case *types.Struct:
-		if u.NumFields() == 0 {
-			return true
-		}
-		if sizes != nil && sizes.Sizeof(u) == 0 {
-			return true
-		}
+		return u.NumFields() == 0 || (sizes != nil && sizes.Sizeof(u) == 0)
 	}
 	return false
 }
 
-// TypeSizeof returns the byte size of typ, applying C-ABI zero-tail sizing
-// when typ is a struct with a direct structs.HostLayout marker (zero-sized
-// trailing fields contribute alignment without adding a synthetic 1-byte tail).
+func hostLayout(st *types.Struct, sizes types.Sizes) ([]int64, int64) {
+	offs, off, maxA := make([]int64, st.NumFields()), int64(0), int64(1)
+	for i := range offs {
+		ft := st.Field(i).Type()
+		a := max(1, sizes.Alignof(ft))
+		maxA, off = max(maxA, a), alignUp(off, a)
+		offs[i], off = off, off+TypeSizeof(ft, sizes)
+	}
+	if off == 0 {
+		return offs, 0
+	}
+	return offs, alignUp(off, maxA)
+}
+
 func TypeSizeof(typ types.Type, sizes types.Sizes) int64 {
 	if typ == nil || sizes == nil {
 		return 0
 	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok || !HasHostLayout(st) {
-		return sizes.Sizeof(typ)
+	if st, ok := unGo(typ).Underlying().(*types.Struct); ok && HasHostLayout(st) {
+		_, sz := hostLayout(st, sizes)
+		return sz
 	}
-	var offset int64
-	maxAlign := int64(1)
-	for i := range st.NumFields() {
-		ft := st.Field(i).Type()
-		align := sizes.Alignof(ft)
-		if align <= 0 {
-			align = 1
-		}
-		if align > maxAlign {
-			maxAlign = align
-		}
-		offset = (offset + align - 1) &^ (align - 1)
-		offset += TypeSizeof(ft, sizes)
-	}
-	if offset == 0 {
-		return 0
-	}
-	return (offset + maxAlign - 1) &^ (maxAlign - 1)
+	return sizes.Sizeof(typ)
 }
 
-// StructOffsets computes field byte offsets for st, matching TypeSizeof for
-// structs.HostLayout types and delegating to sizes.Offsetsof otherwise.
 func StructOffsets(st *types.Struct, sizes types.Sizes) []int64 {
-	if st == nil || sizes == nil {
+	if st == nil || sizes == nil || st.NumFields() == 0 {
 		return nil
 	}
-	n := st.NumFields()
-	if n == 0 {
-		return nil
+	if HasHostLayout(st) {
+		offs, _ := hostLayout(st, sizes)
+		return offs
 	}
-	if !HasHostLayout(st) {
-		return sizes.Offsetsof(structFields(st))
-	}
-	offsets := make([]int64, n)
-	var offset int64
-	for i := range n {
-		ft := st.Field(i).Type()
-		align := sizes.Alignof(ft)
-		if align <= 0 {
-			align = 1
-		}
-		offset = (offset + align - 1) &^ (align - 1)
-		offsets[i] = offset
-		offset += TypeSizeof(ft, sizes)
-	}
-	return offsets
+	return sizes.Offsetsof(stFields(st))
 }
 
-// ValidateHostLayoutBoundary recursively rejects any Go runtime descriptor
-// (*T, unsafe.Pointer, string, []T, map, func, interface, chan) inside a
-// structs.HostLayout struct crossing a kernel boundary (BPF map key/value,
-// ringbuf event, or zero-copy packet cast).
 func ValidateHostLayoutBoundary(typ types.Type) error {
-	if typ == nil {
-		return nil
-	}
-	if ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
-		typ = ptr.Elem()
-	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok || !HasHostLayout(st) {
-		return nil
-	}
-	return validateHostLayoutFields(st, "")
-}
-
-func validateHostLayoutFields(st *types.Struct, prefix string) error {
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		ft := f.Type()
-		if IsZeroSizedMarkerField(ft, nil) {
-			continue
-		}
-		path := f.Name()
-		if prefix != "" {
-			path = prefix + "." + path
-		}
-		if err := validateHostLayoutFieldType(ft, path); err != nil {
-			return err
+	if typ != nil {
+		if st, ok := unGo(derefGo(typ)).Underlying().(*types.Struct); ok && HasHostLayout(st) {
+			return checkHostLayout(st, "")
 		}
 	}
 	return nil
 }
 
-func validateHostLayoutFieldType(typ types.Type, path string) error {
-	u := types.Unalias(typ).Underlying()
-	switch t := u.(type) {
+func checkHostLayout(typ types.Type, p string) error {
+	switch t := unGo(typ).Underlying().(type) {
 	case *types.Basic:
-		if t.Kind() == types.UnsafePointer || t.Kind() == types.String || t.Kind() == types.UntypedString {
-			return diag.Errorf("structs.HostLayout field %q has disallowed Go runtime descriptor type %s", path, typ)
+		if k := t.Kind(); k != types.UnsafePointer && k != types.String && k != types.UntypedString {
+			return nil
 		}
-		return nil
-	case *types.Pointer, *types.Slice, *types.Map, *types.Signature, *types.Interface, *types.Chan:
-		return diag.Errorf("structs.HostLayout field %q has disallowed Go runtime descriptor type %s", path, typ)
 	case *types.Array:
 		if t.Len() == 0 {
 			return nil
 		}
-		return validateHostLayoutFieldType(t.Elem(), path+"[]")
+		return checkHostLayout(t.Elem(), p+"[]")
 	case *types.Struct:
-		return validateHostLayoutFields(t, path)
-	default:
-		return diag.Errorf("structs.HostLayout field %q has unsupported type %s", path, typ)
-	}
-}
-
-func structFields(st *types.Struct) []*types.Var {
-	fields := make([]*types.Var, st.NumFields())
-	for i := range fields {
-		fields[i] = st.Field(i)
-	}
-	return fields
-}
-
-// UAPIContextLayouts are compact descriptions of stable fields in Linux's
-// BPF program context structs. The verifier converts these accesses using the
-// UAPI context ABI, so these layouts don't emit CO-RE relocations.
-var UAPIContextLayouts = map[string]*btf.Struct{
-	"bpf_sock": UAPIContextStruct("bpf_sock", 16,
-		UAPIContextMember("family", 4, 4, btf.Unsigned),
-		UAPIContextMember("type", 8, 4, btf.Unsigned),
-		UAPIContextMember("protocol", 12, 4, btf.Unsigned)),
-	"bpf_sock_addr": UAPIContextStruct("bpf_sock_addr", 40,
-		UAPIContextMember("family", 28, 4, btf.Unsigned),
-		UAPIContextMember("type", 32, 4, btf.Unsigned),
-		UAPIContextMember("protocol", 36, 4, btf.Unsigned)),
-	"bpf_sockopt": UAPIContextStruct("bpf_sockopt", 40,
-		UAPIContextMember("level", 24, 4, btf.Signed),
-		UAPIContextMember("optname", 28, 4, btf.Signed),
-		UAPIContextMember("optlen", 32, 4, btf.Signed),
-		UAPIContextMember("retval", 36, 4, btf.Signed)),
-	"bpf_sock_ops": UAPIContextStruct("bpf_sock_ops", 72,
-		UAPIContextMember("op", 0, 4, btf.Unsigned),
-		UAPIContextMember("local_port", 68, 4, btf.Unsigned)),
-	"bpf_cgroup_dev_ctx": UAPIContextStruct("bpf_cgroup_dev_ctx", 12,
-		UAPIContextMember("minor", 8, 4, btf.Unsigned)),
-	"bpf_sysctl": UAPIContextStruct("bpf_sysctl", 8,
-		UAPIContextMember("file_pos", 4, 4, btf.Unsigned)),
-	"bpf_sk_lookup": UAPIContextStruct("bpf_sk_lookup", 64,
-		UAPIContextMember("local_port", 60, 4, btf.Unsigned)),
-}
-
-// UAPIContextMember constructs one BTF member for a UAPI context struct layout.
-func UAPIContextMember(name string, offset, size uint32, encoding btf.IntEncoding) btf.Member {
-	return btf.Member{
-		Name:   name,
-		Type:   &btf.Int{Name: "uapi_scalar", Size: size, Encoding: encoding},
-		Offset: btf.Bits(offset * 8),
-	}
-}
-
-// UAPIContextStruct constructs a BTF struct describing a UAPI context layout.
-func UAPIContextStruct(name string, size uint32, members ...btf.Member) *btf.Struct {
-	return &btf.Struct{Name: name, Size: size, Members: members}
-}
-
-// UAPIContextFieldLayout looks up a stable UAPI context field path ("struct.field")
-// and returns its member name, byte offset, and byte size.
-func UAPIContextFieldLayout(fieldPath string) (member string, offset int16, size int, ok bool) {
-	root, fieldName, found := strings.Cut(fieldPath, ".")
-	if !found {
-		return "", 0, 0, false
-	}
-	structure := UAPIContextLayouts[root]
-	if structure == nil {
-		return "", 0, 0, false
-	}
-	for _, m := range structure.Members {
-		if m.Name != fieldName {
-			continue
+		for i := range t.NumFields() {
+			if f := t.Field(i); !IsZeroSizedMarkerField(f.Type(), nil) {
+				fp := f.Name()
+				if p != "" {
+					fp = p + "." + fp
+				}
+				if err := checkHostLayout(f.Type(), fp); err != nil {
+					return err
+				}
+			}
 		}
-		integer, isInt := btf.UnderlyingType(m.Type).(*btf.Int)
-		if !isInt || m.Offset%8 != 0 || m.Offset.Bytes() > math.MaxInt16 {
-			return "", 0, 0, false
+		return nil
+	}
+	return errf("structs.HostLayout %q disallowed %s", p, typ)
+}
+
+func stFields(st *types.Struct) []*types.Var {
+	fs := make([]*types.Var, st.NumFields())
+	for i := range fs {
+		fs[i] = st.Field(i)
+	}
+	return fs
+}
+
+var UAPIContextLayouts = func() map[string]*btf.Struct {
+	m := map[string]*btf.Struct{}
+	for _, s := range []string{
+		"bpf_sock:16:u:family=4,type=8,protocol=12", "bpf_sock_addr:40:u:family=28,type=32,protocol=36",
+		"bpf_sockopt:40:s:level=24,optname=28,optlen=32,retval=36", "bpf_sock_ops:72:u:op=0,local_port=68",
+		"bpf_cgroup_dev_ctx:12:u:minor=8", "bpf_sysctl:8:u:file_pos=4", "bpf_sk_lookup:64:u:local_port=60",
+	} {
+		p := strings.Split(s, ":")
+		sz, _ := strconv.Atoi(p[1])
+		t := btfInt("uapi_scalar", 4, map[bool]btf.IntEncoding{true: btf.Signed}[p[2] == "s"])
+		var ms []btf.Member
+		for _, f := range strings.Split(p[3], ",") {
+			fn, fo, _ := strings.Cut(f, "=")
+			off, _ := strconv.Atoi(fo)
+			ms = append(ms, kpM(fn, uint32(off)*8, t))
 		}
-		return fieldName, int16(m.Offset.Bytes()), int(integer.Size), true
+		m[p[0]] = kpS(p[0], uint32(sz), ms...)
+	}
+	return m
+}()
+
+func UAPIContextFieldLayout(fp string) (string, int16, int, bool) {
+	if root, fn, ok := strings.Cut(fp, "."); ok && UAPIContextLayouts[root] != nil {
+		for _, m := range UAPIContextLayouts[root].Members {
+			if m.Name == fn {
+				if iv, ok := unBTF(m.Type).(*btf.Int); ok && m.Offset%8 == 0 && m.Offset.Bytes() <= math.MaxInt16 {
+					return fn, int16(m.Offset.Bytes()), int(iv.Size), true
+				}
+				break
+			}
+		}
 	}
 	return "", 0, 0, false
 }
 
-// CORERelocation describes one BPF CO-RE relocation record bound to a labeled
-// instruction symbol.
 type CORERelocation struct {
-	Symbol         string
-	Accessor       string
-	Kind           uint32
-	TargetType     btf.Type // Local BTF root for this relocation.
-	ValidateTarget bool
+	Symbol, Accessor string
+	Kind             uint32
+	TargetType       btf.Type
+	ValidateTarget   bool
 }
 
-// SourceLocation describes one BTF.ext line-info entry for a compiled function.
 type SourceLocation struct {
-	FileName string
-	Line     string
-	LineCol  uint32
+	FileName, Line string
+	LineCol        uint32
 }
 
-// SourceLocationForPos computes a BTF SourceLocation from a Go source position.
-func SourceLocationForPos(pos token.Pos, pkgPath string, fileSet *token.FileSet) (SourceLocation, error) {
-	if fileSet == nil || !pos.IsValid() {
-		return SourceLocation{}, diag.Errorf("function has no source position for BTF line info")
+func SourceLocationForPos(pos token.Pos, pkgPath string, fset *token.FileSet) (SourceLocation, error) {
+	if fset == nil || !pos.IsValid() {
+		return SourceLocation{}, errf("missing source pos")
 	}
-	position := fileSet.Position(pos)
-	if !position.IsValid() || position.Line < 1 || position.Line >= 1<<22 {
-		return SourceLocation{}, diag.Errorf("function has an invalid source position for BTF line info")
+	p := fset.Position(pos)
+	if !p.IsValid() || p.Line < 1 || p.Line >= 1<<22 {
+		return SourceLocation{}, errf("invalid source pos")
 	}
-	source, err := os.ReadFile(position.Filename)
+	src, err := os.ReadFile(p.Filename)
 	if err != nil {
-		return SourceLocation{}, diag.Wrap("read source for BTF line info", err)
+		return SourceLocation{}, wrap("read source", err)
 	}
-	lines := strings.Split(string(source), "\n")
-	if position.Line > len(lines) {
-		return SourceLocation{}, diag.Errorf("function source line %d is outside %q", position.Line, position.Filename)
+	lines := strings.Split(string(src), "\n")
+	if p.Line > len(lines) {
+		return SourceLocation{}, errf("line %d outside %q", p.Line, p.Filename)
 	}
-	line := strings.TrimSuffix(lines[position.Line-1], "\r")
-	column := position.Column - 1
-	if column < 0 || column >= 1<<10 {
-		column = 0
+	col := p.Column - 1
+	if uint(col) >= 1<<10 {
+		col = 0
 	}
-	fileName := filepath.Base(position.Filename)
-	if pkgPath != "" {
-		fileName = path.Join(pkgPath, fileName)
-	}
-	return SourceLocation{
-		FileName: fileName,
-		Line:     line,
-		LineCol:  uint32(position.Line)<<10 | uint32(column),
-	}, nil
+	fn := path.Join(pkgPath, filepath.Base(p.Filename))
+	return SourceLocation{fn, strings.TrimSuffix(lines[p.Line-1], "\r"), uint32(p.Line)<<10 | uint32(col)}, nil
 }
 
-// KernelProjection relates a Go view to the local BTF used for relocation.
-// Its layout has no dependency on the build host's kernel.
 type KernelProjection struct {
 	GoName        string
 	GoObject      *types.TypeName
@@ -369,1199 +282,592 @@ type KernelProjection struct {
 	FieldTypes    map[string]btf.Type
 }
 
-// ValidKernelBTFPath reports whether value is a valid dot-separated BTF field
-// path (or single identifier when root is true).
-func ValidKernelBTFPath(value string, root bool) bool {
-	if value == "" || strings.TrimSpace(value) != value {
+func validBTFPath(v string) bool {
+	if v == "" || strings.TrimSpace(v) != v {
 		return false
 	}
-	parts := strings.Split(value, ".")
-	if root && len(parts) != 1 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" || !token.IsIdentifier(part) || part == "_" {
+	for _, p := range strings.Split(v, ".") {
+		if p == "" || !token.IsIdentifier(p) || p == "_" {
 			return false
 		}
 	}
 	return true
 }
 
-// KernelTypeRootName returns the BTF root struct name declared on typ via an
-// embedded `_ ruraq.KernelType` field with a `btf:"..."` tag.
-func KernelTypeRootName(typ types.Type, packagePath string) (string, bool) {
-	if pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
-		typ = pointer.Elem()
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+func KernelTypeRootName(typ types.Type, pkgPath string) (string, bool) {
+	n, ok := unGo(derefGo(typ)).(*types.Named)
+	if !ok || n.Obj() == nil || n.Obj().Pkg() == nil {
 		return "", false
 	}
-	structure, ok := named.Underlying().(*types.Struct)
+	st, ok := n.Underlying().(*types.Struct)
 	if !ok {
 		return "", false
 	}
-	markerCount := 0
-	root := ""
-	for index := 0; index < structure.NumFields(); index++ {
-		field := structure.Field(index)
-		if !IsKernelTypeMarker(field.Type(), packagePath) {
-			continue
-		}
-		markerCount++
-		tag, ok := reflect.StructTag(structure.Tag(index)).Lookup("btf")
-		if field.Name() == "_" && ok {
-			root = tag
+	cnt, root := 0, ""
+	for i := range st.NumFields() {
+		if f := st.Field(i); IsKernelTypeMarker(f.Type(), pkgPath) {
+			cnt++
+			if tag, ok := reflect.StructTag(st.Tag(i)).Lookup("btf"); f.Name() == "_" && ok {
+				root = tag
+			}
 		}
 	}
-	return root, markerCount == 1 && root != ""
+	return root, cnt == 1 && root != ""
 }
 
-// IsKernelTypeMarker reports whether typ is packagePath.KernelType.
-func IsKernelTypeMarker(typ types.Type, packagePath string) bool {
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "KernelType"
+func IsKernelTypeMarker(typ types.Type, pkgPath string) bool {
+	pp, nm, ok := namedPkg(typ)
+	return ok && pp == pkgPath && nm == "KernelType"
 }
 
-// KernelProjectionFromGoType derives a local CO-RE KernelProjection from a
-// named Go struct carrying a `_ ruraq.KernelType` marker field.
-func KernelProjectionFromGoType(typ types.Type, packagePath string, sizes types.Sizes) (*KernelProjection, error) {
-	if pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
-		typ = pointer.Elem()
+func KernelProjectionFromGoType(typ types.Type, pkgPath string, sizes types.Sizes) (*KernelProjection, error) {
+	return projFromGo(typ, pkgPath, sizes, map[string]types.Type{})
+}
+
+func projFromGo(typ types.Type, pkgPath string, sizes types.Sizes, seen map[string]types.Type) (*KernelProjection, error) {
+	n, ok := unGo(derefGo(typ)).(*types.Named)
+	if !ok || n.Obj() == nil {
+		return nil, errf("projection requires named struct")
 	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil {
-		return nil, diag.Errorf("kernel projection requires a named Go struct")
+	st, ok := n.Underlying().(*types.Struct)
+	rootName, okR := KernelTypeRootName(typ, pkgPath)
+	if !ok || !okR || sizes == nil {
+		return nil, errf("projection %s invalid", n.Obj().Name())
 	}
-	structure, ok := named.Underlying().(*types.Struct)
-	if !ok {
-		return nil, diag.Errorf("kernel projection %s must have a struct underlying type", named.Obj().Name())
-	}
-	rootName, ok := KernelTypeRootName(typ, packagePath)
-	if !ok {
-		return nil, diag.Errorf("kernel projection %s must embed exactly one _ ruraq.KernelType field", named.Obj().Name())
-	}
-	if sizes == nil {
-		return nil, diag.Errorf("Go type sizes are unavailable for kernel projection %s", named.Obj().Name())
-	}
-	projection := &KernelProjection{
-		GoName: named.Obj().Name(), GoObject: named.Obj(), Tagged: true,
-		Fields: make(map[string]string), FieldTypes: make(map[string]btf.Type),
-	}
-	goFields := make([]*types.Var, structure.NumFields())
-	for index := range structure.NumFields() {
-		goFields[index] = structure.Field(index)
-	}
-	goOffsets := sizes.Offsetsof(goFields)
-	var members []btf.Member
-	offset, maxAlign := int64(0), int64(1)
-	for index := 0; index < structure.NumFields(); index++ {
-		field := structure.Field(index)
-		if IsKernelTypeMarker(field.Type(), packagePath) {
+	proj := &KernelProjection{GoName: n.Obj().Name(), GoObject: n.Obj(), Tagged: true, Fields: map[string]string{}, FieldTypes: map[string]btf.Type{}}
+	var ms []btf.Member
+	var nested []int
+	off, maxA := int64(0), int64(1)
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		fn, ft := f.Name(), f.Type()
+		if IsKernelTypeMarker(ft, pkgPath) {
 			continue
 		}
-		fieldTag, exists := reflect.StructTag(structure.Tag(index)).Lookup("btf")
-		if !exists {
-			return nil, diag.Errorf("kernel projection %s.%s is missing its btf tag", named.Obj().Name(), field.Name())
+		tag, ok := reflect.StructTag(st.Tag(i)).Lookup("btf")
+		if !ok {
+			return nil, errf("kernel projection %s.%s is missing its btf tag", proj.GoName, fn)
 		}
-		fieldBTF, err := BTFTypeForGo(field.Type(), packagePath, sizes)
+		fBTF, err := goToBTF(ft, pkgPath, sizes, seen)
 		if err != nil {
-			return nil, diag.Wrap("kernel projection field "+field.Name(), err)
+			return nil, wrap("proj "+fn, err)
 		}
-		fieldSize := sizes.Sizeof(field.Type())
-		fieldAlign := sizes.Alignof(field.Type())
-		if fieldSize <= 0 || fieldSize > math.MaxUint32 || fieldAlign <= 0 {
-			return nil, diag.Errorf("kernel projection field %s.%s has an unsupported size or alignment", named.Obj().Name(), field.Name())
+		fSz, fAl := sizes.Sizeof(ft), sizes.Alignof(ft)
+		if fSz <= 0 || fSz > math.MaxUint32 || fAl <= 0 || alignUp(off, fAl) > math.MaxUint32-fSz {
+			return nil, errf("proj %s.%s bad layout", proj.GoName, fn)
 		}
-		offset = (offset + fieldAlign - 1) &^ (fieldAlign - 1)
-		if offset > math.MaxUint32-fieldSize {
-			return nil, diag.Errorf("kernel projection %s exceeds the BTF size limit", named.Obj().Name())
+		off = alignUp(off, fAl)
+		if strings.Contains(tag, ".") {
+			nested = append(nested, i)
+		} else {
+			ms = append(ms, kpM(tag, uint32(off*8), fBTF))
 		}
-		if !strings.Contains(fieldTag, ".") {
-			members = append(members, btf.Member{Name: fieldTag, Type: fieldBTF, Offset: btf.Bits(uint32(offset * 8))})
-		}
-		projection.Fields[field.Name()] = fieldTag
-		projection.FieldTypes[field.Name()] = fieldBTF
-		offset += fieldSize
-		if fieldAlign > maxAlign {
-			maxAlign = fieldAlign
+		proj.Fields[fn], proj.FieldTypes[fn], off, maxA = tag, fBTF, off+fSz, max(maxA, fAl)
+	}
+	proj.Root = kpS(rootName, uint32(alignUp(off, maxA)), ms...)
+	if len(nested) != 0 {
+		goOffs := sizes.Offsetsof(stFields(st))
+		for _, i := range nested {
+			fn, fOff := st.Field(i).Name(), goOffs[i]
+			if uint64(fOff) > math.MaxUint32/8 {
+				return nil, errf("proj %s.%s bad offset", proj.GoName, fn)
+			}
+			if err := InsertKernelBTFPath(proj.Root, proj.Fields[fn], proj.FieldTypes[fn], uint32(fOff)); err != nil {
+				return nil, err
+			}
 		}
 	}
-	rootSize := (offset + maxAlign - 1) &^ (maxAlign - 1)
-	projection.Root = &btf.Struct{Name: rootName, Size: uint32(rootSize), Members: members}
-	for index := range structure.NumFields() {
-		field := structure.Field(index)
-		if IsKernelTypeMarker(field.Type(), packagePath) {
-			continue
-		}
-		fieldTag, _ := reflect.StructTag(structure.Tag(index)).Lookup("btf")
-		if !strings.Contains(fieldTag, ".") {
-			continue
-		}
-		fieldBTF, err := BTFTypeForGo(field.Type(), packagePath, sizes)
-		if err != nil {
-			return nil, err
-		}
-		fieldOffset := goOffsets[index]
-		if fieldOffset < 0 || uint64(fieldOffset) > math.MaxUint32/8 {
-			return nil, diag.Errorf("kernel projection field %s.%s has an invalid local offset", named.Obj().Name(), field.Name())
-		}
-		if err := InsertKernelBTFPath(projection.Root, fieldTag, fieldBTF, uint32(fieldOffset)); err != nil {
-			return nil, err
-		}
-	}
-	return projection, nil
+	return proj, nil
 }
 
-// ResolveKernelProjectionFromReference rebuilds projection's local BTF struct
-// layout from a reference kernel BTF pointer type.
-func ResolveKernelProjectionFromReference(projection *KernelProjection, reference btf.Type) error {
-	if projection == nil || projection.Root == nil || reference == nil {
-		return diag.Errorf("kernel projection requires a local root and reference BTF type")
+func derefBTF(t btf.Type) btf.Type {
+	for {
+		u := unBTF(t)
+		p, ok := u.(*btf.Pointer)
+		if !ok {
+			return u
+		}
+		t = p.Target
 	}
-	pointer, ok := btf.UnderlyingType(reference).(*btf.Pointer)
+}
+
+func btfMembers(t btf.Type) (*[]btf.Member, bool) {
+	switch c := unBTF(t).(type) {
+	case *btf.Struct:
+		return &c.Members, true
+	case *btf.Union:
+		return &c.Members, true
+	}
+	return nil, false
+}
+
+func ResolveKernelProjectionFromReference(proj *KernelProjection, ref btf.Type) error {
+	if proj == nil || proj.Root == nil || ref == nil {
+		return errf("projection missing root/ref")
+	}
+	ptr, ok := unBTF(ref).(*btf.Pointer)
 	if !ok {
-		return diag.Errorf("kernel projection %s reference is not a BTF pointer", projection.GoName)
+		return errf("projection ref not pointer")
 	}
-	root, ok := btf.UnderlyingType(pointer.Target).(*btf.Struct)
-	if !ok || root.Name != projection.Root.Name {
-		return diag.Errorf("kernel projection %s does not match its reference BTF root", projection.GoName)
+	root, ok := unBTF(ptr.Target).(*btf.Struct)
+	if !ok || root.Name != proj.Root.Name {
+		return errf("projection root mismatch")
 	}
-	projection.Root.Size = root.Size
-	projection.Root.Members = nil
-	projection.ReferenceRoot = root
-	composites := map[btf.Type]btf.Type{root: projection.Root}
-	fieldNames := make([]string, 0, len(projection.Fields))
-	for name := range projection.Fields {
-		fieldNames = append(fieldNames, name)
+	proj.Root.Size, proj.Root.Members, proj.ReferenceRoot = root.Size, nil, root
+	comps := map[btf.Type]btf.Type{root: proj.Root}
+	var locOf func(btf.Type) (btf.Type, error)
+	locOf = func(t btf.Type) (btf.Type, error) {
+		if t = unBTF(t); comps[t] != nil {
+			return comps[t], nil
+		}
+		switch c := t.(type) {
+		case *btf.Pointer:
+			pt, err := locOf(c.Target)
+			if err != nil {
+				return nil, err
+			}
+			return btfPtr(pt), nil
+		case *btf.Struct:
+			comps[t] = &btf.Struct{Name: c.Name, Size: c.Size}
+		case *btf.Union:
+			comps[t] = &btf.Union{Name: c.Name, Size: c.Size}
+		default:
+			return nil, errf("non-composite %T", t)
+		}
+		return comps[t], nil
 	}
-	sort.Strings(fieldNames)
-	for _, name := range fieldNames {
-		fieldPath := projection.Fields[name]
-		parts := strings.Split(fieldPath, ".")
-		if err := insertKernelProjectionPath(projection.Root, root, parts, projection.FieldTypes[name], composites); err != nil {
-			return diag.Wrap("kernel projection field "+projection.GoName+"."+name, err)
+	tn := func(t btf.Type) string { return unBTF(t).TypeName() }
+	for _, n := range sortedKeys(proj.Fields) {
+		parts, leaf := strings.Split(proj.Fields[n], "."), proj.FieldTypes[n]
+		if leaf == nil {
+			return errf("invalid path")
+		}
+		loc, tgt := btf.Type(proj.Root), btf.Type(root)
+		for pi, part := range parts {
+			route, err := btfMemberRoute(tgt, part)
+			if err != nil {
+				return wrap("proj "+n, err)
+			}
+			for ri, tm := range route {
+				last, mt := pi == len(parts)-1 && ri == len(route)-1, leaf
+				if !last {
+					if mt, err = locOf(tm.Type); err != nil {
+						return wrap("proj "+n, err)
+					}
+				}
+				mp, ok := btfMembers(loc)
+				if !ok {
+					return errf("parent not composite")
+				}
+				dup := false
+				for _, ex := range *mp {
+					if ex.Name == tm.Name && (ex.Name != "" || tn(ex.Type) == tn(mt)) {
+						if !sameBTFInt(ex.Type, mt) && tn(ex.Type) != tn(mt) {
+							return errf("conflicting member %q", tm.Name)
+						}
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					*mp = append(*mp, btf.Member{Name: tm.Name, Type: mt, Offset: tm.Offset, BitfieldSize: tm.BitfieldSize})
+				}
+				if !last {
+					loc, tgt = derefBTF(mt), derefBTF(tm.Type)
+				}
+			}
 		}
 	}
 	return nil
 }
 
-func insertKernelProjectionPath(localRoot *btf.Struct, targetRoot btf.Type, parts []string, leaf btf.Type, composites map[btf.Type]btf.Type) error {
-	if localRoot == nil || len(parts) == 0 || leaf == nil {
-		return diag.Errorf("invalid kernel projection field path")
+func btfMemberRoute(typ btf.Type, name string) ([]btf.Member, error) {
+	u := derefBTF(typ)
+	mp, ok := btfMembers(u)
+	if !ok {
+		return nil, errf("non-composite %T", u)
 	}
-	local, target := btf.Type(localRoot), targetRoot
-	for partIndex, part := range parts {
-		route, err := findKernelBTFMemberRoute(target, part)
-		if err != nil {
-			return err
+	for _, m := range *mp {
+		if m.Name == name {
+			return []btf.Member{m}, nil
 		}
-		for routeIndex, targetMember := range route {
-			lastRouteMember := routeIndex == len(route)-1
-			lastPathMember := partIndex == len(parts)-1 && lastRouteMember
-			localMemberType := btf.Type(nil)
-			if lastPathMember {
-				localMemberType = leaf
-			} else {
-				localMemberType, err = localKernelProjectionType(targetMember.Type, composites)
-				if err != nil {
-					return err
-				}
+	}
+	for _, m := range *mp {
+		if m.Name == "" {
+			if nested, err := btfMemberRoute(m.Type, name); err == nil {
+				return append([]btf.Member{m}, nested...), nil
 			}
-			localMember := btf.Member{
-				Name: targetMember.Name, Type: localMemberType,
-				Offset: targetMember.Offset, BitfieldSize: targetMember.BitfieldSize,
-			}
-			if err := addKernelProjectionMember(local, localMember); err != nil {
-				return err
-			}
-			if !lastRouteMember {
-				local, err = kernelProjectionComposite(localMemberType)
-				if err != nil {
-					return err
+		}
+	}
+	return nil, errf("reference BTF has no field %q", name)
+}
+
+func InsertKernelBTFPath(root *btf.Struct, fp string, leaf btf.Type, rootOff uint32) error {
+	parts := strings.Split(fp, ".")
+	if root == nil || len(parts) < 2 || !validBTFPath(fp) {
+		return errf("invalid path %q", fp)
+	}
+	cur := root
+	nextOff := func(sz uint32) uint32 {
+		if cur == root {
+			return rootOff
+		}
+		a := min(sz, 8)
+		if a == 0 || a&(a-1) != 0 {
+			a = 1
+		}
+		return (cur.Size + a - 1) &^ (a - 1)
+	}
+	for idx, part := range parts {
+		mi := slices.IndexFunc(cur.Members, func(m btf.Member) bool { return m.Name == part })
+		if idx == len(parts)-1 {
+			if mi >= 0 {
+				if !sameBTFInt(cur.Members[mi].Type, leaf) {
+					return errf("conflicting %q", fp)
 				}
-				target, err = kernelProjectionCompositeTarget(targetMember.Type)
-				if err != nil {
-					return err
-				}
+				break
+			}
+			sz, err := btf.Sizeof(leaf)
+			if err != nil || uint64(sz) > math.MaxUint32 {
+				return errf("unsized %q", fp)
+			}
+			off := nextOff(uint32(sz))
+			cur.Members, cur.Size = append(cur.Members, kpM(part, off*8, leaf)), max(cur.Size, off+uint32(sz))
+			break
+		}
+		if mi < 0 {
+			child, off := &btf.Struct{}, nextOff(8)
+			cur.Members, cur.Size, cur = append(cur.Members, kpM(part, off*8, btfPtr(child))), max(cur.Size, off+8), child
+			continue
+		}
+		if ptr, ok := unBTF(cur.Members[mi].Type).(*btf.Pointer); ok {
+			if next, ok := unBTF(ptr.Target).(*btf.Struct); ok {
+				cur = next
 				continue
 			}
-			if partIndex != len(parts)-1 {
-				local, err = kernelProjectionComposite(localMemberType)
-				if err != nil {
-					return err
-				}
-				target, err = kernelProjectionCompositeTarget(targetMember.Type)
-				if err != nil {
-					return err
-				}
-			}
 		}
+		return errf("non-struct pointer %q", part)
 	}
 	return nil
 }
 
-func findKernelBTFMemberRoute(typ btf.Type, name string) ([]btf.Member, error) {
-	for {
-		pointer, ok := btf.UnderlyingType(typ).(*btf.Pointer)
-		if !ok {
+func sameBTFInt(l, r btf.Type) bool {
+	li, lok := unBTF(l).(*btf.Int)
+	ri, rok := unBTF(r).(*btf.Int)
+	return lok && rok && li.Size == ri.Size && li.Encoding == ri.Encoding
+}
+
+func KernelProjectionFieldAccessor(proj *KernelProjection, fp string) (string, error) {
+	if proj == nil || proj.Root == nil || !validBTFPath(fp) {
+		return "", errf("invalid path %q", fp)
+	}
+	parts, cur, out := strings.Split(fp, "."), proj.Root, []string{"0"}
+	for i, part := range parts {
+		mi := slices.IndexFunc(cur.Members, func(m btf.Member) bool { return m.Name == part })
+		if mi < 0 {
+			return "", errf("BTF %s missing %q", proj.Root.Name, fp)
+		}
+		out = append(out, strconv.Itoa(mi))
+		if i == len(parts)-1 {
 			break
 		}
-		typ = pointer.Target
-	}
-	var members []btf.Member
-	switch composite := btf.UnderlyingType(typ).(type) {
-	case *btf.Struct:
-		members = composite.Members
-	case *btf.Union:
-		members = composite.Members
-	default:
-		return nil, diag.Errorf("field path %q traverses non-composite BTF type %T", name, typ)
-	}
-	for _, member := range members {
-		if member.Name == name {
-			return []btf.Member{member}, nil
-		}
-	}
-	for _, member := range members {
-		if member.Name != "" {
-			continue
-		}
-		if _, err := kernelProjectionCompositeTarget(member.Type); err != nil {
-			continue
-		}
-		nested, err := findKernelBTFMemberRoute(member.Type, name)
-		if err == nil {
-			return append([]btf.Member{member}, nested...), nil
-		}
-	}
-	return nil, diag.Errorf("reference BTF has no field %q", name)
-}
-
-func localKernelProjectionType(target btf.Type, composites map[btf.Type]btf.Type) (btf.Type, error) {
-	if pointer, ok := btf.UnderlyingType(target).(*btf.Pointer); ok {
-		pointee, err := localKernelProjectionComposite(pointer.Target, composites)
-		if err != nil {
-			return nil, err
-		}
-		return &btf.Pointer{Target: pointee}, nil
-	}
-	if _, ok := btf.UnderlyingType(target).(*btf.Struct); ok {
-		return localKernelProjectionComposite(target, composites)
-	}
-	if _, ok := btf.UnderlyingType(target).(*btf.Union); ok {
-		return localKernelProjectionComposite(target, composites)
-	}
-	return nil, diag.Errorf("intermediate kernel projection field is not a pointer, struct, or union")
-}
-
-func localKernelProjectionComposite(target btf.Type, composites map[btf.Type]btf.Type) (btf.Type, error) {
-	target = btf.UnderlyingType(target)
-	if local, ok := composites[target]; ok {
-		return local, nil
-	}
-	switch composite := target.(type) {
-	case *btf.Struct:
-		local := &btf.Struct{Name: composite.Name, Size: composite.Size}
-		composites[target] = local
-		return local, nil
-	case *btf.Union:
-		local := &btf.Union{Name: composite.Name, Size: composite.Size}
-		composites[target] = local
-		return local, nil
-	default:
-		return nil, diag.Errorf("kernel projection path traverses non-composite BTF type %T", target)
-	}
-}
-
-func kernelProjectionComposite(typ btf.Type) (btf.Type, error) {
-	for {
-		pointer, ok := btf.UnderlyingType(typ).(*btf.Pointer)
+		child, ok := derefBTF(cur.Members[mi].Type).(*btf.Struct)
 		if !ok {
-			break
+			return "", errf("field %q not struct", fp)
 		}
-		typ = pointer.Target
+		cur = child
 	}
-	switch btf.UnderlyingType(typ).(type) {
-	case *btf.Struct, *btf.Union:
-		return btf.UnderlyingType(typ), nil
-	default:
-		return nil, diag.Errorf("kernel projection path traverses non-composite BTF type %T", typ)
-	}
-}
-
-func kernelProjectionCompositeTarget(typ btf.Type) (btf.Type, error) {
-	return kernelProjectionComposite(typ)
-}
-
-func addKernelProjectionMember(composite btf.Type, member btf.Member) error {
-	switch local := btf.UnderlyingType(composite).(type) {
-	case *btf.Struct:
-		for _, existing := range local.Members {
-			if projectionMembersMatch(existing, member) {
-				if !btfEquivalentShape(existing.Type, member.Type) && btfTypeName(existing.Type) != btfTypeName(member.Type) {
-					return diag.Errorf("conflicting local BTF members named %q", member.Name)
-				}
-				return nil
-			}
-		}
-		local.Members = append(local.Members, member)
-		return nil
-	case *btf.Union:
-		for _, existing := range local.Members {
-			if projectionMembersMatch(existing, member) {
-				if !btfEquivalentShape(existing.Type, member.Type) && btfTypeName(existing.Type) != btfTypeName(member.Type) {
-					return diag.Errorf("conflicting local BTF union members named %q", member.Name)
-				}
-				return nil
-			}
-		}
-		local.Members = append(local.Members, member)
-		return nil
-	default:
-		return diag.Errorf("kernel projection member parent is not a struct or union")
-	}
-}
-
-func projectionMembersMatch(left, right btf.Member) bool {
-	if left.Name != right.Name {
-		return false
-	}
-	if left.Name != "" {
-		return true
-	}
-	return btfTypeName(left.Type) == btfTypeName(right.Type)
-}
-
-func btfTypeName(typ btf.Type) string {
-	if typ == nil {
-		return ""
-	}
-	return btf.UnderlyingType(typ).TypeName()
-}
-
-// InsertKernelBTFPath inserts a dot-separated nested field path into root's
-// local BTF struct definition.
-func InsertKernelBTFPath(root *btf.Struct, fieldPath string, leaf btf.Type, rootOffset uint32) error {
-	parts := strings.Split(fieldPath, ".")
-	if root == nil || len(parts) < 2 || !ValidKernelBTFPath(fieldPath, false) {
-		return diag.Errorf("invalid nested kernel field path %q", fieldPath)
-	}
-	current := root
-	for index, part := range parts {
-		memberIndex := -1
-		for i, member := range current.Members {
-			if member.Name == part {
-				memberIndex = i
-				break
-			}
-		}
-		if index == len(parts)-1 {
-			if memberIndex >= 0 {
-				member := current.Members[memberIndex]
-				if !btfEquivalentShape(member.Type, leaf) {
-					return diag.Errorf("conflicting local BTF projections for field path %q", fieldPath)
-				}
-				break
-			}
-			size, err := btf.Sizeof(leaf)
-			if err != nil || size < 0 || uint64(size) > math.MaxUint32 {
-				return diag.Errorf("nested kernel field %q has an unsized local type", fieldPath)
-			}
-			offset := rootOffset
-			if current != root {
-				offset = alignKernelBTFOffset(current.Size, uint32(size))
-			}
-			current.Members = append(current.Members, btf.Member{Name: part, Type: leaf, Offset: btf.Bits(offset * 8)})
-			current.Size = max(current.Size, offset+uint32(size))
-			break
-		}
-		if memberIndex < 0 {
-			child := &btf.Struct{}
-			offset := rootOffset
-			if current != root {
-				offset = alignKernelBTFOffset(current.Size, 8)
-			}
-			current.Members = append(current.Members, btf.Member{
-				Name: part, Type: &btf.Pointer{Target: child}, Offset: btf.Bits(offset * 8),
-			})
-			current.Size = max(current.Size, offset+8)
-			memberIndex = len(current.Members) - 1
-		} else {
-			member := current.Members[memberIndex]
-			pointer, ok := btf.UnderlyingType(member.Type).(*btf.Pointer)
-			if !ok {
-				return diag.Errorf("field path %q conflicts with a non-pointer intermediate field %q", fieldPath, part)
-			}
-			_, ok = btf.UnderlyingType(pointer.Target).(*btf.Struct)
-			if !ok {
-				return diag.Errorf("field path %q has a non-struct intermediate field %q", fieldPath, part)
-			}
-		}
-		member := current.Members[memberIndex]
-		pointer, ok := btf.UnderlyingType(member.Type).(*btf.Pointer)
-		if !ok {
-			return diag.Errorf("field path %q has a non-pointer intermediate field %q", fieldPath, part)
-		}
-		nextStruct, ok := btf.UnderlyingType(pointer.Target).(*btf.Struct)
-		if !ok {
-			return diag.Errorf("field path %q has a non-struct intermediate field %q", fieldPath, part)
-		}
-		current = nextStruct
-	}
-	return nil
-}
-
-func alignKernelBTFOffset(offset, size uint32) uint32 {
-	align := size
-	if align > 8 {
-		align = 8
-	}
-	if align == 0 || align&(align-1) != 0 {
-		align = 1
-	}
-	return (offset + align - 1) &^ (align - 1)
-}
-
-func btfEquivalentShape(left, right btf.Type) bool {
-	leftInt, leftIsInt := btf.UnderlyingType(left).(*btf.Int)
-	rightInt, rightIsInt := btf.UnderlyingType(right).(*btf.Int)
-	return leftIsInt && rightIsInt && leftInt.Size == rightInt.Size && leftInt.Encoding == rightInt.Encoding
-}
-
-// KernelProjectionFieldAccessor computes the CO-RE colon-separated member index
-// accessor string (e.g. "0:1:0") for fieldPath within projection.
-func KernelProjectionFieldAccessor(projection *KernelProjection, fieldPath string) (string, error) {
-	if projection == nil || projection.Root == nil || !ValidKernelBTFPath(fieldPath, false) {
-		return "", diag.Errorf("invalid kernel field path %q", fieldPath)
-	}
-	parts := strings.Split(fieldPath, ".")
-	current := projection.Root
-	indices := make([]string, 0, len(parts)+1)
-	indices = append(indices, "0")
-	for index, part := range parts {
-		memberIndex := -1
-		for i, member := range current.Members {
-			if member.Name == part {
-				memberIndex = i
-				break
-			}
-		}
-		if memberIndex < 0 {
-			return "", diag.Errorf("local BTF projection %s has no field path %q", projection.Root.Name, fieldPath)
-		}
-		indices = append(indices, strconv.Itoa(memberIndex))
-		if index == len(parts)-1 {
-			break
-		}
-		memberType := btf.UnderlyingType(current.Members[memberIndex].Type)
-		if pointer, ok := memberType.(*btf.Pointer); ok {
-			memberType = btf.UnderlyingType(pointer.Target)
-		}
-		child, ok := memberType.(*btf.Struct)
-		if !ok {
-			return "", diag.Errorf("local BTF field path %q does not traverse a struct", fieldPath)
-		}
-		current = child
-	}
-	return strings.Join(indices, ":"), nil
+	return strings.Join(out, ":"), nil
 }
 
 var (
-	TaskProjection = KernelProjection{
-		GoName: "Task",
-		Root: &btf.Struct{
-			Name: "task_struct",
-			Size: 16,
-			Members: []btf.Member{
-				{Name: "comm", Type: &btf.Array{
-					Index:  &btf.Int{Name: "__ARRAY_SIZE_TYPE__", Size: 4},
-					Type:   &btf.Int{Name: "char", Size: 1, Encoding: btf.Signed},
-					Nelems: 16,
-				}},
-			},
-		},
-	}
-	RegistersProjection = KernelProjection{
-		GoName: "PtraceRegs",
-		Root: &btf.Struct{
-			Name: "pt_regs",
-			Size: 88,
-			Members: []btf.Member{
-				{Name: "ip", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}},
-				{Name: "ax", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 64},
-				{Name: "orig_ax", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 128},
-				{Name: "di", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 192},
-				{Name: "si", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 256},
-				{Name: "dx", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 320},
-				{Name: "cx", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 384},
-				{Name: "r8", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 448},
-				{Name: "r9", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 512},
-				{Name: "sp", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 576},
-				{Name: "bp", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}, Offset: 640},
-			},
-		},
-		Fields: map[string]string{
-			"Rip": "ip", "Pc": "ip",
-			"Rax": "ax", "Orig_rax": "orig_ax",
-			"Rdi": "di", "Rsi": "si", "Rdx": "dx", "Rcx": "cx",
-			"R8": "r8", "R9": "r9", "Rsp": "sp", "Rbp": "bp",
-		},
-	}
-	NetfilterPacketProjection = KernelProjection{
-		GoName: "Netfilter",
-		Root: &btf.Struct{
-			Name: "sk_buff",
-			Size: 16,
-			Members: []btf.Member{
-				{Name: "len", Type: &btf.Int{Name: "unsigned int", Size: 4}},
-				{Name: "data_len", Offset: 32, Type: &btf.Int{Name: "unsigned int", Size: 4}},
-				{Name: "data", Offset: 64, Type: &btf.Pointer{Target: &btf.Int{Name: "unsigned char", Size: 1}}},
-			},
-		},
-	}
-	NetfilterContextBTF = &btf.Struct{
-		Name: "bpf_nf_ctx",
-		Size: 8,
-		Members: []btf.Member{
-			{Name: "skb", Type: &btf.Pointer{Target: NetfilterPacketProjection.Root}},
-		},
-	}
-	KernelInodeProjection = KernelProjection{
-		GoName: "kernelInode",
-		Root: &btf.Struct{
-			Name: "inode",
-			Size: 16,
-			Members: []btf.Member{
-				{Name: "i_mode", Type: &btf.Int{Name: "unsigned short", Size: 2, Encoding: btf.Unsigned}},
-				{Name: "i_size", Type: &btf.Int{Name: "long long", Size: 8, Encoding: btf.Signed}, Offset: 64},
-			},
-		},
-	}
-	KernelFileProjection = KernelProjection{
-		GoName: "kernelFile",
-		Root: &btf.Struct{
-			Name: "file",
-			Size: 16,
-			Members: []btf.Member{
-				{Name: "f_mode", Type: &btf.Int{Name: "unsigned int", Size: 4, Encoding: btf.Unsigned}},
-				{Name: "f_inode", Type: &btf.Pointer{Target: KernelInodeProjection.Root}, Offset: 64},
-			},
-		},
-	}
-	BinaryParametersProjection = KernelProjection{
-		GoName: "BinaryParameters",
-		Root: &btf.Struct{
-			Name: "linux_binprm",
-			Size: 8,
-			Members: []btf.Member{
-				{Name: "file", Type: &btf.Pointer{Target: KernelFileProjection.Root}},
-			},
-		},
-	}
+	TaskProjection = kp("Task", "task_struct", 16, kpM("comm", 0, &btf.Array{
+		Index: btfInt("__ARRAY_SIZE_TYPE__", 4, 0), Type: btfInt("char", 1, btf.Signed), Nelems: 16,
+	}))
+	RegistersProjection = func() KernelProjection {
+		p := kp("PtraceRegs", "pt_regs", 88)
+		p.Fields = map[string]string{"Pc": "ip"}
+		ul := btfInt("unsigned long", 8, 0)
+		for i, kv := range strings.Fields("Rip:ip Rax:ax Orig_rax:orig_ax Rdi:di Rsi:si Rdx:dx Rcx:cx R8:r8 R9:r9 Rsp:sp Rbp:bp") {
+			g, b, _ := strings.Cut(kv, ":")
+			p.Root.Members, p.Fields[g] = append(p.Root.Members, kpM(b, uint32(i*64), ul)), b
+		}
+		return p
+	}()
+	NetfilterPacketProjection = kp("Netfilter", "sk_buff", 16,
+		kpM("len", 0, btfUInt), kpM("data_len", 32, btfUInt), kpM("data", 64, btfPtr(btfInt("unsigned char", 1, 0))),
+	)
+	NetfilterContextBTF   = kpS("bpf_nf_ctx", 8, kpM("skb", 0, btfPtr(NetfilterPacketProjection.Root)))
+	KernelInodeProjection = kp("kernelInode", "inode", 16,
+		kpM("i_mode", 0, btfInt("unsigned short", 2, 0)), kpM("i_size", 64, btfInt("long long", 8, btf.Signed)),
+	)
+	KernelFileProjection = kp("kernelFile", "file", 16,
+		kpM("f_mode", 0, btfUInt), kpM("f_inode", 64, btfPtr(KernelInodeProjection.Root)),
+	)
+	BinaryParametersProjection = kp("BinaryParameters", "linux_binprm", 8, kpM("file", 0, btfPtr(KernelFileProjection.Root)))
 )
 
-func isUnixPtraceRegsType(typ types.Type) bool {
-	if typ == nil {
-		return false
+func (p *KernelProjection) Identifies(ptrType types.Type, pkgPath string) bool {
+	if p.GoName == "PtraceRegs" {
+		pp, nm, ok := namedPkg(derefGo(ptrType))
+		return ok && pp == "golang.org/x/sys/unix" && nm == "PtraceRegs"
 	}
-	t := types.Unalias(typ)
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = types.Unalias(ptr.Elem())
+	if ptr, ok := unGo(ptrType).(*types.Pointer); ok {
+		if n, ok := unGo(ptr.Elem()).(*types.Named); ok {
+			o := n.Obj()
+			if p.GoObject != nil {
+				return o == p.GoObject
+			}
+			return o.Pkg() != nil && o.Pkg().Path() == pkgPath && o.Pkg().Scope().Lookup(p.GoName) == o
+		}
 	}
-	named, ok := t.(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == "golang.org/x/sys/unix" && named.Obj().Name() == "PtraceRegs"
+	return false
 }
 
-// Identifies reports whether pointerType refers to projection's Go struct type.
-func (projection *KernelProjection) Identifies(pointerType types.Type, packagePath string) bool {
-	if projection.GoName == "PtraceRegs" {
-		return isUnixPtraceRegsType(pointerType)
-	}
-	pointer, ok := types.Unalias(pointerType).(*types.Pointer)
-	if !ok {
-		return false
-	}
-	named, ok := types.Unalias(pointer.Elem()).(*types.Named)
-	if !ok {
-		return false
-	}
-	object := named.Obj()
-	if projection.GoObject != nil {
-		return object == projection.GoObject
-	}
-	return object.Pkg() != nil && object.Pkg().Path() == packagePath &&
-		object.Pkg().Scope().Lookup(projection.GoName) == object
-}
-
-// ValidateKernelProjectionTypes also checks width and signedness for the
-// reference BTF supplied by the caller. An offset relocation alone cannot
-// establish those properties of a remote target.
-func ValidateKernelProjectionTypes(relocations []CORERelocation, reference *btf.Spec) error {
-	if reference == nil {
+func ValidateKernelProjectionTypes(relos []CORERelocation, ref *btf.Spec) error {
+	if ref == nil {
 		return nil
 	}
-	for _, relocation := range relocations {
-		if relocation.Kind != COREFieldByteOffset {
-			continue
-		}
-		if !relocation.ValidateTarget {
-			switch relocation.TargetType {
-			case TaskProjection.Root, RegistersProjection.Root, NetfilterPacketProjection.Root, NetfilterContextBTF,
-				BinaryParametersProjection.Root, KernelFileProjection.Root, KernelInodeProjection.Root:
-			default:
-				continue
-			}
-		}
-		local, ok := relocation.TargetType.(*btf.Struct)
-		if !ok {
+	builtins := []*btf.Struct{
+		TaskProjection.Root, RegistersProjection.Root, NetfilterPacketProjection.Root, NetfilterContextBTF,
+		BinaryParametersProjection.Root, KernelFileProjection.Root, KernelInodeProjection.Root,
+	}
+	for _, r := range relos {
+		local, ok := r.TargetType.(*btf.Struct)
+		if r.Kind != COREFieldByteOffset || !ok || (!r.ValidateTarget && !slices.Contains(builtins, local)) {
 			continue
 		}
 		var target *btf.Struct
-		if err := reference.TypeByName(local.Name, &target); err != nil {
-			return diag.Wrap("resolve "+local.Name+" in reference kernel BTF", err)
+		if err := ref.TypeByName(local.Name, &target); err != nil {
+			return wrap("resolve "+local.Name, err)
 		}
-		fieldNames, err := kernelProjectionAccessorNames(local, relocation.Accessor)
-		if err != nil {
-			return diag.Wrap("read local kernel projection path", err)
+		parts := strings.Split(r.Accessor, ":")
+		if len(parts) < 2 || parts[0] != "0" {
+			return errf("invalid accessor %q", r.Accessor)
 		}
-		localField, targetField, err := resolveKernelBTFFieldPath(local, target, fieldNames)
-		if err != nil {
-			return diag.Wrap("resolve reference kernel BTF field path", err)
+		cur := btf.Type(local)
+		var names []string
+		var lf, tf btf.Member
+		for _, c := range parts[1:] {
+			idx, err := strconv.Atoi(c)
+			mp, ok := btfMembers(derefBTF(cur))
+			if err != nil || idx < 0 || !ok || idx >= len(*mp) {
+				return errf("invalid accessor %q", r.Accessor)
+			}
+			if m := (*mp)[idx]; m.Name != "" {
+				names, lf = append(names, m.Name), m
+			}
+			cur = (*mp)[idx].Type
 		}
-		if !matchesKernelProjectionMember(localField.Type, targetField.Type) || targetField.BitfieldSize != 0 || targetField.Offset%8 != 0 {
-			return diag.Errorf("reference kernel BTF field path %s.%s has incompatible width, signedness or encoding", local.Name, strings.Join(fieldNames, "."))
+		if len(names) == 0 {
+			return errf("accessor %q unnamed", r.Accessor)
+		}
+		tt := btf.Type(target)
+		for _, nm := range names {
+			tr, err := btfMemberRoute(tt, nm)
+			if err != nil {
+				return err
+			}
+			tf = tr[len(tr)-1]
+			tt = tf.Type
+		}
+		if !matchProjType(lf.Type, tf.Type) || tf.BitfieldSize != 0 || tf.Offset%8 != 0 {
+			return errf("reference kernel BTF %s.%s has incompatible width, signedness or encoding", local.Name, strings.Join(names, "."))
 		}
 	}
 	return nil
 }
 
-func kernelProjectionAccessorNames(root *btf.Struct, accessor string) ([]string, error) {
-	components := strings.Split(accessor, ":")
-	if len(components) < 2 || components[0] != "0" {
-		return nil, diag.Errorf("invalid kernel projection accessor %q", accessor)
-	}
-	current := btf.Type(root)
-	var names []string
-	for _, component := range components[1:] {
-		index, err := strconv.Atoi(component)
-		if err != nil || index < 0 {
-			return nil, diag.Errorf("invalid kernel projection accessor %q", accessor)
-		}
-		for {
-			pointer, ok := btf.UnderlyingType(current).(*btf.Pointer)
-			if !ok {
-				break
-			}
-			current = pointer.Target
-		}
-		switch composite := btf.UnderlyingType(current).(type) {
-		case *btf.Struct:
-			if index >= len(composite.Members) {
-				return nil, diag.Errorf("kernel projection accessor %q is out of bounds", accessor)
-			}
-			member := composite.Members[index]
-			if member.Name != "" {
-				names = append(names, member.Name)
-			}
-			current = member.Type
-		case *btf.Union:
-			if index >= len(composite.Members) {
-				return nil, diag.Errorf("kernel projection accessor %q is out of bounds", accessor)
-			}
-			member := composite.Members[index]
-			if member.Name != "" {
-				names = append(names, member.Name)
-			}
-			current = member.Type
-		default:
-			return nil, diag.Errorf("kernel projection accessor %q descends into %T", accessor, current)
-		}
-	}
-	if len(names) == 0 {
-		return nil, diag.Errorf("kernel projection accessor %q has no named field", accessor)
-	}
-	return names, nil
-}
-
-func resolveKernelBTFFieldPath(local, target btf.Type, names []string) (btf.Member, btf.Member, error) {
-	var localField, targetField btf.Member
-	for _, name := range names {
-		var ok bool
-		localField, ok = findKernelBTFMember(local, name)
-		if !ok {
-			return btf.Member{}, btf.Member{}, diag.Errorf("local BTF has no field %q", name)
-		}
-		targetField, ok = findKernelBTFMember(target, name)
-		if !ok {
-			return btf.Member{}, btf.Member{}, diag.Errorf("reference BTF has no field %q", name)
-		}
-		local, target = localField.Type, targetField.Type
-	}
-	return localField, targetField, nil
-}
-
-func findKernelBTFMember(typ btf.Type, name string) (btf.Member, bool) {
-	for {
-		pointer, ok := btf.UnderlyingType(typ).(*btf.Pointer)
-		if !ok {
-			break
-		}
-		typ = pointer.Target
-	}
-	var members []btf.Member
-	switch composite := btf.UnderlyingType(typ).(type) {
-	case *btf.Struct:
-		members = composite.Members
-	case *btf.Union:
-		members = composite.Members
-	default:
-		return btf.Member{}, false
-	}
-	for _, member := range members {
-		if member.Name == name {
-			return member, true
-		}
-	}
-	for _, member := range members {
-		if member.Name != "" {
-			continue
-		}
-		if candidate, ok := findKernelBTFMember(member.Type, name); ok {
-			return candidate, true
-		}
-	}
-	return btf.Member{}, false
-}
-
-func matchesKernelProjectionMember(local, target btf.Type) bool {
-	switch want := local.(type) {
+func matchProjType(l, t btf.Type) bool {
+	switch w := l.(type) {
 	case *btf.Int:
-		got, ok := btf.As[*btf.Int](target)
-		if !ok || got.Size != want.Size {
-			return false
-		}
-		if got.Encoding == want.Encoding {
-			return true
-		}
-		if want.Size == 1 && (want.Name == "char" || got.Name == "char") {
-			return true
-		}
-		return false
+		g, ok := btf.As[*btf.Int](t)
+		return ok && g.Size == w.Size && (g.Encoding == w.Encoding || (w.Size == 1 && (w.Name == "char" || g.Name == "char")))
 	case *btf.Array:
-		got, ok := btf.As[*btf.Array](target)
-		return ok && got.Nelems == want.Nelems && matchesKernelProjectionMember(want.Type, got.Type)
+		g, ok := btf.As[*btf.Array](t)
+		return ok && g.Nelems == w.Nelems && matchProjType(w.Type, g.Type)
 	case *btf.Pointer:
-		got, ok := btf.As[*btf.Pointer](target)
-		if !ok {
+		g, ok := btf.As[*btf.Pointer](t)
+		ws, wok := btf.As[*btf.Struct](w.Target)
+		if !ok || !wok {
 			return false
 		}
-		wantStruct, wantOK := btf.As[*btf.Struct](want.Target)
-		gotStruct, gotOK := btf.As[*btf.Struct](got.Target)
-		return wantOK && gotOK && gotStruct.Name == wantStruct.Name
+		gs, gok := btf.As[*btf.Struct](g.Target)
+		return gok && gs.Name == ws.Name
 	case *btf.Struct:
-		got, ok := btf.As[*btf.Struct](target)
-		return ok && (want.Name == "" || got.Name == want.Name)
+		g, ok := btf.As[*btf.Struct](t)
+		return ok && (w.Name == "" || g.Name == w.Name)
 	case *btf.Union:
-		got, ok := btf.As[*btf.Union](target)
-		return ok && (want.Name == "" || got.Name == want.Name)
-	default:
-		return false
+		g, ok := btf.As[*btf.Union](t)
+		return ok && (w.Name == "" || g.Name == w.Name)
 	}
+	return false
 }
 
-// FuncParam describes one parameter of a BPF function for BTF prototype synthesis.
 type FuncParam struct {
 	Name string
 	Type types.Type
 }
 
-// FuncSignature describes a BPF function's lowered ABI signature for BTF generation.
 type FuncSignature struct {
 	Name            string
 	FrameABI        bool
-	ArgsFrameType   types.Type
 	HasResultFrame  bool
+	ArgsFrameType   types.Type
 	ResultFrameType types.Type
 	IndirectResult  types.Type
-	Params          []FuncParam
 	Result          types.Type
+	Params          []FuncParam
 }
 
-// FunctionBTFMetadata builds a *btf.Func prototype for sig.
-func FunctionBTFMetadata(sig FuncSignature, sourcePackagePath string, sizes types.Sizes) (*btf.Func, error) {
+func FunctionBTFMetadata(sig FuncSignature, srcPkg string, sizes types.Sizes) (*btf.Func, error) {
 	if sig.Name == "" {
-		return nil, diag.Errorf("cannot describe an unnamed or untyped BPF function in BTF")
+		return nil, errf("unnamed BPF function")
 	}
-	if sig.FrameABI {
-		argumentType, err := BTFTypeForGo(types.NewPointer(sig.ArgsFrameType), sourcePackagePath, sizes)
-		if err != nil {
-			return nil, diag.Wrap("BTF argument frame", err)
-		}
-		proto := &btf.FuncProto{
-			Return: &btf.Void{},
-			Params: []btf.FuncParam{{Name: "args", Type: argumentType}},
-		}
-		if sig.HasResultFrame {
-			resultType, err := BTFTypeForGo(types.NewPointer(sig.ResultFrameType), sourcePackagePath, sizes)
-			if err != nil {
-				return nil, diag.Wrap("BTF result frame", err)
+	seen, proto := map[string]types.Type{}, &btf.FuncProto{Return: &btf.Void{}}
+	toBTF := func(t types.Type) (btf.Type, error) {
+		if !sig.FrameABI && t != nil {
+			switch unGo(t).Underlying().(type) {
+			case *types.Chan, *types.Interface:
+				return btfInt("uint64", 8, 0), nil
 			}
-			proto.Params = append(proto.Params, btf.FuncParam{Name: "results", Type: resultType})
 		}
-		return &btf.Func{Name: sig.Name, Type: proto, Linkage: btf.GlobalFunc}, nil
+		return goToBTF(t, srcPkg, sizes, seen)
 	}
-	proto := &btf.FuncProto{Return: &btf.Void{}}
-	if sig.IndirectResult != nil {
-		typ, err := BTFTypeForABISlot(types.NewPointer(sig.IndirectResult), sourcePackagePath, sizes)
+	var ps []FuncParam
+	if sig.FrameABI {
+		ps = append(ps, FuncParam{"args", types.NewPointer(sig.ArgsFrameType)})
+		if sig.HasResultFrame {
+			ps = append(ps, FuncParam{"results", types.NewPointer(sig.ResultFrameType)})
+		}
+	} else {
+		if sig.IndirectResult != nil {
+			ps = append(ps, FuncParam{"result", types.NewPointer(sig.IndirectResult)})
+		}
+		ps = append(ps, sig.Params...)
+	}
+	has := func(n string) bool {
+		return slices.ContainsFunc(proto.Params, func(x btf.FuncParam) bool { return x.Name == n })
+	}
+	for _, p := range ps {
+		bt, err := toBTF(p.Type)
 		if err != nil {
-			return nil, diag.Wrap("BTF indirect result", err)
+			return nil, wrap("BTF "+p.Name, err)
 		}
-		appendBTFParameter(proto, "result", typ)
+		name := p.Name
+		if !token.IsIdentifier(name) || name == "_" || has(name) {
+			base := fmt.Sprintf("arg%d", len(proto.Params))
+			name = base
+			for s := 1; has(name); s++ {
+				name = fmt.Sprintf("%s_%d", base, s)
+			}
+		}
+		proto.Params = append(proto.Params, btf.FuncParam{Name: name, Type: bt})
 	}
-	for _, parameter := range sig.Params {
-		typ, err := BTFTypeForABISlot(parameter.Type, sourcePackagePath, sizes)
+	if !sig.FrameABI && sig.IndirectResult == nil && sig.Result != nil {
+		res, err := toBTF(sig.Result)
 		if err != nil {
-			return nil, diag.Wrap(fmt.Sprintf("BTF parameter %s", parameter.Name), err)
+			return nil, wrap("BTF result", err)
 		}
-		appendBTFParameter(proto, parameter.Name, typ)
+		proto.Return = res
 	}
-	if sig.IndirectResult == nil && sig.Result != nil {
-		result, err := BTFTypeForABISlot(sig.Result, sourcePackagePath, sizes)
-		if err != nil {
-			return nil, diag.Wrap("BTF result", err)
-		}
-		proto.Return = result
-	}
-	return &btf.Func{
-		Name:    sig.Name,
-		Type:    proto,
-		Linkage: btf.GlobalFunc,
-	}, nil
+	return &btf.Func{Name: sig.Name, Type: proto, Linkage: btf.GlobalFunc}, nil
 }
 
-// appendBTFParameter preserves source parameter names and synthesizes a valid
-// identifier only when the source name cannot be represented in BTF.
-func appendBTFParameter(proto *btf.FuncProto, name string, typ btf.Type) {
-	if !token.IsIdentifier(name) || name == "_" || btfParameterNameExists(proto, name) {
-		base := fmt.Sprintf("arg%d", len(proto.Params))
-		name = base
-		for suffix := 1; btfParameterNameExists(proto, name); suffix++ {
-			name = fmt.Sprintf("%s_%d", base, suffix)
-		}
-	}
-	proto.Params = append(proto.Params, btf.FuncParam{
-		Name: name,
-		Type: typ,
-	})
-}
-
-func btfParameterNameExists(proto *btf.FuncProto, name string) bool {
-	for _, parameter := range proto.Params {
-		if parameter.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-// BTFTypeForABISlot describes values after the compiler's private subprogram
-// ABI lowering. Buffered channels have no Go runtime pointer in BPF: channel
-// analysis resolves them to a static identity carried as a uint64 scalar.
-func BTFTypeForABISlot(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
-	if isChannelType(typ) {
-		return &btf.Int{Name: "uint64", Size: 8, Encoding: btf.Unsigned}, nil
-	}
-	if _, ok := types.Unalias(typ).Underlying().(*types.Interface); ok {
-		return &btf.Int{Name: "uint64", Size: 8, Encoding: btf.Unsigned}, nil
-	}
-	return BTFTypeForGo(typ, sourcePackagePath, sizes)
-}
-
-func isChannelType(typ types.Type) bool {
+func namedPkg(typ types.Type) (string, string, bool) {
 	if typ == nil {
-		return false
+		return "", "", false
 	}
-	_, ok := types.Unalias(typ).Underlying().(*types.Chan)
-	return ok
+	if n, ok := unGo(typ).(*types.Named); ok && n.Obj() != nil && n.Obj().Pkg() != nil {
+		return n.Obj().Pkg().Path(), n.Obj().Name(), true
+	}
+	return "", "", false
 }
 
-func isErrorType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	errObj := types.Universe.Lookup("error")
-	if errObj == nil {
-		return false
-	}
-	return types.Identical(types.Unalias(typ), errObj.Type())
-}
-
-func isNetipType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "net/netip" {
-		return false
-	}
-	switch named.Obj().Name() {
-	case "Addr", "AddrPort", "Prefix":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSyncMutexType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == "sync" && named.Obj().Name() == "Mutex"
-}
-
-func kptrElementType(typ types.Type) (types.Type, bool) {
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync/atomic" ||
-		named.Obj().Name() != "Pointer" || named.TypeArgs().Len() != 1 {
-		return nil, false
-	}
-	return named.TypeArgs().At(0), true
-}
-
-func kernelKptrStructName(typ types.Type, packagePath string) (string, bool) {
-	if typ == nil {
-		return "", false
-	}
-	unaliased := types.Unalias(typ)
-	if ptr, ok := unaliased.Underlying().(*types.Pointer); ok {
-		unaliased = types.Unalias(ptr.Elem())
-	}
-	named, ok := unaliased.(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
-		return "", false
-	}
-	pkgPath := named.Obj().Pkg().Path()
-	name := named.Obj().Name()
-	if pkgPath == "net" && (name == "UDPConn" || name == "conn") {
-		return "bpf_ksock", true
-	}
-	if pkgPath == packagePath && (name == "KernelSocket" || name == "kernelSocket") {
-		return "bpf_ksock", true
-	}
-	if pkgPath == packagePath && name == "Task" {
-		return "task_struct", true
-	}
-	return "", false
-}
-
-func typeContainsTypeParam(typ types.Type, seen map[types.Type]bool) bool {
+func hasTypeParam(typ types.Type, seen map[types.Type]bool) bool {
 	if typ == nil || seen[typ] {
 		return false
 	}
 	seen[typ] = true
-	switch typ := types.Unalias(typ).(type) {
+	any := func(n int, at func(int) types.Type) bool {
+		for i := range n {
+			if hasTypeParam(at(i), seen) {
+				return true
+			}
+		}
+		return false
+	}
+	switch t := unGo(typ).(type) {
 	case *types.TypeParam:
 		return true
 	case *types.Named:
-		for index := range typ.TypeArgs().Len() {
-			if typeContainsTypeParam(typ.TypeArgs().At(index), seen) {
-				return true
-			}
-		}
-		return typeContainsTypeParam(typ.Underlying(), seen)
-	case *types.Pointer:
-		return typeContainsTypeParam(typ.Elem(), seen)
-	case *types.Array:
-		return typeContainsTypeParam(typ.Elem(), seen)
-	case *types.Slice:
-		return typeContainsTypeParam(typ.Elem(), seen)
+		return any(t.TypeArgs().Len(), t.TypeArgs().At) || hasTypeParam(t.Underlying(), seen)
 	case *types.Map:
-		return typeContainsTypeParam(typ.Key(), seen) || typeContainsTypeParam(typ.Elem(), seen)
-	case *types.Chan:
-		return typeContainsTypeParam(typ.Elem(), seen)
+		return hasTypeParam(t.Key(), seen) || hasTypeParam(t.Elem(), seen)
+	case interface{ Elem() types.Type }:
+		return hasTypeParam(t.Elem(), seen)
 	case *types.Struct:
-		for index := range typ.NumFields() {
-			if typeContainsTypeParam(typ.Field(index).Type(), seen) {
-				return true
-			}
-		}
+		return any(t.NumFields(), func(i int) types.Type { return t.Field(i).Type() })
 	case *types.Tuple:
-		for index := range typ.Len() {
-			if typeContainsTypeParam(typ.At(index).Type(), seen) {
-				return true
-			}
-		}
+		return any(t.Len(), func(i int) types.Type { return t.At(i).Type() })
 	case *types.Signature:
-		return typ.Recv() != nil && typeContainsTypeParam(typ.Recv().Type(), seen) ||
-			typeContainsTypeParam(typ.Params(), seen) || typeContainsTypeParam(typ.Results(), seen)
+		return (t.Recv() != nil && hasTypeParam(t.Recv().Type(), seen)) || hasTypeParam(t.Params(), seen) || hasTypeParam(t.Results(), seen)
 	case *types.Interface:
-		for index := range typ.NumMethods() {
-			if typeContainsTypeParam(typ.Method(index).Type(), seen) {
-				return true
-			}
-		}
+		return any(t.NumMethods(), func(i int) types.Type { return t.Method(i).Type() })
 	case *types.Union:
-		for index := range typ.Len() {
-			if typeContainsTypeParam(typ.Term(index).Type(), seen) {
-				return true
-			}
-		}
+		return any(t.Len(), func(i int) types.Type { return t.Term(i).Type() })
 	}
 	return false
 }
 
-func dynamicObjectType(typ types.Type) (types.Type, error) {
-	if typ == nil {
-		return nil, diag.Errorf("dynamic object type is unavailable")
-	}
-	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	if !ok {
-		return nil, diag.Errorf("dynamic object operation requires a pointer to a concrete struct type")
-	}
-	objectType := types.Unalias(pointer.Elem())
-	named, ok := objectType.(*types.Named)
-	if !ok {
-		return nil, diag.Errorf("dynamic object type must be a named struct type")
-	}
-	if typeContainsTypeParam(objectType, make(map[types.Type]bool)) {
-		return nil, diag.Errorf("dynamic object type must be fully instantiated")
-	}
-	if _, ok := named.Underlying().(*types.Struct); !ok {
-		return nil, diag.Errorf("dynamic object type %s must have struct underlying type", objectType)
-	}
-	return objectType, nil
-}
-
-func isScalarBasic(typ types.Type) bool {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	if !ok {
-		return false
-	}
-	switch basic.Kind() {
-	case types.Bool, types.Int, types.Int8, types.Int16, types.Int32, types.Int64,
-		types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64, types.Uintptr,
-		types.Float32, types.Float64:
-		return true
-	default:
-		return false
-	}
-}
-
-func dynamicObjectFieldsSupported(typ types.Type, seen map[types.Type]bool) bool {
-	typ = types.Unalias(typ)
-	if seen[typ] {
+func dynObjOK(typ types.Type, seen map[types.Type]bool) bool {
+	if typ = unGo(typ); seen[typ] {
 		return false
 	}
 	seen[typ] = true
 	defer delete(seen, typ)
-	switch underlying := typ.Underlying().(type) {
+	switch u := typ.Underlying().(type) {
 	case *types.Basic:
-		return isScalarBasic(typ)
+		k := u.Kind()
+		return (k >= types.Bool && k <= types.Uintptr) || k == types.Float32 || k == types.Float64
 	case *types.Array:
-		return dynamicObjectFieldsSupported(underlying.Elem(), seen)
+		return dynObjOK(u.Elem(), seen)
 	case *types.Struct:
-		for index := range underlying.NumFields() {
-			if !dynamicObjectFieldsSupported(underlying.Field(index).Type(), seen) {
+		for i := range u.NumFields() {
+			if !dynObjOK(u.Field(i).Type(), seen) {
 				return false
 			}
 		}
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-// BTFDynamicObjectType converts a named Go struct type into a uniquely named
-// *btf.Struct suitable for bpf_obj_new / kptr BTF descriptors.
-func BTFDynamicObjectType(typ types.Type, packagePath string, sizes types.Sizes) (btf.Type, error) {
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || sizes == nil {
-		return nil, diag.Errorf("dynamic object requires a named struct and target type sizes")
-	}
-	if !dynamicObjectFieldsSupported(named.Underlying(), make(map[types.Type]bool)) {
-		return nil, diag.Errorf("dynamic object %s may contain only fixed scalar, array, and struct fields; pointer-bearing or runtime-sized fields are unsupported", typ)
-	}
-	converted, err := BTFTypeForGo(named.Underlying(), packagePath, sizes)
-	if err != nil {
-		return nil, diag.Wrap(fmt.Sprintf("dynamic object %s BTF layout", typ), err)
-	}
-	structure, ok := converted.(*btf.Struct)
-	if !ok {
-		return nil, diag.Errorf("dynamic object %s did not produce a BTF struct", typ)
-	}
-	copied := *structure
-	if copied.Size == 0 {
-		return nil, diag.Errorf("dynamic object %s must have non-zero size", typ)
-	}
-	identity := types.TypeString(named, func(pkg *types.Package) string {
-		if pkg == nil {
-			return ""
-		}
-		return pkg.Path()
-	})
-	digest := sha256.Sum256([]byte(identity))
-	copied.Name = "ruraq_obj_" + hex.EncodeToString(digest[:8])
-	return &copied, nil
-}
-
-func isValidBTFCIdentifier(name string) bool {
-	if len(name) == 0 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isAlpha {
-				return false
-			}
-		} else if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
-}
-
-func sameBTFGoType(a, b types.Type) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return types.Identical(a, b)
+func isCIdent(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 func sanitizeBTFIdentifier(name string, seen map[string]types.Type, t types.Type) string {
+	ok := name != "" && (name[0] < '0' || name[0] > '9')
+	for i := 0; ok && i < len(name); i++ {
+		ok = isCIdent(name[i])
+	}
 	base := name
-	if !isValidBTFCIdentifier(base) {
+	if !ok {
 		var b strings.Builder
-		b.Grow(len(name) + 1)
-		prevUnderscore := false
-		for i := 0; i < len(name); i++ {
+		prev := false
+		for i := range len(name) {
 			c := name[i]
-			isIdentChar := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
-			if !isIdentChar {
+			if !isCIdent(c) {
 				c = '_'
 			}
-			if c == '_' {
-				if prevUnderscore {
-					continue
-				}
-				prevUnderscore = true
-			} else {
-				prevUnderscore = false
+			if c == '_' && prev {
+				continue
 			}
+			prev = c == '_'
 			b.WriteByte(c)
 		}
-		base = strings.TrimRight(b.String(), "_")
-		if base == "" {
+		if base = strings.TrimRight(b.String(), "_"); base == "" {
 			base = "_"
 		} else if base[0] >= '0' && base[0] <= '9' {
 			base = "_" + base
@@ -1570,925 +876,601 @@ func sanitizeBTFIdentifier(name string, seen map[string]types.Type, t types.Type
 	if seen == nil {
 		return base
 	}
-	if existing, exists := seen[base]; !exists || sameBTFGoType(existing, t) {
-		seen[base] = t
-		return base
-	}
-	for suffix := 2; ; suffix++ {
-		candidate := fmt.Sprintf("%s_%d", base, suffix)
-		if existing, exists := seen[candidate]; !exists || sameBTFGoType(existing, t) {
-			seen[candidate] = t
-			return candidate
+	for s, cand := 1, base; ; s, cand = s+1, fmt.Sprintf("%s_%d", base, s+1) {
+		if ex, exists := seen[cand]; !exists || ex == t || (ex != nil && t != nil && types.Identical(ex, t)) {
+			seen[cand] = t
+			return cand
 		}
 	}
 }
 
-// BTFTypeForGo translates a Go type into its BPF BTF representation.
-func BTFTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
-	return btfTypeForGo(typ, sourcePackagePath, sizes, make(map[string]types.Type))
+func BTFTypeForGo(typ types.Type, srcPkg string, sizes types.Sizes) (btf.Type, error) {
+	return goToBTF(typ, srcPkg, sizes, map[string]types.Type{})
 }
 
-func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes, seen map[string]types.Type) (btf.Type, error) {
-	typ = types.Unalias(typ)
-	if isErrorType(typ) {
-		return &btf.Int{Name: "u64", Size: 8, Encoding: btf.Unsigned}, nil
+func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type) (btf.Type, error) {
+	typ = unGo(typ)
+	if typ != nil && types.Identical(typ, types.Universe.Lookup("error").Type()) {
+		return btfInt("u64", 8, 0), nil
 	}
-	if isNetipType(typ) {
-		size := sizes.Sizeof(typ)
-		return &btf.Array{
-			Index:  &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
-			Type:   &btf.Int{Name: "uint8", Size: 1, Encoding: btf.Unsigned},
-			Nelems: uint32(size),
-		}, nil
-	}
-	switch typ := typ.(type) {
+	switch t := typ.(type) {
 	case *types.Named:
-		// KernelType's marker is a compile-time declaration aid, not part of
-		// the kernel-facing value layout. Describe the tagged projection here
-		// so BTF metadata never tries to encode its zero-sized func marker.
-		if _, ok := KernelTypeRootName(typ, sourcePackagePath); ok {
-			projection, err := KernelProjectionFromGoType(typ, sourcePackagePath, sizes)
+		if _, ok := KernelTypeRootName(t, srcPkg); ok {
+			proj, err := projFromGo(t, srcPkg, sizes, seen)
 			if err != nil {
 				return nil, err
 			}
-			return projection.Root, nil
+			return proj.Root, nil
 		}
-		if isSyncMutexType(typ) {
-			return &btf.Struct{
-				Name: "bpf_spin_lock",
-				Size: 4,
-				Members: []btf.Member{{
-					Name: "val",
-					Type: &btf.Int{Name: "int32", Size: 4, Encoding: btf.Signed},
-				}},
-			}, nil
-		}
-		if element, ok := kptrElementType(typ); ok {
-			if btfStructName, isKernel := kernelKptrStructName(element, sourcePackagePath); isKernel {
-				return &btf.Pointer{Target: &btf.TypeTag{
-					Type:  &btf.Struct{Name: btfStructName},
-					Value: "kptr",
-				}}, nil
+		if pp, nm, ok := namedPkg(t); ok {
+			if pp == "net/netip" && (nm == "Addr" || nm == "AddrPort" || nm == "Prefix") {
+				return btfArr(btfInt("uint8", 1, 0), uint32(sizes.Sizeof(t))), nil
 			}
-			objectType, err := dynamicObjectType(types.NewPointer(element))
-			if err != nil {
-				return nil, diag.Wrap("kptr target", err)
+			if pp == "sync" && nm == "Mutex" {
+				return kpS("bpf_spin_lock", 4, kpM("val", 0, btfInt("int32", 4, btf.Signed))), nil
 			}
-			target, err := BTFDynamicObjectType(objectType, sourcePackagePath, sizes)
-			if err != nil {
-				return nil, diag.Wrap("kptr target BTF", err)
+			if pp == "sync/atomic" && nm == "Pointer" && t.TypeArgs().Len() == 1 {
+				kptr := func(s *btf.Struct) btf.Type { return btfPtr(&btf.TypeTag{Type: s, Value: "kptr"}) }
+				elem := t.TypeArgs().At(0)
+				if ep, en, ok := namedPkg(derefGo(elem)); ok {
+					if (ep == "net" && (en == "UDPConn" || en == "conn")) || (ep == srcPkg && (en == "KernelSocket" || en == "kernelSocket")) {
+						return kptr(&btf.Struct{Name: "bpf_ksock"}), nil
+					}
+					if ep == srcPkg && en == "Task" {
+						return kptr(&btf.Struct{Name: "task_struct"}), nil
+					}
+				}
+				n, isN := unGo(elem).(*types.Named)
+				if !isN || hasTypeParam(n, map[types.Type]bool{}) || sizes == nil {
+					return nil, errf("kptr must be concrete named struct")
+				}
+				u := n.Underlying()
+				if _, isSt := u.(*types.Struct); !isSt || !dynObjOK(u, map[types.Type]bool{}) {
+					return nil, errf("unsupported kptr %s", n)
+				}
+				conv, err := goToBTF(u, srcPkg, sizes, seen)
+				if err != nil {
+					return nil, wrap("kptr BTF", err)
+				}
+				st, ok := conv.(*btf.Struct)
+				if !ok || st.Size == 0 {
+					return nil, errf("kptr %s empty", n)
+				}
+				cp := *st
+				sum := sha256.Sum256([]byte(types.TypeString(n, func(p *types.Package) string {
+					if p == nil {
+						return ""
+					}
+					return p.Path()
+				})))
+				cp.Name = "ruraq_obj_" + hex.EncodeToString(sum[:8])
+				return kptr(&cp), nil
 			}
-			return &btf.Pointer{Target: &btf.TypeTag{Type: target, Value: "kptr"}}, nil
 		}
-		if NamedContextPointerTarget(typ, sourcePackagePath) {
-			return &btf.Pointer{Target: &btf.Void{}}, nil
+		if NamedContextType(t, srcPkg) {
+			return btfPtr(&btf.Void{}), nil
 		}
-		underlying, err := btfTypeForGo(typ.Underlying(), sourcePackagePath, sizes, seen)
+		u, err := goToBTF(t.Underlying(), srcPkg, sizes, seen)
 		if err != nil {
 			return nil, err
 		}
-		rawName := typ.Obj().Name()
-		if typ.TypeArgs().Len() > 0 {
-			rawName = types.TypeString(typ, func(pkg *types.Package) string {
-				if pkg == nil || pkg == typ.Obj().Pkg() {
+		raw := t.Obj().Name()
+		if t.TypeArgs().Len() > 0 {
+			raw = types.TypeString(t, func(p *types.Package) string {
+				if p == nil || p == t.Obj().Pkg() {
 					return ""
 				}
-				return pkg.Name()
+				return p.Name()
 			})
 		}
-		return &btf.Typedef{Name: sanitizeBTFIdentifier(rawName, seen, typ), Type: underlying}, nil
+		return &btf.Typedef{Name: sanitizeBTFIdentifier(raw, seen, t), Type: u}, nil
 	case *types.Pointer:
-		if named, ok := types.Unalias(typ.Elem()).(*types.Named); ok && NamedContextType(named, sourcePackagePath) {
-			return &btf.Pointer{Target: &btf.Void{}}, nil
+		if n, ok := unGo(t.Elem()).(*types.Named); ok && NamedContextType(n, srcPkg) {
+			return btfPtr(&btf.Void{}), nil
 		}
-		element, err := btfTypeForGo(typ.Elem(), sourcePackagePath, sizes, seen)
+		elem, err := goToBTF(t.Elem(), srcPkg, sizes, seen)
 		if err != nil {
-			return nil, diag.Wrap(fmt.Sprintf("pointer target %s", typ.Elem()), err)
+			return nil, wrap("ptr", err)
 		}
-		return &btf.Pointer{Target: element}, nil
+		return btfPtr(elem), nil
 	case *types.Array:
-		if typ.Len() < 0 || typ.Len() > math.MaxUint32 {
-			return nil, diag.Errorf("array length %d is not represented in the supported BTF profile", typ.Len())
+		if uint64(t.Len()) > math.MaxUint32 {
+			return nil, errf("array len %d", t.Len())
 		}
-		element, err := btfTypeForGo(typ.Elem(), sourcePackagePath, sizes, seen)
+		elem, err := goToBTF(t.Elem(), srcPkg, sizes, seen)
 		if err != nil {
-			return nil, diag.Wrap(fmt.Sprintf("array element %s", typ.Elem()), err)
+			return nil, wrap("array", err)
 		}
-		return &btf.Array{
-			Index:  &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
-			Type:   element,
-			Nelems: uint32(typ.Len()),
-		}, nil
+		return btfArr(elem, uint32(t.Len())), nil
 	case *types.Slice:
-		fields := []*types.Var{
-			types.NewVar(token.NoPos, nil, "array", types.NewPointer(typ.Elem())),
-			types.NewVar(token.NoPos, nil, "len", types.Typ[types.Int]),
-			types.NewVar(token.NoPos, nil, "cap", types.Typ[types.Int]),
-		}
-		return btfTypeForGo(types.NewStruct(fields, nil), sourcePackagePath, sizes, seen)
+		return goToBTF(types.NewStruct([]*types.Var{
+			types.NewVar(0, nil, "array", types.NewPointer(t.Elem())),
+			types.NewVar(0, nil, "len", types.Typ[types.Int]),
+			types.NewVar(0, nil, "cap", types.Typ[types.Int]),
+		}, nil), srcPkg, sizes, seen)
 	case *types.Struct:
 		if sizes == nil {
-			return nil, diag.Errorf("Go type sizes are unavailable for struct %s", typ)
+			return nil, errf("sizes unavailable")
 		}
-		size := TypeSizeof(typ, sizes)
-		if size < 0 || uint64(size) > math.MaxUint32 {
-			return nil, diag.Errorf("struct %s size %d is not represented in the supported BTF profile", typ, size)
+		sz := TypeSizeof(t, sizes)
+		if uint64(sz) > math.MaxUint32 {
+			return nil, errf("struct size %d", sz)
 		}
-		fieldCount := typ.NumFields()
-		offsets := StructOffsets(typ, sizes)
-		members := make([]btf.Member, 0, fieldCount)
-		for index := range fieldCount {
-			field := typ.Field(index)
-			if IsHostLayoutMarkerType(field.Type()) || (field.Name() == "_" && IsZeroSizedMarkerField(field.Type(), sizes)) {
+		offs, ms := StructOffsets(t, sizes), make([]btf.Member, 0, t.NumFields())
+		for i := range t.NumFields() {
+			f := t.Field(i)
+			if IsHostLayoutMarkerType(f.Type()) || (f.Name() == "_" && IsZeroSizedMarkerField(f.Type(), sizes)) {
 				continue
 			}
-			offset := offsets[index]
-			if offset < 0 || uint64(offset) > math.MaxUint32/8 {
-				return nil, diag.Errorf("struct %s field %s offset %d is not represented in the supported BTF profile", typ, field.Name(), offset)
+			if uint64(offs[i]) > math.MaxUint32/8 {
+				return nil, errf("field %s offset", f.Name())
 			}
-			fieldType, err := btfTypeForGo(field.Type(), sourcePackagePath, sizes, seen)
+			ft, err := goToBTF(f.Type(), srcPkg, sizes, seen)
 			if err != nil {
-				return nil, diag.Wrap(fmt.Sprintf("struct %s field %s", typ, field.Name()), err)
+				return nil, wrap("field "+f.Name(), err)
 			}
-			members = append(members, btf.Member{
-				Name:   field.Name(),
-				Type:   fieldType,
-				Offset: btf.Bits(uint32(offset * 8)),
-			})
+			ms = append(ms, kpM(f.Name(), uint32(offs[i]*8), ft))
 		}
-		return &btf.Struct{Size: uint32(size), Members: members}, nil
+		return &btf.Struct{Size: uint32(sz), Members: ms}, nil
 	case *types.Basic:
-		return btfBasicType(typ, sizes)
-	default:
-		return nil, diag.Errorf("Go type %s is not represented in the supported BTF profile", typ)
-	}
-}
-
-// NamedContextPointerTarget reports whether typ is an opaque BPF program
-// context type that lowers to a void pointer in BTF.
-func NamedContextPointerTarget(typ *types.Named, sourcePackagePath string) bool {
-	return NamedContextType(typ, sourcePackagePath)
-}
-
-// NamedContextType reports whether typ is one of Ruraq's opaque BPF entry
-// context types in sourcePackagePath.
-func NamedContextType(typ *types.Named, sourcePackagePath string) bool {
-	if typ.Obj() == nil || typ.Obj().Pkg() == nil {
-		return false
-	}
-	if typ.Obj().Pkg().Path() != sourcePackagePath {
-		return false
-	}
-	switch typ.Obj().Name() {
-	case "Tracepoint", "PerfEvent", "Probe", "RetProbe", "RawTracepoint",
-		"XDP", "TC", "SocketFilter", "CgroupSKB", "LWT",
-		"CgroupDevice", "Sysctl", "Sock", "SockAddr", "SockOpt", "SockOps",
-		"SocketLookup", "ReusePort", "SKSKB", "SocketMessage",
-		"FlowDissector", "LIRCMode2", "Syscall", "Netfilter", "TaskIter":
-		return true
-	default:
-		return false
-	}
-}
-
-func btfBasicType(basic *types.Basic, sizes types.Sizes) (btf.Type, error) {
-	var size uint32
-	encoding := btf.Unsigned
-	switch basic.Kind() {
-	case types.Bool:
-		size, encoding = 1, btf.Bool
-	case types.Int8:
-		size, encoding = 1, btf.Signed
-	case types.Uint8:
-		size = 1
-	case types.Int16:
-		size, encoding = 2, btf.Signed
-	case types.Uint16:
-		size = 2
-	case types.Int32:
-		size, encoding = 4, btf.Signed
-	case types.Uint32:
-		size = 4
-	case types.Int64:
-		size, encoding = 8, btf.Signed
-	case types.Uint64:
-		size = 8
-	case types.Float32:
-		return &btf.Float{Name: basic.Name(), Size: 4}, nil
-	case types.Float64:
-		return &btf.Float{Name: basic.Name(), Size: 8}, nil
-	case types.Int, types.Uint, types.Uintptr:
-		if sizes == nil {
-			return nil, diag.Errorf("Go type sizes are unavailable for basic type %s", basic)
+		if s, ok := btfBasicInts[t.Kind()]; ok {
+			return btfInt(t.Name(), s.sz, s.enc), nil
 		}
-		width := sizes.Sizeof(basic)
-		if width != 4 && width != 8 {
-			return nil, diag.Errorf("basic type %s has unsupported BTF width %d", basic, width)
+		switch t.Kind() {
+		case types.Float32, types.Float64:
+			return &btf.Float{Name: t.Name(), Size: map[bool]uint32{false: 4, true: 8}[t.Kind() == types.Float64]}, nil
+		case types.Int, types.Uint, types.Uintptr:
+			if sizes == nil {
+				return nil, errf("sizes unavailable")
+			}
+			w := sizes.Sizeof(t)
+			if w != 4 && w != 8 {
+				return nil, errf("width %d", w)
+			}
+			return btfInt(t.Name(), uint32(w), map[bool]btf.IntEncoding{true: btf.Signed}[t.Kind() == types.Int]), nil
 		}
-		size = uint32(width)
-		if basic.Kind() == types.Int {
-			encoding = btf.Signed
-		}
-	default:
-		return nil, diag.Errorf("basic type %s is not represented in the supported BTF profile", basic)
 	}
-	return &btf.Int{Name: basic.Name(), Size: size, Encoding: encoding}, nil
+	return nil, errf("unsupported BTF type %s", typ)
 }
 
-// MapDescriptor describes one BPF map for .maps ELF and BTF emission.
+const namedContextTypeSet = " Tracepoint PerfEvent Probe RetProbe RawTracepoint XDP TC SocketFilter CgroupSKB LWT CgroupDevice Sysctl Sock SockAddr SockOpt SockOps SocketLookup ReusePort SKSKB SocketMessage FlowDissector LIRCMode2 Syscall Netfilter TaskIter "
+
+func NamedContextType(typ *types.Named, srcPkg string) bool {
+	return typ.Obj() != nil && typ.Obj().Pkg() != nil && typ.Obj().Pkg().Path() == srcPkg &&
+		strings.Contains(namedContextTypeSet, " "+typ.Obj().Name()+" ")
+}
+
+var btfBasicInts = map[types.BasicKind]struct {
+	sz  uint32
+	enc btf.IntEncoding
+}{
+	types.Bool: {1, btf.Bool}, types.Int8: {1, btf.Signed}, types.Uint8: {sz: 1},
+	types.Int16: {2, btf.Signed}, types.Uint16: {sz: 2},
+	types.Int32: {4, btf.Signed}, types.Uint32: {sz: 4},
+	types.Int64: {8, btf.Signed}, types.Uint64: {sz: 8},
+}
+
 type MapDescriptor struct {
-	Name           string
-	Kind           ebpf.MapType
-	KeyType        types.Type
-	ValueType      types.Type
-	Sizes          types.Sizes
-	KeyBTF         btf.Type
-	ValueBTF       btf.Type
-	MaxEntries     uint32
-	MapFlags       uint32
-	MapExtra       uint64
-	Pinning        ebpf.PinType
-	DataSection    bool
-	OmitBTFKey     bool
-	OmitBTFValue   bool
-	OmitMaxEntries bool
-	InnerMap       *MapDescriptor
+	Name                    string
+	Kind                    ebpf.MapType
+	KeyType, ValueType      types.Type
+	Sizes                   types.Sizes
+	KeyBTF, ValueBTF        btf.Type
+	MaxEntries, MapFlags    uint32
+	MapExtra                uint64
+	Pinning                 ebpf.PinType
+	DataSection, OmitBTFKey bool
+	OmitBTFValue            bool
+	OmitMaxEntries          bool
+	InnerMap                *MapDescriptor
 }
 
-type btfFunctionRecord struct {
-	offset uint32
-	typeID btf.TypeID
-}
-
-type btfLineRecord struct {
-	offset      uint32
-	fileNameOff uint32
-	lineOff     uint32
-	lineCol     uint32
-	source      SourceLocation
-}
-
-type btfCoreRecord struct {
-	offset      uint32
-	typeID      btf.TypeID
-	accessorOff uint32
-	kind        uint32
-}
-
-// BuildBTFObjectSections encodes .BTF and .BTF.ext section payloads for the
-// given functions, CO-RE relocations, extra BTF types, kfuncs, and maps.
-func BuildBTFObjectSections(functions []Function, relocations []CORERelocation, btfTypes []btf.Type, kfuncNames []string, maps map[string]MapDescriptor, byteOrder binary.ByteOrder, sourcePackagePath string) ([]byte, []byte, map[string]uint32, error) {
-	functionsByName := make(map[string]*btf.Func, len(kfuncNames))
-	objectTypes := make([]btf.Type, 0, len(btfTypes))
-	for _, typ := range btfTypes {
-		if function, ok := typ.(*btf.Func); ok {
-			functionsByName[function.Name] = function
-			// libbpf resolves and rewrites BTF externs through .ksyms.
-			if function.Linkage == btf.ExternFunc && !slices.Contains(kfuncNames, function.Name) {
+// BuildBTFObjectSections encodes .BTF and .BTF.ext with a shared C-ABI name scope.
+func BuildBTFObjectSections(fns []Function, relos []CORERelocation, btfTypes []btf.Type, kfuncs []string, maps map[string]MapDescriptor, bo binary.ByteOrder, srcPkg string) ([]byte, []byte, map[string]uint32, error) {
+	seen, fnsByName := map[string]types.Type{}, make(map[string]*btf.Func, len(kfuncs))
+	objTypes := make([]btf.Type, 0, len(btfTypes))
+	for _, t := range btfTypes {
+		if fn, ok := t.(*btf.Func); ok {
+			fnsByName[fn.Name] = fn
+			if fn.Linkage == btf.ExternFunc && !slices.Contains(kfuncs, fn.Name) {
 				continue
 			}
 		}
-		objectTypes = append(objectTypes, typ)
+		objTypes = append(objTypes, t)
 	}
-	builder, err := btf.NewBuilder(objectTypes, &btf.BuilderOptions{Deduplicate: true})
+	b, err := btf.NewBuilder(objTypes, &btf.BuilderOptions{Deduplicate: true})
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if mapNames := sortedMapDescriptorNames(maps); len(mapNames) != 0 {
-		var mapVars []btf.VarSecinfo
-		var sectionSize uint32
-		seenTypeNames := make(map[string]types.Type)
-		for _, name := range mapNames {
-			mapType, size, err := btfMapDefinitionWithSeen(name, maps[name], sourcePackagePath, seenTypeNames)
+	var req []string
+	if mNames := mapDescNames(maps); len(mNames) != 0 {
+		var mVars []btf.VarSecinfo
+		var secSz uint32
+		for _, n := range mNames {
+			mt, sz, err := btfMapDef(n, maps[n], srcPkg, seen)
 			if err != nil {
-				return nil, nil, nil, diag.Wrap(fmt.Sprintf("map %q", name), err)
+				return nil, nil, nil, wrap("map "+n, err)
 			}
-			variable := &btf.Var{Name: name, Type: mapType, Linkage: btf.GlobalVar}
-			if _, err := builder.Add(variable); err != nil {
-				return nil, nil, nil, diag.Wrap(fmt.Sprintf("add BTF map %q", name), err)
+			mVars, secSz = append(mVars, btf.VarSecinfo{Type: &btf.Var{Name: n, Type: mt, Linkage: btf.GlobalVar}, Offset: secSz, Size: sz}), secSz+sz
+		}
+		if _, err := b.Add(&btf.Datasec{Name: ".maps", Size: secSz, Vars: mVars}); err != nil {
+			return nil, nil, nil, wrap(".maps", err)
+		}
+		req = append(req, ".maps")
+	}
+	if len(kfuncs) != 0 {
+		kVars := make([]btf.VarSecinfo, len(kfuncs))
+		for i, n := range kfuncs {
+			fn := fnsByName[n]
+			if fn == nil || fn.Linkage != btf.ExternFunc {
+				return nil, nil, nil, errf("kfunc %q missing extern BTF", n)
 			}
-			mapVars = append(mapVars, btf.VarSecinfo{Type: variable, Offset: sectionSize, Size: size})
-			sectionSize += size
+			kVars[i] = btf.VarSecinfo{Type: fn}
 		}
-		if _, err := builder.Add(&btf.Datasec{Name: ".maps", Size: sectionSize, Vars: mapVars}); err != nil {
-			return nil, nil, nil, diag.Wrap("add .maps BTF data section", err)
+		if _, err := b.Add(&btf.Datasec{Name: ".ksyms", Vars: kVars}); err != nil {
+			return nil, nil, nil, wrap(".ksyms", err)
 		}
-	}
-	var kfuncVars []btf.VarSecinfo
-	for _, name := range kfuncNames {
-		function := functionsByName[name]
-		if function == nil {
-			return nil, nil, nil, diag.Errorf("missing BTF declaration for referenced kfunc %q", name)
-		}
-		if function.Linkage != btf.ExternFunc {
-			return nil, nil, nil, diag.Errorf("BTF declaration for referenced kfunc %q must be extern", name)
-		}
-		if _, err := builder.Add(function); err != nil {
-			return nil, nil, nil, diag.Wrap(fmt.Sprintf("add BTF kfunc %q", function.Name), err)
-		}
-		kfuncVars = append(kfuncVars, btf.VarSecinfo{Type: function})
-	}
-	if len(kfuncVars) != 0 {
-		if _, err := builder.Add(&btf.Datasec{Name: ".ksyms", Vars: kfuncVars}); err != nil {
-			return nil, nil, nil, diag.Wrap("add .ksyms BTF data section", err)
-		}
+		req = append(req, ".ksyms")
 	}
 
-	functionRecords := make(map[string][]btfFunctionRecord)
-	lineRecords := make(map[string][]btfLineRecord)
-	for _, function := range functions {
-		if len(function.Instructions) == 0 {
-			return nil, nil, nil, diag.Errorf("function %q has no instructions for BTF line info", function.Name)
+	fnRecs, secSet := map[string][][]uint32{}, map[string]bool{}
+	for _, fn := range fns {
+		if len(fn.Instructions) == 0 || fn.Section == "" || fn.Value > math.MaxUint32 || fn.Source.FileName == "" {
+			return nil, nil, nil, errf("func %q incomplete BTF", fn.Name)
 		}
-		metadata := btf.FuncMetadata(&function.Instructions[0])
-		offset := function.Value
-		section := function.Section
-		if section == "" {
-			return nil, nil, nil, diag.Errorf("function %q has no ELF section", function.Name)
-		}
-		if offset > math.MaxUint32 {
-			return nil, nil, nil, diag.Errorf("function %q exceeds BTF offset range", function.Name)
-		}
-		if function.Source.FileName == "" {
-			return nil, nil, nil, diag.Errorf("function %q has no BTF source location", function.Name)
-		}
-		if metadata != nil {
-			typeID, err := builder.Add(metadata)
+		if meta := btf.FuncMetadata(&fn.Instructions[0]); meta != nil {
+			id, err := b.Add(meta)
 			if err != nil {
-				return nil, nil, nil, diag.Wrap(fmt.Sprintf("add BTF function %q", function.Name), err)
+				return nil, nil, nil, wrap("func "+fn.Name, err)
 			}
-			functionRecords[section] = append(functionRecords[section], btfFunctionRecord{uint32(offset), typeID})
+			fnRecs[fn.Section] = append(fnRecs[fn.Section], []uint32{uint32(fn.Value), uint32(id)})
 		}
-		lineRecords[section] = append(lineRecords[section], btfLineRecord{
-			offset:  uint32(offset),
-			lineCol: function.Source.LineCol,
-			source:  function.Source,
-		})
+		secSet[fn.Section], req = true, append(req, fn.Source.FileName)
+		if fn.Source.Line != "" {
+			req = append(req, fn.Source.Line)
+		}
 	}
 
-	relocationTypeIDs := make([]btf.TypeID, len(relocations))
-	localTypeIDs := make(map[string]uint32)
-	typeIDKinds := make(map[string]uint32)
-	for index, relocation := range relocations {
-		if err := relocation.ValidateAccessor(); err != nil {
-			return nil, nil, nil, diag.Wrap(fmt.Sprintf("CO-RE relocation %q", relocation.Symbol), err)
+	reloIDs := make([]btf.TypeID, len(relos))
+	localIDs, kindBy, nonID := map[string]uint32{}, map[string]uint32{}, map[string]bool{}
+	for i, r := range relos {
+		if err := r.ValidateAccessor(); err != nil {
+			return nil, nil, nil, wrap("CO-RE "+r.Symbol, err)
 		}
-		id, err := builder.Add(relocation.TargetType)
-		if err != nil {
-			return nil, nil, nil, diag.Wrap(fmt.Sprintf("add local CO-RE BTF type for %q", relocation.Symbol), err)
+		id, err := b.Add(r.TargetType)
+		if err != nil || id == 0 {
+			return nil, nil, nil, errf("CO-RE %q bad type: %v", r.Symbol, err)
 		}
-		if id == 0 {
-			return nil, nil, nil, diag.Errorf("CO-RE relocation %q refers to BTF type ID zero", relocation.Symbol)
-		}
-		relocationTypeIDs[index] = id
-		if relocation.UsesTypeIDImmediate() {
-			if existing, ok := localTypeIDs[relocation.Symbol]; ok &&
-				(existing != uint32(id) || typeIDKinds[relocation.Symbol] != relocation.Kind) {
-				return nil, nil, nil, diag.Errorf("conflicting local type-ID relocations for %q", relocation.Symbol)
+		reloIDs[i], req = id, append(req, r.Accessor)
+		if r.UsesTypeIDImmediate() {
+			if nonID[r.Symbol] || (localIDs[r.Symbol] != 0 && (localIDs[r.Symbol] != uint32(id) || kindBy[r.Symbol] != r.Kind)) {
+				return nil, nil, nil, errf("conflicting local type-ID relocations for %q", r.Symbol)
 			}
-			localTypeIDs[relocation.Symbol] = uint32(id)
-			typeIDKinds[relocation.Symbol] = relocation.Kind
-		}
-	}
-	for _, relocation := range relocations {
-		if !relocation.UsesTypeIDImmediate() && localTypeIDs[relocation.Symbol] != 0 {
-			return nil, nil, nil, diag.Errorf("local type-ID relocation %q conflicts with relocation kind %d", relocation.Symbol, relocation.Kind)
+			localIDs[r.Symbol], kindBy[r.Symbol] = uint32(id), r.Kind
+		} else {
+			if localIDs[r.Symbol] != 0 {
+				return nil, nil, nil, errf("local type-ID %q conflicts with kind %d", r.Symbol, r.Kind)
+			}
+			nonID[r.Symbol] = true
 		}
 	}
 
-	var requiredStrings []string
-	for section := range functionRecords {
-		requiredStrings = append(requiredStrings, section)
+	req = append(sortedKeys(secSet), req...)
+	if len(fns) > 1 {
+		req = append(req, ".text")
 	}
-	for section := range lineRecords {
-		if _, exists := functionRecords[section]; !exists {
-			requiredStrings = append(requiredStrings, section)
+	btfData, strOff, err := marshalBTFStrs(b, bo, req)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	lnRecs := map[string][][]uint32{}
+	for _, fn := range fns {
+		lnRecs[fn.Section] = append(lnRecs[fn.Section], []uint32{uint32(fn.Value), strOff[fn.Source.FileName], strOff[fn.Source.Line], fn.Source.LineCol})
+	}
+	cRecs, err := coreRecords(fns, relos, reloIDs, strOff)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var ext [3][]byte
+	for i, m := range []map[string][][]uint32{fnRecs, lnRecs, cRecs} {
+		if i != 2 || len(m) != 0 {
+			ext[i] = encBTFInfo([]uint32{btf.FuncInfoSize, btf.LineInfoSize, BTFCoreReloSize}[i], m, strOff, bo)
 		}
 	}
-	sort.Strings(requiredStrings)
-	if len(maps) != 0 {
-		requiredStrings = append(requiredStrings, ".maps")
-	}
-	if len(kfuncVars) != 0 {
-		requiredStrings = append(requiredStrings, ".ksyms")
-	}
-	if len(functions) > 1 {
-		requiredStrings = append(requiredStrings, ".text")
-	}
-	for _, relocation := range relocations {
-		requiredStrings = append(requiredStrings, relocation.Accessor)
-	}
-	for _, function := range functions {
-		requiredStrings = append(requiredStrings, function.Source.FileName)
-		if function.Source.Line != "" {
-			requiredStrings = append(requiredStrings, function.Source.Line)
-		}
-	}
-	btfData, stringOffsets, err := marshalBTFWithStrings(builder, byteOrder, requiredStrings)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for section, records := range lineRecords {
-		for index := range records {
-			records[index].fileNameOff = stringOffsets[records[index].source.FileName]
-			records[index].lineOff = stringOffsets[records[index].source.Line]
-		}
-		lineRecords[section] = records
-	}
-
-	funcInfos, err := encodeBTFInfoSection(btf.FuncInfoSize, functionRecords, stringOffsets, byteOrder, func(record btfFunctionRecord) []byte {
-		var wire [8]byte
-		byteOrder.PutUint32(wire[0:4], record.offset)
-		byteOrder.PutUint32(wire[4:8], uint32(record.typeID))
-		return wire[:]
-	})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	lineInfos, err := encodeBTFInfoSection(btf.LineInfoSize, lineRecords, stringOffsets, byteOrder, func(info btfLineRecord) []byte {
-		var record [16]byte
-		byteOrder.PutUint32(record[0:4], info.offset)
-		byteOrder.PutUint32(record[4:8], info.fileNameOff)
-		byteOrder.PutUint32(record[8:12], info.lineOff)
-		byteOrder.PutUint32(record[12:16], info.lineCol)
-		return record[:]
-	})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	coreRecords, err := collectCORERecords(functions, relocations, relocationTypeIDs, stringOffsets)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	coreInfos, err := encodeBTFCoreInfoSection(coreRecords, stringOffsets, byteOrder)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	extData := encodeBTFExt(funcInfos, lineInfos, coreInfos, byteOrder)
-	return btfData, extData, localTypeIDs, nil
+	l0, l1, l2 := uint32(len(ext[0])), uint32(len(ext[1])), uint32(len(ext[2]))
+	hdr := make([]byte, 4)
+	bo.PutUint16(hdr, BTFMagic)
+	hdr[2] = 1
+	hdr = append(hdr, putU32s(bo, BTFExtHeaderLen, 0, l0, l0, l1, l0+l1, l2)...)
+	return btfData, append(append(append(hdr, ext[0]...), ext[1]...), ext[2]...), localIDs, nil
 }
 
-// ValidateAccessor checks that relocation's accessor string and target BTF type
-// are well-formed for its relocation kind.
-func (relocation CORERelocation) ValidateAccessor() error {
-	if relocation.TargetType == nil {
-		return diag.Errorf("missing local BTF root type")
+func (r CORERelocation) ValidateAccessor() error {
+	if r.TargetType == nil {
+		return errf("missing local BTF root type")
 	}
-	switch relocation.Kind {
+	switch r.Kind {
 	case CORETypeIDLocal, CORETypeIDTarget, CORETypeExists, CORETypeSize, CORETypeMatches:
-		if relocation.Accessor != "0" {
-			return diag.Errorf("type relocation accessor %q must be 0", relocation.Accessor)
+		if r.Accessor != "0" {
+			return errf("type accessor %q must be 0", r.Accessor)
 		}
-		if relocation.Kind == CORETypeSize {
-			_, err := btf.Sizeof(relocation.TargetType)
+		if r.Kind == CORETypeSize {
+			_, err := btf.Sizeof(r.TargetType)
 			return err
 		}
 		return nil
 	case COREEnumValueExists, COREEnumValueValue:
-		enum, ok := btf.As[*btf.Enum](relocation.TargetType)
-		index, err := strconv.ParseUint(relocation.Accessor, 10, 31)
-		if !ok || err != nil || index >= uint64(len(enum.Values)) {
-			return diag.Errorf("enum relocation accessor %q must index the local BTF enum", relocation.Accessor)
+		enum, ok := btf.As[*btf.Enum](r.TargetType)
+		idx, err := strconv.ParseUint(r.Accessor, 10, 31)
+		if !ok || err != nil || idx >= uint64(len(enum.Values)) {
+			return errf("accessor %q must index local BTF enum", r.Accessor)
 		}
 		return nil
-	case COREFieldByteOffset, COREFieldByteSize, COREFieldExists, COREFieldSigned,
-		COREFieldLShiftU64, COREFieldRShiftU64:
-		return relocation.validateFieldAccessor()
-	default:
-		return diag.Errorf("unsupported relocation kind %d", relocation.Kind)
-	}
-}
-
-func (relocation CORERelocation) validateFieldAccessor() error {
-	parts := strings.Split(relocation.Accessor, ":")
-	// Linux's libbpf limits the raw accessor to BPF_CORE_SPEC_MAX_LEN.
-	if len(parts) > 64 {
-		return diag.Errorf("field relocation accessor exceeds 64 components")
-	}
-	field := relocation.TargetType
-	if _, err := btf.Sizeof(field); err != nil {
-		return diag.Wrap("unsized field relocation root", err)
-	}
-	var named, bitfield, flexibleArray bool
-	for part, component := range parts {
-		parsed, err := strconv.ParseUint(component, 10, 31)
-		if err != nil {
-			return diag.Errorf("invalid field relocation accessor %q", relocation.Accessor)
+	case COREFieldByteOffset, COREFieldByteSize, COREFieldExists, COREFieldSigned, COREFieldLShiftU64, COREFieldRShiftU64:
+		parts := strings.Split(r.Accessor, ":")
+		if len(parts) > 64 {
+			return errf("accessor > 64 parts")
 		}
-		if part == 0 {
-			// The leading index addresses an element in an array of roots.
-			continue
+		field := r.TargetType
+		if _, err := btf.Sizeof(field); err != nil {
+			return wrap("unsized root", err)
 		}
-		if bitfield {
-			return diag.Errorf("field relocation accessor %q descends into a bitfield", relocation.Accessor)
-		}
-		index := int(parsed)
-		var members []btf.Member
-		for {
-			pointer, ok := btf.UnderlyingType(field).(*btf.Pointer)
+		var named, bitfield, flex bool
+		for part, comp := range parts {
+			parsed, err := strconv.ParseUint(comp, 10, 31)
+			if err != nil {
+				return errf("invalid field relocation accessor %q", r.Accessor)
+			}
+			if part == 0 {
+				continue
+			}
+			if bitfield {
+				return errf("accessor %q descends into a bitfield", r.Accessor)
+			}
+			u := derefBTF(field)
+			if arr, ok := u.(*btf.Array); ok {
+				if (arr.Nelems == 0 && !flex) || (arr.Nelems != 0 && parsed >= uint64(arr.Nelems)) {
+					return errf("accessor %q is out of bounds", r.Accessor)
+				}
+				field, named, flex = arr.Type, false, false
+				continue
+			}
+			mp, ok := btfMembers(u)
 			if !ok {
-				break
+				return errf("accessor %q into %T", r.Accessor, u)
 			}
-			field = pointer.Target
-		}
-		switch typ := btf.UnderlyingType(field).(type) {
-		case *btf.Struct:
-			members = typ.Members
-		case *btf.Union:
-			members = typ.Members
-		case *btf.Array:
-			if (typ.Nelems == 0 && !flexibleArray) || (typ.Nelems != 0 && parsed >= uint64(typ.Nelems)) {
-				return diag.Errorf("field relocation accessor %q is out of bounds", relocation.Accessor)
+			if int(parsed) >= len(*mp) {
+				return errf("accessor %q is out of bounds", r.Accessor)
 			}
-			field, named, flexibleArray = typ.Type, false, false
-			continue
-		default:
-			return diag.Errorf("field relocation accessor %q descends into %T", relocation.Accessor, field)
-		}
-		if index >= len(members) {
-			return diag.Errorf("field relocation accessor %q is out of bounds", relocation.Accessor)
-		}
-		member := members[index]
-		field = member.Type
-		named = member.Name != ""
-		bitfield = member.BitfieldSize != 0
-		flexibleArray = index == len(members)-1 && named
-		// Only an anonymous struct or union can be traversed without a
-		// name in the relocation path. Its enclosing path identifies it.
-		if !named {
-			switch btf.UnderlyingType(field).(type) {
-			case *btf.Struct, *btf.Union:
-			default:
-				return diag.Errorf("field relocation accessor %q has an unnamed non-composite member", relocation.Accessor)
+			m := (*mp)[parsed]
+			field, named, bitfield, flex = m.Type, m.Name != "", m.BitfieldSize != 0, int(parsed) == len(*mp)-1 && m.Name != ""
+			if !named {
+				if _, ok := btfMembers(field); !ok {
+					return errf("accessor %q unnamed", r.Accessor)
+				}
 			}
 		}
-	}
-	switch relocation.Kind {
-	case COREFieldSigned, COREFieldLShiftU64, COREFieldRShiftU64:
-		if named {
-			switch btf.UnderlyingType(field).(type) {
+		if r.Kind == COREFieldByteOffset || r.Kind == COREFieldByteSize {
+			_, err := btf.Sizeof(field)
+			return err
+		}
+		if r.Kind != COREFieldExists {
+			switch unBTF(field).(type) {
 			case *btf.Int, *btf.Enum:
-				return nil
+				if named {
+					return nil
+				}
 			}
+			return errf("accessor %q not int/enum", r.Accessor)
 		}
-		return diag.Errorf("field relocation accessor %q must identify a named integer or enum member", relocation.Accessor)
-	case COREFieldByteOffset, COREFieldByteSize:
-		_, err := btf.Sizeof(field)
-		return err
-	default:
 		return nil
+	default:
+		return errf("unsupported relocation kind %d", r.Kind)
 	}
 }
 
-func collectCORERecords(functions []Function, relocations []CORERelocation, typeIDs []btf.TypeID, stringOffsets map[string]uint32) (map[string][]btfCoreRecord, error) {
-	if len(relocations) == 0 {
+func coreRecords(fns []Function, relos []CORERelocation, typeIDs []btf.TypeID, strOff map[string]uint32) (map[string][][]uint32, error) {
+	if len(relos) == 0 {
 		return nil, nil
 	}
 	type site struct {
-		section     string
-		offset      uint32
-		instruction *asm.Instruction
+		sec string
+		off uint32
+		ins *asm.Instruction
 	}
-	sites := make(map[string]site, len(relocations))
-	for _, relocation := range relocations {
-		if relocation.Symbol == "" {
-			return nil, diag.Errorf("CO-RE relocation has no instruction symbol")
+	sites := make(map[string]site, len(relos))
+	for _, r := range relos {
+		if r.Symbol == "" {
+			return nil, errf("CO-RE missing symbol")
 		}
-		sites[relocation.Symbol] = site{}
+		sites[r.Symbol] = site{}
 	}
-	for _, function := range functions {
-		iterator := function.Instructions.Iterate()
-		for iterator.Next() {
-			symbol := iterator.Ins.Symbol()
-			found, needed := sites[symbol]
-			if !needed {
+	for _, fn := range fns {
+		for it := fn.Instructions.Iterate(); it.Next(); {
+			sym := it.Ins.Symbol()
+			s, ok := sites[sym]
+			if !ok {
 				continue
 			}
-			if found.instruction != nil {
-				return nil, diag.Errorf("CO-RE relocation %q names more than one instruction", symbol)
+			if s.ins != nil {
+				return nil, errf("CO-RE %q names more than one instruction", sym)
 			}
-			localOffset := iterator.Offset.Bytes()
-			if function.Section == "" || function.Value%asm.InstructionSize != 0 ||
-				function.Value > math.MaxUint32 || localOffset > math.MaxUint32-function.Value {
-				return nil, diag.Errorf("CO-RE relocation %q has an invalid section-relative instruction offset", symbol)
+			lo := it.Offset.Bytes()
+			if fn.Section == "" || fn.Value%asm.InstructionSize != 0 || fn.Value > math.MaxUint32 || lo > math.MaxUint32-fn.Value {
+				return nil, errf("CO-RE %q invalid section-relative instruction offset", sym)
 			}
-			sites[symbol] = site{function.Section, uint32(function.Value + localOffset), iterator.Ins}
+			sites[sym] = site{fn.Section, uint32(fn.Value + lo), it.Ins}
 		}
 	}
-	sections := make(map[string][]btfCoreRecord)
-	for index, relocation := range relocations {
-		found := sites[relocation.Symbol]
-		if found.instruction == nil {
-			return nil, diag.Errorf("CO-RE relocation instruction %q was not emitted", relocation.Symbol)
+	secs := map[string][][]uint32{}
+	for i, r := range relos {
+		s := sites[r.Symbol]
+		if s.ins == nil {
+			return nil, errf("CO-RE %q was not emitted", r.Symbol)
 		}
-		if err := relocation.validateInstruction(found.instruction); err != nil {
-			return nil, diag.Wrap(fmt.Sprintf("CO-RE relocation %q", relocation.Symbol), err)
+		imm := s.ins.IsConstantLoad(asm.DWord) && s.ins.Reference() == ""
+		if r.UsesTypeIDImmediate() {
+			if !imm {
+				return nil, errf("CO-RE %q requires a 64-bit immediate load", r.Symbol)
+			}
+		} else {
+			op := s.ins.OpCode
+			c, m := op.Class(), op.Mode()
+			if !((c == asm.LdClass && imm) ||
+				((c == asm.ALUClass || c == asm.ALU64Class) && op.Source() == asm.ImmSource && op.ALUOp() != asm.Swap && op.ALUOp() != asm.Neg) ||
+				((c == asm.LdXClass || c == asm.StClass || c == asm.StXClass) && r.Kind == COREFieldByteOffset && s.ins.Offset >= 0 && (m == asm.MemMode || (c == asm.LdXClass && m == asm.MemSXMode)))) {
+				return nil, errf("CO-RE %q cannot carry relocation kind %d", r.Symbol, r.Kind)
+			}
 		}
-		sections[found.section] = append(sections[found.section], btfCoreRecord{
-			offset:      found.offset,
-			typeID:      typeIDs[index],
-			accessorOff: stringOffsets[relocation.Accessor],
-			kind:        relocation.Kind,
-		})
+		secs[s.sec] = append(secs[s.sec], []uint32{s.off, uint32(typeIDs[i]), strOff[r.Accessor], r.Kind})
 	}
-	for _, records := range sections {
-		slices.SortStableFunc(records, func(a, b btfCoreRecord) int {
-			return cmp.Compare(a.offset, b.offset)
-		})
+	for _, recs := range secs {
+		slices.SortStableFunc(recs, func(a, b []uint32) int { return cmp.Compare(a[0], b[0]) })
 	}
-	return sections, nil
+	return secs, nil
 }
 
-// UsesTypeIDImmediate identifies loads that must start with the ID of the
-// type within our emitted BTF. The loader later patches the target ID.
-func (relocation CORERelocation) UsesTypeIDImmediate() bool {
-	return relocation.Kind == CORETypeIDLocal || relocation.Kind == CORETypeIDTarget
+func (r CORERelocation) UsesTypeIDImmediate() bool {
+	return r.Kind == CORETypeIDLocal || r.Kind == CORETypeIDTarget
 }
 
-func (relocation CORERelocation) validateInstruction(instruction *asm.Instruction) error {
-	isImmediateLoad := instruction.IsConstantLoad(asm.DWord) && instruction.Reference() == ""
-	if relocation.UsesTypeIDImmediate() {
-		if !isImmediateLoad {
-			return diag.Errorf("local type-ID fixup requires a 64-bit immediate load")
-		}
-		return nil
-	}
-	op := instruction.OpCode
-	switch op.Class() {
-	case asm.LdClass:
-		if isImmediateLoad {
-			return nil
-		}
-	case asm.ALUClass, asm.ALU64Class:
-		if op.Source() == asm.ImmSource && op.ALUOp() != asm.Swap && op.ALUOp() != asm.Neg {
-			return nil
-		}
-	case asm.LdXClass, asm.StClass, asm.StXClass:
-		if relocation.Kind == COREFieldByteOffset && instruction.Offset >= 0 &&
-			(op.Mode() == asm.MemMode || op.Class() == asm.LdXClass && op.Mode() == asm.MemSXMode) {
-			return nil
-		}
-	}
-	return diag.Errorf("instruction encoding %v cannot carry relocation kind %d", op, relocation.Kind)
-}
-
-// EncodeMapDefinitions allocates zero-initialized .maps storage and symbol
-// metadata for all non-data-section map descriptors.
-func EncodeMapDefinitions(maps map[string]MapDescriptor, sourcePackagePath string) ([]byte, []MapSymbol, error) {
-	names := sortedMapDescriptorNames(maps)
+func EncodeMapDefinitions(maps map[string]MapDescriptor, srcPkg string) ([]byte, []MapSymbol, error) {
+	names, seen := mapDescNames(maps), map[string]types.Type{}
 	var data []byte
-	symbols := make([]MapSymbol, 0, len(names))
-	for _, name := range names {
-		_, size, err := btfMapDefinition(name, maps[name], sourcePackagePath)
+	syms := make([]MapSymbol, 0, len(names))
+	for _, n := range names {
+		_, sz, err := btfMapDef(n, maps[n], srcPkg, seen)
 		if err != nil {
 			return nil, nil, err
 		}
-		offset := uint64(len(data))
-		data = append(data, make([]byte, size)...)
-		symbols = append(symbols, MapSymbol{Name: name, Offset: offset, Size: uint64(size)})
+		data, syms = append(data, make([]byte, sz)...), append(syms, MapSymbol{n, uint64(len(data)), uint64(sz)})
 	}
-	return data, symbols, nil
+	return data, syms, nil
 }
 
-func sortedMapDescriptorNames(maps map[string]MapDescriptor) []string {
-	names := make([]string, 0, len(maps))
-	for name, desc := range maps {
-		if !desc.DataSection {
-			names = append(names, name)
+func mapDescNames(maps map[string]MapDescriptor) []string {
+	ns := make([]string, 0, len(maps))
+	for n, d := range maps {
+		if !d.DataSection {
+			ns = append(ns, n)
 		}
 	}
-	sort.Strings(names)
-	return names
+	slices.Sort(ns)
+	return ns
 }
 
-func btfMapDefinition(name string, desc MapDescriptor, sourcePackagePath string) (*btf.Struct, uint32, error) {
-	return btfMapDefinitionWithSeen(name, desc, sourcePackagePath, make(map[string]types.Type))
-}
-
-func btfMapDefinitionWithSeen(name string, desc MapDescriptor, sourcePackagePath string, seen map[string]types.Type) (*btf.Struct, uint32, error) {
-	uint32Type := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
-	indexType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
-	uintMacro := func(value uint32) btf.Type {
-		return &btf.Pointer{Target: &btf.Array{Index: indexType, Type: uint32Type, Nelems: value}}
-	}
-	fields := []btf.Member{{Name: "type", Type: uintMacro(uint32(desc.Kind)), Offset: 0}}
-	offset := uint32(64)
-	if !desc.OmitBTFKey && desc.Kind != ebpf.RingBuf && desc.Kind != ebpf.Arena {
-		if desc.KeyType != nil {
-			if err := ValidateHostLayoutBoundary(desc.KeyType); err != nil {
-				return nil, 0, diag.Wrap("map key type", err)
-			}
+func btfMapDef(name string, d MapDescriptor, srcPkg string, seen map[string]types.Type) (*btf.Struct, uint32, error) {
+	u32 := btfInt("uint32", 4, 0)
+	uMacro := func(v uint32) btf.Type { return btfPtr(btfArr(u32, v)) }
+	var fs []btf.Member
+	var off uint32
+	add := func(fn string, t btf.Type) { fs, off = append(fs, kpM(fn, off, t)), off+64 }
+	addKV := func(n string, omit bool, gt types.Type, bt btf.Type) error {
+		if omit {
+			return nil
 		}
-		keyType := desc.KeyBTF
-		if keyType == nil {
+		if err := ValidateHostLayoutBoundary(gt); err != nil {
+			return wrap("map "+n, err)
+		}
+		if bt == nil {
 			var err error
-			keyType, err = btfTypeForGo(desc.KeyType, sourcePackagePath, desc.Sizes, seen)
-			if err != nil {
-				return nil, 0, diag.Wrap("map key type", err)
+			if bt, err = goToBTF(gt, srcPkg, d.Sizes, seen); err != nil {
+				return wrap("map "+n, err)
 			}
 		}
-		fields = append(fields, btf.Member{Name: "key", Type: &btf.Pointer{Target: keyType}, Offset: btf.Bits(offset)})
-		offset += 64
+		add(n, btfPtr(bt))
+		return nil
 	}
-	if !desc.OmitBTFValue && desc.Kind != ebpf.RingBuf && desc.Kind != ebpf.Arena {
-		if desc.ValueType != nil {
-			if err := ValidateHostLayoutBoundary(desc.ValueType); err != nil {
-				return nil, 0, diag.Wrap("map value type", err)
-			}
+	add("type", uMacro(uint32(d.Kind)))
+	if d.Kind != ebpf.RingBuf && d.Kind != ebpf.Arena {
+		if err := addKV("key", d.OmitBTFKey, d.KeyType, d.KeyBTF); err != nil {
+			return nil, 0, err
 		}
-		valueType := desc.ValueBTF
-		if valueType == nil {
-			var err error
-			valueType, err = btfTypeForGo(desc.ValueType, sourcePackagePath, desc.Sizes, seen)
-			if err != nil {
-				return nil, 0, diag.Wrap("map value type", err)
-			}
+		if err := addKV("value", d.OmitBTFValue, d.ValueType, d.ValueBTF); err != nil {
+			return nil, 0, err
 		}
-		fields = append(fields, btf.Member{Name: "value", Type: &btf.Pointer{Target: valueType}, Offset: btf.Bits(offset)})
-		offset += 64
 	}
-	if desc.MaxEntries != 0 || !desc.OmitMaxEntries {
-		fields = append(fields, btf.Member{Name: "max_entries", Type: uintMacro(desc.MaxEntries), Offset: btf.Bits(offset)})
-		offset += 64
+	if d.MaxEntries != 0 || !d.OmitMaxEntries {
+		add("max_entries", uMacro(d.MaxEntries))
 	}
-	if desc.MapFlags != 0 {
-		fields = append(fields, btf.Member{Name: "map_flags", Type: uintMacro(desc.MapFlags), Offset: btf.Bits(offset)})
-		offset += 64
+	if d.MapFlags != 0 {
+		add("map_flags", uMacro(d.MapFlags))
 	}
-	if desc.Pinning == ebpf.PinByName {
-		fields = append(fields, btf.Member{Name: "pinning", Type: uintMacro(uint32(ebpf.PinByName)), Offset: btf.Bits(offset)})
-		offset += 64
+	if d.Pinning == ebpf.PinByName {
+		add("pinning", uMacro(uint32(ebpf.PinByName)))
 	}
-	if desc.Kind == ebpf.Arena {
-		fields = append(fields, btf.Member{Name: "map_extra", Type: &btf.Enum{
-			Name: sanitizeBTFIdentifier("ruraq_map_extra_"+name, nil, nil), Size: 8,
-			Values: []btf.EnumValue{{Name: "___map_extra", Value: desc.MapExtra}},
-		}, Offset: btf.Bits(offset)})
-		offset += 64
+	if d.Kind == ebpf.Arena {
+		add("map_extra", &btf.Enum{Name: sanitizeBTFIdentifier("ruraq_map_extra_"+name, nil, nil), Size: 8, Values: []btf.EnumValue{{Name: "___map_extra", Value: d.MapExtra}}})
 	}
-	if desc.InnerMap != nil {
-		innerStruct, _, err := btfMapDefinitionWithSeen(desc.InnerMap.Name, *desc.InnerMap, sourcePackagePath, seen)
+	if d.InnerMap != nil {
+		inner, _, err := btfMapDef(d.InnerMap.Name, *d.InnerMap, srcPkg, seen)
 		if err != nil {
-			return nil, 0, diag.Wrap("inner map template", err)
+			return nil, 0, wrap("inner map", err)
 		}
-		fields = append(fields, btf.Member{
-			Name: "values",
-			Type: &btf.Array{
-				Index:  indexType,
-				Type:   &btf.Pointer{Target: innerStruct},
-				Nelems: 0,
-			},
-			Offset: btf.Bits(offset),
-		})
+		fs = append(fs, kpM("values", off, btfArr(btfPtr(inner), 0)))
 	}
-	size := offset / 8
-	if size == 0 {
-		return nil, 0, diag.Errorf("map definition size is invalid")
-	}
-	return &btf.Struct{Name: sanitizeBTFIdentifier("ruraq_map_"+name, nil, nil), Size: size, Members: fields}, size, nil
+	return kpS(sanitizeBTFIdentifier("ruraq_map_"+name, nil, nil), off/8, fs...), off / 8, nil
 }
 
-func marshalBTFWithStrings(builder *btf.Builder, byteOrder binary.ByteOrder, required []string) ([]byte, map[string]uint32, error) {
-	data, err := builder.Marshal(nil, &btf.MarshalOptions{Order: byteOrder})
+func marshalBTFStrs(b *btf.Builder, bo binary.ByteOrder, req []string) ([]byte, map[string]uint32, error) {
+	d, err := b.Marshal(nil, &btf.MarshalOptions{Order: bo})
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(data) < BTFHeaderLen {
-		return nil, nil, diag.Errorf("BTF builder returned a short header")
+	if len(d) < BTFHeaderLen {
+		return nil, nil, errf("short BTF header")
 	}
-	hdrLen := byteOrder.Uint32(data[4:8])
-	stringOffset := byteOrder.Uint32(data[16:20])
-	stringLen := byteOrder.Uint32(data[20:24])
-	stringStart := uint64(hdrLen) + uint64(stringOffset)
-	stringEnd := stringStart + uint64(stringLen)
-	if stringStart < BTFHeaderLen || stringEnd > uint64(len(data)) {
-		return nil, nil, diag.Errorf("BTF builder returned invalid string bounds")
+	start, sLen := uint64(bo.Uint32(d[4:]))+uint64(bo.Uint32(d[16:])), uint64(bo.Uint32(d[20:]))
+	end := start + sLen
+	if start < BTFHeaderLen || end > uint64(len(d)) || sLen == 0 || d[start] != 0 {
+		return nil, nil, errf("invalid BTF string table")
 	}
-	strings := data[stringStart:stringEnd]
-	if len(strings) == 0 || strings[0] != 0 {
-		return nil, nil, diag.Errorf("BTF string table has no empty string")
-	}
-	offsets := make(map[string]uint32)
-	for offset := 0; offset < len(strings); {
-		relativeEnd := bytes.IndexByte(strings[offset:], 0)
-		if relativeEnd < 0 {
-			return nil, nil, diag.Errorf("BTF string table contains an unterminated string")
+	offs := map[string]uint32{"": 0}
+	for o, strs := 1, d[start:end]; o < len(strs); {
+		rel := bytes.IndexByte(strs[o:], 0)
+		if rel < 0 {
+			return nil, nil, errf("unterminated BTF string")
 		}
-		value := string(strings[offset : offset+relativeEnd])
-		if _, exists := offsets[value]; !exists {
-			offsets[value] = uint32(offset)
+		if v := string(strs[o : o+rel]); v != "" && offs[v] == 0 {
+			offs[v] = uint32(o)
 		}
-		offset += relativeEnd + 1
+		o += rel + 1
 	}
 	var extra []byte
-	for _, value := range required {
-		if value == "" {
-			return nil, nil, diag.Errorf("BTF metadata contains an empty string")
+	for _, v := range req {
+		if v == "" {
+			return nil, nil, errf("empty BTF string")
 		}
-		if _, exists := offsets[value]; exists {
-			continue
-		}
-		newOffset := uint64(len(strings)) + uint64(len(extra))
-		if newOffset > math.MaxUint32 || uint64(len(value))+newOffset+1 > math.MaxUint32 {
-			return nil, nil, diag.Errorf("BTF string table exceeds uint32 range")
-		}
-		offsets[value] = uint32(newOffset)
-		extra = append(extra, value...)
-		extra = append(extra, 0)
-	}
-	out := append([]byte(nil), data[:stringEnd]...)
-	out = append(out, extra...)
-	newLen := uint64(stringLen) + uint64(len(extra))
-	if newLen > math.MaxUint32 {
-		return nil, nil, diag.Errorf("BTF string table exceeds uint32 range")
-	}
-	byteOrder.PutUint32(out[20:24], uint32(newLen))
-	return out, offsets, nil
-}
-
-func encodeBTFInfoSection[T any](recordSize uint32, sections map[string][]T, stringOffsets map[string]uint32, byteOrder binary.ByteOrder, encode func(T) []byte) ([]byte, error) {
-	var out [4]byte
-	byteOrder.PutUint32(out[:], recordSize)
-	data := append([]byte(nil), out[:]...)
-	names := sortedSectionNames(sections)
-	for _, name := range names {
-		sectionOffset, ok := stringOffsets[name]
-		if !ok {
-			return nil, diag.Errorf("BTF section name %q is not in the string table", name)
-		}
-		records := sections[name]
-		if len(records) == 0 {
-			continue
-		}
-		data = appendBTFSectionHeader(data, sectionOffset, uint32(len(records)), byteOrder)
-		for _, record := range records {
-			if encode == nil {
-				return nil, diag.Errorf("missing BTF metadata encoder for %T", record)
+		if _, ok := offs[v]; !ok {
+			no := sLen + uint64(len(extra))
+			if uint64(len(v))+1 > math.MaxUint32-no {
+				return nil, nil, errf("BTF string overflow")
 			}
-			data = append(data, encode(record)...)
+			offs[v], extra = uint32(no), append(append(extra, v...), 0)
 		}
 	}
-	return data, nil
+	out := append(append([]byte(nil), d[:end]...), extra...)
+	bo.PutUint32(out[20:], uint32(sLen+uint64(len(extra))))
+	return out, offs, nil
 }
 
-func encodeBTFCoreInfoSection(sections map[string][]btfCoreRecord, stringOffsets map[string]uint32, byteOrder binary.ByteOrder) ([]byte, error) {
-	if len(sections) == 0 {
-		return nil, nil
+func putU32s(bo binary.ByteOrder, vals ...uint32) []byte {
+	out := make([]byte, len(vals)*4)
+	for i, v := range vals {
+		bo.PutUint32(out[i*4:], v)
 	}
-	var size [4]byte
-	byteOrder.PutUint32(size[:], BTFCoreReloSize)
-	data := append([]byte(nil), size[:]...)
-	for _, name := range sortedSectionNames(sections) {
-		records := sections[name]
-		if len(records) == 0 {
-			continue
-		}
-		sectionOffset, ok := stringOffsets[name]
-		if !ok {
-			return nil, diag.Errorf("CO-RE section name %q is not in the string table", name)
-		}
-		data = appendBTFSectionHeader(data, sectionOffset, uint32(len(records)), byteOrder)
-		for _, record := range records {
-			var wire [BTFCoreReloSize]byte
-			byteOrder.PutUint32(wire[0:4], record.offset)
-			byteOrder.PutUint32(wire[4:8], uint32(record.typeID))
-			byteOrder.PutUint32(wire[8:12], record.accessorOff)
-			byteOrder.PutUint32(wire[12:16], record.kind)
-			data = append(data, wire[:]...)
+	return out
+}
+
+func encBTFInfo(recSz uint32, secs map[string][][]uint32, strOff map[string]uint32, bo binary.ByteOrder) []byte {
+	data := putU32s(bo, recSz)
+	for _, n := range sortedKeys(secs) {
+		if recs := secs[n]; len(recs) != 0 {
+			data = append(data, putU32s(bo, strOff[n], uint32(len(recs)))...)
+			for _, rec := range recs {
+				data = append(data, putU32s(bo, rec...)...)
+			}
 		}
 	}
-	return data, nil
-}
-
-func appendBTFSectionHeader(data []byte, nameOffset, count uint32, byteOrder binary.ByteOrder) []byte {
-	var header [8]byte
-	byteOrder.PutUint32(header[0:4], nameOffset)
-	byteOrder.PutUint32(header[4:8], count)
-	return append(data, header[:]...)
-}
-
-func encodeBTFExt(funcInfos, lineInfos, coreInfos []byte, byteOrder binary.ByteOrder) []byte {
-	data := make([]byte, BTFExtHeaderLen)
-	byteOrder.PutUint16(data[0:2], BTFMagic)
-	data[2] = 1
-	byteOrder.PutUint32(data[4:8], BTFExtHeaderLen)
-	byteOrder.PutUint32(data[8:12], 0)
-	byteOrder.PutUint32(data[12:16], uint32(len(funcInfos)))
-	byteOrder.PutUint32(data[16:20], uint32(len(funcInfos)))
-	byteOrder.PutUint32(data[20:24], uint32(len(lineInfos)))
-	byteOrder.PutUint32(data[24:28], uint32(len(funcInfos)+len(lineInfos)))
-	byteOrder.PutUint32(data[28:32], uint32(len(coreInfos)))
-	data = append(data, funcInfos...)
-	data = append(data, lineInfos...)
-	data = append(data, coreInfos...)
 	return data
-}
-
-func sortedSectionNames[T any](sections map[string][]T) []string {
-	names := make([]string, 0, len(sections))
-	for name := range sections {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
 }

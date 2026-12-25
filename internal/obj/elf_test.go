@@ -700,7 +700,7 @@ func TestWriteELFProgramsTextOnlyLibraryObject(t *testing.T) {
 		t.Errorf("expected 0 hook programs in .text-only collection, got %d", len(coll.Programs))
 	}
 	if coll.Maps["shared_cfg"] == nil || coll.Maps[".rodata"] == nil {
-		t.Errorf("expected shared_cfg and .rodata maps in .text-only collection, got %v", mapNames(coll.Maps))
+		t.Errorf("expected shared_cfg and .rodata maps in .text-only collection, got %v", sortedKeys(coll.Maps))
 	}
 }
 
