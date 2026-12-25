@@ -8,7 +8,9 @@ import (
 	"go/types"
 	"math/rand"
 	"reflect"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -658,4 +660,474 @@ func TestMemoizedValueWalksDiamondDAG(t *testing.T) {
 			t.Fatal("isNilGoMapValueIR(diamond) = false, want true")
 		}
 	})
+}
+
+func bruteForceRecomposeBlockDAG(block asm.Instructions) asm.Instructions {
+	n := len(block)
+	if n <= 1 {
+		return block
+	}
+	inDeg := make([]int, n)
+	adj := make([][]int, n)
+	addEdge := func(u, v int) {
+		if u >= v {
+			return
+		}
+		for _, existing := range adj[u] {
+			if existing == v {
+				return
+			}
+		}
+		adj[u] = append(adj[u], v)
+		inDeg[v]++
+	}
+	var lastWrite, lastRead [11]int
+	for i := range lastWrite {
+		lastWrite[i] = -1
+		lastRead[i] = -1
+	}
+	lastMem := -1
+	for i, inst := range block {
+		eff := isa.Current.Instructions.Effect(inst)
+		rm := isa.InsnReadMask(inst)
+		wm := isa.InsnWriteMask(inst)
+		for r := asm.R0; r <= asm.R10; r++ {
+			if rm&isa.RegMaskBit(r) != 0 && lastWrite[r] >= 0 {
+				addEdge(lastWrite[r], i)
+			}
+			if wm&isa.RegMaskBit(r) != 0 {
+				if lastWrite[r] >= 0 {
+					addEdge(lastWrite[r], i)
+				}
+				if lastRead[r] >= 0 {
+					addEdge(lastRead[r], i)
+				}
+			}
+		}
+		if eff.IsMemoryLoad || eff.IsMemoryStore || eff.IsAtomic || eff.IsCall || eff.IsBranch || eff.IsJump || eff.IsExit {
+			if lastMem >= 0 {
+				addEdge(lastMem, i)
+			}
+			lastMem = i
+		}
+		for r := asm.R0; r <= asm.R10; r++ {
+			if rm&isa.RegMaskBit(r) != 0 {
+				lastRead[r] = i
+			}
+			if wm&isa.RegMaskBit(r) != 0 {
+				lastWrite[r] = i
+			}
+		}
+	}
+	emitted := make([]bool, n)
+	out := make(asm.Instructions, 0, n)
+	for len(out) < n {
+		next := -1
+		for i := range n {
+			if !emitted[i] && inDeg[i] == 0 {
+				next = i
+				break
+			}
+		}
+		if next < 0 {
+			return block
+		}
+		emitted[next] = true
+		out = append(out, block[next])
+		for _, v := range adj[next] {
+			inDeg[v]--
+		}
+	}
+	return out
+}
+
+func bruteForceRecomposeSlices(slices []superoptSlice, coreSymbols map[string]bool) (asm.Instructions, bool) {
+	if len(slices) == 0 {
+		return nil, true
+	}
+	var nodes []dagNode
+	byOrigPos := make(map[int]int)
+	for sid, sl := range slices {
+		for k, inst := range sl.insns {
+			pos := k
+			if k < len(sl.indices) {
+				pos = sl.indices[k]
+			}
+			if existing, ok := byOrigPos[pos]; ok && nodes[existing].inst.OpCode == inst.OpCode &&
+				nodes[existing].inst.Dst == inst.Dst && nodes[existing].inst.Src == inst.Src &&
+				nodes[existing].inst.Offset == inst.Offset && nodes[existing].inst.Constant == inst.Constant {
+				continue
+			}
+			nid := len(nodes)
+			nodes = append(nodes, dagNode{inst: inst, sliceID: sid, origPos: pos})
+			byOrigPos[pos] = nid
+		}
+	}
+	n := len(nodes)
+	if n <= 1 {
+		if n == 1 {
+			return asm.Instructions{nodes[0].inst}, true
+		}
+		return nil, true
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].origPos != nodes[j].origPos {
+			return nodes[i].origPos < nodes[j].origPos
+		}
+		return nodes[i].sliceID < nodes[j].sliceID
+	})
+	addEdge := func(u, v int) {
+		if u == v || u < 0 || v < 0 || u >= n || v >= n {
+			return
+		}
+		for _, e := range nodes[u].outEdges {
+			if e == v {
+				return
+			}
+		}
+		nodes[u].outEdges = append(nodes[u].outEdges, v)
+		nodes[v].inDegree++
+	}
+	var lastWrite, lastRead [11]int
+	for r := range 11 {
+		lastWrite[r] = -1
+		lastRead[r] = -1
+	}
+	lastMem := -1
+	for i := range n {
+		inst := nodes[i].inst
+		eff := isa.Current.Instructions.Effect(inst)
+		rm := isa.InsnReadMask(inst)
+		wm := isa.InsnWriteMask(inst)
+		for r := asm.R0; r <= asm.R10; r++ {
+			if rm&isa.RegMaskBit(r) != 0 && lastWrite[r] >= 0 {
+				addEdge(lastWrite[r], i)
+			}
+			if wm&isa.RegMaskBit(r) != 0 {
+				if lastWrite[r] >= 0 {
+					addEdge(lastWrite[r], i)
+				}
+				if lastRead[r] >= 0 {
+					addEdge(lastRead[r], i)
+				}
+			}
+		}
+		sym := inst.Symbol()
+		isBarrier := eff.IsMemoryLoad || eff.IsMemoryStore || eff.IsAtomic || eff.IsCall ||
+			eff.IsBranch || eff.IsJump || eff.IsExit || (sym != "" && coreSymbols[sym])
+		if isBarrier {
+			if lastMem >= 0 {
+				addEdge(lastMem, i)
+			}
+			lastMem = i
+		}
+		for r := asm.R0; r <= asm.R10; r++ {
+			if rm&isa.RegMaskBit(r) != 0 {
+				lastRead[r] = i
+			}
+			if wm&isa.RegMaskBit(r) != 0 {
+				lastWrite[r] = i
+			}
+		}
+	}
+	emitted := make([]bool, n)
+	out := make(asm.Instructions, 0, n)
+	for len(out) < n {
+		best := -1
+		for i := range n {
+			if !emitted[i] && nodes[i].inDegree == 0 {
+				if best < 0 || nodes[i].origPos < nodes[best].origPos {
+					best = i
+				}
+			}
+		}
+		if best < 0 {
+			return nil, false
+		}
+		emitted[best] = true
+		out = append(out, nodes[best].inst)
+		for _, v := range nodes[best].outEdges {
+			nodes[v].inDegree--
+		}
+	}
+	return out, true
+}
+
+func TestSuperoptMinHeapTopologicalEquivalence(t *testing.T) {
+	t.Run("BlockDAGShapes", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			block asm.Instructions
+		}{
+			{
+				name: "ChainRAW_WAR_WAW",
+				block: asm.Instructions{
+					asm.Mov.Imm(asm.R1, 10),
+					asm.Add.Reg(asm.R2, asm.R1),
+					asm.Mov.Imm(asm.R1, 20),
+					asm.Add.Imm(asm.R1, 5),
+					asm.Add.Reg(asm.R0, asm.R1),
+					asm.Add.Reg(asm.R0, asm.R2),
+				},
+			},
+			{
+				name: "DiamondWithMemoryBarrier",
+				block: asm.Instructions{
+					asm.Mov.Imm(asm.R1, 1),
+					asm.Mov.Imm(asm.R2, 2),
+					asm.Add.Reg(asm.R3, asm.R1),
+					asm.Add.Reg(asm.R4, asm.R2),
+					asm.StoreMem(asm.R10, -8, asm.R3, asm.DWord),
+					asm.LoadMem(asm.R5, asm.R10, -8, asm.DWord),
+					asm.Add.Reg(asm.R0, asm.R4),
+					asm.Add.Reg(asm.R0, asm.R5),
+				},
+			},
+			{
+				name: "HighFanoutRead",
+				block: asm.Instructions{
+					asm.Mov.Imm(asm.R1, 7),
+					asm.Add.Reg(asm.R2, asm.R1),
+					asm.Add.Reg(asm.R3, asm.R1),
+					asm.Add.Reg(asm.R4, asm.R1),
+					asm.Add.Reg(asm.R5, asm.R1),
+					asm.Add.Reg(asm.R6, asm.R1),
+					asm.Mov.Imm(asm.R1, 9),
+					asm.Add.Reg(asm.R0, asm.R1),
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := recomposeBlockDAG(tc.block)
+				want := bruteForceRecomposeBlockDAG(tc.block)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("recomposeBlockDAG(%s) mismatch:\ngot:  %v\nwant: %v", tc.name, got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("SliceTiesAndShapes", func(t *testing.T) {
+		coreSyms := map[string]bool{"core_pin": true}
+		cases := []struct {
+			name   string
+			slices []superoptSlice
+		}{
+			{
+				name: "DiamondSlices",
+				slices: []superoptSlice{
+					{
+						destID:  1,
+						indices: []int{0, 2, 4},
+						insns: asm.Instructions{
+							asm.Mov.Imm(asm.R1, 1),
+							asm.Add.Imm(asm.R1, 2),
+							asm.Add.Reg(asm.R0, asm.R1),
+						},
+					},
+					{
+						destID:  2,
+						indices: []int{1, 3, 5},
+						insns: asm.Instructions{
+							asm.Mov.Imm(asm.R2, 3),
+							asm.Add.Imm(asm.R2, 4),
+							asm.Add.Reg(asm.R0, asm.R2),
+						},
+					},
+				},
+			},
+			{
+				name: "OrigPosAndSliceIDTies",
+				slices: []superoptSlice{
+					{
+						destID:  1,
+						indices: []int{2, 2, 5},
+						insns: asm.Instructions{
+							asm.Mov.Imm(asm.R1, 11),
+							asm.Add.Imm(asm.R3, 13),
+							asm.Add.Reg(asm.R0, asm.R1),
+						},
+					},
+					{
+						destID:  2,
+						indices: []int{2, 4},
+						insns: asm.Instructions{
+							asm.Mov.Imm(asm.R2, 22),
+							asm.Add.Imm(asm.R2, 33).WithSymbol("core_pin"),
+						},
+					},
+					{
+						destID:  3,
+						indices: []int{0, 2},
+						insns: asm.Instructions{
+							asm.Mov.Imm(asm.R4, 44),
+							asm.Add.Imm(asm.R5, 55),
+						},
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, gotOK := recomposeSlices(tc.slices, coreSyms)
+				want, wantOK := bruteForceRecomposeSlices(tc.slices, coreSyms)
+				if gotOK != wantOK || !reflect.DeepEqual(got, want) {
+					t.Fatalf("recomposeSlices(%s) mismatch: ok=(%v,%v)\ngot:  %v\nwant: %v",
+						tc.name, gotOK, wantOK, got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("RandomizedBlocks", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(42))
+		regs := []asm.Register{asm.R0, asm.R1, asm.R2, asm.R3, asm.R4, asm.R5}
+		for trial := range 25 {
+			block := make(asm.Instructions, 32)
+			for i := range block {
+				dst := regs[rng.Intn(len(regs))]
+				src := regs[rng.Intn(len(regs))]
+				switch rng.Intn(4) {
+				case 0:
+					block[i] = asm.Mov.Imm(dst, int32(rng.Intn(100)))
+				case 1:
+					block[i] = asm.Add.Imm(dst, int32(rng.Intn(50)))
+				case 2:
+					block[i] = asm.Add.Reg(dst, src)
+				case 3:
+					block[i] = asm.StoreMem(asm.R10, int16(-8*(1+rng.Intn(4))), src, asm.DWord)
+				}
+			}
+			gotDAG := recomposeBlockDAG(block)
+			wantDAG := bruteForceRecomposeBlockDAG(block)
+			if !reflect.DeepEqual(gotDAG, wantDAG) {
+				t.Fatalf("trial %d: recomposeBlockDAG mismatch", trial)
+			}
+
+			slices := []superoptSlice{
+				{destID: 1, indices: make([]int, 0, 16), insns: make(asm.Instructions, 0, 16)},
+				{destID: 2, indices: make([]int, 0, 16), insns: make(asm.Instructions, 0, 16)},
+			}
+			for i, inst := range block {
+				sid := i % 2
+				slices[sid].indices = append(slices[sid].indices, i)
+				slices[sid].insns = append(slices[sid].insns, inst)
+			}
+			gotSlices, gotOK := recomposeSlices(slices, nil)
+			wantSlices, wantOK := bruteForceRecomposeSlices(slices, nil)
+			if gotOK != wantOK || !reflect.DeepEqual(gotSlices, wantSlices) {
+				t.Fatalf("trial %d: recomposeSlices mismatch: ok=(%v,%v)", trial, gotOK, wantOK)
+			}
+		}
+	})
+}
+
+func TestSuperopt2000InstructionBasicBlockStress(t *testing.T) {
+	const numBody = 2000
+
+	// Build a 2,000-instruction straight-line basic block with interleaved
+	// register chains and periodic stack operations, followed by Return().
+	regs := []asm.Register{asm.R1, asm.R2, asm.R3, asm.R4, asm.R5, asm.R6}
+	body := make(asm.Instructions, 0, numBody)
+	for _, r := range regs {
+		body = append(body, asm.Mov.Imm(r, int32(r)+1))
+	}
+	for len(body) < numBody-len(regs) {
+		r := regs[len(body)%len(regs)]
+		switch len(body) % 10 {
+		case 0:
+			body = append(body, asm.StoreMem(asm.R10, -8, r, asm.DWord))
+		case 5:
+			body = append(body, asm.LoadMem(asm.R7, asm.R10, -8, asm.DWord))
+		default:
+			body = append(body, asm.Add.Imm(r, 3))
+		}
+	}
+	body = append(body, asm.Mov.Reg(asm.R0, asm.R1))
+	for _, r := range regs[1:] {
+		body = append(body, asm.Add.Reg(asm.R0, r))
+	}
+
+	prog := make(asm.Instructions, 0, numBody+1)
+	prog = append(prog, body...)
+	prog = append(prog, asm.Return())
+
+	var wantState isa.VMState
+	wantState.Regs[asm.R10] = isa.MaxStackBytes
+	if err := isa.Interpret(prog, &wantState, numBody+64); err != nil {
+		t.Fatalf("isa.Interpret(orig) error = %v", err)
+	}
+
+	// 1. recomposeBlockDAG on 2,000-instruction block.
+	startDAG := time.Now()
+	recomposedDAG := recomposeBlockDAG(body)
+	dagElapsed := time.Since(startDAG)
+	t.Logf("recomposeBlockDAG(%d insns) elapsed = %v", len(body), dagElapsed)
+	if dagElapsed >= time.Second {
+		t.Fatalf("recomposeBlockDAG(%d insns) took %v, want < 1s", len(body), dagElapsed)
+	}
+	if len(recomposedDAG) != len(body) {
+		t.Fatalf("recomposeBlockDAG len = %d, want %d", len(recomposedDAG), len(body))
+	}
+	var dagState isa.VMState
+	dagState.Regs[asm.R10] = isa.MaxStackBytes
+	if err := isa.Interpret(append(recomposedDAG, asm.Return()), &dagState, numBody+64); err != nil {
+		t.Fatalf("isa.Interpret(recomposedDAG) error = %v", err)
+	}
+	if dagState.Regs[asm.R0] != wantState.Regs[asm.R0] {
+		t.Fatalf("recomposeBlockDAG R0 = %d, want %d", dagState.Regs[asm.R0], wantState.Regs[asm.R0])
+	}
+
+	// 2. recomposeSlices on 2,000 instructions partitioned across 6 slices.
+	slices := make([]superoptSlice, len(regs))
+	for i := range slices {
+		slices[i].destID = uint32(i)
+	}
+	for i, inst := range body {
+		sid := i % len(slices)
+		slices[sid].indices = append(slices[sid].indices, i)
+		slices[sid].insns = append(slices[sid].insns, inst)
+	}
+	startSlices := time.Now()
+	recomposedSlices, ok := recomposeSlices(slices, nil)
+	slicesElapsed := time.Since(startSlices)
+	t.Logf("recomposeSlices(%d insns) elapsed = %v", len(body), slicesElapsed)
+	if slicesElapsed >= time.Second {
+		t.Fatalf("recomposeSlices(%d insns) took %v, want < 1s", len(body), slicesElapsed)
+	}
+	if !ok || len(recomposedSlices) != len(body) {
+		t.Fatalf("recomposeSlices = (len=%d, ok=%v), want (len=%d, true)", len(recomposedSlices), ok, len(body))
+	}
+	var sliceState isa.VMState
+	sliceState.Regs[asm.R10] = isa.MaxStackBytes
+	if err := isa.Interpret(append(recomposedSlices, asm.Return()), &sliceState, numBody+64); err != nil {
+		t.Fatalf("isa.Interpret(recomposedSlices) error = %v", err)
+	}
+	if sliceState.Regs[asm.R0] != wantState.Regs[asm.R0] {
+		t.Fatalf("recomposeSlices R0 = %d, want %d", sliceState.Regs[asm.R0], wantState.Regs[asm.R0])
+	}
+
+	// 3. Full Superoptimize pass on the 2,000-instruction basic block.
+	startOpt := time.Now()
+	opt, err := Superoptimize(prog, 16, false, ebpf.XDP, isa.ForKernel(6, 6))
+	optElapsed := time.Since(startOpt)
+	t.Logf("Superoptimize(%d insns) elapsed = %v (len %d -> %d)", len(prog), optElapsed, len(prog), len(opt))
+	if err != nil {
+		t.Fatalf("Superoptimize(%d insns) error = %v", len(prog), err)
+	}
+	if optElapsed >= time.Second {
+		t.Fatalf("Superoptimize(%d insns) took %v, want < 1s", len(prog), optElapsed)
+	}
+	if len(opt) == 0 || len(opt) > len(prog) {
+		t.Fatalf("Superoptimize len = %d, want in [1, %d]", len(opt), len(prog))
+	}
+	var optState isa.VMState
+	optState.Regs[asm.R10] = isa.MaxStackBytes
+	if err := isa.Interpret(opt, &optState, numBody+64); err != nil {
+		t.Fatalf("isa.Interpret(Superoptimize) error = %v", err)
+	}
+	if optState.Regs[asm.R0] != wantState.Regs[asm.R0] {
+		t.Fatalf("Superoptimize R0 = %d, want %d", optState.Regs[asm.R0], wantState.Regs[asm.R0])
+	}
 }

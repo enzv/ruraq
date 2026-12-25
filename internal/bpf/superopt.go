@@ -326,6 +326,46 @@ func extractDefUseSlices(block asm.Instructions, maxWindow int) []superoptSlice 
 	return slices
 }
 
+func readyHeapPush(h *[]int, node int, less func(a, b int) bool) {
+	s := append(*h, node)
+	i := len(s) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !less(s[i], s[parent]) {
+			break
+		}
+		s[i], s[parent] = s[parent], s[i]
+		i = parent
+	}
+	*h = s
+}
+
+func readyHeapPop(h *[]int, less func(a, b int) bool) int {
+	s := *h
+	minNode := s[0]
+	last := len(s) - 1
+	s[0] = s[last]
+	s = s[:last]
+	i := 0
+	for {
+		left := 2*i + 1
+		if left >= len(s) {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < len(s) && less(s[right], s[left]) {
+			smallest = right
+		}
+		if !less(s[smallest], s[i]) {
+			break
+		}
+		s[i], s[smallest] = s[smallest], s[i]
+		i = smallest
+	}
+	*h = s
+	return minNode
+}
+
 // recomposeBlockDAG implements EPSO Algorithm 2: builds a deterministic
 // dependency DAG (RAW/WAR/WAW over registers and memory ordering) for a basic
 // block and returns instructions in valid topological order preserving original
@@ -341,10 +381,8 @@ func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
 		if u >= v {
 			return
 		}
-		for _, existing := range adj[u] {
-			if existing == v {
-				return
-			}
+		if edges := adj[u]; len(edges) > 0 && edges[len(edges)-1] == v {
+			return
 		}
 		adj[u] = append(adj[u], v)
 		inDeg[v]++
@@ -389,27 +427,27 @@ func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
 	}
 
 	// Deterministic topological sort using lowest-index-first tie breaking.
-	emitted := make([]bool, n)
+	lessIdx := func(a, b int) bool { return a < b }
+	ready := make([]int, 0, n)
+	for i := range n {
+		if inDeg[i] == 0 {
+			readyHeapPush(&ready, i, lessIdx)
+		}
+	}
 	out := make(asm.Instructions, 0, n)
-	for len(out) < n {
-		next := 0
-		found := false
-		for i := range block {
-			if !emitted[i] && inDeg[i] == 0 {
-				next = i
-				found = true
-				break
-			}
-		}
-		if !found {
-			// Fallback: preserve original order if cycle (should not happen).
-			return block
-		}
-		emitted[next] = true
+	for len(ready) > 0 {
+		next := readyHeapPop(&ready, lessIdx)
 		out = append(out, block[next])
 		for _, v := range adj[next] {
 			inDeg[v]--
+			if inDeg[v] == 0 {
+				readyHeapPush(&ready, v, lessIdx)
+			}
 		}
+	}
+	if len(out) != n {
+		// Fallback: preserve original order if cycle (should not happen).
+		return block
 	}
 	return out
 }
@@ -1237,10 +1275,8 @@ func recomposeSlices(slices []superoptSlice, coreSymbols map[string]bool) (asm.I
 		if u == v || u < 0 || v < 0 || u >= n || v >= n {
 			return
 		}
-		for _, e := range nodes[u].outEdges {
-			if e == v {
-				return
-			}
+		if edges := nodes[u].outEdges; len(edges) > 0 && edges[len(edges)-1] == v {
+			return
 		}
 		nodes[u].outEdges = append(nodes[u].outEdges, v)
 		nodes[v].inDegree++
@@ -1290,26 +1326,35 @@ func recomposeSlices(slices []superoptSlice, coreSymbols map[string]bool) (asm.I
 		}
 	}
 
-	// Deterministic Kahn topological sort picking smallest origPos first.
-	emitted := make([]bool, n)
+	// Deterministic Kahn topological sort picking smallest (origPos, sliceID, idx) first.
+	lessNode := func(a, b int) bool {
+		if nodes[a].origPos != nodes[b].origPos {
+			return nodes[a].origPos < nodes[b].origPos
+		}
+		if nodes[a].sliceID != nodes[b].sliceID {
+			return nodes[a].sliceID < nodes[b].sliceID
+		}
+		return a < b
+	}
+	ready := make([]int, 0, n)
+	for i := range n {
+		if nodes[i].inDegree == 0 {
+			readyHeapPush(&ready, i, lessNode)
+		}
+	}
 	out := make(asm.Instructions, 0, n)
-	for len(out) < n {
-		best := -1
-		for i := range n {
-			if !emitted[i] && nodes[i].inDegree == 0 {
-				if best < 0 || nodes[i].origPos < nodes[best].origPos {
-					best = i
-				}
-			}
-		}
-		if best < 0 {
-			return nil, false
-		}
-		emitted[best] = true
+	for len(ready) > 0 {
+		best := readyHeapPop(&ready, lessNode)
 		out = append(out, nodes[best].inst)
 		for _, v := range nodes[best].outEdges {
 			nodes[v].inDegree--
+			if nodes[v].inDegree == 0 {
+				readyHeapPush(&ready, v, lessNode)
+			}
 		}
+	}
+	if len(out) != n {
+		return nil, false
 	}
 	return out, true
 }
