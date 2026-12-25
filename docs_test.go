@@ -4,15 +4,21 @@
 package ruraq_test
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
+	"go/doc"
 	"go/doc/comment"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -335,15 +341,12 @@ func parseFenceAttrs(info string) (group, file, reject string, nocheck bool) {
 
 func TestRootDocsValid(t *testing.T) {
 	fset := token.NewFileSet()
-	symbols := make(map[string]bool)
-	methodSymbols := make(map[string]map[string]bool)
-	embeddedTypes := make(map[string][]string)
 
 	matches, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatalf("glob root Go files: %v", err)
 	}
-	sort.Strings(matches)
+	slices.Sort(matches)
 
 	var files []*ast.File
 	var sawDocGo bool
@@ -382,40 +385,17 @@ func TestRootDocsValid(t *testing.T) {
 				if decl.Doc == nil {
 					t.Errorf("%s: exported function %s has no Go doc comment", fset.Position(decl.Pos()), decl.Name.Name)
 				}
-				if decl.Recv == nil {
-					symbols[decl.Name.Name] = true
-				} else if recv := docReceiverName(decl.Recv); recv != "" {
-					if methodSymbols[recv] == nil {
-						methodSymbols[recv] = make(map[string]bool)
-					}
-					methodSymbols[recv][decl.Name.Name] = true
-				}
 			case *ast.GenDecl:
 				for _, spec := range decl.Specs {
 					switch spec := spec.(type) {
 					case *ast.TypeSpec:
-						if structure, ok := spec.Type.(*ast.StructType); ok {
-							for _, field := range structure.Fields.List {
-								if len(field.Names) == 0 {
-									if embedded := docEmbeddedTypeName(field.Type); embedded != "" {
-										embeddedTypes[spec.Name.Name] = append(embeddedTypes[spec.Name.Name], embedded)
-									}
-								}
-							}
-						}
-						if spec.Name.IsExported() {
-							symbols[spec.Name.Name] = true
-							if spec.Doc == nil && decl.Doc == nil {
-								t.Errorf("%s: exported type %s has no Go doc comment", fset.Position(spec.Pos()), spec.Name.Name)
-							}
+						if spec.Name.IsExported() && spec.Doc == nil && decl.Doc == nil {
+							t.Errorf("%s: exported type %s has no Go doc comment", fset.Position(spec.Pos()), spec.Name.Name)
 						}
 					case *ast.ValueSpec:
 						for _, ident := range spec.Names {
-							if ident.IsExported() {
-								symbols[ident.Name] = true
-								if spec.Doc == nil && decl.Doc == nil {
-									t.Errorf("%s: exported value %s has no Go doc comment", fset.Position(ident.Pos()), ident.Name)
-								}
+							if ident.IsExported() && spec.Doc == nil && decl.Doc == nil {
+								t.Errorf("%s: exported value %s has no Go doc comment", fset.Position(ident.Pos()), ident.Name)
 							}
 						}
 					}
@@ -427,38 +407,85 @@ func TestRootDocsValid(t *testing.T) {
 		t.Fatal("missing root doc.go")
 	}
 
-	var hasMethod func(receiver, name string, seen map[string]bool) bool
-	hasMethod = func(receiver, name string, seen map[string]bool) bool {
-		if seen[receiver] {
-			return false
+	rootPkg, err := doc.NewFromFiles(fset, files, "ruraq.dev", doc.PreserveAST|doc.AllMethods)
+	if err != nil {
+		t.Fatalf("build root go/doc package: %v", err)
+	}
+	checkPackageDocLinks(t, "root", rootPkg, files, nil)
+
+	entries, err := os.ReadDir("examples")
+	if err != nil {
+		t.Fatalf("read examples dir: %v", err)
+	}
+	rootLookupSym := rootPkg.Parser().LookupSym
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
 		}
-		seen[receiver] = true
-		if methodSymbols[receiver][name] {
+		verb := entry.Name()
+		dir := filepath.Join("examples", verb)
+		exMatches, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatalf("glob %s: %v", dir, err)
+		}
+		slices.Sort(exMatches)
+
+		exFset := token.NewFileSet()
+		var exFiles []*ast.File
+		var hasDocGo bool
+		for _, path := range exMatches {
+			base := filepath.Base(path)
+			if base == "zbpf.go" || strings.HasSuffix(base, "_test.go") {
+				continue
+			}
+			if base == "doc.go" {
+				hasDocGo = true
+			}
+			file, err := parser.ParseFile(exFset, path, nil, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse %s: %v", path, err)
+			}
+			exFiles = append(exFiles, file)
+		}
+		if !hasDocGo {
+			t.Errorf("%s: missing doc.go", dir)
+			continue
+		}
+		exPkg, err := doc.NewFromFiles(exFset, exFiles, "ruraq.dev/examples/"+verb, doc.PreserveAST|doc.AllDecls)
+		if err != nil {
+			t.Fatalf("build go/doc package for %s: %v", dir, err)
+		}
+		checkPackageDocLinks(t, dir, exPkg, exFiles, rootLookupSym)
+	}
+}
+
+func checkPackageDocLinks(t *testing.T, label string, pkg *doc.Package, files []*ast.File, rootLookupSym func(recv, name string) bool) {
+	t.Helper()
+
+	missingLinks := make(map[string]bool)
+	p := pkg.Parser()
+	origLookupSym := p.LookupSym
+	p.LookupSym = func(recv, name string) bool {
+		if origLookupSym(recv, name) {
 			return true
 		}
-		for _, embedded := range embeddedTypes[receiver] {
-			if hasMethod(embedded, name, seen) {
-				return true
-			}
+		if recv != "" {
+			missingLinks[recv+"."+name] = true
+		} else {
+			missingLinks[name] = true
 		}
 		return false
 	}
-
-	missingLinks := make(map[string]bool)
-	docParser := comment.Parser{
-		LookupPackage: docTestPackagePath,
-		LookupSym: func(receiver, name string) bool {
-			var ok bool
-			if receiver == "" {
-				ok = symbols[name]
-			} else {
-				ok = hasMethod(receiver, name, make(map[string]bool))
-			}
-			if !ok {
-				missingLinks[receiver+"."+name] = true
-			}
-			return ok
-		},
+	origLookupPkg := p.LookupPackage
+	p.LookupPackage = func(name string) (string, bool) {
+		if importPath, ok := origLookupPkg(name); ok {
+			return importPath, true
+		}
+		if importPath, ok := comment.DefaultLookupPackage(name); ok {
+			return importPath, true
+		}
+		missingLinks[name] = true
+		return "", false
 	}
 
 	for _, file := range files {
@@ -480,8 +507,12 @@ func TestRootDocsValid(t *testing.T) {
 			}
 		}
 		for _, group := range comments {
-			if group != nil {
-				docParser.Parse(group.Text())
+			if group == nil {
+				continue
+			}
+			parsed := p.Parse(group.Text())
+			if rootLookupSym != nil {
+				collectBrokenRootDocLinks(parsed, rootLookupSym, missingLinks)
 			}
 		}
 	}
@@ -491,70 +522,339 @@ func TestRootDocsValid(t *testing.T) {
 		for link := range missingLinks {
 			links = append(links, link)
 		}
-		sort.Strings(links)
-		t.Errorf("unresolved root Go doc links: %s", strings.Join(links, ", "))
+		slices.Sort(links)
+		t.Errorf("%s: unresolved Go doc links: %s", label, strings.Join(links, ", "))
 	}
 }
 
-func docTestPackagePath(name string) (string, bool) {
-	switch name {
-	case "atomic":
-		return "sync/atomic", true
-	case "bytes":
-		return "bytes", true
-	case "ebpf":
-		return "github.com/cilium/ebpf", true
-	case "errors":
-		return "errors", true
-	case "io":
-		return "io", true
-	case "net":
-		return "net", true
-	case "netip":
-		return "net/netip", true
-	case "ruraq":
-		return "ruraq.dev", true
-	case "os":
-		return "os", true
-	case "rand":
-		return "math/rand/v2", true
-	case "runtime":
-		return "runtime", true
-	case "slog":
-		return "log/slog", true
-	case "sync":
-		return "sync", true
-	case "syscall":
-		return "syscall", true
-	case "time":
-		return "time", true
-	case "unix":
-		return "golang.org/x/sys/unix", true
-	default:
+func collectBrokenRootDocLinks(d *comment.Doc, rootLookupSym func(recv, name string) bool, missing map[string]bool) {
+	var walkTexts func([]comment.Text)
+	walkTexts = func(texts []comment.Text) {
+		for _, txt := range texts {
+			switch txt := txt.(type) {
+			case *comment.DocLink:
+				if txt.ImportPath == "ruraq.dev" && txt.Name != "" {
+					if !rootLookupSym(txt.Recv, txt.Name) {
+						if txt.Recv != "" {
+							missing["ruraq."+txt.Recv+"."+txt.Name] = true
+						} else {
+							missing["ruraq."+txt.Name] = true
+						}
+					}
+				}
+			case *comment.Link:
+				walkTexts(txt.Text)
+			}
+		}
+	}
+	var walkBlocks func([]comment.Block)
+	walkBlocks = func(blocks []comment.Block) {
+		for _, blk := range blocks {
+			switch blk := blk.(type) {
+			case *comment.Paragraph:
+				walkTexts(blk.Text)
+			case *comment.Heading:
+				walkTexts(blk.Text)
+			case *comment.List:
+				for _, item := range blk.Items {
+					walkBlocks(item.Content)
+				}
+			}
+		}
+	}
+	walkBlocks(d.Content)
+}
+
+func TestSPDXHeaders(t *testing.T) {
+	const (
+		apacheSPDX     = "// SPDX-License-Identifier: Apache-2.0"
+		dualBPFSPDX    = "// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)"
+		copyrightLine  = "// Copyright Authors of Ruraq"
+		buildTagPrefix = "//go:build "
+	)
+
+	skipDirs := map[string]bool{
+		".git":       true,
+		".build":     true,
+		".artifacts": true,
+		"dist":       true,
+		"www/public": true,
+	}
+
+	if err := filepath.WalkDir(".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if d.IsDir() {
+			if skipDirs[rel] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".go") || d.Name() == "zbpf.go" {
+			return nil
+		}
+
+		wantLicense := apacheSPDX
+		if isDualLicenseTestdata(rel) {
+			wantLicense = dualBPFSPDX
+		}
+
+		header, err := readHeaderBytes(p, 512)
+		if err != nil {
+			t.Errorf("read %s: %v", rel, err)
+			return nil
+		}
+
+		lines := strings.Split(header, "\n")
+		idx := 0
+		if len(lines) > 0 && strings.HasPrefix(lines[0], buildTagPrefix) {
+			idx = 2
+		}
+		if len(lines) < idx+2 || lines[idx] != wantLicense || lines[idx+1] != copyrightLine {
+			t.Errorf("invalid SPDX header in %s", rel)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk repository: %v", err)
+	}
+
+	for _, name := range []string{
+		"LICENSE",
+		"LICENSE-GPL-2.0-only",
+		"LICENSE-BSD-2-Clause",
+		"LICENSE-CC-BY-4.0",
+	} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Errorf("required license file %s: %v", name, err)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			t.Errorf("required license file %s is not a regular file", name)
+		}
+	}
+
+	if err := filepath.WalkDir("www", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(p), "./")
+		if strings.HasSuffix(d.Name(), ".go") && rel != "www/gendoc.go" {
+			t.Errorf("unexpected Go file under www/: %s", rel)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk www: %v", err)
+	}
+}
+
+func isDualLicenseTestdata(rel string) bool {
+	for _, pattern := range []string{
+		"internal/testdata/*.go",
+		"internal/*/testdata/*.go",
+		"cmd/*/testdata/*.go",
+	} {
+		if matched, err := path.Match(pattern, rel); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+func readHeaderBytes(filename string, limit int) (string, error) {
+	f, err := os.Open(filename)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	buf := make([]byte, limit)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", err
+	}
+	return string(buf[:n]), nil
+}
+
+func TestSpecCoversRejectionCategories(t *testing.T) {
+	t.Parallel()
+
+	specPath := filepath.Join("www", "content", "ref", "spec.md")
+	specBytes, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", specPath, err)
+	}
+	specText := string(specBytes)
+
+	specs := compiler.Diagnostics()
+	if len(specs) == 0 {
+		t.Fatal("compiler.Diagnostics() returned no rejection categories")
+	}
+	for _, spec := range specs {
+		if !strings.Contains(specText, spec.Category) {
+			t.Errorf("rejection category %q (code %q) missing from %s", spec.Category, spec.Code, specPath)
+		}
+	}
+}
+
+func TestSpecCoversDirectives(t *testing.T) {
+	t.Parallel()
+
+	directives := parseRecognizedDirectives(t, filepath.Join("internal", "loader", "directive.go"))
+	if len(directives) == 0 {
+		t.Fatal("extracted zero recognized //ruraq:* directives from internal/loader/directive.go")
+	}
+	if got := compiler.Directives(); !slices.Equal(got, directives) {
+		t.Errorf("compiler.Directives() = %v, want %v (from internal/loader/directive.go)", got, directives)
+	}
+
+	targets := []string{
+		filepath.Join("www", "content", "ref", "spec.md"),
+		filepath.Join("cmd", "ruraq", "topics.go"),
+	}
+	for _, targetPath := range targets {
+		data, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", targetPath, err)
+		}
+		text := string(data)
+		for _, name := range directives {
+			directive := "//ruraq:" + name
+			if !strings.Contains(text, directive) {
+				t.Errorf("directive %q missing from %s", directive, targetPath)
+			}
+		}
+	}
+}
+
+func parseRecognizedDirectives(t *testing.T, directiveFile string) []string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, directiveFile, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", directiveFile, err)
+	}
+
+	var parseFn *ast.FuncDecl
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Recv == nil && fn.Name.Name == "ParseRawDirectives" {
+			parseFn = fn
+			break
+		}
+	}
+	if parseFn == nil || parseFn.Body == nil {
+		t.Fatalf("ParseRawDirectives not found in %s", directiveFile)
+	}
+
+	seen := make(map[string]struct{})
+	ast.Inspect(parseFn.Body, func(node ast.Node) bool {
+		bin, ok := node.(*ast.BinaryExpr)
+		if !ok || bin.Op != token.EQL {
+			return true
+		}
+		if name, ok := matchDirectiveNameComparison(bin.X, bin.Y); ok {
+			seen[name] = struct{}{}
+		} else if name, ok := matchDirectiveNameComparison(bin.Y, bin.X); ok {
+			seen[name] = struct{}{}
+		}
+		return true
+	})
+
+	directives := make([]string, 0, len(seen))
+	for name := range seen {
+		directives = append(directives, name)
+	}
+	slices.Sort(directives)
+	return directives
+}
+
+func matchDirectiveNameComparison(lhs, rhs ast.Expr) (string, bool) {
+	sel, ok := lhs.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Name" {
 		return "", false
 	}
+	ident, ok := sel.X.(*ast.Ident)
+	if !ok || ident.Name != "dir" {
+		return "", false
+	}
+	lit, ok := rhs.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	val, err := strconv.Unquote(lit.Value)
+	if err != nil || val == "" {
+		return "", false
+	}
+	return val, true
 }
 
-func docReceiverName(field *ast.FieldList) string {
-	if field == nil || len(field.List) == 0 {
-		return ""
+func TestSpecCoversProgramTypes(t *testing.T) {
+	t.Parallel()
+
+	sourceFiles := []string{
+		"packet.go",
+		"socket.go",
+		"trace.go",
 	}
-	return docEmbeddedTypeName(field.List[0].Type)
+
+	var programTypes []string
+	for _, srcPath := range sourceFiles {
+		typesInFile := parseExportedStructTypes(t, srcPath)
+		if len(typesInFile) == 0 {
+			t.Fatalf("no exported struct types found in %s", srcPath)
+		}
+		programTypes = append(programTypes, typesInFile...)
+	}
+
+	targets := []string{
+		"doc.go",
+		filepath.Join("www", "content", "ref", "spec.md"),
+	}
+	for _, targetPath := range targets {
+		data, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", targetPath, err)
+		}
+		text := string(data)
+		for _, typ := range programTypes {
+			if !strings.Contains(text, typ) {
+				t.Errorf("program context type %q missing from %s", typ, targetPath)
+			}
+		}
+	}
 }
 
-func docEmbeddedTypeName(expr ast.Expr) string {
-	switch expr := expr.(type) {
-	case *ast.Ident:
-		return expr.Name
-	case *ast.StarExpr:
-		return docEmbeddedTypeName(expr.X)
-	case *ast.SelectorExpr:
-		return expr.Sel.Name
-	case *ast.IndexExpr:
-		return docEmbeddedTypeName(expr.X)
-	case *ast.IndexListExpr:
-		return docEmbeddedTypeName(expr.X)
-	default:
-		return ""
+func parseExportedStructTypes(t *testing.T, srcPath string) []string {
+	t.Helper()
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, srcPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", srcPath, err)
 	}
+
+	var names []string
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || !ast.IsExported(ts.Name.Name) {
+				continue
+			}
+			if _, isStruct := ts.Type.(*ast.StructType); isStruct {
+				names = append(names, ts.Name.Name)
+			}
+		}
+	}
+	return names
 }

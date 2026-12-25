@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/doc"
 	"go/doc/comment"
 	"go/format"
 	"go/parser"
@@ -24,7 +25,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 
 	compiler "ruraq.dev/internal"
@@ -77,45 +77,6 @@ func findRepoRoot() (string, error) {
 	return "", fmt.Errorf("locate repository root from %s: go.mod not found", wd)
 }
 
-func docPackagePath(name string) (string, bool) {
-	switch name {
-	case "atomic":
-		return "sync/atomic", true
-	case "bytes":
-		return "bytes", true
-	case "ebpf":
-		return "github.com/cilium/ebpf", true
-	case "errors":
-		return "errors", true
-	case "io":
-		return "io", true
-	case "net":
-		return "net", true
-	case "netip":
-		return "net/netip", true
-	case "ruraq":
-		return modulePath, true
-	case "os":
-		return "os", true
-	case "rand":
-		return "math/rand/v2", true
-	case "runtime":
-		return "runtime", true
-	case "slog":
-		return "log/slog", true
-	case "sync":
-		return "sync", true
-	case "syscall":
-		return "syscall", true
-	case "time":
-		return "time", true
-	case "unix":
-		return "golang.org/x/sys/unix", true
-	default:
-		return "", false
-	}
-}
-
 func pkgDocLinkURL(link *comment.DocLink) string {
 	importPath := link.ImportPath
 	if importPath == "" {
@@ -146,7 +107,7 @@ func generateCmdDoc(root, www string) error {
 		return fmt.Errorf("%s: missing package documentation comment", docPath)
 	}
 
-	docParser := comment.Parser{LookupPackage: docPackagePath}
+	var docParser comment.Parser
 	parsed := docParser.Parse(file.Doc.Text())
 	printer := &comment.Printer{
 		HeadingLevel: 2,
@@ -250,6 +211,7 @@ type exampleInfo struct {
 	Programs          []exampleProgram `json:"programs"`
 	Maps              []string         `json:"maps"`
 	Features          []string         `json:"features"`
+	Stdlib            []string         `json:"stdlib,omitempty"`
 	TotalInstructions int              `json:"totalInstructions"`
 	VerifiedKernels   []string         `json:"verifiedKernels,omitempty"`
 	Blocks            []exampleBlock   `json:"blocks"`
@@ -415,17 +377,19 @@ func validateExampleOrthogonality(verbs []string, features map[string]map[string
 
 func buildExampleInfo(www, verb, dir string) (exampleInfo, map[string]bool, error) {
 	docPath := filepath.Join(dir, "doc.go")
-	fset := token.NewFileSet()
-	docAST, err := parser.ParseFile(fset, docPath, nil, parser.ParseComments)
+	fset, pkgFiles, err := parsePackageFiles(dir, true)
 	if err != nil {
-		return exampleInfo{}, nil, fmt.Errorf("parse %s: %w", docPath, err)
+		return exampleInfo{}, nil, fmt.Errorf("parse examples/%s: %w", verb, err)
 	}
-	if docAST.Doc == nil || strings.TrimSpace(docAST.Doc.Text()) == "" {
+	pkg, err := doc.NewFromFiles(fset, pkgFiles, modulePath+"/examples/"+verb, doc.PreserveAST)
+	if err != nil {
+		return exampleInfo{}, nil, fmt.Errorf("build doc for examples/%s: %w", verb, err)
+	}
+	if strings.TrimSpace(pkg.Doc) == "" {
 		return exampleInfo{}, nil, fmt.Errorf("%s has no package doc comment", docPath)
 	}
 
-	docParser := comment.Parser{LookupPackage: docPackagePath}
-	parsed := docParser.Parse(docAST.Doc.Text())
+	parsed := pkg.Parser().Parse(pkg.Doc)
 	printer := &comment.Printer{DocLinkURL: pkgDocLinkURL}
 
 	title, summary, blocks, err := buildExampleBlocks(docPath, dir, parsed, printer)
@@ -447,18 +411,7 @@ func buildExampleInfo(www, verb, dir string) (exampleInfo, map[string]bool, erro
 	}
 	files = append(files, pluginFiles...)
 
-	programs, maps, orthoFeats, totalInsns, err := inspectExampleObjects(verb, objs)
-	if err != nil {
-		return exampleInfo{}, nil, err
-	}
-
-	featSet := detectExampleFeatures(filepath.Join(dir, verb+".go"), len(programs))
-	features := make([]string, 0, len(featSet))
-	for f := range featSet {
-		features = append(features, f)
-		orthoFeats["feat:"+f] = true
-	}
-	sort.Strings(features)
+	programs, maps, features, stdlib, orthoFeats, totalInsns := summarizeExampleObjects(objs)
 
 	verified := detectVerifiedKernels(www, modulePath+"/examples/"+verb)
 
@@ -469,6 +422,7 @@ func buildExampleInfo(www, verb, dir string) (exampleInfo, map[string]bool, erro
 		Programs:          programs,
 		Maps:              maps,
 		Features:          features,
+		Stdlib:            stdlib,
 		TotalInstructions: totalInsns,
 		VerifiedKernels:   verified,
 		Blocks:            blocks,
@@ -656,47 +610,84 @@ func bootstrapExampleOverlay(dir string) map[string][]byte {
 	}
 }
 
-func inspectExampleObjects(verb string, objs []compiler.PackageObject) ([]exampleProgram, []string, map[string]bool, int, error) {
-	var programs []exampleProgram
+func summarizeExampleObjects(objs []compiler.PackageObject) (programs []exampleProgram, maps, features, stdlib []string, orthoFeats map[string]bool, totalInsns int) {
 	mapSet := make(map[string]bool)
-	orthoFeats := make(map[string]bool)
-	totalInsns := 0
+	featSet := make(map[string]bool)
+	stdlibSet := make(map[string]bool)
+	orthoFeats = make(map[string]bool)
+
 	for _, obj := range objs {
-		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj.Object))
-		if err != nil {
-			return nil, nil, nil, 0, fmt.Errorf("parse ELF %s: %w", verb, err)
-		}
-		for name, prog := range spec.Programs {
-			n := len(prog.Instructions)
-			totalInsns += n
+		for _, prog := range obj.Programs {
+			typeName := prog.ProgramType.String()
+			totalInsns += prog.Instructions
 			programs = append(programs, exampleProgram{
-				Name:         name,
-				Type:         prog.Type.String(),
-				Section:      prog.SectionName,
-				Instructions: n,
+				Name:         prog.Entry,
+				Type:         typeName,
+				Section:      prog.Section,
+				Instructions: prog.Instructions,
 			})
-			orthoFeats["prog:"+prog.Type.String()] = true
+			orthoFeats["prog:"+typeName] = true
 		}
-		for name, m := range spec.Maps {
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
-			mapSet[m.Type.String()] = true
-			orthoFeats["map:"+m.Type.String()] = true
+		for _, m := range obj.Maps {
+			mapSet[m] = true
+			orthoFeats["map:"+m] = true
+		}
+		for _, f := range obj.Features {
+			featSet[f] = true
+			orthoFeats["feat:"+f] = true
+		}
+		for _, s := range obj.Stdlib {
+			stdlibSet[s] = true
+			featSet[s] = true
+			orthoFeats["stdlib:"+s] = true
 		}
 	}
 	if len(programs) >= 2 {
+		featSet["multi-prog"] = true
+		orthoFeats["feat:multi-prog"] = true
 		orthoFeats["multi-prog"] = true
 	}
 	sort.Slice(programs, func(i, j int) bool {
 		return programs[i].Name < programs[j].Name
 	})
-	maps := make([]string, 0, len(mapSet))
-	for m := range mapSet {
-		maps = append(maps, m)
+	maps = sortedKeys(mapSet)
+	features = sortedKeys(featSet)
+	stdlib = sortedKeys(stdlibSet)
+	return programs, maps, features, stdlib, orthoFeats, totalInsns
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
 	}
-	sort.Strings(maps)
-	return programs, maps, orthoFeats, totalInsns, nil
+	sort.Strings(out)
+	return out
+}
+
+func parsePackageFiles(dir string, skipGenerated bool) (*token.FileSet, []*ast.File, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("glob Go files in %s: %w", dir, err)
+	}
+	sort.Strings(matches)
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, path := range matches {
+		base := filepath.Base(path)
+		if strings.HasSuffix(base, "_test.go") {
+			continue
+		}
+		if skipGenerated && base == "zbpf.go" {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		files = append(files, file)
+	}
+	return fset, files, nil
 }
 
 func stripNolintComments(src string) string {
@@ -816,109 +807,6 @@ func extractExampleSnippet(path, symbol string) (string, error) {
 	return "", fmt.Errorf("symbol %q not found in %s", symbol, path)
 }
 
-func detectExampleFeatures(kernelSrc string, progCount int) map[string]bool {
-	feats := make(map[string]bool)
-	if progCount >= 2 {
-		feats["multi-prog"] = true
-	}
-	raw, err := os.ReadFile(kernelSrc)
-	if err != nil {
-		return feats
-	}
-	text := string(raw)
-	if f, parseErr := parser.ParseFile(token.NewFileSet(), kernelSrc, raw, parser.ImportsOnly); parseErr == nil {
-		for _, imp := range f.Imports {
-			importPath, unquoteErr := strconv.Unquote(imp.Path.Value)
-			if unquoteErr != nil {
-				continue
-			}
-			switch importPath {
-			case "encoding/binary", "math/bits", "math/rand/v2", "net/netip", "net/textproto", "bytes", "strings", "time", "sync/atomic", "unicode", "unicode/utf8":
-				feats[importPath] = true
-			case "log/slog":
-				feats["slog"] = true
-			}
-		}
-	}
-	if strings.Contains(text, "CompareAndSwapUint32") || strings.Contains(text, "AndUint32") ||
-		strings.Contains(text, ".CompareAndSwap(") || strings.Contains(text, ".And(") {
-		feats["atomic-cas"] = true
-	}
-	if strings.Contains(text, "KernelType") || strings.Contains(text, "FieldExists") {
-		feats["CO-RE"] = true
-	}
-	if strings.Contains(text, "FieldExists") {
-		feats["field-exists"] = true
-	}
-	if strings.Contains(text, "fentry/") && strings.Contains(text, "fexit/") {
-		feats["fentry-fexit"] = true
-	}
-	if strings.Contains(text, "ProbeReadUser") || strings.Contains(text, "ProbeReadKernel") {
-		feats["probe-read"] = true
-	}
-	if strings.Contains(text, "time.AfterFunc") {
-		feats["timers"] = true
-	}
-	if strings.Contains(text, "sync.Mutex") {
-		feats["spin-lock"] = true
-	}
-	if strings.Contains(text, "raw_tp/sys_exit") {
-		feats["raw_tp_syscalls"] = true
-	}
-	if strings.Contains(text, "make(chan ") || strings.Contains(text, "<-") {
-		feats["channels"] = true
-	}
-	if strings.Contains(text, "//ruraq:map queue") || strings.Contains(text, "make([]") {
-		feats["queue-stack"] = true
-	}
-	if strings.Contains(text, "ruraq.Arena") {
-		feats["arena"] = true
-	}
-	if strings.Contains(text, "atomic.Pointer[") {
-		feats["kptr"] = true
-	}
-	if strings.Contains(text, "ruraq:structopstable") || strings.Contains(text, "ruraq:struct_ops") {
-		feats["struct_ops"] = true
-	}
-	if strings.Contains(text, "\tgo ") {
-		feats["bpf_wq"] = true
-	}
-	if strings.Contains(text, "]map[") {
-		feats["map-in-map"] = true
-	}
-	if strings.Contains(text, "]func(*ruraq.") {
-		feats["tail-call"] = true
-	}
-	if strings.Contains(text, "*ruraq.BinaryParameters") || strings.Contains(text, `"crypto/sha256"`) {
-		feats["binary-reader"] = true
-	}
-	if strings.Contains(text, "//go:embed") {
-		feats["rodata-embed"] = true
-	}
-	if strings.Contains(text, "maps.All(") || strings.Contains(text, "maps.Keys(") || strings.Contains(text, "maps.Values(") {
-		feats["for-each-map"] = true
-	}
-	if strings.Contains(text, "net.DialUDP(") {
-		feats["ksock"] = true
-	}
-	if strings.Contains(text, "chan<- ") {
-		feats["ringbuf"] = true
-	}
-	if strings.Contains(text, "//ruraq:export") {
-		feats["freplace"] = true
-	}
-	if strings.Contains(text, "fmod_ret/") {
-		feats["fmod_ret"] = true
-	}
-	if strings.Contains(text, "lwt_seg6local") {
-		feats["srv6"] = true
-	}
-	if strings.Contains(text, "ruraq.ReusePort") {
-		feats["reuseport"] = true
-	}
-	return feats
-}
-
 func detectVerifiedKernels(www, pkgPath string) []string {
 	matches, err := filepath.Glob(filepath.Join(www, "static", "data", "kernels", "*.jsonl"))
 	if err != nil || len(matches) == 0 {
@@ -1016,93 +904,117 @@ type pkgType struct {
 }
 
 func generatePackageDoc(root, www string) error {
-	fset, files, docFile, lookupSym, err := validateRootDocs(root)
+	fset, files, err := parsePackageFiles(root, false)
 	if err != nil {
 		return err
 	}
-
-	docParser := comment.Parser{
-		LookupPackage: docPackagePath,
-		LookupSym:     lookupSym,
+	pkg, err := doc.NewFromFiles(fset, files, modulePath, doc.PreserveAST|doc.AllMethods)
+	if err != nil {
+		return fmt.Errorf("build package doc: %w", err)
 	}
+
+	docParser := pkg.Parser()
 	printer := &comment.Printer{HeadingLevel: 2, DocLinkURL: pkgDocLinkURL}
 	overview := ""
-	if docFile != nil && docFile.Doc != nil {
-		overview = strings.TrimSpace(string(printer.Markdown(docParser.Parse(docFile.Doc.Text()))))
+	if strings.TrimSpace(pkg.Doc) != "" {
+		overview = strings.TrimSpace(string(printer.Markdown(docParser.Parse(pkg.Doc))))
 	}
 
 	var constants []pkgConst
-	var functions []pkgFunc
-	typesByName := make(map[string]*pkgType)
-	methodsByRecv := make(map[string][]pkgFunc)
-
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if !d.Name.IsExported() {
+	appendConsts := func(values []*doc.Value) error {
+		for _, v := range values {
+			if v.Decl == nil {
+				continue
+			}
+			var lastType string
+			for _, spec := range v.Decl.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
 					continue
 				}
-				sig, sigErr := formatFuncSignature(fset, d)
-				if sigErr != nil {
-					return fmt.Errorf("format function %s: %w", d.Name.Name, sigErr)
-				}
-				entry := pkgFunc{
-					Name:      d.Name.Name,
-					Signature: sig,
-					Doc:       strings.TrimSpace(d.Doc.Text()),
-				}
-				if d.Recv == nil {
-					functions = append(functions, entry)
-				} else if recv := receiverName(d.Recv); recv != "" {
-					methodsByRecv[recv] = append(methodsByRecv[recv], entry)
-				}
-			case *ast.GenDecl:
-				var lastType string
-				for _, spec := range d.Specs {
-					switch s := spec.(type) {
-					case *ast.TypeSpec:
-						if !s.Name.IsExported() {
-							continue
-						}
-						declText, declErr := formatNodeText(fset, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{s}})
-						if declErr != nil {
-							return fmt.Errorf("format type %s: %w", s.Name.Name, declErr)
-						}
-						docText := commentText(s.Doc, d.Doc)
-						typesByName[s.Name.Name] = &pkgType{
-							Name: s.Name.Name,
-							Decl: declText,
-							Doc:  docText,
-						}
-					case *ast.ValueSpec:
-						if d.Tok != token.CONST {
-							continue
-						}
-						typeName := lastType
-						if s.Type != nil {
-							formattedType, typeErr := formatNodeText(fset, s.Type)
-							if typeErr != nil {
-								return fmt.Errorf("format const type: %w", typeErr)
-							}
-							typeName = formattedType
-							lastType = formattedType
-						}
-						docText := commentText(s.Doc, d.Doc)
-						for _, name := range s.Names {
-							if !name.IsExported() {
-								continue
-							}
-							constants = append(constants, pkgConst{
-								Name: name.Name,
-								Type: typeName,
-								Doc:  docText,
-							})
-						}
+				typeName := lastType
+				if vs.Type != nil {
+					formattedType, typeErr := formatNodeText(fset, vs.Type)
+					if typeErr != nil {
+						return fmt.Errorf("format const type: %w", typeErr)
 					}
+					typeName = formattedType
+					lastType = formattedType
+				}
+				docText := strings.TrimSpace(v.Doc)
+				if vs.Doc != nil {
+					docText = strings.TrimSpace(vs.Doc.Text())
+				}
+				for _, name := range vs.Names {
+					if !name.IsExported() {
+						continue
+					}
+					constants = append(constants, pkgConst{
+						Name: name.Name,
+						Type: typeName,
+						Doc:  docText,
+					})
 				}
 			}
 		}
+		return nil
+	}
+	if err := appendConsts(pkg.Consts); err != nil {
+		return err
+	}
+
+	var functions []pkgFunc
+	appendFuncs := func(funcs []*doc.Func) error {
+		for _, fn := range funcs {
+			sig, sigErr := formatFuncSignature(fset, fn.Decl)
+			if sigErr != nil {
+				return fmt.Errorf("format function %s: %w", fn.Name, sigErr)
+			}
+			functions = append(functions, pkgFunc{
+				Name:      fn.Name,
+				Signature: sig,
+				Doc:       strings.TrimSpace(fn.Doc),
+			})
+		}
+		return nil
+	}
+	if err := appendFuncs(pkg.Funcs); err != nil {
+		return err
+	}
+
+	pkgTypes := make([]pkgType, 0, len(pkg.Types))
+	for _, t := range pkg.Types {
+		if err := appendConsts(t.Consts); err != nil {
+			return err
+		}
+		if err := appendFuncs(t.Funcs); err != nil {
+			return err
+		}
+		declText, declErr := formatNodeText(fset, t.Decl)
+		if declErr != nil {
+			return fmt.Errorf("format type %s: %w", t.Name, declErr)
+		}
+		methods := make([]pkgFunc, 0, len(t.Methods))
+		for _, m := range t.Methods {
+			sig, sigErr := formatFuncSignature(fset, m.Decl)
+			if sigErr != nil {
+				return fmt.Errorf("format method %s.%s: %w", t.Name, m.Name, sigErr)
+			}
+			methods = append(methods, pkgFunc{
+				Name:      m.Name,
+				Signature: sig,
+				Doc:       strings.TrimSpace(m.Doc),
+			})
+		}
+		sort.Slice(methods, func(i, j int) bool {
+			return methods[i].Name < methods[j].Name
+		})
+		pkgTypes = append(pkgTypes, pkgType{
+			Name:    t.Name,
+			Decl:    declText,
+			Doc:     strings.TrimSpace(t.Doc),
+			Methods: methods,
+		})
 	}
 
 	sort.Slice(constants, func(i, j int) bool {
@@ -1111,26 +1023,12 @@ func generatePackageDoc(root, www string) error {
 	sort.Slice(functions, func(i, j int) bool {
 		return functions[i].Name < functions[j].Name
 	})
-
-	typeNames := make([]string, 0, len(typesByName))
-	for name := range typesByName {
-		typeNames = append(typeNames, name)
-	}
-	sort.Strings(typeNames)
-
-	pkgTypes := make([]pkgType, 0, len(typeNames))
-	for _, name := range typeNames {
-		t := typesByName[name]
-		methods := methodsByRecv[name]
-		sort.Slice(methods, func(i, j int) bool {
-			return methods[i].Name < methods[j].Name
-		})
-		t.Methods = methods
-		pkgTypes = append(pkgTypes, *t)
-	}
+	sort.Slice(pkgTypes, func(i, j int) bool {
+		return pkgTypes[i].Name < pkgTypes[j].Name
+	})
 
 	out := pkgDoc{
-		Name:       "ruraq",
+		Name:       pkg.Name,
 		ImportPath: modulePath,
 		Overview:   overview,
 		Constants:  constants,
@@ -1142,16 +1040,6 @@ func generatePackageDoc(root, www string) error {
 		return fmt.Errorf("write %s: %w", outPath, err)
 	}
 	return nil
-}
-
-func commentText(primary, fallback *ast.CommentGroup) string {
-	if primary != nil {
-		return strings.TrimSpace(primary.Text())
-	}
-	if fallback != nil {
-		return strings.TrimSpace(fallback.Text())
-	}
-	return ""
 }
 
 func formatFuncSignature(fset *token.FileSet, fn *ast.FuncDecl) (string, error) {
@@ -1169,197 +1057,6 @@ func formatNodeText(fset *token.FileSet, node any) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(buf.String()), nil
-}
-
-func validateRootDocs(root string) (*token.FileSet, []*ast.File, *ast.File, func(recv, name string) bool, error) {
-	fset := token.NewFileSet()
-	symbols := make(map[string]bool)
-	methodSymbols := make(map[string]map[string]bool)
-	embeddedTypes := make(map[string][]string)
-	var failures []string
-	requireDoc := func(position token.Position, kind, name string) {
-		failures = append(failures, fmt.Sprintf("%s: exported %s %s has no Go doc comment", position, kind, name))
-	}
-	matches, err := filepath.Glob(filepath.Join(root, "*.go"))
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("glob root Go files: %w", err)
-	}
-	sort.Strings(matches)
-	var typeFiles []string
-	for _, path := range matches {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		typeFiles = append(typeFiles, filepath.Base(path))
-	}
-	files := make([]*ast.File, 0, len(typeFiles))
-	var docFile *ast.File
-	for _, name := range typeFiles {
-		file, err := parser.ParseFile(fset, filepath.Join(root, name), nil, parser.ParseComments)
-		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("parse %s: %w", name, err)
-		}
-		if name == "doc.go" {
-			docFile = file
-			if file.Doc == nil {
-				failures = append(failures, "doc.go: missing package documentation comment")
-			} else {
-				for _, group := range file.Comments {
-					if group == file.Doc || group.Pos() >= file.Package {
-						continue
-					}
-					text := strings.TrimSpace(group.Text())
-					if strings.HasPrefix(text, "SPDX-License-Identifier:") {
-						continue
-					}
-					failures = append(failures, fmt.Sprintf("%s: detached package comment precedes package doc in doc.go", fset.Position(group.Pos())))
-				}
-			}
-		}
-		files = append(files, file)
-		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if !decl.Name.IsExported() {
-					continue
-				}
-				if decl.Doc == nil {
-					requireDoc(fset.Position(decl.Pos()), "function", decl.Name.Name)
-				}
-				if decl.Recv == nil {
-					symbols[decl.Name.Name] = true
-				} else if receiver := receiverName(decl.Recv); receiver != "" {
-					if methodSymbols[receiver] == nil {
-						methodSymbols[receiver] = make(map[string]bool)
-					}
-					methodSymbols[receiver][decl.Name.Name] = true
-				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
-						if structure, ok := spec.Type.(*ast.StructType); ok {
-							for _, field := range structure.Fields.List {
-								if len(field.Names) == 0 {
-									if embedded := embeddedTypeName(field.Type); embedded != "" {
-										embeddedTypes[spec.Name.Name] = append(embeddedTypes[spec.Name.Name], embedded)
-									}
-								}
-							}
-						}
-						if spec.Name.IsExported() {
-							symbols[spec.Name.Name] = true
-							if spec.Doc == nil && decl.Doc == nil {
-								requireDoc(fset.Position(spec.Pos()), "type", spec.Name.Name)
-							}
-						}
-					case *ast.ValueSpec:
-						for _, name := range spec.Names {
-							if name.IsExported() {
-								symbols[name.Name] = true
-								if spec.Doc == nil && decl.Doc == nil {
-									requireDoc(fset.Position(name.Pos()), "value", name.Name)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	var hasMethod func(receiver, name string, seen map[string]bool) bool
-	hasMethod = func(receiver, name string, seen map[string]bool) bool {
-		if seen[receiver] {
-			return false
-		}
-		seen[receiver] = true
-		if methodSymbols[receiver][name] {
-			return true
-		}
-		for _, embedded := range embeddedTypes[receiver] {
-			if hasMethod(embedded, name, seen) {
-				return true
-			}
-		}
-		return false
-	}
-	lookup := func(receiver, name string) bool {
-		if receiver == "" {
-			return symbols[name]
-		}
-		return hasMethod(receiver, name, make(map[string]bool))
-	}
-	missingLinks := make(map[string]bool)
-	docParser := comment.Parser{
-		LookupPackage: docPackagePath,
-		LookupSym: func(receiver, name string) bool {
-			ok := lookup(receiver, name)
-			if !ok {
-				missingLinks[receiver+"."+name] = true
-			}
-			return ok
-		},
-	}
-	for _, file := range files {
-		comments := []*ast.CommentGroup{file.Doc}
-		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				comments = append(comments, decl.Doc)
-			case *ast.GenDecl:
-				comments = append(comments, decl.Doc)
-				for _, spec := range decl.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
-						comments = append(comments, spec.Doc)
-					case *ast.ValueSpec:
-						comments = append(comments, spec.Doc)
-					}
-				}
-			}
-		}
-		for _, group := range comments {
-			if group != nil {
-				docParser.Parse(group.Text())
-			}
-		}
-	}
-	if len(missingLinks) > 0 {
-		links := make([]string, 0, len(missingLinks))
-		for link := range missingLinks {
-			links = append(links, link)
-		}
-		sort.Strings(links)
-		failures = append(failures, "unresolved root Go doc links: "+strings.Join(links, ", "))
-	}
-	if len(failures) > 0 {
-		return nil, nil, nil, nil, errors.New(strings.Join(failures, "\n"))
-	}
-	return fset, files, docFile, lookup, nil
-}
-
-func receiverName(field *ast.FieldList) string {
-	if field == nil || len(field.List) == 0 {
-		return ""
-	}
-	return embeddedTypeName(field.List[0].Type)
-}
-
-func embeddedTypeName(expression ast.Expr) string {
-	switch expression := expression.(type) {
-	case *ast.Ident:
-		return expression.Name
-	case *ast.StarExpr:
-		return embeddedTypeName(expression.X)
-	case *ast.SelectorExpr:
-		return expression.Sel.Name
-	case *ast.IndexExpr:
-		return embeddedTypeName(expression.X)
-	case *ast.IndexListExpr:
-		return embeddedTypeName(expression.X)
-	default:
-		return ""
-	}
 }
 
 type specLimit struct {

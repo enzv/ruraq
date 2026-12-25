@@ -403,25 +403,31 @@ func objectByteOrder(byteOrder binary.ByteOrder) (binary.ByteOrder, error) {
 }
 
 type compileResult struct {
-	contract        programContract
-	program         *ebpf.ProgramSpec
-	maps            map[string]*ebpf.MapSpec
-	mapResources    map[string]mapResource
-	dataSections    []objectDataSection
-	functionSymbols []string
-	backendMetrics  []backendMetrics
-	includeBTF      bool
-	coreRelocations []coreRelocation
-	btfTypes        []btf.Type
-	btfSources      map[string]btfSourceLocation
-	async           *asyncCompilation
-	moduleIR        *ModuleIR
-	effectSummaries map[*FunctionIR]EffectSummary
-	escapeSummaries map[*FunctionIR]EscapeSummary
-	resourcePlan    *resourcePlan
-	globals         *globalLayout
-	sourceFiles     []string
-	slogSites       []SlogSite
+	contract               programContract
+	program                *ebpf.ProgramSpec
+	maps                   map[string]*ebpf.MapSpec
+	mapResources           map[string]mapResource
+	dataSections           []objectDataSection
+	functionSymbols        []string
+	backendMetrics         []backendMetrics
+	includeBTF             bool
+	coreRelocations        []coreRelocation
+	btfTypes               []btf.Type
+	btfSources             map[string]btfSourceLocation
+	async                  *asyncCompilation
+	channels               *channelCompilation
+	dynamicObjects         *dynamicObjectCompilation
+	arena                  *arenaCompilation
+	hasExportedSubprograms bool
+	hasEmbeddedData        bool
+	reachedStdlib          []string
+	moduleIR               *ModuleIR
+	effectSummaries        map[*FunctionIR]EffectSummary
+	escapeSummaries        map[*FunctionIR]EscapeSummary
+	resourcePlan           *resourcePlan
+	globals                *globalLayout
+	sourceFiles            []string
+	slogSites              []SlogSite
 }
 
 func skbDynptrBTF() *btf.Func {
@@ -829,11 +835,17 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			}
 		}
 	}
-	irMutated := foldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0
+	preInlineStdlib := collectPreInlineStdlib(moduleIR)
+	irMutated := false
+	if foldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
+		preInlineStdlib["reflect"] = struct{}{}
+		irMutated = true
+	}
 	if refineInlineSubprogramsIR(moduleIR, inlineEntrySet, pkg.TypesSizes) > 0 {
 		irMutated = true
 	}
 	if foldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
+		preInlineStdlib["reflect"] = struct{}{}
 		irMutated = true
 	}
 	if foldClosedWorldInterfaceOpsIR(moduleIR) > 0 {
@@ -1469,26 +1481,33 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		program.SectionName = contract.section
 		program.AttachTo = contract.attachTo
 	}
+	slogSites := slog.Sites()
 	return &compileResult{
-		contract:        contract,
-		program:         program,
-		maps:            mapSpecs,
-		mapResources:    resources,
-		dataSections:    dataSections,
-		functionSymbols: orderedFunctionSymbols,
-		backendMetrics:  measuredBackendMetrics,
-		includeBTF:      includeBTF || implicitBTF,
-		coreRelocations: allCoreRelocations,
-		btfTypes:        compileBTFTypes(dynamicObjects, arena, async, channels, instructions),
-		btfSources:      btfSources,
-		async:           async,
-		moduleIR:        moduleIR,
-		effectSummaries: regionEffects,
-		escapeSummaries: escapeSummaries,
-		resourcePlan:    plannedResources,
-		globals:         globalData,
-		sourceFiles:     inputSourceFiles,
-		slogSites:       slog.Sites(),
+		contract:               contract,
+		program:                program,
+		maps:                   mapSpecs,
+		mapResources:           resources,
+		dataSections:           dataSections,
+		functionSymbols:        orderedFunctionSymbols,
+		backendMetrics:         measuredBackendMetrics,
+		includeBTF:             includeBTF || implicitBTF,
+		coreRelocations:        allCoreRelocations,
+		btfTypes:               compileBTFTypes(dynamicObjects, arena, async, channels, instructions),
+		btfSources:             btfSources,
+		async:                  async,
+		channels:               channels,
+		dynamicObjects:         dynamicObjects,
+		arena:                  arena,
+		hasExportedSubprograms: hasExportedSubprograms,
+		hasEmbeddedData:        hasUsedEmbeddedGlobals(globalData, packageSources),
+		reachedStdlib:          collectCompileResultStdlib(preInlineStdlib, moduleIR, resources, globalData, async, dynamicObjects, slogSites, instructions),
+		moduleIR:               moduleIR,
+		effectSummaries:        regionEffects,
+		escapeSummaries:        escapeSummaries,
+		resourcePlan:           plannedResources,
+		globals:                globalData,
+		sourceFiles:            inputSourceFiles,
+		slogSites:              slogSites,
 	}, nil
 }
 
@@ -1591,13 +1610,23 @@ type PackageObject struct {
 	Entry        string
 	ProgramType  ebpf.ProgramType
 	Programs     []PackageObjectProgram
+	Maps         []string
+	Features     []string
+	Stdlib       []string
 	Object       []byte
 }
 
 // PackageObjectProgram describes one independently loadable program in a package ELF.
 type PackageObjectProgram struct {
-	Entry       string
-	ProgramType ebpf.ProgramType
+	Entry        string
+	ProgramType  ebpf.ProgramType
+	Section      string
+	Instructions int
+}
+
+// Directives returns a sorted list of supported //ruraq:* directive names.
+func Directives() []string {
+	return []string{"export", "kfunc", "map", "section", "structopstable"}
 }
 
 func validTracepointSection(section string) bool {
@@ -4587,6 +4616,8 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 				if err != nil {
 					return nil, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, name), err)
 				}
+				singleResults := []*compileResult{result}
+				singlePrograms := []PackageObjectProgram{packageObjectProgram(name, result)}
 				pkgResult.Objects = append(pkgResult.Objects, PackageObject{
 					PackagePath:  pkg.Root.PkgPath,
 					PackageName:  pkg.Root.Name,
@@ -4594,8 +4625,11 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 					IsMainModule: isMainModule,
 					SourceFiles:  uniqueSortedPaths(append([]string(nil), result.sourceFiles...)),
 					Entry:        name,
-					ProgramType:  candidate.contract.kind,
-					Programs:     []PackageObjectProgram{{Entry: name, ProgramType: candidate.contract.kind}},
+					ProgramType:  result.program.Type,
+					Programs:     singlePrograms,
+					Maps:         packageObjectMaps(result.maps, singleResults),
+					Features:     packageObjectFeatures(singleResults, result.maps, len(singlePrograms)),
+					Stdlib:       packageObjectStdlib(singleResults),
 					Object:       object,
 				})
 				totalObjects++
@@ -4657,8 +4691,11 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 				btfTypes: result.btfTypes, btfSources: result.btfSources,
 				structOps: result.contract.structOps, slogSites: result.slogSites,
 			})
-			packagePrograms = append(packagePrograms, PackageObjectProgram{Entry: name, ProgramType: candidate.contract.kind})
+			packagePrograms = append(packagePrograms, packageObjectProgram(name, result))
 		}
+		sort.Slice(packagePrograms, func(i, j int) bool {
+			return packagePrograms[i].Entry < packagePrograms[j].Entry
+		})
 		object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, packageNeedsBTF, compiler.sourcePackagePath)
 		if err != nil {
 			return nil, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
@@ -4674,6 +4711,9 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 			IsMainModule: isMainModule,
 			SourceFiles:  uniqueSortedPaths(sourceFiles),
 			Programs:     packagePrograms,
+			Maps:         packageObjectMaps(mapSpecs, results),
+			Features:     packageObjectFeatures(results, mapSpecs, len(packagePrograms)),
+			Stdlib:       packageObjectStdlib(results),
 			Object:       object,
 		}
 		if len(packagePrograms) == 1 {
@@ -4691,6 +4731,627 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 		return nil, FormatError("ruraq: entry %q not found in the selected Go packages", entry)
 	}
 	return compiled, nil
+}
+
+func packageObjectProgram(entry string, result *compileResult) PackageObjectProgram {
+	if result == nil || result.program == nil {
+		return PackageObjectProgram{Entry: entry}
+	}
+	return PackageObjectProgram{
+		Entry:        entry,
+		ProgramType:  result.program.Type,
+		Section:      result.program.SectionName,
+		Instructions: len(result.program.Instructions),
+	}
+}
+
+func packageObjectMaps(mapSpecs map[string]*ebpf.MapSpec, results []*compileResult) []string {
+	seen := make(map[string]struct{}, len(mapSpecs))
+	for name, spec := range mapSpecs {
+		if spec == nil || strings.HasPrefix(name, ".") {
+			continue
+		}
+		seen[spec.Type.String()] = struct{}{}
+	}
+	for _, result := range results {
+		if result != nil && result.contract.structOps != nil {
+			seen[ebpf.StructOpsMap.String()] = struct{}{}
+			break
+		}
+	}
+	return sortedMapKeys(seen)
+}
+
+func packageObjectStdlib(results []*compileResult) []string {
+	seen := make(map[string]struct{})
+	for _, result := range results {
+		if result == nil {
+			continue
+		}
+		for _, pkg := range result.reachedStdlib {
+			seen[pkg] = struct{}{}
+		}
+	}
+	return sortedMapKeys(seen)
+}
+
+func packageObjectFeatures(results []*compileResult, mapSpecs map[string]*ebpf.MapSpec, programCount int) []string {
+	feats := make(map[string]struct{})
+	add := func(name string) {
+		feats[name] = struct{}{}
+	}
+	if programCount >= 2 {
+		add("multi-prog")
+	}
+	for name, spec := range mapSpecs {
+		if spec == nil {
+			continue
+		}
+		switch spec.Type {
+		case ebpf.RingBuf:
+			if !strings.HasPrefix(name, ".") {
+				add("ringbuf")
+			}
+		case ebpf.Arena:
+			add("arena")
+		case ebpf.ArrayOfMaps, ebpf.HashOfMaps:
+			add("map-in-map")
+		case ebpf.ProgramArray:
+			add("tail-call")
+		case ebpf.Queue, ebpf.Stack:
+			add("queue-stack")
+		case ebpf.StructOpsMap:
+			add("struct_ops")
+		}
+	}
+
+	hasFentry := false
+	hasFexit := false
+	for _, result := range results {
+		if result == nil {
+			continue
+		}
+		if len(result.coreRelocations) > 0 {
+			add("CO-RE")
+			for _, relo := range result.coreRelocations {
+				if relo.Kind == obj.COREFieldExists {
+					add("field-exists")
+					break
+				}
+			}
+		}
+		if len(result.slogSites) > 0 {
+			add("slog")
+		}
+		if result.hasEmbeddedData {
+			add("rodata-embed")
+		}
+		if result.hasExportedSubprograms {
+			add("freplace")
+		}
+		if result.contract.structOps != nil {
+			add("struct_ops")
+		}
+		if result.async != nil {
+			for _, site := range result.async.Sites {
+				if site == nil {
+					continue
+				}
+				switch site.Kind {
+				case mir.AsyncWorkqueueSite:
+					add("bpf_wq")
+				case mir.AsyncTimerSite:
+					add("timers")
+				}
+			}
+		}
+		if resultHasChannels(result) {
+			add("channels")
+		}
+		if resultHasKptr(result) {
+			add("kptr")
+		}
+		if result.arena != nil && len(result.arena.Functions) > 0 {
+			add("arena")
+		}
+		if result.dynamicObjects != nil {
+			if result.dynamicObjects.HasKernelSocket {
+				add("ksock")
+			}
+			if result.dynamicObjects.HasFileReader {
+				add("binary-reader")
+			}
+		}
+		if resultHasAtomicCAS(result) {
+			add("atomic-cas")
+		}
+		if result.program != nil {
+			switch result.program.Type {
+			case ebpf.StructOps:
+				add("struct_ops")
+			case ebpf.Extension:
+				add("freplace")
+			case ebpf.LWTSeg6Local:
+				add("srv6")
+			case ebpf.SkReuseport:
+				add("reuseport")
+			}
+			sec := result.program.SectionName
+			if sec == "lwt_seg6local" {
+				add("srv6")
+			}
+			if strings.HasPrefix(sec, "fmod_ret/") || strings.HasPrefix(sec, "fmod_ret.s/") {
+				add("fmod_ret")
+			}
+			if strings.HasPrefix(sec, "fentry/") || strings.HasPrefix(sec, "fentry.s/") {
+				hasFentry = true
+			}
+			if strings.HasPrefix(sec, "fexit/") || strings.HasPrefix(sec, "fexit.s/") {
+				hasFexit = true
+			}
+			if sec == "raw_tp/sys_enter" || sec == "raw_tp/sys_exit" ||
+				sec == "raw_tracepoint/sys_enter" || sec == "raw_tracepoint/sys_exit" {
+				add("raw_tp_syscalls")
+			}
+			for _, inst := range result.program.Instructions {
+				if inst.IsBuiltinCall() {
+					switch asm.BuiltinFunc(inst.Constant) {
+					case asm.FnSpinLock:
+						add("spin-lock")
+					case asm.FnTimerInit, asm.FnTimerStart:
+						add("timers")
+					case asm.FnTailCall:
+						add("tail-call")
+					case asm.FnForEachMapElem:
+						add("for-each-map")
+					case asm.FnProbeReadUser, asm.FnProbeReadKernel:
+						add("probe-read")
+					}
+				}
+			}
+			for _, kfunc := range obj.ReferencedKfuncNames(result.program.Instructions) {
+				if strings.HasPrefix(kfunc, "bpf_ksock_") {
+					add("ksock")
+				}
+				if kfunc == "bpf_dynptr_from_file" {
+					add("binary-reader")
+				}
+			}
+		}
+	}
+	if hasFentry && hasFexit {
+		add("fentry-fexit")
+	}
+	return sortedMapKeys(feats)
+}
+
+func resultHasChannels(result *compileResult) bool {
+	if result == nil {
+		return false
+	}
+	if result.channels != nil && (len(result.channels.ByGlobal) > 0 || len(result.channels.ByLocalIR) > 0) {
+		return true
+	}
+	if result.moduleIR != nil {
+		for _, global := range result.moduleIR.Globals {
+			if global == nil {
+				continue
+			}
+			typ := global.Type
+			if typ == nil && global.Object != nil {
+				typ = global.Object.Type()
+			}
+			if typ == nil {
+				continue
+			}
+			typ = types.Unalias(typ)
+			if ptr, ok := typ.(*types.Pointer); ok {
+				typ = types.Unalias(ptr.Elem())
+			}
+			if _, isChan := typ.Underlying().(*types.Chan); isChan {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resultHasKptr(result *compileResult) bool {
+	if result == nil {
+		return false
+	}
+	for _, res := range result.mapResources {
+		if res.HasKptr || res.IsGlobalKptr {
+			return true
+		}
+	}
+	if result.dynamicObjects != nil {
+		if result.dynamicObjects.HasTaskOwnership {
+			return true
+		}
+		for _, fnPlan := range result.dynamicObjects.FunctionIRs {
+			if fnPlan == nil {
+				continue
+			}
+			for _, op := range fnPlan.CallsIR {
+				switch op.Kind {
+				case mir.DynamicObjectAllocate,
+					mir.DynamicObjectRelease,
+					mir.DynamicObjectKptrAcquire,
+					mir.DynamicObjectKptrSwap,
+					mir.DynamicObjectKptrStore,
+					mir.DynamicObjectKptrSet,
+					mir.DynamicObjectKptrClear:
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func resultHasAtomicCAS(result *compileResult) bool {
+	if result == nil || result.moduleIR == nil {
+		return false
+	}
+	for _, fn := range result.moduleIR.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Call == nil {
+					continue
+				}
+				var objFunc *types.Func
+				if inst.Call.StaticExt != nil {
+					objFunc = inst.Call.StaticExt.Object
+				} else if inst.Call.StaticCallee != nil {
+					objFunc = inst.Call.StaticCallee.Object
+				}
+				if op, ok := syncAtomicOperationObject(objFunc); ok && (op == "CompareAndSwap" || op == "And") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasUsedEmbeddedGlobals(globals *globalLayout, packageSources sourcePackageMap) bool {
+	if globals == nil {
+		return false
+	}
+	if len(globals.RodataEmbedFSIR) > 0 {
+		return true
+	}
+	if len(globals.UsedIR) == 0 {
+		return false
+	}
+	embedCache := make(map[*types.Package]map[*types.Var]loader.EmbedVarPlan)
+	for global, used := range globals.UsedIR {
+		if !used || global == nil || global.Object == nil || global.Object.Pkg() == nil {
+			continue
+		}
+		pkg := global.Object.Pkg()
+		plans, cached := embedCache[pkg]
+		if !cached {
+			if src := packageSources[pkg]; src != nil && len(src.Syntax) > 0 && src.Fset != nil && src.TypesInfo != nil {
+				plans, _ = loader.ParsePackageEmbeds(src.Syntax, src.Fset, src.TypesInfo)
+			}
+			embedCache[pkg] = plans
+		}
+		if _, ok := plans[global.Object]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func collectPreInlineStdlib(module *ModuleIR) map[string]struct{} {
+	pkgs := make(map[string]struct{})
+	if module == nil {
+		return pkgs
+	}
+	entryPkg, entryMod := moduleEntryIdentity(module)
+	add := func(pkgPath string) {
+		if isPublicStdlibPackage(pkgPath, entryPkg, entryMod) {
+			pkgs[pkgPath] = struct{}{}
+		}
+	}
+	for _, fn := range module.Functions {
+		if fn == nil || fn == module.Entry {
+			continue
+		}
+		if fn.Source != nil && fn.Source.ModulePath != "" {
+			continue
+		}
+		addFunctionIRStdlib(fn, add)
+	}
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, val := range fn.Values {
+			if val == nil {
+				continue
+			}
+			if val.Kind == mir.ValGlobal && val.Global != nil {
+				add(val.Global.PkgPath)
+			}
+		}
+	}
+	return pkgs
+}
+
+func collectCompileResultStdlib(
+	preInline map[string]struct{},
+	module *ModuleIR,
+	resources map[string]mapResource,
+	globals *globalLayout,
+	async *asyncCompilation,
+	dynamicObjects *dynamicObjectCompilation,
+	slogSites []SlogSite,
+	instructions asm.Instructions,
+) []string {
+	pkgs := make(map[string]struct{}, len(preInline))
+	for pkg := range preInline {
+		pkgs[pkg] = struct{}{}
+	}
+	entryPkg, entryMod := moduleEntryIdentity(module)
+	add := func(pkgPath string) {
+		if isPublicStdlibPackage(pkgPath, entryPkg, entryMod) {
+			pkgs[pkgPath] = struct{}{}
+		}
+	}
+	seenTypes := make(map[types.Type]bool)
+	if module != nil {
+		for _, fn := range module.Functions {
+			if fn == nil {
+				continue
+			}
+			if fn != module.Entry && (fn.Source == nil || fn.Source.ModulePath == "") {
+				addFunctionIRStdlib(fn, add)
+			}
+			for _, blk := range fn.Blocks {
+				if blk == nil {
+					continue
+				}
+				for _, inst := range blk.Instructions {
+					if inst == nil || inst.Call == nil {
+						continue
+					}
+					addCallCommonStdlib(inst.Call, add)
+				}
+			}
+			isUserFunc := fn.PkgPath == entryPkg || (entryMod != "" && (fn.PkgPath == entryMod || strings.HasPrefix(fn.PkgPath, entryMod+"/")))
+			for _, val := range fn.Values {
+				if val == nil {
+					continue
+				}
+				switch val.Kind {
+				case mir.ValGlobal:
+					if val.Global != nil {
+						add(val.Global.PkgPath)
+					}
+				case mir.ValFunc:
+					if val.Callee != nil {
+						addFunctionIRStdlib(val.Callee, add)
+					}
+					if val.ExtFunc != nil {
+						addExternalFuncStdlib(val.ExtFunc, add)
+					}
+				}
+				if isUserFunc && val.Type != nil {
+					collectStdlibNamedType(val.Type, entryPkg, entryMod, add, seenTypes)
+				}
+			}
+		}
+		for _, global := range module.Globals {
+			if global == nil {
+				continue
+			}
+			add(global.PkgPath)
+			collectStdlibNamedType(global.Type, entryPkg, entryMod, add, seenTypes)
+		}
+	}
+	for _, res := range resources {
+		collectStdlibNamedType(res.KeyType, entryPkg, entryMod, add, seenTypes)
+		collectStdlibNamedType(res.ValueType, entryPkg, entryMod, add, seenTypes)
+		collectStdlibNamedType(res.EventType, entryPkg, entryMod, add, seenTypes)
+	}
+	if globals != nil {
+		for global, used := range globals.UsedIR {
+			if !used || global == nil {
+				continue
+			}
+			add(global.PkgPath)
+			collectStdlibNamedType(global.Type, entryPkg, entryMod, add, seenTypes)
+		}
+	}
+	if len(slogSites) > 0 {
+		add("log/slog")
+	}
+	if async != nil {
+		for _, site := range async.Sites {
+			if site != nil && site.Kind == mir.AsyncTimerSite {
+				add("time")
+				break
+			}
+		}
+	}
+	if dynamicObjects != nil && dynamicObjects.HasKernelSocket {
+		add("net")
+	}
+	for _, inst := range instructions {
+		if !inst.IsBuiltinCall() {
+			continue
+		}
+		switch asm.BuiltinFunc(inst.Constant) {
+		case asm.FnSpinLock:
+			add("sync")
+		case asm.FnTimerInit, asm.FnTimerStart:
+			add("time")
+		}
+	}
+	return sortedMapKeys(pkgs)
+}
+
+func moduleEntryIdentity(module *ModuleIR) (entryPkg, entryMod string) {
+	if module == nil || module.Entry == nil {
+		return "", ""
+	}
+	entryPkg = module.Entry.PkgPath
+	if module.Entry.Source != nil {
+		entryMod = module.Entry.Source.ModulePath
+	}
+	return entryPkg, entryMod
+}
+
+func addFunctionIRStdlib(fn *FunctionIR, add func(string)) {
+	if fn == nil {
+		return
+	}
+	add(fn.PkgPath)
+	if fn.Object != nil && fn.Object.Pkg() != nil {
+		add(fn.Object.Pkg().Path())
+	}
+	if fn.Origin != nil {
+		add(fn.Origin.PkgPath)
+	}
+	if fn.OriginExt != nil {
+		addExternalFuncStdlib(fn.OriginExt, add)
+	}
+}
+
+func addExternalFuncStdlib(ext *ExternalFunc, add func(string)) {
+	if ext == nil {
+		return
+	}
+	add(ext.PkgPath)
+	if ext.Object != nil && ext.Object.Pkg() != nil {
+		add(ext.Object.Pkg().Path())
+	}
+	if ext.Origin != nil {
+		add(ext.Origin.PkgPath)
+		if ext.Origin.Object != nil && ext.Origin.Object.Pkg() != nil {
+			add(ext.Origin.Object.Pkg().Path())
+		}
+	}
+}
+
+func addCallCommonStdlib(call *CallCommonIR, add func(string)) {
+	if call == nil {
+		return
+	}
+	if call.StaticCallee != nil {
+		addFunctionIRStdlib(call.StaticCallee, add)
+	}
+	if call.StaticExt != nil {
+		addExternalFuncStdlib(call.StaticExt, add)
+	}
+	for _, target := range call.StaticTargets {
+		addFunctionIRStdlib(target, add)
+	}
+	for _, ext := range call.ExternalTargets {
+		addExternalFuncStdlib(ext, add)
+	}
+	if call.Method != nil {
+		if call.Method.Pkg() != nil {
+			add(call.Method.Pkg().Path())
+		}
+		if sig, ok := call.Method.Type().(*types.Signature); ok && sig.Recv() != nil {
+			recv := types.Unalias(sig.Recv().Type())
+			if ptr, ok := recv.(*types.Pointer); ok {
+				recv = types.Unalias(ptr.Elem())
+			}
+			if named, ok := recv.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
+				add(named.Obj().Pkg().Path())
+			}
+		}
+	}
+}
+
+func collectStdlibNamedType(typ types.Type, entryPkg, entryMod string, add func(string), seen map[types.Type]bool) {
+	if typ == nil || seen[typ] {
+		return
+	}
+	seen[typ] = true
+	typ = types.Unalias(typ)
+	switch t := typ.(type) {
+	case *types.Named:
+		if typeObj := t.Obj(); typeObj != nil && typeObj.Pkg() != nil {
+			pkgPath := typeObj.Pkg().Path()
+			if isPublicStdlibPackage(pkgPath, entryPkg, entryMod) {
+				add(pkgPath)
+				return
+			}
+			if pkgPath == entryPkg || (entryMod != "" && (pkgPath == entryMod || strings.HasPrefix(pkgPath, entryMod+"/"))) {
+				collectStdlibNamedType(t.Underlying(), entryPkg, entryMod, add, seen)
+			}
+		}
+	case *types.Pointer:
+		collectStdlibNamedType(t.Elem(), entryPkg, entryMod, add, seen)
+	case *types.Slice:
+		collectStdlibNamedType(t.Elem(), entryPkg, entryMod, add, seen)
+	case *types.Array:
+		collectStdlibNamedType(t.Elem(), entryPkg, entryMod, add, seen)
+	case *types.Map:
+		collectStdlibNamedType(t.Key(), entryPkg, entryMod, add, seen)
+		collectStdlibNamedType(t.Elem(), entryPkg, entryMod, add, seen)
+	case *types.Chan:
+		collectStdlibNamedType(t.Elem(), entryPkg, entryMod, add, seen)
+	case *types.Struct:
+		for i := range t.NumFields() {
+			collectStdlibNamedType(t.Field(i).Type(), entryPkg, entryMod, add, seen)
+		}
+	}
+}
+
+func isPublicStdlibPackage(pkgPath, entryPkg, entryMod string) bool {
+	if pkgPath == "" || pkgPath == entryPkg || pkgPath == "main" || pkgPath == "command-line-arguments" || pkgPath == "unsafe" || pkgPath == "C" {
+		return false
+	}
+	if pkgPath[0] < 'a' || pkgPath[0] > 'z' {
+		return false
+	}
+	if entryMod != "" && (pkgPath == entryMod || strings.HasPrefix(pkgPath, entryMod+"/")) {
+		return false
+	}
+	first := pkgPath
+	if slash := strings.IndexByte(first, '/'); slash >= 0 {
+		first = first[:slash]
+	}
+	if strings.ContainsRune(first, '.') {
+		return false
+	}
+	for i := range len(pkgPath) {
+		c := pkgPath[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	if pkgPath == "internal" || strings.HasPrefix(pkgPath, "internal/") ||
+		strings.Contains(pkgPath, "/internal/") || strings.HasSuffix(pkgPath, "/internal") ||
+		strings.HasPrefix(pkgPath, "vendor/") {
+		return false
+	}
+	return true
+}
+
+func sortedMapKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func validateStructOpsTableSelection(pkg *sourcePackage, candidates []packageEntry, entry string, split bool, sourcePackagePath string) error {

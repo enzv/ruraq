@@ -5,9 +5,9 @@
 //
 // eBPF programs have a 512-byte stack, far too small for a multi-kilobyte
 // sketch matrix. Pairing [ruraq.Arena] (BPF_MAP_TYPE_ARENA), linear task
-// ownership, and [atomic.Pointer] (BTF task_struct kptr via bpf_task_acquire
-// and bpf_kptr_xchg) lets a sleepable [ruraq.Syscall] program aggregate a
-// flow batch into a 4x256 Count-Min Sketch and record the winning
+// ownership, and [sync/atomic.Pointer] (BTF task_struct kptr via
+// bpf_task_acquire and bpf_kptr_xchg) lets a sleepable [ruraq.Syscall] program
+// aggregate a flow batch into a 4x256 Count-Min Sketch and record the winning
 // heavy-hitter report without leaks.
 //
 // # Declaring the Arena, flow batch, and kptr slot

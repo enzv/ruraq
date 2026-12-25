@@ -27880,3 +27880,381 @@ func TestCompileSockOptBytesAndSetBytes(t *testing.T) {
 		t.Fatalf("compiled CgroupSetSockOptBytes program = %#v, want non-empty instructions", prog)
 	}
 }
+
+func TestPackageObjectMetadata(t *testing.T) {
+	t.Run("Directives", func(t *testing.T) {
+		got := Directives()
+		want := []string{"export", "kfunc", "map", "section", "structopstable"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("Directives() = %v, want %v", got, want)
+		}
+		got[0] = "mutated"
+		if again := Directives(); !slices.Equal(again, want) {
+			t.Fatalf("Directives() after caller mutation = %v, want %v", again, want)
+		}
+	})
+
+	t.Run("UserspaceImportsExcludedAndSplitParity", func(t *testing.T) {
+		repoRoot, err := filepath.Abs("..")
+		if err != nil {
+			t.Fatalf("resolve repo root: %v", err)
+		}
+		dir := t.TempDir()
+		rawMod, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+		if err != nil {
+			t.Fatalf("read go.mod: %v", err)
+		}
+		var modOut strings.Builder
+		for _, line := range strings.Split(string(rawMod), "\n") {
+			trimmed := strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(trimmed, "module "):
+				modOut.WriteString("module example.com/metatest\n")
+			case strings.HasPrefix(trimmed, "tool "):
+				continue
+			default:
+				modOut.WriteString(line)
+				modOut.WriteByte('\n')
+			}
+		}
+		modOut.WriteString("\nrequire ruraq.dev v0.0.0\n")
+		fmt.Fprintf(&modOut, "replace ruraq.dev => %s\n", filepath.ToSlash(repoRoot))
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modOut.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if sumBytes, err := os.ReadFile(filepath.Join(repoRoot, "go.sum")); err == nil {
+			if err := os.WriteFile(filepath.Join(dir, "go.sum"), sumBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mainSrc := `package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Println(ctx.Err(), os.Args)
+}
+`
+		bpfSrc := `package main
+
+import (
+	"encoding/binary"
+	"math/bits"
+	"sync/atomic"
+	"time"
+
+	"ruraq.dev"
+)
+
+var (
+	seen = make(map[uint32]time.Time, 64)
+	//ruraq:map percpu
+	counts [4]uint64
+	gate   atomic.Uint32
+)
+
+func EntryB(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Pass
+	}
+	n := uint32(bits.OnesCount8(pkt[0])) & 3
+	counts[n]++
+	return ruraq.Pass
+}
+
+func EntryA(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Pass
+	}
+	key := binary.BigEndian.Uint32(pkt[:4])
+	if gate.CompareAndSwap(0, 1) {
+		seen[key] = time.Now()
+	}
+	return ruraq.Pass
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bpf.go"), []byte(bpfSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		opts := &Options{License: "GPL", EnableBTF: true, EnableCORE: true}
+		groupedPkgs, err := newCompiler().CompilePackages(dir, []string{"."}, "", false, opts)
+		if err != nil {
+			t.Fatalf("CompilePackages(split=false): %v", err)
+		}
+		if len(groupedPkgs) != 1 || len(groupedPkgs[0].Objects) != 1 {
+			t.Fatalf("grouped objects = %d, want 1", len(groupedPkgs))
+		}
+		obj := groupedPkgs[0].Objects[0]
+
+		if len(obj.Programs) != 2 {
+			t.Fatalf("Programs = %+v, want 2 entries", obj.Programs)
+		}
+		if obj.Programs[0].Entry != "EntryA" || obj.Programs[1].Entry != "EntryB" {
+			t.Fatalf("Programs not sorted by Entry: %+v", obj.Programs)
+		}
+		for _, p := range obj.Programs {
+			if p.ProgramType != ebpf.XDP || p.Section != "xdp" || p.Instructions <= 0 {
+				t.Errorf("unexpected Program metadata: %+v", p)
+			}
+		}
+		wantMaps := []string{"Hash", "PerCPUArray"}
+		if !slices.Equal(obj.Maps, wantMaps) {
+			t.Errorf("Maps = %v, want %v", obj.Maps, wantMaps)
+		}
+		if !slices.Contains(obj.Features, "atomic-cas") || !slices.Contains(obj.Features, "multi-prog") {
+			t.Errorf("Features = %v, want atomic-cas and multi-prog", obj.Features)
+		}
+		for _, wantPkg := range []string{"encoding/binary", "math/bits", "sync/atomic", "time"} {
+			if !slices.Contains(obj.Stdlib, wantPkg) {
+				t.Errorf("Stdlib = %v, missing %q", obj.Stdlib, wantPkg)
+			}
+		}
+		for _, forbidden := range []string{"context", "flag", "fmt", "os", "os/signal", "syscall"} {
+			if slices.Contains(obj.Stdlib, forbidden) {
+				t.Errorf("Stdlib = %v, must not include userspace-only package %q", obj.Stdlib, forbidden)
+			}
+		}
+
+		// Verify split == true populates all 4 fields per entry accurately.
+		splitPkgs, err := newCompiler().CompilePackages(dir, []string{"."}, "", true, opts)
+		if err != nil {
+			t.Fatalf("CompilePackages(split=true): %v", err)
+		}
+		if len(splitPkgs) != 1 || len(splitPkgs[0].Objects) != 2 {
+			t.Fatalf("split objects = %d, want 2", len(splitPkgs[0].Objects))
+		}
+		byEntry := make(map[string]PackageObject, 2)
+		for _, splitObj := range splitPkgs[0].Objects {
+			byEntry[splitObj.Entry] = splitObj
+		}
+		objA := byEntry["EntryA"]
+		if len(objA.Programs) != 1 || objA.Programs[0].Entry != "EntryA" || objA.Programs[0].Section != "xdp" || objA.Programs[0].Instructions <= 0 {
+			t.Errorf("split EntryA Programs = %+v", objA.Programs)
+		}
+		if !slices.Equal(objA.Maps, []string{"Hash"}) {
+			t.Errorf("split EntryA Maps = %v, want [Hash]", objA.Maps)
+		}
+		if !slices.Contains(objA.Features, "atomic-cas") || slices.Contains(objA.Features, "multi-prog") {
+			t.Errorf("split EntryA Features = %v, want atomic-cas and no multi-prog", objA.Features)
+		}
+		for _, wantPkg := range []string{"encoding/binary", "sync/atomic", "time"} {
+			if !slices.Contains(objA.Stdlib, wantPkg) {
+				t.Errorf("split EntryA Stdlib = %v, missing %q", objA.Stdlib, wantPkg)
+			}
+		}
+		if slices.Contains(objA.Stdlib, "math/bits") {
+			t.Errorf("split EntryA Stdlib = %v, should not include EntryB's math/bits", objA.Stdlib)
+		}
+
+		objB := byEntry["EntryB"]
+		if len(objB.Programs) != 1 || objB.Programs[0].Entry != "EntryB" || objB.Programs[0].Section != "xdp" || objB.Programs[0].Instructions <= 0 {
+			t.Errorf("split EntryB Programs = %+v", objB.Programs)
+		}
+		if !slices.Equal(objB.Maps, []string{"PerCPUArray"}) {
+			t.Errorf("split EntryB Maps = %v, want [PerCPUArray]", objB.Maps)
+		}
+		if slices.Contains(objB.Features, "atomic-cas") || slices.Contains(objB.Features, "multi-prog") {
+			t.Errorf("split EntryB Features = %v, should not include atomic-cas or multi-prog", objB.Features)
+		}
+		if !slices.Contains(objB.Stdlib, "math/bits") {
+			t.Errorf("split EntryB Stdlib = %v, missing math/bits", objB.Stdlib)
+		}
+	})
+
+	t.Run("All16Examples", func(t *testing.T) {
+		examplesDir := filepath.Join("..", "examples")
+		entries, err := os.ReadDir(examplesDir)
+		if err != nil {
+			t.Fatalf("read examples dir: %v", err)
+		}
+		var verbs []string
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				verbs = append(verbs, e.Name())
+			}
+		}
+		sort.Strings(verbs)
+		if len(verbs) != 16 {
+			t.Fatalf("found %d example directories (%v), want 16", len(verbs), verbs)
+		}
+
+		orthoMatrix := make(map[string]map[string]bool, len(verbs))
+		for _, verb := range verbs {
+			dir := filepath.Join(examplesDir, verb)
+			objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
+				License:    "GPL",
+				EnableBTF:  true,
+				EnableCORE: true,
+			})
+			if err != nil {
+				t.Fatalf("CompilePackageELFs(examples/%s): %v", verb, err)
+			}
+			pluginDir := filepath.Join(dir, "plugin")
+			if info, statErr := os.Stat(pluginDir); statErr == nil && info.IsDir() && len(objs) > 0 {
+				baseBTF, btfErr := btf.LoadSpecFromReader(bytes.NewReader(objs[0].Object))
+				if btfErr != nil {
+					t.Fatalf("load base BTF for examples/%s/plugin: %v", verb, btfErr)
+				}
+				pluginObjs, plugErr := CompilePackageELFs(pluginDir, []string{"."}, "", &Options{
+					License:    "GPL",
+					EnableBTF:  true,
+					EnableCORE: true,
+					KernelBTF:  baseBTF,
+				})
+				if plugErr != nil {
+					t.Fatalf("CompilePackageELFs(examples/%s/plugin): %v", verb, plugErr)
+				}
+				objs = append(objs, pluginObjs...)
+			}
+
+			ortho := make(map[string]bool)
+			var allProgs []PackageObjectProgram
+			allMaps := make(map[string]bool)
+			allFeats := make(map[string]bool)
+			allStdlib := make(map[string]bool)
+
+			for _, obj := range objs {
+				// Cross-check Programs and Maps directly against the emitted ELF.
+				spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj.Object))
+				if err != nil {
+					t.Fatalf("examples/%s: parse ELF: %v", verb, err)
+				}
+				if len(obj.Programs) != len(spec.Programs) {
+					t.Errorf("examples/%s: len(Programs) = %d, ELF has %d", verb, len(obj.Programs), len(spec.Programs))
+				}
+				for i, p := range obj.Programs {
+					if i > 0 && obj.Programs[i-1].Entry >= p.Entry {
+						t.Errorf("examples/%s: Programs not sorted: %+v", verb, obj.Programs)
+					}
+					elfProg := spec.Programs[p.Entry]
+					if elfProg == nil {
+						t.Errorf("examples/%s: program %q missing from ELF", verb, p.Entry)
+						continue
+					}
+					if p.ProgramType != elfProg.Type || p.Section != elfProg.SectionName || p.Instructions != len(elfProg.Instructions) {
+						t.Errorf("examples/%s.%s: metadata (%v, %q, %d) != ELF (%v, %q, %d)",
+							verb, p.Entry, p.ProgramType, p.Section, p.Instructions,
+							elfProg.Type, elfProg.SectionName, len(elfProg.Instructions))
+					}
+					ortho["prog:"+p.ProgramType.String()] = true
+					allProgs = append(allProgs, p)
+				}
+
+				elfMapSet := make(map[string]bool)
+				for name, m := range spec.Maps {
+					if strings.HasPrefix(name, ".") {
+						continue
+					}
+					elfMapSet[m.Type.String()] = true
+				}
+				var wantMaps []string
+				for m := range elfMapSet {
+					wantMaps = append(wantMaps, m)
+				}
+				sort.Strings(wantMaps)
+				if !slices.Equal(obj.Maps, wantMaps) {
+					t.Errorf("examples/%s: Maps = %v, ELF non-internal maps = %v", verb, obj.Maps, wantMaps)
+				}
+				for _, m := range obj.Maps {
+					ortho["map:"+m] = true
+					allMaps[m] = true
+				}
+				if !slices.IsSorted(obj.Features) {
+					t.Errorf("examples/%s: Features not sorted: %v", verb, obj.Features)
+				}
+				for _, f := range obj.Features {
+					ortho["feat:"+f] = true
+					allFeats[f] = true
+				}
+				if !slices.IsSorted(obj.Stdlib) {
+					t.Errorf("examples/%s: Stdlib not sorted: %v", verb, obj.Stdlib)
+				}
+				for _, pkg := range obj.Stdlib {
+					if pkg == "" || pkg[0] < 'a' || pkg[0] > 'z' || strings.Contains(pkg, "internal") || strings.Contains(strings.Split(pkg, "/")[0], ".") {
+						t.Errorf("examples/%s: invalid Stdlib entry %q", verb, pkg)
+					}
+					for _, userspaceOnly := range []string{"fmt", "flag", "os/signal", "testing"} {
+						if pkg == userspaceOnly {
+							t.Errorf("examples/%s: Stdlib includes userspace-only package %q", verb, pkg)
+						}
+					}
+					ortho["stdlib:"+pkg] = true
+					allStdlib[pkg] = true
+				}
+			}
+			orthoMatrix[verb] = ortho
+			t.Logf("examples/%-8s progs=%d maps=%v features=%v stdlib=%v",
+				verb, len(allProgs), sortedKeys(allMaps), sortedKeys(allFeats), sortedKeys(allStdlib))
+
+			wantFeaturesByExample := map[string][]string{
+				"audit":    {"channels", "multi-prog", "queue-stack", "raw_tp_syscalls"},
+				"enforce":  {"binary-reader", "channels", "multi-prog", "ringbuf"},
+				"extend":   {"fmod_ret", "freplace", "multi-prog", "rodata-embed", "tail-call"},
+				"forward":  {"multi-prog", "reuseport", "srv6"},
+				"measure":  {"atomic-cas", "multi-prog"},
+				"offload":  {"atomic-cas", "bpf_wq", "channels", "slog", "timers"},
+				"redirect": {"multi-prog", "slog"},
+				"rewrite":  {"map-in-map", "multi-prog"},
+				"schedule": {"CO-RE", "multi-prog", "struct_ops"},
+				"share":    {"arena", "kptr", "multi-prog"},
+				"steer":    {"atomic-cas", "multi-prog", "spin-lock"},
+				"trace":    {"CO-RE", "fentry-fexit", "field-exists", "multi-prog"},
+			}
+			for _, wantFeat := range wantFeaturesByExample[verb] {
+				if !allFeats[wantFeat] {
+					t.Errorf("examples/%s: missing expected feature %q (got %v)", verb, wantFeat, sortedKeys(allFeats))
+				}
+			}
+		}
+
+		// Verify orthogonality across all 16 examples.
+		for _, verb := range verbs {
+			own := orthoMatrix[verb]
+			others := make(map[string]bool)
+			for _, other := range verbs {
+				if other == verb {
+					continue
+				}
+				for k := range orthoMatrix[other] {
+					others[k] = true
+				}
+			}
+			hasUnique := false
+			for k := range own {
+				if !others[k] {
+					hasUnique = true
+					break
+				}
+			}
+			if !hasUnique {
+				t.Errorf("examples/%s is not orthogonal against other examples (features=%v)", verb, sortedKeys(own))
+			}
+		}
+	})
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

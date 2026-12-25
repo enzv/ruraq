@@ -5,7 +5,7 @@
 //
 // Building a continuous profiler in pure Go unites [ruraq.PerfEvent] stack
 // unwinding via [runtime.Callers], probabilistic event gating with
-// [rand.UintN], [ruraq.Tracepoint] scheduler-switch latency tracking with
+// [math/rand/v2.UintN], [ruraq.Tracepoint] scheduler-switch latency tracking with
 // [time.Now], and [ruraq.TaskIter] process command inventory inside a single
 // compiled ELF object.
 //
@@ -28,8 +28,8 @@
 //
 // # Sampling, unwinding stacks, measuring off-CPU intervals, and walking tasks
 //
-// shouldSample gates event recording with math/rand/v2 ([rand.UintN]), lowering
-// to bpf_get_prandom_u32 so rates above 1 probabilistically skip stack
+// shouldSample gates event recording with math/rand/v2 ([math/rand/v2.UintN]),
+// lowering to bpf_get_prandom_u32 so rates above 1 probabilistically skip stack
 // unwinding and per-CPU map writes. SampleCPU unwinds up to 16 kernel frames
 // with runtime.Callers, folds them deterministically with hash/fnv, and adds
 // pe.SamplePeriod() to onCPU. CaptureSwitch measures elapsed nanoseconds

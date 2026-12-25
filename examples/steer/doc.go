@@ -12,7 +12,7 @@
 // [ruraq.Netfilter] (Linux 6.4+) with variable-offset
 // [ruraq.Netfilter.ReadAt], [ruraq.SocketLookup], a [sync.Mutex] compiled to
 // bpf_spin_lock inside a native map[K]*V hash map, and a package-level
-// [atomic.Uint32] bitmask updated via CompareAndSwap (BPF_CMPXCHG) and And
+// [sync/atomic.Uint32] bitmask updated via CompareAndSwap (BPF_CMPXCHG) and And
 // (BPF_FETCH|BPF_AND).
 //
 // # Spin-lock protected token bucket vs. lock-free atomic flags
@@ -23,8 +23,8 @@
 // when multiple fields must remain mutually consistent and keep the critical
 // section free of map or helper calls.
 //
-// In contrast, steerFlags is a single-word [atomic.Uint32] in .bss tracking
-// coarse breaker and hook status bits outside the spin lock. Use sync/atomic
+// In contrast, steerFlags is a single-word [sync/atomic.Uint32] in .bss
+// tracking coarse breaker and hook status bits outside the spin lock. Use sync/atomic
 // for independent single-word flags or counters where lock-free
 // CompareAndSwap and bitwise And avoid lock contention across CPUs.
 //
