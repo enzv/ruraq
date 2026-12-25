@@ -407,7 +407,9 @@ Implementation restriction: because some loaders strip this reserved offset when
 
 ### Global variables and initialization {#Global_variables_and_initialization}
 
-Package-level mutable globals are supported for booleans, integers, fixed arrays, and fixed structs composed of those scalar types. Initializers may reference compile-time constants, earlier scalar package values, and fixed composite literals. Immutable initialized scalars, fixed arrays, strings, and `//go:embed` data are placed in `.rodata`; configure exported `.rodata` scalars by Go variable name with `CollectionSpec.Variables[name].Set(value)` before loading the collection. BTF describes these sections for userspace inspection and load-time constant rewriting.
+Package-level mutable globals are supported for booleans, integers, fixed arrays, and fixed structs composed of those scalar types. Initializers may reference compile-time constants, earlier scalar package values, and fixed composite literals. Immutable initialized scalars, fixed arrays, strings, and `//go:embed` data are placed in `.rodata`.
+
+Visibility distinguishes compile-time constants from load-time configuration in `.rodata`: `const` declarations and unexported package-level `var`s (as well as variables in imported packages) remain eligible for compile-time constant folding and dead-branch pruning. Exported package-level `var`s in the compiled root package placed in `.rodata` are never constant-folded; lowering preserves load-time `.rodata` reads (`BPF_PSEUDO_MAP_VALUE`) with `BTF_KIND_VAR` (`GlobalVar`) linkage so external BPF loaders (`libbpf`, `aya`, `bpftool`, and `cilium/ebpf` via `CollectionSpec.Variables[name].Set(value)`) can override values before `BPF_PROG_LOAD`. BTF describes these sections for userspace inspection and load-time constant rewriting.
 
 Direct reads and writes lower to compiler-generated `.data` maps (nonzero initial bytes) and `.bss` maps (zero-initialized bytes). Package-level `sync/atomic` values lower to BPF atomic operations. Pure `init` bodies (including bounded `for`/`range` loops, `switch`, lookup tables, and pure local helpers) and `sync.OnceValue` / `sync.OnceValues` initializers are evaluated at compile time and frozen into `.rodata`, `.data`, or `.bss`; Go initialization code never runs in the kernel.
 
@@ -417,7 +419,7 @@ Implementation restriction: mutable pointers, strings, floating-point globals, a
 
 Package-level ruraq resource values become ELF map definitions. Their Go types determine key and value layouts, while `make` capacities and resource kinds determine map metadata. The compiler specializes map operations and rejects dynamic resource identity or operations unsupported by the selected kernel map type.
 
-Persistent resources use native Go 1.27 maps, arrays, slices, and channels at package scope. Capacity comes exclusively from Go syntax (`make(..., N)` or `[N]T`), and the closed `//ruraq:map` directive allowlist `{lru, percpu, queue, perf, bloom}` selects kernel map variants where Go syntax alone is ambiguous:
+Persistent resources use native Go 1.27 maps, arrays, slices, and channels at package scope. Capacity comes exclusively from Go syntax (`make(..., N)` or `[N]T`), and the closed `//ruraq:map` directive allowlist `{lru, percpu, queue, perf, bloom}` selects kernel map variants where Go syntax alone is ambiguous. The orthogonal `pin` modifier (`//ruraq:map pin`, or combined with a variant such as `//ruraq:map lru, pin`) emits `pinning = LIBBPF_PIN_BY_NAME` (`PinByName`) in the `.maps` BTF descriptor so external loaders and split objects can pin and share maps by name:
 
 | Go declaration | Kernel map type | Notes |
 | --- | --- | --- |
@@ -635,13 +637,16 @@ Every compiled program must satisfy the compiler budgets before object emission.
 
 ### ELF sections and relocations {#ELF_sections_and_relocations}
 
-`ruraq build` and [`ruraq.Compile`](https://pkg.go.dev/ruraq.dev/#Compile) emit 64-bit little-endian relocatable BPF ELF objects consumed by `cilium/ebpf` and other BPF loaders. Emission does not claim that a kernel has accepted or executed the program. Each entry keeps its own ELF function symbol and program section, while helper subprograms remain namespaced per entry. Package-level maps and `.data`/`.bss` globals used by multiple entries are emitted once in deterministic declaration order.
+`ruraq build` and [`ruraq.Compile`](https://pkg.go.dev/ruraq.dev/#Compile) emit 64-bit little-endian relocatable BPF ELF objects consumed by `cilium/ebpf`, `libbpf`, `aya`, `bpftool`, and other BPF loaders. Emission does not claim that a kernel has accepted or executed the program. Each entry keeps its own ELF function symbol and program section, while helper subprograms remain namespaced per entry. Package-level maps and `.data`/`.bss` globals used by multiple entries are emitted once in deterministic declaration order.
+
+Packages containing only `//ruraq:export` functions (without a BPF program entry) compile under `ruraq build -elf-only` (and `-split`) to `.text` library objects suitable for static linking with `bpftool gen object` or `freplace` attachment. In `.symtab`, `STB_LOCAL` entries (including `STT_SECTION` symbols and private helper `STT_FUNC` symbols with `BTF_FUNC_STATIC` linkage) are partitioned ahead of all `STB_GLOBAL` entries (entry functions, `//ruraq:export` symbols with `BTF_FUNC_GLOBAL` linkage, maps, global variables, and kfunc externs), with `sh_info` set to the first `STB_GLOBAL` symbol index and `st_size > 0` on every emitted function symbol.
 
 The object uses these ELF sections:
 
 | Section | Contents |
 | --- | --- |
 | `xdp`, `classifier`, `raw_tp/...` | Entry bytecode and reachable subprograms |
+| `.text` | Entryless `//ruraq:export` library functions and private helpers |
 | `.maps` | Static map definitions |
 | `.struct_ops.link` | `struct_ops` callback maps |
 | `.data`, `.rodata`, `.bss` | Package globals (initialized, read-only, zero) |
@@ -662,9 +667,11 @@ Generating `ebpf-go` loading scaffolding does not by itself define a cross-domai
 
 Types containing Go pointers, slices, strings, maps, channels, interfaces, or kptr slots ([`atomic.Pointer`](https://pkg.go.dev/sync/atomic/#Pointer)) are not binary-interchangeable userspace values, though they remain valid inside compiled BPF programs wherever permitted by this specification. [`netip.AddrPort`](https://pkg.go.dev/net/netip/#AddrPort) and `error` use private compiler representations and are not portable map values; userspace configuration maps must use explicit fixed-width pointer-free structs.
 
+For external BPF ABI boundaries (pinned maps declared with `//ruraq:map pin` or `//ruraq:map ..., pin`, `//ruraq:export` parameters, and exported root package struct `var`s), `go vet -vettool` diagnoses Go runtime descriptor fields (strings, slices, interfaces, channels, maps, and function values) and struct layouts whose Go size or field offsets diverge from C ABI alignment unless the struct embeds `_ structs.HostLayout`.
+
 ### BTF and CO-RE {#BTF_and_CO_RE}
 
-BTF generation describes Go-derived map layouts and kernel-facing function prototypes. CO-RE records identify relocatable field accesses and target types so the loader can adapt the object to the running kernel's BTF without embedding a generated copy of the kernel's type database.
+BTF generation describes Go-derived map layouts and kernel-facing function prototypes. Non-C Go type names (such as generic instantiations and qualified names) are sanitized to canonical C BTF identifiers matching `[A-Za-z_][A-Za-z0-9_]*` with deterministic numeric collision suffixes while preserving plain identifiers, BTF `DATASEC` names, and kernel projection struct names intact. CO-RE records identify relocatable field accesses and target types so the loader can adapt the object to the running kernel's BTF without embedding a generated copy of the kernel's type database.
 
 ### Packages, artifacts, and Go interoperability {#Packages_and_Go_interoperability}
 

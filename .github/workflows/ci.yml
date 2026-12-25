@@ -114,10 +114,18 @@ jobs:
           key: ci-${{ runner.os }}-${{ hashFiles('go.sum', 'tools.sum', '.golangci.yml') }}
           restore-keys: |
             ci-${{ runner.os }}-
-      - name: Install shellcheck
+      - name: Install shellcheck and bpftool
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y shellcheck
+          sudo apt-get install -y shellcheck linux-tools-common linux-tools-generic
+          if ! bpftool version >/dev/null 2>&1; then
+            bpftool_bin="$(find /usr/lib/linux-tools* -type f -name bpftool -executable 2>/dev/null | sort -V | tail -n 1)"
+            test -n "$bpftool_bin"
+            sudo ln -sf "$bpftool_bin" /usr/local/bin/bpftool
+          fi
+          bpftool version
       - run: make check
 
   kernel-matrix:
