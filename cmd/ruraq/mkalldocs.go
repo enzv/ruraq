@@ -301,7 +301,7 @@ func generate() error {
 	contracts := compiler.ProgramContracts()
 	kernelCalls := compiler.KernelCalls()
 	diagnostics := compiler.Diagnostics()
-	guides, err := extractGuides(root, www)
+	examples, err := extractExamples(root, www)
 	if err != nil {
 		return err
 	}
@@ -327,7 +327,7 @@ func generate() error {
 		"contracts.json":    contracts,
 		"kernel_calls.json": kernelCalls,
 		"diagnostics.json":  diagnostics,
-		"examples.json":     guides,
+		"examples.json":     examples,
 		"cli.json":          cli,
 	} {
 		if err := writeJSON(filepath.Join(dataDir, name), data); err != nil {
@@ -1021,7 +1021,7 @@ func writeIfChanged(path string, contents []byte) error {
 	return os.WriteFile(path, contents, 0o644)
 }
 
-type guideBlock struct {
+type exampleBlock struct {
 	Kind   string `json:"kind"`
 	HTML   string `json:"html,omitempty"`
 	File   string `json:"file,omitempty"`
@@ -1029,38 +1029,38 @@ type guideBlock struct {
 	Code   string `json:"code,omitempty"`
 }
 
-type guideFile struct {
+type exampleFile struct {
 	Name string `json:"name"`
 	Code string `json:"code"`
 }
 
-type guideProgram struct {
+type exampleProgram struct {
 	Name         string `json:"name"`
 	Type         string `json:"type"`
 	Section      string `json:"section"`
 	Instructions int    `json:"instructions"`
 }
 
-type guideInfo struct {
-	Slug              string         `json:"slug"`
-	Title             string         `json:"title"`
-	Summary           string         `json:"summary"`
-	Programs          []guideProgram `json:"programs"`
-	Maps              []string       `json:"maps"`
-	Features          []string       `json:"features"`
-	TotalInstructions int            `json:"totalInstructions"`
-	VerifiedKernels   []string       `json:"verifiedKernels,omitempty"`
-	Blocks            []guideBlock   `json:"blocks"`
-	Files             []guideFile    `json:"files"`
+type exampleInfo struct {
+	Slug              string           `json:"slug"`
+	Title             string           `json:"title"`
+	Summary           string           `json:"summary"`
+	Programs          []exampleProgram `json:"programs"`
+	Maps              []string         `json:"maps"`
+	Features          []string         `json:"features"`
+	TotalInstructions int              `json:"totalInstructions"`
+	VerifiedKernels   []string         `json:"verifiedKernels,omitempty"`
+	Blocks            []exampleBlock   `json:"blocks"`
+	Files             []exampleFile    `json:"files"`
 }
 
-var guideVerbPattern = regexp.MustCompile(`^[a-z]+$`)
+var exampleVerbPattern = regexp.MustCompile(`^[a-z]+$`)
 
-func extractGuides(root, www string) (map[string]guideInfo, error) {
+func extractExamples(root, www string) (map[string]exampleInfo, error) {
 	examplesDir := filepath.Join(root, "examples")
 	entries, err := os.ReadDir(examplesDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return map[string]guideInfo{}, nil
+		return map[string]exampleInfo{}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -1075,21 +1075,21 @@ func extractGuides(root, www string) (map[string]guideInfo, error) {
 	}
 	sort.Strings(verbs)
 
-	result := make(map[string]guideInfo, len(verbs))
+	result := make(map[string]exampleInfo, len(verbs))
 	featureMatrix := make(map[string]map[string]bool, len(verbs))
 	for _, verb := range verbs {
-		if !guideVerbPattern.MatchString(verb) {
+		if !exampleVerbPattern.MatchString(verb) {
 			return nil, fmt.Errorf("examples/%s: directory name must match ^[a-z]+$", verb)
 		}
 		dir := filepath.Join(examplesDir, verb)
 		if err := validateExampleDirHygiene(verb, dir, www); err != nil {
 			return nil, err
 		}
-		guide, feats, err := buildGuideInfo(root, www, verb, dir)
+		example, feats, err := buildExampleInfo(root, www, verb, dir)
 		if err != nil {
-			return nil, fmt.Errorf("extract guide %s: %w", verb, err)
+			return nil, fmt.Errorf("extract example %s: %w", verb, err)
 		}
-		result[verb] = guide
+		result[verb] = example
 		featureMatrix[verb] = feats
 	}
 
@@ -1199,15 +1199,15 @@ func validateExampleOrthogonality(verbs []string, features map[string]map[string
 	return nil
 }
 
-func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, error) {
+func buildExampleInfo(root, www, verb, dir string) (exampleInfo, map[string]bool, error) {
 	docPath := filepath.Join(dir, "doc.go")
 	fset := token.NewFileSet()
 	docAST, err := parser.ParseFile(fset, docPath, nil, parser.ParseComments)
 	if err != nil {
-		return guideInfo{}, nil, fmt.Errorf("parse %s: %w", docPath, err)
+		return exampleInfo{}, nil, fmt.Errorf("parse %s: %w", docPath, err)
 	}
 	if docAST.Doc == nil || strings.TrimSpace(docAST.Doc.Text()) == "" {
-		return guideInfo{}, nil, fmt.Errorf("%s has no package doc comment", docPath)
+		return exampleInfo{}, nil, fmt.Errorf("%s has no package doc comment", docPath)
 	}
 
 	rawDoc := docAST.Doc.Text()
@@ -1230,7 +1230,7 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 
 	title := verb
 	summary := ""
-	var blocks []guideBlock
+	var blocks []exampleBlock
 	firstPara := true
 	for _, blk := range parsed.Content {
 		if p, ok := blk.(*comment.Paragraph); ok {
@@ -1261,11 +1261,11 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 					ref := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), "snippet "))
 					fileName, sym, ok := strings.Cut(ref, ":")
 					if !ok || fileName == "" || sym == "" {
-						return guideInfo{}, nil, fmt.Errorf("%s: malformed snippet directive %q", docPath, ln)
+						return exampleInfo{}, nil, fmt.Errorf("%s: malformed snippet directive %q", docPath, ln)
 					}
-					code, err := extractGuideSnippet(filepath.Join(dir, fileName), sym)
+					code, err := extractExampleSnippet(filepath.Join(dir, fileName), sym)
 					if err != nil {
-						return guideInfo{}, nil, fmt.Errorf("%s: snippet %s: %w", docPath, ref, err)
+						return exampleInfo{}, nil, fmt.Errorf("%s: snippet %s: %w", docPath, ref, err)
 					}
 					items = append(items, snippetItem{file: fileName, symbol: sym, code: code})
 				}
@@ -1280,7 +1280,7 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 						parts = append(parts, items[j].code)
 						j++
 					}
-					blocks = append(blocks, guideBlock{
+					blocks = append(blocks, exampleBlock{
 						Kind:   "code",
 						File:   items[i].file,
 						Symbol: strings.Join(syms, ", "),
@@ -1304,12 +1304,12 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 		}
 		html := strings.TrimSpace(string(printer.HTML(&comment.Doc{Content: []comment.Block{blk}})))
 		if html != "" {
-			blocks = append(blocks, guideBlock{Kind: "html", HTML: html})
+			blocks = append(blocks, exampleBlock{Kind: "html", HTML: html})
 		}
 	}
 
 	// Complete source files (<verb>.go, main_test.go, and main.go, excluding generated zbpf.go).
-	var files []guideFile
+	var files []exampleFile
 	for _, name := range []string{verb + ".go", "main_test.go", "main.go"} {
 		p := filepath.Join(dir, name)
 		raw, err := os.ReadFile(p)
@@ -1317,13 +1317,13 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 			if name == "main_test.go" && errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return guideInfo{}, nil, fmt.Errorf("read %s: %w", p, err)
+			return exampleInfo{}, nil, fmt.Errorf("read %s: %w", p, err)
 		}
 		formatted, err := format.Source(raw)
 		if err != nil {
-			return guideInfo{}, nil, fmt.Errorf("format %s: %w", p, err)
+			return exampleInfo{}, nil, fmt.Errorf("format %s: %w", p, err)
 		}
-		files = append(files, guideFile{Name: name, Code: stripSPDXHeader(string(formatted))})
+		files = append(files, exampleFile{Name: name, Code: stripSPDXHeader(string(formatted))})
 	}
 
 	// Compile ELF to infer factual programs, sections, maps, and instruction counts.
@@ -1333,21 +1333,21 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 		EnableCORE: true,
 	})
 	if err != nil {
-		return guideInfo{}, nil, fmt.Errorf("compile %s: %w", dir, err)
+		return exampleInfo{}, nil, fmt.Errorf("compile %s: %w", dir, err)
 	}
-	// If the guide includes a freplace plugin subpackage, compile it against the base ELF's BTF.
+	// If the example includes a freplace plugin subpackage, compile it against the base ELF's BTF.
 	pluginDir := filepath.Join(dir, "plugin")
 	if info, statErr := os.Stat(pluginDir); statErr == nil && info.IsDir() {
 		pluginSrc := filepath.Join(pluginDir, "plugin.go")
 		if raw, readErr := os.ReadFile(pluginSrc); readErr == nil {
 			if formatted, fmtErr := format.Source(raw); fmtErr == nil {
-				files = append(files, guideFile{Name: "plugin/plugin.go", Code: strings.TrimSpace(string(formatted))})
+				files = append(files, exampleFile{Name: "plugin/plugin.go", Code: strings.TrimSpace(string(formatted))})
 			}
 		}
 		if len(objs) > 0 {
 			baseBTF, btfErr := btf.LoadSpecFromReader(bytes.NewReader(objs[0].Object))
 			if btfErr != nil {
-				return guideInfo{}, nil, fmt.Errorf("load base BTF for %s/plugin: %w", verb, btfErr)
+				return exampleInfo{}, nil, fmt.Errorf("load base BTF for %s/plugin: %w", verb, btfErr)
 			}
 			pluginObjs, plugErr := compiler.CompilePackageELFs(pluginDir, []string{"."}, "", &compiler.Options{
 				License:    "GPL",
@@ -1356,24 +1356,24 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 				KernelBTF:  baseBTF,
 			})
 			if plugErr != nil {
-				return guideInfo{}, nil, fmt.Errorf("compile %s/plugin: %w", dir, plugErr)
+				return exampleInfo{}, nil, fmt.Errorf("compile %s/plugin: %w", dir, plugErr)
 			}
 			objs = append(objs, pluginObjs...)
 		}
 	}
-	var programs []guideProgram
+	var programs []exampleProgram
 	mapSet := make(map[string]bool)
 	orthoFeats := make(map[string]bool)
 	totalInsns := 0
 	for _, obj := range objs {
 		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj.Object))
 		if err != nil {
-			return guideInfo{}, nil, fmt.Errorf("parse ELF %s: %w", verb, err)
+			return exampleInfo{}, nil, fmt.Errorf("parse ELF %s: %w", verb, err)
 		}
 		for name, prog := range spec.Programs {
 			n := len(prog.Instructions)
 			totalInsns += n
-			programs = append(programs, guideProgram{
+			programs = append(programs, exampleProgram{
 				Name:         name,
 				Type:         prog.Type.String(),
 				Section:      prog.SectionName,
@@ -1402,7 +1402,7 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 	sort.Strings(maps)
 
 	// Detect high-level features from <verb>.go AST.
-	featSet := detectGuideFeatures(filepath.Join(dir, verb+".go"), len(programs))
+	featSet := detectExampleFeatures(filepath.Join(dir, verb+".go"), len(programs))
 	features := make([]string, 0, len(featSet))
 	for f := range featSet {
 		features = append(features, f)
@@ -1412,7 +1412,7 @@ func buildGuideInfo(root, www, verb, dir string) (guideInfo, map[string]bool, er
 
 	verified := detectVerifiedKernels(www, "ruraq.dev/examples/"+verb)
 
-	return guideInfo{
+	return exampleInfo{
 		Slug:              verb,
 		Title:             title,
 		Summary:           summary,
@@ -1445,7 +1445,7 @@ func stripSPDXHeader(src string) string {
 	return strings.Join(lines[i:], "\n")
 }
 
-func extractGuideSnippet(path, symbol string) (string, error) {
+func extractExampleSnippet(path, symbol string) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -1500,7 +1500,7 @@ func extractGuideSnippet(path, symbol string) (string, error) {
 	return "", fmt.Errorf("symbol %q not found in %s", symbol, path)
 }
 
-func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
+func detectExampleFeatures(kernelSrc string, progCount int) map[string]bool {
 	feats := make(map[string]bool)
 	if progCount >= 2 {
 		feats["multi-prog"] = true
@@ -1509,7 +1509,23 @@ func detectGuideFeatures(kernelSrc string, progCount int) map[string]bool {
 	if err != nil {
 		return feats
 	}
+	if f, parseErr := parser.ParseFile(token.NewFileSet(), kernelSrc, raw, parser.ImportsOnly); parseErr == nil {
+		for _, imp := range f.Imports {
+			importPath, unquoteErr := strconv.Unquote(imp.Path.Value)
+			if unquoteErr != nil {
+				continue
+			}
+			switch importPath {
+			case "math/rand/v2", "strings", "net/textproto", "unicode", "unicode/utf8":
+				feats[importPath] = true
+			}
+		}
+	}
 	text := string(raw)
+	if strings.Contains(text, "CompareAndSwapUint32") || strings.Contains(text, "AndUint32") ||
+		strings.Contains(text, ".CompareAndSwap(") || strings.Contains(text, ".And(") {
+		feats["atomic-cas"] = true
+	}
 	if strings.Contains(text, `"log/slog"`) {
 		feats["slog"] = true
 	}

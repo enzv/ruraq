@@ -6,7 +6,7 @@ Real programs, end to end.
 Not snippets. Snippets live in www/content/ and are verified by mkalldocs.
 
 Every directory here does two jobs. It tests the ruraq compiler under
-real conditions, and it generates a guide on ruraq.dev/doc/guides/.
+real conditions, and it generates an example on ruraq.dev/examples/.
 
 Most example directories grow until nobody reads them.
 One more filter. One more tracer. Same map, different port.
@@ -31,7 +31,7 @@ If you need two words to tell two directories apart, you are writing
 the same program twice.
 
 It is Go, so structure it like Go.
-Prefer a flat layout. Put the guide in doc.go, the kernel code in
+Prefer a flat layout. Put the example in doc.go, the kernel code in
 verb.go, the loader in main.go, and the tests in main_test.go,
 alongside whatever go generate emits. Keep the kernel code and loader
 together in main.go when that reads better. Add a subpackage only when
@@ -64,11 +64,11 @@ CI verifies the program on every release matrix kernel from that floor
 up, records instruction count, stack bytes, and verifier processed
 instructions, and publishes them straight to ruraq.dev.
 
-Write doc.go like a guide, not a man page.
+Write doc.go like an example, not a man page.
 It is the package comment parsed by cmd/ruraq/mkalldocs.go with
 go/doc/comment. Explain the problem, walk through the architecture,
 and show how to run it. Do not repeat metadata the compiler already
 infers. Every [ruraq.Symbol] link must resolve, and go generate on
-cmd/ruraq must leave www/data/docs/guides.json clean under git diff.
+cmd/ruraq must leave www/data/docs/examples.json clean under git diff.
 
 Fewer programs. Higher bar. Every one earns its place.

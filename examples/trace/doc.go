@@ -6,7 +6,7 @@
 // BTF trampolines (fentry and fexit) pass typed kernel arguments directly
 // to Go programs with minimal overhead while [ruraq.KernelType] and
 // [ruraq.FieldExists] preserve Compile-Once Run-Everywhere (CO-RE)
-// portability across kernel releases. This guide pairs a //ruraq:map bloom
+// portability across kernel releases. This example pairs a //ruraq:map bloom
 // filter for O(1) PID filtering with CO-RE projections of struct path and
 // struct file to audit openat2 syscalls, write intent, regular versus
 // executable file opens, latency, and granted versus denied outcomes.

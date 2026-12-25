@@ -5,7 +5,7 @@
 //
 // Measuring user-space function latency and error rates without recompiling
 // the target binary requires correlating entry and return events per thread.
-// This guide pairs [ruraq.Probe] (uprobe) and [ruraq.RetProbe] (uretprobe)
+// This example pairs [ruraq.Probe] (uprobe) and [ruraq.RetProbe] (uretprobe)
 // with a //ruraq:map lru table, a //ruraq:map percpu HDR Linear-Log2
 // histogram, and lock-free atomic max-latency tracking.
 //

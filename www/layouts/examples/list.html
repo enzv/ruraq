@@ -3,19 +3,19 @@
   <div class="wrap">
     <p class="page-crumb">/examples/{{ partial "version.html" . }}</p>
     <h1>{{ .Title }}</h1>
-    <p>Complete, runnable Go packages compiled directly to Linux eBPF with <code>ruraq</code>. Every guide below is generated from tested Go source under <code>examples/</code> and verified against real Linux kernels.</p>
+    <p>Complete, runnable Go packages compiled directly to Linux eBPF with <code>ruraq</code>. Every example below is generated from tested Go source under <code>examples/</code> and verified against real Linux kernels.</p>
   </div>
 </div>
 
 <div class="wrap doc-page-body">
-  <div class="guide-grid">
+  <div class="example-grid">
     {{- range .Pages.ByWeight }}
     {{- $slug := .Slug | default .File.ContentBaseName -}}
-    {{- $guide := index hugo.Data.docs.examples $slug -}}
-    <section class="doc-card guide-card">
+    {{- $example := index hugo.Data.docs.examples $slug -}}
+    <section class="doc-card example-card">
       <h2><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2>
-      {{- if $guide }}
-      <p>{{ $guide.summary }}</p>
+      {{- if $example }}
+      <p>{{ $example.summary }}</p>
       {{- end }}
     </section>
     {{- end }}

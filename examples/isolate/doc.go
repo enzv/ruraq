@@ -5,7 +5,7 @@
 //
 // Enforcing multi-tenant isolation on a cgroup v2 hierarchy combines device
 // gating, sysctl write validation, socket-option clamping, and sliding-window
-// egress congestion signaling. This guide unifies [ruraq.CgroupDevice],
+// egress congestion signaling. This example unifies [ruraq.CgroupDevice],
 // [ruraq.Sysctl], [ruraq.SockOpt], and [ruraq.CgroupSKB] in one Go package
 // backed by a host-layout configuration array, atomic window counters, and a
 // //ruraq:map percpu array.

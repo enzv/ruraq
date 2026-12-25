@@ -247,7 +247,7 @@
                 {{- range $slug := slice "offload" "balance" "redirect" -}}
                 {{- $g := index hugo.Data.docs.examples $slug -}}
                 {{- if $g }}
-                <section class="doc-card guide-card">
+                <section class="doc-card example-card">
                   <h3><a href="{{ printf "/examples/%s/" $slug | relURL }}">examples/{{ $slug }}</a></h3>
                   <p class="home-example-summary">{{ $g.summary }}</p>
                   <p class="home-example-meta">{{ $g.totalInstructions }} insns{{- if $g.verifiedKernels }}, {{ len $g.verifiedKernels }} kernels{{- end }}</p>

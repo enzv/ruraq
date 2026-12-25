@@ -1,6 +1,6 @@
 {{ define "main" }}
 {{- $slug := .Slug | default .File.ContentBaseName -}}
-{{- $guide := index hugo.Data.docs.examples $slug -}}
+{{- $example := index hugo.Data.docs.examples $slug -}}
 {{- $ghURL := printf "https://github.com/enzv/ruraq/tree/main/examples/%s" $slug -}}
 <article class="article-wrap">
   <nav class="breadcrumb" aria-label="Breadcrumb">
@@ -9,30 +9,30 @@
     <span aria-current="page">{{ .Title }}</span>
   </nav>
 
-  <h1 class="article-title">{{ if and $guide $guide.title }}{{ $guide.title }}{{ else }}{{ .Title }}{{ end }}</h1>
-  {{- if $guide }}
+  <h1 class="article-title">{{ if and $example $example.title }}{{ $example.title }}{{ else }}{{ .Title }}{{ end }}</h1>
+  {{- if $example }}
   <p class="article-version"><a href="{{ $ghURL }}" target="_blank" rel="noopener noreferrer">View full source on GitHub</a></p>
-  <div class="guide-tags" aria-label="Guide metadata">
-    {{- with $guide.maps }}
-    <span class="guide-tag guide-tag-maps"><span class="guide-tag-k">maps</span><span class="guide-tag-v">{{ delimit . ", " }}</span></span>
+  <div class="example-tags" aria-label="Example metadata">
+    {{- with $example.maps }}
+    <span class="example-tag example-tag-maps"><span class="example-tag-k">maps</span><span class="example-tag-v">{{ delimit . ", " }}</span></span>
     {{- end }}
-    {{- with $guide.features }}
-    <span class="guide-tag guide-tag-feat"><span class="guide-tag-k">features</span><span class="guide-tag-v">{{ delimit . ", " }}</span></span>
+    {{- with $example.features }}
+    <span class="example-tag example-tag-feat"><span class="example-tag-k">features</span><span class="example-tag-v">{{ delimit . ", " }}</span></span>
     {{- end }}
-    {{- with $guide.verifiedKernels }}
-    <span class="guide-tag guide-tag-kern"><span class="guide-tag-k"><span class="guide-tag-dot" aria-hidden="true"></span>kernels</span><span class="guide-tag-v">{{ index . 0 }}{{ if gt (len .) 1 }} to {{ index . (sub (len .) 1) }}{{ end }}</span></span>
+    {{- with $example.verifiedKernels }}
+    <span class="example-tag example-tag-kern"><span class="example-tag-k"><span class="example-tag-dot" aria-hidden="true"></span>kernels</span><span class="example-tag-v">{{ index . 0 }}{{ if gt (len .) 1 }} to {{ index . (sub (len .) 1) }}{{ end }}</span></span>
     {{- end }}
   </div>
   {{- end }}
 
   <div class="article-body doc-prose">
-    {{- if $guide }}
-      {{- range $guide.blocks }}
+    {{- if $example }}
+      {{- range $example.blocks }}
         {{- if eq .kind "html" }}
           {{ .html | safeHTML }}
         {{- else if eq .kind "code" }}
-          <figure class="guide-snippet">
-            <figcaption class="guide-snippet-header">{{ .file }}</figcaption>
+          <figure class="example-snippet">
+            <figcaption class="example-snippet-header">{{ .file }}</figcaption>
             {{ highlight .code "go" "" }}
           </figure>
         {{- end }}
@@ -50,7 +50,7 @@
             </tr>
           </thead>
           <tbody>
-            {{- range $guide.programs }}
+            {{- range $example.programs }}
             <tr>
               <td><code>{{ .name }}</code></td>
               <td><code>{{ .type }}</code></td>

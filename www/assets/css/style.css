@@ -2655,15 +2655,15 @@ table.build .case-name {
   max-width: 240px;
 }
 
-/* Examples / guides pages */
-.guide-grid {
+/* Examples pages */
+.example-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px;
   align-items: stretch;
 }
 
-.guide-grid .guide-card {
+.example-grid .example-card {
   margin-bottom: 0;
   height: 100%;
   display: flex;
@@ -2671,16 +2671,16 @@ table.build .case-name {
 }
 
 @media (max-width: 720px) {
-  .guide-grid {
+  .example-grid {
     grid-template-columns: 1fr;
   }
 }
 
-.guide-snippet {
+.example-snippet {
   margin: 18px 0;
 }
 
-.guide-snippet-header {
+.example-snippet-header {
   font-family: var(--font-code);
   font-size: 0.78rem;
   color: var(--text-muted);
@@ -2691,21 +2691,21 @@ table.build .case-name {
   padding: 5px 12px;
 }
 
-.guide-snippet .highlight,
-.guide-snippet pre {
+.example-snippet .highlight,
+.example-snippet pre {
   margin-top: 0 !important;
   border-top-left-radius: 0;
   border-top-right-radius: 0;
 }
 
-.guide-tags {
+.example-tags {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   margin: 0 0 26px;
 }
 
-.guide-tag {
+.example-tag {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--border);
@@ -2717,7 +2717,7 @@ table.build .case-name {
   background: var(--background);
 }
 
-.guide-tag-k {
+.example-tag-k {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -2728,22 +2728,22 @@ table.build .case-name {
   border-right: 1px solid var(--border);
 }
 
-.guide-tag-v {
+.example-tag-v {
   padding: 5px 10px 5px 9px;
   color: var(--text);
 }
 
-.guide-tag-maps .guide-tag-k {
+.example-tag-maps .example-tag-k {
   background: var(--surface-ice);
   color: var(--link);
 }
 
-.guide-tag-feat .guide-tag-k {
+.example-tag-feat .example-tag-k {
   background: var(--amber-soft);
   color: var(--amber-text);
 }
 
-.guide-tag-dot {
+.example-tag-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -2834,14 +2834,14 @@ table.build .case-name {
   align-items: stretch;
 }
 
-.home-examples-grid .guide-card {
+.home-examples-grid .example-card {
   margin-bottom: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
 }
 
-.home-examples-grid .guide-card h3 {
+.home-examples-grid .example-card h3 {
   margin: 4px 0 10px;
   font-size: 1.05rem;
 }

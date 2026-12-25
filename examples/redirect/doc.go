@@ -5,7 +5,7 @@
 //
 // Coordinating multiple eBPF program types in one Go package lets ingress
 // filtering, TCP lifecycle observation, and zero-copy socket redirection
-// share typed maps and structured logs without C glue. This guide combines
+// share typed maps and structured logs without C glue. This example combines
 // [ruraq.TC] on tcx/ingress, [ruraq.SockOps], [ruraq.SocketMessage], a
 // native SockMap ([64]net.Conn), and [log/slog].
 //

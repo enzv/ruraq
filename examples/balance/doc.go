@@ -4,7 +4,7 @@
 // Maglev L4 load balancing and IPIP DSR encapsulation in XDP
 //
 // Balancing L4 connections at the XDP layer avoids allocating an sk_buff for
-// forwarded traffic. This guide implements a Katran-style Maglev consistent
+// forwarded traffic. This example implements a Katran-style Maglev consistent
 // hash load balancer in plain Go using [ruraq.XDP], an LPM trie ACL
 // (map[netip.Prefix]uint8), an LRU 5-tuple flow cache, a prime-sized Maglev
 // ring, pure-Go IPIP Direct Server Return (DSR) encapsulation via
