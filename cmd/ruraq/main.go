@@ -11,8 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/pprof"
+	"runtime/trace"
 	"strings"
+	"sync"
 
+	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/unitchecker"
 
 	"ruraq.dev"
@@ -22,15 +27,188 @@ import (
 //go:generate go run mkalldocs.go
 
 func main() {
-	if args := os.Args[1:]; len(args) > 0 && (args[0] == "-flags" || args[0] == "-V=full" || strings.HasSuffix(args[len(args)-1], ".cfg")) {
-		unitchecker.Main(compiler.Analyzer)
+	args, stopDiag, diagErr := startProcessDiagnostics(os.Args[1:])
+	if diagErr != nil {
+		compiler.NewLogger(os.Stderr, slog.LevelWarn, false).Error(diagErr.Error(), "diagnostic", diagErr)
+		os.Exit(1)
+	}
+	os.Args = append([]string{os.Args[0]}, args...)
+
+	if len(args) > 0 && (args[0] == "-flags" || args[0] == "-V=full" || strings.HasSuffix(args[len(args)-1], ".cfg")) {
+		a := *compiler.Analyzer
+		origRun := a.Run
+		a.Run = func(pass *analysis.Pass) (any, error) {
+			defer stopDiag()
+			return origRun(pass)
+		}
+		unitchecker.Main(&a)
+		stopDiag()
 		return
 	}
-	logger, err := runInDirWithLogger("", os.Args[1:], os.Stdout, os.Stderr)
+	logger, err := runInDirWithLogger("", args, os.Stdout, os.Stderr)
+	stopDiag()
 	if err != nil {
 		logger.Error(err.Error(), "diagnostic", err)
 		os.Exit(1)
 	}
+}
+
+// startProcessDiagnostics consumes leading internal profile flags before a
+// subcommand or unitchecker invocation and returns the remaining arguments plus
+// an idempotent stop function that flushes and closes any active profiles.
+func startProcessDiagnostics(args []string) ([]string, func(), error) {
+	var (
+		cpuPath   string
+		memPath   string
+		tracePath string
+	)
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "-cpuprofile" {
+			if i+1 >= len(args) || args[i+1] == "" {
+				return nil, nil, compiler.FormatError("ruraq: flag %s requires a file path", arg)
+			}
+			cpuPath = args[i+1]
+			i += 2
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "-cpuprofile="); ok {
+			if val == "" {
+				return nil, nil, compiler.FormatError("ruraq: flag -cpuprofile requires a file path")
+			}
+			cpuPath = val
+			i++
+			continue
+		}
+		if arg == "-memprofile" {
+			if i+1 >= len(args) || args[i+1] == "" {
+				return nil, nil, compiler.FormatError("ruraq: flag %s requires a file path", arg)
+			}
+			memPath = args[i+1]
+			i += 2
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "-memprofile="); ok {
+			if val == "" {
+				return nil, nil, compiler.FormatError("ruraq: flag -memprofile requires a file path")
+			}
+			memPath = val
+			i++
+			continue
+		}
+		if arg == "-traceprofile" {
+			if i+1 >= len(args) || args[i+1] == "" {
+				return nil, nil, compiler.FormatError("ruraq: flag %s requires a file path", arg)
+			}
+			tracePath = args[i+1]
+			i += 2
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "-traceprofile="); ok {
+			if val == "" {
+				return nil, nil, compiler.FormatError("ruraq: flag -traceprofile requires a file path")
+			}
+			tracePath = val
+			i++
+			continue
+		}
+		break
+	}
+	if i == 0 {
+		return args, func() {}, nil
+	}
+
+	var (
+		cpuFile      *os.File
+		cpuStarted   bool
+		memFile      *os.File
+		traceFile    *os.File
+		traceStarted bool
+	)
+	cleanup := func() {
+		if traceStarted {
+			trace.Stop()
+			traceStarted = false
+		}
+		if traceFile != nil {
+			_ = traceFile.Close()
+			traceFile = nil
+		}
+		if memFile != nil {
+			_ = memFile.Close()
+			memFile = nil
+		}
+		if cpuStarted {
+			pprof.StopCPUProfile()
+			cpuStarted = false
+		}
+		if cpuFile != nil {
+			_ = cpuFile.Close()
+			cpuFile = nil
+		}
+	}
+
+	if cpuPath != "" {
+		f, err := os.Create(cpuPath) //nolint:gosec // cpuPath is explicitly specified by the CLI caller
+		if err != nil {
+			cleanup()
+			return nil, nil, compiler.WrapError("ruraq: create cpu profile", err)
+		}
+		cpuFile = f
+		if err := pprof.StartCPUProfile(cpuFile); err != nil {
+			cleanup()
+			return nil, nil, compiler.WrapError("ruraq: start cpu profile", err)
+		}
+		cpuStarted = true
+	}
+	if tracePath != "" {
+		f, err := os.Create(tracePath) //nolint:gosec // tracePath is explicitly specified by the CLI caller
+		if err != nil {
+			cleanup()
+			return nil, nil, compiler.WrapError("ruraq: create trace profile", err)
+		}
+		traceFile = f
+		if err := trace.Start(traceFile); err != nil {
+			cleanup()
+			return nil, nil, compiler.WrapError("ruraq: start trace profile", err)
+		}
+		traceStarted = true
+	}
+	if memPath != "" {
+		f, err := os.Create(memPath) //nolint:gosec // memPath is explicitly specified by the CLI caller
+		if err != nil {
+			cleanup()
+			return nil, nil, compiler.WrapError("ruraq: create memory profile", err)
+		}
+		memFile = f
+	}
+
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			if cpuStarted {
+				pprof.StopCPUProfile()
+			}
+			if cpuFile != nil {
+				_ = cpuFile.Close()
+			}
+			if memFile != nil {
+				runtime.GC()
+				if heap := pprof.Lookup("heap"); heap != nil {
+					_ = heap.WriteTo(memFile, 0)
+				}
+				_ = memFile.Close()
+			}
+			if traceStarted {
+				trace.Stop()
+			}
+			if traceFile != nil {
+				_ = traceFile.Close()
+			}
+		})
+	}
+	return args[i:], stop, nil
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
