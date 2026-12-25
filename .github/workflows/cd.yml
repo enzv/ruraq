@@ -34,14 +34,10 @@ jobs:
           key: cd-${{ runner.os }}-${{ hashFiles('go.sum', 'tools.sum', '.golangci.yml') }}
           restore-keys: |
             cd-${{ runner.os }}-
-      - name: Install external check tools
+      - name: Install shellcheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          mkdir -p "$HOME/go/bin"
-          GOBIN="$HOME/go/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
-          GOBIN="$HOME/go/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-          echo "$HOME/go/bin" >> "$GITHUB_PATH"
       - run: make check
 
   kernel-matrix:

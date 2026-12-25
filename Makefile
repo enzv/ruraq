@@ -8,8 +8,6 @@ GO_TOOL = $(GO) tool -modfile=tools.mod
 
 HUGO ?= hugo
 HUGO_FLAGS ?=
-GOLANGCI_LINT ?= golangci-lint
-ACTIONLINT ?= actionlint
 
 # Benchmark options.
 BENCH_COUNT ?= 6
@@ -58,57 +56,44 @@ $(program): $(sources)
 	cd "$(srcdir)" && $(GO) build -o "$(abspath $@)" ./cmd/ruraq
 	touch "$@"
 
+ifeq ($(AUDIT),1)
 test:
-	@set -eu; \
-	cd "$(srcdir)"; \
-	if [ "$(AUDIT)" = "1" ]; then \
-		mkdir -p "$(CURDIR)/.artifacts"; \
-		RURAQ_STDLIB_AUDIT=1 $(GO) test -json -run '^TestStdlibAudit$$' ./internal > .artifacts/stdlib-audit.jsonl; \
-		printf 'Stdlib audit: %s\n' "$(abspath $(srcdir)/.artifacts/stdlib-audit.jsonl)"; \
-	else \
-		$(GO) generate ./examples/...; \
-		$(GO) test ./...; \
-	fi
+	mkdir -p "$(CURDIR)/.artifacts"
+	cd "$(srcdir)" && RURAQ_STDLIB_AUDIT=1 $(GO) test -json -run '^TestStdlibAudit$$' ./internal > .artifacts/stdlib-audit.jsonl
+	@printf 'Stdlib audit: %s\n' "$(abspath $(srcdir)/.artifacts/stdlib-audit.jsonl)"
+else
+test:
+	cd "$(srcdir)" && $(GO) generate ./examples/...
+	cd "$(srcdir)" && $(GO) test ./...
+endif
 
 check:
-	@set -eu; \
-	for tool in "$(GOLANGCI_LINT)" "$(ACTIONLINT)" shellcheck; do \
-		command -v "$$tool" >/dev/null 2>&1 || { \
-			printf 'missing required tool: %s\n' "$$tool" >&2; exit 1; \
-		}; \
-	done; \
-	cd "$(srcdir)"; \
-	$(GO) mod verify; \
-	$(GO) mod tidy -diff; \
-	$(GO) generate ./examples/...; \
-	$(GO) generate ./cmd/ruraq; \
-	$(GO) run www/gendoc.go; \
-	if git rev-parse --git-dir >/dev/null 2>&1; then \
-		git diff --exit-code -- cmd/ruraq/doc.go www/content/doc/cmd.md; \
-	fi; \
-	$(GO) test ./...; \
-	$(GO) vet ./...; \
-	$(GO) vet -vettool="$$($(GO) tool -n ruraq)" ./...; \
-	$(GOLANGCI_LINT) run ./...; \
-	$(ACTIONLINT) -shellcheck shellcheck .github/workflows/*.yml; \
-	GOWORK=off $(GO_TOOL) deadcode -filter='^ruraq[.]dev(/|$$)' ./...; \
-	GOWORK=off $(GO_TOOL) deadcode -test -filter='^ruraq[.]dev(/|$$)' ./...; \
-	$(GO_TOOL) govulncheck ./...; \
-	GOOS=linux GOARCH=amd64 $(GO) build -o /dev/null ./cmd/ruraq; \
-	GOOS=linux GOARCH=arm64 $(GO) build -o /dev/null ./cmd/ruraq; \
-	GOOS=linux GOARCH=amd64 $(GO) build ./examples/...; \
-	GOOS=linux GOARCH=arm64 $(GO) build ./examples/...
+	@command -v shellcheck >/dev/null 2>&1 || { printf 'missing required tool: shellcheck\n' >&2; exit 1; }
+	cd "$(srcdir)" && $(GO) mod verify
+	cd "$(srcdir)" && $(GO) mod tidy -diff
+	cd "$(srcdir)" && $(GO) generate ./examples/...
+	cd "$(srcdir)" && $(GO) generate ./cmd/ruraq
+	cd "$(srcdir)" && $(GO) run www/gendoc.go
+	cd "$(srcdir)" && if git rev-parse --git-dir >/dev/null 2>&1; then git diff --exit-code -- cmd/ruraq/doc.go www/content/doc/cmd.md; fi
+	cd "$(srcdir)" && $(GO) test ./...
+	cd "$(srcdir)" && $(GO) vet ./...
+	cd "$(srcdir)" && $(GO) vet -vettool="$$($(GO) tool -n ruraq)" ./...
+	cd "$(srcdir)" && $(GO_TOOL) golangci-lint run ./...
+	cd "$(srcdir)" && $(GO_TOOL) actionlint -shellcheck shellcheck .github/workflows/*.yml
+	cd "$(srcdir)" && GOWORK=off $(GO_TOOL) deadcode -filter='^ruraq[.]dev(/|$$)' ./...
+	cd "$(srcdir)" && GOWORK=off $(GO_TOOL) deadcode -test -filter='^ruraq[.]dev(/|$$)' ./...
+	cd "$(srcdir)" && $(GO_TOOL) govulncheck ./...
+	cd "$(srcdir)" && GOOS=linux GOARCH=amd64 $(GO) build -o /dev/null ./cmd/ruraq
+	cd "$(srcdir)" && GOOS=linux GOARCH=arm64 $(GO) build -o /dev/null ./cmd/ruraq
+	cd "$(srcdir)" && GOOS=linux GOARCH=amd64 $(GO) build ./examples/...
+	cd "$(srcdir)" && GOOS=linux GOARCH=arm64 $(GO) build ./examples/...
 
 bench:
+	cd "$(srcdir)" && $(GO) generate ./examples/...
+	cd "$(srcdir)" && $(GO) test -run='^$$' -bench='$(BENCH_FILTER)' -benchmem -count=$(BENCH_COUNT) $(if $(filter 1,$(PROFILE)),-cpuprofile=cpu.pprof -memprofile=mem.pprof,) ./internal/bpf ./examples/... > bench.new
+	@cat "$(srcdir)/bench.new"
 	@set -eu; \
 	cd "$(srcdir)"; \
-	$(GO) generate ./examples/...; \
-	prof=""; \
-	if [ "$(PROFILE)" = "1" ]; then \
-		prof="-cpuprofile=cpu.pprof -memprofile=mem.pprof"; \
-	fi; \
-	$(GO) test -run='^$$' -bench='$(BENCH_FILTER)' -benchmem -count=$(BENCH_COUNT) $$prof ./internal/bpf ./examples/... > bench.new; \
-	cat bench.new; \
 	if [ "$(BASELINE)" = "1" ]; then \
 		mv bench.new bench.old; \
 		printf 'Saved benchmark baseline to bench.old\n'; \
@@ -340,18 +325,10 @@ _stage-evidence:
 	fi
 
 site: _stage-evidence
-	@set -eu; \
-	command -v "$(HUGO)" >/dev/null 2>&1 || { \
-		printf 'missing required tool: %s\n' "$(HUGO)" >&2; exit 1; \
-	}; \
-	cd "$(srcdir)"; \
-	$(GO) generate ./examples/...; \
-	$(GO) generate ./cmd/ruraq; \
-	gendoc_flags=""; \
-	if [ "$(REQUIRE_STDLIB)" = "1" ]; then \
-		gendoc_flags="-require-stdlib"; \
-	fi; \
-	$(GO) run www/gendoc.go $$gendoc_flags; \
+	@command -v "$(HUGO)" >/dev/null 2>&1 || { printf 'missing required tool: %s\n' "$(HUGO)" >&2; exit 1; }
+	cd "$(srcdir)" && $(GO) generate ./examples/...
+	cd "$(srcdir)" && $(GO) generate ./cmd/ruraq
+	cd "$(srcdir)" && $(GO) run www/gendoc.go $(if $(filter 1,$(REQUIRE_STDLIB)),-require-stdlib,)
 	HUGO_PARAMS_KERNELVERSIONS="$(KERNEL_VERSIONS)" \
 	HUGO_PARAMS_KERNELEXPERIMENTALVERSIONS="$(KERNEL_EXPERIMENTAL_VERSIONS)" \
 	$(HUGO) --source www $(if $(wildcard .git),--enableGitInfo,) $(HUGO_FLAGS)
