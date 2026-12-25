@@ -20,9 +20,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '^1.27.5'
+          go-version: '~1.27.5'
           cache: false
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -31,9 +32,9 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/golangci-lint
             ~/.cache/ruraq
-          key: cd-${{ runner.os }}-${{ hashFiles('go.sum', 'tools.sum', '.golangci.yml') }}
+          key: cd-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'tools.sum', '.golangci.yml') }}
           restore-keys: |
-            cd-${{ runner.os }}-
+            cd-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
       - name: Install shellcheck and bpftool
         shell: bash
         run: |
@@ -47,6 +48,37 @@ jobs:
           fi
           bpftool version
       - run: make check
+      - run: make test RACE=1
+
+  forward-go:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: 'stable'
+          cache: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/ruraq
+          key: forward-go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            forward-go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+      - name: Verify compatibility on latest stable Go
+        run: |
+          go version
+          make test
+          make test AUDIT=1
+          go vet ./...
+          go vet -vettool="$(go tool -n ruraq)" ./...
 
   kernel-matrix:
     uses: ./.github/workflows/ci-kernels.yml
@@ -54,9 +86,10 @@ jobs:
       contents: read
 
   release:
-    needs: [check, kernel-matrix]
+    needs: [check, forward-go, kernel-matrix]
     if: >-
       needs.check.result == 'success' &&
+      needs.forward-go.result == 'success' &&
       needs.kernel-matrix.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -70,7 +103,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '^1.27.5'
+          go-version: 'stable'
       - name: Validate semantic version tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -84,11 +117,6 @@ jobs:
         with:
           pattern: kernel-evidence-*
           merge-multiple: true
-          path: .artifacts
-      - name: Download stdlib audit evidence
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: stdlib-evidence
           path: .artifacts
       - name: Download per-kernel BPF objects
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -106,9 +134,9 @@ jobs:
         run: |
           set -euo pipefail
           compgen -G '.artifacts/[0-9]*.jsonl' >/dev/null
-          test -s .artifacts/stdlib-audit.jsonl
+          compgen -G '.artifacts/stdlib-[0-9]*.jsonl' >/dev/null
           test -s .artifacts/core.o
-          cp .artifacts/[0-9]*.jsonl .artifacts/stdlib-audit.jsonl dist/
+          cp .artifacts/[0-9]*.jsonl .artifacts/stdlib-[0-9]*.jsonl dist/
           cp .artifacts/core.o .artifacts/objects/core.o
           tar -cJf dist/objects.tar.xz -C .artifacts/objects .
           (

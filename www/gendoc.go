@@ -36,8 +36,8 @@ import (
 const modulePath = "ruraq.dev"
 
 func main() {
-	requireStdlib := flag.Bool("require-stdlib", false, "fail if www/static/data/stdlib.jsonl is missing or has failing audit subtests")
-	parseStdlibPath := flag.String("parse-stdlib", "", "parse a stdlib audit JSONL stream and print JSON to stdout")
+	requireStdlib := flag.Bool("require-stdlib", false, "fail if stdlib audit evidence is missing or has failing audit subtests")
+	parseStdlibPath := flag.String("parse-stdlib", "", "parse a stdlib audit JSONL stream or directory and print JSON to stdout")
 	flag.Parse()
 
 	if *parseStdlibPath != "" {
@@ -55,16 +55,34 @@ func main() {
 }
 
 func runParseStdlib(path string, require bool) error {
-	f, err := os.Open(path)
+	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", path, err)
+		return fmt.Errorf("stat %s: %w", path, err)
 	}
-	defer f.Close()
 
-	doc, err := parseStdlibAudit(f)
-	if err != nil {
-		return err
+	var doc stdlibDoc
+	if info.IsDir() {
+		var found bool
+		doc, found, err = parseStdlibAuditDir(path, "data/stdlib/")
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("no kernel stdlib audit files found in %s", path)
+		}
+	} else {
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return fmt.Errorf("open %s: %w", path, openErr)
+		}
+		defer f.Close()
+
+		doc, err = parseStdlibAudit(f)
+		if err != nil {
+			return err
+		}
 	}
+
 	if require && doc.Summary != nil && doc.Summary.FailedSymbols > 0 {
 		return fmt.Errorf("%s contains %d failing stdlib audit subtest(s)", path, doc.Summary.FailedSymbols)
 	}
@@ -1232,6 +1250,13 @@ type goTestEvent struct {
 	Elapsed float64 `json:"Elapsed"`
 }
 
+type stdlibKernel struct {
+	Version         string `json:"version"`
+	Short           string `json:"short"`
+	RawPath         string `json:"rawPath"`
+	VerifiedSymbols int    `json:"verifiedSymbols"`
+}
+
 type stdlibDoc struct {
 	Available     bool            `json:"available"`
 	GoVersion     string          `json:"goVersion,omitempty"`
@@ -1242,6 +1267,7 @@ type stdlibDoc struct {
 	RunURL        string          `json:"runUrl,omitempty"`
 	GeneratedAt   string          `json:"generatedAt,omitempty"`
 	RawPath       string          `json:"rawPath,omitempty"`
+	Kernels       []stdlibKernel  `json:"kernels,omitempty"`
 	Summary       *stdlibSummary  `json:"summary,omitempty"`
 	Packages      []stdlibPackage `json:"packages"`
 }
@@ -1259,65 +1285,288 @@ type stdlibSummary struct {
 }
 
 type stdlibPackage struct {
-	Path        string         `json:"path"`
-	Mode        string         `json:"mode"`
-	Status      string         `json:"status"`
-	Verified    int            `json:"verified"`
-	Compiled    int            `json:"compiled"`
-	Gaps        int            `json:"gaps"`
-	Unsupported int            `json:"unsupported"`
-	Symbols     []stdlibSymbol `json:"symbols"`
+	Path           string         `json:"path"`
+	Mode           string         `json:"mode"`
+	Status         string         `json:"status"`
+	Verified       int            `json:"verified"`
+	Compiled       int            `json:"compiled"`
+	Gaps           int            `json:"gaps"`
+	Unsupported    int            `json:"unsupported"`
+	KernelVerified map[string]int `json:"kernelVerified,omitempty"`
+	Symbols        []stdlibSymbol `json:"symbols"`
 }
 
 type stdlibSymbol struct {
-	Name         string `json:"name"`
-	Mode         string `json:"mode"`
-	Status       string `json:"status"`
-	Instructions int    `json:"instructions,omitempty"`
-	Reason       string `json:"reason,omitempty"`
+	Name         string            `json:"name"`
+	Mode         string            `json:"mode"`
+	Status       string            `json:"status"`
+	Instructions int               `json:"instructions,omitempty"`
+	Reason       string            `json:"reason,omitempty"`
+	Kernels      map[string]string `json:"kernels,omitempty"`
 }
 
 func generateStdlibData(_, www string, require bool) error {
-	collisionPath := filepath.Join(www, "static", "data", "kernels", "stdlib-audit.jsonl")
-	if _, err := os.Stat(collisionPath); err == nil {
-		return fmt.Errorf("stdlib evidence collision: %s must not exist inside static/data/kernels/", collisionPath)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat %s: %w", collisionPath, err)
+	collisions, err := filepath.Glob(filepath.Join(www, "static", "data", "kernels", "stdlib*.jsonl"))
+	if err != nil {
+		return fmt.Errorf("glob stdlib evidence collisions: %w", err)
+	}
+	if len(collisions) > 0 {
+		sort.Strings(collisions)
+		return fmt.Errorf("stdlib evidence collision: %s must not exist inside static/data/kernels/", collisions[0])
 	}
 
-	inPath := filepath.Join(www, "static", "data", "stdlib.jsonl")
 	outPath := filepath.Join(www, "data", "docs", "stdlib.json")
+	stdlibDir := filepath.Join(www, "static", "data", "stdlib")
 
-	f, err := os.Open(inPath)
+	doc, found, err := parseStdlibAuditDir(stdlibDir, "data/stdlib/")
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if require {
-				return fmt.Errorf("missing required stdlib audit evidence: %s", inPath)
+		return err
+	}
+
+	if !found {
+		inPath := filepath.Join(www, "static", "data", "stdlib.jsonl")
+		f, openErr := os.Open(inPath)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) {
+				if require {
+					return fmt.Errorf("missing required stdlib audit evidence: %s or %s/[0-9]*.jsonl", inPath, stdlibDir)
+				}
+				empty := stdlibDoc{
+					Available: false,
+					Packages:  []stdlibPackage{},
+				}
+				if writeErr := writeJSON(outPath, empty); writeErr != nil {
+					return fmt.Errorf("write %s: %w", outPath, writeErr)
+				}
+				return nil
 			}
-			empty := stdlibDoc{
-				Available: false,
-				Packages:  []stdlibPackage{},
-			}
-			if writeErr := writeJSON(outPath, empty); writeErr != nil {
-				return fmt.Errorf("write %s: %w", outPath, writeErr)
-			}
-			return nil
+			return fmt.Errorf("open %s: %w", inPath, openErr)
 		}
-		return fmt.Errorf("open %s: %w", inPath, err)
-	}
-	defer f.Close()
+		defer f.Close()
 
-	doc, err := parseStdlibAudit(f)
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", inPath, err)
+		doc, err = parseStdlibAudit(f)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", inPath, err)
+		}
 	}
+
 	if require && doc.Summary != nil && doc.Summary.FailedSymbols > 0 {
-		return fmt.Errorf("%s contains %d failing stdlib audit subtest(s)", inPath, doc.Summary.FailedSymbols)
+		return fmt.Errorf("stdlib audit evidence contains %d failing subtest(s)", doc.Summary.FailedSymbols)
 	}
 	if err := writeJSON(outPath, doc); err != nil {
 		return fmt.Errorf("write %s: %w", outPath, err)
 	}
 	return nil
+}
+
+func parseStdlibAuditDir(dir, rawPrefix string) (stdlibDoc, bool, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "[0-9]*.jsonl"))
+	if err != nil {
+		return stdlibDoc{}, false, fmt.Errorf("glob %s: %w", dir, err)
+	}
+	if len(matches) == 0 {
+		return stdlibDoc{}, false, nil
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		verA := strings.TrimSuffix(filepath.Base(matches[i]), ".jsonl")
+		verB := strings.TrimSuffix(filepath.Base(matches[j]), ".jsonl")
+		return kernelVersionLess(verA, verB)
+	})
+
+	docs := make([]stdlibDoc, 0, len(matches))
+	versions := make([]string, 0, len(matches))
+	rawPaths := make([]string, 0, len(matches))
+	for _, p := range matches {
+		f, openErr := os.Open(p)
+		if openErr != nil {
+			return stdlibDoc{}, false, fmt.Errorf("open %s: %w", p, openErr)
+		}
+		doc, parseErr := parseStdlibAudit(f)
+		closeErr := f.Close()
+		if parseErr != nil {
+			return stdlibDoc{}, false, fmt.Errorf("parse %s: %w", p, parseErr)
+		}
+		if closeErr != nil {
+			return stdlibDoc{}, false, fmt.Errorf("close %s: %w", p, closeErr)
+		}
+		base := filepath.Base(p)
+		docs = append(docs, doc)
+		versions = append(versions, strings.TrimSuffix(base, ".jsonl"))
+		rawPaths = append(rawPaths, rawPrefix+base)
+	}
+
+	return mergeStdlibAudits(docs, versions, rawPaths), true, nil
+}
+
+func shortKernelVersion(version string) string {
+	head, _, _ := strings.Cut(version, "-")
+	parts := strings.Split(head, ".")
+	if len(parts) >= 2 {
+		return parts[0] + "." + parts[1]
+	}
+	return head
+}
+
+func mergeStdlibAudits(docs []stdlibDoc, versions, rawPaths []string) stdlibDoc {
+	merged := stdlibDoc{
+		Available: true,
+		Kernels:   make([]stdlibKernel, 0, len(docs)),
+		Packages:  []stdlibPackage{},
+	}
+
+	type mergedSym struct {
+		name        string
+		mode        string
+		insns       int
+		kernels     map[string]string
+		gapReason   string
+		unsupReason string
+	}
+
+	byPkg := make(map[string]map[string]*mergedSym)
+	var failedSymbols int
+
+	for i, d := range docs {
+		ver := versions[i]
+		rawPath := rawPaths[i]
+
+		if d.KernelEnabled {
+			merged.KernelEnabled = true
+		}
+		if d.GoVersion != "" {
+			merged.GoVersion = d.GoVersion
+		}
+		if d.Commit != "" {
+			merged.Commit = d.Commit
+		}
+		if d.RunID != "" {
+			merged.RunID = d.RunID
+		}
+		if d.RunURL != "" {
+			merged.RunURL = d.RunURL
+		}
+		if d.GeneratedAt != "" {
+			merged.GeneratedAt = d.GeneratedAt
+		}
+		if d.Summary != nil {
+			failedSymbols += d.Summary.FailedSymbols
+		}
+
+		verifiedInKernel := 0
+		for _, pkg := range d.Packages {
+			symsByName := byPkg[pkg.Path]
+			if symsByName == nil {
+				symsByName = make(map[string]*mergedSym)
+				byPkg[pkg.Path] = symsByName
+			}
+			for _, sym := range pkg.Symbols {
+				if sym.Status == "verified" {
+					verifiedInKernel++
+				}
+				acc := symsByName[sym.Name]
+				if acc == nil {
+					acc = &mergedSym{
+						name:    sym.Name,
+						mode:    "ssa",
+						kernels: make(map[string]string, len(versions)),
+					}
+					symsByName[sym.Name] = acc
+				}
+				if sym.Mode == "contract" {
+					acc.mode = "contract"
+				}
+				if sym.Instructions > acc.insns {
+					acc.insns = sym.Instructions
+				}
+				acc.kernels[ver] = sym.Status
+				if sym.Status == "gap" && sym.Reason != "" && acc.gapReason == "" {
+					acc.gapReason = sym.Reason
+				}
+				if sym.Status == "unsupported" && sym.Reason != "" && acc.unsupReason == "" {
+					acc.unsupReason = sym.Reason
+				}
+			}
+		}
+
+		merged.Kernels = append(merged.Kernels, stdlibKernel{
+			Version:         ver,
+			Short:           shortKernelVersion(ver),
+			RawPath:         rawPath,
+			VerifiedSymbols: verifiedInKernel,
+		})
+	}
+
+	pkgPaths := make([]string, 0, len(byPkg))
+	for pkgPath := range byPkg {
+		pkgPaths = append(pkgPaths, pkgPath)
+	}
+	sort.Strings(pkgPaths)
+
+	summary := &stdlibSummary{
+		FailedSymbols: failedSymbols,
+	}
+	merged.Packages = make([]stdlibPackage, 0, len(pkgPaths))
+
+	for _, pkgPath := range pkgPaths {
+		symsByName := byPkg[pkgPath]
+		syms := make([]stdlibSymbol, 0, len(symsByName))
+		kernelVerified := make(map[string]int, len(versions))
+		for _, ver := range versions {
+			kernelVerified[ver] = 0
+		}
+
+		for _, acc := range symsByName {
+			var hasGap, hasVerified, hasCompiled, hasUnsupported bool
+			for _, ver := range versions {
+				st, ok := acc.kernels[ver]
+				if !ok {
+					continue
+				}
+				switch st {
+				case "gap":
+					hasGap = true
+				case "verified":
+					hasVerified = true
+					kernelVerified[ver]++
+				case "compiled":
+					hasCompiled = true
+				default:
+					hasUnsupported = true
+				}
+			}
+
+			var status, reason string
+			switch {
+			case hasGap:
+				status = "gap"
+				reason = acc.gapReason
+			case hasVerified && !hasUnsupported:
+				status = "verified"
+			case hasCompiled && !hasVerified:
+				status = "compiled"
+			default:
+				status = "unsupported"
+				reason = acc.unsupReason
+			}
+
+			syms = append(syms, stdlibSymbol{
+				Name:         acc.name,
+				Mode:         acc.mode,
+				Status:       status,
+				Instructions: acc.insns,
+				Reason:       reason,
+				Kernels:      acc.kernels,
+			})
+		}
+
+		p := buildStdlibPackage(pkgPath, syms, kernelVerified)
+		accumulateStdlibSummary(summary, p)
+		merged.Packages = append(merged.Packages, p)
+	}
+
+	merged.Summary = summary
+	return merged
 }
 
 type rawStdlibSubtest struct {
@@ -1476,68 +1725,75 @@ func parseStdlibAudit(r io.Reader) (stdlibDoc, error) {
 
 	doc.Packages = make([]stdlibPackage, 0, len(pkgPaths))
 	for _, pkgPath := range pkgPaths {
-		syms := byPkg[pkgPath]
-		sort.Slice(syms, func(i, j int) bool {
-			if syms[i].Name != syms[j].Name {
-				return syms[i].Name < syms[j].Name
-			}
-			if syms[i].Status != syms[j].Status {
-				return syms[i].Status < syms[j].Status
-			}
-			return syms[i].Mode < syms[j].Mode
-		})
-
-		p := stdlibPackage{
-			Path:    pkgPath,
-			Mode:    "ssa",
-			Symbols: syms,
-		}
-		for _, s := range syms {
-			if s.Mode == "contract" {
-				p.Mode = "contract"
-			}
-			switch s.Status {
-			case "verified":
-				p.Verified++
-			case "compiled":
-				p.Compiled++
-			case "gap":
-				p.Gaps++
-			default:
-				p.Unsupported++
-			}
-		}
-		compiling := p.Verified + p.Compiled
-		nonCompiling := p.Gaps + p.Unsupported
-		switch {
-		case compiling == 0:
-			p.Status = "unsupported"
-		case nonCompiling > 0:
-			p.Status = "partial"
-		case p.Compiled > 0:
-			p.Status = "compiled"
-		default:
-			p.Status = "verified"
-		}
-
-		summary.TotalPackages++
-		switch p.Status {
-		case "verified", "compiled":
-			summary.SupportedPackages++
-		case "partial":
-			summary.PartialPackages++
-		}
-		summary.TotalSymbols += len(syms)
-		summary.VerifiedSymbols += p.Verified
-		summary.CompiledSymbols += p.Compiled
-		summary.GapSymbols += p.Gaps
-		summary.UnsupportedSymbols += p.Unsupported
-
+		p := buildStdlibPackage(pkgPath, byPkg[pkgPath], nil)
+		accumulateStdlibSummary(summary, p)
 		doc.Packages = append(doc.Packages, p)
 	}
 
 	doc.Summary = summary
 	return doc, nil
+}
+
+func buildStdlibPackage(pkgPath string, syms []stdlibSymbol, kernelVerified map[string]int) stdlibPackage {
+	sort.Slice(syms, func(i, j int) bool {
+		if syms[i].Name != syms[j].Name {
+			return syms[i].Name < syms[j].Name
+		}
+		if syms[i].Status != syms[j].Status {
+			return syms[i].Status < syms[j].Status
+		}
+		return syms[i].Mode < syms[j].Mode
+	})
+
+	p := stdlibPackage{
+		Path:           pkgPath,
+		Mode:           "ssa",
+		KernelVerified: kernelVerified,
+		Symbols:        syms,
+	}
+	for _, s := range syms {
+		if s.Mode == "contract" {
+			p.Mode = "contract"
+		}
+		switch s.Status {
+		case "verified":
+			p.Verified++
+		case "compiled":
+			p.Compiled++
+		case "gap":
+			p.Gaps++
+		default:
+			p.Unsupported++
+		}
+	}
+	compiling := p.Verified + p.Compiled
+	nonCompiling := p.Gaps + p.Unsupported
+	switch {
+	case compiling == 0:
+		p.Status = "unsupported"
+	case nonCompiling > 0:
+		p.Status = "partial"
+	case p.Compiled > 0:
+		p.Status = "compiled"
+	default:
+		p.Status = "verified"
+	}
+	return p
+}
+
+func accumulateStdlibSummary(summary *stdlibSummary, p stdlibPackage) {
+	summary.TotalPackages++
+	switch p.Status {
+	case "verified", "compiled":
+		summary.SupportedPackages++
+	case "partial":
+		summary.PartialPackages++
+	}
+	summary.TotalSymbols += len(p.Symbols)
+	summary.VerifiedSymbols += p.Verified
+	summary.CompiledSymbols += p.Compiled
+	summary.GapSymbols += p.Gaps
+	summary.UnsupportedSymbols += p.Unsupported
 }
 
 func normalizeStdlibStatus(status, outcome, reason string) string {

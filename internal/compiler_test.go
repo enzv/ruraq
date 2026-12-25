@@ -4157,6 +4157,36 @@ func VerifyTestXDPObject(t *testing.T, obj []byte, entry string) error {
 	t.Helper()
 	return testenv.VerifyXDPObject(t, obj, entry)
 }
+func ReadCachedStdlibELF(key string) ([]byte, bool) {
+	return testenv.ReadCachedELF(key)
+}
+func WriteCachedStdlibELF(key string, obj []byte) error {
+	return testenv.WriteCachedELF(key, obj)
+}
+func ReadCachedStdlibCompileError(key string) (string, bool) {
+	return testenv.ReadCachedCompileError(key)
+}
+func WriteCachedStdlibCompileError(key, msg string) error {
+	return testenv.WriteCachedCompileError(key, msg)
+}
+func StdlibCacheOnly() bool {
+	return testenv.StdlibCacheOnly()
+}
+func KernelRelease() (string, error) {
+	return testenv.KernelRelease()
+}
+func LoadTestXDPProgramFromELF(t *testing.T, entry string, obj []byte) (*ebpf.Program, error) {
+	t.Helper()
+	collection, err := testenv.LoadCollectionFromELF(t, entry, obj, ebpf.ProgramOptions{})
+	if err != nil {
+		return nil, err
+	}
+	program := collection.Programs[entry]
+	if program == nil {
+		return nil, fmt.Errorf("compiled collection is missing XDP program %q", entry)
+	}
+	return program, nil
+}
 func KernelProgramTest(t *testing.T, p *ebpf.Program, pkt []byte) (uint32, []byte, error) {
 	return testenv.ProgramTest(t, p, pkt)
 }
@@ -27118,16 +27148,19 @@ func CompileStdlibAuditProbe(src []byte, entry string, opts *Options) ([]byte, e
 	return CompileStdlibAuditProbeForType(src, entry, ebpf.XDP, opts)
 }
 
-// CompileStdlibAuditProbeForType compiles a synthetic probe source buffer for
-// the given BPF program type with -tags=purego enabled.
-func CompileStdlibAuditProbeForType(src []byte, entry string, progType ebpf.ProgramType, opts *Options) ([]byte, error) {
+type stdlibProbeModSpec struct {
+	goMod []byte
+	goSum string
+}
+
+var loadStdlibProbeModSpec = sync.OnceValues(func() (stdlibProbeModSpec, error) {
 	root, err := filepath.Abs("..")
 	if err != nil {
-		return nil, err
+		return stdlibProbeModSpec{}, err
 	}
 	rootMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	if err != nil {
-		return nil, err
+		return stdlibProbeModSpec{}, err
 	}
 	var modLines []string
 	for line := range strings.SplitSeq(string(rootMod), "\n") {
@@ -27142,21 +27175,64 @@ func CompileStdlibAuditProbeForType(src []byte, entry string, progType ebpf.Prog
 		modLines = append(modLines, line)
 	}
 	modLines = append(modLines, "", "require ruraq.dev v0.0.0", fmt.Sprintf("replace ruraq.dev => %s", root), "")
+	return stdlibProbeModSpec{
+		goMod: []byte(strings.Join(modLines, "\n")),
+		goSum: filepath.Join(root, "go.sum"),
+	}, nil
+})
 
+type stdlibProbeWorkspace struct {
+	dir       string
+	probePath string
+}
+
+var stdlibProbeWorkspacePool sync.Pool
+
+func acquireStdlibProbeWorkspace() (*stdlibProbeWorkspace, error) {
+	if pooled, ok := stdlibProbeWorkspacePool.Get().(*stdlibProbeWorkspace); ok && pooled != nil {
+		return pooled, nil
+	}
+	spec, err := loadStdlibProbeModSpec()
+	if err != nil {
+		return nil, err
+	}
 	dir, err := os.MkdirTemp("", "ruraq-auditprobe-*")
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), spec.goMod, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	if err := os.Symlink(spec.goSum, filepath.Join(dir, "go.sum")); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	ws := &stdlibProbeWorkspace{
+		dir:       dir,
+		probePath: filepath.Join(dir, "probe.go"),
+	}
+	runtime.AddCleanup(ws, func(d string) { _ = os.RemoveAll(d) }, dir)
+	return ws, nil
+}
 
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(strings.Join(modLines, "\n")), 0o600); err != nil {
+func releaseStdlibProbeWorkspace(ws *stdlibProbeWorkspace) {
+	if ws != nil {
+		stdlibProbeWorkspacePool.Put(ws)
+	}
+}
+
+// CompileStdlibAuditProbeForType compiles a synthetic probe source buffer for
+// the given BPF program type with -tags=purego enabled.
+func CompileStdlibAuditProbeForType(src []byte, entry string, progType ebpf.ProgramType, opts *Options) ([]byte, error) {
+	ws, err := acquireStdlibProbeWorkspace()
+	if err != nil {
 		return nil, err
 	}
-	if err := os.Symlink(filepath.Join(root, "go.sum"), filepath.Join(dir, "go.sum")); err != nil {
-		return nil, err
-	}
-	probePath := filepath.Join(dir, "probe.go")
-	if err := os.WriteFile(probePath, src, 0o600); err != nil {
+	defer func() { releaseStdlibProbeWorkspace(ws) }()
+
+	if err := os.WriteFile(ws.probePath, src, 0o600); err != nil {
+		ws = nil
 		return nil, err
 	}
 
@@ -27170,7 +27246,7 @@ func CompileStdlibAuditProbeForType(src []byte, entry string, progType ebpf.Prog
 	if progType == ebpf.UnspecifiedProgram {
 		progType = ebpf.XDP
 	}
-	return newCompiler().CompileObject(probePath, entry, progType, &cfg)
+	return newCompiler().CompileObject(ws.probePath, entry, progType, &cfg)
 }
 
 func TestBuildStdlibAuditProbe(t *testing.T) {

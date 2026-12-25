@@ -52,16 +52,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '^1.27.5'
+          go-version: '~1.27.5'
 
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.cache/ruraq
-          key: pages-ruraq-${{ runner.os }}-${{ hashFiles('go.sum', 'examples/**/*.go') }}
+          key: pages-ruraq-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'examples/**/*.go') }}
           restore-keys: |
-            pages-ruraq-${{ runner.os }}-
+            pages-ruraq-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
 
       - name: Install pinned Hugo
         run: |
@@ -91,13 +92,6 @@ jobs:
           merge-multiple: true
           path: .artifacts
 
-      - name: Download stdlib audit evidence from this workflow run
-        if: inputs.download_evidence
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: stdlib-evidence
-          path: .artifacts
-
       - name: Download kernel evidence from a GitHub Release
         if: ${{ !inputs.download_evidence && inputs.release_tag != '' }}
         env:
@@ -113,12 +107,17 @@ jobs:
 
       - name: Preserve deployed evidence for a manual rebuild
         if: ${{ !inputs.download_evidence && inputs.release_tag == '' }}
+        shell: bash
         run: |
           mkdir -p .artifacts
           if [ -d deploy_root/data/kernels ]; then
             find deploy_root/data/kernels -maxdepth 1 -type f -name '[0-9]*.jsonl' -exec cp {} .artifacts/ \;
           fi
-          if [ -f deploy_root/data/stdlib.jsonl ]; then
+          if [ -d deploy_root/data/stdlib ] && compgen -G 'deploy_root/data/stdlib/[0-9]*.jsonl' >/dev/null; then
+            for f in deploy_root/data/stdlib/[0-9]*.jsonl; do
+              cp "$f" ".artifacts/stdlib-$(basename "$f")"
+            done
+          elif [ -f deploy_root/data/stdlib.jsonl ]; then
             cp deploy_root/data/stdlib.jsonl .artifacts/stdlib-audit.jsonl
           fi
 
@@ -132,7 +131,7 @@ jobs:
           REQUIRE_STDLIB=0
           if [[ "$DOWNLOAD_EVIDENCE" == "true" || -n "$RELEASE_TAG_INPUT" ]]; then
             REQUIRE_STDLIB=1
-            test -s .artifacts/stdlib-audit.jsonl
+            compgen -G '.artifacts/stdlib-[0-9]*.jsonl' >/dev/null
           fi
 
           if [[ -n "$RELEASE_TAG_INPUT" ]]; then
@@ -194,9 +193,12 @@ jobs:
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          test ! -e deploy_root/data/kernels/stdlib-audit.jsonl
+          if compgen -G 'deploy_root/data/kernels/stdlib*.jsonl' >/dev/null; then
+            printf 'Unexpected stdlib evidence in deploy_root/data/kernels\n' >&2
+            exit 1
+          fi
           if [[ "$DOWNLOAD_EVIDENCE" == "true" || -n "$RELEASE_TAG_INPUT" ]]; then
-            test -s deploy_root/data/stdlib.jsonl
+            compgen -G 'deploy_root/data/stdlib/[0-9]*.jsonl' >/dev/null
             test -s deploy_root/ref/stdlib/index.html
           fi
 

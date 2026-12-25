@@ -5,13 +5,17 @@ package internal_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"go/types"
 	"math"
 	"os"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -347,10 +351,75 @@ func stdlibFixtureFile(entry string) string {
 	}
 }
 
+var errMissingStdlibCache = errors.New("missing precompiled stdlib cache entry")
+
+func stdlibCuratedCacheKey(file, entry string) string {
+	sum := sha256.Sum256([]byte(runtime.Version() + "\x00" + file + "\x00" + entry))
+	return fmt.Sprintf("stdlib-curated-%x", sum)
+}
+
+func stdlibProbeCacheKey(path, name string, fn *types.Func) string {
+	sum := sha256.Sum256([]byte(runtime.Version() + "\x00" + path + "\x00" + name + "\x00" + fn.Type().String()))
+	return fmt.Sprintf("stdlib-probe-%x", sum)
+}
+
+type curatedCompileCall struct {
+	done     chan struct{}
+	obj      []byte
+	err      error
+	cacheErr error
+}
+
+var curatedCompileCache sync.Map // map[string]*curatedCompileCall
+
+func loadCuratedStdlibFixtureELF(file, entry string) ([]byte, error, error) {
+	key := stdlibCuratedCacheKey(file, entry)
+	inMemKey := os.Getenv("RURAQ_ELF_CACHE_DIR") + "\x00" + key
+	if existing, ok := curatedCompileCache.Load(inMemKey); ok {
+		call := existing.(*curatedCompileCall)
+		<-call.done
+		return call.obj, call.err, call.cacheErr
+	}
+	call := &curatedCompileCall{done: make(chan struct{})}
+	if actual, loaded := curatedCompileCache.LoadOrStore(inMemKey, call); loaded {
+		existing := actual.(*curatedCompileCall)
+		<-existing.done
+		return existing.obj, existing.err, existing.cacheErr
+	}
+	defer close(call.done)
+
+	if cachedObj, hit := internal.ReadCachedStdlibELF(key); hit {
+		call.obj = cachedObj
+		return call.obj, nil, nil
+	}
+	if cachedErr, hit := internal.ReadCachedStdlibCompileError(key); hit {
+		call.err = errors.New(cachedErr)
+		return nil, call.err, nil
+	}
+	if internal.StdlibCacheOnly() {
+		call.cacheErr = fmt.Errorf("%w for curated fixture %s/%s", errMissingStdlibCache, file, entry)
+		curatedCompileCache.Delete(inMemKey)
+		return nil, nil, call.cacheErr
+	}
+
+	obj, err := internal.CompileTestObject("testdata/"+file, entry, ebpf.XDP, &internal.Options{License: "GPL"})
+	if err != nil {
+		_ = internal.WriteCachedStdlibCompileError(key, err.Error())
+		call.err = err
+		return nil, err, nil
+	}
+	_ = internal.WriteCachedStdlibELF(key, obj)
+	call.obj = obj
+	return obj, nil, nil
+}
+
 func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym, mode string, kernelEnabled bool) (outcome, reason string) {
 	t.Helper()
 	file := stdlibFixtureFile(fixture.entry)
-	obj, err := internal.CompileTestObject("testdata/"+file, fixture.entry, ebpf.XDP, &internal.Options{License: "GPL"})
+	obj, err, cacheErr := loadCuratedStdlibFixtureELF(file, fixture.entry)
+	if cacheErr != nil {
+		t.Fatalf("%v", cacheErr)
+	}
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
@@ -376,8 +445,13 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "no_kernel")
 		return "compiled_only", "no_kernel"
 	}
-	prog, err := internal.KernelTestXDPProgram(t, "internal/testdata/"+file, fixture.entry)
+	prog, err := internal.LoadTestXDPProgramFromELF(t, fixture.entry, obj)
 	if err != nil {
+		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
+		if errors.Is(err, ebpf.ErrNotSupported) {
+			internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "kernel_unsupported")
+			return "compiled_only", "kernel_unsupported"
+		}
 		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "verifier_rejected")
 		t.Fatalf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
 	}
@@ -606,13 +680,35 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 	}
 }
 
-func compileSyntheticStdlibProbe(path string, fn *types.Func) ([]byte, error, bool) {
-	compileWithRetry := func(progType ebpf.ProgramType) ([]byte, error, bool) {
-		src, ok := internal.BuildStdlibAuditProbeWithOptions(path, fn, internal.StdlibProbeOptions{
-			ProgramType: progType,
-		})
-		if !ok {
-			return nil, nil, false
+func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, error, bool, error) {
+	xdpSrc, ok := internal.BuildStdlibAuditProbeWithOptions(path, fn, internal.StdlibProbeOptions{
+		ProgramType: ebpf.XDP,
+	})
+	if !ok {
+		return nil, nil, false, nil
+	}
+
+	probeKey := stdlibProbeCacheKey(path, name, fn)
+	if cachedObj, hit := internal.ReadCachedStdlibELF(probeKey); hit {
+		return cachedObj, nil, true, nil
+	}
+	if cachedErr, hit := internal.ReadCachedStdlibCompileError(probeKey); hit {
+		return nil, errors.New(cachedErr), true, nil
+	}
+	if internal.StdlibCacheOnly() {
+		return nil, nil, true, fmt.Errorf("%w for %s.%s", errMissingStdlibCache, path, name)
+	}
+
+	compileWithRetry := func(progType ebpf.ProgramType, prebuilt []byte) ([]byte, error, bool) {
+		src := prebuilt
+		if src == nil {
+			var builtOK bool
+			src, builtOK = internal.BuildStdlibAuditProbeWithOptions(path, fn, internal.StdlibProbeOptions{
+				ProgramType: progType,
+			})
+			if !builtOK {
+				return nil, nil, false
+			}
 		}
 		obj, err := internal.CompileStdlibAuditProbeForType(src, "Probe", progType, &internal.Options{License: "GPL"})
 		if err == nil {
@@ -645,13 +741,18 @@ func compileSyntheticStdlibProbe(path string, fn *types.Func) ([]byte, error, bo
 	var lastErr error
 	built := false
 	for i, progType := range hookOrder {
-		obj, err, ok := compileWithRetry(progType)
-		if !ok {
+		var prebuilt []byte
+		if progType == ebpf.XDP {
+			prebuilt = xdpSrc
+		}
+		obj, err, probeOK := compileWithRetry(progType, prebuilt)
+		if !probeOK {
 			continue
 		}
 		built = true
 		if err == nil {
-			return obj, nil, true
+			_ = internal.WriteCachedStdlibELF(probeKey, obj)
+			return obj, nil, true, nil
 		}
 		lastErr = err
 		if i+1 < len(hookOrder) && strings.Contains(err.Error(), "is not supported by the selected eBPF target") {
@@ -659,12 +760,18 @@ func compileSyntheticStdlibProbe(path string, fn *types.Func) ([]byte, error, bo
 		}
 		break
 	}
-	return nil, lastErr, built
+	if built && lastErr != nil {
+		_ = internal.WriteCachedStdlibCompileError(probeKey, lastErr.Error())
+	}
+	return nil, lastErr, built, nil
 }
 
 func runSyntheticStdlibAuditProbe(t *testing.T, path, name, mode string, fn *types.Func, kernelEnabled bool) (outcome, reason string) {
 	t.Helper()
-	obj, err, ok := compileSyntheticStdlibProbe(path, fn)
+	obj, err, ok, cacheErr := compileSyntheticStdlibProbe(path, name, fn)
+	if cacheErr != nil {
+		t.Fatalf("%v", cacheErr)
+	}
 	if !ok {
 		internal.RecordStdlibAuditSymbol(t, path, name, mode, "untested", "probe_unsupported")
 		return "untested", "probe_unsupported"
@@ -696,6 +803,10 @@ func runSyntheticStdlibAuditProbe(t *testing.T, path, name, mode string, fn *typ
 	}
 	if err := internal.VerifyTestXDPObject(t, obj, "Probe"); err != nil {
 		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
+		if errors.Is(err, ebpf.ErrNotSupported) {
+			internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "kernel_unsupported")
+			return "compiled_only", "kernel_unsupported"
+		}
 		internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "verifier_rejected")
 		return "compiled_only", "verifier_rejected"
 	}
@@ -739,10 +850,16 @@ func TestStdlibAudit(t *testing.T) {
 	)
 
 	t.Cleanup(func() {
+		kernelRelease := os.Getenv("RURAQ_KERNEL_RELEASE")
+		if kernelRelease == "" && kernelEnabled {
+			if rel, err := internal.KernelRelease(); err == nil {
+				kernelRelease = rel
+			}
+		}
 		internal.RecordStdlibAuditSummary(t, internal.StdlibAuditSummary{
 			GoVersion:     runtime.Version(),
 			KernelEnabled: kernelEnabled,
-			KernelRelease: os.Getenv("RURAQ_KERNEL_RELEASE"),
+			KernelRelease: kernelRelease,
 			BuildCommit:   os.Getenv("RURAQ_BUILD_COMMIT"),
 			CIRunID:       os.Getenv("RURAQ_CI_RUN_ID"),
 			CIRunURL:      os.Getenv("RURAQ_CI_RUN_URL"),
@@ -904,7 +1021,10 @@ func TestStdlibAuditContractDiscovery(t *testing.T) {
 			if !internal.ClassifyStdlibFunc(tc.pkg, fn) {
 				t.Fatalf("ClassifyStdlibFunc(%s.%s) = false, want true", tc.pkg, tc.sym)
 			}
-			compiledObj, compileErr, built := compileSyntheticStdlibProbe(tc.pkg, fn)
+			compiledObj, compileErr, built, cacheErr := compileSyntheticStdlibProbe(tc.pkg, tc.sym, fn)
+			if cacheErr != nil {
+				t.Fatalf("compileSyntheticStdlibProbe(%s.%s): %v", tc.pkg, tc.sym, cacheErr)
+			}
 			if !built {
 				t.Fatalf("compileSyntheticStdlibProbe(%s.%s): probe not built", tc.pkg, tc.sym)
 			}

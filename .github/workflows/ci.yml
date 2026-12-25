@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -41,7 +44,14 @@ jobs:
           kernels=false
           site=false
 
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            check=true
+            files=()
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            check=true
+            kernels=true
+            files=()
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             mapfile -t files < <(git diff --name-only "$PR_BASE" "$PR_HEAD")
           elif [[ -z "$PUSH_BEFORE" || "$PUSH_BEFORE" =~ ^0+$ ]] || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
             check=true
@@ -100,9 +110,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '^1.27.5'
+          go-version: '~1.27.5'
           cache: false
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -111,9 +122,9 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/golangci-lint
             ~/.cache/ruraq
-          key: ci-${{ runner.os }}-${{ hashFiles('go.sum', 'tools.sum', '.golangci.yml') }}
+          key: ci-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'tools.sum', '.golangci.yml') }}
           restore-keys: |
-            ci-${{ runner.os }}-
+            ci-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
       - name: Install shellcheck and bpftool
         shell: bash
         run: |
@@ -127,12 +138,46 @@ jobs:
           fi
           bpftool version
       - run: make check
+      - run: make test RACE=1
+
+  forward-go:
+    needs: [changes]
+    if: needs.changes.outputs.check == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: 'stable'
+          cache: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/ruraq
+          key: forward-go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            forward-go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+      - name: Verify compatibility on latest stable Go
+        run: |
+          go version
+          make test
+          make test AUDIT=1
+          go vet ./...
+          go vet -vettool="$(go tool -n ruraq)" ./...
 
   kernel-matrix:
     needs: [changes]
     if: >-
       needs.changes.outputs.kernels == 'true' && (
         github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ok-to-test'))
       )
     uses: ./.github/workflows/ci-kernels.yml
@@ -140,7 +185,7 @@ jobs:
       contents: read
 
   pages:
-    needs: [changes, check, kernel-matrix]
+    needs: [changes, check, forward-go, kernel-matrix]
     if: >-
       always() &&
       github.event_name == 'push' &&
@@ -148,6 +193,7 @@ jobs:
       needs.changes.outputs.site == 'true' &&
       needs.changes.result == 'success' &&
       (needs.check.result == 'success' || needs.check.result == 'skipped') &&
+      (needs.forward-go.result == 'success' || needs.forward-go.result == 'skipped') &&
       (needs.kernel-matrix.result == 'success' || needs.kernel-matrix.result == 'skipped')
     uses: ./.github/workflows/pages.yml
     with:

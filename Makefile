@@ -21,6 +21,8 @@ BENCH_PKGS ?= ./cmd/ruraq
 
 # Test / kernel audit options.
 AUDIT ?= 0
+RACE ?= 0
+STDLIB_AUDIT ?= 1
 EXPERIMENTAL ?= 0
 REQUIRE_STDLIB ?= 0
 
@@ -68,7 +70,7 @@ test:
 else
 test:
 	cd "$(srcdir)" && $(GO) generate ./examples/...
-	cd "$(srcdir)" && $(GO) test ./...
+	cd "$(srcdir)" && $(if $(filter 1,$(RACE)),CGO_ENABLED=1 ,)$(GO) test $(if $(filter 1,$(RACE)),-race -timeout=40m ,)./...
 endif
 
 check:
@@ -127,11 +129,16 @@ kernel:
 			cd "$(srcdir)"; \
 			dir=$$($(GO) list -f '{{.Dir}}' ./internal); \
 			$(GO) test -c -o "$$output/stdlib.test" ./internal; \
-			raw="$$output/stdlib-audit.raw"; \
-			tmp="$$output/stdlib-audit.clean"; \
-			log="$$output/stdlib-audit.jsonl"; \
+			raw="$$output/stdlib-$(KERNEL_ONLY).raw"; \
+			tmp="$$output/stdlib-$(KERNEL_ONLY).clean"; \
+			log="$$output/stdlib-$(KERNEL_ONLY).jsonl"; \
 			cache="$$output/elf-cache"; \
 			mkdir -p "$$cache"; \
+			if [ ! -f "$$cache/stdlib.ready" ]; then \
+				printf 'Precompiling stdlib audit probes on host...\n'; \
+				(RURAQ_STDLIB_AUDIT=1 RURAQ_ELF_CACHE_DIR="$$cache" $(GO) test -run '^TestStdlibAudit$$' ./internal >/dev/null); \
+				touch "$$cache/stdlib.ready"; \
+			fi; \
 			printf '%s\n' \
 				'#!/bin/sh' \
 				'set -u' \
@@ -144,7 +151,7 @@ kernel:
 			chmod +x "$$output/run-stdlib.sh"; \
 			rc=0; \
 			env GOTMPDIR="$$output" RURAQ_ARTIFACT_DIR="$$output" RURAQ_ELF_CACHE_DIR="$$cache" \
-				RURAQ_STDLIB_AUDIT=1 RURAQ_KERNEL_TESTS=1 RURAQ_KERNEL_RELEASE="$(KERNEL_ONLY)" \
+				RURAQ_STDLIB_AUDIT=1 RURAQ_STDLIB_CACHE_ONLY=1 RURAQ_KERNEL_TESTS=1 RURAQ_KERNEL_RELEASE="$(KERNEL_ONLY)" \
 				RURAQ_KERNEL_IMAGE_REF="$(KERNEL_REGISTRY):$(KERNEL_ONLY)" \
 				$(VM_NICE) $(TIMEOUT) $(TIMEOUTFLAGS) 30m \
 				$(VIMTO) $(VIMTOFLAGS) -kernel "$(KERNEL_REGISTRY):$(KERNEL_ONLY)" \
@@ -162,8 +169,8 @@ kernel:
 			done < "$$raw"; \
 			$(GO) tool test2json -t -p ruraq.dev/internal < "$$tmp" > "$$log"; \
 			rm -f "$$raw" "$$tmp" "$$output/run-stdlib.sh"; \
-			if ! grep -q '"Package":"ruraq.dev/internal"' "$$log"; then \
-				printf 'Stdlib audit missing ruraq.dev/internal evidence in %s\n' "$$log" >&2; \
+			if ! grep -q '"Test":"TestStdlibAudit"' "$$log"; then \
+				printf 'Stdlib audit missing TestStdlibAudit evidence in %s\n' "$$log" >&2; \
 				rc=1; \
 			fi; \
 			printf 'Stdlib audit (%s): %s\n' "$(KERNEL_ONLY)" "$$log"; \
@@ -216,18 +223,35 @@ kernel:
 		bins="$$1"; go_bin="$$2"; idx="$$3"; pkg="$$4"; dir="$$5"; \
 		"$$go_bin" test -c -o "$$bins/$$idx.test" "$$pkg" \
 	' _ "$$bins" "$(GO)" < "$$bins/manifest.txt"; \
+	if [ "$(STDLIB_AUDIT)" = "1" ] && [ ! -f "$$cache/stdlib.ready" ]; then \
+		printf 'Precompiling stdlib audit probes on host...\n'; \
+		(RURAQ_STDLIB_AUDIT=1 RURAQ_ELF_CACHE_DIR="$$cache" $(GO) test -run '^TestStdlibAudit$$' ./internal >/dev/null); \
+		touch "$$cache/stdlib.ready"; \
+	fi; \
 	printf '%s\n' \
 		'#!/bin/sh' \
 		'set -u' \
 		'bins="$$1"; parallel="$$2"; suite_rc=0' \
+		'internal_bin=""; internal_dir=""' \
 		'while read -r idx pkg dir; do' \
 		'	[ -n "$$idx" ] || continue' \
+		'	if [ "$$pkg" = "ruraq.dev/internal" ]; then' \
+		'		internal_bin="$$bins/$$idx.test"' \
+		'		internal_dir="$$dir"' \
+		'	fi' \
 		'	printf "\n@@RURAQ_PKG_START %s@@\n" "$$pkg"' \
 		'	(cd "$$dir" && "$$bins/$$idx.test" -test.v -test.count=1 -test.run "^TestKernel_" -test.parallel "$$parallel" 2>&1)' \
 		'	rc=$$?' \
 		'	if [ "$$rc" -ne 0 ]; then suite_rc=1; fi' \
 		'	printf "\n@@RURAQ_PKG_END %s %d@@\n" "$$pkg" "$$rc"' \
 		'done < "$$bins/manifest.txt"' \
+		'if [ "$${RURAQ_RUN_STDLIB:-0}" = "1" ] && [ -n "$$internal_bin" ]; then' \
+		'	printf "\n@@RURAQ_STDLIB_START@@\n"' \
+		'	(cd "$$internal_dir" && RURAQ_STDLIB_AUDIT=1 RURAQ_STDLIB_CACHE_ONLY=1 "$$internal_bin" -test.v -test.count=1 -test.run "^TestStdlibAudit$$" -test.parallel "$$parallel" 2>&1)' \
+		'	stdlib_rc=$$?' \
+		'	printf "\n@@RURAQ_STDLIB_END %d@@\n" "$$stdlib_rc"' \
+		'	if [ "$$stdlib_rc" -ne 0 ]; then suite_rc="$$stdlib_rc"; fi' \
+		'fi' \
 		'exit "$$suite_rc"' > "$$bins/run-suite.sh"; \
 	chmod +x "$$bins/run-suite.sh"; \
 	printf '%s\n' \
@@ -251,7 +275,7 @@ kernel:
 		'			pkg=$${pkg%%"@@"*}' \
 		'			: > "$$tmp"' \
 		'			;;' \
-		'		*"@@RURAQ_PKG_END "*"@@"*)' \
+		'		*"@@RURAQ_PKG_END "*"@@"*|*"@@RURAQ_STDLIB_START@@"*)' \
 		'			flush_pkg' \
 		'			pkg=""' \
 		'			;;' \
@@ -271,10 +295,32 @@ kernel:
 		rc=0; \
 		env GOTMPDIR="$$output" RURAQ_KERNEL_TESTS=1 RURAQ_KERNEL_RELEASE="$$ver" \
 			RURAQ_KERNEL_IMAGE_REF="$(KERNEL_REGISTRY):$$ver" \
+			RURAQ_RUN_STDLIB="$(STDLIB_AUDIT)" \
 			$(VM_NICE) $(TIMEOUT) $(TIMEOUTFLAGS) 15m \
 			$(VIMTO) $(VIMTOFLAGS) -kernel "$(KERNEL_REGISTRY):$$ver" \
 			exec -- "$$bins/run-suite.sh" "$$bins" "$(KERNEL_TEST_PARALLEL)" < /dev/null > "$$raw" || rc=$$?; \
 		"$$bins/raw2jsonl.sh" "$(GO)" "$$raw" > "$$log"; \
+		if [ "$(STDLIB_AUDIT)" = "1" ]; then \
+			stdlib_tmp="$$output/stdlib-$$ver.clean"; \
+			stdlib_log="$$output/stdlib-$$ver.jsonl"; \
+			cr=$$(printf '\r'); \
+			capturing=0; \
+			: > "$$stdlib_tmp"; \
+			while IFS= read -r line; do \
+				line=$${line%"$$cr"}; \
+				case "$$line" in \
+					*"@@RURAQ_STDLIB_START@@"*) capturing=1 ;; \
+					*"@@RURAQ_STDLIB_END "*"@@"*) capturing=0 ;; \
+					*) if [ "$$capturing" = "1" ]; then printf '%s\n' "$$line" >> "$$stdlib_tmp"; fi ;; \
+				esac; \
+			done < "$$raw"; \
+			$(GO) tool test2json -t -p ruraq.dev/internal < "$$stdlib_tmp" > "$$stdlib_log"; \
+			rm -f "$$stdlib_tmp"; \
+			if ! grep -q '"Test":"TestStdlibAudit"' "$$stdlib_log"; then \
+				printf 'Linux %s (%s) missing TestStdlibAudit evidence in %s\n' "$$ver" "$$kind" "$$stdlib_log" >&2; \
+				if [ "$$kind" = "mandatory" ]; then rc=1; fi; \
+			fi; \
+		fi; \
 		rm -f "$$raw"; \
 		if ! grep -q '"Package":"ruraq.dev/internal"' "$$log"; then \
 			printf 'Linux %s (%s) missing ruraq.dev/internal evidence in %s\n' "$$ver" "$$kind" "$$log" >&2; \
@@ -311,9 +357,11 @@ _print-kernels:
 _stage-evidence:
 	@set -eu; \
 	dst="$(CURDIR)/www/static/data/kernels"; \
+	stdlib_dir="$(CURDIR)/www/static/data/stdlib"; \
 	stdlib_dst="$(CURDIR)/www/static/data/stdlib.jsonl"; \
-	rm -rf "$$dst" "$$stdlib_dst"; \
+	rm -rf "$$dst" "$$stdlib_dir" "$$stdlib_dst"; \
 	mkdir -p "$$dst"; \
+	staged_stdlib=0; \
 	for version in $(KERNEL_VERSIONS) $(KERNEL_EXPERIMENTAL_VERSIONS); do \
 		case "$$version" in \
 			[0-9]*) \
@@ -324,11 +372,17 @@ _stage-evidence:
 				if [ -f "$$src" ]; then \
 					cp "$$src" "$$dst/$$version.jsonl"; \
 				fi; \
+				stdlib_ver_src="$(CURDIR)/.artifacts/stdlib-$$version.jsonl"; \
+				if [ -f "$$stdlib_ver_src" ]; then \
+					mkdir -p "$$stdlib_dir"; \
+					cp "$$stdlib_ver_src" "$$stdlib_dir/$$version.jsonl"; \
+					staged_stdlib=1; \
+				fi; \
 				;; \
 		esac; \
 	done; \
 	stdlib_src="$(CURDIR)/.artifacts/stdlib-audit.jsonl"; \
-	if [ -f "$$stdlib_src" ]; then \
+	if [ "$$staged_stdlib" = "0" ] && [ -f "$$stdlib_src" ]; then \
 		cp "$$stdlib_src" "$$stdlib_dst"; \
 	fi
 
@@ -337,6 +391,7 @@ site: _stage-evidence
 	cd "$(srcdir)" && $(GO) generate ./examples/...
 	cd "$(srcdir)" && $(GO) generate ./cmd/ruraq
 	cd "$(srcdir)" && $(GO) run www/gendoc.go $(if $(filter 1,$(REQUIRE_STDLIB)),-require-stdlib,)
+	$(if $(strip $(HUGO_FLAGS)),,rm -rf "$(srcdir)/www/public")
 	HUGO_PARAMS_KERNELVERSIONS="$(KERNEL_VERSIONS)" \
 	HUGO_PARAMS_KERNELEXPERIMENTALVERSIONS="$(KERNEL_EXPERIMENTAL_VERSIONS)" \
 	$(HUGO) --source www $(if $(wildcard .git),--enableGitInfo,) $(HUGO_FLAGS)
@@ -359,5 +414,5 @@ release:
 
 clean:
 	rm -f "$(program)" bench.old bench.new *.pprof trace.out perf.data www/static/data/stdlib.jsonl
-	rm -rf dist .build www/static/data/kernels
+	rm -rf dist .build www/static/data/kernels www/static/data/stdlib www/public www/resources
 	if test -d .artifacts; then $(FLOCK) $(FLOCKFLAGS) . rm -rf .artifacts; fi

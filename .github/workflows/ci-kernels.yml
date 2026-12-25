@@ -16,6 +16,8 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       kernel_versions: ${{ steps.matrix.outputs.kernel_versions }}
@@ -24,9 +26,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '^1.27.5'
+          go-version: '~1.27.5'
+          cache: false
+      - id: cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/ruraq
+            .artifacts/elf-cache
+          key: kernel-plan-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', 'compile.go', 'kernel.go', 'packet.go', 'socket.go', 'trace.go', 'internal/**/*.go') }}
+          restore-keys: |
+            kernel-plan-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
       - id: matrix
         name: Read kernel versions from Makefile
         shell: bash
@@ -45,6 +60,27 @@ jobs:
             printf 'kernel_versions=%s\n' "$mandatory"
             printf 'experimental_versions=%s\n' "$experimental"
           } >> "$GITHUB_OUTPUT"
+      - name: Precompile stdlib audit probes
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$CACHE_HIT" != "true" ]; then
+            rm -rf .artifacts/elf-cache
+          fi
+          if [ ! -f .artifacts/elf-cache/stdlib.ready ]; then
+            mkdir -p .artifacts/elf-cache
+            RURAQ_ELF_CACHE_DIR="$PWD/.artifacts/elf-cache" make test AUDIT=1
+            touch .artifacts/elf-cache/stdlib.ready
+          fi
+      - name: Upload stdlib probe cache
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: stdlib-probe-cache
+          path: .artifacts/elf-cache/
+          if-no-files-found: error
+          overwrite: true
 
   run:
     needs: [plan]
@@ -62,9 +98,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '^1.27.5'
+          go-version: '~1.27.5'
       - name: Enable KVM on the GitHub-hosted runner
         uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3
         with:
@@ -83,6 +120,11 @@ jobs:
           CGO_ENABLED=0 GOBIN="$HOME/go/bin" go install lmb.io/vimto@v0.4.0
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
           go version -m "$HOME/go/bin/vimto"
+      - name: Download stdlib probe cache
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: stdlib-probe-cache
+          path: .artifacts/elf-cache
       - name: Run Linux kernel tests
         env:
           RURAQ_BUILD_COMMIT: ${{ github.sha }}
@@ -97,6 +139,7 @@ jobs:
           name: kernel-evidence-${{ matrix.kernel }}
           path: |
             .artifacts/${{ matrix.kernel }}.jsonl
+            .artifacts/stdlib-${{ matrix.kernel }}.jsonl
             .artifacts/core.o
           if-no-files-found: warn
           overwrite: true
@@ -117,63 +160,4 @@ jobs:
           name: kernel-objects-${{ matrix.kernel }}
           path: .artifacts/objects/
           if-no-files-found: warn
-          overwrite: true
-
-  stdlib-audit:
-    needs: [plan]
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
-    timeout-minutes: 45
-    env:
-      CGO_ENABLED: '0'
-      GOTOOLCHAIN: local
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: '^1.27.5'
-      - name: Enable KVM on the GitHub-hosted runner
-        uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3
-        with:
-          kvm: true
-          summarize: false
-      - name: Install QEMU and kernel test utilities
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y iproute2 qemu-system-x86
-          test -c /dev/kvm
-          sudo chmod 0666 /dev/kvm
-          qemu-system-x86_64 --version
-      - name: Install pinned Vimto
-        run: |
-          mkdir -p "$HOME/go/bin"
-          CGO_ENABLED=0 GOBIN="$HOME/go/bin" go install lmb.io/vimto@v0.4.0
-          echo "$HOME/go/bin" >> "$GITHUB_PATH"
-          go version -m "$HOME/go/bin/vimto"
-      - name: Run Go stdlib audit on latest mandatory Linux kernel
-        shell: bash
-        env:
-          KERNEL_VERSIONS: ${{ needs.plan.outputs.kernel_versions }}
-          RURAQ_BUILD_COMMIT: ${{ github.sha }}
-          RURAQ_CI_RUN_ID: ${{ github.run_id }}
-          RURAQ_CI_RUN_ATTEMPT: ${{ github.run_attempt }}
-          RURAQ_CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          read -r -a kernels <<< "$KERNEL_VERSIONS"
-          if [ "${#kernels[@]}" -eq 0 ]; then
-            printf 'No mandatory kernel versions found\n' >&2
-            exit 1
-          fi
-          ref_kernel="${kernels[${#kernels[@]}-1]}"
-          printf 'Running stdlib audit on Linux %s\n' "$ref_kernel"
-          make kernel AUDIT=1 KERNEL_ONLY="$ref_kernel"
-          test -s .artifacts/stdlib-audit.jsonl
-      - name: Upload stdlib audit evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: stdlib-evidence
-          path: .artifacts/stdlib-audit.jsonl
-          if-no-files-found: error
           overwrite: true

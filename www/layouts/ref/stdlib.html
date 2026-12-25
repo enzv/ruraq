@@ -12,6 +12,7 @@
   {{ if and $data $data.available }}
     {{- $s := $data.summary -}}
     {{- $rawPath := $data.rawPath | default "data/stdlib.jsonl" -}}
+    {{- $multi := and $data.kernels (gt (len $data.kernels) 0) -}}
     <div class="gobuild-controls">
       <div class="wrap gobuild-controls-inner">
         <label class="gobuild-control-label">
@@ -37,8 +38,9 @@
           </select>
         </label>
         <span class="gobuild-summary" id="stdlibSummary">
+          {{- with $data.goVersion }}{{ . }}, {{ end -}}
           {{- len $data.packages }} packages, {{ add $s.verifiedSymbols $s.compiledSymbols }}/{{ $s.totalSymbols }} {{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end -}}
-          {{- if and $data.kernelEnabled $data.kernelRelease }}, Linux {{ $data.kernelRelease }}{{ end -}}
+          {{- if $multi }} across {{ len $data.kernels }} kernels{{ else if and $data.kernelEnabled $data.kernelRelease }}, Linux {{ $data.kernelRelease }}{{ end -}}
         </span>
       </div>
     </div>
@@ -49,8 +51,14 @@
           <tr>
             <th class="col-head-left">Package</th>
             <th>Mode</th>
-            <th>Status</th>
-            <th>Symbols</th>
+            {{ if $multi }}
+              {{ range $data.kernels }}
+                <th>{{ .short }}</th>
+              {{ end }}
+            {{ else }}
+              <th>Status</th>
+              <th>Symbols</th>
+            {{ end }}
             <th class="col-head-left">Details</th>
           </tr>
         </thead>
@@ -75,20 +83,49 @@
                 <a href="https://pkg.go.dev/{{ $pkg.path }}" target="_blank" rel="noopener noreferrer">{{ $pkg.path }}</a>
               </td>
               <td class="result"><span class="ns">{{ $pkg.mode }}</span></td>
-              <td class="result"><span class="{{ $statusClass }}">{{ $pkg.status }}</span></td>
-              <td class="result"><span class="count">{{ $compiled }}/{{ $total }}</span></td>
+              {{ if $multi }}
+                {{ range $k := $data.kernels }}
+                  {{- $kv := 0 -}}
+                  {{- with $pkg.kernelVerified -}}
+                    {{- with index . $k.version -}}{{- $kv = . -}}{{- end -}}
+                  {{- end -}}
+                  {{- $cls := "noise" -}}
+                  {{- if and (gt $total 0) (eq $kv $total) -}}{{- $cls = "ok" -}}
+                  {{- else if gt $kv 0 -}}{{- $cls = "mixed" -}}{{- end -}}
+                  <td class="result"><span class="{{ $cls }}">{{ $kv }}/{{ $total }}</span></td>
+                {{ end }}
+              {{ else }}
+                <td class="result"><span class="{{ $statusClass }}">{{ $pkg.status }}</span></td>
+                <td class="result"><span class="count">{{ $compiled }}/{{ $total }}</span></td>
+              {{ end }}
               <td class="count">{{ if gt $pkg.gaps 0 }}{{ $pkg.gaps }} gap{{ if gt $pkg.gaps 1 }}s{{ end }}{{ else }}{{ $total }} probe{{ if gt $total 1 }}s{{ end }}{{ end }}</td>
             </tr>
-            {{ range $pkg.symbols }}
+            {{ range $sym := $pkg.symbols }}
               {{- $symClass := "noise" -}}
-              {{- if or (eq .status "verified") (eq .status "compiled") -}}{{- $symClass = "ok" -}}
-              {{- else if eq .status "gap" -}}{{- $symClass = "warn" -}}{{- end -}}
+              {{- if or (eq $sym.status "verified") (eq $sym.status "compiled") -}}{{- $symClass = "ok" -}}
+              {{- else if eq $sym.status "gap" -}}{{- $symClass = "warn" -}}{{- end -}}
               <tr class="build-case-row" data-parent-pkg="{{ $idx }}" hidden>
-                <td class="case-name">{{ .name }}</td>
-                <td class="result"><span class="noise">{{ if gt .instructions 0 }}{{ .instructions }} insns{{ else }}-{{ end }}</span></td>
-                <td class="result"><span class="{{ $symClass }}">{{ .status }}</span></td>
-                <td class="result"></td>
-                <td class="count">{{ with .reason }}{{ . }}{{ else }}-{{ end }}</td>
+                <td class="case-name">{{ $sym.name }}</td>
+                <td class="result"><span class="noise">{{ if gt $sym.instructions 0 }}{{ $sym.instructions }} insns{{ else }}-{{ end }}</span></td>
+                {{ if $multi }}
+                  {{ range $k := $data.kernels }}
+                    {{- $st := "unsupported" -}}
+                    {{- with $sym.kernels -}}
+                      {{- with index . $k.version -}}{{- $st = . -}}{{- end -}}
+                    {{- end -}}
+                    <td class="result">
+                      {{- if eq $st "verified" }}<span class="ok">ok</span>
+                      {{- else if eq $st "compiled" }}<span class="noise">skip</span>
+                      {{- else if eq $st "gap" }}<span class="warn">gap</span>
+                      {{- else }}<span class="noise">-</span>
+                      {{- end -}}
+                    </td>
+                  {{ end }}
+                {{ else }}
+                  <td class="result"><span class="{{ $symClass }}">{{ $sym.status }}</span></td>
+                  <td class="result"></td>
+                {{ end }}
+                <td class="count">{{ with $sym.reason }}{{ . }}{{ else }}-{{ end }}</td>
               </tr>
             {{ end }}
           {{ end }}
@@ -112,7 +149,11 @@
           {{- if ge (len .) 19 -}}{{- $ts = printf "%s UTC" (replace (substr . 0 19) "T" " ") -}}{{- end -}}
           <span>generated <code>{{ $ts }}</code></span>
         {{ end }}
-        <span><a href="{{ $rawPath | relURL }}">[raw stdlib.jsonl]</a></span>
+        {{ if $multi }}
+          <span>raw:{{ range $data.kernels }} <a href="{{ .rawPath | relURL }}">[{{ .version }}.jsonl]</a>{{ end }}</span>
+        {{ else }}
+          <span><a href="{{ $rawPath | relURL }}">[raw stdlib.jsonl]</a></span>
+        {{ end }}
       </div>
     </div>
 
@@ -130,7 +171,7 @@
         childrenByPkg.get(id).push(cr);
       }
       const expanded = new Set();
-      const baseSuffix = summary ? summary.textContent.replace(/^\d+ packages/, '') : '';
+      const baseSummary = summary ? summary.textContent : '';
 
       const apply = () => {
         const needle = (q.value || '').trim().toLowerCase();
@@ -152,7 +193,7 @@
           for (const k of kids) k.hidden = !showKids;
           if (visible) shown++;
         }
-        if (summary) summary.textContent = shown + ' packages' + baseSuffix;
+        if (summary) summary.textContent = baseSummary.replace(/\b\d+ packages\b/, shown + ' packages');
       };
 
       for (const r of pkgRows) {

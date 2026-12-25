@@ -34,6 +34,10 @@ const (
 	KernelVMProfilesEnv = "RURAQ_VM_PROFILES"
 	// KernelELFCacheEnv specifies the directory used to cache compiled kernel test ELFs.
 	KernelELFCacheEnv = "RURAQ_ELF_CACHE_DIR"
+	// StdlibCacheOnlyEnv disables on-demand compilation in TestStdlibAudit
+	// when set to "1", requiring every probe and curated fixture to hit
+	// RURAQ_ELF_CACHE_DIR.
+	StdlibCacheOnlyEnv = "RURAQ_STDLIB_CACHE_ONLY"
 	// ArtifactDirEnv overrides the directory where content-addressed test ELF artifacts are saved.
 	ArtifactDirEnv = "RURAQ_ARTIFACT_DIR"
 )
@@ -62,6 +66,12 @@ func RequireKernel(t testing.TB) {
 // VMProfilesEnabled reports whether kernel VM profiling logs are enabled.
 func VMProfilesEnabled() bool {
 	return os.Getenv(KernelVMProfilesEnv) == "1"
+}
+
+// StdlibCacheOnly reports whether TestStdlibAudit requires precompiled cache
+// entries in RURAQ_ELF_CACHE_DIR instead of compiling on demand.
+func StdlibCacheOnly() bool {
+	return os.Getenv(StdlibCacheOnlyEnv) == "1"
 }
 
 // KernelRelease returns the running kernel's uname release string.
@@ -175,6 +185,54 @@ func WriteCachedELF(key string, object []byte) error {
 	}
 	path := filepath.Join(cacheDir, key+".o")
 	return WriteContentAddressedFile(path, object)
+}
+
+// ReadCachedCompileError reads a cached plain UTF-8 compile error message by
+// key from RURAQ_ELF_CACHE_DIR.
+func ReadCachedCompileError(key string) (string, bool) {
+	cacheDir := os.Getenv(KernelELFCacheEnv)
+	if cacheDir == "" {
+		return "", false
+	}
+	path := filepath.Join(cacheDir, key+".err")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}
+
+// WriteCachedCompileError atomically writes a plain UTF-8 compile error message
+// by key to RURAQ_ELF_CACHE_DIR.
+func WriteCachedCompileError(key, errMsg string) error {
+	cacheDir := os.Getenv(KernelELFCacheEnv)
+	if cacheDir == "" {
+		return nil
+	}
+	path := filepath.Join(cacheDir, key+".err")
+	file, err := os.CreateTemp(cacheDir, ".err-*")
+	if err != nil {
+		return fmt.Errorf("create temporary file for cached compile error %q: %w", path, err)
+	}
+	tmpPath := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := file.WriteString(errMsg); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write cached compile error %q: %w", path, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close cached compile error %q: %w", path, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("publish cached compile error %q: %w", path, err)
+	}
+	cleanup = false
+	return nil
 }
 
 // KernelCompilePath resolves an internal/testdata/... relative source path
