@@ -63,7 +63,7 @@ func TestHelpEntriesValid(t *testing.T) {
 		}
 	}
 
-	expectedTopics := []string{"directives", "maps", "environment", "restrictions", "stdlib", "btf"}
+	expectedTopics := []string{"directives", "maps", "restrictions", "stdlib", "btf"}
 	for _, topic := range expectedTopics {
 		var stdout, stderr bytes.Buffer
 		if err := run([]string{"help", topic}, &stdout, &stderr); err != nil {

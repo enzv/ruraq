@@ -91,45 +91,6 @@ BPF and are rejected at compile time.
 `,
 	},
 	{
-		Name:  "environment",
-		Short: "environment variables and kernel BTF resolution",
-		Long: `Ruraq reads a small set of environment variables for compiler diagnostics and
-kernel verification workflows, and resolves reference kernel BTF lazily.
-
-Compiler diagnostics:
-
-  - RURAQ_DEBUG: enables phase-level debug logging when the -debug flag is not
-    passed on the command line. Set it to "all" or a comma-separated list of
-    phases: load, mir, analyze, lower, regalloc, emit, verify.
-
-Kernel test and verification tooling:
-
-  - RURAQ_KERNEL_TESTS: set to 1 to enable Linux BPF kernel verifier tests
-    (TestKernel_*) when running go test.
-  - RURAQ_ELF_CACHE_DIR: directory used to cache compiled ELF objects across
-    kernel test runs.
-  - RURAQ_ARTIFACT_DIR: directory where kernel test runs store compiled
-    objects, JSONL logs, and profile outputs.
-  - RURAQ_VM_PROFILES: set to 1 to record per-phase timing profiles during VM
-    kernel test runs.
-
-Lazy kernel BTF resolution:
-
-Programs that do not depend on kernel BTF prototypes (such as standalone XDP or
-TC hooks without kfuncs) do not read host BTF during compilation. When a hook
-or kfunc requires reference BTF, Ruraq checks sources in this order:
-
-  1. Explicit -kernel-btf flag (a BTF file or a directory containing
-     vmlinux.btf).
-  2. A vmlinux.btf file in the module root directory, if present.
-  3. The running Linux kernel at /sys/kernel/btf/vmlinux.
-
-Standard Go build environment variables (GOOS, GOARCH, GOFLAGS) control Go
-source selection and build tags, while emitted BPF objects always target 64-bit
-little-endian BPF (bpfel).
-`,
-	},
-	{
 		Name:  "restrictions",
 		Short: "static BPF stack, instruction, loop, and recursion limits",
 		Long: `Every compiled eBPF program must satisfy Ruraq's static resource and safety

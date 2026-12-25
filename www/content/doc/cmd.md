@@ -21,7 +21,6 @@ Command ruraq compiles Go packages into Linux eBPF ELF objects and package-nativ
 	Additional help topics:
 	    directives    compiler directives (//ruraq:section, //ruraq:map, ...)
 	    maps          native Go types lowered to BPF maps and kernel primitives
-	    environment   environment variables and kernel BTF resolution
 	    restrictions  static BPF stack, instruction, loop, and recursion limits
 	    stdlib        standard library reachability and kernel lowerings
 	    btf           emitted BTF metadata, CO-RE relocations, and -kernel-btf
@@ -34,10 +33,11 @@ Command ruraq compiles Go packages into Linux eBPF ELF objects and package-nativ
 
 Build compiles Go packages into BPF ELF objects and generates package-native zbpf.go integration. BTF and supported CO-RE relocations are enabled by default.
 
-The output option selects an ELF file or output directory. Use -split to emit one object per selected entry, or -elf-only to omit generated Go bindings. Use -check to verify that generated artifacts match the files on disk. Use -v to print compiled entries and enable Info logs, or -debug to enable phase logs.
+The output option selects an ELF file or output directory. Use -split to emit one object per selected entry, or -elf-only to omit generated Go bindings. Use -check to verify that generated artifacts match the files on disk, or -a to force rebuilding packages that are already cached. Use -v to print compiled entries and enable Info logs, or -debug to enable phase logs.
 
 Go build tags are passed with -tags. Use -entry to select an entry function, -license to set the BPF license, and -kernel-btf to provide reference BTF.
 
+	-a	force rebuilding of packages that are already up-to-date
 	-check
 		verify generated artifacts match disk without writing
 	-debug string
@@ -154,31 +154,6 @@ Explicit kernel primitives in package ruraq cover BPF map types with no direct G
 	var events = make(chan<- Event, 4096)
 
 Map iteration with range and len on persistent hash maps are not supported in BPF and are rejected at compile time.
-
-## Environment {#hdr-Environment}
-
-Ruraq reads a small set of environment variables for compiler diagnostics and kernel verification workflows, and resolves reference kernel BTF lazily.
-
-Compiler diagnostics:
-
-  - RURAQ\_DEBUG: enables phase-level debug logging when the -debug flag is not passed on the command line. Set it to "all" or a comma-separated list of phases: load, mir, analyze, lower, regalloc, emit, verify.
-
-Kernel test and verification tooling:
-
-  - RURAQ\_KERNEL\_TESTS: set to 1 to enable Linux BPF kernel verifier tests (TestKernel\_\*) when running go test.
-  - RURAQ\_ELF\_CACHE\_DIR: directory used to cache compiled ELF objects across kernel test runs.
-  - RURAQ\_ARTIFACT\_DIR: directory where kernel test runs store compiled objects, JSONL logs, and profile outputs.
-  - RURAQ\_VM\_PROFILES: set to 1 to record per-phase timing profiles during VM kernel test runs.
-
-Lazy kernel BTF resolution:
-
-Programs that do not depend on kernel BTF prototypes (such as standalone XDP or TC hooks without kfuncs) do not read host BTF during compilation. When a hook or kfunc requires reference BTF, Ruraq checks sources in this order:
-
- 1. Explicit -kernel-btf flag (a BTF file or a directory containing vmlinux.btf).
- 2. A vmlinux.btf file in the module root directory, if present.
- 3. The running Linux kernel at /sys/kernel/btf/vmlinux.
-
-Standard Go build environment variables (GOOS, GOARCH, GOFLAGS) control Go source selection and build tags, while emitted BPF objects always target 64-bit little-endian BPF (bpfel).
 
 ## Restrictions {#hdr-Restrictions}
 
