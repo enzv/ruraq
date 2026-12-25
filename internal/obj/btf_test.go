@@ -7,6 +7,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -14,6 +21,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/sys/unix"
+	"golang.org/x/tools/txtar"
 )
 
 func TestCOREObjectRelocationKinds(t *testing.T) {
@@ -290,5 +298,285 @@ func TestCOREObjectRejectsInvalidRelocation(t *testing.T) {
 	}, nil, nil, nil, binary.LittleEndian, "")
 	if err == nil || !strings.Contains(err.Error(), "conflicting local type-ID") {
 		t.Errorf("BuildBTFObjectSections() error = %v, want conflicting local type-ID", err)
+	}
+}
+
+func TestBTFMapPinningRoundTrip(t *testing.T) {
+	u32 := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
+	u64 := &btf.Int{Name: "uint64", Size: 8, Encoding: btf.Unsigned}
+	entryBTF := &btf.Func{
+		Name:    "pin_entry",
+		Linkage: btf.GlobalFunc,
+		Type:    &btf.FuncProto{Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}},
+	}
+	insns := asm.Instructions{
+		btf.WithFuncMetadata(asm.LoadMapPtr(asm.R1, 0).WithReference("pinned_map").WithSymbol("pin_entry"), entryBTF),
+		asm.LoadMapPtr(asm.R2, 0).WithReference("unpinned_map"),
+		asm.Mov.Imm(asm.R0, 2),
+		asm.Return(),
+	}
+	prog := &ebpf.ProgramSpec{
+		Name:         "pin_entry",
+		Type:         ebpf.XDP,
+		AttachType:   ebpf.AttachXDP,
+		SectionName:  "xdp",
+		License:      "GPL",
+		Instructions: insns,
+	}
+	maps := map[string]*ebpf.MapSpec{
+		"pinned_map": {
+			Name:       "pinned_map",
+			Type:       ebpf.Hash,
+			KeySize:    4,
+			ValueSize:  8,
+			MaxEntries: 64,
+			Pinning:    ebpf.PinByName,
+		},
+		"unpinned_map": {
+			Name:       "unpinned_map",
+			Type:       ebpf.Hash,
+			KeySize:    4,
+			ValueSize:  8,
+			MaxEntries: 64,
+		},
+	}
+	descs := map[string]MapDescriptor{
+		"pinned_map": {
+			Name:       "pinned_map",
+			Kind:       ebpf.Hash,
+			KeyBTF:     u32,
+			ValueBTF:   u64,
+			MaxEntries: 64,
+			Pinning:    ebpf.PinByName,
+		},
+		"unpinned_map": {
+			Name:       "unpinned_map",
+			Kind:       ebpf.Hash,
+			KeyBTF:     u32,
+			ValueBTF:   u64,
+			MaxEntries: 64,
+			Pinning:    ebpf.PinNone,
+		},
+	}
+	sources := map[string]SourceLocation{
+		"pin_entry": {FileName: "btf_test.go", Line: "func pin_entry()", LineCol: 1 << 10},
+	}
+
+	object, err := WriteELFObject(prog, true, "", []string{"pin_entry"}, maps, descs, nil, binary.LittleEndian, true, nil, nil, sources, "", nil)
+	if err != nil {
+		t.Fatalf("WriteELFObject: %v", err)
+	}
+
+	coll, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		t.Fatalf("ebpf.LoadCollectionSpecFromReader: %v", err)
+	}
+	if got := coll.Maps["pinned_map"].Pinning; got != ebpf.PinByName {
+		t.Fatalf("pinned_map.Pinning = %v, want %v", got, ebpf.PinByName)
+	}
+	if got := coll.Maps["unpinned_map"].Pinning; got != ebpf.PinNone {
+		t.Fatalf("unpinned_map.Pinning = %v, want %v", got, ebpf.PinNone)
+	}
+
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var mapsSec *btf.Datasec
+	if err := spec.TypeByName(".maps", &mapsSec); err != nil {
+		t.Fatalf("missing .maps Datasec: %v", err)
+	}
+	var pinnedSize, unpinnedSize uint32
+	for _, v := range mapsSec.Vars {
+		bv, ok := v.Type.(*btf.Var)
+		if !ok {
+			t.Fatalf("unexpected .maps entry %T", v.Type)
+		}
+		st, ok := bv.Type.(*btf.Struct)
+		if !ok {
+			t.Fatalf("map %q BTF type = %T, want *btf.Struct", bv.Name, bv.Type)
+		}
+		hasPinning := false
+		for _, m := range st.Members {
+			if m.Name == "pinning" {
+				hasPinning = true
+				ptr, ok := m.Type.(*btf.Pointer)
+				if !ok {
+					t.Fatalf("pinning member type = %T, want *btf.Pointer", m.Type)
+				}
+				arr, ok := ptr.Target.(*btf.Array)
+				if !ok || arr.Nelems != uint32(ebpf.PinByName) {
+					t.Fatalf("pinning target = %#v, want array nelems=%d", ptr.Target, ebpf.PinByName)
+				}
+			}
+		}
+		switch bv.Name {
+		case "pinned_map":
+			pinnedSize = v.Size
+			if !hasPinning {
+				t.Error("pinned_map BTF struct missing pinning member")
+			}
+		case "unpinned_map":
+			unpinnedSize = v.Size
+			if hasPinning {
+				t.Error("unpinned_map BTF struct unexpectedly contains pinning member")
+			}
+		}
+	}
+	if pinnedSize != unpinnedSize+8 {
+		t.Errorf("pinned_map BTF size = %d, unpinned_map size = %d; want difference of 8 bytes", pinnedSize, unpinnedSize)
+	}
+}
+
+func TestSanitizeBTFIdentifier(t *testing.T) {
+	validIdent := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+	t1 := types.Typ[types.Uint32]
+	t2 := types.Typ[types.Uint64]
+	t3 := types.Typ[types.Int32]
+
+	seen := make(map[string]types.Type)
+	cases := []struct {
+		raw  string
+		typ  types.Type
+		want string
+	}{
+		{"FlowKey", t1, "FlowKey"},
+		{"AuditAlert", t2, "AuditAlert"},
+		{"FlowKey", t1, "FlowKey"},   // identical type keeps original name
+		{"FlowKey", t2, "FlowKey_2"}, // distinct type disambiguated
+		{"FlowKey", t3, "FlowKey_3"}, // third distinct type
+		{"FlowKey", t2, "FlowKey_2"}, // deterministic on repeat
+		{"pkg/sub.Box[uint32]", t1, "pkg_sub_Box_uint32"},
+		{"pkg/sub.Pair[uint32, uint64]", t2, "pkg_sub_Pair_uint32_uint64"},
+		{"123foo[bar]", t1, "_123foo_bar"},
+		{"", t1, "_"},
+		{"///...", t2, "__2"},
+	}
+	for _, tc := range cases {
+		got := sanitizeBTFIdentifier(tc.raw, seen, tc.typ)
+		if got != tc.want {
+			t.Errorf("sanitizeBTFIdentifier(%q, %v) = %q, want %q", tc.raw, tc.typ, got, tc.want)
+		}
+		if !validIdent.MatchString(got) {
+			t.Errorf("sanitizeBTFIdentifier(%q) = %q does not match C identifier syntax", tc.raw, got)
+		}
+	}
+
+	// Verify BTFTypeForGo preserves plain struct names, sanitizes generic
+	// instantiations, disambiguates colliding types from distinct packages,
+	// and preserves KernelType / UAPIContextStruct / Datasec names untouched.
+	fset := token.NewFileSet()
+	parsePkg := func(pkgPath, src string) *types.Package {
+		t.Helper()
+		file, err := parser.ParseFile(fset, pkgPath+".go", src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", pkgPath, err)
+		}
+		cfg := types.Config{Importer: importer.Default()}
+		pkg, err := cfg.Check(pkgPath, fset, []*ast.File{file}, nil)
+		if err != nil {
+			t.Fatalf("typecheck %s: %v", pkgPath, err)
+		}
+		return pkg
+	}
+
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "btf_sanitize.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/btf_sanitize.txtar: %v", err)
+	}
+	fixtureFiles := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		fixtureFiles[f.Name] = string(f.Data)
+	}
+	pkgA := parsePkg("example.com/a", fixtureFiles["a.go"])
+	pkgB := parsePkg("example.com/b", fixtureFiles["b.go"])
+	sizes := types.SizesFor("gc", "amd64")
+
+	holderType := pkgA.Scope().Lookup("Holder").Type()
+	holderBTF, err := BTFTypeForGo(holderType, "ruraq.dev", sizes)
+	if err != nil {
+		t.Fatalf("BTFTypeForGo(Holder): %v", err)
+	}
+	holderTD, ok := holderBTF.(*btf.Typedef)
+	if !ok || holderTD.Name != "Holder" {
+		t.Fatalf("Holder BTF = %#v, want typedef Holder", holderBTF)
+	}
+	holderStruct := holderTD.Type.(*btf.Struct)
+	wantMemberTypes := map[string]string{
+		"Plain": "FlowKey",
+		"B32":   "Box_uint32",
+		"B64":   "Box_uint64",
+	}
+	for _, m := range holderStruct.Members {
+		td, ok := m.Type.(*btf.Typedef)
+		if !ok {
+			t.Fatalf("member %q type = %T, want *btf.Typedef", m.Name, m.Type)
+		}
+		if td.Name != wantMemberTypes[m.Name] {
+			t.Errorf("member %q BTF name = %q, want %q", m.Name, td.Name, wantMemberTypes[m.Name])
+		}
+		if !validIdent.MatchString(td.Name) {
+			t.Errorf("member %q BTF name %q is not a valid C identifier", m.Name, td.Name)
+		}
+	}
+
+	// Colliding FlowKey across two maps in one object gets FlowKey and FlowKey_2,
+	// while .maps, .rodata Datasecs and kernel projections remain untouched.
+	keyA := pkgA.Scope().Lookup("FlowKey").Type()
+	keyB := pkgB.Scope().Lookup("FlowKey").Type()
+	u32 := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
+	rodataDS := &btf.Datasec{
+		Name: ".rodata",
+		Size: 4,
+		Vars: []btf.VarSecinfo{{
+			Type:   &btf.Var{Name: "cfg", Type: u32, Linkage: btf.GlobalVar},
+			Offset: 0,
+			Size:   4,
+		}},
+	}
+	fn := Function{
+		Name:         "entry",
+		Section:      "xdp",
+		Instructions: asm.Instructions{asm.Return()},
+		Source:       SourceLocation{FileName: "btf_test.go", Line: "func entry()", LineCol: 1 << 10},
+	}
+	btfData, _, _, err := BuildBTFObjectSections(
+		[]Function{fn},
+		nil,
+		[]btf.Type{rodataDS, TaskProjection.Root, UAPIContextLayouts["bpf_sock"]},
+		nil,
+		map[string]MapDescriptor{
+			"map_a": {Name: "map_a", Kind: ebpf.Hash, KeyType: keyA, ValueBTF: u32, Sizes: sizes, MaxEntries: 8},
+			"map_b": {Name: "map_b", Kind: ebpf.Hash, KeyType: keyB, ValueBTF: u32, Sizes: sizes, MaxEntries: 8},
+		},
+		binary.LittleEndian,
+		"ruraq.dev",
+	)
+	if err != nil {
+		t.Fatalf("BuildBTFObjectSections: %v", err)
+	}
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(btfData))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var td1, td2 *btf.Typedef
+	if err := spec.TypeByName("FlowKey", &td1); err != nil {
+		t.Fatalf("missing FlowKey typedef: %v", err)
+	}
+	if err := spec.TypeByName("FlowKey_2", &td2); err != nil {
+		t.Fatalf("missing disambiguated FlowKey_2 typedef: %v", err)
+	}
+	for _, dsName := range []string{".maps", ".rodata"} {
+		var ds *btf.Datasec
+		if err := spec.TypeByName(dsName, &ds); err != nil {
+			t.Errorf("Datasec %q was altered or missing: %v", dsName, err)
+		}
+	}
+	for _, kernelName := range []string{"task_struct", "bpf_sock"} {
+		var st *btf.Struct
+		if err := spec.TypeByName(kernelName, &st); err != nil {
+			t.Errorf("kernel projection %q was altered or missing: %v", kernelName, err)
+		}
 	}
 }

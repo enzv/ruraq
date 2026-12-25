@@ -1,0 +1,24 @@
+BTF C identifier sanitization and collision disambiguation fixtures.
+
+-- a.go --
+package a
+
+type FlowKey struct {
+	Src uint32
+}
+
+type Box[T any] struct {
+	Value T
+}
+
+type Holder struct {
+	Plain FlowKey
+	B32   Box[uint32]
+	B64   Box[uint64]
+}
+-- b.go --
+package b
+
+type FlowKey struct {
+	Dst uint64
+}

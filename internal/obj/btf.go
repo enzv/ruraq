@@ -1509,8 +1509,86 @@ func BTFDynamicObjectType(typ types.Type, packagePath string, sizes types.Sizes)
 	return &copied, nil
 }
 
+func isValidBTFCIdentifier(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func sameBTFGoType(a, b types.Type) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return types.Identical(a, b)
+}
+
+func sanitizeBTFIdentifier(name string, seen map[string]types.Type, t types.Type) string {
+	base := name
+	if !isValidBTFCIdentifier(base) {
+		var b strings.Builder
+		b.Grow(len(name) + 1)
+		prevUnderscore := false
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			isIdentChar := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+			if !isIdentChar {
+				c = '_'
+			}
+			if c == '_' {
+				if prevUnderscore {
+					continue
+				}
+				prevUnderscore = true
+			} else {
+				prevUnderscore = false
+			}
+			b.WriteByte(c)
+		}
+		base = strings.TrimRight(b.String(), "_")
+		if base == "" {
+			base = "_"
+		} else if base[0] >= '0' && base[0] <= '9' {
+			base = "_" + base
+		}
+	}
+	if seen == nil {
+		return base
+	}
+	if existing, exists := seen[base]; !exists || sameBTFGoType(existing, t) {
+		seen[base] = t
+		return base
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := fmt.Sprintf("%s_%d", base, suffix)
+		if existing, exists := seen[candidate]; !exists || sameBTFGoType(existing, t) {
+			seen[candidate] = t
+			return candidate
+		}
+	}
+}
+
 // BTFTypeForGo translates a Go type into its BPF BTF representation.
 func BTFTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
+	return btfTypeForGo(typ, sourcePackagePath, sizes, make(map[string]types.Type))
+}
+
+func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes, seen map[string]types.Type) (btf.Type, error) {
 	typ = types.Unalias(typ)
 	if isErrorType(typ) {
 		return &btf.Int{Name: "u64", Size: 8, Encoding: btf.Unsigned}, nil
@@ -1565,16 +1643,25 @@ func BTFTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (
 		if NamedContextPointerTarget(typ, sourcePackagePath) {
 			return &btf.Pointer{Target: &btf.Void{}}, nil
 		}
-		underlying, err := BTFTypeForGo(typ.Underlying(), sourcePackagePath, sizes)
+		underlying, err := btfTypeForGo(typ.Underlying(), sourcePackagePath, sizes, seen)
 		if err != nil {
 			return nil, err
 		}
-		return &btf.Typedef{Name: typ.Obj().Name(), Type: underlying}, nil
+		rawName := typ.Obj().Name()
+		if typ.TypeArgs().Len() > 0 {
+			rawName = types.TypeString(typ, func(pkg *types.Package) string {
+				if pkg == nil || pkg == typ.Obj().Pkg() {
+					return ""
+				}
+				return pkg.Name()
+			})
+		}
+		return &btf.Typedef{Name: sanitizeBTFIdentifier(rawName, seen, typ), Type: underlying}, nil
 	case *types.Pointer:
 		if named, ok := types.Unalias(typ.Elem()).(*types.Named); ok && NamedContextType(named, sourcePackagePath) {
 			return &btf.Pointer{Target: &btf.Void{}}, nil
 		}
-		element, err := BTFTypeForGo(typ.Elem(), sourcePackagePath, sizes)
+		element, err := btfTypeForGo(typ.Elem(), sourcePackagePath, sizes, seen)
 		if err != nil {
 			return nil, diag.Wrap(fmt.Sprintf("pointer target %s", typ.Elem()), err)
 		}
@@ -1583,7 +1670,7 @@ func BTFTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (
 		if typ.Len() < 0 || typ.Len() > math.MaxUint32 {
 			return nil, diag.Errorf("array length %d is not represented in the supported BTF profile", typ.Len())
 		}
-		element, err := BTFTypeForGo(typ.Elem(), sourcePackagePath, sizes)
+		element, err := btfTypeForGo(typ.Elem(), sourcePackagePath, sizes, seen)
 		if err != nil {
 			return nil, diag.Wrap(fmt.Sprintf("array element %s", typ.Elem()), err)
 		}
@@ -1598,7 +1685,7 @@ func BTFTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (
 			types.NewVar(token.NoPos, nil, "len", types.Typ[types.Int]),
 			types.NewVar(token.NoPos, nil, "cap", types.Typ[types.Int]),
 		}
-		return BTFTypeForGo(types.NewStruct(fields, nil), sourcePackagePath, sizes)
+		return btfTypeForGo(types.NewStruct(fields, nil), sourcePackagePath, sizes, seen)
 	case *types.Struct:
 		if sizes == nil {
 			return nil, diag.Errorf("Go type sizes are unavailable for struct %s", typ)
@@ -1619,7 +1706,7 @@ func BTFTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (
 			if offset < 0 || uint64(offset) > math.MaxUint32/8 {
 				return nil, diag.Errorf("struct %s field %s offset %d is not represented in the supported BTF profile", typ, field.Name(), offset)
 			}
-			fieldType, err := BTFTypeForGo(field.Type(), sourcePackagePath, sizes)
+			fieldType, err := btfTypeForGo(field.Type(), sourcePackagePath, sizes, seen)
 			if err != nil {
 				return nil, diag.Wrap(fmt.Sprintf("struct %s field %s", typ, field.Name()), err)
 			}
@@ -1720,6 +1807,7 @@ type MapDescriptor struct {
 	MaxEntries     uint32
 	MapFlags       uint32
 	MapExtra       uint64
+	Pinning        ebpf.PinType
 	DataSection    bool
 	OmitBTFKey     bool
 	OmitBTFValue   bool
@@ -1769,8 +1857,9 @@ func BuildBTFObjectSections(functions []Function, relocations []CORERelocation, 
 	if mapNames := sortedMapDescriptorNames(maps); len(mapNames) != 0 {
 		var mapVars []btf.VarSecinfo
 		var sectionSize uint32
+		seenTypeNames := make(map[string]types.Type)
 		for _, name := range mapNames {
-			mapType, size, err := btfMapDefinition(name, maps[name], sourcePackagePath)
+			mapType, size, err := btfMapDefinitionWithSeen(name, maps[name], sourcePackagePath, seenTypeNames)
 			if err != nil {
 				return nil, nil, nil, diag.Wrap(fmt.Sprintf("map %q", name), err)
 			}
@@ -2173,6 +2262,10 @@ func sortedMapDescriptorNames(maps map[string]MapDescriptor) []string {
 }
 
 func btfMapDefinition(name string, desc MapDescriptor, sourcePackagePath string) (*btf.Struct, uint32, error) {
+	return btfMapDefinitionWithSeen(name, desc, sourcePackagePath, make(map[string]types.Type))
+}
+
+func btfMapDefinitionWithSeen(name string, desc MapDescriptor, sourcePackagePath string, seen map[string]types.Type) (*btf.Struct, uint32, error) {
 	uint32Type := &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}
 	indexType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
 	uintMacro := func(value uint32) btf.Type {
@@ -2189,7 +2282,7 @@ func btfMapDefinition(name string, desc MapDescriptor, sourcePackagePath string)
 		keyType := desc.KeyBTF
 		if keyType == nil {
 			var err error
-			keyType, err = BTFTypeForGo(desc.KeyType, sourcePackagePath, desc.Sizes)
+			keyType, err = btfTypeForGo(desc.KeyType, sourcePackagePath, desc.Sizes, seen)
 			if err != nil {
 				return nil, 0, diag.Wrap("map key type", err)
 			}
@@ -2206,7 +2299,7 @@ func btfMapDefinition(name string, desc MapDescriptor, sourcePackagePath string)
 		valueType := desc.ValueBTF
 		if valueType == nil {
 			var err error
-			valueType, err = BTFTypeForGo(desc.ValueType, sourcePackagePath, desc.Sizes)
+			valueType, err = btfTypeForGo(desc.ValueType, sourcePackagePath, desc.Sizes, seen)
 			if err != nil {
 				return nil, 0, diag.Wrap("map value type", err)
 			}
@@ -2222,15 +2315,19 @@ func btfMapDefinition(name string, desc MapDescriptor, sourcePackagePath string)
 		fields = append(fields, btf.Member{Name: "map_flags", Type: uintMacro(desc.MapFlags), Offset: btf.Bits(offset)})
 		offset += 64
 	}
+	if desc.Pinning == ebpf.PinByName {
+		fields = append(fields, btf.Member{Name: "pinning", Type: uintMacro(uint32(ebpf.PinByName)), Offset: btf.Bits(offset)})
+		offset += 64
+	}
 	if desc.Kind == ebpf.Arena {
 		fields = append(fields, btf.Member{Name: "map_extra", Type: &btf.Enum{
-			Name: "ruraq_map_extra_" + name, Size: 8,
+			Name: sanitizeBTFIdentifier("ruraq_map_extra_"+name, nil, nil), Size: 8,
 			Values: []btf.EnumValue{{Name: "___map_extra", Value: desc.MapExtra}},
 		}, Offset: btf.Bits(offset)})
 		offset += 64
 	}
 	if desc.InnerMap != nil {
-		innerStruct, _, err := btfMapDefinition(desc.InnerMap.Name, *desc.InnerMap, sourcePackagePath)
+		innerStruct, _, err := btfMapDefinitionWithSeen(desc.InnerMap.Name, *desc.InnerMap, sourcePackagePath, seen)
 		if err != nil {
 			return nil, 0, diag.Wrap("inner map template", err)
 		}
@@ -2248,7 +2345,7 @@ func btfMapDefinition(name string, desc MapDescriptor, sourcePackagePath string)
 	if size == 0 {
 		return nil, 0, diag.Errorf("map definition size is invalid")
 	}
-	return &btf.Struct{Name: "ruraq_map_" + name, Size: size, Members: fields}, size, nil
+	return &btf.Struct{Name: sanitizeBTFIdentifier("ruraq_map_"+name, nil, nil), Size: size, Members: fields}, size, nil
 }
 
 func marshalBTFWithStrings(builder *btf.Builder, byteOrder binary.ByteOrder, required []string) ([]byte, map[string]uint32, error) {
