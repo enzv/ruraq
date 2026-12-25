@@ -11,9 +11,13 @@ HUGO_FLAGS ?=
 
 # Benchmark options.
 BENCH_COUNT ?= 6
-BENCH_FILTER ?= .
+BENCH_FILTER ?= ^BenchmarkSweet/
 BASELINE ?= 0
 PROFILE ?= 0
+PERF ?= 0
+SWEET ?= 0
+SWEET_CACHE ?= $(HOME)/.cache/ruraq-sweet
+BENCH_PKGS ?= ./cmd/ruraq
 
 # Test / kernel audit options.
 AUDIT ?= 0
@@ -90,7 +94,11 @@ check:
 
 bench:
 	cd "$(srcdir)" && $(GO) generate ./examples/...
-	cd "$(srcdir)" && $(GO) test -run='^$$' -bench='$(BENCH_FILTER)' -benchmem -count=$(BENCH_COUNT) $(if $(filter 1,$(PROFILE)),-cpuprofile=cpu.pprof -memprofile=mem.pprof,) ./internal/bpf ./examples/... > bench.new
+	cd "$(srcdir)" && RURAQ_SWEET="$(SWEET)" RURAQ_SWEET_CACHE="$(SWEET_CACHE)" \
+		RURAQ_SWEET_PERF="$(PERF)" \
+		$(if $(filter 1,$(PROFILE)),RURAQ_SWEET_PROFILE_DIR="$(abspath $(srcdir))",) \
+		$(GO) test -timeout=60m -run='^$$' -bench='$(BENCH_FILTER)' -benchmem \
+		-count=$(BENCH_COUNT) $(BENCH_PKGS) > bench.new
 	@cat "$(srcdir)/bench.new"
 	@set -eu; \
 	cd "$(srcdir)"; \
@@ -350,6 +358,6 @@ release:
 	for artifact in $$artifacts; do (cd dist && sha256sum "$$artifact") >> dist/SHA256SUMS; done
 
 clean:
-	rm -f "$(program)" bench.old bench.new *.pprof www/static/data/stdlib.jsonl
+	rm -f "$(program)" bench.old bench.new *.pprof trace.out perf.data www/static/data/stdlib.jsonl
 	rm -rf dist .build www/static/data/kernels
 	if test -d .artifacts; then $(FLOCK) $(FLOCKFLAGS) . rm -rf .artifacts; fi
