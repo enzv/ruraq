@@ -230,6 +230,14 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 	return b.storeIR(call.ID, asm.R0)
 }
 
+func (b *backend) emitKptrRelease(kfunc string) {
+	if kfunc != "" {
+		b.emit(kfuncCall(kfunc))
+		return
+	}
+	b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
+}
+
 func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCall, isStore bool) error {
 	unavail := b.valueLabelIR(call.ID, "kptr_xchg_unavail")
 	done := b.valueLabelIR(call.ID, "kptr_xchg_done")
@@ -268,18 +276,24 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 	}
 
 	if isStore {
-		skipRel := b.valueLabelIR(call.ID, "kptr_store_old_nil")
 		b.emit(
-			asm.JEq.Imm(asm.R0, 0, skipRel),
+			asm.JEq.Imm(asm.R0, 0, done),
 			asm.Mov.Reg(asm.R1, asm.R0),
 		)
-		if op.Kfunc != "" {
-			b.emit(kfuncCall(op.Kfunc))
-		} else {
-			b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
-		}
-		b.mark(skipRel)
+		b.emitKptrRelease(op.Kfunc)
+		b.emit(asm.Ja.Label(done))
+
 		b.mark(unavail)
+		// When the map slot lookup fails (or the verifier explores the NULL
+		// branch on kernels before 6.13), release the unconsumed input kptr.
+		if !op.InputNil {
+			if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
+				return err
+			}
+			b.zeroValueStorageIR(call.Call.Args[1])
+			b.emit(asm.JEq.Imm(asm.R1, 0, done))
+			b.emitKptrRelease(op.Kfunc)
+		}
 		b.mark(done)
 		return nil
 	}
@@ -287,6 +301,16 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 	// Swap returns old *T (or nil on lookup failure).
 	b.emit(asm.Ja.Label(done))
 	b.mark(unavail)
+	if !op.InputNil {
+		unavailNil := b.valueLabelIR(call.ID, "kptr_xchg_unavail_nil")
+		if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
+			return err
+		}
+		b.zeroValueStorageIR(call.Call.Args[1])
+		b.emit(asm.JEq.Imm(asm.R1, 0, unavailNil))
+		b.emitKptrRelease(op.Kfunc)
+		b.mark(unavailNil)
+	}
 	b.emit(asm.Mov.Imm(asm.R0, 0))
 	b.mark(done)
 	return b.storeIR(call.ID, asm.R0)
@@ -325,20 +349,12 @@ func (b *backend) lowerKptrSetIR(call *InstructionIR, op dynamicObjectCall) erro
 	b.emit(asm.LoadMem(asm.R2, asm.R10, b.ksockScratch+8, asm.DWord), kernelHelperInstruction(asm.FnKptrXchg), asm.JEq.Imm(asm.R0, 0, allocated))
 	b.mark(dropOld)
 	b.emit(asm.Mov.Reg(asm.R1, asm.R0))
-	if op.Kfunc != "" {
-		b.emit(kfuncCall(op.Kfunc))
-	} else {
-		b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
-	}
+	b.emitKptrRelease(op.Kfunc)
 	b.mark(allocated)
 	b.emit(asm.Ja.Label(done))
 	b.mark(unavailable)
 	b.emit(asm.LoadMem(asm.R1, asm.R10, b.ksockScratch+8, asm.DWord), asm.JEq.Imm(asm.R1, 0, done))
-	if op.Kfunc != "" {
-		b.emit(kfuncCall(op.Kfunc))
-	} else {
-		b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
-	}
+	b.emitKptrRelease(op.Kfunc)
 	b.mark(done)
 	return nil
 }
@@ -354,11 +370,7 @@ func (b *backend) lowerKptrClearIR(call *InstructionIR, op dynamicObjectCall) er
 		b.emit(asm.JEq.Imm(asm.R1, 0, done))
 	}
 	b.emit(asm.Mov.Imm(asm.R2, 0), kernelHelperInstruction(asm.FnKptrXchg), asm.JEq.Imm(asm.R0, 0, done), asm.Mov.Reg(asm.R1, asm.R0))
-	if op.Kfunc != "" {
-		b.emit(kfuncCall(op.Kfunc))
-	} else {
-		b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
-	}
+	b.emitKptrRelease(op.Kfunc)
 	b.mark(done)
 	return nil
 }

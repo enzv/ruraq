@@ -6316,14 +6316,31 @@ func TestLibbpfBpftoolInterop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read linked.o: %v", err)
 		}
-		_, linkedShInfo, linkedSyms := assertELFSymtabPartition(t, linkedBytes)
+		linkedELF, err := elf.NewFile(bytes.NewReader(linkedBytes))
+		if err != nil {
+			t.Fatalf("linked.o: elf.NewFile: %v", err)
+		}
+		defer func() { _ = linkedELF.Close() }()
+		// bpftool gen object (libbpf linker) may leave .symtab sh_info at 0, so
+		// verify the linked global symbols directly rather than enforcing
+		// ruraq's own sh_info partition check on bpftool's output.
+		linkedRawSyms, err := linkedELF.Symbols()
+		if err != nil {
+			t.Fatalf("linked.o: Symbols: %v", err)
+		}
+		linkedSyms := make(map[string]elf.Symbol, len(linkedRawSyms))
+		for _, sym := range linkedRawSyms {
+			if sym.Name != "" {
+				linkedSyms[sym.Name] = sym
+			}
+		}
 		for _, wantSym := range []string{"EvalPacket", "ScorePacket"} {
-			entry, ok := linkedSyms[wantSym]
+			sym, ok := linkedSyms[wantSym]
 			if !ok {
 				t.Fatalf("linked.o: missing global function %q", wantSym)
 			}
-			if entry.index < linkedShInfo || elf.ST_BIND(entry.sym.Info) != elf.STB_GLOBAL || elf.ST_TYPE(entry.sym.Info) != elf.STT_FUNC {
-				t.Errorf("linked.o: %s = (idx=%d, sym=%+v), want STB_GLOBAL STT_FUNC >= sh_info (%d)", wantSym, entry.index, entry.sym, linkedShInfo)
+			if elf.ST_BIND(sym.Info) != elf.STB_GLOBAL || elf.ST_TYPE(sym.Info) != elf.STT_FUNC || sym.Size == 0 {
+				t.Errorf("linked.o: %s = %+v, want non-empty STB_GLOBAL STT_FUNC", wantSym, sym)
 			}
 		}
 		linkedBTF, err := btf.LoadSpecFromReader(bytes.NewReader(linkedBytes))
@@ -11191,8 +11208,19 @@ func TestKernel_BTF_StructOpsRegistration(t *testing.T) {
 			t.Fatalf("load kernel selftest module: %v: %s", loadErr, output)
 		}
 		t.Cleanup(func() {
-			if output, err := exec.Command("modprobe", "-r", module).CombinedOutput(); err != nil {
-				t.Errorf("unload kernel selftest module: %v: %s", err, output)
+			// Linux releases BPF struct_ops module references asynchronously
+			// after an RCU grace period following collection.Close().
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				output, err := exec.Command("modprobe", "-r", module).CombinedOutput()
+				if err == nil || strings.Contains(string(output), "not currently loaded") || strings.Contains(string(output), "not found") {
+					return
+				}
+				if !strings.Contains(string(output), "is in use") || time.Now().After(deadline) {
+					t.Errorf("unload kernel selftest module %q: %v: %s", module, err, output)
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 		})
 		reference, err = btf.LoadKernelModuleSpec(module)
