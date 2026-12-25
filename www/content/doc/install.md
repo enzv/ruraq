@@ -8,7 +8,7 @@ weight: 10
 
 ## 1. Install the tool
 
-Add `ruraq` to your Go module:
+Requires Go 1.27+. Add `ruraq` to your Go module:
 
 ```sh
 go get -tool ruraq.dev/cmd/ruraq@v0
@@ -42,6 +42,8 @@ go tool ruraq verify -kernel-btf /path/to/vmlinux.btf filter.bpf.o
 ```
 
 ## Supported platforms
+
+**Go toolchain:** Requires **Go 1.27+** (matching `go.mod`). Installing via `go get -tool` builds `ruraq` with your local Go toolchain automatically; prebuilt release binaries match the Go minor series they were built with. See [Standard Library Coverage](/ref/stdlib/) for the exact Go release verified in CI.
 
 **Compiler host (`ruraq` CLI binaries):** CI cross-build checks (`make check`) validate the `ruraq` CLI and examples on `linux/amd64` and `linux/arm64`. Prebuilt static release binaries (`make release`) are built for Linux across all Go Linux architectures (`LINUX_GOARCHES`): `linux/386`, `linux/amd64`, `linux/arm`, `linux/arm64`, `linux/loong64`, `linux/mips`, `linux/mips64`, `linux/mips64le`, `linux/mipsle`, `linux/ppc64`, `linux/ppc64le`, `linux/riscv64`, and `linux/s390x`. On any supported Go toolchain host, `ruraq` can also be installed directly from source with `go get -tool`.
 
