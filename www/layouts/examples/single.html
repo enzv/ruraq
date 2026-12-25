@@ -11,18 +11,36 @@
 
   <h1 class="article-title">{{ if and $example $example.title }}{{ $example.title }}{{ else }}{{ .Title }}{{ end }}</h1>
   {{- if $example }}
-  <p class="article-version"><a href="{{ $ghURL }}" target="_blank" rel="noopener noreferrer">View full source on GitHub</a></p>
-  <div class="example-tags" aria-label="Example metadata">
+  <dl class="example-meta" aria-label="Example metadata">
+    <div class="example-meta-row">
+      <dt>Source</dt>
+      <dd><a href="{{ $ghURL }}" target="_blank" rel="noopener noreferrer">examples/{{ $slug }}</a></dd>
+    </div>
     {{- with $example.maps }}
-    <span class="example-tag example-tag-maps"><span class="example-tag-k">maps</span><span class="example-tag-v">{{ delimit . ", " }}</span></span>
+    <div class="example-meta-row">
+      <dt>Maps</dt>
+      <dd>{{ delimit . ", " }}</dd>
+    </div>
     {{- end }}
     {{- with $example.features }}
-    <span class="example-tag example-tag-feat"><span class="example-tag-k">features</span><span class="example-tag-v">{{ delimit . ", " }}</span></span>
+    <div class="example-meta-row">
+      <dt>Features</dt>
+      <dd>{{ delimit . ", " }}</dd>
+    </div>
+    {{- end }}
+    {{- with $example.stdlib }}
+    <div class="example-meta-row">
+      <dt>Stdlib</dt>
+      <dd>{{ delimit . ", " }}</dd>
+    </div>
     {{- end }}
     {{- with $example.verifiedKernels }}
-    <span class="example-tag example-tag-kern"><span class="example-tag-k"><span class="example-tag-dot" aria-hidden="true"></span>kernels</span><span class="example-tag-v">{{ index . 0 }}{{ if gt (len .) 1 }} to {{ index . (sub (len .) 1) }}{{ end }}</span></span>
+    <div class="example-meta-row">
+      <dt>Kernels</dt>
+      <dd>{{ index . 0 }}{{ if gt (len .) 1 }} to {{ index . (sub (len .) 1) }}{{ end }}</dd>
+    </div>
     {{- end }}
-  </div>
+  </dl>
   {{- end }}
 
   <div class="article-body doc-prose">

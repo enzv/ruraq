@@ -676,9 +676,11 @@ func summarizeExampleObjects(objs []compiler.PackageObject) (programs []exampleP
 		}
 		for _, s := range obj.Stdlib {
 			stdlibSet[s] = true
-			featSet[s] = true
 			orthoFeats["stdlib:"+s] = true
 		}
+	}
+	if stdlibSet["log/slog"] {
+		delete(featSet, "slog")
 	}
 	if len(programs) >= 2 {
 		featSet["multi-prog"] = true

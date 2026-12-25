@@ -2698,56 +2698,43 @@ table.build .case-name {
   border-top-right-radius: 0;
 }
 
-.example-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0 0 26px;
+.example-meta {
+  margin: 0 0 28px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  gap: 6px;
 }
 
-.example-tag {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  overflow: hidden;
-  font-family: var(--font-code);
-  font-size: 0.76rem;
-  line-height: 1;
-  background: var(--background);
+.example-meta-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  font-size: 0.85rem;
+  line-height: 1.5;
 }
 
-.example-tag-k {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 9px 5px 10px;
-  font-weight: 600;
+.example-meta dt {
+  margin: 0;
   color: var(--text-muted);
-  background: var(--surface);
-  border-right: 1px solid var(--border);
+  font-weight: 500;
 }
 
-.example-tag-v {
-  padding: 5px 10px 5px 9px;
+.example-meta dd {
+  margin: 0;
+  font-family: var(--font-code);
+  font-size: 0.82rem;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
-.example-tag-maps .example-tag-k {
-  background: var(--surface-ice);
-  color: var(--link);
-}
-
-.example-tag-feat .example-tag-k {
-  background: var(--amber-soft);
-  color: var(--amber-text);
-}
-
-.example-tag-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #16A34A;
+@media (max-width: 560px) {
+  .example-meta-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
 }
 
 .viewer-code[hidden] {
