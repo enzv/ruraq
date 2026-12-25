@@ -1973,6 +1973,16 @@ var kernelResourceCatalog = map[string]kernelResourceContract{
 		opaqueNonAllocatable: true,
 		abiVariant:           "linux-7.3-file-dynptr-v1",
 	},
+	"iterNum": {
+		goTypeName:           "iterNum",
+		btfStructName:        bpfIterNumStructName,
+		kernelManaged:        true,
+		stackOnly:            true,
+		kptrSupported:        false,
+		releaseKfunc:         bpfIterNumDestroyKfunc,
+		opaqueNonAllocatable: true,
+		abiVariant:           "linux-6.4-iter-num-v1",
+	},
 }
 
 var kernelCallTable = [...]KernelCallSpec{
@@ -2135,6 +2145,40 @@ var kernelCallTable = [...]KernelCallSpec{
 		requiresKernelBTF: true,
 		paramCount:        1,
 		abiVariant:        "linux-7.3-file-dynptr-v1",
+	}),
+	kernelCallFromOperation(kernelOperationContract{
+		symbol:            bpfIterNumNewKfunc,
+		resource:          "iterNum",
+		ownership:         kfuncOwnershipInitSlot,
+		memoryEffect:      "init_iter_num_slot",
+		requiresGPL:       true,
+		requiresKernelBTF: true,
+		paramCount:        3,
+		abiVariant:        "linux-6.4-iter-num-v1",
+	}),
+	kernelCallFromOperation(kernelOperationContract{
+		symbol:            bpfIterNumNextKfunc,
+		resource:          "iterNum",
+		flags:             kfRetNull,
+		ownership:         kfuncOwnershipBorrow,
+		memoryEffect:      "advance_iter_num_slot",
+		requiresGPL:       true,
+		requiresKernelBTF: true,
+		paramCount:        1,
+		returnsPointer:    true,
+		abiVariant:        "linux-6.4-iter-num-v1",
+	}),
+	kernelCallFromOperation(kernelOperationContract{
+		symbol:            bpfIterNumDestroyKfunc,
+		resource:          "iterNum",
+		flags:             kfRelease,
+		ownership:         kfuncOwnershipReleaseSlot,
+		memoryEffect:      "consume_iter_num_slot",
+		requiresGPL:       true,
+		requiresKernelBTF: true,
+		paramCount:        1,
+		returnsVoid:       true,
+		abiVariant:        "linux-6.4-iter-num-v1",
 	}),
 	kernelHelperCall(asm.FnTracePrintk, "FnTracePrintk"),
 	kernelHelperCall(asm.FnGetCurrentPidTgid, "FnGetCurrentPidTgid"),
@@ -2350,7 +2394,7 @@ func validateKernelOperationContract(symbol string, op kernelOperationContract) 
 				return FormatError("kernel operation %q has contradictory release contract", symbol)
 			}
 		case kfuncOwnershipReleaseSlot:
-			if op.returnsVoid || op.returnsPointer {
+			if op.returnsPointer {
 				return FormatError("kernel operation %q has contradictory slot release contract", symbol)
 			}
 		default:
@@ -2596,7 +2640,16 @@ func validateKfuncBTFPrototype(symbol string, spec *btf.Spec) (*btf.Func, error)
 			return nil
 		}
 		if op.returnsPointer {
-			if err := checkStructPtr(proto.Return, "return"); err != nil {
+			if symbol == bpfIterNumNextKfunc {
+				ptr, ok := btf.UnderlyingType(proto.Return).(*btf.Pointer)
+				if !ok {
+					return nil, FormatError("%s return in reference kernel BTF must be a pointer to int", symbol)
+				}
+				elem, ok := btf.UnderlyingType(ptr.Target).(*btf.Int)
+				if !ok || elem.Size != 4 || elem.Encoding != btf.Signed {
+					return nil, FormatError("%s return in reference kernel BTF must point to signed 32-bit int", symbol)
+				}
+			} else if err := checkStructPtr(proto.Return, "return"); err != nil {
 				return nil, err
 			}
 		}
@@ -2606,24 +2659,36 @@ func validateKfuncBTFPrototype(symbol string, spec *btf.Spec) (*btf.Func, error)
 			}
 		}
 		if op.ownership == kfuncOwnershipInitSlot && op.paramCount == 3 {
-			// bpf_dynptr_from_file(struct file *, u32, struct bpf_dynptr *ptr__uninit)
-			p0, ok := btf.UnderlyingType(proto.Params[0].Type).(*btf.Pointer)
-			if !ok {
-				return nil, FormatError("%s parameter 0 in reference kernel BTF must be a pointer to struct file", symbol)
-			}
-			st0, ok := btf.UnderlyingType(p0.Target).(*btf.Struct)
-			if !ok || st0.Name != "file" {
-				return nil, FormatError("%s parameter 0 in reference kernel BTF must point to struct file", symbol)
-			}
-			p1, ok := btf.UnderlyingType(proto.Params[1].Type).(*btf.Int)
-			if !ok || p1.Size != 4 || p1.Encoding != btf.Unsigned {
-				return nil, FormatError("%s parameter 1 in reference kernel BTF must be unsigned 32-bit flags", symbol)
-			}
-			if err := checkStructPtr(proto.Params[2].Type, "parameter 2"); err != nil {
-				return nil, err
-			}
-			if !strings.HasSuffix(proto.Params[2].Name, "__uninit") {
-				return nil, FormatError("%s parameter 2 in reference kernel BTF must carry __uninit annotation", symbol)
+			if symbol == bpfIterNumNewKfunc {
+				if err := checkStructPtr(proto.Params[0].Type, "parameter 0"); err != nil {
+					return nil, err
+				}
+				for idx := 1; idx <= 2; idx++ {
+					argInt, ok := btf.UnderlyingType(proto.Params[idx].Type).(*btf.Int)
+					if !ok || argInt.Size != 4 || argInt.Encoding != btf.Signed {
+						return nil, FormatError("%s parameter %d in reference kernel BTF must be signed 32-bit int", symbol, idx)
+					}
+				}
+			} else {
+				// bpf_dynptr_from_file(struct file *, u32, struct bpf_dynptr *ptr__uninit)
+				p0, ok := btf.UnderlyingType(proto.Params[0].Type).(*btf.Pointer)
+				if !ok {
+					return nil, FormatError("%s parameter 0 in reference kernel BTF must be a pointer to struct file", symbol)
+				}
+				st0, ok := btf.UnderlyingType(p0.Target).(*btf.Struct)
+				if !ok || st0.Name != "file" {
+					return nil, FormatError("%s parameter 0 in reference kernel BTF must point to struct file", symbol)
+				}
+				p1, ok := btf.UnderlyingType(proto.Params[1].Type).(*btf.Int)
+				if !ok || p1.Size != 4 || p1.Encoding != btf.Unsigned {
+					return nil, FormatError("%s parameter 1 in reference kernel BTF must be unsigned 32-bit flags", symbol)
+				}
+				if err := checkStructPtr(proto.Params[2].Type, "parameter 2"); err != nil {
+					return nil, err
+				}
+				if !strings.HasSuffix(proto.Params[2].Name, "__uninit") {
+					return nil, FormatError("%s parameter 2 in reference kernel BTF must carry __uninit annotation", symbol)
+				}
 			}
 		}
 	}
@@ -2660,4 +2725,83 @@ func resolveFileReaderBTFLayout(spec *btf.Spec) (*fileReaderBTFLayout, error) {
 		return nil, err
 	}
 	return &fileReaderBTFLayout{dynptrSize: dynptrStruct.Size}, nil
+}
+
+// emitIterNumNew emits bpf_iter_num_new(&slot, start, end) with start in R2
+// and end in R3 already loaded by the caller.
+func (b *backend) emitIterNumNew(slotOff int16) {
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(slotOff)),
+		kfuncCall(bpfIterNumNewKfunc),
+	)
+}
+
+// emitIterNumNext emits bpf_iter_num_next(&slot), returning a nullable *int in R0.
+func (b *backend) emitIterNumNext(slotOff int16) {
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(slotOff)),
+		kfuncCall(bpfIterNumNextKfunc),
+	)
+}
+
+// emitIterNumDestroy emits bpf_iter_num_destroy(&slot).
+func (b *backend) emitIterNumDestroy(slotOff int16) {
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(slotOff)),
+		kfuncCall(bpfIterNumDestroyKfunc),
+	)
+}
+
+// IterNumKfuncBTFTypes returns the extern BTF declarations for struct
+// bpf_iter_num and the bpf_iter_num_{new,next,destroy} kfuncs.
+func IterNumKfuncBTFTypes() []btf.Type {
+	s32 := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	u32 := &btf.Int{Name: "__ARRAY_SIZE_TYPE__", Size: 4, Encoding: btf.Unsigned}
+	u64 := &btf.Int{Name: "long long unsigned int", Size: 8, Encoding: btf.Unsigned}
+	iterStruct := &btf.Struct{
+		Name: bpfIterNumStructName,
+		Size: 8,
+		Members: []btf.Member{
+			{Name: "__opaque", Type: &btf.Array{Index: u32, Type: u64, Nelems: 1}},
+		},
+	}
+	iterPtr := &btf.Pointer{Target: iterStruct}
+	return []btf.Type{
+		iterStruct,
+		&btf.Func{
+			Name:    bpfIterNumNewKfunc,
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: s32,
+				Params: []btf.FuncParam{
+					{Name: "it", Type: iterPtr},
+					{Name: "start", Type: s32},
+					{Name: "end", Type: s32},
+				},
+			},
+		},
+		&btf.Func{
+			Name:    bpfIterNumNextKfunc,
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Pointer{Target: s32},
+				Params: []btf.FuncParam{
+					{Name: "it", Type: iterPtr},
+				},
+			},
+		},
+		&btf.Func{
+			Name:    bpfIterNumDestroyKfunc,
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Void{},
+				Params: []btf.FuncParam{
+					{Name: "it", Type: iterPtr},
+				},
+			},
+		},
+	}
 }

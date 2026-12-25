@@ -1007,3 +1007,164 @@ func (l *unwindLowerer) reserveStack(_ *backend) error { return nil }
 func (l *unwindLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, error) {
 	return false, nil
 }
+
+type iterNumScope struct {
+	loop    *IterNumLoop
+	slotOff int16
+}
+
+func (b *backend) reserveIterNumSlots() error {
+	if len(b.iterNumLoops) == 0 {
+		return nil
+	}
+	loops := make([]*IterNumLoop, 0, len(b.iterNumLoops))
+	for header, loop := range b.iterNumLoops {
+		if header == nil || loop == nil || header.Function != b.irFunction {
+			continue
+		}
+		loops = append(loops, loop)
+	}
+	if len(loops) == 0 {
+		return nil
+	}
+	// Deterministic outer-to-inner ordering (larger BodyBlocks first, tie-broken by Header.Index).
+	sort.Slice(loops, func(i, j int) bool {
+		if len(loops[i].BodyBlocks) != len(loops[j].BodyBlocks) {
+			return len(loops[i].BodyBlocks) > len(loops[j].BodyBlocks)
+		}
+		return loops[i].Header.Index < loops[j].Header.Index
+	})
+	b.iterNumScopes = make(map[*BlockIR]*iterNumScope, len(loops))
+	b.activeIterSlots = make([]*iterNumScope, 0, len(loops))
+	b.iterNumSkipSteps = make(map[*InstructionIR]bool, len(loops))
+	for _, loop := range loops {
+		slotOff, err := b.allocateAligned(8, 8)
+		if err != nil {
+			return wrapSourceError(b.fset, loop.Header.Instructions[0].Position, err)
+		}
+		scope := &iterNumScope{loop: loop, slotOff: slotOff}
+		b.iterNumScopes[loop.Header] = scope
+		b.activeIterSlots = append(b.activeIterSlots, scope)
+		if loop.StepInst != nil {
+			if stepVal := b.irFunction.Value(loop.StepInst.ID); stepVal != nil && len(stepVal.Users) == 1 &&
+				stepVal.Users[0] != nil && stepVal.Users[0].ID == loop.IndexValue {
+				b.iterNumSkipSteps[loop.StepInst] = true
+			}
+		}
+	}
+	return nil
+}
+
+func (b *backend) activeIterScopesAt(block *BlockIR) []*iterNumScope {
+	if block == nil || len(b.activeIterSlots) == 0 {
+		return nil
+	}
+	var scopes []*iterNumScope
+	for _, scope := range b.activeIterSlots {
+		if scope.loop.BodyBlocks[block] {
+			scopes = append(scopes, scope)
+		}
+	}
+	sortIterScopesInnermostFirst(scopes)
+	return scopes
+}
+
+func (b *backend) exitedIterScopes(from, to *BlockIR) []*iterNumScope {
+	if from == nil || to == nil || len(b.activeIterSlots) == 0 {
+		return nil
+	}
+	var scopes []*iterNumScope
+	for _, scope := range b.activeIterSlots {
+		if scope.loop.BodyBlocks[from] && !scope.loop.BodyBlocks[to] {
+			scopes = append(scopes, scope)
+		}
+	}
+	sortIterScopesInnermostFirst(scopes)
+	return scopes
+}
+
+func (b *backend) enteredIterScopes(from, to *BlockIR) []*iterNumScope {
+	if from == nil || to == nil || len(b.activeIterSlots) == 0 {
+		return nil
+	}
+	var scopes []*iterNumScope
+	for _, scope := range b.activeIterSlots {
+		if scope.loop.Header == to && !scope.loop.BodyBlocks[from] {
+			scopes = append(scopes, scope)
+		}
+	}
+	sort.Slice(scopes, func(i, j int) bool {
+		if len(scopes[i].loop.BodyBlocks) != len(scopes[j].loop.BodyBlocks) {
+			return len(scopes[i].loop.BodyBlocks) > len(scopes[j].loop.BodyBlocks)
+		}
+		return scopes[i].loop.Header.Index < scopes[j].loop.Header.Index
+	})
+	return scopes
+}
+
+func sortIterScopesInnermostFirst(scopes []*iterNumScope) {
+	sort.Slice(scopes, func(i, j int) bool {
+		if len(scopes[i].loop.BodyBlocks) != len(scopes[j].loop.BodyBlocks) {
+			return len(scopes[i].loop.BodyBlocks) < len(scopes[j].loop.BodyBlocks)
+		}
+		return scopes[i].loop.Header.Index > scopes[j].loop.Header.Index
+	})
+}
+
+func (b *backend) emitDestroyIterScopesLIFO(scopes []*iterNumScope) {
+	for _, scope := range scopes {
+		b.emitIterNumDestroy(scope.slotOff)
+	}
+}
+
+func (b *backend) emitDestroyActiveItersForBlock(block *BlockIR) {
+	if b.blockItersDestroyed || block == nil || len(b.activeIterSlots) == 0 {
+		return
+	}
+	scopes := b.activeIterScopesAt(block)
+	if len(scopes) == 0 {
+		return
+	}
+	b.emitDestroyIterScopesLIFO(scopes)
+	b.blockItersDestroyed = true
+}
+
+func (b *backend) emitEdgeIterTransitions(from, to *BlockIR) error {
+	if len(b.activeIterSlots) == 0 {
+		return nil
+	}
+	if exited := b.exitedIterScopes(from, to); len(exited) > 0 {
+		b.emitDestroyIterScopesLIFO(exited)
+	}
+	if entered := b.enteredIterScopes(from, to); len(entered) > 0 {
+		for _, scope := range entered {
+			if err := b.loadIR(scope.loop.Start, asm.R2); err != nil {
+				return err
+			}
+			if err := b.loadIR(scope.loop.End, asm.R3); err != nil {
+				return err
+			}
+			if scope.loop.EndInclusive {
+				b.emit(asm.Add.Imm(asm.R3, 1))
+			}
+			b.emitIterNumNew(scope.slotOff)
+		}
+	}
+	return nil
+}
+
+func (b *backend) lowerIterNumHeader(scope *iterNumScope) error {
+	loop := scope.loop
+	exitTarget := b.edgeTargetIR(loop.Header, loop.Exit)
+	bodyTarget := b.edgeTargetIR(loop.Header, loop.Body)
+	b.emitIterNumNext(scope.slotOff)
+	b.emit(
+		asm.JEq.Imm(asm.R0, 0, exitTarget),
+		asm.LoadMem(asm.R0, asm.R0, 0, asm.Word),
+	)
+	if err := b.storeIR(loop.IndexValue, asm.R0); err != nil {
+		return err
+	}
+	b.emit(asm.Ja.Label(bodyTarget))
+	return nil
+}

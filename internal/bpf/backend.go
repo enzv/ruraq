@@ -123,6 +123,7 @@ type (
 	CallSitePlan                = mir.CallSitePlan
 	FunctionPlan                = mir.FunctionPlan
 	sourceLoopPlan              = mir.LoopPlan
+	IterNumLoop                 = mir.IterNumLoop
 )
 
 const (
@@ -335,6 +336,10 @@ const (
 	bpfWQSetCallbackKfunc   = mir.BPFWQSetCallbackKfunc
 	bpfWQSetCallbackImpl    = mir.BPFWQSetCallbackImpl
 	bpfWQStartKfunc         = mir.BPFWQStartKfunc
+	bpfIterNumNewKfunc      = mir.BPFIterNumNewKfunc
+	bpfIterNumNextKfunc     = mir.BPFIterNumNextKfunc
+	bpfIterNumDestroyKfunc  = mir.BPFIterNumDestroyKfunc
+	bpfIterNumStructName    = mir.BPFIterNumStructName
 
 	maxScratchpadValueSize = mir.MaxScratchpadValueSize
 )
@@ -986,6 +991,7 @@ type BackendConfig struct {
 	GoMaps         *goMapCompilation
 	Scratchpads    *scratchpadCompilation
 	Slog           *slogCompilation
+	IterNumLoops   map[*BlockIR]*IterNumLoop
 	Features       []featureLowerer
 }
 
@@ -1108,6 +1114,12 @@ type backend struct {
 	zeroAggregateScratch    int16
 	labelsIR                map[*BlockIR]string
 	edgeLabels              map[string]string
+	iterNumLoops            map[*BlockIR]*IterNumLoop
+	iterNumScopes           map[*BlockIR]*iterNumScope
+	activeIterSlots         []*iterNumScope
+	iterNumSkipSteps        map[*InstructionIR]bool
+	currentBlock            *BlockIR
+	blockItersDestroyed     bool
 }
 
 type backendMetrics struct {
@@ -1448,6 +1460,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		mapScratchIR:            make(map[*InstructionIR]mapCallScratch),
 		goMapStorageIR:          make(map[*InstructionIR]localStorage),
 		channelLocalStorageIR:   make(map[*InstructionIR]localStorage),
+		iterNumLoops:            cfg.IterNumLoops,
 		goMapScratchIR:          make(map[*InstructionIR]goMapScratch),
 		channelScratch:          make(map[*InstructionIR]channelScratch),
 		channelSelectScratch:    make(map[*InstructionIR]channelSelectScratch),
@@ -2837,6 +2850,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 		}
 	}
+	if err := b.reserveIterNumSlots(); err != nil {
+		return nil, err
+	}
 	for _, feature := range b.features {
 		if err := feature.reserveStack(b); err != nil {
 			return nil, err
@@ -3537,9 +3553,21 @@ func (b *backend) lower() (asm.Instructions, error) {
 	// remaining legacy cases receive their source nodes through the adapters
 	// indexed during planning above.
 	for _, blockIR := range b.irFunction.Blocks {
+		b.currentBlock = blockIR
+		b.blockItersDestroyed = false
 		b.mark(b.labelsIR[blockIR])
+		if scope, isIterHeader := b.iterNumScopes[blockIR]; isIterHeader {
+			var pos token.Pos
+			if len(blockIR.Instructions) > 0 {
+				pos = blockIR.Instructions[0].Position
+			}
+			if err := b.lowerIterNumHeader(scope); err != nil {
+				return nil, wrapSourceError(b.fset, pos, err)
+			}
+			continue
+		}
 		for _, instructionIR := range blockIR.Instructions {
-			if b.analysis.OmittedRangeInstrsIR[instructionIR] {
+			if b.analysis.OmittedRangeInstrsIR[instructionIR] || b.iterNumSkipSteps[instructionIR] {
 				continue
 			}
 			if err := b.lowerInstruction(blockIR, instructionIR); err != nil {
@@ -3554,6 +3582,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 			}
 		}
 	}
+	b.currentBlock = nil
 	for _, block := range b.irFunction.Blocks {
 		for _, predecessor := range block.Predecessors {
 			if !feasibleEdgeIR(b.irFunction, predecessor, block) {
@@ -3569,6 +3598,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 				continue
 			}
 			b.mark(label)
+			if err := b.emitEdgeIterTransitions(predecessor, block); err != nil {
+				return nil, err
+			}
 			if err := b.lowerPhiCopies(block, predecessor); err != nil {
 				return nil, err
 			}
@@ -4534,10 +4566,17 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 		}
 		return phi.PhiEdges[index].Value, true
 	}
+	skipPhiID := NoValue
+	if scope, isIterHeader := b.iterNumScopes[block]; isIterHeader {
+		skipPhiID = scope.loop.IndexValue
+	}
 
 	for _, phi := range block.Instructions {
 		if phi.Operation != IROpPhi {
 			break
+		}
+		if skipPhiID != NoValue && phi.ID == skipPhiID {
+			continue
 		}
 		sourceID, hasSource := phiEdge(phi)
 		if !hasSource {
@@ -4568,6 +4607,9 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 	for _, phi := range block.Instructions {
 		if phi.Operation != IROpPhi {
 			break
+		}
+		if skipPhiID != NoValue && phi.ID == skipPhiID {
+			continue
 		}
 		if _, staticFunctionValue := staticFunctionValueTargetsIR(b.irFunction.Value(phi.ID), make(map[ValueID]bool)); staticFunctionValue {
 			continue
@@ -4672,6 +4714,9 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 	for _, phi := range block.Instructions {
 		if phi.Operation != IROpPhi {
 			break
+		}
+		if skipPhiID != NoValue && phi.ID == skipPhiID {
+			continue
 		}
 		if offset, tagged := b.interfaceTagSlotsIR[phi]; tagged {
 			sourceID, hasSource := phiEdge(phi)
@@ -5061,6 +5106,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			if !supported {
 				return FormatError("closed-channel send has no bounded recovery plan")
 			}
+			b.emitDestroyActiveItersForBlock(blockIR)
 			return b.lowerRecoveredPanic(unwind)
 		}
 		if b.channels != nil && b.channels.ReadySendsIR[instructionIR].Ok {
@@ -5740,8 +5786,10 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		b.emit(asm.StoreImm(asm.R10, offset, 1, asm.Byte))
 		return nil
 	case IROpRunDefers:
+		b.emitDestroyActiveItersForBlock(blockIR)
 		return b.lowerDefers()
 	case IROpPanic:
+		b.emitDestroyActiveItersForBlock(blockIR)
 		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.FunctionParameterIR) &&
 			!panicIsStaticallyUnreachableIR(b.irFunction, instructionIR, b.analysis) &&
 			!isSentinelErrorPanicIR(b.irFunction, instructionIR, b.packagePath) {
@@ -5767,6 +5815,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpJump:
 		return b.lowerJumpIR(blockIR, instructionIR)
 	case IROpReturn:
+		b.emitDestroyActiveItersForBlock(blockIR)
 		if len(instructionIR.Args) == 0 && b.entry && (b.contract.Observes || b.contract.ABIPlan != nil && b.contract.ABIPlan.Result.VoidObserver) {
 			b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0))
 			b.emit(asm.Return())
@@ -6097,19 +6146,28 @@ func (b *backend) edgeLabelIR(from, to *BlockIR) string {
 	if from == nil || to == nil || from.Function != to.Function {
 		return ""
 	}
-	needsCopy := false
-	for _, instruction := range to.Instructions {
-		if instruction.Operation != IROpPhi {
-			break
+	needsCopy := len(b.exitedIterScopes(from, to)) > 0 || len(b.enteredIterScopes(from, to)) > 0
+	if !needsCopy {
+		skipPhiID := NoValue
+		if scope, isIterHeader := b.iterNumScopes[to]; isIterHeader {
+			skipPhiID = scope.loop.IndexValue
 		}
-		for _, edge := range instruction.PhiEdges {
-			if edge.Pred == from {
-				needsCopy = true
+		for _, instruction := range to.Instructions {
+			if instruction.Operation != IROpPhi {
 				break
 			}
-		}
-		if needsCopy {
-			break
+			if skipPhiID != NoValue && instruction.ID == skipPhiID {
+				continue
+			}
+			for _, edge := range instruction.PhiEdges {
+				if edge.Pred == from {
+					needsCopy = true
+					break
+				}
+			}
+			if needsCopy {
+				break
+			}
 		}
 	}
 	if !needsCopy {
@@ -6554,6 +6612,9 @@ func isStdlibPkgPath(pkgPath string) bool {
 }
 
 func (b *backend) emitRuntimeTrap() {
+	if b.currentBlock != nil && len(b.activeIterSlots) > 0 {
+		b.emitDestroyIterScopesLIFO(b.activeIterScopesAt(b.currentBlock))
+	}
 	resultReg := currentBPF.Entry.ResultRegister
 	if !b.entry {
 		resultReg = currentBPF.Subprogram.ResultRegister
@@ -10404,6 +10465,9 @@ func (b *backend) SetGlobals(globals *globalLayout) { b.globals = globals }
 
 // Lower emits and verifies BPF instructions for the configured function.
 func (b *backend) Lower() (asm.Instructions, error) { return b.lower() }
+
+// UsesIterNum reports whether this lowered function emitted bpf_iter_num kfuncs.
+func (b *backend) UsesIterNum() bool { return len(b.iterNumScopes) > 0 }
 
 // FrameBytes returns the allocated BPF stack frame size in bytes.
 func (b *backend) FrameBytes() int { return b.frame.bytes() }

@@ -12,6 +12,9 @@ import (
 	"math/big"
 	"strconv"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
+
 	"ruraq.dev/internal/mir"
 )
 
@@ -4261,4 +4264,477 @@ func sourceContainsExplicitPanic(syntax ast.Node, message string) bool {
 		return true
 	})
 	return found
+}
+
+const (
+	// IterNumClassicMaxIterations is the maximum constant iteration count kept
+	// on classic portable BPF loops when estimated work also fits in
+	// IterNumClassicMaxWork.
+	IterNumClassicMaxIterations = 64
+	// IterNumClassicMaxWork is the maximum estimated instruction budget
+	// (iterations * bodyInsns) kept on classic portable BPF loops.
+	IterNumClassicMaxWork = 2048
+	// IterNumMaxBound is the maximum inclusive upper bound accepted for
+	// open-coded bpf_iter_num lowering.
+	IterNumMaxBound = 1_000_000
+)
+
+// HasIterNumBTF reports whether spec defines struct bpf_iter_num (size 8)
+// and the three open-coded numeric iterator kfuncs, and whether kind permits
+// kfunc numeric iterators.
+func HasIterNumBTF(spec *btf.Spec, kind ebpf.ProgramType) bool {
+	if spec == nil {
+		return false
+	}
+	switch kind {
+	case ebpf.UnspecifiedProgram, ebpf.RawTracepoint, ebpf.RawTracepointWritable:
+		return false
+	}
+	var iterStruct *btf.Struct
+	if err := spec.TypeByName(mir.BPFIterNumStructName, &iterStruct); err != nil || iterStruct.Size != 8 {
+		return false
+	}
+	for _, symbol := range []string{
+		mir.BPFIterNumNewKfunc,
+		mir.BPFIterNumNextKfunc,
+		mir.BPFIterNumDestroyKfunc,
+	} {
+		var fn *btf.Func
+		if err := spec.TypeByName(symbol, &fn); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// PlanIterNumLoopsIR selects eligible large or runtime-bounded counted loops
+// across module for open-coded bpf_iter_num lowering when kernelBTF and kind
+// support Linux >= 6.4 numeric iterators.
+func PlanIterNumLoopsIR(module *mir.Module, analyses map[*mir.Func]*mir.FunctionAnalysis, kernelBTF *btf.Spec, kind ebpf.ProgramType) error {
+	if module == nil {
+		return nil
+	}
+	hasBTF := HasIterNumBTF(kernelBTF, kind)
+	if !hasBTF {
+		return nil
+	}
+	for _, fn := range module.Functions {
+		var analysis *mir.FunctionAnalysis
+		if analyses != nil {
+			analysis = analyses[fn]
+		}
+		loops, err := PlanFunctionIterNumLoopsIR(fn, analysis, hasBTF)
+		if err != nil {
+			return err
+		}
+		if len(loops) == 0 {
+			continue
+		}
+		if module.IterNumLoops == nil {
+			module.IterNumLoops = make(map[*mir.Block]*mir.IterNumLoop, len(loops))
+		}
+		for header, loop := range loops {
+			module.IterNumLoops[header] = loop
+		}
+		module.UsesIterNum = true
+	}
+	return nil
+}
+
+// PlanFunctionIterNumLoopsIR analyzes a single MIR function and returns any
+// natural ascending counted loops selected for open-coded bpf_iter_num
+// lowering, keyed by loop header block.
+func PlanFunctionIterNumLoopsIR(function *mir.Func, analysis *mir.FunctionAnalysis, hasIterNumBTF bool) (map[*mir.Block]*mir.IterNumLoop, error) {
+	if function == nil || len(function.Blocks) == 0 || !hasIterNumBTF {
+		return nil, nil
+	}
+	dominates := iterNumDominatesFunc(function)
+	var selected map[*mir.Block]*mir.IterNumLoop
+
+	for _, header := range function.Blocks {
+		if header == nil || len(header.Predecessors) < 2 || len(header.Instructions) < 2 {
+			continue
+		}
+		var backEdges, entryPreds []*mir.Block
+		for _, pred := range header.Predecessors {
+			if pred == nil {
+				continue
+			}
+			if dominates(header, pred) {
+				backEdges = append(backEdges, pred)
+			} else {
+				entryPreds = append(entryPreds, pred)
+			}
+		}
+		if len(backEdges) != 1 || len(entryPreds) != 1 {
+			continue
+		}
+		latch := backEdges[0]
+		preheader := entryPreds[0]
+
+		bodyBlocks, ok := naturalLoopBodyBlocks(header, latch, dominates)
+		if !ok {
+			continue
+		}
+
+		loop, ok := matchIterNumCountedLoop(function, header, preheader, latch, bodyBlocks, analysis)
+		if !ok {
+			continue
+		}
+
+		if selected == nil {
+			selected = make(map[*mir.Block]*mir.IterNumLoop)
+		}
+		selected[header] = loop
+	}
+	return selected, nil
+}
+
+func iterNumDominatesFunc(function *mir.Func) func(dom, target *mir.Block) bool {
+	if function == nil || len(function.Blocks) == 0 {
+		return func(_, _ *mir.Block) bool { return false }
+	}
+	// Use precomputed dominator intervals when available.
+	if function.Blocks[0].DomPost() > 0 {
+		return func(dom, target *mir.Block) bool {
+			return dom.Dominates(target)
+		}
+	}
+	// Fallback reachability-based dominance check for lightweight synthetic MIR.
+	entry := function.Blocks[0]
+	return func(dom, target *mir.Block) bool {
+		if dom == nil || target == nil {
+			return false
+		}
+		if dom == target {
+			return true
+		}
+		if dom == entry {
+			return true
+		}
+		if target == entry {
+			return false
+		}
+		visited := make(map[*mir.Block]bool, len(function.Blocks))
+		visited[entry] = true
+		queue := []*mir.Block{entry}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, succ := range cur.Successors {
+				if succ == nil || succ == dom || visited[succ] {
+					continue
+				}
+				if succ == target {
+					return false
+				}
+				visited[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+		return true
+	}
+}
+
+func naturalLoopBodyBlocks(header, latch *mir.Block, dominates func(*mir.Block, *mir.Block) bool) (map[*mir.Block]bool, bool) {
+	bodyBlocks := map[*mir.Block]bool{header: true}
+	if latch != header {
+		bodyBlocks[latch] = true
+		worklist := []*mir.Block{latch}
+		for len(worklist) > 0 {
+			cur := worklist[len(worklist)-1]
+			worklist = worklist[:len(worklist)-1]
+			for _, pred := range cur.Predecessors {
+				if pred == nil || bodyBlocks[pred] {
+					continue
+				}
+				if !dominates(header, pred) {
+					return nil, false
+				}
+				bodyBlocks[pred] = true
+				worklist = append(worklist, pred)
+			}
+		}
+	}
+	return bodyBlocks, true
+}
+
+func matchIterNumCountedLoop(
+	function *mir.Func,
+	header, preheader, latch *mir.Block,
+	bodyBlocks map[*mir.Block]bool,
+	analysis *mir.FunctionAnalysis,
+) (*mir.IterNumLoop, bool) {
+	term := header.Instructions[len(header.Instructions)-1]
+	if term == nil || term.Operation != mir.OpIf || len(term.Targets) != 2 || len(term.Args) != 1 {
+		return nil, false
+	}
+	condVal := function.Value(term.Args[0])
+	if condVal == nil || condVal.Def == nil || condVal.Def.Block != header ||
+		condVal.Def.Operation != mir.OpBinOp || len(condVal.Def.Args) != 2 {
+		return nil, false
+	}
+	condInst := condVal.Def
+	if len(condVal.Users) != 1 || condVal.Users[0] != term {
+		return nil, false
+	}
+
+	// Header must contain only OpPhi nodes, condInst, and the terminating OpIf
+	// so replacing the header condition with bpf_iter_num_next never skips side effects.
+	phis := make(map[mir.ValueID]*mir.Inst)
+	for _, inst := range header.Instructions {
+		if inst == nil {
+			return nil, false
+		}
+		switch {
+		case inst.Operation == mir.OpPhi:
+			phis[inst.ID] = inst
+		case inst == condInst || inst == term:
+		default:
+			return nil, false
+		}
+	}
+
+	// Match induction variable phi and loop-invariant end bound in condInst.
+	var indexPhi *mir.Inst
+	var endID mir.ValueID
+	cmpOp := condInst.Token
+	if phi, ok := phis[condInst.Args[0]]; ok && !iterNumDefinedInBlocks(function, condInst.Args[1], bodyBlocks) {
+		indexPhi = phi
+		endID = condInst.Args[1]
+	} else if phi, ok := phis[condInst.Args[1]]; ok && !iterNumDefinedInBlocks(function, condInst.Args[0], bodyBlocks) {
+		indexPhi = phi
+		endID = condInst.Args[0]
+		cmpOp = reverseComparison(cmpOp)
+	} else {
+		return nil, false
+	}
+
+	var body, exit *mir.Block
+	var endInclusive bool
+	switch cmpOp {
+	case token.LSS:
+		body, exit, endInclusive = term.Targets[0], term.Targets[1], false
+	case token.LEQ:
+		body, exit, endInclusive = term.Targets[0], term.Targets[1], true
+	case token.GEQ:
+		body, exit, endInclusive = term.Targets[1], term.Targets[0], false
+	case token.GTR:
+		body, exit, endInclusive = term.Targets[1], term.Targets[0], true
+	default:
+		return nil, false
+	}
+	if body == nil || exit == nil || !bodyBlocks[body] || bodyBlocks[exit] {
+		return nil, false
+	}
+	if !isInteger(indexPhi.Type) {
+		return nil, false
+	}
+
+	// Verify indexPhi takes loop-invariant Start from preheader and (i + 1) from latch.
+	var startID, stepID mir.ValueID
+	for _, edge := range indexPhi.PhiEdges {
+		switch edge.Pred {
+		case preheader:
+			startID = edge.Value
+		case latch:
+			stepID = edge.Value
+		default:
+			return nil, false
+		}
+	}
+	if startID == mir.NoValue || stepID == mir.NoValue || iterNumDefinedInBlocks(function, startID, bodyBlocks) {
+		return nil, false
+	}
+	stepVal := function.Value(stepID)
+	if stepVal == nil || stepVal.Def == nil || stepVal.Def.Block == nil || !bodyBlocks[stepVal.Def.Block] {
+		return nil, false
+	}
+	stepInst := stepVal.Def
+	if stepInst.Operation != mir.OpBinOp || stepInst.Token != token.ADD || len(stepInst.Args) != 2 {
+		return nil, false
+	}
+	var stepDeltaID mir.ValueID
+	switch {
+	case stepInst.Args[0] == indexPhi.ID:
+		stepDeltaID = stepInst.Args[1]
+	case stepInst.Args[1] == indexPhi.ID:
+		stepDeltaID = stepInst.Args[0]
+	default:
+		return nil, false
+	}
+	stepDelta, isConstStep := mir.ConstantInt64(function, stepDeltaID)
+	if !isConstStep || stepDelta != 1 {
+		return nil, false
+	}
+
+	// IndexValue must not escape the loop body (bpf_iter_num_next returning NULL
+	// does not assign the terminal bound value into IndexValue).
+	indexVal := function.Value(indexPhi.ID)
+	if indexVal == nil {
+		return nil, false
+	}
+	for _, user := range indexVal.Users {
+		if user == nil || user.Block == nil || !bodyBlocks[user.Block] {
+			return nil, false
+		}
+	}
+
+	// Do not transform loops that register defers inside the loop body.
+	for b := range bodyBlocks {
+		for _, inst := range b.Instructions {
+			if inst != nil && inst.Operation == mir.OpDefer {
+				return nil, false
+			}
+		}
+	}
+
+	// Prove 0 <= start <= IterNumMaxBound and 0 <= effectiveEnd <= IterNumMaxBound,
+	// without wrapping indexPhi.Type.
+	startMin, startMax, startConst, startOK := iterNumValueRange(function, startID, term, preheader, analysis)
+	endMin, endMax, endConst, endOK := iterNumValueRange(function, endID, term, preheader, analysis)
+	if !startOK || !endOK || startMin < 0 || endMin < 0 || startMax > IterNumMaxBound {
+		return nil, false
+	}
+	effEndMax := endMax
+	if endInclusive {
+		effEndMax++
+	}
+	if effEndMax > IterNumMaxBound {
+		return nil, false
+	}
+	idxRange := fullRange(indexPhi.Type)
+	if idxRange.Max != nil && idxRange.Max.IsInt64() && effEndMax > idxRange.Max.Int64() {
+		return nil, false
+	}
+
+	// Hybrid selection threshold: keep small constant loops on classic portable BPF.
+	bodyInsns := estimateIterNumBodyInsns(bodyBlocks, header)
+	if startConst && endConst {
+		effEnd := endMax
+		if endInclusive {
+			effEnd++
+		}
+		iters := effEnd - startMin
+		if iters < 0 {
+			iters = 0
+		}
+		if iters <= IterNumClassicMaxIterations && iters*bodyInsns <= IterNumClassicMaxWork {
+			return nil, false
+		}
+	}
+
+	return &mir.IterNumLoop{
+		Header:       header,
+		Preheader:    preheader,
+		Body:         body,
+		Exit:         exit,
+		Latch:        latch,
+		IndexValue:   indexPhi.ID,
+		IndexType:    indexPhi.Type,
+		Start:        startID,
+		End:          endID,
+		EndInclusive: endInclusive,
+		CondInst:     condInst,
+		StepInst:     stepInst,
+		BodyBlocks:   bodyBlocks,
+	}, true
+}
+
+func iterNumDefinedInBlocks(function *mir.Func, id mir.ValueID, blocks map[*mir.Block]bool) bool {
+	val := function.Value(id)
+	return val != nil && val.Def != nil && val.Def.Block != nil && blocks[val.Def.Block]
+}
+
+func iterNumValueRange(
+	function *mir.Func,
+	id mir.ValueID,
+	headerTerm *mir.Inst,
+	preheader *mir.Block,
+	analysis *mir.FunctionAnalysis,
+) (minVal, maxVal int64, isConst, ok bool) {
+	if c, constantOK := mir.ConstantInt64(function, id); constantOK {
+		return c, c, true, true
+	}
+	var lo, hi int64
+	haveRange := false
+	tighten := func(rMin, rMax int64) {
+		if !haveRange {
+			lo, hi, haveRange = rMin, rMax, true
+			return
+		}
+		if rMin > lo {
+			lo = rMin
+		}
+		if rMax < hi {
+			hi = rMax
+		}
+	}
+	if analysis != nil {
+		var checkInsts []*mir.Inst
+		if headerTerm != nil {
+			checkInsts = append(checkInsts, headerTerm)
+		}
+		if preheader != nil && len(preheader.Instructions) > 0 {
+			checkInsts = append(checkInsts, preheader.Instructions[len(preheader.Instructions)-1])
+		}
+		for _, inst := range checkInsts {
+			state, exists := analysis.StateBeforeIR[inst]
+			if !exists {
+				continue
+			}
+			r := mir.RangeOfValueIR(function, id, state)
+			if r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() {
+				tighten(r.Min.Int64(), r.Max.Int64())
+			}
+		}
+	}
+	if val := function.Value(id); val != nil {
+		if r := fullRange(val.Type); r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() {
+			tighten(r.Min.Int64(), r.Max.Int64())
+		}
+		if val.Def != nil {
+			switch val.Def.Operation {
+			case mir.OpBinOp:
+				if val.Def.Token == token.AND && len(val.Def.Args) == 2 {
+					if m, mOK := mir.ConstantInt64(function, val.Def.Args[1]); mOK && m >= 0 {
+						tighten(0, m)
+					} else if m, mOK := mir.ConstantInt64(function, val.Def.Args[0]); mOK && m >= 0 {
+						tighten(0, m)
+					}
+				}
+			case mir.OpConvert, mir.OpChangeType:
+				if len(val.Def.Args) == 1 {
+					if src := function.Value(val.Def.Args[0]); src != nil {
+						if r := fullRange(src.Type); r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() && r.Min.Int64() >= 0 {
+							tighten(r.Min.Int64(), r.Max.Int64())
+						}
+					}
+				}
+			}
+		}
+	}
+	if !haveRange || lo > hi {
+		return 0, 0, false, false
+	}
+	return lo, hi, lo == hi, true
+}
+
+func estimateIterNumBodyInsns(bodyBlocks map[*mir.Block]bool, header *mir.Block) int64 {
+	var mirOps int64
+	for b := range bodyBlocks {
+		if b == header || b == nil {
+			continue
+		}
+		for _, inst := range b.Instructions {
+			if inst == nil || inst.Operation == mir.OpPhi {
+				continue
+			}
+			mirOps++
+		}
+	}
+	if mirOps < 1 {
+		mirOps = 1
+	}
+	return mirOps * 4
 }
