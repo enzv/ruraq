@@ -3128,7 +3128,7 @@ func resolveStaticInterfaceCallsWithAliases(call *ssa.Call, paramTypes map[*ssa.
 	if call == nil || !call.Call.IsInvoke() || call.Call.Method == nil || call.Parent() == nil || call.Parent().Pkg == nil {
 		return nil, false
 	}
-	concreteType, directReceiver, payloadInSlot, ok := staticInterfaceConcreteValueWithAliases(call.Call.Value, paramTypes, aliases, make(map[ssa.Value]bool))
+	concreteType, directReceiver, payloadInSlot, ok := staticInterfaceConcreteValueWithAliases(call.Call.Value, paramTypes, aliases, make(map[ssa.Value]bool), make(map[ssa.Value]staticInterfaceConcreteResult))
 	if ok {
 		if payloadInSlot && directReceiver == nil {
 			directReceiver = call.Call.Value
@@ -3143,7 +3143,7 @@ func resolveStaticInterfaceCallsWithAliases(call *ssa.Call, paramTypes map[*ssa.
 	if !ok || !staticInterfacePhiNeedsTag(phi) {
 		return nil, false
 	}
-	alternatives, ok := staticInterfaceAlternatives(phi, make(map[ssa.Value]bool))
+	alternatives, ok := staticInterfaceAlternatives(phi, make(map[ssa.Value]bool), make(map[ssa.Value]staticInterfaceAlternativesResult))
 	if !ok {
 		return nil, false
 	}
@@ -3202,32 +3202,55 @@ func resolveInterfaceMethod(call *ssa.Call, concreteType types.Type, receiver ss
 	}, true
 }
 
-func staticInterfaceAlternatives(value ssa.Value, visiting map[ssa.Value]bool) ([]*ssa.MakeInterface, bool) {
-	if value == nil || visiting[value] {
+type staticInterfaceAlternativesResult struct {
+	alternatives []*ssa.MakeInterface
+	ok           bool
+}
+
+func staticInterfaceAlternatives(value ssa.Value, visiting map[ssa.Value]bool, memo map[ssa.Value]staticInterfaceAlternativesResult) ([]*ssa.MakeInterface, bool) {
+	if value == nil {
+		return nil, false
+	}
+	if cached, ok := memo[value]; ok {
+		return cached.alternatives, cached.ok
+	}
+	if visiting[value] {
 		return nil, false
 	}
 	switch value := value.(type) {
 	case *ssa.MakeInterface:
 		if !supportedStaticInterfaceConcreteValue(value.X.Type()) {
+			memo[value] = staticInterfaceAlternativesResult{}
 			return nil, false
 		}
-		return []*ssa.MakeInterface{value}, true
+		res := staticInterfaceAlternativesResult{alternatives: []*ssa.MakeInterface{value}, ok: true}
+		memo[value] = res
+		return res.alternatives, res.ok
 	case *ssa.Phi:
 		if _, ok := types.Unalias(value.Type()).Underlying().(*types.Interface); !ok || len(value.Edges) == 0 {
+			memo[value] = staticInterfaceAlternativesResult{}
 			return nil, false
 		}
 		visiting[value] = true
-		defer delete(visiting, value)
 		var alternatives []*ssa.MakeInterface
+		ok := true
 		for _, edge := range value.Edges {
-			edgeAlternatives, ok := staticInterfaceAlternatives(edge, visiting)
-			if !ok {
-				return nil, false
+			edgeAlternatives, edgeOK := staticInterfaceAlternatives(edge, visiting, memo)
+			if !edgeOK {
+				ok = false
+				break
 			}
 			alternatives = append(alternatives, edgeAlternatives...)
 		}
-		return alternatives, len(alternatives) != 0
+		delete(visiting, value)
+		res := staticInterfaceAlternativesResult{}
+		if ok && len(alternatives) != 0 {
+			res = staticInterfaceAlternativesResult{alternatives: alternatives, ok: true}
+		}
+		memo[value] = res
+		return res.alternatives, res.ok
 	default:
+		memo[value] = staticInterfaceAlternativesResult{}
 		return nil, false
 	}
 }
@@ -3241,7 +3264,7 @@ func staticInterfacePhiNeedsTag(phi *ssa.Phi) bool {
 			return false
 		}
 	}
-	alternatives, ok := staticInterfaceAlternatives(phi, make(map[ssa.Value]bool))
+	alternatives, ok := staticInterfaceAlternatives(phi, make(map[ssa.Value]bool), make(map[ssa.Value]staticInterfaceAlternativesResult))
 	if !ok {
 		return false
 	}
@@ -3265,21 +3288,40 @@ func staticInterfacePhiNeedsTag(phi *ssa.Phi) bool {
 	return len(typesSeen) > 1
 }
 
-func staticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, seen map[ssa.Value]bool) (types.Type, ssa.Value, bool, bool) {
-	if value == nil || seen[value] {
+type staticInterfaceConcreteResult struct {
+	concreteType  types.Type
+	receiver      ssa.Value
+	payloadInSlot bool
+	ok            bool
+}
+
+func staticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, visiting map[ssa.Value]bool, memo map[ssa.Value]staticInterfaceConcreteResult) (types.Type, ssa.Value, bool, bool) {
+	if value == nil {
 		return nil, nil, false, false
 	}
-	seen[value] = true
-	defer delete(seen, value)
+	if cached, ok := memo[value]; ok {
+		return cached.concreteType, cached.receiver, cached.payloadInSlot, cached.ok
+	}
+	if visiting[value] {
+		return nil, nil, false, false
+	}
+	visiting[value] = true
+	res := computeStaticInterfaceConcreteValueWithAliases(value, paramTypes, aliases, visiting, memo)
+	delete(visiting, value)
+	memo[value] = res
+	return res.concreteType, res.receiver, res.payloadInSlot, res.ok
+}
+
+func computeStaticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, visiting map[ssa.Value]bool, memo map[ssa.Value]staticInterfaceConcreteResult) staticInterfaceConcreteResult {
 	switch value := value.(type) {
 	case *ssa.MakeInterface:
 		if !supportedStaticInterfaceConcreteValue(value.X.Type()) {
-			return nil, nil, false, false
+			return staticInterfaceConcreteResult{}
 		}
 		// MakeInterface stores a copy of X at the conversion point. Keep X as
 		// the typed receiver for analysis, while callers use the interface
 		// payload slot to preserve that copy.
-		return value.X.Type(), value.X, true, true
+		return staticInterfaceConcreteResult{concreteType: value.X.Type(), receiver: value.X, payloadInSlot: true, ok: true}
 	case *ssa.UnOp:
 		// An interface local is commonly lowered to an Alloc/Store followed by
 		// an UnOp load. Resolve it only when every store to that exact slot has
@@ -3287,11 +3329,11 @@ func staticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ss
 		// interface payload from the loaded slot so reassignment semantics are
 		// preserved.
 		if value.Op != token.MUL {
-			return nil, nil, false, false
+			return staticInterfaceConcreteResult{}
 		}
 		allocation, ok := value.X.(*ssa.Alloc)
 		if !ok || allocation.Referrers() == nil {
-			return nil, nil, false, false
+			return staticInterfaceConcreteResult{}
 		}
 		var concreteType types.Type
 		foundStore := false
@@ -3301,92 +3343,95 @@ func staticInterfaceConcreteValueWithAliases(value ssa.Value, paramTypes map[*ss
 				continue
 			case *ssa.Store:
 				if referrer.Addr != allocation {
-					return nil, nil, false, false
+					return staticInterfaceConcreteResult{}
 				}
-				storedType, _, _, resolved := staticInterfaceConcreteValueWithAliases(referrer.Val, paramTypes, aliases, seen)
+				storedType, _, _, resolved := staticInterfaceConcreteValueWithAliases(referrer.Val, paramTypes, aliases, visiting, memo)
 				if !resolved || storedType == nil || !supportedStaticInterfaceConcreteValue(storedType) {
-					return nil, nil, false, false
+					return staticInterfaceConcreteResult{}
 				}
 				if concreteType != nil && !mir.SameHydratedType(concreteType, storedType, make(map[[2]types.Type]bool)) {
-					return nil, nil, false, false
+					return staticInterfaceConcreteResult{}
 				}
 				concreteType = storedType
 				foundStore = true
 			case *ssa.UnOp:
 				if referrer.Op != token.MUL || referrer.X != allocation {
-					return nil, nil, false, false
+					return staticInterfaceConcreteResult{}
 				}
 			default:
-				return nil, nil, false, false
+				return staticInterfaceConcreteResult{}
 			}
 		}
 		if foundStore {
-			return concreteType, nil, true, true
+			return staticInterfaceConcreteResult{concreteType: concreteType, payloadInSlot: true, ok: true}
 		}
-		return nil, nil, false, false
+		return staticInterfaceConcreteResult{}
 	case *ssa.ChangeInterface:
-		return staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, seen)
+		ct, recv, slot, ok := staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, visiting, memo)
+		return staticInterfaceConcreteResult{concreteType: ct, receiver: recv, payloadInSlot: slot, ok: ok}
 	case *ssa.ChangeType:
 		if _, interfaceType := types.Unalias(value.Type()).Underlying().(*types.Interface); interfaceType {
-			return staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, seen)
+			ct, recv, slot, ok := staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, visiting, memo)
+			return staticInterfaceConcreteResult{concreteType: ct, receiver: recv, payloadInSlot: slot, ok: ok}
 		}
-		return nil, nil, false, false
+		return staticInterfaceConcreteResult{}
 	case *ssa.Convert:
 		if _, interfaceType := types.Unalias(value.Type()).Underlying().(*types.Interface); interfaceType {
-			return staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, seen)
+			ct, recv, slot, ok := staticInterfaceConcreteValueWithAliases(value.X, paramTypes, aliases, visiting, memo)
+			return staticInterfaceConcreteResult{concreteType: ct, receiver: recv, payloadInSlot: slot, ok: ok}
 		}
-		return nil, nil, false, false
+		return staticInterfaceConcreteResult{}
 	case *ssa.Call:
 		if !value.Call.IsInvoke() {
 			callee := value.Call.StaticCallee()
 			if concreteType, ok := isBinaryParametersFileFunction(ExternalFunctionIR(callee)); ok {
-				return concreteType, value, true, true
+				return staticInterfaceConcreteResult{concreteType: concreteType, receiver: value, payloadInSlot: true, ok: true}
 			}
 			if callee != nil {
 				if len(callee.Blocks) == 0 && aliases != nil && aliases[callee] != nil {
 					callee = aliases[callee]
 				}
 				if len(callee.Blocks) > 0 {
-					if retType, ok := staticCalleeInterfaceReturnType(callee, paramTypes, aliases, seen); ok {
-						return retType, value, true, true
+					if retType, ok := staticCalleeInterfaceReturnType(callee, paramTypes, aliases, visiting, memo); ok {
+						return staticInterfaceConcreteResult{concreteType: retType, receiver: value, payloadInSlot: true, ok: true}
 					}
 				}
 			}
 		}
-		return nil, nil, false, false
+		return staticInterfaceConcreteResult{}
 	case *ssa.Parameter:
 		if paramTypes != nil {
 			if concreteType, ok := paramTypes[value]; ok && concreteType != nil {
-				return concreteType, value, true, true
+				return staticInterfaceConcreteResult{concreteType: concreteType, receiver: value, payloadInSlot: true, ok: true}
 			}
 		}
-		return nil, nil, false, false
+		return staticInterfaceConcreteResult{}
 	case *ssa.Phi:
 		if _, ok := types.Unalias(value.Type()).Underlying().(*types.Interface); !ok || len(value.Edges) == 0 {
-			return nil, nil, false, false
+			return staticInterfaceConcreteResult{}
 		}
 		var concreteType types.Type
 		for _, edge := range value.Edges {
 			if c, isConst := edge.(*ssa.Const); isConst && c.IsNil() {
 				continue
 			}
-			edgeType, _, _, ok := staticInterfaceConcreteValueWithAliases(edge, paramTypes, aliases, seen)
+			edgeType, _, _, ok := staticInterfaceConcreteValueWithAliases(edge, paramTypes, aliases, visiting, memo)
 			if !ok || (!mir.IsScalar(edgeType) && !isPointerType(edgeType)) {
-				return nil, nil, false, false
+				return staticInterfaceConcreteResult{}
 			}
 			if concreteType == nil {
 				concreteType = edgeType
 			} else if !mir.SameHydratedType(concreteType, edgeType, make(map[[2]types.Type]bool)) {
-				return nil, nil, false, false
+				return staticInterfaceConcreteResult{}
 			}
 		}
-		return concreteType, nil, true, concreteType != nil
+		return staticInterfaceConcreteResult{concreteType: concreteType, payloadInSlot: true, ok: concreteType != nil}
 	default:
-		return nil, nil, false, false
+		return staticInterfaceConcreteResult{}
 	}
 }
 
-func staticCalleeInterfaceReturnType(callee *ssa.Function, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, seen map[ssa.Value]bool) (types.Type, bool) {
+func staticCalleeInterfaceReturnType(callee *ssa.Function, paramTypes map[*ssa.Parameter]types.Type, aliases map[*ssa.Function]*ssa.Function, visiting map[ssa.Value]bool, memo map[ssa.Value]staticInterfaceConcreteResult) (types.Type, bool) {
 	if callee == nil || len(callee.Blocks) == 0 {
 		return nil, false
 	}
@@ -3432,7 +3477,7 @@ func staticCalleeInterfaceReturnType(callee *ssa.Function, paramTypes map[*ssa.P
 			if c, isConst := rv.(*ssa.Const); isConst && c.IsNil() {
 				continue
 			}
-			rt, _, _, ok := staticInterfaceConcreteValueWithAliases(rv, paramTypes, aliases, seen)
+			rt, _, _, ok := staticInterfaceConcreteValueWithAliases(rv, paramTypes, aliases, visiting, memo)
 			if !ok || rt == nil {
 				return nil, false
 			}
@@ -3467,6 +3512,11 @@ func resolveStaticFunctionArgument(value ssa.Value) (*ssa.Function, []ssa.Value,
 	}
 }
 
+type forwardedFuncTargetsResult struct {
+	targets []*ssa.Function
+	ok      bool
+}
+
 func resolveFunctionParameterCallTargets(call *ssa.Call, function *ssa.Function, edges []CallEdge, allowAnyCapture bool) ([]*ssa.Function, bool) {
 	if call == nil || function == nil {
 		return nil, false
@@ -3475,15 +3525,27 @@ func resolveFunctionParameterCallTargets(call *ssa.Call, function *ssa.Function,
 	if !ok || parameter.Parent() != function {
 		return nil, false
 	}
-	return resolveForwardedFunctionParameters(parameter, function, edges, allowAnyCapture, make(map[*ssa.Parameter]bool))
+	return resolveForwardedFunctionParameters(parameter, function, edges, allowAnyCapture, make(map[*ssa.Parameter]bool), make(map[*ssa.Parameter]forwardedFuncTargetsResult))
 }
 
-func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.Function, edges []CallEdge, allowAnyCapture bool, seen map[*ssa.Parameter]bool) ([]*ssa.Function, bool) {
-	if parameter == nil || function == nil || seen[parameter] {
+func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.Function, edges []CallEdge, allowAnyCapture bool, visiting map[*ssa.Parameter]bool, memo map[*ssa.Parameter]forwardedFuncTargetsResult) ([]*ssa.Function, bool) {
+	if parameter == nil || function == nil {
 		return nil, false
 	}
-	seen[parameter] = true
-	defer delete(seen, parameter)
+	if cached, ok := memo[parameter]; ok {
+		return cached.targets, cached.ok
+	}
+	if visiting[parameter] {
+		return nil, false
+	}
+	visiting[parameter] = true
+	res := computeForwardedFunctionParameters(parameter, function, edges, allowAnyCapture, visiting, memo)
+	delete(visiting, parameter)
+	memo[parameter] = res
+	return res.targets, res.ok
+}
+
+func computeForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.Function, edges []CallEdge, allowAnyCapture bool, visiting map[*ssa.Parameter]bool, memo map[*ssa.Parameter]forwardedFuncTargetsResult) forwardedFuncTargetsResult {
 	parameterIndex := -1
 	for index, candidate := range function.Params {
 		if candidate == parameter {
@@ -3492,7 +3554,7 @@ func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.
 		}
 	}
 	if parameterIndex < 0 {
-		return nil, false
+		return forwardedFuncTargetsResult{}
 	}
 	paramSig, _ := types.Unalias(parameter.Type()).Underlying().(*types.Signature)
 	var targets []*ssa.Function
@@ -3502,9 +3564,9 @@ func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.
 		}
 		arg := edge.call.Call.Args[parameterIndex]
 		if forwarded, isParam := arg.(*ssa.Parameter); isParam && forwarded.Parent() == edge.caller {
-			subTargets, resolved := resolveForwardedFunctionParameters(forwarded, edge.caller, edges, allowAnyCapture, seen)
+			subTargets, resolved := resolveForwardedFunctionParameters(forwarded, edge.caller, edges, allowAnyCapture, visiting, memo)
 			if !resolved {
-				return nil, false
+				return forwardedFuncTargetsResult{}
 			}
 			for _, candidate := range subTargets {
 				if !containsFunction(targets, candidate) {
@@ -3515,22 +3577,22 @@ func resolveForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.
 		}
 		candidate, captures, resolved := resolveStaticFunctionArgument(arg)
 		if !resolved {
-			return nil, false
+			return forwardedFuncTargetsResult{}
 		}
 		if !allowAnyCapture && !callbackTargetHasSafeCaptureLayout(candidate, captures) {
-			return nil, false
+			return forwardedFuncTargetsResult{}
 		}
 		if paramSig != nil && !sameHydratedSignature(candidate.Signature, paramSig) {
-			return nil, false
+			return forwardedFuncTargetsResult{}
 		}
 		if !containsFunction(targets, candidate) {
 			targets = append(targets, candidate)
 		}
 	}
 	if len(targets) == 0 {
-		return nil, false
+		return forwardedFuncTargetsResult{}
 	}
-	return targets, true
+	return forwardedFuncTargetsResult{targets: targets, ok: true}
 }
 
 // callbackClosureDoesNotEscape proves that a closure is passed only to a
@@ -3583,6 +3645,11 @@ func isSupportedFunctionParameterClosureTarget(function *ssa.Function) bool {
 	return true
 }
 
+type staticFunctionTargetsResult struct {
+	targets []*ssa.Function
+	ok      bool
+}
+
 // resolveStaticFunctionCallTargets proves that a function-value call has a
 // finite set of ordinary, capture-free function targets. The returned order is
 // stable and follows the first occurrence of each target in the SSA value.
@@ -3591,7 +3658,7 @@ func resolveStaticFunctionCallTargets(call *ssa.Call) ([]*ssa.Function, bool) {
 		!mir.IdenticalFunctionTypes(call.Call.Value.Type(), call.Call.Signature()) {
 		return nil, false
 	}
-	targets, ok := staticFunctionValueTargets(call.Call.Value, make(map[ssa.Value]bool))
+	targets, ok := staticFunctionValueTargets(call.Call.Value, make(map[ssa.Value]bool), make(map[ssa.Value]staticFunctionTargetsResult))
 	if !ok || len(targets) == 0 {
 		return nil, false
 	}
@@ -3621,47 +3688,60 @@ func staticFunctionValuePhi(value ssa.Value) (*ssa.Phi, bool) {
 	}
 }
 
-func staticFunctionValueTargets(value ssa.Value, visiting map[ssa.Value]bool) ([]*ssa.Function, bool) {
-	if value == nil || visiting[value] {
+func staticFunctionValueTargets(value ssa.Value, visiting map[ssa.Value]bool, memo map[ssa.Value]staticFunctionTargetsResult) ([]*ssa.Function, bool) {
+	if value == nil {
+		return nil, false
+	}
+	if cached, ok := memo[value]; ok {
+		return cached.targets, cached.ok
+	}
+	if visiting[value] {
 		return nil, false
 	}
 	if _, ok := types.Unalias(value.Type()).Underlying().(*types.Signature); !ok {
+		memo[value] = staticFunctionTargetsResult{}
 		return nil, false
 	}
 	visiting[value] = true
-	defer delete(visiting, value)
+	res := computeStaticFunctionValueTargets(value, visiting, memo)
+	delete(visiting, value)
+	memo[value] = res
+	return res.targets, res.ok
+}
 
+func computeStaticFunctionValueTargets(value ssa.Value, visiting map[ssa.Value]bool, memo map[ssa.Value]staticFunctionTargetsResult) staticFunctionTargetsResult {
 	switch value := value.(type) {
 	case *ssa.Function:
 		if value.Signature == nil || len(value.FreeVars) != 0 ||
 			!mir.IdenticalFunctionTypes(value.Type(), value.Signature) {
-			return nil, false
+			return staticFunctionTargetsResult{}
 		}
-		return []*ssa.Function{value}, true
+		return staticFunctionTargetsResult{targets: []*ssa.Function{value}, ok: true}
 	case *ssa.MakeClosure:
 		function, ok := value.Fn.(*ssa.Function)
 		if !ok || function == nil || len(function.FreeVars) != 0 || len(value.Bindings) != 0 ||
 			!mir.IdenticalFunctionTypes(value.Type(), function.Signature) {
-			return nil, false
+			return staticFunctionTargetsResult{}
 		}
-		return []*ssa.Function{function}, true
+		return staticFunctionTargetsResult{targets: []*ssa.Function{function}, ok: true}
 	case *ssa.ChangeType:
 		if !mir.IdenticalFunctionTypes(value.Type(), value.X.Type()) {
-			return nil, false
+			return staticFunctionTargetsResult{}
 		}
-		return staticFunctionValueTargets(value.X, visiting)
+		targets, ok := staticFunctionValueTargets(value.X, visiting, memo)
+		return staticFunctionTargetsResult{targets: targets, ok: ok}
 	case *ssa.Phi:
 		if len(value.Edges) == 0 {
-			return nil, false
+			return staticFunctionTargetsResult{}
 		}
 		var targets []*ssa.Function
 		for _, edge := range value.Edges {
 			if !mir.IdenticalFunctionTypes(value.Type(), edge.Type()) {
-				return nil, false
+				return staticFunctionTargetsResult{}
 			}
-			edgeTargets, ok := staticFunctionValueTargets(edge, visiting)
+			edgeTargets, ok := staticFunctionValueTargets(edge, visiting, memo)
 			if !ok {
-				return nil, false
+				return staticFunctionTargetsResult{}
 			}
 			for _, target := range edgeTargets {
 				if !containsFunction(targets, target) {
@@ -3669,9 +3749,9 @@ func staticFunctionValueTargets(value ssa.Value, visiting map[ssa.Value]bool) ([
 				}
 			}
 		}
-		return targets, len(targets) != 0
+		return staticFunctionTargetsResult{targets: targets, ok: len(targets) != 0}
 	default:
-		return nil, false
+		return staticFunctionTargetsResult{}
 	}
 }
 
@@ -3679,9 +3759,11 @@ func staticFunctionPhiNeedsTag(phi *ssa.Phi) bool {
 	if phi == nil || len(phi.Edges) < 2 {
 		return false
 	}
+	visiting := make(map[ssa.Value]bool)
+	memo := make(map[ssa.Value]staticFunctionTargetsResult)
 	var targets []*ssa.Function
 	for _, edge := range phi.Edges {
-		edgeTargets, ok := staticFunctionValueTargets(edge, make(map[ssa.Value]bool))
+		edgeTargets, ok := staticFunctionValueTargets(edge, visiting, memo)
 		if !ok || len(edgeTargets) != 1 {
 			return false
 		}
@@ -4068,7 +4150,7 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 							if !mir.IsInterfaceType(param.Type()) || (!mir.IsSpecializableIOInterfaceType(param.Type()) && callee.Pkg == function.Pkg) {
 								continue
 							}
-							concreteType, _, _, ok := staticInterfaceConcreteValueWithAliases(arg, planning.interfaceParamTypes, planning.hydratedAliases, make(map[ssa.Value]bool))
+							concreteType, _, _, ok := staticInterfaceConcreteValueWithAliases(arg, planning.interfaceParamTypes, planning.hydratedAliases, make(map[ssa.Value]bool), make(map[ssa.Value]staticInterfaceConcreteResult))
 							if !ok {
 								ambiguousInterfaceParams[param] = true
 								delete(planning.interfaceParamTypes, param)

@@ -7,11 +7,13 @@
 package loader
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/importer"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"go/types"
 	"io"
@@ -308,7 +310,7 @@ func (c *PackageCache) LoadPackagePatterns(dir string, patterns, buildTags []str
 			BuildTags: NormalizeBuildTags(buildTags),
 		}
 		loaded = append(loaded, compiled)
-		if len(resolvedOverlay) == 0 && len(explicitFiles) == 0 {
+		if len(resolvedOverlay) == 0 && len(explicitFiles) == 0 && len(pkg.Syntax) != 0 {
 			if file := FirstCompiledFile(pkg); file != "" {
 				key := PackageKeyFor(filepath.Dir(file), buildTags)
 				c.mu.Lock()
@@ -1189,6 +1191,77 @@ func installReaderAtIntrinsicType(pkg *types.Package, name string, fields []*typ
 	named.AddMethod(types.NewFunc(token.NoPos, pkg, "ReadAt", signature))
 }
 
+func rootHasRuraqDirective(root *packages.Package, overlay map[string][]byte) bool {
+	for _, filename := range root.CompiledGoFiles {
+		source, ok := packageOverlayFile(overlay, filename)
+		if !ok {
+			var err error
+			source, err = os.ReadFile(filename) //nolint:gosec // filename comes from go/packages CompiledGoFiles
+			if err != nil {
+				// Conservatively retain the package so typecheckLoadedRoot reports the exact read error.
+				return true
+			}
+		}
+		if !bytes.Contains(source, []byte("//ruraq:")) {
+			continue
+		}
+		fset := token.NewFileSet()
+		file := fset.AddFile(filename, fset.Base(), len(source))
+		var s scanner.Scanner
+		s.Init(file, source, nil, scanner.ScanComments)
+		for {
+			pos, tok, lit := s.Scan()
+			if tok == token.EOF {
+				break
+			}
+			if tok == token.COMMENT {
+				if dir, ok := ast.ParseDirective(pos, lit); ok && dir.Tool == "ruraq" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isBPFCandidateRoot(root *packages.Package, overlay map[string][]byte, ruraqPackagePath string) bool {
+	if root == nil {
+		return false
+	}
+	if root.PkgPath == ruraqPackagePath || root.PkgPath == "ruraq.dev" || len(root.Errors) > 0 {
+		return true
+	}
+	if root.Imports[ruraqPackagePath] != nil || root.Imports["ruraq.dev"] != nil {
+		return true
+	}
+	for _, imp := range root.Imports {
+		if imp != nil && (imp.PkgPath == ruraqPackagePath || imp.PkgPath == "ruraq.dev") {
+			return true
+		}
+	}
+	return rootHasRuraqDirective(root, overlay)
+}
+
+func neededPackagesForTypecheck(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string) map[*packages.Package]bool {
+	needed := make(map[*packages.Package]bool)
+	var mark func(*packages.Package)
+	mark = func(pkg *packages.Package) {
+		if pkg == nil || needed[pkg] {
+			return
+		}
+		needed[pkg] = true
+		for _, dep := range pkg.Imports {
+			mark(dep)
+		}
+	}
+	for _, root := range roots {
+		if isBPFCandidateRoot(root, overlay, ruraqPackagePath) {
+			mark(root)
+		}
+	}
+	return needed
+}
+
 func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byte, ruraqPackagePath string) error {
 	rootSet := make(map[*packages.Package]bool, len(roots))
 	mainModules := make(map[string]bool)
@@ -1201,6 +1274,14 @@ func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byt
 			mainModules[root.Module.Path] = true
 		}
 	}
+	// In multi-root batch loads (for example, ./...), skip parsing and
+	// typechecking roots that neither import ruraq nor contain //ruraq:
+	// directives, along with local dependencies reachable only from them.
+	// Single-root loads are always explicitly requested and typechecked in full.
+	var needed map[*packages.Package]bool
+	if len(roots) > 1 {
+		needed = neededPackagesForTypecheck(roots, overlay, ruraqPackagePath)
+	}
 	visited := make(map[*packages.Package]bool)
 	var visit func(*packages.Package) error
 	visit = func(pkg *packages.Package) error {
@@ -1208,6 +1289,27 @@ func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byt
 			return nil
 		}
 		visited[pkg] = true
+		modulePath := ""
+		if pkg.Module != nil {
+			modulePath = pkg.Module.Path
+		}
+		localReplacement := pkg.Module != nil && pkg.Module.Replace != nil && pkg.Module.Replace.Dir != ""
+		localSource := (mainModules[modulePath] || localReplacement) &&
+			pkg.PkgPath != ruraqPackagePath && pkg.PkgPath != "ruraq.dev"
+		if needed != nil && !needed[pkg] {
+			if rootSet[pkg] || localSource {
+				stub := types.NewPackage(pkg.PkgPath, pkg.Name)
+				stub.MarkComplete()
+				pkg.Types = stub
+				if pkg.Fset == nil {
+					pkg.Fset = token.NewFileSet()
+				}
+				if pkg.TypesInfo == nil {
+					pkg.TypesInfo = &types.Info{}
+				}
+			}
+			return nil
+		}
 		paths := make([]string, 0, len(pkg.Imports))
 		for importPath := range pkg.Imports {
 			paths = append(paths, importPath)
@@ -1218,13 +1320,6 @@ func typecheckLoadedPackages(roots []*packages.Package, overlay map[string][]byt
 				return err
 			}
 		}
-		modulePath := ""
-		if pkg.Module != nil {
-			modulePath = pkg.Module.Path
-		}
-		localReplacement := pkg.Module != nil && pkg.Module.Replace != nil && pkg.Module.Replace.Dir != ""
-		localSource := (mainModules[modulePath] || localReplacement) &&
-			pkg.PkgPath != ruraqPackagePath && pkg.PkgPath != "ruraq.dev"
 		if rootSet[pkg] || localSource {
 			return typecheckLoadedRoot(pkg, overlay)
 		}

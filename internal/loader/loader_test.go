@@ -1318,3 +1318,82 @@ func TestLoadDependencyExportTypesIdentity(t *testing.T) {
 		t.Errorf("io.Writer parameter types not identical across local replace and sibling package")
 	}
 }
+
+func TestLoadGoPackagesMultiRootPrunesNonBPF(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"go.mod": `module example.com/prune
+
+go 1.24
+`,
+		"dep/dep.go": `package dep
+
+func Shared(x uint32) uint32 { return x + 1 }
+`,
+		"nonbpfdep/nonbpfdep.go": `package nonbpfdep
+
+func UnusedHelper(x uint32) uint32 { return x + 2 }
+`,
+		"plain/plain.go": `package plain
+
+import "example.com/prune/nonbpfdep"
+
+const fakeDirective = "//ruraq:export not-a-comment"
+
+func Userspace(x uint32) uint32 { return nonbpfdep.UnusedHelper(x) }
+`,
+		"exportlib/exportlib.go": `package exportlib
+
+import "example.com/prune/dep"
+
+//ruraq:export
+func Compute(x uint32) uint32 { return dep.Shared(x) }
+`,
+	})
+
+	roots, err := LoadGoPackages(dir, []string{"./..."}, nil, nil, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("LoadGoPackages(./...) failed: %v", err)
+	}
+	if err := CollectPackageErrors(roots); err != nil {
+		t.Fatalf("CollectPackageErrors failed: %v", err)
+	}
+
+	byPath := make(map[string]*packages.Package, len(roots))
+	for _, root := range roots {
+		byPath[root.PkgPath] = root
+	}
+
+	exportPkg := byPath["example.com/prune/exportlib"]
+	depPkg := byPath["example.com/prune/dep"]
+	plainPkg := byPath["example.com/prune/plain"]
+	nonBPFDepPkg := byPath["example.com/prune/nonbpfdep"]
+	if exportPkg == nil || depPkg == nil || plainPkg == nil || nonBPFDepPkg == nil {
+		t.Fatalf("missing expected roots: %v", byPath)
+	}
+
+	// Directive-only BPF root and its local dependency must be fully typechecked.
+	if len(exportPkg.Syntax) == 0 || exportPkg.Types == nil || exportPkg.Types.Scope().Lookup("Compute") == nil {
+		t.Fatalf("exportlib should be fully typechecked: syntax=%d types=%v", len(exportPkg.Syntax), exportPkg.Types)
+	}
+	if len(depPkg.Syntax) == 0 || depPkg.Types == nil || depPkg.Types.Scope().Lookup("Shared") == nil {
+		t.Fatalf("dep (imported by exportlib) should be fully typechecked: syntax=%d types=%v", len(depPkg.Syntax), depPkg.Types)
+	}
+
+	// Non-BPF roots (including one containing "//ruraq:" only inside a string
+	// literal) must be stubbed without parsing or typechecking.
+	for name, pkg := range map[string]*packages.Package{
+		"plain":     plainPkg,
+		"nonbpfdep": nonBPFDepPkg,
+	} {
+		if len(pkg.Syntax) != 0 {
+			t.Errorf("%s should have pruned syntax, got %d files", name, len(pkg.Syntax))
+		}
+		if pkg.Types == nil || !pkg.Types.Complete() {
+			t.Errorf("%s should have a complete stub *types.Package, got %v", name, pkg.Types)
+		}
+		if pkg.TypesInfo == nil || pkg.Fset == nil {
+			t.Errorf("%s should have non-nil TypesInfo and Fset for CompilePackages/ListPackages", name)
+		}
+	}
+}
