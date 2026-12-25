@@ -828,14 +828,37 @@ func extractExampleSnippet(path, symbol string) (string, error) {
 					if len(d.Specs) == 1 {
 						return sourceDeclaration(fset, raw, d)
 					}
+					var specDoc *ast.CommentGroup
+					var specWithoutDoc ast.Spec
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						cp := *s
+						specDoc = cp.Doc
+						cp.Doc = nil
+						specWithoutDoc = &cp
+					case *ast.ValueSpec:
+						cp := *s
+						specDoc = cp.Doc
+						cp.Doc = nil
+						specWithoutDoc = &cp
+					default:
+						specWithoutDoc = spec
+					}
 					var buf bytes.Buffer
-					if err := format.Node(&buf, fset, spec); err != nil {
+					if err := format.Node(&buf, fset, specWithoutDoc); err != nil {
 						return "", fmt.Errorf("format spec %s: %w", symbol, err)
 					}
-					snippet := fmt.Sprintf("%s %s", d.Tok.String(), strings.TrimSpace(buf.String()))
-					formatted, err := format.Source([]byte(snippet))
+					var snippet strings.Builder
+					if specDoc != nil {
+						for _, c := range specDoc.List {
+							snippet.WriteString(c.Text)
+							snippet.WriteByte('\n')
+						}
+					}
+					fmt.Fprintf(&snippet, "%s %s", d.Tok.String(), strings.TrimSpace(buf.String()))
+					formatted, err := format.Source([]byte(snippet.String()))
 					if err != nil {
-						return strings.TrimSpace(snippet), nil
+						return strings.TrimSpace(snippet.String()), nil
 					}
 					return strings.TrimSpace(string(formatted)), nil
 				}
