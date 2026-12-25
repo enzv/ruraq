@@ -5808,6 +5808,187 @@ func ReplacePayload(mode int32) int32 {
 			}
 		})
 	}
+}
+
+func TestCompileExportOnlyLibraryPackage(t *testing.T) {
+	ar, err := txtar.ParseFile(filepath.Join("obj", "testdata", "export_library.txtar"))
+	if err != nil {
+		t.Fatalf("parse obj/testdata/export_library.txtar: %v", err)
+	}
+	fixtures := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		fixtures[f.Name] = string(f.Data)
+	}
+	dir := writeTempRURAQModule(t, map[string]string{"lib.go": fixtures["combined/lib.go"]})
+
+	t.Run("combined", func(t *testing.T) {
+		pkgs, err := newCompiler().CompilePackages(dir, []string{"."}, "", false, &Options{License: "GPL", EnableBTF: true})
+		if err != nil {
+			t.Fatalf("CompilePackages(split=false): %v", err)
+		}
+		if len(pkgs) != 1 || !pkgs[0].Library || len(pkgs[0].Objects) != 1 {
+			t.Fatalf("unexpected compiled packages: len=%d", len(pkgs))
+		}
+		objBytes := pkgs[0].Objects[0].Object
+
+		ef, err := elf.NewFile(bytes.NewReader(objBytes))
+		if err != nil {
+			t.Fatalf("elf.NewFile: %v", err)
+		}
+		defer ef.Close()
+		for _, sec := range []string{".text", ".maps", ".rodata", ".BTF", ".BTF.ext", ".symtab"} {
+			if ef.Section(sec) == nil {
+				t.Errorf("missing expected ELF section %q", sec)
+			}
+		}
+		symSec := ef.Section(".symtab")
+		shInfo := symSec.Info
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("ef.Symbols: %v", err)
+		}
+		var gotClassify, gotBump, gotLocalHelper bool
+		for i, sym := range syms {
+			idx := uint32(i + 1) // elf.File.Symbols skips STN_UNDEF at index 0
+			bind := elf.ST_BIND(sym.Info)
+			typ := elf.ST_TYPE(sym.Info)
+			if bind == elf.STB_LOCAL && idx >= shInfo {
+				t.Errorf("local symbol %q at index %d >= sh_info %d", sym.Name, idx, shInfo)
+			}
+			if bind == elf.STB_GLOBAL && idx < shInfo {
+				t.Errorf("global symbol %q at index %d < sh_info %d", sym.Name, idx, shInfo)
+			}
+			switch sym.Name {
+			case "classify_meta":
+				if bind != elf.STB_GLOBAL || typ != elf.STT_FUNC || sym.Size == 0 {
+					t.Errorf("classify_meta = (bind=%v, type=%v, size=%d), want STB_GLOBAL STT_FUNC size>0", bind, typ, sym.Size)
+				}
+				gotClassify = true
+			case "BumpStats":
+				if bind != elf.STB_GLOBAL || typ != elf.STT_FUNC || sym.Size == 0 {
+					t.Errorf("BumpStats = (bind=%v, type=%v, size=%d), want STB_GLOBAL STT_FUNC size>0", bind, typ, sym.Size)
+				}
+				gotBump = true
+			default:
+				if bind == elf.STB_LOCAL && typ == elf.STT_FUNC && sym.Size > 0 && strings.Contains(sym.Name, "accumulate") {
+					gotLocalHelper = true
+				}
+			}
+		}
+		if !gotClassify || !gotBump || !gotLocalHelper {
+			t.Fatalf("missing expected .symtab funcs: classify_meta=%v BumpStats=%v localHelper=%v", gotClassify, gotBump, gotLocalHelper)
+		}
+
+		btfSpec, err := btf.LoadSpecFromReader(bytes.NewReader(objBytes))
+		if err != nil {
+			t.Fatalf("btf.LoadSpecFromReader: %v", err)
+		}
+		var btfClassify, btfBump *btf.Func
+		if err := btfSpec.TypeByName("classify_meta", &btfClassify); err != nil || btfClassify.Linkage != btf.GlobalFunc {
+			t.Fatalf("BTF classify_meta = (%+v, %v), want GlobalFunc", btfClassify, err)
+		}
+		if err := btfSpec.TypeByName("BumpStats", &btfBump); err != nil || btfBump.Linkage != btf.GlobalFunc {
+			t.Fatalf("BTF BumpStats = (%+v, %v), want GlobalFunc", btfBump, err)
+		}
+		foundStaticBTF := false
+		for typ, err := range btfSpec.All() {
+			if err != nil {
+				t.Fatalf("iterate BTF: %v", err)
+			}
+			if fn, ok := typ.(*btf.Func); ok && fn.Linkage == btf.StaticFunc {
+				foundStaticBTF = true
+			}
+		}
+		if !foundStaticBTF {
+			t.Fatalf("expected at least one StaticFunc in BTF for private helper")
+		}
+
+		coll, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objBytes))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		if len(coll.Programs) != 0 {
+			t.Fatalf("expected 0 hook programs, got %d", len(coll.Programs))
+		}
+		if statsMap := coll.Maps["stats"]; statsMap == nil || statsMap.Pinning != ebpf.PinByName {
+			t.Fatalf("stats map = %+v, want PinByName", statsMap)
+		}
+		if coll.Maps[".rodata"] == nil {
+			t.Fatalf("expected .rodata map for exported Threshold var")
+		}
+	})
+
+	t.Run("split", func(t *testing.T) {
+		pkgs, err := newCompiler().CompilePackages(dir, []string{"."}, "", true, &Options{License: "GPL", EnableBTF: true})
+		if err != nil {
+			t.Fatalf("CompilePackages(split=true): %v", err)
+		}
+		if len(pkgs) != 1 || !pkgs[0].Library || len(pkgs[0].Objects) != 2 {
+			t.Fatalf("split objects = %d, want 2", len(pkgs[0].Objects))
+		}
+		seen := make(map[string]bool)
+		for _, obj := range pkgs[0].Objects {
+			seen[obj.Entry] = true
+			btfSpec, err := btf.LoadSpecFromReader(bytes.NewReader(obj.Object))
+			if err != nil {
+				t.Fatalf("split BTF %s: %v", obj.Entry, err)
+			}
+			var fn *btf.Func
+			if err := btfSpec.TypeByName(obj.Entry, &fn); err != nil || fn.Linkage != btf.GlobalFunc {
+				t.Fatalf("split BTF %s = (%+v, %v), want GlobalFunc", obj.Entry, fn, err)
+			}
+		}
+		if !seen["classify_meta"] || !seen["BumpStats"] {
+			t.Fatalf("split entries = %v, want classify_meta and BumpStats", seen)
+		}
+	})
+
+	t.Run("cross_export_call", func(t *testing.T) {
+		crossDir := writeTempRURAQModule(t, map[string]string{"cross.go": fixtures["cross/cross.go"]})
+		objs, err := CompilePackageELFs(crossDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
+		if err != nil {
+			t.Fatalf("CompilePackageELFs(cross_export_call): %v", err)
+		}
+		if len(objs) != 1 {
+			t.Fatalf("got %d objects, want 1", len(objs))
+		}
+		btfSpec, err := btf.LoadSpecFromReader(bytes.NewReader(objs[0].Object))
+		if err != nil {
+			t.Fatalf("btf.LoadSpecFromReader: %v", err)
+		}
+		for _, name := range []string{"helper_add", "compute"} {
+			var fn *btf.Func
+			if err := btfSpec.TypeByName(name, &fn); err != nil || fn.Linkage != btf.GlobalFunc {
+				t.Fatalf("BTF %s = (%+v, %v), want GlobalFunc", name, fn, err)
+			}
+		}
+	})
+
+	t.Run("abi_rejections", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			file string
+			want string
+		}{
+			{name: "too_many_params", file: "bad/too_many_params.go", want: "at most 5 arguments"},
+			{name: "string_param", file: "bad/string_param.go", want: "not a supported BPF global function argument"},
+			{name: "struct_return", file: "bad/struct_return.go", want: "not a supported BPF scalar"},
+			{name: "multi_return", file: "bad/multi_return.go", want: "at most one scalar value"},
+			{name: "variadic_param", file: "bad/variadic_param.go", want: "variadic"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				badDir := writeTempRURAQModule(t, map[string]string{"bad.go": fixtures[tc.file]})
+				_, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("CompilePackageELFs(%s) error = %v, want substring %q", tc.name, err, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestCompileTrampolineELFMetadata(t *testing.T) {
 
 	// Verify standard ELF program attributes decoded by cilium/ebpf.
 	i32 := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}

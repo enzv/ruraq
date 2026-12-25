@@ -1,0 +1,111 @@
+Entryless //ruraq:export library compilation and ABI rejection fixtures.
+
+-- combined/lib.go --
+package bpflib
+
+import "structs"
+
+type PacketMeta struct {
+	_     structs.HostLayout
+	Port  uint16
+	Proto uint8
+	Flags uint8
+}
+
+var Threshold uint32 = 42
+
+//ruraq:map pin
+var stats = make(map[uint32]uint64, 16)
+
+func accumulate(base uint32, n uint32) uint32 {
+	sum := base
+	for i := range uint32(8) {
+		if i >= n {
+			break
+		}
+		v := (sum ^ (i * 31)) + ((sum >> 3) & 0xff)
+		if v&1 == 0 {
+			sum += (v ^ 0x5a) + i + 1
+		} else {
+			sum ^= (v + 17) ^ (i << 2)
+		}
+		if v&2 != 0 {
+			sum += (v >> 1) ^ 0x13
+		} else {
+			sum += (v << 1) ^ 0x29
+		}
+	}
+	return sum
+}
+
+//ruraq:export classify_meta
+func ClassifyMeta(m *PacketMeta, n uint32) int32 {
+	a := accumulate(uint32(m.Port), n)
+	b := accumulate(Threshold, n)
+	total := a + b
+	stats[uint32(m.Proto)] = uint64(total)
+	return int32(total)
+}
+
+//ruraq:export
+func BumpStats(key uint32) {
+	stats[key]++
+}
+-- cross/cross.go --
+package bpflib
+
+//ruraq:export helper_add
+func HelperAdd(a, b uint32) uint32 {
+	sum := a
+	for i := range uint32(4) {
+		if i >= b {
+			break
+		}
+		sum += i + 1
+	}
+	return sum
+}
+
+//ruraq:export compute
+func Compute(x uint32) uint32 {
+	return HelperAdd(x, 3) + HelperAdd(x+1, 2)
+}
+-- bad/too_many_params.go --
+package p
+
+//ruraq:export six_args
+func Six(a, b, c, d, e, f uint32) uint32 {
+	return a + b + c + d + e + f
+}
+-- bad/string_param.go --
+package p
+
+//ruraq:export bad_str
+func BadStr(s string) uint32 {
+	return uint32(len(s))
+}
+-- bad/struct_return.go --
+package p
+
+type Pair struct {
+	A, B uint32
+}
+
+//ruraq:export bad_ret
+func BadRet(x uint32) Pair {
+	return Pair{x, x}
+}
+-- bad/multi_return.go --
+package p
+
+//ruraq:export multi_ret
+func MultiRet(x uint32) (uint32, uint32) {
+	return x, x
+}
+-- bad/variadic_param.go --
+package p
+
+//ruraq:export var_fn
+func VarFn(xs ...uint32) uint32 {
+	return uint32(len(xs))
+}

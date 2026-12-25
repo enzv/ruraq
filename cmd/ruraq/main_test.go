@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+	"golang.org/x/tools/txtar"
 	compiler "ruraq.dev/internal"
 )
 
@@ -1139,4 +1141,127 @@ func main() {
 			}
 		})
 	}
+}
+
+func TestRunBuildExportOnlyLibrary(t *testing.T) {
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "export_library.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/export_library.txtar: %v", err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	dir := buildModule(t, files)
+	pkgDir := filepath.Join(dir, "netlib")
+
+	t.Run("generated_mode_rejected", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runInDir(pkgDir, []string{"build"}, &stdout, &stderr)
+		if err == nil {
+			t.Fatal("ruraq build without -elf-only unexpectedly succeeded on entryless //ruraq:export package")
+		}
+		if !strings.Contains(err.Error(), "//ruraq:export") || !strings.Contains(err.Error(), "-elf-only") {
+			t.Fatalf("ruraq build error = %q, want mention of //ruraq:export and -elf-only", err)
+		}
+	})
+
+	t.Run("elf_only_combined", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if err := runInDir(pkgDir, []string{"build", "-elf-only"}, &stdout, &stderr); err != nil {
+			t.Fatalf("ruraq build -elf-only: %v\nstderr: %s", err, stderr.String())
+		}
+		outPath := filepath.Join(pkgDir, "netlib.o")
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", outPath, err)
+		}
+		ef, err := elf.NewFile(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("elf.NewFile: %v", err)
+		}
+		defer ef.Close()
+		if ef.Section(".text") == nil {
+			t.Fatalf("missing .text section in %s", outPath)
+		}
+		shInfo := ef.Section(".symtab").Info
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("ef.Symbols: %v", err)
+		}
+		var gotScore, gotReset, gotHelper bool
+		for i, sym := range syms {
+			idx := uint32(i + 1)
+			bind := elf.ST_BIND(sym.Info)
+			typ := elf.ST_TYPE(sym.Info)
+			switch sym.Name {
+			case "score_flow":
+				if bind == elf.STB_GLOBAL && typ == elf.STT_FUNC && sym.Size > 0 && idx >= shInfo {
+					gotScore = true
+				}
+			case "ResetKey":
+				if bind == elf.STB_GLOBAL && typ == elf.STT_FUNC && sym.Size > 0 && idx >= shInfo {
+					gotReset = true
+				}
+			default:
+				if bind == elf.STB_LOCAL && typ == elf.STT_FUNC && sym.Size > 0 && idx < shInfo && strings.Contains(sym.Name, "foldWeight") {
+					gotHelper = true
+				}
+			}
+		}
+		if !gotScore || !gotReset || !gotHelper {
+			t.Fatalf("symtab check failed: score_flow=%v ResetKey=%v localHelper=%v", gotScore, gotReset, gotHelper)
+		}
+		btfSpec, err := btf.LoadSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("btf.LoadSpecFromReader: %v", err)
+		}
+		for _, name := range []string{"score_flow", "ResetKey"} {
+			var fn *btf.Func
+			if err := btfSpec.TypeByName(name, &fn); err != nil || fn.Linkage != btf.GlobalFunc {
+				t.Fatalf("BTF %s = (%+v, %v), want GlobalFunc", name, fn, err)
+			}
+		}
+		coll, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		if len(coll.Programs) != 0 {
+			t.Fatalf("expected 0 hook programs, got %d", len(coll.Programs))
+		}
+		if m := coll.Maps["counters"]; m == nil || m.Pinning != ebpf.PinByName {
+			t.Fatalf("counters map = %+v, want PinByName", m)
+		}
+		if coll.Maps[".rodata"] == nil {
+			t.Fatalf("expected .rodata map in combined library object")
+		}
+	})
+
+	t.Run("elf_only_split", func(t *testing.T) {
+		splitDir := filepath.Join(t.TempDir(), "split")
+		var stdout, stderr bytes.Buffer
+		if err := runInDir(pkgDir, []string{"build", "-elf-only", "-split", "-o", splitDir + "/"}, &stdout, &stderr); err != nil {
+			t.Fatalf("ruraq build -elf-only -split: %v\nstderr: %s", err, stderr.String())
+		}
+		for _, tc := range []struct {
+			file   string
+			symbol string
+		}{
+			{"score_flow.o", "score_flow"},
+			{"resetkey.o", "ResetKey"},
+		} {
+			raw, err := os.ReadFile(filepath.Join(splitDir, tc.file))
+			if err != nil {
+				t.Fatalf("read %s: %v", tc.file, err)
+			}
+			btfSpec, err := btf.LoadSpecFromReader(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("BTF %s: %v", tc.file, err)
+			}
+			var fn *btf.Func
+			if err := btfSpec.TypeByName(tc.symbol, &fn); err != nil || fn.Linkage != btf.GlobalFunc {
+				t.Fatalf("%s BTF %s = (%+v, %v), want GlobalFunc", tc.file, tc.symbol, fn, err)
+			}
+		}
+	})
 }

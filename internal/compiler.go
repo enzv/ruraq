@@ -801,7 +801,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			}
 		}
 	}
-	if err := validateEntrySignature(object, &contract, context, compiler.sourcePackagePath); err != nil {
+	if contract.id == contractExportLibrary {
+		if err := validateExportLibrarySignature(object, &contract, pkg.TypesSizes, compiler.sourcePackagePath); err != nil {
+			return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
+		}
+		includeBTF = true
+	} else if err := validateEntrySignature(object, &contract, context, compiler.sourcePackagePath); err != nil {
 		return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
 	}
 	moduleIR, callPathsIR, packageModifiedGlobals, err := compiler.reachableModuleIR(loaded, object, compiler.sourcePackagePath, packageSources)
@@ -1383,7 +1388,14 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			// identifiers (for example, "Entry$1"). BTF function names are
 			// metadata only here, so use a stable compiler-owned identifier.
 			metadata.Name = fmt.Sprintf("ruraq_func_%d", index)
-			if index != 0 {
+			if contract.id == contractExportLibrary {
+				if index == 0 {
+					metadata.Name = contract.entryLabel
+					metadata.Linkage = btf.GlobalFunc
+				} else {
+					metadata.Linkage = btf.StaticFunc
+				}
+			} else if index != 0 {
 				var exp exportBinding
 				var isExported bool
 				if functionIR.Object != nil {
@@ -1477,7 +1489,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		Flags:        contract.flags,
 		Instructions: instructions,
 	}
-	if contract.kind == ebpf.RawTracepoint || contract.kind == ebpf.RawTracepointWritable {
+	if contract.id == contractExportLibrary {
+		program.Name = contract.entryLabel
+		program.Type = ebpf.UnspecifiedProgram
+		program.SectionName = ".text"
+	} else if contract.kind == ebpf.RawTracepoint || contract.kind == ebpf.RawTracepointWritable {
 		program.SectionName = contract.section
 		program.AttachTo = contract.attachTo
 	}
@@ -1606,6 +1622,7 @@ type PackageObject struct {
 	PackageName  string
 	PackageDir   string
 	IsMainModule bool
+	Library      bool
 	SourceFiles  []string
 	Entry        string
 	ProgramType  ebpf.ProgramType
@@ -1792,6 +1809,7 @@ const (
 	contractFreplace
 	contractStructOps
 	contractSleepableStructOps
+	contractExportLibrary
 )
 
 type contextClass uint8
@@ -3076,6 +3094,141 @@ func (contract programContract) acceptsResult(result types.Type, path string) bo
 	return types.Identical(result, types.Typ[contract.result])
 }
 
+func exportLibraryContract(symbol string) programContract {
+	return programContract{
+		id:              contractExportLibrary,
+		kind:            ebpf.Extension,
+		name:            "export",
+		section:         ".text",
+		bindingMode:     "static",
+		allowVoidReturn: true,
+		entryLabel:      symbol,
+	}
+}
+
+func isExportFixedMemoryType(typ types.Type, sourcePackagePath string, seen map[types.Type]bool) bool {
+	if typ == nil {
+		return false
+	}
+	typ = types.Unalias(typ)
+	if seen[typ] {
+		return false
+	}
+	if named, ok := typ.(*types.Named); ok && namedContextType(named, sourcePackagePath) {
+		return false
+	}
+	if bpfScalarType(typ) {
+		return true
+	}
+	seen[typ] = true
+	defer delete(seen, typ)
+	switch underlying := typ.Underlying().(type) {
+	case *types.Array:
+		if underlying.Len() == 0 {
+			return true
+		}
+		return isExportFixedMemoryType(underlying.Elem(), sourcePackagePath, seen)
+	case *types.Struct:
+		if check.IsSyncMutexType(typ) {
+			return false
+		}
+		for index := range underlying.NumFields() {
+			field := underlying.Field(index)
+			ft := types.Unalias(field.Type())
+			if named, ok := ft.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+				named.Obj().Pkg().Path() == "structs" && named.Obj().Name() == "HostLayout" {
+				continue
+			}
+			if field.Name() == "_" {
+				if st, ok := ft.Underlying().(*types.Struct); ok && st.NumFields() == 0 {
+					continue
+				}
+				if arr, ok := ft.Underlying().(*types.Array); ok && arr.Len() == 0 {
+					continue
+				}
+			}
+			if !isExportFixedMemoryType(field.Type(), sourcePackagePath, seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func validateExportLibrarySignature(function *types.Func, contract *programContract, sizes types.Sizes, sourcePackagePath string) error {
+	signature, ok := function.Type().(*types.Signature)
+	if !ok || signature.Recv() != nil || signature.TypeParams().Len() != 0 {
+		return FormatError("ruraq:export %q must be a non-generic function without a receiver", contract.entryLabel)
+	}
+	if signature.Variadic() {
+		return FormatError("ruraq:export %q does not support variadic parameters", contract.entryLabel)
+	}
+	params := signature.Params()
+	maxArgs := len(currentBPF.Subprogram.ArgumentRegisters)
+	if params.Len() > maxArgs {
+		return FormatError("ruraq:export %q has %d parameters; BPF global functions accept at most %d arguments", contract.entryLabel, params.Len(), maxArgs)
+	}
+	plan := &entryABIPlan{
+		external:      externalABIDirectRegister,
+		priorVerdict:  -1,
+		variadicIndex: -1,
+		slotCount:     params.Len(),
+		params:        make([]entryParameter, 0, params.Len()),
+	}
+	for index := range params.Len() {
+		paramType := params.At(index).Type()
+		if bpfScalarType(paramType) {
+			basic, _ := types.Unalias(paramType).Underlying().(*types.Basic)
+			plan.params = append(plan.params, entryParameter{
+				sourceIndex: index,
+				slotIndex:   index,
+				role:        paramRoleArgument,
+				location:    locationDirectRegister,
+				typ:         paramType,
+				basicKind:   basic.Kind(),
+			})
+			continue
+		}
+		if ptr, ok := types.Unalias(paramType).(*types.Pointer); ok {
+			elem := types.Unalias(ptr.Elem())
+			if isExportFixedMemoryType(elem, sourcePackagePath, make(map[types.Type]bool)) &&
+				sizes != nil && sizes.Sizeof(elem) > 0 && sizes.Sizeof(elem) <= maxScratchpadValueSize {
+				plan.params = append(plan.params, entryParameter{
+					sourceIndex: index,
+					slotIndex:   index,
+					role:        paramRoleArgument,
+					location:    locationDirectRegister,
+					typ:         paramType,
+				})
+				continue
+			}
+		}
+		return FormatError("ruraq:export %q parameter %d (%s) is not a supported BPF global function argument (want scalar or pointer to fixed-layout memory)", contract.entryLabel, index+1, paramType)
+	}
+	results := signature.Results()
+	switch results.Len() {
+	case 0:
+		plan.result = returnPlan{voidObserver: true, kind: types.Int32}
+		contract.returns = returnZero
+		contract.result = types.Int32
+	case 1:
+		resType := results.At(0).Type()
+		if !bpfScalarType(resType) {
+			return FormatError("ruraq:export %q return type %s is not a supported BPF scalar", contract.entryLabel, resType)
+		}
+		basic, _ := types.Unalias(resType).Underlying().(*types.Basic)
+		plan.result = returnPlan{kind: basic.Kind()}
+		contract.returns = returnAny
+		contract.result = basic.Kind()
+	default:
+		return FormatError("ruraq:export %q must return at most one scalar value", contract.entryLabel)
+	}
+	contract.abiPlan = plan
+	return nil
+}
+
 func validateEntrySignature(function *types.Func, contract *programContract, context, sourcePackagePath string) error {
 	signature, ok := function.Type().(*types.Signature)
 	if !ok || signature.Recv() != nil || signature.TypeParams().Len() != 0 {
@@ -3524,6 +3677,9 @@ func packageEntryFunctions(pkg *sourcePackage, selected, section, sourcePackageP
 		if typedEntry.name != "" {
 			return []packageEntry{{function: function, contract: typedEntry}}, nil
 		}
+		if _, isExport := directives.exports[function]; isExport {
+			continue
+		}
 		if selected == "" && !function.Exported() {
 			continue
 		}
@@ -3552,6 +3708,53 @@ func packageEntryFunctions(pkg *sourcePackage, selected, section, sourcePackageP
 		functions = append(functions, packageEntry{function: function, contract: contract})
 	}
 	return functions, nil
+}
+
+type exportLibraryCandidate struct {
+	function *types.Func
+	symbol   string
+	pos      token.Pos
+}
+
+func packageExportLibraryFunctions(pkg *sourcePackage, selected, sourcePackagePath string) ([]exportLibraryCandidate, bool, error) {
+	directives, err := parsePackageDirectives(pkg, sourcePackagePath)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(directives.entries) != 0 || len(directives.structOpsTables) != 0 || len(directives.exports) == 0 {
+		return nil, false, nil
+	}
+	scope := pkg.Types.Scope()
+	for _, name := range scope.Names() {
+		fn, ok := scope.Lookup(name).(*types.Func)
+		if !ok || !fn.Exported() {
+			continue
+		}
+		if _, isExport := directives.exports[fn]; isExport {
+			continue
+		}
+		if entryContext(fn, sourcePackagePath) != "" {
+			return nil, false, nil
+		}
+	}
+	candidates := make([]exportLibraryCandidate, 0, len(directives.exports))
+	for fn, exp := range directives.exports {
+		if selected != "" && fn.Name() != selected && exp.symbol != selected {
+			continue
+		}
+		candidates = append(candidates, exportLibraryCandidate{
+			function: fn,
+			symbol:   exp.symbol,
+			pos:      exp.pos,
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].symbol != candidates[j].symbol {
+			return candidates[i].symbol < candidates[j].symbol
+		}
+		return candidates[i].function.Name() < candidates[j].function.Name()
+	})
+	return candidates, true, nil
 }
 
 func inferProgram(context, section string) (programContract, error) {
@@ -3680,6 +3883,9 @@ func (contract *programContract) ensureKernelBTF() (*btf.Spec, error) {
 }
 
 func (contract *programContract) resolveEntryABI() error {
+	if contract.id == contractExportLibrary {
+		return nil
+	}
 	if contract.contextBTF != "" {
 		return contract.resolveBTFContextABI()
 	}
@@ -4395,6 +4601,7 @@ type CompiledPackage struct {
 	PackageName  string
 	PackageDir   string
 	IsMainModule bool
+	Library      bool
 	Objects      []PackageObject
 }
 
@@ -4539,9 +4746,162 @@ func (compiler *Compiler) CompilePackages(dir string, patterns []string, entry s
 			return nil, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
 		}
 		if len(candidates) == 0 {
-			if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
-				return nil, errPkg
+			exportCandidates, isExportLib, err := packageExportLibraryFunctions(pkg.RootSource(), entry, compiler.sourcePackagePath)
+			if err != nil {
+				if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
+					return nil, errPkg
+				}
+				return nil, wrapPackageDiagnostic(pkg.Root.PkgPath, "", err)
 			}
+			if !isExportLib || len(exportCandidates) == 0 {
+				if errPkg := pkg.CollectPackageErrors(); errPkg != nil {
+					return nil, errPkg
+				}
+				compiled = append(compiled, pkgResult)
+				continue
+			}
+			if opts.Section != "" && opts.Section != ".text" {
+				return nil, wrapPackageDiagnostic(pkg.Root.PkgPath, "", FormatError("ruraq: section %q is incompatible with //ruraq:export library package %s", opts.Section, pkg.Root.PkgPath))
+			}
+			exportFuncs := make([]*types.Func, 0, len(exportCandidates))
+			for _, candidate := range exportCandidates {
+				exportFuncs = append(exportFuncs, candidate.function)
+			}
+			if err := pkg.CheckReachableErrors(exportFuncs); err != nil {
+				return nil, err
+			}
+			results := make([]*compileResult, len(exportCandidates))
+			for index, candidate := range exportCandidates {
+				name := candidate.function.Name()
+				position := pkg.Root.Fset.Position(candidate.function.Pos())
+				contract := exportLibraryContract(candidate.symbol)
+				contract.kernelBTF = opts.KernelBTF
+				contract.btfLoader = pkgBTFLoader
+				result, err := programCompiler.compile(CompileRequest{
+					Path:           position.Filename,
+					Entry:          name,
+					Contract:       contract,
+					AllowMaps:      true,
+					BuildTags:      opts.BuildTags,
+					IncludeBTF:     true,
+					EnableCORE:     opts.EnableCORE,
+					ImplicitMapBTF: true,
+				})
+				if err != nil {
+					return nil, wrapPackageDiagnostic(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
+				}
+				if err := resolveAsyncKfuncObjectReferences(result.program, opts.KernelBTF); err != nil {
+					return nil, WrapError(fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
+				}
+				results[index] = result
+			}
+			pkgResult.Library = true
+			if split {
+				for index, candidate := range exportCandidates {
+					result := results[index]
+					result.program.License = opts.License
+					result.program.ByteOrder = byteOrder
+					result.program.SectionName = ".text"
+					result.program.Name = candidate.symbol
+					result.program.Type = ebpf.UnspecifiedProgram
+					prog := objectProgram{
+						program:         result.program,
+						contract:        nil,
+						functionSymbols: result.functionSymbols,
+						dataSections:    result.dataSections,
+						includeBTF:      true,
+						coreRelocations: result.coreRelocations,
+						btfTypes:        result.btfTypes,
+						btfSources:      result.btfSources,
+						slogSites:       result.slogSites,
+					}
+					object, err := writeELFPrograms([]objectProgram{prog}, result.maps, result.mapResources, byteOrder, true, compiler.sourcePackagePath)
+					if err != nil {
+						return nil, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, candidate.symbol), err)
+					}
+					singleResults := []*compileResult{result}
+					singlePrograms := []PackageObjectProgram{packageObjectProgram(candidate.symbol, result)}
+					pkgResult.Objects = append(pkgResult.Objects, PackageObject{
+						PackagePath:  pkg.Root.PkgPath,
+						PackageName:  pkg.Root.Name,
+						PackageDir:   pkgDir,
+						IsMainModule: isMainModule,
+						Library:      true,
+						SourceFiles:  uniqueSortedPaths(append([]string(nil), result.sourceFiles...)),
+						Entry:        candidate.symbol,
+						ProgramType:  ebpf.UnspecifiedProgram,
+						Programs:     singlePrograms,
+						Maps:         packageObjectMaps(result.maps, singleResults),
+						Features:     packageObjectFeatures(singleResults, result.maps, len(singlePrograms)),
+						Stdlib:       packageObjectStdlib(singleResults),
+						Object:       object,
+					})
+					totalObjects++
+				}
+				compiled = append(compiled, pkgResult)
+				continue
+			}
+
+			programs := make([]objectProgram, 0, len(exportCandidates))
+			mapSpecs := make(map[string]*ebpf.MapSpec)
+			mapResources := make(map[string]mapResource)
+			packagePrograms := make([]PackageObjectProgram, 0, len(exportCandidates))
+			for index, candidate := range exportCandidates {
+				result := results[index]
+				result.program.License = opts.License
+				result.program.ByteOrder = byteOrder
+				result.program.SectionName = ".text"
+				result.program.Name = candidate.symbol
+				result.program.Type = ebpf.UnspecifiedProgram
+				if err := namespaceCompileResult(result, fmt.Sprintf("ruraq_program_%03d_", index)); err != nil {
+					return nil, WrapError(fmt.Sprintf("ruraq: namespace %s.%s", pkg.Root.PkgPath, candidate.symbol), err)
+				}
+				if err := mergeCompileMaps(mapSpecs, mapResources, result.maps, result.mapResources); err != nil {
+					return nil, WrapError(fmt.Sprintf("ruraq: merge maps for %s.%s", pkg.Root.PkgPath, candidate.symbol), err)
+				}
+				programs = append(programs, objectProgram{
+					program:         result.program,
+					contract:        nil,
+					functionSymbols: result.functionSymbols,
+					dataSections:    result.dataSections,
+					includeBTF:      true,
+					coreRelocations: result.coreRelocations,
+					btfTypes:        result.btfTypes,
+					btfSources:      result.btfSources,
+					slogSites:       result.slogSites,
+				})
+				packagePrograms = append(packagePrograms, packageObjectProgram(candidate.symbol, result))
+			}
+			sort.Slice(packagePrograms, func(i, j int) bool {
+				return packagePrograms[i].Entry < packagePrograms[j].Entry
+			})
+			object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, true, compiler.sourcePackagePath)
+			if err != nil {
+				return nil, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
+			}
+			var sourceFiles []string
+			for _, result := range results {
+				sourceFiles = append(sourceFiles, result.sourceFiles...)
+			}
+			item := PackageObject{
+				PackagePath:  pkg.Root.PkgPath,
+				PackageName:  pkg.Root.Name,
+				PackageDir:   pkgDir,
+				IsMainModule: isMainModule,
+				Library:      true,
+				SourceFiles:  uniqueSortedPaths(sourceFiles),
+				Programs:     packagePrograms,
+				Maps:         packageObjectMaps(mapSpecs, results),
+				Features:     packageObjectFeatures(results, mapSpecs, len(packagePrograms)),
+				Stdlib:       packageObjectStdlib(results),
+				Object:       object,
+			}
+			if len(packagePrograms) == 1 {
+				item.Entry = packagePrograms[0].Entry
+				item.ProgramType = ebpf.UnspecifiedProgram
+			}
+			pkgResult.Objects = []PackageObject{item}
+			totalObjects++
 			compiled = append(compiled, pkgResult)
 			continue
 		}
@@ -5412,7 +5772,7 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 		}
 		if metadata := btf.FuncMetadata(&instruction); metadata != nil {
 			copy := *metadata
-			if copy.Linkage != btf.GlobalFunc || index == 0 {
+			if copy.Linkage != btf.GlobalFunc || (index == 0 && result.program.SectionName != ".text") {
 				copy.Name = prefix + metadata.Name
 			}
 			instruction = btf.WithFuncMetadata(instruction, &copy)

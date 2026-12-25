@@ -191,6 +191,9 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 	var plans []packagePlan
 	var emptyOwned []emptyOwnedPackage
 	for _, pkg := range pkgs {
+		if pkg.Library {
+			return compiler.FormatError("ruraq: package %s contains only //ruraq:export functions; linkable BPF library objects require -elf-only", pkg.PackagePath)
+		}
 		if len(pkg.Objects) == 0 {
 			owned, err := findEmptyOwnedPackage(pkg.PackagePath, pkg.PackageDir)
 			if err != nil {
@@ -741,7 +744,11 @@ func writeSplitELFOnly(workingDir, output string, objects []compiler.PackageObje
 
 func printCompiledPackage(w io.Writer, object compiler.PackageObject, output string) {
 	for _, program := range object.Programs {
-		_, _ = fmt.Fprintf(w, "ruraq: compiled %s.%s (%s) to %s\n", object.PackagePath, program.Entry, compiler.ProgramTypeName(program.ProgramType), output)
+		kind := compiler.ProgramTypeName(program.ProgramType)
+		if object.Library {
+			kind = "export"
+		}
+		_, _ = fmt.Fprintf(w, "ruraq: compiled %s.%s (%s) to %s\n", object.PackagePath, program.Entry, kind, output)
 	}
 }
 
