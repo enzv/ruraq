@@ -1532,10 +1532,11 @@ func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []isa.
 	out := make(asm.Instructions, len(rule.replace))
 	for i, rp := range rule.replace {
 		ins := asm.Instruction{OpCode: rp.op}
-		if rp.dst <= absRegR10 && regBound[rp.dst] {
+		eff := isa.Current.Instructions.Effect(ins)
+		if (eff.ReadsDst || eff.WritesDst) && rp.dst <= absRegR10 && regBound[rp.dst] {
 			ins.Dst = regBind[rp.dst]
 		}
-		if rp.src <= absRegR10 && regBound[rp.src] {
+		if (eff.ReadsSrc || eff.WritesSrc) && rp.src <= absRegR10 && regBound[rp.src] {
 			ins.Src = regBind[rp.src]
 		}
 		if rp.hasConst {

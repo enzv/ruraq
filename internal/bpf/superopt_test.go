@@ -518,3 +518,36 @@ func TestSuperoptimizeEntrypoint(t *testing.T) {
 		t.Fatalf("R0 = %d, want 22", state.Regs[asm.R0])
 	}
 }
+
+func TestMatchAbstractRuleImmediateSrcZero(t *testing.T) {
+	var regs [11]isa.RegAttr
+	regs[asm.R10] = isa.PointerRegAttr(isa.VerifierStackPointer, 0, true, 8)
+	for reg := asm.R0; reg <= asm.R9; reg++ {
+		regs[reg] = isa.ScalarRegAttr()
+	}
+	window := asm.Instructions{
+		asm.Mov.Imm(asm.R4, 1),
+		asm.Mov.Imm(asm.R4, 255),
+	}
+	attrs := []isa.InsnAttr{
+		{Regs: regs, LiveOutRegs: isa.RegMaskBit(asm.R4)},
+		{Regs: regs, LiveOutRegs: isa.RegMaskBit(asm.R4)},
+	}
+	var rule *abstractRule
+	for i := range abstractRewriteRules {
+		if abstractRewriteRules[i].name == "abs-mov-mov-overwrite" {
+			rule = &abstractRewriteRules[i]
+			break
+		}
+	}
+	if rule == nil {
+		t.Fatal("abs-mov-mov-overwrite rule not found")
+	}
+	got, ok := matchAbstractRule(rule, window, attrs)
+	if !ok || len(got) != 1 {
+		t.Fatalf("matchAbstractRule() = (%v, %v), want 1 instruction", got, ok)
+	}
+	if got[0].Dst != asm.R4 || got[0].Src != asm.R0 || got[0].Constant != 255 {
+		t.Fatalf("rewritten MOV_IMM = (dst=%v src=%v imm=%d), want (R4, R0, 255)", got[0].Dst, got[0].Src, got[0].Constant)
+	}
+}
