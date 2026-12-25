@@ -132,11 +132,6 @@ func resolveToolchainEnvUncached(envGOROOT, envPATH string) (ToolchainEnv, error
 		}
 	}
 	if goroot == "" {
-		if candidate := strings.TrimSpace(runtime.GOROOT()); candidate != "" {
-			goroot = filepath.Clean(candidate)
-		}
-	}
-	if goroot == "" {
 		return ToolchainEnv{}, diag.Errorf("ruraq: could not determine GOROOT")
 	}
 	goVersion := readGOROOTVersion(goroot)

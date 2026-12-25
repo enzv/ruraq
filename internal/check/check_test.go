@@ -1392,7 +1392,7 @@ func TestFlowAnalysis4000InstructionsPerformance(t *testing.T) {
 	// Remaining instructions: realistic straight-line mix of unbounded arithmetic
 	// and periodic bounded/memory operations totaling 4,000 instructions.
 	prevUnbounded := paramID
-	var lastBoundedID mir.ValueID = maskedID
+	lastBoundedID := maskedID
 	for len(blk.Instructions) < numInsns {
 		id := mir.ValueID(len(fn.Values))
 		var inst *mir.Inst

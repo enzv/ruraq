@@ -1702,31 +1702,35 @@ func Mix(x uint32) uint32 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			// Each worker parses into its own FileSet while sharing the parent's
-			// stdlib source cache through a child view.
-			fset := token.NewFileSet()
-			orig := typecheckSyntheticPkg(t, fset, "fakecrypto/pure", []string{
-				filepath.Join(gorootSrc, "fakecrypto/pure/types.go"),
-				filepath.Join(gorootSrc, "fakecrypto/pure/pure_amd64.go"),
-			}, nil)
-			childCache := parentCache.NewChildView()
-			h := NewHydrationState([]*packages.Package{orig}, fset)
-			h.gorootSrc = gorootSrc
-			h.targetArch = "amd64"
-			h.sourceCache = childCache.sourceCache()
+			for range 2 {
+				// Each worker parses into its own FileSet while sharing the parent's
+				// stdlib source cache through a child view. Two rounds guarantee both
+				// concurrent cold fill and deterministic warm hits under -race.
+				fset := token.NewFileSet()
+				orig := typecheckSyntheticPkg(t, fset, "fakecrypto/pure", []string{
+					filepath.Join(gorootSrc, "fakecrypto/pure/types.go"),
+					filepath.Join(gorootSrc, "fakecrypto/pure/pure_amd64.go"),
+				}, nil)
+				childCache := parentCache.NewChildView()
+				h := NewHydrationState([]*packages.Package{orig}, fset)
+				h.gorootSrc = gorootSrc
+				h.targetArch = "amd64"
+				h.sourceCache = childCache.sourceCache()
 
-			_, ssaPkg, err := h.hydratePackage("fakecrypto/pure")
-			if err != nil {
-				errs[idx] = err
-				return
-			}
-			if ssaPkg == nil {
-				errs[idx] = os.ErrNotExist
-				return
-			}
-			fn := ssaPkg.Func("Mix")
-			if fn == nil || len(fn.Blocks) == 0 {
-				errs[idx] = os.ErrInvalid
+				_, ssaPkg, err := h.hydratePackage("fakecrypto/pure")
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				if ssaPkg == nil {
+					errs[idx] = os.ErrNotExist
+					return
+				}
+				fn := ssaPkg.Func("Mix")
+				if fn == nil || len(fn.Blocks) == 0 {
+					errs[idx] = os.ErrInvalid
+					return
+				}
 			}
 		}(i)
 	}

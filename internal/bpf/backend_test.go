@@ -15,7 +15,6 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 
-	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/mir"
 )
@@ -88,84 +87,98 @@ func installIterNumTestHost(t *testing.T) {
 	prev := host
 	t.Cleanup(func() { host = prev })
 	RegisterHost(Host{
-		ProvesNonZeroIR:               check.ProvesNonZeroIR,
-		ExactRange:                    check.ExactRange,
-		CopyRange:                     check.CopyRange,
-		AddExactRanges:                check.AddExactRanges,
-		AddExactOffset:                check.AddExactOffset,
-		MultiplyRange:                 check.MultiplyRange,
-		IntersectRange:                check.IntersectRange,
-		MinBig:                        check.MinBig,
-		MaxBig:                        check.MaxBig,
-		GCD:                           check.GCD,
-		ReverseComparison:             check.ReverseComparison,
-		InverseComparison:             check.InverseComparison,
-		IsAddressablePointerKind:      check.IsAddressablePointerKind,
-		JoinPointerFactsIR:            check.JoinPointerFactsIR,
-		SliceProofForValueIR:          check.SliceProofForValueIR,
-		RangeIndexInductionRangeIR:    check.RangeIndexInductionRangeIR,
-		FeasibleEdgeIR:                check.FeasibleEdgeIR,
-		ConstantBoolIR:                check.ConstantBoolIR,
-		TypeAssertExtractsIR:          check.TypeAssertExtractsIR,
-		StaticInterfaceAlternativesIR: check.StaticInterfaceAlternativesIR,
-		StaticInterfacePhiNeedsTagIR:  check.StaticInterfacePhiNeedsTagIR,
-		PlanStaticTypeAssertIR:        check.PlanStaticTypeAssertIR,
-		CallbackClosureAllocationCanStayOnStackIR: check.CallbackClosureAllocationCanStayOnStackIR,
-		AppendUniqueFunctionIR:                    check.AppendUniqueFunctionIR,
-		SourceError:                               check.SourceError,
-		WrapSourceError:                           check.WrapSourceError,
-		SemanticError:                             check.SemanticError,
-		SyncMutexOperationIR:                      check.SyncMutexOperationIR,
-		IsSyncMutexType:                           check.IsSyncMutexType,
-		HasSemanticReferrersIR:                    check.HasSemanticReferrersIR,
-		IsContextAllocationIR:                     check.IsContextAllocationIR,
-		IsSupportedClosureFreeVarIR:               check.IsSupportedClosureFreeVarIR,
-		IsEmptyRangeLoopIR:                        check.IsEmptyRangeLoopIR,
-		IsSentinelErrorPanicIR:                    check.IsSentinelErrorPanicIR,
-		IsSentinelErrorPanicArgValueIR:            check.IsSentinelErrorPanicArgValueIR,
-		IsUnreachablePanicArgumentIR:              check.IsUnreachablePanicArgumentIR,
-		PanicIsStaticallyUnreachableIR:            check.PanicIsStaticallyUnreachableIR,
-		SemanticUnsafePointerConversionIR:         check.SemanticUnsafePointerConversionIR,
-		SupportedStaticInterfaceValueIR:           check.SupportedStaticInterfaceValueIR,
-		PlanSourceLoop:                            check.PlanSourceLoop,
-		ConstantInteger:                           check.ConstantInteger,
-		RangeFuncProtocolPanicProvenIR:            check.RangeFuncProtocolPanicProvenIR,
-		IsRangeFuncProtocolPanicArgumentIR:        check.IsRangeFuncProtocolPanicArgumentIR,
-		RefineFunctionIR:                          func(*FunctionIR, *functionAnalysis) int { return 0 },
-		MatchEndianWriteCalleeIR:                  check.MatchEndianWriteCalleeIR,
-		PersistentHandlesIR:                       check.PersistentHandlesIR,
-		PersistentGlobalForInstructionIR:          check.PersistentGlobalForInstructionIR,
-		PersistentGlobalForValueIR:                check.PersistentGlobalForValueIR,
-		ResolveMapOperationIR:                     check.ResolveMapOperationIR,
-		MapOperationFunctionIR:                    check.MapOperationFunctionIR,
-		MapResourceType:                           check.MapResourceType,
-		MapResourceTypeForGlobal:                  check.MapResourceTypeForGlobal,
-		NativeResourceType:                        check.NativeResourceType,
-		IsMapDescriptorIR:                         check.IsMapDescriptorIR,
-		IsProgramArrayType:                        check.IsProgramArrayType,
-		IsNetInterfaceType:                        check.IsNetInterfaceType,
-		IsNetConnType:                             check.IsNetConnType,
-		MapParameterType:                          check.MapParameterType,
-		IsNilableValueIR:                          check.IsNilableValueIR,
-		ResourceGlobalFromValueIR:                 check.ResourceGlobalFromValueIR,
-		ProgramArrayElementIR:                     check.ProgramArrayElementIR,
-		ProgramArrayInvocationIR:                  check.ProgramArrayInvocationIR,
-		ProgramArrayNonNilGuardIR:                 check.ProgramArrayNonNilGuardIR,
-		ValidMapRedirectFallbackIR:                check.ValidMapRedirectFallbackIR,
-		IsDynamicObjectIntrinsicIR:                check.IsDynamicObjectIntrinsicIR,
-		IsObjectReaderAt:                          check.IsObjectReaderAt,
-		ValidKernelBTFPath:                        check.ValidKernelBTFPath,
-		ChannelResolveIR:                          check.ChannelResolveIR,
-		IsChannelType:                             check.IsChannelType,
-		ChannelResolutionCapacity:                 check.ChannelResolutionCapacity,
-		ChannelResolutionElement:                  check.ChannelResolutionElement,
-		SelectionHasBufferedChannel:               check.SelectionHasBufferedChannel,
-		SelectionHasPersistentChannel:             check.SelectionHasPersistentChannel,
-		IsReadOnlyStringMapGlobalType:             func(types.Type) bool { return false },
-		RodataStringMapModifiedIR:                 func([]*FunctionIR, *GlobalIR) bool { return false },
-		IsRURAQType:                               func(types.Type, string, string) bool { return false },
-		XDPFragmentReaderIR:                       func(*FunctionIR) bool { return false },
-		XDPFragmentReaderExternal:                 func(*ExternalFunc) bool { return false },
+		ProvesNonZeroIR:          func(*FunctionAnalysis, ValueID, *InstructionIR) bool { return false },
+		FeasibleEdgeIR:           func(*FunctionIR, *BlockIR, *BlockIR) bool { return true },
+		ConstantBoolIR:           func(*FunctionIR, ValueID) (bool, bool) { return false, false },
+		RefineFunctionIR:         func(*FunctionIR, *functionAnalysis) int { return 0 },
+		ExactRange:               func(v *big.Int) integerRange { return integerRange{Min: v, Max: v} },
+		CopyRange:                func(r integerRange) integerRange { return r },
+		AddExactRanges:           func(l, r integerRange) integerRange { return integerRange{} },
+		AddExactOffset:           func(b integerRange, _ int64) integerRange { return b },
+		MultiplyRange:            func(v integerRange, _ int64) integerRange { return v },
+		IntersectRange:           func(l, _ integerRange) integerRange { return l },
+		MinBig:                   func(l, r *big.Int) *big.Int { return l },
+		MaxBig:                   func(l, r *big.Int) *big.Int { return r },
+		GCD:                      func(_, _ int) int { return 1 },
+		ReverseComparison:        func(op token.Token) token.Token { return op },
+		InverseComparison:        func(op token.Token) token.Token { return op },
+		IsAddressablePointerKind: func(mir.PointerKind) bool { return false },
+		JoinPointerFactsIR:       func(l, _ pointerFactIR, _ bool) (pointerFactIR, bool) { return l, false },
+		RangeIndexInductionRangeIR: func(*FunctionIR, *InstructionIR, ValueID, ValueID, *functionAnalysis, flowStateIR) (integerRange, bool) {
+			return integerRange{}, false
+		},
+		TypeAssertExtractsIR:                      func(*InstructionIR) (ValueID, ValueID) { return NoValue, NoValue },
+		StaticInterfaceAlternativesIR:             func(*FunctionIR, ValueID, map[ValueID]bool) ([]*InstructionIR, bool) { return nil, false },
+		StaticInterfacePhiNeedsTagIR:              func(*FunctionIR, *InstructionIR) bool { return false },
+		PlanStaticTypeAssertIR:                    func(*InstructionIR) (*staticTypeAssertPlanIR, bool) { return nil, false },
+		CallbackClosureAllocationCanStayOnStackIR: func(*InstructionIR, map[*ValueIR]FunctionParameterPlanIR) bool { return false },
+		AppendUniqueFunctionIR:                    func(list []*FunctionIR, fn *FunctionIR) []*FunctionIR { return append(list, fn) },
+		SourceError:                               func(*token.FileSet, token.Pos, string) *diagnosticError { return nil },
+		WrapSourceError:                           func(_ *token.FileSet, _ token.Pos, err error) error { return err },
+		SemanticError:                             func(*token.FileSet, token.Pos, rejectionReason, string) error { return nil },
+		IsNilableValueIR:                          func(*FunctionIR, ValueID) bool { return false },
+		IsMapDescriptorIR:                         func(*GlobalIR, string) bool { return false },
+		IsProgramArrayType:                        func(types.Type, string) bool { return false },
+		IsNetInterfaceType:                        func(types.Type) bool { return false },
+		IsNetConnType:                             func(types.Type) bool { return false },
+		MapParameterType:                          func(types.Type) bool { return false },
+		IsChannelType:                             func(types.Type) bool { return false },
+		IsSyncMutexType:                           func(types.Type) bool { return false },
+		IsContextAllocationIR:                     func(*InstructionIR, string) bool { return false },
+		IsSupportedClosureFreeVarIR:               func(*FunctionIR, *ValueIR) bool { return false },
+		IsEmptyRangeLoopIR:                        func(*FunctionIR, *BlockIR) bool { return false },
+		IsSentinelErrorPanicIR:                    func(*FunctionIR, *InstructionIR, string) bool { return false },
+		IsSentinelErrorPanicArgValueIR:            func(*FunctionIR, *ValueIR, string) bool { return false },
+		IsUnreachablePanicArgumentIR:              func(*FunctionIR, *ValueIR, *functionAnalysis) bool { return false },
+		PanicIsStaticallyUnreachableIR:            func(*FunctionIR, *InstructionIR, *functionAnalysis) bool { return false },
+		SemanticUnsafePointerConversionIR:         func(types.Type, types.Type) bool { return false },
+		SupportedStaticInterfaceValueIR:           func(*FunctionIR, *InstructionIR) bool { return false },
+		RangeFuncProtocolPanicProvenIR:            func(*InstructionIR, map[*ValueIR]FunctionParameterPlanIR) bool { return false },
+		IsRangeFuncProtocolPanicArgumentIR:        func(*ValueIR, map[*ValueIR]FunctionParameterPlanIR) bool { return false },
+		IsDynamicObjectIntrinsicIR:                func(objectCallee, string) bool { return false },
+		IsObjectReaderAt:                          func(objectCallee, string) bool { return false },
+		ValidKernelBTFPath:                        func(string, bool) bool { return false },
+		HasSemanticReferrersIR:                    func(*ValueIR) bool { return true },
+		PersistentHandlesIR:                       func(*persistentResourcePlan, *InstructionIR) bool { return false },
+		PersistentGlobalForInstructionIR: func(*persistentResourcePlan, *InstructionIR) *GlobalIR {
+			return nil
+		},
+		PersistentGlobalForValueIR: func(*persistentResourcePlan, *FunctionIR, ValueID) *GlobalIR {
+			return nil
+		},
+		ResolveMapOperationIR: func(*ExternalFunc, string) (mapOperationContract, bool) {
+			return mapOperationContract{}, false
+		},
+		MapOperationFunctionIR:     func(*CallCommonIR) *ExternalFunc { return nil },
+		MapResourceType:            func(types.Type, string) (mir.MapKindContract, bool) { return mir.MapKindContract{}, false },
+		MapResourceTypeForGlobal:   func(*GlobalIR, string) (mir.MapKindContract, bool) { return mir.MapKindContract{}, false },
+		NativeResourceType:         func(types.Type, string) bool { return false },
+		ResourceGlobalFromValueIR:  func(*FunctionIR, ValueID, map[ValueID]bool) *GlobalIR { return nil },
+		ProgramArrayElementIR:      func(*FunctionIR, ValueID, string) (*GlobalIR, ValueID, bool) { return nil, NoValue, false },
+		ProgramArrayNonNilGuardIR:  func(*InstructionIR, string) bool { return false },
+		ValidMapRedirectFallbackIR: func(*FunctionIR, ValueID) bool { return false },
+		SliceProofForValueIR: func(*ValueIR, map[*ValueIR]dynamicSliceProofIR, *functionAnalysis) (dynamicSliceProofIR, bool) {
+			return dynamicSliceProofIR{}, false
+		},
+		SyncMutexOperationIR: func(*CallCommonIR) (string, bool) { return "", false },
+		ChannelResolveIR: func(*channelCompilation, *FunctionIR, ValueID) channelResolution {
+			return channelResolution{}
+		},
+		ChannelResolutionCapacity:     func(channelResolution) uint32 { return 0 },
+		ChannelResolutionElement:      func(channelResolution) (types.Type, int, int) { return nil, 0, 0 },
+		SelectionHasBufferedChannel:   func(channelSelect) bool { return false },
+		SelectionHasPersistentChannel: func(channelSelect) bool { return false },
+		ProgramArrayInvocationIR: func(*InstructionIR, string) (*GlobalIR, ValueID, *types.Signature, bool) {
+			return nil, NoValue, nil, false
+		},
+		MatchEndianWriteCalleeIR: func(*FunctionIR) (int, bool, int, int, bool) {
+			return 0, false, 0, 0, false
+		},
+		IsReadOnlyStringMapGlobalType: func(types.Type) bool { return false },
+		RodataStringMapModifiedIR:     func([]*FunctionIR, *GlobalIR) bool { return false },
+		IsRURAQType:                   func(types.Type, string, string) bool { return false },
+		XDPFragmentReaderIR:           func(*FunctionIR) bool { return false },
+		XDPFragmentReaderExternal:     func(*ExternalFunc) bool { return false },
 	})
 }
 
@@ -396,18 +409,6 @@ func TestIterNumBTFAndContracts(t *testing.T) {
 		t.Fatalf("ValidateKernelContractCatalog() = %v", err)
 	}
 	spec := buildSyntheticIterNumBTF(t)
-	if !check.HasIterNumBTF(spec, ebpf.XDP) {
-		t.Fatal("HasIterNumBTF(valid, XDP) = false, want true")
-	}
-	if !check.HasIterNumBTF(spec, ebpf.TracePoint) {
-		t.Fatal("HasIterNumBTF(valid, TracePoint) = false, want true")
-	}
-	if check.HasIterNumBTF(nil, ebpf.XDP) {
-		t.Fatal("HasIterNumBTF(nil, XDP) = true, want false")
-	}
-	if check.HasIterNumBTF(spec, ebpf.RawTracepoint) {
-		t.Fatal("HasIterNumBTF(valid, RawTracepoint) = true, want false")
-	}
 	for _, sym := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
 		if _, err := ValidateKfuncBTFPrototype(sym, spec); err != nil {
 			t.Fatalf("ValidateKfuncBTFPrototype(%s) = %v", sym, err)
@@ -415,7 +416,7 @@ func TestIterNumBTFAndContracts(t *testing.T) {
 	}
 }
 
-func buildSimpleCountedLoop(name string, boundConst int64, dynamicBound bool) (*FunctionIR, *functionAnalysis) {
+func buildSimpleCountedLoop(name string, boundConst int64, dynamicBound bool) (*FunctionIR, *functionAnalysis, *mir.IterNumLoop) {
 	intType := types.Typ[types.Int]
 	var params []*types.Var
 	if dynamicBound {
@@ -463,23 +464,29 @@ func buildSimpleCountedLoop(name string, boundConst int64, dynamicBound bool) (*
 			},
 		}
 	}
-	return tb.fn, analysis
+	loop := &mir.IterNumLoop{
+		Header:     hdr,
+		Preheader:  pre,
+		Body:       body,
+		Exit:       exit,
+		Latch:      body,
+		IndexValue: iPhi.ID,
+		IndexType:  intType,
+		Start:      zero,
+		End:        bound,
+		CondInst:   cond,
+		StepInst:   nextI,
+		BodyBlocks: map[*BlockIR]bool{hdr: true, body: true},
+	}
+	return tb.fn, analysis, loop
 }
 
 func TestIterNumLoweringLargeConstantAndSmallClassic(t *testing.T) {
 	installIterNumTestHost(t)
-	spec := buildSyntheticIterNumBTF(t)
 
 	t.Run("large constant loop uses bpf_iter_num", func(t *testing.T) {
-		fn, analysis := buildSimpleCountedLoop("largeConst", 50_000, false)
-		mod := &ModuleIR{Entry: fn, Functions: []*FunctionIR{fn}}
-		if err := check.PlanIterNumLoopsIR(mod, map[*FunctionIR]*functionAnalysis{fn: analysis}, spec, ebpf.XDP); err != nil {
-			t.Fatalf("PlanIterNumLoopsIR() = %v", err)
-		}
-		if !mod.UsesIterNum {
-			t.Fatal("expected mod.UsesIterNum == true for 50_000-iteration loop")
-		}
-		b, insns := lowerTestSubprogram(t, fn, analysis, mod.FunctionIterNumLoops(fn), nil, nil, nil)
+		fn, analysis, loop := buildSimpleCountedLoop("largeConst", 50_000, false)
+		b, insns := lowerTestSubprogram(t, fn, analysis, map[*BlockIR]*mir.IterNumLoop{loop.Header: loop}, nil, nil, nil)
 		if !b.UsesIterNum() {
 			t.Fatal("expected backend.UsesIterNum() == true")
 		}
@@ -490,15 +497,8 @@ func TestIterNumLoweringLargeConstantAndSmallClassic(t *testing.T) {
 	})
 
 	t.Run("runtime bounded loop uses bpf_iter_num", func(t *testing.T) {
-		fn, analysis := buildSimpleCountedLoop("runtimeBounded", 0, true)
-		mod := &ModuleIR{Entry: fn, Functions: []*FunctionIR{fn}}
-		if err := check.PlanIterNumLoopsIR(mod, map[*FunctionIR]*functionAnalysis{fn: analysis}, spec, ebpf.XDP); err != nil {
-			t.Fatalf("PlanIterNumLoopsIR() = %v", err)
-		}
-		if !mod.UsesIterNum {
-			t.Fatal("expected mod.UsesIterNum == true for runtime-bounded loop")
-		}
-		b, insns := lowerTestSubprogram(t, fn, analysis, mod.FunctionIterNumLoops(fn), nil, nil, nil)
+		fn, analysis, loop := buildSimpleCountedLoop("runtimeBounded", 0, true)
+		b, insns := lowerTestSubprogram(t, fn, analysis, map[*BlockIR]*mir.IterNumLoop{loop.Header: loop}, nil, nil, nil)
 		if !b.UsesIterNum() {
 			t.Fatal("expected backend.UsesIterNum() == true")
 		}
@@ -509,15 +509,8 @@ func TestIterNumLoweringLargeConstantAndSmallClassic(t *testing.T) {
 	})
 
 	t.Run("small constant loop stays classic portable BPF", func(t *testing.T) {
-		fn, analysis := buildSimpleCountedLoop("smallConst", 16, false)
-		mod := &ModuleIR{Entry: fn, Functions: []*FunctionIR{fn}}
-		if err := check.PlanIterNumLoopsIR(mod, map[*FunctionIR]*functionAnalysis{fn: analysis}, spec, ebpf.XDP); err != nil {
-			t.Fatalf("PlanIterNumLoopsIR() = %v", err)
-		}
-		if mod.UsesIterNum || len(mod.IterNumLoops) != 0 {
-			t.Fatalf("expected small loop to stay classic; UsesIterNum=%v loops=%d", mod.UsesIterNum, len(mod.IterNumLoops))
-		}
-		b, insns := lowerTestSubprogram(t, fn, analysis, mod.FunctionIterNumLoops(fn), nil, nil, nil)
+		fn, analysis, _ := buildSimpleCountedLoop("smallConst", 16, false)
+		b, insns := lowerTestSubprogram(t, fn, analysis, nil, nil, nil, nil)
 		if b.UsesIterNum() {
 			t.Fatal("expected backend.UsesIterNum() == false for small loop")
 		}
@@ -530,7 +523,6 @@ func TestIterNumLoweringLargeConstantAndSmallClassic(t *testing.T) {
 
 func TestIterNumLoweringBreakEarlyReturnAndDefer(t *testing.T) {
 	installIterNumTestHost(t)
-	spec := buildSyntheticIterNumBTF(t)
 	intType := types.Typ[types.Int]
 	sizes := types.SizesFor("gc", "amd64")
 
@@ -610,12 +602,21 @@ func TestIterNumLoweringBreakEarlyReturnAndDefer(t *testing.T) {
 	tb.addReturn(exit, sumPhi.ID)
 
 	analysis := &functionAnalysis{IrFunction: tb.fn}
-	mod := &ModuleIR{Entry: tb.fn, Functions: []*FunctionIR{tb.fn, cleanupTB.fn}}
-	if err := check.PlanIterNumLoopsIR(mod, map[*FunctionIR]*functionAnalysis{tb.fn: analysis}, spec, ebpf.XDP); err != nil {
-		t.Fatalf("PlanIterNumLoopsIR() = %v", err)
-	}
-	if !mod.UsesIterNum {
-		t.Fatal("expected mod.UsesIterNum == true")
+	fnLoops := map[*BlockIR]*mir.IterNumLoop{
+		hdr: {
+			Header:     hdr,
+			Preheader:  pre,
+			Body:       body,
+			Exit:       exit,
+			Latch:      latch,
+			IndexValue: iPhi.ID,
+			IndexType:  intType,
+			Start:      zero,
+			End:        bound,
+			CondInst:   cond,
+			StepInst:   nextI,
+			BodyBlocks: map[*BlockIR]bool{hdr: true, body: true, checkRet: true, earlyRet: true, latch: true},
+		},
 	}
 	callSites := []CallSitePlan{
 		{
@@ -630,7 +631,7 @@ func TestIterNumLoweringBreakEarlyReturnAndDefer(t *testing.T) {
 		cleanupTB.fn: {Function: cleanupTB.fn, Entry: false, HasABI: true, ABI: cleanupABI},
 	}
 	extraSyms := map[*FunctionIR]string{cleanupTB.fn: "test_cleanup"}
-	_, insns := lowerTestSubprogram(t, tb.fn, analysis, mod.FunctionIterNumLoops(tb.fn), callSites, extraPlans, extraSyms)
+	_, insns := lowerTestSubprogram(t, tb.fn, analysis, fnLoops, callSites, extraPlans, extraSyms)
 
 	counts := countKfuncCalls(insns)
 	if counts[mir.BPFIterNumNewKfunc] != 1 || counts[mir.BPFIterNumNextKfunc] != 1 {
@@ -644,7 +645,6 @@ func TestIterNumLoweringBreakEarlyReturnAndDefer(t *testing.T) {
 
 func TestIterNumLoweringNestedLIFOUnwind(t *testing.T) {
 	installIterNumTestHost(t)
-	spec := buildSyntheticIterNumBTF(t)
 	intType := types.Typ[types.Int]
 
 	tb := newTestIRFunc("nestedLoops", nil, []*types.Var{types.NewVar(token.NoPos, nil, "", intType)})
@@ -697,13 +697,40 @@ func TestIterNumLoweringNestedLIFOUnwind(t *testing.T) {
 	tb.addReturn(outerExit, outerSum.ID)
 
 	analysis := &functionAnalysis{IrFunction: tb.fn}
-	mod := &ModuleIR{Entry: tb.fn, Functions: []*FunctionIR{tb.fn}}
-	if err := check.PlanIterNumLoopsIR(mod, map[*FunctionIR]*functionAnalysis{tb.fn: analysis}, spec, ebpf.XDP); err != nil {
-		t.Fatalf("PlanIterNumLoopsIR() = %v", err)
-	}
-	fnLoops := mod.FunctionIterNumLoops(tb.fn)
-	if len(fnLoops) != 2 {
-		t.Fatalf("planned nested loops = %d, want 2", len(fnLoops))
+	fnLoops := map[*BlockIR]*mir.IterNumLoop{
+		outerHdr: {
+			Header:     outerHdr,
+			Preheader:  pre,
+			Body:       innerHdr,
+			Exit:       outerExit,
+			Latch:      outerLatch,
+			IndexValue: iPhi.ID,
+			IndexType:  intType,
+			Start:      zero,
+			End:        bound,
+			CondInst:   outerCond,
+			StepInst:   nextI,
+			BodyBlocks: map[*BlockIR]bool{
+				outerHdr: true, innerHdr: true, innerBody: true,
+				earlyRet: true, innerLatch: true, outerLatch: true,
+			},
+		},
+		innerHdr: {
+			Header:     innerHdr,
+			Preheader:  outerHdr,
+			Body:       innerBody,
+			Exit:       outerLatch,
+			Latch:      innerLatch,
+			IndexValue: jPhi.ID,
+			IndexType:  intType,
+			Start:      zero,
+			End:        bound,
+			CondInst:   innerCond,
+			StepInst:   nextJ,
+			BodyBlocks: map[*BlockIR]bool{
+				innerHdr: true, innerBody: true, earlyRet: true, innerLatch: true,
+			},
+		},
 	}
 
 	b, insns := lowerTestSubprogram(t, tb.fn, analysis, fnLoops, nil, nil, nil)

@@ -29,6 +29,25 @@ linters:
               desc: "use standard library errors and fmt.Errorf instead"
             - pkg: golang.org/x/tools/go/gcexportdata
               desc: "use stdlib go/importer.ForCompiler instead of deprecated x/tools/go/gcexportdata"
+        no-exec-production:
+          files:
+            - "!$test"
+          deny:
+            - pkg: os/exec
+              desc: "production Go sources must not import os/exec"
+        no-exec-examples:
+          files:
+            - "**/examples/**"
+          deny:
+            - pkg: os/exec
+              desc: "examples (including tests) must not import os/exec"
+        isolate-go-packages:
+          files:
+            - "!$test"
+            - "!**/internal/loader/**"
+          deny:
+            - pkg: golang.org/x/tools/go/packages
+              desc: "golang.org/x/tools/go/packages is restricted to internal/loader"
         diag:
           files:
             - "**/internal/diag/**"

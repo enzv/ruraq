@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -273,9 +272,14 @@ func TestKernel_Enforce(t *testing.T) {
 	}
 	defer func() { _ = mmapLink.Close() }()
 
-	err = exec.Command(targetBin).Run()
+	proc, err := os.StartProcess(targetBin, []string{targetBin}, &os.ProcAttr{
+		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+	})
+	if err == nil {
+		_, _ = proc.Wait()
+	}
 	if !errors.Is(err, syscall.EPERM) {
-		t.Fatalf("exec(%s) = %v, want EPERM", targetBin, err)
+		t.Fatalf("StartProcess(%s) = %v, want EPERM", targetBin, err)
 	}
 
 	rd.SetDeadline(time.Now().Add(2 * time.Second))
