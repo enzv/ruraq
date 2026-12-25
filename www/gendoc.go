@@ -495,15 +495,16 @@ func buildExampleBlocks(docPath, dir string, parsed *comment.Doc, printer *comme
 				continue
 			}
 			renderedPlain := strings.TrimSpace(string(printer.Text(&comment.Doc{Content: []comment.Block{p}})))
+			flatPlain := strings.Join(strings.Fields(renderedPlain), " ")
 			if firstPara {
 				firstPara = false
-				if len(strings.Split(renderedPlain, "\n")) == 1 && !strings.HasSuffix(renderedPlain, ".") {
-					title = renderedPlain
+				if flatPlain != "" && !strings.HasSuffix(flatPlain, ".") {
+					title = flatPlain
 					continue
 				}
 			}
 			if summary == "" {
-				summary = strings.ReplaceAll(renderedPlain, "\n", " ")
+				summary = flatPlain
 			}
 		}
 		html := strings.TrimSpace(string(printer.HTML(&comment.Doc{Content: []comment.Block{blk}})))
