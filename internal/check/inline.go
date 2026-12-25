@@ -1569,10 +1569,17 @@ func isMicroInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *m
 }
 
 // isPureLeafMicroCalleeIR reports whether callee is a tiny, zero-allocation,
-// call-free, phi-free pure leaf function (<= 24 IR ops). Inlining such leaves
-// eliminates a BPF subprogram call frame (32+ bytes in the Linux verifier)
-// without adding local stack allocations.
+// call-free, phi-free standard-library boolean leaf predicate (<= 24 IR ops).
+// Inlining such stdlib leaves eliminates a BPF subprogram call frame (32+ bytes
+// in the Linux verifier) without altering user-package call structure or
+// interfering with integer peephole patterns.
 func isPureLeafMicroCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst) bool {
+	if caller == nil || callee == nil || caller.PkgPath == callee.PkgPath || !isStdlibPackagePath(callee.PkgPath) {
+		return false
+	}
+	if callee.Signature == nil || callee.Signature.Results().Len() != 1 || !mir.IsBool(callee.Signature.Results().At(0).Type()) {
+		return false
+	}
 	if !isMicroInlineCalleeIR(module, caller, callee, call) {
 		return false
 	}
@@ -1594,6 +1601,14 @@ func isPureLeafMicroCalleeIR(module *mir.Module, caller, callee *mir.Func, call 
 		}
 	}
 	return true
+}
+
+func isStdlibPackagePath(pkgPath string) bool {
+	if pkgPath == "" || pkgPath == "main" {
+		return false
+	}
+	first, _, _ := strings.Cut(pkgPath, "/")
+	return !strings.Contains(first, ".")
 }
 
 // calleeReturnsFuncIR reports whether callee returns a function value
