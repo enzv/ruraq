@@ -1597,12 +1597,13 @@ func prepareExternalSweetSource(tb testing.TB, repoRoot string, target sweetTarg
 	}
 
 	readyPath := filepath.Join(srcDir, ".sweet-ready")
+	benchRoot := filepath.Join(srcDir, filepath.FromSlash(target.seedBaseDir), "ruraqbench")
+	_ = os.RemoveAll(filepath.Join(benchRoot, "retired"))
 	wantHash := hashSweetRuraqSources(tb, repoRoot)
 	if gotBytes, err := os.ReadFile(readyPath); err == nil && strings.TrimSpace(string(gotBytes)) == wantHash {
 		return srcDir
 	}
 
-	benchRoot := filepath.Join(srcDir, filepath.FromSlash(target.seedBaseDir), "ruraqbench")
 	for _, verb := range sweetSeedExamples {
 		srcFile := filepath.Join(repoRoot, "examples", verb, verb+".go")
 		rewritten := rewriteExamplePackage(tb, srcFile, verb)
@@ -1615,22 +1616,14 @@ func prepareExternalSweetSource(tb testing.TB, repoRoot string, target sweetTarg
 		}
 	}
 
-	fx := loadBuildCacheFixtures(tb)
-	retiredDir := filepath.Join(benchRoot, "retired")
-	if err := os.MkdirAll(retiredDir, 0o755); err != nil {
-		tb.Fatalf("mkdir %s: %v", retiredDir, err)
-	}
-	if err := os.WriteFile(filepath.Join(retiredDir, "doc.go"), []byte(fx["sweet/retired/doc.go"]), 0o600); err != nil {
-		tb.Fatalf("write retired doc.go: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(retiredDir, generatedGoFileName), []byte(fx["sweet/retired/zbpf.go"]), 0o600); err != nil {
-		tb.Fatalf("write retired zbpf.go: %v", err)
-	}
-
 	modPath := readGoModulePath(tb, filepath.Join(srcDir, "go.mod"))
 	sortedVerbs := append([]string(nil), sweetSeedExamples...)
 	sort.Strings(sortedVerbs)
-	specs := make([]ast.Spec, 0, len(sortedVerbs))
+	specs := make([]ast.Spec, 0, len(sortedVerbs)+1)
+	specs = append(specs, &ast.ImportSpec{
+		Name: ast.NewIdent("_"),
+		Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote("github.com/cilium/ebpf/ringbuf")},
+	})
 	for _, verb := range sortedVerbs {
 		impPath := path.Join(modPath, target.seedBaseDir, "ruraqbench", verb)
 		specs = append(specs, &ast.ImportSpec{
@@ -1667,8 +1660,10 @@ func prepareExternalSweetSource(tb testing.TB, repoRoot string, target sweetTarg
 	runGoSetup("mod", "edit", "-require=ruraq.dev@v0.0.0", "-replace=ruraq.dev="+repoRoot)
 	if target.useGoWork {
 		runGoSetup("work", "edit", "-use="+repoRoot)
+		runGoSetup("work", "sync")
 		runGoSetup("work", "vendor")
 	} else {
+		runGoSetup("mod", "tidy")
 		runGoSetup("mod", "vendor")
 	}
 
