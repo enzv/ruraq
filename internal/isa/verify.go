@@ -430,6 +430,7 @@ type verifierWorkspace struct {
 	cfgReachable []bool
 	cfgQueue     []int
 	stacks       []packedStackState
+	iterSlots    []uint64
 	visited      []bool
 	visitCount   []uint8
 	inQueue      []bool
@@ -454,6 +455,7 @@ func (ws *verifierWorkspace) prepare(n int) {
 	ws.cfgReachable = resetSlice(ws.cfgReachable, n)
 	ws.cfgQueue = growSlice(ws.cfgQueue, n)
 	ws.stacks = resetSlice(ws.stacks, n)
+	ws.iterSlots = resetSlice(ws.iterSlots, n)
 	ws.visited = resetSlice(ws.visited, n)
 	ws.visitCount = resetSlice(ws.visitCount, n)
 	ws.inQueue = resetSlice(ws.inQueue, n)
@@ -611,6 +613,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	// Phase 2 (do_check): forward fixed-point abstract interpretation (K2 §6).
 	attrs := make([]InsnAttr, n)
 	stacks := ws.stacks
+	iterSlots := ws.iterSlots
 	visited := ws.visited
 	visitCount := ws.visitCount
 	inQueue := ws.inQueue
@@ -645,8 +648,9 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 		nextRegs := attrs[pc].Regs
 		nextStack := stacks[pc]
 		nextPktBytes := attrs[pc].PacketValidatedBytes
+		nextIterSlots := iterSlots[pc]
 		inst := insns[pc]
-		if err := stepVerifyInsn(pc, inst, &nextRegs, &nextStack, &nextPktBytes); err != nil {
+		if err := stepVerifyInsn(pc, inst, &nextRegs, &nextStack, &nextPktBytes, &nextIterSlots); err != nil {
 			return nil, err
 		}
 
@@ -675,11 +679,15 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 			if !visited[target] {
 				attrs[target].Regs = nextRegs
 				stacks[target] = nextStack
+				iterSlots[target] = nextIterSlots
 				attrs[target].PacketValidatedBytes = edgeValidated
 				visited[target] = true
 				visitCount[target] = 1
 				enqueue(target)
 				continue
+			}
+			if iterSlots[target] != nextIterSlots {
+				return nil, diag.Errorf("pre-emit: mismatched bpf_iter_num state across CFG join at insn %d (have %#x, incoming %#x)", target, iterSlots[target], nextIterSlots)
 			}
 			changed := false
 			widen := visitCount[target] >= 3
@@ -890,7 +898,27 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	return attrs, nil
 }
 
-func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *packedStackState, pktBytes *int32) error {
+func iterNumSlotBit(off int32) (uint64, bool) {
+	if off < -MaxStackBytes || off > -8 || off%8 != 0 {
+		return 0, false
+	}
+	return uint64(1) << uint((-off-8)/8), true
+}
+
+func iterNumOverlapMask(off, sz int32) uint64 {
+	if sz <= 0 || off < -MaxStackBytes || off+sz > 0 {
+		return 0
+	}
+	hiSlot := (-off - 1) / 8
+	loSlot := (-off - sz) / 8
+	var mask uint64
+	for s := loSlot; s <= hiSlot; s++ {
+		mask |= uint64(1) << uint(s)
+	}
+	return mask
+}
+
+func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *packedStackState, pktBytes *int32, iterSlots *uint64) error {
 	op := inst.OpCode
 	class := op.Class()
 	eff := Current.Instructions.Effect(inst)
@@ -1082,6 +1110,9 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *pack
 			if sz > 1 && off%sz != 0 {
 				return diag.Errorf("pre-emit: insn %d (%v) misaligned stack load off %d size %d", pc, inst, off, sz)
 			}
+			if *iterSlots != 0 && (*iterSlots&iterNumOverlapMask(off, sz)) != 0 {
+				return diag.Errorf("pre-emit: insn %d (%v) accesses active bpf_iter_num slot at stack offset %d", pc, inst, off)
+			}
 			base := MaxStackBytes + int(off)
 			isPtr := sz == 8
 			allZero := true
@@ -1155,6 +1186,9 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *pack
 			if sz > 1 && off%sz != 0 {
 				return diag.Errorf("pre-emit: insn %d (%v) misaligned stack store off %d size %d", pc, inst, off, sz)
 			}
+			if *iterSlots != 0 && (*iterSlots&iterNumOverlapMask(off, sz)) != 0 {
+				return diag.Errorf("pre-emit: insn %d (%v) overwrites active bpf_iter_num slot at stack offset %d", pc, inst, off)
+			}
 			base := MaxStackBytes + int(off)
 			byteState := StackByteScalar
 			if class == asm.StClass && inst.Constant == 0 {
@@ -1179,6 +1213,67 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *pack
 
 	case asm.JumpClass, asm.Jump32Class:
 		if eff.IsCall {
+			if inst.IsKfuncCall() {
+				switch inst.Reference() {
+				case "bpf_iter_num_new":
+					arg1 := regs[asm.R1]
+					if !arg1.Initialized || arg1.Class != VerifierStackPointer || !arg1.OffsetKnown {
+						return diag.Errorf("pre-emit: insn %d (%v) passes non-stack pointer to bpf_iter_num_new", pc, inst)
+					}
+					bit, ok := iterNumSlotBit(arg1.Offset)
+					if !ok {
+						return diag.Errorf("pre-emit: insn %d (%v) passes invalid or unaligned bpf_iter_num stack slot %d", pc, inst, arg1.Offset)
+					}
+					if !regs[asm.R2].Initialized || !regs[asm.R3].Initialized {
+						return diag.Errorf("pre-emit: insn %d (%v) calls bpf_iter_num_new with uninitialized start or end register", pc, inst)
+					}
+					if (*iterSlots & bit) != 0 {
+						return diag.Errorf("pre-emit: insn %d (%v) re-initializes active bpf_iter_num slot at stack offset %d", pc, inst, arg1.Offset)
+					}
+					*iterSlots |= bit
+					stack.setRange(MaxStackBytes+int(arg1.Offset), 8, StackByteScalar)
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = RegAttr{}
+					}
+					regs[asm.R0] = ScalarRegAttr()
+					return nil
+				case "bpf_iter_num_next":
+					arg1 := regs[asm.R1]
+					if !arg1.Initialized || arg1.Class != VerifierStackPointer || !arg1.OffsetKnown {
+						return diag.Errorf("pre-emit: insn %d (%v) passes non-stack pointer to bpf_iter_num_next", pc, inst)
+					}
+					bit, ok := iterNumSlotBit(arg1.Offset)
+					if !ok {
+						return diag.Errorf("pre-emit: insn %d (%v) passes invalid or unaligned bpf_iter_num stack slot %d", pc, inst, arg1.Offset)
+					}
+					if (*iterSlots & bit) == 0 {
+						return diag.Errorf("pre-emit: insn %d (%v) advances uninitialized bpf_iter_num slot at stack offset %d", pc, inst, arg1.Offset)
+					}
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = RegAttr{}
+					}
+					regs[asm.R0] = PointerRegAttr(VerifierBTFPointer, 0, true, 4)
+					return nil
+				case "bpf_iter_num_destroy":
+					arg1 := regs[asm.R1]
+					if !arg1.Initialized || arg1.Class != VerifierStackPointer || !arg1.OffsetKnown {
+						return diag.Errorf("pre-emit: insn %d (%v) passes non-stack pointer to bpf_iter_num_destroy", pc, inst)
+					}
+					bit, ok := iterNumSlotBit(arg1.Offset)
+					if !ok {
+						return diag.Errorf("pre-emit: insn %d (%v) passes invalid or unaligned bpf_iter_num stack slot %d", pc, inst, arg1.Offset)
+					}
+					if (*iterSlots & bit) == 0 {
+						return diag.Errorf("pre-emit: insn %d (%v) destroys uninitialized bpf_iter_num slot at stack offset %d", pc, inst, arg1.Offset)
+					}
+					*iterSlots &^= bit
+					stack.setRange(MaxStackBytes+int(arg1.Offset), 8, StackByteScalar)
+					for r := asm.R0; r <= asm.R5; r++ {
+						regs[r] = RegAttr{}
+					}
+					return nil
+				}
+			}
 			// Helpers and subprograms may initialize stack buffers passed via R1..R5.
 			for r := asm.R1; r <= asm.R5; r++ {
 				arg := regs[r]
@@ -1217,8 +1312,13 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *pack
 			}
 			return nil
 		}
-		if eff.IsExit && !regs[asm.R0].Initialized {
-			return diag.Errorf("pre-emit: insn %d (%v) exits with uninitialized R0", pc, inst)
+		if eff.IsExit {
+			if *iterSlots != 0 {
+				return diag.Errorf("pre-emit: insn %d (%v) exits with unreleased bpf_iter_num slot", pc, inst)
+			}
+			if !regs[asm.R0].Initialized {
+				return diag.Errorf("pre-emit: insn %d (%v) exits with uninitialized R0", pc, inst)
+			}
 		}
 		return nil
 	}

@@ -19,6 +19,16 @@ const (
 	bpfWQSetCallbackKfunc = "bpf_wq_set_callback"
 	bpfWQSetCallbackImpl  = "bpf_wq_set_callback_impl"
 	bpfWQStartKfunc       = "bpf_wq_start"
+
+	// BPFIterNumNewKfunc is the Linux >= 6.4 kfunc initializing a stack-allocated
+	// open-coded numeric iterator.
+	BPFIterNumNewKfunc = "bpf_iter_num_new"
+	// BPFIterNumNextKfunc is the Linux >= 6.4 kfunc advancing a numeric iterator.
+	BPFIterNumNextKfunc = "bpf_iter_num_next"
+	// BPFIterNumDestroyKfunc is the Linux >= 6.4 kfunc releasing a numeric iterator.
+	BPFIterNumDestroyKfunc = "bpf_iter_num_destroy"
+	// BPFIterNumStructName is the kernel BTF struct name for a numeric iterator slot.
+	BPFIterNumStructName = "bpf_iter_num"
 )
 
 // KfuncFlag records reviewed Linux BPF kfunc flags that BTF prototypes alone
@@ -229,6 +239,16 @@ var kernelResourceCatalog = map[string]KernelResourceContract{
 		ReleaseKfunc:         "bpf_dynptr_file_discard",
 		OpaqueNonAllocatable: true,
 		ABIVariant:           "linux-7.3-file-dynptr-v1",
+	},
+	"iterNum": {
+		GoTypeName:           "iterNum",
+		BTFStructName:        BPFIterNumStructName,
+		KernelManaged:        true,
+		StackOnly:            true,
+		KptrSupported:        false,
+		ReleaseKfunc:         BPFIterNumDestroyKfunc,
+		OpaqueNonAllocatable: true,
+		ABIVariant:           "linux-6.4-iter-num-v1",
 	},
 }
 
@@ -458,6 +478,40 @@ var kernelCallTable = [...]KernelCallSpec{
 		RequiresKernelBTF: true,
 		ParamCount:        1,
 		ABIVariant:        "linux-7.3-file-dynptr-v1",
+	}),
+	kernelCallFromOperation(KernelOperationContract{
+		Symbol:            BPFIterNumNewKfunc,
+		Resource:          "iterNum",
+		Ownership:         KfuncOwnershipInitSlot,
+		MemoryEffect:      "init_iter_num_slot",
+		RequiresGPL:       true,
+		RequiresKernelBTF: true,
+		ParamCount:        3,
+		ABIVariant:        "linux-6.4-iter-num-v1",
+	}),
+	kernelCallFromOperation(KernelOperationContract{
+		Symbol:            BPFIterNumNextKfunc,
+		Resource:          "iterNum",
+		Flags:             KfRetNull,
+		Ownership:         KfuncOwnershipBorrow,
+		MemoryEffect:      "advance_iter_num_slot",
+		RequiresGPL:       true,
+		RequiresKernelBTF: true,
+		ParamCount:        1,
+		ReturnsPointer:    true,
+		ABIVariant:        "linux-6.4-iter-num-v1",
+	}),
+	kernelCallFromOperation(KernelOperationContract{
+		Symbol:            BPFIterNumDestroyKfunc,
+		Resource:          "iterNum",
+		Flags:             KfRelease,
+		Ownership:         KfuncOwnershipReleaseSlot,
+		MemoryEffect:      "consume_iter_num_slot",
+		RequiresGPL:       true,
+		RequiresKernelBTF: true,
+		ParamCount:        1,
+		ReturnsVoid:       true,
+		ABIVariant:        "linux-6.4-iter-num-v1",
 	}),
 	kernelHelperCall(asm.FnTracePrintk, "FnTracePrintk"),
 	kernelHelperCall(asm.FnGetCurrentPidTgid, "FnGetCurrentPidTgid"),

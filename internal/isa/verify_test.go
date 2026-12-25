@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 )
 
@@ -271,4 +272,177 @@ func TestAnalyzeAndVerifyWithInitConcurrent(t *testing.T) {
 	for msg := range errCh {
 		t.Fatal(msg)
 	}
+}
+
+func kfuncTestInsn(name string) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call),
+		Src:      asm.PseudoKfuncCall,
+		Constant: -1,
+	}.WithReference(name)
+}
+
+func TestVerifyIterNumLifecycle(t *testing.T) {
+	t.Run("valid loop with null check deref destroy and reuse", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Imm(asm.R6, 0),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10000),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.Mov.Reg(asm.R1, asm.R10).WithSymbol("loop_hdr"),
+			asm.Add.Imm(asm.R1, -8),
+			kfuncTestInsn("bpf_iter_num_next"),
+			asm.JEq.Imm(asm.R0, 0, "loop_exit"),
+			asm.LoadMem(asm.R2, asm.R0, 0, asm.Word),
+			asm.Add.Reg(asm.R6, asm.R2),
+			asm.Ja.Label("loop_hdr"),
+			asm.Mov.Reg(asm.R1, asm.R10).WithSymbol("loop_exit"),
+			asm.Add.Imm(asm.R1, -8),
+			kfuncTestInsn("bpf_iter_num_destroy"),
+			// Reuse the released stack slot as ordinary scalar storage.
+			asm.StoreMem(asm.R10, -8, asm.R6, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R10, -8, asm.DWord),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err != nil {
+			t.Fatalf("VerifyEmitted(valid iter_num) = %v, want nil", err)
+		}
+		reqs := RequirementsForProgram(&ebpf.ProgramSpec{Instructions: insns}, nil)
+		want := map[string]bool{
+			CapKfunc + ":bpf_iter_num_new":     false,
+			CapKfunc + ":bpf_iter_num_next":    false,
+			CapKfunc + ":bpf_iter_num_destroy": false,
+			CapBTF + ":bpf_iter_num":           false,
+		}
+		for _, req := range reqs {
+			key := req.Kind + ":" + req.Name
+			if _, ok := want[key]; ok {
+				want[key] = true
+			}
+		}
+		for key, found := range want {
+			if !found {
+				t.Fatalf("RequirementsForProgram missing %q; got %+v", key, reqs)
+			}
+		}
+	})
+
+	t.Run("unaligned slot rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -12),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 16); err == nil || !strings.Contains(err.Error(), "unaligned") {
+			t.Fatalf("VerifyEmitted(unaligned) = %v, want unaligned error", err)
+		}
+	})
+
+	t.Run("double new rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err == nil || !strings.Contains(err.Error(), "re-initializes") {
+			t.Fatalf("VerifyEmitted(double new) = %v, want re-initializes error", err)
+		}
+	})
+
+	t.Run("next before new rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			kfuncTestInsn("bpf_iter_num_next"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err == nil || !strings.Contains(err.Error(), "uninitialized bpf_iter_num") {
+			t.Fatalf("VerifyEmitted(next before new) = %v, want uninitialized error", err)
+		}
+	})
+
+	t.Run("ordinary store into active iter slot rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.StoreImm(asm.R10, -4, 0, asm.Word),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			kfuncTestInsn("bpf_iter_num_destroy"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err == nil || !strings.Contains(err.Error(), "overwrites active bpf_iter_num slot") {
+			t.Fatalf("VerifyEmitted(store active slot) = %v, want overwrite error", err)
+		}
+	})
+
+	t.Run("ordinary load from active iter slot rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.LoadMem(asm.R2, asm.R10, -8, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			kfuncTestInsn("bpf_iter_num_destroy"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err == nil || !strings.Contains(err.Error(), "accesses active bpf_iter_num slot") {
+			t.Fatalf("VerifyEmitted(load active slot) = %v, want active access error", err)
+		}
+	})
+
+	t.Run("cfg join mismatch rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.JEq.Imm(asm.R1, 0, "join"),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("join"),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err == nil || !strings.Contains(err.Error(), "mismatched bpf_iter_num state") {
+			t.Fatalf("VerifyEmitted(cfg join mismatch) = %v, want CFG join mismatch error", err)
+		}
+	})
+
+	t.Run("exit with unreleased iter slot rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Imm(asm.R3, 10),
+			kfuncTestInsn("bpf_iter_num_new"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 8); err == nil || !strings.Contains(err.Error(), "unreleased bpf_iter_num slot") {
+			t.Fatalf("VerifyEmitted(unreleased exit) = %v, want unreleased error", err)
+		}
+	})
 }

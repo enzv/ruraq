@@ -72,6 +72,45 @@ type Module struct {
 	ClosedWorldTypeIDs  map[string]uint64
 	ClosedWorldTypes    []types.Type
 	SourcePackagePath   string
+	IterNumLoops        map[*Block]*IterNumLoop
+	UsesIterNum         bool
+}
+
+// IterNumLoop describes a MIR counted loop selected for open-coded
+// bpf_iter_num lowering (bpf_iter_num_new, bpf_iter_num_next, and
+// bpf_iter_num_destroy).
+type IterNumLoop struct {
+	Header       *Block
+	Preheader    *Block
+	Body         *Block
+	Exit         *Block
+	Latch        *Block
+	IndexValue   ValueID
+	IndexType    types.Type
+	Start        ValueID
+	End          ValueID
+	EndInclusive bool
+	CondInst     *Inst
+	StepInst     *Inst
+	BodyBlocks   map[*Block]bool
+}
+
+// FunctionIterNumLoops returns the planned bpf_iter_num loops belonging to fn,
+// keyed by loop header block, or nil if fn has none.
+func (m *Module) FunctionIterNumLoops(fn *Func) map[*Block]*IterNumLoop {
+	if m == nil || fn == nil || len(m.IterNumLoops) == 0 {
+		return nil
+	}
+	var out map[*Block]*IterNumLoop
+	for header, loop := range m.IterNumLoops {
+		if header != nil && header.Function == fn && loop != nil {
+			if out == nil {
+				out = make(map[*Block]*IterNumLoop)
+			}
+			out[header] = loop
+		}
+	}
+	return out
 }
 
 // MapDirectiveBinding records compiler directives attached to a package-level

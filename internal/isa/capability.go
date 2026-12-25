@@ -238,6 +238,9 @@ func RequirementsForProgram(program *ebpf.ProgramSpec, maps map[string]*ebpf.Map
 			requirements[CapCallback+":workqueue"] = Requirement{Kind: CapCallback, Name: "workqueue", Reason: "emitted BPF workqueue callback operation"}
 			requirements[CapBTF+":bpf_wq"] = Requirement{Kind: CapBTF, Name: "bpf_wq", Reason: "workqueue value requires target BTF type metadata"}
 		}
+		if requirement.Kind == CapKfunc && strings.HasPrefix(requirement.Name, "bpf_iter_num_") {
+			requirements[CapBTF+":bpf_iter_num"] = Requirement{Kind: CapBTF, Name: "bpf_iter_num", Reason: "open-coded numeric iterator requires target BTF type metadata"}
+		}
 		if requirement.Kind == CapKfunc && strings.Contains(requirement.Name, "spin_lock") {
 			requirements[CapLock+":bpf_spin_lock"] = Requirement{Kind: CapLock, Name: "bpf_spin_lock", Reason: "emitted BPF spin-lock operation"}
 			requirements[CapBTF+":bpf_spin_lock"] = Requirement{Kind: CapBTF, Name: "bpf_spin_lock", Reason: "lock field requires target BTF type metadata"}
