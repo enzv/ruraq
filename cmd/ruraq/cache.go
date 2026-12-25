@@ -60,11 +60,12 @@ type goToolchainEnv struct {
 }
 
 var (
-	selfHashOnce   sync.Once
-	selfHashVal    string
-	selfHashErr    error
-	defaultBTFOnce sync.Once
-	defaultBTFVal  string
+	selfHashOnce            sync.Once
+	selfHashVal             string
+	selfHashErr             error
+	defaultBTFOnce          sync.Once
+	defaultBTFVal           string
+	queryGoToolchainEnvFunc = queryGoToolchainEnv
 )
 
 func resolveCacheDir() string {
@@ -124,7 +125,7 @@ func computeBuildCacheKey(workingDir string, opts buildOptions, buildTags []stri
 	if err != nil {
 		return buildCacheKey{}, false
 	}
-	tcEnv, err := queryGoToolchainEnv(workingDir)
+	tcEnv, err := queryGoToolchainEnvFunc(workingDir)
 	if err != nil {
 		return buildCacheKey{}, false
 	}

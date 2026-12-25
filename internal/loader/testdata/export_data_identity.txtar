@@ -1,0 +1,71 @@
+Cross-module export data type identity fixture for LoadGoPackages.
+
+-- extdep/go.mod --
+module example.org/extdep
+
+go 1.27.0
+-- extdep/extdep.go --
+package extdep
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+)
+
+func WriteU32(w io.Writer, v uint32) error {
+	var buf bytes.Buffer
+	var raw [4]byte
+	binary.BigEndian.PutUint32(raw[:], v)
+	buf.Write(raw[:])
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+-- app/go.mod --
+module example.org/idapp
+
+go 1.27.0
+
+require example.org/extdep v0.0.0
+
+replace example.org/extdep => ../extdep
+-- app/helper/helper.go --
+package helper
+
+import (
+	"encoding/binary"
+	"io"
+)
+
+func WriteLE(w io.Writer, v uint32) error {
+	var raw [4]byte
+	binary.LittleEndian.PutUint32(raw[:], v)
+	_, err := w.Write(raw[:])
+	return err
+}
+-- app/app.go --
+package idapp
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+
+	"example.org/extdep"
+	"example.org/idapp/helper"
+)
+
+func UseBoth(w io.Writer, v uint32) error {
+	var buf bytes.Buffer
+	var raw [4]byte
+	binary.LittleEndian.PutUint32(raw[:], v)
+	buf.Write(raw[:])
+	if err := extdep.WriteU32(w, v); err != nil {
+		return err
+	}
+	if err := helper.WriteLE(w, v); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}

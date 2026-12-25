@@ -316,8 +316,8 @@ func TestTestdataTxtarArchivesParse(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(matches)
-	if len(matches) != 9 {
-		t.Fatalf("found %d testdata/*.txtar archives, want 9: %v", len(matches), matches)
+	if len(matches) != 10 {
+		t.Fatalf("found %d testdata/*.txtar archives, want 10: %v", len(matches), matches)
 	}
 	for _, archivePath := range matches {
 		ar, err := txtar.ParseFile(archivePath)
@@ -1238,78 +1238,16 @@ func TestExportedRootRodataVarsNotFolded(t *testing.T) {
 }
 
 func TestLoadDependencyExportTypesIdentity(t *testing.T) {
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "export_data_identity.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/export_data_identity.txtar: %v", err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
 	dir := t.TempDir()
-	writeTestFiles(t, dir, map[string]string{
-		"extdep/go.mod": `module example.org/extdep
-
-go 1.27.0
-`,
-		"extdep/extdep.go": `package extdep
-
-import (
-	"bytes"
-	"encoding/binary"
-	"io"
-)
-
-func WriteU32(w io.Writer, v uint32) error {
-	var buf bytes.Buffer
-	var raw [4]byte
-	binary.BigEndian.PutUint32(raw[:], v)
-	buf.Write(raw[:])
-	_, err := w.Write(buf.Bytes())
-	return err
-}
-`,
-		"app/go.mod": `module example.org/idapp
-
-go 1.27.0
-
-require example.org/extdep v0.0.0
-
-replace example.org/extdep => ../extdep
-`,
-		"app/helper/helper.go": `package helper
-
-import (
-	"encoding/binary"
-	"io"
-)
-
-func WriteLE(w io.Writer, v uint32) error {
-	var raw [4]byte
-	binary.LittleEndian.PutUint32(raw[:], v)
-	_, err := w.Write(raw[:])
-	return err
-}
-`,
-		"app/app.go": `package idapp
-
-import (
-	"bytes"
-	"encoding/binary"
-	"io"
-
-	"example.org/extdep"
-	"example.org/idapp/helper"
-)
-
-func UseBoth(w io.Writer, v uint32) error {
-	var buf bytes.Buffer
-	var raw [4]byte
-	binary.LittleEndian.PutUint32(raw[:], v)
-	buf.Write(raw[:])
-	if err := extdep.WriteU32(w, v); err != nil {
-		return err
-	}
-	if err := helper.WriteLE(w, v); err != nil {
-		return err
-	}
-	_, err := w.Write(buf.Bytes())
-	return err
-}
-`,
-	})
+	writeTestFiles(t, dir, files)
 
 	roots, err := LoadGoPackages(filepath.Join(dir, "app"), []string{"."}, nil, nil, "ruraq.dev")
 	if err != nil {

@@ -8,9 +8,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -31,13 +31,31 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+	"golang.org/x/tools/txtar"
 )
 
 func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "ruraq" {
+		main()
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "-sweet-toolexec" {
 		os.Exit(runSweetToolexec(os.Args[2:]))
 	}
 	os.Exit(m.Run())
+}
+
+func loadBuildCacheFixtures(tb testing.TB) map[string]string {
+	tb.Helper()
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "build_cache.txtar"))
+	if err != nil {
+		tb.Fatalf("parse testdata/build_cache.txtar: %v", err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	return files
 }
 
 func listCacheTars(t *testing.T, cacheDir string) []string {
@@ -101,12 +119,10 @@ func writeSyntheticBTF(t *testing.T, path, typeName string) {
 func TestBuildCacheHitAndTarLayout(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+		"filter.go": fx["basic/filter.go"],
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -228,14 +244,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 	// Verify packages whose main.go references generated BPFObjects hit the cache
 	// across the first (pre-zbpf.go) and second (post-zbpf.go) builds.
 	bootDir := buildModule(t, map[string]string{
-		"main.go": `package main
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-func main() {
-	var objs BPFObjects
-	_ = LoadBPFObjects(&objs, nil)
-}
-`,
+		"main.go": fx["bootstrap/main.go"],
 	})
 	stdout.Reset()
 	stderr.Reset()
@@ -263,31 +272,13 @@ func main() {
 func TestBuildCacheInvalidationOnSourceAndLocalDepEdit(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import (
-	"ruraq.dev"
-	"example.com/buildapp/helper"
-	"example.org/rules/policy"
-)
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	if helper.Code()+policy.Decision() == 3 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`,
-		"helper/helper.go": `package helper
-func Code() uint32 { return 1 }
-`,
-		"rules/go.mod": `module example.org/rules
-
-go 1.27.0
-`,
-		"rules/policy/policy.go": `package policy
-func Decision() uint32 { return 2 }
-`,
+		"filter.go":              fx["deps/filter.go"],
+		"helper/helper.go":       fx["deps/helper/helper.go"],
+		"rules/go.mod":           fx["deps/rules/go.mod"],
+		"rules/policy/policy.go": fx["deps/rules/policy/policy.go"],
 	})
 	goModPath := filepath.Join(dir, "go.mod")
 	rawMod, err := os.ReadFile(goModPath)
@@ -317,19 +308,7 @@ func Decision() uint32 { return 2 }
 	}
 
 	// Edit main package source.
-	if err := os.WriteFile(filepath.Join(dir, "filter.go"), []byte(`package app
-import (
-	"ruraq.dev"
-	"example.com/buildapp/helper"
-	"example.org/rules/policy"
-)
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	if helper.Code()+policy.Decision() == 4 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "filter.go"), []byte(fx["deps/filter_v2.go"]), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if d := buildAndDelta("after package edit"); d != 1 {
@@ -340,9 +319,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict {
 	}
 
 	// Edit local subpackage dependency.
-	if err := os.WriteFile(filepath.Join(dir, "helper", "helper.go"), []byte(`package helper
-func Code() uint32 { return 2 }
-`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "helper", "helper.go"), []byte(fx["deps/helper/helper_v2.go"]), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if d := buildAndDelta("after local subpkg edit"); d != 1 {
@@ -350,9 +327,7 @@ func Code() uint32 { return 2 }
 	}
 
 	// Edit replaced external module dependency.
-	if err := os.WriteFile(filepath.Join(dir, "rules", "policy", "policy.go"), []byte(`package policy
-func Decision() uint32 { return 5 }
-`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "rules", "policy", "policy.go"), []byte(fx["deps/rules/policy/policy_v2.go"]), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if d := buildAndDelta("after replaced dep edit"); d != 1 {
@@ -363,18 +338,11 @@ func Decision() uint32 { return 5 }
 func TestBuildCacheFlagSensitivity(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-func Egress(_ *ruraq.XDP) ruraq.Verdict  { return ruraq.Pass }
-`,
-		"tagged.go": `//go:build extra_tag
-package app
-import "ruraq.dev"
-func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Tx }
-`,
+		"filter.go": fx["flags/filter.go"],
+		"tagged.go": fx["flags/tagged.go"],
 	})
 
 	btf1 := filepath.Join(t.TempDir(), "vmlinux1.btf")
@@ -466,12 +434,10 @@ func TestBuildCacheBypassForceAndOff(t *testing.T) {
 
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+		"filter.go": fx["basic/filter.go"],
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -527,12 +493,10 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 func TestBuildCacheCorruptTarDegradesAndRepairs(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+		"filter.go": fx["basic/filter.go"],
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -596,12 +560,10 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 func TestBuildCacheCheckHitAndConcurrentRace(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+		"filter.go": fx["basic/filter.go"],
 	})
 
 	// Seed build and verify -check succeeds on cache hit.
@@ -1349,12 +1311,16 @@ func resolveSweetCacheDir(tb testing.TB) string {
 	return filepath.Join(home, ".cache", "ruraq-sweet")
 }
 
-func buildSweetRuraqBinary(tb testing.TB, repoRoot, outPath string) {
+func linkSweetRuraqBinary(tb testing.TB, selfTestBin, outPath string) {
 	tb.Helper()
-	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/ruraq")
-	cmd.Dir = repoRoot
-	if out, err := cmd.CombinedOutput(); err != nil {
-		tb.Fatalf("build ruraq binary: %v\n%s", err, out)
+	if err := os.Symlink(selfTestBin, outPath); err == nil {
+		return
+	}
+	if err := os.Link(selfTestBin, outPath); err == nil {
+		return
+	}
+	if err := copySweetFile(selfTestBin, outPath, 0o755); err != nil {
+		tb.Fatalf("link ruraq self-exec binary %s: %v", outPath, err)
 	}
 }
 
@@ -1649,28 +1615,39 @@ func prepareExternalSweetSource(tb testing.TB, repoRoot string, target sweetTarg
 		}
 	}
 
+	fx := loadBuildCacheFixtures(tb)
 	retiredDir := filepath.Join(benchRoot, "retired")
 	if err := os.MkdirAll(retiredDir, 0o755); err != nil {
 		tb.Fatalf("mkdir %s: %v", retiredDir, err)
 	}
-	if err := os.WriteFile(filepath.Join(retiredDir, "doc.go"), []byte("package retired\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(retiredDir, "doc.go"), []byte(fx["sweet/retired/doc.go"]), 0o600); err != nil {
 		tb.Fatalf("write retired doc.go: %v", err)
 	}
-	retiredZBPF := fmt.Sprintf("%s\n\npackage retired\n", generatedGoHeader)
-	if err := os.WriteFile(filepath.Join(retiredDir, generatedGoFileName), []byte(retiredZBPF), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(retiredDir, generatedGoFileName), []byte(fx["sweet/retired/zbpf.go"]), 0o600); err != nil {
 		tb.Fatalf("write retired zbpf.go: %v", err)
 	}
 
 	modPath := readGoModulePath(tb, filepath.Join(srcDir, "go.mod"))
-	var bridge bytes.Buffer
-	_, _ = fmt.Fprintf(&bridge, "package %s\n\nimport (\n", target.bridgePkg)
 	sortedVerbs := append([]string(nil), sweetSeedExamples...)
 	sort.Strings(sortedVerbs)
+	specs := make([]ast.Spec, 0, len(sortedVerbs))
 	for _, verb := range sortedVerbs {
 		impPath := path.Join(modPath, target.seedBaseDir, "ruraqbench", verb)
-		_, _ = fmt.Fprintf(&bridge, "\t_ %q\n", impPath)
+		specs = append(specs, &ast.ImportSpec{
+			Name: ast.NewIdent("_"),
+			Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(impPath)},
+		})
 	}
-	bridge.WriteString(")\n")
+	bridgeFile := &ast.File{
+		Name: ast.NewIdent(target.bridgePkg),
+		Decls: []ast.Decl{
+			&ast.GenDecl{Tok: token.IMPORT, Lparen: 1, Specs: specs},
+		},
+	}
+	var bridge bytes.Buffer
+	if err := format.Node(&bridge, token.NewFileSet(), bridgeFile); err != nil {
+		tb.Fatalf("format ruraq_bridge.go: %v", err)
+	}
 	bridgePath := filepath.Join(srcDir, filepath.FromSlash(target.seedBaseDir), "ruraq_bridge.go")
 	if err := os.WriteFile(bridgePath, bridge.Bytes(), 0o600); err != nil {
 		tb.Fatalf("write %s: %v", bridgePath, err)
@@ -2298,17 +2275,16 @@ func mergePprofFragments(tb testing.TB, frags []string, outPath string) {
 
 func BenchmarkSweet(b *testing.B) {
 	repoRoot := findSweetRepoRoot(b)
-	binDir := b.TempDir()
-	ruraqBin := filepath.Join(binDir, "ruraq")
-	buildSweetRuraqBinary(b, repoRoot, ruraqBin)
-
-	btfPath := filepath.Join(binDir, "vmlinux.btf")
-	writeSweetKernelBTF(b, btfPath)
-
 	selfTestBin, err := os.Executable()
 	if err != nil {
 		b.Fatalf("os.Executable: %v", err)
 	}
+	binDir := b.TempDir()
+	ruraqBin := filepath.Join(binDir, "ruraq")
+	linkSweetRuraqBinary(b, selfTestBin, ruraqBin)
+
+	btfPath := filepath.Join(binDir, "vmlinux.btf")
+	writeSweetKernelBTF(b, btfPath)
 
 	profileDir := strings.TrimSpace(os.Getenv("RURAQ_SWEET_PROFILE_DIR"))
 	perfEnabled := os.Getenv("RURAQ_SWEET_PERF") == "1"
@@ -2533,17 +2509,16 @@ func BenchmarkSweet(b *testing.B) {
 
 func TestSweetSelfHarness(t *testing.T) {
 	repoRoot := findSweetRepoRoot(t)
-	binDir := t.TempDir()
-	ruraqBin := filepath.Join(binDir, "ruraq")
-	buildSweetRuraqBinary(t, repoRoot, ruraqBin)
-
-	btfPath := filepath.Join(binDir, "vmlinux.btf")
-	writeSweetKernelBTF(t, btfPath)
-
 	selfTestBin, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
+	binDir := t.TempDir()
+	ruraqBin := filepath.Join(binDir, "ruraq")
+	linkSweetRuraqBinary(t, selfTestBin, ruraqBin)
+
+	btfPath := filepath.Join(binDir, "vmlinux.btf")
+	writeSweetKernelBTF(t, btfPath)
 
 	target := sweetTargets[0]
 	workDir := filepath.Join(t.TempDir(), "work")
@@ -2635,49 +2610,23 @@ func TestSweetSelfHarness(t *testing.T) {
 func TestBuildCacheInvalidationOnToolchainChange(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Setenv("RURAQ_CACHE", cacheDir)
+	fx := loadBuildCacheFixtures(t)
 
 	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+		"filter.go": fx["basic/filter.go"],
 	})
 
-	realGo, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatalf("look up go binary: %v", err)
-	}
 	realEnv, err := queryGoToolchainEnv(dir)
 	if err != nil {
 		t.Fatalf("query real go toolchain env: %v", err)
 	}
-	gorootJSON, err := json.Marshal(realEnv.GOROOT)
-	if err != nil {
-		t.Fatalf("marshal GOROOT: %v", err)
-	}
 
-	versionFile := filepath.Join(t.TempDir(), "goversion")
-	if err := os.WriteFile(versionFile, []byte("go1.27.0-fake1"), 0o600); err != nil {
-		t.Fatal(err)
+	fakeVersion := "go1.27.0-fake1"
+	origQuery := queryGoToolchainEnvFunc
+	queryGoToolchainEnvFunc = func(string) (goToolchainEnv, error) {
+		return goToolchainEnv{GoVersion: fakeVersion, GOROOT: realEnv.GOROOT}, nil
 	}
-
-	shellQuote := func(s string) string {
-		return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
-	}
-	binDir := t.TempDir()
-	wrapperPath := filepath.Join(binDir, "go")
-	wrapperScript := fmt.Sprintf(`#!/bin/sh
-if [ "$#" -eq 4 ] && [ "$1" = "env" ] && [ "$2" = "-json" ] && [ "$3" = "GOVERSION" ] && [ "$4" = "GOROOT" ]; then
-	ver="$(cat %s)"
-	printf '{"GOVERSION":"%%s","GOROOT":%%s}\n' "$ver" %s
-	exit 0
-fi
-exec %s "$@"
-`, shellQuote(versionFile), shellQuote(string(gorootJSON)), shellQuote(realGo))
-	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() { queryGoToolchainEnvFunc = origQuery })
 
 	buildAndDelta := func(label string) (int64, string) {
 		t.Helper()
@@ -2699,9 +2648,7 @@ exec %s "$@"
 	}
 
 	// Changing fake GOVERSION invalidates the cache.
-	if err := os.WriteFile(versionFile, []byte("go1.27.0-fake2"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	fakeVersion = "go1.27.0-fake2"
 	if d, out := buildAndDelta("changed toolchain"); d != 1 || strings.Contains(out, "(cached)") {
 		t.Fatalf("changed toolchain compile delta = %d, want 1\nstderr: %s", d, out)
 	}
