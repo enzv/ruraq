@@ -604,13 +604,17 @@ func RecordRunCall(t *testing.T, err error) {
 	t.Attr("run.outcome", "returned")
 }
 
-// RecordStdlibAuditSymbol records a stdlib audit symbol outcome.
-func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, outcome, reason string) {
+// RecordStdlibAuditSymbol records a stdlib audit symbol outcome and its
+// compiler-resolved lowering mode ("contract" or "ssa").
+func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, mode, outcome, reason string) {
 	t.Helper()
+	if mode != "contract" {
+		mode = "ssa"
+	}
 	t.Attr("stdlib.package", pkg)
 	t.Attr("stdlib.pkg", pkg)
 	t.Attr("stdlib.symbol", sym)
-	t.Attr("stdlib.mode", stdlibAuditMode(pkg))
+	t.Attr("stdlib.mode", mode)
 	t.Attr("stdlib.outcome", outcome)
 	t.Attr("stdlib.status", stdlibAuditStatus(outcome, reason))
 	if reason != "" {
@@ -621,28 +625,6 @@ func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, outcome, reason string) {
 		if clean != "" {
 			t.Attr("stdlib.reason", clean)
 		}
-	}
-}
-
-func stdlibAuditMode(pkg string) string {
-	switch pkg {
-	case "time",
-		"log/slog",
-		"math/rand/v2",
-		"sync/atomic",
-		"sync",
-		"net/netip",
-		"os",
-		"io",
-		"context",
-		"runtime",
-		"hash/fnv",
-		"errors",
-		"net",
-		"math":
-		return "contract"
-	default:
-		return "ssa"
 	}
 }
 

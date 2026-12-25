@@ -2751,6 +2751,11 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 		return true, b.storeIR(callIR.ID, asm.R0)
 	case exactContractEnvTelemetry:
 		return true, b.lowerEnvTelemetryCall(callIR, calleeExt)
+	case exactContractContextBackground:
+		if v := b.irFunction.Value(callIR.ID); v == nil || len(v.Users) == 0 {
+			return true, nil
+		}
+		return true, FormatError("context.Background is only supported as a static sentinel for log/slog.LogAttrs")
 	case exactContractMathRandV2:
 		return true, b.lowerMathRandV2Call(callIR)
 	case exactContractTimeStdlib:

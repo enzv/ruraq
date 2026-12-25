@@ -214,10 +214,11 @@ const (
 
 	CallInterface = mir.CallInterface
 
-	exactContractMathRandV2     = mir.ExactContractMathRandV2
-	exactContractTimeStdlib     = mir.ExactContractTimeStdlib
-	exactContractTaskIdentity   = mir.ExactContractTaskIdentity
-	exactContractBoolToUint8    = mir.ExactContractBoolToUint8
+	exactContractMathRandV2        = mir.ExactContractMathRandV2
+	exactContractTimeStdlib        = mir.ExactContractTimeStdlib
+	exactContractTaskIdentity      = mir.ExactContractTaskIdentity
+	exactContractContextBackground = mir.ExactContractContextBackground
+	exactContractBoolToUint8       = mir.ExactContractBoolToUint8
 	exactContractEnvTelemetry   = mir.ExactContractEnvTelemetry
 	exactContractByteAlgLeaf    = mir.ExactContractByteAlgLeaf
 	exactContractErrorsIs       = mir.ExactContractErrorsIs
