@@ -1236,3 +1236,147 @@ func TestExportedRootRodataVarsNotFolded(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDependencyExportTypesIdentity(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"extdep/go.mod": `module example.org/extdep
+
+go 1.27.0
+`,
+		"extdep/extdep.go": `package extdep
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+)
+
+func WriteU32(w io.Writer, v uint32) error {
+	var buf bytes.Buffer
+	var raw [4]byte
+	binary.BigEndian.PutUint32(raw[:], v)
+	buf.Write(raw[:])
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+`,
+		"app/go.mod": `module example.org/idapp
+
+go 1.27.0
+
+require example.org/extdep v0.0.0
+
+replace example.org/extdep => ../extdep
+`,
+		"app/helper/helper.go": `package helper
+
+import (
+	"encoding/binary"
+	"io"
+)
+
+func WriteLE(w io.Writer, v uint32) error {
+	var raw [4]byte
+	binary.LittleEndian.PutUint32(raw[:], v)
+	_, err := w.Write(raw[:])
+	return err
+}
+`,
+		"app/app.go": `package idapp
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+
+	"example.org/extdep"
+	"example.org/idapp/helper"
+)
+
+func UseBoth(w io.Writer, v uint32) error {
+	var buf bytes.Buffer
+	var raw [4]byte
+	binary.LittleEndian.PutUint32(raw[:], v)
+	buf.Write(raw[:])
+	if err := extdep.WriteU32(w, v); err != nil {
+		return err
+	}
+	if err := helper.WriteLE(w, v); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+`,
+	})
+
+	roots, err := LoadGoPackages(filepath.Join(dir, "app"), []string{"."}, nil, nil, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("LoadGoPackages failed: %v", err)
+	}
+	if err := CollectPackageErrors(roots); err != nil {
+		t.Fatalf("CollectPackageErrors failed: %v", err)
+	}
+	if len(roots) != 1 {
+		t.Fatalf("len(roots) = %d, want 1", len(roots))
+	}
+
+	packages.Visit(roots, nil, func(pkg *packages.Package) {
+		if pkg == nil {
+			return
+		}
+		if pkg.Types == nil || !pkg.Types.Complete() {
+			t.Errorf("package %q has incomplete types: Types=%v", pkg.PkgPath, pkg.Types)
+		}
+	})
+
+	rootPkg := roots[0]
+	extdepPkg := FindPackageByPath(roots, "example.org/extdep")
+	helperPkg := FindPackageByPath(roots, "example.org/idapp/helper")
+	binaryPkg := FindPackageByPath(roots, "encoding/binary")
+	bytesPkg := FindPackageByPath(roots, "bytes")
+	if extdepPkg == nil || helperPkg == nil || binaryPkg == nil || bytesPkg == nil {
+		t.Fatalf("missing expected packages: extdep=%v helper=%v binary=%v bytes=%v", extdepPkg, helperPkg, binaryPkg, bytesPkg)
+	}
+
+	findImportedTypesPkg := func(owner *types.Package, importPath string) *types.Package {
+		t.Helper()
+		for _, imp := range owner.Imports() {
+			if imp.Path() == importPath {
+				return imp
+			}
+		}
+		t.Fatalf("package %q does not import %q", owner.Path(), importPath)
+		return nil
+	}
+
+	rootIO := findImportedTypesPkg(rootPkg.Types, "io")
+	extdepIO := findImportedTypesPkg(extdepPkg.Types, "io")
+	helperIO := findImportedTypesPkg(helperPkg.Types, "io")
+	binaryIO := findImportedTypesPkg(binaryPkg.Types, "io")
+	bytesIO := findImportedTypesPkg(bytesPkg.Types, "io")
+	for name, got := range map[string]*types.Package{
+		"extdep":          extdepIO,
+		"helper":          helperIO,
+		"encoding/binary": binaryIO,
+		"bytes":           bytesIO,
+	} {
+		if got != rootIO {
+			t.Errorf("io *types.Package pointer mismatch between root (%p) and %s (%p)", rootIO, name, got)
+		}
+	}
+
+	rootBinary := findImportedTypesPkg(rootPkg.Types, "encoding/binary")
+	extdepBinary := findImportedTypesPkg(extdepPkg.Types, "encoding/binary")
+	helperBinary := findImportedTypesPkg(helperPkg.Types, "encoding/binary")
+	if extdepBinary != rootBinary || helperBinary != rootBinary {
+		t.Errorf("encoding/binary *types.Package pointer mismatch: root=%p extdep=%p helper=%p", rootBinary, extdepBinary, helperBinary)
+	}
+
+	extWriteU32 := extdepPkg.Types.Scope().Lookup("WriteU32").(*types.Func).Signature()
+	helperWriteLE := helperPkg.Types.Scope().Lookup("WriteLE").(*types.Func).Signature()
+	if !types.Identical(extWriteU32.Params().At(0).Type(), helperWriteLE.Params().At(0).Type()) {
+		t.Errorf("io.Writer parameter types not identical across local replace and sibling package")
+	}
+}

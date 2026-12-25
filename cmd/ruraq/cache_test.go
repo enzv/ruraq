@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/format"
@@ -2628,5 +2629,84 @@ func TestSweetSelfHarness(t *testing.T) {
 		if info.Size() == 0 {
 			t.Fatalf("merged profile %s is empty", name)
 		}
+	}
+}
+
+func TestBuildCacheInvalidationOnToolchainChange(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Setenv("RURAQ_CACHE", cacheDir)
+
+	dir := buildModule(t, map[string]string{
+		"filter.go": `package app
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+`,
+	})
+
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("look up go binary: %v", err)
+	}
+	realEnv, err := queryGoToolchainEnv(dir)
+	if err != nil {
+		t.Fatalf("query real go toolchain env: %v", err)
+	}
+	gorootJSON, err := json.Marshal(realEnv.GOROOT)
+	if err != nil {
+		t.Fatalf("marshal GOROOT: %v", err)
+	}
+
+	versionFile := filepath.Join(t.TempDir(), "goversion")
+	if err := os.WriteFile(versionFile, []byte("go1.27.0-fake1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	shellQuote := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	}
+	binDir := t.TempDir()
+	wrapperPath := filepath.Join(binDir, "go")
+	wrapperScript := fmt.Sprintf(`#!/bin/sh
+if [ "$#" -eq 4 ] && [ "$1" = "env" ] && [ "$2" = "-json" ] && [ "$3" = "GOVERSION" ] && [ "$4" = "GOROOT" ]; then
+	ver="$(cat %s)"
+	printf '{"GOVERSION":"%%s","GOROOT":%%s}\n' "$ver" %s
+	exit 0
+fi
+exec %s "$@"
+`, shellQuote(versionFile), shellQuote(string(gorootJSON)), shellQuote(realGo))
+	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	buildAndDelta := func(label string) (int64, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		before := buildCompileCount.Load()
+		if err := runInDir(dir, []string{"build", "-v", "."}, &stdout, &stderr); err != nil {
+			t.Fatalf("%s: %v\nstderr: %s", label, err, stderr.String())
+		}
+		return buildCompileCount.Load() - before, stderr.String()
+	}
+
+	// Initial build populates cache.
+	if d, out := buildAndDelta("initial"); d != 1 || strings.Contains(out, "(cached)") {
+		t.Fatalf("initial build compile delta = %d, want 1\nstderr: %s", d, out)
+	}
+	// Second build with same fake GOVERSION hits cache.
+	if d, out := buildAndDelta("same toolchain"); d != 0 || !strings.Contains(out, "(cached)") {
+		t.Fatalf("same toolchain compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
+	}
+
+	// Changing fake GOVERSION invalidates the cache.
+	if err := os.WriteFile(versionFile, []byte("go1.27.0-fake2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d, out := buildAndDelta("changed toolchain"); d != 1 || strings.Contains(out, "(cached)") {
+		t.Fatalf("changed toolchain compile delta = %d, want 1\nstderr: %s", d, out)
+	}
+	// Repeating with the new fake GOVERSION hits cache again.
+	if d, out := buildAndDelta("repeat changed toolchain"); d != 0 || !strings.Contains(out, "(cached)") {
+		t.Fatalf("repeat changed toolchain compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
 	}
 }

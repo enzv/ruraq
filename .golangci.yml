@@ -27,6 +27,8 @@ linters:
               desc: "use os or io instead"
             - pkg: github.com/pkg/errors
               desc: "use standard library errors and fmt.Errorf instead"
+            - pkg: golang.org/x/tools/go/gcexportdata
+              desc: "use stdlib go/importer.ForCompiler instead of deprecated x/tools/go/gcexportdata"
         diag:
           files:
             - "**/internal/diag/**"

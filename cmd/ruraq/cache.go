@@ -54,6 +54,11 @@ type listModule struct {
 	Replace *listModule `json:"Replace"`
 }
 
+type goToolchainEnv struct {
+	GoVersion string `json:"GOVERSION"`
+	GOROOT    string `json:"GOROOT"`
+}
+
 var (
 	selfHashOnce   sync.Once
 	selfHashVal    string
@@ -119,6 +124,10 @@ func computeBuildCacheKey(workingDir string, opts buildOptions, buildTags []stri
 	if err != nil {
 		return buildCacheKey{}, false
 	}
+	tcEnv, err := queryGoToolchainEnv(workingDir)
+	if err != nil {
+		return buildCacheKey{}, false
+	}
 
 	tags := append([]string(nil), buildTags...)
 	slices.Sort(tags)
@@ -156,6 +165,10 @@ func computeBuildCacheKey(workingDir string, opts buildOptions, buildTags []stri
 	}
 	writeField(exeHash)
 	writeField(runtime.Version())
+	writeField("goversion")
+	writeField(tcEnv.GoVersion)
+	writeField("goroot")
+	writeField(tcEnv.GOROOT)
 	writeField(opts.entry)
 	writeField(opts.license)
 	writeField(strings.Join(tags, ","))
@@ -224,6 +237,25 @@ func computeBuildCacheKey(workingDir string, opts buildOptions, buildTags []stri
 		key:    hex.EncodeToString(h.Sum(nil)),
 		target: target,
 	}, true
+}
+
+func queryGoToolchainEnv(workingDir string) (goToolchainEnv, error) {
+	cmd := exec.Command("go", "env", "-json", "GOVERSION", "GOROOT") //nolint:gosec // invokes active Go toolchain
+	cmd.Dir = workingDir
+	out, err := cmd.Output()
+	if err != nil {
+		return goToolchainEnv{}, err
+	}
+	var env goToolchainEnv
+	if err := json.Unmarshal(out, &env); err != nil {
+		return goToolchainEnv{}, err
+	}
+	env.GoVersion = strings.TrimSpace(env.GoVersion)
+	env.GOROOT = strings.TrimSpace(env.GOROOT)
+	if env.GoVersion == "" || env.GOROOT == "" {
+		return goToolchainEnv{}, errors.New("incomplete go env output")
+	}
+	return env, nil
 }
 
 func goListPackages(workingDir string, patterns, tags []string) ([]listPackage, error) {

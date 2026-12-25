@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -24,7 +26,6 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/buildssa"
-	"golang.org/x/tools/go/gcexportdata"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -1042,7 +1043,6 @@ func LoadGoPackages(dir string, patterns, buildTags []string, overlay map[string
 func loadDependencyExportTypes(roots []*packages.Package, ruraqPackagePath string) error {
 	rootSet := make(map[*packages.Package]bool, len(roots))
 	mainModules := make(map[string]bool)
-	imports := make(map[string]*types.Package)
 	for _, root := range roots {
 		if root != nil {
 			rootSet[root] = true
@@ -1051,6 +1051,44 @@ func loadDependencyExportTypes(roots []*packages.Package, ruraqPackagePath strin
 			}
 		}
 	}
+	isLocalSource := func(pkg *packages.Package) bool {
+		if pkg == nil {
+			return false
+		}
+		modulePath := ""
+		if pkg.Module != nil {
+			modulePath = pkg.Module.Path
+		}
+		localReplacement := pkg.Module != nil && pkg.Module.Replace != nil && pkg.Module.Replace.Dir != ""
+		return (mainModules[modulePath] || localReplacement) &&
+			pkg.PkgPath != ruraqPackagePath && pkg.PkgPath != "ruraq.dev" && len(pkg.CompiledGoFiles) != 0
+	}
+	exportByPath := make(map[string]string)
+	packages.Visit(roots, func(pkg *packages.Package) bool {
+		if pkg == nil {
+			return false
+		}
+		if !rootSet[pkg] && !isLocalSource(pkg) && pkg.PkgPath != "" && pkg.ExportFile != "" {
+			if _, exists := exportByPath[pkg.PkgPath]; !exists {
+				exportByPath[pkg.PkgPath] = pkg.ExportFile
+			}
+		}
+		return true
+	}, nil)
+
+	exportFset := token.NewFileSet()
+	var activePkg *packages.Package
+	lookup := func(path string) (io.ReadCloser, error) {
+		if activePkg != nil && activePkg.PkgPath == path && activePkg.ExportFile != "" {
+			return os.Open(activePkg.ExportFile)
+		}
+		if exp := exportByPath[path]; exp != "" {
+			return os.Open(exp)
+		}
+		return nil, diag.Errorf("ruraq: dependency %q has no compiler export data", path)
+	}
+	gcImp := importer.ForCompiler(exportFset, "gc", lookup)
+
 	state := make(map[*packages.Package]uint8)
 	var visit func(*packages.Package) error
 	visit = func(pkg *packages.Package) error {
@@ -1071,50 +1109,29 @@ func loadDependencyExportTypes(roots []*packages.Package, ruraqPackagePath strin
 				return err
 			}
 		}
-		modulePath := ""
-		if pkg.Module != nil {
-			modulePath = pkg.Module.Path
-		}
-		localReplacement := pkg.Module != nil && pkg.Module.Replace != nil && pkg.Module.Replace.Dir != ""
-		localSource := (mainModules[modulePath] || localReplacement) &&
-			pkg.PkgPath != ruraqPackagePath && pkg.PkgPath != "ruraq.dev" && len(pkg.CompiledGoFiles) != 0
-		if rootSet[pkg] || localSource {
+		if rootSet[pkg] || isLocalSource(pkg) {
 			state[pkg] = 2
 			return nil
 		}
 		if pkg.PkgPath == "unsafe" {
 			pkg.Types = types.Unsafe
-			imports[pkg.PkgPath] = types.Unsafe
 			state[pkg] = 2
 			return nil
 		}
 		if pkg.Types != nil && pkg.Types.Complete() {
-			imports[pkg.PkgPath] = pkg.Types
 			state[pkg] = 2
 			return nil
 		}
 		if pkg.ExportFile == "" {
 			return diag.Errorf("ruraq: dependency %q has no compiler export data", pkg.PkgPath)
 		}
-		file, err := os.Open(pkg.ExportFile)
+		activePkg = pkg
+		typesPackage, err := gcImp.Import(pkg.PkgPath)
+		activePkg = nil
 		if err != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: open export data for %q", pkg.PkgPath), err)
-		}
-		reader, err := gcexportdata.NewReader(file) //nolint:staticcheck // archive export data still requires NewReader before Go 1.28
-		if err != nil {
-			_ = file.Close()
-			return diag.Wrap(fmt.Sprintf("ruraq: read export data header for %q", pkg.PkgPath), err)
-		}
-		typesPackage, readErr := gcexportdata.Read(reader, token.NewFileSet(), imports, pkg.PkgPath)
-		closeErr := file.Close()
-		if readErr != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: decode export data for %q", pkg.PkgPath), readErr)
-		}
-		if closeErr != nil {
-			return diag.Wrap(fmt.Sprintf("ruraq: close export data for %q", pkg.PkgPath), closeErr)
+			return diag.Wrap(fmt.Sprintf("ruraq: decode export data for %q", pkg.PkgPath), err)
 		}
 		pkg.Types = typesPackage
-		imports[pkg.PkgPath] = typesPackage
 		if pkg.PkgPath == ruraqPackagePath || pkg.PkgPath == "ruraq.dev" {
 			installRURAQIntrinsicExportTypes(typesPackage)
 		}
