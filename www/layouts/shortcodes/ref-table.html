@@ -1,58 +1,41 @@
 {{- $name := .Get 0 -}}
-{{- if eq $name "spec" -}}
-  {{- range hugo.Data.docs.spec.sections -}}
-    <h2 id="{{ .id }}">{{ .title }}<a class="hdr-anchor" href="#{{ .id }}" aria-label="Link to section">¶</a></h2>
-    {{ .body | markdownify }}
-    {{- if eq .id "Entry_points_and_execution_contracts" -}}
-      <h3 id="Program_contracts">Program contracts<a class="hdr-anchor" href="#Program_contracts" aria-label="Link to section">¶</a></h3>
-      <table>
-        <thead><tr><th>Context</th><th>Program type</th><th>Section</th><th>Return contract</th><th>Binding</th></tr></thead>
-        <tbody>
-          {{- range hugo.Data.docs.contracts -}}
-            <tr><td>{{ .context }}</td><td>{{ .programType }}</td><td><code>{{ .section }}</code></td><td>{{ .return }}</td><td>{{ .binding }}</td></tr>
-          {{- end -}}
-        </tbody>
-      </table>
-    {{- end -}}
-    {{- if eq .id "Kernel_helpers_and_kfuncs" -}}
-      <h3 id="Linux_BPF_helpers">Linux BPF helpers<a class="hdr-anchor" href="#Linux_BPF_helpers" aria-label="Link to section">¶</a></h3>
-      <table>
-        <thead><tr><th>Helper</th><th>Ownership</th><th>Resource</th><th>Flags</th></tr></thead>
-        <tbody>
-          {{- range hugo.Data.docs.kernel_calls -}}
-            {{- if eq .kind "helper" -}}
-              <tr><td><code>{{ .helper }}</code></td><td>{{ .ownership }}</td><td>{{ .resource }}</td><td>{{ with .flags }}{{ delimit . ", " }}{{ end }}</td></tr>
-            {{- end -}}
-          {{- end -}}
-        </tbody>
-      </table>
-      <h3 id="Kernel_kfuncs">Kernel kfuncs<a class="hdr-anchor" href="#Kernel_kfuncs" aria-label="Link to section">¶</a></h3>
-      <table>
-        <thead><tr><th>KFunc (BTF symbol)</th><th>Ownership</th><th>Release</th><th>Resource</th><th>Flags</th></tr></thead>
-        <tbody>
-          {{- range hugo.Data.docs.kernel_calls -}}
-            {{- if eq .kind "kfunc" -}}
-              <tr><td><code>{{ .btfSymbol }}</code></td><td>{{ .ownership }}</td><td>{{ with .releaseBy }}<code>{{ . }}</code>{{ end }}</td><td>{{ .resource }}</td><td>{{ with .flags }}{{ delimit . ", " }}{{ end }}</td></tr>
-            {{- end -}}
-          {{- end -}}
-        </tbody>
-      </table>
-    {{- end -}}
-  {{- end -}}
-  <table>
-    <thead><tr><th>Limit</th><th>Value</th><th>Description</th></tr></thead>
-    <tbody>
-      {{- range hugo.Data.docs.spec.limits -}}
-        <tr><td>{{ .name }}</td><td><code>{{ .value }}{{ with .unit }} {{ . }}{{ end }}</code></td><td>{{ .description }}</td></tr>
-      {{- end -}}
-    </tbody>
-  </table>
-{{- else if eq $name "contracts" -}}
+{{- if eq $name "contracts" -}}
   <table>
     <thead><tr><th>Context</th><th>Program type</th><th>Section</th><th>Return contract</th><th>Binding</th></tr></thead>
     <tbody>
       {{- range hugo.Data.docs.contracts -}}
         <tr><td>{{ .context }}</td><td>{{ .programType }}</td><td><code>{{ .section }}</code></td><td>{{ .return }}</td><td>{{ .binding }}</td></tr>
+      {{- end -}}
+    </tbody>
+  </table>
+{{- else if eq $name "helpers" -}}
+  <table>
+    <thead><tr><th>Helper</th><th>Ownership</th><th>Resource</th><th>Flags</th></tr></thead>
+    <tbody>
+      {{- range hugo.Data.docs.kernel_calls -}}
+        {{- if eq .kind "helper" -}}
+          <tr><td><code>{{ .helper }}</code></td><td>{{ .ownership }}</td><td>{{ .resource }}</td><td>{{ with .flags }}{{ delimit . ", " }}{{ end }}</td></tr>
+        {{- end -}}
+      {{- end -}}
+    </tbody>
+  </table>
+{{- else if eq $name "kfuncs" -}}
+  <table>
+    <thead><tr><th>KFunc (BTF symbol)</th><th>Ownership</th><th>Release</th><th>Resource</th><th>Flags</th></tr></thead>
+    <tbody>
+      {{- range hugo.Data.docs.kernel_calls -}}
+        {{- if eq .kind "kfunc" -}}
+          <tr><td><code>{{ .btfSymbol }}</code></td><td>{{ .ownership }}</td><td>{{ with .releaseBy }}<code>{{ . }}</code>{{ end }}</td><td>{{ .resource }}</td><td>{{ with .flags }}{{ delimit . ", " }}{{ end }}</td></tr>
+        {{- end -}}
+      {{- end -}}
+    </tbody>
+  </table>
+{{- else if eq $name "limits" -}}
+  <table>
+    <thead><tr><th>Limit</th><th>Value</th><th>Description</th></tr></thead>
+    <tbody>
+      {{- range hugo.Data.docs.limits -}}
+        <tr><td>{{ .name }}</td><td><code>{{ .value }}{{ with .unit }} {{ . }}{{ end }}</code></td><td>{{ .description }}</td></tr>
       {{- end -}}
     </tbody>
   </table>

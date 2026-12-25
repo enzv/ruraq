@@ -1,26 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Global variables and initialization
-//
-// Package-level mutable globals are supported for booleans, integers, fixed arrays, and
-// fixed structs composed of those scalar types. Initializers may reference compile-time
-// constants, earlier scalar package values, and fixed composite literals. Immutable
-// initialized scalars and fixed arrays are placed in .rodata; configure them by Go
-// variable name with CollectionSpec.Variables[name].Set(value) before loading the
-// collection. BTF describes these sections for userspace inspection and load-time
-// constant rewriting.
-//
-// Direct reads and writes lower to compiler-generated .data maps (nonzero initial
-// bytes) and .bss maps (zero-initialized bytes). Package-level sync/atomic values
-// lower to BPF atomic operations. Straight-line init bodies that assign package-level
-// boolean or integer scalars or apply ++ and -- are folded at compile time; Go
-// initialization code never runs in the kernel.
-//
-// Implementation restriction: entries referencing ordinary package globals must be
-// compiled with CompileCollection or CompileObject; CompileFile rejects them. Pointers,
-// strings, floating-point globals, dynamic initializers, and control flow or calls
-// inside init are rejected.
 package loader
 
 import (

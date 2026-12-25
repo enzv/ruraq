@@ -1,61 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Safety proofs and flow analysis
-//
-// Flow analysis propagates integer ranges, non-zero and non-nil facts, memory state,
-// packet bounds, and pointer provenance across the SSA control-flow graph. The compiler
-// analyzer reports the same entry-point and safety rules through go vet. A proof is
-// accepted only when it dominates the operation on every path that reaches it.
-//
-// # Packet bounds check lowering
-//
-// Packet hooks expose linear bytes through [ruraq.XDP.Bytes]. The compiler checks slice
-// bounds against data_end before each access. Read-only hooks reject writes. Refresh
-// the slice after [ruraq.XDP.AdjustHead] or [ruraq.XDP.AdjustTail].
-//
-//	// Go source
-//	func ethType(p *ruraq.XDP) ruraq.Verdict {
-//		packet := p.Bytes()
-//		if len(packet) < 14 {
-//			return ruraq.Drop
-//		}
-//		if binary.BigEndian.Uint16(packet[12:14]) == 0x0800 {
-//			return ruraq.Pass
-//		}
-//		return ruraq.Drop
-//	}
-//
-//	; Emitted BPF sequence (conceptual)
-//	r2 = *(u32 *)(r1 + 0)        ; ctx->data
-//	r3 = *(u32 *)(r1 + 4)        ; ctx->data_end
-//	r4 = r2
-//	r4 += 14                     ; offset (12) + width (2)
-//	if r4 > r3 goto out_of_bounds
-//	r0 = *(u16 *)(r2 + 12)       ; verified in-bounds load
-//	exit
-//	out_of_bounds:
-//	r0 = 0
-//	exit
-//
-// # Value-range analysis
-//
-// Flow-sensitive interval analysis tracks signed and unsigned integer bounds across
-// constants, masked values, comparisons, and branch conditions. Range proofs must
-// dominate every operation that depends on them: nonzero divisors for / and %,
-// in-bounds dynamic array and slice indexes, non-negative lengths for make([]T, n),
-// and finite domains for bounded recursion specialization.
-//
-//	func readSlot(table [8]uint32, idx uint32) uint32 {
-//		if idx >= 8 {
-//			return 0
-//		}
-//		return table[idx] // valid: range proof establishes 0 <= idx < 8
-//	}
-//
-//	func readSlotUnchecked(table [8]uint32, idx uint32) uint32 {
-//		return table[idx] // invalid: cannot be proven safe (index may exceed 7)
-//	}
 package check
 
 import (

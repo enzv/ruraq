@@ -13,27 +13,10 @@
   <h1 class="article-title">{{ .Title }}</h1>
   {{ if eq .RelPermalink "/ref/spec/" }}
   <p class="article-version">Specification version {{ partial "version.html" . }}</p>
-  {{ with hugo.Data.docs.spec.toc }}
-  <nav class="article-toc spec-toc-grid" aria-label="Table of Contents">
-    <ul>
-      {{- $openH2 := false -}}
-      {{- $openH3 := false -}}
-      {{- range . -}}
-        {{- $lvl := int .level -}}
-        {{- if eq $lvl 2 -}}
-          {{- if $openH3 }}</ul>{{ $openH3 = false }}{{ end -}}
-          {{- if $openH2 }}</li>{{ end -}}
-          <li><a href="#{{ .id }}">{{ .title }}</a>
-          {{- $openH2 = true -}}
-        {{- else if eq $lvl 3 -}}
-          {{- if not $openH3 }}<ul>{{ $openH3 = true }}{{ end -}}
-          <li><a href="#{{ .id }}">{{ .title }}</a></li>
-        {{- end -}}
-      {{- end -}}
-      {{- if $openH3 }}</ul>{{ end -}}
-      {{- if $openH2 }}</li>{{ end -}}
-    </ul>
-  </nav>
+  {{ if .TableOfContents }}
+  <div class="article-toc spec-toc-grid">
+    {{ .TableOfContents }}
+  </div>
   {{ end }}
   {{ else if .TableOfContents }}
   <div class="article-toc">

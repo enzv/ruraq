@@ -1,37 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Control flow and loops
-//
-// if, short-circuit boolean expressions, switch, break, continue, labels, goto, and
-// fallthrough lower through the SSA control-flow graph.
-//
-// Canonical for loops use a zero-based induction variable incremented by one against a
-// stable < bound of the same integer type. range is supported over integers, fixed
-// arrays (preserving copy semantics and Go's constant-length index-only evaluation
-// rule), pointers to arrays, and fixed-backed slices.
-//
-//	func sumBytes(buf [16]byte, n uint32) uint32 {
-//		if n > 16 {
-//			n = 16
-//		}
-//		var sum uint32
-//		for i := uint32(0); i < n; i++ { // valid: canonical bounded loop
-//			sum += uint32(buf[i])
-//		}
-//		return sum
-//	}
-//
-//	func unboundedLoop(x uint32) uint32 {
-//		for x > 0 { // invalid: cannot be proven safe (no canonical bound)
-//			x--
-//		}
-//		return x
-//	}
-//
-// Acyclic defer statements are supported for direct scalar subprogram calls and XDP or
-// TC packet accesses. Deferred arguments evaluate at the defer site and execute in LIFO
-// order on every normal return.
 package check
 
 import (

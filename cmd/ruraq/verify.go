@@ -22,7 +22,7 @@ import (
 	compiler "ruraq.dev/internal"
 )
 
-var verifyCommandDoc = commandDoc{
+var verifyCommandDoc = helpEntry{
 	Name:      "verify",
 	UsageLine: "ruraq verify [-entry name] [-kernel-btf path] object.o",
 	Short:     "verify a BPF entry against the running kernel or reference BTF",

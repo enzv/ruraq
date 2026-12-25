@@ -134,6 +134,7 @@ jobs:
 
           go generate ./examples/...
           go generate ./cmd/ruraq
+          go run www/gendoc.go
 
           # Keep the root release current and retain existing major-version snapshots.
           find deploy_root -mindepth 1 -maxdepth 1 \

@@ -17,7 +17,7 @@ import (
 	compiler "ruraq.dev/internal"
 )
 
-var inspectCommandDoc = commandDoc{
+var inspectCommandDoc = helpEntry{
 	Name:      "inspect",
 	UsageLine: "ruraq inspect [-json] object.o",
 	Short:     "inspect programs, maps, and metadata in a BPF object",

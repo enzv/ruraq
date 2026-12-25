@@ -1,61 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Memory regions and lifetimes
-//
-// Before emitting BPF bytecode, the validator runs static analyses over the reachable
-// SSA graph. Region and lifetime facts describe where a value points, how it may be
-// used, and when the verifier considers it valid. Packet views, stack storage, map
-// values, kernel pointers, and owned objects have distinct provenance. Safety checks
-// reject escapes, invalidated packet views, and memory accesses without a dominating
-// bounds proof.
-//
-// # Memory regions and pointer provenance
-//
-// Every SSA pointer value is tracked to a memory region. Pointer arithmetic,
-// dereferences, mutations, and escapes are checked against that region's rules.
-//
-// Entry contexts are opaque and can only be used through supported context methods.
-// [ruraq.XDP.Bytes] and the equivalent packet methods allow bounded slice reads and
-// writes; refresh the slice after [ruraq.XDP.AdjustHead] or [ruraq.XDP.AdjustTail].
-//
-// Local storage includes [ruraq.Arena.Alloc], new(T), fixed arrays, and structs. Access must
-// be in
-// bounds. Large non-escaping values may use a hidden per-CPU scratch map.
-//
-// Map values come from native map or slice indexing and from .data and .bss globals.
-// Check the map lookup's ok result before using a value. Borrowed kernel objects from
-// [ruraq.Task] and [ruraq.Task.Registers] allow read-only CO-RE field loads; mutation and escape
-// are rejected.
-//
-// Owned handles from [ruraq.Kptr.Set], [ruraq.Task.Acquire], and [ruraq.Arena.Alloc]
-// require a nil check and exactly one release through [ruraq.Kptr.Clear],
-// [ruraq.Task.Close], or [ruraq.Arena.Free].
-//
-// # Slices
-//
-// Slices are valid when backed by fixed local arrays or bounded make([]T, n)
-// allocations with proven non-negative length, finite maximum capacity, and non-escaping
-// storage.
-//
-//	func accumulate(n uint32) uint32 {
-//		var buf [8]uint32
-//		s := buf[:0]
-//		if n > 8 {
-//			n = 8
-//		}
-//		for i := uint32(0); i < n; i++ {
-//			s = append(s, i) // valid: length <= capacity 8 is proven
-//		}
-//		var sum uint32
-//		for _, v := range s {
-//			sum += v
-//		}
-//		return sum
-//	}
-//
-// Dynamic reslice low offsets, unproved bounds, append growth beyond backing capacity,
-// and escaping backing storage are rejected.
 package mir
 
 import (

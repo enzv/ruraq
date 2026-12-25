@@ -6,8 +6,6 @@ package main
 import (
 	"errors"
 	"flag"
-	"fmt"
-	"go/doc/comment"
 	"io"
 	"log/slog"
 	"os"
@@ -22,20 +20,6 @@ import (
 )
 
 //go:generate go run mkalldocs.go
-
-type commandDoc struct {
-	Name      string
-	UsageLine string
-	Short     string
-	Long      string
-}
-
-var commandDocs = []commandDoc{
-	buildCommandDoc,
-	listCommandDoc,
-	inspectCommandDoc,
-	verifyCommandDoc,
-}
 
 func main() {
 	if args := os.Args[1:]; len(args) > 0 && (args[0] == "-flags" || args[0] == "-V=full" || strings.HasSuffix(args[len(args)-1], ".cfg")) {
@@ -61,14 +45,14 @@ func runInDir(dir string, args []string, stdout, stderr io.Writer) error {
 func runInDirWithLogger(dir string, args []string, stdout, stderr io.Writer) (*slog.Logger, error) {
 	logger := cliLoggerFromArgs(args, stderr)
 	if len(args) == 0 {
-		_ = printUsage(stderr)
+		_ = writeUsage(stderr)
 		return logger, errors.New("ruraq: expected a subcommand")
 	}
 	switch args[0] {
 	case "-h", "--help":
-		return logger, printUsage(stdout)
+		return logger, writeUsage(stdout)
 	case "help":
-		return logger, runHelp(dir, args[1:], stdout, stderr)
+		return logger, runHelp(args[1:], stdout)
 	case "build":
 		err := runBuildWithLogger(dir, args[1:], stdout, stderr, &logger)
 		return logger, err
@@ -82,7 +66,7 @@ func runInDirWithLogger(dir string, args []string, stdout, stderr io.Writer) (*s
 		err := runVerifyWithLogger(dir, args[1:], stdout, stderr, &logger)
 		return logger, err
 	default:
-		_ = printUsage(stderr)
+		_ = writeUsage(stderr)
 		return logger, compiler.FormatError("ruraq: unknown command %q", args[0])
 	}
 }
@@ -203,47 +187,14 @@ func flagSetWasSet(flags *flag.FlagSet, wanted string) bool {
 	return set
 }
 
-func runHelp(dir string, args []string, stdout, stderr io.Writer) error {
+func runHelp(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return printUsage(stdout)
+		return writeUsage(stdout)
 	}
 	if len(args) > 1 {
-		return errors.New("ruraq help: usage: ruraq help [command]")
+		return errors.New("ruraq help: usage: ruraq help [command | topic]")
 	}
-	switch args[0] {
-	case "build", "list", "inspect", "verify":
-		return runInDir(dir, []string{args[0], "-h"}, stdout, stdout)
-	default:
-		return compiler.FormatError("ruraq help: unknown command %q", args[0])
-	}
-}
-
-func printUsage(w io.Writer) error {
-	if _, err := fmt.Fprintln(w, "Usage: ruraq <command> [arguments]\n\nCommands:"); err != nil {
-		return err
-	}
-	for _, doc := range commandDocs {
-		if _, err := fmt.Fprintf(w, "    %-10s %s\n", doc.Name, doc.Short); err != nil {
-			return err
-		}
-	}
-	_, err := fmt.Fprintln(w, "\nUse \"ruraq help <command>\" for more information.")
-	return err
-}
-
-func commandUsage(w io.Writer, doc commandDoc, flags *flag.FlagSet) {
-	if _, err := fmt.Fprintf(w, "Usage: %s\n\n", doc.UsageLine); err != nil {
-		return
-	}
-	parsed := new(comment.Parser).Parse(doc.Long)
-	printer := comment.Printer{TextWidth: 80}
-	if _, err := w.Write(printer.Text(parsed)); err != nil {
-		return
-	}
-	if flags != nil {
-		_, _ = fmt.Fprintln(w)
-		flags.PrintDefaults()
-	}
+	return writeHelp(stdout, args[0])
 }
 
 func resolveWorkingDir(dir string) (string, error) {

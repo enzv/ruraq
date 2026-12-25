@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Defers and recovered panic
-//
-// Supported defer statements are expanded into explicit control flow so releases and
-// deferred scalar calls run on every normal exit path. The compiler tracks supported
-// resource releases and rejects deferred calls whose Go runtime behavior cannot be
-// represented in a BPF invocation.
-//
-// General panic and recover are rejected.
-//
-// Implementation restriction: one bounded recovered form is accepted when a
-// zero-argument helper has one named scalar result, one to three direct defer closures
-// updating that result with fixed-width scalar arithmetic, and one constant explicit
-// panic in a single straight-line block whose final registered closure calls recover
-// directly and discards the payload.
 package bpf
 
 import (

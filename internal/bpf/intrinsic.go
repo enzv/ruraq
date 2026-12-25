@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Kernel helpers and kfuncs
-//
-// [KernelCalls] describes the kernel operations recognized by the compiler. Helpers emit
-// stable numeric BPF call IDs; kfuncs emit BTF-resolved calls. Each operation also
-// carries the compiler's ownership, sleepability, program-type, and nullability
-// contracts used by semantic analysis and lowering.
 package bpf
 
 import (

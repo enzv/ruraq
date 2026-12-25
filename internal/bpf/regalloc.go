@@ -1,32 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Architectural registers and liveness allocation
-//
-// The BPF machine provides eleven 64-bit registers with fixed roles:
-//
-//	R0      returns entry, helper, kfunc, and scalar subprogram values; caller-saved
-//	R1-R5   carry entry context and call arguments; calls may clobber them
-//	R6-R9   hold callee-saved scalar values; subprograms preserve them in spill slots
-//	R10     read-only frame pointer
-//
-// The allocator computes control-flow-graph liveness across conditional branches, loop
-// backedges, and deferred cleanup. Scalar IR values with non-overlapping live intervals
-// are assigned to R6 through R9; remaining values spill to stack slots. Pointer and
-// phi values retain dedicated slots so verifier provenance and edge-copy semantics stay
-// explicit.
-//
-// # Stack frame layout and compiler budgets
-//
-// Each BPF function frame grows downward from R10 with a hard ceiling of
-// [MaxStackBytes] (512 bytes), and the final instruction stream is checked against
-// [MaxProgramInstructions]. Frame regions are allocated in negative offset order from 0
-// down to -512. Frames may contain saved registers, the entry context pointer, phi and
-// pointer slots, spilled scalars, local aggregates, slice backing, result buffers, or
-// asynchronous state.
-//
-// Every compiled program must satisfy the compiler budgets before object emission. A
-// specific Linux kernel verifier may enforce tighter runtime or complexity limits.
 package bpf
 
 import (

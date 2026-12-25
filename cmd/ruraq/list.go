@@ -14,7 +14,7 @@ import (
 	compiler "ruraq.dev/internal"
 )
 
-var listCommandDoc = commandDoc{
+var listCommandDoc = helpEntry{
 	Name:      "list",
 	UsageLine: "ruraq list [-json] [-tags list] [packages]",
 	Short:     "list BPF entries in Go packages",

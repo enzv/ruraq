@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # BTF and CO-RE
-//
-// BTF generation describes Go-derived map layouts and kernel-facing function prototypes.
-// CO-RE records identify relocatable field accesses and target types so the loader can
-// adapt the object to the running kernel's BTF without embedding a generated copy of the
-// kernel's type database.
 package obj
 
 import (

@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Implementation restrictions
-//
-// Resource planning combines call depth, stack reservations, map storage, channel
-// scratch, locks, and asynchronous callbacks before code generation. Plans record both
-// limits and measured use so lowering does not independently infer a second resource
-// budget. Every compiled program must satisfy the compiler limits listed below before
-// object emission; a specific Linux kernel verifier may enforce tighter runtime or
-// complexity limits.
 package check
 
 import (

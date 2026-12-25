@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Invocation-local Go maps
-//
-// Ordinary Go maps inside a BPF invocation are represented by bounded local storage, not
-// kernel maps. A map is accepted when it resolves to a single local make(map[K]V) with
-// boolean or integer scalar keys and values and a finite insertion bound fitting the
-// stack budget. Table capacity is derived from reachable insertion sites and bounded
-// loop trip counts rather than the optional capacity hint.
-//
-// Lookup, update, comma-ok, len, delete, clear, nil-map reads, and read-only range
-// follow Go map semantics within the invocation. Writes to a nil map and mutation
-// during range are rejected.
 package bpf
 
 import (

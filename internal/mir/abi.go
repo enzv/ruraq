@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Subprogram calling convention and ABI
-//
-// Entry functions follow the selected Linux BPF program ABI and return one result in
-// R0. User-defined functions follow the private ruraq subprogram ABI, which maps source
-// parameters and results to registers and caller-owned stack buffers separately from
-// kernel helper and kfunc dispatch.
-//
-// A scalar result uses R0. Scalar parameters use R1 through R5, with at most five
-// register slots in total.
-//
-// Aggregate results and multi-value tuples use an indirect result. R1 points to
-// caller-owned stack storage, and R2 through R5 carry up to four explicit register
-// slots. The callee writes fields at Go ABI offsets in the result storage.
-//
-// A slice parameter consumes three register slots for its data pointer, length, and
-// capacity. Receivers, explicit parameters, closure captures, hidden result pointers,
-// and asynchronous failure flags share the same five-slot budget. Calls that exceed it
-// are rejected.
-//
-// Indirect results may contain booleans, integers, float32, float64, and fixed
-// arrays or structs composed recursively of those types. Strings, pointers, slices,
-// maps, interfaces, and channels are not valid tuple members. Emitted BTF function
-// prototypes match the indirect result ABI.
 package mir
 
 import (

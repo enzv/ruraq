@@ -1,44 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # ELF sections and relocations
-//
-// [CompilePackageELFs] emits 64-bit little-endian relocatable BPF ELF objects consumed
-// by cilium/ebpf and other BPF loaders. Emission does not
-// claim that a kernel has accepted or executed the program. Each entry keeps its own
-// ELF function symbol and program section, while helper subprograms remain namespaced
-// per entry. Package-level maps and .data/.bss globals used by multiple entries are
-// emitted once in deterministic declaration order.
-//
-// The object uses these ELF sections:
-//
-//	xdp, classifier, raw_tp/...   entry bytecode and reachable subprograms
-//	.maps                         static map definitions
-//	.struct_ops.link              struct_ops callback maps
-//	.data, .rodata, .bss          package globals (initialized, read-only, zero)
-//	.BTF, .BTF.ext                type graph, function prototypes, line info, CO-RE
-//	license                       program license (for example, GPL)
-//
-// Relocations follow the Linux BPF ELF ABI:
-//
-//	R_BPF_64_64     (1)   wide map pointers and function references
-//	R_BPF_64_ABS64  (2)   absolute addresses such as .struct_ops.link callbacks
-//	R_BPF_64_32    (10)   PC-relative subprogram and kfunc calls
-//
-// # Typed value interoperability
-//
-// Generating ebpf-go loading scaffolding does not by itself define a cross-domain binary
-// layout proof for Go map keys, map values, or ring-buffer records. Typed value
-// interoperability governs field alignment, host byte order, signedness, 1-byte bool
-// encoding, fixed-length arrays, and zeroed canonical padding, explicitly accounting
-// for differences between encoding/binary.Size and unsafe.Sizeof.
-//
-// Types containing Go pointers, slices, strings, maps, channels, interfaces, or
-// kernel-only pointers ([ruraq.Kptr]) are not binary-interchangeable userspace values,
-// though they remain valid inside compiled BPF programs wherever permitted by this
-// specification. [netip.AddrPort] and error use private compiler representations and
-// are not portable map values; userspace configuration maps must use explicit
-// fixed-width pointer-free structs.
 package obj
 
 import (

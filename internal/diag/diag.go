@@ -1,32 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Compiler diagnostics
-//
-// Diagnostics preserve source positions and wrap lower-level causes so both the analyzer
-// and the build command can report actionable errors. [FormatError] creates
-// compiler-owned errors. [WrapError] adds operation context to an existing error. Build
-// output shortens source paths without changing the underlying diagnostic.
-//
-// # Rejection categories
-//
-// Semantic validation classifies failures into four categories. It also reports the
-// source position and reachable call path.
-//
-//   - requires Go runtime semantics means the operation depends on runtime
-//     facilities such as garbage collection, goroutine scheduling, reflection, or general
-//     panic unwinding.
-//   - is not implemented by this compiler means the operation has a defined
-//     contract, but the compiler does not lower it yet.
-//   - is not supported by the selected eBPF target means the selected program
-//     type or target capability forbids the operation.
-//   - cannot be proven safe means static analysis cannot establish a bound,
-//     non-nil value, nonzero divisor, ownership rule, or termination condition.
-//
-// For example:
-//
-//	# example.org/filter
-//	./filter.go:18:14: map lookup result dereferenced without nil check (cannot be proven safe)
 package diag
 
 import (

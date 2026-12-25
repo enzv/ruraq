@@ -1,41 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Static BPF maps
-//
-// Package-level ruraq resource values become ELF map definitions. Their Go types
-// determine key and value layouts, while make capacities and resource kinds determine
-// map metadata. The compiler specializes map operations and rejects dynamic resource
-// identity or operations unsupported by the selected kernel map type.
-//
-// Persistent resources use native Go 1.27 maps, arrays, slices, and channels at
-// package scope. Capacity comes exclusively from Go syntax (make(..., N) or [N]T),
-// and the closed //ruraq:map directive allowlist {lru, percpu, queue, perf, bloom}
-// selects kernel map variants where Go syntax alone is ambiguous:
-//
-//   - map[K]V / map[K]*V: BPF_MAP_TYPE_HASH (with optional //ruraq:map lru,percpu)
-//   - [N]V: BPF_MAP_TYPE_ARRAY (with optional //ruraq:map percpu)
-//   - chan<- T: BPF_MAP_TYPE_RINGBUF; chan T: BPF_MAP_TYPE_QUEUE or //ruraq:map perf
-//   - make([]V, 0, N): BPF_MAP_TYPE_STACK (LIFO append/pop/peek idioms)
-//   - make(map[netip.Prefix]V, N): BPF_MAP_TYPE_LPM_TRIE (canonical prefix-walk loop)
-//   - //ruraq:map bloom + make(map[V]struct{}, N): BPF_MAP_TYPE_BLOOM_FILTER
-//   - [N]net.Interface / map[uint32]net.Interface: BPF_MAP_TYPE_DEVMAP / DEVMAP_HASH
-//   - [N]net.Conn / map[K]net.Conn: BPF_MAP_TYPE_SOCKMAP / SOCKHASH
-//   - [N]func(*Ctx) Ret: BPF_MAP_TYPE_PROG_ARRAY
-//   - [N]map[K]V / map[OK]map[K]V: BPF_MAP_TYPE_ARRAY_OF_MAPS / HASH_OF_MAPS
-//   - make(map[*ruraq.Task]V): BPF_MAP_TYPE_TASK_STORAGE
-//
-// Irreducible kernel primitives remain explicit in package ruraq: [ruraq.CPUMap],
-// [ruraq.XSKMap], and [ruraq.Arena].
-//
-// Implementation restriction: map iteration and len on persistent hash maps are not
-// supported in BPF.
-//
-//	var seen = make(map[uint32]uint64, 64)
-//
-//	func count(key uint32) {
-//		seen[key]++
-//	}
 package check
 
 import (

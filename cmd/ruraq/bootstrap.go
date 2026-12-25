@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Bootstrap and package loading
-//
-// Because zbpf.go lives in the same package as the BPF source declarations,
-// regenerating a package handles missing or stale embedded ELFs via a build-scoped
-// overlay: during package loading, ruraq-generated zbpf.go files are overlaid with
-// //go:embed directives stripped so existing declarations remain type-checkable
-// without requiring the embedded ELF to exist on disk.
-//
-// Generate once before referencing LoadBPF, BPFSpecs, or BPFObjects from non-test files
-// in the same package, and commit generated artifacts when distributing modules.
-// Unrelated generated files in the package are never overwritten or excluded.
 package main
 
 import (

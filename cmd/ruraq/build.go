@@ -33,7 +33,7 @@ type buildOptions struct {
 	patterns      []string
 }
 
-var buildCommandDoc = commandDoc{
+var buildCommandDoc = helpEntry{
 	Name:      "build",
 	UsageLine: "ruraq build [flags] [packages]",
 	Short:     "compile Go packages into BPF objects",

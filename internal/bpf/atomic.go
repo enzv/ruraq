@@ -1,30 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Atomic operations
-//
-// Atomic lowering preserves the Go operation's width and ordering constraints while
-// emitting the corresponding BPF atomic instruction.
-//
-// Package-level [atomic.Int32], [atomic.Uint32], [atomic.Int64], [atomic.Uint64], and
-// [atomic.Bool] values lower to .bss or .data storage. Their supported Load,
-// Store, Add, Swap, CompareAndSwap, And, and Or methods use native BPF
-// atomic instructions where required. Invocation-local atomic values remain supported
-// when their addresses and alignment are proven.
-//
-// # Spin locks in map values
-//
-// [sync.Mutex] fields lower to bpf_spin_lock only in [ruraq.HashMap] and addressable
-// [ruraq.Array] elements on program types that permit the helper. A map value can contain
-// at most one mutex. Check a map lookup before locking its value, lock one mutex at a
-// time, and release it on every return path. A deferred Unlock is supported. Ordinary
-// Go tests use the real [sync.Mutex] implementation.
-//
-// Implementation restriction: Linux restricts spin-lock fields to hash and array maps;
-// [ruraq.TaskStorage] values, per-CPU maps, LRU maps, queues, stacks, and ring buffers
-// do not support them. TracePoint, Kprobe, and PerfEvent programs cannot use the
-// helper, and helper, kfunc, map, or channel calls are rejected while holding a spin
-// lock.
 package bpf
 
 import (

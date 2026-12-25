@@ -1,42 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Introduction
+// Package internal orchestrates the Ruraq Go-to-eBPF compilation pipeline.
 //
-// This document is the specification for the ruraq Go-to-eBPF compiler. It defines the
-// accepted Go language subset, the target BPF instruction encoding and conformance
-// groups, the register and stack-frame model, pre-lowering safety proofs, the
-// relocatable ELF object format, and package-native Go interoperability.
+// Compilation proceeds through four sequential stages separated by package
+// boundaries enforced via golangci-lint depguard rules. Frontend loading in
+// ruraq.dev/internal/loader loads and type-checks Go packages, parses
+// //ruraq:* and //go:embed directives, folds static initializers, discovers
+// reachable functions, and lowers go/ssa into MIR. Static verification in
+// ruraq.dev/internal/check validates the supported Go subset, proves memory,
+// loop, recursion, ownership, and concurrency bounds, plans static BPF maps,
+// and enforces compiler budgets over MIR. Backend lowering in
+// ruraq.dev/internal/bpf allocates registers and stack frames and lowers MIR
+// into BPF instruction streams, and object emission in ruraq.dev/internal/obj
+// serializes relocatable 64-bit little-endian ELF objects, BTF/BTF.ext
+// metadata, CO-RE relocations, and ELF notes.
 //
-// ruraq loads and type-checks Go packages with the Go toolchain, constructs typed
-// Static Single Assignment (SSA) graphs, follows calls reachable from each recognized
-// entry function, proves safety and boundedness on reachable code, and emits
-// little-endian 64-bit BPF machine code. A package may contain ordinary userspace
-// code; only the reachable BPF call graph must fit the supported language subset.
-// Parse and type errors still fail compilation.
-//
-// # Notation and conventions
-//
-// Normative requirements are stated in declarative present tense. Restrictions imposed
-// by current compiler lowering, host platforms, or Linux verifier limits are marked
-// explicitly as implementation restrictions.
-//
-// Target integer widths follow RFC 9669 notation. Signed N-bit integers are written sN
-// and unsigned N-bit integers are written uN, where N is 8, 16, 32, or 64.
-// Architectural registers are written R0 through R10. Negative offsets relative to
-// the frame pointer R10 denote stack frame slots.
-//
-// Syntax and semantic rules are illustrated with code blocks. Comments mark accepted and
-// rejected forms:
-//
-//	func divideChecked(a, b uint32) uint32 {
-//		if b == 0 {
-//			return 0
-//		}
-//		return a / b // valid: divisor is proven nonzero on this path
-//	}
-//
-//	func divideUnchecked(a, b uint32) uint32 {
-//		return a / b // invalid: cannot be proven safe (divisor may be zero)
-//	}
+// This root internal package owns the program entry contract registry shared
+// across compilation and reference generation ([ProgramContracts]), resolves
+// hook bindings and kernel BTF references, and exposes the top-level build
+// entrypoints consumed by the public ruraq package and cmd/ruraq.
 package internal

@@ -20,13 +20,6 @@ import (
 	compiler "ruraq.dev/internal"
 )
 
-func TestMarkdownDocsCompile(t *testing.T) {
-	cmd := exec.Command("go", "run", "mkalldocs.go", "-check-markdown")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go run mkalldocs.go -check-markdown failed: %v\n%s", err, out)
-	}
-}
-
 func TestRunBuildWritesCiliumObject(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "hello.o")
 	var stdout, stderr bytes.Buffer

@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Calls and dispatch
-//
-// Call planning resolves reachable functions, static function values,
-// interfaces, methods, and generic instantiations before BPF code generation.
-// Finite target sets become direct calls with compiler-owned dispatch tags.
-// Dynamic dispatch and unsupported closure captures are rejected.
 package loader
 
 import (

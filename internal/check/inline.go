@@ -1,37 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Bounded recursion
-//
-// Unbounded recursion is rejected. A pure scalar recursive strongly connected component
-// is accepted when every synchronous entry call takes one integer argument, returns one
-// integer result, has no captures, and has a flow-sensitive integer range of at most 16
-// distinct values that each terminate within 64 recursive calls and 100,000 IR
-// evaluation steps.
-//
-//	func fact(n uint32) uint32 {
-//		if n <= 1 {
-//			return 1
-//		}
-//		return n * fact(n-1)
-//	}
-//
-//	func Compute(ctx *ruraq.XDP) ruraq.XDPAction {
-//		packet := ctx.Bytes()
-//		if len(packet) == 0 {
-//			return ruraq.XDPDrop
-//		}
-//		n := uint32(packet[0])
-//		if n > 12 {
-//			return ruraq.XDPDrop
-//		}
-//		_ = fact(n) // valid: domain [0..12] has 13 <= 16 values; lowered to finite dispatch
-//		return ruraq.XDPPass
-//	}
-//
-// Every value in the proven domain is evaluated at compile time under Go integer wrap
-// semantics, and lowering emits a direct dispatch over the exact results with zero
-// recursive BPF frames.
 package check
 
 import (

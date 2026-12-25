@@ -1,50 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-// # Instruction encoding
-//
-// ruraq targets the standard 64-bit little-endian BPF ISA defined by RFC 9669. Emitted
-// code uses 64-bit basic instructions and 128-bit wide instructions.
-//
-// A basic instruction occupies 64 bits. On a little-endian host, dst_reg occupies the
-// low four bits of byte 1 and src_reg occupies the high four bits.
-//
-// The 64 bits contain these fields:
-//
-//	class      bits 0..2   instruction class, 0x00 through 0x07
-//	specific   bits 3..7   class-specific operation, source, or size modifier
-//	dst_reg    bits 8..11  destination register number, 0 through 10
-//	src_reg    bits 12..15 source register number, 0 through 10, or LDDW modifier
-//	off        bits 16..31 signed byte offset for memory, jump, or address-space cast
-//	imm        bits 32..63 signed 32-bit immediate value
-//
-// A wide instruction appends a second 64-bit word immediately following a basic LDDW
-// (0x18) instruction for 128 bits total. Bits 64..95 are reserved (0) and bits
-// 96..127 hold next_imm. Wide instructions are used exclusively for 64-bit immediate
-// loads, map file descriptor pointer loads, and function pointer references.
-//
-// # Instruction classes and conformance groups
-//
-// Programs emitted by ruraq require the RFC 9669 conformance groups base32, base64,
-// divmul32, and divmul64. Programs using asynchronous workqueue items additionally
-// require atomic32 or atomic64 for compare-and-exchange state transitions.
-//
-// The instruction classes cover loads, stores, arithmetic, jumps, and 64-bit arithmetic:
-//
-//	BPF_LD     (0x00) emits wide LDDW instructions for immediates, map pointers,
-//	                   and function references.
-//	BPF_LDX    (0x01) loads register-indirect values of width B, H, W, or DW.
-//	BPF_ST     (0x02) stores immediate values.
-//	BPF_STX    (0x03) stores register values and supports atomic CMPXCHG.
-//	BPF_ALU    (0x04) emits 32-bit arithmetic and conversion operations. END may
-//	                   also operate on 16-bit or 64-bit values.
-//	BPF_JMP    (0x05) emits 64-bit comparisons, unconditional jumps, calls, and exits.
-//	BPF_JMP32  (0x06) emits 32-bit comparisons.
-//	BPF_ALU64  (0x07) emits 64-bit arithmetic and bitwise operations.
-//
-// Deprecated classic BPF packet-load instructions (LD_ABS, LD_IND) are never
-// emitted. Arena address-space casts emit the Linux-reserved instruction formed
-// from BPF_ALU64, BPF_MOV, and BPF_X, with offset = 1.
 package mir
 
 import (

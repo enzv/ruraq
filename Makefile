@@ -68,7 +68,8 @@ check: check-spdx
 	cd "$(srcdir)" && $(GO) mod tidy -diff
 	cd "$(srcdir)" && $(GO) generate ./examples/...
 	cd "$(srcdir)" && $(GO) generate ./cmd/ruraq
-	cd "$(srcdir)" && if git rev-parse --git-dir >/dev/null 2>&1; then git diff --exit-code -- cmd/ruraq/doc.go www/data/docs/spec.json www/data/docs/cli.json www/data/docs/examples.json; fi
+	cd "$(srcdir)" && $(GO) run www/gendoc.go
+	cd "$(srcdir)" && if git rev-parse --git-dir >/dev/null 2>&1; then git diff --exit-code -- cmd/ruraq/doc.go www/content/doc/cmd.md; fi
 	cd "$(srcdir)" && $(GO) vet ./...
 	cd "$(srcdir)" && $(GO) vet -vettool="$$($(GO) tool -n ruraq)" ./...
 
@@ -103,7 +104,7 @@ check-spdx:
 	done; \
 	test -f LICENSE; test -f LICENSE-GPL-2.0-only; \
 	test -f LICENSE-BSD-2-Clause; test -f LICENSE-CC-BY-4.0; \
-	test -z "$$(find www -type f -name '*.go' -print -quit)"
+	test -z "$$(find www -type f -name '*.go' -not -path 'www/gendoc.go' -print -quit)"
 
 deadcode:
 	cd "$(srcdir)" && GOWORK=off $(GO) run $(DEADCODE_TOOL) -filter='^ruraq[.]dev(/|$$)' ./...
@@ -392,6 +393,7 @@ stage-evidence:
 site: stage-evidence
 	cd "$(srcdir)" && $(GO) generate ./examples/...
 	cd "$(srcdir)" && $(GO) generate ./cmd/ruraq
+	cd "$(srcdir)" && $(GO) run www/gendoc.go
 	HUGO_PARAMS_KERNELVERSIONS="$(KERNEL_VERSIONS)" \
 	HUGO_PARAMS_KERNELEXPERIMENTALVERSIONS="$(KERNEL_EXPERIMENTAL_VERSIONS)" \
 	$(HUGO) --source www $(if $(wildcard .git),--enableGitInfo,)
