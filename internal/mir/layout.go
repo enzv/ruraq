@@ -8,69 +8,40 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
+
+	"github.com/cilium/ebpf"
 
 	"ruraq.dev/internal/obj"
 )
 
-// HasHostLayout reports whether st directly declares a structs.HostLayout
-// marker field (including type aliases and defined wrapper structs whose
-// underlying struct has a single unexported blank structs.hostLayout field).
-func HasHostLayout(st *types.Struct) bool { return obj.HasHostLayout(st) }
-
-// IsHostLayoutMarkerType reports whether typ is structs.HostLayout or a
-// defined/aliased wrapper struct containing a single unexported blank
-// structs.hostLayout field.
-func IsHostLayoutMarkerType(typ types.Type) bool { return obj.IsHostLayoutMarkerType(typ) }
-
-// IsZeroSizedMarkerField reports whether a struct field is a zero-sized marker
-// such as structs.HostLayout, [0]func(), [0]T, or struct{} that should be
-// omitted from BTF_KIND_STRUCT member tables while preserving member offsets.
-func IsZeroSizedMarkerField(typ types.Type, sizes types.Sizes) bool {
-	return obj.IsZeroSizedMarkerField(typ, sizes)
+func HasHostLayout(st *types.Struct) bool      { return obj.HasHostLayout(st) }
+func IsHostLayoutMarkerType(t types.Type) bool { return obj.IsHostLayoutMarkerType(t) }
+func IsZeroSizedMarkerField(t types.Type, s types.Sizes) bool {
+	return obj.IsZeroSizedMarkerField(t, s)
 }
+func TypeSizeof(t types.Type, s types.Sizes) int64          { return obj.TypeSizeof(t, s) }
+func StructOffsets(st *types.Struct, s types.Sizes) []int64 { return obj.StructOffsets(st, s) }
+func ValidateHostLayoutBoundary(t types.Type) error         { return obj.ValidateHostLayoutBoundary(t) }
 
-// TypeSizeof returns the byte size of typ, applying C-ABI zero-tail sizing
-// when typ is a struct with a direct structs.HostLayout marker (zero-sized
-// trailing fields contribute alignment without adding a synthetic 1-byte tail).
-func TypeSizeof(typ types.Type, sizes types.Sizes) int64 { return obj.TypeSizeof(typ, sizes) }
-
-// StructOffsets computes field byte offsets for st, matching TypeSizeof for
-// structs.HostLayout types and delegating to sizes.Offsetsof otherwise.
-func StructOffsets(st *types.Struct, sizes types.Sizes) []int64 {
-	return obj.StructOffsets(st, sizes)
-}
-
-// ValidateHostLayoutBoundary recursively rejects any Go runtime descriptor
-// (*T, unsafe.Pointer, string, []T, map, func, interface, chan) inside a
-// structs.HostLayout struct crossing a kernel boundary (BPF map key/value,
-// ringbuf event, or zero-copy packet cast).
-func ValidateHostLayoutBoundary(typ types.Type) error {
-	return obj.ValidateHostLayoutBoundary(typ)
-}
-
-// StructFields returns the ordered field slice of structure.
-func StructFields(structure *types.Struct) []*types.Var {
-	fields := make([]*types.Var, structure.NumFields())
-	for index := range fields {
-		fields[index] = structure.Field(index)
+func StructFields(st *types.Struct) []*types.Var {
+	out := make([]*types.Var, st.NumFields())
+	for i := range out {
+		out[i] = st.Field(i)
 	}
-	return fields
+	return out
 }
 
-// SameHydratedPkg reports whether two type packages represent the same Go package path.
 func SameHydratedPkg(a, b *types.Package) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return a.Path() == b.Path()
+	return a == b || (a != nil && b != nil && a.Path() == b.Path())
 }
 
-// SameHydratedType reports whether a and b are structurally identical Go types,
-// accounting for hydrated stdlib types from separate type-checker instances.
+func sameElem[T interface{ Elem() types.Type }](a T, b types.Type, eq func(types.Type, types.Type) bool) bool {
+	tb, ok := b.(T)
+	return ok && eq(a.Elem(), tb.Elem())
+}
+
 func SameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
 	if a == b {
 		return true
@@ -82,95 +53,60 @@ func SameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
 	if types.Identical(a, b) {
 		return true
 	}
-	key := [2]types.Type{a, b}
-	if seen[key] {
+	k := [2]types.Type{a, b}
+	if seen[k] {
 		return true
 	}
-	seen[key] = true
+	seen[k] = true
+	eq := func(x, y types.Type) bool { return SameHydratedType(x, y, seen) }
+	all := func(n int, f func(int) bool) bool {
+		for i := range n {
+			if !f(i) {
+				return false
+			}
+		}
+		return true
+	}
 	switch ta := a.(type) {
 	case *types.Named:
 		tb, ok := b.(*types.Named)
-		if !ok || ta.Obj() == nil || tb.Obj() == nil {
+		if !ok || ta.Obj() == nil || tb.Obj() == nil || ta.Obj().Name() != tb.Obj().Name() || !SameHydratedPkg(ta.Obj().Pkg(), tb.Obj().Pkg()) {
 			return false
 		}
-		if ta.Obj().Name() != tb.Obj().Name() || !SameHydratedPkg(ta.Obj().Pkg(), tb.Obj().Pkg()) {
-			return false
-		}
-		argsA, argsB := ta.TypeArgs(), tb.TypeArgs()
-		if argsA.Len() != argsB.Len() {
-			return false
-		}
-		for i := range argsA.Len() {
-			if !SameHydratedType(argsA.At(i), argsB.At(i), seen) {
-				return false
-			}
-		}
-		return SameHydratedType(ta.Underlying(), tb.Underlying(), seen)
+		aa, ab := ta.TypeArgs(), tb.TypeArgs()
+		return aa.Len() == ab.Len() && all(aa.Len(), func(i int) bool { return eq(aa.At(i), ab.At(i)) }) && eq(ta.Underlying(), tb.Underlying())
 	case *types.Pointer:
-		tb, ok := b.(*types.Pointer)
-		return ok && SameHydratedType(ta.Elem(), tb.Elem(), seen)
+		return sameElem(ta, b, eq)
 	case *types.Slice:
-		tb, ok := b.(*types.Slice)
-		return ok && SameHydratedType(ta.Elem(), tb.Elem(), seen)
+		return sameElem(ta, b, eq)
 	case *types.Array:
 		tb, ok := b.(*types.Array)
-		return ok && ta.Len() == tb.Len() && SameHydratedType(ta.Elem(), tb.Elem(), seen)
+		return ok && ta.Len() == tb.Len() && eq(ta.Elem(), tb.Elem())
 	case *types.Map:
 		tb, ok := b.(*types.Map)
-		return ok && SameHydratedType(ta.Key(), tb.Key(), seen) && SameHydratedType(ta.Elem(), tb.Elem(), seen)
+		return ok && eq(ta.Key(), tb.Key()) && eq(ta.Elem(), tb.Elem())
 	case *types.Chan:
 		tb, ok := b.(*types.Chan)
-		return ok && ta.Dir() == tb.Dir() && SameHydratedType(ta.Elem(), tb.Elem(), seen)
+		return ok && ta.Dir() == tb.Dir() && eq(ta.Elem(), tb.Elem())
 	case *types.Tuple:
 		tb, ok := b.(*types.Tuple)
-		if !ok || ta.Len() != tb.Len() {
-			return false
-		}
-		for i := range ta.Len() {
-			if !SameHydratedType(ta.At(i).Type(), tb.At(i).Type(), seen) {
-				return false
-			}
-		}
-		return true
+		return ok && ta.Len() == tb.Len() && all(ta.Len(), func(i int) bool { return eq(ta.At(i).Type(), tb.At(i).Type()) })
 	case *types.Signature:
 		tb, ok := b.(*types.Signature)
-		if !ok || ta.Variadic() != tb.Variadic() {
-			return false
-		}
-		if (ta.Recv() == nil) != (tb.Recv() == nil) {
-			return false
-		}
-		if ta.Recv() != nil && !SameHydratedType(ta.Recv().Type(), tb.Recv().Type(), seen) {
-			return false
-		}
-		return SameHydratedType(ta.Params(), tb.Params(), seen) && SameHydratedType(ta.Results(), tb.Results(), seen)
+		return ok && ta.Variadic() == tb.Variadic() && (ta.Recv() == nil) == (tb.Recv() == nil) &&
+			(ta.Recv() == nil || eq(ta.Recv().Type(), tb.Recv().Type())) && eq(ta.Params(), tb.Params()) && eq(ta.Results(), tb.Results())
 	case *types.Struct:
 		tb, ok := b.(*types.Struct)
-		if !ok || ta.NumFields() != tb.NumFields() {
-			return false
-		}
-		for i := range ta.NumFields() {
+		return ok && ta.NumFields() == tb.NumFields() && all(ta.NumFields(), func(i int) bool {
 			fa, fb := ta.Field(i), tb.Field(i)
-			if fa.Name() != fb.Name() || fa.Embedded() != fb.Embedded() || ta.Tag(i) != tb.Tag(i) {
-				return false
-			}
-			if !SameHydratedType(fa.Type(), fb.Type(), seen) {
-				return false
-			}
-		}
-		return true
+			return fa.Name() == fb.Name() && fa.Embedded() == fb.Embedded() && ta.Tag(i) == tb.Tag(i) && eq(fa.Type(), fb.Type())
+		})
 	case *types.Interface:
 		tb, ok := b.(*types.Interface)
-		if !ok || ta.NumMethods() != tb.NumMethods() {
-			return false
-		}
-		for i := range ta.NumMethods() {
+		return ok && ta.NumMethods() == tb.NumMethods() && all(ta.NumMethods(), func(i int) bool {
 			ma, mb := ta.Method(i), tb.Method(i)
-			if ma.Name() != mb.Name() || !SameHydratedType(ma.Type(), mb.Type(), seen) {
-				return false
-			}
-		}
-		return true
+			return ma.Name() == mb.Name() && eq(ma.Type(), mb.Type())
+		})
 	case *types.TypeParam:
 		tb, ok := b.(*types.TypeParam)
 		return ok && ta.Index() == tb.Index()
@@ -178,275 +114,155 @@ func SameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
 	return false
 }
 
-// SameType reports whether left and right denote the same Go type.
-func SameType(left, right types.Type) bool {
-	if left == nil || right == nil {
-		return left == nil && right == nil
+func SameType(l, r types.Type) bool {
+	if l == nil || r == nil {
+		return l == r
 	}
-	return types.Identical(left, right) || SameHydratedType(left, right, make(map[[2]types.Type]bool))
+	return types.Identical(l, r) || SameHydratedType(l, r, map[[2]types.Type]bool{})
 }
 
-// TypeContainsTypeParam reports whether typ references any uninstantiated type parameter.
 func TypeContainsTypeParam(typ types.Type, seen map[types.Type]bool) bool {
 	if typ == nil || seen[typ] {
 		return false
 	}
 	seen[typ] = true
-	switch typ := types.Unalias(typ).(type) {
+	has := func(t types.Type) bool { return TypeContainsTypeParam(t, seen) }
+	anyOf := func(n int, f func(int) types.Type) bool {
+		for i := range n {
+			if has(f(i)) {
+				return true
+			}
+		}
+		return false
+	}
+	switch t := types.Unalias(typ).(type) {
 	case *types.TypeParam:
 		return true
 	case *types.Named:
-		for index := range typ.TypeArgs().Len() {
-			if TypeContainsTypeParam(typ.TypeArgs().At(index), seen) {
-				return true
-			}
-		}
-		return TypeContainsTypeParam(typ.Underlying(), seen)
-	case *types.Pointer:
-		return TypeContainsTypeParam(typ.Elem(), seen)
-	case *types.Array:
-		return TypeContainsTypeParam(typ.Elem(), seen)
-	case *types.Slice:
-		return TypeContainsTypeParam(typ.Elem(), seen)
+		return anyOf(t.TypeArgs().Len(), t.TypeArgs().At) || has(t.Underlying())
 	case *types.Map:
-		return TypeContainsTypeParam(typ.Key(), seen) || TypeContainsTypeParam(typ.Elem(), seen)
-	case *types.Chan:
-		return TypeContainsTypeParam(typ.Elem(), seen)
+		return has(t.Key()) || has(t.Elem())
+	case interface{ Elem() types.Type }:
+		return has(t.Elem())
 	case *types.Struct:
-		for index := range typ.NumFields() {
-			if TypeContainsTypeParam(typ.Field(index).Type(), seen) {
-				return true
-			}
-		}
+		return anyOf(t.NumFields(), func(i int) types.Type { return t.Field(i).Type() })
 	case *types.Tuple:
-		for index := range typ.Len() {
-			if TypeContainsTypeParam(typ.At(index).Type(), seen) {
-				return true
-			}
-		}
+		return anyOf(t.Len(), func(i int) types.Type { return t.At(i).Type() })
 	case *types.Signature:
-		return typ.Recv() != nil && TypeContainsTypeParam(typ.Recv().Type(), seen) ||
-			TypeContainsTypeParam(typ.Params(), seen) || TypeContainsTypeParam(typ.Results(), seen)
+		return t.Recv() != nil && has(t.Recv().Type()) || has(t.Params()) || has(t.Results())
 	case *types.Interface:
-		for index := range typ.NumMethods() {
-			if TypeContainsTypeParam(typ.Method(index).Type(), seen) {
-				return true
-			}
-		}
-		for index := range typ.NumEmbeddeds() {
-			if TypeContainsTypeParam(typ.EmbeddedType(index), seen) {
-				return true
-			}
-		}
+		return anyOf(t.NumMethods(), func(i int) types.Type { return t.Method(i).Type() }) || anyOf(t.NumEmbeddeds(), t.EmbeddedType)
 	}
 	return false
 }
 
-// IsBool reports whether typ has a boolean underlying type.
-func IsBool(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Info()&types.IsBoolean != 0
+func basicOf(t types.Type) (*types.Basic, bool) { return underlyingOf[*types.Basic](t) }
+func hasBasicInfo(t types.Type, m types.BasicInfo) bool {
+	b, ok := basicOf(t)
+	return ok && b.Info()&m != 0
 }
-
-// IsInteger reports whether typ has an integer underlying type (excluding unsafe.Pointer).
-func IsInteger(typ types.Type) bool {
-	if typ == nil {
-		return false
+func underlyingOf[T types.Type](t types.Type) (z T, ok bool) {
+	if t != nil {
+		z, ok = types.Unalias(t).Underlying().(T)
 	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Info()&types.IsInteger != 0
+	return
 }
-
-// IsFloat reports whether typ has a floating-point underlying type.
-func IsFloat(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Info()&types.IsFloat != 0
-}
-
-// IsComplex reports whether typ has a complex underlying type.
-func IsComplex(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Info()&types.IsComplex != 0
-}
-
-// IsScalar reports whether typ is a boolean, integer, or floating-point type.
-func IsScalar(typ types.Type) bool {
-	return IsBool(typ) || IsInteger(typ) || IsFloat(typ)
-}
-
-// IsStringType reports whether typ is a string type.
-func IsStringType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && (basic.Kind() == types.String || basic.Kind() == types.UntypedString)
-}
-
-// IsErrorType reports whether typ is the predeclared Go error interface.
-func IsErrorType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	errObj := types.Universe.Lookup("error")
-	if errObj == nil {
-		return false
-	}
-	return types.Identical(types.Unalias(typ), errObj.Type())
-}
-
-// IsInterfaceType reports whether typ has an interface underlying type.
-func IsInterfaceType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	_, ok := types.Unalias(typ).Underlying().(*types.Interface)
-	return ok
-}
-
-// IsSliceType reports whether typ has a slice underlying type.
-func IsSliceType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	_, ok := types.Unalias(typ).Underlying().(*types.Slice)
-	return ok
-}
-
-// IsPointerType reports whether typ has a pointer underlying type.
-func IsPointerType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	_, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	return ok
-}
-
-// IsUnsafePointerType reports whether typ is unsafe.Pointer.
-func IsUnsafePointerType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Kind() == types.UnsafePointer
-}
-
-// IsChannelType reports whether typ has a channel underlying type.
-func IsChannelType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	_, ok := types.Unalias(typ).Underlying().(*types.Chan)
-	return ok
-}
-
-// IsMapParameterType reports whether typ has a map underlying type.
-func IsMapParameterType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	_, ok := types.Unalias(typ).Underlying().(*types.Map)
-	return ok
-}
-
-// IsNetipType reports whether typ is net/netip.Addr, AddrPort, or Prefix.
-func IsNetipType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "net/netip" {
-		return false
-	}
-	switch named.Obj().Name() {
-	case "Addr", "AddrPort", "Prefix":
-		return true
-	default:
-		return false
-	}
-}
-
-// IsMemoryType reports whether typ is a fixed-size value type that can be stored
-// directly in BPF memory (scalars, complex, error, netip, and arrays/structs thereof).
-func IsMemoryType(typ types.Type) bool {
-	if IsScalar(typ) || IsComplex(typ) || IsErrorType(typ) || IsNetipType(typ) {
-		return true
-	}
-	if typ == nil {
-		return false
-	}
-	switch typ := types.Unalias(typ).Underlying().(type) {
-	case *types.Array:
-		if typ.Len() == 0 {
-			return true
+func namedObj(t types.Type) (*types.TypeName, bool) {
+	if t != nil {
+		if n, ok := types.Unalias(t).(*types.Named); ok && n.Obj() != nil && n.Obj().Pkg() != nil {
+			return n.Obj(), true
 		}
-		return IsMemoryType(typ.Elem())
+	}
+	return nil, false
+}
+
+func IsBool(t types.Type) bool    { return hasBasicInfo(t, types.IsBoolean) }
+func IsInteger(t types.Type) bool { return hasBasicInfo(t, types.IsInteger) }
+func IsFloat(t types.Type) bool   { return hasBasicInfo(t, types.IsFloat) }
+func IsComplex(t types.Type) bool { return hasBasicInfo(t, types.IsComplex) }
+func IsScalar(t types.Type) bool {
+	return hasBasicInfo(t, types.IsBoolean|types.IsInteger|types.IsFloat)
+}
+func IsStringType(t types.Type) bool {
+	b, ok := basicOf(t)
+	return ok && (b.Kind() == types.String || b.Kind() == types.UntypedString)
+}
+func IsErrorType(t types.Type) bool {
+	e := types.Universe.Lookup("error")
+	return t != nil && e != nil && types.Identical(types.Unalias(t), e.Type())
+}
+func IsInterfaceType(t types.Type) bool    { _, ok := underlyingOf[*types.Interface](t); return ok }
+func IsSliceType(t types.Type) bool        { _, ok := underlyingOf[*types.Slice](t); return ok }
+func IsPointerType(t types.Type) bool      { _, ok := underlyingOf[*types.Pointer](t); return ok }
+func IsChannelType(t types.Type) bool      { _, ok := underlyingOf[*types.Chan](t); return ok }
+func IsMapParameterType(t types.Type) bool { _, ok := underlyingOf[*types.Map](t); return ok }
+func IsUnsafePointerType(t types.Type) bool {
+	b, ok := basicOf(t)
+	return ok && b.Kind() == types.UnsafePointer
+}
+func IsNetipType(t types.Type) bool {
+	o, ok := namedObj(t)
+	return ok && o.Pkg().Path() == "net/netip" && (o.Name() == "Addr" || o.Name() == "AddrPort" || o.Name() == "Prefix")
+}
+
+func IsMemoryType(t types.Type) bool {
+	if IsScalar(t) || IsComplex(t) || IsErrorType(t) || IsNetipType(t) {
+		return true
+	}
+	if t == nil {
+		return false
+	}
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Array:
+		return u.Len() == 0 || IsMemoryType(u.Elem())
 	case *types.Struct:
-		for index := range typ.NumFields() {
-			if !IsMemoryType(typ.Field(index).Type()) {
+		for i := range u.NumFields() {
+			if !IsMemoryType(u.Field(i).Type()) {
 				return false
 			}
 		}
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-// IsAggregateType reports whether typ is a fixed aggregate (array, struct, complex, or netip).
-func IsAggregateType(typ types.Type) bool {
-	if IsNetipType(typ) {
+func IsAggregateType(t types.Type) bool {
+	if IsNetipType(t) || IsComplex(t) {
 		return true
 	}
-	if typ == nil {
+	if t == nil {
 		return false
 	}
-	switch underlying := types.Unalias(typ).Underlying().(type) {
+	switch types.Unalias(t).Underlying().(type) {
 	case *types.Array, *types.Struct:
-		return IsMemoryType(typ)
-	case *types.Basic:
-		return underlying.Info()&types.IsComplex != 0
-	default:
-		return false
+		return IsMemoryType(t)
 	}
+	return false
 }
 
-// IsLocalAllocStructType reports whether typ is a supported local allocation type.
-func IsLocalAllocStructType(typ types.Type) bool {
-	return isLocalAllocStructTypeSeen(typ, make(map[types.Type]bool))
+func IsLocalAllocStructType(t types.Type) bool {
+	return isLocalAllocStructTypeSeen(t, map[types.Type]bool{})
 }
 
-func isLocalAllocStructTypeSeen(typ types.Type, seen map[types.Type]bool) bool {
-	if typ == nil {
+func isLocalAllocStructTypeSeen(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
 		return false
 	}
-	typ = types.Unalias(typ)
-	if seen[typ] {
+	t = types.Unalias(t)
+	if seen[t] {
 		return true
 	}
-	seen[typ] = true
-	defer delete(seen, typ)
-	if IsMemoryType(typ) || IsStringType(typ) || IsErrorType(typ) {
+	seen[t] = true
+	defer delete(seen, t)
+	if IsMemoryType(t) || IsStringType(t) || IsErrorType(t) {
 		return true
 	}
-	switch u := typ.Underlying().(type) {
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return u.Len() == 0 || isLocalAllocStructTypeSeen(u.Elem(), seen)
 	case *types.Slice:
 		return isLocalAllocStructTypeSeen(u.Elem(), seen)
 	case *types.Pointer:
-		return isLocalAllocStructTypeSeen(u.Elem(), seen)
-	case *types.Array:
-		if u.Len() == 0 {
-			return true
-		}
 		return isLocalAllocStructTypeSeen(u.Elem(), seen)
 	case *types.Interface:
 		return u.NumMethods() == 0
@@ -457,169 +273,379 @@ func isLocalAllocStructTypeSeen(typ types.Type, seen map[types.Type]bool) bool {
 			}
 		}
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-// IsContextType reports whether typ is *<packagePath>.<name>.
-func IsContextType(typ types.Type, packagePath, name string) bool {
-	if typ == nil {
-		return false
-	}
-	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
+func IsContextType(t types.Type, pkg, name string) bool { return IsNamedPointerType(t, pkg, name) }
+func IsNamedPointerType(t types.Type, pkg, name string) bool {
+	p, ok := underlyingOf[*types.Pointer](t)
 	if !ok {
 		return false
 	}
-	marker, ok := types.Unalias(pointer.Elem()).(*types.Named)
-	return ok && marker.Obj().Name() == name && marker.Obj().Pkg() != nil && marker.Obj().Pkg().Path() == packagePath
+	o, ok := namedObj(p.Elem())
+	return ok && o.Pkg().Path() == pkg && o.Name() == name
+}
+func IsKernelSocketPointerType(t types.Type, pkg string) bool {
+	return (pkg != "" && IsNamedPointerType(t, pkg, "kernelSocket")) ||
+		IsNamedPointerType(t, "net", "UDPConn") || IsNamedPointerType(t, "net", "conn")
+}
+func IsIOReaderAtType(t types.Type) bool {
+	o, ok := namedObj(t)
+	return ok && o.Pkg().Path() == "io" && o.Name() == "ReaderAt"
 }
 
-// IsNamedPointerType reports whether typ is *<packagePath>.<name>.
-func IsNamedPointerType(typ types.Type, packagePath, name string) bool {
-	if typ == nil {
-		return false
-	}
-	ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	if !ok {
-		return false
-	}
-	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == name
-}
-
-// IsKernelSocketPointerType reports whether typ is a supported kernel socket
-// pointer (*net.UDPConn, *net.conn, or *<packagePath>.kernelSocket).
-func IsKernelSocketPointerType(typ types.Type, packagePath string) bool {
-	if typ == nil {
-		return false
-	}
-	if packagePath != "" && IsNamedPointerType(typ, packagePath, "kernelSocket") {
-		return true
-	}
-	ptr, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	if !ok {
-		return false
-	}
-	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == "net" && (named.Obj().Name() == "UDPConn" || named.Obj().Name() == "conn")
-}
-
-// IsIOReaderAtType reports whether typ is the standard io.ReaderAt interface.
-func IsIOReaderAtType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == "io" && named.Obj().Name() == "ReaderAt"
-}
-
-// IsSpecializableIOInterfaceType reports whether typ is a single-method
-// interface structurally matching io.ReaderAt (ReadAt([]byte, int64) (int, error))
-// or io.Writer (Write([]byte) (int, error)), regardless of package origin.
-func IsSpecializableIOInterfaceType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	iface, ok := types.Unalias(typ).Underlying().(*types.Interface)
+func IsSpecializableIOInterfaceType(t types.Type) bool {
+	iface, ok := underlyingOf[*types.Interface](t)
 	if !ok || iface.NumMethods() != 1 {
 		return false
 	}
 	m := iface.Method(0)
 	sig, ok := m.Type().(*types.Signature)
-	if !ok || sig.Variadic() || sig.Results().Len() != 2 {
-		return false
-	}
-	if !types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Int]) ||
+	if !ok || sig.Variadic() || sig.Results().Len() != 2 ||
+		!types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Int]) ||
 		!IsErrorType(sig.Results().At(1).Type()) {
 		return false
 	}
-	switch m.Name() {
-	case "Write":
-		if sig.Params().Len() != 1 {
-			return false
-		}
-		sl, ok := types.Unalias(sig.Params().At(0).Type()).Underlying().(*types.Slice)
-		return ok && types.Identical(types.Unalias(sl.Elem()), types.Typ[types.Byte])
-	case "ReadAt":
-		if sig.Params().Len() != 2 {
-			return false
-		}
-		sl, ok := types.Unalias(sig.Params().At(0).Type()).Underlying().(*types.Slice)
-		return ok && types.Identical(types.Unalias(sl.Elem()), types.Typ[types.Byte]) &&
-			types.Identical(types.Unalias(sig.Params().At(1).Type()), types.Typ[types.Int64])
-	default:
+	p := sig.Params()
+	if p.Len() == 0 {
 		return false
 	}
+	sl, ok := underlyingOf[*types.Slice](p.At(0).Type())
+	if !ok || !types.Identical(types.Unalias(sl.Elem()), types.Typ[types.Byte]) {
+		return false
+	}
+	return (m.Name() == "Write" && p.Len() == 1) ||
+		(m.Name() == "ReadAt" && p.Len() == 2 && types.Identical(types.Unalias(p.At(1).Type()), types.Typ[types.Int64]))
 }
 
-// SupportedInterfaceConcreteValue reports whether typ can be held as a concrete
-// value in a statically specialized interface.
-func SupportedInterfaceConcreteValue(typ types.Type) bool {
-	if IsScalar(typ) {
+func SupportedInterfaceConcreteValue(t types.Type) bool {
+	if IsScalar(t) {
 		return true
 	}
-	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	return ok && (IsMemoryType(pointer.Elem()) || IsKernelSocketPointerType(typ, ""))
+	p, ok := underlyingOf[*types.Pointer](t)
+	return ok && (IsMemoryType(p.Elem()) || IsKernelSocketPointerType(t, ""))
 }
 
-// IdenticalMethodSignature reports whether actual has the same parameter and
-// result types (and variadic flag) as interfaceMethod.
-func IdenticalMethodSignature(actual, interfaceMethod *types.Signature) bool {
-	if actual == nil || interfaceMethod == nil || actual.Variadic() != interfaceMethod.Variadic() ||
-		actual.Params().Len() != interfaceMethod.Params().Len() || actual.Results().Len() != interfaceMethod.Results().Len() {
+func IdenticalMethodSignature(a, b *types.Signature) bool {
+	if a == nil || b == nil || a.Variadic() != b.Variadic() || a.Params().Len() != b.Params().Len() || a.Results().Len() != b.Results().Len() {
 		return false
 	}
-	for index := range actual.Params().Len() {
-		if !types.Identical(types.Unalias(actual.Params().At(index).Type()), types.Unalias(interfaceMethod.Params().At(index).Type())) {
-			return false
+	eqT := func(x, y *types.Tuple) bool {
+		for i := range x.Len() {
+			if !types.Identical(types.Unalias(x.At(i).Type()), types.Unalias(y.At(i).Type())) {
+				return false
+			}
+		}
+		return true
+	}
+	return eqT(a.Params(), b.Params()) && eqT(a.Results(), b.Results())
+}
+
+func ContainsIdenticalType(seen []types.Type, t types.Type) bool {
+	u := types.Unalias(t)
+	return slices.ContainsFunc(seen, func(s types.Type) bool { return types.Identical(types.Unalias(s), u) })
+}
+
+func IdenticalFunctionTypes(l, r types.Type) bool {
+	ls, lok := underlyingOf[*types.Signature](l)
+	rs, rok := underlyingOf[*types.Signature](r)
+	return lok && rok && types.Identical(ls, rs)
+}
+
+type (
+	MapSyntaxKind uint8
+	MapFlagMask   uint8
+	MapTraitMask  uint16
+)
+
+// MapSpec declaratively describes one ruraq-supported BPF map type.
+type MapSpec struct {
+	GoSyntax     MapSyntaxKind
+	NamedType    string
+	Directive    MapFlagMask
+	KernelKind   ebpf.MapType
+	DefaultFlags uint32
+	Traits       MapTraitMask
+}
+
+const (
+	GoMap MapSyntaxKind = iota + 1
+	GoArray
+	GoChan
+	GoStackSlice
+	NamedRuraq
+)
+
+const (
+	MapFlagLRU MapFlagMask = 1 << iota
+	MapFlagPerCPU
+	MapFlagQueue
+	MapFlagPerf
+	MapFlagBloom
+	MapFlagPin
+)
+
+const (
+	MapTraitKeyless MapTraitMask = 1 << iota
+	MapTraitFixedU32Key
+	MapTraitOmitBTFKey
+	MapTraitOmitBTFVal
+	MapTraitOmitMaxEntries
+	MapTraitAllowKptr
+	MapTraitAllowDelete
+	MapTraitNoCap
+)
+
+const (
+	BPFFlagNoPrealloc uint32 = 1 << 0
+	BPFFlagMMapable   uint32 = 1 << 10
+)
+
+func (m MapFlagMask) Has(f MapFlagMask) bool   { return m&f == f }
+func (m MapTraitMask) Has(f MapTraitMask) bool { return m&f == f }
+
+var mapSpecs = func() []MapSpec {
+	const (
+		kl, u32, ok, ov = MapTraitKeyless, MapTraitFixedU32Key, MapTraitOmitBTFKey, MapTraitOmitBTFVal
+		om, kp, dl, nc  = MapTraitOmitMaxEntries, MapTraitAllowKptr, MapTraitAllowDelete, MapTraitNoCap
+		lru, pc, qu     = MapFlagLRU, MapFlagPerCPU, MapFlagQueue
+		pf, bl          = MapFlagPerf, MapFlagBloom
+		np, mm          = BPFFlagNoPrealloc, BPFFlagMMapable
+	)
+	return []MapSpec{
+		{GoMap, "", 0, ebpf.Hash, 0, kp | dl},
+		{GoMap, "", pc, ebpf.PerCPUHash, 0, dl},
+		{GoMap, "", lru, ebpf.LRUHash, 0, dl},
+		{GoMap, "", lru | pc, ebpf.LRUCPUHash, 0, dl},
+		{GoMap, "", bl, ebpf.BloomFilter, 0, kl | ok},
+		{GoMap, "", 0, ebpf.LPMTrie, np, dl},
+		{GoMap, "", 0, ebpf.DevMapHash, 0, u32},
+		{GoMap, "", 0, ebpf.SockHash, 0, 0},
+		{GoMap, "", 0, ebpf.HashOfMaps, 0, ov},
+		{GoMap, "", 0, ebpf.TaskStorage, np, om | nc},
+		{GoArray, "", 0, ebpf.Array, 0, u32 | kp | nc},
+		{GoArray, "", pc, ebpf.PerCPUArray, 0, u32 | nc},
+		{GoArray, "", 0, ebpf.DevMap, 0, u32 | nc},
+		{GoArray, "", 0, ebpf.SockMap, 0, u32 | nc},
+		{GoArray, "", 0, ebpf.ProgramArray, 0, u32 | nc},
+		{GoArray, "", 0, ebpf.ArrayOfMaps, 0, u32 | ov | nc},
+		{GoChan, "", 0, ebpf.RingBuf, 0, kl | ok | ov},
+		{GoChan, "", qu, ebpf.Queue, 0, kl | ok},
+		{GoChan, "", pf, ebpf.PerfEventArray, 0, u32},
+		{GoStackSlice, "", 0, ebpf.Stack, 0, kl | ok},
+		{NamedRuraq, "CPUMap", 0, ebpf.CPUMap, 0, u32},
+		{NamedRuraq, "XSKMap", 0, ebpf.XSKMap, 0, u32},
+		{NamedRuraq, "Arena", 0, ebpf.Arena, mm, ok | ov},
+	}
+}()
+
+// MapSpecs returns a copy of the declarative table of all supported BPF map types.
+func MapSpecs() []MapSpec { return slices.Clone(mapSpecs) }
+
+// LookupMapSpec returns the declarative MapSpec for kernel map kind.
+func LookupMapSpec(kind ebpf.MapType) (MapSpec, bool) {
+	for _, s := range mapSpecs {
+		if s.KernelKind == kind {
+			return s, true
 		}
 	}
-	for index := range actual.Results().Len() {
-		if !types.Identical(types.Unalias(actual.Results().At(index).Type()), types.Unalias(interfaceMethod.Results().At(index).Type())) {
-			return false
+	return MapSpec{}, false
+}
+
+// ResolveMapSpec resolves a MapSpec from Go syntax kind, named ruraq type, and directive flags.
+func ResolveMapSpec(syntax MapSyntaxKind, named string, flags MapFlagMask) (MapSpec, bool) {
+	v := flags &^ MapFlagPin
+	for _, s := range mapSpecs {
+		if s.GoSyntax == syntax && s.NamedType == named && s.Directive == v {
+			return s, true
 		}
 	}
+	return MapSpec{}, false
+}
+
+type FrozenReloc struct {
+	AtOffset     int64
+	TargetSec    string
+	TargetOffset int64
+}
+
+type StaticKV struct {
+	Key []byte
+	Val []byte
+}
+
+type FrozenSym struct {
+	Section     string
+	Offset      int64
+	Size        int64
+	Align       int64
+	ElemCount   int64
+	LoadTimeVar bool
+	Relocs      []FrozenReloc
+	StaticTable []StaticKV
+}
+
+// Image holds the relocation-aware static .rodata/.data/.bss memory image for a module.
+type Image struct {
+	Rodata, Data []byte
+	BSSSize      int64
+	RodataAlign  int
+	DataAlign    int
+	BSSAlign     int
+	Frozen       map[*Global]FrozenSym
+	Variables    map[string][]obj.DataVariable
+	rodataDedup  map[RodataKey]int64
+}
+
+// NewImage allocates an empty static data Image.
+func NewImage() *Image {
+	return &Image{RodataAlign: 1, DataAlign: 1, BSSAlign: 1, Frozen: map[*Global]FrozenSym{}, Variables: map[string][]obj.DataVariable{}}
+}
+
+func alignUp64(v, a int64) int64 {
+	if a <= 1 {
+		return v
+	}
+	if r := v % a; r != 0 {
+		return v + a - r
+	}
+	return v
+}
+
+func appendAligned(buf *[]byte, cur *int, data []byte, align int) int64 {
+	align = max(align, 1)
+	*cur = max(*cur, align)
+	off := alignUp64(int64(len(*buf)), int64(align))
+	if pad := int(off) - len(*buf); pad > 0 {
+		*buf = append(*buf, make([]byte, pad)...)
+	}
+	*buf = append(*buf, data...)
+	return off
+}
+
+func (img *Image) AllocRodata(data []byte, align int) int64 {
+	if img == nil {
+		return -1
+	}
+	return appendAligned(&img.Rodata, &img.RodataAlign, data, align)
+}
+
+func (img *Image) InternRodata(data []byte, align int) int64 {
+	if img == nil {
+		return -1
+	}
+	align = max(align, 1)
+	k := RodataKey{string(data), align}
+	if off, ok := img.rodataDedup[k]; ok {
+		return off
+	}
+	off := appendAligned(&img.Rodata, &img.RodataAlign, data, align)
+	if img.rodataDedup == nil {
+		img.rodataDedup = map[RodataKey]int64{}
+	}
+	img.rodataDedup[k] = off
+	return off
+}
+
+func (img *Image) AllocData(data []byte, align int) int64 {
+	if img == nil {
+		return -1
+	}
+	return appendAligned(&img.Data, &img.DataAlign, data, align)
+}
+
+func (img *Image) AllocBSS(size int64, align int) int64 {
+	if img == nil || size < 0 {
+		return -1
+	}
+	align = max(align, 1)
+	img.BSSAlign = max(img.BSSAlign, align)
+	off := alignUp64(img.BSSSize, int64(align))
+	img.BSSSize = off + size
+	return off
+}
+
+func (img *Image) AddFrozen(g *Global, sym FrozenSym) {
+	if img == nil || g == nil {
+		return
+	}
+	if img.Frozen == nil {
+		img.Frozen = map[*Global]FrozenSym{}
+	}
+	img.Frozen[g] = sym
+}
+
+func (img *Image) LookupFrozen(g *Global) (s FrozenSym, ok bool) {
+	if img != nil && g != nil {
+		s, ok = img.Frozen[g]
+	}
+	return
+}
+
+func (img *Image) AddReloc(g *Global, r FrozenReloc) bool {
+	if img == nil || g == nil {
+		return false
+	}
+	s, ok := img.Frozen[g]
+	if !ok {
+		return false
+	}
+	s.Relocs = append(s.Relocs, r)
+	img.Frozen[g] = s
 	return true
 }
 
-// ContainsIdenticalType reports whether typesSeen contains a type identical to typ.
-func ContainsIdenticalType(typesSeen []types.Type, typ types.Type) bool {
-	for _, seen := range typesSeen {
-		if types.Identical(types.Unalias(seen), types.Unalias(typ)) {
-			return true
+func (img *Image) AddVariable(sec string, v obj.DataVariable) {
+	if img == nil || sec == "" {
+		return
+	}
+	if img.Variables == nil {
+		img.Variables = map[string][]obj.DataVariable{}
+	}
+	img.Variables[sec] = append(img.Variables[sec], v)
+}
+
+func (img *Image) ResolveBytes(sec string, off, size int64) ([]byte, bool) {
+	end := off + size
+	if img == nil || off < 0 || size < 0 || end < off {
+		return nil, false
+	}
+	switch sec {
+	case ".rodata":
+		if end <= int64(len(img.Rodata)) {
+			return img.Rodata[off:end], true
+		}
+	case ".data":
+		if end <= int64(len(img.Data)) {
+			return img.Data[off:end], true
+		}
+	case ".bss":
+		if end <= img.BSSSize {
+			return make([]byte, size), true
 		}
 	}
-	return false
+	return nil, false
 }
 
-// IdenticalFunctionTypes reports whether left and right have identical
-// underlying function signatures.
-func IdenticalFunctionTypes(left, right types.Type) bool {
-	if left == nil || right == nil {
-		return false
+func (img *Image) Sections() (out []obj.DataSection) {
+	if img == nil {
+		return nil
 	}
-	leftSignature, leftOK := types.Unalias(left).Underlying().(*types.Signature)
-	rightSignature, rightOK := types.Unalias(right).Underlying().(*types.Signature)
-	return leftOK && rightOK && types.Identical(leftSignature, rightSignature)
+	for _, s := range [...]obj.DataSection{
+		{Name: ".rodata", Data: img.Rodata, Size: uint64(len(img.Rodata)), Align: uint64(max(img.RodataAlign, 1))},
+		{Name: ".data", Data: img.Data, Size: uint64(len(img.Data)), Align: uint64(max(img.DataAlign, 1)), Writable: true},
+		{Name: ".bss", Size: uint64(img.BSSSize), Align: uint64(max(img.BSSAlign, 1)), Writable: true, NoBits: true},
+	} {
+		if s.Variables = img.Variables[s.Name]; s.Size > 0 || len(s.Variables) > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
-// EmbedEntry describes one file or synthesized directory matched by //go:embed.
-type EmbedEntry struct {
-	Name string   // forward-slash path relative to package directory; trailing "/" for synthesized dirs
-	Data []byte   // nil for synthesized directories
-	Hash [16]byte // truncated sha256.Sum256(data); zero for directories
-}
-
-// MaxRodataBlobBytes is the maximum byte size of a single frozen .rodata table.
-const MaxRodataBlobBytes = 256 * 1024
-
-// Tagged BPF sentinel error encodings shared between static global freezing
-// and backend error lowering.
 const (
+	MaxRodataBlobBytes               = 256 * 1024
 	BPFErrorTagSentinel       uint64 = 2 << 32
 	BPFSentinelErrEmpty       uint64 = BPFErrorTagSentinel | 1
 	BPFSentinelErrUnavailable uint64 = BPFErrorTagSentinel | 2
@@ -627,78 +653,65 @@ const (
 	BPFSentinelErrEOF         uint64 = BPFErrorTagSentinel | 4
 )
 
-// RodataKey deduplicates identical byte blobs placed in .rodata at a given alignment.
+type EmbedEntry struct {
+	Name string
+	Data []byte
+	Hash [16]byte
+}
+
 type RodataKey struct {
 	Data  string
 	Align int
 }
 
-// GlobalAddress records the ELF data section and byte layout of one global variable.
 type GlobalAddress struct {
-	Section   string
-	Offset    int64
-	Size      int64
-	Alignment int
+	Section      string
+	Offset, Size int64
+	Alignment    int
 }
 
-// RodataSliceInfo describes an immutable or writable package-level slice
-// materialized into .rodata or .data.
 type RodataSliceInfo struct {
-	ElemType types.Type
-	Length   int64
-	Stride   int64
-	Align    int
-	Offset   int64
-	Raw      []byte
+	ElemType       types.Type
+	Length, Stride int64
+	Align          int
+	Offset         int64
+	Raw            []byte
 }
 
-// RodataStructPtrInfo describes an immutable package-level *Struct global
-// frozen into .rodata.
 type RodataStructPtrInfo struct {
 	StructType   *types.Struct
 	ScalarFields map[int]constant.Value
 	SliceFields  map[int]RodataSliceInfo
 }
 
-// RodataStructPtrSliceInfo describes an immutable package-level []*Struct slice.
 type RodataStructPtrSliceInfo struct {
 	ElemType types.Type
 	Elems    []RodataStructPtrInfo
 }
 
-// RodataStringEntry describes one immutable string frozen into .rodata.
 type RodataStringEntry struct {
-	Value  string
-	Offset int64
-	Length int64
+	Value          string
+	Offset, Length int64
 }
 
-// RodataStringSliceInfo describes an immutable package-level []string slice.
 type RodataStringSliceInfo struct {
 	ElemType types.Type
 	Elems    []RodataStringEntry
 }
 
-// RodataStructPtrFieldInfo describes a pointer field inside an immutable
-// .rodata struct value.
 type RodataStructPtrFieldInfo struct {
-	ElemType  types.Type
-	IsNil     bool
-	Offset    int64
-	Size      int64
-	StructPtr *RodataStructPtrInfo
+	ElemType     types.Type
+	IsNil        bool
+	Offset, Size int64
+	StructPtr    *RodataStructPtrInfo
 }
 
-// RodataMemFieldInfo describes a memory-typed field or pointer frozen into .rodata.
 type RodataMemFieldInfo struct {
-	Type   types.Type
-	Offset int64
-	Size   int64
-	Raw    []byte
+	Type         types.Type
+	Offset, Size int64
+	Raw          []byte
 }
 
-// RodataStructValInfo describes an immutable package-level struct value global
-// frozen into .rodata.
 type RodataStructValInfo struct {
 	StructType   *types.Struct
 	ScalarFields map[int]constant.Value
@@ -708,17 +721,14 @@ type RodataStructValInfo struct {
 	MemFields    map[int]RodataMemFieldInfo
 }
 
-// RodataUniqueHandleInfo describes a canonical immutable unique.Handle[T] global.
 type RodataUniqueHandleInfo struct {
 	ElemType     types.Type
 	IsNil        bool
-	Offset       int64
-	Size         int64
+	Offset, Size int64
 	CanonicalKey string
 	StructVal    *RodataStructValInfo
 }
 
-// RodataStringMapEntry describes one constant entry in an immutable map[string]V.
 type RodataStringMapEntry struct {
 	Key       string
 	Value     uint64
@@ -726,13 +736,11 @@ type RodataStringMapEntry struct {
 	StrOffset int64
 }
 
-// RodataStringMapInfo describes an immutable package-level map[string]V table.
 type RodataStringMapInfo struct {
 	ValType types.Type
 	Entries []RodataStringMapEntry
 }
 
-// RodataEmbedFSInfo describes a materialized //go:embed embed.FS in .rodata.
 type RodataEmbedFSInfo struct {
 	FilesSliceOffset int64
 	FilesArrayOffset int64
@@ -741,16 +749,12 @@ type RodataEmbedFSInfo struct {
 	Entries          []EmbedEntry
 }
 
-// RodataErrorSentinelInfo describes a canonical errors.New("...") global in .rodata.
 type RodataErrorSentinelInfo struct {
-	Message   string
-	StrOffset int64
-	StrLen    int64
-	ObjOffset int64
+	Message           string
+	StrOffset, StrLen int64
+	ObjOffset         int64
 }
 
-// FoldedOnceValueKind classifies one frozen return slot of a package-level
-// sync.OnceValue[T] or sync.OnceValues[T1, T2] global.
 type FoldedOnceValueKind int
 
 const (
@@ -764,8 +768,6 @@ const (
 	FoldedOnceValueStringMap
 )
 
-// FoldedOnceValueResult describes one compile-time frozen return value of a
-// folded sync.OnceValue or sync.OnceValues package global.
 type FoldedOnceValueResult struct {
 	Kind        FoldedOnceValueKind
 	Type        types.Type
@@ -780,16 +782,15 @@ type FoldedOnceValueResult struct {
 	StringMap   RodataStringMapInfo
 }
 
-// FoldedOnceValueInfo describes the frozen return values of a compile-time
-// evaluated sync.OnceValue (1 result) or sync.OnceValues (2 results) global.
 type FoldedOnceValueInfo struct {
 	Results []FoldedOnceValueResult
 }
 
-// GlobalLayout holds the static global variable layout and frozen .rodata
-// metadata produced by the loader and consumed by analysis and lowering.
+// GlobalLayout holds static global placement, the optional Image, and legacy frozen metadata.
 type GlobalLayout struct {
-	Module *Module
+	Module   *Module
+	Image    *Image
+	Sections []obj.DataSection
 
 	NetipValuesIR           map[*Global]any
 	RodataSlicesIR          map[*Global]RodataSliceInfo
@@ -808,866 +809,529 @@ type GlobalLayout struct {
 	FoldedSyncOnceIR        map[*Global]bool
 	FoldedOnceFuncsIR       map[*Global]bool
 	FoldedOnceValuesIR      map[*Global]FoldedOnceValueInfo
-	Locations               map[*Global]GlobalAddress
-	UsedIR                  map[*Global]bool
 
+	Locations      map[*Global]GlobalAddress
+	UsedIR         map[*Global]bool
 	GlobalByObject map[*types.Var]*Global
-
-	Sections []obj.DataSection
 }
 
-// NewGlobalLayout allocates an empty GlobalLayout.
 func NewGlobalLayout() *GlobalLayout {
 	return &GlobalLayout{
-		NetipValuesIR:           make(map[*Global]any),
-		RodataSlicesIR:          make(map[*Global]RodataSliceInfo),
-		DataSlicesIR:            make(map[*Global]RodataSliceInfo),
-		RodataStringsIR:         make(map[*Global]RodataStringEntry),
-		RodataEmbedFSIR:         make(map[*Global]RodataEmbedFSInfo),
-		RodataErrorSentinelsIR:  make(map[*Global]RodataErrorSentinelInfo),
-		RodataMemPtrsIR:         make(map[*Global]RodataMemFieldInfo),
-		HydratedFuncGlobalsIR:   make(map[*Global]ast.Expr),
-		RodataStructPtrsIR:      make(map[*Global]RodataStructPtrInfo),
-		RodataStructPtrSlicesIR: make(map[*Global]RodataStructPtrSliceInfo),
-		RodataStringSlicesIR:    make(map[*Global]RodataStringSliceInfo),
-		RodataStructValsIR:      make(map[*Global]RodataStructValInfo),
-		RodataUniqueHandlesIR:   make(map[*Global]RodataUniqueHandleInfo),
-		RodataStringMapsIR:      make(map[*Global]RodataStringMapInfo),
-		FoldedSyncOnceIR:        make(map[*Global]bool),
-		FoldedOnceFuncsIR:       make(map[*Global]bool),
-		FoldedOnceValuesIR:      make(map[*Global]FoldedOnceValueInfo),
-		Locations:               make(map[*Global]GlobalAddress),
-		UsedIR:                  make(map[*Global]bool),
-		GlobalByObject:          make(map[*types.Var]*Global),
+		NetipValuesIR:           map[*Global]any{},
+		RodataSlicesIR:          map[*Global]RodataSliceInfo{},
+		DataSlicesIR:            map[*Global]RodataSliceInfo{},
+		RodataStringsIR:         map[*Global]RodataStringEntry{},
+		RodataEmbedFSIR:         map[*Global]RodataEmbedFSInfo{},
+		RodataErrorSentinelsIR:  map[*Global]RodataErrorSentinelInfo{},
+		RodataMemPtrsIR:         map[*Global]RodataMemFieldInfo{},
+		HydratedFuncGlobalsIR:   map[*Global]ast.Expr{},
+		RodataStructPtrsIR:      map[*Global]RodataStructPtrInfo{},
+		RodataStructPtrSlicesIR: map[*Global]RodataStructPtrSliceInfo{},
+		RodataStringSlicesIR:    map[*Global]RodataStringSliceInfo{},
+		RodataStructValsIR:      map[*Global]RodataStructValInfo{},
+		RodataUniqueHandlesIR:   map[*Global]RodataUniqueHandleInfo{},
+		RodataStringMapsIR:      map[*Global]RodataStringMapInfo{},
+		FoldedSyncOnceIR:        map[*Global]bool{},
+		FoldedOnceFuncsIR:       map[*Global]bool{},
+		FoldedOnceValuesIR:      map[*Global]FoldedOnceValueInfo{},
+
+		Locations:      map[*Global]GlobalAddress{},
+		UsedIR:         map[*Global]bool{},
+		GlobalByObject: map[*types.Var]*Global{},
 	}
 }
 
-// BindModuleGlobals interns every *Global in module against layout.
-func (layout *GlobalLayout) BindModuleGlobals(module *Module) {
-	if layout == nil {
+func (l *GlobalLayout) BindModuleGlobals(m *Module) {
+	if l == nil {
 		return
 	}
-	layout.Module = module
-	if module != nil {
-		for index, global := range module.Globals {
-			module.Globals[index] = layout.InternGlobal(global)
-		}
-		for _, function := range module.Functions {
-			for _, value := range function.Values {
-				if value != nil && value.Kind == ValGlobal {
-					value.Global = layout.InternGlobal(value.Global)
-				}
+	l.Module = m
+	if m == nil {
+		return
+	}
+	for i, g := range m.Globals {
+		m.Globals[i] = l.InternGlobal(g)
+	}
+	for _, fn := range m.Functions {
+		for _, v := range fn.Values {
+			if v != nil && v.Kind == ValGlobal {
+				v.Global = l.InternGlobal(v.Global)
 			}
 		}
 	}
 }
 
-// InternGlobal deduplicates global by its *types.Var identity.
-func (layout *GlobalLayout) InternGlobal(global *Global) *Global {
-	if layout == nil || global == nil {
+func (l *GlobalLayout) InternGlobal(g *Global) *Global {
+	if l == nil || g == nil {
 		return nil
 	}
-	if global.Object != nil {
-		if current := layout.GlobalByObject[global.Object]; current != nil {
-			return current
+	if g.Object != nil {
+		if cur := l.GlobalByObject[g.Object]; cur != nil {
+			return cur
 		}
-		layout.GlobalByObject[global.Object] = global
+		l.GlobalByObject[g.Object] = g
 	}
-	return global
+	return g
 }
 
-// GlobalForObject returns the interned *Global for object, creating one if needed.
-func (layout *GlobalLayout) GlobalForObject(object *types.Var) *Global {
-	if layout == nil || object == nil {
+func (l *GlobalLayout) GlobalForObject(o *types.Var) *Global {
+	if l == nil || o == nil {
 		return nil
 	}
-	if global := layout.GlobalByObject[object]; global != nil {
-		return global
+	if g := l.GlobalByObject[o]; g != nil {
+		return g
 	}
-	pkgPath := ""
-	if object.Pkg() != nil {
-		pkgPath = object.Pkg().Path()
+	pkg := ""
+	if o.Pkg() != nil {
+		pkg = o.Pkg().Path()
 	}
-	global := &Global{Name: object.Name(), PkgPath: pkgPath, Type: object.Type(), Object: object, Pos: object.Pos()}
-	layout.GlobalByObject[object] = global
-	return global
+	g := &Global{Name: o.Name(), PkgPath: pkg, Type: o.Type(), Object: o, Pos: o.Pos()}
+	l.GlobalByObject[o] = g
+	return g
 }
 
-// MarkUsed marks global as referenced by the compiled module.
-func (layout *GlobalLayout) MarkUsed(global *Global) {
-	if layout == nil || global == nil {
-		return
+func (l *GlobalLayout) MarkUsed(g *Global) {
+	if l != nil && g != nil {
+		l.UsedIR[g] = true
 	}
-	layout.UsedIR[global] = true
 }
-
-// SetAddress records the ELF data section placement for global.
-func (layout *GlobalLayout) SetAddress(global *Global, address GlobalAddress) {
-	if layout == nil || global == nil {
-		return
+func (l *GlobalLayout) SetAddress(g *Global, a GlobalAddress) {
+	if l != nil && g != nil {
+		l.Locations[g] = a
 	}
-	layout.Locations[global] = address
 }
+func (l *GlobalLayout) IsUsed(g *Global) bool { return l != nil && g != nil && l.UsedIR[g] }
 
-// IsUsed reports whether global is referenced by the compiled module.
-func (layout *GlobalLayout) IsUsed(global *Global) bool {
-	return layout != nil && global != nil && layout.UsedIR[global]
-}
-
-// SectionsForUsedGlobals returns the data sections referenced by used globals.
-func (layout *GlobalLayout) SectionsForUsedGlobals() []obj.DataSection {
-	if layout == nil || len(layout.UsedIR) == 0 {
+func (l *GlobalLayout) SectionsForUsedGlobals() (out []obj.DataSection) {
+	if l == nil || len(l.UsedIR) == 0 {
 		return nil
 	}
-	usedSections := make(map[string]bool)
-	for global := range layout.UsedIR {
-		if location, ok := layout.Locations[global]; ok {
-			usedSections[location.Section] = true
+	used := map[string]bool{}
+	for g := range l.UsedIR {
+		if loc, ok := l.Locations[g]; ok {
+			used[loc.Section] = true
 		}
 	}
-	var sections []obj.DataSection
-	for _, section := range layout.Sections {
-		if usedSections[section.Name] {
-			sections = append(sections, section)
+	for _, s := range l.Sections {
+		if used[s.Name] {
+			out = append(out, s)
 		}
 	}
-	return sections
+	return out
 }
 
-// HasUsedGlobals reports whether any used global has a concrete section placement.
-func (layout *GlobalLayout) HasUsedGlobals() bool {
-	if layout == nil {
+func (l *GlobalLayout) HasUsedGlobals() bool {
+	if l == nil {
 		return false
 	}
-	for global := range layout.UsedIR {
-		if location, ok := layout.Locations[global]; ok && location.Section != "" {
+	for g := range l.UsedIR {
+		if loc, ok := l.Locations[g]; ok && loc.Section != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// Address returns the ELF data section placement for global.
-func (layout *GlobalLayout) Address(global *Global) (GlobalAddress, bool) {
-	if layout == nil || global == nil {
-		return GlobalAddress{}, false
+func (l *GlobalLayout) Address(g *Global) (a GlobalAddress, ok bool) {
+	if l != nil && g != nil {
+		a, ok = l.Locations[g]
 	}
-	address, ok := layout.Locations[global]
-	return address, ok
+	return
 }
 
-// IsGlobalDataSection reports whether name is a compiler-managed global data section.
 func IsGlobalDataSection(name string) bool {
 	return name == ".data" || name == ".bss" || strings.HasPrefix(name, ".rodata") || strings.HasPrefix(name, ".bss.")
 }
 
-// ConstantInt64Value extracts an exact signed 64-bit integer from val.
-func ConstantInt64Value(val *Value) (int64, bool) {
-	if val == nil || !val.IsConst() || val.Const == nil || val.Const.Kind() != constant.Int {
+func ConstantInt64Value(v *Value) (int64, bool) {
+	if v == nil || !v.IsConst() || v.Const == nil || v.Const.Kind() != constant.Int {
 		return 0, false
 	}
-	return constant.Int64Val(val.Const)
+	return constant.Int64Val(v.Const)
 }
 
-// RodataStructPtrGlobalForValue returns the global and metadata when val is a
-// load (*global) of an immutable package-level struct pointer stored in .rodata,
-// or a constant-indexed element of an immutable []*Struct .rodata slice.
-func RodataStructPtrGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStructPtrInfo, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.RodataStructPtrsIR) == 0 && len(globals.RodataStructPtrSlicesIR) == 0) {
-		return nil, RodataStructPtrInfo{}, false
+func derefVal(fn *Func, v *Value) *Value {
+	if fn == nil || !isDef(v, OpUnOp, 1) || v.Def.Token != token.MUL {
+		return nil
 	}
-	if val.Def == nil || val.Def.Operation != OpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
-		return nil, RodataStructPtrInfo{}, false
-	}
-	op := fn.Value(val.Def.Args[0])
-	if op == nil {
-		return nil, RodataStructPtrInfo{}, false
-	}
-	if op.Kind == ValGlobal && op.Global != nil {
-		info, ok := globals.RodataStructPtrsIR[op.Global]
-		if !ok {
-			return nil, RodataStructPtrInfo{}, false
-		}
-		return op.Global, info, true
-	}
-	if op.Def != nil && op.Def.Operation == OpIndexAddr && len(op.Def.Args) == 2 {
-		g, sliceInfo, ok := RodataStructPtrSliceGlobalForValue(fn, fn.Value(op.Def.Args[0]), globals)
-		if !ok {
-			return nil, RodataStructPtrInfo{}, false
-		}
-		idx, ok := RodataConstantInt64(fn, fn.Value(op.Def.Args[1]), globals)
-		if !ok || idx < 0 || int(idx) >= len(sliceInfo.Elems) {
-			return nil, RodataStructPtrInfo{}, false
-		}
-		return g, sliceInfo.Elems[idx], true
-	}
-	return nil, RodataStructPtrInfo{}, false
+	return fn.Value(v.Def.Args[0])
 }
 
-// RodataStructPtrSliceGlobalForValue returns the global and metadata when val
-// is a load (*global) of an immutable package-level []*Struct slice stored in
-// .rodata, or a constant subslice thereof.
-func RodataStructPtrSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStructPtrSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataStructPtrSlicesIR) == 0 || val.Def == nil {
-		return nil, RodataStructPtrSliceInfo{}, false
-	}
-	if val.Def.Operation == OpSlice && len(val.Def.Args) >= 1 {
-		g, baseInfo, ok := RodataStructPtrSliceGlobalForValue(fn, fn.Value(val.Def.Args[0]), globals)
-		if !ok {
-			return nil, RodataStructPtrSliceInfo{}, false
-		}
-		lo := int64(0)
-		if len(val.Def.Args) >= 2 && val.Def.Args[1] != NoValue {
-			v, ok := RodataConstantInt64(fn, fn.Value(val.Def.Args[1]), globals)
-			if !ok || v < 0 || v > int64(len(baseInfo.Elems)) {
-				return nil, RodataStructPtrSliceInfo{}, false
-			}
-			lo = v
-		}
-		hi := int64(len(baseInfo.Elems))
-		if len(val.Def.Args) >= 3 && val.Def.Args[2] != NoValue {
-			v, ok := RodataConstantInt64(fn, fn.Value(val.Def.Args[2]), globals)
-			if !ok || v < lo || v > int64(len(baseInfo.Elems)) {
-				return nil, RodataStructPtrSliceInfo{}, false
-			}
-			hi = v
-		}
-		return g, RodataStructPtrSliceInfo{
-			ElemType: baseInfo.ElemType,
-			Elems:    baseInfo.Elems[lo:hi],
-		}, true
-	}
-	if val.Def.Operation != OpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
-		return nil, RodataStructPtrSliceInfo{}, false
-	}
-	op := fn.Value(val.Def.Args[0])
-	if op == nil || op.Kind != ValGlobal || op.Global == nil {
-		return nil, RodataStructPtrSliceInfo{}, false
-	}
-	info, ok := globals.RodataStructPtrSlicesIR[op.Global]
-	if !ok {
-		return nil, RodataStructPtrSliceInfo{}, false
-	}
-	return op.Global, info, true
+func isDef(v *Value, op Op, n int) bool {
+	return v != nil && v.Def != nil && v.Def.Operation == op && len(v.Def.Args) == n
 }
 
-// RodataStringSliceGlobalForValue returns the global and metadata when val is
-// a load (*global) of an immutable package-level []string slice stored in
-// .rodata, a folded sync.OnceValue []string result, or a constant subslice thereof.
-func RodataStringSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStringSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.RodataStringSlicesIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) || val.Def == nil {
-		return nil, RodataStringSliceInfo{}, false
+func lookupDeref[T any](fn *Func, v *Value, m map[*Global]T) (gl *Global, info T, ok bool) {
+	if len(m) == 0 {
+		return
 	}
-	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValueStringSlice {
-		return g, res.StringSlice, true
-	}
-	if val.Def.Operation == OpSlice && len(val.Def.Args) >= 1 {
-		g, baseInfo, ok := RodataStringSliceGlobalForValue(fn, fn.Value(val.Def.Args[0]), globals)
-		if !ok {
-			return nil, RodataStringSliceInfo{}, false
+	if op := derefVal(fn, v); op != nil && op.Kind == ValGlobal && op.Global != nil {
+		if info, ok = m[op.Global]; ok {
+			return op.Global, info, true
 		}
-		lo := int64(0)
-		if len(val.Def.Args) >= 2 && val.Def.Args[1] != NoValue {
-			v, ok := RodataConstantInt64(fn, fn.Value(val.Def.Args[1]), globals)
-			if !ok || v < 0 || v > int64(len(baseInfo.Elems)) {
-				return nil, RodataStringSliceInfo{}, false
-			}
-			lo = v
-		}
-		hi := int64(len(baseInfo.Elems))
-		if len(val.Def.Args) >= 3 && val.Def.Args[2] != NoValue {
-			v, ok := RodataConstantInt64(fn, fn.Value(val.Def.Args[2]), globals)
-			if !ok || v < lo || v > int64(len(baseInfo.Elems)) {
-				return nil, RodataStringSliceInfo{}, false
-			}
-			hi = v
-		}
-		return g, RodataStringSliceInfo{
-			ElemType: baseInfo.ElemType,
-			Elems:    baseInfo.Elems[lo:hi],
-		}, true
 	}
-	if val.Def.Operation != OpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
-		return nil, RodataStringSliceInfo{}, false
-	}
-	op := fn.Value(val.Def.Args[0])
-	if op == nil || op.Kind != ValGlobal || op.Global == nil {
-		return nil, RodataStringSliceInfo{}, false
-	}
-	info, ok := globals.RodataStringSlicesIR[op.Global]
-	if !ok {
-		return nil, RodataStringSliceInfo{}, false
-	}
-	return op.Global, info, true
+	return
 }
 
-// RodataStructValGlobalForValue returns the global and metadata when val is
-// an immutable package-level struct value (or its address) stored in .rodata.
-func RodataStructValGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStructValInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataStructValsIR) == 0 {
-		return nil, RodataStructValInfo{}, false
+func lookupDirectOrDeref[T any](fn *Func, v *Value, m map[*Global]T) (gl *Global, info T, ok bool) {
+	if fn == nil || v == nil || len(m) == 0 {
+		return
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		info, ok := globals.RodataStructValsIR[val.Global]
-		if ok {
-			return val.Global, info, true
+	if v.Kind == ValGlobal && v.Global != nil {
+		if info, ok = m[v.Global]; ok {
+			return v.Global, info, true
 		}
 	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			info, ok := globals.RodataStructValsIR[op.Global]
-			if ok {
-				return op.Global, info, true
+	return lookupDeref(fn, v, m)
+}
+
+func rodataSliceBounds(fn *Func, inst *Inst, n int64, g *GlobalLayout) (lo, hi int64, ok bool) {
+	hi = n
+	if len(inst.Args) >= 2 && inst.Args[1] != NoValue {
+		if lo, ok = RodataConstantInt64(fn, fn.Value(inst.Args[1]), g); !ok || lo < 0 || lo > n {
+			return 0, 0, false
+		}
+	}
+	if len(inst.Args) >= 3 && inst.Args[2] != NoValue {
+		if hi, ok = RodataConstantInt64(fn, fn.Value(inst.Args[2]), g); !ok || hi < lo || hi > n {
+			return 0, 0, false
+		}
+	}
+	return lo, hi, true
+}
+
+func RodataStructPtrGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStructPtrInfo, ok bool) {
+	if g == nil {
+		return
+	}
+	if rg, sp, sok := lookupDeref(fn, v, g.RodataStructPtrsIR); sok {
+		return rg, sp, true
+	}
+	if op := derefVal(fn, v); isDef(op, OpIndexAddr, 2) {
+		if rg, si, sok := RodataStructPtrSliceGlobalForValue(fn, fn.Value(op.Def.Args[0]), g); sok {
+			if idx, iok := RodataConstantInt64(fn, fn.Value(op.Def.Args[1]), g); iok && idx >= 0 && int(idx) < len(si.Elems) {
+				return rg, si.Elems[idx], true
 			}
 		}
 	}
-	return nil, RodataStructValInfo{}, false
+	return
 }
 
-// RodataStructValFieldPtrForValue returns the canonical .rodata pointer field
-// metadata when val loads a *T pointer field from an immutable .rodata struct
-// value global.
-func RodataStructValFieldPtrForValue(fn *Func, val *Value, globals *GlobalLayout) (RodataStructPtrFieldInfo, bool) {
-	if fn == nil || val == nil || val.Def == nil || globals == nil || len(globals.RodataStructValsIR) == 0 {
-		return RodataStructPtrFieldInfo{}, false
+func RodataStructPtrSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStructPtrSliceInfo, ok bool) {
+	if fn == nil || v == nil || g == nil || v.Def == nil {
+		return
 	}
-	if val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		fa := fn.Value(val.Def.Args[0])
-		if fa != nil && fa.Def != nil && fa.Def.Operation == OpFieldAddr && len(fa.Def.Args) == 1 {
-			if _, info, ok := RodataStructValGlobalForValue(fn, fn.Value(fa.Def.Args[0]), globals); ok {
-				pf, ok := info.PtrFields[fa.Def.FieldIdx]
-				return pf, ok
+	if v.Def.Operation == OpSlice && len(v.Def.Args) >= 1 {
+		if rg, base, bok := RodataStructPtrSliceGlobalForValue(fn, fn.Value(v.Def.Args[0]), g); bok {
+			if lo, hi, b2 := rodataSliceBounds(fn, v.Def, int64(len(base.Elems)), g); b2 {
+				return rg, RodataStructPtrSliceInfo{base.ElemType, base.Elems[lo:hi]}, true
 			}
 		}
+		return
 	}
-	if val.Def.Operation == OpField && len(val.Def.Args) == 1 {
-		if _, info, ok := RodataStructValGlobalForValue(fn, fn.Value(val.Def.Args[0]), globals); ok {
-			pf, ok := info.PtrFields[val.Def.FieldIdx]
-			return pf, ok
-		}
-	}
-	return RodataStructPtrFieldInfo{}, false
+	return lookupDeref(fn, v, g.RodataStructPtrSlicesIR)
 }
 
-// RodataUniqueHandleGlobalForValue returns the global and canonical .rodata
-// handle metadata when val is a load (*global) of an immutable unique.Handle[T].
-func RodataUniqueHandleGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataUniqueHandleInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataUniqueHandlesIR) == 0 {
-		return nil, RodataUniqueHandleInfo{}, false
+func RodataStringSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStringSliceInfo, ok bool) {
+	if fn == nil || v == nil || g == nil || v.Def == nil {
+		return
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		info, ok := globals.RodataUniqueHandlesIR[val.Global]
-		if ok {
-			return val.Global, info, true
-		}
+	if rg, r, fok := FoldedOnceValueResultForValue(fn, v, g); fok && r.Kind == FoldedOnceValueStringSlice {
+		return rg, r.StringSlice, true
 	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			info, ok := globals.RodataUniqueHandlesIR[op.Global]
-			if ok {
-				return op.Global, info, true
+	if v.Def.Operation == OpSlice && len(v.Def.Args) >= 1 {
+		if rg, base, bok := RodataStringSliceGlobalForValue(fn, fn.Value(v.Def.Args[0]), g); bok {
+			if lo, hi, b2 := rodataSliceBounds(fn, v.Def, int64(len(base.Elems)), g); b2 {
+				return rg, RodataStringSliceInfo{base.ElemType, base.Elems[lo:hi]}, true
 			}
 		}
+		return
 	}
-	return nil, RodataUniqueHandleInfo{}, false
+	return lookupDeref(fn, v, g.RodataStringSlicesIR)
 }
 
-// RodataStructPtrScalarFieldForValue returns the compile-time constant value
-// when val loads a scalar field of an immutable .rodata struct pointer global.
-func RodataStructPtrScalarFieldForValue(fn *Func, val *Value, globals *GlobalLayout) (constant.Value, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.RodataStructPtrsIR) == 0 && len(globals.RodataStructPtrSlicesIR) == 0) {
-		return nil, false
+func RodataStructValGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStructValInfo, ok bool) {
+	if g != nil {
+		return lookupDirectOrDeref(fn, v, g.RodataStructValsIR)
 	}
-	if val.Def == nil || val.Def.Operation != OpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
-		return nil, false
-	}
-	fa := fn.Value(val.Def.Args[0])
-	if fa == nil || fa.Def == nil || fa.Def.Operation != OpFieldAddr || len(fa.Def.Args) != 1 {
-		return nil, false
-	}
-	_, spInfo, ok := RodataStructPtrGlobalForValue(fn, fn.Value(fa.Def.Args[0]), globals)
-	if !ok {
-		return nil, false
-	}
-	cv, ok := spInfo.ScalarFields[fa.Def.FieldIdx]
-	return cv, ok
+	return
 }
 
-// RodataConstantInt64 returns an exact int64 constant from val, including
-// scalar fields of immutable .rodata struct pointer globals and folded
-// sync.OnceValue integer results.
-func RodataConstantInt64(fn *Func, val *Value, globals *GlobalLayout) (int64, bool) {
-	if v, ok := ConstantInt64Value(val); ok {
-		return v, true
+func RodataStructValFieldPtrForValue(fn *Func, v *Value, g *GlobalLayout) (pf RodataStructPtrFieldInfo, ok bool) {
+	if fn == nil || v == nil || v.Def == nil || g == nil {
+		return
 	}
-	if cv, ok := RodataStructPtrScalarFieldForValue(fn, val, globals); ok && cv != nil && cv.Kind() == constant.Int {
-		if v, ok := constant.Int64Val(cv); ok {
-			return v, true
+	var src ValueID
+	var idx int
+	if fa := derefVal(fn, v); isDef(fa, OpFieldAddr, 1) {
+		src, idx = fa.Def.Args[0], fa.Def.FieldIdx
+	} else if isDef(v, OpField, 1) {
+		src, idx = v.Def.Args[0], v.Def.FieldIdx
+	} else {
+		return
+	}
+	if _, info, sok := RodataStructValGlobalForValue(fn, fn.Value(src), g); sok {
+		pf, ok = info.PtrFields[idx]
+	}
+	return
+}
+
+func RodataUniqueHandleGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataUniqueHandleInfo, ok bool) {
+	if g != nil {
+		return lookupDirectOrDeref(fn, v, g.RodataUniqueHandlesIR)
+	}
+	return
+}
+
+func RodataStructPtrScalarFieldForValue(fn *Func, v *Value, g *GlobalLayout) (cv constant.Value, ok bool) {
+	fa := derefVal(fn, v)
+	if g == nil || !isDef(fa, OpFieldAddr, 1) {
+		return
+	}
+	if _, sp, sok := RodataStructPtrGlobalForValue(fn, fn.Value(fa.Def.Args[0]), g); sok {
+		cv, ok = sp.ScalarFields[fa.Def.FieldIdx]
+	}
+	return
+}
+
+func RodataConstantInt64(fn *Func, v *Value, g *GlobalLayout) (int64, bool) {
+	if n, ok := ConstantInt64Value(v); ok {
+		return n, true
+	}
+	if cv, ok := RodataStructPtrScalarFieldForValue(fn, v, g); ok && cv != nil && cv.Kind() == constant.Int {
+		if n, ok := constant.Int64Val(cv); ok {
+			return n, true
 		}
 	}
-	if _, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok &&
-		res.Kind == FoldedOnceValueScalar && res.Scalar != nil && res.Scalar.Kind() == constant.Int {
-		if v, ok := constant.Int64Val(res.Scalar); ok {
-			return v, true
-		}
+	if _, r, ok := FoldedOnceValueResultForValue(fn, v, g); ok && r.Kind == FoldedOnceValueScalar && r.Scalar != nil && r.Scalar.Kind() == constant.Int {
+		return constant.Int64Val(r.Scalar)
 	}
 	return 0, false
 }
 
-// RodataSliceGlobalForValue returns the global and metadata when val is a
-// load (*global) of an immutable package-level slice stored in .rodata, a slice
-// field loaded from an immutable .rodata struct pointer, a folded
-// sync.OnceValue slice result, or a constant subslice of any of them.
-func RodataSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil ||
-		(len(globals.RodataSlicesIR) == 0 && len(globals.RodataStructPtrsIR) == 0 &&
-			len(globals.RodataStructPtrSlicesIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
-		return nil, RodataSliceInfo{}, false
+func RodataSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataSliceInfo, ok bool) {
+	if fn == nil || v == nil || v.Def == nil || g == nil {
+		return
 	}
-	if val.Def == nil {
-		return nil, RodataSliceInfo{}, false
+	if rg, r, fok := FoldedOnceValueResultForValue(fn, v, g); fok && r.Kind == FoldedOnceValueSlice {
+		return rg, r.Slice, true
 	}
-	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValueSlice {
-		return g, res.Slice, true
-	}
-	if val.Def.Operation == OpSlice && len(val.Def.Args) >= 1 {
-		g, baseInfo, ok := RodataSliceGlobalForValue(fn, fn.Value(val.Def.Args[0]), globals)
-		if !ok {
-			return nil, RodataSliceInfo{}, false
-		}
-		lo := int64(0)
-		if len(val.Def.Args) >= 2 && val.Def.Args[1] != NoValue {
-			v, ok := RodataConstantInt64(fn, fn.Value(val.Def.Args[1]), globals)
-			if !ok || v < 0 || v > baseInfo.Length {
-				return nil, RodataSliceInfo{}, false
+	if v.Def.Operation == OpSlice && len(v.Def.Args) >= 1 {
+		if rg, b, bok := RodataSliceGlobalForValue(fn, fn.Value(v.Def.Args[0]), g); bok {
+			if lo, hi, b2 := rodataSliceBounds(fn, v.Def, b.Length, g); b2 {
+				var raw []byte
+				if len(b.Raw) >= int(hi*b.Stride) {
+					raw = b.Raw[int(lo*b.Stride):int(hi*b.Stride)]
+				}
+				return rg, RodataSliceInfo{b.ElemType, hi - lo, b.Stride, b.Align, b.Offset + lo*b.Stride, raw}, true
 			}
-			lo = v
 		}
-		hi := baseInfo.Length
-		if len(val.Def.Args) >= 3 && val.Def.Args[2] != NoValue {
-			v, ok := RodataConstantInt64(fn, fn.Value(val.Def.Args[2]), globals)
-			if !ok || v < lo || v > baseInfo.Length {
-				return nil, RodataSliceInfo{}, false
+		return
+	}
+	if rg, si, sok := lookupDeref(fn, v, g.RodataSlicesIR); sok {
+		return rg, si, true
+	}
+	if op := derefVal(fn, v); isDef(op, OpFieldAddr, 1) {
+		if rg, sp, sok := RodataStructPtrGlobalForValue(fn, fn.Value(op.Def.Args[0]), g); sok {
+			if info, ok = sp.SliceFields[op.Def.FieldIdx]; ok {
+				return rg, info, true
 			}
-			hi = v
 		}
-		var subRaw []byte
-		if len(baseInfo.Raw) >= int(hi*baseInfo.Stride) && lo >= 0 && hi >= lo {
-			subRaw = baseInfo.Raw[int(lo*baseInfo.Stride):int(hi*baseInfo.Stride)]
-		}
-		return g, RodataSliceInfo{
-			ElemType: baseInfo.ElemType,
-			Length:   hi - lo,
-			Stride:   baseInfo.Stride,
-			Align:    baseInfo.Align,
-			Offset:   baseInfo.Offset + lo*baseInfo.Stride,
-			Raw:      subRaw,
-		}, true
 	}
-	if val.Def.Operation != OpUnOp || val.Def.Token != token.MUL || len(val.Def.Args) != 1 {
-		return nil, RodataSliceInfo{}, false
-	}
-	op := fn.Value(val.Def.Args[0])
-	if op == nil {
-		return nil, RodataSliceInfo{}, false
-	}
-	if op.Kind == ValGlobal && op.Global != nil {
-		info, ok := globals.RodataSlicesIR[op.Global]
-		if !ok {
-			return nil, RodataSliceInfo{}, false
-		}
-		return op.Global, info, true
-	}
-	if op.Def != nil && op.Def.Operation == OpFieldAddr && len(op.Def.Args) == 1 {
-		g, spInfo, ok := RodataStructPtrGlobalForValue(fn, fn.Value(op.Def.Args[0]), globals)
-		if !ok {
-			return nil, RodataSliceInfo{}, false
-		}
-		sliceInfo, ok := spInfo.SliceFields[op.Def.FieldIdx]
-		if !ok {
-			return nil, RodataSliceInfo{}, false
-		}
-		return g, sliceInfo, true
-	}
-	return nil, RodataSliceInfo{}, false
+	return
 }
 
-// RodataStringMapForLookup returns the global and entries when lookup queries
-// an immutable package-level map[string]V constant table or a folded
-// sync.OnceValue map[string]V result.
-func RodataStringMapForLookup(fn *Func, lookup *Inst, globals *GlobalLayout) (*Global, RodataStringMapInfo, bool) {
-	if fn == nil || lookup == nil || lookup.Operation != OpLookup || len(lookup.Args) != 2 ||
-		globals == nil || (len(globals.RodataStringMapsIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
-		return nil, RodataStringMapInfo{}, false
+func RodataStringMapForLookup(fn *Func, inst *Inst, g *GlobalLayout) (gl *Global, info RodataStringMapInfo, ok bool) {
+	if fn == nil || inst == nil || inst.Operation != OpLookup || len(inst.Args) != 2 || g == nil {
+		return
 	}
-	mapVal := fn.Value(lookup.Args[0])
-	if mapVal == nil || mapVal.Def == nil {
-		return nil, RodataStringMapInfo{}, false
+	mv := fn.Value(inst.Args[0])
+	if mv == nil || mv.Def == nil {
+		return
 	}
-	if g, res, ok := FoldedOnceValueResultForValue(fn, mapVal, globals); ok && res.Kind == FoldedOnceValueStringMap {
-		return g, res.StringMap, true
+	if rg, r, fok := FoldedOnceValueResultForValue(fn, mv, g); fok && r.Kind == FoldedOnceValueStringMap {
+		return rg, r.StringMap, true
 	}
-	if mapVal.Def.Operation != OpUnOp || mapVal.Def.Token != token.MUL || len(mapVal.Def.Args) != 1 {
-		return nil, RodataStringMapInfo{}, false
-	}
-	op := fn.Value(mapVal.Def.Args[0])
-	if op == nil || op.Kind != ValGlobal || op.Global == nil {
-		return nil, RodataStringMapInfo{}, false
-	}
-	info, ok := globals.RodataStringMapsIR[op.Global]
-	if !ok {
-		return nil, RodataStringMapInfo{}, false
-	}
-	return op.Global, info, true
+	return lookupDeref(fn, mv, g.RodataStringMapsIR)
 }
 
-// RodataSliceFieldAllNonZero reports whether every element of an immutable
-// .rodata struct slice has a non-zero scalar value at fieldIdx.
 func RodataSliceFieldAllNonZero(info RodataSliceInfo, fieldIdx int, sizes types.Sizes) bool {
 	if sizes == nil || info.Length <= 0 || info.Stride <= 0 || len(info.Raw) < int(info.Length*info.Stride) {
 		return false
 	}
-	st, ok := types.Unalias(info.ElemType).Underlying().(*types.Struct)
+	st, ok := underlyingOf[*types.Struct](info.ElemType)
 	if !ok || fieldIdx < 0 || fieldIdx >= st.NumFields() {
 		return false
 	}
-	ft := st.Field(fieldIdx).Type()
-	fSize := sizes.Sizeof(ft)
-	if fSize <= 0 || fSize > 8 {
+	fSize := sizes.Sizeof(st.Field(fieldIdx).Type())
+	fOff := sizes.Offsetsof(StructFields(st))[fieldIdx]
+	if fSize <= 0 || fSize > 8 || fOff < 0 || fOff+fSize > info.Stride {
 		return false
 	}
-	offsets := sizes.Offsetsof(StructFields(st))
-	fOff := offsets[fieldIdx]
-	if fOff < 0 || fOff+fSize > info.Stride {
-		return false
-	}
-	for i := int64(0); i < info.Length; i++ {
-		base := int(i*info.Stride + fOff)
-		allZeroField := true
-		for b := int64(0); b < fSize; b++ {
-			if info.Raw[base+int(b)] != 0 {
-				allZeroField = false
-				break
-			}
-		}
-		if allZeroField {
+	for i := range info.Length {
+		b := int(i*info.Stride + fOff)
+		if !slices.ContainsFunc(info.Raw[b:b+int(fSize)], func(x byte) bool { return x != 0 }) {
 			return false
 		}
 	}
 	return true
 }
 
-// RodataSliceElementFieldNonZero reports whether val loads a scalar field of
-// an immutable .rodata struct slice element whose field is non-zero in every
-// element of the slice.
-func RodataSliceElementFieldNonZero(fn *Func, val *Value, globals *GlobalLayout, sizes types.Sizes) bool {
-	if fn == nil || val == nil || val.Def == nil || globals == nil || sizes == nil {
+func RodataSliceElementFieldNonZero(fn *Func, v *Value, g *GlobalLayout, sizes types.Sizes) bool {
+	if fn == nil || v == nil || v.Def == nil || g == nil || sizes == nil {
 		return false
 	}
-	resolveRodataIndexAddr := func(v *Value) (RodataSliceInfo, bool) {
-		if v == nil || v.Def == nil {
+	idxSlice := func(x *Value, op Op) (RodataSliceInfo, bool) {
+		if !isDef(x, op, 2) {
 			return RodataSliceInfo{}, false
 		}
-		if v.Def.Operation == OpIndexAddr && len(v.Def.Args) == 2 {
-			_, info, ok := RodataSliceGlobalForValue(fn, fn.Value(v.Def.Args[0]), globals)
-			return info, ok
+		_, info, ok := RodataSliceGlobalForValue(fn, fn.Value(x.Def.Args[0]), g)
+		return info, ok
+	}
+	resolveAddr := func(x *Value) (RodataSliceInfo, bool) {
+		if info, ok := idxSlice(x, OpIndexAddr); ok {
+			return info, true
 		}
-		// Local stack copy of a .rodata slice element (e.g. `range_ := ranges[m]`).
-		if v.Def.Operation == OpAlloc {
-			var stored *Value
-			for _, u := range v.Users {
-				if u != nil && u.Operation == OpStore && len(u.Args) == 2 && u.Args[0] == v.ID {
-					if stored != nil {
-						return RodataSliceInfo{}, false
-					}
-					stored = fn.Value(u.Args[1])
+		if x == nil || x.Def == nil || x.Def.Operation != OpAlloc {
+			return RodataSliceInfo{}, false
+		}
+		var st *Value
+		for _, u := range x.Users {
+			if u != nil && u.Operation == OpStore && len(u.Args) == 2 && u.Args[0] == x.ID {
+				if st != nil {
+					return RodataSliceInfo{}, false
 				}
-			}
-			if stored != nil && stored.Def != nil {
-				if stored.Def.Operation == OpUnOp && stored.Def.Token == token.MUL && len(stored.Def.Args) == 1 {
-					ia := fn.Value(stored.Def.Args[0])
-					if ia != nil && ia.Def != nil && ia.Def.Operation == OpIndexAddr && len(ia.Def.Args) == 2 {
-						_, info, ok := RodataSliceGlobalForValue(fn, fn.Value(ia.Def.Args[0]), globals)
-						return info, ok
-					}
-				}
-				if stored.Def.Operation == OpIndex && len(stored.Def.Args) == 2 {
-					_, info, ok := RodataSliceGlobalForValue(fn, fn.Value(stored.Def.Args[0]), globals)
-					return info, ok
-				}
+				st = fn.Value(u.Args[1])
 			}
 		}
-		return RodataSliceInfo{}, false
+		if info, ok := idxSlice(derefVal(fn, st), OpIndexAddr); ok {
+			return info, true
+		}
+		return idxSlice(st, OpIndex)
 	}
-	inst := val.Def
-	switch inst.Operation {
-	case OpUnOp:
-		if inst.Token != token.MUL || len(inst.Args) != 1 {
-			return false
-		}
-		fa := fn.Value(inst.Args[0])
-		if fa == nil || fa.Def == nil || fa.Def.Operation != OpFieldAddr || len(fa.Def.Args) != 1 {
-			return false
-		}
-		info, ok := resolveRodataIndexAddr(fn.Value(fa.Def.Args[0]))
-		return ok && RodataSliceFieldAllNonZero(info, fa.Def.FieldIdx, sizes)
-	case OpField:
-		if len(inst.Args) != 1 {
-			return false
-		}
-		load := fn.Value(inst.Args[0])
-		if load == nil || load.Def == nil {
-			return false
-		}
-		if load.Def.Operation == OpUnOp && load.Def.Token == token.MUL && len(load.Def.Args) == 1 {
-			info, ok := resolveRodataIndexAddr(fn.Value(load.Def.Args[0]))
-			return ok && RodataSliceFieldAllNonZero(info, inst.FieldIdx, sizes)
-		}
-		if load.Def.Operation == OpIndex && len(load.Def.Args) == 2 {
-			_, info, ok := RodataSliceGlobalForValue(fn, fn.Value(load.Def.Args[0]), globals)
-			return ok && RodataSliceFieldAllNonZero(info, inst.FieldIdx, sizes)
+	var info RodataSliceInfo
+	var ok bool
+	idx := v.Def.FieldIdx
+	if fa := derefVal(fn, v); isDef(fa, OpFieldAddr, 1) {
+		info, ok = resolveAddr(fn.Value(fa.Def.Args[0]))
+		idx = fa.Def.FieldIdx
+	} else if isDef(v, OpField, 1) {
+		load := fn.Value(v.Def.Args[0])
+		if ptr := derefVal(fn, load); ptr != nil {
+			info, ok = resolveAddr(ptr)
+		} else {
+			info, ok = idxSlice(load, OpIndex)
 		}
 	}
-	return false
+	return ok && RodataSliceFieldAllNonZero(info, idx, sizes)
 }
 
-// RodataStringGlobalForValue returns the global and .rodata string entry when
-// val loads an immutable package-level embedded string global or a folded
-// sync.OnceValue string result.
-func RodataStringGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataStringEntry, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.RodataStringsIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
-		return nil, RodataStringEntry{}, false
+func RodataStringGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStringEntry, ok bool) {
+	if g == nil {
+		return
 	}
-	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValueString {
-		return g, res.String, true
+	if rg, r, fok := FoldedOnceValueResultForValue(fn, v, g); fok && r.Kind == FoldedOnceValueString {
+		return rg, r.String, true
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		if info, ok := globals.RodataStringsIR[val.Global]; ok {
-			return val.Global, info, true
-		}
-	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			if info, ok := globals.RodataStringsIR[op.Global]; ok {
-				return op.Global, info, true
-			}
-		}
-	}
-	return nil, RodataStringEntry{}, false
+	return lookupDirectOrDeref(fn, v, g.RodataStringsIR)
 }
 
-// RodataEmbedFSGlobalForValue returns the global and materialized embed.FS
-// metadata when val references an embedded embed.FS package global.
-func RodataEmbedFSGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataEmbedFSInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataEmbedFSIR) == 0 {
-		return nil, RodataEmbedFSInfo{}, false
+func RodataEmbedFSGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataEmbedFSInfo, ok bool) {
+	if g != nil {
+		return lookupDirectOrDeref(fn, v, g.RodataEmbedFSIR)
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		if info, ok := globals.RodataEmbedFSIR[val.Global]; ok {
-			return val.Global, info, true
-		}
-	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			if info, ok := globals.RodataEmbedFSIR[op.Global]; ok {
-				return op.Global, info, true
-			}
-		}
-	}
-	return nil, RodataEmbedFSInfo{}, false
+	return
 }
 
-// DataSliceGlobalForValue returns the global and writable .data slice
-// metadata when val loads a mutated //go:embed []byte global.
-func DataSliceGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataSliceInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.DataSlicesIR) == 0 {
-		return nil, RodataSliceInfo{}, false
+func DataSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataSliceInfo, ok bool) {
+	if g != nil {
+		return lookupDeref(fn, v, g.DataSlicesIR)
 	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			if info, ok := globals.DataSlicesIR[op.Global]; ok {
-				return op.Global, info, true
-			}
-		}
-	}
-	return nil, RodataSliceInfo{}, false
+	return
 }
 
-// RodataErrorSentinelForValue returns the global and canonical .rodata
-// errorString metadata when val loads a package-global errors.New("...") sentinel.
-func RodataErrorSentinelForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataErrorSentinelInfo, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.RodataErrorSentinelsIR) == 0 {
-		return nil, RodataErrorSentinelInfo{}, false
+func RodataErrorSentinelForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataErrorSentinelInfo, ok bool) {
+	if g != nil {
+		return lookupDirectOrDeref(fn, v, g.RodataErrorSentinelsIR)
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		if info, ok := globals.RodataErrorSentinelsIR[val.Global]; ok {
-			return val.Global, info, true
-		}
-	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			if info, ok := globals.RodataErrorSentinelsIR[op.Global]; ok {
-				return op.Global, info, true
-			}
-		}
-	}
-	return nil, RodataErrorSentinelInfo{}, false
+	return
 }
 
-// RodataMemPtrForValue returns the global and .rodata backing metadata when
-// val loads a folded package-global *T pointer or a non-nil folded
-// sync.OnceValue pointer result.
-func RodataMemPtrForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, RodataMemFieldInfo, bool) {
-	if fn == nil || val == nil || globals == nil || (len(globals.RodataMemPtrsIR) == 0 && len(globals.FoldedOnceValuesIR) == 0) {
-		return nil, RodataMemFieldInfo{}, false
+func RodataMemPtrForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataMemFieldInfo, ok bool) {
+	if g == nil {
+		return
 	}
-	if g, res, ok := FoldedOnceValueResultForValue(fn, val, globals); ok && res.Kind == FoldedOnceValuePtr && !res.IsNil {
-		return g, res.Mem, true
+	if rg, r, fok := FoldedOnceValueResultForValue(fn, v, g); fok && r.Kind == FoldedOnceValuePtr && !r.IsNil {
+		return rg, r.Mem, true
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		if info, ok := globals.RodataMemPtrsIR[val.Global]; ok {
-			return val.Global, info, true
-		}
-	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			if info, ok := globals.RodataMemPtrsIR[op.Global]; ok {
-				return op.Global, info, true
-			}
-		}
-	}
-	return nil, RodataMemFieldInfo{}, false
+	return lookupDirectOrDeref(fn, v, g.RodataMemPtrsIR)
 }
 
-// FoldedOnceValueCallForInst returns the global and frozen return metadata
-// when inst is a zero-argument call to a folded sync.OnceValue or
-// sync.OnceValues package global.
-func FoldedOnceValueCallForInst(fn *Func, inst *Inst, globals *GlobalLayout) (*Global, FoldedOnceValueInfo, bool) {
-	if fn == nil || inst == nil || inst.Operation != OpCall || inst.Call == nil ||
-		globals == nil || len(globals.FoldedOnceValuesIR) == 0 {
-		return nil, FoldedOnceValueInfo{}, false
+func FoldedOnceValueCallForInst(fn *Func, inst *Inst, g *GlobalLayout) (gl *Global, info FoldedOnceValueInfo, ok bool) {
+	if fn == nil || inst == nil || inst.Operation != OpCall || inst.Call == nil || g == nil {
+		return
 	}
-	call := inst.Call
-	if call.IsInvoke || call.Builtin != "" || call.StaticCallee != nil || call.StaticExt != nil || len(call.Args) != 0 {
-		return nil, FoldedOnceValueInfo{}, false
+	c := inst.Call
+	if c.IsInvoke || c.Builtin != "" || c.StaticCallee != nil || c.StaticExt != nil || len(c.Args) != 0 {
+		return
 	}
-	callee := fn.Value(call.Value)
-	if callee == nil || callee.Def == nil || callee.Def.Operation != OpUnOp ||
-		callee.Def.Token != token.MUL || len(callee.Def.Args) != 1 {
-		return nil, FoldedOnceValueInfo{}, false
+	if rg, fi, fok := lookupDeref(fn, fn.Value(c.Value), g.FoldedOnceValuesIR); fok && len(fi.Results) > 0 {
+		return rg, fi, true
 	}
-	op := fn.Value(callee.Def.Args[0])
-	if op == nil || op.Kind != ValGlobal || op.Global == nil {
-		return nil, FoldedOnceValueInfo{}, false
-	}
-	info, ok := globals.FoldedOnceValuesIR[op.Global]
-	if !ok || len(info.Results) == 0 {
-		return nil, FoldedOnceValueInfo{}, false
-	}
-	return op.Global, info, true
+	return
 }
 
-// FoldedOnceValueResultForValue returns the global and single frozen result
-// metadata when val is a 1-result call to a folded sync.OnceValue global or an
-// OpExtract (#0 or #1) from a 2-result call to a folded sync.OnceValues global.
-func FoldedOnceValueResultForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, FoldedOnceValueResult, bool) {
-	if fn == nil || val == nil || val.Def == nil || globals == nil || len(globals.FoldedOnceValuesIR) == 0 {
-		return nil, FoldedOnceValueResult{}, false
+func FoldedOnceValueResultForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, res FoldedOnceValueResult, ok bool) {
+	if fn == nil || v == nil || v.Def == nil || g == nil {
+		return
 	}
-	switch val.Def.Operation {
+	switch v.Def.Operation {
 	case OpCall:
-		g, info, ok := FoldedOnceValueCallForInst(fn, val.Def, globals)
-		if !ok || len(info.Results) != 1 {
-			return nil, FoldedOnceValueResult{}, false
+		if rg, info, cok := FoldedOnceValueCallForInst(fn, v.Def, g); cok && len(info.Results) == 1 {
+			return rg, info.Results[0], true
 		}
-		return g, info.Results[0], true
 	case OpExtract:
-		if len(val.Def.Args) != 1 || val.Def.FieldIdx < 0 {
-			return nil, FoldedOnceValueResult{}, false
+		if len(v.Def.Args) == 1 && v.Def.FieldIdx >= 0 {
+			if tup := fn.Value(v.Def.Args[0]); tup != nil && tup.Def != nil {
+				if rg, info, cok := FoldedOnceValueCallForInst(fn, tup.Def, g); cok && v.Def.FieldIdx < len(info.Results) {
+					return rg, info.Results[v.Def.FieldIdx], true
+				}
+			}
 		}
-		tuple := fn.Value(val.Def.Args[0])
-		if tuple == nil || tuple.Def == nil {
-			return nil, FoldedOnceValueResult{}, false
-		}
-		g, info, ok := FoldedOnceValueCallForInst(fn, tuple.Def, globals)
-		if !ok || val.Def.FieldIdx >= len(info.Results) {
-			return nil, FoldedOnceValueResult{}, false
-		}
-		return g, info.Results[val.Def.FieldIdx], true
 	}
-	return nil, FoldedOnceValueResult{}, false
+	return
 }
 
-// FoldedOnceValuePtrAddressForValue reports whether addr is a non-nil pointer
-// returned by a folded sync.OnceValue / sync.OnceValues global or a chain of
-// field/index/type projections derived from one.
-func FoldedOnceValuePtrAddressForValue(fn *Func, addr *Value, globals *GlobalLayout) (*Global, RodataMemFieldInfo, bool) {
-	if fn == nil || addr == nil || globals == nil || len(globals.FoldedOnceValuesIR) == 0 {
-		return nil, RodataMemFieldInfo{}, false
+func FoldedOnceValuePtrAddressForValue(fn *Func, addr *Value, g *GlobalLayout) (gl *Global, mem RodataMemFieldInfo, ok bool) {
+	if fn == nil || addr == nil || g == nil || len(g.FoldedOnceValuesIR) == 0 {
+		return
 	}
-	cur := addr
-	for range 16 {
-		if cur == nil || cur.Def == nil {
-			return nil, RodataMemFieldInfo{}, false
+	for cur, i := addr, 0; i < 16 && cur != nil && cur.Def != nil; i++ {
+		if rg, r, fok := FoldedOnceValueResultForValue(fn, cur, g); fok {
+			if r.Kind == FoldedOnceValuePtr && !r.IsNil {
+				return rg, r.Mem, true
+			}
+			return
 		}
-		if g, res, ok := FoldedOnceValueResultForValue(fn, cur, globals); ok {
-			if res.Kind == FoldedOnceValuePtr && !res.IsNil {
-				return g, res.Mem, true
-			}
-			return nil, RodataMemFieldInfo{}, false
-		}
-		switch cur.Def.Operation {
-		case OpFieldAddr:
-			if len(cur.Def.Args) != 1 {
-				return nil, RodataMemFieldInfo{}, false
-			}
+		switch {
+		case isDef(cur, OpFieldAddr, 1) || isDef(cur, OpIndexAddr, 2):
 			cur = fn.Value(cur.Def.Args[0])
-		case OpIndexAddr:
-			if len(cur.Def.Args) != 2 {
-				return nil, RodataMemFieldInfo{}, false
-			}
-			cur = fn.Value(cur.Def.Args[0])
-		case OpConvert, OpChangeType:
-			if len(cur.Def.Args) != 1 {
-				return nil, RodataMemFieldInfo{}, false
-			}
+		case isDef(cur, OpConvert, 1) || isDef(cur, OpChangeType, 1):
 			src := fn.Value(cur.Def.Args[0])
 			if src == nil || (!PreservesMemoryRepresentation(src.Type, cur.Type) && !IsUnsafePointerConversion(src.Type, cur.Type)) {
-				return nil, RodataMemFieldInfo{}, false
+				return
 			}
 			cur = src
 		default:
-			return nil, RodataMemFieldInfo{}, false
+			return
 		}
 	}
-	return nil, RodataMemFieldInfo{}, false
+	return
 }
 
-// HydratedFuncGlobalForValue returns the AST function expression bound to a
-// package-global func variable populated by a folded sync.OnceFunc.
-func HydratedFuncGlobalForValue(fn *Func, val *Value, globals *GlobalLayout) (*Global, ast.Expr, bool) {
-	if fn == nil || val == nil || globals == nil || len(globals.HydratedFuncGlobalsIR) == 0 {
-		return nil, nil, false
+func HydratedFuncGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, expr ast.Expr, ok bool) {
+	if g != nil {
+		return lookupDirectOrDeref(fn, v, g.HydratedFuncGlobalsIR)
 	}
-	if val.Kind == ValGlobal && val.Global != nil {
-		if expr, ok := globals.HydratedFuncGlobalsIR[val.Global]; ok {
-			return val.Global, expr, true
-		}
-	}
-	if val.Def != nil && val.Def.Operation == OpUnOp && val.Def.Token == token.MUL && len(val.Def.Args) == 1 {
-		op := fn.Value(val.Def.Args[0])
-		if op != nil && op.Kind == ValGlobal && op.Global != nil {
-			if expr, ok := globals.HydratedFuncGlobalsIR[op.Global]; ok {
-				return op.Global, expr, true
-			}
-		}
-	}
-	return nil, nil, false
+	return
 }
