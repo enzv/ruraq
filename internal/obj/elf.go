@@ -59,6 +59,7 @@ type Function struct {
 	Code         []byte
 	Instructions asm.Instructions
 	Source       SourceLocation
+	Global       bool
 }
 
 // Program describes one entry program and its metadata for ELF object assembly.
@@ -351,6 +352,9 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 	if len(programs) == 0 {
 		return nil, diag.Errorf("ruraq: object has no programs")
 	}
+	if programs[0].Program == nil {
+		return nil, diag.Errorf("ruraq: cannot write an empty program object")
+	}
 	if len(maps) != len(mapDescs) {
 		return nil, diag.Errorf("ruraq: map specs and map metadata differ in size")
 	}
@@ -365,6 +369,14 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 	var functions []Function
 	var allCoreRelocations []CORERelocation
 	var allBTFTypes []btf.Type
+	btfFuncsByName := make(map[string]*btf.Func)
+	for _, item := range programs {
+		for _, typ := range item.BTFTypes {
+			if fn, ok := typ.(*btf.Func); ok && fn.Name != "" {
+				btfFuncsByName[fn.Name] = fn
+			}
+		}
+	}
 	dataSections, err := MergeDataSections(programs)
 	if err != nil {
 		return nil, err
@@ -408,24 +420,31 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 		if err := ValidateKernelHelperLicense(program.Instructions, item.CORERelocations, program.License); err != nil {
 			return nil, err
 		}
-		if strings.ContainsRune(program.Name, '\x00') || program.Name == "" {
-			return nil, diag.Errorf("ruraq: program name is empty or contains a NUL byte")
-		}
-		if _, exists := programNames[program.Name]; exists {
-			return nil, diag.Errorf("ruraq: duplicate program name %q", program.Name)
-		}
-		programNames[program.Name] = struct{}{}
-		if program.SectionName == "" || program.SectionName == ".text" {
+		isTextLibrary := program.SectionName == ".text" && !item.HasContract
+		if program.SectionName == "" || (program.SectionName == ".text" && item.HasContract) {
 			return nil, diag.Errorf("ruraq: program section is empty or reserved")
-		}
-		if _, exists := sectionSet[program.SectionName]; !exists {
-			sectionSet[program.SectionName] = struct{}{}
-			sectionOrder = append(sectionOrder, program.SectionName)
 		}
 		if len(item.FunctionSymbols) == 0 {
 			return nil, diag.Errorf("ruraq: object has no entry function symbol")
 		}
-		part, err := SplitObjectFunctions(program.Instructions, item.FunctionSymbols, program.Name, item.BTFSources)
+		entryName := program.Name
+		if isTextLibrary && entryName == "" {
+			entryName = item.FunctionSymbols[0]
+		}
+		if strings.ContainsRune(entryName, '\x00') || entryName == "" {
+			return nil, diag.Errorf("ruraq: program name is empty or contains a NUL byte")
+		}
+		if _, exists := programNames[entryName]; exists {
+			return nil, diag.Errorf("ruraq: duplicate program name %q", entryName)
+		}
+		programNames[entryName] = struct{}{}
+		if !isTextLibrary {
+			if _, exists := sectionSet[program.SectionName]; !exists {
+				sectionSet[program.SectionName] = struct{}{}
+				sectionOrder = append(sectionOrder, program.SectionName)
+			}
+		}
+		part, err := SplitObjectFunctions(program.Instructions, item.FunctionSymbols, entryName, item.BTFSources)
 		if err != nil {
 			return nil, err
 		}
@@ -435,6 +454,8 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 			} else {
 				part[index].Section = ".text"
 			}
+			isHookEntry := index == 0 && !isTextLibrary
+			part[index].Global = resolveFunctionGlobal(part[index], isHookEntry, btfFuncsByName)
 		}
 		functions = append(functions, part...)
 		allCoreRelocations = append(allCoreRelocations, item.CORERelocations...)
@@ -444,24 +465,14 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 
 	sectionCode := make(map[string][]byte, len(sectionOrder)+1)
 	sectionOffsets := make(map[string]uint64, len(sectionOrder)+1)
-	dataSymbolIndexes := make(map[string]uint32)
-	dataSymbolCount := 0
-	dataVariableCount := 0
-	for _, section := range dataSections {
-		dataSymbolCount++
-		dataVariableCount += len(section.Variables)
-		dataSymbolIndexes[section.Name] = uint32(dataSymbolCount)
-	}
-	functionIndexes := make(map[string]uint32, len(functions))
-	functionValues := make(map[string]uint64, len(functions))
+	seenFunctionSymbols := make(map[string]struct{}, len(functions))
 	for index := range functions {
 		function := &functions[index]
-		if _, exists := functionIndexes[function.Symbol]; exists {
+		if _, exists := seenFunctionSymbols[function.Symbol]; exists {
 			return nil, diag.Errorf("ruraq: duplicate object function symbol %q", function.Symbol)
 		}
-		functionIndexes[function.Symbol] = uint32(dataSymbolCount + dataVariableCount + index + 1)
+		seenFunctionSymbols[function.Symbol] = struct{}{}
 		function.Value = sectionOffsets[function.Section]
-		functionValues[function.Symbol] = function.Value
 		sectionOffsets[function.Section] += function.Instructions.Size()
 	}
 
@@ -476,14 +487,7 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 		}
 	}
 	kfuncNames := slices.Sorted(stdmaps.Keys(kfuncSet))
-	mapSymbolIndexes := make(map[string]uint32, len(mapSymbols))
-	for index, symbol := range mapSymbols {
-		mapSymbolIndexes[symbol.Name] = uint32(dataSymbolCount + dataVariableCount + len(functions) + index + 1)
-	}
-	kfuncSymbolIndexes := make(map[string]uint32, len(kfuncNames))
-	for index, name := range kfuncNames {
-		kfuncSymbolIndexes[name] = uint32(dataSymbolCount + dataVariableCount + len(functions) + len(mapSymbols) + index + 1)
-	}
+	layout := planELFSymbolLayout(functions, dataSections, mapSymbols, kfuncNames, structOpsTables)
 	sectionRelocations := make(map[string][]Relocation, len(sectionOrder)+1)
 	var metadataSections []Section
 	localTypeIDs := make(map[string]uint32)
@@ -504,25 +508,47 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 	if err := applyLocalTypeIDRelocations(programs, functions, allCoreRelocations, localTypeIDs); err != nil {
 		return nil, err
 	}
+	funcTargets := make(map[string]functionRelocTarget, len(functions))
+	for _, function := range functions {
+		if function.Global {
+			funcTargets[function.Symbol] = functionRelocTarget{
+				SymbolIndex: layout.functionSymbolIndexes[function.Symbol],
+				Value:       function.Value,
+				Local:       false,
+			}
+		} else {
+			funcTargets[function.Symbol] = functionRelocTarget{
+				SymbolIndex: layout.codeSectionSymbolIndexes[function.Section],
+				Value:       function.Value,
+				Local:       true,
+			}
+		}
+	}
+	entrySymbol := ""
+	if functions[0].Section != ".text" {
+		entrySymbol = functions[0].Symbol
+	}
 	for index := range functions {
 		function := &functions[index]
 		var relocations []Relocation
-		function.Code, relocations, err = MarshalObjectFunction(*function, functionIndexes, functionValues, mapSymbolIndexes, dataSymbolIndexes, kfuncSymbolIndexes, functions[0].Symbol, function.Value, byteOrder)
+		function.Code, relocations, err = marshalObjectFunction(*function, funcTargets, layout.mapSymbolIndexes, layout.dataSymbolIndexes, layout.kfuncSymbolIndexes, entrySymbol, function.Value, byteOrder)
 		if err != nil {
 			return nil, diag.Wrap(fmt.Sprintf("ruraq: encode function %s", function.Name), err)
 		}
 		sectionCode[function.Section] = append(sectionCode[function.Section], function.Code...)
 		sectionRelocations[function.Section] = append(sectionRelocations[function.Section], relocations...)
 	}
-	object, err := buildELFPrograms(programs, functions, sectionOrder, sectionCode, sectionRelocations, mapData, mapSymbols, dataSections, kfuncNames, metadataSections, byteOrder, structOpsTables)
+	object, err := buildELFPrograms(programs, functions, layout, sectionOrder, sectionCode, sectionRelocations, mapData, mapSymbols, dataSections, kfuncNames, metadataSections, byteOrder, structOpsTables)
 	if err != nil {
 		return nil, err
 	}
 	wantPrograms := make(map[string]*ebpf.ProgramSpec, len(programs))
 	for _, item := range programs {
-		wantPrograms[item.Program.Name] = item.Program
+		if item.Program.SectionName != ".text" {
+			wantPrograms[item.Program.Name] = item.Program
+		}
 	}
-	wantObjectMaps := expectedCiliumObjectMaps(objectMaps, objectMapDescs, dataSections, sectionRelocations)
+	wantObjectMaps := expectedCiliumObjectMaps(objectMaps, objectMapDescs, dataSections, layout.dataSymbolIndexes, sectionRelocations)
 	for _, tbl := range structOpsTables {
 		wantObjectMaps[tbl.MapName] = &ebpf.MapSpec{
 			Type: ebpf.StructOpsMap, KeySize: 4, ValueSize: tbl.BTFStruct.Size, MaxEntries: 1, Flags: BPFFlagLink,
@@ -534,15 +560,127 @@ func WriteELFPrograms(programs []Program, maps map[string]*ebpf.MapSpec, mapDesc
 	return object, nil
 }
 
+func resolveFunctionGlobal(fn Function, isHookEntry bool, btfFuncs map[string]*btf.Func) bool {
+	if fn.Global {
+		return true
+	}
+	if len(fn.Instructions) > 0 {
+		if metadata := btf.FuncMetadata(&fn.Instructions[0]); metadata != nil {
+			if metadata.Linkage == btf.GlobalFunc {
+				return true
+			}
+			if metadata.Linkage == btf.StaticFunc {
+				return isHookEntry
+			}
+		}
+	}
+	if btfFunc := btfFuncs[fn.Name]; btfFunc != nil {
+		if btfFunc.Linkage == btf.GlobalFunc {
+			return true
+		}
+		if btfFunc.Linkage == btf.StaticFunc {
+			return isHookEntry
+		}
+	}
+	if btfFunc := btfFuncs[fn.Symbol]; btfFunc != nil {
+		if btfFunc.Linkage == btf.GlobalFunc {
+			return true
+		}
+		if btfFunc.Linkage == btf.StaticFunc {
+			return isHookEntry
+		}
+	}
+	return isHookEntry
+}
+
+type elfSymbolLayout struct {
+	codeSectionSymbols       []string
+	localFunctions           []int
+	globalFunctions          []int
+	dataSymbolIndexes        map[string]uint32
+	codeSectionSymbolIndexes map[string]uint32
+	functionSymbolIndexes    map[string]uint32
+	functionSymbolByName     map[string]uint32
+	mapSymbolIndexes         map[string]uint32
+	kfuncSymbolIndexes       map[string]uint32
+	shInfo                   uint32
+	dataVariableCount        int
+	symbolCount              int
+}
+
+func planELFSymbolLayout(functions []Function, dataSections []DataSection, mapSymbols []MapSymbol, kfuncNames []string, structOpsTables []StructOpsTableEmission) elfSymbolLayout {
+	layout := elfSymbolLayout{
+		dataSymbolIndexes:        make(map[string]uint32, len(dataSections)),
+		codeSectionSymbolIndexes: make(map[string]uint32),
+		functionSymbolIndexes:    make(map[string]uint32, len(functions)),
+		functionSymbolByName:     make(map[string]uint32, len(functions)),
+		mapSymbolIndexes:         make(map[string]uint32, len(mapSymbols)),
+		kfuncSymbolIndexes:       make(map[string]uint32, len(kfuncNames)),
+	}
+	for index, fn := range functions {
+		if fn.Global {
+			layout.globalFunctions = append(layout.globalFunctions, index)
+		} else {
+			layout.localFunctions = append(layout.localFunctions, index)
+		}
+	}
+
+	// Slot 0 is STN_UNDEF; slots 1..S are STB_LOCAL STT_SECTION symbols for
+	// data and code sections needing relocations.
+	next := uint32(1)
+	for _, section := range dataSections {
+		layout.dataSymbolIndexes[section.Name] = next
+		layout.dataVariableCount += len(section.Variables)
+		next++
+	}
+	for _, fnIndex := range layout.localFunctions {
+		sectionName := functions[fnIndex].Section
+		if _, exists := layout.codeSectionSymbolIndexes[sectionName]; exists {
+			continue
+		}
+		layout.codeSectionSymbols = append(layout.codeSectionSymbols, sectionName)
+		layout.codeSectionSymbolIndexes[sectionName] = next
+		next++
+	}
+
+	// Slots S+1..S+L are STB_LOCAL STT_FUNC private helper functions.
+	for _, fnIndex := range layout.localFunctions {
+		fn := functions[fnIndex]
+		layout.functionSymbolIndexes[fn.Symbol] = next
+		layout.functionSymbolByName[fn.Name] = next
+		next++
+	}
+
+	// ELF64 SHT_SYMTAB invariant: sh_info is the index of the first non-local symbol.
+	layout.shInfo = next
+
+	// Slots sh_info.. are STB_GLOBAL symbols: data variables, global functions,
+	// maps, kfunc externs, and struct_ops tables.
+	next += uint32(layout.dataVariableCount)
+	for _, fnIndex := range layout.globalFunctions {
+		fn := functions[fnIndex]
+		layout.functionSymbolIndexes[fn.Symbol] = next
+		layout.functionSymbolByName[fn.Name] = next
+		next++
+	}
+	for _, symbol := range mapSymbols {
+		layout.mapSymbolIndexes[symbol.Name] = next
+		next++
+	}
+	for _, name := range kfuncNames {
+		layout.kfuncSymbolIndexes[name] = next
+		next++
+	}
+	next += uint32(len(structOpsTables))
+	layout.symbolCount = int(next)
+	return layout
+}
+
 // expectedCiliumObjectMaps returns maps the ELF reader materializes. Explicit
 // BPF maps are represented in .maps. Data sections are materialized when they
 // have a variable symbol or a relocation from program code; unreferenced
 // anonymous sections are discarded by the Cilium ELF reader.
-func expectedCiliumObjectMaps(maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor, dataSections []DataSection, relocations map[string][]Relocation) map[string]*ebpf.MapSpec {
-	dataSectionSymbols := make(map[string]uint32, len(dataSections))
-	for index, section := range dataSections {
-		dataSectionSymbols[section.Name] = uint32(index + 1)
-	}
+func expectedCiliumObjectMaps(maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor, dataSections []DataSection, dataSectionSymbols map[string]uint32, relocations map[string][]Relocation) map[string]*ebpf.MapSpec {
 	referencedSymbols := make(map[uint32]bool)
 	for _, sectionRelocations := range relocations {
 		for _, relocation := range sectionRelocations {
@@ -696,9 +834,27 @@ func SplitObjectFunctions(instructions asm.Instructions, symbols []string, entry
 	return functions, nil
 }
 
+type functionRelocTarget struct {
+	SymbolIndex uint32
+	Value       uint64
+	Local       bool
+}
+
 // MarshalObjectFunction encodes one Function's BPF instructions and collects
 // its ELF relocations.
 func MarshalObjectFunction(function Function, functionIndexes map[string]uint32, functionValues map[string]uint64, mapSymbols, dataSymbols, kfuncSymbols map[string]uint32, entrySymbol string, sectionOffset uint64, byteOrder binary.ByteOrder) ([]byte, []Relocation, error) {
+	funcTargets := make(map[string]functionRelocTarget, len(functionIndexes))
+	for symbol, index := range functionIndexes {
+		funcTargets[symbol] = functionRelocTarget{
+			SymbolIndex: index,
+			Value:       functionValues[symbol],
+			Local:       false,
+		}
+	}
+	return marshalObjectFunction(function, funcTargets, mapSymbols, dataSymbols, kfuncSymbols, entrySymbol, sectionOffset, byteOrder)
+}
+
+func marshalObjectFunction(function Function, funcTargets map[string]functionRelocTarget, mapSymbols, dataSymbols, kfuncSymbols map[string]uint32, entrySymbol string, sectionOffset uint64, byteOrder binary.ByteOrder) ([]byte, []Relocation, error) {
 	code := append(asm.Instructions(nil), function.Instructions...)
 	emittedName := function.Name
 	var relocations []Relocation
@@ -727,31 +883,36 @@ func MarshalObjectFunction(function Function, functionIndexes map[string]uint32,
 			continue
 		}
 		if instruction.IsFunctionReference() && instruction.Src == asm.PseudoFunc {
-			symbolIndex, ok := functionIndexes[reference]
+			target, ok := funcTargets[reference]
 			if !ok {
 				return nil, nil, diag.Errorf("callback reference names unknown subprogram %q", reference)
 			}
-			functionOffset, ok := functionValues[reference]
-			if !ok || functionOffset > math.MaxInt64 {
+			if target.Value > math.MaxInt64 {
 				return nil, nil, diag.Errorf("callback reference %q has no representable instruction offset", reference)
 			}
-			instruction.Constant = int64(functionOffset)
+			instruction.Constant = int64(target.Value)
 			relocations = append(relocations, Relocation{
 				Offset:      sectionOffset + iterator.Offset.Bytes(),
-				SymbolIndex: symbolIndex,
+				SymbolIndex: target.SymbolIndex,
 				TypeID:      BPFRel64_64,
 			})
 			code[iterator.Index] = instruction.WithReference("")
 			continue
 		}
 		if instruction.OpCode.JumpOp() == asm.Call {
-			symbolIndex, ok := functionIndexes[reference]
-			if !ok || reference == entrySymbol {
+			target, ok := funcTargets[reference]
+			if !ok || (entrySymbol != "" && reference == entrySymbol) {
 				return nil, nil, diag.Errorf("call references unknown or invalid subprogram %q", reference)
+			}
+			if target.Local {
+				if target.Value%asm.InstructionSize != 0 || target.Value/asm.InstructionSize > math.MaxInt32 {
+					return nil, nil, diag.Errorf("call target %q has no representable instruction offset", reference)
+				}
+				instruction.Constant = int64(target.Value/asm.InstructionSize) - 1
 			}
 			relocations = append(relocations, Relocation{
 				Offset:      sectionOffset + iterator.Offset.Bytes(),
-				SymbolIndex: symbolIndex,
+				SymbolIndex: target.SymbolIndex,
 				TypeID:      BPFRel64_32,
 			})
 			code[iterator.Index] = instruction.WithReference("")
@@ -832,7 +993,7 @@ func RestoreArenaAddressSpaceCasts(code asm.Instructions, encoded []byte, byteOr
 	return nil
 }
 
-func buildELFPrograms(programs []Program, functions []Function, programSections []string, code map[string][]byte, relocations map[string][]Relocation, mapData []byte, mapSymbols []MapSymbol, dataSections []DataSection, kfuncNames []string, metadataSections []Section, byteOrder binary.ByteOrder, structOpsTables []StructOpsTableEmission) ([]byte, error) {
+func buildELFPrograms(programs []Program, functions []Function, layout elfSymbolLayout, programSections []string, code map[string][]byte, relocations map[string][]Relocation, mapData []byte, mapSymbols []MapSymbol, dataSections []DataSection, kfuncNames []string, metadataSections []Section, byteOrder binary.ByteOrder, structOpsTables []StructOpsTableEmission) ([]byte, error) {
 	for section, instructions := range code {
 		if section == "" || len(instructions)%8 != 0 {
 			return nil, diag.Errorf("ruraq: encoded instruction stream for %q has invalid size %d", section, len(instructions))
@@ -840,10 +1001,6 @@ func buildELFPrograms(programs []Program, functions []Function, programSections 
 	}
 	if len(programs) == 0 || programs[0].Program == nil {
 		return nil, diag.Errorf("ruraq: object has no programs")
-	}
-	dataVariableCount := 0
-	for _, dataSection := range dataSections {
-		dataVariableCount += len(dataSection.Variables)
 	}
 	sections := []Section{
 		{},
@@ -884,10 +1041,6 @@ func buildELFPrograms(programs []Program, functions []Function, programSections 
 	}
 	relocatableSections := append(append([]string(nil), programSections...), ".text")
 	if len(structOpsTables) != 0 {
-		funcSymByName := make(map[string]uint32, len(functions))
-		for index, fn := range functions {
-			funcSymByName[fn.Name] = uint32(len(dataSections) + dataVariableCount + 1 + index)
-		}
 		var totalSize uint32
 		var tableRelocs []Relocation
 		for _, tbl := range structOpsTables {
@@ -895,7 +1048,7 @@ func buildELFPrograms(programs []Program, functions []Function, programSections 
 				totalSize = end
 			}
 			for _, rel := range tbl.Relocs {
-				symIdx, ok := funcSymByName[rel.EntryName]
+				symIdx, ok := layout.functionSymbolByName[rel.EntryName]
 				if !ok {
 					return nil, diag.Errorf("ruraq: struct_ops callback %q has no ELF function symbol", rel.EntryName)
 				}
@@ -925,7 +1078,7 @@ func buildELFPrograms(programs []Program, functions []Function, programSections 
 	sections = append(sections, metadataSections...)
 
 	stringTable := []byte{0}
-	stringOffsets := make(map[string]uint32, len(functions)+len(mapSymbols)+len(kfuncNames)+dataVariableCount)
+	stringOffsets := make(map[string]uint32, len(functions)+len(mapSymbols)+len(kfuncNames)+layout.dataVariableCount)
 	addString := func(name string) uint32 {
 		if offset, exists := stringOffsets[name]; exists {
 			return offset
@@ -969,32 +1122,62 @@ func buildELFPrograms(programs []Program, functions []Function, programSections 
 	sections = append(sections, Section{Name: ".strtab", Type: elf.SHT_STRTAB, Data: stringTable, Align: 1})
 	symtabIndex := uint32(len(sections))
 
-	dataSymbolCount := len(dataSections)
-	symbolCount := 1 + dataSymbolCount + dataVariableCount + len(functions) + len(mapSymbols) + len(kfuncNames) + len(structOpsTables)
-	symbolTable := make([]byte, symbolCount*ELFSymbolSize)
-	for index, dataSection := range dataSections {
-		symbolIndex := index + 1
-		symbol := symbolTable[symbolIndex*ELFSymbolSize : (symbolIndex+1)*ELFSymbolSize]
+	symbolTable := make([]byte, layout.symbolCount*ELFSymbolSize)
+	writeSymbol := func(index uint32) []byte {
+		return symbolTable[int(index)*ELFSymbolSize : (int(index)+1)*ELFSymbolSize]
+	}
+
+	// Slots 1..S: STB_LOCAL STT_SECTION symbols for data and code sections.
+	nextSym := uint32(1)
+	for _, dataSection := range dataSections {
+		symbol := writeSymbol(nextSym)
 		symbol[4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
 		byteOrder.PutUint16(symbol[6:8], dataIndexes[dataSection.Name])
+		nextSym++
 	}
-	dataVariableStart := dataSymbolCount + 1
-	dataVariableIndex := 0
+	for _, secName := range layout.codeSectionSymbols {
+		sectionIndex := sectionIndexes[secName]
+		if sectionIndex == 0 {
+			return nil, diag.Errorf("ruraq: missing ELF section %q for local symbol relocations", secName)
+		}
+		symbol := writeSymbol(nextSym)
+		symbol[4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_SECTION)
+		byteOrder.PutUint16(symbol[6:8], sectionIndex)
+		nextSym++
+	}
+
+	// Slots S+1..S+L: STB_LOCAL STT_FUNC private helper functions.
+	for _, fnIndex := range layout.localFunctions {
+		function := functions[fnIndex]
+		symbol := writeSymbol(nextSym)
+		byteOrder.PutUint32(symbol[0:4], stringOffsets[function.Name])
+		symbol[4] = elf.ST_INFO(elf.STB_LOCAL, elf.STT_FUNC)
+		sectionIndex := sectionIndexes[function.Section]
+		if sectionIndex == 0 {
+			return nil, diag.Errorf("ruraq: function %q refers to missing ELF section %q", function.Name, function.Section)
+		}
+		byteOrder.PutUint16(symbol[6:8], sectionIndex)
+		byteOrder.PutUint64(symbol[8:16], function.Value)
+		byteOrder.PutUint64(symbol[16:24], uint64(len(function.Code)))
+		nextSym++
+	}
+
+	// Slots sh_info..: STB_GLOBAL symbols (data variables, global functions,
+	// maps, kfunc externs, and struct_ops tables).
 	for _, dataSection := range dataSections {
 		for _, variable := range dataSection.Variables {
-			symbolIndex := dataVariableStart + dataVariableIndex
-			symbol := symbolTable[symbolIndex*ELFSymbolSize : (symbolIndex+1)*ELFSymbolSize]
+			symbol := writeSymbol(nextSym)
 			byteOrder.PutUint32(symbol[0:4], stringOffsets[variable.Name])
 			symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
 			byteOrder.PutUint16(symbol[6:8], dataIndexes[dataSection.Name])
 			byteOrder.PutUint64(symbol[8:16], uint64(variable.Offset))
 			byteOrder.PutUint64(symbol[16:24], uint64(variable.Size))
-			dataVariableIndex++
+			nextSym++
 		}
 	}
-	for index, function := range functions {
-		symbolIndex := dataSymbolCount + dataVariableCount + index + 1
-		symbol := symbolTable[symbolIndex*ELFSymbolSize : (symbolIndex+1)*ELFSymbolSize]
+	for _, fnIndex := range layout.globalFunctions {
+		function := functions[fnIndex]
+		symbol := writeSymbol(nextSym)
 		byteOrder.PutUint32(symbol[0:4], stringOffsets[function.Name])
 		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC)
 		sectionIndex := sectionIndexes[function.Section]
@@ -1004,34 +1187,35 @@ func buildELFPrograms(programs []Program, functions []Function, programSections 
 		byteOrder.PutUint16(symbol[6:8], sectionIndex)
 		byteOrder.PutUint64(symbol[8:16], function.Value)
 		byteOrder.PutUint64(symbol[16:24], uint64(len(function.Code)))
+		nextSym++
 	}
-	for index, mapSymbol := range mapSymbols {
-		symbolIndex := dataSymbolCount + dataVariableCount + len(functions) + index + 1
-		symbol := symbolTable[symbolIndex*ELFSymbolSize : (symbolIndex+1)*ELFSymbolSize]
+	for _, mapSymbol := range mapSymbols {
+		symbol := writeSymbol(nextSym)
 		byteOrder.PutUint32(symbol[0:4], stringOffsets[mapSymbol.Name])
 		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
 		byteOrder.PutUint16(symbol[6:8], mapSectionIndex)
 		byteOrder.PutUint64(symbol[8:16], mapSymbol.Offset)
 		byteOrder.PutUint64(symbol[16:24], mapSymbol.Size)
+		nextSym++
 	}
-	kfuncStart := dataSymbolCount + dataVariableCount + len(functions) + len(mapSymbols) + 1
-	for index, name := range kfuncNames {
-		symbol := symbolTable[(kfuncStart+index)*ELFSymbolSize : (kfuncStart+index+1)*ELFSymbolSize]
+	for _, name := range kfuncNames {
+		symbol := writeSymbol(nextSym)
 		byteOrder.PutUint32(symbol[0:4], stringOffsets[name])
 		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_NOTYPE)
 		// SHN_UNDEF (zero) keeps the kfunc as a linker-resolved kernel symbol.
+		nextSym++
 	}
-	structOpsStart := kfuncStart + len(kfuncNames)
-	for index, tbl := range structOpsTables {
-		symbol := symbolTable[(structOpsStart+index)*ELFSymbolSize : (structOpsStart+index+1)*ELFSymbolSize]
+	for _, tbl := range structOpsTables {
+		symbol := writeSymbol(nextSym)
 		byteOrder.PutUint32(symbol[0:4], stringOffsets[tbl.MapName])
 		symbol[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
 		byteOrder.PutUint16(symbol[6:8], sectionIndexes[StructOpsLinkSection])
 		byteOrder.PutUint64(symbol[8:16], uint64(tbl.Offset))
 		byteOrder.PutUint64(symbol[16:24], uint64(tbl.BTFStruct.Size))
+		nextSym++
 	}
 	sections[strtabIndex].Data = stringTable
-	sections = append(sections, Section{Name: ".symtab", Type: elf.SHT_SYMTAB, Data: symbolTable, Align: 8, Link: strtabIndex, Info: uint32(dataSymbolCount + 1), EntrySize: ELFSymbolSize})
+	sections = append(sections, Section{Name: ".symtab", Type: elf.SHT_SYMTAB, Data: symbolTable, Align: 8, Link: strtabIndex, Info: layout.shInfo, EntrySize: ELFSymbolSize})
 	for section, relocationIndex := range sectionsByName {
 		sections[relocationIndex].Link = symtabIndex
 		sections[relocationIndex].Info = uint32(sectionIndexes[section])
