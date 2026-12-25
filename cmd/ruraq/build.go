@@ -149,6 +149,26 @@ func populateKernelBTF(workingDir, kernelBTFPath string, options *compiler.Optio
 	return nil
 }
 
+func missPatternsAndDirs(workingDir string, missPkgs []listPackage, fallbackPatterns []string) (patterns, dirs []string, usedFallback bool) {
+	seenPatterns := make(map[string]bool, len(missPkgs))
+	patterns = make([]string, 0, len(missPkgs))
+	dirs = make([]string, 0, len(missPkgs))
+	for _, pkg := range missPkgs {
+		p := packagePatternForListPackage(workingDir, pkg)
+		if p == "" {
+			return fallbackPatterns, nil, true
+		}
+		if !seenPatterns[p] {
+			seenPatterns[p] = true
+			patterns = append(patterns, p)
+		}
+		if pkg.Dir != "" {
+			dirs = append(dirs, pkg.Dir)
+		}
+	}
+	return patterns, dirs, false
+}
+
 func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer, logger *slog.Logger) error {
 	if allGoFiles(opts.patterns) {
 		return errors.New("ruraq: generated mode requires Go packages, not individual .go files; use -elf-only for file-list compilation")
@@ -158,74 +178,147 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 		return errors.New("ruraq: -o cannot be used with multi-package generated builds")
 	}
 
-	cacheKey, hasCacheKey := computeBuildCacheKey(workingDir, opts, options.BuildTags)
-	if hasCacheKey && !opts.forceRebuild {
-		if entries, ok := readCacheTar(cacheKey.dir, cacheKey.key); ok {
-			if handled, err := applyCachedGeneratedBuild(cacheKey.target, opts, entries, stderr); handled {
-				return err
-			}
-		}
-	}
-
-	if err := populateKernelBTF(workingDir, opts.kernelBTFPath, options); err != nil {
-		return err
-	}
-
-	overlay, err := buildBootstrapOverlay(workingDir, opts.patterns)
-	if err != nil {
-		return err
-	}
-	options.Overlay = overlay
-
-	buildCompileCount.Add(1)
-	pkgs, err := newCompilerWithLogger(logger).CompilePackages(workingDir, opts.patterns, opts.entry, opts.split, options)
-	if err != nil {
-		return compiler.FormatBuildError(workingDir, err)
-	}
-
 	mode := artifactModeGrouped
 	if opts.split {
 		mode = artifactModeSplit
 	}
 
+	disc, discovered, err := discoverBuildTargets(workingDir, opts, options.BuildTags, true)
+	if err != nil {
+		return err
+	}
+
 	var plans []packagePlan
+	cachedPlanPaths := make(map[string]bool)
 	var emptyOwned []emptyOwnedPackage
-	for _, pkg := range pkgs {
-		if pkg.Library {
-			return compiler.FormatError("ruraq: package %s contains only //ruraq:export functions; linkable BPF library objects require -elf-only", pkg.PackagePath)
-		}
-		if len(pkg.Objects) == 0 {
-			owned, err := findEmptyOwnedPackage(pkg.PackagePath, pkg.PackageDir)
-			if err != nil {
-				return err
+	var missPatterns []string
+	var missDirs []string
+	useFallbackOverlay := !discovered
+	missKeys := make(map[string]string)
+
+	if discovered {
+		if len(disc.candidates) == 0 && len(disc.uncachedTargets) == 0 && len(disc.emptyOwned) == 0 {
+			if opts.entry != "" {
+				return compiler.FormatError("ruraq: entry %q not found in the selected Go packages", opts.entry)
 			}
-			if owned != nil {
-				emptyOwned = append(emptyOwned, *owned)
+			if multiplePackageRequest {
+				return nil
 			}
-			continue
+			return errors.New("ruraq: no supported eBPF entry found in the selected Go package")
 		}
 
-		entries := make([]compiledEntry, 0, len(pkg.Objects))
-		for _, obj := range pkg.Objects {
-			entries = append(entries, compiledEntry{
-				entry:  obj.Entry,
-				object: obj.Object,
-			})
+		emptyOwned = append(emptyOwned, disc.emptyOwned...)
+		var missPkgs []listPackage
+		for i := range disc.candidates {
+			cand := &disc.candidates[i]
+			if disc.cacheDir != "" && cand.cacheKey != "" && !opts.forceRebuild {
+				if entries, ok := readCacheTar(disc.cacheDir, cand.cacheKey); ok {
+					plan, handled, planErr := planCachedGeneratedPackage(&cand.pkg, opts, entries)
+					if planErr != nil {
+						return planErr
+					}
+					if handled {
+						plans = append(plans, plan)
+						cachedPlanPaths[plan.packagePath] = true
+						continue
+					}
+				}
+			}
+			missPkgs = append(missPkgs, cand.pkg)
+			if cand.cacheKey != "" {
+				missKeys[cand.pkg.ImportPath] = cand.cacheKey
+			}
 		}
-		plan, err := planPackageArtifacts(packagePlanInput{
-			packagePath:  pkg.PackagePath,
-			packageName:  pkg.PackageName,
-			packageDir:   pkg.PackageDir,
-			isMainModule: pkg.IsMainModule,
-			mode:         mode,
-			output:       opts.output,
-			entries:      entries,
-		})
+		missPkgs = append(missPkgs, disc.uncachedTargets...)
+		if len(missPkgs) > 0 {
+			missPatterns, missDirs, useFallbackOverlay = missPatternsAndDirs(workingDir, missPkgs, opts.patterns)
+		}
+	} else {
+		missPatterns = opts.patterns
+	}
+
+	type freshCacheWrite struct {
+		key     string
+		entries []cacheEntry
+	}
+	var freshCacheWrites []freshCacheWrite
+
+	if len(missPatterns) > 0 {
+		if err := populateKernelBTF(workingDir, opts.kernelBTFPath, options); err != nil {
+			return err
+		}
+
+		var overlay map[string][]byte
+		if useFallbackOverlay {
+			overlay, err = buildBootstrapOverlay(workingDir, missPatterns)
+		} else {
+			overlay, err = buildBootstrapOverlayForDirs(missDirs)
+		}
 		if err != nil {
 			return err
 		}
-		plans = append(plans, plan)
+		options.Overlay = overlay
+
+		buildCompileCount.Add(1)
+		pkgs, err := newCompilerWithLogger(logger).CompilePackages(workingDir, missPatterns, opts.entry, opts.split, options)
+		if err != nil {
+			return compiler.FormatBuildError(workingDir, err)
+		}
+
+		for _, pkg := range pkgs {
+			if pkg.Library {
+				return compiler.FormatError("ruraq: package %s contains only //ruraq:export functions; linkable BPF library objects require -elf-only", pkg.PackagePath)
+			}
+			if len(pkg.Objects) == 0 {
+				owned, ownedErr := findEmptyOwnedPackage(pkg.PackagePath, pkg.PackageDir)
+				if ownedErr != nil {
+					return ownedErr
+				}
+				if owned != nil {
+					emptyOwned = append(emptyOwned, *owned)
+				}
+				continue
+			}
+
+			entries := make([]compiledEntry, 0, len(pkg.Objects))
+			for _, obj := range pkg.Objects {
+				entries = append(entries, compiledEntry{
+					entry:  obj.Entry,
+					object: obj.Object,
+				})
+			}
+			plan, planErr := planPackageArtifacts(packagePlanInput{
+				packagePath:  pkg.PackagePath,
+				packageName:  pkg.PackageName,
+				packageDir:   pkg.PackageDir,
+				isMainModule: pkg.IsMainModule,
+				mode:         mode,
+				output:       opts.output,
+				entries:      entries,
+			})
+			if planErr != nil {
+				return planErr
+			}
+			plans = append(plans, plan)
+			if disc.cacheDir != "" {
+				if key := missKeys[pkg.PackagePath]; key != "" {
+					if cacheEntries := generatedCacheEntriesForPackage(pkg, plan, opts.output, mode); len(cacheEntries) > 0 {
+						freshCacheWrites = append(freshCacheWrites, freshCacheWrite{
+							key:     key,
+							entries: cacheEntries,
+						})
+					}
+				}
+			}
+		}
 	}
+
+	sort.Slice(plans, func(i, j int) bool {
+		return plans[i].packagePath < plans[j].packagePath
+	})
+	sort.Slice(emptyOwned, func(i, j int) bool {
+		return emptyOwned[i].packagePath < emptyOwned[j].packagePath
+	})
 
 	// Validate explicit entry selection before reporting or touching any
 	// previously managed packages so a mistyped -entry never triggers cleanup.
@@ -239,18 +332,27 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 		return errors.New("ruraq: no supported eBPF entry found in the selected Go package")
 	}
 
+	writeFreshCaches := func() {
+		if disc.cacheDir == "" || len(emptyOwned) != 0 {
+			return
+		}
+		for _, w := range freshCacheWrites {
+			_ = writeCacheTar(disc.cacheDir, w.key, w.entries)
+		}
+	}
+
 	if opts.check {
 		if err := checkPackagePlans(plans, emptyOwned); err != nil {
 			return err
 		}
-		if hasCacheKey && len(plans) == 1 && len(emptyOwned) == 0 {
-			if entries := generatedCacheEntries(pkgs, plans[0], opts.output, mode); len(entries) > 0 {
-				_ = writeCacheTar(cacheKey.dir, cacheKey.key, entries)
-			}
-		}
+		writeFreshCaches()
 		if opts.verbose {
 			for _, plan := range plans {
-				_, _ = fmt.Fprintf(stderr, "ruraq: checked %s (%d artifacts, %s)\n", plan.packagePath, len(plan.artifacts), generatedGoFileName)
+				suffix := ""
+				if cachedPlanPaths[plan.packagePath] {
+					suffix = " (cached)"
+				}
+				_, _ = fmt.Fprintf(stderr, "ruraq: checked %s (%d artifacts, %s)%s\n", plan.packagePath, len(plan.artifacts), generatedGoFileName, suffix)
 			}
 		}
 		return nil
@@ -259,25 +361,25 @@ func runBuildGenerated(workingDir string, opts buildOptions, options *compiler.O
 	if err := publishPackagePlans(plans, emptyOwned); err != nil {
 		return err
 	}
-	if hasCacheKey && len(plans) == 1 && len(emptyOwned) == 0 {
-		if entries := generatedCacheEntries(pkgs, plans[0], opts.output, mode); len(entries) > 0 {
-			_ = writeCacheTar(cacheKey.dir, cacheKey.key, entries)
-		}
-	}
+	writeFreshCaches()
 	if opts.verbose {
 		for _, plan := range plans {
-			for _, a := range plan.artifacts {
-				_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s)\n", a.absPath, plan.packagePath)
+			suffix := ""
+			if cachedPlanPaths[plan.packagePath] {
+				suffix = " (cached)"
 			}
-			_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s)\n", plan.goFilePath, plan.packagePath)
+			for _, a := range plan.artifacts {
+				_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s)%s\n", a.absPath, plan.packagePath, suffix)
+			}
+			_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s)%s\n", plan.goFilePath, plan.packagePath, suffix)
 		}
 	}
 	return nil
 }
 
-func applyCachedGeneratedBuild(target *listPackage, opts buildOptions, entries []cacheEntry, stderr io.Writer) (bool, error) {
+func planCachedGeneratedPackage(target *listPackage, opts buildOptions, entries []cacheEntry) (packagePlan, bool, error) {
 	if target == nil || target.Dir == "" || target.Name == "" || target.Module == nil || !target.Module.Main {
-		return false, nil
+		return packagePlan{}, false, nil
 	}
 	var goSource []byte
 	var hasGoSource bool
@@ -289,12 +391,12 @@ func applyCachedGeneratedBuild(target *listPackage, opts buildOptions, entries [
 			continue
 		}
 		if err := verifyReadableELF(e.data, e.name); err != nil {
-			return false, nil
+			return packagePlan{}, false, nil
 		}
 		elfEntries = append(elfEntries, e)
 	}
 	if !hasGoSource || len(elfEntries) == 0 || (!opts.split && len(elfEntries) != 1) {
-		return false, nil
+		return packagePlan{}, false, nil
 	}
 
 	mode := artifactModeGrouped
@@ -302,26 +404,25 @@ func applyCachedGeneratedBuild(target *listPackage, opts buildOptions, entries [
 		mode = artifactModeSplit
 	}
 
-	var plan packagePlan
 	if opts.output == "" {
 		absDir, err := filepath.Abs(target.Dir)
 		if err != nil {
-			return true, fmt.Errorf("ruraq: resolve package directory %q: %w", target.Dir, err)
+			return packagePlan{}, true, fmt.Errorf("ruraq: resolve package directory %q: %w", target.Dir, err)
 		}
 		goFilePath := filepath.Join(absDir, generatedGoFileName)
 		prevEmbeds, err := checkExistingGeneratedGoFile(goFilePath)
 		if err != nil {
-			return true, err
+			return packagePlan{}, true, err
 		}
 		sourceFiles, err := packageGoSourceSet(absDir)
 		if err != nil {
-			return true, err
+			return packagePlan{}, true, err
 		}
 		artifacts := make([]plannedArtifact, 0, len(elfEntries))
 		for _, e := range elfEntries {
 			absPath, embedPath, err := validateEmbedOutputPath(absDir, e.name, sourceFiles)
 			if err != nil {
-				return true, err
+				return packagePlan{}, true, err
 			}
 			artifacts = append(artifacts, plannedArtifact{
 				embedPath: embedPath,
@@ -330,9 +431,9 @@ func applyCachedGeneratedBuild(target *listPackage, opts buildOptions, entries [
 			})
 		}
 		if err := checkGeneratedIdentifierCollisions(absDir, goFilePath, goSource); err != nil {
-			return true, err
+			return packagePlan{}, true, err
 		}
-		plan = packagePlan{
+		return packagePlan{
 			packagePath:        target.ImportPath,
 			packageName:        target.Name,
 			packageDir:         absDir,
@@ -341,60 +442,39 @@ func applyCachedGeneratedBuild(target *listPackage, opts buildOptions, entries [
 			goFilePath:         goFilePath,
 			goSource:           goSource,
 			previousEmbedPaths: prevEmbeds,
-		}
-	} else {
-		compiled := make([]compiledEntry, 0, len(elfEntries))
-		for _, e := range elfEntries {
-			entryName := ""
-			if opts.split {
-				spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(e.data))
-				if err != nil || len(spec.Programs) != 1 {
-					return false, nil
-				}
-				for name := range spec.Programs {
-					entryName = name
-				}
+		}, true, nil
+	}
+
+	compiled := make([]compiledEntry, 0, len(elfEntries))
+	for _, e := range elfEntries {
+		entryName := ""
+		if opts.split {
+			spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(e.data))
+			if err != nil || len(spec.Programs) != 1 {
+				return packagePlan{}, false, nil
 			}
-			compiled = append(compiled, compiledEntry{entry: entryName, object: e.data})
+			for name := range spec.Programs {
+				entryName = name
+			}
 		}
-		var err error
-		plan, err = planPackageArtifacts(packagePlanInput{
-			packagePath:  target.ImportPath,
-			packageName:  target.Name,
-			packageDir:   target.Dir,
-			isMainModule: true,
-			mode:         mode,
-			output:       opts.output,
-			entries:      compiled,
-		})
-		if err != nil {
-			return true, err
-		}
+		compiled = append(compiled, compiledEntry{entry: entryName, object: e.data})
 	}
-
-	if opts.check {
-		if err := checkPackagePlans([]packagePlan{plan}, nil); err != nil {
-			return true, err
-		}
-		if opts.verbose {
-			_, _ = fmt.Fprintf(stderr, "ruraq: checked %s (%d artifacts, %s) (cached)\n", plan.packagePath, len(plan.artifacts), generatedGoFileName)
-		}
-		return true, nil
+	plan, err := planPackageArtifacts(packagePlanInput{
+		packagePath:  target.ImportPath,
+		packageName:  target.Name,
+		packageDir:   target.Dir,
+		isMainModule: true,
+		mode:         mode,
+		output:       opts.output,
+		entries:      compiled,
+	})
+	if err != nil {
+		return packagePlan{}, true, err
 	}
-
-	if err := publishPackagePlans([]packagePlan{plan}, nil); err != nil {
-		return true, err
-	}
-	if opts.verbose {
-		for _, a := range plan.artifacts {
-			_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s) (cached)\n", a.absPath, plan.packagePath)
-		}
-		_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s) (cached)\n", plan.goFilePath, plan.packagePath)
-	}
-	return true, nil
+	return plan, true, nil
 }
 
-func generatedCacheEntries(pkgs []compiler.CompiledPackage, plan packagePlan, output string, mode artifactMode) []cacheEntry {
+func generatedCacheEntriesForPackage(pkg compiler.CompiledPackage, plan packagePlan, output string, mode artifactMode) []cacheEntry {
 	if output == "" {
 		entries := make([]cacheEntry, 0, len(plan.artifacts)+1)
 		for _, a := range plan.artifacts {
@@ -402,16 +482,6 @@ func generatedCacheEntries(pkgs []compiler.CompiledPackage, plan packagePlan, ou
 		}
 		entries = append(entries, cacheEntry{name: generatedGoFileName, data: plan.goSource})
 		return entries
-	}
-	var pkg *compiler.CompiledPackage
-	for i := range pkgs {
-		if len(pkgs[i].Objects) > 0 {
-			pkg = &pkgs[i]
-			break
-		}
-	}
-	if pkg == nil {
-		return nil
 	}
 	var artifacts []plannedArtifact
 	if mode == artifactModeGrouped {
@@ -450,12 +520,87 @@ func generatedCacheEntries(pkgs []compiler.CompiledPackage, plan packagePlan, ou
 	return entries
 }
 
+type elfOnlyCacheWrite struct {
+	key     string
+	entries []cacheEntry
+}
+
+type cachedELFOutput struct {
+	pkgPath string
+	name    string
+	data    []byte
+}
+
+func elfOnlyCacheEntries(objects []compiler.PackageObject, split bool, patterns []string) []cacheEntry {
+	if split {
+		entries := make([]cacheEntry, 0, len(objects))
+		for _, obj := range objects {
+			entries = append(entries, cacheEntry{name: strings.ToLower(obj.Entry) + ".o", data: obj.Object})
+		}
+		return entries
+	}
+	if len(objects) == 1 {
+		return []cacheEntry{{name: defaultObjectName(objects[0], patterns), data: objects[0].Object}}
+	}
+	return nil
+}
+
+func validateCachedELFOnlyEntries(entries []cacheEntry, split bool) bool {
+	if len(entries) == 0 || (!split && len(entries) != 1) {
+		return false
+	}
+	for _, e := range entries {
+		if err := verifyReadableELF(e.data, e.name); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func runBuildELFOnly(workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer, logger *slog.Logger) error {
 	multiplePackageRequest := isMultiplePackageRequest(opts.patterns)
 	if opts.output == "" && multiplePackageRequest {
 		return errors.New("ruraq: multi-package -elf-only builds require an explicit output directory (-o dir/)")
 	}
 
+	if allGoFiles(opts.patterns) {
+		return runBuildELFOnlySingleTarget(workingDir, opts, options, stderr, logger)
+	}
+
+	disc, discovered, err := discoverBuildTargets(workingDir, opts, options.BuildTags, false)
+	if err != nil {
+		return err
+	}
+	if !discovered {
+		return runBuildELFOnlyUncached(workingDir, opts, options, stderr, logger)
+	}
+	if len(disc.candidates) == 0 && len(disc.uncachedTargets) == 0 {
+		if opts.entry != "" {
+			return compiler.FormatError("ruraq: entry %q not found in the selected Go packages", opts.entry)
+		}
+		return errors.New("ruraq: no supported eBPF entry found in the selected Go package")
+	}
+
+	if !multiplePackageRequest {
+		if len(disc.candidates) == 1 && len(disc.uncachedTargets) == 0 {
+			cand := &disc.candidates[0]
+			if disc.cacheDir != "" && cand.cacheKey != "" && !opts.forceRebuild {
+				if entries, ok := readCacheTar(disc.cacheDir, cand.cacheKey); ok {
+					if handled, applyErr := applyCachedELFOnlyBuild(workingDir, &cand.pkg, opts, entries, stderr); handled {
+						return applyErr
+					}
+				}
+			}
+			key := buildCacheKey{dir: disc.cacheDir, key: cand.cacheKey, target: &cand.pkg}
+			return compileAndWriteELFOnlySingle(workingDir, opts, options, key, disc.cacheDir != "" && cand.cacheKey != "", stderr, logger)
+		}
+		return runBuildELFOnlyUncached(workingDir, opts, options, stderr, logger)
+	}
+
+	return runBuildELFOnlyMulti(workingDir, opts, options, disc, stderr, logger)
+}
+
+func runBuildELFOnlySingleTarget(workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer, logger *slog.Logger) error {
 	cacheKey, hasCacheKey := computeBuildCacheKey(workingDir, opts, options.BuildTags)
 	if hasCacheKey && !opts.forceRebuild {
 		if entries, ok := readCacheTar(cacheKey.dir, cacheKey.key); ok {
@@ -464,7 +609,14 @@ func runBuildELFOnly(workingDir string, opts buildOptions, options *compiler.Opt
 			}
 		}
 	}
+	return compileAndWriteELFOnlySingle(workingDir, opts, options, cacheKey, hasCacheKey, stderr, logger)
+}
 
+func runBuildELFOnlyUncached(workingDir string, opts buildOptions, options *compiler.Options, stderr io.Writer, logger *slog.Logger) error {
+	return compileAndWriteELFOnlySingle(workingDir, opts, options, buildCacheKey{}, false, stderr, logger)
+}
+
+func compileAndWriteELFOnlySingle(workingDir string, opts buildOptions, options *compiler.Options, cacheKey buildCacheKey, hasCacheKey bool, stderr io.Writer, logger *slog.Logger) error {
 	if err := populateKernelBTF(workingDir, opts.kernelBTFPath, options); err != nil {
 		return err
 	}
@@ -490,15 +642,7 @@ func runBuildELFOnly(workingDir string, opts buildOptions, options *compiler.Opt
 		if !hasCacheKey || len(pkgs) != 1 {
 			return
 		}
-		var entries []cacheEntry
-		if opts.split {
-			for _, obj := range objects {
-				entries = append(entries, cacheEntry{name: strings.ToLower(obj.Entry) + ".o", data: obj.Object})
-			}
-		} else if len(objects) == 1 {
-			entries = []cacheEntry{{name: defaultObjectName(objects[0], opts.patterns), data: objects[0].Object}}
-		}
-		if len(entries) > 0 {
+		if entries := elfOnlyCacheEntries(objects, opts.split, opts.patterns); len(entries) > 0 {
 			_ = writeCacheTar(cacheKey.dir, cacheKey.key, entries)
 		}
 	}
@@ -580,6 +724,250 @@ func runBuildELFOnly(workingDir string, opts buildOptions, options *compiler.Opt
 		}
 	}
 	storeELFOnlyCache()
+	return nil
+}
+
+func runBuildELFOnlyMulti(workingDir string, opts buildOptions, options *compiler.Options, disc buildDiscovery, stderr io.Writer, logger *slog.Logger) error {
+	var cachedOutputs []cachedELFOutput
+	var missPkgs []listPackage
+	missKeys := make(map[string]string)
+
+	for i := range disc.candidates {
+		cand := &disc.candidates[i]
+		if disc.cacheDir != "" && cand.cacheKey != "" && !opts.forceRebuild {
+			if entries, ok := readCacheTar(disc.cacheDir, cand.cacheKey); ok && validateCachedELFOnlyEntries(entries, opts.split) {
+				for _, e := range entries {
+					cachedOutputs = append(cachedOutputs, cachedELFOutput{
+						pkgPath: cand.pkg.ImportPath,
+						name:    e.name,
+						data:    e.data,
+					})
+				}
+				continue
+			}
+		}
+		missPkgs = append(missPkgs, cand.pkg)
+		if cand.cacheKey != "" {
+			missKeys[cand.pkg.ImportPath] = cand.cacheKey
+		}
+	}
+	missPkgs = append(missPkgs, disc.uncachedTargets...)
+
+	var freshObjects []compiler.PackageObject
+	var freshCacheWrites []elfOnlyCacheWrite
+
+	if len(missPkgs) > 0 {
+		missPatterns, _, _ := missPatternsAndDirs(workingDir, missPkgs, opts.patterns)
+		if err := populateKernelBTF(workingDir, opts.kernelBTFPath, options); err != nil {
+			return err
+		}
+		buildCompileCount.Add(1)
+		pkgs, err := newCompilerWithLogger(logger).CompilePackages(workingDir, missPatterns, opts.entry, opts.split, options)
+		if err != nil {
+			return compiler.FormatBuildError(workingDir, err)
+		}
+		for _, pkg := range pkgs {
+			if len(pkg.Objects) == 0 {
+				continue
+			}
+			freshObjects = append(freshObjects, pkg.Objects...)
+			if disc.cacheDir != "" {
+				if key := missKeys[pkg.PackagePath]; key != "" {
+					if entries := elfOnlyCacheEntries(pkg.Objects, opts.split, nil); len(entries) > 0 {
+						freshCacheWrites = append(freshCacheWrites, elfOnlyCacheWrite{
+							key:     key,
+							entries: entries,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	if len(cachedOutputs) == 0 && len(freshObjects) == 0 {
+		if opts.entry != "" {
+			return compiler.FormatError("ruraq: entry %q not found in the selected Go packages", opts.entry)
+		}
+		return errors.New("ruraq: no supported eBPF entry found in the selected Go package")
+	}
+
+	outputPath := opts.output
+	if !filepath.IsAbs(outputPath) {
+		outputPath = filepath.Join(workingDir, outputPath)
+	}
+	outputPath, err := filepath.Abs(outputPath)
+	if err != nil {
+		return compiler.WrapError("ruraq: resolve output path", err)
+	}
+	isDirectory, err := outputIsDirectory(outputPath, opts.output)
+	if err != nil {
+		return err
+	}
+
+	storeFreshCaches := func() {
+		if disc.cacheDir == "" {
+			return
+		}
+		for _, w := range freshCacheWrites {
+			_ = writeCacheTar(disc.cacheDir, w.key, w.entries)
+		}
+	}
+
+	if opts.split {
+		if !isDirectory {
+			return compiler.FormatError("ruraq: -split -o %q must select a directory, not a file", opts.output)
+		}
+		type plannedSplit struct {
+			path    string
+			pkgPath string
+			cached  bool
+			data    []byte
+			object  compiler.PackageObject
+		}
+		var planned []plannedSplit
+		used := make(map[string]string, len(cachedOutputs)+len(freshObjects))
+		sort.Slice(cachedOutputs, func(i, j int) bool {
+			if cachedOutputs[i].pkgPath != cachedOutputs[j].pkgPath {
+				return cachedOutputs[i].pkgPath < cachedOutputs[j].pkgPath
+			}
+			return cachedOutputs[i].name < cachedOutputs[j].name
+		})
+		for _, c := range cachedOutputs {
+			dst := filepath.Join(outputPath, c.name)
+			key := strings.ToLower(dst)
+			label := c.pkgPath + "." + strings.TrimSuffix(c.name, ".o")
+			if prev, exists := used[key]; exists {
+				return compiler.FormatError("ruraq: entries %s and %s both map to output %q", prev, label, dst)
+			}
+			used[key] = label
+			if err := checkNotOwnedByManagedInventory(dst); err != nil {
+				return err
+			}
+			planned = append(planned, plannedSplit{path: dst, pkgPath: c.pkgPath, cached: true, data: c.data})
+		}
+		for _, obj := range freshObjects {
+			dst := filepath.Join(outputPath, strings.ToLower(obj.Entry)+".o")
+			key := strings.ToLower(dst)
+			if prev, exists := used[key]; exists {
+				return compiler.FormatError("ruraq: entries %s and %s.%s both map to output %q", prev, obj.PackagePath, obj.Entry, dst)
+			}
+			used[key] = obj.PackagePath + "." + obj.Entry
+			if err := checkNotOwnedByManagedInventory(dst); err != nil {
+				return err
+			}
+			planned = append(planned, plannedSplit{path: dst, pkgPath: obj.PackagePath, object: obj})
+		}
+		if err := os.MkdirAll(outputPath, 0o755); err != nil {
+			return compiler.WrapError(fmt.Sprintf("ruraq: create output directory %q", outputPath), err)
+		}
+		for _, p := range planned {
+			if p.cached {
+				if err := writeFileIfChanged(p.path, p.data); err != nil {
+					return compiler.WrapError(fmt.Sprintf("ruraq: write output %q", p.path), err)
+				}
+				if opts.verbose {
+					_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s) (cached)\n", p.path, p.pkgPath)
+				}
+				continue
+			}
+			if err := writeFileAtomic(p.path, p.object.Object); err != nil {
+				return compiler.WrapError(fmt.Sprintf("ruraq: write output %q", p.path), err)
+			}
+			if opts.verbose {
+				printCompiledPackage(stderr, p.object, p.path)
+			}
+		}
+		storeFreshCaches()
+		return nil
+	}
+
+	if !isDirectory {
+		total := len(cachedOutputs) + len(freshObjects)
+		if total != 1 {
+			return compiler.FormatError("ruraq: -o %q selects one file for %d package objects; select one package or an output directory", opts.output, total)
+		}
+		if err := checkNotOwnedByManagedInventory(outputPath); err != nil {
+			return err
+		}
+		if len(cachedOutputs) == 1 {
+			if err := writeFileIfChanged(outputPath, cachedOutputs[0].data); err != nil {
+				return compiler.WrapError(fmt.Sprintf("ruraq: write output %q", outputPath), err)
+			}
+			if opts.verbose {
+				_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s) (cached)\n", outputPath, cachedOutputs[0].pkgPath)
+			}
+			return nil
+		}
+		if err := writeFileAtomic(outputPath, freshObjects[0].Object); err != nil {
+			return compiler.WrapError(fmt.Sprintf("ruraq: write output %q", outputPath), err)
+		}
+		storeFreshCaches()
+		if opts.verbose {
+			printCompiledPackage(stderr, freshObjects[0], outputPath)
+		}
+		return nil
+	}
+
+	freshFiles, err := packageOutputFiles(outputPath, freshObjects, opts.patterns)
+	if err != nil {
+		return err
+	}
+	type plannedFile struct {
+		path    string
+		pkgPath string
+		cached  bool
+		data    []byte
+		object  compiler.PackageObject
+	}
+	sort.Slice(cachedOutputs, func(i, j int) bool {
+		return cachedOutputs[i].pkgPath < cachedOutputs[j].pkgPath
+	})
+	used := make(map[string]string, len(cachedOutputs)+len(freshFiles))
+	planned := make([]plannedFile, 0, len(cachedOutputs)+len(freshFiles))
+	for _, c := range cachedOutputs {
+		dst := filepath.Join(outputPath, c.name)
+		if prev, exists := used[dst]; exists {
+			return compiler.FormatError("ruraq: packages %s and %s both map to output %q", prev, c.pkgPath, dst)
+		}
+		used[dst] = c.pkgPath
+		planned = append(planned, plannedFile{path: dst, pkgPath: c.pkgPath, cached: true, data: c.data})
+	}
+	for _, file := range freshFiles {
+		if prev, exists := used[file.path]; exists {
+			return compiler.FormatError("ruraq: packages %s and %s both map to output %q", prev, file.object.PackagePath, file.path)
+		}
+		used[file.path] = file.object.PackagePath
+		planned = append(planned, plannedFile{path: file.path, pkgPath: file.object.PackagePath, object: file.object})
+	}
+	sort.Slice(planned, func(i, j int) bool {
+		return planned[i].pkgPath < planned[j].pkgPath
+	})
+	for _, p := range planned {
+		if err := checkNotOwnedByManagedInventory(p.path); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(outputPath, 0o755); err != nil {
+		return compiler.WrapError(fmt.Sprintf("ruraq: create output directory %q", outputPath), err)
+	}
+	for _, p := range planned {
+		if p.cached {
+			if err := writeFileIfChanged(p.path, p.data); err != nil {
+				return compiler.WrapError(fmt.Sprintf("ruraq: write output %q", p.path), err)
+			}
+			if opts.verbose {
+				_, _ = fmt.Fprintf(stderr, "ruraq: wrote %s (%s) (cached)\n", p.path, p.pkgPath)
+			}
+			continue
+		}
+		if err := writeFileAtomic(p.path, p.object.Object); err != nil {
+			return compiler.WrapError(fmt.Sprintf("ruraq: write output %q", p.path), err)
+		}
+		if opts.verbose {
+			printCompiledPackage(stderr, p.object, p.path)
+		}
+	}
+	storeFreshCaches()
 	return nil
 }
 

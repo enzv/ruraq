@@ -58,17 +58,33 @@ func buildBootstrapOverlay(workingDir string, patterns []string) (map[string][]b
 	if err != nil {
 		return nil, err
 	}
+	return buildBootstrapOverlayForDirs(dirs)
+}
+
+func buildBootstrapOverlayForDirs(dirs []string) (map[string][]byte, error) {
 	overlay := make(map[string][]byte)
+	seen := make(map[string]bool, len(dirs))
 	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			absDir = dir
+		}
+		if seen[absDir] {
+			continue
+		}
+		seen[absDir] = true
 		// Stub out pure userspace main.go loaders that reference generated
 		// BPFObjects/LoadBPF* (including from sibling plugin subpackages)
 		// without importing ruraq.dev so `go generate` succeeds cleanly even
 		// on a fresh checkout or partial regeneration.
-		mainPath := filepath.Join(dir, "main.go")
+		mainPath := filepath.Join(absDir, "main.go")
 		if stub, ok := bootstrapMissingGeneratedMain(mainPath); ok {
 			overlay[mainPath] = stub
 		}
-		goFilePath := filepath.Join(dir, generatedGoFileName)
+		goFilePath := filepath.Join(absDir, generatedGoFileName)
 		info, statErr := os.Lstat(goFilePath)
 		if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue

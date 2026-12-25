@@ -2657,3 +2657,199 @@ func TestBuildCacheInvalidationOnToolchainChange(t *testing.T) {
 		t.Fatalf("repeat changed toolchain compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
 	}
 }
+
+func TestFileHasRuraqDirective(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{
+			name: "plain_go",
+			src:  "package p\nfunc F() int { return 1 }\n",
+			want: false,
+		},
+		{
+			name: "string_literal_only",
+			src:  "package p\nconst s = \"//ruraq:export foo\"\nconst r = `//ruraq:attach xdp`\n",
+			want: false,
+		},
+		{
+			name: "block_comment_only",
+			src:  "package p\n/* //ruraq:export foo */\nfunc F() {}\n",
+			want: false,
+		},
+		{
+			name: "other_tool_directive",
+			src:  "package p\n//go:noinline\nfunc F() {}\n",
+			want: false,
+		},
+		{
+			name: "ruraq_export_directive",
+			src:  "package p\n//ruraq:export foo\nfunc F() uint32 { return 1 }\n",
+			want: true,
+		},
+		{
+			name: "ruraq_attach_directive",
+			src:  "package p\n//ruraq:attach tracepoint/syscalls/sys_enter_openat\nfunc F() {}\n",
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".go")
+			if err := os.WriteFile(p, []byte(tc.src), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := fileHasRuraqDirective(p)
+			if err != nil {
+				t.Fatalf("fileHasRuraqDirective(%s): %v", tc.name, err)
+			}
+			if got != tc.want {
+				t.Fatalf("fileHasRuraqDirective(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildCacheMultiPackageAndDiscovery(t *testing.T) {
+	t.Run("recursive_and_subpkg_share_tar_cache", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		t.Setenv("RURAQ_CACHE", cacheDir)
+
+		dir := buildModule(t, map[string]string{
+			"alpha/filter.go": `package alpha
+import "ruraq.dev"
+func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+`,
+			"beta/filter.go": `package beta
+import "ruraq.dev"
+func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+`,
+			"plain/plain.go": `package plain
+func Add(a, b int) int { return a + b }
+`,
+		})
+
+		runBuild := func(label string, args ...string) (int64, string) {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			before := buildCompileCount.Load()
+			if err := runInDir(dir, append([]string{"build"}, args...), &stdout, &stderr); err != nil {
+				t.Fatalf("%s (%v): %v\nstderr: %s", label, args, err, stderr.String())
+			}
+			return buildCompileCount.Load() - before, stderr.String()
+		}
+
+		// Cold recursive build compiles once and stores one tar per BPF package.
+		if d, out := runBuild("cold ./...", "-v", "./..."); d != 1 || strings.Contains(out, "(cached)") {
+			t.Fatalf("cold ./... compile delta = %d, want 1\nstderr: %s", d, out)
+		}
+		if tars := listCacheTars(t, cacheDir); len(tars) != 2 {
+			t.Fatalf("cache tar count = %d (%v), want 2", len(tars), tars)
+		}
+
+		// Single-package build immediately hits the cache populated by ./...
+		if d, out := runBuild("warm ./alpha", "-v", "./alpha"); d != 0 || !strings.Contains(out, "(cached)") {
+			t.Fatalf("warm ./alpha compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
+		}
+
+		// Warm recursive -check produces zero compilations.
+		if d, out := runBuild("warm -check ./...", "-check", "-v", "./..."); d != 0 || !strings.Contains(out, "(cached)") {
+			t.Fatalf("warm -check ./... compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
+		}
+
+		// Reverse order: seed single subpkg in a fresh cache, then run ./...
+		// and verify only the uncached sibling compiles while alpha hits cache.
+		reverseCache := t.TempDir()
+		t.Setenv("RURAQ_CACHE", reverseCache)
+		if d, _ := runBuild("seed ./alpha", "./alpha"); d != 1 {
+			t.Fatalf("seed ./alpha compile delta = %d, want 1", d)
+		}
+		if d, out := runBuild("mixed ./...", "-v", "./..."); d != 1 || !strings.Contains(out, "alpha") || !strings.Contains(out, "(cached)") {
+			t.Fatalf("mixed ./... compile delta = %d, want 1 with cached alpha\nstderr: %s", d, out)
+		}
+		// Second ./... hits both packages with 0 compilations.
+		if d, out := runBuild("second ./...", "-v", "./..."); d != 0 || !strings.Contains(out, "(cached)") {
+			t.Fatalf("second ./... compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
+		}
+
+		// -elf-only multi-package and single-package also share per-package tars.
+		elfDir := filepath.Join(t.TempDir(), "objs") + string(filepath.Separator)
+		if d, _ := runBuild("cold elf-only ./...", "-elf-only", "-o", elfDir, "./..."); d != 1 {
+			t.Fatalf("cold elf-only ./... compile delta = %d, want 1", d)
+		}
+		if d, out := runBuild("warm elf-only ./beta", "-elf-only", "-v", "-o", filepath.Join(t.TempDir(), "beta.o"), "./beta"); d != 0 || !strings.Contains(out, "(cached)") {
+			t.Fatalf("warm elf-only ./beta compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
+		}
+		if d, out := runBuild("warm elf-only ./...", "-elf-only", "-v", "-o", elfDir, "./..."); d != 0 || !strings.Contains(out, "(cached)") {
+			t.Fatalf("warm elf-only ./... compile delta = %d, want 0 (cached)\nstderr: %s", d, out)
+		}
+	})
+
+	t.Run("warm_check_detects_empty_owned_without_compiling", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		t.Setenv("RURAQ_CACHE", cacheDir)
+
+		dir := buildModule(t, map[string]string{
+			"keep/filter.go": `package keep
+import "ruraq.dev"
+func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+`,
+			"retire/filter.go": `package retire
+import "ruraq.dev"
+func Temp(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+`,
+		})
+
+		var stdout, stderr bytes.Buffer
+		if err := runInDir(dir, []string{"build", "./..."}, &stdout, &stderr); err != nil {
+			t.Fatalf("initial build ./...: %v\nstderr: %s", err, stderr.String())
+		}
+
+		// Remove the last BPF hook (and ruraq.dev import) from retire while leaving zbpf.go.
+		if err := os.WriteFile(filepath.Join(dir, "retire", "filter.go"), []byte("package retire\n\nfunc Helper() int { return 1 }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		before := buildCompileCount.Load()
+		err := runInDir(dir, []string{"build", "-check", "./..."}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "stale zbpf.go") {
+			t.Fatalf("build -check ./... err = %v, want stale zbpf.go error", err)
+		}
+		if got := buildCompileCount.Load() - before; got != 0 {
+			t.Fatalf("build -check ./... with warm keep + retired package compile delta = %d, want 0", got)
+		}
+	})
+
+	t.Run("non_bpf_tree_skips_compilation", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		t.Setenv("RURAQ_CACHE", cacheDir)
+
+		dir := buildModule(t, map[string]string{
+			"a/a.go": "package a\nfunc A() int { return 1 }\n",
+			"b/b.go": "package b\nfunc B() int { return 2 }\n",
+		})
+
+		var stdout, stderr bytes.Buffer
+		before := buildCompileCount.Load()
+		if err := runInDir(dir, []string{"build", "./..."}, &stdout, &stderr); err != nil {
+			t.Fatalf("build ./... on non-BPF tree: %v", err)
+		}
+		if got := buildCompileCount.Load() - before; got != 0 {
+			t.Fatalf("non-BPF generated build ./... compile delta = %d, want 0", got)
+		}
+
+		before = buildCompileCount.Load()
+		err := runInDir(dir, []string{"build", "-elf-only", "-o", filepath.Join(t.TempDir(), "out") + string(filepath.Separator), "./..."}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "no supported eBPF entry found") {
+			t.Fatalf("non-BPF -elf-only build ./... err = %v, want no supported eBPF entry", err)
+		}
+		if got := buildCompileCount.Load() - before; got != 0 {
+			t.Fatalf("non-BPF -elf-only build ./... compile delta = %d, want 0", got)
+		}
+	})
+}
