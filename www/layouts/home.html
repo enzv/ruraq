@@ -174,7 +174,7 @@
                         <th>6.6</th>
                         <th>6.12</th>
                         <th>6.18</th>
-                        <th>7.3</th>
+                        <th>7.4</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -230,7 +230,7 @@
 
               <div class="chapter-copy">
                 <h2>A kernel version is never a capability proof.</h2>
-                <p>Backports and kernel configs vary widely. <code>ruraq verify</code> validates live kernel features, BTF, and <code>BPF_PROG_LOAD</code> directly instead of guessing from a version number — and CI verifies the full suite across active Linux LTS and stable kernel series.</p>
+                <p>Backports and kernel configs vary widely. <code>ruraq verify</code> validates live kernel features, BTF, and <code>BPF_PROG_LOAD</code> directly instead of guessing from a version number, and CI verifies the full suite across active Linux LTS and stable kernel series.</p>
                 <div class="chapter-links">
                   <a class="chapter-link" href="{{ "/build/" | relURL }}">Inspect Build Matrix</a>
                   <a class="chapter-link" href="{{ "/ref/spec/#Program_contracts" | relURL }}">Linux BPF program contracts</a>

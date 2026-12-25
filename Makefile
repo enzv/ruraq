@@ -30,8 +30,8 @@ VIMTOFLAGS ?= -sudo -smp 2 -memory size=2G
 VM_NICE ?= nice -n 10
 KERNEL_JOBS ?= 2
 KERNEL_TEST_PARALLEL ?= 2
-KERNEL_VERSIONS := 5.15.221 6.1.194 6.6.164 6.12.121 6.18.67 7.3.8
-KERNEL_EXPERIMENTAL_VERSIONS := 7.4-rc6
+KERNEL_VERSIONS := 5.15.221 6.1.194 6.6.164 6.12.121 6.18.67 7.4
+KERNEL_EXPERIMENTAL_VERSIONS :=
 KERNEL_REGISTRY := ghcr.io/cilium/ci-kernels
 VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || echo devel)
 LINUX_GOARCHES := 386 amd64 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x
