@@ -6,6 +6,7 @@ package isa
 import (
 	"math"
 	"math/bits"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -38,6 +39,55 @@ const (
 	StackByteScalar
 	StackBytePtr
 )
+
+// packedStackState stores 2-bit StackByteState entries for all MaxStackBytes
+// (512) stack bytes in 16 uint64 words (128 bytes total):
+// 00=Uninit, 01=Zero, 10=Scalar, 11=Ptr.
+type packedStackState [MaxStackBytes / 32]uint64
+
+const (
+	packedStackLowMask  uint64 = 0x5555555555555555
+	packedStackHighMask uint64 = 0xaaaaaaaaaaaaaaaa
+)
+
+func (s *packedStackState) get(idx int) StackByteState {
+	shift := uint((idx & 31) * 2)
+	return StackByteState((s[idx>>5] >> shift) & 3)
+}
+
+func (s *packedStackState) set(idx int, st StackByteState) {
+	w := idx >> 5
+	shift := uint((idx & 31) * 2)
+	s[w] = (s[w] &^ (uint64(3) << shift)) | (uint64(st&3) << shift)
+}
+
+func (s *packedStackState) setRange(start, sz int, st StackByteState) {
+	end := min(start+sz, MaxStackBytes)
+	for i := max(start, 0); i < end; i++ {
+		s.set(i, st)
+	}
+}
+
+// joinWith joins other into s byte-wise using the stack byte lattice
+// (Uninit < Zero < Scalar < Ptr, i.e., per-lane 2-bit max) and reports
+// whether s changed.
+func (s *packedStackState) joinWith(other *packedStackState) bool {
+	var changed bool
+	for i := range s {
+		a, b := s[i], other[i]
+		if a == b {
+			continue
+		}
+		a1, b1 := a>>1, b>>1
+		r0 := ((a & packedStackLowMask) & (a1 | ^b1)) | ((b & packedStackLowMask) & (b1 | ^a1))
+		next := ((a | b) & packedStackHighMask) | r0
+		if next != a {
+			s[i] = next
+			changed = true
+		}
+	}
+	return changed
+}
 
 // KnownBits encodes bit-level knowledge (tnum duality) for a 64-bit scalar.
 // Invariant: KnownZero & KnownOne == 0. The zero value means all bits unknown.
@@ -364,15 +414,72 @@ func JoinRegAttr(a, b RegAttr) RegAttr {
 }
 
 // InsnAttr transports per-instruction verifier attributes (register provenance,
-// stack byte initialization, live-out register bitmask, and packet bounds)
-// across lowering, verification, bytecode optimization, and superoptimization.
+// live-out register bitmask, and packet bounds) across lowering, verification,
+// bytecode optimization, and superoptimization.
 type InsnAttr struct {
 	Regs                 [11]RegAttr
-	Stack                [MaxStackBytes]StackByteState
 	LiveOutRegs          uint16
 	NeedHigh32           uint16
 	LiveOutStack         StackLiveMask
 	PacketValidatedBytes int32
+}
+
+type verifierWorkspace struct {
+	succs        [][2]int
+	succCount    []uint8
+	cfgReachable []bool
+	cfgQueue     []int
+	stacks       []packedStackState
+	visited      []bool
+	visitCount   []uint8
+	inQueue      []bool
+	queue        []int
+	liveIn       []uint16
+	liveOut      []uint16
+	needHighIn   []uint16
+	needHighOut  []uint16
+	stackLiveIn  []StackLiveMask
+	stackLiveOut []StackLiveMask
+}
+
+var verifierWorkspacePool = sync.Pool{
+	New: func() any {
+		return new(verifierWorkspace)
+	},
+}
+
+func (ws *verifierWorkspace) prepare(n int) {
+	ws.succs = resetSlice(ws.succs, n)
+	ws.succCount = resetSlice(ws.succCount, n)
+	ws.cfgReachable = resetSlice(ws.cfgReachable, n)
+	ws.cfgQueue = growSlice(ws.cfgQueue, n)
+	ws.stacks = resetSlice(ws.stacks, n)
+	ws.visited = resetSlice(ws.visited, n)
+	ws.visitCount = resetSlice(ws.visitCount, n)
+	ws.inQueue = resetSlice(ws.inQueue, n)
+	ws.queue = growSlice(ws.queue, n)
+	ws.liveIn = resetSlice(ws.liveIn, n)
+	ws.liveOut = resetSlice(ws.liveOut, n)
+	ws.needHighIn = resetSlice(ws.needHighIn, n)
+	ws.needHighOut = resetSlice(ws.needHighOut, n)
+	ws.stackLiveIn = resetSlice(ws.stackLiveIn, n)
+	ws.stackLiveOut = resetSlice(ws.stackLiveOut, n)
+}
+
+func resetSlice[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	s = s[:n]
+	clear(s)
+	return s
+}
+
+func growSlice[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
 }
 
 // VerifyEmitted runs abstract verification over an entry program instruction stream.
@@ -420,16 +527,32 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 		return nil, nil
 	}
 
-	symbols := make(map[string]int, n/4+1)
-	for i, inst := range insns {
-		if sym := inst.Symbol(); sym != "" {
-			symbols[sym] = i
+	symCount := 0
+	for i := range insns {
+		if insns[i].Symbol() != "" {
+			symCount++
+		}
+	}
+	var symbols map[string]int
+	if symCount > 0 {
+		symbols = make(map[string]int, symCount)
+		for i := range insns {
+			if sym := insns[i].Symbol(); sym != "" {
+				symbols[sym] = i
+			}
 		}
 	}
 
+	ws, ok := verifierWorkspacePool.Get().(*verifierWorkspace)
+	if !ok {
+		ws = new(verifierWorkspace)
+	}
+	ws.prepare(n)
+	defer verifierWorkspacePool.Put(ws)
+
 	// Build CFG successors and validate jump targets.
-	succs := make([][2]int, n)
-	succCount := make([]uint8, n)
+	succs := ws.succs
+	succCount := ws.succCount
 	for i, inst := range insns {
 		eff := Current.Instructions.Effect(inst)
 		if eff.IsExit {
@@ -462,18 +585,20 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	}
 
 	// Phase 1 (check_cfg): syntactic reachability from PC 0.
-	cfgReachable := make([]bool, n)
-	cfgQueue := make([]int, 0, n)
+	cfgReachable := ws.cfgReachable
+	cfgQueue := ws.cfgQueue
 	cfgReachable[0] = true
-	cfgQueue = append(cfgQueue, 0)
-	for len(cfgQueue) > 0 {
-		pc := cfgQueue[0]
-		cfgQueue = cfgQueue[1:]
+	cfgHead, cfgTail := 0, 1
+	cfgQueue[0] = 0
+	for cfgHead < cfgTail {
+		pc := cfgQueue[cfgHead]
+		cfgHead++
 		for s := uint8(0); s < succCount[pc]; s++ {
 			target := succs[pc][s]
 			if !cfgReachable[target] {
 				cfgReachable[target] = true
-				cfgQueue = append(cfgQueue, target)
+				cfgQueue[cfgTail] = target
+				cfgTail++
 			}
 		}
 	}
@@ -485,25 +610,43 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 
 	// Phase 2 (do_check): forward fixed-point abstract interpretation (K2 §6).
 	attrs := make([]InsnAttr, n)
-	visited := make([]bool, n)
-	visitCount := make([]uint8, n)
-	inQueue := make([]bool, n)
-	queue := make([]int, 0, n)
+	stacks := ws.stacks
+	visited := ws.visited
+	visitCount := ws.visitCount
+	inQueue := ws.inQueue
+	queue := ws.queue
+
+	qHead, qTail, qCount := 0, 0, 0
+	enqueue := func(pc int) {
+		if !inQueue[pc] {
+			inQueue[pc] = true
+			queue[qTail] = pc
+			qTail++
+			if qTail == n {
+				qTail = 0
+			}
+			qCount++
+		}
+	}
 
 	attrs[0].Regs = initRegs
 	visited[0] = true
-	inQueue[0] = true
-	queue = append(queue, 0)
+	enqueue(0)
 
-	for len(queue) > 0 {
-		pc := queue[0]
-		queue = queue[1:]
+	for qCount > 0 {
+		pc := queue[qHead]
+		qHead++
+		if qHead == n {
+			qHead = 0
+		}
+		qCount--
 		inQueue[pc] = false
 
-		state := attrs[pc]
+		nextRegs := attrs[pc].Regs
+		nextStack := stacks[pc]
+		nextPktBytes := attrs[pc].PacketValidatedBytes
 		inst := insns[pc]
-		nextState, err := stepVerifyInsn(pc, inst, state)
-		if err != nil {
+		if err := stepVerifyInsn(pc, inst, &nextRegs, &nextStack, &nextPktBytes); err != nil {
 			return nil, err
 		}
 
@@ -512,7 +655,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 		eff := Current.Instructions.Effect(inst)
 		branchKnown, branchTaken := false, false
 		if eff.IsBranch && succCount[pc] == 2 {
-			branchKnown, branchTaken = EvalConstBranch(inst, state)
+			branchKnown, branchTaken = evalConstBranch(inst, &attrs[pc].Regs, attrs[pc].PacketValidatedBytes)
 		}
 
 		for s := uint8(0); s < succCount[pc]; s++ {
@@ -525,26 +668,23 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 				}
 			}
 			target := succs[pc][s]
-			edgeValidated := nextState.PacketValidatedBytes
+			edgeValidated := nextPktBytes
 			if eff.IsBranch && succCount[pc] == 2 {
-				edgeValidated = narrowPacketBounds(inst, state, s == 0)
+				edgeValidated = narrowPacketBounds(inst, &attrs[pc].Regs, attrs[pc].PacketValidatedBytes, s == 0)
 			}
 			if !visited[target] {
-				attrs[target].Regs = nextState.Regs
-				attrs[target].Stack = nextState.Stack
+				attrs[target].Regs = nextRegs
+				stacks[target] = nextStack
 				attrs[target].PacketValidatedBytes = edgeValidated
 				visited[target] = true
 				visitCount[target] = 1
-				if !inQueue[target] {
-					inQueue[target] = true
-					queue = append(queue, target)
-				}
+				enqueue(target)
 				continue
 			}
 			changed := false
 			widen := visitCount[target] >= 3
 			for r := range 11 {
-				joined := JoinRegAttr(attrs[target].Regs[r], nextState.Regs[r])
+				joined := JoinRegAttr(attrs[target].Regs[r], nextRegs[r])
 				if widen && joined.Initialized && joined.Class == VerifierScalar && joined != attrs[target].Regs[r] {
 					joined = ScalarRegAttr()
 				}
@@ -553,12 +693,8 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 					changed = true
 				}
 			}
-			for b := range MaxStackBytes {
-				joined := joinStackByte(attrs[target].Stack[b], nextState.Stack[b])
-				if joined != attrs[target].Stack[b] {
-					attrs[target].Stack[b] = joined
-					changed = true
-				}
+			if stacks[target].joinWith(&nextStack) {
+				changed = true
 			}
 			if edgeValidated < attrs[target].PacketValidatedBytes {
 				attrs[target].PacketValidatedBytes = edgeValidated
@@ -568,10 +704,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 				if visitCount[target] < 255 {
 					visitCount[target]++
 				}
-				if !inQueue[target] {
-					inQueue[target] = true
-					queue = append(queue, target)
-				}
+				enqueue(target)
 			}
 		}
 	}
@@ -589,7 +722,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 				off := srcAttr.Offset + int32(inst.Offset)
 				base := MaxStackBytes + int(off)
 				for i := 0; i < sz; i++ {
-					if attrs[pc].Stack[base+i] == StackByteUninit {
+					if stacks[pc].get(base+i) == StackByteUninit {
 						return nil, diag.Errorf("pre-emit: insn %d (%v) reads uninitialized stack byte at offset %d", pc, inst, int(off)+i)
 					}
 				}
@@ -603,8 +736,8 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	if initRegs[asm.R6].Initialized {
 		subprogramExitMask = RegMaskBit(asm.R6) | RegMaskBit(asm.R7) | RegMaskBit(asm.R8) | RegMaskBit(asm.R9)
 	}
-	liveIn := make([]uint16, n)
-	liveOut := make([]uint16, n)
+	liveIn := ws.liveIn
+	liveOut := ws.liveOut
 	for changed := true; changed; {
 		changed = false
 		for i := n - 1; i >= 0; i-- {
@@ -630,8 +763,8 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 
 	// Backward 32-bit demand analysis (NeedHigh32): bit r is set if any
 	// downstream consumer may observe bits 32..63 of register r.
-	needHighIn := make([]uint16, n)
-	needHighOut := make([]uint16, n)
+	needHighIn := ws.needHighIn
+	needHighOut := ws.needHighOut
 	for changed := true; changed; {
 		changed = false
 		for i := n - 1; i >= 0; i-- {
@@ -673,8 +806,8 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	}
 
 	// Backward byte-level stack liveness (StackLiveMask) over the CFG.
-	stackLiveIn := make([]StackLiveMask, n)
-	stackLiveOut := make([]StackLiveMask, n)
+	stackLiveIn := ws.stackLiveIn
+	stackLiveOut := ws.stackLiveOut
 	for changed := true; changed; {
 		changed = false
 		for i := n - 1; i >= 0; i-- {
@@ -757,19 +890,19 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	return attrs, nil
 }
 
-func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, error) {
+func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]RegAttr, stack *packedStackState, pktBytes *int32) error {
 	op := inst.OpCode
 	class := op.Class()
 	eff := Current.Instructions.Effect(inst)
 
 	if eff.WritesDst && inst.Dst == asm.R10 {
-		return state, diag.Errorf("pre-emit: insn %d (%v) writes read-only frame pointer R10", pc, inst)
+		return diag.Errorf("pre-emit: insn %d (%v) writes read-only frame pointer R10", pc, inst)
 	}
-	if eff.ReadsDst && inst.Dst <= asm.R10 && !state.Regs[inst.Dst].Initialized {
-		return state, diag.Errorf("pre-emit: insn %d (%v) reads uninitialized register %s", pc, inst, inst.Dst)
+	if eff.ReadsDst && inst.Dst <= asm.R10 && !regs[inst.Dst].Initialized {
+		return diag.Errorf("pre-emit: insn %d (%v) reads uninitialized register %s", pc, inst, inst.Dst)
 	}
-	if eff.ReadsSrc && inst.Src <= asm.R10 && !state.Regs[inst.Src].Initialized {
-		return state, diag.Errorf("pre-emit: insn %d (%v) reads uninitialized register %s", pc, inst, inst.Src)
+	if eff.ReadsSrc && inst.Src <= asm.R10 && !regs[inst.Src].Initialized {
+		return diag.Errorf("pre-emit: insn %d (%v) reads uninitialized register %s", pc, inst, inst.Src)
 	}
 
 	switch class {
@@ -779,19 +912,19 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 		if alu == asm.Mov {
 			if op.Source() == asm.ImmSource {
 				if is32 {
-					state.Regs[inst.Dst] = ConstScalarRegAttr(uint64(uint32(inst.Constant)))
+					regs[inst.Dst] = ConstScalarRegAttr(uint64(uint32(inst.Constant)))
 				} else {
-					state.Regs[inst.Dst] = ConstScalarRegAttr(uint64(int64(int32(inst.Constant))))
+					regs[inst.Dst] = ConstScalarRegAttr(uint64(int64(int32(inst.Constant))))
 				}
-				return state, nil
+				return nil
 			}
-			srcAttr := state.Regs[inst.Src]
+			srcAttr := regs[inst.Src]
 			if is32 {
 				if srcAttr.IsPointer() {
-					return state, diag.Errorf("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Src)
+					return diag.Errorf("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Src)
 				}
 				if srcAttr.ConstKnown {
-					state.Regs[inst.Dst] = ConstScalarRegAttr(uint64(uint32(srcAttr.ConstVal)))
+					regs[inst.Dst] = ConstScalarRegAttr(uint64(uint32(srcAttr.ConstVal)))
 				} else {
 					r := ScalarRegAttr()
 					r.Bits = srcAttr.Bits.ZeroExtend(32)
@@ -799,41 +932,41 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 					r.MaxU = math.MaxUint32
 					r.MinS = 0
 					r.MaxS = math.MaxUint32
-					state.Regs[inst.Dst] = r
+					regs[inst.Dst] = r
 				}
-				return state, nil
+				return nil
 			}
-			state.Regs[inst.Dst] = srcAttr
-			return state, nil
+			regs[inst.Dst] = srcAttr
+			return nil
 		}
 
-		dstAttr := state.Regs[inst.Dst]
+		dstAttr := regs[inst.Dst]
 		if dstAttr.Class == VerifierUnknownPointer && !is32 && (alu == asm.Add || alu == asm.Sub) {
-			if alu == asm.Sub && op.Source() == asm.RegSource && (state.Regs[inst.Src].IsPointer() || state.Regs[inst.Src].Class == VerifierUnknownPointer) {
-				state.Regs[inst.Dst] = ScalarRegAttr()
+			if alu == asm.Sub && op.Source() == asm.RegSource && (regs[inst.Src].IsPointer() || regs[inst.Src].Class == VerifierUnknownPointer) {
+				regs[inst.Dst] = ScalarRegAttr()
 			} else {
-				state.Regs[inst.Dst] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
+				regs[inst.Dst] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
 			}
-			return state, nil
+			return nil
 		}
 		if dstAttr.IsPointer() {
 			if is32 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Dst)
+				return diag.Errorf("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Dst)
 			}
 			switch alu {
 			case asm.Add, asm.Sub:
-				if alu == asm.Sub && op.Source() == asm.RegSource && state.Regs[inst.Src].IsPointer() {
-					state.Regs[inst.Dst] = ScalarRegAttr()
-					return state, nil
+				if alu == asm.Sub && op.Source() == asm.RegSource && regs[inst.Src].IsPointer() {
+					regs[inst.Dst] = ScalarRegAttr()
+					return nil
 				}
 				deltaKnown := false
 				var delta int64
 				if op.Source() == asm.ImmSource {
 					deltaKnown = true
 					delta = int64(int32(inst.Constant))
-				} else if state.Regs[inst.Src].ConstKnown {
+				} else if regs[inst.Src].ConstKnown {
 					deltaKnown = true
-					delta = int64(state.Regs[inst.Src].ConstVal)
+					delta = int64(regs[inst.Src].ConstVal)
 				}
 				if alu == asm.Sub {
 					delta = -delta
@@ -851,10 +984,10 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 					dstAttr.OffsetKnown = false
 					dstAttr.Align = 1
 				}
-				state.Regs[inst.Dst] = dstAttr
-				return state, nil
+				regs[inst.Dst] = dstAttr
+				return nil
 			default:
-				return state, diag.Errorf("pre-emit: insn %d (%v) performs disallowed pointer arithmetic %s on %s", pc, inst, alu, inst.Dst)
+				return diag.Errorf("pre-emit: insn %d (%v) performs disallowed pointer arithmetic %s on %s", pc, inst, alu, inst.Dst)
 			}
 		}
 
@@ -864,14 +997,14 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 		if op.Source() == asm.ImmSource {
 			srcConst = true
 			srcVal = uint64(int64(int32(inst.Constant)))
-		} else if eff.ReadsSrc && state.Regs[inst.Src].ConstKnown {
+		} else if eff.ReadsSrc && regs[inst.Src].ConstKnown {
 			srcConst = true
-			srcVal = state.Regs[inst.Src].ConstVal
+			srcVal = regs[inst.Src].ConstVal
 		}
 		if dstAttr.ConstKnown && (srcConst || alu == asm.Neg || alu == asm.Swap) {
 			if folded, ok := FoldScalarALU(alu, is32, op.Endianness(), dstAttr.ConstVal, srcVal, inst.Constant); ok {
-				state.Regs[inst.Dst] = ConstScalarRegAttr(folded)
-				return state, nil
+				regs[inst.Dst] = ConstScalarRegAttr(folded)
+				return nil
 			}
 		}
 		res := ScalarRegAttr()
@@ -879,7 +1012,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 		if srcConst {
 			srcBits = KnownBitsConst(srcVal)
 		} else if eff.ReadsSrc {
-			srcBits = state.Regs[inst.Src].Bits
+			srcBits = regs[inst.Src].Bits
 		}
 		if is32 {
 			res.MaxU = math.MaxUint32
@@ -925,45 +1058,46 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 				}
 			}
 		}
-		state.Regs[inst.Dst] = res
-		return state, nil
+		regs[inst.Dst] = res
+		return nil
 
 	case asm.LdClass:
 		if inst.IsLoadFromMap() || inst.Src == asm.PseudoMapValue {
-			state.Regs[inst.Dst] = PointerRegAttr(VerifierMapValuePointer, 0, true, 8)
+			regs[inst.Dst] = PointerRegAttr(VerifierMapValuePointer, 0, true, 8)
 		} else if inst.IsFunctionReference() && inst.Src == asm.PseudoFunc {
-			state.Regs[inst.Dst] = PointerRegAttr(VerifierUnknownPointer, 0, true, 8)
+			regs[inst.Dst] = PointerRegAttr(VerifierUnknownPointer, 0, true, 8)
 		} else {
-			state.Regs[inst.Dst] = ConstScalarRegAttr(uint64(inst.Constant))
+			regs[inst.Dst] = ConstScalarRegAttr(uint64(inst.Constant))
 		}
-		return state, nil
+		return nil
 
 	case asm.LdXClass:
 		sz := int32(eff.MemSize)
-		srcAttr := state.Regs[inst.Src]
+		srcAttr := regs[inst.Src]
 		if srcAttr.Class == VerifierStackPointer && srcAttr.OffsetKnown {
 			off := srcAttr.Offset + int32(inst.Offset)
 			if off < -MaxStackBytes || off+sz > 0 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
+				return diag.Errorf("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
 			}
 			if sz > 1 && off%sz != 0 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) misaligned stack load off %d size %d", pc, inst, off, sz)
+				return diag.Errorf("pre-emit: insn %d (%v) misaligned stack load off %d size %d", pc, inst, off, sz)
 			}
 			base := MaxStackBytes + int(off)
 			isPtr := sz == 8
 			allZero := true
 			for i := 0; i < int(sz); i++ {
-				if state.Stack[base+i] != StackBytePtr {
+				st := stack.get(base + i)
+				if st != StackBytePtr {
 					isPtr = false
 				}
-				if state.Stack[base+i] != StackByteZero {
+				if st != StackByteZero {
 					allZero = false
 				}
 			}
 			if allZero {
-				state.Regs[inst.Dst] = ConstScalarRegAttr(0)
+				regs[inst.Dst] = ConstScalarRegAttr(0)
 			} else if isPtr {
-				state.Regs[inst.Dst] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
+				regs[inst.Dst] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
 			} else {
 				res := ScalarRegAttr()
 				if sz < 8 {
@@ -972,19 +1106,19 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 					res.MinS = 0
 					res.MaxS = int64(res.MaxU)
 				}
-				state.Regs[inst.Dst] = res
+				regs[inst.Dst] = res
 			}
-			return state, nil
+			return nil
 		}
 		if srcAttr.Class == VerifierContextPointer && srcAttr.OffsetKnown && sz > 1 {
 			off := srcAttr.Offset + int32(inst.Offset)
 			if off%sz != 0 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) misaligned context load off %d size %d", pc, inst, off, sz)
+				return diag.Errorf("pre-emit: insn %d (%v) misaligned context load off %d size %d", pc, inst, off, sz)
 			}
 		}
 		// Loading from memory can yield a scalar or pointer (e.g. pkt.data or spilled pointer).
 		if sz == 8 {
-			state.Regs[inst.Dst] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
+			regs[inst.Dst] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
 		} else {
 			res := ScalarRegAttr()
 			if sz == 1 {
@@ -997,59 +1131,57 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 				res.Bits = KnownBits{}.ZeroExtend(32)
 				res.MaxU, res.MinS, res.MaxS = math.MaxUint32, 0, math.MaxUint32
 			}
-			state.Regs[inst.Dst] = res
+			regs[inst.Dst] = res
 		}
-		return state, nil
+		return nil
 
 	case asm.StClass, asm.StXClass:
 		sz := int32(eff.MemSize)
-		dstAttr := state.Regs[inst.Dst]
+		dstAttr := regs[inst.Dst]
 		if class == asm.StClass && dstAttr.Class == VerifierContextPointer {
-			return state, diag.Errorf("pre-emit: insn %d (%v) uses StoreImm on context pointer %s", pc, inst, inst.Dst)
+			return diag.Errorf("pre-emit: insn %d (%v) uses StoreImm on context pointer %s", pc, inst, inst.Dst)
 		}
 		if dstAttr.Class == VerifierContextPointer && dstAttr.OffsetKnown && sz > 1 {
 			off := dstAttr.Offset + int32(inst.Offset)
 			if off%sz != 0 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) misaligned context store off %d size %d", pc, inst, off, sz)
+				return diag.Errorf("pre-emit: insn %d (%v) misaligned context store off %d size %d", pc, inst, off, sz)
 			}
 		}
 		if dstAttr.Class == VerifierStackPointer && dstAttr.OffsetKnown {
 			off := dstAttr.Offset + int32(inst.Offset)
 			if off < -MaxStackBytes || off+sz > 0 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
+				return diag.Errorf("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
 			}
 			if sz > 1 && off%sz != 0 {
-				return state, diag.Errorf("pre-emit: insn %d (%v) misaligned stack store off %d size %d", pc, inst, off, sz)
+				return diag.Errorf("pre-emit: insn %d (%v) misaligned stack store off %d size %d", pc, inst, off, sz)
 			}
 			base := MaxStackBytes + int(off)
 			byteState := StackByteScalar
 			if class == asm.StClass && inst.Constant == 0 {
 				byteState = StackByteZero
 			} else if class == asm.StXClass {
-				srcAttr := state.Regs[inst.Src]
+				srcAttr := regs[inst.Src]
 				if srcAttr.ConstKnown && srcAttr.ConstVal == 0 {
 					byteState = StackByteZero
 				} else if srcAttr.IsPointer() || srcAttr.Class == VerifierUnknownPointer {
 					byteState = StackBytePtr
 				}
 			}
-			for i := 0; i < int(sz); i++ {
-				state.Stack[base+i] = byteState
-			}
+			stack.setRange(base, int(sz), byteState)
 		}
 		if eff.WritesSrc {
-			state.Regs[inst.Src] = ScalarRegAttr()
+			regs[inst.Src] = ScalarRegAttr()
 		}
 		if eff.WritesR0 {
-			state.Regs[asm.R0] = ScalarRegAttr()
+			regs[asm.R0] = ScalarRegAttr()
 		}
-		return state, nil
+		return nil
 
 	case asm.JumpClass, asm.Jump32Class:
 		if eff.IsCall {
 			// Helpers and subprograms may initialize stack buffers passed via R1..R5.
 			for r := asm.R1; r <= asm.R5; r++ {
-				arg := state.Regs[r]
+				arg := regs[r]
 				if arg.Initialized && (arg.Class == VerifierStackPointer || arg.Class == VerifierUnknownPointer) {
 					start := 0
 					if arg.Class == VerifierStackPointer && arg.OffsetKnown {
@@ -1059,48 +1191,49 @@ func stepVerifyInsn(pc int, inst asm.Instruction, state InsnAttr) (InsnAttr, err
 						}
 					}
 					for i := start; i < MaxStackBytes; i++ {
-						if state.Stack[i] == StackByteUninit || state.Stack[i] == StackByteZero {
-							state.Stack[i] = StackByteScalar
+						st := stack.get(i)
+						if st == StackByteUninit || st == StackByteZero {
+							stack.set(i, StackByteScalar)
 						}
 					}
 				}
 			}
 			for r := asm.R1; r <= asm.R5; r++ {
-				state.Regs[r] = RegAttr{}
+				regs[r] = RegAttr{}
 			}
 			if inst.IsBuiltinCall() {
 				fn := asm.BuiltinFunc(inst.Constant)
 				if HelperInvalidatesPacketPointers(fn) {
-					state.PacketValidatedBytes = 0
+					*pktBytes = 0
 				}
 				switch fn {
 				case asm.FnMapLookupElem, asm.FnRingbufReserve, asm.FnMapLookupPercpuElem:
-					state.Regs[asm.R0] = PointerRegAttr(VerifierMapValuePointer, 0, true, 8)
+					regs[asm.R0] = PointerRegAttr(VerifierMapValuePointer, 0, true, 8)
 				default:
-					state.Regs[asm.R0] = ScalarRegAttr()
+					regs[asm.R0] = ScalarRegAttr()
 				}
 			} else {
-				state.Regs[asm.R0] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
+				regs[asm.R0] = RegAttr{Initialized: true, Class: VerifierUnknownPointer, Align: 1}
 			}
-			return state, nil
+			return nil
 		}
-		if eff.IsExit && !state.Regs[asm.R0].Initialized {
-			return state, diag.Errorf("pre-emit: insn %d (%v) exits with uninitialized R0", pc, inst)
+		if eff.IsExit && !regs[asm.R0].Initialized {
+			return diag.Errorf("pre-emit: insn %d (%v) exits with uninitialized R0", pc, inst)
 		}
-		return state, nil
+		return nil
 	}
-	return state, nil
+	return nil
 }
 
 // narrowPacketBounds returns the validated packet prefix length (bytes where
 // data + K <= data_end holds) when traversing the taken or fallthrough edge of
 // a conditional packet bounds check.
-func narrowPacketBounds(inst asm.Instruction, state InsnAttr, taken bool) int32 {
+func narrowPacketBounds(inst asm.Instruction, regs *[11]RegAttr, pktBytes int32, taken bool) int32 {
 	if inst.OpCode.Class() != asm.JumpClass || inst.OpCode.Source() != asm.RegSource {
-		return state.PacketValidatedBytes
+		return pktBytes
 	}
-	dst := state.Regs[inst.Dst]
-	src := state.Regs[inst.Src]
+	dst := regs[inst.Dst]
+	src := regs[inst.Src]
 	op := inst.OpCode.JumpOp()
 
 	var pktOffset int64
@@ -1122,26 +1255,30 @@ func narrowPacketBounds(inst asm.Instruction, state InsnAttr, taken bool) int32 
 		}
 	}
 	if !validated || pktOffset <= 0 || pktOffset > math.MaxInt32 {
-		return state.PacketValidatedBytes
+		return pktBytes
 	}
-	if int32(pktOffset) > state.PacketValidatedBytes {
+	if int32(pktOffset) > pktBytes {
 		return int32(pktOffset)
 	}
-	return state.PacketValidatedBytes
+	return pktBytes
 }
 
 // EvalPacketBoundsBranch reports whether inst is a packet bounds check
 // (data + M vs data_end) already dominated by state.PacketValidatedBytes.
 func EvalPacketBoundsBranch(inst asm.Instruction, state InsnAttr) (known bool, taken bool) {
-	if state.PacketValidatedBytes <= 0 || inst.OpCode.Class() != asm.JumpClass || inst.OpCode.Source() != asm.RegSource {
+	return evalPacketBoundsBranch(inst, &state.Regs, state.PacketValidatedBytes)
+}
+
+func evalPacketBoundsBranch(inst asm.Instruction, regs *[11]RegAttr, pktBytes int32) (known bool, taken bool) {
+	if pktBytes <= 0 || inst.OpCode.Class() != asm.JumpClass || inst.OpCode.Source() != asm.RegSource {
 		return false, false
 	}
-	dst := state.Regs[inst.Dst]
-	src := state.Regs[inst.Src]
+	dst := regs[inst.Dst]
+	src := regs[inst.Src]
 	op := inst.OpCode.JumpOp()
 	switch {
 	case dst.Class == VerifierPacketPointer && dst.OffsetKnown && dst.Offset > 0 &&
-		int64(dst.Offset) <= int64(state.PacketValidatedBytes) && src.Class == VerifierPacketEndPointer:
+		int64(dst.Offset) <= int64(pktBytes) && src.Class == VerifierPacketEndPointer:
 		switch op {
 		case asm.JGT:
 			return true, false
@@ -1149,7 +1286,7 @@ func EvalPacketBoundsBranch(inst asm.Instruction, state InsnAttr) (known bool, t
 			return true, true
 		}
 	case dst.Class == VerifierPacketEndPointer && src.Class == VerifierPacketPointer &&
-		src.OffsetKnown && src.Offset > 0 && int64(src.Offset) <= int64(state.PacketValidatedBytes):
+		src.OffsetKnown && src.Offset > 0 && int64(src.Offset) <= int64(pktBytes):
 		switch op {
 		case asm.JLT:
 			return true, false
@@ -1161,13 +1298,17 @@ func EvalPacketBoundsBranch(inst asm.Instruction, state InsnAttr) (known bool, t
 }
 
 func EvalConstBranch(inst asm.Instruction, state InsnAttr) (known bool, taken bool) {
-	if known, taken := EvalPacketBoundsBranch(inst, state); known {
+	return evalConstBranch(inst, &state.Regs, state.PacketValidatedBytes)
+}
+
+func evalConstBranch(inst asm.Instruction, regs *[11]RegAttr, pktBytes int32) (known bool, taken bool) {
+	if known, taken := evalPacketBoundsBranch(inst, regs, pktBytes); known {
 		return true, taken
 	}
-	dstAttr := state.Regs[inst.Dst]
+	dstAttr := regs[inst.Dst]
 	var src uint64
 	if inst.OpCode.Source() == asm.RegSource {
-		srcAttr := state.Regs[inst.Src]
+		srcAttr := regs[inst.Src]
 		if !srcAttr.ConstKnown {
 			return false, false
 		}
@@ -1353,22 +1494,6 @@ func AlignAfterAdd(baseAlign uint8, delta int64) uint8 {
 		deltaAlign = uint8(1 << uint(tz))
 	}
 	return min(baseAlign, deltaAlign)
-}
-
-func joinStackByte(a, b StackByteState) StackByteState {
-	if a == b {
-		return a
-	}
-	if a == StackByteUninit {
-		return b
-	}
-	if b == StackByteUninit {
-		return a
-	}
-	if a == StackBytePtr || b == StackBytePtr {
-		return StackBytePtr
-	}
-	return StackByteScalar
 }
 
 func gcd(a, b int) int {

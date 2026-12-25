@@ -4,7 +4,9 @@
 package isa
 
 import (
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cilium/ebpf/asm"
@@ -117,5 +119,156 @@ func TestFoldScalarALU(t *testing.T) {
 					tc.alu, tc.is32, tc.dst, tc.src, tc.imm, got, ok, tc.want, tc.wantOK)
 			}
 		})
+	}
+}
+
+func refJoinStackByte(a, b StackByteState) StackByteState {
+	if a == b {
+		return a
+	}
+	if a == StackByteUninit {
+		return b
+	}
+	if b == StackByteUninit {
+		return a
+	}
+	if a == StackBytePtr || b == StackBytePtr {
+		return StackBytePtr
+	}
+	return StackByteScalar
+}
+
+func TestPackedStackState(t *testing.T) {
+	states := []StackByteState{StackByteUninit, StackByteZero, StackByteScalar, StackBytePtr}
+	indices := []int{0, 1, 15, 31, 32, 33, 255, 256, 510, 511}
+
+	t.Run("get_set_and_setRange", func(t *testing.T) {
+		var s packedStackState
+		for i := range MaxStackBytes {
+			if got := s.get(i); got != StackByteUninit {
+				t.Fatalf("zero packedStackState.get(%d) = %v, want Uninit", i, got)
+			}
+		}
+
+		// Write across word boundary [28, 36).
+		s.setRange(28, 8, StackBytePtr)
+		for i := range MaxStackBytes {
+			want := StackByteUninit
+			if i >= 28 && i < 36 {
+				want = StackBytePtr
+			}
+			if got := s.get(i); got != want {
+				t.Fatalf("after setRange(28, 8, Ptr): get(%d) = %v, want %v", i, got, want)
+			}
+		}
+
+		// Overwrite individual boundary indices without disturbing neighbors.
+		for _, idx := range indices {
+			for _, st := range states {
+				s.set(idx, st)
+				if got := s.get(idx); got != st {
+					t.Fatalf("set(%d, %v) -> get(%d) = %v", idx, st, idx, got)
+				}
+			}
+		}
+	})
+
+	t.Run("joinWith_exhaustive_pairs", func(t *testing.T) {
+		for _, idx := range indices {
+			for _, a := range states {
+				for _, b := range states {
+					var dst, src packedStackState
+					dst.set(idx, a)
+					src.set(idx, b)
+					want := refJoinStackByte(a, b)
+					wantChanged := want != a
+
+					gotChanged := dst.joinWith(&src)
+					if gotChanged != wantChanged {
+						t.Fatalf("idx=%d join(%v, %v) changed = %v, want %v", idx, a, b, gotChanged, wantChanged)
+					}
+					if got := dst.get(idx); got != want {
+						t.Fatalf("idx=%d join(%v, %v) = %v, want %v", idx, a, b, got, want)
+					}
+					// Ensure untouched neighboring lanes remain Uninit.
+					if idx > 0 && dst.get(idx-1) != StackByteUninit {
+						t.Fatalf("idx=%d join(%v, %v) corrupted neighbor %d = %v", idx, a, b, idx-1, dst.get(idx-1))
+					}
+					if idx+1 < MaxStackBytes && dst.get(idx+1) != StackByteUninit {
+						t.Fatalf("idx=%d join(%v, %v) corrupted neighbor %d = %v", idx, a, b, idx+1, dst.get(idx+1))
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestAnalyzeAndVerifyWithInitConcurrent(t *testing.T) {
+	// Include both labeled and unlabeled programs, branches, and stack joins.
+	labeled := asm.Instructions{
+		asm.Mov.Imm(asm.R2, 0),
+		asm.StoreMem(asm.R10, -8, asm.R2, asm.DWord),
+		asm.JEq.Imm(asm.R1, 0, "done"),
+		asm.Mov.Imm(asm.R2, 42),
+		asm.StoreMem(asm.R10, -8, asm.R2, asm.DWord),
+		asm.LoadMem(asm.R0, asm.R10, -8, asm.DWord).WithSymbol("done"),
+		asm.Return(),
+	}
+	unlabeled := asm.Instructions{
+		asm.Mov.Imm(asm.R2, 7),
+		asm.StoreMem(asm.R10, -8, asm.R2, asm.DWord),
+		asm.LoadMem(asm.R3, asm.R10, -8, asm.DWord),
+		asm.Add.Imm(asm.R3, 5),
+		asm.Mov.Reg(asm.R0, asm.R3),
+		asm.Return(),
+	}
+	initRegs := InitialVerifyRegs(true)
+
+	wantLabeled, err := AnalyzeAndVerifyWithInit(labeled, 8, initRegs)
+	if err != nil {
+		t.Fatalf("AnalyzeAndVerifyWithInit(labeled) error = %v", err)
+	}
+	wantUnlabeled, err := AnalyzeAndVerifyWithInit(unlabeled, 8, initRegs)
+	if err != nil {
+		t.Fatalf("AnalyzeAndVerifyWithInit(unlabeled) error = %v", err)
+	}
+
+	const workers = 8
+	const iters = 64
+	var wg sync.WaitGroup
+	errCh := make(chan string, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				if (id+i)%2 == 0 {
+					got, err := AnalyzeAndVerifyWithInit(labeled, 8, initRegs)
+					if err != nil {
+						errCh <- "labeled verify failed: " + err.Error()
+						return
+					}
+					if !reflect.DeepEqual(got, wantLabeled) {
+						errCh <- "labeled attrs mismatch"
+						return
+					}
+				} else {
+					got, err := AnalyzeAndVerifyWithInit(unlabeled, 8, initRegs)
+					if err != nil {
+						errCh <- "unlabeled verify failed: " + err.Error()
+						return
+					}
+					if !reflect.DeepEqual(got, wantUnlabeled) {
+						errCh <- "unlabeled attrs mismatch"
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
 	}
 }
