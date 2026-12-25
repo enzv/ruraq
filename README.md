@@ -10,7 +10,7 @@
 
 > Ruraq (roo-rak) is Quechua for "the builder."
 
-Ruraq compiles plain Go directly to the eBPF ISA (RFC 9669). There is no C, no clang, no LLVM, and no second type system. You write Go, you test with `go test`, and you build with `go build`.
+Ruraq compiles plain Go directly to the eBPF ISA (RFC 9669), including reachable [standard library](https://ruraq.dev/ref/stdlib/) code. There is no C, no clang, no LLVM, and no second type system. You write Go, you test with `go test`, and you build with `go build`.
 
 ```go
 package main
