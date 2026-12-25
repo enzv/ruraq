@@ -19,13 +19,19 @@ valid package-level declaration are rejected at compile time.
     freplace/<fn>, and struct_ops.
   - //ruraq:map <flags> attaches to a single named package-level var declaring
     a native Go map, array, or channel. Flags are a comma-separated subset of
-    the closed allowlist {lru, percpu, queue, perf, bloom}: lru and percpu apply
-    to map[K]V, percpu applies to [N]V, queue or perf applies to channels, and
-    bloom applies to make(map[V]struct{}, N). Map capacity always comes from Go
-    syntax (make(..., N) or [N]T), not from //ruraq:map.
+    the closed allowlist {lru, percpu, queue, perf, bloom, pin}: lru and percpu
+    apply to map[K]V, percpu applies to [N]V, queue or perf applies to channels,
+    bloom applies to make(map[V]struct{}, N), and the orthogonal pin modifier
+    (for example //ruraq:map pin or //ruraq:map lru, pin) emits
+    LIBBPF_PIN_BY_NAME (PinByName) in .maps BTF so external loaders can pin and
+    share maps by name. Map capacity always comes from Go syntax (make(..., N)
+    or [N]T), not from //ruraq:map.
   - //ruraq:export [symbol] attaches to a package-level helper function to emit
-    global BTF linkage under its Go name or an explicit C symbol identifier so
-    another program can attach via freplace/<symbol>.
+    global BTF linkage (BTF_FUNC_GLOBAL / STB_GLOBAL) under its Go name or an
+    explicit C symbol identifier so another program can attach via
+    freplace/<symbol>. Packages containing only //ruraq:export functions (with
+    no hook entry) compile under ruraq build -elf-only (and -split) into .text
+    library objects suitable for static linking with bpftool gen object.
   - //ruraq:kfunc <symbol> attaches to a non-generic, non-variadic package-level
     function whose body is a canonical panic stub (panic("ruraq: ...")), binding
     the function to an external kernel kfunc validated against reference BTF.
@@ -44,8 +50,10 @@ Example directives:
 	}
 
 Read-only embedded files use standard Go //go:embed directives (placed in
-.rodata), mutable package-level var declarations lower to .data or .bss globals,
-and the BPF license string is configured with the -license flag on ruraq build
+.rodata), exported package-level var declarations placed in .rodata preserve
+load-time reads for external BPF loaders (libbpf, aya, bpftool, cilium/ebpf),
+mutable package-level var declarations lower to .data or .bss globals, and the
+BPF license string is configured with the -license flag on ruraq build
 (default "GPL") rather than a separate //ruraq: directive.
 `,
 	},
@@ -74,6 +82,8 @@ Native Go map and channel lowerings:
     //ruraq:map perf (//ruraq:map queue selects FIFO explicitly).
   - make([]V, 0, N): BPF_MAP_TYPE_STACK (LIFO push, pop, and peek idioms).
   - //ruraq:map bloom with make(map[V]struct{}, N): BPF_MAP_TYPE_BLOOM_FILTER.
+  - //ruraq:map pin (or combined, such as //ruraq:map lru, pin): emits
+    LIBBPF_PIN_BY_NAME in .maps BTF to pin and share named maps in /sys/fs/bpf.
   - [N]func(*Ctx) Ret: BPF_MAP_TYPE_PROG_ARRAY for BPF tail calls.
   - [N]map[K]V and map[OK]map[K]V: BPF_MAP_TYPE_ARRAY_OF_MAPS and
     BPF_MAP_TYPE_HASH_OF_MAPS.
@@ -174,7 +184,9 @@ showing how it was called from the entry function:
 		Long: `BTF metadata (.BTF and .BTF.ext) and CO-RE relocations are enabled by default
 in ruraq build. Emitted objects describe Go-derived map layouts, function
 prototypes, line info, and relocatable kernel field accesses so standard eBPF
-loaders can adapt one binary across Linux kernel releases.
+loaders (cilium/ebpf, libbpf, aya, bpftool) can adapt one binary across Linux
+kernel releases. Non-C Go type names such as generic instantiations are
+sanitized to canonical C BTF identifiers ([A-Za-z_][A-Za-z0-9_]*).
 
 Portable kernel struct reads use ruraq.KernelType partial projections. Embed a
 blank ruraq.KernelType field tagged with the target kernel BTF struct name

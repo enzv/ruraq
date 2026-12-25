@@ -42,7 +42,7 @@ func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
 	if pass.Pkg != nil && pass.Pkg.Path() == path+"/internal/testdata" {
 		return nil, nil
 	}
-	if !analyzerPackageImportsRuraq(pass, path) {
+	if !analyzerPackageImportsRuraq(pass, path) && !analyzerPackageHasRuraqDirectives(pass) {
 		return nil, nil
 	}
 	sources := hooks.SourcePackages(pass)
@@ -118,8 +118,85 @@ func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
 				analyzeEntryIR(module, entry, contract, path, sources, pass.Fset, report)
 			}
 		}
+	} else if exportRoots := analyzerExportLibraryObjects(pass); len(exportRoots) != 0 && hooks.BuildModuleIR != nil {
+		module, err := hooks.BuildModuleIR(pass, exportRoots[0], sources, path)
+		if err != nil {
+			for _, root := range exportRoots {
+				report(root.Pos(), err)
+			}
+		} else {
+			functions := make(map[*types.Func]*FunctionIR, len(module.Functions))
+			for _, function := range module.Functions {
+				if function.Object != nil {
+					functions[function.Object] = function
+				}
+			}
+			for _, object := range exportRoots {
+				entry := functions[object]
+				if entry == nil {
+					continue
+				}
+				analyzeEntryIR(module, entry, programContract{}, path, sources, pass.Fset, report)
+			}
+		}
 	}
 	return nil, nil
+}
+
+func analyzerPackageHasRuraqDirectives(pass *analysis.Pass) bool {
+	if pass == nil {
+		return false
+	}
+	for _, file := range pass.Files {
+		if file == nil {
+			continue
+		}
+		for _, group := range file.Comments {
+			if group == nil {
+				continue
+			}
+			for _, comment := range group.List {
+				if dir, ok := ast.ParseDirective(comment.Slash, comment.Text); ok && dir.Tool == "ruraq" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func analyzerExportLibraryObjects(pass *analysis.Pass) []*types.Func {
+	if pass == nil || pass.Pkg == nil || pass.TypesInfo == nil {
+		return nil
+	}
+	var out []*types.Func
+	seen := make(map[*types.Func]bool)
+	for _, file := range pass.Files {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil || fd.Name == nil || fd.Doc == nil {
+				continue
+			}
+			hasExport := false
+			for _, comment := range fd.Doc.List {
+				if dir, ok := ast.ParseDirective(comment.Slash, comment.Text); ok && dir.Tool == "ruraq" && dir.Name == "export" {
+					hasExport = true
+					break
+				}
+			}
+			if !hasExport {
+				continue
+			}
+			if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok && fn != nil && fn.Pkg() == pass.Pkg && !seen[fn] {
+				seen[fn] = true
+				out = append(out, fn)
+			}
+		}
+	}
+	return out
 }
 
 func analyzerPackageImportsRuraq(pass *analysis.Pass, packagePath string) bool {

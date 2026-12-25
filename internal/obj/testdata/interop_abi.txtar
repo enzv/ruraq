@@ -181,3 +181,42 @@ func PinnedLRU(ctx *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint32(pkt[4:8], uint32(rec.Count))
 	return ruraq.Pass
 }
+-- app/rodatacomposite/app.go --
+package rodatacomposite
+
+import (
+	"encoding/binary"
+	"structs"
+
+	"ruraq.dev"
+)
+
+type NetConfig struct {
+	_     structs.HostLayout
+	Limit uint32
+	Debug bool
+	Pad   [3]byte
+}
+
+var AllowedPorts = [4]uint16{80, 443, 8080, 8443}
+var Cfg = NetConfig{Limit: 32, Debug: false}
+
+func RodataCompositeOverride(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	idx := uint32(pkt[0]) & 3
+	constPort := AllowedPorts[1]
+	dynPort := AllowedPorts[idx]
+	limit := Cfg.Limit
+	var debugFlag uint32
+	if Cfg.Debug {
+		debugFlag = 1
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], uint32(constPort))
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(dynPort))
+	binary.LittleEndian.PutUint32(pkt[8:12], limit)
+	binary.LittleEndian.PutUint32(pkt[12:16], debugFlag)
+	return ruraq.Pass
+}

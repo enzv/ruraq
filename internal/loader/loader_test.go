@@ -1177,6 +1177,45 @@ func TestExportedRootRodataVarsNotFolded(t *testing.T) {
 		}
 	})
 
+	t.Run("exported_root_composite_stays_rodata_and_unfolded", func(t *testing.T) {
+		planning := &FrontendPlanningState{
+			foldedConds:    make(map[*ssa.If]bool),
+			packageSources: sources,
+		}
+		reachable, _, err := ReachableFunctionsWithPlanning(appSSA.Func("CheckExportedComposite"), "ruraq.dev", sources, planning, noopBuild, nil, ReachableHooks{})
+		if err != nil {
+			t.Fatalf("ReachableFunctionsWithPlanning: %v", err)
+		}
+		if len(planning.foldedConds) != 0 {
+			t.Fatalf("expected exported root composite vars not to fold branches, got %d foldedConds", len(planning.foldedConds))
+		}
+		mod, _, err := BuildModuleIRFrontendWithPlanning(reachable, sources, "ruraq.dev", planning, BuildHooks{})
+		if err != nil {
+			t.Fatalf("BuildModuleIRFrontendWithPlanning: %v", err)
+		}
+		if got := countIfs(mod); got < 4 {
+			t.Fatalf("expected at least 4 mir.OpIf for CheckExportedComposite, got %d", got)
+		}
+		layout, err := PlanGlobalDataFromModuleIR(sources, mod, nil, "ruraq.dev", GlobalPlanHooks{})
+		if err != nil {
+			t.Fatalf("PlanGlobalDataFromModuleIR: %v", err)
+		}
+		for _, want := range []struct {
+			name string
+			size int64
+		}{
+			{"AllowedPorts", 8},
+			{"Cfg", 8},
+		} {
+			v := appPkg.Types.Scope().Lookup(want.name).(*types.Var)
+			g := layout.GlobalForObject(v)
+			addr, ok := layout.Address(g)
+			if !ok || addr.Section != ".rodata" || addr.Size != want.size {
+				t.Errorf("%s addr = (%+v, %v), want .rodata size %d", want.name, addr, ok, want.size)
+			}
+		}
+	})
+
 	for _, entryName := range []string{"CheckUnexportedScalar", "CheckConst", "CheckImportedExported"} {
 		t.Run(entryName+"_still_folds", func(t *testing.T) {
 			planning := &FrontendPlanningState{

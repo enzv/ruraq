@@ -788,4 +788,17 @@ func TestExternalABILayoutDiagnostics(t *testing.T) {
 			t.Fatalf("got unexpected diagnostics for matching/non-boundary types: %v", diags)
 		}
 	})
+
+	t.Run("pure_go_export_library_without_ruraq_import", func(t *testing.T) {
+		diags := runAnalyzerOnSnippet(t, readFixture(t, "export_lib_no_import.go"))
+		if len(diags) != 2 {
+			t.Fatalf("got %d diagnostics (%v), want 2 for entryless library without ruraq import", len(diags), diags)
+		}
+		if !strings.Contains(diags[0].Message, "pinned map PinnedBad value") || !strings.Contains(diags[0].Message, "no direct C-ABI representation") {
+			t.Errorf("diag[0] = %q, want pinned map C-ABI diagnostic", diags[0].Message)
+		}
+		if !strings.Contains(diags[1].Message, "exported function EvalMeta parameter m") || !strings.Contains(diags[1].Message, "structs.HostLayout") {
+			t.Errorf("diag[1] = %q, want exported function HostLayout diagnostic", diags[1].Message)
+		}
+	})
 }

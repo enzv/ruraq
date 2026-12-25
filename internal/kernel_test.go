@@ -2777,6 +2777,96 @@ func TestKernel_InteropABI(t *testing.T) {
 		}
 	})
 
+	t.Run("rodata_composite_override", func(t *testing.T) {
+		object, err := internal.CompileObject(filepath.Join(appDir, "rodatacomposite", "app.go"), "RodataCompositeOverride", ebpf.XDP, &internal.Options{
+			License: "GPL",
+		})
+		if err != nil {
+			t.Fatalf("compile rodata_composite_override: %v", err)
+		}
+		testenv.RecordKernelObject(t, object, "RodataCompositeOverride")
+
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		testenv.RecordCollection(t, spec)
+
+		portsVar := spec.Variables["AllowedPorts"]
+		if portsVar == nil || portsVar.SectionName != ".rodata" {
+			t.Fatalf("AllowedPorts variable = %+v, want .rodata variable", portsVar)
+		}
+		var defaultPorts [4]uint16
+		if err := portsVar.Get(&defaultPorts); err != nil {
+			t.Fatalf("AllowedPorts.Get: %v", err)
+		}
+		if defaultPorts != [4]uint16{80, 443, 8080, 8443} {
+			t.Fatalf("AllowedPorts default = %v, want [80 443 8080 8443]", defaultPorts)
+		}
+		if err := portsVar.Set([4]uint16{9000, 9001, 9002, 9003}); err != nil {
+			t.Fatalf("AllowedPorts.Set: %v", err)
+		}
+
+		type netConfig struct {
+			Limit uint32
+			Debug bool
+			Pad   [3]byte
+		}
+		cfgVar := spec.Variables["Cfg"]
+		if cfgVar == nil || cfgVar.SectionName != ".rodata" {
+			t.Fatalf("Cfg variable = %+v, want .rodata variable", cfgVar)
+		}
+		var defaultCfg netConfig
+		if err := cfgVar.Get(&defaultCfg); err != nil {
+			t.Fatalf("Cfg.Get: %v", err)
+		}
+		if defaultCfg.Limit != 32 || defaultCfg.Debug {
+			t.Fatalf("Cfg default = %+v, want {Limit:32 Debug:false}", defaultCfg)
+		}
+		if err := cfgVar.Set(netConfig{Limit: 77, Debug: true}); err != nil {
+			t.Fatalf("Cfg.Set: %v", err)
+		}
+
+		col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+			Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+		})
+		testenv.RecordVerifierOutcome(t, err)
+		if internal.PermissionUnavailable(err) {
+			t.Fatalf("kernel XDP loading unavailable in the enabled integration job: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("load rodata_composite_override collection:\n%s", testenv.FormatKernelLoadError(err))
+		}
+		t.Cleanup(col.Close)
+
+		prog := col.Programs["RodataCompositeOverride"]
+		if prog == nil {
+			t.Fatal("missing RodataCompositeOverride program in loaded collection")
+		}
+		testenv.RecordVerifierStats(t, "RodataCompositeOverride", prog)
+
+		// Pass pkt[0] = 2 so dynamic index selects AllowedPorts[2] (overridden to 9002).
+		action, out, err := internal.KernelProgramTest(t, prog, internal.XDPPacketWords(2, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN: %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action = %d, want %d (XDP_PASS)", action, testenv.XDPPass)
+		}
+		if got := binary.LittleEndian.Uint32(out[0:4]); got != 9001 {
+			t.Errorf("AllowedPorts[1] = %d, want overridden 9001 (default 443)", got)
+		}
+		if got := binary.LittleEndian.Uint32(out[4:8]); got != 9002 {
+			t.Errorf("AllowedPorts[2] = %d, want overridden 9002 (default 8080)", got)
+		}
+		if got := binary.LittleEndian.Uint32(out[8:12]); got != 77 {
+			t.Errorf("Cfg.Limit = %d, want overridden 77 (default 32)", got)
+		}
+		if got := binary.LittleEndian.Uint32(out[12:16]); got != 1 {
+			t.Errorf("Cfg.Debug = %d, want overridden 1 (default 0)", got)
+		}
+	})
+
 	t.Run("pinned_lru_map", func(t *testing.T) {
 		object, err := internal.CompileObject(filepath.Join(appDir, "pinapp", "app.go"), "PinnedLRU", ebpf.XDP, &internal.Options{
 			License: "GPL",

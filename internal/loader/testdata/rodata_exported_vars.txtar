@@ -13,7 +13,22 @@ var MaxBurst uint32 = 32
 var EnableDebug bool = false
 var defaultLimit uint32 = 32
 
+type NetConfig struct {
+	Limit uint32
+	Debug bool
+}
+
+var AllowedPorts = [4]uint16{80, 443, 8080, 8443}
+var Cfg = NetConfig{Limit: 32, Debug: false}
+
 const DefaultConst uint32 = 32
+
+func CheckExportedComposite(i uint32) uint32 {
+	if Cfg.Debug || AllowedPorts[1] == 0 || AllowedPorts[i&3] == 0 || Cfg.Limit == 0 {
+		return 1
+	}
+	return 2
+}
 
 func CheckExportedScalar() uint32 {
 	if MaxBurst > 10 {

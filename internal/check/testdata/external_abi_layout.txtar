@@ -124,3 +124,22 @@ func EvalMatch(m *MatchingLayout) int32 {
 
 //ruraq:map pin
 var PinnedMatching = make(map[uint32]MatchingLayout, 16)
+-- export_lib_no_import.go --
+package netlib
+
+type WithSlice struct {
+	Buf []byte
+}
+
+type DivergentMeta struct {
+	Port uint32
+	Zero [0]byte
+}
+
+//ruraq:map pin
+var PinnedBad = make(map[uint32]WithSlice, 8)
+
+//ruraq:export eval_meta
+func EvalMeta(m *DivergentMeta) uint32 {
+	return m.Port
+}

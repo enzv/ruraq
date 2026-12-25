@@ -703,3 +703,105 @@ func TestWriteELFProgramsTextOnlyLibraryObject(t *testing.T) {
 		t.Errorf("expected shared_cfg and .rodata maps in .text-only collection, got %v", mapNames(coll.Maps))
 	}
 }
+
+func TestPseudoFuncAddendLocalVsGlobal(t *testing.T) {
+	i32 := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
+	entryBTF := &btf.Func{Name: "ingress", Linkage: btf.GlobalFunc, Type: &btf.FuncProto{Return: i32}}
+	localCB := &btf.Func{Name: "local_cb", Linkage: btf.StaticFunc, Type: &btf.FuncProto{Return: i32}}
+	globalCB := &btf.Func{Name: "global_cb", Linkage: btf.GlobalFunc, Type: &btf.FuncProto{Return: i32}}
+
+	entryInsns := asm.Instructions{
+		btf.WithFuncMetadata(asm.Instruction{
+			OpCode: asm.LoadImmOp(asm.DWord),
+			Dst:    asm.R1,
+			Src:    asm.PseudoFunc,
+		}.WithReference("local_cb").WithSymbol("ingress"), entryBTF),
+		asm.Instruction{
+			OpCode: asm.LoadImmOp(asm.DWord),
+			Dst:    asm.R2,
+			Src:    asm.PseudoFunc,
+		}.WithReference("global_cb"),
+		asm.Mov.Imm(asm.R0, 2),
+		asm.Return(),
+	}
+	localInsns := asm.Instructions{
+		btf.WithFuncMetadata(asm.Mov.Imm(asm.R0, 1).WithSymbol("local_cb"), localCB),
+		asm.Return(),
+	}
+	globalInsns := asm.Instructions{
+		btf.WithFuncMetadata(asm.Mov.Imm(asm.R0, 3).WithSymbol("global_cb"), globalCB),
+		asm.Return(),
+	}
+
+	allInsns := append(asm.Instructions(nil), entryInsns...)
+	allInsns = append(allInsns, localInsns...)
+	allInsns = append(allInsns, globalInsns...)
+
+	prog := &ebpf.ProgramSpec{
+		Name:         "ingress",
+		Type:         ebpf.XDP,
+		AttachType:   ebpf.AttachXDP,
+		SectionName:  "xdp",
+		License:      "GPL",
+		Instructions: allInsns,
+	}
+	object, err := WriteELFPrograms([]Program{{
+		Program:         prog,
+		HasContract:     true,
+		FunctionSymbols: []string{"ingress", "local_cb", "global_cb"},
+		IncludeBTF:      true,
+		BTFTypes:        []btf.Type{entryBTF, localCB, globalCB},
+		BTFSources: map[string]SourceLocation{
+			"ingress":   {FileName: "cb.go", Line: "func ingress()", LineCol: 1 << 10},
+			"local_cb":  {FileName: "cb.go", Line: "func local_cb()", LineCol: 2 << 10},
+			"global_cb": {FileName: "cb.go", Line: "func global_cb()", LineCol: 3 << 10},
+		},
+	}}, nil, nil, binary.LittleEndian, false, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("WriteELFPrograms: %v", err)
+	}
+
+	ef, shInfo, symByName := assertSymtabPartition(t, object)
+	localSym := symByName["local_cb"]
+	globalSym := symByName["global_cb"]
+	if localSym.index >= shInfo || elf.ST_BIND(localSym.sym.Info) != elf.STB_LOCAL {
+		t.Fatalf("local_cb = (idx=%d, bind=%v), want STB_LOCAL < sh_info (%d)", localSym.index, elf.ST_BIND(localSym.sym.Info), shInfo)
+	}
+	if globalSym.index < shInfo || elf.ST_BIND(globalSym.sym.Info) != elf.STB_GLOBAL || globalSym.sym.Value == 0 {
+		t.Fatalf("global_cb = (idx=%d, bind=%v, val=%d), want STB_GLOBAL with non-zero st_value >= sh_info (%d)",
+			globalSym.index, elf.ST_BIND(globalSym.sym.Info), globalSym.sym.Value, shInfo)
+	}
+
+	xdpData, err := ef.Section("xdp").Data()
+	if err != nil {
+		t.Fatalf("read xdp section: %v", err)
+	}
+	// First ld_imm64 at byte 0 references local_cb against STT_SECTION (.text):
+	// imm32 (bytes 4..8) must encode local_cb's section offset.
+	localImm := int32(binary.LittleEndian.Uint32(xdpData[4:8]))
+	if uint64(localImm) != localSym.sym.Value {
+		t.Errorf("local PseudoFunc ld_imm64 imm = %d, want local_cb section offset %d", localImm, localSym.sym.Value)
+	}
+	// Second ld_imm64 at byte 16 references global_cb against STB_GLOBAL STT_FUNC:
+	// imm32 (bytes 20..24) must be 0 so libbpf does not double-add st_value.
+	globalImm := int32(binary.LittleEndian.Uint32(xdpData[20:24]))
+	if globalImm != 0 {
+		t.Errorf("global PseudoFunc ld_imm64 imm = %d, want 0 (st_value=%d already holds offset)", globalImm, globalSym.sym.Value)
+	}
+
+	relData, err := ef.Section(".relxdp").Data()
+	if err != nil {
+		t.Fatalf("read .relxdp: %v", err)
+	}
+	if len(relData) != 2*ELFRelSize {
+		t.Fatalf(".relxdp len = %d, want %d", len(relData), 2*ELFRelSize)
+	}
+	rel0Info := binary.LittleEndian.Uint64(relData[8:16])
+	rel1Info := binary.LittleEndian.Uint64(relData[24:32])
+	if uint32(rel0Info) != BPFRel64_64 || uint32(rel1Info) != BPFRel64_64 {
+		t.Errorf("reloc types = (%d, %d), want (%d, %d)", uint32(rel0Info), uint32(rel1Info), BPFRel64_64, BPFRel64_64)
+	}
+	if uint32(rel1Info>>32) != globalSym.index {
+		t.Errorf("global PseudoFunc reloc sym = %d, want global_cb sym index %d", uint32(rel1Info>>32), globalSym.index)
+	}
+}

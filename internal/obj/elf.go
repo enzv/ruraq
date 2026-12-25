@@ -887,10 +887,14 @@ func marshalObjectFunction(function Function, funcTargets map[string]functionRel
 			if !ok {
 				return nil, nil, diag.Errorf("callback reference names unknown subprogram %q", reference)
 			}
-			if target.Value > math.MaxInt64 {
-				return nil, nil, diag.Errorf("callback reference %q has no representable instruction offset", reference)
+			if target.Local {
+				if target.Value > math.MaxInt64 {
+					return nil, nil, diag.Errorf("callback reference %q has no representable instruction offset", reference)
+				}
+				instruction.Constant = int64(target.Value)
+			} else {
+				instruction.Constant = 0
 			}
-			instruction.Constant = int64(target.Value)
 			relocations = append(relocations, Relocation{
 				Offset:      sectionOffset + iterator.Offset.Bytes(),
 				SymbolIndex: target.SymbolIndex,
