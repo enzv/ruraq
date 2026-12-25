@@ -1,0 +1,183 @@
+ELF/BTF interoperability fixtures for bpftool conformance and kernel verification.
+
+-- app/go.mod --
+module example.com/interopabi
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/app/app.go --
+package app
+
+import (
+	"encoding/binary"
+	"structs"
+
+	"ruraq.dev"
+)
+
+type Box[T any] struct {
+	V T
+}
+
+type FlowState struct {
+	_      structs.HostLayout
+	Count  uint64
+	Burst  uint32
+	Packed Box[uint32]
+}
+
+var MaxBurst uint32 = 32
+
+//ruraq:map lru, pin
+var FlowTable = make(map[uint32]FlowState, 32)
+
+func clamp(v, limit uint32) uint32 {
+	acc := v
+	for i := range uint32(8) {
+		if acc > limit {
+			acc = limit ^ i
+		} else {
+			acc += (i * 7) ^ 0x15
+		}
+		if acc&1 == 0 {
+			acc ^= (limit >> 1) + i
+		} else {
+			acc += (limit << 1) ^ 0x2a
+		}
+	}
+	if acc > limit {
+		return limit
+	}
+	return acc
+}
+
+func HandleXDP(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[:4])
+	val := binary.LittleEndian.Uint32(pkt[4:8])
+	clampedA := clamp(val, MaxBurst)
+	clampedB := clamp(key, MaxBurst)
+	st := FlowTable[key]
+	st.Count++
+	st.Burst = clampedA
+	st.Packed = Box[uint32]{V: clampedA ^ clampedB}
+	FlowTable[key] = st
+	binary.LittleEndian.PutUint32(pkt[8:12], st.Packed.V)
+	return ruraq.Pass
+}
+-- app/lib1/lib1.go --
+package lib1
+
+func mix(a, b uint32) uint32 {
+	sum := a ^ b
+	for i := range uint32(8) {
+		v := (sum ^ (i * 31)) + ((sum >> 3) & 0xff)
+		if v&1 == 0 {
+			sum += (v ^ 0x5a) + i + 1
+		} else {
+			sum ^= (v + 17) ^ (i << 2)
+		}
+		if v&2 != 0 {
+			sum += (v >> 1) ^ 0x13
+		} else {
+			sum += (v << 1) ^ 0x29
+		}
+	}
+	return sum
+}
+
+//ruraq:export EvalPacket
+func EvalPacket(a, b uint32) uint32 {
+	return mix(a, b) + mix(b, a)
+}
+-- app/lib2/lib2.go --
+package lib2
+
+func mix(a, b uint32) uint32 {
+	sum := a + b
+	for i := range uint32(8) {
+		v := (sum ^ (i * 29)) + ((sum >> 2) & 0xff)
+		if v&1 == 0 {
+			sum += (v ^ 0x3c) + i + 3
+		} else {
+			sum ^= (v + 19) ^ (i << 1)
+		}
+		if v&2 != 0 {
+			sum += (v >> 2) ^ 0x17
+		} else {
+			sum += (v << 1) ^ 0x31
+		}
+	}
+	return sum
+}
+
+//ruraq:export ScorePacket
+func ScorePacket(a, b uint32) uint32 {
+	return mix(a, b) ^ mix(b, a)
+}
+-- app/rodataapp/app.go --
+package rodataapp
+
+import (
+	"encoding/binary"
+
+	"ruraq.dev"
+)
+
+var MaxBurst uint32 = 32
+
+func RodataOverride(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint32(pkt[:4], MaxBurst)
+	return ruraq.Pass
+}
+-- app/pinapp/app.go --
+package pinapp
+
+import (
+	"encoding/binary"
+	"structs"
+
+	"ruraq.dev"
+)
+
+type FlowRecord struct {
+	_     structs.HostLayout
+	Count uint64
+	Tag   uint32
+	Flags uint32
+}
+
+//ruraq:map lru, pin
+var Flows = make(map[uint32]FlowRecord, 16)
+
+func PinnedLRU(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[:4])
+	rec := Flows[key]
+	rec.Count++
+	rec.Tag = 0x55aa
+	Flows[key] = rec
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(rec.Count))
+	return ruraq.Pass
+}

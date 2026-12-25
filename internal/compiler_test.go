@@ -5988,6 +5988,327 @@ func TestCompileExportOnlyLibraryPackage(t *testing.T) {
 	})
 }
 
+func isValidCIdent(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func assertELFSymtabPartition(t *testing.T, raw []byte) (*elf.File, uint32, map[string]struct {
+	index uint32
+	sym   elf.Symbol
+}) {
+	t.Helper()
+	ef, err := elf.NewFile(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("elf.NewFile: %v", err)
+	}
+	t.Cleanup(func() { _ = ef.Close() })
+
+	symtab := ef.Section(".symtab")
+	if symtab == nil {
+		t.Fatal("missing .symtab section")
+	}
+	shInfo := symtab.Info
+	syms, err := ef.Symbols()
+	if err != nil {
+		t.Fatalf("ef.Symbols: %v", err)
+	}
+	byName := make(map[string]struct {
+		index uint32
+		sym   elf.Symbol
+	}, len(syms))
+	for i, sym := range syms {
+		idx := uint32(i + 1)
+		bind := elf.ST_BIND(sym.Info)
+		if bind == elf.STB_LOCAL && idx >= shInfo {
+			t.Errorf("STB_LOCAL symbol %q at index %d >= sh_info %d", sym.Name, idx, shInfo)
+		}
+		if bind != elf.STB_LOCAL && idx < shInfo {
+			t.Errorf("non-local symbol %q at index %d < sh_info %d", sym.Name, idx, shInfo)
+		}
+		if elf.ST_TYPE(sym.Info) == elf.STT_FUNC && sym.Size == 0 {
+			t.Errorf("STT_FUNC symbol %q has st_size == 0", sym.Name)
+		}
+		if sym.Name != "" {
+			byName[sym.Name] = struct {
+				index uint32
+				sym   elf.Symbol
+			}{index: idx, sym: sym}
+		}
+	}
+	return ef, shInfo, byName
+}
+
+func TestLibbpfBpftoolInterop(t *testing.T) {
+	root := materializeModule(t, "interop_abi")
+	appDir := filepath.Join(root, "app")
+	outDir := t.TempDir()
+
+	compilePkg := func(pkgName string) (string, []byte) {
+		t.Helper()
+		objs, err := CompilePackageELFs(appDir, []string{"./" + pkgName}, "", &Options{License: "GPL"})
+		if err != nil {
+			t.Fatalf("CompilePackageELFs(%s): %v", pkgName, err)
+		}
+		if len(objs) != 1 || len(objs[0].Object) == 0 {
+			t.Fatalf("CompilePackageELFs(%s) returned %d objects", pkgName, len(objs))
+		}
+		raw := objs[0].Object
+		objPath := filepath.Join(outDir, pkgName+".o")
+		if err := os.WriteFile(objPath, raw, 0o600); err != nil {
+			t.Fatalf("write %s: %v", objPath, err)
+		}
+		return objPath, raw
+	}
+
+	appPath, appBytes := compilePkg("app")
+	lib1Path, lib1Bytes := compilePkg("lib1")
+	lib2Path, lib2Bytes := compilePkg("lib2")
+
+	_, appShInfo, appSyms := assertELFSymtabPartition(t, appBytes)
+
+	entrySym, ok := appSyms["HandleXDP"]
+	if !ok {
+		t.Fatal("app.o: missing HandleXDP symbol")
+	}
+	if entrySym.index < appShInfo || elf.ST_BIND(entrySym.sym.Info) != elf.STB_GLOBAL || elf.ST_TYPE(entrySym.sym.Info) != elf.STT_FUNC {
+		t.Errorf("app.o: HandleXDP = (idx=%d, info=%v), want STB_GLOBAL STT_FUNC >= sh_info (%d)", entrySym.index, entrySym.sym.Info, appShInfo)
+	}
+	var clampSymName string
+	for name, entry := range appSyms {
+		if strings.Contains(name, "clamp") && elf.ST_TYPE(entry.sym.Info) == elf.STT_FUNC {
+			clampSymName = name
+			if entry.index >= appShInfo || elf.ST_BIND(entry.sym.Info) != elf.STB_LOCAL {
+				t.Errorf("app.o: private helper %q = (idx=%d, bind=%v), want STB_LOCAL < sh_info (%d)", name, entry.index, elf.ST_BIND(entry.sym.Info), appShInfo)
+			}
+		}
+	}
+	if clampSymName == "" {
+		t.Fatal("app.o: expected non-inlined private helper clamp in .symtab")
+	}
+
+	appSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(appBytes))
+	if err != nil {
+		t.Fatalf("app.o: LoadCollectionSpecFromReader: %v", err)
+	}
+	flowMap := appSpec.Maps["FlowTable"]
+	if flowMap == nil {
+		t.Fatal("app.o: missing FlowTable map")
+	}
+	if flowMap.Type != ebpf.LRUHash || flowMap.Pinning != ebpf.PinByName {
+		t.Errorf("app.o: FlowTable = (type=%v, pinning=%v), want (LRUHash, PinByName)", flowMap.Type, flowMap.Pinning)
+	}
+	maxBurstVar := appSpec.Variables["MaxBurst"]
+	if maxBurstVar == nil {
+		t.Fatal("app.o: missing MaxBurst variable in CollectionSpec.Variables")
+	}
+	if maxBurstVar.SectionName != ".rodata" {
+		t.Errorf("app.o: MaxBurst section = %q, want .rodata", maxBurstVar.SectionName)
+	}
+	var gotDefault uint32
+	if err := maxBurstVar.Get(&gotDefault); err != nil {
+		t.Fatalf("app.o: MaxBurst.Get: %v", err)
+	}
+	if gotDefault != 32 {
+		t.Errorf("app.o: MaxBurst default = %d, want 32", gotDefault)
+	}
+
+	appBTF, appExt, err := btf.LoadSpecAndExtInfosFromReader(bytes.NewReader(appBytes))
+	if err != nil {
+		t.Fatalf("app.o: btf.LoadSpecAndExtInfosFromReader: %v", err)
+	}
+	var foundSanitizedBox bool
+	for typ, err := range appBTF.All() {
+		if err != nil {
+			t.Fatalf("app.o: iterate BTF types: %v", err)
+		}
+		switch bt := typ.(type) {
+		case *btf.Struct:
+			if bt.Name != "" {
+				if !isValidCIdent(bt.Name) {
+					t.Errorf("app.o: BTF struct name %q is not a valid C identifier", bt.Name)
+				}
+				if bt.Name == "Box_uint32" {
+					foundSanitizedBox = true
+				}
+			}
+		case *btf.Typedef:
+			if bt.Name != "" {
+				if !isValidCIdent(bt.Name) {
+					t.Errorf("app.o: BTF typedef name %q is not a valid C identifier", bt.Name)
+				}
+				if bt.Name == "Box_uint32" {
+					foundSanitizedBox = true
+				}
+			}
+		case *btf.Union:
+			if bt.Name != "" && !isValidCIdent(bt.Name) {
+				t.Errorf("app.o: BTF union name %q is not a valid C identifier", bt.Name)
+			}
+		case *btf.Enum:
+			if bt.Name != "" && !isValidCIdent(bt.Name) {
+				t.Errorf("app.o: BTF enum name %q is not a valid C identifier", bt.Name)
+			}
+		case *btf.Func:
+			if !isValidCIdent(bt.Name) {
+				t.Errorf("app.o: BTF func name %q is not a valid C identifier", bt.Name)
+			}
+		}
+	}
+	if !foundSanitizedBox {
+		t.Error("app.o: expected sanitized generic type Box_uint32 in BTF")
+	}
+
+	findFuncAtOffset := func(ext *btf.ExtInfos, sec string, off uint64) *btf.Func {
+		funcs, _, _ := ext.Section(sec)
+		for _, f := range funcs {
+			if f.Offset.Bytes() == off {
+				return f.Func
+			}
+		}
+		return nil
+	}
+	if btfEntry := findFuncAtOffset(appExt, "xdp", entrySym.sym.Value); btfEntry == nil || btfEntry.Linkage != btf.GlobalFunc {
+		t.Errorf("app.o: BTF func_info at xdp+%d = %+v, want GlobalFunc", entrySym.sym.Value, btfEntry)
+	}
+	clampSym := appSyms[clampSymName].sym
+	if btfClamp := findFuncAtOffset(appExt, ".text", clampSym.Value); btfClamp == nil || btfClamp.Linkage != btf.StaticFunc {
+		t.Errorf("app.o: BTF func_info at .text+%d (%s) = %+v, want StaticFunc", clampSym.Value, clampSymName, btfClamp)
+	}
+
+	verifyLib := func(label string, raw []byte, exportName string) {
+		t.Helper()
+		ef, shInfo, syms := assertELFSymtabPartition(t, raw)
+		if ef.Section(".text") == nil {
+			t.Fatalf("%s: missing .text section", label)
+		}
+		expSym, ok := syms[exportName]
+		if !ok {
+			t.Fatalf("%s: missing exported symbol %q", label, exportName)
+		}
+		if expSym.index < shInfo || elf.ST_BIND(expSym.sym.Info) != elf.STB_GLOBAL || elf.ST_TYPE(expSym.sym.Info) != elf.STT_FUNC {
+			t.Errorf("%s: %s = (idx=%d, sym=%+v), want STB_GLOBAL STT_FUNC >= sh_info (%d)", label, exportName, expSym.index, expSym.sym, shInfo)
+		}
+		var mixSymName string
+		for name, entry := range syms {
+			if strings.Contains(name, "mix") && elf.ST_TYPE(entry.sym.Info) == elf.STT_FUNC {
+				mixSymName = name
+				if entry.index >= shInfo || elf.ST_BIND(entry.sym.Info) != elf.STB_LOCAL {
+					t.Errorf("%s: private helper %q = (idx=%d, sym=%+v), want STB_LOCAL STT_FUNC < sh_info (%d)", label, name, entry.index, entry.sym, shInfo)
+				}
+			}
+		}
+		if mixSymName == "" {
+			t.Errorf("%s: expected non-inlined private helper mix in .symtab", label)
+		}
+
+		libBTF, libExt, err := btf.LoadSpecAndExtInfosFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s: btf.LoadSpecAndExtInfosFromReader: %v", label, err)
+		}
+		var btfExp *btf.Func
+		if err := libBTF.TypeByName(exportName, &btfExp); err != nil || btfExp.Linkage != btf.GlobalFunc {
+			t.Errorf("%s: BTF %s = (%+v, %v), want GlobalFunc", label, exportName, btfExp, err)
+		}
+		if mixSymName != "" {
+			mixSym := syms[mixSymName].sym
+			if btfMix := findFuncAtOffset(libExt, ".text", mixSym.Value); btfMix == nil || btfMix.Linkage != btf.StaticFunc {
+				t.Errorf("%s: BTF func_info at .text+%d (%s) = %+v, want StaticFunc", label, mixSym.Value, mixSymName, btfMix)
+			}
+		}
+
+		coll, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s: LoadCollectionSpecFromReader: %v", label, err)
+		}
+		if len(coll.Programs) != 0 {
+			t.Errorf("%s: expected 0 hook programs in .text-only library, got %d", label, len(coll.Programs))
+		}
+	}
+
+	verifyLib("lib1.o", lib1Bytes, "EvalPacket")
+	verifyLib("lib2.o", lib2Bytes, "ScorePacket")
+
+	t.Run("bpftool", func(t *testing.T) {
+		bpftoolPath, err := exec.LookPath("bpftool")
+		if err != nil {
+			testenv.SkipUnavailable(t, "bpftool not installed")
+		}
+
+		dumpCOut, err := exec.Command(bpftoolPath, "btf", "dump", "file", appPath, "format", "c").CombinedOutput()
+		if err != nil {
+			t.Fatalf("bpftool btf dump format c: %v\n%s", err, dumpCOut)
+		}
+		for _, want := range []string{"struct", "pinning", "FlowState", "Box_uint32"} {
+			if !strings.Contains(string(dumpCOut), want) {
+				t.Errorf("bpftool btf dump format c output missing %q:\n%s", want, dumpCOut)
+			}
+		}
+
+		dumpRawOut, err := exec.Command(bpftoolPath, "btf", "dump", "file", appPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("bpftool btf dump raw: %v\n%s", err, dumpRawOut)
+		}
+		for _, want := range []string{"MaxBurst", ".rodata", "pinning"} {
+			if !strings.Contains(string(dumpRawOut), want) {
+				t.Errorf("bpftool btf dump output missing %q:\n%s", want, dumpRawOut)
+			}
+		}
+
+		skelOut, err := exec.Command(bpftoolPath, "gen", "skeleton", appPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("bpftool gen skeleton: %v\n%s", err, skelOut)
+		}
+		for _, want := range []string{"rodata", "MaxBurst", "__open", "__load"} {
+			if !strings.Contains(string(skelOut), want) {
+				t.Errorf("bpftool gen skeleton output missing %q:\n%s", want, skelOut)
+			}
+		}
+
+		linkedPath := filepath.Join(outDir, "linked.o")
+		if linkOut, err := exec.Command(bpftoolPath, "gen", "object", linkedPath, lib1Path, lib2Path).CombinedOutput(); err != nil {
+			t.Fatalf("bpftool gen object: %v\n%s", err, linkOut)
+		}
+		linkedBytes, err := os.ReadFile(linkedPath)
+		if err != nil {
+			t.Fatalf("read linked.o: %v", err)
+		}
+		_, linkedShInfo, linkedSyms := assertELFSymtabPartition(t, linkedBytes)
+		for _, wantSym := range []string{"EvalPacket", "ScorePacket"} {
+			entry, ok := linkedSyms[wantSym]
+			if !ok {
+				t.Fatalf("linked.o: missing global function %q", wantSym)
+			}
+			if entry.index < linkedShInfo || elf.ST_BIND(entry.sym.Info) != elf.STB_GLOBAL || elf.ST_TYPE(entry.sym.Info) != elf.STT_FUNC {
+				t.Errorf("linked.o: %s = (idx=%d, sym=%+v), want STB_GLOBAL STT_FUNC >= sh_info (%d)", wantSym, entry.index, entry.sym, linkedShInfo)
+			}
+		}
+		linkedBTF, err := btf.LoadSpecFromReader(bytes.NewReader(linkedBytes))
+		if err != nil {
+			t.Fatalf("linked.o: btf.LoadSpecFromReader: %v", err)
+		}
+		for _, wantSym := range []string{"EvalPacket", "ScorePacket"} {
+			var fn *btf.Func
+			if err := linkedBTF.TypeByName(wantSym, &fn); err != nil || fn.Linkage != btf.GlobalFunc {
+				t.Errorf("linked.o: BTF %s = (%+v, %v), want GlobalFunc", wantSym, fn, err)
+			}
+		}
+	})
+}
+
 func TestCompileTrampolineELFMetadata(t *testing.T) {
 
 	// Verify standard ELF program attributes decoded by cilium/ebpf.

@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -18,10 +21,13 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/sys/unix"
+	"golang.org/x/tools/txtar"
 
 	"ruraq.dev"
 	"ruraq.dev/internal"
+	"ruraq.dev/internal/isa"
 	fixtures "ruraq.dev/internal/testdata"
+	"ruraq.dev/internal/testenv"
 )
 
 const minXDPPacketBytes = 14
@@ -2668,4 +2674,288 @@ func TestKernel_ResolutionDiffEffects(t *testing.T) {
 		pkt := make([]byte, size)
 		diffRunXDP(t, prog, fixtures.ResolutionEffects, pkt)
 	}
+}
+
+func extractKernelTxtarModule(t *testing.T, archivePath string) string {
+	t.Helper()
+	repoRoot, err := testenv.RepositoryRoot()
+	if err != nil {
+		t.Fatalf("find repository root: %v", err)
+	}
+	ar, err := txtar.ParseFile(archivePath)
+	if err != nil {
+		t.Fatalf("parse %s: %v", archivePath, err)
+	}
+	root := t.TempDir()
+	for _, f := range ar.Files {
+		dst := filepath.Join(root, filepath.FromSlash(f.Name))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(dst), err)
+		}
+		content := strings.ReplaceAll(string(f.Data), "__RURAQ_ROOT__", filepath.ToSlash(repoRoot))
+		if err := os.WriteFile(dst, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", dst, err)
+		}
+	}
+	rootSum, err := os.ReadFile(filepath.Join(repoRoot, "go.sum"))
+	if err != nil {
+		t.Fatalf("read repository go.sum: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "app", "go.sum"), rootSum, 0o600); err != nil {
+		t.Fatalf("write app/go.sum: %v", err)
+	}
+	return filepath.Join(root, "app")
+}
+
+func TestKernel_InteropABI(t *testing.T) {
+	internal.Subject(t, internal.SubjectSubprogramABI)
+	t.Parallel()
+	internal.RequireKernelTests(t)
+
+	appDir := extractKernelTxtarModule(t, filepath.Join("obj", "testdata", "interop_abi.txtar"))
+
+	t.Run("rodata_override", func(t *testing.T) {
+		object, err := internal.CompileObject(filepath.Join(appDir, "rodataapp", "app.go"), "RodataOverride", ebpf.XDP, &internal.Options{
+			License: "GPL",
+		})
+		if err != nil {
+			t.Fatalf("compile rodata_override: %v", err)
+		}
+		testenv.RecordKernelObject(t, object, "RodataOverride")
+
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		testenv.RecordCollection(t, spec)
+
+		maxBurst, ok := spec.Variables["MaxBurst"]
+		if !ok || maxBurst == nil {
+			t.Fatal("spec.Variables missing MaxBurst")
+		}
+		if maxBurst.SectionName != ".rodata" {
+			t.Fatalf("MaxBurst section = %q, want .rodata", maxBurst.SectionName)
+		}
+		var defaultVal uint32
+		if err := maxBurst.Get(&defaultVal); err != nil {
+			t.Fatalf("MaxBurst.Get: %v", err)
+		}
+		if defaultVal != 32 {
+			t.Fatalf("MaxBurst compile-time default = %d, want 32", defaultVal)
+		}
+		if err := maxBurst.Set(uint32(99)); err != nil {
+			t.Fatalf("MaxBurst.Set(99): %v", err)
+		}
+
+		col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+			Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+		})
+		testenv.RecordVerifierOutcome(t, err)
+		if internal.PermissionUnavailable(err) {
+			t.Fatalf("kernel XDP loading unavailable in the enabled integration job: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("load rodata_override collection:\n%s", testenv.FormatKernelLoadError(err))
+		}
+		t.Cleanup(col.Close)
+
+		prog := col.Programs["RodataOverride"]
+		if prog == nil {
+			t.Fatal("missing RodataOverride program in loaded collection")
+		}
+		testenv.RecordVerifierStats(t, "RodataOverride", prog)
+
+		action, out, err := internal.KernelProgramTest(t, prog, internal.XDPPacketWords(0, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN: %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action = %d, want %d (XDP_PASS)", action, testenv.XDPPass)
+		}
+		if got := binary.LittleEndian.Uint32(out[:4]); got != 99 {
+			t.Fatalf("datapath observed MaxBurst = %d, want overridden value 99 (default was 32)", got)
+		}
+	})
+
+	t.Run("pinned_lru_map", func(t *testing.T) {
+		object, err := internal.CompileObject(filepath.Join(appDir, "pinapp", "app.go"), "PinnedLRU", ebpf.XDP, &internal.Options{
+			License: "GPL",
+		})
+		if err != nil {
+			t.Fatalf("compile pinned_lru_map: %v", err)
+		}
+		testenv.RecordKernelObject(t, object, "PinnedLRU")
+
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		flowsSpec := spec.Maps["Flows"]
+		if flowsSpec == nil {
+			t.Fatal("missing Flows map in compiled spec")
+		}
+		if flowsSpec.Type != ebpf.LRUHash || flowsSpec.Pinning != ebpf.PinByName {
+			t.Fatalf("Flows spec = (type=%v, pinning=%v), want (LRUHash, PinByName)", flowsSpec.Type, flowsSpec.Pinning)
+		}
+
+		isolated := isa.IsolateSingleProgramSpec(spec, "PinnedLRU")
+		if got := isolated.Maps["Flows"].Pinning; got != ebpf.PinNone {
+			t.Fatalf("isolated Flows pinning = %v, want PinNone", got)
+		}
+		testenv.RecordCollection(t, isolated)
+
+		col, err := ebpf.NewCollectionWithOptions(isolated, ebpf.CollectionOptions{
+			Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+		})
+		testenv.RecordVerifierOutcome(t, err)
+		if internal.PermissionUnavailable(err) {
+			t.Fatalf("kernel XDP loading unavailable in the enabled integration job: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("load pinned_lru_map collection:\n%s", testenv.FormatKernelLoadError(err))
+		}
+		t.Cleanup(col.Close)
+
+		prog := col.Programs["PinnedLRU"]
+		if prog == nil {
+			t.Fatal("missing PinnedLRU program in loaded collection")
+		}
+		testenv.RecordVerifierStats(t, "PinnedLRU", prog)
+
+		for wantCount := uint32(1); wantCount <= 2; wantCount++ {
+			action, out, err := internal.KernelProgramTest(t, prog, internal.XDPPacketWords(7, 0, 0, 0))
+			if err != nil {
+				t.Fatalf("BPF_PROG_TEST_RUN #%d: %v", wantCount, err)
+			}
+			if action != testenv.XDPPass {
+				t.Fatalf("run #%d XDP action = %d, want %d", wantCount, action, testenv.XDPPass)
+			}
+			if got := binary.LittleEndian.Uint32(out[4:8]); got != wantCount {
+				t.Fatalf("run #%d packet count = %d, want %d", wantCount, got, wantCount)
+			}
+		}
+
+		type flowRecord struct {
+			Count uint64
+			Tag   uint32
+			Flags uint32
+		}
+		var rec flowRecord
+		if err := col.Maps["Flows"].Lookup(uint32(7), &rec); err != nil {
+			t.Fatalf("Flows.Lookup(7): %v", err)
+		}
+		if rec.Count != 2 || rec.Tag != 0x55aa {
+			t.Fatalf("Flows[7] = %+v, want {Count:2 Tag:0x55aa Flags:0}", rec)
+		}
+	})
+
+	t.Run("export_library_text", func(t *testing.T) {
+		objs, err := internal.CompilePackageELFs(appDir, []string{"./lib1"}, "", &internal.Options{
+			License: "GPL",
+		})
+		if err != nil {
+			t.Fatalf("CompilePackageELFs(lib1): %v", err)
+		}
+		if len(objs) != 1 || !objs[0].Library {
+			t.Fatalf("CompilePackageELFs(lib1) = %d objects (library=%v), want 1 library object", len(objs), len(objs) > 0 && objs[0].Library)
+		}
+		raw := objs[0].Object
+		testenv.RecordKernelObject(t, raw, "EvalPacket")
+
+		ef, err := elf.NewFile(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("elf.NewFile: %v", err)
+		}
+		t.Cleanup(func() { _ = ef.Close() })
+
+		if ef.Section(".text") == nil {
+			t.Fatal("missing .text section in export library ELF")
+		}
+		symtab := ef.Section(".symtab")
+		if symtab == nil {
+			t.Fatal("missing .symtab section in export library ELF")
+		}
+		shInfo := symtab.Info
+		syms, err := ef.Symbols()
+		if err != nil {
+			t.Fatalf("ef.Symbols: %v", err)
+		}
+		var sawGlobalExport bool
+		var localMixSym elf.Symbol
+		var sawLocalMix bool
+		for i, sym := range syms {
+			idx := uint32(i + 1)
+			bind := elf.ST_BIND(sym.Info)
+			typ := elf.ST_TYPE(sym.Info)
+			if bind == elf.STB_LOCAL && idx >= shInfo {
+				t.Errorf("local symbol %q at index %d >= sh_info %d", sym.Name, idx, shInfo)
+			}
+			if bind != elf.STB_LOCAL && idx < shInfo {
+				t.Errorf("non-local symbol %q at index %d < sh_info %d", sym.Name, idx, shInfo)
+			}
+			if sym.Name == "EvalPacket" && bind == elf.STB_GLOBAL && typ == elf.STT_FUNC && sym.Size > 0 && idx >= shInfo {
+				sawGlobalExport = true
+			}
+			if strings.Contains(sym.Name, "mix") && bind == elf.STB_LOCAL && typ == elf.STT_FUNC && sym.Size > 0 && idx < shInfo {
+				localMixSym = sym
+				sawLocalMix = true
+			}
+		}
+		if !sawGlobalExport {
+			t.Fatal("missing STB_GLOBAL STT_FUNC EvalPacket >= sh_info")
+		}
+		if !sawLocalMix {
+			t.Fatal("missing STB_LOCAL STT_FUNC mix helper < sh_info")
+		}
+
+		btfSpec, extInfo, err := btf.LoadSpecAndExtInfosFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("btf.LoadSpecAndExtInfosFromReader: %v", err)
+		}
+		var fnExport *btf.Func
+		if err := btfSpec.TypeByName("EvalPacket", &fnExport); err != nil || fnExport.Linkage != btf.GlobalFunc {
+			t.Fatalf("BTF EvalPacket = (%+v, %v), want GlobalFunc", fnExport, err)
+		}
+		textFuncs, textLines, _ := extInfo.Section(".text")
+		if len(textFuncs) < 2 || len(textLines) == 0 {
+			t.Fatalf(".BTF.ext .text records = (funcs=%d, lines=%d), want >=2 funcs and >=1 line", len(textFuncs), len(textLines))
+		}
+		var fnMix *btf.Func
+		for _, f := range textFuncs {
+			if f.Offset.Bytes() == localMixSym.Value {
+				fnMix = f.Func
+				break
+			}
+		}
+		if fnMix == nil || fnMix.Linkage != btf.StaticFunc {
+			t.Fatalf("BTF func_info at .text+%d (%s) = %+v, want StaticFunc", localMixSym.Value, localMixSym.Name, fnMix)
+		}
+
+		collSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		}
+		if len(collSpec.Programs) != 0 {
+			t.Fatalf("expected 0 hook programs in .text-only library, got %d", len(collSpec.Programs))
+		}
+
+		btfSec := ef.Section(".BTF")
+		if btfSec == nil {
+			t.Fatal("missing .BTF section in export library ELF")
+		}
+		btfBytes, err := btfSec.Data()
+		if err != nil {
+			t.Fatalf("read .BTF section: %v", err)
+		}
+		handle, err := btf.NewHandleFromRawBTF(btfBytes)
+		if err != nil && !errors.Is(err, btf.ErrNotSupported) {
+			if internal.PermissionUnavailable(err) {
+				t.Fatalf("kernel BTF loading unavailable in the enabled integration job: %v", err)
+			}
+			t.Fatalf("kernel rejected export library .BTF via BPF_BTF_LOAD: %v", err)
+		}
+		if handle != nil {
+			t.Cleanup(func() { _ = handle.Close() })
+		}
+	})
 }
