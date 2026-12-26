@@ -2311,7 +2311,7 @@ const (
 )
 
 func SplitEmbedPath(name string) (dir, elem string, isDir bool) {
-	if len(name) > 0 && name[len(name)-1] == '/' {
+	if name != "" && name[len(name)-1] == '/' {
 		isDir, name = true, name[:len(name)-1]
 	}
 	if i := strings.LastIndexByte(name, '/'); i >= 0 {
@@ -2503,7 +2503,7 @@ func buildEmbedVarPlan(fset *token.FileSet, info *types.Info, pkgDir string, vs 
 func parseEmbedPatterns(line string) ([]string, error) {
 	rest := strings.TrimSpace(strings.TrimPrefix(line, "//go:embed"))
 	var pats []string
-	for rest = strings.TrimLeft(rest, " \t"); len(rest) > 0; rest = strings.TrimLeft(rest, " \t") {
+	for rest = strings.TrimLeft(rest, " \t"); rest != ""; rest = strings.TrimLeft(rest, " \t") {
 		if rest[0] == '"' || rest[0] == '`' {
 			q, err := strconv.QuotedPrefix(rest)
 			if err != nil {

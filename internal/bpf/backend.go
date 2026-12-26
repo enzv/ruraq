@@ -116,7 +116,6 @@ type (
 	CallSiteIRPlan              = mir.CallSiteIRPlan
 	CallSitePlan                = mir.CallSitePlan
 	FunctionPlan                = mir.FunctionPlan
-	sourceLoopPlan              = mir.LoopPlan
 	IterNumLoop                 = mir.IterNumLoop
 )
 
@@ -414,10 +413,6 @@ func isPointerType(typ types.Type) bool { return mir.IsPointerType(typ) }
 func isIOReaderAtType(typ types.Type) bool { return mir.IsIOReaderAtType(typ) }
 
 func isBoundMethodThunkIR(fn *FunctionIR) bool { return mir.IsBoundMethodThunk(fn) }
-
-func supportedStackPointerParameter(typ types.Type) bool {
-	return mir.SupportedStackPointerParameter(typ)
-}
 
 func subprogramUsesIndirectResult(sig *types.Signature) bool {
 	return mir.SubprogramUsesIndirectResult(sig)
@@ -3452,13 +3447,8 @@ func (e *emitter) recomputeCodeMetrics() {
 // in production builds.
 var onRefinedBytecode func(asm.Instructions)
 
-// refineBytecode runs the deterministic Merlin Tier 2 + EPSO bytecode
-// refinement loop (up to 4 iterations) gated by per-instruction K2 §6 verifier
-// attributes.
-func refineBytecode(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, coreSymbols map[string]bool, entry bool) (asm.Instructions, []insnAttr, int, error) {
-	return refineBytecodeWithOptions(code, frameUsed, initRegs, isa.VerifyOptions{}, coreSymbols, entry)
-}
-
+// refineBytecodeWithOptions runs the deterministic bytecode refinement loop
+// (up to 4 iterations) gated by per-instruction verifier attributes.
 func refineBytecodeWithOptions(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, entry bool) (asm.Instructions, []insnAttr, int, error) {
 	if len(code) == 0 {
 		return code, nil, 0, nil

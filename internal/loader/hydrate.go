@@ -492,7 +492,7 @@ func parseLinknameComment(text string) (localName, targetPkg, targetName string,
 		return "", "", "", false
 	}
 	rest := text[len("//go:linkname"):]
-	if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+	if rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
 		return "", "", "", false
 	}
 	fields := strings.Fields(rest)

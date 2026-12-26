@@ -331,7 +331,7 @@ type channelDeclaration = mir.ChannelDeclaration
 
 type channelMutation = mir.ChannelMutation
 
-// compileChannels recognizes channel operations whose storage and identity can
+// CompileChannelsIR recognizes channel operations whose storage and identity can
 // be represented by one persistent kernel map value. It adds those generated
 // maps before asynchronous work items are allocated, so both paths reference
 // the same collection resources.
@@ -1975,7 +1975,7 @@ type asyncSite = mir.AsyncSite
 
 type asyncCompilation = mir.AsyncCompilation
 
-// compileAsyncSitesIR plans asynchronous launches from the canonical module IR.
+// CompileAsyncSitesIR plans asynchronous launches from the canonical module IR.
 func CompileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
 	if module == nil || module.Entry == nil {
 		return nil, FormatError("ruraq: asynchronous planning requires a non-empty module IR")

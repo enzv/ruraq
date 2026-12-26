@@ -287,7 +287,7 @@ func parseFenceAttrs(info string) (group, file, reject string, nocheck bool) {
 		return "", "", "", false
 	}
 	body := strings.TrimSpace(info[open+1 : closeIdx])
-	for len(body) > 0 {
+	for body != "" {
 		body = strings.TrimSpace(body)
 		if body == "" {
 			break
@@ -309,7 +309,7 @@ func parseFenceAttrs(info string) (group, file, reject string, nocheck bool) {
 		}
 		body = body[sep+1:]
 		var val string
-		if len(body) > 0 && body[0] == '"' {
+		if body != "" && body[0] == '"' {
 			end := strings.IndexByte(body[1:], '"')
 			if end < 0 {
 				break

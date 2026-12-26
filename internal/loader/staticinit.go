@@ -2741,7 +2741,7 @@ func evalInit(plan *pkgInitPlan, t types.Type, expr ast.Expr, src *SourcePackage
 		}
 		if isByteType(sl.Elem()) {
 			if c, ok := ex.(*ast.CallExpr); ok && len(c.Args) == 1 {
-				if cv, err := EvalStaticInitializer(c.Args[0], info, plan.consts); err == nil && cv != nil && cv.Kind() == constant.String && len(constant.StringVal(cv)) > 0 {
+				if cv, err := EvalStaticInitializer(c.Args[0], info, plan.consts); err == nil && cv != nil && cv.Kind() == constant.String && constant.StringVal(cv) != "" {
 					s := constant.StringVal(cv)
 					return sval{kind: svSlice, typ: t, elemType: sl.Elem(), bytes: []byte(s), sliceLen: int64(len(s)), stride: 1}, nil
 				}
@@ -2916,7 +2916,7 @@ func planPackageInits(src *SourcePackage, shared *initShared, usedVars map[*type
 // --- mir.Image serialization & PlanGlobalDataIR ---
 
 func internRodataStr(img *mir.Image, s string) mir.RodataStringEntry {
-	if len(s) == 0 {
+	if s == "" {
 		return mir.RodataStringEntry{}
 	}
 	return mir.RodataStringEntry{Value: s, Offset: img.InternRodata([]byte(s), 1), Length: int64(len(s))}

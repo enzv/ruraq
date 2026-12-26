@@ -2810,7 +2810,6 @@ func (b *backend) storeSlogAddress(value *ValueIR, destination asm.Register, off
 }
 
 type (
-	byteSliceOperation  = check.ByteSliceOperation
 	timeStdlibOperation = check.TimeStdlibOperation
 	netipOp             = check.NetipOp
 	slogOperation       = check.SlogOperation

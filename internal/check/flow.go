@@ -2829,7 +2829,7 @@ func dynamicAppendProofForCallIR(function *FunctionIR, call *InstructionIR, anal
 		if isByteType(base.Element) && isStringType(value.Type) {
 			if value.IsConst() && value.Const != nil && value.Const.Kind() == constant.String {
 				s := constant.StringVal(value.Const)
-				if len(s) == 0 {
+				if s == "" {
 					return dynamicAppendProofIR{}, false
 				}
 				proof.FromString = true
