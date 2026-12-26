@@ -972,8 +972,8 @@ func validateExternalABILayouts(pass *analysis.Pass, src *SourcePackage, pkgPath
 	}
 	info, pkg, sizes := pass.TypesInfo, pass.Pkg, cmp.Or(pass.TypesSizes, types.SizesFor("gc", "amd64"))
 	var mapDirs map[*types.Var]mapDirectiveBinding
-	if host.CollectPackageMapDirectives != nil && src != nil {
-		if dirs, err := host.CollectPackageMapDirectives(src, pkgPath); err == nil {
+	if src != nil {
+		if dirs, err := collectPackageMapDirectives(src, pkgPath); err == nil {
 			mapDirs = dirs
 		}
 	}

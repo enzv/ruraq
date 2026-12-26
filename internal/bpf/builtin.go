@@ -20,78 +20,9 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 
+	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/mir"
 )
-
-type binaryEndianOperation struct {
-	width int
-	big   bool
-	write bool
-}
-
-func resolveBinaryEndianOperationIR(function *ExternalFunc) (binaryEndianOperation, bool) {
-	if !isExternalPackageFunction(function, "encoding/binary") {
-		return binaryEndianOperation{}, false
-	}
-	object := function.Object
-	if object == nil {
-		return binaryEndianOperation{}, false
-	}
-	signature, ok := object.Type().(*types.Signature)
-	if !ok || signature.Recv() == nil {
-		return binaryEndianOperation{}, false
-	}
-	receiver, ok := types.Unalias(signature.Recv().Type()).(*types.Named)
-	if !ok || receiver.Obj().Pkg() == nil || receiver.Obj().Pkg().Path() != "encoding/binary" {
-		return binaryEndianOperation{}, false
-	}
-	underlying, ok := receiver.Underlying().(*types.Struct)
-	if !ok || underlying.NumFields() != 0 {
-		return binaryEndianOperation{}, false
-	}
-	operation := binaryEndianOperation{big: receiver.Obj().Name() == "bigEndian"}
-	if receiver.Obj().Name() != "littleEndian" && receiver.Obj().Name() != "bigEndian" {
-		return binaryEndianOperation{}, false
-	}
-	name := object.Name()
-	if len(name) > 3 && name[:3] == "Put" {
-		operation.write = true
-		name = name[3:]
-	}
-	switch name {
-	case "Uint16":
-		operation.width = 2
-	case "Uint32":
-		operation.width = 4
-	case "Uint64":
-		operation.width = 8
-	default:
-		return binaryEndianOperation{}, false
-	}
-	wantParams, wantResults := 1, 1
-	if operation.write {
-		wantParams, wantResults = 2, 0
-	}
-	if signature.Params().Len() != wantParams || signature.Results().Len() != wantResults || !isByteSliceType(signature.Params().At(0).Type()) {
-		return binaryEndianOperation{}, false
-	}
-	valueType := types.Typ[types.Uint16]
-	resultType := valueType
-	switch operation.width {
-	case 4:
-		valueType, resultType = types.Typ[types.Uint32], types.Typ[types.Uint32]
-	case 8:
-		valueType, resultType = types.Typ[types.Uint64], types.Typ[types.Uint64]
-	}
-	if operation.write {
-		if !types.Identical(types.Unalias(signature.Params().At(1).Type()), valueType) {
-			return binaryEndianOperation{}, false
-		}
-	} else if !types.Identical(types.Unalias(signature.Results().At(0).Type()), resultType) {
-		return binaryEndianOperation{}, false
-	}
-	return operation, true
-}
 
 func isExternalPackageFunction(function *ExternalFunc, packagePath string) bool {
 	return function != nil && function.Object != nil && function.Object.Pkg() != nil &&
@@ -112,125 +43,6 @@ func callArgumentValue(call *InstructionIR, index int) *ValueIR {
 		return nil
 	}
 	return call.Block.Function.Value(call.Call.Args[index])
-}
-
-type byteSliceOperation uint8
-
-const (
-	byteSliceEqual byteSliceOperation = iota + 1
-	byteSliceCompare
-	byteSliceIndexByte
-	byteSliceLastIndexByte
-	byteSliceCount
-	byteSlicePrefix
-	byteSliceSuffix
-	byteSliceContains
-	byteSliceIndex
-	byteSliceTrim
-	byteSliceCutPrefix
-	byteSliceCutSuffix
-	byteSliceXORBytes
-)
-
-func resolveStringSequenceOperationIR(function *ExternalFunc) (byteSliceOperation, bool) {
-	if !isExternalPackageFunction(function, "strings") {
-		return 0, false
-	}
-	object := function.Object
-	if object == nil {
-		return 0, false
-	}
-	signature, ok := object.Type().(*types.Signature)
-	if !ok || signature.Recv() != nil || signature.Params().Len() != 2 ||
-		!isStringType(signature.Params().At(0).Type()) {
-		return 0, false
-	}
-	switch object.Name() {
-	case "CutPrefix", "CutSuffix":
-		if signature.Results().Len() != 2 || !isStringType(signature.Params().At(1).Type()) ||
-			!isStringType(signature.Results().At(0).Type()) || !isBool(signature.Results().At(1).Type()) {
-			return 0, false
-		}
-		if object.Name() == "CutPrefix" {
-			return byteSliceCutPrefix, true
-		}
-		return byteSliceCutSuffix, true
-	}
-	if signature.Results().Len() != 1 {
-		return 0, false
-	}
-	switch object.Name() {
-	case "HasPrefix":
-		return byteSlicePrefix, isStringType(signature.Params().At(1).Type()) && isBool(signature.Results().At(0).Type())
-	case "HasSuffix":
-		return byteSliceSuffix, isStringType(signature.Params().At(1).Type()) && isBool(signature.Results().At(0).Type())
-	case "Contains":
-		return byteSliceContains, isStringType(signature.Params().At(1).Type()) && isBool(signature.Results().At(0).Type())
-	case "IndexByte":
-		return byteSliceIndexByte, isByteType(signature.Params().At(1).Type()) && isInteger(signature.Results().At(0).Type())
-	default:
-		return 0, false
-	}
-}
-
-func validateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Block == nil || call.Block.Function == nil {
-		return FormatError("strings call is missing from module IR")
-	}
-	operation, ok := resolveStringSequenceOperationIR(call.Call.ExternalFunction())
-	if !ok {
-		return FormatError("strings call has no supported static declaration")
-	}
-	return validateStringSequenceCallOp(call, operation, analysis)
-}
-
-func validateStringSequenceCallOp(call *InstructionIR, operation byteSliceOperation, analysis *functionAnalysis) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Block == nil || call.Block.Function == nil {
-		return FormatError("strings call is missing from module IR")
-	}
-	function := call.Call.ExternalFunction()
-	if function == nil {
-		return FormatError("strings call has no supported static declaration")
-	}
-	if len(call.Call.Args) != 2 {
-		return FormatError("strings.%s has %d arguments; want 2", function.Name, len(call.Call.Args))
-	}
-	for index, id := range call.Call.Args {
-		argument := call.Block.Function.Value(id)
-		if argument == nil {
-			return FormatError("strings call has an invalid IR operand")
-		}
-		if index == 1 && (operation == byteSliceIndexByte || operation == byteSliceCount) {
-			if !isByteType(argument.Type) {
-				return FormatError("strings.IndexByte character has type %s; want byte", argument.Type)
-			}
-			continue
-		}
-		if !isStringType(argument.Type) {
-			return FormatError("strings.%s argument %d has type %s; want string", function.Name, index+1, argument.Type)
-		}
-		maximum, bounded := boundedStringLengthIR(argument, analysis, make(map[*ValueIR]bool))
-		if !bounded || maximum < 0 || maximum > maxStackBytes {
-			return FormatError("strings.%s argument %d has no fixed, live string bound", function.Name, index+1)
-		}
-	}
-	signature := call.Call.Signature()
-	if signature == nil {
-		return FormatError("strings call has no checked signature")
-	}
-	if operation == byteSliceCutPrefix || operation == byteSliceCutSuffix {
-		results := signature.Results()
-		if results.Len() != 2 || !isStringType(results.At(0).Type()) || !isBool(results.At(1).Type()) {
-			return FormatError("strings.%s must return (string, bool)", function.Name)
-		}
-	} else if operation == byteSliceIndexByte || operation == byteSliceIndex || operation == byteSliceCount || operation == byteSliceCompare {
-		if !isInteger(call.Type) {
-			return FormatError("strings.%s result has type %s; want int", function.Name, call.Type)
-		}
-	} else if !isBool(call.Type) {
-		return FormatError("strings.%s result has type %s; want bool", function.Name, call.Type)
-	}
-	return nil
 }
 
 func (b *backend) lowerStdlibStringSequenceCallIR(call *InstructionIR, operation byteSliceOperation) error {
@@ -279,133 +91,9 @@ func (b *backend) loadByteSequenceLength(value *ValueIR, register asm.Register) 
 	return b.loadSliceLengthIR(value, register)
 }
 
-func resolveByteSliceOperationIR(function *ExternalFunc) (byteSliceOperation, bool) {
-	if !isExternalPackageFunction(function, "bytes") {
-		return 0, false
-	}
-	object := function.Object
-	if object == nil {
-		return 0, false
-	}
-	signature, ok := object.Type().(*types.Signature)
-	if !ok || signature.Recv() != nil || signature.Params().Len() != 2 {
-		return 0, false
-	}
-	if object.Name() == "CutPrefix" || object.Name() == "CutSuffix" {
-		if signature.Results().Len() != 2 || !isByteSliceType(signature.Params().At(0).Type()) ||
-			!isByteSliceType(signature.Params().At(1).Type()) || !isByteSliceType(signature.Results().At(0).Type()) ||
-			!isBool(signature.Results().At(1).Type()) {
-			return 0, false
-		}
-		if object.Name() == "CutPrefix" {
-			return byteSliceCutPrefix, true
-		}
-		return byteSliceCutSuffix, true
-	}
-	if signature.Results().Len() != 1 {
-		return 0, false
-	}
-	switch object.Name() {
-	case "HasPrefix":
-		return byteSlicePrefix, true
-	case "HasSuffix":
-		return byteSliceSuffix, true
-	case "Contains":
-		return byteSliceContains, true
-	case "TrimRight":
-		return byteSliceTrim, true
-	case "IndexByte":
-		return byteSliceIndexByte, true
-	case "LastIndexByte":
-		return byteSliceLastIndexByte, true
-	}
-	for index := range 2 {
-		if !isByteSliceType(signature.Params().At(index).Type()) {
-			return 0, false
-		}
-	}
-	switch object.Name() {
-	case "Equal":
-		if types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Typ[types.Bool]) {
-			return byteSliceEqual, true
-		}
-	case "Compare":
-		if types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Typ[types.Int]) {
-			return byteSliceCompare, true
-		}
-	}
-	return 0, false
-}
-
 func isByteSliceType(typ types.Type) bool {
 	slice, ok := types.Unalias(typ).Underlying().(*types.Slice)
 	return ok && isByteType(slice.Elem())
-}
-
-func validateByteSliceCallOp(call *InstructionIR, operation byteSliceOperation, analysis *functionAnalysis) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil {
-		return FormatError("bytes call has no static declaration")
-	}
-	function := call.Call.ExternalFunction()
-	if function == nil {
-		return FormatError("bytes call has no static declaration")
-	}
-	if operation == byteSliceXORBytes {
-		if len(call.Call.Args) != 3 {
-			return FormatError("subtle.XORBytes has %d arguments; want 3", len(call.Call.Args))
-		}
-		if call.Block == nil || call.Block.Function == nil {
-			return FormatError("subtle.XORBytes has no owning function in module IR")
-		}
-		for index, id := range call.Call.Args {
-			argument := call.Block.Function.Value(id)
-			if argument == nil || !isByteSliceType(argument.Type) {
-				return FormatError("subtle.XORBytes argument %d must be []byte", index+1)
-			}
-			if _, bounded := boundedByteSliceLength(argument, analysis); !bounded {
-				return FormatError("subtle.XORBytes argument %d has no statically bounded length", index+1)
-			}
-			if !byteSliceBackingIsProven(argument, analysis) {
-				return FormatError("subtle.XORBytes argument %d has no fixed, live backing proof", index+1)
-			}
-		}
-		if !types.Identical(types.Unalias(call.Type), types.Typ[types.Int]) {
-			return FormatError("subtle.XORBytes result is not int")
-		}
-		return nil
-	}
-	if len(call.Call.Args) != 2 {
-		return FormatError("bytes.%s has %d arguments; want 2", function.Name, len(call.Call.Args))
-	}
-	if call.Block == nil || call.Block.Function == nil {
-		return FormatError("bytes call has no owning function in module IR")
-	}
-	for index, id := range call.Call.Args {
-		argument := call.Block.Function.Value(id)
-		if argument == nil {
-			return FormatError("bytes call has an invalid IR operand")
-		}
-		if index == 1 && (operation == byteSliceIndexByte || operation == byteSliceLastIndexByte || operation == byteSliceCount) {
-			continue
-		}
-		parameter := function.Signature.Params().At(index).Type()
-		if !isByteSliceType(argument.Type) || !types.AssignableTo(argument.Type, parameter) {
-			return FormatError("bytes.%s argument %d is not assignable to []byte", function.Name, index+1)
-		}
-		if _, bounded := boundedByteSliceLength(argument, analysis); !bounded {
-			return FormatError("bytes.%s argument %d has no statically bounded length", function.Name, index+1)
-		}
-		if !byteSliceBackingIsProven(argument, analysis) {
-			return FormatError("bytes.%s argument %d has no fixed, live backing proof", function.Name, index+1)
-		}
-	}
-	if operation == byteSliceEqual && !types.Identical(types.Unalias(call.Type), types.Typ[types.Bool]) {
-		return FormatError("bytes.Equal result is not bool")
-	}
-	if operation == byteSliceCompare && !types.Identical(types.Unalias(call.Type), types.Typ[types.Int]) {
-		return FormatError("bytes.Compare result is not int")
-	}
-	return nil
 }
 
 func boundedByteSliceLength(value *ValueIR, analysis *functionAnalysis) (int64, bool) {
@@ -460,88 +148,6 @@ func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, operati
 	default:
 		return FormatError("unsupported byte slice leaf operation %d", operation)
 	}
-}
-
-func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	if seen == nil {
-		seen = make(map[*ValueIR]bool)
-	}
-	return boundedByteSliceLengthMemoIR(value, analysis, seen, make(map[*ValueIR]int64BoolResult))
-}
-
-func boundedByteSliceLengthMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
-	if value == nil {
-		return 0, false
-	}
-	if res, ok := memo[value]; ok {
-		return res.val, res.ok
-	}
-	if visiting[value] {
-		return 0, false
-	}
-	if value.IsNil() {
-		if _, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
-			memo[value] = int64BoolResult{0, true}
-			return 0, true
-		}
-	}
-	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpConvert && len(value.Def.Args) == 1 {
-		source := value.Function.Value(value.Def.Args[0])
-		if source != nil && isStringType(source.Type) && isByteSliceType(value.Type) {
-			val, ok := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool))
-			memo[value] = int64BoolResult{val, ok}
-			return val, ok
-		}
-	}
-	// bytes.TrimRight returns a view of its first argument. Its runtime length
-	// may shrink, but is never larger than the input's proven upper bound.
-	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpCall &&
-		value.Def.Call != nil && len(value.Def.Call.Args) == 2 {
-		operation, supported := resolveByteSliceOperationIR(value.Def.Call.ExternalFunction())
-		if supported && operation == byteSliceTrim {
-			visiting[value] = true
-			val, ok := boundedByteSliceLengthMemoIR(value.Function.Value(value.Def.Call.Args[0]), analysis, visiting, memo)
-			delete(visiting, value)
-			memo[value] = int64BoolResult{val, ok}
-			return val, ok
-		}
-	}
-	// A slice phi may select among different fixed-length views of the same
-	// backing array. The semantic pass records the merged MIR proof; use its
-	// maximum length for verifier-bounded stdlib loops.
-	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpPhi && analysis != nil {
-		if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok && proof.Length.IsInt64() &&
-			proof.Length.Max >= 0 {
-			val := proof.Length.Max
-			memo[value] = int64BoolResult{val, true}
-			return val, true
-		}
-		if value.Function != nil && len(value.Def.PhiEdges) != 0 {
-			visiting[value] = true
-			maximum := int64(0)
-			allOK := true
-			for _, edge := range value.Def.PhiEdges {
-				length, ok := boundedByteSliceLengthMemoIR(value.Function.Value(edge.Value), analysis, visiting, memo)
-				if !ok {
-					allOK = false
-					break
-				}
-				maximum = max(maximum, length)
-			}
-			delete(visiting, value)
-			if !allOK {
-				memo[value] = int64BoolResult{}
-				return 0, false
-			}
-			memo[value] = int64BoolResult{maximum, true}
-			return maximum, true
-		}
-		memo[value] = int64BoolResult{}
-		return 0, false
-	}
-	val, ok := boundedSliceLengthIR(value, analysis, visiting)
-	memo[value] = int64BoolResult{val, ok}
-	return val, ok
 }
 
 func (b *backend) lowerByteSearch(call *InstructionIR, maximum int64, reverse bool) error {
@@ -762,71 +368,6 @@ func (b *backend) lowerByteSliceXORBytes(call *InstructionIR) error {
 	return b.storeIR(call.ID, asm.R0)
 }
 
-type mathRandV2Operation struct {
-	name    string
-	width   int
-	bounded bool
-	signed  bool
-}
-
-func resolveMathRandV2OperationIR(function *ExternalFunc) (mathRandV2Operation, bool) {
-	if function == nil || function.Signature == nil || function.Signature.Recv() != nil {
-		return mathRandV2Operation{}, false
-	}
-	object := function.Object
-	if object == nil || object.Pkg() == nil || object.Pkg().Path() != "math/rand/v2" || function.PkgPath != "math/rand/v2" {
-		return mathRandV2Operation{}, false
-	}
-	operation := mathRandV2Operation{name: object.Name()}
-	switch operation.name {
-	case "Uint32":
-		operation.width = 32
-	case "Uint64", "Uint":
-		operation.width = 64
-	case "Int32":
-		operation.width, operation.signed = 32, true
-	case "Int64", "Int":
-		operation.width, operation.signed = 64, true
-	case "IntN", "UintN":
-		operation.width, operation.bounded, operation.signed = 64, true, operation.name == "IntN"
-	case "Int32N", "Uint32N":
-		operation.width, operation.bounded, operation.signed = 32, true, operation.name == "Int32N"
-	case "Int64N", "Uint64N":
-		operation.width, operation.bounded, operation.signed = 64, true, operation.name == "Int64N"
-	default:
-		return mathRandV2Operation{}, false
-	}
-	wantParams := 0
-	if operation.bounded {
-		wantParams = 1
-	}
-	if function.Signature.Params().Len() != wantParams || function.Signature.Results().Len() != 1 {
-		return mathRandV2Operation{}, false
-	}
-	want := types.Typ[types.Uint32]
-	if operation.width == 64 {
-		want = types.Typ[types.Uint64]
-	}
-	if operation.signed {
-		want = types.Typ[types.Int32]
-		if operation.width == 64 {
-			want = types.Typ[types.Int]
-			if operation.name == "Int64N" || operation.name == "Int64" {
-				want = types.Typ[types.Int64]
-			}
-		}
-	} else if operation.name == "UintN" || operation.name == "Uint" {
-		want = types.Typ[types.Uint]
-	}
-	if !types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), want) {
-		return mathRandV2Operation{}, false
-	}
-	if operation.bounded && !types.Identical(types.Unalias(function.Signature.Params().At(0).Type()), want) {
-		return mathRandV2Operation{}, false
-	}
-	return operation, true
-}
-
 func validateMathRandV2Call(call *InstructionIR, analysis *functionAnalysis) error {
 	if call == nil || call.Operation != IROpCall || call.Call == nil || call.Block == nil || call.Block.Function == nil {
 		return FormatError("math/rand/v2 call is missing from module IR")
@@ -836,41 +377,25 @@ func validateMathRandV2Call(call *InstructionIR, analysis *functionAnalysis) err
 		return FormatError("math/rand/v2 call is outside the supported random subset")
 	}
 	wantArgs := 0
-	if operation.bounded {
+	if operation.Bounded {
 		wantArgs = 1
 	}
 	signature := call.Call.Signature()
 	if signature == nil || len(call.Call.Args) != wantArgs || !types.Identical(types.Unalias(call.Type), types.Unalias(signature.Results().At(0).Type())) {
-		return FormatError("math/rand/v2.%s has an invalid signature", operation.name)
+		return FormatError("math/rand/v2.%s has an invalid signature", operation.Name)
 	}
-	if operation.bounded {
+	if operation.Bounded {
 		argument := callArgumentValue(call, 0)
 		bounds := integerRange{}
 		if analysis != nil && argument != nil {
 			bounds = analysis.RangeBeforeIR(call, argument.ID)
 		}
 		if bounds.IsInt64() && bounds.Max <= 0 {
-			return FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
+			return FormatError("math/rand/v2.%s bound must be statically proven positive", operation.Name)
 		}
 	}
 	return nil
 }
-
-type timeStdlibOperation uint8
-
-const (
-	timeStdlibNow timeStdlibOperation = iota + 1
-	timeStdlibSince
-	timeStdlibSub
-	timeStdlibAdd
-	timeStdlibBefore
-	timeStdlibAfter
-	timeStdlibEqual
-	timeStdlibNanoseconds
-	timeStdlibMicroseconds
-	timeStdlibMilliseconds
-	timeStdlibSeconds
-)
 
 func isTimeTimeType(typ types.Type) bool {
 	return isNamedPkgType(typ, "time", "Time")
@@ -878,78 +403,6 @@ func isTimeTimeType(typ types.Type) bool {
 
 func isTimeDurationType(typ types.Type) bool {
 	return isNamedPkgType(typ, "time", "Duration")
-}
-
-func resolveTimeStdlibOperationIR(function *ExternalFunc) (timeStdlibOperation, bool) {
-	if !isExternalPackageFunction(function, "time") || function.Signature == nil {
-		return 0, false
-	}
-	object := function.Object
-	if object == nil {
-		return 0, false
-	}
-	signature := function.Signature
-	if signature.Recv() == nil {
-		switch object.Name() {
-		case "Now":
-			if signature.Params().Len() == 0 && signature.Results().Len() == 1 && isTimeTimeType(signature.Results().At(0).Type()) {
-				return timeStdlibNow, true
-			}
-		case "Since":
-			if signature.Params().Len() == 1 && signature.Results().Len() == 1 && isTimeTimeType(signature.Params().At(0).Type()) && isTimeDurationType(signature.Results().At(0).Type()) {
-				return timeStdlibSince, true
-			}
-		}
-		return 0, false
-	}
-	receiver := signature.Recv().Type()
-	if isTimeTimeType(receiver) {
-		if signature.Params().Len() != 1 || signature.Results().Len() != 1 {
-			return 0, false
-		}
-		parameter := signature.Params().At(0).Type()
-		result := signature.Results().At(0).Type()
-		switch object.Name() {
-		case "Sub":
-			if isTimeTimeType(parameter) && isTimeDurationType(result) {
-				return timeStdlibSub, true
-			}
-		case "Add":
-			if isTimeDurationType(parameter) && isTimeTimeType(result) {
-				return timeStdlibAdd, true
-			}
-		case "Before", "After", "Equal":
-			if isTimeTimeType(parameter) && types.Identical(types.Unalias(result), types.Typ[types.Bool]) {
-				switch object.Name() {
-				case "Before":
-					return timeStdlibBefore, true
-				case "After":
-					return timeStdlibAfter, true
-				default:
-					return timeStdlibEqual, true
-				}
-			}
-		}
-	}
-	if isTimeDurationType(receiver) && signature.Params().Len() == 0 && signature.Results().Len() == 1 {
-		result := types.Unalias(signature.Results().At(0).Type())
-		basic, ok := result.Underlying().(*types.Basic)
-		if object.Name() == "Seconds" && ok && basic.Kind() == types.Float64 {
-			return timeStdlibSeconds, true
-		}
-		if !ok || basic.Kind() != types.Int64 {
-			return 0, false
-		}
-		switch object.Name() {
-		case "Nanoseconds":
-			return timeStdlibNanoseconds, true
-		case "Microseconds":
-			return timeStdlibMicroseconds, true
-		case "Milliseconds":
-			return timeStdlibMilliseconds, true
-		}
-	}
-	return 0, false
 }
 
 func isInt64ScalarType(typ types.Type) bool {
@@ -1139,14 +592,14 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	if operation.width == 64 {
+	if operation.Width == 64 {
 		if err := b.emitRandom64("64-bit random operation has no stack scratch slot"); err != nil {
 			return err
 		}
 	} else {
 		b.emit(kernelHelperInstruction(asm.FnGetPrandomU32))
 	}
-	if operation.bounded {
+	if operation.Bounded {
 		argument := callArgumentValue(call, 0)
 		if argument == nil {
 			return FormatError("random call has an invalid bound")
@@ -1161,14 +614,14 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 		}
 		if !bounds.Valid || (!bounds.Unsigned && bounds.Min <= 0) || (bounds.Unsigned && bounds.UMin == 0) {
 			okLabel := b.valueLabelIR(call.ID, "rand_bound_ok")
-			if operation.signed {
-				if operation.width == 32 {
+			if operation.Signed {
+				if operation.Width == 32 {
 					b.emit(asm.JSGT.Imm32(asm.R1, 0, okLabel))
 				} else {
 					b.emit(asm.JSGT.Imm(asm.R1, 0, okLabel))
 				}
 			} else {
-				if operation.width == 32 {
+				if operation.Width == 32 {
 					b.emit(asm.JNE.Imm32(asm.R1, 0, okLabel))
 				} else {
 					b.emit(asm.JNE.Imm(asm.R1, 0, okLabel))
@@ -1177,14 +630,14 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 			b.emitRuntimeTrap()
 			b.mark(okLabel)
 		}
-		if operation.width == 32 {
+		if operation.Width == 32 {
 			b.emit(asm.Mod.Reg32(asm.R0, asm.R1))
 		} else {
 			b.emit(asm.Mod.Reg(asm.R0, asm.R1))
 		}
-	} else if operation.signed {
+	} else if operation.Signed {
 		// math/rand/v2.{Int,Int32,Int64} return non-negative values in [0, 1<<(W-1)).
-		if operation.width == 32 {
+		if operation.Width == 32 {
 			b.emit(asm.RSh.Imm32(asm.R0, 1))
 		} else {
 			b.emit(asm.RSh.Imm(asm.R0, 1))
@@ -1223,17 +676,6 @@ func isErrorType(typ types.Type) bool {
 
 func isSyscallErrnoType(typ types.Type) bool {
 	return isNamedPkgType(typ, "syscall", "Errno")
-}
-
-func sentinelErrorCode(global *GlobalIR, ruraqPackagePath string) (uint64, bool) {
-	return sentinelErrorCodeIR(global, ruraqPackagePath)
-}
-
-func sentinelErrorCodeIR(global *GlobalIR, ruraqPackagePath string) (uint64, bool) {
-	if global == nil || global.Object == nil {
-		return 0, false
-	}
-	return sentinelErrorCodeObject(global.Object, ruraqPackagePath)
 }
 
 func isErrorsIsFunctionIR(function *ExternalFunc) bool {
@@ -1325,159 +767,6 @@ func isNetipType(typ types.Type) bool {
 	return isNetipAddrType(typ) || isNetipAddrPortType(typ) || isNetipPrefixType(typ)
 }
 
-type netipOp uint8
-
-const (
-	netipOpAddrFrom4 netipOp = iota + 1
-	netipOpAddrFrom16
-	netipOpAddrPortFrom
-	netipOpAddrIsValid
-	netipOpAddrIs4
-	netipOpAddrIs6
-	netipOpAddrIs4In6
-	netipOpAddrUnmap
-	netipOpAddrAs4
-	netipOpAddrAs16
-	netipOpAddrBitLen
-	netipOpAddrPrefix
-	netipOpAddrPortAddr
-	netipOpAddrPortPort
-	netipOpAddrPortIsValid
-	netipOpParse
-	netipOpPrefixFrom
-	netipOpContains
-	netipOpMasked
-	netipOpBits
-	netipOpPrefixValid
-)
-
-func resolveNetipOperationIR(function *ExternalFunc) (netipOp, bool) {
-	if !isExternalPackageFunction(function, "net/netip") {
-		return 0, false
-	}
-	obj := function.Object
-	sig := function.Signature
-	if obj == nil || sig == nil {
-		return 0, false
-	}
-	recv := sig.Recv()
-	if recv == nil {
-		switch obj.Name() {
-		case "MustParseAddr", "MustParseAddrPort", "MustParsePrefix":
-			return netipOpParse, true
-		case "PrefixFrom":
-			return netipOpPrefixFrom, true
-		case "AddrFrom4":
-			return netipOpAddrFrom4, sig.Params().Len() == 1 && sig.Results().Len() == 1
-		case "AddrFrom16":
-			return netipOpAddrFrom16, sig.Params().Len() == 1 && sig.Results().Len() == 1
-		case "AddrPortFrom":
-			return netipOpAddrPortFrom, sig.Params().Len() == 2 && sig.Results().Len() == 1
-		}
-		return 0, false
-	}
-	if isNetipPrefixType(recv.Type()) {
-		switch obj.Name() {
-		case "Addr":
-			return netipOpAddrPortAddr, true
-		case "Bits":
-			return netipOpBits, true
-		case "IsValid":
-			return netipOpPrefixValid, true
-		case "Contains":
-			return netipOpContains, true
-		case "Masked":
-			return netipOpMasked, true
-		}
-	}
-	if isNetipAddrType(recv.Type()) {
-		switch obj.Name() {
-		case "IsValid":
-			return netipOpAddrIsValid, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "Is4":
-			return netipOpAddrIs4, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "Is6":
-			return netipOpAddrIs6, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "Is4In6":
-			return netipOpAddrIs4In6, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "Unmap":
-			return netipOpAddrUnmap, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "As4":
-			return netipOpAddrAs4, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "As16":
-			return netipOpAddrAs16, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "BitLen":
-			return netipOpAddrBitLen, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "Prefix":
-			return netipOpAddrPrefix, sig.Params().Len() == 1 && sig.Results().Len() == 2
-		}
-		return 0, false
-	}
-	if isNetipAddrPortType(recv.Type()) {
-		switch obj.Name() {
-		case "Addr":
-			return netipOpAddrPortAddr, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "Port":
-			return netipOpAddrPortPort, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		case "IsValid":
-			return netipOpAddrPortIsValid, sig.Params().Len() == 0 && sig.Results().Len() == 1
-		}
-		return 0, false
-	}
-	return 0, false
-}
-
-func validateNetipCall(call *InstructionIR) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil {
-		return FormatError("net/netip call has no static declaration")
-	}
-	function := call.Call.ExternalFunction()
-	op, ok := resolveNetipOperationIR(function)
-	if !ok {
-		return FormatError("net/netip.%s is outside the supported address subset", function.Name)
-	}
-	if op == netipOpParse {
-		_, err := parseNetipConstantIR(call)
-		return err
-	}
-	if op == netipOpAddrAs4 {
-		if len(call.Call.Args) == 0 || !netipValueProvenIPv4(callArgumentValue(call, 0)) {
-			return FormatError("netip.Addr.As4 requires a statically proven IPv4 address")
-		}
-	}
-	return nil
-}
-
-func netipValueProvenIPv4(value *ValueIR) bool {
-	if value == nil || value.Kind != ValInstr || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil {
-		return false
-	}
-	call := value.Def
-	op, ok := resolveNetipOperationIR(call.Call.ExternalFunction())
-	if !ok {
-		return false
-	}
-	if op == netipOpParse {
-		parsed, err := parseNetipConstantIR(call)
-		if err != nil {
-			return false
-		}
-		switch address := parsed.(type) {
-		case netip.Addr:
-			return address.Is4()
-		case netip.AddrPort:
-			return address.Addr().Is4()
-		case netip.Prefix:
-			return address.Addr().Is4()
-		}
-		return false
-	}
-	if op == netipOpAddrPortAddr || op == netipOpAddrPortFrom || op == netipOpPrefixFrom {
-		return len(call.Call.Args) != 0 && netipValueProvenIPv4(value.Function.Value(call.Call.Args[0]))
-	}
-	return op == netipOpAddrFrom4 || (op == netipOpAddrUnmap && len(call.Call.Args) == 1 && netipValueProvenIPv4(value.Function.Value(call.Call.Args[0])))
-}
-
 func (b *backend) copyNetipAddr(src asm.Register, dstOffset int16) {
 	b.emit(
 		asm.LoadMem(asm.R0, src, 0, asm.DWord),
@@ -1514,7 +803,7 @@ func (b *backend) emitNetipKindPred(call *InstructionIR, op netipOp) error {
 }
 
 func (b *backend) lowerNetipCall(call *InstructionIR, op netipOp) error {
-	if err := validateNetipCall(call); err != nil {
+	if err := check.ValidateNetipCall(call); err != nil {
 		return err
 	}
 	switch op {
@@ -1973,35 +1262,6 @@ func netipValuesEqual(left, right any) bool {
 	}
 }
 
-func parseNetipConstantIR(instruction *InstructionIR) (any, error) {
-	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil ||
-		instruction.Block == nil || instruction.Block.Function == nil {
-		return nil, FormatError("netip parse call is missing from module IR")
-	}
-	call := instruction.Call
-	operation, ok := resolveNetipOperationIR(call.ExternalFunction())
-	if !ok || operation != netipOpParse {
-		return nil, FormatError("netip call is not a supported constant parser")
-	}
-	if len(call.Args) != 1 {
-		return nil, FormatError("netip.%s requires one constant string", call.ExternalFunction().Name)
-	}
-	literal, ok := slogConstantStringIR(instruction.Block.Function.Value(call.Args[0]))
-	if !ok {
-		return nil, FormatError("netip.%s requires a constant string", call.ExternalFunction().Name)
-	}
-	switch call.ExternalFunction().Name {
-	case "MustParseAddr":
-		return netip.ParseAddr(literal)
-	case "MustParseAddrPort":
-		return netip.ParseAddrPort(literal)
-	case "MustParsePrefix":
-		return netip.ParsePrefix(literal)
-	default:
-		return nil, FormatError("unsupported netip.%s", call.ExternalFunction().Name)
-	}
-}
-
 func (b *backend) emitNetipConstant(result *InstructionIR, value any) error {
 	if result == nil {
 		return FormatError("netip constant has no IR result")
@@ -2204,66 +1464,6 @@ func (b *backend) lowerByteIndex(call *InstructionIR, n, m int64) error {
 	return b.storeIR(call.ID, asm.R0)
 }
 
-func fnvWidth(fn *ExternalFunc) int {
-	if !isExternalPackageFunction(fn, "hash/fnv") {
-		return 0
-	}
-	switch fn.Name {
-	case "New32a":
-		return 32
-	case "New64a":
-		return 64
-	}
-	return 0
-}
-
-func fnvWidthIR(fn *ExternalFunc) int { return fnvWidth(fn) }
-
-func fnvReceiver(call *InstructionIR) *InstructionIR {
-	if call == nil || call.Call == nil || !call.Call.IsInvoke || call.Block == nil || call.Block.Function == nil {
-		return nil
-	}
-	receiver := call.Block.Function.Value(call.Call.Value)
-	if receiver == nil || receiver.Def == nil || receiver.Def.Operation != IROpCall || receiver.Def.Call == nil {
-		return nil
-	}
-	if fnvWidth(receiver.Def.Call.ExternalFunction()) == 0 {
-		return nil
-	}
-	return receiver.Def
-}
-
-func validateHasher(ctor *InstructionIR, a *functionAnalysis) error {
-	if ctor == nil || ctor.Call == nil || ctor.Block == nil || ctor.Block.Function == nil {
-		return FormatError("FNV constructor is missing from module IR")
-	}
-	width := fnvWidth(ctor.Call.ExternalFunction())
-	result := ctor.Block.Function.Value(ctor.ID)
-	if result == nil {
-		return FormatError("FNV constructor has no result value")
-	}
-	for _, use := range result.Users {
-		if use == nil || use.Operation != IROpCall || use.Call == nil || fnvReceiver(use) != ctor {
-			return FormatError("FNV hasher cannot escape its creating function")
-		}
-		switch {
-		case use.Call.Method != nil && use.Call.Method.Name() == "Write":
-			if len(use.Call.Args) != 1 {
-				return FormatError("FNV Write has invalid arguments")
-			}
-			arg := use.Block.Function.Value(use.Call.Args[0])
-			n, ok := boundedByteSliceLength(arg, a)
-			if !ok || n > maxStackBytes || !byteSliceBackingIsProven(arg, a) {
-				return FormatError("FNV Write requires a bounded live byte slice")
-			}
-		case use.Call.Method != nil && use.Call.Method.Name() == fmt.Sprintf("Sum%d", width):
-		default:
-			return FormatError("FNV supports only Write and the matching integer sum")
-		}
-	}
-	return nil
-}
-
 // Each constructor has a private scalar state slot. Write consumes bytes
 // in order, including across multiple calls, and never retains its input.
 func (b *backend) lowerHasher(call *InstructionIR) error {
@@ -2363,12 +1563,6 @@ func (b *backend) loadProvenSliceLengthIR(value *ValueIR, register asm.Register)
 	return b.loadSliceLengthIR(value, register)
 }
 
-func isWriteString(fn *ExternalFunc) bool {
-	return isExternalPackageFunction(fn, "io") && fn.Name == "WriteString" && fn.Signature != nil && fn.Signature.Recv() == nil
-}
-
-func isWriteStringIR(fn *ExternalFunc) bool { return isWriteString(fn) }
-
 type stdlibLowerer struct {
 	slog *slogCompilation
 }
@@ -2386,115 +1580,11 @@ func (l *stdlibLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, e
 	return false, nil
 }
 
-type byteAlgLeaf struct {
-	op       byteSliceOperation
-	isString bool
-}
-
 // resolveByteAlgLeafIR binds only the genuinely bodyless Go 1.27 assembly
 // leaves in internal/bytealg and the CPU-feature-dispatched Index leaves
 // (internal/stringslite.Index, bytes.Index) that depend on internal/bytealg.MaxLen.
 // Wrapping Go functions in strings and bytes compile from their ordinary Go
 // source bodies down to these leaves.
-func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
-	if function == nil || function.Signature == nil || function.Signature.Recv() != nil {
-		return byteAlgLeaf{}, false
-	}
-	if isExternalPackageFunction(function, "internal/stringslite") && function.Name == "Index" {
-		return byteAlgLeaf{op: byteSliceIndex, isString: true}, true
-	}
-	if isExternalPackageFunction(function, "bytes") && function.Name == "Index" {
-		return byteAlgLeaf{op: byteSliceIndex}, true
-	}
-	if (isExternalPackageFunction(function, "crypto/subtle") || isExternalPackageFunction(function, "crypto/internal/fips140/subtle")) && function.Name == "XORBytes" {
-		return byteAlgLeaf{op: byteSliceXORBytes}, true
-	}
-	if !isExternalPackageFunction(function, "internal/bytealg") {
-		return byteAlgLeaf{}, false
-	}
-	switch function.Name {
-	case "Equal":
-		return byteAlgLeaf{op: byteSliceEqual}, true
-	case "Compare":
-		return byteAlgLeaf{op: byteSliceCompare}, true
-	case "IndexByte":
-		return byteAlgLeaf{op: byteSliceIndexByte}, true
-	case "IndexByteString":
-		return byteAlgLeaf{op: byteSliceIndexByte, isString: true}, true
-	case "LastIndexByte":
-		return byteAlgLeaf{op: byteSliceLastIndexByte}, true
-	case "Index":
-		return byteAlgLeaf{op: byteSliceIndex}, true
-	case "IndexString":
-		return byteAlgLeaf{op: byteSliceIndex, isString: true}, true
-	case "Count":
-		return byteAlgLeaf{op: byteSliceCount}, true
-	case "CountString":
-		return byteAlgLeaf{op: byteSliceCount, isString: true}, true
-	case "abigen_runtime_cmpstring":
-		return byteAlgLeaf{op: byteSliceCompare, isString: true}, true
-	case "MakeNoZero":
-		return byteAlgLeaf{}, true
-	default:
-		return byteAlgLeaf{}, false
-	}
-}
-
-func isSequenceIndexCallIR(call *CallCommonIR) bool {
-	if call == nil {
-		return false
-	}
-	ext := call.ExternalFunction()
-	if ext == nil {
-		return false
-	}
-	if op, ok := resolveByteSliceOperationIR(ext); ok && op == byteSliceIndex {
-		return true
-	}
-	if op, ok := resolveStringSequenceOperationIR(ext); ok && op == byteSliceIndex {
-		return true
-	}
-	return false
-}
-
-func isByteIndexSearchCallIR(call *CallCommonIR) bool {
-	if call == nil {
-		return false
-	}
-	if leaf, ok := resolveByteAlgLeafIR(call.StaticExt); ok {
-		return leaf.op == byteSliceIndexByte || leaf.op == byteSliceLastIndexByte
-	}
-	if callee := call.StaticCallee; callee != nil && len(callee.Blocks) == 1 && len(callee.Params) >= 1 {
-		block := callee.Blocks[0]
-		if len(block.Instructions) >= 1 {
-			ret := block.Instructions[len(block.Instructions)-1]
-			if ret != nil && ret.Operation == IROpReturn && len(ret.Args) == 1 {
-				if val := callee.Value(ret.Args[0]); val != nil && val.Def != nil && val.Def.Operation == IROpCall && val.Def.Call != nil {
-					if leaf, ok := resolveByteAlgLeafIR(val.Def.Call.StaticExt); ok &&
-						(leaf.op == byteSliceIndexByte || leaf.op == byteSliceLastIndexByte) &&
-						len(val.Def.Call.Args) >= 1 && val.Def.Call.Args[0] == callee.Params[0] {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-func validateByteAlgLeafCallIR(instruction *InstructionIR, analysis *functionAnalysis) error {
-	if instruction == nil || instruction.Call == nil {
-		return FormatError("internal/bytealg leaf call has no call metadata")
-	}
-	leaf, ok := resolveByteAlgLeafIR(instruction.Call.StaticExt)
-	if !ok {
-		return FormatError("internal/bytealg leaf is unsupported")
-	}
-	if leaf.isString {
-		return validateStringSequenceCallOp(instruction, leaf.op, analysis)
-	}
-	return validateByteSliceCallOp(instruction, leaf.op, analysis)
-}
 
 func isBoolToUint8Intrinsic(object *types.Func) bool {
 	if object == nil || object.Pkg() == nil || object.Pkg().Path() != "crypto/internal/constanttime" || object.Name() != "boolToUint8" {
@@ -2548,10 +1638,10 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 		if !ok {
 			return false, nil
 		}
-		if leaf.isString {
-			return true, b.lowerStdlibStringSequenceCallIR(callIR, leaf.op)
+		if leaf.IsString {
+			return true, b.lowerStdlibStringSequenceCallIR(callIR, leaf.Op)
 		}
-		return true, b.lowerStdlibByteSliceCallIR(callIR, leaf.op)
+		return true, b.lowerStdlibByteSliceCallIR(callIR, leaf.Op)
 	case exactContractNetip:
 		operation, ok := resolveNetipOperationIR(calleeExt)
 		if !ok {
@@ -2712,24 +1802,6 @@ func (b *backend) lowerUnixPtraceRegsPC(call *InstructionIR) error {
 	return b.storeIR(call.ID, asm.R0)
 }
 
-type runtimeLeafKind uint8
-
-const (
-	runtimeLeafNone runtimeLeafKind = iota
-	runtimeLeafAbiEscape
-	runtimeLeafKeepAlive
-	runtimeLeafWeakRegister
-	runtimeLeafWeakMakeStrong
-	runtimeLeafMaphashRand
-	runtimeLeafMaphashMemhash
-	runtimeLeafMaphashComparable
-	runtimeLeafMaphashWriteComparable
-	runtimeLeafUniqueMake
-	runtimeLeafMapsSeq
-	runtimeLeafSecretEnabled
-	runtimeLeafSecretDo
-)
-
 const (
 	maphashMaxBytes      = 256
 	fnv1a64OffsetBasis   = int64(-3750763034362895579) // 0xcbf29ce484222325
@@ -2800,57 +1872,6 @@ func uniqueCanonicalMapName(elemType types.Type) string {
 
 // resolveRuntimeLeafOpIR classifies irreducible Go 1.27 runtime leaves for
 // weak, hash/maphash, unique Tier-2, maps.*Seq, and runtime/secret.
-func resolveRuntimeLeafOpIR(ext *ExternalFunc) (runtimeLeafKind, bool) {
-	if ext == nil || ext.Signature == nil || ext.Signature.Recv() != nil {
-		return runtimeLeafNone, false
-	}
-	switch ext.PkgPath {
-	case "internal/abi":
-		if matchGenericBaseName(ext.Name, "Escape") || matchGenericBaseName(ext.Name, "NoEscape") {
-			return runtimeLeafAbiEscape, true
-		}
-	case "runtime":
-		if ext.Name == "KeepAlive" {
-			return runtimeLeafKeepAlive, true
-		}
-	case "weak":
-		switch ext.Name {
-		case "runtime_registerWeakPointer":
-			return runtimeLeafWeakRegister, true
-		case "runtime_makeStrongFromWeak":
-			return runtimeLeafWeakMakeStrong, true
-		}
-	case "hash/maphash":
-		switch {
-		case ext.Name == "runtime_rand":
-			return runtimeLeafMaphashRand, true
-		case ext.Name == "runtime_memhash":
-			return runtimeLeafMaphashMemhash, true
-		case matchGenericBaseName(ext.Name, "Comparable"):
-			return runtimeLeafMaphashComparable, true
-		case matchGenericBaseName(ext.Name, "WriteComparable"):
-			return runtimeLeafMaphashWriteComparable, true
-		}
-	case "unique":
-		if matchGenericBaseName(ext.Name, "Make") {
-			return runtimeLeafUniqueMake, true
-		}
-	case "maps":
-		if matchGenericBaseName(ext.Name, "All") ||
-			matchGenericBaseName(ext.Name, "Keys") ||
-			matchGenericBaseName(ext.Name, "Values") {
-			return runtimeLeafMapsSeq, true
-		}
-	case "runtime/secret":
-		switch ext.Name {
-		case "Enabled":
-			return runtimeLeafSecretEnabled, true
-		case "Do":
-			return runtimeLeafSecretDo, true
-		}
-	}
-	return runtimeLeafNone, false
-}
 
 func (b *backend) lowerRuntimeLeafCallIR(callIR *InstructionIR, ext *ExternalFunc) (bool, error) {
 	kind, ok := resolveRuntimeLeafOpIR(ext)
@@ -3406,19 +2427,6 @@ func (b *backend) lowerRuntimeSecretDoIR(callIR *InstructionIR) error {
 
 // --- log/slog compilation & lowering ---
 
-type slogFieldValue struct {
-	field    SlogField
-	valueID  ValueID
-	function *FunctionIR
-	width    int
-}
-
-type slogCallSite struct {
-	site       SlogSite
-	fields     []slogFieldValue
-	consumedIR map[*InstructionIR]bool
-}
-
 type slogCompilation struct {
 	calls         map[*InstructionIR]*slogCallSite
 	consumed      map[*FunctionIR]map[*InstructionIR]bool
@@ -3452,7 +2460,7 @@ func (compilation *slogCompilation) sites() []SlogSite {
 	}
 	sites := make([]SlogSite, 0, len(compilation.calls))
 	for _, call := range compilation.calls {
-		sites = append(sites, call.site)
+		sites = append(sites, call.Site)
 	}
 	sort.Slice(sites, func(i, j int) bool { return sites[i].ID < sites[j].ID })
 	return sites
@@ -3590,43 +2598,6 @@ func alignDataSize(size, alignment uint64) uint64 {
 	return (size + alignment - 1) &^ (alignment - 1)
 }
 
-type slogOperation struct {
-	level      int32
-	logAttrs   bool
-	hasContext bool
-	hasLevel   bool
-}
-
-func resolveSlogOperationIR(function *ExternalFunc) (slogOperation, bool) {
-	if !isExternalPackageFunction(function, "log/slog") || function.Signature == nil || function.Signature.Recv() != nil {
-		return slogOperation{}, false
-	}
-	switch function.Name {
-	case "Debug":
-		return slogOperation{level: -4}, true
-	case "Info":
-		return slogOperation{level: 0}, true
-	case "Warn":
-		return slogOperation{level: 4}, true
-	case "Error":
-		return slogOperation{level: 8}, true
-	case "DebugContext":
-		return slogOperation{level: -4, hasContext: true}, true
-	case "InfoContext":
-		return slogOperation{level: 0, hasContext: true}, true
-	case "WarnContext":
-		return slogOperation{level: 4, hasContext: true}, true
-	case "ErrorContext":
-		return slogOperation{level: 8, hasContext: true}, true
-	case "Log":
-		return slogOperation{hasContext: true, hasLevel: true}, true
-	case "LogAttrs":
-		return slogOperation{logAttrs: true, hasContext: true, hasLevel: true}, true
-	default:
-		return slogOperation{}, false
-	}
-}
-
 func slogSourceError(function *FunctionIR, position token.Pos, err error) error {
 	if function != nil && function.Source != nil && function.Source.Fset != nil {
 		return wrapSourceError(function.Source.Fset, position, err)
@@ -3688,18 +2659,6 @@ func preflightSlogCalls(entry *FunctionIR, _ sourcePackageMap) error {
 	return nil
 }
 
-func isSlogAttrConstructorIR(function *ExternalFunc) bool {
-	if !isExternalPackageFunction(function, "log/slog") || function.Signature == nil || function.Signature.Recv() != nil {
-		return false
-	}
-	switch function.Name {
-	case "Bool", "Int", "Int64", "Uint64", "Float64", "String", "Duration", "Any", "Group", "GroupAttrs":
-		return true
-	default:
-		return false
-	}
-}
-
 func planSlogSites(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, _ sourcePackageMap) (*slogCompilation, error) {
 	compilation := &slogCompilation{calls: make(map[*InstructionIR]*slogCallSite), consumed: make(map[*FunctionIR]map[*InstructionIR]bool)}
 	ids := make(map[uint16]string)
@@ -3750,12 +2709,12 @@ func planSlogSites(functions []*FunctionIR, analyses map[*FunctionIR]*functionAn
 					return nil, slogSourceError(function, instruction.Position, FormatError("slog schema ID collision with %s", previous))
 				}
 				ids[id] = idInput
-				callSite.site.ID, callSite.site.File, callSite.site.Line = id, filepath.ToSlash(file), position.Line
+				callSite.Site.ID, callSite.Site.File, callSite.Site.Line = id, filepath.ToSlash(file), position.Line
 				compilation.calls[instruction] = callSite
 				if compilation.consumed[function] == nil {
 					compilation.consumed[function] = make(map[*InstructionIR]bool)
 				}
-				for consumed := range callSite.consumedIR {
+				for consumed := range callSite.ConsumedIR {
 					compilation.consumed[function][consumed] = true
 				}
 			}
@@ -3767,345 +2726,8 @@ func planSlogSites(functions []*FunctionIR, analyses map[*FunctionIR]*functionAn
 	return compilation, nil
 }
 
-func planSlogCallIR(instruction *InstructionIR, operation slogOperation, analysis *functionAnalysis) (*slogCallSite, error) {
-	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil ||
-		instruction.Block == nil || instruction.Block.Function == nil {
-		return nil, FormatError("log/slog call is missing from module IR")
-	}
-	function := instruction.Block.Function
-	args := instruction.Call.Args
-	consumed := make(map[*InstructionIR]bool)
-	messageIndex, attrsIndex := 0, 1
-	level := operation.level
-	if operation.hasContext {
-		minArgs := 2
-		if operation.hasLevel {
-			minArgs = 3
-		}
-		if len(args) < minArgs {
-			return nil, FormatError("slog call requires context and message arguments")
-		}
-		if !slogContextIsBackgroundIR(function.Value(args[0])) {
-			return nil, FormatError("slog.LogAttrs context must be nil or context.Background() in eBPF")
-		}
-		if value := function.Value(args[0]); value != nil && value.Def != nil && value.Def.Operation == IROpCall {
-			consumed[value.Def] = true
-		}
-		if operation.hasLevel {
-			constantLevel, ok := slogConstantIntIR(function.Value(args[1]))
-			if !ok || constantLevel < -2147483648 || constantLevel > 2147483647 {
-				return nil, FormatError("slog.LogAttrs level must be a compile-time int32 constant")
-			}
-			level = int32(constantLevel)
-			messageIndex, attrsIndex = 2, 3
-		} else {
-			messageIndex, attrsIndex = 1, 2
-		}
-	}
-	if len(args) <= messageIndex {
-		return nil, FormatError("slog call has no message argument")
-	}
-	message, ok := slogConstantStringIR(function.Value(args[messageIndex]))
-	if !ok {
-		return nil, FormatError("log/slog message must be a compile-time string constant")
-	}
-	var elements []ValueID
-	if attrsIndex < len(args) {
-		var valid bool
-		elements, valid = staticSlogVariadicIR(function.Value(args[attrsIndex]), function, consumed)
-		if !valid {
-			return nil, FormatError("log/slog attributes must be a static variadic call-site literal")
-		}
-	}
-	fields, err := parseSlogAttributesIR(elements, nil, function, analysis, consumed)
-	if err != nil {
-		return nil, err
-	}
-	site := &slogCallSite{site: SlogSite{Level: level, Message: message}, consumedIR: consumed}
-	var offset int
-	for _, field := range fields {
-		alignment := min(max(field.width, 1), 8)
-		offset = alignTo(offset, alignment)
-		field.field.Offset = uint16(16 + offset)
-		site.site.Fields = append(site.site.Fields, field.field)
-		site.fields = append(site.fields, field)
-		offset += field.width
-	}
-	recordSize := alignTo(16+offset, 8)
-	if recordSize > 4096 {
-		return nil, FormatError("slog record is %d bytes; maximum is 4096 bytes", recordSize)
-	}
-	site.site.RecordSize = uint16(recordSize)
-	return site, nil
-}
-
-func slogContextIsBackgroundIR(value *ValueIR) bool {
-	value = slogUnboxIR(value, nil)
-	if value == nil {
-		return false
-	}
-	if value.IsNil() {
-		return true
-	}
-	if value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil {
-		return false
-	}
-	callee := value.Def.Call.ExternalFunction()
-	return isExternalPackageFunction(callee, "context") && callee.Name == "Background" && len(value.Def.Call.Args) == 0
-}
-
-func slogConstantStringIR(value *ValueIR) (string, bool) {
-	value = slogUnboxIR(value, nil)
-	if value == nil || value.Kind != ValConst || value.Const == nil || value.Const.Kind() != constant.String {
-		return "", false
-	}
-	return constant.StringVal(value.Const), true
-}
-
-func slogConstantIntIR(value *ValueIR) (int64, bool) {
-	for value != nil && value.Def != nil && len(value.Def.Args) == 1 &&
-		(value.Def.Operation == IROpConvert || value.Def.Operation == IROpChangeType) {
-		value = value.Function.Value(value.Def.Args[0])
-	}
-	return constantInt64ValueIR(value)
-}
-
-func slogUnboxIR(value *ValueIR, consumed map[*InstructionIR]bool) *ValueIR {
-	for value != nil && value.Def != nil && len(value.Def.Args) == 1 {
-		switch value.Def.Operation {
-		case IROpMakeInterface:
-			if consumed != nil {
-				consumed[value.Def] = true
-			}
-			value = value.Function.Value(value.Def.Args[0])
-		case IROpChangeInterface, IROpChangeType, IROpConvert:
-			value = value.Function.Value(value.Def.Args[0])
-		default:
-			return value
-		}
-	}
-	return value
-}
-
-func staticSlogVariadicIR(value *ValueIR, function *FunctionIR, consumed map[*InstructionIR]bool) ([]ValueID, bool) {
-	if function == nil {
-		return nil, false
-	}
-	value = slogUnboxIR(value, consumed)
-	if value == nil {
-		return nil, false
-	}
-	if value.IsNil() {
-		return nil, true
-	}
-	if value.Def == nil || value.Def.Operation != IROpSlice || len(value.Def.Args) != 4 {
-		return nil, false
-	}
-	slice := value.Def
-	base := slogSliceBackingIR(function.Value(slice.Args[0]))
-	if base == nil || base.Def == nil || base.Def.Operation != IROpAlloc {
-		return nil, false
-	}
-	pointer, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
-	if !ok {
-		return nil, false
-	}
-	array, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Array)
-	if !ok {
-		return nil, false
-	}
-	low, high := int64(0), array.Len()
-	if slice.Args[1] != NoValue {
-		var valid bool
-		low, valid = slogConstantIntIR(function.Value(slice.Args[1]))
-		if !valid {
-			return nil, false
-		}
-	}
-	if slice.Args[2] != NoValue {
-		var valid bool
-		high, valid = slogConstantIntIR(function.Value(slice.Args[2]))
-		if !valid {
-			return nil, false
-		}
-	}
-	length := high - low
-	if low < 0 || length < 0 || length > 256 || high > array.Len() {
-		return nil, false
-	}
-	values := make([]ValueID, length)
-	seen := make([]bool, length)
-	for _, block := range function.Blocks {
-		for _, instruction := range block.Instructions {
-			if instruction.Operation != IROpStore || len(instruction.Args) != 2 {
-				continue
-			}
-			address := function.Value(instruction.Args[0])
-			if address == nil || address.Def == nil || address.Def.Operation != IROpIndexAddr || len(address.Def.Args) != 2 {
-				continue
-			}
-			if slogSliceBackingIR(function.Value(address.Def.Args[0])) != base {
-				continue
-			}
-			position, valid := slogConstantIntIR(function.Value(address.Def.Args[1]))
-			if !valid || position < low || position >= high {
-				return nil, false
-			}
-			index := int(position - low)
-			if seen[index] {
-				return nil, false
-			}
-			stored := slogUnboxIR(function.Value(instruction.Args[1]), consumed)
-			if stored == nil {
-				return nil, false
-			}
-			values[index] = stored.ID
-			seen[index] = true
-			consumed[address.Def] = true
-			consumed[instruction] = true
-		}
-	}
-	for _, initialized := range seen {
-		if !initialized {
-			return nil, false
-		}
-	}
-	consumed[slice] = true
-	consumed[base.Def] = true
-	return values, true
-}
-
-func slogSliceBackingIR(value *ValueIR) *ValueIR {
-	for value != nil && value.Def != nil {
-		switch value.Def.Operation {
-		case IROpSlice:
-			if len(value.Def.Args) != 4 {
-				return value
-			}
-			value = value.Function.Value(value.Def.Args[0])
-		case IROpChangeType, IROpConvert:
-			if len(value.Def.Args) != 1 {
-				return value
-			}
-			value = value.Function.Value(value.Def.Args[0])
-		default:
-			return value
-		}
-	}
-	return value
-}
-
-func parseSlogAttributesIR(elements []ValueID, groups []string, function *FunctionIR, analysis *functionAnalysis, consumed map[*InstructionIR]bool) ([]slogFieldValue, error) {
-	var fields []slogFieldValue
-	for index := 0; index < len(elements); {
-		value := slogUnboxIR(function.Value(elements[index]), consumed)
-		if value != nil && value.Def != nil && value.Def.Operation == IROpCall && value.Def.Call != nil &&
-			isSlogAttrConstructorIR(value.Def.Call.ExternalFunction()) {
-			attribute, err := parseSlogConstructorIR(value.Def, groups, function, analysis, consumed)
-			if err != nil {
-				return nil, err
-			}
-			fields = append(fields, attribute...)
-			index++
-			continue
-		}
-		if index+1 >= len(elements) {
-			return nil, FormatError("log/slog key-value arguments must be balanced")
-		}
-		key, ok := slogConstantStringIR(function.Value(elements[index]))
-		if !ok {
-			return nil, FormatError("log/slog attribute keys must be compile-time string constants")
-		}
-		field, err := makeSlogFieldIR(key, groups, slogUnboxIR(function.Value(elements[index+1]), consumed), analysis)
-		if err != nil {
-			return nil, err
-		}
-		fields = append(fields, field)
-		index += 2
-	}
-	return fields, nil
-}
-
-func parseSlogConstructorIR(instruction *InstructionIR, groups []string, function *FunctionIR, analysis *functionAnalysis, consumed map[*InstructionIR]bool) ([]slogFieldValue, error) {
-	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil {
-		return nil, FormatError("log/slog attribute constructor is missing from module IR")
-	}
-	callee := instruction.Call.ExternalFunction()
-	args := instruction.Call.Args
-	if !isSlogAttrConstructorIR(callee) || len(args) < 2 {
-		return nil, FormatError("log/slog attribute constructor has invalid arguments")
-	}
-	key, ok := slogConstantStringIR(function.Value(args[0]))
-	if !ok {
-		return nil, FormatError("log/slog attribute keys must be compile-time string constants")
-	}
-	consumed[instruction] = true
-	if callee.Name == "Group" {
-		children, valid := staticSlogVariadicIR(function.Value(args[len(args)-1]), function, consumed)
-		if !valid {
-			return nil, FormatError("slog.Group attributes must be a static variadic call-site literal")
-		}
-		path := append(append([]string(nil), groups...), key)
-		return parseSlogAttributesIR(children, path, function, analysis, consumed)
-	}
-	if len(args) != 2 {
-		return nil, FormatError("log/slog.%s requires a key and value", callee.Name)
-	}
-	field, err := makeSlogFieldIR(key, groups, slogUnboxIR(function.Value(args[1]), consumed), analysis)
-	if err != nil {
-		return nil, err
-	}
-	return []slogFieldValue{field}, nil
-}
-
-func makeSlogFieldIR(key string, groups []string, value *ValueIR, analysis *functionAnalysis) (slogFieldValue, error) {
-	if value == nil {
-		return slogFieldValue{}, FormatError("log/slog attribute %q has no concrete value", key)
-	}
-	typ := types.Unalias(value.Type)
-	field := SlogField{Key: key, GroupPath: append([]string(nil), groups...)}
-	width := 0
-	switch {
-	case isBool(typ):
-		field.Kind, width = "bool", 1
-	case isTimeDurationType(typ):
-		field.Kind, width = "duration", 8
-	case isSyscallErrnoType(typ):
-		field.Kind, width = "errno", 4
-	case isCommType(typ):
-		field.Kind, width = "comm", 16
-	case isNetipAddrType(typ):
-		field.Kind, width = "addr", 17
-	case isNetipAddrPortType(typ):
-		field.Kind, width = "addrport", 20
-	case isStringType(typ):
-		maximum, bounded := boundedStringLengthIR(value, analysis, make(map[*ValueIR]bool))
-		if !bounded || maximum < 0 || maximum > 2048 {
-			return slogFieldValue{}, FormatError("log/slog string attribute %q has no fixed bound of at most 2048 bytes", key)
-		}
-		field.Kind, field.Size, width = "string", uint16(maximum), 2+int(maximum)
-	case isInteger(typ):
-		size := scalarWidth(typ) / 8
-		if size != 1 && size != 2 && size != 4 && size != 8 {
-			return slogFieldValue{}, FormatError("log/slog integer attribute %q has unsupported width %d", key, size*8)
-		}
-		if isSigned(typ) {
-			field.Kind = "int64"
-		} else {
-			field.Kind = "uint64"
-		}
-		width = size
-	default:
-		return slogFieldValue{}, FormatError("log/slog attribute %q has unsupported type %s", key, typ)
-	}
-	if field.Size == 0 {
-		field.Size = uint16(width)
-	}
-	return slogFieldValue{field: field, valueID: value.ID, function: value.Function, width: width}, nil
-}
-
 func (b *backend) lowerSlogCall(call *InstructionIR, site *slogCallSite) error {
-	if call == nil || site == nil || site.site.RecordSize < 16 || site.site.RecordSize > 4096 {
+	if call == nil || site == nil || site.Site.RecordSize < 16 || site.Site.RecordSize > 4096 {
 		return FormatError("log/slog call has no valid static record schema")
 	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
@@ -4119,9 +2741,9 @@ func (b *backend) lowerSlogCall(call *InstructionIR, site *slogCallSite) error {
 		asm.LoadMem(asm.R1, asm.R1, 0, asm.Word),
 		asm.LSh.Imm(asm.R1, 32),
 		asm.ArSh.Imm(asm.R1, 32),
-		asm.JSGT.Imm(asm.R1, site.site.Level, skip),
+		asm.JSGT.Imm(asm.R1, site.Site.Level, skip),
 		asm.LoadMapPtr(asm.R1, 0).WithReference(".ruraq.slog"),
-		asm.Mov.Imm(asm.R2, int32(site.site.RecordSize)),
+		asm.Mov.Imm(asm.R2, int32(site.Site.RecordSize)),
 		asm.Mov.Imm(asm.R3, 0),
 		kernelHelperInstruction(asm.FnRingbufReserve),
 		asm.JEq.Imm(asm.R0, 0, full),
@@ -4130,29 +2752,29 @@ func (b *backend) lowerSlogCall(call *InstructionIR, site *slogCallSite) error {
 	// Clear the fixed-size payload so padding and clipped string tails never
 	// expose bytes from an older ring-buffer record.
 	zeroLoop := b.valueLabelIR(call.ID, "slog_zero_loop")
-	b.emit(asm.Mov.Reg(asm.R1, asm.R8), asm.Mov.Imm(asm.R2, int32(site.site.RecordSize/8)))
+	b.emit(asm.Mov.Reg(asm.R1, asm.R8), asm.Mov.Imm(asm.R2, int32(site.Site.RecordSize/8)))
 	b.mark(zeroLoop)
 	b.emit(asm.StoreImm(asm.R1, 0, 0, asm.DWord), asm.Add.Imm(asm.R1, 8), asm.Sub.Imm(asm.R2, 1), asm.JGT.Imm(asm.R2, 0, zeroLoop))
 	b.emit(
 		kernelHelperInstruction(asm.FnKtimeGetNs),
 		asm.StoreMem(asm.R8, 0, asm.R0, asm.DWord),
-		asm.StoreImm(asm.R8, 8, int64(site.site.ID), asm.Half),
+		asm.StoreImm(asm.R8, 8, int64(site.Site.ID), asm.Half),
 		asm.StoreImm(asm.R8, 10, 0, asm.Half),
 		kernelHelperInstruction(asm.FnGetSmpProcessorId),
 		asm.StoreMem(asm.R8, 12, asm.R0, asm.Word),
 	)
-	for _, field := range site.fields {
-		if field.function == nil {
-			return FormatError("log/slog field %q has no owning IR function", field.field.Key)
+	for _, field := range site.Fields {
+		if field.Function == nil {
+			return FormatError("log/slog field %q has no owning IR function", field.Field.Key)
 		}
-		value := field.function.Value(field.valueID)
+		value := field.Function.Value(field.ValueID)
 		if value == nil {
-			return FormatError("log/slog field %q has no IR value", field.field.Key)
+			return FormatError("log/slog field %q has no IR value", field.Field.Key)
 		}
-		offset := int16(field.field.Offset)
-		switch field.field.Kind {
+		offset := int16(field.Field.Offset)
+		switch field.Field.Kind {
 		case "string":
-			maximum := int64(field.field.Size)
+			maximum := int64(field.Field.Size)
 			if err := b.loadStringLength(value, asm.R2); err != nil {
 				return err
 			}
@@ -4175,7 +2797,7 @@ func (b *backend) lowerSlogCall(call *InstructionIR, site *slogCallSite) error {
 				return err
 			}
 		case "addr", "addrport":
-			if err := b.storeSlogAddress(value, asm.R8, offset, field.field.Kind == "addrport"); err != nil {
+			if err := b.storeSlogAddress(value, asm.R8, offset, field.Field.Kind == "addrport"); err != nil {
 				return err
 			}
 		default:
@@ -4183,7 +2805,7 @@ func (b *backend) lowerSlogCall(call *InstructionIR, site *slogCallSite) error {
 				return err
 			}
 			b.normalize(asm.R0, value.Type)
-			b.emit(asm.StoreMem(asm.R8, offset, asm.R0, asmSize(field.width)))
+			b.emit(asm.StoreMem(asm.R8, offset, asm.R0, asmSize(field.Width)))
 		}
 	}
 	b.emit(asm.Mov.Reg(asm.R1, asm.R8), asm.Mov.Imm(asm.R2, 0), kernelHelperInstruction(asm.FnRingbufSubmit), asm.Ja.Label(done))
@@ -4226,3 +2848,135 @@ func (b *backend) storeSlogAddress(value *ValueIR, destination asm.Register, off
 	}
 	return nil
 }
+
+func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return check.BoundedByteSliceLengthIR(value, analysis, seen)
+}
+
+type (
+	byteSliceOperation  = check.ByteSliceOperation
+	mathRandV2Operation = check.MathRandV2Operation
+	timeStdlibOperation = check.TimeStdlibOperation
+	netipOp             = check.NetipOp
+	byteAlgLeaf         = check.ByteAlgLeaf
+	runtimeLeafKind     = check.RuntimeLeafKind
+	slogOperation       = check.SlogOperation
+	slogCallSite        = check.SlogCallSite
+)
+
+const (
+	byteSliceEqual         = check.ByteSliceEqual
+	byteSliceCompare       = check.ByteSliceCompare
+	byteSliceIndexByte     = check.ByteSliceIndexByte
+	byteSliceLastIndexByte = check.ByteSliceLastIndexByte
+	byteSliceCount         = check.ByteSliceCount
+	byteSlicePrefix        = check.ByteSlicePrefix
+	byteSliceSuffix        = check.ByteSliceSuffix
+	byteSliceContains      = check.ByteSliceContains
+	byteSliceIndex         = check.ByteSliceIndex
+	byteSliceTrim          = check.ByteSliceTrim
+	byteSliceCutPrefix     = check.ByteSliceCutPrefix
+	byteSliceCutSuffix     = check.ByteSliceCutSuffix
+	byteSliceXORBytes      = check.ByteSliceXORBytes
+
+	timeStdlibNow          = check.TimeStdlibNow
+	timeStdlibSince        = check.TimeStdlibSince
+	timeStdlibSub          = check.TimeStdlibSub
+	timeStdlibAdd          = check.TimeStdlibAdd
+	timeStdlibBefore       = check.TimeStdlibBefore
+	timeStdlibAfter        = check.TimeStdlibAfter
+	timeStdlibEqual        = check.TimeStdlibEqual
+	timeStdlibNanoseconds  = check.TimeStdlibNanoseconds
+	timeStdlibMicroseconds = check.TimeStdlibMicroseconds
+	timeStdlibMilliseconds = check.TimeStdlibMilliseconds
+	timeStdlibSeconds      = check.TimeStdlibSeconds
+
+	netipOpAddrFrom4       = check.NetipOpAddrFrom4
+	netipOpAddrFrom16      = check.NetipOpAddrFrom16
+	netipOpAddrPortFrom    = check.NetipOpAddrPortFrom
+	netipOpAddrIsValid     = check.NetipOpAddrIsValid
+	netipOpAddrIs4         = check.NetipOpAddrIs4
+	netipOpAddrIs6         = check.NetipOpAddrIs6
+	netipOpAddrIs4In6      = check.NetipOpAddrIs4In6
+	netipOpAddrUnmap       = check.NetipOpAddrUnmap
+	netipOpAddrAs4         = check.NetipOpAddrAs4
+	netipOpAddrAs16        = check.NetipOpAddrAs16
+	netipOpAddrBitLen      = check.NetipOpAddrBitLen
+	netipOpAddrPrefix      = check.NetipOpAddrPrefix
+	netipOpAddrPortAddr    = check.NetipOpAddrPortAddr
+	netipOpAddrPortPort    = check.NetipOpAddrPortPort
+	netipOpAddrPortIsValid = check.NetipOpAddrPortIsValid
+	netipOpParse           = check.NetipOpParse
+	netipOpPrefixFrom      = check.NetipOpPrefixFrom
+	netipOpContains        = check.NetipOpContains
+	netipOpMasked          = check.NetipOpMasked
+	netipOpBits            = check.NetipOpBits
+	netipOpPrefixValid     = check.NetipOpPrefixValid
+
+	runtimeLeafNone                   = check.RuntimeLeafNone
+	runtimeLeafAbiEscape              = check.RuntimeLeafAbiEscape
+	runtimeLeafKeepAlive              = check.RuntimeLeafKeepAlive
+	runtimeLeafWeakRegister           = check.RuntimeLeafWeakRegister
+	runtimeLeafWeakMakeStrong         = check.RuntimeLeafWeakMakeStrong
+	runtimeLeafMaphashRand            = check.RuntimeLeafMaphashRand
+	runtimeLeafMaphashMemhash         = check.RuntimeLeafMaphashMemhash
+	runtimeLeafMaphashComparable      = check.RuntimeLeafMaphashComparable
+	runtimeLeafMaphashWriteComparable = check.RuntimeLeafMaphashWriteComparable
+	runtimeLeafUniqueMake             = check.RuntimeLeafUniqueMake
+	runtimeLeafMapsSeq                = check.RuntimeLeafMapsSeq
+	runtimeLeafSecretEnabled          = check.RuntimeLeafSecretEnabled
+	runtimeLeafSecretDo               = check.RuntimeLeafSecretDo
+)
+
+func resolveStringSequenceOperationIR(function *ExternalFunc) (byteSliceOperation, bool) {
+	return check.ResolveStringSequenceOperationIR(function)
+}
+func validateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return check.ValidateStringSequenceCallIR(call, analysis)
+}
+func validateStringSequenceCallOp(call *InstructionIR, operation byteSliceOperation, analysis *functionAnalysis) error {
+	return check.ValidateStringSequenceCallOp(call, operation, analysis)
+}
+func resolveByteSliceOperationIR(function *ExternalFunc) (byteSliceOperation, bool) {
+	return check.ResolveByteSliceOperationIR(function)
+}
+func validateByteSliceCallOp(call *InstructionIR, operation byteSliceOperation, analysis *functionAnalysis) error {
+	return check.ValidateByteSliceCallOp(call, operation, analysis)
+}
+func resolveMathRandV2OperationIR(function *ExternalFunc) (mathRandV2Operation, bool) {
+	return check.ResolveMathRandV2OperationIR(function)
+}
+func resolveTimeStdlibOperationIR(function *ExternalFunc) (timeStdlibOperation, bool) {
+	return check.ResolveTimeStdlibOperationIR(function)
+}
+func sentinelErrorCode(global *GlobalIR, ruraqPackagePath string) (uint64, bool) {
+	return check.SentinelErrorCodeIR(global, ruraqPackagePath)
+}
+func resolveNetipOperationIR(function *ExternalFunc) (netipOp, bool) {
+	return check.ResolveNetipOperationIR(function)
+}
+func parseNetipConstantIR(instruction *InstructionIR) (any, error) {
+	return check.ParseNetipConstantIR(instruction)
+}
+func fnvWidth(fn *ExternalFunc) int                  { return check.FNVWidth(fn) }
+func fnvWidthIR(fn *ExternalFunc) int                { return check.FNVWidth(fn) }
+func fnvReceiver(call *InstructionIR) *InstructionIR { return check.FNVReceiver(call) }
+func isWriteString(fn *ExternalFunc) bool            { return check.IsWriteString(fn) }
+func resolveByteAlgLeafIR(function *ExternalFunc) (byteAlgLeaf, bool) {
+	return check.ResolveByteAlgLeafIR(function)
+}
+func resolveRuntimeLeafOpIR(ext *ExternalFunc) (runtimeLeafKind, bool) {
+	return check.ResolveRuntimeLeafOpIR(ext)
+}
+func resolveSlogOperationIR(function *ExternalFunc) (slogOperation, bool) {
+	return check.ResolveSlogOperationIR(function)
+}
+func isSlogAttrConstructorIR(function *ExternalFunc) bool {
+	return check.IsSlogAttrConstructorIR(function)
+}
+func planSlogCallIR(instruction *InstructionIR, operation slogOperation, analysis *functionAnalysis) (*slogCallSite, error) {
+	return check.PlanSlogCallIR(instruction, operation, analysis)
+}
+func slogContextIsBackgroundIR(value *ValueIR) bool      { return check.SlogContextIsBackgroundIR(value) }
+func slogConstantStringIR(value *ValueIR) (string, bool) { return check.SlogConstantStringIR(value) }
+func slogConstantIntIR(value *ValueIR) (int64, bool)     { return check.SlogConstantIntIR(value) }

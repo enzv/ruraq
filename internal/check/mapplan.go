@@ -10,7 +10,9 @@ import (
 	"go/token"
 	"go/types"
 	"hash/fnv"
+	"math"
 	"net/netip"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 
 	"ruraq.dev/internal/mir"
+	"ruraq.dev/internal/obj"
 )
 
 const bpfFlagNoPrealloc uint32 = 1 << 0
@@ -3775,4 +3778,857 @@ func PopulateMapFacts(plan *FunctionPlan, persistent *persistentResourcePlan, re
 			facts.MapOps[inst] = &mir.MapOpPlan{Resource: resPtr, Contract: contract, Global: g}
 		}
 	}
+}
+
+const bpfFlagSleepable uint32 = 0x10
+
+// --- Atomic analysis (moved from internal/bpf/intrinsic.go) ---
+
+type AtomicOperationName string
+
+const (
+	AtomicAdd            AtomicOperationName = "Add"
+	AtomicAnd            AtomicOperationName = "And"
+	AtomicOr             AtomicOperationName = "Or"
+	AtomicCompareAndSwap AtomicOperationName = "CompareAndSwap"
+	AtomicLoad           AtomicOperationName = "Load"
+	AtomicStore          AtomicOperationName = "Store"
+	AtomicSwap           AtomicOperationName = "Swap"
+)
+
+type AtomicOpSpec struct {
+	WantArgs   int
+	HasResult  bool
+	BoolResult bool
+	LocalALU   asm.ALUOp
+	ReturnsOld bool
+	SharedOp   asm.AtomicOp
+}
+
+var AtomicOpTable = map[AtomicOperationName]AtomicOpSpec{
+	AtomicLoad:           {WantArgs: 0, HasResult: true},
+	AtomicStore:          {WantArgs: 1, HasResult: false},
+	AtomicAdd:            {WantArgs: 1, HasResult: true, LocalALU: asm.Add, SharedOp: asm.FetchAdd},
+	AtomicAnd:            {WantArgs: 1, HasResult: true, LocalALU: asm.And, ReturnsOld: true, SharedOp: asm.FetchAnd},
+	AtomicOr:             {WantArgs: 1, HasResult: true, LocalALU: asm.Or, ReturnsOld: true, SharedOp: asm.FetchOr},
+	AtomicSwap:           {WantArgs: 1, HasResult: true, ReturnsOld: true, SharedOp: asm.Xchg},
+	AtomicCompareAndSwap: {WantArgs: 2, HasResult: true, BoolResult: true},
+}
+
+var atomicFunctionTypes = map[string]struct{}{
+	"Int32": {}, "Int64": {}, "Uint32": {}, "Uint64": {}, "Uintptr": {}, "Pointer": {},
+}
+
+type AtomicCallPlan struct {
+	Operation    AtomicOperationName
+	Address      ValueID
+	AddressDelta int64
+	StorageType  types.Type
+	ValueType    types.Type
+	Arguments    []ValueID
+	Width        int
+	Shared       bool
+}
+
+func PlanAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (AtomicCallPlan, error) {
+	if call == nil || call.Call == nil || analysis == nil || analysis.IrFunction == nil {
+		return AtomicCallPlan{}, FormatError("atomic operation has no call-site analysis")
+	}
+	callee := AtomicCallObject(call.Call)
+	operation, ok := SyncAtomicOperationObject(callee)
+	if !ok {
+		return AtomicCallPlan{}, FormatError("call is not a recognized sync/atomic operation")
+	}
+	arguments := call.Call.Args
+	if len(arguments) == 0 {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s has no storage operand", operation)
+	}
+	address := analysis.IrFunction.Value(arguments[0])
+	if address == nil {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s storage operand is missing from IR", operation)
+	}
+	storageType, valueType, addressDelta, err := AtomicStorageIR(callee, address.Type, analysis.Sizes)
+	if err != nil {
+		return AtomicCallPlan{}, err
+	}
+	width := int(analysis.Sizes.Sizeof(storageType))
+	if width != 4 && width != 8 {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s supports only 32-bit and 64-bit scalar storage in the local subset", operation)
+	}
+	if !isInteger(storageType) && !(isBool(valueType) && types.Identical(storageType, types.Typ[types.Uint32])) {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s requires integer storage or atomic.Bool local storage (storage %s, value %s)", operation, storageType, valueType)
+	}
+	if addressDelta < 0 || addressDelta > math.MaxInt16 || addressDelta+int64(width) > math.MaxInt16 {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s storage offset is outside the BPF stack addressing range", operation)
+	}
+	shared := analysis.HasGlobalPointerIR(address, call, addressDelta+int64(width))
+	if !shared && !analysis.HasStackPointerIR(address, call, addressDelta+int64(width)) {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s requires a proven stack or package-global storage location", operation)
+	}
+	pointer, ok := analysis.PointerAtIR(address, call)
+	if !ok || !AtomicAddressAligned(pointer, storageType, analysis.Sizes) {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s requires a fixed, correctly aligned storage address", operation)
+	}
+	if shared {
+		if !isTypedSyncAtomicMethodObject(callee) {
+			return AtomicCallPlan{}, FormatError("sync/atomic.%s shared package storage requires a sync/atomic typed value", operation)
+		}
+		location, found := analysis.Globals.Address(pointer.Global)
+		if !found || location.Section == ".rodata" {
+			return AtomicCallPlan{}, FormatError("sync/atomic.%s requires writable package-global storage", operation)
+		}
+	}
+	signature, ok := callee.Type().(*types.Signature)
+	if !ok {
+		return AtomicCallPlan{}, FormatError("sync/atomic.%s has no checked function signature", operation)
+	}
+	if err := validateAtomicArgumentsIR(operation, analysis.IrFunction, arguments, valueType, signature.Results()); err != nil {
+		return AtomicCallPlan{}, err
+	}
+	return AtomicCallPlan{
+		Operation: operation, Address: address.ID, AddressDelta: addressDelta,
+		StorageType: storageType, ValueType: valueType,
+		Arguments: append([]ValueID(nil), arguments[1:]...), Width: width, Shared: shared,
+	}, nil
+}
+
+func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (AtomicCallPlan, error) {
+	return PlanAtomicCallIR(call, analysis)
+}
+
+func AtomicCallObject(call *CallCommonIR) *types.Func {
+	if call == nil {
+		return nil
+	}
+	if call.StaticExt != nil {
+		return call.StaticExt.Object
+	}
+	if call.StaticCallee != nil {
+		return call.StaticCallee.Object
+	}
+	return nil
+}
+
+func atomicCallObject(call *CallCommonIR) *types.Func { return AtomicCallObject(call) }
+
+func SyncAtomicOperationObject(object *types.Func) (AtomicOperationName, bool) {
+	if object == nil || object.Pkg() == nil || object.Pkg().Path() != "sync/atomic" {
+		return "", false
+	}
+	signature, ok := object.Type().(*types.Signature)
+	if !ok {
+		return "", false
+	}
+	if receiver := signature.Recv(); receiver != nil {
+		typ := types.Unalias(receiver.Type())
+		if pointer, ok := typ.(*types.Pointer); ok {
+			typ = types.Unalias(pointer.Elem())
+		}
+		named, ok := typ.(*types.Named)
+		if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync/atomic" || named.Obj().Name() == "Pointer" {
+			return "", false
+		}
+		op := AtomicOperationName(object.Name())
+		_, found := AtomicOpTable[op]
+		return op, found
+	}
+	name := object.Name()
+	for op := range AtomicOpTable {
+		if len(name) >= len(op) && name[:len(op)] == string(op) {
+			if _, ok := atomicFunctionTypes[name[len(op):]]; ok {
+				return op, true
+			}
+		}
+	}
+	return "", false
+}
+
+func syncAtomicOperationObject(object *types.Func) (string, bool) {
+	op, ok := SyncAtomicOperationObject(object)
+	return string(op), ok
+}
+
+func isTypedSyncAtomicMethodObject(callee *types.Func) bool {
+	if callee == nil {
+		return false
+	}
+	signature, ok := callee.Type().(*types.Signature)
+	if !ok || signature.Recv() == nil {
+		return false
+	}
+	receiver := types.Unalias(signature.Recv().Type())
+	if pointer, ok := receiver.(*types.Pointer); ok {
+		receiver = types.Unalias(pointer.Elem())
+	}
+	named, ok := receiver.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync/atomic" {
+		return false
+	}
+	switch named.Obj().Name() {
+	case "Int32", "Int64", "Uint32", "Uint64", "Bool":
+		return true
+	}
+	return false
+}
+
+func AtomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
+	if storageType == nil || sizes == nil || !pointer.Offset.IsExact() {
+		return false
+	}
+	required := sizes.Alignof(storageType)
+	return required > 0 && pointer.Alignment >= int(required)
+}
+
+func AtomicStorageIR(callee *types.Func, addressType types.Type, sizes types.Sizes) (storageType, valueType types.Type, delta int64, err error) {
+	if callee == nil || addressType == nil || sizes == nil {
+		return nil, nil, 0, FormatError("sync/atomic operation has no typed storage")
+	}
+	pointer, ok := types.Unalias(addressType).Underlying().(*types.Pointer)
+	if !ok {
+		return nil, nil, 0, FormatError("sync/atomic.%s requires a pointer to scalar storage", callee.Name())
+	}
+	element := types.Unalias(pointer.Elem())
+	named, ok := element.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync/atomic" {
+		return element, element, 0, nil
+	}
+	switch named.Obj().Name() {
+	case "Bool", "Int32", "Int64", "Uint32", "Uint64", "Uintptr":
+	default:
+		return nil, nil, 0, FormatError("sync/atomic.%s receiver %s is outside the scalar local subset", callee.Name(), named.Obj().Name())
+	}
+	structure, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return nil, nil, 0, FormatError("sync/atomic.%s receiver has no scalar representation", callee.Name())
+	}
+	fields := structFields(structure)
+	for index, field := range fields {
+		if field.Name() != "v" {
+			continue
+		}
+		storageType = types.Unalias(field.Type())
+		delta = sizes.Offsetsof(fields)[index]
+		valueType = storageType
+		if named.Obj().Name() == "Bool" {
+			valueType = types.Typ[types.Bool]
+		}
+		return storageType, valueType, delta, nil
+	}
+	return nil, nil, 0, FormatError("sync/atomic.%s receiver has no recognized value field", callee.Name())
+}
+
+func validateAtomicArgumentsIR(operation AtomicOperationName, function *FunctionIR, arguments []ValueID, valueType types.Type, results *types.Tuple) error {
+	spec, ok := AtomicOpTable[operation]
+	if !ok {
+		return FormatError("sync/atomic.%s has no local scalar lowering", operation)
+	}
+	if len(arguments)-1 != spec.WantArgs {
+		return FormatError("sync/atomic.%s has %d value operands; local lowering requires %d", operation, len(arguments)-1, spec.WantArgs)
+	}
+	for index, argumentID := range arguments[1:] {
+		argument := function.Value(argumentID)
+		if argument == nil || !types.AssignableTo(argument.Type, valueType) {
+			var actual types.Type
+			if argument != nil {
+				actual = argument.Type
+			}
+			return FormatError("sync/atomic.%s operand %d has type %s; want %s", operation, index+1, actual, valueType)
+		}
+	}
+	if !spec.HasResult {
+		if results != nil && results.Len() != 0 {
+			return FormatError("sync/atomic.Store must not return a value")
+		}
+		return nil
+	}
+	if results == nil {
+		return FormatError("sync/atomic.%s has no result signature", operation)
+	}
+	if results.Len() != 1 {
+		return FormatError("sync/atomic.%s must return exactly one value", operation)
+	}
+	resultType := results.At(0).Type()
+	if spec.BoolResult {
+		if !isBool(resultType) {
+			return FormatError("sync/atomic.CompareAndSwap result must be bool")
+		}
+		return nil
+	}
+	if !types.Identical(types.Unalias(resultType), types.Unalias(valueType)) {
+		return FormatError("sync/atomic.%s result type %s does not match storage type %s", operation, resultType, valueType)
+	}
+	return nil
+}
+
+// --- Kernel contract & intrinsic predicates (moved from internal/bpf/intrinsic.go) ---
+
+func isIntrinsicExternal(function *ExternalFunc, packagePath, name string) bool {
+	if function == nil {
+		return false
+	}
+	origin := function
+	if function.Origin != nil {
+		origin = function.Origin
+	}
+	return origin.Name == name && origin.PkgPath == packagePath
+}
+
+func isCanonicalFunctionIntrinsic(function *ExternalFunc, packagePath, name string) bool {
+	if function == nil {
+		return false
+	}
+	origin := function.Origin
+	if origin == nil {
+		origin = function
+	}
+	return origin.Name == name && origin.PkgPath == packagePath &&
+		origin.Signature != nil && origin.Signature.Recv() == nil
+}
+
+func lookupKernelCallSpecByGoName(receiver, name string) (mir.KernelCallSpec, bool) {
+	for _, spec := range mir.KernelCallSpecs() {
+		if spec.GoReceiver == receiver && spec.GoName == name {
+			return spec, true
+		}
+	}
+	return mir.KernelCallSpec{}, false
+}
+
+func lookupKernelResourceContract(goTypeName string) (KernelResourceContract, bool) {
+	return mir.LookupKernelResourceContract(goTypeName)
+}
+
+func lookupKernelOperationContract(symbol string) (KernelOperationContract, bool) {
+	for _, spec := range mir.KernelCallSpecs() {
+		if spec.BTFSymbol == symbol {
+			return spec.Operation, true
+		}
+	}
+	return KernelOperationContract{}, false
+}
+
+func resolveKernelResourceType(typ types.Type, packagePath string) (KernelResourceContract, bool) {
+	if typ == nil {
+		return KernelResourceContract{}, false
+	}
+	unaliased := types.Unalias(typ)
+	if ptr, ok := unaliased.Underlying().(*types.Pointer); ok {
+		unaliased = types.Unalias(ptr.Elem())
+	}
+	named, ok := unaliased.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return KernelResourceContract{}, false
+	}
+	if named.Obj().Pkg().Path() == "net" && (named.Obj().Name() == "UDPConn" || named.Obj().Name() == "conn") {
+		return lookupKernelResourceContract("KernelSocket")
+	}
+	if named.Obj().Pkg().Path() != packagePath {
+		return KernelResourceContract{}, false
+	}
+	if named.Obj().Name() == "kernelSocket" {
+		return lookupKernelResourceContract("KernelSocket")
+	}
+	return lookupKernelResourceContract(named.Obj().Name())
+}
+
+func validateKfuncExecutionContract(op KernelOperationContract, prog Contract, entryName string) error {
+	policy := op.Execution
+	if len(policy.AllowedKinds) != 0 {
+		allowed := false
+		for _, kind := range policy.AllowedKinds {
+			if prog.Kind == kind {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.Symbol, entryName, prog.Kind)
+		}
+	}
+	if policy.RequireSleepable && prog.Kind != ebpf.Syscall && prog.Flags&bpfFlagSleepable == 0 {
+		return FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.Symbol, entryName, prog.Section)
+	}
+	if len(policy.AllowedHooks) != 0 {
+		hookAllowed := false
+		for _, allowed := range policy.AllowedHooks {
+			if prog.AttachTo == allowed || prog.TargetName == allowed {
+				hookAllowed = true
+				break
+			}
+		}
+		if !hookAllowed {
+			return FormatError("%s: hook %q is not in the admitted hook set (%s)", op.Symbol, prog.AttachTo, strings.Join(policy.AllowedHooks, ", "))
+		}
+	}
+	for _, forbidden := range policy.ForbiddenHooks {
+		if prog.AttachTo == forbidden || prog.TargetName == forbidden {
+			return FormatError("%s: socket kfunc set is not permitted for LSM hook %s", op.Symbol, forbidden)
+		}
+	}
+	return nil
+}
+
+func effectKernelCallIR(function *ExternalFunc, packagePath string) (mir.KernelCallSpec, bool) {
+	if function == nil || function.PkgPath != packagePath || function.Signature == nil {
+		return mir.KernelCallSpec{}, false
+	}
+	receiverName := ""
+	if receiver := function.Signature.Recv(); receiver != nil {
+		typ := types.Unalias(receiver.Type())
+		if pointer, ok := typ.Underlying().(*types.Pointer); ok {
+			typ = types.Unalias(pointer.Elem())
+		}
+		named, ok := typ.(*types.Named)
+		if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath {
+			return mir.KernelCallSpec{}, false
+		}
+		receiverName = named.Obj().Name()
+	}
+	name := function.Name
+	if bracket := strings.IndexByte(name, '['); bracket >= 0 {
+		name = name[:bracket]
+	}
+	return lookupKernelCallSpecByGoName(receiverName, name)
+}
+
+func kernelOperationForExternal(function *ExternalFunc, packagePath string) (KernelOperation, bool) {
+	if function == nil || function.Signature == nil || function.PkgPath != packagePath ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+		return KernelOperation{}, false
+	}
+	result := function.Signature.Results().At(0).Type()
+	receiver := function.Signature.Recv()
+	switch {
+	case function.Name == "CurrentTask" && receiver == nil && taskProjection.Identifies(result, packagePath):
+		return KernelOperation{Result: &taskProjection, Trusted: true}, true
+	case function.Name == "Registers" && receiver != nil && taskProjection.Identifies(receiver.Type(), packagePath) &&
+		registersProjection.Identifies(result, packagePath):
+		return KernelOperation{Receiver: &taskProjection, Result: &registersProjection, Trusted: true}, true
+	case function.Name == "Registers" && receiver != nil &&
+		(isContextType(receiver.Type(), packagePath, "Probe") || isContextType(receiver.Type(), packagePath, "RetProbe")) &&
+		registersProjection.Identifies(result, packagePath):
+		return KernelOperation{Result: &registersProjection, Trusted: true, ContextReceiver: true}, true
+	default:
+		return KernelOperation{}, false
+	}
+}
+
+func resolveTaskIdentityCallIR(function *ExternalFunc) (struct{ name string }, bool) {
+	if function == nil || function.Signature == nil || function.Signature.Recv() != nil ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 ||
+		!types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Int]) {
+		return struct{ name string }{}, false
+	}
+	switch {
+	case function.PkgPath == "os" && function.Name == "Getpid":
+		return struct{ name string }{name: "os.Getpid"}, true
+	case function.PkgPath == "golang.org/x/sys/unix" && function.Name == "Gettid":
+		return struct{ name string }{name: "unix.Gettid"}, true
+	case function.PkgPath == "os" && function.Name == "Getuid":
+		return struct{ name string }{name: "os.Getuid"}, true
+	case function.PkgPath == "os" && function.Name == "Getgid":
+		return struct{ name string }{name: "os.Getgid"}, true
+	default:
+		return struct{ name string }{}, false
+	}
+}
+
+func TaskIdentityAdmittedInContract(contract Contract) bool {
+	switch contract.Kind {
+	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter, ebpf.FlowDissector,
+		ebpf.SkLookup, ebpf.LircMode2, ebpf.SocketFilter, ebpf.SkSKB, ebpf.SkReuseport,
+		ebpf.SockOps, ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
+		return false
+	default:
+		return true
+	}
+}
+
+func taskIdentityAdmittedInContract(contract Contract) bool {
+	return TaskIdentityAdmittedInContract(contract)
+}
+
+func isEmbeddedContextMixin(typ types.Type, packagePath string) bool {
+	return isContextType(typ, packagePath, "Probe")
+}
+
+func lowerFirst(name string) string {
+	if name == "" {
+		return name
+	}
+	return strings.ToLower(name[:1]) + name[1:]
+}
+
+func uapiContextMatchesProgram(context, fieldPath string) bool {
+	root, _, ok := strings.Cut(fieldPath, ".")
+	if !ok {
+		return false
+	}
+	want := map[string]string{
+		"Sock": "bpf_sock", "SockAddr": "bpf_sock_addr", "SockOpt": "bpf_sockopt",
+		"SockOps": "bpf_sock_ops", "CgroupDevice": "bpf_cgroup_dev_ctx",
+		"Sysctl": "bpf_sysctl", "SocketLookup": "bpf_sk_lookup",
+	}[context]
+	return want != "" && root == want
+}
+
+func taggedUAPIContextFieldPath(function *ExternalFunc, packagePath string) (string, bool) {
+	if function == nil || function.Signature == nil || function.Signature.Recv() == nil ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+		return "", false
+	}
+	receiver := types.Unalias(function.Signature.Recv().Type())
+	if pointer, ok := receiver.Underlying().(*types.Pointer); ok {
+		receiver = types.Unalias(pointer.Elem())
+	}
+	named, ok := receiver.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != packagePath {
+		return "", false
+	}
+	structure, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return "", false
+	}
+	fieldName := lowerFirst(function.Name)
+	for index := 0; index < structure.NumFields(); index++ {
+		field := structure.Field(index)
+		if field.Name() != fieldName && !(function.Name == "Type" && field.Name() == "socketType") {
+			continue
+		}
+		path, ok := reflect.StructTag(structure.Tag(index)).Lookup("btf")
+		if !ok {
+			return "", false
+		}
+		if _, _, _, ok := obj.UAPIContextFieldLayout(path); !ok {
+			return "", false
+		}
+		return path, true
+	}
+	return "", false
+}
+
+func contractContextReadKnown(contract Contract, function *ExternalFunc, packagePath string) bool {
+	if path, ok := taggedUAPIContextFieldPath(function, packagePath); ok &&
+		uapiContextMatchesProgram(contract.Context, path) {
+		return true
+	}
+	for _, field := range contract.ContextFields {
+		if function.Name == field.Method &&
+			(isContextType(function.Signature.Recv().Type(), packagePath, contract.Context) ||
+				isEmbeddedContextMixin(function.Signature.Recv().Type(), packagePath)) {
+			return true
+		}
+	}
+	return false
+}
+
+func contextFieldReadIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath ||
+		function.Signature == nil || function.Signature.Recv() == nil {
+		return false
+	}
+	for _, spec := range mir.ContractSpecs() {
+		if contractContextReadKnown(Contract{Context: spec.ContextName, ContextFields: spec.Fields}, function, packagePath) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCommMethod(fn *ExternalFunc, path string) bool {
+	if fn == nil || fn.Signature.Recv() == nil || fn.PkgPath != path {
+		return false
+	}
+	recv := types.Unalias(fn.Signature.Recv().Type())
+	if fn.Name == "Bytes" {
+		return isContextType(recv, path, "Comm")
+	}
+	named, ok := recv.(*types.Named)
+	return fn.Name == "String" && ok && named.Obj().Name() == "Comm" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path
+}
+
+func isCommType(typ types.Type) bool {
+	arr, ok := types.Unalias(typ).(*types.Array)
+	if !ok || arr.Len() != 16 {
+		return false
+	}
+	basic, ok := types.Unalias(arr.Elem()).(*types.Basic)
+	return ok && basic.Kind() == types.Uint8
+}
+
+func isCurrentCommIntrinsic(function *ExternalFunc, packagePath string) bool {
+	return function != nil && function.PkgPath == packagePath && function.Signature != nil &&
+		function.Name == "Comm" && function.Signature.Recv() != nil && function.Signature.Params().Len() == 0 &&
+		function.Signature.Results().Len() == 2 && taskProjection.Identifies(function.Signature.Recv().Type(), packagePath) &&
+		isCommType(function.Signature.Results().At(0).Type()) && isErrorType(function.Signature.Results().At(1).Type())
+}
+
+func isPacketData(fn *ExternalFunc, path string) bool {
+	if fn == nil || fn.Name != "Bytes" || fn.Signature.Recv() == nil || fn.PkgPath != path {
+		return false
+	}
+	return mir.PacketRegion(fn.Signature.Recv().Type(), path) != RegionUnknown
+}
+
+func isFieldExistsIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil {
+		return false
+	}
+	origin := function.Origin
+	if origin == nil {
+		origin = function
+	}
+	return origin.Name == "FieldExists" && origin.PkgPath == packagePath &&
+		function.Signature != nil && function.Signature.Recv() == nil && function.Signature.Params().Len() == 1 &&
+		function.Signature.Results().Len() == 1 && isBool(function.Signature.Results().At(0).Type()) && len(function.TypeArgs) == 1
+}
+
+func isScalarHelperIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Signature == nil || function.Signature.Recv() != nil || function.PkgPath != packagePath {
+		return false
+	}
+	descriptor, ok := lookupKernelCallSpecByGoName("", function.Name)
+	if !ok || descriptor.Kind != mir.KernelCallHelper || descriptor.ResultKind == types.Invalid ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+		return false
+	}
+	resultType := types.Unalias(function.Signature.Results().At(0).Type())
+	return types.Identical(resultType, types.Typ[descriptor.ResultKind])
+}
+
+func isSyncMutex(function *ExternalFunc) bool {
+	if function == nil || function.PkgPath != "sync" || function.Signature == nil || function.Signature.Recv() == nil ||
+		function.Name != "Lock" && function.Name != "Unlock" {
+		return false
+	}
+	receiver := types.Unalias(function.Signature.Recv().Type())
+	if pointer, ok := receiver.(*types.Pointer); ok {
+		receiver = types.Unalias(pointer.Elem())
+	}
+	return isSyncMutexType(receiver)
+}
+
+func isSockAddrContextAddrPort(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Signature == nil ||
+		function.Signature.Recv() == nil || function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 ||
+		!isNetipAddrPortType(function.Signature.Results().At(0).Type()) {
+		return false
+	}
+	recv := function.Signature.Recv().Type()
+	return function.Name == "AddrPort" && (isContextType(recv, packagePath, "SockAddr") || isContextType(recv, packagePath, "sockAddr4") || isContextType(recv, packagePath, "sockAddr6") || isContextType(recv, packagePath, "SocketLookup"))
+}
+
+func isSockOpsLocalPort(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Signature == nil ||
+		function.Signature.Recv() == nil || function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 ||
+		!types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint16]) {
+		return false
+	}
+	return function.Name == "LocalPort" && isContextType(function.Signature.Recv().Type(), packagePath, "SockOps")
+}
+
+func isSockAddrSetAddrPort(function *ExternalFunc, packagePath string) bool {
+	return function != nil && function.Name == "SetAddrPort" && function.PkgPath == packagePath &&
+		function.Signature != nil && function.Signature.Recv() != nil &&
+		isContextType(function.Signature.Recv().Type(), packagePath, "SockAddr") &&
+		function.Signature.Params().Len() == 1 && isNetipAddrPortType(function.Signature.Params().At(0).Type()) &&
+		function.Signature.Results().Len() == 1 && isErrorType(function.Signature.Results().At(0).Type())
+}
+
+func isSockOptSetBytes(function *ExternalFunc, packagePath string) bool {
+	if !isIntrinsicExternal(function, packagePath, "SetBytes") || function.Signature == nil ||
+		function.Signature.Recv() == nil || !isContextType(function.Signature.Recv().Type(), packagePath, "SockOpt") ||
+		function.Signature.Params().Len() != 1 || function.Signature.Results().Len() != 1 ||
+		!isErrorType(function.Signature.Results().At(0).Type()) {
+		return false
+	}
+	slice, ok := types.Unalias(function.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(slice.Elem()), types.Typ[types.Byte])
+}
+
+func isSockOptSetRetVal(function *ExternalFunc, packagePath string) bool {
+	return function != nil && function.Name == "SetRetVal" && function.PkgPath == packagePath &&
+		function.Signature != nil && function.Signature.Recv() != nil &&
+		isContextType(function.Signature.Recv().Type(), packagePath, "SockOpt") &&
+		function.Signature.Params().Len() == 1 && isInteger(function.Signature.Params().At(0).Type()) &&
+		function.Signature.Results().Len() == 1 && isErrorType(function.Signature.Results().At(0).Type())
+}
+
+func isCgroupReportCongestion(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "ReportCongestion") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "CgroupSKB") &&
+		function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 0
+}
+
+func isCgroupBypassCap(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "BypassCap") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "SockAddr") &&
+		function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 0
+}
+
+func isNetfilterPacketReadAtIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Name != "ReadAt" ||
+		function.Signature == nil || function.Signature.Recv() == nil ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "Netfilter") ||
+		function.Signature.Params().Len() != 2 || function.Signature.Results().Len() != 2 {
+		return false
+	}
+	buf, ok := types.Unalias(function.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buf.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(function.Signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Int]) &&
+		isErrorType(function.Signature.Results().At(1).Type())
+}
+
+func isXDPReadAtExternal(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Name != "ReadAt" ||
+		function.Signature == nil || function.Signature.Recv() == nil ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "XDP") ||
+		function.Signature.Params().Len() != 2 || function.Signature.Results().Len() != 2 {
+		return false
+	}
+	buf, ok := types.Unalias(function.Signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buf.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(function.Signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Int]) &&
+		isErrorType(function.Signature.Results().At(1).Type())
+}
+
+func isBinaryParametersFileExternal(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Signature == nil || function.Signature.Recv() == nil || function.PkgPath != packagePath {
+		return false
+	}
+	object := function.Object
+	if object == nil || object.Pkg() == nil || object.Name() != "File" {
+		return false
+	}
+	receiver, ok := types.Unalias(function.Signature.Recv().Type()).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(receiver.Elem()).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() != object.Pkg() || named.Obj().Name() != "BinaryParameters" ||
+		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 || !isIOReaderAtType(function.Signature.Results().At(0).Type()) {
+		return false
+	}
+	return object.Pkg().Scope().Lookup("kernelFile") != nil
+}
+
+func isKernelFileReadAtExternal(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Name != "ReadAt" || function.PkgPath != packagePath || function.Signature == nil || function.Signature.Recv() == nil ||
+		!isKernelFilePointerType(function.Signature.Recv().Type(), packagePath) {
+		return false
+	}
+	signature := function.Signature
+	if signature.Params().Len() != 2 || signature.Results().Len() != 2 {
+		return false
+	}
+	buffer, ok := types.Unalias(signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(buffer.Elem()), types.Typ[types.Byte]) &&
+		types.Identical(types.Unalias(signature.Params().At(1).Type()), types.Typ[types.Int64]) &&
+		types.Identical(types.Unalias(signature.Results().At(0).Type()), types.Typ[types.Int]) && isErrorType(signature.Results().At(1).Type())
+}
+
+func isFileReaderIntrinsic(function *ExternalFunc, packagePath string) bool {
+	return isBinaryParametersFileExternal(function, packagePath) ||
+		isXDPReadAtExternal(function, packagePath) ||
+		isKernelFileReadAtExternal(function, packagePath)
+}
+
+func isXDPAdjustIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.PkgPath != packagePath || function.Signature == nil || function.Signature.Recv() == nil {
+		return false
+	}
+	call, ok := effectKernelCallIR(function, packagePath)
+	return ok && call.Kind == mir.KernelCallHelper && call.Flags&mir.CallInvalidatesPacket != 0
+}
+
+func isResourceMethodIR(function *ExternalFunc, packagePath string) bool {
+	_, ok := resolveMapOperationIR(function, packagePath)
+	return ok
+}
+
+func isTCContextRedirect(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Name != "Redirect" || function.PkgPath != packagePath || function.Signature == nil {
+		return false
+	}
+	receiver := function.Signature.Recv()
+	if receiver == nil {
+		return false
+	}
+	recv := receiver.Type()
+	for _, spec := range mir.ContractSpecs() {
+		if (spec.ProgType == ebpf.SchedCLS || spec.ProgType == ebpf.SchedACT) &&
+			spec.ContextBTF == "__sk_buff" && isContextType(recv, packagePath, spec.ContextName) {
+			return true
+		}
+	}
+	return false
+}
+
+func isXDPContextRedirect(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "Redirect") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "XDP") &&
+		function.Signature.Params().Len() == 1 && isNetInterfaceType(function.Signature.Params().At(0).Type()) &&
+		function.Signature.Results().Len() == 1 && isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
+}
+
+func isSKContextRedirect(function *ExternalFunc, packagePath string) bool {
+	if !isIntrinsicExternal(function, packagePath, "Redirect") || function.Signature == nil || function.Signature.Recv() == nil {
+		return false
+	}
+	recv := function.Signature.Recv().Type()
+	if !isContextType(recv, packagePath, "SKSKB") && !isContextType(recv, packagePath, "SocketMessage") {
+		return false
+	}
+	return function.Signature.Params().Len() == 2 &&
+		isNetConnType(function.Signature.Params().At(0).Type()) &&
+		isBool(function.Signature.Params().At(1).Type()) &&
+		function.Signature.Results().Len() == 1 &&
+		isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
+}
+
+func isRawTracepointArg(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Signature == nil || function.Signature.Recv() == nil {
+		return false
+	}
+	if !isIntrinsicExternal(function, packagePath, "Arg") ||
+		!isContextType(function.Signature.Recv().Type(), packagePath, "RawTracepoint") {
+		return false
+	}
+	return function.Signature.Params().Len() == 1 &&
+		types.Identical(types.Unalias(function.Signature.Params().At(0).Type()), types.Typ[types.Int]) &&
+		function.Signature.Results().Len() == 1 &&
+		types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint64])
+}
+
+func isFlowWrite(function *ExternalFunc, packagePath string) bool {
+	return isIntrinsicExternal(function, packagePath, "SetFlow") && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "FlowDissector")
+}
+
+func IsCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
+	_, kernelOperation := kernelOperationForExternal(function, packagePath)
+	isProbeRead := isCanonicalFunctionIntrinsic(function, packagePath, "ProbeReadKernel") ||
+		isCanonicalFunctionIntrinsic(function, packagePath, "ProbeReadUser")
+	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isCommMethod(function, packagePath) ||
+		isScalarHelperIntrinsic(function, packagePath) ||
+		isSyncMutex(function) ||
+		isCurrentCommIntrinsic(function, packagePath) ||
+		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
+		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetBytes(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
+		isCgroupReportCongestion(function, packagePath) || isCgroupBypassCap(function, packagePath) ||
+		isNetfilterPacketReadAtIntrinsic(function, packagePath) ||
+		isProbeRead ||
+		isXDPAdjustIntrinsic(function, packagePath) ||
+		isDynamicObjectIntrinsicIR(objectCalleeFromExternal(function), packagePath) ||
+		isFileReaderIntrinsic(function, packagePath) ||
+		isResourceMethodIR(function, packagePath) ||
+		isTCContextRedirect(function, packagePath) || isXDPContextRedirect(function, packagePath) || isSKContextRedirect(function, packagePath) || kernelOperation ||
+		isRawTracepointArg(function, packagePath) || contextFieldReadIntrinsic(function, packagePath) ||
+		isFlowWrite(function, packagePath)
+}
+
+func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
+	return IsCompilerIntrinsic(function, packagePath)
 }

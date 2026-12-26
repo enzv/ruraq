@@ -16,6 +16,8 @@ import (
 	"math/bits"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -38,6 +40,8 @@ type (
 	VerifierPointerClass = isa.VerifierPointerClass
 
 	kernelProjection = obj.KernelProjection
+	SlogSite         = obj.SlogSite
+	SlogField        = obj.SlogField
 
 	SourcePackage    = mir.SourcePackage
 	sourcePackage    = mir.SourcePackage
@@ -103,7 +107,11 @@ const (
 	PhaseLoad    = diag.Load
 	PhaseAnalyze = diag.Analyze
 
+	regionUnknown = mir.MemUnknown
 	regionNull    = mir.MemNull
+	regionData    = mir.MemData
+	regionMapVal  = mir.MemMapVal
+	regionStack   = mir.MemStack
 	regionPacket  = mir.MemPacket
 	regionRodata  = mir.MemRodata
 	regionScratch = mir.MemScratch
@@ -961,8 +969,12 @@ const (
 )
 
 const (
-	contextSKB       = ContextSKB
-	contextNetfilter = ContextNetfilter
+	contextXDP           = mir.ContextXDP
+	contextSKB           = ContextSKB
+	contextReusePort     = mir.ContextReusePort
+	contextSkMsg         = mir.ContextSkMsg
+	contextFlowDissector = mir.ContextFlowDissector
+	contextNetfilter     = ContextNetfilter
 )
 
 const (
@@ -1004,17 +1016,6 @@ const (
 )
 
 const (
-	NetipOpAddrFrom4 = iota + 1
-	NetipOpAddrPortFrom
-	NetipOpAddrUnmap
-	NetipOpAddrBitLen
-	NetipOpAddrPrefix
-	NetipOpAddrPortAddr
-	NetipOpParse
-	NetipOpPrefixFrom
-)
-
-const (
 	netipOpAddrFrom4    = NetipOpAddrFrom4
 	netipOpAddrPortFrom = NetipOpAddrPortFrom
 	netipOpAddrUnmap    = NetipOpAddrUnmap
@@ -1023,22 +1024,7 @@ const (
 	netipOpAddrPortAddr = NetipOpAddrPortAddr
 	netipOpParse        = NetipOpParse
 	netipOpPrefixFrom   = NetipOpPrefixFrom
-)
 
-const (
-	TimeStdlibNow = iota + 1
-	TimeStdlibSince
-	TimeStdlibSub
-	TimeStdlibAdd
-	TimeStdlibBefore
-	TimeStdlibAfter
-	TimeStdlibEqual
-	TimeStdlibNanoseconds
-	TimeStdlibMicroseconds
-	TimeStdlibMilliseconds
-)
-
-const (
 	timeStdlibNow          = TimeStdlibNow
 	timeStdlibSince        = TimeStdlibSince
 	timeStdlibSub          = TimeStdlibSub
@@ -1051,133 +1037,31 @@ const (
 	timeStdlibMilliseconds = TimeStdlibMilliseconds
 )
 
-// Host provides callbacks into root package internal for passes that have not
-// yet been migrated out of package internal (memory, strings, unwind, stdlib,
-// intrinsics, atomic, compile).
-type Host struct {
-	// Loader / global helpers
-	WithCallPathIR           func(callPath []*FunctionIR, packageSources sourcePackageMap, sourcePackagePath string, err error) error
-	GlobalOrParameterRootIR  func(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool)
-	IsLocalAllocStructTypeIR func(typ types.Type) bool
-
-	// Memory & slice analysis
-	StaticSliceLayoutOfIR        func(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (StaticSliceLayout, bool)
-	StaticAppendLayoutForLowerIR func(function *FunctionIR, call *InstructionIR) (StaticAppendLayout, bool)
-	StaticSequenceLengthIR       func(function *FunctionIR, value *ValueIR, builtin string) (int64, bool)
-	LocalSliceMemoryLayoutOfIR   func(value *ValueIR, analysis *FunctionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayout, bool)
-	CopySliceLayoutOfIR          func(value *ValueIR, analysis *FunctionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayout, bool)
-	CopySliceLayoutsOfIR         func(call *InstructionIR, analysis *FunctionAnalysis) (LocalSliceMemoryLayout, LocalSliceMemoryLayout, bool)
-	DynamicSliceProofForValueIR  func(value *ValueIR, analysis *FunctionAnalysis) (DynamicSliceProofIR, bool)
-	DynamicMakeSliceProofIR      func(value *ValueIR, analysis *FunctionAnalysis) (DynamicSliceProofIR, bool)
-	EnsureDynamicSliceBoundsIR   func(instruction *InstructionIR, analysis *FunctionAnalysis) (DynamicSliceProofIR, bool)
-	MergeDynamicSlicePhiProofIR  func(value *ValueIR, analysis *FunctionAnalysis, visiting map[ValueID]bool) (DynamicSliceProofIR, bool)
-	MakeSliceCapacityBoundIR     func(fn *FunctionIR, id ValueID, analysis *FunctionAnalysis, state FlowStateIR, seen map[ValueID]bool) (int64, bool)
-	RefreshSliceIndexProofsIR    func(value *ValueIR, proof DynamicSliceProofIR, analysis *FunctionAnalysis)
-	ObservedSliceLengthAtIR      func(function *FunctionIR, slice ValueID, at *InstructionIR) *ValueIR
-	LocalStackPointerFactIR      func(value *ValueIR, at *InstructionIR, analysis *FunctionAnalysis, visiting map[ValueID]bool) (PointerFactIR, bool)
-	ProvenanceForValueIR         func(value *ValueIR, at *InstructionIR, analysis *FunctionAnalysis) mir.MemProvenance
-	SliceFeedsStringConversionIR func(value *ValueIR) bool
-	SpecializePacketParametersIR func(functions []*FunctionIR, analyses map[*FunctionIR]*FunctionAnalysis, path string) (bool, error)
-	PlanPacketsIR                func(analysis *FunctionAnalysis, function *FunctionIR, contract Contract, isEntry bool, fset *token.FileSet) error
-	PacketViewForIR              func(analysis *FunctionAnalysis, id ValueID) (PacketView, bool)
-	PacketInstructionIR          func(analysis *FunctionAnalysis, instruction *InstructionIR) bool
-	PlanKernelFieldAccessIR      func(address *InstructionIR, projection *kernelProjection, packagePath string) (any, error)
-	XDPFragmentReadAtCallIR      func(function *FunctionIR, call *InstructionIR) bool
-	IsCommMethodCallIR           func(call *CallCommonIR, packagePath string) bool
-
-	// Unsafe validation
-	IsUnsafeFunctionIR             func(function *ExternalFunc) bool
-	IsUnsafeNoEscapeFunctionIR     func(function *ExternalFunc) bool
-	IsUnsafeSliceFunctionIR        func(function *ExternalFunc) bool
-	IsUnsafeSliceDataFunctionIR    func(function *ExternalFunc) bool
-	IsUnsafeStringFunctionIR       func(function *ExternalFunc) bool
-	IsUnsafeStringDataFunctionIR   func(function *ExternalFunc) bool
-	IsUnsafeSizeAlignOffsetCallIR  func(call *CallCommonIR) (string, bool)
-	EvalUnsafeSizeAlignOffsetIR    func(call *InstructionIR, sizes types.Sizes) (int64, bool)
-	ValidateUnsafeAddCallIR        func(call *InstructionIR, analysis *FunctionAnalysis) (int64, error)
-	ValidateUnsafeSliceCallIR      func(call *InstructionIR, analysis *FunctionAnalysis) error
-	ValidateUnsafeSliceDataCallIR  func(call *InstructionIR, analysis *FunctionAnalysis) error
-	ValidateUnsafeStringCallIR     func(call *InstructionIR, analysis *FunctionAnalysis) error
-	ValidateUnsafeStringDataCallIR func(call *InstructionIR, analysis *FunctionAnalysis) error
-
-	// Strings & byte slice analysis
-	BoundedStringLengthIR         func(value *ValueIR, analysis *FunctionAnalysis, seen map[*ValueIR]bool) (int64, bool)
-	BoundedStringValueIR          func(value *ValueIR, analysis *FunctionAnalysis) bool
-	BoundedSliceLengthIR          func(value *ValueIR, analysis *FunctionAnalysis, seen map[*ValueIR]bool) (int64, bool)
-	BoundedByteSliceLengthIR      func(value *ValueIR, analysis *FunctionAnalysis, seen map[*ValueIR]bool) (int64, bool)
-	ByteSliceBackingIsProven      func(value *ValueIR, analysis *FunctionAnalysis) bool
-	ExactStringLength             func(value *ValueIR) (int64, bool)
-	StringSliceBoundsWithAnalysis func(slice *InstructionIR, analysis *FunctionAnalysis) bool
-	IsSelfShrinkingSubsequenceIR  func(val, targetPhi *ValueIR, seen map[*ValueIR]bool) bool
-	IsCommCallIR                  func(callee *FunctionIR, external *ExternalFunc, analysis *FunctionAnalysis) bool
-
-	// Unwind / defer / recover
-	PlanExplicitPanicRecoveryIR            func(function *FunctionIR, blocks []*BlockIR) (ExplicitPanicRecoveryPlan, bool)
-	PlanClosedChannelSendRecoveryIR        func(function *FunctionIR, blocks []*BlockIR, send *InstructionIR) (ExplicitPanicRecoveryPlan, bool)
-	PlanRepeatedDefersIR                   func(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]RepeatedDeferPlan
-	DeferredCallsForAnalysisIR             func(function *FunctionIR, analysis *FunctionAnalysis) ([]*InstructionIR, bool)
-	DeferredCallsForBlocksIR               func(function *FunctionIR, blocks []*BlockIR) ([]*InstructionIR, bool)
-	IsRecoverBuiltinCallIR                 func(call *InstructionIR) bool
-	RecoverAlwaysReturnsNilIR              func(call *InstructionIR, functions map[*FunctionIR]struct{}) bool
-	RecoverTypeAssertAlwaysFailsIR         func(assertion *InstructionIR, functions map[*FunctionIR]struct{}) bool
-	RecoverNilComparisonIR                 func(operation *InstructionIR, functions map[*FunctionIR]struct{}) (bool, bool)
-	RecoverResultUsesSupportedOperationsIR func(call *InstructionIR, functions map[*FunctionIR]struct{}) bool
-	RecoverCallHasExplicitPanicPlanIR      func(call *InstructionIR, functions map[*FunctionIR]struct{}) bool
-
-	// Atomic
-	AtomicCallObject          func(call *CallCommonIR) *types.Func
-	SyncAtomicOperationObject func(object *types.Func) (string, bool)
-	PlanAtomicCallIR          func(call *InstructionIR, analysis *FunctionAnalysis) error
-
-	// Stdlib & float
-	ResolveSlogOperationIR           func(function *ExternalFunc) (any, bool)
-	IsSlogAttrConstructorIR          func(function *ExternalFunc) bool
-	PlanSlogCallIR                   func(instruction *InstructionIR, operation any, analysis *FunctionAnalysis) error
-	SlogConstantStringIR             func(value *ValueIR) (string, bool)
-	ResolveNetipOperationIR          func(function *ExternalFunc) (int, bool)
-	ValidateNetipCall                func(call *InstructionIR) error
-	ParseNetipConstantIR             func(instruction *InstructionIR) (any, error)
-	ResolveTimeStdlibOperationIR     func(function *ExternalFunc) (int, bool)
-	ResolveMathRandV2OperationIR     func(function *ExternalFunc) (name string, bounded bool, ok bool)
-	ResolveRuntimeLeafOpIR           func(ext *ExternalFunc) bool
-	ResolveStringSequenceOperationIR func(function *ExternalFunc) bool
-	ValidateStringSequenceCallIR     func(call *InstructionIR, analysis *FunctionAnalysis) error
-	ValidateByteAlgLeafCallIR        func(instruction *InstructionIR, analysis *FunctionAnalysis) error
-	ValidateFloatBitsCall            func(callee types.Object, arguments []types.Type, result types.Type) error
-	ValidateHasher                   func(ctor *InstructionIR, a *FunctionAnalysis) error
-	FNVWidthIR                       func(fn *ExternalFunc) int
-	FNVReceiver                      func(call *InstructionIR) *InstructionIR
-	SentinelErrorCodeIR              func(global *GlobalIR, ruraqPackagePath string) (uint64, bool)
-	IsWriteStringIR                  func(fn *ExternalFunc) bool
-	IsSequenceIndexCallIR            func(call *CallCommonIR) bool
-	IsByteIndexSearchCallIR          func(call *CallCommonIR) bool
-
-	// Intrinsics & contracts
-	IsCompilerIntrinsic            func(function *ExternalFunc, packagePath string) bool
-	IsXDPContextRedirect           func(function *ExternalFunc, packagePath string) bool
-	IsSKContextRedirect            func(function *ExternalFunc, packagePath string) bool
-	KernelOperationForExternal     func(function *ExternalFunc, packagePath string) (KernelOperation, bool)
-	ResolveKernelResourceType      func(typ types.Type, packagePath string) (KernelResourceContract, bool)
-	LookupKernelResourceContract   func(goTypeName string) (KernelResourceContract, bool)
-	LookupKernelOperationContract  func(symbol string) (KernelOperationContract, bool)
-	ValidateKfuncExecutionContract func(op KernelOperationContract, prog Contract, entryName string) error
-	EffectKernelCallKnownIR        func(function *ExternalFunc, packagePath string) bool
-	ResolveTaskIdentityCallIR      func(function *ExternalFunc) (string, bool)
-	TaskIdentityAdmittedInContract func(contract Contract) bool
-	ContractContextRead            func(contract Contract, ext *ExternalFunc, packagePath string) bool
-	CollectPackageMapDirectives    func(pkg *SourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error)
-}
-
-var host Host
-
-// RegisterHost registers the root package internal callbacks used by check passes.
-func RegisterHost(h Host) { host = h }
-
 func withCallPathIR(callPath []*FunctionIR, packageSources sourcePackageMap, sourcePackagePath string, err error) error {
-	return host.WithCallPathIR(callPath, packageSources, sourcePackagePath, err)
+	if err == nil || len(callPath) < 2 {
+		return err
+	}
+	names := make([]string, 0, len(callPath))
+	for _, function := range callPath {
+		var source *SourcePackage
+		if function != nil && function.Source != nil && function.Source.Types != nil {
+			source = packageSources[function.Source.Types]
+		}
+		switch {
+		case function == nil:
+			names = append(names, "<unknown function>")
+		case source == nil:
+			names = append(names, qualifiedFunctionIR(function))
+		case source.Root && source.Name != "" && (function.PkgPath == "command-line-arguments" || source.ModulePath == "" || source.ModulePath != sourcePackagePath):
+			names = append(names, source.Name+"."+function.Name)
+		default:
+			names = append(names, qualifiedFunctionIR(function))
+		}
+	}
+	return WrapError(fmt.Sprintf("ruraq: call chain %s", strings.Join(names, " -> ")), err)
 }
 func globalOrParameterRootIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool) {
-	return host.GlobalOrParameterRootIR(function, id, visiting)
+	return loader.GlobalOrParameterRootIR(function, id, visiting)
 }
 func referencedPackageGlobalsIR(module *ModuleIR) map[*GlobalIR]bool {
 	return loader.ReferencedPackageGlobalsIR(module)
@@ -1191,279 +1075,15 @@ func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
 func findSyncOnceDoTargetsIR(functions []*FunctionIR, used map[*GlobalIR]bool) map[*GlobalIR]*FunctionIR {
 	return loader.FindSyncOnceDoTargetsIR(functions, used)
 }
-func isLocalAllocStructTypeIR(typ types.Type) bool { return host.IsLocalAllocStructTypeIR(typ) }
-
-func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (StaticSliceLayout, bool) {
-	return host.StaticSliceLayoutOfIR(function, value, visiting)
-}
-func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (StaticAppendLayout, bool) {
-	return host.StaticAppendLayoutForLowerIR(function, call)
-}
-func staticSequenceLengthIR(function *FunctionIR, value *ValueIR, builtin string) (int64, bool) {
-	return host.StaticSequenceLengthIR(function, value, builtin)
-}
-func localSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayout, bool) {
-	return host.LocalSliceMemoryLayoutOfIR(value, analysis, sizes)
-}
-func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayout, bool) {
-	return host.CopySliceLayoutOfIR(value, analysis, sizes)
-}
-func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (LocalSliceMemoryLayout, LocalSliceMemoryLayout, bool) {
-	return host.CopySliceLayoutsOfIR(call, analysis)
-}
-func dynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return host.DynamicSliceProofForValueIR(value, analysis)
-}
-func dynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return host.DynamicMakeSliceProofIR(value, analysis)
-}
-func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return host.EnsureDynamicSliceBoundsIR(instruction, analysis)
-}
-func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
-	return host.MergeDynamicSlicePhiProofIR(value, analysis, visiting)
-}
-func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
-	return host.MakeSliceCapacityBoundIR(fn, id, analysis, state, seen)
-}
-func refreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
-	host.RefreshSliceIndexProofsIR(value, proof, analysis)
-}
-func observedSliceLengthAtIR(function *FunctionIR, slice ValueID, at *InstructionIR) *ValueIR {
-	return host.ObservedSliceLengthAtIR(function, slice, at)
-}
-func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (pointerFactIR, bool) {
-	return host.LocalStackPointerFactIR(value, at, analysis, visiting)
-}
-func provenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) mir.MemProvenance {
-	return host.ProvenanceForValueIR(value, at, analysis)
-}
-func sliceFeedsStringConversionIR(value *ValueIR) bool {
-	return host.SliceFeedsStringConversionIR(value)
-}
-func specializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) (bool, error) {
-	return host.SpecializePacketParametersIR(functions, analyses, path)
-}
-func planPacketsIR(analysis *functionAnalysis, function *FunctionIR, contract Contract, isEntry bool, fset *token.FileSet) error {
-	return host.PlanPacketsIR(analysis, function, contract, isEntry, fset)
-}
-func packetViewForIR(analysis *functionAnalysis, id ValueID) (PacketView, bool) {
-	return host.PacketViewForIR(analysis, id)
-}
-func packetInstructionIR(analysis *functionAnalysis, instruction *InstructionIR) bool {
-	return host.PacketInstructionIR(analysis, instruction)
-}
-func planKernelFieldAccessIR(address *InstructionIR, projection *kernelProjection, packagePath string) (any, error) {
-	return host.PlanKernelFieldAccessIR(address, projection, packagePath)
-}
-func xdpFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
-	return host.XDPFragmentReadAtCallIR(function, call)
-}
-func isCommMethodCallIR(call *CallCommonIR, packagePath string) bool {
-	return host.IsCommMethodCallIR(call, packagePath)
+func isLocalAllocStructTypeIR(typ types.Type) bool {
+	return IsLocalAllocStructTypeIR(typ, isMemoryType)
 }
 
-func isUnsafeFunctionIR(function *ExternalFunc) bool { return host.IsUnsafeFunctionIR(function) }
-func isUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool {
-	return host.IsUnsafeNoEscapeFunctionIR(function)
-}
-func isUnsafeSliceFunctionIR(function *ExternalFunc) bool {
-	return host.IsUnsafeSliceFunctionIR(function)
-}
-func isUnsafeSliceDataFunctionIR(function *ExternalFunc) bool {
-	return host.IsUnsafeSliceDataFunctionIR(function)
-}
-func isUnsafeStringFunctionIR(function *ExternalFunc) bool {
-	return host.IsUnsafeStringFunctionIR(function)
-}
-func isUnsafeStringDataFunctionIR(function *ExternalFunc) bool {
-	return host.IsUnsafeStringDataFunctionIR(function)
-}
-func isUnsafeSizeAlignOffsetCallIR(call *CallCommonIR) (string, bool) {
-	return host.IsUnsafeSizeAlignOffsetCallIR(call)
-}
-func evalUnsafeSizeAlignOffsetIR(call *InstructionIR, sizes types.Sizes) (int64, bool) {
-	return host.EvalUnsafeSizeAlignOffsetIR(call, sizes)
-}
-func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
-	return host.ValidateUnsafeAddCallIR(call, analysis)
-}
-func validateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return host.ValidateUnsafeSliceCallIR(call, analysis)
-}
-func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return host.ValidateUnsafeSliceDataCallIR(call, analysis)
-}
-func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return host.ValidateUnsafeStringCallIR(call, analysis)
-}
-func validateUnsafeStringDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return host.ValidateUnsafeStringDataCallIR(call, analysis)
-}
-
-func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	return host.BoundedStringLengthIR(value, analysis, seen)
-}
-func boundedStringValueIR(value *ValueIR, analysis *functionAnalysis) bool {
-	return host.BoundedStringValueIR(value, analysis)
-}
-func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	return host.BoundedSliceLengthIR(value, analysis, seen)
-}
-func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	return host.BoundedByteSliceLengthIR(value, analysis, seen)
-}
-func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
-	return host.ByteSliceBackingIsProven(value, analysis)
-}
-func exactStringLength(value *ValueIR) (int64, bool) { return host.ExactStringLength(value) }
-func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnalysis) bool {
-	return host.StringSliceBoundsWithAnalysis(slice, analysis)
-}
-func isSelfShrinkingSubsequenceIR(val, targetPhi *ValueIR, seen map[*ValueIR]bool) bool {
-	return host.IsSelfShrinkingSubsequenceIR(val, targetPhi, seen)
-}
-func isCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *functionAnalysis) bool {
-	return host.IsCommCallIR(callee, external, analysis)
-}
-
-func planExplicitPanicRecoveryIR(function *FunctionIR, blocks []*BlockIR) (ExplicitPanicRecoveryPlan, bool) {
-	return host.PlanExplicitPanicRecoveryIR(function, blocks)
-}
-func planClosedChannelSendRecoveryIR(function *FunctionIR, blocks []*BlockIR, send *InstructionIR) (ExplicitPanicRecoveryPlan, bool) {
-	return host.PlanClosedChannelSendRecoveryIR(function, blocks, send)
-}
-func planRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]RepeatedDeferPlan {
-	return host.PlanRepeatedDefersIR(function, info, blocks, sizes, packagePath)
-}
-func deferredCallsForAnalysisIR(function *FunctionIR, analysis *functionAnalysis) ([]*InstructionIR, bool) {
-	return host.DeferredCallsForAnalysisIR(function, analysis)
-}
-func deferredCallsForBlocksIR(function *FunctionIR, blocks []*BlockIR) ([]*InstructionIR, bool) {
-	return host.DeferredCallsForBlocksIR(function, blocks)
-}
-func isRecoverBuiltinCallIR(call *InstructionIR) bool { return host.IsRecoverBuiltinCallIR(call) }
-func recoverAlwaysReturnsNilIR(call *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return host.RecoverAlwaysReturnsNilIR(call, functions)
-}
-func recoverTypeAssertAlwaysFailsIR(assertion *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return host.RecoverTypeAssertAlwaysFailsIR(assertion, functions)
-}
-func recoverNilComparisonIR(operation *InstructionIR, functions map[*FunctionIR]struct{}) (bool, bool) {
-	return host.RecoverNilComparisonIR(operation, functions)
-}
-func recoverResultUsesSupportedOperationsIR(call *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return host.RecoverResultUsesSupportedOperationsIR(call, functions)
-}
-func recoverCallHasExplicitPanicPlanIR(call *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return host.RecoverCallHasExplicitPanicPlanIR(call, functions)
-}
-
-func atomicCallObject(call *CallCommonIR) *types.Func { return host.AtomicCallObject(call) }
-func syncAtomicOperationObject(object *types.Func) (string, bool) {
-	return host.SyncAtomicOperationObject(object)
-}
-func planAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (struct{}, error) {
-	return struct{}{}, host.PlanAtomicCallIR(call, analysis)
-}
-
-func resolveSlogOperationIR(function *ExternalFunc) (any, bool) {
-	return host.ResolveSlogOperationIR(function)
-}
-func isSlogAttrConstructorIR(function *ExternalFunc) bool {
-	return host.IsSlogAttrConstructorIR(function)
-}
-func planSlogCallIR(instruction *InstructionIR, operation any, analysis *functionAnalysis) (struct{}, error) {
-	return struct{}{}, host.PlanSlogCallIR(instruction, operation, analysis)
-}
-func resolveNetipOperationIR(function *ExternalFunc) (int, bool) {
-	return host.ResolveNetipOperationIR(function)
-}
-func resolveNetipOperation(function *ExternalFunc) (int, bool) {
-	return host.ResolveNetipOperationIR(function)
-}
-func validateNetipCall(call *InstructionIR) error { return host.ValidateNetipCall(call) }
-func parseNetipConstantIR(instruction *InstructionIR) (any, error) {
-	return host.ParseNetipConstantIR(instruction)
-}
-func resolveTimeStdlibOperationIR(function *ExternalFunc) (int, bool) {
-	return host.ResolveTimeStdlibOperationIR(function)
-}
-func resolveMathRandV2OperationIR(function *ExternalFunc) (struct {
-	name    string
-	bounded bool
-}, bool) {
-	name, bounded, ok := host.ResolveMathRandV2OperationIR(function)
-	return struct {
-		name    string
-		bounded bool
-	}{name: name, bounded: bounded}, ok
-}
-func resolveRuntimeLeafOpIR(ext *ExternalFunc) (bool, bool) {
-	ok := host.ResolveRuntimeLeafOpIR(ext)
-	return ok, ok
-}
-func resolveStringSequenceOperationIR(function *ExternalFunc) (bool, bool) {
-	ok := host.ResolveStringSequenceOperationIR(function)
-	return ok, ok
-}
-func validateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return host.ValidateStringSequenceCallIR(call, analysis)
-}
-func validateByteAlgLeafCallIR(instruction *InstructionIR, analysis *functionAnalysis) error {
-	return host.ValidateByteAlgLeafCallIR(instruction, analysis)
-}
-func validateFloatBitsCall(callee types.Object, arguments []types.Type, result types.Type) error {
-	return host.ValidateFloatBitsCall(callee, arguments, result)
-}
-func validateHasher(ctor *InstructionIR, a *functionAnalysis) error {
-	return host.ValidateHasher(ctor, a)
-}
-func fnvWidthIR(fn *ExternalFunc) int                { return host.FNVWidthIR(fn) }
-func fnvReceiver(call *InstructionIR) *InstructionIR { return host.FNVReceiver(call) }
-func sentinelErrorCodeIR(global *GlobalIR, ruraqPackagePath string) (uint64, bool) {
-	return host.SentinelErrorCodeIR(global, ruraqPackagePath)
-}
-func isWriteStringIR(fn *ExternalFunc) bool           { return host.IsWriteStringIR(fn) }
-func isSequenceIndexCallIR(call *CallCommonIR) bool   { return host.IsSequenceIndexCallIR(call) }
-func isByteIndexSearchCallIR(call *CallCommonIR) bool { return host.IsByteIndexSearchCallIR(call) }
-
-func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
-	return host.IsCompilerIntrinsic(function, packagePath)
-}
-func isXDPContextRedirect(function *ExternalFunc, packagePath string) bool {
-	return host.IsXDPContextRedirect(function, packagePath)
-}
-func isSKContextRedirect(function *ExternalFunc, packagePath string) bool {
-	return host.IsSKContextRedirect(function, packagePath)
-}
-func kernelOperationForExternal(function *ExternalFunc, packagePath string) (KernelOperation, bool) {
-	return host.KernelOperationForExternal(function, packagePath)
-}
-func resolveKernelResourceType(typ types.Type, packagePath string) (KernelResourceContract, bool) {
-	return host.ResolveKernelResourceType(typ, packagePath)
-}
-func lookupKernelResourceContract(goTypeName string) (KernelResourceContract, bool) {
-	return host.LookupKernelResourceContract(goTypeName)
-}
-func lookupKernelOperationContract(symbol string) (KernelOperationContract, bool) {
-	return host.LookupKernelOperationContract(symbol)
-}
-func validateKfuncExecutionContract(op KernelOperationContract, prog Contract, entryName string) error {
-	return host.ValidateKfuncExecutionContract(op, prog, entryName)
-}
-func effectKernelCallIR(function *ExternalFunc, packagePath string) (struct{}, bool) {
-	return struct{}{}, host.EffectKernelCallKnownIR(function, packagePath)
-}
-func resolveTaskIdentityCallIR(function *ExternalFunc) (struct{ name string }, bool) {
-	name, ok := host.ResolveTaskIdentityCallIR(function)
-	return struct{ name string }{name: name}, ok
-}
-func taskIdentityAdmittedInContract(contract Contract) bool {
-	return host.TaskIdentityAdmittedInContract(contract)
-}
 func collectPackageMapDirectives(pkg *SourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error) {
-	return host.CollectPackageMapDirectives(pkg, ruraqPackagePath)
+	if pkg == nil {
+		return nil, nil
+	}
+	return loader.CollectPackageMapDirectives(pkg.Syntax, pkg.Fset, pkg.TypesInfo, pkg.Types, ruraqPackagePath)
 }
 
 func functionSetIR(module *ModuleIR) map[*FunctionIR]struct{} {
@@ -3699,12 +3319,24 @@ func cowSetBool[K comparable](shared *uint8, bit uint8, m *map[K]bool, k K) {
 	(*m)[k] = true
 }
 
-func deleteFlowRangeIR(s *flowStateIR, id ValueID)         { cowDelete(&s.Shared, mir.FlowShareRanges, &s.Ranges, id) }
-func deleteFlowOrderIR(s *flowStateIR, o valueOrderIR)     { cowDelete(&s.Shared, mir.FlowShareOrders, &s.Orders, o) }
-func deleteFlowNonZeroIR(s *flowStateIR, id ValueID)       { cowDelete(&s.Shared, mir.FlowShareNonZero, &s.NonZero, id) }
-func deleteFlowPointerIR(s *flowStateIR, id ValueID)       { cowDelete(&s.Shared, mir.FlowSharePointers, &s.Pointers, id) }
-func deleteFlowNonNilIR(s *flowStateIR, id ValueID)        { cowDelete(&s.Shared, mir.FlowShareNonNil, &s.NonNil, id) }
-func deleteFlowMemoryIR(s *flowStateIR, l memoryLocationIR) { cowDelete(&s.Shared, mir.FlowShareMemory, &s.Memory, l) }
+func deleteFlowRangeIR(s *flowStateIR, id ValueID) {
+	cowDelete(&s.Shared, mir.FlowShareRanges, &s.Ranges, id)
+}
+func deleteFlowOrderIR(s *flowStateIR, o valueOrderIR) {
+	cowDelete(&s.Shared, mir.FlowShareOrders, &s.Orders, o)
+}
+func deleteFlowNonZeroIR(s *flowStateIR, id ValueID) {
+	cowDelete(&s.Shared, mir.FlowShareNonZero, &s.NonZero, id)
+}
+func deleteFlowPointerIR(s *flowStateIR, id ValueID) {
+	cowDelete(&s.Shared, mir.FlowSharePointers, &s.Pointers, id)
+}
+func deleteFlowNonNilIR(s *flowStateIR, id ValueID) {
+	cowDelete(&s.Shared, mir.FlowShareNonNil, &s.NonNil, id)
+}
+func deleteFlowMemoryIR(s *flowStateIR, l memoryLocationIR) {
+	cowDelete(&s.Shared, mir.FlowShareMemory, &s.Memory, l)
+}
 func deleteFlowNonZeroMemoryIR(s *flowStateIR, l memoryLocationIR) {
 	cowDelete(&s.Shared, mir.FlowShareNonZeroMemory, &s.NonZeroMemory, l)
 }
@@ -3731,9 +3363,15 @@ func setRangeIR(state *flowStateIR, value *ValueIR, valueRange integerRange) {
 	state.Ranges[value.ID] = valueRange
 }
 
-func setFlowOrderIR(s *flowStateIR, o valueOrderIR)   { cowSetBool(&s.Shared, mir.FlowShareOrders, &s.Orders, o) }
-func setFlowNonZeroIR(s *flowStateIR, id ValueID)     { cowSetBool(&s.Shared, mir.FlowShareNonZero, &s.NonZero, id) }
-func setFlowNonNilIR(s *flowStateIR, id ValueID)      { cowSetBool(&s.Shared, mir.FlowShareNonNil, &s.NonNil, id) }
+func setFlowOrderIR(s *flowStateIR, o valueOrderIR) {
+	cowSetBool(&s.Shared, mir.FlowShareOrders, &s.Orders, o)
+}
+func setFlowNonZeroIR(s *flowStateIR, id ValueID) {
+	cowSetBool(&s.Shared, mir.FlowShareNonZero, &s.NonZero, id)
+}
+func setFlowNonNilIR(s *flowStateIR, id ValueID) {
+	cowSetBool(&s.Shared, mir.FlowShareNonNil, &s.NonNil, id)
+}
 func setFlowNonZeroMemoryIR(s *flowStateIR, l memoryLocationIR) {
 	cowSetBool(&s.Shared, mir.FlowShareNonZeroMemory, &s.NonZeroMemory, l)
 }
@@ -7905,4 +7543,4941 @@ func EscapeFactsSorted(summary mir.EscapeSummary) []mir.EscapeFact {
 		return mir.MemoryRegionOwnerName(facts[i].Region) < mir.MemoryRegionOwnerName(facts[j].Region)
 	})
 	return facts
+}
+
+type KernelFieldAccess struct {
+	Steps          []KernelFieldAccessStep
+	Size           asm.Size
+	ValidateTarget bool
+}
+
+type KernelFieldAccessStep struct {
+	Root     btf.Type
+	Accessor string
+	Offset   int64
+	Pointer  bool
+}
+
+func planKernelFieldAccessIR(address *InstructionIR, projection *kernelProjection, packagePath string) (KernelFieldAccess, error) {
+	if address == nil || address.Block == nil || address.Block.Function == nil || len(address.Args) == 0 {
+		return KernelFieldAccess{}, FormatError("kernel field address is missing from module IR")
+	}
+	base := address.Block.Function.Value(address.Args[0])
+	if base == nil {
+		return KernelFieldAccess{}, FormatError("kernel field base is missing from module IR")
+	}
+	return planKernelFieldAccessForType(base.Type, address.FieldIdx, projection, packagePath)
+}
+
+func planKernelFieldAccessForType(addressType types.Type, fieldIndex int, projection *kernelProjection, packagePath string) (KernelFieldAccess, error) {
+	if projection == nil || !projection.Identifies(addressType, packagePath) {
+		return KernelFieldAccess{}, FormatError("kernel field requires the canonical Go projection for the proven BTF root")
+	}
+	pointer, ok := types.Unalias(addressType).(*types.Pointer)
+	if !ok {
+		return KernelFieldAccess{}, FormatError("kernel field address has non-pointer type %s", addressType)
+	}
+	structure, ok := pointer.Elem().Underlying().(*types.Struct)
+	if !ok || fieldIndex < 0 || fieldIndex >= structure.NumFields() {
+		return KernelFieldAccess{}, FormatError("invalid field in kernel projection")
+	}
+	field := structure.Field(fieldIndex)
+	fieldPath := projection.Fields[field.Name()]
+	if fieldPath == "" {
+		return KernelFieldAccess{}, FormatError("Go field %s has no btf projection tag in %s", field.Name(), projection.Root.Name)
+	}
+	steps, member, err := planKernelProjectionFieldSteps(projection.Root, fieldPath)
+	if err != nil {
+		return KernelFieldAccess{}, WrapError("plan kernel field "+field.Name(), err)
+	}
+	integer, ok := btf.As[*btf.Int](member.Type)
+	wantSize, wantEncoding := 0, btf.Unsigned
+	if isBool(field.Type()) {
+		wantSize, wantEncoding = 1, btf.Bool
+	} else if isInteger(field.Type()) {
+		wantSize = scalarWidth(field.Type()) / 8
+		if isSigned(field.Type()) {
+			wantEncoding = btf.Signed
+		}
+	}
+	if !ok || wantSize == 0 || int(integer.Size) != wantSize || integer.Encoding != wantEncoding || member.BitfieldSize != 0 || member.Offset%8 != 0 {
+		return KernelFieldAccess{}, FormatError("kernel field %s.%s does not match its Go integer projection", projection.Root.Name, field.Name())
+	}
+	size := asmSize(int(integer.Size))
+	if size.Sizeof() != int(integer.Size) {
+		return KernelFieldAccess{}, FormatError("kernel field %s.%s does not fit a direct BPF scalar load", projection.Root.Name, field.Name())
+	}
+	return KernelFieldAccess{Steps: steps, Size: size, ValidateTarget: projection.Tagged}, nil
+}
+
+func planKernelProjectionFieldSteps(root *btf.Struct, fieldPath string) ([]KernelFieldAccessStep, btf.Member, error) {
+	if root == nil || !validKernelBTFPath(fieldPath, false) {
+		return nil, btf.Member{}, FormatError("invalid kernel projection field path %q", fieldPath)
+	}
+	current := btf.Type(root)
+	steps := make([]KernelFieldAccessStep, 0, strings.Count(fieldPath, ".")+1)
+	parts := strings.Split(fieldPath, ".")
+	var leaf btf.Member
+	for index, part := range parts {
+		route, err := findKernelProjectionMemberRoute(current, part)
+		if err != nil {
+			return nil, btf.Member{}, err
+		}
+		indices := make([]int, len(route))
+		var offset int64
+		for routeIndex, member := range route {
+			indices[routeIndex] = member.index
+			if member.member.Offset%8 != 0 {
+				return nil, btf.Member{}, FormatError("kernel projection field path %q crosses a bitfield", fieldPath)
+			}
+			offset += int64(member.member.Offset.Bytes())
+		}
+		if offset > math.MaxInt32 {
+			return nil, btf.Member{}, FormatError("kernel projection field path %q exceeds BPF offset range", fieldPath)
+		}
+		accessorParts := make([]string, 1, len(indices)+1)
+		accessorParts[0] = "0"
+		for _, memberIndex := range indices {
+			accessorParts = append(accessorParts, strconv.Itoa(memberIndex))
+		}
+		member := route[len(route)-1].member
+		pointer := false
+		if index < len(parts)-1 {
+			if pointee, ok := btf.UnderlyingType(member.Type).(*btf.Pointer); ok {
+				member.Type = pointee.Target
+				pointer = true
+			} else {
+				switch btf.UnderlyingType(member.Type).(type) {
+				case *btf.Struct, *btf.Union:
+				default:
+					return nil, btf.Member{}, FormatError("kernel projection path %q traverses non-composite field %q", fieldPath, part)
+				}
+			}
+		}
+		steps = append(steps, KernelFieldAccessStep{
+			Root: current, Accessor: strings.Join(accessorParts, ":"), Offset: offset, Pointer: pointer,
+		})
+		if index == len(parts)-1 {
+			leaf = route[len(route)-1].member
+			break
+		}
+		current = btf.UnderlyingType(member.Type)
+	}
+	return steps, leaf, nil
+}
+
+type kernelProjectionMemberRef struct {
+	index  int
+	member btf.Member
+}
+
+func findKernelProjectionMemberRoute(typ btf.Type, name string) ([]kernelProjectionMemberRef, error) {
+	var members []btf.Member
+	switch composite := btf.UnderlyingType(typ).(type) {
+	case *btf.Struct:
+		members = composite.Members
+	case *btf.Union:
+		members = composite.Members
+	default:
+		return nil, FormatError("kernel projection path traverses non-composite type %T", typ)
+	}
+	for index, member := range members {
+		if member.Name == name {
+			return []kernelProjectionMemberRef{{index: index, member: member}}, nil
+		}
+	}
+	for index, member := range members {
+		if member.Name != "" {
+			continue
+		}
+		nested, err := findKernelProjectionMemberRoute(member.Type, name)
+		if err == nil {
+			return append([]kernelProjectionMemberRef{{index: index, member: member}}, nested...), nil
+		}
+	}
+	return nil, FormatError("local BTF projection has no field %q", name)
+}
+
+func isCommMethodCallIR(call *CallCommonIR, packagePath string) bool {
+	path, name, signature := packetCallTargetIR(call)
+	if path != packagePath || signature == nil || signature.Recv() == nil {
+		return false
+	}
+	receiver := types.Unalias(signature.Recv().Type())
+	if name == "Bytes" {
+		return isContextType(receiver, packagePath, "Comm")
+	}
+	named, ok := receiver.(*types.Named)
+	return name == "String" && ok && named.Obj().Name() == "Comm" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath
+}
+
+func xdpFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
+	if function == nil || call == nil || call.Operation != IROpCall || call.Call == nil {
+		return false
+	}
+	callee := call.Call.ExternalFunction()
+	if callee == nil || !isXDPReadAtExternal(callee, callee.PkgPath) {
+		return false
+	}
+	if call.Call.IsInvoke {
+		return call.Call.Method != nil && call.Call.Method.Name() == "ReadAt" && len(call.Call.Args) == 2
+	}
+	return len(call.Call.Args) == 3
+}
+
+func isUnsafeFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	if function == nil {
+		return false
+	}
+	return function.PkgPath == "unsafe" || (function.PkgPath == "internal/abi" && function.Name == "NoEscape")
+}
+
+func isUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	return function != nil && function.PkgPath == "internal/abi" && function.Name == "NoEscape"
+}
+
+func isUnsafeStringFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	return function != nil && function.PkgPath == "unsafe" && function.Name == "String"
+}
+
+func isUnsafeStringCallIR(call *CallCommonIR) bool {
+	if call == nil || len(call.Args) != 2 {
+		return false
+	}
+	return call.Builtin == "String" || isUnsafeStringFunctionIR(call.StaticExt)
+}
+
+func allUsersAreUnsafeStringIR(call *InstructionIR) bool {
+	if call == nil || call.Block == nil || call.Block.Function == nil {
+		return false
+	}
+	val := call.Block.Function.Value(call.ID)
+	if val == nil || len(val.Users) == 0 {
+		return false
+	}
+	for _, user := range val.Users {
+		if user == nil || user.Operation != IROpCall || !isUnsafeStringCallIR(user.Call) || user.Call.Args[0] != call.ID {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnsafeSliceDataFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	if !isUnsafeFunctionIR(function) || function.Name != "SliceData" {
+		return false
+	}
+	signature, ok := unsafeOriginSignatureIR(function)
+	if !ok || signature.Recv() != nil || signature.TypeParams().Len() != 1 ||
+		signature.Params().Len() != 1 || signature.Results().Len() != 1 {
+		return false
+	}
+	element := signature.TypeParams().At(0)
+	slice, ok := types.Unalias(signature.Params().At(0).Type()).Underlying().(*types.Slice)
+	if !ok || !types.Identical(types.Unalias(slice.Elem()), element) {
+		return false
+	}
+	pointer, ok := types.Unalias(signature.Results().At(0).Type()).Underlying().(*types.Pointer)
+	return ok && types.Identical(types.Unalias(pointer.Elem()), element)
+}
+
+func isUnsafeSliceFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	if !isUnsafeFunctionIR(function) || function.Name != "Slice" {
+		return false
+	}
+	signature, ok := unsafeOriginSignatureIR(function)
+	if !ok || signature.Recv() != nil || signature.TypeParams().Len() != 1 ||
+		signature.Params().Len() != 2 || signature.Results().Len() != 1 {
+		return false
+	}
+	element := signature.TypeParams().At(0)
+	pointer, ok := types.Unalias(signature.Params().At(0).Type()).Underlying().(*types.Pointer)
+	if !ok || !types.Identical(types.Unalias(pointer.Elem()), element) || !isInteger(signature.Params().At(1).Type()) {
+		return false
+	}
+	slice, ok := types.Unalias(signature.Results().At(0).Type()).Underlying().(*types.Slice)
+	return ok && types.Identical(types.Unalias(slice.Elem()), element)
+}
+
+func unsafeOriginFunctionIR(function *ExternalFunc) *ExternalFunc {
+	if function != nil && function.Origin != nil {
+		return function.Origin
+	}
+	return function
+}
+
+func unsafeOriginSignatureIR(function *ExternalFunc) (*types.Signature, bool) {
+	if function == nil {
+		return nil, false
+	}
+	if function.Object != nil {
+		signature, ok := function.Object.Type().(*types.Signature)
+		if ok {
+			return signature, true
+		}
+	}
+	return function.Signature, function.Signature != nil
+}
+
+func isUnsafeStringDataFunctionIR(function *ExternalFunc) bool {
+	function = unsafeOriginFunctionIR(function)
+	return function != nil && function.PkgPath == "unsafe" && function.Name == "StringData"
+}
+
+func isUnsafeStringDataCallIR(call *CallCommonIR) bool {
+	if call == nil || len(call.Args) != 1 {
+		return false
+	}
+	return call.Builtin == "StringData" || isUnsafeStringDataFunctionIR(call.StaticExt)
+}
+
+func isUnsafeSizeAlignOffsetCallIR(call *CallCommonIR) (string, bool) {
+	if call == nil {
+		return "", false
+	}
+	if call.Builtin == "Sizeof" || call.Builtin == "Alignof" || call.Builtin == "Offsetof" {
+		return call.Builtin, true
+	}
+	if fn := unsafeOriginFunctionIR(call.StaticExt); fn != nil && fn.PkgPath == "unsafe" &&
+		(fn.Name == "Sizeof" || fn.Name == "Alignof" || fn.Name == "Offsetof") {
+		return fn.Name, true
+	}
+	return "", false
+}
+
+func evalUnsafeSizeAlignOffsetIR(call *InstructionIR, sizes types.Sizes) (int64, bool) {
+	if call == nil || call.Call == nil || sizes == nil || call.Block == nil || call.Block.Function == nil || len(call.Call.Args) != 1 {
+		return 0, false
+	}
+	name, ok := isUnsafeSizeAlignOffsetCallIR(call.Call)
+	if !ok {
+		return 0, false
+	}
+	arg := call.Block.Function.Value(call.Call.Args[0])
+	if arg == nil || arg.Type == nil {
+		return 0, false
+	}
+	switch name {
+	case "Sizeof":
+		return typeSizeof(arg.Type, sizes), true
+	case "Alignof":
+		return sizes.Alignof(arg.Type), true
+	case "Offsetof":
+		if arg.Def != nil && arg.Def.Operation == IROpFieldAddr && len(arg.Def.Args) == 1 {
+			base := call.Block.Function.Value(arg.Def.Args[0])
+			if base != nil {
+				if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
+					if st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok &&
+						arg.Def.FieldIdx >= 0 && arg.Def.FieldIdx < st.NumFields() {
+						return structOffsets(st, sizes)[arg.Def.FieldIdx], true
+					}
+				}
+			}
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeBuiltinCallIR(call.Call, "Add") || len(call.Call.Args) != 2 {
+		return 0, FormatError("unsafe.Add requires (unsafe.Pointer, integer) unsafe.Pointer operands")
+	}
+	base, deltaValue := call.Block.Function.Value(call.Call.Args[0]), call.Block.Function.Value(call.Call.Args[1])
+	if base == nil || deltaValue == nil || !isUnsafePointerType(base.Type) || !isUnsafePointerType(call.Type) {
+		return 0, FormatError("unsafe.Add requires (unsafe.Pointer, integer) unsafe.Pointer operands")
+	}
+	if !isInteger(deltaValue.Type) {
+		return 0, FormatError("unsafe.Add offset must have integer type")
+	}
+	if analysis == nil {
+		return 0, FormatError("unsafe.Add pointer has no local provenance proof")
+	}
+	state, ok := analysis.StateBeforeIR[call]
+	if !ok {
+		return 0, FormatError("unsafe.Add pointer has no flow state at the call")
+	}
+	delta, constant := constantInt64IR(call.Block.Function, deltaValue.ID)
+	prov := provenanceForValueIR(base, call, analysis)
+	if prov.Region == regionUnknown || prov.Region == regionNull {
+		return 0, FormatError("unsafe.Add result must remain within a live local allocation with fixed pointer provenance")
+	}
+	if constant {
+		if prov.Region != regionPacket {
+			if prov.MinOff+delta < 0 || prov.MaxOff+delta > prov.MaxExtent {
+				return 0, FormatError("unsafe.Add result must remain within a live local allocation with fixed pointer provenance")
+			}
+		}
+		if fact, proven := unsafeAddPointerFactIR(call, analysis); proven {
+			rememberPointerFactAfterIR(call, call.ID, fact, analysis)
+		}
+		return delta, nil
+	}
+	deltaRange := rangeOfValueIR(call.Block.Function, deltaValue.ID, state)
+	if !deltaRange.IsInt64() {
+		return 0, FormatError("unsafe.Add offset must be a representable integer constant or proven bounded offset")
+	}
+	if prov.Region != regionPacket {
+		if prov.MinOff+deltaRange.Min < 0 || prov.MaxOff+deltaRange.Max > prov.MaxExtent {
+			return 0, FormatError("unsafe.Add offset must be a representable integer constant or proven bounded offset")
+		}
+	}
+	if fact, proven := unsafeAddPointerFactIR(call, analysis); proven {
+		rememberPointerFactAfterIR(call, call.ID, fact, analysis)
+	}
+	return 0, nil
+}
+
+func unsafeAddPointerFactIR(call *InstructionIR, analysis *functionAnalysis) (pointerFactIR, bool) {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil ||
+		!isUnsafeBuiltinCallIR(call.Call, "Add") || len(call.Call.Args) != 2 || analysis == nil {
+		return pointerFactIR{}, false
+	}
+	function := call.Block.Function
+	baseValue, deltaValue := function.Value(call.Call.Args[0]), function.Value(call.Call.Args[1])
+	if baseValue == nil || deltaValue == nil || !isUnsafePointerType(baseValue.Type) || !isUnsafePointerType(call.Type) || !isInteger(deltaValue.Type) {
+		return pointerFactIR{}, false
+	}
+	state, hasState := analysis.StateBeforeIR[call]
+	if !hasState {
+		return pointerFactIR{}, false
+	}
+	deltaRange := rangeOfValueIR(function, deltaValue.ID, state)
+	if !deltaRange.IsInt64() {
+		return pointerFactIR{}, false
+	}
+	pointer, ok := localStackPointerFactIR(baseValue, call, analysis, make(map[ValueID]bool))
+	if !ok {
+		pointer, ok = analysis.PointerAtIR(baseValue, call)
+	}
+	if !ok || !isAddressablePointerKind(pointer.Kind) || pointer.AllocationExtent <= 0 ||
+		!pointer.Offset.Valid {
+		return pointerFactIR{}, false
+	}
+	newOff := addExactRanges(pointer.Offset, deltaRange)
+	if !newOff.IsNonNeg() || !newOff.IsInt64() || newOff.Max > pointer.AllocationExtent {
+		return pointerFactIR{}, false
+	}
+	pointer.Offset = newOff
+	pointer.Extent = pointer.AllocationExtent - newOff.Min
+	if d, ok := deltaRange.ExactInt64(); ok {
+		if d < 0 {
+			d = -d
+		}
+		pointer.Alignment = gcd(pointer.Alignment, int(d))
+	} else {
+		pointer.Alignment = 1
+	}
+	return pointer, true
+}
+
+func validateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeSliceCallIR(call.Call) || len(call.Call.Args) != 2 {
+		return FormatError("unsafe.Slice requires a pointer and a length")
+	}
+	function := call.Block.Function
+	pointerValue, lengthValue := function.Value(call.Call.Args[0]), function.Value(call.Call.Args[1])
+	if pointerValue == nil || lengthValue == nil {
+		return FormatError("unsafe.Slice operands are missing from module IR")
+	}
+	pointerType, ok := types.Unalias(pointerValue.Type).Underlying().(*types.Pointer)
+	if !ok {
+		return FormatError("unsafe.Slice first argument is not a typed pointer")
+	}
+	sliceType, ok := types.Unalias(call.Type).Underlying().(*types.Slice)
+	if !ok || !types.Identical(types.Unalias(sliceType.Elem()), types.Unalias(pointerType.Elem())) {
+		return FormatError("unsafe.Slice result element type does not match its pointer")
+	}
+	if analysis == nil {
+		return FormatError("unsafe.Slice pointer has no local provenance proof")
+	}
+	if length, ok := constantInt64IR(function, lengthValue.ID); ok && length < 0 {
+		return FormatError("unsafe.Slice length must be non-negative")
+	}
+	proof, pointerFact, ok := unsafeSliceProofIR(call, analysis)
+	if !ok {
+		if _, constant := constantInt64IR(function, call.Call.Args[1]); !constant {
+			return FormatError("unsafe.Slice length must be a representable integer constant or proven bounded length")
+		}
+		return FormatError("unsafe.Slice requires a live local pointer and a length within its allocation")
+	}
+	analysis.DynamicSliceBoundsIR[call] = proof
+	if isAddressablePointerKind(pointerFact.Kind) {
+		rememberPointerFactAfterIR(call, call.ID, pointerFact, analysis)
+	}
+	if result := function.Value(call.ID); result != nil {
+		refreshSliceIndexProofsIR(result, proof, analysis)
+	}
+	return nil
+}
+
+func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, pointerFactIR, bool) {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || analysis == nil ||
+		!isUnsafeSliceCallIR(call.Call) || len(call.Call.Args) != 2 {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	function := call.Block.Function
+	pointerValue, lengthValue := function.Value(call.Call.Args[0]), function.Value(call.Call.Args[1])
+	if pointerValue == nil || lengthValue == nil {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	pointerType, ok := types.Unalias(pointerValue.Type).Underlying().(*types.Pointer)
+	if !ok {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	sliceType, ok := types.Unalias(call.Type).Underlying().(*types.Slice)
+	if !ok || !types.Identical(types.Unalias(sliceType.Elem()), types.Unalias(pointerType.Elem())) {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	stride := analysis.Sizes.Sizeof(sliceType.Elem())
+	if stride <= 0 {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	var lengthRange integerRange
+	if length, ok := constantInt64IR(function, lengthValue.ID); ok {
+		if length < 0 || length > maxScratchpadValueSize/stride {
+			return dynamicSliceProofIR{}, pointerFactIR{}, false
+		}
+		lengthRange = exactRange(length)
+	} else if state, hasState := analysis.StateBeforeIR[call]; hasState {
+		r := rangeOfValueIR(function, lengthValue.ID, state)
+		if !r.IsNonNeg() || !r.IsInt64() || r.Max > maxScratchpadValueSize/stride {
+			return dynamicSliceProofIR{}, pointerFactIR{}, false
+		}
+		lengthRange = r
+	} else {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	maxLen := lengthRange.Max
+	proof := dynamicSliceProofIR{
+		Backing: pointerValue.ID, Element: sliceType.Elem(),
+		Low: exactRange(0), Length: lengthRange, Capacity: lengthRange,
+		CapacityUpper: maxLen, StartOffset: exactRange(0), BackingEnd: lengthRange,
+	}
+	if pointerValue.IsNil() {
+		return proof, pointerFactIR{}, maxLen == 0
+	}
+	prov := provenanceForValueIR(pointerValue, call, analysis)
+	if prov.Region == regionUnknown || prov.Region == regionNull {
+		return dynamicSliceProofIR{}, pointerFactIR{}, false
+	}
+	byteLength := maxLen * stride
+	if prov.Region != regionPacket {
+		if prov.MinOff < 0 || prov.MaxOff+byteLength > prov.MaxExtent {
+			return dynamicSliceProofIR{}, pointerFactIR{}, false
+		}
+	}
+	pointer, ok := localStackPointerFactIR(pointerValue, call, analysis, make(map[ValueID]bool))
+	if !ok {
+		pointer, ok = analysis.PointerAtIR(pointerValue, call)
+	}
+	if ok && isAddressablePointerKind(pointer.Kind) {
+		if maxLen > 0 && pointer.Alignment > 0 && pointer.Alignment < int(analysis.Sizes.Alignof(sliceType.Elem())) {
+			return dynamicSliceProofIR{}, pointerFactIR{}, false
+		}
+		pointer.Extent = byteLength
+		pointer.ReadOnly = pointer.ReadOnly || prov.ReadOnly
+		pointer.Alignment = gcd(pointer.Alignment, int(analysis.Sizes.Alignof(sliceType.Elem())))
+		return proof, pointer, true
+	}
+	// Rodata / StringData / Packet provenance without a stack pointerFactIR:
+	if prov.Region == regionRodata || prov.Region == regionPacket || prov.ReadOnly {
+		kind := pointerGlobalData
+		if prov.Region == regionStack || prov.Region == regionScratch {
+			kind = pointerStack
+		}
+		fact := pointerFactIR{
+			Kind:             kind,
+			Origin:           pointerValue.ID,
+			Offset:           mir.IntRange(prov.MinOff, prov.MaxOff),
+			Extent:           byteLength,
+			AllocationExtent: prov.MaxExtent,
+			Alignment:        int(analysis.Sizes.Alignof(sliceType.Elem())),
+			ReadOnly:         prov.ReadOnly,
+		}
+		return proof, fact, true
+	}
+	return dynamicSliceProofIR{}, pointerFactIR{}, false
+}
+
+func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeSliceDataCallIR(call.Call) {
+		return FormatError("unsafe.SliceData has no supported generic declaration")
+	}
+	if len(call.Call.Args) != 1 {
+		return FormatError("unsafe.SliceData has %d arguments; want 1", len(call.Call.Args))
+	}
+	function := call.Block.Function
+	source := function.Value(call.Call.Args[0])
+	if source == nil {
+		return FormatError("unsafe.SliceData argument is missing from module IR")
+	}
+	slice, ok := types.Unalias(source.Type).Underlying().(*types.Slice)
+	if !ok {
+		return FormatError("unsafe.SliceData argument is not a slice")
+	}
+	pointer, ok := types.Unalias(call.Type).Underlying().(*types.Pointer)
+	if !ok || !types.Identical(types.Unalias(pointer.Elem()), types.Unalias(slice.Elem())) {
+		return FormatError("unsafe.SliceData result does not point to the slice element type")
+	}
+	if source.IsNil() {
+		return nil
+	}
+	if analysis == nil {
+		return FormatError("unsafe.SliceData slice has no local backing proof")
+	}
+	if _, stateOK := analysis.StateBeforeIR[call]; !stateOK {
+		return FormatError("unsafe.SliceData slice has no flow state at the call")
+	}
+	if allUsersAreUnsafeStringIR(call) && isByteSliceType(source.Type) {
+		if _, bounded := boundedByteSliceLengthIR(source, analysis, make(map[*ValueIR]bool)); bounded && byteSliceBackingIsProven(source, analysis) {
+			if ptr, ok := analysis.PointerAtIR(source, call); ok {
+				rememberPointerFactAfterIR(call, call.ID, ptr, analysis)
+			}
+			return nil
+		}
+	}
+	proof, ok := dynamicSliceProofForValueIR(source, analysis)
+	if !ok || !proof.Capacity.Valid || (!proof.Capacity.Unsigned && proof.Capacity.Min <= 0) || (proof.Capacity.Unsigned && proof.Capacity.UMin == 0) || proof.CapacityUpper <= 0 {
+		return FormatError("unsafe.SliceData requires a proven positive slice capacity")
+	}
+	elementSize := analysis.Sizes.Sizeof(slice.Elem())
+	if elementSize <= 0 || elementSize > maxStackBytes {
+		return FormatError("unsafe.SliceData element has no supported positive size")
+	}
+	pointerFact, ok := localStackPointerFactIR(source, call, analysis, make(map[ValueID]bool))
+	if !ok || !isAddressablePointerKind(pointerFact.Kind) ||
+		!pointerFact.Offset.IsNonNeg() ||
+		pointerFact.Extent < elementSize || pointerFact.AllocationExtent <= 0 ||
+		!pointerFact.Offset.MaxPlusLessEqual(elementSize, pointerFact.AllocationExtent) {
+		if prov := provenanceForValueIR(source, call, analysis); canReadProvenance(prov, elementSize) {
+			fact := pointerFactIR{
+				Kind:             pointerGlobalData,
+				Origin:           source.ID,
+				Offset:           mir.IntRange(prov.MinOff, prov.MaxOff),
+				Extent:           prov.MaxExtent - prov.MinOff,
+				AllocationExtent: prov.MaxExtent,
+				Alignment:        int(analysis.Sizes.Alignof(slice.Elem())),
+				ReadOnly:         prov.ReadOnly,
+			}
+			rememberPointerFactAfterIR(call, call.ID, fact, analysis)
+			return nil
+		}
+		return FormatError("unsafe.SliceData requires a live local backing pointer with a one-element bounds proof")
+	}
+	rememberPointerFactAfterIR(call, call.ID, pointerFact, analysis)
+	return nil
+}
+
+func validateUnsafeStringDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeStringDataCallIR(call.Call) {
+		return FormatError("unsafe.StringData has no supported declaration")
+	}
+	if len(call.Call.Args) != 1 {
+		return FormatError("unsafe.StringData has %d arguments; want 1", len(call.Call.Args))
+	}
+	fn := call.Block.Function
+	src := fn.Value(call.Call.Args[0])
+	if src == nil || !isStringType(src.Type) {
+		return FormatError("unsafe.StringData argument must be string")
+	}
+	maxLen, bounded := boundedStringLengthIR(src, analysis, make(map[*ValueIR]bool))
+	if !bounded || maxLen < 0 {
+		return FormatError("unsafe.StringData requires a bounded string")
+	}
+	if analysis != nil {
+		fact := pointerFactIR{
+			Kind:             pointerGlobalData,
+			Origin:           src.ID,
+			Offset:           exactRange(0),
+			Extent:           maxLen,
+			AllocationExtent: maxLen,
+			Alignment:        1,
+			ReadOnly:         true,
+		}
+		rememberPointerFactAfterIR(call, call.ID, fact, analysis)
+	}
+	return nil
+}
+
+func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	if call == nil || call.Block == nil || call.Block.Function == nil || !isUnsafeStringCallIR(call.Call) {
+		return FormatError("unsafe.String has no supported declaration")
+	}
+	if !isStringType(call.Type) {
+		return FormatError("unsafe.String result must be string")
+	}
+	fn := call.Block.Function
+	ptr := fn.Value(call.Call.Args[0])
+	length := fn.Value(call.Call.Args[1])
+	if ptr == nil || length == nil || !isInteger(length.Type) {
+		return FormatError("unsafe.String has invalid operands")
+	}
+	if ptr.Def != nil && ptr.Def.Operation == IROpCall && ptr.Def.Call != nil && isUnsafeSliceDataCallIR(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
+		src := fn.Value(ptr.Def.Call.Args[0])
+		if src == nil || !isByteSliceType(src.Type) {
+			return FormatError("unsafe.String requires a []byte slice backing")
+		}
+		if _, bounded := boundedByteSliceLengthIR(src, analysis, make(map[*ValueIR]bool)); !bounded || !byteSliceBackingIsProven(src, analysis) {
+			return FormatError("unsafe.String requires a proven, bounded slice backing")
+		}
+		return nil
+	}
+	prov := provenanceForValueIR(ptr, call, analysis)
+	if prov.Region == regionUnknown || prov.Region == regionNull {
+		return FormatError("unsafe.String requires a pointer with proven memory backing")
+	}
+	if state, ok := analysis.StateBeforeIR[call]; ok {
+		lenRange := rangeOfValueIR(fn, length.ID, state)
+		if !lenRange.IsNonNeg() || !lenRange.IsInt64() {
+			return FormatError("unsafe.String requires a non-negative bounded length")
+		}
+		if prov.Region != regionPacket && prov.MaxOff+lenRange.Max > prov.MaxExtent {
+			return FormatError("unsafe.String length exceeds pointer backing extent")
+		}
+	}
+	return nil
+}
+
+// PacketPlanIR is the canonical packet proof result. Its value and guard
+// identities belong to ModuleIR.
+type PacketPlanIR struct {
+	Views  map[ValueID]PacketView
+	Guards map[*InstructionIR]PacketGuard
+}
+
+func (plan PacketPlanIR) ViewIR(id ValueID) (PacketView, bool) {
+	view, ok := plan.Views[id]
+	return view, ok
+}
+
+func (plan PacketPlanIR) CoversIR(view PacketView, at *InstructionIR, size int64) bool {
+	return packetViewCoversIR(view, at, size, plan.Guards)
+}
+
+func packetGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, packets map[ValueID]PacketView) (PacketGuard, bool) {
+	if branch == nil || function == nil || branch.Operation != IROpIf || len(branch.Args) != 1 {
+		return PacketGuard{}, false
+	}
+	condition := function.Value(branch.Args[0])
+	if condition == nil || condition.Def == nil || condition.Def.Operation != IROpBinOp || len(condition.Def.Args) != 2 {
+		return PacketGuard{}, false
+	}
+	comparison := condition.Def
+	left, right, operator := comparison.Args[0], comparison.Args[1], comparison.Token
+	if value := function.Value(left); value != nil && value.IsConst() {
+		left, right, operator = right, left, reverseComparison(operator)
+	}
+	length := function.Value(left)
+	if length == nil || length.Def == nil || length.Def.Operation != IROpCall || length.Def.Call == nil ||
+		length.Def.Call.Builtin != "len" || len(length.Def.Call.Args) != 1 {
+		return PacketGuard{}, false
+	}
+	view, ok := packets[length.Def.Call.Args[0]]
+	n, constant := constantInt64IR(function, right)
+	if !ok || view.End >= 0 || !constant || n < 0 || n > 65535 {
+		return PacketGuard{}, false
+	}
+	guard := PacketGuard{Root: view.Root, Size: view.Start + n}
+	switch operator {
+	case token.GEQ:
+	case token.GTR:
+		guard.Size++
+	case token.LSS:
+		guard.Success = 1
+	case token.LEQ:
+		guard.Size++
+		guard.Success = 1
+	default:
+		return PacketGuard{}, false
+	}
+	return guard, guard.Size <= 65535
+}
+
+func packetLengthIsTotalForContext(kind ebpf.ProgramType) bool {
+	switch kind {
+	case ebpf.SocketFilter, ebpf.SkSKB, ebpf.SkReuseport, ebpf.SkMsg:
+		return true
+	default:
+		return false
+	}
+}
+
+func analysisHasDirectPacketAccessIR(a *functionAnalysis) bool {
+	if a == nil || a.IrFunction == nil {
+		return false
+	}
+	for _, block := range a.IrFunction.Blocks {
+		for _, inst := range block.Instructions {
+			switch inst.Operation {
+			case IROpIndexAddr, IROpUnOp, IROpStore:
+				if len(inst.Args) != 0 {
+					if _, ok := analysisPacketViewForIR(a, inst.Args[0]); ok {
+						return true
+					}
+				}
+			case IROpCall:
+				if inst.Call == nil {
+					continue
+				}
+				if inst.Call.Builtin == "copy" && len(inst.Call.Args) == 2 {
+					if _, ok := analysisPacketViewForIR(a, inst.Call.Args[0]); ok {
+						return true
+					}
+					if _, ok := analysisPacketViewForIR(a, inst.Call.Args[1]); ok {
+						return true
+					}
+				}
+				if _, ok := resolveBinaryEndianOperationIR(inst.Call.ExternalFunction()); ok && len(inst.Call.Args) > 1 {
+					if _, isPkt := analysisPacketViewForIR(a, inst.Call.Args[1]); isPkt {
+						return true
+					}
+				}
+				if inst.Call.StaticCallee != nil {
+					for i, argID := range inst.Call.Args {
+						if i < len(inst.Call.StaticCallee.Params) {
+							param := inst.Call.StaticCallee.Value(inst.Call.StaticCallee.Params[i])
+							if param != nil && a.PacketArgumentsIR[param] {
+								if _, isPkt := analysisPacketViewForIR(a, argID); isPkt {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func analysisPacketProofsIR(a *functionAnalysis, function *FunctionIR) PacketPlanIR {
+	if a == nil || function == nil {
+		return PacketPlanIR{Views: make(map[ValueID]PacketView), Guards: make(map[*InstructionIR]PacketGuard)}
+	}
+	plan := PacketPlanIR{Views: make(map[ValueID]PacketView), Guards: make(map[*InstructionIR]PacketGuard)}
+	for id, view := range a.PacketsIR {
+		plan.Views[id] = view
+	}
+	for branch, guard := range a.PacketGuardsIR {
+		plan.Guards[branch] = guard
+	}
+	return plan
+}
+
+// packetInvalidationsIR walks forward from each resize until a fresh execution
+// of the same Bytes instruction. This includes loop backedges and both sides
+// of an error check on the resize helper.
+func packetInvalidationsIR(root *InstructionIR, resizes []*InstructionIR) map[*InstructionIR]bool {
+	stale := make(map[*InstructionIR]bool)
+	var walk func(*BlockIR, int)
+	walk = func(block *BlockIR, start int) {
+		if block == nil {
+			return
+		}
+		for _, instruction := range block.Instructions[start:] {
+			if instruction == root || stale[instruction] {
+				return
+			}
+			stale[instruction] = true
+		}
+		for _, next := range block.Successors {
+			walk(next, 0)
+		}
+	}
+	for _, resize := range resizes {
+		if resize == nil || resize.Block == nil {
+			continue
+		}
+		for index, instruction := range resize.Block.Instructions {
+			if instruction == resize {
+				walk(resize.Block, index+1)
+				break
+			}
+		}
+	}
+	return stale
+}
+
+func packetViewCoversIR(view PacketView, at *InstructionIR, size int64, guards map[*InstructionIR]PacketGuard) bool {
+	if size < 0 || size > 65535 || at == nil || at.Block == nil {
+		return false
+	}
+	if view.End >= 0 {
+		return size <= view.End-view.Start
+	}
+	if size == 0 {
+		return true
+	}
+	for branch, guard := range guards {
+		if guard.Root != view.Root || guard.Size < view.Start+size || len(branch.Targets) != 2 {
+			continue
+		}
+		success := branch.Targets[guard.Success]
+		if success != nil && len(success.Predecessors) == 1 && success.Dominates(at.Block) {
+			return true
+		}
+	}
+	return false
+}
+
+func packetCallTargetIR(call *CallCommonIR) (packagePath, name string, signature *types.Signature) {
+	if call == nil {
+		return "", "", nil
+	}
+	if call.StaticCallee != nil {
+		return call.StaticCallee.PkgPath, call.StaticCallee.Name, call.StaticCallee.Signature
+	}
+	if call.StaticExt != nil {
+		return call.StaticExt.PkgPath, call.StaticExt.Name, call.StaticExt.Signature
+	}
+	return "", "", nil
+}
+
+func packetDataCallIR(call *CallCommonIR, path string) bool {
+	packagePath, name, signature := packetCallTargetIR(call)
+	if packagePath != path || name != "Bytes" || signature == nil || signature.Recv() == nil {
+		return false
+	}
+	return mir.PacketRegion(signature.Recv().Type(), path) != RegionUnknown
+}
+
+func effectKernelCallForCallIR(call *CallCommonIR, path string) (mir.KernelCallSpec, bool) {
+	packagePath, name, signature := packetCallTargetIR(call)
+	if packagePath != path || signature == nil || signature.Recv() == nil {
+		return mir.KernelCallSpec{}, false
+	}
+	receiver := types.Unalias(signature.Recv().Type())
+	if pointer, ok := receiver.(*types.Pointer); ok {
+		receiver = types.Unalias(pointer.Elem())
+	}
+	named, ok := receiver.(*types.Named)
+	if !ok || named.Obj() == nil {
+		return mir.KernelCallSpec{}, false
+	}
+	return lookupKernelCallSpecByGoName(named.Obj().Name(), name)
+}
+
+func unwrapEmbeddedContextArgIR(function *FunctionIR, value *ValueIR, packagePath string) *ValueIR {
+	_ = packagePath
+	for function != nil && value != nil {
+		if value.Def == nil || value.Def.Operation != IROpFieldAddr || len(value.Def.Args) == 0 {
+			return value
+		}
+		value = function.Value(value.Def.Args[0])
+	}
+	return value
+}
+
+// planPacketsIR is the compatibility adapter used by analysis owners that
+// still keep packet state on functionAnalysis. New IR owners can call
+// planPacketProofsIR directly and retain the returned IR keyed proof plan.
+func analysisPlanPacketsIR(a *functionAnalysis, function *FunctionIR, contract Contract, entry bool, fset *token.FileSet) error {
+	if function == nil {
+		return FormatError("packet planning requires a translated function")
+	}
+	localPackets := analysisPacketProofsIR(a, function).Views
+	packetArguments := make(map[ValueID]bool, len(a.PacketArgumentsIR))
+	for parameter := range a.PacketArgumentsIR {
+		if parameter != nil {
+			packetArguments[parameter.ID] = true
+		}
+	}
+	plan, err := planPacketProofsIR(a, function, localPackets, packetArguments, a.PackagePath, contract, entry, fset)
+	if err != nil {
+		return err
+	}
+	a.PacketsIR = make(map[ValueID]PacketView, len(plan.Views))
+	for id, view := range plan.Views {
+		a.PacketsIR[id] = PacketView{Root: view.Root, Region: view.Region, Start: view.Start, End: view.End}
+	}
+	a.PacketGuardsIR = make(map[*InstructionIR]PacketGuard, len(plan.Guards))
+	for branch, guard := range plan.Guards {
+		a.PacketGuardsIR[branch] = PacketGuard{Root: guard.Root, Size: guard.Size, Success: guard.Success}
+	}
+	return nil
+}
+
+// planPacketProofsIR is the canonical packet planning API. Inputs and the
+// returned views are keyed by translated function-local ValueID; guards use
+// translated InstructionIR identities.
+func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localPackets map[ValueID]PacketView, packetArguments map[ValueID]bool, packagePath string, contract Contract, entry bool, fset *token.FileSet) (PacketPlanIR, error) {
+	views := make(map[ValueID]PacketView, len(localPackets))
+	for id, view := range localPackets {
+		views[id] = view
+	}
+	plan := PacketPlanIR{Views: views, Guards: make(map[*InstructionIR]PacketGuard)}
+	localPackets = plan.Views
+	var resizes []*InstructionIR
+	for _, block := range function.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction.Operation != IROpCall || instruction.Call == nil {
+				continue
+			}
+			if descriptor, registered := effectKernelCallForCallIR(instruction.Call, packagePath); registered && descriptor.Flags&mir.CallInvalidatesPacket != 0 {
+				resizes = append(resizes, instruction)
+			}
+			if !packetDataCallIR(instruction.Call, packagePath) {
+				continue
+			}
+			call := instruction.Call
+			if !entry || len(function.Params) != 1 || len(call.Args) == 0 {
+				return PacketPlanIR{}, semanticError(fset, instruction.Position, rejectProof, "Bytes requires the original packet context")
+			}
+			argument := function.Value(call.Args[0])
+			receiver := unwrapEmbeddedContextArgIR(function, argument, packagePath)
+			if receiver == nil || receiver.ID != function.Params[0] {
+				return PacketPlanIR{}, semanticError(fset, instruction.Position, rejectProof, "Bytes requires the original packet context")
+			}
+			if contract.ContextClass != contextXDP && contract.ContextClass != contextSKB && contract.ContextClass != contextFlowDissector &&
+				contract.ContextClass != contextNetfilter && contract.ContextClass != contextReusePort && contract.ContextClass != contextSkMsg &&
+				contract.Kind != ebpf.CGroupSockopt {
+				return PacketPlanIR{}, semanticError(fset, instruction.Position, rejectTarget, "linear packet data is unavailable on this hook")
+			}
+			value := function.Value(instruction.ID)
+			if value == nil {
+				return PacketPlanIR{}, semanticError(fset, instruction.Position, rejectProof, "packet view has no source value identity")
+			}
+			view := PacketView{Root: value.ID, Region: mir.PacketRegion(argument.Type, packagePath), End: -1}
+			localPackets[value.ID] = view
+		}
+	}
+	if len(localPackets) == 0 {
+		return plan, nil
+	}
+	stale := make(map[ValueID]map[*InstructionIR]bool)
+	for _, view := range localPackets {
+		if root := function.Value(view.Root); root != nil && root.Def != nil && root.Def.Operation == IROpCall {
+			stale[view.Root] = packetInvalidationsIR(root.Def, resizes)
+		}
+	}
+	for _, block := range function.DomPreorder() {
+		for _, instruction := range block.Instructions {
+			reject := func(message string) error {
+				return semanticError(fset, instruction.Position, rejectProof, message)
+			}
+			if instruction.Operation == IROpIf && !packetLengthIsTotalForContext(contract.Kind) {
+				if guard, ok := packetGuardForFunctionIR(instruction, function, localPackets); ok {
+					if stale[guard.Root][instruction] {
+						return PacketPlanIR{}, reject("stale packet length after resize")
+					}
+					plan.Guards[instruction] = guard
+				}
+			}
+			for _, operandID := range instruction.Args {
+				if operandID == NoValue {
+					continue
+				}
+				view, ok := localPackets[operandID]
+				if !ok {
+					continue
+				}
+				if stale[view.Root][instruction] {
+					return PacketPlanIR{}, reject("stale packet view after resize; call Bytes again")
+				}
+				value := function.Value(operandID)
+				if contract.Kind == ebpf.SocketFilter {
+					if instruction.Operation == IROpCall && instruction.Call != nil && instruction.Call.Builtin == "len" &&
+						len(instruction.Call.Args) == 1 && instruction.Call.Args[0] == operandID && isByteSliceType(value.Type) {
+						continue
+					}
+					return PacketPlanIR{}, semanticError(fset, instruction.Position, rejectTarget,
+						"SocketFilter supports packet length checks but not packet byte access")
+				}
+				switch instruction.Operation {
+				case IROpSlice:
+					low := int64(0)
+					if len(instruction.Args) > 1 && instruction.Args[1] != NoValue {
+						low, ok = constantInt64IR(function, instruction.Args[1])
+					}
+					if !ok || len(instruction.Args) > 3 && instruction.Args[3] != NoValue || !plan.CoversIR(view, instruction, low) {
+						return PacketPlanIR{}, reject("packet slice requires proven constant bounds")
+					}
+					if len(instruction.Args) > 2 && instruction.Args[2] != NoValue {
+						high, known := constantInt64IR(function, instruction.Args[2])
+						if !known || high < low || !plan.CoversIR(view, instruction, high) {
+							return PacketPlanIR{}, reject("packet slice exceeds proven packet bounds")
+						}
+						view.End = view.Start + high
+					}
+					view.Start += low
+					if result := function.Value(instruction.ID); result != nil {
+						localPackets[result.ID] = view
+					}
+				case IROpIndexAddr:
+					if len(instruction.Args) < 2 {
+						return PacketPlanIR{}, reject("packet index exceeds proven packet bounds")
+					}
+					index, known := constantInt64IR(function, instruction.Args[1])
+					if !known || index < 0 || index >= 65535 || !plan.CoversIR(view, instruction, index+1) {
+						return PacketPlanIR{}, reject("packet index exceeds proven packet bounds")
+					}
+					view.Start += index
+					view.End = view.Start + 1
+					if result := function.Value(instruction.ID); result != nil {
+						localPackets[result.ID] = view
+					}
+				case IROpUnOp:
+					if instruction.Token != token.MUL || !isByteType(instruction.Type) {
+						return PacketPlanIR{}, reject("unsupported packet reference")
+					}
+				case IROpStore:
+					if len(instruction.Args) < 2 || instruction.Args[0] != operandID {
+						return PacketPlanIR{}, reject("packet view cannot escape into storage")
+					}
+					stored := function.Value(instruction.Args[1])
+					if stored == nil || !isByteType(stored.Type) {
+						return PacketPlanIR{}, reject("packet view cannot escape into storage")
+					}
+					if view.Region == regionPacketRO {
+						return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+					}
+				case IROpDefer:
+					call := instruction.Call
+					if call == nil {
+						return PacketPlanIR{}, reject("deferred packet write requires a proven byte range")
+					}
+					operation, supported := resolveBinaryEndianOperationIR(call.ExternalFunction())
+					if !supported || !operation.write || len(call.Args) != 3 || call.Args[1] != operandID || !plan.CoversIR(view, instruction, int64(operation.width)) {
+						return PacketPlanIR{}, reject("deferred packet write requires a proven byte range")
+					}
+					if view.Region != regionPacketRW {
+						return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+					}
+					if len(resizes) != 0 {
+						return PacketPlanIR{}, reject("deferred packet write may use a stale packet after resize")
+					}
+				case IROpCall:
+					call := instruction.Call
+					if call == nil {
+						return PacketPlanIR{}, reject("packet view cannot grow or escape through this call")
+					}
+					if call.Builtin == "len" && len(call.Args) == 1 && call.Args[0] == operandID && isByteSliceType(value.Type) {
+						continue
+					}
+					if call.Builtin == "copy" && len(call.Args) == 2 && isByteSliceType(value.Type) {
+						dstID, srcID := call.Args[0], call.Args[1]
+						_, dstIsPkt := localPackets[dstID]
+						_, srcIsPkt := localPackets[srcID]
+						if dstIsPkt && srcIsPkt {
+							return PacketPlanIR{}, reject("packet view cannot grow or escape through this call")
+						}
+						if operandID == dstID && view.Region != regionPacketRW {
+							return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+						}
+						otherID := srcID
+						if operandID == srcID {
+							otherID = dstID
+						}
+						other := function.Value(otherID)
+						if other == nil || !isByteSliceType(other.Type) || analysis == nil {
+							return PacketPlanIR{}, reject("packet view cannot grow or escape through this call")
+						}
+						otherLayout, ok := copySliceLayoutOfIR(other, analysis, analysis.Sizes)
+						if !ok || !isByteType(otherLayout.Element) || otherLayout.DynamicStart || !otherLayout.Length.IsExact() {
+							return PacketPlanIR{}, reject("packet view cannot grow or escape through this call")
+						}
+						need := otherLayout.Length.Min
+						if view.End >= 0 {
+							if pktLen := view.End - view.Start; pktLen < need {
+								need = pktLen
+							}
+						}
+						if need < 0 || !plan.CoversIR(view, instruction, need) {
+							return PacketPlanIR{}, reject("built-in copy exceeds proven packet bounds")
+						}
+						continue
+					}
+					operation, binaryOperation := resolveBinaryEndianOperationIR(call.ExternalFunction())
+					if binaryOperation && len(call.Args) > 1 && call.Args[1] == operandID {
+						if operation.write && view.Region == regionPacketRO {
+							return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+						}
+						if !plan.CoversIR(view, instruction, int64(operation.width)) {
+							return PacketPlanIR{}, reject("binary operation exceeds proven packet bounds")
+						}
+						continue
+					}
+					if call.StaticCallee != nil {
+						allowed := false
+						for index, argument := range call.Args {
+							if argument != operandID || index >= len(call.StaticCallee.Params) {
+								continue
+							}
+							parameter := call.StaticCallee.Value(call.StaticCallee.Params[index])
+							if packetArguments[parameter.ID] {
+								allowed = true
+							}
+						}
+						if allowed {
+							continue
+						}
+					}
+					return PacketPlanIR{}, reject("packet view cannot grow or escape through this call")
+				default:
+					return PacketPlanIR{}, reject("packet view cannot escape or merge with another value")
+				}
+			}
+		}
+	}
+	plan.Views = localPackets
+	return plan, nil
+}
+
+func analysisPacketViewForIR(a *functionAnalysis, id ValueID) (PacketView, bool) {
+	if a == nil || a.IrFunction == nil {
+		return PacketView{}, false
+	}
+	return analysisPacketProofsIR(a, a.IrFunction).ViewIR(id)
+}
+
+func analysisPacketGuardForInstructionIR(a *functionAnalysis, branch *InstructionIR) (PacketGuard, bool) {
+	if a == nil || a.IrFunction == nil || branch == nil {
+		return PacketGuard{}, false
+	}
+	return packetGuardForFunctionIR(branch, a.IrFunction, analysisPacketProofsIR(a, a.IrFunction).Views)
+}
+
+func analysisPacketInstructionIR(a *functionAnalysis, instruction *InstructionIR) bool {
+	if instruction == nil {
+		return false
+	}
+	switch instruction.Operation {
+	case IROpIf:
+		_, ok := analysisPacketGuardForInstructionIR(a, instruction)
+		return ok
+	case IROpStore:
+		if len(instruction.Args) != 0 {
+			_, ok := analysisPacketViewForIR(a, instruction.Args[0])
+			return ok
+		}
+	case IROpUnOp:
+		if len(instruction.Args) != 0 {
+			_, ok := analysisPacketViewForIR(a, instruction.Args[0])
+			return ok
+		}
+	case IROpCall:
+		if _, ok := analysisPacketViewForIR(a, instruction.ID); ok {
+			return true
+		}
+		if instruction.Call != nil && instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
+			_, ok := analysisPacketViewForIR(a, instruction.Call.Args[0])
+			return ok
+		}
+	}
+	_, ok := analysisPacketViewForIR(a, instruction.ID)
+	return ok
+}
+
+func analysisFusedPacketCheckIR(a *functionAnalysis, id ValueID) bool {
+	if a == nil || a.IrFunction == nil {
+		return false
+	}
+	value := a.IrFunction.Value(id)
+	if value == nil || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil ||
+		value.Def.Call.Builtin != "len" || len(value.Def.Call.Args) != 1 || len(value.Users) != 1 {
+		return false
+	}
+	if _, packetView := analysisPacketViewForIR(a, value.Def.Call.Args[0]); !packetView {
+		return false
+	}
+	branch := value.Users[0]
+	if branch.Operation != IROpIf {
+		return false
+	}
+	_, ok := analysisPacketGuardForInstructionIR(a, branch)
+	return ok
+}
+
+type PacketParameterPlanIR struct {
+	Parameter *ValueIR
+	Arguments []*ValueIR
+	Region    RegionKind
+}
+
+func specializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) ([]PacketParameterPlanIR, error) {
+	modes := make(map[*ValueIR]RegionKind)
+	args := make(map[*ValueIR][]*ValueIR)
+	for _, function := range functions {
+		if function == nil {
+			continue
+		}
+		for _, block := range function.Blocks {
+			for _, instruction := range block.Instructions {
+				if instruction.Operation != IROpCall || instruction.Call == nil {
+					continue
+				}
+				call := instruction.Call
+				if packetDataCallIR(call, path) {
+					if instructionValue := function.Value(instruction.ID); instructionValue != nil && len(call.Args) != 0 {
+						argument := function.Value(call.Args[0])
+						if argument != nil {
+							modes[instructionValue] = mir.PacketRegion(argument.Type, path)
+						}
+					}
+					continue
+				}
+				callee := call.StaticCallee
+				if callee == nil || analyses[callee] == nil {
+					continue
+				}
+				for index, parameterID := range callee.Params {
+					if index >= len(call.Args) {
+						continue
+					}
+					parameter, argument := callee.Value(parameterID), function.Value(call.Args[index])
+					if parameter != nil && argument != nil && isByteSliceType(parameter.Type) {
+						args[parameter] = append(args[parameter], argument)
+					}
+				}
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, function := range functions {
+			if function == nil {
+				continue
+			}
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instructions {
+					if instruction.Operation != IROpSlice || len(instruction.Args) == 0 {
+						continue
+					}
+					dst := function.Value(instruction.ID)
+					base := function.Value(instruction.Args[0])
+					if dst == nil || base == nil || !isByteSliceType(dst.Type) {
+						continue
+					}
+					if _, ok := modes[dst]; ok {
+						continue
+					}
+					if mode, ok := modes[base]; ok {
+						modes[dst] = mode
+						changed = true
+					}
+				}
+			}
+		}
+		for param, values := range args {
+			if _, ok := modes[param]; ok {
+				continue
+			}
+			for _, v := range values {
+				if mode, ok := modes[v]; ok {
+					modes[param] = mode
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	var plans []PacketParameterPlanIR
+	for param, values := range args {
+		mode, ok := modes[param]
+		if !ok {
+			continue
+		}
+		for _, value := range values {
+			if valueMode, ok := modes[value]; !ok || valueMode != mode {
+				if param.Function != nil {
+					return nil, goMapSemanticErrorIR(param.Function, param.Pos, rejectProof, "packet parameter requires a common packet region at every call")
+				}
+				return nil, FormatError("packet parameter requires a common packet region at every call")
+			}
+		}
+		if param.Function == nil || analyses[param.Function] == nil {
+			continue
+		}
+		plans = append(plans, PacketParameterPlanIR{Parameter: param, Arguments: values, Region: mode})
+	}
+	for _, plan := range plans {
+		callee := analyses[plan.Parameter.Function]
+		if callee == nil {
+			continue
+		}
+		if callee.PacketsIR == nil {
+			callee.PacketsIR = make(map[ValueID]PacketView)
+		}
+		callee.PacketsIR[plan.Parameter.ID] = PacketView{
+			Root: plan.Parameter.ID, Region: plan.Region, End: -1,
+		}
+		for _, argument := range plan.Arguments {
+			if argument == nil || argument.Function == nil {
+				continue
+			}
+			caller := analyses[argument.Function]
+			if caller == nil {
+				continue
+			}
+			if caller.PacketArgumentsIR == nil {
+				caller.PacketArgumentsIR = make(map[*ValueIR]bool)
+			}
+			caller.PacketArgumentsIR[plan.Parameter] = true
+		}
+	}
+	return plans, nil
+}
+
+func PlanKernelFieldAccessIR(address *InstructionIR, projection *kernelProjection, packagePath string) (KernelFieldAccess, error) {
+	return planKernelFieldAccessIR(address, projection, packagePath)
+}
+func IsCommMethodCallIR(call *CallCommonIR, packagePath string) bool {
+	return isCommMethodCallIR(call, packagePath)
+}
+func XDPFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
+	return xdpFragmentReadAtCallIR(function, call)
+}
+func IsUnsafeFunctionIR(function *ExternalFunc) bool { return isUnsafeFunctionIR(function) }
+func IsUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool {
+	return isUnsafeNoEscapeFunctionIR(function)
+}
+func IsUnsafeSliceFunctionIR(function *ExternalFunc) bool { return isUnsafeSliceFunctionIR(function) }
+func IsUnsafeSliceDataFunctionIR(function *ExternalFunc) bool {
+	return isUnsafeSliceDataFunctionIR(function)
+}
+func IsUnsafeStringFunctionIR(function *ExternalFunc) bool { return isUnsafeStringFunctionIR(function) }
+func IsUnsafeStringDataFunctionIR(function *ExternalFunc) bool {
+	return isUnsafeStringDataFunctionIR(function)
+}
+func IsUnsafeStringCallIR(call *CallCommonIR) bool     { return isUnsafeStringCallIR(call) }
+func IsUnsafeStringDataCallIR(call *CallCommonIR) bool { return isUnsafeStringDataCallIR(call) }
+func AllUsersAreUnsafeStringIR(call *InstructionIR) bool {
+	return allUsersAreUnsafeStringIR(call)
+}
+func IsUnsafeSizeAlignOffsetCallIR(call *CallCommonIR) (string, bool) {
+	return isUnsafeSizeAlignOffsetCallIR(call)
+}
+func EvalUnsafeSizeAlignOffsetIR(call *InstructionIR, sizes types.Sizes) (int64, bool) {
+	return evalUnsafeSizeAlignOffsetIR(call, sizes)
+}
+func IsUnsafePointerType(typ types.Type) bool { return isUnsafePointerType(typ) }
+func ValidateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
+	return validateUnsafeAddCallIR(call, analysis)
+}
+func UnsafeAddPointerFactIR(call *InstructionIR, analysis *functionAnalysis) (pointerFactIR, bool) {
+	return unsafeAddPointerFactIR(call, analysis)
+}
+func ValidateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return validateUnsafeSliceCallIR(call, analysis)
+}
+func UnsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, pointerFactIR, bool) {
+	return unsafeSliceProofIR(call, analysis)
+}
+func ValidateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return validateUnsafeSliceDataCallIR(call, analysis)
+}
+func ValidateUnsafeStringDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return validateUnsafeStringDataCallIR(call, analysis)
+}
+func ValidateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis) error {
+	return validateUnsafeStringCallIR(call, analysis)
+}
+func PacketGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, packets map[ValueID]PacketView) (PacketGuard, bool) {
+	return packetGuardForFunctionIR(branch, function, packets)
+}
+func PacketLengthIsTotalForContext(kind ebpf.ProgramType) bool {
+	return packetLengthIsTotalForContext(kind)
+}
+func AnalysisHasDirectPacketAccessIR(a *functionAnalysis) bool {
+	return analysisHasDirectPacketAccessIR(a)
+}
+func AnalysisPacketProofsIR(a *functionAnalysis, function *FunctionIR) PacketPlanIR {
+	return analysisPacketProofsIR(a, function)
+}
+func PacketDataCallIR(call *CallCommonIR, path string) bool {
+	return packetDataCallIR(call, path)
+}
+func UnwrapEmbeddedContextArgIR(function *FunctionIR, value *ValueIR, packagePath string) *ValueIR {
+	return unwrapEmbeddedContextArgIR(function, value, packagePath)
+}
+func AnalysisPlanPacketsIR(a *functionAnalysis, function *FunctionIR, contract Contract, entry bool, fset *token.FileSet) error {
+	return analysisPlanPacketsIR(a, function, contract, entry, fset)
+}
+func AnalysisPacketViewForIR(a *functionAnalysis, id ValueID) (PacketView, bool) {
+	return analysisPacketViewForIR(a, id)
+}
+func AnalysisPacketGuardForInstructionIR(a *functionAnalysis, branch *InstructionIR) (PacketGuard, bool) {
+	return analysisPacketGuardForInstructionIR(a, branch)
+}
+func AnalysisPacketInstructionIR(a *functionAnalysis, instruction *InstructionIR) bool {
+	return analysisPacketInstructionIR(a, instruction)
+}
+func AnalysisFusedPacketCheckIR(a *functionAnalysis, id ValueID) bool {
+	return analysisFusedPacketCheckIR(a, id)
+}
+func SpecializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) ([]PacketParameterPlanIR, error) {
+	return specializePacketParametersIR(functions, analyses, path)
+}
+
+func planPacketsIR(analysis *functionAnalysis, function *FunctionIR, contract Contract, isEntry bool, fset *token.FileSet) error {
+	return analysisPlanPacketsIR(analysis, function, contract, isEntry, fset)
+}
+func packetViewForIR(analysis *functionAnalysis, id ValueID) (PacketView, bool) {
+	return analysisPacketViewForIR(analysis, id)
+}
+func packetInstructionIR(analysis *functionAnalysis, instruction *InstructionIR) bool {
+	return analysisPacketInstructionIR(analysis, instruction)
+}
+
+// --- Slice, pointer, provenance, and string analysis (moved from internal/bpf/mem.go & builtin.go) ---
+
+func sliceFeedsStringConversionIR(value *ValueIR) bool {
+	if value == nil || value.Function == nil {
+		return false
+	}
+	for _, user := range value.Users {
+		if user != nil && user.Operation == IROpConvert && len(user.Args) == 1 && user.Args[0] == value.ID && isStringType(user.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+type staticSliceLayoutResult struct {
+	layout StaticSliceLayout
+	ok     bool
+}
+
+type int64BoolResult struct {
+	val int64
+	ok  bool
+}
+
+type pointerFactResult struct {
+	fact pointerFactIR
+	ok   bool
+}
+
+type dynamicSliceProofResult struct {
+	proof dynamicSliceProofIR
+	ok    bool
+}
+
+func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (StaticSliceLayout, bool) {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return staticSliceLayoutOfMemoIR(function, value, visiting, make(map[ValueID]staticSliceLayoutResult))
+}
+
+func staticSliceLayoutOfMemoIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]staticSliceLayoutResult) (StaticSliceLayout, bool) {
+	if function == nil || value == nil {
+		return StaticSliceLayout{}, false
+	}
+	if res, ok := memo[value.ID]; ok {
+		return res.layout, res.ok
+	}
+	if visiting[value.ID] {
+		return StaticSliceLayout{}, false
+	}
+	visiting[value.ID] = true
+	layout, ok := evalStaticSliceLayoutOfIR(function, value, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = staticSliceLayoutResult{layout: layout, ok: ok}
+	return layout, ok
+}
+
+func evalStaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]staticSliceLayoutResult) (StaticSliceLayout, bool) {
+	switch {
+	case value.Def != nil && value.Def.Operation == IROpAlloc:
+		pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
+		if !ok {
+			return StaticSliceLayout{}, false
+		}
+		array, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Array)
+		if !ok || !isMemoryType(array.Elem()) {
+			return StaticSliceLayout{}, false
+		}
+		return StaticSliceLayout{Backing: value.ID, Element: array.Elem(), Length: array.Len(), Capacity: array.Len()}, true
+	case value.Def != nil && value.Def.Operation == IROpMakeSlice && len(value.Def.Args) >= 2:
+		slice, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+		if !ok || !isMemoryType(slice.Elem()) {
+			return StaticSliceLayout{}, false
+		}
+		length, lengthOK := constantInt64ValueIR(function.Value(value.Def.Args[0]))
+		capacity, capacityOK := constantInt64ValueIR(function.Value(value.Def.Args[1]))
+		if !lengthOK || !capacityOK || length < 0 || capacity < length {
+			return StaticSliceLayout{}, false
+		}
+		return StaticSliceLayout{
+			Backing: value.ID, Element: slice.Elem(), Length: length, Capacity: capacity,
+		}, true
+	case value.Def != nil && value.Def.Operation == IROpSlice && len(value.Def.Args) >= 4:
+		base := function.Value(value.Def.Args[0])
+		layout, ok := staticSliceLayoutOfMemoIR(function, base, visiting, memo)
+		if !ok {
+			return StaticSliceLayout{}, false
+		}
+		sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+		if !ok || !types.Identical(types.Unalias(sliceType.Elem()), types.Unalias(layout.Element)) {
+			return StaticSliceLayout{}, false
+		}
+		low, high, maximum := int64(0), layout.Length, layout.Capacity
+		if value.Def.Args[1] != NoValue {
+			var constant bool
+			low, constant = constantInt64IR(function, value.Def.Args[1])
+			if !constant {
+				return StaticSliceLayout{}, false
+			}
+		}
+		if value.Def.Args[2] != NoValue {
+			var constant bool
+			high, constant = constantInt64IR(function, value.Def.Args[2])
+			if !constant {
+				return StaticSliceLayout{}, false
+			}
+		}
+		if value.Def.Args[3] != NoValue {
+			var constant bool
+			maximum, constant = constantInt64IR(function, value.Def.Args[3])
+			if !constant {
+				return StaticSliceLayout{}, false
+			}
+		}
+		if low < 0 || low > high || high > maximum || maximum > layout.Capacity {
+			return StaticSliceLayout{}, false
+		}
+		layout.Offset += low
+		layout.Length = high - low
+		layout.Capacity = maximum - low
+		return layout, true
+	case value.Def != nil && value.Def.Operation == IROpCall && value.Def.Call != nil &&
+		value.Def.Call.Builtin == "append":
+		// Keep append results in the same fixed-backing proof domain as their
+		// inputs. This is needed by later len/cap, copy, clear, and index
+		// operations even though the append instruction itself has its own
+		// lowering path.
+		appended, ok := staticAppendLayoutForLowerIR(function, value.Def)
+		if !ok {
+			return StaticSliceLayout{}, false
+		}
+		return appended.Result, true
+	case value.Def != nil && value.Def.Operation == IROpConvert && len(value.Def.Args) == 1:
+		source := function.Value(value.Def.Args[0])
+		if source == nil || !isStringType(source.Type) {
+			return StaticSliceLayout{}, false
+		}
+		sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+		if !ok || !isByteType(sliceType.Elem()) {
+			return StaticSliceLayout{}, false
+		}
+		length, ok := exactStringLength(source)
+		if !ok {
+			return StaticSliceLayout{}, false
+		}
+		return StaticSliceLayout{Backing: value.ID, Element: sliceType.Elem(), Length: length, Capacity: length}, true
+	}
+	return StaticSliceLayout{}, false
+}
+
+// ensureDynamicSliceBoundsIR returns a fixed-backing proof for a dynamic slice
+// operation. The analysis pass normally records these proofs while walking
+// instructions. Reconstructing the same proof from its saved flow state keeps
+// later semantic and lowering queries useful when a proof was not copied into
+// the side table, without weakening the backing or bounds requirements.
+func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	return ensureDynamicSliceBoundsMemoIR(instruction, analysis, make(map[ValueID]bool), make(map[ValueID]dynamicSliceProofResult))
+}
+
+func ensureDynamicSliceBoundsMemoIR(instruction *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
+	if instruction == nil || analysis == nil || instruction.Block == nil || instruction.Block.Function == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	if proof, ok := analysis.DynamicSliceBoundsIR[instruction]; ok {
+		return proof, true
+	}
+	if instruction.Operation != IROpSlice {
+		return dynamicSliceProofIR{}, false
+	}
+	function := instruction.Block.Function
+	state, ok := analysis.StateBeforeIR[instruction]
+	if !ok || len(instruction.Args) < 4 {
+		return dynamicSliceProofIR{}, false
+	}
+	baseValue := function.Value(instruction.Args[0])
+	if baseValue == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	base, ok := fixedBackingSliceProofMemoIR(baseValue, analysis, state, visiting, memo)
+	if !ok || !base.Length.Valid || !base.Capacity.Valid {
+		return dynamicSliceProofIR{}, false
+	}
+	low := exactRange(0)
+	high := base.Length
+	maximum := base.Capacity
+	if instruction.Args[1] != NoValue {
+		low = rangeOfValueIR(function, instruction.Args[1], state)
+	}
+	if instruction.Args[2] != NoValue {
+		high = rangeOfValueIR(function, instruction.Args[2], state)
+	}
+	if instruction.Args[3] != NoValue {
+		maximum = rangeOfValueIR(function, instruction.Args[3], state)
+	}
+	if !validSliceBoundsIR(function, state, instruction.Args[0], instruction.Args[1], instruction.Args[2], instruction.Args[3], low, high, maximum, base) {
+		return dynamicSliceProofIR{}, false
+	}
+	element := base.Element
+	if element == nil {
+		sliceType, slice := types.Unalias(instruction.Type).Underlying().(*types.Slice)
+		if !slice {
+			return dynamicSliceProofIR{}, false
+		}
+		element = sliceType.Elem()
+	}
+	stride := analysis.Sizes.Sizeof(element)
+	if stride <= 0 {
+		return dynamicSliceProofIR{}, false
+	}
+	length := orderedDifferenceRangeIR(high, low)
+	capacity := orderedDifferenceRangeIR(maximum, low)
+	if !length.IsNonNeg() || !capacity.IsNonNeg() || !capacity.IsInt64() ||
+		capacity.Max > base.CapacityUpper {
+		return dynamicSliceProofIR{}, false
+	}
+	start := addExactRanges(base.StartOffset, low)
+	proof := dynamicSliceProofIR{
+		Backing: base.Backing, Element: element, Low: low, Length: length,
+		Capacity: capacity, CapacityUpper: base.CapacityUpper, StartOffset: start,
+		BackingEnd: copyRange(base.BackingEnd),
+	}
+	analysis.DynamicSliceBoundsIR[instruction] = proof
+	return proof, true
+}
+
+func fixedBackingSliceProofMemoIR(value *ValueIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
+	if value == nil || value.Function == nil || analysis == nil || analysis.Sizes == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	if _, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
+		return dynamicSliceProofForValueMemoIR(value, analysis, visiting, memo)
+	}
+	var array *types.Array
+	switch typ := types.Unalias(value.Type).Underlying().(type) {
+	case *types.Array:
+		array = typ
+	case *types.Pointer:
+		array, _ = types.Unalias(typ.Elem()).Underlying().(*types.Array)
+	}
+	if array == nil || !isMemoryType(array.Elem()) || array.Len() < 0 {
+		return dynamicSliceProofIR{}, false
+	}
+	if pointer, found := state.Pointers[value.ID]; !found || pointer.Kind != pointerStack ||
+		pointer.Invalidated || pointer.AllocationExtent < analysis.Sizes.Sizeof(array) {
+		return dynamicSliceProofIR{}, false
+	}
+	length := exactRange(array.Len())
+	return dynamicSliceProofIR{
+		Backing: value.ID, Element: array.Elem(), Low: exactRange(0),
+		Length: length, Capacity: length, CapacityUpper: array.Len(),
+		StartOffset: exactRange(0), BackingEnd: length,
+	}, true
+}
+
+func validSliceBoundsIR(function *FunctionIR, state flowStateIR, baseID, lowID, highID, maximumID ValueID,
+	low, high, maximum integerRange, base dynamicSliceProofIR) bool {
+	if function == nil || !low.IsNonNeg() || !high.IsNonNeg() || !maximum.IsNonNeg() {
+		return false
+	}
+	if !rangeLessEqualIR(low, high) && !orderedValueLessEqualIR(state, lowID, highID) {
+		return false
+	}
+	if highID != NoValue && !rangeLessEqualIR(high, base.Length) &&
+		!orderedValueLessEqualIR(state, highID, sliceDescriptorValueIR(function, baseID, "len")) {
+		return false
+	}
+	if highID != NoValue && maximumID != NoValue && highID != maximumID && !rangeLessEqualIR(high, maximum) &&
+		!orderedValueLessEqualIR(state, highID, maximumID) {
+		return false
+	}
+	if maximumID != NoValue && !rangeLessEqualIR(maximum, base.Capacity) &&
+		!orderedValueLessEqualIR(state, maximumID, sliceDescriptorValueIR(function, baseID, "cap")) {
+		// Rule B5: 3-index subslice s[lo:hi:hi] where high <= len(s) implies
+		// max == high <= len(s) <= cap(s).
+		if !(highID == maximumID && (rangeLessEqualIR(high, base.Length) || orderedValueLessEqualIR(state, highID, sliceDescriptorValueIR(function, baseID, "len")))) {
+			return false
+		}
+	}
+	return true
+}
+
+func sliceDescriptorValueIR(function *FunctionIR, sliceID ValueID, builtin string) ValueID {
+	if function == nil || sliceID == NoValue || builtin != "len" && builtin != "cap" {
+		return NoValue
+	}
+	slice := function.Value(sliceID)
+	if slice == nil {
+		return NoValue
+	}
+	if slice.Def != nil {
+		switch slice.Def.Operation {
+		case IROpMakeSlice:
+			if builtin == "len" && len(slice.Def.Args) > 0 {
+				return slice.Def.Args[0]
+			}
+			if builtin == "cap" && len(slice.Def.Args) > 1 {
+				return slice.Def.Args[1]
+			}
+		case IROpSlice:
+			if builtin == "len" && len(slice.Def.Args) > 2 && slice.Def.Args[2] != NoValue && slice.Def.Args[1] == NoValue {
+				return slice.Def.Args[2]
+			}
+			if builtin == "cap" && len(slice.Def.Args) > 3 && slice.Def.Args[3] != NoValue && slice.Def.Args[1] == NoValue {
+				return slice.Def.Args[3]
+			}
+		}
+	}
+	for _, candidate := range function.Values {
+		if candidate == nil || candidate.Def == nil || candidate.Def.Operation != IROpCall || candidate.Def.Call == nil ||
+			candidate.Def.Call.Builtin != builtin || len(candidate.Def.Call.Args) != 1 || candidate.Def.Call.Args[0] != sliceID {
+			continue
+		}
+		return candidate.ID
+	}
+	return NoValue
+}
+
+func rangeLessEqualIR(left, right integerRange) bool {
+	return left.Valid && right.Valid && left.CmpMaxToMin(right) <= 0
+}
+
+func orderedValueLessEqualIR(state flowStateIR, left, right ValueID) bool {
+	return left != NoValue && right != NoValue && (left == right || state.Orders[valueOrderIR{Left: left, Right: right}])
+}
+
+func orderedDifferenceRangeIR(high, low integerRange) integerRange {
+	diff := mir.SubExactRanges(high, low)
+	if !diff.Valid {
+		return integerRange{}
+	}
+	if diff.Min < 0 {
+		diff.Min = 0
+	}
+	return diff
+}
+
+func dynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	if value == nil || value.Function == nil || value.Def == nil || value.Def.Operation != IROpMakeSlice ||
+		analysis == nil || analysis.Sizes == nil || len(value.Def.Args) < 2 {
+		return dynamicSliceProofIR{}, false
+	}
+	sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+	if !ok || !isScratchpadSliceElementType(sliceType.Elem()) {
+		return dynamicSliceProofIR{}, false
+	}
+	capacityUpper, bounded := analysis.MakeSliceBoundsIR[value.Def]
+	if !bounded || capacityUpper < 0 {
+		return dynamicSliceProofIR{}, false
+	}
+	state, ok := analysis.StateBeforeIR[value.Def]
+	if !ok {
+		return dynamicSliceProofIR{}, false
+	}
+	capID := value.Def.Args[1]
+	if capID == NoValue {
+		capID = value.Def.Args[0]
+	}
+	length := rangeOfValueIR(value.Function, value.Def.Args[0], state)
+	capacity := rangeOfValueIR(value.Function, capID, state)
+	stride := analysis.Sizes.Sizeof(sliceType.Elem())
+	if stride <= 0 {
+		if isStringType(sliceType.Elem()) {
+			stride = 16
+		} else if isByteSliceType(sliceType.Elem()) {
+			stride = 24
+		}
+	}
+	if (!capacity.IsInt64() || capacity.Max > capacityUpper) && capacityUpper >= 0 {
+		// When makeSliceBoundsIR was proven via affine/summary/capped capacity bound,
+		// tighten the capacity range upper bound to capacityUpper while keeping
+		// non-negativity checks intact.
+		if cMin, ok := capacity.MinInt64(); ok && cMin >= 0 {
+			capacity = mir.IntRange(cMin, capacityUpper)
+		}
+	}
+	if lMin, ok := length.MinInt64(); ok && lMin >= 0 && (!length.IsInt64() || length.Max > capacityUpper) {
+		if value.Def.Args[0] == capID || orderedValueLessEqualIR(state, value.Def.Args[0], capID) {
+			length = mir.IntRange(lMin, capacityUpper)
+		}
+	}
+	lenLECap := value.Def.Args[0] == capID || (length.Valid && capacity.Valid && length.CmpMaxToMin(capacity) <= 0) || orderedValueLessEqualIR(state, value.Def.Args[0], capID)
+	if !length.IsNonNeg() || !length.IsInt64() || !capacity.IsNonNeg() || !capacity.IsInt64() ||
+		capacity.Max > capacityUpper ||
+		!lenLECap ||
+		stride < 0 || stride > 0 && capacityUpper > maxScratchpadValueSize/stride {
+		return dynamicSliceProofIR{}, false
+	}
+	zero := exactRange(0)
+	proof := dynamicSliceProofIR{
+		Backing: value.ID, Element: sliceType.Elem(), Low: zero,
+		Length: length, Capacity: capacity, CapacityUpper: capacityUpper,
+		StartOffset: zero, BackingEnd: capacity,
+	}
+	refreshSliceIndexProofsIR(value, proof, analysis)
+	return proof, true
+}
+
+func staticSequenceLengthIR(function *FunctionIR, value *ValueIR, builtin string) (int64, bool) {
+	if function == nil || value == nil || builtin != "len" && builtin != "cap" {
+		return 0, false
+	}
+	if value.IsNil() {
+		if _, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice); isSlice {
+			return 0, true
+		}
+	}
+	if layout, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); ok {
+		if builtin == "len" {
+			return layout.Length, true
+		}
+		return layout.Capacity, true
+	}
+	typ := types.Unalias(value.Type).Underlying()
+	if basic, ok := typ.(*types.Basic); ok && basic.Kind() == types.String && builtin == "len" && value.IsConst() && value.Const != nil && value.Const.Kind() == constant.String {
+		return int64(len(constant.StringVal(value.Const))), true
+	}
+	if array, ok := typ.(*types.Array); ok {
+		return array.Len(), true
+	}
+	if pointer, ok := typ.(*types.Pointer); ok {
+		if array, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Array); ok {
+			return array.Len(), true
+		}
+	}
+	return 0, false
+}
+
+type StaticAppendLayoutIR struct {
+	Base       StaticSliceLayout
+	Result     StaticSliceLayout
+	FromSlice  bool
+	Source     StaticSliceLayout
+	Values     []ValueID
+	AppendSize int64
+}
+
+func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (StaticAppendLayoutIR, bool) {
+	if function == nil || call == nil || call.Call == nil || call.Call.Builtin != "append" || len(call.Call.Args) == 0 {
+		return StaticAppendLayoutIR{}, false
+	}
+	base, ok := staticSliceLayoutOfIR(function, function.Value(call.Call.Args[0]), make(map[ValueID]bool))
+	if !ok || (!isScalar(base.Element) && !isDescriptorSliceElement(base.Element)) {
+		return StaticAppendLayoutIR{}, false
+	}
+	appended := StaticAppendLayoutIR{Base: base, Result: base}
+	if len(call.Call.Args) == 1 {
+		return appended, true
+	}
+	if len(call.Call.Args) == 2 {
+		value := function.Value(call.Call.Args[1])
+		if value == nil {
+			return StaticAppendLayoutIR{}, false
+		}
+		if sourceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
+			source, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool))
+			if !ok || !types.Identical(types.Unalias(sourceType.Elem()), types.Unalias(base.Element)) {
+				return StaticAppendLayoutIR{}, false
+			}
+			appended.FromSlice = true
+			appended.Source = source
+			appended.AppendSize = source.Length
+		} else {
+			appended.Values = append(appended.Values, call.Call.Args[1])
+			appended.AppendSize = 1
+		}
+	} else {
+		appended.Values = append(appended.Values, call.Call.Args[1:]...)
+		appended.AppendSize = int64(len(appended.Values))
+	}
+	for _, id := range appended.Values {
+		value := function.Value(id)
+		if value == nil || !types.AssignableTo(value.Type, base.Element) {
+			return StaticAppendLayoutIR{}, false
+		}
+	}
+	if appended.AppendSize < 0 || base.Length > base.Capacity-appended.AppendSize {
+		return StaticAppendLayoutIR{}, false
+	}
+	appended.Result.Length += appended.AppendSize
+	return appended, true
+}
+
+func boundedStringValueIR(value *ValueIR, analysis *functionAnalysis) bool {
+	_, ok := boundedStringLengthIR(value, analysis, make(map[*ValueIR]bool))
+	return ok
+}
+
+type LocalSliceMemoryLayoutIR struct {
+	Backing        ValueID
+	Element        types.Type
+	StartOffset    int64
+	StartRange     integerRange
+	Length         integerRange
+	Maximum        int64
+	BackingMaximum int64
+	DynamicStart   bool
+}
+
+func dynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	proof, ok := dynamicSliceProofForValueSeenIR(value, analysis, make(map[ValueID]bool))
+	if ok {
+		// An append result is a slice value just like make and reslice results.
+		// Cache its already-validated no-growth proof in the common slice map so
+		// descriptor consumers such as len and cap see the same bound.
+		if value != nil && value.Def != nil && analysis != nil &&
+			(value.Def.Operation == IROpPhi || value.Def.Operation == IROpCall && value.Def.Call != nil && value.Def.Call.Builtin == "append") {
+			if _, exists := analysis.DynamicSliceBoundsIR[value.Def]; !exists {
+				analysis.DynamicSliceBoundsIR[value.Def] = proof
+			}
+		}
+		refreshSliceIndexProofsIR(value, proof, analysis)
+		seedSlicePointerFactIR(value, proof, analysis)
+	}
+	return proof, ok
+}
+
+func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (pointerFactIR, bool) {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return localStackPointerFactMemoIR(value, at, analysis, visiting, make(map[ValueID]pointerFactResult))
+}
+
+func localStackPointerFactMemoIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]pointerFactResult) (pointerFactIR, bool) {
+	if value == nil || value.Function == nil || at == nil || analysis == nil {
+		return pointerFactIR{}, false
+	}
+	if res, ok := memo[value.ID]; ok {
+		return res.fact, res.ok
+	}
+	if visiting[value.ID] {
+		return pointerFactIR{}, false
+	}
+	visiting[value.ID] = true
+	fact, ok := evalLocalStackPointerFactIR(value, at, analysis, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = pointerFactResult{fact: fact, ok: ok}
+	return fact, ok
+}
+
+func evalLocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]pointerFactResult) (pointerFactIR, bool) {
+	if pointer, ok := analysis.PointerAtIR(value, at); ok && pointer.Kind == pointerStack && !pointer.Invalidated &&
+		(pointer.Allocation != NoValue || pointer.ExternalStack) && pointer.Offset.IsNonNeg() && pointer.AllocationExtent > 0 {
+		return pointer, true
+	}
+	function := value.Function
+	if value.Def == nil {
+		return pointerFactIR{}, false
+	}
+	if (value.Def.Operation == IROpConvert || value.Def.Operation == IROpChangeType) && len(value.Def.Args) == 1 {
+		source := function.Value(value.Def.Args[0])
+		if source != nil && (isUnsafePointerType(value.Type) || isUnsafePointerType(source.Type) || isSliceType(value.Type)) {
+			return localStackPointerFactMemoIR(source, at, analysis, visiting, memo)
+		}
+	}
+	if value.Def.Operation == IROpCall && value.Def.Call != nil {
+		call := value.Def
+		if isUnsafeBuiltinCallIR(call.Call, "Add") && len(call.Call.Args) == 2 {
+			base := function.Value(call.Call.Args[0])
+			deltaValue := function.Value(call.Call.Args[1])
+			if base == nil || deltaValue == nil || !isInteger(deltaValue.Type) {
+				return pointerFactIR{}, false
+			}
+			baseFact, ok := localStackPointerFactMemoIR(base, at, analysis, visiting, memo)
+			delta, constant := constantInt64IR(function, deltaValue.ID)
+			baseOff, exactOff := baseFact.Offset.ExactInt64()
+			if !ok || !constant || !exactOff {
+				return pointerFactIR{}, false
+			}
+			offset := addExactOffset(baseFact.Offset, delta)
+			if !offset.IsNonNeg() || !offset.IsInt64() || offset.Max > baseFact.AllocationExtent {
+				return pointerFactIR{}, false
+			}
+			_ = baseOff
+			baseFact.Offset = offset
+			baseFact.Extent = baseFact.AllocationExtent - offset.Min
+			absDelta := delta
+			if absDelta < 0 {
+				absDelta = -absDelta
+			}
+			baseFact.Alignment = gcd(baseFact.Alignment, int(absDelta))
+			return baseFact, true
+		}
+		if isUnsafeSliceDataCallIR(call.Call) && len(call.Call.Args) == 1 {
+			source := function.Value(call.Call.Args[0])
+			if source == nil {
+				return pointerFactIR{}, false
+			}
+			return localStackPointerFactMemoIR(source, at, analysis, visiting, memo)
+		}
+		if isUnsafeSliceCallIR(call.Call) {
+			_, pointer, ok := unsafeSliceProofIR(call, analysis)
+			return pointer, ok && pointer.Kind == pointerStack
+		}
+	}
+	if _, slice := types.Unalias(value.Type).Underlying().(*types.Slice); !slice {
+		return pointerFactIR{}, false
+	}
+	proof, ok := dynamicSliceProofForValueSeenIR(value, analysis, make(map[ValueID]bool))
+	if !ok || proof.Backing == NoValue || proof.Element == nil || proof.CapacityUpper <= 0 {
+		return pointerFactIR{}, false
+	}
+	backing := function.Value(proof.Backing)
+	if backing == nil || backing.ID == value.ID {
+		if pointer, ok := analysis.PointerAtIR(value, at); ok && pointer.Kind == pointerStack {
+			return pointer, true
+		}
+		return pointerFactIR{}, false
+	}
+	base, ok := localStackPointerFactMemoIR(backing, at, analysis, visiting, memo)
+	if !ok {
+		return pointerFactIR{}, false
+	}
+	stride := analysis.Sizes.Sizeof(proof.Element)
+	if stride <= 0 || proof.CapacityUpper > math.MaxInt64/stride {
+		return pointerFactIR{}, false
+	}
+	var offsetRange integerRange
+	if layout, static := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); static {
+		if layout.Offset < 0 || layout.Offset > math.MaxInt64/stride {
+			return pointerFactIR{}, false
+		}
+		offsetRange = addExactOffset(base.Offset, layout.Offset*stride)
+	} else if proof.StartOffset.IsNonNeg() && proof.StartOffset.IsInt64() &&
+		(proof.StartOffset.IsExact() || value.Def.Operation == IROpPhi || base.ExternalStack) {
+		if proof.StartOffset.Max > math.MaxInt64/stride {
+			return pointerFactIR{}, false
+		}
+		offsetRange = addExactRanges(base.Offset, multiplyRange(proof.StartOffset, stride))
+	} else {
+		return pointerFactIR{}, false
+	}
+	if !offsetRange.IsNonNeg() || !offsetRange.IsInt64() || offsetRange.Max > base.AllocationExtent {
+		return pointerFactIR{}, false
+	}
+	remaining := base.AllocationExtent - offsetRange.Min
+	capacityBytes := proof.CapacityUpper * stride
+	if capacityBytes > remaining {
+		capacityBytes = remaining
+	}
+	base.Offset = offsetRange
+	base.Extent = capacityBytes
+	base.Alignment = gcd(base.Alignment, int(analysis.Sizes.Alignof(proof.Element)))
+	return base, true
+}
+
+func seedSlicePointerFactIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
+	if value == nil || value.Def == nil || analysis == nil || proof.CapacityUpper <= 0 {
+		return
+	}
+	if pointer, ok := localStackPointerFactIR(value, value.Def, analysis, make(map[ValueID]bool)); ok {
+		rememberPointerFactAfterIR(value.Def, value.ID, pointer, analysis)
+	}
+}
+
+func rememberPointerFactAfterIR(definition *InstructionIR, id ValueID, pointer pointerFactIR, analysis *functionAnalysis) {
+	if definition == nil || definition.Block == nil || definition.Block.Function == nil || analysis == nil || id == NoValue ||
+		!isAddressablePointerKind(pointer.Kind) || pointer.Invalidated ||
+		(pointer.Kind == pointerStack && pointer.Allocation == NoValue && !pointer.ExternalStack) {
+		return
+	}
+	function := definition.Block.Function
+	known := map[ValueID]pointerFactIR{id: pointer}
+	for pass := 0; pass < len(function.Values); pass++ {
+		changed := false
+		for _, value := range function.Values {
+			if value == nil || value.ID == id || value.Def == nil || value.Def.Block == nil {
+				continue
+			}
+			derived, ok := pointerAliasFactIR(value, known, analysis)
+			if ok {
+				if prior, exists := known[value.ID]; !exists || !samePointerFactIR(prior, derived) {
+					known[value.ID] = derived
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for _, block := range function.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction == nil || instruction == definition || !instructionDominatedByIR(definition, instruction) {
+				continue
+			}
+			state, ok := analysis.StateBeforeIR[instruction]
+			if !ok {
+				continue
+			}
+			for valueID, fact := range known {
+				value := function.Value(valueID)
+				if value == nil || value.Def == instruction || value.Def != nil && !instructionDominatedByIR(value.Def, instruction) ||
+					state.InvalidMemory[fact.Allocation] {
+					continue
+				}
+				analysis.RecordBeforePointerFactIR(instruction, valueID, fact, true)
+				if instruction.Operation == IROpUnOp && instruction.Token == token.MUL && len(instruction.Args) == 1 &&
+					instruction.Args[0] == valueID && analysis.Sizes != nil {
+					accessSize := analysis.Sizes.Sizeof(instruction.Type)
+					if accessSize > 0 && fact.Extent >= accessSize && fact.AllocationExtent > 0 &&
+						fact.Offset.IsNonNeg() && fact.Offset.MaxPlusLessEqual(accessSize, fact.AllocationExtent) {
+						analysis.SafeDereferencesIR[instruction] = true
+					}
+				}
+			}
+		}
+	}
+}
+
+func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysis *functionAnalysis) (pointerFactIR, bool) {
+	if value == nil || value.Def == nil {
+		return pointerFactIR{}, false
+	}
+	function := value.Function
+	if value.Def.Operation == IROpIndexAddr && len(value.Def.Args) == 2 && analysis != nil && analysis.IndexProofsIR[value.Def] {
+		baseValue := function.Value(value.Def.Args[0])
+		base, ok := known[value.Def.Args[0]]
+		if !ok || baseValue == nil || !isAddressablePointerKind(base.Kind) || base.Invalidated ||
+			(base.Kind == pointerStack && base.Allocation == NoValue && !base.ExternalStack) || !base.Offset.Valid || base.AllocationExtent <= 0 {
+			return pointerFactIR{}, false
+		}
+		var element types.Type
+		switch typ := types.Unalias(baseValue.Type).Underlying().(type) {
+		case *types.Slice:
+			element = typ.Elem()
+		case *types.Pointer:
+			if array, ok := types.Unalias(typ.Elem()).Underlying().(*types.Array); ok {
+				element = array.Elem()
+			}
+		case *types.Array:
+			element = typ.Elem()
+		}
+		if !isMemoryType(element) || analysis.Sizes == nil {
+			return pointerFactIR{}, false
+		}
+		stride := analysis.Sizes.Sizeof(element)
+		if stride <= 0 {
+			return pointerFactIR{}, false
+		}
+		indexRange, proven := analysis.IndexRangesIR[value.Def]
+		if !proven {
+			index, constant := constantInt64IR(function, value.Def.Args[1])
+			if !constant {
+				return pointerFactIR{}, false
+			}
+			indexRange = exactRange(index)
+		}
+		if !indexRange.IsNonNeg() {
+			return pointerFactIR{}, false
+		}
+		offset := addExactRanges(base.Offset, multiplyRange(indexRange, stride))
+		if !offset.IsNonNeg() || !offset.MaxPlusLessEqual(stride, base.AllocationExtent) {
+			return pointerFactIR{}, false
+		}
+		base.Offset = offset
+		base.Extent = stride
+		base.Alignment = gcd(base.Alignment, int(analysis.Sizes.Alignof(element)))
+		return base, true
+	}
+	if (value.Def.Operation == IROpConvert || value.Def.Operation == IROpChangeType) && len(value.Def.Args) == 1 {
+		if pointer, ok := known[value.Def.Args[0]]; ok && (isUnsafePointerType(value.Type) || isUnsafePointerType(function.Value(value.Def.Args[0]).Type) || isSliceType(value.Type)) {
+			return pointer, true
+		}
+	}
+	if value.Def.Operation == IROpUnOp && value.Def.Token == token.MUL && isPointerType(value.Type) && len(value.Def.Args) == 1 {
+		var found pointerFactIR
+		for _, block := range function.Blocks {
+			for _, store := range block.Instructions {
+				if store == nil || store.Operation != IROpStore || len(store.Args) != 2 || store.Args[0] != value.Def.Args[0] ||
+					!instructionDominatedByIR(store, value.Def) {
+					continue
+				}
+				candidate, ok := known[store.Args[1]]
+				if !ok {
+					continue
+				}
+				if found.Kind != 0 && !samePointerFactIR(found, candidate) {
+					return pointerFactIR{}, false
+				}
+				found = candidate
+			}
+		}
+		return found, found.Kind == pointerStack
+	}
+	if value.Def.Operation == IROpPhi {
+		var found pointerFactIR
+		for _, edge := range value.Def.PhiEdges {
+			candidate, ok := known[edge.Value]
+			if !ok {
+				return pointerFactIR{}, false
+			}
+			if found.Kind == 0 {
+				found = candidate
+				continue
+			}
+			merged, ok := joinPointerFactsIR(found, candidate, false)
+			if !ok || merged.Kind != pointerStack {
+				return pointerFactIR{}, false
+			}
+			found = merged
+		}
+		return found, found.Kind == pointerStack
+	}
+	if value.Def.Operation == IROpCall && value.Def.Call != nil && isUnsafeBuiltinCallIR(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
+		base, ok := known[value.Def.Call.Args[0]]
+		deltaValue := function.Value(value.Def.Call.Args[1])
+		delta, constant := constantInt64IR(function, value.Def.Call.Args[1])
+		if !ok || deltaValue == nil || !constant || !base.Offset.IsExact() {
+			return pointerFactIR{}, false
+		}
+		offset := addExactOffset(base.Offset, delta)
+		if !offset.IsNonNeg() || !offset.IsInt64() || offset.Max > base.AllocationExtent {
+			return pointerFactIR{}, false
+		}
+		base.Offset = offset
+		base.Extent = base.AllocationExtent - offset.Min
+		absDelta := delta
+		if absDelta < 0 {
+			absDelta = -absDelta
+		}
+		base.Alignment = gcd(base.Alignment, int(absDelta))
+		return base, true
+	}
+	return pointerFactIR{}, false
+}
+
+func samePointerFactIR(left, right pointerFactIR) bool {
+	return left.Kind == right.Kind && left.Allocation == right.Allocation && left.ExternalStack == right.ExternalStack &&
+		left.AllocationExtent == right.AllocationExtent && left.Offset.Valid && right.Offset.Valid &&
+		left.Offset.Equal(right.Offset) && left.Extent == right.Extent && !left.Invalidated && !right.Invalidated
+}
+
+// refreshSliceIndexProofsIR refines accesses using the flow state at each
+// access. A slice made with a bounded runtime length can have a minimum length
+// of zero at its creation and a positive minimum after a dominating guard.
+// Use that later state only when it proves the complete index range is within
+// the slice's runtime length.
+func refreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
+	if value == nil || value.Function == nil || analysis == nil || proof.Backing == NoValue || proof.Element == nil {
+		return
+	}
+	function := value.Function
+	for _, block := range function.Blocks {
+		for _, access := range block.Instructions {
+			if access == nil || access.Operation != IROpIndex && access.Operation != IROpIndexAddr ||
+				len(access.Args) != 2 || access.Args[0] != value.ID {
+				continue
+			}
+			state, ok := analysis.StateBeforeIR[access]
+			if !ok {
+				continue
+			}
+			indexRange := rangeOfValueIR(function, access.Args[1], state)
+			lengthRange := sliceLengthRangeAtIR(value, proof, access, analysis, make(map[ValueID]bool))
+			if !indexRange.IsNonNeg() {
+				continue
+			}
+			withinLength := lengthRange.Valid && indexRange.CmpMaxToMin(lengthRange) < 0
+			if !withinLength {
+				withinLength = sliceIndexGuardDominatesIR(function, value.ID, access.Args[1], access)
+			}
+			if !withinLength {
+				continue
+			}
+			analysis.IndexRangesIR[access] = copyRange(indexRange)
+			if access.Operation == IROpIndexAddr {
+				analysis.IndexProofsIR[access] = true
+			} else {
+				analysis.IndexValueProofsIR[access] = true
+			}
+		}
+	}
+}
+
+func sliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) integerRange {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return sliceLengthRangeAtMemoIR(value, proof, at, analysis, visiting, make(map[ValueID]integerRange))
+}
+
+func sliceLengthRangeAtMemoIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]integerRange) integerRange {
+	if value == nil || at == nil || analysis == nil || at.Block == nil || at.Block.Function != value.Function {
+		return integerRange{}
+	}
+	if res, ok := memo[value.ID]; ok {
+		return copyRange(res)
+	}
+	if visiting[value.ID] {
+		return integerRange{}
+	}
+	state, ok := analysis.StateBeforeIR[at]
+	if !ok {
+		return integerRange{}
+	}
+	visiting[value.ID] = true
+	res := evalSliceLengthRangeAtIR(value, proof, at, analysis, state, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = copyRange(res)
+	return res
+}
+
+func evalSliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]integerRange) integerRange {
+	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
+		return exactRange(layout.Length)
+	}
+	// A dominating len(slice) call carries branch refinements that the original
+	// length operand of make may not. For example, after `if len(values) == 0 {
+	// return }`, the same len call has a proven positive lower bound. Use that
+	// fact at later indexes while keeping it within the previously validated
+	// slice-length range.
+	if observed := observedSliceLengthAtIR(value.Function, value.ID, at); observed != nil {
+		observedRange := rangeOfValueIR(value.Function, observed.ID, state)
+		if observedRange.Valid {
+			bounded := intersectRange(observedRange, proof.Length)
+			if bounded.IsInt64() && state.NonZero[observed.ID] && bounded.Min == 0 {
+				bounded.Min = 1
+			}
+			if bounded.Valid && !bounded.IsEmpty() {
+				return bounded
+			}
+		}
+	}
+	if value.Def != nil {
+		switch value.Def.Operation {
+		case IROpMakeSlice:
+			if len(value.Def.Args) > 0 {
+				return rangeOfValueIR(value.Function, value.Def.Args[0], state)
+			}
+		case IROpSlice:
+			if len(value.Def.Args) >= 4 {
+				baseValue := value.Function.Value(value.Def.Args[0])
+				baseProof, bounded := dynamicSliceProofForValueSeenIR(baseValue, analysis, make(map[ValueID]bool))
+				if bounded {
+					baseLength := sliceLengthRangeAtMemoIR(baseValue, baseProof, at, analysis, visiting, memo)
+					low, high := exactRange(0), baseLength
+					if value.Def.Args[1] != NoValue {
+						low = rangeOfValueIR(value.Function, value.Def.Args[1], state)
+					}
+					if value.Def.Args[2] != NoValue {
+						high = rangeOfValueIR(value.Function, value.Def.Args[2], state)
+					}
+					if low.Valid && high.Valid {
+						return orderedDifferenceRangeIR(high, low)
+					}
+				}
+			}
+		case IROpCall:
+			if value.Def.Call != nil && value.Def.Call.Builtin == "append" {
+				if proof.Length.Valid {
+					return proof.Length
+				}
+			}
+		}
+	}
+	if lengthID := sliceDescriptorValueIR(value.Function, value.ID, "len"); lengthID != NoValue {
+		return rangeOfValueIR(value.Function, lengthID, state)
+	}
+	return proof.Length
+}
+
+func observedSliceLengthAtIR(function *FunctionIR, slice ValueID, at *InstructionIR) *ValueIR {
+	if function == nil || slice == NoValue || at == nil {
+		return nil
+	}
+	var latest *ValueIR
+	for _, candidate := range function.Values {
+		if candidate == nil || candidate.Def == nil || candidate.Def.Operation != IROpCall || candidate.Def.Call == nil ||
+			candidate.Def.Call.Builtin != "len" || len(candidate.Def.Call.Args) != 1 || candidate.Def.Call.Args[0] != slice ||
+			!instructionDominatedByIR(candidate.Def, at) {
+			continue
+		}
+		if latest == nil || candidate.Def.Position > latest.Def.Position {
+			latest = candidate
+		}
+	}
+	return latest
+}
+
+// sliceIndexGuardDominatesIR recognizes the true branch of `index < len(slice)`
+// when it dominates an access. This preserves the strict relationship proved by
+// the source guard even when interval analysis cannot express it as disjoint
+// numeric ranges, as with a dynamic append result whose length is in [1, cap].
+func sliceIndexGuardDominatesIR(function *FunctionIR, slice, index ValueID, access *InstructionIR) bool {
+	if function == nil || slice == NoValue || index == NoValue || access == nil || access.Block == nil {
+		return false
+	}
+	for _, length := range function.Values {
+		if length == nil || length.Def == nil || length.Def.Operation != IROpCall || length.Def.Call == nil ||
+			length.Def.Call.Builtin != "len" || len(length.Def.Call.Args) != 1 || length.Def.Call.Args[0] != slice {
+			continue
+		}
+		for _, condition := range function.Values {
+			if condition == nil || condition.Def == nil || condition.Def.Operation != IROpBinOp || len(condition.Def.Args) != 2 ||
+				!instructionDominatedByIR(length.Def, condition.Def) {
+				continue
+			}
+			strictlyBelow := condition.Def.Token == token.LSS && condition.Def.Args[0] == index && condition.Def.Args[1] == length.ID ||
+				condition.Def.Token == token.GTR && condition.Def.Args[0] == length.ID && condition.Def.Args[1] == index
+			if !strictlyBelow || !instructionDominatedByIR(condition.Def, access) {
+				continue
+			}
+			for _, block := range function.Blocks {
+				for _, branch := range block.Instructions {
+					if branch == nil || branch.Operation != IROpIf || len(branch.Args) != 1 || branch.Args[0] != condition.ID ||
+						len(branch.Targets) < 1 || !instructionDominatedByIR(branch, access) {
+						continue
+					}
+					if branch.Targets[0] != nil && branch.Targets[0].Dominates(access.Block) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func dynamicSliceProofForValueSeenIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return dynamicSliceProofForValueMemoIR(value, analysis, visiting, make(map[ValueID]dynamicSliceProofResult))
+}
+
+func dynamicSliceProofForValueMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
+	if value == nil || analysis == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	if res, ok := memo[value.ID]; ok {
+		return res.proof, res.ok
+	}
+	if visiting[value.ID] {
+		return dynamicSliceProofIR{}, false
+	}
+	visiting[value.ID] = true
+	proof, ok := evalDynamicSliceProofForValueIR(value, analysis, visiting, memo)
+	delete(visiting, value.ID)
+	memo[value.ID] = dynamicSliceProofResult{proof: proof, ok: ok}
+	return proof, ok
+}
+
+func evalDynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
+	// Static MIR slice layouts are proofs too. The SSA analysis had this
+	// fast-path in dynamicSliceProofOfWithParameters, but the MIR lookup used by
+	// call-argument and descriptor planning only checked the dynamic sidecars.
+	// As a result, a fixed literal spread into a variadic subprogram lost its
+	// length/capacity proof at the call boundary, even though its backing and
+	// bounds are fully represented by the MIR value graph.
+	if value.Function != nil {
+		if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
+			if layout.Offset < 0 || layout.Capacity < 0 || layout.Offset > math.MaxInt64-layout.Capacity {
+				return dynamicSliceProofIR{}, false
+			}
+			return dynamicSliceProofIR{
+				Backing: layout.Backing, Element: layout.Element,
+				Low:           exactRange(0),
+				Length:        exactRange(layout.Length),
+				Capacity:      exactRange(layout.Capacity),
+				CapacityUpper: layout.Capacity,
+				StartOffset:   exactRange(layout.Offset),
+				BackingEnd:    exactRange(layout.Offset + layout.Capacity),
+			}, true
+		}
+	}
+	if value.Kind == ValParam {
+		proof, ok := analysis.ParameterSliceProofsIR[value]
+		return proof, ok
+	}
+	if value.Def == nil {
+		return dynamicSliceProofIR{}, false
+	}
+	if value.Def.Operation == IROpCall && value.Def.Call != nil && isUnsafeSliceCallIR(value.Def.Call) {
+		if proof, _, ok := unsafeSliceProofIR(value.Def, analysis); ok {
+			analysis.DynamicSliceBoundsIR[value.Def] = proof
+			return proof, true
+		}
+	}
+	if proof, ok := analysis.DynamicSliceBoundsIR[value.Def]; ok {
+		return proof, true
+	}
+	if value.Def.Operation == IROpMakeSlice {
+		if proof, ok := dynamicMakeSliceProofIR(value, analysis); ok {
+			return proof, true
+		}
+	}
+	if value.Def.Operation == IROpSlice {
+		if proof, ok := ensureDynamicSliceBoundsMemoIR(value.Def, analysis, visiting, memo); ok {
+			return proof, true
+		}
+	}
+	if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok {
+		return proof, true
+	}
+	if value.Def.Operation == IROpPhi {
+		if proof, ok := mergeDynamicSlicePhiProofMemoIR(value, analysis, visiting, memo); ok {
+			return proof, true
+		}
+	}
+	if proof, ok := analysis.DynamicAppendBoundsIR[value.Def]; ok {
+		return proof.Result, true
+	}
+	return dynamicSliceProofIR{}, false
+}
+
+func mergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+	if visiting == nil {
+		visiting = make(map[ValueID]bool)
+	}
+	return mergeDynamicSlicePhiProofMemoIR(value, analysis, visiting, make(map[ValueID]dynamicSliceProofResult))
+}
+
+func mergeDynamicSlicePhiProofMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool, memo map[ValueID]dynamicSliceProofResult) (dynamicSliceProofIR, bool) {
+	if value == nil || value.Def == nil || value.Def.Operation != IROpPhi || value.Function == nil || analysis == nil ||
+		len(value.Def.PhiEdges) == 0 {
+		return dynamicSliceProofIR{}, false
+	}
+	var merged dynamicSliceProofIR
+	hasNonNil := false
+	hasNil := false
+	hasSelfShrink := false
+	hasSelfAppend := false
+	for _, edge := range value.Def.PhiEdges {
+		incoming := value.Function.Value(edge.Value)
+		if incoming != nil && incoming.IsNil() {
+			hasNil = true
+			continue
+		}
+		if incoming != nil && isSelfShrinkingSubsequenceIR(incoming, value, make(map[*ValueIR]bool)) {
+			hasSelfShrink = true
+			continue
+		}
+		if incoming != nil && isSelfAppendingSliceIR(incoming, value, make(map[*ValueIR]bool)) {
+			hasSelfAppend = true
+			continue
+		}
+		proof, ok := dynamicSliceProofForValueMemoIR(incoming, analysis, visiting, memo)
+		if !ok || proof.Backing == NoValue || proof.Element == nil || !proof.Low.IsInt64() ||
+			!proof.Length.IsInt64() || !proof.Capacity.IsInt64() || !proof.StartOffset.IsInt64() ||
+			!proof.BackingEnd.IsInt64() || proof.CapacityUpper < 0 {
+			return dynamicSliceProofIR{}, false
+		}
+		if !hasNonNil {
+			merged = proof
+			hasNonNil = true
+			continue
+		}
+		if merged.Backing != proof.Backing || !types.Identical(types.Unalias(merged.Element), types.Unalias(proof.Element)) {
+			// Allow multi-backing slice Phi normalization when element types match
+			// and the phi does not simply join two plain fixed local stack arrays
+			// in a root function (preserving SliceDescriptorDifferentBackingPhiRejected).
+			if !types.Identical(types.Unalias(merged.Element), types.Unalias(proof.Element)) ||
+				!allowMultiBackingSlicePhiIR(value, merged.Backing, proof.Backing, analysis) {
+				return dynamicSliceProofIR{}, false
+			}
+		}
+		merged.StartOffset = mir.IntRange(min(merged.StartOffset.Min, proof.StartOffset.Min), max(merged.StartOffset.Max, proof.StartOffset.Max))
+		merged.BackingEnd = mir.IntRange(min(merged.BackingEnd.Min, proof.BackingEnd.Min), max(merged.BackingEnd.Max, proof.BackingEnd.Max))
+		merged.Low = mir.IntRange(min(merged.Low.Min, proof.Low.Min), max(merged.Low.Max, proof.Low.Max))
+		merged.Length = mir.IntRange(min(merged.Length.Min, proof.Length.Min), max(merged.Length.Max, proof.Length.Max))
+		merged.Capacity = mir.IntRange(min(merged.Capacity.Min, proof.Capacity.Min), max(merged.Capacity.Max, proof.Capacity.Max))
+		merged.CapacityUpper = max(merged.CapacityUpper, proof.CapacityUpper)
+	}
+	if !hasNonNil {
+		return dynamicSliceProofIR{}, false
+	}
+	if hasNil || hasSelfShrink {
+		merged.Length.Min = 0
+		merged.Capacity.Min = 0
+		if hasSelfShrink && merged.BackingEnd.IsInt64() {
+			merged.StartOffset.Max = merged.BackingEnd.Max
+		}
+	}
+	if hasSelfAppend && merged.Capacity.IsInt64() {
+		merged.Length.Max = merged.Capacity.Max
+	}
+	return merged, true
+}
+
+func isSelfAppendingSliceIR(candidate, target *ValueIR, seen map[*ValueIR]bool) bool {
+	if candidate == nil || target == nil || candidate.Function == nil || seen[candidate] {
+		return false
+	}
+	if candidate == target {
+		return true
+	}
+	seen[candidate] = true
+	if candidate.Def == nil {
+		return false
+	}
+	switch candidate.Def.Operation {
+	case IROpCall:
+		if candidate.Def.Call != nil && candidate.Def.Call.Builtin == "append" && len(candidate.Def.Call.Args) >= 1 {
+			return isSelfAppendingSliceIR(candidate.Function.Value(candidate.Def.Call.Args[0]), target, seen)
+		}
+	case IROpPhi:
+		for _, edge := range candidate.Def.PhiEdges {
+			if isSelfAppendingSliceIR(candidate.Function.Value(edge.Value), target, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func localSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayoutIR, bool) {
+	if value == nil || value.Function == nil {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+	if !ok || !isMemoryType(sliceType.Elem()) {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	stride, alignment := sizes.Sizeof(sliceType.Elem()), sizes.Alignof(sliceType.Elem())
+	if stride < 0 || alignment <= 0 || alignment > 8 {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	if value.IsNil() {
+		return LocalSliceMemoryLayoutIR{Element: sliceType.Elem(), Length: exactRange(0)}, true
+	}
+	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
+		return LocalSliceMemoryLayoutIR{
+			Backing: layout.Backing, Element: layout.Element, StartOffset: layout.Offset,
+			StartRange: exactRange(layout.Offset), Length: exactRange(layout.Length),
+			Maximum: layout.Length, BackingMaximum: layout.Capacity,
+		}, true
+	}
+	proof, ok := dynamicSliceProofForValueIR(value, analysis)
+	startOff, exactStart := proof.StartOffset.ExactInt64()
+	if !ok || !exactStart || !proof.Length.IsNonNeg() || !proof.Length.IsInt64() || proof.CapacityUpper < 0 {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	maximum := proof.Length.Max
+	if maximum > proof.CapacityUpper {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	return LocalSliceMemoryLayoutIR{
+		Backing: proof.Backing, Element: proof.Element, StartOffset: startOff,
+		StartRange: proof.StartOffset, Length: proof.Length,
+		Maximum: maximum, BackingMaximum: proof.CapacityUpper,
+	}, true
+}
+
+func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayoutIR, bool) {
+	if value == nil || value.Function == nil {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	sliceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+	if !ok || !isMemoryType(sliceType.Elem()) {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	if value.IsNil() {
+		return LocalSliceMemoryLayoutIR{Element: sliceType.Elem(), StartRange: exactRange(0), Length: exactRange(0)}, true
+	}
+	if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice && info.Length >= 0 {
+		return LocalSliceMemoryLayoutIR{
+			Backing: value.ID, Element: sliceType.Elem(), StartOffset: 0,
+			StartRange: exactRange(0), Length: exactRange(info.Length),
+			Maximum: info.Length, BackingMaximum: info.Length,
+		}, true
+	}
+	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
+		return LocalSliceMemoryLayoutIR{
+			Backing: layout.Backing, Element: layout.Element, StartOffset: layout.Offset,
+			StartRange: exactRange(layout.Offset), Length: exactRange(layout.Length),
+			Maximum: layout.Length, BackingMaximum: layout.Capacity,
+		}, true
+	}
+	proof, ok := dynamicSliceProofForValueIR(value, analysis)
+	if !ok || proof.Backing == NoValue || !proof.StartOffset.IsNonNeg() || !proof.StartOffset.IsInt64() ||
+		!proof.Length.IsNonNeg() || !proof.Length.IsInt64() ||
+		!proof.BackingEnd.IsNonNeg() || !proof.BackingEnd.IsInt64() || proof.CapacityUpper < 0 {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	backing := value.Function.Value(proof.Backing)
+	if backing == nil {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	backingMaximum := int64(-1)
+	if layout, static := staticSliceLayoutOfIR(value.Function, backing, make(map[ValueID]bool)); static {
+		backingMaximum = layout.Capacity
+	} else if backingProof, bounded := dynamicSliceProofForValueIR(backing, analysis); bounded {
+		backingMaximum = backingProof.CapacityUpper
+	}
+	if backingMaximum < 0 || proof.BackingEnd.Max > backingMaximum {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	maximum := proof.Length.Max
+	if maximum > proof.CapacityUpper {
+		return LocalSliceMemoryLayoutIR{}, false
+	}
+	return LocalSliceMemoryLayoutIR{
+		Backing: proof.Backing, Element: proof.Element, StartOffset: proof.StartOffset.Min,
+		StartRange: proof.StartOffset, Length: proof.Length, Maximum: maximum,
+		BackingMaximum: backingMaximum, DynamicStart: !proof.StartOffset.IsExact(),
+	}, true
+}
+
+func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (LocalSliceMemoryLayoutIR, LocalSliceMemoryLayoutIR, bool) {
+	if call == nil || call.Call == nil || analysis == nil || call.Block == nil || call.Block.Function == nil || len(call.Call.Args) != 2 {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	function := call.Block.Function
+	destination, source := function.Value(call.Call.Args[0]), function.Value(call.Call.Args[1])
+	if destination == nil || source == nil {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	dstView, dstIsPacket := analysisPacketViewForIR(analysis, destination.ID)
+	srcView, srcIsPacket := analysisPacketViewForIR(analysis, source.ID)
+	if dstIsPacket && srcIsPacket {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	if dstIsPacket || srcIsPacket {
+		return packetCopySliceLayoutsOfIR(call, analysis, destination, source, dstView, dstIsPacket, srcView, srcIsPacket)
+	}
+	destinationType, destinationOK := types.Unalias(destination.Type).Underlying().(*types.Slice)
+	if !destinationOK {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	destinationLayout, destinationOK := copySliceLayoutOfIR(destination, analysis, analysis.Sizes)
+	if !destinationOK {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	// Reject read-only destinations (e.g. .rodata or unsafe.StringData-derived slices).
+	if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.Globals); isRODst {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	if isStringType(source.Type) && isByteType(destinationType.Elem()) {
+		maximum, bounded := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool))
+		if !bounded {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		// copy([]byte, string) is lowered by lowerBuiltinCopyStringIR, which
+		// reads the runtime string descriptor directly. The shared semantic
+		// proof still needs a compatible fixed upper bound for the source side,
+		// but no writable backing pointer exists for a Go string.
+		sourceLength := mir.IntRange(0, maximum)
+		if exact, known := exactStringLength(source); known {
+			sourceLength = exactRange(exact)
+		}
+		sourceLayout := LocalSliceMemoryLayoutIR{
+			Element: destinationType.Elem(), StartRange: exactRange(0),
+			Length: sourceLength, Maximum: maximum,
+		}
+		return destinationLayout, sourceLayout, true
+	}
+	sourceType, sourceOK := types.Unalias(source.Type).Underlying().(*types.Slice)
+	if !sourceOK || !types.Identical(types.Unalias(destinationType.Elem()), types.Unalias(sourceType.Elem())) {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	sourceLayout, sourceOK := copySliceLayoutOfIR(source, analysis, analysis.Sizes)
+	if !destinationOK || !sourceOK || !types.Identical(types.Unalias(destinationLayout.Element), types.Unalias(sourceLayout.Element)) {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	return destinationLayout, sourceLayout, true
+}
+
+func packetCopySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis, destination, source *ValueIR, dstView PacketView, dstIsPacket bool, srcView PacketView, srcIsPacket bool) (LocalSliceMemoryLayoutIR, LocalSliceMemoryLayoutIR, bool) {
+	if !isByteSliceType(destination.Type) || !isByteSliceType(source.Type) {
+		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+	}
+	function := call.Block.Function
+	proofs := analysisPacketProofsIR(analysis, function)
+	if dstIsPacket {
+		if dstView.Region != regionPacketRW {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		srcLayout, ok := copySliceLayoutOfIR(source, analysis, analysis.Sizes)
+		if !ok || !isByteType(srcLayout.Element) || srcLayout.DynamicStart || !srcLayout.Length.IsExact() {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		count := srcLayout.Length.Min
+		if dstView.End >= 0 {
+			if pktLen := dstView.End - dstView.Start; pktLen < count {
+				count = pktLen
+			}
+		}
+		if count < 0 || !proofs.CoversIR(dstView, call, count) {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		dstLayout := LocalSliceMemoryLayoutIR{
+			Backing:        destination.ID,
+			Element:        srcLayout.Element,
+			StartOffset:    0,
+			StartRange:     exactRange(0),
+			Length:         exactRange(count),
+			Maximum:        count,
+			BackingMaximum: count,
+		}
+		return dstLayout, srcLayout, true
+	}
+	if srcIsPacket {
+		if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.Globals); isRODst {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		dstLayout, ok := copySliceLayoutOfIR(destination, analysis, analysis.Sizes)
+		if !ok || !isByteType(dstLayout.Element) || dstLayout.DynamicStart || !dstLayout.Length.IsExact() {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		count := dstLayout.Length.Min
+		if srcView.End >= 0 {
+			if pktLen := srcView.End - srcView.Start; pktLen < count {
+				count = pktLen
+			}
+		}
+		if count < 0 || !proofs.CoversIR(srcView, call, count) {
+			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+		}
+		srcLayout := LocalSliceMemoryLayoutIR{
+			Backing:        source.ID,
+			Element:        dstLayout.Element,
+			StartOffset:    0,
+			StartRange:     exactRange(0),
+			Length:         exactRange(count),
+			Maximum:        count,
+			BackingMaximum: count,
+		}
+		return dstLayout, srcLayout, true
+	}
+	return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
+}
+
+func provenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) mir.MemProvenance {
+	return provenanceForValueSeenIR(value, at, analysis, make(map[ValueID]bool))
+}
+
+func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, seen map[ValueID]bool) mir.MemProvenance {
+	if value == nil || analysis == nil || seen[value.ID] {
+		return mir.MemProvenance{Region: regionUnknown}
+	}
+	seen[value.ID] = true
+	if value.IsNil() {
+		return mir.MemProvenance{Region: regionNull}
+	}
+	fn := value.Function
+	if fn == nil && at != nil && at.Block != nil {
+		fn = at.Block.Function
+	}
+	if _, isPkt := analysisPacketViewForIR(analysis, value.ID); isPkt {
+		return mir.MemProvenance{Region: regionPacket, AllocID: int(value.ID)}
+	}
+	if fn != nil && analysis.Globals != nil {
+		if _, info, isRO := rodataSliceGlobalForValueIR(fn, value, analysis.Globals); isRO {
+			return mir.MemProvenance{
+				Region:    regionRodata,
+				AllocID:   int(value.ID),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: info.Length,
+				ReadOnly:  true,
+			}
+		}
+		if _, entry, isROStr := RodataStringGlobalForValueIR(fn, value, analysis.Globals); isROStr {
+			return mir.MemProvenance{
+				Region:    regionRodata,
+				AllocID:   int(value.ID),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: entry.Length,
+				ReadOnly:  true,
+			}
+		}
+		if _, memInfo, isROMemPtr := mir.RodataMemPtrForValue(fn, value, analysis.Globals); isROMemPtr {
+			return mir.MemProvenance{
+				Region:    regionRodata,
+				AllocID:   int(value.ID),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: memInfo.Size,
+				ReadOnly:  true,
+			}
+		}
+	}
+	if value.Def != nil {
+		switch value.Def.Operation {
+		case IROpConvert, IROpChangeType:
+			if len(value.Def.Args) == 1 && fn != nil {
+				src := fn.Value(value.Def.Args[0])
+				if src != nil {
+					if isUnsafePointerType(value.Type) && isInteger(src.Type) {
+						if c, ok := constantInt64IR(fn, src.ID); ok && c == 0 {
+							return mir.MemProvenance{Region: regionNull}
+						}
+						return mir.MemProvenance{Region: regionUnknown}
+					}
+					if isUnsafePointerType(value.Type) || isUnsafePointerType(src.Type) || isPointerType(value.Type) || isSliceType(value.Type) {
+						return provenanceForValueSeenIR(src, at, analysis, seen)
+					}
+				}
+			}
+		case IROpCall:
+			if value.Def.Call != nil && fn != nil {
+				if isUnsafeStringDataCallIR(value.Def.Call) && len(value.Def.Call.Args) == 1 {
+					src := fn.Value(value.Def.Call.Args[0])
+					maxLen, bounded := boundedStringLengthIR(src, analysis, make(map[*ValueIR]bool))
+					if !bounded || maxLen < 0 {
+						return mir.MemProvenance{Region: regionUnknown, ReadOnly: true}
+					}
+					reg := regionRodata
+					if src != nil && !src.IsConst() {
+						if srcProv := provenanceForValueSeenIR(src, at, analysis, seen); srcProv.Region != regionUnknown {
+							reg = srcProv.Region
+						} else {
+							reg = regionStack
+						}
+					}
+					return mir.MemProvenance{
+						Region:    reg,
+						AllocID:   int(value.ID),
+						MinOff:    0,
+						MaxOff:    0,
+						MaxExtent: maxLen,
+						ReadOnly:  true,
+					}
+				}
+				if isUnsafeSliceDataCallIR(value.Def.Call) && len(value.Def.Call.Args) == 1 {
+					return provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
+				}
+				if isUnsafeSliceCallIR(value.Def.Call) && len(value.Def.Call.Args) == 2 {
+					baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
+					if baseProv.Region != regionUnknown {
+						return baseProv
+					}
+				}
+				if isUnsafeBuiltinCallIR(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
+					baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
+					if baseProv.Region != regionUnknown && baseProv.Region != regionNull {
+						if delta, ok := constantInt64IR(fn, value.Def.Call.Args[1]); ok {
+							baseProv.MinOff += delta
+							baseProv.MaxOff += delta
+							return baseProv
+						}
+						if at != nil {
+							if state, ok := analysis.StateBeforeIR[at]; ok {
+								dr := rangeOfValueIR(fn, value.Def.Call.Args[1], state)
+								if dr.IsInt64() {
+									baseProv.MinOff += dr.Min
+									baseProv.MaxOff += dr.Max
+									return baseProv
+								}
+							}
+						}
+					}
+				}
+			}
+		case IROpFieldAddr:
+			if len(value.Def.Args) == 1 && fn != nil && analysis.Sizes != nil {
+				baseVal := fn.Value(value.Def.Args[0])
+				baseProv := provenanceForValueSeenIR(baseVal, at, analysis, seen)
+				if baseProv.Region != regionUnknown && baseProv.Region != regionNull && baseVal != nil {
+					if ptr, ok := types.Unalias(baseVal.Type).Underlying().(*types.Pointer); ok {
+						if st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok &&
+							value.Def.FieldIdx >= 0 && value.Def.FieldIdx < st.NumFields() {
+							off := structOffsets(st, analysis.Sizes)[value.Def.FieldIdx]
+							baseProv.MinOff += off
+							baseProv.MaxOff += off
+							return baseProv
+						}
+					}
+				}
+			}
+		case IROpIndexAddr:
+			if len(value.Def.Args) == 2 && fn != nil && analysis.Sizes != nil {
+				baseVal := fn.Value(value.Def.Args[0])
+				baseProv := provenanceForValueSeenIR(baseVal, at, analysis, seen)
+				if baseProv.Region != regionUnknown && baseProv.Region != regionNull && baseVal != nil {
+					var elem types.Type
+					switch u := types.Unalias(baseVal.Type).Underlying().(type) {
+					case *types.Slice:
+						elem = u.Elem()
+					case *types.Pointer:
+						if arr, ok := types.Unalias(u.Elem()).Underlying().(*types.Array); ok {
+							elem = arr.Elem()
+						}
+					case *types.Array:
+						elem = u.Elem()
+					}
+					if elem != nil {
+						stride := typeSizeof(elem, analysis.Sizes)
+						if ir, ok := analysis.IndexRangesIR[value.Def]; ok && ir.IsInt64() {
+							baseProv.MinOff += ir.Min * stride
+							baseProv.MaxOff += ir.Max * stride
+							return baseProv
+						}
+						if c, ok := constantInt64IR(fn, value.Def.Args[1]); ok && c >= 0 {
+							baseProv.MinOff += c * stride
+							baseProv.MaxOff += c * stride
+							return baseProv
+						}
+					}
+					if baseProv.ReadOnly {
+						return mir.MemProvenance{
+							Region:   baseProv.Region,
+							AllocID:  baseProv.AllocID,
+							ReadOnly: true,
+						}
+					}
+				}
+			}
+		case IROpSlice:
+			if len(value.Def.Args) >= 1 && fn != nil {
+				baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Args[0]), at, analysis, seen)
+				if baseProv.Region != regionUnknown && baseProv.Region != regionNull {
+					if proof, ok := analysis.DynamicSliceBoundsIR[value.Def]; ok && proof.Element != nil && analysis.Sizes != nil {
+						stride := typeSizeof(proof.Element, analysis.Sizes)
+						if proof.Low.IsInt64() {
+							baseProv.MinOff += proof.Low.Min * stride
+							baseProv.MaxOff += proof.Low.Max * stride
+						}
+					}
+					return baseProv
+				}
+			}
+		}
+	}
+	if at != nil {
+		if ptr, ok := analysis.PointerAtIR(value, at); ok && !ptr.Invalidated {
+			return provenanceFromPointerFactIR(ptr, analysis)
+		}
+		if ptr, ok := localStackPointerFactIR(value, at, analysis, make(map[ValueID]bool)); ok && !ptr.Invalidated {
+			return provenanceFromPointerFactIR(ptr, analysis)
+		}
+	}
+	if isSliceType(value.Type) {
+		if proof, ok := dynamicSliceProofForValueSeenIR(value, analysis, make(map[ValueID]bool)); ok && proof.Element != nil && analysis.Sizes != nil && proof.CapacityUpper >= 0 {
+			stride := typeSizeof(proof.Element, analysis.Sizes)
+			if stride <= 0 {
+				if isStringType(proof.Element) {
+					stride = 16
+				} else if isByteSliceType(proof.Element) {
+					stride = 24
+				}
+			}
+			extent := proof.CapacityUpper * stride
+			if proof.Backing != NoValue && proof.Backing != value.ID && fn != nil {
+				backProv := provenanceForValueSeenIR(fn.Value(proof.Backing), at, analysis, seen)
+				if backProv.Region != regionUnknown {
+					return backProv
+				}
+			}
+			return mir.MemProvenance{
+				Region:    regionScratch,
+				AllocID:   int(proof.Backing),
+				MinOff:    0,
+				MaxOff:    0,
+				MaxExtent: extent,
+			}
+		}
+	}
+	return mir.MemProvenance{Region: regionUnknown}
+}
+
+func provenanceFromPointerFactIR(ptr pointerFactIR, analysis *functionAnalysis) mir.MemProvenance {
+	if ptr.Invalidated {
+		return mir.MemProvenance{Region: regionUnknown}
+	}
+	prov := mir.MemProvenance{
+		AllocID:   int(ptr.Allocation),
+		MaxExtent: ptr.AllocationExtent,
+		ReadOnly:  ptr.ReadOnly,
+	}
+	if prov.AllocID == 0 {
+		prov.AllocID = int(ptr.Origin)
+	}
+	if minOff, ok := ptr.Offset.MinInt64(); ok {
+		prov.MinOff = minOff
+	}
+	if maxOff, ok := ptr.Offset.MaxInt64(); ok {
+		prov.MaxOff = maxOff
+	}
+	switch ptr.Kind {
+	case pointerStack:
+		if ptr.IsScratch {
+			prov.Region = regionScratch
+		} else {
+			prov.Region = regionStack
+		}
+	case pointerGlobalData:
+		prov.Region = regionData
+		if ptr.Global != nil && analysis != nil && analysis.Globals != nil {
+			if loc, found := analysis.Globals.Address(ptr.Global); found && strings.HasPrefix(loc.Section, ".rodata") {
+				prov.Region = regionRodata
+				prov.ReadOnly = true
+			}
+		}
+		if ptr.ReadOnly {
+			prov.Region = regionRodata
+		}
+	case pointerMapValue:
+		prov.Region = regionMapVal
+	default:
+		prov.Region = regionUnknown
+	}
+	return prov
+}
+
+// makeSliceCapacityBoundIR derives a static upper bound on a MakeSlice capacity
+// expression across constants, len/cap of bounded strings/slices, affine
+// expressions (a*x+b, x-c, x/k, x>>k), min(a, b), and pure length-bounded
+// callee summaries (utf8.RuneCount, hex.DecodedLen/EncodedLen, strings.Count).
+func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
+	if seen == nil {
+		seen = make(map[ValueID]bool)
+	}
+	return makeSliceCapacityBoundMemoIR(fn, id, analysis, state, seen, make(map[ValueID]int64BoolResult))
+}
+
+func makeSliceCapacityBoundMemoIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]int64BoolResult) (int64, bool) {
+	if fn == nil || id == NoValue {
+		return 0, false
+	}
+	if res, ok := memo[id]; ok {
+		return res.val, res.ok
+	}
+	if visiting[id] {
+		return 0, false
+	}
+	visiting[id] = true
+	val, ok := evalMakeSliceCapacityBoundIR(fn, id, analysis, state, visiting, memo)
+	delete(visiting, id)
+	memo[id] = int64BoolResult{val: val, ok: ok}
+	return val, ok
+}
+
+func evalMakeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, visiting map[ValueID]bool, memo map[ValueID]int64BoolResult) (int64, bool) {
+	if c, ok := constantInt64IR(fn, id); ok {
+		return c, c >= 0
+	}
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return 0, false
+	}
+	inst := v.Def
+	switch inst.Operation {
+	case IROpConvert, IROpChangeType:
+		if len(inst.Args) == 1 {
+			return makeSliceCapacityBoundMemoIR(fn, inst.Args[0], analysis, state, visiting, memo)
+		}
+	case IROpCall:
+		if inst.Call == nil {
+			return 0, false
+		}
+		if (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") && len(inst.Call.Args) == 1 {
+			arg := fn.Value(inst.Call.Args[0])
+			if n, ok := staticSequenceLengthIR(fn, arg, inst.Call.Builtin); ok && n >= 0 {
+				return n, true
+			}
+			if arg != nil && isStringType(arg.Type) {
+				if n, ok := boundedStringLengthIR(arg, analysis, make(map[*ValueIR]bool)); ok && n >= 0 {
+					return n, true
+				}
+			}
+			if arg != nil && isSliceType(arg.Type) {
+				if n, ok := boundedSliceLengthIR(arg, analysis, make(map[*ValueIR]bool)); ok && n >= 0 {
+					return n, true
+				}
+				if proof, ok := dynamicSliceProofForValueIR(arg, analysis); ok && proof.CapacityUpper >= 0 {
+					return proof.CapacityUpper, true
+				}
+			}
+		}
+		if inst.Call.Builtin == "min" && len(inst.Call.Args) >= 1 {
+			best := int64(-1)
+			for _, argID := range inst.Call.Args {
+				if n, ok := makeSliceCapacityBoundMemoIR(fn, argID, analysis, state, visiting, memo); ok && n >= 0 {
+					if best < 0 || n < best {
+						best = n
+					}
+				}
+			}
+			if best >= 0 {
+				return best, true
+			}
+		}
+		if ext := inst.Call.ExternalFunction(); ext != nil {
+			switch {
+			case ext.PkgPath == "unicode/utf8" && (ext.Name == "RuneCount" || ext.Name == "RuneCountInString") && len(inst.Call.Args) == 1:
+				arg := fn.Value(inst.Call.Args[0])
+				if arg != nil && isStringType(arg.Type) {
+					return boundedStringLengthIR(arg, analysis, make(map[*ValueIR]bool))
+				}
+				if arg != nil && isSliceType(arg.Type) {
+					return boundedSliceLengthIR(arg, analysis, make(map[*ValueIR]bool))
+				}
+			case ext.PkgPath == "encoding/hex" && ext.Name == "DecodedLen" && len(inst.Call.Args) == 1:
+				if n, ok := makeSliceCapacityBoundMemoIR(fn, inst.Call.Args[0], analysis, state, visiting, memo); ok && n >= 0 {
+					return n / 2, true
+				}
+			case ext.PkgPath == "encoding/hex" && ext.Name == "EncodedLen" && len(inst.Call.Args) == 1:
+				if n, ok := makeSliceCapacityBoundMemoIR(fn, inst.Call.Args[0], analysis, state, visiting, memo); ok && n >= 0 && n <= maxScratchpadValueSize/2 {
+					return n * 2, true
+				}
+			case (ext.PkgPath == "strings" || ext.PkgPath == "bytes") && ext.Name == "Count" && len(inst.Call.Args) >= 1:
+				arg := fn.Value(inst.Call.Args[0])
+				if arg != nil && isStringType(arg.Type) {
+					if n, ok := boundedStringLengthIR(arg, analysis, make(map[*ValueIR]bool)); ok && n >= 0 {
+						return n + 1, true
+					}
+				}
+				if arg != nil && isSliceType(arg.Type) {
+					if n, ok := boundedSliceLengthIR(arg, analysis, make(map[*ValueIR]bool)); ok && n >= 0 {
+						return n + 1, true
+					}
+				}
+			}
+		}
+	case IROpBinOp:
+		if len(inst.Args) != 2 {
+			return 0, false
+		}
+		l, lok := makeSliceCapacityBoundMemoIR(fn, inst.Args[0], analysis, state, visiting, memo)
+		r, rok := makeSliceCapacityBoundMemoIR(fn, inst.Args[1], analysis, state, visiting, memo)
+		switch inst.Token {
+		case token.ADD:
+			if lok && rok && l <= maxScratchpadValueSize-r {
+				return l + r, true
+			}
+		case token.SUB:
+			if lok {
+				if c, isConst := constantInt64IR(fn, inst.Args[1]); isConst && c >= 0 {
+					if l-c >= 0 {
+						return l - c, true
+					}
+					return 0, true
+				}
+				return l, true
+			}
+		case token.MUL:
+			if lok && rok && (r == 0 || l <= maxScratchpadValueSize/r) {
+				return l * r, true
+			}
+		case token.QUO:
+			if lok {
+				if c, isConst := constantInt64IR(fn, inst.Args[1]); isConst && c > 0 {
+					return l / c, true
+				}
+			}
+		case token.SHR:
+			if lok {
+				if c, isConst := constantInt64IR(fn, inst.Args[1]); isConst && c >= 0 && c < 63 {
+					return l >> uint(c), true
+				}
+			}
+		}
+	case IROpPhi:
+		best := int64(-1)
+		for _, edge := range inst.PhiEdges {
+			n, ok := makeSliceCapacityBoundMemoIR(fn, edge.Value, analysis, state, visiting, memo)
+			if !ok || n < 0 {
+				return 0, false
+			}
+			if n > best {
+				best = n
+			}
+		}
+		if best >= 0 {
+			return best, true
+		}
+	}
+	return 0, false
+}
+
+func allowMultiBackingSlicePhiIR(phiVal *ValueIR, leftBacking, rightBacking ValueID, analysis *functionAnalysis) bool {
+	if phiVal == nil || phiVal.Function == nil || analysis == nil {
+		return false
+	}
+	fn := phiVal.Function
+	isPlainLocalArray := func(id ValueID) bool {
+		v := fn.Value(id)
+		if v == nil || v.Def == nil || v.Def.Operation != IROpAlloc {
+			return false
+		}
+		ptr, ok := types.Unalias(v.Type).Underlying().(*types.Pointer)
+		if !ok {
+			return false
+		}
+		_, isArr := types.Unalias(ptr.Elem()).Underlying().(*types.Array)
+		return isArr
+	}
+	// Preserve SliceDescriptorDifferentBackingPhiRejected for two distinct plain
+	// local stack arrays.
+	if isPlainLocalArray(leftBacking) && isPlainLocalArray(rightBacking) {
+		return false
+	}
+	return true
+}
+
+func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedStringLengthWithParamsIR(value, analysis, nil, seen)
+}
+
+func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return boundedStringLengthWithParamsMemoIR(value, analysis, paramBounds, seen, make(map[*ValueIR]int64BoolResult))
+}
+
+func boundedStringLengthWithParamsMemoIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if value == nil || value.ID == NoValue || !isStringType(value.Type) {
+		return 0, false
+	}
+	if res, ok := memo[value]; ok {
+		return res.val, res.ok
+	}
+	if visiting[value] {
+		return 0, false
+	}
+	visiting[value] = true
+	val, ok := evalBoundedStringLengthWithParamsIR(value, analysis, paramBounds, visiting, memo)
+	delete(visiting, value)
+	memo[value] = int64BoolResult{val: val, ok: ok}
+	return val, ok
+}
+
+func evalBoundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if analysis != nil && analysis.Globals != nil {
+		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.Globals); ok {
+			return entry.Length, true
+		}
+	}
+	switch value.Kind {
+	case ValConst:
+		if value.Const == nil || value.Const.Kind() != constant.String {
+			return 0, false
+		}
+		return int64(len(constant.StringVal(value.Const))), true
+	case ValParam:
+		if paramBounds != nil {
+			if maximum, ok := paramBounds[value]; ok {
+				return maximum, true
+			}
+		}
+		if analysis == nil {
+			return 0, false
+		}
+		maximum, ok := analysis.ParameterStringBoundsIR[value.ID]
+		return maximum, ok
+	case ValInstr:
+		instruction := value.Def
+		if instruction == nil || value.Function == nil {
+			return 0, false
+		}
+		arg := func(index int) *ValueIR {
+			if index < 0 || index >= len(instruction.Args) {
+				return nil
+			}
+			return value.Function.Value(instruction.Args[index])
+		}
+		switch instruction.Operation {
+		case IROpConvert:
+			sourceValue := arg(0)
+			if sourceValue == nil {
+				return 0, false
+			}
+			switch source := types.Unalias(sourceValue.Type).Underlying().(type) {
+			case *types.Slice:
+				maximum, ok := boundedSliceLengthWithParamsIR(sourceValue, analysis, paramBounds, make(map[*ValueIR]bool))
+				if !ok {
+					return 0, false
+				}
+				basic, ok := types.Unalias(source.Elem()).Underlying().(*types.Basic)
+				if !ok {
+					return 0, false
+				}
+				switch basic.Kind() {
+				case types.Uint8:
+					return maximum, true
+				case types.Int32:
+					if maximum > math.MaxInt64/4 {
+						return 0, false
+					}
+					return maximum * 4, true
+				}
+			case *types.Basic:
+				if isInteger(sourceValue.Type) {
+					return 4, true
+				}
+			}
+		case IROpBinOp:
+			if instruction.Token != token.ADD {
+				return 0, false
+			}
+			left, leftOK := boundedStringLengthWithParamsMemoIR(arg(0), analysis, paramBounds, visiting, memo)
+			right, rightOK := boundedStringLengthWithParamsMemoIR(arg(1), analysis, paramBounds, visiting, memo)
+			if !leftOK || !rightOK || left > math.MaxInt64-right {
+				return 0, false
+			}
+			return left + right, true
+		case IROpCall:
+			call := instruction.Call
+			if call == nil {
+				return 0, false
+			}
+			if isUnsafeStringCallIR(call) {
+				ptr := value.Function.Value(call.Args[0])
+				if ptr != nil && ptr.Def != nil && ptr.Def.Operation == IROpCall && ptr.Def.Call != nil &&
+					isUnsafeSliceDataCallIR(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
+					src := value.Function.Value(ptr.Def.Call.Args[0])
+					if maxLen, ok := boundedSliceLengthWithParamsIR(src, analysis, paramBounds, make(map[*ValueIR]bool)); ok && maxLen >= 0 {
+						if analysis != nil {
+							nRange := analysis.RangeBeforeIR(instruction, call.Args[1])
+							if nRange.IsInt64() && nRange.Max >= 0 && nRange.Max < maxLen {
+								maxLen = nRange.Max
+							}
+						}
+						return maxLen, true
+					}
+				}
+			}
+			if isCommCallIR(call.StaticCallee, call.StaticExt, analysis) {
+				return 16, true
+			}
+			if (call.Builtin == "min" || call.Builtin == "max") && len(call.Args) != 0 {
+				var maximum int64
+				for _, id := range call.Args {
+					length, ok := boundedStringLengthWithParamsMemoIR(value.Function.Value(id), analysis, paramBounds, visiting, memo)
+					if !ok {
+						return 0, false
+					}
+					maximum = max(maximum, length)
+				}
+				return maximum, true
+			}
+			if call.StaticCallee != nil && call.StaticCallee.Signature != nil &&
+				call.StaticCallee.Signature.Results().Len() == 1 &&
+				isStringType(call.StaticCallee.Signature.Results().At(0).Type()) {
+				return boundedCallResultStringLengthIR(call.StaticCallee, 0, call.Args, value.Function, analysis, paramBounds, visiting, memo)
+			}
+		case IROpLookup:
+			if analysis != nil && analysis.Globals != nil {
+				if _, info, ok := rodataStringMapForLookupIR(value.Function, instruction, analysis.Globals); ok && isStringType(info.ValType) {
+					var maxLen int64
+					for _, e := range info.Entries {
+						maxLen = max(maxLen, int64(len(e.StrValue)))
+					}
+					return maxLen, true
+				}
+			}
+		case IROpExtract:
+			if instruction.FieldIdx < 0 || len(instruction.Args) == 0 {
+				return 0, false
+			}
+			tuple := value.Function.Value(instruction.Args[0])
+			if tuple == nil || tuple.Def == nil {
+				return 0, false
+			}
+			if tuple.Def.Operation == IROpLookup && instruction.FieldIdx == 0 && analysis != nil && analysis.Globals != nil {
+				if _, info, ok := rodataStringMapForLookupIR(value.Function, tuple.Def, analysis.Globals); ok && isStringType(info.ValType) {
+					var maxLen int64
+					for _, e := range info.Entries {
+						maxLen = max(maxLen, int64(len(e.StrValue)))
+					}
+					return maxLen, true
+				}
+			}
+			if tuple.Def.Operation != IROpCall || tuple.Def.Call == nil {
+				return 0, false
+			}
+			call := tuple.Def.Call
+			callee := call.StaticCallee
+			signature := call.Signature()
+			if signature == nil || instruction.FieldIdx >= signature.Results().Len() ||
+				!isStringType(signature.Results().At(instruction.FieldIdx).Type()) {
+				return 0, false
+			}
+			if callee == nil {
+				return 0, false
+			}
+			return boundedCallResultStringLengthIR(callee, instruction.FieldIdx, call.Args, value.Function, analysis, paramBounds, visiting, memo)
+		case IROpSlice:
+			maximum, ok := boundedStringLengthWithParamsMemoIR(arg(0), analysis, paramBounds, visiting, memo)
+			if !ok {
+				return 0, false
+			}
+			if high, ok := constantInt64ValueIR(arg(2)); ok && high >= 0 && high <= maximum {
+				low := int64(0)
+				if lowValue := arg(1); lowValue != nil {
+					low, ok = constantInt64ValueIR(lowValue)
+					if !ok {
+						return high, true
+					}
+					if low < 0 || low > high {
+						return 0, false
+					}
+				}
+				return high - low, true
+			}
+			return maximum, true
+		case IROpPhi:
+			var maximum int64
+			hasBoundedEdge := false
+			for _, edge := range instruction.PhiEdges {
+				ev := value.Function.Value(edge.Value)
+				if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
+					continue
+				}
+				length, ok := boundedStringLengthWithParamsMemoIR(ev, analysis, paramBounds, visiting, memo)
+				if !ok {
+					return 0, false
+				}
+				maximum = max(maximum, length)
+				hasBoundedEdge = true
+			}
+			return maximum, hasBoundedEdge
+		}
+	}
+	return 0, false
+}
+
+// isSelfShrinkingSubsequenceIR reports whether val is derived from targetPhi
+// solely through IROpSlice (and nested IROpPhi of such slices), so len(val) <= len(targetPhi).
+func isSelfShrinkingSubsequenceIR(val, targetPhi *ValueIR, seen map[*ValueIR]bool) bool {
+	if val == nil || targetPhi == nil {
+		return false
+	}
+	if val == targetPhi {
+		return true
+	}
+	if seen[val] || val.Def == nil || val.Function == nil {
+		return false
+	}
+	seen[val] = true
+	switch val.Def.Operation {
+	case IROpSlice:
+		if len(val.Def.Args) > 0 {
+			return isSelfShrinkingSubsequenceIR(val.Function.Value(val.Def.Args[0]), targetPhi, seen)
+		}
+	case IROpPhi:
+		if len(val.Def.PhiEdges) == 0 {
+			return false
+		}
+		for _, edge := range val.Def.PhiEdges {
+			if !isSelfShrinkingSubsequenceIR(val.Function.Value(edge.Value), targetPhi, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func boundedCallResultStringLengthIR(callee *FunctionIR, resultIndex int, arguments []ValueID, caller *FunctionIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if callee == nil || caller == nil {
+		return 0, false
+	}
+	var calleeParamBounds map[*ValueIR]int64
+	if len(callee.Params) == len(arguments) {
+		for index, paramID := range callee.Params {
+			param := callee.Value(paramID)
+			if param == nil {
+				continue
+			}
+			var (
+				length int64
+				ok     bool
+			)
+			if isStringType(param.Type) {
+				length, ok = boundedStringLengthWithParamsMemoIR(caller.Value(arguments[index]), analysis, paramBounds, visiting, memo)
+			} else if _, isSlice := types.Unalias(param.Type).Underlying().(*types.Slice); isSlice {
+				length, ok = boundedSliceLengthWithParamsIR(caller.Value(arguments[index]), analysis, paramBounds, make(map[*ValueIR]bool))
+			}
+			if !ok {
+				continue
+			}
+			if calleeParamBounds == nil {
+				calleeParamBounds = make(map[*ValueIR]int64)
+			}
+			calleeParamBounds[param] = length
+		}
+	}
+	calleeMemo := make(map[*ValueIR]int64BoolResult)
+	var maximum int64
+	returns := 0
+	for _, block := range callee.Blocks {
+		if len(block.Instructions) == 0 {
+			continue
+		}
+		returned := block.Instructions[len(block.Instructions)-1]
+		if returned.Operation != IROpReturn || resultIndex >= len(returned.Args) {
+			continue
+		}
+		length, bounded := boundedStringLengthWithParamsMemoIR(callee.Value(returned.Args[resultIndex]), nil, calleeParamBounds, visiting, calleeMemo)
+		if !bounded {
+			return 0, false
+		}
+		maximum = max(maximum, length)
+		returns++
+	}
+	return maximum, returns != 0
+}
+
+func isCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *functionAnalysis) bool {
+	if analysis == nil {
+		return false
+	}
+	var object *types.Func
+	var name string
+	var signature *types.Signature
+	if callee != nil {
+		object = callee.Object
+		name, signature = callee.Name, callee.Signature
+	} else if external != nil {
+		object, name, signature = external.Object, external.Name, external.Signature
+	}
+	if object == nil || signature == nil || signature.Recv() == nil || object.Pkg() == nil || object.Pkg().Path() != analysis.PackagePath {
+		return false
+	}
+	receiver := types.Unalias(signature.Recv().Type())
+	if name == "Bytes" {
+		return isContextType(receiver, analysis.PackagePath, "Comm")
+	}
+	named, ok := receiver.(*types.Named)
+	return name == "String" && ok && named.Obj().Name() == "Comm" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == analysis.PackagePath
+}
+
+func boundedStringValue(value *ValueIR, analysis *functionAnalysis) bool {
+	_, ok := boundedStringLengthIR(value, analysis, make(map[*ValueIR]bool))
+	return ok
+}
+
+func exactStringLength(value *ValueIR) (int64, bool) {
+	return exactStringLengthSeen(value, make(map[*ValueIR]bool))
+}
+
+func exactStringLengthSeen(value *ValueIR, seen map[*ValueIR]bool) (int64, bool) {
+	if value == nil || seen[value] || !isStringType(value.Type) {
+		return 0, false
+	}
+	seen[value] = true
+	if value.Kind == ValConst && value.Const != nil && value.Const.Kind() == constant.String {
+		return int64(len(constant.StringVal(value.Const))), true
+	}
+	if value.Kind != ValInstr || value.Def == nil || value.Function == nil {
+		return 0, false
+	}
+	instruction := value.Def
+	arg := func(index int) *ValueIR {
+		if index < 0 || index >= len(instruction.Args) {
+			return nil
+		}
+		return value.Function.Value(instruction.Args[index])
+	}
+	switch instruction.Operation {
+	case IROpConvert:
+		source := arg(0)
+		if source == nil {
+			return 0, false
+		}
+		if slice, ok := types.Unalias(source.Type).Underlying().(*types.Slice); ok && isByteType(slice.Elem()) {
+			if layout, ok := staticSliceLayoutOfIR(source.Function, source, make(map[ValueID]bool)); ok {
+				return layout.Length, true
+			}
+		}
+		if isInteger(source.Type) {
+			if codePoint, ok := constantInt64ValueIR(source); ok {
+				return int64(utf8RuneWidth(codePoint)), true
+			}
+		}
+	case IROpSlice:
+		base := arg(0)
+		length, ok := exactStringLengthSeen(base, seen)
+		if !ok {
+			return 0, false
+		}
+		low, high := int64(0), length
+		if lowValue := arg(1); lowValue != nil {
+			low, ok = constantInt64ValueIR(lowValue)
+			if !ok {
+				return 0, false
+			}
+		}
+		if highValue := arg(2); highValue != nil {
+			high, ok = constantInt64ValueIR(highValue)
+			if !ok {
+				return 0, false
+			}
+		}
+		if low < 0 || high < low || high > length {
+			return 0, false
+		}
+		return high - low, true
+	case IROpBinOp:
+		if instruction.Token == token.ADD {
+			left, leftOK := exactStringLengthSeen(arg(0), seen)
+			right, rightOK := exactStringLengthSeen(arg(1), seen)
+			if leftOK && rightOK && left <= math.MaxInt64-right {
+				return left + right, true
+			}
+		}
+	case IROpPhi:
+		var length int64
+		for index, edge := range instruction.PhiEdges {
+			edgeLength, ok := exactStringLengthSeen(value.Function.Value(edge.Value), seen)
+			if !ok || index != 0 && edgeLength != length {
+				return 0, false
+			}
+			length = edgeLength
+		}
+		return length, len(instruction.PhiEdges) != 0
+	}
+	return 0, false
+}
+
+func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return stringHasSafeReturnLifetimeMemo(value, seen, make(map[*ValueIR]bool))
+}
+
+func stringHasSafeReturnLifetimeMemo(value *ValueIR, visiting, memo map[*ValueIR]bool) bool {
+	if value == nil || !isStringType(value.Type) {
+		return false
+	}
+	if res, ok := memo[value]; ok {
+		return res
+	}
+	if visiting[value] {
+		return false
+	}
+	visiting[value] = true
+	res := evalStringHasSafeReturnLifetime(value, visiting, memo)
+	delete(visiting, value)
+	memo[value] = res
+	return res
+}
+
+func evalStringHasSafeReturnLifetime(value *ValueIR, visiting, memo map[*ValueIR]bool) bool {
+	if value.Kind == ValConst || value.Kind == ValParam {
+		return true
+	}
+	if value.Kind != ValInstr || value.Def == nil || value.Function == nil {
+		return false
+	}
+	switch value.Def.Operation {
+	case IROpCall:
+		if isUnsafeStringCallIR(value.Def.Call) {
+			return true
+		}
+	case IROpSlice, IROpChangeType:
+		if len(value.Def.Args) == 0 {
+			return false
+		}
+		source := value.Function.Value(value.Def.Args[0])
+		return source != nil && isStringType(source.Type) && stringHasSafeReturnLifetimeMemo(source, visiting, memo)
+	case IROpPhi:
+		if len(value.Def.PhiEdges) == 0 {
+			return false
+		}
+		for _, edge := range value.Def.PhiEdges {
+			if edge.Value == value.ID {
+				continue
+			}
+			if !stringHasSafeReturnLifetimeMemo(value.Function.Value(edge.Value), visiting, memo) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func stringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnalysis) bool {
+	if _, _, ok := stringSliceBounds(slice); ok {
+		return true
+	}
+	if slice == nil || slice.Operation != IROpSlice || len(slice.Args) < 3 || slice.Block == nil || slice.Block.Function == nil {
+		return false
+	}
+	fn := slice.Block.Function
+	base := fn.Value(slice.Args[0])
+	if base == nil || !isStringType(base.Type) {
+		return false
+	}
+	if maxLen, bounded := boundedStringLengthIR(base, analysis, make(map[*ValueIR]bool)); !bounded {
+		return false
+	} else {
+		if slice.Args[1] == NoValue && slice.Args[2] == NoValue {
+			return true
+		}
+		lowConst, hasLowConst := int64(0), false
+		highConst, hasHighConst := maxLen, false
+		if slice.Args[1] != NoValue {
+			lowConst, hasLowConst = constantInt64ValueIR(fn.Value(slice.Args[1]))
+			if hasLowConst && lowConst < 0 {
+				return false
+			}
+			if hasLowConst && lowConst > maxLen {
+				if minLen, ok := dominatingStringLenLowerBoundIR(fn, slice, base.ID); !ok || minLen < lowConst {
+					return false
+				}
+			}
+		}
+		if slice.Args[2] != NoValue {
+			highConst, hasHighConst = constantInt64ValueIR(fn.Value(slice.Args[2]))
+			if hasHighConst && highConst < 0 {
+				return false
+			}
+			if hasHighConst && highConst > maxLen {
+				if minLen, ok := dominatingStringLenLowerBoundIR(fn, slice, base.ID); !ok || minLen < highConst {
+					return false
+				}
+			}
+		}
+		if hasLowConst && hasHighConst && lowConst > highConst {
+			return false
+		}
+		// lowerStringSlice emits verifier-safe runtime bounds checks against
+		// both len(base) and maxLen for dynamic string subslices.
+		if maxLen >= 0 && maxLen <= math.MaxInt16 {
+			return true
+		}
+	}
+	// If slicing s[low:] with low proven in [0, len(s)-1] by a dominating
+	// forward/reverse loop induction, 0 <= low < len(s) holds directly.
+	if slice.Args[1] != NoValue && slice.Args[2] == NoValue {
+		if state, ok := analysis.StateBeforeIR[slice]; ok {
+			if _, ok := rangeIndexInductionRangeIR(fn, slice, base.ID, slice.Args[1], analysis, state); ok {
+				return true
+			}
+		}
+	}
+
+	var state flowStateIR
+	hasState := false
+	if analysis != nil {
+		state, hasState = analysis.StateBeforeIR[slice]
+	}
+
+	// Collect all len(base) ValueIDs in fn so dominating order facts
+	// (e.g. len(base) >= len(prefix) or low <= len(base)) match any len(base).
+	var lenBaseIDs []ValueID
+	for _, blk := range fn.Blocks {
+		if blk == nil {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst != nil && inst.Operation == IROpCall && inst.Call != nil &&
+				inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && inst.Call.Args[0] == base.ID {
+				lenBaseIDs = append(lenBaseIDs, inst.ID)
+			}
+		}
+	}
+	exactBaseLen, hasExactBaseLen := exactStringLength(base)
+
+	rangeOf := func(id ValueID) integerRange {
+		if id == NoValue {
+			return integerRange{}
+		}
+		if c, ok := constantInt64ValueIR(fn.Value(id)); ok {
+			return exactRange(c)
+		}
+		if analysis != nil {
+			return analysis.RangeBeforeIR(slice, id)
+		}
+		return integerRange{}
+	}
+
+	proveNonNeg := func(id ValueID) bool {
+		if id == NoValue {
+			return true
+		}
+		val := fn.Value(id)
+		if val == nil || !isInteger(val.Type) {
+			return false
+		}
+		if c, ok := constantInt64ValueIR(val); ok {
+			return c >= 0
+		}
+		if val.Def != nil && val.Def.Operation == IROpCall && val.Def.Call != nil && val.Def.Call.Builtin == "len" {
+			return true
+		}
+		r := rangeOf(id)
+		if r.IsNonNeg() {
+			return true
+		}
+		if minVal, ok := dominatingVarLowerBoundIR(fn, slice, id); ok && minVal >= 0 {
+			return true
+		}
+		return false
+	}
+
+	isLenOfBase := func(id ValueID) bool {
+		for _, lb := range lenBaseIDs {
+			if lb == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// proveLenArgLessEqualBase checks whether id == len(other) and a dominating
+	// branch in fn calls a bool-returning function whose true return paths are
+	// all guarded by len(paramBase) >= len(paramOther) (e.g. HasPrefix(s, p)).
+	proveDominatingCalleeLenGuard := func(id ValueID) bool {
+		val := fn.Value(id)
+		if val == nil || val.Def == nil || val.Def.Operation != IROpCall || val.Def.Call == nil ||
+			val.Def.Call.Builtin != "len" || len(val.Def.Call.Args) != 1 {
+			return false
+		}
+		otherID := val.Def.Call.Args[0]
+		if otherID == base.ID {
+			return true
+		}
+		// Walk immediate dominators of slice.Block looking for a dominating
+		// single-predecessor true-branch edge `if callee(base, other)` where
+		// callee's true return requires len(paramBase) >= len(paramOther).
+		cur := slice.Block
+		for cur != nil && cur.Idom != nil {
+			dom := cur.Idom
+			if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+				term := dom.Instructions[len(dom.Instructions)-1]
+				if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 &&
+					term.Targets[0] == cur && term.Targets[1] != cur {
+					cond := fn.Value(term.Args[0])
+					if cond != nil && cond.Def != nil && cond.Def.Operation == IROpCall && cond.Def.Call != nil &&
+						cond.Def.Call.StaticCallee != nil {
+						call := cond.Def.Call
+						baseIdx, otherIdx := -1, -1
+						for i, argID := range call.Args {
+							if argID == base.ID {
+								baseIdx = i
+							}
+							if argID == otherID {
+								otherIdx = i
+							}
+						}
+						if baseIdx >= 0 && otherIdx >= 0 && baseIdx != otherIdx &&
+							calleeTrueRequiresParamLenGE(call.StaticCallee, baseIdx, otherIdx) {
+							return true
+						}
+					}
+				}
+			}
+			cur = dom
+		}
+		return false
+	}
+
+	proveLessEqualBaseLen := func(id ValueID) bool {
+		if id == NoValue {
+			return true
+		}
+		if c, ok := constantInt64ValueIR(fn.Value(id)); ok {
+			if c == 0 {
+				return true
+			}
+			if hasExactBaseLen && c <= exactBaseLen {
+				return true
+			}
+			if minLen, ok := dominatingStringLenLowerBoundIR(fn, slice, base.ID); ok && c <= minLen {
+				return true
+			}
+		}
+		r := rangeOf(id)
+		if hasExactBaseLen && r.IsInt64() && r.Max <= exactBaseLen {
+			return true
+		}
+		if hasState {
+			for _, lb := range lenBaseIDs {
+				if orderedValueLessEqualIR(state, id, lb) {
+					return true
+				}
+				if rangeLessEqualIR(r, rangeOf(lb)) {
+					return true
+				}
+			}
+		}
+		// Also check if id is len(other) where another len(other) instruction has
+		// a recorded order <= len(base) (SSA emits distinct len() calls per block).
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpCall &&
+			val.Def.Call != nil && val.Def.Call.Builtin == "len" && len(val.Def.Call.Args) == 1 {
+			otherID := val.Def.Call.Args[0]
+			if otherID == base.ID {
+				return true
+			}
+			if hasState {
+				for _, blk := range fn.Blocks {
+					if blk == nil {
+						continue
+					}
+					for _, inst := range blk.Instructions {
+						if inst != nil && inst.Operation == IROpCall && inst.Call != nil &&
+							inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && inst.Call.Args[0] == otherID {
+							for _, lb := range lenBaseIDs {
+								if orderedValueLessEqualIR(state, inst.ID, lb) {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+			if proveDominatingCalleeLenGuard(id) {
+				return true
+			}
+		}
+		// Recognize len(base) - x when 0 <= x <= len(base) (e.g. s[:len(s)-len(suffix)]).
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpBinOp &&
+			val.Def.Token == token.SUB && len(val.Def.Args) == 2 && isLenOfBase(val.Def.Args[0]) {
+			subtrahend := val.Def.Args[1]
+			if proveNonNeg(subtrahend) {
+				return true
+			}
+		}
+		// Rule B4: direct dominating strict bound id < len(base) or id <= len(base)-1.
+		if dominatingStringIndexStrictLessLenIR(fn, slice, base.ID, id) {
+			return true
+		}
+		// Rule B4: x + 1 <= len(base) when x < len(base) (e.g. io/fs.ValidPath s[i+1:],
+		// strings.TrimSpace s[:hi+1], net/http.ParseHTTPVersion vers[dot+1:]).
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpBinOp &&
+			val.Def.Token == token.ADD && len(val.Def.Args) == 2 {
+			var xID ValueID
+			var k int64
+			hasK := false
+			if c, ok := constantInt64ValueIR(fn.Value(val.Def.Args[1])); ok && c == 1 {
+				xID, k, hasK = val.Def.Args[0], c, true
+			} else if c, ok := constantInt64ValueIR(fn.Value(val.Def.Args[0])); ok && c == 1 {
+				xID, k, hasK = val.Def.Args[1], c, true
+			}
+			if hasK && k == 1 && dominatingStringIndexStrictLessLenIR(fn, slice, base.ID, xID) {
+				return true
+			}
+		}
+		return false
+	}
+
+	proveNonNegWithSub := func(id ValueID) bool {
+		if proveNonNeg(id) {
+			return true
+		}
+		if val := fn.Value(id); val != nil && val.Def != nil && val.Def.Operation == IROpBinOp &&
+			val.Def.Token == token.SUB && len(val.Def.Args) == 2 && isLenOfBase(val.Def.Args[0]) {
+			return proveLessEqualBaseLen(val.Def.Args[1])
+		}
+		return false
+	}
+
+	proveLessEqual := func(leftID, rightID ValueID) bool {
+		if leftID == NoValue || rightID == NoValue || leftID == rightID {
+			return true
+		}
+		if c, ok := constantInt64ValueIR(fn.Value(leftID)); ok {
+			if c == 0 {
+				return proveNonNegWithSub(rightID)
+			}
+			if minRight, ok := dominatingVarLowerBoundIR(fn, slice, rightID); ok && c <= minRight {
+				return true
+			}
+		}
+		if hasState && orderedValueLessEqualIR(state, leftID, rightID) {
+			return true
+		}
+		return rangeLessEqualIR(rangeOf(leftID), rangeOf(rightID))
+	}
+
+	lowID, highID := slice.Args[1], slice.Args[2]
+	if !proveNonNegWithSub(lowID) || !proveNonNegWithSub(highID) {
+		return false
+	}
+	if !proveLessEqualBaseLen(lowID) || !proveLessEqualBaseLen(highID) {
+		return false
+	}
+	if lowID != NoValue && highID != NoValue && !proveLessEqual(lowID, highID) {
+		return false
+	}
+	return true
+}
+
+// calleeTrueRequiresParamLenGE reports whether every block in callee that can
+// return true is dominated by a comparison proving len(params[a]) >= len(params[b]).
+func calleeTrueRequiresParamLenGE(callee *FunctionIR, aIdx, bIdx int) bool {
+	if callee == nil || aIdx < 0 || bIdx < 0 || aIdx >= len(callee.Params) || bIdx >= len(callee.Params) {
+		return false
+	}
+	paramA, paramB := callee.Params[aIdx], callee.Params[bIdx]
+	isLenOf := func(id, target ValueID) bool {
+		v := callee.Value(id)
+		return v != nil && v.Def != nil && v.Def.Operation == IROpCall &&
+			v.Def.Call != nil && v.Def.Call.Builtin == "len" && len(v.Def.Call.Args) == 1 &&
+			v.Def.Call.Args[0] == target
+	}
+	// Check whether a single-predecessor branch edge dom -> child proves
+	// len(paramA) >= len(paramB) with no alternative reconverging path.
+	branchProvesGE := func(dom, child *BlockIR) bool {
+		if dom == nil || child == nil || len(child.Predecessors) != 1 || child.Predecessors[0] != dom || len(dom.Instructions) == 0 {
+			return false
+		}
+		term := dom.Instructions[len(dom.Instructions)-1]
+		if term.Operation != IROpIf || len(term.Args) != 1 || len(term.Targets) != 2 || term.Targets[0] == term.Targets[1] {
+			return false
+		}
+		cond := callee.Value(term.Args[0])
+		if cond == nil || cond.Def == nil || cond.Def.Operation != IROpBinOp || len(cond.Def.Args) != 2 {
+			return false
+		}
+		op := cond.Def.Token
+		if term.Targets[1] == child {
+			op = inverseComparison(op)
+		} else if term.Targets[0] != child {
+			return false
+		}
+		x, y := cond.Def.Args[0], cond.Def.Args[1]
+		switch op {
+		case token.GEQ, token.GTR:
+			return isLenOf(x, paramA) && isLenOf(y, paramB)
+		case token.LEQ, token.LSS:
+			return isLenOf(x, paramB) && isLenOf(y, paramA)
+		}
+		return false
+	}
+	blockGuarded := func(blk *BlockIR) bool {
+		cur := blk
+		for cur != nil && cur.Idom != nil {
+			if branchProvesGE(cur.Idom, cur) {
+				return true
+			}
+			cur = cur.Idom
+		}
+		return false
+	}
+	checked := false
+	for _, blk := range callee.Blocks {
+		if blk == nil || len(blk.Instructions) == 0 {
+			continue
+		}
+		term := blk.Instructions[len(blk.Instructions)-1]
+		if term.Operation != IROpReturn || len(term.Args) != 1 {
+			continue
+		}
+		ret := callee.Value(term.Args[0])
+		if ret == nil {
+			return false
+		}
+		// Constant false return needs no guard.
+		if ret.Kind == ValConst && ret.Const != nil && ret.Const.Kind() == constant.Bool && !constant.BoolVal(ret.Const) {
+			continue
+		}
+		// Phi returning bool: every non-false incoming edge must be guarded.
+		if ret.Def != nil && ret.Def.Operation == IROpPhi {
+			for _, edge := range ret.Def.PhiEdges {
+				ev := callee.Value(edge.Value)
+				if ev != nil && ev.Kind == ValConst && ev.Const != nil && ev.Const.Kind() == constant.Bool && !constant.BoolVal(ev.Const) {
+					continue
+				}
+				checked = true
+				if !blockGuarded(edge.Pred) {
+					return false
+				}
+			}
+			continue
+		}
+		checked = true
+		if !blockGuarded(blk) {
+			return false
+		}
+	}
+	return checked
+}
+
+func stringSliceBounds(slice *InstructionIR) (low, high int64, ok bool) {
+	if slice == nil || slice.Operation != IROpSlice || len(slice.Args) < 3 || slice.Block == nil || slice.Block.Function == nil {
+		return 0, 0, false
+	}
+	base := slice.Block.Function.Value(slice.Args[0])
+	if base == nil || !isStringType(base.Type) {
+		return 0, 0, false
+	}
+	if slice.Args[1] == NoValue && slice.Args[2] == NoValue {
+		return 0, 0, true
+	}
+	length, exact := exactStringLength(base)
+	if !exact {
+		return 0, 0, false
+	}
+	low, high = 0, length
+	if slice.Args[1] != NoValue {
+		low, ok = constantInt64ValueIR(slice.Block.Function.Value(slice.Args[1]))
+		if !ok {
+			return 0, 0, false
+		}
+	}
+	if slice.Args[2] != NoValue {
+		high, ok = constantInt64ValueIR(slice.Block.Function.Value(slice.Args[2]))
+		if !ok {
+			return 0, 0, false
+		}
+	}
+	return low, high, low >= 0 && low <= high && high <= length
+}
+
+func utf8RuneWidth(value int64) int {
+	if value < 0 || value > 0x10ffff || value >= 0xd800 && value <= 0xdfff {
+		return 3
+	}
+	switch {
+	case value < 0x80:
+		return 1
+	case value < 0x800:
+		return 2
+	case value < 0x10000:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedSliceLengthWithParamsIR(value, analysis, nil, seen)
+}
+
+func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, seen map[*ValueIR]bool) (int64, bool) {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return boundedSliceLengthWithParamsMemoIR(value, analysis, paramBounds, seen, make(map[*ValueIR]int64BoolResult))
+}
+
+func boundedSliceLengthWithParamsMemoIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if value == nil || value.ID == NoValue {
+		return 0, false
+	}
+	if res, ok := memo[value]; ok {
+		return res.val, res.ok
+	}
+	if visiting[value] {
+		return 0, false
+	}
+	if value.IsNil() {
+		if _, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
+			memo[value] = int64BoolResult{0, true}
+			return 0, true
+		}
+	}
+	visiting[value] = true
+	val, ok := evalBoundedSliceLengthWithParamsIR(value, analysis, paramBounds, visiting, memo)
+	delete(visiting, value)
+	memo[value] = int64BoolResult{val: val, ok: ok}
+	return val, ok
+}
+
+func evalBoundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if value.Kind == ValParam && paramBounds != nil {
+		if maximum, ok := paramBounds[value]; ok {
+			return maximum, true
+		}
+	}
+	if analysis != nil {
+		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice {
+			return info.Length, true
+		}
+		if _, ssInfo, isROStrSlice := rodataStringSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROStrSlice {
+			return int64(len(ssInfo.Elems)), true
+		}
+	}
+	if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
+		return layout.Length, true
+	}
+	if paramBounds != nil && value.Kind == ValInstr && value.Def != nil && value.Function != nil {
+		switch value.Def.Operation {
+		case IROpSlice:
+			if len(value.Def.Args) > 0 {
+				if maximum, ok := boundedSliceLengthWithParamsMemoIR(value.Function.Value(value.Def.Args[0]), analysis, paramBounds, visiting, memo); ok {
+					return maximum, true
+				}
+			}
+		case IROpPhi:
+			if len(value.Def.PhiEdges) > 0 {
+				var maximum int64
+				allOK := true
+				hasBoundedEdge := false
+				for _, edge := range value.Def.PhiEdges {
+					ev := value.Function.Value(edge.Value)
+					if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
+						continue
+					}
+					edgeMax, ok := boundedSliceLengthWithParamsMemoIR(ev, analysis, paramBounds, visiting, memo)
+					if !ok {
+						allOK = false
+						break
+					}
+					maximum = max(maximum, edgeMax)
+					hasBoundedEdge = true
+				}
+				if allOK && hasBoundedEdge {
+					return maximum, true
+				}
+			}
+		}
+	}
+	if value.Kind != ValInstr || value.Def == nil || value.Function == nil || analysis == nil {
+		if value.Kind == ValParam && analysis != nil {
+			if proof, ok := analysis.ParameterSliceProofsIR[value]; ok && proof.Length.IsInt64() && proof.Length.Max >= 0 {
+				return proof.Length.Max, true
+			}
+		}
+		return 0, false
+	}
+	instruction := value.Def
+	if instruction.Operation == IROpMakeSlice {
+		if maximum, ok := analysis.MakeSliceBoundsIR[instruction]; ok {
+			return maximum, true
+		}
+		if len(instruction.Args) > 1 {
+			if capacity, ok := constantInt64ValueIR(value.Function.Value(instruction.Args[1])); ok && capacity >= 0 {
+				return capacity, true
+			}
+		}
+	}
+	if instruction.Operation == IROpCall && instruction.Call != nil &&
+		isCommCallIR(instruction.Call.StaticCallee, instruction.Call.StaticExt, analysis) {
+		// Comm stores exactly 16 bytes. Bytes() may return a prefix ending at the
+		// first NUL, so 16 is a sound verifier bound even when the exact length is
+		// only known at runtime.
+		return 16, true
+	}
+	if proof, ok := analysis.DynamicSliceBoundsIR[instruction]; ok && proof.Length.IsInt64() && proof.Length.Max >= 0 {
+		return proof.Length.Max, true
+	}
+	if proof, ok := analysis.DynamicPhiSlicesIR[instruction]; ok && proof.Length.IsInt64() && proof.Length.Max >= 0 {
+		return proof.Length.Max, true
+	}
+	if instruction.Operation == IROpPhi && len(instruction.PhiEdges) > 0 {
+		var maximum int64
+		allOK := true
+		hasBoundedEdge := false
+		for _, edge := range instruction.PhiEdges {
+			ev := value.Function.Value(edge.Value)
+			if isSelfShrinkingSubsequenceIR(ev, value, make(map[*ValueIR]bool)) {
+				continue
+			}
+			edgeMax, ok := boundedSliceLengthWithParamsMemoIR(ev, analysis, paramBounds, visiting, memo)
+			if !ok {
+				allOK = false
+				break
+			}
+			maximum = max(maximum, edgeMax)
+			hasBoundedEdge = true
+		}
+		if allOK && hasBoundedEdge {
+			return maximum, true
+		}
+	}
+	return 0, false
+}
+
+func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
+	if value == nil {
+		return false
+	}
+	if value.IsNil() {
+		_, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+		return ok
+	}
+	if _, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
+		return true
+	}
+	if analysis == nil || value.Kind != ValInstr || value.Def == nil {
+		if analysis != nil && value.Kind == ValParam {
+			_, ok := analysis.ParameterSliceProofsIR[value]
+			return ok
+		}
+		return false
+	}
+	instruction := value.Def
+	switch instruction.Operation {
+	case IROpMakeSlice:
+		_, ok := analysis.MakeSliceBoundsIR[instruction]
+		return ok
+	case IROpSlice:
+		_, ok := analysis.DynamicSliceBoundsIR[instruction]
+		return ok
+	case IROpCall:
+		if instruction.Call == nil {
+			return false
+		}
+		if _, ok := analysis.DynamicAppendBoundsIR[instruction]; ok {
+			return true
+		}
+		if isCommCallIR(instruction.Call.StaticCallee, instruction.Call.StaticExt, analysis) {
+			return true
+		}
+		return false
+	case IROpPhi:
+		_, ok := analysis.DynamicPhiSlicesIR[instruction]
+		return ok
+	case IROpConvert:
+		if len(instruction.Args) == 0 {
+			return false
+		}
+		source := value.Function.Value(instruction.Args[0])
+		return source != nil && isStringType(source.Type) && isByteSliceType(value.Type) && boundedStringValue(source, analysis)
+	}
+	return false
+}
+
+func isLenOfStringIR(fn *FunctionIR, id, baseID ValueID) bool {
+	if fn == nil || id == NoValue || baseID == NoValue {
+		return false
+	}
+	val := fn.Value(id)
+	return val != nil && val.Def != nil && val.Def.Operation == IROpCall &&
+		val.Def.Call != nil && val.Def.Call.Builtin == "len" &&
+		len(val.Def.Call.Args) == 1 && val.Def.Call.Args[0] == baseID
+}
+
+// dominatingStringLenLowerBoundIR implements Rule B3: walks immediate dominators
+// of inst.Block for single-predecessor If edges proving len(base) >= k
+// (e.g. utf8.ValidString's `len(s) >= 8` / `!(len(s) < 8)` guards).
+func dominatingStringLenLowerBoundIR(fn *FunctionIR, inst *InstructionIR, baseID ValueID) (int64, bool) {
+	if fn == nil || inst == nil || inst.Block == nil || baseID == NoValue {
+		return 0, false
+	}
+	var best int64
+	found := false
+	record := func(minLen int64) {
+		if !found || minLen > best {
+			best = minLen
+			found = true
+		}
+	}
+	cur := inst.Block
+	for cur != nil && cur.Idom != nil {
+		dom := cur.Idom
+		if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+			term := dom.Instructions[len(dom.Instructions)-1]
+			if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[0] != term.Targets[1] {
+				taken := term.Targets[0] == cur
+				if !taken && term.Targets[1] != cur {
+					cur = dom
+					continue
+				}
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && len(cond.Def.Args) == 2 {
+					lhs, rhs := cond.Def.Args[0], cond.Def.Args[1]
+					tok := cond.Def.Token
+					if isLenOfStringIR(fn, lhs, baseID) {
+						if k, ok := constantInt64ValueIR(fn.Value(rhs)); ok {
+							switch {
+							case taken && (tok == token.GEQ || tok == token.EQL), !taken && tok == token.LSS:
+								record(k)
+							case taken && tok == token.GTR, !taken && tok == token.LEQ:
+								record(k + 1)
+							}
+						}
+					} else if isLenOfStringIR(fn, rhs, baseID) {
+						if k, ok := constantInt64ValueIR(fn.Value(lhs)); ok {
+							switch {
+							case taken && (tok == token.LEQ || tok == token.EQL), !taken && tok == token.GTR:
+								record(k)
+							case taken && tok == token.LSS, !taken && tok == token.GEQ:
+								record(k + 1)
+							}
+						}
+					}
+				}
+			}
+		}
+		cur = dom
+	}
+	return best, found
+}
+
+// dominatingVarLowerBoundIR walks immediate dominators of inst.Block for
+// single-predecessor If edges proving varID >= k (e.g. !(dot <= 5) -> dot >= 6
+// in net/http.ParseHTTPVersion).
+func dominatingVarLowerBoundIR(fn *FunctionIR, inst *InstructionIR, varID ValueID) (int64, bool) {
+	if fn == nil || inst == nil || inst.Block == nil || varID == NoValue {
+		return 0, false
+	}
+	var best int64
+	found := false
+	record := func(minVal int64) {
+		if !found || minVal > best {
+			best = minVal
+			found = true
+		}
+	}
+	cur := inst.Block
+	for cur != nil && cur.Idom != nil {
+		dom := cur.Idom
+		if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+			term := dom.Instructions[len(dom.Instructions)-1]
+			if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[0] != term.Targets[1] {
+				taken := term.Targets[0] == cur
+				if !taken && term.Targets[1] != cur {
+					cur = dom
+					continue
+				}
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && len(cond.Def.Args) == 2 {
+					lhs, rhs := cond.Def.Args[0], cond.Def.Args[1]
+					tok := cond.Def.Token
+					if lhs == varID {
+						if k, ok := constantInt64ValueIR(fn.Value(rhs)); ok {
+							switch {
+							case taken && (tok == token.GEQ || tok == token.EQL), !taken && tok == token.LSS:
+								record(k)
+							case taken && tok == token.GTR, !taken && tok == token.LEQ:
+								record(k + 1)
+							}
+						}
+					} else if rhs == varID {
+						if k, ok := constantInt64ValueIR(fn.Value(lhs)); ok {
+							switch {
+							case taken && (tok == token.LEQ || tok == token.EQL), !taken && tok == token.GTR:
+								record(k)
+							case taken && tok == token.LSS, !taken && tok == token.GEQ:
+								record(k + 1)
+							}
+						}
+					}
+				}
+			}
+		}
+		cur = dom
+	}
+	return best, found
+}
+
+// isCountdownFromLenMinusOneIR recognizes Rule B2/B4 countdown cursors such as
+// strings.TrimSpace's `hi := len(s) - 1; for hi >= 0; hi--`, where hi <= len(s)-1
+// holds on every iteration.
+func isCountdownFromLenMinusOneIR(fn *FunctionIR, baseID, idxID ValueID) bool {
+	val := fn.Value(idxID)
+	if val == nil || val.Def == nil {
+		return false
+	}
+	// Direct `len(base) - 1`.
+	if val.Def.Operation == IROpBinOp && val.Def.Token == token.SUB && len(val.Def.Args) == 2 {
+		if isLenOfStringIR(fn, val.Def.Args[0], baseID) {
+			if c, ok := constantInt64ValueIR(fn.Value(val.Def.Args[1])); ok && c >= 1 {
+				return true
+			}
+		}
+		return false
+	}
+	if val.Def.Operation != IROpPhi || len(val.Def.PhiEdges) < 2 {
+		return false
+	}
+	hasInit := false
+	for _, edge := range val.Def.PhiEdges {
+		ev := fn.Value(edge.Value)
+		if ev == nil || ev.Def == nil {
+			return false
+		}
+		if ev.Def.Operation == IROpBinOp && ev.Def.Token == token.SUB && len(ev.Def.Args) == 2 {
+			if isLenOfStringIR(fn, ev.Def.Args[0], baseID) {
+				if c, ok := constantInt64ValueIR(fn.Value(ev.Def.Args[1])); ok && c >= 1 {
+					hasInit = true
+					continue
+				}
+			}
+			if ev.Def.Args[0] == idxID {
+				if c, ok := constantInt64ValueIR(fn.Value(ev.Def.Args[1])); ok && c >= 1 {
+					continue
+				}
+			}
+		}
+		return false
+	}
+	return hasInit
+}
+
+// dominatingStringIndexStrictLessLenIR implements Rule B4: proves idxID < len(base)
+// (so idxID + 1 <= len(base)) from:
+//   - dominating `idxID < len(base)` or `!(idxID >= len(base))`
+//   - dominating `idxID != len(base)` or `!(idxID == len(base))` (e.g. io/fs.ValidPath)
+//   - dominating `idxID + 1 < len(base)` or `!(idxID + 1 >= len(base))` (e.g. net/http.ParseHTTPVersion)
+//   - countdown loop `hi := len(s) - 1; for hi >= 0; hi--` (e.g. strings.TrimSpace)
+func dominatingStringIndexStrictLessLenIR(fn *FunctionIR, inst *InstructionIR, baseID, idxID ValueID) bool {
+	if fn == nil || inst == nil || inst.Block == nil || baseID == NoValue || idxID == NoValue {
+		return false
+	}
+	if isCountdownFromLenMinusOneIR(fn, baseID, idxID) {
+		return true
+	}
+	isIdxOrIdxPlusK := func(id ValueID) (isPlus bool, ok bool) {
+		if id == idxID {
+			return false, true
+		}
+		v := fn.Value(id)
+		if v != nil && v.Def != nil && v.Def.Operation == IROpBinOp && v.Def.Token == token.ADD && len(v.Def.Args) == 2 {
+			if v.Def.Args[0] == idxID {
+				if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[1])); ok && c >= 1 {
+					return true, true
+				}
+			}
+			if v.Def.Args[1] == idxID {
+				if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[0])); ok && c >= 1 {
+					return true, true
+				}
+			}
+		}
+		return false, false
+	}
+	cur := inst.Block
+	for cur != nil && cur.Idom != nil {
+		dom := cur.Idom
+		if len(cur.Predecessors) == 1 && cur.Predecessors[0] == dom && len(dom.Instructions) > 0 {
+			term := dom.Instructions[len(dom.Instructions)-1]
+			if term.Operation == IROpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[0] != term.Targets[1] {
+				taken := term.Targets[0] == cur
+				if !taken && term.Targets[1] != cur {
+					cur = dom
+					continue
+				}
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == IROpBinOp && len(cond.Def.Args) == 2 {
+					lhs, rhs := cond.Def.Args[0], cond.Def.Args[1]
+					tok := cond.Def.Token
+					if isPlus, ok := isIdxOrIdxPlusK(lhs); ok && isLenOfStringIR(fn, rhs, baseID) {
+						switch {
+						case taken && tok == token.LSS, !taken && tok == token.GEQ:
+							return true
+						case isPlus && (taken && tok == token.LEQ || !taken && tok == token.GTR):
+							return true
+						case !isPlus && (taken && tok == token.NEQ || !taken && tok == token.EQL):
+							return true
+						}
+					} else if isPlus, ok := isIdxOrIdxPlusK(rhs); ok && isLenOfStringIR(fn, lhs, baseID) {
+						switch {
+						case taken && tok == token.GTR, !taken && tok == token.LEQ:
+							return true
+						case isPlus && (taken && tok == token.GEQ || !taken && tok == token.LSS):
+							return true
+						case !isPlus && (taken && tok == token.NEQ || !taken && tok == token.EQL):
+							return true
+						}
+					}
+				}
+			}
+		}
+		cur = dom
+	}
+	return false
+}
+
+func boundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	if seen == nil {
+		seen = make(map[*ValueIR]bool)
+	}
+	return boundedByteSliceLengthMemoIR(value, analysis, seen, make(map[*ValueIR]int64BoolResult))
+}
+
+func boundedByteSliceLengthMemoIR(value *ValueIR, analysis *functionAnalysis, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
+	if value == nil {
+		return 0, false
+	}
+	if res, ok := memo[value]; ok {
+		return res.val, res.ok
+	}
+	if visiting[value] {
+		return 0, false
+	}
+	if value.IsNil() {
+		if _, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
+			memo[value] = int64BoolResult{0, true}
+			return 0, true
+		}
+	}
+	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpConvert && len(value.Def.Args) == 1 {
+		source := value.Function.Value(value.Def.Args[0])
+		if source != nil && isStringType(source.Type) && isByteSliceType(value.Type) {
+			val, ok := boundedStringLengthIR(source, analysis, make(map[*ValueIR]bool))
+			memo[value] = int64BoolResult{val, ok}
+			return val, ok
+		}
+	}
+	// bytes.TrimRight returns a view of its first argument. Its runtime length
+	// may shrink, but is never larger than the input's proven upper bound.
+	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpCall &&
+		value.Def.Call != nil && len(value.Def.Call.Args) == 2 {
+		operation, supported := ResolveByteSliceOperationIR(value.Def.Call.ExternalFunction())
+		if supported && operation == ByteSliceTrim {
+			visiting[value] = true
+			val, ok := boundedByteSliceLengthMemoIR(value.Function.Value(value.Def.Call.Args[0]), analysis, visiting, memo)
+			delete(visiting, value)
+			memo[value] = int64BoolResult{val, ok}
+			return val, ok
+		}
+	}
+	// A slice phi may select among different fixed-length views of the same
+	// backing array. The semantic pass records the merged MIR proof; use its
+	// maximum length for verifier-bounded stdlib loops.
+	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpPhi && analysis != nil {
+		if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok && proof.Length.IsInt64() &&
+			proof.Length.Max >= 0 {
+			val := proof.Length.Max
+			memo[value] = int64BoolResult{val, true}
+			return val, true
+		}
+		if value.Function != nil && len(value.Def.PhiEdges) != 0 {
+			visiting[value] = true
+			maximum := int64(0)
+			allOK := true
+			for _, edge := range value.Def.PhiEdges {
+				length, ok := boundedByteSliceLengthMemoIR(value.Function.Value(edge.Value), analysis, visiting, memo)
+				if !ok {
+					allOK = false
+					break
+				}
+				maximum = max(maximum, length)
+			}
+			delete(visiting, value)
+			if !allOK {
+				memo[value] = int64BoolResult{}
+				return 0, false
+			}
+			memo[value] = int64BoolResult{maximum, true}
+			return maximum, true
+		}
+		memo[value] = int64BoolResult{}
+		return 0, false
+	}
+	val, ok := boundedSliceLengthIR(value, analysis, visiting)
+	memo[value] = int64BoolResult{val, ok}
+	return val, ok
+}
+
+func SliceFeedsStringConversionIR(value *ValueIR) bool { return sliceFeedsStringConversionIR(value) }
+func StaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (StaticSliceLayout, bool) {
+	return staticSliceLayoutOfIR(function, value, visiting)
+}
+func StaticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (StaticAppendLayoutIR, bool) {
+	return staticAppendLayoutForLowerIR(function, call)
+}
+func StaticSequenceLengthIR(function *FunctionIR, value *ValueIR, builtin string) (int64, bool) {
+	return staticSequenceLengthIR(function, value, builtin)
+}
+func EnsureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	return ensureDynamicSliceBoundsIR(instruction, analysis)
+}
+func DynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	return dynamicMakeSliceProofIR(value, analysis)
+}
+func DynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
+	return dynamicSliceProofForValueIR(value, analysis)
+}
+func LocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (pointerFactIR, bool) {
+	return localStackPointerFactIR(value, at, analysis, visiting)
+}
+func RefreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
+	refreshSliceIndexProofsIR(value, proof, analysis)
+}
+func ObservedSliceLengthAtIR(function *FunctionIR, slice ValueID, at *InstructionIR) *ValueIR {
+	return observedSliceLengthAtIR(function, slice, at)
+}
+func SliceIndexGuardDominatesIR(function *FunctionIR, slice, index ValueID, access *InstructionIR) bool {
+	return sliceIndexGuardDominatesIR(function, slice, index, access)
+}
+func MergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
+	return mergeDynamicSlicePhiProofIR(value, analysis, visiting)
+}
+func LocalSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayoutIR, bool) {
+	return localSliceMemoryLayoutOfIR(value, analysis, sizes)
+}
+func CopySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (LocalSliceMemoryLayoutIR, bool) {
+	return copySliceLayoutOfIR(value, analysis, sizes)
+}
+func CopySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (LocalSliceMemoryLayoutIR, LocalSliceMemoryLayoutIR, bool) {
+	return copySliceLayoutsOfIR(call, analysis)
+}
+func ProvenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) mir.MemProvenance {
+	return provenanceForValueIR(value, at, analysis)
+}
+func MakeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
+	return makeSliceCapacityBoundIR(fn, id, analysis, state, seen)
+}
+func BoundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedStringLengthIR(value, analysis, seen)
+}
+func BoundedStringValueIR(value *ValueIR, analysis *functionAnalysis) bool {
+	return boundedStringValueIR(value, analysis)
+}
+func BoundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedSliceLengthIR(value, analysis, seen)
+}
+func BoundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
+	return boundedByteSliceLengthIR(value, analysis, seen)
+}
+func ByteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
+	return byteSliceBackingIsProven(value, analysis)
+}
+func ExactStringLength(value *ValueIR) (int64, bool) { return exactStringLength(value) }
+func StringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
+	return stringHasSafeReturnLifetime(value, seen)
+}
+func StringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnalysis) bool {
+	return stringSliceBoundsWithAnalysis(slice, analysis)
+}
+func StringSliceBounds(slice *InstructionIR) (low, high int64, ok bool) {
+	return stringSliceBounds(slice)
+}
+func UTF8RuneWidth(value int64) int { return utf8RuneWidth(value) }
+func IsSelfShrinkingSubsequenceIR(val, targetPhi *ValueIR, seen map[*ValueIR]bool) bool {
+	return isSelfShrinkingSubsequenceIR(val, targetPhi, seen)
+}
+func IsCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *functionAnalysis) bool {
+	return isCommCallIR(callee, external, analysis)
+}
+func PointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysis *functionAnalysis) (pointerFactIR, bool) {
+	return pointerAliasFactIR(value, known, analysis)
+}
+func SliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) integerRange {
+	return sliceLengthRangeAtIR(value, proof, at, analysis, visiting)
+}
+
+func asmSize(size int) asm.Size {
+	switch size {
+	case 1:
+		return asm.Byte
+	case 2:
+		return asm.Half
+	case 4:
+		return asm.Word
+	default:
+		return asm.DWord
+	}
+}
+
+func structOffsets(structure *types.Struct, sizes types.Sizes) []int64 {
+	return sizes.Offsetsof(structFields(structure))
+}
+
+func isUnsafeBuiltinCallIR(call *CallCommonIR, name string) bool {
+	return mir.IsUnsafeBuiltinCall(call, name)
+}
+
+func isUnsafeSliceCallIR(call *CallCommonIR) bool { return mir.IsUnsafeSliceCall(call) }
+
+func goMapSemanticErrorIR(function *FunctionIR, position token.Pos, reason rejectionReason, message string) error {
+	if function != nil && function.Source != nil && function.Source.Fset != nil {
+		return semanticError(function.Source.Fset, position, reason, message)
+	}
+	return FormatError("ruraq: %v: %s", reason, message)
+}
+
+func isDescriptorSliceElement(elem types.Type) bool {
+	return isStringType(elem) || isByteSliceType(elem)
+}
+
+func DominatingStringLenLowerBoundIR(fn *FunctionIR, inst *InstructionIR, baseID ValueID) (int64, bool) {
+	return dominatingStringLenLowerBoundIR(fn, inst, baseID)
 }

@@ -1321,12 +1321,6 @@ func TestFlowStateCOWSnapshotInvariance(t *testing.T) {
 func TestFlowAnalysis4000InstructionsPerformance(t *testing.T) {
 	const numInsns = 4000
 
-	prevHost := host
-	host.PlanRepeatedDefersIR = func(*mir.Func, *types.Info, []*mir.Block, types.Sizes, string) map[*mir.Inst]mir.RepeatedDeferPlan {
-		return nil
-	}
-	t.Cleanup(func() { host = prevHost })
-
 	fn := &mir.Func{Name: "LargeFlow4000", PkgPath: "example.com/app", Values: []*mir.Value{nil}}
 	blk := &mir.Block{Function: fn, Index: 0}
 	fn.Blocks = []*mir.Block{blk}

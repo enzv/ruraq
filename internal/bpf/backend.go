@@ -90,7 +90,6 @@ type (
 	PacketGuard                 = mir.PacketGuard
 	functionAnalysis            = mir.FunctionAnalysis
 	flowStateIR                 = mir.FlowStateIR
-	valueOrderIR                = mir.ValueOrderIR
 	integerRange                = mir.IntegerRange
 	pointerFactIR               = mir.PointerFactIR
 	dynamicSliceProofIR         = mir.DynamicSliceProofIR
@@ -128,15 +127,15 @@ type (
 )
 
 const (
-	VerifierScalar           = isa.VerifierScalar
-	VerifierStackPointer     = isa.VerifierStackPointer
-	VerifierContextPointer   = isa.VerifierContextPointer
-	VerifierUnknownPointer   = isa.VerifierUnknownPointer
-	helperPure               = isa.HelperPure
-	helperReadOnly           = isa.HelperReadOnly
-	helperMapLookup          = isa.HelperMapLookup
-	helperMapUpdate          = isa.HelperMapUpdate
-	helperMapDelete          = isa.HelperMapDelete
+	VerifierScalar         = isa.VerifierScalar
+	VerifierStackPointer   = isa.VerifierStackPointer
+	VerifierContextPointer = isa.VerifierContextPointer
+	VerifierUnknownPointer = isa.VerifierUnknownPointer
+	helperPure             = isa.HelperPure
+	helperReadOnly         = isa.HelperReadOnly
+	helperMapLookup        = isa.HelperMapLookup
+	helperMapUpdate        = isa.HelperMapUpdate
+	helperMapDelete        = isa.HelperMapDelete
 
 	coreFieldByteOffset = obj.COREFieldByteOffset
 	coreFieldExists     = obj.COREFieldExists
@@ -159,15 +158,6 @@ const (
 	linuxErrnoEEXIST   = 17
 	linuxErrnoEINVAL   = 22
 	linuxErrnoEMSGSIZE = 90
-
-	regionUnknown = mir.MemUnknown
-	regionNull    = mir.MemNull
-	regionPacket  = mir.MemPacket
-	regionRodata  = mir.MemRodata
-	regionData    = mir.MemData
-	regionMapVal  = mir.MemMapVal
-	regionStack   = mir.MemStack
-	regionScratch = mir.MemScratch
 
 	NoValue    = mir.NoValue
 	ValParam   = mir.ValParam
@@ -221,13 +211,13 @@ const (
 	exactContractTaskIdentity      = mir.ExactContractTaskIdentity
 	exactContractContextBackground = mir.ExactContractContextBackground
 	exactContractBoolToUint8       = mir.ExactContractBoolToUint8
-	exactContractEnvTelemetry   = mir.ExactContractEnvTelemetry
-	exactContractByteAlgLeaf    = mir.ExactContractByteAlgLeaf
-	exactContractErrorsIs       = mir.ExactContractErrorsIs
-	exactContractNetip          = mir.ExactContractNetip
-	exactContractRuntimeCallers = mir.ExactContractRuntimeCallers
-	exactContractNetUDPAddr     = mir.ExactContractNetUDPAddr
-	exactContractPtraceRegsPC   = mir.ExactContractPtraceRegsPC
+	exactContractEnvTelemetry      = mir.ExactContractEnvTelemetry
+	exactContractByteAlgLeaf       = mir.ExactContractByteAlgLeaf
+	exactContractErrorsIs          = mir.ExactContractErrorsIs
+	exactContractNetip             = mir.ExactContractNetip
+	exactContractRuntimeCallers    = mir.ExactContractRuntimeCallers
+	exactContractNetUDPAddr        = mir.ExactContractNetUDPAddr
+	exactContractPtraceRegsPC      = mir.ExactContractPtraceRegsPC
 
 	RegionUnknown      = mir.RegionUnknown
 	regionPacketRO     = mir.RegionPacketRO
@@ -341,8 +331,6 @@ const (
 	bpfIterNumNextKfunc     = mir.BPFIterNumNextKfunc
 	bpfIterNumDestroyKfunc  = mir.BPFIterNumDestroyKfunc
 	bpfIterNumStructName    = mir.BPFIterNumStructName
-
-	maxScratchpadValueSize = mir.MaxScratchpadValueSize
 )
 
 var (
@@ -356,7 +344,7 @@ var (
 	binaryParametersProjection = obj.BinaryParametersProjection
 )
 
-func FormatError(format string, args ...any) error { return diag.Errorf(format, args...) }
+func FormatError(format string, args ...any) error  { return diag.Errorf(format, args...) }
 func WrapError(operation string, cause error) error { return diag.Wrap(operation, cause) }
 
 func classifyHelperEffect(fn asm.BuiltinFunc) isa.HelperEffectKind {
@@ -408,39 +396,47 @@ func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder b
 	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }
 
-func qualifiedFunctionIR(fn *FunctionIR) string                 { return fn.QualifiedName() }
-func sameType(l, r types.Type) bool                             { return mir.SameType(l, r) }
-func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool)  { return mir.ConstantInt64(fn, id) }
-func packetRegion(t types.Type, path string) RegionKind         { return mir.PacketRegion(t, path) }
-func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool      { return mir.IsUnsafeBuiltinCall(c, n) }
-func isUnsafeSliceDataCallIR(c *CallCommonIR) bool              { return mir.IsUnsafeSliceDataCall(c) }
-func isUnsafeSliceCallIR(c *CallCommonIR) bool                  { return mir.IsUnsafeSliceCall(c) }
-func isUnsafePointerConversionIR(s, d types.Type) bool          { return mir.IsUnsafePointerConversion(s, d) }
-func isInterfaceType(typ types.Type) bool                       { return mir.IsInterfaceType(typ) }
-func isPointerType(typ types.Type) bool                         { return mir.IsPointerType(typ) }
-func isIOReaderAtType(typ types.Type) bool                      { return mir.IsIOReaderAtType(typ) }
-func supportedInterfaceConcreteValue(typ types.Type) bool       { return mir.SupportedInterfaceConcreteValue(typ) }
-func identicalFunctionTypes(l, r types.Type) bool               { return mir.IdenticalFunctionTypes(l, r) }
+func qualifiedFunctionIR(fn *FunctionIR) string                { return fn.QualifiedName() }
+func sameType(l, r types.Type) bool                            { return mir.SameType(l, r) }
+func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.ConstantInt64(fn, id) }
+func packetRegion(t types.Type, path string) RegionKind        { return mir.PacketRegion(t, path) }
+func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool     { return mir.IsUnsafeBuiltinCall(c, n) }
+func isUnsafeSliceDataCallIR(c *CallCommonIR) bool             { return mir.IsUnsafeSliceDataCall(c) }
+func isUnsafeSliceCallIR(c *CallCommonIR) bool                 { return mir.IsUnsafeSliceCall(c) }
+func isUnsafePointerConversionIR(s, d types.Type) bool         { return mir.IsUnsafePointerConversion(s, d) }
+func isInterfaceType(typ types.Type) bool                      { return mir.IsInterfaceType(typ) }
+func isPointerType(typ types.Type) bool                        { return mir.IsPointerType(typ) }
+func isIOReaderAtType(typ types.Type) bool                     { return mir.IsIOReaderAtType(typ) }
+func supportedInterfaceConcreteValue(typ types.Type) bool {
+	return mir.SupportedInterfaceConcreteValue(typ)
+}
+func identicalFunctionTypes(l, r types.Type) bool { return mir.IdenticalFunctionTypes(l, r) }
 func resolveStaticFunctionArgumentIR(fn *FunctionIR, id ValueID) (*FunctionIR, []ValueID, bool) {
 	return mir.ResolveStaticFunctionArgument(fn, id)
 }
 func closureCaptureNeedsNullGuardIR(fn *FunctionIR, fv *ValueIR) bool {
 	return mir.ClosureCaptureNeedsNullGuard(fn, fv)
 }
-func isBoundMethodThunkIR(fn *FunctionIR) bool                  { return mir.IsBoundMethodThunk(fn) }
+func isBoundMethodThunkIR(fn *FunctionIR) bool { return mir.IsBoundMethodThunk(fn) }
 func validateSubprogramSignatureWithFunctionParameters(c callConvention, sig *types.Signature, fp map[int]bool) error {
 	return mir.ValidateSubprogramSignature(c, sig, fp)
 }
-func supportedStackPointerParameter(typ types.Type) bool        { return mir.SupportedStackPointerParameter(typ) }
-func subprogramUsesIndirectResult(sig *types.Signature) bool    { return mir.SubprogramUsesIndirectResult(sig) }
+func supportedStackPointerParameter(typ types.Type) bool {
+	return mir.SupportedStackPointerParameter(typ)
+}
+func subprogramUsesIndirectResult(sig *types.Signature) bool {
+	return mir.SubprogramUsesIndirectResult(sig)
+}
 func subprogramIndirectResultType(sig *types.Signature) (types.Type, bool) {
 	return mir.SubprogramIndirectResultType(sig)
 }
 func layoutSubprogramResults(sig *types.Signature, sizes types.Sizes) (mir.SubprogramResultLayout, error) {
 	return mir.LayoutSubprogramResults(sig, sizes)
 }
-func supportedSliceParameterType(typ types.Type) bool           { return mir.SupportedSliceParameterType(typ) }
-func signatureArgumentRegisterCount(sig *types.Signature) int   { return mir.SignatureArgumentRegisterCount(sig) }
+func supportedSliceParameterType(typ types.Type) bool { return mir.SupportedSliceParameterType(typ) }
+func signatureArgumentRegisterCount(sig *types.Signature) int {
+	return mir.SignatureArgumentRegisterCount(sig)
+}
 func signatureArgumentRegisterOffset(sig *types.Signature, index int) (int, error) {
 	return mir.SignatureArgumentRegisterOffset(sig, index)
 }
@@ -456,9 +452,8 @@ func signatureArgumentType(sig *types.Signature, idx int) types.Type {
 func planSubprogramABISignatureIR(sig *types.Signature, freeVars []types.Type, sizes types.Sizes, asyncFailure bool, cb map[int]FunctionParameterPlanIR, fp map[int]bool, forceFrame ...bool) (CallLayout, error) {
 	return mir.PlanSubprogramABISignature(sig, freeVars, sizes, asyncFailure, cb, fp, forceFrame...)
 }
-func typeSizeof(typ types.Type, sizes types.Sizes) int64      { return mir.TypeSizeof(typ, sizes) }
+func typeSizeof(typ types.Type, sizes types.Sizes) int64        { return mir.TypeSizeof(typ, sizes) }
 func structOffsets(st *types.Struct, sizes types.Sizes) []int64 { return mir.StructOffsets(st, sizes) }
-func canReadProvenance(p memProvenance, width int64) bool     { return mir.CanReadProvenance(p, width) }
 func rodataStructPtrGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructPtrInfo, bool) {
 	return mir.RodataStructPtrGlobalForValue(fn, val, globals)
 }
@@ -476,9 +471,6 @@ func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalL
 }
 func rodataStringSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataStringSliceInfo, bool) {
 	return mir.RodataStringSliceGlobalForValue(fn, val, globals)
-}
-func rodataMemPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataMemFieldInfo, bool) {
-	return mir.RodataMemPtrForValue(fn, val, globals)
 }
 func foldedOnceValuePtrAddressForValueIR(fn *FunctionIR, addr *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataMemFieldInfo, bool) {
 	return mir.FoldedOnceValuePtrAddressForValue(fn, addr, globals)
@@ -501,31 +493,9 @@ func functionPlanArena(plan FunctionPlan) *arenaFunctionPlan {
 // FunctionAnalysis is a type alias to mir.FunctionAnalysis.
 type FunctionAnalysis = mir.FunctionAnalysis
 
-func rangeOfValueIR(function *FunctionIR, id ValueID, state flowStateIR) integerRange {
-	return mir.RangeOfValueIR(function, id, state)
-}
-func exactRange(value int64) integerRange                  { return mir.ExactIntRange(value) }
-func copyRange(value integerRange) integerRange            { return value }
-func addExactRanges(left, right integerRange) integerRange { return mir.AddExactRanges(left, right) }
-func addExactOffset(base integerRange, delta int64) integerRange {
-	return mir.AddExactOffset(base, delta)
-}
-func multiplyRange(value integerRange, factor int64) integerRange {
-	return mir.MultiplyRange(value, factor)
-}
-func intersectRange(left, right integerRange) integerRange { return mir.IntersectRange(left, right) }
-func gcd(left, right int) int                              { return check.GCD(left, right) }
-func reverseComparison(operator token.Token) token.Token   { return check.ReverseComparison(operator) }
-func inverseComparison(operator token.Token) token.Token   { return check.InverseComparison(operator) }
-func isAddressablePointerKind(kind mir.PointerKind) bool   { return check.IsAddressablePointerKind(kind) }
-func joinPointerFactsIR(left, right pointerFactIR, widen bool) (pointerFactIR, bool) {
-	return check.JoinPointerFactsIR(left, right, widen)
-}
+func isAddressablePointerKind(kind mir.PointerKind) bool { return check.IsAddressablePointerKind(kind) }
 func sliceProofForValueIR(value *ValueIR, proofs map[*ValueIR]dynamicSliceProofIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
 	return check.SliceProofForValueIR(value, proofs, analysis)
-}
-func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, baseID, indexID ValueID, analysis *functionAnalysis, state flowStateIR) (integerRange, bool) {
-	return check.RangeIndexInductionRangeIR(function, access, baseID, indexID, analysis, state)
 }
 func feasibleEdgeIR(function *FunctionIR, from, to *BlockIR) bool {
 	return check.FeasibleEdgeIR(function, from, to)
@@ -705,9 +675,6 @@ func isReadOnlyStringMapGlobalType(typ types.Type) bool {
 }
 func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
 	return loader.RodataStringMapModifiedIR(functions, target)
-}
-func sentinelErrorCodeObject(object *types.Var, ruraqPackagePath string) (uint64, bool) {
-	return loader.SentinelErrorCodeObject(object, ruraqPackagePath)
 }
 func isRURAQType(typ types.Type, packagePath, name string) bool {
 	return mir.IsRURAQType(typ, packagePath, name)
@@ -1412,7 +1379,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			if instruction.Operation != IROpCall || instruction.Call == nil {
 				continue
 			}
-			if operation, ok := resolveMathRandV2OperationIR(instruction.Call.StaticExt); ok && operation.width == 64 {
+			if operation, ok := resolveMathRandV2OperationIR(instruction.Call.StaticExt); ok && operation.Width == 64 {
 				needsRandomScratch = true
 			}
 			if leafKind, ok := resolveRuntimeLeafOpIR(instruction.Call.StaticExt); ok {
@@ -1824,8 +1791,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				deferredIR := instructionIR
 				var err error
 				if rawPlan, repeated := analysis.DeferLoopPlansIR[deferredIR]; repeated {
-					plan, _ := rawPlan.Raw.(repeatedDeferPlanIR)
-					offset, err := b.allocateAligned(int(plan.totalSize), int(plan.alignment))
+					plan, _ := rawPlan.Raw.(check.RepeatedDeferPlanIR)
+					offset, err := b.allocateAligned(int(plan.TotalSize), int(plan.Alignment))
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -3017,7 +2984,7 @@ func (b *backend) canSkipDeadValueSlotIR(inst *InstructionIR, value *ValueIR) bo
 	}
 	if inst.Operation == IROpCall && inst.Call != nil && inst.Call.Builtin == "copy" {
 		dst, src, ok := copySliceLayoutsOfIR(inst, b.analysis)
-		if !ok || !dst.length.IsExact() || !src.length.IsExact() {
+		if !ok || !dst.Length.IsExact() || !src.Length.IsExact() {
 			return false
 		}
 	}
@@ -3455,8 +3422,8 @@ func (b *backend) lower() (asm.Instructions, error) {
 	for _, deferred := range deferLoopSites {
 		storage := b.deferLoopStorage[deferred]
 		b.storeDeferImmediate(b.deferLoopCountOffset(storage), 0, 8)
-		for slot := range storage.plan.maxCalls {
-			for index, size := range storage.plan.argumentSizes {
+		for slot := range storage.plan.MaxCalls {
+			for index, size := range storage.plan.ArgumentSizes {
 				offset := b.deferLoopArgumentOffset(storage, slot, index)
 				b.storeDeferImmediate(offset, 0, int(size))
 			}
@@ -5015,7 +4982,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		return nil
 	case IROpSend:
 		if b.channels != nil && b.channels.PanicSendsIR[instructionIR].Ok {
-			unwind, supported := planClosedChannelSendRecoveryIR(b.irFunction, b.irFunction.Blocks, instructionIR)
+			unwind, supported := check.PlanClosedChannelSendRecoveryIR(b.irFunction, b.irFunction.Blocks, instructionIR)
 			if !supported {
 				return FormatError("closed-channel send has no bounded recovery plan")
 			}
@@ -5478,8 +5445,8 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			}
 			return FormatError("unsupported dynamic error type %s", concrete.Type)
 		}
-		if unwind, supported := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks); supported && unwind.panic != nil && unwind.panic.Operation == IROpPanic && len(unwind.panic.Args) == 1 {
-			if unwind.panic.Args[0] == instructionIR.ID {
+		if unwind, supported := check.PlanExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks); supported && unwind.Panic != nil && unwind.Panic.Operation == IROpPanic && len(unwind.Panic.Args) == 1 {
+			if unwind.Panic.Args[0] == instructionIR.ID {
 				return nil
 			}
 		}
@@ -5558,7 +5525,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				}
 			}
 		case IROpTypeAssert:
-			if _, supported := planStaticTypeAssertIR(tupleIR); supported || recoverTypeAssertAlwaysFailsIR(tupleIR, b.recoveryFunctionsIR()) {
+			if _, supported := planStaticTypeAssertIR(tupleIR); supported || check.RecoverTypeAssertAlwaysFailsIR(tupleIR, b.recoveryFunctionsIR()) {
 				return nil
 			}
 		case IROpCall:
@@ -5706,8 +5673,8 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if !rangeFuncProtocolPanicProvenIR(instructionIR, b.analysis.FunctionParameterIR) &&
 			!panicIsStaticallyUnreachableIR(b.irFunction, instructionIR, b.analysis) &&
 			!isSentinelErrorPanicIR(b.irFunction, instructionIR, b.packagePath) {
-			unwind, supported := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks)
-			if !supported || unwind.panic != instructionIR {
+			unwind, supported := check.PlanExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks)
+			if !supported || unwind.Panic != instructionIR {
 				return FormatError("panic lowering requires a verified rangefunc guard or bounded explicit-recovery plan")
 			}
 			return b.lowerRecoveredPanic(unwind)
@@ -6139,7 +6106,7 @@ func (b *backend) lowerBinOpIR(operation *InstructionIR) error {
 		}
 		return b.lowerSoftFloatBinary(operation)
 	}
-	if result, proven := recoverNilComparisonIR(operation, b.recoveryFunctionsIR()); proven {
+	if result, proven := check.RecoverNilComparisonIR(operation, b.recoveryFunctionsIR()); proven {
 		if result {
 			b.emit(asm.Mov.Imm(asm.R0, 1))
 		} else {
@@ -6945,8 +6912,8 @@ func (b *backend) emitSubprogramCall(symbol string) error {
 // lowerPhiCopies applies the Phi assignments for one CFG edge simultaneously.
 // R5 is available as a scratch register here: scalar allocation uses R6-R9,
 // and the edge block contains no calls.
-func (b *backend) panicRecoveryPlan() (explicitPanicRecoveryPlanIR, bool) {
-	if unwind, ok := planExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks); ok {
+func (b *backend) panicRecoveryPlan() (check.ExplicitPanicRecoveryPlanIR, bool) {
+	if unwind, ok := check.PlanExplicitPanicRecoveryIR(b.irFunction, b.irFunction.Blocks); ok {
 		return unwind, true
 	}
 	if b.channels != nil {
@@ -6954,19 +6921,19 @@ func (b *backend) panicRecoveryPlan() (explicitPanicRecoveryPlanIR, bool) {
 			if !resolution.Ok || send == nil || send.Block == nil || send.Block.Function != b.irFunction {
 				continue
 			}
-			return planClosedChannelSendRecoveryIR(b.irFunction, b.irFunction.Blocks, send)
+			return check.PlanClosedChannelSendRecoveryIR(b.irFunction, b.irFunction.Blocks, send)
 		}
 	}
-	return explicitPanicRecoveryPlanIR{}, false
+	return check.ExplicitPanicRecoveryPlanIR{}, false
 }
 
 func (b *backend) lowerDefers() error {
 	var deferred []*InstructionIR
 	if unwind, ok := b.panicRecoveryPlan(); ok {
-		deferred = unwind.defers
+		deferred = unwind.Defers
 	} else {
 		var ok bool
-		deferred, ok = deferredCallsForAnalysisIR(b.irFunction, b.analysis)
+		deferred, ok = check.DeferredCallsForAnalysisIR(b.irFunction, b.analysis)
 		if !ok {
 			return FormatError("defer requires a statically ordered normal-return path")
 		}
@@ -6992,14 +6959,14 @@ func (b *backend) lowerDefers() error {
 	return nil
 }
 
-func (b *backend) lowerRecoveredPanic(unwind explicitPanicRecoveryPlanIR) error {
-	if unwind.site == nil || unwind.result == nil {
+func (b *backend) lowerRecoveredPanic(unwind check.ExplicitPanicRecoveryPlanIR) error {
+	if unwind.Site == nil || unwind.Result == nil {
 		return FormatError("recovered panic has no verified trigger or named result")
 	}
 	if err := b.lowerDefers(); err != nil {
 		return err
 	}
-	storage, ok := b.localsIR[unwind.result.ID]
+	storage, ok := b.localsIR[unwind.Result.ID]
 	if !ok {
 		return FormatError("recovered panic result has no caller-visible local storage")
 	}
@@ -7255,20 +7222,6 @@ func xdpFragmentReadAtIntrinsicIR(function *FunctionIR, plans map[*FunctionIR]Fu
 	return found
 }
 
-func xdpFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
-	if function == nil || call == nil || call.Operation != IROpCall || call.Call == nil {
-		return false
-	}
-	callee := call.Call.ExternalFunction()
-	if callee == nil || !isXDPReadAtExternal(callee, callee.PkgPath) {
-		return false
-	}
-	if call.Call.IsInvoke {
-		return call.Call.Method != nil && call.Call.Method.Name() == "ReadAt" && len(call.Call.Args) == 2
-	}
-	return len(call.Call.Args) == 3
-}
-
 func invalidStringReturnLifetimeIR(function *FunctionIR) bool {
 	if function == nil || function.Signature == nil {
 		return false
@@ -7306,10 +7259,10 @@ func (b *backend) lowerDynamicCopySliceIR(slice *InstructionIR) error {
 	}
 	value := b.irValue(slice.ID)
 	layout, ok := copySliceLayoutOfIR(value, b.analysis, b.sizes)
-	if !ok || !layout.dynamicStart || layout.backing == NoValue {
+	if !ok || !layout.DynamicStart || layout.Backing == NoValue {
 		return FormatError("dynamic copy slice has no bounded local backing proof")
 	}
-	if layout.backingMaximum > 8 {
+	if layout.BackingMaximum > 8 {
 		return FormatError("dynamic slice offsets in copy require fixed backing arrays of at most 8 elements")
 	}
 	startSlot, hasStart := b.sliceStartSlotsIR[slice.ID]
@@ -7318,7 +7271,7 @@ func (b *backend) lowerDynamicCopySliceIR(slice *InstructionIR) error {
 	if !hasStart || !hasLength || !hasCapacity {
 		return FormatError("dynamic copy slice has no planned descriptors")
 	}
-	backing := b.irValue(layout.backing)
+	backing := b.irValue(layout.Backing)
 	base := b.irValue(slice.Args[0])
 	if backing == nil || base == nil {
 		return FormatError("dynamic copy slice backing is missing from module IR")
@@ -8683,61 +8636,6 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 	return nil
 }
 
-type lowerStaticAppendLayoutIR struct {
-	base       staticSliceLayoutIR
-	result     staticSliceLayoutIR
-	fromSlice  bool
-	source     staticSliceLayoutIR
-	values     []ValueID
-	appendSize int64
-}
-
-func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (lowerStaticAppendLayoutIR, bool) {
-	if function == nil || call == nil || call.Call == nil || call.Call.Builtin != "append" || len(call.Call.Args) == 0 {
-		return lowerStaticAppendLayoutIR{}, false
-	}
-	base, ok := staticSliceLayoutOfIR(function, function.Value(call.Call.Args[0]), make(map[ValueID]bool))
-	if !ok || (!isScalar(base.element) && !isDescriptorSliceElement(base.element)) {
-		return lowerStaticAppendLayoutIR{}, false
-	}
-	appended := lowerStaticAppendLayoutIR{base: base, result: base}
-	if len(call.Call.Args) == 1 {
-		return appended, true
-	}
-	if len(call.Call.Args) == 2 {
-		value := function.Value(call.Call.Args[1])
-		if value == nil {
-			return lowerStaticAppendLayoutIR{}, false
-		}
-		if sourceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
-			source, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool))
-			if !ok || !types.Identical(types.Unalias(sourceType.Elem()), types.Unalias(base.element)) {
-				return lowerStaticAppendLayoutIR{}, false
-			}
-			appended.fromSlice = true
-			appended.source = source
-			appended.appendSize = source.length
-		} else {
-			appended.values = append(appended.values, call.Call.Args[1])
-			appended.appendSize = 1
-		}
-	} else {
-		appended.values = append(appended.values, call.Call.Args[1:]...)
-		appended.appendSize = int64(len(appended.values))
-	}
-	for _, id := range appended.values {
-		value := function.Value(id)
-		if value == nil || !types.AssignableTo(value.Type, base.element) {
-			return lowerStaticAppendLayoutIR{}, false
-		}
-	}
-	if appended.appendSize < 0 || base.length > base.capacity-appended.appendSize {
-		return lowerStaticAppendLayoutIR{}, false
-	}
-	appended.result.length += appended.appendSize
-	return appended, true
-}
-
 func (b *backend) lowerBuiltinAppend(call *InstructionIR) error {
 	appended, ok := staticAppendLayoutForLowerIR(b.irFunction, call)
 	if !ok {
@@ -8749,30 +8647,30 @@ func (b *backend) lowerBuiltinAppend(call *InstructionIR) error {
 		}
 		return FormatError("built-in append requires fixed backing storage and a proven no-growth result")
 	}
-	stride := b.sizes.Sizeof(appended.base.element)
-	if stride <= 0 || appended.base.length < 0 || appended.result.capacity < 0 {
+	stride := b.sizes.Sizeof(appended.Base.Element)
+	if stride <= 0 || appended.Base.Length < 0 || appended.Result.Capacity < 0 {
 		return FormatError("built-in append has an invalid fixed backing layout")
 	}
-	destinationOffset := appended.base.length * stride
+	destinationOffset := appended.Base.Length * stride
 	if destinationOffset < 0 || destinationOffset > math.MaxInt16 {
 		return FormatError("built-in append destination exceeds the stack addressing range")
 	}
 	_ = b.loadIR(call.Call.Args[0], asm.R1)
-	if appended.fromSlice {
-		if appended.source.offset < 0 || appended.source.offset > math.MaxInt16 {
+	if appended.FromSlice {
+		if appended.Source.Offset < 0 || appended.Source.Offset > math.MaxInt16 {
 			return FormatError("built-in append source exceeds the stack addressing range")
 		}
 		_ = b.loadIR(call.Call.Args[1], asm.R2)
 		backwards := false
-		if appended.base.backing == appended.source.backing {
-			destinationStart := appended.base.offset + appended.base.length
-			backwards = destinationStart > appended.source.offset &&
-				destinationStart < appended.source.offset+appended.source.length
+		if appended.Base.Backing == appended.Source.Backing {
+			destinationStart := appended.Base.Offset + appended.Base.Length
+			backwards = destinationStart > appended.Source.Offset &&
+				destinationStart < appended.Source.Offset+appended.Source.Length
 		}
-		for copied := int64(0); copied < appended.appendSize; copied++ {
+		for copied := int64(0); copied < appended.AppendSize; copied++ {
 			index := copied
 			if backwards {
-				index = appended.appendSize - copied - 1
+				index = appended.AppendSize - copied - 1
 			}
 			sourceElementOffset := index * stride
 			destinationElementOffset := destinationOffset + index*stride
@@ -8780,29 +8678,29 @@ func (b *backend) lowerBuiltinAppend(call *InstructionIR) error {
 				destinationElementOffset < 0 || destinationElementOffset+stride > math.MaxInt16 {
 				return FormatError("built-in append element exceeds the stack addressing range")
 			}
-			if isDescriptorSliceElement(appended.base.element) {
+			if isDescriptorSliceElement(appended.Base.Element) {
 				b.emitDescriptorElementCopy(asm.R1, asm.R2, int16(destinationElementOffset), int16(sourceElementOffset), stride)
 			} else {
 				b.emit(
-					asm.LoadMem(asm.R0, asm.R2, int16(sourceElementOffset), b.scalarSize(appended.base.element)),
-					asm.StoreMem(asm.R1, int16(destinationElementOffset), asm.R0, b.scalarSize(appended.base.element)),
+					asm.LoadMem(asm.R0, asm.R2, int16(sourceElementOffset), b.scalarSize(appended.Base.Element)),
+					asm.StoreMem(asm.R1, int16(destinationElementOffset), asm.R0, b.scalarSize(appended.Base.Element)),
 				)
 			}
 		}
 	} else {
-		for index, valueID := range appended.values {
+		for index, valueID := range appended.Values {
 			elementOffset := destinationOffset + int64(index)*stride
 			if elementOffset < 0 || elementOffset+stride > math.MaxInt16 {
 				return FormatError("built-in append element exceeds the stack addressing range")
 			}
-			if isDescriptorSliceElement(appended.base.element) {
-				if err := b.emitDescriptorElementStore(asm.R1, int16(elementOffset), valueID, appended.base.element); err != nil {
+			if isDescriptorSliceElement(appended.Base.Element) {
+				if err := b.emitDescriptorElementStore(asm.R1, int16(elementOffset), valueID, appended.Base.Element); err != nil {
 					return err
 				}
 			} else {
 				_ = b.loadIR(valueID, asm.R0)
-				b.normalize(asm.R0, appended.base.element)
-				b.emit(asm.StoreMem(asm.R1, int16(elementOffset), asm.R0, b.scalarSize(appended.base.element)))
+				b.normalize(asm.R0, appended.Base.Element)
+				b.emit(asm.StoreMem(asm.R1, int16(elementOffset), asm.R0, b.scalarSize(appended.Base.Element)))
 			}
 		}
 	}
@@ -10229,7 +10127,7 @@ func (b *backend) lowerStaticTypeAssertIR(assertionIR *InstructionIR) error {
 	if assertionIR == nil || assertionIR.Operation != IROpTypeAssert || len(assertionIR.Args) != 1 {
 		return FormatError("type assertion has no MIR representation")
 	}
-	if recoverTypeAssertAlwaysFailsIR(assertionIR, b.callSymbolsIR) {
+	if check.RecoverTypeAssertAlwaysFailsIR(assertionIR, b.callSymbolsIR) {
 		valueResult, okResult := typeAssertExtractsIR(assertionIR)
 		if valueResult != NoValue {
 			b.emit(asm.Mov.Imm(asm.R0, 0))
@@ -10339,7 +10237,6 @@ func arenaAddressSpaceCast(register asm.Register) asm.Instruction {
 		Constant: 1, // (dst_as << 16) | src_as == (0 << 16) | 1
 	}
 }
-
 
 // --- Exported API for root internal/ and sibling host bridges ---
 
@@ -10710,7 +10607,7 @@ func FromMIRKernelOperationContract(op mir.KernelOperationContract) KernelOperat
 	}
 }
 
-// --- Thin bridge exports for internal/foundation.go (check.Host & loader/compile hooks) ---
+// --- Thin bridge exports for internal/compiler.go ---
 
 func IsContextType(typ types.Type, packagePath, name string) bool {
 	return isContextType(typ, packagePath, name)
@@ -10722,20 +10619,8 @@ func IsNamedPointerType(typ types.Type, packagePath, name string) bool {
 func IsKernelSocketPointerType(typ types.Type, packagePath string) bool {
 	return isKernelSocketPointerType(typ, packagePath)
 }
-func IsKernelFilePointerType(typ types.Type, packagePath string) bool {
-	return isKernelFilePointerType(typ, packagePath)
-}
-func IsFileDynptrPointerType(typ types.Type, packagePath string) bool {
-	return isFileDynptrPointerType(typ, packagePath)
-}
 func IsCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	return isCompilerIntrinsic(function, packagePath)
-}
-func IsXDPContextRedirect(function *ExternalFunc, packagePath string) bool {
-	return isXDPContextRedirect(function, packagePath)
-}
-func IsSKContextRedirect(function *ExternalFunc, packagePath string) bool {
-	return isSKContextRedirect(function, packagePath)
 }
 func ObjectCalleeFromExternal(fn *ExternalFunc) objectCallee {
 	return objectCalleeFromExternal(fn)
@@ -10744,19 +10629,6 @@ func ResolveTaskIdentityCallIR(function *ExternalFunc) (string, bool) {
 	c, ok := resolveTaskIdentityCallIR(function)
 	return c.name, ok
 }
-func TaskIdentityAdmittedInContract(contract programContract) bool {
-	return taskIdentityAdmittedInContract(contract)
-}
-
-func AtomicCallObject(call *CallCommonIR) *types.Func { return atomicCallObject(call) }
-func SyncAtomicOperationObject(object *types.Func) (string, bool) {
-	op, ok := syncAtomicOperationObject(object)
-	return string(op), ok
-}
-func PlanAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	_, err := planAtomicCallIR(call, analysis)
-	return err
-}
 
 func ResolveSlogOperationIR(function *ExternalFunc) (any, bool) {
 	return resolveSlogOperationIR(function)
@@ -10764,86 +10636,26 @@ func ResolveSlogOperationIR(function *ExternalFunc) (any, bool) {
 func IsSlogAttrConstructorIR(function *ExternalFunc) bool {
 	return isSlogAttrConstructorIR(function)
 }
-func PlanSlogCallIR(instruction *InstructionIR, operation any, analysis *functionAnalysis) error {
-	op, _ := operation.(slogOperation)
-	_, err := planSlogCallIR(instruction, op, analysis)
-	return err
-}
 func SlogConstantStringIR(value *ValueIR) (string, bool) { return slogConstantStringIR(value) }
 
-func ResolveNetipOperationCodeIR(function *ExternalFunc) (int, bool) {
-	op, ok := resolveNetipOperationIR(function)
-	if !ok {
-		return 0, false
-	}
-	switch op {
-	case netipOpAddrFrom4:
-		return 1, true
-	case netipOpAddrPortFrom:
-		return 2, true
-	case netipOpAddrUnmap:
-		return 3, true
-	case netipOpAddrBitLen:
-		return 4, true
-	case netipOpAddrPrefix:
-		return 5, true
-	case netipOpAddrPortAddr:
-		return 6, true
-	case netipOpParse:
-		return 7, true
-	case netipOpPrefixFrom:
-		return 8, true
-	default:
-		return 100 + int(op), true
-	}
+func ResolveNetipOperationCodeIR(function *ExternalFunc) (check.NetipOp, bool) {
+	return check.ResolveNetipOperationIR(function)
 }
-func ValidateNetipCall(instruction *InstructionIR) error { return validateNetipCall(instruction) }
 func ParseNetipConstantIR(instruction *InstructionIR) (any, error) {
 	return parseNetipConstantIR(instruction)
 }
 func NetipInitializer(global *GlobalIR, module *ModuleIR) (any, error) {
 	return netipInitializer(global, module)
 }
-func ResolveTimeStdlibOperationCodeIR(function *ExternalFunc) (int, bool) {
-	op, ok := resolveTimeStdlibOperationIR(function)
-	if !ok {
-		return 0, false
-	}
-	switch op {
-	case timeStdlibNow:
-		return 1, true
-	case timeStdlibSince:
-		return 2, true
-	case timeStdlibSub:
-		return 3, true
-	case timeStdlibAdd:
-		return 4, true
-	case timeStdlibBefore:
-		return 5, true
-	case timeStdlibAfter:
-		return 6, true
-	case timeStdlibEqual:
-		return 7, true
-	case timeStdlibNanoseconds:
-		return 8, true
-	case timeStdlibMicroseconds:
-		return 9, true
-	case timeStdlibMilliseconds:
-		return 10, true
-	default:
-		return 100 + int(op), true
-	}
+func ResolveTimeStdlibOperationCodeIR(function *ExternalFunc) (check.TimeStdlibOperation, bool) {
+	return check.ResolveTimeStdlibOperationIR(function)
 }
 func ResolveMathRandV2OperationIR(function *ExternalFunc) (string, bool, bool) {
 	op, ok := resolveMathRandV2OperationIR(function)
-	return op.name, op.bounded, ok
+	return op.Name, op.Bounded, ok
 }
 func ResolveRuntimeLeafOpIR(ext *ExternalFunc) bool {
 	_, ok := resolveRuntimeLeafOpIR(ext)
-	return ok
-}
-func ResolveStringSequenceOperationIR(function *ExternalFunc) bool {
-	_, ok := resolveStringSequenceOperationIR(function)
 	return ok
 }
 func ValidateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
@@ -10853,9 +10665,6 @@ func ResolveByteAlgLeafIR(function *ExternalFunc) bool {
 	_, ok := resolveByteAlgLeafIR(function)
 	return ok
 }
-func ValidateByteAlgLeafCallIR(instruction *InstructionIR, analysis *functionAnalysis) error {
-	return validateByteAlgLeafCallIR(instruction, analysis)
-}
 func ResolveFloatBitsOperation(object *types.Func) bool {
 	_, ok := resolveFloatBitsOperation(object)
 	return ok
@@ -10864,215 +10673,27 @@ func IsMathFloatBitsFunction(object *types.Func) bool { return isMathFloatBitsFu
 func ValidateFloatBitsCall(callee types.Object, arguments []types.Type, result types.Type) error {
 	return validateFloatBitsCall(callee, arguments, result)
 }
-func ValidateHasher(ctor *InstructionIR, a *functionAnalysis) error {
-	return validateHasher(ctor, a)
-}
-func FNVWidthIR(fn *ExternalFunc) int               { return fnvWidthIR(fn) }
-func FNVReceiver(call *InstructionIR) *InstructionIR { return fnvReceiver(call) }
-func SentinelErrorCodeIR(global *GlobalIR, ruraqPackagePath string) (uint64, bool) {
-	return sentinelErrorCodeIR(global, ruraqPackagePath)
-}
-func IsWriteString(fn *ExternalFunc) bool                 { return isWriteString(fn) }
-func IsWriteStringIR(fn *ExternalFunc) bool               { return isWriteStringIR(fn) }
-func IsSequenceIndexCallIR(call *CallCommonIR) bool       { return isSequenceIndexCallIR(call) }
-func IsByteIndexSearchCallIR(call *CallCommonIR) bool     { return isByteIndexSearchCallIR(call) }
-func IsBoolToUint8Intrinsic(object *types.Func) bool      { return isBoolToUint8Intrinsic(object) }
-func IsErrorsIsFunctionIR(function *ExternalFunc) bool    { return isErrorsIsFunctionIR(function) }
-func IsRuntimeCallersIR(fn *ExternalFunc) bool            { return isRuntimeCallersIR(fn) }
-func IsNetUDPAddrFromAddrPortIR(fn *ExternalFunc) bool    { return isNetUDPAddrFromAddrPortIR(fn) }
-func IsUnixPtraceRegsPCIR(fn *ExternalFunc) bool          { return isUnixPtraceRegsPCIR(fn) }
-
-func StaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (mir.StaticSliceLayout, bool) {
-	l, ok := staticSliceLayoutOfIR(function, value, visiting)
-	return mir.StaticSliceLayout{Backing: l.backing, Element: l.element, Offset: l.offset, Length: l.length, Capacity: l.capacity}, ok
-}
-func StaticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (mir.StaticAppendLayout, bool) {
-	l, ok := staticAppendLayoutForLowerIR(function, call)
-	return mir.StaticAppendLayout{
-		Base:   mir.StaticSliceLayout{Backing: l.base.backing, Element: l.base.element, Offset: l.base.offset, Length: l.base.length, Capacity: l.base.capacity},
-		Result: mir.StaticSliceLayout{Backing: l.result.backing, Element: l.result.element, Offset: l.result.offset, Length: l.result.length, Capacity: l.result.capacity},
-	}, ok
-}
-func StaticSequenceLengthIR(function *FunctionIR, value *ValueIR, builtin string) (int64, bool) {
-	return staticSequenceLengthIR(function, value, builtin)
-}
-func LocalSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (mir.LocalSliceMemoryLayout, bool) {
-	l, ok := localSliceMemoryLayoutOfIR(value, analysis, sizes)
-	return mir.LocalSliceMemoryLayout{Element: l.element}, ok
-}
-func CopySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (mir.LocalSliceMemoryLayout, bool) {
-	l, ok := copySliceLayoutOfIR(value, analysis, sizes)
-	return mir.LocalSliceMemoryLayout{Element: l.element}, ok
-}
-func CopySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (mir.LocalSliceMemoryLayout, mir.LocalSliceMemoryLayout, bool) {
-	a, b, ok := copySliceLayoutsOfIR(call, analysis)
-	return mir.LocalSliceMemoryLayout{Element: a.element}, mir.LocalSliceMemoryLayout{Element: b.element}, ok
-}
-func DynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return dynamicSliceProofForValueIR(value, analysis)
-}
-func DynamicMakeSliceProofIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return dynamicMakeSliceProofIR(value, analysis)
-}
-func EnsureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return ensureDynamicSliceBoundsIR(instruction, analysis)
-}
-func MergeDynamicSlicePhiProofIR(value *ValueIR, analysis *functionAnalysis, visiting map[ValueID]bool) (dynamicSliceProofIR, bool) {
-	return mergeDynamicSlicePhiProofIR(value, analysis, visiting)
-}
-func MakeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
-	return makeSliceCapacityBoundIR(fn, id, analysis, state, seen)
-}
-func RefreshSliceIndexProofsIR(value *ValueIR, proof dynamicSliceProofIR, analysis *functionAnalysis) {
-	refreshSliceIndexProofsIR(value, proof, analysis)
-}
-func ObservedSliceLengthAtIR(function *FunctionIR, slice ValueID, at *InstructionIR) *ValueIR {
-	return observedSliceLengthAtIR(function, slice, at)
-}
-func LocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (pointerFactIR, bool) {
-	return localStackPointerFactIR(value, at, analysis, visiting)
-}
-func ProvenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) memProvenance {
-	return provenanceForValueIR(value, at, analysis)
-}
-func SliceFeedsStringConversionIR(value *ValueIR) bool { return sliceFeedsStringConversionIR(value) }
-func SpecializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) (bool, error) {
-	plans, err := specializePacketParametersIR(functions, analyses, path)
-	return len(plans) != 0, err
-}
-func AnalysisPlanPacketsIR(analysis *functionAnalysis, function *FunctionIR, contract programContract, isEntry bool, fset *token.FileSet) error {
-	return analysisPlanPacketsIR(analysis, function, contract, isEntry, fset)
-}
-func AnalysisPacketViewForIR(analysis *functionAnalysis, id ValueID) (PacketView, bool) {
-	v, ok := analysisPacketViewForIR(analysis, id)
-	return PacketView{Root: v.root, Region: v.region, Start: v.start, End: v.end}, ok
-}
-func AnalysisPacketInstructionIR(analysis *functionAnalysis, instruction *InstructionIR) bool {
-	return analysisPacketInstructionIR(analysis, instruction)
-}
-func PlanKernelFieldAccessIR(address *InstructionIR, projection *kernelProjection, packagePath string) (any, error) {
-	return planKernelFieldAccessIR(address, projection, packagePath)
-}
-func XDPFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
-	return xdpFragmentReadAtCallIR(function, call)
-}
-func IsCommMethodCallIR(call *CallCommonIR, packagePath string) bool {
-	return isCommMethodCallIR(call, packagePath)
-}
-
-func IsUnsafeFunctionIR(function *ExternalFunc) bool          { return isUnsafeFunctionIR(function) }
-func IsUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool  { return isUnsafeNoEscapeFunctionIR(function) }
-func IsUnsafeSliceFunctionIR(function *ExternalFunc) bool     { return isUnsafeSliceFunctionIR(function) }
-func IsUnsafeSliceDataFunctionIR(function *ExternalFunc) bool { return isUnsafeSliceDataFunctionIR(function) }
-func IsUnsafeStringFunctionIR(function *ExternalFunc) bool    { return isUnsafeStringFunctionIR(function) }
-func IsUnsafeStringDataFunctionIR(function *ExternalFunc) bool {
-	return isUnsafeStringDataFunctionIR(function)
-}
-func IsUnsafeSizeAlignOffsetCallIR(call *CallCommonIR) (string, bool) {
-	return isUnsafeSizeAlignOffsetCallIR(call)
-}
-func EvalUnsafeSizeAlignOffsetIR(call *InstructionIR, sizes types.Sizes) (int64, bool) {
-	return evalUnsafeSizeAlignOffsetIR(call, sizes)
-}
-func ValidateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
-	return validateUnsafeAddCallIR(call, analysis)
-}
-func ValidateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return validateUnsafeSliceCallIR(call, analysis)
-}
-func ValidateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return validateUnsafeSliceDataCallIR(call, analysis)
-}
-func ValidateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return validateUnsafeStringCallIR(call, analysis)
-}
-func ValidateUnsafeStringDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return validateUnsafeStringDataCallIR(call, analysis)
-}
+func FNVWidthIR(fn *ExternalFunc) int                  { return fnvWidthIR(fn) }
+func FNVReceiver(call *InstructionIR) *InstructionIR   { return fnvReceiver(call) }
+func IsWriteString(fn *ExternalFunc) bool              { return isWriteString(fn) }
+func IsBoolToUint8Intrinsic(object *types.Func) bool   { return isBoolToUint8Intrinsic(object) }
+func IsErrorsIsFunctionIR(function *ExternalFunc) bool { return isErrorsIsFunctionIR(function) }
+func IsRuntimeCallersIR(fn *ExternalFunc) bool         { return isRuntimeCallersIR(fn) }
+func IsNetUDPAddrFromAddrPortIR(fn *ExternalFunc) bool { return isNetUDPAddrFromAddrPortIR(fn) }
+func IsUnixPtraceRegsPCIR(fn *ExternalFunc) bool       { return isUnixPtraceRegsPCIR(fn) }
 
 func BoundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
 	return boundedStringLengthIR(value, analysis, seen)
 }
-func BoundedStringValueIR(value *ValueIR, analysis *functionAnalysis) bool {
-	return boundedStringValueIR(value, analysis)
-}
-func BoundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	return boundedSliceLengthIR(value, analysis, seen)
-}
-func BoundedByteSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
-	return boundedByteSliceLengthIR(value, analysis, seen)
-}
-func ByteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
-	return byteSliceBackingIsProven(value, analysis)
-}
-func ExactStringLength(value *ValueIR) (int64, bool) { return exactStringLength(value) }
-func StringSliceBoundsWithAnalysis(slice *InstructionIR, analysis *functionAnalysis) bool {
-	return stringSliceBoundsWithAnalysis(slice, analysis)
-}
-func IsSelfShrinkingSubsequenceIR(val, targetPhi *ValueIR, seen map[*ValueIR]bool) bool {
-	return isSelfShrinkingSubsequenceIR(val, targetPhi, seen)
-}
-func IsCommCallIR(callee *FunctionIR, external *ExternalFunc, analysis *functionAnalysis) bool {
-	return isCommCallIR(callee, external, analysis)
-}
 func IsMemoryType(typ types.Type) bool                 { return isMemoryType(typ) }
 func IsScratchpadSliceElementType(typ types.Type) bool { return isScratchpadSliceElementType(typ) }
 func IsScalar(typ types.Type) bool                     { return isScalar(typ) }
-func AsmSize(size int) asm.Size                        { return asmSize(size) }
-
-func PlanExplicitPanicRecoveryIR(function *FunctionIR, blocks []*BlockIR) (mir.ExplicitPanicRecoveryPlan, bool) {
-	p, ok := planExplicitPanicRecoveryIR(function, blocks)
-	return mir.ExplicitPanicRecoveryPlan{Panic: p.panic, Recover: p.recover, Defers: p.defers}, ok
-}
-func PlanClosedChannelSendRecoveryIR(function *FunctionIR, blocks []*BlockIR, send *InstructionIR) (mir.ExplicitPanicRecoveryPlan, bool) {
-	p, ok := planClosedChannelSendRecoveryIR(function, blocks, send)
-	return mir.ExplicitPanicRecoveryPlan{Panic: p.panic, Recover: p.recover, Defers: p.defers}, ok
-}
-func PlanRepeatedDefersIR(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]mir.RepeatedDeferPlan {
-	raw := planRepeatedDefersIR(function, info, blocks, sizes, packagePath)
-	if len(raw) == 0 {
-		return nil
-	}
-	out := make(map[*InstructionIR]mir.RepeatedDeferPlan, len(raw))
-	for k, v := range raw {
-		out[k] = mir.RepeatedDeferPlan{MaxCalls: v.maxCalls, Raw: v}
-	}
-	return out
-}
-func RepeatedDeferStorageBytesFromPlansIR(plans map[*InstructionIR]mir.RepeatedDeferPlan) (int, error) {
-	rawPlans := make(map[*InstructionIR]repeatedDeferPlanIR, len(plans))
-	for k, v := range plans {
-		if rp, ok := v.Raw.(repeatedDeferPlanIR); ok {
-			rawPlans[k] = rp
-		}
-	}
-	return repeatedDeferStorageBytesIR(rawPlans)
-}
-func DeferredCallsForAnalysisIR(function *FunctionIR, analysis *functionAnalysis) ([]*InstructionIR, bool) {
-	return deferredCallsForAnalysisIR(function, analysis)
-}
-func DeferredCallsForBlocksIR(function *FunctionIR, blocks []*BlockIR) ([]*InstructionIR, bool) {
-	return deferredCallsForBlocksIR(function, blocks)
-}
-func IsRecoverBuiltinCallIR(call *InstructionIR) bool { return isRecoverBuiltinCallIR(call) }
-func RecoverAlwaysReturnsNilIR(call *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return recoverAlwaysReturnsNilIR(call, functions)
-}
-func RecoverTypeAssertAlwaysFailsIR(assertion *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return recoverTypeAssertAlwaysFailsIR(assertion, functions)
-}
-func RecoverNilComparisonIR(operation *InstructionIR, functions map[*FunctionIR]struct{}) (bool, bool) {
-	return recoverNilComparisonIR(operation, functions)
-}
-func RecoverResultUsesSupportedOperationsIR(call *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return recoverResultUsesSupportedOperationsIR(call, functions)
-}
-func RecoverCallHasExplicitPanicPlanIR(call *InstructionIR, functions map[*FunctionIR]struct{}) bool {
-	return recoverCallHasExplicitPanicPlanIR(call, functions)
-}
 
 // --- Test-helper exports for root internal/*_test.go ---
 
+func StaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (mir.StaticSliceLayout, bool) {
+	return check.StaticSliceLayoutOfIR(function, value, visiting)
+}
 func CanKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *functionAnalysis) bool {
 	return canKeepNonEscapingAllocationOnStackIR(allocation, analysis)
 }
@@ -11088,7 +10709,7 @@ func AsyncCompareAndSwapInstruction(dst, src asm.Register, size asm.Size, offset
 func KfuncCall(symbol string) asm.Instruction { return kfuncCall(symbol) }
 func AlignTo(value, align int) int            { return alignTo(value, align) }
 func AtomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
-	return atomicAddressAligned(pointer, storageType, sizes)
+	return check.AtomicAddressAligned(pointer, storageType, sizes)
 }
 func ScalarWidth(typ types.Type) int { return scalarWidth(typ) }
 
@@ -11145,12 +10766,7 @@ func PacketDataCallIR(call *CallCommonIR, packagePath string) bool {
 	return packetDataCallIR(call, packagePath)
 }
 func PacketGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, views map[ValueID]PacketView) (PacketGuard, bool) {
-	rawViews := make(map[ValueID]packetViewIR, len(views))
-	for k, v := range views {
-		rawViews[k] = packetViewIR{root: v.Root, region: v.Region, start: v.Start, end: v.End}
-	}
-	g, ok := packetGuardForFunctionIR(branch, function, rawViews)
-	return PacketGuard{Root: g.root, Size: g.size, Success: g.success}, ok
+	return check.PacketGuardForFunctionIR(branch, function, views)
 }
 func MemoryCopyValueRegister(source, destination asm.Register) (asm.Register, bool) {
 	return memoryCopyValueRegister(source, destination)
@@ -11165,23 +10781,23 @@ func ValidateKernelOperationContractForTest(symbol, memoryEffect, abiVariant str
 func ValidateKernelHelperLicense(insns asm.Instructions, relocs []coreRelocation, license string) error {
 	return validateKernelHelperLicense(insns, relocs, license)
 }
-func CalleeSavedRegisters() [4]asm.Register { return calleeSavedRegisters }
+func CalleeSavedRegisters() [4]asm.Register          { return calleeSavedRegisters }
 func SlogConstantIntIR(value *ValueIR) (int64, bool) { return slogConstantIntIR(value) }
 func ResolveSlogLogAttrsIR(function *ExternalFunc) bool {
 	op, ok := resolveSlogOperationIR(function)
-	return ok && op.logAttrs
+	return ok && op.LogAttrs
 }
 func ResolveMathRandV2DetailsIR(function *ExternalFunc) (name string, bounded, signed, ok bool) {
 	op, ok := resolveMathRandV2OperationIR(function)
-	return op.name, op.bounded, op.signed, ok
+	return op.Name, op.Bounded, op.Signed, ok
 }
 func PlanExplicitPanicRecoveryDetailsIR(function *FunctionIR, blocks []*BlockIR) (panicInst, recoverInst *InstructionIR, defers []*InstructionIR, hasResult, ok bool) {
-	p, ok := planExplicitPanicRecoveryIR(function, blocks)
-	return p.panic, p.recover, p.defers, p.result != nil, ok
+	p, ok := check.PlanExplicitPanicRecoveryIR(function, blocks)
+	return p.Panic, p.Recover, p.Defers, p.Result != nil, ok
 }
 func PlanClosedChannelSendRecoveryDetailsIR(function *FunctionIR, blocks []*BlockIR, send *InstructionIR) (sendInst, recoverInst *InstructionIR, defers []*InstructionIR, ok bool) {
-	p, ok := planClosedChannelSendRecoveryIR(function, blocks, send)
-	return p.send, p.recover, p.defers, ok
+	p, ok := check.PlanClosedChannelSendRecoveryIR(function, blocks, send)
+	return p.Send, p.Recover, p.Defers, ok
 }
 func PlanRepeatedDeferArgsIR(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]struct {
 	MaxCalls      int
@@ -11190,7 +10806,7 @@ func PlanRepeatedDeferArgsIR(function *FunctionIR, info *types.Info, blocks []*B
 	RecordSize    int64
 	TotalSize     int64
 } {
-	raw := planRepeatedDefersIR(function, info, blocks, sizes, packagePath)
+	raw := check.PlanRepeatedDeferDetailsIR(function, info, blocks, sizes, packagePath)
 	out := make(map[*InstructionIR]struct {
 		MaxCalls      int
 		Arguments     []ValueID
@@ -11205,7 +10821,7 @@ func PlanRepeatedDeferArgsIR(function *FunctionIR, info *types.Info, blocks []*B
 			ArgumentTypes int
 			RecordSize    int64
 			TotalSize     int64
-		}{MaxCalls: v.maxCalls, Arguments: v.arguments, ArgumentTypes: len(v.argumentTypes), RecordSize: v.recordSize, TotalSize: v.totalSize}
+		}{MaxCalls: v.MaxCalls, Arguments: v.Arguments, ArgumentTypes: len(v.ArgumentTypes), RecordSize: v.RecordSize, TotalSize: v.TotalSize}
 	}
 	return out
 }
@@ -11226,10 +10842,10 @@ func PlanSlogCallSiteIR(instruction *InstructionIR, operation any, analysis *fun
 	fields := make([]struct {
 		ValueID  ValueID
 		Function *FunctionIR
-	}, len(planned.fields))
-	for i, f := range planned.fields {
-		fields[i].ValueID = f.valueID
-		fields[i].Function = f.function
+	}, len(planned.Fields))
+	for i, f := range planned.Fields {
+		fields[i].ValueID = f.ValueID
+		fields[i].Function = f.Function
 	}
-	return planned.site, fields, nil
+	return planned.Site, fields, nil
 }
