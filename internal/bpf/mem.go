@@ -1626,7 +1626,7 @@ func canKeepCommOnStackIR(allocation *InstructionIR, function *FunctionIR, packa
 	return foundOutput
 }
 
-func canKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *functionAnalysis) bool {
+func canKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, _ *functionAnalysis) bool {
 	if allocation == nil || allocation.Operation != IROpAlloc || allocation.Block == nil || allocation.Block.Function == nil {
 		return false
 	}
@@ -1635,231 +1635,29 @@ func canKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *
 	if !ok || !isMemoryType(pointer.Elem()) {
 		return false
 	}
-	result := pointerDoesNotEscapeValueIR(function.Value(allocation.ID), make(map[*ValueIR]bool), analysis)
-	return result
-}
-
-func pointerDoesNotEscapeValueIR(value *ValueIR, visiting map[*ValueIR]bool, analysis *functionAnalysis) bool {
-	if visiting == nil {
-		visiting = make(map[*ValueIR]bool)
-	}
-	return pointerDoesNotEscapeValueMemoIR(value, visiting, make(map[*ValueIR]bool), analysis)
-}
-
-func pointerDoesNotEscapeValueMemoIR(value *ValueIR, visiting, memo map[*ValueIR]bool, analysis *functionAnalysis) bool {
-	if value == nil {
-		return false
-	}
-	if res, ok := memo[value]; ok {
-		return res
-	}
-	if visiting[value] {
-		return true
-	}
-	visiting[value] = true
-	res := evalPointerDoesNotEscapeValueIR(value, visiting, memo, analysis)
-	delete(visiting, value)
-	memo[value] = res
-	return res
-}
-
-func evalPointerDoesNotEscapeValueIR(value *ValueIR, visiting, memo map[*ValueIR]bool, analysis *functionAnalysis) bool {
-	for _, user := range value.Users {
-		if user == nil {
-			return false
-		}
-		switch user.Operation {
-		case IROpFieldAddr, IROpIndexAddr, IROpSlice:
-			if len(user.Args) == 0 || user.Args[0] != value.ID || !pointerDoesNotEscapeValueMemoIR(value.Function.Value(user.ID), visiting, memo, analysis) {
-				return false
-			}
-		case IROpConvert:
-			if len(user.Args) == 0 || user.Args[0] != value.ID {
-				return false
-			}
-			converted := value.Function.Value(user.ID)
-			slice, isSlice := types.Unalias(value.Type).Underlying().(*types.Slice)
-			if isUnsafePointerConversionIR(value.Type, user.Type) && pointerDoesNotEscapeValueMemoIR(converted, visiting, memo, analysis) {
-				continue
-			}
-			if converted == nil || !isStringType(user.Type) || !isSlice || !isByteType(slice.Elem()) {
-				return false
-			}
-		case IROpMakeInterface:
-			if len(user.Args) == 0 || user.Args[0] != value.ID || !check.SupportedStaticInterfaceValueIR(value.Function, user) {
-				return false
-			}
-		case IROpCall:
-			if user.Call == nil {
-				return false
-			}
-			call := user.Call
-			if check.FNVReceiver(user) != nil {
-				continue
-			}
-			// These standard-library operations consume slice inputs during the
-			// call and never retain their backing storage. Keep a fixed local
-			// backing on stack when the slice is bounded and its provenance is
-			// already proven.
-			if callUsesBoundedNonRetainingSliceIR(user, value, analysis) {
-				continue
-			}
-			if isUnsafeSliceDataCallIR(call) && len(call.Args) == 1 && call.Args[0] == value.ID ||
-				isUnsafeSliceCallIR(call) && len(call.Args) == 2 && call.Args[0] == value.ID ||
-				isUnsafeBuiltinCallIR(call, "Add") && len(call.Args) == 2 && call.Args[0] == value.ID {
-				continue
-			}
-			object := call.StaticCallee
-			if object == nil && call.StaticExt != nil {
-				object = &FunctionIR{Object: call.StaticExt.Object}
-			}
-			if object != nil && object.Object != nil {
-				if _, atomic := check.SyncAtomicOperationObject(object.Object); atomic && len(call.Args) != 0 && call.Args[0] == value.ID {
-					continue
+	seen := map[*FunctionIR]bool{function: true}
+	functions := []*FunctionIR{function}
+	for i := 0; i < len(functions); i++ {
+		for _, blk := range functions[i].Blocks {
+			for _, inst := range blk.Instructions {
+				if inst.Operation == IROpCall && inst.Call != nil && inst.Call.StaticCallee != nil && !seen[inst.Call.StaticCallee] {
+					seen[inst.Call.StaticCallee] = true
+					functions = append(functions, inst.Call.StaticCallee)
 				}
 			}
-			if call.Builtin == "len" || call.Builtin == "cap" || call.Builtin == "clear" {
-				if len(call.Args) == 1 && call.Args[0] == value.ID {
-					continue
-				}
-			}
-			if call.Builtin == "copy" && len(call.Args) == 2 && (call.Args[0] == value.ID || call.Args[1] == value.ID) {
-				continue
-			}
-			if pointerArgumentDoesNotEscapeIR(user, value.ID, visiting, memo, analysis) {
-				continue
-			}
-			if call.IsInvoke && call.Method != nil && (call.Method.Name() == "Write" || call.Method.Name() == "ReadAt") {
-				if call.Method.Name() == "ReadAt" && len(call.Args) != 0 {
-					argument := value.Function.Value(call.Args[0])
-					if argument != nil && isIOReaderAtType(argument.Type) {
-						continue
-					}
-				}
-				continue
-			}
-			if !call.IsInvoke {
-				signature := callSignatureIR(value.Function, user)
-				if signature != nil {
-					for index, argument := range call.Args {
-						if argument == value.ID && supportedSliceParameterType(signatureArgumentType(signature, index)) {
-							goto nextUser
-						}
-					}
-				}
-			}
-			if signature := callSignatureIR(value.Function, user); signature != nil && signature.Recv() != nil && len(call.Args) != 0 && call.Args[0] == value.ID {
-				if _, pointerReceiver := types.Unalias(signature.Recv().Type()).Underlying().(*types.Pointer); pointerReceiver {
-					continue
-				}
-			}
-			if call.Builtin != "append" || !containsValueID(call.Args, value.ID) || !pointerDoesNotEscapeValueMemoIR(value.Function.Value(user.ID), visiting, memo, analysis) {
-				return false
-			}
-		case IROpPhi:
-			containsValue := false
-			for _, edge := range user.PhiEdges {
-				containsValue = containsValue || edge.Value == value.ID
-			}
-			if !containsValue || !pointerDoesNotEscapeValueMemoIR(value.Function.Value(user.ID), visiting, memo, analysis) {
-				return false
-			}
-		case IROpUnOp:
-			if user.Token != token.MUL || len(user.Args) == 0 || user.Args[0] != value.ID {
-				return false
-			}
-		case IROpStore:
-			if len(user.Args) < 2 || user.Args[1] == value.ID {
-				return false
-			}
-			if user.Args[0] != value.ID {
-				return false
-			}
-			stored := value.Function.Value(user.Args[1])
-			if stored == nil || !isMemoryType(stored.Type) {
-				return false
-			}
-		case IROpBinOp:
-			if user.Token != token.EQL && user.Token != token.NEQ {
-				return false
-			}
-		case IROpMakeClosure:
-			captures := false
-			for _, capture := range user.Args[1:] {
-				captures = captures || capture == value.ID
-			}
-			closureValue := value.Function.Value(user.ID)
-			if !captures || closureValue == nil || !supportedDirectClosureIR(closureValue) {
-				return false
-			}
-		default:
-			return false
 		}
-	nextUser:
 	}
-	return true
-}
-
-func callUsesBoundedNonRetainingSliceIR(call *InstructionIR, value *ValueIR, analysis *functionAnalysis) bool {
-	if call == nil || call.Call == nil || value == nil || value.Function == nil {
+	mod := &ModuleIR{Entry: function, Functions: functions}
+	summaries, err := check.ComputeEscapeSummaries(mod, check.EscapeHooks{
+		IsMemoryType:  isMemoryType,
+		IsScalar:      isScalar,
+		IsChannelType: isChannelType,
+	})
+	if err != nil {
 		return false
 	}
-	callArgs := call.Call.Args
-	usedAsArgument := false
-	for _, id := range callArgs {
-		if id == value.ID {
-			usedAsArgument = true
-			break
-		}
-	}
-	if !usedAsArgument {
-		return false
-	}
-	if call.Call.StaticResolution.Contract != exactContractByteAlgLeaf {
-		// hash/fnv.Write consumes its byte slice synchronously. Its exact call
-		// shape and bounded input are checked by validateHasher.
-		if check.FNVReceiver(call) == nil || call.Call.Method == nil || call.Call.Method.Name() != "Write" ||
-			len(callArgs) != 1 || callArgs[0] != value.ID {
-			return false
-		}
-	}
-	if _, slice := types.Unalias(value.Type).Underlying().(*types.Slice); !slice {
-		return false
-	}
-	if _, bounded := check.BoundedByteSliceLengthIR(value, analysis, make(map[*ValueIR]bool)); !bounded {
-		if _, bounded = boundedSliceLengthIR(value, analysis, make(map[*ValueIR]bool)); !bounded {
-			return false
-		}
-	}
-	if check.ByteSliceBackingIsProven(value, analysis) {
-		return true
-	}
-	if value.Function != nil {
-		_, fixed := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool))
-		return fixed
-	}
-	return false
-}
-
-func pointerArgumentDoesNotEscapeIR(call *InstructionIR, id ValueID, visiting, memo map[*ValueIR]bool, analysis *functionAnalysis) bool {
-	if call == nil || call.Call == nil || call.Call.IsInvoke || call.Call.StaticCallee == nil ||
-		len(call.Call.StaticCallee.Blocks) == 0 || len(call.Call.StaticCallee.Params) != len(call.Call.Args) {
-		return false
-	}
-	found := false
-	callee := call.Call.StaticCallee
-	for index, argument := range call.Call.Args {
-		if argument != id {
-			continue
-		}
-		found = true
-		parameterType := signatureArgumentType(callee.Signature, index)
-		parameter := callee.Value(callee.Params[index])
-		if parameter == nil || !supportedStackPointerParameter(parameterType) || !pointerDoesNotEscapeValueMemoIR(parameter, visiting, memo, analysis) {
-			return false
-		}
-	}
-	return found
+	mod.EscapeSummaries = summaries
+	return check.PointerDoesNotEscapeIR(mod, function, allocation)
 }
 
 func containsValueID(values []ValueID, target ValueID) bool {
@@ -2408,15 +2206,36 @@ func (b *backend) loadPacketEndIR(root ValueID, reg asm.Register) {
 	b.emit(asm.LoadMem(reg, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(reg, reg, layout.dataEndOffset, layout.dataSize))
 }
 
+func (b *backend) packetGuardElidableIR(branch *InstructionIR, guard packetGuardIR) bool {
+	if b == nil || b.functionPlan.Facts == nil || branch == nil || guard.size <= 0 {
+		return false
+	}
+	idx := int(branch.Index)
+	if idx < 0 || idx >= len(b.functionPlan.Facts.BeforePkt) {
+		return false
+	}
+	return int32(guard.size) <= b.functionPlan.Facts.BeforePkt[idx]
+}
+
+func (b *backend) stringCopyElidableIR(id ValueID) bool {
+	return b != nil && b.functionPlan.Facts != nil &&
+		int(id) < len(b.functionPlan.Facts.StringCopyElidable) &&
+		b.functionPlan.Facts.StringCopyElidable[id]
+}
+
 func (b *backend) lowerPacketGuardIR(branch *InstructionIR, guard packetGuardIR) {
 	if branch == nil || branch.Block == nil || len(branch.Block.Successors) != 2 || guard.success < 0 || guard.success > 1 {
+		return
+	}
+	block := branch.Block
+	if b.packetGuardElidableIR(branch, guard) {
+		b.emit(asm.Ja.Label(b.edgeTargetIR(block, block.Successors[guard.success])))
 		return
 	}
 	if err := b.loadIR(guard.root, asm.R1); err != nil {
 		return
 	}
 	b.loadPacketEndIR(guard.root, asm.R2)
-	block := branch.Block
 	b.emit(asm.Add.Imm(asm.R1, int32(guard.size)),
 		asm.JGT.Reg(asm.R1, asm.R2, b.edgeTargetIR(block, block.Successors[1-guard.success])),
 		asm.Ja.Label(b.edgeTargetIR(block, block.Successors[guard.success])))
@@ -2646,6 +2465,21 @@ func (b *backend) lowerStringConvert(conversion *InstructionIR) error {
 	sourceType := types.Unalias(sourceValue.Type).Underlying()
 	targetType := types.Unalias(conversion.Type).Underlying()
 	if isStringType(conversion.Type) {
+		if source, ok := sourceType.(*types.Slice); ok && isByteType(source.Elem()) && b.stringCopyElidableIR(conversion.ID) {
+			if err := b.loadIR(sourceValue.ID, asm.R0); err != nil {
+				return err
+			}
+			if err := b.loadSliceLengthIR(sourceValue, asm.R2); err != nil {
+				return err
+			}
+			if err := b.storeIR(conversion.ID, asm.R0); err != nil {
+				return err
+			}
+			if offset, ok := b.stringLengthSlotsIR[conversion.ID]; ok {
+				b.emit(asm.StoreMem(asm.R10, offset, asm.R2, asm.DWord))
+			}
+			return nil
+		}
 		storage, ok := b.stringStorageIR[conversion.ID]
 		if !ok {
 			return FormatError("string conversion has no planned backing storage")

@@ -673,3 +673,183 @@ func TestIterNumLoweringNestedLIFOUnwind(t *testing.T) {
 		t.Fatalf("expected consecutive LIFO destroy (%d then %d) on nested early return; got pairs %+v\n%s", innerSlot, outerSlot, destroyPairs, insns)
 	}
 }
+
+func TestRegPairRet16AndValueStructABI(t *testing.T) {
+	sizes := types.SizesFor("gc", "amd64")
+	u64 := types.Typ[types.Uint64]
+	errType := types.Universe.Lookup("error").Type()
+	pair16 := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Lo", u64, false),
+		types.NewField(token.NoPos, nil, "Hi", u64, false),
+	}, nil)
+	target74 := &isa.Target{HasRegPairRet16: true}
+
+	// 1. ABI planning: 16B struct-by-value + R0:R2 return, (uint64, error), string.
+	pairSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "p", pair16)),
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", pair16)),
+		false)
+	pairLayout, err := mir.PlanSubprogramABISignatureForTarget(pairSig, nil, sizes, target74, false, nil, nil)
+	if err != nil {
+		t.Fatalf("PlanSubprogramABISignatureForTarget(pair16) = %v", err)
+	}
+	if pairLayout.Kind != RegABI || !pairLayout.RegPair16 {
+		t.Fatalf("pair16 layout = %+v, want RegABI with RegPair16", pairLayout)
+	}
+	if regs := mir.SignatureArgumentRegisterCountForTarget(pairSig, sizes, true); regs != 2 {
+		t.Fatalf("pair16 arg registers = %d, want 2", regs)
+	}
+
+	errSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "x", u64)),
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", u64), types.NewParam(token.NoPos, nil, "", errType)),
+		false)
+	errLayout, err := mir.PlanSubprogramABISignatureForTarget(errSig, nil, sizes, target74, false, nil, nil)
+	if err != nil {
+		t.Fatalf("PlanSubprogramABISignatureForTarget(u64, error) = %v", err)
+	}
+	if errLayout.Kind != RegABI || !errLayout.RegPair16 {
+		t.Fatalf("(u64, error) layout = %+v, want RegABI with RegPair16", errLayout)
+	}
+
+	strSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewParam(token.NoPos, nil, "x", u64)),
+		types.NewTuple(types.NewParam(token.NoPos, nil, "", types.Typ[types.String])),
+		false)
+	strLayout, err := mir.PlanSubprogramABISignatureForTarget(strSig, nil, sizes, target74, false, nil, nil)
+	if err != nil {
+		t.Fatalf("PlanSubprogramABISignatureForTarget(string) = %v", err)
+	}
+	if strLayout.Kind != RegABI || !strLayout.RegPair16 {
+		t.Fatalf("string return layout = %+v, want RegABI with RegPair16", strLayout)
+	}
+
+	// Without HasRegPairRet16, string return falls back to FrameABI.
+	strLegacy, err := mir.PlanSubprogramABISignatureForTarget(strSig, nil, sizes, nil, false, nil, nil)
+	if err != nil {
+		t.Fatalf("PlanSubprogramABISignatureForTarget(string, legacy) = %v", err)
+	}
+	if strLegacy.Kind != FrameABI || strLegacy.RegPair16 {
+		t.Fatalf("legacy string return layout = %+v, want FrameABI without RegPair16", strLegacy)
+	}
+
+	// 2. End-to-end BPF lowering of func(p Pair16) Pair16 in R1:R2 -> R0:R2.
+	tb := newTestIRFunc("echoPair16",
+		[]*types.Var{types.NewParam(token.NoPos, nil, "p", pair16)},
+		[]*types.Var{types.NewParam(token.NoPos, nil, "", pair16)})
+	entry := tb.newBlock()
+	entry.Instructions = append(entry.Instructions, &InstructionIR{
+		Block:     entry,
+		Operation: IROpReturn,
+		Args:      []ValueID{tb.fn.Params[0]},
+	})
+	plan := FunctionPlan{
+		Function: tb.fn,
+		HasABI:   true,
+		ABI:      pairLayout,
+	}
+	b, err := NewBackend(BackendConfig{
+		Function:      tb.fn,
+		Fset:          token.NewFileSet(),
+		Sizes:         sizes,
+		PackagePath:   "example.com/test",
+		FunctionSym:   "echoPair16",
+		Target:        target74,
+		FunctionPlans: map[*FunctionIR]FunctionPlan{tb.fn: plan},
+		Analysis:      &FunctionAnalysis{IrFunction: tb.fn},
+	})
+	if err != nil {
+		t.Fatalf("NewBackend(echoPair16) = %v", err)
+	}
+	insns, err := b.Lower()
+	if err != nil {
+		t.Fatalf("Lower(echoPair16) = %v", err)
+	}
+	initRegs := isa.InitialVerifyRegs(false)
+	attrs, err := isa.AnalyzeAndVerifyWithOptions(insns, int16(b.FrameBytes()), initRegs, isa.VerifyOptions{
+		MaxStackBytes:   isa.MaxStackBytes,
+		HasRegPairRet16: true,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeAndVerifyWithOptions(echoPair16) = %v\n%s", err, insns)
+	}
+	if len(attrs) < 2 || attrs[len(attrs)-2].LiveOutRegs&(1<<asm.R2) == 0 {
+		t.Fatalf("echoPair16 Exit did not keep R2 live; pre-exit attr=%+v\n%s", attrs[len(attrs)-2], insns)
+	}
+
+	// 3. End-to-end BPF lowering of func(x uint64) (uint64, error) returning in R0:R2.
+	tbErr := newTestIRFunc("retErrPair",
+		[]*types.Var{types.NewParam(token.NoPos, nil, "x", u64)},
+		[]*types.Var{
+			types.NewParam(token.NoPos, nil, "", u64),
+			types.NewParam(token.NoPos, nil, "", errType),
+		})
+	nilErr := tbErr.constInt(0, errType)
+	errEntry := tbErr.newBlock()
+	errEntry.Instructions = append(errEntry.Instructions, &InstructionIR{
+		Block:     errEntry,
+		Operation: IROpReturn,
+		Args:      []ValueID{tbErr.fn.Params[0], nilErr},
+	})
+	errPlan := FunctionPlan{
+		Function: tbErr.fn,
+		HasABI:   true,
+		ABI:      errLayout,
+	}
+	bErr, err := NewBackend(BackendConfig{
+		Function:      tbErr.fn,
+		Fset:          token.NewFileSet(),
+		Sizes:         sizes,
+		PackagePath:   "example.com/test",
+		FunctionSym:   "retErrPair",
+		Target:        target74,
+		FunctionPlans: map[*FunctionIR]FunctionPlan{tbErr.fn: errPlan},
+		Analysis:      &FunctionAnalysis{IrFunction: tbErr.fn},
+	})
+	if err != nil {
+		t.Fatalf("NewBackend(retErrPair) = %v", err)
+	}
+	errInsns, err := bErr.Lower()
+	if err != nil {
+		t.Fatalf("Lower(retErrPair) = %v", err)
+	}
+	verifyOpts := isa.VerifyOptions{
+		MaxStackBytes:   isa.MaxStackBytes,
+		HasRegPairRet16: true,
+	}
+	if _, err := isa.AnalyzeAndVerifyWithOptions(errInsns, int16(bErr.FrameBytes()), initRegs, verifyOpts); err != nil {
+		t.Fatalf("AnalyzeAndVerifyWithOptions(retErrPair) = %v\n%s", err, errInsns)
+	}
+}
+
+func TestBeforePktPacketGuardCoalescing(t *testing.T) {
+	fn := &FunctionIR{}
+	blk := &BlockIR{Function: fn, Index: 0}
+	okBlk := &BlockIR{Function: fn, Index: 1}
+	failBlk := &BlockIR{Function: fn, Index: 2}
+	blk.Successors = []*BlockIR{okBlk, failBlk}
+	branch := &InstructionIR{
+		Block:     blk,
+		Index:     2,
+		Operation: IROpIf,
+	}
+	b := &backend{
+		irFunction: fn,
+		labelsIR:   map[*BlockIR]string{okBlk: "pkt_ok", failBlk: "pkt_fail"},
+		edgeLabels: make(map[string]string),
+		functionPlan: FunctionPlan{
+			Facts: &mir.Facts{
+				BeforePkt: []int32{0, 0, 34},
+			},
+		},
+	}
+	b.functionSym = "pkt_test"
+	b.symbolAliases = make(map[string]string)
+	b.lowerPacketGuardIR(branch, packetGuardIR{root: 1, size: 14, success: 0})
+	if len(b.code) != 1 || b.code[0].OpCode.JumpOp() != asm.Ja || b.code[0].Reference() != "pkt_ok" {
+		t.Fatalf("dominated guard emitted %v, want single Ja pkt_ok", b.code)
+	}
+	if b.packetGuardElidableIR(branch, packetGuardIR{root: 1, size: 40, success: 0}) {
+		t.Fatal("guard with size 40 > BeforePkt[2]=34 must not be elided")
+	}
+}

@@ -476,6 +476,7 @@ type (
 		Kind                                            ABIKind
 		Arguments, Results                              ABIFrame
 		HasResults, HasAsyncFailure                     bool
+		RegPair16                                       bool
 		AsyncFailureIndex, SourceArgCount, CaptureCount int
 	}
 	SubprogramResultLayout struct {
@@ -485,7 +486,15 @@ type (
 	}
 )
 
-func PlanSubprogramABI(fn *Func, sz ty.Sizes, async bool, fnP map[*Value]FunctionParameterPlan, ifm map[*Value]ty.Type) (z CallLayout, _ error) {
+// PlanSubprogramABI plans the BPF calling convention for fn using the default target.
+func PlanSubprogramABI(fn *Func, sz ty.Sizes, async bool, fnP map[*Value]FunctionParameterPlan, ifm map[*Value]ty.Type) (CallLayout, error) {
+	return PlanSubprogramABIForTarget(fn, sz, nil, async, fnP, ifm)
+}
+
+// PlanSubprogramABIForTarget plans the BPF calling convention for fn under target.
+// When target enables HasRegPairRet16, <=16B value structs may pass in registers
+// and 16-byte pairs/structs (string, (T, error), 2x64b struct) return in R0:R2.
+func PlanSubprogramABIForTarget(fn *Func, sz ty.Sizes, target *isa.Target, async bool, fnP map[*Value]FunctionParameterPlan, ifm map[*Value]ty.Type) (z CallLayout, _ error) {
 	if fn == nil || sz == nil || fn.Signature == nil {
 		return z, ef("subprogram ABI requires a typed IR function and target sizes")
 	}
@@ -512,31 +521,55 @@ func PlanSubprogramABI(fn *Func, sz ty.Sizes, async bool, fnP map[*Value]Functio
 		}
 		fvs[i] = fv.Type
 	}
-	return PlanSubprogramABISignature(fn.Signature, fvs, sz, async, cb, fp, IsBoundMethodThunk(fn))
+	return PlanSubprogramABISignatureForTarget(fn.Signature, fvs, sz, target, async, cb, fp, IsBoundMethodThunk(fn))
 }
 
-func PlanSubprogramABISignature(sig *ty.Signature, fvs []ty.Type, sz ty.Sizes, async bool, cb map[int]FunctionParameterPlan, fp map[int]bool, force ...bool) (z CallLayout, err error) {
+// PlanSubprogramABISignature plans the BPF calling convention for sig using the default target.
+func PlanSubprogramABISignature(sig *ty.Signature, fvs []ty.Type, sz ty.Sizes, async bool, cb map[int]FunctionParameterPlan, fp map[int]bool, force ...bool) (CallLayout, error) {
+	return PlanSubprogramABISignatureForTarget(sig, fvs, sz, nil, async, cb, fp, force...)
+}
+
+// PlanSubprogramABISignatureForTarget plans the BPF calling convention for sig
+// under target.
+func PlanSubprogramABISignatureForTarget(sig *ty.Signature, fvs []ty.Type, sz ty.Sizes, target *isa.Target, async bool, cb map[int]FunctionParameterPlan, fp map[int]bool, force ...bool) (z CallLayout, err error) {
 	if sig == nil || sz == nil {
 		return z, ef("subprogram ABI requires a typed function signature and target sizes")
 	}
 	if err = ValidateSubprogramSignature(isa.Current.Subprogram, sig, fp); err != nil {
 		return z, err
 	}
-	args, regs := append(sigArgs(sig), fvs...), SignatureArgumentRegisterCount(sig)+len(fvs)
+	regPairTarget := target != nil && target.HasRegPairRet16
+	retPair16 := regPairTarget && SupportsRegPairRet16(sig, sz)
+	args := append(sigArgs(sig), fvs...)
+	regs := SignatureArgumentRegisterCountForTarget(sig, sz, regPairTarget) + len(fvs)
 	if async {
 		regs++
 	}
-	if SubprogramUsesIndirectResult(sig) {
+	if !retPair16 && SubprogramUsesIndirectResult(sig) {
 		regs++
 	}
-	l := CallLayout{Kind: RegABI, HasResults: sig.Results().Len() != 0, HasAsyncFailure: async, AsyncFailureIndex: len(args), SourceArgCount: SignatureArgumentCount(sig), CaptureCount: len(fvs)}
-	if !((len(force) != 0 && force[0]) || sig.Variadic() || regs > len(isa.Current.Subprogram.ArgumentRegisters) || SignatureHasPointerParameter(sig) || SignatureHasStringValue(sig) || len(fp) != 0) {
+	hasStringBlockingRegABI := SignatureHasStringValue(sig)
+	if retPair16 {
+		hasStringBlockingRegABI = slices.ContainsFunc(sigArgs(sig), IsStringType)
+	}
+	l := CallLayout{
+		Kind:              RegABI,
+		HasResults:        sig.Results().Len() != 0,
+		HasAsyncFailure:   async,
+		RegPair16:         retPair16,
+		AsyncFailureIndex: len(args),
+		SourceArgCount:    SignatureArgumentCount(sig),
+		CaptureCount:      len(fvs),
+	}
+	forceFrame := (len(force) != 0 && force[0]) || sig.Variadic() || regs > len(isa.Current.Subprogram.ArgumentRegisters) || SignatureHasPointerParameter(sig) || hasStringBlockingRegABI || len(fp) != 0
+	if !forceFrame {
 		if async {
 			l.AsyncFailureIndex = regs - 1
 		}
 		return l, nil
 	}
 	l.Kind = FrameABI
+	l.RegPair16 = false
 	if async {
 		args = append(args, ty.NewPointer(ty.Typ[ty.Uint32]))
 	}
@@ -886,21 +919,84 @@ func SupportedSliceParameterType(t ty.Type) bool {
 	return ok && IsScalar(s.Elem())
 }
 
+// ValueStructRegisterCount reports how many 64-bit argument registers a
+// <= 16-byte aggregate value occupies under the Linux 7.4 register-pair ABI.
+func ValueStructRegisterCount(t ty.Type, sz ty.Sizes) (int, bool) {
+	if t == nil || sz == nil || !IsAggregateType(t) {
+		return 0, false
+	}
+	size := sz.Sizeof(t)
+	if size <= 0 || size > 16 {
+		return 0, false
+	}
+	return int((size + 7) / 8), true
+}
+
+// SupportsRegPairRet16 reports whether sig's results fit in the Linux 7.4
+// R0:R2 16-byte return register pair (string, <= 16B aggregate, or two
+// single-register scalar/error results).
+func SupportsRegPairRet16(sig *ty.Signature, sz ty.Sizes) bool {
+	if sig == nil || sz == nil {
+		return false
+	}
+	rs := tupTypes(sig.Results())
+	switch len(rs) {
+	case 1:
+		if IsStringType(rs[0]) {
+			return true
+		}
+		_, ok := ValueStructRegisterCount(rs[0], sz)
+		return ok
+	case 2:
+		regWord := func(t ty.Type) bool {
+			return IsScalar(t) || IsErrorType(t)
+		}
+		return regWord(rs[0]) && regWord(rs[1])
+	default:
+		return false
+	}
+}
+
 func ArgumentRegisterCount(t ty.Type) int {
+	return ArgumentRegisterCountForTarget(t, nil, false)
+}
+
+// ArgumentRegisterCountForTarget returns the number of BPF argument registers
+// consumed by a parameter of type t.
+func ArgumentRegisterCountForTarget(t ty.Type, sz ty.Sizes, regPair16 bool) int {
 	if SupportedSliceParameterType(t) {
 		return 3
+	}
+	if regPair16 {
+		if words, ok := ValueStructRegisterCount(t, sz); ok {
+			return words
+		}
 	}
 	return 1
 }
 
-func SignatureArgumentRegisterCount(s *ty.Signature) (n int) {
+// SignatureArgumentRegisterCount returns the argument register count for s under the default target.
+func SignatureArgumentRegisterCount(s *ty.Signature) int {
+	return SignatureArgumentRegisterCountForTarget(s, nil, false)
+}
+
+// SignatureArgumentRegisterCountForTarget returns the total argument register
+// count for s under the given register-pair ABI setting.
+func SignatureArgumentRegisterCountForTarget(s *ty.Signature, sz ty.Sizes, regPair16 bool) (n int) {
 	for _, t := range sigArgs(s) {
-		n += ArgumentRegisterCount(t)
+		n += ArgumentRegisterCountForTarget(t, sz, regPair16)
 	}
 	return n
 }
 
-func SignatureArgumentRegisterOffset(s *ty.Signature, idx int) (off int, _ error) {
+// SignatureArgumentRegisterOffset returns the starting argument register index for parameter idx of s.
+func SignatureArgumentRegisterOffset(s *ty.Signature, idx int) (int, error) {
+	return SignatureArgumentRegisterOffsetForTarget(s, idx, nil, false)
+}
+
+// SignatureArgumentRegisterOffsetForTarget returns the starting argument
+// register index for parameter idx of s.
+func SignatureArgumentRegisterOffsetForTarget(s *ty.Signature, idx int, sz ty.Sizes, regPair16 bool) (off int, _ error) {
 	args := sigArgs(s)
 	if idx < 0 || idx >= len(args) {
 		return 0, ef("argument %d has no matching parameter", idx+1)
@@ -909,7 +1005,7 @@ func SignatureArgumentRegisterOffset(s *ty.Signature, idx int) (off int, _ error
 		if t == nil {
 			return 0, ef("argument %d has no matching parameter", i+1)
 		}
-		off += ArgumentRegisterCount(t)
+		off += ArgumentRegisterCountForTarget(t, sz, regPair16)
 	}
 	return off, nil
 }

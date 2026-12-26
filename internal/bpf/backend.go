@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 
@@ -403,8 +404,6 @@ func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.Cons
 
 func packetRegion(t types.Type, path string) RegionKind { return mir.PacketRegion(t, path) }
 
-func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool { return mir.IsUnsafeBuiltinCall(c, n) }
-
 func isUnsafeSliceDataCallIR(c *CallCommonIR) bool { return mir.IsUnsafeSliceDataCall(c) }
 
 func isUnsafeSliceCallIR(c *CallCommonIR) bool { return mir.IsUnsafeSliceCall(c) }
@@ -787,6 +786,7 @@ type BackendConfig struct {
 	Entry          bool
 	Contract       programContract
 	CoreEnabled    bool
+	Target         *isa.Target
 	CallSymbols    map[*FunctionIR]string
 	FunctionPlans  map[*FunctionIR]FunctionPlan
 	MapResources   map[string]mapResource
@@ -829,6 +829,7 @@ type backend struct {
 	entry                   bool
 	contract                programContract
 	coreEnabled             bool
+	target                  *isa.Target
 	globals                 *globalLayout
 	contextSlot             int16
 	cgroupFlagSlot          int16
@@ -960,21 +961,6 @@ type stringIteratorStorage struct {
 	rune     int16
 	width    int16
 	maxLen   int64
-}
-
-func (b *backend) rememberSliceDescriptorSlotsIR(value *ValueIR, length, capacity int16) {
-	if b == nil || value == nil {
-		return
-	}
-	b.sliceLengthSlotsIR[value.ID] = length
-	b.sliceCapacitySlotsIR[value.ID] = capacity
-}
-
-func (b *backend) rememberSliceStartSlotIR(value *ValueIR, start int16) {
-	if b == nil || value == nil {
-		return
-	}
-	b.sliceStartSlotsIR[value.ID] = start
 }
 
 func (b *backend) rememberTuplePointerSlot(instruction *InstructionIR, offset int16) {
@@ -1221,6 +1207,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		entry:                   entry,
 		contract:                contract,
 		coreEnabled:             coreEnabled,
+		target:                  cfg.Target,
 		callSymbolsIR:           callSymbols,
 		abiVerdictValues:        make(map[ValueID]bool),
 		stackPopSlots:           make(map[*InstructionIR]int16),
@@ -1369,7 +1356,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			return nil, check.SourceError(fset, functionIR.Pos, "subprogram ABI is missing from the pre-codegen resource plan")
 		}
 		b.functionABI = functionPlan.ABI
-		b.hasIndirectResult = functionPlan.ABI.Kind == RegABI && subprogramUsesIndirectResult(functionIR.Signature)
+		b.hasIndirectResult = functionPlan.ABI.Kind == RegABI && !functionPlan.ABI.RegPair16 && subprogramUsesIndirectResult(functionIR.Signature)
 	}
 	b.scalarSpillColorsIR = spillColorsIR
 	b.spillSlots = make([]int16, spillColorCount)
@@ -1459,7 +1446,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				b.slotsIR[parameterIR.ID] = dataOffset
 				b.sliceLengthSlotsIR[parameterIR.ID] = lengthOffset
 				b.sliceCapacitySlotsIR[parameterIR.ID] = capacityOffset
-				b.rememberSliceDescriptorSlotsIR(parameterIR, lengthOffset, capacityOffset)
 				if param.VariadicCount > 0 {
 					sliceType, ok := param.Typ.(*types.Slice)
 					if !ok {
@@ -1578,11 +1564,13 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 				b.aggregatesIR[parameterIR.ID] = localStorage{offset: offset, size: size}
 				if b.functionABI.Kind != FrameABI {
-					pointerOffset, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, parameterIR.Pos, err)
+					if _, byVal := b.regPairArgValueWords(parameterIR.Type); !byVal {
+						pointerOffset, err := b.allocate(8)
+						if err != nil {
+							return nil, wrapSourceError(fset, parameterIR.Pos, err)
+						}
+						b.aggregateParams[parameterIR.ID] = pointerOffset
 					}
-					b.aggregateParams[parameterIR.ID] = pointerOffset
 				}
 				continue
 			}
@@ -1597,7 +1585,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 				b.sliceLengthSlotsIR[parameterIR.ID] = lengthOffset
 				b.sliceCapacitySlotsIR[parameterIR.ID] = capacityOffset
-				b.rememberSliceDescriptorSlotsIR(parameterIR, lengthOffset, capacityOffset)
 			}
 			if isStringType(parameterIR.Type) {
 				lengthOffset, err := b.allocate(8)
@@ -1791,54 +1778,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				callIR := instructionIR
 				if callIR.Call == nil {
 					return nil, check.SourceError(fset, callIR.Position, "call is missing from module IR")
-				}
-				byteOperation, isByteOperation := check.ResolveByteSliceOperationIR(callIR.Call.StaticExt)
-				stringOperation, isStringOperation := check.ResolveStringSequenceOperationIR(callIR.Call.StaticExt)
-				if isByteOperation && (byteOperation == byteSliceCutPrefix || byteOperation == byteSliceCutSuffix) ||
-					isStringOperation && (stringOperation == byteSliceCutPrefix || stringOperation == byteSliceCutSuffix) {
-					if isByteOperation {
-						for _, argumentID := range callIR.Call.Args {
-							argument := b.irFunction.Value(argumentID)
-							if argument == nil || !isSliceType(argument.Type) {
-								continue
-							}
-							if _, exactLength := check.StaticSequenceLengthIR(b.irFunction, argument, "len"); !exactLength {
-								continue
-							}
-							if _, exactCapacity := check.StaticSequenceLengthIR(b.irFunction, argument, "cap"); !exactCapacity {
-								continue
-							}
-							if _, exists := b.sliceLengthSlotsIR[argumentID]; !exists {
-								offset, err := b.allocate(8)
-								if err != nil {
-									return nil, wrapSourceError(fset, callIR.Position, err)
-								}
-								b.sliceLengthSlotsIR[argumentID] = offset
-							}
-							if _, exists := b.sliceCapacitySlotsIR[argumentID]; !exists {
-								offset, err := b.allocate(8)
-								if err != nil {
-									return nil, wrapSourceError(fset, callIR.Position, err)
-								}
-								b.sliceCapacitySlotsIR[argumentID] = offset
-							}
-						}
-					}
-					resultType := callIR.Call.Signature().Results().At(0).Type()
-					descriptorSize := int(sizes.Sizeof(resultType))
-					descriptorAlignment := int(sizes.Alignof(resultType))
-					if descriptorSize <= 0 || descriptorAlignment <= 0 || descriptorAlignment > 8 {
-						return nil, check.SourceError(fset, callIR.Position, "CutPrefix/CutSuffix result descriptor has unsupported size or alignment")
-					}
-					descriptorOffset, err := b.allocateAligned(descriptorSize, descriptorAlignment)
-					if err != nil {
-						return nil, wrapSourceError(fset, callIR.Position, err)
-					}
-					foundOffset, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, callIR.Position, err)
-					}
-					b.rememberTupleSlots(instructionIR, descriptorOffset, foundOffset)
 				}
 				if isNetfilterPacketReadAtIntrinsic(callIR.Call.ExternalFunction(), b.packagePath) {
 					off, err := b.allocate(16)
@@ -2161,37 +2100,24 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.stringLengthSlotsIR[instructionIR.ID] = offset
 				}
 				if (instructionIR.Operation == IROpBinOp && instructionIR.Token == token.ADD) || instructionIR.Operation == IROpConvert {
-					stringIR := value
-					maximum, proven := boundedStringLengthIR(stringIR, analysis, make(map[*ValueIR]bool))
-					if !proven {
-						message := "string conversion requires statically bounded source storage"
-						if instructionIR.Operation == IROpBinOp {
-							message = "string concatenation requires statically bounded operands"
+					elideCopy := false
+					if instructionIR.Operation == IROpConvert && len(instructionIR.Args) == 1 && b.stringCopyElidableIR(instructionIR.ID) {
+						if src := b.irFunction.Value(instructionIR.Args[0]); src != nil && isByteSliceType(src.Type) {
+							elideCopy = true
 						}
-						return nil, check.SourceError(fset, instructionIR.Position, message)
 					}
-					if err := b.allocateStringBacking(stringIR, maximum); err != nil {
-						return nil, wrapSourceError(fset, instructionIR.Position, err)
-					}
-				}
-			}
-			if instructionIR.Operation == IROpExtract && instructionIR.FieldIdx == 0 && isByteSliceType(instructionIR.Type) {
-				if len(instructionIR.Args) == 1 {
-					tuple := b.irFunction.Value(instructionIR.Args[0])
-					if tuple != nil && tuple.Def != nil && tuple.Def.Call != nil {
-						operation, supported := check.ResolveByteSliceOperationIR(tuple.Def.Call.StaticExt)
-						if supported && (operation == byteSliceCutPrefix || operation == byteSliceCutSuffix) {
-							lengthOffset, err := b.allocate(8)
-							if err != nil {
-								return nil, wrapSourceError(fset, instructionIR.Position, err)
+					if !elideCopy {
+						stringIR := value
+						maximum, proven := boundedStringLengthIR(stringIR, analysis, make(map[*ValueIR]bool))
+						if !proven {
+							message := "string conversion requires statically bounded source storage"
+							if instructionIR.Operation == IROpBinOp {
+								message = "string concatenation requires statically bounded operands"
 							}
-							capacityOffset, err := b.allocate(8)
-							if err != nil {
-								return nil, wrapSourceError(fset, instructionIR.Position, err)
-							}
-							b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
-							b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-							b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
+							return nil, check.SourceError(fset, instructionIR.Position, message)
+						}
+						if err := b.allocateStringBacking(stringIR, maximum); err != nil {
+							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
 					}
 				}
@@ -2220,7 +2146,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				_, capturedForAsync := async.CapturedValues[allocationValue]
 				callbackAllocation := check.CallbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.FunctionParameterIR)
 				deferredOpaqueCapture := deferredOpaqueContextCaptureIR(instructionIR, b.packagePath)
-				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !canKeepNonEscapingAllocationOnStackIR(instructionIR, analysis) && !check.IsContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture {
+				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !b.isNonEscapingAllocIR(instructionIR, analysis) && !check.IsContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture {
 					return nil, check.SourceError(fset, instructionIR.Position, "heap allocation is not supported")
 				}
 				pointer, ok := types.Unalias(instructionIR.Type).Underlying().(*types.Pointer)
@@ -2303,7 +2229,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 				b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 				b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-				b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 			}
 			if instructionIR.Operation == IROpSlice {
 				if goMaps != nil && goMaps.persistent != nil && goMaps.persistent.OmittedIR[instructionIR] {
@@ -2362,7 +2287,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-					b.rememberSliceDescriptorSlotsIR(sliceValueIR, lengthOffset, capacityOffset)
 					proof := analysis.DynamicSliceBoundsIR[instructionIR]
 					if sliceFeedsOnlyCopyIR(instructionIR) && !proof.StartOffset.IsExact() {
 						startOffset, err := b.allocate(8)
@@ -2370,13 +2294,12 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
 						b.sliceStartSlotsIR[instructionIR.ID] = startOffset
-						b.rememberSliceStartSlotIR(sliceValueIR, startOffset)
 					}
 				}
 			}
 			if instructionIR.Operation == IROpCall && instructionIR.Call != nil {
 				callIR := instructionIR
-				if isTrimRight(callIR) || isUnsafeSliceCallIR(callIR.Call) || (isCommMethod(callIR.Call.StaticExt, b.packagePath) && isByteSliceType(callIR.Type)) {
+				if isUnsafeSliceCallIR(callIR.Call) || (isCommMethod(callIR.Call.StaticExt, b.packagePath) && isByteSliceType(callIR.Type)) {
 					if isUnsafeSliceCallIR(callIR.Call) {
 						if err := check.ValidateUnsafeSliceCallIR(callIR, analysis); err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -2392,7 +2315,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-					b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 				}
 				if channels != nil && callIR != nil && callIR.Call != nil && callIR.Call.Builtin == "len" {
 					if resolution := channels.LengthsIR[callIR]; resolution.Resource != nil {
@@ -2414,7 +2336,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-					b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 				}
 			}
 			if instructionIR.Operation == IROpPhi {
@@ -2438,7 +2359,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-					b.rememberSliceDescriptorSlotsIR(b.irFunction.Value(instructionIR.ID), lengthOffset, capacityOffset)
 					scratchLength, err := b.allocate(8)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -3209,12 +3129,13 @@ func (b *backend) lower() (asm.Instructions, error) {
 				b.emit(asm.StoreMem(asm.R10, b.resultPointer, asm.R1, asm.DWord))
 				parameterRegisterOffset = 1
 			}
+			regPairTarget := b.hasRegPairTarget()
 			for index, parameterID := range b.irFunction.Params {
 				parameter := b.irFunction.Value(parameterID)
 				if parameter == nil {
 					return nil, check.SourceError(b.fset, b.irFunction.Pos, "parameter has no module IR value")
 				}
-				registerOffset, err := mir.SignatureArgumentRegisterOffset(b.irFunction.Signature, index)
+				registerOffset, err := mir.SignatureArgumentRegisterOffsetForTarget(b.irFunction.Signature, index, b.sizes, regPairTarget)
 				if err != nil {
 					return nil, wrapSourceError(b.fset, parameter.Pos, err)
 				}
@@ -3224,6 +3145,19 @@ func (b *backend) lower() (asm.Instructions, error) {
 						return nil, wrapSourceError(b.fset, parameter.Pos, err)
 					}
 					b.emit(asm.StoreMem(asm.R10, pointerOffset, register, asm.DWord))
+				} else if words, byVal := b.regPairArgValueWords(parameter.Type); byVal {
+					storage, ok := b.aggregatesIR[parameterID]
+					if !ok {
+						return nil, check.SourceError(b.fset, parameter.Pos, "value aggregate parameter has no local storage")
+					}
+					argRegs := make([]asm.Register, words)
+					for w := range words {
+						argRegs[w], err = currentBPF.Subprogram.ArgumentRegister(registerOffset + parameterRegisterOffset + w)
+						if err != nil {
+							return nil, wrapSourceError(b.fset, parameter.Pos, err)
+						}
+					}
+					b.storeRegWordsToStack(storage.offset, storage.size, argRegs...)
 				}
 			}
 			for index, parameterID := range b.irFunction.Params {
@@ -3231,7 +3165,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 				if parameter == nil {
 					return nil, check.SourceError(b.fset, b.irFunction.Pos, "parameter has no module IR value")
 				}
-				registerOffset, err := mir.SignatureArgumentRegisterOffset(b.irFunction.Signature, index)
+				registerOffset, err := mir.SignatureArgumentRegisterOffsetForTarget(b.irFunction.Signature, index, b.sizes, regPairTarget)
 				if err != nil {
 					return nil, wrapSourceError(b.fset, parameter.Pos, err)
 				}
@@ -3280,7 +3214,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 					return nil, wrapSourceError(b.fset, parameter.Pos, err)
 				}
 			}
-			freeVariableOffset := mir.SignatureArgumentRegisterCount(b.irFunction.Signature) + parameterRegisterOffset
+			freeVariableOffset := mir.SignatureArgumentRegisterCountForTarget(b.irFunction.Signature, b.sizes, regPairTarget) + parameterRegisterOffset
 			for index, freevarID := range b.irFunction.FreeVars {
 				freevar := b.irFunction.Value(freevarID)
 				if freevar == nil {
@@ -3458,8 +3392,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 		}
 	}
 	initRegs := isa.InitialVerifyRegsForContract(b.entry, b.contract.Kind)
+	verifyOpts := b.verifyOptions()
 	b.code = pruneUnreachableInstructions(b.code, coreSymbols)
-	if optimized, optAttrs, rulesApplied, err := refineBytecode(b.code, int16(b.frame.used), initRegs, coreSymbols, b.entry); err == nil {
+	if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptions(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, b.entry); err == nil {
 		b.code = optimized
 		b.attrs = optAttrs
 		b.metrics.superoptRulesApplied += rulesApplied
@@ -3470,7 +3405,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 		b.recomputeCodeMetrics()
 	}
 	if testing.Testing() {
-		attrs, err := analyzeAndVerifyInstructionsWithInit(b.code, int16(b.frame.used), initRegs)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(b.code, int16(b.frame.used), initRegs, verifyOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -3513,6 +3448,10 @@ var onRefinedBytecode func(asm.Instructions)
 // refinement loop (up to 4 iterations) gated by per-instruction K2 §6 verifier
 // attributes.
 func refineBytecode(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, coreSymbols map[string]bool, entry bool) (asm.Instructions, []insnAttr, int, error) {
+	return refineBytecodeWithOptions(code, frameUsed, initRegs, isa.VerifyOptions{}, coreSymbols, entry)
+}
+
+func refineBytecodeWithOptions(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, entry bool) (asm.Instructions, []insnAttr, int, error) {
 	if len(code) == 0 {
 		return code, nil, 0, nil
 	}
@@ -3521,21 +3460,21 @@ func refineBytecode(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegA
 	var err error
 	totalRules := 0
 	for iter := 0; iter < 4; iter++ {
-		attrs, err = analyzeAndVerifyInstructionsWithInit(cur, frameUsed, initRegs)
+		attrs, err = isa.AnalyzeAndVerifyWithOptions(cur, frameUsed, initRegs, opts)
 		if err != nil {
 			return nil, nil, totalRules, err
 		}
 		next, changed := refineBytecodePass(cur, attrs, coreSymbols, entry)
 		if changed {
 			cur = next
-			attrs, err = analyzeAndVerifyInstructionsWithInit(cur, frameUsed, initRegs)
+			attrs, err = isa.AnalyzeAndVerifyWithOptions(cur, frameUsed, initRegs, opts)
 			if err != nil {
 				return nil, nil, totalRules, err
 			}
 		}
 		sup, applied := ApplySuperopt(cur, attrs, coreSymbols)
 		if applied > 0 {
-			if _, verifyErr := analyzeAndVerifyInstructionsWithInit(sup, frameUsed, initRegs); verifyErr == nil {
+			if _, verifyErr := isa.AnalyzeAndVerifyWithOptions(sup, frameUsed, initRegs, opts); verifyErr == nil {
 				cur = sup
 				totalRules += applied
 				changed = true
@@ -3557,7 +3496,7 @@ func refineBytecode(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegA
 			return cur, attrs, totalRules, nil
 		}
 	}
-	attrs, err = analyzeAndVerifyInstructionsWithInit(cur, frameUsed, initRegs)
+	attrs, err = isa.AnalyzeAndVerifyWithOptions(cur, frameUsed, initRegs, opts)
 	if err != nil {
 		return nil, nil, totalRules, err
 	}
@@ -5433,34 +5372,6 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			}
 			if ptrOff, errOff, hasPtr := b.tupleSlotsForIR(tupleIR); hasPtr {
 				if instructionIR.FieldIdx == 0 {
-					if isStringType(instructionIR.Type) {
-						lengthOffset, exists := b.stringLengthSlotsIR[instructionIR.ID]
-						if !exists {
-							return FormatError("CutPrefix/CutSuffix string result has no length descriptor")
-						}
-						b.emit(asm.LoadMem(asm.R0, asm.R10, ptrOff, asm.DWord))
-						_ = b.storeIR(instructionIR.ID, asm.R0)
-						b.emit(asm.LoadMem(asm.R0, asm.R10, ptrOff+8, asm.DWord), asm.StoreMem(asm.R10, lengthOffset, asm.R0, asm.DWord))
-						return nil
-					}
-					if isByteSliceType(instructionIR.Type) {
-						lengthOffset, hasLength := b.sliceLengthSlotsIR[instructionIR.ID]
-						capacityOffset, hasCapacity := b.sliceCapacitySlotsIR[instructionIR.ID]
-						if !hasLength || !hasCapacity {
-							return FormatError("bytes.CutPrefix/CutSuffix result has no slice descriptor")
-						}
-						b.emit(
-							asm.LoadMem(asm.R0, asm.R10, ptrOff, asm.DWord),
-						)
-						_ = b.storeIR(instructionIR.ID, asm.R0)
-						b.emit(
-							asm.LoadMem(asm.R0, asm.R10, ptrOff+8, asm.DWord),
-							asm.StoreMem(asm.R10, lengthOffset, asm.R0, asm.DWord),
-							asm.LoadMem(asm.R0, asm.R10, ptrOff+16, asm.DWord),
-							asm.StoreMem(asm.R10, capacityOffset, asm.R0, asm.DWord),
-						)
-						return nil
-					}
 					if isAggregateType(instructionIR.Type) {
 						b.emit(asm.Mov.Reg(asm.R1, asm.R10), asm.Add.Imm(asm.R1, int32(ptrOff)))
 						_ = b.loadIR(instructionIR.ID, asm.R2)
@@ -5610,6 +5521,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			}
 			b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 			return nil
+		}
+		if !b.entry && b.hasRegPairRet16() {
+			return b.lowerRegPairReturnIR(returnIR.Args)
 		}
 		if !b.entry && b.hasIndirectResult {
 			if err := b.lowerIndirectResultsIR(returnIR.Args); err != nil {
@@ -7513,13 +7427,15 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		}
 		return b.lowerFrameCall(siteIR, calleeIR, plan.Arguments, plan.Captures, siteIR.ID, nil)
 	}
-	indirectResult := subprogramUsesIndirectResult(calleeIR.Signature)
+	calleeRegPair16 := calleeFunctionPlan.ABI.Kind == RegABI && calleeFunctionPlan.ABI.RegPair16
+	calleeRegPairTarget := b.hasRegPairTarget() || calleeRegPair16
+	indirectResult := !calleeRegPair16 && subprogramUsesIndirectResult(calleeIR.Signature)
 	argumentOffset := 0
 	if indirectResult {
 		argumentOffset = 1
 	}
 	passesAsyncFailure := b.asyncFailureFunctionsIR[calleeIR]
-	registerCount := mir.SignatureArgumentRegisterCount(calleeIR.Signature) + captureCount + argumentOffset
+	registerCount := mir.SignatureArgumentRegisterCountForTarget(calleeIR.Signature, b.sizes, calleeRegPairTarget) + captureCount + argumentOffset
 	if passesAsyncFailure {
 		registerCount++
 	}
@@ -7537,15 +7453,25 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if indirectResult {
 		_ = b.loadIR(callIR.ID, registers[0])
 	}
-	for index, argumentID := range argumentsIR {
-		registerOffset, err := mir.SignatureArgumentRegisterOffset(calleeIR.Signature, index)
+	for index, argumentID := range slices.Backward(argumentsIR) {
+		registerOffset, err := mir.SignatureArgumentRegisterOffsetForTarget(calleeIR.Signature, index, b.sizes, calleeRegPairTarget)
 		if err != nil {
 			return err
 		}
 		registerIndex := registerOffset + argumentOffset
 		register := registers[registerIndex]
-		_ = b.loadIR(argumentID, register)
 		parameterType := signatureArgumentType(calleeIR.Signature, index)
+		if words, byVal := mir.ValueStructRegisterCount(parameterType, b.sizes); calleeRegPairTarget && byVal {
+			_ = b.loadIR(argumentID, asm.R0)
+			scratch := asm.R1
+			if registerIndex == 0 {
+				scratch = asm.R3
+			}
+			dstRegs := registers[registerIndex : registerIndex+words]
+			b.loadRegWordsFromAddr(asm.R0, int(b.sizes.Sizeof(parameterType)), scratch, dstRegs...)
+			continue
+		}
+		_ = b.loadIR(argumentID, register)
 		if isScalar(parameterType) {
 			b.normalize(register, parameterType)
 		} else if supportedSliceParameterType(parameterType) {
@@ -7559,7 +7485,7 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	}
 	if len(captures) != 0 {
 		for index, binding := range captures {
-			register := registers[mir.SignatureArgumentRegisterCount(calleeIR.Signature)+argumentOffset+index]
+			register := registers[mir.SignatureArgumentRegisterCountForTarget(calleeIR.Signature, b.sizes, calleeRegPairTarget)+argumentOffset+index]
 			bindingIR := b.irFunction.Value(binding)
 			if bindingIR == nil || index >= len(calleeIR.FreeVars) {
 				return FormatError("closure capture is missing from module IR")
@@ -7609,10 +7535,210 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if err := b.emitSubprogramCall(symbol); err != nil {
 		return err
 	}
+	if calleeRegPair16 {
+		return b.storeRegPairCallResultIR(callIR, calleeIR.Signature)
+	}
 	if calleeIR.Signature.Results().Len() == 1 && !indirectResult {
 		_ = b.storeIR(callIR.ID, currentBPF.Subprogram.ResultRegister)
 	}
 	return nil
+}
+
+func (b *backend) isNonEscapingAllocIR(allocation *InstructionIR, analysis *functionAnalysis) bool {
+	if b != nil && b.functionPlan.Facts != nil && allocation != nil {
+		id := int(allocation.ID)
+		if id >= 0 && id < len(b.functionPlan.Facts.NonEscaping) {
+			return b.functionPlan.Facts.NonEscaping[id]
+		}
+	}
+	return canKeepNonEscapingAllocationOnStackIR(allocation, analysis)
+}
+
+func (b *backend) hasRegPairTarget() bool {
+	return b != nil && ((b.target != nil && b.target.HasRegPairRet16) || b.functionABI.RegPair16)
+}
+
+func (b *backend) hasRegPairRet16() bool {
+	return b != nil && !b.entry && b.functionABI.Kind == RegABI && b.functionABI.RegPair16
+}
+
+func (b *backend) verifyOptions() isa.VerifyOptions {
+	return isa.VerifyOptions{
+		MaxStackBytes:   int16(b.frame.limit),
+		HasRegPairRet16: b.hasRegPairRet16(),
+	}
+}
+
+func (b *backend) regPairArgValueWords(typ types.Type) (int, bool) {
+	if !b.hasRegPairTarget() {
+		return 0, false
+	}
+	return mir.ValueStructRegisterCount(typ, b.sizes)
+}
+
+func (b *backend) storeRegWordsToStack(dstOff int16, size int, regs ...asm.Register) {
+	for wordIdx, reg := range regs {
+		off := dstOff + int16(wordIdx*8)
+		rem := size - wordIdx*8
+		if rem <= 0 {
+			return
+		}
+		if rem >= 8 {
+			b.emit(asm.StoreMem(asm.R10, off, reg, asm.DWord))
+			continue
+		}
+		pos := 0
+		for pos < rem {
+			width, step := largestAlignedChunk(rem-pos, int(off)+pos)
+			if pos == 0 {
+				b.emit(asm.StoreMem(asm.R10, off, reg, width))
+			} else {
+				b.emit(
+					asm.Mov.Reg(asm.R0, reg),
+					asm.RSh.Imm(asm.R0, int32(pos*8)),
+					asm.StoreMem(asm.R10, off+int16(pos), asm.R0, width),
+				)
+			}
+			pos += step
+		}
+	}
+}
+
+func (b *backend) loadRegWordsFromAddr(baseReg asm.Register, size int, scratch asm.Register, dstRegs ...asm.Register) {
+	for wordIdx, dst := range dstRegs {
+		off := int16(wordIdx * 8)
+		rem := size - wordIdx*8
+		if rem <= 0 {
+			b.emit(asm.Mov.Imm(dst, 0))
+			continue
+		}
+		if rem >= 8 {
+			b.emit(asm.LoadMem(dst, baseReg, off, asm.DWord))
+			continue
+		}
+		switch rem {
+		case 4:
+			b.emit(asm.LoadMem(dst, baseReg, off, asm.Word))
+		case 2:
+			b.emit(asm.LoadMem(dst, baseReg, off, asm.Half))
+		case 1:
+			b.emit(asm.LoadMem(dst, baseReg, off, asm.Byte))
+		default:
+			b.emit(asm.Mov.Imm(dst, 0))
+			for i := rem - 1; i >= 0; i-- {
+				if i < rem-1 {
+					b.emit(asm.LSh.Imm(dst, 8))
+				}
+				b.emit(asm.LoadMem(scratch, baseReg, off+int16(i), asm.Byte), asm.Or.Reg(dst, scratch))
+			}
+		}
+	}
+}
+
+func (b *backend) lowerRegPairReturnIR(results []ValueID) error {
+	switch len(results) {
+	case 1:
+		result := b.irFunction.Value(results[0])
+		if result == nil {
+			return FormatError("return value is missing from module IR")
+		}
+		if isStringType(result.Type) {
+			if err := b.loadIR(result.ID, asm.R0); err != nil {
+				return err
+			}
+			if err := b.loadStringLength(result, asm.R2); err != nil {
+				return err
+			}
+			b.emit(asm.Return())
+			return nil
+		}
+		if isAggregateType(result.Type) {
+			if result.IsNil() {
+				b.emit(asm.Mov.Imm(asm.R0, 0), asm.Mov.Imm(asm.R2, 0), asm.Return())
+				return nil
+			}
+			if err := b.loadIR(result.ID, asm.R1); err != nil {
+				return err
+			}
+			b.loadRegWordsFromAddr(asm.R1, int(b.sizes.Sizeof(result.Type)), asm.R3, asm.R0, asm.R2)
+			b.emit(asm.Return())
+			return nil
+		}
+		return FormatError("register-pair return requires a string, <=16B aggregate, or two-value result")
+	case 2:
+		first := b.irFunction.Value(results[0])
+		second := b.irFunction.Value(results[1])
+		if first == nil || second == nil {
+			return FormatError("register-pair return value is missing from module IR")
+		}
+		if err := b.loadIR(first.ID, asm.R0); err != nil {
+			return err
+		}
+		if isScalar(first.Type) {
+			b.normalize(asm.R0, first.Type)
+		}
+		if err := b.loadIR(second.ID, asm.R2); err != nil {
+			return err
+		}
+		if isScalar(second.Type) {
+			b.normalize(asm.R2, second.Type)
+		}
+		b.emit(asm.Return())
+		return nil
+	default:
+		return FormatError("register-pair return requires one 16B value or two register values")
+	}
+}
+
+func (b *backend) storeRegPairCallResultIR(callIR *InstructionIR, sig *types.Signature) error {
+	if callIR == nil || sig == nil {
+		return FormatError("register-pair call result is missing signature")
+	}
+	rs := sig.Results()
+	switch rs.Len() {
+	case 1:
+		resType := rs.At(0).Type()
+		if isStringType(resType) {
+			if err := b.storeIR(callIR.ID, asm.R0); err != nil {
+				return err
+			}
+			if lenOff, ok := b.stringLengthSlotsIR[callIR.ID]; ok {
+				b.emit(asm.StoreMem(asm.R10, lenOff, asm.R2, asm.DWord))
+			}
+			return nil
+		}
+		if isAggregateType(resType) {
+			storage, ok := b.aggregatesIR[callIR.ID]
+			if !ok {
+				return FormatError("register-pair aggregate call result has no local storage")
+			}
+			b.storeRegWordsToStack(storage.offset, storage.size, asm.R0, asm.R2)
+			return nil
+		}
+		return b.storeIR(callIR.ID, asm.R0)
+	case 2:
+		storage, ok := b.aggregatesIR[callIR.ID]
+		if !ok {
+			return FormatError("register-pair tuple call result has no local storage")
+		}
+		layout, err := layoutSubprogramResults(sig, b.sizes)
+		if err != nil {
+			return err
+		}
+		storeField := func(idx int, reg asm.Register) {
+			typ := rs.At(idx).Type()
+			size := asm.DWord
+			if isScalar(typ) {
+				size = b.scalarSize(typ)
+			}
+			b.emit(asm.StoreMem(asm.R10, storage.offset+int16(layout.Offsets[idx]), reg, size))
+		}
+		storeField(0, asm.R0)
+		storeField(1, asm.R2)
+		return nil
+	default:
+		return nil
+	}
 }
 
 func (b *backend) lowerStaticFunctionValueCallIR(call *InstructionIR) error {

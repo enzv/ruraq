@@ -45,37 +45,81 @@ func callArgumentValue(call *InstructionIR, index int) *ValueIR {
 	return call.Block.Function.Value(call.Call.Args[index])
 }
 
-func (b *backend) lowerStdlibStringSequenceCallIR(call *InstructionIR, operation byteSliceOperation) error {
-	if call == nil || call.Operation != IROpCall || call.Call == nil || len(call.Call.Args) != 2 || b.irFunction == nil {
-		return FormatError("strings call is missing from module IR")
+func (b *backend) lowerByteAlgLeafCallIR(call *InstructionIR, leaf check.ByteAlgLeaf) error {
+	if call == nil || call.Operation != IROpCall || call.Call == nil || b.irFunction == nil {
+		return FormatError("bytealg call is missing from module IR")
 	}
-	if err := check.ValidateStringSequenceCallOp(call, operation, b.analysis); err != nil {
-		return err
+	if leaf.IsString {
+		if len(call.Call.Args) != 2 {
+			return FormatError("strings call is missing from module IR")
+		}
+		if err := check.ValidateStringSequenceCallOp(call, leaf.Op, b.analysis); err != nil {
+			return err
+		}
+	} else {
+		if err := check.ValidateByteSliceCallOp(call, leaf.Op, b.analysis); err != nil {
+			return err
+		}
+		if leaf.Op == byteSliceXORBytes {
+			return b.lowerByteSliceXORBytes(call)
+		}
+		if len(call.Call.Args) != 2 {
+			return FormatError("bytes call is missing from module IR")
+		}
 	}
-	left, right := b.irFunction.Value(call.Call.Args[0]), b.irFunction.Value(call.Call.Args[1])
-	if left == nil || right == nil {
-		return FormatError("strings call has an invalid IR operand")
+	left := b.irFunction.Value(call.Call.Args[0])
+	if left == nil {
+		return FormatError("bytealg call has an invalid IR operand")
 	}
-	maximum, _ := boundedStringLengthIR(left, b.analysis, make(map[*ValueIR]bool))
-	switch operation {
-	case byteSliceIndexByte:
-		return b.lowerByteSearch(call, maximum, false)
+	boundedLen := func(v *ValueIR) int64 {
+		if leaf.IsString {
+			n, _ := boundedStringLengthIR(v, b.analysis, make(map[*ValueIR]bool))
+			return n
+		}
+		n, _ := check.BoundedByteSliceLengthIR(v, b.analysis, make(map[*ValueIR]bool))
+		return n
+	}
+	leftMax := boundedLen(left)
+	switch leaf.Op {
+	case byteSliceIndexByte, byteSliceLastIndexByte:
+		if !leaf.IsString && (leftMax < 0 || leftMax > maxStackBytes) {
+			return FormatError("byte search exceeds the bounded byte limit")
+		}
+		return b.lowerByteSearch(call, leftMax, leaf.Op == byteSliceLastIndexByte)
 	case byteSliceCount:
-		return b.lowerByteCount(call, maximum)
-	case byteSliceCompare:
-		needleMaximum, _ := boundedStringLengthIR(right, b.analysis, make(map[*ValueIR]bool))
-		return b.lowerByteSliceCompare(call, max(maximum, needleMaximum))
-	case byteSliceIndex:
-		needleMaximum, _ := boundedStringLengthIR(right, b.analysis, make(map[*ValueIR]bool))
-		return b.lowerByteIndex(call, maximum, needleMaximum)
+		if !leaf.IsString && (leftMax < 0 || leftMax > maxStackBytes) {
+			return FormatError("byte count exceeds the bounded byte limit")
+		}
+		return b.lowerByteCount(call, leftMax)
 	default:
-		return FormatError("unsupported string leaf operation %d", operation)
+	}
+	right := b.irFunction.Value(call.Call.Args[1])
+	if right == nil {
+		return FormatError("bytealg call has an invalid IR operand")
+	}
+	rightMax := boundedLen(right)
+	if !leaf.IsString && (leftMax < 0 || rightMax < 0 || max(leftMax, rightMax) > maxStackBytes) {
+		return FormatError("bytes.%s comparison exceeds the bounded byte limit", call.Call.ExternalFunction().Name)
+	}
+	switch leaf.Op {
+	case byteSliceIndex:
+		return b.lowerByteIndex(call, leftMax, rightMax)
+	case byteSliceEqual:
+		return b.lowerByteSliceEqual(call, max(leftMax, rightMax))
+	case byteSliceCompare:
+		return b.lowerByteSliceCompare(call, max(leftMax, rightMax))
+	default:
+		return FormatError("unsupported bytealg leaf operation %d", leaf.Op)
 	}
 }
 
 func (b *backend) loadByteSequenceLength(value *ValueIR, register asm.Register) error {
 	if value == nil {
 		return FormatError("byte sequence is missing from module IR")
+	}
+	if value.IsNil() {
+		b.emit(asm.Mov.Imm(register, 0))
+		return nil
 	}
 	if isStringType(value.Type) {
 		return b.loadStringLength(value, register)
@@ -85,6 +129,12 @@ func (b *backend) loadByteSequenceLength(value *ValueIR, register asm.Register) 
 	if b.irFunction != nil {
 		if layout, ok := staticSliceLayoutOfIR(b.irFunction, value, make(map[ValueID]bool)); ok {
 			b.emit(asm.LoadImm(register, layout.length, asm.DWord))
+			return nil
+		}
+	}
+	if proof, ok := check.DynamicSliceProofForValueIR(value, b.analysis); ok {
+		if length, ok := proof.Length.ExactInt64(); ok && length >= 0 && length <= math.MaxInt32 {
+			b.emit(asm.Mov.Imm(register, int32(length)))
 			return nil
 		}
 	}
@@ -98,56 +148,6 @@ func isByteSliceType(typ types.Type) bool {
 
 func boundedByteSliceLength(value *ValueIR, analysis *functionAnalysis) (int64, bool) {
 	return check.BoundedByteSliceLengthIR(value, analysis, make(map[*ValueIR]bool))
-}
-
-func (b *backend) lowerStdlibByteSliceCallIR(instruction *InstructionIR, operation byteSliceOperation) error {
-	if instruction == nil || instruction.Operation != IROpCall || instruction.Call == nil || b.irFunction == nil {
-		return FormatError("bytes call is missing from module IR")
-	}
-	if err := check.ValidateByteSliceCallOp(instruction, operation, b.analysis); err != nil {
-		return err
-	}
-	if operation == byteSliceXORBytes {
-		return b.lowerByteSliceXORBytes(instruction)
-	}
-	if len(instruction.Call.Args) != 2 {
-		return FormatError("bytes call is missing from module IR")
-	}
-	left := b.irFunction.Value(instruction.Call.Args[0])
-	if left == nil {
-		return FormatError("bytes call has an invalid IR operand")
-	}
-	leftMaximum, _ := check.BoundedByteSliceLengthIR(left, b.analysis, make(map[*ValueIR]bool))
-	switch operation {
-	case byteSliceIndexByte, byteSliceLastIndexByte:
-		if leftMaximum < 0 || leftMaximum > maxStackBytes {
-			return FormatError("byte search exceeds the bounded byte limit")
-		}
-		return b.lowerByteSearch(instruction, leftMaximum, operation == byteSliceLastIndexByte)
-	case byteSliceCount:
-		if leftMaximum < 0 || leftMaximum > maxStackBytes {
-			return FormatError("byte count exceeds the bounded byte limit")
-		}
-		return b.lowerByteCount(instruction, leftMaximum)
-	}
-	right := b.irFunction.Value(instruction.Call.Args[1])
-	if right == nil {
-		return FormatError("bytes call has an invalid IR operand")
-	}
-	rightMaximum, _ := check.BoundedByteSliceLengthIR(right, b.analysis, make(map[*ValueIR]bool))
-	if leftMaximum < 0 || rightMaximum < 0 || max(leftMaximum, rightMaximum) > maxStackBytes {
-		return FormatError("bytes.%s comparison exceeds the bounded byte limit", instruction.Call.ExternalFunction().Name)
-	}
-	switch operation {
-	case byteSliceIndex:
-		return b.lowerByteIndex(instruction, leftMaximum, rightMaximum)
-	case byteSliceEqual:
-		return b.lowerByteSliceEqual(instruction, max(leftMaximum, rightMaximum))
-	case byteSliceCompare:
-		return b.lowerByteSliceCompare(instruction, max(leftMaximum, rightMaximum))
-	default:
-		return FormatError("unsupported byte slice leaf operation %d", operation)
-	}
 }
 
 func (b *backend) lowerByteSearch(call *InstructionIR, maximum int64, reverse bool) error {
@@ -1407,14 +1407,6 @@ func (b *backend) lowerPrefix(call *InstructionIR, op netipOp) error {
 	return nil
 }
 
-func isTrimRight(call *InstructionIR) bool {
-	if call == nil || call.Operation != IROpCall || call.Call == nil {
-		return false
-	}
-	op, ok := check.ResolveByteSliceOperationIR(call.Call.ExternalFunction())
-	return ok && op == byteSliceTrim
-}
-
 // lowerByteIndex lowers internal/bytealg.Index/IndexString and stringslite/bytes.Index
 // using constant offsets so stack loads remain verifier-safe.
 func (b *backend) lowerByteIndex(call *InstructionIR, n, m int64) error {
@@ -1502,7 +1494,7 @@ func (b *backend) lowerHasher(call *InstructionIR) error {
 	if !bounded || n < 0 || n > maxStackBytes {
 		return FormatError("FNV Write requires a bounded live byte slice")
 	}
-	if err := b.loadProvenSliceLengthIR(data, asm.R2); err != nil {
+	if err := b.loadByteSequenceLength(data, asm.R2); err != nil {
 		return err
 	}
 	if n > 0 {
@@ -1532,35 +1524,6 @@ func (b *backend) lowerHasher(call *InstructionIR) error {
 	}
 	b.emit(asm.StoreMem(asm.R10, slot, asm.R0, asm.DWord), asm.StoreMem(asm.R10, ptrOffset, asm.R2, asm.DWord), asm.StoreImm(asm.R10, errOffset, 0, asm.DWord))
 	return nil
-}
-
-func (b *backend) loadProvenSliceLengthIR(value *ValueIR, register asm.Register) error {
-	if value == nil {
-		return FormatError("slice value is invalid")
-	}
-	if value.IsNil() {
-		b.emit(asm.Mov.Imm(register, 0))
-		return nil
-	}
-	if value.Function != nil {
-		if layout, ok := staticSliceLayoutOfIR(value.Function, value, make(map[ValueID]bool)); ok {
-			if layout.length < 0 || layout.length > math.MaxInt32 {
-				return FormatError("proven slice length is outside the supported range")
-			}
-			b.emit(asm.Mov.Imm(register, int32(layout.length)))
-			return nil
-		}
-	}
-	if proof, ok := check.DynamicSliceProofForValueIR(value, b.analysis); ok {
-		if length, ok := proof.Length.ExactInt64(); ok {
-			if length < 0 || length > math.MaxInt32 {
-				return FormatError("proven slice length is outside the supported range")
-			}
-			b.emit(asm.Mov.Imm(register, int32(length)))
-			return nil
-		}
-	}
-	return b.loadSliceLengthIR(value, register)
 }
 
 type stdlibLowerer struct {
@@ -1638,10 +1601,7 @@ func (b *backend) lowerExactContractCall(callIR *InstructionIR, calleeExt *Exter
 		if !ok {
 			return false, nil
 		}
-		if leaf.IsString {
-			return true, b.lowerStdlibStringSequenceCallIR(callIR, leaf.Op)
-		}
-		return true, b.lowerStdlibByteSliceCallIR(callIR, leaf.Op)
+		return true, b.lowerByteAlgLeafCallIR(callIR, leaf)
 	case exactContractNetip:
 		operation, ok := resolveNetipOperationIR(calleeExt)
 		if !ok {
@@ -2863,13 +2823,7 @@ const (
 	byteSliceIndexByte     = check.ByteSliceIndexByte
 	byteSliceLastIndexByte = check.ByteSliceLastIndexByte
 	byteSliceCount         = check.ByteSliceCount
-	byteSlicePrefix        = check.ByteSlicePrefix
-	byteSliceSuffix        = check.ByteSliceSuffix
-	byteSliceContains      = check.ByteSliceContains
 	byteSliceIndex         = check.ByteSliceIndex
-	byteSliceTrim          = check.ByteSliceTrim
-	byteSliceCutPrefix     = check.ByteSliceCutPrefix
-	byteSliceCutSuffix     = check.ByteSliceCutSuffix
 	byteSliceXORBytes      = check.ByteSliceXORBytes
 
 	timeStdlibNow          = check.TimeStdlibNow
