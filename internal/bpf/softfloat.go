@@ -303,34 +303,36 @@ func softFloatMulInfOne64(infOrFinite, finite uint64) uint64 {
 
 func softComplexDivInfDenom64(ar, ai, br, bi uint64) (uint64, uint64) {
 	if isInf64(br) && isInf64(bi) {
-		e := softFloatMulByZero64(SoftFloatAdd64(softFloatMulInfOne64(br, ar), softFloatMulInfOne64(bi, ai)))
-		f := softFloatMulByZero64(SoftFloatSub64(softFloatMulInfOne64(br, ai), softFloatMulInfOne64(bi, ar)))
-		return e, f
+		ar = softFloatMulByZero64(SoftFloatAdd64(softFloatMulInfOne64(br, ar), softFloatMulInfOne64(bi, ai)))
+		ai = softFloatMulByZero64(SoftFloatSub64(softFloatMulInfOne64(br, ai), softFloatMulInfOne64(bi, ar)))
+		return ar, ai
 	}
 	if isInf64(br) {
-		rs := (bi ^ br) & f64SignMask
-		bs := br & f64SignMask
+		bi = (bi ^ br) & f64SignMask
+		br &= f64SignMask
 		es := ar & f64SignMask
 		if (ar & f64AbsMask) == 0 {
-			es = (ar & (ai ^ rs)) & f64SignMask
+			es = (ar & (ai ^ bi)) & f64SignMask
 		}
-		fs := ai & f64SignMask
 		if (ai & f64AbsMask) == 0 {
-			fs = (ai & (ar ^ rs ^ f64SignMask)) & f64SignMask
+			ai = (ai & (ar ^ bi ^ f64SignMask)) & f64SignMask
+		} else {
+			ai &= f64SignMask
 		}
-		return es ^ bs, fs ^ bs
+		return es ^ br, ai ^ br
 	}
-	rs := (br ^ bi) & f64SignMask
-	bs := bi & f64SignMask
+	br = (br ^ bi) & f64SignMask
+	bi &= f64SignMask
 	es := ai & f64SignMask
 	if (ai & f64AbsMask) == 0 {
-		es = (ai & (ar ^ rs)) & f64SignMask
+		es = (ai & (ar ^ br)) & f64SignMask
 	}
-	fs := (ar ^ f64SignMask) & f64SignMask
 	if (ar & f64AbsMask) == 0 {
-		fs = ((ai ^ rs) & (ar ^ f64SignMask)) & f64SignMask
+		ar = ((ai ^ br) & (ar ^ f64SignMask)) & f64SignMask
+	} else {
+		ar = (ar ^ f64SignMask) & f64SignMask
 	}
-	return es ^ bs, fs ^ bs
+	return es ^ bi, ar ^ bi
 }
 
 func isNaN64(x uint64) bool {
@@ -513,23 +515,24 @@ func softFloatMultiply(left, right uint64, exponentBits, fractionBits, bias int)
 	sign := (left ^ right) & signMask
 	leftExponent := (left >> uint(fractionBits)) & exponentMask
 	rightExponent := (right >> uint(fractionBits)) & exponentMask
-	leftFraction, rightFraction := left&fractionMask, right&fractionMask
+	left &= fractionMask
+	right &= fractionMask
 	switch {
-	case leftExponent == maxExponent && leftFraction != 0:
-		return quietNaN(left, quietBit)
-	case rightExponent == maxExponent && rightFraction != 0:
-		return quietNaN(right, quietBit)
-	case leftExponent == maxExponent && rightExponent == 0 && rightFraction == 0 ||
-		rightExponent == maxExponent && leftExponent == 0 && leftFraction == 0:
+	case leftExponent == maxExponent && left != 0:
+		return quietNaN(sign|maxExponent<<uint(fractionBits)|left, quietBit)
+	case rightExponent == maxExponent && right != 0:
+		return quietNaN(sign|maxExponent<<uint(fractionBits)|right, quietBit)
+	case leftExponent == maxExponent && rightExponent == 0 && right == 0 ||
+		rightExponent == maxExponent && leftExponent == 0 && left == 0:
 		return maxExponent<<uint(fractionBits) | quietBit
 	case leftExponent == maxExponent || rightExponent == maxExponent:
 		return sign | maxExponent<<uint(fractionBits)
-	case leftExponent == 0 && leftFraction == 0 || rightExponent == 0 && rightFraction == 0:
+	case leftExponent == 0 && left == 0 || rightExponent == 0 && right == 0:
 		return sign
 	}
 
-	leftSignificand, leftUnbiased := normalizeSoftFloatFinite(leftExponent, leftFraction, fractionBits, bias)
-	rightSignificand, rightUnbiased := normalizeSoftFloatFinite(rightExponent, rightFraction, fractionBits, bias)
+	leftSignificand, leftUnbiased := normalizeSoftFloatFinite(leftExponent, left, fractionBits, bias)
+	rightSignificand, rightUnbiased := normalizeSoftFloatFinite(rightExponent, right, fractionBits, bias)
 	hi, lo := bits.Mul64(leftSignificand, rightSignificand)
 	leftUnbiased += rightUnbiased - fractionBits*2
 	rightUnbiased = 64 + bits.Len64(hi) - 1
@@ -553,11 +556,10 @@ func softFloatDivide(left, right uint64, exponentBits, fractionBits, bias int) u
 	sign := (left ^ right) & signMask
 	leftExponent := (left >> uint(fractionBits)) & exponentMask
 	rightExponent := (right >> uint(fractionBits)) & exponentMask
-	leftFraction, rightFraction := left&fractionMask, right&fractionMask
 	switch {
-	case leftExponent == maxExponent && leftFraction != 0:
+	case leftExponent == maxExponent && left&fractionMask != 0:
 		return quietNaN(left, quietBit)
-	case rightExponent == maxExponent && rightFraction != 0:
+	case rightExponent == maxExponent && right&fractionMask != 0:
 		return quietNaN(right, quietBit)
 	case leftExponent == maxExponent && rightExponent == maxExponent:
 		return maxExponent<<uint(fractionBits) | quietBit
@@ -565,16 +567,16 @@ func softFloatDivide(left, right uint64, exponentBits, fractionBits, bias int) u
 		return sign | maxExponent<<uint(fractionBits)
 	case rightExponent == maxExponent:
 		return sign
-	case leftExponent == 0 && leftFraction == 0 && rightExponent == 0 && rightFraction == 0:
+	case leftExponent == 0 && left&fractionMask == 0 && rightExponent == 0 && right&fractionMask == 0:
 		return maxExponent<<uint(fractionBits) | quietBit
-	case rightExponent == 0 && rightFraction == 0:
+	case rightExponent == 0 && right&fractionMask == 0:
 		return sign | maxExponent<<uint(fractionBits)
-	case leftExponent == 0 && leftFraction == 0:
+	case leftExponent == 0 && left&fractionMask == 0:
 		return sign
 	}
 
-	leftSignificand, leftUnbiased := normalizeSoftFloatFinite(leftExponent, leftFraction, fractionBits, bias)
-	rightSignificand, rightUnbiased := normalizeSoftFloatFinite(rightExponent, rightFraction, fractionBits, bias)
+	leftSignificand, leftUnbiased := normalizeSoftFloatFinite(leftExponent, left&fractionMask, fractionBits, bias)
+	rightSignificand, rightUnbiased := normalizeSoftFloatFinite(rightExponent, right&fractionMask, fractionBits, bias)
 	leftUnbiased -= rightUnbiased
 	if leftSignificand < rightSignificand {
 		leftSignificand <<= 1
