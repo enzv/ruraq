@@ -21,8 +21,10 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 
+	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/loader"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -82,7 +84,7 @@ type (
 
 	rejectionReason             = mir.RejectionReason
 	contractID                  = int
-	programContract             = mir.ContractView
+	programContract             = mir.Contract
 	contextFieldRead            = mir.ContextFieldRead
 	PacketView                  = mir.PacketView
 	PacketGuard                 = mir.PacketGuard
@@ -496,102 +498,15 @@ func functionPlanArena(plan FunctionPlan) *arenaFunctionPlan {
 	return v
 }
 
-// Host supplies sibling-package queries into internal/check, internal/loader,
-// and root internal/compile.go, registered once by internal/foundation.go.
-type Host struct {
-	ProvesNonZeroIR                           func(analysis *FunctionAnalysis, id ValueID, inst *InstructionIR) bool
-	GCD                                       func(left, right int) int
-	ReverseComparison                         func(operator token.Token) token.Token
-	InverseComparison                         func(operator token.Token) token.Token
-	IsAddressablePointerKind                  func(kind mir.PointerKind) bool
-	JoinPointerFactsIR                        func(left, right pointerFactIR, widen bool) (pointerFactIR, bool)
-	SliceProofForValueIR                      func(value *ValueIR, proofs map[*ValueIR]dynamicSliceProofIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool)
-	RangeIndexInductionRangeIR                func(function *FunctionIR, access *InstructionIR, baseID, indexID ValueID, analysis *functionAnalysis, state flowStateIR) (integerRange, bool)
-	FeasibleEdgeIR                            func(function *FunctionIR, from, to *BlockIR) bool
-	ConstantBoolIR                            func(function *FunctionIR, id ValueID) (bool, bool)
-	TypeAssertExtractsIR                      func(assertion *InstructionIR) (ValueID, ValueID)
-	StaticInterfaceAlternativesIR             func(function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]*InstructionIR, bool)
-	StaticInterfacePhiNeedsTagIR              func(function *FunctionIR, phi *InstructionIR) bool
-	PlanStaticTypeAssertIR                    func(assertion *InstructionIR) (*staticTypeAssertPlanIR, bool)
-	CallbackClosureAllocationCanStayOnStackIR func(allocation *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool
-	AppendUniqueFunctionIR                    func(list []*FunctionIR, function *FunctionIR) []*FunctionIR
-	SourceError                               func(fset *token.FileSet, pos token.Pos, message string) *diagnosticError
-	WrapSourceError                           func(fset *token.FileSet, pos token.Pos, err error) error
-	SemanticError                             func(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error
-	SyncMutexOperationIR                      func(call *CallCommonIR) (string, bool)
-	IsSyncMutexType                           func(typ types.Type) bool
-	HasSemanticReferrersIR                    func(value *ValueIR) bool
-	IsContextAllocationIR                     func(instruction *InstructionIR, packagePath string) bool
-	IsSupportedClosureFreeVarIR               func(function *FunctionIR, freevar *ValueIR) bool
-	IsEmptyRangeLoopIR                        func(function *FunctionIR, block *BlockIR) bool
-	IsSentinelErrorPanicIR                    func(function *FunctionIR, panicInstr *InstructionIR, packagePath string) bool
-	IsSentinelErrorPanicArgValueIR            func(function *FunctionIR, arg *ValueIR, packagePath string) bool
-	IsUnreachablePanicArgumentIR              func(fn *FunctionIR, value *ValueIR, analysis *functionAnalysis) bool
-	PanicIsStaticallyUnreachableIR            func(fn *FunctionIR, inst *InstructionIR, analysis *functionAnalysis) bool
-	SemanticUnsafePointerConversionIR         func(source, destination types.Type) bool
-	SupportedStaticInterfaceValueIR           func(function *FunctionIR, instruction *InstructionIR) bool
-	PlanSourceLoop                            func(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool)
-	ConstantInteger                           func(expression ast.Expr, info *types.Info) (int64, bool)
-	RangeFuncProtocolPanicProvenIR            func(panicInstruction *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool
-	IsRangeFuncProtocolPanicArgumentIR        func(value *ValueIR, plans map[*ValueIR]FunctionParameterPlanIR) bool
-	RefineFunctionIR                          func(fn *FunctionIR, analysis *functionAnalysis) int
-	MatchEndianWriteCalleeIR                  func(fn *FunctionIR) (int, bool, int, int, bool)
-	PersistentHandlesIR                       func(p *persistentResourcePlan, i *InstructionIR) bool
-	PersistentGlobalForInstructionIR          func(p *persistentResourcePlan, i *InstructionIR) *GlobalIR
-	PersistentGlobalForValueIR                func(p *persistentResourcePlan, fn *FunctionIR, id ValueID) *GlobalIR
-	ResolveMapOperationIR                     func(function *ExternalFunc, packagePath string) (mapOperationContract, bool)
-	MapOperationFunctionIR                    func(call *CallCommonIR) *ExternalFunc
-	MapResourceType                           func(t types.Type, path string) (mir.MapKindContract, bool)
-	MapResourceTypeForGlobal                  func(global *GlobalIR, path string) (mir.MapKindContract, bool)
-	NativeResourceType                        func(t types.Type, path string) bool
-	IsMapDescriptorIR                         func(global *GlobalIR, packagePath string) bool
-	IsProgramArrayType                        func(t types.Type, packagePath string) bool
-	IsNetInterfaceType                        func(t types.Type) bool
-	IsNetConnType                             func(t types.Type) bool
-	MapParameterType                          func(typ types.Type) bool
-	IsNilableValueIR                          func(function *FunctionIR, id ValueID) bool
-	ResourceGlobalFromValueIR                 func(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR
-	ProgramArrayElementIR                     func(fn *FunctionIR, id ValueID, packagePath string) (*GlobalIR, ValueID, bool)
-	ProgramArrayInvocationIR                  func(call *InstructionIR, packagePath string) (*GlobalIR, ValueID, *types.Signature, bool)
-	ProgramArrayNonNilGuardIR                 func(operation *InstructionIR, packagePath string) bool
-	ValidMapRedirectFallbackIR                func(fn *FunctionIR, id ValueID) bool
-	UniqueCanonicalMapName                    func(typeID string) string
-	RegisterSlogRingBufMap                    func(resources map[string]mapResource, specs map[string]*ebpf.MapSpec, sizeBytes uint32) error
-	IsDynamicObjectIntrinsicIR                func(callee objectCallee, packagePath string) bool
-	IsObjectReaderAt                          func(callee objectCallee, packagePath string) bool
-	ValidKernelBTFPath                        func(path string, allowEmpty bool) bool
-	ChannelResolveIR                          func(channels *channelCompilation, fn *FunctionIR, id ValueID) channelResolution
-	IsChannelType                             func(typ types.Type) bool
-	ChannelResolutionCapacity                 func(resolution channelResolution) uint32
-	ChannelResolutionElement                  func(resolution channelResolution) (types.Type, int, int)
-	SelectionHasBufferedChannel               func(selection channelSelect) bool
-	SelectionHasPersistentChannel             func(selection channelSelect) bool
-	ResolveAsyncKfuncIDs                      func(kernelTypes *btf.Spec) (asyncKfuncIDs, error)
-	WorkqueueKfuncMetadata                    func() []*btf.Func
-	IsReadOnlyStringMapGlobalType             func(typ types.Type) bool
-	RodataStringMapModifiedIR                 func(functions []*FunctionIR, target *GlobalIR) bool
-	SentinelErrorCodeObject                   func(object *types.Var, ruraqPackagePath string) (uint64, bool)
-	ProgramContracts                          func() []programContract
-	AcceptsResult                             func(contract programContract, result types.Type, path string) bool
-	IsRURAQType                               func(typ types.Type, packagePath, name string) bool
-	XDPFragmentReaderIR                       func(function *FunctionIR) bool
-	XDPFragmentReaderExternal                 func(function *ExternalFunc) bool
-}
-
 // FunctionAnalysis is a type alias to mir.FunctionAnalysis.
 type FunctionAnalysis = mir.FunctionAnalysis
-
-var host Host
-
-// RegisterHost installs the host callbacks used by internal/bpf.
-func RegisterHost(h Host) { host = h }
 
 func rangeOfValueIR(function *FunctionIR, id ValueID, state flowStateIR) integerRange {
 	return mir.RangeOfValueIR(function, id, state)
 }
-func exactRange(value int64) integerRange                    { return mir.ExactIntRange(value) }
-func copyRange(value integerRange) integerRange              { return value }
-func addExactRanges(left, right integerRange) integerRange   { return mir.AddExactRanges(left, right) }
+func exactRange(value int64) integerRange                  { return mir.ExactIntRange(value) }
+func copyRange(value integerRange) integerRange            { return value }
+func addExactRanges(left, right integerRange) integerRange { return mir.AddExactRanges(left, right) }
 func addExactOffset(base integerRange, delta int64) integerRange {
 	return mir.AddExactOffset(base, delta)
 }
@@ -599,194 +514,203 @@ func multiplyRange(value integerRange, factor int64) integerRange {
 	return mir.MultiplyRange(value, factor)
 }
 func intersectRange(left, right integerRange) integerRange { return mir.IntersectRange(left, right) }
-func gcd(left, right int) int                              { return host.GCD(left, right) }
-func reverseComparison(operator token.Token) token.Token   { return host.ReverseComparison(operator) }
-func inverseComparison(operator token.Token) token.Token   { return host.InverseComparison(operator) }
-func isAddressablePointerKind(kind mir.PointerKind) bool   { return host.IsAddressablePointerKind(kind) }
+func gcd(left, right int) int                              { return check.GCD(left, right) }
+func reverseComparison(operator token.Token) token.Token   { return check.ReverseComparison(operator) }
+func inverseComparison(operator token.Token) token.Token   { return check.InverseComparison(operator) }
+func isAddressablePointerKind(kind mir.PointerKind) bool   { return check.IsAddressablePointerKind(kind) }
 func joinPointerFactsIR(left, right pointerFactIR, widen bool) (pointerFactIR, bool) {
-	return host.JoinPointerFactsIR(left, right, widen)
+	return check.JoinPointerFactsIR(left, right, widen)
 }
 func sliceProofForValueIR(value *ValueIR, proofs map[*ValueIR]dynamicSliceProofIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return host.SliceProofForValueIR(value, proofs, analysis)
+	return check.SliceProofForValueIR(value, proofs, analysis)
 }
 func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, baseID, indexID ValueID, analysis *functionAnalysis, state flowStateIR) (integerRange, bool) {
-	return host.RangeIndexInductionRangeIR(function, access, baseID, indexID, analysis, state)
+	return check.RangeIndexInductionRangeIR(function, access, baseID, indexID, analysis, state)
 }
 func feasibleEdgeIR(function *FunctionIR, from, to *BlockIR) bool {
-	return host.FeasibleEdgeIR(function, from, to)
+	return check.FeasibleEdgeIR(function, from, to)
 }
 func constantBoolIR(function *FunctionIR, id ValueID) (bool, bool) {
-	return host.ConstantBoolIR(function, id)
+	return check.ConstantBoolIR(function, id)
 }
 func typeAssertExtractsIR(assertion *InstructionIR) (ValueID, ValueID) {
-	return host.TypeAssertExtractsIR(assertion)
+	return check.TypeAssertExtractsIR(assertion)
 }
 func staticInterfaceAlternativesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]*InstructionIR, bool) {
-	return host.StaticInterfaceAlternativesIR(function, id, visiting)
+	return check.StaticInterfaceAlternativesIR(function, id, visiting)
 }
 func staticInterfacePhiNeedsTagIR(function *FunctionIR, phi *InstructionIR) bool {
-	return host.StaticInterfacePhiNeedsTagIR(function, phi)
+	return check.StaticInterfacePhiNeedsTagIR(function, phi)
 }
 func planStaticTypeAssertIR(assertion *InstructionIR) (*staticTypeAssertPlanIR, bool) {
-	return host.PlanStaticTypeAssertIR(assertion)
+	return check.PlanStaticTypeAssertIR(assertion)
 }
 func callbackClosureAllocationCanStayOnStackIR(allocation *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool {
-	return host.CallbackClosureAllocationCanStayOnStackIR(allocation, plans)
+	return check.CallbackClosureAllocationCanStayOnStackIR(allocation, plans)
 }
 func appendUniqueFunctionIR(list []*FunctionIR, function *FunctionIR) []*FunctionIR {
-	return host.AppendUniqueFunctionIR(list, function)
+	return check.AppendUniqueFunctionIR(list, function)
 }
 func sourceError(fset *token.FileSet, pos token.Pos, message string) *diagnosticError {
-	return host.SourceError(fset, pos, message)
+	return check.SourceError(fset, pos, message)
 }
 func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
-	return host.WrapSourceError(fset, pos, err)
+	return check.WrapSourceError(fset, pos, err)
 }
 func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
-	return host.SemanticError(fset, pos, reason, message)
+	return check.SemanticError(fset, pos, reason, message)
 }
-func syncMutexOperationIR(call *CallCommonIR) (string, bool) { return host.SyncMutexOperationIR(call) }
-func isSyncMutexType(typ types.Type) bool                    { return host.IsSyncMutexType(typ) }
-func hasSemanticReferrersIR(value *ValueIR) bool             { return host.HasSemanticReferrersIR(value) }
+func syncMutexOperationIR(call *CallCommonIR) (string, bool) { return check.SyncMutexOperationIR(call) }
+func isSyncMutexType(typ types.Type) bool                    { return check.IsSyncMutexType(typ) }
+func hasSemanticReferrersIR(value *ValueIR) bool             { return check.HasSemanticReferrersIR(value) }
 func isContextAllocationIR(instruction *InstructionIR, packagePath string) bool {
-	return host.IsContextAllocationIR(instruction, packagePath)
+	return check.IsContextAllocationIR(instruction, packagePath)
 }
 func isSupportedClosureFreeVarIR(function *FunctionIR, freevar *ValueIR) bool {
-	return host.IsSupportedClosureFreeVarIR(function, freevar)
+	return check.IsSupportedClosureFreeVarIR(function, freevar)
 }
 func isEmptyRangeLoopIR(function *FunctionIR, block *BlockIR) bool {
-	return host.IsEmptyRangeLoopIR(function, block)
+	return check.IsEmptyRangeLoopIR(function, block)
 }
 func isSentinelErrorPanicIR(function *FunctionIR, panicInstr *InstructionIR, packagePath string) bool {
-	return host.IsSentinelErrorPanicIR(function, panicInstr, packagePath)
+	return check.IsSentinelErrorPanicIR(function, panicInstr, packagePath)
 }
 func isSentinelErrorPanicArgValueIR(function *FunctionIR, arg *ValueIR, packagePath string) bool {
-	return host.IsSentinelErrorPanicArgValueIR(function, arg, packagePath)
+	return check.IsSentinelErrorPanicArgValueIR(function, arg, packagePath)
 }
 func isUnreachablePanicArgumentIR(fn *FunctionIR, value *ValueIR, analysis *functionAnalysis) bool {
-	return host.IsUnreachablePanicArgumentIR(fn, value, analysis)
+	return check.IsUnreachablePanicArgumentIR(fn, value, analysis)
 }
 func panicIsStaticallyUnreachableIR(fn *FunctionIR, inst *InstructionIR, analysis *functionAnalysis) bool {
-	return host.PanicIsStaticallyUnreachableIR(fn, inst, analysis)
+	return check.PanicIsStaticallyUnreachableIR(fn, inst, analysis)
 }
 func semanticUnsafePointerConversionIR(source, destination types.Type) bool {
-	return host.SemanticUnsafePointerConversionIR(source, destination)
+	return check.SemanticUnsafePointerConversionIR(source, destination)
 }
 func supportedStaticInterfaceValueIR(function *FunctionIR, instruction *InstructionIR) bool {
-	return host.SupportedStaticInterfaceValueIR(function, instruction)
+	return check.SupportedStaticInterfaceValueIR(function, instruction)
 }
 func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	return host.PlanSourceLoop(loop, info, functionBody)
+	return check.PlanSourceLoop(loop, info, functionBody)
 }
 func constantInteger(expression ast.Expr, info *types.Info) (int64, bool) {
-	return host.ConstantInteger(expression, info)
+	return check.ConstantInteger(expression, info)
 }
 func rangeFuncProtocolPanicProvenIR(panicInstruction *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool {
-	return host.RangeFuncProtocolPanicProvenIR(panicInstruction, plans)
+	return check.RangeFuncProtocolPanicProvenIR(panicInstruction, plans)
 }
 func isRangeFuncProtocolPanicArgumentIR(value *ValueIR, plans map[*ValueIR]FunctionParameterPlanIR) bool {
-	return host.IsRangeFuncProtocolPanicArgumentIR(value, plans)
+	return check.IsRangeFuncProtocolPanicArgumentIR(value, plans)
 }
 func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
-	return host.RefineFunctionIR(fn, analysis)
+	var ra *check.RefineAnalysis
+	if analysis != nil {
+		ra = &check.RefineAnalysis{
+			OmittedRangeInstrs: analysis.OmittedRangeInstrsIR,
+			IsDynamicPhiSlice: func(inst *mir.Inst) bool {
+				_, ok := analysis.DynamicPhiSlicesIR[inst]
+				return ok
+			},
+		}
+	}
+	return check.RefineFunctionIR(fn, ra)
 }
 func matchEndianWriteCalleeIR(fn *FunctionIR) (int, bool, int, int, bool) {
-	return host.MatchEndianWriteCalleeIR(fn)
+	return check.MatchEndianWriteCalleeIR(fn)
 }
 func persistentHandlesIR(p *persistentResourcePlan, i *InstructionIR) bool {
-	return host.PersistentHandlesIR(p, i)
+	return check.PersistentHandlesIR(p, i)
 }
 func persistentGlobalForInstructionIR(p *persistentResourcePlan, i *InstructionIR) *GlobalIR {
-	return host.PersistentGlobalForInstructionIR(p, i)
+	return check.PersistentGlobalForInstructionIR(p, i)
 }
 func persistentGlobalForValueIR(p *persistentResourcePlan, fn *FunctionIR, id ValueID) *GlobalIR {
-	return host.PersistentGlobalForValueIR(p, fn, id)
+	return check.PersistentGlobalForValueIR(p, fn, id)
 }
 func resolveMapOperationIR(function *ExternalFunc, packagePath string) (mapOperationContract, bool) {
-	return host.ResolveMapOperationIR(function, packagePath)
+	return check.ResolveMapOperationIR(function, packagePath)
 }
 func mapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
-	return host.MapOperationFunctionIR(call)
+	return check.MapOperationFunctionIR(call)
 }
 func mapResourceType(t types.Type, path string) (mir.MapKindContract, bool) {
-	return host.MapResourceType(t, path)
+	return check.MapResourceType(t, path)
 }
 func mapResourceTypeForGlobal(global *GlobalIR, path string) (mir.MapKindContract, bool) {
-	return host.MapResourceTypeForGlobal(global, path)
+	return check.MapResourceTypeForGlobal(global, path)
 }
-func nativeResourceType(t types.Type, path string) bool { return host.NativeResourceType(t, path) }
+func nativeResourceType(t types.Type, path string) bool { return check.NativeResourceType(t, path) }
 func isMapDescriptorIR(global *GlobalIR, packagePath string) bool {
-	return host.IsMapDescriptorIR(global, packagePath)
+	return check.IsMapDescriptorIR(global, packagePath)
 }
 func isProgramArrayType(t types.Type, packagePath string) bool {
-	return host.IsProgramArrayType(t, packagePath)
+	return check.IsProgramArrayType(t, packagePath)
 }
-func isNetInterfaceType(t types.Type) bool { return host.IsNetInterfaceType(t) }
-func isNetConnType(t types.Type) bool      { return host.IsNetConnType(t) }
-func mapParameterType(typ types.Type) bool { return host.MapParameterType(typ) }
+func isNetInterfaceType(t types.Type) bool { return check.IsNetInterfaceType(t) }
+func isNetConnType(t types.Type) bool      { return check.IsNetConnType(t) }
+func mapParameterType(typ types.Type) bool { return check.MapParameterType(typ) }
 func isNilableValueIR(function *FunctionIR, id ValueID) bool {
-	return host.IsNilableValueIR(function, id)
+	return check.IsNilableValueIR(function, id)
 }
 func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
-	return host.ResourceGlobalFromValueIR(function, id, seen)
+	return check.ResourceGlobalFromValueIR(function, id, seen)
 }
 func programArrayElementIR(fn *FunctionIR, id ValueID, packagePath string) (*GlobalIR, ValueID, bool) {
-	return host.ProgramArrayElementIR(fn, id, packagePath)
+	return check.ProgramArrayElementIR(fn, id, packagePath)
 }
 func programArrayInvocationIR(call *InstructionIR, packagePath string) (*GlobalIR, ValueID, *types.Signature, bool) {
-	return host.ProgramArrayInvocationIR(call, packagePath)
+	return check.ProgramArrayInvocationIR(call, packagePath)
 }
 func programArrayNonNilGuardIR(operation *InstructionIR, packagePath string) bool {
-	return host.ProgramArrayNonNilGuardIR(operation, packagePath)
+	return check.ProgramArrayNonNilGuardIR(operation, packagePath)
 }
 func validMapRedirectFallbackIR(fn *FunctionIR, id ValueID) bool {
-	return host.ValidMapRedirectFallbackIR(fn, id)
+	return check.ValidMapRedirectFallbackIR(fn, id)
 }
-func UniqueCanonicalMapName(typeID string) string { return host.UniqueCanonicalMapName(typeID) }
+func UniqueCanonicalMapName(typeID string) string { return check.UniqueCanonicalMapName(typeID) }
 func RegisterSlogRingBufMap(resources map[string]mapResource, specs map[string]*ebpf.MapSpec, sizeBytes uint32) error {
-	return host.RegisterSlogRingBufMap(resources, specs, sizeBytes)
+	return check.RegisterSlogRingBufMap(resources, specs, sizeBytes)
 }
 func isDynamicObjectIntrinsicIR(callee objectCallee, packagePath string) bool {
-	return host.IsDynamicObjectIntrinsicIR(callee, packagePath)
+	return check.IsDynamicObjectIntrinsicIR(callee, packagePath)
 }
 func isObjectReaderAt(callee objectCallee, packagePath string) bool {
-	return host.IsObjectReaderAt(callee, packagePath)
+	return check.IsObjectReaderAt(callee, packagePath)
 }
 func validKernelBTFPath(path string, allowEmpty bool) bool {
-	return host.ValidKernelBTFPath(path, allowEmpty)
+	return check.ValidKernelBTFPath(path, allowEmpty)
 }
 func channelResolveIR(channels *channelCompilation, fn *FunctionIR, id ValueID) channelResolution {
-	return host.ChannelResolveIR(channels, fn, id)
+	return check.ChannelResolveIR(channels, fn, id)
 }
-func isChannelType(typ types.Type) bool { return host.IsChannelType(typ) }
+func isChannelType(typ types.Type) bool { return check.IsChannelType(typ) }
 func channelResolutionCapacity(resolution channelResolution) uint32 {
-	return host.ChannelResolutionCapacity(resolution)
+	return check.ChannelResolutionCapacity(resolution)
 }
 func channelResolutionElement(resolution channelResolution) (types.Type, int, int) {
-	return host.ChannelResolutionElement(resolution)
+	return check.ChannelResolutionElement(resolution)
 }
 func selectionHasBufferedChannel(selection channelSelect) bool {
-	return host.SelectionHasBufferedChannel(selection)
+	return check.SelectionHasBufferedChannel(selection)
 }
 func selectionHasPersistentChannel(selection channelSelect) bool {
-	return host.SelectionHasPersistentChannel(selection)
+	return check.SelectionHasPersistentChannel(selection)
 }
 func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
-	return host.ResolveAsyncKfuncIDs(kernelTypes)
+	return check.ResolveAsyncKfuncIDs(kernelTypes)
 }
-func workqueueKfuncMetadata() []*btf.Func { return host.WorkqueueKfuncMetadata() }
+func workqueueKfuncMetadata() []*btf.Func { return check.WorkqueueKfuncMetadata() }
 func isReadOnlyStringMapGlobalType(typ types.Type) bool {
-	return host.IsReadOnlyStringMapGlobalType(typ)
+	return loader.IsReadOnlyStringMapGlobalType(typ)
 }
 func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
-	return host.RodataStringMapModifiedIR(functions, target)
+	return loader.RodataStringMapModifiedIR(functions, target)
 }
 func sentinelErrorCodeObject(object *types.Var, ruraqPackagePath string) (uint64, bool) {
-	return host.SentinelErrorCodeObject(object, ruraqPackagePath)
+	return loader.SentinelErrorCodeObject(object, ruraqPackagePath)
 }
-func programContracts() []programContract { return host.ProgramContracts() }
 func isRURAQType(typ types.Type, packagePath, name string) bool {
-	return host.IsRURAQType(typ, packagePath, name)
+	return mir.IsRURAQType(typ, packagePath, name)
 }
 
 const (
@@ -6641,7 +6565,7 @@ func (b *backend) lowerDivision(operation *InstructionIR) error {
 		return b.lowerSoftFloatBinary(operation)
 	}
 	runtimeZeroTrap := false
-	if !host.ProvesNonZeroIR(b.analysis, operation.Args[1], operation) {
+	if !check.ProvesNonZeroIR(b.analysis, operation.Args[1], operation) {
 		isHydrated := (!b.entry && b.irFunction != nil && isStdlibPkgPath(b.irFunction.PkgPath)) ||
 			b.isHydratedNonRootPos(operation.Position)
 		if !isHydrated {

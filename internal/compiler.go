@@ -1325,7 +1325,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			PackagePath:    compiler.sourcePackagePath,
 			FunctionSym:    symbol,
 			Entry:          index == 0,
-			Contract:       toContractView(contract),
+			Contract:       contract.mirContract(),
 			CoreEnabled:    enableCORE,
 			CallSymbols:    functionIRSymbols,
 			FunctionPlans:  plannedResources.FunctionPlans,
@@ -1996,27 +1996,17 @@ func ProgramContracts() []map[string]any {
 var (
 	programContractsOnce   sync.Once
 	cachedProgramContracts []programContract
-	cachedContractViews    []mir.ContractView
 )
 
 func initProgramContracts() {
 	programContractsOnce.Do(func() {
 		cachedProgramContracts = buildProgramContracts()
-		cachedContractViews = make([]mir.ContractView, len(cachedProgramContracts))
-		for i, c := range cachedProgramContracts {
-			cachedContractViews[i] = toContractView(c)
-		}
 	})
 }
 
 func programContracts() []programContract {
 	initProgramContracts()
 	return cachedProgramContracts
-}
-
-func programContractViews() []mir.ContractView {
-	initProgramContracts()
-	return cachedContractViews
 }
 
 var progTypeCanonicalName = map[ebpf.ProgramType]string{
@@ -6441,20 +6431,6 @@ func checkInlineHooks() check.InlineHooks {
 	}
 }
 
-func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
-	var ra *check.RefineAnalysis
-	if analysis != nil {
-		ra = &check.RefineAnalysis{
-			OmittedRangeInstrs: analysis.OmittedRangeInstrsIR,
-			IsDynamicPhiSlice: func(inst *mir.Inst) bool {
-				_, ok := analysis.DynamicPhiSlicesIR[inst]
-				return ok
-			},
-		}
-	}
-	return check.RefineFunctionIR(fn, ra)
-}
-
 func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, sizes types.Sizes) int {
 	return check.RefineInlineSubprogramsIR(module, entrySet, sizes, checkInlineHooks())
 }
@@ -6502,7 +6478,7 @@ var contractViewIDBySection = map[string]int{
 	"cgroup/getpeername6": mir.ContractCgroupGetPeerName6,
 }
 
-func toContractView(c programContract) check.ContractView {
+func (c programContract) mirContract() mir.Contract {
 	prior := -1
 	if c.abiPlan != nil {
 		prior = c.abiPlan.PriorVerdict
@@ -6519,13 +6495,14 @@ func toContractView(c programContract) check.ContractView {
 	if c.target.kind == targetFreplace {
 		targetKind = mir.TargetFreplace
 	}
-	return check.ContractView{
+	return mir.Contract{
 		ID:              contractViewIDBySection[c.spec.SectionPrefix],
 		Kind:            c.kind,
 		AttachType:      c.attachType,
 		Name:            c.name,
 		Context:         c.context,
 		ContextClass:    ctxClass,
+		ResultKind:      c.result,
 		Returns:         ret,
 		ABI:             c.abi,
 		TargetKind:      targetKind,
@@ -6568,88 +6545,6 @@ func toEntryParamProofInputs(plan *mir.EntryABIPlan) []check.EntryParamProofInpu
 }
 
 func init() {
-	bpf.RegisterHost(bpf.Host{
-		ProvesNonZeroIR:               check.ProvesNonZeroIR,
-		GCD:                           check.GCD,
-		ReverseComparison:             check.ReverseComparison,
-		InverseComparison:             check.InverseComparison,
-		IsAddressablePointerKind:      check.IsAddressablePointerKind,
-		JoinPointerFactsIR:            check.JoinPointerFactsIR,
-		SliceProofForValueIR:          check.SliceProofForValueIR,
-		RangeIndexInductionRangeIR:    check.RangeIndexInductionRangeIR,
-		FeasibleEdgeIR:                check.FeasibleEdgeIR,
-		ConstantBoolIR:                check.ConstantBoolIR,
-		TypeAssertExtractsIR:          check.TypeAssertExtractsIR,
-		StaticInterfaceAlternativesIR: check.StaticInterfaceAlternativesIR,
-		StaticInterfacePhiNeedsTagIR:  check.StaticInterfacePhiNeedsTagIR,
-		PlanStaticTypeAssertIR:        check.PlanStaticTypeAssertIR,
-		CallbackClosureAllocationCanStayOnStackIR: check.CallbackClosureAllocationCanStayOnStackIR,
-		AppendUniqueFunctionIR:                    check.AppendUniqueFunctionIR,
-		SourceError:                               check.SourceError,
-		WrapSourceError:                           check.WrapSourceError,
-		SemanticError:                             check.SemanticError,
-		SyncMutexOperationIR:                      check.SyncMutexOperationIR,
-		IsSyncMutexType:                           check.IsSyncMutexType,
-		HasSemanticReferrersIR:                    check.HasSemanticReferrersIR,
-		IsContextAllocationIR:                     check.IsContextAllocationIR,
-		IsSupportedClosureFreeVarIR:               check.IsSupportedClosureFreeVarIR,
-		IsEmptyRangeLoopIR:                        check.IsEmptyRangeLoopIR,
-		IsSentinelErrorPanicIR:                    check.IsSentinelErrorPanicIR,
-		IsSentinelErrorPanicArgValueIR:            check.IsSentinelErrorPanicArgValueIR,
-		IsUnreachablePanicArgumentIR:              check.IsUnreachablePanicArgumentIR,
-		PanicIsStaticallyUnreachableIR:            check.PanicIsStaticallyUnreachableIR,
-		SemanticUnsafePointerConversionIR:         check.SemanticUnsafePointerConversionIR,
-		SupportedStaticInterfaceValueIR:           check.SupportedStaticInterfaceValueIR,
-		PlanSourceLoop:                            check.PlanSourceLoop,
-		ConstantInteger:                           check.ConstantInteger,
-		RangeFuncProtocolPanicProvenIR:            check.RangeFuncProtocolPanicProvenIR,
-		IsRangeFuncProtocolPanicArgumentIR:        check.IsRangeFuncProtocolPanicArgumentIR,
-		RefineFunctionIR:                          refineFunctionIR,
-		MatchEndianWriteCalleeIR:                  check.MatchEndianWriteCalleeIR,
-		PersistentHandlesIR:                       check.PersistentHandlesIR,
-		PersistentGlobalForInstructionIR:          check.PersistentGlobalForInstructionIR,
-		PersistentGlobalForValueIR:                check.PersistentGlobalForValueIR,
-		ResolveMapOperationIR:                     check.ResolveMapOperationIR,
-		MapOperationFunctionIR:                    check.MapOperationFunctionIR,
-		MapResourceType:                           check.MapResourceType,
-		MapResourceTypeForGlobal:                  check.MapResourceTypeForGlobal,
-		NativeResourceType:                        check.NativeResourceType,
-		IsMapDescriptorIR:                         check.IsMapDescriptorIR,
-		IsProgramArrayType:                        check.IsProgramArrayType,
-		IsNetInterfaceType:                        check.IsNetInterfaceType,
-		IsNetConnType:                             check.IsNetConnType,
-		MapParameterType:                          check.MapParameterType,
-		IsNilableValueIR:                          check.IsNilableValueIR,
-		ResourceGlobalFromValueIR:                 check.ResourceGlobalFromValueIR,
-		ProgramArrayElementIR:                     check.ProgramArrayElementIR,
-		ProgramArrayInvocationIR:                  check.ProgramArrayInvocationIR,
-		ProgramArrayNonNilGuardIR:                 check.ProgramArrayNonNilGuardIR,
-		ValidMapRedirectFallbackIR:                check.ValidMapRedirectFallbackIR,
-		UniqueCanonicalMapName:                    check.UniqueCanonicalMapName,
-		RegisterSlogRingBufMap:                    check.RegisterSlogRingBufMap,
-		IsDynamicObjectIntrinsicIR:                check.IsDynamicObjectIntrinsicIR,
-		IsObjectReaderAt:                          check.IsObjectReaderAt,
-		ValidKernelBTFPath:                        check.ValidKernelBTFPath,
-		ChannelResolveIR:                          check.ChannelResolveIR,
-		IsChannelType:                             check.IsChannelType,
-		ChannelResolutionCapacity:                 check.ChannelResolutionCapacity,
-		ChannelResolutionElement:                  check.ChannelResolutionElement,
-		SelectionHasBufferedChannel:               check.SelectionHasBufferedChannel,
-		SelectionHasPersistentChannel:             check.SelectionHasPersistentChannel,
-		ResolveAsyncKfuncIDs:                      check.ResolveAsyncKfuncIDs,
-		WorkqueueKfuncMetadata:                    check.WorkqueueKfuncMetadata,
-		IsReadOnlyStringMapGlobalType:             loader.IsReadOnlyStringMapGlobalType,
-		RodataStringMapModifiedIR:                 loader.RodataStringMapModifiedIR,
-		SentinelErrorCodeObject:                   loader.SentinelErrorCodeObject,
-		ProgramContracts:                          programContractViews,
-		AcceptsResult: func(contract mir.ContractView, result types.Type, path string) bool {
-			raw, _ := contract.Raw.(programContract)
-			return raw.acceptsResult(result, path)
-		},
-		IsRURAQType:               isRURAQType,
-		XDPFragmentReaderIR:       xdpFragmentReaderIR,
-		XDPFragmentReaderExternal: xdpFragmentReaderExternal,
-	})
 	check.RegisterHost(check.Host{
 		WithCallPathIR: func(callPath []*FunctionIR, packageSources map[*types.Package]*mir.SourcePackage, sourcePackagePath string, err error) error {
 			if err == nil || len(callPath) < 2 {
@@ -6676,12 +6571,8 @@ func init() {
 			}
 			return WrapError(fmt.Sprintf("ruraq: call chain %s", strings.Join(names, " -> ")), err)
 		},
-		GlobalOrParameterRootIR:       globalOrParameterRootIR,
-		ReferencedPackageGlobalsIR:    loader.ReferencedPackageGlobalsIR,
-		IsReadOnlyStringMapGlobalType: loader.IsReadOnlyStringMapGlobalType,
-		RodataStringMapModifiedIR:     loader.RodataStringMapModifiedIR,
-		FindSyncOnceDoTargetsIR:       loader.FindSyncOnceDoTargetsIR,
-		IsLocalAllocStructTypeIR:      isLocalAllocStructTypeIR,
+		GlobalOrParameterRootIR:  globalOrParameterRootIR,
+		IsLocalAllocStructTypeIR: isLocalAllocStructTypeIR,
 
 		StaticSliceLayoutOfIR:        bpf.StaticSliceLayoutOfIR,
 		StaticAppendLayoutForLowerIR: bpf.StaticAppendLayoutForLowerIR,
@@ -6785,7 +6676,7 @@ func init() {
 			c, ok := bpf.LookupKernelOperationContract(symbol)
 			return bpf.ToMIRKernelOperationContract(c), ok
 		},
-		ValidateKfuncExecutionContract: func(op check.KernelOperationContract, prog check.ContractView, entryName string) error {
+		ValidateKfuncExecutionContract: func(op check.KernelOperationContract, prog check.Contract, entryName string) error {
 			return bpf.ValidateKfuncExecutionContract(bpf.FromMIRKernelOperationContract(op), prog, entryName)
 		},
 		EffectKernelCallKnownIR: func(function *ExternalFunc, packagePath string) bool {
@@ -6794,8 +6685,7 @@ func init() {
 		},
 		ResolveTaskIdentityCallIR:      bpf.ResolveTaskIdentityCallIR,
 		TaskIdentityAdmittedInContract: bpf.TaskIdentityAdmittedInContract,
-		ProgramContracts:               programContractViews,
-		ContractContextRead: func(contract check.ContractView, ext *ExternalFunc, packagePath string) bool {
+		ContractContextRead: func(contract check.Contract, ext *ExternalFunc, packagePath string) bool {
 			_, ok := bpf.ContractContextRead(contract, ext, packagePath)
 			return ok
 		},
@@ -6833,24 +6723,24 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 		BuildModuleIR: func(_ *analysis.Pass, entry *types.Func, _ map[*types.Package]*mir.SourcePackage, packagePath string) (*ModuleIR, error) {
 			return buildModule(entry, getSources(), packagePath)
 		},
-		ParsePackageDirectives: func(_ *mir.SourcePackage, packagePath string) (map[*types.Func]check.ContractView, error) {
+		ParsePackageDirectives: func(_ *mir.SourcePackage, packagePath string) (map[*types.Func]check.Contract, error) {
 			src := getSources()[pass.Pkg]
 			directives, err := parsePackageDirectives(src, packagePath)
-			out := make(map[*types.Func]check.ContractView, len(directives.entries))
+			out := make(map[*types.Func]check.Contract, len(directives.entries))
 			for fn, binding := range directives.entries {
-				out[fn] = toContractView(binding.contract)
+				out[fn] = binding.contract.mirContract()
 			}
 			return out, err
 		},
 		EntryContext: entryContext,
-		InferProgramForFunction: func(context, section string, fn *types.Func, packagePath string) (check.ContractView, error) {
+		InferProgramForFunction: func(context, section string, fn *types.Func, packagePath string) (check.Contract, error) {
 			c, err := inferProgramForFunction(context, section, fn, packagePath)
-			return toContractView(c), err
+			return c.mirContract(), err
 		},
-		ValidateEntrySignature: func(fn *types.Func, contract *check.ContractView, context, packagePath string) error {
+		ValidateEntrySignature: func(fn *types.Func, contract *check.Contract, context, packagePath string) error {
 			raw, _ := contract.Raw.(programContract)
 			err := validateEntrySignature(fn, &raw, context, packagePath)
-			*contract = toContractView(raw)
+			*contract = raw.mirContract()
 			return err
 		},
 	})
@@ -6869,7 +6759,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 	if goMaps != nil {
 		gm = goMaps
 	}
-	return check.ValidateFunctionSemanticsIR(module, function, resources, packagePath, functions, fset, toContractView(contract), coreEnabled, localTypeIDEnabled, analysis, async, channels, gm, functionPlan, globalLayouts...)
+	return check.ValidateFunctionSemanticsIR(module, function, resources, packagePath, functions, fset, contract.mirContract(), coreEnabled, localTypeIDEnabled, analysis, async, channels, gm, functionPlan, globalLayouts...)
 }
 
 func validateKernelProjectionDeclarations(pkg *types.Package, fset *token.FileSet, packagePath string) error {
@@ -6951,7 +6841,7 @@ func resolveAsyncKfuncObjectReferences(program *ebpf.ProgramSpec, kernelBTF *btf
 }
 
 func validateKfuncExecutionContract(op bpf.KernelOperationContract, prog programContract, entryName string) error {
-	return bpf.ValidateKfuncExecutionContract(op, toContractView(prog), entryName)
+	return bpf.ValidateKfuncExecutionContract(op, prog.mirContract(), entryName)
 }
 
 func fnvWidthIR(fn *ExternalFunc) int { return bpf.FNVWidthIR(fn) }

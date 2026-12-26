@@ -3350,9 +3350,9 @@ func semanticTCContextRedirectIR(call *CallCommonIR, packagePath string) bool {
 		return false
 	}
 	receiver := signature.Recv().Type()
-	for _, candidate := range programContracts() {
-		if (candidate.Kind == ebpf.SchedCLS || candidate.Kind == ebpf.SchedACT) &&
-			candidate.ContextClass == contextSKB && isContextType(receiver, packagePath, candidate.Context) {
+	for _, spec := range mir.ContractSpecs() {
+		if (spec.ProgType == ebpf.SchedCLS || spec.ProgType == ebpf.SchedACT) &&
+			spec.ContextBTF == "__sk_buff" && isContextType(receiver, packagePath, spec.ContextName) {
 			return true
 		}
 	}

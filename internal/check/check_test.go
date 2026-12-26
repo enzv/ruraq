@@ -720,7 +720,7 @@ func runAnalyzerOnSnippet(t *testing.T, src string) []analysis.Diagnostic {
 				},
 			}
 		},
-		ParsePackageDirectives: func(*SourcePackage, string) (map[*types.Func]ContractView, error) {
+		ParsePackageDirectives: func(*SourcePackage, string) (map[*types.Func]Contract, error) {
 			return nil, nil
 		},
 		EntryContext: func(*types.Func, string) string { return "" },

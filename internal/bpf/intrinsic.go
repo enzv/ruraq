@@ -1403,8 +1403,8 @@ func contextFieldReadIntrinsic(function *ExternalFunc, packagePath string) bool 
 		function.Signature == nil || function.Signature.Recv() == nil {
 		return false
 	}
-	for _, contract := range programContracts() {
-		if _, ok := contractContextRead(contract, function, packagePath); ok {
+	for _, spec := range mir.ContractSpecs() {
+		if _, ok := contractContextRead(programContract{Context: spec.ContextName, ContextFields: spec.Fields}, function, packagePath); ok {
 			return true
 		}
 	}
@@ -1500,9 +1500,9 @@ func isTCContextRedirect(function *ExternalFunc, packagePath string) bool {
 		return false
 	}
 	recv := receiver.Type()
-	for _, contract := range programContracts() {
-		if (contract.Kind == ebpf.SchedCLS || contract.Kind == ebpf.SchedACT) &&
-			contract.ContextClass == contextSKB && isContextType(recv, packagePath, contract.Context) {
+	for _, spec := range mir.ContractSpecs() {
+		if (spec.ProgType == ebpf.SchedCLS || spec.ProgType == ebpf.SchedACT) &&
+			spec.ContextBTF == "__sk_buff" && isContextType(recv, packagePath, spec.ContextName) {
 			return true
 		}
 	}
@@ -4506,7 +4506,7 @@ func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *Glo
 		if signature.Results().Len() != 0 {
 			return FormatError("ProgramArray observation targets must not return a value")
 		}
-	} else if signature.Results().Len() != 1 || !host.AcceptsResult(b.contract, signature.Results().At(0).Type(), b.packagePath) {
+	} else if signature.Results().Len() != 1 || !b.contract.AcceptsResult(signature.Results().At(0).Type(), b.packagePath) {
 		return FormatError("ProgramArray target return type does not match the entry contract")
 	}
 	resource, ok := b.mapResources[global.Name]

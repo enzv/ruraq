@@ -17988,7 +17988,7 @@ func TestPacketContextLayouts(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := bpf.PacketLayoutForContract(toContractView(test.contract)); got != test.want {
+			if got := bpf.PacketLayoutForContract(test.contract.mirContract()); got != test.want {
 				t.Fatalf("packetLayout() = %+v, want %+v", got, test.want)
 			}
 		})

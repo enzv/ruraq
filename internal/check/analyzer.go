@@ -26,10 +26,10 @@ type AnalyzerHooks struct {
 	SourcePackagePath       string
 	SourcePackages          func(pass *analysis.Pass) map[*types.Package]*SourcePackage
 	BuildModuleIR           func(pass *analysis.Pass, entry *types.Func, sources map[*types.Package]*SourcePackage, packagePath string) (*ModuleIR, error)
-	ParsePackageDirectives  func(pkg *SourcePackage, packagePath string) (map[*types.Func]ContractView, error)
+	ParsePackageDirectives  func(pkg *SourcePackage, packagePath string) (map[*types.Func]Contract, error)
 	EntryContext            func(fn *types.Func, packagePath string) string
-	InferProgramForFunction func(context, section string, fn *types.Func, packagePath string) (ContractView, error)
-	ValidateEntrySignature  func(fn *types.Func, contract *ContractView, context, packagePath string) error
+	InferProgramForFunction func(context, section string, fn *types.Func, packagePath string) (Contract, error)
+	ValidateEntrySignature  func(fn *types.Func, contract *Contract, context, packagePath string) error
 }
 
 type aFix = analysis.SuggestedFix
@@ -75,7 +75,7 @@ func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
 			pass.Report(analysis.Diagnostic{Pos: pos, Message: msg, SuggestedFixes: analyzerFixes(pass, pos, msg)})
 		}
 	}
-	var dir map[*types.Func]ContractView
+	var dir map[*types.Func]Contract
 	if hooks.ParsePackageDirectives != nil {
 		var err error
 		dir, err = hooks.ParsePackageDirectives(src, path)

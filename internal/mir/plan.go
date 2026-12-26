@@ -156,15 +156,16 @@ type EntryABIPlan struct {
 	SlotKinds     []types.BasicKind
 }
 
-// ContractView exposes program contract metadata needed by semantic analysis
-// and BPF lowering without depending on root internal/compile.go private types.
-type ContractView struct {
+// Contract exposes program contract metadata needed by semantic analysis
+// and BPF lowering.
+type Contract struct {
 	ID              int
 	Kind            ebpf.ProgramType
 	AttachType      ebpf.AttachType
 	Name            string
 	Context         string
 	ContextClass    int
+	ResultKind      types.BasicKind
 	Returns         int
 	ABI             int
 	TargetKind      int
@@ -183,6 +184,37 @@ type ContractView struct {
 	PriorVerdict    int // >= 0 when ABIPlan has an explicit PriorVerdict index, else -1
 	VerdictABIMap   map[int64]int32
 	Raw             any
+}
+
+// IsRURAQType reports whether typ is the named type name declared in packagePath.
+func IsRURAQType(typ types.Type, packagePath, name string) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == name
+}
+
+// AcceptsResult reports whether result is an accepted return type for c.
+func (c Contract) AcceptsResult(result types.Type, path string) bool {
+	if c.ReturnsErrno {
+		return result != nil && types.Identical(types.Unalias(result), types.Universe.Lookup("error").Type())
+	}
+	if c.VerdictType != "" {
+		return IsRURAQType(result, path, c.VerdictType)
+	}
+	switch c.Returns {
+	case ReturnFlowDissector:
+		return types.Identical(result, types.Typ[types.Bool])
+	case ReturnCgroupAllowDeny, ReturnCgroupEgress, ReturnCgroupBind:
+		return types.Identical(result, types.Typ[types.Bool]) || IsRURAQType(result, path, "Verdict")
+	case ReturnSocketVerdict:
+		return types.Identical(result, types.Typ[types.Bool])
+	case ReturnSocketFilter, ReturnStreamParser:
+		return types.Identical(result, types.Typ[types.Int])
+	}
+	return types.Identical(result, types.Typ[c.ResultKind])
 }
 
 // StaticSliceLayout describes a statically proven slice backing and bounds.

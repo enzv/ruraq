@@ -23,6 +23,7 @@ import (
 
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/loader"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -668,12 +669,7 @@ func isAggregateWithUniqueHandle(typ types.Type) bool {
 }
 
 func isRURAQType(typ types.Type, packagePath, name string) bool {
-	if typ == nil {
-		return false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == name
+	return mir.IsRURAQType(typ, packagePath, name)
 }
 
 func isContextType(typ types.Type, packagePath, name string) bool {
@@ -907,9 +903,9 @@ type KernelResourceContract = mir.KernelResourceContract
 
 type KernelOperationContract = mir.KernelOperationContract
 
-type ContractView = mir.ContractView
+type Contract = mir.Contract
 
-type programContract = ContractView
+type programContract = Contract
 
 // EntryParamProofInput carries the entry-parameter metadata needed by
 // EntryParameterProofsIR.
@@ -1060,13 +1056,9 @@ const (
 // intrinsics, atomic, compile).
 type Host struct {
 	// Loader / global helpers
-	WithCallPathIR                func(callPath []*FunctionIR, packageSources sourcePackageMap, sourcePackagePath string, err error) error
-	GlobalOrParameterRootIR       func(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool)
-	ReferencedPackageGlobalsIR    func(module *ModuleIR) map[*GlobalIR]bool
-	IsReadOnlyStringMapGlobalType func(typ types.Type) bool
-	RodataStringMapModifiedIR     func(functions []*FunctionIR, target *GlobalIR) bool
-	FindSyncOnceDoTargetsIR       func(functions []*FunctionIR, used map[*GlobalIR]bool) map[*GlobalIR]*FunctionIR
-	IsLocalAllocStructTypeIR      func(typ types.Type) bool
+	WithCallPathIR           func(callPath []*FunctionIR, packageSources sourcePackageMap, sourcePackagePath string, err error) error
+	GlobalOrParameterRootIR  func(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool)
+	IsLocalAllocStructTypeIR func(typ types.Type) bool
 
 	// Memory & slice analysis
 	StaticSliceLayoutOfIR        func(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (StaticSliceLayout, bool)
@@ -1086,7 +1078,7 @@ type Host struct {
 	ProvenanceForValueIR         func(value *ValueIR, at *InstructionIR, analysis *FunctionAnalysis) mir.MemProvenance
 	SliceFeedsStringConversionIR func(value *ValueIR) bool
 	SpecializePacketParametersIR func(functions []*FunctionIR, analyses map[*FunctionIR]*FunctionAnalysis, path string) (bool, error)
-	PlanPacketsIR                func(analysis *FunctionAnalysis, function *FunctionIR, contract ContractView, isEntry bool, fset *token.FileSet) error
+	PlanPacketsIR                func(analysis *FunctionAnalysis, function *FunctionIR, contract Contract, isEntry bool, fset *token.FileSet) error
 	PacketViewForIR              func(analysis *FunctionAnalysis, id ValueID) (PacketView, bool)
 	PacketInstructionIR          func(analysis *FunctionAnalysis, instruction *InstructionIR) bool
 	PlanKernelFieldAccessIR      func(address *InstructionIR, projection *kernelProjection, packagePath string) (any, error)
@@ -1168,12 +1160,11 @@ type Host struct {
 	ResolveKernelResourceType      func(typ types.Type, packagePath string) (KernelResourceContract, bool)
 	LookupKernelResourceContract   func(goTypeName string) (KernelResourceContract, bool)
 	LookupKernelOperationContract  func(symbol string) (KernelOperationContract, bool)
-	ValidateKfuncExecutionContract func(op KernelOperationContract, prog ContractView, entryName string) error
+	ValidateKfuncExecutionContract func(op KernelOperationContract, prog Contract, entryName string) error
 	EffectKernelCallKnownIR        func(function *ExternalFunc, packagePath string) bool
 	ResolveTaskIdentityCallIR      func(function *ExternalFunc) (string, bool)
-	TaskIdentityAdmittedInContract func(contract ContractView) bool
-	ProgramContracts               func() []ContractView
-	ContractContextRead            func(contract ContractView, ext *ExternalFunc, packagePath string) bool
+	TaskIdentityAdmittedInContract func(contract Contract) bool
+	ContractContextRead            func(contract Contract, ext *ExternalFunc, packagePath string) bool
 	CollectPackageMapDirectives    func(pkg *SourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error)
 }
 
@@ -1189,16 +1180,16 @@ func globalOrParameterRootIR(function *FunctionIR, id ValueID, visiting map[Valu
 	return host.GlobalOrParameterRootIR(function, id, visiting)
 }
 func referencedPackageGlobalsIR(module *ModuleIR) map[*GlobalIR]bool {
-	return host.ReferencedPackageGlobalsIR(module)
+	return loader.ReferencedPackageGlobalsIR(module)
 }
 func isReadOnlyStringMapGlobalType(typ types.Type) bool {
-	return host.IsReadOnlyStringMapGlobalType(typ)
+	return loader.IsReadOnlyStringMapGlobalType(typ)
 }
 func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
-	return host.RodataStringMapModifiedIR(functions, target)
+	return loader.RodataStringMapModifiedIR(functions, target)
 }
 func findSyncOnceDoTargetsIR(functions []*FunctionIR, used map[*GlobalIR]bool) map[*GlobalIR]*FunctionIR {
-	return host.FindSyncOnceDoTargetsIR(functions, used)
+	return loader.FindSyncOnceDoTargetsIR(functions, used)
 }
 func isLocalAllocStructTypeIR(typ types.Type) bool { return host.IsLocalAllocStructTypeIR(typ) }
 
@@ -1253,7 +1244,7 @@ func sliceFeedsStringConversionIR(value *ValueIR) bool {
 func specializePacketParametersIR(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, path string) (bool, error) {
 	return host.SpecializePacketParametersIR(functions, analyses, path)
 }
-func planPacketsIR(analysis *functionAnalysis, function *FunctionIR, contract ContractView, isEntry bool, fset *token.FileSet) error {
+func planPacketsIR(analysis *functionAnalysis, function *FunctionIR, contract Contract, isEntry bool, fset *token.FileSet) error {
 	return host.PlanPacketsIR(analysis, function, contract, isEntry, fset)
 }
 func packetViewForIR(analysis *functionAnalysis, id ValueID) (PacketView, bool) {
@@ -1458,7 +1449,7 @@ func lookupKernelResourceContract(goTypeName string) (KernelResourceContract, bo
 func lookupKernelOperationContract(symbol string) (KernelOperationContract, bool) {
 	return host.LookupKernelOperationContract(symbol)
 }
-func validateKfuncExecutionContract(op KernelOperationContract, prog ContractView, entryName string) error {
+func validateKfuncExecutionContract(op KernelOperationContract, prog Contract, entryName string) error {
 	return host.ValidateKfuncExecutionContract(op, prog, entryName)
 }
 func effectKernelCallIR(function *ExternalFunc, packagePath string) (struct{}, bool) {
@@ -1468,10 +1459,9 @@ func resolveTaskIdentityCallIR(function *ExternalFunc) (struct{ name string }, b
 	name, ok := host.ResolveTaskIdentityCallIR(function)
 	return struct{ name string }{name: name}, ok
 }
-func taskIdentityAdmittedInContract(contract ContractView) bool {
+func taskIdentityAdmittedInContract(contract Contract) bool {
 	return host.TaskIdentityAdmittedInContract(contract)
 }
-func programContracts() []ContractView { return host.ProgramContracts() }
 func collectPackageMapDirectives(pkg *SourcePackage, ruraqPackagePath string) (map[*types.Var]mapDirectiveBinding, error) {
 	return host.CollectPackageMapDirectives(pkg, ruraqPackagePath)
 }
