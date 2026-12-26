@@ -1320,7 +1320,11 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 				b, idx := valOf(in.Args[0]), idxOf(in.Args[1])
 				if err == nil {
 					if arr, ok := underOf[*types.Array](b.elemType); b.kind == svPtr && ok && idx < arr.Len() {
-						res = sval{kind: svPtr, typ: in.Type, elemType: arr.Elem(), bytes: b.bytes, off: b.off + int(idx)*int(sz.Sizeof(arr.Elem())), ownerGlob: b.ownerGlob}
+						if b.slot != nil && b.bytes == nil && b.slot.elems != nil && int(idx) < len(b.slot.elems) {
+							res = sval{kind: svPtr, typ: in.Type, elemType: arr.Elem(), slot: &b.slot.elems[idx], ownerGlob: b.ownerGlob}
+						} else {
+							res = sval{kind: svPtr, typ: in.Type, elemType: arr.Elem(), bytes: b.bytes, off: b.off + int(idx)*int(sz.Sizeof(arr.Elem())), ownerGlob: b.ownerGlob}
+						}
 					} else if b.kind == svSlice && b.elems != nil && int(idx) < len(b.elems) {
 						res = sval{kind: svPtr, typ: in.Type, elemType: b.elemType, slot: &b.elems[idx], ownerGlob: b.ownerGlob}
 					} else if b.kind == svSlice && b.elems == nil && idx < b.sliceLen {
