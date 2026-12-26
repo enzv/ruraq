@@ -452,626 +452,6 @@ func recomposeBlockDAG(block asm.Instructions) asm.Instructions {
 	return out
 }
 
-// superoptRule describes one formally-verified, verifier-aware bytecode
-// rewrite rule stored directly in Go (no generated code).
-type superoptRule struct {
-	name       string
-	windowLen  int
-	forbidCtx  bool
-	scalarOnly bool
-	match      func(window asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool)
-}
-
-// rewriteRules is the declarative, reviewed table of EPSO/K2-verified bytecode
-// peephole and window rewrite rules. Every rule is continuously verified by
-// TestSuperoptRulesEquivalenceAndSafety via isa.Interpret and K2 safety checks.
-var rewriteRules = []superoptRule{
-	{
-		name:      "add-add-imm",
-		windowLen: 2,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Add.Op(asm.ImmSource) && b.OpCode == asm.Add.Op(asm.ImmSource) && a.Dst == b.Dst {
-				sum := a.Constant + b.Constant
-				if sum >= math.MinInt32 && sum <= math.MaxInt32 {
-					return asm.Instructions{asm.Add.Imm(a.Dst, int32(sum))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:      "sub-sub-imm",
-		windowLen: 2,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Sub.Op(asm.ImmSource) && b.OpCode == asm.Sub.Op(asm.ImmSource) && a.Dst == b.Dst {
-				sum := a.Constant + b.Constant
-				if sum >= math.MinInt32 && sum <= math.MaxInt32 {
-					return asm.Instructions{asm.Sub.Imm(a.Dst, int32(sum))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:      "add-sub-imm",
-		windowLen: 2,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Add.Op(asm.ImmSource) && b.OpCode == asm.Sub.Op(asm.ImmSource) && a.Dst == b.Dst {
-				diff := a.Constant - b.Constant
-				if diff >= math.MinInt32 && diff <= math.MaxInt32 {
-					return asm.Instructions{asm.Add.Imm(a.Dst, int32(diff))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "mov-add-imm-fold",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Mov.Op(asm.ImmSource) && b.OpCode == asm.Add.Op(asm.ImmSource) && a.Dst == b.Dst {
-				sum := a.Constant + b.Constant
-				if sum >= math.MinInt32 && sum <= math.MaxInt32 {
-					return asm.Instructions{asm.Mov.Imm(a.Dst, int32(sum))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "and-and-imm",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.And.Op(asm.ImmSource) && b.OpCode == asm.And.Op(asm.ImmSource) && a.Dst == b.Dst {
-				combined := int64(int32(a.Constant)) & int64(int32(b.Constant))
-				if combined >= math.MinInt32 && combined <= math.MaxInt32 {
-					return asm.Instructions{asm.And.Imm(a.Dst, int32(combined))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "or-or-imm",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Or.Op(asm.ImmSource) && b.OpCode == asm.Or.Op(asm.ImmSource) && a.Dst == b.Dst {
-				combined := int64(int32(a.Constant)) | int64(int32(b.Constant))
-				if combined >= math.MinInt32 && combined <= math.MaxInt32 {
-					return asm.Instructions{asm.Or.Imm(a.Dst, int32(combined))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "xor-xor-imm",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Xor.Op(asm.ImmSource) && b.OpCode == asm.Xor.Op(asm.ImmSource) && a.Dst == b.Dst {
-				combined := int64(int32(a.Constant)) ^ int64(int32(b.Constant))
-				if combined >= math.MinInt32 && combined <= math.MaxInt32 {
-					return asm.Instructions{asm.Xor.Imm(a.Dst, int32(combined))}, true
-				}
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "lsh-lsh-imm",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.LSh.Op(asm.ImmSource) && b.OpCode == asm.LSh.Op(asm.ImmSource) && a.Dst == b.Dst &&
-				a.Constant >= 0 && b.Constant >= 0 && a.Constant+b.Constant < 64 {
-				return asm.Instructions{asm.LSh.Imm(a.Dst, int32(a.Constant+b.Constant))}, true
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "rsh-rsh-imm",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.RSh.Op(asm.ImmSource) && b.OpCode == asm.RSh.Op(asm.ImmSource) && a.Dst == b.Dst &&
-				a.Constant >= 0 && b.Constant >= 0 && a.Constant+b.Constant < 64 {
-				return asm.Instructions{asm.RSh.Imm(a.Dst, int32(a.Constant+b.Constant))}, true
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "mov32-and-u32",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Mov.Op32(asm.RegSource) && a.Dst == a.Src &&
-				b.OpCode == asm.And.Op(asm.ImmSource) && b.Dst == a.Dst &&
-				b.Constant >= 0 && b.Constant <= math.MaxInt32 {
-				return asm.Instructions{b}, true
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "mov32-mov32-dup",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, _ []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode == asm.Mov.Op32(asm.RegSource) && b.OpCode == asm.Mov.Op32(asm.RegSource) &&
-				a.Dst == a.Src && b.Dst == b.Src && a.Dst == b.Dst {
-				return asm.Instructions{a}, true
-			}
-			return nil, false
-		},
-	},
-	{
-		name:       "mov-imm-binop-reg",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode != asm.Mov.Op(asm.ImmSource) {
-				return nil, false
-			}
-			if b.OpCode.Class() != asm.ALU64Class || b.OpCode.Source() != asm.RegSource || b.Src != a.Dst || b.Dst == a.Dst {
-				return nil, false
-			}
-			if attrs[1].LiveOutRegs&isa.RegMaskBit(a.Dst) != 0 {
-				return nil, false
-			}
-			if attrs[1].Regs[b.Dst].IsPointer() {
-				return nil, false
-			}
-			switch b.OpCode.ALUOp() {
-			case asm.Add, asm.Sub, asm.Or, asm.And, asm.Xor:
-				return asm.Instructions{b.OpCode.ALUOp().Imm(b.Dst, int32(a.Constant))}, true
-			}
-			return nil, false
-		},
-	},
-	{
-		name:      "mov-imm-jcc-reg",
-		windowLen: 2,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode != asm.Mov.Op(asm.ImmSource) {
-				return nil, false
-			}
-			bClass := b.OpCode.Class()
-			if (bClass != asm.JumpClass && bClass != asm.Jump32Class) || b.OpCode.Source() != asm.RegSource {
-				return nil, false
-			}
-			jump := b.OpCode.JumpOp()
-			if jump == asm.Ja || jump == asm.Call || jump == asm.Exit {
-				return nil, false
-			}
-			if b.Src != a.Dst || b.Dst == a.Dst {
-				return nil, false
-			}
-			if attrs[1].LiveOutRegs&isa.RegMaskBit(a.Dst) != 0 {
-				return nil, false
-			}
-			if bClass == asm.Jump32Class {
-				rep := jump.Imm32(b.Dst, int32(a.Constant), b.Reference())
-				rep.Offset = b.Offset
-				return asm.Instructions{rep}, true
-			}
-			rep := jump.Imm(b.Dst, int32(a.Constant), b.Reference())
-			rep.Offset = b.Offset
-			return asm.Instructions{rep}, true
-		},
-	},
-	{
-		name:      "addr-add-load-fold",
-		windowLen: 3,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			m, add, ld := w[0], w[1], w[2]
-			if m.OpCode != asm.Mov.Op(asm.RegSource) || m.Offset != 0 || add.OpCode != asm.Add.Op(asm.ImmSource) ||
-				ld.OpCode.Class() != asm.LdXClass || ld.OpCode.Mode() != asm.MemMode {
-				return nil, false
-			}
-			if m.Dst != add.Dst || ld.Src != m.Dst {
-				return nil, false
-			}
-			// Intermediate address register must be dead after the load (or overwritten by the load itself).
-			if ld.Dst != m.Dst && attrs[2].LiveOutRegs&isa.RegMaskBit(m.Dst) != 0 {
-				return nil, false
-			}
-			// Guard against folding into R10 if the resulting stack offset would exceed [-512, 0).
-			newOff := add.Constant + int64(ld.Offset)
-			if newOff < math.MinInt16 || newOff > math.MaxInt16 {
-				return nil, false
-			}
-			if m.Src == asm.R10 && (newOff >= 0 || newOff < -isa.MaxStackBytes) {
-				return nil, false
-			}
-			return asm.Instructions{asm.LoadMem(ld.Dst, m.Src, int16(newOff), ld.OpCode.Size())}, true
-		},
-	},
-	{
-		name:      "addr-add-store-fold",
-		windowLen: 3,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			m, add, st := w[0], w[1], w[2]
-			if m.OpCode != asm.Mov.Op(asm.RegSource) || m.Offset != 0 || add.OpCode != asm.Add.Op(asm.ImmSource) ||
-				st.OpCode.Class() != asm.StXClass || st.OpCode.Mode() != asm.MemMode {
-				return nil, false
-			}
-			if m.Dst != add.Dst || st.Dst != m.Dst || st.Src == m.Dst {
-				return nil, false
-			}
-			if attrs[2].LiveOutRegs&isa.RegMaskBit(m.Dst) != 0 {
-				return nil, false
-			}
-			newOff := add.Constant + int64(st.Offset)
-			if newOff < math.MinInt16 || newOff > math.MaxInt16 {
-				return nil, false
-			}
-			if m.Src == asm.R10 && (newOff >= 0 || newOff < -isa.MaxStackBytes) {
-				return nil, false
-			}
-			return asm.Instructions{asm.StoreMem(m.Src, int16(newOff), st.Src, st.OpCode.Size())}, true
-		},
-	},
-	{
-		name:      "addr-add-storeimm-fold",
-		windowLen: 3,
-		forbidCtx: true,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			m, add, st := w[0], w[1], w[2]
-			if m.OpCode != asm.Mov.Op(asm.RegSource) || m.Offset != 0 || add.OpCode != asm.Add.Op(asm.ImmSource) ||
-				st.OpCode.Class() != asm.StClass || st.OpCode.Mode() != asm.MemMode {
-				return nil, false
-			}
-			if m.Dst != add.Dst || st.Dst != m.Dst {
-				return nil, false
-			}
-			if attrs[2].LiveOutRegs&isa.RegMaskBit(m.Dst) != 0 {
-				return nil, false
-			}
-			if attrs[0].Regs[m.Src].Class == isa.VerifierContextPointer {
-				return nil, false
-			}
-			newOff := add.Constant + int64(st.Offset)
-			if newOff < math.MinInt16 || newOff > math.MaxInt16 {
-				return nil, false
-			}
-			if m.Src == asm.R10 && (newOff >= 0 || newOff < -isa.MaxStackBytes) {
-				return nil, false
-			}
-			return asm.Instructions{asm.StoreImm(m.Src, int16(newOff), st.Constant, st.OpCode.Size())}, true
-		},
-	},
-	{
-		name:       "mask-shift-fold",
-		windowLen:  3,
-		scalarOnly: true,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			ld, andOp, rshOp := w[0], w[1], w[2]
-			if ld.OpCode != asm.LoadImmOp(asm.DWord) || ld.Reference() != "" || ld.Src != 0 {
-				return nil, false
-			}
-			if andOp.OpCode != asm.And.Op(asm.RegSource) || andOp.Src != ld.Dst || andOp.Dst == ld.Dst {
-				return nil, false
-			}
-			if rshOp.OpCode != asm.RSh.Op(asm.ImmSource) || rshOp.Dst != andOp.Dst {
-				return nil, false
-			}
-			if attrs[2].LiveOutRegs&isa.RegMaskBit(ld.Dst) != 0 {
-				return nil, false
-			}
-			mask := uint64(ld.Constant)
-			if mask == 0 {
-				return nil, false
-			}
-			shift := uint(rshOp.Constant)
-			tz := uint(bits.TrailingZeros64(mask))
-			lz := uint(bits.LeadingZeros64(mask))
-			ones := uint(bits.OnesCount64(mask))
-			if tz+lz+ones != 64 || tz != shift {
-				return nil, false
-			}
-			if lz == 0 {
-				return asm.Instructions{asm.RSh.Imm(andOp.Dst, int32(shift))}, true
-			}
-			return asm.Instructions{
-				asm.LSh.Imm(andOp.Dst, int32(lz)),
-				asm.RSh.Imm(andOp.Dst, int32(lz+shift)),
-			}, true
-		},
-	},
-	{
-		name:      "dead-src-mov-alu-load-fold",
-		windowLen: 3,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			mv, alu, ld := w[0], w[1], w[2]
-			if mv.OpCode != asm.Mov.Op(asm.RegSource) || mv.Offset != 0 {
-				return nil, false
-			}
-			if alu.OpCode != asm.Add.Op(asm.RegSource) || alu.Dst != mv.Dst {
-				return nil, false
-			}
-			if ld.OpCode.Class() != asm.LdXClass || ld.OpCode.Mode() != asm.MemMode || ld.Src != mv.Dst || ld.Dst != mv.Dst {
-				return nil, false
-			}
-			if alu.Src == asm.R10 || alu.Src == mv.Dst || alu.Src == mv.Src {
-				return nil, false
-			}
-			if attrs[2].LiveOutRegs&isa.RegMaskBit(alu.Src) != 0 {
-				return nil, false
-			}
-			srcAttr := attrs[0].Regs[alu.Src]
-			baseAttr := attrs[0].Regs[mv.Src]
-			if baseAttr.IsPointer() && srcAttr.IsPointer() {
-				return nil, false
-			}
-			// Keep pointer in destination of Add so BPF verifier preserves pointer class.
-			if baseAttr.IsPointer() && !srcAttr.IsPointer() {
-				return nil, false
-			}
-			outAdd := asm.Add.Reg(alu.Src, mv.Src)
-			outLd := ld
-			outLd.Src = alu.Src
-			return asm.Instructions{outAdd, outLd}, true
-		},
-	},
-	{
-		name:      "dao-byte-load-merge",
-		windowLen: 4,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			if isa.Current.ByteOrder != binary.LittleEndian {
-				return nil, false
-			}
-			ld0, ld1, lsh, orOp := w[0], w[1], w[2], w[3]
-			if ld0.OpCode != asm.LoadMemOp(asm.Byte) || ld1.OpCode != asm.LoadMemOp(asm.Byte) {
-				return nil, false
-			}
-			if ld0.Src != ld1.Src || ld1.Offset != ld0.Offset+1 {
-				return nil, false
-			}
-			if ld0.Dst == ld1.Dst || ld0.Dst == ld0.Src || ld1.Dst == ld0.Src {
-				return nil, false
-			}
-			if lsh.OpCode != asm.LSh.Op(asm.ImmSource) || lsh.Dst != ld1.Dst || lsh.Constant != 8 {
-				return nil, false
-			}
-			if orOp.OpCode != asm.Or.Op(asm.RegSource) || orOp.Dst != ld0.Dst || orOp.Src != ld1.Dst {
-				return nil, false
-			}
-			if attrs[3].LiveOutRegs&isa.RegMaskBit(ld1.Dst) != 0 {
-				return nil, false
-			}
-			baseAttr := attrs[0].Regs[ld0.Src]
-			if baseAttr.Class == isa.VerifierContextPointer {
-				return nil, false
-			}
-			if baseAttr.Class == isa.VerifierStackPointer {
-				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(ld0.Offset))%2 != 0 {
-					return nil, false
-				}
-			} else if isa.AlignAfterAdd(baseAttr.Align, int64(ld0.Offset)) < 2 {
-				return nil, false
-			}
-			return asm.Instructions{asm.LoadMem(ld0.Dst, ld0.Src, ld0.Offset, asm.Half)}, true
-		},
-	},
-	{
-		name:      "dao-adjacent-copy-merge",
-		windowLen: 4,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			ld0, st0, ld1, st1 := w[0], w[1], w[2], w[3]
-			if ld0.OpCode.Class() != asm.LdXClass || ld0.OpCode.Mode() != asm.MemMode ||
-				st0.OpCode.Class() != asm.StXClass || st0.OpCode.Mode() != asm.MemMode ||
-				ld1.OpCode != ld0.OpCode || st1.OpCode != st0.OpCode {
-				return nil, false
-			}
-			sz := ld0.OpCode.Size()
-			if sz != asm.Byte && sz != asm.Half {
-				return nil, false
-			}
-			if st0.OpCode.Size() != sz || ld0.Dst != st0.Src || ld1.Dst != st1.Src || ld0.Dst != ld1.Dst {
-				return nil, false
-			}
-			if ld0.Src != ld1.Src || st0.Dst != st1.Dst || ld0.Src == st0.Dst || ld0.Dst == ld0.Src || ld0.Dst == st0.Dst {
-				return nil, false
-			}
-			step := int16(sz.Sizeof())
-			if ld1.Offset != ld0.Offset+step || st1.Offset != st0.Offset+step {
-				return nil, false
-			}
-			if attrs[3].LiveOutRegs&isa.RegMaskBit(ld0.Dst) != 0 {
-				return nil, false
-			}
-			srcAttr, dstAttr := attrs[0].Regs[ld0.Src], attrs[0].Regs[st0.Dst]
-			if srcAttr.Class == isa.VerifierContextPointer || dstAttr.Class == isa.VerifierContextPointer {
-				return nil, false
-			}
-			wide := superoptAsmSize(int(step * 2))
-			wideBytes := int64(step * 2)
-			if srcAttr.Class == isa.VerifierStackPointer {
-				if !srcAttr.OffsetKnown || (int64(srcAttr.Offset)+int64(ld0.Offset))%wideBytes != 0 {
-					return nil, false
-				}
-			} else if isa.AlignAfterAdd(srcAttr.Align, int64(ld0.Offset)) < uint8(wideBytes) {
-				return nil, false
-			}
-			if dstAttr.Class == isa.VerifierStackPointer {
-				if !dstAttr.OffsetKnown || (int64(dstAttr.Offset)+int64(st0.Offset))%wideBytes != 0 {
-					return nil, false
-				}
-			} else if isa.AlignAfterAdd(dstAttr.Align, int64(st0.Offset)) < uint8(wideBytes) {
-				return nil, false
-			}
-			return asm.Instructions{
-				asm.LoadMem(ld0.Dst, ld0.Src, ld0.Offset, wide),
-				asm.StoreMem(st0.Dst, st0.Offset, ld0.Dst, wide),
-			}, true
-		},
-	},
-	{
-		name:      "macro-op-atomic-rmw",
-		windowLen: 3,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			ld, addOp, st := w[0], w[1], w[2]
-			if ld.OpCode.Class() != asm.LdXClass || ld.OpCode.Mode() != asm.MemMode {
-				return nil, false
-			}
-			sz := ld.OpCode.Size()
-			if sz != asm.Word && sz != asm.DWord {
-				return nil, false
-			}
-			if addOp.OpCode != asm.Add.Op(asm.RegSource) || addOp.Dst != ld.Dst || addOp.Src == ld.Dst {
-				return nil, false
-			}
-			if st.OpCode != asm.StoreMemOp(sz) || st.Dst != ld.Src || st.Src != ld.Dst || st.Offset != ld.Offset {
-				return nil, false
-			}
-			if attrs[2].LiveOutRegs&isa.RegMaskBit(ld.Dst) != 0 {
-				return nil, false
-			}
-			baseAttr := attrs[0].Regs[ld.Src]
-			if baseAttr.Class != isa.VerifierMapValuePointer || !baseAttr.OffsetKnown {
-				return nil, false
-			}
-			if (int64(baseAttr.Offset)+int64(ld.Offset))%int64(sz.Sizeof()) != 0 {
-				return nil, false
-			}
-			atomicAdd := asm.StoreXAdd(ld.Src, addOp.Src, sz)
-			atomicAdd.Offset = ld.Offset
-			return asm.Instructions{atomicAdd}, true
-		},
-	},
-	{
-		name:      "merlin-slm-imm-store-merge",
-		windowLen: 2,
-		forbidCtx: true,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			if isa.Current.ByteOrder != binary.LittleEndian {
-				return nil, false
-			}
-			a, b := w[0], w[1]
-			if a.OpCode.Class() != asm.StClass || b.OpCode.Class() != asm.StClass ||
-				a.OpCode.Mode() != asm.MemMode || b.OpCode.Mode() != asm.MemMode {
-				return nil, false
-			}
-			width := a.OpCode.Size()
-			if b.OpCode.Size() != width || a.Dst != b.Dst {
-				return nil, false
-			}
-			if width != asm.Byte && width != asm.Half && width != asm.Word {
-				return nil, false
-			}
-			step := int16(width.Sizeof())
-			var minOff int16
-			var lo, hi uint32
-			if b.Offset == a.Offset+step {
-				minOff = a.Offset
-				lo, hi = uint32(a.Constant), uint32(b.Constant)
-			} else if a.Offset == b.Offset+step {
-				minOff = b.Offset
-				lo, hi = uint32(b.Constant), uint32(a.Constant)
-			} else {
-				return nil, false
-			}
-			packed, mergedSize, ok := packLittleEndianImm(lo, hi, width)
-			if !ok {
-				return nil, false
-			}
-			baseAttr := attrs[0].Regs[a.Dst]
-			if baseAttr.Class == isa.VerifierContextPointer {
-				return nil, false
-			}
-			mergedBytes := int64(mergedSize.Sizeof())
-			if baseAttr.Class == isa.VerifierStackPointer {
-				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(minOff))%mergedBytes != 0 {
-					return nil, false
-				}
-			} else if isa.AlignAfterAdd(baseAttr.Align, int64(minOff)) < uint8(mergedBytes) {
-				return nil, false
-			}
-			return asm.Instructions{asm.StoreImm(a.Dst, minOff, int64(packed), mergedSize)}, true
-		},
-	},
-	{
-		name:      "k2-mov-stx-stx-to-st64",
-		windowLen: 3,
-		forbidCtx: true,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			if isa.Current.ByteOrder != binary.LittleEndian {
-				return nil, false
-			}
-			mv, s1, s2 := w[0], w[1], w[2]
-			if (mv.OpCode != asm.Mov.Op(asm.ImmSource) && mv.OpCode != asm.Mov.Op32(asm.ImmSource)) ||
-				s1.OpCode != asm.StoreMemOp(asm.Word) || s2.OpCode != asm.StoreMemOp(asm.Word) {
-				return nil, false
-			}
-			if s1.Src != mv.Dst || s2.Src != mv.Dst || s1.Dst != s2.Dst || s1.Dst == mv.Dst {
-				return nil, false
-			}
-			if attrs[2].LiveOutRegs&isa.RegMaskBit(mv.Dst) != 0 {
-				return nil, false
-			}
-			diff := s2.Offset - s1.Offset
-			if diff != 4 && diff != -4 {
-				return nil, false
-			}
-			minOff := min(s1.Offset, s2.Offset)
-			imm32 := uint32(mv.Constant)
-			packed, mergedSize, ok := packLittleEndianImm(imm32, imm32, asm.Word)
-			if !ok {
-				return nil, false
-			}
-			baseAttr := attrs[1].Regs[s1.Dst]
-			if baseAttr.Class == isa.VerifierContextPointer {
-				return nil, false
-			}
-			if baseAttr.Class == isa.VerifierStackPointer {
-				if !baseAttr.OffsetKnown || (int64(baseAttr.Offset)+int64(minOff))%8 != 0 {
-					return nil, false
-				}
-			} else if isa.AlignAfterAdd(baseAttr.Align, int64(minOff)) < 8 {
-				return nil, false
-			}
-			return asm.Instructions{asm.StoreImm(s1.Dst, minOff, int64(packed), mergedSize)}, true
-		},
-	},
-	{
-		name:       "merlin-shift32-to-mov32",
-		windowLen:  2,
-		scalarOnly: true,
-		match: func(w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-			a, b := w[0], w[1]
-			if a.OpCode != asm.LSh.Op(asm.ImmSource) || b.OpCode != asm.RSh.Op(asm.ImmSource) {
-				return nil, false
-			}
-			if a.Dst != b.Dst || a.Constant != 32 || b.Constant != 32 {
-				return nil, false
-			}
-			if attrs[0].Regs[a.Dst].IsPointer() {
-				return nil, false
-			}
-			return asm.Instructions{asm.Mov.Reg32(a.Dst, a.Dst)}, true
-		},
-	},
-}
-
 // packLittleEndianImm packs two adjacent little-endian immediate values
 // (lo at off, hi at off+width) into a single valid signed int32 immediate for
 // BPF_ST. For Word->DWord, enforces BPF_ST|BPF_DW sign-extension semantics.
@@ -1388,77 +768,258 @@ type rulePrecond struct {
 	requireUpper32Z uint16
 }
 
-// abstractRule is a pure declarative rewrite rule (zero closures).
+type constFoldKind uint8
+
+const (
+	constFoldNone constFoldKind = iota
+	constFoldAddInt32
+	constFoldSubInt32
+	constFoldAndInt32
+	constFoldOrInt32
+	constFoldXorInt32
+	constFoldShift64
+)
+
+type structuralRuleKind uint8
+
+const (
+	rulePattern structuralRuleKind = iota
+	ruleMovImmBinopReg
+	ruleMovImmJccReg
+	ruleAddrAddMemFold
+	ruleMaskShiftFold
+	ruleDeadSrcMovAluLoadFold
+	ruleDaoByteLoadMerge
+	ruleDaoAdjacentCopyMerge
+	ruleMacroOpAtomicRMW
+	ruleMerlinSLMImmStoreMerge
+	ruleK2MovStxStxToSt64
+)
+
+// abstractRule is a pure declarative rewrite rule (zero closures), indexed O(1)
+// by first opcode in rulesByFirstOp.
 type abstractRule struct {
-	name    string
-	precond rulePrecond
-	pattern []abstractInsn
-	replace []abstractInsn
+	name      string
+	kind      structuralRuleKind
+	constFold constFoldKind
+	windowLen int
+	firstOps  []asm.OpCode
+	precond   rulePrecond
+	pattern   []abstractInsn
+	replace   []abstractInsn
+}
+
+func (r *abstractRule) width() int {
+	if r.windowLen > 0 {
+		return r.windowLen
+	}
+	return len(r.pattern)
 }
 
 var abstractRewriteRules = []abstractRule{
 	{
-		name: "abs-xor-self-zero",
-		precond: rulePrecond{
-			scalarOnlyMask: 1 << 0,
-		},
-		pattern: []abstractInsn{
-			{op: asm.Xor.Op(asm.RegSource), dst: 0, src: 0},
-		},
-		replace: []abstractInsn{
-			{op: asm.Mov.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 0},
-		},
+		name:    "abs-xor-self-zero",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{{op: asm.Xor.Op(asm.RegSource), dst: 0, src: 0}},
+		replace: []abstractInsn{{op: asm.Mov.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 0}},
 	},
 	{
-		name: "abs-sub-self-zero",
-		precond: rulePrecond{
-			scalarOnlyMask: 1 << 0,
-		},
-		pattern: []abstractInsn{
-			{op: asm.Sub.Op(asm.RegSource), dst: 0, src: 0},
-		},
-		replace: []abstractInsn{
-			{op: asm.Mov.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 0},
-		},
+		name:    "abs-sub-self-zero",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{{op: asm.Sub.Op(asm.RegSource), dst: 0, src: 0}},
+		replace: []abstractInsn{{op: asm.Mov.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 0}},
 	},
 	{
-		name: "abs-mov32-and-imm",
-		precond: rulePrecond{
-			scalarOnlyMask: 1 << 0,
-		},
+		name:    "abs-mov32-and-imm",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
 		pattern: []abstractInsn{
 			{op: asm.Mov.Op32(asm.RegSource), dst: 0, src: 0},
 			{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 1},
 		},
-		replace: []abstractInsn{
-			{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 1},
-		},
+		replace: []abstractInsn{{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 1}},
 	},
 	{
-		name: "abs-mov-mov-overwrite",
-		precond: rulePrecond{
-			scalarOnlyMask: 1 << 0,
-		},
+		name:    "abs-mov-mov-overwrite",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
 		pattern: []abstractInsn{
 			{op: asm.Mov.Op(asm.ImmSource), dst: 0, constBindID: 1},
 			{op: asm.Mov.Op(asm.ImmSource), dst: 0, constBindID: 2},
 		},
-		replace: []abstractInsn{
-			{op: asm.Mov.Op(asm.ImmSource), dst: 0, constBindID: 2},
-		},
+		replace: []abstractInsn{{op: asm.Mov.Op(asm.ImmSource), dst: 0, constBindID: 2}},
 	},
 	{
-		name: "abs-or-zero-noop",
-		precond: rulePrecond{
-			scalarOnlyMask: 1 << 0,
-		},
+		name:    "abs-or-zero-noop",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
 		pattern: []abstractInsn{
 			{op: asm.Or.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 0},
 			{op: asm.Mov.Op(asm.RegSource), dst: 1, src: 0},
 		},
-		replace: []abstractInsn{
-			{op: asm.Mov.Op(asm.RegSource), dst: 1, src: 0},
+		replace: []abstractInsn{{op: asm.Mov.Op(asm.RegSource), dst: 1, src: 0}},
+	},
+	{
+		name:    "mov32-mov32-dup",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.Mov.Op32(asm.RegSource), dst: 0, src: 0},
+			{op: asm.Mov.Op32(asm.RegSource), dst: 0, src: 0},
 		},
+		replace: []abstractInsn{{op: asm.Mov.Op32(asm.RegSource), dst: 0, src: 0}},
+	},
+	{
+		name:    "merlin-shift32-to-mov32",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.LSh.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 32},
+			{op: asm.RSh.Op(asm.ImmSource), dst: 0, hasConst: true, constVal: 32},
+		},
+		replace: []abstractInsn{{op: asm.Mov.Op32(asm.RegSource), dst: 0, src: 0}},
+	},
+	{
+		name:      "add-add-imm",
+		constFold: constFoldAddInt32,
+		pattern: []abstractInsn{
+			{op: asm.Add.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.Add.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.Add.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "sub-sub-imm",
+		constFold: constFoldAddInt32,
+		pattern: []abstractInsn{
+			{op: asm.Sub.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.Sub.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.Sub.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "add-sub-imm",
+		constFold: constFoldSubInt32,
+		pattern: []abstractInsn{
+			{op: asm.Add.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.Sub.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.Add.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "mov-add-imm-fold",
+		constFold: constFoldAddInt32,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.Mov.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.Add.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.Mov.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "and-and-imm",
+		constFold: constFoldAndInt32,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "or-or-imm",
+		constFold: constFoldOrInt32,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.Or.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.Or.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.Or.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "xor-xor-imm",
+		constFold: constFoldXorInt32,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.Xor.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.Xor.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.Xor.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "lsh-lsh-imm",
+		constFold: constFoldShift64,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.LSh.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.LSh.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.LSh.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "rsh-rsh-imm",
+		constFold: constFoldShift64,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.RSh.Op(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.RSh.Op(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.RSh.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "mov-imm-binop-reg",
+		kind:      ruleMovImmBinopReg,
+		windowLen: 2,
+		firstOps:  []asm.OpCode{asm.Mov.Op(asm.ImmSource)},
+	},
+	{
+		name:      "mov-imm-jcc-reg",
+		kind:      ruleMovImmJccReg,
+		windowLen: 2,
+		firstOps:  []asm.OpCode{asm.Mov.Op(asm.ImmSource)},
+	},
+	{
+		name:      "addr-add-mem-fold",
+		kind:      ruleAddrAddMemFold,
+		windowLen: 3,
+		firstOps:  []asm.OpCode{asm.Mov.Op(asm.RegSource)},
+	},
+	{
+		name:      "mask-shift-fold",
+		kind:      ruleMaskShiftFold,
+		windowLen: 3,
+		firstOps:  []asm.OpCode{asm.LoadImmOp(asm.DWord)},
+	},
+	{
+		name:      "dead-src-mov-alu-load-fold",
+		kind:      ruleDeadSrcMovAluLoadFold,
+		windowLen: 3,
+		firstOps:  []asm.OpCode{asm.Mov.Op(asm.RegSource)},
+	},
+	{
+		name:      "dao-byte-load-merge",
+		kind:      ruleDaoByteLoadMerge,
+		windowLen: 4,
+		firstOps:  []asm.OpCode{asm.LoadMemOp(asm.Byte)},
+	},
+	{
+		name:      "dao-adjacent-copy-merge",
+		kind:      ruleDaoAdjacentCopyMerge,
+		windowLen: 4,
+		firstOps:  []asm.OpCode{asm.LoadMemOp(asm.Byte), asm.LoadMemOp(asm.Half)},
+	},
+	{
+		name:      "macro-op-atomic-rmw",
+		kind:      ruleMacroOpAtomicRMW,
+		windowLen: 3,
+		firstOps:  []asm.OpCode{asm.LoadMemOp(asm.Word), asm.LoadMemOp(asm.DWord)},
+	},
+	{
+		name:      "merlin-slm-imm-store-merge",
+		kind:      ruleMerlinSLMImmStoreMerge,
+		windowLen: 2,
+		firstOps:  []asm.OpCode{asm.StoreImmOp(asm.Byte), asm.StoreImmOp(asm.Half), asm.StoreImmOp(asm.Word)},
+	},
+	{
+		name:      "k2-mov-stx-stx-to-st64",
+		kind:      ruleK2MovStxStxToSt64,
+		windowLen: 3,
+		firstOps:  []asm.OpCode{asm.Mov.Op(asm.ImmSource), asm.Mov.Op32(asm.ImmSource)},
 	},
 }
 
@@ -1468,16 +1029,282 @@ var rulesByFirstOp [256][]int
 
 func init() {
 	for i := range abstractRewriteRules {
-		if len(abstractRewriteRules[i].pattern) > 0 {
-			op := uint8(abstractRewriteRules[i].pattern[0].op)
-			rulesByFirstOp[op] = append(rulesByFirstOp[op], i)
+		r := &abstractRewriteRules[i]
+		if len(r.firstOps) > 0 {
+			for _, op := range r.firstOps {
+				rulesByFirstOp[uint8(op)] = append(rulesByFirstOp[uint8(op)], i)
+			}
+		} else if len(r.pattern) > 0 {
+			rulesByFirstOp[uint8(r.pattern[0].op)] = append(rulesByFirstOp[uint8(r.pattern[0].op)], i)
 		}
 	}
 }
 
-func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
-	if len(window) != len(rule.pattern) || len(attrs) != len(window) {
+func isAlignedNonCtxBase(attr isa.RegAttr, off, align int64) bool {
+	if attr.Class == isa.VerifierContextPointer {
+		return false
+	}
+	if attr.Class == isa.VerifierStackPointer {
+		return attr.OffsetKnown && (int64(attr.Offset)+off)%align == 0
+	}
+	return isa.AlignAfterAdd(attr.Align, off) >= uint8(align)
+}
+
+func foldMemOffset(base asm.Register, addConst int64, memOff int16) (int16, bool) {
+	newOff := addConst + int64(memOff)
+	if newOff < math.MinInt16 || newOff > math.MaxInt16 {
+		return 0, false
+	}
+	if base == asm.R10 && (newOff >= 0 || newOff < -isa.MaxStackBytes) {
+		return 0, false
+	}
+	return int16(newOff), true
+}
+
+func matchStructuralRule(kind structuralRuleKind, w asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
+	switch kind {
+	case ruleMovImmBinopReg:
+		a, b := w[0], w[1]
+		if a.OpCode != asm.Mov.Op(asm.ImmSource) || b.OpCode.Class() != asm.ALU64Class || b.OpCode.Source() != asm.RegSource ||
+			b.Src != a.Dst || b.Dst == a.Dst || attrs[0].Regs[a.Dst].IsPointer() || attrs[1].Regs[b.Dst].IsPointer() ||
+			attrs[1].LiveOutRegs&isa.RegMaskBit(a.Dst) != 0 {
+			return nil, false
+		}
+		switch b.OpCode.ALUOp() {
+		case asm.Add, asm.Sub, asm.Or, asm.And, asm.Xor:
+			return asm.Instructions{b.OpCode.ALUOp().Imm(b.Dst, int32(a.Constant))}, true
+		}
 		return nil, false
+
+	case ruleMovImmJccReg:
+		a, b := w[0], w[1]
+		bClass := b.OpCode.Class()
+		if a.OpCode != asm.Mov.Op(asm.ImmSource) || (bClass != asm.JumpClass && bClass != asm.Jump32Class) ||
+			b.OpCode.Source() != asm.RegSource || b.Src != a.Dst || b.Dst == a.Dst ||
+			attrs[1].LiveOutRegs&isa.RegMaskBit(a.Dst) != 0 {
+			return nil, false
+		}
+		jump := b.OpCode.JumpOp()
+		if jump == asm.Ja || jump == asm.Call || jump == asm.Exit {
+			return nil, false
+		}
+		var rep asm.Instruction
+		if bClass == asm.Jump32Class {
+			rep = jump.Imm32(b.Dst, int32(a.Constant), b.Reference())
+		} else {
+			rep = jump.Imm(b.Dst, int32(a.Constant), b.Reference())
+		}
+		rep.Offset = b.Offset
+		return asm.Instructions{rep}, true
+
+	case ruleAddrAddMemFold:
+		m, add, mem := w[0], w[1], w[2]
+		if m.OpCode != asm.Mov.Op(asm.RegSource) || m.Offset != 0 || add.OpCode != asm.Add.Op(asm.ImmSource) ||
+			m.Dst != add.Dst || mem.OpCode.Mode() != asm.MemMode {
+			return nil, false
+		}
+		newOff, ok := foldMemOffset(m.Src, add.Constant, mem.Offset)
+		if !ok {
+			return nil, false
+		}
+		deadMid := attrs[2].LiveOutRegs&isa.RegMaskBit(m.Dst) == 0
+		switch mem.OpCode.Class() {
+		case asm.LdXClass:
+			if mem.Src == m.Dst && (mem.Dst == m.Dst || deadMid) {
+				return asm.Instructions{asm.LoadMem(mem.Dst, m.Src, newOff, mem.OpCode.Size())}, true
+			}
+		case asm.StXClass:
+			if mem.Dst == m.Dst && mem.Src != m.Dst && deadMid {
+				return asm.Instructions{asm.StoreMem(m.Src, newOff, mem.Src, mem.OpCode.Size())}, true
+			}
+		case asm.StClass:
+			if mem.Dst == m.Dst && deadMid && attrs[0].Regs[m.Src].Class != isa.VerifierContextPointer {
+				return asm.Instructions{asm.StoreImm(m.Src, newOff, mem.Constant, mem.OpCode.Size())}, true
+			}
+		}
+		return nil, false
+
+	case ruleMaskShiftFold:
+		ld, andOp, rshOp := w[0], w[1], w[2]
+		if ld.OpCode != asm.LoadImmOp(asm.DWord) || ld.Reference() != "" || ld.Src != 0 ||
+			andOp.OpCode != asm.And.Op(asm.RegSource) || andOp.Src != ld.Dst || andOp.Dst == ld.Dst ||
+			rshOp.OpCode != asm.RSh.Op(asm.ImmSource) || rshOp.Dst != andOp.Dst ||
+			attrs[0].Regs[ld.Dst].IsPointer() || attrs[2].LiveOutRegs&isa.RegMaskBit(ld.Dst) != 0 {
+			return nil, false
+		}
+		mask := uint64(ld.Constant)
+		if mask == 0 {
+			return nil, false
+		}
+		shift := uint(rshOp.Constant)
+		tz, lz, ones := uint(bits.TrailingZeros64(mask)), uint(bits.LeadingZeros64(mask)), uint(bits.OnesCount64(mask))
+		if tz+lz+ones != 64 || tz != shift {
+			return nil, false
+		}
+		if lz == 0 {
+			return asm.Instructions{asm.RSh.Imm(andOp.Dst, int32(shift))}, true
+		}
+		return asm.Instructions{asm.LSh.Imm(andOp.Dst, int32(lz)), asm.RSh.Imm(andOp.Dst, int32(lz+shift))}, true
+
+	case ruleDeadSrcMovAluLoadFold:
+		mv, alu, ld := w[0], w[1], w[2]
+		if mv.OpCode != asm.Mov.Op(asm.RegSource) || mv.Offset != 0 ||
+			alu.OpCode != asm.Add.Op(asm.RegSource) || alu.Dst != mv.Dst ||
+			ld.OpCode.Class() != asm.LdXClass || ld.OpCode.Mode() != asm.MemMode || ld.Src != mv.Dst || ld.Dst != mv.Dst ||
+			alu.Src == asm.R10 || alu.Src == mv.Dst || alu.Src == mv.Src ||
+			attrs[2].LiveOutRegs&isa.RegMaskBit(alu.Src) != 0 {
+			return nil, false
+		}
+		if attrs[0].Regs[mv.Src].IsPointer() {
+			return nil, false
+		}
+		outLd := ld
+		outLd.Src = alu.Src
+		return asm.Instructions{asm.Add.Reg(alu.Src, mv.Src), outLd}, true
+
+	case ruleDaoByteLoadMerge:
+		if isa.Current.ByteOrder != binary.LittleEndian {
+			return nil, false
+		}
+		ld0, ld1, lsh, orOp := w[0], w[1], w[2], w[3]
+		if ld0.OpCode != asm.LoadMemOp(asm.Byte) || ld1.OpCode != asm.LoadMemOp(asm.Byte) ||
+			ld0.Src != ld1.Src || ld1.Offset != ld0.Offset+1 ||
+			ld0.Dst == ld1.Dst || ld0.Dst == ld0.Src || ld1.Dst == ld0.Src ||
+			lsh.OpCode != asm.LSh.Op(asm.ImmSource) || lsh.Dst != ld1.Dst || lsh.Constant != 8 ||
+			orOp.OpCode != asm.Or.Op(asm.RegSource) || orOp.Dst != ld0.Dst || orOp.Src != ld1.Dst ||
+			attrs[3].LiveOutRegs&isa.RegMaskBit(ld1.Dst) != 0 ||
+			!isAlignedNonCtxBase(attrs[0].Regs[ld0.Src], int64(ld0.Offset), 2) {
+			return nil, false
+		}
+		return asm.Instructions{asm.LoadMem(ld0.Dst, ld0.Src, ld0.Offset, asm.Half)}, true
+
+	case ruleDaoAdjacentCopyMerge:
+		ld0, st0, ld1, st1 := w[0], w[1], w[2], w[3]
+		if ld0.OpCode.Class() != asm.LdXClass || ld0.OpCode.Mode() != asm.MemMode ||
+			st0.OpCode.Class() != asm.StXClass || st0.OpCode.Mode() != asm.MemMode ||
+			ld1.OpCode != ld0.OpCode || st1.OpCode != st0.OpCode {
+			return nil, false
+		}
+		sz := ld0.OpCode.Size()
+		if (sz != asm.Byte && sz != asm.Half) || st0.OpCode.Size() != sz ||
+			ld0.Dst != st0.Src || ld1.Dst != st1.Src || ld0.Dst != ld1.Dst ||
+			ld0.Src != ld1.Src || st0.Dst != st1.Dst || ld0.Src == st0.Dst || ld0.Dst == ld0.Src || ld0.Dst == st0.Dst {
+			return nil, false
+		}
+		step := int16(sz.Sizeof())
+		wideBytes := int64(step * 2)
+		if ld1.Offset != ld0.Offset+step || st1.Offset != st0.Offset+step ||
+			attrs[3].LiveOutRegs&isa.RegMaskBit(ld0.Dst) != 0 ||
+			!isAlignedNonCtxBase(attrs[0].Regs[ld0.Src], int64(ld0.Offset), wideBytes) ||
+			!isAlignedNonCtxBase(attrs[0].Regs[st0.Dst], int64(st0.Offset), wideBytes) {
+			return nil, false
+		}
+		wide := superoptAsmSize(int(wideBytes))
+		return asm.Instructions{asm.LoadMem(ld0.Dst, ld0.Src, ld0.Offset, wide), asm.StoreMem(st0.Dst, st0.Offset, ld0.Dst, wide)}, true
+
+	case ruleMacroOpAtomicRMW:
+		ld, addOp, st := w[0], w[1], w[2]
+		if ld.OpCode.Class() != asm.LdXClass || ld.OpCode.Mode() != asm.MemMode {
+			return nil, false
+		}
+		sz := ld.OpCode.Size()
+		if (sz != asm.Word && sz != asm.DWord) ||
+			addOp.OpCode != asm.Add.Op(asm.RegSource) || addOp.Dst != ld.Dst || addOp.Src == ld.Dst ||
+			st.OpCode != asm.StoreMemOp(sz) || st.Dst != ld.Src || st.Src != ld.Dst || st.Offset != ld.Offset ||
+			attrs[2].LiveOutRegs&isa.RegMaskBit(ld.Dst) != 0 {
+			return nil, false
+		}
+		baseAttr := attrs[0].Regs[ld.Src]
+		if baseAttr.Class != isa.VerifierMapValuePointer || !baseAttr.OffsetKnown ||
+			(int64(baseAttr.Offset)+int64(ld.Offset))%int64(sz.Sizeof()) != 0 {
+			return nil, false
+		}
+		atomicAdd := asm.StoreXAdd(ld.Src, addOp.Src, sz)
+		atomicAdd.Offset = ld.Offset
+		return asm.Instructions{atomicAdd}, true
+
+	case ruleMerlinSLMImmStoreMerge:
+		if isa.Current.ByteOrder != binary.LittleEndian {
+			return nil, false
+		}
+		a, b := w[0], w[1]
+		if a.OpCode.Class() != asm.StClass || b.OpCode.Class() != asm.StClass ||
+			a.OpCode.Mode() != asm.MemMode || b.OpCode.Mode() != asm.MemMode {
+			return nil, false
+		}
+		width := a.OpCode.Size()
+		if b.OpCode.Size() != width || a.Dst != b.Dst || (width != asm.Byte && width != asm.Half && width != asm.Word) {
+			return nil, false
+		}
+		step := int16(width.Sizeof())
+		var minOff int16
+		var lo, hi uint32
+		if b.Offset == a.Offset+step {
+			minOff, lo, hi = a.Offset, uint32(a.Constant), uint32(b.Constant)
+		} else if a.Offset == b.Offset+step {
+			minOff, lo, hi = b.Offset, uint32(b.Constant), uint32(a.Constant)
+		} else {
+			return nil, false
+		}
+		packed, mergedSize, ok := packLittleEndianImm(lo, hi, width)
+		if !ok || !isAlignedNonCtxBase(attrs[0].Regs[a.Dst], int64(minOff), int64(mergedSize.Sizeof())) {
+			return nil, false
+		}
+		return asm.Instructions{asm.StoreImm(a.Dst, minOff, int64(packed), mergedSize)}, true
+
+	case ruleK2MovStxStxToSt64:
+		if isa.Current.ByteOrder != binary.LittleEndian {
+			return nil, false
+		}
+		mv, s1, s2 := w[0], w[1], w[2]
+		if (mv.OpCode != asm.Mov.Op(asm.ImmSource) && mv.OpCode != asm.Mov.Op32(asm.ImmSource)) ||
+			s1.OpCode != asm.StoreMemOp(asm.Word) || s2.OpCode != asm.StoreMemOp(asm.Word) ||
+			s1.Src != mv.Dst || s2.Src != mv.Dst || s1.Dst != s2.Dst || s1.Dst == mv.Dst ||
+			attrs[2].LiveOutRegs&isa.RegMaskBit(mv.Dst) != 0 {
+			return nil, false
+		}
+		diff := s2.Offset - s1.Offset
+		if diff != 4 && diff != -4 {
+			return nil, false
+		}
+		minOff := min(s1.Offset, s2.Offset)
+		imm32 := uint32(mv.Constant)
+		packed, mergedSize, ok := packLittleEndianImm(imm32, imm32, asm.Word)
+		if !ok || !isAlignedNonCtxBase(attrs[1].Regs[s1.Dst], int64(minOff), 8) {
+			return nil, false
+		}
+		return asm.Instructions{asm.StoreImm(s1.Dst, minOff, int64(packed), mergedSize)}, true
+	}
+	return nil, false
+}
+
+func foldRuleConstants(kind constFoldKind, c1, c2 int64) (int64, bool) {
+	switch kind {
+	case constFoldAddInt32:
+		v := c1 + c2
+		return v, v >= math.MinInt32 && v <= math.MaxInt32
+	case constFoldSubInt32:
+		v := c1 - c2
+		return v, v >= math.MinInt32 && v <= math.MaxInt32
+	case constFoldAndInt32:
+		return int64(int32(c1) & int32(c2)), true
+	case constFoldOrInt32:
+		return int64(int32(c1) | int32(c2)), true
+	case constFoldXorInt32:
+		return int64(int32(c1) ^ int32(c2)), true
+	case constFoldShift64:
+		return c1 + c2, c1 >= 0 && c2 >= 0 && c1+c2 < 64
+	default:
+		return 0, false
+	}
+}
+
+func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []isa.InsnAttr) (asm.Instructions, bool) {
+	if len(window) != rule.width() || len(attrs) != len(window) {
+		return nil, false
+	}
+	if rule.kind != rulePattern {
+		return matchStructuralRule(rule.kind, window, attrs)
 	}
 	var regBind [11]asm.Register
 	var regBound [11]bool
@@ -1534,7 +1361,7 @@ func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []isa.
 				return nil, false
 			}
 			// Guard abs-mov32-and-imm: non-negative 32-bit mask required to zero upper 32 bits.
-			if pat.op == asm.And.Op(asm.ImmSource) && (inst.Constant < 0 || inst.Constant > math.MaxInt32) {
+			if rule.constFold == constFoldNone && pat.op == asm.And.Op(asm.ImmSource) && (inst.Constant < 0 || inst.Constant > math.MaxInt32) {
 				return nil, false
 			}
 			if constBound[cid] {
@@ -1546,6 +1373,18 @@ func matchAbstractRule(rule *abstractRule, window asm.Instructions, attrs []isa.
 				constBound[cid] = true
 			}
 		}
+	}
+
+	if rule.constFold != constFoldNone {
+		if !constBound[1] || !constBound[2] {
+			return nil, false
+		}
+		folded, ok := foldRuleConstants(rule.constFold, constBind[1], constBind[2])
+		if !ok {
+			return nil, false
+		}
+		constBind[3] = folded
+		constBound[3] = true
 	}
 
 	// Verify O(1) legality preconditions on isa.InsnAttr.
@@ -1766,9 +1605,9 @@ func applySuperoptBlockSlices(block asm.Instructions, attrs []isa.InsnAttr, core
 	return recomposed, totalApplied
 }
 
-// applySuperoptContiguous applies both declarative abstractRewriteRules
-// (indexed by first opcode in O(1)) and rewriteRules across contiguous windows
-// of insns using per-instruction attrs and costModel gating.
+// applySuperoptContiguous applies the unified declarative abstractRewriteRules
+// (indexed O(1) by first opcode) across contiguous windows of insns using
+// per-instruction attrs and costModel gating.
 func applySuperoptContiguous(insns asm.Instructions, attrs []isa.InsnAttr, coreSymbols map[string]bool, cost costModel) (asm.Instructions, int) {
 	n := len(insns)
 	if n < 1 || len(attrs) != n {
@@ -1784,10 +1623,9 @@ func applySuperoptContiguous(insns asm.Instructions, attrs []isa.InsnAttr, coreS
 	for i := 0; i < n; {
 		matched := false
 		if !pinned(i) {
-			// Fast O(1) lookup in declarative abstractRewriteRules by first opcode.
 			for _, rIdx := range rulesByFirstOp[uint8(insns[i].OpCode)] {
 				rule := &abstractRewriteRules[rIdx]
-				wLen := len(rule.pattern)
+				wLen := rule.width()
 				if i+wLen > n {
 					continue
 				}
@@ -1811,49 +1649,6 @@ func applySuperoptContiguous(insns asm.Instructions, attrs []isa.InsnAttr, coreS
 					continue
 				}
 				if sym := window[0].Symbol(); sym != "" && rep[0].Symbol() == "" {
-					rep[0] = rep[0].WithSymbol(sym)
-				}
-				out = append(out, rep...)
-				i += wLen
-				applied++
-				matched = true
-				break
-			}
-		}
-		if !matched && !pinned(i) {
-			for _, rule := range rewriteRules {
-				wLen := rule.windowLen
-				if i+wLen > n {
-					continue
-				}
-				// Ensure no interior instruction has a branch label or CO-RE pin.
-				okWindow := true
-				for k := 1; k < wLen; k++ {
-					if insns[i+k].Symbol() != "" || pinned(i+k) {
-						okWindow = false
-						break
-					}
-				}
-				if !okWindow {
-					continue
-				}
-				window := insns[i : i+wLen]
-				winAttrs := attrs[i : i+wLen]
-				if rule.scalarOnly {
-					r := window[0].Dst
-					if r <= asm.R10 && winAttrs[0].Regs[r].IsPointer() {
-						continue
-					}
-				}
-				rep, ok := rule.match(window, winAttrs)
-				if !ok || len(rep) == 0 {
-					continue
-				}
-				origCost, repCost := cost.sequenceCost(window), cost.sequenceCost(rep)
-				if repCost > origCost || (repCost == origCost && insnSlotCount(rep) >= insnSlotCount(window)) {
-					continue
-				}
-				if sym := window[0].Symbol(); sym != "" && len(rep) > 0 && rep[0].Symbol() == "" {
 					rep[0] = rep[0].WithSymbol(sym)
 				}
 				out = append(out, rep...)

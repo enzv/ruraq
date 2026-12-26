@@ -18,7 +18,7 @@ import (
 	"ruraq.dev/internal/mir"
 )
 
-// TestSuperoptRulesEquivalenceAndSafety verifies every rule in rewriteRules
+// TestSuperoptRulesEquivalenceAndSafety verifies every rule in abstractRewriteRules
 // against the pure-Go BPF interpreter (isa.Interpret) and the K2 §6 verifier.
 func TestSuperoptRulesEquivalenceAndSafety(t *testing.T) {
 	type ruleCase struct {

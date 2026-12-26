@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"math/bits"
+	"slices"
 	"sort"
 
 	"github.com/cilium/ebpf/asm"
@@ -113,9 +114,7 @@ func (s valueBitset) has(id ValueID) bool {
 	return idx >= 0 && idx < len(s) && (s[idx]&(uint64(1)<<(uint(id)&63))) != 0
 }
 
-func (s valueBitset) clearAll() {
-	clear(s)
-}
+func (s valueBitset) clearAll() { clear(s) }
 
 func (s valueBitset) forEach(fn func(ValueID)) {
 	for wordIdx, word := range s {
@@ -139,21 +138,9 @@ func (s valueBitset) orAndNot(other, mask valueBitset) {
 	}
 }
 
-func (s valueBitset) equal(other valueBitset) bool {
-	if len(s) != len(other) {
-		return false
-	}
-	for i := range s {
-		if s[i] != other[i] {
-			return false
-		}
-	}
-	return true
-}
+func (s valueBitset) equal(other valueBitset) bool { return slices.Equal(s, other) }
 
-func (s valueBitset) copyFrom(other valueBitset) {
-	copy(s, other)
-}
+func (s valueBitset) copyFrom(other valueBitset) { copy(s, other) }
 
 func isRingbufReserveCall(value *ValueIR) bool {
 	if value == nil || value.Def == nil || value.Def.Call == nil {
@@ -374,28 +361,23 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		firstLiveBlockStart[i] = position
 	}
 	lastLiveBlockEnd := make([]int, len(function.Values))
+	extendBlockBounds := func(bs valueBitset, start, end int) {
+		bs.forEach(func(value ValueID) {
+			if int(value) < len(firstLiveBlockStart) && start < firstLiveBlockStart[value] {
+				firstLiveBlockStart[value] = start
+			}
+			if int(value) < len(lastLiveBlockEnd) && end > lastLiveBlockEnd[value] {
+				lastLiveBlockEnd[value] = end
+			}
+		})
+	}
 	for _, block := range orderedBlocks {
-		start := blockStarts[block]
-		end := blockEnds[block]
+		start, end := blockStarts[block], blockEnds[block]
 		if end < start {
 			continue
 		}
-		liveIn[block].forEach(func(value ValueID) {
-			if int(value) < len(firstLiveBlockStart) && start < firstLiveBlockStart[value] {
-				firstLiveBlockStart[value] = start
-			}
-			if int(value) < len(lastLiveBlockEnd) && end > lastLiveBlockEnd[value] {
-				lastLiveBlockEnd[value] = end
-			}
-		})
-		liveOut[block].forEach(func(value ValueID) {
-			if int(value) < len(firstLiveBlockStart) && start < firstLiveBlockStart[value] {
-				firstLiveBlockStart[value] = start
-			}
-			if int(value) < len(lastLiveBlockEnd) && end > lastLiveBlockEnd[value] {
-				lastLiveBlockEnd[value] = end
-			}
-		})
+		extendBlockBounds(liveIn[block], start, end)
+		extendBlockBounds(liveOut[block], start, end)
 	}
 	lastRunDefers := -1
 	for _, block := range function.Blocks {
@@ -447,10 +429,8 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			start = 0
 		} else if value.Def != nil {
 			start = positions[value.Def]
-			if tuplePosition, ok := tupleResultPosition(value, positions); ok {
-				start = tuplePosition
-			} else if selectPosition, ok := selectResultPosition(value, positions); ok {
-				start = selectPosition
+			if extractPos, ok := extractResultPosition(value, positions); ok {
+				start = extractPos
 			}
 			if value.Def.Operation == IROpPhi {
 				// Phi slots are written on every predecessor edge before entering
@@ -545,13 +525,13 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		return function.Value(intervals[i].value).String() < function.Value(intervals[j].value).String()
 	})
 
-	reserved := make(map[asm.Register]bool, len(reservedRegisters))
+	var reservedMask uint16
 	for _, register := range reservedRegisters {
-		reserved[register] = true
+		reservedMask |= regMaskBit(register)
 	}
-	registers := make([]asm.Register, 0, len(calleeSavedRegisters)-len(reserved))
+	registers := make([]asm.Register, 0, len(calleeSavedRegisters))
 	for _, register := range calleeSavedRegisters {
-		if !reserved[register] {
+		if reservedMask&regMaskBit(register) == 0 {
 			registers = append(registers, register)
 		}
 	}
@@ -563,26 +543,20 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			continue
 		}
 		live := active[:0]
+		var usedMask uint16
 		for _, current := range active {
 			if current.end >= interval.start {
 				live = append(live, current)
+				usedMask |= regMaskBit(assigned[current.value])
 			}
 		}
 		active = live
-		var used [len(calleeSavedRegisters)]bool
-		for _, current := range active {
-			for index, candidate := range registers {
-				if assigned[current.value] == candidate {
-					used[index] = true
-					break
-				}
-			}
-		}
 		var freeMask uint16
 		var register asm.Register
-		for index, candidate := range registers {
-			if !used[index] {
-				freeMask |= regMaskBit(candidate)
+		for _, candidate := range registers {
+			bit := regMaskBit(candidate)
+			if usedMask&bit == 0 {
+				freeMask |= bit
 				if register == 0 {
 					register = candidate
 				}
@@ -626,30 +600,6 @@ func lastInstructionPosition(block *BlockIR, positions map[*InstructionIR]int) (
 	return 0, false
 }
 
-// tupleResultPosition aligns tuple extracts with the operation that materializes all
-// tuple results. Map iteration and comma-ok receive lowerings write every result before
-// the IR reaches any individual extract.
-func tupleResultPosition(value *ValueIR, positions map[*InstructionIR]int) (int, bool) {
-	if value == nil || value.Def == nil || value.Def.Operation != IROpExtract || len(value.Def.Args) == 0 {
-		return 0, false
-	}
-	tuple := value.Function.Value(value.Def.Args[0])
-	if tuple == nil || tuple.Def == nil {
-		return 0, false
-	}
-	switch tuple.Def.Operation {
-	case IROpNext:
-	case IROpUnOp:
-		if tuple.Def.Token != token.ARROW || !tuple.Def.CommaOk {
-			return 0, false
-		}
-	default:
-		return 0, false
-	}
-	return firstExtractPosition(tuple, positions)
-}
-
-// selectResultPosition aligns select extracts with the select that writes their tuple.
 func selectResultPosition(value *ValueIR, positions map[*InstructionIR]int) (int, bool) {
 	if value == nil || value.Def == nil || value.Def.Operation != IROpExtract || len(value.Def.Args) == 0 {
 		return 0, false
@@ -660,6 +610,25 @@ func selectResultPosition(value *ValueIR, positions map[*InstructionIR]int) (int
 	}
 	position, ok := positions[tuple.Def]
 	return position, ok
+}
+
+// extractResultPosition aligns tuple/select extracts with the operation that
+// materializes all tuple results before any individual extract.
+func extractResultPosition(value *ValueIR, positions map[*InstructionIR]int) (int, bool) {
+	if pos, ok := selectResultPosition(value, positions); ok {
+		return pos, true
+	}
+	if value == nil || value.Def == nil || value.Def.Operation != IROpExtract || len(value.Def.Args) == 0 {
+		return 0, false
+	}
+	tuple := value.Function.Value(value.Def.Args[0])
+	if tuple == nil || tuple.Def == nil {
+		return 0, false
+	}
+	if tuple.Def.Operation == IROpNext || (tuple.Def.Operation == IROpUnOp && tuple.Def.Token == token.ARROW && tuple.Def.CommaOk) {
+		return firstExtractPosition(tuple, positions)
+	}
+	return 0, false
 }
 
 func firstExtractPosition(tuple *ValueIR, positions map[*InstructionIR]int) (int, bool) {
@@ -886,12 +855,9 @@ func colorCFGLiveSpans(items []cfgLiveSpan) (map[ValueID]int, []allocColorGroup)
 	return colors, groups
 }
 
-// colorNonEscapingAllocs assigns disjoint non-escaping local IROpAlloc
-// instructions to shared aligned stack regions. Allocations used by defer or
-// with cycle-wrapped lifetimes are left uncolored (dedicated slots).
-func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
+func prepareAcyclicColoring(function *FunctionIR, sizes types.Sizes) (cfgReachability, map[*InstructionIR]int, bool) {
 	if function == nil || sizes == nil || hasControlFlowCycleIR(function.Blocks) {
-		return nil, nil
+		return cfgReachability{}, nil, false
 	}
 	cfg := computeCFGReachability(function.Blocks)
 	instPos := make(map[*InstructionIR]int)
@@ -899,6 +865,23 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 		for idx, inst := range block.Instructions {
 			instPos[inst] = idx
 		}
+	}
+	return cfg, instPos, true
+}
+
+func recordMaxSite(sites map[int]int, blk, pos int) {
+	if prev, exists := sites[blk]; !exists || pos > prev {
+		sites[blk] = pos
+	}
+}
+
+// colorNonEscapingAllocs assigns disjoint non-escaping local IROpAlloc
+// instructions to shared aligned stack regions. Allocations used by defer or
+// with cycle-wrapped lifetimes are left uncolored (dedicated slots).
+func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
+	cfg, instPos, ok := prepareAcyclicColoring(function, sizes)
+	if !ok {
+		return nil, nil
 	}
 	var items []cfgLiveSpan
 	for bIdx, block := range function.Blocks {
@@ -914,18 +897,16 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 			if !ok || !isMemoryType(ptr.Elem()) {
 				continue
 			}
-			sz := int(sizes.Sizeof(ptr.Elem()))
-			align := int(sizes.Alignof(ptr.Elem()))
+			sz, align := int(sizes.Sizeof(ptr.Elem())), int(sizes.Alignof(ptr.Elem()))
 			if sz <= 0 || align <= 0 || align > 8 {
 				continue
 			}
 			defSites := map[int]int{bIdx: iIdx}
 			useSites := map[int]int{bIdx: iIdx}
-			// Transitively trace all derived pointers from this alloc.
 			seen := map[ValueID]bool{inst.ID: true}
 			work := []*ValueIR{val}
 			unsafe := false
-			for len(work) > 0 {
+			for len(work) > 0 && !unsafe {
 				cur := work[len(work)-1]
 				work = work[:len(work)-1]
 				for _, user := range cur.Users {
@@ -936,13 +917,8 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 						unsafe = true
 						break
 					}
-					if user.Block != nil {
-						if ub, ok := cfg.index[user.Block]; ok {
-							uIdx := instPos[user]
-							if prev, exists := useSites[ub]; !exists || uIdx > prev {
-								useSites[ub] = uIdx
-							}
-						}
+					if ub, ok := cfg.index[user.Block]; ok {
+						recordMaxSite(useSites, ub, instPos[user])
 					}
 					if user.ID != NoValue && !seen[user.ID] {
 						switch user.Operation {
@@ -954,14 +930,10 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 						}
 					}
 				}
-				if unsafe {
-					break
-				}
 			}
-			if unsafe {
-				continue
+			if !unsafe {
+				items = append(items, buildCFGLiveSpan(inst.ID, sz, align, defSites, useSites, function.Blocks, cfg))
 			}
-			items = append(items, buildCFGLiveSpan(inst.ID, sz, align, defSites, useSites, function.Blocks, cfg))
 		}
 	}
 	return colorCFGLiveSpans(items)
@@ -971,15 +943,9 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 // (e.g. map lookup value copies, struct loads, netip values, extracts, phis) to
 // shared aligned stack regions when the function has no control-flow cycles.
 func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
-	if function == nil || sizes == nil || hasControlFlowCycleIR(function.Blocks) {
+	cfg, instPos, ok := prepareAcyclicColoring(function, sizes)
+	if !ok {
 		return nil, nil
-	}
-	cfg := computeCFGReachability(function.Blocks)
-	instPos := make(map[*InstructionIR]int)
-	for _, block := range function.Blocks {
-		for idx, inst := range block.Instructions {
-			instPos[inst] = idx
-		}
 	}
 	var items []cfgLiveSpan
 	for bIdx, block := range function.Blocks {
@@ -991,8 +957,7 @@ func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bo
 			if val == nil || val.Type == nil || (!isAggregateType(val.Type) && !isAggregateWithUniqueHandle(val.Type)) {
 				continue
 			}
-			sz := int(sizes.Sizeof(val.Type))
-			align := int(sizes.Alignof(val.Type))
+			sz, align := int(sizes.Sizeof(val.Type)), int(sizes.Alignof(val.Type))
 			if sz <= 0 || align <= 0 || align > 8 {
 				continue
 			}
@@ -1000,9 +965,6 @@ func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bo
 			useSites := map[int]int{bIdx: iIdx}
 			if inst.Operation == IROpPhi {
 				for _, edge := range inst.PhiEdges {
-					if edge.Pred == nil {
-						continue
-					}
 					if pb, ok := cfg.index[edge.Pred]; ok {
 						pEnd := len(edge.Pred.Instructions)
 						if prev, exists := defSites[pb]; !exists || pEnd < prev {
@@ -1022,31 +984,21 @@ func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bo
 				}
 				if user.Operation == IROpPhi {
 					for _, edge := range user.PhiEdges {
-						if edge.Value != inst.ID || edge.Pred == nil {
-							continue
-						}
-						if pb, ok := cfg.index[edge.Pred]; ok {
-							pEnd := len(edge.Pred.Instructions)
-							if prev, exists := useSites[pb]; !exists || pEnd > prev {
-								useSites[pb] = pEnd
+						if edge.Value == inst.ID {
+							if pb, ok := cfg.index[edge.Pred]; ok {
+								recordMaxSite(useSites, pb, len(edge.Pred.Instructions))
 							}
 						}
 					}
 					continue
 				}
-				if user.Block != nil {
-					if ub, ok := cfg.index[user.Block]; ok {
-						uIdx := instPos[user]
-						if prev, exists := useSites[ub]; !exists || uIdx > prev {
-							useSites[ub] = uIdx
-						}
-					}
+				if ub, ok := cfg.index[user.Block]; ok {
+					recordMaxSite(useSites, ub, instPos[user])
 				}
 			}
-			if unsafe {
-				continue
+			if !unsafe {
+				items = append(items, buildCFGLiveSpan(inst.ID, sz, align, defSites, useSites, function.Blocks, cfg))
 			}
-			items = append(items, buildCFGLiveSpan(inst.ID, sz, align, defSites, useSites, function.Blocks, cfg))
 		}
 	}
 	return colorCFGLiveSpans(items)
