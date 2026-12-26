@@ -9,11 +9,17 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"math"
 	"math/big"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 
+	"github.com/cilium/ebpf"
+
 	"ruraq.dev/internal/diag"
+	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/mir"
 )
 
@@ -93,15 +99,11 @@ func PlanBoundedRecursiveCallsIR(module *mir.Module, cycle []*mir.CallEdge, hook
 		if !ok || argMin == nil || argMax == nil || !argMin.IsInt64() || !argMax.IsInt64() {
 			return nil
 		}
-		span := new(big.Int).Sub(argMax, argMin)
-		if span.Sign() < 0 || !span.IsInt64() || span.Int64() >= maxSpecializedInputs {
+		minimum, maximum := argMin.Int64(), argMax.Int64()
+		if maximum < minimum || uint64(maximum-minimum) >= maxSpecializedInputs || !isInteger(call.Type) {
 			return nil
 		}
-		minimum := argMin.Int64()
-		if !isInteger(call.Type) {
-			return nil
-		}
-		values := make([]constant.Value, int(span.Int64())+1)
+		values := make([]constant.Value, int(maximum-minimum)+1)
 		for index := range values {
 			input := minimum + int64(index)
 			result, err := evaluator.call(edge.Callee, []constant.Value{constant.MakeInt64(input)}, 0)
@@ -165,180 +167,157 @@ func (evaluator *constantRecursionEvaluator) call(function *mir.Func, arguments 
 	values := make(map[mir.ValueID]constant.Value, len(function.Params)+16)
 	tuples := make(map[mir.ValueID][]constant.Value)
 	for index, parameter := range function.Params {
-		parameterValue := function.Value(parameter)
-		if parameterValue == nil {
+		pv := function.Value(parameter)
+		if pv == nil {
 			return nil, diag.Errorf("constant recursion parameter is missing from IR")
 		}
-		if index >= len(arguments) {
-			return nil, diag.Errorf("constant recursion argument count mismatch")
-		}
-		value, err := normalizeRecursionConstant(arguments[index], parameterValue.Type, evaluator.sizes) //nolint:gosec // length verified above
+		v, err := normalizeRecursionConstant(arguments[index], pv.Type, evaluator.sizes) //nolint:gosec // length verified above
 		if err != nil {
 			return nil, err
 		}
-		values[parameter] = value
+		values[parameter] = v
 	}
+	arg := func(id mir.ValueID) (constant.Value, error) { return recursionValue(function, id, values) }
 
 	var predecessor *mir.Block
-	block := function.Blocks[0]
-	for block != nil {
+	for block := function.Blocks[0]; block != nil; {
 		var next *mir.Block
-		for _, instruction := range block.Instructions {
+		for _, inst := range block.Instructions {
 			evaluator.steps++
 			if evaluator.steps > maxConstantEvalSteps {
 				return nil, diag.Errorf("constant recursion exceeds evaluation budget")
 			}
-			switch instruction.Operation {
+			switch inst.Operation {
 			case mir.OpPhi:
-				index := -1
-				for candidate, edge := range instruction.PhiEdges {
-					if edge.Pred == predecessor {
-						index = candidate
-						break
-					}
-				}
-				if index < 0 || index >= len(instruction.PhiEdges) {
+				idx := slices.IndexFunc(inst.PhiEdges, func(e mir.PhiEdge) bool { return e.Pred == predecessor })
+				if idx < 0 {
 					return nil, diag.Errorf("constant recursion has an unresolved control-flow merge")
 				}
-				value, err := recursionValue(function, instruction.PhiEdges[index].Value, values)
+				v, err := arg(inst.PhiEdges[idx].Value)
 				if err != nil {
 					return nil, err
 				}
-				values[instruction.ID] = value
+				values[inst.ID] = v
 			case mir.OpBinOp:
-				if len(instruction.Args) != 2 {
+				if len(inst.Args) != 2 {
 					return nil, diag.Errorf("constant recursion has a malformed binary operation")
 				}
-				left, err := recursionValue(function, instruction.Args[0], values)
+				l, err := arg(inst.Args[0])
 				if err != nil {
 					return nil, err
 				}
-				right, err := recursionValue(function, instruction.Args[1], values)
+				r, err := arg(inst.Args[1])
 				if err != nil {
 					return nil, err
 				}
-				value, err := recursionBinaryOp(left, right, instruction.Token)
+				v, err := recursionBinaryOp(l, r, inst.Token)
 				if err != nil {
 					return nil, err
 				}
-				value, err = normalizeRecursionConstant(value, instruction.Type, evaluator.sizes)
-				if err != nil {
+				if v, err = normalizeRecursionConstant(v, inst.Type, evaluator.sizes); err != nil {
 					return nil, err
 				}
-				values[instruction.ID] = value
+				values[inst.ID] = v
 			case mir.OpUnOp:
-				if len(instruction.Args) != 1 {
+				if len(inst.Args) != 1 {
 					return nil, diag.Errorf("constant recursion has a malformed unary operation")
 				}
-				operand, err := recursionValue(function, instruction.Args[0], values)
+				opnd, err := arg(inst.Args[0])
 				if err != nil {
 					return nil, err
 				}
-				var value constant.Value
-				switch instruction.Token {
+				var v constant.Value
+				switch inst.Token {
 				case token.ADD:
-					value = operand
+					v = opnd
 				case token.SUB, token.XOR:
-					value = constant.UnaryOp(instruction.Token, operand, 0)
+					v = constant.UnaryOp(inst.Token, opnd, 0)
 				case token.NOT:
-					if operand.Kind() != constant.Bool {
+					if opnd.Kind() != constant.Bool {
 						return nil, diag.Errorf("constant recursion uses non-boolean negation")
 					}
-					value = constant.MakeBool(!constant.BoolVal(operand))
+					v = constant.MakeBool(!constant.BoolVal(opnd))
 				default:
-					return nil, diag.Errorf("constant recursion uses unsupported unary operation %s", instruction.Token)
+					return nil, diag.Errorf("constant recursion uses unsupported unary operation %s", inst.Token)
 				}
-				value, err = normalizeRecursionConstant(value, instruction.Type, evaluator.sizes)
-				if err != nil {
+				if v, err = normalizeRecursionConstant(v, inst.Type, evaluator.sizes); err != nil {
 					return nil, err
 				}
-				values[instruction.ID] = value
-			case mir.OpChangeType:
-				if len(instruction.Args) != 1 {
-					return nil, diag.Errorf("constant recursion has a malformed type change")
-				}
-				operand, err := recursionValue(function, instruction.Args[0], values)
-				if err != nil {
-					return nil, err
-				}
-				values[instruction.ID] = operand
-			case mir.OpConvert, mir.OpMultiConvert:
-				if len(instruction.Args) != 1 {
+				values[inst.ID] = v
+			case mir.OpChangeType, mir.OpConvert, mir.OpMultiConvert:
+				if len(inst.Args) != 1 {
 					return nil, diag.Errorf("constant recursion has a malformed conversion")
 				}
-				operand, err := recursionValue(function, instruction.Args[0], values)
+				v, err := arg(inst.Args[0])
 				if err != nil {
 					return nil, err
 				}
-				value, err := normalizeRecursionConstant(operand, instruction.Type, evaluator.sizes)
-				if err != nil {
-					return nil, err
+				if inst.Operation != mir.OpChangeType {
+					if v, err = normalizeRecursionConstant(v, inst.Type, evaluator.sizes); err != nil {
+						return nil, err
+					}
 				}
-				values[instruction.ID] = value
+				values[inst.ID] = v
 			case mir.OpCall:
-				if instruction.Call == nil {
-					return nil, diag.Errorf("constant recursion has an unresolved call")
-				}
-				callee := instruction.Call.StaticCallee
-				if callee == nil {
+				if inst.Call == nil || inst.Call.StaticCallee == nil {
 					return nil, diag.Errorf("constant recursion calls an unresolved function")
 				}
-				callArguments := make([]constant.Value, len(instruction.Call.Args))
-				for index, argument := range instruction.Call.Args {
-					value, err := recursionValue(function, argument, values)
+				callArgs := make([]constant.Value, len(inst.Call.Args))
+				for i, a := range inst.Call.Args {
+					v, err := arg(a)
 					if err != nil {
 						return nil, err
 					}
-					callArguments[index] = value
+					callArgs[i] = v
 				}
-				result, err := evaluator.call(callee, callArguments, depth+1)
+				res, err := evaluator.call(inst.Call.StaticCallee, callArgs, depth+1)
 				if err != nil {
 					return nil, err
 				}
-				if len(result) == 1 {
-					values[instruction.ID] = result[0]
+				if len(res) == 1 {
+					values[inst.ID] = res[0]
 				} else {
-					tuples[instruction.ID] = result
+					tuples[inst.ID] = res
 				}
 			case mir.OpExtract:
-				if len(instruction.Args) != 1 {
+				if len(inst.Args) != 1 {
 					return nil, diag.Errorf("constant recursion has a malformed tuple extraction")
 				}
-				result, ok := tuples[instruction.Args[0]]
-				if !ok || instruction.FieldIdx < 0 || instruction.FieldIdx >= len(result) {
+				res, ok := tuples[inst.Args[0]]
+				if !ok || inst.FieldIdx < 0 || inst.FieldIdx >= len(res) {
 					return nil, diag.Errorf("constant recursion has an unresolved tuple result")
 				}
-				values[instruction.ID] = result[instruction.FieldIdx]
+				values[inst.ID] = res[inst.FieldIdx]
 			case mir.OpIf:
-				if len(instruction.Args) != 1 {
+				if len(inst.Args) != 1 || len(inst.Targets) != 2 {
 					return nil, diag.Errorf("constant recursion has a malformed branch")
 				}
-				condition, err := recursionValue(function, instruction.Args[0], values)
-				if err != nil || condition.Kind() != constant.Bool || len(instruction.Targets) != 2 {
+				cond, err := arg(inst.Args[0])
+				if err != nil || cond.Kind() != constant.Bool {
 					return nil, diag.Errorf("constant recursion has an unresolved branch condition")
 				}
-				if constant.BoolVal(condition) {
-					next = instruction.Targets[0]
+				if constant.BoolVal(cond) {
+					next = inst.Targets[0]
 				} else {
-					next = instruction.Targets[1]
+					next = inst.Targets[1]
 				}
 			case mir.OpJump:
-				if len(instruction.Targets) != 1 {
+				if len(inst.Targets) != 1 {
 					return nil, diag.Errorf("constant recursion has an invalid jump")
 				}
-				next = instruction.Targets[0]
+				next = inst.Targets[0]
 			case mir.OpReturn:
-				results := make([]constant.Value, len(instruction.Args))
-				for index, result := range instruction.Args {
-					value, err := recursionValue(function, result, values)
+				results := make([]constant.Value, len(inst.Args))
+				for i, r := range inst.Args {
+					v, err := arg(r)
 					if err != nil {
 						return nil, err
 					}
-					results[index] = value
+					results[i] = v
 				}
 				return results, nil
 			default:
-				return nil, diag.Errorf("constant recursion uses unsupported IR operation %d", instruction.Operation)
+				return nil, diag.Errorf("constant recursion uses unsupported IR operation %d", inst.Operation)
 			}
 			if next != nil {
 				break
@@ -1036,92 +1015,10 @@ func refineLICMIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 }
 
 func replaceValueUsesIR(fn *mir.Func, oldID, newID mir.ValueID) {
-	if fn == nil || oldID == mir.NoValue || newID == mir.NoValue || oldID == newID {
-		return
-	}
-	for _, block := range fn.Blocks {
-		for _, inst := range block.Instructions {
-			for i, arg := range inst.Args {
-				if arg == oldID {
-					inst.Args[i] = newID
-				}
-			}
-			for i := range inst.PhiEdges {
-				if inst.PhiEdges[i].Value == oldID {
-					inst.PhiEdges[i].Value = newID
-				}
-			}
-			if inst.Call != nil {
-				if inst.Call.Value == oldID {
-					inst.Call.Value = newID
-				}
-				for i, arg := range inst.Call.Args {
-					if arg == oldID {
-						inst.Call.Args[i] = newID
-					}
-				}
-			}
-			if inst.Select != nil {
-				for i := range inst.Select.States {
-					if inst.Select.States[i].Chan == oldID {
-						inst.Select.States[i].Chan = newID
-					}
-					if inst.Select.States[i].Send == oldID {
-						inst.Select.States[i].Send = newID
-					}
-				}
-			}
-		}
-	}
+	mir.ReplaceValueUses(fn, oldID, newID)
 }
 
-func rebuildValueUsersIR(fn *mir.Func) {
-	if fn == nil {
-		return
-	}
-	for _, v := range fn.Values {
-		if v != nil {
-			v.Users = v.Users[:0]
-		}
-	}
-	addUser := func(id mir.ValueID, inst *mir.Inst) {
-		if id == mir.NoValue {
-			return
-		}
-		v := fn.Value(id)
-		if v == nil {
-			return
-		}
-		for _, existing := range v.Users {
-			if existing == inst {
-				return
-			}
-		}
-		v.Users = append(v.Users, inst)
-	}
-	for _, block := range fn.Blocks {
-		for _, inst := range block.Instructions {
-			for _, arg := range inst.Args {
-				addUser(arg, inst)
-			}
-			for _, edge := range inst.PhiEdges {
-				addUser(edge.Value, inst)
-			}
-			if inst.Call != nil {
-				addUser(inst.Call.Value, inst)
-				for _, arg := range inst.Call.Args {
-					addUser(arg, inst)
-				}
-			}
-			if inst.Select != nil {
-				for _, state := range inst.Select.States {
-					addUser(state.Chan, inst)
-					addUser(state.Send, inst)
-				}
-			}
-		}
-	}
-}
+func rebuildValueUsersIR(fn *mir.Func) { mir.RebuildValueUsers(fn) }
 
 // refineScalarSROAIR promotes non-escaping single-block scalar mir.OpAlloc slots
 // (whose only users are mir.OpStore and mir.OpUnOp(MUL) in the defining block)
@@ -2975,108 +2872,20 @@ func isInlineSafeScalarReturnTypeIR(typ types.Type) bool {
 }
 
 func isInlineSafeNonSliceParamTypeIR(typ types.Type) bool {
-	return isInlineSafeNonSliceParamTypeSeenIR(typ, make(map[types.Type]bool))
+	return isInlineSafeTypeSeenIR(typ, make(map[types.Type]bool), false, false, false)
 }
 
-func isInlineSafeNonSliceParamTypeSeenIR(typ types.Type, seen map[types.Type]bool) bool {
-	if typ == nil {
-		return false
-	}
-	typ = types.Unalias(typ)
-	if seen[typ] {
-		return true
-	}
-	seen[typ] = true
-	defer delete(seen, typ)
-	if named, ok := typ.(*types.Named); ok {
-		if obj := named.Obj(); obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
-			return false
-		}
-	}
-	switch u := typ.Underlying().(type) {
-	case *types.Basic:
-		info := u.Info()
-		return info&(types.IsBoolean|types.IsInteger) != 0
-	case *types.Pointer:
-		return isInlineSafeNonSliceParamTypeSeenIR(u.Elem(), seen)
-	case *types.Array:
-		return isInlineSafeNonSliceParamTypeSeenIR(u.Elem(), seen)
-	case *types.Struct:
-		for i := 0; i < u.NumFields(); i++ {
-			if !isInlineSafeNonSliceParamTypeSeenIR(u.Field(i).Type(), seen) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-// isInlineSafeReturnTypeIR allows void, scalars, slices, strings, errors, and
-// flat aggregates while rejecting raw pointers so escape rules on returned
-// pointers are never bypassed by inlining.
 func isInlineSafeReturnTypeIR(typ types.Type) bool {
-	return isInlineSafeReturnTypeSeenIR(typ, make(map[types.Type]bool), false)
+	return isInlineSafeTypeSeenIR(typ, make(map[types.Type]bool), false, true, true)
 }
 
-func isInlineSafeReturnTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStruct bool) bool {
-	if typ == nil {
-		return true
-	}
-	typ = types.Unalias(typ)
-	if seen[typ] {
-		return true
-	}
-	seen[typ] = true
-	defer delete(seen, typ)
-	if named, ok := typ.(*types.Named); ok {
-		if obj := named.Obj(); obj != nil {
-			if obj.Pkg() == nil && obj.Name() == "error" {
-				return true
-			}
-			if obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
-				return false
-			}
-		}
-	}
-	switch u := typ.Underlying().(type) {
-	case *types.Basic:
-		info := u.Info()
-		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0 || u.Kind() == types.UnsafePointer
-	case *types.Slice:
-		return isInlineSafeReturnTypeSeenIR(u.Elem(), seen, inStruct)
-	case *types.Pointer:
-		return isInlineSafeReturnTypeSeenIR(u.Elem(), seen, inStruct)
-	case *types.Array:
-		if u.Len() == 0 {
-			return true
-		}
-		return isInlineSafeReturnTypeSeenIR(u.Elem(), seen, inStruct)
-	case *types.Interface:
-		return inStruct && u.NumMethods() == 0
-	case *types.Struct:
-		for i := 0; i < u.NumFields(); i++ {
-			if !isInlineSafeReturnTypeSeenIR(u.Field(i).Type(), seen, true) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-// isInlineSafeParamTypeIR allows scalars, strings, slices, and pointers/aggregates
-// of plain user types while preserving subprogram boundaries for ruraq
-// runtime/kernel/map types, floats, maps, channels, and function values.
 func isInlineSafeParamTypeIR(typ types.Type) bool {
-	return isInlineSafeParamTypeSeenIR(typ, make(map[types.Type]bool), false)
+	return isInlineSafeTypeSeenIR(typ, make(map[types.Type]bool), false, false, true)
 }
 
-func isInlineSafeParamTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStruct bool) bool {
+func isInlineSafeTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStruct, allowNil, allowSlice bool) bool {
 	if typ == nil {
-		return false
+		return allowNil
 	}
 	typ = types.Unalias(typ)
 	if seen[typ] {
@@ -3086,7 +2895,7 @@ func isInlineSafeParamTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStr
 	defer delete(seen, typ)
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil {
-			if obj.Pkg() == nil && obj.Name() == "error" {
+			if allowSlice && obj.Pkg() == nil && obj.Name() == "error" {
 				return true
 			}
 			if obj.Pkg() != nil && obj.Pkg().Path() == "ruraq.dev" {
@@ -3097,27 +2906,71 @@ func isInlineSafeParamTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStr
 	switch u := typ.Underlying().(type) {
 	case *types.Basic:
 		info := u.Info()
-		return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0 || u.Kind() == types.UnsafePointer
+		if allowSlice {
+			return info&(types.IsBoolean|types.IsInteger|types.IsString) != 0 || u.Kind() == types.UnsafePointer
+		}
+		return info&(types.IsBoolean|types.IsInteger) != 0
 	case *types.Slice:
-		return isInlineSafeParamTypeSeenIR(u.Elem(), seen, inStruct)
+		return allowSlice && isInlineSafeTypeSeenIR(u.Elem(), seen, inStruct, allowNil, allowSlice)
 	case *types.Pointer:
-		return isInlineSafeParamTypeSeenIR(u.Elem(), seen, inStruct)
+		return isInlineSafeTypeSeenIR(u.Elem(), seen, inStruct, allowNil, allowSlice)
 	case *types.Array:
-		if u.Len() == 0 {
+		if allowSlice && u.Len() == 0 {
 			return true
 		}
-		return isInlineSafeParamTypeSeenIR(u.Elem(), seen, inStruct)
+		return isInlineSafeTypeSeenIR(u.Elem(), seen, inStruct, allowNil, allowSlice)
 	case *types.Interface:
-		return inStruct && u.NumMethods() == 0
+		return allowSlice && inStruct && u.NumMethods() == 0
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
-			if !isInlineSafeParamTypeSeenIR(u.Field(i).Type(), seen, true) {
+			if !isInlineSafeTypeSeenIR(u.Field(i).Type(), seen, true, allowNil, allowSlice) {
 				return false
 			}
 		}
 		return true
 	default:
 		return false
+	}
+}
+
+func remapInstOperandsIR(ci, oi *mir.Inst, mapVal func(mir.ValueID) mir.ValueID, blockMap map[*mir.Block]*mir.Block) {
+	if len(oi.Args) > 0 {
+		ci.Args = make([]mir.ValueID, len(oi.Args))
+		for k, a := range oi.Args {
+			ci.Args[k] = mapVal(a)
+		}
+	}
+	if len(oi.PhiEdges) > 0 {
+		ci.PhiEdges = make([]mir.PhiEdge, len(oi.PhiEdges))
+		for k, e := range oi.PhiEdges {
+			ci.PhiEdges[k] = mir.PhiEdge{Pred: blockMap[e.Pred], Value: mapVal(e.Value)}
+		}
+	}
+	if oi.Call != nil {
+		cc := *oi.Call
+		cc.Value = mapVal(oi.Call.Value)
+		if len(oi.Call.Args) > 0 {
+			cc.Args = make([]mir.ValueID, len(oi.Call.Args))
+			for k, a := range oi.Call.Args {
+				cc.Args[k] = mapVal(a)
+			}
+		}
+		ci.Call = &cc
+		syncCallArgsIR(ci)
+	}
+	if oi.Select != nil {
+		sel := &mir.SelectData{Blocking: oi.Select.Blocking, States: make([]mir.SelectState, len(oi.Select.States))}
+		for k, st := range oi.Select.States {
+			st.Chan, st.Send = mapVal(st.Chan), mapVal(st.Send)
+			sel.States[k] = st
+		}
+		ci.Select = sel
+	}
+	if len(oi.Targets) > 0 {
+		ci.Targets = make([]*mir.Block, len(oi.Targets))
+		for k, t := range oi.Targets {
+			ci.Targets[k] = blockMap[t]
+		}
 	}
 }
 
@@ -3279,67 +3132,25 @@ func inlineCallSiteIR(module *mir.Module, caller *mir.Func, callBlock *mir.Block
 				continue
 			}
 			ci := instMap[oldInst]
-			if len(oldInst.Args) > 0 {
-				ci.Args = make([]mir.ValueID, len(oldInst.Args))
-				for k, a := range oldInst.Args {
-					ci.Args[k] = mapVal(a)
-				}
-			}
-			if len(oldInst.PhiEdges) > 0 {
-				ci.PhiEdges = make([]mir.PhiEdge, len(oldInst.PhiEdges))
-				for k, e := range oldInst.PhiEdges {
-					ci.PhiEdges[k] = mir.PhiEdge{
-						Pred:  blockMap[e.Pred],
-						Value: mapVal(e.Value),
-					}
-				}
-			}
-			if oldInst.Call != nil {
-				cc := *oldInst.Call
-				cc.Value = mapVal(oldInst.Call.Value)
-				if len(oldInst.Call.Args) > 0 {
-					cc.Args = make([]mir.ValueID, len(oldInst.Call.Args))
-					for k, a := range oldInst.Call.Args {
-						cc.Args[k] = mapVal(a)
-					}
-				}
-				if cc.StaticCallee == nil && cc.StaticExt == nil && cc.Builtin == "" && !cc.IsInvoke && cc.Value != mir.NoValue {
-					if target := caller.Value(cc.Value); target != nil {
-						if target.Kind == mir.ValFunc && target.Callee != nil {
-							cc.Value = mir.NoValue
-							cc.StaticCallee = target.Callee
-							cc.StaticTargets = []*mir.Func{target.Callee}
+			remapInstOperandsIR(ci, oldInst, mapVal, blockMap)
+			if cc := ci.Call; cc != nil && cc.StaticCallee == nil && cc.StaticExt == nil && cc.Builtin == "" && !cc.IsInvoke && cc.Value != mir.NoValue {
+				if target := caller.Value(cc.Value); target != nil {
+					if target.Kind == mir.ValFunc && target.Callee != nil {
+						cc.Value = mir.NoValue
+						cc.StaticCallee = target.Callee
+						cc.StaticTargets = []*mir.Func{target.Callee}
+						cc.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+						cc.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
+						syncCallArgsIR(ci)
+					} else if target.Def != nil && target.Def.Operation == mir.OpMakeClosure && len(target.Def.Args) > 0 {
+						if fnVal := caller.Value(target.Def.Args[0]); fnVal != nil && fnVal.Kind == mir.ValFunc && fnVal.Callee != nil {
+							cc.StaticCallee = fnVal.Callee
+							cc.StaticTargets = []*mir.Func{fnVal.Callee}
 							cc.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
 							cc.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
-						} else if target.Def != nil && target.Def.Operation == mir.OpMakeClosure && len(target.Def.Args) > 0 {
-							if fnVal := caller.Value(target.Def.Args[0]); fnVal != nil && fnVal.Kind == mir.ValFunc && fnVal.Callee != nil {
-								cc.StaticCallee = fnVal.Callee
-								cc.StaticTargets = []*mir.Func{fnVal.Callee}
-								cc.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
-								cc.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
-							}
+							syncCallArgsIR(ci)
 						}
 					}
-				}
-				ci.Call = &cc
-				syncCallArgsIR(ci)
-			}
-			if oldInst.Select != nil {
-				sel := &mir.SelectData{
-					Blocking: oldInst.Select.Blocking,
-					States:   make([]mir.SelectState, len(oldInst.Select.States)),
-				}
-				for k, st := range oldInst.Select.States {
-					st.Chan = mapVal(st.Chan)
-					st.Send = mapVal(st.Send)
-					sel.States[k] = st
-				}
-				ci.Select = sel
-			}
-			if len(oldInst.Targets) > 0 {
-				ci.Targets = make([]*mir.Block, len(oldInst.Targets))
-				for k, t := range oldInst.Targets {
-					ci.Targets[k] = blockMap[t]
 				}
 			}
 		}
@@ -4399,48 +4210,7 @@ func cloneFunctionBodyIR(
 					continue
 				}
 			}
-			if len(oi.Args) > 0 {
-				ci.Args = make([]mir.ValueID, len(oi.Args))
-				for k, a := range oi.Args {
-					ci.Args[k] = mapVal(a)
-				}
-			}
-			if len(oi.PhiEdges) > 0 {
-				ci.PhiEdges = make([]mir.PhiEdge, len(oi.PhiEdges))
-				for k, e := range oi.PhiEdges {
-					ci.PhiEdges[k] = mir.PhiEdge{Pred: blockMap[e.Pred], Value: mapVal(e.Value)}
-				}
-			}
-			if oi.Call != nil {
-				cc := *oi.Call
-				cc.Value = mapVal(oi.Call.Value)
-				if len(oi.Call.Args) > 0 {
-					cc.Args = make([]mir.ValueID, len(oi.Call.Args))
-					for k, a := range oi.Call.Args {
-						cc.Args[k] = mapVal(a)
-					}
-				}
-				ci.Call = &cc
-				syncCallArgsIR(ci)
-			}
-			if oi.Select != nil {
-				sel := &mir.SelectData{
-					Blocking: oi.Select.Blocking,
-					States:   make([]mir.SelectState, len(oi.Select.States)),
-				}
-				for k, st := range oi.Select.States {
-					st.Chan = mapVal(st.Chan)
-					st.Send = mapVal(st.Send)
-					sel.States[k] = st
-				}
-				ci.Select = sel
-			}
-			if len(oi.Targets) > 0 {
-				ci.Targets = make([]*mir.Block, len(oi.Targets))
-				for k, t := range oi.Targets {
-					ci.Targets[k] = blockMap[t]
-				}
-			}
+			remapInstOperandsIR(ci, oi, mapVal, blockMap)
 		}
 		if len(ob.Successors) > 0 {
 			nb.Successors = make([]*mir.Block, len(ob.Successors))
@@ -5945,4 +5715,542 @@ func implementationError(fset *token.FileSet, pos token.Pos, message string) err
 	diagnostic.Code = code
 	diagnostic.Cause = cause
 	return diagnostic
+}
+
+const (
+	// MaxStackBytes is the Linux BPF stack limit per function frame.
+	MaxStackBytes = isa.MaxStackBytes
+	// MaxProgramInstructions is the maximum emitted instruction budget.
+	MaxProgramInstructions = 100_000
+	// MaxCallDepth is the maximum subprogram call depth accepted by the compiler.
+	MaxCallDepth = mir.MaxCallDepth
+	// MaxFunctions is the maximum number of functions in one compiled call graph.
+	MaxFunctions = mir.MaxFunctions
+)
+
+// ReentrancyClass classifies whether a compiled program's scratch storage is
+// isolated per invocation or shared across concurrent invocations.
+type ReentrancyClass uint8
+
+const (
+	ReentrancyPerInvocation ReentrancyClass = iota
+	ReentrancySharedState
+)
+
+type (
+	// FunctionBudget is the target-facing resource contract for one source function.
+	FunctionBudget = mir.FunctionBudget
+	// CallSiteIRPlan is the lowering contract for one statically resolved call.
+	CallSiteIRPlan = mir.CallSiteIRPlan
+	// CallSitePlan is the resource planner's IR call-edge contract for backend lowering.
+	CallSitePlan = mir.CallSitePlan
+	// FunctionPlan binds one function's verified IR, effects, lifetime facts, calling convention, and resource budget.
+	FunctionPlan = mir.FunctionPlan
+)
+
+// SelectResourcePlan records the planned stack and channel requirements for
+// one buffered select statement.
+type SelectResourcePlan struct {
+	Function           *mir.Func
+	CommunicationCases int
+	DistinctChannels   int
+	MinimumStackBytes  int
+}
+
+// LocalChannelInput summarizes one invocation-local channel for resource planning.
+type LocalChannelInput struct {
+	Function    *mir.Func
+	Bytes       uint64
+	Dynamic     bool
+	Minimum     int
+	Capacity    int
+	MakePos     token.Pos
+	MissingFunc bool
+}
+
+// ChannelRangeInput summarizes one closed-channel range receive for resource planning.
+type ChannelRangeInput struct {
+	Function    *mir.Func
+	Position    token.Pos
+	Capacity    int
+	MissingFunc bool
+}
+
+// ChannelSelectInput summarizes one buffered select statement for resource planning.
+type ChannelSelectInput struct {
+	Instruction        *mir.Inst
+	Function           *mir.Func
+	CommunicationCases int
+	DistinctChannels   int
+	MinimumStackBytes  int
+}
+
+// OwnershipFunctionInput carries opaque per-function ownership/arena metadata
+// and its associated proofs into resource planning.
+type OwnershipFunctionInput struct {
+	Plan            any
+	Proofs          []mir.ProofWitness
+	AllocationCount int
+}
+
+// ResourcePlanInput supplies subsystem-specific resource commitments collected
+// before module resource planning.
+type ResourcePlanInput struct {
+	GoMapStackBytes    map[*mir.Func]uint64
+	HasNilGoMapOwner   bool
+	OwnershipByFunc    map[*mir.Func]OwnershipFunctionInput
+	HasOwnership       bool
+	ArenaByFunc        map[*mir.Func]OwnershipFunctionInput
+	HasArena           bool
+	AsyncWorkItemSlots int
+	AsyncMaxCapture    int
+	AsyncHasSites      bool
+	AsyncFailureFuncs  map[*mir.Func]bool
+	LocalChannels      []LocalChannelInput
+	ChannelRanges      []ChannelRangeInput
+	HasGlobalChannels  bool
+	ChannelSelects     []ChannelSelectInput
+	ChannelSelectError error
+}
+
+// ResourcePlan holds the limits and statically known resource commitments for
+// one compilation.
+type ResourcePlan struct {
+	ProgramType         ebpf.ProgramType
+	StackLimit          int
+	InstructionLimit    int
+	FunctionLimit       int
+	CallDepthLimit      int
+	MaxCallDepth        int
+	StackPeak           int
+	InstructionEstimate int
+	MapPayloadBytes     uint64
+	MapEntries          uint64
+	LocalMapBytes       uint64
+	LocalChannelBytes   uint64
+	ObjectRefs          int
+	ScratchSlots        int
+	LockIntervals       int
+	Reentrancy          ReentrancyClass
+	AsyncWorkItemSlots  int
+	AsyncMaxCapture     int
+	Selects             map[*mir.Inst]SelectResourcePlan
+	FunctionPlans       map[*mir.Func]FunctionPlan
+	Proofs              []mir.ProofWitness
+}
+
+// PlanModuleResources resolves source-level resource obligations before code
+// generation.
+func PlanModuleResources(module *mir.Module, programType ebpf.ProgramType, input ResourcePlanInput, maps map[string]*ebpf.MapSpec) (*ResourcePlan, error) {
+	if module == nil || module.Entry == nil {
+		return nil, diag.Errorf("ruraq: resource planning requires a verified module IR")
+	}
+	plan := &ResourcePlan{
+		ProgramType: programType, StackLimit: MaxStackBytes, InstructionLimit: MaxProgramInstructions,
+		FunctionLimit: MaxFunctions, CallDepthLimit: MaxCallDepth, Reentrancy: ReentrancyPerInvocation,
+		Selects:       make(map[*mir.Inst]SelectResourcePlan),
+		FunctionPlans: make(map[*mir.Func]FunctionPlan, len(module.Functions)),
+		Proofs:        append([]mir.ProofWitness(nil), module.Proofs...),
+	}
+	if len(module.Functions) > plan.FunctionLimit {
+		return nil, diag.Errorf("ruraq: resource plan has %d functions; target limit is %d", len(module.Functions), plan.FunctionLimit)
+	}
+	if input.HasNilGoMapOwner {
+		return nil, diag.Errorf("ruraq: native Go map table owner is outside the module resource plan")
+	}
+	localMapBytesByFunction := make(map[*mir.Func]uint64)
+	for function, size := range input.GoMapStackBytes {
+		if function == nil {
+			return nil, diag.Errorf("ruraq: native Go map table owner is outside the module resource plan")
+		}
+		if size > uint64(plan.StackLimit) {
+			return nil, diag.Errorf("ruraq: native Go map tables in %s require %d stack bytes; target limit is %d", function.QualifiedName(), size, plan.StackLimit)
+		}
+		if size > math.MaxUint64-localMapBytesByFunction[function] {
+			return nil, diag.Errorf("ruraq: native Go map table reservations overflow in %s", function.QualifiedName())
+		}
+		if size > math.MaxUint64-plan.LocalMapBytes {
+			return nil, diag.Errorf("ruraq: total native Go map table reservations overflow")
+		}
+		localMapBytesByFunction[function] += size
+		plan.LocalMapBytes += size
+		if localMapBytesByFunction[function] > uint64(plan.StackLimit) {
+			return nil, diag.Errorf("ruraq: native Go map tables in %s require %d stack bytes; target limit is %d", function.QualifiedName(), localMapBytesByFunction[function], plan.StackLimit)
+		}
+	}
+	depths, depth, err := moduleCallDepths(module)
+	if err != nil {
+		return nil, err
+	}
+	if depth > plan.CallDepthLimit {
+		return nil, diag.Errorf("ruraq: resource plan call depth %d exceeds target limit %d", depth, plan.CallDepthLimit)
+	}
+	plan.MaxCallDepth = depth
+	for _, function := range module.Functions {
+		if function == nil {
+			return nil, diag.Errorf("ruraq: resource plan contains a nil function")
+		}
+		fp := FunctionPlan{
+			Function: function, Entry: function == module.Entry,
+			Effects: CloneEffectSummary(function.Effects), FunctionParameters: make(map[*mir.Value]mir.FunctionParameterPlan),
+			Budget: FunctionBudget{StackLimit: plan.StackLimit, InstructionLimit: plan.InstructionLimit, CallDepthLimit: plan.CallDepthLimit, CallDepth: depths[function]},
+		}
+		if own, ok := input.OwnershipByFunc[function]; ok && own.Plan != nil {
+			fp.Ownership, fp.Proofs = own.Plan, append(fp.Proofs, own.Proofs...)
+		}
+		if ar, ok := input.ArenaByFunc[function]; ok && ar.Plan != nil {
+			fp.Arena, fp.Proofs = ar.Plan, append(fp.Proofs, ar.Proofs...)
+		}
+		for parameter, callback := range module.FunctionParameterIR {
+			if parameter.Function == function {
+				fp.FunctionParameters[parameter] = callback
+			}
+		}
+		if escapes, ok := module.EscapeSummaries[function]; ok {
+			fp.Escapes = CloneEscapeSummary(escapes)
+		}
+		plan.FunctionPlans[function] = fp
+	}
+	for function, bytes := range localMapBytesByFunction {
+		fp, ok := plan.FunctionPlans[function]
+		if !ok {
+			return nil, diag.Errorf("ruraq: native Go map table owner %s is outside the module resource plan", function.QualifiedName())
+		}
+		fp.Budget.CommittedStackBytes = int(bytes)
+		plan.FunctionPlans[function] = fp
+	}
+	for name, spec := range maps {
+		if spec == nil || spec.ValueSize == 0 || spec.MaxEntries == 0 {
+			continue
+		}
+		payload := uint64(spec.ValueSize) * uint64(spec.MaxEntries)
+		if payload > math.MaxUint64-plan.MapPayloadBytes {
+			return nil, diag.Errorf("ruraq: resource plan map payload overflows for %q", name)
+		}
+		plan.MapPayloadBytes += payload
+		entries := uint64(spec.MaxEntries)
+		if entries > math.MaxUint64-plan.MapEntries {
+			return nil, diag.Errorf("ruraq: resource plan map entry count overflows for %q", name)
+		}
+		plan.MapEntries += entries
+	}
+	if len(maps) != 0 || input.AsyncHasSites {
+		plan.Reentrancy = ReentrancySharedState
+	}
+	plan.AsyncWorkItemSlots, plan.AsyncMaxCapture = input.AsyncWorkItemSlots, input.AsyncMaxCapture
+
+	localChannelBytesByFunction := make(map[*mir.Func]uint64)
+	for _, local := range input.LocalChannels {
+		if local.MissingFunc || local.Function == nil {
+			return nil, diag.Errorf("ruraq: resource plan found a local channel without a function owner")
+		}
+		fn := local.Function
+		if _, ok := plan.FunctionPlans[fn]; !ok {
+			return nil, diag.Errorf("ruraq: local channel owner %s is outside the module resource plan", fn.QualifiedName())
+		}
+		if local.Bytes > math.MaxUint64-localChannelBytesByFunction[fn] {
+			return nil, diag.Errorf("ruraq: local channel backing size overflows in %s", fn.QualifiedName())
+		}
+		localChannelBytesByFunction[fn] += local.Bytes
+		plan.LocalChannelBytes += local.Bytes
+		if local.Dynamic {
+			plan.Proofs = append(plan.Proofs, mir.ProofWitness{
+				Rule: mir.ProofBoundedResource, Function: fn.QualifiedName(), Position: local.MakePos,
+				Subject: "invocation-local channel capacity", Target: "invocation stack",
+				Reason: fmt.Sprintf("flow analysis proves make capacity is within %d..%d; stack backing reserves the maximum of %d elements", local.Minimum, local.Capacity, local.Capacity),
+			})
+		}
+	}
+	rangedFunctions := make(map[*mir.Func]bool)
+	for _, receive := range input.ChannelRanges {
+		if receive.MissingFunc || receive.Function == nil {
+			return nil, diag.Errorf("ruraq: resource plan found a channel range without a local channel identity")
+		}
+		fn := receive.Function
+		fp, ok := plan.FunctionPlans[fn]
+		if !ok {
+			return nil, diag.Errorf("ruraq: channel range owner %s is outside the module resource plan", fn.QualifiedName())
+		}
+		if !rangedFunctions[fn] {
+			fp.Budget.ReservedGeneralRegisters++
+			rangedFunctions[fn] = true
+		}
+		plan.FunctionPlans[fn] = fp
+		plan.Proofs = append(plan.Proofs, mir.ProofWitness{
+			Rule: mir.ProofBoundedResource, Function: fn.QualifiedName(), Position: receive.Position,
+			Subject: "closed local channel range iteration count", Target: "reserved callee-saved register",
+			Reason: fmt.Sprintf("the closed queue can yield at most %d values; a reserved verifier-visible induction register bounds the terminal receive", receive.Capacity),
+		})
+	}
+	for fn, bytes := range localChannelBytesByFunction {
+		fp, ok := plan.FunctionPlans[fn]
+		if !ok {
+			return nil, diag.Errorf("ruraq: local channel owner %s is outside the module resource plan", fn.QualifiedName())
+		}
+		if bytes > uint64(plan.StackLimit) || uint64(fp.Budget.CommittedStackBytes)+bytes > uint64(plan.StackLimit) {
+			return nil, diag.Errorf("ruraq: local map and buffered-channel storage in %s require %d stack bytes; target limit is %d", fn.QualifiedName(), uint64(fp.Budget.CommittedStackBytes)+bytes, plan.StackLimit)
+		}
+		fp.Budget.CommittedStackBytes += int(bytes)
+		plan.FunctionPlans[fn] = fp
+	}
+	if input.HasGlobalChannels {
+		plan.Reentrancy, plan.LockIntervals = ReentrancySharedState, 1
+	}
+	if input.ChannelSelectError != nil {
+		return nil, input.ChannelSelectError
+	}
+	for _, sel := range input.ChannelSelects {
+		if sel.Instruction == nil || sel.Function == nil {
+			return nil, diag.Errorf("ruraq: resource plan cannot locate channel select in module IR")
+		}
+		plan.Selects[sel.Instruction] = SelectResourcePlan{
+			Function: sel.Function, CommunicationCases: sel.CommunicationCases,
+			DistinctChannels: sel.DistinctChannels, MinimumStackBytes: sel.MinimumStackBytes,
+		}
+		plan.ScratchSlots = max(plan.ScratchSlots, (sel.MinimumStackBytes+7)/8)
+		plan.LockIntervals = max(plan.LockIntervals, sel.DistinctChannels)
+		plan.Proofs = append(plan.Proofs, mir.ProofWitness{
+			Rule: mir.ProofBoundedResource, Function: sel.Function.QualifiedName(), Position: sel.Instruction.Position,
+			Subject: "buffered select scratch",
+			Reason:  fmt.Sprintf("%d cases across %d channel maps require at least %d stack bytes", sel.CommunicationCases, sel.DistinctChannels, sel.MinimumStackBytes),
+		})
+	}
+
+	plan.ObjectRefs = countOwnedRegionReferences(module, input)
+	for _, function := range module.Functions {
+		if summary, ok := module.EscapeSummaries[function]; ok {
+			for _, fact := range EscapeFactsSorted(summary) {
+				origin := "<unknown>"
+				if fact.Origin != nil {
+					origin = fact.Origin.String()
+				}
+				plan.Proofs = append(plan.Proofs, mir.ProofWitness{
+					Rule: mir.ProofEscapeAnalysis, Function: function.QualifiedName(), Position: fact.Position,
+					Subject: fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", origin, mir.MemoryRegionOwnerName(fact.Region)),
+					Reason:  fact.Reason, Origin: fact.Origin, Target: "Go object lifetime",
+				})
+			}
+		}
+		if function == module.Entry {
+			continue
+		}
+		if function.Source == nil || function.Source.TypesSizes == nil {
+			return nil, diag.Errorf("ruraq: resource plan has no target type sizes for %s", function.QualifiedName())
+		}
+		fp := plan.FunctionPlans[function]
+		layout, err := mir.PlanSubprogramABI(function, function.Source.TypesSizes, input.AsyncFailureFuncs[function], fp.FunctionParameters, module.InterfaceParamIR)
+		if err != nil {
+			wrapped := diag.Wrap(fmt.Sprintf("ruraq: resource plan ABI for %s", function.QualifiedName()), err)
+			if function.Source.Fset != nil && function.Pos != token.NoPos {
+				return nil, wrapSourceError(function.Source.Fset, function.Pos, wrapped)
+			}
+			return nil, wrapped
+		}
+		fp.ABI, fp.HasABI = layout, true
+		kind, reason := "register", "arguments and results fit the BPF subprogram register convention"
+		if layout.Kind == mir.FrameABI {
+			kind = "typed frame"
+			reason = fmt.Sprintf("%d typed argument fields and %d result fields use compiler-owned frames", len(layout.Arguments.Fields), len(layout.Results.Fields))
+		}
+		proof := mir.ProofWitness{Rule: mir.ProofSubprogramABI, Function: function.QualifiedName(), Position: function.Pos, Subject: kind, Reason: reason}
+		plan.Proofs = append(plan.Proofs, proof)
+		fp.Proofs = append(fp.Proofs, proof)
+		plan.FunctionPlans[function] = fp
+	}
+	for _, edge := range module.CallEdges {
+		if edge == nil || edge.Caller == nil || edge.Kind == mir.CallAsynchronous || edge.Callee == nil {
+			continue
+		}
+		if edge.CallSite == nil {
+			return nil, diag.Errorf("ruraq: resource plan found a call edge without an IR call site in %s", edge.Caller.QualifiedName())
+		}
+		callerPlan, callerOK := plan.FunctionPlans[edge.Caller]
+		calleePlan, calleeOK := plan.FunctionPlans[edge.Callee]
+		if !callerOK || !calleeOK || !calleePlan.HasABI {
+			return nil, diag.Errorf("ruraq: resource plan cannot resolve ABI for call from %s to %s", edge.Caller.QualifiedName(), edge.Callee.QualifiedName())
+		}
+		callerPlan.CallSites = append(callerPlan.CallSites, CallSitePlan{
+			Kind: edge.Kind, Layout: calleePlan.ABI,
+			IR: CallSiteIRPlan{
+				Site: edge.CallSite, Callee: edge.Callee,
+				Arguments: append([]mir.ValueID(nil), edge.Arguments...), Captures: append([]mir.ValueID(nil), edge.Captures...),
+				Layout: calleePlan.ABI, FunctionParameter: edge.FunctionParameter,
+			},
+			CallSiteIR: edge.CallSite, CalleeIR: edge.Callee,
+			ArgumentsIR: append([]mir.ValueID(nil), edge.Arguments...), CapturesIR: append([]mir.ValueID(nil), edge.Captures...),
+			FunctionParameterIR: edge.FunctionParameter,
+		})
+		plan.FunctionPlans[edge.Caller] = callerPlan
+	}
+	for function, fp := range plan.FunctionPlans {
+		sort.SliceStable(fp.CallSites, func(i, j int) bool {
+			l, r := fp.CallSites[i], fp.CallSites[j]
+			if l.CallSiteIR.Position != r.CallSiteIR.Position {
+				return l.CallSiteIR.Position < r.CallSiteIR.Position
+			}
+			return l.CalleeIR.QualifiedName() < r.CalleeIR.QualifiedName()
+		})
+		for _, proof := range plan.Proofs {
+			if proof.Function == function.QualifiedName() && !containsProof(fp.Proofs, proof) {
+				fp.Proofs = append(fp.Proofs, proof)
+			}
+		}
+		plan.FunctionPlans[function] = fp
+	}
+	return plan, nil
+}
+
+// ContainsProof reports whether proofs already contains an entry matching candidate.
+func ContainsProof(proofs []mir.ProofWitness, candidate mir.ProofWitness) bool {
+	return containsProof(proofs, candidate)
+}
+
+func containsProof(proofs []mir.ProofWitness, c mir.ProofWitness) bool {
+	return slices.ContainsFunc(proofs, func(p mir.ProofWitness) bool {
+		return p.Rule == c.Rule && p.Function == c.Function && p.Position == c.Position && p.Subject == c.Subject && p.Reason == c.Reason
+	})
+}
+
+// RecordFunctionAnalysis adds range and dereference facts to the per-function resource contract.
+func (plan *ResourcePlan) RecordFunctionAnalysis(function *mir.Func, deferBytes int, proofs []mir.ProofWitness) error {
+	if plan == nil || function == nil {
+		return diag.Errorf("ruraq: missing function plan or analysis while recording proofs")
+	}
+	fp, ok := plan.FunctionPlans[function]
+	if !ok || fp.Function != function {
+		return diag.Errorf("ruraq: %s is absent from the semantic resource plan", function.QualifiedName())
+	}
+	committed := fp.Budget.CommittedStackBytes - fp.Budget.RepeatedDeferBytes + deferBytes
+	if committed > fp.Budget.StackLimit {
+		return diag.Errorf("ruraq: %s repeated defer records require %d stack bytes; target limit is %d", function.QualifiedName(), committed, fp.Budget.StackLimit)
+	}
+	fp.Budget.CommittedStackBytes, fp.Budget.RepeatedDeferBytes = committed, deferBytes
+	for _, proof := range proofs {
+		if !containsProof(fp.Proofs, proof) {
+			fp.Proofs = append(fp.Proofs, proof)
+			plan.Proofs = append(plan.Proofs, proof)
+		}
+	}
+	plan.FunctionPlans[function] = fp
+	return nil
+}
+
+func moduleCallDepths(module *mir.Module) (map[*mir.Func]int, int, error) {
+	state := make(map[*mir.Func]uint8, len(module.Functions))
+	depths := make(map[*mir.Func]int, len(module.Functions))
+	var visit func(*mir.Func) (int, error)
+	visit = func(fn *mir.Func) (int, error) {
+		if state[fn] == 1 {
+			return 0, diag.Errorf("ruraq: resource plan found recursive call cycle at %s", fn.QualifiedName())
+		}
+		if state[fn] == 2 {
+			return depths[fn], nil
+		}
+		state[fn] = 1
+		depth := 1
+		for _, edge := range fn.Calls {
+			if edge.Kind == mir.CallAsynchronous || edge.Callee == nil {
+				continue
+			}
+			childDepth, err := visit(edge.Callee)
+			if err != nil {
+				return 0, err
+			}
+			depth = max(depth, childDepth+1)
+		}
+		state[fn], depths[fn] = 2, depth
+		return depth, nil
+	}
+	maximum := 0
+	for _, fn := range module.Functions {
+		depth, err := visit(fn)
+		if err != nil {
+			return nil, 0, err
+		}
+		maximum = max(maximum, depth)
+	}
+	return depths, maximum, nil
+}
+
+// RecordFunctionUsage records measured stack and instruction usage for function
+// and validates it against the pre-codegen budget.
+func (plan *ResourcePlan) RecordFunctionUsage(function *mir.Func, stackBytes, instructionSlots int) error {
+	if plan == nil || function == nil {
+		return diag.Errorf("ruraq: missing resource plan or function during code generation")
+	}
+	if stackBytes < 0 || stackBytes > plan.StackLimit {
+		return diag.Errorf("ruraq: %s uses %d stack bytes; resource plan limit is %d", function.QualifiedName(), stackBytes, plan.StackLimit)
+	}
+	if instructionSlots < 0 || instructionSlots > plan.InstructionLimit {
+		return diag.Errorf("ruraq: %s uses %d instruction slots; resource plan limit is %d", function.QualifiedName(), instructionSlots, plan.InstructionLimit)
+	}
+	fp, ok := plan.FunctionPlans[function]
+	if !ok {
+		return diag.Errorf("ruraq: %s is absent from the resource plan", function.QualifiedName())
+	}
+	if fp.Budget.Measured {
+		return diag.Errorf("ruraq: resource usage for %s was recorded more than once", function.QualifiedName())
+	}
+	if stackBytes < fp.Budget.CommittedStackBytes {
+		return diag.Errorf("ruraq: %s emitted frame uses %d stack bytes but its resource plan reserves %d", function.QualifiedName(), stackBytes, fp.Budget.CommittedStackBytes)
+	}
+	fp.Budget.MeasuredStackBytes, fp.Budget.MeasuredInstructionCount, fp.Budget.Measured = stackBytes, instructionSlots, true
+	plan.FunctionPlans[function] = fp
+	plan.StackPeak = max(plan.StackPeak, stackBytes)
+	plan.InstructionEstimate += instructionSlots
+	return nil
+}
+
+// VerifyEmitted verifies that all planned functions have recorded usage within
+// their planned stack and instruction budgets.
+func (plan *ResourcePlan) VerifyEmitted(instructionCount int) error {
+	if plan == nil {
+		return diag.Errorf("ruraq: missing resource plan after code generation")
+	}
+	if instructionCount < 0 || instructionCount > plan.InstructionLimit {
+		return diag.Errorf("ruraq: generated program uses %d instructions; resource plan limit is %d", instructionCount, plan.InstructionLimit)
+	}
+	plan.InstructionEstimate = instructionCount
+	for fn, fp := range plan.FunctionPlans {
+		if !fp.Budget.Measured {
+			return diag.Errorf("ruraq: resource usage for %s was not recorded", fn.QualifiedName())
+		}
+		if fp.Budget.MeasuredStackBytes > fp.Budget.StackLimit {
+			return diag.Errorf("ruraq: %s measured stack use %d exceeds planned limit %d", fn.QualifiedName(), fp.Budget.MeasuredStackBytes, fp.Budget.StackLimit)
+		}
+		if fp.Budget.MeasuredInstructionCount > fp.Budget.InstructionLimit {
+			return diag.Errorf("ruraq: %s measured instruction use %d exceeds planned limit %d", fn.QualifiedName(), fp.Budget.MeasuredInstructionCount, fp.Budget.InstructionLimit)
+		}
+	}
+	return nil
+}
+
+func countOwnedRegionReferences(module *mir.Module, input ResourcePlanInput) int {
+	if input.HasOwnership || input.HasArena {
+		count := 0
+		for _, own := range input.OwnershipByFunc {
+			count += own.AllocationCount
+		}
+		for _, ar := range input.ArenaByFunc {
+			count += ar.AllocationCount
+		}
+		return count
+	}
+	owners := make(map[mir.MemoryRegion]struct{})
+	for _, fn := range module.Functions {
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				for _, refs := range [][]mir.MemoryRef{inst.Reads, inst.Writes} {
+					for _, ref := range refs {
+						for _, region := range ref.Regions {
+							if region.Kind == mir.RegionOwnedObject || region.Kind == mir.RegionArena {
+								owners[region] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return len(owners)
 }
