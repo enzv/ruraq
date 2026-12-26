@@ -62,8 +62,11 @@ func VerifyObject(obj []byte, en string, kb *btf.Spec) (*VerifyResult, error) {
 		return nil, diag.Wrap("parse ELF", err)
 	}
 	p := sp.Programs[en]
-	if p == nil || p.Type == 0 {
-		return nil, diag.Errorf("%q invalid", en)
+	if p == nil {
+		return nil, diag.Errorf("entry %q is absent from the ELF", en)
+	}
+	if p.Type == 0 {
+		return nil, diag.Errorf("entry %q has invalid program type", en)
 	}
 	rq, pt := RequirementsForProgram(p, sp.Maps), map[ebpf.ProgramType]string{1: "socket", 3: "tc", 4: "action", 27: "struct_ops"}[p.Type]
 	if pt == "" {
