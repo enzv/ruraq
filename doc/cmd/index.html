@@ -1,4 +1,4 @@
-<!doctype html><html lang=en data-ruraq-version=v0 data-ruraq-base=/><head><meta charset=UTF-8><meta name=go-import content="ruraq.dev git https://github.com/enzv/ruraq"><meta name=go-source content="ruraq.dev https://github.com/enzv/ruraq https://github.com/enzv/ruraq/tree/main{/dir} https://github.com/enzv/ruraq/blob/main{/dir}/{file}#L{line}"><meta name=viewport content="width=device-width,initial-scale=1"><meta name=theme-color content="#FFFFFF" media="(prefers-color-scheme: light)"><meta name=theme-color content="#141413" media="(prefers-color-scheme: dark)"><title>Command ruraq - ruraq - Go compiler for eBPF</title><meta name=description content="How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness."><meta property="og:url" content="https://ruraq.dev/doc/cmd/"><meta property="og:site_name" content="ruraq - Go compiler for eBPF"><meta property="og:title" content="Command ruraq"><meta property="og:description" content="How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness."><meta property="og:locale" content="en_us"><meta property="og:type" content="article"><meta property="article:section" content="doc"><meta property="article:modified_time" content="2026-12-22T12:49:35-05:00"><meta property="og:image" content="https://ruraq.dev/images/ruraq-social-preview.png"><meta name=twitter:card content="summary_large_image"><meta name=twitter:image content="https://ruraq.dev/images/ruraq-social-preview.png"><meta name=twitter:title content="Command ruraq"><meta name=twitter:description content="How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness."><link rel=icon href="/favicon.svg?v=ruraq" type=image/svg+xml><link rel=icon href="/favicon-32x32.png?v=ruraq" type=image/png sizes=32x32><link rel=icon href="/favicon.ico?v=ruraq" sizes=any><link rel=apple-touch-icon href="/apple-touch-icon.png?v=ruraq"><link rel=manifest href=/site.webmanifest><link rel=preconnect href=https://fonts.googleapis.com><link rel=preconnect href=https://fonts.gstatic.com crossorigin><link rel=stylesheet href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Roboto:wght@400;500&family=Work+Sans:ital,wght@0,600;0,700;1,700&display=swap"><link rel=stylesheet href=/css/style.9da82dd7e6930cf801dbbca942b725cc1470d6ad2a1ddc74515572b8706db20d.css></head><body><header class=site-header><div class="wrap header-inner"><a class=brand href=/ aria-label="ruraq home"><span class=brand-wordmark>ruraq</span></a><nav class=site-nav aria-label=Primary><a href=/doc/ aria-current=page>Docs</a>
+<!doctype html><html lang=en data-ruraq-version=v0 data-ruraq-base=/><head><meta charset=UTF-8><meta name=go-import content="ruraq.dev git https://github.com/enzv/ruraq"><meta name=go-source content="ruraq.dev https://github.com/enzv/ruraq https://github.com/enzv/ruraq/tree/main{/dir} https://github.com/enzv/ruraq/blob/main{/dir}/{file}#L{line}"><meta name=viewport content="width=device-width,initial-scale=1"><meta name=theme-color content="#FFFFFF" media="(prefers-color-scheme: light)"><meta name=theme-color content="#141413" media="(prefers-color-scheme: dark)"><title>Command ruraq - ruraq - Go compiler for eBPF</title><meta name=description content="How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness."><meta property="og:url" content="https://ruraq.dev/doc/cmd/"><meta property="og:site_name" content="ruraq - Go compiler for eBPF"><meta property="og:title" content="Command ruraq"><meta property="og:description" content="How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness."><meta property="og:locale" content="en_us"><meta property="og:type" content="article"><meta property="article:section" content="doc"><meta property="article:modified_time" content="2026-12-25T16:04:47-05:00"><meta property="og:image" content="https://ruraq.dev/images/ruraq-social-preview.png"><meta name=twitter:card content="summary_large_image"><meta name=twitter:image content="https://ruraq.dev/images/ruraq-social-preview.png"><meta name=twitter:title content="Command ruraq"><meta name=twitter:description content="How to compile Go packages into BPF ELF objects, inspect static metadata, verify programs against a running kernel, and check artifact freshness."><link rel=icon href="/favicon.svg?v=ruraq" type=image/svg+xml><link rel=icon href="/favicon-32x32.png?v=ruraq" type=image/png sizes=32x32><link rel=icon href="/favicon.ico?v=ruraq" sizes=any><link rel=apple-touch-icon href="/apple-touch-icon.png?v=ruraq"><link rel=manifest href=/site.webmanifest><link rel=preconnect href=https://fonts.googleapis.com><link rel=preconnect href=https://fonts.gstatic.com crossorigin><link rel=stylesheet href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Roboto:wght@400;500&family=Work+Sans:ital,wght@0,600;0,700;1,700&display=swap"><link rel=stylesheet href=/css/style.7c333140a2187aa213878f201a4b1fa6fc7038d689071ba1c5898228414a856a.css></head><body><header class=site-header><div class="wrap header-inner"><a class=brand href=/ aria-label="ruraq home"><span class=brand-wordmark>ruraq</span></a><nav class=site-nav aria-label=Primary><a href=/doc/ aria-current=page>Docs</a>
 <a href=/examples/>Examples</a>
 <a href=/tour/>Tour</a>
 <a href=https://pkg.go.dev/ruraq.dev target=_blank rel="noopener noreferrer">Package</a><div class="nav-combo version-combo"><button type=button class=nav-combo-btn id=verBtn aria-expanded=false aria-controls=verMenu aria-label="Select documentation version">
@@ -7,115 +7,95 @@
 <span>Star on GitHub</span></a></nav></div></header><div class="version-banner hidden" id=versionBanner role=status><div class="wrap version-banner-inner"><span>You are viewing documentation for <strong id=versionBannerCurrent>v0</strong>. The latest release is <strong id=versionBannerLatest></strong>.</span>
 <a class=inline-arrow-link id=versionBannerLink href=/><span>View latest</span><svg class="icon-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 10 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/></svg></a></div></div><main id=appMain><article class=article-wrap><nav class=breadcrumb aria-label=Breadcrumb><a href=/doc/>Documentation</a>
 <span class=breadcrumb-sep aria-hidden=true>></span>
-<span aria-current=page>Command ruraq</span></nav><h1 class=article-title>Command ruraq</h1><div class=article-toc><nav id=TableOfContents><ul><li><a href=#installation-and-workflow>Installation and workflow</a></li><li><a href=#usage>Usage</a></li><li><a href=#commands>Commands</a><ul><li><a href=#ruraq-build>ruraq build</a></li><li><a href=#ruraq-list>ruraq list</a></li><li><a href=#ruraq-inspect>ruraq inspect</a></li><li><a href=#ruraq-verify>ruraq verify</a></li></ul></li><li><a href=#static-analyzer-go-vet>Static analyzer (<code>go vet</code>)</a></li><li><a href=#freshness-checks-in-ci>Freshness checks in CI</a></li></ul></nav></div><div class="article-body doc-prose"><p>The <code>ruraq</code> command compiles supported Go packages into Linux BPF ELF objects,
-generates package-native <code>zbpf.go</code> bindings, inspects static ELF metadata, and
-verifies compiled programs against the running kernel. The command help blocks
-below are generated from the same <code>ruraq help</code> output as
-<a href=https://pkg.go.dev/ruraq.dev/cmd/ruraq>pkg.go.dev/ruraq.dev/cmd/ruraq</a>.</p><p>For the artifact layout, <code>//go:embed</code> path rules, determinism guarantees, and
-generated <code>zbpf.go</code> contract, see
-<a href=/ref/spec/#Packages_and_Go_interoperability>Packages, artifacts, and Go interoperability</a>.</p><h2 id=installation-and-workflow>Installation and workflow<a class=hdr-anchor href=#installation-and-workflow aria-label="Link to section">¶</a></h2><p>Install <code>ruraq</code> as a module tool and invoke it through the Go toolchain:</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>$ go get -tool ruraq.dev/cmd/ruraq@v0
-</span></span><span class=line><span class=cl>$ go tool ruraq build ./...
-</span></span><span class=line><span class=cl>$ go build ./...
-</span></span><span class=line><span class=cl>$ go test ./...
-</span></span></code></pre></div><p>Repositories that prefer <code>go generate</code> can add <code>//go:generate go tool ruraq build</code>
-to a Go source file and run <code>go generate ./...</code>. Generation is explicit:
-<code>go build</code> and <code>go test</code> never invoke <code>ruraq</code> automatically.</p><h2 id=usage>Usage<a class=hdr-anchor href=#usage aria-label="Link to section">¶</a></h2><pre><code>Usage: ruraq &lt;command&gt; [arguments]
+<span aria-current=page>Command ruraq</span></nav><h1 class=article-title>Command ruraq</h1><div class=article-toc><nav id=TableOfContents><ul><li><a href=#hdr-Usage>Usage</a></li><li><a href=#hdr-Build>Build</a></li><li><a href=#hdr-List>List</a></li><li><a href=#hdr-Inspect>Inspect</a></li><li><a href=#hdr-Verify>Verify</a></li><li><a href=#hdr-Directives>Directives</a></li><li><a href=#hdr-Maps>Maps</a></li><li><a href=#hdr-Restrictions>Restrictions</a></li><li><a href=#hdr-Standard_library>Standard library</a></li><li><a href=#hdr-BTF_and_CO_RE>BTF and CO-RE</a></li></ul></nav></div><div class="article-body doc-prose"><p>Command ruraq compiles Go packages into Linux eBPF ELF objects and package-native Go bindings.</p><h2 id=hdr-Usage>Usage<a class=hdr-anchor href=#hdr-Usage aria-label="Link to section">¶</a></h2><pre><code>Usage: ruraq &lt;command&gt; [arguments]
 
 Commands:
-    build      compile Go packages into BPF objects
-    list       list BPF entries in Go packages
-    inspect    inspect programs, maps, and metadata in a BPF object
-    verify     verify a BPF entry against the running kernel or reference BTF
+    build         compile Go packages into BPF objects
+    list          list BPF entries in Go packages
+    inspect       inspect programs, maps, and metadata in a BPF object
+    verify        verify a BPF entry against the running kernel or reference BTF
 
-Use &#34;ruraq help &lt;command&gt;&#34; for more information.</code></pre><h2 id=commands>Commands<a class=hdr-anchor href=#commands aria-label="Link to section">¶</a></h2><h3 id=ruraq-build>ruraq build<a class=hdr-anchor href=#ruraq-build aria-label="Link to section">¶</a></h3><pre><code>Usage: ruraq build [flags] [packages]
+Additional help topics:
+    directives    compiler directives (//ruraq:section, //ruraq:map, ...)
+    maps          native Go types lowered to BPF maps and kernel primitives
+    restrictions  static BPF stack, instruction, loop, and recursion limits
+    stdlib        standard library reachability and kernel lowerings
+    btf           emitted BTF metadata, CO-RE relocations, and -kernel-btf
 
-Build compiles Go packages into BPF ELF objects and generates package-native
-zbpf.go integration. BTF and supported CO-RE relocations are enabled by default.
+Use &quot;ruraq help &lt;command&gt;&quot; or &quot;ruraq help &lt;topic&gt;&quot; for more information.
+</code></pre><h2 id=hdr-Build>Build<a class=hdr-anchor href=#hdr-Build aria-label="Link to section">¶</a></h2><pre><code>ruraq build [flags] [packages]
+</code></pre><p>Build compiles Go packages into BPF ELF objects and generates package-native zbpf.go integration. BTF and supported CO-RE relocations are enabled by default.</p><p>The output option selects an ELF file or output directory. Use -split to emit one object per selected entry, or -elf-only to omit generated Go bindings. Use -check to verify that generated artifacts match the files on disk, or -a to force rebuilding packages that are already cached. Use -v to print compiled entries and enable Info logs, or -debug to enable phase logs.</p><p>Go build tags are passed with -tags. Use -entry to select an entry function, -license to set the BPF license, and -kernel-btf to provide reference BTF.</p><p>When running go vet -vettool=$(go tool -n ruraq) across large monorepos, scoping the command to datapath package subtrees (for example ./pkg/datapath/&mldr;) or persisting GOCACHE in CI avoids redundant cmd/go vet-action overhead on unrelated packages.</p><pre><code>-a	force rebuilding of packages that are already up-to-date
+-check
+	verify generated artifacts match disk without writing
+-debug string
+	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
+-elf-only
+	emit raw ELF objects only without generating zbpf.go
+-entry string
+	select an eBPF entry function
+-kernel-btf string
+	override default kernel BTF (/sys/kernel/btf/vmlinux) with a file or directory
+-license string
+	eBPF program license (default &quot;GPL&quot;)
+-log-format string
+	log format: text or json (default &quot;text&quot;)
+-o string
+	output ELF file or directory
+-split
+	emit one ELF object per selected entry
+-tags string
+	comma-separated Go build tags
+-v	enable Info logs (build also prints compiled entries and outputs)
+</code></pre><h2 id=hdr-List>List<a class=hdr-anchor href=#hdr-List aria-label="Link to section">¶</a></h2><pre><code>ruraq list [-json] [-tags list] [packages]
+</code></pre><p>List packages and their supported eBPF entry signatures. With -json, write one go list-style JSON object per package.</p><pre><code>-debug string
+	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
+-json
+	write one go list-style JSON object per package
+-log-format string
+	log format: text or json (default &quot;text&quot;)
+-tags string
+	comma-separated Go build tags
+-v	enable Info logs (build also prints compiled entries and outputs)
+</code></pre><h2 id=hdr-Inspect>Inspect<a class=hdr-anchor href=#hdr-Inspect aria-label="Link to section">¶</a></h2><pre><code>ruraq inspect [-json] object.o
+</code></pre><p>Inspect parses a BPF ELF object and reports its programs, maps, BTF digest, and static requirements. Use -json for machine-readable output.</p><pre><code>-debug string
+	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
+-json
+	write the static inspection result as JSON
+-log-format string
+	log format: text or json (default &quot;text&quot;)
+-v	enable Info logs (build also prints compiled entries and outputs)
+</code></pre><h2 id=hdr-Verify>Verify<a class=hdr-anchor href=#hdr-Verify aria-label="Link to section">¶</a></h2><pre><code>ruraq verify [-entry name] [-kernel-btf path] object.o
+</code></pre><p>Verify checks one BPF ELF entry against the running kernel (using cilium/ebpf/features and an isolated verifier load) or validates its BTF and kfunc requirements offline against a reference vmlinux.btf when -kernel-btf is set. Use -entry when the object contains more than one entry.</p><pre><code>-debug string
+	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
+-entry string
+	BPF entry to verify (optional when the object contains one entry)
+-kernel-btf string
+	validate BTF and kfunc requirements offline against a BTF file or directory containing vmlinux.btf
+-log-format string
+	log format: text or json (default &quot;text&quot;)
+-v	enable Info logs (build also prints compiled entries and outputs)
+</code></pre><h2 id=hdr-Directives>Directives<a class=hdr-anchor href=#hdr-Directives aria-label="Link to section">¶</a></h2><p>Ruraq infers most BPF metadata from Go types and signatures and recognizes five //ruraq: comment directives. Unknown directives or directives detached from a valid package-level declaration are rejected at compile time.</p><ul><li>//ruraq:section &lt;section> attaches to a non-generic package-level function with a body to select its ELF section name. Use it to disambiguate hooks that share a context type (such as cgroup/*, lwt_*, tracepoint/&lt;cat>/&lt;ev>, raw_tp/sys_enter, raw_tp/sys_exit, or kprobe/&lt;sym>) and for BTF-typed hooks including fentry/&lt;fn>, fexit/&lt;fn>, fmod_ret/&lt;fn>, lsm/&lt;hook>, freplace/&lt;fn>, and struct_ops.</li><li>//ruraq:map &lt;flags> attaches to a single named package-level var declaring a native Go map, array, or channel. Flags are a comma-separated subset of the closed allowlist {lru, percpu, queue, perf, bloom, pin}: lru and percpu apply to map[K]V, percpu applies to [N]V, queue or perf applies to channels, bloom applies to make(map[V]struct{}, N), and the orthogonal pin modifier (for example //ruraq:map pin or //ruraq:map lru, pin) emits LIBBPF_PIN_BY_NAME (PinByName) in .maps BTF so external loaders can pin and share maps by name. Map capacity always comes from Go syntax (make(&mldr;, N) or [N]T), not from //ruraq:map.</li><li>//ruraq:export [symbol] attaches to a package-level helper function to emit global BTF linkage (BTF_FUNC_GLOBAL / STB_GLOBAL) under its Go name or an explicit C symbol identifier so another program can attach via freplace/&lt;symbol>. Packages containing only //ruraq:export functions (with no hook entry) compile under ruraq build -elf-only (and -split) into .text library objects suitable for static linking with bpftool gen object.</li><li>//ruraq:kfunc &lt;symbol> attaches to a non-generic, non-variadic package-level function whose body is a canonical panic stub (panic(&ldquo;ruraq: &mldr;&rdquo;)), binding the function to an external kernel kfunc validated against reference BTF.</li><li>//ruraq:structopstable &lt;btf_type> attaches to a single package-level var holding a struct literal of struct_ops callbacks, binding the table to the named kernel BTF struct type.</li></ul><p>Example directives:</p><pre><code>//ruraq:map lru,percpu
+var sessions = make(map[uint32]uint64, 1024)
 
-The output option selects an ELF file or output directory. Use -split to emit
-one object per selected entry, or -elf-only to omit generated Go bindings.
-Use -check to verify that generated artifacts match the files on disk. Use -v to
-print compiled entries and enable Info logs, or -debug to enable phase logs.
-
-Go build tags are passed with -tags. Use -entry to select an entry function,
--license to set the BPF license, and -kernel-btf to provide reference BTF.
-
-  -check
-    	verify generated artifacts match disk without writing
-  -debug string
-    	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
-  -elf-only
-    	emit raw ELF objects only without generating zbpf.go
-  -entry string
-    	select an eBPF entry function
-  -kernel-btf string
-    	override default kernel BTF (/sys/kernel/btf/vmlinux) with a file or directory
-  -license string
-    	eBPF program license (default &#34;GPL&#34;)
-  -log-format string
-    	log format: text or json (default &#34;text&#34;)
-  -o string
-    	output ELF file or directory
-  -split
-    	emit one ELF object per selected entry
-  -tags string
-    	comma-separated Go build tags
-  -v	enable Info logs (build also prints compiled entries and outputs)</code></pre><h4 id=common-build-invocations>Common build invocations</h4><table><thead><tr><th>Invocation</th><th>Behavior</th></tr></thead><tbody><tr><td><code>ruraq build</code></td><td>Discovers all entries in <code>.</code>, compiles one grouped ELF (<code>&lt;package>.bpf.o</code>), and emits <code>zbpf.go</code>.</td></tr><tr><td><code>ruraq build -split</code></td><td>Compiles one ELF per selected entry (<code>&lt;entry>.bpf.o</code>) and emits one <code>zbpf.go</code> for the complete set.</td></tr><tr><td><code>ruraq build -entry Ingress</code></td><td>Selects one entry and emits a single grouped artifact replacing the package&rsquo;s managed set.</td></tr><tr><td><code>ruraq build -o custom.o</code></td><td>Overrides the single grouped ELF path; the generated Go filename remains <code>zbpf.go</code>.</td></tr><tr><td><code>ruraq build -split -o objects/</code></td><td>Places split entry ELFs in the embeddable subdirectory <code>objects/</code>; <code>zbpf.go</code> stays in the package root.</td></tr><tr><td><code>ruraq build ./...</code></td><td>Emits artifacts in each explicitly selected local package containing entries; skips empty unmanaged packages.</td></tr><tr><td><code>ruraq build -elf-only</code></td><td>Emits raw ELF objects only using <code>.o</code> defaults and working-directory-relative <code>-o</code>, with no <code>zbpf.go</code>.</td></tr><tr><td><code>ruraq build -elf-only -o dist/ ./...</code></td><td>Exports raw ELF objects for multiple packages into an explicit output directory.</td></tr><tr><td><code>ruraq build -check</code></td><td>Recomputes the expected managed output set and compares byte for byte with disk without writing.</td></tr><tr><td><code>ruraq build -split -check</code></td><td>Verifies freshness for a split artifact set without writing.</td></tr></tbody></table><h4 id=kernel-btf-resolution>Kernel BTF resolution</h4><p>BTF metadata and supported CO-RE relocations are enabled by default in all CLI
-build modes; verbose progress writes to <code>stderr</code> so <code>stdout</code> stays clean. When a
-reachable program requires kernel BTF (such as <code>fentry</code>, <code>fexit</code>, <code>lsm</code>,
-<code>btftracepoint</code>, <code>struct_ops</code>, or register-projected probes), <code>ruraq</code> loads
-<code>/sys/kernel/btf/vmlinux</code> lazily by default (or a module-root <code>vmlinux.btf</code> when
-present). Programs that do not require kernel BTF compile even if
-<code>/sys/kernel/btf/vmlinux</code> is absent. Pass <code>-kernel-btf</code> with a BTF/ELF file or a
-directory containing <code>vmlinux.btf</code> to override the default for cross-compilation
-or reproducible builds.</p><h4 id=command-validation-rules>Command validation rules</h4><p>Invalid flag and target combinations are rejected before writing any output:</p><ol><li><strong>Package-level scope in generated mode.</strong> Generated mode requires full Go packages, not an explicit list of <code>.go</code> files. File-list compilation requires <code>-elf-only</code>.</li><li><strong>Local package writes only.</strong> Outputs are written only inside explicitly selected local module or workspace packages. Imported dependencies, the Go module cache, and the standard library are never modified.</li><li><strong>Split output directory.</strong> <code>-split -o</code> must specify a directory path, even when only one entry matches; <code>-split -o file.o</code> is rejected.</li><li><strong>Multi-package output rules.</strong> <code>-o</code> is rejected on multi-package generated-mode invocations because each package owns its own embeddable output paths. Multi-package <code>-elf-only</code> builds require an explicit output directory (<code>-o dir/</code>).</li><li><strong>Check mode.</strong> <code>-check -elf-only</code> is rejected because raw export is not an inventory operation.</li><li><strong>Ownership protection.</strong> Raw <code>-elf-only</code> builds refuse to overwrite Go source files or any ELF currently owned by a <code>zbpf.go</code> inventory.</li><li><strong>Entry filtering.</strong> In generated mode, <code>-entry</code> replaces the package&rsquo;s managed artifact set rather than appending to a previous binding. A mistyped <code>-entry</code> fails before touching or removing any existing managed files. Single-entry exports that leave <code>zbpf.go</code> untouched use <code>-elf-only -entry -o</code>.</li></ol><h3 id=ruraq-list>ruraq list<a class=hdr-anchor href=#ruraq-list aria-label="Link to section">¶</a></h3><pre><code>Usage: ruraq list [-json] [-tags list] [packages]
-
-List packages and their supported eBPF entry signatures. With -json, write one
-go list-style JSON object per package.
-
-  -debug string
-    	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
-  -json
-    	write one go list-style JSON object per package
-  -log-format string
-    	log format: text or json (default &#34;text&#34;)
-  -tags string
-    	comma-separated Go build tags
-  -v	enable Info logs (build also prints compiled entries and outputs)</code></pre><h3 id=ruraq-inspect>ruraq inspect<a class=hdr-anchor href=#ruraq-inspect aria-label="Link to section">¶</a></h3><pre><code>Usage: ruraq inspect [-json] object.o
-
-Inspect parses a BPF ELF object and reports its programs, maps, BTF digest,
-and static requirements. Use -json for machine-readable output.
-
-  -debug string
-    	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
-  -json
-    	write the static inspection result as JSON
-  -log-format string
-    	log format: text or json (default &#34;text&#34;)
-  -v	enable Info logs (build also prints compiled entries and outputs)</code></pre><h3 id=ruraq-verify>ruraq verify<a class=hdr-anchor href=#ruraq-verify aria-label="Link to section">¶</a></h3><pre><code>Usage: ruraq verify [-entry name] [-kernel-btf path] object.o
-
-Verify checks one BPF ELF entry against the running kernel (using
-cilium/ebpf/features and an isolated verifier load) or validates its BTF and
-kfunc requirements offline against a reference vmlinux.btf when -kernel-btf is
-set. Use -entry when the object contains more than one entry.
-
-  -debug string
-    	enable Debug logs: all or load,mir,analyze,lower,regalloc,emit,verify (default: RURAQ_DEBUG)
-  -entry string
-    	BPF entry to verify (optional when the object contains one entry)
-  -kernel-btf string
-    	validate BTF and kfunc requirements offline against a BTF file or directory containing vmlinux.btf
-  -log-format string
-    	log format: text or json (default &#34;text&#34;)
-  -v	enable Info logs (build also prints compiled entries and outputs)</code></pre><h2 id=static-analyzer-go-vet>Static analyzer (<code>go vet</code>)<a class=hdr-anchor href=#static-analyzer-go-vet aria-label="Link to section">¶</a></h2><p>Run the <code>ruraq</code> static analyzer alongside standard <code>go vet</code> checks to report
-entry-point and pre-lowering safety diagnostics during development:</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>$ go vet -vettool=$(go tool -n ruraq) ./...
-</span></span></code></pre></div><h2 id=freshness-checks-in-ci>Freshness checks in CI<a class=hdr-anchor href=#freshness-checks-in-ci aria-label="Link to section">¶</a></h2><p>Because <code>go build</code> does not run <code>go generate</code> automatically, local workflows and
-CI verify that committed artifacts match current sources and reachable
-dependencies using <code>-check</code>:</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>$ go tool ruraq build -check
-</span></span><span class=line><span class=cl>$ go tool ruraq build -split -check
-</span></span></code></pre></div><p><code>-check</code> recomputes the complete managed artifact set, compares every expected
-file byte for byte against disk, and exits non-zero if any owned file is
-missing, modified, or obsolete, without writing to the workspace.</p></div></article></main><footer class=site-footer><div class=wrap><div class=footer-inner><div class=footer-identity><a class=footer-brand href=/ aria-label="ruraq home"><img class="brand-logo brand-logo--light" src=/images/brand/ruraq-horizontal-color-light.svg alt=ruraq width=118 height=44>
+//ruraq:section fexit/close_fd
+func ObserveClose(fd uint32, ret int32) int32 {
+	return 0
+}
+</code></pre><p>Read-only embedded files use standard Go //go:embed directives (placed in .rodata), exported package-level var declarations placed in .rodata preserve load-time reads for external BPF loaders (libbpf, aya, bpftool, cilium/ebpf), mutable package-level var declarations lower to .data or .bss globals, and the BPF license string is configured with the -license flag on ruraq build (default &ldquo;GPL&rdquo;) rather than a separate //ruraq: directive.</p><h2 id=hdr-Maps>Maps<a class=hdr-anchor href=#hdr-Maps aria-label="Link to section">¶</a></h2><p>Package-level Go declarations lower directly to Linux BPF ELF .maps definitions. Key and value layouts come from the Go types, capacity comes exclusively from Go syntax (make(&mldr;, N) or [N]T), and //ruraq:map selects kernel map variants when Go syntax alone is ambiguous.</p><p>Native Go map and channel lowerings:</p><ul><li>map[K]V and map[K]*V (with make(&mldr;, N)): BPF_MAP_TYPE_HASH, with optional //ruraq:map lru, percpu, or lru,percpu.</li><li>[N]T: BPF_MAP_TYPE_ARRAY, with optional //ruraq:map percpu.</li><li>make(map[netip.Prefix]V, N): BPF_MAP_TYPE_LPM_TRIE for longest-prefix-match routing lookups.</li><li>[N]net.Conn and map[K]net.Conn: BPF_MAP_TYPE_SOCKMAP and BPF_MAP_TYPE_SOCKHASH for socket redirection.</li><li>[N]net.Interface and map[uint32]net.Interface: BPF_MAP_TYPE_DEVMAP and BPF_MAP_TYPE_DEVMAP_HASH for XDP device redirection.</li><li>make(map[*ruraq.Task]V): BPF_MAP_TYPE_TASK_STORAGE for task-local storage.</li><li>chan&lt;- T: BPF_MAP_TYPE_RINGBUF for streaming events to userspace.</li><li>chan T: BPF_MAP_TYPE_QUEUE (FIFO) or BPF_MAP_TYPE_PERF_EVENT_ARRAY with //ruraq:map perf (//ruraq:map queue selects FIFO explicitly).</li><li>make([]V, 0, N): BPF_MAP_TYPE_STACK (LIFO push, pop, and peek idioms).</li><li>//ruraq:map bloom with make(map[V]struct{}, N): BPF_MAP_TYPE_BLOOM_FILTER.</li><li>//ruraq:map pin (or combined, such as //ruraq:map lru, pin): emits LIBBPF_PIN_BY_NAME in .maps BTF to pin and share named maps in /sys/fs/bpf.</li><li>[N]func(*Ctx) Ret: BPF_MAP_TYPE_PROG_ARRAY for BPF tail calls.</li><li>[N]map[K]V and map[OK]map[K]V: BPF_MAP_TYPE_ARRAY_OF_MAPS and BPF_MAP_TYPE_HASH_OF_MAPS.</li></ul><p>Explicit kernel primitives in package ruraq cover BPF map types with no direct Go language equivalent: ruraq.Arena (BPF_MAP_TYPE_ARENA), ruraq.CPUMap (BPF_MAP_TYPE_CPUMAP), and ruraq.XSKMap (BPF_MAP_TYPE_XSKMAP).</p><pre><code>var counters [4]uint64
+var routes = make(map[netip.Prefix]uint32, 256)
+var events chan&lt;- Event = make(chan Event, 4096)
+</code></pre><p>Map iteration with range and len on persistent hash maps are not supported in BPF and are rejected at compile time.</p><h2 id=hdr-Restrictions>Restrictions<a class=hdr-anchor href=#hdr-Restrictions aria-label="Link to section">¶</a></h2><p>Every compiled eBPF program must satisfy Ruraq&rsquo;s static resource and safety limits before object emission. Specific Linux kernel releases may enforce tighter runtime complexity limits in the kernel verifier.</p><p>Core compilation and execution limits:</p><ul><li>Stack frame size: 512 bytes maximum per BPF function frame. Non-escaping locals remain on the stack when they fit; larger non-reentrant locals may be promoted to a hidden per-CPU scratch map.</li><li>Program instruction budget: 100,000 emitted BPF instructions maximum per entry function (with up to 256 reachable functions per call graph).</li><li>No garbage collector or escaping heap allocation: pointers to local values cannot escape their function, and goroutines or dynamic heap allocations are rejected.</li><li>Bounded loops: loops must have static trip counts or provably bounded termination so every control-flow path satisfies the verifier.</li><li>Bounded recursion: general recursion is rejected. A pure scalar recursive component is accepted only when every entry takes one integer argument, returns one integer result, has no captures, and has a proven domain of at most 16 distinct values that each terminate within 64 recursive calls. Ruraq evaluates the finite domain at compile time and emits direct dispatch with zero recursive BPF frames.</li><li>Monotonic clocks: time.Now() and time.Since() lower to monotonic kernel timestamps without wall-clock dates or time zones.</li><li>Subprogram ABI: BPF subprogram calls accept at most 5 arguments in registers R1 through R5, with a static call depth limit of 8 frames.</li></ul><p>Static safety proofs check packet bounds, map pointer nullability, lock acquire and release intervals, and kernel object or arena lifetimes prior to ELF emission.</p><h2 id=hdr-Standard_library>Standard library<a class=hdr-anchor href=#hdr-Standard_library aria-label="Link to section">¶</a></h2><p>Ruraq does not use a package allowlist or blocklist. Standard library packages, third-party Go modules, and local packages are compiled identically by walking the SSA call graph reachable from each eBPF entry function.</p><p>Pure Go functions whose reachable operations fit within BPF limits compile directly from source. Functions without a Go SSA body (such as assembly stubs or runtime-linked symbols) are rejected unless they are explicitly recognized kernel lowerings.</p><p>Recognized standard library kernel-boundary and runtime lowerings (matched by resolved package and object identity):</p><ul><li>time: monotonic time.Now(), time.Since(), time.Duration arithmetic, and constant-duration time.AfterFunc timers.</li><li>log/slog: slog.Debug, slog.Info, slog.Warn, slog.Error, slog.LogAttrs, and slog.Group lower to a compiler-generated ring buffer filtered by the .rodata variable ruraq_slog_level.</li><li>sync/atomic and sync.Mutex: lower to BPF atomic instructions, kptr slots, and bpf_spin_lock / bpf_spin_unlock intervals.</li><li>math/rand/v2: pseudo-random generation lowered to bpf_get_prandom_u32.</li><li>net/netip: netip.Addr, netip.AddrPort, and netip.Prefix operations, including LPM trie map keys.</li><li>os.Getpid, os.Getuid, os.Getgid, and runtime.Callers: task identity and stack capture via kernel helpers.</li><li>errors.Is, hash/fnv, and io.WriteString (on *net.UDPConn): fixed-layout lowerings avoiding reflection or heap-escaping interfaces.</li></ul><p>Pure-Go packages such as math/bits, encoding/binary, crypto/sha256, strings, unicode/utf8, slices, and maps compile directly from their Go SSA bodies when their reachable operations fit within BPF limits.</p><p>When a reachable call hits an unsupported operation, Ruraq reports the source file and line of the failing operation followed by an indented call chain showing how it was called from the entry function:</p><pre><code># example.org/app
+./helper.go:12:9: unsupported operation ...
+	call chain example.org/app.Entry -&gt; example.org/app.helper
+</code></pre><h2 id=hdr-BTF_and_CO_RE>BTF and CO-RE<a class=hdr-anchor href=#hdr-BTF_and_CO_RE aria-label="Link to section">¶</a></h2><p>BTF metadata (.BTF and .BTF.ext) and CO-RE relocations are enabled by default in ruraq build. Emitted objects describe Go-derived map layouts, function prototypes, line info, and relocatable kernel field accesses so standard eBPF loaders (cilium/ebpf, libbpf, aya, bpftool) can adapt one binary across Linux kernel releases. Non-C Go type names such as generic instantiations are sanitized to canonical C BTF identifiers ([A-Za-z_][A-Za-z0-9_]*).</p><p>Portable kernel struct reads use ruraq.KernelType partial projections. Embed a blank ruraq.KernelType field tagged with the target kernel BTF struct name (struct tag btf:&ldquo;task_struct&rdquo;) and declare only the fields you read with their kernel BTF field names (for example struct tag btf:&ldquo;pid&rdquo;). Ruraq records CO-RE field relocations rather than hardcoding host offsets.</p><p>Use ruraq.FieldExists to test at load time whether a field path exists in the target kernel&rsquo;s BTF before accessing it:</p><pre><code>func inspectTask(_ *ruraq.Syscall) error {
+	if ruraq.FieldExists[TaskProjection](&quot;real_parent.tgid&quot;) {
+		// field exists on target kernel
+	}
+	return nil
+}
+</code></pre><p>For offline, reproducible, or cross-kernel builds, pass -kernel-btf with a BTF file or a directory containing vmlinux.btf:</p><pre><code>ruraq build -kernel-btf /path/to/vmlinux.btf ./...
+</code></pre><p>To validate a compiled object&rsquo;s BTF types and kfunc requirements offline against a target kernel BTF without loading into the host kernel, run:</p><pre><code>ruraq verify -kernel-btf /path/to/vmlinux.btf object.o
+</code></pre></div></article></main><footer class=site-footer><div class=wrap><div class=footer-inner><div class=footer-identity><a class=footer-brand href=/ aria-label="ruraq home"><img class="brand-logo brand-logo--light" src=/images/brand/ruraq-horizontal-color-light.svg alt=ruraq width=118 height=44>
 <img class="brand-logo brand-logo--dark" src=/images/brand/ruraq-horizontal-color-dark.svg alt=ruraq width=118 height=44>
 </a><span class=footer-version>v0</span></div><div class=footer-links><a href=/ref/spec/>Specification</a>
 <a href=/build/>Build Matrix</a>

@@ -2655,15 +2655,15 @@ table.build .case-name {
   max-width: 240px;
 }
 
-/* Examples / guides pages */
-.guide-grid {
+/* Examples pages */
+.example-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px;
   align-items: stretch;
 }
 
-.guide-grid .guide-card {
+.example-grid .example-card {
   margin-bottom: 0;
   height: 100%;
   display: flex;
@@ -2671,16 +2671,16 @@ table.build .case-name {
 }
 
 @media (max-width: 720px) {
-  .guide-grid {
+  .example-grid {
     grid-template-columns: 1fr;
   }
 }
 
-.guide-snippet {
+.example-snippet {
   margin: 18px 0;
 }
 
-.guide-snippet-header {
+.example-snippet-header {
   font-family: var(--font-code);
   font-size: 0.78rem;
   color: var(--text-muted);
@@ -2691,63 +2691,50 @@ table.build .case-name {
   padding: 5px 12px;
 }
 
-.guide-snippet .highlight,
-.guide-snippet pre {
+.example-snippet .highlight,
+.example-snippet pre {
   margin-top: 0 !important;
   border-top-left-radius: 0;
   border-top-right-radius: 0;
 }
 
-.guide-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0 0 26px;
+.example-meta {
+  margin: 0 0 28px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  gap: 6px;
 }
 
-.guide-tag {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  overflow: hidden;
-  font-family: var(--font-code);
-  font-size: 0.76rem;
-  line-height: 1;
-  background: var(--background);
+.example-meta-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  font-size: 0.85rem;
+  line-height: 1.5;
 }
 
-.guide-tag-k {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 9px 5px 10px;
-  font-weight: 600;
+.example-meta dt {
+  margin: 0;
   color: var(--text-muted);
-  background: var(--surface);
-  border-right: 1px solid var(--border);
+  font-weight: 500;
 }
 
-.guide-tag-v {
-  padding: 5px 10px 5px 9px;
+.example-meta dd {
+  margin: 0;
+  font-family: var(--font-code);
+  font-size: 0.82rem;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
-.guide-tag-maps .guide-tag-k {
-  background: var(--surface-ice);
-  color: var(--link);
-}
-
-.guide-tag-feat .guide-tag-k {
-  background: var(--amber-soft);
-  color: var(--amber-text);
-}
-
-.guide-tag-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #16A34A;
+@media (max-width: 560px) {
+  .example-meta-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
 }
 
 .viewer-code[hidden] {
@@ -2834,14 +2821,14 @@ table.build .case-name {
   align-items: stretch;
 }
 
-.home-examples-grid .guide-card {
+.home-examples-grid .example-card {
   margin-bottom: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
 }
 
-.home-examples-grid .guide-card h3 {
+.home-examples-grid .example-card h3 {
   margin: 4px 0 10px;
   font-size: 1.05rem;
 }
