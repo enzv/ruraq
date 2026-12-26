@@ -4,6 +4,8 @@
 package check
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -12,8 +14,12 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"math/bits"
+	"path/filepath"
+	"sort"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 
 	"ruraq.dev/internal/diag"
@@ -1916,42 +1922,71 @@ func newFunctionAnalysisIR(function *FunctionIR, packagePath string, sizes types
 	}
 	initial := initialFlowStateIR(function, packagePath, sizes, parameterSliceProofs, kernelParameters, interfaceParamTypes, globals)
 	initial.Shared = mir.FlowShareAll
-	inStates := make(map[*BlockIR]flowStateIR, len(function.Blocks))
-	outStates := make(map[*BlockIR]flowStateIR, len(function.Blocks))
-	updates := make(map[*BlockIR]int, len(function.Blocks))
+	blocks := function.Blocks
+	blockIdx := make(map[*BlockIR]int, len(blocks))
+	for i, b := range blocks {
+		blockIdx[b] = i
+	}
+	succs := func(i int) []int {
+		bs := blocks[i].Successors
+		out := make([]int, 0, len(bs))
+		for _, s := range bs {
+			if idx, ok := blockIdx[s]; ok {
+				out = append(out, idx)
+			}
+		}
+		return out
+	}
+	outStates := make(map[*BlockIR]flowStateIR, len(blocks))
+	edgeStates := make([]map[*BlockIR]flowStateIR, len(blocks))
+	visits := make([]uint8, len(blocks))
 	phiRanges := make(map[*InstructionIR]integerRange)
-	converged := false
-	for pass := 0; pass < maxRangeAnalysisPasses; pass++ {
-		changed := false
-		for _, block := range function.Blocks {
-			incoming, ok := incomingFlowStateIR(block, function.Blocks[0], initial, outStates, updates[block] >= 4, phiRanges)
-			if !ok {
-				continue
+	_, err := mir.SolveCFG(len(blocks), succs, 0, snapshotFlowStateIR(&initial),
+		func(dst *flowStateIR, src flowStateIR, vis uint8) bool {
+			merged := joinFlowStatesIR(*dst, src, vis >= 4)
+			if equalFlowStateIR(*dst, merged) {
+				return false
 			}
-			if old, exists := inStates[block]; exists && updates[block] >= 8 {
-				incoming = widenFlowStateIR(old, incoming)
+			*dst = snapshotFlowStateIR(&merged)
+			return true
+		},
+		func(i int, in flowStateIR, emitEdge func(to int, out flowStateIR)) error {
+			if int(visits[i]) >= maxRangeAnalysisPasses {
+				return FormatError("range and provenance analysis did not converge within %d passes; safety could not be proven", maxRangeAnalysisPasses)
 			}
-			if old, exists := inStates[block]; !exists || !equalFlowStateIR(old, incoming) {
-				inStates[block] = snapshotFlowStateIR(&incoming)
-				updates[block]++
-				changed = true
+			visits[i]++
+			block := blocks[i]
+			cur := snapshotFlowStateIR(&in)
+			if es := edgeStates[i]; len(es) > 0 {
+				populatePhiFactsIR(block, &cur, es, visits[i] >= 4, phiRanges)
 			}
-			outgoing := transferBlockIR(block, incoming, sizes, packagePath, summaries, parameterSliceProofs, interfaceParamTypes, analysis)
-			if old, exists := outStates[block]; !exists || !equalFlowStateIR(old, outgoing) {
-				outStates[block] = snapshotFlowStateIR(&outgoing)
-				changed = true
+			outgoing := transferBlockIR(block, cur, sizes, packagePath, summaries, parameterSliceProofs, interfaceParamTypes, analysis)
+			outSnap := snapshotFlowStateIR(&outgoing)
+			outStates[block] = outSnap
+			for _, succ := range block.Successors {
+				if !flowEdgeFeasibleIR(block, succ, outSnap) {
+					continue
+				}
+				to, ok := blockIdx[succ]
+				if !ok {
+					continue
+				}
+				edge := flowStateForEdgeIR(block, succ, outSnap)
+				edgeSnap := snapshotFlowStateIR(&edge)
+				if edgeStates[to] == nil {
+					edgeStates[to] = make(map[*BlockIR]flowStateIR, len(succ.Predecessors))
+				}
+				edgeStates[to][block] = edgeSnap
+				emitEdge(to, edgeSnap)
 			}
-		}
-		if !changed {
-			converged = true
-			break
-		}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
-	if !converged {
-		return nil, FormatError("range and provenance analysis did not converge within %d passes; safety could not be proven", maxRangeAnalysisPasses)
-	}
-	for _, block := range function.Blocks {
-		incoming, ok := incomingFlowStateIR(block, function.Blocks[0], initial, outStates, false, phiRanges)
+	for _, block := range blocks {
+		incoming, ok := incomingFlowStateIR(block, blocks[0], initial, outStates, false, phiRanges)
 		if !ok {
 			continue
 		}
@@ -3671,124 +3706,43 @@ func rangeOfValueIR(function *FunctionIR, id ValueID, state flowStateIR) integer
 	return fullRange(value.Type)
 }
 
-func ensureUniqueRangesIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareRanges != 0 {
-		state.Ranges = maps.Clone(state.Ranges)
-		state.Shared &^= mir.FlowShareRanges
+func cowUnique[K comparable, V any](shared *uint8, bit uint8, m *map[K]V) {
+	if *shared&bit != 0 {
+		*m = maps.Clone(*m)
+		*shared &^= bit
 	}
 }
 
-func ensureUniqueOrdersIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareOrders != 0 {
-		state.Orders = maps.Clone(state.Orders)
-		state.Shared &^= mir.FlowShareOrders
-	}
-}
-
-func ensureUniqueNonZeroIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareNonZero != 0 {
-		state.NonZero = maps.Clone(state.NonZero)
-		state.Shared &^= mir.FlowShareNonZero
-	}
-}
-
-func ensureUniquePointersIR(state *flowStateIR) {
-	if state.Shared&mir.FlowSharePointers != 0 {
-		state.Pointers = maps.Clone(state.Pointers)
-		state.Shared &^= mir.FlowSharePointers
-	}
-}
-
-func ensureUniqueNonNilIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareNonNil != 0 {
-		state.NonNil = maps.Clone(state.NonNil)
-		state.Shared &^= mir.FlowShareNonNil
-	}
-}
-
-func ensureUniqueMemoryIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareMemory != 0 {
-		state.Memory = maps.Clone(state.Memory)
-		state.Shared &^= mir.FlowShareMemory
-	}
-}
-
-func ensureUniqueNonZeroMemoryIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareNonZeroMemory != 0 {
-		state.NonZeroMemory = maps.Clone(state.NonZeroMemory)
-		state.Shared &^= mir.FlowShareNonZeroMemory
-	}
-}
-
-func ensureUniqueInvalidMemoryIR(state *flowStateIR) {
-	if state.Shared&mir.FlowShareInvalidMemory != 0 {
-		state.InvalidMemory = maps.Clone(state.InvalidMemory)
-		state.Shared &^= mir.FlowShareInvalidMemory
-	}
-}
-
-func deleteFlowRangeIR(state *flowStateIR, id ValueID) {
-	if _, exists := state.Ranges[id]; !exists {
+func cowDelete[K comparable, V any](shared *uint8, bit uint8, m *map[K]V, k K) {
+	if _, exists := (*m)[k]; !exists {
 		return
 	}
-	ensureUniqueRangesIR(state)
-	delete(state.Ranges, id)
+	cowUnique(shared, bit, m)
+	delete(*m, k)
 }
 
-func deleteFlowOrderIR(state *flowStateIR, order valueOrderIR) {
-	if _, exists := state.Orders[order]; !exists {
+func cowSetBool[K comparable](shared *uint8, bit uint8, m *map[K]bool, k K) {
+	if (*m)[k] {
 		return
 	}
-	ensureUniqueOrdersIR(state)
-	delete(state.Orders, order)
+	cowUnique(shared, bit, m)
+	if *m == nil {
+		*m = make(map[K]bool)
+	}
+	(*m)[k] = true
 }
 
-func deleteFlowNonZeroIR(state *flowStateIR, id ValueID) {
-	if _, exists := state.NonZero[id]; !exists {
-		return
-	}
-	ensureUniqueNonZeroIR(state)
-	delete(state.NonZero, id)
+func deleteFlowRangeIR(s *flowStateIR, id ValueID)         { cowDelete(&s.Shared, mir.FlowShareRanges, &s.Ranges, id) }
+func deleteFlowOrderIR(s *flowStateIR, o valueOrderIR)     { cowDelete(&s.Shared, mir.FlowShareOrders, &s.Orders, o) }
+func deleteFlowNonZeroIR(s *flowStateIR, id ValueID)       { cowDelete(&s.Shared, mir.FlowShareNonZero, &s.NonZero, id) }
+func deleteFlowPointerIR(s *flowStateIR, id ValueID)       { cowDelete(&s.Shared, mir.FlowSharePointers, &s.Pointers, id) }
+func deleteFlowNonNilIR(s *flowStateIR, id ValueID)        { cowDelete(&s.Shared, mir.FlowShareNonNil, &s.NonNil, id) }
+func deleteFlowMemoryIR(s *flowStateIR, l memoryLocationIR) { cowDelete(&s.Shared, mir.FlowShareMemory, &s.Memory, l) }
+func deleteFlowNonZeroMemoryIR(s *flowStateIR, l memoryLocationIR) {
+	cowDelete(&s.Shared, mir.FlowShareNonZeroMemory, &s.NonZeroMemory, l)
 }
-
-func deleteFlowPointerIR(state *flowStateIR, id ValueID) {
-	if _, exists := state.Pointers[id]; !exists {
-		return
-	}
-	ensureUniquePointersIR(state)
-	delete(state.Pointers, id)
-}
-
-func deleteFlowNonNilIR(state *flowStateIR, id ValueID) {
-	if _, exists := state.NonNil[id]; !exists {
-		return
-	}
-	ensureUniqueNonNilIR(state)
-	delete(state.NonNil, id)
-}
-
-func deleteFlowMemoryIR(state *flowStateIR, loc memoryLocationIR) {
-	if _, exists := state.Memory[loc]; !exists {
-		return
-	}
-	ensureUniqueMemoryIR(state)
-	delete(state.Memory, loc)
-}
-
-func deleteFlowNonZeroMemoryIR(state *flowStateIR, loc memoryLocationIR) {
-	if _, exists := state.NonZeroMemory[loc]; !exists {
-		return
-	}
-	ensureUniqueNonZeroMemoryIR(state)
-	delete(state.NonZeroMemory, loc)
-}
-
-func deleteFlowInvalidMemoryIR(state *flowStateIR, id ValueID) {
-	if _, exists := state.InvalidMemory[id]; !exists {
-		return
-	}
-	ensureUniqueInvalidMemoryIR(state)
-	delete(state.InvalidMemory, id)
+func deleteFlowInvalidMemoryIR(s *flowStateIR, id ValueID) {
+	cowDelete(&s.Shared, mir.FlowShareInvalidMemory, &s.InvalidMemory, id)
 }
 
 func setRangeIR(state *flowStateIR, value *ValueIR, valueRange integerRange) {
@@ -3803,88 +3757,43 @@ func setRangeIR(state *flowStateIR, value *ValueIR, valueRange integerRange) {
 	if existing, ok := state.Ranges[value.ID]; ok && equalRange(existing, valueRange) {
 		return
 	}
-	ensureUniqueRangesIR(state)
+	cowUnique(&state.Shared, mir.FlowShareRanges, &state.Ranges)
 	if state.Ranges == nil {
 		state.Ranges = make(map[ValueID]integerRange)
 	}
 	state.Ranges[value.ID] = valueRange
 }
 
-func setFlowOrderIR(state *flowStateIR, order valueOrderIR) {
-	if state.Orders[order] {
-		return
-	}
-	ensureUniqueOrdersIR(state)
-	if state.Orders == nil {
-		state.Orders = make(map[valueOrderIR]bool)
-	}
-	state.Orders[order] = true
+func setFlowOrderIR(s *flowStateIR, o valueOrderIR)   { cowSetBool(&s.Shared, mir.FlowShareOrders, &s.Orders, o) }
+func setFlowNonZeroIR(s *flowStateIR, id ValueID)     { cowSetBool(&s.Shared, mir.FlowShareNonZero, &s.NonZero, id) }
+func setFlowNonNilIR(s *flowStateIR, id ValueID)      { cowSetBool(&s.Shared, mir.FlowShareNonNil, &s.NonNil, id) }
+func setFlowNonZeroMemoryIR(s *flowStateIR, l memoryLocationIR) {
+	cowSetBool(&s.Shared, mir.FlowShareNonZeroMemory, &s.NonZeroMemory, l)
 }
-
-func setFlowNonZeroIR(state *flowStateIR, id ValueID) {
-	if state.NonZero[id] {
-		return
-	}
-	ensureUniqueNonZeroIR(state)
-	if state.NonZero == nil {
-		state.NonZero = make(map[ValueID]bool)
-	}
-	state.NonZero[id] = true
+func setFlowInvalidMemoryIR(s *flowStateIR, id ValueID) {
+	cowSetBool(&s.Shared, mir.FlowShareInvalidMemory, &s.InvalidMemory, id)
 }
 
 func setFlowPointerIR(state *flowStateIR, id ValueID, fact pointerFactIR) {
 	if existing, ok := state.Pointers[id]; ok && equalPointerFactIR(existing, fact) {
 		return
 	}
-	ensureUniquePointersIR(state)
+	cowUnique(&state.Shared, mir.FlowSharePointers, &state.Pointers)
 	if state.Pointers == nil {
 		state.Pointers = make(map[ValueID]pointerFactIR)
 	}
 	state.Pointers[id] = fact
 }
 
-func setFlowNonNilIR(state *flowStateIR, id ValueID) {
-	if state.NonNil[id] {
-		return
-	}
-	ensureUniqueNonNilIR(state)
-	if state.NonNil == nil {
-		state.NonNil = make(map[ValueID]bool)
-	}
-	state.NonNil[id] = true
-}
-
 func setFlowMemoryIR(state *flowStateIR, loc memoryLocationIR, r integerRange) {
 	if existing, ok := state.Memory[loc]; ok && equalRange(existing, r) {
 		return
 	}
-	ensureUniqueMemoryIR(state)
+	cowUnique(&state.Shared, mir.FlowShareMemory, &state.Memory)
 	if state.Memory == nil {
 		state.Memory = make(map[memoryLocationIR]integerRange)
 	}
 	state.Memory[loc] = r
-}
-
-func setFlowNonZeroMemoryIR(state *flowStateIR, loc memoryLocationIR) {
-	if state.NonZeroMemory[loc] {
-		return
-	}
-	ensureUniqueNonZeroMemoryIR(state)
-	if state.NonZeroMemory == nil {
-		state.NonZeroMemory = make(map[memoryLocationIR]bool)
-	}
-	state.NonZeroMemory[loc] = true
-}
-
-func setFlowInvalidMemoryIR(state *flowStateIR, id ValueID) {
-	if state.InvalidMemory[id] {
-		return
-	}
-	ensureUniqueInvalidMemoryIR(state)
-	if state.InvalidMemory == nil {
-		state.InvalidMemory = make(map[ValueID]bool)
-	}
-	state.InvalidMemory[id] = true
 }
 
 func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
@@ -3904,35 +3813,41 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 	case token.MUL:
 		return multiplyRanges(left, right, instruction.Type)
 	case token.QUO:
-		if left.Min != nil && left.Max != nil && left.Min.Sign() >= 0 && right.Min != nil && right.Max != nil && right.Min.Sign() > 0 {
-			return integerRange{
-				Min: new(big.Int).Quo(new(big.Int).Set(left.Min), right.Max),
-				Max: new(big.Int).Quo(new(big.Int).Set(left.Max), right.Min),
+		if lv, _, lok := valFromRange(left); lok && left.Min.Sign() >= 0 {
+			if rv, _, rok := valFromRange(right); rok && right.Min.Sign() > 0 {
+				return rangeFromUint(lv.UMin/rv.UMax, lv.UMax/rv.UMin)
 			}
 		}
 	case token.AND:
+		lv, _, lok := valFromRange(left)
+		rv, _, rok := valFromRange(right)
+		if lok && rok && left.Min.Sign() >= 0 && right.Min.Sign() >= 0 {
+			if res, err := lv.ALU(asm.And, rv, false); err == nil {
+				return clampRange(rangeFromUint(res.UMin, res.UMax), instruction.Type)
+			}
+		}
 		for _, operand := range instruction.Args {
-			if value := function.Value(operand); value != nil && value.IsConst() && value.Const != nil && value.Const.Kind() == constant.Int {
-				if maxValue, ok := new(big.Int).SetString(value.Const.ExactString(), 0); ok && maxValue.Sign() >= 0 {
-					return integerRange{Min: new(big.Int), Max: minBig(maxValue, fullRange(instruction.Type).Max)}
-				}
+			if c, ok := constantInt64IR(function, operand); ok && c >= 0 {
+				return clampRange(rangeFromUint(0, uint64(c)), instruction.Type)
 			}
 		}
 	case token.SHR:
-		if !isSigned(instruction.Type) && right.Min != nil && right.Min.Sign() >= 0 && right.Min.IsInt64() {
-			shift := uint(right.Min.Int64())
-			if shift == 1 && right.Max != nil && right.Max.Cmp(big.NewInt(1)) == 0 {
-				if midRange, ok := unsignedMidpointRangeIR(function, instruction, state); ok {
-					return midRange
+		if !isSigned(instruction.Type) {
+			if rv, _, rok := valFromRange(right); rok && right.Min.Sign() >= 0 && rv.UMin < 64 {
+				shift := uint(rv.UMin)
+				if shift == 1 && rv.UMax == 1 {
+					if midRange, ok := unsignedMidpointRangeIR(function, instruction, state); ok {
+						return midRange
+					}
 				}
-			}
-			full := fullRange(instruction.Type)
-			if full.Max != nil && shift < 64 {
-				upper := left.Max
-				if upper == nil || upper.Cmp(full.Max) > 0 {
-					upper = full.Max
+				_, fullMax, _, _, _, ok := scalarBounds(instruction.Type)
+				if ok {
+					upper := fullMax
+					if lv, _, lok := valFromRange(left); lok && left.Min.Sign() >= 0 && lv.UMax < upper {
+						upper = lv.UMax
+					}
+					return rangeFromUint(0, upper>>shift)
 				}
-				return integerRange{Min: new(big.Int), Max: new(big.Int).Rsh(new(big.Int).Set(upper), shift)}
 			}
 		}
 	}
@@ -3952,29 +3867,16 @@ func unsignedMidpointRangeIR(fn *FunctionIR, shr *InstructionIR, state flowState
 	}
 	aID, bID := lhs.Def.Args[0], lhs.Def.Args[1]
 	aRange, bRange := rangeOfValueIR(fn, aID, state), rangeOfValueIR(fn, bID, state)
-	if aRange.Min == nil || aRange.Max == nil || bRange.Min == nil || bRange.Max == nil {
+	av, _, aok := valFromRange(aRange)
+	bv, _, bok := valFromRange(bRange)
+	if !aok || !bok || aRange.Min.Sign() < 0 || bRange.Min.Sign() < 0 {
 		return integerRange{}, false
 	}
-	if aRange.Min.Sign() < 0 || bRange.Min.Sign() < 0 {
-		return integerRange{}, false
+	if (av.UMax < bv.UMax || strictLessDominatingIR(fn, aID, bID, shr.Block)) && bv.UMax > 0 && av.UMin <= bv.UMax-1 {
+		return rangeFromUint(av.UMin, bv.UMax-1), true
 	}
-	// Check if a < b is proven (either by range or a dominating `a < b` / `b > a` branch).
-	// When 0 <= a < b <= N, uint(a+b)>>1 lies in [a.min, b.max-1].
-	if aRange.Max.Cmp(bRange.Max) < 0 || strictLessDominatingIR(fn, aID, bID, shr.Block) {
-		if bRange.Max.Sign() > 0 {
-			maxMid := new(big.Int).Sub(new(big.Int).Set(bRange.Max), big.NewInt(1))
-			if aRange.Min.Cmp(maxMid) <= 0 {
-				return integerRange{Min: new(big.Int).Set(aRange.Min), Max: maxMid}, true
-			}
-		}
-	}
-	if bRange.Max.Cmp(aRange.Max) < 0 || strictLessDominatingIR(fn, bID, aID, shr.Block) {
-		if aRange.Max.Sign() > 0 {
-			maxMid := new(big.Int).Sub(new(big.Int).Set(aRange.Max), big.NewInt(1))
-			if bRange.Min.Cmp(maxMid) <= 0 {
-				return integerRange{Min: new(big.Int).Set(bRange.Min), Max: maxMid}, true
-			}
-		}
+	if (bv.UMax < av.UMax || strictLessDominatingIR(fn, bID, aID, shr.Block)) && av.UMax > 0 && bv.UMin <= av.UMax-1 {
+		return rangeFromUint(bv.UMin, av.UMax-1), true
 	}
 	return integerRange{}, false
 }
@@ -4349,105 +4251,20 @@ func joinFlowStatesIR(left, right flowStateIR, widen bool) flowStateIR {
 	return joined
 }
 
-func widenFlowStateIR(old, cur flowStateIR) flowStateIR {
-	widened := old
-	if widened.Shared != mir.FlowShareAll {
-		widened = cloneFlowStateIR(old)
-	}
-	for order := range widened.Orders {
-		if !cur.Orders[order] {
-			deleteFlowOrderIR(&widened, order)
-		}
-	}
-	for id := range widened.NonZero {
-		if !cur.NonZero[id] {
-			deleteFlowNonZeroIR(&widened, id)
-		}
-	}
-	for id := range old.Ranges {
-		val := old.Function.Value(id)
-		if val == nil {
-			continue
-		}
-		oldRange := rangeOfValueIR(old.Function, id, old)
-		curRange := rangeOfValueIR(cur.Function, id, cur)
-		setRangeIR(&widened, val, joinRange(oldRange, curRange, val.Type, true))
-	}
-	for id := range cur.Ranges {
-		if _, exists := old.Ranges[id]; exists {
-			continue
-		}
-		val := cur.Function.Value(id)
-		if val == nil {
-			continue
-		}
-		oldRange := rangeOfValueIR(old.Function, id, old)
-		curRange := rangeOfValueIR(cur.Function, id, cur)
-		setRangeIR(&widened, val, joinRange(oldRange, curRange, val.Type, true))
-	}
-	for id, oldPtr := range widened.Pointers {
-		curPtr, ok := cur.Pointers[id]
-		if !ok {
-			deleteFlowPointerIR(&widened, id)
-			continue
-		}
-		if merged, ok := joinPointerFactsIR(oldPtr, curPtr, true); ok {
-			setFlowPointerIR(&widened, id, merged)
-		} else {
-			deleteFlowPointerIR(&widened, id)
-		}
-	}
-	for id := range widened.NonNil {
-		if !cur.NonNil[id] {
-			deleteFlowNonNilIR(&widened, id)
-		}
-	}
-	for loc, oldMem := range widened.Memory {
-		curMem, ok := cur.Memory[loc]
-		if !ok {
-			deleteFlowMemoryIR(&widened, loc)
-			continue
-		}
-		setFlowMemoryIR(&widened, loc, joinRange(oldMem, curMem, types.Typ[types.Int64], true))
-	}
-	for loc := range widened.NonZeroMemory {
-		if !cur.NonZeroMemory[loc] {
-			deleteFlowNonZeroMemoryIR(&widened, loc)
-		}
-	}
-	for id := range cur.InvalidMemory {
-		setFlowInvalidMemoryIR(&widened, id)
-	}
-	return widened
-}
+func widenFlowStateIR(old, cur flowStateIR) flowStateIR { return joinFlowStatesIR(old, cur, true) }
 
 func cloneFlowStateIR(state flowStateIR) flowStateIR {
-	clone := flowStateIR{Function: state.Function}
-	if len(state.Ranges) > 0 {
-		clone.Ranges = maps.Clone(state.Ranges)
+	return flowStateIR{
+		Function:      state.Function,
+		Ranges:        maps.Clone(state.Ranges),
+		Orders:        maps.Clone(state.Orders),
+		NonZero:       maps.Clone(state.NonZero),
+		Pointers:      maps.Clone(state.Pointers),
+		NonNil:        maps.Clone(state.NonNil),
+		Memory:        maps.Clone(state.Memory),
+		NonZeroMemory: maps.Clone(state.NonZeroMemory),
+		InvalidMemory: maps.Clone(state.InvalidMemory),
 	}
-	if len(state.Orders) > 0 {
-		clone.Orders = maps.Clone(state.Orders)
-	}
-	if len(state.NonZero) > 0 {
-		clone.NonZero = maps.Clone(state.NonZero)
-	}
-	if len(state.Pointers) > 0 {
-		clone.Pointers = maps.Clone(state.Pointers)
-	}
-	if len(state.NonNil) > 0 {
-		clone.NonNil = maps.Clone(state.NonNil)
-	}
-	if len(state.Memory) > 0 {
-		clone.Memory = maps.Clone(state.Memory)
-	}
-	if len(state.NonZeroMemory) > 0 {
-		clone.NonZeroMemory = maps.Clone(state.NonZeroMemory)
-	}
-	if len(state.InvalidMemory) > 0 {
-		clone.InvalidMemory = maps.Clone(state.InvalidMemory)
-	}
-	return clone
 }
 
 // snapshotFlowStateIR returns a copy-on-write snapshot of state for
@@ -4483,53 +4300,14 @@ func equalPointerFactIR(p, other pointerFactIR) bool {
 }
 
 func equalFlowStateIR(left, right flowStateIR) bool {
-	if len(left.Ranges) != len(right.Ranges) || len(left.Orders) != len(right.Orders) || len(left.NonZero) != len(right.NonZero) || len(left.Pointers) != len(right.Pointers) || len(left.NonNil) != len(right.NonNil) || len(left.Memory) != len(right.Memory) || len(left.NonZeroMemory) != len(right.NonZeroMemory) || len(left.InvalidMemory) != len(right.InvalidMemory) {
-		return false
-	}
-	for id, r := range left.Ranges {
-		other, ok := right.Ranges[id]
-		if !ok || !equalRange(r, other) {
-			return false
-		}
-	}
-	for order := range left.Orders {
-		if !right.Orders[order] {
-			return false
-		}
-	}
-	for id := range left.NonZero {
-		if !right.NonZero[id] {
-			return false
-		}
-	}
-	for id, p := range left.Pointers {
-		other, ok := right.Pointers[id]
-		if !ok || !equalPointerFactIR(p, other) {
-			return false
-		}
-	}
-	for id := range left.NonNil {
-		if !right.NonNil[id] {
-			return false
-		}
-	}
-	for loc, r := range left.Memory {
-		other, ok := right.Memory[loc]
-		if !ok || !equalRange(r, other) {
-			return false
-		}
-	}
-	for loc := range left.NonZeroMemory {
-		if !right.NonZeroMemory[loc] {
-			return false
-		}
-	}
-	for id := range left.InvalidMemory {
-		if !right.InvalidMemory[id] {
-			return false
-		}
-	}
-	return true
+	return maps.EqualFunc(left.Ranges, right.Ranges, equalRange) &&
+		maps.Equal(left.Orders, right.Orders) &&
+		maps.Equal(left.NonZero, right.NonZero) &&
+		maps.EqualFunc(left.Pointers, right.Pointers, equalPointerFactIR) &&
+		maps.Equal(left.NonNil, right.NonNil) &&
+		maps.EqualFunc(left.Memory, right.Memory, equalRange) &&
+		maps.Equal(left.NonZeroMemory, right.NonZeroMemory) &&
+		maps.Equal(left.InvalidMemory, right.InvalidMemory)
 }
 
 func sameMemoryRegionIR(left, right memoryLocationIR) bool {
@@ -5775,33 +5553,122 @@ func valueUsesUnboundedStringParameterIR(value *ValueIR, valid map[*ValueIR]bool
 
 type integerRange = mir.IntegerRange
 
+func scalarBounds(typ types.Type) (uMin, uMax uint64, sMin, sMax int64, signed, ok bool) {
+	if typ == nil {
+		return 0, 0, 0, 0, false, false
+	}
+	if isBool(typ) {
+		return 0, 1, 0, 1, false, true
+	}
+	if !isInteger(typ) {
+		return 0, 0, 0, 0, false, false
+	}
+	width := scalarWidth(typ)
+	if isSigned(typ) {
+		if width >= 64 {
+			return 0, math.MaxUint64, math.MinInt64, math.MaxInt64, true, true
+		}
+		hi := int64(1)<<(width-1) - 1
+		return 0, math.MaxUint64, -hi - 1, hi, true, true
+	}
+	if width >= 64 {
+		return 0, math.MaxUint64, math.MinInt64, math.MaxInt64, false, true
+	}
+	hi := (uint64(1) << width) - 1
+	return 0, hi, 0, int64(hi), false, true
+}
+
+func valFromRange(r integerRange) (isa.Val, bool, bool) {
+	if r.Min == nil || r.Max == nil || r.Min.Cmp(r.Max) > 0 {
+		return isa.Val{}, false, false
+	}
+	if r.Min.Sign() >= 0 && r.Max.IsUint64() {
+		u0, u1 := r.Min.Uint64(), r.Max.Uint64()
+		if u1 <= math.MaxInt64 {
+			return isa.ValRange(u0, u1, int64(u0), int64(u1)), false, true
+		}
+		return isa.ValRange(u0, u1, math.MinInt64, math.MaxInt64), false, true
+	}
+	if r.Min.IsInt64() && r.Max.IsInt64() {
+		s0, s1 := r.Min.Int64(), r.Max.Int64()
+		if s1 < 0 {
+			return isa.ValRange(uint64(s0), uint64(s1), s0, s1), true, true
+		}
+		return isa.ValRange(0, math.MaxUint64, s0, s1), true, true
+	}
+	return isa.Val{}, false, false
+}
+
+func rangeFromUint(lo, hi uint64) integerRange {
+	return integerRange{Min: new(big.Int).SetUint64(lo), Max: new(big.Int).SetUint64(hi)}
+}
+
+func rangeFromInt(lo, hi int64) integerRange {
+	return integerRange{Min: big.NewInt(lo), Max: big.NewInt(hi)}
+}
+
+func rangeFromVal(v isa.Val, signed bool) integerRange {
+	if signed {
+		return rangeFromInt(v.SMin, v.SMax)
+	}
+	return rangeFromUint(v.UMin, v.UMax)
+}
+
 func isZeroRange(value integerRange) bool {
 	return value.Min != nil && value.Max != nil && value.Min.Sign() == 0 && value.Max.Sign() == 0
 }
 
 func refineIntervals(left, right integerRange, operator token.Token) (integerRange, integerRange) {
+	lv, ls, lok := valFromRange(left)
+	rv, rs, rok := valFromRange(right)
+	if lok && rok {
+		signed := ls || rs
+		// If one side is negative and the other exceeds MaxInt64, fall back to big.Int below.
+		if !(signed && (lv.UMax > math.MaxInt64 && !ls || rv.UMax > math.MaxInt64 && !rs)) {
+			var jmp asm.JumpOp
+			switch operator {
+			case token.EQL:
+				jmp = asm.JEq
+			case token.NEQ:
+				jmp = asm.JNE
+			case token.LSS:
+				if signed {
+					jmp = asm.JSLT
+				} else {
+					jmp = asm.JLT
+				}
+			case token.LEQ:
+				if signed {
+					jmp = asm.JSLE
+				} else {
+					jmp = asm.JLE
+				}
+			case token.GTR:
+				if signed {
+					jmp = asm.JSGT
+				} else {
+					jmp = asm.JGT
+				}
+			case token.GEQ:
+				if signed {
+					jmp = asm.JSGE
+				} else {
+					jmp = asm.JGE
+				}
+			}
+			if jmp != 0 {
+				nl, nr, feasible := isa.RefineBranch(jmp, false, true, lv, rv)
+				if feasible {
+					return rangeFromVal(nl, signed), rangeFromVal(nr, signed)
+				}
+				return integerRange{Min: big.NewInt(1), Max: big.NewInt(0)}, integerRange{Min: big.NewInt(1), Max: big.NewInt(0)}
+			}
+		}
+	}
 	newLeft, newRight := copyRange(left), copyRange(right)
 	switch operator {
 	case token.EQL:
-		newLeft = intersectRange(left, right)
-		newRight = intersectRange(right, left)
-	case token.NEQ:
-		if right.Min != nil && right.Max != nil && right.Min.Cmp(right.Max) == 0 &&
-			newLeft.Min != nil && newLeft.Max != nil && newLeft.Min.Cmp(newLeft.Max) < 0 {
-			if newLeft.Min.Cmp(right.Min) == 0 {
-				newLeft.Min = new(big.Int).Add(newLeft.Min, big.NewInt(1))
-			} else if newLeft.Max.Cmp(right.Max) == 0 {
-				newLeft.Max = new(big.Int).Sub(newLeft.Max, big.NewInt(1))
-			}
-		}
-		if left.Min != nil && left.Max != nil && left.Min.Cmp(left.Max) == 0 &&
-			newRight.Min != nil && newRight.Max != nil && newRight.Min.Cmp(newRight.Max) < 0 {
-			if newRight.Min.Cmp(left.Min) == 0 {
-				newRight.Min = new(big.Int).Add(newRight.Min, big.NewInt(1))
-			} else if newRight.Max.Cmp(left.Max) == 0 {
-				newRight.Max = new(big.Int).Sub(newRight.Max, big.NewInt(1))
-			}
-		}
+		return intersectRange(left, right), intersectRange(right, left)
 	case token.LSS:
 		newLeft.Max = minBig(newLeft.Max, new(big.Int).Sub(right.Max, big.NewInt(1)))
 		newRight.Min = maxBig(newRight.Min, new(big.Int).Add(left.Min, big.NewInt(1)))
@@ -5853,16 +5720,14 @@ func reverseComparison(operator token.Token) token.Token {
 }
 
 func fullRange(typ types.Type) integerRange {
-	if isBool(typ) {
-		return integerRange{Min: new(big.Int), Max: big.NewInt(1)}
+	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
+	if !ok {
+		return rangeFromUint(0, math.MaxUint64)
 	}
-	width := scalarWidth(typ)
-	if isSigned(typ) {
-		limit := new(big.Int).Lsh(big.NewInt(1), uint(width-1))
-		return integerRange{Min: new(big.Int).Neg(limit), Max: new(big.Int).Sub(limit, big.NewInt(1))}
+	if signed {
+		return rangeFromInt(s0, s1)
 	}
-	max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(width)), big.NewInt(1))
-	return integerRange{Min: new(big.Int), Max: max}
+	return rangeFromUint(u0, u1)
 }
 
 func exactRange(value *big.Int) integerRange {
@@ -5877,6 +5742,25 @@ func copyRange(value integerRange) integerRange {
 }
 
 func clampRange(valueRange integerRange, typ types.Type) integerRange {
+	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
+	if ok {
+		if v, vs, vok := valFromRange(valueRange); vok {
+			if signed && vs {
+				lo, hi := max(v.SMin, s0), min(v.SMax, s1)
+				if lo > hi {
+					return rangeFromInt(s0, s1)
+				}
+				return rangeFromInt(lo, hi)
+			}
+			if !signed && !vs {
+				lo, hi := max(v.UMin, u0), min(v.UMax, u1)
+				if lo > hi {
+					return rangeFromUint(u0, u1)
+				}
+				return rangeFromUint(lo, hi)
+			}
+		}
+	}
 	bounds := fullRange(typ)
 	clamped := integerRange{Min: maxBig(valueRange.Min, bounds.Min), Max: minBig(valueRange.Max, bounds.Max)}
 	if clamped.Min.Cmp(clamped.Max) > 0 {
@@ -5886,6 +5770,35 @@ func clampRange(valueRange integerRange, typ types.Type) integerRange {
 }
 
 func joinRange(left, right integerRange, typ types.Type, widen bool) integerRange {
+	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
+	if ok {
+		lv, ls, lok := valFromRange(left)
+		rv, rs, rok := valFromRange(right)
+		if lok && rok && !(signed && (!ls && lv.UMax > math.MaxInt64 || !rs && rv.UMax > math.MaxInt64)) && !(!signed && (ls || rs)) {
+			if signed {
+				lo, hi := min(lv.SMin, rv.SMin), max(lv.SMax, rv.SMax)
+				if widen {
+					if lo < lv.SMin {
+						lo = s0
+					}
+					if hi > lv.SMax {
+						hi = s1
+					}
+				}
+				return clampRange(rangeFromInt(lo, hi), typ)
+			}
+			lo, hi := min(lv.UMin, rv.UMin), max(lv.UMax, rv.UMax)
+			if widen {
+				if lo < lv.UMin {
+					lo = u0
+				}
+				if hi > lv.UMax {
+					hi = u1
+				}
+			}
+			return clampRange(rangeFromUint(lo, hi), typ)
+		}
+	}
 	joined := integerRange{Min: minBig(left.Min, right.Min), Max: maxBig(left.Max, right.Max)}
 	if widen {
 		bounds := fullRange(typ)
@@ -5903,17 +5816,120 @@ func intersectRange(left, right integerRange) integerRange {
 	return integerRange{Min: maxBig(left.Min, right.Min), Max: minBig(left.Max, right.Max)}
 }
 
+func addInt64Checked(a, b int64) (int64, bool) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, false
+	}
+	return sum, true
+}
+
+func subInt64Checked(a, b int64) (int64, bool) {
+	diff := a - b
+	if (b > 0 && diff > a) || (b < 0 && diff < a) {
+		return 0, false
+	}
+	return diff, true
+}
+
+func mulInt64Checked(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a == math.MinInt64 && b == -1 || b == math.MinInt64 && a == -1 {
+		return 0, false
+	}
+	prod := a * b
+	if prod/b != a {
+		return 0, false
+	}
+	return prod, true
+}
+
 func addRanges(left, right integerRange, typ types.Type) integerRange {
-	result := integerRange{Min: new(big.Int).Add(left.Min, right.Min), Max: new(big.Int).Add(left.Max, right.Max)}
-	return checkedRange(result, typ)
+	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
+	if ok {
+		lv, ls, lok := valFromRange(left)
+		rv, rs, rok := valFromRange(right)
+		if lok && rok {
+			if signed && !(lv.UMax > math.MaxInt64 && !ls) && !(rv.UMax > math.MaxInt64 && !rs) {
+				lo, ok1 := addInt64Checked(lv.SMin, rv.SMin)
+				hi, ok2 := addInt64Checked(lv.SMax, rv.SMax)
+				if ok1 && ok2 && lo >= s0 && hi <= s1 {
+					return rangeFromInt(lo, hi)
+				}
+				return rangeFromInt(s0, s1)
+			}
+			if !signed && !ls && !rs {
+				lo, c1 := bits.Add64(lv.UMin, rv.UMin, 0)
+				hi, c2 := bits.Add64(lv.UMax, rv.UMax, 0)
+				if c1 == 0 && c2 == 0 && lo >= u0 && hi <= u1 {
+					return rangeFromUint(lo, hi)
+				}
+				return rangeFromUint(u0, u1)
+			}
+		}
+	}
+	return checkedRange(integerRange{Min: new(big.Int).Add(left.Min, right.Min), Max: new(big.Int).Add(left.Max, right.Max)}, typ)
 }
 
 func subtractRanges(left, right integerRange, typ types.Type) integerRange {
-	result := integerRange{Min: new(big.Int).Sub(left.Min, right.Max), Max: new(big.Int).Sub(left.Max, right.Min)}
-	return checkedRange(result, typ)
+	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
+	if ok {
+		lv, ls, lok := valFromRange(left)
+		rv, rs, rok := valFromRange(right)
+		if lok && rok {
+			if signed && !(lv.UMax > math.MaxInt64 && !ls) && !(rv.UMax > math.MaxInt64 && !rs) {
+				lo, ok1 := subInt64Checked(lv.SMin, rv.SMax)
+				hi, ok2 := subInt64Checked(lv.SMax, rv.SMin)
+				if ok1 && ok2 && lo >= s0 && hi <= s1 {
+					return rangeFromInt(lo, hi)
+				}
+				return rangeFromInt(s0, s1)
+			}
+			if !signed && !ls && !rs {
+				lo, b1 := bits.Sub64(lv.UMin, rv.UMax, 0)
+				hi, b2 := bits.Sub64(lv.UMax, rv.UMin, 0)
+				if b1 == 0 && b2 == 0 && lo >= u0 && hi <= u1 {
+					return rangeFromUint(lo, hi)
+				}
+				return rangeFromUint(u0, u1)
+			}
+		}
+	}
+	return checkedRange(integerRange{Min: new(big.Int).Sub(left.Min, right.Max), Max: new(big.Int).Sub(left.Max, right.Min)}, typ)
 }
 
 func multiplyRanges(left, right integerRange, typ types.Type) integerRange {
+	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
+	if ok {
+		lv, ls, lok := valFromRange(left)
+		rv, rs, rok := valFromRange(right)
+		if lok && rok {
+			if !signed && !ls && !rs {
+				hi1, lo := bits.Mul64(lv.UMin, rv.UMin)
+				hi2, hi := bits.Mul64(lv.UMax, rv.UMax)
+				if hi1 == 0 && hi2 == 0 && lo >= u0 && hi <= u1 {
+					return rangeFromUint(lo, hi)
+				}
+				return rangeFromUint(u0, u1)
+			}
+			if signed && !(lv.UMax > math.MaxInt64 && !ls) && !(rv.UMax > math.MaxInt64 && !rs) {
+				p0, ok0 := mulInt64Checked(lv.SMin, rv.SMin)
+				p1, ok1 := mulInt64Checked(lv.SMin, rv.SMax)
+				p2, ok2 := mulInt64Checked(lv.SMax, rv.SMin)
+				p3, ok3 := mulInt64Checked(lv.SMax, rv.SMax)
+				if ok0 && ok1 && ok2 && ok3 {
+					lo := min(min(p0, p1), min(p2, p3))
+					hi := max(max(p0, p1), max(p2, p3))
+					if lo >= s0 && hi <= s1 {
+						return rangeFromInt(lo, hi)
+					}
+				}
+				return rangeFromInt(s0, s1)
+			}
+		}
+	}
 	products := []*big.Int{
 		new(big.Int).Mul(left.Min, right.Min),
 		new(big.Int).Mul(left.Min, right.Max),
@@ -5928,6 +5944,13 @@ func multiplyRanges(left, right integerRange, typ types.Type) integerRange {
 }
 
 func multiplyRange(value integerRange, factor int64) integerRange {
+	if v, signed, ok := valFromRange(value); ok && (signed || v.UMax <= math.MaxInt64) {
+		lo, ok1 := mulInt64Checked(v.SMin, factor)
+		hi, ok2 := mulInt64Checked(v.SMax, factor)
+		if ok1 && ok2 {
+			return rangeFromInt(min(lo, hi), max(lo, hi))
+		}
+	}
 	return integerRange{
 		Min: new(big.Int).Mul(value.Min, big.NewInt(factor)),
 		Max: new(big.Int).Mul(value.Max, big.NewInt(factor)),
@@ -5935,10 +5958,26 @@ func multiplyRange(value integerRange, factor int64) integerRange {
 }
 
 func addExactOffset(value integerRange, offset int64) integerRange {
+	if v, signed, ok := valFromRange(value); ok && (signed || v.UMax <= math.MaxInt64) {
+		lo, ok1 := addInt64Checked(v.SMin, offset)
+		hi, ok2 := addInt64Checked(v.SMax, offset)
+		if ok1 && ok2 {
+			return rangeFromInt(lo, hi)
+		}
+	}
 	return integerRange{Min: new(big.Int).Add(value.Min, big.NewInt(offset)), Max: new(big.Int).Add(value.Max, big.NewInt(offset))}
 }
 
 func addExactRanges(left, right integerRange) integerRange {
+	lv, ls, lok := valFromRange(left)
+	rv, rs, rok := valFromRange(right)
+	if lok && rok && (ls || lv.UMax <= math.MaxInt64) && (rs || rv.UMax <= math.MaxInt64) {
+		lo, ok1 := addInt64Checked(lv.SMin, rv.SMin)
+		hi, ok2 := addInt64Checked(lv.SMax, rv.SMax)
+		if ok1 && ok2 {
+			return rangeFromInt(lo, hi)
+		}
+	}
 	return integerRange{Min: new(big.Int).Add(left.Min, right.Min), Max: new(big.Int).Add(left.Max, right.Max)}
 }
 
@@ -5951,10 +5990,28 @@ func checkedRange(value integerRange, typ types.Type) integerRange {
 }
 
 func convertRange(valueRange integerRange, destination types.Type) integerRange {
-	if valueRange.Min.Cmp(fullRange(destination).Min) >= 0 && valueRange.Max.Cmp(fullRange(destination).Max) <= 0 {
+	u0, u1, s0, s1, signed, ok := scalarBounds(destination)
+	if ok {
+		if v, vs, vok := valFromRange(valueRange); vok {
+			if signed && (vs || v.UMax <= math.MaxInt64) {
+				if v.SMin >= s0 && v.SMax <= s1 {
+					return copyRange(valueRange)
+				}
+				return rangeFromInt(s0, s1)
+			}
+			if !signed && !vs {
+				if v.UMin >= u0 && v.UMax <= u1 {
+					return copyRange(valueRange)
+				}
+				return rangeFromUint(u0, u1)
+			}
+		}
+	}
+	bounds := fullRange(destination)
+	if valueRange.Min.Cmp(bounds.Min) >= 0 && valueRange.Max.Cmp(bounds.Max) <= 0 {
 		return valueRange
 	}
-	return fullRange(destination)
+	return bounds
 }
 
 func minBig(left, right *big.Int) *big.Int {
@@ -6666,4 +6723,1270 @@ func InvalidatePointerMemoryIR(state *flowStateIR, pointer pointerFactIR) {
 }
 func InvalidateMapPointersForCallIR(state *flowStateIR, call *CallCommonIR, packagePath string, summaries map[*FunctionIR]EffectSummary) {
 	invalidateMapPointersForCallIR(state, call, packagePath, summaries)
+}
+
+// PopulateFlowFacts populates dense Values, NonEscaping, and BeforePkt tables
+// on plan.Facts using mir.ValFlowState when plan.Facts != nil.
+func PopulateFlowFacts(plan *mir.FunctionPlan, analysis *functionAnalysis, module *ModuleIR) {
+	if plan == nil || plan.Facts == nil || plan.Function == nil {
+		return
+	}
+	fn := plan.Function
+	facts := plan.Facts
+	var valState mir.ValFlowState
+	if analysis != nil {
+		for _, block := range fn.Blocks {
+			for _, inst := range block.Instructions {
+				if inst == nil {
+					continue
+				}
+				state, ok := analysis.StateBeforeIR[inst]
+				if !ok {
+					continue
+				}
+				for id, r := range state.Ranges {
+					if v, _, vok := valFromRange(r); vok {
+						prev := valState.Get(id)
+						if prev == (isa.Val{}) {
+							valState.Set(id, v)
+						} else if joined, ch := prev.Join(v, false); ch {
+							valState.Set(id, joined)
+						}
+					}
+				}
+				if inst.Index >= 0 && int(inst.Index) < len(facts.BeforePkt) {
+					if g, ok := analysis.PacketGuardsIR[inst]; ok && int32(g.Size) > facts.BeforePkt[inst.Index] {
+						facts.BeforePkt[inst.Index] = int32(g.Size)
+					}
+				}
+			}
+		}
+	}
+	for id := range len(facts.Values) {
+		vid := ValueID(id)
+		if v := valState.Get(vid); v != (isa.Val{}) {
+			facts.Values[id] = v
+		} else if val := fn.Value(vid); val != nil && val.IsConst() {
+			if c, ok := constantInt64IR(fn, vid); ok {
+				facts.Values[id] = isa.ValConst(uint64(c))
+			}
+		}
+	}
+	if module != nil {
+		for _, block := range fn.Blocks {
+			for _, inst := range block.Instructions {
+				if inst == nil || (inst.Operation != mir.OpAlloc && inst.Operation != mir.OpMakeSlice) {
+					continue
+				}
+				if int(inst.ID) < len(facts.NonEscaping) && PointerDoesNotEscapeIR(module, fn, inst) {
+					facts.NonEscaping[inst.ID] = true
+				}
+			}
+		}
+	}
+}
+
+const (
+	// LargeLocalStackThreshold is the single-allocation size threshold above which locals are promoted.
+	LargeLocalStackThreshold = 512
+	largeLocalStackThreshold = LargeLocalStackThreshold
+	// ScratchFrameBudget is the total local stack budget above which aggregates are promoted when maps are disabled.
+	ScratchFrameBudget        = 480
+	scratchFrameBudget        = ScratchFrameBudget
+	scratchLocalStackBudget   = 256
+	scratchPromoteThreshold   = 128
+	scratchSmallAllocMinBytes = 64
+	scratchTinyAllocMinBytes  = 16
+	// MaxScratchpadValueSize is the maximum per-CPU scratchpad value size in bytes.
+	MaxScratchpadValueSize = mir.MaxScratchpadValueSize
+	maxScratchpadValueSize = MaxScratchpadValueSize
+)
+
+// EscapeHooks supplies package-specific type and intrinsic classifiers used by
+// escape analysis and scratchpad planning until those classifiers migrate to check.
+type EscapeHooks struct {
+	StaticSequenceLength         func(fn *mir.Func, val *mir.Value, builtin string) (int64, bool)
+	IsMemoryType                 func(typ types.Type) bool
+	IsScratchpadSliceElementType func(typ types.Type) bool
+	IsScalar                     func(typ types.Type) bool
+	IsChannelType                func(typ types.Type) bool
+	IsNonRetainingCall           func(module *mir.Module, fn *mir.Func, inst *mir.Inst) bool
+	IsNonRetainingExternal       func(ext *mir.ExternalFunc, packagePath string) bool
+}
+
+// ScratchpadLocal describes one local allocation placed inside a per-CPU
+// scratchpad map value.
+type ScratchpadLocal = mir.ScratchpadLocal
+
+// ScratchpadFunction describes the per-CPU scratchpad map backing promoted
+// locals for one function.
+type ScratchpadFunction = mir.ScratchpadFunction
+
+// ScratchpadCompilation maps compiled functions to their planned per-CPU
+// scratchpad layouts.
+type ScratchpadCompilation = mir.ScratchpadCompilation
+
+// AffineUpperBoundIR computes a conservative static upper bound for a
+// non-negative integer capacity expression used in mir.OpMakeSlice.
+func AffineUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, _ EscapeHooks) (int64, bool) {
+	return affineUpperBoundIR(fn, id, seen)
+}
+
+type affineBoundResult struct {
+	bound int64
+	ok    bool
+}
+
+func affineUpperBoundIR(fn *mir.Func, id mir.ValueID, _ map[mir.ValueID]bool) (int64, bool) {
+	if fn == nil || id == mir.NoValue {
+		return 0, false
+	}
+	res := mir.EvalValue(fn, id, affineBoundResult{}, func(v *mir.Value, rec func(mir.ValueID) affineBoundResult) affineBoundResult {
+		if c, ok := mir.ConstantInt64(fn, v.ID); ok {
+			return affineBoundResult{bound: c, ok: c >= 0}
+		}
+		if v.Def == nil {
+			return affineBoundResult{}
+		}
+		inst := v.Def
+		switch inst.Operation {
+		case mir.OpConvert, mir.OpChangeType:
+			if len(inst.Args) == 1 {
+				return rec(inst.Args[0])
+			}
+		case mir.OpCall:
+			if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") && len(inst.Call.Args) == 1 {
+				if n, ok := staticSequenceLengthIR(fn, fn.Value(inst.Call.Args[0]), inst.Call.Builtin); ok && n >= 0 {
+					return affineBoundResult{bound: n, ok: true}
+				}
+				if arg := fn.Value(inst.Call.Args[0]); arg != nil && arg.Def != nil && arg.Def.Operation == mir.OpConvert && len(arg.Def.Args) == 1 {
+					if n, ok := staticSequenceLengthIR(fn, fn.Value(arg.Def.Args[0]), "len"); ok && n >= 0 {
+						return affineBoundResult{bound: n, ok: true}
+					}
+				}
+			}
+		case mir.OpBinOp:
+			if len(inst.Args) != 2 {
+				return affineBoundResult{}
+			}
+			l, r := rec(inst.Args[0]), rec(inst.Args[1])
+			if !l.ok || !r.ok {
+				return affineBoundResult{}
+			}
+			switch inst.Token {
+			case token.ADD:
+				if l.bound <= maxScratchpadValueSize-r.bound {
+					return affineBoundResult{bound: l.bound + r.bound, ok: true}
+				}
+			case token.SUB:
+				if l.bound >= 0 {
+					return affineBoundResult{bound: l.bound, ok: true}
+				}
+			case token.MUL:
+				if l.bound == 0 || r.bound == 0 {
+					return affineBoundResult{bound: 0, ok: true}
+				}
+				if l.bound <= maxScratchpadValueSize/r.bound {
+					return affineBoundResult{bound: l.bound * r.bound, ok: true}
+				}
+			case token.QUO:
+				if c, ok := mir.ConstantInt64(fn, inst.Args[1]); ok && c > 0 {
+					return affineBoundResult{bound: l.bound / c, ok: true}
+				}
+			case token.SHL:
+				if c, ok := mir.ConstantInt64(fn, inst.Args[1]); ok && c >= 0 && c < 20 && l.bound <= maxScratchpadValueSize>>uint(c) {
+					return affineBoundResult{bound: l.bound << uint(c), ok: true}
+				}
+			case token.SHR:
+				if c, ok := mir.ConstantInt64(fn, inst.Args[1]); ok && c >= 0 && c < 63 {
+					return affineBoundResult{bound: l.bound >> uint(c), ok: true}
+				}
+			}
+		}
+		return affineBoundResult{}
+	})
+	return res.bound, res.ok
+}
+
+func allocHasDynamicLowSubsliceIR(module *mir.Module, fn *mir.Func, alloc *mir.Inst) bool {
+	if fn == nil || alloc == nil || alloc.ID == mir.NoValue {
+		return false
+	}
+	isRoot := module != nil && module.Entry != nil && fn.PkgPath == module.Entry.PkgPath
+	fnDir := ""
+	if isRoot && fn.Source != nil && fn.Source.Fset != nil && fn.Pos.IsValid() {
+		if f := fn.Source.Fset.File(fn.Pos); f != nil {
+			fnDir = filepath.Dir(filepath.Clean(f.Name()))
+		}
+	}
+	seen := map[mir.ValueID]bool{alloc.ID: true}
+	for queue := []mir.ValueID{alloc.ID}; len(queue) > 0; queue = queue[1:] {
+		v := fn.Value(queue[0])
+		if v == nil {
+			continue
+		}
+		for _, u := range v.Users {
+			if u == nil {
+				continue
+			}
+			switch u.Operation {
+			case mir.OpSlice:
+				if len(u.Args) >= 2 && u.Args[0] == v.ID && u.Args[1] != mir.NoValue {
+					if _, isConst := mir.ConstantInt64(fn, u.Args[1]); !isConst {
+						if !isRoot {
+							return true
+						}
+						if fnDir != "" && u.Position.IsValid() && fn.Source != nil && fn.Source.Fset != nil {
+							if uf := fn.Source.Fset.File(u.Position); uf != nil && filepath.Dir(filepath.Clean(uf.Name())) != fnDir {
+								return true
+							}
+						}
+					}
+				}
+				if u.ID != mir.NoValue && !seen[u.ID] {
+					seen[u.ID] = true
+					queue = append(queue, u.ID)
+				}
+			case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpConvert, mir.OpChangeType, mir.OpPhi:
+				if u.ID != mir.NoValue && !seen[u.ID] {
+					seen[u.ID] = true
+					queue = append(queue, u.ID)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// PlanLargeLocalScratchpads plans compiler-managed backing for non-escaping
+// large locals directly from the canonical module representation.
+func PlanLargeLocalScratchpads(module *mir.Module, allowMaps bool, hooks EscapeHooks) (*ScratchpadCompilation, error) {
+	compilation := &ScratchpadCompilation{Functions: make(map[*mir.Func]*ScratchpadFunction)}
+	if module == nil {
+		return nil, diag.Errorf("ruraq: scratchpad planning requires a verified module IR")
+	}
+	if len(module.Functions) == 0 {
+		return compilation, nil
+	}
+	if module.Entry == nil {
+		return nil, diag.Errorf("ruraq: scratchpad planning requires a verified module IR")
+	}
+	hasEscapeSummaries := len(module.EscapeSummaries) == len(module.Functions)
+	if hasEscapeSummaries {
+		for _, function := range module.Functions {
+			if _, ok := module.EscapeSummaries[function]; !ok {
+				hasEscapeSummaries = false
+				break
+			}
+		}
+	}
+	if !hasEscapeSummaries {
+		if _, err := ComputeEscapeSummaries(module, hooks); err != nil {
+			return nil, diag.Wrap("ruraq: compute escape summaries for scratchpad planning", err)
+		}
+	}
+	mapNames := make(map[string]*mir.Func)
+	type localCandidate struct {
+		allocation  *mir.Inst
+		size        int
+		alignment   int
+		isAggregate bool
+		hasDynLow   bool
+	}
+	for _, function := range module.Functions {
+		if function == nil {
+			return nil, diag.Errorf("ruraq: scratchpad analysis found a nil function")
+		}
+		source := function.Source
+		if source == nil || source.TypesSizes == nil {
+			return nil, diag.Errorf("ruraq: scratchpad type sizes are unavailable for %s", function.QualifiedName())
+		}
+		var candidates []localCandidate
+		var localStackBytes int64
+		for _, block := range function.Blocks {
+			for _, allocation := range block.Instructions {
+				if allocation.Operation != mir.OpAlloc && allocation.Operation != mir.OpMakeSlice {
+					continue
+				}
+				value := function.Value(allocation.ID)
+				if value == nil {
+					continue
+				}
+				var size, alignment int64
+				var isAggregate, hasDynLow bool
+				if allocation.Operation == mir.OpAlloc {
+					pointer, ok := types.Unalias(value.Type).Underlying().(*types.Pointer)
+					if !ok || hooks.IsMemoryType == nil || !hooks.IsMemoryType(pointer.Elem()) || !PointerDoesNotEscapeIR(module, function, allocation) {
+						continue
+					}
+					size = source.TypesSizes.Sizeof(pointer.Elem())
+					alignment = source.TypesSizes.Alignof(pointer.Elem())
+					switch types.Unalias(pointer.Elem()).Underlying().(type) {
+					case *types.Array, *types.Struct:
+						isAggregate = true
+					}
+					hasDynLow = allocHasDynamicLowSubsliceIR(module, function, allocation)
+				} else {
+					if len(allocation.Args) < 2 || !PointerDoesNotEscapeIR(module, function, allocation) {
+						continue
+					}
+					slice, ok := types.Unalias(value.Type).Underlying().(*types.Slice)
+					if !ok || hooks.IsScratchpadSliceElementType == nil || !hooks.IsScratchpadSliceElementType(slice.Elem()) {
+						continue
+					}
+					capID := allocation.Args[1]
+					if capID == mir.NoValue {
+						capID = allocation.Args[0]
+					}
+					capVal, isConst := mir.ConstantInt64(function, capID)
+					if !isConst {
+						capVal, isConst = affineUpperBoundIR(function, capID, nil)
+					}
+					if !isConst || capVal <= 0 {
+						continue
+					}
+					elemSize := source.TypesSizes.Sizeof(slice.Elem())
+					if elemSize <= 0 || capVal > maxScratchpadValueSize/elemSize {
+						continue
+					}
+					size = capVal * elemSize
+					alignment = source.TypesSizes.Alignof(slice.Elem())
+					isAggregate = true
+				}
+				if size <= 0 || size > maxScratchpadValueSize || alignment <= 0 || alignment > 8 {
+					if size <= largeLocalStackThreshold {
+						continue
+					}
+					return nil, sourceError(source.Fset, allocation.Position, diag.Errorf("large local %v has unsupported scratchpad size %d or alignment %d", value.Type, size, alignment).Error())
+				}
+				localStackBytes = (localStackBytes+alignment-1)/alignment*alignment + size
+				candidates = append(candidates, localCandidate{
+					allocation: allocation, size: int(size), alignment: int(alignment), isAggregate: isAggregate, hasDynLow: hasDynLow,
+				})
+			}
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		ordered := append([]localCandidate(nil), candidates...)
+		sort.SliceStable(ordered, func(l, r int) bool { return ordered[l].size > ordered[r].size })
+		promote := make(map[*mir.Inst]bool)
+		remaining := localStackBytes
+		promoteAggregates := func() {
+			for _, minBytes := range []int{scratchSmallAllocMinBytes, scratchTinyAllocMinBytes} {
+				for _, c := range ordered {
+					if remaining <= scratchLocalStackBudget {
+						break
+					}
+					if promote[c.allocation] || c.size < minBytes || !c.isAggregate {
+						continue
+					}
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
+				}
+			}
+		}
+		if allowMaps {
+			for _, c := range ordered {
+				if c.hasDynLow || c.size >= scratchPromoteThreshold {
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
+				}
+			}
+			promoteAggregates()
+		} else {
+			for _, c := range ordered {
+				if c.size > largeLocalStackThreshold {
+					promote[c.allocation] = true
+					remaining -= int64(c.size)
+				}
+			}
+			if localStackBytes > scratchFrameBudget {
+				promoteAggregates()
+			}
+		}
+		if len(promote) == 0 {
+			continue
+		}
+		if summary, ok := module.EscapeSummaries[function]; ok {
+			for fact := range summary.Facts {
+				if fact.Sink != mir.EscapeReturn || fact.Region.FunctionIR != function {
+					continue
+				}
+				for alloc := range promote {
+					if fact.Region.OwnerID == alloc.ID {
+						return nil, sourceError(source.Fset, alloc.Position, diag.Errorf("scratchpad-backed pointer or slice cannot escape function return").Error())
+					}
+				}
+			}
+		}
+		digest := sha256.Sum256([]byte(function.QualifiedName()))
+		name := "ruraq_s_" + hex.EncodeToString(digest[:4])
+		if previous := mapNames[name]; previous != nil && previous != function {
+			return nil, diag.Errorf("ruraq: scratchpad map name collision between %s and %s", previous.QualifiedName(), function.QualifiedName())
+		}
+		mapNames[name] = function
+		plan := &ScratchpadFunction{MapName: name, Allocations: make(map[*mir.Inst]ScratchpadLocal)}
+		compilation.Functions[function] = plan
+		for _, candidate := range candidates {
+			if !promote[candidate.allocation] {
+				continue
+			}
+			offset := alignTo(plan.ValueSize, candidate.alignment)
+			if offset > maxScratchpadValueSize || candidate.size > maxScratchpadValueSize-offset {
+				return nil, sourceError(source.Fset, candidate.allocation.Position, diag.Errorf("scratchpad values in %s exceed the %d-byte per-CPU map value limit", function.QualifiedName(), maxScratchpadValueSize).Error())
+			}
+			if function.Value(candidate.allocation.ID) == nil {
+				return nil, diag.Errorf("ruraq: scratchpad allocation in %s has no IR identity", function.QualifiedName())
+			}
+			plan.Allocations[candidate.allocation] = ScratchpadLocal{Offset: offset, Size: candidate.size}
+			plan.ValueSize = offset + candidate.size
+		}
+	}
+	return compilation, nil
+}
+
+// PointerDoesNotEscapeIR reports whether allocation is proven not to escape
+// function according to module's escape summaries.
+func PointerDoesNotEscapeIR(module *mir.Module, function *mir.Func, allocation *mir.Inst) bool {
+	if module == nil || function == nil || allocation == nil ||
+		(allocation.Operation != mir.OpAlloc && allocation.Operation != mir.OpMakeSlice) {
+		return false
+	}
+	summary, ok := module.EscapeSummaries[function]
+	if !ok || escapeSummaryHasUnsafeUnknown(summary) {
+		return false
+	}
+	for region := range summary.Regions {
+		if region.FunctionIR == function && region.OwnerID == allocation.ID &&
+			(region.Kind == mir.RegionStack || region.Kind == mir.RegionScratchpad) {
+			return false
+		}
+	}
+	return true
+}
+
+func escapeSummaryHasUnsafeUnknown(summary mir.EscapeSummary) bool {
+	if !summary.Unknown {
+		return false
+	}
+	if summary.UnknownUnattributed {
+		return true
+	}
+	hasUnknownFact := false
+	for fact := range summary.Facts {
+		if fact.Region.Kind != mir.RegionUnknown {
+			continue
+		}
+		hasUnknownFact = true
+		if fact.Origin == nil || !isErrorType(fact.Origin.Type) {
+			return true
+		}
+	}
+	return !hasUnknownFact
+}
+
+func markSynchronousRangeYieldAllocationsIR(module *mir.Module, hooks EscapeHooks) {
+	if module == nil || len(module.FunctionParameterIR) == 0 {
+		return
+	}
+	for _, function := range module.Functions {
+		if function == nil {
+			continue
+		}
+		for _, block := range function.Blocks {
+			for _, allocation := range block.Instructions {
+				if allocation == nil || allocation.Operation != mir.OpAlloc || !allocation.Heap || allocation.Type == nil {
+					continue
+				}
+				pointer, ok := types.Unalias(allocation.Type).Underlying().(*types.Pointer)
+				if !ok || hooks.IsMemoryType == nil || !hooks.IsMemoryType(pointer.Elem()) {
+					continue
+				}
+				value := function.Value(allocation.ID)
+				foundRangeCapture := false
+				if rangeYieldAllocationUsesAreLocalIR(value, module, make(map[*mir.Value]bool), make(map[*mir.Value]bool), &foundRangeCapture, hooks) && foundRangeCapture {
+					allocation.Heap = false
+					mir.AppendUniqueMemoryProof(module, mir.ProofWitness{
+						Rule: mir.ProofEscapeAnalysis, Function: function.QualifiedName(), Position: allocation.Position,
+						Subject: value.String(), Reason: "allocation is captured only by a range yield closure whose callback plan proves synchronous invocation",
+						Origin: value,
+					})
+				}
+			}
+		}
+	}
+}
+
+func rangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, visiting, memo map[*mir.Value]bool, foundRangeCapture *bool, hooks EscapeHooks) bool {
+	if value == nil || value.Function == nil || value.ID == mir.NoValue {
+		return false
+	}
+	if cached, ok := memo[value]; ok {
+		return cached
+	}
+	if visiting[value] {
+		return true
+	}
+	if len(value.Users) == 0 {
+		memo[value] = false
+		return false
+	}
+	visiting[value] = true
+	res := computeRangeYieldAllocationUsesAreLocalIR(value, module, visiting, memo, foundRangeCapture, hooks)
+	delete(visiting, value)
+	memo[value] = res
+	return res
+}
+
+func computeRangeYieldAllocationUsesAreLocalIR(value *mir.Value, module *mir.Module, visiting, memo map[*mir.Value]bool, foundRangeCapture *bool, hooks EscapeHooks) bool {
+	function := value.Function
+	for _, user := range value.Users {
+		if user == nil || user.Block == nil || user.Block.Function != function {
+			return false
+		}
+		switch user.Operation {
+		case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpSlice:
+			if len(user.Args) == 0 || user.Args[0] != value.ID ||
+				!rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, memo, foundRangeCapture, hooks) {
+				return false
+			}
+		case mir.OpUnOp:
+			if user.Token != token.MUL || len(user.Args) != 1 || user.Args[0] != value.ID || hooks.IsScalar == nil || !hooks.IsScalar(user.Type) {
+				return false
+			}
+		case mir.OpStore:
+			if len(user.Args) != 2 || user.Args[0] != value.ID {
+				return false
+			}
+			stored := function.Value(user.Args[1])
+			if stored == nil || hooks.IsScalar == nil || !hooks.IsScalar(stored.Type) {
+				return false
+			}
+		case mir.OpPhi:
+			containsValue := false
+			for _, edge := range user.PhiEdges {
+				containsValue = containsValue || edge.Value == value.ID
+			}
+			if !containsValue || !rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, memo, foundRangeCapture, hooks) {
+				return false
+			}
+		case mir.OpChangeType:
+			if len(user.Args) != 1 || user.Args[0] != value.ID ||
+				!types.Identical(types.Unalias(user.Type), types.Unalias(value.Type)) ||
+				!rangeYieldAllocationUsesAreLocalIR(function.Value(user.ID), module, visiting, memo, foundRangeCapture, hooks) {
+				return false
+			}
+		case mir.OpBinOp:
+			if user.Token != token.EQL && user.Token != token.NEQ {
+				return false
+			}
+		case mir.OpMakeClosure:
+			captured := false
+			for _, binding := range user.Args[1:] {
+				if binding == value.ID {
+					captured = true
+					break
+				}
+			}
+			if !captured || !rangeYieldClosureCallIsSynchronousIR(module, user) {
+				return false
+			}
+			*foundRangeCapture = true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func rangeYieldClosureCallIsSynchronousIR(module *mir.Module, closure *mir.Inst) bool {
+	if module == nil || closure == nil || closure.Operation != mir.OpMakeClosure || closure.Block == nil ||
+		closure.Block.Function == nil || len(closure.Args) == 0 {
+		return false
+	}
+	caller := closure.Block.Function
+	closureValue := caller.Value(closure.ID)
+	functionValue := caller.Value(closure.Args[0])
+	if closureValue == nil || functionValue == nil || functionValue.Kind != mir.ValFunc || functionValue.Callee == nil ||
+		functionValue.Callee.Synthetic != "range-over-func yield" || len(closureValue.Users) == 0 {
+		return false
+	}
+	for _, user := range closureValue.Users {
+		if user == nil || user.Operation != mir.OpCall || user.Call == nil || user.Call.IsInvoke || user.Block == nil || user.Block.Function != caller {
+			return false
+		}
+		matched := false
+		for parameter, plan := range module.FunctionParameterIR {
+			if parameter == nil || plan.Parameter != parameter || plan.Target != functionValue.Callee || plan.Index < 0 ||
+				plan.Index >= len(user.Call.Args) || user.Call.Args[plan.Index] != closure.ID ||
+				!rangeYieldCallbackPlanValidIR(module, plan) {
+				continue
+			}
+			for _, edge := range module.CallEdges {
+				if edge != nil && edge.Kind == mir.CallDirect && edge.Caller == caller && edge.Callee == parameter.Function &&
+					edge.CallSite == user && plan.Index < len(edge.Arguments) && edge.Arguments[plan.Index] == closure.ID {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func rangeYieldCallbackPlanValidIR(module *mir.Module, plan mir.FunctionParameterPlan) bool {
+	if module == nil || plan.Parameter == nil || plan.Parameter.Function == nil || plan.Target == nil ||
+		plan.Target.Synthetic != "range-over-func yield" || len(plan.Calls) == 0 {
+		return false
+	}
+	parameterSignature, ok := types.Unalias(plan.Parameter.Type).Underlying().(*types.Signature)
+	if !ok || plan.Target.Signature == nil || !types.Identical(parameterSignature, plan.Target.Signature) ||
+		len(plan.Parameter.Users) != len(plan.Calls) {
+		return false
+	}
+	for _, call := range plan.Calls {
+		if call == nil || call.Operation != mir.OpCall || call.Call == nil || call.Call.IsInvoke ||
+			call.Call.Value != plan.Parameter.ID || call.Block == nil || call.Block.Function != plan.Parameter.Function {
+			return false
+		}
+		found := false
+		for _, edge := range module.CallEdges {
+			if edge != nil && edge.Kind == mir.CallDirect && edge.Caller == plan.Parameter.Function && edge.Callee == plan.Target && edge.CallSite == call {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for _, user := range plan.Parameter.Users {
+		if user == nil || user.Operation != mir.OpCall || user.Call == nil || user.Call.IsInvoke || user.Call.Value != plan.Parameter.ID {
+			return false
+		}
+		planned := false
+		for _, call := range plan.Calls {
+			planned = planned || call == user
+		}
+		if !planned {
+			return false
+		}
+	}
+	return true
+}
+
+// NewEscapeSummary returns an initialized mir.EscapeSummary.
+func NewEscapeSummary() mir.EscapeSummary { return newEscapeSummary() }
+
+func newEscapeSummary() mir.EscapeSummary {
+	return mir.EscapeSummary{
+		Parameters: make(map[int]struct{}),
+		Captures:   make(map[int]struct{}),
+		Regions:    make(map[mir.MemoryRegion]struct{}),
+		Facts:      make(map[mir.EscapeFact]struct{}),
+	}
+}
+
+// CloneEscapeSummary returns a deep copy of source.
+func CloneEscapeSummary(source mir.EscapeSummary) mir.EscapeSummary {
+	cloned := newEscapeSummary()
+	maps.Copy(cloned.Parameters, source.Parameters)
+	maps.Copy(cloned.Captures, source.Captures)
+	maps.Copy(cloned.Regions, source.Regions)
+	maps.Copy(cloned.Facts, source.Facts)
+	cloned.Values = source.Values
+	cloned.Unknown = source.Unknown
+	cloned.UnknownUnattributed = source.UnknownUnattributed
+	return cloned
+}
+
+// ComputeEscapeSummaries follows reference-bearing values to returns,
+// persistent stores, asynchronous launches, channel sends, and calls outside
+// the closed module, then propagates escapes through call edges to fixpoint.
+func ComputeEscapeSummaries(module *mir.Module, hooks EscapeHooks) (map[*mir.Func]mir.EscapeSummary, error) {
+	if module == nil || module.Entry == nil {
+		return nil, diag.Errorf("ruraq: escape analysis requires a verified module IR")
+	}
+	direct := make(map[*mir.Func]mir.EscapeSummary, len(module.Functions))
+	for _, function := range module.Functions {
+		if function == nil {
+			return nil, diag.Errorf("ruraq: escape analysis found a nil function")
+		}
+		resolver := mir.RegionResolver{Module: module}
+		if function.Source != nil {
+			resolver.Sizes = function.Source.TypesSizes
+		}
+		summary := newEscapeSummary()
+		for _, block := range function.Blocks {
+			for _, instruction := range block.Instructions {
+				if err := collectDirectEscapes(module, function, resolver, &summary, instruction, hooks); err != nil {
+					return nil, err
+				}
+			}
+		}
+		direct[function] = summary
+	}
+	summaries := make(map[*mir.Func]mir.EscapeSummary, len(module.Functions))
+	for function, summary := range direct {
+		summaries[function] = CloneEscapeSummary(summary)
+	}
+	for pass := 0; pass <= len(module.Functions); pass++ {
+		changed := false
+		for _, function := range module.Functions {
+			next := CloneEscapeSummary(direct[function])
+			resolver := mir.RegionResolver{Module: module}
+			if function.Source != nil {
+				resolver.Sizes = function.Source.TypesSizes
+			}
+			for _, edge := range function.Calls {
+				if edge.Callee == nil {
+					continue
+				}
+				if err := substituteEscapeSummary(&next, resolver, edge, summaries[edge.Callee]); err != nil {
+					return nil, err
+				}
+			}
+			if !equalEscapeSummary(summaries[function], next) {
+				summaries[function] = next
+				changed = true
+			}
+		}
+		if !changed {
+			result := make(map[*mir.Func]mir.EscapeSummary, len(summaries))
+			if module.EscapeSummaries == nil {
+				module.EscapeSummaries = make(map[*mir.Func]mir.EscapeSummary, len(summaries))
+			}
+			for _, function := range module.Functions {
+				summary := CloneEscapeSummary(summaries[function])
+				module.EscapeSummaries[function] = CloneEscapeSummary(summary)
+				appendEscapeProofs(module, function, summary)
+				result[function] = CloneEscapeSummary(summary)
+			}
+			markSynchronousRangeYieldAllocationsIR(module, hooks)
+			markNonEscapingLocalAllocationsIR(module, hooks)
+			return result, nil
+		}
+	}
+	return nil, diag.Errorf("ruraq: interprocedural escape analysis did not converge")
+}
+
+func markNonEscapingLocalAllocationsIR(module *mir.Module, hooks EscapeHooks) {
+	if module == nil {
+		return
+	}
+	for _, function := range module.Functions {
+		if function == nil {
+			continue
+		}
+		for _, block := range function.Blocks {
+			for _, allocation := range block.Instructions {
+				if allocation == nil || allocation.Operation != mir.OpAlloc || !allocation.Heap || allocation.Type == nil {
+					continue
+				}
+				pointer, ok := types.Unalias(allocation.Type).Underlying().(*types.Pointer)
+				isMem := hooks.IsMemoryType != nil && hooks.IsMemoryType(pointer.Elem())
+				isChan := hooks.IsChannelType != nil && hooks.IsChannelType(pointer.Elem())
+				if !ok || (!isMem && !isChan) || !PointerDoesNotEscapeIR(module, function, allocation) {
+					continue
+				}
+				value := function.Value(allocation.ID)
+				if value == nil {
+					continue
+				}
+				allocation.Heap = false
+				mir.AppendUniqueMemoryProof(module, mir.ProofWitness{
+					Rule: mir.ProofEscapeAnalysis, Function: function.QualifiedName(), Position: allocation.Position,
+					Subject: value.String(), Reason: "local allocation is stack-safe because its address does not escape",
+					Origin: value,
+				})
+			}
+		}
+	}
+}
+
+func collectDirectEscapes(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, instruction *mir.Inst, hooks EscapeHooks) error {
+	if instruction == nil {
+		return nil
+	}
+	switch instruction.Operation {
+	case mir.OpReturn:
+		for _, result := range instruction.Args {
+			recordEscapingValue(module, function, resolver, summary, result, instruction.Position, mir.EscapeReturn, "returned from the source function")
+		}
+	case mir.OpStore:
+		if len(instruction.Args) < 2 {
+			return nil
+		}
+		stored := function.Value(instruction.Args[1])
+		if stored == nil || !valueMayCarryReference(stored.Type) {
+			return nil
+		}
+		if persistentStoreTarget(resolver.Reference(function, instruction.Args[0])) {
+			recordEscapingValue(module, function, resolver, summary, instruction.Args[1], instruction.Position, mir.EscapePersistentStore, "stored through memory that may outlive the current invocation")
+		}
+	case mir.OpGo:
+		recordCallEscapes(module, function, resolver, summary, instruction, mir.EscapeAsyncLaunch, "work is retained after the entry callback returns")
+	case mir.OpSend:
+		if len(instruction.Args) > 1 {
+			recordEscapingValue(module, function, resolver, summary, instruction.Args[1], instruction.Position, mir.EscapeChannelSend, "value is transferred into channel state")
+		}
+	case mir.OpCall:
+		if module.BoundedRecursionIR[instruction].Results != nil {
+			return nil
+		}
+		if callMayRetainArguments(module, function, instruction, hooks) {
+			recordCallEscapes(module, function, resolver, summary, instruction, mir.EscapeUnknownCall, "call target is outside the closed module and has no non-retention contract")
+		}
+	case mir.OpDefer:
+		if callMayRetainArguments(module, function, instruction, hooks) {
+			recordCallEscapes(module, function, resolver, summary, instruction, mir.EscapeUnknownCall, "deferred call target is outside the closed module and has no non-retention contract")
+		}
+	}
+	return nil
+}
+
+func recordCallEscapes(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, instruction *mir.Inst, sink mir.EscapeSink, reason string) {
+	if instruction == nil || instruction.Call == nil {
+		return
+	}
+	for _, argument := range instruction.Call.Args {
+		recordEscapingValue(module, function, resolver, summary, argument, instruction.Position, sink, reason)
+	}
+	for _, binding := range closureBindingsIR(function, instruction.Call.Value) {
+		recordEscapingValue(module, function, resolver, summary, binding, instruction.Position, sink, reason+" (closure capture)")
+	}
+}
+
+func callMayRetainArguments(module *mir.Module, function *mir.Func, instruction *mir.Inst, hooks EscapeHooks) bool {
+	if instruction == nil || instruction.Call == nil {
+		return false
+	}
+	call := instruction.Call
+	if call.Builtin != "" || call.StaticCallee != nil {
+		return false
+	}
+	if hooks.IsNonRetainingCall != nil && hooks.IsNonRetainingCall(module, function, instruction) {
+		return false
+	}
+	if call.StaticExt != nil {
+		return !call.StaticResolution.IsNonRetainingContract() &&
+			!mir.IsUnsafeSliceDataCall(call) &&
+			!mir.IsUnsafeSliceCall(call) &&
+			(hooks.IsNonRetainingExternal == nil || !hooks.IsNonRetainingExternal(call.StaticExt, module.SourcePackagePath))
+	}
+	for i, ext := range call.ExternalTargets {
+		var res mir.CallResolution
+		if i < len(call.TargetResolutions) {
+			res = call.TargetResolutions[i]
+		}
+		if !res.IsNonRetainingContract() && (hooks.IsNonRetainingExternal == nil || !hooks.IsNonRetainingExternal(ext, module.SourcePackagePath)) {
+			return true
+		}
+	}
+	var found bool
+	for _, edge := range function.Calls {
+		if edge == nil || edge.CallSite != instruction {
+			continue
+		}
+		found = true
+		if edge.External || edge.Callee == nil {
+			return true
+		}
+	}
+	return !found
+}
+
+func persistentStoreTarget(address mir.MemoryRef) bool {
+	if address.Unknown || len(address.Regions) == 0 {
+		return true
+	}
+	for _, region := range address.Regions {
+		switch region.Kind {
+		case mir.RegionBorrowed, mir.RegionCaptured, mir.RegionGlobal, mir.RegionGlobalData, mir.RegionGlobalBSS, mir.RegionMapValue,
+			mir.RegionOwnedObject, mir.RegionArena, mir.RegionChannel, mir.RegionKernel:
+			return true
+		}
+	}
+	return false
+}
+
+type escapeVisitKey struct {
+	id     mir.ValueID
+	reason string
+}
+
+func recordEscapingValue(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, value mir.ValueID, position token.Pos, sink mir.EscapeSink, reason string) {
+	recordEscapingValueMemo(module, function, resolver, summary, value, position, sink, reason, make(map[mir.ValueID]bool), make(map[escapeVisitKey]bool))
+}
+
+func recordEscapingValueMemo(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, id mir.ValueID, position token.Pos, sink mir.EscapeSink, reason string, visiting map[mir.ValueID]bool, done map[escapeVisitKey]bool) {
+	value := function.Value(id)
+	if value == nil || !valueMayCarryReference(value.Type) {
+		return
+	}
+	key := escapeVisitKey{id: id, reason: reason}
+	if done[key] || visiting[id] {
+		return
+	}
+	visiting[id] = true
+	recordEscapingValueBody(module, function, resolver, summary, value, position, sink, reason, visiting, done)
+	delete(visiting, id)
+	done[key] = true
+}
+
+func recordEscapingValueBody(module *mir.Module, function *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, value *mir.Value, position token.Pos, sink mir.EscapeSink, reason string, visiting map[mir.ValueID]bool, done map[escapeVisitKey]bool) {
+	id := value.ID
+	if value.Def != nil {
+		instruction := value.Def
+		switch instruction.Operation {
+		case mir.OpMakeClosure:
+			for _, binding := range instruction.Args[1:] {
+				recordEscapingValueMemo(module, function, resolver, summary, binding, position, sink, reason+" (closure capture)", visiting, done)
+			}
+			return
+		case mir.OpMakeInterface, mir.OpChangeInterface, mir.OpChangeType:
+			if len(instruction.Args) != 0 {
+				recordEscapingValueMemo(module, function, resolver, summary, instruction.Args[0], position, sink, reason, visiting, done)
+				return
+			}
+		case mir.OpPhi:
+			for _, edge := range instruction.PhiEdges {
+				recordEscapingValueMemo(module, function, resolver, summary, edge.Value, position, sink, reason, visiting, done)
+			}
+			return
+		case mir.OpConvert, mir.OpMultiConvert:
+			if len(instruction.Args) != 0 {
+				source := function.Value(instruction.Args[0])
+				if source != nil && (mir.PreservesMemoryRepresentation(source.Type, value.Type) || mir.IsUnsafePointerConversion(source.Type, value.Type)) {
+					recordEscapingValueMemo(module, function, resolver, summary, source.ID, position, sink, reason, visiting, done)
+					return
+				}
+			}
+		case mir.OpCall:
+			if recordCallResultOrigins(module, function, resolver, summary, instruction, position, sink, reason, visiting, done) {
+				return
+			}
+		}
+	}
+	ref := resolver.Reference(function, id)
+	if ref.Unknown || len(ref.Regions) == 0 {
+		summary.Unknown = true
+		summary.Values = true
+		region := mir.MemoryRegion{Kind: mir.RegionUnknown, Owner: mir.IRMemoryOwner{Function: function, ID: id}, Function: function, OwnerID: id, FunctionIR: function}
+		summary.Facts[mir.EscapeFact{Origin: value, Function: function, Value: id, Region: region, Position: position, Sink: sink, Reason: reason + "; storage origin is unknown"}] = struct{}{}
+		return
+	}
+	for _, region := range ref.Regions {
+		summary.Values = true
+		summary.Regions[region] = struct{}{}
+		summary.Facts[mir.EscapeFact{Origin: value, Function: function, Value: id, Region: region, Position: position, Sink: sink, Reason: reason}] = struct{}{}
+		switch region.Kind {
+		case mir.RegionBorrowed:
+			summary.Parameters[region.ParameterIndex] = struct{}{}
+		case mir.RegionCaptured:
+			summary.Captures[region.CaptureIndex] = struct{}{}
+		case mir.RegionUnknown:
+			summary.Unknown = true
+		}
+	}
+}
+
+func recordCallResultOrigins(module *mir.Module, caller *mir.Func, resolver mir.RegionResolver, summary *mir.EscapeSummary, instruction *mir.Inst, position token.Pos, sink mir.EscapeSink, reason string, visiting map[mir.ValueID]bool, done map[escapeVisitKey]bool) bool {
+	if instruction == nil || instruction.Call == nil {
+		return false
+	}
+	call := instruction.Call
+	if mir.IsUnsafeSliceCall(call) && len(call.Args) == 2 {
+		recordEscapingValueMemo(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (backing returned by unsafe.Slice)", visiting, done)
+		return true
+	}
+	if mir.IsUnsafeBuiltinCall(call, "Add") && len(call.Args) == 2 {
+		recordEscapingValueMemo(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (pointer returned by unsafe.Add)", visiting, done)
+		return true
+	}
+	callee := call.StaticCallee
+	if callee == nil {
+		return false
+	}
+	if mir.IsUnsafeSliceDataCall(call) && len(call.Args) == 1 {
+		recordEscapingValueMemo(module, caller, resolver, summary, call.Args[0], position, sink, reason+" (backing returned by unsafe.SliceData)", visiting, done)
+		return true
+	}
+	foundReturn := false
+	originMemo := make(map[escapeValueRef]returnedOriginsResult)
+	for _, block := range callee.Blocks {
+		for _, returned := range block.Instructions {
+			if returned.Operation != mir.OpReturn || len(returned.Args) == 0 {
+				continue
+			}
+			foundReturn = true
+			origins, known := returnedReferenceOriginsMemo(callee, returned.Args[0], make(map[escapeValueRef]bool), originMemo)
+			if !known {
+				summary.Unknown = true
+				summary.Values = true
+				summary.UnknownUnattributed = true
+				continue
+			}
+			for _, origin := range origins {
+				bound, ok := bindReturnedOrigin(callee, caller, call, origin)
+				if !ok {
+					summary.Unknown = true
+					summary.Values = true
+					summary.UnknownUnattributed = true
+					continue
+				}
+				if bound.function != caller {
+					recordUnknownEscapeOrigin(summary, bound, position, sink, reason+" (returned by a statically known callee)")
+					continue
+				}
+				recordEscapingValueMemo(module, caller, resolver, summary, bound.value, position, sink, reason+" (returned by a statically known callee)", visiting, done)
+			}
+		}
+	}
+	return foundReturn
+}
+
+type escapeValueRef struct {
+	function *mir.Func
+	value    mir.ValueID
+}
+
+type returnedOriginsResult struct {
+	origins []escapeValueRef
+	known   bool
+}
+
+func returnedReferenceOriginsMemo(function *mir.Func, id mir.ValueID, visiting map[escapeValueRef]bool, memo map[escapeValueRef]returnedOriginsResult) ([]escapeValueRef, bool) {
+	ref := escapeValueRef{function: function, value: id}
+	if cached, ok := memo[ref]; ok {
+		return cached.origins, cached.known
+	}
+	value := function.Value(id)
+	if value == nil {
+		return nil, false
+	}
+	if visiting[ref] {
+		return nil, true
+	}
+	visiting[ref] = true
+	origins, known := computeReturnedReferenceOrigins(function, value, ref, visiting, memo)
+	delete(visiting, ref)
+	memo[ref] = returnedOriginsResult{origins: origins, known: known}
+	return origins, known
+}
+
+func computeReturnedReferenceOrigins(function *mir.Func, value *mir.Value, ref escapeValueRef, visiting map[escapeValueRef]bool, memo map[escapeValueRef]returnedOriginsResult) ([]escapeValueRef, bool) {
+	if value.Def != nil {
+		instruction := value.Def
+		switch instruction.Operation {
+		case mir.OpPhi:
+			var origins []escapeValueRef
+			for _, edge := range instruction.PhiEdges {
+				edgeOrigins, known := returnedReferenceOriginsMemo(function, edge.Value, visiting, memo)
+				if !known {
+					return nil, false
+				}
+				origins = append(origins, edgeOrigins...)
+			}
+			return uniqueEscapeValues(origins), true
+		case mir.OpChangeType, mir.OpMakeInterface, mir.OpChangeInterface:
+			if len(instruction.Args) != 0 {
+				return returnedReferenceOriginsMemo(function, instruction.Args[0], visiting, memo)
+			}
+		case mir.OpConvert, mir.OpMultiConvert:
+			if len(instruction.Args) != 0 {
+				source := function.Value(instruction.Args[0])
+				if source != nil && (mir.PreservesMemoryRepresentation(source.Type, value.Type) || mir.IsUnsafePointerConversion(source.Type, value.Type)) {
+					return returnedReferenceOriginsMemo(function, source.ID, visiting, memo)
+				}
+			}
+		case mir.OpCall:
+			call := instruction.Call
+			if call != nil {
+				if mir.IsUnsafeSliceCall(call) && len(call.Args) == 2 || mir.IsUnsafeSliceDataCall(call) && len(call.Args) == 1 {
+					return returnedReferenceOriginsMemo(function, call.Args[0], visiting, memo)
+				}
+				callee := call.StaticCallee
+				if callee == nil {
+					return nil, false
+				}
+				var origins []escapeValueRef
+				found := false
+				for _, block := range callee.Blocks {
+					for _, returned := range block.Instructions {
+						if returned.Operation != mir.OpReturn || len(returned.Args) == 0 {
+							continue
+						}
+						found = true
+						returnedOrigins, known := returnedReferenceOriginsMemo(callee, returned.Args[0], visiting, memo)
+						if !known {
+							return nil, false
+						}
+						for _, origin := range returnedOrigins {
+							bound, ok := bindReturnedOrigin(callee, function, call, origin)
+							if !ok {
+								return nil, false
+							}
+							origins = append(origins, bound)
+						}
+					}
+				}
+				return uniqueEscapeValues(origins), found
+			}
+		}
+	}
+	if !valueMayCarryReference(value.Type) {
+		return nil, true
+	}
+	return []escapeValueRef{ref}, true
+}
+
+func bindReturnedOrigin(callee, caller *mir.Func, call *mir.CallCommon, origin escapeValueRef) (escapeValueRef, bool) {
+	if origin.function != callee || call == nil {
+		return origin, true
+	}
+	value := callee.Value(origin.value)
+	if value == nil {
+		return escapeValueRef{}, false
+	}
+	switch value.Kind {
+	case mir.ValParam:
+		if value.Index < 0 || value.Index >= len(call.Args) {
+			return escapeValueRef{}, false
+		}
+		return escapeValueRef{function: caller, value: call.Args[value.Index]}, true
+	case mir.ValFreeVar:
+		bindings := closureBindingsIR(caller, call.Value)
+		if value.Index < 0 || value.Index >= len(bindings) {
+			return escapeValueRef{}, false
+		}
+		return escapeValueRef{function: caller, value: bindings[value.Index]}, true
+	}
+	return origin, true
+}
+
+func uniqueEscapeValues(values []escapeValueRef) []escapeValueRef {
+	seen := make(map[escapeValueRef]struct{}, len(values))
+	result := make([]escapeValueRef, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; !ok {
+			seen[value] = struct{}{}
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
+func closureBindingsIR(function *mir.Func, valueID mir.ValueID) []mir.ValueID {
+	value := function.Value(valueID)
+	if value == nil || value.Def == nil || value.Def.Operation != mir.OpMakeClosure || len(value.Def.Args) < 2 {
+		return nil
+	}
+	return value.Def.Args[1:]
+}
+
+func recordUnknownEscapeOrigin(summary *mir.EscapeSummary, origin escapeValueRef, position token.Pos, sink mir.EscapeSink, reason string) {
+	value := origin.function.Value(origin.value)
+	summary.Unknown = true
+	summary.Values = true
+	region := mir.MemoryRegion{Kind: mir.RegionUnknown, Owner: mir.IRMemoryOwner{Function: origin.function, ID: origin.value}, Function: origin.function, OwnerID: origin.value, FunctionIR: origin.function}
+	summary.Facts[mir.EscapeFact{
+		Origin: value, Function: origin.function, Value: origin.value, Region: region,
+		Position: position, Sink: sink, Reason: reason + "; storage origin is unknown",
+	}] = struct{}{}
+}
+
+func substituteEscapeSummary(destination *mir.EscapeSummary, resolver mir.RegionResolver, edge *mir.CallEdge, source mir.EscapeSummary) error {
+	if source.Unknown {
+		destination.Unknown = true
+		destination.UnknownUnattributed = destination.UnknownUnattributed || source.UnknownUnattributed
+	}
+	for index := range source.Parameters {
+		if index < 0 || index >= len(edge.Arguments) {
+			destination.Unknown = true
+			destination.UnknownUnattributed = true
+			continue
+		}
+		recordEscapingValue(resolver.Module, edge.Caller, resolver, destination, edge.Arguments[index], edge.Position,
+			mir.EscapeCallee, fmt.Sprintf("callee %s retains parameter %d", edge.TargetName, index))
+	}
+	for index := range source.Captures {
+		if index < 0 || index >= len(edge.Captures) {
+			destination.Unknown = true
+			destination.UnknownUnattributed = true
+			continue
+		}
+		recordEscapingValue(resolver.Module, edge.Caller, resolver, destination, edge.Captures[index], edge.Position,
+			mir.EscapeCallee, fmt.Sprintf("callee %s retains capture %d", edge.TargetName, index))
+	}
+	for region := range source.Regions {
+		if region.Kind == mir.RegionBorrowed || region.Kind == mir.RegionCaptured {
+			continue
+		}
+		destination.Values = true
+		destination.Regions[region] = struct{}{}
+	}
+	for fact := range source.Facts {
+		if fact.Region.Kind == mir.RegionBorrowed || fact.Region.Kind == mir.RegionCaptured {
+			continue
+		}
+		forwarded := fact
+		forwarded.Position = edge.Position
+		forwarded.Sink = mir.EscapeCallee
+		forwarded.Reason = fmt.Sprintf("callee %s propagates an escaping region of kind %d", edge.TargetName, fact.Region.Kind)
+		destination.Facts[forwarded] = struct{}{}
+	}
+	return nil
+}
+
+func equalEscapeSummary(left, right mir.EscapeSummary) bool {
+	return left.Values == right.Values &&
+		left.Unknown == right.Unknown &&
+		left.UnknownUnattributed == right.UnknownUnattributed &&
+		maps.Equal(left.Parameters, right.Parameters) &&
+		maps.Equal(left.Captures, right.Captures) &&
+		maps.Equal(left.Regions, right.Regions) &&
+		maps.Equal(left.Facts, right.Facts)
+}
+
+func appendEscapeProofs(module *mir.Module, function *mir.Func, summary mir.EscapeSummary) {
+	for _, fact := range EscapeFactsSorted(summary) {
+		origin := "<unknown>"
+		if fact.Origin != nil {
+			origin = fact.Origin.String()
+		}
+		mir.AppendUniqueMemoryProof(module, mir.ProofWitness{
+			Rule: mir.ProofEscapeAnalysis, Function: function.QualifiedName(), Position: fact.Position,
+			Subject: fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", origin, mir.MemoryRegionOwnerName(fact.Region)),
+			Reason:  fact.Reason, Origin: fact.Origin, Target: "Go object lifetime",
+		})
+	}
+}
+
+// EscapeFactsSorted returns the escape facts in summary in deterministic order.
+func EscapeFactsSorted(summary mir.EscapeSummary) []mir.EscapeFact {
+	facts := make([]mir.EscapeFact, 0, len(summary.Facts))
+	for fact := range summary.Facts {
+		facts = append(facts, fact)
+	}
+	sort.Slice(facts, func(i, j int) bool {
+		if facts[i].Position != facts[j].Position {
+			return facts[i].Position < facts[j].Position
+		}
+		if facts[i].Sink != facts[j].Sink {
+			return facts[i].Sink < facts[j].Sink
+		}
+		if facts[i].Region.Kind != facts[j].Region.Kind {
+			return facts[i].Region.Kind < facts[j].Region.Kind
+		}
+		return mir.MemoryRegionOwnerName(facts[i].Region) < mir.MemoryRegionOwnerName(facts[j].Region)
+	})
+	return facts
 }
