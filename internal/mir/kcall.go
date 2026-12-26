@@ -7,33 +7,428 @@ import (
 	"encoding/json"
 	"go/types"
 	"slices"
+	st "strings"
 
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/asm"
+	eb "github.com/cilium/ebpf"
+	ba "github.com/cilium/ebpf/asm"
 )
 
 const (
-	bpfResLockKfunc       = "bpf_res_spin_lock_irqsave"
-	bpfResUnlockKfunc     = "bpf_res_spin_unlock_irqrestore"
-	bpfWQInitKfunc        = "bpf_wq_init"
-	bpfWQSetCallbackKfunc = "bpf_wq_set_callback"
-	bpfWQSetCallbackImpl  = "bpf_wq_set_callback_impl"
-	bpfWQStartKfunc       = "bpf_wq_start"
-
-	// BPFIterNumNewKfunc is the Linux >= 6.4 kfunc initializing a stack-allocated
-	// open-coded numeric iterator.
-	BPFIterNumNewKfunc = "bpf_iter_num_new"
-	// BPFIterNumNextKfunc is the Linux >= 6.4 kfunc advancing a numeric iterator.
-	BPFIterNumNextKfunc = "bpf_iter_num_next"
-	// BPFIterNumDestroyKfunc is the Linux >= 6.4 kfunc releasing a numeric iterator.
+	BPFIterNumNewKfunc     = "bpf_iter_num_new"
+	BPFIterNumNextKfunc    = "bpf_iter_num_next"
 	BPFIterNumDestroyKfunc = "bpf_iter_num_destroy"
-	// BPFIterNumStructName is the kernel BTF struct name for a numeric iterator slot.
-	BPFIterNumStructName = "bpf_iter_num"
+	BPFIterNumStructName   = "bpf_iter_num"
 )
 
-// KfuncFlag records reviewed Linux BPF kfunc flags that BTF prototypes alone
-// do not encode.
-type KfuncFlag uint32
+type (
+	OpCategory           uint8
+	OpFlags              uint16
+	LifecycleKind        uint8
+	ResourceKind         uint8
+	ArgKind              uint8
+	RetKind              uint8
+	KfuncFlag            uint32
+	KfuncOwnershipEffect uint8
+	KernelCallKind       uint8
+	ResourceOwnership    uint8
+	KernelCallFlag       uint16
+)
+
+const (
+	HelperCall OpCategory = iota
+	KfuncCall
+	CtxField
+	ISAIntrinsic
+	EnvZero
+)
+
+const (
+	RequireGPL OpFlags = 1 << iota
+	RequireSleepable
+	InvalidatesPkt
+	ForbidUnderLock
+	Pure
+	OpRetNull
+	OpRCU
+	OpDestructive
+	OpArenaArg
+)
+
+const (
+	LifecycleNone LifecycleKind = iota
+	LifecycleAcquire
+	LifecycleBorrow
+	LifecycleRelease
+	LifecycleInitSlot
+	LifecycleReleaseSlot
+)
+
+const (
+	ResNone ResourceKind = iota
+	ResTask
+	ResKptr
+	ResArena
+	ResSpinLock
+	ResDynptr
+	ResIterNum
+	ResWQ
+	ResKsock
+)
+
+const (
+	ArgNone ArgKind = iota
+	ArgScalar
+	ArgCtx
+	ArgPtr
+	ArgBuf
+	ArgBufSize
+	ArgMap
+	ArgKey
+	ArgVal
+	ArgFlags
+	ArgFunc
+	ArgSlot
+	ArgConst
+	ArgTrusted
+	ArgArena
+	ArgStruct
+)
+
+const (
+	RetVoid RetKind = iota
+	RetScalar
+	RetErr
+	RetPtr
+	RetPtrNull
+	RetBool
+	RetVerdict
+	RetSlice
+	RetStruct
+)
+
+// OpSpec is the master declarative descriptor for a helper, kfunc, context field, ISA intrinsic, or stdlib op.
+type OpSpec struct {
+	GoSym        string
+	Category     OpCategory
+	Helper       ba.BuiltinFunc
+	Kfunc        string
+	AllowedKinds uint64
+	Flags        OpFlags
+	Lifecycle    LifecycleKind
+	Resource     ResourceKind
+	Args         [5]ArgKind
+	Ret          RetKind
+}
+
+func ProgTypeMask(pts ...eb.ProgramType) uint64 {
+	var m uint64
+	for _, pt := range pts {
+		if uint(pt) < 64 {
+			m |= 1 << uint(pt)
+		}
+	}
+	return m
+}
+
+func (op OpSpec) AllowsProgType(pt eb.ProgramType) bool {
+	return op.AllowedKinds == 0 || (uint(pt) < 64 && op.AllowedKinds&(1<<uint(pt)) != 0)
+}
+
+func decArgs(s string) (a [5]ArgKind) {
+	for i := 0; i < len(s) && i < 5; i++ {
+		if j := st.IndexByte("scpbzmkvfnlotag", s[i]); j >= 0 {
+			a[i] = ArgKind(j + 1)
+		}
+	}
+	return a
+}
+
+func decBits(tab, s string) (m uint16) {
+	for i := range len(s) {
+		if j := st.IndexByte(tab, s[i]); j >= 0 {
+			m |= 1 << uint(j)
+		}
+	}
+	return m
+}
+
+func decFlags(s string) OpFlags { return OpFlags(decBits("GSILPNRDA", s)) }
+
+func decEnum(tab, s string) uint8 {
+	if s != "" {
+		if i := st.IndexByte(tab, s[0]); i >= 0 {
+			return uint8(i)
+		}
+	}
+	return 0
+}
+
+func fld(p []string, i int) string {
+	if i < len(p) {
+		return p[i]
+	}
+	return ""
+}
+
+func findSpec[T any](s []T, pred func(T) bool) (T, bool) {
+	for _, x := range s {
+		if pred(x) {
+			return x, true
+		}
+	}
+	var z T
+	return z, false
+}
+
+var opSpecTable = buildOpSpecTable()
+
+func buildOpSpecTable() []OpSpec {
+	m := ProgTypeMask
+	cC, cA, sy, ls, sk, xd, cg, lx := eb.SchedCLS, eb.SchedACT, eb.Syscall, eb.LSM, eb.SkSKB, eb.XDP, eb.CGroupSKB, eb.LWTXmit
+	mL := [...]uint64{
+		0, m(xd), m(cC, cA), m(cC, cA, eb.Netfilter, cg, sk), m(sk), m(eb.SkMsg), m(sy), m(ls), m(sy, ls),
+		m(xd, cC, cA), m(cC, cA, lx), m(eb.CGroupSock), m(eb.CGroupSockAddr), m(eb.CGroupSockopt),
+		m(cg), m(eb.SockOps), m(eb.CGroupDevice), m(eb.CGroupSysctl), m(eb.Kprobe), m(eb.PerfEvent),
+		m(eb.LircMode2), m(eb.Netfilter), m(eb.FlowDissector), m(eb.SkLookup), m(eb.RawTracepoint, eb.RawTracepointWritable),
+		m(eb.Tracing), m(eb.SocketFilter), m(eb.SkReuseport), m(eb.LWTIn, eb.LWTOut, lx, eb.LWTSeg6Local),
+	}
+	mk := func(s string) uint64 { return mL[decEnum("0XTKSMYLZRWabcdeghijknpqrtuvw", s)] }
+	exp := func(s string) string {
+		return st.ReplaceAll(st.ReplaceAll(s, "~", "(*ruraq."), "@", "ruraq.")
+	}
+	const lcT, resT, retT = "NABRID", "NTKASDIWX", "VSEPNBDLG"
+	sp := st.Split
+	var ops []OpSpec
+	add := func(cat OpCategory, sym string, fn ba.BuiltinFunc, kf, mS, flS, lcS, rS, aS, retS string) {
+		ops = append(ops, OpSpec{sym, cat, fn, kf, mk(mS), decFlags(flS), LifecycleKind(decEnum(lcT, lcS)), ResourceKind(decEnum(resT, rS)), decArgs(aS), RetKind(decEnum(retT, retS))})
+	}
+	for _, r := range sp(`task_acquire|N|t|GRN|A|T||~Task).Acquire
+task_release|V|t|GD|R|T||~Task).Close
+rcu_read_lock|V||G
+rcu_read_unlock|V||G
+ksock_create|N|psp|GSLN|A|X|Y|@ksockCreate
+ksock_connect|E|tps|GSL|B|X|Y|@ksockConnect
+ksock_acquire|N|t|GRN|A|X|Z|@ksockAcquire
+ksock_send|E|tbz|GSL|B|X|Z|@ksockSend
+ksock_release|V|t|GD|R|X|Z|@ksockRelease
+dynptr_from_file|E|tfl|GSL|I|D|L|@fileDynptrFromFile
+dynptr_file_discard|E|l|GLD|D|D|L|@fileDynptrDiscard
+dynptr_from_xdp|E|cfl||I|D|X
+dynptr_from_skb|E|cfl||I|D|K
+iter_num_new|E|lss|G|I|I
+iter_num_next|N|l|GN|B|I
+iter_num_destroy|V|l|GD|D|I
+obj_new_impl|N|op|GN|A|K
+obj_drop_impl|V|tp|GD|R|K
+arena_alloc_pages|N|apssf|GNA|A|A||@Arena.AllocPages
+arena_free_pages|V|aps|GDA|R|A||@Arena.Free
+res_spin_lock_irqsave|E|pp|G|A|S
+res_spin_unlock_irqrestore|V|pp|GD|R|S
+wq_init|E|pmf|G|I|W
+wq_set_callback|E|pnf|G||W
+wq_set_callback_impl|E|pnfp|G||W
+wq_start|E|pf|GS||W`, "\n") {
+		p := sp(r, "|")
+		kf, sym := "bpf_"+p[0], exp(fld(p, 7))
+		if sym == "" {
+			sym = kf
+		}
+		add(KfuncCall, sym, 0, kf, fld(p, 6), fld(p, 3), fld(p, 4), fld(p, 5), p[2], p[1])
+	}
+	hFns := []ba.BuiltinFunc{
+		ba.FnTracePrintk, ba.FnGetCurrentPidTgid, ba.FnGetCurrentPidTgid, ba.FnKtimeGetNs,
+		ba.FnGetSmpProcessorId, ba.FnGetCurrentUidGid, ba.FnGetCurrentUidGid, ba.FnGetCurrentComm,
+		ba.FnGetPrandomU32, ba.FnProbeReadKernel, ba.FnProbeReadUser, ba.FnGetStackid, ba.FnGetStack,
+		ba.FnGetCurrentTaskBtf, ba.FnTaskPtRegs, ba.FnTaskStorageGet, ba.FnTaskStorageDelete,
+		ba.FnMapLookupElem, ba.FnMapLookupPercpuElem, ba.FnMapUpdateElem, ba.FnMapDeleteElem,
+		ba.FnMapPushElem, ba.FnMapPopElem, ba.FnMapPeekElem, ba.FnForEachMapElem,
+		ba.FnSpinLock, ba.FnSpinUnlock, ba.FnTimerInit, ba.FnTimerSetCallback, ba.FnTimerStart,
+		ba.FnRingbufOutput, ba.FnRingbufReserve, ba.FnRingbufSubmit, ba.FnRingbufDiscard,
+		ba.FnPerfEventOutput, ba.FnTailCall, ba.FnSendSignal, ba.FnRedirect, ba.FnRedirect,
+		ba.FnRedirectMap, ba.FnSkRedirectMap, ba.FnSkRedirectHash, ba.FnMsgRedirectMap, ba.FnMsgRedirectHash,
+		ba.FnXdpAdjustHead, ba.FnXdpAdjustTail, ba.FnXdpAdjustMeta, ba.FnXdpGetBuffLen,
+		ba.FnSkbStoreBytes, ba.FnSkbChangeTail, ba.FnKptrXchg, ba.FnDynptrRead,
+	}
+	hRows := sp(`E|bzsss||G
+S||os.Getpid
+S||golang.org/x/sys/unix.Gettid
+S||time.Now
+S||@CurrentCPU
+S||os.Getuid
+S||os.Getgid
+E|bz|~Task).Comm
+S||math/rand/v2.Uint32
+E|bzp|@ProbeReadKernel|G
+E|bzp|@ProbeReadUser|G
+S|cmf
+S|cbzf
+P||@CurrentTask|G||B|T
+P|t|~Task).Registers|G||B|T
+N|mtvf||G|||T
+E|mt||G|||T
+N|mk
+N|mks
+E|mkvf
+E|mk
+E|mvf
+E|mv
+E|mv
+S|mnpf
+V|p|(*sync.Mutex).Lock|||A|S
+V|p|(*sync.Mutex).Unlock|D||R|S
+E|pmf||L||I
+E|pn||L
+E|psf|time.AfterFunc|L
+E|mbzf||L
+N|mzf||LN||A
+V|pf||LD||R
+V|pf||LD||R
+E|cmfbz||L
+V|cms||L
+E|s
+D|sf|~XDP).Redirect||R
+D|sf|~TC).Redirect||T
+D|msf|||X
+D|cmsf|~SKSKB).Redirect||S
+D|cmkf|||S
+D|cmsf|~SocketMessage).Redirect||M
+D|cmkf|||M
+E|cs|~XDP).AdjustHead|I|X
+E|cs|~XDP).AdjustTail|I|X
+E|cs||I|X
+S|c||P|X
+E|csbzf||I|W
+E|csf||I|T
+N|pp||N||A|K
+E|bzlsf||||B|D`, "\n")
+	for i, fn := range hFns {
+		p := sp(hRows[i], "|")
+		sym := exp(fld(p, 2))
+		if sym == "" {
+			sym = fn.String()
+		}
+		add(HelperCall, sym, fn, "", fld(p, 4), fld(p, 3), fld(p, 5), fld(p, 6), fld(p, 1), p[0])
+	}
+	batch := func(cat OpCategory, pfx string, mask uint64, fl OpFlags, ret RetKind, a, names string) {
+		da := decArgs(a)
+		for _, s := range st.Fields(names) {
+			ops = append(ops, OpSpec{pfx + s, cat, 0, "", mask, fl, 0, 0, da, ret})
+		}
+	}
+	for _, it := range st.Fields("XDP:X TC:T CgroupSKB:d SocketFilter:u LWT:w SKSKB:S SocketMessage:M ReusePort:v FlowDissector:n SockOpt:c") {
+		r, k, _ := st.Cut(it, ":")
+		ops = append(ops, OpSpec{"(*ruraq." + r + ").Bytes", CtxField, 0, "", mk(k), Pure, 0, 0, decArgs("c"), RetSlice})
+	}
+	for _, r := range sp(`Sock|Family Type Protocol|a
+SockAddr|Family Type Protocol|b
+SockOpt|Level Option RetVal|c
+SockOps|Operation LocalPort|e
+CgroupDevice|Minor|g
+Sysctl|Position|h
+RetProbe|ReturnValue|i
+PerfEvent|SamplePeriod|j
+LIRCMode2|Sample|k
+XDP|ReadAt|X||E|cbs
+Netfilter|ReadAt|l|G|E|cbs
+BinaryParameters|ReadAt|L|GS|E|tbs
+CgroupSKB|ReportCongestion|d||V|c
+FlowDissector|SetFlow|n||V|cssgg
+SockAddr|AddrPort|b|P|G|c
+SockAddr|SetAddrPort|b||E|cg
+SockAddr|BypassCap|b||V|c
+SockOpt|SetBytes|c||E|cb
+SockOpt|SetRetVal|c||E|cs
+SocketLookup|AddrPort|p|P|G|c
+RawTracepoint|Arg|q|P|S|co
+Probe|Registers|i|P|P|c
+TaskIter|Task|r|PN|N|c`, "\n") {
+		p := sp(r, "|")
+		fl, rt, ar := "P", "S", "c"
+		if len(p) > 3 {
+			fl, rt, ar = p[3], p[4], p[5]
+		}
+		batch(CtxField, "(*ruraq."+p[0]+").", mk(p[2]), decFlags(fl), RetKind(decEnum(retT, rt)), ar, p[1])
+	}
+	pfx := ""
+	for _, r := range sp(`@|FieldExists|P|B|o
+=|Arena.Alloc|GNA|N|a
+=|CPUMap.Redirect XSKMap.Redirect||D|mss
+encoding/binary.|BigEndian.Uint16 BigEndian.Uint32 BigEndian.Uint64 LittleEndian.Uint16 LittleEndian.Uint32 LittleEndian.Uint64|P|S|b
+bytes.|Equal HasPrefix HasSuffix Contains|P|B|bb
+=|Compare Count|P|S|bb
+=|IndexByte LastIndexByte|P|S|bs
+=|TrimRight|P|L|bb
+strings.|HasPrefix HasSuffix Contains|P|B|bb
+=|IndexByte|P|S|bs
+=|CutPrefix CutSuffix|P|G|bb
+internal/bytealg.|Equal|P|B|bb
+=|Compare Index IndexString Count CountString|P|S|bb
+=|IndexByte IndexByteString LastIndexByte|P|S|bs
+=|MakeNoZero|P|L|s
+math/rand/v2.|Uint64 Int32 Int64||S|
+=|IntN UintN Int32N Uint32N Int64N Uint64N||S|s
+time.|Since||S|g
+time.Time.|Sub|P|S|gg
+=|Add|P|G|gs
+=|Before After Equal|P|B|gg
+time.Duration.|Nanoseconds Microseconds Milliseconds|P|S|s
+net/netip.|MustParseAddr MustParseAddrPort MustParsePrefix|P|G|o
+=|AddrFrom4 AddrFrom16|P|G|g
+=|AddrPortFrom PrefixFrom|P|G|gs
+hash/fnv.|New32a New64a|P|G|
+hash/maphash.|Comparable|P|S|sv
+=|WriteComparable||V|pv
+=|runtime_rand||S|
+=|runtime_memhash|P|S|pss
+|unique.Make|P|G|v
+maps.|All Keys Values||G|m
+log/slog.|Debug Info Warn Error|L|V|b
+=|Log LogAttrs|L|V|csb
+|crypto/internal/fips140/subtle.XORBytes||S|bbb`, "\n") {
+		p := sp(r, "|")
+		if p[0] != "=" {
+			pfx = exp(p[0])
+		}
+		batch(ISAIntrinsic, pfx, 0, decFlags(p[2]), RetKind(decEnum(retT, p[3])), p[4], p[1])
+	}
+	for _, r := range sp(`G||context.Background context.TODO
+V|v|runtime.KeepAlive
+S|v|internal/abi.Escape
+P|p|internal/abi.NoEscape weak.runtime_registerWeakPointer weak.runtime_makeStrongFromWeak log/slog.New
+B||runtime/secret.Enabled
+V|n|runtime/secret.Do
+V|p|log/slog.SetDefault`, "\n") {
+		p := sp(r, "|")
+		batch(EnvZero, "", 0, Pure, RetKind(decEnum(retT, p[0])), p[1], p[2])
+	}
+	return ops
+}
+
+func OpSpecs() []OpSpec { return slices.Clone(opSpecTable) }
+
+func LookupOpSpec(s string) (OpSpec, bool) {
+	if s == "" {
+		return OpSpec{}, false
+	}
+	if op, ok := findSpec(opSpecTable, func(o OpSpec) bool { return o.GoSym == s }); ok {
+		return op, true
+	}
+	return findSpec(opSpecTable, func(o OpSpec) bool { return o.Kfunc == s })
+}
+
+func LookupOpByKfunc(n string) (OpSpec, bool) {
+	if n == "" {
+		return OpSpec{}, false
+	}
+	return findSpec(opSpecTable, func(o OpSpec) bool { return o.Category == KfuncCall && o.Kfunc == n })
+}
+
+func LookupOpByHelper(fn ba.BuiltinFunc) (OpSpec, bool) {
+	if fn == 0 {
+		return OpSpec{}, false
+	}
+	return findSpec(opSpecTable, func(o OpSpec) bool { return o.Category == HelperCall && o.Helper == fn })
+}
 
 const (
 	KfAcquire KfuncFlag = 1 << iota
@@ -42,10 +437,6 @@ const (
 	KfSleepable
 	KfRCU
 )
-
-// KfuncOwnershipEffect classifies how a kernel operation affects reference
-// ownership.
-type KfuncOwnershipEffect uint8
 
 const (
 	KfuncOwnershipNone KfuncOwnershipEffect = iota
@@ -56,28 +447,10 @@ const (
 	KfuncOwnershipReleaseSlot
 )
 
-// KfuncExecutionPolicy captures target execution constraints for a kernel
-// operation.
-type KfuncExecutionPolicy struct {
-	AllowedKinds     []ebpf.ProgramType
-	AllowedHooks     []string
-	RequireSleepable bool
-	ForbiddenHooks   []string
-	ForbidInRCU      bool
-}
-
-// KernelCallKind distinguishes stable helper IDs from BTF-resolved kfunc
-// symbols.
-type KernelCallKind uint8
-
 const (
 	KernelCallHelper KernelCallKind = iota
 	KernelCallKfunc
 )
-
-// ResourceOwnership describes how a kernel call acquires, borrows, or releases
-// a kernel-managed resource.
-type ResourceOwnership uint8
 
 const (
 	OwnershipNone ResourceOwnership = iota
@@ -85,9 +458,6 @@ const (
 	OwnershipRelease
 	OwnershipTrustedArg
 )
-
-// KernelCallFlag records behavioral constraints and side effects of a kernel call.
-type KernelCallFlag uint16
 
 const (
 	CallSleepable KernelCallFlag = 1 << iota
@@ -98,531 +468,179 @@ const (
 	CallArenaArg
 )
 
-// MemoryEffects summarizes high-level memory side effects of a kernel call.
-type MemoryEffects struct {
-	WritePacket bool
-}
-
-// KernelResourceContract describes a canonical kernel-managed or local-object
-// resource class shared by recognition, ownership, BTF emission, and lowering.
-type KernelResourceContract struct {
-	GoTypeName           string
-	BTFStructName        string
-	KernelManaged        bool
-	StackOnly            bool
-	KptrSupported        bool
-	AcquireKfunc         string
-	ReleaseKfunc         string
-	RequiresRCUOnKptrAcq bool
-	OpaqueNonAllocatable bool
-	ABIVariant           string
-}
-
-// KernelOperationContract is the compiler-owned semantic catalog entry for an
-// external kfunc symbol.
-type KernelOperationContract struct {
-	Symbol            string
-	Resource          string
-	Flags             KfuncFlag
-	Ownership         KfuncOwnershipEffect
-	MemoryEffect      string
-	Execution         KfuncExecutionPolicy
-	RequiresGPL       bool
-	RequiresKernelBTF bool
-	ParamCount        int
-	ReturnsPointer    bool
-	ReturnsVoid       bool
-	ABIVariant        string
-}
-
-// KernelCallSpec is the shared descriptor for one BPF helper or kfunc.
-type KernelCallSpec struct {
-	GoReceiver string             `json:"goReceiver,omitempty"`
-	GoName     string             `json:"goName"`
-	Kind       KernelCallKind     `json:"kind"`
-	Helper     asm.BuiltinFunc    `json:"helper,omitempty"`
-	BTFSymbol  string             `json:"btfSymbol,omitempty"`
-	Ownership  ResourceOwnership  `json:"ownership"`
-	Resource   string             `json:"resource,omitempty"`
-	ReleaseBy  string             `json:"releaseBy,omitempty"`
-	Flags      KernelCallFlag     `json:"flags,omitempty"`
-	Effects    MemoryEffects      `json:"-"`
-	Programs   []ebpf.ProgramType `json:"programs,omitempty"`
-	ResultKind types.BasicKind    `json:"resultKind,omitempty"`
-
-	Operation KernelOperationContract `json:"-"`
-}
-
-// MarshalJSON encodes the declarative registry fields with readable enum
-// names. Lowering-only implementation details are deliberately omitted.
-func (spec KernelCallSpec) MarshalJSON() ([]byte, error) {
-	kind := "helper"
-	if spec.Kind == KernelCallKfunc {
-		kind = "kfunc"
+type (
+	MemoryEffects        struct{ WritePacket bool }
+	KfuncExecutionPolicy struct {
+		AllowedKinds     []eb.ProgramType
+		AllowedHooks     []string
+		RequireSleepable bool
+		ForbiddenHooks   []string
+		ForbidInRCU      bool
 	}
-	ownership := "none"
-	switch spec.Ownership {
-	case OwnershipAcquire:
-		ownership = "acquire"
-	case OwnershipRelease:
-		ownership = "release"
-	case OwnershipTrustedArg:
-		ownership = "trusted-argument"
+	KernelResourceContract struct {
+		GoTypeName, BTFStructName  string
+		KernelManaged, StackOnly   bool
+		KptrSupported              bool
+		AcquireKfunc, ReleaseKfunc string
+		RequiresRCUOnKptrAcq       bool
+		OpaqueNonAllocatable       bool
+		ABIVariant                 string
 	}
-	var flags []string
-	for _, flag := range []struct {
-		bit  KernelCallFlag
-		name string
-	}{
-		{CallSleepable, "sleepable"},
-		{CallRCU, "rcu"},
-		{CallDestructive, "destructive"},
-		{CallNullableReturn, "nullable-return"},
-		{CallInvalidatesPacket, "invalidates-packet"},
-		{CallArenaArg, "arena-argument"},
-	} {
-		if spec.Flags&flag.bit != 0 {
-			flags = append(flags, flag.name)
+	KernelOperationContract struct {
+		Symbol, Resource               string
+		Flags                          KfuncFlag
+		Ownership                      KfuncOwnershipEffect
+		MemoryEffect                   string
+		Execution                      KfuncExecutionPolicy
+		RequiresGPL, RequiresKernelBTF bool
+		ParamCount                     int
+		ReturnsPointer, ReturnsVoid    bool
+		ABIVariant                     string
+	}
+	KernelCallSpec struct {
+		GoReceiver string                  `json:"goReceiver,omitempty"`
+		GoName     string                  `json:"goName"`
+		Kind       KernelCallKind          `json:"kind"`
+		Helper     ba.BuiltinFunc          `json:"helper,omitempty"`
+		BTFSymbol  string                  `json:"btfSymbol,omitempty"`
+		Ownership  ResourceOwnership       `json:"ownership"`
+		Resource   string                  `json:"resource,omitempty"`
+		ReleaseBy  string                  `json:"releaseBy,omitempty"`
+		Flags      KernelCallFlag          `json:"flags,omitempty"`
+		Effects    MemoryEffects           `json:"-"`
+		Programs   []eb.ProgramType        `json:"programs,omitempty"`
+		ResultKind types.BasicKind         `json:"resultKind,omitempty"`
+		Operation  KernelOperationContract `json:"-"`
+	}
+)
+
+func (s KernelCallSpec) MarshalJSON() ([]byte, error) {
+	k, h := "helper", s.Helper.String()
+	if s.Kind == KernelCallKfunc {
+		k, h = "kfunc", ""
+	}
+	var fl []string
+	for i, n := range [6]string{"sleepable", "rcu", "destructive", "nullable-return", "invalidates-packet", "arena-argument"} {
+		if s.Flags&(1<<i) != 0 {
+			fl = append(fl, n)
 		}
 	}
-	programs := make([]string, 0, len(spec.Programs))
-	for _, program := range spec.Programs {
-		programs = append(programs, program.String())
-	}
-	var helper string
-	if spec.Kind == KernelCallHelper {
-		helper = spec.Helper.String()
+	pr := make([]string, len(s.Programs))
+	for i, p := range s.Programs {
+		pr[i] = p.String()
 	}
 	return json.Marshal(map[string]any{
-		"goReceiver": spec.GoReceiver,
-		"goName":     spec.GoName,
-		"kind":       kind,
-		"helper":     helper,
-		"btfSymbol":  spec.BTFSymbol,
-		"ownership":  ownership,
-		"resource":   spec.Resource,
-		"releaseBy":  spec.ReleaseBy,
-		"flags":      flags,
-		"programs":   programs,
+		"goReceiver": s.GoReceiver, "goName": s.GoName, "kind": k, "helper": h, "btfSymbol": s.BTFSymbol,
+		"ownership": [4]string{"none", "acquire", "release", "trusted-argument"}[s.Ownership],
+		"resource":  s.Resource, "releaseBy": s.ReleaseBy, "flags": fl, "programs": pr,
 	})
 }
 
 var kernelResourceCatalog = map[string]KernelResourceContract{
-	"Task": {
-		GoTypeName:           "Task",
-		BTFStructName:        "task_struct",
-		KernelManaged:        true,
-		KptrSupported:        true,
-		AcquireKfunc:         "bpf_task_acquire",
-		ReleaseKfunc:         "bpf_task_release",
-		RequiresRCUOnKptrAcq: false,
-		OpaqueNonAllocatable: false,
-		ABIVariant:           "linux-task-v1",
-	},
-	"KernelSocket": {
-		GoTypeName:           "KernelSocket",
-		BTFStructName:        "bpf_ksock",
-		KernelManaged:        true,
-		KptrSupported:        true,
-		AcquireKfunc:         "bpf_ksock_acquire",
-		ReleaseKfunc:         "bpf_ksock_release",
-		RequiresRCUOnKptrAcq: true,
-		OpaqueNonAllocatable: true,
-		ABIVariant:           "linux-7.3-ksock-v1",
-	},
-	"fileDynptr": {
-		GoTypeName:           "fileDynptr",
-		BTFStructName:        "bpf_dynptr",
-		KernelManaged:        true,
-		StackOnly:            true,
-		KptrSupported:        false,
-		ReleaseKfunc:         "bpf_dynptr_file_discard",
-		OpaqueNonAllocatable: true,
-		ABIVariant:           "linux-7.3-file-dynptr-v1",
-	},
-	"iterNum": {
-		GoTypeName:           "iterNum",
-		BTFStructName:        BPFIterNumStructName,
-		KernelManaged:        true,
-		StackOnly:            true,
-		KptrSupported:        false,
-		ReleaseKfunc:         BPFIterNumDestroyKfunc,
-		OpaqueNonAllocatable: true,
-		ABIVariant:           "linux-6.4-iter-num-v1",
-	},
+	"Task":         {"Task", "task_struct", true, false, true, "bpf_task_acquire", "bpf_task_release", false, false, "linux-task-v1"},
+	"KernelSocket": {"KernelSocket", "bpf_ksock", true, false, true, "bpf_ksock_acquire", "bpf_ksock_release", true, true, "linux-7.3-ksock-v1"},
+	"fileDynptr":   {"fileDynptr", "bpf_dynptr", true, true, false, "", "bpf_dynptr_file_discard", false, true, "linux-7.3-file-dynptr-v1"},
+	"iterNum":      {"iterNum", BPFIterNumStructName, true, true, false, "", BPFIterNumDestroyKfunc, false, true, "linux-6.4-iter-num-v1"},
 }
 
-func kernelCallFromOperation(operation KernelOperationContract) KernelCallSpec {
-	spec := KernelCallSpec{
-		GoName:    operation.Symbol,
-		Kind:      KernelCallKfunc,
-		BTFSymbol: operation.Symbol,
-		Resource:  operation.Resource,
-		Operation: operation,
-	}
-	switch operation.Ownership {
-	case KfuncOwnershipAcquire:
-		spec.Ownership = OwnershipAcquire
-	case KfuncOwnershipRelease, KfuncOwnershipReleaseSlot:
-		spec.Ownership = OwnershipRelease
-	case KfuncOwnershipBorrow, KfuncOwnershipInitSlot:
-		spec.Ownership = OwnershipTrustedArg
-	}
-	if operation.Flags&KfSleepable != 0 {
-		spec.Flags |= CallSleepable
-	}
-	if operation.Flags&KfRCU != 0 {
-		spec.Flags |= CallRCU
-	}
-	if operation.Flags&KfRetNull != 0 {
-		spec.Flags |= CallNullableReturn
-	}
-	if operation.Ownership == KfuncOwnershipRelease || operation.Ownership == KfuncOwnershipReleaseSlot {
-		spec.Flags |= CallDestructive
-	}
-	if spec.Ownership == OwnershipAcquire {
-		resource, ok := kernelResourceCatalog[operation.Resource]
-		if !ok {
-			return spec
-		}
-		spec.ReleaseBy = resource.ReleaseKfunc
-	}
-	spec.Programs = slices.Clone(operation.Execution.AllowedKinds)
-	return spec
-}
+var kernelCallTable = buildKernelCallTable()
 
-func kernelHelperCall(helper asm.BuiltinFunc, name string) KernelCallSpec {
-	return KernelCallSpec{GoName: name, Kind: KernelCallHelper, Helper: helper}
-}
-
-func kernelHelperCallWithEffects(helper asm.BuiltinFunc, receiver, name string, flags KernelCallFlag, effects MemoryEffects) KernelCallSpec {
-	return KernelCallSpec{
-		GoReceiver: receiver,
-		GoName:     name,
-		Kind:       KernelCallHelper,
-		Helper:     helper,
-		Flags:      flags,
-		Effects:    effects,
+func buildKernelCallTable() []KernelCallSpec {
+	sy, ls, fb := eb.Syscall, eb.LSM, []string{"socket_sendmsg"}
+	execs := [5]KfuncExecutionPolicy{
+		{}, {[]eb.ProgramType{sy}, nil, true, fb, true}, {[]eb.ProgramType{sy, ls}, nil, false, fb, false},
+		{[]eb.ProgramType{sy, ls}, nil, true, fb, true}, {[]eb.ProgramType{ls}, []string{"bprm_check_security"}, true, nil, true},
 	}
-}
-
-func kernelKfuncCall(symbol, resource string, ownership ResourceOwnership, releaseBy string, flags KernelCallFlag) KernelCallSpec {
-	return KernelCallSpec{
-		GoName:    symbol,
-		Kind:      KernelCallKfunc,
-		BTFSymbol: symbol,
-		Ownership: ownership,
-		Resource:  resource,
-		ReleaseBy: releaseBy,
-		Flags:     flags,
+	opM := map[string][2]string{}
+	for _, it := range st.Fields("task_acquire:read_trusted_ref:0 task_release:consume_owned_ref:0 rcu_read_lock:enter_rcu_read:0 rcu_read_unlock:exit_rcu_read:0 ksock_create:read_opts_write_errno:1 ksock_connect:read_addr_union:1 ksock_acquire:read_protected_ref:2 ksock_send:read_payload_buffer:3 ksock_release:consume_owned_ref:2 dynptr_from_file:init_file_dynptr_slot:4 dynptr_file_discard:consume_file_dynptr_slot:4 iter_num_new:init_iter_num_slot:0 iter_num_next:advance_iter_num_slot:0 iter_num_destroy:consume_iter_num_slot:0") {
+		p := st.Split(it, ":")
+		opM["bpf_"+p[0]] = [2]string{p[1], p[2]}
 	}
-}
-
-var kernelCallTable = [...]KernelCallSpec{
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            "bpf_task_acquire",
-		Resource:          "Task",
-		Flags:             KfAcquire | KfRetNull | KfRCU,
-		Ownership:         KfuncOwnershipAcquire,
-		MemoryEffect:      "read_trusted_ref",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ReturnsPointer:    true,
-		ABIVariant:        "linux-task-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            "bpf_task_release",
-		Resource:          "Task",
-		Flags:             KfRelease,
-		Ownership:         KfuncOwnershipRelease,
-		MemoryEffect:      "consume_owned_ref",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ReturnsVoid:       true,
-		ABIVariant:        "linux-task-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            "bpf_rcu_read_lock",
-		MemoryEffect:      "enter_rcu_read",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        0,
-		ReturnsVoid:       true,
-		ABIVariant:        "linux-rcu-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            "bpf_rcu_read_unlock",
-		MemoryEffect:      "exit_rcu_read",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        0,
-		ReturnsVoid:       true,
-		ABIVariant:        "linux-rcu-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_ksock_create",
-		Resource:     "KernelSocket",
-		Flags:        KfAcquire | KfRetNull | KfSleepable,
-		Ownership:    KfuncOwnershipAcquire,
-		MemoryEffect: "read_opts_write_errno",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:     []ebpf.ProgramType{ebpf.Syscall},
-			RequireSleepable: true,
-			ForbiddenHooks:   []string{"socket_sendmsg"},
-			ForbidInRCU:      true,
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        3,
-		ReturnsPointer:    true,
-		ABIVariant:        "linux-7.3-ksock-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_ksock_connect",
-		Resource:     "KernelSocket",
-		Flags:        KfSleepable,
-		Ownership:    KfuncOwnershipBorrow,
-		MemoryEffect: "read_addr_union",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:     []ebpf.ProgramType{ebpf.Syscall},
-			RequireSleepable: true,
-			ForbiddenHooks:   []string{"socket_sendmsg"},
-			ForbidInRCU:      true,
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        3,
-		ABIVariant:        "linux-7.3-ksock-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_ksock_acquire",
-		Resource:     "KernelSocket",
-		Flags:        KfAcquire | KfRetNull | KfRCU,
-		Ownership:    KfuncOwnershipAcquire,
-		MemoryEffect: "read_protected_ref",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:   []ebpf.ProgramType{ebpf.Syscall, ebpf.LSM},
-			ForbiddenHooks: []string{"socket_sendmsg"},
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ReturnsPointer:    true,
-		ABIVariant:        "linux-7.3-ksock-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_ksock_send",
-		Resource:     "KernelSocket",
-		Flags:        KfSleepable,
-		Ownership:    KfuncOwnershipBorrow,
-		MemoryEffect: "read_payload_buffer",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:     []ebpf.ProgramType{ebpf.Syscall, ebpf.LSM},
-			RequireSleepable: true,
-			ForbiddenHooks:   []string{"socket_sendmsg"},
-			ForbidInRCU:      true,
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        3,
-		ABIVariant:        "linux-7.3-ksock-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_ksock_release",
-		Resource:     "KernelSocket",
-		Flags:        KfRelease,
-		Ownership:    KfuncOwnershipRelease,
-		MemoryEffect: "consume_owned_ref",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:   []ebpf.ProgramType{ebpf.Syscall, ebpf.LSM},
-			ForbiddenHooks: []string{"socket_sendmsg"},
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ReturnsVoid:       true,
-		ABIVariant:        "linux-7.3-ksock-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_dynptr_from_file",
-		Resource:     "fileDynptr",
-		Flags:        KfSleepable,
-		Ownership:    KfuncOwnershipInitSlot,
-		MemoryEffect: "init_file_dynptr_slot",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:     []ebpf.ProgramType{ebpf.LSM},
-			AllowedHooks:     []string{"bprm_check_security"},
-			RequireSleepable: true,
-			ForbidInRCU:      true,
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        3,
-		ABIVariant:        "linux-7.3-file-dynptr-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:       "bpf_dynptr_file_discard",
-		Resource:     "fileDynptr",
-		Flags:        KfRelease,
-		Ownership:    KfuncOwnershipReleaseSlot,
-		MemoryEffect: "consume_file_dynptr_slot",
-		Execution: KfuncExecutionPolicy{
-			AllowedKinds:     []ebpf.ProgramType{ebpf.LSM},
-			AllowedHooks:     []string{"bprm_check_security"},
-			RequireSleepable: true,
-			ForbidInRCU:      true,
-		},
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ABIVariant:        "linux-7.3-file-dynptr-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            BPFIterNumNewKfunc,
-		Resource:          "iterNum",
-		Ownership:         KfuncOwnershipInitSlot,
-		MemoryEffect:      "init_iter_num_slot",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        3,
-		ABIVariant:        "linux-6.4-iter-num-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            BPFIterNumNextKfunc,
-		Resource:          "iterNum",
-		Flags:             KfRetNull,
-		Ownership:         KfuncOwnershipBorrow,
-		MemoryEffect:      "advance_iter_num_slot",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ReturnsPointer:    true,
-		ABIVariant:        "linux-6.4-iter-num-v1",
-	}),
-	kernelCallFromOperation(KernelOperationContract{
-		Symbol:            BPFIterNumDestroyKfunc,
-		Resource:          "iterNum",
-		Flags:             KfRelease,
-		Ownership:         KfuncOwnershipReleaseSlot,
-		MemoryEffect:      "consume_iter_num_slot",
-		RequiresGPL:       true,
-		RequiresKernelBTF: true,
-		ParamCount:        1,
-		ReturnsVoid:       true,
-		ABIVariant:        "linux-6.4-iter-num-v1",
-	}),
-	kernelHelperCall(asm.FnTracePrintk, "FnTracePrintk"),
-	kernelHelperCall(asm.FnGetCurrentPidTgid, "FnGetCurrentPidTgid"),
-	kernelHelperCall(asm.FnKtimeGetNs, "FnKtimeGetNs"),
-	{GoName: "CurrentCPU", Kind: KernelCallHelper, Helper: asm.FnGetSmpProcessorId, ResultKind: types.Uint32},
-	kernelHelperCall(asm.FnGetCurrentUidGid, "FnGetCurrentUidGid"),
-	kernelHelperCall(asm.FnGetCurrentComm, "FnGetCurrentComm"),
-	kernelHelperCall(asm.FnGetPrandomU32, "FnGetPrandomU32"),
-	kernelHelperCall(asm.FnProbeReadKernel, "FnProbeReadKernel"),
-	kernelHelperCall(asm.FnProbeReadUser, "FnProbeReadUser"),
-	kernelHelperCall(asm.FnGetStackid, "FnGetStackid"),
-	kernelHelperCall(asm.FnGetCurrentTaskBtf, "FnGetCurrentTaskBtf"),
-	kernelHelperCall(asm.FnTaskPtRegs, "FnTaskPtRegs"),
-	kernelHelperCall(asm.FnTaskStorageGet, "FnTaskStorageGet"),
-	kernelHelperCall(asm.FnTaskStorageDelete, "FnTaskStorageDelete"),
-	kernelHelperCall(asm.FnMapLookupElem, "FnMapLookupElem"),
-	kernelHelperCall(asm.FnMapUpdateElem, "FnMapUpdateElem"),
-	kernelHelperCall(asm.FnMapDeleteElem, "FnMapDeleteElem"),
-	kernelHelperCall(asm.FnMapPushElem, "FnMapPushElem"),
-	kernelHelperCall(asm.FnMapPopElem, "FnMapPopElem"),
-	kernelHelperCall(asm.FnMapPeekElem, "FnMapPeekElem"),
-	kernelHelperCall(asm.FnSpinLock, "FnSpinLock"),
-	kernelHelperCall(asm.FnSpinUnlock, "FnSpinUnlock"),
-	kernelHelperCall(asm.FnTimerInit, "FnTimerInit"),
-	kernelHelperCall(asm.FnTimerSetCallback, "FnTimerSetCallback"),
-	kernelHelperCall(asm.FnTimerStart, "FnTimerStart"),
-	kernelHelperCall(asm.FnRingbufOutput, "FnRingbufOutput"),
-	kernelHelperCall(asm.FnRingbufReserve, "FnRingbufReserve"),
-	kernelHelperCall(asm.FnRingbufSubmit, "FnRingbufSubmit"),
-	kernelHelperCall(asm.FnRingbufDiscard, "FnRingbufDiscard"),
-	kernelHelperCall(asm.FnPerfEventOutput, "FnPerfEventOutput"),
-	kernelHelperCall(asm.FnTailCall, "FnTailCall"),
-	kernelHelperCall(asm.FnRedirect, "FnRedirect"),
-	kernelHelperCall(asm.FnGetStack, "FnGetStack"),
-	kernelHelperCall(asm.FnRedirectMap, "FnRedirectMap"),
-	kernelHelperCall(asm.FnSkRedirectMap, "FnSkRedirectMap"),
-	kernelHelperCall(asm.FnSkRedirectHash, "FnSkRedirectHash"),
-	kernelHelperCall(asm.FnMsgRedirectMap, "FnMsgRedirectMap"),
-	kernelHelperCall(asm.FnMsgRedirectHash, "FnMsgRedirectHash"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustHead, "XDP", "AdjustHead", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
-	kernelHelperCall(asm.FnXdpGetBuffLen, "FnXdpGetBuffLen"),
-	kernelHelperCallWithEffects(asm.FnXdpAdjustTail, "XDP", "AdjustTail", CallInvalidatesPacket, MemoryEffects{WritePacket: true}),
-	kernelHelperCall(asm.FnKptrXchg, "FnKptrXchg"),
-	kernelHelperCall(asm.FnDynptrRead, "FnDynptrRead"),
-	kernelKfuncCall("bpf_obj_new_impl", "object", OwnershipAcquire, "bpf_obj_drop_impl", CallNullableReturn),
-	kernelKfuncCall("bpf_obj_drop_impl", "object", OwnershipRelease, "", CallDestructive),
-	kernelKfuncCall("bpf_arena_alloc_pages", "arena_allocation", OwnershipAcquire, "bpf_arena_free_pages", CallNullableReturn|CallArenaArg),
-	kernelKfuncCall("bpf_arena_free_pages", "arena_allocation", OwnershipRelease, "", CallDestructive|CallArenaArg),
-	kernelKfuncCall(bpfResLockKfunc, "resource_spin_lock", OwnershipAcquire, bpfResUnlockKfunc, 0),
-	kernelKfuncCall(bpfResUnlockKfunc, "resource_spin_lock", OwnershipRelease, "", CallDestructive),
-	kernelKfuncCall(bpfWQInitKfunc, "workqueue", OwnershipNone, "", 0),
-	kernelKfuncCall(bpfWQSetCallbackKfunc, "workqueue", OwnershipNone, "", 0),
-	kernelKfuncCall(bpfWQSetCallbackImpl, "workqueue", OwnershipNone, "", 0),
-	kernelKfuncCall(bpfWQStartKfunc, "workqueue", OwnershipNone, "", CallSleepable),
-	kernelKfuncCall("bpf_dynptr_from_xdp", "xdp_dynptr", OwnershipNone, "", 0),
-	kernelKfuncCall("bpf_dynptr_from_skb", "skb_dynptr", OwnershipNone, "", 0),
-}
-
-// KernelCallSpecs returns the compiler's helper and kfunc registry. The
-// returned slice is a copy independent of the internal table.
-func KernelCallSpecs() []KernelCallSpec {
-	return slices.Clone(kernelCallTable[:])
-}
-
-// LookupKernelCallByHelper looks up a BPF helper descriptor by its builtin ID.
-func LookupKernelCallByHelper(helper asm.BuiltinFunc) (KernelCallSpec, bool) {
-	for _, call := range kernelCallTable {
-		if call.Kind == KernelCallHelper && call.Helper == helper {
-			return call, true
+	resN := [9]string{"", "Task", "object", "arena_allocation", "resource_spin_lock", "fileDynptr", "iterNum", "workqueue", "KernelSocket"}
+	relBy := map[string]string{"bpf_obj_new_impl": "bpf_obj_drop_impl", "bpf_arena_alloc_pages": "bpf_arena_free_pages", "bpf_res_spin_lock_irqsave": "bpf_res_spin_unlock_irqrestore"}
+	seenH := map[ba.BuiltinFunc]bool{}
+	var specs []KernelCallSpec
+	for _, op := range opSpecTable {
+		if op.Category == KfuncCall {
+			s := KernelCallSpec{GoName: op.Kfunc, Kind: KernelCallKfunc, BTFSymbol: op.Kfunc, Resource: resN[op.Resource]}
+			for i, b := range [6]OpFlags{RequireSleepable, OpRCU, OpDestructive, OpRetNull, InvalidatesPkt, OpArenaArg} {
+				if op.Flags&b != 0 {
+					s.Flags |= 1 << uint(i)
+				}
+			}
+			if m, ok := opM[op.Kfunc]; ok {
+				kfl := [6]KfuncFlag{0, KfAcquire, 0, KfRelease, 0, KfRelease}[op.Lifecycle]
+				for i, b := range [3]OpFlags{OpRetNull, RequireSleepable, OpRCU} {
+					if op.Flags&b != 0 {
+						kfl |= KfRetNull << uint(i)
+					}
+				}
+				pc, abi := 0, "linux-rcu-v1"
+				for _, a := range op.Args {
+					if a != ArgNone {
+						pc++
+					}
+				}
+				if r, ok := kernelResourceCatalog[s.Resource]; ok {
+					abi = r.ABIVariant
+				}
+				ex, ko := execs[m[1][0]-'0'], KfuncOwnershipEffect(op.Lifecycle)
+				s.Programs = slices.Clone(ex.AllowedKinds)
+				s.Operation = KernelOperationContract{op.Kfunc, s.Resource, kfl, ko, m[0], ex, true, true, pc, op.Ret == RetPtr || op.Ret == RetPtrNull, op.Ret == RetVoid, abi}
+				s.Ownership = [6]ResourceOwnership{0, OwnershipAcquire, OwnershipTrustedArg, OwnershipRelease, OwnershipTrustedArg, OwnershipRelease}[ko]
+				if s.Ownership == OwnershipAcquire {
+					s.ReleaseBy = kernelResourceCatalog[s.Resource].ReleaseKfunc
+				} else if s.Ownership == OwnershipRelease {
+					s.Flags |= CallDestructive
+				}
+			} else {
+				if op.Kfunc == "bpf_dynptr_from_xdp" {
+					s.Resource = "xdp_dynptr"
+				} else if op.Kfunc == "bpf_dynptr_from_skb" {
+					s.Resource = "skb_dynptr"
+				}
+				s.ReleaseBy, s.Ownership = relBy[op.Kfunc], [6]ResourceOwnership{0, OwnershipAcquire, 0, OwnershipRelease}[op.Lifecycle]
+			}
+			specs = append(specs, s)
+		} else if op.Category == HelperCall && !seenH[op.Helper] {
+			seenH[op.Helper] = true
+			s := KernelCallSpec{GoName: op.Helper.String(), Kind: KernelCallHelper, Helper: op.Helper}
+			switch op.Helper {
+			case ba.FnGetSmpProcessorId:
+				s.GoName, s.ResultKind = "CurrentCPU", types.Uint32
+			case ba.FnXdpAdjustHead:
+				s.GoReceiver, s.GoName, s.Flags, s.Effects = "XDP", "AdjustHead", CallInvalidatesPacket, MemoryEffects{true}
+			case ba.FnXdpAdjustTail:
+				s.GoReceiver, s.GoName, s.Flags, s.Effects = "XDP", "AdjustTail", CallInvalidatesPacket, MemoryEffects{true}
+			}
+			specs = append(specs, s)
 		}
 	}
-	return KernelCallSpec{}, false
+	return specs
 }
 
-// LookupKernelCallByName looks up a helper or kfunc descriptor by Go name or
-// BTF symbol name.
-func LookupKernelCallByName(name string) (KernelCallSpec, bool) {
-	if name == "" {
+func KernelCallSpecs() []KernelCallSpec { return slices.Clone(kernelCallTable) }
+
+func LookupKernelCallByHelper(h ba.BuiltinFunc) (KernelCallSpec, bool) {
+	return findSpec(kernelCallTable, func(c KernelCallSpec) bool { return c.Kind == KernelCallHelper && c.Helper == h })
+}
+
+func LookupKernelCallByName(n string) (KernelCallSpec, bool) {
+	if n == "" {
 		return KernelCallSpec{}, false
 	}
-	for _, call := range kernelCallTable {
-		if call.GoName == name || (call.BTFSymbol != "" && call.BTFSymbol == name) {
-			return call, true
-		}
-	}
-	return KernelCallSpec{}, false
+	return findSpec(kernelCallTable, func(c KernelCallSpec) bool { return c.GoName == n || c.BTFSymbol == n })
 }
 
-// LookupKernelCallByGoName looks up a helper or kfunc descriptor by Go receiver
-// and method/function name.
-func LookupKernelCallByGoName(receiver, name string) (KernelCallSpec, bool) {
-	for _, call := range kernelCallTable {
-		if call.GoReceiver == receiver && call.GoName == name {
-			return call, true
-		}
-	}
-	return KernelCallSpec{}, false
+func LookupKernelCallByGoName(r, n string) (KernelCallSpec, bool) {
+	return findSpec(kernelCallTable, func(c KernelCallSpec) bool { return c.GoReceiver == r && c.GoName == n })
 }
 
-// LookupKernelCallByBTF looks up a kfunc descriptor by its BTF symbol name.
-func LookupKernelCallByBTF(symbol string) (KernelCallSpec, bool) {
-	for _, call := range kernelCallTable {
-		if call.Kind == KernelCallKfunc && call.BTFSymbol == symbol {
-			return call, true
-		}
-	}
-	return KernelCallSpec{}, false
+func LookupKernelCallByBTF(s string) (KernelCallSpec, bool) {
+	return findSpec(kernelCallTable, func(c KernelCallSpec) bool { return c.Kind == KernelCallKfunc && c.BTFSymbol == s })
 }
 
-// LookupKernelResourceContract returns the resource contract for goTypeName.
-func LookupKernelResourceContract(goTypeName string) (KernelResourceContract, bool) {
-	contract, ok := kernelResourceCatalog[goTypeName]
-	return contract, ok
+func LookupKernelResourceContract(n string) (KernelResourceContract, bool) {
+	c, ok := kernelResourceCatalog[n]
+	return c, ok
 }

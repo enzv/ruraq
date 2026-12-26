@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"go/token"
-	"go/types"
+	ty "go/types"
 	"os"
-	"strings"
+	"slices"
+	"strconv"
+	st "strings"
 
+	eb "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 
 	"ruraq.dev/internal/diag"
@@ -18,17 +22,13 @@ import (
 	"ruraq.dev/internal/obj"
 )
 
-// TrampolineSlotSize is the 8-byte slot stride of Linux BPF trampoline contexts.
-const TrampolineSlotSize = 8
+const (
+	TrampolineSlotSize       = 8
+	DefaultHostKernelBTFPath = "/sys/kernel/btf/vmlinux"
+)
 
-// DefaultHostKernelBTFPath is the default Linux kernel BTF path on the host.
-const DefaultHostKernelBTFPath = "/sys/kernel/btf/vmlinux"
-
-// HostKernelBTFPath is the default kernel BTF source when no explicit
-// -kernel-btf or CompileOptions.KernelBTF is supplied. Tests may override it.
 var HostKernelBTFPath = DefaultHostKernelBTFPath
 
-// KernelBTFLoader lazily loads and caches a kernel BTF specification.
 type KernelBTFLoader struct {
 	Explicit *btf.Spec
 	Path     string
@@ -37,7 +37,6 @@ type KernelBTFLoader struct {
 	err      error
 }
 
-// Load returns the explicit BTF spec or loads it from Path / HostKernelBTFPath.
 func (l *KernelBTFLoader) Load() (*btf.Spec, error) {
 	if l != nil && l.Explicit != nil {
 		return l.Explicit, nil
@@ -45,86 +44,385 @@ func (l *KernelBTFLoader) Load() (*btf.Spec, error) {
 	if l != nil && l.loaded {
 		return l.spec, l.err
 	}
-	path := HostKernelBTFPath
+	p := HostKernelBTFPath
 	if l != nil && l.Path != "" {
-		path = l.Path
+		p = l.Path
 	}
-	spec, err := btf.LoadSpec(path)
+	s, err := btf.LoadSpec(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			err = diag.Errorf("ruraq: default kernel BTF %s is unavailable (%v); pass -kernel-btf <path> or set CompileOptions.KernelBTF", path, err)
+			err = ef("ruraq: default kernel BTF %s is unavailable (%v); pass -kernel-btf <path> or set CompileOptions.KernelBTF", p, err)
 		} else {
-			err = diag.Wrap(fmt.Sprintf("ruraq: load kernel BTF %s", path), err)
+			err = diag.Wrap("ruraq: load kernel BTF "+p, err)
 		}
 	}
 	if l != nil {
-		l.loaded = true
-		l.spec = spec
-		l.err = err
+		l.loaded, l.spec, l.err = true, s, err
 	}
-	return spec, err
+	return s, err
 }
 
-// TrampolineBasicKind maps a BTF scalar type to the corresponding Go fixed-width BasicKind.
-func TrampolineBasicKind(typ btf.Type) types.BasicKind {
-	integer, ok := btf.UnderlyingType(typ).(*btf.Int)
-	if !ok {
-		return types.Invalid
+type (
+	ContractID       uint16
+	SectionMatchKind uint8
+	ContractFlags    uint16
+	VerdictMask      uint16
+	ContextField     = ContextFieldRead
+)
+
+const (
+	MatchExact SectionMatchKind = iota
+	MatchPrefixSlash
+	MatchPrefixColon
+)
+
+const (
+	ContractSleepable ContractFlags = 1 << iota
+	ContractPacketDirect
+	ContractAllowTailCall
+	ContractHasAttachType
+	ContractOpaqueCtx
+	ContractXDPFrags
+	ContractAllowBare
+	ContractAllowTargetSlash
+)
+
+const (
+	VerdictBitDrop VerdictMask = 1 << iota
+	VerdictBitPass
+	VerdictBitNext
+	VerdictBitTx
+	VerdictBitRedirect
+	VerdictBitAborted
+
+	verdictABIBinary VerdictMask = 1 << 8
+	verdictABIXDP    VerdictMask = 2 << 8
+	verdictABITC     VerdictMask = 3 << 8
+
+	VerdictsNone   VerdictMask = 0
+	VerdictsBinary VerdictMask = VerdictBitDrop | VerdictBitPass | verdictABIBinary
+	VerdictsXDP    VerdictMask = VerdictBitAborted | VerdictBitDrop | VerdictBitPass | VerdictBitTx | VerdictBitRedirect | verdictABIXDP
+	VerdictsTC     VerdictMask = VerdictBitPass | VerdictBitDrop | VerdictBitRedirect | verdictABITC
+	VerdictsTCX    VerdictMask = VerdictBitNext | VerdictBitPass | VerdictBitDrop | VerdictBitRedirect | verdictABITC
+	VerdictsLWT    VerdictMask = VerdictBitPass | VerdictBitDrop | verdictABITC
+)
+
+func (m VerdictMask) Allows(verdict uint8) bool { return verdict <= 5 && m&(1<<verdict) != 0 }
+
+// ContractSpec is the master declarative specification for one Linux eBPF hook.
+type ContractSpec struct {
+	ID            ContractID
+	Name          string
+	SectionPrefix string
+	Match         SectionMatchKind
+	ProgType      eb.ProgramType
+	AttachType    eb.AttachType
+	ContextName   string
+	ContextBTF    string
+	Flags         ContractFlags
+	Verdicts      VerdictMask
+	Fields        []ContextField
+}
+
+var contractSpecTable = buildContractSpecs()
+
+func parseFields(root, spec string) (out []ContextField) {
+	for _, it := range st.Fields(spec) {
+		sz := asm.Word
+		if it[0] == '*' {
+			it, sz = it[1:], asm.DWord
+		}
+		p := st.Split(it, ":")
+		off, _ := strconv.ParseInt(p[2], 10, 16)
+		path := ""
+		if root != "" && p[1] != "" {
+			path = root + "." + p[1]
+		}
+		out = append(out, ContextField{p[0], p[1], int16(off), sz, path})
 	}
-	var kinds [4]types.BasicKind
-	switch integer.Encoding {
-	case btf.Signed:
-		kinds = [4]types.BasicKind{types.Int8, types.Int16, types.Int32, types.Int64}
-	case btf.Unsigned:
-		kinds = [4]types.BasicKind{types.Uint8, types.Uint16, types.Uint32, types.Uint64}
-	case btf.Bool:
-		if integer.Size == 1 {
-			return types.Bool
+	return
+}
+
+func buildContractSpecs() []ContractSpec {
+	const (
+		fP, fC, fA, fO, fF = ContractPacketDirect, ContractAllowTailCall, ContractHasAttachType, ContractOpaqueCtx, ContractXDPFrags
+		mE, mS, mC         = MatchExact, MatchPrefixSlash, MatchPrefixColon
+		vB, vX             = VerdictsBinary, VerdictsXDP
+	)
+	pf, cf := parseFields, func(s string) ContractFlags { return ContractFlags(decBits("SPCAOFBT", s)) }
+	var out []ContractSpec
+	add := func(sec string, m SectionMatchKind, pt eb.ProgramType, at eb.AttachType, ctx, btfN string, fl ContractFlags, v VerdictMask, fs []ContextField) {
+		if at != 0 {
+			fl |= fA
+		}
+		n := sec
+		if sec == "classifier" {
+			n = "tc"
+		} else if sec == ".text" {
+			n = "export"
+		}
+		out = append(out, ContractSpec{ContractID(len(out) + 1), n, sec, m, pt, at, ctx, btfN, fl, v, fs})
+	}
+	const ab = "abcdefghijklmnopqrstuvwxyzAB"
+	ptL := [28]eb.ProgramType{
+		eb.TracePoint, eb.PerfEvent, eb.RawTracepoint, eb.RawTracepointWritable,
+		eb.SocketFilter, eb.CGroupSKB, eb.CGroupDevice, eb.CGroupSysctl,
+		eb.CGroupSockopt, eb.SockOps, eb.SkLookup, eb.FlowDissector,
+		eb.LircMode2, eb.Syscall, eb.Netfilter, eb.Tracing, eb.Extension,
+		eb.SchedCLS, eb.SchedACT, eb.LWTIn, eb.LWTOut, eb.LWTXmit,
+		eb.LWTSeg6Local, eb.SkReuseport, eb.SkSKB, eb.SkMsg, eb.LSM, eb.StructOps,
+	}
+	atL := [29]eb.AttachType{
+		0, eb.AttachCGroupInetIngress, eb.AttachCGroupInetEgress, eb.AttachCGroupDevice,
+		eb.AttachCGroupSysctl, eb.AttachCGroupGetsockopt, eb.AttachCGroupSetsockopt,
+		eb.AttachCGroupSockOps, eb.AttachSkLookup, eb.AttachFlowDissector, eb.AttachLircMode2,
+		eb.AttachNetfilter, eb.AttachTraceIter, eb.AttachTCXIngress, eb.AttachTCXEgress,
+		eb.AttachNetkitPrimary, eb.AttachNetkitPeer, eb.AttachSkReuseportSelect,
+		eb.AttachSkReuseportSelectOrMigrate, eb.AttachSkSKBStreamParser, eb.AttachSkSKBStreamVerdict,
+		eb.AttachSkSKBVerdict, eb.AttachSkMsgVerdict, eb.AttachTraceFEntry, eb.AttachTraceFExit,
+		eb.AttachModifyReturn, eb.AttachTraceRawTp, eb.AttachLSMMac, eb.AttachLSMCgroup,
+	}
+	fM := map[string][]ContextField{
+		"a": pf("", "*SamplePeriod:sample_period:0"), "b": pf("bpf_cgroup_dev_ctx", "Minor:minor:8"),
+		"c": pf("bpf_sysctl", "Position:file_pos:4"), "d": pf("bpf_sockopt", "Level:level:24 Option:optname:28 RetVal:retval:36"),
+		"e": pf("bpf_sock_ops", "Operation:op:0 LocalPort:local_port:68"),
+		"f": pf("bpf_sk_lookup", "LocalPort:local_port:60"), "g": pf("", "Sample::0"),
+	}
+	vT := [5]VerdictMask{0, vB, VerdictsTC, VerdictsTCX, VerdictsLWT}
+	for _, r := range st.Split(`*tracepoint|a||COB|Tracepoint
+perf_event|b||CO|PerfEvent|bpf_perf_event_data||a
+*raw_tp|c||COB|RawTracepoint
+*raw_tp.w|d||CO|RawTracepoint
+socket|e||CO|SocketFilter
+cgroup_skb/ingress|f|a|CO|CgroupSKB||B
+cgroup_skb/egress|f|b|CO|CgroupSKB||B
+cgroup/dev|g|c|O|CgroupDevice|bpf_cgroup_dev_ctx|B|b
+cgroup/sysctl|h|d|O|Sysctl|bpf_sysctl|B|c
+cgroup/getsockopt|i|e|O|SockOpt|bpf_sockopt|B|d
+cgroup/setsockopt|i|f|O|SockOpt|bpf_sockopt|B|d
+sockops|j|g|CO|SockOps|bpf_sock_ops|B|e
+sk_lookup|k|h|CO|SocketLookup|bpf_sk_lookup|B|f
+flow_dissector|l|i|PO|FlowDissector
+lirc_mode2|m|j|O|LIRCMode2|||g
+syscall|n||S|Syscall
+netfilter|o|k|O|Netfilter||B
+iter/task|p|l|O|TaskIter
+iter.s/task|p|l|OS|TaskIter
+.text|q||
+classifier|r||PCO|TC||T
+action|s||PCO|TC||T
+tcx/ingress|r|m|PCO|TC||2
+tcx/egress|r|n|PCO|TC||2
+netkit/primary|r|o|PCO|TC||2
+netkit/peer|r|p|PCO|TC||2
+lwt_in|t||PCO|LWT||L
+lwt_out|u||PCO|LWT||L
+lwt_xmit|v||PCO|LWT||T
+lwt_seg6local|w||PCO|LWT||L
+sk_reuseport|x|q|PCO|ReusePort||B
+sk_reuseport/migrate|x|r|PCO|ReusePort||B
+sk_skb/stream_parser|y|s|PCO|SKSKB
+sk_skb/stream_verdict|y|t|PCO|SKSKB||B
+sk_skb/verdict|y|u|PCO|SKSKB||B
+sk_msg|z|v|PCO|SocketMessage||B
+*fentry|p|w|
+*fexit|p|x|
+*fentry.s|p|w|S
+*fexit.s|p|x|S
+*fmod_ret|p|y|
+*fmod_ret.s|p|y|S
+*tp_btf|p|z|
+*lsm|A|A|
+*lsm.s|A|A|S
+*lsm_cgroup|A|B|
+*freplace|q||
+*struct_ops|B||B
+*struct_ops.s|B||SB`, "\n") {
+		p := st.Split(r, "|")
+		sec, m := p[0], mE
+		if sec[0] == '*' {
+			sec, m = sec[1:], mS
+		}
+		add(sec, m, ptL[decEnum(ab, p[1])], atL[decEnum(" "+ab, p[2])], fld(p, 4), fld(p, 5), cf(p[3]), vT[decEnum(" BT2L", fld(p, 6))], fM[fld(p, 7)])
+	}
+	ptRet, km, um := pf("", "*ReturnValue:ax:0"), eb.AttachTraceKprobeMulti, eb.AttachTraceUprobeMulti
+	for i, it := range st.Fields("kprobe:B kretprobe:1B ksyscall: kretsyscall:1 uprobe:BT uretprobe:1BT usdt:cT kprobe.multi: kretprobe.multi:1 uprobe.multi:T uretprobe.multi:1T") {
+		sec, fl, _ := st.Cut(it, ":")
+		m, ctx, fs := mS, "Probe", []ContextField(nil)
+		if st.ContainsRune(fl, 'c') {
+			m = mC
+		}
+		if st.ContainsRune(fl, '1') {
+			ctx, fs = "RetProbe", ptRet
+		}
+		add(sec, m, eb.Kprobe, [11]eb.AttachType{0, 0, 0, 0, 0, 0, 0, km, km, um, um}[i], ctx, "bpf_user_pt_regs_t", fC|fO|cf(fl), 0, fs)
+	}
+	aX, aXD, aXC := eb.AttachXDP, eb.AttachXDPDevMap, eb.AttachXDPCPUMap
+	for i, s := range st.Fields("xdp xdp.frags xdp/devmap xdp/cpumap xdp.frags/devmap xdp.frags/cpumap") {
+		fl := fP | fC | fO
+		if st.Contains(s, ".frags") {
+			fl |= fF
+		}
+		add(s, mE, eb.XDP, [6]eb.AttachType{aX, aX, aXD, aXC, aXD, aXC}[i], "XDP", "", fl, vX, nil)
+	}
+	sockF := pf("bpf_sock", "Family:family:4 Type:type:8 Protocol:protocol:12")
+	for i, s := range st.Fields("sock_create sock_release post_bind4 post_bind6") {
+		add("cgroup/"+s, mE, eb.CGroupSock, [4]eb.AttachType{eb.AttachCGroupInetSockCreate, eb.AttachCgroupInetSockRelease, eb.AttachCGroupInet4PostBind, eb.AttachCGroupInet6PostBind}[i], "Sock", "bpf_sock", fO, vB, sockF)
+	}
+	addrF := pf("bpf_sock_addr", "Family:family:28 Type:type:32 Protocol:protocol:36")
+	caAt := [17]eb.AttachType{
+		eb.AttachCGroupInet4Bind, eb.AttachCGroupInet6Bind, eb.AttachCGroupInet4Connect, eb.AttachCGroupInet6Connect,
+		eb.AttachCgroupInet4GetPeername, eb.AttachCgroupInet6GetPeername, eb.AttachCgroupInet4GetSockname, eb.AttachCgroupInet6GetSockname,
+		eb.AttachCGroupUDP4Sendmsg, eb.AttachCGroupUDP6Sendmsg, eb.AttachCGroupUDP4Recvmsg, eb.AttachCGroupUDP6Recvmsg,
+		eb.AttachCgroupUnixConnect, eb.AttachCgroupUnixSendmsg, eb.AttachCgroupUnixRecvmsg, eb.AttachCgroupUnixGetpeername, eb.AttachCgroupUnixGetsockname,
+	}
+	for i, s := range st.Fields("bind4 bind6 connect4 connect6 getpeername4 getpeername6 getsockname4 getsockname6 sendmsg4 sendmsg6 recvmsg4 recvmsg6 connect_unix sendmsg_unix recvmsg_unix getpeername_unix getsockname_unix") {
+		add("cgroup/"+s, mE, eb.CGroupSockAddr, caAt[i], "SockAddr", "bpf_sock_addr", fO, vB, addrF)
+	}
+	return out
+}
+
+func cloneC(c ContractSpec) ContractSpec { c.Fields = slices.Clone(c.Fields); return c }
+
+func ContractSpecs() []ContractSpec {
+	out := slices.Clone(contractSpecTable)
+	for i := range out {
+		out[i].Fields = slices.Clone(out[i].Fields)
+	}
+	return out
+}
+
+func LookupContractBySection(sec string) (z ContractSpec, _ bool) {
+	if sec == "" || st.TrimSpace(sec) != sec || st.ContainsAny(sec, "\x00\r\n") {
+		return z, false
+	}
+	if sec == "tc" {
+		sec = "classifier"
+	} else if sec == "cgroup/sock" {
+		sec = "cgroup/sock_create"
+	}
+	if c, ok := findSpec(contractSpecTable, func(c ContractSpec) bool {
+		return c.SectionPrefix == sec && (c.Match == MatchExact || c.Flags&ContractAllowBare != 0)
+	}); ok {
+		return cloneC(c), true
+	}
+	for _, c := range contractSpecTable {
+		if c.Match == MatchExact || !st.HasPrefix(sec, c.SectionPrefix+"/") {
+			continue
+		}
+		t := sec[len(c.SectionPrefix)+1:]
+		if t == "" {
+			return z, false
+		}
+		if c.SectionPrefix == "tracepoint" {
+			cat, ev, ok := st.Cut(t, "/")
+			if !ok || cat == "" || ev == "" || st.ContainsRune(ev, '/') {
+				return z, false
+			}
+		} else if c.Match == MatchPrefixColon {
+			if i := st.LastIndexByte(t, ':'); i <= 0 || i == len(t)-1 {
+				return z, false
+			}
+		} else if c.Flags&ContractAllowTargetSlash == 0 && st.ContainsRune(t, '/') {
+			return z, false
+		}
+		return cloneC(c), true
+	}
+	return z, false
+}
+
+func LookupContractByName(n string) (z ContractSpec, _ bool) {
+	if n == "" {
+		return z, false
+	}
+	if c, ok := findSpec(contractSpecTable, func(c ContractSpec) bool { return c.Name == n }); ok {
+		return cloneC(c), true
+	}
+	c, ok := findSpec(contractSpecTable, func(c ContractSpec) bool { return c.SectionPrefix == n })
+	return cloneC(c), ok
+}
+
+func VerdictABIValue(spec ContractSpec, v uint8) (int32, bool) {
+	if !spec.Verdicts.Allows(v) {
+		return 0, false
+	}
+	switch spec.Verdicts &^ 0xff {
+	case verdictABIBinary:
+		return int32(v), true
+	case verdictABIXDP:
+		return [6]int32{1, 2, 0, 3, 4, 0}[v], true
+	case verdictABITC:
+		return [6]int32{2, 0, -1, 0, 7, 0}[v], true
+	}
+	return 0, false
+}
+
+func fvar(n string, t ty.Type) *ty.Var { return ty.NewField(token.NoPos, nil, n, t, false) }
+func unT(t ty.Type) ty.Type            { return ty.Unalias(t).Underlying() }
+func ef(f string, a ...any) error      { return diag.Errorf(f, a...) }
+func eqT(a, b ty.Type) bool            { return ty.Identical(ty.Unalias(a), ty.Unalias(b)) }
+
+func tupTypes(t *ty.Tuple) []ty.Type {
+	if t == nil || t.Len() == 0 {
+		return nil
+	}
+	o := make([]ty.Type, t.Len())
+	for i := range o {
+		o[i] = t.At(i).Type()
+	}
+	return o
+}
+
+func sigArgs(s *ty.Signature) []ty.Type {
+	if s == nil {
+		return nil
+	}
+	if r := s.Recv(); r != nil {
+		return append([]ty.Type{r.Type()}, tupTypes(s.Params())...)
+	}
+	return tupTypes(s.Params())
+}
+
+func TrampolineBasicKind(t btf.Type) ty.BasicKind {
+	iv, ok := btf.UnderlyingType(t).(*btf.Int)
+	if !ok {
+		return ty.Invalid
+	}
+	if iv.Encoding == btf.Bool && iv.Size == 1 {
+		return ty.Bool
+	}
+	ks := [4]ty.BasicKind{ty.Uint8, ty.Uint16, ty.Uint32, ty.Uint64}
+	if iv.Encoding == btf.Signed {
+		ks = [4]ty.BasicKind{ty.Int8, ty.Int16, ty.Int32, ty.Int64}
+	} else if iv.Encoding != btf.Unsigned {
+		return ty.Invalid
+	}
+	for i, sz := range [4]uint32{1, 2, 4, 8} {
+		if iv.Size == sz {
+			return ks[i]
 		}
 	}
-	switch integer.Size {
-	case 1:
-		return kinds[0]
-	case 2:
-		return kinds[1]
-	case 4:
-		return kinds[2]
-	case 8:
-		return kinds[3]
-	default:
-		return types.Invalid
-	}
+	return ty.Invalid
 }
 
-// IsBTFStructPointerNamed reports whether typ is a BTF pointer to struct <structName>.
-func IsBTFStructPointerNamed(typ btf.Type, structName string) bool {
-	ptr, ok := btf.UnderlyingType(typ).(*btf.Pointer)
+func IsBTFStructPointerNamed(t btf.Type, n string) bool {
+	p, ok := btf.UnderlyingType(t).(*btf.Pointer)
 	if !ok {
 		return false
 	}
-	st, ok := btf.UnderlyingType(ptr.Target).(*btf.Struct)
-	return ok && st.Name == structName
+	s, ok := btf.UnderlyingType(p.Target).(*btf.Struct)
+	return ok && s.Name == n
 }
 
-// FixedWidthBasicKind returns the fixed-width Go scalar BasicKind of typ, or types.Invalid.
-func FixedWidthBasicKind(typ types.Type) types.BasicKind {
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	if !ok {
-		return types.Invalid
+func FixedWidthBasicKind(t ty.Type) ty.BasicKind {
+	if b, ok := unT(t).(*ty.Basic); ok {
+		if k := b.Kind(); k == ty.Bool || k >= ty.Int8 && k <= ty.Int64 || k >= ty.Uint8 && k <= ty.Uint64 {
+			return k
+		}
 	}
-	switch basic.Kind() {
-	case types.Bool, types.Int8, types.Int16, types.Int32, types.Int64,
-		types.Uint8, types.Uint16, types.Uint32, types.Uint64:
-		return basic.Kind()
-	default:
-		return types.Invalid
-	}
+	return ty.Invalid
 }
 
-// ABIKind describes the private calling convention used for a BPF
-// subprogram. RegABI keeps small calls in BPF argument registers. FrameABI
-// passes a typed argument frame in R1 and, when needed, a typed result frame
-// in R2.
 type ABIKind uint8
 
 const (
@@ -132,737 +430,471 @@ const (
 	FrameABI
 )
 
-// ABIField describes one marshaled field in an ABI argument or result frame.
-type ABIField struct {
-	Name       string
-	SourceType types.Type
-	Storage    types.Type
-	Offset     int64
-	Size       int64
-	Alignment  int64
-	Slice      *SliceFrameLayout
-	String     *StringFrameLayout
-	Function   *FunctionValueFrameLayout
-}
-
-// SliceFrameLayout holds byte offsets within a slice descriptor frame field.
-type SliceFrameLayout struct {
-	DataOffset int64
-	LenOffset  int64
-	CapOffset  int64
-}
-
-// StringFrameLayout holds byte offsets within a string descriptor frame field.
-type StringFrameLayout struct {
-	DataOffset int64
-	LenOffset  int64
-}
-
-// FunctionValueFrameLayout holds target and capture offsets for a callback field.
-type FunctionValueFrameLayout struct {
-	TargetIR      *Func
-	TagOffset     int64
-	CaptureFields []ABIField
-}
-
-// ABIFrame describes the struct type, fields, size, and alignment of a frame.
-type ABIFrame struct {
-	Type      *types.Struct
-	Fields    []ABIField
-	Size      int
-	Alignment int
-}
-
-// CallLayout is the compiler-owned representation of one function's BPF
-// calling convention. Argument order is receiver, source parameters,
-// closure captures, then compiler-only admission state.
-type CallLayout struct {
-	Kind              ABIKind
-	Arguments         ABIFrame
-	Results           ABIFrame
-	HasResults        bool
-	HasAsyncFailure   bool
-	AsyncFailureIndex int
-	SourceArgCount    int
-	CaptureCount      int
-}
-
-// PlanSubprogramABI computes the CallLayout for function given target sizes,
-// async failure flag, and statically resolved callback/interface parameters.
-func PlanSubprogramABI(function *Func, sizes types.Sizes, asyncFailure bool, functionParameters map[*Value]FunctionParameterPlan, resolvedInterfaces map[*Value]types.Type) (CallLayout, error) {
-	if function == nil || sizes == nil {
-		return CallLayout{}, diag.Errorf("subprogram ABI requires a typed IR function and target sizes")
+type (
+	SliceFrameLayout  struct{ DataOffset, LenOffset, CapOffset int64 }
+	StringFrameLayout struct{ DataOffset, LenOffset int64 }
+	ABIField          struct {
+		Name                    string
+		SourceType, Storage     ty.Type
+		Offset, Size, Alignment int64
+		Slice                   *SliceFrameLayout
+		String                  *StringFrameLayout
+		Function                *FunctionValueFrameLayout
 	}
-	signature := function.Signature
-	if signature == nil {
-		return CallLayout{}, diag.Errorf("subprogram ABI requires a typed IR function and target sizes")
+	FunctionValueFrameLayout struct {
+		TargetIR      *Func
+		TagOffset     int64
+		CaptureFields []ABIField
 	}
-	callbackParameters := make(map[int]FunctionParameterPlan, len(functionParameters))
-	functionParameterIndexes := make(map[int]bool, len(functionParameters)+len(resolvedInterfaces))
-	for parameter, plan := range functionParameters {
-		if parameter == nil || parameter.Function != function || plan.Parameter != parameter || plan.Target == nil ||
-			plan.Index < 0 || plan.Index >= len(function.Params) || function.Value(function.Params[plan.Index]) != parameter {
-			return CallLayout{}, diag.Errorf("function parameter IR ABI plan is incomplete")
+	ABIFrame struct {
+		Type            *ty.Struct
+		Fields          []ABIField
+		Size, Alignment int
+	}
+	CallLayout struct {
+		Kind                                            ABIKind
+		Arguments, Results                              ABIFrame
+		HasResults, HasAsyncFailure                     bool
+		AsyncFailureIndex, SourceArgCount, CaptureCount int
+	}
+	SubprogramResultLayout struct {
+		Type            ty.Type
+		Offsets         []int64
+		Size, Alignment int
+	}
+)
+
+func PlanSubprogramABI(fn *Func, sz ty.Sizes, async bool, fnP map[*Value]FunctionParameterPlan, ifm map[*Value]ty.Type) (z CallLayout, _ error) {
+	if fn == nil || sz == nil || fn.Signature == nil {
+		return z, ef("subprogram ABI requires a typed IR function and target sizes")
+	}
+	cb, fp := map[int]FunctionParameterPlan{}, map[int]bool{}
+	for p, pl := range fnP {
+		if p == nil || p.Function != fn || pl.Parameter != p || pl.Target == nil || pl.Index < 0 || pl.Index >= len(fn.Params) || fn.Value(fn.Params[pl.Index]) != p {
+			return z, ef("function parameter IR ABI plan is incomplete")
 		}
-		if len(plan.FreeVars) != len(plan.Target.FreeVars) {
-			return CallLayout{}, diag.Errorf("function parameter IR ABI plan has an incomplete callback capture layout")
+		if len(pl.FreeVars) != len(pl.Target.FreeVars) {
+			return z, ef("function parameter IR ABI plan has an incomplete callback capture layout")
 		}
-		callbackParameters[plan.Index] = plan
-		functionParameterIndexes[plan.Index] = true
+		cb[pl.Index], fp[pl.Index] = pl, true
 	}
-	for index, id := range function.Params {
-		parameter := function.Value(id)
-		if parameter != nil && resolvedInterfaces[parameter] != nil {
-			functionParameterIndexes[index] = true
+	for i, id := range fn.Params {
+		if p := fn.Value(id); p != nil && ifm[p] != nil {
+			fp[i] = true
 		}
 	}
-	freeVarTypes := make([]types.Type, 0, len(function.FreeVars))
-	for _, id := range function.FreeVars {
-		freevar := function.Value(id)
-		if freevar == nil || freevar.Type == nil {
-			return CallLayout{}, diag.Errorf("closure capture in %s has no type", function.Name)
+	fvs := make([]ty.Type, len(fn.FreeVars))
+	for i, id := range fn.FreeVars {
+		fv := fn.Value(id)
+		if fv == nil || fv.Type == nil {
+			return z, ef("closure capture in %s has no type", fn.Name)
 		}
-		freeVarTypes = append(freeVarTypes, freevar.Type)
+		fvs[i] = fv.Type
 	}
-	return PlanSubprogramABISignature(
-		signature,
-		freeVarTypes,
-		sizes,
-		asyncFailure,
-		callbackParameters,
-		functionParameterIndexes,
-		IsBoundMethodThunk(function),
-	)
+	return PlanSubprogramABISignature(fn.Signature, fvs, sz, async, cb, fp, IsBoundMethodThunk(fn))
 }
 
-// PlanSubprogramABISignature computes the CallLayout for a Go signature and free variables.
-func PlanSubprogramABISignature(signature *types.Signature, freeVarTypes []types.Type, sizes types.Sizes, asyncFailure bool, callbackParameters map[int]FunctionParameterPlan, functionParameterIndexes map[int]bool, forceFrame ...bool) (CallLayout, error) {
-	if signature == nil || sizes == nil {
-		return CallLayout{}, diag.Errorf("subprogram ABI requires a typed function signature and target sizes")
+func PlanSubprogramABISignature(sig *ty.Signature, fvs []ty.Type, sz ty.Sizes, async bool, cb map[int]FunctionParameterPlan, fp map[int]bool, force ...bool) (z CallLayout, err error) {
+	if sig == nil || sz == nil {
+		return z, ef("subprogram ABI requires a typed function signature and target sizes")
 	}
-	if err := ValidateSubprogramSignature(isa.Current.Subprogram, signature, functionParameterIndexes); err != nil {
-		return CallLayout{}, err
+	if err = ValidateSubprogramSignature(isa.Current.Subprogram, sig, fp); err != nil {
+		return z, err
 	}
-	argumentTypes := make([]types.Type, 0, SignatureArgumentCount(signature)+len(freeVarTypes)+1)
-	if receiver := signature.Recv(); receiver != nil {
-		argumentTypes = append(argumentTypes, receiver.Type())
+	args, regs := append(sigArgs(sig), fvs...), SignatureArgumentRegisterCount(sig)+len(fvs)
+	if async {
+		regs++
 	}
-	for index := range signature.Params().Len() {
-		argumentTypes = append(argumentTypes, signature.Params().At(index).Type())
+	if SubprogramUsesIndirectResult(sig) {
+		regs++
 	}
-	argumentTypes = append(argumentTypes, freeVarTypes...)
-	registerCount := SignatureArgumentRegisterCount(signature) + len(freeVarTypes)
-	if asyncFailure {
-		registerCount++
-	}
-	if SubprogramUsesIndirectResult(signature) {
-		registerCount++
-	}
-	forceFrameABI := len(forceFrame) != 0 && forceFrame[0]
-	useFrame := forceFrameABI || signature.Variadic() || registerCount > len(isa.Current.Subprogram.ArgumentRegisters) ||
-		SignatureHasPointerParameter(signature) || SignatureHasStringValue(signature) || len(functionParameterIndexes) != 0
-	layout := CallLayout{
-		Kind:              RegABI,
-		HasResults:        signature.Results().Len() != 0,
-		HasAsyncFailure:   asyncFailure,
-		AsyncFailureIndex: len(argumentTypes),
-		SourceArgCount:    SignatureArgumentCount(signature),
-		CaptureCount:      len(freeVarTypes),
-	}
-	if !useFrame {
-		if asyncFailure {
-			layout.AsyncFailureIndex = registerCount - 1
+	l := CallLayout{Kind: RegABI, HasResults: sig.Results().Len() != 0, HasAsyncFailure: async, AsyncFailureIndex: len(args), SourceArgCount: SignatureArgumentCount(sig), CaptureCount: len(fvs)}
+	if !((len(force) != 0 && force[0]) || sig.Variadic() || regs > len(isa.Current.Subprogram.ArgumentRegisters) || SignatureHasPointerParameter(sig) || SignatureHasStringValue(sig) || len(fp) != 0) {
+		if async {
+			l.AsyncFailureIndex = regs - 1
 		}
-		return layout, nil
+		return l, nil
 	}
-	layout.Kind = FrameABI
-	if asyncFailure {
-		argumentTypes = append(argumentTypes, types.NewPointer(types.Typ[types.Uint32]))
+	l.Kind = FrameABI
+	if async {
+		args = append(args, ty.NewPointer(ty.Typ[ty.Uint32]))
 	}
-	var err error
-	layout.Arguments, err = MakeABIFrame("arg", argumentTypes, sizes, callbackParameters)
-	if err != nil {
-		return CallLayout{}, diag.Wrap("argument frame", err)
+	if l.Arguments, err = MakeABIFrame("arg", args, sz, cb); err != nil {
+		return z, diag.Wrap("argument frame", err)
 	}
-	if layout.HasResults {
-		resultTypes := make([]types.Type, signature.Results().Len())
-		for index := range signature.Results().Len() {
-			resultTypes[index] = signature.Results().At(index).Type()
-		}
-		layout.Results, err = MakeABIFrame("result", resultTypes, sizes, nil)
-		if err != nil {
-			return CallLayout{}, diag.Wrap("result frame", err)
+	if l.HasResults {
+		if l.Results, err = MakeABIFrame("result", tupTypes(sig.Results()), sz, nil); err != nil {
+			return z, diag.Wrap("result frame", err)
 		}
 	}
-	return layout, nil
+	return l, nil
 }
 
-// MakeABIFrame lays out a sequence of source types into a typed ABIFrame.
-func MakeABIFrame(prefix string, sourceTypes []types.Type, sizes types.Sizes, functionParameters map[int]FunctionParameterPlan) (ABIFrame, error) {
-	fields := make([]*types.Var, len(sourceTypes))
-	storageTypes := make([]types.Type, len(sourceTypes))
-	functionLayouts := make(map[int]*FunctionValueFrameLayout)
-	for index, sourceType := range sourceTypes {
-		if sourceType == nil {
-			return ABIFrame{}, diag.Errorf("field %d has no source type", index)
+func MakeABIFrame(pfx string, srcs []ty.Type, sz ty.Sizes, fnP map[int]FunctionParameterPlan) (z ABIFrame, err error) {
+	fs, stors, fls := make([]*ty.Var, len(srcs)), make([]ty.Type, len(srcs)), map[int]*FunctionValueFrameLayout{}
+	for i, src := range srcs {
+		if src == nil {
+			return z, ef("field %d has no source type", i)
 		}
-		storageType := ABIStorageType(sourceType)
-		if callback, ok := functionParameters[index]; ok {
-			var layout *FunctionValueFrameLayout
-			var err error
-			storageType, layout, err = FunctionValueStorage(callback, sizes)
-			if err != nil {
-				return ABIFrame{}, diag.Wrap(fmt.Sprintf("field %d callback descriptor", index+1), err)
+		t := ABIStorageType(src)
+		if cb, ok := fnP[i]; ok {
+			if t, fls[i], err = FunctionValueStorage(cb, sz); err != nil {
+				return z, diag.Wrap(fmt.Sprintf("field %d callback descriptor", i+1), err)
 			}
-			functionLayouts[index] = layout
 		}
-		if storageType == nil {
-			return ABIFrame{}, diag.Errorf("field %d of type %s has no frame representation", index+1, sourceType)
+		if t == nil {
+			return z, ef("field %d of type %s has no frame representation", i+1, src)
 		}
-		storageTypes[index] = storageType
-		fields[index] = types.NewField(token.NoPos, nil, fmt.Sprintf("%s%d", prefix, index), storageType, false)
+		stors[i], fs[i] = t, fvar(pfx+strconv.Itoa(i), t)
 	}
-	return MakeABIFrameLayout(sourceTypes, storageTypes, fields, functionLayouts, sizes)
+	return MakeABIFrameLayout(srcs, stors, fs, fls, sz)
 }
 
-// MakeABIFrameLayout computes field offsets, size, alignment, and descriptors for an ABIFrame.
-func MakeABIFrameLayout(sourceTypes, storageTypes []types.Type, fields []*types.Var, functionLayouts map[int]*FunctionValueFrameLayout, sizes types.Sizes) (ABIFrame, error) {
-	structure := types.NewStruct(fields, nil)
-	size := sizes.Sizeof(structure)
-	alignment := sizes.Alignof(structure)
-	if size < 0 || size > isa.MaxStackBytes || alignment <= 0 || alignment > 8 {
-		return ABIFrame{}, diag.Errorf("frame has unsupported size %d or alignment %d", size, alignment)
+func MakeABIFrameLayout(srcs, stors []ty.Type, fs []*ty.Var, fls map[int]*FunctionValueFrameLayout, sz ty.Sizes) (z ABIFrame, _ error) {
+	s := ty.NewStruct(fs, nil)
+	size, align := sz.Sizeof(s), sz.Alignof(s)
+	if size < 0 || size > isa.MaxStackBytes || align <= 0 || align > 8 {
+		return z, ef("frame has unsupported size %d or alignment %d", size, align)
 	}
-	offsets := sizes.Offsetsof(fields)
-	frame := ABIFrame{
-		Type:      structure,
-		Fields:    make([]ABIField, len(fields)),
-		Size:      int(size),
-		Alignment: int(alignment),
-	}
-	for index, sourceType := range sourceTypes {
-		offset := offsets[index]
-		fieldSize := sizes.Sizeof(storageTypes[index])
-		fieldAlignment := sizes.Alignof(storageTypes[index])
-		if offset < 0 || fieldSize < 0 || fieldAlignment <= 0 || fieldAlignment > 8 || offset > size || fieldSize > size-offset {
-			return ABIFrame{}, diag.Errorf("field %d is outside the frame layout", index+1)
+	offs, fr := sz.Offsetsof(fs), ABIFrame{s, make([]ABIField, len(fs)), int(size), int(align)}
+	for i, src := range srcs {
+		off, fsz, fal := offs[i], sz.Sizeof(stors[i]), sz.Alignof(stors[i])
+		if off < 0 || fsz < 0 || fal <= 0 || fal > 8 || off > size || fsz > size-off {
+			return z, ef("field %d is outside the frame layout", i+1)
 		}
-		frame.Fields[index] = ABIField{
-			Name:       fields[index].Name(),
-			SourceType: sourceType,
-			Storage:    storageTypes[index],
-			Offset:     offset,
-			Size:       fieldSize,
-			Alignment:  fieldAlignment,
-			Function:   functionLayouts[index],
-		}
-		if SupportedSliceParameterType(sourceType) {
-			sliceStruct, ok := types.Unalias(storageTypes[index]).Underlying().(*types.Struct)
+		f := &fr.Fields[i]
+		*f = ABIField{fs[i].Name(), src, stors[i], off, fsz, fal, nil, nil, fls[i]}
+		if sl, isS := SupportedSliceParameterType(src), IsStringType(src); sl || isS {
+			n, k := 2, "string"
+			if sl {
+				n, k = 3, "slice"
+			}
+			ds, ok := unT(stors[i]).(*ty.Struct)
 			if !ok {
-				return ABIFrame{}, diag.Errorf("slice descriptor field %d is not a struct", index+1)
+				return z, ef("%s descriptor field %d is not a struct", k, i+1)
 			}
-			sliceFields := StructFields(sliceStruct)
-			sliceOffsets := sizes.Offsetsof(sliceFields)
-			if len(sliceOffsets) != 3 {
-				return ABIFrame{}, diag.Errorf("slice descriptor field %d has an invalid layout", index+1)
+			o := sz.Offsetsof(StructFields(ds))
+			if len(o) != n {
+				return z, ef("%s descriptor field %d has an invalid layout", k, i+1)
 			}
-			frame.Fields[index].Slice = &SliceFrameLayout{
-				DataOffset: sliceOffsets[0],
-				LenOffset:  sliceOffsets[1],
-				CapOffset:  sliceOffsets[2],
-			}
-		}
-		if IsStringType(sourceType) {
-			stringStruct, ok := types.Unalias(storageTypes[index]).Underlying().(*types.Struct)
-			if !ok {
-				return ABIFrame{}, diag.Errorf("string descriptor field %d is not a struct", index+1)
-			}
-			stringFields := StructFields(stringStruct)
-			stringOffsets := sizes.Offsetsof(stringFields)
-			if len(stringOffsets) != 2 {
-				return ABIFrame{}, diag.Errorf("string descriptor field %d has an invalid layout", index+1)
-			}
-			frame.Fields[index].String = &StringFrameLayout{
-				DataOffset: stringOffsets[0],
-				LenOffset:  stringOffsets[1],
+			if sl {
+				f.Slice = &SliceFrameLayout{o[0], o[1], o[2]}
+			} else {
+				f.String = &StringFrameLayout{o[0], o[1]}
 			}
 		}
 	}
-	return frame, nil
+	return fr, nil
 }
 
-// FunctionValueStorage constructs the struct storage type and layout for a callback parameter.
-func FunctionValueStorage(plan FunctionParameterPlan, sizes types.Sizes) (types.Type, *FunctionValueFrameLayout, error) {
-	if plan.Target == nil || len(plan.FreeVars) != len(plan.Target.FreeVars) || sizes == nil {
-		return nil, nil, diag.Errorf("callback target or capture layout is incomplete")
+func FunctionValueStorage(pl FunctionParameterPlan, sz ty.Sizes) (ty.Type, *FunctionValueFrameLayout, error) {
+	if pl.Target == nil || len(pl.FreeVars) != len(pl.Target.FreeVars) || sz == nil {
+		return nil, nil, ef("callback target or capture layout is incomplete")
 	}
-	fields := make([]*types.Var, 1, len(plan.FreeVars)+1)
-	fields[0] = types.NewField(token.NoPos, nil, "target", types.Typ[types.Uint32], false)
-	for index, freevar := range plan.FreeVars {
-		if freevar == nil || freevar.Type == nil {
-			return nil, nil, diag.Errorf("capture %d has no type", index+1)
+	fs := []*ty.Var{fvar("target", ty.Typ[ty.Uint32])}
+	for i, fv := range pl.FreeVars {
+		if fv == nil || fv.Type == nil {
+			return nil, nil, ef("capture %d has no type", i+1)
 		}
-		fields = append(fields, types.NewField(token.NoPos, nil, fmt.Sprintf("capture%d", index), freevar.Type, false))
+		fs = append(fs, fvar("capture"+strconv.Itoa(i), fv.Type))
 	}
-	structure := types.NewStruct(fields, nil)
-	offsets := sizes.Offsetsof(fields)
-	if len(offsets) != len(fields) {
-		return nil, nil, diag.Errorf("capture descriptor has an invalid target layout")
+	s, offs := ty.NewStruct(fs, nil), sz.Offsetsof(fs)
+	if len(offs) != len(fs) {
+		return nil, nil, ef("capture descriptor has an invalid target layout")
 	}
-	layout := &FunctionValueFrameLayout{TargetIR: plan.Target, TagOffset: offsets[0], CaptureFields: make([]ABIField, len(plan.FreeVars))}
-	for index, freevar := range plan.FreeVars {
-		field := fields[index+1]
-		layout.CaptureFields[index] = ABIField{
-			Name:       field.Name(),
-			SourceType: freevar.Type,
-			Storage:    freevar.Type,
-			Offset:     offsets[index+1],
-			Size:       sizes.Sizeof(freevar.Type),
-			Alignment:  sizes.Alignof(freevar.Type),
-		}
+	l := &FunctionValueFrameLayout{pl.Target, offs[0], make([]ABIField, len(pl.FreeVars))}
+	for i, fv := range pl.FreeVars {
+		t := fv.Type
+		l.CaptureFields[i] = ABIField{fs[i+1].Name(), t, t, offs[i+1], sz.Sizeof(t), sz.Alignof(t), nil, nil, nil}
 	}
-	return structure, layout, nil
+	return s, l, nil
 }
 
-// ABIStorageType returns the frame storage representation for sourceType.
-func ABIStorageType(sourceType types.Type) types.Type {
-	if IsMapParameterType(sourceType) || IsChannelType(sourceType) || IsErrorType(sourceType) || IsInterfaceType(sourceType) {
-		// Channel, closed-domain error, and statically resolved interface values
-		// are carried as a 64-bit compiler-owned identity or payload pointer.
-		return types.Typ[types.Uint64]
+func ABIStorageType(src ty.Type) ty.Type {
+	if IsMapParameterType(src) || IsChannelType(src) || IsErrorType(src) || IsInterfaceType(src) {
+		return ty.Typ[ty.Uint64]
 	}
-	if SupportedSliceParameterType(sourceType) {
-		slice, ok := types.Unalias(sourceType).Underlying().(*types.Slice)
-		if !ok {
-			return sourceType
+	if SupportedSliceParameterType(src) {
+		if s, ok := unT(src).(*ty.Slice); ok {
+			return ty.NewStruct([]*ty.Var{fvar("data", ty.NewPointer(s.Elem())), fvar("len", ty.Typ[ty.Int]), fvar("cap", ty.Typ[ty.Int])}, nil)
 		}
-		fields := []*types.Var{
-			types.NewField(token.NoPos, nil, "data", types.NewPointer(slice.Elem()), false),
-			types.NewField(token.NoPos, nil, "len", types.Typ[types.Int], false),
-			types.NewField(token.NoPos, nil, "cap", types.Typ[types.Int], false),
-		}
-		return types.NewStruct(fields, nil)
 	}
-	if IsStringType(sourceType) {
-		fields := []*types.Var{
-			types.NewField(token.NoPos, nil, "data", types.NewPointer(types.Typ[types.Byte]), false),
-			types.NewField(token.NoPos, nil, "len", types.Typ[types.Int], false),
-		}
-		return types.NewStruct(fields, nil)
+	if IsStringType(src) {
+		return ty.NewStruct([]*ty.Var{fvar("data", ty.NewPointer(ty.Typ[ty.Byte])), fvar("len", ty.Typ[ty.Int])}, nil)
 	}
-	return sourceType
+	return src
 }
 
-// SignatureHasStringValue reports whether signature accepts or returns a string.
-func SignatureHasStringValue(signature *types.Signature) bool {
-	if signature == nil {
-		return false
-	}
-	if receiver := signature.Recv(); receiver != nil && IsStringType(receiver.Type()) {
-		return true
-	}
-	for index := range signature.Params().Len() {
-		if IsStringType(signature.Params().At(index).Type()) {
-			return true
-		}
-	}
-	for index := range signature.Results().Len() {
-		if IsStringType(signature.Results().At(index).Type()) {
-			return true
-		}
-	}
-	return false
+func SignatureHasStringValue(s *ty.Signature) bool {
+	return s != nil && (slices.ContainsFunc(sigArgs(s), IsStringType) || slices.ContainsFunc(tupTypes(s.Results()), IsStringType))
 }
 
-// ResolveStaticFunctionArgument resolves a function or closure argument value to its static target and captures.
-func ResolveStaticFunctionArgument(function *Func, valueID ValueID) (*Func, []ValueID, bool) {
-	value := function.Value(valueID)
-	if value == nil {
+func ResolveStaticFunctionArgument(fn *Func, id ValueID) (*Func, []ValueID, bool) {
+	v := fn.Value(id)
+	if v == nil {
 		return nil, nil, false
 	}
-	if value.Kind == ValFunc {
-		target := value.Callee
-		if target == nil || target.Signature == nil || len(target.FreeVars) != 0 {
-			return nil, nil, false
+	if v.Kind == ValFunc {
+		if t := v.Callee; t != nil && t.Signature != nil && len(t.FreeVars) == 0 {
+			return t, nil, true
 		}
-		return target, nil, true
+	} else if v.Kind == ValInstr && v.Def != nil {
+		if a := v.Def.Args; v.Def.Operation == OpChangeType && len(a) == 1 {
+			return ResolveStaticFunctionArgument(fn, a[0])
+		} else if v.Def.Operation == OpMakeClosure && len(a) > 0 {
+			if c := fn.Value(a[0]); c != nil && c.Kind == ValFunc && c.Callee != nil && c.Callee.Signature != nil && len(a)-1 == len(c.Callee.FreeVars) {
+				return c.Callee, slices.Clone(a[1:]), true
+			}
+		}
 	}
-	if value.Kind != ValInstr || value.Def == nil {
-		return nil, nil, false
-	}
-	switch value.Def.Operation {
-	case OpChangeType:
-		if len(value.Def.Args) != 1 {
-			return nil, nil, false
-		}
-		return ResolveStaticFunctionArgument(function, value.Def.Args[0])
-	case OpMakeClosure:
-		if len(value.Def.Args) == 0 {
-			return nil, nil, false
-		}
-		callee := function.Value(value.Def.Args[0])
-		if callee == nil || callee.Kind != ValFunc || callee.Callee == nil || callee.Callee.Signature == nil {
-			return nil, nil, false
-		}
-		captures := append([]ValueID(nil), value.Def.Args[1:]...)
-		if len(captures) != len(callee.Callee.FreeVars) {
-			return nil, nil, false
-		}
-		return callee.Callee, captures, true
-	default:
-		return nil, nil, false
-	}
+	return nil, nil, false
 }
 
-// ClosureCaptureNeedsNullGuard reports whether loading freevar requires a nil check.
-func ClosureCaptureNeedsNullGuard(function *Func, freevar *Value) bool {
-	if function == nil || freevar == nil || freevar.Type == nil || IsBoundMethodThunk(function) && IsScalar(freevar.Type) {
+func ClosureCaptureNeedsNullGuard(fn *Func, fv *Value) bool {
+	if fn == nil || fv == nil || fv.Type == nil || IsBoundMethodThunk(fn) && IsScalar(fv.Type) {
 		return false
 	}
-	pointer, ok := types.Unalias(freevar.Type).Underlying().(*types.Pointer)
-	return ok && IsMemoryType(pointer.Elem())
+	p, ok := unT(fv.Type).(*ty.Pointer)
+	return ok && IsMemoryType(p.Elem())
 }
 
-// IsBoundMethodThunk reports whether function is a compiler-synthesized bound method wrapper.
-func IsBoundMethodThunk(function *Func) bool {
-	if function == nil || function.Signature == nil ||
-		!strings.HasPrefix(function.Synthetic, "bound method wrapper for func ") ||
-		function.Signature.Recv() != nil || len(function.TypeArgs) != 0 ||
-		len(function.FreeVars) != 1 || len(function.Blocks) != 1 {
+func IsBoundMethodThunk(fn *Func) bool {
+	if fn == nil || fn.Signature == nil || !st.HasPrefix(fn.Synthetic, "bound method wrapper for func ") ||
+		fn.Signature.Recv() != nil || len(fn.TypeArgs) != 0 || len(fn.FreeVars) != 1 || len(fn.Blocks) != 1 || fn.Blocks[0] == nil || len(fn.Blocks[0].Instructions) != 2 {
 		return false
 	}
-	freevar := function.Value(function.FreeVars[0])
-	if freevar == nil || freevar.Type == nil {
+	fv, call, ret := fn.Value(fn.FreeVars[0]), fn.Blocks[0].Instructions[0], fn.Blocks[0].Instructions[1]
+	if fv == nil || fv.Type == nil || call == nil || call.Operation != OpCall || call.Call == nil || call.Call.IsInvoke || len(call.Call.Args) != len(fn.Params)+1 || call.Call.Args[0] != fv.ID {
 		return false
 	}
-	receiverType := types.Unalias(freevar.Type)
-	if pointer, ok := receiverType.Underlying().(*types.Pointer); ok {
-		if !IsMemoryType(pointer.Elem()) {
-			return false
-		}
-	} else if !IsScalar(receiverType) {
+	if p, ok := unT(fv.Type).(*ty.Pointer); ok && !IsMemoryType(p.Elem()) || !ok && !IsScalar(ty.Unalias(fv.Type)) {
 		return false
 	}
-	block := function.Blocks[0]
-	if block == nil || len(block.Instructions) != 2 {
+	c := call.Call.StaticCallee
+	if c == nil || c.Signature == nil || c.Signature.Recv() == nil || c.Signature.TypeParams() != nil || len(c.TypeArgs) != 0 || len(c.FreeVars) != 0 || fn.PkgPath != c.PkgPath {
 		return false
 	}
-	call := block.Instructions[0]
-	if call == nil || call.Operation != OpCall || call.Call == nil || call.Call.IsInvoke ||
-		len(call.Call.Args) != len(function.Params)+1 || call.Call.Args[0] != freevar.ID {
+	fp, cp, fr, cr := fn.Signature.Params(), c.Signature.Params(), fn.Signature.Results(), c.Signature.Results()
+	if fp.Len() != cp.Len() || fr.Len() != cr.Len() || !ty.AssignableTo(fv.Type, c.Signature.Recv().Type()) {
 		return false
 	}
-	callee := call.Call.StaticCallee
-	if callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
-		callee.Signature.TypeParams() != nil || len(callee.TypeArgs) != 0 || len(callee.FreeVars) != 0 ||
-		function.Signature.Params().Len() != callee.Signature.Params().Len() ||
-		function.Signature.Results().Len() != callee.Signature.Results().Len() ||
-		!types.AssignableTo(freevar.Type, callee.Signature.Recv().Type()) || function.PkgPath != callee.PkgPath {
-		return false
-	}
-	for index, parameterID := range function.Params {
-		parameter := function.Value(parameterID)
-		if parameter == nil || call.Call.Args[index+1] != parameterID ||
-			!types.AssignableTo(parameter.Type, callee.Signature.Params().At(index).Type()) ||
-			!types.Identical(
-				types.Unalias(function.Signature.Params().At(index).Type()),
-				types.Unalias(callee.Signature.Params().At(index).Type()),
-			) {
+	for i, pid := range fn.Params {
+		if p := fn.Value(pid); p == nil || call.Call.Args[i+1] != pid || !ty.AssignableTo(p.Type, cp.At(i).Type()) || !eqT(fp.At(i).Type(), cp.At(i).Type()) {
 			return false
 		}
 	}
-	for index := range function.Signature.Results().Len() {
-		if !types.Identical(
-			types.Unalias(function.Signature.Results().At(index).Type()),
-			types.Unalias(callee.Signature.Results().At(index).Type()),
-		) {
+	for i := range fr.Len() {
+		if !eqT(fr.At(i).Type(), cr.At(i).Type()) {
 			return false
 		}
 	}
-	returned := block.Instructions[1]
-	if returned == nil || returned.Operation != OpReturn {
-		return false
-	}
-	if len(returned.Args) == 0 {
-		return function.Signature.Results().Len() == 0
-	}
-	return len(returned.Args) == 1 && returned.Args[0] == call.ID
+	return ret != nil && ret.Operation == OpReturn && (len(ret.Args) == 0 && fr.Len() == 0 || len(ret.Args) == 1 && ret.Args[0] == call.ID)
 }
 
-// ValidateKernelProjectionSignature rejects KernelType projection types passed or returned by value.
-func ValidateKernelProjectionSignature(signature *types.Signature, packagePath string) error {
-	if signature == nil {
+func ValidateKernelProjectionSignature(sig *ty.Signature, pkg string) error {
+	if sig == nil {
 		return nil
 	}
-	if receiver := signature.Recv(); receiver != nil && isKernelProjectionValueType(receiver.Type(), packagePath) {
-		return diag.Errorf("KernelType projection receiver %s must be a pointer", receiver.Type())
+	chk := func(ts []ty.Type, msg string) error {
+		for _, t := range ts {
+			if t != nil {
+				if _, isP := unT(t).(*ty.Pointer); !isP {
+					if _, ok := obj.KernelTypeRootName(ty.NewPointer(t), pkg); ok {
+						return ef(msg, t)
+					}
+				}
+			}
+		}
+		return nil
 	}
-	for index := range signature.Params().Len() {
-		parameter := signature.Params().At(index)
-		if isKernelProjectionValueType(parameter.Type(), packagePath) {
-			return diag.Errorf("KernelType projection parameter %s must be a pointer", parameter.Type())
+	if r := sig.Recv(); r != nil {
+		if err := chk([]ty.Type{r.Type()}, "KernelType projection receiver %s must be a pointer"); err != nil {
+			return err
 		}
 	}
-	for index := range signature.Results().Len() {
-		result := signature.Results().At(index)
-		if isKernelProjectionValueType(result.Type(), packagePath) {
-			return diag.Errorf("KernelType projection result %s cannot be returned by value", result.Type())
-		}
-	}
-	return nil
-}
-
-func isKernelProjectionValueType(typ types.Type, packagePath string) bool {
-	if typ == nil {
-		return false
-	}
-	if _, ok := types.Unalias(typ).Underlying().(*types.Pointer); ok {
-		return false
-	}
-	_, ok := obj.KernelTypeRootName(types.NewPointer(typ), packagePath)
-	return ok
-}
-
-// ValidateSubprogramSignature validates that a subprogram signature is representable in the BPF ABI.
-func ValidateSubprogramSignature(_ isa.CallConvention, signature *types.Signature, functionParameters map[int]bool) error {
-	if signature == nil || TypeContainsTypeParam(signature, make(map[types.Type]bool)) {
-		return diag.Errorf("called functions must be non-generic")
-	}
-	if err := ValidateKernelProjectionSignature(signature, "ruraq.dev"); err != nil {
+	if err := chk(tupTypes(sig.Params()), "KernelType projection parameter %s must be a pointer"); err != nil {
 		return err
 	}
-	if receiver := signature.Recv(); receiver != nil && !IsScalar(receiver.Type()) && !IsAggregateType(receiver.Type()) && !SupportedSliceParameterType(receiver.Type()) && !IsChannelType(receiver.Type()) && !IsStringType(receiver.Type()) {
-		if !SupportedStackPointerParameter(receiver.Type()) {
-			return diag.Errorf("method receiver must be a supported value or pointer-to-local type")
-		}
+	return chk(tupTypes(sig.Results()), "KernelType projection result %s cannot be returned by value")
+}
+
+func ValidateSubprogramSignature(_ isa.CallConvention, sig *ty.Signature, fp map[int]bool) error {
+	if sig == nil || TypeContainsTypeParam(sig, map[ty.Type]bool{}) {
+		return ef("called functions must be non-generic")
 	}
-	parameterIndex := 0
-	if signature.Recv() != nil {
-		parameterIndex = 1
+	if err := ValidateKernelProjectionSignature(sig, "ruraq.dev"); err != nil {
+		return err
 	}
-	for index := range signature.Params().Len() {
-		parameterType := signature.Params().At(index).Type()
-		if IsErrorType(parameterType) || IsMapParameterType(parameterType) {
-			parameterIndex++
-			continue
-		}
-		if _, isInterface := types.Unalias(parameterType).Underlying().(*types.Interface); isInterface {
-			if functionParameters[parameterIndex] {
-				parameterIndex++
-				continue
-			}
-			return diag.Errorf("interface-valued subprogram parameters require call-site specialization over a closed concrete type set")
-		}
-		if _, isFunction := types.Unalias(parameterType).Underlying().(*types.Signature); isFunction && functionParameters[parameterIndex] {
-			parameterIndex++
-			continue
-		}
-		if !IsScalar(parameterType) && !IsAggregateType(parameterType) && !SupportedSliceParameterType(parameterType) && !IsChannelType(parameterType) && !IsStringType(parameterType) && !SupportedStackPointerParameter(parameterType) {
-			if _, isPointer := types.Unalias(parameterType).Underlying().(*types.Pointer); isPointer {
-				return diag.Errorf("pointer argument must reference proven non-nil local stack storage")
-			}
-			return diag.Errorf("called function parameters must be supported scalars, fixed aggregates, scalar slices, bounded strings, or statically resolved channels; local pointers require proven non-nil stack storage")
-		}
-		parameterIndex++
+	base := func(t ty.Type) bool { return IsScalar(t) || IsAggregateType(t) || IsStringType(t) }
+	okV := func(t ty.Type) bool {
+		return base(t) || SupportedSliceParameterType(t) || IsChannelType(t) || SupportedStackPointerParameter(t)
 	}
-	if signature.Results().Len() == 1 {
-		result := signature.Results().At(0).Type()
-		if !IsScalar(result) && !IsAggregateType(result) && !IsChannelType(result) && !IsStringType(result) && !IsErrorType(result) {
-			if IsSliceType(result) {
-				return diag.Errorf("called functions may not return slices because packet-backed slices cannot escape")
-			}
-			return diag.Errorf("called functions may return one supported scalar, fixed aggregate, bounded string, or statically resolved channel")
+	idx := 0
+	if r := sig.Recv(); r != nil {
+		if !okV(r.Type()) {
+			return ef("method receiver must be a supported value or pointer-to-local type")
 		}
+		idx = 1
 	}
-	if signature.Results().Len() > 1 {
-		for index := range signature.Results().Len() {
-			result := signature.Results().At(index).Type()
-			if !IsScalar(result) && !IsAggregateType(result) && !IsStringType(result) && !IsErrorType(result) {
-				return diag.Errorf("multiple return values must be supported scalars, fixed aggregates, or bounded strings")
+	const badP = "called function parameters must be supported scalars, fixed aggregates, scalar slices, bounded strings, or statically resolved channels; local pointers require proven non-nil stack storage"
+	for _, pt := range tupTypes(sig.Params()) {
+		if !IsErrorType(pt) && !IsMapParameterType(pt) {
+			switch unT(pt).(type) {
+			case *ty.Interface:
+				if !fp[idx] {
+					return ef("interface-valued subprogram parameters require call-site specialization over a closed concrete type set")
+				}
+			case *ty.Signature:
+				if !fp[idx] {
+					return ef(badP)
+				}
+			default:
+				if !okV(pt) {
+					if _, ok := unT(pt).(*ty.Pointer); ok {
+						return ef("pointer argument must reference proven non-nil local stack storage")
+					}
+					return ef(badP)
+				}
 			}
+		}
+		idx++
+	}
+	rs := tupTypes(sig.Results())
+	if len(rs) == 1 {
+		if r := rs[0]; !base(r) && !IsChannelType(r) && !IsErrorType(r) {
+			if IsSliceType(r) {
+				return ef("called functions may not return slices because packet-backed slices cannot escape")
+			}
+			return ef("called functions may return one supported scalar, fixed aggregate, bounded string, or statically resolved channel")
+		}
+		return nil
+	}
+	for _, r := range rs {
+		if !base(r) && !IsErrorType(r) {
+			return ef("multiple return values must be supported scalars, fixed aggregates, or bounded strings")
 		}
 	}
 	return nil
 }
 
-// SupportedStackPointerParameter reports whether typ is a pointer to a supported local value type.
-func SupportedStackPointerParameter(typ types.Type) bool {
-	if typ == nil {
+func SupportedStackPointerParameter(t ty.Type) bool {
+	if t == nil {
 		return false
 	}
-	pointer, ok := types.Unalias(typ).Underlying().(*types.Pointer)
-	return ok && (IsMemoryType(pointer.Elem()) || IsLocalAllocStructType(pointer.Elem()))
+	p, ok := unT(t).(*ty.Pointer)
+	return ok && (IsMemoryType(p.Elem()) || IsLocalAllocStructType(p.Elem()))
 }
 
-// SignatureHasPointerParameter reports whether signature has any stack-pointer parameter.
-func SignatureHasPointerParameter(signature *types.Signature) bool {
-	if signature == nil {
-		return false
-	}
-	for index := range signature.Params().Len() {
-		if SupportedStackPointerParameter(signature.Params().At(index).Type()) {
-			return true
-		}
-	}
-	return false
+func SignatureHasPointerParameter(s *ty.Signature) bool {
+	return s != nil && slices.ContainsFunc(tupTypes(s.Params()), SupportedStackPointerParameter)
 }
 
-// SubprogramUsesIndirectResult reports whether signature returns via an indirect result pointer.
-func SubprogramUsesIndirectResult(signature *types.Signature) bool {
-	if signature == nil {
-		return false
-	}
-	return signature.Results().Len() > 1 ||
-		signature.Results().Len() == 1 && IsAggregateType(signature.Results().At(0).Type())
+func SubprogramUsesIndirectResult(s *ty.Signature) bool {
+	return s != nil && (s.Results().Len() > 1 || s.Results().Len() == 1 && IsAggregateType(s.Results().At(0).Type()))
 }
 
-// SubprogramIndirectResultType returns the indirect result type for signature, if any.
-func SubprogramIndirectResultType(signature *types.Signature) (types.Type, bool) {
-	if !SubprogramUsesIndirectResult(signature) {
+func SubprogramIndirectResultType(s *ty.Signature) (ty.Type, bool) {
+	if !SubprogramUsesIndirectResult(s) {
 		return nil, false
 	}
-	results := signature.Results()
-	if results.Len() == 1 {
-		return results.At(0).Type(), true
+	rs := tupTypes(s.Results())
+	if len(rs) == 1 {
+		return rs[0], true
 	}
-	fields := make([]*types.Var, results.Len())
-	for index := range results.Len() {
-		fields[index] = types.NewField(token.NoPos, nil, fmt.Sprintf("result%d", index), results.At(index).Type(), false)
+	fs := make([]*ty.Var, len(rs))
+	for i, r := range rs {
+		fs[i] = fvar("result"+strconv.Itoa(i), r)
 	}
-	return types.NewStruct(fields, nil), true
+	return ty.NewStruct(fs, nil), true
 }
 
-// SubprogramResultLayout holds the layout of an indirect subprogram return buffer.
-type SubprogramResultLayout struct {
-	Type      types.Type
-	Offsets   []int64
-	Size      int
-	Alignment int
-}
-
-// LayoutSubprogramResults computes the indirect result buffer layout for signature.
-func LayoutSubprogramResults(signature *types.Signature, sizes types.Sizes) (SubprogramResultLayout, error) {
-	if !SubprogramUsesIndirectResult(signature) || sizes == nil {
-		return SubprogramResultLayout{}, diag.Errorf("function has no indirect result layout")
+func LayoutSubprogramResults(s *ty.Signature, sz ty.Sizes) (z SubprogramResultLayout, _ error) {
+	if !SubprogramUsesIndirectResult(s) || sz == nil {
+		return z, ef("function has no indirect result layout")
 	}
-	typ, ok := SubprogramIndirectResultType(signature)
+	typ, ok := SubprogramIndirectResultType(s)
 	if !ok {
-		return SubprogramResultLayout{}, diag.Errorf("function has no indirect result type")
+		return z, ef("function has no indirect result type")
 	}
-	layout := SubprogramResultLayout{
-		Type:      typ,
-		Size:      int(sizes.Sizeof(typ)),
-		Alignment: int(sizes.Alignof(typ)),
-		Offsets:   make([]int64, signature.Results().Len()),
+	rs := tupTypes(s.Results())
+	l := SubprogramResultLayout{typ, make([]int64, len(rs)), int(sz.Sizeof(typ)), int(sz.Alignof(typ))}
+	if ds, ok := typ.(*ty.Struct); ok && len(rs) > 1 {
+		l.Offsets = sz.Offsetsof(StructFields(ds))
 	}
-	if signature.Results().Len() > 1 {
-		fields := make([]*types.Var, signature.Results().Len())
-		for index := range fields {
-			fields[index] = types.NewField(token.NoPos, nil, fmt.Sprintf("result%d", index), signature.Results().At(index).Type(), false)
-		}
-		layout.Offsets = sizes.Offsetsof(fields)
+	if l.Size < 0 || l.Alignment <= 0 || l.Alignment > 8 {
+		return z, ef("indirect result has an unsupported size or alignment")
 	}
-	if layout.Size < 0 || layout.Alignment <= 0 || layout.Alignment > 8 {
-		return SubprogramResultLayout{}, diag.Errorf("indirect result has an unsupported size or alignment")
-	}
-	for index, offset := range layout.Offsets {
-		resultSize := sizes.Sizeof(signature.Results().At(index).Type())
-		if offset < 0 || offset > int64(layout.Size) || resultSize < 0 || resultSize > int64(layout.Size)-offset {
-			return SubprogramResultLayout{}, diag.Errorf("indirect result field %d exceeds its result layout", index)
+	for i, off := range l.Offsets {
+		if rsz := sz.Sizeof(rs[i]); off < 0 || off > int64(l.Size) || rsz < 0 || rsz > int64(l.Size)-off {
+			return z, ef("indirect result field %d exceeds its result layout", i)
 		}
 	}
-	return layout, nil
+	return l, nil
 }
 
-// SupportedSliceParameterType reports whether typ is a slice of scalars.
-func SupportedSliceParameterType(typ types.Type) bool {
-	if typ == nil {
+func SupportedSliceParameterType(t ty.Type) bool {
+	if t == nil {
 		return false
 	}
-	sliceType, ok := types.Unalias(typ).Underlying().(*types.Slice)
-	return ok && IsScalar(sliceType.Elem())
+	s, ok := unT(t).(*ty.Slice)
+	return ok && IsScalar(s.Elem())
 }
 
-// ArgumentRegisterCount returns how many BPF registers typ occupies in RegABI.
-func ArgumentRegisterCount(typ types.Type) int {
-	if SupportedSliceParameterType(typ) {
+func ArgumentRegisterCount(t ty.Type) int {
+	if SupportedSliceParameterType(t) {
 		return 3
 	}
 	return 1
 }
 
-// SignatureArgumentRegisterCount returns total BPF registers needed by signature's arguments.
-func SignatureArgumentRegisterCount(signature *types.Signature) int {
-	if signature == nil {
-		return 0
+func SignatureArgumentRegisterCount(s *ty.Signature) (n int) {
+	for _, t := range sigArgs(s) {
+		n += ArgumentRegisterCount(t)
 	}
-	count := 0
-	if receiver := signature.Recv(); receiver != nil {
-		count += ArgumentRegisterCount(receiver.Type())
-	}
-	for index := range signature.Params().Len() {
-		count += ArgumentRegisterCount(signature.Params().At(index).Type())
-	}
-	return count
+	return
 }
 
-// SignatureArgumentRegisterOffset returns the starting register slot for argument index.
-func SignatureArgumentRegisterOffset(signature *types.Signature, index int) (int, error) {
-	if index < 0 || index >= SignatureArgumentCount(signature) {
-		return 0, diag.Errorf("argument %d has no matching parameter", index+1)
+func SignatureArgumentRegisterOffset(s *ty.Signature, idx int) (off int, _ error) {
+	args := sigArgs(s)
+	if idx < 0 || idx >= len(args) {
+		return 0, ef("argument %d has no matching parameter", idx+1)
 	}
-	offset := 0
-	for current := range index {
-		typ := SignatureArgumentType(signature, current)
-		if typ == nil {
-			return 0, diag.Errorf("argument %d has no matching parameter", current+1)
+	for i, t := range args[:idx] {
+		if t == nil {
+			return 0, ef("argument %d has no matching parameter", i+1)
 		}
-		offset += ArgumentRegisterCount(typ)
+		off += ArgumentRegisterCount(t)
 	}
-	return offset, nil
+	return off, nil
 }
 
-// ValidateCall checks that signature is valid and accepts argumentCount arguments.
-func ValidateCall(c isa.CallConvention, signature *types.Signature, argumentCount int) error {
-	return ValidateCallWithFunctionParameters(c, signature, argumentCount, nil)
+func ValidateCall(c isa.CallConvention, s *ty.Signature, n int) error {
+	return ValidateCallWithFunctionParameters(c, s, n, nil)
 }
 
-// ValidateCallWithFunctionParameters checks signature validity and argument count with resolved callback/interface parameters.
-func ValidateCallWithFunctionParameters(c isa.CallConvention, signature *types.Signature, argumentCount int, functionParameters map[int]bool) error {
-	if err := ValidateSubprogramSignature(c, signature, functionParameters); err != nil {
+func ValidateCallWithFunctionParameters(c isa.CallConvention, s *ty.Signature, n int, fp map[int]bool) error {
+	if err := ValidateSubprogramSignature(c, s, fp); err != nil {
 		return err
 	}
-	if argumentCount != SignatureArgumentCount(signature) {
-		return diag.Errorf("call has %d arguments for a signature with %d parameters", argumentCount, SignatureArgumentCount(signature))
+	if n != SignatureArgumentCount(s) {
+		return ef("call has %d arguments for a signature with %d parameters", n, SignatureArgumentCount(s))
 	}
 	return nil
 }
 
-// SignatureArgumentCount returns the total number of arguments (including receiver) in signature.
-func SignatureArgumentCount(signature *types.Signature) int {
-	if signature == nil {
+func SignatureArgumentCount(s *ty.Signature) int {
+	if s == nil {
 		return 0
 	}
-	count := signature.Params().Len()
-	if signature.Recv() != nil {
-		count++
+	if s.Recv() != nil {
+		return s.Params().Len() + 1
 	}
-	return count
+	return s.Params().Len()
 }
 
-// SignatureArgumentType returns the type of the index-th argument (receiver at 0, if present).
-func SignatureArgumentType(signature *types.Signature, index int) types.Type {
-	if signature == nil {
-		return nil
+func SignatureArgumentType(s *ty.Signature, i int) ty.Type {
+	if a := sigArgs(s); i >= 0 && i < len(a) {
+		return a[i]
 	}
-	if receiver := signature.Recv(); receiver != nil {
-		if index == 0 {
-			return receiver.Type()
-		}
-		index--
-	}
-	if index < 0 || index >= signature.Params().Len() {
-		return nil
-	}
-	return signature.Params().At(index).Type()
+	return nil
 }
