@@ -24,7 +24,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
-	"math/big"
 	"math/bits"
 	"net"
 	"net/netip"
@@ -4752,7 +4751,7 @@ const bpfWQStartKfunc = check.BPFWQStartKfunc
 
 const channelSlotsOffset = check.ChannelSlotsOffset
 
-func exactRange(value *big.Int) integerRange { return check.ExactRange(value) }
+func exactRange(value int64) integerRange { return check.ExactRange(value) }
 
 func workqueueKfuncMetadata() []*btf.Func { return check.WorkqueueKfuncMetadata() }
 
@@ -6823,13 +6822,13 @@ func TestIntegerRangeConversionsAndOverflow(t *testing.T) {
 		t.Fatalf("uint32 to uint8 range = %s, want full uint8 range", rangeString(full))
 	}
 
-	bounded := integerRange{Min: big.NewInt(2), Max: big.NewInt(7)}
+	bounded := mir.IntRange(2, 7)
 	converted := convertRange(bounded, uint8)
 	if !equalRange(converted, bounded) {
 		t.Fatalf("nonwrapping conversion = %s, want %s", rangeString(converted), rangeString(bounded))
 	}
 
-	wrapped := addRanges(exactRange(big.NewInt(255)), exactRange(big.NewInt(1)), uint8)
+	wrapped := addRanges(exactRange(255), exactRange(1), uint8)
 	if !equalRange(wrapped, fullRange(uint8)) {
 		t.Fatalf("overflowing addition range = %s, want full uint8 range", rangeString(wrapped))
 	}
@@ -6837,16 +6836,16 @@ func TestIntegerRangeConversionsAndOverflow(t *testing.T) {
 
 func TestIntegerRangeJoinAndWiden(t *testing.T) {
 	uint32 := types.Typ[types.Uint32]
-	left := integerRange{Min: big.NewInt(0), Max: big.NewInt(2)}
-	right := integerRange{Min: big.NewInt(1), Max: big.NewInt(5)}
+	left := mir.IntRange(0, 2)
+	right := mir.IntRange(1, 5)
 	joined := joinRange(left, right, uint32, false)
-	wantJoin := integerRange{Min: big.NewInt(0), Max: big.NewInt(5)}
+	wantJoin := mir.IntRange(0, 5)
 	if !equalRange(joined, wantJoin) {
 		t.Fatalf("joined range = %s, want %s", rangeString(joined), rangeString(wantJoin))
 	}
 
 	widened := joinRange(left, right, uint32, true)
-	wantWidened := integerRange{Min: big.NewInt(0), Max: fullRange(uint32).Max}
+	wantWidened := mir.IntRange(0, fullRange(uint32).Max)
 	if !equalRange(widened, wantWidened) {
 		t.Fatalf("widened range = %s, want %s", rangeString(widened), rangeString(wantWidened))
 	}
@@ -6854,15 +6853,15 @@ func TestIntegerRangeJoinAndWiden(t *testing.T) {
 
 func TestComparisonRangeRefinement(t *testing.T) {
 	int32 := types.Typ[types.Int32]
-	refined, _ := refineIntervals(fullRange(int32), exactRange(big.NewInt(0)), token.GEQ)
-	want := integerRange{Min: big.NewInt(0), Max: fullRange(int32).Max}
+	refined, _ := refineIntervals(fullRange(int32), exactRange(0), token.GEQ)
+	want := mir.IntRange(0, fullRange(int32).Max)
 	if !equalRange(refined, want) {
 		t.Fatalf("nonnegative refinement = %s, want %s", rangeString(refined), rangeString(want))
 	}
 
-	index := integerRange{Min: big.NewInt(0), Max: big.NewInt(10)}
-	refined, _ = refineIntervals(index, exactRange(big.NewInt(4)), token.LSS)
-	want = integerRange{Min: big.NewInt(0), Max: big.NewInt(3)}
+	index := mir.IntRange(0, 10)
+	refined, _ = refineIntervals(index, exactRange(4), token.LSS)
+	want = mir.IntRange(0, 3)
 	if !equalRange(refined, want) {
 		t.Fatalf("less-than refinement = %s, want %s", rangeString(refined), rangeString(want))
 	}
@@ -6880,7 +6879,7 @@ func TestIRMapWritesInvalidateOnlyAliasingFacts(t *testing.T) {
 			1: {Kind: pointerMapValue, MapGlobal: mapGlobal, Origin: 1},
 		},
 		NonNil:        map[ValueID]bool{1: true},
-		Memory:        map[memoryLocationIR]integerRange{location: exactRange(big.NewInt(7))},
+		Memory:        map[memoryLocationIR]integerRange{location: exactRange(7)},
 		InvalidMemory: make(map[ValueID]bool),
 	}
 
@@ -6888,7 +6887,7 @@ func TestIRMapWritesInvalidateOnlyAliasingFacts(t *testing.T) {
 	if state.NonNil[1] || !state.Pointers[1].Invalidated {
 		t.Fatal("map write preserved a nonnull fact for an aliased map value")
 	}
-	if got := state.Memory[location]; !equalRange(got, exactRange(big.NewInt(7))) {
+	if got := state.Memory[location]; !equalRange(got, exactRange(7)) {
 		t.Fatalf("map write changed unrelated stack fact to %s", rangeString(got))
 	}
 }
@@ -6896,14 +6895,14 @@ func TestIRMapWritesInvalidateOnlyAliasingFacts(t *testing.T) {
 func TestIRStackMemoryInvalidationPreservesPointerProvenance(t *testing.T) {
 	fact := pointerFactIR{
 		Kind: pointerStack, Allocation: 1, AllocationExtent: 16,
-		Offset: exactRange(big.NewInt(0)), Extent: 4, Alignment: 4,
+		Offset: exactRange(0), Extent: 4, Alignment: 4,
 	}
 	location := memoryLocationIR{Allocation: 1, Offset: 0, Size: 4, Typ: types.Typ[types.Uint32]}
 	state := flowStateIR{
 		Function:      &FunctionIR{},
 		Pointers:      map[ValueID]pointerFactIR{1: fact, 2: fact},
-		Ranges:        map[ValueID]integerRange{3: exactRange(big.NewInt(7))},
-		Memory:        map[memoryLocationIR]integerRange{location: exactRange(big.NewInt(7))},
+		Ranges:        map[ValueID]integerRange{3: exactRange(7)},
+		Memory:        map[memoryLocationIR]integerRange{location: exactRange(7)},
 		InvalidMemory: make(map[ValueID]bool),
 	}
 
@@ -9139,7 +9138,7 @@ func TestAtomicAddressRequiresFixedNaturalAlignment(t *testing.T) {
 	known := func(offset int64, alignment int) pointerFactIR {
 		return pointerFactIR{
 			Kind:      pointerStack,
-			Offset:    integerRange{Min: big.NewInt(offset), Max: big.NewInt(offset)},
+			Offset:    exactRange(offset),
 			Alignment: alignment,
 		}
 	}
@@ -9150,7 +9149,7 @@ func TestAtomicAddressRequiresFixedNaturalAlignment(t *testing.T) {
 	}{
 		{name: "aligned uint64", fact: known(0, 8), want: true},
 		{name: "under-aligned uint64", fact: known(4, 4), want: false},
-		{name: "unknown offset", fact: pointerFactIR{Offset: integerRange{Min: big.NewInt(0)}, Alignment: 8}, want: false},
+		{name: "unknown offset", fact: pointerFactIR{Offset: integerRange{}, Alignment: 8}, want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := atomicAddressAligned(test.fact, types.Typ[types.Uint64], sizes); got != test.want {

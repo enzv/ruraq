@@ -12,7 +12,6 @@ import (
 	"go/types"
 	"maps"
 	"math"
-	"math/big"
 	"reflect"
 	"slices"
 	"sort"
@@ -274,9 +273,9 @@ func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources 
 				if !supported || syncMutexFieldCount(resource.ValueType, make(map[types.Type]bool)) == 0 {
 					continue
 				}
-				if pointer.Offset.Min != nil && pointer.Offset.Max != nil && pointer.Offset.Min.Cmp(pointer.Offset.Max) == 0 {
+				if off, ok := pointer.Offset.ExactInt64(); ok {
 					for _, lockOffset := range syncMutexFieldOffsets(resource.ValueType, analysis.Sizes) {
-						if pointer.Offset.Min.Int64() == lockOffset {
+						if off == lockOffset {
 							return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("BPF spin-lock state cannot be written by Go code"))
 						}
 					}
@@ -1618,7 +1617,7 @@ func semanticExactStringIndexProvenIR(function *FunctionIR, index *InstructionIR
 	}
 	if analysis != nil {
 		bounds := analysis.RangeBeforeIR(index, subscript.ID)
-		if bounds.Min != nil && bounds.Max != nil && bounds.Min.Sign() >= 0 && bounds.Max.IsInt64() && bounds.Max.Int64() < length {
+		if bounds.IsNonNeg() && bounds.IsInt64() && bounds.Max < length {
 			return true
 		}
 	}
@@ -1760,29 +1759,29 @@ func panicIsStaticallyUnreachableIR(fn *FunctionIR, inst *InstructionIR, analysi
 		}
 		lhs := rangeOfValueIR(fn, cond.Def.Args[0], state)
 		rhs := rangeOfValueIR(fn, cond.Def.Args[1], state)
-		if lhs.Min == nil || lhs.Max == nil || rhs.Min == nil || rhs.Max == nil {
+		if !lhs.Valid || !rhs.Valid {
 			continue
 		}
 		var alwaysTrue, alwaysFalse bool
 		switch cond.Def.Token {
 		case token.LSS:
-			alwaysTrue = lhs.Max.Cmp(rhs.Min) < 0
-			alwaysFalse = lhs.Min.Cmp(rhs.Max) >= 0
+			alwaysTrue = lhs.CmpMaxToMin(rhs) < 0
+			alwaysFalse = lhs.CmpMinToMax(rhs) >= 0
 		case token.LEQ:
-			alwaysTrue = lhs.Max.Cmp(rhs.Min) <= 0
-			alwaysFalse = lhs.Min.Cmp(rhs.Max) > 0
+			alwaysTrue = lhs.CmpMaxToMin(rhs) <= 0
+			alwaysFalse = lhs.CmpMinToMax(rhs) > 0
 		case token.GTR:
-			alwaysTrue = lhs.Min.Cmp(rhs.Max) > 0
-			alwaysFalse = lhs.Max.Cmp(rhs.Min) <= 0
+			alwaysTrue = lhs.CmpMinToMax(rhs) > 0
+			alwaysFalse = lhs.CmpMaxToMin(rhs) <= 0
 		case token.GEQ:
-			alwaysTrue = lhs.Min.Cmp(rhs.Max) >= 0
-			alwaysFalse = lhs.Max.Cmp(rhs.Min) < 0
+			alwaysTrue = lhs.CmpMinToMax(rhs) >= 0
+			alwaysFalse = lhs.CmpMaxToMin(rhs) < 0
 		case token.EQL:
-			alwaysTrue = lhs.Min.Cmp(lhs.Max) == 0 && rhs.Min.Cmp(rhs.Max) == 0 && lhs.Min.Cmp(rhs.Min) == 0
-			alwaysFalse = lhs.Max.Cmp(rhs.Min) < 0 || lhs.Min.Cmp(rhs.Max) > 0
+			alwaysTrue = lhs.IsExact() && rhs.IsExact() && lhs.CmpMin(rhs) == 0
+			alwaysFalse = lhs.CmpMaxToMin(rhs) < 0 || lhs.CmpMinToMax(rhs) > 0
 		case token.NEQ:
-			alwaysTrue = lhs.Max.Cmp(rhs.Min) < 0 || lhs.Min.Cmp(rhs.Max) > 0
-			alwaysFalse = lhs.Min.Cmp(lhs.Max) == 0 && rhs.Min.Cmp(rhs.Max) == 0 && lhs.Min.Cmp(rhs.Min) == 0
+			alwaysTrue = lhs.CmpMaxToMin(rhs) < 0 || lhs.CmpMinToMax(rhs) > 0
+			alwaysFalse = lhs.IsExact() && rhs.IsExact() && lhs.CmpMin(rhs) == 0
 		}
 		if (term.Targets[0] == cur && alwaysFalse) || (term.Targets[1] == cur && alwaysTrue) {
 			return true
@@ -1848,8 +1847,8 @@ func validateSemanticAppendCallIR(instruction *InstructionIR, analysis *function
 	}
 	proof, proven := dynamicSliceProofForValueIR(result, analysis)
 	if !proven || proof.Backing == NoValue || proof.Element == nil ||
-		!types.Identical(types.Unalias(proof.Element), types.Unalias(baseSlice.Elem())) || proof.Length.Max == nil ||
-		proof.Capacity.Min == nil || proof.Length.Max.Cmp(proof.Capacity.Min) > 0 {
+		!types.Identical(types.Unalias(proof.Element), types.Unalias(baseSlice.Elem())) || !proof.Length.Valid ||
+		!proof.Capacity.Valid || proof.Length.CmpMaxToMin(proof.Capacity) > 0 {
 		return FormatError("built-in append requires fixed backing storage with a statically proven no-growth result")
 	}
 	return nil
@@ -1901,7 +1900,7 @@ func dominatingSliceLengthAtLeastIR(fn *FunctionIR, sliceID ValueID, at *Instruc
 		if state, ok := analysis.StateBeforeIR[at]; ok {
 			if observed := observedSliceLengthAtIR(fn, sliceID, at); observed != nil {
 				r := rangeOfValueIR(fn, observed.ID, state)
-				if r.Min != nil && r.Min.IsInt64() && r.Min.Int64() >= want {
+				if rMin, ok := r.MinInt64(); ok && rMin >= want {
 					return true
 				}
 			}
@@ -3102,9 +3101,8 @@ func computeSemanticStaticSlicePhiProofIR(function *FunctionIR, phi *Instruction
 			continue
 		}
 		proof, ok := semanticStaticSliceValueProofIR(function, value, analysis, visiting, memo)
-		if !ok || proof.Backing == NoValue || proof.Element == nil || proof.Length.Min == nil || proof.Length.Max == nil ||
-			proof.Capacity.Min == nil || proof.Capacity.Max == nil || proof.StartOffset.Min == nil || proof.StartOffset.Max == nil ||
-			proof.BackingEnd.Min == nil || proof.BackingEnd.Max == nil {
+		if !ok || proof.Backing == NoValue || proof.Element == nil || !proof.Length.IsInt64() ||
+			!proof.Capacity.IsInt64() || !proof.StartOffset.IsInt64() || !proof.BackingEnd.IsInt64() {
 			return dynamicSliceProofIR{}, false
 		}
 		if !hasBase {
@@ -3113,24 +3111,21 @@ func computeSemanticStaticSlicePhiProofIR(function *FunctionIR, phi *Instruction
 			continue
 		}
 		if result.Backing != proof.Backing || !types.Identical(types.Unalias(result.Element), types.Unalias(proof.Element)) ||
-			result.BackingEnd.Min.Cmp(proof.BackingEnd.Min) != 0 || result.BackingEnd.Max.Cmp(proof.BackingEnd.Max) != 0 {
+			!result.BackingEnd.Equal(proof.BackingEnd) {
 			return dynamicSliceProofIR{}, false
 		}
-		result.Length.Min = minBig(result.Length.Min, proof.Length.Min)
-		result.Length.Max = maxBig(result.Length.Max, proof.Length.Max)
-		result.Capacity.Min = minBig(result.Capacity.Min, proof.Capacity.Min)
-		result.Capacity.Max = maxBig(result.Capacity.Max, proof.Capacity.Max)
+		result.Length = mir.IntRange(min(result.Length.Min, proof.Length.Min), max(result.Length.Max, proof.Length.Max))
+		result.Capacity = mir.IntRange(min(result.Capacity.Min, proof.Capacity.Min), max(result.Capacity.Max, proof.Capacity.Max))
 		result.CapacityUpper = max(result.CapacityUpper, proof.CapacityUpper)
-		result.StartOffset.Min = minBig(result.StartOffset.Min, proof.StartOffset.Min)
-		result.StartOffset.Max = maxBig(result.StartOffset.Max, proof.StartOffset.Max)
+		result.StartOffset = mir.IntRange(min(result.StartOffset.Min, proof.StartOffset.Min), max(result.StartOffset.Max, proof.StartOffset.Max))
 	}
 	if !hasBase {
 		return dynamicSliceProofIR{}, false
 	}
 	if hasSelfShrink {
-		result.Length.Min = new(big.Int)
-		result.Capacity.Min = new(big.Int)
-		result.StartOffset.Max = new(big.Int).Set(result.BackingEnd.Max)
+		result.Length.Min = 0
+		result.Capacity.Min = 0
+		result.StartOffset.Max = result.BackingEnd.Max
 	}
 	return result, true
 }
@@ -3140,13 +3135,11 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 		return dynamicSliceProofIR{}, false
 	}
 	if layout, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); ok && layout.Backing != NoValue {
-		start := big.NewInt(layout.Offset)
-		capacity := big.NewInt(layout.Capacity)
 		return dynamicSliceProofIR{
 			Backing: layout.Backing, Element: layout.Element,
-			Low: exactRange(new(big.Int)), Length: exactRange(big.NewInt(layout.Length)), Capacity: exactRange(capacity),
-			CapacityUpper: layout.Capacity, StartOffset: exactRange(start),
-			BackingEnd: exactRange(big.NewInt(layout.Offset + layout.Capacity)),
+			Low: mir.ExactIntRange(0), Length: mir.ExactIntRange(layout.Length), Capacity: mir.ExactIntRange(layout.Capacity),
+			CapacityUpper: layout.Capacity, StartOffset: mir.ExactIntRange(layout.Offset),
+			BackingEnd: mir.ExactIntRange(layout.Offset + layout.Capacity),
 		}, true
 	}
 	if value.Kind == ValParam {
@@ -3176,8 +3169,8 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 		}
 		if lowZero {
 			if base, ok := semanticStaticSliceValueProofIR(function, function.Value(value.Def.Args[0]), analysis, visiting, memo); ok &&
-				base.Backing != NoValue && base.Length.Max != nil {
-				base.Length.Min = new(big.Int)
+				base.Backing != NoValue && base.Length.IsInt64() {
+				base.Length.Min = 0
 				if analysis.DynamicSliceBoundsIR == nil {
 					analysis.DynamicSliceBoundsIR = make(map[*InstructionIR]dynamicSliceProofIR)
 				}
@@ -3514,7 +3507,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		}
 	case returnLSMCgroup:
 		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.Min == nil || bounds.Max == nil || bounds.Min.Sign() < 0 || !bounds.Max.IsInt64() || bounds.Max.Int64() > 1 {
+		if !bounds.IsNonNeg() || !bounds.IsInt64() || bounds.Max > 1 {
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.Section))
 		}
 	case returnFlowDissector:
@@ -3526,12 +3519,12 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		}
 	case returnSocketFilter:
 		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.Min == nil || bounds.Min.Sign() < 0 {
+		if !bounds.IsNonNeg() {
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result must be proven non-negative", contract.Section))
 		}
 	case returnCgroupAllowDeny, returnSocketVerdict, returnCgroupEgress, returnCgroupBind:
 		bounds := rangeAtReturn(returned.Args[0])
-		if bounds.Min == nil || bounds.Max == nil || bounds.Min.Sign() < 0 || !bounds.Max.IsInt64() || bounds.Max.Int64() > 1 {
+		if !bounds.IsNonNeg() || !bounds.IsInt64() || bounds.Max > 1 {
 			return semanticError(fset, position, rejectTarget, fmt.Sprintf("%s result is not proven within [0, 1]", contract.Section))
 		}
 	case returnStreamParser, returnFmodret, returnAny:
@@ -3611,8 +3604,8 @@ func reachingVerdictsIR(fn *FunctionIR, id ValueID, rangeAtReturn func(ValueID) 
 		}
 		if rangeAtReturn != nil {
 			b := rangeAtReturn(val.ID)
-			if b.Min != nil && b.Max != nil && b.Min.IsInt64() && b.Max.IsInt64() {
-				if lo, hi := b.Min.Int64(), b.Max.Int64(); lo >= 0 && hi <= verdictAborted {
+			if b.IsInt64() {
+				if lo, hi := b.Min, b.Max; lo >= 0 && hi <= verdictAborted {
 					out := make(map[int64]bool, hi-lo+1)
 					for v := lo; v <= hi; v++ {
 						out[v] = true

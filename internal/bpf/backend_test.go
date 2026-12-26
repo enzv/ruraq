@@ -8,7 +8,6 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
-	"math/big"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -91,14 +90,6 @@ func installIterNumTestHost(t *testing.T) {
 		FeasibleEdgeIR:           func(*FunctionIR, *BlockIR, *BlockIR) bool { return true },
 		ConstantBoolIR:           func(*FunctionIR, ValueID) (bool, bool) { return false, false },
 		RefineFunctionIR:         func(*FunctionIR, *functionAnalysis) int { return 0 },
-		ExactRange:               func(v *big.Int) integerRange { return integerRange{Min: v, Max: v} },
-		CopyRange:                func(r integerRange) integerRange { return r },
-		AddExactRanges:           func(l, r integerRange) integerRange { return integerRange{} },
-		AddExactOffset:           func(b integerRange, _ int64) integerRange { return b },
-		MultiplyRange:            func(v integerRange, _ int64) integerRange { return v },
-		IntersectRange:           func(l, _ integerRange) integerRange { return l },
-		MinBig:                   func(l, r *big.Int) *big.Int { return l },
-		MaxBig:                   func(l, r *big.Int) *big.Int { return r },
 		GCD:                      func(_, _ int) int { return 1 },
 		ReverseComparison:        func(op token.Token) token.Token { return op },
 		InverseComparison:        func(op token.Token) token.Token { return op },
@@ -460,7 +451,7 @@ func buildSimpleCountedLoop(name string, boundConst int64, dynamicBound bool) (*
 	if dynamicBound {
 		analysis.StateBeforeIR[hdrTerm] = flowStateIR{
 			Ranges: map[ValueID]integerRange{
-				bound: {Min: big.NewInt(0), Max: big.NewInt(100_000)},
+				bound: mir.IntRange(0, 100_000),
 			},
 		}
 	}

@@ -1715,16 +1715,16 @@ func (channels *channelPlanner) localResourceIR(function *FunctionIR, irMake *In
 			return nil, FormatError("local buffered channel capacity has no range analysis")
 		}
 		capacityRange := analysis.RangeBeforeIR(irMake, capacityValue.ID)
-		if capacityRange.Min == nil || capacityRange.Max == nil {
+		if !capacityRange.Valid {
 			return nil, FormatError("local buffered channel capacity has no flow-state proof")
 		}
-		if capacityRange.Min == nil || capacityRange.Max == nil || !capacityRange.Min.IsInt64() || !capacityRange.Max.IsInt64() {
+		if !capacityRange.IsInt64() {
 			return nil, FormatError("local buffered channel capacity must have a statically proven positive bounded integer range")
 		}
-		if capacityRange.Min.Sign() == 0 && capacityRange.Max.Sign() == 0 {
+		if capacityRange.IsZero() {
 			return nil, FormatError("make chan without a positive buffer capacity is unbuffered and unsupported")
 		}
-		minimum, capacity = capacityRange.Min.Int64(), capacityRange.Max.Int64()
+		minimum, capacity = capacityRange.Min, capacityRange.Max
 		dynamic = true
 	}
 	if minimum <= 0 || capacity < minimum || capacity > math.MaxInt32 {

@@ -9,7 +9,6 @@ import (
 	"go/token"
 	"go/types"
 	"math"
-	"math/big"
 	"strconv"
 
 	"github.com/cilium/ebpf"
@@ -4112,13 +4111,13 @@ func loopWritesOrEscapesObject(body *ast.BlockStmt, info *types.Info, object typ
 	return changed
 }
 
-// ConstantInteger extracts a compile-time constant integer value from expression.
-func ConstantInteger(expression ast.Expr, info *types.Info) (*big.Int, bool) {
+// ConstantInteger extracts a compile-time constant int64 value from expression.
+func ConstantInteger(expression ast.Expr, info *types.Info) (int64, bool) {
 	typeAndValue, ok := info.Types[expression]
 	if !ok || typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.Int {
-		return nil, false
+		return 0, false
 	}
-	return new(big.Int).SetString(typeAndValue.Value.ExactString(), 0)
+	return constant.Int64Val(typeAndValue.Value)
 }
 
 func constantInt64(expression ast.Expr, info *types.Info) (int64, bool) {
@@ -4553,7 +4552,7 @@ func matchIterNumCountedLoop(
 		return nil, false
 	}
 	idxRange := fullRange(indexPhi.Type)
-	if idxRange.Max != nil && idxRange.Max.IsInt64() && effEndMax > idxRange.Max.Int64() {
+	if idxMax, ok := idxRange.MaxInt64(); ok && effEndMax > idxMax {
 		return nil, false
 	}
 

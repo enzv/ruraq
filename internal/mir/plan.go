@@ -4,13 +4,14 @@
 package mir
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
 	"maps"
-	"math/big"
+	"math"
 	"reflect"
 	"strings"
 
@@ -240,10 +241,373 @@ type KernelOperation struct {
 	ContextReceiver bool
 }
 
-// IntegerRange represents a closed integer interval [Min, Max].
+// IntegerRange represents a closed 64-bit integer interval.
+// The zero value has Valid == false (unknown/unset).
+// Canonical representation:
+//   - Valid && !Unsigned: signed int64 interval [Min, Max] (empty when Min > Max).
+//   - Valid && Unsigned: unsigned uint64 interval [UMin, UMax] with UMin <= UMax and UMax > math.MaxInt64.
+// Any non-negative non-empty interval with max <= math.MaxInt64 is canonicalized to Unsigned == false.
 type IntegerRange struct {
-	Min *big.Int
-	Max *big.Int
+	Min      int64
+	Max      int64
+	UMin     uint64
+	UMax     uint64
+	Unsigned bool
+	Valid    bool
+}
+
+// IntRange constructs a valid signed 64-bit integer interval [lo, hi].
+func IntRange(lo, hi int64) IntegerRange {
+	if lo > hi {
+		return EmptyRange()
+	}
+	return IntegerRange{Min: lo, Max: hi, Valid: true}
+}
+
+// UintRange constructs a valid unsigned 64-bit integer interval [lo, hi],
+// canonicalized to signed int64 whenever hi <= math.MaxInt64.
+func UintRange(lo, hi uint64) IntegerRange {
+	if lo > hi {
+		return EmptyRange()
+	}
+	if hi <= math.MaxInt64 {
+		return IntegerRange{Min: int64(lo), Max: int64(hi), Valid: true}
+	}
+	return IntegerRange{UMin: lo, UMax: hi, Unsigned: true, Valid: true}
+}
+
+// ExactIntRange constructs a singleton interval [v, v].
+func ExactIntRange(v int64) IntegerRange {
+	return IntegerRange{Min: v, Max: v, Valid: true}
+}
+
+// ExactUintRange constructs a singleton interval [v, v].
+func ExactUintRange(v uint64) IntegerRange {
+	return UintRange(v, v)
+}
+
+// EmptyRange constructs a valid empty interval.
+func EmptyRange() IntegerRange {
+	return IntegerRange{Min: 1, Max: 0, Valid: true}
+}
+
+// ExactConstRange converts a go/constant integer value to a singleton IntegerRange.
+func ExactConstRange(c constant.Value) (IntegerRange, bool) {
+	if c == nil || c.Kind() != constant.Int {
+		return IntegerRange{}, false
+	}
+	if v, ok := constant.Int64Val(c); ok {
+		return ExactIntRange(v), true
+	}
+	if v, ok := constant.Uint64Val(c); ok {
+		return ExactUintRange(v), true
+	}
+	return IntegerRange{}, false
+}
+
+// IsEmpty reports whether r is a valid empty interval.
+func (r IntegerRange) IsEmpty() bool {
+	if !r.Valid {
+		return false
+	}
+	if r.Unsigned {
+		return r.UMin > r.UMax
+	}
+	return r.Min > r.Max
+}
+
+// IsInt64 reports whether r is valid and both bounds fit in int64.
+func (r IntegerRange) IsInt64() bool {
+	return r.Valid && !r.Unsigned
+}
+
+// IsUint64 reports whether r is valid and both bounds fit in uint64.
+func (r IntegerRange) IsUint64() bool {
+	return r.Valid && (r.Unsigned || r.Min >= 0)
+}
+
+// IsNonNeg reports whether r is valid and its lower bound is >= 0.
+func (r IntegerRange) IsNonNeg() bool {
+	return r.Valid && (r.Unsigned || r.Min >= 0)
+}
+
+// IsZero reports whether r is the singleton [0, 0].
+func (r IntegerRange) IsZero() bool {
+	return r.Valid && !r.Unsigned && r.Min == 0 && r.Max == 0
+}
+
+// IsExact reports whether r is a singleton interval.
+func (r IntegerRange) IsExact() bool {
+	if !r.Valid {
+		return false
+	}
+	if r.Unsigned {
+		return r.UMin == r.UMax
+	}
+	return r.Min == r.Max
+}
+
+// ExactInt64 returns the singleton int64 value if r is an exact int64 range.
+func (r IntegerRange) ExactInt64() (int64, bool) {
+	if r.Valid && !r.Unsigned && r.Min == r.Max {
+		return r.Min, true
+	}
+	return 0, false
+}
+
+// MinInt64 returns the lower bound as int64 if it fits.
+func (r IntegerRange) MinInt64() (int64, bool) {
+	if !r.Valid {
+		return 0, false
+	}
+	if !r.Unsigned {
+		return r.Min, true
+	}
+	if r.UMin <= math.MaxInt64 {
+		return int64(r.UMin), true
+	}
+	return 0, false
+}
+
+// MaxInt64 returns the upper bound as int64 if it fits.
+func (r IntegerRange) MaxInt64() (int64, bool) {
+	if r.Valid && !r.Unsigned {
+		return r.Max, true
+	}
+	return 0, false
+}
+
+// MinUint64 returns the lower bound as uint64 if it fits.
+func (r IntegerRange) MinUint64() (uint64, bool) {
+	if !r.Valid {
+		return 0, false
+	}
+	if r.Unsigned {
+		return r.UMin, true
+	}
+	if r.Min >= 0 {
+		return uint64(r.Min), true
+	}
+	return 0, false
+}
+
+// MaxUint64 returns the upper bound as uint64 if it fits.
+func (r IntegerRange) MaxUint64() (uint64, bool) {
+	if !r.Valid {
+		return 0, false
+	}
+	if r.Unsigned {
+		return r.UMax, true
+	}
+	if r.Max >= 0 {
+		return uint64(r.Max), true
+	}
+	return 0, false
+}
+
+// Equal reports whether r and other represent the same interval.
+func (r IntegerRange) Equal(other IntegerRange) bool {
+	if !r.Valid || !other.Valid {
+		return !r.Valid && !other.Valid
+	}
+	if r.IsEmpty() && other.IsEmpty() {
+		return true
+	}
+	return r == other
+}
+
+// String formats r as "[min, max]" or "unknown".
+func (r IntegerRange) String() string {
+	if !r.Valid {
+		return "unknown"
+	}
+	if r.Unsigned {
+		return fmt.Sprintf("[%d, %d]", r.UMin, r.UMax)
+	}
+	return fmt.Sprintf("[%d, %d]", r.Min, r.Max)
+}
+
+type rangeBound struct {
+	s        int64
+	u        uint64
+	unsigned bool
+}
+
+func signedBound(v int64) rangeBound { return rangeBound{s: v} }
+
+func unsignedBound(v uint64) rangeBound {
+	if v <= math.MaxInt64 {
+		return rangeBound{s: int64(v)}
+	}
+	return rangeBound{u: v, unsigned: true}
+}
+
+func (r IntegerRange) loBound() rangeBound {
+	if r.Unsigned {
+		return unsignedBound(r.UMin)
+	}
+	return signedBound(r.Min)
+}
+
+func (r IntegerRange) hiBound() rangeBound {
+	if r.Unsigned {
+		return unsignedBound(r.UMax)
+	}
+	return signedBound(r.Max)
+}
+
+func cmpBound(a, b rangeBound) int {
+	if a.unsigned != b.unsigned {
+		if a.unsigned {
+			return 1
+		}
+		return -1
+	}
+	if a.unsigned {
+		return cmp.Compare(a.u, b.u)
+	}
+	return cmp.Compare(a.s, b.s)
+}
+
+// CmpMaxToMin compares r.Max against other.Min as mathematical integers.
+// Both r and other must be Valid.
+func (r IntegerRange) CmpMaxToMin(other IntegerRange) int {
+	return cmpBound(r.hiBound(), other.loBound())
+}
+
+// CmpMinToMax compares r.Min against other.Max as mathematical integers.
+// Both r and other must be Valid.
+func (r IntegerRange) CmpMinToMax(other IntegerRange) int {
+	return cmpBound(r.loBound(), other.hiBound())
+}
+
+// CmpMin compares r.Min against other.Min as mathematical integers.
+func (r IntegerRange) CmpMin(other IntegerRange) int {
+	return cmpBound(r.loBound(), other.loBound())
+}
+
+// CmpMax compares r.Max against other.Max as mathematical integers.
+func (r IntegerRange) CmpMax(other IntegerRange) int {
+	return cmpBound(r.hiBound(), other.hiBound())
+}
+
+// MaxPlusLessEqual reports whether r is valid, fits in int64, and r.Max + delta <= limit without overflow.
+func (r IntegerRange) MaxPlusLessEqual(delta, limit int64) bool {
+	if !r.Valid || r.Unsigned {
+		return false
+	}
+	sum, ok := addInt64Checked(r.Max, delta)
+	return ok && sum <= limit
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, false
+	}
+	return sum, true
+}
+
+func subInt64Checked(a, b int64) (int64, bool) {
+	diff := a - b
+	if (b > 0 && diff > a) || (b < 0 && diff < a) {
+		return 0, false
+	}
+	return diff, true
+}
+
+func mulInt64Checked(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) {
+		return 0, false
+	}
+	prod := a * b
+	if prod/b != a {
+		return 0, false
+	}
+	return prod, true
+}
+
+// AddExactOffset shifts an int64 IntegerRange by offset without overflow.
+func AddExactOffset(value IntegerRange, offset int64) IntegerRange {
+	if !value.Valid || value.Unsigned {
+		return IntegerRange{}
+	}
+	lo, ok1 := addInt64Checked(value.Min, offset)
+	hi, ok2 := addInt64Checked(value.Max, offset)
+	if !ok1 || !ok2 {
+		return IntegerRange{}
+	}
+	return IntRange(lo, hi)
+}
+
+// AddExactRanges adds two int64 IntegerRanges without overflow.
+func AddExactRanges(left, right IntegerRange) IntegerRange {
+	if !left.Valid || left.Unsigned || !right.Valid || right.Unsigned {
+		return IntegerRange{}
+	}
+	lo, ok1 := addInt64Checked(left.Min, right.Min)
+	hi, ok2 := addInt64Checked(left.Max, right.Max)
+	if !ok1 || !ok2 {
+		return IntegerRange{}
+	}
+	return IntRange(lo, hi)
+}
+
+// SubExactRanges computes [high.Min - low.Max, high.Max - low.Min] for int64 ranges without overflow.
+func SubExactRanges(high, low IntegerRange) IntegerRange {
+	if !high.Valid || high.Unsigned || !low.Valid || low.Unsigned {
+		return IntegerRange{}
+	}
+	lo, ok1 := subInt64Checked(high.Min, low.Max)
+	hi, ok2 := subInt64Checked(high.Max, low.Min)
+	if !ok1 || !ok2 {
+		return IntegerRange{}
+	}
+	return IntRange(lo, hi)
+}
+
+// MultiplyRange scales an int64 IntegerRange by factor without overflow.
+func MultiplyRange(value IntegerRange, factor int64) IntegerRange {
+	if !value.Valid || value.Unsigned {
+		return IntegerRange{}
+	}
+	lo, ok1 := mulInt64Checked(value.Min, factor)
+	hi, ok2 := mulInt64Checked(value.Max, factor)
+	if !ok1 || !ok2 {
+		return IntegerRange{}
+	}
+	return IntRange(min(lo, hi), max(lo, hi))
+}
+
+// IntersectRange returns the intersection of two valid IntegerRanges.
+func IntersectRange(left, right IntegerRange) IntegerRange {
+	if !left.Valid || !right.Valid {
+		return IntegerRange{}
+	}
+	lo := left.loBound()
+	if cmpBound(right.loBound(), lo) > 0 {
+		lo = right.loBound()
+	}
+	hi := left.hiBound()
+	if cmpBound(right.hiBound(), hi) < 0 {
+		hi = right.hiBound()
+	}
+	if cmpBound(lo, hi) > 0 {
+		return EmptyRange()
+	}
+	if !hi.unsigned {
+		return IntRange(lo.s, hi.s)
+	}
+	var uLo uint64
+	if lo.unsigned {
+		uLo = lo.u
+	} else {
+		uLo = uint64(lo.s)
+	}
+	return UintRange(uLo, hi.u)
 }
 
 // ValueOrderIR records a proven ordering Left < Right between two MIR values.
@@ -447,22 +811,22 @@ func (analysis *FunctionAnalysis) RangeBeforeIR(instruction *Inst, id ValueID) I
 // RangeOfValueIR returns the proven integer range of id in state.
 func RangeOfValueIR(function *Func, id ValueID, state FlowStateIR) IntegerRange {
 	if id == NoValue || function == nil {
-		return IntegerRange{Min: new(big.Int), Max: new(big.Int)}
+		return ExactIntRange(0)
 	}
 	value := function.Value(id)
 	if value == nil {
 		return IntegerRange{}
 	}
 	if value.IsConst() && value.Const != nil && value.Const.Kind() == constant.Int {
-		if integer, ok := new(big.Int).SetString(value.Const.ExactString(), 0); ok {
-			return IntegerRange{Min: new(big.Int).Set(integer), Max: new(big.Int).Set(integer)}
+		if r, ok := ExactConstRange(value.Const); ok {
+			return r
 		}
 	}
 	if known, ok := state.Ranges[id]; ok {
-		if known.Min == nil || known.Max == nil {
+		if !known.Valid {
 			return IntegerRange{}
 		}
-		return IntegerRange{Min: new(big.Int).Set(known.Min), Max: new(big.Int).Set(known.Max)}
+		return known
 	}
 	return FullRange(value.Type)
 }
@@ -477,15 +841,20 @@ func FullRange(typ types.Type) IntegerRange {
 		return IntegerRange{}
 	}
 	if basic.Info()&types.IsBoolean != 0 {
-		return IntegerRange{Min: new(big.Int), Max: big.NewInt(1)}
+		return IntRange(0, 1)
 	}
 	width := planScalarWidth(basic)
 	if basic.Info()&types.IsUnsigned == 0 && basic.Info()&types.IsInteger != 0 {
-		limit := new(big.Int).Lsh(big.NewInt(1), uint(width-1))
-		return IntegerRange{Min: new(big.Int).Neg(limit), Max: new(big.Int).Sub(limit, big.NewInt(1))}
+		if width >= 64 {
+			return IntRange(math.MinInt64, math.MaxInt64)
+		}
+		hi := int64(1)<<(width-1) - 1
+		return IntRange(-hi-1, hi)
 	}
-	maxVal := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(width)), big.NewInt(1))
-	return IntegerRange{Min: new(big.Int), Max: maxVal}
+	if width >= 64 {
+		return UintRange(0, math.MaxUint64)
+	}
+	return UintRange(0, (uint64(1)<<width)-1)
 }
 
 func planScalarWidth(basic *types.Basic) int {
@@ -550,23 +919,21 @@ func (analysis *FunctionAnalysis) RecordBeforePointerFactIR(instruction *Inst, v
 func (analysis *FunctionAnalysis) HasStackPointerIR(value *Value, instruction *Inst, accessSize int64) bool {
 	pointer, ok := analysis.PointerAtIR(value, instruction)
 	if !ok || pointer.Kind != PointerStack || pointer.Allocation == NoValue && !pointer.ExternalStack ||
-		pointer.Offset.Min == nil || pointer.Offset.Min.Sign() < 0 || pointer.Extent < accessSize ||
-		pointer.AllocationExtent <= 0 || accessSize <= 0 || pointer.Offset.Max == nil {
+		!pointer.Offset.IsNonNeg() || pointer.Extent < accessSize ||
+		pointer.AllocationExtent <= 0 || accessSize <= 0 {
 		return false
 	}
-	end := new(big.Int).Add(pointer.Offset.Max, big.NewInt(accessSize))
-	return end.Cmp(big.NewInt(pointer.AllocationExtent)) <= 0
+	return pointer.Offset.MaxPlusLessEqual(accessSize, pointer.AllocationExtent)
 }
 
 // HasGlobalPointerIR reports whether value is proven to point into a valid global data object.
 func (analysis *FunctionAnalysis) HasGlobalPointerIR(value *Value, instruction *Inst, accessSize int64) bool {
 	pointer, ok := analysis.PointerAtIR(value, instruction)
-	if !ok || pointer.Kind != PointerGlobalData || pointer.Global == nil || pointer.Offset.Min == nil || pointer.Offset.Max == nil ||
-		pointer.Offset.Min.Sign() < 0 || pointer.Extent < accessSize || pointer.AllocationExtent <= 0 || accessSize <= 0 {
+	if !ok || pointer.Kind != PointerGlobalData || pointer.Global == nil || !pointer.Offset.IsNonNeg() ||
+		pointer.Extent < accessSize || pointer.AllocationExtent <= 0 || accessSize <= 0 {
 		return false
 	}
-	end := new(big.Int).Add(pointer.Offset.Max, big.NewInt(accessSize))
-	return end.Cmp(big.NewInt(pointer.AllocationExtent)) <= 0
+	return pointer.Offset.MaxPlusLessEqual(accessSize, pointer.AllocationExtent)
 }
 
 // HasAddressPointerIR reports whether value is proven to be a dereferenceable address pointer.
@@ -579,8 +946,8 @@ func (analysis *FunctionAnalysis) HasAddressPointerIR(value *Value, instruction 
 	}
 	pointer, ok := analysis.PointerAtIR(value, instruction)
 	if !ok || pointer.Invalidated || (pointer.Kind != PointerMapValue && pointer.Kind != PointerOwnedObject && pointer.Kind != PointerArena) ||
-		pointer.Extent < accessSize || pointer.Offset.Min == nil || pointer.Offset.Max == nil || pointer.Offset.Min.Sign() < 0 ||
-		pointer.AllocationExtent < accessSize || pointer.Offset.Max.Cmp(big.NewInt(pointer.AllocationExtent-accessSize)) > 0 {
+		pointer.Extent < accessSize || !pointer.Offset.IsNonNeg() ||
+		pointer.AllocationExtent < accessSize || !pointer.Offset.MaxPlusLessEqual(accessSize, pointer.AllocationExtent) {
 		return false
 	}
 	state := analysis.StateBeforeIR[instruction]

@@ -11,7 +11,6 @@ import (
 	"go/token"
 	"go/types"
 	"math"
-	"math/big"
 	"reflect"
 	"slices"
 	"strings"
@@ -2821,7 +2820,7 @@ func goMapDirectIndexUpdateIR(update *InstructionIR, source *SourcePackage, capa
 		start, startOK := constantInteger(init.Rhs[0], info)
 		condition, conditionOK := loop.Cond.(*ast.BinaryExpr)
 		post, postOK := loop.Post.(*ast.IncDecStmt)
-		if indexObject == nil || !isInteger(indexObject.Type()) || !startOK || start.Sign() != 0 ||
+		if indexObject == nil || !isInteger(indexObject.Type()) || !startOK || start != 0 ||
 			!conditionOK || condition.Op != token.LSS && condition.Op != token.LEQ ||
 			!postOK || post.Tok != token.INC {
 			return true
@@ -2842,9 +2841,12 @@ func goMapDirectIndexUpdateIR(update *InstructionIR, source *SourcePackage, capa
 			return true
 		}
 		if condition.Op == token.LEQ {
-			limit = new(big.Int).Add(limit, big.NewInt(1))
+			if limit == math.MaxInt64 {
+				return true
+			}
+			limit++
 		}
-		if !limit.IsInt64() || limit.Sign() <= 0 || limit.Int64() > int64(capacity) {
+		if limit <= 0 || limit > int64(capacity) {
 			return true
 		}
 		keyIsIndex := false
@@ -4519,7 +4521,10 @@ func (b *backend) lowerProgramArrayInvocationIR(call *InstructionIR, global *Glo
 		if b.analysis != nil {
 			bounds = b.analysis.RangeBeforeIR(call, index)
 		}
-		if bounds.Min == nil || bounds.Max == nil || bounds.Min.Sign() < 0 || !bounds.Max.IsUint64() || bounds.Max.Uint64() > uint64(^uint32(0)) {
+		if !bounds.IsNonNeg() || !bounds.IsUint64() {
+			return FormatError("ProgramArray index must be proven within uint32 range")
+		}
+		if maxIdx, ok := bounds.MaxUint64(); !ok || maxIdx > uint64(^uint32(0)) {
 			return FormatError("ProgramArray index must be proven within uint32 range")
 		}
 	}
@@ -5691,8 +5696,7 @@ func isTypedSyncAtomicMethodObject(callee *types.Func) bool {
 }
 
 func atomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
-	if storageType == nil || sizes == nil || pointer.Offset.Min == nil || pointer.Offset.Max == nil ||
-		pointer.Offset.Min.Cmp(pointer.Offset.Max) != 0 {
+	if storageType == nil || sizes == nil || !pointer.Offset.IsExact() {
 		return false
 	}
 	required := sizes.Alignof(storageType)

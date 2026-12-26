@@ -10,7 +10,6 @@ import (
 	"go/token"
 	"go/types"
 	"math"
-	"math/big"
 	"runtime"
 	"slices"
 	"sort"
@@ -26,7 +25,7 @@ import (
 // RecursionHooks supplies flow-sensitive range queries for bounded recursion
 // specialization until flow analysis migrates to check.
 type RecursionHooks struct {
-	RangeBefore func(module *mir.Module, caller *mir.Func, call *mir.Inst, arg mir.ValueID) (minVal, maxVal *big.Int, ok bool)
+	RangeBefore func(module *mir.Module, caller *mir.Func, call *mir.Inst, arg mir.ValueID) (minVal, maxVal int64, ok bool)
 }
 
 const (
@@ -95,11 +94,10 @@ func PlanBoundedRecursiveCallsIR(module *mir.Module, cycle []*mir.CallEdge, hook
 		if sizes == nil {
 			sizes = types.SizesFor("gc", runtime.GOARCH)
 		}
-		argMin, argMax, ok := hooks.RangeBefore(module, caller, call, call.Call.Args[0])
-		if !ok || argMin == nil || argMax == nil || !argMin.IsInt64() || !argMax.IsInt64() {
+		minimum, maximum, ok := hooks.RangeBefore(module, caller, call, call.Call.Args[0])
+		if !ok {
 			return nil
 		}
-		minimum, maximum := argMin.Int64(), argMax.Int64()
 		if maximum < minimum || uint64(maximum-minimum) >= maxSpecializedInputs || !isInteger(call.Type) {
 			return nil
 		}

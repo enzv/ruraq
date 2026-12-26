@@ -13,7 +13,6 @@ import (
 	"hash/fnv"
 	"io"
 	"math"
-	"math/big"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -501,14 +500,6 @@ func functionPlanArena(plan FunctionPlan) *arenaFunctionPlan {
 // and root internal/compile.go, registered once by internal/foundation.go.
 type Host struct {
 	ProvesNonZeroIR                           func(analysis *FunctionAnalysis, id ValueID, inst *InstructionIR) bool
-	ExactRange                                func(value *big.Int) integerRange
-	CopyRange                                 func(value integerRange) integerRange
-	AddExactRanges                            func(left, right integerRange) integerRange
-	AddExactOffset                            func(base integerRange, delta int64) integerRange
-	MultiplyRange                             func(value integerRange, factor int64) integerRange
-	IntersectRange                            func(left, right integerRange) integerRange
-	MinBig                                    func(left, right *big.Int) *big.Int
-	MaxBig                                    func(left, right *big.Int) *big.Int
 	GCD                                       func(left, right int) int
 	ReverseComparison                         func(operator token.Token) token.Token
 	InverseComparison                         func(operator token.Token) token.Token
@@ -540,7 +531,7 @@ type Host struct {
 	SemanticUnsafePointerConversionIR         func(source, destination types.Type) bool
 	SupportedStaticInterfaceValueIR           func(function *FunctionIR, instruction *InstructionIR) bool
 	PlanSourceLoop                            func(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool)
-	ConstantInteger                           func(expression ast.Expr, info *types.Info) (*big.Int, bool)
+	ConstantInteger                           func(expression ast.Expr, info *types.Info) (int64, bool)
 	RangeFuncProtocolPanicProvenIR            func(panicInstruction *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool
 	IsRangeFuncProtocolPanicArgumentIR        func(value *ValueIR, plans map[*ValueIR]FunctionParameterPlanIR) bool
 	RefineFunctionIR                          func(fn *FunctionIR, analysis *functionAnalysis) int
@@ -598,16 +589,16 @@ func RegisterHost(h Host) { host = h }
 func rangeOfValueIR(function *FunctionIR, id ValueID, state flowStateIR) integerRange {
 	return mir.RangeOfValueIR(function, id, state)
 }
-func exactRange(value *big.Int) integerRange                    { return host.ExactRange(value) }
-func copyRange(value integerRange) integerRange                 { return host.CopyRange(value) }
-func addExactRanges(left, right integerRange) integerRange      { return host.AddExactRanges(left, right) }
-func addExactOffset(base integerRange, delta int64) integerRange { return host.AddExactOffset(base, delta) }
-func multiplyRange(value integerRange, factor int64) integerRange {
-	return host.MultiplyRange(value, factor)
+func exactRange(value int64) integerRange                    { return mir.ExactIntRange(value) }
+func copyRange(value integerRange) integerRange              { return value }
+func addExactRanges(left, right integerRange) integerRange   { return mir.AddExactRanges(left, right) }
+func addExactOffset(base integerRange, delta int64) integerRange {
+	return mir.AddExactOffset(base, delta)
 }
-func intersectRange(left, right integerRange) integerRange { return host.IntersectRange(left, right) }
-func minBig(left, right *big.Int) *big.Int                 { return host.MinBig(left, right) }
-func maxBig(left, right *big.Int) *big.Int                 { return host.MaxBig(left, right) }
+func multiplyRange(value integerRange, factor int64) integerRange {
+	return mir.MultiplyRange(value, factor)
+}
+func intersectRange(left, right integerRange) integerRange { return mir.IntersectRange(left, right) }
 func gcd(left, right int) int                              { return host.GCD(left, right) }
 func reverseComparison(operator token.Token) token.Token   { return host.ReverseComparison(operator) }
 func inverseComparison(operator token.Token) token.Token   { return host.InverseComparison(operator) }
@@ -687,7 +678,7 @@ func supportedStaticInterfaceValueIR(function *FunctionIR, instruction *Instruct
 func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
 	return host.PlanSourceLoop(loop, info, functionBody)
 }
-func constantInteger(expression ast.Expr, info *types.Info) (*big.Int, bool) {
+func constantInteger(expression ast.Expr, info *types.Info) (int64, bool) {
 	return host.ConstantInteger(expression, info)
 }
 func rangeFuncProtocolPanicProvenIR(panicInstruction *InstructionIR, plans map[*ValueIR]FunctionParameterPlanIR) bool {
@@ -2556,7 +2547,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
 					b.rememberSliceDescriptorSlotsIR(sliceValueIR, lengthOffset, capacityOffset)
 					proof := analysis.DynamicSliceBoundsIR[instructionIR]
-					if sliceFeedsOnlyCopyIR(instructionIR) && proof.StartOffset.Min.Cmp(proof.StartOffset.Max) != 0 {
+					if sliceFeedsOnlyCopyIR(instructionIR) && !proof.StartOffset.IsExact() {
 						startOffset, err := b.allocate(8)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
@@ -3102,7 +3093,7 @@ func (b *backend) canSkipDeadValueSlotIR(inst *InstructionIR, value *ValueIR) bo
 	}
 	if inst.Operation == IROpCall && inst.Call != nil && inst.Call.Builtin == "copy" {
 		dst, src, ok := copySliceLayoutsOfIR(inst, b.analysis)
-		if !ok || dst.length.Min.Cmp(dst.length.Max) != 0 || src.length.Min.Cmp(src.length.Max) != 0 {
+		if !ok || !dst.length.IsExact() || !src.length.IsExact() {
 			return false
 		}
 	}
@@ -5359,7 +5350,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 					base := b.irFunction.Value(address.Def.Args[0])
 					if base != nil {
 						if proof, proven := dynamicSliceProofForValueIR(base, b.analysis); proven &&
-							proof.Low.Min != nil && proof.Low.Max != nil && proof.Low.Min.Cmp(proof.Low.Max) != 0 &&
+							proof.Low.Valid && !proof.Low.IsExact() &&
 							proof.Backing != NoValue {
 							backing := b.irFunction.Value(proof.Backing)
 							if backing != nil {
@@ -6454,9 +6445,8 @@ func (b *backend) lowerLocalPointerEqualityIR(operation *InstructionIR, left, ri
 		lp, lOK := b.analysis.PointerAtIR(left, operation)
 		rp, rOK := b.analysis.PointerAtIR(right, operation)
 		if lOK && rOK && lp.Kind == rp.Kind &&
-			lp.Offset.Min != nil && lp.Offset.Max != nil && lp.Offset.Min.Cmp(lp.Offset.Max) == 0 &&
-			rp.Offset.Min != nil && rp.Offset.Max != nil && rp.Offset.Min.Cmp(rp.Offset.Max) == 0 &&
-			lp.Offset.Min.Cmp(rp.Offset.Min) == 0 {
+			lp.Offset.IsExact() && rp.Offset.IsExact() &&
+			lp.Offset.Equal(rp.Offset) {
 			sameBase := (lp.Kind == pointerStack && lp.Allocation != NoValue && lp.Allocation == rp.Allocation) ||
 				(lp.Kind == pointerGlobalData && lp.Global != nil && lp.Global == rp.Global)
 			if sameBase {
@@ -8901,7 +8891,7 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 	if call == nil || call.Call == nil || proof.AppendSize <= 0 ||
 		(!proof.FromSlice && !proof.FromString && len(call.Call.Args) != int(proof.AppendSize)+1) ||
 		((proof.FromSlice || proof.FromString) && len(call.Call.Args) != 2) ||
-		!proof.Base.Length.Min.IsInt64() || !proof.Base.Length.Max.IsInt64() {
+		!proof.Base.Length.IsInt64() {
 		return FormatError("dynamic append has an invalid no-growth proof")
 	}
 	stride := b.sizes.Sizeof(proof.Base.Element)
@@ -8914,8 +8904,8 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 		return FormatError("dynamic append result has no slice descriptor slots")
 	}
 	base := call.Call.Args[0]
-	minimum := proof.Base.Length.Min.Int64()
-	maximum := proof.Base.Length.Max.Int64()
+	minimum := proof.Base.Length.Min
+	maximum := proof.Base.Length.Max
 	if proof.NeedsCapCheck {
 		maxAllowed := proof.Base.CapacityUpper - proof.AppendSize
 		if maximum > maxAllowed {

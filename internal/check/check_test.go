@@ -10,7 +10,6 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"math/big"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1185,14 +1184,14 @@ func TestCloneFlowStateIRPresizeAndNilMapSafety(t *testing.T) {
 	}
 
 	// Mutating a cloned nil-map state via every flow mutator must lazily initialize without panicking.
-	setRangeIR(&cloned, v1, integerRange{Min: big.NewInt(1), Max: big.NewInt(10)})
+	setRangeIR(&cloned, v1, mir.IntRange(1, 10))
 	recordComparisonOrderIR(&cloned, fn, cmpID, true)
 	refineConditionIR(&cloned, cmpID, true)
 	setFlowNonZeroIR(&cloned, v1ID)
-	setFlowPointerIR(&cloned, v1ID, pointerFactIR{Kind: pointerStack, Allocation: v1ID, Offset: exactRange(new(big.Int)), Extent: 8, AllocationExtent: 8})
+	setFlowPointerIR(&cloned, v1ID, pointerFactIR{Kind: pointerStack, Allocation: v1ID, Offset: exactRange(0), Extent: 8, AllocationExtent: 8})
 	setFlowNonNilIR(&cloned, v1ID)
 	loc := memoryLocationIR{Allocation: v1ID, Offset: 0, Size: 8, Typ: types.Typ[types.Int64]}
-	setFlowMemoryIR(&cloned, loc, exactRange(big.NewInt(7)))
+	setFlowMemoryIR(&cloned, loc, exactRange(7))
 	setFlowNonZeroMemoryIR(&cloned, loc)
 	invalidatePointerMemoryIR(&cloned, pointerFactIR{Kind: pointerStack, Allocation: v1ID})
 
@@ -1226,20 +1225,20 @@ func TestFlowStateCOWSnapshotInvariance(t *testing.T) {
 	v2 := addParam(types.Typ[types.Int64])
 	v3 := addParam(types.Typ[types.Int64])
 
-	ptrFact1 := pointerFactIR{Kind: pointerStack, Allocation: v1.ID, Offset: exactRange(big.NewInt(0)), Extent: 8, AllocationExtent: 16}
-	ptrFact2 := pointerFactIR{Kind: pointerStack, Allocation: v2.ID, Offset: exactRange(big.NewInt(8)), Extent: 8, AllocationExtent: 16}
+	ptrFact1 := pointerFactIR{Kind: pointerStack, Allocation: v1.ID, Offset: exactRange(0), Extent: 8, AllocationExtent: 16}
+	ptrFact2 := pointerFactIR{Kind: pointerStack, Allocation: v2.ID, Offset: exactRange(8), Extent: 8, AllocationExtent: 16}
 	loc1 := memoryLocationIR{Allocation: v1.ID, Offset: 0, Size: 8, Typ: types.Typ[types.Int64]}
 	loc2 := memoryLocationIR{Allocation: v2.ID, Offset: 8, Size: 8, Typ: types.Typ[types.Int64]}
 	ord1 := valueOrderIR{Left: v1.ID, Right: v2.ID}
 	ord2 := valueOrderIR{Left: v2.ID, Right: v3.ID}
 
 	state := flowStateIR{Function: fn}
-	setRangeIR(&state, v1, integerRange{Min: big.NewInt(1), Max: big.NewInt(10)})
+	setRangeIR(&state, v1, mir.IntRange(1, 10))
 	setFlowOrderIR(&state, ord1)
 	setFlowNonZeroIR(&state, v1.ID)
 	setFlowPointerIR(&state, v1.ID, ptrFact1)
 	setFlowNonNilIR(&state, v1.ID)
-	setFlowMemoryIR(&state, loc1, exactRange(big.NewInt(42)))
+	setFlowMemoryIR(&state, loc1, exactRange(42))
 	setFlowNonZeroMemoryIR(&state, loc1)
 	setFlowInvalidMemoryIR(&state, v1.ID)
 
@@ -1252,15 +1251,15 @@ func TestFlowStateCOWSnapshotInvariance(t *testing.T) {
 	expected := cloneFlowStateIR(state)
 
 	// Mutate (overwrite + insert) every one of the 8 maps on state after snapshot.
-	setRangeIR(&state, v1, integerRange{Min: big.NewInt(5), Max: big.NewInt(20)})
-	setRangeIR(&state, v2, integerRange{Min: big.NewInt(0), Max: big.NewInt(3)})
+	setRangeIR(&state, v1, mir.IntRange(5, 20))
+	setRangeIR(&state, v2, mir.IntRange(0, 3))
 	setFlowOrderIR(&state, ord2)
 	setFlowNonZeroIR(&state, v2.ID)
 	setFlowPointerIR(&state, v1.ID, ptrFact2)
 	setFlowPointerIR(&state, v2.ID, ptrFact2)
 	setFlowNonNilIR(&state, v2.ID)
-	setFlowMemoryIR(&state, loc1, exactRange(big.NewInt(99)))
-	setFlowMemoryIR(&state, loc2, exactRange(big.NewInt(100)))
+	setFlowMemoryIR(&state, loc1, exactRange(99))
+	setFlowMemoryIR(&state, loc2, exactRange(100))
 	setFlowNonZeroMemoryIR(&state, loc2)
 	setFlowInvalidMemoryIR(&state, v2.ID)
 
@@ -1443,11 +1442,11 @@ func TestFlowAnalysis4000InstructionsPerformance(t *testing.T) {
 	// Verify exact range and pointer facts at early, middle, and final instructions.
 	lastInst := blk.Instructions[numInsns-1]
 	maskedRange := analysis.RangeBeforeIR(lastInst, maskedID)
-	if !equalRange(maskedRange, integerRange{Min: big.NewInt(0), Max: big.NewInt(255)}) {
+	if !equalRange(maskedRange, mir.IntRange(0, 255)) {
 		t.Fatalf("RangeBeforeIR(last, masked) = %s, want [0, 255]", rangeString(maskedRange))
 	}
 	loadedRange := analysis.RangeBeforeIR(lastInst, lastBoundedID)
-	if !equalRange(loadedRange, integerRange{Min: big.NewInt(0), Max: big.NewInt(255)}) {
+	if !equalRange(loadedRange, mir.IntRange(0, 255)) {
 		t.Fatalf("RangeBeforeIR(last, lastLoaded) = %s, want [0, 255]", rangeString(loadedRange))
 	}
 	if _, ok := analysis.PointerAtIR(fn.Value(allocID), lastInst); !ok {

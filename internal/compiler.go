@@ -14,7 +14,6 @@ import (
 	logslog "log/slog"
 	"maps"
 	"math"
-	"math/big"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -1682,14 +1681,14 @@ func iterNumValueBound(fn *FunctionIR, id ValueID, headerTerm *InstructionIR, pr
 				continue
 			}
 			r := mir.RangeOfValueIR(fn, id, state)
-			if r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() {
-				tighten(r.Min.Int64(), r.Max.Int64())
+			if r.IsInt64() {
+				tighten(r.Min, r.Max)
 			}
 		}
 	}
 	if val := fn.Value(id); val != nil {
-		if r := mir.FullRange(val.Type); r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() {
-			tighten(r.Min.Int64(), r.Max.Int64())
+		if r := mir.FullRange(val.Type); r.IsInt64() {
+			tighten(r.Min, r.Max)
 		}
 		if val.Def != nil {
 			switch val.Def.Operation {
@@ -1704,8 +1703,8 @@ func iterNumValueBound(fn *FunctionIR, id ValueID, headerTerm *InstructionIR, pr
 			case mir.OpConvert, mir.OpChangeType:
 				if len(val.Def.Args) == 1 {
 					if src := fn.Value(val.Def.Args[0]); src != nil {
-						if r := mir.FullRange(src.Type); r.Min != nil && r.Max != nil && r.Min.IsInt64() && r.Max.IsInt64() && r.Min.Int64() >= 0 {
-							tighten(r.Min.Int64(), r.Max.Int64())
+						if r := mir.FullRange(src.Type); r.IsInt64() && r.Min >= 0 {
+							tighten(r.Min, r.Max)
 						}
 					}
 				}
@@ -6419,7 +6418,7 @@ func resolveCallTarget(external *ExternalFunc, ruraqPackagePath string, hasBody 
 
 func planBoundedRecursiveCallsIR(module *ModuleIR, cycle []*CallEdgeIR) map[*InstructionIR]mir.BoundedRecursiveCall {
 	return check.PlanBoundedRecursiveCallsIR(module, cycle, check.RecursionHooks{
-		RangeBefore: func(module *mir.Module, caller *mir.Func, call *mir.Inst, arg mir.ValueID) (*big.Int, *big.Int, bool) {
+		RangeBefore: func(module *mir.Module, caller *mir.Func, call *mir.Inst, arg mir.ValueID) (int64, int64, bool) {
 			sizes := caller.Source.TypesSizes
 			if sizes == nil {
 				sizes = types.SizesFor("gc", runtime.GOARCH)
@@ -6427,10 +6426,10 @@ func planBoundedRecursiveCallsIR(module *ModuleIR, cycle []*CallEdgeIR) map[*Ins
 			analysis, err := check.NewFunctionAnalysisIR(caller, module.SourcePackagePath, sizes, caller.Source.TypesInfo,
 				nil, nil, nil, module.InterfaceParamIR, nil)
 			if err != nil {
-				return nil, nil, false
+				return 0, 0, false
 			}
 			r := analysis.RangeBeforeIR(call, arg)
-			return r.Min, r.Max, r.Min != nil && r.Max != nil
+			return r.Min, r.Max, r.IsInt64()
 		},
 	})
 }
@@ -6571,14 +6570,6 @@ func toEntryParamProofInputs(plan *mir.EntryABIPlan) []check.EntryParamProofInpu
 func init() {
 	bpf.RegisterHost(bpf.Host{
 		ProvesNonZeroIR:               check.ProvesNonZeroIR,
-		ExactRange:                    check.ExactRange,
-		CopyRange:                     check.CopyRange,
-		AddExactRanges:                check.AddExactRanges,
-		AddExactOffset:                check.AddExactOffset,
-		MultiplyRange:                 check.MultiplyRange,
-		IntersectRange:                check.IntersectRange,
-		MinBig:                        check.MinBig,
-		MaxBig:                        check.MaxBig,
 		GCD:                           check.GCD,
 		ReverseComparison:             check.ReverseComparison,
 		InverseComparison:             check.InverseComparison,

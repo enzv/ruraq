@@ -510,9 +510,9 @@ func boundedByteSliceLengthMemoIR(value *ValueIR, analysis *functionAnalysis, vi
 	// backing array. The semantic pass records the merged MIR proof; use its
 	// maximum length for verifier-bounded stdlib loops.
 	if value.Kind == ValInstr && value.Def != nil && value.Def.Operation == IROpPhi && analysis != nil {
-		if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok && proof.Length.Max != nil &&
-			proof.Length.Max.IsInt64() && proof.Length.Max.Sign() >= 0 {
-			val := proof.Length.Max.Int64()
+		if proof, ok := analysis.DynamicPhiSlicesIR[value.Def]; ok && proof.Length.IsInt64() &&
+			proof.Length.Max >= 0 {
+			val := proof.Length.Max
 			memo[value] = int64BoolResult{val, true}
 			return val, true
 		}
@@ -849,7 +849,7 @@ func validateMathRandV2Call(call *InstructionIR, analysis *functionAnalysis) err
 		if analysis != nil && argument != nil {
 			bounds = analysis.RangeBeforeIR(call, argument.ID)
 		}
-		if bounds.Max != nil && bounds.Max.Sign() <= 0 {
+		if bounds.IsInt64() && bounds.Max <= 0 {
 			return FormatError("math/rand/v2.%s bound must be statically proven positive", operation.name)
 		}
 	}
@@ -1159,7 +1159,7 @@ func (b *backend) lowerMathRandV2Call(call *InstructionIR) error {
 		if b.analysis != nil {
 			bounds = b.analysis.RangeBeforeIR(call, argument.ID)
 		}
-		if bounds.Min == nil || bounds.Min.Sign() <= 0 {
+		if !bounds.Valid || (!bounds.Unsigned && bounds.Min <= 0) || (bounds.Unsigned && bounds.UMin == 0) {
 			okLabel := b.valueLabelIR(call.ID, "rand_bound_ok")
 			if operation.signed {
 				if operation.width == 32 {
@@ -2351,15 +2351,14 @@ func (b *backend) loadProvenSliceLengthIR(value *ValueIR, register asm.Register)
 			return nil
 		}
 	}
-	if proof, ok := dynamicSliceProofForValueIR(value, b.analysis); ok &&
-		proof.Length.Min != nil && proof.Length.Max != nil &&
-		proof.Length.Min.Cmp(proof.Length.Max) == 0 && proof.Length.Min.IsInt64() {
-		length := proof.Length.Min.Int64()
-		if length < 0 || length > math.MaxInt32 {
-			return FormatError("proven slice length is outside the supported range")
+	if proof, ok := dynamicSliceProofForValueIR(value, b.analysis); ok {
+		if length, ok := proof.Length.ExactInt64(); ok {
+			if length < 0 || length > math.MaxInt32 {
+				return FormatError("proven slice length is outside the supported range")
+			}
+			b.emit(asm.Mov.Imm(register, int32(length)))
+			return nil
 		}
-		b.emit(asm.Mov.Imm(register, int32(length)))
-		return nil
 	}
 	return b.loadSliceLengthIR(value, register)
 }
