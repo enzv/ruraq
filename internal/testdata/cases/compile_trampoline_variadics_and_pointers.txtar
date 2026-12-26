@@ -1,0 +1,45 @@
+-- trampoline.go --
+package testpkg
+
+import (
+	"unsafe"
+
+	"ruraq.dev"
+)
+
+type localTask struct {
+	_   ruraq.KernelType `btf:"task_struct"`
+	PID int32            `btf:"pid"`
+}
+
+var Sums [4]uint64
+var PIDs [4]int32
+
+//ruraq:section fentry/process_values
+func ObserveVariadic(values ...uint64) {
+	var total uint64
+	for _, v := range values {
+		total += v
+	}
+	Sums[0] = total
+}
+
+//ruraq:section fentry/process_values
+func ObserveFixedAndVariadic(first uint64, rest ...uint64) {
+	var total uint64 = first + uint64(len(rest))
+	for _, v := range rest {
+		total += v
+	}
+	Sums[1] = total
+}
+
+//ruraq:section fentry/wake_task
+func ObserveTask(task *ruraq.Task) {
+	if task != nil {
+		PIDs[0] = (*localTask)(unsafe.Pointer(task)).PID
+	}
+}
+-- bad.go --
+package testpkg
+//ruraq:section fentry/mixed_values
+func BadHetero(values ...uint64) {}

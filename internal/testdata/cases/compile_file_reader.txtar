@@ -1,0 +1,103 @@
+-- binaryinspect/elf.go --
+package binaryinspect
+
+import "io"
+
+func IsELF(r io.ReaderAt) (bool, error) {
+	var magic [4]byte
+	if _, err := r.ReadAt(magic[:], 0); err != nil {
+		return false, err
+	}
+	return magic == [4]byte{0x7f, 'E', 'L', 'F'}, nil
+}
+-- main.go --
+package policy
+
+import (
+	"syscall"
+
+	"example.com/testpkg/binaryinspect"
+	"ruraq.dev"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	ok, err := binaryinspect.IsELF(bprm)
+	if err != nil || !ok {
+		return syscall.EACCES
+	}
+	return nil
+}
+-- main_2.go --
+package policy
+
+import (
+	"io"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckAliasPhi(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	r1 := bprm
+	var r io.ReaderAt
+	if previous == 0 {
+		r = r1
+	} else {
+		r = bprm
+	}
+	var buf [8]byte
+	n, err := r.ReadAt(buf[:], 0)
+	if err != nil && err != io.EOF {
+		return nil
+	}
+	if n == 0 {
+		return nil
+	}
+	return nil
+}
+-- main_3.go --
+package ordinary
+
+import (
+	"io"
+
+	"ruraq.dev"
+)
+
+type memReader uint32
+
+func (m memReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= 4 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = byte(m >> (uint(off) * 8))
+	if len(p) > 1 {
+		return 1, io.EOF
+	}
+	return 1, nil
+}
+
+func readFirst(r io.ReaderAt) byte {
+	var out [1]byte
+	_, _ = r.ReadAt(out[:], 0)
+	return out[0]
+}
+
+func Filter(ctx *ruraq.XDP) ruraq.Verdict {
+	m := memReader(0x04030201)
+	if readFirst(m) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}

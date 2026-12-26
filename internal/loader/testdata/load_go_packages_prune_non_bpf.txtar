@@ -1,0 +1,29 @@
+Multi-root non-BPF package pruning fixture.
+
+-- go.mod --
+module example.com/prune
+
+go 1.24
+-- dep/dep.go --
+package dep
+
+func Shared(x uint32) uint32 { return x + 1 }
+-- nonbpfdep/nonbpfdep.go --
+package nonbpfdep
+
+func UnusedHelper(x uint32) uint32 { return x + 2 }
+-- plain/plain.go --
+package plain
+
+import "example.com/prune/nonbpfdep"
+
+const fakeDirective = "//ruraq:export not-a-comment"
+
+func Userspace(x uint32) uint32 { return nonbpfdep.UnusedHelper(x) }
+-- exportlib/exportlib.go --
+package exportlib
+
+import "example.com/prune/dep"
+
+//ruraq:export
+func Compute(x uint32) uint32 { return dep.Shared(x) }

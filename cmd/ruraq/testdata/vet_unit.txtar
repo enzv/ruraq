@@ -1,0 +1,191 @@
+Vet unit fast-path and codec compatibility fixtures for cmd/ruraq/cache_test.go.
+
+-- bypass/helper.go --
+package helper
+
+type Code uint32
+
+func Valid() Code {
+	_ = undefinedSymbolOnlyInFuncBody
+	return 7
+}
+-- mixed_module/helper/helper.go --
+package helper
+
+type VerdictCode uint32
+
+const Allow VerdictCode = 2
+
+func Decide(v VerdictCode) uint32 {
+	if v == Allow {
+		return 1
+	}
+	return 0
+}
+-- mixed_module/bpfpkg/filter.go --
+package bpfpkg
+
+import (
+	"example.com/buildapp/helper"
+	"ruraq.dev"
+)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	if helper.Decide(helper.Allow) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- mixed_module/exportlib/lib.go --
+package exportlib
+
+//ruraq:export score_flow
+func ScoreFlow(x uint32) uint32 {
+	return x + 1
+}
+-- mixed_module/unrelated/unrelated.go --
+package unrelated
+
+import "fmt"
+
+func Format(n int) string {
+	return fmt.Sprintf("value=%d", n)
+}
+-- mixed_module_variants/bad_export.go --
+package exportlib
+
+//ruraq:export score_flow
+func ScoreFlow(x uint32) uint32 {
+	ch := make(chan uint32)
+	return <-ch + x
+}
+-- mixed_module_variants/good_export.go --
+package exportlib
+
+//ruraq:export score_flow
+func ScoreFlow(x uint32) uint32 {
+	return x + 1
+}
+-- mixed_module_variants/bad_bpf.go --
+package bpfpkg
+
+import (
+	"example.com/buildapp/helper"
+	"ruraq.dev"
+)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	ch := make(chan uint32)
+	if helper.Decide(helper.Allow)+<-ch == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- codec_fast/nonbpf.go --
+package nonbpf
+
+import "C"
+
+type VerdictAlias = uint32
+
+const Allow VerdictAlias = 1
+
+type Box[T comparable] struct {
+	Val T
+}
+
+func (b Box[T]) Get() T {
+	_ = undefinedMethodBodySymbolSkippedByFastVetx
+	return b.Val
+}
+
+func Unbox[T comparable](b Box[T]) T {
+	_ = undefinedSymbolSkippedByFastVetx
+	return b.Val
+}
+
+type Base struct {
+	ID uint32
+}
+
+type Derived struct {
+	Base
+	Flags uint32
+}
+
+func (d Derived) Sum() uint32 {
+	_ = anotherUndefinedBodySymbol
+	return d.ID + d.Flags
+}
+-- codec_fast/bpfpkg.go --
+package bpfpkg
+
+import "example.com/codec/nonbpf"
+
+//ruraq:export eval_codec
+func EvalCodec(x nonbpf.VerdictAlias) uint32 {
+	b := nonbpf.Box[uint32]{Val: x}
+	d := nonbpf.Derived{Base: nonbpf.Base{ID: nonbpf.Unbox(b) + b.Get()}, Flags: nonbpf.Allow}
+	return d.Sum()
+}
+-- codec_fast/bad_bpfpkg.go --
+package bpfpkg
+
+import "example.com/codec/nonbpf"
+
+//ruraq:export eval_codec
+func EvalCodec(x nonbpf.VerdictAlias) uint32 {
+	ch := make(chan uint32)
+	return <-ch + nonbpf.Allow + x
+}
+-- codec_consumer/bpfmod/prog.go --
+package bpfmod
+
+import "ruraq.dev"
+
+type FlowKey struct {
+	Src uint32
+	Dst uint32
+}
+
+const DefaultVerdict = ruraq.Pass
+
+func Ingress(_ *ruraq.XDP) ruraq.Verdict {
+	return DefaultVerdict
+}
+-- codec_consumer/consumer/consumer.go --
+package consumer
+
+import "example.com/buildapp/bpfmod"
+
+type Summary struct {
+	Key     bpfmod.FlowKey
+	Verdict uint32
+}
+
+func Make(k bpfmod.FlowKey) Summary {
+	return Summary{Key: k, Verdict: uint32(bpfmod.DefaultVerdict)}
+}
+-- codec_dual/dual/lib.go --
+package dual
+type Token uint32
+const Ready Token = 7
+-- codec_dual/dual/lib_test.go --
+package dual
+import "testing"
+func TestInternal(t *testing.T) {
+	if Ready != 7 {
+		t.Fatal("unexpected")
+	}
+}
+-- codec_dual/dual/ext_test.go --
+package dual_test
+import (
+	"testing"
+	"example.com/buildapp/dual"
+	"ruraq.dev"
+)
+func TestExternal(t *testing.T) {
+	var _ dual.Token = dual.Ready
+	var _ ruraq.Verdict = ruraq.Pass
+}

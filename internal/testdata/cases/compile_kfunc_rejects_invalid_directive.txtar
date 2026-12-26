@@ -1,0 +1,38 @@
+-- uncontracted_symbol.go --
+package p
+import "ruraq.dev"
+//ruraq:kfunc bpf_unknown_symbol
+func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- non_canonical_package.go --
+package p
+import (
+	"net"
+
+	"ruraq.dev"
+)
+//ruraq:kfunc bpf_ksock_release
+func bad(s *net.UDPConn) { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- noncanonical_stub_body.go --
+package p
+import (
+	"net"
+
+	"ruraq.dev"
+)
+//ruraq:kfunc bpf_ksock_release
+func bad(s *net.UDPConn) {}
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- wildcard_symbol.go --
+package p
+import "ruraq.dev"
+//ruraq:kfunc bpf_ksock_*
+func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- missing_arg.go --
+package p
+import "ruraq.dev"
+//ruraq:kfunc
+func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }

@@ -1,0 +1,31 @@
+package udp6
+
+import (
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var Transport atomic.Pointer[net.UDPConn]
+
+func RunUDP6(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), %d)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	defer s.Close()
+	var payload [4]byte
+	payload[0] = 0xde
+	payload[1] = 0xad
+	payload[2] = 0xbe
+	payload[3] = 0xef
+	n, err := s.Write(payload[:])
+	if err != nil || n != 4 {
+		return syscall.EIO
+	}
+	return nil
+}

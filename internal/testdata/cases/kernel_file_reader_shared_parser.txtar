@@ -1,0 +1,36 @@
+-- binaryinspect/elf.go --
+package binaryinspect
+
+import "io"
+
+func IsELF(r io.ReaderAt) (bool, error) {
+	var magic [4]byte
+	if _, err := r.ReadAt(magic[:], 0); err != nil {
+		return false, err
+	}
+	return magic == [4]byte{0x7f, 'E', 'L', 'F'}, nil
+}
+-- main.go --
+package policy
+
+import (
+	"syscall"
+
+	"example.com/testpkg/binaryinspect"
+	"ruraq.dev"
+)
+
+var Observed [4]uint64
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	ok, err := binaryinspect.IsELF(bprm)
+	if err != nil || !ok {
+		return syscall.EACCES
+	}
+	Observed[0] = 1
+	return nil
+}

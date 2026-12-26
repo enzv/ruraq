@@ -34,7 +34,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/tools/go/gcexportdata" //nolint:depguard // round-trip test verifies unitchecker vetx encoding
-	"golang.org/x/tools/txtar"
 
 	compiler "ruraq.dev/internal"
 )
@@ -52,15 +51,7 @@ func TestMain(m *testing.M) {
 
 func loadBuildCacheFixtures(tb testing.TB) map[string]string {
 	tb.Helper()
-	ar, err := txtar.ParseFile(filepath.Join("testdata", "build_cache.txtar"))
-	if err != nil {
-		tb.Fatalf("parse testdata/build_cache.txtar: %v", err)
-	}
-	files := make(map[string]string, len(ar.Files))
-	for _, f := range ar.Files {
-		files[f.Name] = string(f.Data)
-	}
-	return files
+	return loadTxtarArchive(tb, "build_cache.txtar")
 }
 
 func listCacheTars(t *testing.T, cacheDir string) []string {
@@ -2718,19 +2709,7 @@ func TestBuildCacheMultiPackageAndDiscovery(t *testing.T) {
 		cacheDir := t.TempDir()
 		t.Setenv("RURAQ_CACHE", cacheDir)
 
-		dir := buildModule(t, map[string]string{
-			"alpha/filter.go": `package alpha
-import "ruraq.dev"
-func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-			"beta/filter.go": `package beta
-import "ruraq.dev"
-func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-`,
-			"plain/plain.go": `package plain
-func Add(a, b int) int { return a + b }
-`,
-		})
+		dir := buildTxtarModule(t, "build_cache.txtar", "multi_pkg")
 
 		runBuild := func(label string, args ...string) (int64, string) {
 			t.Helper()
@@ -2792,16 +2771,7 @@ func Add(a, b int) int { return a + b }
 		cacheDir := t.TempDir()
 		t.Setenv("RURAQ_CACHE", cacheDir)
 
-		dir := buildModule(t, map[string]string{
-			"keep/filter.go": `package keep
-import "ruraq.dev"
-func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-			"retire/filter.go": `package retire
-import "ruraq.dev"
-func Temp(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-`,
-		})
+		dir := buildTxtarModule(t, "build_cache.txtar", "retire_check")
 
 		var stdout, stderr bytes.Buffer
 		if err := runInDir(dir, []string{"build", "./..."}, &stdout, &stderr); err != nil {
@@ -2855,19 +2825,7 @@ func Temp(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
 }
 
 func TestBuildClosureReuseLoadCount(t *testing.T) {
-	dir := buildModule(t, map[string]string{
-		"alpha/filter.go": `package alpha
-import "ruraq.dev"
-func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-		"beta/filter.go": `package beta
-import "ruraq.dev"
-func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-`,
-		"plain/plain.go": `package plain
-func Add(a, b int) int { return a + b }
-`,
-	})
+	dir := buildTxtarModule(t, "build_cache.txtar", "multi_pkg")
 
 	runStep := func(label string, args ...string) (compiles, loads int64, stderr string) {
 		t.Helper()
@@ -2924,15 +2882,7 @@ func TestFastNonBPFVetUnitAndMixedModuleVet(t *testing.T) {
 	t.Run("bypass_ignores_func_bodies_and_writes_vetx", func(t *testing.T) {
 		dir := t.TempDir()
 		srcPath := filepath.Join(dir, "helper.go")
-		src := `package helper
-
-type Code uint32
-
-func Valid() Code {
-	_ = undefinedSymbolOnlyInFuncBody
-	return 7
-}
-`
+		src := readTxtarFile(t, "vet_unit.txtar", "bypass/helper.go")
 		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -2977,50 +2927,8 @@ func Valid() Code {
 		ruraqBin := filepath.Join(t.TempDir(), "ruraq")
 		linkSweetRuraqBinary(t, selfTestBin, ruraqBin)
 
-		dir := buildModule(t, map[string]string{
-			"helper/helper.go": `package helper
-
-type VerdictCode uint32
-
-const Allow VerdictCode = 2
-
-func Decide(v VerdictCode) uint32 {
-	if v == Allow {
-		return 1
-	}
-	return 0
-}
-`,
-			"bpfpkg/filter.go": `package bpfpkg
-
-import (
-	"example.com/buildapp/helper"
-	"ruraq.dev"
-)
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	if helper.Decide(helper.Allow) == 1 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`,
-			"exportlib/lib.go": `package exportlib
-
-//ruraq:export score_flow
-func ScoreFlow(x uint32) uint32 {
-	return x + 1
-}
-`,
-			"unrelated/unrelated.go": `package unrelated
-
-import "fmt"
-
-func Format(n int) string {
-	return fmt.Sprintf("value=%d", n)
-}
-`,
-		})
+		dir := buildTxtarModule(t, "vet_unit.txtar", "mixed_module")
+		variants := loadTxtarSubtree(t, "vet_unit.txtar", "mixed_module_variants")
 
 		vetCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./...")
 		vetCmd.Dir = dir
@@ -3030,15 +2938,7 @@ func Format(n int) string {
 
 		// Verify directive-only //ruraq:export package without import "ruraq.dev"
 		// still enters unitchecker.Main and reports diagnostics.
-		badExport := `package exportlib
-
-//ruraq:export score_flow
-func ScoreFlow(x uint32) uint32 {
-	ch := make(chan uint32)
-	return <-ch + x
-}
-`
-		if err := os.WriteFile(filepath.Join(dir, "exportlib", "lib.go"), []byte(badExport), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "exportlib", "lib.go"), []byte(variants["bad_export.go"]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		badExportCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./exportlib")
@@ -3052,32 +2952,10 @@ func ScoreFlow(x uint32) uint32 {
 		}
 
 		// Restore exportlib and verify BPF package importing helper still catches diagnostics.
-		goodExport := `package exportlib
-
-//ruraq:export score_flow
-func ScoreFlow(x uint32) uint32 {
-	return x + 1
-}
-`
-		if err := os.WriteFile(filepath.Join(dir, "exportlib", "lib.go"), []byte(goodExport), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "exportlib", "lib.go"), []byte(variants["good_export.go"]), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		badBPF := `package bpfpkg
-
-import (
-	"example.com/buildapp/helper"
-	"ruraq.dev"
-)
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	ch := make(chan uint32)
-	if helper.Decide(helper.Allow)+<-ch == 1 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`
-		if err := os.WriteFile(filepath.Join(dir, "bpfpkg", "filter.go"), []byte(badBPF), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "bpfpkg", "filter.go"), []byte(variants["bad_bpf.go"]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		badBPFCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./...")
@@ -3102,44 +2980,9 @@ func TestFastVetxCodecCompatibilityWithUnitchecker(t *testing.T) {
 
 	t.Run("fast_to_unitchecker_generics_aliases_cgo", func(t *testing.T) {
 		dir := t.TempDir()
-		nonBPFSrc := `package nonbpf
-
-import "C"
-
-type VerdictAlias = uint32
-
-const Allow VerdictAlias = 1
-
-type Box[T comparable] struct {
-	Val T
-}
-
-func (b Box[T]) Get() T {
-	_ = undefinedMethodBodySymbolSkippedByFastVetx
-	return b.Val
-}
-
-func Unbox[T comparable](b Box[T]) T {
-	_ = undefinedSymbolSkippedByFastVetx
-	return b.Val
-}
-
-type Base struct {
-	ID uint32
-}
-
-type Derived struct {
-	Base
-	Flags uint32
-}
-
-func (d Derived) Sum() uint32 {
-	_ = anotherUndefinedBodySymbol
-	return d.ID + d.Flags
-}
-`
+		fx := loadTxtarSubtree(t, "vet_unit.txtar", "codec_fast")
 		nonBPFPath := filepath.Join(dir, "nonbpf.go")
-		if err := os.WriteFile(nonBPFPath, []byte(nonBPFSrc), 0o600); err != nil {
+		if err := os.WriteFile(nonBPFPath, []byte(fx["nonbpf.go"]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		nonBPFVetx := filepath.Join(dir, "nonbpf.vetx")
@@ -3156,19 +2999,8 @@ func (d Derived) Sum() uint32 {
 			t.Fatalf("writeFastVetxOutput(nonbpf): %v", err)
 		}
 
-		bpfSrc := `package bpfpkg
-
-import "example.com/codec/nonbpf"
-
-//ruraq:export eval_codec
-func EvalCodec(x nonbpf.VerdictAlias) uint32 {
-	b := nonbpf.Box[uint32]{Val: x}
-	d := nonbpf.Derived{Base: nonbpf.Base{ID: nonbpf.Unbox(b) + b.Get()}, Flags: nonbpf.Allow}
-	return d.Sum()
-}
-`
 		bpfPath := filepath.Join(dir, "bpfpkg.go")
-		if err := os.WriteFile(bpfPath, []byte(bpfSrc), 0o600); err != nil {
+		if err := os.WriteFile(bpfPath, []byte(fx["bpfpkg.go"]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		bpfVetx := filepath.Join(dir, "bpfpkg.vetx")
@@ -3193,17 +3025,7 @@ func EvalCodec(x nonbpf.VerdictAlias) uint32 {
 		}
 
 		// Verify unitchecker actively analyzes the BPF package after importing fast vetx.
-		badBPFSrc := `package bpfpkg
-
-import "example.com/codec/nonbpf"
-
-//ruraq:export eval_codec
-func EvalCodec(x nonbpf.VerdictAlias) uint32 {
-	ch := make(chan uint32)
-	return <-ch + nonbpf.Allow + x
-}
-`
-		if err := os.WriteFile(bpfPath, []byte(badBPFSrc), 0o600); err != nil {
+		if err := os.WriteFile(bpfPath, []byte(fx["bad_bpfpkg.go"]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		badCmd := exec.Command(ruraqBin, bpfCfgPath)
@@ -3217,36 +3039,7 @@ func EvalCodec(x nonbpf.VerdictAlias) uint32 {
 	})
 
 	t.Run("unitchecker_to_fast_consumer", func(t *testing.T) {
-		dir := buildModule(t, map[string]string{
-			"bpfmod/prog.go": `package bpfmod
-
-import "ruraq.dev"
-
-type FlowKey struct {
-	Src uint32
-	Dst uint32
-}
-
-const DefaultVerdict = ruraq.Pass
-
-func Ingress(_ *ruraq.XDP) ruraq.Verdict {
-	return DefaultVerdict
-}
-`,
-			"consumer/consumer.go": `package consumer
-
-import "example.com/buildapp/bpfmod"
-
-type Summary struct {
-	Key     bpfmod.FlowKey
-	Verdict uint32
-}
-
-func Make(k bpfmod.FlowKey) Summary {
-	return Summary{Key: k, Verdict: uint32(bpfmod.DefaultVerdict)}
-}
-`,
-		})
+		dir := buildTxtarModule(t, "vet_unit.txtar", "codec_consumer")
 
 		// Vetting ./consumer runs unitchecker with VetxOnly=true on bpfmod
 		// (because bpfmod imports ruraq.dev), then runs writeFastVetxOutput on
@@ -3342,31 +3135,7 @@ func Make(k bpfmod.FlowKey) Summary {
 		// package_test that imports both the package and ruraq.dev, the
 		// internal [pkg.test] unit must still export real types so the
 		// external test unit typechecks cleanly.
-		dualDir := buildModule(t, map[string]string{
-			"dual/lib.go": `package dual
-type Token uint32
-const Ready Token = 7
-`,
-			"dual/lib_test.go": `package dual
-import "testing"
-func TestInternal(t *testing.T) {
-	if Ready != 7 {
-		t.Fatal("unexpected")
-	}
-}
-`,
-			"dual/ext_test.go": `package dual_test
-import (
-	"testing"
-	"example.com/buildapp/dual"
-	"ruraq.dev"
-)
-func TestExternal(t *testing.T) {
-	var _ dual.Token = dual.Ready
-	var _ ruraq.Verdict = ruraq.Pass
-}
-`,
-		})
+		dualDir := buildTxtarModule(t, "vet_unit.txtar", "codec_dual")
 		vetCmd := exec.Command("go", "vet", "-vettool="+ruraqBin, "./dual")
 		vetCmd.Dir = dualDir
 		if out, err := vetCmd.CombinedOutput(); err != nil {
@@ -3383,15 +3152,9 @@ func TestExternal(t *testing.T) {
 }
 
 func TestListExportLibrary(t *testing.T) {
-	ar, err := txtar.ParseFile(filepath.Join("testdata", "export_library.txtar"))
-	if err != nil {
-		t.Fatalf("parse testdata/export_library.txtar: %v", err)
-	}
-	files := make(map[string]string, len(ar.Files))
-	for _, f := range ar.Files {
-		files[f.Name] = string(f.Data)
-	}
-	dir := buildModule(t, files)
+	dir := buildModule(t, map[string]string{
+		"netlib/lib.go": readTestdataFile(t, "export_library.go"),
+	})
 
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(dir, []string{"list", "./netlib"}, &stdout, &stderr); err != nil {

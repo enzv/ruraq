@@ -12,61 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"golang.org/x/tools/txtar"
-
 	compiler "ruraq.dev/internal"
 )
-
-const slogDecodeTestTemplate = `package slogbind
-
-import (
-	"encoding/binary"
-	"log/slog"
-	"path/filepath"
-	"runtime"
-	"testing"
-	"time"
-)
-
-func TestGeneratedLogReaderDecode(t *testing.T) {
-	var data [@RECORD_SIZE@]byte
-	binary.LittleEndian.PutUint64(data[0:8], 1100)
-	binary.LittleEndian.PutUint16(data[8:10], @SITE_ID@)
-	binary.LittleEndian.PutUint64(data[@FIELD0_OFFSET@:@FIELD0_END@], 123)
-	binary.LittleEndian.PutUint64(data[@FIELD1_OFFSET@:@FIELD1_END@], 7)
-	reader := &LogReader{wallBase: time.Unix(100, 0), monoBase: 1000}
-	record, err := reader.decode(data[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if record.Message != "packet dropped" || record.Time.UnixNano() != time.Unix(100, 0).UnixNano()+100 {
-		t.Fatalf("record = %+v", record)
-	}
-	var length int64
-	var cpu uint64
-	record.Attrs(func(attr slog.Attr) bool {
-		switch attr.Key {
-		case "network":
-			for _, child := range attr.Value.Group() {
-				if child.Key == "length" {
-					length = child.Value.Int64()
-				}
-			}
-		case "cpu":
-			cpu = attr.Value.Uint64()
-		}
-		return true
-	})
-	if length != 123 || cpu != 7 {
-		t.Fatalf("decoded attrs length=%d cpu=%d", length, cpu)
-	}
-	frames := runtime.CallersFrames([]uintptr{record.PC})
-	frame, _ := frames.Next()
-	if filepath.Base(frame.File) != "filter.go" || frame.Line != @SITE_LINE@ {
-		t.Fatalf("source = %s:%d", frame.File, frame.Line)
-	}
-}
-`
 
 func TestGeneratedNamesRejectCollisions(t *testing.T) {
 	for _, source := range []string{
@@ -102,17 +49,7 @@ func TestBootstrapEBPFGoFilePreservesAPI(t *testing.T) {
 // Tests parsing and assigning specifications only. No BPF syscall or
 // privileged kernel is needed to check the generated interoperability API.
 func TestBuildEBPFGoBindings(t *testing.T) {
-	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-var Rules = make(map[uint32]uint64, 16)
-func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
-    if _, ok := Rules[1]; ok { return ruraq.Drop }
-    return ruraq.Pass
-}
-func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	dir := buildTxtarModule(t, "bindings.txtar", "ebpf_bindings")
 	var stdout, stderr bytes.Buffer
 	runBuild := func(extra ...string) {
 		t.Helper()
@@ -155,9 +92,7 @@ func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 	// The generated API can be used by ordinary Go code in its own package.
 	// Preserve the previous declaration signatures when regenerating.
 	host := filepath.Join(dir, "host.go")
-	if err := os.WriteFile(host, []byte(`package app
-func inspect() error { _, err := LoadBPF(); return err }
-`), 0o600); err != nil {
+	if err := os.WriteFile(host, []byte(readTxtarFile(t, "bindings.txtar", "ebpf_bindings_extra/host.go")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	elfPath := filepath.Join(dir, "buildapp.bpf.o")
@@ -175,17 +110,7 @@ func inspect() error { _, err := LoadBPF(); return err }
 	}
 
 	testFile := filepath.Join(dir, "bindings_test.go")
-	if err := os.WriteFile(testFile, []byte(`package app
-import "testing"
-func TestBindings(t *testing.T) {
-    spec, err := LoadBPF()
-    if err != nil { t.Fatal(err) }
-    if spec.Programs[BPFProgIngress] == nil || spec.Maps[BPFMapRules] == nil { t.Fatal("missing generated symbols") }
-    var bindings BPFSpecs
-    if err := spec.Assign(&bindings); err != nil { t.Fatal(err) }
-    if bindings.Ingress == nil || bindings.Rules == nil { t.Fatal("missing assigned specs") }
-}
-`), 0o600); err != nil {
+	if err := os.WriteFile(testFile, []byte(readTxtarFile(t, "bindings.txtar", "ebpf_bindings_extra/bindings_test.go")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", ".")
@@ -275,19 +200,7 @@ func TestEBPFGoBindingsConformanceGate(t *testing.T) {
 }
 
 func TestGeneratedCleanBPF2GoBindings(t *testing.T) {
-	dir := buildModuleWithPath(t, "example.com/bindtest", map[string]string{
-		"filter.go": `package bindtest
-import "ruraq.dev"
-var TargetPort uint16 = 8080
-var Rules = make(map[uint32]uint64, 16)
-func Ingress(_ *ruraq.XDP) ruraq.Verdict {
-	if _, ok := Rules[uint32(TargetPort)]; ok {
-		return ruraq.Drop
-	}
-	return ruraq.Pass
-}
-`,
-	})
+	dir := buildTxtarModuleWithPath(t, "example.com/bindtest", "bindings.txtar", "clean_bpf2go")
 	objs, err := compiler.CompilePackageELFs(dir, []string{"."}, "", &compiler.Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
@@ -324,21 +237,8 @@ func Ingress(_ *ruraq.XDP) ruraq.Verdict {
 }
 
 func TestGeneratedSlogBindings(t *testing.T) {
-	archive, err := txtar.ParseFile(filepath.Join("testdata", "slog_bindings.txtar"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var filter []byte
-	for _, file := range archive.Files {
-		if file.Name == "app/slog_bindings.go" {
-			filter = file.Data
-			break
-		}
-	}
-	if len(filter) == 0 {
-		t.Fatal("app/slog_bindings.go is missing from slog_bindings.txtar")
-	}
-	dir := buildModuleWithPath(t, "example.com/slogbind", map[string]string{"filter.go": string(filter)})
+	filter := readTxtarFile(t, "slog_bindings.txtar", "app/slog_bindings.go")
+	dir := buildModuleWithPath(t, "example.com/slogbind", map[string]string{"filter.go": filter})
 	objects, err := compiler.CompilePackageELFs(dir, []string{"."}, "", &compiler.Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
@@ -397,7 +297,7 @@ func TestGeneratedSlogBindings(t *testing.T) {
 		"@FIELD1_END@", strconv.Itoa(int(site.Fields[1].Offset+site.Fields[1].Size)),
 		"@SITE_LINE@", strconv.Itoa(site.Line),
 	)
-	decodeTest := replacer.Replace(slogDecodeTestTemplate)
+	decodeTest := replacer.Replace(readTxtarFile(t, "bindings.txtar", "slog_decode/decode_test.go.tmpl"))
 	if err := os.WriteFile(filepath.Join(dir, "slog_decode_test.go"), []byte(decodeTest), 0o600); err != nil {
 		t.Fatal(err)
 	}

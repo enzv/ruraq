@@ -1,6 +1,6 @@
-Entryless //ruraq:export library CLI fixture for ruraq build -elf-only.
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+// Copyright Authors of Ruraq
 
--- netlib/lib.go --
 package netlib
 
 var DefaultWeight uint32 = 7

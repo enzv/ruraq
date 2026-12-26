@@ -1,0 +1,40 @@
+package fileread
+
+import (
+	"encoding/binary"
+	"io"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var Results [4]uint64
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckRead(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	r := bprm
+	var hdr [4]byte
+	n0, err0 := r.ReadAt(hdr[:], 0)
+	if err0 != nil || n0 != 4 {
+		return nil
+	}
+	var tail [8]byte
+	n1, err1 := r.ReadAt(tail[:], %d)
+	if err1 != nil || n1 != 8 {
+		return nil
+	}
+	// Verify zero-length read and negative offset contracts.
+	var empty [0]byte
+	nZero, errZero := r.ReadAt(empty[:], 0)
+	nNeg, errNeg := r.ReadAt(hdr[:], -1)
+	if nZero == 0 && errZero == nil && nNeg == 0 && errNeg == syscall.EINVAL {
+		Results[0] = uint64(binary.LittleEndian.Uint32(hdr[:]))
+		Results[1] = binary.LittleEndian.Uint64(tail[:])
+		Results[2] = 1
+	}
+	_ = io.EOF
+	return nil
+}

@@ -1,0 +1,28 @@
+Concurrent stdlib source cache hydration fixture.
+
+-- fakecrypto/pure/types.go --
+package pure
+
+type State struct {
+	A uint32
+	B uint64
+}
+-- fakecrypto/pure/pure_amd64.go --
+//go:build amd64 && !purego
+
+package pure
+
+func Mix(x uint32) uint32
+-- fakecrypto/pure/pure_amd64.s --
+//go:build amd64 && !purego
+
+TEXT ·Mix(SB),$0
+	RET
+-- fakecrypto/pure/pure_noasm.go --
+//go:build purego || !amd64
+
+package pure
+
+func Mix(x uint32) uint32 {
+	return x ^ 0x55
+}

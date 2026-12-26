@@ -1,0 +1,106 @@
+Bindings test fixtures for cmd/ruraq/bindings_test.go.
+
+-- ebpf_bindings/filter.go --
+package app
+
+import "ruraq.dev"
+
+var Rules = make(map[uint32]uint64, 16)
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	if _, ok := Rules[1]; ok {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func Egress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- ebpf_bindings_extra/host.go --
+package app
+
+func inspect() error { _, err := LoadBPF(); return err }
+-- ebpf_bindings_extra/bindings_test.go --
+package app
+
+import "testing"
+
+func TestBindings(t *testing.T) {
+	spec, err := LoadBPF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Programs[BPFProgIngress] == nil || spec.Maps[BPFMapRules] == nil {
+		t.Fatal("missing generated symbols")
+	}
+	var bindings BPFSpecs
+	if err := spec.Assign(&bindings); err != nil {
+		t.Fatal(err)
+	}
+	if bindings.Ingress == nil || bindings.Rules == nil {
+		t.Fatal("missing assigned specs")
+	}
+}
+-- clean_bpf2go/filter.go --
+package bindtest
+
+import "ruraq.dev"
+
+var TargetPort uint16 = 8080
+var Rules = make(map[uint32]uint64, 16)
+
+func Ingress(_ *ruraq.XDP) ruraq.Verdict {
+	if _, ok := Rules[uint32(TargetPort)]; ok {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+-- slog_decode/decode_test.go.tmpl --
+package slogbind
+
+import (
+	"encoding/binary"
+	"log/slog"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func TestGeneratedLogReaderDecode(t *testing.T) {
+	var data [@RECORD_SIZE@]byte
+	binary.LittleEndian.PutUint64(data[0:8], 1100)
+	binary.LittleEndian.PutUint16(data[8:10], @SITE_ID@)
+	binary.LittleEndian.PutUint64(data[@FIELD0_OFFSET@:@FIELD0_END@], 123)
+	binary.LittleEndian.PutUint64(data[@FIELD1_OFFSET@:@FIELD1_END@], 7)
+	reader := &LogReader{wallBase: time.Unix(100, 0), monoBase: 1000}
+	record, err := reader.decode(data[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Message != "packet dropped" || record.Time.UnixNano() != time.Unix(100, 0).UnixNano()+100 {
+		t.Fatalf("record = %+v", record)
+	}
+	var length int64
+	var cpu uint64
+	record.Attrs(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "network":
+			for _, child := range attr.Value.Group() {
+				if child.Key == "length" {
+					length = child.Value.Int64()
+				}
+			}
+		case "cpu":
+			cpu = attr.Value.Uint64()
+		}
+		return true
+	})
+	if length != 123 || cpu != 7 {
+		t.Fatalf("decoded attrs length=%d cpu=%d", length, cpu)
+	}
+	frames := runtime.CallersFrames([]uintptr{record.PC})
+	frame, _ := frames.Next()
+	if filepath.Base(frame.File) != "filter.go" || frame.Line != @SITE_LINE@ {
+		t.Fatalf("source = %s:%d", frame.File, frame.Line)
+	}
+}

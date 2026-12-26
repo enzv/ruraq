@@ -3358,21 +3358,7 @@ func writeTempRURAQModule(t *testing.T, files map[string]string) string {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	goMod := fmt.Sprintf(`module example.com/testpkg
-
-go 1.27.0
-
-require (
-	ruraq.dev v0.0.0
-	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
-	golang.org/x/mod v0.43.0
-	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
-	golang.org/x/tools v0.53.0
-)
-
-replace ruraq.dev => %s
-`, root)
+	goMod := fmt.Sprintf(readTestdataFile(t, "temp_ruraq_module.mod.tmpl"), root)
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3466,45 +3452,27 @@ func TestCompileContractReturnPolicies(t *testing.T) {
 	}{
 		{
 			name: "tcx rejects invalid verdict Tx",
-			code: `package testpkg
-import "ruraq.dev"
-//ruraq:section tcx/ingress
-func BadTCX(tc *ruraq.TC) ruraq.Verdict { return ruraq.Tx }
-`,
+			code: readTestdataCase(t, "compile_contract_return_policies", "tcx_rejects_invalid_verdict_tx.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "netkit rejects invalid verdict Aborted",
-			code: `package testpkg
-import "ruraq.dev"
-//ruraq:section netkit/primary
-func BadNetkit(tc *ruraq.TC) ruraq.Verdict { return ruraq.Aborted }
-`,
+			code: readTestdataCase(t, "compile_contract_return_policies", "netkit_rejects_invalid_verdict_aborted.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "cgroup ingress rejects raw int32",
-			code: `package testpkg
-import "ruraq.dev"
-func BadIngress(c *ruraq.CgroupSKB) int32 { return 2 }
-`,
+			code: readTestdataCase(t, "compile_contract_return_policies", "cgroup_ingress_rejects_raw_int32.go"),
 			want: "func(*ruraq.CgroupSKB) bool or ruraq.Verdict",
 		},
 		{
 			name: "cgroup egress rejects Next",
-			code: `package testpkg
-import "ruraq.dev"
-//ruraq:section cgroup_skb/egress
-func BadEgress(c *ruraq.CgroupSKB) ruraq.Verdict { return ruraq.Next }
-`,
+			code: readTestdataCase(t, "compile_contract_return_policies", "cgroup_egress_rejects_next.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "socket filter rejects negative return",
-			code: `package testpkg
-import "ruraq.dev"
-func BadSockFilt(ctx *ruraq.SocketFilter) int { return -1 }
-`,
+			code: readTestdataCase(t, "compile_contract_return_policies", "socket_filter_rejects_negative_return.go"),
 			want: "must be proven non-negative",
 		},
 	}
@@ -3544,58 +3512,7 @@ func TestCompileEntryDirectivesAndList(t *testing.T) {
 	}
 
 	dir := writeTempRURAQModule(t, map[string]string{
-		"entries.go": `package testpkg
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section fentry/bpf_fentry_test2
-func Enter(a int32) {}
-
-//ruraq:section fexit/bpf_fentry_test2
-func Exit(_ int32, _ uint64, res int32) { _ = res }
-
-//ruraq:section fentry.s/bpf_fentry_test2
-func SleepEnter() {}
-
-//ruraq:section fmod_ret/bpf_fentry_test2
-func ModRet(a int32, b uint64) error {
-	if a != 0 {
-		return syscall.EPERM
-	}
-	return nil
-}
-
-//ruraq:section lsm/mmap_addr
-func Guard(addr uint64, prev int32) error {
-	if prev != 0 {
-		return syscall.Errno(-prev)
-	}
-	if addr < 4096 {
-		return syscall.EPERM
-	}
-	return nil
-}
-
-//ruraq:section lsm_cgroup/mmap_addr
-func CgroupGuard(addr uint64) int32 {
-	if addr < 4096 {
-		return int32(ruraq.Drop)
-	}
-	return int32(ruraq.Pass)
-}
-
-//ruraq:section tp_btf/sched_switch
-func OnSwitch(preempt int32) { _ = preempt }
-
-//ruraq:section tracepoint/syscalls/sys_enter_openat
-func StaticTP(ctx *ruraq.Tracepoint) {}
-
-//ruraq:section tracepoint
-func DynamicTP(ctx *ruraq.Tracepoint) {}
-`,
+		"entries.go": readTestdataFile(t, "compile_entry_directives_and_list.go"),
 	})
 
 	// ListPackages must succeed without kernel BTF and report unresolved ABIStatus for BTF entries.
@@ -3702,52 +3619,7 @@ func TestKernel_Hooks_ExplicitContractsAndDirectives(t *testing.T) {
 		t.Fatalf("load running kernel BTF: %v", err)
 	}
 	dir := writeTempRURAQModule(t, map[string]string{
-		"explicit.go": `package testpkg
-
-import "ruraq.dev"
-
-var Observed [4]int32
-
-func ExplicitTCX(ctx *ruraq.TC) ruraq.Verdict {
-	if len(ctx.Bytes()) >= 14 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-
-func ExplicitCgroupIngress(ctx *ruraq.CgroupSKB) bool {
-	if len(ctx.Bytes()) > 0 {
-		return true
-	}
-	return false
-}
-
-//ruraq:section cgroup_skb/egress
-func ExplicitCgroupEgress(c *ruraq.CgroupSKB) ruraq.Verdict {
-	if len(c.Bytes()) > 0 {
-		c.ReportCongestion()
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-
-func ExplicitSocketFilter(ctx *ruraq.SocketFilter) int {
-	if len(ctx.Bytes()) >= 14 {
-		return 64
-	}
-	return 0
-}
-
-//ruraq:section fentry/bpf_fentry_test2
-func VoidPrefixFentry(a int32) {
-	Observed[0] = a
-}
-
-//ruraq:section fexit/bpf_fentry_test2
-func VoidFexit(_ int32, _ uint64, result int32) {
-	Observed[1] = result
-}
-`,
+		"explicit.go": readTestdataFile(t, "kernel_hooks_explicit_contracts_and_directives.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: kernelBTF})
 	if err != nil {
@@ -3935,60 +3807,10 @@ func TestAnalyzerOnDemandSSAAndDirectiveOnly(t *testing.T) {
 	root := materializeModule(t, "analyzer_contracts")
 	appDir := filepath.Join(root, "app")
 	files := map[string]string{
-		"multihook/clean.go": `package multihook
-
-import "ruraq.dev"
-
-func helper(x uint32) uint32 { return x + 1 }
-
-func HookA(ctx *ruraq.XDP) ruraq.Verdict {
-	if helper(1) == 2 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-
-func HookB(ctx *ruraq.TC) ruraq.Verdict {
-	if helper(2) == 3 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`,
-		"multihook_bad/bad.go": `package multihook_bad
-
-import (
-	"fmt"
-	"ruraq.dev"
-)
-
-func GoodHook(ctx *ruraq.XDP) ruraq.Verdict {
-	return ruraq.Pass
-}
-
-func BadHook(ctx *ruraq.TC) ruraq.Verdict {
-	fmt.Println("nope") // want "fmt.Println requires userspace"
-	return ruraq.Pass
-}
-`,
-		"exportonly/exportonly.go": `package exportonly
-
-import "fmt"
-
-//ruraq:export
-func BadExport(x uint32) uint32 {
-	fmt.Println(x) // want "fmt.Println requires userspace"
-	return x
-}
-`,
-		"plain/plain.go": `package plain
-
-import "fmt"
-
-func Userspace(x int) {
-	fmt.Println(x)
-}
-`,
+		"multihook/clean.go":       readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "multihook/clean.go"),
+		"multihook_bad/bad.go":     readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "multihook_bad/bad.go"),
+		"exportonly/exportonly.go": readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "exportonly/exportonly.go"),
+		"plain/plain.go":           readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "plain/plain.go"),
 	}
 	for rel, content := range files {
 		full := filepath.Join(appDir, filepath.FromSlash(rel))
@@ -5721,47 +5543,7 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 	}
 
 	dir := writeTempRURAQModule(t, map[string]string{
-		"trampoline.go": `package testpkg
-
-import (
-	"unsafe"
-
-	"ruraq.dev"
-)
-
-type localTask struct {
-	_   ruraq.KernelType ` + "`btf:\"task_struct\"`" + `
-	PID int32            ` + "`btf:\"pid\"`" + `
-}
-
-var Sums [4]uint64
-var PIDs [4]int32
-
-//ruraq:section fentry/process_values
-func ObserveVariadic(values ...uint64) {
-	var total uint64
-	for _, v := range values {
-		total += v
-	}
-	Sums[0] = total
-}
-
-//ruraq:section fentry/process_values
-func ObserveFixedAndVariadic(first uint64, rest ...uint64) {
-	var total uint64 = first + uint64(len(rest))
-	for _, v := range rest {
-		total += v
-	}
-	Sums[1] = total
-}
-
-//ruraq:section fentry/wake_task
-func ObserveTask(task *ruraq.Task) {
-	if task != nil {
-		PIDs[0] = (*localTask)(unsafe.Pointer(task)).PID
-	}
-}
-`,
+		"trampoline.go": readTestdataCase(t, "compile_trampoline_variadics_and_pointers", "trampoline.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: refBTF})
 	if err != nil {
@@ -5773,10 +5555,7 @@ func ObserveTask(task *ruraq.Task) {
 
 	// Negative: heterogeneous variadic tail must be rejected.
 	badDir := writeTempRURAQModule(t, map[string]string{
-		"bad.go": `package testpkg
-//ruraq:section fentry/mixed_values
-func BadHetero(values ...uint64) {}
-`,
+		"bad.go": readTestdataCase(t, "compile_trampoline_variadics_and_pointers", "bad.go"),
 	})
 	if _, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF}); err == nil || !strings.Contains(err.Error(), "homogeneous") {
 		t.Fatalf("heterogeneous variadic = %v, want homogeneous error", err)
@@ -5785,22 +5564,7 @@ func BadHetero(values ...uint64) {}
 
 func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 	baseDir := writeTempRURAQModule(t, map[string]string{
-		"base.go": `package testpkg
-
-import "ruraq.dev"
-
-//ruraq:export packet_verdict
-func PacketVerdict(mode int32) int32 {
-	return mode
-}
-
-func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
-	if PacketVerdict(1) == 1 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`,
+		"base.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "base.go"),
 	})
 	baseObjs, err := CompilePackageELFs(baseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -5823,15 +5587,7 @@ func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
 
 	// Compile extension package referencing base.bpf.o via //ruraq:section freplace/packet_verdict.
 	extDir := writeTempRURAQModule(t, map[string]string{
-		"ext.go": `package testpkg
-
-import "ruraq.dev"
-
-//ruraq:section freplace/packet_verdict
-func ReplaceVerdict(mode int32) int32 {
-	return int32(ruraq.Pass)
-}
-`,
+		"ext.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "ext.go"),
 	})
 	if err := os.WriteFile(filepath.Join(extDir, "base.bpf.o"), baseELF, 0o644); err != nil {
 		t.Fatal(err)
@@ -5850,22 +5606,7 @@ func ReplaceVerdict(mode int32) int32 {
 
 	// Bare //ruraq:export defaults the BTF GlobalFunc symbol to the Go function name.
 	bareBaseDir := writeTempRURAQModule(t, map[string]string{
-		"base.go": `package testpkg
-
-import "ruraq.dev"
-
-//ruraq:export
-func EvaluatePayload(mode int32) int32 {
-	return mode
-}
-
-func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
-	if EvaluatePayload(1) == 1 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`,
+		"base.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "base_2.go"),
 	})
 	bareBaseObjs, err := CompilePackageELFs(bareBaseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -5884,15 +5625,7 @@ func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
 		t.Fatalf("EvaluatePayload linkage = %v, want GlobalFunc", bareExportedFn.Linkage)
 	}
 	bareExtDir := writeTempRURAQModule(t, map[string]string{
-		"ext.go": `package testpkg
-
-import "ruraq.dev"
-
-//ruraq:section freplace/EvaluatePayload
-func ReplacePayload(mode int32) int32 {
-	return int32(ruraq.Pass)
-}
-`,
+		"ext.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "ext_2.go"),
 	})
 	if err := os.WriteFile(filepath.Join(bareExtDir, "base.bpf.o"), bareBaseELF, 0o644); err != nil {
 		t.Fatal(err)
@@ -6575,41 +6308,7 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 }
 
 func TestEntryErrnoABI(t *testing.T) {
-	dir := writeTempRURAQModule(t, map[string]string{"entry.go": `package p
-
-import (
-	"errors"
-	"io"
-	"os"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-func Allow(*ruraq.Syscall) error { return nil }
-func Deny(*ruraq.Syscall) error  { return syscall.EACCES }
-func Variable(ctx *ruraq.Syscall) error {
-	e := syscall.Errno(syscall.EACCES)
-	if os.Getpid() == 1 {
-		e = syscall.EPERM
-	}
-	return e
-}
-func Bad(*ruraq.Syscall) error { return errors.New("denied") }
-func Mixed(ctx *ruraq.Syscall) error {
-	var result error = syscall.EACCES
-	if os.Getpid() == 1 {
-		result = io.EOF
-	}
-	return result
-}
-func Observe(ctx *ruraq.Tracepoint) {
-	if os.Getpid() == 1 {
-		return
-	}
-	println("observed")
-}
-`})
+	dir := writeTempRURAQModule(t, map[string]string{"entry.go": readTestdataFile(t, "entry_errno_abi.go")})
 	path := filepath.Join(dir, "entry.go")
 	compiler := newCompiler()
 	for _, name := range []string{"Allow", "Deny", "Variable", "Bad", "Mixed", "Observe"} {
@@ -6715,28 +6414,7 @@ func TestCompileBoolReturnMaskAndZeroAggregateReturn(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		src := `package main
-
-import (
-	"net/netip"
-	"ruraq.dev"
-)
-
-func parseAddr(pkt []byte) (netip.Addr, uint32, bool) {
-	if len(pkt) < 4 {
-		return netip.Addr{}, 0, false
-	}
-	return netip.AddrFrom4([4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}), uint32(len(pkt)), true
-}
-
-func Entry(p *ruraq.XDP) ruraq.Verdict {
-	addr, n, ok := parseAddr(p.Bytes())
-	if !ok || !addr.Is4() || n == 0 {
-		return ruraq.Drop
-	}
-	return ruraq.Pass
-}
-`
+		src := readTestdataFile(t, "compile_bool_return_mask_and_zero_aggregate_return.go")
 		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -9434,12 +9112,7 @@ func TestSyncAtomicResolutionUsesDeclarationIdentity(t *testing.T) {
 }
 
 func TestAtomicArrayAdd(t *testing.T) {
-	dir := writeTempRURAQModule(t, map[string]string{"atomic.go": `package testpkg
-import("sync/atomic";"ruraq.dev")
-var counts [4]atomic.Uint64
-var signed [4]atomic.Int64
-func Count(*ruraq.Tracepoint){counts[1].Add(1);if signed[2].Add(-1)==0{counts[0].Add(1)}}
-`})
+	dir := writeTempRURAQModule(t, map[string]string{"atomic.go": readTestdataFile(t, "atomic_array_add.go")})
 	object, err := testCompileObject(filepath.Join(dir, "atomic.go"), "Count", ebpf.TracePoint, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -11418,21 +11091,7 @@ func TestCompileMultiMemberStructOpsTables(t *testing.T) {
 	}
 
 	dir := writeTempRURAQModule(t, map[string]string{
-		"ops.go": `package testpkg
-
-import "ruraq.dev"
-
-//ruraq:structopstable example_ops
-var OpsA struct{}
-
-//ruraq:section struct_ops/init
-func InitA() int32 { return 0 }
-
-//ruraq:section struct_ops/finish
-func FinishA(val int32) int32 { return val + 1 }
-
-func Ingress(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+		"ops.go": readTestdataFile(t, "compile_multi_member_struct_ops_tables.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF})
 	if err != nil {
@@ -14735,31 +14394,7 @@ func TestEmbedFileLessOrder(t *testing.T) {
 func TestCompileGoEmbedStringAndBytes(t *testing.T) {
 	dir := writeTempRuraqModule(t, map[string]string{
 		"sig/magic.bin": "RURAQ!",
-		"prog.go": `package main
-
-import (
-	_ "embed"
-
-	"ruraq.dev"
-)
-
-//go:embed sig/magic.bin
-var magicStr string
-
-//go:embed sig/magic.bin
-var magicRO []byte
-
-func FilterEmbed(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Pass
-	}
-	if len(magicRO) == 6 && pkt[0] == magicRO[0] && pkt[5] == magicRO[5] && len(magicStr) == 6 && magicStr[0] == 'R' {
-		return ruraq.Drop
-	}
-	return ruraq.Pass
-}
-`,
+		"prog.go":       readTestdataFile(t, "compile_go_embed_string_and_bytes.go"),
 	})
 	obj, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "FilterEmbed", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
@@ -14776,44 +14411,7 @@ func FilterEmbed(x *ruraq.XDP) ruraq.Verdict {
 
 func TestStructsHostLayoutBTFOmitsMarkersAndRejectsPointers(t *testing.T) {
 	dir := writeTempRuraqModule(t, map[string]string{
-		"prog.go": `package main
-
-import (
-	"structs"
-
-	"ruraq.dev"
-)
-
-type WireEvent struct {
-	_   structs.HostLayout
-	_   [0]func()
-	Src uint32
-	Dst uint32
-}
-
-type BadWireEvent struct {
-	_   structs.HostLayout
-	Ptr *uint32
-}
-
-var events = make(map[uint32]WireEvent, 8)
-var badEvents = make(map[uint32]BadWireEvent, 8)
-
-func GoodHostLayout(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-	events[1] = WireEvent{Src: uint32(pkt[0]), Dst: uint32(pkt[1])}
-	return ruraq.Pass
-}
-
-func BadHostLayout(_ *ruraq.XDP) ruraq.Verdict {
-	var v uint32
-	badEvents[1] = BadWireEvent{Ptr: &v}
-	return ruraq.Pass
-}
-`,
+		"prog.go": readTestdataFile(t, "structs_host_layout_btf_omits_markers_and_rejects_pointers.go"),
 	})
 	obj, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "GoodHostLayout", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -14845,33 +14443,7 @@ func BadHostLayout(_ *ruraq.XDP) ruraq.Verdict {
 
 func TestUnsafeRodataWriteAndUintptrForgeryRejected(t *testing.T) {
 	dir := writeTempRuraqModule(t, map[string]string{
-		"prog.go": `package main
-
-import (
-	"unsafe"
-
-	"ruraq.dev"
-)
-
-func WriteRodataString(_ *ruraq.XDP) ruraq.Verdict {
-	s := "hello"
-	b := unsafe.Slice(unsafe.StringData(s), len(s))
-	b[0] = 'X'
-	return ruraq.Pass
-}
-
-func ForgeUintptr(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-	p := (*uint32)(unsafe.Pointer(uintptr(pkt[0]) + 1))
-	if *p == 0 {
-		return ruraq.Drop
-	}
-	return ruraq.Pass
-}
-`,
+		"prog.go": readTestdataFile(t, "unsafe_rodata_write_and_uintptr_forgery_rejected.go"),
 	})
 	if _, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "WriteRodataString", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("WriteRodataString compiled, want compile-time rejection for write through read-only slice")
@@ -14883,19 +14455,7 @@ func ForgeUintptr(x *ruraq.XDP) ruraq.Verdict {
 
 func TestIterPullRejectedAtCoroutineBoundary(t *testing.T) {
 	dir := writeTempRuraqModule(t, map[string]string{
-		"prog.go": `package main
-
-import (
-	"iter"
-
-	"ruraq.dev"
-)
-
-func PullRejected(_ *ruraq.XDP) ruraq.Verdict {
-	_, _ = iter.Pull[uint32](nil)
-	return ruraq.Pass
-}
-`,
+		"prog.go": readTestdataFile(t, "iter_pull_rejected_at_coroutine_boundary.go"),
 	})
 	_, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "PullRejected", ebpf.XDP, &Options{License: "GPL"})
 	if err == nil || !strings.Contains(err.Error(), "pull iterators require Go runtime stack-switching coroutines") {
@@ -17302,14 +16862,7 @@ func planSingleMIRLoop(t *testing.T, fn *FunctionIR) (sourceLoopPlan, bool) {
 }
 
 func TestSourceLoopPlanSeparatesTerminationFromStaticCapacity(t *testing.T) {
-	const source = `package loops
-func static() { for index := uint32(0); index < 32; index++ {} }
-func dynamic(limit uint32) { for index := uint32(0); index < limit; index++ {} }
-func mutated() {
-	limit := uint32(8)
-	for index := uint32(0); index < limit; index++ { limit-- }
-}
-`
+	source := readTestdataFile(t, "source_loop_plan_separates_termination_from_static_capacity.go")
 	funcs := buildLoopTestModuleIR(t, "loop.go", "example.com/loops", source)
 
 	staticPlan, ok := planSingleMIRLoop(t, funcs["static"])
@@ -17328,19 +16881,7 @@ func mutated() {
 }
 
 func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
-	const source = `package loops
-func ascendingStep() { for index := uint32(1); index < 10; index += 3 {} }
-func descendingStep() { for index := int32(10); index > 0; index -= 3 {} }
-func descendingInclusive() { for index := int32(10); index >= 2; index -= 2 {} }
-func reversedCondition() { for index := int32(5); 0 < index; index-- {} }
-func exactUnequalStride() { for index := uint32(0); index != 12; index += 3 {} }
-func unreachableUnequalStride() { for index := uint32(0); index != 10; index += 4 {} }
-func ascendingWrap() { for index := uint8(254); index <= 255; index++ {} }
-func dynamicDescending(limit uint32) { for index := uint32(15); index > limit; index-- {} }
-func dynamicNonUnit(limit uint32) { for index := uint32(0); index < limit; index += 2 {} }
-func dynamicInclusive(limit uint32) { for index := uint32(0); index <= limit; index++ {} }
-func dynamicStringLength(value string) { for index := 0; index < len(value); index++ {} }
-`
+	source := readTestdataFile(t, "source_loop_plan_proves_monotonic_induction_variants.go")
 	funcs := buildLoopTestModuleIR(t, "loop_variants.go", "example.com/loop-variants", source)
 	type loopCase struct {
 		name      string
@@ -17378,66 +16919,7 @@ func dynamicStringLength(value string) { for index := 0; index < len(value); ind
 }
 
 func TestSourceLoopPlanProvesLeadingBreakLoops(t *testing.T) {
-	const source = `package loops
-func ascendingStatic() {
-	index := uint8(1)
-	for {
-		if index >= uint8(6) { break }
-		index++
-	}
-}
-func descendingStatic() {
-	index := int8(7)
-	for {
-		if index <= int8(2) { break }
-		index--
-	}
-}
-func ascendingDynamic(limit uint32) {
-	index := uint32(0)
-	for {
-		if index >= limit { break }
-		index++
-	}
-}
-func dynamicStride(limit uint32) {
-	index := uint32(0)
-	for {
-		if index >= limit { break }
-		index += 2
-	}
-}
-func mutatedBound(limit uint32) {
-	index := uint32(0)
-	for {
-		if index >= limit { break }
-		limit++
-		index++
-	}
-}
-func skippedProgress(limit uint32) {
-	index := uint32(0)
-	for {
-		if index >= limit { break }
-		if index == 1 { continue }
-		index++
-	}
-}
-func wrongDirection() {
-	index := uint32(0)
-	for {
-		if index <= 5 { break }
-		index++
-	}
-}
-func inclusiveWrap() {
-	index := uint8(254)
-	for {
-		if index > uint8(255) { break }
-		index++
-	}
-}
-`
+	source := readTestdataFile(t, "source_loop_plan_proves_leading_break_loops.go")
 	funcs := buildLoopTestModuleIR(t, "break_loops.go", "example.com/break-loops", source)
 	want := map[string]struct {
 		ok      bool
@@ -19887,60 +19369,27 @@ func TestCompileKfuncRejectsInvalidDirective(t *testing.T) {
 	}{
 		{
 			name: "uncontracted symbol",
-			src: `package p
-import "ruraq.dev"
-//ruraq:kfunc bpf_unknown_symbol
-func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
-func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "uncontracted_symbol.go"),
 			want: "no complete trusted kernel operation contract",
 		},
 		{
 			name: "non-canonical package",
-			src: `package p
-import (
-	"net"
-
-	"ruraq.dev"
-)
-//ruraq:kfunc bpf_ksock_release
-func bad(s *net.UDPConn) { panic("ruraq: bad is an eBPF compiler intrinsic") }
-func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "non_canonical_package.go"),
 			want: "restricted to the canonical ruraq package",
 		},
 		{
 			name: "noncanonical stub body",
-			src: `package p
-import (
-	"net"
-
-	"ruraq.dev"
-)
-//ruraq:kfunc bpf_ksock_release
-func bad(s *net.UDPConn) {}
-func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "noncanonical_stub_body.go"),
 			want: "canonical intrinsic panic stub body",
 		},
 		{
 			name: "wildcard symbol",
-			src: `package p
-import "ruraq.dev"
-//ruraq:kfunc bpf_ksock_*
-func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
-func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "wildcard_symbol.go"),
 			want: "must not contain wildcards",
 		},
 		{
 			name: "missing arg",
-			src: `package p
-import "ruraq.dev"
-//ruraq:kfunc
-func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
-func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
+			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "missing_arg.go"),
 			want: "requires exactly one external kernel symbol",
 		},
 	}
@@ -19957,73 +19406,7 @@ func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 
 func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	src := `package telemetry
-
-import (
-	"encoding/binary"
-	"net"
-	"net/netip"
-	"os"
-	"sync/atomic"
-	"syscall"
-	"time"
-
-	"golang.org/x/sys/unix"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func Configure(addr netip.AddrPort) error {
-	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return err
-	}
-	Transport.Store(socket)
-	return nil
-}
-
-func Export(payload []byte) error {
-	socket := Transport.Load()
-	if socket == nil {
-		return syscall.ENOENT
-	}
-	defer socket.Close()
-
-	_, err := socket.Write(payload)
-	return err
-}
-
-func InitTransport(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(
-		netip.AddrFrom4([4]byte{192, 0, 2, 10}), 9000,
-	)
-	if err := Configure(addr); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-
-func DisableTransport(_ *ruraq.Syscall) error {
-	Transport.Store(nil)
-	return nil
-}
-
-//ruraq:section lsm.s/socket_bind
-func AuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous int32) error {
-	var payload [20]byte
-	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
-	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
-	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
-	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
-	_ = Export(payload[:])
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`
+	src := readTestdataFile(t, "compile_global_kptr_and_telemetry_pipeline.go")
 	dir := writeTempRURAQModule(t, map[string]string{"telemetry.go": src})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
 		License:   "GPL",
@@ -20077,51 +19460,12 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 	}{
 		{
 			name: "forbidden LSM socket_sendmsg",
-			src: `package p
-
-import (
-	"net"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-//ruraq:section lsm.s/socket_sendmsg
-func Bad(_ *ruraq.Socket, _ uint64, _ int32, prev int32) error {
-	s := Transport.Load()
-	if s == nil {
-		return syscall.Errno(-prev)
-	}
-	defer s.Close()
-	var b [4]byte
-	_, _ = s.Write(b[:])
-	return syscall.Errno(-prev)
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "forbidden_lsm_socket_sendmsg.go"),
 			want: "not permitted for LSM hook socket_sendmsg",
 		},
 		{
 			name: "non-sleepable XDP Write rejected",
-			src: `package p
-import (
-	"net"
-	"sync/atomic"
-
-	"ruraq.dev"
-)
-var Transport atomic.Pointer[net.UDPConn]
-func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
-	s := Transport.Load()
-	if s == nil { return ruraq.Pass }
-	defer s.Close()
-	var b [4]byte
-	_, _ = s.Write(b[:])
-	return ruraq.Pass
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "non_sleepable_xdp_write_rejected.go"),
 			want: "requires an admitted",
 		},
 		{
@@ -20136,112 +19480,27 @@ func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
 		},
 		{
 			name: "manual release plus defer rejected",
-			src: `package p
-
-import (
-	"net"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func Bad(_ *ruraq.Syscall) error {
-	s := Transport.Load()
-	if s == nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	s.Close()
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "manual_release_plus_defer_rejected.go"),
 			want: "manual release conflicts with scheduled deferred release",
 		},
 		{
 			name: "defer after transfer rejected",
-			src: `package p
-
-import (
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func Bad(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 9000)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	Transport.Store(s)
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "defer_after_transfer_rejected.go"),
 			want: "deferred Close would consume it again",
 		},
 		{
 			name: "discarded Swap old reference rejected",
-			src: `package p
-import (
-	"net"
-	"sync/atomic"
-
-	"ruraq.dev"
-)
-var Transport atomic.Pointer[net.UDPConn]
-func Bad(_ *ruraq.Syscall) error {
-	_ = Transport.Swap(nil)
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "discarded_swap_old_reference_rejected.go"),
 			want: "not released",
 		},
 		{
 			name: "unsupported Acquire on local dynamic object Kptr",
-			src: `package p
-import (
-	"sync/atomic"
-
-	"ruraq.dev"
-)
-type Node struct { Val uint32 }
-var Slot atomic.Pointer[Node]
-func Bad(_ *ruraq.Syscall) error {
-	_ = Slot.Load()
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "unsupported_acquire_on_local_dynamic_object_kptr.go"),
 			want: "no independent acquisition operation",
 		},
 		{
 			name: "unsupported dynamic error type rejected",
-			src: `package p
-
-import (
-	"errors"
-	"ruraq.dev"
-	"syscall"
-)
-
-var CustomErr = errors.New("custom")
-
-func Bad(_ *ruraq.Syscall) error {
-	CustomErr = syscall.ENOENT
-	if errors.Is(syscall.ENOENT, CustomErr) {
-		return syscall.EIO
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "unsupported_dynamic_error_type_rejected.go"),
 			want: "unsupported global storage type",
 		},
 	}
@@ -20267,54 +19526,7 @@ func Bad(_ *ruraq.Syscall) error {
 
 func TestCompileErrorAndNetipSemantics(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	src := `package p
-
-import (
-	"errors"
-	"io"
-	"net/netip"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-func CheckErrorsAndNetip(_ *ruraq.Syscall) error {
-	var e error = syscall.Errno(0)
-	if e == nil {
-		return syscall.EIO
-	}
-	if !errors.Is(e, syscall.Errno(0)) {
-		return syscall.EIO
-	}
-	if errors.Is(syscall.ENOENT, syscall.EAGAIN) {
-		return syscall.EIO
-	}
-	if !errors.Is(io.ErrShortWrite, io.ErrShortWrite) {
-		return syscall.EIO
-	}
-	a4 := netip.AddrFrom4([4]byte{127, 0, 0, 1})
-	if !a4.IsValid() || !a4.Is4() || a4.Is6() || a4.Is4In6() {
-		return syscall.EIO
-	}
-	mapped := netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1})
-	if !mapped.IsValid() || !mapped.Is6() || !mapped.Is4In6() {
-		return syscall.EIO
-	}
-	unmapped := mapped.Unmap()
-	if !unmapped.Is4() || unmapped.Is4In6() {
-		return syscall.EIO
-	}
-	var zero netip.AddrPort
-	if zero.IsValid() || zero.Port() != 0 {
-		return syscall.EIO
-	}
-	ap := netip.AddrPortFrom(a4, 9000)
-	if !ap.IsValid() || ap.Port() != 9000 || !ap.Addr().Is4() {
-		return syscall.EIO
-	}
-	return nil
-}
-`
+	src := readTestdataFile(t, "compile_error_and_netip_semantics.go")
 	dir := writeTempRURAQModule(t, map[string]string{"check.go": src})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
 		License:   "GPL",
@@ -20331,35 +19543,7 @@ func CheckErrorsAndNetip(_ *ruraq.Syscall) error {
 
 func TestCompileReferenceWriterInterface(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	src := `package p
-
-import (
-	"io"
-	"net"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func SendViaWriter(_ *ruraq.Syscall) error {
-	s := Transport.Load()
-	if s == nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	var w io.Writer = s
- if _,err:=io.WriteString(w,"ready");err!=nil{return syscall.EIO}
- 
-	var buf [8]byte
-	if _, err := w.Write(buf[:]); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-`
+	src := readTestdataFile(t, "compile_reference_writer_interface.go")
 	dir := writeTempRURAQModule(t, map[string]string{"writer.go": src})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
 		License:   "GPL",
@@ -20380,7 +19564,7 @@ func requireKernelKsockSupport(t *testing.T) {
 	requireKernelKfuncs(t, "bpf_ksock_create", "bpf_ksock_connect", "bpf_ksock_acquire", "bpf_ksock_send", "bpf_ksock_release", "bpf_rcu_read_lock", "bpf_rcu_read_unlock")
 }
 
-func loadKernelTempPackage(t *testing.T, files map[string]string) *ebpf.Collection {
+func loadKernelTestdataPackage(t *testing.T, files map[string]string) *ebpf.Collection {
 	t.Helper()
 	dir := writeTempRURAQModule(t, files)
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
@@ -20431,49 +19615,8 @@ func TestKernel_Objects_KptrGlobal(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package kptrglobal
-
-import (
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func CheckEmpty(_ *ruraq.Syscall) error {
-	s := Transport.Load()
-	if s != nil {
-		s.Close()
-		return syscall.EIO
-	}
-	return nil
-}
-
-func InitAndVerify(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	Transport.Store(s)
-	a := Transport.Load()
-	if a == nil {
-		return syscall.EIO
-	}
-	defer a.Close()
-	return nil
-}
-
-func ClearSlot(_ *ruraq.Syscall) error {
-	Transport.Store(nil)
-	return nil
-}
-`, port)
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_objects_kptr_global.go.tmpl"), port)
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["CheckEmpty"]); err != nil || res != 0 {
 		t.Fatalf("CheckEmpty() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -20498,48 +19641,8 @@ func TestKernel_Objects_KptrSwap(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package kptrswap
-
-import (
- "syscall"
-	"net"
-	"net/netip"
-	"sync/atomic"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func SwapLifecycle(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	s1, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	old1 := Transport.Swap(s1)
-	if old1 != nil {
-		old1.Close()
-		return syscall.EIO
-	}
-	s2, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	old2 := Transport.Swap(s2)
-	if old2 == nil {
-		return syscall.EIO
-	}
-	old2.Close()
-	old3 := Transport.Swap(nil)
-	if old3 == nil {
-		return syscall.EIO
-	}
-	old3.Close()
-	return nil
-}
-`, port)
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_objects_kptr_swap.go.tmpl"), port)
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["SwapLifecycle"]); err != nil || res != 0 {
 		t.Fatalf("SwapLifecycle() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -20555,49 +19658,8 @@ func TestKernel_Objects_DeferredRelease(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package deferrel
-
-import (
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func Setup(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	Transport.Store(s)
-	return nil
-}
-
-func EarlyReturnAndLIFO(_ *ruraq.Syscall) error {
-	s1 := Transport.Load()
-	if s1 == nil {
-		return syscall.EIO
-	}
-	defer s1.Close()
-	s2 := Transport.Load()
-	if s2 == nil {
-		return syscall.EIO
-	}
-	defer s2.Close()
-	var buf [4]byte
-	buf[0] = 0xab
-	if _, err := s2.Write(buf[:]); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-`, port)
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_objects_deferred_release.go.tmpl"), port)
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["Setup"]); err != nil || res != 0 {
 		t.Fatalf("Setup() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -20616,47 +19678,8 @@ func TestKernel_Ksock_UDP4(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package udp4
-
-import (
-	"encoding/binary"
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func Export(payload []byte) error {
-	socket := Transport.Load()
-	if socket == nil {
-		return syscall.ENOENT
-	}
-	defer socket.Close()
-
-	_, err := socket.Write(payload)
-	return err
-}
-
-func RunUDP4(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	Transport.Store(s)
-	var payload [8]byte
-	binary.BigEndian.PutUint64(payload[:], 0x0102030405060708)
-	if err := Export(payload[:]); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-`, port)
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_udp4.go.tmpl"), port)
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["RunUDP4"]); err != nil || res != 0 {
 		t.Fatalf("RunUDP4() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -20682,39 +19705,8 @@ func TestKernel_Ksock_UDP6(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package udp6
-
-import (
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func RunUDP6(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), %d)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	var payload [4]byte
-	payload[0] = 0xde
-	payload[1] = 0xad
-	payload[2] = 0xbe
-	payload[3] = 0xef
-	n, err := s.Write(payload[:])
-	if err != nil || n != 4 {
-		return syscall.EIO
-	}
-	return nil
-}
-`, port)
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_udp6.go.tmpl"), port)
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["RunUDP6"]); err != nil || res != 0 {
 		t.Fatalf("RunUDP6() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -20733,40 +19725,8 @@ func RunUDP6(_ *ruraq.Syscall) error {
 func TestKernel_Ksock_InitFailure(t *testing.T) {
 	subject(t, subjectKernelSocket)
 	requireKernelKsockSupport(t)
-	src := `package initfail
-
-import (
-	"errors"
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func InvalidAddr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err == nil {
-		s.Close()
-		return syscall.EIO
-	}
-	if !errors.Is(err, syscall.EINVAL) {
-		return syscall.EIO
-	}
-	// Ensure slot remains empty.
-	s2 := Transport.Load()
-	if s2 != nil {
-		s2.Close()
-		return syscall.EIO
-	}
-	return nil
-}
-`
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := readTestdataFile(t, "kernel_ksock_init_failure.go")
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["InvalidAddr"]); err != nil || res != 0 {
 		t.Fatalf("InvalidAddr() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -20782,34 +19742,8 @@ func TestKernel_Ksock_EmptyPayload(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package empty
-
-import (
-	"net"
-	"net/netip"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-func SendEmpty(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	n, err := s.Write(nil)
-	if err != nil {
-		return syscall.EIO
-	}
-	if n != 0 {
-		return syscall.EIO
-	}
-	return nil
-}
-`, port)
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_empty_payload.go.tmpl"), port)
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	res, err := kernelSyscallProgramRun(t, coll.Programs["SendEmpty"])
 	if err != nil {
 		t.Fatalf("SendEmpty() err = %v", err)
@@ -20847,78 +19781,8 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 	defer conn2.Close()
 	port2 := conn2.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package telemetry
-
-import (
-	"encoding/binary"
-	"net"
-	"net/netip"
-	"os"
-	"sync/atomic"
-	"syscall"
-	"time"
-
-	"golang.org/x/sys/unix"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func Configure(addr netip.AddrPort) error {
-	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return err
-	}
-	Transport.Store(socket)
-	return nil
-}
-
-func Export(payload []byte) error {
-	socket := Transport.Load()
-	if socket == nil {
-		return syscall.ENOENT
-	}
-	defer socket.Close()
-
-	_, err := socket.Write(payload)
-	return err
-}
-
-func InitTransport1(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	if err := Configure(addr); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-
-func InitTransport2(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	if err := Configure(addr); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-
-func DisableTransport(_ *ruraq.Syscall) error {
-	Transport.Store(nil)
-	return nil
-}
-
-//ruraq:section lsm.s/socket_bind
-func AuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous int32) error {
-	var payload [20]byte
-	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
-	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
-	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
-	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
-	_ = Export(payload[:])
-	if previous != 0 { return syscall.Errno(-previous) }
- return nil
-}
-`, port1, port2)
-	coll := loadKernelTempPackage(t, map[string]string{"telemetry.go": src})
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_lsm_export.go.tmpl"), port1, port2)
+	coll := loadKernelTestdataPackage(t, map[string]string{"telemetry.go": src})
 
 	// Attach sleepable LSM socket_bind.
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["AuditBind"]})
@@ -21049,47 +19913,7 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(`package pinned
-import (
-	"encoding/binary"
-	"net"
-	"net/netip"
-	"os"
-	"sync/atomic"
-	"syscall"
-	"time"
-
-	"golang.org/x/sys/unix"
-
-	"ruraq.dev"
-)
-var Transport atomic.Pointer[net.UDPConn]
-func Export(payload []byte) error {
-	socket := Transport.Load()
-	if socket == nil { return syscall.ENOENT }
-	defer socket.Close()
-	_, err := socket.Write(payload)
-	return err
-}
-func Init(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil { return syscall.EIO }
-	Transport.Store(s)
-	return nil
-}
-//ruraq:section lsm.s/socket_bind
-func AuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous int32) error {
-	var payload [20]byte
-	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
-	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
-	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
-	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
-	_ = Export(payload[:])
-	if previous != 0 { return syscall.Errno(-previous) }
- return nil
-}
-`, port)
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_pinned_lifecycle.go.tmpl"), port)
 	dir := writeTempRURAQModule(t, map[string]string{"pinned.go": src})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
 		License:    "GPL",
@@ -21278,121 +20102,22 @@ func TestCompileFileReader(t *testing.T) {
 		{
 			name: "shared_package_is_elf",
 			files: map[string]string{
-				"binaryinspect/elf.go": `package binaryinspect
-
-import "io"
-
-func IsELF(r io.ReaderAt) (bool, error) {
-	var magic [4]byte
-	if _, err := r.ReadAt(magic[:], 0); err != nil {
-		return false, err
-	}
-	return magic == [4]byte{0x7f, 'E', 'L', 'F'}, nil
-}
-`,
-				"main.go": `package policy
-
-import (
-	"syscall"
-
-	"example.com/testpkg/binaryinspect"
-	"ruraq.dev"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	ok, err := binaryinspect.IsELF(bprm)
-	if err != nil || !ok {
-		return syscall.EACCES
-	}
-	return nil
-}
-`,
+				"binaryinspect/elf.go": readTestdataCase(t, "compile_file_reader", "binaryinspect/elf.go"),
+				"main.go":              readTestdataCase(t, "compile_file_reader", "main.go"),
 			},
 			entry: "CheckExec",
 		},
 		{
 			name: "direct_alias_and_phi",
 			files: map[string]string{
-				"main.go": `package policy
-
-import (
-	"io"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckAliasPhi(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	r1 := bprm
-	var r io.ReaderAt
-	if previous == 0 {
-		r = r1
-	} else {
-		r = bprm
-	}
-	var buf [8]byte
-	n, err := r.ReadAt(buf[:], 0)
-	if err != nil && err != io.EOF {
-		return nil
-	}
-	if n == 0 {
-		return nil
-	}
-	return nil
-}
-`,
+				"main.go": readTestdataCase(t, "compile_file_reader", "main_2.go"),
 			},
 			entry: "CheckAliasPhi",
 		},
 		{
 			name: "ordinary_concrete_reader_at_non_sleepable",
 			files: map[string]string{
-				"main.go": `package ordinary
-
-import (
-	"io"
-
-	"ruraq.dev"
-)
-
-type memReader uint32
-
-func (m memReader) ReadAt(p []byte, off int64) (int, error) {
-	if off < 0 || off >= 4 {
-		return 0, io.EOF
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	p[0] = byte(m >> (uint(off) * 8))
-	if len(p) > 1 {
-		return 1, io.EOF
-	}
-	return 1, nil
-}
-
-func readFirst(r io.ReaderAt) byte {
-	var out [1]byte
-	_, _ = r.ReadAt(out[:], 0)
-	return out[0]
-}
-
-func Filter(ctx *ruraq.XDP) ruraq.Verdict {
-	m := memReader(0x04030201)
-	if readFirst(m) == 1 {
-		return ruraq.Pass
-	}
-	return ruraq.Drop
-}
-`,
+				"main.go": readTestdataCase(t, "compile_file_reader", "main_3.go"),
 			},
 			entry: "Filter",
 		},
@@ -21435,31 +20160,7 @@ func Filter(ctx *ruraq.XDP) ruraq.Verdict {
 func TestCompileFileReaderBTFAndCleanup(t *testing.T) {
 	btfSpec := writeSyntheticFileReaderBTF(t, nil)
 	dir := writeTempRURAQModule(t, map[string]string{
-		"main.go": `package policy
-
-import (
-	"io"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Inspect(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var buf [8]byte
-	n, err := bprm.ReadAt(buf[:], 1<<33)
-	if err == io.EOF || err == syscall.EINVAL || err == syscall.EFAULT || err == io.ErrShortWrite {
-		return nil
-	}
-	if n > 0 && buf[0] == 0x7f {
-		return nil
-	}
-	return nil
-}
-`,
+		"main.go": readTestdataFile(t, "compile_file_reader_btf_and_cleanup.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "Inspect", &Options{
 		License:    "GPL",
@@ -21652,47 +20353,7 @@ func TestCompileFileReaderReachabilityAndStackBudget(t *testing.T) {
 	}
 
 	dir := writeTempRURAQModule(t, map[string]string{
-		"main.go": `package mixed
-
-import (
-	"net"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func exportBytes(p []byte) error {
-	sock := Transport.Load()
-	if sock == nil {
-		return syscall.ENOENT
-	}
-	defer sock.Close()
-	_, err := sock.Write(p)
-	return err
-}
-
-//ruraq:section lsm.s/bprm_check_security
-func FileAndSocket(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var magic [4]byte
-	if _, err := bprm.ReadAt(magic[:], 0); err != nil {
-		return nil
-	}
-	sock := Transport.Load()
-	if sock == nil {
-		return nil
-	}
-	_, _ = sock.Write(magic[:])
-	sock.Close()
-	_ = exportBytes(magic[:])
-	return nil
-}
-`,
+		"main.go": readTestdataFile(t, "compile_file_reader_reachability_and_stack_budget.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "FileAndSocket", &Options{
 		License:    "GPL",
@@ -21790,161 +20451,38 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 	}{
 		{
 			name: "non_sleepable_lsm",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var buf [4]byte
-	_, _ = bprm.ReadAt(buf[:], 0)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "non_sleepable_lsm.go"),
 			want: "sleepable",
 		},
 		{
 			name: "wrong_lsm_hook",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/file_open
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "wrong_lsm_hook.go"),
 			want: "is not struct linux_binprm *",
 		},
 		{
 			name: "allocate_binary_parameters",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var fake ruraq.BinaryParameters
-	var buf [4]byte
-	_, _ = fake.ReadAt(buf[:], 0)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "allocate_binary_parameters.go"),
 			want: "allocated",
 		},
 		{
 			name: "escape_reader_to_global",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"io"
-	"syscall"
-)
-
-var leaked io.ReaderAt
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	leaked = bprm
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "escape_reader_to_global.go"),
 			want: "global",
 		},
 		{
 			name: "ambiguous_reader_interface_param",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"io"
-	"syscall"
-)
-
-type dummy struct{}
-
-func (d *dummy) ReadAt(p []byte, off int64) (int, error) { return 0, io.EOF }
-func inspect(r io.ReaderAt) int32 {
-	var buf [4]byte
-	_, _ = r.ReadAt(buf[:], 0)
-	return 0
-}
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var d dummy
-	_ = inspect(bprm) + inspect(&d)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "ambiguous_reader_interface_param.go"),
 			want: "interface",
 		},
 		{
-			name: "non_gpl_license",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var buf [4]byte
-	_, _ = bprm.ReadAt(buf[:], 0)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			name:    "non_gpl_license",
+			src:     readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "non_gpl_license.go"),
 			license: "Proprietary",
 			want:    "GPL",
 		},
 		{
 			name: "missing_from_file_btf",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var buf [4]byte
-	_, _ = bprm.ReadAt(buf[:], 0)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "missing_from_file_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				filtered := (*types)[:0]
 				for _, typ := range *types {
@@ -21959,23 +20497,7 @@ func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
 		},
 		{
 			name: "wrong_dynptr_size_btf",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var buf [4]byte
-	_, _ = bprm.ReadAt(buf[:], 0)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "wrong_dynptr_size_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				for _, typ := range *types {
 					if st, ok := typ.(*btf.Struct); ok && st.Name == "bpf_dynptr" {
@@ -21987,23 +20509,7 @@ func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
 		},
 		{
 			name: "missing_discard_btf",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	var buf [4]byte
-	_, _ = bprm.ReadAt(buf[:], 0)
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "missing_discard_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				filtered := (*types)[:0]
 				for _, typ := range *types {
@@ -22018,51 +20524,12 @@ func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
 		},
 		{
 			name: "unbounded_destination_slice",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var buf [600]byte
-	_, _ = bprm.ReadAt(buf[:], 0)
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "unbounded_destination_slice.go"),
 			want: "stack",
 		},
 		{
 			name: "escape_reader_to_ringbuf",
-			src: `package bad
-
-import (
-	"ruraq.dev"
-	"io"
-	"syscall"
-)
-
-type ev struct {
-	r io.ReaderAt
-}
-
-var events chan<- ev = make(chan ev, 32768)
-
-//ruraq:section lsm.s/bprm_check_security
-func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
-	e := ev{r: bprm}
-	select {case events<-e:default:}
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	return nil
-}
-`,
+			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "escape_reader_to_ringbuf.go"),
 			want: "fixed-size scalar fields",
 		},
 	}
@@ -22185,49 +20652,9 @@ func TestKernel_FileReader_ReadAt(t *testing.T) {
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	trailerOff := totalSize - int64(len(trailer))
 
-	src := fmt.Sprintf(`package fileread
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_read_at.go.tmpl"), trailerOff)
 
-import (
-	"encoding/binary"
-	"io"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Results [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckRead(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	r := bprm
-	var hdr [4]byte
-	n0, err0 := r.ReadAt(hdr[:], 0)
-	if err0 != nil || n0 != 4 {
-		return nil
-	}
-	var tail [8]byte
-	n1, err1 := r.ReadAt(tail[:], %d)
-	if err1 != nil || n1 != 8 {
-		return nil
-	}
-	// Verify zero-length read and negative offset contracts.
-	var empty [0]byte
-	nZero, errZero := r.ReadAt(empty[:], 0)
-	nNeg, errNeg := r.ReadAt(hdr[:], -1)
-	if nZero == 0 && errZero == nil && nNeg == 0 && errNeg == syscall.EINVAL {
-		Results[0] = uint64(binary.LittleEndian.Uint32(hdr[:]))
-		Results[1] = binary.LittleEndian.Uint64(tail[:])
-		Results[2] = 1
-	}
-	_ = io.EOF
-	return nil
-}
-`, trailerOff)
-
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckRead"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckRead: %v", err)
@@ -22262,43 +20689,9 @@ func TestKernel_FileReader_EOF(t *testing.T) {
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	partialOff := totalSize - 4
 
-	src := fmt.Sprintf(`package fileeof
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_eof.go.tmpl"), partialOff, totalSize, totalSize+64)
 
-import (
- "syscall"
-	"encoding/binary"
-	"io"
-
-	"ruraq.dev"
-)
-
-var Results [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckEOF(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	r := bprm
-	// Partial read straddling EOF: 8-byte buffer at size-4 => (4, io.EOF).
-	var buf [8]byte
-	nPart, errPart := r.ReadAt(buf[:], %d)
-	// Exact EOF read: at size => (0, io.EOF).
-	nExact, errExact := r.ReadAt(buf[:], %d)
-	// Past EOF read: at size+64 => (0, io.EOF).
-	nPast, errPast := r.ReadAt(buf[:], %d)
-
-	if nPart == 4 && errPart == io.EOF &&
-		nExact == 0 && errExact == io.EOF &&
-		nPast == 0 && errPast == io.EOF {
-		Results[0] = uint64(binary.LittleEndian.Uint32(buf[:4]))
-		Results[1] = 1
-	}
-	return nil
-}
-`, partialOff, totalSize, totalSize+64)
-
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckEOF"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckEOF: %v", err)
@@ -22330,33 +20723,9 @@ func TestKernel_FileReader_Offset64(t *testing.T) {
 	trailer := []byte("HIGH64OK")
 	binPath, _ := copySelfWithTrailer(t, highOffset, trailer)
 
-	src := fmt.Sprintf(`package fileoff64
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_offset64.go.tmpl"), highOffset)
 
-import (
- "syscall"
-	"encoding/binary"
-
-	"ruraq.dev"
-)
-
-var Results [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckOffset64(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var buf [8]byte
-	n, err := bprm.ReadAt(buf[:], %d)
-	if err == nil && n == 8 {
-		Results[0] = binary.LittleEndian.Uint64(buf[:])
-		Results[1] = 1
-	}
-	return nil
-}
-`, highOffset)
-
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckOffset64"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckOffset64: %v", err)
@@ -22397,33 +20766,8 @@ func TestKernel_FileReader_PageBoundary(t *testing.T) {
 	}
 	f.Close()
 
-	src := `package pagebound
-
-import (
-	"encoding/binary"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Results [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckPageBoundary(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var buf [16]byte
-	n, err := bprm.ReadAt(buf[:], 4088)
-	if err == nil && n == 16 {
-		Results[0] = binary.LittleEndian.Uint64(buf[:8])
-		Results[1] = binary.LittleEndian.Uint64(buf[8:16])
-		Results[2] = 1
-	}
-	return nil
-}
-`
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := readTestdataFile(t, "kernel_file_reader_page_boundary.go")
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckPageBoundary"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckPageBoundary: %v", err)
@@ -22451,45 +20795,11 @@ func TestKernel_FileReader_SharedParser(t *testing.T) {
 	binPath, _ := copySelfWithTrailer(t, 0, nil)
 
 	files := map[string]string{
-		"binaryinspect/elf.go": `package binaryinspect
-
-import "io"
-
-func IsELF(r io.ReaderAt) (bool, error) {
-	var magic [4]byte
-	if _, err := r.ReadAt(magic[:], 0); err != nil {
-		return false, err
-	}
-	return magic == [4]byte{0x7f, 'E', 'L', 'F'}, nil
-}
-`,
-		"main.go": `package policy
-
-import (
-	"syscall"
-
-	"example.com/testpkg/binaryinspect"
-	"ruraq.dev"
-)
-
-var Observed [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	ok, err := binaryinspect.IsELF(bprm)
-	if err != nil || !ok {
-		return syscall.EACCES
-	}
-	Observed[0] = 1
-	return nil
-}
-`,
+		"binaryinspect/elf.go": readTestdataCase(t, "kernel_file_reader_shared_parser", "binaryinspect/elf.go"),
+		"main.go":              readTestdataCase(t, "kernel_file_reader_shared_parser", "main.go"),
 	}
 
-	coll := loadKernelTempPackage(t, files)
+	coll := loadKernelTestdataPackage(t, files)
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckExec"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckExec: %v", err)
@@ -22517,43 +20827,9 @@ func TestKernel_FileReader_ExecVerdict(t *testing.T) {
 	allowOff := allowSize - 8
 	denyOff := denySize - 8
 
-	src := fmt.Sprintf(`package execverdict
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_exec_verdict.go.tmpl"), denyOff, binary.LittleEndian.Uint64([]byte("DENYME!!")), allowOff, binary.LittleEndian.Uint64([]byte("ALLOWOK!")))
 
-import (
-	"encoding/binary"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Counts [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func GateExec(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var tag [8]byte
-	n, err := bprm.ReadAt(tag[:], %d)
-	if err == nil && n == 8 {
-		v := binary.LittleEndian.Uint64(tag[:])
-		if v == %d {
-			Counts[0] = 1
-			return syscall.EACCES
-		}
-	}
-	n2, err2 := bprm.ReadAt(tag[:], %d)
-	if err2 == nil && n2 == 8 {
-		v := binary.LittleEndian.Uint64(tag[:])
-		if v == %d {
-			Counts[1] = 1
-		}
-	}
-	return nil
-}
-`, denyOff, binary.LittleEndian.Uint64([]byte("DENYME!!")), allowOff, binary.LittleEndian.Uint64([]byte("ALLOWOK!")))
-
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["GateExec"]})
 	if err != nil {
 		t.Fatalf("AttachLSM GateExec: %v", err)
@@ -22581,32 +20857,8 @@ func TestKernel_FileReader_Repeated(t *testing.T) {
 	requireKernelFileDynptrSupport(t)
 
 	binPath, _ := copySelfWithTrailer(t, 0, nil)
-	src := `package repeated
-
-import (
-	"ruraq.dev"
-	"syscall"
-)
-
-var Hits [4]uint64
-
-//ruraq:section lsm.s/bprm_check_security
-func CheckRepeated(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	r := bprm
-	var a [4]byte
-	var b [4]byte
-	n1, err1 := r.ReadAt(a[:], 0)
-	n2, err2 := r.ReadAt(b[:], 0)
-	if err1 == nil && err2 == nil && n1 == 4 && n2 == 4 && a == b {
-		Hits[0]++
-	}
-	return nil
-}
-`
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	src := readTestdataFile(t, "kernel_file_reader_repeated.go")
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckRepeated"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckRepeated: %v", err)
@@ -22643,55 +20895,9 @@ func TestKernel_FileReader_SocketExport(t *testing.T) {
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	trailerOff := totalSize - 8
 
-	src := fmt.Sprintf(`package telemfile
+	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_socket_export.go.tmpl"), port, trailerOff, binary.LittleEndian.Uint64(trailer))
 
-import (
-	"encoding/binary"
-	"net"
-	"net/netip"
-	"sync/atomic"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-var Transport atomic.Pointer[net.UDPConn]
-
-func InitTransport(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
-	sock, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	Transport.Store(sock)
-	return nil
-}
-
-func Export(payload []byte) error {
-	sock := Transport.Load()
-	if sock == nil {
-		return syscall.ENOENT
-	}
-	defer sock.Close()
-	_, err := sock.Write(payload)
-	return err
-}
-
-//ruraq:section lsm.s/bprm_check_security
-func AuditExec(bprm *ruraq.BinaryParameters, previous int32) error {
-	if previous != 0 {
-		return syscall.Errno(-previous)
-	}
-	var tag [8]byte
-	n, err := bprm.ReadAt(tag[:], %d)
-	if err == nil && n == 8 && binary.LittleEndian.Uint64(tag[:]) == %d {
-		_ = Export(tag[:])
-	}
-	return nil
-}
-`, port, trailerOff, binary.LittleEndian.Uint64(trailer))
-
-	coll := loadKernelTempPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
 	if rc, err := kernelSyscallProgramRun(t, coll.Programs["InitTransport"]); err != nil || rc != 0 {
 		t.Fatalf("InitTransport rc=%d err=%v", rc, err)
 	}
@@ -22870,17 +21076,7 @@ func TestCompilePackageELFsKeepsEntriesSeparateAndSharesMaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source = append(source, []byte(`
-var Shared = make(map[uint32]uint32, 8)
-
-func FirstMapEntry(ctx *ruraq.Tracepoint) {
-	Shared[1] = 11
-}
-
-func SecondEntry(ctx *ruraq.Tracepoint) {
-	Shared[2] = 22
-}
-`)...)
+	source = append(source, []byte(readTestdataFile(t, "compile_package_el_fs_keeps_entries_separate_and_shares_maps.go"))...)
 	if err := os.WriteFile(entryPath, source, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -29028,64 +27224,8 @@ func TestPackageObjectMetadata(t *testing.T) {
 			}
 		}
 
-		mainSrc := `package main
-
-import (
-	"context"
-	"flag"
-	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
-)
-
-func main() {
-	flag.Parse()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	fmt.Println(ctx.Err(), os.Args)
-}
-`
-		bpfSrc := `package main
-
-import (
-	"encoding/binary"
-	"math/bits"
-	"sync/atomic"
-	"time"
-
-	"ruraq.dev"
-)
-
-var (
-	seen = make(map[uint32]time.Time, 64)
-	//ruraq:map percpu
-	counts [4]uint64
-	gate   atomic.Uint32
-)
-
-func EntryB(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Pass
-	}
-	n := uint32(bits.OnesCount8(pkt[0])) & 3
-	counts[n]++
-	return ruraq.Pass
-}
-
-func EntryA(x *ruraq.XDP) ruraq.Verdict {
-	pkt := x.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Pass
-	}
-	key := binary.BigEndian.Uint32(pkt[:4])
-	if gate.CompareAndSwap(0, 1) {
-		seen[key] = time.Now()
-	}
-	return ruraq.Pass
-}
-`
+		mainSrc := readTestdataCase(t, "package_object_metadata", "main.go")
+		bpfSrc := readTestdataCase(t, "package_object_metadata", "main_2.go")
 		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -29386,78 +27526,7 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 	}
 
 	dir := writeTempRURAQModule(t, map[string]string{
-		"loops.go": `package iternumtest
-
-import (
-	"encoding/binary"
-
-	"ruraq.dev"
-)
-
-func LargeConstantLoop(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-	var sum uint64
-	for i := 0; i < 50_000; i++ {
-		sum += uint64(i)
-	}
-	binary.LittleEndian.PutUint64(pkt[0:8], sum)
-	return ruraq.Pass
-}
-
-func DynamicBoundedLoop(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 8 {
-		return ruraq.Drop
-	}
-	n := binary.LittleEndian.Uint32(pkt[0:4])
-	if n > 100_000 {
-		return ruraq.Drop
-	}
-	var sum uint32
-	for i := uint32(0); i < n; i++ {
-		sum += i
-	}
-	binary.LittleEndian.PutUint32(pkt[4:8], sum)
-	return ruraq.Pass
-}
-
-func SmallConstantLoop(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 4 {
-		return ruraq.Drop
-	}
-	var sum uint32
-	for i := 0; i < 16; i++ {
-		sum += uint32(i)
-	}
-	binary.LittleEndian.PutUint32(pkt[0:4], sum)
-	return ruraq.Pass
-}
-
-func BreakDeferLoop(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 12 {
-		return ruraq.Drop
-	}
-	limit := binary.LittleEndian.Uint32(pkt[0:4])
-	if limit > 100_000 {
-		return ruraq.Drop
-	}
-	defer binary.LittleEndian.PutUint32(pkt[8:12], 0xdeadbeef)
-	var sum uint32
-	for i := uint32(0); i < limit; i++ {
-		if i == 10_000 {
-			break
-		}
-		sum += i
-	}
-	binary.LittleEndian.PutUint32(pkt[4:8], sum)
-	return ruraq.Pass
-}
-`,
+		"loops.go": readTestdataFile(t, "compile_iter_num_hybrid_selection.go"),
 	})
 	srcPath := filepath.Join(dir, "loops.go")
 
@@ -29609,4 +27678,30 @@ func BreakDeferLoop(ctx *ruraq.XDP) ruraq.Verdict {
 			}
 		}
 	})
+}
+
+func readTestdataCase(t testing.TB, archiveName, fileName string) string {
+	t.Helper()
+	path := filepath.Join("testdata", "cases", archiveName+".txtar")
+	archive, err := txtar.ParseFile(path)
+	if err != nil {
+		t.Fatalf("read testdata case %q: %v", path, err)
+	}
+	for _, f := range archive.Files {
+		if f.Name == fileName {
+			return string(f.Data)
+		}
+	}
+	t.Fatalf("testdata case %q missing file %q", path, fileName)
+	return ""
+}
+
+func readTestdataFile(t testing.TB, fileName string) string {
+	t.Helper()
+	path := filepath.Join("testdata", "cases", fileName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read testdata file %q: %v", path, err)
+	}
+	return string(raw)
 }

@@ -1,0 +1,26 @@
+sync.OnceValue static init fixture.
+
+-- oncedep/oncedep.go --
+package oncedep
+
+import "sync"
+
+var GetTable = sync.OnceValue(func() [16]uint32 {
+	var t [16]uint32
+	for i := range t {
+		t[i] = uint32(i*5 + 2)
+	}
+	return t
+})
+-- root/root.go --
+package root
+
+import "example.com/oncedep"
+
+func Entry(idx uint32) uint32 {
+	if idx >= 16 {
+		return 0
+	}
+	t := oncedep.GetTable()
+	return t[idx]
+}

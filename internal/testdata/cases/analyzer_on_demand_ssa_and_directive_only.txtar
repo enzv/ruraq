@@ -1,0 +1,54 @@
+-- multihook/clean.go --
+package multihook
+
+import "ruraq.dev"
+
+func helper(x uint32) uint32 { return x + 1 }
+
+func HookA(ctx *ruraq.XDP) ruraq.Verdict {
+	if helper(1) == 2 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func HookB(ctx *ruraq.TC) ruraq.Verdict {
+	if helper(2) == 3 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- multihook_bad/bad.go --
+package multihook_bad
+
+import (
+	"fmt"
+	"ruraq.dev"
+)
+
+func GoodHook(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func BadHook(ctx *ruraq.TC) ruraq.Verdict {
+	fmt.Println("nope") // want "fmt.Println requires userspace"
+	return ruraq.Pass
+}
+-- exportonly/exportonly.go --
+package exportonly
+
+import "fmt"
+
+//ruraq:export
+func BadExport(x uint32) uint32 {
+	fmt.Println(x) // want "fmt.Println requires userspace"
+	return x
+}
+-- plain/plain.go --
+package plain
+
+import "fmt"
+
+func Userspace(x int) {
+	fmt.Println(x)
+}

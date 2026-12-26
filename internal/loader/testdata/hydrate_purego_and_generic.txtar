@@ -1,0 +1,82 @@
+Purego and GOARCH=generic hydration fallback fixture.
+
+-- fakecrypto/pure/types.go --
+package pure
+type State struct {
+	A uint32
+	B uint64
+}
+-- fakecrypto/pure/pure_amd64.go --
+//go:build amd64 && !purego
+
+package pure
+
+func Mix(x uint32) uint32
+-- fakecrypto/pure/pure_amd64.s --
+//go:build amd64 && !purego
+
+TEXT ·Mix(SB),$0
+	RET
+-- fakecrypto/pure/pure_noasm.go --
+//go:build purego || !amd64
+
+package pure
+
+func Mix(x uint32) uint32 {
+	return x ^ 0x55
+}
+-- fakecrypto/dep/dep.go --
+package dep
+
+func Combine(x uint32) uint32 {
+	return x + 7
+}
+-- fakecrypto/gen/types.go --
+package gen
+
+type Digest struct {
+	Sum uint32
+}
+-- fakecrypto/gen/gen_arch.go --
+//go:build amd64 || arm64
+
+package gen
+
+func Hash(x uint32) uint32
+-- fakecrypto/gen/gen_arch.s --
+//go:build amd64 || arm64
+
+TEXT ·Hash(SB),$0
+	RET
+-- fakecrypto/gen/gen_generic.go --
+//go:build !amd64 && !arm64
+
+package gen
+
+import "fakecrypto/dep"
+
+func Hash(x uint32) uint32 {
+	return dep.Combine(x)
+}
+-- fakecrypto/badlayout/bad_amd64.go --
+//go:build amd64 && !purego
+
+package badlayout
+
+type Header struct {
+	A uint32
+	B uint64
+}
+
+func Marker() int { return 1 }
+-- fakecrypto/badlayout/bad_purego.go --
+//go:build purego || !amd64
+
+package badlayout
+
+type Header struct {
+	A uint64
+	B uint32
+}
+
+func Marker() int { return 2 }

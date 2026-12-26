@@ -1,0 +1,58 @@
+-- main.go --
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Println(ctx.Err(), os.Args)
+}
+-- main_2.go --
+package main
+
+import (
+	"encoding/binary"
+	"math/bits"
+	"sync/atomic"
+	"time"
+
+	"ruraq.dev"
+)
+
+var (
+	seen = make(map[uint32]time.Time, 64)
+	//ruraq:map percpu
+	counts [4]uint64
+	gate   atomic.Uint32
+)
+
+func EntryB(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Pass
+	}
+	n := uint32(bits.OnesCount8(pkt[0])) & 3
+	counts[n]++
+	return ruraq.Pass
+}
+
+func EntryA(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Pass
+	}
+	key := binary.BigEndian.Uint32(pkt[:4])
+	if gate.CompareAndSwap(0, 1) {
+		seen[key] = time.Now()
+	}
+	return ruraq.Pass
+}

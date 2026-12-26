@@ -1,0 +1,271 @@
+CLI build and list test fixtures for cmd/ruraq/main_test.go.
+
+-- module/go.mod.tmpl --
+module @MODULE_PATH@
+
+go 1.27.0
+
+require (
+	ruraq.dev v0.0.0
+	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
+	golang.org/x/mod v0.43.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+replace ruraq.dev => @ROOT@
+-- verify_multi/filter.go --
+package app
+import "ruraq.dev"
+func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+func Egress(_ *ruraq.XDP) ruraq.Verdict  { return ruraq.Pass }
+-- tracepoint_directive/tp.go --
+package app
+import "ruraq.dev"
+//ruraq:section tracepoint/sched/sched_process_exec
+func TraceExec(ctx *ruraq.Tracepoint) {}
+-- ignore_main/main.go --
+package main
+func main() {}
+func Helper(v uint32) uint32 { return v + 1 }
+-- ignore_main/filter.go --
+package main
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- simple_filter/filter.go --
+package app
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- multi_entries/filter.go --
+package app
+import "ruraq.dev"
+func Firewall(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+func Helper(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Tx }
+-- named_files/entry.go --
+package app
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { if helper() == 2 { return ruraq.Pass }; return ruraq.Drop }
+-- named_files/helper.go --
+package app
+func helper() uint32 { return 2 }
+-- named_files/broken.go --
+package app
+func broken() { doesNotExist() }
+-- reject_test_file/filter_test.go --
+package app
+func TestHelper() {}
+-- multiprogram_dir/filter.go --
+package app
+import "ruraq.dev"
+func Firewall(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- pkg_pattern/one/filter.go --
+package one
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+-- pkg_pattern/two/filter.go --
+package two
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- pkg_pattern/empty/doc.go --
+package empty
+-- external_imports/filter.go --
+package app
+import (
+	"ruraq.dev"
+	"example.org/rules/policy"
+)
+func Filter(_ *ruraq.XDP) ruraq.Verdict { if policy.Decision() == 2 { return ruraq.Pass }; return ruraq.Drop }
+-- external_imports/rules/go.mod --
+module example.org/rules
+
+go 1.27.0
+-- external_imports/rules/policy/policy.go --
+package policy
+import "example.org/rules/value"
+func Decision() uint32 { return value.Allow }
+-- external_imports/rules/value/value.go --
+package value
+const Allow uint32 = 2
+-- build_tags/filter.go --
+//go:build ruraq_selected
+package app
+import "ruraq.dev"
+func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- imported_type_identity/filter.go --
+package app
+type XDP struct{}
+func Fake(_ *XDP) uint32 { return 2 }
+-- invalid_entry_sig/filter.go --
+package app
+import "ruraq.dev"
+func Invalid(_ *ruraq.XDP) error { return nil }
+-- type_errors/filter.go --
+package app
+var _ = missingOne
+var _ = missingTwo
+-- helper_failure/entry.go --
+package app
+import "ruraq.dev"
+func Entry(_ *ruraq.Tracepoint) { rejected() }
+-- helper_failure/helper.go --
+package app
+func rejected() int32 {
+	queue := make(chan int32)
+	return <-queue
+}
+-- output_collision/one/tool/filter.go --
+package tool
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+-- output_collision/two/tool/filter.go --
+package tool
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- list_build_context/filter.go --
+package app
+import "ruraq.dev"
+func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- list_build_context/tagged.go --
+//go:build ruraq_selected
+package app
+import "ruraq.dev"
+func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
+-- bootstrap_quickstart/main.go --
+package main
+
+//go:generate go tool ruraq build
+
+import (
+	"context"
+	"log/slog"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
+	"ruraq.dev"
+)
+
+func Trace(s *ruraq.SockOps) bool {
+	if s.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
+		slog.Info("tcp established", "port", s.LocalPort())
+	}
+	return true
+}
+
+func main() {
+	var objs BPFObjects
+	if err := LoadBPFObjects(&objs, nil); err != nil {
+		panic(err)
+	}
+	defer objs.Close()
+
+	hook, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    "/sys/fs/cgroup",
+		Attach:  ebpf.AttachCGroupSockOps,
+		Program: objs.Trace,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer hook.Close()
+
+	handler := slog.Default().Handler()
+	if err := objs.Logs.Copy(context.Background(), handler); err != nil {
+		panic(err)
+	}
+}
+-- bootstrap_unused_import/main.go --
+package main
+
+import (
+	"fmt"
+	"ruraq.dev"
+)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+-- bootstrap_reject/type_error_in_bpf_entry.go --
+package main
+
+import "ruraq.dev"
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	_ = undefinedInEntry
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+-- bootstrap_reject/type_error_in_bpf_helper.go --
+package main
+
+import "ruraq.dev"
+
+func helper() uint32 {
+	return undefinedInHelper
+}
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	if helper() == 0 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+-- bootstrap_reject/type_error_in_bpf_package_var.go --
+package main
+
+import "ruraq.dev"
+
+var Counts = make(map[uint32]UndefinedValueType, 16)
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	_ = Counts[0]
+	return ruraq.Pass
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}
+-- bootstrap_reject/parse_error_in_main.go --
+package main
+
+import "ruraq.dev"
+
+func Filter(_ *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func main() {
+	if {
+	}
+}
+-- bootstrap_reject/typo_in_hook_signature_zero_entries.go --
+package main
+
+import "ruraq.dev"
+
+func Trace(_ *ruraq.SockOpps) bool {
+	return true
+}
+
+func main() {
+	var objs BPFObjects
+	_ = objs
+}

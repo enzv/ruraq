@@ -1,0 +1,39 @@
+package udp4
+
+import (
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var Transport atomic.Pointer[net.UDPConn]
+
+func Export(payload []byte) error {
+	socket := Transport.Load()
+	if socket == nil {
+		return syscall.ENOENT
+	}
+	defer socket.Close()
+
+	_, err := socket.Write(payload)
+	return err
+}
+
+func RunUDP4(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	Transport.Store(s)
+	var payload [8]byte
+	binary.BigEndian.PutUint64(payload[:], 0x0102030405060708)
+	if err := Export(payload[:]); err != nil {
+		return syscall.EIO
+	}
+	return nil
+}

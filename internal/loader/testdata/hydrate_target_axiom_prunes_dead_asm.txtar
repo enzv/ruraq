@@ -1,0 +1,32 @@
+Target CPU axiom dead-asm pruning fixture.
+
+-- cpu/cpu.go --
+package cpu
+
+var X86 struct {
+	HasAVX512 bool
+}
+-- simd/simd.go --
+package simd
+
+import "internal/cpu"
+
+func deadAsm(x uint32) uint32
+
+func helperHasSIMD() bool {
+	return cpu.X86.HasAVX512
+}
+
+func DirectBranch(x uint32) uint32 {
+	if cpu.X86.HasAVX512 {
+		return deadAsm(x)
+	}
+	return x + 1
+}
+
+func IndirectBranch(x uint32) uint32 {
+	if helperHasSIMD() {
+		return deadAsm(x)
+	}
+	return x + 2
+}

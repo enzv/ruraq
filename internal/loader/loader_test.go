@@ -175,19 +175,7 @@ func TestParsePackageEmbeds(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := `package p
-
-import "embed"
-
-//go:embed hello.txt
-var greeting string
-
-//go:embed hello.txt
-var raw []byte
-
-//go:embed assets
-var tree embed.FS
-`
+	src := readTestdataFile(t, filepath.Join("testdata", "parse_package_embeds.go"))
 	srcPath := filepath.Join(dir, "p.go")
 	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
@@ -260,14 +248,8 @@ func TestParseRawDirectivesExport(t *testing.T) {
 		return pkg, raw, err
 	}
 
-	pkg, raw, err := parse(t, `package p
-
-//ruraq:export
-func EvaluatePayload(x int32) int32 { return x }
-
-//ruraq:export custom_name
-func Other(x int32) int32 { return x }
-`)
+	validSrc := readTestdataFile(t, filepath.Join("testdata", "parse_raw_directives_export.go"))
+	pkg, raw, err := parse(t, validSrc)
 	if err != nil {
 		t.Fatalf("ParseRawDirectives valid exports: %v", err)
 	}
@@ -317,8 +299,8 @@ func TestTestdataTxtarArchivesParse(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(matches)
-	if len(matches) != 10 {
-		t.Fatalf("found %d testdata/*.txtar archives, want 10: %v", len(matches), matches)
+	if len(matches) != 20 {
+		t.Fatalf("found %d testdata/*.txtar archives, want 20: %v", len(matches), matches)
 	}
 	for _, archivePath := range matches {
 		ar, err := txtar.ParseFile(archivePath)
@@ -326,10 +308,37 @@ func TestTestdataTxtarArchivesParse(t *testing.T) {
 			t.Errorf("txtar.ParseFile(%q) failed: %v", archivePath, err)
 			continue
 		}
-		if len(ar.Files) == 0 {
-			t.Errorf("txtar archive %q contains no files", archivePath)
+		if len(ar.Files) < 2 {
+			t.Errorf("txtar archive %q contains %d file(s), want multi-file archive", archivePath, len(ar.Files))
 		}
 	}
+}
+
+func readTestdataFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(raw)
+}
+
+func loadTxtarFiles(t *testing.T, archivePath string) map[string]string {
+	t.Helper()
+	ar, err := txtar.ParseFile(archivePath)
+	if err != nil {
+		t.Fatalf("parse %s: %v", archivePath, err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	return files
+}
+
+func extractTxtar(t *testing.T, root, archivePath string) {
+	t.Helper()
+	writeTestFiles(t, root, loadTxtarFiles(t, archivePath))
 }
 
 func writeTestFiles(t *testing.T, root string, files map[string]string) {
@@ -371,88 +380,7 @@ func typecheckSyntheticPkg(t *testing.T, fset *token.FileSet, pkgPath string, fi
 
 func TestHydratePuregoAndGenericFallback(t *testing.T) {
 	gorootSrc := filepath.Join(t.TempDir(), "src")
-	writeTestFiles(t, gorootSrc, map[string]string{
-		"fakecrypto/pure/types.go": `package pure
-type State struct {
-	A uint32
-	B uint64
-}
-`,
-		"fakecrypto/pure/pure_amd64.go": `//go:build amd64 && !purego
-
-package pure
-
-func Mix(x uint32) uint32
-`,
-		"fakecrypto/pure/pure_amd64.s": `//go:build amd64 && !purego
-
-TEXT ·Mix(SB),$0
-	RET
-`,
-		"fakecrypto/pure/pure_noasm.go": `//go:build purego || !amd64
-
-package pure
-
-func Mix(x uint32) uint32 {
-	return x ^ 0x55
-}
-`,
-		"fakecrypto/dep/dep.go": `package dep
-
-func Combine(x uint32) uint32 {
-	return x + 7
-}
-`,
-		"fakecrypto/gen/types.go": `package gen
-
-type Digest struct {
-	Sum uint32
-}
-`,
-		"fakecrypto/gen/gen_arch.go": `//go:build amd64 || arm64
-
-package gen
-
-func Hash(x uint32) uint32
-`,
-		"fakecrypto/gen/gen_arch.s": `//go:build amd64 || arm64
-
-TEXT ·Hash(SB),$0
-	RET
-`,
-		"fakecrypto/gen/gen_generic.go": `//go:build !amd64 && !arm64
-
-package gen
-
-import "fakecrypto/dep"
-
-func Hash(x uint32) uint32 {
-	return dep.Combine(x)
-}
-`,
-		"fakecrypto/badlayout/bad_amd64.go": `//go:build amd64 && !purego
-
-package badlayout
-
-type Header struct {
-	A uint32
-	B uint64
-}
-
-func Marker() int { return 1 }
-`,
-		"fakecrypto/badlayout/bad_purego.go": `//go:build purego || !amd64
-
-package badlayout
-
-type Header struct {
-	A uint64
-	B uint32
-}
-
-func Marker() int { return 2 }
-`,
-	})
+	extractTxtar(t, gorootSrc, filepath.Join("testdata", "hydrate_purego_and_generic.txtar"))
 
 	fset := token.NewFileSet()
 	pureOrig := typecheckSyntheticPkg(t, fset, "fakecrypto/pure", []string{
@@ -549,38 +477,7 @@ func Marker() int { return 2 }
 
 func TestHydrateTargetAxiomPrunesDeadAsm(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFiles(t, dir, map[string]string{
-		"cpu/cpu.go": `package cpu
-
-var X86 struct {
-	HasAVX512 bool
-}
-`,
-		"simd/simd.go": `package simd
-
-import "internal/cpu"
-
-func deadAsm(x uint32) uint32
-
-func helperHasSIMD() bool {
-	return cpu.X86.HasAVX512
-}
-
-func DirectBranch(x uint32) uint32 {
-	if cpu.X86.HasAVX512 {
-		return deadAsm(x)
-	}
-	return x + 1
-}
-
-func IndirectBranch(x uint32) uint32 {
-	if helperHasSIMD() {
-		return deadAsm(x)
-	}
-	return x + 2
-}
-`,
-	})
+	extractTxtar(t, dir, filepath.Join("testdata", "hydrate_target_axiom_prunes_dead_asm.txtar"))
 
 	fset := token.NewFileSet()
 	cpuPkg := typecheckSyntheticPkg(t, fset, "internal/cpu", []string{filepath.Join(dir, "cpu/cpu.go")}, nil)
@@ -666,39 +563,7 @@ func IndirectBranch(x uint32) uint32 {
 
 func TestHydrateIntraStdlibLinkname(t *testing.T) {
 	gorootSrc := filepath.Join(t.TempDir(), "src")
-	writeTestFiles(t, gorootSrc, map[string]string{
-		"fakestd/impl/impl.go": `package impl
-
-func pureHelper(x uint32) uint32 {
-	return x * 3
-}
-`,
-		"runtime/rt.go": `package runtime
-
-func nanotime() int64 {
-	return 42
-}
-`,
-		"syscall/sys.go": `package syscall
-
-func getpid() int {
-	return 99
-}
-`,
-		"fakestd/caller/caller.go": `package caller
-
-import _ "unsafe"
-
-//go:linkname linkedPure fakestd/impl.pureHelper
-func linkedPure(x uint32) uint32
-
-//go:linkname linkedRuntime runtime.nanotime
-func linkedRuntime() int64
-
-//go:linkname linkedSyscall syscall.getpid
-func linkedSyscall() int
-`,
-	})
+	extractTxtar(t, gorootSrc, filepath.Join("testdata", "hydrate_intra_stdlib_linkname.txtar"))
 
 	fset := token.NewFileSet()
 	callerOrig := typecheckSyntheticPkg(t, fset, "fakestd/caller", []string{
@@ -736,56 +601,7 @@ func linkedSyscall() int
 }
 
 func TestHydrateUnexportedAndFuncArgGenerics(t *testing.T) {
-	dir := t.TempDir()
-	genFile := filepath.Join(dir, "genpkg.go")
-	writeTestFiles(t, dir, map[string]string{
-		"genpkg.go": `package genpkg
-
-type pairItem struct {
-	Key uint32
-}
-
-func sortPair[E any](a, b E, cmp func(x, y E) int) E {
-	if cmp(a, b) <= 0 {
-		return a
-	}
-	return b
-}
-
-func Apply[T any, F func(a, b T) int](a, b T, f F) int {
-	return f(a, b)
-}
-
-func cmpItem(a, b pairItem) int {
-	if a.Key < b.Key {
-		return -1
-	}
-	if a.Key > b.Key {
-		return 1
-	}
-	return 0
-}
-
-func cmpU32(a, b uint32) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func EntryUnexported(a, b uint32) uint32 {
-	res := sortPair(pairItem{Key: a}, pairItem{Key: b}, cmpItem)
-	return res.Key
-}
-
-func EntryFuncArg(a, b uint32) int {
-	return Apply[uint32, func(a, b uint32) int](a, b, cmpU32)
-}
-`,
-	})
+	genFile := filepath.Join("testdata", "hydrate_unexported_and_func_arg_generics.go")
 
 	fset := token.NewFileSet()
 	origPkg := typecheckSyntheticPkg(t, fset, "example.com/genpkg", []string{genFile}, nil)
@@ -849,33 +665,7 @@ func EntryFuncArg(a, b uint32) int {
 func TestStaticInitBackwardSliceAndOnceValue(t *testing.T) {
 	t.Run("backward_slice_prunes_dead_impure", func(t *testing.T) {
 		dir := t.TempDir()
-		writeTestFiles(t, dir, map[string]string{
-			"dep/dep.go": `package dep
-
-func impure() uint32
-
-var Table [16]uint32
-var dead uint32
-
-func init() {
-	for i := range Table {
-		Table[i] = uint32(i*3 + 1)
-	}
-	dead = impure()
-}
-`,
-			"root/root.go": `package root
-
-import "example.com/dep"
-
-func Entry(idx uint32) uint32 {
-	if idx >= 16 {
-		return 0
-	}
-	return dep.Table[idx]
-}
-`,
-		})
+		extractTxtar(t, dir, filepath.Join("testdata", "static_init_backward_slice.txtar"))
 		fset := token.NewFileSet()
 		depPkg := typecheckSyntheticPkg(t, fset, "example.com/dep", []string{filepath.Join(dir, "dep/dep.go")}, nil)
 		rootPkg := typecheckSyntheticPkg(t, fset, "example.com/root", []string{filepath.Join(dir, "root/root.go")}, map[string]*types.Package{
@@ -925,32 +715,7 @@ func Entry(idx uint32) uint32 {
 
 	t.Run("fail_closed_on_aliasing", func(t *testing.T) {
 		dir := t.TempDir()
-		writeTestFiles(t, dir, map[string]string{
-			"depalias/depalias.go": `package depalias
-
-func impurePtr(p *[16]uint32)
-
-var Table [16]uint32
-
-func init() {
-	for i := range Table {
-		Table[i] = uint32(i + 1)
-	}
-	impurePtr(&Table)
-}
-`,
-			"root/root.go": `package root
-
-import "example.com/depalias"
-
-func Entry(idx uint32) uint32 {
-	if idx >= 16 {
-		return 0
-	}
-	return depalias.Table[idx]
-}
-`,
-		})
+		extractTxtar(t, dir, filepath.Join("testdata", "static_init_aliasing_fail_closed.txtar"))
 		fset := token.NewFileSet()
 		depPkg := typecheckSyntheticPkg(t, fset, "example.com/depalias", []string{filepath.Join(dir, "depalias/depalias.go")}, nil)
 		rootPkg := typecheckSyntheticPkg(t, fset, "example.com/root", []string{filepath.Join(dir, "root/root.go")}, map[string]*types.Package{
@@ -976,32 +741,7 @@ func Entry(idx uint32) uint32 {
 
 	t.Run("sync_once_value_table", func(t *testing.T) {
 		dir := t.TempDir()
-		writeTestFiles(t, dir, map[string]string{
-			"oncedep/oncedep.go": `package oncedep
-
-import "sync"
-
-var GetTable = sync.OnceValue(func() [16]uint32 {
-	var t [16]uint32
-	for i := range t {
-		t[i] = uint32(i*5 + 2)
-	}
-	return t
-})
-`,
-			"root/root.go": `package root
-
-import "example.com/oncedep"
-
-func Entry(idx uint32) uint32 {
-	if idx >= 16 {
-		return 0
-	}
-	t := oncedep.GetTable()
-	return t[idx]
-}
-`,
-		})
+		extractTxtar(t, dir, filepath.Join("testdata", "static_init_once_value.txtar"))
 		syncPkg, err := importer.Default().Import("sync")
 		if err != nil {
 			t.Fatalf("import sync: %v", err)
@@ -1059,16 +799,8 @@ func Entry(idx uint32) uint32 {
 }
 
 func TestExportedRootRodataVarsNotFolded(t *testing.T) {
-	ar, err := txtar.ParseFile(filepath.Join("testdata", "rodata_exported_vars.txtar"))
-	if err != nil {
-		t.Fatalf("parse testdata/rodata_exported_vars.txtar: %v", err)
-	}
-	files := make(map[string]string, len(ar.Files))
-	for _, f := range ar.Files {
-		files[f.Name] = string(f.Data)
-	}
 	dir := t.TempDir()
-	writeTestFiles(t, dir, files)
+	extractTxtar(t, dir, filepath.Join("testdata", "rodata_exported_vars.txtar"))
 
 	fset := token.NewFileSet()
 	depPkg := typecheckSyntheticPkg(t, fset, "example.com/dep", []string{filepath.Join(dir, "dep/dep.go")}, nil)
@@ -1239,16 +971,8 @@ func TestExportedRootRodataVarsNotFolded(t *testing.T) {
 }
 
 func TestLoadDependencyExportTypesIdentity(t *testing.T) {
-	ar, err := txtar.ParseFile(filepath.Join("testdata", "export_data_identity.txtar"))
-	if err != nil {
-		t.Fatalf("parse testdata/export_data_identity.txtar: %v", err)
-	}
-	files := make(map[string]string, len(ar.Files))
-	for _, f := range ar.Files {
-		files[f.Name] = string(f.Data)
-	}
 	dir := t.TempDir()
-	writeTestFiles(t, dir, files)
+	extractTxtar(t, dir, filepath.Join("testdata", "export_data_identity.txtar"))
 
 	roots, err := LoadGoPackages(filepath.Join(dir, "app"), []string{"."}, nil, nil, "ruraq.dev")
 	if err != nil {
@@ -1322,35 +1046,7 @@ func TestLoadDependencyExportTypesIdentity(t *testing.T) {
 
 func TestLoadGoPackagesMultiRootPrunesNonBPF(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFiles(t, dir, map[string]string{
-		"go.mod": `module example.com/prune
-
-go 1.24
-`,
-		"dep/dep.go": `package dep
-
-func Shared(x uint32) uint32 { return x + 1 }
-`,
-		"nonbpfdep/nonbpfdep.go": `package nonbpfdep
-
-func UnusedHelper(x uint32) uint32 { return x + 2 }
-`,
-		"plain/plain.go": `package plain
-
-import "example.com/prune/nonbpfdep"
-
-const fakeDirective = "//ruraq:export not-a-comment"
-
-func Userspace(x uint32) uint32 { return nonbpfdep.UnusedHelper(x) }
-`,
-		"exportlib/exportlib.go": `package exportlib
-
-import "example.com/prune/dep"
-
-//ruraq:export
-func Compute(x uint32) uint32 { return dep.Shared(x) }
-`,
-	})
+	extractTxtar(t, dir, filepath.Join("testdata", "load_go_packages_prune_non_bpf.txtar"))
 
 	roots, err := LoadGoPackages(dir, []string{"./..."}, nil, nil, "ruraq.dev")
 	if err != nil {
@@ -1494,43 +1190,7 @@ func TestResolveToolchainEnv(t *testing.T) {
 
 func TestDiscoverAndLoadClosurePackages(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFiles(t, dir, map[string]string{
-		"go.mod": `module example.com/twostage
-
-go 1.24
-`,
-		"dep/dep.go": `package dep
-
-import "encoding/binary"
-
-func ReadU32(b []byte) uint32 {
-	if len(b) < 4 {
-		return 0
-	}
-	return binary.LittleEndian.Uint32(b)
-}
-`,
-		"pkga/pkga.go": `package pkga
-
-import "example.com/twostage/dep"
-
-//ruraq:export
-func EvalA(b []byte) uint32 { return dep.ReadU32(b) + 1 }
-`,
-		"pkga/zbpf.go": `package pkga
-
-import "fmt"
-
-func GeneratedStub() string { return fmt.Sprint("generated") }
-`,
-		"pkgb/pkgb.go": `package pkgb
-
-import "example.com/twostage/dep"
-
-//ruraq:export
-func EvalB(b []byte) uint32 { return dep.ReadU32(b) + 2 }
-`,
-	})
+	extractTxtar(t, dir, filepath.Join("testdata", "discover_and_load_closure.txtar"))
 
 	zbpfPath := filepath.Join(dir, "pkga", "zbpf.go")
 	overlay := map[string][]byte{
@@ -1665,34 +1325,7 @@ func EvalB(b []byte) uint32 { return dep.ReadU32(b) + 2 }
 
 func TestStdlibSourceCacheConcurrentHydration(t *testing.T) {
 	gorootSrc := filepath.Join(t.TempDir(), "src")
-	writeTestFiles(t, gorootSrc, map[string]string{
-		"fakecrypto/pure/types.go": `package pure
-
-type State struct {
-	A uint32
-	B uint64
-}
-`,
-		"fakecrypto/pure/pure_amd64.go": `//go:build amd64 && !purego
-
-package pure
-
-func Mix(x uint32) uint32
-`,
-		"fakecrypto/pure/pure_amd64.s": `//go:build amd64 && !purego
-
-TEXT ·Mix(SB),$0
-	RET
-`,
-		"fakecrypto/pure/pure_noasm.go": `//go:build purego || !amd64
-
-package pure
-
-func Mix(x uint32) uint32 {
-	return x ^ 0x55
-}
-`,
-	})
+	extractTxtar(t, gorootSrc, filepath.Join("testdata", "stdlib_source_cache_concurrent.txtar"))
 
 	parentCache := NewPackageCache("ruraq.dev")
 	const workers = 8
@@ -1751,43 +1384,7 @@ func Mix(x uint32) uint32 {
 
 func TestConcurrentMaterializeClosureAndBuildSSA(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFiles(t, dir, map[string]string{
-		"go.mod": `module example.com/parssa
-
-go 1.24
-`,
-		"shared/shared.go": `package shared
-
-import "encoding/binary"
-
-func Sum(b []byte) uint32 {
-	if len(b) < 4 {
-		return 0
-	}
-	return binary.LittleEndian.Uint32(b)
-}
-`,
-		"p1/p1.go": `package p1
-import "example.com/parssa/shared"
-//ruraq:export
-func F1(b []byte) uint32 { return shared.Sum(b) + 1 }
-`,
-		"p2/p2.go": `package p2
-import "example.com/parssa/shared"
-//ruraq:export
-func F2(b []byte) uint32 { return shared.Sum(b) + 2 }
-`,
-		"p3/p3.go": `package p3
-import "example.com/parssa/shared"
-//ruraq:export
-func F3(b []byte) uint32 { return shared.Sum(b) + 3 }
-`,
-		"p4/p4.go": `package p4
-import "example.com/parssa/shared"
-//ruraq:export
-func F4(b []byte) uint32 { return shared.Sum(b) + 4 }
-`,
-	})
+	extractTxtar(t, dir, filepath.Join("testdata", "concurrent_materialize_closure.txtar"))
 
 	cache := NewPackageCache("ruraq.dev")
 	closure, err := cache.LoadClosurePackages(dir, []string{"./p1", "./p2", "./p3", "./p4"}, nil, nil)

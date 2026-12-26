@@ -47,13 +47,7 @@ func TestRunVerifyValidatesArgumentsAndSingleEntryInference(t *testing.T) {
 	}
 
 	// Build a multi-entry ELF and confirm verify without -entry lists available names.
-	dir := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Ingress(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-func Egress(_ *ruraq.XDP) ruraq.Verdict  { return ruraq.Pass }
-`,
-	})
+	dir := buildTxtarModule(t, "main_build.txtar", "verify_multi")
 	obj := filepath.Join(dir, "multi.o")
 	if err := runInDir(dir, []string{"build", "-elf-only", "-o", obj, "."}, &stdout, &stderr); err != nil {
 		t.Fatalf("build multi-entry object: %v\n%s", err, stderr.String())
@@ -170,13 +164,7 @@ func TestBuildInspectVerifyAndExplain(t *testing.T) {
 
 func TestRunBuildWithTracepointAttachDirective(t *testing.T) {
 	const section = "tracepoint/sched/sched_process_exec"
-	dir := buildModule(t, map[string]string{
-		"tp.go": `package app
-import "ruraq.dev"
-//ruraq:section tracepoint/sched/sched_process_exec
-func TraceExec(ctx *ruraq.Tracepoint) {}
-`,
-	})
+	dir := buildTxtarModule(t, "main_build.txtar", "tracepoint_directive")
 	output := filepath.Join(t.TempDir(), "tracepoint.o")
 	var stdout, stderr bytes.Buffer
 	err := runInDir(dir, []string{"build", "-elf-only", "-o=" + output, "."}, &stdout, &stderr)
@@ -262,16 +250,7 @@ func TestRunBuildWithCOREMetadataByDefault(t *testing.T) {
 }
 
 func TestRunBuildUsesPackageAndIgnoresUserspaceMain(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"main.go": `package main
-func main() {}
-func Helper(v uint32) uint32 { return v + 1 }
-`,
-		"filter.go": `package main
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "ignore_main")
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(directory, []string{"build", "-elf-only"}, &stdout, &stderr); err != nil {
 		t.Fatalf("run: %v\nstderr: %s", err, stderr.String())
@@ -280,12 +259,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildOmitsMajorVersionFromDefaultName(t *testing.T) {
-	directory := buildModuleWithPath(t, "example.com/buildapp/v2", map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModuleWithPath(t, "example.com/buildapp/v2", "main_build.txtar", "simple_filter")
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(directory, []string{"build", "-elf-only"}, &stdout, &stderr); err != nil {
 		t.Fatalf("run: %v\nstderr: %s", err, stderr.String())
@@ -294,14 +268,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildCompilesAllPackageEntriesIntoSeparatePrograms(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Firewall(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-func Helper(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Tx }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "multi_entries")
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(directory, []string{"build", "-elf-only"}, &stdout, &stderr); err != nil {
 		t.Fatalf("build all entries: %v\nstderr: %s", err, stderr.String())
@@ -328,18 +295,7 @@ func Helper(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Tx }
 }
 
 func TestRunBuildCompilesOnlyNamedGoFiles(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"entry.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { if helper() == 2 { return ruraq.Pass }; return ruraq.Drop }
-`,
-		"helper.go": `package app
-func helper() uint32 { return 2 }
-`,
-		"broken.go": `package app
-func broken() { doesNotExist() }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "named_files")
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(directory, []string{"build", "-elf-only", "entry.go", "helper.go"}, &stdout, &stderr); err != nil {
 		t.Fatalf("build named source file: %v\nstderr: %s", err, stderr.String())
@@ -348,11 +304,7 @@ func broken() { doesNotExist() }
 }
 
 func TestRunBuildRejectsTestSourceFile(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter_test.go": `package app
-func TestHelper() {}
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "reject_test_file")
 	var stdout, stderr bytes.Buffer
 	err := runInDir(directory, []string{"build", "-elf-only", "filter_test.go"}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "test source file") {
@@ -361,13 +313,7 @@ func TestHelper() {}
 }
 
 func TestRunBuildWritesMultiprogramObjectToOutputDirectory(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Firewall(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "multiprogram_dir")
 	var stdout, stderr bytes.Buffer
 	outputDir := filepath.Join(directory, "objects") + string(filepath.Separator)
 	if err := runInDir(directory, []string{"build", "-elf-only", "-o", outputDir, "."}, &stdout, &stderr); err != nil {
@@ -383,12 +329,7 @@ func Monitor(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildELFOnlyMultiPackageRequiresOutputDir(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "simple_filter")
 	var stdout, stderr bytes.Buffer
 	err := runInDir(directory, []string{"build", "-elf-only", "./..."}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "require an explicit output directory") {
@@ -397,18 +338,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildPackagePatternWritesObjectsAndSkipsPackagesWithoutEntries(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"one/filter.go": `package one
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-`,
-		"two/filter.go": `package two
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-		"empty/doc.go": `package empty
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "pkg_pattern")
 	outputDirectory := filepath.Join(directory, "dist") + string(filepath.Separator)
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(directory, []string{"build", "-elf-only", "-entry=Filter", "-o", outputDirectory, "./..."}, &stdout, &stderr); err != nil {
@@ -422,26 +352,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildLoadsExternalModuleImports(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-import (
-	"ruraq.dev"
-	"example.org/rules/policy"
-)
-func Filter(_ *ruraq.XDP) ruraq.Verdict { if policy.Decision() == 2 { return ruraq.Pass }; return ruraq.Drop }
-`,
-		"rules/go.mod": `module example.org/rules
-
-go 1.27.0
-`,
-		"rules/policy/policy.go": `package policy
-import "example.org/rules/value"
-func Decision() uint32 { return value.Allow }
-`,
-		"rules/value/value.go": `package value
-const Allow uint32 = 2
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "external_imports")
 	appModule := filepath.Join(directory, "go.mod")
 	contents, err := os.ReadFile(appModule)
 	if err != nil {
@@ -460,13 +371,7 @@ const Allow uint32 = 2
 }
 
 func TestRunBuildMatchesBuildTags(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `//go:build ruraq_selected
-package app
-import "ruraq.dev"
-func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "build_tags")
 	output := filepath.Join(directory, "tagged.o")
 	var stdout, stderr bytes.Buffer
 	if err := runInDir(directory, []string{"build", "-tags=ruraq_selected", "-entry=Tagged", "-o=" + output, "."}, &stdout, &stderr); err != nil {
@@ -484,12 +389,7 @@ func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildUsesImportedTypeIdentity(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-type XDP struct{}
-func Fake(_ *XDP) uint32 { return 2 }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "imported_type_identity")
 	var stdout, stderr bytes.Buffer
 	err := runInDir(directory, []string{"build", "-entry=Fake", "."}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "unsupported context type") {
@@ -498,12 +398,7 @@ func Fake(_ *XDP) uint32 { return 2 }
 }
 
 func TestRunBuildReportsInvalidEntrySignatureAtSource(t *testing.T) {
-	directory := buildModuleWithPath(t, "example.org/buildapp", map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Invalid(_ *ruraq.XDP) error { return nil }
-`,
-	})
+	directory := buildTxtarModuleWithPath(t, "example.org/buildapp", "main_build.txtar", "invalid_entry_sig")
 	const want = "# example.org/buildapp\n./filter.go:3:6: XDP entry must be func(*ruraq.XDP) ruraq.Verdict"
 	for _, tc := range []struct {
 		pattern string
@@ -531,12 +426,7 @@ func Invalid(_ *ruraq.XDP) error { return nil }
 }
 
 func TestRunBuildGroupsGoTypeErrorsByPackage(t *testing.T) {
-	directory := buildModuleWithPath(t, "example.org/buildapp", map[string]string{
-		"filter.go": `package app
-var _ = missingOne
-var _ = missingTwo
-`,
-	})
+	directory := buildTxtarModuleWithPath(t, "example.org/buildapp", "main_build.txtar", "type_errors")
 	var stdout, stderr bytes.Buffer
 	err := runInDir(directory, []string{"build", "."}, &stdout, &stderr)
 	const want = "# example.org/buildapp\n./filter.go:2:9: undefined: missingOne\n./filter.go:3:9: undefined: missingTwo"
@@ -549,18 +439,7 @@ var _ = missingTwo
 }
 
 func TestRunBuildLocatesFailureInReachableHelper(t *testing.T) {
-	directory := buildModuleWithPath(t, "example.org/buildapp", map[string]string{
-		"entry.go": `package app
-import "ruraq.dev"
-func Entry(_ *ruraq.Tracepoint) { rejected() }
-`,
-		"helper.go": `package app
-func rejected() int32 {
-	queue := make(chan int32)
-	return <-queue
-}
-`,
-	})
+	directory := buildTxtarModuleWithPath(t, "example.org/buildapp", "main_build.txtar", "helper_failure")
 	var stdout, stderr bytes.Buffer
 	err := runInDir(directory, []string{"build", "-entry=Entry", "."}, &stdout, &stderr)
 	if err == nil {
@@ -579,16 +458,7 @@ func rejected() int32 {
 }
 
 func TestRunBuildRejectsOutputNameCollisions(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"one/tool/filter.go": `package tool
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-`,
-		"two/tool/filter.go": `package tool
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "output_collision")
 	outputDir := filepath.Join(directory, "objects") + string(filepath.Separator)
 	var stdout, stderr bytes.Buffer
 	err := runInDir(directory, []string{"build", "-elf-only", "-entry=Filter", "-o=" + outputDir, "./one/tool", "./two/tool"}, &stdout, &stderr)
@@ -601,12 +471,7 @@ func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
 }
 
 func TestRunBuildFailurePreservesExistingOutput(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "simple_filter")
 	output := filepath.Join(directory, "existing.o")
 	const previous = "existing artifact"
 	if err := os.WriteFile(output, []byte(previous), 0o600); err != nil {
@@ -800,17 +665,7 @@ func TestRunListJSONStreamsGoPackageRecords(t *testing.T) {
 }
 
 func TestListPackagesReportsFilesSelectedByBuildContext(t *testing.T) {
-	directory := buildModule(t, map[string]string{
-		"filter.go": `package app
-import "ruraq.dev"
-func Filter(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
-`,
-		"tagged.go": `//go:build ruraq_selected
-package app
-import "ruraq.dev"
-func Tagged(_ *ruraq.XDP) ruraq.Verdict { return ruraq.Drop }
-`,
-	})
+	directory := buildTxtarModule(t, "main_build.txtar", "list_build_context")
 	packages, err := newCompiler().ListPackages(directory, []string{"."}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -851,6 +706,64 @@ func assertProgramObject(t *testing.T, path, name string, kind ebpf.ProgramType,
 	}
 }
 
+func loadTxtarArchive(tb testing.TB, name string) map[string]string {
+	tb.Helper()
+	ar, err := txtar.ParseFile(filepath.Join("testdata", name))
+	if err != nil {
+		tb.Fatalf("parse testdata/%s: %v", name, err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	return files
+}
+
+func loadTxtarSubtree(tb testing.TB, name, prefix string) map[string]string {
+	tb.Helper()
+	all := loadTxtarArchive(tb, name)
+	files := make(map[string]string)
+	p := prefix + "/"
+	for k, v := range all {
+		if rel, ok := strings.CutPrefix(k, p); ok {
+			files[rel] = v
+		}
+	}
+	if len(files) == 0 {
+		tb.Fatalf("testdata/%s has no entries under %q", name, prefix)
+	}
+	return files
+}
+
+func readTestdataFile(tb testing.TB, name string) string {
+	tb.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		tb.Fatalf("read testdata/%s: %v", name, err)
+	}
+	return string(raw)
+}
+
+func readTxtarFile(tb testing.TB, archive, entry string) string {
+	tb.Helper()
+	files := loadTxtarArchive(tb, archive)
+	data, ok := files[entry]
+	if !ok {
+		tb.Fatalf("testdata/%s missing entry %q", archive, entry)
+	}
+	return data
+}
+
+func buildTxtarModule(t *testing.T, archive, prefix string) string {
+	t.Helper()
+	return buildModule(t, loadTxtarSubtree(t, archive, prefix))
+}
+
+func buildTxtarModuleWithPath(t *testing.T, modulePath, archive, prefix string) string {
+	t.Helper()
+	return buildModuleWithPath(t, modulePath, loadTxtarSubtree(t, archive, prefix))
+}
+
 func buildModule(t *testing.T, files map[string]string) string {
 	t.Helper()
 	return buildModuleWithPath(t, "example.com/buildapp", files)
@@ -863,21 +776,10 @@ func buildModuleWithPath(t *testing.T, modulePath string, files map[string]strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	module := fmt.Sprintf(`module %s
-
-go 1.27.0
-
-require (
-	ruraq.dev v0.0.0
-	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
-	golang.org/x/mod v0.43.0
-	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
-	golang.org/x/tools v0.53.0
-)
-
-replace ruraq.dev => %s
-`, modulePath, filepath.ToSlash(root))
+	module := strings.NewReplacer(
+		"@MODULE_PATH@", modulePath,
+		"@ROOT@", filepath.ToSlash(root),
+	).Replace(readTxtarFile(t, "main_build.txtar", "module/go.mod.tmpl"))
 	if err := os.WriteFile(filepath.Join(directory, "go.mod"), []byte(module), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -901,47 +803,7 @@ replace ruraq.dev => %s
 }
 
 func TestSingleFileBootstrapEndToEnd(t *testing.T) {
-	readmeQuickstart := "package main\n\n/" + "/go:generate go tool ruraq build\n" + `
-import (
-	"context"
-	"log/slog"
-
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
-	"golang.org/x/sys/unix"
-	"ruraq.dev"
-)
-
-func Trace(s *ruraq.SockOps) bool {
-	if s.Operation() == unix.BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
-		slog.Info("tcp established", "port", s.LocalPort())
-	}
-	return true
-}
-
-func main() {
-	var objs BPFObjects
-	if err := LoadBPFObjects(&objs, nil); err != nil {
-		panic(err)
-	}
-	defer objs.Close()
-
-	hook, err := link.AttachCgroup(link.CgroupOptions{
-		Path:    "/sys/fs/cgroup",
-		Attach:  ebpf.AttachCGroupSockOps,
-		Program: objs.Trace,
-	})
-	if err != nil {
-		panic(err)
-	}
-	defer hook.Close()
-
-	handler := slog.Default().Handler()
-	if err := objs.Logs.Copy(context.Background(), handler); err != nil {
-		panic(err)
-	}
-}
-`
+	readmeQuickstart := readTxtarFile(t, "main_build.txtar", "bootstrap_quickstart/main.go")
 
 	t.Run("ruraq_list_build_and_go_build", func(t *testing.T) {
 		dir := buildModule(t, map[string]string{"main.go": readmeQuickstart})
@@ -1000,23 +862,7 @@ func main() {
 	})
 
 	t.Run("unused_import_tolerated_with_userspace_bootstrap_error", func(t *testing.T) {
-		src := `package main
-
-import (
-	"fmt"
-	"ruraq.dev"
-)
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	return ruraq.Pass
-}
-
-func main() {
-	var objs BPFObjects
-	_ = objs
-}
-`
-		dir := buildModule(t, map[string]string{"main.go": src})
+		dir := buildTxtarModule(t, "main_build.txtar", "bootstrap_unused_import")
 		var stdout, stderr bytes.Buffer
 		if err := runInDir(dir, []string{"build"}, &stdout, &stderr); err != nil {
 			t.Fatalf("ruraq build should tolerate unused import alongside userspace bootstrap error: %v\nstderr: %s", err, stderr.String())
@@ -1025,112 +871,25 @@ func main() {
 }
 
 func TestSingleFileBootstrapRejectsInvalidCases(t *testing.T) {
+	fx := loadTxtarSubtree(t, "main_build.txtar", "bootstrap_reject")
 	cases := []struct {
 		name string
-		src  string
 		want string
 	}{
-		{
-			name: "type_error_in_bpf_entry",
-			src: `package main
-
-import "ruraq.dev"
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	_ = undefinedInEntry
-	return ruraq.Pass
-}
-
-func main() {
-	var objs BPFObjects
-	_ = objs
-}
-`,
-			want: "undefinedInEntry",
-		},
-		{
-			name: "type_error_in_bpf_helper",
-			src: `package main
-
-import "ruraq.dev"
-
-func helper() uint32 {
-	return undefinedInHelper
-}
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	if helper() == 0 {
-		return ruraq.Drop
-	}
-	return ruraq.Pass
-}
-
-func main() {
-	var objs BPFObjects
-	_ = objs
-}
-`,
-			want: "undefinedInHelper",
-		},
-		{
-			name: "type_error_in_bpf_package_var",
-			src: `package main
-
-import "ruraq.dev"
-
-var Counts = make(map[uint32]UndefinedValueType, 16)
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	_ = Counts[0]
-	return ruraq.Pass
-}
-
-func main() {
-	var objs BPFObjects
-	_ = objs
-}
-`,
-			want: "UndefinedValueType",
-		},
-		{
-			name: "parse_error_in_main",
-			src: `package main
-
-import "ruraq.dev"
-
-func Filter(_ *ruraq.XDP) ruraq.Verdict {
-	return ruraq.Pass
-}
-
-func main() {
-	if {
-	}
-}
-`,
-			want: "parse source file",
-		},
-		{
-			name: "typo_in_hook_signature_zero_entries",
-			src: `package main
-
-import "ruraq.dev"
-
-func Trace(_ *ruraq.SockOpps) bool {
-	return true
-}
-
-func main() {
-	var objs BPFObjects
-	_ = objs
-}
-`,
-			want: "SockOpps",
-		},
+		{name: "type_error_in_bpf_entry", want: "undefinedInEntry"},
+		{name: "type_error_in_bpf_helper", want: "undefinedInHelper"},
+		{name: "type_error_in_bpf_package_var", want: "UndefinedValueType"},
+		{name: "parse_error_in_main", want: "parse source file"},
+		{name: "typo_in_hook_signature_zero_entries", want: "SockOpps"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := buildModule(t, map[string]string{"main.go": tc.src})
+			src, ok := fx[tc.name+".go"]
+			if !ok {
+				t.Fatalf("missing fixture %s.go", tc.name)
+			}
+			dir := buildModule(t, map[string]string{"main.go": src})
 			var stdout, stderr bytes.Buffer
 			err := runInDir(dir, []string{"build"}, &stdout, &stderr)
 			if err == nil {
@@ -1145,15 +904,9 @@ func main() {
 }
 
 func TestRunBuildExportOnlyLibrary(t *testing.T) {
-	ar, err := txtar.ParseFile(filepath.Join("testdata", "export_library.txtar"))
-	if err != nil {
-		t.Fatalf("parse testdata/export_library.txtar: %v", err)
-	}
-	files := make(map[string]string, len(ar.Files))
-	for _, f := range ar.Files {
-		files[f.Name] = string(f.Data)
-	}
-	dir := buildModule(t, files)
+	dir := buildModule(t, map[string]string{
+		"netlib/lib.go": readTestdataFile(t, "export_library.go"),
+	})
 	pkgDir := filepath.Join(dir, "netlib")
 
 	t.Run("generated_mode_rejected", func(t *testing.T) {

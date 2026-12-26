@@ -1,0 +1,27 @@
+Static init backward slice fixture.
+
+-- dep/dep.go --
+package dep
+
+func impure() uint32
+
+var Table [16]uint32
+var dead uint32
+
+func init() {
+	for i := range Table {
+		Table[i] = uint32(i*3 + 1)
+	}
+	dead = impure()
+}
+-- root/root.go --
+package root
+
+import "example.com/dep"
+
+func Entry(idx uint32) uint32 {
+	if idx >= 16 {
+		return 0
+	}
+	return dep.Table[idx]
+}

@@ -1,0 +1,23 @@
+-- tcx_rejects_invalid_verdict_tx.go --
+package testpkg
+import "ruraq.dev"
+//ruraq:section tcx/ingress
+func BadTCX(tc *ruraq.TC) ruraq.Verdict { return ruraq.Tx }
+-- netkit_rejects_invalid_verdict_aborted.go --
+package testpkg
+import "ruraq.dev"
+//ruraq:section netkit/primary
+func BadNetkit(tc *ruraq.TC) ruraq.Verdict { return ruraq.Aborted }
+-- cgroup_ingress_rejects_raw_int32.go --
+package testpkg
+import "ruraq.dev"
+func BadIngress(c *ruraq.CgroupSKB) int32 { return 2 }
+-- cgroup_egress_rejects_next.go --
+package testpkg
+import "ruraq.dev"
+//ruraq:section cgroup_skb/egress
+func BadEgress(c *ruraq.CgroupSKB) ruraq.Verdict { return ruraq.Next }
+-- socket_filter_rejects_negative_return.go --
+package testpkg
+import "ruraq.dev"
+func BadSockFilt(ctx *ruraq.SocketFilter) int { return -1 }

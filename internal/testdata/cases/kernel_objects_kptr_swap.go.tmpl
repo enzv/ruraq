@@ -1,0 +1,40 @@
+package kptrswap
+
+import (
+ "syscall"
+	"net"
+	"net/netip"
+	"sync/atomic"
+
+	"ruraq.dev"
+)
+
+var Transport atomic.Pointer[net.UDPConn]
+
+func SwapLifecycle(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
+	s1, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	old1 := Transport.Swap(s1)
+	if old1 != nil {
+		old1.Close()
+		return syscall.EIO
+	}
+	s2, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	old2 := Transport.Swap(s2)
+	if old2 == nil {
+		return syscall.EIO
+	}
+	old2.Close()
+	old3 := Transport.Swap(nil)
+	if old3 == nil {
+		return syscall.EIO
+	}
+	old3.Close()
+	return nil
+}

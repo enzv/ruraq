@@ -1,0 +1,37 @@
+Concurrent closure materialization and SSA build fixture.
+
+-- go.mod --
+module example.com/parssa
+
+go 1.24
+-- shared/shared.go --
+package shared
+
+import "encoding/binary"
+
+func Sum(b []byte) uint32 {
+	if len(b) < 4 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(b)
+}
+-- p1/p1.go --
+package p1
+import "example.com/parssa/shared"
+//ruraq:export
+func F1(b []byte) uint32 { return shared.Sum(b) + 1 }
+-- p2/p2.go --
+package p2
+import "example.com/parssa/shared"
+//ruraq:export
+func F2(b []byte) uint32 { return shared.Sum(b) + 2 }
+-- p3/p3.go --
+package p3
+import "example.com/parssa/shared"
+//ruraq:export
+func F3(b []byte) uint32 { return shared.Sum(b) + 3 }
+-- p4/p4.go --
+package p4
+import "example.com/parssa/shared"
+//ruraq:export
+func F4(b []byte) uint32 { return shared.Sum(b) + 4 }

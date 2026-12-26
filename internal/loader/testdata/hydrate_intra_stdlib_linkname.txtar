@@ -1,0 +1,33 @@
+Intra-stdlib go:linkname resolution fixture.
+
+-- fakestd/impl/impl.go --
+package impl
+
+func pureHelper(x uint32) uint32 {
+	return x * 3
+}
+-- runtime/rt.go --
+package runtime
+
+func nanotime() int64 {
+	return 42
+}
+-- syscall/sys.go --
+package syscall
+
+func getpid() int {
+	return 99
+}
+-- fakestd/caller/caller.go --
+package caller
+
+import _ "unsafe"
+
+//go:linkname linkedPure fakestd/impl.pureHelper
+func linkedPure(x uint32) uint32
+
+//go:linkname linkedRuntime runtime.nanotime
+func linkedRuntime() int64
+
+//go:linkname linkedSyscall syscall.getpid
+func linkedSyscall() int

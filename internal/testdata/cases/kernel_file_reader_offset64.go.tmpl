@@ -1,0 +1,24 @@
+package fileoff64
+
+import (
+ "syscall"
+	"encoding/binary"
+
+	"ruraq.dev"
+)
+
+var Results [4]uint64
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckOffset64(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	var buf [8]byte
+	n, err := bprm.ReadAt(buf[:], %d)
+	if err == nil && n == 8 {
+		Results[0] = binary.LittleEndian.Uint64(buf[:])
+		Results[1] = 1
+	}
+	return nil
+}

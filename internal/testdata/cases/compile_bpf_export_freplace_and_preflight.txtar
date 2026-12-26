@@ -1,0 +1,50 @@
+-- base.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:export packet_verdict
+func PacketVerdict(mode int32) int32 {
+	return mode
+}
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	if PacketVerdict(1) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- ext.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section freplace/packet_verdict
+func ReplaceVerdict(mode int32) int32 {
+	return int32(ruraq.Pass)
+}
+-- base_2.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:export
+func EvaluatePayload(mode int32) int32 {
+	return mode
+}
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	if EvaluatePayload(1) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- ext_2.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section freplace/EvaluatePayload
+func ReplacePayload(mode int32) int32 {
+	return int32(ruraq.Pass)
+}

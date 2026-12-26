@@ -1,0 +1,26 @@
+package empty
+
+import (
+	"net"
+	"net/netip"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+func SendEmpty(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), %d)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	defer s.Close()
+	n, err := s.Write(nil)
+	if err != nil {
+		return syscall.EIO
+	}
+	if n != 0 {
+		return syscall.EIO
+	}
+	return nil
+}

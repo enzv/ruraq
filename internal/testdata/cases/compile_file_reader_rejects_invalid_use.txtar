@@ -1,0 +1,205 @@
+-- non_sleepable_lsm.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- wrong_lsm_hook.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/file_open
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- allocate_binary_parameters.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var fake ruraq.BinaryParameters
+	var buf [4]byte
+	_, _ = fake.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- escape_reader_to_global.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"io"
+	"syscall"
+)
+
+var leaked io.ReaderAt
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	leaked = bprm
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- ambiguous_reader_interface_param.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"io"
+	"syscall"
+)
+
+type dummy struct{}
+
+func (d *dummy) ReadAt(p []byte, off int64) (int, error) { return 0, io.EOF }
+func inspect(r io.ReaderAt) int32 {
+	var buf [4]byte
+	_, _ = r.ReadAt(buf[:], 0)
+	return 0
+}
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var d dummy
+	_ = inspect(bprm) + inspect(&d)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- non_gpl_license.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- missing_from_file_btf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- wrong_dynptr_size_btf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- missing_discard_btf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- unbounded_destination_slice.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	var buf [600]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	return nil
+}
+-- escape_reader_to_ringbuf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"io"
+	"syscall"
+)
+
+type ev struct {
+	r io.ReaderAt
+}
+
+var events chan<- ev = make(chan ev, 32768)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	e := ev{r: bprm}
+	select {case events<-e:default:}
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}

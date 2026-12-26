@@ -1,0 +1,26 @@
+Static init aliasing fail-closed fixture.
+
+-- depalias/depalias.go --
+package depalias
+
+func impurePtr(p *[16]uint32)
+
+var Table [16]uint32
+
+func init() {
+	for i := range Table {
+		Table[i] = uint32(i + 1)
+	}
+	impurePtr(&Table)
+}
+-- root/root.go --
+package root
+
+import "example.com/depalias"
+
+func Entry(idx uint32) uint32 {
+	if idx >= 16 {
+		return 0
+	}
+	return depalias.Table[idx]
+}
