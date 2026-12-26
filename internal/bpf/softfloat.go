@@ -261,7 +261,7 @@ func SoftComplexDiv128(ar, ai, br, bi uint64) (uint64, uint64) {
 		return e, f
 	}
 	swapped := uint64(0)
-	if !SoftFloatLe64(bi&f64AbsMask, br&f64AbsMask) {
+	if (bi & f64AbsMask) > (br & f64AbsMask) {
 		swapped = 1
 		br, bi = bi, br
 		ar, ai = ai, ar
@@ -531,14 +531,13 @@ func softFloatMultiply(left, right uint64, exponentBits, fractionBits, bias int)
 	leftSignificand, leftUnbiased := normalizeSoftFloatFinite(leftExponent, leftFraction, fractionBits, bias)
 	rightSignificand, rightUnbiased := normalizeSoftFloatFinite(rightExponent, rightFraction, fractionBits, bias)
 	hi, lo := bits.Mul64(leftSignificand, rightSignificand)
-	topBit := 64 + bits.Len64(hi) - 1
+	leftUnbiased += rightUnbiased - fractionBits*2
+	rightUnbiased = 64 + bits.Len64(hi) - 1
 	if hi == 0 {
-		topBit = bits.Len64(lo) - 1
+		rightUnbiased = bits.Len64(lo) - 1
 	}
-	shift := topBit - fractionBits - 3
-	extended := shiftRightJam128(hi, lo, uint(shift))
-	exponent := leftUnbiased + rightUnbiased + topBit - fractionBits*2
-	return packSoftFloat(sign, exponent, extended, exponentBits, fractionBits, bias)
+	leftSignificand = shiftRightJam128(hi, lo, uint(rightUnbiased-fractionBits-3))
+	return packSoftFloat(sign, leftUnbiased+rightUnbiased, leftSignificand, exponentBits, fractionBits, bias)
 }
 
 func softFloatDivide(left, right uint64, exponentBits, fractionBits, bias int) uint64 {
@@ -574,46 +573,46 @@ func softFloatDivide(left, right uint64, exponentBits, fractionBits, bias int) u
 		return sign
 	}
 
-	numerator, leftUnbiased := normalizeSoftFloatFinite(leftExponent, leftFraction, fractionBits, bias)
-	denominator, rightUnbiased := normalizeSoftFloatFinite(rightExponent, rightFraction, fractionBits, bias)
-	exponent := leftUnbiased - rightUnbiased
-	if numerator < denominator {
-		numerator <<= 1
-		exponent--
+	leftSignificand, leftUnbiased := normalizeSoftFloatFinite(leftExponent, leftFraction, fractionBits, bias)
+	rightSignificand, rightUnbiased := normalizeSoftFloatFinite(rightExponent, rightFraction, fractionBits, bias)
+	leftUnbiased -= rightUnbiased
+	if leftSignificand < rightSignificand {
+		leftSignificand <<= 1
+		leftUnbiased--
 	}
-	remainder := numerator - denominator
+	leftSignificand -= rightSignificand
 	quotient := uint64(1)
 	if fractionBits == softFloat32FractionBits {
-		remainder <<= 26
-		digit := remainder / denominator
-		remainder -= digit * denominator
+		leftSignificand <<= 26
+		digit := leftSignificand / rightSignificand
+		leftSignificand -= digit * rightSignificand
 		quotient = (quotient << 26) | digit
 	} else {
-		remainder <<= 11
-		digit := remainder / denominator
-		remainder -= digit * denominator
+		leftSignificand <<= 11
+		digit := leftSignificand / rightSignificand
+		leftSignificand -= digit * rightSignificand
 		quotient = (quotient << 11) | digit
-		remainder <<= 11
-		digit = remainder / denominator
-		remainder -= digit * denominator
+		leftSignificand <<= 11
+		digit = leftSignificand / rightSignificand
+		leftSignificand -= digit * rightSignificand
 		quotient = (quotient << 11) | digit
-		remainder <<= 11
-		digit = remainder / denominator
-		remainder -= digit * denominator
+		leftSignificand <<= 11
+		digit = leftSignificand / rightSignificand
+		leftSignificand -= digit * rightSignificand
 		quotient = (quotient << 11) | digit
-		remainder <<= 11
-		digit = remainder / denominator
-		remainder -= digit * denominator
+		leftSignificand <<= 11
+		digit = leftSignificand / rightSignificand
+		leftSignificand -= digit * rightSignificand
 		quotient = (quotient << 11) | digit
-		remainder <<= 11
-		digit = remainder / denominator
-		remainder -= digit * denominator
+		leftSignificand <<= 11
+		digit = leftSignificand / rightSignificand
+		leftSignificand -= digit * rightSignificand
 		quotient = (quotient << 11) | digit
 	}
-	if remainder != 0 {
+	if leftSignificand != 0 {
 		quotient |= 1
 	}
-	return packSoftFloat(sign, exponent, quotient, exponentBits, fractionBits, bias)
+	return packSoftFloat(sign, leftUnbiased, quotient, exponentBits, fractionBits, bias)
 }
 
 func normalizeSoftFloatFinite(exponent, fraction uint64, fractionBits, bias int) (uint64, int) {
@@ -743,32 +742,28 @@ func softFloatAdd(left, right uint64, exponentBits, fractionBits, bias int) uint
 		leftUnbiased, rightUnbiased = rightUnbiased, leftUnbiased
 		leftSignificand, rightSignificand = rightSignificand, leftSignificand
 	}
-	exponent := leftUnbiased
-	leftExtended := leftSignificand << 3
-	rightExtended := shiftRightJam(rightSignificand<<3, uint(leftUnbiased-rightUnbiased))
+	leftSignificand <<= 3
+	rightSignificand = shiftRightJam(rightSignificand<<3, uint(leftUnbiased-rightUnbiased))
 
-	var significand uint64
 	if leftSign == rightSign {
-		significand = leftExtended + rightExtended
-		if significand&(hiddenBit<<4) != 0 {
-			significand = shiftRightJam(significand, 1)
-			exponent++
+		leftSignificand += rightSignificand
+		if leftSignificand&(hiddenBit<<4) != 0 {
+			leftSignificand = shiftRightJam(leftSignificand, 1)
+			leftUnbiased++
 		}
 	} else {
-		significand = leftExtended - rightExtended
-		if significand == 0 {
+		leftSignificand -= rightSignificand
+		if leftSignificand == 0 {
 			return 0
 		}
-		topBit := bits.Len64(significand) - 1
-		targetBit := fractionBits + 3
-		if topBit < targetBit {
-			shift := targetBit - topBit
-			significand <<= uint(shift)
-			exponent -= shift
+		rightUnbiased = bits.Len64(leftSignificand) - 1
+		if rightUnbiased < fractionBits+3 {
+			leftSignificand <<= uint(fractionBits + 3 - rightUnbiased)
+			leftUnbiased -= fractionBits + 3 - rightUnbiased
 		}
 	}
 
-	return packSoftFloat(leftSign, exponent, significand, exponentBits, fractionBits, bias)
+	return packSoftFloat(leftSign, leftUnbiased, leftSignificand, exponentBits, fractionBits, bias)
 }
 
 func shiftRightJam(value uint64, distance uint) uint64 {
