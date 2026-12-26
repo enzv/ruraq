@@ -2264,6 +2264,10 @@ func mergePprofFragments(tb testing.TB, frags []string, outPath string) {
 	}
 }
 
+// BenchmarkSweet runs end-to-end build, warm-cache, and vet benchmarks modeled
+// after Go's golang.org/x/benchmarks/sweet suite. By default it benchmarks this
+// repository; set RURAQ_SWEET=1 to include external large-scale targets
+// (cilium and kubernetes) with seeded eBPF packages.
 func BenchmarkSweet(b *testing.B) {
 	repoRoot := findSweetRepoRoot(b)
 	selfTestBin, err := os.Executable()
