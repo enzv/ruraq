@@ -12,12 +12,14 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"ruraq.dev/internal/diag"
 )
 
 const (
-	MaxStackBytes        = 512
-	VMMemBase     uint64 = 0x100000
+	MaxStackBytes         = 512
+	MaxExtendedStackBytes = 2048
+	VMMemBase      uint64 = 0x100000
 
 	s64   uint64 = 1 << 63
 	u64          = ^uint64(0)
@@ -51,9 +53,9 @@ var (
 	TnumUnknown     = Tnum{Mask: u64}
 	botVal          = Val{Class: PtrScalar, UMin: 1, SMin: 1, VCount: 0xff}
 	cc5             = CallConvention{0, []asm.Register{1, 2, 3, 4, 5}, []asm.Register{0, 1, 2, 3, 4, 5}}
-	Current         = Target{
-		binary.LittleEndian,
-		InstructionForms{
+	Current = Target{
+		ByteOrder: binary.LittleEndian,
+		Instructions: InstructionForms{
 			[]asm.ALUOp{0, 16, 32, 48, 144, 128, 64, 80, 96, 112, 192, 160, 176, 208},
 			[]asm.JumpOp{16, 80, 160, 176, 32, 48, 192, 208, 96, 112},
 			[]asm.Size{16, 8, 0, 24},
@@ -61,7 +63,10 @@ var (
 			[]asm.BuiltinFunc{6, 14, 5, 8, 15, 16, 7, 113, 112, 27, 158, 175, 156, 157, 1, 2, 3, 87, 88, 89, 93, 94, 169, 170, 171, 130, 131, 132, 133, 25, 12, 23, 67, 51, 52, 72, 60, 71, 44, 188, 65, 194, 201},
 			true, true, true, true, true, true,
 		},
-		CallConvention{0, []asm.Register{1}, nil}, cc5, cc5,
+		Entry:         CallConvention{0, []asm.Register{1}, nil},
+		Helper:        cc5,
+		Subprogram:    cc5,
+		MaxStackBytes: MaxStackBytes,
 	}
 )
 
@@ -70,6 +75,14 @@ type Target struct {
 	Instructions InstructionForms
 
 	Entry, Helper, Subprogram CallConvention
+
+	MaxStackBytes       int16
+	HasIterNum          bool
+	HasRegPairRet16     bool
+	HasArenaTags        bool
+	HasKsockWQAndSendto bool
+	HasUnwindInsns      bool
+	HasSCEV             bool
 }
 type Profile struct{ HasAtomicBitwise, HasMOVSX, HasBSWAP, HasSignedDivMod, HasGOTOL bool }
 type CallConvention struct {
@@ -123,6 +136,10 @@ type VMMap struct {
 }
 type VMContext struct {
 	MaxSteps, Steps int
+	MaxStackBytes   int16
+	HasRegPairRet16 bool
+	RetHigh         uint64
+	Target          *Target
 	Data, Ctx       []byte
 	Maps            map[string]*VMMap
 	Helper          func(fn asm.BuiltinFunc, r1, r2, r3, r4, r5 uint64) (uint64, bool)
@@ -139,17 +156,19 @@ type vmFr struct {
 	sp     uint64
 }
 type vm struct {
-	st  *VMState
-	cx  *VMContext
-	str bool
-	mw  int
-	nx  uint64
-	si  [8]uint64
-	fr  []vmFr
-	rg  []vmReg
-	ms  map[string][2]uint64
-	hm  map[uint64]*VMMap
-	it  map[uint64]*[2]int32
+	st     *VMState
+	cx     *VMContext
+	str    bool
+	mw     int
+	maxStk int
+	stk    []byte
+	nx     uint64
+	si     [MaxExtendedStackBytes / 64]uint64
+	fr     []vmFr
+	rg     []vmReg
+	ms     map[string][2]uint64
+	hm     map[uint64]*VMMap
+	it     map[uint64]*[2]int32
 }
 
 func sel[T any](c bool, a, b T) T {
@@ -162,6 +181,53 @@ func b16(c bool, v uint16) uint16       { return sel(c, v, 0) }
 func has[T comparable](s []T, v T) bool { return slices.Contains(s, v) }
 func loadSpec(b []byte) (*ebpf.CollectionSpec, error) {
 	return ebpf.LoadCollectionSpecFromReader(bytes.NewReader(b))
+}
+
+func hasArenaTag(spec *btf.Spec) bool {
+	for t, err := range spec.All() {
+		if err != nil {
+			break
+		}
+		if tt, ok := t.(*btf.TypeTag); ok && (tt.Value == "arena" || tt.Value == "__arena" || tt.Value == "bpf_arena") {
+			return true
+		}
+	}
+	return false
+}
+
+// TargetForBTF derives a Target from kernel BTF capabilities, starting from
+// Current (portable 512-byte stack) and enabling features detected in spec.
+func TargetForBTF(spec *btf.Spec) Target {
+	t := Current
+	if spec == nil {
+		return t
+	}
+	hasName := func(name string) bool {
+		_, err := spec.AnyTypeByName(name)
+		return err == nil
+	}
+	t.HasIterNum = hasName("bpf_iter_num_new") && hasName("bpf_iter_num_next") && hasName("bpf_iter_num_destroy")
+	t.HasKsockWQAndSendto = hasName("bpf_ksock_sendto")
+	t.HasArenaTags = hasName("bpf_arena_alloc_pages") && hasArenaTag(spec)
+	if t.HasKsockWQAndSendto {
+		t.HasRegPairRet16 = true
+		t.HasUnwindInsns = true
+		t.HasSCEV = true
+		t.MaxStackBytes = MaxExtendedStackBytes
+	}
+	if hasName("bpf_reg_pair_ret16") {
+		t.HasRegPairRet16 = true
+	}
+	if hasName("bpf_unwind") || hasName("bpf_prog_unwind") {
+		t.HasUnwindInsns = true
+	}
+	if hasName("bpf_verifier_scev") || hasName("bpf_scev") {
+		t.HasSCEV = true
+	}
+	if hasName("bpf_stack_2048") || hasName("bpf_max_stack_2048") {
+		t.MaxStackBytes = MaxExtendedStackBytes
+	}
+	return t
 }
 func ForKernel(maj, min int) Profile {
 	g := maj > 6 || maj == 6 && min >= 6
@@ -664,10 +730,11 @@ func (e *vm) res(base uint64, off int16, sz int, wr, atom bool) ([]byte, error) 
 		return e.st.ResolveAddr(base, off, sz)
 	}
 	a := int64(base) + int64(off)
-	if a < 0 || (atom || a+int64(sz) <= MaxStackBytes) && sz > 1 && a%int64(sz) != 0 {
+	stkLim := int64(e.maxStk)
+	if a < 0 || (atom || a+int64(sz) <= stkLim) && sz > 1 && a%int64(sz) != 0 {
 		return nil, eVM
 	}
-	if a+int64(sz) <= MaxStackBytes {
+	if a+int64(sz) <= stkLim {
 		for i := int(a); i < int(a)+sz; i++ {
 			b := uint64(1) << uint(i&63)
 			if wr {
@@ -679,7 +746,7 @@ func (e *vm) res(base uint64, off int16, sz int, wr, atom bool) ([]byte, error) 
 		if wr {
 			e.mw = min(e.mw, int(a))
 		}
-		return e.st.Stack[a : a+int64(sz)], nil
+		return e.stk[a : a+int64(sz)], nil
 	}
 	for i := range e.rg {
 		if r, u := &e.rg[i], uint64(a); u >= r.b && u+uint64(sz) <= r.b+uint64(len(r.d)) && (!wr || !r.ro) && (!r.al || sz <= 1 || (u-r.b)%uint64(sz) == 0) {
@@ -694,7 +761,7 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 		p := r[1]
 		switch in.Reference() {
 		case "bpf_iter_num_new":
-			if _, err := e.res(p, 0, 8, true, false); err != nil || p+8 > MaxStackBytes {
+			if _, err := e.res(p, 0, 8, true, false); err != nil || p+8 > uint64(e.maxStk) {
 				return 0, eVM
 			}
 			if s, en := int32(r[2]), int32(r[3]); s > en || int64(en)-int64(s) > 8<<20 {
@@ -704,7 +771,7 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 			e.it[p] = &[2]int32{int32(r[2]), int32(r[3])}
 		case "bpf_iter_num_next":
 			if it := e.it[p]; it != nil && it[0] < it[1] {
-				WriteLE(e.st.Stack[p:p+4], uint64(uint32(it[0])))
+				WriteLE(e.stk[p:p+4], uint64(uint32(it[0])))
 				it[0]++
 				return p, nil
 			}
@@ -904,7 +971,7 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 				}
 				f := e.fr[len(e.fr)-1]
 				e.fr = e.fr[:len(e.fr)-1]
-				for i := range min(int(r[10]), MaxStackBytes) {
+				for i := range min(int(r[10]), e.maxStk) {
 					e.si[i>>6] &^= 1 << uint(i&63)
 				}
 				r[6], r[7], r[8], r[9], r[10], e.mw, pc = f.sv[0], f.sv[1], f.sv[2], f.sv[3], f.sp, f.mw, f.pc
@@ -949,7 +1016,7 @@ func Interpret(ins asm.Instructions, st *VMState, lim int) error {
 	if st == nil {
 		return eVM
 	}
-	return (&vm{st: st, mw: MaxStackBytes}).exec(ins, sel(lim > 0, lim, 10000))
+	return (&vm{st: st, mw: MaxStackBytes, maxStk: MaxStackBytes, stk: st.Stack[:]}).exec(ins, sel(lim > 0, lim, 10000))
 }
 func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 	sp, err := loadSpec(elf)
@@ -966,8 +1033,19 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 	if ctx.Maps == nil {
 		ctx.Maps = map[string]*VMMap{}
 	}
-	st := &VMState{Regs: [11]uint64{10: MaxStackBytes}}
-	e := vm{st: st, cx: ctx, str: true, mw: MaxStackBytes, nx: VMMemBase, ms: map[string][2]uint64{}, hm: map[uint64]*VMMap{}, it: map[uint64]*[2]int32{}}
+	maxStk := MaxStackBytes
+	if ctx.Target != nil && ctx.Target.MaxStackBytes > 0 {
+		maxStk = int(ctx.Target.MaxStackBytes)
+	}
+	if ctx.MaxStackBytes > 0 {
+		maxStk = int(ctx.MaxStackBytes)
+	}
+	if maxStk > MaxExtendedStackBytes {
+		return 0, eVM
+	}
+	retPair16 := ctx.HasRegPairRet16 || (ctx.Target != nil && ctx.Target.HasRegPairRet16)
+	st := &VMState{Regs: [11]uint64{10: uint64(maxStk)}}
+	e := vm{st: st, cx: ctx, str: true, mw: maxStk, maxStk: maxStk, stk: make([]byte, maxStk), nx: VMMemBase, ms: map[string][2]uint64{}, hm: map[uint64]*VMMap{}, it: map[uint64]*[2]int32{}}
 	cb, xdp := ctx.Ctx, p.Type == ebpf.XDP
 	if cb == nil {
 		cb = make([]byte, sel(xdp, 24, 256))
@@ -1019,5 +1097,10 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 	}
 	err = e.exec(p.Instructions, sel(ctx.MaxSteps > 0, ctx.MaxSteps, 100000))
 	ctx.Steps = st.Steps
+	if retPair16 {
+		ctx.RetHigh = st.Regs[asm.R2]
+	} else {
+		ctx.RetHigh = 0
+	}
 	return st.Regs[0], err
 }

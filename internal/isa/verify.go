@@ -69,10 +69,10 @@ const (
 	StackBytePtr
 )
 
-// packedStackState stores 2-bit StackByteState entries for all MaxStackBytes
-// (512) stack bytes in 16 uint64 words (128 bytes total):
+// packedStackState stores 2-bit StackByteState entries for up to
+// MaxExtendedStackBytes (2048) stack bytes in 64 uint64 words:
 // 00=Uninit, 01=Zero, 10=Scalar, 11=Ptr.
-type packedStackState [MaxStackBytes / 32]uint64
+type packedStackState [MaxExtendedStackBytes / 32]uint64
 
 const (
 	packedStackLowMask  uint64 = 0x5555555555555555
@@ -89,7 +89,7 @@ func (s *packedStackState) set(idx int, st StackByteState) {
 }
 
 func (s *packedStackState) setRange(start, sz int, st StackByteState) {
-	end := min(start+sz, MaxStackBytes)
+	end := min(start+sz, MaxExtendedStackBytes)
 	for i := max(start, 0); i < end; i++ {
 		s.set(i, st)
 	}
@@ -99,8 +99,12 @@ func (s *packedStackState) setRange(start, sz int, st StackByteState) {
 // (Uninit < Zero < Scalar < Ptr, i.e., per-lane 2-bit max) and reports
 // whether s changed.
 func (s *packedStackState) joinWith(other *packedStackState) bool {
+	return s.joinWithLimit(other, len(s))
+}
+
+func (s *packedStackState) joinWithLimit(other *packedStackState, words int) bool {
 	var changed bool
-	for i := range s {
+	for i := range min(words, len(s)) {
 		a, b := s[i], other[i]
 		if a == b {
 			continue
@@ -170,19 +174,19 @@ func (k KnownBits) RSh(shift uint) KnownBits {
 	return kbFromTnum(k.tnum().Rsh(uint8(shift)))
 }
 
-// StackLiveMask represents byte-level liveness of the 512-byte BPF stack frame
-// with zero heap allocation. The zero value means no stack byte is live.
-type StackLiveMask [MaxStackBytes / 64]uint64
+// StackLiveMask represents byte-level liveness of up to a 2048-byte BPF stack
+// frame with zero heap allocation. The zero value means no stack byte is live.
+type StackLiveMask [MaxExtendedStackBytes / 64]uint64
 
 func stackByteIndex(off int16) (int, bool) {
-	idx := MaxStackBytes + int(off)
-	return idx, idx >= 0 && idx < MaxStackBytes
+	idx := MaxExtendedStackBytes + int(off)
+	return idx, idx >= 0 && idx < MaxExtendedStackBytes
 }
 
 // SetRange marks [off, off+size) as live.
 func (m *StackLiveMask) SetRange(off int16, size int) {
 	if start, ok := stackByteIndex(off); ok && size > 0 {
-		for i := start; i < min(start+size, MaxStackBytes); i++ {
+		for i := start; i < min(start+size, MaxExtendedStackBytes); i++ {
 			m[i/64] |= 1 << uint(i%64)
 		}
 	}
@@ -191,7 +195,7 @@ func (m *StackLiveMask) SetRange(off int16, size int) {
 // ClearRange marks [off, off+size) as dead.
 func (m *StackLiveMask) ClearRange(off int16, size int) {
 	if start, ok := stackByteIndex(off); ok && size > 0 {
-		for i := start; i < min(start+size, MaxStackBytes); i++ {
+		for i := start; i < min(start+size, MaxExtendedStackBytes); i++ {
 			m[i/64] &^= 1 << uint(i%64)
 		}
 	}
@@ -203,7 +207,7 @@ func (m *StackLiveMask) AnyInRange(off int16, size int) bool {
 	if !ok || size <= 0 {
 		return true
 	}
-	for i := start; i < min(start+size, MaxStackBytes); i++ {
+	for i := start; i < min(start+size, MaxExtendedStackBytes); i++ {
 		if m[i/64]&(1<<uint(i%64)) != 0 {
 			return true
 		}
@@ -375,6 +379,25 @@ type InsnAttr struct {
 	PacketValidatedBytes int32
 }
 
+type iterSlotMask [MaxExtendedStackBytes / 8 / 64]uint64
+
+func (m iterSlotMask) isEmpty() bool { return m == (iterSlotMask{}) }
+
+func (m iterSlotMask) has(slot int) bool { return m[slot>>6]&(uint64(1)<<uint(slot&63)) != 0 }
+
+func (m *iterSlotMask) set(slot int) { m[slot>>6] |= uint64(1) << uint(slot&63) }
+
+func (m *iterSlotMask) clear(slot int) { m[slot>>6] &^= uint64(1) << uint(slot&63) }
+
+func (m iterSlotMask) overlaps(other iterSlotMask) bool {
+	for i := range m {
+		if m[i]&other[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 type verifierWorkspace struct {
 	succs        [][2]int
 	succCount    []uint8
@@ -382,7 +405,7 @@ type verifierWorkspace struct {
 	cfgQueue     []int
 	vals         [][11]Val
 	stacks       []packedStackState
-	iterSlots    []uint64
+	iterSlots    []iterSlotMask
 	visited      []bool
 	visitCount   []uint8
 	inQueue      []bool
@@ -435,9 +458,34 @@ func growSlice[T any](s []T, n int) []T {
 	return s[:n]
 }
 
+// VerifyOptions configures target-dependent verifier limits and ABI rules.
+// Zero values fall back to portable defaults (MaxStackBytes=512, HasRegPairRet16=false).
+type VerifyOptions struct {
+	MaxStackBytes   int16
+	HasRegPairRet16 bool
+}
+
+// VerifyOptionsForTarget derives VerifyOptions from target.
+func VerifyOptionsForTarget(target Target) VerifyOptions {
+	maxStack := target.MaxStackBytes
+	if maxStack <= 0 {
+		maxStack = MaxStackBytes
+	}
+	return VerifyOptions{
+		MaxStackBytes:   maxStack,
+		HasRegPairRet16: target.HasRegPairRet16,
+	}
+}
+
 // VerifyEmitted runs abstract verification over an entry program instruction stream.
 func VerifyEmitted(insns asm.Instructions, frameUsed int16) error {
 	_, err := AnalyzeAndVerify(insns, frameUsed, true)
+	return err
+}
+
+// VerifyEmittedForTarget runs abstract verification under target's capabilities.
+func VerifyEmittedForTarget(insns asm.Instructions, frameUsed int16, target Target) error {
+	_, err := AnalyzeAndVerifyWithOptions(insns, frameUsed, InitialVerifyRegs(true), VerifyOptionsForTarget(target))
 	return err
 }
 
@@ -470,8 +518,20 @@ func AnalyzeAndVerify(insns asm.Instructions, frameUsed int16, entry bool) ([]In
 
 // AnalyzeAndVerifyWithInit runs AnalyzeAndVerify starting from initRegs at PC 0.
 func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs [11]RegAttr) ([]InsnAttr, error) {
-	if frameUsed > MaxStackBytes {
-		return nil, diag.Errorf("pre-emit: stack frame %d exceeds %d bytes", frameUsed, MaxStackBytes)
+	return AnalyzeAndVerifyWithOptions(insns, frameUsed, initRegs, VerifyOptionsForTarget(Current))
+}
+
+// AnalyzeAndVerifyWithOptions runs AnalyzeAndVerifyWithInit under target opts.
+func AnalyzeAndVerifyWithOptions(insns asm.Instructions, frameUsed int16, initRegs [11]RegAttr, opts VerifyOptions) ([]InsnAttr, error) {
+	maxStack := int(opts.MaxStackBytes)
+	if maxStack <= 0 {
+		maxStack = MaxStackBytes
+	}
+	if maxStack > MaxExtendedStackBytes {
+		return nil, diag.Errorf("pre-emit: configured max stack %d exceeds %d bytes", maxStack, MaxExtendedStackBytes)
+	}
+	if int(frameUsed) > maxStack {
+		return nil, diag.Errorf("pre-emit: stack frame %d exceeds %d bytes", frameUsed, maxStack)
 	}
 	n := len(insns)
 	if n == 0 {
@@ -542,9 +602,9 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 			}
 		}
 	}
-	for i := range n {
+	for i, inst := range insns {
 		if !cfgReachable[i] {
-			return nil, diag.Errorf("pre-emit: unreachable insn %d (%v)", i, insns[i])
+			return nil, diag.Errorf("pre-emit: unreachable insn %d (%v)", i, inst)
 		}
 	}
 
@@ -586,7 +646,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 		nextPkt := attrs[pc].PacketValidatedBytes
 		nextIter := iterSlots[pc]
 		inst := insns[pc]
-		if err := stepVerifyInsn(pc, inst, &nextRegs, &nextStack, &nextPkt, &nextIter); err != nil {
+		if err := stepVerifyInsn(pc, inst, &nextRegs, &nextStack, &nextPkt, &nextIter, maxStack, opts.HasRegPairRet16); err != nil {
 			return nil, err
 		}
 
@@ -642,7 +702,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 					changed = true
 				}
 			}
-			if stacks[target].joinWith(&nextStack) {
+			if stacks[target].joinWithLimit(&nextStack, (maxStack+31)/32) {
 				changed = true
 			}
 			if edgePkt < attrs[target].PacketValidatedBytes {
@@ -671,7 +731,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 			if src.Class == PtrStack && src.Flags&FlagOffsetKnown != 0 {
 				sz := int(Current.Instructions.Effect(inst).MemSize)
 				off := src.Off + int32(inst.Offset)
-				base := MaxStackBytes + int(off)
+				base := maxStack + int(off)
 				for i := range sz {
 					if stacks[pc].get(base+i) == StackByteUninit {
 						return nil, diag.Errorf("pre-emit: insn %d (%v) reads uninitialized stack byte at offset %d", pc, inst, int(off)+i)
@@ -682,9 +742,12 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	}
 
 	// Backward register liveness, 32-bit high-half demand, and stack liveness.
-	subExitMask := uint16(0)
+	exitMask := uint16(0)
 	if initRegs[asm.R6].Initialized {
-		subExitMask = RegMaskBit(asm.R6) | RegMaskBit(asm.R7) | RegMaskBit(asm.R8) | RegMaskBit(asm.R9)
+		exitMask = RegMaskBit(asm.R6) | RegMaskBit(asm.R7) | RegMaskBit(asm.R8) | RegMaskBit(asm.R9)
+	}
+	if opts.HasRegPairRet16 {
+		exitMask |= RegMaskBit(asm.R2)
 	}
 	liveIn, liveOut := ws.liveIn, ws.liveOut
 	needIn, needOut := ws.needHighIn, ws.needHighOut
@@ -711,9 +774,9 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 			default:
 				readsHigh = rm
 			}
-			if subExitMask != 0 && eff.IsExit {
-				rm |= subExitMask
-				readsHigh |= subExitMask
+			if exitMask != 0 && eff.IsExit {
+				rm |= exitMask
+				readsHigh |= exitMask
 			}
 			wm := InsnWriteMask(inst)
 			in := rm | (out &^ wm)
@@ -760,7 +823,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 				if inst.Dst == asm.R10 {
 					in.ClearRange(inst.Offset, int(eff.MemSize))
 				} else if dst.Class == PtrStack && dst.Flags&FlagOffsetKnown != 0 {
-					if off := dst.Off + int32(inst.Offset); off >= -MaxStackBytes && off < 0 {
+					if off := dst.Off + int32(inst.Offset); off >= -int32(maxStack) && off < 0 {
 						in.ClearRange(int16(off), int(eff.MemSize))
 					}
 				}
@@ -770,7 +833,7 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 				if srcReg == asm.R10 {
 					in.SetRange(inst.Offset, int(eff.MemSize))
 				} else if src.Class == PtrStack {
-					if off := src.Off + int32(inst.Offset); src.Flags&FlagOffsetKnown != 0 && off >= -MaxStackBytes && off < 0 {
+					if off := src.Off + int32(inst.Offset); src.Flags&FlagOffsetKnown != 0 && off >= -int32(maxStack) && off < 0 {
 						in.SetRange(int16(off), int(eff.MemSize))
 					} else {
 						in.SetAll()
@@ -791,49 +854,49 @@ func AnalyzeAndVerifyWithInit(insns asm.Instructions, frameUsed int16, initRegs 
 	return attrs, nil
 }
 
-func iterNumSlotBit(off int32) (uint64, bool) {
-	if off < -MaxStackBytes || off > -8 || off%8 != 0 {
+func iterNumSlotIndex(off int32, maxStack int) (int, bool) {
+	if off < -int32(maxStack) || off > -8 || off%8 != 0 {
 		return 0, false
 	}
-	return uint64(1) << uint((-off-8)/8), true
+	return int((-off - 8) / 8), true
 }
 
-func iterNumOverlapMask(off, sz int32) uint64 {
-	if sz <= 0 || off < -MaxStackBytes || off+sz > 0 {
-		return 0
+func iterNumOverlapMask(off, sz int32, maxStack int) iterSlotMask {
+	var mask iterSlotMask
+	if sz <= 0 || off < -int32(maxStack) || off+sz > 0 {
+		return mask
 	}
-	var mask uint64
 	for s := (-off - sz) / 8; s <= (-off-1)/8; s++ {
-		mask |= uint64(1) << uint(s)
+		mask.set(int(s))
 	}
 	return mask
 }
 
-func checkIterNumArg(pc int, inst asm.Instruction, arg Val, op string) (uint64, error) {
+func checkIterNumArg(pc int, inst asm.Instruction, arg Val, op string, maxStack int) (int, error) {
 	if arg.Class != PtrStack || arg.Flags&FlagOffsetKnown == 0 {
 		return 0, diag.Errorf("pre-emit: insn %d (%v) passes non-stack pointer to %s", pc, inst, op)
 	}
-	bit, ok := iterNumSlotBit(arg.Off)
+	slot, ok := iterNumSlotIndex(arg.Off, maxStack)
 	if !ok {
 		return 0, diag.Errorf("pre-emit: insn %d (%v) passes invalid or unaligned bpf_iter_num stack slot %d", pc, inst, arg.Off)
 	}
-	return bit, nil
+	return slot, nil
 }
 
-func checkStackAccess(pc int, inst asm.Instruction, off, sz int32, iterSlots uint64, write bool) error {
-	if off < -MaxStackBytes || off+sz > 0 {
+func checkStackAccess(pc int, inst asm.Instruction, off, sz int32, iterSlots iterSlotMask, maxStack int, write bool) error {
+	if off < -int32(maxStack) || off+sz > 0 {
 		return diag.Errorf("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
 	}
 	if sz > 1 && off%sz != 0 {
 		return diag.Errorf("pre-emit: insn %d (%v) misaligned stack %s off %d size %d", pc, inst, sel(write, "store", "load"), off, sz)
 	}
-	if iterSlots != 0 && (iterSlots&iterNumOverlapMask(off, sz)) != 0 {
+	if !iterSlots.isEmpty() && iterSlots.overlaps(iterNumOverlapMask(off, sz, maxStack)) {
 		return diag.Errorf("pre-emit: insn %d (%v) %s active bpf_iter_num slot at stack offset %d", pc, inst, sel(write, "overwrites", "accesses"), off)
 	}
 	return nil
 }
 
-func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedStackState, pktBytes *int32, iterSlots *uint64) error {
+func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedStackState, pktBytes *int32, iterSlots *iterSlotMask, maxStack int, hasRegPairRet16 bool) error {
 	op := inst.OpCode
 	class := op.Class()
 	eff := Current.Instructions.Effect(inst)
@@ -948,10 +1011,10 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 		src := regs[inst.Src]
 		if src.Class == PtrStack && src.Flags&FlagOffsetKnown != 0 {
 			off := src.Off + int32(inst.Offset)
-			if err := checkStackAccess(pc, inst, off, sz, *iterSlots, false); err != nil {
+			if err := checkStackAccess(pc, inst, off, sz, *iterSlots, maxStack, false); err != nil {
 				return err
 			}
-			base := MaxStackBytes + int(off)
+			base := maxStack + int(off)
 			isPtr, allZero := sz == 8, true
 			for i := range int(sz) {
 				st := stack.get(base + i)
@@ -1000,7 +1063,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 		}
 		if dst.Class == PtrStack && dst.Flags&FlagOffsetKnown != 0 {
 			off := dst.Off + int32(inst.Offset)
-			if err := checkStackAccess(pc, inst, off, sz, *iterSlots, true); err != nil {
+			if err := checkStackAccess(pc, inst, off, sz, *iterSlots, maxStack, true); err != nil {
 				return err
 			}
 			byteState := StackByteScalar
@@ -1014,7 +1077,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 					byteState = StackBytePtr
 				}
 			}
-			stack.setRange(MaxStackBytes+int(off), int(sz), byteState)
+			stack.setRange(maxStack+int(off), int(sz), byteState)
 		}
 		if eff.WritesSrc {
 			regs[inst.Src] = ValUnknownScalar()
@@ -1029,29 +1092,29 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 			if inst.IsKfuncCall() {
 				switch ref := inst.Reference(); ref {
 				case "bpf_iter_num_new":
-					bit, err := checkIterNumArg(pc, inst, regs[asm.R1], ref)
+					slot, err := checkIterNumArg(pc, inst, regs[asm.R1], ref, maxStack)
 					if err != nil {
 						return err
 					}
 					if regs[asm.R2].Class == PtrUninit || regs[asm.R3].Class == PtrUninit {
 						return diag.Errorf("pre-emit: insn %d (%v) calls bpf_iter_num_new with uninitialized start or end register", pc, inst)
 					}
-					if (*iterSlots & bit) != 0 {
+					if iterSlots.has(slot) {
 						return diag.Errorf("pre-emit: insn %d (%v) re-initializes active bpf_iter_num slot at stack offset %d", pc, inst, regs[asm.R1].Off)
 					}
-					*iterSlots |= bit
-					stack.setRange(MaxStackBytes+int(regs[asm.R1].Off), 8, StackByteScalar)
+					iterSlots.set(slot)
+					stack.setRange(maxStack+int(regs[asm.R1].Off), 8, StackByteScalar)
 					for r := asm.R1; r <= asm.R5; r++ {
 						regs[r] = Val{}
 					}
 					regs[asm.R0] = ValUnknownScalar()
 					return nil
 				case "bpf_iter_num_next":
-					bit, err := checkIterNumArg(pc, inst, regs[asm.R1], ref)
+					slot, err := checkIterNumArg(pc, inst, regs[asm.R1], ref, maxStack)
 					if err != nil {
 						return err
 					}
-					if (*iterSlots & bit) == 0 {
+					if !iterSlots.has(slot) {
 						return diag.Errorf("pre-emit: insn %d (%v) advances uninitialized bpf_iter_num slot at stack offset %d", pc, inst, regs[asm.R1].Off)
 					}
 					for r := asm.R1; r <= asm.R5; r++ {
@@ -1062,15 +1125,15 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 					regs[asm.R0] = v
 					return nil
 				case "bpf_iter_num_destroy":
-					bit, err := checkIterNumArg(pc, inst, regs[asm.R1], ref)
+					slot, err := checkIterNumArg(pc, inst, regs[asm.R1], ref, maxStack)
 					if err != nil {
 						return err
 					}
-					if (*iterSlots & bit) == 0 {
+					if !iterSlots.has(slot) {
 						return diag.Errorf("pre-emit: insn %d (%v) destroys uninitialized bpf_iter_num slot at stack offset %d", pc, inst, regs[asm.R1].Off)
 					}
-					*iterSlots &^= bit
-					stack.setRange(MaxStackBytes+int(regs[asm.R1].Off), 8, StackByteScalar)
+					iterSlots.clear(slot)
+					stack.setRange(maxStack+int(regs[asm.R1].Off), 8, StackByteScalar)
 					for r := asm.R0; r <= asm.R5; r++ {
 						regs[r] = Val{}
 					}
@@ -1081,11 +1144,11 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 				if arg := regs[r]; arg.Class == PtrStack || arg.Class == PtrUnknown {
 					start := 0
 					if arg.Class == PtrStack && arg.Flags&FlagOffsetKnown != 0 {
-						if pos := MaxStackBytes + int(arg.Off); pos >= 0 && pos < MaxStackBytes {
+						if pos := maxStack + int(arg.Off); pos >= 0 && pos < maxStack {
 							start = pos
 						}
 					}
-					for i := start; i < MaxStackBytes; i++ {
+					for i := start; i < maxStack; i++ {
 						if st := stack.get(i); st == StackByteUninit || st == StackByteZero {
 							stack.set(i, StackByteScalar)
 						}
@@ -1112,15 +1175,21 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 				v := ValPtr(PtrUnknown, 0, 0, 0)
 				v.Align = 1
 				regs[asm.R0] = v
+				if hasRegPairRet16 {
+					regs[asm.R2] = v
+				}
 			}
 			return nil
 		}
 		if eff.IsExit {
-			if *iterSlots != 0 {
+			if !iterSlots.isEmpty() {
 				return diag.Errorf("pre-emit: insn %d (%v) exits with unreleased bpf_iter_num slot", pc, inst)
 			}
 			if regs[asm.R0].Class == PtrUninit {
 				return diag.Errorf("pre-emit: insn %d (%v) exits with uninitialized R0", pc, inst)
+			}
+			if hasRegPairRet16 && regs[asm.R2].Class == PtrUninit {
+				return diag.Errorf("pre-emit: insn %d (%v) exits with uninitialized R2 for 16-byte return pair", pc, inst)
 			}
 		}
 	}

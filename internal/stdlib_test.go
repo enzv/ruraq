@@ -24,6 +24,7 @@ import (
 
 	"ruraq.dev"
 	"ruraq.dev/internal"
+	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/loader"
 	fixtures "ruraq.dev/internal/testdata"
 )
@@ -1028,4 +1029,348 @@ func TestStdlibAuditContractDiscovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+type diffOracleCase struct {
+	name    string
+	entry   string
+	pktSize int
+	fn      func(*ruraq.XDP) ruraq.Verdict
+	usesMap bool
+}
+
+var (
+	diffOracleCases = []diffOracleCase{
+		{name: "int32_arith_bitwise", entry: "OracleInt32ArithBitwise", pktSize: 28, fn: fixtures.OracleInt32ArithBitwise},
+		{name: "int64_arith_bitwise", entry: "OracleInt64ArithBitwise", pktSize: 48, fn: fixtures.OracleInt64ArithBitwise},
+		{name: "float32_ieee754", entry: "OracleFloat32Ops", pktSize: 24, fn: fixtures.OracleFloat32Ops},
+		{name: "float64_ieee754", entry: "OracleFloat64Ops", pktSize: 48, fn: fixtures.OracleFloat64Ops},
+		{name: "complex64_128", entry: "OracleComplexOps", pktSize: 64, fn: fixtures.OracleComplexOps},
+		{name: "xdp_packet_mutate", entry: "OracleXDPPacketMutate", pktSize: 32, fn: fixtures.OracleXDPPacketMutate},
+		{name: "strings_and_slices", entry: "OracleStringsAndSlices", pktSize: 32, fn: fixtures.OracleStringsAndSlices},
+		{name: "structs", entry: "OracleStructs", pktSize: 24, fn: fixtures.OracleStructs},
+		{name: "simulated_bpf_maps", entry: "OracleSimulatedBPFMaps", pktSize: 32, fn: fixtures.OracleSimulatedBPFMaps, usesMap: true},
+	}
+
+	diffOracleELFCache sync.Map // map[string]*oracleCompileEntry
+	diffOracleMapsMu   sync.Mutex
+)
+
+type oracleCompileEntry struct {
+	done chan struct{}
+	obj  []byte
+	err  error
+}
+
+func compileOracleELF(t testing.TB, entry string) []byte {
+	t.Helper()
+	if existing, ok := diffOracleELFCache.Load(entry); ok {
+		ce := existing.(*oracleCompileEntry)
+		<-ce.done
+		if ce.err != nil {
+			t.Fatalf("CompileTestObject(testdata/oracle.go, %s): %v", entry, ce.err)
+		}
+		return ce.obj
+	}
+	ce := &oracleCompileEntry{done: make(chan struct{})}
+	if actual, loaded := diffOracleELFCache.LoadOrStore(entry, ce); loaded {
+		existing := actual.(*oracleCompileEntry)
+		<-existing.done
+		if existing.err != nil {
+			t.Fatalf("CompileTestObject(testdata/oracle.go, %s): %v", entry, existing.err)
+		}
+		return existing.obj
+	}
+	ce.obj, ce.err = internal.CompileTestObject("testdata/oracle.go", entry, ebpf.XDP, &internal.Options{License: "GPL"})
+	close(ce.done)
+	if ce.err != nil {
+		t.Fatalf("CompileTestObject(testdata/oracle.go, %s): %v", entry, ce.err)
+	}
+	return ce.obj
+}
+
+func canonicalizeOracleNaN(entry string, b []byte) []byte {
+	out := bytes.Clone(b)
+	switch entry {
+	case "OracleFloat32Ops":
+		for off := 0; off < 20 && off+4 <= len(out); off += 4 {
+			if math.IsNaN(float64(math.Float32frombits(binary.LittleEndian.Uint32(out[off : off+4])))) {
+				binary.LittleEndian.PutUint32(out[off:off+4], 0x7fc00000)
+			}
+		}
+	case "OracleFloat64Ops":
+		for off := 0; off < 40 && off+8 <= len(out); off += 8 {
+			if math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(out[off : off+8]))) {
+				binary.LittleEndian.PutUint64(out[off:off+8], 0x7ff8000000000000)
+			}
+		}
+	case "OracleComplexOps":
+		for off := 0; off < 16 && off+4 <= len(out); off += 4 {
+			if math.IsNaN(float64(math.Float32frombits(binary.LittleEndian.Uint32(out[off : off+4])))) {
+				binary.LittleEndian.PutUint32(out[off:off+4], 0x7fc00000)
+			}
+		}
+		for off := 16; off < 48 && off+8 <= len(out); off += 8 {
+			if math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(out[off : off+8]))) {
+				binary.LittleEndian.PutUint64(out[off:off+8], 0x7ff8000000000000)
+			}
+		}
+	}
+	return out
+}
+
+func runDiffOracleVector(t testing.TB, tc diffOracleCase, obj []byte, vec []byte, vmMaps map[string]*isa.VMMap) {
+	t.Helper()
+	gcBuf := bytes.Clone(vec)
+	var x ruraq.XDP
+	x.Data = gcBuf
+	wantRet := uint64(xdpVerdictABI(tc.fn(&x)))
+	wantOut := canonicalizeOracleNaN(tc.entry, x.Data)
+
+	vmBuf := bytes.Clone(vec)
+	vmCtx := &isa.VMContext{
+		Data:     vmBuf,
+		Maps:     vmMaps,
+		MaxSteps: 500000,
+	}
+	gotRet, err := isa.InterpretObject(obj, tc.entry, vmCtx)
+	if err != nil {
+		t.Fatalf("InterpretObject(%s) on input %x: %v", tc.entry, vec, err)
+	}
+	gotOut := canonicalizeOracleNaN(tc.entry, vmBuf)
+	if gotRet != wantRet || !bytes.Equal(gotOut, wantOut) {
+		t.Fatalf("differential divergence in %s:\n  input: %x\n  vm:    ret=%d out=%x\n  gc:    ret=%d out=%x",
+			tc.entry, vec, gotRet, gotOut, wantRet, wantOut)
+	}
+}
+
+func TestDifferentialGoSpecOracle(t *testing.T) {
+	makePkt := func(n int, fill func([]byte)) []byte {
+		b := make([]byte, n)
+		fill(b)
+		return b
+	}
+
+	vectors := map[string][][]byte{
+		"OracleInt32ArithBitwise": {
+			makePkt(28, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 0)
+				binary.LittleEndian.PutUint32(b[4:8], 0)
+				b[8] = 0
+			}),
+			makePkt(28, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 0xdeadbeef)
+				binary.LittleEndian.PutUint32(b[4:8], 0x12345679)
+				b[8] = 7
+			}),
+			makePkt(28, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 0x80000000)
+				binary.LittleEndian.PutUint32(b[4:8], 0xffffffff)
+				b[8] = 31
+			}),
+			makePkt(28, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 0xfffffff0)
+				binary.LittleEndian.PutUint32(b[4:8], 3)
+				b[8] = 13
+			}),
+		},
+		"OracleInt64ArithBitwise": {
+			makePkt(48, func(b []byte) {
+				binary.LittleEndian.PutUint64(b[0:8], 0)
+				binary.LittleEndian.PutUint64(b[8:16], 0)
+				b[16] = 0
+			}),
+			makePkt(48, func(b []byte) {
+				binary.LittleEndian.PutUint64(b[0:8], 0xfedcba9876543210)
+				binary.LittleEndian.PutUint64(b[8:16], 0x0123456789abcdef)
+				b[16] = 19
+			}),
+			makePkt(48, func(b []byte) {
+				binary.LittleEndian.PutUint64(b[0:8], 1<<63)
+				binary.LittleEndian.PutUint64(b[8:16], 7)
+				b[16] = 63
+			}),
+		},
+		"OracleFloat32Ops": {
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.5))
+				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(-2.25))
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(0.0))
+				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(float32(math.Copysign(0, -1))))
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(math.MaxFloat32))
+				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(0.5))
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(float32(math.Inf(1))))
+				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(3.0))
+			}),
+		},
+		"OracleFloat64Ops": {
+			makePkt(48, func(b []byte) {
+				binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(3.141592653589793))
+				binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(-2.718281828459045))
+			}),
+			makePkt(48, func(b []byte) {
+				binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(0.0))
+				binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(math.Copysign(0, -1)))
+			}),
+			makePkt(48, func(b []byte) {
+				binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(math.SmallestNonzeroFloat64))
+				binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(2.0))
+			}),
+		},
+		"OracleComplexOps": {
+			makePkt(64, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.5))
+				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(-2.0))
+				binary.LittleEndian.PutUint32(b[8:12], math.Float32bits(3.25))
+				binary.LittleEndian.PutUint32(b[12:16], math.Float32bits(4.5))
+				binary.LittleEndian.PutUint64(b[16:24], math.Float64bits(1.25))
+				binary.LittleEndian.PutUint64(b[24:32], math.Float64bits(-0.5))
+				binary.LittleEndian.PutUint64(b[32:40], math.Float64bits(-3.75))
+				binary.LittleEndian.PutUint64(b[40:48], math.Float64bits(2.5))
+			}),
+		},
+		"OracleXDPPacketMutate": {
+			makePkt(32, func(b []byte) {
+				for i := range b {
+					b[i] = byte(i * 11)
+				}
+				b[14] = 0x01
+			}),
+			makePkt(32, func(b []byte) {
+				for i := range b {
+					b[i] = byte(0xff - i*7)
+				}
+				b[14] = 0x85
+			}),
+		},
+		"OracleStringsAndSlices": {
+			makePkt(32, func(b []byte) { copy(b, "GET /index.html ") }),
+			makePkt(32, func(b []byte) { copy(b, "POST/api/v1/test") }),
+			makePkt(32, func(b []byte) { copy(b, "HTTP/1.1 200 OK!") }),
+			makePkt(32, func(b []byte) { copy(b, "PING0123456789ab") }),
+		},
+		"OracleStructs": {
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint16(b[0:2], 0x0800)
+				b[2] = 0x33
+				b[3] = 0x01
+				binary.LittleEndian.PutUint32(b[4:8], 42)
+				binary.LittleEndian.PutUint64(b[8:16], 0x1122334455667788)
+				binary.LittleEndian.PutUint32(b[16:20], 0xaabbccdd)
+				binary.LittleEndian.PutUint32(b[20:24], 99)
+			}),
+		},
+	}
+
+	for _, tc := range diffOracleCases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := compileOracleELF(t, tc.entry)
+			if tc.usesMap {
+				diffOracleMapsMu.Lock()
+				defer diffOracleMapsMu.Unlock()
+				fixtures.OracleArray = [8]uint64{}
+				fixtures.OracleHash = make(map[uint32]uint64, 16)
+				vmMaps := map[string]*isa.VMMap{}
+
+				// Step 1: cold insert on key=7, idx=3, delta=100.
+				v1 := makePkt(32, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 7)
+					binary.LittleEndian.PutUint32(b[4:8], 3)
+					binary.LittleEndian.PutUint64(b[8:16], 100)
+				})
+				runDiffOracleVector(t, tc, obj, v1, vmMaps)
+
+				// Step 2: warm update on same key=7, idx=3, delta=250.
+				v2 := makePkt(32, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 7)
+					binary.LittleEndian.PutUint32(b[4:8], 3)
+					binary.LittleEndian.PutUint64(b[8:16], 250)
+				})
+				runDiffOracleVector(t, tc, obj, v2, vmMaps)
+
+				// Step 3: second key=42, idx=5, delta=999.
+				v3 := makePkt(32, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 42)
+					binary.LittleEndian.PutUint32(b[4:8], 5)
+					binary.LittleEndian.PutUint64(b[8:16], 999)
+				})
+				runDiffOracleVector(t, tc, obj, v3, vmMaps)
+				return
+			}
+			for _, vec := range vectors[tc.entry] {
+				runDiffOracleVector(t, tc, obj, vec, nil)
+			}
+		})
+	}
+}
+
+func FuzzDifferentialGoSpec(f *testing.F) {
+	f.Add(uint8(0), []byte{1, 2, 3, 4, 5, 6, 7, 8, 9})
+	f.Add(uint8(1), []byte{0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0x80, 0x03, 0, 0, 0, 0, 0, 0, 0, 17})
+	f.Add(uint8(2), []byte{0, 0, 0xc0, 0x3f, 0, 0, 0x10, 0xc0})
+	f.Add(uint8(3), []byte{0x18, 0x2d, 0x44, 0x54, 0xfb, 0x21, 0x09, 0x40, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f})
+	f.Add(uint8(4), []byte{0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0, 0, 0, 0x40, 0x40, 0, 0, 0x80, 0xbf})
+	f.Add(uint8(5), []byte("0123456789abcdef0123456789abcdef"))
+	f.Add(uint8(6), []byte("GET /hello/world0123456789abcdef"))
+	f.Add(uint8(7), []byte{0x00, 0x08, 0x0f, 0x01, 0x2a, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	f.Add(uint8(8), []byte{7, 0, 0, 0, 3, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0})
+
+	f.Fuzz(func(t *testing.T, sel uint8, raw []byte) {
+		idx := int(sel) % len(diffOracleCases)
+		tc := diffOracleCases[idx]
+		obj := compileOracleELF(t, tc.entry)
+		pkt := make([]byte, tc.pktSize)
+		copy(pkt, raw)
+
+		// Normalize non-canonical NaN payloads in float/complex fuzz inputs so
+		// IEEE-754 quiet NaN payload differences between host CPU and softfloat
+		// do not cause spurious mismatches; all finite, zero, subnormal, Inf,
+		// and canonical NaN values are compared bit-for-bit.
+		switch tc.entry {
+		case "OracleFloat32Ops":
+			for off := 0; off < 8; off += 4 {
+				u := binary.LittleEndian.Uint32(pkt[off : off+4])
+				if math.IsNaN(float64(math.Float32frombits(u))) {
+					binary.LittleEndian.PutUint32(pkt[off:off+4], 0x7fc00000)
+				}
+			}
+		case "OracleFloat64Ops":
+			for off := 0; off < 16; off += 8 {
+				u := binary.LittleEndian.Uint64(pkt[off : off+8])
+				if math.IsNaN(math.Float64frombits(u)) {
+					binary.LittleEndian.PutUint64(pkt[off:off+8], 0x7ff8000000000000)
+				}
+			}
+		case "OracleComplexOps":
+			for off := 0; off < 16; off += 4 {
+				u := binary.LittleEndian.Uint32(pkt[off : off+4])
+				if math.IsNaN(float64(math.Float32frombits(u))) {
+					binary.LittleEndian.PutUint32(pkt[off:off+4], 0x7fc00000)
+				}
+			}
+			for off := 16; off < 48; off += 8 {
+				u := binary.LittleEndian.Uint64(pkt[off : off+8])
+				if math.IsNaN(math.Float64frombits(u)) {
+					binary.LittleEndian.PutUint64(pkt[off:off+8], 0x7ff8000000000000)
+				}
+			}
+		}
+
+		if tc.usesMap {
+			diffOracleMapsMu.Lock()
+			defer diffOracleMapsMu.Unlock()
+			fixtures.OracleArray = [8]uint64{}
+			fixtures.OracleHash = make(map[uint32]uint64, 16)
+			vmMaps := map[string]*isa.VMMap{}
+			runDiffOracleVector(t, tc, obj, pkt, vmMaps)
+			return
+		}
+		runDiffOracleVector(t, tc, obj, pkt, nil)
+	})
 }
