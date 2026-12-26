@@ -1080,9 +1080,7 @@ type backend struct {
 	fragmentReadAtStub      bool
 	asyncFailureFunctionsIR map[*FunctionIR]bool
 	functionParameters      map[*ValueIR]FunctionParameterPlanIR
-	softFloatScratch        *softFloatScratch
-	floatConvertScratch     *floatConvertScratch
-	softFloatOverride       *softFloatOperationOverride
+	softFloatPool           []int16
 	callFrames              map[callFrameKey]callFrameStorage
 	hasIndirectResult       bool
 	stringsIR               map[*InstructionIR]int16
