@@ -338,12 +338,17 @@ var (
 	binaryParametersProjection = obj.BinaryParametersProjection
 )
 
-func FormatError(format string, args ...any) error  { return diag.Errorf(format, args...) }
+// FormatError formats a backend diagnostic error.
+func FormatError(format string, args ...any) error { return diag.Errorf(format, args...) }
+
 func WrapError(operation string, cause error) error { return diag.Wrap(operation, cause) }
 
-func regMaskBit(r asm.Register) uint16          { return isa.RegMaskBit(r) }
-func insnReadMask(inst asm.Instruction) uint16  { return isa.InsnReadMask(inst) }
+func regMaskBit(r asm.Register) uint16 { return isa.RegMaskBit(r) }
+
+func insnReadMask(inst asm.Instruction) uint16 { return isa.InsnReadMask(inst) }
+
 func insnWriteMask(inst asm.Instruction) uint16 { return isa.InsnWriteMask(inst) }
+
 func analyzeAndVerifyInstructionsWithInit(insns asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr) ([]insnAttr, error) {
 	return isa.AnalyzeAndVerifyWithInit(insns, frameUsed, initRegs)
 }
@@ -379,7 +384,9 @@ func uapiContextFieldLayout(fieldPath string) (contextFieldRead, bool) {
 	}
 	return contextFieldRead{Member: member, Offset: offset, Size: asmSize(size), Path: fieldPath}, true
 }
+
 func sectionSize(section objectDataSection) uint64 { return obj.SectionSize(section) }
+
 func rodataScalarElementSize(typ types.Type) (uint8, bool) {
 	return obj.RodataScalarElementSize(typ)
 }
@@ -388,18 +395,28 @@ func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder b
 	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }
 
-func qualifiedFunctionIR(fn *FunctionIR) string                { return fn.QualifiedName() }
-func sameType(l, r types.Type) bool                            { return mir.SameType(l, r) }
-func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.ConstantInt64(fn, id) }
-func packetRegion(t types.Type, path string) RegionKind        { return mir.PacketRegion(t, path) }
-func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool     { return mir.IsUnsafeBuiltinCall(c, n) }
+func qualifiedFunctionIR(fn *FunctionIR) string { return fn.QualifiedName() }
 
-func isUnsafeSliceDataCallIR(c *CallCommonIR) bool     { return mir.IsUnsafeSliceDataCall(c) }
-func isUnsafeSliceCallIR(c *CallCommonIR) bool         { return mir.IsUnsafeSliceCall(c) }
+func sameType(l, r types.Type) bool { return mir.SameType(l, r) }
+
+func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.ConstantInt64(fn, id) }
+
+func packetRegion(t types.Type, path string) RegionKind { return mir.PacketRegion(t, path) }
+
+func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool { return mir.IsUnsafeBuiltinCall(c, n) }
+
+func isUnsafeSliceDataCallIR(c *CallCommonIR) bool { return mir.IsUnsafeSliceDataCall(c) }
+
+func isUnsafeSliceCallIR(c *CallCommonIR) bool { return mir.IsUnsafeSliceCall(c) }
+
 func isUnsafePointerConversionIR(s, d types.Type) bool { return mir.IsUnsafePointerConversion(s, d) }
-func isPointerType(typ types.Type) bool                { return mir.IsPointerType(typ) }
-func isIOReaderAtType(typ types.Type) bool             { return mir.IsIOReaderAtType(typ) }
-func isBoundMethodThunkIR(fn *FunctionIR) bool         { return mir.IsBoundMethodThunk(fn) }
+
+func isPointerType(typ types.Type) bool { return mir.IsPointerType(typ) }
+
+func isIOReaderAtType(typ types.Type) bool { return mir.IsIOReaderAtType(typ) }
+
+func isBoundMethodThunkIR(fn *FunctionIR) bool { return mir.IsBoundMethodThunk(fn) }
+
 func supportedStackPointerParameter(typ types.Type) bool {
 	return mir.SupportedStackPointerParameter(typ)
 }
@@ -472,7 +489,9 @@ func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
 func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
 	return check.SemanticError(fset, pos, reason, message)
 }
+
 func isSyncMutexType(typ types.Type) bool { return check.IsSyncMutexType(typ) }
+
 func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
 	return check.PlanSourceLoop(loop, info, functionBody)
 }
@@ -510,12 +529,17 @@ func resolveMapOperationIR(function *ExternalFunc, packagePath string) (mapOpera
 func mapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
 	return check.MapOperationFunctionIR(call)
 }
+
 func nativeResourceType(t types.Type, path string) bool { return check.NativeResourceType(t, path) }
+
 func isMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 	return check.IsMapDescriptorIR(global, packagePath)
 }
+
 func isNetInterfaceType(t types.Type) bool { return check.IsNetInterfaceType(t) }
-func isNetConnType(t types.Type) bool      { return check.IsNetConnType(t) }
+
+func isNetConnType(t types.Type) bool { return check.IsNetConnType(t) }
+
 func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
 	return check.ResourceGlobalFromValueIR(function, id, seen)
 }
@@ -527,7 +551,9 @@ func programArrayElementIR(fn *FunctionIR, id ValueID, packagePath string) (*Glo
 func validMapRedirectFallbackIR(fn *FunctionIR, id ValueID) bool {
 	return check.ValidMapRedirectFallbackIR(fn, id)
 }
+
 func UniqueCanonicalMapName(typeID string) string { return check.UniqueCanonicalMapName(typeID) }
+
 func RegisterSlogRingBufMap(resources map[string]mapResource, specs map[string]*ebpf.MapSpec, sizeBytes uint32) error {
 	return check.RegisterSlogRingBufMap(resources, specs, sizeBytes)
 }
@@ -543,7 +569,9 @@ func validKernelBTFPath(path string, allowEmpty bool) bool {
 func channelResolveIR(channels *channelCompilation, fn *FunctionIR, id ValueID) channelResolution {
 	return check.ChannelResolveIR(channels, fn, id)
 }
+
 func isChannelType(typ types.Type) bool { return check.IsChannelType(typ) }
+
 func channelResolutionCapacity(resolution channelResolution) uint32 {
 	return check.ChannelResolutionCapacity(resolution)
 }
@@ -563,7 +591,9 @@ func selectionHasPersistentChannel(selection channelSelect) bool {
 func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
 	return check.ResolveAsyncKfuncIDs(kernelTypes)
 }
+
 func workqueueKfuncMetadata() []*btf.Func { return check.WorkqueueKfuncMetadata() }
+
 func isReadOnlyStringMapGlobalType(typ types.Type) bool {
 	return loader.IsReadOnlyStringMapGlobalType(typ)
 }
@@ -10451,7 +10481,9 @@ func FromMIRKernelOperationContract(op mir.KernelOperationContract) KernelOperat
 func IsContextType(typ types.Type, packagePath, name string) bool {
 	return isContextType(typ, packagePath, name)
 }
+
 func IsErrorType(typ types.Type) bool { return isErrorType(typ) }
+
 func IsNamedPointerType(typ types.Type, packagePath, name string) bool {
 	return isNamedPointerType(typ, packagePath, name)
 }
@@ -10522,25 +10554,46 @@ func ResolveFloatBitsOperation(object *types.Func) bool {
 	_, ok := resolveFloatBitsOperation(object)
 	return ok
 }
+
 func IsMathFloatBitsFunction(object *types.Func) bool { return isMathFloatBitsFunction(object) }
+
 func ValidateFloatBitsCall(callee types.Object, arguments []types.Type, result types.Type) error {
 	return validateFloatBitsCall(callee, arguments, result)
 }
-func FNVWidthIR(fn *ExternalFunc) int                  { return check.FNVWidth(fn) }
-func FNVReceiver(call *InstructionIR) *InstructionIR   { return check.FNVReceiver(call) }
-func IsWriteString(fn *ExternalFunc) bool              { return check.IsWriteString(fn) }
-func IsBoolToUint8Intrinsic(object *types.Func) bool   { return isBoolToUint8Intrinsic(object) }
+
+// FNVWidthIR returns the FNV hash bit width for fn.
+func FNVWidthIR(fn *ExternalFunc) int { return check.FNVWidth(fn) }
+
+// FNVReceiver returns the receiver instruction of an FNV hash call.
+func FNVReceiver(call *InstructionIR) *InstructionIR { return check.FNVReceiver(call) }
+
+// IsWriteString reports whether fn is a WriteString method.
+func IsWriteString(fn *ExternalFunc) bool { return check.IsWriteString(fn) }
+
+// IsBoolToUint8Intrinsic reports whether object is the bool-to-uint8 intrinsic.
+func IsBoolToUint8Intrinsic(object *types.Func) bool { return isBoolToUint8Intrinsic(object) }
+
 func IsErrorsIsFunctionIR(function *ExternalFunc) bool { return isErrorsIsFunctionIR(function) }
-func IsRuntimeCallersIR(fn *ExternalFunc) bool         { return isRuntimeCallersIR(fn) }
+
+// IsRuntimeCallersIR reports whether fn is runtime.Callers.
+func IsRuntimeCallersIR(fn *ExternalFunc) bool { return isRuntimeCallersIR(fn) }
+
 func IsNetUDPAddrFromAddrPortIR(fn *ExternalFunc) bool { return isNetUDPAddrFromAddrPortIR(fn) }
-func IsUnixPtraceRegsPCIR(fn *ExternalFunc) bool       { return isUnixPtraceRegsPCIR(fn) }
+
+// IsUnixPtraceRegsPCIR reports whether fn reads the ptrace register PC.
+func IsUnixPtraceRegsPCIR(fn *ExternalFunc) bool { return isUnixPtraceRegsPCIR(fn) }
 
 func BoundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
 	return boundedStringLengthIR(value, analysis, seen)
 }
-func IsMemoryType(typ types.Type) bool                 { return isMemoryType(typ) }
+
+// IsMemoryType reports whether typ is lowered as an in-memory aggregate.
+func IsMemoryType(typ types.Type) bool { return isMemoryType(typ) }
+
 func IsScratchpadSliceElementType(typ types.Type) bool { return isScratchpadSliceElementType(typ) }
-func IsScalar(typ types.Type) bool                     { return isScalar(typ) }
+
+// IsScalar reports whether typ is a scalar register type.
+func IsScalar(typ types.Type) bool { return isScalar(typ) }
 
 // --- Test-helper exports for root internal/*_test.go ---
 
@@ -10563,11 +10616,16 @@ func ArenaAddressSpaceCast(register asm.Register) asm.Instruction {
 func AsyncCompareAndSwapInstruction(dst, src asm.Register, size asm.Size, offset int16) asm.Instruction {
 	return asyncCompareAndSwapInstruction(dst, src, size, offset)
 }
+
 func KfuncCall(symbol string) asm.Instruction { return kfuncCall(symbol) }
-func AlignTo(value, align int) int            { return alignTo(value, align) }
+
+// AlignTo rounds value up to the next multiple of align.
+func AlignTo(value, align int) int { return alignTo(value, align) }
+
 func AtomicAddressAligned(pointer pointerFactIR, storageType types.Type, sizes types.Sizes) bool {
 	return check.AtomicAddressAligned(pointer, storageType, sizes)
 }
+
 func ScalarWidth(typ types.Type) int { return scalarWidth(typ) }
 
 // GoMapKeyPart describes one comparable key part for a Go map key type.
@@ -10590,6 +10648,7 @@ func PlanGoMapKeyParts(keyType types.Type, sizes types.Sizes) ([]GoMapKeyPart, b
 }
 
 func HasControlFlowCycleIR(blocks []*BlockIR) bool { return hasControlFlowCycleIR(blocks) }
+
 func TupleResultsHaveSameBlockExtractsIR(fn *FunctionIR, instruction *InstructionIR) bool {
 	return tupleResultsHaveSameBlockExtractsIR(fn, instruction)
 }
@@ -10633,7 +10692,9 @@ func PacketGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, views
 func MemoryCopyValueRegister(source, destination asm.Register) (asm.Register, bool) {
 	return memoryCopyValueRegister(source, destination)
 }
+
 func ValidateKernelContractCatalog() error { return validateKernelContractCatalog() }
+
 func ValidateKernelOperationContractForTest(symbol, memoryEffect, abiVariant string, requiresGPL, returnsVoid bool, flags KfuncFlag, ownership KfuncOwnershipEffect) error {
 	return validateKernelOperationContract(symbol, kernelOperationContract{
 		symbol: symbol, memoryEffect: memoryEffect, abiVariant: abiVariant,
@@ -10644,8 +10705,12 @@ func ValidateKernelOperationContractForTest(symbol, memoryEffect, abiVariant str
 func ValidateKernelHelperLicense(insns asm.Instructions, relocs []coreRelocation, license string) error {
 	return validateKernelHelperLicense(insns, relocs, license)
 }
-func CalleeSavedRegisters() [4]asm.Register          { return calleeSavedRegisters }
+
+// CalleeSavedRegisters returns the BPF callee-saved registers R6 through R9.
+func CalleeSavedRegisters() [4]asm.Register { return calleeSavedRegisters }
+
 func SlogConstantIntIR(value *ValueIR) (int64, bool) { return check.SlogConstantIntIR(value) }
+
 func ResolveSlogLogAttrsIR(function *ExternalFunc) bool {
 	op, ok := check.ResolveSlogOperationIR(function)
 	return ok && op.LogAttrs

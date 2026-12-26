@@ -23,7 +23,8 @@ import (
 )
 
 func errf(format string, args ...any) error { return diag.Errorf(format, args...) }
-func wrap(msg string, err error) error      { return diag.Wrap(msg, err) }
+
+func wrap(msg string, err error) error { return diag.Wrap(msg, err) }
 
 const (
 	ELFHeaderSize        = 64

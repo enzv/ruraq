@@ -4310,6 +4310,7 @@ type staticSliceLayoutIR struct {
 	length   int64
 	capacity int64
 }
+
 type localSliceMemoryLayoutIR = check.LocalSliceMemoryLayoutIR
 
 func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (staticSliceLayoutIR, bool) {

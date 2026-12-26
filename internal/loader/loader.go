@@ -51,8 +51,10 @@ const (
 	parseFlags = parser.AllErrors | parser.ParseComments | parser.SkipObjectResolution
 )
 
-func errf(f string, a ...any) error             { return diag.Errorf(f, a...) }
-func wrap(m string, e error) error              { return diag.Wrap(m, e) }
+func errf(f string, a ...any) error { return diag.Errorf(f, a...) }
+
+func wrap(m string, e error) error { return diag.Wrap(m, e) }
+
 func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
 
 type fc struct {
@@ -162,16 +164,19 @@ func ResolveToolchainEnv(_ string) (ToolchainEnv, error) {
 
 type (
 	DiscoveredModule struct {
-		Path, Dir, GoMod, GoVersion string
-		Main                        bool
-		Replace                     *DiscoveredModule
+		Path, Dir, GoMod string
+		GoVersion        string
+		Main             bool
+		Replace          *DiscoveredModule
 	}
 	DiscoveredPackage struct {
-		Dir, ImportPath, Name, ExportFile, ErrorMsg string
-		Standard, DepOnly, HasErrors                bool
-		GoFiles, CompiledGoFiles, EmbedFiles        []string
-		Imports, Deps                               []string
-		Module                                      *DiscoveredModule
+		Dir, ImportPath, Name        string
+		ExportFile, ErrorMsg         string
+		Standard, DepOnly, HasErrors bool
+		GoFiles, CompiledGoFiles     []string
+		EmbedFiles                   []string
+		Imports, Deps                []string
+		Module                       *DiscoveredModule
 	}
 	LoadedClosure struct {
 		dir           string
@@ -1317,7 +1322,14 @@ func discoveredPkgFromRaw(p *packages.Package, depOnly bool, gs string, deps []s
 		if m == nil {
 			return nil
 		}
-		return &DiscoveredModule{m.Path, m.Dir, m.GoMod, m.GoVersion, m.Main, convMod(m.Replace)}
+		return &DiscoveredModule{
+			Path:      m.Path,
+			Dir:       m.Dir,
+			GoMod:     m.GoMod,
+			GoVersion: m.GoVersion,
+			Main:      m.Main,
+			Replace:   convMod(m.Replace),
+		}
 	}
 	std := false
 	if p.Module == nil {
@@ -1881,6 +1893,7 @@ func collectPkgErrs(roots []*packages.Package, skipType bool) error {
 }
 
 func CollectPackageErrors(roots []*packages.Package) error { return collectPkgErrs(roots, false) }
+
 func CollectUnconditionalPackageErrors(roots []*packages.Package) error {
 	return collectPkgErrs(roots, true)
 }
@@ -2233,7 +2246,9 @@ func PackageGoFiles(p *packages.Package) []string {
 	return out
 }
 
-func PackageImports(p *packages.Package) []string  { return sortedKeys(p.Imports) }
+// PackageImports returns the sorted import paths of package p.
+func PackageImports(p *packages.Package) []string { return sortedKeys(p.Imports) }
+
 func PackageNameQualifier(p *types.Package) string { return p.Name() }
 
 func NewAnalyzerModuleBuilder(pass *analysis.Pass, hooks BuildHooks) func(*types.Func, SourcePackageMap, string) (*mir.Module, error) {
@@ -2867,7 +2882,12 @@ var ruraqGrammar = map[string]dirRule{
 		if _, dup := st.res.StructOpsTables[vo.Name()]; dup {
 			return st.err(h.pos, "duplicate ruraq:structopstable directive on %s", vo.Name())
 		}
-		st.res.StructOpsTables[vo.Name()] = StructOpsTableBinding{vo, h.args[0].Arg, vs, h.pos}
+		st.res.StructOpsTables[vo.Name()] = StructOpsTableBinding{
+			VarObj:  vo,
+			BTFType: h.args[0].Arg,
+			Decl:    vs,
+			Pos:     h.pos,
+		}
 		return nil
 	}},
 	"section": {needDoc: true, isFunc: true, secStyle: true, apply: func(st *dirCtx, h dirHit, _ ast.Decl, fn *types.Func) error {
@@ -2907,7 +2927,13 @@ var ruraqGrammar = map[string]dirRule{
 			return st.err(sp, "ruraq:kfunc %s is already bound to %s", sym, prev.Name())
 		}
 		st.seenKf[sym], st.seenKfFunc[fn] = fn, true
-		st.res.Kfuncs = append(st.res.Kfuncs, KfuncDirective{fn, fd, sym, sp, h.pos})
+		st.res.Kfuncs = append(st.res.Kfuncs, KfuncDirective{
+			Func:   fn,
+			Decl:   fd,
+			Symbol: sym,
+			ArgPos: sp,
+			Pos:    h.pos,
+		})
 		return nil
 	}},
 	"export": {needDoc: true, isFunc: true, apply: func(st *dirCtx, h dirHit, _ ast.Decl, fn *types.Func) error {
@@ -2983,7 +3009,14 @@ func scanRuraqDirectives(files []*ast.File, fset *token.FileSet, onlyMap bool, o
 				if err != nil {
 					return directiveSourceError(fset, c.Slash, fmt.Sprintf("malformed ruraq:%s directive: %v", dir.Name, err))
 				}
-				if err := onHit(dirHit{dir.Name, c.Slash, g, args, owners}); err != nil {
+				hit := dirHit{
+					name:   dir.Name,
+					pos:    c.Slash,
+					group:  g,
+					args:   args,
+					owners: owners,
+				}
+				if err := onHit(hit); err != nil {
 					return err
 				}
 			}

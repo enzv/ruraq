@@ -61,15 +61,19 @@ func isByteType(t types.Type) bool {
 	b, ok := underOf[*types.Basic](t)
 	return ok && (b.Kind() == types.Byte || b.Kind() == types.Uint8)
 }
+
 func isPointerType(t types.Type) bool { return mir.IsPointerType(t) }
-func isZeroArray(t types.Type) bool   { a, ok := underOf[*types.Array](t); return ok && a.Len() == 0 }
+
+func isZeroArray(t types.Type) bool { a, ok := underOf[*types.Array](t); return ok && a.Len() == 0 }
 
 func IsZeroSizedStructType(t types.Type) bool {
 	s, ok := underOf[*types.Struct](t)
 	return ok && s.NumFields() == 0
 }
+
 func IsSyncOnceType(t types.Type) bool { return isNamedType(t, "sync", "Once") }
-func isGodebugPtr(t types.Type) bool   { return mir.IsNamedPointerType(t, "internal/godebug", "Setting") }
+
+func isGodebugPtr(t types.Type) bool { return mir.IsNamedPointerType(t, "internal/godebug", "Setting") }
 
 func isROSlice(t types.Type) bool {
 	s, ok := underOf[*types.Slice](t)
@@ -524,6 +528,7 @@ type fnValKey struct {
 	fn *mir.Func
 	id mir.ValueID
 }
+
 type roModMode uint8
 
 const (
@@ -726,6 +731,7 @@ type sval struct {
 }
 
 func mkSc(t types.Type, cv constant.Value) sval { return sval{kind: svScalar, typ: t, cval: cv} }
+
 func isSvalNil(v sval) bool {
 	return v.kind == svNil || v.isNil || (v.kind == svPtr && v.bytes == nil && v.slot == nil) ||
 		(v.kind == svStrMap && v.strMap == nil) || (v.kind == svFunc && v.funcExpr == nil && v.mirFunc == nil)
@@ -3061,12 +3067,13 @@ func PlanGlobalDataFromModuleIR(sources SourcePackageMap, mod *mir.Module, pkgMo
 }
 
 type initItem struct {
-	g                                   *mir.Global
-	o                                   *types.Var
-	val                                 sval
-	ep                                  *EmbedVarPlan
-	embedMut, explicit, zSz, isOrdSlice bool
-	size, al                            int
+	g                       *mir.Global
+	o                       *types.Var
+	val                     sval
+	ep                      *EmbedVarPlan
+	embedMut, explicit, zSz bool
+	isOrdSlice              bool
+	size, al                int
 }
 
 type freezeCtx struct {

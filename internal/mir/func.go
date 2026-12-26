@@ -415,13 +415,25 @@ func VerifyModule(module *Module) error {
 	for _, p := range module.Proofs {
 		switch p.Rule {
 		case ProofMemoryUnknown, ProofMemoryRegion, ProofMemoryRange, ProofPointerClass:
-			k := memKey{p.Rule, p.Function, p.Position, p.Origin, p.AccessMode, false, MemoryAccess{}}
+			k := memKey{
+				rule:   p.Rule,
+				fn:     p.Function,
+				pos:    p.Position,
+				origin: p.Origin,
+				mode:   p.AccessMode,
+			}
 			if p.Rule != ProofMemoryUnknown {
 				k.hasAcc, k.acc = p.HasMemoryAccess, p.MemoryAccess
 			}
 			v.mem[k] = true
 		case ProofEscapeAnalysis:
-			v.esc[escKey{p.Function, p.Subject, p.Reason, p.Position, p.Origin}] = true
+			v.esc[escKey{
+				fn:     p.Function,
+				subj:   p.Subject,
+				reason: p.Reason,
+				pos:    p.Position,
+				origin: p.Origin,
+			}] = true
 		}
 	}
 	for _, fn := range module.Functions {
@@ -775,7 +787,13 @@ func (v *verifier) escapes() {
 		} else if rg.Kind == RegionCaptured {
 			seenC[rg.CaptureIndex] = true
 		}
-		v.req(v.esc[escKey{v.fnName, fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", f.Origin, MemoryRegionOwnerName(rg)), f.Reason, f.Position, f.Origin}], "lifetime witness")
+		v.req(v.esc[escKey{
+			fn:     v.fnName,
+			subj:   fmt.Sprintf("%s rooted at %s crosses a lifetime boundary", f.Origin, MemoryRegionOwnerName(rg)),
+			reason: f.Reason,
+			pos:    f.Position,
+			origin: f.Origin,
+		}], "lifetime witness")
 	}
 	for r := range s.Regions {
 		v.req(seenR[r], "esc region")

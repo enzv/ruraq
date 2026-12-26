@@ -258,12 +258,18 @@ var (
 	binaryParametersProjection = obj.BinaryParametersProjection
 )
 
-func FormatError(format string, args ...any) error  { return diag.Errorf(format, args...) }
+// FormatError formats a check diagnostic error.
+func FormatError(format string, args ...any) error { return diag.Errorf(format, args...) }
+
 func WrapError(operation string, cause error) error { return diag.Wrap(operation, cause) }
-func DiagnosticCode(err error) string               { return diag.CodeString(err) }
+
+// DiagnosticCode returns the diagnostic code string for err.
+func DiagnosticCode(err error) string { return diag.CodeString(err) }
 
 func qualifiedFunctionIR(fn *FunctionIR) string { return fn.QualifiedName() }
-func isIOReaderAtType(typ types.Type) bool      { return mir.IsIOReaderAtType(typ) }
+
+func isIOReaderAtType(typ types.Type) bool { return mir.IsIOReaderAtType(typ) }
+
 func firstIRArg(inst *InstructionIR) ValueID {
 	if inst == nil || len(inst.Args) == 0 {
 		return NoValue
@@ -274,15 +280,21 @@ func firstIRArg(inst *InstructionIR) ValueID {
 func globalIRFromValue(fn *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
 	return mir.GlobalFromValue(fn, id, seen)
 }
+
 func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.ConstantInt64(fn, id) }
+
 func signatureArgumentRegisterCount(sig *types.Signature) int {
 	return mir.SignatureArgumentRegisterCount(sig)
 }
+
 func isHostLayoutMarkerType(typ types.Type) bool { return mir.IsHostLayoutMarkerType(typ) }
+
 func isZeroSizedMarkerField(t types.Type, s types.Sizes) bool {
 	return mir.IsZeroSizedMarkerField(t, s)
 }
+
 func typeSizeof(typ types.Type, sizes types.Sizes) int64 { return mir.TypeSizeof(typ, sizes) }
+
 func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
 	return obj.BTFTypeForGo(typ, sourcePackagePath, sizes)
 }
@@ -322,7 +334,9 @@ func pointerDoesNotEscapeIR(module *ModuleIR, function *FunctionIR, allocation *
 func supportedInterfaceConcreteValue(typ types.Type) bool {
 	return mir.SupportedInterfaceConcreteValue(typ)
 }
+
 func Diagnostics() []diag.Spec { return diag.Specs() }
+
 func equalEffectSummary(left, right EffectSummary) bool {
 	return EqualEffectSummary(left, right)
 }
@@ -6048,7 +6062,10 @@ func EqualParameterSliceProofsIR(left, right map[*ValueIR]dynamicSliceProofIR) b
 func RangeOfValueIR(function *FunctionIR, id ValueID, state flowStateIR) integerRange {
 	return rangeOfValueIR(function, id, state)
 }
-func ExactRange(value int64) integerRange                  { return exactRange(value) }
+
+// ExactRange returns an exact singleton integer range containing value.
+func ExactRange(value int64) mir.IntegerRange { return exactRange(value) }
+
 func AddExactRanges(left, right integerRange) integerRange { return mir.AddExactRanges(left, right) }
 
 func AddExactOffset(base integerRange, delta int64) integerRange {
@@ -6060,7 +6077,10 @@ func MultiplyRange(value integerRange, factor int64) integerRange {
 }
 
 func IntersectRange(left, right integerRange) integerRange { return mir.IntersectRange(left, right) }
-func IsAddressablePointerKind(kind pointerKind) bool       { return isAddressablePointerKind(kind) }
+
+// IsAddressablePointerKind reports whether kind refers to addressable memory.
+func IsAddressablePointerKind(kind pointerKind) bool { return isAddressablePointerKind(kind) }
+
 func SliceProofForValueIR(value *ValueIR, proofs map[*ValueIR]dynamicSliceProofIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
 	return sliceProofForValueIR(value, proofs, analysis)
 }
@@ -6100,7 +6120,9 @@ func BindDynamicObjectInterfaceExternalCalls(module *ModuleIR) {
 func BindXDPFragmentReadAtExternalCalls(module *ModuleIR) {
 	bindXDPFragmentReadAtExternalCalls(module)
 }
+
 func FunctionSetIR(module *ModuleIR) map[*FunctionIR]struct{} { return functionSetIR(module) }
+
 func ValidateNativeIntegerWidthsIR(function *FunctionIR, sizes types.Sizes) error {
 	return validateNativeIntegerWidthsIR(function, sizes)
 }
@@ -6120,11 +6142,16 @@ func ValidateAnalyzerMutexFlowIR(function *FunctionIR, flow *functionAnalysis, r
 type MemoryLocationIR = memoryLocationIR
 
 func FullRange(typ types.Type) integerRange { return fullRange(typ) }
+
 func ConvertRange(valueRange integerRange, destination types.Type) integerRange {
 	return convertRange(valueRange, destination)
 }
+
 func EqualRange(left, right integerRange) bool { return equalRange(left, right) }
-func RangeString(value integerRange) string    { return rangeString(value) }
+
+// RangeString formats an integerRange for diagnostic output.
+func RangeString(value integerRange) string { return rangeString(value) }
+
 func JoinRange(left, right integerRange, typ types.Type, widen bool) integerRange {
 	return joinRange(left, right, typ, widen)
 }
@@ -9077,7 +9104,9 @@ func IsCommMethodCallIR(call *CallCommonIR, packagePath string) bool {
 func XDPFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
 	return xdpFragmentReadAtCallIR(function, call)
 }
+
 func IsUnsafeFunctionIR(function *ExternalFunc) bool { return isUnsafeFunctionIR(function) }
+
 func IsUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool {
 	return isUnsafeNoEscapeFunctionIR(function)
 }
@@ -9093,8 +9122,12 @@ func IsUnsafeStringFunctionIR(function *ExternalFunc) bool { return isUnsafeStri
 func IsUnsafeStringDataFunctionIR(function *ExternalFunc) bool {
 	return isUnsafeStringDataFunctionIR(function)
 }
-func IsUnsafeStringCallIR(call *CallCommonIR) bool     { return isUnsafeStringCallIR(call) }
+
+// IsUnsafeStringCallIR reports whether call invokes unsafe.String.
+func IsUnsafeStringCallIR(call *CallCommonIR) bool { return isUnsafeStringCallIR(call) }
+
 func IsUnsafeStringDataCallIR(call *CallCommonIR) bool { return isUnsafeStringDataCallIR(call) }
+
 func AllUsersAreUnsafeStringIR(call *InstructionIR) bool {
 	return allUsersAreUnsafeStringIR(call)
 }
@@ -9106,7 +9139,9 @@ func IsUnsafeSizeAlignOffsetCallIR(call *CallCommonIR) (string, bool) {
 func EvalUnsafeSizeAlignOffsetIR(call *InstructionIR, sizes types.Sizes) (int64, bool) {
 	return evalUnsafeSizeAlignOffsetIR(call, sizes)
 }
+
 func IsUnsafePointerType(typ types.Type) bool { return isUnsafePointerType(typ) }
+
 func ValidateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
 	return validateUnsafeAddCallIR(call, analysis)
 }

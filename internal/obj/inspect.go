@@ -189,7 +189,13 @@ func Inspect(obj []byte) (Inspection, error) {
 	}
 	for n, m := range col.Maps {
 		if m != nil {
-			res.Maps = append(res.Maps, MapInfo{n, m.Type.String(), m.KeySize, m.ValueSize, m.MaxEntries})
+			res.Maps = append(res.Maps, MapInfo{
+				Name:       n,
+				Type:       m.Type.String(),
+				KeySize:    m.KeySize,
+				ValueSize:  m.ValueSize,
+				MaxEntries: m.MaxEntries,
+			})
 		}
 	}
 	slices.SortFunc(res.Programs, func(a, b ProgramInfo) int { return cmp.Compare(a.Name, b.Name) })

@@ -2854,11 +2854,15 @@ const (
 )
 
 type linearFlowMessages struct {
-	deferNotOwned, deferDup, deferReleased, deferTransferred string
-	reacquire, releaseNotOwned, releaseDefer, releaseDup     string
-	useNotLive, transferDefer, transferNotOwned              string
-	nilCheckOutside, derefNotLive                            string
-	returnLeak, panicLeak, exitLeak, tailCallLive            string
+	deferNotOwned, deferDup, deferReleased string
+	deferTransferred                       string
+	reacquire, releaseNotOwned             string
+	releaseDefer, releaseDup               string
+	useNotLive, transferDefer              string
+	transferNotOwned                       string
+	nilCheckOutside, derefNotLive          string
+	returnLeak, panicLeak                  string
+	exitLeak, tailCallLive                 string
 }
 
 type linearFlowSpec struct {
@@ -4789,28 +4793,47 @@ func CompileChannelsIR(m *ModuleIR, ps sourcePackageMap, p string, pt ebpf.Progr
 func CompileAsyncSitesIR(m *ModuleIR, ps sourcePackageMap, p string, pt ebpf.ProgramType, r map[string]mapResource, ms map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
 	return compileAsyncSitesIR(m, ps, p, pt, r, ms)
 }
-func IsChannelType(t types.Type) bool                      { return isChannelType(t) }
+
+// IsChannelType reports whether t is a Go channel type.
+func IsChannelType(t types.Type) bool { return isChannelType(t) }
+
 func ChannelResolutionCapacity(r channelResolution) uint32 { return channelResolutionCapacity(r) }
+
 func ChannelResolutionElement(r channelResolution) (types.Type, int, int) {
 	return channelResolutionElement(r)
 }
 
 func SelectionHasBufferedChannel(s channelSelect) bool { return selectionHasBufferedChannel(s) }
 
-func SelectionHasPersistentChannel(s channelSelect) bool    { return selectionHasPersistentChannel(s) }
+// SelectionHasPersistentChannel reports whether s selects over a persistent channel.
+func SelectionHasPersistentChannel(s channelSelect) bool { return selectionHasPersistentChannel(s) }
+
 func ChannelKfuncBTFTypes(c *channelCompilation) []btf.Type { return channelKfuncBTFTypes(c) }
+
 func ValidateAsyncBTFABIIR(m *ModuleIR, e *FunctionIR, ps sourcePackageMap, p string) error {
 	return validateAsyncBTFABIIR(m, e, ps, p)
 }
-func AsyncKfuncBTFTypes(a *asyncCompilation) []btf.Type        { return asyncKfuncBTFTypes(a) }
-func AsyncCallbackMetadata(s *asyncSite) *btf.Func             { return asyncCallbackMetadata(s) }
-func WorkqueueKfuncMetadata() []*btf.Func                      { return workqueueKfuncMetadata() }
+
+// AsyncKfuncBTFTypes returns the synthetic BTF types for async kfuncs.
+func AsyncKfuncBTFTypes(a *asyncCompilation) []btf.Type { return asyncKfuncBTFTypes(a) }
+
+// AsyncCallbackMetadata returns the BTF function signature for an async callback site.
+func AsyncCallbackMetadata(s *asyncSite) *btf.Func { return asyncCallbackMetadata(s) }
+
+// WorkqueueKfuncMetadata returns the BTF function metadata for workqueue kfuncs.
+func WorkqueueKfuncMetadata() []*btf.Func { return workqueueKfuncMetadata() }
+
 func ResolveAsyncKfuncIDs(kt *btf.Spec) (asyncKfuncIDs, error) { return resolveAsyncKfuncIDs(kt) }
-func AsyncQualifiedFunction(fn *FunctionIR) string             { return asyncQualifiedFunction(fn) }
+
+// AsyncQualifiedFunction returns the qualified name of async function fn.
+func AsyncQualifiedFunction(fn *FunctionIR) string { return asyncQualifiedFunction(fn) }
+
 func AsyncLaunchTargetIR(p *FunctionIR, c *CallCommonIR) (*FunctionIR, *InstructionIR, error) {
 	return asyncLaunchTargetIR(p, c)
 }
+
 func AsyncClosureBindings(c *InstructionIR) []ValueID { return asyncClosureBindings(c) }
+
 func SupportedAsyncClosureIR(p *FunctionIR, c *InstructionIR, t *FunctionIR) bool {
 	return supportedAsyncClosureIR(p, c, t)
 }
@@ -4824,7 +4847,9 @@ func IsTimeAfterFuncCallIR(fn *FunctionIR, c *CallCommonIR) bool { return isTime
 func ResolveTimeOperationExternal(fn *ExternalFunc) (string, bool) {
 	return resolveTimeOperationExternal(fn)
 }
+
 func IsTimeAfterFuncExternal(fn *ExternalFunc) bool { return isTimeAfterFuncExternal(fn) }
+
 func PlanDynamicObjectOwnership(m *ModuleIR, r map[string]mapResource, p string, al bool) (*dynamicObjectCompilation, error) {
 	return planDynamicObjectOwnership(m, r, p, al)
 }
@@ -4852,9 +4877,15 @@ func IsDynamicObjectIntrinsicIR(c objectCallee, p string) bool {
 func IsObjectFileReaderIntrinsic(c objectCallee, p string) bool {
 	return isObjectFileReaderIntrinsic(c, p)
 }
-func IsObjectReaderAt(c objectCallee, p string) bool       { return isObjectReaderAt(c, p) }
-func IsObjectWriteString(c objectCallee) bool              { return isObjectWriteString(c) }
+
+// IsObjectReaderAt reports whether c is an io.ReaderAt method call.
+func IsObjectReaderAt(c objectCallee, p string) bool { return isObjectReaderAt(c, p) }
+
+// IsObjectWriteString reports whether c is a WriteString method call.
+func IsObjectWriteString(c objectCallee) bool { return isObjectWriteString(c) }
+
 func IsArenaResourceMethod(c *CallCommonIR, p string) bool { return isArenaResourceMethod(c, p) }
+
 func ResolveKptrMethodIR(c objectCallee, p string) (kptrMethodKind, types.Type, bool) {
 	return resolveKptrMethodIR(c, p)
 }
@@ -4862,13 +4893,27 @@ func ResolveKptrMethodIR(c objectCallee, p string) (kptrMethodKind, types.Type, 
 func ResolveKernelSocketOpIR(c objectCallee, p string) (kernelSocketOpKind, bool) {
 	return resolveKernelSocketOpIR(c, p)
 }
+
 func DynamicObjectKfuncBTFTypes() []btf.Type { return dynamicObjectKfuncBTFTypes() }
-func KsockKfuncBTFTypes() []btf.Type         { return ksockKfuncBTFTypes() }
-func FileDynptrKfuncBTFTypes() []btf.Type    { return fileDynptrKfuncBTFTypes() }
-func FragmentDynptrBTF() *btf.Func           { return fragmentDynptrBTF() }
-func TaskOwnershipBTFTypes() []btf.Type      { return taskOwnershipBTFTypes() }
-func RCUKfuncBTFTypes() []btf.Type           { return rcuKfuncBTFTypes() }
-func ArenaKfuncBTFTypes() []btf.Type         { return arenaKfuncBTFTypes() }
+
+// KsockKfuncBTFTypes returns the synthetic BTF types for kernel socket kfuncs.
+func KsockKfuncBTFTypes() []btf.Type { return ksockKfuncBTFTypes() }
+
+// FileDynptrKfuncBTFTypes returns the synthetic BTF types for file dynptr kfuncs.
+func FileDynptrKfuncBTFTypes() []btf.Type { return fileDynptrKfuncBTFTypes() }
+
+// FragmentDynptrBTF returns the synthetic BTF function for fragment dynptr operations.
+func FragmentDynptrBTF() *btf.Func { return fragmentDynptrBTF() }
+
+// TaskOwnershipBTFTypes returns the synthetic BTF types for task ownership kfuncs.
+func TaskOwnershipBTFTypes() []btf.Type { return taskOwnershipBTFTypes() }
+
+// RCUKfuncBTFTypes returns the synthetic BTF types for RCU kfuncs.
+func RCUKfuncBTFTypes() []btf.Type { return rcuKfuncBTFTypes() }
+
+// ArenaKfuncBTFTypes returns the synthetic BTF types for BPF arena kfuncs.
+func ArenaKfuncBTFTypes() []btf.Type { return arenaKfuncBTFTypes() }
+
 func ArenaAllocationOrigin(fn *FunctionIR, v ValueID, p *arenaFunctionPlan) *InstructionIR {
 	return arenaAllocationOrigin(fn, v, p)
 }

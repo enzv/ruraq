@@ -138,7 +138,13 @@ func parseFields(root, spec string) (out []ContextField) {
 		if root != "" && p[1] != "" {
 			path = root + "." + p[1]
 		}
-		out = append(out, ContextField{p[0], p[1], int16(off), sz, path})
+		out = append(out, ContextField{
+			Method: p[0],
+			Member: p[1],
+			Offset: int16(off),
+			Size:   sz,
+			Path:   path,
+		})
 	}
 	return out
 }
@@ -161,7 +167,19 @@ func buildContractSpecs() []ContractSpec {
 		} else if sec == ".text" {
 			n = "export"
 		}
-		out = append(out, ContractSpec{ContractID(len(out) + 1), n, sec, m, pt, at, ctx, btfN, fl, v, fs})
+		out = append(out, ContractSpec{
+			ID:            ContractID(len(out) + 1),
+			Name:          n,
+			SectionPrefix: sec,
+			Match:         m,
+			ProgType:      pt,
+			AttachType:    at,
+			ContextName:   ctx,
+			ContextBTF:    btfN,
+			Flags:         fl,
+			Verdicts:      v,
+			Fields:        fs,
+		})
 	}
 	const ab = "abcdefghijklmnopqrstuvwxyzAB"
 	ptL := [28]eb.ProgramType{
@@ -358,9 +376,12 @@ func VerdictABIValue(spec ContractSpec, v uint8) (int32, bool) {
 }
 
 func fvar(n string, t ty.Type) *ty.Var { return ty.NewField(token.NoPos, nil, n, t, false) }
-func unT(t ty.Type) ty.Type            { return ty.Unalias(t).Underlying() }
-func ef(f string, a ...any) error      { return diag.Errorf(f, a...) }
-func eqT(a, b ty.Type) bool            { return ty.Identical(ty.Unalias(a), ty.Unalias(b)) }
+
+func unT(t ty.Type) ty.Type { return ty.Unalias(t).Underlying() }
+
+func ef(f string, a ...any) error { return diag.Errorf(f, a...) }
+
+func eqT(a, b ty.Type) bool { return ty.Identical(ty.Unalias(a), ty.Unalias(b)) }
 
 func tupTypes(t *ty.Tuple) []ty.Type {
 	if t == nil || t.Len() == 0 {
@@ -556,14 +577,27 @@ func MakeABIFrameLayout(srcs, stors []ty.Type, fs []*ty.Var, fls map[int]*Functi
 	if size < 0 || size > isa.MaxStackBytes || align <= 0 || align > 8 {
 		return z, ef("frame has unsupported size %d or alignment %d", size, align)
 	}
-	offs, fr := sz.Offsetsof(fs), ABIFrame{s, make([]ABIField, len(fs)), int(size), int(align)}
+	offs, fr := sz.Offsetsof(fs), ABIFrame{
+		Type:      s,
+		Fields:    make([]ABIField, len(fs)),
+		Size:      int(size),
+		Alignment: int(align),
+	}
 	for i, src := range srcs {
 		off, fsz, fal := offs[i], sz.Sizeof(stors[i]), sz.Alignof(stors[i])
 		if off < 0 || fsz < 0 || fal <= 0 || fal > 8 || off > size || fsz > size-off {
 			return z, ef("field %d is outside the frame layout", i+1)
 		}
 		f := &fr.Fields[i]
-		*f = ABIField{fs[i].Name(), src, stors[i], off, fsz, fal, nil, nil, fls[i]}
+		*f = ABIField{
+			Name:       fs[i].Name(),
+			SourceType: src,
+			Storage:    stors[i],
+			Offset:     off,
+			Size:       fsz,
+			Alignment:  fal,
+			Function:   fls[i],
+		}
 		if sl, isS := SupportedSliceParameterType(src), IsStringType(src); sl || isS {
 			n, k := 2, "string"
 			if sl {
@@ -605,7 +639,14 @@ func FunctionValueStorage(pl FunctionParameterPlan, sz ty.Sizes) (ty.Type, *Func
 	l := &FunctionValueFrameLayout{pl.Target, offs[0], make([]ABIField, len(pl.FreeVars))}
 	for i, fv := range pl.FreeVars {
 		t := fv.Type
-		l.CaptureFields[i] = ABIField{fs[i+1].Name(), t, t, offs[i+1], sz.Sizeof(t), sz.Alignof(t), nil, nil, nil}
+		l.CaptureFields[i] = ABIField{
+			Name:       fs[i+1].Name(),
+			SourceType: t,
+			Storage:    t,
+			Offset:     offs[i+1],
+			Size:       sz.Sizeof(t),
+			Alignment:  sz.Alignof(t),
+		}
 	}
 	return s, l, nil
 }
@@ -817,7 +858,12 @@ func LayoutSubprogramResults(s *ty.Signature, sz ty.Sizes) (z SubprogramResultLa
 		return z, ef("function has no indirect result type")
 	}
 	rs := tupTypes(s.Results())
-	l := SubprogramResultLayout{typ, make([]int64, len(rs)), int(sz.Sizeof(typ)), int(sz.Alignof(typ))}
+	l := SubprogramResultLayout{
+		Type:      typ,
+		Offsets:   make([]int64, len(rs)),
+		Size:      int(sz.Sizeof(typ)),
+		Alignment: int(sz.Alignof(typ)),
+	}
 	if ds, ok := typ.(*ty.Struct); ok && len(rs) > 1 {
 		l.Offsets = sz.Offsetsof(StructFields(ds))
 	}

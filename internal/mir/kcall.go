@@ -200,7 +200,18 @@ func buildOpSpecTable() []OpSpec {
 	sp := st.Split
 	var ops []OpSpec
 	add := func(cat OpCategory, sym string, fn ba.BuiltinFunc, kf, mS, flS, lcS, rS, aS, retS string) {
-		ops = append(ops, OpSpec{sym, cat, fn, kf, mk(mS), decFlags(flS), LifecycleKind(decEnum(lcT, lcS)), ResourceKind(decEnum(resT, rS)), decArgs(aS), RetKind(decEnum(retT, retS))})
+		ops = append(ops, OpSpec{
+			GoSym:        sym,
+			Category:     cat,
+			Helper:       fn,
+			Kfunc:        kf,
+			AllowedKinds: mk(mS),
+			Flags:        decFlags(flS),
+			Lifecycle:    LifecycleKind(decEnum(lcT, lcS)),
+			Resource:     ResourceKind(decEnum(resT, rS)),
+			Args:         decArgs(aS),
+			Ret:          RetKind(decEnum(retT, retS)),
+		})
 	}
 	for _, r := range sp(`task_acquire|N|t|GRN|A|T||~Task).Acquire
 task_release|V|t|GD|R|T||~Task).Close
@@ -312,12 +323,26 @@ E|bzlsf||||B|D`, "\n")
 	batch := func(cat OpCategory, pfx string, mask uint64, fl OpFlags, ret RetKind, a, names string) {
 		da := decArgs(a)
 		for _, s := range st.Fields(names) {
-			ops = append(ops, OpSpec{pfx + s, cat, 0, "", mask, fl, 0, 0, da, ret})
+			ops = append(ops, OpSpec{
+				GoSym:        pfx + s,
+				Category:     cat,
+				AllowedKinds: mask,
+				Flags:        fl,
+				Args:         da,
+				Ret:          ret,
+			})
 		}
 	}
 	for _, it := range st.Fields("XDP:X TC:T CgroupSKB:d SocketFilter:u LWT:w SKSKB:S SocketMessage:M ReusePort:v FlowDissector:n SockOpt:c") {
 		r, k, _ := st.Cut(it, ":")
-		ops = append(ops, OpSpec{"(*ruraq." + r + ").Bytes", CtxField, 0, "", mk(k), Pure, 0, 0, decArgs("c"), RetSlice})
+		ops = append(ops, OpSpec{
+			GoSym:        "(*ruraq." + r + ").Bytes",
+			Category:     CtxField,
+			AllowedKinds: mk(k),
+			Flags:        Pure,
+			Args:         decArgs("c"),
+			Ret:          RetSlice,
+		})
 	}
 	for _, r := range sp(`Sock|Family Type Protocol|a
 SockAddr|Family Type Protocol|b
@@ -589,7 +614,20 @@ func buildKernelCallTable() []KernelCallSpec {
 				}
 				ex, ko := execs[m[1][0]-'0'], KfuncOwnershipEffect(op.Lifecycle)
 				s.Programs = slices.Clone(ex.AllowedKinds)
-				s.Operation = KernelOperationContract{op.Kfunc, s.Resource, kfl, ko, m[0], ex, true, true, pc, op.Ret == RetPtr || op.Ret == RetPtrNull, op.Ret == RetVoid, abi}
+				s.Operation = KernelOperationContract{
+					Symbol:            op.Kfunc,
+					Resource:          s.Resource,
+					Flags:             kfl,
+					Ownership:         ko,
+					MemoryEffect:      m[0],
+					Execution:         ex,
+					RequiresGPL:       true,
+					RequiresKernelBTF: true,
+					ParamCount:        pc,
+					ReturnsPointer:    op.Ret == RetPtr || op.Ret == RetPtrNull,
+					ReturnsVoid:       op.Ret == RetVoid,
+					ABIVariant:        abi,
+				}
 				s.Ownership = [6]ResourceOwnership{0, OwnershipAcquire, OwnershipTrustedArg, OwnershipRelease, OwnershipTrustedArg, OwnershipRelease}[ko]
 				if s.Ownership == OwnershipAcquire {
 					s.ReleaseBy = kernelResourceCatalog[s.Resource].ReleaseKfunc

@@ -18,36 +18,51 @@ import (
 )
 
 const (
-	CapBTF        = "btf"
+	// CapBTF identifies a kernel BTF type requirement.
+	CapBTF = "btf"
+	// CapHelperCall identifies a BPF helper function requirement.
 	CapHelperCall = "helper"
-	CapKfunc      = "kfunc"
-	CapCallback   = "callback"
-	CapLock       = "lock"
-	CapMap        = "map"
+	// CapKfunc identifies a kernel kfunc requirement.
+	CapKfunc = "kfunc"
+	// CapCallback identifies a kernel callback requirement.
+	CapCallback = "callback"
+	// CapLock identifies a BPF spin-lock requirement.
+	CapLock = "lock"
+	// CapMap identifies an eBPF map type requirement.
+	CapMap = "map"
 
 	capRules = "kfunc:bpf_wq_:callback:workqueue kfunc:bpf_wq_:btf:bpf_wq kfunc:bpf_iter_num_:btf:bpf_iter_num kfunc:spin_lock:btf:bpf_spin_lock :spin_lock:lock:bpf_spin_lock helper:SpinLock:lock:bpf_spin_lock"
 )
 
+// Capability describes optional attachment metadata for an eBPF program.
 type Capability struct {
 	AttachType *ebpf.AttachType `json:"attachType,omitempty"`
 	AttachTo   string           `json:"attachTo,omitempty"`
 	Flags      uint32           `json:"flags"`
 }
+
+// Requirement records a single kernel capability required by an eBPF program.
 type Requirement struct {
 	Kind   string `json:"kind"`
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
 }
+
+// CapabilityError reports a missing kernel capability detected during verification.
 type CapabilityError struct {
 	Requirement Requirement
 	Detail      string
 }
+
+// VerifyResult summarizes the verified program entry, type, mode, and requirements.
 type VerifyResult struct {
 	Requirements []Requirement
-
-	Entry, ProgramType, Mode string
+	Entry        string
+	ProgramType  string
+	Mode         string
 }
 
+// Error formats the missing capability error message.
 func (e *CapabilityError) Error() string {
 	if e == nil {
 		return "ruraq: capability error"
@@ -55,9 +70,14 @@ func (e *CapabilityError) Error() string {
 	return fmt.Sprintf("ruraq: missing %s %q: %s", e.Requirement.Kind, e.Requirement.Name, e.Detail)
 }
 
+// VerifyObject validates that entry program en in ELF object obj satisfies the
+// target kernel's capabilities via BTF spec kb or a live kernel load.
 func VerifyObject(obj []byte, en string, kb *btf.Spec) (*VerifyResult, error) {
-	if len(obj) == 0 || strings.TrimSpace(en) == "" {
-		return nil, diag.Errorf("%s", sel(len(obj) == 0, "non-empty ELF", "entry name"))
+	if len(obj) == 0 {
+		return nil, diag.Errorf("non-empty ELF")
+	}
+	if strings.TrimSpace(en) == "" {
+		return nil, diag.Errorf("entry name")
 	}
 	sp, err := loadSpec(obj)
 	if err != nil {
@@ -67,31 +87,52 @@ func VerifyObject(obj []byte, en string, kb *btf.Spec) (*VerifyResult, error) {
 	if p == nil {
 		return nil, diag.Errorf("entry %q is absent from the ELF", en)
 	}
-	if p.Type == 0 {
+	if p.Type == ebpf.UnspecifiedProgram {
 		return nil, diag.Errorf("entry %q has invalid program type", en)
 	}
-	rq, pt := RequirementsForProgram(p, sp.Maps), map[ebpf.ProgramType]string{1: "socket", 3: "tc", 4: "action", 27: "struct_ops"}[p.Type]
+	rq := RequirementsForProgram(p, sp.Maps)
+	pt := map[ebpf.ProgramType]string{
+		ebpf.SocketFilter: "socket",
+		ebpf.SchedCLS:     "tc",
+		ebpf.SchedACT:     "action",
+		ebpf.StructOps:    "struct_ops",
+	}[p.Type]
 	if pt == "" {
 		pt = strings.ToLower(p.Type.String())
 	}
 	if kb != nil {
 		for _, r := range rq {
-			if r.Kind == CapBTF && r.Name != "vmlinux" || r.Kind == CapKfunc {
+			if (r.Kind == CapBTF && r.Name != "vmlinux") || r.Kind == CapKfunc {
 				if _, e := kb.AnyTypeByName(r.Name); e != nil {
-					return nil, &CapabilityError{r, e.Error()}
+					return nil, &CapabilityError{
+						Requirement: r,
+						Detail:      e.Error(),
+					}
 				}
 			}
 		}
-		return &VerifyResult{rq, en, pt, "btf"}, nil
+		return &VerifyResult{
+			Requirements: rq,
+			Entry:        en,
+			ProgramType:  pt,
+			Mode:         "btf",
+		}, nil
 	}
 	c, err := ebpf.NewCollectionWithOptions(IsolateSingleProgramSpec(sp, en), ebpf.CollectionOptions{})
 	if err != nil {
 		return nil, diag.Wrap("verify load", err)
 	}
 	c.Close()
-	return &VerifyResult{rq, en, pt, "kernel"}, nil
+	return &VerifyResult{
+		Requirements: rq,
+		Entry:        en,
+		ProgramType:  pt,
+		Mode:         "kernel",
+	}, nil
 }
 
+// IsolateSingleProgramSpec returns a copy of sp containing only program en with
+// map pinning cleared.
 func IsolateSingleProgramSpec(sp *ebpf.CollectionSpec, en string) *ebpf.CollectionSpec {
 	iso := sp.Copy()
 	maps.DeleteFunc(iso.Programs, func(k string, _ *ebpf.ProgramSpec) bool { return k != en })
@@ -103,16 +144,18 @@ func IsolateSingleProgramSpec(sp *ebpf.CollectionSpec, en string) *ebpf.Collecti
 	return iso
 }
 
+// RequirementsForProgram extracts the sorted set of kernel capabilities needed
+// by program p and its maps ms.
 func RequirementsForProgram(p *ebpf.ProgramSpec, ms map[string]*ebpf.MapSpec) []Requirement {
 	if p == nil {
 		return nil
 	}
 	rq := map[string]Requirement{}
 	add := func(k, n, r string) {
-		rq[k+":"+n] = Requirement{k, n, r}
+		rq[k+":"+n] = Requirement{Kind: k, Name: n, Reason: r}
 		for c := range strings.FieldsSeq(capRules) {
 			if f := strings.Split(c, ":"); (f[0] == "" || k == f[0]) && strings.Contains(n, f[1]) {
-				rq[f[2]+":"+f[3]] = Requirement{f[2], f[3], f[1]}
+				rq[f[2]+":"+f[3]] = Requirement{Kind: f[2], Name: f[3], Reason: f[1]}
 			}
 		}
 	}
@@ -140,6 +183,8 @@ func RequirementsForProgram(p *ebpf.ProgramSpec, ms map[string]*ebpf.MapSpec) []
 	})
 }
 
+// StructOpsAttachmentRoot returns the struct_ops type name when p is a
+// struct_ops program with an AttachTo target of the form "type:member".
 func StructOpsAttachmentRoot(p *ebpf.ProgramSpec) string {
 	if p != nil && p.Type == ebpf.StructOps {
 		if r, m, _ := strings.Cut(p.AttachTo, ":"); m != "" {

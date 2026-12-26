@@ -57,7 +57,9 @@ var btfUInt = btfInt("unsigned int", 4, 0)
 func btfInt(n string, sz uint32, enc btf.IntEncoding) *btf.Int {
 	return &btf.Int{Name: n, Size: sz, Encoding: enc}
 }
+
 func btfPtr(t btf.Type) *btf.Pointer { return &btf.Pointer{Target: t} }
+
 func btfArr(elem btf.Type, n uint32) *btf.Array {
 	return &btf.Array{Index: btfInt("int", 4, btf.Signed), Type: elem, Nelems: n}
 }
@@ -73,10 +75,14 @@ func kpM(n string, off uint32, t btf.Type) btf.Member {
 func kp(goN, btfN string, sz uint32, ms ...btf.Member) KernelProjection {
 	return KernelProjection{GoName: goN, Root: kpS(btfN, sz, ms...)}
 }
-func unBTF(t btf.Type) btf.Type                 { return btf.UnderlyingType(t) }
-func unGo(t types.Type) types.Type              { return types.Unalias(t) }
+
+func unBTF(t btf.Type) btf.Type { return btf.UnderlyingType(t) }
+
+func unGo(t types.Type) types.Type { return types.Unalias(t) }
+
 func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(stdmaps.Keys(m)) }
-func alignUp(v, a int64) int64                  { a = max(1, a); return (v + a - 1) &^ (a - 1) }
+
+func alignUp(v, a int64) int64 { a = max(1, a); return (v + a - 1) &^ (a - 1) }
 
 func derefGo(t types.Type) types.Type {
 	if t != nil {

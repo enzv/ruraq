@@ -39,7 +39,8 @@ const (
 	hostLayoutHint = "; add `_ structs.HostLayout` to enforce C-ABI layout"
 )
 
-func un(t types.Type) types.Type    { return types.Unalias(t) }
+func un(t types.Type) types.Type { return types.Unalias(t) }
+
 func aErr(f string, a ...any) error { return FormatError(f, a...) }
 
 func defOf(fn *FunctionIR, id ValueID) *InstructionIR {
@@ -560,6 +561,7 @@ type fixCtx struct {
 }
 
 func (x fixCtx) covers(n ast.Node) bool { return n.Pos() <= x.pos && x.pos <= n.End() }
+
 func (x fixCtx) fn() (*ast.FuncDecl, bool) {
 	return findNode(func(d *ast.FuncDecl) bool { return d.Body != nil && x.covers(d) }, x.pass.Files...)
 }

@@ -16,14 +16,22 @@ import (
 	"ruraq.dev/internal/obj"
 )
 
-func HasHostLayout(st *types.Struct) bool      { return obj.HasHostLayout(st) }
+// HasHostLayout reports whether st embeds structs.HostLayout.
+func HasHostLayout(st *types.Struct) bool { return obj.HasHostLayout(st) }
+
 func IsHostLayoutMarkerType(t types.Type) bool { return obj.IsHostLayoutMarkerType(t) }
+
 func IsZeroSizedMarkerField(t types.Type, s types.Sizes) bool {
 	return obj.IsZeroSizedMarkerField(t, s)
 }
-func TypeSizeof(t types.Type, s types.Sizes) int64          { return obj.TypeSizeof(t, s) }
+
+// TypeSizeof returns the ABI byte size of t under sizes s.
+func TypeSizeof(t types.Type, s types.Sizes) int64 { return obj.TypeSizeof(t, s) }
+
 func StructOffsets(st *types.Struct, s types.Sizes) []int64 { return obj.StructOffsets(st, s) }
-func ValidateHostLayoutBoundary(t types.Type) error         { return obj.ValidateHostLayoutBoundary(t) }
+
+// ValidateHostLayoutBoundary validates that t satisfies host-layout boundary rules.
+func ValidateHostLayoutBoundary(t types.Type) error { return obj.ValidateHostLayoutBoundary(t) }
 
 func StructFields(st *types.Struct) []*types.Var {
 	out := make([]*types.Var, st.NumFields())
@@ -157,6 +165,7 @@ func TypeContainsTypeParam(typ types.Type, seen map[types.Type]bool) bool {
 }
 
 func basicOf(t types.Type) (*types.Basic, bool) { return underlyingOf[*types.Basic](t) }
+
 func hasBasicInfo(t types.Type, m types.BasicInfo) bool {
 	b, ok := basicOf(t)
 	return ok && b.Info()&m != 0
@@ -178,10 +187,16 @@ func namedObj(t types.Type) (*types.TypeName, bool) {
 	return nil, false
 }
 
-func IsBool(t types.Type) bool    { return hasBasicInfo(t, types.IsBoolean) }
+// IsBool reports whether t is a boolean basic type.
+func IsBool(t types.Type) bool { return hasBasicInfo(t, types.IsBoolean) }
+
 func IsInteger(t types.Type) bool { return hasBasicInfo(t, types.IsInteger) }
-func IsFloat(t types.Type) bool   { return hasBasicInfo(t, types.IsFloat) }
+
+// IsFloat reports whether t is a floating-point basic type.
+func IsFloat(t types.Type) bool { return hasBasicInfo(t, types.IsFloat) }
+
 func IsComplex(t types.Type) bool { return hasBasicInfo(t, types.IsComplex) }
+
 func IsScalar(t types.Type) bool {
 	return hasBasicInfo(t, types.IsBoolean|types.IsInteger|types.IsFloat)
 }
@@ -195,11 +210,21 @@ func IsErrorType(t types.Type) bool {
 	e := types.Universe.Lookup("error")
 	return t != nil && e != nil && types.Identical(types.Unalias(t), e.Type())
 }
-func IsInterfaceType(t types.Type) bool    { _, ok := underlyingOf[*types.Interface](t); return ok }
-func IsSliceType(t types.Type) bool        { _, ok := underlyingOf[*types.Slice](t); return ok }
-func IsPointerType(t types.Type) bool      { _, ok := underlyingOf[*types.Pointer](t); return ok }
-func IsChannelType(t types.Type) bool      { _, ok := underlyingOf[*types.Chan](t); return ok }
+
+// IsInterfaceType reports whether t has an interface underlying type.
+func IsInterfaceType(t types.Type) bool { _, ok := underlyingOf[*types.Interface](t); return ok }
+
+// IsSliceType reports whether t has a slice underlying type.
+func IsSliceType(t types.Type) bool { _, ok := underlyingOf[*types.Slice](t); return ok }
+
+// IsPointerType reports whether t has a pointer underlying type.
+func IsPointerType(t types.Type) bool { _, ok := underlyingOf[*types.Pointer](t); return ok }
+
+// IsChannelType reports whether t has a channel underlying type.
+func IsChannelType(t types.Type) bool { _, ok := underlyingOf[*types.Chan](t); return ok }
+
 func IsMapParameterType(t types.Type) bool { _, ok := underlyingOf[*types.Map](t); return ok }
+
 func IsUnsafePointerType(t types.Type) bool {
 	b, ok := basicOf(t)
 	return ok && b.Kind() == types.UnsafePointer
@@ -283,6 +308,7 @@ func isLocalAllocStructTypeSeen(t types.Type, seen map[types.Type]bool) bool {
 }
 
 func IsContextType(t types.Type, pkg, name string) bool { return IsNamedPointerType(t, pkg, name) }
+
 func IsNamedPointerType(t types.Type, pkg, name string) bool {
 	p, ok := underlyingOf[*types.Pointer](t)
 	if !ok {
@@ -409,7 +435,9 @@ const (
 	BPFFlagMMapable   uint32 = 1 << 10
 )
 
-func (m MapFlagMask) Has(f MapFlagMask) bool   { return m&f == f }
+// Has reports whether all flags in f are set in m.
+func (m MapFlagMask) Has(f MapFlagMask) bool { return m&f == f }
+
 func (m MapTraitMask) Has(f MapTraitMask) bool { return m&f == f }
 
 var mapSpecs = func() []MapSpec {
@@ -926,6 +954,7 @@ func (l *GlobalLayout) SetAddress(g *Global, a GlobalAddress) {
 		l.Locations[g] = a
 	}
 }
+
 func (l *GlobalLayout) IsUsed(g *Global) bool { return l != nil && g != nil && l.UsedIR[g] }
 
 func (l *GlobalLayout) SectionsForUsedGlobals() (out []obj.DataSection) {
@@ -1176,7 +1205,14 @@ func RodataSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global,
 				if len(b.Raw) >= int(hi*b.Stride) {
 					raw = b.Raw[int(lo*b.Stride):int(hi*b.Stride)]
 				}
-				return rg, RodataSliceInfo{b.ElemType, hi - lo, b.Stride, b.Align, b.Offset + lo*b.Stride, raw}, true
+				return rg, RodataSliceInfo{
+					ElemType: b.ElemType,
+					Length:   hi - lo,
+					Stride:   b.Stride,
+					Align:    b.Align,
+					Offset:   b.Offset + lo*b.Stride,
+					Raw:      raw,
+				}, true
 			}
 		}
 		return gl, info, ok

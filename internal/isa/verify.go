@@ -5,6 +5,7 @@ package isa
 
 import (
 	"math/bits"
+	"slices"
 	"sync"
 
 	"github.com/cilium/ebpf"
@@ -128,6 +129,7 @@ type KnownBits struct {
 }
 
 func (k KnownBits) tnum() Tnum { return Tnum{Val: k.KnownOne, Mask: ^(k.KnownOne | k.KnownZero)} }
+
 func kbFromTnum(t Tnum) KnownBits {
 	return KnownBits{KnownZero: ^(t.Val | t.Mask), KnownOne: t.Val}
 }
@@ -255,7 +257,7 @@ func (s FiniteValueSet) Join(other FiniteValueSet) FiniteValueSet {
 	}
 	out := s
 	for _, v := range other.Vals[:other.Count] {
-		if has(out.Vals[:out.Count], v) {
+		if slices.Contains(out.Vals[:out.Count], v) {
 			continue
 		}
 		if int(out.Count) == len(out.Vals) {
@@ -829,7 +831,10 @@ func AnalyzeAndVerifyWithOptions(insns asm.Instructions, frameUsed int16, initRe
 					}
 				}
 			case eff.IsMemoryLoad:
-				srcReg := sel(eff.IsAtomic, inst.Dst, inst.Src)
+				srcReg := inst.Src
+				if eff.IsAtomic {
+					srcReg = inst.Dst
+				}
 				src := vals[i][srcReg]
 				if srcReg == asm.R10 {
 					in.SetRange(inst.Offset, int(eff.MemSize))
@@ -889,10 +894,18 @@ func checkStackAccess(pc int, inst asm.Instruction, off, sz int32, iterSlots ite
 		return diag.Errorf("pre-emit: insn %d (%v) accesses out-of-range stack offset %d", pc, inst, off)
 	}
 	if sz > 1 && off%sz != 0 {
-		return diag.Errorf("pre-emit: insn %d (%v) misaligned stack %s off %d size %d", pc, inst, sel(write, "store", "load"), off, sz)
+		op := "load"
+		if write {
+			op = "store"
+		}
+		return diag.Errorf("pre-emit: insn %d (%v) misaligned stack %s off %d size %d", pc, inst, op, off, sz)
 	}
 	if !iterSlots.isEmpty() && iterSlots.overlaps(iterNumOverlapMask(off, sz, maxStack)) {
-		return diag.Errorf("pre-emit: insn %d (%v) %s active bpf_iter_num slot at stack offset %d", pc, inst, sel(write, "overwrites", "accesses"), off)
+		op := "accesses"
+		if write {
+			op = "overwrites"
+		}
+		return diag.Errorf("pre-emit: insn %d (%v) %s active bpf_iter_num slot at stack offset %d", pc, inst, op, off)
 	}
 	return nil
 }

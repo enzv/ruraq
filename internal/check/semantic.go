@@ -4383,9 +4383,14 @@ func FunctionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, 
 func ResolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool) {
 	return resolveSemanticOperationIR(function)
 }
+
 func SyncMutexOperationIR(call *CallCommonIR) (string, bool) { return syncMutexOperationIR(call) }
-func IsSyncMutexType(typ types.Type) bool                    { return isSyncMutexType(typ) }
-func HasSemanticReferrersIR(value *ValueIR) bool             { return hasSemanticReferrersIR(value) }
+
+// IsSyncMutexType reports whether typ is sync.Mutex.
+func IsSyncMutexType(typ types.Type) bool { return isSyncMutexType(typ) }
+
+// HasSemanticReferrersIR reports whether value has any non-metadata IR users.
+func HasSemanticReferrersIR(value *ValueIR) bool { return hasSemanticReferrersIR(value) }
 
 func IsContextAllocationIR(instruction *InstructionIR, packagePath string) bool {
 	return isContextAllocationIR(instruction, packagePath)
@@ -4434,6 +4439,7 @@ func ValidKernelBTFPath(path string, allowEmpty bool) bool {
 func WrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, err error) error {
 	return wrapSemanticError(fset, pos, reason, err)
 }
+
 func ReachableBlocksIR(function *FunctionIR) []*BlockIR { return reachableBlocksIR(function) }
 
 // semanticOperation is a Go operation whose implementation needs a target

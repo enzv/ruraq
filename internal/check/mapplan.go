@@ -3685,7 +3685,9 @@ func MapResourceType(t types.Type, path string) (mapKindContract, bool) {
 func MapResourceTypeForGlobal(global *GlobalIR, path string) (mapKindContract, bool) {
 	return mapResourceTypeForGlobal(global, path)
 }
+
 func NativeResourceType(t types.Type, path string) bool { return nativeResourceType(t, path) }
+
 func IsMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 	return isMapDescriptorIR(global, packagePath)
 }
@@ -3697,9 +3699,14 @@ func IsMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath st
 func IsProgramArrayType(t types.Type, packagePath string) bool {
 	return isProgramArrayType(t, packagePath)
 }
+
 func IsNetInterfaceType(t types.Type) bool { return isNetInterfaceType(t) }
-func IsNetConnType(t types.Type) bool      { return isNetConnType(t) }
+
+// IsNetConnType reports whether t is net.Conn.
+func IsNetConnType(t types.Type) bool { return isNetConnType(t) }
+
 func MapParameterType(typ types.Type) bool { return mapParameterType(typ) }
+
 func IsNilableValueIR(function *FunctionIR, id ValueID) bool {
 	return isNilableValueIR(function, id)
 }

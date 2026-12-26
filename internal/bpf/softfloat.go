@@ -2032,7 +2032,9 @@ const (
 type softFloatLowerer struct{}
 
 func (l *softFloatLowerer) reservedRegs(_ *FunctionIR) []asm.Register { return nil }
-func (l *softFloatLowerer) reserveStack(_ *backend) error             { return nil }
+
+func (*softFloatLowerer) reserveStack(_ *backend) error { return nil }
+
 func (l *softFloatLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, error) {
 	return false, nil
 }

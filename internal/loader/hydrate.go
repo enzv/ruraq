@@ -2091,7 +2091,8 @@ func evalConstantConvert(val constant.Value, dstType types.Type) (constant.Value
 	return nil, false
 }
 
-func isSCCPBoolType(typ types.Type) bool           { return mir.IsBool(typ) }
+func isSCCPBoolType(typ types.Type) bool { return mir.IsBool(typ) }
+
 func isSCCPScalarOrStringType(typ types.Type) bool { return mir.IsScalar(typ) || mir.IsStringType(typ) }
 
 func isZeroEnabledEnvPackage(pkgPath string) bool {
