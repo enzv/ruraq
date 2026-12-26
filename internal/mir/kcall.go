@@ -52,6 +52,7 @@ const (
 	OpRCU
 	OpDestructive
 	OpArenaArg
+	OpAllowInWQ
 )
 
 const (
@@ -152,7 +153,7 @@ func decBits(tab, s string) (m uint16) {
 	return m
 }
 
-func decFlags(s string) OpFlags { return OpFlags(decBits("GSILPNRDA", s)) }
+func decFlags(s string) OpFlags { return OpFlags(decBits("GSILPNRDAW", s)) }
 
 func decEnum(tab, s string) uint8 {
 	if s != "" {
@@ -218,9 +219,10 @@ task_release|V|t|GD|R|T||~Task).Close
 rcu_read_lock|V||G
 rcu_read_unlock|V||G
 ksock_create|N|psp|GSLN|A|X|Y|@ksockCreate
-ksock_connect|E|tps|GSL|B|X|Y|@ksockConnect
+ksock_connect|E|tps|GSLW|B|X|Y|@ksockConnect
 ksock_acquire|N|t|GRN|A|X|Z|@ksockAcquire
-ksock_send|E|tbz|GSL|B|X|Z|@ksockSend
+ksock_send|E|tbz|GSLW|B|X|Z|@ksockSend
+ksock_sendto|E|tbzps|GSLW|B|X|Z|(*net.UDPConn).WriteToUDPAddrPort
 ksock_release|V|t|GD|R|X|Z|@ksockRelease
 dynptr_from_file|E|tfl|GSL|I|D|L|@fileDynptrFromFile
 dynptr_file_discard|E|l|GLD|D|D|L|@fileDynptrDiscard
@@ -580,7 +582,7 @@ func buildKernelCallTable() []KernelCallSpec {
 		{[]eb.ProgramType{ls}, []string{"bprm_check_security"}, true, nil, true},
 	}
 	opM := map[string][2]string{}
-	for _, it := range st.Fields("task_acquire:read_trusted_ref:0 task_release:consume_owned_ref:0 rcu_read_lock:enter_rcu_read:0 rcu_read_unlock:exit_rcu_read:0 ksock_create:read_opts_write_errno:1 ksock_connect:read_addr_union:1 ksock_acquire:read_protected_ref:2 ksock_send:read_payload_buffer:3 ksock_release:consume_owned_ref:2 dynptr_from_file:init_file_dynptr_slot:4 dynptr_file_discard:consume_file_dynptr_slot:4 iter_num_new:init_iter_num_slot:0 iter_num_next:advance_iter_num_slot:0 iter_num_destroy:consume_iter_num_slot:0") {
+	for it := range st.FieldsSeq("task_acquire:read_trusted_ref:0 task_release:consume_owned_ref:0 rcu_read_lock:enter_rcu_read:0 rcu_read_unlock:exit_rcu_read:0 ksock_create:read_opts_write_errno:1 ksock_connect:read_addr_union:1 ksock_acquire:read_protected_ref:2 ksock_send:read_payload_buffer:3 ksock_sendto:read_payload_and_addr:3 ksock_release:consume_owned_ref:2 dynptr_from_file:init_file_dynptr_slot:4 dynptr_file_discard:consume_file_dynptr_slot:4 iter_num_new:init_iter_num_slot:0 iter_num_next:advance_iter_num_slot:0 iter_num_destroy:consume_iter_num_slot:0") {
 		p := st.Split(it, ":")
 		opM["bpf_"+p[0]] = [2]string{p[1], p[2]}
 	}

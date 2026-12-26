@@ -85,6 +85,7 @@ const (
 	ContractXDPFrags
 	ContractAllowBare
 	ContractAllowTargetSlash
+	ContractReadOnlyCtx
 )
 
 const (
@@ -155,7 +156,7 @@ func buildContractSpecs() []ContractSpec {
 		mE, mS, mC         = MatchExact, MatchPrefixSlash, MatchPrefixColon
 		vB, vX             = VerdictsBinary, VerdictsXDP
 	)
-	pf, cf := parseFields, func(s string) ContractFlags { return ContractFlags(decBits("SPCAOFBT", s)) }
+	pf, cf := parseFields, func(s string) ContractFlags { return ContractFlags(decBits("SPCAOFBTR", s)) }
 	var out []ContractSpec
 	add := func(sec string, m SectionMatchKind, pt eb.ProgramType, at eb.AttachType, ctx, btfN string, fl ContractFlags, v VerdictMask, fs []ContextField) {
 		if at != 0 {
@@ -250,9 +251,9 @@ sk_msg|z|v|PCO|SocketMessage||B
 *fmod_ret|p|y|
 *fmod_ret.s|p|y|S
 *tp_btf|p|z|
-*lsm|A|A|
-*lsm.s|A|A|S
-*lsm_cgroup|A|B|
+*lsm|A|A|R
+*lsm.s|A|A|SR
+*lsm_cgroup|A|B|R
 *freplace|q||
 *struct_ops|B||B
 *struct_ops.s|B||SB`, "\n") {
@@ -358,6 +359,20 @@ func LookupContractByName(n string) (z ContractSpec, _ bool) {
 	}
 	c, ok := findSpec(contractSpecTable, func(c ContractSpec) bool { return c.SectionPrefix == n })
 	return cloneC(c), ok
+}
+
+// ValidateFreplaceTarget enforces Linux 7.4 freplace attach guards.
+func ValidateFreplaceTarget(target ContractSpec) error {
+	if target.Flags&ContractSleepable != 0 {
+		return ef("freplace: cannot attach to sleepable target %s", target.Name)
+	}
+	if target.ProgType == eb.RawTracepointWritable {
+		return ef("freplace: cannot attach to writable raw_tp target %s", target.Name)
+	}
+	if target.AttachType == eb.AttachTraceIter {
+		return ef("freplace: cannot attach to iterator target %s", target.Name)
+	}
+	return nil
 }
 
 func VerdictABIValue(spec ContractSpec, v uint8) (int32, bool) {

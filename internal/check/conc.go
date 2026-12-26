@@ -335,7 +335,7 @@ type channelMutation = mir.ChannelMutation
 // be represented by one persistent kernel map value. It adds those generated
 // maps before asynchronous work items are allocated, so both paths reference
 // the same collection resources.
-func compileChannelsIR(
+func CompileChannelsIR(
 	module *ModuleIR,
 	packageSources sourcePackageMap,
 	sourcePackagePath string,
@@ -1828,7 +1828,8 @@ func (channels *channelPlanner) makeResource(global *types.Var, capacity uint32,
 	}, nil
 }
 
-func channelKfuncBTFTypes(channels *channelCompilation) []btf.Type {
+// ChannelKfuncBTFTypes returns synthetic BTF types for channel spin-lock kfuncs.
+func ChannelKfuncBTFTypes(channels *channelCompilation) []btf.Type {
 	if channels == nil || len(channels.ByGlobal) == 0 {
 		return nil
 	}
@@ -1975,7 +1976,7 @@ type asyncSite = mir.AsyncSite
 type asyncCompilation = mir.AsyncCompilation
 
 // compileAsyncSitesIR plans asynchronous launches from the canonical module IR.
-func compileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
+func CompileAsyncSitesIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
 	if module == nil || module.Entry == nil {
 		return nil, FormatError("ruraq: asynchronous planning requires a non-empty module IR")
 	}
@@ -2423,7 +2424,8 @@ func isTimeAfterFuncCallIR(function *FunctionIR, call *CallCommonIR) bool {
 	return isTimeAfterFuncExternal(external)
 }
 
-func validateAsyncBTFABIIR(module *ModuleIR, entry *FunctionIR, packageSources sourcePackageMap, sourcePackagePath string) error {
+// ValidateAsyncBTFABIIR validates async callback BTF ABI compatibility.
+func ValidateAsyncBTFABIIR(module *ModuleIR, entry *FunctionIR, packageSources sourcePackageMap, sourcePackagePath string) error {
 	if module == nil {
 		return FormatError("ruraq: asynchronous work requires BTF-compatible source function signatures")
 	}
@@ -2622,7 +2624,8 @@ func asyncMapValueBTF(site *asyncSite, packageSources sourcePackageMap, sourcePa
 	return &btf.Struct{Name: fmt.Sprintf("%s%s", asyncMapValuePrefix, site.MapName), Size: uint32(site.ValueSize), Members: members}, nil
 }
 
-func asyncCallbackMetadata(site *asyncSite) *btf.Func {
+// AsyncCallbackMetadata returns the BTF function signature for an async callback site.
+func AsyncCallbackMetadata(site *asyncSite) *btf.Func {
 	intType := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
 	keyType := intType
 	valueType := &btf.Pointer{Target: &btf.Void{}}
@@ -2645,7 +2648,8 @@ func asyncCallbackMetadata(site *asyncSite) *btf.Func {
 	}
 }
 
-func asyncKfuncBTFTypes(async *asyncCompilation) []btf.Type {
+// AsyncKfuncBTFTypes returns the synthetic BTF types for async kfuncs.
+func AsyncKfuncBTFTypes(async *asyncCompilation) []btf.Type {
 	if async == nil || len(async.Sites) == 0 {
 		return nil
 	}
@@ -2660,13 +2664,14 @@ func asyncKfuncBTFTypes(async *asyncCompilation) []btf.Type {
 		return nil
 	}
 	var types []btf.Type
-	for _, function := range workqueueKfuncMetadata() {
+	for _, function := range WorkqueueKfuncMetadata() {
 		types = append(types, function)
 	}
 	return types
 }
 
-func workqueueKfuncMetadata() []*btf.Func {
+// WorkqueueKfuncMetadata returns the BTF function metadata for workqueue kfuncs.
+func WorkqueueKfuncMetadata() []*btf.Func {
 	uInt := &btf.Int{Name: "unsigned int", Size: 4, Encoding: btf.Unsigned}
 	u64 := &btf.Int{Name: "unsigned long long", Size: 8, Encoding: btf.Unsigned}
 	wqPtr := btfPtr(&btf.Struct{Name: bpfWQCallbackStruct, Size: 16, Members: []btf.Member{{
@@ -2686,7 +2691,8 @@ func workqueueKfuncMetadata() []*btf.Func {
 
 type asyncKfuncIDs = mir.AsyncKfuncIDs
 
-func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
+// ResolveAsyncKfuncIDs resolves kernel BTF type IDs for workqueue kfuncs.
+func ResolveAsyncKfuncIDs(kernelTypes *btf.Spec) (AsyncKfuncIDs, error) {
 	lookup := func(name string) (btf.TypeID, error) {
 		var function *btf.Func
 		if err := kernelTypes.TypeByName(name, &function); err != nil {
@@ -2796,6 +2802,7 @@ const (
 	ksockOpNone kernelSocketOpKind = iota
 	ksockOpDialUDP
 	ksockOpWrite
+	ksockOpSendTo
 	ksockOpRelease
 )
 
@@ -2877,7 +2884,44 @@ type linearFlowSpec struct {
 	msgs            linearFlowMessages
 }
 
-// opSpecLifecycle classifies a kfunc or Go symbol via mir.OpSpec.Lifecycle/Resource.
+// solveFuncCFG runs mir.SolveCFG over blocks of fn (defaulting to fn.Blocks).
+func solveFuncCFG[S any](
+	fn *FunctionIR,
+	blocks []*BlockIR,
+	init S,
+	join func(dst *S, src S, visits uint8) bool,
+	step func(blk *BlockIR, in S, emit func(to *BlockIR, out S)) error,
+) ([]S, error) {
+	if len(blocks) == 0 && fn != nil {
+		blocks = fn.Blocks
+	}
+	n := len(blocks)
+	if n == 0 {
+		return nil, nil
+	}
+	idx := make(map[*BlockIR]int, n)
+	for i, b := range blocks {
+		idx[b] = i
+	}
+	succs := func(bi int) []int {
+		out := make([]int, 0, len(blocks[bi].Successors))
+		for _, s := range blocks[bi].Successors {
+			if si, ok := idx[s]; ok {
+				out = append(out, si)
+			}
+		}
+		return out
+	}
+	return mir.SolveCFG(n, succs, 0, init, join, func(bi int, in S, emitEdge func(int, S)) error {
+		return step(blocks[bi], in, func(to *BlockIR, out S) {
+			if ti, ok := idx[to]; ok {
+				emitEdge(ti, out)
+			}
+		})
+	})
+}
+
+// opSpecLifecycle classifies a kfunc via mir.OpSpec.Lifecycle/Resource.
 func opSpecLifecycle(kfunc string) (mir.LifecycleKind, mir.ResourceKind, bool) {
 	if spec, ok := mir.LookupOpByKfunc(kfunc); ok {
 		return spec.Lifecycle, spec.Resource, true
@@ -2885,18 +2929,43 @@ func opSpecLifecycle(kfunc string) (mir.LifecycleKind, mir.ResourceKind, bool) {
 	return mir.LifecycleNone, mir.ResNone, false
 }
 
-func validateLinearFlow(fn *FunctionIR, alloc *InstructionIR, spec linearFlowSpec) error {
+func lifecycleToLinearOp(lc mir.LifecycleKind) linearOpKind {
+	switch lc {
+	case mir.LifecycleAcquire, mir.LifecycleInitSlot:
+		return linearOpAcquire
+	case mir.LifecycleBorrow:
+		return linearOpUse
+	case mir.LifecycleRelease, mir.LifecycleReleaseSlot:
+		return linearOpRelease
+	default:
+		return linearOpNone
+	}
+}
+
+// typestateSolver runs unified linear-resource typestate verification over mir.SolveCFG.
+type typestateSolver struct {
+	fn    *FunctionIR
+	alloc *InstructionIR
+	spec  linearFlowSpec
+}
+
+func (ts typestateSolver) verify() error {
+	fn, alloc, spec := ts.fn, ts.alloc, ts.spec
 	if fn == nil || len(fn.Blocks) == 0 || alloc == nil {
 		if fn != nil && len(fn.Blocks) == 0 && alloc != nil && spec.resource == mir.ResArena {
 			return resourceSourceError(fn, alloc.Position, "arena allocation has no reachable control-flow graph")
 		}
 		return nil
 	}
-	incoming, _ := SolveDataflow(fn, Dataflow[objectLifeState]{
-		Init:  func(*FunctionIR) objectLifeState { return objectLifeAbsent },
-		Clone: func(s objectLifeState) objectLifeState { return s },
-		Transfer: func(blk *BlockIR, state *objectLifeState) {
-			s := *state
+	inStates, _ := solveFuncCFG(fn, fn.Blocks, objectLifeAbsent,
+		func(dst *objectLifeState, src objectLifeState, _ uint8) bool {
+			if merged := *dst | src; merged != *dst {
+				*dst = merged
+				return true
+			}
+			return false
+		},
+		func(blk *BlockIR, s objectLifeState, emit func(*BlockIR, objectLifeState)) error {
 			for _, inst := range blk.Instructions {
 				switch spec.classify(inst) {
 				case linearOpAcquire:
@@ -2914,33 +2983,34 @@ func validateLinearFlow(fn *FunctionIR, alloc *InstructionIR, spec linearFlowSpe
 					}
 				}
 			}
-			*state = s
-		},
-		Edge: func(from, to *BlockIR, state *objectLifeState) bool {
-			if n := len(from.Instructions); n != 0 {
-				if br := from.Instructions[n-1]; br.Operation == IROpIf && len(br.Args) >= 1 && len(br.Targets) == 2 {
-					ts, fs := spec.split(*state, br.Args[0])
-					if to == br.Targets[0] {
-						*state = ts
-					} else if to == br.Targets[1] {
-						*state = fs
-					}
+			var br *InstructionIR
+			if n := len(blk.Instructions); n != 0 {
+				if last := blk.Instructions[n-1]; last.Operation == IROpIf && len(last.Args) >= 1 && len(last.Targets) == 2 {
+					br = last
 				}
 			}
-			return *state != 0
-		},
-		Join: func(dst *objectLifeState, src objectLifeState) bool {
-			if merged := *dst | src; merged != *dst {
-				*dst = merged
-				return true
+			for _, succ := range blk.Successors {
+				edge := s
+				if br != nil {
+					tState, fState := spec.split(s, br.Args[0])
+					switch succ {
+					case br.Targets[0]:
+						edge = tState
+					case br.Targets[1]:
+						edge = fState
+					}
+				}
+				if edge != 0 {
+					emit(succ, edge)
+				}
 			}
-			return false
+			return nil
 		},
-	})
+	)
 	m := spec.msgs
-	for _, blk := range fn.Blocks {
-		state, reachable := incoming[blk]
-		if !reachable {
+	for bi, blk := range fn.Blocks {
+		state := inStates[bi]
+		if state == 0 {
 			continue
 		}
 		for _, inst := range blk.Instructions {
@@ -3213,6 +3283,11 @@ func resolveKernelSocketOpIR(fn objectCallee, pkgPath string) (kernelSocketOpKin
 		if p.Len() == 1 && isByteSliceType(p.At(0).Type()) && r.Len() == 2 &&
 			types.Identical(types.Unalias(r.At(0).Type()), types.Typ[types.Int]) && isErrorType(r.At(1).Type()) {
 			return ksockOpWrite, true
+		}
+	case "WriteToUDPAddrPort":
+		if p.Len() == 2 && isByteSliceType(p.At(0).Type()) && isNetipAddrPortType(p.At(1).Type()) &&
+			r.Len() == 2 && types.Identical(types.Unalias(r.At(0).Type()), types.Typ[types.Int]) && isErrorType(r.At(1).Type()) {
+			return ksockOpSendTo, true
 		}
 	case "Close":
 		if p.Len() == 0 && r.Len() == 1 && isErrorType(r.At(0).Type()) {
@@ -3508,7 +3583,7 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 				plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectFileReadAt, Kfunc: kfunc}
 				continue
 			}
-			if socketOp, ok := resolveKernelSocketOpIR(callee, pkgPath); ok && (socketOp == ksockOpWrite || socketOp == ksockOpRelease) {
+			if socketOp, ok := resolveKernelSocketOpIR(callee, pkgPath); ok && (socketOp == ksockOpWrite || socketOp == ksockOpSendTo || socketOp == ksockOpRelease) {
 				recv := objectCallReceiver(fn, call)
 				origin := (*InstructionIR)(nil)
 				if recv != nil {
@@ -3518,8 +3593,12 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 					return nil, resourceSourceError(fn, call.Position, "KernelSocket operation requires a live owned socket reference")
 				}
 				kind, kfunc := dynamicObjectSocketWrite, "bpf_ksock_send"
-				if socketOp == ksockOpRelease {
+				switch socketOp {
+				case ksockOpSendTo:
+					kfunc = "bpf_ksock_sendto"
+				case ksockOpRelease:
 					kind, kfunc = dynamicObjectSocketRelease, "bpf_ksock_release"
+				default:
 				}
 				plan.CallsIR[call] = dynamicObjectCall{Kind: kind, Kfunc: kfunc, Origin: origin}
 				comp.HasKernelSocket = true
@@ -3998,20 +4077,23 @@ func instructionUsesAllocation(fn *FunctionIR, inst, alloc *InstructionIR, plan 
 	return false
 }
 
-func dynamicObjectKfuncBTFTypes() []btf.Type {
+// DynamicObjectKfuncBTFTypes returns synthetic BTF types for dynamic object kfuncs.
+func DynamicObjectKfuncBTFTypes() []btf.Type {
 	return []btf.Type{
 		btfExternFunc("bpf_obj_new_impl", btfVoidPtr, btf.FuncParam{Name: "local_type_id__k", Type: btfUint64}, btf.FuncParam{Name: "meta__ign", Type: btfVoidPtr}),
 		btfExternFunc("bpf_obj_drop_impl", btfVoid, btf.FuncParam{Name: "p__alloc", Type: btfVoidPtr}, btf.FuncParam{Name: "meta__ign", Type: btfVoidPtr}),
 	}
 }
 
-func taskOwnershipBTFTypes() []btf.Type {
+// TaskOwnershipBTFTypes returns the synthetic BTF types for task ownership kfuncs.
+func TaskOwnershipBTFTypes() []btf.Type {
 	task := btfPtr(taskProjection.Root)
 	p := btf.FuncParam{Name: "p", Type: task}
 	return []btf.Type{btfExternFunc(taskAcquireKfunc, task, p), btfExternFunc(taskReleaseKfunc, btfVoid, p)}
 }
 
-func ksockKfuncBTFTypes() []btf.Type {
+// KsockKfuncBTFTypes returns the synthetic BTF types for kernel socket kfuncs.
+func KsockKfuncBTFTypes() []btf.Type {
 	ks := btfPtr(&btf.Struct{Name: "bpf_ksock"})
 	cOpts := btfPtr(&btf.Const{Type: &btf.Struct{Name: "bpf_ksock_create_opts"}})
 	cAddr := btfPtr(&btf.Const{Type: &btf.Union{Name: "bpf_ksock_addr"}})
@@ -4021,11 +4103,13 @@ func ksockKfuncBTFTypes() []btf.Type {
 		btfExternFunc("bpf_ksock_connect", btfInt32, btf.FuncParam{Name: "ks", Type: ks}, btf.FuncParam{Name: "addr", Type: cAddr}, btf.FuncParam{Name: "addr__sz", Type: btfUint32}),
 		btfExternFunc("bpf_ksock_acquire", ks, btf.FuncParam{Name: "ks", Type: ks}),
 		btfExternFunc("bpf_ksock_send", btfInt32, btf.FuncParam{Name: "ks", Type: ks}, btf.FuncParam{Name: "data", Type: cVoid}, btf.FuncParam{Name: "data__sz", Type: btfUint32}),
+		btfExternFunc("bpf_ksock_sendto", btfInt32, btf.FuncParam{Name: "ks", Type: ks}, btf.FuncParam{Name: "data", Type: cVoid}, btf.FuncParam{Name: "data__sz", Type: btfUint32}, btf.FuncParam{Name: "addr", Type: cAddr}, btf.FuncParam{Name: "addr__sz", Type: btfUint32}),
 		btfExternFunc("bpf_ksock_release", btfVoid, btf.FuncParam{Name: "ks", Type: ks}),
 	}
 }
 
-func fileDynptrKfuncBTFTypes() []btf.Type {
+// FileDynptrKfuncBTFTypes returns the synthetic BTF types for file dynptr kfuncs.
+func FileDynptrKfuncBTFTypes() []btf.Type {
 	dp := btfPtr(&btf.Struct{Name: "bpf_dynptr"})
 	return []btf.Type{
 		btfExternFunc("bpf_dynptr_from_file", btfInt32, btf.FuncParam{Name: "file", Type: btfPtr(&btf.Struct{Name: "file"})}, btf.FuncParam{Name: "flags", Type: btfUint32}, btf.FuncParam{Name: "ptr__uninit", Type: dp}),
@@ -4033,11 +4117,13 @@ func fileDynptrKfuncBTFTypes() []btf.Type {
 	}
 }
 
-func rcuKfuncBTFTypes() []btf.Type {
+// RCUKfuncBTFTypes returns the synthetic BTF types for RCU kfuncs.
+func RCUKfuncBTFTypes() []btf.Type {
 	return []btf.Type{btfExternFunc("bpf_rcu_read_lock", btfVoid), btfExternFunc("bpf_rcu_read_unlock", btfVoid)}
 }
 
-func fragmentDynptrBTF() *btf.Func {
+// FragmentDynptrBTF returns the synthetic BTF function for fragment dynptr operations.
+func FragmentDynptrBTF() *btf.Func {
 	return btfExternFunc("bpf_dynptr_from_xdp", btfInt32,
 		btf.FuncParam{Name: "xdp", Type: btfPtr(&btf.Struct{Name: "xdp_md"})},
 		btf.FuncParam{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
@@ -4045,7 +4131,8 @@ func fragmentDynptrBTF() *btf.Func {
 	)
 }
 
-func arenaKfuncBTFTypes() []btf.Type {
+// ArenaKfuncBTFTypes returns the synthetic BTF types for BPF arena kfuncs.
+func ArenaKfuncBTFTypes() []btf.Type {
 	return []btf.Type{
 		btfExternFunc("bpf_arena_alloc_pages", btfVoidPtr,
 			btf.FuncParam{Name: "p__map", Type: btfVoidPtr}, btf.FuncParam{Name: "addr__ign", Type: btfVoidPtr},
@@ -4262,7 +4349,7 @@ func validateDynamicObjectFlow(fn *FunctionIR, plan *objectOwnershipFunctionPlan
 			res = r
 		}
 	}
-	return validateLinearFlow(fn, alloc, linearFlowSpec{
+	return typestateSolver{fn: fn, alloc: alloc, spec: linearFlowSpec{
 		resource: res,
 		classify: func(inst *InstructionIR) linearOpKind {
 			if inst.Operation == IROpDefer {
@@ -4277,13 +4364,14 @@ func validateDynamicObjectFlow(fn *FunctionIR, plan *objectOwnershipFunctionPlan
 				return linearOpAcquire
 			}
 			if oc, ok := plan.Call(inst); ok && oc.Origin == alloc {
-				switch oc.Kind {
-				case dynamicObjectRelease, dynamicObjectSocketRelease:
-					return linearOpRelease
-				case dynamicObjectSocketWrite:
-					return linearOpUse
-				case dynamicObjectKptrStore, dynamicObjectKptrSwap:
+				if oc.Kind == dynamicObjectKptrStore || oc.Kind == dynamicObjectKptrSwap {
 					return linearOpTransfer
+				}
+				if lc, _, ok := opSpecLifecycle(oc.Kfunc); ok {
+					return lifecycleToLinearOp(lc)
+				}
+				if oc.Kind == dynamicObjectRelease {
+					return linearOpRelease
 				}
 			}
 			return linearOpNone
@@ -4299,7 +4387,7 @@ func validateDynamicObjectFlow(fn *FunctionIR, plan *objectOwnershipFunctionPlan
 		checkTailCall:   true,
 		panicOnDeferred: true,
 		msgs:            dynamicObjectFlowMsgs,
-	})
+	}}.verify()
 }
 
 func callTargetName(call *CallCommonIR) string {
@@ -4535,7 +4623,7 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pkgP
 }
 
 func planArenaFree(fn *FunctionIR, plan *arenaFunctionPlan, g *GlobalIR, res mapResource, ptr ValueID, pos token.Pos, inst *InstructionIR) (arenaOperation, error) {
-	origin := arenaAllocationOrigin(fn, ptr, plan)
+	origin := ArenaAllocationOrigin(fn, ptr, plan)
 	if origin == nil {
 		return arenaOperation{}, resourceSourceError(fn, pos, "Arena.Free requires the original local result of Arena.Alloc")
 	}
@@ -4547,7 +4635,8 @@ func planArenaFree(fn *FunctionIR, plan *arenaFunctionPlan, g *GlobalIR, res map
 	return arenaOperation{Kind: arenaFree, MapName: res.Name, MapGlobal: g, ValueType: alloc.ValueType, Pages: alloc.Pages, Origin: origin, Instruction: inst}, nil
 }
 
-func arenaAllocationOrigin(fn *FunctionIR, val ValueID, plan *arenaFunctionPlan) *InstructionIR {
+// ArenaAllocationOrigin returns the arena allocation instruction for val.
+func ArenaAllocationOrigin(fn *FunctionIR, val ValueID, plan *arenaFunctionPlan) *InstructionIR {
 	if fn == nil || plan == nil {
 		return nil
 	}
@@ -4608,7 +4697,7 @@ func validateArenaLifetime(fn *FunctionIR, plan *arenaFunctionPlan, alloc *Instr
 			}
 			switch inst.Operation {
 			case IROpBinOp:
-				if arenaIsNilComparison(fn, inst, alloc.ID) {
+				if ArenaIsNilComparison(fn, inst, alloc.ID) {
 					continue
 				}
 			case IROpFieldAddr, IROpIndexAddr:
@@ -4635,7 +4724,7 @@ func validateArenaLifetime(fn *FunctionIR, plan *arenaFunctionPlan, alloc *Instr
 			return resourceSourceError(fn, inst.Position, "arena pointer may only be nil-checked, accessed while live, and released with Arena.Free or defer Arena.Free; aliases, returns, stores, callbacks, and ordinary calls are not proven safe")
 		}
 	}
-	return validateLinearFlow(fn, alloc, linearFlowSpec{
+	return typestateSolver{fn: fn, alloc: alloc, spec: linearFlowSpec{
 		resource: mir.ResArena,
 		classify: func(inst *InstructionIR) linearOpKind {
 			if inst.Operation == IROpDefer {
@@ -4655,18 +4744,20 @@ func validateArenaLifetime(fn *FunctionIR, plan *arenaFunctionPlan, alloc *Instr
 		},
 		uses: func(inst *InstructionIR) bool { return arenaInstructionUsesOrigin(fn, inst, alloc.ID) },
 		split: func(s objectLifeState, cond ValueID) (objectLifeState, objectLifeState) {
-			return splitArenaLife(fn, s, cond, alloc.ID)
+			return SplitArenaLife(fn, s, cond, alloc.ID)
 		},
 		msgs: arenaFlowMsgs,
-	})
+	}}.verify()
 }
 
-func splitArenaLife(fn *FunctionIR, state objectLifeState, cond, alloc ValueID) (objectLifeState, objectLifeState) {
+// SplitArenaLife refines arena typestate across a nil-check branch.
+func SplitArenaLife(fn *FunctionIR, state ObjectLifeState, cond, alloc ValueID) (ObjectLifeState, ObjectLifeState) {
 	ts, fs, _ := splitNilCheck(fn, state, cond, func(id ValueID) bool { return id == alloc }, objectLifeOwned|objectLifeDeferred|objectLifeReleased|objectLifeAbsent)
 	return ts, fs
 }
 
-func arenaIsNilComparison(fn *FunctionIR, inst *InstructionIR, alloc ValueID) bool {
+// ArenaIsNilComparison reports whether inst compares alloc against nil.
+func ArenaIsNilComparison(fn *FunctionIR, inst *InstructionIR, alloc ValueID) bool {
 	if (inst.Token != token.EQL && inst.Token != token.NEQ) || len(inst.Args) != 2 {
 		return false
 	}
@@ -4778,6 +4869,7 @@ const (
 	DynamicObjectFileReadAt     = dynamicObjectFileReadAt
 	DynamicObjectFragmentReader = dynamicObjectFragmentReader
 	KsockOpWrite                = ksockOpWrite
+	KsockOpSendTo               = ksockOpSendTo
 	TaskAcquireKfunc            = taskAcquireKfunc
 	TaskReleaseKfunc            = taskReleaseKfunc
 	ArenaAllocatePages          = arenaAllocatePages
@@ -4785,14 +4877,6 @@ const (
 	ObjectLifeNil               = objectLifeNil
 	ObjectLifeOwned             = objectLifeOwned
 )
-
-func CompileChannelsIR(m *ModuleIR, ps sourcePackageMap, p string, pt ebpf.ProgramType, r map[string]mapResource, ms map[string]*ebpf.MapSpec, a map[*FunctionIR]*functionAnalysis, pr *persistentResourcePlan) (*channelCompilation, error) {
-	return compileChannelsIR(m, ps, p, pt, r, ms, a, pr)
-}
-
-func CompileAsyncSitesIR(m *ModuleIR, ps sourcePackageMap, p string, pt ebpf.ProgramType, r map[string]mapResource, ms map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
-	return compileAsyncSitesIR(m, ps, p, pt, r, ms)
-}
 
 // IsChannelType reports whether t is a Go channel type.
 func IsChannelType(t types.Type) bool { return isChannelType(t) }
@@ -4807,23 +4891,6 @@ func SelectionHasBufferedChannel(s channelSelect) bool { return selectionHasBuff
 
 // SelectionHasPersistentChannel reports whether s selects over a persistent channel.
 func SelectionHasPersistentChannel(s channelSelect) bool { return selectionHasPersistentChannel(s) }
-
-func ChannelKfuncBTFTypes(c *channelCompilation) []btf.Type { return channelKfuncBTFTypes(c) }
-
-func ValidateAsyncBTFABIIR(m *ModuleIR, e *FunctionIR, ps sourcePackageMap, p string) error {
-	return validateAsyncBTFABIIR(m, e, ps, p)
-}
-
-// AsyncKfuncBTFTypes returns the synthetic BTF types for async kfuncs.
-func AsyncKfuncBTFTypes(a *asyncCompilation) []btf.Type { return asyncKfuncBTFTypes(a) }
-
-// AsyncCallbackMetadata returns the BTF function signature for an async callback site.
-func AsyncCallbackMetadata(s *asyncSite) *btf.Func { return asyncCallbackMetadata(s) }
-
-// WorkqueueKfuncMetadata returns the BTF function metadata for workqueue kfuncs.
-func WorkqueueKfuncMetadata() []*btf.Func { return workqueueKfuncMetadata() }
-
-func ResolveAsyncKfuncIDs(kt *btf.Spec) (asyncKfuncIDs, error) { return resolveAsyncKfuncIDs(kt) }
 
 // AsyncQualifiedFunction returns the qualified name of async function fn.
 func AsyncQualifiedFunction(fn *FunctionIR) string { return asyncQualifiedFunction(fn) }
@@ -4894,40 +4961,8 @@ func ResolveKernelSocketOpIR(c objectCallee, p string) (kernelSocketOpKind, bool
 	return resolveKernelSocketOpIR(c, p)
 }
 
-func DynamicObjectKfuncBTFTypes() []btf.Type { return dynamicObjectKfuncBTFTypes() }
-
-// KsockKfuncBTFTypes returns the synthetic BTF types for kernel socket kfuncs.
-func KsockKfuncBTFTypes() []btf.Type { return ksockKfuncBTFTypes() }
-
-// FileDynptrKfuncBTFTypes returns the synthetic BTF types for file dynptr kfuncs.
-func FileDynptrKfuncBTFTypes() []btf.Type { return fileDynptrKfuncBTFTypes() }
-
-// FragmentDynptrBTF returns the synthetic BTF function for fragment dynptr operations.
-func FragmentDynptrBTF() *btf.Func { return fragmentDynptrBTF() }
-
-// TaskOwnershipBTFTypes returns the synthetic BTF types for task ownership kfuncs.
-func TaskOwnershipBTFTypes() []btf.Type { return taskOwnershipBTFTypes() }
-
-// RCUKfuncBTFTypes returns the synthetic BTF types for RCU kfuncs.
-func RCUKfuncBTFTypes() []btf.Type { return rcuKfuncBTFTypes() }
-
-// ArenaKfuncBTFTypes returns the synthetic BTF types for BPF arena kfuncs.
-func ArenaKfuncBTFTypes() []btf.Type { return arenaKfuncBTFTypes() }
-
-func ArenaAllocationOrigin(fn *FunctionIR, v ValueID, p *arenaFunctionPlan) *InstructionIR {
-	return arenaAllocationOrigin(fn, v, p)
-}
-
 func ArenaValueHasOrigin(fn *FunctionIR, v, a ValueID, s map[ValueID]bool) bool {
 	return arenaValueHasOrigin(fn, v, a, s)
-}
-
-func SplitArenaLife(fn *FunctionIR, s objectLifeState, c, a ValueID) (objectLifeState, objectLifeState) {
-	return splitArenaLife(fn, s, c, a)
-}
-
-func ArenaIsNilComparison(fn *FunctionIR, i *InstructionIR, a ValueID) bool {
-	return arenaIsNilComparison(fn, i, a)
 }
 
 const (
@@ -5546,68 +5581,60 @@ func deferredCallsForBlocksIR(function *FunctionIR, blocks []*BlockIR) ([]*Instr
 	if !ok {
 		return deferredCallsWithLoopsIR(function, blocks)
 	}
-	reachable := make(map[*BlockIR]bool, len(blocks))
-	for _, block := range blocks {
-		reachable[block] = true
-	}
-	ordered := make([]*InstructionIR, 0)
-	outgoingRuns := make(map[*BlockIR]map[int]bool, len(blocks))
-	seenReturn := false
-	for _, block := range orderedBlocks {
-		counts := make(map[int]bool)
-		if block == function.Blocks[0] {
-			counts[0] = true
-		} else {
-			for _, predecessor := range block.Predecessors {
-				if !reachable[predecessor] {
-					continue
-				}
-				for count := range outgoingRuns[predecessor] {
-					counts[count] = true
+	const (
+		deferRun0 uint8 = 1 << iota
+		deferRun1
+	)
+	var (
+		ordered    []*InstructionIR
+		seenReturn bool
+		errAbort   = FormatError("defer")
+	)
+	_, err := solveFuncCFG(function, orderedBlocks, deferRun0,
+		func(dst *uint8, src, _ uint8) bool {
+			if merged := *dst | src; merged != *dst {
+				*dst = merged
+				return true
+			}
+			return false
+		},
+		func(block *BlockIR, state uint8, emit func(*BlockIR, uint8)) error {
+			blockReturns := false
+			for _, instruction := range block.Instructions {
+				switch instruction.Operation {
+				case IROpDefer:
+					if state != deferRun0 {
+						return errAbort
+					}
+					ordered = append(ordered, instruction)
+				case IROpRunDefers:
+					if state != deferRun0 {
+						return errAbort
+					}
+					state = deferRun1
+				case IROpReturn:
+					seenReturn, blockReturns = true, true
+					if state != deferRun1 {
+						return errAbort
+					}
+				case IROpPanic:
+					if len(block.Successors) != 0 {
+						return errAbort
+					}
+					blockReturns = true
+				default:
 				}
 			}
-		}
-		if len(counts) == 0 {
-			return nil, false
-		}
-		blockReturns := false
-		for _, instruction := range block.Instructions {
-			switch instruction.Operation {
-			case IROpDefer:
-				for count := range counts {
-					if count != 0 {
-						return nil, false
-					}
-				}
-				ordered = append(ordered, instruction)
-			case IROpRunDefers:
-				nextCounts := make(map[int]bool, len(counts))
-				for count := range counts {
-					if count != 0 {
-						return nil, false
-					}
-					nextCounts[count+1] = true
-				}
-				counts = nextCounts
-			case IROpReturn:
-				seenReturn = true
-				blockReturns = true
-				if len(counts) != 1 || !counts[1] {
-					return nil, false
-				}
-			case IROpPanic:
-				if len(block.Successors) != 0 {
-					return nil, false
-				}
-				blockReturns = true
+			if len(block.Successors) == 0 && !blockReturns {
+				return errAbort
 			}
-		}
-		if len(block.Successors) == 0 && !blockReturns {
-			return nil, false
-		}
-		outgoingRuns[block] = counts
-	}
-	if len(ordered) == 0 || !seenReturn {
+			for _, succ := range block.Successors {
+				emit(succ, state)
+			}
+			return nil
+		},
+	)
+	if err != nil || len(ordered) == 0 || !seenReturn {
 		return nil, false
 	}
 	return ordered, true

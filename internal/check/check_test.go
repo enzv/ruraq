@@ -1731,3 +1731,167 @@ func TestPopulateFlowFactsStringCopyElidable(t *testing.T) {
 		t.Fatalf("mutated []byte after last string use: StringCopyElidable = false, want true")
 	}
 }
+
+func TestLinux74KsockSendtoAndWQTarget(t *testing.T) {
+	spec, ok := mir.LookupOpByKfunc("bpf_ksock_sendto")
+	if !ok {
+		t.Fatalf("LookupOpByKfunc(bpf_ksock_sendto) = false, want true")
+	}
+	if spec.GoSym != "(*net.UDPConn).WriteToUDPAddrPort" ||
+		spec.Lifecycle != mir.LifecycleBorrow ||
+		spec.Resource != mir.ResKsock ||
+		spec.Flags&mir.RequireSleepable == 0 ||
+		spec.Flags&mir.OpAllowInWQ == 0 {
+		t.Fatalf("unexpected bpf_ksock_sendto OpSpec: %+v", spec)
+	}
+	if _, ok := mir.LookupOpSpec("(*net.UDPConn).WriteToUDPAddrPort"); !ok {
+		t.Fatalf("LookupOpSpec((*net.UDPConn).WriteToUDPAddrPort) = false, want true")
+	}
+
+	xdpContract := Contract{Kind: ebpf.XDP, Section: "xdp", Name: "xdp"}
+	t6x := &isa.Target{HasKsockWQAndSendto: false}
+	t74 := &isa.Target{HasKsockWQAndSendto: true}
+
+	for _, sym := range []string{"bpf_ksock_connect", "bpf_ksock_send", "bpf_ksock_sendto"} {
+		op, ok := lookupKernelOperationContract(sym)
+		if !ok {
+			t.Fatalf("lookupKernelOperationContract(%s) = false, want true", sym)
+		}
+		if err := ValidateKfuncExecutionForTarget(op, xdpContract, "entry", true, t74); err != nil {
+			t.Fatalf("ValidateKfuncExecutionForTarget(%s, inWQ, 7.4) = %v, want nil", sym, err)
+		}
+		if err := ValidateKfuncExecutionForTarget(op, xdpContract, "entry", true, t6x); err == nil {
+			t.Fatalf("ValidateKfuncExecutionForTarget(%s, inWQ, 6.x) = nil, want error", sym)
+		}
+		if err := ValidateKfuncExecutionForTarget(op, xdpContract, "entry", false, t74); err == nil {
+			t.Fatalf("ValidateKfuncExecutionForTarget(%s, !inWQ, xdp, 7.4) = nil, want error", sym)
+		}
+	}
+	// bpf_ksock_create is not marked OpAllowInWQ and must still be rejected in XDP wq callbacks.
+	createOp, ok := lookupKernelOperationContract("bpf_ksock_create")
+	if !ok {
+		t.Fatalf("lookupKernelOperationContract(bpf_ksock_create) = false")
+	}
+	if err := ValidateKfuncExecutionForTarget(createOp, xdpContract, "entry", true, t74); err == nil {
+		t.Fatalf("ValidateKfuncExecutionForTarget(bpf_ksock_create, inWQ, xdp, 7.4) = nil, want error")
+	}
+	// bpf_ksock_sendto must be rejected on 6.x even for sleepable syscall programs.
+	syscallContract := Contract{Kind: ebpf.Syscall, Section: "syscall", Name: "syscall"}
+	sendtoOp, _ := lookupKernelOperationContract("bpf_ksock_sendto")
+	if err := ValidateKfuncExecutionForTarget(sendtoOp, syscallContract, "entry", false, t6x); err == nil {
+		t.Fatalf("ValidateKfuncExecutionForTarget(bpf_ksock_sendto, syscall, 6.x) = nil, want error")
+	}
+}
+
+func TestLinux74LSMReadOnlyCtxAndFreplaceGuards(t *testing.T) {
+	for _, sec := range []string{"lsm/file_open", "lsm.s/file_open", "lsm_cgroup/socket_create"} {
+		spec, ok := mir.LookupContractBySection(sec)
+		if !ok {
+			t.Fatalf("LookupContractBySection(%q) = false", sec)
+		}
+		if spec.Flags&mir.ContractReadOnlyCtx == 0 {
+			t.Fatalf("contract %q missing ContractReadOnlyCtx flag", sec)
+		}
+	}
+	if xdpSpec, ok := mir.LookupContractBySection("xdp"); !ok || xdpSpec.Flags&mir.ContractReadOnlyCtx != 0 {
+		t.Fatalf("xdp contract should not have ContractReadOnlyCtx")
+	}
+
+	// Reject store through LSM context pointer.
+	const pkgPath = "example.com/p"
+	int64T := types.Typ[types.Int64]
+	ctxPtrT := types.NewPointer(int64T)
+	fn := &mir.Func{Name: "lsmEntry", PkgPath: pkgPath, Values: []*mir.Value{{ID: mir.NoValue}}}
+	blk := &mir.Block{Index: 0, Function: fn}
+	fn.Blocks = []*mir.Block{blk}
+	ctxID := mir.ValueID(len(fn.Values))
+	fn.Values = append(fn.Values, &mir.Value{ID: ctxID, Kind: mir.ValParam, Type: ctxPtrT, Function: fn})
+	fn.Params = []mir.ValueID{ctxID}
+	c0 := fn.NewConst(constant.MakeInt64(0), int64T)
+	store := &mir.Inst{Block: blk, Operation: mir.OpStore, Args: []mir.ValueID{ctxID, c0}}
+	ret := &mir.Inst{Block: blk, Operation: mir.OpReturn}
+	blk.Instructions = []*mir.Inst{store, ret}
+	mod := &mir.Module{Entry: fn, Functions: []*mir.Func{fn}}
+	an := &functionAnalysis{
+		IrFunction: fn,
+		StateBeforeIR: map[*mir.Inst]mir.FlowStateIR{
+			store: {Pointers: map[mir.ValueID]pointerFactIR{ctxID: {Kind: pointerContext}}},
+		},
+	}
+	lsmContract := Contract{Kind: ebpf.LSM, Section: "lsm/file_open", Name: "lsm"}
+	err := validateSemanticInstructionIR(mod, fn, store, nil, pkgPath, map[*mir.Func]struct{}{fn: {}}, token.NewFileSet(), lsmContract, false, false, an, nil, nil, nil, &FunctionPlan{Function: fn, Entry: true}, false, &isa.Target{})
+	if err == nil || !strings.Contains(err.Error(), "LSM context is read-only") {
+		t.Fatalf("LSM context store error = %v, want read-only LSM context error", err)
+	}
+
+	// freplace attach target guards.
+	rejected := []struct {
+		sec  string
+		want string
+	}{
+		{"fentry.s/do_unlinkat", "sleepable"},
+		{"lsm.s/file_open", "sleepable"},
+		{"syscall", "sleepable"},
+		{"raw_tp.w/sched_switch", "writable raw_tp"},
+		{"iter/task", "iterator"},
+		{"iter.s/task", "sleepable"},
+	}
+	for _, tc := range rejected {
+		c := Contract{Kind: ebpf.Extension, Section: "freplace/" + tc.sec, AttachTo: tc.sec}
+		if err := ValidateFreplaceTargetIR(c); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("ValidateFreplaceTargetIR(%q) = %v, want error containing %q", tc.sec, err, tc.want)
+		}
+	}
+	for _, sec := range []string{"xdp", "classifier", "fentry/do_unlinkat", "raw_tp/sched_switch"} {
+		c := Contract{Kind: ebpf.Extension, Section: "freplace/" + sec, AttachTo: sec}
+		if err := ValidateFreplaceTargetIR(c); err != nil {
+			t.Fatalf("ValidateFreplaceTargetIR(%q) = %v, want nil", sec, err)
+		}
+	}
+}
+
+func TestLinux74MapForEachCallbackRejectsSleepable(t *testing.T) {
+	const pkgPath = "example.com/p"
+	intT := types.Typ[types.Int]
+	cbFn := &mir.Func{Name: "mapCB", PkgPath: pkgPath, Values: []*mir.Value{{ID: mir.NoValue}}}
+	cbBlk := &mir.Block{Index: 0, Function: cbFn}
+	cbFn.Blocks = []*mir.Block{cbBlk}
+	sleepExt := &mir.ExternalFunc{
+		PkgPath:   pkgPath,
+		Name:      "bpf_ksock_send",
+		Signature: types.NewSignatureType(nil, nil, nil, nil, nil, false),
+	}
+	sleepCall := &mir.Inst{Block: cbBlk, Operation: mir.OpCall, Call: &mir.CallCommon{StaticExt: sleepExt}}
+	cbBlk.Instructions = []*mir.Inst{sleepCall, {Block: cbBlk, Operation: mir.OpReturn}}
+
+	entry := &mir.Func{Name: "entry", PkgPath: pkgPath, Values: []*mir.Value{{ID: mir.NoValue}}}
+	eBlk := &mir.Block{Index: 0, Function: entry}
+	entry.Blocks = []*mir.Block{eBlk}
+	mapValID := mir.ValueID(len(entry.Values))
+	entry.Values = append(entry.Values, &mir.Value{ID: mapValID, Kind: mir.ValParam, Type: intT, Function: entry})
+	cbValID := mir.ValueID(len(entry.Values))
+	entry.Values = append(entry.Values, &mir.Value{ID: cbValID, Kind: mir.ValFunc, Callee: cbFn, Function: entry})
+	mapsAllExt := &mir.ExternalFunc{
+		PkgPath:   "maps",
+		Name:      "All[map[uint32]uint32,uint32,uint32]",
+		Signature: types.NewSignatureType(nil, nil, nil, nil, nil, false),
+	}
+	mapsCall := &mir.Inst{
+		Block:     eBlk,
+		Operation: mir.OpCall,
+		Call:      &mir.CallCommon{StaticExt: mapsAllExt, Args: []mir.ValueID{mapValID, cbValID}},
+	}
+	eBlk.Instructions = []*mir.Inst{mapsCall, {Block: eBlk, Operation: mir.OpReturn}}
+
+	mod := &mir.Module{Entry: entry, Functions: []*mir.Func{entry, cbFn}}
+	if !functionInMapForEachCallbackIR(mod, cbFn) {
+		t.Fatalf("functionInMapForEachCallbackIR(cbFn) = false, want true")
+	}
+	if functionInMapForEachCallbackIR(mod, entry) {
+		t.Fatalf("functionInMapForEachCallbackIR(entry) = true, want false")
+	}
+	err := validateMapCallbackNonSleepableIR(mod, cbFn, sleepCall, pkgPath, token.NewFileSet())
+	if err == nil || !strings.Contains(err.Error(), "sleepable operation") {
+		t.Fatalf("validateMapCallbackNonSleepableIR = %v, want sleepable callback rejection", err)
+	}
+}
