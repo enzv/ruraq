@@ -3341,7 +3341,9 @@ func setRangeIR(state *flowStateIR, value *ValueIR, valueRange integerRange) {
 	if state == nil || value == nil || !valueRange.Valid {
 		return
 	}
-	valueRange = clampRange(valueRange, value.Type)
+	if !valueRange.IsEmpty() {
+		valueRange = clampRange(valueRange, value.Type)
+	}
 	if equalRange(valueRange, fullRange(value.Type)) {
 		deleteFlowRangeIR(state, value.ID)
 		return
@@ -5381,6 +5383,12 @@ func clampRange(valueRange integerRange, typ types.Type) integerRange {
 func joinRange(left, right integerRange, typ types.Type, widen bool) integerRange {
 	if !left.Valid || !right.Valid {
 		return fullRange(typ)
+	}
+	if left.IsEmpty() {
+		return right
+	}
+	if right.IsEmpty() {
+		return left
 	}
 	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
 	if ok {
