@@ -905,6 +905,21 @@ func ReplaceValueUses(fn *Func, oldID, newID ValueID) {
 			*p = newID
 		}
 	})
+	for _, e := range fn.Calls {
+		if e == nil {
+			continue
+		}
+		for i, a := range e.Arguments {
+			if a == oldID {
+				e.Arguments[i] = newID
+			}
+		}
+		for i, c := range e.Captures {
+			if c == oldID {
+				e.Captures[i] = newID
+			}
+		}
+	}
 }
 
 // RebuildValueUsers recomputes every Value.Users slice in fn from its instructions.

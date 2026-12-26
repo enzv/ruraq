@@ -1163,7 +1163,23 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	for _, feature := range features {
 		reservedRegisters = append(reservedRegisters, feature.reservedRegs(functionIR)...)
 	}
-	refineFunctionIR(functionIR, analysis)
+	if refineFunctionIR(functionIR, analysis) > 0 && cfg.FunctionPlans != nil {
+		if fp, ok := cfg.FunctionPlans[functionIR]; ok {
+			for i := range fp.CallSites {
+				sitePlan := &fp.CallSites[i]
+				for _, edge := range functionIR.Calls {
+					if edge != nil && edge.CallSite == sitePlan.CallSiteIR && edge.Callee == sitePlan.CalleeIR {
+						sitePlan.ArgumentsIR = edge.Arguments
+						sitePlan.CapturesIR = edge.Captures
+						sitePlan.IR.Arguments = edge.Arguments
+						sitePlan.IR.Captures = edge.Captures
+						break
+					}
+				}
+			}
+			cfg.FunctionPlans[functionIR] = fp
+		}
+	}
 	scalarAllocation := allocateScalars(functionIR, analysis, reservedRegisters...)
 	registersIR := make(map[ValueID]asm.Register, len(scalarAllocation.registers))
 	for id, register := range scalarAllocation.registers {

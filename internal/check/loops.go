@@ -111,7 +111,7 @@ func ValidateFunctionLoopsIR(fset *token.FileSet, fn *mir.Func, analysis *mir.Fu
 		if !ok || nl.Proven {
 			continue
 		}
-		if loopHasFusedLPMLookup(fn, nl.BodyBlocks) || loopHasMapRangeNext(nl.BodyBlocks) {
+		if loopHasFusedLPMLookup(fn, nl.BodyBlocks) || loopHasMapRangeNext(nl.BodyBlocks) || loopHasChannelRangeRecv(nl.BodyBlocks) {
 			continue
 		}
 		pos := loopDiagnosticPos(fn, nl)
@@ -158,6 +158,17 @@ func loopHasMapRangeNext(bodyBlocks map[*mir.Block]bool) bool {
 	for b := range bodyBlocks {
 		for _, inst := range b.Instructions {
 			if inst != nil && (inst.Operation == mir.OpRange || inst.Operation == mir.OpNext) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loopHasChannelRangeRecv(bodyBlocks map[*mir.Block]bool) bool {
+	for b := range bodyBlocks {
+		for _, inst := range b.Instructions {
+			if inst != nil && inst.Operation == mir.OpUnOp && inst.Token == token.ARROW && inst.CommaOk {
 				return true
 			}
 		}
