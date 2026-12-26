@@ -261,6 +261,8 @@ wq_start|E|pf|GS||W`, "\n") {
 		ba.FnRedirectMap, ba.FnSkRedirectMap, ba.FnSkRedirectHash, ba.FnMsgRedirectMap, ba.FnMsgRedirectHash,
 		ba.FnXdpAdjustHead, ba.FnXdpAdjustTail, ba.FnXdpAdjustMeta, ba.FnXdpGetBuffLen,
 		ba.FnSkbStoreBytes, ba.FnSkbChangeTail, ba.FnKptrXchg, ba.FnDynptrRead,
+		ba.FnGetAttachCookie, ba.FnGetFuncIp, ba.FnGetNetnsCookie,
+		ba.FnGetsockopt, ba.FnSetsockopt,
 	}
 	hRows := sp(`E|bzsss||G
 S||os.Getpid
@@ -313,7 +315,12 @@ S|c||P|X
 E|csbzf||I|W
 E|csf||I|T
 N|pp||N||A|K
-E|bzlsf||||B|D`, "\n")
+E|bzlsf||||B|D
+S|c|@AttachCookie
+S|c|@TracedFuncIP
+S|c|bpf_get_netns_cookie
+E|cssbz|(*ruraq.SockOps).SockOpt
+E|cssbz|(*ruraq.SockOps).SetSockOpt`, "\n")
 	for i, fn := range hFns {
 		p := sp(hRows[i], "|")
 		sym := exp(fld(p, 2))
@@ -346,6 +353,61 @@ E|bzlsf||||B|D`, "\n")
 			Ret:          RetSlice,
 		})
 	}
+	for _, it := range st.Fields("SocketFilter:u CgroupSKB:d Sock:a SockAddr:b SockOps:e SockOpt:c SocketMessage:M SKSKB:S") {
+		r, k, _ := st.Cut(it, ":")
+		ops = append(ops, OpSpec{
+			GoSym:        "(*ruraq." + r + ").NetnsCookie",
+			Category:     HelperCall,
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: mk(k),
+			Flags:        Pure,
+			Args:         decArgs("c"),
+			Ret:          RetScalar,
+		})
+	}
+	for _, it := range st.Fields("Probe:i Tracepoint:0 PerfEvent:j") {
+		r, k, _ := st.Cut(it, ":")
+		mask := mk(k)
+		if r == "Tracepoint" {
+			mask = m(eb.TracePoint)
+		}
+		ops = append(ops, OpSpec{
+			GoSym:        "(*ruraq." + r + ").Cookie",
+			Category:     HelperCall,
+			Helper:       ba.FnGetAttachCookie,
+			AllowedKinds: mask,
+			Flags:        Pure,
+			Args:         decArgs("c"),
+			Ret:          RetScalar,
+		})
+	}
+	ops = append(ops, OpSpec{
+		GoSym:        "(*ruraq.Probe).FuncIP",
+		Category:     HelperCall,
+		Helper:       ba.FnGetFuncIp,
+		AllowedKinds: m(eb.Kprobe),
+		Flags:        Pure,
+		Args:         decArgs("c"),
+		Ret:          RetScalar,
+	})
+	ops = append(ops,
+		OpSpec{
+			GoSym:        "(*ruraq.SockOpt).SockOpt",
+			Category:     HelperCall,
+			Helper:       ba.FnGetsockopt,
+			AllowedKinds: m(eb.CGroupSockopt),
+			Args:         decArgs("cssbz"),
+			Ret:          RetErr,
+		},
+		OpSpec{
+			GoSym:        "(*ruraq.SockOpt).SetSockOpt",
+			Category:     HelperCall,
+			Helper:       ba.FnSetsockopt,
+			AllowedKinds: m(eb.CGroupSockopt),
+			Args:         decArgs("cssbz"),
+			Ret:          RetErr,
+		},
+	)
 	for _, r := range sp(`Sock|Family Type Protocol|a
 SockAddr|Family Type Protocol|b
 SockOpt|Level Option RetVal|c
@@ -651,6 +713,10 @@ func buildKernelCallTable() []KernelCallSpec {
 			switch op.Helper {
 			case ba.FnGetSmpProcessorId:
 				s.GoName, s.ResultKind = "CurrentCPU", types.Uint32
+			case ba.FnGetAttachCookie:
+				s.GoName, s.ResultKind = "AttachCookie", types.Uint64
+			case ba.FnGetFuncIp:
+				s.GoName, s.ResultKind = "TracedFuncIP", types.Uintptr
 			case ba.FnXdpAdjustHead:
 				s.GoReceiver, s.GoName, s.Flags, s.Effects = "XDP", "AdjustHead", CallInvalidatesPacket, MemoryEffects{true}
 			case ba.FnXdpAdjustTail:

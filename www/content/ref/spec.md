@@ -107,6 +107,8 @@ For `freplace/<function>`, reference BTF must come from the target BPF program, 
 
 For `struct_ops`, a package-level table variable annotated with `//ruraq:structopstable <btf_type>` binds callback entries whose `//ruraq:section struct_ops` directives reference that table.
 
+For external kernel symbols, an uninitialized package-level pointer variable annotated with `//ruraq:ksym <symbol>` or `//ruraq:ksym <symbol> weak` emits a typed `BTF_VAR_GLOBAL_EXTERN` entry in `.ksyms` (with `STB_WEAK` when `weak` is specified) so loaders resolve missing optional kernel symbols to `nil`.
+
 ### Program contracts {#Program_contracts}
 
 {{< ref-table "contracts" >}}

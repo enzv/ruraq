@@ -95,6 +95,10 @@ func (c *CgroupSKB) ReportCongestion() {
 	c.congestion = true
 }
 
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*CgroupSKB) NetnsCookie() uint64 { return 0 }
+
 // SocketFilter identifies a socket filter program (socket).
 type SocketFilter struct {
 	// Data is the host-side packet buffer used by tests and native examples.
@@ -103,6 +107,10 @@ type SocketFilter struct {
 
 // Bytes returns a read-only view of the linear part of the packet.
 func (s *SocketFilter) Bytes() []byte { return s.Data }
+
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*SocketFilter) NetnsCookie() uint64 { return 0 }
 
 // LWT identifies a lightweight-tunnel packet program. Its operation is
 // selected by the ELF section.
@@ -133,6 +141,10 @@ func (*SKSKB) Redirect(c net.Conn, ingress bool) Verdict {
 	}
 	return Pass
 }
+
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*SKSKB) NetnsCookie() uint64 { return 0 }
 
 // Netfilter identifies an IPv4 or IPv6 Netfilter hook invocation.
 type Netfilter struct {
@@ -195,3 +207,7 @@ func (*SocketMessage) Redirect(c net.Conn, ingress bool) Verdict {
 	}
 	return Pass
 }
+
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*SocketMessage) NetnsCookie() uint64 { return 0 }

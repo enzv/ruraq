@@ -84,6 +84,8 @@ type Global struct {
 	Pos           token.Pos
 	MapDirective  *MapDirectiveBinding
 	NativeMapKind ebpf.MapType
+	KsymSymbol    string
+	KsymWeak      bool
 }
 
 type ExternalFunc struct {

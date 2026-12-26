@@ -1154,7 +1154,7 @@ type MapDescriptor struct {
 }
 
 // BuildBTFObjectSections encodes .BTF and .BTF.ext with a shared C-ABI name scope.
-func BuildBTFObjectSections(fns []Function, relos []CORERelocation, btfTypes []btf.Type, kfuncs []string, maps map[string]MapDescriptor, bo binary.ByteOrder, srcPkg string) ([]byte, []byte, map[string]uint32, error) {
+func BuildBTFObjectSections(fns []Function, relos []CORERelocation, btfTypes []btf.Type, kfuncs []string, maps map[string]MapDescriptor, bo binary.ByteOrder, srcPkg string, extraKsyms ...[]KsymVar) ([]byte, []byte, map[string]uint32, error) {
 	seen, fnsByName := map[string]types.Type{}, make(map[string]*btf.Func, len(kfuncs))
 	objTypes := make([]btf.Type, 0, len(btfTypes))
 	for _, t := range btfTypes {
@@ -1186,14 +1186,26 @@ func BuildBTFObjectSections(fns []Function, relos []CORERelocation, btfTypes []b
 		}
 		req = append(req, ".maps")
 	}
-	if len(kfuncs) != 0 {
-		kVars := make([]btf.VarSecinfo, len(kfuncs))
-		for i, n := range kfuncs {
+	var ksymVars []KsymVar
+	for _, batch := range extraKsyms {
+		ksymVars = append(ksymVars, batch...)
+	}
+	if len(kfuncs) != 0 || len(ksymVars) != 0 {
+		kVars := make([]btf.VarSecinfo, 0, len(kfuncs)+len(ksymVars))
+		for _, n := range kfuncs {
 			fn := fnsByName[n]
 			if fn == nil || fn.Linkage != btf.ExternFunc {
 				return nil, nil, nil, errf("kfunc %q missing extern BTF", n)
 			}
-			kVars[i] = btf.VarSecinfo{Type: fn}
+			kVars = append(kVars, btf.VarSecinfo{Type: fn})
+		}
+		for _, kv := range ksymVars {
+			if kv.Type == nil {
+				return nil, nil, nil, errf("ksym %q missing BTF type", kv.Name)
+			}
+			kVars = append(kVars, btf.VarSecinfo{
+				Type: &btf.Var{Name: kv.Name, Type: kv.Type, Linkage: btf.ExternVar},
+			})
 		}
 		if _, err := b.Add(&btf.Datasec{Name: ".ksyms", Vars: kVars}); err != nil {
 			return nil, nil, nil, wrap(".ksyms", err)

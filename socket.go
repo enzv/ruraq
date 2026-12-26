@@ -27,6 +27,10 @@ func (s *Sock) Type() uint32 { return s.socketType }
 // Protocol returns the transport protocol.
 func (s *Sock) Protocol() uint8 { return s.protocol }
 
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*Sock) NetnsCookie() uint64 { return 0 }
+
 // SockAddr identifies a cgroup socket-address event. The ELF section selects
 // the operation and address family.
 type SockAddr struct {
@@ -53,6 +57,10 @@ func (s *SockAddr) Protocol() uint8 { return s.protocol }
 func (s *SockAddr) BypassCap() {
 	s.bypassCap = true
 }
+
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*SockAddr) NetnsCookie() uint64 { return 0 }
 
 // AddrPort returns the socket address and host-order port.
 func (s *SockAddr) AddrPort() netip.AddrPort {
@@ -119,6 +127,16 @@ func (s *SockOpt) SetRetVal(value int32) error {
 	return nil
 }
 
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*SockOpt) NetnsCookie() uint64 { return 0 }
+
+// SockOpt reads a socket option via bpf_getsockopt.
+func (*SockOpt) SockOpt(level, optname int32, dst []byte) error { return nil }
+
+// SetSockOpt writes a socket option via bpf_setsockopt.
+func (*SockOpt) SetSockOpt(level, optname int32, val []byte) error { return nil }
+
 // SockOps identifies a TCP callback attached to a cgroup.
 type SockOps struct {
 	operation      uint32 `btf:"bpf_sock_ops.op"`
@@ -134,6 +152,16 @@ func (s *SockOps) Operation() uint32 {
 func (s *SockOps) LocalPort() uint16 {
 	return uint16(s.localPortValue)
 }
+
+// NetnsCookie returns the network namespace cookie for the current socket via
+// bpf_get_netns_cookie.
+func (*SockOps) NetnsCookie() uint64 { return 0 }
+
+// SockOpt reads a socket option via bpf_getsockopt.
+func (*SockOps) SockOpt(level, optname int32, dst []byte) error { return nil }
+
+// SetSockOpt writes a socket option via bpf_setsockopt.
+func (*SockOps) SetSockOpt(level, optname int32, val []byte) error { return nil }
 
 // SocketLookup identifies a TCP or UDP socket lookup.
 type SocketLookup struct {

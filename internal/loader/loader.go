@@ -2696,10 +2696,17 @@ type (
 		Symbol      string
 		ArgPos, Pos token.Pos
 	}
+	KsymDirective struct {
+		Var    *types.Var
+		Symbol string
+		Weak   bool
+		Pos    token.Pos
+	}
 	RawDirectives struct {
 		Sections        []SectionDirective
 		Exports         map[*types.Func]ExportDirective
 		Kfuncs          []KfuncDirective
+		Ksyms           map[*types.Var]KsymDirective
 		StructOpsTables map[string]StructOpsTableBinding
 		MapDirectives   map[*types.Var]mir.MapDirectiveBinding
 	}
@@ -2856,6 +2863,53 @@ var ruraqGrammar = map[string]dirRule{
 			return st.err(h.pos, "duplicate ruraq:map directive on %s", b.VarObj.Name())
 		}
 		st.res.MapDirectives[b.VarObj] = b
+		return nil
+	}},
+	"ksym": {needDoc: true, apply: func(st *dirCtx, h dirHit, owner ast.Decl, _ *types.Func) error {
+		gd, ok := owner.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR || len(gd.Specs) != 1 {
+			return st.err(h.pos, "ruraq:ksym must precede a single package-level var declaration")
+		}
+		vs, ok := gd.Specs[0].(*ast.ValueSpec)
+		if !ok || len(vs.Names) != 1 || vs.Names[0].Name == "_" {
+			return st.err(h.pos, "ruraq:ksym must precede a single named package-level var declaration")
+		}
+		if len(vs.Values) != 0 {
+			return st.err(vs.Pos(), "ruraq:ksym %s must be uninitialized", vs.Names[0].Name)
+		}
+		if len(h.args) < 1 || len(h.args) > 2 {
+			return st.err(h.pos, "ruraq:ksym requires a kernel symbol name and optional weak modifier")
+		}
+		sym := h.args[0].Arg
+		if err := st.checkSym(h.args[0].Pos, "ksym", "kernel", sym); err != nil {
+			return err
+		}
+		weak := false
+		if len(h.args) == 2 {
+			if h.args[1].Arg != "weak" {
+				return st.err(h.args[1].Pos, "ruraq:ksym modifier %q must be \"weak\"", h.args[1].Arg)
+			}
+			weak = true
+		}
+		vo, ok := st.info.Defs[vs.Names[0]].(*types.Var)
+		if !ok {
+			return st.err(vs.Pos(), "ruraq:ksym target is not a package variable")
+		}
+		if _, isPtr := types.Unalias(vo.Type()).(*types.Pointer); !isPtr {
+			return st.err(vs.Pos(), "ruraq:ksym %s must have a pointer type", vo.Name())
+		}
+		if _, hasMap := st.res.MapDirectives[vo]; hasMap {
+			return st.err(h.pos, "%s cannot have both ruraq:map and ruraq:ksym", vo.Name())
+		}
+		if _, dup := st.res.Ksyms[vo]; dup {
+			return st.err(h.pos, "duplicate ruraq:ksym directive on %s", vo.Name())
+		}
+		st.res.Ksyms[vo] = KsymDirective{
+			Var:    vo,
+			Symbol: sym,
+			Weak:   weak,
+			Pos:    h.pos,
+		}
 		return nil
 	}},
 	"structopstable": {needDoc: true, apply: func(st *dirCtx, h dirHit, owner ast.Decl, _ *types.Func) error {
@@ -3028,6 +3082,7 @@ func ParseRawDirectives(files []*ast.File, fset *token.FileSet, info *types.Info
 		fset: fset, info: info, pkg: pkg, srcPkg: srcPkg,
 		res: RawDirectives{
 			Exports:         map[*types.Func]ExportDirective{},
+			Ksyms:           map[*types.Var]KsymDirective{},
 			StructOpsTables: map[string]StructOpsTableBinding{},
 			MapDirectives:   map[*types.Var]mir.MapDirectiveBinding{},
 		},

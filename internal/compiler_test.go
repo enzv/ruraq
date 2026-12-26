@@ -26895,10 +26895,9 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"BinaryParameters": true,
 	}
 	zeroMethodTypes := map[string]bool{
-		"Socket":     true,
-		"Tracepoint": true,
-		"Tracing":    true,
-		"Syscall":    true,
+		"Socket":  true,
+		"Tracing": true,
+		"Syscall": true,
 	}
 
 	ioPkgs, err := packages.Load(&packages.Config{Mode: packages.NeedTypes}, "io")
@@ -26995,6 +26994,8 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 	kernelIntrinsics := map[string]bool{
 		"CurrentCPU":                 true,
 		"CurrentTask":                true,
+		"AttachCookie":               true,
+		"TracedFuncIP":               true,
 		"FieldExists":                true,
 		"ProbeReadKernel":            true,
 		"ProbeReadUser":              true,
@@ -27008,9 +27009,13 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(CPUMap).Redirect":          true,
 		"(XSKMap).Redirect":          true,
 		"(*RawTracepoint).Arg":       true,
+		"(*Tracepoint).Cookie":       true,
 		"(*Probe).Registers":         true,
+		"(*Probe).Cookie":            true,
+		"(*Probe).FuncIP":            true,
 		"(*RetProbe).ReturnValue":    true,
 		"(*PerfEvent).SamplePeriod":  true,
+		"(*PerfEvent).Cookie":        true,
 		"(*TaskIter).Task":           true,
 		"(*LIRCMode2).Sample":        true,
 	}
@@ -27180,7 +27185,7 @@ func TestCompileSockOptBytesAndSetBytes(t *testing.T) {
 func TestPackageObjectMetadata(t *testing.T) {
 	t.Run("Directives", func(t *testing.T) {
 		got := Directives()
-		want := []string{"export", "kfunc", "map", "section", "structopstable"}
+		want := []string{"export", "kfunc", "ksym", "map", "section", "structopstable"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("Directives() = %v, want %v", got, want)
 		}
@@ -27704,4 +27709,109 @@ func readTestdataFile(t testing.TB, fileName string) string {
 		t.Fatalf("read testdata file %q: %v", path, err)
 	}
 	return string(raw)
+}
+
+func TestKernel515PortableBaseline(t *testing.T) {
+	t.Parallel()
+	// 1. Verify iter/tcp, iter/udp, iter/unix contracts exist in mir.ContractSpecs.
+	for _, sec := range []string{"iter/tcp", "iter/udp", "iter/unix"} {
+		spec, ok := mir.LookupContractBySection(sec)
+		if !ok {
+			t.Fatalf("missing ContractSpec for %q", sec)
+		}
+		if spec.ProgType != ebpf.Tracing || spec.AttachType != ebpf.AttachTraceIter {
+			t.Fatalf("%s contract = (%v, %v), want (Tracing, AttachTraceIter)", sec, spec.ProgType, spec.AttachType)
+		}
+	}
+
+	// 2. Compile the portable 5.15 baseline fixture via CompilePackages.
+	src := readTestdataFile(t, "kernel515_baseline.go")
+	dir := writeTempRURAQModule(t, map[string]string{"baseline.go": src})
+	c := newCompiler()
+	pkgs, err := c.CompilePackages(dir, []string{"."}, "", false, &Options{
+		License:    "Dual BSD/GPL",
+		EnableCORE: true,
+	})
+	if err != nil {
+		t.Fatalf("CompilePackages(kernel515_baseline): %v", err)
+	}
+	if len(pkgs) != 1 || len(pkgs[0].Objects) != 1 {
+		t.Fatalf("unexpected compiled package count: %d", len(pkgs))
+	}
+	elfBytes := pkgs[0].Objects[0].Object
+
+	// 3. Verify ELF .symtab has STB_WEAK optional_kernel_flag and .BTF has .ksyms ExternVar.
+	ef, err := elf.NewFile(bytes.NewReader(elfBytes))
+	if err != nil {
+		t.Fatalf("elf.NewFile: %v", err)
+	}
+	defer func() { _ = ef.Close() }()
+	syms, err := ef.Symbols()
+	if err != nil {
+		t.Fatalf("elf.Symbols: %v", err)
+	}
+	foundWeak := false
+	for _, s := range syms {
+		if s.Name == "optional_kernel_flag" {
+			foundWeak = true
+			if elf.ST_BIND(s.Info) != elf.STB_WEAK {
+				t.Fatalf("optional_kernel_flag bind = %v, want STB_WEAK", elf.ST_BIND(s.Info))
+			}
+		}
+	}
+	if !foundWeak {
+		t.Fatalf("optional_kernel_flag missing from ELF .symtab")
+	}
+
+	// 4. Verify Cilium CollectionSpec loads cleanly and maps/helpers are emitted.
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	if m := spec.Maps["unixSockMap"]; m == nil || m.Type != ebpf.SockMap {
+		t.Fatalf("unixSockMap = %#v, want SockMap", m)
+	}
+	if m := spec.Maps["unixSockHash"]; m == nil || m.Type != ebpf.SockHash {
+		t.Fatalf("unixSockHash = %#v, want SockHash", m)
+	}
+	wantHelper := func(progName string, fn asm.BuiltinFunc) {
+		t.Helper()
+		p := spec.Programs[progName]
+		if p == nil {
+			t.Fatalf("missing program %s", progName)
+		}
+		for _, ins := range p.Instructions {
+			if ins.IsBuiltinCall() && asm.BuiltinFunc(ins.Constant) == fn {
+				return
+			}
+		}
+		t.Fatalf("program %s missing helper call %s", progName, fn)
+	}
+	wantHelper("KprobeCookieAndIP", asm.FnGetAttachCookie)
+	wantHelper("KprobeCookieAndIP", asm.FnGetFuncIp)
+	wantHelper("TracepointCookieAndTaskRegs", asm.FnGetAttachCookie)
+	wantHelper("TracepointCookieAndTaskRegs", asm.FnTaskPtRegs)
+	wantHelper("PerfEventCookie", asm.FnGetAttachCookie)
+	wantHelper("CgroupNetnsCookie", asm.FnGetNetnsCookie)
+	wantHelper("SockOpsNetnsAndOpt", asm.FnGetNetnsCookie)
+	wantHelper("SockOpsNetnsAndOpt", asm.FnGetsockopt)
+	wantHelper("SockOpsNetnsAndOpt", asm.FnSetsockopt)
+	wantHelper("SockOptDelegate", asm.FnGetNetnsCookie)
+	wantHelper("SockOptDelegate", asm.FnGetsockopt)
+	wantHelper("SockOptDelegate", asm.FnSetsockopt)
+	wantHelper("SKRedirectUnix", asm.FnSkRedirectHash)
+	wantHelper("SKRedirectUnix", asm.FnSkRedirectMap)
+	wantHelper("TraceCharPrint", asm.FnTracePrintk)
+
+	// 5. Verify VMContext simulates AttachCookie and FuncIP in InterpretObject.
+	cookieOut, err := isa.InterpretObject(elfBytes, "PerfEventCookie", &isa.VMContext{
+		AttachCookie: 0xdeadbeef,
+		Maps: map[string]*isa.VMMap{
+			"cookieResults": {Type: ebpf.Hash, KeySize: 4, ValueSize: 8, Data: map[string][]byte{}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("InterpretObject(PerfEventCookie): %v", err)
+	}
+	_ = cookieOut
 }

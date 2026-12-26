@@ -489,6 +489,15 @@ func validateDebugPrintIR(fn *FunctionIR, inst *InstructionIR, builtin string) e
 		switch {
 		case isStringType(v.Type):
 			if !v.IsConst() || v.Const == nil || v.Const.Kind() != constant.String {
+				if v.Def != nil && v.Def.Operation == IROpConvert && len(v.Def.Args) == 1 {
+					if src := fn.Value(v.Def.Args[0]); src != nil && isInteger(src.Type) {
+						if ni++; ni > 3 {
+							return aErr("print supports at most three integer arguments")
+						}
+						nb += 2
+						break
+					}
+				}
 				return aErr("print requires a constant string")
 			}
 			lit := constant.StringVal(v.Const)

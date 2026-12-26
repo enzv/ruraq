@@ -14,6 +14,13 @@ type Tracing struct{ _ opaque[Tracing] }
 // Its fields are not accessible in v1.
 type Tracepoint struct{ _ opaque[Tracepoint] }
 
+// Cookie returns the user-provided attach cookie for the current tracepoint
+// link via bpf_get_attach_cookie. It panics when called as an ordinary Go
+// method.
+func (*Tracepoint) Cookie() uint64 {
+	panic(errIntrinsic)
+}
+
 // RawTracepoint identifies a non-sleepable Linux raw tracepoint context.
 // The selected event determines which arguments are available.
 type RawTracepoint struct{ _ opaque[RawTracepoint] }
@@ -35,6 +42,18 @@ func (*Probe) Registers() *unix.PtraceRegs {
 	panic(errIntrinsic)
 }
 
+// Cookie returns the user-provided attach cookie for the current probe link
+// via bpf_get_attach_cookie. It panics when called as an ordinary Go method.
+func (*Probe) Cookie() uint64 {
+	panic(errIntrinsic)
+}
+
+// FuncIP returns the address of the traced kernel or user function via
+// bpf_get_func_ip. It panics when called as an ordinary Go method.
+func (*Probe) FuncIP() uintptr {
+	panic(errIntrinsic)
+}
+
 // RetProbe is the return context of a kernel or user probe.
 type RetProbe struct{ Probe }
 
@@ -50,6 +69,13 @@ type PerfEvent struct{ _ opaque[PerfEvent] }
 // SamplePeriod returns the sample period reported by the current perf event
 // in that event's counter units. It panics when called as an ordinary Go method.
 func (*PerfEvent) SamplePeriod() uint64 {
+	panic(errIntrinsic)
+}
+
+// Cookie returns the user-provided attach cookie for the current perf event
+// link via bpf_get_attach_cookie. It panics when called as an ordinary Go
+// method.
+func (*PerfEvent) Cookie() uint64 {
 	panic(errIntrinsic)
 }
 
@@ -87,6 +113,19 @@ func CurrentCPU() uint32 {
 // bpf_get_current_task_btf. It is only valid in task-aware hooks and panics
 // when called as an ordinary Go function.
 func CurrentTask() *Task {
+	panic(errIntrinsic)
+}
+
+// AttachCookie returns the user-provided attach cookie for the current BPF
+// link via bpf_get_attach_cookie. It panics when called as an ordinary Go
+// function.
+func AttachCookie() uint64 {
+	panic(errIntrinsic)
+}
+
+// TracedFuncIP returns the instruction pointer of the traced kernel function
+// via bpf_get_func_ip. It panics when called as an ordinary Go function.
+func TracedFuncIP() uintptr {
 	panic(errIntrinsic)
 }
 

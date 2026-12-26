@@ -186,6 +186,11 @@ var (
 				asm.FnXdpAdjustTail,
 				asm.FnKptrXchg,
 				asm.FnDynptrRead,
+				asm.FnGetAttachCookie,
+				asm.FnGetFuncIp,
+				asm.FnGetNetnsCookie,
+				asm.FnGetsockopt,
+				asm.FnSetsockopt,
 			},
 			WideImmediateLoads: true,
 			FunctionReferences: true,
@@ -330,6 +335,9 @@ type VMContext struct {
 	MaxStackBytes   int16
 	HasRegPairRet16 bool
 	RetHigh         uint64
+	AttachCookie    uint64
+	FuncIP          uint64
+	NetnsCookie     uint64
 	Target          *Target
 	Data            []byte
 	Ctx             []byte
@@ -1683,6 +1691,12 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 				g.ringbuf = nil
 			}
 		}
+	case asm.FnGetAttachCookie:
+		return e.ctx.AttachCookie, nil
+	case asm.FnGetFuncIp:
+		return e.ctx.FuncIP, nil
+	case asm.FnGetNetnsCookie:
+		return e.ctx.NetnsCookie, nil
 	default:
 		return 0, errVMFault
 	}

@@ -148,7 +148,19 @@ func isNetConnType(typ types.Type) bool {
 	if typ == nil {
 		return false
 	}
-	named, ok := types.Unalias(typ).(*types.Named)
+	unaliased := types.Unalias(typ)
+	if ptr, ok := unaliased.(*types.Pointer); ok {
+		named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+		if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "net" {
+			return false
+		}
+		switch named.Obj().Name() {
+		case "TCPConn", "UDPConn", "UnixConn":
+			return true
+		}
+		return false
+	}
+	named, ok := unaliased.(*types.Named)
 	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
 		named.Obj().Pkg().Path() == "net" && named.Obj().Name() == "Conn"
 }
@@ -1538,8 +1550,12 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		if resource.KeySize <= 0 || resource.KeySize > maxStackBytes {
 			return mapResource{}, mapError("ruraq: map %q key layout must be non-empty and fit in the %d-byte BPF stack", global.Name, maxStackBytes)
 		}
-		if resource.Kind != ebpf.StackTrace && (resource.ValueSize <= 0 || resource.ValueSize > maxStackBytes) {
-			return mapResource{}, mapError("ruraq: map %q value layout must be non-empty and fit in the %d-byte BPF stack", global.Name, maxStackBytes)
+		maxValueSize := maxStackBytes
+		if resource.Kind == ebpf.CGroupStorage || resource.Kind == ebpf.PerCPUCGroupStorage {
+			maxValueSize = 65535
+		}
+		if resource.Kind != ebpf.StackTrace && (resource.ValueSize <= 0 || resource.ValueSize > maxValueSize) {
+			return mapResource{}, mapError("ruraq: map %q value layout must be non-empty and fit in the %d-byte BPF limit", global.Name, maxValueSize)
 		}
 	}
 
@@ -3460,6 +3476,14 @@ func (p *persistentPlanner) matchRedirectLookupIR(fn *FunctionIR, valID, condID 
 	if v == nil || v.Def == nil {
 		return nil, NoValue, nil
 	}
+	var ifaceOmitted []*InstructionIR
+	if v.Def.Operation == IROpMakeInterface && len(v.Def.Args) == 1 {
+		ifaceOmitted = append(ifaceOmitted, v.Def)
+		v = fn.Value(v.Def.Args[0])
+		if v == nil || v.Def == nil {
+			return nil, NoValue, nil
+		}
+	}
 	wantArrayKind := ebpf.SockMap
 	wantMapKind := ebpf.SockHash
 	if isDev {
@@ -3474,18 +3498,18 @@ func (p *persistentPlanner) matchRedirectLookupIR(fn *FunctionIR, valID, condID 
 			if g != nil && g.NativeMapKind == wantMapKind {
 				cv := fn.Value(condID)
 				if cv != nil && cv.Def != nil && cv.Def.Operation == IROpExtract && cv.Def.FieldIdx == 1 && len(cv.Def.Args) == 1 && cv.Def.Args[0] == lkVal.ID {
-					omitted := []*InstructionIR{v.Def, lkVal.Def, cv.Def}
+					ifaceOmitted = append(ifaceOmitted, v.Def, lkVal.Def, cv.Def)
 					if mv := fn.Value(lkVal.Def.Args[0]); mv != nil && mv.Def != nil && mv.Def.Operation == IROpUnOp && mv.Def.Token == token.MUL {
-						omitted = append(omitted, mv.Def)
+						ifaceOmitted = append(ifaceOmitted, mv.Def)
 					}
-					return g, lkVal.Def.Args[1], omitted
+					return g, lkVal.Def.Args[1], ifaceOmitted
 				}
 			}
 		}
 	}
 	// Array form: v = *(&g[key]), or copied through a local alloc for structs like net.Interface.
 	if v.Def.Operation == IROpUnOp && v.Def.Token == token.MUL && len(v.Def.Args) == 1 {
-		var extraOmitted []*InstructionIR
+		extraOmitted := ifaceOmitted
 		addrVal := fn.Value(v.Def.Args[0])
 		// Unwrap local copy alloc: alloc = new T; *alloc = *(&g[key]); v = *alloc.
 		if addrVal != nil && addrVal.Def != nil && addrVal.Def.Operation == IROpAlloc {
@@ -4540,6 +4564,30 @@ func isContextMethodIntrinsic(fn *ExternalFunc, path string) bool {
 			types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64])
 	case "SetFlow":
 		return isContextType(recv, path, "FlowDissector")
+	case "Cookie":
+		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64]) &&
+			(isContextType(recv, path, "Probe") || isContextType(recv, path, "RetProbe") ||
+				isContextType(recv, path, "Tracepoint") || isContextType(recv, path, "PerfEvent"))
+	case "FuncIP":
+		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uintptr]) &&
+			(isContextType(recv, path, "Probe") || isContextType(recv, path, "RetProbe"))
+	case "NetnsCookie":
+		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64]) &&
+			(isContextType(recv, path, "SocketFilter") || isContextType(recv, path, "CgroupSKB") ||
+				isContextType(recv, path, "Sock") || isContextType(recv, path, "SockAddr") ||
+				isContextType(recv, path, "SockOps") || isContextType(recv, path, "SockOpt") ||
+				isContextType(recv, path, "SocketMessage") || isContextType(recv, path, "SKSKB"))
+	case "SockOpt", "SetSockOpt":
+		if np != 3 || nr != 1 || !(isContextType(recv, path, "SockOps") || isContextType(recv, path, "SockOpt")) {
+			return false
+		}
+		if !types.Identical(types.Unalias(sig.Params().At(0).Type()), types.Typ[types.Int32]) ||
+			!types.Identical(types.Unalias(sig.Params().At(1).Type()), types.Typ[types.Int32]) ||
+			!isErrorType(sig.Results().At(0).Type()) {
+			return false
+		}
+		slice, ok := types.Unalias(sig.Params().At(2).Type()).Underlying().(*types.Slice)
+		return ok && types.Identical(types.Unalias(slice.Elem()), types.Typ[types.Byte])
 	}
 	return false
 }

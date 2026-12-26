@@ -2460,6 +2460,22 @@ func (b *backend) loadStringByte(value *ValueIR, index int64, register asm.Regis
 	return nil
 }
 
+func (b *backend) allUsersDebugPrint(id ValueID) bool {
+	if b.irFunction == nil {
+		return false
+	}
+	v := b.irFunction.Value(id)
+	if v == nil || len(v.Users) == 0 {
+		return false
+	}
+	for _, user := range v.Users {
+		if !isDebugPrint(user) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *backend) lowerStringConvert(conversion *InstructionIR) error {
 	if conversion == nil || conversion.Operation != IROpConvert || len(conversion.Args) != 1 || b.irFunction == nil {
 		return FormatError("conversion is missing from module IR")
@@ -2477,6 +2493,9 @@ func (b *backend) lowerStringConvert(conversion *InstructionIR) error {
 	sourceType := types.Unalias(sourceValue.Type).Underlying()
 	targetType := types.Unalias(conversion.Type).Underlying()
 	if isStringType(conversion.Type) {
+		if isInteger(sourceValue.Type) && b.allUsersDebugPrint(conversion.ID) {
+			return nil
+		}
 		if source, ok := sourceType.(*types.Slice); ok && isByteType(source.Elem()) && b.stringCopyElidableIR(conversion.ID) {
 			if err := b.loadIR(sourceValue.ID, asm.R0); err != nil {
 				return err

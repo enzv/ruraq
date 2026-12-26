@@ -2581,6 +2581,10 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				return semanticError(fset, instruction.Position, rejectTarget,
 					fmt.Sprintf("CurrentTask requires a task context and is not supported in %s hooks", contract.Name))
 			}
+			if external.Name == "Registers" && operation.Receiver != nil && !taskIdentityAdmittedInContract(contract) {
+				return semanticError(fset, instruction.Position, rejectTarget,
+					fmt.Sprintf("Task.Registers requires a task-aware hook and is not supported in %s hooks", contract.Name))
+			}
 			if operation.Receiver != nil {
 				var receiver *ValueIR
 				if len(call.Args) != 0 {

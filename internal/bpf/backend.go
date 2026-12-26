@@ -1414,7 +1414,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	sharedHelperScratchAllocated := false
 	var sharedDynamicObjectTuple localStorage
 	sharedDynamicObjectTupleAllocated := false
-	if entry && contract.PreserveContext {
+	if entry && (contract.PreserveContext || b.usesContextScalarHelper()) {
 		contextSlot, err := b.allocate(8)
 		if err != nil {
 			return nil, wrapSourceError(fset, functionIR.Pos, err)
@@ -7310,6 +7310,9 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	}
 	if isSockOptSetRetVal(calleeExt, b.packagePath) {
 		return b.lowerSockOptSetRetVal(callIR)
+	}
+	if helper, ok := resolveSockOptHelper(calleeExt, b.packagePath); ok {
+		return b.lowerSockOptHelper(callIR, helper)
 	}
 	if contextFieldReadIntrinsic(calleeExt, b.packagePath) {
 		return b.lowerContextScalar(callIR)

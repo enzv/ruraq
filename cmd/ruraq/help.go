@@ -241,7 +241,7 @@ var topicEntries = []helpEntry{
 	{
 		Name:  "directives",
 		Short: "compiler directives (//ruraq:section, //ruraq:map, ...)",
-		Long: `Ruraq infers most BPF metadata from Go types and signatures and recognizes five
+		Long: `Ruraq infers most BPF metadata from Go types and signatures and recognizes six
 //ruraq: comment directives. Unknown directives or directives detached from a
 valid package-level declaration are rejected at compile time.
 
@@ -269,6 +269,10 @@ valid package-level declaration are rejected at compile time.
   - //ruraq:kfunc <symbol> attaches to a non-generic, non-variadic package-level
     function whose body is a canonical panic stub (panic("ruraq: ...")), binding
     the function to an external kernel kfunc validated against reference BTF.
+  - //ruraq:ksym <symbol> (or //ruraq:ksym <symbol> weak) attaches to an
+    uninitialized package-level pointer var, emitting a typed
+    BTF_VAR_GLOBAL_EXTERN entry in .ksyms (with STB_WEAK when weak is
+    specified).
   - //ruraq:structopstable <btf_type> attaches to a single package-level var
     holding a struct literal of struct_ops callbacks, binding the table to the
     named kernel BTF struct type.

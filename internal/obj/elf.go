@@ -202,6 +202,12 @@ type Function struct {
 	Global       bool
 }
 
+type KsymVar struct {
+	Name string
+	Type btf.Type
+	Weak bool
+}
+
 type Program struct {
 	Program         *ebpf.ProgramSpec
 	HasContract     bool
@@ -214,6 +220,7 @@ type Program struct {
 	BTFSources      map[string]SourceLocation
 	StructOps       *btf.Struct
 	SlogSites       []SlogSite
+	KsymVars        []KsymVar
 }
 
 type Relocation struct {
@@ -400,7 +407,7 @@ func WriteELFObject(p *ebpf.ProgramSpec, hc bool, opsTbl string, fnSyms []string
 	if len(slogs) != 0 {
 		ss = slogs[0]
 	}
-	return WriteELFPrograms([]Program{{p, hc, opsTbl, fnSyms, ds, btfOn, relos, btfTypes, srcs, ops, ss}}, maps, descs, bo, btfOn, srcPkg)
+	return WriteELFPrograms([]Program{{p, hc, opsTbl, fnSyms, ds, btfOn, relos, btfTypes, srcs, ops, ss, nil}}, maps, descs, bo, btfOn, srcPkg)
 }
 
 // WriteELFPrograms writes a Cilium- and libbpf-compatible ELF64 BPF object.
@@ -556,6 +563,24 @@ func WriteELFPrograms(progs []Program, maps map[string]*ebpf.MapSpec, mapDescs m
 	for _, n := range kfuncs {
 		kSyms[n] = addSym(n, "", "", elf.STT_NOTYPE, 0, 0)
 	}
+	var ksymVars []KsymVar
+	ksymVarSeen := map[string]bool{}
+	ksymVarSyms := map[string]uint32{}
+	for _, pr := range progs {
+		for _, kv := range pr.KsymVars {
+			if ksymVarSeen[kv.Name] {
+				continue
+			}
+			ksymVarSeen[kv.Name] = true
+			ksymVars = append(ksymVars, kv)
+			bind := elf.STB_GLOBAL
+			if kv.Weak {
+				bind = elf.STB_WEAK
+			}
+			syms = append(syms, symEnt{kv.Name, "", "", elf.ST_INFO(bind, elf.STT_OBJECT), 0, 0})
+			ksymVarSyms[kv.Name] = uint32(len(syms) - 1)
+		}
+	}
 	for _, tbl := range opsTables {
 		addSym(tbl.name, "struct_ops", StructOpsLinkSection, elf.STT_OBJECT, uint64(tbl.off), uint64(tbl.st.Size))
 	}
@@ -566,7 +591,7 @@ func WriteELFPrograms(progs []Program, maps map[string]*ebpf.MapSpec, mapDescs m
 	var btfData, extData []byte
 	localIDs := map[string]uint32{}
 	if includeBTF {
-		if btfData, extData, localIDs, err = BuildBTFObjectSections(fns, allRelos, allBTF, kfuncs, objDescs, bo, srcPkg); err != nil {
+		if btfData, extData, localIDs, err = BuildBTFObjectSections(fns, allRelos, allBTF, kfuncs, objDescs, bo, srcPkg, ksymVars); err != nil {
 			return nil, wrap("generate BTF", err)
 		}
 	}
@@ -582,7 +607,7 @@ func WriteELFPrograms(progs []Program, maps map[string]*ebpf.MapSpec, mapDescs m
 	for i := range fns {
 		fn := &fns[i]
 		var rels []Relocation
-		if fn.Code, rels, err = marshalFunc(*fn, targets, mSyms, dSyms, kSyms, entrySym, fn.Value, bo); err != nil {
+		if fn.Code, rels, err = marshalFunc(*fn, targets, mSyms, dSyms, kSyms, ksymVarSyms, entrySym, fn.Value, bo); err != nil {
 			return nil, wrap("encode "+fn.Name, err)
 		}
 		syms[fnSymIdx[i]].sz = uint64(len(fn.Code))
@@ -822,10 +847,10 @@ func MarshalObjectFunction(fn Function, fnIdx map[string]uint32, fnVal map[strin
 	for s, idx := range fnIdx {
 		ts[s] = fnTarget{idx, fnVal[s], false}
 	}
-	return marshalFunc(fn, ts, mapSyms, dataSyms, kfuncSyms, entrySym, secOff, bo)
+	return marshalFunc(fn, ts, mapSyms, dataSyms, kfuncSyms, nil, entrySym, secOff, bo)
 }
 
-func marshalFunc(fn Function, targets map[string]fnTarget, mapSyms, dataSyms, kfuncSyms map[string]uint32, entrySym string, secOff uint64, bo binary.ByteOrder) ([]byte, []Relocation, error) {
+func marshalFunc(fn Function, targets map[string]fnTarget, mapSyms, dataSyms, kfuncSyms, ksymVarSyms map[string]uint32, entrySym string, secOff uint64, bo binary.ByteOrder) ([]byte, []Relocation, error) {
 	code := append(asm.Instructions(nil), fn.Instructions...)
 	var rels []Relocation
 	it := code.Iterate()
@@ -885,6 +910,12 @@ func marshalFunc(fn Function, targets map[string]fnTarget, mapSyms, dataSyms, kf
 				return nil, nil, errf("unknown map %q", ref)
 			}
 			symIdx, typID = idx, BPFRel64_64
+		case ins.OpCode.Class() == asm.LdClass && ins.OpCode.Mode() == asm.ImmMode:
+			if idx, ok := ksymVarSyms[ref]; ok {
+				symIdx, typID = idx, BPFRel64_64
+			} else {
+				continue
+			}
 		default:
 			if ref == fn.Symbol && fn.Name != fn.Symbol {
 				code[it.Index] = ins.WithReference(fn.Name)

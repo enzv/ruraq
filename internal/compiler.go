@@ -1932,7 +1932,7 @@ type PackageObjectProgram struct {
 
 // Directives returns a sorted list of supported //ruraq:* directive names.
 func Directives() []string {
-	return []string{"export", "kfunc", "map", "section", "structopstable"}
+	return []string{"export", "kfunc", "ksym", "map", "section", "structopstable"}
 }
 
 func isStandardELFSection(section string) bool {
@@ -2249,8 +2249,13 @@ func buildProgramContracts() []programContract {
 			c.allowVoidReturn = true
 		case s.SectionPrefix == "fmod_ret" || s.SectionPrefix == "fmod_ret.s":
 			c.returns = returnFmodret
-		case s.SectionPrefix == "iter/task" || s.SectionPrefix == "iter.s/task":
+		case s.SectionPrefix == "iter/task" || s.SectionPrefix == "iter.s/task" ||
+			s.SectionPrefix == "iter/tcp" || s.SectionPrefix == "iter/udp" || s.SectionPrefix == "iter/unix":
 			c.returns = returnIter
+			if s.SectionPrefix != "iter/task" && s.SectionPrefix != "iter.s/task" {
+				c.trampoline = true
+				c.allowVoidReturn = true
+			}
 		case s.SectionPrefix == "lsm" || s.SectionPrefix == "lsm.s":
 			c.returns = returnLSMMac
 		case s.SectionPrefix == "lsm_cgroup":
@@ -2278,6 +2283,10 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.attachTo = "task"
 			c.explicitSection = s.SectionPrefix == "iter.s/task"
+		case "iter/tcp", "iter/udp", "iter/unix":
+			c.bindingMode = "static"
+			c.attachTo = strings.TrimPrefix(s.SectionPrefix, "iter/")
+			c.explicitSection = true
 		case "fentry", "fexit", "fentry.s", "fexit.s", "fmod_ret", "fmod_ret.s", "tp_btf", "lsm", "lsm.s", "lsm_cgroup":
 			c.abi = mir.ExternalABITrampoline
 			c.bindingMode = "static"
@@ -2794,6 +2803,7 @@ type packageDirectives struct {
 	structOpsTables  map[string]loader.StructOpsTableBinding
 	structOpsMembers map[string][]structOpsMemberBinding
 	mapDirectives    map[*types.Var]mir.MapDirectiveBinding
+	ksyms            map[*types.Var]loader.KsymDirective
 }
 
 func contractBySection(sec string) (programContract, bool) {
@@ -2984,6 +2994,7 @@ func parsePackageDirectives(pkg *sourcePackage, sourcePackagePath string) (packa
 		structOpsTables:  make(map[string]loader.StructOpsTableBinding),
 		structOpsMembers: make(map[string][]structOpsMemberBinding),
 		mapDirectives:    make(map[*types.Var]mir.MapDirectiveBinding),
+		ksyms:            make(map[*types.Var]loader.KsymDirective),
 	}
 	if pkg == nil || pkg.Fset == nil || pkg.TypesInfo == nil {
 		return result, nil
@@ -2994,6 +3005,7 @@ func parsePackageDirectives(pkg *sourcePackage, sourcePackagePath string) (packa
 		return result, err
 	}
 	result.mapDirectives = raw.MapDirectives
+	result.ksyms = raw.Ksyms
 	result.structOpsTables = raw.StructOpsTables
 	for fn, exp := range raw.Exports {
 		result.exports[fn] = exportBinding{symbol: exp.Symbol, pos: exp.Pos}
@@ -4414,6 +4426,27 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 		packageNeedsBTF = packageNeedsBTF || result.includeBTF
 	}
 
+	pkgDirs, err := parsePackageDirectives(pkg.RootSource(), compiler.sourcePackagePath)
+	if err != nil {
+		return CompiledPackage{}, 0, diag.WrapPackage(pkg.Root.PkgPath, "", err)
+	}
+	var ksymVars []obj.KsymVar
+	for _, dir := range pkgDirs.ksyms {
+		ptr, ok := types.Unalias(dir.Var.Type()).(*types.Pointer)
+		if !ok {
+			return CompiledPackage{}, 0, FormatError("ruraq:ksym %s must have a pointer type", dir.Var.Name())
+		}
+		bt, err := obj.BTFTypeForGo(ptr.Elem(), compiler.sourcePackagePath, pkg.Root.TypesSizes)
+		if err != nil {
+			return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq:ksym %s BTF type", dir.Symbol), err)
+		}
+		ksymVars = append(ksymVars, obj.KsymVar{Name: dir.Symbol, Type: bt, Weak: dir.Weak})
+	}
+	slices.SortFunc(ksymVars, func(a, b obj.KsymVar) int { return strings.Compare(a.Name, b.Name) })
+	if len(ksymVars) != 0 {
+		packageNeedsBTF = true
+	}
+
 	prepareResult := func(index int) (string, obj.Program, error) {
 		candidate := candidates[index]
 		result := results[index]
@@ -4437,6 +4470,7 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 				BTFTypes:        result.btfTypes,
 				BTFSources:      result.btfSources,
 				SlogSites:       result.slogSites,
+				KsymVars:        ksymVars,
 			}, nil
 		}
 		candidates[index].contract = result.contract
@@ -4447,12 +4481,13 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 			StructOpsTable:  result.contract.target.table,
 			FunctionSymbols: result.functionSymbols,
 			DataSections:    result.dataSections,
-			IncludeBTF:      result.includeBTF,
+			IncludeBTF:      result.includeBTF || len(ksymVars) != 0,
 			CORERelocations: result.coreRelocations,
 			BTFTypes:        result.btfTypes,
 			BTFSources:      result.btfSources,
 			StructOps:       result.contract.structOps,
 			SlogSites:       result.slogSites,
+			KsymVars:        ksymVars,
 		}, nil
 	}
 
@@ -6176,7 +6211,7 @@ func checkEscapeHooks() check.EscapeHooks {
 			if _, ok := check.SyncAtomicOperationObject(ext.Object); ok {
 				return true
 			}
-			if ext.PkgPath == packagePath && ext.Name == "ReadAt" {
+			if ext.PkgPath == packagePath && (ext.Name == "ReadAt" || ext.Name == "SockOpt" || ext.Name == "SetSockOpt" || ext.Name == "SetBytes") {
 				return true
 			}
 			if ext.PkgPath == "sync" && (ext.Name == "Lock" || ext.Name == "Unlock") {

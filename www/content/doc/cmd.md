@@ -110,12 +110,13 @@ Verify checks one BPF ELF entry against the running kernel (using cilium/ebpf/fe
 
 ## Directives {#hdr-Directives}
 
-Ruraq infers most BPF metadata from Go types and signatures and recognizes five //ruraq: comment directives. Unknown directives or directives detached from a valid package-level declaration are rejected at compile time.
+Ruraq infers most BPF metadata from Go types and signatures and recognizes six //ruraq: comment directives. Unknown directives or directives detached from a valid package-level declaration are rejected at compile time.
 
   - //ruraq:section \<section> attaches to a non-generic package-level function with a body to select its ELF section name. Use it to disambiguate hooks that share a context type (such as cgroup/\*, lwt\_\*, tracepoint/\<cat>/\<ev>, raw\_tp/sys\_enter, raw\_tp/sys\_exit, or kprobe/\<sym>) and for BTF-typed hooks including fentry/\<fn>, fexit/\<fn>, fmod\_ret/\<fn>, lsm/\<hook>, freplace/\<fn>, and struct\_ops.
   - //ruraq:map \<flags> attaches to a single named package-level var declaring a native Go map, array, or channel. Flags are a comma-separated subset of the closed allowlist {lru, percpu, queue, perf, bloom, pin}: lru and percpu apply to map\[K]V, percpu applies to \[N]V, queue or perf applies to channels, bloom applies to make(map\[V]struct{}, N), and the orthogonal pin modifier (for example //ruraq:map pin or //ruraq:map lru, pin) emits LIBBPF\_PIN\_BY\_NAME (PinByName) in .maps BTF so external loaders can pin and share maps by name. Map capacity always comes from Go syntax (make(..., N) or \[N]T), not from //ruraq:map.
   - //ruraq:export \[symbol] attaches to a package-level helper function to emit global BTF linkage (BTF\_FUNC\_GLOBAL / STB\_GLOBAL) under its Go name or an explicit C symbol identifier so another program can attach via freplace/\<symbol>. Packages containing only //ruraq:export functions (with no hook entry) compile under ruraq build -elf-only (and -split) into .text library objects suitable for static linking with bpftool gen object.
   - //ruraq:kfunc \<symbol> attaches to a non-generic, non-variadic package-level function whose body is a canonical panic stub (panic("ruraq: ...")), binding the function to an external kernel kfunc validated against reference BTF.
+  - //ruraq:ksym \<symbol> (or //ruraq:ksym \<symbol> weak) attaches to an uninitialized package-level pointer var, emitting a typed BTF\_VAR\_GLOBAL\_EXTERN entry in .ksyms (with STB\_WEAK when weak is specified).
   - //ruraq:structopstable \<btf\_type> attaches to a single package-level var holding a struct literal of struct\_ops callbacks, binding the table to the named kernel BTF struct type.
 
 Example directives:

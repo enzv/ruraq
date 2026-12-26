@@ -111,6 +111,6 @@ func ContextDereference(ctx *ruraq.Tracepoint) {
 }
 
 func DynamicPrintk(ctx *ruraq.Tracepoint) {
-	message := string(rune(os.Getpid()))
-	print(message)
+	buf := [2]byte{'a', byte(os.Getpid())}
+	print(string(buf[:]))
 }

@@ -227,6 +227,9 @@ syscall|n||S|Syscall
 netfilter|o|k|O|Netfilter||B
 iter/task|p|l|O|TaskIter
 iter.s/task|p|l|OS|TaskIter
+iter/tcp|p|l|O||bpf_iter__tcp
+iter/udp|p|l|O||bpf_iter__udp
+iter/unix|p|l|O||bpf_iter__unix
 .text|q||
 classifier|r||PCO|TC||T
 action|s||PCO|TC||T

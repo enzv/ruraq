@@ -443,23 +443,75 @@ func isRawTracepointArg(function *ExternalFunc, packagePath string) bool {
 }
 
 type scalarHelperContract struct {
-	name       string
-	helper     asm.BuiltinFunc
-	resultKind types.BasicKind
-	shiftRight int32
+	name        string
+	helper      asm.BuiltinFunc
+	resultKind  types.BasicKind
+	shiftRight  int32
+	passContext bool
+	hasReceiver bool
 }
 
 func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelperContract, bool) {
-	if function == nil || function.Signature == nil || function.Signature.Recv() != nil || function.PkgPath != packagePath {
+	if function == nil || function.Signature == nil || function.PkgPath != packagePath {
+		return scalarHelperContract{}, false
+	}
+	if function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+		return scalarHelperContract{}, false
+	}
+	resultType := types.Unalias(function.Signature.Results().At(0).Type())
+	if recv := function.Signature.Recv(); recv != nil {
+		rt := recv.Type()
+		switch function.Name {
+		case "Cookie":
+			if (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe") ||
+				isContextType(rt, packagePath, "Tracepoint") || isContextType(rt, packagePath, "PerfEvent")) &&
+				types.Identical(resultType, types.Typ[types.Uint64]) {
+				return scalarHelperContract{
+					name:        function.Name,
+					helper:      asm.FnGetAttachCookie,
+					resultKind:  types.Uint64,
+					passContext: true,
+					hasReceiver: true,
+				}, true
+			}
+		case "FuncIP":
+			if (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe")) &&
+				types.Identical(resultType, types.Typ[types.Uintptr]) {
+				return scalarHelperContract{
+					name:        function.Name,
+					helper:      asm.FnGetFuncIp,
+					resultKind:  types.Uintptr,
+					passContext: true,
+					hasReceiver: true,
+				}, true
+			}
+		case "NetnsCookie":
+			if (isContextType(rt, packagePath, "SocketFilter") || isContextType(rt, packagePath, "CgroupSKB") ||
+				isContextType(rt, packagePath, "Sock") || isContextType(rt, packagePath, "SockAddr") ||
+				isContextType(rt, packagePath, "SockOps") || isContextType(rt, packagePath, "SockOpt") ||
+				isContextType(rt, packagePath, "SocketMessage") || isContextType(rt, packagePath, "SKSKB")) &&
+				types.Identical(resultType, types.Typ[types.Uint64]) {
+				return scalarHelperContract{
+					name:        function.Name,
+					helper:      asm.FnGetNetnsCookie,
+					resultKind:  types.Uint64,
+					passContext: true,
+					hasReceiver: true,
+				}, true
+			}
+		}
 		return scalarHelperContract{}, false
 	}
 	descriptor, ok := lookupKernelCallByGoName("", function.Name)
-	if !ok || descriptor.Kind != kernelCallHelper || descriptor.ResultKind == types.Invalid ||
-		function.Signature.Params().Len() != 0 || function.Signature.Results().Len() != 1 {
+	if !ok || descriptor.Kind != kernelCallHelper || descriptor.ResultKind == types.Invalid {
 		return scalarHelperContract{}, false
 	}
-	contract := scalarHelperContract{name: descriptor.GoName, helper: descriptor.Helper, resultKind: descriptor.ResultKind}
-	resultType := types.Unalias(function.Signature.Results().At(0).Type())
+	contract := scalarHelperContract{
+		name:        descriptor.GoName,
+		helper:      descriptor.Helper,
+		resultKind:  descriptor.ResultKind,
+		passContext: descriptor.Helper == asm.FnGetAttachCookie || descriptor.Helper == asm.FnGetFuncIp,
+	}
 	if !types.Identical(resultType, types.Typ[contract.resultKind]) {
 		return scalarHelperContract{}, false
 	}
@@ -515,7 +567,12 @@ func (b *backend) lowerTaskIdentityCall(call *InstructionIR, contract scalarHelp
 }
 
 func (b *backend) lowerScalarHelper(call *InstructionIR, contract scalarHelperContract) error {
-	if err := validateIntrinsicCall(call, 0, 1); err != nil {
+	if contract.hasReceiver {
+		sig := intrinsicCallSignature(call)
+		if sig == nil || len(call.Call.Args) != 1 || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+			return FormatError("%s has an invalid method signature", contract.name)
+		}
+	} else if err := validateIntrinsicCall(call, 0, 1); err != nil {
 		return err
 	}
 	result := b.irFunction.Value(call.ID)
@@ -525,6 +582,12 @@ func (b *backend) lowerScalarHelper(call *InstructionIR, contract scalarHelperCo
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
+	if contract.passContext {
+		if !b.entry || b.contextSlot == 0 {
+			return FormatError("%s requires the entry BPF context", contract.name)
+		}
+		b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord))
+	}
 	reg := currentBPF.Helper.ResultRegister
 	b.emit(kernelHelperInstruction(contract.helper))
 	if contract.shiftRight != 0 {
@@ -532,6 +595,27 @@ func (b *backend) lowerScalarHelper(call *InstructionIR, contract scalarHelperCo
 	}
 	b.normalize(reg, types.Typ[contract.resultKind])
 	return b.storeIntrinsicCall(call, reg)
+}
+
+func (b *backend) usesContextScalarHelper() bool {
+	if b.irFunction == nil {
+		return false
+	}
+	for _, block := range b.irFunction.Blocks {
+		for _, inst := range block.Instructions {
+			if inst.Operation != IROpCall || inst.Call == nil {
+				continue
+			}
+			ext := inst.Call.ExternalFunction()
+			if c, ok := resolveScalarHelper(ext, b.packagePath); ok && c.passContext {
+				return true
+			}
+			if _, ok := resolveSockOptHelper(ext, b.packagePath); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *backend) helperScratchSize() int {
@@ -865,11 +949,13 @@ func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	_, kernelOperation := kernelOperationForExternal(function, packagePath)
 	_, scalarHelper := resolveScalarHelper(function, packagePath)
 	_, isProbeRead := probeReadHelper(function, packagePath)
+	_, isSockOptHelper := resolveSockOptHelper(function, packagePath)
 	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isCommMethod(function, packagePath) || scalarHelper ||
 		isSyncMutex(function) ||
 		isCurrentCommIntrinsic(function, packagePath) ||
 		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
 		isSockAddrSetAddrPort(function, packagePath) || isSockOptSetBytes(function, packagePath) || isSockOptSetRetVal(function, packagePath) ||
+		isSockOptHelper ||
 		isCgroupReportCongestion(function, packagePath) || isCgroupBypassCap(function, packagePath) ||
 		isNetfilterPacketReadAtIntrinsic(function, packagePath) ||
 		isProbeRead ||
@@ -930,6 +1016,70 @@ func isSockAddrSetAddrPort(function *ExternalFunc, packagePath string) bool {
 	return isContextMethod(function, packagePath, "SockAddr", "SetAddrPort", 1, 1) &&
 		isNetipAddrPortType(function.Signature.Params().At(0).Type()) &&
 		isErrorType(function.Signature.Results().At(0).Type())
+}
+
+func resolveSockOptHelper(function *ExternalFunc, packagePath string) (asm.BuiltinFunc, bool) {
+	if function == nil || function.PkgPath != packagePath || function.Signature == nil || function.Signature.Recv() == nil {
+		return 0, false
+	}
+	recv := function.Signature.Recv().Type()
+	if !(isContextType(recv, packagePath, "SockOps") || isContextType(recv, packagePath, "SockOpt")) {
+		return 0, false
+	}
+	sig := function.Signature
+	if sig.Params().Len() != 3 || sig.Results().Len() != 1 ||
+		!types.Identical(types.Unalias(sig.Params().At(0).Type()), types.Typ[types.Int32]) ||
+		!types.Identical(types.Unalias(sig.Params().At(1).Type()), types.Typ[types.Int32]) ||
+		!isErrorType(sig.Results().At(0).Type()) {
+		return 0, false
+	}
+	slice, ok := types.Unalias(sig.Params().At(2).Type()).Underlying().(*types.Slice)
+	if !ok || !types.Identical(types.Unalias(slice.Elem()), types.Typ[types.Byte]) {
+		return 0, false
+	}
+	switch function.Name {
+	case "SockOpt":
+		return asm.FnGetsockopt, true
+	case "SetSockOpt":
+		return asm.FnSetsockopt, true
+	default:
+		return 0, false
+	}
+}
+
+func (b *backend) lowerSockOptHelper(call *InstructionIR, helper asm.BuiltinFunc) error {
+	if err := b.requireOriginalContext(call, helper.String()); err != nil {
+		return err
+	}
+	if call == nil || call.Call == nil || len(call.Call.Args) != 4 {
+		return FormatError("%s has invalid arguments", helper)
+	}
+	buf := b.irFunction.Value(call.Call.Args[3])
+	if buf == nil {
+		return FormatError("%s has invalid buffer operand", helper)
+	}
+	bufLen, bounded := boundedSliceLengthIR(buf, b.analysis, make(map[*ValueIR]bool))
+	if !bounded || bufLen <= 0 || bufLen > maxStackBytes {
+		return FormatError("%s requires a statically bounded non-empty byte slice", helper)
+	}
+	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+		return err
+	}
+	if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
+		return err
+	}
+	if err := b.loadIR(call.Call.Args[2], asm.R3); err != nil {
+		return err
+	}
+	if err := b.loadIR(buf.ID, asm.R4); err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+		asm.Mov.Imm(asm.R5, int32(bufLen)),
+		kernelHelperInstruction(helper),
+	)
+	return b.storeHelperErrorIR(call)
 }
 
 func isSockOptSetBytes(function *ExternalFunc, packagePath string) bool {
@@ -1544,6 +1694,20 @@ func isDebugPrint(call *InstructionIR) bool {
 	return call != nil && call.Call != nil && (call.Call.Builtin == "print" || call.Call.Builtin == "println")
 }
 
+func debugPrintCharArg(call *InstructionIR, arg *ValueIR) (*ValueIR, bool) {
+	if call == nil || call.Block == nil || call.Block.Function == nil || arg == nil || arg.Def == nil {
+		return nil, false
+	}
+	if arg.Def.Operation != IROpConvert || len(arg.Def.Args) != 1 {
+		return nil, false
+	}
+	src := call.Block.Function.Value(arg.Def.Args[0])
+	if src == nil || !isInteger(src.Type) {
+		return nil, false
+	}
+	return src, true
+}
+
 // debugFormat builds the helper format independently of user-supplied percent
 // signs. Each integer consumes one argument register after the format and size.
 func debugFormat(call *InstructionIR) (string, []*ValueIR, error) {
@@ -1564,6 +1728,14 @@ func debugFormat(call *InstructionIR) (string, []*ValueIR, error) {
 		switch {
 		case isStringType(arg.Type):
 			if arg.Const == nil {
+				if src, ok := debugPrintCharArg(call, arg); ok {
+					if len(values) == 3 {
+						return "", nil, FormatError("print supports at most three integer arguments")
+					}
+					values = append(values, src)
+					format.WriteString("%c")
+					continue
+				}
 				return "", nil, FormatError("print requires a constant string")
 			}
 			literal := constant.StringVal(arg.Const)
