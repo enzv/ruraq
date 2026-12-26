@@ -2267,7 +2267,9 @@ func NewAnalyzerModuleBuilder(pass *analysis.Pass, hooks BuildHooks) func(*types
 		}
 		entryFn := srcFns[idx]
 		fns := append([]*ssa.Function{entryFn}, slices.DeleteFunc(slices.Clone(srcFns), func(f *ssa.Function) bool { return f == nil || f == entryFn })...)
-		mod, _, err := BuildModuleIRFrontend(fns, sources, pkgPath, hooks)
+		analyzerHooks := hooks
+		analyzerHooks.AnalyzerMode = true
+		mod, _, err := BuildModuleIRFrontend(fns, sources, pkgPath, analyzerHooks)
 		if err != nil {
 			return nil, err
 		}

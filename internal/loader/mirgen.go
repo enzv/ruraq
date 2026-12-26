@@ -29,6 +29,7 @@ type BuildHooks struct {
 	ResolveCall     CallResolver
 	PostPreCallback func(module *mir.Module, skipMemoryRefs bool)
 	PostBuild       func(module *mir.Module, sources SourcePackageMap, sourcePackagePath string) error
+	AnalyzerMode    bool
 }
 
 // ModuleIRBuilder creates the typed compiler view for the reachable functions.
@@ -286,13 +287,14 @@ func buildModuleIRFrontend(functions []*ssa.Function, sources SourcePackageMap, 
 		hooks.PostPreCallback(module, skipMemoryRefs)
 	}
 	standalone := hooks.PostPreCallback == nil
-	if err := desugarRangeOverFuncIR(module, skipMemoryRefs, standalone); err != nil {
+	skipNonBPFIter := standalone || hooks.AnalyzerMode
+	if err := desugarRangeOverFuncIR(module, skipMemoryRefs, skipNonBPFIter); err != nil {
 		return nil, nil, err
 	}
 	if err := desugarDefersAndRecoverIR(module, builder, skipMemoryRefs, standalone); err != nil {
 		return nil, nil, err
 	}
-	parameters, err := PlanFunctionValueParametersIR(module)
+	parameters, err := planFunctionValueParametersIR(module, skipNonBPFIter)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1300,6 +1302,10 @@ func FoldReflectTypeForIR(module *mir.Module, sizes types.Sizes) int {
 // PlanFunctionValueParametersIR identifies synchronous function parameters
 // whose callers provide one statically known, module-local callback target.
 func PlanFunctionValueParametersIR(module *mir.Module) (map[*mir.Value]mir.FunctionParameterPlan, error) {
+	return planFunctionValueParametersIR(module, false)
+}
+
+func planFunctionValueParametersIR(module *mir.Module, standalone bool) (map[*mir.Value]mir.FunctionParameterPlan, error) {
 	plans := make(map[*mir.Value]mir.FunctionParameterPlan)
 	if module == nil {
 		return plans, nil
@@ -1402,6 +1408,9 @@ func PlanFunctionValueParametersIR(module *mir.Module) (map[*mir.Value]mir.Funct
 				plan.FreeVars = append(plan.FreeVars, freeVar)
 			}
 			if target.Synthetic == "range-over-func yield" && !mir.RangeFuncIteratorStopsOnFalse(plan) {
+				if standalone {
+					continue
+				}
 				message := "range iterator " + function.RelName + " must branch on every yield result and return without yielding again when it is false"
 				if function.Source != nil {
 					return nil, proofError(function.Source.Fset, calls[0].Position, message)
@@ -2230,6 +2239,9 @@ func desugarRangeOverFuncIR(module *mir.Module, skipMemoryRefs, standalone bool)
 						Target:    yieldFn,
 						Calls:     yieldCalls,
 					}) {
+						if standalone {
+							continue
+						}
 						return yieldStopError(seqFn, yieldCalls[0].Position)
 					}
 					seqParams := slices.Clone(inst.Call.Args)
