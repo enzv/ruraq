@@ -155,6 +155,10 @@ type ArenaLargeRecord struct {
 
 var ArenaRecords = ruraq.Arena{MaxPages: 16, MapExtra: 0x1_0000_0000}
 
+var ArenaDefault = ruraq.Arena{MaxPages: 8}
+
+var ArenaSinglePage = ruraq.Arena{MaxPages: 1}
+
 var ArenaOther = ruraq.Arena{MaxPages: 8, MapExtra: 0x2_0000_0000}
 
 var ArenaTooMany = ruraq.Arena{MaxPages: 65537, MapExtra: 0x3_0000_0000}
@@ -164,8 +168,6 @@ var ArenaBadExtra = ruraq.Arena{MaxPages: 2, MapExtra: 0x1000}
 var ArenaCrossExtra = ruraq.Arena{MaxPages: 2, MapExtra: 0xffff0000}
 
 var ArenaEscaped *ArenaRecord
-
-var ArenaRequestedPages uint32
 
 func ArenaAllocateRelease(_ *ruraq.Syscall) error {
 	record := ArenaRecords.Alloc[ArenaRecord]()
@@ -194,8 +196,8 @@ func ArenaDeferredRelease(_ *ruraq.Syscall) error {
 	return syscall.EIO
 }
 
-func ArenaAllocPagesLarge(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaLargeRecord](2)
+func ArenaAllocLarge(_ *ruraq.Syscall) error {
+	record := ArenaRecords.Alloc[ArenaLargeRecord]()
 	if record == nil {
 		return syscall.ENOMEM
 	}
@@ -203,12 +205,21 @@ func ArenaAllocPagesLarge(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func ArenaAllocLargeRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.Alloc[ArenaLargeRecord]()
+func ArenaDefaultMapExtra(_ *ruraq.Syscall) error {
+	record := ArenaDefault.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.ENOMEM
 	}
-	defer ArenaRecords.Free(record)
+	defer ArenaDefault.Free(record)
+	return nil
+}
+
+func ArenaAllocLargeRejected(_ *ruraq.Syscall) error {
+	record := ArenaSinglePage.Alloc[ArenaLargeRecord]()
+	if record == nil {
+		return syscall.ENOMEM
+	}
+	defer ArenaSinglePage.Free(record)
 	return nil
 }
 
@@ -233,7 +244,7 @@ func ArenaDeferredAndManualReleaseRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaLeakRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaRecord](1)
+	record := ArenaRecords.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -241,7 +252,7 @@ func ArenaLeakRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaDoubleFreeRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaRecord](1)
+	record := ArenaRecords.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -251,7 +262,7 @@ func ArenaDoubleFreeRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaUseAfterFreeRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaRecord](1)
+	record := ArenaRecords.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -263,7 +274,7 @@ func ArenaUseAfterFreeRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaDerivedPointerUseAfterFreeRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaRecord](1)
+	record := ArenaRecords.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -276,7 +287,7 @@ func ArenaDerivedPointerUseAfterFreeRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaEscapeRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaRecord](1)
+	record := ArenaRecords.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -286,7 +297,7 @@ func ArenaEscapeRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaWrongMapRejected(_ *ruraq.Syscall) error {
-	record := ArenaRecords.AllocPages[ArenaRecord](1)
+	record := ArenaRecords.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -294,18 +305,8 @@ func ArenaWrongMapRejected(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func ArenaDynamicPageCountRejected(_ *ruraq.Syscall) error {
-	pages := ArenaRequestedPages
-	record := ArenaRecords.AllocPages[ArenaRecord](pages)
-	if record == nil {
-		return syscall.EIO
-	}
-	ArenaRecords.Free(record)
-	return nil
-}
-
 func ArenaTooManyPagesRejected(_ *ruraq.Syscall) error {
-	record := ArenaTooMany.AllocPages[ArenaRecord](1)
+	record := ArenaTooMany.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -314,7 +315,7 @@ func ArenaTooManyPagesRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaBadMapExtraRejected(_ *ruraq.Syscall) error {
-	record := ArenaBadExtra.AllocPages[ArenaRecord](1)
+	record := ArenaBadExtra.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}
@@ -323,7 +324,7 @@ func ArenaBadMapExtraRejected(_ *ruraq.Syscall) error {
 }
 
 func ArenaCrossMapExtraRejected(_ *ruraq.Syscall) error {
-	record := ArenaCrossExtra.AllocPages[ArenaRecord](1)
+	record := ArenaCrossExtra.Alloc[ArenaRecord]()
 	if record == nil {
 		return syscall.EIO
 	}

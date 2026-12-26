@@ -3221,7 +3221,7 @@ func arenaAllocationPointerFactIR(function *FunctionIR, instruction *Instruction
 		return pointerFactIR{}, false
 	}
 	method := arenaCallMethodName(instruction.Call)
-	if method != "Alloc" && method != "AllocPages" {
+	if method != "Alloc" {
 		return pointerFactIR{}, false
 	}
 	receiver := function.Value(instruction.Call.Args[0])
@@ -3242,16 +3242,9 @@ func arenaAllocationPointerFactIR(function *FunctionIR, instruction *Instruction
 	if size <= 0 {
 		return pointerFactIR{}, false
 	}
-	pages := int64(1)
-	if method == "AllocPages" {
-		if len(instruction.Call.Args) != 2 {
-			return pointerFactIR{}, false
-		}
-		pagesValue, constant := constantInt64IR(function, instruction.Call.Args[1])
-		if !constant || pagesValue <= 0 || pagesValue > int64(^uint64(0)>>1)/4096 {
-			return pointerFactIR{}, false
-		}
-		pages = pagesValue
+	pages := max(int64(1), (size+4095)/4096)
+	if pages > int64(^uint64(0)>>1)/4096 {
+		return pointerFactIR{}, false
 	}
 	pageExtent := pages * 4096
 	if size > pageExtent {

@@ -4819,9 +4819,6 @@ func wrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReaso
 
 func reachableBlocksIR(function *FunctionIR) []*BlockIR { return check.ReachableBlocksIR(function) }
 
-func arenaPageCount(function *FunctionIR, value ValueID, maxPages uint32) (uint32, error) {
-	return check.ArenaPageCount(function, value, maxPages)
-}
 
 func arenaAllocationOrigin(function *FunctionIR, value ValueID, plan *arenaFunctionPlan) *InstructionIR {
 	return check.ArenaAllocationOrigin(function, value, plan)
@@ -7336,21 +7333,6 @@ func TestArenaOwnershipUsesMIRValueIDs(t *testing.T) {
 	}
 }
 
-func TestArenaPageCountUsesMIRConstants(t *testing.T) {
-	function := &FunctionIR{Values: []*ValueIR{nil}}
-	pages := function.NewConst(constant.MakeInt64(4), types.Typ[types.Int])
-	got, err := arenaPageCount(function, pages, 16)
-	if err != nil || got != 4 {
-		t.Fatalf("arenaPageCount() = (%d, %v), want (4, nil)", got, err)
-	}
-	if _, err := arenaPageCount(function, pages, 3); err == nil {
-		t.Fatal("arenaPageCount() accepted a count above the map capacity")
-	}
-	if _, err := arenaPageCount(function, NoValue, 16); err == nil {
-		t.Fatal("arenaPageCount() accepted a missing value")
-	}
-}
-
 func TestArenaNilCheckUsesMIRValues(t *testing.T) {
 	function := &FunctionIR{Values: []*ValueIR{nil}}
 	allocation := &InstructionIR{ID: 1, Operation: IROpCall}
@@ -7450,8 +7432,8 @@ func TestArenaDeferredRelease(t *testing.T) {
 	}
 }
 
-func TestArenaAllocPagesSupportsLargerObjects(t *testing.T) {
-	object, err := testCompileObject("testdata/objects.go", "ArenaAllocPagesLarge", ebpf.Syscall, &Options{License: "GPL", EnableBTF: true})
+func TestArenaAllocSupportsLargerObjects(t *testing.T) {
+	object, err := testCompileObject("testdata/objects.go", "ArenaAllocLarge", ebpf.Syscall, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("compile multi-page arena allocation: %v", err)
 	}
@@ -7459,9 +7441,9 @@ func TestArenaAllocPagesSupportsLargerObjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse multi-page arena object: %v", err)
 	}
-	program := collection.Programs["ArenaAllocPagesLarge"]
+	program := collection.Programs["ArenaAllocLarge"]
 	if program == nil {
-		t.Fatalf("programs = %v, want ArenaAllocPagesLarge", collection.Programs)
+		t.Fatalf("programs = %v, want ArenaAllocLarge", collection.Programs)
 	}
 	var allocate, release bool
 	for _, instruction := range program.Instructions {
@@ -7477,6 +7459,21 @@ func TestArenaAllocPagesSupportsLargerObjects(t *testing.T) {
 	}
 	if !allocate || !release {
 		t.Fatalf("multi-page arena kfuncs = (allocate %t, release %t), want both", allocate, release)
+	}
+}
+
+func TestArenaDefaultMapExtra(t *testing.T) {
+	object, err := testCompileObject("testdata/objects.go", "ArenaDefaultMapExtra", ebpf.Syscall, &Options{License: "GPL", EnableBTF: true})
+	if err != nil {
+		t.Fatalf("compile default-MapExtra arena allocation: %v", err)
+	}
+	collection, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		t.Fatalf("parse default-MapExtra arena object: %v", err)
+	}
+	arena := collection.Maps["ArenaDefault"]
+	if arena == nil || arena.Type != ebpf.Arena || arena.MaxEntries != 8 || arena.MapExtra != 0 {
+		t.Fatalf("arena map spec = %+v, want BPF_MAP_TYPE_ARENA MaxEntries=8 MapExtra=0", arena)
 	}
 }
 
@@ -7561,8 +7558,7 @@ func TestArenaOwnershipRejectsUnprovenLifetimes(t *testing.T) {
 		{entry: "ArenaDerivedPointerUseAfterFreeRejected", want: "dereference requires a non-nil check and a live allocation"},
 		{entry: "ArenaEscapeRejected", want: "aliases, returns, stores"},
 		{entry: "ArenaWrongMapRejected", want: "receiver and pointer type must match"},
-		{entry: "ArenaDynamicPageCountRejected", want: "compile-time constant"},
-		{entry: "ArenaAllocLargeRejected", want: "fit in one 4 KiB page"},
+		{entry: "ArenaAllocLargeRejected", want: "exceeds arena MaxPages capacity"},
 		{entry: "ArenaTooManyPagesRejected", want: "MaxPages must not exceed 65536"},
 		{entry: "ArenaBadMapExtraRejected", want: "aligned to 64 KiB"},
 		{entry: "ArenaCrossMapExtraRejected", want: "within one 4 GiB address window"},
@@ -28786,9 +28782,8 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*Task).Registers":         true,
 		"(*Task).Comm":              true,
 		"(*BinaryParameters).ReadAt": true,
-		"(Arena).Alloc":             true,
-		"(Arena).AllocPages":        true,
-		"(Arena).Free":              true,
+		"(Arena).Alloc":              true,
+		"(Arena).Free":               true,
 		"(CPUMap).Redirect":         true,
 		"(XSKMap).Redirect":         true,
 		"(*RawTracepoint).Arg":      true,

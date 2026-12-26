@@ -700,7 +700,7 @@ func (x fixCtx) arenaFree() []aFix {
 		if as, ok := n.(*ast.AssignStmt); ok && alloc == nil && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
 			id, ok1 := as.Lhs[0].(*ast.Ident)
 			if c, ok2 := as.Rhs[0].(*ast.CallExpr); ok1 && ok2 && c.Pos() < x.pos {
-				if rx, nm := callTarget(c); nm == "Alloc" || nm == "AllocPages" {
+				if rx, nm := callTarget(c); nm == "Alloc" {
 					alloc, recv, name = c, rx, id.Name
 				}
 			}

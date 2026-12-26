@@ -5966,7 +5966,7 @@ var effectMapOps = map[string]map[string][2]bool{
 	"SockMap":          {"RedirectSKB": {true, false}, "RedirectMsg": {true, false}},
 	"SockHash":         {"RedirectSKB": {true, false}, "RedirectMsg": {true, false}},
 	"TaskStorage":      {"Lookup": {true, false}, "LoadOrStore": {true, true}, "Delete": {false, true}},
-	"Arena":            {"Alloc": {false, true}, "AllocPages": {false, true}, "Free": {false, true}},
+	"Arena":            {"Alloc": {false, true}, "Free": {false, true}},
 }
 
 func effectMapOperationIR(function *ExternalFunc, packagePath string) (reads, writes, ok bool) {
@@ -6104,7 +6104,7 @@ func isKnownNonRetainingIntrinsic(packagePath string, call *CallCommonIR, callee
 		"ReportCongestion", "BypassCap",
 		"CurrentCPU", "CurrentTask", "Comm", "Task", "Registers", "Family", "Protocol", "Type",
 		"LocalPort", "RemotePort", "Operation", "Arg", "FieldExists", "SetFlow",
-		"Acquire", "Close", "Alloc", "AllocPages", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":
+		"Acquire", "Close", "Alloc", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":
 		return true
 	}
 	return false

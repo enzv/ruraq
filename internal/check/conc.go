@@ -4236,7 +4236,7 @@ var arenaFlowMsgs = linearFlowMessages{
 	deferNotOwned:   "deferred Arena.Free requires a nil-check proving the allocation is live",
 	deferDup:        "deferred Arena.Free may be registered more than once for the same allocation",
 	deferReleased:   "cannot defer Arena.Free for an already released allocation",
-	reacquire:       "Arena.AllocPages may execute again while an earlier allocation from this site is live",
+	reacquire:       "Arena.Alloc may execute again while an earlier allocation from this site is live",
 	releaseNotOwned: "Arena.Free requires a nil-check proving the allocation is live",
 	releaseDefer:    "Arena.Free conflicts with a deferred release of the same allocation",
 	releaseDup:      "Arena.Free may release the same allocation more than once",
@@ -4392,7 +4392,7 @@ func isArenaResourceMethod(target any, pkgPath string) bool {
 	if i := strings.IndexByte(name, '['); i >= 0 {
 		name = name[:i]
 	}
-	if name != "Alloc" && name != "AllocPages" && name != "Free" {
+	if name != "Alloc" && name != "Free" {
 		return false
 	}
 	recv := types.Unalias(sig.Recv().Type())
@@ -4459,33 +4459,26 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pkgP
 				return nil, err
 			}
 			mName := arenaCallMethodName(call.Call)
-			if mName == "Alloc" || mName == "AllocPages" {
-				wantArgs, pages := 1, uint32(1)
-				if mName == "AllocPages" {
-					wantArgs = 2
-				}
-				if len(call.Call.Args) != wantArgs || arenaCallResults(call.Call) != 1 {
-					return nil, resourceSourceError(fn, call.Position, "Arena allocation requires a pointer result and a compile-time page count")
+			if mName == "Alloc" {
+				if len(call.Call.Args) != 1 || arenaCallResults(call.Call) != 1 {
+					return nil, resourceSourceError(fn, call.Position, "Arena.Alloc requires a pointer result")
 				}
 				objType, err := dynamicObjectType(call.Type)
 				if err != nil {
-					return nil, resourceSourceError(fn, call.Position, "Arena.AllocPages: "+err.Error())
+					return nil, resourceSourceError(fn, call.Position, "Arena.Alloc: "+err.Error())
 				}
 				if !dynamicObjectFieldsSupported(objType, make(map[types.Type]bool)) {
-					return nil, resourceSourceError(fn, call.Position, "Arena.AllocPages supports only fixed scalar, array, and struct fields")
-				}
-				if mName == "AllocPages" {
-					if pages, err = arenaPageCount(fn, call.Call.Args[1], res.MaxEntries); err != nil {
-						return nil, resourceSourceError(fn, call.Position, err.Error())
-					}
+					return nil, resourceSourceError(fn, call.Position, "Arena.Alloc supports only fixed scalar, array, and struct fields")
 				}
 				objSize := fn.Source.TypesSizes.Sizeof(objType)
-				if objSize <= 0 || uint64(objSize) > uint64(pages)*4096 {
-					if mName == "Alloc" {
-						return nil, resourceSourceError(fn, call.Position, "Arena.Alloc element layout must fit in one 4 KiB page; use AllocPages[T](n) for larger values")
-					}
-					return nil, resourceSourceError(fn, call.Position, "Arena.AllocPages element layout must fit in its allocated pages")
+				if objSize <= 0 {
+					return nil, resourceSourceError(fn, call.Position, "Arena.Alloc element layout must have positive size")
 				}
+				pages64 := max(uint64(1), (uint64(objSize)+4095)/4096)
+				if pages64 > uint64(res.MaxEntries) || pages64 > uint64(^uint32(0)) {
+					return nil, resourceSourceError(fn, call.Position, "Arena.Alloc element layout exceeds arena MaxPages capacity")
+				}
+				pages := uint32(pages64)
 				fp.Calls[call] = arenaOperation{Kind: arenaAllocatePages, MapName: res.Name, MapGlobal: g, ValueType: objType, Pages: pages, Instruction: call}
 				fp.Allocations = append(fp.Allocations, call)
 				continue
@@ -4536,7 +4529,7 @@ func planArenaOwnership(module *ModuleIR, resources map[string]mapResource, pkgP
 func planArenaFree(fn *FunctionIR, plan *arenaFunctionPlan, g *GlobalIR, res mapResource, ptr ValueID, pos token.Pos, inst *InstructionIR) (arenaOperation, error) {
 	origin := arenaAllocationOrigin(fn, ptr, plan)
 	if origin == nil {
-		return arenaOperation{}, resourceSourceError(fn, pos, "Arena.Free requires the original local result of Arena.Alloc or Arena.AllocPages")
+		return arenaOperation{}, resourceSourceError(fn, pos, "Arena.Free requires the original local result of Arena.Alloc")
 	}
 	alloc := plan.Calls[origin]
 	pv, ov := fn.Value(ptr), fn.Value(origin.ID)
@@ -4544,18 +4537,6 @@ func planArenaFree(fn *FunctionIR, plan *arenaFunctionPlan, g *GlobalIR, res map
 		return arenaOperation{}, resourceSourceError(fn, pos, "Arena.Free receiver and pointer type must match the originating allocation")
 	}
 	return arenaOperation{Kind: arenaFree, MapName: res.Name, MapGlobal: g, ValueType: alloc.ValueType, Pages: alloc.Pages, Origin: origin, Instruction: inst}, nil
-}
-
-func arenaPageCount(fn *FunctionIR, val ValueID, maxPages uint32) (uint32, error) {
-	cv := fn.Value(val)
-	if cv == nil || cv.Kind != ValConst || cv.Const == nil || cv.Const.Kind() != constant.Int {
-		return 0, FormatError("arena page count must be a positive compile-time constant")
-	}
-	pages, ok := constant.Uint64Val(cv.Const)
-	if !ok || pages == 0 || pages > uint64(maxPages) || pages > uint64(^uint32(0)) {
-		return 0, FormatError("arena page count must be between 1 and the arena MaxPages capacity")
-	}
-	return uint32(pages), nil
 }
 
 func arenaAllocationOrigin(fn *FunctionIR, val ValueID, plan *arenaFunctionPlan) *InstructionIR {
@@ -4871,9 +4852,6 @@ func FragmentDynptrBTF() *btf.Func           { return fragmentDynptrBTF() }
 func TaskOwnershipBTFTypes() []btf.Type      { return taskOwnershipBTFTypes() }
 func RCUKfuncBTFTypes() []btf.Type           { return rcuKfuncBTFTypes() }
 func ArenaKfuncBTFTypes() []btf.Type         { return arenaKfuncBTFTypes() }
-func ArenaPageCount(fn *FunctionIR, v ValueID, mp uint32) (uint32, error) {
-	return arenaPageCount(fn, v, mp)
-}
 func ArenaAllocationOrigin(fn *FunctionIR, v ValueID, p *arenaFunctionPlan) *InstructionIR {
 	return arenaAllocationOrigin(fn, v, p)
 }

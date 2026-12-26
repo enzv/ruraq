@@ -72,6 +72,8 @@ linters:
               desc: "internal/isa must not depend on go/ssa"
             - pkg: golang.org/x/tools/go/packages
               desc: "internal/isa must not depend on go/packages"
+            - pkg: math/big
+              desc: "internal/isa must not depend on math/big"
         obj:
           files:
             - "**/internal/obj/**"
@@ -102,6 +104,8 @@ linters:
               desc: "internal/mir must not depend on go/ssa"
             - pkg: golang.org/x/tools/go/packages
               desc: "internal/mir must not depend on go/packages"
+            - pkg: math/big
+              desc: "internal/mir must not depend on math/big"
         loader:
           files:
             - "**/internal/loader/**"
@@ -120,6 +124,8 @@ linters:
               desc: "internal/check must not depend on go/ssa"
             - pkg: golang.org/x/tools/go/packages
               desc: "internal/check must not depend on go/packages"
+            - pkg: math/big
+              desc: "internal/check must not depend on math/big"
         bpf:
           files:
             - "**/internal/bpf/**"
@@ -128,6 +134,8 @@ linters:
               desc: "internal/bpf must not depend on go/ssa"
             - pkg: golang.org/x/tools/go/packages
               desc: "internal/bpf must not depend on go/packages"
+            - pkg: math/big
+              desc: "internal/bpf must not depend on math/big"
         testenv:
           files:
             - "**/internal/testenv/**"

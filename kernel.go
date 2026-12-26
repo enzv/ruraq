@@ -95,35 +95,31 @@ func fileDynptrDiscard(d *fileDynptr) int32 {
 
 // Arena declares a BPF_MAP_TYPE_ARENA. MaxPages is a positive compile-time
 // capacity in kernel pages. MaxPages cannot exceed 65536, which keeps the
-// address range within 4 GiB for supported kernel page sizes. MapExtra
-// optionally selects a user mapping address aligned to 64 KiB; the mapping
-// must remain within one 4 GiB address window. Arena storage is explicit
-// shared BPF memory; it is not Go-managed memory.
+// address range within 4 GiB for supported kernel page sizes. MapExtra is
+// optional; when zero, the kernel selects the mapping address automatically,
+// and when non-zero it selects a user mapping address aligned to 64 KiB within
+// one 4 GiB address window. Arena storage is explicit shared BPF memory; it is
+// not Go-managed memory.
 //
-// The compiler currently accepts only fixed scalar, array, and struct fields
-// whose complete layout fits within one 4 KiB page. Allocate and release each
-// page allocation on every reachable path. Allocation counts must be positive
-// compile-time constants no larger than MaxPages.
+// The compiler accepts fixed scalar, array, and struct fields and automatically
+// computes the required number of 4 KiB pages for each Alloc[T] call, up to
+// MaxPages. Allocate and release each allocation on every reachable path.
 type Arena struct {
 	MaxPages uint32
 	MapExtra uint64
 }
 
-// Alloc allocates one fixed-layout value in the arena.
+// Alloc allocates one fixed-layout value in the arena, automatically computing
+// the required page count (1 or more 4 KiB pages) from T's size. It returns nil
+// on allocation failure. The compiler verifies nullable use, pointer bounds,
+// and exactly-once release.
 func (Arena) Alloc[T any]() *T {
 	panic(errIntrinsic)
 }
 
-// AllocPages allocates a fixed number of pages from this arena. It returns nil
-// on allocation failure. The compiler verifies the constant page count,
-// nullable use, pointer bounds, and exactly-once release.
-func (Arena) AllocPages[T any](pages uint32) *T {
-	panic(errIntrinsic)
-}
-
-// Free releases an allocation returned by Alloc or AllocPages. The compiler
-// tracks its page count and rejects unproven aliases, double release, leaks,
-// and use after release.
+// Free releases an allocation returned by Alloc. The compiler tracks its page
+// count and rejects unproven aliases, double release, leaks, and use after
+// release.
 func (Arena) Free[T any](object *T) {
 	panic(errIntrinsic)
 }

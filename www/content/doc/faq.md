@@ -147,7 +147,7 @@ Because eBPF has no Go heap garbage collector, ruraq distinguishes local stack a
 
 `sync/atomic.Pointer[T]` stores a kernel-owned BTF kptr object in a persistent map value. `Store(&value)` allocates and stores an object, then drops the previous value. `Store(nil)` removes and drops the current object. `Swap` exchanges and returns the old owned reference.
 
-`ruraq.Arena` provides explicit shared page-backed memory. Use it when userspace must share the allocation or when code needs explicit page control. `Alloc[T]` and `AllocPages[T]` return nullable pointers. Check the pointer and release it with `defer arena.Free(pointer)`. Accessing arena memory emits the reserved `MOV64` address-space cast (`offset = 1`), so load arena programs directly from the raw ELF bytes emitted by `ruraq build` or `ruraq.Compile` rather than re-marshaling individual instructions.
+`ruraq.Arena` provides explicit shared page-backed memory. Use it when userspace must share the allocation or when code needs explicit page-backed storage. `MapExtra` is optional when zero. `Alloc[T]` computes the required 4 KiB page count automatically from `T`'s size (supporting multi-page types up to `MaxPages`) and returns a nullable pointer. Check the pointer and release it with `defer arena.Free(pointer)`. Accessing arena memory emits the reserved `MOV64` address-space cast (`offset = 1`), so load arena programs directly from the raw ELF bytes emitted by `ruraq build` or `ruraq.Compile` rather than re-marshaling individual instructions.
 
 ```go
 func ReplaceEntry(tag uint32) {

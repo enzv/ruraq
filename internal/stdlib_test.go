@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/importer"
 	"go/types"
 	"math"
 	"os"
@@ -20,10 +21,10 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
-	"golang.org/x/tools/go/packages"
 
 	"ruraq.dev"
 	"ruraq.dev/internal"
+	"ruraq.dev/internal/loader"
 	fixtures "ruraq.dev/internal/testdata"
 )
 
@@ -820,14 +821,9 @@ func TestStdlibAudit(t *testing.T) {
 	}
 	kernelEnabled := os.Getenv("RURAQ_KERNEL_TESTS") == "1"
 
-	cfg := &packages.Config{
-		Mode:       packages.NeedName | packages.NeedTypes,
-		Env:        append(os.Environ(), "GOOS=linux", "GOARCH=amd64"),
-		BuildFlags: []string{"-tags=purego"},
-	}
-	pkgs, err := packages.Load(cfg, "std")
+	pkgs, err := loader.ListLoadedPackages(".", []string{"std"}, []string{"purego"}, nil, "ruraq.dev")
 	if err != nil {
-		t.Fatalf("packages.Load(std): %v", err)
+		t.Fatalf("loader.ListLoadedPackages(std): %v", err)
 	}
 
 	curatedByKey := make(map[string]stdlibAuditFixture)
@@ -989,28 +985,24 @@ func TestStdlibAuditContractDiscovery(t *testing.T) {
 			pkgPaths = append(pkgPaths, tc.pkg)
 		}
 	}
-	cfg := &packages.Config{
-		Mode:       packages.NeedName | packages.NeedTypes,
-		Env:        append(os.Environ(), "GOOS=linux", "GOARCH=amd64"),
-		BuildFlags: []string{"-tags=purego"},
-	}
-	pkgs, err := packages.Load(cfg, pkgPaths...)
-	if err != nil {
-		t.Fatalf("packages.Load: %v", err)
-	}
-	byPath := make(map[string]*packages.Package, len(pkgs))
-	for _, p := range pkgs {
-		byPath[p.PkgPath] = p
+	imp := importer.Default()
+	byPath := make(map[string]*types.Package, len(pkgPaths))
+	for _, pkgPath := range pkgPaths {
+		pkg, err := imp.Import(pkgPath)
+		if err != nil {
+			t.Fatalf("importer.Default().Import(%q): %v", pkgPath, err)
+		}
+		byPath[pkgPath] = pkg
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.pkg+"/"+tc.sym, func(t *testing.T) {
 			t.Parallel()
 			pkg := byPath[tc.pkg]
-			if pkg == nil || pkg.Types == nil {
+			if pkg == nil {
 				t.Fatalf("package %s not loaded", tc.pkg)
 			}
-			obj := pkg.Types.Scope().Lookup(tc.sym)
+			obj := pkg.Scope().Lookup(tc.sym)
 			fn, ok := obj.(*types.Func)
 			if !ok {
 				t.Fatalf("%s.%s is not *types.Func", tc.pkg, tc.sym)

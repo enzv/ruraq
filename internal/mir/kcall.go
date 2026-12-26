@@ -220,7 +220,7 @@ iter_num_next|N|l|GN|B|I
 iter_num_destroy|V|l|GD|D|I
 obj_new_impl|N|op|GN|A|K
 obj_drop_impl|V|tp|GD|R|K
-arena_alloc_pages|N|apssf|GNA|A|A||@Arena.AllocPages
+arena_alloc_pages|N|apssf|GNA|A|A||@Arena.Alloc
 arena_free_pages|V|aps|GDA|R|A||@Arena.Free
 res_spin_lock_irqsave|E|pp|G|A|S
 res_spin_unlock_irqrestore|V|pp|GD|R|S

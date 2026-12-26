@@ -2397,7 +2397,7 @@ func isArenaAllocCall(function *ExternalFunc, packagePath string) bool {
 		return false
 	}
 	name := stripTypeArgSuffix(function.Name)
-	if name != "Alloc" && name != "AllocPages" {
+	if name != "Alloc" {
 		return false
 	}
 	typ := types.Unalias(function.Signature.Recv().Type())

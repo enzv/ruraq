@@ -346,7 +346,7 @@ func readSlotUnchecked(table [8]uint32, idx uint32) uint32 {
 
 ### Linear ownership state machine {#Linear_ownership_state_machine}
 
-Ownership analysis tracks acquired kernel references, borrowed references, object allocations, kptr slots, tasks, and sockets across every return path. Owned kernel handles from [`ruraq.Task.Acquire`](https://pkg.go.dev/ruraq.dev/#Task.Acquire), [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc), and [`ruraq.Arena.AllocPages`](https://pkg.go.dev/ruraq.dev/#Arena.AllocPages) follow a strict per-path ownership state machine enforced before lowering.
+Ownership analysis tracks acquired kernel references, borrowed references, object allocations, kptr slots, tasks, and sockets across every return path. Owned kernel handles from [`ruraq.Task.Acquire`](https://pkg.go.dev/ruraq.dev/#Task.Acquire) and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) follow a strict per-path ownership state machine enforced before lowering.
 
 Allocation creates a `nullable` handle. A `nil` check moves the `nil` branch to `done` and the non-nil branch to `live`. Field access keeps a handle `live`. [`ruraq.Task.Close`](https://pkg.go.dev/ruraq.dev/#Task.Close) and [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free) move it to `done`.
 
@@ -399,7 +399,7 @@ On task-aware hooks, [`ruraq.CurrentTask`](https://pkg.go.dev/ruraq.dev/#Current
 
 ### Arena memory {#Arena_memory}
 
-[`ruraq.Arena`](https://pkg.go.dev/ruraq.dev/#Arena) provides explicit BPF arena memory backed by Linux BPF arena kfuncs. [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc), [`ruraq.Arena.AllocPages`](https://pkg.go.dev/ruraq.dev/#Arena.AllocPages), and [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free) track the allocation's originating arena, statically bounded size, and page count so a release cannot target another resource. Defer `Free` after checking the allocation for `nil`.
+[`ruraq.Arena`](https://pkg.go.dev/ruraq.dev/#Arena) provides explicit BPF arena memory backed by Linux BPF arena kfuncs. `MapExtra` is optional when zero (the kernel selects the mapping address automatically). [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) automatically computes the required 4 KiB page count from `T`'s size (supporting multi-page values up to `MaxPages`), and [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free) tracks the allocation's originating arena, statically bounded size, and page count so a release cannot target another resource. Defer `Free` after checking the allocation for `nil`.
 
 Lowering emits the Linux arena address-space cast (`MOV64` with `offset = 1`) after the `nil` check.
 

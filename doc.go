@@ -41,6 +41,7 @@
 //
 // Explicit primitives in this package cover Linux BPF facilities with no
 // direct Go equivalent. [Arena] declares shared page-backed arena memory with
+// optional MapExtra, automatic multi-page sizing in [Arena.Alloc], and
 // statically verified page bounds and release paths, while [CPUMap] and
 // [XSKMap] declare XDP CPU and AF_XDP redirection maps. [KernelType] and
 // [FieldExists] define CO-RE partial projections of kernel BTF structs and

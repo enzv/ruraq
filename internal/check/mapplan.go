@@ -208,7 +208,7 @@ func resolveMapOperationSignature(functionName string, signature *types.Signatur
 		}
 	case "Arena":
 		switch name {
-		case "Alloc", "AllocPages":
+		case "Alloc":
 			return mapOperationContract{Kind: kindContract, Op: mapOpAllocPages, WritesMap: true}, true
 		case "Free":
 			return mapOperationContract{Kind: kindContract, Op: mapOpFreePages, WritesMap: true}, true

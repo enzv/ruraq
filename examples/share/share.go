@@ -50,7 +50,7 @@ type HeavyHitterReport struct {
 }
 
 var (
-	scratch   = ruraq.Arena{MaxPages: 8, MapExtra: 0x1_0000_0000}
+	scratch   = ruraq.Arena{MaxPages: 8}
 	flowBatch [maxBatchFlows]FlowEntry
 	lastOwner atomic.Pointer[ruraq.Task]
 	reports   [1]HeavyHitterReport
@@ -83,7 +83,7 @@ func Publish(_ *ruraq.Syscall) error {
 	}
 	lastOwner.Store(task)
 
-	ws := scratch.AllocPages[SketchWorkspace](2)
+	ws := scratch.Alloc[SketchWorkspace]()
 	if ws == nil {
 		return syscall.ENOMEM
 	}
