@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"text/template"
 	"unicode"
 
 	"github.com/cilium/ebpf"
@@ -23,11 +24,271 @@ import (
 	compiler "ruraq.dev/internal"
 )
 
+type bindingsFileModel struct {
+	Header  string
+	Package string
+	Imports []string
+	Decls   []string
+}
+
+type slogAdapterModel struct {
+	Stem          string
+	Prefix        string
+	LogReaderType string
+	NewReaderName string
+	RingField     string
+	DroppedField  string
+	Sites         []slogSiteModel
+}
+
+type slogSiteModel struct {
+	ID         uint16
+	RecordSize int
+	Level      int
+	Message    string
+	File       string
+	Line       int
+	AttrExprs  []string
+}
+
+var bindingsFileTmpl = template.Must(template.New("bindingsFile").Parse(`{{.Header}}
+
+package {{.Package}}
+
+import (
+{{- range .Imports}}
+	{{.}}
+{{- end}}
+)
+{{range .Decls}}
+{{.}}
+{{end}}`))
+
+var slogAdapterTmpl = template.Must(template.New("slogAdapter").Parse(`type {{.LogReaderType}} struct {
+	rd       *ringbuf.Reader
+	dropped  *ebpf.Variable
+	wallBase time.Time
+	monoBase int64
+}
+
+func {{.NewReaderName}}(m *ebpf.Map, dropped *ebpf.Variable) (*{{.LogReaderType}}, error) {
+	if m == nil {
+		return nil, fmt.Errorf("nil slog ring buffer map")
+	}
+	rd, err := ringbuf.NewReader(m)
+	if err != nil {
+		return nil, err
+	}
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+		_ = rd.Close()
+		return nil, err
+	}
+	return &{{.LogReaderType}}{rd: rd, dropped: dropped, wallBase: time.Now(), monoBase: mono.Nano()}, nil
+}
+
+func (r *{{.LogReaderType}}) Close() error {
+	if r == nil || r.rd == nil {
+		return nil
+	}
+	return r.rd.Close()
+}
+
+var _ io.Closer = (*{{.LogReaderType}})(nil)
+
+func (r *{{.LogReaderType}}) Dropped() uint64 {
+	if r == nil || r.dropped == nil {
+		return 0
+	}
+	var n uint64
+	_ = r.dropped.Get(&n)
+	return n
+}
+
+func (r *{{.LogReaderType}}) All(ctx context.Context) iter.Seq2[slog.Record, error] {
+	return func(yield func(slog.Record, error) bool) {
+		if r == nil || r.rd == nil {
+			yield(slog.Record{}, errors.New("slog reader is closed"))
+			return
+		}
+		if ctx == nil {
+			yield(slog.Record{}, errors.New("nil slog reader context"))
+			return
+		}
+		for ctx.Err() == nil {
+			r.rd.SetDeadline(time.Now().Add(100 * time.Millisecond))
+			sample, err := r.rd.Read()
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				continue
+			}
+			if err != nil {
+				if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil {
+					return
+				}
+				yield(slog.Record{}, err)
+				return
+			}
+			record, err := r.decode(sample.RawSample)
+			if err != nil {
+				if !yield(slog.Record{}, err) {
+					return
+				}
+				continue
+			}
+			if !yield(record, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (r *{{.LogReaderType}}) Copy(ctx context.Context, handler slog.Handler) error {
+	if handler == nil {
+		return errors.New("nil slog handler")
+	}
+	var result error
+	for record, err := range r.All(ctx) {
+		if err != nil {
+			result = err
+			break
+		}
+		if !handler.Enabled(ctx, record.Level) {
+			continue
+		}
+		if err := handler.Handle(ctx, record); err != nil {
+			result = err
+			break
+		}
+	}
+	return result
+}
+
+func (r *{{.LogReaderType}}) decode(data []byte) (slog.Record, error) {
+	if len(data) < 16 {
+		return slog.Record{}, fmt.Errorf("short slog record: %d bytes", len(data))
+	}
+	siteID := binary.LittleEndian.Uint16(data[8:10])
+	mono := int64(binary.LittleEndian.Uint64(data[0:8]))
+	when := r.wallBase.Add(time.Duration(mono - r.monoBase))
+	switch siteID {
+{{- range .Sites}}
+	case {{.ID}}:
+		if len(data) < {{.RecordSize}} {
+			return slog.Record{}, fmt.Errorf("short slog record for site {{.ID}}")
+		}
+		record := slog.NewRecord(when, slog.Level({{.Level}}), {{.Message}}, {{$.Prefix}}SlogPC{{.ID}}())
+{{- range .AttrExprs}}
+		record.AddAttrs({{.}})
+{{- end}}
+		return record, nil
+{{- end}}
+	default:
+		return slog.Record{}, fmt.Errorf("unknown slog site ID %d", siteID)
+	}
+}
+
+func {{.Prefix}}SlogUnsigned(data []byte, offset, size int) uint64 {
+	switch size {
+	case 1:
+		return uint64(data[offset])
+	case 2:
+		return uint64(binary.LittleEndian.Uint16(data[offset : offset+2]))
+	case 4:
+		return uint64(binary.LittleEndian.Uint32(data[offset : offset+4]))
+	default:
+		return binary.LittleEndian.Uint64(data[offset : offset+8])
+	}
+}
+
+func {{.Prefix}}SlogSigned(data []byte, offset, size int) int64 {
+	switch size {
+	case 1:
+		return int64(int8(data[offset]))
+	case 2:
+		return int64(int16(binary.LittleEndian.Uint16(data[offset : offset+2])))
+	case 4:
+		return int64(int32(binary.LittleEndian.Uint32(data[offset : offset+4])))
+	default:
+		return int64(binary.LittleEndian.Uint64(data[offset : offset+8]))
+	}
+}
+
+func {{.Prefix}}SlogAddr(data []byte, offset int) netip.Addr {
+	var raw [16]byte
+	copy(raw[:], data[offset:offset+16])
+	if data[offset+16] == 4 {
+		var v4 [4]byte
+		copy(v4[:], raw[:4])
+		return netip.AddrFrom4(v4)
+	}
+	return netip.AddrFrom16(raw)
+}
+
+func {{.Prefix}}SlogCommString(data []byte) string {
+	for i, b := range data {
+		if b == 0 {
+			return string(data[:i])
+		}
+	}
+	return string(data)
+}
+
+func {{.Prefix}}SlogString(data []byte, offset, maximum int) string {
+	if offset < 0 || offset+2 > len(data) {
+		return ""
+	}
+	n := int(binary.LittleEndian.Uint16(data[offset : offset+2]))
+	if n > maximum {
+		n = maximum
+	}
+	start := offset + 2
+	if n < 0 || start+n > len(data) {
+		return ""
+	}
+	return string(data[start : start+n])
+}
+{{range .Sites}}
+var {{$.Prefix}}SlogPC{{.ID}}Once sync.Once
+var {{$.Prefix}}SlogPC{{.ID}}Value uintptr
+
+func {{$.Prefix}}SlogPC{{.ID}}() uintptr {
+	{{$.Prefix}}SlogPC{{.ID}}Once.Do(func() {
+		var pcs [1]uintptr
+//line {{.File}}:{{.Line}}
+		runtime.Callers(1, pcs[:]) /*line zbpf.go:1*/
+		{{$.Prefix}}SlogPC{{.ID}}Value = pcs[0]
+	})
+	return {{$.Prefix}}SlogPC{{.ID}}Value
+}
+{{end}}
+func load{{.Stem}}ObjectsWithLogs(spec *ebpf.CollectionSpec, obj any, opts *ebpf.CollectionOptions) error {
+	loaded, ok := obj.(*{{.Stem}}Objects)
+	if !ok {
+		return spec.LoadAndAssign(obj, opts)
+	}
+	target := struct {
+		*{{.Stem}}Programs
+		*{{.Stem}}Maps
+		*{{.Stem}}Variables
+	}{&loaded.{{.Stem}}Programs, &loaded.{{.Stem}}Maps, &loaded.{{.Stem}}Variables}
+	if err := spec.LoadAndAssign(&target, opts); err != nil {
+		return err
+	}
+	logs, err := {{.NewReaderName}}(loaded.{{.RingField}}, loaded.{{.DroppedField}})
+	if err != nil {
+		_ = loaded.Close()
+		return err
+	}
+	loaded.Logs = logs
+	return nil
+}
+`))
+
 // renderEBPFGoBindings delegates scaffolding to the pinned upstream bpf2go
 // generator. The canonical ELF is parsed for symbol inventory, never rewritten.
 func renderEBPFGoBindings(pkgName string, mode artifactMode, artifacts []plannedArtifact) ([]byte, error) {
 	imports := make(map[string]bool)
-	var decls bytes.Buffer
+	var decls []string
 	slogBindingsRendered := make(map[string]bool)
 	for _, a := range artifacts {
 		if strings.IndexFunc(a.embedPath, unicode.IsSpace) >= 0 {
@@ -180,8 +441,7 @@ func renderEBPFGoBindings(pkgName string, mode artifactMode, artifacts []planned
 					}
 				}
 			}
-			decls.WriteString(chunk)
-			decls.WriteString("\n\n")
+			decls = append(decls, chunk)
 		}
 		if hasSlog && !slogBindingsRendered[stem] {
 			if mapFields[".ruraq.slog"] == "" || variableFields["ruraq_slog_dropped"] == "" {
@@ -191,18 +451,19 @@ func renderEBPFGoBindings(pkgName string, mode artifactMode, artifacts []planned
 			if err != nil {
 				return nil, err
 			}
-			decls.Write(adapters)
+			decls = append(decls, string(adapters))
 			slogBindingsRendered[stem] = true
 		}
 	}
 	var buf bytes.Buffer
-	fmt.Fprintln(&buf, generatedGoHeader)
-	fmt.Fprintf(&buf, "\npackage %s\n\nimport (\n", pkgName)
-	for _, imp := range bindingKeys(imports) {
-		fmt.Fprintln(&buf, imp)
+	if err := bindingsFileTmpl.Execute(&buf, bindingsFileModel{
+		Header:  generatedGoHeader,
+		Package: pkgName,
+		Imports: bindingKeys(imports),
+		Decls:   decls,
+	}); err != nil {
+		return nil, fmt.Errorf("ruraq: render generated bindings: %w", err)
 	}
-	fmt.Fprintln(&buf, ")")
-	buf.Write(decls.Bytes())
 	return format.Source(buf.Bytes())
 }
 
@@ -320,78 +581,45 @@ func renderSlogBindingAdapters(stem, logReaderType, ringField, droppedField stri
 			return nil, fmt.Errorf("ruraq: duplicate slog schema ID %d in bindings", sites[index].ID)
 		}
 	}
-	prefix := stem
 	newReaderName := "New" + stem + "LogReader"
 	if stem == "BPF" {
 		newReaderName = "NewLogReader"
 	}
-	var out bytes.Buffer
-	fmt.Fprintf(&out, "type %s struct {\n\trd *ringbuf.Reader\n\tdropped *ebpf.Variable\n\twallBase time.Time\n\tmonoBase int64\n}\n\n", logReaderType)
-
-	fmt.Fprintf(&out, "func %s(m *ebpf.Map, dropped *ebpf.Variable) (*%s, error) {\n", newReaderName, logReaderType)
-	fmt.Fprintln(&out, "\tif m == nil { return nil, fmt.Errorf(\"nil slog ring buffer map\") }")
-	fmt.Fprintln(&out, "\trd, err := ringbuf.NewReader(m)\n\tif err != nil { return nil, err }")
-	fmt.Fprintln(&out, "\tvar mono unix.Timespec\n\tif err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil { _ = rd.Close(); return nil, err }")
-	fmt.Fprintf(&out, "\treturn &%s{rd: rd, dropped: dropped, wallBase: time.Now(), monoBase: mono.Nano()}, nil\n}\n\n", logReaderType)
-	fmt.Fprintf(&out, "func (r *%s) Close() error { if r == nil || r.rd == nil { return nil }; return r.rd.Close() }\n", logReaderType)
-	fmt.Fprintf(&out, "var _ io.Closer = (*%s)(nil)\n\n", logReaderType)
-	fmt.Fprintf(&out, "func (r *%s) Dropped() uint64 { if r == nil || r.dropped == nil { return 0 }; var n uint64; _ = r.dropped.Get(&n); return n }\n\n", logReaderType)
-
-	fmt.Fprintf(&out, "func (r *%s) All(ctx context.Context) iter.Seq2[slog.Record, error] {\n", logReaderType)
-	fmt.Fprintln(&out, "\treturn func(yield func(slog.Record, error) bool) {")
-	fmt.Fprintln(&out, "\t\tif r == nil || r.rd == nil { yield(slog.Record{}, errors.New(\"slog reader is closed\")); return }")
-	fmt.Fprintln(&out, "\t\tif ctx == nil { yield(slog.Record{}, errors.New(\"nil slog reader context\")); return }")
-	fmt.Fprintln(&out, "\t\tfor ctx.Err() == nil {")
-	fmt.Fprintln(&out, "\t\t\tr.rd.SetDeadline(time.Now().Add(100 * time.Millisecond))")
-	fmt.Fprintln(&out, "\t\t\tsample, err := r.rd.Read()")
-	fmt.Fprintln(&out, "\t\t\tif errors.Is(err, os.ErrDeadlineExceeded) { continue }")
-	fmt.Fprintln(&out, "\t\t\tif err != nil { if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil { return }; yield(slog.Record{}, err); return }")
-	fmt.Fprintln(&out, "\t\t\trecord, err := r.decode(sample.RawSample)")
-	fmt.Fprintln(&out, "\t\t\tif err != nil { if !yield(slog.Record{}, err) { return }; continue }")
-	fmt.Fprintln(&out, "\t\t\tif !yield(record, nil) { return }")
-	fmt.Fprintln(&out, "\t\t}")
-	fmt.Fprint(&out, "\t}\n}\n\n")
-	fmt.Fprintf(&out, "func (r *%s) Copy(ctx context.Context, handler slog.Handler) error {\n", logReaderType)
-	fmt.Fprintln(&out, "\tif handler == nil { return errors.New(\"nil slog handler\") }")
-	fmt.Fprint(&out, "\tvar result error\n\tfor record, err := range r.All(ctx) {\n\t\tif err != nil { result = err; break }\n\t\tif !handler.Enabled(ctx, record.Level) { continue }\n\t\tif err := handler.Handle(ctx, record); err != nil { result = err; break }\n\t}\n\treturn result\n}\n\n")
-	fmt.Fprintf(&out, "func (r *%s) decode(data []byte) (slog.Record, error) {\n", logReaderType)
-	fmt.Fprintf(&out, "\tif len(data) < 16 { return slog.Record{}, fmt.Errorf(\"short slog record: %%d bytes\", len(data)) }\n")
-	fmt.Fprintln(&out, "\tsiteID := binary.LittleEndian.Uint16(data[8:10])")
-	fmt.Fprintln(&out, "\tmono := int64(binary.LittleEndian.Uint64(data[0:8]))")
-	fmt.Fprintln(&out, "\twhen := r.wallBase.Add(time.Duration(mono - r.monoBase))")
-	fmt.Fprintln(&out, "\tswitch siteID {")
-	for _, site := range sites {
-		fmt.Fprintf(&out, "\tcase %d:\n", site.ID)
-		fmt.Fprintf(&out, "\t\tif len(data) < %d { return slog.Record{}, fmt.Errorf(\"short slog record for site %d\") }\n", site.RecordSize, site.ID)
-		fmt.Fprintf(&out, "\t\trecord := slog.NewRecord(when, slog.Level(%d), %s, %sSlogPC%d())\n", site.Level, strconv.Quote(site.Message), prefix, site.ID)
-		for _, field := range site.Fields {
-			expression, err := slogAttributeExpression(field, prefix)
-			if err != nil {
-				return nil, err
-			}
-			fmt.Fprintf(&out, "\t\trecord.AddAttrs(%s)\n", expression)
-		}
-		fmt.Fprintln(&out, "\t\treturn record, nil")
-	}
-	fmt.Fprintf(&out, "\tdefault: return slog.Record{}, fmt.Errorf(\"unknown slog site ID %%d\", siteID)\n\t}\n}\n\n")
-	fmt.Fprintf(&out, "func %sSlogUnsigned(data []byte, offset, size int) uint64 { switch size { case 1: return uint64(data[offset]); case 2: return uint64(binary.LittleEndian.Uint16(data[offset:offset+2])); case 4: return uint64(binary.LittleEndian.Uint32(data[offset:offset+4])); default: return binary.LittleEndian.Uint64(data[offset:offset+8]) } }\n", prefix)
-	fmt.Fprintf(&out, "func %sSlogSigned(data []byte, offset, size int) int64 { switch size { case 1: return int64(int8(data[offset])); case 2: return int64(int16(binary.LittleEndian.Uint16(data[offset:offset+2]))); case 4: return int64(int32(binary.LittleEndian.Uint32(data[offset:offset+4]))); default: return int64(binary.LittleEndian.Uint64(data[offset:offset+8])) } }\n", prefix)
-	fmt.Fprintf(&out, "func %sSlogAddr(data []byte, offset int) netip.Addr { var raw [16]byte; copy(raw[:], data[offset:offset+16]); if data[offset+16] == 4 { var v4 [4]byte; copy(v4[:], raw[:4]); return netip.AddrFrom4(v4) }; return netip.AddrFrom16(raw) }\n", prefix)
-	fmt.Fprintf(&out, "func %sSlogCommString(data []byte) string { for i, b := range data { if b == 0 { return string(data[:i]) } }; return string(data) }\n", prefix)
-	fmt.Fprintf(&out, "func %sSlogString(data []byte, offset, maximum int) string { if offset < 0 || offset+2 > len(data) { return \"\" }; n := int(binary.LittleEndian.Uint16(data[offset:offset+2])); if n > maximum { n = maximum }; start := offset+2; if n < 0 || start+n > len(data) { return \"\" }; return string(data[start:start+n]) }\n", prefix)
+	siteModels := make([]slogSiteModel, 0, len(sites))
 	for _, site := range sites {
 		if strings.ContainsAny(site.File, "\r\n") {
 			return nil, fmt.Errorf("ruraq: slog source path for site %d contains a line break", site.ID)
 		}
-		fmt.Fprintf(&out, "var %sSlogPC%dOnce sync.Once\nvar %sSlogPC%dValue uintptr\n", prefix, site.ID, prefix, site.ID)
-		fmt.Fprintf(&out, "func %sSlogPC%d() uintptr { %sSlogPC%dOnce.Do(func() { var pcs [1]uintptr\n//line %s:%d\nruntime.Callers(1, pcs[:]) /*line zbpf.go:1*/\n%sSlogPC%dValue = pcs[0] }); return %sSlogPC%dValue }\n", prefix, site.ID, prefix, site.ID, filepath.ToSlash(site.File), site.Line, prefix, site.ID, prefix, site.ID)
+		attrExprs := make([]string, 0, len(site.Fields))
+		for _, field := range site.Fields {
+			expression, err := slogAttributeExpression(field, stem)
+			if err != nil {
+				return nil, err
+			}
+			attrExprs = append(attrExprs, expression)
+		}
+		siteModels = append(siteModels, slogSiteModel{
+			ID:         site.ID,
+			RecordSize: int(site.RecordSize),
+			Level:      int(site.Level),
+			Message:    strconv.Quote(site.Message),
+			File:       filepath.ToSlash(site.File),
+			Line:       site.Line,
+			AttrExprs:  attrExprs,
+		})
 	}
-	fmt.Fprintf(&out, "func load%sObjectsWithLogs(spec *ebpf.CollectionSpec, obj any, opts *ebpf.CollectionOptions) error {\n", stem)
-	fmt.Fprintf(&out, "\tloaded, ok := obj.(*%sObjects)\n", stem)
-	fmt.Fprintln(&out, "\tif !ok { return spec.LoadAndAssign(obj, opts) }")
-	fmt.Fprintf(&out, "\ttarget := struct {\n\t\t*%sPrograms\n\t\t*%sMaps\n\t\t*%sVariables\n\t}{&loaded.%sPrograms, &loaded.%sMaps, &loaded.%sVariables}\n", stem, stem, stem, stem, stem, stem)
-	fmt.Fprintln(&out, "\tif err := spec.LoadAndAssign(&target, opts); err != nil { return err }")
-	fmt.Fprintf(&out, "\tlogs, err := %s(loaded.%s, loaded.%s)\n\tif err != nil { _ = loaded.Close(); return err }\n\tloaded.Logs = logs\n\treturn nil\n}\n\n", newReaderName, ringField, droppedField)
+	var out bytes.Buffer
+	if err := slogAdapterTmpl.Execute(&out, slogAdapterModel{
+		Stem:          stem,
+		Prefix:        stem,
+		LogReaderType: logReaderType,
+		NewReaderName: newReaderName,
+		RingField:     ringField,
+		DroppedField:  droppedField,
+		Sites:         siteModels,
+	}); err != nil {
+		return nil, fmt.Errorf("ruraq: render slog binding adapters: %w", err)
+	}
 	return out.Bytes(), nil
 }
 

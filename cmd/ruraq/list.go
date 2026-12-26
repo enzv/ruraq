@@ -4,12 +4,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"io"
 	"log/slog"
+	"path/filepath"
+	"sort"
+	"strings"
 
 	compiler "ruraq.dev/internal"
 )
@@ -76,6 +84,11 @@ func runListWithLogger(dir string, args []string, stdout, stderr io.Writer, logg
 	if err != nil {
 		return err
 	}
+	for i := range packages {
+		if len(packages[i].Programs) == 0 {
+			packages[i].Programs = append(packages[i].Programs, listExportLibraryPrograms(packages[i])...)
+		}
+	}
 	if jsonOutput {
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
@@ -104,4 +117,62 @@ func runListWithLogger(dir string, args []string, stdout, stderr io.Writer, logg
 		}
 	}
 	return nil
+}
+
+func listExportLibraryPrograms(pkg compiler.PackageInfo) []compiler.PackageProgram {
+	if pkg.Dir == "" {
+		return nil
+	}
+	fset := token.NewFileSet()
+	var programs []compiler.PackageProgram
+	for _, goFile := range pkg.GoFiles {
+		if filepath.Base(goFile) == generatedGoFileName {
+			continue
+		}
+		fullPath := goFile
+		if !filepath.IsAbs(fullPath) {
+			fullPath = filepath.Join(pkg.Dir, fullPath)
+		}
+		file, err := parser.ParseFile(fset, fullPath, nil, parser.ParseComments)
+		if err != nil {
+			continue
+		}
+		relFile := filepath.ToSlash(goFile)
+		if filepath.IsAbs(goFile) {
+			if rel, relErr := filepath.Rel(pkg.Dir, goFile); relErr == nil {
+				relFile = filepath.ToSlash(rel)
+			}
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Doc == nil || fn.Body == nil {
+				continue
+			}
+			for _, comment := range fn.Doc.List {
+				dir, ok := ast.ParseDirective(comment.Pos(), comment.Text)
+				if !ok || dir.Tool != "ruraq" || dir.Name != "export" {
+					continue
+				}
+				var sig bytes.Buffer
+				if fn.Type != nil {
+					_ = format.Node(&sig, fset, fn.Type)
+				}
+				programs = append(programs, compiler.PackageProgram{
+					Name:      fn.Name.Name,
+					Type:      "export",
+					Contract:  "export",
+					Target:    strings.TrimSpace(dir.Args),
+					ABIStatus: "resolved",
+					File:      relFile,
+					Line:      fset.Position(fn.Pos()).Line,
+					Signature: sig.String(),
+				})
+				break
+			}
+		}
+	}
+	sort.Slice(programs, func(i, j int) bool {
+		return programs[i].Name < programs[j].Name
+	})
+	return programs
 }

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -34,6 +35,7 @@ import (
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/tools/go/gcexportdata" //nolint:depguard // round-trip test verifies unitchecker vetx encoding
 	"golang.org/x/tools/txtar"
+	compiler "ruraq.dev/internal"
 )
 
 func TestMain(m *testing.M) {
@@ -3377,4 +3379,49 @@ func TestExternal(t *testing.T) {
 			t.Fatalf("go vet -json ./dual failed: %v\n%s", err, out)
 		}
 	})
+}
+
+func TestListExportLibrary(t *testing.T) {
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "export_library.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/export_library.txtar: %v", err)
+	}
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	dir := buildModule(t, files)
+
+	var stdout, stderr bytes.Buffer
+	if err := runInDir(dir, []string{"list", "./netlib"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ruraq list ./netlib: %v\nstderr: %s", err, stderr.String())
+	}
+	got := stdout.String()
+	for _, want := range []string{
+		"example.com/buildapp/netlib.ResetKey export\n",
+		"example.com/buildapp/netlib.ScoreFlow export score_flow\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("ruraq list ./netlib output missing %q:\n%s", want, got)
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := runInDir(dir, []string{"list", "-json", "./netlib"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ruraq list -json ./netlib: %v\nstderr: %s", err, stderr.String())
+	}
+	var pkg compiler.PackageInfo
+	if err := json.NewDecoder(&stdout).Decode(&pkg); err != nil {
+		t.Fatalf("decode list -json output: %v", err)
+	}
+	if len(pkg.Programs) != 2 {
+		t.Fatalf("len(pkg.Programs) = %d, want 2: %+v", len(pkg.Programs), pkg.Programs)
+	}
+	if pkg.Programs[0].Name != "ResetKey" || pkg.Programs[0].Type != "export" || pkg.Programs[0].Target != "" {
+		t.Errorf("pkg.Programs[0] = %+v", pkg.Programs[0])
+	}
+	if pkg.Programs[1].Name != "ScoreFlow" || pkg.Programs[1].Type != "export" || pkg.Programs[1].Target != "score_flow" {
+		t.Errorf("pkg.Programs[1] = %+v", pkg.Programs[1])
+	}
 }

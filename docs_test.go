@@ -718,7 +718,7 @@ func TestSpecCoversDirectives(t *testing.T) {
 
 	targets := []string{
 		filepath.Join("www", "content", "ref", "spec.md"),
-		filepath.Join("cmd", "ruraq", "topics.go"),
+		filepath.Join("cmd", "ruraq", "help.go"),
 	}
 	for _, targetPath := range targets {
 		data, err := os.ReadFile(targetPath)

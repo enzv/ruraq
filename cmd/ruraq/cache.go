@@ -14,6 +14,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -550,6 +551,57 @@ func queryGoToolchainEnv(workingDir string) (goToolchainEnv, error) {
 	return loader.ResolveToolchainEnv(workingDir)
 }
 
+// parseOwnedGeneratedGo checks whether goFilePath is an ruraq-generated zbpf.go
+// and returns the relative paths referenced by its //go:embed directives.
+func parseOwnedGeneratedGo(goFilePath string) (embedPaths []string, owned bool, err error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, goFilePath, nil, parser.ParseComments)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ast.IsGenerated(file) {
+		return nil, false, nil
+	}
+
+	hasHeader := false
+	for _, group := range file.Comments {
+		if group.Pos() < file.Package {
+			for _, comment := range group.List {
+				if strings.TrimSpace(comment.Text) == generatedGoHeader {
+					hasHeader = true
+				}
+			}
+		}
+		for _, comment := range group.List {
+			if p, ok := strings.CutPrefix(strings.TrimSpace(comment.Text), "//go:embed "); ok {
+				p = strings.TrimSpace(p)
+				if p != "" {
+					embedPaths = append(embedPaths, p)
+				}
+			}
+		}
+	}
+	if !hasHeader {
+		return nil, false, nil
+	}
+	return embedPaths, true, nil
+}
+
+// buildBootstrapOverlay strips //go:embed directives from existing ruraq-owned
+// zbpf.go files so package loading succeeds even when embedded ELF artifacts
+// are missing or stale.
+func buildBootstrapOverlay(workingDir string, patterns []string) (map[string][]byte, error) {
+	dirs, err := candidateLocalPackageDirs(workingDir, patterns)
+	if err != nil {
+		return nil, err
+	}
+	return buildBootstrapOverlayForDirs(dirs)
+}
+
+func buildBootstrapOverlayForDirs(dirs []string) (map[string][]byte, error) {
+	return buildGeneratedOverlayForDirs(dirs, false)
+}
+
 // buildHideGeneratedOverlay constructs an in-memory go/packages overlay that
 // replaces owned zbpf.go files with minimal package stubs (avoiding EOF parse
 // errors and preventing generated imports from altering the package graph
@@ -566,6 +618,10 @@ func buildHideGeneratedOverlay(workingDir string, patterns []string) (map[string
 }
 
 func buildHideGeneratedOverlayForDirs(dirs []string) (map[string][]byte, error) {
+	return buildGeneratedOverlayForDirs(dirs, true)
+}
+
+func buildGeneratedOverlayForDirs(dirs []string, hide bool) (map[string][]byte, error) {
 	overlay := make(map[string][]byte)
 	seen := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
@@ -581,6 +637,10 @@ func buildHideGeneratedOverlayForDirs(dirs []string) (map[string][]byte, error) 
 		}
 		seen[absDir] = true
 
+		// Stub out pure userspace main.go loaders that reference generated
+		// BPFObjects/LoadBPF* (including from sibling plugin subpackages)
+		// without importing ruraq.dev so `go generate` succeeds cleanly even
+		// on a fresh checkout or partial regeneration.
 		mainPath := filepath.Join(absDir, "main.go")
 		if stub, ok := bootstrapMissingGeneratedMain(mainPath); ok {
 			overlay[mainPath] = stub
@@ -594,16 +654,114 @@ func buildHideGeneratedOverlayForDirs(dirs []string) (map[string][]byte, error) 
 		if _, owned, parseErr := parseOwnedGeneratedGo(goFile); parseErr != nil || !owned {
 			continue
 		}
-		pkgName, nameErr := packageNameOfFile(goFile)
-		if nameErr != nil || pkgName == "" {
+		if hide {
+			pkgName, nameErr := packageNameOfFile(goFile)
+			if nameErr != nil || pkgName == "" {
+				continue
+			}
+			overlay[goFile] = []byte("package " + pkgName + "\n")
 			continue
 		}
-		overlay[goFile] = []byte("package " + pkgName + "\n")
+		stub, stubErr := bootstrapEBPFGoFile(goFile)
+		if stubErr != nil {
+			return nil, stubErr
+		}
+		if stub != nil {
+			overlay[goFile] = stub
+		}
 	}
 	if len(overlay) == 0 {
 		return nil, nil
 	}
 	return overlay, nil
+}
+
+func candidateLocalPackageDirs(workingDir string, patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	seen := make(map[string]bool)
+	var dirs []string
+	addDir := func(d string) {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			return
+		}
+		if !seen[abs] {
+			seen[abs] = true
+			dirs = append(dirs, abs)
+		}
+	}
+
+	for _, pattern := range patterns {
+		if filepath.Ext(pattern) == ".go" {
+			continue
+		}
+		recursive := strings.HasSuffix(pattern, "/...") || pattern == "..."
+		base := pattern
+		if recursive {
+			base = strings.TrimSuffix(base, "/...")
+			if base == "..." || base == "" {
+				base = "."
+			}
+		}
+		if !filepath.IsAbs(base) && !strings.HasPrefix(base, ".") {
+			if _, err := os.Stat(filepath.Join(workingDir, base)); err != nil {
+				continue
+			}
+		}
+		target := base
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(workingDir, target)
+		}
+		info, err := os.Stat(target)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if !recursive {
+			addDir(target)
+			continue
+		}
+		_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if p != target && (strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "vendor") {
+				return filepath.SkipDir
+			}
+			addDir(p)
+			return nil
+		})
+	}
+	sort.Strings(dirs)
+	return dirs, nil
+}
+
+// bootstrapMissingGeneratedMain returns a minimal package stub when main.go is
+// a pure userspace loader referencing generated BPFObjects/LoadBPF* symbols
+// before zbpf.go has been generated on a fresh checkout.
+func bootstrapMissingGeneratedMain(mainPath string) ([]byte, bool) {
+	raw, err := os.ReadFile(mainPath)
+	if err != nil {
+		return nil, false
+	}
+	text := string(raw)
+	if strings.Contains(text, `"ruraq.dev"`) {
+		return nil, false
+	}
+	if !strings.Contains(text, "BPFObjects") && !strings.Contains(text, "LoadBPF") {
+		return nil, false
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, mainPath, raw, 0)
+	if err != nil || file.Name == nil {
+		return nil, false
+	}
+	return []byte("package " + file.Name.Name + "\n"), true
 }
 
 func packageNameOfFile(path string) (string, error) {
