@@ -78,4 +78,69 @@ func TestRegionResolverStackScratchpadAndAliasing(t *testing.T) {
 	if len(mod.Proofs) == 0 {
 		t.Fatal("PopulateMemoryRefs did not record proof witnesses")
 	}
+
+	facts := NewFacts(fn)
+	plan := &FunctionPlan{Function: fn, Facts: facts}
+	if plan.Function != fn || plan.Facts == nil || len(plan.Facts.Values) != 5 || len(plan.Facts.BeforePkt) != 4 {
+		t.Fatalf("NewFacts sizes = values:%d beforePkt:%d, want 5 and 4", len(facts.Values), len(facts.BeforePkt))
+	}
+}
+
+func TestValFlowStateCOWAndJoin(t *testing.T) {
+	var a ValFlowState
+	a.PktValidated = 32
+	a.ActiveRes = 1
+	a.HeldLocks = 1
+	a.Set(1, isa.ValConst(10))
+	a.Set(65, isa.ValConst(20)) // page 1
+
+	b := a.Clone()
+	if a.Pages[0] != b.Pages[0] || a.Pages[1] != b.Pages[1] {
+		t.Fatal("Clone should share ValuePages via COW")
+	}
+	if a.SharedMask&0b11 != 0b11 || b.SharedMask&0b11 != 0b11 {
+		t.Fatalf("SharedMask = %b / %b, want bits 0 and 1 set", a.SharedMask, b.SharedMask)
+	}
+
+	// Mutating b on page 0 must copy page 0 without affecting a or unsharing page 1.
+	b.Set(1, isa.ValConst(30))
+	if a.Pages[0] == b.Pages[0] {
+		t.Fatal("Set on shared page 0 did not copy on write")
+	}
+	if a.Pages[1] != b.Pages[1] {
+		t.Fatal("Set on page 0 unnecessarily copied page 1")
+	}
+	if c, ok := a.Get(1).IsConst(); !ok || c != 10 {
+		t.Fatalf("a.Get(1) = (%d, %v), want (10, true)", c, ok)
+	}
+	if c, ok := b.Get(1).IsConst(); !ok || c != 30 {
+		t.Fatalf("b.Get(1) = (%d, %v), want (30, true)", c, ok)
+	}
+
+	// Join b into a: page 1 is identical (fast skip), page 0 merges {10, 30}, PktValidated takes min.
+	b.PktValidated = 16
+	b.ActiveRes = 2
+	b.HeldLocks = 4
+	if !a.Join(&b, false) {
+		t.Fatal("expected Join to report change")
+	}
+	if a.Get(1).UMin != 10 || a.Get(1).UMax != 30 || a.Get(1).VCount != 2 {
+		t.Fatalf("joined a.Get(1) = %+v, want {10, 30}", a.Get(1))
+	}
+	if a.PktValidated != 16 || a.ActiveRes != 3 || a.HeldLocks != 5 {
+		t.Fatalf("joined metadata = pkt:%d res:%b locks:%b, want 16, 11, 101", a.PktValidated, a.ActiveRes, a.HeldLocks)
+	}
+	// Second identical join must be a no-op.
+	if a.Join(&b, false) {
+		t.Fatal("idempotent Join reported change")
+	}
+
+	// Widening join.
+	b.Set(1, isa.ValConst(40))
+	if !a.Join(&b, true) {
+		t.Fatal("expected widening Join to report change")
+	}
+	if a.Get(1).SMax != 1<<63-1 || a.Get(1).UMax < 1<<63-1 {
+		t.Fatalf("widened a.Get(1) = %+v, want widened upper bound", a.Get(1))
+	}
 }
