@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/constant"
 	"go/types"
+	"slices"
 	"sort"
 
 	"github.com/cilium/ebpf"
@@ -15,6 +16,7 @@ import (
 	"github.com/cilium/ebpf/btf"
 
 	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/mir"
 )
 
 type repeatedDeferStorageIR struct {
@@ -260,34 +262,114 @@ func (s *linearUnwindStack) unwindLIFO(b *backend) error {
 	return nil
 }
 
-func (b *backend) emitLinearResourceRelease(e linearUnwindEntry) error {
-	switch e.kind {
-	case linearResIterNum:
+type linearResourceReleaser func(b *backend, e linearUnwindEntry) error
+
+var linearResourceReleasers = [...]linearResourceReleaser{
+	linearResIterNum: func(b *backend, e linearUnwindEntry) error {
 		b.emitIterNumDestroy(e.slotOff)
-	case linearResKptr:
+		return nil
+	},
+	linearResKptr: func(b *backend, e linearUnwindEntry) error {
 		if e.kfunc != "" {
 			b.emit(kfuncCall(e.kfunc))
 		} else {
 			b.emit(asm.Mov.Imm(asm.R2, 0), kfuncCall("bpf_obj_drop_impl"))
 		}
-	case linearResTask:
+		return nil
+	},
+	linearResTask: func(b *backend, _ linearUnwindEntry) error {
 		b.emit(kfuncCall(taskReleaseKfunc))
-	case linearResKsock:
+		return nil
+	},
+	linearResKsock: func(b *backend, _ linearUnwindEntry) error {
 		b.emit(kfuncCall("bpf_ksock_release"))
-	case linearResFileDynptr:
-		b.emit(asm.Mov.Reg(asm.R1, asm.R10), asm.Add.Imm(asm.R1, int32(e.slotOff)), kfuncCall("bpf_dynptr_file_discard"))
-	case linearResArena:
+		return nil
+	},
+	linearResFileDynptr: func(b *backend, e linearUnwindEntry) error {
+		b.emitSlotKfuncCall(e.slotOff, "bpf_dynptr_file_discard")
+		return nil
+	},
+	linearResArena: func(b *backend, e linearUnwindEntry) error {
 		return b.emitArenaFreePages(e.mapName, e.ptrVal, e.pages)
-	case linearResMutex:
+	},
+	linearResMutex: func(b *backend, e linearUnwindEntry) error {
 		if e.kfunc != "" {
 			b.emit(kfuncCall(e.kfunc))
 		} else {
 			b.emit(kernelHelperInstruction(asm.FnSpinUnlock))
 		}
-	case linearResWorkqueue, linearResTimer:
+		return nil
+	},
+	linearResWorkqueue: func(b *backend, e linearUnwindEntry) error {
 		if e.kfunc != "" {
 			b.emit(kfuncCall(e.kfunc))
 		}
+		return nil
+	},
+	linearResTimer: func(b *backend, e linearUnwindEntry) error {
+		if e.kfunc != "" {
+			b.emit(kfuncCall(e.kfunc))
+		}
+		return nil
+	},
+}
+
+func (b *backend) emitLinearResourceRelease(e linearUnwindEntry) error {
+	if int(e.kind) < len(linearResourceReleasers) && linearResourceReleasers[e.kind] != nil {
+		return linearResourceReleasers[e.kind](b, e)
+	}
+	return nil
+}
+
+func (b *backend) hasUnwindInsns() bool {
+	return b != nil && b.target != nil && b.target.HasUnwindInsns
+}
+
+type activeUnwindHandler func(b *backend, action mir.UnwindAction) error
+
+var activeUnwindHandlers = [...]activeUnwindHandler{
+	mir.UnwindDefer: func(b *backend, action mir.UnwindAction) error {
+		if action.Inst == nil {
+			return nil
+		}
+		return b.lowerDeferredCall(action.Inst)
+	},
+	mir.UnwindUnlock: func(b *backend, action mir.UnwindAction) error {
+		if action.Target != NoValue {
+			if err := b.loadIR(action.Target, asm.R1); err != nil {
+				return err
+			}
+		}
+		return b.emitLinearResourceRelease(linearUnwindEntry{kind: linearResMutex})
+	},
+	mir.UnwindRelease: func(b *backend, action mir.UnwindAction) error {
+		if action.Target != NoValue {
+			if err := b.loadIR(action.Target, asm.R1); err != nil {
+				return err
+			}
+		}
+		return b.emitLinearResourceRelease(linearUnwindEntry{kind: linearResKptr})
+	},
+}
+
+// emitActiveUnwind emits LIFO cleanup for Facts.ActiveUnwind actions.
+// On Linux 7.4+ (Target.HasUnwindInsns), abnormal unwind exits can delegate
+// frame unwinding to bpf_prog_unwind while keeping the portable < 7.4
+// frame-slot unwind path intact.
+func (b *backend) emitActiveUnwind(actions []mir.UnwindAction, kernelUnwind bool) error {
+	for _, a := range slices.Backward(actions) {
+		if int(a.Kind) < len(activeUnwindHandlers) && activeUnwindHandlers[a.Kind] != nil {
+			if err := activeUnwindHandlers[a.Kind](b, a); err != nil {
+				return err
+			}
+		}
+	}
+	if kernelUnwind && b.hasUnwindInsns() {
+		b.emit(asm.Instruction{
+			OpCode:   asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call),
+			Src:      asm.PseudoKfuncCall,
+			Constant: -1,
+		}.WithReference("bpf_prog_unwind"))
 	}
 	return nil
 }
@@ -424,6 +506,12 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 	case dynamicObjectKptrClear:
 		return b.lowerKptrClearIR(call, operation)
 	case dynamicObjectSocketWrite:
+		if operation.Kfunc == "bpf_ksock_sendto" {
+			if len(call.Call.Args) != 3 {
+				return FormatError("WriteToUDPAddrPort requires a receiver, payload, and address")
+			}
+			return b.lowerKernelSocketSendIR(call, call.Call.Args[0], call.Call.Args[1], call.Call.Args[2], "bpf_ksock_sendto")
+		}
 		return b.lowerKernelSocketWriteIR(call, call.Call.Args[0], call.Call.Args[1])
 	case dynamicObjectSocketRelease:
 		return b.lowerKernelSocketReleaseIR(call)
@@ -613,38 +701,34 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 			asm.Mov.Reg(asm.R1, asm.R0),
 		)
 		b.emitKptrRelease(op.Kfunc)
-		b.emit(asm.Ja.Label(done))
-
-		b.mark(unavail)
-		// When the map slot lookup fails (or the verifier explores the NULL
-		// branch on kernels before 6.13), release the unconsumed input kptr.
-		if !op.InputNil {
-			if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
-				return err
-			}
-			b.zeroValueStorageIR(call.Call.Args[1])
-			b.emit(asm.JEq.Imm(asm.R1, 0, done))
-			b.emitKptrRelease(op.Kfunc)
-		}
-		b.mark(done)
-		return nil
 	}
-
-	// Swap returns old *T (or nil on lookup failure).
 	b.emit(asm.Ja.Label(done))
+
 	b.mark(unavail)
+	// When the map slot lookup fails (or the verifier explores the NULL
+	// branch on kernels before 6.13), release the unconsumed input kptr.
 	if !op.InputNil {
-		unavailNil := b.valueLabelIR(call.ID, "kptr_xchg_unavail_nil")
+		unavailSkip := done
+		if !isStore {
+			unavailSkip = b.valueLabelIR(call.ID, "kptr_xchg_unavail_nil")
+		}
 		if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
 			return err
 		}
 		b.zeroValueStorageIR(call.Call.Args[1])
-		b.emit(asm.JEq.Imm(asm.R1, 0, unavailNil))
+		b.emit(asm.JEq.Imm(asm.R1, 0, unavailSkip))
 		b.emitKptrRelease(op.Kfunc)
-		b.mark(unavailNil)
+		if !isStore {
+			b.mark(unavailSkip)
+		}
 	}
-	b.emit(asm.Mov.Imm(asm.R0, 0))
+	if !isStore {
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+	}
 	b.mark(done)
+	if isStore {
+		return nil
+	}
 	return b.storeIR(call.ID, asm.R0)
 }
 
@@ -777,41 +861,9 @@ func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
 	)
 
 	// Build zeroed full union bpf_ksock_addr.
-	b.zeroMemory(addrOff, int(layout.addrUnionSize))
-	if err := b.loadAggregateAddress(addrPortVal, asm.R1); err != nil {
+	if err := b.emitEncodeKsockAddr(addrPortVal, addrOff, layout, buildV6, buildV4In6, doConnect); err != nil {
 		return err
 	}
-	b.emit(
-		asm.LoadMem(asm.R2, asm.R1, netipPortOffset, asm.Half),
-		asm.HostTo(asm.BE, asm.R2, asm.Half),
-		asm.LoadMem(asm.R0, asm.R1, netipKindOffset, asm.Byte),
-		asm.JEq.Imm(asm.R0, netipKindV6, buildV6),
-		asm.JEq.Imm(asm.R0, netipKindV4In6, buildV4In6),
-		// Plain IPv4
-		asm.StoreImm(asm.R10, addrOff+int16(layout.inFamilyOff), linuxAFInet4, asm.Half),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.inPortOff), asm.R2, asm.Half),
-		asm.LoadMem(asm.R3, asm.R1, 0, asm.Word),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.inAddrOff), asm.R3, asm.Word),
-		asm.Ja.Label(doConnect),
-	)
-	b.mark(buildV4In6)
-	b.emit(
-		// IPv4-mapped IPv6 unmapped to AF_INET (last 4 bytes at offset 12)
-		asm.StoreImm(asm.R10, addrOff+int16(layout.inFamilyOff), linuxAFInet4, asm.Half),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.inPortOff), asm.R2, asm.Half),
-		asm.LoadMem(asm.R3, asm.R1, 12, asm.Word),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.inAddrOff), asm.R3, asm.Word),
-		asm.Ja.Label(doConnect),
-	)
-	b.mark(buildV6)
-	b.emit(
-		asm.StoreImm(asm.R10, addrOff+int16(layout.in6FamilyOff), linuxAFInet6, asm.Half),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.in6PortOff), asm.R2, asm.Half),
-		asm.LoadMem(asm.R3, asm.R1, 0, asm.DWord),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.in6AddrOff), asm.R3, asm.DWord),
-		asm.LoadMem(asm.R3, asm.R1, 8, asm.DWord),
-		asm.StoreMem(asm.R10, addrOff+int16(layout.in6AddrOff)+8, asm.R3, asm.DWord),
-	)
 
 	b.mark(doConnect)
 	b.emit(
@@ -837,48 +889,123 @@ func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
 		kfuncCall("bpf_ksock_release"),
 	)
 	b.mark(skipRel)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadMem(asm.R0, asm.R10, errOutOff, asm.Word),
-	)
-	b.emitErrnoFromSignedR0(asm.R2, "dial_conn_errno")
-	b.emit(
-		asm.StoreMem(asm.R10, errOff, asm.R2, asm.DWord),
-		asm.Ja.Label(done),
-	)
 
 	b.mark(createFailed)
 	b.emit(
 		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
 		asm.LoadMem(asm.R0, asm.R10, errOutOff, asm.Word),
 	)
-	b.emitErrnoFromSignedR0(asm.R2, "dial_create_errno")
+	b.emitErrnoFromSignedR0(asm.R2, "dial_errno")
 	b.emit(
 		asm.StoreMem(asm.R10, errOff, asm.R2, asm.DWord),
 		asm.Ja.Label(done),
 	)
 
 	b.mark(invalidAddr)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R0, int64(bpfErrorTagErrno|uint64(linuxErrnoEINVAL)), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R0, asm.DWord),
-	)
+	b.emitTupleErrno(ptrOff, errOff, linuxErrnoEINVAL)
 
 	b.mark(done)
 	return nil
 }
 
+func (b *backend) emitEncodeKsockAddr(addrPortVal *ValueIR, addrOff int16, layout *ksockBTFLayout, buildV6, buildV4In6, done string) error {
+	b.zeroMemory(addrOff, int(layout.addrUnionSize))
+	if err := b.loadAggregateAddress(addrPortVal, asm.R1); err != nil {
+		return err
+	}
+	b.emit(
+		asm.LoadMem(asm.R2, asm.R1, netipPortOffset, asm.Half),
+		asm.HostTo(asm.BE, asm.R2, asm.Half),
+		asm.LoadMem(asm.R0, asm.R1, netipKindOffset, asm.Byte),
+		asm.JEq.Imm(asm.R0, netipKindV6, buildV6),
+		asm.JEq.Imm(asm.R0, netipKindV4In6, buildV4In6),
+		asm.StoreImm(asm.R10, addrOff+int16(layout.inFamilyOff), linuxAFInet4, asm.Half),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.inPortOff), asm.R2, asm.Half),
+		asm.LoadMem(asm.R3, asm.R1, 0, asm.Word),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.inAddrOff), asm.R3, asm.Word),
+		asm.Ja.Label(done),
+	)
+	b.mark(buildV4In6)
+	b.emit(
+		asm.StoreImm(asm.R10, addrOff+int16(layout.inFamilyOff), linuxAFInet4, asm.Half),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.inPortOff), asm.R2, asm.Half),
+		asm.LoadMem(asm.R3, asm.R1, 12, asm.Word),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.inAddrOff), asm.R3, asm.Word),
+		asm.Ja.Label(done),
+	)
+	b.mark(buildV6)
+	b.emit(
+		asm.StoreImm(asm.R10, addrOff+int16(layout.in6FamilyOff), linuxAFInet6, asm.Half),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.in6PortOff), asm.R2, asm.Half),
+		asm.LoadMem(asm.R3, asm.R1, 0, asm.DWord),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.in6AddrOff), asm.R3, asm.DWord),
+		asm.LoadMem(asm.R3, asm.R1, 8, asm.DWord),
+		asm.StoreMem(asm.R10, addrOff+int16(layout.in6AddrOff)+8, asm.R3, asm.DWord),
+	)
+	return nil
+}
+
+func (b *backend) emitTupleErrorWord(ptrOff, errOff int16, errWord uint64) {
+	b.emit(
+		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
+		asm.LoadImm(asm.R1, int64(errWord), asm.DWord),
+		asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
+	)
+}
+
+func (b *backend) emitTupleErrno(ptrOff, errOff int16, errno uint64) {
+	b.emitTupleErrorWord(ptrOff, errOff, bpfErrorTagErrno|errno)
+}
+
 func (b *backend) lowerKernelSocketWriteIR(call *InstructionIR, sockVal, sliceVal ValueID) error {
+	return b.lowerKernelSocketSendIR(call, sockVal, sliceVal, NoValue, "bpf_ksock_send")
+}
+
+func (b *backend) lowerKernelSocketSendIR(call *InstructionIR, sockVal, sliceVal, addrVal ValueID, kfunc string) error {
 	ptrOff, errOff, ok := b.tupleSlotsForIR(call)
 	if !ok {
 		return FormatError("kernel socket Write tuple storage was not allocated")
 	}
 	failEIO := b.valueLabelIR(call.ID, "ksock_write_eio")
 	failMsgSize := b.valueLabelIR(call.ID, "ksock_write_emsgsize")
+	failInvalid := b.valueLabelIR(call.ID, "ksock_write_einval")
 	sendNeg := b.valueLabelIR(call.ID, "ksock_write_neg")
 	shortWrite := b.valueLabelIR(call.ID, "ksock_write_short")
 	done := b.valueLabelIR(call.ID, "ksock_write_done")
+
+	var addrOff int16
+	var addrSize uint32
+	if addrVal != NoValue {
+		ownership := functionPlanOwnership(b.functionPlan)
+		layout, _ := ownership.KsockLayout.(*ksockBTFLayout)
+		if layout == nil {
+			return FormatError("bpf_ksock_sendto requires reference kernel BTF with union bpf_ksock_addr")
+		}
+		addrSize = layout.addrUnionSize
+		off, err := b.allocateAligned(alignTo(max(32, int(addrSize)), 8), 8)
+		if err != nil {
+			return err
+		}
+		addrOff = off
+		addrPortVal := b.irFunction.Value(addrVal)
+		if addrPortVal == nil {
+			return FormatError("kernel socket WriteToUDPAddrPort address is missing from module IR")
+		}
+		if err := b.loadAggregateAddress(addrPortVal, asm.R1); err != nil {
+			return err
+		}
+		b.emit(
+			asm.LoadMem(asm.R0, asm.R1, netipKindOffset, asm.Byte),
+			asm.JEq.Imm(asm.R0, netipKindInvalid, failInvalid),
+		)
+		addrDone := b.valueLabelIR(call.ID, "ksock_sendto_addr_done")
+		v6Label := b.valueLabelIR(call.ID, "ksock_sendto_v6")
+		v4In6Label := b.valueLabelIR(call.ID, "ksock_sendto_v4in6")
+		if err := b.emitEncodeKsockAddr(addrPortVal, addrOff, layout, v6Label, v4In6Label, addrDone); err != nil {
+			return err
+		}
+		b.mark(addrDone)
+	}
 
 	// Load slice length into R3 and check bounds.
 	slice := b.irFunction.Value(sliceVal)
@@ -908,14 +1035,14 @@ func (b *backend) lowerKernelSocketWriteIR(call *InstructionIR, sockVal, sliceVa
 		)
 	} else {
 		nonEmpty := b.valueLabelIR(call.ID, "ksock_write_nonempty")
+		doSend := b.valueLabelIR(call.ID, "ksock_write_send")
 		b.emit(
 			asm.JNE.Imm(asm.R3, 0, nonEmpty),
 			asm.StoreImm(asm.R10, b.ksockScratch, 0, asm.Byte),
 			asm.Mov.Reg(asm.R2, asm.R10),
 			asm.Add.Imm(asm.R2, int32(b.ksockScratch)),
+			asm.Ja.Label(doSend),
 		)
-		doSend := b.valueLabelIR(call.ID, "ksock_write_send")
-		b.emit(asm.Ja.Label(doSend))
 		b.mark(nonEmpty)
 		if err := b.loadIR(sliceVal, asm.R2); err != nil {
 			return err
@@ -926,9 +1053,16 @@ func (b *backend) lowerKernelSocketWriteIR(call *InstructionIR, sockVal, sliceVa
 	if err := b.loadIR(sockVal, asm.R1); err != nil {
 		return err
 	}
+	b.emit(asm.JEq.Imm(asm.R1, 0, failEIO))
+	if addrVal != NoValue {
+		b.emit(
+			asm.Mov.Reg(asm.R4, asm.R10),
+			asm.Add.Imm(asm.R4, int32(addrOff)),
+			asm.Mov.Imm(asm.R5, int32(addrSize)),
+		)
+	}
 	b.emit(
-		asm.JEq.Imm(asm.R1, 0, failEIO),
-		kfuncCall("bpf_ksock_send"),
+		kfuncCall(kfunc),
 		asm.LSh.Imm(asm.R0, 32),
 		asm.ArSh.Imm(asm.R0, 32),
 		asm.JSLT.Imm(asm.R0, 0, sendNeg),
@@ -958,19 +1092,17 @@ func (b *backend) lowerKernelSocketWriteIR(call *InstructionIR, sockVal, sliceVa
 	)
 
 	b.mark(failMsgSize)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEMSGSIZE)), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-		asm.Ja.Label(done),
-	)
+	b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEMSGSIZE))
+	b.emit(asm.Ja.Label(done))
+
+	if addrVal != NoValue {
+		b.mark(failInvalid)
+		b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEINVAL))
+		b.emit(asm.Ja.Label(done))
+	}
 
 	b.mark(failEIO)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEIO)), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-	)
+	b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEIO))
 
 	b.mark(done)
 	return nil
@@ -1200,44 +1332,25 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		)
 
 		b.mark(readFailEIO)
-		b.emit(
-			asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-			asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEIO)), asm.DWord),
-			asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-		)
+		b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEIO))
 
 		// 9. Unconditionally release the file dynptr.
 		b.mark(cleanup)
-		b.emit(
-			asm.Mov.Reg(asm.R1, asm.R10),
-			asm.Add.Imm(asm.R1, int32(b.fileDynptrSlot)),
-			kfuncCall("bpf_dynptr_file_discard"),
-			asm.Ja.Label(done),
-		)
+		b.emitSlotKfuncCall(b.fileDynptrSlot, "bpf_dynptr_file_discard")
+		b.emit(asm.Ja.Label(done))
 
-		b.mark(failEOF)
-		b.emit(
-			asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-			asm.LoadImm(asm.R1, int64(bpfSentinelErrEOF), asm.DWord),
-			asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-			asm.Ja.Label(done),
-		)
-
-		b.mark(failEBADF)
-		b.emit(
-			asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-			asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEBADF)), asm.DWord),
-			asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-			asm.Ja.Label(done),
-		)
-
-		b.mark(failEIO)
-		b.emit(
-			asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-			asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEIO)), asm.DWord),
-			asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-			asm.Ja.Label(done),
-		)
+		for _, fail := range []struct {
+			label   string
+			errWord uint64
+		}{
+			{failEOF, bpfSentinelErrEOF},
+			{failEBADF, bpfErrorTagErrno | uint64(linuxErrnoEBADF)},
+			{failEIO, bpfErrorTagErrno | uint64(linuxErrnoEIO)},
+		} {
+			b.mark(fail.label)
+			b.emitTupleErrorWord(ptrOff, errOff, fail.errWord)
+			b.emit(asm.Ja.Label(done))
+		}
 	} else {
 		b.emit(asm.Ja.Label(failEINVAL))
 	}
@@ -1250,19 +1363,11 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 	)
 
 	b.mark(failEINVAL)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEINVAL)), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-		asm.Ja.Label(done),
-	)
+	b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEINVAL))
+	b.emit(asm.Ja.Label(done))
 
 	b.mark(failEFAULT)
-	b.emit(
-		asm.StoreImm(asm.R10, ptrOff, 0, asm.DWord),
-		asm.LoadImm(asm.R1, int64(bpfErrorTagErrno|uint64(linuxErrnoEFAULT)), asm.DWord),
-		asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
-	)
+	b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEFAULT))
 
 	b.mark(done)
 	return nil
@@ -2123,102 +2228,27 @@ func (b *backend) lowerChannelClose(call *InstructionIR) error {
 	return nil
 }
 
-func (b *backend) lowerReadyLocalChannelSend(send *InstructionIR) error {
-	resolution := b.channels.ReadySendsIR[send]
-	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
-		return FormatError("channel send has no validated ready local-channel state")
-	}
-	element, elementSize, _ := channelResolutionElement(resolution)
-	base, corrupt := asm.R1, b.newLabel("local_channel_send_invalid")
-	if err := b.loadSelectChannelValue(channelSelectScratch{}, resolution, base); err != nil {
-		return err
-	}
-	b.emitChannelStateValidation(resolution, base, corrupt)
-	b.emit(
-		asm.LoadMem(asm.R2, base, localChannelClosedOffset, asm.Word),
-		asm.JNE.Imm(asm.R2, 0, corrupt),
-		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
-	)
+func (b *backend) emitChannelIndexBoundsCheck(resolution channelResolution, base, indexReg asm.Register, corrupt string) {
+	b.emit(asm.JGE.Imm(indexReg, int32(channelResolutionCapacity(resolution)), corrupt))
 	if resolution.Local.Dynamic {
-		b.emit(asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word), asm.JGE.Reg(asm.R2, asm.R0, corrupt))
-	} else {
-		b.emit(asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt))
+		b.emit(asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word), asm.JGE.Reg(indexReg, asm.R0, corrupt))
 	}
-	b.emit(asm.LoadMem(asm.R2, base, channelTailOffset, asm.Word))
-	if resolution.Local.Dynamic {
-		b.emit(
-			asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt),
-			asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word),
-			asm.JGE.Reg(asm.R2, asm.R0, corrupt),
-		)
-	} else {
-		b.emit(asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt))
-	}
-	if elementSize != 0 {
-		b.channelSlotPointer(resolution, base, asm.R2, asm.R3)
-		switch {
-		case isScalar(element):
-			if err := b.loadIR(send.Args[1], asm.R0); err != nil {
-				return err
-			}
-			b.emit(asm.StoreMem(asm.R3, 0, asm.R0, b.scalarSize(element)))
-		case isAggregateType(element):
-			if err := b.loadIR(send.Args[1], asm.R2); err != nil {
-				return err
-			}
-			if err := b.copyChannelValue(element, asm.R2, asm.R3); err != nil {
-				return err
-			}
-		default:
-			return FormatError("channel send has unsupported element type %s", element)
-		}
-	}
-	b.emit(
-		asm.LoadMem(asm.R2, base, channelTailOffset, asm.Word),
-		asm.Add.Imm(asm.R2, 1),
-	)
-	wrapped := b.newLabel("local_channel_send_tail_wrapped")
+}
+
+func (b *backend) emitChannelAdvanceIndex(resolution channelResolution, base asm.Register, indexOff int16, countDelta int32, prefix string) {
+	b.emit(asm.LoadMem(asm.R2, base, indexOff, asm.Word), asm.Add.Imm(asm.R2, 1))
+	wrapped := b.newLabel(prefix)
 	b.emitChannelIndexWrap(resolution, base, asm.R2, wrapped)
 	b.mark(wrapped)
 	b.emit(
-		asm.StoreMem(base, channelTailOffset, asm.R2, asm.Word),
+		asm.StoreMem(base, indexOff, asm.R2, asm.Word),
 		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
-		asm.Add.Imm(asm.R2, 1),
+		asm.Add.Imm(asm.R2, countDelta),
 		asm.StoreMem(base, channelCountOffset, asm.R2, asm.Word),
-		asm.Ja.Label(corrupt+"_done"),
 	)
-	b.mark(corrupt)
-	b.emitChannelFailure()
-	b.mark(corrupt + "_done")
-	return nil
 }
 
-func (b *backend) lowerReadyLocalChannelReceive(receive *InstructionIR) error {
-	resolution := b.channels.ReadyReceivesIR[receive]
-	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
-		return FormatError("channel receive has no validated ready local-channel state")
-	}
-	element, elementSize, _ := channelResolutionElement(resolution)
-	value, receivedOK := channelReceiveOutputsIR(receive)
-	base, corrupt := asm.R1, b.newLabel("local_channel_receive_invalid")
-	if err := b.loadSelectChannelValue(channelSelectScratch{}, resolution, base); err != nil {
-		return err
-	}
-	b.emitChannelStateValidation(resolution, base, corrupt)
-	b.emit(
-		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
-		asm.JEq.Imm(asm.R2, 0, corrupt),
-		asm.LoadMem(asm.R2, base, channelHeadOffset, asm.Word),
-	)
-	if resolution.Local.Dynamic {
-		b.emit(
-			asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt),
-			asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word),
-			asm.JGE.Reg(asm.R2, asm.R0, corrupt),
-		)
-	} else {
-		b.emit(asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt))
-	}
+func (b *backend) emitLocalChannelReceiveBody(resolution channelResolution, base asm.Register, element types.Type, elementSize int, value, receivedOK ValueID, prefix string) error {
 	if value != NoValue && elementSize != 0 {
 		b.channelSlotPointer(resolution, base, asm.R2, asm.R3)
 		switch {
@@ -2242,24 +2272,84 @@ func (b *backend) lowerReadyLocalChannelReceive(receive *InstructionIR) error {
 	if err := b.loadSelectChannelValue(channelSelectScratch{}, resolution, base); err != nil {
 		return err
 	}
-	b.emit(
-		asm.LoadMem(asm.R2, base, channelHeadOffset, asm.Word),
-		asm.Add.Imm(asm.R2, 1),
-	)
-	wrapped := b.newLabel("local_channel_receive_head_wrapped")
-	b.emitChannelIndexWrap(resolution, base, asm.R2, wrapped)
-	b.mark(wrapped)
-	b.emit(
-		asm.StoreMem(base, channelHeadOffset, asm.R2, asm.Word),
-		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
-		asm.Sub.Imm(asm.R2, 1),
-		asm.StoreMem(base, channelCountOffset, asm.R2, asm.Word),
-	)
+	b.emitChannelAdvanceIndex(resolution, base, channelHeadOffset, -1, prefix)
 	if receivedOK != NoValue {
 		b.emit(asm.Mov.Imm(asm.R0, 1))
-		if err := b.storeIR(receivedOK, asm.R0); err != nil {
-			return err
+		return b.storeIR(receivedOK, asm.R0)
+	}
+	return nil
+}
+
+func (b *backend) lowerReadyLocalChannelSend(send *InstructionIR) error {
+	resolution := b.channels.ReadySendsIR[send]
+	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
+		return FormatError("channel send has no validated ready local-channel state")
+	}
+	element, elementSize, _ := channelResolutionElement(resolution)
+	base, corrupt := asm.R1, b.newLabel("local_channel_send_invalid")
+	if err := b.loadSelectChannelValue(channelSelectScratch{}, resolution, base); err != nil {
+		return err
+	}
+	b.emitChannelStateValidation(resolution, base, corrupt)
+	b.emit(
+		asm.LoadMem(asm.R2, base, localChannelClosedOffset, asm.Word),
+		asm.JNE.Imm(asm.R2, 0, corrupt),
+		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
+	)
+	if resolution.Local.Dynamic {
+		b.emit(asm.LoadMem(asm.R0, base, localChannelCapacityOffset, asm.Word), asm.JGE.Reg(asm.R2, asm.R0, corrupt))
+	} else {
+		b.emit(asm.JGE.Imm(asm.R2, int32(channelResolutionCapacity(resolution)), corrupt))
+	}
+	b.emit(asm.LoadMem(asm.R2, base, channelTailOffset, asm.Word))
+	b.emitChannelIndexBoundsCheck(resolution, base, asm.R2, corrupt)
+	if elementSize != 0 {
+		b.channelSlotPointer(resolution, base, asm.R2, asm.R3)
+		switch {
+		case isScalar(element):
+			if err := b.loadIR(send.Args[1], asm.R0); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R3, 0, asm.R0, b.scalarSize(element)))
+		case isAggregateType(element):
+			if err := b.loadIR(send.Args[1], asm.R2); err != nil {
+				return err
+			}
+			if err := b.copyChannelValue(element, asm.R2, asm.R3); err != nil {
+				return err
+			}
+		default:
+			return FormatError("channel send has unsupported element type %s", element)
 		}
+	}
+	b.emitChannelAdvanceIndex(resolution, base, channelTailOffset, 1, "local_channel_send_tail_wrapped")
+	b.emit(asm.Ja.Label(corrupt + "_done"))
+	b.mark(corrupt)
+	b.emitChannelFailure()
+	b.mark(corrupt + "_done")
+	return nil
+}
+
+func (b *backend) lowerReadyLocalChannelReceive(receive *InstructionIR) error {
+	resolution := b.channels.ReadyReceivesIR[receive]
+	if !resolution.Ok || resolution.Local == nil || resolution.Local.IrFunction != b.irFunction {
+		return FormatError("channel receive has no validated ready local-channel state")
+	}
+	element, elementSize, _ := channelResolutionElement(resolution)
+	value, receivedOK := channelReceiveOutputsIR(receive)
+	base, corrupt := asm.R1, b.newLabel("local_channel_receive_invalid")
+	if err := b.loadSelectChannelValue(channelSelectScratch{}, resolution, base); err != nil {
+		return err
+	}
+	b.emitChannelStateValidation(resolution, base, corrupt)
+	b.emit(
+		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
+		asm.JEq.Imm(asm.R2, 0, corrupt),
+		asm.LoadMem(asm.R2, base, channelHeadOffset, asm.Word),
+	)
+	b.emitChannelIndexBoundsCheck(resolution, base, asm.R2, corrupt)
+	if err := b.emitLocalChannelReceiveBody(resolution, base, element, elementSize, value, receivedOK, "local_channel_receive_head_wrapped"); err != nil {
+		return err
 	}
 	b.emit(asm.Ja.Label(corrupt + "_done"))
 	b.mark(corrupt)
@@ -2309,47 +2399,8 @@ func (b *backend) lowerClosedLocalChannelReceive(receive *InstructionIR) error {
 		asm.LoadMem(asm.R2, base, channelHeadOffset, asm.Word),
 		asm.JGE.Imm(asm.R2, int32(capacity), corrupt),
 	)
-	if value != NoValue && elementSize != 0 {
-		b.channelSlotPointer(resolution, base, asm.R2, asm.R3)
-		switch {
-		case isScalar(element):
-			b.emit(asm.LoadMem(asm.R0, asm.R3, 0, b.scalarSize(element)))
-			b.normalize(asm.R0, element)
-			if err := b.storeIR(value, asm.R0); err != nil {
-				return err
-			}
-		case isAggregateType(element):
-			if err := b.loadIR(value, asm.R2); err != nil {
-				return err
-			}
-			if err := b.copyChannelValue(element, asm.R3, asm.R2); err != nil {
-				return err
-			}
-		default:
-			return FormatError("closed channel receive has unsupported element type %s", element)
-		}
-	}
-	if err := b.loadSelectChannelValue(channelSelectScratch{}, resolution, base); err != nil {
+	if err := b.emitLocalChannelReceiveBody(resolution, base, element, elementSize, value, receivedOK, "closed_channel_receive_head_wrapped"); err != nil {
 		return err
-	}
-	b.emit(
-		asm.LoadMem(asm.R2, base, channelHeadOffset, asm.Word),
-		asm.Add.Imm(asm.R2, 1),
-	)
-	wrapped := b.newLabel("closed_channel_receive_head_wrapped")
-	b.emitChannelIndexWrap(resolution, base, asm.R2, wrapped)
-	b.mark(wrapped)
-	b.emit(
-		asm.StoreMem(base, channelHeadOffset, asm.R2, asm.Word),
-		asm.LoadMem(asm.R2, base, channelCountOffset, asm.Word),
-		asm.Sub.Imm(asm.R2, 1),
-		asm.StoreMem(base, channelCountOffset, asm.R2, asm.Word),
-	)
-	if receivedOK != NoValue {
-		b.emit(asm.Mov.Imm(asm.R0, 1))
-		if err := b.storeIR(receivedOK, asm.R0); err != nil {
-			return err
-		}
 	}
 	b.emit(asm.Ja.Label(done))
 	b.mark(empty)
@@ -2604,55 +2655,51 @@ func (b *backend) emitChannelFailure() {
 	b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 }
 
+func (b *backend) emitChannelDiagFail(scratch channelScratch, label string, errno int32, imm, unlock bool) error {
+	b.mark(label)
+	if imm {
+		b.emit(asm.StoreImm(asm.R10, scratch.errno, int64(errno), asm.Word))
+	} else {
+		b.emit(asm.StoreMem(asm.R10, scratch.errno, asm.R0, asm.Word))
+	}
+	if unlock {
+		b.emitChannelUnlock(scratch)
+	}
+	if err := b.recordChannelDiagnostic(scratch.diagnosticKey, scratch.errno); err != nil {
+		return err
+	}
+	b.emitChannelFailure()
+	return nil
+}
+
 func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 	resolution := b.channels.LengthsIR[call]
 	if !resolution.Ok {
 		return FormatError("channel operand has no validated static identity")
 	}
-	if name == "cap" && resolution.Local != nil && resolution.Local.Dynamic {
-		if resolution.Local.IrFunction != b.irFunction {
-			return FormatError("local channel capacity query crosses its allocating function")
-		}
-		storage, ok := b.channelLocalStorageIR[resolution.Local.IrMake]
-		if !ok {
-			return FormatError("local channel capacity query has no stack backing")
-		}
-		b.emit(
-			asm.Mov.Reg(asm.R1, asm.R10),
-			asm.Add.Imm(asm.R1, int32(storage.offset)),
-			asm.LoadMem(asm.R0, asm.R1, localChannelCapacityOffset, asm.Word),
-		)
-		if err := b.storeIR(call.ID, asm.R0); err != nil {
-			return err
-		}
-		return nil
-	}
-	if name == "cap" || resolution.Nil {
-		capacity := int64(channelResolutionCapacity(resolution))
-		b.emit(asm.LoadImm(asm.R0, capacity, asm.DWord))
+	if (name == "cap" && (resolution.Local == nil || !resolution.Local.Dynamic)) || resolution.Nil {
+		b.emit(asm.LoadImm(asm.R0, int64(channelResolutionCapacity(resolution)), asm.DWord))
 		b.normalize(asm.R0, call.Type)
-		if err := b.storeIR(call.ID, asm.R0); err != nil {
-			return err
-		}
-		return nil
+		return b.storeIR(call.ID, asm.R0)
 	}
 	if resolution.Local != nil {
 		if resolution.Local.IrFunction != b.irFunction {
-			return FormatError("local channel length query crosses its allocating function")
+			return FormatError("local channel query crosses its allocating function")
 		}
 		storage, ok := b.channelLocalStorageIR[resolution.Local.IrMake]
 		if !ok {
-			return FormatError("local channel length query has no stack backing")
+			return FormatError("local channel query has no stack backing")
+		}
+		fieldOff := int16(channelCountOffset)
+		if name == "cap" {
+			fieldOff = localChannelCapacityOffset
 		}
 		b.emit(
 			asm.Mov.Reg(asm.R1, asm.R10),
 			asm.Add.Imm(asm.R1, int32(storage.offset)),
-			asm.LoadMem(asm.R0, asm.R1, channelCountOffset, asm.Word),
+			asm.LoadMem(asm.R0, asm.R1, fieldOff, asm.Word),
 		)
-		if err := b.storeIR(call.ID, asm.R0); err != nil {
-			return err
-		}
-		return nil
+		return b.storeIR(call.ID, asm.R0)
 	}
 	resource := resolution.Resource
 	if resource == nil {
@@ -2675,35 +2722,32 @@ func (b *backend) lowerChannelLenCap(call *InstructionIR, name string) error {
 		return err
 	}
 	b.loadChannelMapValue(scratch, asm.R1)
-	b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word))
-	b.emit(asm.JGT.Imm(asm.R2, int32(resource.Capacity), corrupt))
-	b.emit(asm.LoadMem(asm.R2, asm.R1, channelHeadOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.Capacity), corrupt))
-	b.emit(asm.LoadMem(asm.R2, asm.R1, channelTailOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.Capacity), corrupt))
-	b.emit(asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word))
+	b.emit(
+		asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word),
+		asm.JGT.Imm(asm.R2, int32(resource.Capacity), corrupt),
+		asm.LoadMem(asm.R2, asm.R1, channelHeadOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.Capacity), corrupt),
+		asm.LoadMem(asm.R2, asm.R1, channelTailOffset, asm.Word), asm.JGE.Imm(asm.R2, int32(resource.Capacity), corrupt),
+		asm.LoadMem(asm.R2, asm.R1, channelCountOffset, asm.Word),
+	)
 	if err := b.storeIR(call.ID, asm.R2); err != nil {
 		return err
 	}
 	b.emitChannelUnlock(scratch)
 	b.emit(asm.Ja.Label(done))
-	b.mark(corrupt)
-	b.emit(asm.StoreImm(asm.R10, scratch.errno, -117, asm.Word))
-	b.emitChannelUnlock(scratch)
-	if err := b.recordChannelDiagnostic(scratch.diagnosticKey, scratch.errno); err != nil {
-		return err
+	for _, f := range []struct {
+		label  string
+		errno  int32
+		imm    bool
+		unlock bool
+	}{
+		{corrupt, -117, true, true},
+		{mapFailure, -2, true, false},
+		{lockFailure, 0, false, false},
+	} {
+		if err := b.emitChannelDiagFail(scratch, f.label, f.errno, f.imm, f.unlock); err != nil {
+			return err
+		}
 	}
-	b.emitChannelFailure()
-	b.mark(mapFailure)
-	b.emit(asm.StoreImm(asm.R10, scratch.errno, -2, asm.Word))
-	if err := b.recordChannelDiagnostic(scratch.diagnosticKey, scratch.errno); err != nil {
-		return err
-	}
-	b.emitChannelFailure()
-	b.mark(lockFailure)
-	b.emit(asm.StoreMem(asm.R10, scratch.errno, asm.R0, asm.Word))
-	if err := b.recordChannelDiagnostic(scratch.diagnosticKey, scratch.errno); err != nil {
-		return err
-	}
-	b.emitChannelFailure()
 	b.mark(done)
 	return nil
 }
@@ -2772,17 +2816,19 @@ func (b *backend) lowerQueueSelect(sel *InstructionIR, r mapResource) error {
 		if err := b.materializeMapOperandIR(state.Send, r.ValueType, valueOffset); err != nil {
 			return err
 		}
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name),
-			asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(valueOffset)),
-			asm.Mov.Imm(asm.R3, 0), kernelHelperInstruction(asm.FnMapPushElem), asm.JNE.Imm(asm.R0, 0, miss))
+		if err := b.emitMapStackHelper(r.Name, valueOffset, asm.FnMapPushElem, true); err != nil {
+			return err
+		}
+		b.emit(asm.JNE.Imm(asm.R0, 0, miss))
 		if err := b.setSelectResult(sel, 0, 0); err != nil {
 			return err
 		}
 		b.emit(asm.Ja.Label(done))
 	} else {
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name),
-			asm.Mov.Reg(asm.R2, asm.R10), asm.Add.Imm(asm.R2, int32(valueOffset)),
-			kernelHelperInstruction(asm.FnMapPopElem), asm.JNE.Imm(asm.R0, 0, miss))
+		if err := b.emitMapStackHelper(r.Name, valueOffset, asm.FnMapPopElem, false); err != nil {
+			return err
+		}
+		b.emit(asm.JNE.Imm(asm.R0, 0, miss))
 		if extract := selectExtract(sel, 2); extract != nil {
 			if isScalar(r.ValueType) {
 				b.emit(asm.LoadMem(asm.R0, asm.R10, valueOffset, asmSize(r.ValueSize)))

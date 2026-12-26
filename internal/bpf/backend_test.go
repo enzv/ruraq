@@ -853,3 +853,69 @@ func TestBeforePktPacketGuardCoalescing(t *testing.T) {
 		t.Fatal("guard with size 40 > BeforePkt[2]=34 must not be elided")
 	}
 }
+
+func TestArenaFetchAtomics74(t *testing.T) {
+	t6x := isa.Current
+	t74 := isa.Current
+	t74.HasArenaTags = true
+
+	b6x := &backend{target: &t6x}
+	if err := b6x.emitArenaFetchAtomic(asm.FetchAnd, asm.R1, asm.R2, asm.DWord, 0); err == nil {
+		t.Fatal("emitArenaFetchAtomic(6.x without HasArenaTags) = nil, want error")
+	}
+
+	b74 := &backend{target: &t74}
+	for _, op := range []asm.AtomicOp{asm.FetchAnd, asm.FetchOr, asm.FetchXor} {
+		b74.code = nil
+		if err := b74.emitArenaFetchAtomic(op, asm.R1, asm.R2, asm.DWord, 0); err != nil {
+			t.Fatalf("emitArenaFetchAtomic(%v) = %v", op, err)
+		}
+		if len(b74.code) != 2 {
+			t.Fatalf("emitArenaFetchAtomic(%v) emitted %d insns, want 2", op, len(b74.code))
+		}
+		if !isArenaAddressSpaceCast(b74.code[0]) {
+			t.Fatalf("emitArenaFetchAtomic(%v)[0] = %v, want arenaAddressSpaceCast", op, b74.code[0])
+		}
+		if b74.code[1] != op.Mem(asm.R1, asm.R2, asm.DWord, 0) {
+			t.Fatalf("emitArenaFetchAtomic(%v)[1] = %v, want %v", op, b74.code[1], op.Mem(asm.R1, asm.R2, asm.DWord, 0))
+		}
+	}
+
+	if err := b74.emitArenaFetchAtomic(asm.FetchAdd, asm.R1, asm.R2, asm.DWord, 0); err == nil {
+		t.Fatal("emitArenaFetchAtomic(FetchAdd) = nil, want error for unsupported op")
+	}
+}
+
+func TestActiveUnwindAndHasUnwindInsns74(t *testing.T) {
+	actions := []mir.UnwindAction{
+		{Kind: mir.UnwindRelease},
+		{Kind: mir.UnwindUnlock},
+	}
+
+	// Portable < 7.4 path: releases in LIFO order (unlock then drop) without bpf_prog_unwind.
+	t6x := isa.Current
+	b6x := &backend{target: &t6x}
+	if err := b6x.emitActiveUnwind(actions, true); err != nil {
+		t.Fatalf("emitActiveUnwind(6.x) = %v", err)
+	}
+	if len(b6x.code) != 3 {
+		t.Fatalf("emitActiveUnwind(6.x) emitted %d insns (%v), want 3 (spin_unlock + mov 0 + bpf_obj_drop_impl)", len(b6x.code), b6x.code)
+	}
+	if b6x.code[0] != kernelHelperInstruction(asm.FnSpinUnlock) {
+		t.Fatalf("emitActiveUnwind(6.x)[0] = %v, want FnSpinUnlock (LIFO)", b6x.code[0])
+	}
+	if b6x.code[2].Reference() != "bpf_obj_drop_impl" {
+		t.Fatalf("emitActiveUnwind(6.x)[2] ref = %q, want bpf_obj_drop_impl", b6x.code[2].Reference())
+	}
+
+	// Linux 7.4+ path: releases in LIFO order and emits bpf_prog_unwind when kernelUnwind=true.
+	t74 := isa.Current
+	t74.HasUnwindInsns = true
+	b74 := &backend{target: &t74}
+	if err := b74.emitActiveUnwind(actions, true); err != nil {
+		t.Fatalf("emitActiveUnwind(7.4) = %v", err)
+	}
+	if len(b74.code) != 4 || b74.code[3].Reference() != "bpf_prog_unwind" {
+		t.Fatalf("emitActiveUnwind(7.4) = %v, want trailing bpf_prog_unwind", b74.code)
+	}
+}

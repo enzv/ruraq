@@ -893,21 +893,69 @@ func sanitizeBTFIdentifier(name string, seen map[string]types.Type, t types.Type
 	}
 }
 
+// BTFTagPointer wraps ptr.Target in a btf.TypeTag with value tag unless already tagged.
+func BTFTagPointer(ptr *btf.Pointer, tag string) *btf.Pointer {
+	if ptr == nil || tag == "" {
+		return ptr
+	}
+	if tt, ok := ptr.Target.(*btf.TypeTag); ok && tt.Value == tag {
+		return ptr
+	}
+	return btfPtr(&btf.TypeTag{Type: ptr.Target, Value: tag})
+}
+
+// TagNullableProjectionPointers tags pointer fields of a kernel projection with
+// btf.TypeTag{Value: "nullable"} for Linux 7.4+ Arena/BTF type-tag verification.
+func TagNullableProjectionPointers(proj *KernelProjection) {
+	if proj == nil || proj.Root == nil {
+		return
+	}
+	for i := range proj.Root.Members {
+		if ptr, ok := proj.Root.Members[i].Type.(*btf.Pointer); ok {
+			proj.Root.Members[i].Type = BTFTagPointer(ptr, "nullable")
+		}
+	}
+	for name, ft := range proj.FieldTypes {
+		if ptr, ok := ft.(*btf.Pointer); ok {
+			proj.FieldTypes[name] = BTFTagPointer(ptr, "nullable")
+		}
+	}
+}
+
+// BuildArenaTypeBTF converts an Arena-hosted Go type into BTF, breaking
+// self-referential struct cycles (such as linked-list or tree *Node fields) and
+// tagging internal pointer fields with btf.TypeTag{Value: "arena"}.
+func BuildArenaTypeBTF(typ types.Type, srcPkg string, sizes types.Sizes) (btf.Type, error) {
+	return goToBTFOpts(typ, srcPkg, sizes, map[string]types.Type{}, map[*types.Named]*btf.Struct{}, true)
+}
+
 func BTFTypeForGo(typ types.Type, srcPkg string, sizes types.Sizes) (btf.Type, error) {
 	return goToBTF(typ, srcPkg, sizes, map[string]types.Type{})
 }
 
 func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type) (btf.Type, error) {
+	return goToBTFOpts(typ, srcPkg, sizes, seen, nil, false)
+}
+
+func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type, visiting map[*types.Named]*btf.Struct, arenaPtrs bool) (btf.Type, error) {
 	typ = unGo(typ)
 	if typ != nil && types.Identical(typ, types.Universe.Lookup("error").Type()) {
 		return btfInt("u64", 8, 0), nil
 	}
 	switch t := typ.(type) {
 	case *types.Named:
+		if visiting != nil {
+			if existing, ok := visiting[t]; ok {
+				return existing, nil
+			}
+		}
 		if _, ok := KernelTypeRootName(t, srcPkg); ok {
 			proj, err := projFromGo(t, srcPkg, sizes, seen)
 			if err != nil {
 				return nil, err
+			}
+			if arenaPtrs {
+				TagNullableProjectionPointers(proj)
 			}
 			return proj.Root, nil
 		}
@@ -959,10 +1007,6 @@ func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]t
 		if NamedContextType(t, srcPkg) {
 			return btfPtr(&btf.Void{}), nil
 		}
-		u, err := goToBTF(t.Underlying(), srcPkg, sizes, seen)
-		if err != nil {
-			return nil, err
-		}
 		raw := t.Obj().Name()
 		if t.TypeArgs().Len() > 0 {
 			raw = types.TypeString(t, func(p *types.Package) string {
@@ -972,31 +1016,58 @@ func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]t
 				return p.Name()
 			})
 		}
+		if visiting != nil {
+			if st, isSt := t.Underlying().(*types.Struct); isSt {
+				if sizes == nil {
+					return nil, errf("sizes unavailable")
+				}
+				sz := TypeSizeof(st, sizes)
+				if uint64(sz) > math.MaxUint32 {
+					return nil, errf("struct size %d", sz)
+				}
+				placeholder := &btf.Struct{Name: sanitizeBTFIdentifier(raw, seen, t), Size: uint32(sz)}
+				visiting[t] = placeholder
+				ms, err := goStructMembersToBTF(st, srcPkg, sizes, seen, visiting, arenaPtrs)
+				if err != nil {
+					return nil, err
+				}
+				placeholder.Members = ms
+				return placeholder, nil
+			}
+		}
+		u, err := goToBTFOpts(t.Underlying(), srcPkg, sizes, seen, visiting, arenaPtrs)
+		if err != nil {
+			return nil, err
+		}
 		return &btf.Typedef{Name: sanitizeBTFIdentifier(raw, seen, t), Type: u}, nil
 	case *types.Pointer:
 		if n, ok := unGo(t.Elem()).(*types.Named); ok && NamedContextType(n, srcPkg) {
 			return btfPtr(&btf.Void{}), nil
 		}
-		elem, err := goToBTF(t.Elem(), srcPkg, sizes, seen)
+		elem, err := goToBTFOpts(t.Elem(), srcPkg, sizes, seen, visiting, arenaPtrs)
 		if err != nil {
 			return nil, wrap("ptr", err)
 		}
-		return btfPtr(elem), nil
+		ptr := btfPtr(elem)
+		if arenaPtrs {
+			return BTFTagPointer(ptr, "arena"), nil
+		}
+		return ptr, nil
 	case *types.Array:
 		if uint64(t.Len()) > math.MaxUint32 {
 			return nil, errf("array len %d", t.Len())
 		}
-		elem, err := goToBTF(t.Elem(), srcPkg, sizes, seen)
+		elem, err := goToBTFOpts(t.Elem(), srcPkg, sizes, seen, visiting, arenaPtrs)
 		if err != nil {
 			return nil, wrap("array", err)
 		}
 		return btfArr(elem, uint32(t.Len())), nil
 	case *types.Slice:
-		return goToBTF(types.NewStruct([]*types.Var{
+		return goToBTFOpts(types.NewStruct([]*types.Var{
 			types.NewVar(0, nil, "array", types.NewPointer(t.Elem())),
 			types.NewVar(0, nil, "len", types.Typ[types.Int]),
 			types.NewVar(0, nil, "cap", types.Typ[types.Int]),
-		}, nil), srcPkg, sizes, seen)
+		}, nil), srcPkg, sizes, seen, visiting, arenaPtrs)
 	case *types.Struct:
 		if sizes == nil {
 			return nil, errf("sizes unavailable")
@@ -1005,20 +1076,9 @@ func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]t
 		if uint64(sz) > math.MaxUint32 {
 			return nil, errf("struct size %d", sz)
 		}
-		offs, ms := StructOffsets(t, sizes), make([]btf.Member, 0, t.NumFields())
-		for i := range t.NumFields() {
-			f := t.Field(i)
-			if IsHostLayoutMarkerType(f.Type()) || (f.Name() == "_" && IsZeroSizedMarkerField(f.Type(), sizes)) {
-				continue
-			}
-			if uint64(offs[i]) > math.MaxUint32/8 {
-				return nil, errf("field %s offset", f.Name())
-			}
-			ft, err := goToBTF(f.Type(), srcPkg, sizes, seen)
-			if err != nil {
-				return nil, wrap("field "+f.Name(), err)
-			}
-			ms = append(ms, kpM(f.Name(), uint32(offs[i]*8), ft))
+		ms, err := goStructMembersToBTF(t, srcPkg, sizes, seen, visiting, arenaPtrs)
+		if err != nil {
+			return nil, err
 		}
 		return &btf.Struct{Size: uint32(sz), Members: ms}, nil
 	case *types.Basic:
@@ -1040,6 +1100,25 @@ func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]t
 		}
 	}
 	return nil, errf("unsupported BTF type %s", typ)
+}
+
+func goStructMembersToBTF(t *types.Struct, srcPkg string, sizes types.Sizes, seen map[string]types.Type, visiting map[*types.Named]*btf.Struct, arenaPtrs bool) ([]btf.Member, error) {
+	offs, ms := StructOffsets(t, sizes), make([]btf.Member, 0, t.NumFields())
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		if IsHostLayoutMarkerType(f.Type()) || (f.Name() == "_" && IsZeroSizedMarkerField(f.Type(), sizes)) {
+			continue
+		}
+		if uint64(offs[i]) > math.MaxUint32/8 {
+			return nil, errf("field %s offset", f.Name())
+		}
+		ft, err := goToBTFOpts(f.Type(), srcPkg, sizes, seen, visiting, arenaPtrs)
+		if err != nil {
+			return nil, wrap("field "+f.Name(), err)
+		}
+		ms = append(ms, kpM(f.Name(), uint32(offs[i]*8), ft))
+	}
+	return ms, nil
 }
 
 const namedContextTypeSet = " Tracepoint PerfEvent Probe RetProbe RawTracepoint XDP TC SocketFilter CgroupSKB LWT CgroupDevice Sysctl Sock SockAddr SockOpt SockOps SocketLookup ReusePort SKSKB SocketMessage FlowDissector LIRCMode2 Syscall Netfilter TaskIter "

@@ -4,7 +4,6 @@
 package bpf
 
 import (
-	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -520,23 +519,19 @@ func (b *backend) lowerScalarHelper(call *InstructionIR, contract scalarHelperCo
 		return err
 	}
 	result := b.irFunction.Value(call.ID)
-	if result == nil {
-		return FormatError("%s result is missing from module IR", contract.name)
-	}
-	resultType := types.Unalias(result.Type)
-	if !types.Identical(resultType, types.Typ[contract.resultKind]) {
-		return FormatError("%s has an invalid result type", contract.name)
+	if result == nil || !types.Identical(types.Unalias(result.Type), types.Typ[contract.resultKind]) {
+		return FormatError("%s has an invalid or missing result type", contract.name)
 	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	resultRegister := currentBPF.Helper.ResultRegister
+	reg := currentBPF.Helper.ResultRegister
 	b.emit(kernelHelperInstruction(contract.helper))
 	if contract.shiftRight != 0 {
-		b.emit(asm.RSh.Imm(resultRegister, contract.shiftRight))
+		b.emit(asm.RSh.Imm(reg, contract.shiftRight))
 	}
-	b.normalize(resultRegister, types.Typ[contract.resultKind])
-	return b.storeIntrinsicCall(call, resultRegister)
+	b.normalize(reg, types.Typ[contract.resultKind])
+	return b.storeIntrinsicCall(call, reg)
 }
 
 func (b *backend) helperScratchSize() int {
@@ -604,6 +599,21 @@ func isProbeReadLayout(typ types.Type, seen map[types.Type]bool) bool {
 	}
 }
 
+func (b *backend) emitHelperReadTupleResult(id ValueID, valOff, errOff int16, elemSize int, prefix string) {
+	failLabel := b.valueLabelIR(id, prefix+"_fail")
+	doneLabel := b.valueLabelIR(id, prefix+"_done")
+	b.emit(
+		asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel),
+		asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
+		asm.Ja.Label(doneLabel),
+	)
+	b.mark(failLabel)
+	b.emitErrnoFromSignedR0(asm.R1, prefix+"_errno")
+	b.emit(asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord))
+	b.zeroMemory(valOff, elemSize)
+	b.mark(doneLabel)
+}
+
 func (b *backend) lowerProbeRead(call *InstructionIR, helper asm.BuiltinFunc) error {
 	if err := validateIntrinsicCall(call, 1, 2); err != nil {
 		return err
@@ -648,18 +658,7 @@ func (b *backend) lowerProbeRead(call *InstructionIR, helper asm.BuiltinFunc) er
 		asm.Mov.Imm(registers[1], int32(elemSize)),
 		kernelHelperInstruction(helper),
 	)
-	failLabel := b.valueLabelIR(call.ID, "probe_fail")
-	doneLabel := b.valueLabelIR(call.ID, "probe_done")
-	b.emit(
-		asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel),
-		asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
-		asm.Ja.Label(doneLabel),
-	)
-	b.mark(failLabel)
-	b.emitErrnoFromSignedR0(asm.R1, "probe_errno")
-	b.emit(asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord))
-	b.zeroMemory(valOff, elemSize)
-	b.mark(doneLabel)
+	b.emitHelperReadTupleResult(call.ID, valOff, errOff, elemSize, "probe")
 	return nil
 }
 
@@ -783,18 +782,7 @@ func (b *backend) lowerCurrentComm(call *InstructionIR) error {
 			kernelHelperInstruction(asm.FnProbeReadKernel),
 		)
 	}
-	failLabel := b.valueLabelIR(call.ID, "comm_fail")
-	doneLabel := b.valueLabelIR(call.ID, "comm_done")
-	b.emit(
-		asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel),
-		asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
-		asm.Ja.Label(doneLabel),
-	)
-	b.mark(failLabel)
-	b.emitErrnoFromSignedR0(asm.R1, "comm_errno")
-	b.emit(asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord))
-	b.zeroMemory(valOff, 16)
-	b.mark(doneLabel)
+	b.emitHelperReadTupleResult(call.ID, valOff, errOff, 16, "comm")
 	return nil
 }
 
@@ -931,18 +919,21 @@ func kernelFieldExistsInfo(call *InstructionIR, packagePath string) (*kernelProj
 	return projection, fieldPath, nil
 }
 
+func isContextMethod(function *ExternalFunc, packagePath, ctx, name string, params, results int) bool {
+	return isIntrinsicExternal(function, packagePath, name) && function.Signature != nil &&
+		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, ctx) &&
+		(params < 0 || function.Signature.Params().Len() == params) &&
+		(results < 0 || function.Signature.Results().Len() == results)
+}
+
 func isSockAddrSetAddrPort(function *ExternalFunc, packagePath string) bool {
-	return function != nil && function.Name == "SetAddrPort" && function.PkgPath == packagePath &&
-		function.Signature != nil && function.Signature.Recv() != nil &&
-		isContextType(function.Signature.Recv().Type(), packagePath, "SockAddr") &&
-		function.Signature.Params().Len() == 1 && isNetipAddrPortType(function.Signature.Params().At(0).Type()) &&
-		function.Signature.Results().Len() == 1 && isErrorType(function.Signature.Results().At(0).Type())
+	return isContextMethod(function, packagePath, "SockAddr", "SetAddrPort", 1, 1) &&
+		isNetipAddrPortType(function.Signature.Params().At(0).Type()) &&
+		isErrorType(function.Signature.Results().At(0).Type())
 }
 
 func isSockOptSetBytes(function *ExternalFunc, packagePath string) bool {
-	if !isIntrinsicExternal(function, packagePath, "SetBytes") || function.Signature == nil ||
-		function.Signature.Recv() == nil || !isContextType(function.Signature.Recv().Type(), packagePath, "SockOpt") ||
-		function.Signature.Params().Len() != 1 || function.Signature.Results().Len() != 1 ||
+	if !isContextMethod(function, packagePath, "SockOpt", "SetBytes", 1, 1) ||
 		!isErrorType(function.Signature.Results().At(0).Type()) {
 		return false
 	}
@@ -951,11 +942,9 @@ func isSockOptSetBytes(function *ExternalFunc, packagePath string) bool {
 }
 
 func isSockOptSetRetVal(function *ExternalFunc, packagePath string) bool {
-	return function != nil && function.Name == "SetRetVal" && function.PkgPath == packagePath &&
-		function.Signature != nil && function.Signature.Recv() != nil &&
-		isContextType(function.Signature.Recv().Type(), packagePath, "SockOpt") &&
-		function.Signature.Params().Len() == 1 && isInteger(function.Signature.Params().At(0).Type()) &&
-		function.Signature.Results().Len() == 1 && isErrorType(function.Signature.Results().At(0).Type())
+	return isContextMethod(function, packagePath, "SockOpt", "SetRetVal", 1, 1) &&
+		isInteger(function.Signature.Params().At(0).Type()) &&
+		isErrorType(function.Signature.Results().At(0).Type())
 }
 
 func isSyncMutex(function *ExternalFunc) bool {
@@ -971,42 +960,38 @@ func isSyncMutex(function *ExternalFunc) bool {
 }
 
 func isCgroupReportCongestion(function *ExternalFunc, packagePath string) bool {
-	return isIntrinsicExternal(function, packagePath, "ReportCongestion") && function.Signature != nil &&
-		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "CgroupSKB") &&
-		function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 0
+	return isContextMethod(function, packagePath, "CgroupSKB", "ReportCongestion", 0, 0)
 }
 
 func isCgroupBypassCap(function *ExternalFunc, packagePath string) bool {
-	return isIntrinsicExternal(function, packagePath, "BypassCap") && function.Signature != nil &&
-		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "SockAddr") &&
-		function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 0
+	return isContextMethod(function, packagePath, "SockAddr", "BypassCap", 0, 0)
 }
 
 func isXDPContextRedirect(function *ExternalFunc, packagePath string) bool {
-	return isIntrinsicExternal(function, packagePath, "Redirect") && function.Signature != nil &&
-		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "XDP") &&
-		function.Signature.Params().Len() == 1 && isNetInterfaceType(function.Signature.Params().At(0).Type()) &&
-		function.Signature.Results().Len() == 1 && isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
+	return isContextMethod(function, packagePath, "XDP", "Redirect", 1, 1) &&
+		isNetInterfaceType(function.Signature.Params().At(0).Type()) &&
+		isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
 }
 
 func isSKContextRedirect(function *ExternalFunc, packagePath string) bool {
-	if !isIntrinsicExternal(function, packagePath, "Redirect") || function.Signature == nil || function.Signature.Recv() == nil {
-		return false
-	}
-	recv := function.Signature.Recv().Type()
-	if !isContextType(recv, packagePath, "SKSKB") && !isContextType(recv, packagePath, "SocketMessage") {
-		return false
-	}
-	return function.Signature.Params().Len() == 2 &&
+	return (isContextMethod(function, packagePath, "SKSKB", "Redirect", 2, 1) ||
+		isContextMethod(function, packagePath, "SocketMessage", "Redirect", 2, 1)) &&
 		isNetConnType(function.Signature.Params().At(0).Type()) &&
 		isBool(function.Signature.Params().At(1).Type()) &&
-		function.Signature.Results().Len() == 1 &&
 		isRURAQType(function.Signature.Results().At(0).Type(), packagePath, "Verdict")
 }
 
 func isFlowWrite(function *ExternalFunc, packagePath string) bool {
-	return isIntrinsicExternal(function, packagePath, "SetFlow") && function.Signature != nil &&
-		function.Signature.Recv() != nil && isContextType(function.Signature.Recv().Type(), packagePath, "FlowDissector")
+	return isContextMethod(function, packagePath, "FlowDissector", "SetFlow", -1, -1)
+}
+
+func (b *backend) emitCopyWords(dst, src asm.Register, dstOff, srcOff, count int16) {
+	for i := range count {
+		b.emit(
+			asm.LoadMem(asm.R0, src, srcOff+i*4, asm.Word),
+			asm.StoreMem(dst, dstOff+i*4, asm.R0, asm.Word),
+		)
+	}
 }
 
 func (b *backend) emitByteSwap16(dst, tmp asm.Register) {
@@ -1160,12 +1145,7 @@ func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
 				asm.Ja.Label(doneLabel),
 			)
 			b.mark(v6Label)
-			for i := int16(0); i < 4; i++ {
-				b.emit(
-					asm.LoadMem(asm.R0, asm.R1, 44+i*4, asm.Word),
-					asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word),
-				)
-			}
+			b.emitCopyWords(asm.R2, asm.R1, 0, 44, 4)
 			b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
 			b.mark(doneLabel)
 		}
@@ -1184,12 +1164,7 @@ func (b *backend) lowerSockAddrContextAddrPort(call *InstructionIR) error {
 			(isContextType(callee.Signature.Recv().Type(), b.packagePath, "sockAddr6") ||
 				isContextType(callee.Signature.Recv().Type(), b.packagePath, "SockAddr") && sockAddrContractIsIPv6(b.contract.ID))
 		if isV6 {
-			for i := int16(0); i < 4; i++ {
-				b.emit(
-					asm.LoadMem(asm.R0, asm.R1, 8+i*4, asm.Word),
-					asm.StoreMem(asm.R2, i*4, asm.R0, asm.Word),
-				)
-			}
+			b.emitCopyWords(asm.R2, asm.R1, 0, 8, 4)
 			b.emit(asm.StoreImm(asm.R2, netipKindOffset, netipKindV6, asm.Byte))
 		} else {
 			b.emit(
@@ -1272,12 +1247,7 @@ func (b *backend) lowerSockAddrSetAddrPort(call *InstructionIR) error {
 	b.emit(asm.JNE.Imm(asm.R0, wantKind, invalid))
 	b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord))
 	if isV6 {
-		for index := int16(0); index < 4; index++ {
-			b.emit(
-				asm.LoadMem(asm.R0, asm.R2, index*4, asm.Word),
-				asm.StoreMem(asm.R1, 8+index*4, asm.R0, asm.Word),
-			)
-		}
+		b.emitCopyWords(asm.R1, asm.R2, 8, 0, 4)
 	} else {
 		b.emit(asm.LoadMem(asm.R0, asm.R2, 0, asm.Word), asm.StoreMem(asm.R1, 4, asm.R0, asm.Word))
 	}
@@ -1321,32 +1291,17 @@ func (b *backend) lowerSockOptSetBytes(call *InstructionIR) error {
 			return err
 		}
 		for off := int64(0); off < copyLen; {
+			n, sz := int64(1), asm.Byte
 			switch {
 			case copyLen-off >= 8:
-				b.emit(
-					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.DWord),
-					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.DWord),
-				)
-				off += 8
+				n, sz = 8, asm.DWord
 			case copyLen-off >= 4:
-				b.emit(
-					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.Word),
-					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.Word),
-				)
-				off += 4
+				n, sz = 4, asm.Word
 			case copyLen-off >= 2:
-				b.emit(
-					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.Half),
-					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.Half),
-				)
-				off += 2
-			default:
-				b.emit(
-					asm.LoadMem(asm.R0, asm.R3, int16(off), asm.Byte),
-					asm.StoreMem(asm.R2, int16(off), asm.R0, asm.Byte),
-				)
-				off++
+				n, sz = 2, asm.Half
 			}
+			b.emit(asm.LoadMem(asm.R0, asm.R3, int16(off), sz), asm.StoreMem(asm.R2, int16(off), asm.R0, sz))
+			off += n
 		}
 	}
 	b.emit(
@@ -1757,57 +1712,20 @@ type KernelCallSpec struct {
 }
 
 // MarshalJSON encodes the declarative registry fields with readable enum
-// names. Lowering-only implementation details are deliberately omitted.
+// names by delegating to mir.KernelCallSpec.
 func (spec KernelCallSpec) MarshalJSON() ([]byte, error) {
-	kind := "helper"
-	if spec.Kind == kernelCallKfunc {
-		kind = "kfunc"
-	}
-	ownership := "none"
-	switch spec.Ownership {
-	case ownershipAcquire:
-		ownership = "acquire"
-	case ownershipRelease:
-		ownership = "release"
-	case ownershipTrustedArg:
-		ownership = "trusted-argument"
-	}
-	var flags []string
-	for _, flag := range []struct {
-		bit  kernelCallFlag
-		name string
-	}{
-		{callSleepable, "sleepable"},
-		{callRCU, "rcu"},
-		{callDestructive, "destructive"},
-		{callNullableReturn, "nullable-return"},
-		{callInvalidatesPacket, "invalidates-packet"},
-		{callArenaArg, "arena-argument"},
-	} {
-		if spec.Flags&flag.bit != 0 {
-			flags = append(flags, flag.name)
-		}
-	}
-	programs := make([]string, 0, len(spec.Programs))
-	for _, program := range spec.Programs {
-		programs = append(programs, program.String())
-	}
-	var helper string
-	if spec.Kind == kernelCallHelper {
-		helper = spec.Helper.String()
-	}
-	return json.Marshal(map[string]any{
-		"goReceiver": spec.GoReceiver,
-		"goName":     spec.GoName,
-		"kind":       kind,
-		"helper":     helper,
-		"btfSymbol":  spec.BTFSymbol,
-		"ownership":  ownership,
-		"resource":   spec.Resource,
-		"releaseBy":  spec.ReleaseBy,
-		"flags":      flags,
-		"programs":   programs,
-	})
+	return mir.KernelCallSpec{
+		GoReceiver: spec.GoReceiver,
+		GoName:     spec.GoName,
+		Kind:       mir.KernelCallKind(spec.Kind),
+		Helper:     spec.Helper,
+		BTFSymbol:  spec.BTFSymbol,
+		Ownership:  mir.ResourceOwnership(spec.Ownership),
+		Resource:   spec.Resource,
+		ReleaseBy:  spec.ReleaseBy,
+		Flags:      mir.KernelCallFlag(spec.Flags),
+		Programs:   spec.Programs,
+	}.MarshalJSON()
 }
 
 // KernelCalls returns the compiler's helper and kfunc registry for generated
@@ -2255,39 +2173,7 @@ func resolveKsockBTFLayout(spec *btf.Spec) (*ksockBTFLayout, error) {
 		}
 		return 0, FormatError("reference kernel BTF struct %s is missing member %q", st.Name, name)
 	}
-	inFamily, err := findOff(sinStruct, "sin_family")
-	if err != nil {
-		return nil, err
-	}
-	inPort, err := findOff(sinStruct, "sin_port")
-	if err != nil {
-		return nil, err
-	}
-	inAddr, err := findOff(sinStruct, "sin_addr")
-	if err != nil {
-		return nil, err
-	}
-	in6Family, err := findOff(sin6Struct, "sin6_family")
-	if err != nil {
-		return nil, err
-	}
-	in6Port, err := findOff(sin6Struct, "sin6_port")
-	if err != nil {
-		return nil, err
-	}
-	in6Flow, err := findOff(sin6Struct, "sin6_flowinfo")
-	if err != nil {
-		return nil, err
-	}
-	in6Addr, err := findOff(sin6Struct, "sin6_addr")
-	if err != nil {
-		return nil, err
-	}
-	in6Scope, err := findOff(sin6Struct, "sin6_scope_id")
-	if err != nil {
-		return nil, err
-	}
-	return &ksockBTFLayout{
+	layout := &ksockBTFLayout{
 		ksockStruct:     ksStruct,
 		optsSize:        optsStruct.Size,
 		optsFamilyOff:   optsOffs["family"],
@@ -2295,15 +2181,28 @@ func resolveKsockBTFLayout(spec *btf.Spec) (*ksockBTFLayout, error) {
 		optsProtocolOff: optsOffs["protocol"],
 		optsReservedOff: optsOffs["reserved"],
 		addrUnionSize:   addrUnion.Size,
-		inFamilyOff:     inFamily,
-		inPortOff:       inPort,
-		inAddrOff:       inAddr,
-		in6FamilyOff:    in6Family,
-		in6PortOff:      in6Port,
-		in6FlowinfoOff:  in6Flow,
-		in6AddrOff:      in6Addr,
-		in6ScopeIDOff:   in6Scope,
-	}, nil
+	}
+	for _, field := range []struct {
+		st   *btf.Struct
+		name string
+		dst  *uint32
+	}{
+		{sinStruct, "sin_family", &layout.inFamilyOff},
+		{sinStruct, "sin_port", &layout.inPortOff},
+		{sinStruct, "sin_addr", &layout.inAddrOff},
+		{sin6Struct, "sin6_family", &layout.in6FamilyOff},
+		{sin6Struct, "sin6_port", &layout.in6PortOff},
+		{sin6Struct, "sin6_flowinfo", &layout.in6FlowinfoOff},
+		{sin6Struct, "sin6_addr", &layout.in6AddrOff},
+		{sin6Struct, "sin6_scope_id", &layout.in6ScopeIDOff},
+	} {
+		off, err := findOff(field.st, field.name)
+		if err != nil {
+			return nil, err
+		}
+		*field.dst = off
+	}
+	return layout, nil
 }
 
 func validateKfuncBTFPrototype(symbol string, spec *btf.Spec) (*btf.Func, error) {
@@ -2441,32 +2340,16 @@ func resolveFileReaderBTFLayout(spec *btf.Spec) (*fileReaderBTFLayout, error) {
 	return &fileReaderBTFLayout{dynptrSize: dynptrStruct.Size}, nil
 }
 
-// emitIterNumNew emits bpf_iter_num_new(&slot, start, end) with start in R2
-// and end in R3 already loaded by the caller.
-func (b *backend) emitIterNumNew(slotOff int16) {
-	b.emit(
-		asm.Mov.Reg(asm.R1, asm.R10),
-		asm.Add.Imm(asm.R1, int32(slotOff)),
-		kfuncCall(bpfIterNumNewKfunc),
-	)
+func (b *backend) emitSlotKfuncCall(slotOff int16, kfunc string) {
+	b.emit(asm.Mov.Reg(asm.R1, asm.R10), asm.Add.Imm(asm.R1, int32(slotOff)), kfuncCall(kfunc))
 }
 
-// emitIterNumNext emits bpf_iter_num_next(&slot), returning a nullable *int in R0.
-func (b *backend) emitIterNumNext(slotOff int16) {
-	b.emit(
-		asm.Mov.Reg(asm.R1, asm.R10),
-		asm.Add.Imm(asm.R1, int32(slotOff)),
-		kfuncCall(bpfIterNumNextKfunc),
-	)
-}
+func (b *backend) emitIterNumNew(slotOff int16) { b.emitSlotKfuncCall(slotOff, bpfIterNumNewKfunc) }
 
-// emitIterNumDestroy emits bpf_iter_num_destroy(&slot).
+func (b *backend) emitIterNumNext(slotOff int16) { b.emitSlotKfuncCall(slotOff, bpfIterNumNextKfunc) }
+
 func (b *backend) emitIterNumDestroy(slotOff int16) {
-	b.emit(
-		asm.Mov.Reg(asm.R1, asm.R10),
-		asm.Add.Imm(asm.R1, int32(slotOff)),
-		kfuncCall(bpfIterNumDestroyKfunc),
-	)
+	b.emitSlotKfuncCall(slotOff, bpfIterNumDestroyKfunc)
 }
 
 // IterNumKfuncBTFTypes returns the extern BTF declarations for struct
@@ -3502,16 +3385,23 @@ func (b *backend) lowerGoMapUpdateIR(update *InstructionIR, scratch goMapScratch
 			return err
 		}
 		b.emit(asm.LoadMem(asm.R2, asm.R1, 0, asm.Byte), asm.JNE.Imm(asm.R2, 0, next))
-		if err := b.storeGoMapKeyEntry(instance, scratch.key, asm.R1); err != nil {
+		if err := b.emitStoreNewGoMapEntry(instance, scratch, done); err != nil {
 			return err
 		}
-		if err := b.storeGoMapValue(scratch, instance, asm.R1); err != nil {
-			return err
-		}
-		b.emit(asm.StoreImm(asm.R1, 0, 1, asm.Byte), asm.Ja.Label(done))
 		b.mark(next)
 	}
 	b.mark(done)
+	return nil
+}
+
+func (b *backend) emitStoreNewGoMapEntry(instance *goMapInstance, scratch goMapScratch, done string) error {
+	if err := b.storeGoMapKeyEntry(instance, scratch.key, asm.R1); err != nil {
+		return err
+	}
+	if err := b.storeGoMapValue(scratch, instance, asm.R1); err != nil {
+		return err
+	}
+	b.emit(asm.StoreImm(asm.R1, 0, 1, asm.Byte), asm.Ja.Label(done))
 	return nil
 }
 
@@ -3527,13 +3417,9 @@ func (b *backend) lowerGoMapDirectIndexUpdate(instance *goMapInstance, scratch g
 		if err := b.loadGoMapEntryBase(instance, index, asm.R1); err != nil {
 			return err
 		}
-		if err := b.storeGoMapKeyEntry(instance, scratch.key, asm.R1); err != nil {
+		if err := b.emitStoreNewGoMapEntry(instance, scratch, done); err != nil {
 			return err
 		}
-		if err := b.storeGoMapValue(scratch, instance, asm.R1); err != nil {
-			return err
-		}
-		b.emit(asm.StoreImm(asm.R1, 0, 1, asm.Byte), asm.Ja.Label(done))
 		b.mark(next)
 	}
 	b.mark(done)
@@ -3722,21 +3608,44 @@ func goMapLookupResults(lookup *InstructionIR) (valueResult, okResult ValueID) {
 	return valueResult, okResult
 }
 
+func (b *backend) zeroGoMapLookupResults(valueResult, okResult ValueID) error {
+	b.emit(asm.Mov.Imm(asm.R0, 0))
+	if valueResult != NoValue {
+		if err := b.storeIR(valueResult, asm.R0); err != nil {
+			return err
+		}
+	}
+	if okResult != NoValue {
+		return b.storeIR(okResult, asm.R0)
+	}
+	return nil
+}
+
+func (b *backend) scanGoMapEntries(id ValueID, instance *goMapInstance, scratchKey int16, prefix string, onMatch func() error) error {
+	done := goMapValueLabelIR(b, id, prefix+"_done")
+	for index := 0; index < instance.capacity; index++ {
+		next := goMapValueLabelIR(b, id, fmt.Sprintf("%s_next_%d", prefix, index))
+		if err := b.loadGoMapEntryBase(instance, index, asm.R1); err != nil {
+			return err
+		}
+		b.emit(asm.LoadMem(asm.R2, asm.R1, 0, asm.Byte), asm.JEq.Imm(asm.R2, 0, next))
+		if err := b.branchOnGoMapKeyMismatch(instance, asm.R1, scratchKey, next); err != nil {
+			return err
+		}
+		if err := onMatch(); err != nil {
+			return err
+		}
+		b.emit(asm.Ja.Label(done))
+		b.mark(next)
+	}
+	b.mark(done)
+	return nil
+}
+
 func (b *backend) lowerGoMapLookupIR(lookup *InstructionIR, scratch goMapScratch) error {
+	valueResult, okResult := goMapLookupResults(lookup)
 	if b.goMaps.nilLookupsIR[lookup] {
-		valueResult, okResult := goMapLookupResults(lookup)
-		b.emit(asm.Mov.Imm(asm.R0, 0))
-		if valueResult != NoValue {
-			if err := b.storeIR(valueResult, asm.R0); err != nil {
-				return err
-			}
-		}
-		if okResult != NoValue {
-			if err := b.storeIR(okResult, asm.R0); err != nil {
-				return err
-			}
-		}
-		return nil
+		return b.zeroGoMapLookupResults(valueResult, okResult)
 	}
 	instance, ok := b.goMaps.instanceForIR(lookup)
 	if !ok || lookup == nil || len(lookup.Args) != 2 {
@@ -3745,29 +3654,10 @@ func (b *backend) lowerGoMapLookupIR(lookup *InstructionIR, scratch goMapScratch
 	if err := b.storeGoMapKeyScratchIR(goMapFunctionOf(lookup), lookup.Args[1], instance, scratch.key); err != nil {
 		return err
 	}
-
-	valueResult, okResult := goMapLookupResults(lookup)
-	b.emit(asm.Mov.Imm(asm.R0, 0))
-	if valueResult != NoValue {
-		if err := b.storeIR(valueResult, asm.R0); err != nil {
-			return err
-		}
+	if err := b.zeroGoMapLookupResults(valueResult, okResult); err != nil {
+		return err
 	}
-	if okResult != NoValue {
-		if err := b.storeIR(okResult, asm.R0); err != nil {
-			return err
-		}
-	}
-	done := goMapValueLabelIR(b, lookup.ID, "go_map_lookup_done")
-	for index := 0; index < instance.capacity; index++ {
-		next := goMapValueLabelIR(b, lookup.ID, fmt.Sprintf("go_map_lookup_next_%d", index))
-		if err := b.loadGoMapEntryBase(instance, index, asm.R1); err != nil {
-			return err
-		}
-		b.emit(asm.LoadMem(asm.R2, asm.R1, 0, asm.Byte), asm.JEq.Imm(asm.R2, 0, next))
-		if err := b.branchOnGoMapKeyMismatch(instance, asm.R1, scratch.key, next); err != nil {
-			return err
-		}
+	return b.scanGoMapEntries(lookup.ID, instance, scratch.key, "go_map_lookup", func() error {
 		b.emit(asm.LoadMem(asm.R0, asm.R1, int16(instance.valueOffset), asmSize(instance.valueSize)))
 		b.normalize(asm.R0, instance.valueType)
 		if valueResult != NoValue {
@@ -3777,15 +3667,10 @@ func (b *backend) lowerGoMapLookupIR(lookup *InstructionIR, scratch goMapScratch
 		}
 		if okResult != NoValue {
 			b.emit(asm.Mov.Imm(asm.R0, 1))
-			if err := b.storeIR(okResult, asm.R0); err != nil {
-				return err
-			}
+			return b.storeIR(okResult, asm.R0)
 		}
-		b.emit(asm.Ja.Label(done))
-		b.mark(next)
-	}
-	b.mark(done)
-	return nil
+		return nil
+	})
 }
 
 func (b *backend) lowerGoMapCallIR(call *InstructionIR, builtin string, scratch goMapScratch) error {
@@ -3796,15 +3681,12 @@ func (b *backend) lowerGoMapCallIR(call *InstructionIR, builtin string, scratch 
 		switch builtin {
 		case "len":
 			b.emit(asm.Mov.Imm(asm.R0, 0))
-			if err := b.storeIR(call.ID, asm.R0); err != nil {
-				return err
-			}
+			return b.storeIR(call.ID, asm.R0)
 		case "clear", "delete":
-			// Go defines clear and delete on a nil map as no-ops.
+			return nil
 		default:
 			return FormatError("built-in %s has no nil-map lowering", builtin)
 		}
-		return nil
 	}
 	instance, ok := b.goMaps.instanceForIR(call)
 	if !ok || call == nil || call.Call == nil {
@@ -3830,21 +3712,10 @@ func (b *backend) lowerGoMapCallIR(call *InstructionIR, builtin string, scratch 
 		if err := b.storeGoMapKeyScratchIR(goMapFunctionOf(call), args[1], instance, scratch.key); err != nil {
 			return err
 		}
-		done := goMapValueLabelIR(b, call.ID, "go_map_delete_done")
-		for index := 0; index < instance.capacity; index++ {
-			next := goMapValueLabelIR(b, call.ID, fmt.Sprintf("go_map_delete_next_%d", index))
-			if err := b.loadGoMapEntryBase(instance, index, asm.R1); err != nil {
-				return err
-			}
-			b.emit(asm.LoadMem(asm.R2, asm.R1, 0, asm.Byte), asm.JEq.Imm(asm.R2, 0, next))
-			if err := b.branchOnGoMapKeyMismatch(instance, asm.R1, scratch.key, next); err != nil {
-				return err
-			}
-			b.emit(asm.StoreImm(asm.R1, 0, 0, asm.Byte), asm.Ja.Label(done))
-			b.mark(next)
-		}
-		b.mark(done)
-		return nil
+		return b.scanGoMapEntries(call.ID, instance, scratch.key, "go_map_delete", func() error {
+			b.emit(asm.StoreImm(asm.R1, 0, 0, asm.Byte))
+			return nil
+		})
 	case "len":
 		b.emit(asm.Mov.Imm(asm.R0, 0))
 		for index := 0; index < instance.capacity; index++ {
@@ -3994,21 +3865,9 @@ func (b *backend) lowerMapCallIR(call *InstructionIR, scratch mapCallScratch) er
 		if !validMapRedirectFallbackIR(b.irFunction, args[2]) {
 			return FormatError("Redirect fallback must be one of Aborted, Drop, Pass, or Tx")
 		}
-		registers, err := currentBPF.Helper.Arguments(3)
-		if err != nil {
+		if err := b.emitXDPRedirectMap(resource, args[1], args[2]); err != nil {
 			return err
 		}
-		if err := b.loadIR(args[1], registers[1]); err != nil {
-			return err
-		}
-		b.normalize(registers[1], types.Typ[types.Uint32])
-		fallbackVal := b.irValue(args[2])
-		if err := b.loadIR(args[2], registers[2]); err != nil {
-			return err
-		}
-		b.emitVerdictABITranslation(registers[2], fallbackVal)
-		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), kernelHelperInstruction(asm.FnRedirectMap))
-		b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
 		b.abiVerdictValues[call.ID] = true
 		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 	case mapOpPush, mapOpPop, mapOpPeek:
@@ -4084,6 +3943,70 @@ func (b *backend) mapCallUsesEntryContextIR(call *InstructionIR, argument int, c
 	return value != nil && value.ID == b.irFunction.Params[0] && isContextType(value.Type, b.packagePath, context)
 }
 
+func (b *backend) emitMapStackHelper(mapName string, stackOff int16, helper asm.BuiltinFunc, zeroFlags bool) error {
+	argCount := 2
+	if zeroFlags {
+		argCount = 3
+	}
+	registers, err := currentBPF.Helper.Arguments(argCount)
+	if err != nil {
+		return err
+	}
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(mapName), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(stackOff)))
+	if zeroFlags {
+		b.emit(asm.Mov.Imm(registers[2], 0))
+	}
+	b.emit(kernelHelperInstruction(helper))
+	return nil
+}
+
+func (b *backend) emitXDPRedirectMap(r mapResource, key, fallback ValueID) error {
+	registers, err := currentBPF.Helper.Arguments(3)
+	if err != nil {
+		return err
+	}
+	if err := b.loadIR(key, registers[1]); err != nil {
+		return err
+	}
+	b.normalize(registers[1], types.Typ[types.Uint32])
+	fallbackVal := b.irValue(fallback)
+	if err := b.loadIR(fallback, registers[2]); err != nil {
+		return err
+	}
+	b.emitVerdictABITranslation(registers[2], fallbackVal)
+	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(r.Name), kernelHelperInstruction(asm.FnRedirectMap))
+	b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
+	return nil
+}
+
+func (b *backend) emitSockRedirectHelper(r mapResource, key, ingress ValueID, helper asm.BuiltinFunc, scratchKey int16) error {
+	registers, err := currentBPF.Helper.Arguments(4)
+	if err != nil {
+		return err
+	}
+	if r.Kind == ebpf.SockHash {
+		if err := b.materializeMapOperandIR(key, r.KeyType, scratchKey); err != nil {
+			return err
+		}
+		b.emit(asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratchKey)))
+	} else {
+		if err := b.loadIR(key, registers[2]); err != nil {
+			return err
+		}
+		b.normalize(registers[2], types.Typ[types.Uint32])
+	}
+	if err := b.loadIR(ingress, registers[3]); err != nil {
+		return err
+	}
+	b.normalize(registers[3], types.Typ[types.Bool])
+	b.emit(
+		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMapPtr(registers[1], 0).WithReference(r.Name),
+		kernelHelperInstruction(helper),
+	)
+	return nil
+}
+
 func (b *backend) lowerSimpleMapCallIR(call *InstructionIR, resource mapResource, op mapOperationContract, scratch mapCallScratch) error {
 	want := 2
 	if op.Op == mapOpUpdate {
@@ -4108,33 +4031,34 @@ func (b *backend) lowerSimpleMapCallIR(call *InstructionIR, resource mapResource
 	if err := b.materializeMapCallOperandIR(call, 1, resource.KeyType, scratch.key); err != nil {
 		return err
 	}
-	// Materialization may use caller-saved registers, including helper args.
-	// Finish all stack operands before loading R1/R2.
 	if op.Op == mapOpUpdate {
 		if err := b.materializeMapCallOperandIR(call, 2, resource.ValueType, scratch.value); err != nil {
 			return err
 		}
-	}
-	registers, err := currentBPF.Helper.Arguments(2)
-	if err != nil {
-		return err
-	}
-	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.key)))
-	switch op.Op {
-	case mapOpLookup:
-		b.emit(kernelHelperInstruction(asm.FnMapLookupElem))
-		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
-	case mapOpDelete:
-		b.emit(kernelHelperInstruction(asm.FnMapDeleteElem))
-		b.emitHelperSuccess(call, "delete")
-		return nil
-	case mapOpUpdate:
 		registers, err := currentBPF.Helper.Arguments(4)
 		if err != nil {
 			return err
 		}
-		b.emit(asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.value)), asm.Mov.Imm(registers[3], 0), kernelHelperInstruction(asm.FnMapUpdateElem))
+		b.emit(
+			asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name),
+			asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.key)),
+			asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.value)),
+			asm.Mov.Imm(registers[3], 0), kernelHelperInstruction(asm.FnMapUpdateElem),
+		)
 		b.emitHelperSuccess(call, "update")
+		return nil
+	}
+	switch op.Op {
+	case mapOpLookup:
+		if err := b.emitMapStackHelper(resource.Name, scratch.key, asm.FnMapLookupElem, false); err != nil {
+			return err
+		}
+		return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
+	case mapOpDelete:
+		if err := b.emitMapStackHelper(resource.Name, scratch.key, asm.FnMapDeleteElem, false); err != nil {
+			return err
+		}
+		b.emitHelperSuccess(call, "delete")
 		return nil
 	default:
 		return FormatError("map operation is not supported")
@@ -4153,11 +4077,9 @@ func (b *backend) lowerQueueStackOpIR(call *InstructionIR, resource mapResource,
 		if err := b.materializeMapCallOperandIR(call, 1, resource.ValueType, scratch.value); err != nil {
 			return err
 		}
-		registers, err := currentBPF.Helper.Arguments(3)
-		if err != nil {
+		if err := b.emitMapStackHelper(resource.Name, scratch.value, asm.FnMapPushElem, true); err != nil {
 			return err
 		}
-		b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.value)), asm.Mov.Imm(registers[2], 0), kernelHelperInstruction(asm.FnMapPushElem))
 		return b.storeHelperErrorIR(call)
 	}
 	signature, _, err := mapCallArgumentsIR(call, 1)
@@ -4172,11 +4094,9 @@ func (b *backend) lowerQueueStackOpIR(call *InstructionIR, resource mapResource,
 		return err
 	}
 	b.zeroMemory(valueOffset, resource.ValueSize)
-	registers, err := currentBPF.Helper.Arguments(2)
-	if err != nil {
+	if err := b.emitMapStackHelper(resource.Name, valueOffset, op.Helper, false); err != nil {
 		return err
 	}
-	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(valueOffset)), kernelHelperInstruction(op.Helper))
 	failLabel, doneLabel := b.valueLabelIR(call.ID, "pop_fail"), b.valueLabelIR(call.ID, "pop_done")
 	b.emit(asm.JNE.Imm(currentBPF.Helper.ResultRegister, 0, failLabel), asm.StoreImm(asm.R10, okOffset, 1, asm.DWord), asm.Ja.Label(doneLabel))
 	b.mark(failLabel)
@@ -4197,20 +4117,15 @@ func (b *backend) lowerBloomOpIR(call *InstructionIR, resource mapResource, op m
 	if err := b.materializeMapCallOperandIR(call, 1, resource.ValueType, scratch.value); err != nil {
 		return err
 	}
-	argCount := 2
 	if op.Op == mapOpBloomInsert {
-		argCount = 3
-	}
-	registers, err := currentBPF.Helper.Arguments(argCount)
-	if err != nil {
-		return err
-	}
-	b.emit(asm.LoadMapPtr(registers[0], 0).WithReference(resource.Name), asm.Mov.Reg(registers[1], asm.R10), asm.Add.Imm(registers[1], int32(scratch.value)))
-	if op.Op == mapOpBloomInsert {
-		b.emit(asm.Mov.Imm(registers[2], 0), kernelHelperInstruction(asm.FnMapPushElem))
+		if err := b.emitMapStackHelper(resource.Name, scratch.value, asm.FnMapPushElem, true); err != nil {
+			return err
+		}
 		return b.storeHelperErrorIR(call)
 	}
-	b.emit(kernelHelperInstruction(asm.FnMapPeekElem))
+	if err := b.emitMapStackHelper(resource.Name, scratch.value, asm.FnMapPeekElem, false); err != nil {
+		return err
+	}
 	b.emitHelperSuccess(call, "bloom_contains")
 	return nil
 }
@@ -4265,40 +4180,18 @@ func (b *backend) lowerSockRedirectIR(call *InstructionIR, resource mapResource,
 	if err != nil || signature.Results().Len() != 1 || !isRURAQType(call.Type, b.packagePath, "SKAction") {
 		return FormatError("socket map Redirect has an invalid signature")
 	}
-	context := "SKSKB"
-	programType := ebpf.SkSKB
+	context, programType := "SKSKB", ebpf.SkSKB
 	if op.Op == mapOpSockRedirectMsg {
 		context, programType = "SocketMessage", ebpf.SkMsg
 	}
 	if !b.entry || b.contract.Kind != programType || (programType == ebpf.SkSKB && b.contract.AttachType != ebpf.AttachSkSKBStreamVerdict) || !b.mapCallUsesEntryContextIR(call, 1, context) {
 		return FormatError("socket map Redirect requires its matching entry context")
 	}
-	registers, err := currentBPF.Helper.Arguments(4)
-	if err != nil {
-		return err
-	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
-	if resource.Kind == ebpf.SockHash {
-		if err := b.materializeMapCallOperandIR(call, 2, resource.KeyType, scratch.key); err != nil {
-			return err
-		}
-		if err := b.loadIR(args[3], registers[3]); err != nil {
-			return err
-		}
-		b.normalize(registers[3], types.Typ[types.Bool])
-		b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name), asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(scratch.key)), kernelHelperInstruction(op.Helper))
-	} else {
-		if err := b.loadIR(args[2], registers[2]); err != nil {
-			return err
-		}
-		b.normalize(registers[2], types.Typ[types.Uint32])
-		if err := b.loadIR(args[3], registers[3]); err != nil {
-			return err
-		}
-		b.normalize(registers[3], types.Typ[types.Bool])
-		b.emit(asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord), asm.LoadMapPtr(registers[1], 0).WithReference(resource.Name), kernelHelperInstruction(op.Helper))
+	if err := b.emitSockRedirectHelper(resource, args[2], args[3], op.Helper, scratch.key); err != nil {
+		return err
 	}
 	b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Int32])
 	return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
@@ -4828,17 +4721,13 @@ func (b *backend) lowerOuterLookupIR(instruction *InstructionIR, resource mapRes
 	if err := b.materializeMapOperandIR(key, resource.KeyType, b.resourceScratch.key); err != nil {
 		return err
 	}
-	offset, hasPointer := b.tuplePtrSlotsIR[instruction]
-	if hasPointer {
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Reg(asm.R2, asm.R10),
-			asm.Add.Imm(asm.R2, int32(b.resourceScratch.key)), kernelHelperInstruction(asm.FnMapLookupElem),
-			asm.StoreMem(asm.R10, offset, asm.R0, asm.DWord))
-	} else {
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Reg(asm.R2, asm.R10),
-			asm.Add.Imm(asm.R2, int32(b.resourceScratch.key)), kernelHelperInstruction(asm.FnMapLookupElem))
-		if err := b.storeValueIR(instruction.ID, asm.R0); err != nil {
-			return err
-		}
+	if err := b.emitMapStackHelper(resource.Name, b.resourceScratch.key, asm.FnMapLookupElem, false); err != nil {
+		return err
+	}
+	if offset, hasPointer := b.tuplePtrSlotsIR[instruction]; hasPointer {
+		b.emit(asm.StoreMem(asm.R10, offset, asm.R0, asm.DWord))
+	} else if err := b.storeValueIR(instruction.ID, asm.R0); err != nil {
+		return err
 	}
 	_, present := resourceExtractsIR(instruction.Block.Function, instruction)
 	if present == NoValue {
@@ -4958,18 +4847,7 @@ func (b *backend) lowerNativeStackPushIR(_ *InstructionIR, r mapResource, push s
 	if err := b.materializeMapOperandIR(push.Value, r.ValueType, s.value); err != nil {
 		return err
 	}
-	registers, err := currentBPF.Helper.Arguments(3)
-	if err != nil {
-		return err
-	}
-	b.emit(
-		asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
-		asm.Mov.Reg(registers[1], asm.R10),
-		asm.Add.Imm(registers[1], int32(s.value)),
-		asm.Mov.Imm(registers[2], 0),
-		kernelHelperInstruction(asm.FnMapPushElem),
-	)
-	return nil
+	return b.emitMapStackHelper(r.Name, s.value, asm.FnMapPushElem, true)
 }
 
 func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResource, plan stackPopPeekPlan) error {
@@ -4985,19 +4863,14 @@ func (b *backend) lowerNativeStackPopPeekIfIR(ifInst *InstructionIR, r mapResour
 		}
 		b.stackPopSlots[ifInst] = slot
 	}
-	registers, err := currentBPF.Helper.Arguments(2)
-	if err != nil {
-		return err
-	}
 	helper := asm.FnMapPeekElem
 	if plan.IsPop {
 		helper = asm.FnMapPopElem
 	}
+	if err := b.emitMapStackHelper(r.Name, slot, helper, false); err != nil {
+		return err
+	}
 	b.emit(
-		asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
-		asm.Mov.Reg(registers[1], asm.R10),
-		asm.Add.Imm(registers[1], int32(slot)),
-		kernelHelperInstruction(helper),
 		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[0])),
 		asm.Ja.Label(b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])),
 	)
@@ -5035,36 +4908,18 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 		if !b.entry || b.contract.Kind != ebpf.XDP {
 			return FormatError("XDP.Redirect requires an XDP entry contract")
 		}
-		registers, err := currentBPF.Helper.Arguments(3)
-		if err != nil {
+		if err := b.emitXDPRedirectMap(r, plan.Key, plan.Fallback); err != nil {
 			return err
 		}
-		if err := b.loadIR(plan.Key, registers[1]); err != nil {
-			return err
-		}
-		b.normalize(registers[1], types.Typ[types.Uint32])
-		fallbackVal := b.irValue(plan.Fallback)
-		if err := b.loadIR(plan.Fallback, registers[2]); err != nil {
-			return err
-		}
-		b.emitVerdictABITranslation(registers[2], fallbackVal)
-		b.emit(
-			asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
-			kernelHelperInstruction(asm.FnRedirectMap),
-		)
-		b.normalize(currentBPF.Helper.ResultRegister, types.Typ[types.Uint32])
 		b.emit(asm.Return())
 		return nil
 	}
-	// SockMap / SockHash redirect for SKSKB or SocketMessage.
-	wantKind := ebpf.SkSKB
-	helper := asm.FnSkRedirectMap
+	wantKind, helper := ebpf.SkSKB, asm.FnSkRedirectMap
 	if r.Kind == ebpf.SockHash {
 		helper = asm.FnSkRedirectHash
 	}
 	if plan.IsMsg {
-		wantKind = ebpf.SkMsg
-		helper = asm.FnMsgRedirectMap
+		wantKind, helper = ebpf.SkMsg, asm.FnMsgRedirectMap
 		if r.Kind == ebpf.SockHash {
 			helper = asm.FnMsgRedirectHash
 		}
@@ -5072,39 +4927,13 @@ func (b *backend) lowerFusedRedirectIR(ifInst *InstructionIR, r mapResource, pla
 	if !b.entry || b.contract.Kind != wantKind || b.contextSlot == 0 {
 		return FormatError("socket Redirect requires the matching SKSKB or SocketMessage entry contract")
 	}
-	registers, err := currentBPF.Helper.Arguments(4)
-	if err != nil {
+	if err := b.emitSockRedirectHelper(r, plan.Key, plan.Ingress, helper, b.resourceScratch.key); err != nil {
 		return err
 	}
-	if r.Kind == ebpf.SockHash {
-		s := b.resourceScratch
-		if err := b.materializeMapOperandIR(plan.Key, r.KeyType, s.key); err != nil {
-			return err
-		}
-		b.emit(asm.Mov.Reg(registers[2], asm.R10), asm.Add.Imm(registers[2], int32(s.key)))
-	} else {
-		if err := b.loadIR(plan.Key, registers[2]); err != nil {
-			return err
-		}
-		b.normalize(registers[2], types.Typ[types.Uint32])
+	if !plan.FalseDrop {
+		b.emit(asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])))
 	}
-	if err := b.loadIR(plan.Ingress, registers[3]); err != nil {
-		return err
-	}
-	b.normalize(registers[3], types.Typ[types.Bool])
-	b.emit(
-		asm.LoadMem(registers[0], asm.R10, b.contextSlot, asm.DWord),
-		asm.LoadMapPtr(registers[1], 0).WithReference(r.Name),
-		kernelHelperInstruction(helper),
-	)
-	if plan.FalseDrop {
-		b.emit(asm.Return())
-		return nil
-	}
-	b.emit(
-		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, b.edgeTargetIR(ifInst.Block, ifInst.Targets[1])),
-		asm.Return(),
-	)
+	b.emit(asm.Return())
 	return nil
 }
 
@@ -5115,23 +4944,17 @@ func (b *backend) lowerNativeLPMResourceIR(instruction *InstructionIR, r mapReso
 	s := b.resourceScratch
 	var keyID ValueID
 	var helper asm.BuiltinFunc
-	isUpdate := false
-	isDelete := false
+	isUpdate, isDelete := false, false
 	switch instruction.Operation {
 	case IROpLookup:
-		keyID = instruction.Args[1]
-		helper = asm.FnMapLookupElem
+		keyID, helper = instruction.Args[1], asm.FnMapLookupElem
 	case IROpMapUpdate:
-		keyID = instruction.Args[1]
-		helper = asm.FnMapUpdateElem
-		isUpdate = true
+		keyID, helper, isUpdate = instruction.Args[1], asm.FnMapUpdateElem, true
 		if err := b.materializeMapOperandIR(instruction.Args[2], r.ValueType, s.value); err != nil {
 			return err
 		}
 	case IROpCall:
-		keyID = instruction.Call.Args[1]
-		helper = asm.FnMapDeleteElem
-		isDelete = true
+		keyID, helper, isDelete = instruction.Call.Args[1], asm.FnMapDeleteElem, true
 	default:
 		return FormatError("unsupported LPMTrie operation")
 	}
@@ -5145,46 +4968,7 @@ func (b *backend) lowerNativeLPMResourceIR(instruction *InstructionIR, r mapReso
 		return nil
 	}
 	resultID, presentID := resourceExtractsIR(instruction.Block.Function, instruction)
-	b.emit(asm.JEq.Imm(asm.R0, 0, invalid), asm.Mov.Reg(asm.R1, asm.R0))
-	if resultID != NoValue {
-		if isScalar(r.ValueType) {
-			b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(r.ValueType)))
-			b.normalize(asm.R0, r.ValueType)
-			if err := b.storeIR(resultID, asm.R0); err != nil {
-				return err
-			}
-		} else if dst, ok := b.aggregateStorageForIR(resultID); ok {
-			if err := b.copyCanonicalFields(r.ValueType, asm.R1, 0, dst.offset); err != nil {
-				return err
-			}
-		}
-	}
-	if presentID != NoValue {
-		b.emit(asm.Mov.Imm(asm.R0, 1))
-		if err := b.storeIR(presentID, asm.R0); err != nil {
-			return err
-		}
-	}
-	b.emit(asm.Ja.Label(done))
-	b.mark(invalid)
-	if resultID != NoValue {
-		if isScalar(r.ValueType) {
-			b.emit(asm.Mov.Imm(asm.R0, 0))
-			if err := b.storeIR(resultID, asm.R0); err != nil {
-				return err
-			}
-		} else if dst, ok := b.aggregateStorageForIR(resultID); ok {
-			b.zeroMemory(dst.offset, r.ValueSize)
-		}
-	}
-	if presentID != NoValue {
-		b.emit(asm.Mov.Imm(asm.R0, 0))
-		if err := b.storeIR(presentID, asm.R0); err != nil {
-			return err
-		}
-	}
-	b.mark(done)
-	return nil
+	return b.emitMapLookupResultIR(r, resultID, presentID, invalid, done, false)
 }
 
 func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapResource) error {
@@ -5196,45 +4980,20 @@ func (b *backend) lowerNativeBloomResourceIR(instruction *InstructionIR, r mapRe
 		return err
 	}
 	if instruction.Operation == IROpMapUpdate {
-		registers, err := currentBPF.Helper.Arguments(3)
-		if err != nil {
-			return err
-		}
-		b.emit(
-			asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
-			asm.Mov.Reg(registers[1], asm.R10),
-			asm.Add.Imm(registers[1], int32(s.value)),
-			asm.Mov.Imm(registers[2], 0),
-			kernelHelperInstruction(asm.FnMapPushElem),
-		)
-		return nil
+		return b.emitMapStackHelper(r.Name, s.value, asm.FnMapPushElem, true)
 	}
-	registers, err := currentBPF.Helper.Arguments(2)
-	if err != nil {
+	if err := b.emitMapStackHelper(r.Name, s.value, asm.FnMapPeekElem, false); err != nil {
 		return err
 	}
-	b.emit(
-		asm.LoadMapPtr(registers[0], 0).WithReference(r.Name),
-		asm.Mov.Reg(registers[1], asm.R10),
-		asm.Add.Imm(registers[1], int32(s.value)),
-		kernelHelperInstruction(asm.FnMapPeekElem),
-	)
-	present := b.valueLabelIR(instruction.ID, "bloom_hit")
-	done := b.valueLabelIR(instruction.ID, "bloom_done")
-	b.emit(
-		asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, present),
-		asm.Mov.Imm(asm.R0, 0),
-		asm.Ja.Label(done),
-	)
+	present, done := b.valueLabelIR(instruction.ID, "bloom_hit"), b.valueLabelIR(instruction.ID, "bloom_done")
+	b.emit(asm.JEq.Imm(currentBPF.Helper.ResultRegister, 0, present), asm.Mov.Imm(asm.R0, 0), asm.Ja.Label(done))
 	b.mark(present)
 	b.emit(asm.Mov.Imm(asm.R0, 1))
 	b.mark(done)
 	if instruction.CommaOk {
-		_, presentID := resourceExtractsIR(instruction.Block.Function, instruction)
-		if presentID != NoValue {
+		if _, presentID := resourceExtractsIR(instruction.Block.Function, instruction); presentID != NoValue {
 			return b.storeIR(presentID, asm.R0)
 		}
-		return nil
 	}
 	return nil
 }
@@ -5451,10 +5210,70 @@ func syncAtomicOperationExternal(function *ExternalFunc) (atomicOperationName, b
 	return check.SyncAtomicOperationObject(function.Object)
 }
 
+func (b *backend) isArenaValueIR(id ValueID) bool {
+	arena := functionPlanArena(b.functionPlan)
+	if arena == nil || b.irFunction == nil {
+		return false
+	}
+	seen := make(map[ValueID]bool, 4)
+	for cur := id; cur != NoValue && !seen[cur]; {
+		seen[cur] = true
+		for _, alloc := range arena.Allocations {
+			if cur == alloc.ID {
+				return true
+			}
+		}
+		val := b.irFunction.Value(cur)
+		if val == nil || val.Def == nil || len(val.Def.Args) == 0 {
+			return false
+		}
+		switch val.Def.Operation {
+		case IROpFieldAddr, IROpIndexAddr, IROpChangeType, IROpConvert:
+			cur = val.Def.Args[0]
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// emitArenaFetchAtomic emits an Arena address-space cast followed by a Linux 7.4+
+// BPF_FETCH | BPF_{AND,OR,XOR} atomic instruction on an Arena pointer.
+func (b *backend) emitArenaFetchAtomic(op asm.AtomicOp, dst, val asm.Register, width asm.Size, offset int16) error {
+	if b.target == nil || !b.target.HasArenaTags {
+		return FormatError("Arena fetch bitwise atomics require Linux 7.4+ (Target.HasArenaTags)")
+	}
+	switch op {
+	case asm.FetchAnd, asm.FetchOr, asm.FetchXor:
+	default:
+		return FormatError("unsupported Arena fetch atomic op %v", op)
+	}
+	b.emit(arenaAddressSpaceCast(dst), op.Mem(dst, val, width, offset))
+	return nil
+}
+
 func (b *backend) lowerAtomicCall(call *InstructionIR) error {
 	plan, err := check.PlanAtomicCallIR(call, b.analysis)
+	arenaTarget := call != nil && call.Call != nil && len(call.Call.Args) > 0 && b.isArenaValueIR(call.Call.Args[0])
 	if err != nil {
-		return err
+		if !arenaTarget {
+			return err
+		}
+		callee := check.AtomicCallObject(call.Call)
+		op, ok := check.SyncAtomicOperationObject(callee)
+		if !ok || (op != atomicAnd && op != atomicOr) || len(call.Call.Args) < 2 {
+			return err
+		}
+		addr := b.irFunction.Value(call.Call.Args[0])
+		storageType, valueType, delta, serr := check.AtomicStorageIR(callee, addr.Type, b.sizes)
+		if serr != nil {
+			return serr
+		}
+		plan = check.AtomicCallPlan{
+			Operation: op, Address: addr.ID, AddressDelta: delta,
+			StorageType: storageType, ValueType: valueType,
+			Arguments: []ValueID{call.Call.Args[1]}, Width: int(b.sizes.Sizeof(storageType)), Shared: true,
+		}
 	}
 	spec, ok := atomicOpTable[plan.Operation]
 	if !ok {
@@ -5488,17 +5307,32 @@ func (b *backend) lowerAtomicCall(call *InstructionIR) error {
 		b.emit(asm.LoadMem(reg, asm.R1, 0, width))
 		b.normalize(reg, plan.StorageType)
 	}
+	if arenaTarget && (plan.Operation == atomicAnd || plan.Operation == atomicOr) {
+		if err := loadArg(0, asm.R2); err != nil {
+			return err
+		}
+		if err := b.emitArenaFetchAtomic(spec.SharedOp, asm.R1, asm.R2, width, 0); err != nil {
+			return err
+		}
+		return storeResult(asm.R2)
+	}
+	storeMem := func(reg asm.Register) {
+		b.normalize(reg, plan.StorageType)
+		b.emit(asm.StoreMem(asm.R1, 0, reg, width))
+	}
+	if plan.Operation == atomicLoad {
+		loadMem(asm.R0)
+		return storeResult(asm.R0)
+	}
+	if plan.Operation == atomicStore {
+		if err := loadArg(0, asm.R2); err != nil {
+			return err
+		}
+		storeMem(asm.R2)
+		return nil
+	}
 	if plan.Shared {
 		switch plan.Operation {
-		case atomicLoad:
-			loadMem(asm.R0)
-			return storeResult(asm.R0)
-		case atomicStore:
-			if err := loadArg(0, asm.R2); err != nil {
-				return err
-			}
-			b.emit(asm.StoreMem(asm.R1, 0, asm.R2, width))
-			return nil
 		case atomicAdd:
 			if err := loadArg(0, asm.R2); err != nil {
 				return err
@@ -5537,20 +5371,7 @@ func (b *backend) lowerAtomicCall(call *InstructionIR) error {
 			return b.storeIR(call.ID, asm.R0)
 		}
 	}
-	storeMem := func(reg asm.Register) {
-		b.normalize(reg, plan.StorageType)
-		b.emit(asm.StoreMem(asm.R1, 0, reg, width))
-	}
 	switch plan.Operation {
-	case atomicLoad:
-		loadMem(asm.R0)
-		return storeResult(asm.R0)
-	case atomicStore:
-		if err := loadArg(0, asm.R2); err != nil {
-			return err
-		}
-		storeMem(asm.R2)
-		return nil
 	case atomicAdd, atomicAnd, atomicOr:
 		loadMem(asm.R0)
 		resReg := asm.R0

@@ -581,3 +581,109 @@ func TestSanitizeBTFIdentifier(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildArenaTypeBTFAndNullableProjection(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filepath.Join("testdata", "arena_types.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse arena.go: %v", err)
+	}
+	pkg, err := (&types.Config{}).Check("example.com/arena_test", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck arena.go: %v", err)
+	}
+	sizes := types.SizesFor("gc", "amd64")
+
+	nodeTyp, err := BuildArenaTypeBTF(pkg.Scope().Lookup("Node").Type(), "ruraq.dev", sizes)
+	if err != nil {
+		t.Fatalf("BuildArenaTypeBTF(Node): %v", err)
+	}
+	nodeSt, ok := nodeTyp.(*btf.Struct)
+	if !ok || nodeSt.Name != "Node" || len(nodeSt.Members) != 2 {
+		t.Fatalf("Node BTF = %#v, want struct Node with 2 members", nodeTyp)
+	}
+	nextPtr, ok := nodeSt.Members[1].Type.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("Node.Next type = %T, want *btf.Pointer", nodeSt.Members[1].Type)
+	}
+	arenaTag, ok := nextPtr.Target.(*btf.TypeTag)
+	if !ok || arenaTag.Value != "arena" {
+		t.Fatalf("Node.Next target = %#v, want btf.TypeTag{Value: \"arena\"}", nextPtr.Target)
+	}
+	if arenaTag.Type != nodeSt {
+		t.Fatalf("Node.Next arena tag target = %#v, want recursive pointer to Node struct", arenaTag.Type)
+	}
+
+	treeTyp, err := BuildArenaTypeBTF(pkg.Scope().Lookup("Tree").Type(), "ruraq.dev", sizes)
+	if err != nil {
+		t.Fatalf("BuildArenaTypeBTF(Tree): %v", err)
+	}
+	treeSt, ok := treeTyp.(*btf.Struct)
+	if !ok || treeSt.Name != "Tree" || len(treeSt.Members) != 3 {
+		t.Fatalf("Tree BTF = %#v, want struct Tree with 3 members", treeTyp)
+	}
+	for _, idx := range []int{1, 2} {
+		ptr, ok := treeSt.Members[idx].Type.(*btf.Pointer)
+		if !ok {
+			t.Fatalf("Tree.%s type = %T, want *btf.Pointer", treeSt.Members[idx].Name, treeSt.Members[idx].Type)
+		}
+		tag, ok := ptr.Target.(*btf.TypeTag)
+		if !ok || tag.Value != "arena" || tag.Type != treeSt {
+			t.Fatalf("Tree.%s target = %#v, want arena tag pointing to Tree", treeSt.Members[idx].Name, ptr.Target)
+		}
+	}
+
+	// Verify round-trip encoding through BuildBTFObjectSections.
+	fn := Function{
+		Name:         "entry",
+		Section:      "xdp",
+		Instructions: asm.Instructions{asm.Return()},
+		Source:       SourceLocation{FileName: "arena.go", Line: "func entry()", LineCol: 1 << 10},
+	}
+	btfData, _, _, err := BuildBTFObjectSections([]Function{fn}, nil, []btf.Type{nodeSt, treeSt}, nil, nil, binary.LittleEndian, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("BuildBTFObjectSections(arena types): %v", err)
+	}
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(btfData))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var decodedNode *btf.Struct
+	if err := spec.TypeByName("Node", &decodedNode); err != nil {
+		t.Fatalf("missing Node in encoded BTF: %v", err)
+	}
+	decodedPtr, ok := decodedNode.Members[1].Type.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("decoded Node.Next = %T, want *btf.Pointer", decodedNode.Members[1].Type)
+	}
+	if decodedTag, ok := decodedPtr.Target.(*btf.TypeTag); !ok || decodedTag.Value != "arena" {
+		t.Fatalf("decoded Node.Next target = %#v, want arena TypeTag", decodedPtr.Target)
+	}
+
+	// Verify TagNullableProjectionPointers wraps pointer fields with "nullable" and is idempotent.
+	u32 := btfInt("u32", 4, 0)
+	proj := &KernelProjection{
+		GoName: "ProjTask",
+		Root: kpS("task_struct", 16,
+			kpM("pid", 0, u32),
+			kpM("mm", 64, btfPtr(&btf.Struct{Name: "mm_struct"})),
+		),
+		FieldTypes: map[string]btf.Type{
+			"PID": u32,
+			"MM":  btfPtr(&btf.Struct{Name: "mm_struct"}),
+		},
+	}
+	TagNullableProjectionPointers(proj)
+	TagNullableProjectionPointers(proj)
+	mmPtr, ok := proj.Root.Members[1].Type.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("proj mm member = %T, want *btf.Pointer", proj.Root.Members[1].Type)
+	}
+	nullTag, ok := mmPtr.Target.(*btf.TypeTag)
+	if !ok || nullTag.Value != "nullable" {
+		t.Fatalf("proj mm target = %#v, want nullable TypeTag", mmPtr.Target)
+	}
+	if _, nested := nullTag.Type.(*btf.TypeTag); nested {
+		t.Fatalf("TagNullableProjectionPointers was not idempotent: %#v", nullTag)
+	}
+}
