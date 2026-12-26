@@ -2663,7 +2663,7 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 						} else if goMapUpdateUsesCurrentRangeKeyIR(instruction, instance, result, source) {
 							repeats, bounded = 0, true
 						} else {
-							repeats, bounded = goMapStaticRepeatCountIR(function, instruction.Position, source)
+							repeats, bounded = goMapStaticRepeatCountIR(function, block)
 						}
 						if !bounded {
 							return nil, goMapSemanticErrorIR(function, instruction.Position, rejectProof, "map cardinality is unbounded because this insertion has no statically proven finite loop bound")
@@ -2785,99 +2785,35 @@ func buildGoMapCompilationIR(module *ModuleIR, persistent *persistentResourcePla
 	return result, nil
 }
 
-func goMapDirectIndexUpdateIR(update *InstructionIR, source *SourcePackage, capacity int) bool {
-	if update == nil || goMapFunctionOf(update) == nil || source == nil || source.TypesInfo == nil || capacity <= 0 {
+func goMapDirectIndexUpdateIR(update *InstructionIR, _ *SourcePackage, capacity int) bool {
+	fn := goMapFunctionOf(update)
+	if update == nil || fn == nil || update.Block == nil || len(update.Args) < 2 || capacity <= 0 {
 		return false
 	}
-	syntax := goMapFunctionOf(update).Syntax
-	var body *ast.BlockStmt
-	switch syntax := syntax.(type) {
-	case *ast.FuncDecl:
-		body = syntax.Body
-	case *ast.FuncLit:
-		body = syntax.Body
+	keyID := update.Args[1]
+	for range 4 {
+		v := fn.Value(keyID)
+		if v == nil || v.Def == nil || (v.Def.Operation != IROpConvert && v.Def.Operation != IROpChangeType) || len(v.Def.Args) != 1 {
+			break
+		}
+		keyID = v.Def.Args[0]
 	}
-	if body == nil {
-		return false
+	for _, nl := range check.PlanFunctionLoopsIR(fn, nil) {
+		if nl == nil || !nl.Proven || !nl.HasInduction || !nl.Ascending || !nl.HasConstStep || nl.Step != 1 {
+			continue
+		}
+		if !nl.BodyBlocks[update.Block] || nl.IndexPhi == nil || nl.IndexPhi.ID != keyID {
+			continue
+		}
+		start, ok := mir.ConstantInt64(fn, nl.Start)
+		if !ok || start != 0 {
+			continue
+		}
+		if nl.Plan.HasStaticMaximum && nl.Plan.MaximumIterations > 0 && nl.Plan.MaximumIterations <= capacity {
+			return true
+		}
 	}
-	info := source.TypesInfo
-	mapValue := goMapFunctionOf(update).Value(update.Args[0])
-	if mapValue == nil {
-		return false
-	}
-	proved := false
-	ast.Inspect(body, func(node ast.Node) bool {
-		loop, ok := node.(*ast.ForStmt)
-		if !ok || update.Position < loop.Pos() || update.Position > loop.End() {
-			return true
-		}
-		init, ok := loop.Init.(*ast.AssignStmt)
-		if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
-			return true
-		}
-		index, ok := init.Lhs[0].(*ast.Ident)
-		if !ok {
-			return true
-		}
-		indexObject := info.Defs[index]
-		start, startOK := constantInteger(init.Rhs[0], info)
-		condition, conditionOK := loop.Cond.(*ast.BinaryExpr)
-		post, postOK := loop.Post.(*ast.IncDecStmt)
-		if indexObject == nil || !isInteger(indexObject.Type()) || !startOK || start != 0 ||
-			!conditionOK || condition.Op != token.LSS && condition.Op != token.LEQ ||
-			!postOK || post.Tok != token.INC {
-			return true
-		}
-		conditionIndex, ok := condition.X.(*ast.Ident)
-		if !ok || info.Uses[conditionIndex] != indexObject {
-			return true
-		}
-		postIndex, ok := post.X.(*ast.Ident)
-		if !ok || info.Uses[postIndex] != indexObject {
-			return true
-		}
-		if _, bounded := planSourceLoop(loop, info, body); !bounded {
-			return true
-		}
-		limit, limitOK := constantInteger(condition.Y, info)
-		if !limitOK {
-			return true
-		}
-		if condition.Op == token.LEQ {
-			if limit == math.MaxInt64 {
-				return true
-			}
-			limit++
-		}
-		if limit <= 0 || limit > int64(capacity) {
-			return true
-		}
-		keyIsIndex := false
-		ast.Inspect(loop.Body, func(node ast.Node) bool {
-			assignment, ok := node.(*ast.AssignStmt)
-			if !ok || update.Position < assignment.Pos() || update.Position > assignment.End() {
-				return true
-			}
-			for _, left := range assignment.Lhs {
-				indexExpr, ok := left.(*ast.IndexExpr)
-				if !ok || !types.Identical(types.Unalias(info.TypeOf(indexExpr.X)), types.Unalias(mapValue.Type)) {
-					continue
-				}
-				key, ok := indexExpr.Index.(*ast.Ident)
-				if ok && info.Uses[key] == indexObject {
-					keyIsIndex = true
-					return false
-				}
-			}
-			return true
-		})
-		if keyIsIndex {
-			proved = true
-			return false
-		}
-		return true
-	})
-	return proved
+	return false
 }
 
 func isFixedGoMapKeyIR(function *FunctionIR, id ValueID) bool {
@@ -3201,47 +3137,27 @@ func blockHasCycleIR(block *BlockIR, blocks []*BlockIR) bool {
 	return false
 }
 
-func goMapStaticRepeatCountIR(function *FunctionIR, position token.Pos, source *SourcePackage) (int, bool) {
-	if function == nil || source == nil || source.TypesInfo == nil {
-		return 0, false
-	}
-	var body *ast.BlockStmt
-	switch syntax := function.Syntax.(type) {
-	case *ast.FuncDecl:
-		body = syntax.Body
-	case *ast.FuncLit:
-		body = syntax.Body
-	default:
-		return 0, false
-	}
-	if body == nil {
+func goMapStaticRepeatCountIR(function *FunctionIR, block *BlockIR) (int, bool) {
+	if function == nil || block == nil {
 		return 0, false
 	}
 	repeatCount := 1
-	foundLoop, valid := false, true
-	ast.Inspect(body, func(node ast.Node) bool {
-		if _, nestedFunction := node.(*ast.FuncLit); nestedFunction {
-			return false
-		}
-		loop, ok := node.(*ast.ForStmt)
-		if !ok || position < loop.Pos() || position > loop.End() {
-			return true
+	foundLoop := false
+	for _, nl := range check.PlanFunctionLoopsIR(function, nil) {
+		if nl == nil || !nl.BodyBlocks[block] {
+			continue
 		}
 		foundLoop = true
-		plan, bounded := planSourceLoop(loop, source.TypesInfo, body)
-		if !bounded || !plan.HasStaticMaximum {
-			valid = false
-			return false
+		if !nl.Proven || !nl.Plan.HasStaticMaximum {
+			return 0, false
 		}
-		iterations := plan.MaximumIterations
+		iterations := nl.Plan.MaximumIterations
 		if iterations != 0 && repeatCount > math.MaxInt/iterations {
-			valid = false
-			return false
+			return 0, false
 		}
 		repeatCount *= iterations
-		return true
-	})
-	return repeatCount, foundLoop && valid
+	}
+	return repeatCount, foundLoop
 }
 
 func basicBlockReachableIR(start, target *BlockIR, blocks []*BlockIR) bool {

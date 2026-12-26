@@ -4,16 +4,15 @@
 package check
 
 import (
-	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
 	"math"
-	"strconv"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 
+	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/mir"
 )
 
@@ -22,4118 +21,1495 @@ import (
 // storage capacity; a dynamic bound can still be valid for ordinary BPF code.
 type LoopPlan = mir.LoopPlan
 
-type sourceLoopPlan struct {
-	maximumIterations int
-	hasStaticMaximum  bool
+// NaturalLoop describes a natural loop in MIR CFG and its termination proof.
+type NaturalLoop struct {
+	Header       *mir.Block
+	Preheaders   []*mir.Block
+	Latches      []*mir.Block
+	BodyBlocks   map[*mir.Block]bool
+	Plan         LoopPlan
+	Proven       bool
+	HasInduction bool
+	IndexPhi     *mir.Inst
+	Start        mir.ValueID
+	Bound        mir.ValueID
+	Step         int64
+	HasConstStep bool
+	Ascending    bool
+	EndInclusive bool
 }
 
-// PlanSourceLoop proves termination for a source for-statement and reports
-// its static iteration maximum when known.
-func PlanSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (LoopPlan, bool) {
-	plan, ok := planSourceLoop(loop, info, functionBody)
-	return LoopPlan{
-		MaximumIterations: plan.maximumIterations,
-		HasStaticMaximum:  plan.hasStaticMaximum,
-	}, ok
+type loopGuard struct {
+	lhs   mir.ValueID
+	rhs   mir.ValueID
+	op    token.Token
+	block *mir.Block
+	term  *mir.Inst
 }
 
-func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	induction, ok := planSourceInduction(loop, info, functionBody)
-	if !ok {
-		if plan, ok := planConvergingTwoPointerLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planBinarySearchLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planHalvingLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planShrinkingSliceLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planFindAndShrinkLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planFiniteOrbitAndShrinkingGuardsLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planMultiCursorAndBufferGrowthLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planBodyIndexProgressLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planDescendingBoundedLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planMonotonicForLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planProgressBreakLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planPositiveVariableStepLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planGuardedShrinkingTailLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if plan, ok := planSumOfCursorsLoop(loop, info, functionBody); ok {
-			return plan, true
-		}
-		if loop == nil || loop.Init != nil || loop.Cond != nil || loop.Post != nil {
-			return sourceLoopPlan{}, false
-		}
-		return planBreakControlledLoop(loop, info, functionBody)
+// PlanFunctionLoopsIR discovers every natural loop in function and attempts
+// to prove termination purely over MIR CFG and isa.Val abstract ranges.
+func PlanFunctionLoopsIR(function *mir.Func, analysis *mir.FunctionAnalysis) map[*mir.Block]*NaturalLoop {
+	if function == nil || len(function.Blocks) == 0 {
+		return nil
 	}
-	if !induction.hasBound {
-		return sourceLoopPlan{}, true
-	}
-	iterations, ok := constantInductionIterations(induction)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	if iterations > uint64(math.MaxInt) {
-		return sourceLoopPlan{}, true
-	}
-	return sourceLoopPlan{maximumIterations: int(iterations), hasStaticMaximum: true}, true
-}
-
-// planBreakControlledLoop proves the common Go form where an unconditional
-// loop exits through a leading guard and advances one local induction value at
-// the end of every continuing iteration:
-//
-//	index := start
-//	for {
-//		if index >= limit { break }
-//		body
-//		index++
-//	}
-//
-// Requiring the guard and update in these positions makes the proof explicit:
-// no path can skip progress, and no later operation can change the bound.
-func planBreakControlledLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || loop.Body == nil || info == nil || functionBody == nil || len(loop.Body.List) < 2 {
-		return sourceLoopPlan{}, false
-	}
-	guard, ok := loop.Body.List[0].(*ast.IfStmt)
-	if !ok || guard.Init != nil || guard.Else != nil || len(guard.Body.List) != 1 {
-		return sourceLoopPlan{}, false
-	}
-	stop, ok := guard.Body.List[0].(*ast.BranchStmt)
-	if !ok || stop.Tok != token.BREAK || stop.Label != nil {
-		return sourceLoopPlan{}, false
-	}
-	comparison, ok := guard.Cond.(*ast.BinaryExpr)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	indexIdent, ok := comparison.X.(*ast.Ident)
-	boundExpression := comparison.Y
-	stopOperator := comparison.Op
-	if !ok {
-		indexIdent, ok = comparison.Y.(*ast.Ident)
-		if !ok {
-			return sourceLoopPlan{}, false
-		}
-		boundExpression = comparison.X
-		stopOperator = reverseComparison(stopOperator)
-	}
-	indexObject := info.Uses[indexIdent]
-	if indexObject == nil || !isInteger(indexObject.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	start, initialized := loopInductionStartBefore(loop, functionBody, info, indexObject)
-	if !initialized || !int64InTypeBounds(start, indexObject.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	step, updateObject, ok := loopPostStep(loop.Body.List[len(loop.Body.List)-1], info)
-	if !ok || updateObject != indexObject || step == 0 {
-		return sourceLoopPlan{}, false
-	}
-	body := &ast.BlockStmt{List: loop.Body.List[1 : len(loop.Body.List)-1]}
-	if loopWritesOrEscapesObject(body, info, indexObject) || loopContainsUnsupportedProgressControl(body) {
-		return sourceLoopPlan{}, false
-	}
-
-	var continueCondition token.Token
-	switch stopOperator {
-	case token.GEQ:
-		continueCondition = token.LSS
-	case token.GTR:
-		continueCondition = token.LEQ
-	case token.LEQ:
-		continueCondition = token.GTR
-	case token.LSS:
-		continueCondition = token.GEQ
-	default:
-		return sourceLoopPlan{}, false
-	}
-	if step > 0 && continueCondition != token.LSS && continueCondition != token.LEQ ||
-		step < 0 && continueCondition != token.GTR && continueCondition != token.GEQ {
-		return sourceLoopPlan{}, false
-	}
-
-	induction := loopInductionPlan{
-		index: indexObject, indexType: indexObject.Type(), start: start,
-		condition: continueCondition, step: step,
-	}
-	if bound, isConst := constantInt64(boundExpression, info); isConst {
-		if !int64InTypeBounds(bound, indexObject.Type()) {
-			return sourceLoopPlan{}, false
-		}
-		induction.bound, induction.hasBound = bound, true
-		iterations, valid := constantInductionIterations(induction)
-		if !valid || iterations > uint64(math.MaxInt) {
-			return sourceLoopPlan{}, false
-		}
-		return sourceLoopPlan{maximumIterations: int(iterations), hasStaticMaximum: true}, true
-	}
-	boundIdent, ok := boundExpression.(*ast.Ident)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	boundObject := info.Uses[boundIdent]
-	variable, ok := boundObject.(*types.Var)
-	if !ok || boundObject == indexObject || !types.Identical(boundObject.Type(), indexObject.Type()) ||
-		variable.Pkg() != nil && variable.Pkg().Scope().Lookup(variable.Name()) == variable ||
-		loopWritesOrEscapesObject(functionBody, info, boundObject) {
-		return sourceLoopPlan{}, false
-	}
-	if (step != 1 && step != -1) || continueCondition != token.LSS && continueCondition != token.GTR {
-		return sourceLoopPlan{}, false
-	}
-	return sourceLoopPlan{}, true
-}
-
-func loopInductionStartBefore(loop *ast.ForStmt, functionBody *ast.BlockStmt, info *types.Info, object types.Object) (int64, bool) {
-	if loop == nil || functionBody == nil || info == nil || object == nil {
-		return 0, false
-	}
-	var start int64
-	found := false
-	for _, statement := range functionBody.List {
-		if statement == loop {
-			break
-		}
-		assignment, ok := statement.(*ast.AssignStmt)
-		if !ok || assignment.Tok != token.DEFINE || len(assignment.Lhs) != 1 || len(assignment.Rhs) != 1 {
+	dominates := iterNumDominatesFunc(function)
+	loops := make(map[*mir.Block]*NaturalLoop)
+	for _, header := range function.Blocks {
+		if header == nil || len(header.Predecessors) < 2 {
 			continue
 		}
-		identifier, ok := assignment.Lhs[0].(*ast.Ident)
-		if !ok || info.Defs[identifier] != object {
+		var latches, preheaders []*mir.Block
+		for _, pred := range header.Predecessors {
+			if pred == nil {
+				continue
+			}
+			if dominates(header, pred) {
+				latches = append(latches, pred)
+			} else {
+				preheaders = append(preheaders, pred)
+			}
+		}
+		if len(latches) == 0 {
 			continue
 		}
-		if found {
-			return 0, false
+		bodyBlocks := map[*mir.Block]bool{header: true}
+		reducible := true
+		for _, latch := range latches {
+			part, ok := naturalLoopBodyBlocks(header, latch, dominates)
+			if !ok {
+				reducible = false
+				break
+			}
+			for b := range part {
+				bodyBlocks[b] = true
+			}
 		}
-		value, isConst := constantInt64(assignment.Rhs[0], info)
-		if !isConst {
-			return 0, false
+		nl := &NaturalLoop{
+			Header:     header,
+			Preheaders: preheaders,
+			Latches:    latches,
+			BodyBlocks: bodyBlocks,
 		}
-		start, found = value, true
+		if reducible {
+			proveNaturalLoop(function, nl, dominates, analysis)
+		}
+		loops[header] = nl
 	}
-	return start, found
+	return loops
 }
 
-func loopContainsUnsupportedProgressControl(body *ast.BlockStmt) bool {
-	unsupported := false
-	ast.Inspect(body, func(node ast.Node) bool {
-		if node == nil || unsupported {
-			return false
+// ValidateFunctionLoopsIR verifies that every reachable natural loop in fn
+// has a valid MIR CFG termination proof.
+func ValidateFunctionLoopsIR(fset *token.FileSet, fn *mir.Func, analysis *mir.FunctionAnalysis) error {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+	loops := PlanFunctionLoopsIR(fn, analysis)
+	for _, header := range fn.Blocks {
+		nl, ok := loops[header]
+		if !ok || nl.Proven {
+			continue
 		}
-		switch node.(type) {
-		case *ast.BranchStmt, *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit, *ast.GoStmt:
-			unsupported = true
-			return false
+		if loopHasFusedLPMLookup(fn, nl.BodyBlocks) || loopHasMapRangeNext(nl.BodyBlocks) {
+			continue
+		}
+		pos := loopDiagnosticPos(fn, nl)
+		return semanticError(fset, pos, rejectProof, "cannot prove loop termination for this for-loop form")
+	}
+	return nil
+}
+
+func loopDiagnosticPos(fn *mir.Func, nl *NaturalLoop) token.Pos {
+	if nl != nil && nl.Header != nil {
+		for _, inst := range nl.Header.Instructions {
+			if inst != nil && inst.Position.IsValid() {
+				return inst.Position
+			}
+		}
+		for b := range nl.BodyBlocks {
+			for _, inst := range b.Instructions {
+				if inst != nil && inst.Position.IsValid() {
+					return inst.Position
+				}
+			}
+		}
+	}
+	if fn != nil {
+		return fn.Pos
+	}
+	return token.NoPos
+}
+
+func loopHasFusedLPMLookup(fn *mir.Func, bodyBlocks map[*mir.Block]bool) bool {
+	for b := range bodyBlocks {
+		for _, inst := range b.Instructions {
+			if inst != nil && inst.Operation == mir.OpLookup && len(inst.Args) >= 2 {
+				if keyVal := fn.Value(inst.Args[1]); keyVal != nil && isNetipAddrType(keyVal.Type) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func loopHasMapRangeNext(bodyBlocks map[*mir.Block]bool) bool {
+	for b := range bodyBlocks {
+		for _, inst := range b.Instructions {
+			if inst != nil && (inst.Operation == mir.OpRange || inst.Operation == mir.OpNext) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func proveNaturalLoop(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	dominates func(*mir.Block, *mir.Block) bool,
+	analysis *mir.FunctionAnalysis,
+) {
+	guards := extractLoopGuards(fn, nl, dominates)
+	if len(guards) == 0 {
+		return
+	}
+	if proveInductionLoop(fn, nl, guards, analysis) {
+		return
+	}
+	if proveConvergingOrBinarySearchLoop(fn, nl, guards, analysis) {
+		return
+	}
+	if proveHalvingOrDoublingLoop(fn, nl, guards, analysis) {
+		return
+	}
+	proveShrinkingSequenceLoop(fn, nl, guards, analysis)
+}
+
+func extractLoopGuards(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	dominates func(*mir.Block, *mir.Block) bool,
+) []loopGuard {
+	dominatesAllLatches := func(b *mir.Block) bool {
+		for _, latch := range nl.Latches {
+			if !dominates(b, latch) {
+				return false
+			}
 		}
 		return true
-	})
-	return unsupported
+	}
+	var guards []loopGuard
+	for _, b := range fn.Blocks {
+		if !nl.BodyBlocks[b] || len(b.Instructions) == 0 {
+			continue
+		}
+		if !dominatesAllLatches(b) && (len(nl.Latches) != 1 || b != nl.Latches[0]) {
+			continue
+		}
+		term := b.Instructions[len(b.Instructions)-1]
+		if term == nil || term.Operation != mir.OpIf || len(term.Targets) != 2 || len(term.Args) != 1 {
+			continue
+		}
+		in0 := nl.BodyBlocks[term.Targets[0]]
+		in1 := nl.BodyBlocks[term.Targets[1]]
+		if in0 == in1 {
+			continue
+		}
+		stayOnTrue := in0
+		condID := term.Args[0]
+		for range 4 {
+			cv := fn.Value(condID)
+			if cv == nil || cv.Def == nil || cv.Def.Operation != mir.OpUnOp || cv.Def.Token != token.NOT || len(cv.Def.Args) != 1 {
+				break
+			}
+			condID = cv.Def.Args[0]
+			stayOnTrue = !stayOnTrue
+		}
+		cv := fn.Value(condID)
+		if cv == nil || cv.Def == nil || cv.Def.Operation != mir.OpBinOp || len(cv.Def.Args) != 2 {
+			continue
+		}
+		op := cv.Def.Token
+		if !isComparisonToken(op) {
+			continue
+		}
+		if !stayOnTrue {
+			op = negateComparison(op)
+		}
+		guards = append(guards, loopGuard{
+			lhs:   cv.Def.Args[0],
+			rhs:   cv.Def.Args[1],
+			op:    op,
+			block: b,
+			term:  term,
+		})
+	}
+	return guards
 }
 
-type loopInductionPlan struct {
-	index     types.Object
-	indexType types.Type
-	start     int64
-	condition token.Token
-	step      int64
-	bound     int64
-	hasBound  bool
+func isComparisonToken(op token.Token) bool {
+	switch op {
+	case token.LSS, token.LEQ, token.GTR, token.GEQ, token.EQL, token.NEQ:
+		return true
+	default:
+		return false
+	}
 }
 
-func int64InTypeBounds(v int64, typ types.Type) bool {
-	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
-	if !ok {
+func negateComparison(op token.Token) token.Token {
+	switch op {
+	case token.LSS:
+		return token.GEQ
+	case token.LEQ:
+		return token.GTR
+	case token.GTR:
+		return token.LEQ
+	case token.GEQ:
+		return token.LSS
+	case token.EQL:
+		return token.NEQ
+	case token.NEQ:
+		return token.EQL
+	default:
+		return op
+	}
+}
+
+func headerPhis(header *mir.Block) map[mir.ValueID]*mir.Inst {
+	phis := make(map[mir.ValueID]*mir.Inst)
+	for _, inst := range header.Instructions {
+		if inst != nil && inst.Operation == mir.OpPhi {
+			phis[inst.ID] = inst
+		}
+	}
+	return phis
+}
+
+func isLoopInvariant(fn *mir.Func, id mir.ValueID, bodyBlocks map[*mir.Block]bool, depth int) bool {
+	if depth > 8 || id == mir.NoValue {
+		return false
+	}
+	val := fn.Value(id)
+	if val == nil {
+		return false
+	}
+	if val.Kind != mir.ValInstr || val.Def == nil || val.Def.Block == nil {
+		return true
+	}
+	if !bodyBlocks[val.Def.Block] {
+		return true
+	}
+	switch val.Def.Operation {
+	case mir.OpBinOp, mir.OpConvert, mir.OpChangeType, mir.OpField, mir.OpExtract, mir.OpIndex:
+		for _, arg := range val.Def.Args {
+			if !isLoopInvariant(fn, arg, bodyBlocks, depth+1) {
+				return false
+			}
+		}
+		return true
+	case mir.OpUnOp:
+		if val.Def.Token == token.MUL {
+			return false
+		}
+		for _, arg := range val.Def.Args {
+			if !isLoopInvariant(fn, arg, bodyBlocks, depth+1) {
+				return false
+			}
+		}
+		return true
+	case mir.OpCall:
+		if val.Def.Call != nil && (val.Def.Call.Builtin == "len" || val.Def.Call.Builtin == "cap") {
+			for _, arg := range val.Def.Call.Args {
+				if !isLoopInvariant(fn, arg, bodyBlocks, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+	default:
+	}
+	return false
+}
+
+func unwrapConvertToPhi(fn *mir.Func, id mir.ValueID, phis map[mir.ValueID]*mir.Inst) (*mir.Inst, bool) {
+	if phi, ok := phis[id]; ok {
+		return phi, true
+	}
+	val := fn.Value(id)
+	if val != nil && val.Def != nil && (val.Def.Operation == mir.OpConvert || val.Def.Operation == mir.OpChangeType) && len(val.Def.Args) == 1 {
+		if phi, ok := phis[val.Def.Args[0]]; ok && isInteger(phi.Type) && isInteger(val.Type) {
+			return phi, true
+		}
+	}
+	return nil, false
+}
+
+func unwrapInductionExpr(fn *mir.Func, id mir.ValueID, phis map[mir.ValueID]*mir.Inst, bodyBlocks map[*mir.Block]bool) (*mir.Inst, int64, bool) {
+	if phi, ok := unwrapConvertToPhi(fn, id, phis); ok {
+		return phi, 0, true
+	}
+	// Go SSA lowers `for i := range N` and `for i := range arr` with a
+	// pre-incremented header phi: phi = [-1, t1], t1 = phi + 1, cond = t1 < N.
+	val := fn.Value(id)
+	if val != nil && val.Def != nil && (val.Def.Operation == mir.OpConvert || val.Def.Operation == mir.OpChangeType) && len(val.Def.Args) == 1 {
+		id = val.Def.Args[0]
+		val = fn.Value(id)
+	}
+	if val == nil || val.Def == nil || val.Def.Operation != mir.OpBinOp || val.Def.Token != token.ADD || len(val.Def.Args) != 2 {
+		return nil, 0, false
+	}
+	var phi *mir.Inst
+	var c int64
+	if p, ok := phis[val.Def.Args[0]]; ok {
+		if k, kOK := mir.ConstantInt64(fn, val.Def.Args[1]); kOK && k >= 1 {
+			phi, c = p, k
+		}
+	} else if p, ok := phis[val.Def.Args[1]]; ok {
+		if k, kOK := mir.ConstantInt64(fn, val.Def.Args[0]); kOK && k >= 1 {
+			phi, c = p, k
+		}
+	}
+	if phi == nil || !isInteger(phi.Type) {
+		return nil, 0, false
+	}
+	for _, edge := range phi.PhiEdges {
+		if bodyBlocks[edge.Pred] && edge.Value == id {
+			return phi, c, true
+		}
+	}
+	return nil, 0, false
+}
+
+func proveInductionLoop(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	guards []loopGuard,
+	analysis *mir.FunctionAnalysis,
+) bool {
+	phis := headerPhis(nl.Header)
+	var preheader *mir.Block
+	if len(nl.Preheaders) == 1 {
+		preheader = nl.Preheaders[0]
+	}
+
+	for _, g := range guards {
+		var indexPhi *mir.Inst
+		var preOffset int64
+		var boundID mir.ValueID
+		op := g.op
+
+		if phi, off, ok := unwrapInductionExpr(fn, g.lhs, phis, nl.BodyBlocks); ok && isInteger(phi.Type) && isLoopInvariant(fn, g.rhs, nl.BodyBlocks, 0) {
+			indexPhi = phi
+			preOffset = off
+			boundID = g.rhs
+		} else if phi, off, ok := unwrapInductionExpr(fn, g.rhs, phis, nl.BodyBlocks); ok && isInteger(phi.Type) && isLoopInvariant(fn, g.lhs, nl.BodyBlocks, 0) {
+			indexPhi = phi
+			preOffset = off
+			boundID = g.lhs
+			op = reverseComparison(op)
+		} else {
+			continue
+		}
+
+		var minDelta, maxDelta int64
+		haveDelta := false
+		allConstStep := true
+		var constStep int64
+		backOK := true
+		backCount := 0
+		var startID mir.ValueID
+		haveStart := false
+		sameStart := true
+
+		for _, edge := range indexPhi.PhiEdges {
+			if nl.BodyBlocks[edge.Pred] {
+				backCount++
+				dMin, dMax, dConst, ok := tracePhiDelta(fn, edge.Value, indexPhi.ID, nl.BodyBlocks, analysis, g.term, preheader, make(map[mir.ValueID]bool))
+				if !ok {
+					backOK = false
+					break
+				}
+				if !haveDelta {
+					minDelta, maxDelta, haveDelta = dMin, dMax, true
+					if dConst {
+						constStep = dMin
+					} else {
+						allConstStep = false
+					}
+				} else {
+					minDelta = min(minDelta, dMin)
+					maxDelta = max(maxDelta, dMax)
+					if !dConst || dMin != constStep {
+						allConstStep = false
+					}
+				}
+			} else {
+				if !haveStart {
+					startID = edge.Value
+					haveStart = true
+				} else if edge.Value != startID {
+					sameStart = false
+				}
+			}
+		}
+		if !backOK || backCount == 0 || !haveDelta {
+			continue
+		}
+
+		// Determine type bounds of indexPhi.
+		u0, u1, s0, s1, signed, boundsOK := scalarBounds(indexPhi.Type)
+		if !boundsOK {
+			continue
+		}
+
+		bMin, bMax, bConst, bOK := loopValueRange(fn, boundID, g.term, preheader, analysis)
+		var startConstVal int64
+		startConstOK := false
+		if haveStart && sameStart {
+			if c, ok := constantInt64OrArrayLen(fn, startID); ok {
+				if adj, addOK := checkedAdd64(c, preOffset); addOK {
+					startConstVal, startConstOK = adj, true
+				}
+			}
+		}
+		boundConstVal, boundConstOK := constantInt64OrArrayLen(fn, boundID)
+		if !boundConstOK && bConst && bOK {
+			boundConstVal, boundConstOK = bMin, true
+		}
+
+		if minDelta >= 1 {
+			// Ascending induction.
+			if op != token.LSS && op != token.LEQ && op != token.NEQ {
+				continue
+			}
+			if op == token.NEQ {
+				if g.block != nl.Header || !allConstStep || !startConstOK || !boundConstOK {
+					continue
+				}
+				if !checkAscendingNeqWrapSafe(startConstVal, boundConstVal, constStep, u0, u1, s0, s1, signed) {
+					continue
+				}
+				trips, ok := staticInductionTrips(startConstVal, boundConstVal, constStep, false)
+				if !ok {
+					continue
+				}
+				nl.Proven = true
+				nl.HasInduction = true
+				nl.IndexPhi = indexPhi
+				nl.Start = startID
+				nl.Bound = boundID
+				nl.Step = constStep
+				nl.HasConstStep = true
+				nl.Ascending = true
+				nl.EndInclusive = false
+				nl.Plan = LoopPlan{HasStaticMaximum: true, MaximumIterations: trips}
+				return true
+			}
+			if !checkAscendingWrapSafe(op, maxDelta, bMax, bOK, boundConstVal, boundConstOK, u1, s1, signed) {
+				continue
+			}
+			plan := LoopPlan{}
+			if allConstStep && startConstOK && boundConstOK {
+				if trips, ok := staticInductionTrips(startConstVal, boundConstVal, constStep, op == token.LEQ); ok {
+					plan.HasStaticMaximum = true
+					plan.MaximumIterations = trips
+				}
+			}
+			nl.Proven = true
+			nl.HasInduction = true
+			nl.IndexPhi = indexPhi
+			nl.Start = startID
+			nl.Bound = boundID
+			nl.Step = constStep
+			nl.HasConstStep = allConstStep
+			nl.Ascending = true
+			nl.EndInclusive = op == token.LEQ
+			nl.Plan = plan
+			return true
+		}
+
+		if maxDelta <= -1 {
+			// Descending induction.
+			if op != token.GTR && op != token.GEQ && op != token.NEQ {
+				continue
+			}
+			if op == token.NEQ {
+				if g.block != nl.Header || !allConstStep || !startConstOK || !boundConstOK {
+					continue
+				}
+				if !checkDescendingNeqWrapSafe(startConstVal, boundConstVal, constStep, u0, s0, signed) {
+					continue
+				}
+				trips, ok := staticDescendingTrips(startConstVal, boundConstVal, -constStep, false)
+				if !ok {
+					continue
+				}
+				nl.Proven = true
+				nl.HasInduction = true
+				nl.IndexPhi = indexPhi
+				nl.Start = startID
+				nl.Bound = boundID
+				nl.Step = constStep
+				nl.HasConstStep = true
+				nl.Ascending = false
+				nl.EndInclusive = false
+				nl.Plan = LoopPlan{HasStaticMaximum: true, MaximumIterations: trips}
+				return true
+			}
+			if !checkDescendingWrapSafe(op, minDelta, bMin, bOK, boundConstVal, boundConstOK, u0, s0, signed) {
+				continue
+			}
+			plan := LoopPlan{}
+			if allConstStep && startConstOK && boundConstOK {
+				if trips, ok := staticDescendingTrips(startConstVal, boundConstVal, -constStep, op == token.GEQ); ok {
+					plan.HasStaticMaximum = true
+					plan.MaximumIterations = trips
+				}
+			}
+			nl.Proven = true
+			nl.HasInduction = true
+			nl.IndexPhi = indexPhi
+			nl.Start = startID
+			nl.Bound = boundID
+			nl.Step = constStep
+			nl.HasConstStep = allConstStep
+			nl.Ascending = false
+			nl.EndInclusive = op == token.GEQ
+			nl.Plan = plan
+			return true
+		}
+	}
+	return false
+}
+
+func checkAscendingWrapSafe(
+	op token.Token,
+	maxDelta int64,
+	bMax int64,
+	bOK bool,
+	boundConst int64,
+	boundConstOK bool,
+	u1 uint64,
+	s1 int64,
+	signed bool,
+) bool {
+	if op == token.LSS && maxDelta == 1 {
+		return true
+	}
+	var effMax int64
+	switch {
+	case boundConstOK:
+		effMax = boundConst
+	case bOK:
+		effMax = bMax
+	default:
+		return false
+	}
+	slack := maxDelta
+	if op == token.LSS {
+		slack = maxDelta - 1
+	}
+	if signed {
+		return effMax <= s1-slack
+	}
+	if effMax < 0 {
+		return false
+	}
+	return uint64(effMax) <= u1-uint64(slack)
+}
+
+func checkAscendingNeqWrapSafe(start, bound, step int64, u0, u1 uint64, s0, s1 int64, signed bool) bool {
+	if step <= 0 || bound < start {
+		return false
+	}
+	diff := uint64(bound - start)
+	if diff%uint64(step) != 0 {
 		return false
 	}
 	if signed {
-		return v >= s0 && v <= s1
+		return start >= s0 && bound <= s1
 	}
-	return v >= 0 && uint64(v) >= u0 && uint64(v) <= u1
+	return start >= 0 && uint64(start) >= u0 && uint64(bound) <= u1
 }
 
-func loopHasInternalGoto(body *ast.BlockStmt) bool {
-	if body == nil {
-		return false
-	}
-	labels := make(map[string]bool)
-	ast.Inspect(body, func(n ast.Node) bool {
-		if l, ok := n.(*ast.LabeledStmt); ok && l.Label != nil {
-			labels[l.Label.Name] = true
-		}
-		return true
-	})
-	internal := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if internal {
-			return false
-		}
-		if br, ok := n.(*ast.BranchStmt); ok && br.Tok == token.GOTO {
-			if br.Label == nil || labels[br.Label.Name] {
-				internal = true
-				return false
-			}
-		}
-		return true
-	})
-	return internal
-}
-
-func bodyOnlyMonotonicallyAdvances(body *ast.BlockStmt, info *types.Info, target types.Object, ascending bool) bool {
-	if body == nil || info == nil || target == nil {
-		return false
-	}
-	ok := true
-	ast.Inspect(body, func(n ast.Node) bool {
-		if !ok {
-			return false
-		}
-		switch s := n.(type) {
-		case *ast.UnaryExpr:
-			if s.Op == token.AND {
-				if id, isID := unparen(s.X).(*ast.Ident); isID && info.Uses[id] == target {
-					ok = false
-					return false
-				}
-			}
-		case *ast.IncDecStmt:
-			if id, isID := unparen(s.X).(*ast.Ident); isID && info.Uses[id] == target {
-				if (ascending && s.Tok != token.INC) || (!ascending && s.Tok != token.DEC) {
-					ok = false
-					return false
-				}
-			}
-		case *ast.AssignStmt:
-			for idx, lhs := range s.Lhs {
-				id, isID := unparen(lhs).(*ast.Ident)
-				if !isID || info.Uses[id] != target {
-					continue
-				}
-				if s.Tok == token.ADD_ASSIGN && ascending && idx < len(s.Rhs) {
-					if c, isConst := constantInt64(s.Rhs[idx], info); isConst && c > 0 {
-						continue
-					}
-				}
-				if s.Tok == token.SUB_ASSIGN && !ascending && idx < len(s.Rhs) {
-					if c, isConst := constantInt64(s.Rhs[idx], info); isConst && c > 0 {
-						continue
-					}
-				}
-				ok = false
-				return false
-			}
-		}
-		return true
-	})
-	return ok
-}
-
-func planMonotonicForLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || loopHasInternalGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	step, postObj, ok := loopPostStep(loop.Post, info)
-	if !ok || postObj == nil || !isInteger(postObj.Type()) || (step != 1 && step != -1) {
-		return sourceLoopPlan{}, false
-	}
-	ascending, descending := step == 1, step == -1
-	if !bodyOnlyMonotonicallyAdvances(loop.Body, info, postObj, ascending) {
-		return sourceLoopPlan{}, false
-	}
-	var matchesCond func(expr ast.Expr) bool
-	matchesCond = func(expr ast.Expr) bool {
-		bin, ok := unparen(expr).(*ast.BinaryExpr)
-		if !ok {
-			return false
-		}
-		if bin.Op == token.LAND {
-			return matchesCond(bin.X) || matchesCond(bin.Y)
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		ident, ok := lhs.(*ast.Ident)
-		if !ok || info.Uses[ident] != postObj {
-			ident, ok = rhs.(*ast.Ident)
-			if !ok || info.Uses[ident] != postObj {
-				return false
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		if ascending && op != token.LSS {
-			return false
-		}
-		if descending && op != token.GTR && op != token.GEQ {
-			return false
-		}
-		if _, isConst := constantInt64(rhs, info); isConst {
-			return true
-		}
-		if seqObj, isSeq := sequenceLengthBoundObject(rhs, info); isSeq {
-			return !loopWritesObjectOnContinuingPath(loop.Body, info, seqObj) && !objectEscapesOrGo(functionBody, info, seqObj)
-		}
-		if bID, isID := rhs.(*ast.Ident); isID {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != postObj && !loopWritesOrEscapesObject(functionBody, info, bObj) {
-				return true
-			}
-		}
-		return false
-	}
-	if !matchesCond(loop.Cond) {
-		return sourceLoopPlan{}, false
-	}
-	return sourceLoopPlan{}, true
-}
-
-func planDescendingBoundedLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	step, postObj, ok := loopPostStep(loop.Post, info)
-	if !ok || postObj == nil || step != -1 || !isInteger(postObj.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	if loop.Init != nil {
-		switch initStmt := loop.Init.(type) {
-		case *ast.IncDecStmt:
-			if id, ok := unparen(initStmt.X).(*ast.Ident); !ok || info.Uses[id] != postObj {
-				return sourceLoopPlan{}, false
-			}
-		case *ast.AssignStmt:
-			if len(initStmt.Lhs) != 1 {
-				return sourceLoopPlan{}, false
-			}
-			id, ok := initStmt.Lhs[0].(*ast.Ident)
-			if !ok {
-				return sourceLoopPlan{}, false
-			}
-			initObj := info.Defs[id]
-			if initObj == nil {
-				initObj = info.Uses[id]
-			}
-			if initObj != postObj {
-				return sourceLoopPlan{}, false
-			}
-		default:
-			return sourceLoopPlan{}, false
-		}
-	}
-	if loopWritesOrEscapesObject(loop.Body, info, postObj) {
-		return sourceLoopPlan{}, false
-	}
-	// Check loop.Cond for `postObj >= bound` or `postObj > bound` (including
-	// inside a top-level `&&` conjunction) where bound is constant or immutable.
-	var matchesCond func(expr ast.Expr) bool
-	matchesCond = func(expr ast.Expr) bool {
-		bin, ok := unparen(expr).(*ast.BinaryExpr)
-		if !ok {
-			return false
-		}
-		if bin.Op == token.LAND {
-			return matchesCond(bin.X) || matchesCond(bin.Y)
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		ident, ok := lhs.(*ast.Ident)
-		if !ok || info.Uses[ident] != postObj {
-			ident, ok = rhs.(*ast.Ident)
-			if !ok || info.Uses[ident] != postObj {
-				return false
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		if op != token.GEQ && op != token.GTR {
-			return false
-		}
-		if _, ok := constantInt64(rhs, info); ok {
-			return true
-		}
-		if bID, ok := rhs.(*ast.Ident); ok {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != postObj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
-				return true
-			}
-		}
-		return false
-	}
-	if !matchesCond(loop.Cond) {
-		return sourceLoopPlan{}, false
-	}
-	return sourceLoopPlan{}, true
-}
-
-func isShrinkingSliceExpr(expr ast.Expr, target types.Object, info *types.Info) bool {
-	sl, ok := unparen(expr).(*ast.SliceExpr)
-	if !ok || sl.Low == nil {
-		return false
-	}
-	baseID, ok := unparen(sl.X).(*ast.Ident)
-	if !ok || info.Uses[baseID] != target {
-		return false
-	}
-	if c, ok := constantInt64(sl.Low, info); ok && c > 0 {
+func checkDescendingWrapSafe(
+	op token.Token,
+	minDelta int64,
+	bMin int64,
+	bOK bool,
+	boundConst int64,
+	boundConstOK bool,
+	u0 uint64,
+	s0 int64,
+	signed bool,
+) bool {
+	if op == token.GTR && minDelta == -1 {
 		return true
 	}
-	if bin, ok := unparen(sl.Low).(*ast.BinaryExpr); ok && bin.Op == token.ADD {
-		if c, ok := constantInt64(bin.Y, info); ok && c > 0 {
-			return true
-		}
-		if c, ok := constantInt64(bin.X, info); ok && c > 0 {
-			return true
-		}
+	var effMin int64
+	switch {
+	case boundConstOK:
+		effMin = boundConst
+	case bOK:
+		effMin = bMin
+	default:
+		return false
 	}
-	return false
+	slack := -minDelta
+	if op == token.GTR {
+		slack = -minDelta - 1
+	}
+	if signed {
+		return effMin >= s0+slack
+	}
+	if effMin < 0 {
+		return false
+	}
+	return uint64(effMin) >= u0+uint64(slack)
 }
 
-func planSourceInduction(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (loopInductionPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || functionBody == nil || loopHasGoto(loop.Body) {
-		return loopInductionPlan{}, false
+func checkDescendingNeqWrapSafe(start, bound, step int64, u0 uint64, s0 int64, signed bool) bool {
+	if step >= 0 || start < bound {
+		return false
 	}
-	init, ok := loop.Init.(*ast.AssignStmt)
-	if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
-		return loopInductionPlan{}, false
+	diff := uint64(start - bound)
+	if diff%uint64(-step) != 0 {
+		return false
 	}
-	identifier, ok := init.Lhs[0].(*ast.Ident)
-	if !ok {
-		return loopInductionPlan{}, false
+	if signed {
+		return bound >= s0
 	}
-	start, startConst := constantInt64(init.Rhs[0], info)
-	startFromLen := false
-	if !startConst {
-		if _, lenOK := lenMinusConstantObject(init.Rhs[0], info, functionBody); lenOK {
-			startFromLen = true
-		} else {
-			return loopInductionPlan{}, false
-		}
-	}
-	indexObject := info.Defs[identifier]
-	if indexObject == nil || !isInteger(indexObject.Type()) {
-		return loopInductionPlan{}, false
-	}
-	if startConst && !int64InTypeBounds(start, indexObject.Type()) {
-		return loopInductionPlan{}, false
-	}
-	condition, ok := extractIndexComparison(loop.Cond, info, indexObject)
-	if !ok {
-		return loopInductionPlan{}, false
-	}
-	conditionVariable, ok := condition.X.(*ast.Ident)
-	boundExpression := condition.Y
-	operator := condition.Op
-	if !ok || info.Uses[conditionVariable] != indexObject {
-		conditionVariable, ok = condition.Y.(*ast.Ident)
-		if !ok || info.Uses[conditionVariable] != indexObject {
-			return loopInductionPlan{}, false
-		}
-		boundExpression = condition.X
-		operator = reverseComparison(operator)
-	}
-	if operator != token.LSS && operator != token.LEQ && operator != token.GTR && operator != token.GEQ && operator != token.NEQ {
-		return loopInductionPlan{}, false
-	}
-	step, postIndex, ok := loopPostStep(loop.Post, info)
-	if !ok || postIndex != indexObject || step == 0 || loopWritesOrEscapesObject(loop.Body, info, indexObject) {
-		return loopInductionPlan{}, false
-	}
-	if step > 0 && operator != token.LSS && operator != token.LEQ && operator != token.NEQ ||
-		step < 0 && operator != token.GTR && operator != token.GEQ && operator != token.NEQ {
-		return loopInductionPlan{}, false
-	}
-
-	if startFromLen {
-		if step != -1 {
-			return loopInductionPlan{}, false
-		}
-		bound, isConst := constantInt64(boundExpression, info)
-		if !isConst {
-			return loopInductionPlan{}, false
-		}
-		if (operator == token.GEQ && bound >= 0) || (operator == token.GTR && bound >= -1) {
-			return loopInductionPlan{index: indexObject, indexType: indexObject.Type(), condition: operator, step: step}, true
-		}
-		return loopInductionPlan{}, false
-	}
-
-	induction := loopInductionPlan{
-		index: indexObject, indexType: indexObject.Type(), start: start,
-		condition: operator, step: step,
-	}
-	if bound, isConst := constantInt64(boundExpression, info); isConst {
-		if !int64InTypeBounds(bound, indexObject.Type()) {
-			return loopInductionPlan{}, false
-		}
-		induction.bound, induction.hasBound = bound, true
-		if _, ok := constantInductionIterations(induction); !ok {
-			return loopInductionPlan{}, false
-		}
-		return induction, true
-	}
-
-	var boundObject types.Object
-	seqLengthBound := false
-	if object, seqBound := sequenceLengthBoundObject(boundExpression, info); seqBound {
-		boundObject = object
-		seqLengthBound = true
-	} else if boundIdentifier, ok := boundExpression.(*ast.Ident); ok {
-		boundObject = info.Uses[boundIdentifier]
-	}
-	if boundObject == nil || boundObject == indexObject ||
-		seqLengthBound && !types.Identical(types.Unalias(indexObject.Type()), types.Typ[types.Int]) ||
-		!seqLengthBound && !types.Identical(boundObject.Type(), indexObject.Type()) {
-		return loopInductionPlan{}, false
-	}
-	variable, ok := boundObject.(*types.Var)
-	if !ok || variable.Pkg() != nil && variable.Pkg().Scope().Lookup(variable.Name()) == variable ||
-		loopWritesOrEscapesObject(functionBody, info, boundObject) {
-		return loopInductionPlan{}, false
-	}
-	if (step != 1 && step != -1) || step > 0 && operator != token.LSS || step < 0 && operator != token.GTR {
-		return loopInductionPlan{}, false
-	}
-	return induction, true
+	return bound >= 0 && uint64(bound) >= u0
 }
 
-func loopPostStep(post ast.Stmt, info *types.Info) (int64, types.Object, bool) {
-	if increment, ok := post.(*ast.IncDecStmt); ok {
-		identifier, ok := increment.X.(*ast.Ident)
-		if !ok {
-			return 0, nil, false
-		}
-		switch increment.Tok {
-		case token.INC:
-			return 1, info.Uses[identifier], true
-		case token.DEC:
-			return -1, info.Uses[identifier], true
-		default:
-			return 0, nil, false
+func staticInductionTrips(start, bound, step int64, inclusive bool) (int, bool) {
+	if step <= 0 {
+		return 0, false
+	}
+	if (!inclusive && start >= bound) || (inclusive && start > bound) {
+		return 0, true
+	}
+	var span uint64
+	if inclusive {
+		span = uint64(bound-start) + 1
+	} else {
+		span = uint64(bound - start)
+	}
+	uStep := uint64(step)
+	trips := (span + uStep - 1) / uStep
+	if trips > math.MaxInt {
+		return 0, false
+	}
+	return int(trips), true
+}
+
+func staticDescendingTrips(start, bound, posStep int64, inclusive bool) (int, bool) {
+	if posStep <= 0 {
+		return 0, false
+	}
+	if (!inclusive && start <= bound) || (inclusive && start < bound) {
+		return 0, true
+	}
+	var span uint64
+	if inclusive {
+		span = uint64(start-bound) + 1
+	} else {
+		span = uint64(start - bound)
+	}
+	uStep := uint64(posStep)
+	trips := (span + uStep - 1) / uStep
+	if trips > math.MaxInt {
+		return 0, false
+	}
+	return int(trips), true
+}
+
+func constantInt64OrArrayLen(fn *mir.Func, id mir.ValueID) (int64, bool) {
+	if c, ok := mir.ConstantInt64(fn, id); ok {
+		return c, true
+	}
+	val := fn.Value(id)
+	if val != nil && val.Def != nil && val.Def.Operation == mir.OpCall && val.Def.Call != nil && val.Def.Call.Builtin == "len" && len(val.Def.Call.Args) == 1 {
+		if arg := fn.Value(val.Def.Call.Args[0]); arg != nil && arg.Type != nil {
+			t := types.Unalias(arg.Type)
+			if ptr, ok := t.(*types.Pointer); ok {
+				t = types.Unalias(ptr.Elem())
+			}
+			if arr, ok := t.(*types.Array); ok {
+				return arr.Len(), true
+			}
 		}
 	}
-	assignment, ok := post.(*ast.AssignStmt)
-	if !ok || len(assignment.Lhs) != 1 || len(assignment.Rhs) != 1 {
-		return 0, nil, false
+	return 0, false
+}
+
+func tracePhiDelta(
+	fn *mir.Func,
+	id mir.ValueID,
+	targetPhi mir.ValueID,
+	bodyBlocks map[*mir.Block]bool,
+	analysis *mir.FunctionAnalysis,
+	guardTerm *mir.Inst,
+	preheader *mir.Block,
+	visited map[mir.ValueID]bool,
+) (minD, maxD int64, isConst, ok bool) {
+	if id == targetPhi {
+		return 0, 0, true, true
 	}
-	identifier, ok := assignment.Lhs[0].(*ast.Ident)
-	if !ok {
-		return 0, nil, false
+	if visited[id] {
+		return 0, 0, false, false
 	}
-	index := info.Uses[identifier]
-	if index == nil {
-		return 0, nil, false
+	visited[id] = true
+	defer delete(visited, id)
+
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || val.Def.Block == nil || !bodyBlocks[val.Def.Block] {
+		return 0, 0, false, false
 	}
-	switch assignment.Tok {
-	case token.ADD_ASSIGN:
-		value, ok := constantInt64(assignment.Rhs[0], info)
-		return value, index, ok
-	case token.SUB_ASSIGN:
-		value, ok := constantInt64(assignment.Rhs[0], info)
-		if !ok || value == math.MinInt64 {
-			return 0, nil, false
+	inst := val.Def
+	switch inst.Operation {
+	case mir.OpConvert, mir.OpChangeType:
+		if len(inst.Args) == 1 {
+			return tracePhiDelta(fn, inst.Args[0], targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited)
 		}
-		return -value, index, true
-	case token.ASSIGN:
-		expression, ok := assignment.Rhs[0].(*ast.BinaryExpr)
-		if !ok {
-			return 0, nil, false
+	case mir.OpBinOp:
+		if len(inst.Args) != 2 {
+			return 0, 0, false, false
 		}
-		left, leftOK := expression.X.(*ast.Ident)
-		right, rightOK := expression.Y.(*ast.Ident)
-		switch expression.Op {
+		switch inst.Token {
 		case token.ADD:
-			if leftOK && info.Uses[left] == index {
-				step, isConst := constantInt64(expression.Y, info)
-				return step, index, isConst
+			if dMin, dMax, dConst, dOK := tracePhiDelta(fn, inst.Args[0], targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited); dOK {
+				bMin, bMax, bConst, bOK := loopValueRange(fn, inst.Args[1], inst, preheader, analysis)
+				if bOK {
+					lo, ok1 := checkedAdd64(dMin, bMin)
+					hi, ok2 := checkedAdd64(dMax, bMax)
+					if ok1 && ok2 {
+						return lo, hi, dConst && bConst, true
+					}
+				}
 			}
-			if rightOK && info.Uses[right] == index {
-				step, isConst := constantInt64(expression.X, info)
-				return step, index, isConst
+			if dMin, dMax, dConst, dOK := tracePhiDelta(fn, inst.Args[1], targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited); dOK {
+				bMin, bMax, bConst, bOK := loopValueRange(fn, inst.Args[0], inst, preheader, analysis)
+				if bOK {
+					lo, ok1 := checkedAdd64(dMin, bMin)
+					hi, ok2 := checkedAdd64(dMax, bMax)
+					if ok1 && ok2 {
+						return lo, hi, dConst && bConst, true
+					}
+				}
 			}
 		case token.SUB:
-			if leftOK && info.Uses[left] == index {
-				step, isConst := constantInt64(expression.Y, info)
-				if !isConst || step == math.MinInt64 {
-					return 0, nil, false
+			if dMin, dMax, dConst, dOK := tracePhiDelta(fn, inst.Args[0], targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited); dOK {
+				bMin, bMax, bConst, bOK := loopValueRange(fn, inst.Args[1], inst, preheader, analysis)
+				if bOK {
+					lo, ok1 := checkedSub64(dMin, bMax)
+					hi, ok2 := checkedSub64(dMax, bMin)
+					if ok1 && ok2 {
+						return lo, hi, dConst && bConst, true
+					}
 				}
-				return -step, index, true
+			}
+		default:
+		}
+	case mir.OpPhi:
+		if len(inst.PhiEdges) == 0 {
+			return 0, 0, false, false
+		}
+		var lo, hi int64
+		allConst := true
+		for i, edge := range inst.PhiEdges {
+			eMin, eMax, eConst, eOK := tracePhiDelta(fn, edge.Value, targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited)
+			if !eOK {
+				return 0, 0, false, false
+			}
+			if i == 0 {
+				lo, hi, allConst = eMin, eMax, eConst
+			} else {
+				lo = min(lo, eMin)
+				hi = max(hi, eMax)
+				if !eConst || eMin != lo || eMax != hi {
+					allConst = false
+				}
 			}
 		}
-	}
-	return 0, nil, false
-}
-
-func constantInductionIterations(induction loopInductionPlan) (uint64, bool) {
-	if !induction.hasBound || induction.step == 0 || induction.step == math.MinInt64 {
-		return 0, false
-	}
-	stepMag := uint64(induction.step)
-	if induction.step < 0 {
-		stepMag = uint64(-induction.step)
-	}
-	var iterations uint64
-	switch induction.condition {
-	case token.LSS:
-		if induction.start < induction.bound {
-			diff := uint64(induction.bound - induction.start)
-			iterations = (diff-1)/stepMag + 1
-		}
-	case token.LEQ:
-		if induction.start <= induction.bound {
-			diff := uint64(induction.bound - induction.start)
-			iterations = diff/stepMag + 1
-		}
-	case token.GTR:
-		if induction.start > induction.bound {
-			diff := uint64(induction.start - induction.bound)
-			iterations = (diff-1)/stepMag + 1
-		}
-	case token.GEQ:
-		if induction.start >= induction.bound {
-			diff := uint64(induction.start - induction.bound)
-			iterations = diff/stepMag + 1
-		}
-	case token.NEQ:
-		if induction.start == induction.bound {
-			return 0, true
-		}
-		if (induction.bound > induction.start) != (induction.step > 0) {
-			return 0, false
-		}
-		var diff uint64
-		if induction.bound > induction.start {
-			diff = uint64(induction.bound - induction.start)
-		} else {
-			diff = uint64(induction.start - induction.bound)
-		}
-		if diff%stepMag != 0 {
-			return 0, false
-		}
-		return diff / stepMag, true
+		return lo, hi, allConst && lo == hi, true
 	default:
+	}
+	return 0, 0, false, false
+}
+
+func checkedAdd64(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
 		return 0, false
 	}
-	if iterations > uint64(math.MaxInt64) {
+	return a + b, true
+}
+
+func checkedSub64(a, b int64) (int64, bool) {
+	if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
 		return 0, false
 	}
-	delta, ok := mulInt64Checked(int64(iterations), induction.step)
-	if !ok {
-		return 0, false
-	}
-	final, ok := addInt64Checked(induction.start, delta)
-	if !ok || !int64InTypeBounds(final, induction.indexType) {
-		return 0, false
-	}
-	return iterations, true
+	return a - b, true
 }
 
-func isLenSequenceType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	if isStringType(typ) {
-		return true
-	}
-	switch types.Unalias(typ).Underlying().(type) {
-	case *types.Slice, *types.Array:
-		return true
-	default:
-		return false
-	}
-}
-
-func sequenceLengthBoundObject(expression ast.Expr, info *types.Info) (types.Object, bool) {
-	call, ok := expression.(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 {
-		return nil, false
-	}
-	builtin, ok := call.Fun.(*ast.Ident)
-	if !ok {
-		return nil, false
-	}
-	if _, ok := info.Uses[builtin].(*types.Builtin); !ok || builtin.Name != "len" {
-		return nil, false
-	}
-	argument, ok := call.Args[0].(*ast.Ident)
-	if !ok {
-		return nil, false
-	}
-	object := info.Uses[argument]
-	variable, ok := object.(*types.Var)
-	if !ok || !isLenSequenceType(object.Type()) || variable.Pkg() != nil && variable.Pkg().Scope().Lookup(variable.Name()) == variable {
-		return nil, false
-	}
-	return object, true
-}
-
-func lenMinusConstantObject(expr ast.Expr, info *types.Info, functionBody *ast.BlockStmt) (types.Object, bool) {
-	if obj, ok := sequenceLengthBoundObject(expr, info); ok && !loopWritesOrEscapesObject(functionBody, info, obj) {
-		return obj, true
-	}
-	bin, ok := expr.(*ast.BinaryExpr)
-	if !ok || bin.Op != token.SUB {
-		return nil, false
-	}
-	obj, ok := sequenceLengthBoundObject(bin.X, info)
-	if !ok || loopWritesOrEscapesObject(functionBody, info, obj) {
-		return nil, false
-	}
-	k, ok := constantInt64(bin.Y, info)
-	if !ok || k < 0 {
-		return nil, false
-	}
-	return obj, true
-}
-
-func extractIndexComparison(expr ast.Expr, info *types.Info, obj types.Object) (*ast.BinaryExpr, bool) {
-	bin, ok := expr.(*ast.BinaryExpr)
-	if !ok {
-		return nil, false
-	}
-	if bin.Op == token.LAND {
-		if c, ok := extractIndexComparison(bin.X, info, obj); ok {
-			return c, true
-		}
-		return extractIndexComparison(bin.Y, info, obj)
-	}
-	if x, ok := bin.X.(*ast.Ident); ok && info.Uses[x] == obj {
-		return bin, true
-	}
-	if y, ok := bin.Y.(*ast.Ident); ok && info.Uses[y] == obj {
-		return bin, true
-	}
-	return nil, false
-}
-
-func loopHasGoto(body *ast.BlockStmt) bool {
-	has := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
-			has = true
-			return false
-		}
-		return !has
-	})
-	return has
-}
-
-// planConvergingTwoPointerLoop proves Family 3 two-pointer loops of the form:
-//
-//	for i, j := lo, hi; i < j [&& ...]; i, j = i+a, j-b
-//
-// where a >= 0, b >= 0, a+b >= 1 and neither i nor j is modified in the body.
-func planConvergingTwoPointerLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || functionBody == nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	init, ok := loop.Init.(*ast.AssignStmt)
-	if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 2 || len(init.Rhs) != 2 {
-		return sourceLoopPlan{}, false
-	}
-	idI, okI := init.Lhs[0].(*ast.Ident)
-	idJ, okJ := init.Lhs[1].(*ast.Ident)
-	if !okI || !okJ {
-		return sourceLoopPlan{}, false
-	}
-	objI, objJ := info.Defs[idI], info.Defs[idJ]
-	if objI == nil || objJ == nil || objI == objJ || !isInteger(objI.Type()) || !types.Identical(objI.Type(), objJ.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	cond, ok := extractIndexComparison(loop.Cond, info, objI)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	op := cond.Op
-	xIdent, okX := cond.X.(*ast.Ident)
-	yIdent, okY := cond.Y.(*ast.Ident)
-	if !okX || !okY {
-		return sourceLoopPlan{}, false
-	}
-	if info.Uses[xIdent] == objJ && info.Uses[yIdent] == objI {
-		op = reverseComparison(op)
-	} else if info.Uses[xIdent] != objI || info.Uses[yIdent] != objJ {
-		return sourceLoopPlan{}, false
-	}
-	if op != token.LSS && op != token.LEQ {
-		return sourceLoopPlan{}, false
-	}
-	post, ok := loop.Post.(*ast.AssignStmt)
-	if !ok || post.Tok != token.ASSIGN || len(post.Lhs) != 2 || len(post.Rhs) != 2 {
-		return sourceLoopPlan{}, false
-	}
-	stepOf := func(lhs, rhs ast.Expr, obj types.Object) (int64, bool) {
-		id, ok := lhs.(*ast.Ident)
-		if !ok || info.Uses[id] != obj {
-			return 0, false
-		}
-		bin, ok := rhs.(*ast.BinaryExpr)
-		if !ok || (bin.Op != token.ADD && bin.Op != token.SUB) {
-			return 0, false
-		}
-		if lx, ok := bin.X.(*ast.Ident); ok && info.Uses[lx] == obj {
-			if c, ok := constantInt64(bin.Y, info); ok {
-				if bin.Op == token.SUB {
-					if c == math.MinInt64 {
-						return 0, false
-					}
-					return -c, true
-				}
-				return c, true
-			}
-		}
-		if bin.Op == token.ADD {
-			if ly, ok := bin.Y.(*ast.Ident); ok && info.Uses[ly] == obj {
-				if c, ok := constantInt64(bin.X, info); ok {
-					return c, true
-				}
-			}
-		}
-		return 0, false
-	}
-	stepI, okSI := stepOf(post.Lhs[0], post.Rhs[0], objI)
-	stepJ, okSJ := stepOf(post.Lhs[1], post.Rhs[1], objJ)
-	if !okSI || !okSJ || stepI < 0 || stepJ > 0 || stepI-stepJ < 1 {
-		return sourceLoopPlan{}, false
-	}
-	if loopWritesOrEscapesObject(loop.Body, info, objI) || loopWritesOrEscapesObject(loop.Body, info, objJ) {
-		return sourceLoopPlan{}, false
-	}
-	return sourceLoopPlan{}, true
-}
-
-// planBinarySearchLoop proves Family 3 binary-search halving loops:
-//
-//	for i < j {
-//		h := int(uint(i+j) >> 1)
-//		if ... { i = h + 1 } else { j = h }
-//	}
-func planBinarySearchLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || loop.Init != nil || loop.Post != nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	cond, ok := loop.Cond.(*ast.BinaryExpr)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	xIdent, okX := cond.X.(*ast.Ident)
-	yIdent, okY := cond.Y.(*ast.Ident)
-	if !okX || !okY {
-		return sourceLoopPlan{}, false
-	}
-	var objI, objJ types.Object
-	switch cond.Op {
-	case token.LSS:
-		objI, objJ = info.Uses[xIdent], info.Uses[yIdent]
-	case token.GTR:
-		objI, objJ = info.Uses[yIdent], info.Uses[xIdent]
-	default:
-		return sourceLoopPlan{}, false
-	}
-	if objI == nil || objJ == nil || objI == objJ || !isInteger(objI.Type()) || !types.Identical(objI.Type(), objJ.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	if len(loop.Body.List) < 2 {
-		return sourceLoopPlan{}, false
-	}
-	midAssign, ok := loop.Body.List[0].(*ast.AssignStmt)
-	if !ok || midAssign.Tok != token.DEFINE || len(midAssign.Lhs) != 1 || len(midAssign.Rhs) != 1 {
-		return sourceLoopPlan{}, false
-	}
-	midIdent, ok := midAssign.Lhs[0].(*ast.Ident)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	midObj := info.Defs[midIdent]
-	if midObj == nil || !isMidpointExpr(midAssign.Rhs[0], info, objI, objJ) {
-		return sourceLoopPlan{}, false
-	}
-	for _, midStmt := range loop.Body.List[1 : len(loop.Body.List)-1] {
-		if stmtAssignsObject(midStmt, info, objI) || stmtAssignsObject(midStmt, info, objJ) ||
-			stmtAssignsObject(midStmt, info, midObj) || stmtHasContinue(midStmt) {
-			return sourceLoopPlan{}, false
-		}
-	}
-	branch, ok := loop.Body.List[len(loop.Body.List)-1].(*ast.IfStmt)
-	if !ok || branch.Body == nil || branch.Else == nil {
-		return sourceLoopPlan{}, false
-	}
-	elseBlock, ok := branch.Else.(*ast.BlockStmt)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	isMidPlusOne := func(block *ast.BlockStmt, target types.Object) bool {
-		if len(block.List) != 1 {
-			return false
-		}
-		as, ok := block.List[0].(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-			return false
-		}
-		lhs, ok := as.Lhs[0].(*ast.Ident)
-		if !ok || info.Uses[lhs] != target {
-			return false
-		}
-		bin, ok := as.Rhs[0].(*ast.BinaryExpr)
-		if !ok || bin.Op != token.ADD {
-			return false
-		}
-		mx, okX := bin.X.(*ast.Ident)
-		if okX && info.Uses[mx] == midObj {
-			if c, ok := constantInt64(bin.Y, info); ok && c >= 1 {
-				return true
-			}
-		}
-		return false
-	}
-	isMidAssign := func(block *ast.BlockStmt, target types.Object) bool {
-		if len(block.List) != 1 {
-			return false
-		}
-		as, ok := block.List[0].(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-			return false
-		}
-		lhs, ok := as.Lhs[0].(*ast.Ident)
-		rhs, okR := as.Rhs[0].(*ast.Ident)
-		return ok && okR && info.Uses[lhs] == target && info.Uses[rhs] == midObj
-	}
-	if (isMidPlusOne(branch.Body, objI) && isMidAssign(elseBlock, objJ)) ||
-		(isMidAssign(branch.Body, objJ) && isMidPlusOne(elseBlock, objI)) {
-		return sourceLoopPlan{maximumIterations: 65, hasStaticMaximum: true}, true
-	}
-	return sourceLoopPlan{}, false
-}
-
-func stmtAssignsObject(stmt ast.Stmt, info *types.Info, target types.Object) bool {
-	if stmt == nil || info == nil || target == nil {
-		return false
-	}
-	assigned := false
-	ast.Inspect(stmt, func(n ast.Node) bool {
-		if assigned {
-			return false
-		}
-		switch s := n.(type) {
-		case *ast.AssignStmt:
-			for _, lhs := range s.Lhs {
-				if id, ok := unparen(lhs).(*ast.Ident); ok && info.Uses[id] == target {
-					assigned = true
-					return false
-				}
-			}
-		case *ast.IncDecStmt:
-			if id, ok := unparen(s.X).(*ast.Ident); ok && info.Uses[id] == target {
-				assigned = true
-				return false
-			}
-		}
-		return true
-	})
-	return assigned
-}
-
-func stmtHasContinue(stmt ast.Stmt) bool {
-	if stmt == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(stmt, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		switch s := n.(type) {
-		case *ast.ForStmt, *ast.RangeStmt:
-			return false
-		case *ast.BranchStmt:
-			if s.Tok == token.CONTINUE {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
-}
-
-func isMidpointExpr(expr ast.Expr, info *types.Info, objI, objJ types.Object) bool {
-	unwrap := func(e ast.Expr) ast.Expr {
-		for {
-			if p, ok := e.(*ast.ParenExpr); ok {
-				e = p.X
-				continue
-			}
-			if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
-				e = call.Args[0]
-				continue
-			}
-			return e
-		}
-	}
-	expr = unwrap(expr)
-	// Form A: i + (j-i)>>1
-	if add, ok := expr.(*ast.BinaryExpr); ok && add.Op == token.ADD {
-		if lx, okX := unwrap(add.X).(*ast.Ident); okX && info.Uses[lx] == objI {
-			if shr, okS := unwrap(add.Y).(*ast.BinaryExpr); okS && shr.Op == token.SHR {
-				if shift, okC := constantInt64(shr.Y, info); okC && shift == 1 {
-					if sub, okSub := unwrap(shr.X).(*ast.BinaryExpr); okSub && sub.Op == token.SUB {
-						sj, okJ := unwrap(sub.X).(*ast.Ident)
-						si, okI := unwrap(sub.Y).(*ast.Ident)
-						if okJ && okI && info.Uses[sj] == objJ && info.Uses[si] == objI {
-							return true
-						}
-					}
-				}
-			}
-		}
-	}
-	// Form B: int(uint(i+j) >> 1)
-	bin, ok := expr.(*ast.BinaryExpr)
-	if !ok || bin.Op != token.SHR {
-		return false
-	}
-	shift, ok := constantInt64(bin.Y, info)
-	if !ok || shift != 1 {
-		return false
-	}
-	add, ok := unwrap(bin.X).(*ast.BinaryExpr)
-	if !ok || add.Op != token.ADD {
-		return false
-	}
-	lx, okX := add.X.(*ast.Ident)
-	ly, okY := add.Y.(*ast.Ident)
-	if !okX || !okY {
-		return false
-	}
-	return (info.Uses[lx] == objI && info.Uses[ly] == objJ) ||
-		(info.Uses[lx] == objJ && info.Uses[ly] == objI)
-}
-
-// planHalvingLoop proves Family 4 monotonic division/right-shift loops:
-//
-//	for u >= c { ...; u /= base }  or  for u >= c { ...; u >>= k }
-//
-// where c >= 1 (or u > 0 / u != 0 for unsigned u), base >= 2, k >= 1.
-func planHalvingLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	cond, ok := loop.Cond.(*ast.BinaryExpr)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	varIdent, ok := cond.X.(*ast.Ident)
-	boundExpr := cond.Y
-	op := cond.Op
-	if !ok {
-		varIdent, ok = cond.Y.(*ast.Ident)
-		if !ok {
-			return sourceLoopPlan{}, false
-		}
-		boundExpr = cond.X
-		op = reverseComparison(op)
-	}
-	obj := info.Uses[varIdent]
-	if obj == nil || !isInteger(obj.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	bound, constBound := constantInt64(boundExpr, info)
-	unsigned := !isSigned(obj.Type())
-	positiveGuard := false
-	if constBound {
-		switch op {
-		case token.GEQ:
-			positiveGuard = bound >= 1
-		case token.GTR:
-			positiveGuard = bound >= 0
-		case token.NEQ:
-			positiveGuard = unsigned && bound == 0
-		}
-	} else if unsigned && op == token.GEQ {
-		positiveGuard = true
-	}
-	if !positiveGuard {
-		return sourceLoopPlan{}, false
+func proveConvergingOrBinarySearchLoop(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	guards []loopGuard,
+	analysis *mir.FunctionAnalysis,
+) bool {
+	phis := headerPhis(nl.Header)
+	var preheader *mir.Block
+	if len(nl.Preheaders) == 1 {
+		preheader = nl.Preheaders[0]
 	}
 
-	var boundObj types.Object
-	if bIdent, ok := boundExpr.(*ast.Ident); ok {
-		boundObj = info.Uses[bIdent]
-	}
-	// Track single-assignment quotient locals `q := u / b` inside loop.Body.
-	quotientLocals := make(map[types.Object]bool)
-	for _, st := range loop.Body.List {
-		as, ok := st.(*ast.AssignStmt)
-		if !ok || as.Tok != token.DEFINE || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+	for _, g := range guards {
+		var loPhi, hiPhi *mir.Inst
+		op := g.op
+		pL, okL := unwrapConvertToPhi(fn, g.lhs, phis)
+		pR, okR := unwrapConvertToPhi(fn, g.rhs, phis)
+		if !okL || !okR || pL == pR || !isInteger(pL.Type) || !isInteger(pR.Type) {
 			continue
-		}
-		qIdent, ok := as.Lhs[0].(*ast.Ident)
-		bin, okB := as.Rhs[0].(*ast.BinaryExpr)
-		if !ok || !okB || bin.Op != token.QUO {
-			continue
-		}
-		lx, okX := bin.X.(*ast.Ident)
-		if !okX || info.Uses[lx] != obj {
-			continue
-		}
-		if c, okC := constantInt64(bin.Y, info); okC && c >= 2 {
-			quotientLocals[info.Defs[qIdent]] = true
-		} else if ly, okY := bin.Y.(*ast.Ident); okY && boundObj != nil && info.Uses[ly] == boundObj {
-			quotientLocals[info.Defs[qIdent]] = true
-		}
-	}
-
-	isShrinkStmt := func(stmt ast.Stmt) bool {
-		as, ok := stmt.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-			return false
-		}
-		lhs, ok := as.Lhs[0].(*ast.Ident)
-		if !ok || info.Uses[lhs] != obj {
-			return false
-		}
-		switch as.Tok {
-		case token.SUB_ASSIGN:
-			if c, ok := constantInt64(as.Rhs[0], info); ok && c >= 1 && constBound {
-				if (op == token.GEQ && bound >= c) || (op == token.GTR && bound >= c-1) {
-					return true
-				}
-			}
-			return false
-		case token.SHR_ASSIGN:
-			if c, ok := constantInt64(as.Rhs[0], info); ok {
-				return c >= 1
-			}
-			if shIdent, ok := as.Rhs[0].(*ast.Ident); ok {
-				shObj := info.Uses[shIdent]
-				return shObj != nil && shObj != obj && !boundMutatedOrAddressed(loop.Body, functionBody, info, shObj)
-			}
-			return false
-		case token.QUO_ASSIGN:
-			if c, ok := constantInt64(as.Rhs[0], info); ok {
-				return c >= 2
-			}
-			if dIdent, ok := as.Rhs[0].(*ast.Ident); ok && boundObj != nil && info.Uses[dIdent] == boundObj {
-				return true
-			}
-			return false
-		case token.ASSIGN:
-			if qIdent, ok := as.Rhs[0].(*ast.Ident); ok && quotientLocals[info.Uses[qIdent]] {
-				return true
-			}
-			bin, ok := as.Rhs[0].(*ast.BinaryExpr)
-			if !ok {
-				return false
-			}
-			lx, ok := bin.X.(*ast.Ident)
-			if !ok || info.Uses[lx] != obj {
-				return false
-			}
-			if c, ok := constantInt64(bin.Y, info); ok {
-				return (bin.Op == token.SHR && c >= 1) || (bin.Op == token.QUO && c >= 2)
-			}
-			if ly, ok := bin.Y.(*ast.Ident); ok && bin.Op == token.QUO && boundObj != nil && info.Uses[ly] == boundObj {
-				return true
-			}
-			return false
-		}
-		return false
-	}
-
-	if loop.Post != nil {
-		if isShrinkStmt(loop.Post) && !loopWritesOrEscapesObject(loop.Body, info, obj) {
-			return sourceLoopPlan{maximumIterations: 64, hasStaticMaximum: true}, true
-		}
-		return sourceLoopPlan{}, false
-	}
-	if len(loop.Body.List) == 0 {
-		return sourceLoopPlan{}, false
-	}
-	// Check if an unconditional top-level statement in loop.Body shrinks obj
-	// with no other writes to obj and no continue before it.
-	shrinkIdx := -1
-	for i, st := range loop.Body.List {
-		if isShrinkStmt(st) {
-			if shrinkIdx >= 0 {
-				return sourceLoopPlan{}, false
-			}
-			shrinkIdx = i
-		}
-	}
-	if shrinkIdx < 0 {
-		return sourceLoopPlan{}, false
-	}
-	for i, st := range loop.Body.List {
-		if i == shrinkIdx {
-			continue
-		}
-		if loopWritesOrEscapesObject(&ast.BlockStmt{List: []ast.Stmt{st}}, info, obj) {
-			return sourceLoopPlan{}, false
-		}
-		if i < shrinkIdx {
-			hasContinue := false
-			ast.Inspect(st, func(n ast.Node) bool {
-				if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.CONTINUE {
-					hasContinue = true
-					return false
-				}
-				return !hasContinue
-			})
-			if hasContinue {
-				return sourceLoopPlan{}, false
-			}
-		}
-	}
-	return sourceLoopPlan{maximumIterations: 64, hasStaticMaximum: true}, true
-}
-
-// planShrinkingSliceLoop proves termination of loops guarded by len(s) > c or
-// len(s) >= c where every non-exiting path strictly slices s = s[k:] (k >= 1).
-func isEmptyStringLiteral(expr ast.Expr, info *types.Info) bool {
-	if expr == nil || info == nil {
-		return false
-	}
-	if tv, ok := info.Types[unparen(expr)]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
-		return constant.StringVal(tv.Value) == ""
-	}
-	return false
-}
-
-func planShrinkingSliceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || loop.Post != nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	var seqObj types.Object
-	var findLenGuard func(expr ast.Expr) bool
-	findLenGuard = func(expr ast.Expr) bool {
-		bin, ok := unparen(expr).(*ast.BinaryExpr)
-		if !ok {
-			return false
-		}
-		if bin.Op == token.LAND {
-			return findLenGuard(bin.X) || findLenGuard(bin.Y)
-		}
-		if bin.Op == token.NEQ {
-			if id, ok := unparen(bin.X).(*ast.Ident); ok && isEmptyStringLiteral(bin.Y, info) {
-				if obj := info.Uses[id]; obj != nil && isStringType(obj.Type()) {
-					seqObj = obj
-					return true
-				}
-			}
-			if id, ok := unparen(bin.Y).(*ast.Ident); ok && isEmptyStringLiteral(bin.X, info) {
-				if obj := info.Uses[id]; obj != nil && isStringType(obj.Type()) {
-					seqObj = obj
-					return true
-				}
-			}
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		obj, ok := sequenceLengthBoundObject(lhs, info)
-		if !ok {
-			obj, ok = sequenceLengthBoundObject(rhs, info)
-			if !ok {
-				return false
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		c, ok := constantInt64(rhs, info)
-		if !ok {
-			return false
-		}
-		if (op == token.GTR && c >= 0) || (op == token.GEQ && c >= 1) || (op == token.NEQ && c == 0) {
-			seqObj = obj
-			return true
-		}
-		return false
-	}
-	if !findLenGuard(loop.Cond) || seqObj == nil {
-		return sourceLoopPlan{}, false
-	}
-	if loop.Init != nil && !stmtOnlyInitsObject(loop.Init, info, seqObj) {
-		return sourceLoopPlan{}, false
-	}
-	if objectEscapesOrGo(functionBody, info, seqObj) {
-		return sourceLoopPlan{}, false
-	}
-	isShrinkSliceRHS := func(rhs ast.Expr) bool {
-		sl, ok := unparen(rhs).(*ast.SliceExpr)
-		if !ok {
-			return false
-		}
-		base, ok := unparen(sl.X).(*ast.Ident)
-		if !ok || info.Uses[base] != seqObj {
-			return false
-		}
-		// Left-shrink: s = s[low:] or s = s[low:hi] (low >= 1 or positive integer step).
-		if sl.Low != nil {
-			if low, ok := constantInt64(sl.Low, info); ok && low >= 1 {
-				return true
-			}
-			if bin, ok := unparen(sl.Low).(*ast.BinaryExpr); ok && bin.Op == token.ADD {
-				if c, okC := constantInt64(bin.Y, info); okC && c >= 1 {
-					return true
-				}
-				if c, okC := constantInt64(bin.X, info); okC && c >= 1 {
-					return true
-				}
-			}
-			if id, ok := unparen(sl.Low).(*ast.Ident); ok {
-				if obj := info.Uses[id]; obj != nil && isInteger(obj.Type()) {
-					return true
-				}
-			}
-		}
-		// Right-shrink: s = s[:len(s)-k] or s = s[0:len(s)-k] or s = s[:len(s)-w].
-		lowIsZeroOrNil := sl.Low == nil
-		if !lowIsZeroOrNil {
-			if c, ok := constantInt64(sl.Low, info); ok && c == 0 {
-				lowIsZeroOrNil = true
-			}
-		}
-		if lowIsZeroOrNil && sl.High != nil {
-			if bin, ok := unparen(sl.High).(*ast.BinaryExpr); ok && bin.Op == token.SUB {
-				if lenObj, ok := sequenceLengthBoundObject(bin.X, info); ok && lenObj == seqObj {
-					if c, okC := constantInt64(bin.Y, info); okC && c >= 1 {
-						return true
-					}
-					if id, okID := unparen(bin.Y).(*ast.Ident); okID {
-						if obj := info.Uses[id]; obj != nil && isInteger(obj.Type()) {
-							return true
-						}
-					}
-				}
-			}
-		}
-		return false
-	}
-	isShrinkAssign := func(stmt ast.Stmt) bool {
-		as, ok := stmt.(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN {
-			return false
-		}
-		if len(as.Lhs) == len(as.Rhs) {
-			for i, lhsExpr := range as.Lhs {
-				lhs, ok := unparen(lhsExpr).(*ast.Ident)
-				if ok && info.Uses[lhs] == seqObj && isShrinkSliceRHS(as.Rhs[i]) {
-					return true
-				}
-			}
-		}
-		// Multi-return scanner/cutter call: `..., s, ... = fn(s, ...)`.
-		if len(as.Lhs) >= 2 && len(as.Rhs) == 1 {
-			if call, ok := unparen(as.Rhs[0]).(*ast.CallExpr); ok && callTakesSequenceArg(call, seqObj, info) {
-				for _, lhsExpr := range as.Lhs {
-					if lhs, ok := unparen(lhsExpr).(*ast.Ident); ok && info.Uses[lhs] == seqObj {
-						return true
-					}
-				}
-			}
-		}
-		return false
-	}
-	var blockAlwaysShrinksOrExits func(stmts []ast.Stmt) bool
-	blockAlwaysShrinksOrExits = func(stmts []ast.Stmt) bool {
-		shrunk := false
-		for _, st := range stmts {
-			if isShrinkAssign(st) {
-				shrunk = true
-				continue
-			}
-			switch s := st.(type) {
-			case *ast.ReturnStmt:
-				return true
-			case *ast.BranchStmt:
-				if s.Tok == token.BREAK {
-					return true
-				}
-				if s.Tok == token.CONTINUE {
-					return shrunk
-				}
-			case *ast.IfStmt:
-				if shrunk {
-					continue
-				}
-				if s.Else != nil {
-					switch eb := s.Else.(type) {
-					case *ast.BlockStmt:
-						if blockAlwaysShrinksOrExits(s.Body.List) && blockAlwaysShrinksOrExits(eb.List) {
-							return true
-						}
-					case *ast.IfStmt:
-						if blockAlwaysShrinksOrExits(s.Body.List) && blockAlwaysShrinksOrExits([]ast.Stmt{eb}) {
-							return true
-						}
-					}
-				}
-			case *ast.SwitchStmt:
-				if shrunk || s.Body == nil {
-					continue
-				}
-				hasDefault := false
-				allOK := true
-				for _, c := range s.Body.List {
-					cc, ok := c.(*ast.CaseClause)
-					if !ok {
-						allOK = false
-						break
-					}
-					if cc.List == nil {
-						hasDefault = true
-					}
-					if !blockAlwaysShrinksOrExits(cc.Body) {
-						allOK = false
-						break
-					}
-				}
-				if hasDefault && allOK {
-					return true
-				}
-			}
-		}
-		return shrunk
-	}
-	if blockAlwaysShrinksOrExits(loop.Body.List) {
-		return sourceLoopPlan{}, true
-	}
-	return sourceLoopPlan{}, false
-}
-
-// boundMutatedOrAddressed reports whether obj is mutated or address-taken in lb,
-// or address-taken, captured-and-mutated in a closure, or exposed to a goroutine in fb.
-func boundMutatedOrAddressed(lb, fb *ast.BlockStmt, info *types.Info, obj types.Object) bool {
-	if obj == nil || info == nil {
-		return true
-	}
-	if lb != nil && loopWritesOrEscapesObject(lb, info, obj) {
-		return true
-	}
-	if fb != nil && objectEscapesOrGo(fb, info, obj) {
-		return true
-	}
-	return false
-}
-
-// loopWritesObjectOnContinuingPath reports whether obj is written or address-taken
-// on any path that can continue to the next iteration of lb. A write immediately
-// followed by return, break, or an outer labeled continue exits lb and cannot
-// mutate the bound for subsequent iterations.
-func loopWritesObjectOnContinuingPath(lb *ast.BlockStmt, info *types.Info, obj types.Object) bool {
-	if lb == nil || info == nil || obj == nil {
-		return false
-	}
-	innerLabels := make(map[string]bool)
-	ast.Inspect(lb, func(n ast.Node) bool {
-		if l, ok := n.(*ast.LabeledStmt); ok && l.Label != nil {
-			innerLabels[l.Label.Name] = true
-		}
-		return true
-	})
-	exitsLoop := func(st ast.Stmt) bool {
-		switch x := st.(type) {
-		case *ast.ReturnStmt:
-			return true
-		case *ast.BranchStmt:
-			if x.Tok == token.BREAK {
-				return true
-			}
-			if x.Tok == token.CONTINUE && x.Label != nil && !innerLabels[x.Label.Name] {
-				return true
-			}
-		}
-		return false
-	}
-	var walk func(stmts []ast.Stmt) bool
-	walk = func(stmts []ast.Stmt) bool {
-		for i, st := range stmts {
-			// If this statement is followed in the same block by an unconditional
-			// exit out of lb without any inner continue in between, writes here
-			// cannot reach the next iteration of lb.
-			if i+1 < len(stmts) && exitsLoop(stmts[i+1]) && !stmtHasContinue(st) {
-				continue
-			}
-			switch x := st.(type) {
-			case *ast.IfStmt:
-				if x.Init != nil && loopWritesOrEscapesObject(&ast.BlockStmt{List: []ast.Stmt{x.Init}}, info, obj) {
-					return true
-				}
-				if x.Body != nil && walk(x.Body.List) {
-					return true
-				}
-				switch eb := x.Else.(type) {
-				case *ast.BlockStmt:
-					if walk(eb.List) {
-						return true
-					}
-				case *ast.IfStmt:
-					if walk([]ast.Stmt{eb}) {
-						return true
-					}
-				}
-			case *ast.BlockStmt:
-				if walk(x.List) {
-					return true
-				}
-			default:
-				if loopWritesOrEscapesObject(&ast.BlockStmt{List: []ast.Stmt{st}}, info, obj) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	return walk(lb.List)
-}
-
-func objectEscapesOrGo(b *ast.BlockStmt, info *types.Info, obj types.Object) bool {
-	if b == nil || info == nil || obj == nil {
-		return false
-	}
-	escaped := false
-	ast.Inspect(b, func(n ast.Node) bool {
-		if n == nil || escaped {
-			return false
-		}
-		switch s := n.(type) {
-		case *ast.UnaryExpr:
-			if s.Op == token.AND {
-				if id, ok := unparen(s.X).(*ast.Ident); ok && info.Uses[id] == obj {
-					escaped = true
-					return false
-				}
-			}
-		case *ast.GoStmt:
-			escaped = true
-			return false
-		case *ast.FuncLit:
-			if s.Body != nil && loopWritesOrEscapesObject(s.Body, info, obj) {
-				escaped = true
-				return false
-			}
-		}
-		return true
-	})
-	return escaped
-}
-
-func stmtOnlyInitsObject(st ast.Stmt, info *types.Info, obj types.Object) bool {
-	as, ok := st.(*ast.AssignStmt)
-	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-		return false
-	}
-	id, ok := unparen(as.Lhs[0]).(*ast.Ident)
-	if !ok {
-		return false
-	}
-	o := info.Defs[id]
-	if o == nil {
-		o = info.Uses[id]
-	}
-	return o == obj
-}
-
-func callTakesSequenceArg(call *ast.CallExpr, seq types.Object, info *types.Info) bool {
-	for _, arg := range call.Args {
-		a := unparen(arg)
-		if id, ok := a.(*ast.Ident); ok && info.Uses[id] == seq {
-			return true
-		}
-		if sl, ok := a.(*ast.SliceExpr); ok {
-			if id, ok := unparen(sl.X).(*ast.Ident); ok && info.Uses[id] == seq {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func exprUsesObj(e ast.Expr, info *types.Info, obj types.Object) bool {
-	id, ok := unparen(e).(*ast.Ident)
-	return ok && info.Uses[id] == obj
-}
-
-func exprIsBuiltinCall(e ast.Expr, info *types.Info, name string) (*ast.CallExpr, bool) {
-	c, ok := unparen(e).(*ast.CallExpr)
-	if !ok {
-		return nil, false
-	}
-	id, ok := unparen(c.Fun).(*ast.Ident)
-	if !ok || id.Name != name {
-		return nil, false
-	}
-	if _, ok := info.Uses[id].(*types.Builtin); !ok {
-		return nil, false
-	}
-	return c, true
-}
-
-func blockAlwaysExitsFunc(b *ast.BlockStmt) bool {
-	if b == nil || len(b.List) == 0 {
-		return false
-	}
-	switch last := b.List[len(b.List)-1].(type) {
-	case *ast.ReturnStmt:
-		return true
-	case *ast.ExprStmt:
-		if c, ok := unparen(last.X).(*ast.CallExpr); ok {
-			if id, ok := unparen(c.Fun).(*ast.Ident); ok && id.Name == "panic" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func blockAlwaysExitsLoop(b *ast.BlockStmt) bool {
-	if b == nil || len(b.List) == 0 {
-		return false
-	}
-	switch last := b.List[len(b.List)-1].(type) {
-	case *ast.ReturnStmt:
-		return true
-	case *ast.BranchStmt:
-		return last.Tok == token.BREAK
-	}
-	return false
-}
-
-func condImpliesSeqEmpty(e ast.Expr, info *types.Info, seq types.Object) bool {
-	bin, ok := unparen(e).(*ast.BinaryExpr)
-	if !ok {
-		return false
-	}
-	if bin.Op == token.LOR {
-		return condImpliesSeqEmpty(bin.X, info, seq) || condImpliesSeqEmpty(bin.Y, info, seq)
-	}
-	if bin.Op == token.EQL {
-		if exprUsesObj(bin.X, info, seq) && isEmptyStringLiteral(bin.Y, info) {
-			return true
-		}
-		if exprUsesObj(bin.Y, info, seq) && isEmptyStringLiteral(bin.X, info) {
-			return true
-		}
-	}
-	lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-	obj, ok := sequenceLengthBoundObject(lhs, info)
-	if !ok {
-		obj, ok = sequenceLengthBoundObject(rhs, info)
-		if !ok {
-			return false
-		}
-		rhs = lhs
-		op = reverseComparison(op)
-	}
-	if obj != seq {
-		return false
-	}
-	c, ok := constantInt64(rhs, info)
-	return ok && ((op == token.EQL && c == 0) || (op == token.LEQ && c <= 0) || (op == token.LSS && c <= 1))
-}
-
-func condImpliesSeqNonEmpty(e ast.Expr, info *types.Info, seq types.Object) bool {
-	bin, ok := unparen(e).(*ast.BinaryExpr)
-	if !ok {
-		return false
-	}
-	if bin.Op == token.LAND {
-		return condImpliesSeqNonEmpty(bin.X, info, seq) || condImpliesSeqNonEmpty(bin.Y, info, seq)
-	}
-	if bin.Op == token.NEQ {
-		if exprUsesObj(bin.X, info, seq) && isEmptyStringLiteral(bin.Y, info) || exprUsesObj(bin.Y, info, seq) && isEmptyStringLiteral(bin.X, info) {
-			return true
-		}
-	}
-	lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-	obj, ok := sequenceLengthBoundObject(lhs, info)
-	if !ok {
-		obj, ok = sequenceLengthBoundObject(rhs, info)
-		if !ok {
-			return false
-		}
-		rhs, op = lhs, reverseComparison(op)
-	}
-	if obj != seq {
-		return false
-	}
-	c, ok := constantInt64(rhs, info)
-	return ok && ((op == token.GTR && c >= 0) || (op == token.GEQ && c >= 1) || (op == token.NEQ && c == 0))
-}
-
-func condImpliesVarNonPositive(e ast.Expr, info *types.Info, v types.Object) bool {
-	bin, ok := unparen(e).(*ast.BinaryExpr)
-	if !ok {
-		return false
-	}
-	if bin.Op == token.LOR {
-		return condImpliesVarNonPositive(bin.X, info, v) || condImpliesVarNonPositive(bin.Y, info, v)
-	}
-	lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-	if !exprUsesObj(lhs, info, v) {
-		if !exprUsesObj(rhs, info, v) {
-			return false
-		}
-		rhs, op = lhs, reverseComparison(op)
-	}
-	c, ok := constantInt64(rhs, info)
-	return ok && ((op == token.EQL && c == 0) || (op == token.LEQ && c <= 0) || (op == token.LSS && c <= 1))
-}
-
-func condImpliesVarPositive(e ast.Expr, info *types.Info, v types.Object) bool {
-	bin, ok := unparen(e).(*ast.BinaryExpr)
-	if !ok {
-		return false
-	}
-	if bin.Op == token.LAND {
-		return condImpliesVarPositive(bin.X, info, v) || condImpliesVarPositive(bin.Y, info, v)
-	}
-	lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-	if !exprUsesObj(lhs, info, v) {
-		if !exprUsesObj(rhs, info, v) {
-			return false
-		}
-		rhs, op = lhs, reverseComparison(op)
-	}
-	c, ok := constantInt64(rhs, info)
-	return ok && ((op == token.GTR && c >= 0) || (op == token.GEQ && c >= 1))
-}
-
-func stmtContainsNode(root, target ast.Node) bool {
-	if root == nil || target == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(root, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		if n == target {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-// hasDominatingNonEmptyGuard reports whether fb proves len(seq) > 0 on every
-// control-flow path reaching l.
-func hasDominatingNonEmptyGuard(l *ast.ForStmt, fb *ast.BlockStmt, info *types.Info, seq types.Object) bool {
-	if l == nil || fb == nil || info == nil || seq == nil {
-		return false
-	}
-	var walk func(stmts []ast.Stmt) (found, proven bool)
-	walk = func(stmts []ast.Stmt) (bool, bool) {
-		guarded := false
-		for _, st := range stmts {
-			if st == l {
-				return true, guarded
-			}
-			if stmtContainsNode(st, l) {
-				switch s := st.(type) {
-				case *ast.IfStmt:
-					if stmtContainsNode(s.Body, l) {
-						_, p := walk(s.Body.List)
-						return true, guarded || p || condImpliesSeqNonEmpty(s.Cond, info, seq)
-					}
-					if s.Else != nil && stmtContainsNode(s.Else, l) {
-						switch eb := s.Else.(type) {
-						case *ast.BlockStmt:
-							_, p := walk(eb.List)
-							return true, guarded || p || condImpliesSeqEmpty(s.Cond, info, seq)
-						case *ast.IfStmt:
-							_, p := walk([]ast.Stmt{eb})
-							return true, guarded || p || condImpliesSeqEmpty(s.Cond, info, seq)
-						}
-					}
-				case *ast.BlockStmt:
-					_, p := walk(s.List)
-					return true, guarded || p
-				case *ast.ForStmt:
-					if s.Body != nil {
-						_, p := walk(s.Body.List)
-						return true, guarded || p
-					}
-				case *ast.RangeStmt:
-					if s.Body != nil {
-						_, p := walk(s.Body.List)
-						return true, guarded || p
-					}
-				case *ast.SwitchStmt:
-					if s.Body != nil {
-						for _, cl := range s.Body.List {
-							if cc, ok := cl.(*ast.CaseClause); ok && stmtContainsNode(cc, l) {
-								_, p := walk(cc.Body)
-								return true, guarded || p
-							}
-						}
-					}
-				}
-				return true, guarded
-			}
-			switch s := st.(type) {
-			case *ast.IfStmt:
-				if s.Else == nil && blockAlwaysExitsFunc(s.Body) && condImpliesSeqEmpty(s.Cond, info, seq) {
-					guarded = true
-				}
-			case *ast.SwitchStmt:
-				if s.Body == nil {
-					break
-				}
-				tagIsLen := s.Tag != nil && func() bool {
-					o, ok := sequenceLengthBoundObject(s.Tag, info)
-					return ok && o == seq
-				}()
-				for _, cl := range s.Body.List {
-					cc, ok := cl.(*ast.CaseClause)
-					if !ok || !blockAlwaysExitsFunc(&ast.BlockStmt{List: cc.Body}) {
-						continue
-					}
-					for _, ce := range cc.List {
-						if tagIsLen {
-							if c, ok := constantInt64(ce, info); ok && c == 0 {
-								guarded = true
-							}
-						} else if condImpliesSeqEmpty(ce, info, seq) {
-							guarded = true
-						}
-					}
-				}
-			}
-		}
-		return false, false
-	}
-	found, proven := walk(fb.List)
-	return found && proven
-}
-
-// hasDominatingPositiveInitOrGuard reports whether integer variable v is proven
-// >= 1 before l executes (via positive constant/copy/non-empty-len init or a
-// dominating guard).
-func hasDominatingPositiveInitOrGuard(l *ast.ForStmt, fb *ast.BlockStmt, info *types.Info, v types.Object, allowCopy bool) bool {
-	if l == nil || info == nil || v == nil {
-		return false
-	}
-	isPositiveRHS := func(rhs ast.Expr) bool {
-		if c, ok := constantInt64(rhs, info); ok && c >= 1 {
-			return true
-		}
-		if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok && hasDominatingNonEmptyGuard(l, fb, info, seqObj) {
-			return true
-		}
-		if allowCopy {
-			if _, ok := exprIsBuiltinCall(rhs, info, "copy"); ok {
-				return true
-			}
-		}
-		return false
-	}
-	if l.Init != nil {
-		if as, ok := l.Init.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
-			if id, ok := unparen(as.Lhs[0]).(*ast.Ident); ok && (info.Defs[id] == v || info.Uses[id] == v) {
-				if isPositiveRHS(as.Rhs[0]) {
-					return true
-				}
-			}
-		}
-	}
-	if fb == nil {
-		return false
-	}
-	var walk func(stmts []ast.Stmt) (found, proven bool)
-	walk = func(stmts []ast.Stmt) (bool, bool) {
-		ok := false
-		for _, st := range stmts {
-			if st == l {
-				return true, ok
-			}
-			if stmtContainsNode(st, l) {
-				switch s := st.(type) {
-				case *ast.IfStmt:
-					if stmtContainsNode(s.Body, l) {
-						_, p := walk(s.Body.List)
-						return true, ok || p || condImpliesVarPositive(s.Cond, info, v)
-					}
-					if s.Else != nil && stmtContainsNode(s.Else, l) {
-						switch eb := s.Else.(type) {
-						case *ast.BlockStmt:
-							_, p := walk(eb.List)
-							return true, ok || p || condImpliesVarNonPositive(s.Cond, info, v)
-						case *ast.IfStmt:
-							_, p := walk([]ast.Stmt{eb})
-							return true, ok || p || condImpliesVarNonPositive(s.Cond, info, v)
-						}
-					}
-				case *ast.BlockStmt:
-					_, p := walk(s.List)
-					return true, ok || p
-				case *ast.ForStmt:
-					if s.Body != nil {
-						_, p := walk(s.Body.List)
-						return true, ok || p
-					}
-				case *ast.RangeStmt:
-					if s.Body != nil {
-						_, p := walk(s.Body.List)
-						return true, ok || p
-					}
-				case *ast.SwitchStmt:
-					if s.Body != nil {
-						for _, cl := range s.Body.List {
-							if cc, okC := cl.(*ast.CaseClause); okC && stmtContainsNode(cc, l) {
-								_, p := walk(cc.Body)
-								return true, ok || p
-							}
-						}
-					}
-				case *ast.ReturnStmt:
-					for _, res := range s.Results {
-						if fl, okF := unparen(res).(*ast.FuncLit); okF && fl.Body != nil && stmtContainsNode(fl.Body, l) {
-							_, p := walk(fl.Body.List)
-							return true, ok || p
-						}
-					}
-				}
-				return true, ok
-			}
-			switch s := st.(type) {
-			case *ast.AssignStmt:
-				if len(s.Lhs) == len(s.Rhs) {
-					for i, lhs := range s.Lhs {
-						if id, okID := unparen(lhs).(*ast.Ident); okID && (info.Defs[id] == v || info.Uses[id] == v) {
-							ok = isPositiveRHS(s.Rhs[i])
-						}
-					}
-				}
-			case *ast.IfStmt:
-				if s.Else == nil && blockAlwaysExitsFunc(s.Body) && condImpliesVarNonPositive(s.Cond, info, v) {
-					ok = true
-				}
-			}
-		}
-		return false, false
-	}
-	found, proven := walk(fb.List)
-	return found && proven
-}
-
-func indexGuardMatch(e ast.Expr, info *types.Info, negative bool) (types.Object, bool) {
-	bin, ok := unparen(e).(*ast.BinaryExpr)
-	if !ok {
-		return nil, false
-	}
-	lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-	id, ok := lhs.(*ast.Ident)
-	if !ok {
-		id, ok = rhs.(*ast.Ident)
-		if !ok {
-			return nil, false
-		}
-		rhs, op = lhs, reverseComparison(op)
-	}
-	obj := info.Uses[id]
-	if obj == nil || !isInteger(obj.Type()) {
-		return nil, false
-	}
-	c, ok := constantInt64(rhs, info)
-	if !ok {
-		return nil, false
-	}
-	if negative {
-		if (op == token.LSS && c == 0) || (op == token.EQL && c == -1) || (op == token.LEQ && c == -1) {
-			return obj, true
-		}
-	} else if (op == token.GEQ && c == 0) || (op == token.GTR && c == -1) || (op == token.NEQ && c == -1) {
-		return obj, true
-	}
-	return nil, false
-}
-
-func isNegativeIndexGuard(e ast.Expr, info *types.Info) (types.Object, bool) {
-	return indexGuardMatch(e, info, true)
-}
-
-func isNonNegativeIndexGuard(e ast.Expr, info *types.Info) (types.Object, bool) {
-	return indexGuardMatch(e, info, false)
-}
-
-// planFindAndShrinkLoop proves termination of find-and-shrink loops.
-func planFindAndShrinkLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if l == nil || info == nil || l.Body == nil || loopHasGoto(l.Body) {
-		return sourceLoopPlan{}, false
-	}
-	isPositiveStep := func(e ast.Expr) bool {
-		if c, ok := constantInt64(e, info); ok && c >= 1 {
-			return true
-		}
-		if sepObj, ok := sequenceLengthBoundObject(e, info); ok {
-			return !boundMutatedOrAddressed(l.Body, fb, info, sepObj) && hasDominatingNonEmptyGuard(l, fb, info, sepObj)
-		}
-		if id, ok := unparen(e).(*ast.Ident); ok {
-			if kObj := info.Uses[id]; kObj != nil && isInteger(kObj.Type()) {
-				return !boundMutatedOrAddressed(l.Body, fb, info, kObj) && hasDominatingPositiveInitOrGuard(l, fb, info, kObj, false)
-			}
-		}
-		return false
-	}
-	isFindShrinkAssign := func(st ast.Stmt, idxObj types.Object) (types.Object, bool) {
-		as, ok := st.(*ast.AssignStmt)
-		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-			return nil, false
-		}
-		lhsID, ok := unparen(as.Lhs[0]).(*ast.Ident)
-		if !ok {
-			return nil, false
-		}
-		seqObj := info.Uses[lhsID]
-		if seqObj == nil || !isLenSequenceType(seqObj.Type()) || objectEscapesOrGo(fb, info, seqObj) {
-			return nil, false
-		}
-		sl, ok := unparen(as.Rhs[0]).(*ast.SliceExpr)
-		if !ok || sl.Low == nil || !exprUsesObj(sl.X, info, seqObj) {
-			return nil, false
-		}
-		bin, ok := unparen(sl.Low).(*ast.BinaryExpr)
-		if !ok || bin.Op != token.ADD {
-			return nil, false
-		}
-		if exprUsesObj(bin.X, info, idxObj) && isPositiveStep(bin.Y) {
-			return seqObj, true
-		}
-		if exprUsesObj(bin.Y, info, idxObj) && isPositiveStep(bin.X) {
-			return seqObj, true
-		}
-		return nil, false
-	}
-
-	// Mode A: Headerless `for {}` find-and-shrink loop.
-	if l.Init == nil && l.Cond == nil && l.Post == nil {
-		for gi, st := range l.Body.List {
-			ifSt, ok := st.(*ast.IfStmt)
-			if !ok {
-				continue
-			}
-			var idxObj types.Object
-			var rest []ast.Stmt
-			if obj, okNeg := isNegativeIndexGuard(ifSt.Cond, info); okNeg && blockAlwaysExitsLoop(ifSt.Body) {
-				idxObj = obj
-				if ifSt.Else != nil {
-					if eb, okB := ifSt.Else.(*ast.BlockStmt); okB {
-						rest = eb.List
-					}
-				} else {
-					rest = l.Body.List[gi+1:]
-				}
-			} else if obj, okPos := isNonNegativeIndexGuard(ifSt.Cond, info); okPos {
-				if eb, okB := ifSt.Else.(*ast.BlockStmt); okB && blockAlwaysExitsLoop(eb) {
-					idxObj = obj
-					rest = ifSt.Body.List
-				}
-			}
-			if idxObj == nil || len(rest) == 0 {
-				continue
-			}
-			// Check every continuing path in rest shrinks some seqObj via s = s[idx+step:].
-			var candidateSeq types.Object
-			for _, rs := range rest {
-				if seq, ok := isFindShrinkAssign(rs, idxObj); ok {
-					candidateSeq = seq
-					break
-				}
-			}
-			if candidateSeq == nil {
-				continue
-			}
-			// Ensure no non-shrinking writes to candidateSeq in the whole loop body.
-			badWrite := false
-			ast.Inspect(l.Body, func(n ast.Node) bool {
-				if n == nil || badWrite {
-					return false
-				}
-				if s, ok := n.(ast.Stmt); ok {
-					if seq, okS := isFindShrinkAssign(s, idxObj); okS && seq == candidateSeq {
-						return false
-					}
-				}
-				if as, ok := n.(*ast.AssignStmt); ok {
-					for _, lhs := range as.Lhs {
-						if exprUsesObj(lhs, info, candidateSeq) {
-							badWrite = true
-							return false
-						}
-					}
-				}
-				return true
-			})
-			if badWrite {
-				continue
-			}
-			var shrinksAll func(stmts []ast.Stmt) bool
-			shrinksAll = func(stmts []ast.Stmt) bool {
-				shrunk := false
-				for _, s := range stmts {
-					if seq, ok := isFindShrinkAssign(s, idxObj); ok && seq == candidateSeq {
-						shrunk = true
-						continue
-					}
-					switch x := s.(type) {
-					case *ast.ReturnStmt:
-						return true
-					case *ast.BranchStmt:
-						if x.Tok == token.BREAK {
-							return true
-						}
-						if x.Tok == token.CONTINUE {
-							return shrunk
-						}
-					case *ast.IfStmt:
-						if shrunk {
-							continue
-						}
-						if eb, ok := x.Else.(*ast.BlockStmt); ok {
-							if shrinksAll(x.Body.List) && shrinksAll(eb.List) {
-								return true
-							}
-						}
-					}
-				}
-				return shrunk
-			}
-			if shrinksAll(rest) && !stmtHasContinue(&ast.BlockStmt{List: l.Body.List[:gi]}) {
-				return sourceLoopPlan{}, true
-			}
-		}
-		return sourceLoopPlan{}, false
-	}
-
-	// Mode B: Combined counter + shrink loop (e.g. strings.genSplit / bytes.genSplit).
-	if l.Cond == nil {
-		return sourceLoopPlan{}, false
-	}
-	hasBreakOrShrink := false
-	ast.Inspect(l.Body, func(n ast.Node) bool {
-		if hasBreakOrShrink {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.BranchStmt:
-			if x.Tok == token.BREAK {
-				hasBreakOrShrink = true
-				return false
-			}
-		case *ast.AssignStmt:
-			if x.Tok == token.ASSIGN && len(x.Lhs) == 1 && len(x.Rhs) == 1 {
-				if id, ok := unparen(x.Lhs[0]).(*ast.Ident); ok {
-					if o := info.Uses[id]; o != nil && isLenSequenceType(o.Type()) {
-						if sl, ok := unparen(x.Rhs[0]).(*ast.SliceExpr); ok && sl.Low != nil && exprUsesObj(sl.X, info, o) {
-							hasBreakOrShrink = true
-							return false
-						}
-					}
-				}
-			}
-		}
-		return true
-	})
-	if !hasBreakOrShrink {
-		return sourceLoopPlan{}, false
-	}
-	var cands []types.Object
-	var collectLt func(e ast.Expr)
-	collectLt = func(e ast.Expr) {
-		bin, ok := unparen(e).(*ast.BinaryExpr)
-		if !ok {
-			return
-		}
-		if bin.Op == token.LAND {
-			collectLt(bin.X)
-			collectLt(bin.Y)
-			return
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		id, ok := lhs.(*ast.Ident)
-		if !ok {
-			id, ok = rhs.(*ast.Ident)
-			if !ok {
-				return
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		if op != token.LSS {
-			return
-		}
-		obj := info.Uses[id]
-		if obj == nil || !isInteger(obj.Type()) || objectEscapesOrGo(fb, info, obj) {
-			return
-		}
-		if _, ok := constantInt64(rhs, info); ok {
-			cands = append(cands, obj)
-		} else if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok && !boundMutatedOrAddressed(l.Body, fb, info, seqObj) {
-			cands = append(cands, obj)
-		} else if bID, ok := rhs.(*ast.Ident); ok {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-				cands = append(cands, obj)
-			}
-		}
-	}
-	collectLt(l.Cond)
-	for _, ctr := range cands {
-		if l.Post != nil {
-			step, postObj, ok := loopPostStep(l.Post, info)
-			if ok && postObj == ctr && step == 1 && !loopWritesOrEscapesObject(l.Body, info, ctr) {
-				return sourceLoopPlan{}, true
-			}
-			continue
-		}
-		isUnitInc := func(st ast.Stmt) bool {
-			step, obj, ok := loopPostStep(st, info)
-			return ok && obj == ctr && step == 1
-		}
-		badWrite := false
-		ast.Inspect(l.Body, func(n ast.Node) bool {
-			if n == nil || badWrite {
-				return false
-			}
-			if st, ok := n.(ast.Stmt); ok && isUnitInc(st) {
-				return false
-			}
-			switch s := n.(type) {
-			case *ast.IncDecStmt:
-				if exprUsesObj(s.X, info, ctr) {
-					badWrite = true
-				}
-			case *ast.AssignStmt:
-				for _, lh := range s.Lhs {
-					if exprUsesObj(lh, info, ctr) {
-						badWrite = true
-					}
-				}
-			}
-			return !badWrite
-		})
-		if badWrite {
-			continue
-		}
-		var alwaysInc func(stmts []ast.Stmt) bool
-		alwaysInc = func(stmts []ast.Stmt) bool {
-			done := false
-			for _, st := range stmts {
-				if isUnitInc(st) {
-					done = true
-					continue
-				}
-				switch x := st.(type) {
-				case *ast.ReturnStmt:
-					return true
-				case *ast.BranchStmt:
-					if x.Tok == token.BREAK {
-						return true
-					}
-					if x.Tok == token.CONTINUE {
-						return done
-					}
-				case *ast.IfStmt:
-					if done {
-						continue
-					}
-					if eb, ok := x.Else.(*ast.BlockStmt); ok {
-						if alwaysInc(x.Body.List) && alwaysInc(eb.List) {
-							return true
-						}
-					}
-				}
-			}
-			return done
-		}
-		if alwaysInc(l.Body.List) {
-			return sourceLoopPlan{}, true
-		}
-	}
-	return sourceLoopPlan{}, false
-}
-
-// planFiniteOrbitAndShrinkingGuardsLoop proves:
-//   - Bounded-domain finite orbit loops such as `for r != sr && r < tr { r = unicode.SimpleFold(r) }`
-//   - Backward index decrement loops `for i := len(s); i > 0; { _, size := DecodeLastRune*(s[:i]); i -= size }`
-//     (and `for i > 0 [&& cond] { ...; i -= size }` / `i = i - size`).
-func planFiniteOrbitAndShrinkingGuardsLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if l == nil || info == nil || l.Body == nil || l.Cond == nil || l.Post != nil || loopHasGoto(l.Body) {
-		return sourceLoopPlan{}, false
-	}
-
-	// Collect all top-level && conjuncts.
-	var conjuncts []*ast.BinaryExpr
-	var flatten func(e ast.Expr)
-	flatten = func(e ast.Expr) {
-		bin, ok := unparen(e).(*ast.BinaryExpr)
-		if !ok {
-			return
-		}
-		if bin.Op == token.LAND {
-			flatten(bin.X)
-			flatten(bin.Y)
-			return
-		}
-		conjuncts = append(conjuncts, bin)
-	}
-	flatten(l.Cond)
-
-	// Part A: Finite orbit loop `for r != sr && r < tr { r = f(r) }`.
-	if l.Init == nil && len(conjuncts) >= 2 {
-		neqBounds := make(map[types.Object]bool)
-		ordBounds := make(map[types.Object]bool)
-		for _, bin := range conjuncts {
-			lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-			for pass := 0; pass < 2; pass++ {
-				if id, ok := lhs.(*ast.Ident); ok {
-					obj := info.Uses[id]
-					if obj != nil && isInteger(obj.Type()) && !objectEscapesOrGo(fb, info, obj) {
-						boundOK := false
-						if _, isConst := constantInt64(rhs, info); isConst {
-							boundOK = true
-						} else if bID, okB := rhs.(*ast.Ident); okB {
-							if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-								boundOK = true
-							}
-						}
-						if boundOK {
-							switch op {
-							case token.NEQ:
-								neqBounds[obj] = true
-							case token.LSS, token.GTR:
-								ordBounds[obj] = true
-							}
-						}
-					}
-				}
-				lhs, rhs = rhs, lhs
-				op = reverseComparison(op)
-			}
-		}
-		for obj := range neqBounds {
-			if !ordBounds[obj] {
-				continue
-			}
-			isOrbitStep := func(st ast.Stmt) bool {
-				as, ok := st.(*ast.AssignStmt)
-				if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-					return false
-				}
-				if !exprUsesObj(as.Lhs[0], info, obj) {
-					return false
-				}
-				call, ok := unparen(as.Rhs[0]).(*ast.CallExpr)
-				if !ok || len(call.Args) != 1 {
-					return false
-				}
-				return exprUsesObj(call.Args[0], info, obj)
-			}
-			badWrite := false
-			ast.Inspect(l.Body, func(n ast.Node) bool {
-				if n == nil || badWrite {
-					return false
-				}
-				if st, ok := n.(ast.Stmt); ok && isOrbitStep(st) {
-					return false
-				}
-				switch s := n.(type) {
-				case *ast.IncDecStmt:
-					if exprUsesObj(s.X, info, obj) {
-						badWrite = true
-					}
-				case *ast.AssignStmt:
-					for _, lh := range s.Lhs {
-						if exprUsesObj(lh, info, obj) {
-							badWrite = true
-						}
-					}
-				}
-				return !badWrite
-			})
-			if badWrite {
-				continue
-			}
-			stepped := false
-			for _, st := range l.Body.List {
-				if isOrbitStep(st) {
-					stepped = true
-					break
-				}
-				if stmtHasContinue(st) {
-					stepped = false
-					break
-				}
-			}
-			if stepped {
-				return sourceLoopPlan{}, true
-			}
-		}
-	}
-
-	// Part B: Backward index decrement loop `for [i := len(s);] i > 0 [&& cond] { ...; i -= size / i = i - size }`.
-	for _, bin := range conjuncts {
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		id, ok := lhs.(*ast.Ident)
-		if !ok {
-			id, ok = rhs.(*ast.Ident)
-			if !ok {
-				continue
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		obj := info.Uses[id]
-		if obj == nil || !isInteger(obj.Type()) || objectEscapesOrGo(fb, info, obj) {
-			continue
-		}
-		if l.Init != nil && !stmtOnlyInitsObject(l.Init, info, obj) {
-			continue
-		}
-		boundOK := false
-		switch op {
-		case token.GTR:
-			if c, ok := constantInt64(rhs, info); ok && c >= -1 {
-				boundOK = true
-			} else if bID, ok := rhs.(*ast.Ident); ok {
-				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-					boundOK = true
-				}
-			}
-		case token.GEQ:
-			if c, ok := constantInt64(rhs, info); ok && c >= 0 {
-				boundOK = true
-			} else if bID, ok := rhs.(*ast.Ident); ok {
-				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-					boundOK = true
-				}
-			}
-		}
-		if !boundOK {
-			continue
-		}
-		isDecStep := func(st ast.Stmt) bool {
-			if inc, ok := st.(*ast.IncDecStmt); ok && inc.Tok == token.DEC && exprUsesObj(inc.X, info, obj) {
-				return true
-			}
-			as, ok := st.(*ast.AssignStmt)
-			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !exprUsesObj(as.Lhs[0], info, obj) {
-				return false
-			}
-			isPosOrVar := func(e ast.Expr) bool {
-				if c, ok := constantInt64(e, info); ok {
-					return c >= 1
-				}
-				if rid, ok := unparen(e).(*ast.Ident); ok {
-					if ro := info.Uses[rid]; ro != nil && ro != obj && isInteger(ro.Type()) {
-						return true
-					}
-				}
-				return false
-			}
-			if as.Tok == token.SUB_ASSIGN {
-				return isPosOrVar(as.Rhs[0])
-			}
-			if as.Tok == token.ASSIGN {
-				if b, ok := unparen(as.Rhs[0]).(*ast.BinaryExpr); ok && b.Op == token.SUB && exprUsesObj(b.X, info, obj) {
-					return isPosOrVar(b.Y)
-				}
-			}
-			return false
-		}
-		badWrite := false
-		ast.Inspect(l.Body, func(n ast.Node) bool {
-			if n == nil || badWrite {
-				return false
-			}
-			if st, ok := n.(ast.Stmt); ok && isDecStep(st) {
-				return false
-			}
-			switch s := n.(type) {
-			case *ast.IncDecStmt:
-				if exprUsesObj(s.X, info, obj) {
-					badWrite = true
-				}
-			case *ast.AssignStmt:
-				for _, lh := range s.Lhs {
-					if exprUsesObj(lh, info, obj) {
-						badWrite = true
-					}
-				}
-			}
-			return !badWrite
-		})
-		if badWrite {
-			continue
-		}
-		var alwaysDec func(stmts []ast.Stmt) bool
-		alwaysDec = func(stmts []ast.Stmt) bool {
-			dec := false
-			for _, st := range stmts {
-				if isDecStep(st) {
-					dec = true
-					continue
-				}
-				switch x := st.(type) {
-				case *ast.ReturnStmt:
-					return true
-				case *ast.BranchStmt:
-					if x.Tok == token.BREAK {
-						return true
-					}
-					if x.Tok == token.CONTINUE {
-						return dec
-					}
-				case *ast.IfStmt:
-					if dec {
-						continue
-					}
-					if eb, ok := x.Else.(*ast.BlockStmt); ok {
-						if alwaysDec(x.Body.List) && alwaysDec(eb.List) {
-							return true
-						}
-					}
-				}
-			}
-			return dec
-		}
-		if alwaysDec(l.Body.List) {
-			return sourceLoopPlan{}, true
-		}
-	}
-	return sourceLoopPlan{}, false
-}
-
-type fieldCursor struct {
-	base  types.Object
-	field types.Object
-}
-
-func extractFieldCursor(e ast.Expr, info *types.Info) (fieldCursor, bool) {
-	sel, ok := unparen(e).(*ast.SelectorExpr)
-	if !ok {
-		return fieldCursor{}, false
-	}
-	id, ok := unparen(sel.X).(*ast.Ident)
-	if !ok {
-		return fieldCursor{}, false
-	}
-	base := info.Uses[id]
-	field := info.Uses[sel.Sel]
-	if base == nil || field == nil || !isInteger(field.Type()) {
-		return fieldCursor{}, false
-	}
-	return fieldCursor{base: base, field: field}, true
-}
-
-func sameFieldCursor(e ast.Expr, info *types.Info, fc fieldCursor) bool {
-	c, ok := extractFieldCursor(e, info)
-	return ok && c == fc
-}
-
-func isWriteMethodName(name string) bool {
-	switch name {
-	case "Write", "WriteString", "WriteByte", "WriteRune":
-		return true
-	}
-	return len(name) > 6 && name[:6] == "Append"
-}
-
-// planMultiCursorAndBufferGrowthLoop proves:
-//   - Outer cursor loops `for r < n` containing nested inner advancing loops
-//     `for ; r < n && s[r] != '/'; r++` (path.Clean, filepath.Clean, strings.Fields).
-//   - Bounded inner backtrack/advance field-cursor loops (`for out.w > dotdot && ... { out.w-- }`).
-//   - Headerless error-guarded shrinking scanner loops (path.matchChunk / filepath.matchChunk).
-//   - Additive/doubling buffer growth loops (`for b.Len() < n`, `for bp < len(b) { bp += copy(...) }`,
-//     `for bp < n { bp *= 2 }`).
-func planMultiCursorAndBufferGrowthLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if l == nil || info == nil || l.Body == nil || loopHasGoto(l.Body) {
-		return sourceLoopPlan{}, false
-	}
-
-	// Sub-planner C: Headerless error-guarded shrinking scanner loop (e.g. matchChunk inner `for {}`).
-	if l.Init == nil && l.Cond == nil && l.Post == nil {
-		if planHeaderlessErrorGuardedShrinkLoop(l, info, fb) {
-			return sourceLoopPlan{}, true
-		}
-		return sourceLoopPlan{}, false
-	}
-	if l.Cond == nil {
-		return sourceLoopPlan{}, false
-	}
-
-	// Sub-planner A: Outer cursor loop `for r < n` with nested inner advancing loops.
-	if planOuterCursorWithInnerAdvanceLoop(l, info, fb) {
-		return sourceLoopPlan{}, true
-	}
-
-	// Sub-planner B: Bounded field-cursor backtrack/advance loop (`for out.w > dotdot && ... { out.w-- }`).
-	if planFieldCursorLoop(l, info, fb) {
-		return sourceLoopPlan{}, true
-	}
-
-	// Sub-planner D: Additive / doubling buffer growth loops.
-	if planBufferGrowthLoop(l, info, fb) {
-		return sourceLoopPlan{}, true
-	}
-
-	return sourceLoopPlan{}, false
-}
-
-func planOuterCursorWithInnerAdvanceLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) bool {
-	if l.Post != nil {
-		return false
-	}
-	var cands []types.Object
-	var visit func(e ast.Expr)
-	visit = func(e ast.Expr) {
-		bin, ok := unparen(e).(*ast.BinaryExpr)
-		if !ok {
-			return
-		}
-		if bin.Op == token.LAND {
-			visit(bin.X)
-			visit(bin.Y)
-			return
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		id, ok := lhs.(*ast.Ident)
-		if !ok {
-			id, ok = rhs.(*ast.Ident)
-			if !ok {
-				return
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		if op != token.LSS {
-			return
-		}
-		obj := info.Uses[id]
-		if obj == nil || !isInteger(obj.Type()) || objectEscapesOrGo(fb, info, obj) {
-			return
-		}
-		if _, ok := constantInt64(rhs, info); ok {
-			cands = append(cands, obj)
-		} else if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok && !boundMutatedOrAddressed(l.Body, fb, info, seqObj) {
-			cands = append(cands, obj)
-		} else if bID, ok := rhs.(*ast.Ident); ok {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-				cands = append(cands, obj)
-			}
-		}
-	}
-	visit(l.Cond)
-
-	for _, rObj := range cands {
-		isForwardStmt := func(st ast.Stmt) bool {
-			if inc, ok := st.(*ast.IncDecStmt); ok && inc.Tok == token.INC && exprUsesObj(inc.X, info, rObj) {
-				return true
-			}
-			as, ok := st.(*ast.AssignStmt)
-			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !exprUsesObj(as.Lhs[0], info, rObj) {
-				return false
-			}
-			isPos := func(e ast.Expr) bool {
-				if c, ok := constantInt64(e, info); ok {
-					return c >= 1
-				}
-				if rid, ok := unparen(e).(*ast.Ident); ok {
-					if ro := info.Uses[rid]; ro != nil && ro != rObj && isInteger(ro.Type()) {
-						return true
-					}
-				}
-				return false
-			}
-			if as.Tok == token.ADD_ASSIGN {
-				return isPos(as.Rhs[0])
-			}
-			if as.Tok == token.ASSIGN {
-				if b, ok := unparen(as.Rhs[0]).(*ast.BinaryExpr); ok && b.Op == token.ADD {
-					return (exprUsesObj(b.X, info, rObj) && isPos(b.Y)) || (exprUsesObj(b.Y, info, rObj) && isPos(b.X))
-				}
-			}
-			return false
-		}
-		isInnerAdvanceLoop := func(inner *ast.ForStmt) bool {
-			if inner == nil || inner.Cond == nil || inner.Init != nil || loopHasGoto(inner.Body) {
-				return false
-			}
-			// Inner loop must guard rObj < ... and advance rObj via Post or Body.
-			hasLt := false
-			var checkLt func(e ast.Expr)
-			checkLt = func(e ast.Expr) {
-				bin, ok := unparen(e).(*ast.BinaryExpr)
-				if !ok {
-					return
-				}
-				if bin.Op == token.LAND {
-					checkLt(bin.X)
-					checkLt(bin.Y)
-					return
-				}
-				lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-				if exprUsesObj(lhs, info, rObj) && op == token.LSS {
-					hasLt = true
-				} else if exprUsesObj(rhs, info, rObj) && op == token.GTR {
-					hasLt = true
-				}
-			}
-			checkLt(inner.Cond)
-			if !hasLt {
-				return false
-			}
-			if inner.Post != nil && isForwardStmt(inner.Post) {
-				return true
-			}
-			if inner.Body != nil {
-				for _, st := range inner.Body.List {
-					if isForwardStmt(st) {
-						return true
-					}
-				}
-			}
-			return false
-		}
-		// Reject if any write to rObj anywhere in l.Body is not a forward step.
-		badWrite := false
-		ast.Inspect(l.Body, func(n ast.Node) bool {
-			if n == nil || badWrite {
-				return false
-			}
-			if st, ok := n.(ast.Stmt); ok && isForwardStmt(st) {
-				return false
-			}
-			switch s := n.(type) {
-			case *ast.IncDecStmt:
-				if exprUsesObj(s.X, info, rObj) {
-					badWrite = true
-				}
-			case *ast.AssignStmt:
-				for _, lh := range s.Lhs {
-					if exprUsesObj(lh, info, rObj) {
-						badWrite = true
-					}
-				}
-			}
-			return !badWrite
-		})
-		if badWrite {
-			continue
-		}
-		var alwaysAdvances func(stmts []ast.Stmt) bool
-		alwaysAdvances = func(stmts []ast.Stmt) bool {
-			adv := false
-			for _, st := range stmts {
-				if isForwardStmt(st) {
-					adv = true
-					continue
-				}
-				switch x := st.(type) {
-				case *ast.ForStmt:
-					if isInnerAdvanceLoop(x) {
-						adv = true
-					}
-				case *ast.ReturnStmt:
-					return true
-				case *ast.BranchStmt:
-					if x.Tok == token.BREAK {
-						return true
-					}
-					if x.Tok == token.CONTINUE {
-						return adv
-					}
-				case *ast.IfStmt:
-					if adv {
-						continue
-					}
-					if x.Else != nil {
-						switch eb := x.Else.(type) {
-						case *ast.BlockStmt:
-							if alwaysAdvances(x.Body.List) && alwaysAdvances(eb.List) {
-								return true
-							}
-						case *ast.IfStmt:
-							if alwaysAdvances(x.Body.List) && alwaysAdvances([]ast.Stmt{eb}) {
-								return true
-							}
-						}
-					}
-				case *ast.SwitchStmt:
-					if adv || x.Body == nil {
-						continue
-					}
-					hasDefault := false
-					allOK := true
-					for _, cl := range x.Body.List {
-						cc, ok := cl.(*ast.CaseClause)
-						if !ok {
-							allOK = false
-							break
-						}
-						if cc.List == nil {
-							hasDefault = true
-						}
-						if !alwaysAdvances(cc.Body) {
-							allOK = false
-							break
-						}
-					}
-					if hasDefault && allOK {
-						return true
-					}
-				}
-			}
-			return adv
-		}
-		if alwaysAdvances(l.Body.List) {
-			return true
-		}
-	}
-	return false
-}
-
-func planFieldCursorLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) bool {
-	type fCand struct {
-		fc        fieldCursor
-		ascending bool
-	}
-	var cands []fCand
-	var visit func(e ast.Expr)
-	visit = func(e ast.Expr) {
-		bin, ok := unparen(e).(*ast.BinaryExpr)
-		if !ok {
-			return
-		}
-		if bin.Op == token.LAND {
-			visit(bin.X)
-			visit(bin.Y)
-			return
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		fc, ok := extractFieldCursor(lhs, info)
-		if !ok {
-			fc, ok = extractFieldCursor(rhs, info)
-			if !ok {
-				return
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		boundOK := false
-		if _, isConst := constantInt64(rhs, info); isConst {
-			boundOK = true
-		} else if bID, okB := rhs.(*ast.Ident); okB {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != fc.base && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-				boundOK = true
-			}
-		}
-		if !boundOK {
-			return
 		}
 		switch op {
+		case token.LSS, token.LEQ:
+			loPhi, hiPhi = pL, pR
 		case token.GTR, token.GEQ:
-			cands = append(cands, fCand{fc: fc, ascending: false})
-		case token.LSS:
-			cands = append(cands, fCand{fc: fc, ascending: true})
-		}
-	}
-	visit(l.Cond)
-
-	for _, c := range cands {
-		isStep := func(st ast.Stmt) bool {
-			if inc, ok := st.(*ast.IncDecStmt); ok && sameFieldCursor(inc.X, info, c.fc) {
-				return (c.ascending && inc.Tok == token.INC) || (!c.ascending && inc.Tok == token.DEC)
-			}
-			as, ok := st.(*ast.AssignStmt)
-			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !sameFieldCursor(as.Lhs[0], info, c.fc) {
-				return false
-			}
-			if k, okK := constantInt64(as.Rhs[0], info); okK && k >= 1 {
-				return (c.ascending && as.Tok == token.ADD_ASSIGN) || (!c.ascending && as.Tok == token.SUB_ASSIGN)
-			}
-			return false
-		}
-		badWrite := false
-		ast.Inspect(l.Body, func(n ast.Node) bool {
-			if n == nil || badWrite {
-				return false
-			}
-			if st, ok := n.(ast.Stmt); ok && isStep(st) {
-				return false
-			}
-			switch s := n.(type) {
-			case *ast.IncDecStmt:
-				if sameFieldCursor(s.X, info, c.fc) {
-					badWrite = true
-				}
-			case *ast.AssignStmt:
-				for _, lh := range s.Lhs {
-					if exprUsesObj(lh, info, c.fc.base) || sameFieldCursor(lh, info, c.fc) {
-						badWrite = true
-					}
-				}
-			}
-			return !badWrite
-		})
-		if badWrite {
-			continue
-		}
-		if l.Post != nil {
-			if isStep(l.Post) {
-				return true
-			}
-			continue
-		}
-		progressed := false
-		for _, st := range l.Body.List {
-			if isStep(st) {
-				progressed = true
-				continue
-			}
-			if stmtHasContinue(st) && !progressed {
-				progressed = false
-				break
-			}
-		}
-		if progressed {
-			return true
-		}
-	}
-	return false
-}
-
-func planHeaderlessErrorGuardedShrinkLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) bool {
-	if len(l.Body.List) < 2 {
-		return false
-	}
-	hasExit := false
-	ast.Inspect(l.Body, func(n ast.Node) bool {
-		if hasExit {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.ReturnStmt:
-			hasExit = true
-			return false
-		case *ast.BranchStmt:
-			if x.Tok == token.BREAK {
-				hasExit = true
-				return false
-			}
-		}
-		return true
-	})
-	if !hasExit {
-		return false
-	}
-	// Find `if ..., s, err = fn(s); err != nil { return/break }` in l.Body.
-	isErrNotNil := func(e ast.Expr, errObj types.Object) bool {
-		bin, ok := unparen(e).(*ast.BinaryExpr)
-		if !ok || bin.Op != token.NEQ {
-			return false
-		}
-		isNil := func(x ast.Expr) bool {
-			id, ok := unparen(x).(*ast.Ident)
-			return ok && id.Name == "nil"
-		}
-		return (exprUsesObj(bin.X, info, errObj) && isNil(bin.Y)) || (exprUsesObj(bin.Y, info, errObj) && isNil(bin.X))
-	}
-	extractScannerShrink := func(as *ast.AssignStmt) (seqObj, errObj types.Object, ok bool) {
-		if as == nil || len(as.Lhs) < 2 || len(as.Rhs) != 1 {
-			return nil, nil, false
-		}
-		call, okC := unparen(as.Rhs[0]).(*ast.CallExpr)
-		if !okC {
-			return nil, nil, false
-		}
-		for _, lh := range as.Lhs {
-			id, okID := unparen(lh).(*ast.Ident)
-			if !okID {
-				continue
-			}
-			o := info.Uses[id]
-			if o == nil {
-				o = info.Defs[id]
-			}
-			if o == nil {
-				continue
-			}
-			if isLenSequenceType(o.Type()) && callTakesSequenceArg(call, o, info) {
-				seqObj = o
-			}
-			if o.Type().String() == "error" {
-				errObj = o
-			}
-		}
-		return seqObj, errObj, seqObj != nil && errObj != nil
-	}
-	for i, st := range l.Body.List {
-		ifSt, ok := st.(*ast.IfStmt)
-		if !ok || !blockAlwaysExitsLoop(ifSt.Body) {
-			continue
-		}
-		var seqObj, errObj types.Object
-		if as, okA := ifSt.Init.(*ast.AssignStmt); okA {
-			seqObj, errObj, ok = extractScannerShrink(as)
-		} else if i > 0 {
-			if as, okA := l.Body.List[i-1].(*ast.AssignStmt); okA {
-				seqObj, errObj, ok = extractScannerShrink(as)
-			}
-		}
-		if !ok || !isErrNotNil(ifSt.Cond, errObj) || objectEscapesOrGo(fb, info, seqObj) {
-			continue
-		}
-		if !stmtHasContinue(&ast.BlockStmt{List: l.Body.List[:i]}) {
-			return true
-		}
-	}
-	return false
-}
-
-func planBufferGrowthLoop(l *ast.ForStmt, info *types.Info, fb *ast.BlockStmt) bool {
-	// Case 1: Method-based buffer length growth `for b.Len() < n { ... b.Write*(...) }`.
-	if l.Init == nil && l.Post == nil {
-		var checkMethodLen func(e ast.Expr) bool
-		checkMethodLen = func(e ast.Expr) bool {
-			bin, ok := unparen(e).(*ast.BinaryExpr)
-			if !ok {
-				return false
-			}
-			if bin.Op == token.LAND {
-				return checkMethodLen(bin.X) || checkMethodLen(bin.Y)
-			}
-			lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-			call, ok := lhs.(*ast.CallExpr)
-			if !ok {
-				call, ok = rhs.(*ast.CallExpr)
-				if !ok {
-					return false
-				}
-				rhs = lhs
-				op = reverseComparison(op)
-			}
-			if op != token.LSS || len(call.Args) != 0 {
-				return false
-			}
-			sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "Len" {
-				return false
-			}
-			recvID, ok := unparen(sel.X).(*ast.Ident)
-			if !ok {
-				return false
-			}
-			recvObj := info.Uses[recvID]
-			if recvObj == nil {
-				return false
-			}
-			boundOK := false
-			if _, isConst := constantInt64(rhs, info); isConst {
-				boundOK = true
-			} else if bID, okB := rhs.(*ast.Ident); okB {
-				if bObj := info.Uses[bID]; bObj != nil && bObj != recvObj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-					boundOK = true
-				}
-			}
-			if !boundOK {
-				return false
-			}
-			// Verify b is not reassigned or reset in l.Body and every continuing path calls a write method on b.
-			bad := false
-			ast.Inspect(l.Body, func(n ast.Node) bool {
-				if n == nil || bad {
-					return false
-				}
-				switch x := n.(type) {
-				case *ast.AssignStmt:
-					for _, lh := range x.Lhs {
-						if exprUsesObj(lh, info, recvObj) {
-							bad = true
-							return false
-						}
-					}
-				case *ast.CallExpr:
-					if s, okS := unparen(x.Fun).(*ast.SelectorExpr); okS && exprUsesObj(s.X, info, recvObj) {
-						if s.Sel.Name == "Reset" || s.Sel.Name == "Truncate" {
-							bad = true
-							return false
-						}
-					}
-				}
-				return true
-			})
-			if bad {
-				return false
-			}
-			isWriteCall := func(st ast.Stmt) bool {
-				var c *ast.CallExpr
-				switch x := st.(type) {
-				case *ast.ExprStmt:
-					c, _ = unparen(x.X).(*ast.CallExpr)
-				case *ast.AssignStmt:
-					if len(x.Rhs) == 1 {
-						c, _ = unparen(x.Rhs[0]).(*ast.CallExpr)
-					}
-				}
-				if c == nil {
-					return false
-				}
-				s, ok := unparen(c.Fun).(*ast.SelectorExpr)
-				return ok && exprUsesObj(s.X, info, recvObj) && isWriteMethodName(s.Sel.Name)
-			}
-			wrote := false
-			for _, st := range l.Body.List {
-				if isWriteCall(st) {
-					wrote = true
-					continue
-				}
-				if stmtHasContinue(st) && !wrote {
-					return false
-				}
-			}
-			return wrote
-		}
-		if checkMethodLen(l.Cond) {
-			return true
-		}
-	}
-
-	// Case 2: Integer doubling / copy growth (`for bp < bound { bp += copy(...) }` or `bp *= 2` / `bp <<= 1` / `bp += bp`).
-	var cands []types.Object
-	var visit func(e ast.Expr)
-	visit = func(e ast.Expr) {
-		bin, ok := unparen(e).(*ast.BinaryExpr)
-		if !ok {
-			return
-		}
-		if bin.Op == token.LAND {
-			visit(bin.X)
-			visit(bin.Y)
-			return
-		}
-		lhs, rhs, op := unparen(bin.X), unparen(bin.Y), bin.Op
-		id, ok := lhs.(*ast.Ident)
-		if !ok {
-			id, ok = rhs.(*ast.Ident)
-			if !ok {
-				return
-			}
-			rhs = lhs
+			loPhi, hiPhi = pR, pL
 			op = reverseComparison(op)
+		default:
+			continue
 		}
-		if op != token.LSS {
-			return
-		}
-		obj := info.Uses[id]
-		if obj == nil || !isInteger(obj.Type()) || objectEscapesOrGo(fb, info, obj) {
-			return
-		}
-		if _, ok := constantInt64(rhs, info); ok {
-			cands = append(cands, obj)
-		} else if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok && !boundMutatedOrAddressed(l.Body, fb, info, seqObj) {
-			cands = append(cands, obj)
-		} else if bID, ok := rhs.(*ast.Ident); ok {
-			if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(l.Body, fb, info, bObj) {
-				cands = append(cands, obj)
-			}
-		}
-	}
-	visit(l.Cond)
 
-	for _, bp := range cands {
-		if !hasDominatingPositiveInitOrGuard(l, fb, info, bp, true) {
-			continue
+		// Try binary search midpoint halving first.
+		if isBinarySearchUpdate(fn, nl, loPhi, hiPhi, op == token.LSS) {
+			nl.Proven = true
+			nl.Plan = LoopPlan{HasStaticMaximum: true, MaximumIterations: 65}
+			return true
 		}
-		isGrowthStmt := func(st ast.Stmt) bool {
-			as, ok := st.(*ast.AssignStmt)
-			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !exprUsesObj(as.Lhs[0], info, bp) {
-				return false
-			}
-			switch as.Tok {
-			case token.ADD_ASSIGN:
-				if _, ok := exprIsBuiltinCall(as.Rhs[0], info, "copy"); ok {
-					return true
-				}
-				return exprUsesObj(as.Rhs[0], info, bp)
-			case token.MUL_ASSIGN:
-				c, ok := constantInt64(as.Rhs[0], info)
-				return ok && c >= 2
-			case token.SHL_ASSIGN:
-				c, ok := constantInt64(as.Rhs[0], info)
-				return ok && c >= 1
-			case token.ASSIGN:
-				bin, ok := unparen(as.Rhs[0]).(*ast.BinaryExpr)
-				if !ok {
-					return false
-				}
-				switch bin.Op {
-				case token.MUL:
-					if exprUsesObj(bin.X, info, bp) {
-						c, ok := constantInt64(bin.Y, info)
-						return ok && c >= 2
-					}
-					if exprUsesObj(bin.Y, info, bp) {
-						c, ok := constantInt64(bin.X, info)
-						return ok && c >= 2
-					}
-				case token.SHL:
-					if exprUsesObj(bin.X, info, bp) {
-						c, ok := constantInt64(bin.Y, info)
-						return ok && c >= 1
-					}
-				case token.ADD:
-					if exprUsesObj(bin.X, info, bp) && exprUsesObj(bin.Y, info, bp) {
-						return true
-					}
-					if exprUsesObj(bin.X, info, bp) {
-						_, ok := exprIsBuiltinCall(bin.Y, info, "copy")
-						return ok
-					}
-					if exprUsesObj(bin.Y, info, bp) {
-						_, ok := exprIsBuiltinCall(bin.X, info, "copy")
-						return ok
-					}
-				}
-			}
-			return false
-		}
-		badWrite := false
-		ast.Inspect(l.Body, func(n ast.Node) bool {
-			if n == nil || badWrite {
-				return false
-			}
-			if st, ok := n.(ast.Stmt); ok && isGrowthStmt(st) {
-				return false
-			}
-			switch s := n.(type) {
-			case *ast.IncDecStmt:
-				if exprUsesObj(s.X, info, bp) {
-					badWrite = true
-				}
-			case *ast.AssignStmt:
-				for _, lh := range s.Lhs {
-					if exprUsesObj(lh, info, bp) {
-						badWrite = true
-					}
-				}
-			}
-			return !badWrite
-		})
-		if badWrite {
-			continue
-		}
-		if l.Post != nil {
-			if isGrowthStmt(l.Post) {
-				return true
-			}
-			continue
-		}
-		grew := false
-		for _, st := range l.Body.List {
-			if isGrowthStmt(st) {
-				grew = true
-				continue
-			}
-			if stmtHasContinue(st) && !grew {
-				grew = false
-				break
-			}
-		}
-		if grew {
+
+		// Try converging two-pointer loop: on every latch, lo advances >= 0,
+		// hi retreats <= 0, and (loDelta - hiDelta) >= 1.
+		if isConvergingTwoPointer(fn, nl, loPhi, hiPhi, op, g.term, preheader, analysis) {
+			nl.Proven = true
 			return true
 		}
 	}
 	return false
 }
 
-// planBodyIndexProgressLoop proves loops with a comparison guard on an index
-// variable (for i < bound { ... } or for i >= 0 { ... }) where every
-// non-exiting path through loop.Body monotonically advances i toward the bound.
-func planBodyIndexProgressLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || loop.Post != nil {
-		return sourceLoopPlan{}, false
-	}
-	// Collect top-level labels inside loop.Body so forward jumps to a label
-	// followed by unconditional progress (e.g. `goto next` -> `next: i++`) and
-	// exit jumps to labels outside loop.Body (e.g. `goto fallback`) are handled
-	// soundly while rejecting backward or progress-bypassing gotos.
-	topLabels := make(map[string]int)
-	allInnerLabels := make(map[string]bool)
-	for idx, st := range loop.Body.List {
-		if ls, ok := st.(*ast.LabeledStmt); ok && ls.Label != nil {
-			topLabels[ls.Label.Name] = idx
-		}
-	}
-	ast.Inspect(loop.Body, func(n ast.Node) bool {
-		if ls, ok := n.(*ast.LabeledStmt); ok && ls.Label != nil {
-			allInnerLabels[ls.Label.Name] = true
-		}
-		return true
-	})
-	hasUnsafeGoto := false
-	for idx, st := range loop.Body.List {
-		ast.Inspect(st, func(n ast.Node) bool {
-			if hasUnsafeGoto {
-				return false
-			}
-			if br, ok := n.(*ast.BranchStmt); ok && br.Tok == token.GOTO {
-				if br.Label == nil {
-					hasUnsafeGoto = true
-					return false
-				}
-				name := br.Label.Name
-				if !allInnerLabels[name] {
-					// Jumps to a label outside loop.Body (loop exit).
-					return true
-				}
-				targetIdx, isTop := topLabels[name]
-				if !isTop || targetIdx <= idx {
-					hasUnsafeGoto = true
-					return false
-				}
-			}
-			return true
-		})
-	}
-	if hasUnsafeGoto {
-		return sourceLoopPlan{}, false
-	}
-	// Collect candidate comparison conjuncts from loop.Cond.
-	type cand struct {
-		obj       types.Object
-		ascending bool
-	}
-	var cands []cand
-	var visitCond func(expr ast.Expr)
-	visitCond = func(expr ast.Expr) {
-		bin, ok := expr.(*ast.BinaryExpr)
-		if !ok {
-			return
-		}
-		if bin.Op == token.LAND {
-			visitCond(bin.X)
-			visitCond(bin.Y)
-			return
-		}
-		lhs, rhs, op := bin.X, bin.Y, bin.Op
-		ident, ok := lhs.(*ast.Ident)
-		if !ok {
-			ident, ok = rhs.(*ast.Ident)
-			if !ok {
-				return
-			}
-			rhs = lhs
-			op = reverseComparison(op)
-		}
-		obj := info.Uses[ident]
-		if obj == nil || !isInteger(obj.Type()) {
-			return
-		}
-		switch op {
-		case token.LSS:
-			if _, ok := constantInt64(rhs, info); ok {
-				cands = append(cands, cand{obj: obj, ascending: true})
-			} else if seqObj, ok := sequenceLengthBoundObject(rhs, info); ok &&
-				!loopWritesObjectOnContinuingPath(loop.Body, info, seqObj) && !objectEscapesOrGo(functionBody, info, seqObj) {
-				cands = append(cands, cand{obj: obj, ascending: true})
-			} else if bID, ok := rhs.(*ast.Ident); ok {
-				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
-					cands = append(cands, cand{obj: obj, ascending: true})
-				}
-			}
-		case token.GEQ:
-			if c, ok := constantInt64(rhs, info); ok && c >= 0 {
-				cands = append(cands, cand{obj: obj, ascending: false})
-			} else if bID, ok := rhs.(*ast.Ident); ok {
-				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
-					cands = append(cands, cand{obj: obj, ascending: false})
-				}
-			}
-		case token.GTR:
-			if c, ok := constantInt64(rhs, info); ok && c >= -1 {
-				cands = append(cands, cand{obj: obj, ascending: false})
-			} else if bID, ok := rhs.(*ast.Ident); ok {
-				if bObj := info.Uses[bID]; bObj != nil && bObj != obj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
-					cands = append(cands, cand{obj: obj, ascending: false})
-				}
-			}
-		}
-	}
-	if loop.Cond == nil && len(loop.Body.List) >= 2 && !loopHasGoto(loop.Body) {
-		if as, ok := loop.Body.List[len(loop.Body.List)-1].(*ast.AssignStmt); ok && as.Tok == token.ASSIGN && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
-			if lhsID, ok := as.Lhs[0].(*ast.Ident); ok {
-				if targetObj := info.Uses[lhsID]; targetObj != nil && isShrinkingSliceExpr(as.Rhs[0], targetObj, info) {
-					prefix := &ast.BlockStmt{List: loop.Body.List[:len(loop.Body.List)-1]}
-					if !loopWritesOrEscapesObject(prefix, info, targetObj) && !stmtHasContinue(prefix) {
-						return sourceLoopPlan{}, true
-					}
-				}
-			}
-		}
-	}
-	nonNegGuarded := collectNonNegGuardedVars(loop.Body, info)
-	visitCond(loop.Cond)
-	for _, c := range cands {
-		isPositiveExpr := func(expr ast.Expr) bool {
-			e := unparen(expr)
-			if k, ok := constantInt64(e, info); ok {
-				return k >= 1
-			}
-			if rid, ok := e.(*ast.Ident); ok {
-				if ro := info.Uses[rid]; ro != nil && isInteger(ro.Type()) {
-					if isUTF8DecodeSizeObj(loop.Body, info, ro) {
-						return true
-					}
-					return true
-				}
-			}
-			if bin, ok := e.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
-				if k, ok := constantInt64(bin.Y, info); ok && k >= 1 {
-					if id, ok := unparen(bin.X).(*ast.Ident); ok && nonNegGuarded[info.Uses[id]] {
-						return true
-					}
-				}
-				if k, ok := constantInt64(bin.X, info); ok && k >= 1 {
-					if id, ok := unparen(bin.Y).(*ast.Ident); ok && nonNegGuarded[info.Uses[id]] {
-						return true
-					}
-				}
-			}
-			return false
-		}
-		isProgressStmt := func(st ast.Stmt) bool {
-			if ls, ok := st.(*ast.LabeledStmt); ok {
-				st = ls.Stmt
-			}
-			if inc, ok := st.(*ast.IncDecStmt); ok {
-				if id, ok := inc.X.(*ast.Ident); ok && info.Uses[id] == c.obj {
-					return (c.ascending && inc.Tok == token.INC) || (!c.ascending && inc.Tok == token.DEC)
-				}
-			}
-			if as, ok := st.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
-				if id, ok := as.Lhs[0].(*ast.Ident); ok && info.Uses[id] == c.obj {
-					if c.ascending && as.Tok == token.ADD_ASSIGN {
-						return isPositiveExpr(as.Rhs[0])
-					}
-					if !c.ascending && as.Tok == token.SUB_ASSIGN {
-						return isPositiveExpr(as.Rhs[0])
-					}
-				}
-			}
-			return false
-		}
-		// Reject if any statement writes to c.obj in the wrong direction.
-		badWrite := false
-		ast.Inspect(loop.Body, func(n ast.Node) bool {
-			if n == nil || badWrite {
-				return false
-			}
-			if st, ok := n.(ast.Stmt); ok && isProgressStmt(st) {
-				return false
-			}
-			switch s := n.(type) {
-			case *ast.IncDecStmt:
-				if id, ok := s.X.(*ast.Ident); ok && info.Uses[id] == c.obj {
-					badWrite = true
-				}
-			case *ast.AssignStmt:
-				for _, l := range s.Lhs {
-					if id, ok := l.(*ast.Ident); ok && info.Uses[id] == c.obj {
-						badWrite = true
-					}
-				}
-			}
-			return !badWrite
-		})
-		if badWrite {
-			continue
-		}
-		var alwaysAdvancesOrExits func(stmts []ast.Stmt) bool
-		alwaysAdvancesOrExits = func(stmts []ast.Stmt) bool {
-			advanced := false
-			for _, st := range stmts {
-				if ls, ok := st.(*ast.LabeledStmt); ok {
-					st = ls.Stmt
-				}
-				if isProgressStmt(st) {
-					advanced = true
-					continue
-				}
-				switch s := st.(type) {
-				case *ast.ReturnStmt:
-					return true
-				case *ast.BranchStmt:
-					if s.Tok == token.BREAK {
-						return true
-					}
-					if s.Tok == token.CONTINUE {
-						return advanced
-					}
-					if s.Tok == token.GOTO && s.Label != nil {
-						if !allInnerLabels[s.Label.Name] {
-							return true
-						}
-						if targetIdx, isTop := topLabels[s.Label.Name]; isTop {
-							return advanced || alwaysAdvancesOrExits(loop.Body.List[targetIdx:])
-						}
-						return false
-					}
-				case *ast.IfStmt:
-					if advanced {
-						continue
-					}
-					if s.Else != nil {
-						switch eb := s.Else.(type) {
-						case *ast.BlockStmt:
-							if alwaysAdvancesOrExits(s.Body.List) && alwaysAdvancesOrExits(eb.List) {
-								return true
-							}
-						case *ast.IfStmt:
-							if alwaysAdvancesOrExits(s.Body.List) && alwaysAdvancesOrExits([]ast.Stmt{eb}) {
-								return true
-							}
-						}
-					}
-				case *ast.SwitchStmt:
-					if advanced || s.Body == nil {
-						continue
-					}
-					hasDefault := false
-					allOK := true
-					for _, cl := range s.Body.List {
-						cc, ok := cl.(*ast.CaseClause)
-						if !ok {
-							allOK = false
-							break
-						}
-						if cc.List == nil {
-							hasDefault = true
-						}
-						if !alwaysAdvancesOrExits(cc.Body) {
-							allOK = false
-							break
-						}
-					}
-					if hasDefault && allOK {
-						return true
-					}
-				}
-			}
-			return advanced
-		}
-		if alwaysAdvancesOrExits(loop.Body.List) {
-			return sourceLoopPlan{}, true
-		}
-	}
-	return sourceLoopPlan{}, false
-}
-
-// collectNonNegGuardedVars returns the set of integer variables guarded by a
-// preceding `if v < 0 { return/break }` in a block inside body (Rule L5).
-func collectNonNegGuardedVars(body *ast.BlockStmt, info *types.Info) map[types.Object]bool {
-	out := make(map[types.Object]bool)
-	if body == nil || info == nil {
-		return out
-	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		blk, ok := n.(*ast.BlockStmt)
-		if !ok {
-			return true
-		}
-		for _, st := range blk.List {
-			ifStmt, ok := st.(*ast.IfStmt)
-			if !ok || ifStmt.Else != nil || !blockAlwaysExitsLoop(ifStmt.Body) {
-				continue
-			}
-			if obj, ok := isNegativeIndexGuard(ifStmt.Cond, info); ok && obj != nil {
-				out[obj] = true
-			}
-		}
-		return true
-	})
-	return out
-}
-
-// isUTF8DecodeSizeObj reports whether sizeObj is assigned as the width result
-// of unicode/utf8.DecodeRune* or DecodeLastRune* inside body (Rule L4).
-func isUTF8DecodeSizeObj(body *ast.BlockStmt, info *types.Info, sizeObj types.Object) bool {
-	if body == nil || info == nil || sizeObj == nil {
+func isBinarySearchUpdate(fn *mir.Func, nl *NaturalLoop, loPhi, hiPhi *mir.Inst, strict bool) bool {
+	loEdges := backEdgeMap(loPhi, nl.BodyBlocks)
+	hiEdges := backEdgeMap(hiPhi, nl.BodyBlocks)
+	if len(loEdges) == 0 || len(loEdges) != len(hiEdges) {
 		return false
 	}
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if found {
+	for pred, loNext := range loEdges {
+		hiNext, ok := hiEdges[pred]
+		if !ok {
 			return false
 		}
-		as, ok := n.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 2 || len(as.Rhs) != 1 {
-			return true
-		}
-		id, ok := unparen(as.Lhs[1]).(*ast.Ident)
-		if !ok || (info.Defs[id] != sizeObj && info.Uses[id] != sizeObj) {
-			return true
-		}
-		call, ok := unparen(as.Rhs[0]).(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		var fnObj *types.Func
-		switch fun := unparen(call.Fun).(type) {
-		case *ast.SelectorExpr:
-			fnObj, _ = info.Uses[fun.Sel].(*types.Func)
-		case *ast.Ident:
-			fnObj, _ = info.Uses[fun].(*types.Func)
-		}
-		if fnObj == nil || fnObj.Pkg() == nil || fnObj.Pkg().Path() != "unicode/utf8" {
-			return true
-		}
-		switch fnObj.Name() {
-		case "DecodeRune", "DecodeRuneInString", "DecodeLastRune", "DecodeLastRuneInString":
-			found = true
+		if !binarySearchPathShrinks(fn, loNext, hiNext, loPhi.ID, hiPhi.ID, strict, nl.BodyBlocks, 0) {
 			return false
 		}
-		return true
-	})
-	return found
+	}
+	return true
 }
 
-// planPositiveVariableStepLoop proves termination of `for i := 0; i < bound; i += step`
-// when step is proven >= 1 by a dominating guard (such as `if n < 1 { panic(...) }`
-// in slices.Chunk).
-func planPositiveVariableStepLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Cond == nil || loop.Post == nil || loop.Body == nil || loopHasInternalGoto(loop.Body) {
-		return sourceLoopPlan{}, false
+func binarySearchPathShrinks(
+	fn *mir.Func,
+	loNext, hiNext, loID, hiID mir.ValueID,
+	strict bool,
+	bodyBlocks map[*mir.Block]bool,
+	depth int,
+) bool {
+	if depth > 6 {
+		return false
 	}
-	postAs, ok := loop.Post.(*ast.AssignStmt)
-	if !ok || postAs.Tok != token.ADD_ASSIGN || len(postAs.Lhs) != 1 || len(postAs.Rhs) != 1 {
-		return sourceLoopPlan{}, false
-	}
-	idxID, ok := unparen(postAs.Lhs[0]).(*ast.Ident)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	idxObj := info.Uses[idxID]
-	if idxObj == nil || !isInteger(idxObj.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	stepID, ok := unparen(postAs.Rhs[0]).(*ast.Ident)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	stepObj := info.Uses[stepID]
-	if stepObj == nil || !isInteger(stepObj.Type()) || stepObj == idxObj {
-		return sourceLoopPlan{}, false
-	}
-	if boundMutatedOrAddressed(loop.Body, functionBody, info, stepObj) {
-		return sourceLoopPlan{}, false
-	}
-	if !hasDominatingPositiveInitOrGuard(loop, functionBody, info, stepObj, false) {
-		return sourceLoopPlan{}, false
-	}
-	if !bodyOnlyMonotonicallyAdvances(loop.Body, info, idxObj, true) {
-		return sourceLoopPlan{}, false
-	}
-	cond, ok := extractIndexComparison(loop.Cond, info, idxObj)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	lhs, rhs, op := unparen(cond.X), unparen(cond.Y), cond.Op
-	if id, ok := lhs.(*ast.Ident); !ok || info.Uses[id] != idxObj {
-		if id, ok := rhs.(*ast.Ident); !ok || info.Uses[id] != idxObj {
-			return sourceLoopPlan{}, false
-		}
-		rhs = lhs
-		op = reverseComparison(op)
-	}
-	if op != token.LSS {
-		return sourceLoopPlan{}, false
-	}
-	if _, isConst := constantInt64(rhs, info); isConst {
-		return sourceLoopPlan{}, true
-	}
-	if seqObj, isSeq := sequenceLengthBoundObject(rhs, info); isSeq {
-		if !loopWritesObjectOnContinuingPath(loop.Body, info, seqObj) && !objectEscapesOrGo(functionBody, info, seqObj) {
-			return sourceLoopPlan{}, true
-		}
-	}
-	if bID, ok := rhs.(*ast.Ident); ok {
-		if bObj := info.Uses[bID]; bObj != nil && bObj != idxObj && !boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
-			return sourceLoopPlan{}, true
-		}
-	}
-	return sourceLoopPlan{}, false
-}
-
-// planGuardedShrinkingTailLoop proves Rule L2: loops with header `len(s) > 0`
-// or `s != ""` where every continuing path strictly shrinks `s` either via:
-//   - a guarded `s = s[i:]` dominated by `if i == 0 { return/break }` (time.ParseDuration),
-//   - a utf8.DecodeRune*/DecodeLastRune* width subslice `s = s[size:]` / `s = s[:len(s)-size]` (Rule L4), or
-//   - a pure tail-returning call `..., s = fn(s, ...)` / `..., rem, err := fn(s, ...); if err != nil { return }; s = rem`
-//     (strconv.QuotedPrefix/Unquote, filepath.Match).
-func planGuardedShrinkingTailLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Cond == nil || loop.Post != nil || loop.Body == nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	// Collect candidate sequence variables from loop.Cond (s != "" or len(s) > 0).
-	var seqObjs []types.Object
-	seenSeq := make(map[types.Object]bool)
-	ast.Inspect(loop.Cond, func(n ast.Node) bool {
-		id, ok := n.(*ast.Ident)
-		if !ok {
-			return true
-		}
-		obj := info.Uses[id]
-		if obj == nil || seenSeq[obj] || !isLenSequenceType(obj.Type()) {
-			return true
-		}
-		if condImpliesSeqNonEmpty(loop.Cond, info, obj) {
-			seenSeq[obj] = true
-			seqObjs = append(seqObjs, obj)
-		}
+	// Direct update: lo = mid+1 and hi unchanged, OR lo unchanged and hi = mid-1 (or hi = mid when strict).
+	if hiNext == hiID && isMidPlusOne(fn, loNext, loID, hiID) {
 		return true
-	})
-	for _, seqObj := range seqObjs {
-		if objectEscapesOrGo(functionBody, info, seqObj) {
-			continue
+	}
+	if loNext == loID {
+		if isMidMinusOne(fn, hiNext, loID, hiID) {
+			return true
 		}
-		// Reject if any assignment to seqObj could grow it (e.g. append or string +).
-		mayGrow := false
-		ast.Inspect(loop.Body, func(n ast.Node) bool {
-			if mayGrow {
+		if strict && isMidpointValue(fn, hiNext, loID, hiID) {
+			return true
+		}
+	}
+	// Paired inner phis in the same merge block.
+	loV, hiV := fn.Value(loNext), fn.Value(hiNext)
+	if loV != nil && hiV != nil && loV.Def != nil && hiV.Def != nil &&
+		loV.Def.Operation == mir.OpPhi && hiV.Def.Operation == mir.OpPhi &&
+		loV.Def.Block == hiV.Def.Block && bodyBlocks[loV.Def.Block] &&
+		len(loV.Def.PhiEdges) == len(hiV.Def.PhiEdges) && len(loV.Def.PhiEdges) > 0 {
+		hiByPred := make(map[*mir.Block]mir.ValueID, len(hiV.Def.PhiEdges))
+		for _, e := range hiV.Def.PhiEdges {
+			hiByPred[e.Pred] = e.Value
+		}
+		for _, e := range loV.Def.PhiEdges {
+			hVal, ok := hiByPred[e.Pred]
+			if !ok {
 				return false
 			}
-			as, ok := n.(*ast.AssignStmt)
-			if !ok {
+			if !binarySearchPathShrinks(fn, e.Value, hVal, loID, hiID, strict, bodyBlocks, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isMidPlusOne(fn *mir.Func, id, loID, hiID mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || val.Def.Operation != mir.OpBinOp || val.Def.Token != token.ADD || len(val.Def.Args) != 2 {
+		return false
+	}
+	if c, ok := mir.ConstantInt64(fn, val.Def.Args[1]); ok && c == 1 && isMidpointValue(fn, val.Def.Args[0], loID, hiID) {
+		return true
+	}
+	if c, ok := mir.ConstantInt64(fn, val.Def.Args[0]); ok && c == 1 && isMidpointValue(fn, val.Def.Args[1], loID, hiID) {
+		return true
+	}
+	return false
+}
+
+func isMidMinusOne(fn *mir.Func, id, loID, hiID mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || val.Def.Operation != mir.OpBinOp || val.Def.Token != token.SUB || len(val.Def.Args) != 2 {
+		return false
+	}
+	if c, ok := mir.ConstantInt64(fn, val.Def.Args[1]); ok && c == 1 && isMidpointValue(fn, val.Def.Args[0], loID, hiID) {
+		return true
+	}
+	return false
+}
+
+func isMidpointValue(fn *mir.Func, id, loID, hiID mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil {
+		return false
+	}
+	inst := val.Def
+	if inst.Operation == mir.OpConvert || inst.Operation == mir.OpChangeType {
+		if len(inst.Args) == 1 {
+			return isMidpointValue(fn, inst.Args[0], loID, hiID)
+		}
+		return false
+	}
+	if inst.Operation != mir.OpBinOp || len(inst.Args) != 2 {
+		return false
+	}
+	// Pattern 1: (lo + hi) >> 1 or (lo + hi) / 2
+	if isHalfOp(fn, inst) {
+		return isAddOf(fn, inst.Args[0], loID, hiID)
+	}
+	// Pattern 2: lo + (hi - lo) >> 1 or lo + (hi - lo) / 2
+	if inst.Token == token.ADD {
+		if inst.Args[0] == loID && isHalfOfDiff(fn, inst.Args[1], hiID, loID) {
+			return true
+		}
+		if inst.Args[1] == loID && isHalfOfDiff(fn, inst.Args[0], hiID, loID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHalfOp(fn *mir.Func, inst *mir.Inst) bool {
+	if inst == nil || inst.Operation != mir.OpBinOp || len(inst.Args) != 2 {
+		return false
+	}
+	c, ok := mir.ConstantInt64(fn, inst.Args[1])
+	if !ok {
+		return false
+	}
+	return (inst.Token == token.SHR && c == 1) || (inst.Token == token.QUO && c == 2)
+}
+
+func isAddOf(fn *mir.Func, id, a, b mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil {
+		return false
+	}
+	if val.Def.Operation == mir.OpConvert || val.Def.Operation == mir.OpChangeType {
+		if len(val.Def.Args) == 1 {
+			return isAddOf(fn, val.Def.Args[0], a, b)
+		}
+		return false
+	}
+	if val.Def.Operation != mir.OpBinOp || val.Def.Token != token.ADD || len(val.Def.Args) != 2 {
+		return false
+	}
+	return (val.Def.Args[0] == a && val.Def.Args[1] == b) || (val.Def.Args[0] == b && val.Def.Args[1] == a)
+}
+
+func isHalfOfDiff(fn *mir.Func, id, hiID, loID mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil {
+		return false
+	}
+	if val.Def.Operation == mir.OpConvert || val.Def.Operation == mir.OpChangeType {
+		if len(val.Def.Args) == 1 {
+			return isHalfOfDiff(fn, val.Def.Args[0], hiID, loID)
+		}
+		return false
+	}
+	if !isHalfOp(fn, val.Def) {
+		return false
+	}
+	diffV := fn.Value(val.Def.Args[0])
+	if diffV != nil && diffV.Def != nil && (diffV.Def.Operation == mir.OpConvert || diffV.Def.Operation == mir.OpChangeType) && len(diffV.Def.Args) == 1 {
+		diffV = fn.Value(diffV.Def.Args[0])
+	}
+	return diffV != nil && diffV.Def != nil && diffV.Def.Operation == mir.OpBinOp &&
+		diffV.Def.Token == token.SUB && len(diffV.Def.Args) == 2 &&
+		diffV.Def.Args[0] == hiID && diffV.Def.Args[1] == loID
+}
+
+func isConvergingTwoPointer(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	loPhi, hiPhi *mir.Inst,
+	op token.Token,
+	guardTerm *mir.Inst,
+	preheader *mir.Block,
+	analysis *mir.FunctionAnalysis,
+) bool {
+	loEdges := backEdgeMap(loPhi, nl.BodyBlocks)
+	hiEdges := backEdgeMap(hiPhi, nl.BodyBlocks)
+	if len(loEdges) == 0 || len(loEdges) != len(hiEdges) {
+		return false
+	}
+	for pred, loNext := range loEdges {
+		hiNext, ok := hiEdges[pred]
+		if !ok {
+			return false
+		}
+		if !twoPointerPathConverges(fn, loNext, hiNext, loPhi.ID, hiPhi.ID, op, nl.BodyBlocks, analysis, guardTerm, preheader, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func twoPointerPathConverges(
+	fn *mir.Func,
+	loNext, hiNext, loID, hiID mir.ValueID,
+	op token.Token,
+	bodyBlocks map[*mir.Block]bool,
+	analysis *mir.FunctionAnalysis,
+	guardTerm *mir.Inst,
+	preheader *mir.Block,
+	depth int,
+) bool {
+	if depth > 6 {
+		return false
+	}
+	loMin, loMax, _, loOK := tracePhiDelta(fn, loNext, loID, bodyBlocks, analysis, guardTerm, preheader, make(map[mir.ValueID]bool))
+	hiMin, hiMax, _, hiOK := tracePhiDelta(fn, hiNext, hiID, bodyBlocks, analysis, guardTerm, preheader, make(map[mir.ValueID]bool))
+	if loOK && hiOK && loMin >= 0 && hiMax <= 0 && loMin-hiMax >= 1 {
+		// Unit-step convergence under lo < hi cannot wrap.
+		// Reject a for-post increment paired with a body mutation of the bound
+		// (where the later instruction in the block has an earlier source position).
+		if op == token.LSS && loMax <= 1 && hiMin >= -1 {
+			if !isBodyMutatedBoundOrder(fn, loNext, hiNext) {
 				return true
 			}
-			for i, lhs := range as.Lhs {
-				id, ok := unparen(lhs).(*ast.Ident)
-				if !ok || info.Uses[id] != seqObj {
-					continue
-				}
-				if i < len(as.Rhs) {
-					rhs := unparen(as.Rhs[i])
-					if _, isAppend := exprIsBuiltinCall(rhs, info, "append"); isAppend {
-						mayGrow = true
-						return false
-					}
-					if bin, ok := rhs.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
-						mayGrow = true
-						return false
-					}
-				}
-			}
-			return true
-		})
-		if mayGrow {
-			continue
-		}
-
-		// Scan top-level statements in loop.Body for guarded shrink or tail call.
-		positiveIdx := make(map[types.Object]bool)
-		tailFromCall := make(map[types.Object]bool)
-		shrunk := false
-		continueBeforeShrink := false
-		for _, st := range loop.Body.List {
-			if !shrunk && stmtHasContinue(st) {
-				// Allow `continue` after shrink, reject before.
-				continueBeforeShrink = true
-				break
-			}
-			switch s := st.(type) {
-			case *ast.IfStmt:
-				if s.Else == nil && blockAlwaysExitsLoop(s.Body) {
-					// Record `if i == 0 { return/break }` or `if i <= 0 { return/break }`.
-					ast.Inspect(s.Cond, func(n ast.Node) bool {
-						if id, ok := n.(*ast.Ident); ok {
-							if v := info.Uses[id]; v != nil && isInteger(v.Type()) && condImpliesVarNonPositive(s.Cond, info, v) {
-								positiveIdx[v] = true
-							}
-						}
-						return true
-					})
-				}
-			case *ast.AssignStmt:
-				// Track multi-return calls taking seqObj: `..., rem, err := fn(seqObj, ...)`.
-				if len(s.Rhs) == 1 {
-					if call, ok := unparen(s.Rhs[0]).(*ast.CallExpr); ok && callTakesSequenceArg(call, seqObj, info) {
-						for _, lhs := range s.Lhs {
-							id, ok := unparen(lhs).(*ast.Ident)
-							if !ok {
-								continue
-							}
-							obj := info.Defs[id]
-							if obj == nil {
-								obj = info.Uses[id]
-							}
-							if obj == nil {
-								continue
-							}
-							if obj == seqObj {
-								shrunk = true
-							} else if types.Identical(types.Unalias(obj.Type()), types.Unalias(seqObj.Type())) {
-								tailFromCall[obj] = true
-							}
-						}
-					}
-				}
-				if len(s.Lhs) == 1 && len(s.Rhs) == 1 {
-					if id, ok := unparen(s.Lhs[0]).(*ast.Ident); ok && info.Uses[id] == seqObj {
-						rhs := unparen(s.Rhs[0])
-						if isShrinkingSliceExpr(rhs, seqObj, info) {
-							shrunk = true
-						} else if sl, ok := rhs.(*ast.SliceExpr); ok {
-							if xid, ok := unparen(sl.X).(*ast.Ident); ok && info.Uses[xid] == seqObj {
-								if sl.Low != nil {
-									if lid, ok := unparen(sl.Low).(*ast.Ident); ok {
-										lo := info.Uses[lid]
-										if positiveIdx[lo] || isUTF8DecodeSizeObj(loop.Body, info, lo) {
-											shrunk = true
-										}
-									}
-								}
-								if sl.High != nil {
-									if bin, ok := unparen(sl.High).(*ast.BinaryExpr); ok && bin.Op == token.SUB {
-										if xSeq, ok := sequenceLengthBoundObject(bin.X, info); ok && xSeq == seqObj {
-											if rid, ok := unparen(bin.Y).(*ast.Ident); ok {
-												ro := info.Uses[rid]
-												if positiveIdx[ro] || isUTF8DecodeSizeObj(loop.Body, info, ro) {
-													shrunk = true
-												}
-											}
-										}
-									}
-								}
-							}
-						} else if rid, ok := rhs.(*ast.Ident); ok && tailFromCall[info.Uses[rid]] {
-							shrunk = true
-						}
-					}
-				}
-			}
-			if shrunk {
-				break
-			}
-		}
-		if shrunk && !continueBeforeShrink {
-			return sourceLoopPlan{}, true
 		}
 	}
-	return sourceLoopPlan{}, false
+	// Check paired inner phis in the same merge block.
+	loV, hiV := fn.Value(loNext), fn.Value(hiNext)
+	if loV != nil && hiV != nil && loV.Def != nil && hiV.Def != nil &&
+		loV.Def.Operation == mir.OpPhi && hiV.Def.Operation == mir.OpPhi &&
+		loV.Def.Block == hiV.Def.Block && bodyBlocks[loV.Def.Block] &&
+		len(loV.Def.PhiEdges) == len(hiV.Def.PhiEdges) && len(loV.Def.PhiEdges) > 0 {
+		hiByPred := make(map[*mir.Block]mir.ValueID, len(hiV.Def.PhiEdges))
+		for _, e := range hiV.Def.PhiEdges {
+			hiByPred[e.Pred] = e.Value
+		}
+		for _, e := range loV.Def.PhiEdges {
+			hVal, ok := hiByPred[e.Pred]
+			if !ok {
+				return false
+			}
+			if !twoPointerPathConverges(fn, e.Value, hVal, loID, hiID, op, bodyBlocks, analysis, guardTerm, preheader, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
-// planSumOfCursorsLoop proves Rule L3: a headerless `for {}` carrying two
-// monotonic cursors (c1 <= b1, c2 <= b2) that advance under `c < b` guards
-// with an unconditional `if ... { break/return }` exit (such as filepath.Rel).
-func planSumOfCursorsLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Init != nil || loop.Cond != nil || loop.Post != nil ||
-		loop.Body == nil || loopHasGoto(loop.Body) || stmtHasContinue(loop.Body) {
-		return sourceLoopPlan{}, false
+func isBodyMutatedBoundOrder(fn *mir.Func, loNext, hiNext mir.ValueID) bool {
+	loV, hiV := fn.Value(loNext), fn.Value(hiNext)
+	if loV == nil || hiV == nil || loV.Def == nil || hiV.Def == nil {
+		return false
 	}
-	type cursorPair struct {
-		cursor types.Object
-		bound  types.Object
+	if loV.Def.Block != hiV.Def.Block || !loV.Def.Position.IsValid() || !hiV.Def.Position.IsValid() {
+		return false
 	}
-	var pairs []cursorPair
-	seenCursor := make(map[types.Object]bool)
-	hasExitGuard := false
-	for _, st := range loop.Body.List {
-		ifStmt, ok := st.(*ast.IfStmt)
-		if !ok || ifStmt.Else != nil {
+	loIdx, hiIdx := -1, -1
+	for i, inst := range loV.Def.Block.Instructions {
+		if inst == loV.Def {
+			loIdx = i
+		}
+		if inst == hiV.Def {
+			hiIdx = i
+		}
+	}
+	if loIdx < 0 || hiIdx < 0 {
+		return false
+	}
+	if loIdx > hiIdx && loV.Def.Position < hiV.Def.Position {
+		return true
+	}
+	if hiIdx > loIdx && hiV.Def.Position < loV.Def.Position {
+		return true
+	}
+	return false
+}
+
+func backEdgeMap(phi *mir.Inst, bodyBlocks map[*mir.Block]bool) map[*mir.Block]mir.ValueID {
+	edges := make(map[*mir.Block]mir.ValueID)
+	for _, e := range phi.PhiEdges {
+		if bodyBlocks[e.Pred] {
+			edges[e.Pred] = e.Value
+		}
+	}
+	return edges
+}
+
+func proveHalvingOrDoublingLoop(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	guards []loopGuard,
+	analysis *mir.FunctionAnalysis,
+) bool {
+	phis := headerPhis(nl.Header)
+	var preheader *mir.Block
+	if len(nl.Preheaders) == 1 {
+		preheader = nl.Preheaders[0]
+	}
+
+	for _, g := range guards {
+		var xPhi *mir.Inst
+		var boundID mir.ValueID
+		op := g.op
+		if phi, ok := unwrapConvertToPhi(fn, g.lhs, phis); ok && isInteger(phi.Type) && isLoopInvariant(fn, g.rhs, nl.BodyBlocks, 0) {
+			xPhi, boundID = phi, g.rhs
+		} else if phi, ok := unwrapConvertToPhi(fn, g.rhs, phis); ok && isInteger(phi.Type) && isLoopInvariant(fn, g.lhs, nl.BodyBlocks, 0) {
+			xPhi, boundID = phi, g.lhs
+			op = reverseComparison(op)
+		} else {
 			continue
 		}
-		if blockAlwaysExitsLoop(ifStmt.Body) {
-			hasExitGuard = true
+
+		boundConst, hasConstBound := mir.ConstantInt64(fn, boundID)
+		_, _, _, _, signed, boundsOK := scalarBounds(xPhi.Type)
+		if !boundsOK {
 			continue
 		}
-		// Match `if c < b { c++ }`.
-		if len(ifStmt.Body.List) != 1 {
-			continue
+
+		// Right-shift / division / Kernighan bit-clear halving.
+		halvingGuard := (hasConstBound && boundConst == 0 && (op == token.GTR || (op == token.NEQ && !signed))) ||
+			(hasConstBound && boundConst >= 1 && op == token.GEQ)
+		if !halvingGuard && hasConstBound && boundConst == 0 && op == token.NEQ && signed {
+			if xMin, _, _, xOK := loopValueRange(fn, xPhi.ID, g.term, preheader, analysis); xOK && xMin >= 0 {
+				halvingGuard = true
+			}
 		}
-		inc, ok := ifStmt.Body.List[0].(*ast.IncDecStmt)
-		if !ok || inc.Tok != token.INC {
-			continue
+		if halvingGuard && allBackEdgesHalve(fn, xPhi, nl.BodyBlocks) {
+			nl.Proven = true
+			nl.Plan = LoopPlan{HasStaticMaximum: true, MaximumIterations: 64}
+			return true
 		}
-		cid, ok := unparen(inc.X).(*ast.Ident)
+
+		// Left-shift doubling: terminates in <= 64 iterations for x != 0 or x < bound / x <= bound.
+		doublingGuard := (hasConstBound && boundConst == 0 && op == token.NEQ) ||
+			op == token.LSS || op == token.LEQ
+		if doublingGuard && allBackEdgesDouble(fn, xPhi, nl.BodyBlocks) {
+			nl.Proven = true
+			nl.Plan = LoopPlan{HasStaticMaximum: true, MaximumIterations: 64}
+			return true
+		}
+	}
+	return false
+}
+
+func allBackEdgesHalve(fn *mir.Func, xPhi *mir.Inst, bodyBlocks map[*mir.Block]bool) bool {
+	edges := backEdgeMap(xPhi, bodyBlocks)
+	if len(edges) == 0 {
+		return false
+	}
+	for _, nextID := range edges {
+		if !isHalvingStep(fn, nextID, xPhi.ID, bodyBlocks, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHalvingStep(fn *mir.Func, id, xID mir.ValueID, bodyBlocks map[*mir.Block]bool, depth int) bool {
+	if depth > 6 {
+		return false
+	}
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || !bodyBlocks[val.Def.Block] {
+		return false
+	}
+	inst := val.Def
+	switch inst.Operation {
+	case mir.OpPhi:
+		if len(inst.PhiEdges) == 0 {
+			return false
+		}
+		for _, e := range inst.PhiEdges {
+			if !isHalvingStep(fn, e.Value, xID, bodyBlocks, depth+1) {
+				return false
+			}
+		}
+		return true
+	case mir.OpBinOp:
+		if len(inst.Args) != 2 {
+			return false
+		}
+		switch inst.Token {
+		case token.SHR:
+			c, ok := mir.ConstantInt64(fn, inst.Args[1])
+			return ok && c >= 1 && (inst.Args[0] == xID || isHalvingStep(fn, inst.Args[0], xID, bodyBlocks, depth+1))
+		case token.QUO:
+			c, ok := mir.ConstantInt64(fn, inst.Args[1])
+			return ok && c >= 2 && (inst.Args[0] == xID || isHalvingStep(fn, inst.Args[0], xID, bodyBlocks, depth+1))
+		case token.AND:
+			// Brian Kernighan: x & (x - 1)
+			return (inst.Args[0] == xID && isSubOneOf(fn, inst.Args[1], xID)) ||
+				(inst.Args[1] == xID && isSubOneOf(fn, inst.Args[0], xID))
+		default:
+		}
+	default:
+	}
+	return false
+}
+
+func isSubOneOf(fn *mir.Func, id, xID mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || val.Def.Operation != mir.OpBinOp || val.Def.Token != token.SUB || len(val.Def.Args) != 2 {
+		return false
+	}
+	c, ok := mir.ConstantInt64(fn, val.Def.Args[1])
+	return ok && c == 1 && val.Def.Args[0] == xID
+}
+
+func allBackEdgesDouble(fn *mir.Func, xPhi *mir.Inst, bodyBlocks map[*mir.Block]bool) bool {
+	edges := backEdgeMap(xPhi, bodyBlocks)
+	if len(edges) == 0 {
+		return false
+	}
+	for _, nextID := range edges {
+		if !isDoublingStep(fn, nextID, xPhi.ID, bodyBlocks, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDoublingStep(fn *mir.Func, id, xID mir.ValueID, bodyBlocks map[*mir.Block]bool, depth int) bool {
+	if depth > 6 {
+		return false
+	}
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || !bodyBlocks[val.Def.Block] {
+		return false
+	}
+	inst := val.Def
+	switch inst.Operation {
+	case mir.OpPhi:
+		if len(inst.PhiEdges) == 0 {
+			return false
+		}
+		for _, e := range inst.PhiEdges {
+			if !isDoublingStep(fn, e.Value, xID, bodyBlocks, depth+1) {
+				return false
+			}
+		}
+		return true
+	case mir.OpBinOp:
+		if inst.Token == token.SHL && len(inst.Args) == 2 {
+			c, ok := mir.ConstantInt64(fn, inst.Args[1])
+			return ok && c >= 1 && (inst.Args[0] == xID || isDoublingStep(fn, inst.Args[0], xID, bodyBlocks, depth+1))
+		}
+	default:
+	}
+	return false
+}
+
+func proveShrinkingSequenceLoop(
+	fn *mir.Func,
+	nl *NaturalLoop,
+	guards []loopGuard,
+	analysis *mir.FunctionAnalysis,
+) bool {
+	phis := headerPhis(nl.Header)
+	var preheader *mir.Block
+	if len(nl.Preheaders) == 1 {
+		preheader = nl.Preheaders[0]
+	}
+
+	for _, g := range guards {
+		seqPhi, ok := matchNonEmptySeqGuard(fn, g, phis)
 		if !ok {
 			continue
 		}
-		cObj := info.Uses[cid]
-		if cObj == nil || !isInteger(cObj.Type()) || seenCursor[cObj] {
+		edges := backEdgeMap(seqPhi, nl.BodyBlocks)
+		if len(edges) == 0 {
 			continue
 		}
-		bin, ok := unparen(ifStmt.Cond).(*ast.BinaryExpr)
-		if !ok || bin.Op != token.LSS {
-			continue
+		allShrink := true
+		for _, nextID := range edges {
+			if !isShrinkingSliceStep(fn, nextID, seqPhi.ID, nl.BodyBlocks, analysis, preheader, 0) {
+				allShrink = false
+				break
+			}
 		}
-		lx, ok1 := unparen(bin.X).(*ast.Ident)
-		rx, ok2 := unparen(bin.Y).(*ast.Ident)
-		if !ok1 || !ok2 || info.Uses[lx] != cObj {
-			continue
+		if allShrink {
+			nl.Proven = true
+			return true
 		}
-		bObj := info.Uses[rx]
-		if bObj == nil || bObj == cObj || !isInteger(bObj.Type()) {
-			continue
-		}
-		if boundMutatedOrAddressed(loop.Body, functionBody, info, bObj) {
-			continue
-		}
-		if !bodyOnlyMonotonicallyAdvances(loop.Body, info, cObj, true) {
-			continue
-		}
-		seenCursor[cObj] = true
-		pairs = append(pairs, cursorPair{cursor: cObj, bound: bObj})
 	}
-	if hasExitGuard && len(pairs) >= 2 {
-		return sourceLoopPlan{}, true
-	}
-	return sourceLoopPlan{}, false
+	return false
 }
 
-// planProgressBreakLoop proves termination of loops whose body unconditionally
-// increments a variable by a positive local/constant step and exits via a
-// trailing `if v >= limit { break }` guard (such as Knuth's quotient-refinement
-// loop in math/bits.Div64).
-func planProgressBreakLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	if loop == nil || info == nil || loop.Body == nil || loop.Init != nil || loop.Post != nil || loopHasGoto(loop.Body) {
-		return sourceLoopPlan{}, false
-	}
-	stmts := loop.Body.List
-	if len(stmts) < 2 {
-		return sourceLoopPlan{}, false
-	}
-	lastIf, ok := stmts[len(stmts)-1].(*ast.IfStmt)
-	if !ok || lastIf.Init != nil || lastIf.Else != nil || lastIf.Body == nil || len(lastIf.Body.List) != 1 {
-		return sourceLoopPlan{}, false
-	}
-	br, ok := lastIf.Body.List[0].(*ast.BranchStmt)
-	if !ok || br.Tok != token.BREAK || br.Label != nil {
-		return sourceLoopPlan{}, false
-	}
-	cond, ok := lastIf.Cond.(*ast.BinaryExpr)
-	if !ok || (cond.Op != token.GEQ && cond.Op != token.GTR) {
-		return sourceLoopPlan{}, false
-	}
-	vIdent, ok := cond.X.(*ast.Ident)
-	if !ok {
-		return sourceLoopPlan{}, false
-	}
-	vObj := info.Uses[vIdent]
-	if vObj == nil || !isInteger(vObj.Type()) {
-		return sourceLoopPlan{}, false
-	}
-	if _, ok := constantInt64(cond.Y, info); !ok {
-		return sourceLoopPlan{}, false
-	}
-	// Verify an earlier top-level statement unconditionally adds to vObj with no continue before it.
-	foundInc := false
-	for _, st := range stmts[:len(stmts)-1] {
-		hasContinue := false
-		ast.Inspect(st, func(n ast.Node) bool {
-			if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.CONTINUE {
-				hasContinue = true
-				return false
-			}
-			return !hasContinue
-		})
-		if hasContinue {
-			return sourceLoopPlan{}, false
+func matchNonEmptySeqGuard(fn *mir.Func, g loopGuard, phis map[mir.ValueID]*mir.Inst) (*mir.Inst, bool) {
+	// Match s != "" (string).
+	if g.op == token.NEQ {
+		if phi, ok := phis[g.lhs]; ok && isSliceOrString(phi.Type) && isEmptyStringConst(fn, g.rhs) {
+			return phi, true
 		}
-		if as, ok := st.(*ast.AssignStmt); ok && as.Tok == token.ADD_ASSIGN && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
-			if lx, ok := as.Lhs[0].(*ast.Ident); ok && info.Uses[lx] == vObj {
-				foundInc = true
-			}
+		if phi, ok := phis[g.rhs]; ok && isSliceOrString(phi.Type) && isEmptyStringConst(fn, g.lhs) {
+			return phi, true
 		}
 	}
-	if !foundInc {
-		return sourceLoopPlan{}, false
+	// Match len(s) > 0, len(s) != 0, len(s) >= k (k >= 1).
+	checkLenSide := func(lenID, boundID mir.ValueID, op token.Token) (*mir.Inst, bool) {
+		lv := fn.Value(lenID)
+		if lv == nil || lv.Def == nil || lv.Def.Operation != mir.OpCall || lv.Def.Call == nil || lv.Def.Call.Builtin != "len" || len(lv.Def.Call.Args) != 1 {
+			return nil, false
+		}
+		phi, ok := phis[lv.Def.Call.Args[0]]
+		if !ok || !isSliceOrString(phi.Type) {
+			return nil, false
+		}
+		c, cOK := mir.ConstantInt64(fn, boundID)
+		if !cOK {
+			return nil, false
+		}
+		if (c == 0 && (op == token.GTR || op == token.NEQ)) || (c >= 1 && op == token.GEQ) {
+			return phi, true
+		}
+		return nil, false
 	}
-	return sourceLoopPlan{}, true
+	if phi, ok := checkLenSide(g.lhs, g.rhs, g.op); ok {
+		return phi, true
+	}
+	return checkLenSide(g.rhs, g.lhs, reverseComparison(g.op))
 }
 
-func loopWritesOrEscapesObject(body *ast.BlockStmt, info *types.Info, object types.Object) bool {
-	changed := false
-	ast.Inspect(body, func(node ast.Node) bool {
-		if node == nil || changed {
-			return !changed
-		}
-		switch node := node.(type) {
-		case *ast.AssignStmt:
-			for _, left := range node.Lhs {
-				if identifier, ok := left.(*ast.Ident); ok && info.Uses[identifier] == object {
-					changed = true
-					return false
-				}
-			}
-		case *ast.IncDecStmt:
-			if identifier, ok := node.X.(*ast.Ident); ok && info.Uses[identifier] == object {
-				changed = true
-				return false
-			}
-		case *ast.RangeStmt:
-			if node.Tok == token.ASSIGN {
-				for _, expression := range []ast.Expr{node.Key, node.Value} {
-					if identifier, ok := expression.(*ast.Ident); ok && info.Uses[identifier] == object {
-						changed = true
-						return false
-					}
-				}
-			}
-		case *ast.UnaryExpr:
-			if node.Op == token.AND {
-				if identifier, ok := node.X.(*ast.Ident); ok && info.Uses[identifier] == object {
-					changed = true
-					return false
-				}
-			}
-		case *ast.GoStmt:
-			changed = true
+func isSliceOrString(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Slice:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.String
+	}
+	return false
+}
+
+func isEmptyStringConst(fn *mir.Func, id mir.ValueID) bool {
+	val := fn.Value(id)
+	return val != nil && val.Kind == mir.ValConst && val.Const != nil &&
+		val.Const.Kind() == constant.String && constant.StringVal(val.Const) == ""
+}
+
+func isShrinkingSliceStep(
+	fn *mir.Func,
+	id, seqID mir.ValueID,
+	bodyBlocks map[*mir.Block]bool,
+	analysis *mir.FunctionAnalysis,
+	preheader *mir.Block,
+	depth int,
+) bool {
+	if depth > 6 {
+		return false
+	}
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || !bodyBlocks[val.Def.Block] {
+		return false
+	}
+	inst := val.Def
+	switch inst.Operation {
+	case mir.OpPhi:
+		if len(inst.PhiEdges) == 0 {
 			return false
 		}
+		for _, e := range inst.PhiEdges {
+			if !isShrinkingSliceStep(fn, e.Value, seqID, bodyBlocks, analysis, preheader, depth+1) {
+				return false
+			}
+		}
 		return true
-	})
-	return changed
+	case mir.OpSlice:
+		if len(inst.Args) < 2 {
+			return false
+		}
+		base := inst.Args[0]
+		if base != seqID && !isShrinkingSliceStep(fn, base, seqID, bodyBlocks, analysis, preheader, depth+1) {
+			return false
+		}
+		// Check low >= 1.
+		lowID := inst.Args[1]
+		if lowID != mir.NoValue {
+			loMin, _, _, ok := loopValueRange(fn, lowID, inst, preheader, analysis)
+			if ok && loMin >= 1 {
+				return true
+			}
+		}
+		// Check high = len(seq) - k (k >= 1).
+		if len(inst.Args) >= 3 && inst.Args[2] != mir.NoValue {
+			if isLenMinusPositive(fn, inst.Args[2], seqID) {
+				return true
+			}
+		}
+	default:
+	}
+	return false
 }
 
-// ConstantInteger extracts a compile-time constant int64 value from expression.
-func ConstantInteger(expression ast.Expr, info *types.Info) (int64, bool) {
-	typeAndValue, ok := info.Types[expression]
-	if !ok || typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.Int {
-		return 0, false
+func isLenMinusPositive(fn *mir.Func, id, seqID mir.ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || val.Def == nil || val.Def.Operation != mir.OpBinOp || val.Def.Token != token.SUB || len(val.Def.Args) != 2 {
+		return false
 	}
-	return constant.Int64Val(typeAndValue.Value)
+	lv := fn.Value(val.Def.Args[0])
+	if lv == nil || lv.Def == nil || lv.Def.Operation != mir.OpCall || lv.Def.Call == nil || lv.Def.Call.Builtin != "len" || len(lv.Def.Call.Args) != 1 || lv.Def.Call.Args[0] != seqID {
+		return false
+	}
+	c, ok := mir.ConstantInt64(fn, val.Def.Args[1])
+	return ok && c >= 1
 }
 
-func constantInt64(expression ast.Expr, info *types.Info) (int64, bool) {
-	if info == nil || expression == nil {
-		return 0, false
-	}
-	tv, ok := info.Types[expression]
-	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Int {
-		return 0, false
-	}
-	return constant.Int64Val(constant.ToInt(tv.Value))
-}
-
-// RangeFuncProtocolPanicProvenIR recognizes compiler-generated protocol
-// guards associated with a statically resolved range-function callback.
-// User panics remain subject to ordinary panic validation.
+// RangeFuncProtocolPanicProvenIR reports whether panicInstruction is one of the
+// synthetic Go compiler range-over-func protocol panics (yield after exit or
+// unpreserved panic) for a statically resolved range-function callback.
 func RangeFuncProtocolPanicProvenIR(panicInstruction *mir.Inst, plans map[*mir.Value]mir.FunctionParameterPlan) bool {
 	if panicInstruction == nil || panicInstruction.Block == nil || panicInstruction.Operation != mir.OpPanic || len(panicInstruction.Args) != 1 {
 		return false
@@ -4189,31 +1565,6 @@ func IsRangeFuncProtocolPanicArgumentIR(value *mir.Value, plans map[*mir.Value]m
 	return found
 }
 
-func sourceContainsExplicitPanic(syntax ast.Node, message string) bool {
-	if syntax == nil || message == "" {
-		return false
-	}
-	found := false
-	ast.Inspect(syntax, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		identifier, ok := call.Fun.(*ast.Ident)
-		if !ok || identifier.Name != "panic" || len(call.Args) != 1 {
-			return true
-		}
-		literal, ok := call.Args[0].(*ast.BasicLit)
-		if !ok || literal.Kind != token.STRING {
-			return true
-		}
-		value, err := strconv.Unquote(literal.Value)
-		found = found || err == nil && value == message
-		return true
-	})
-	return found
-}
-
 const (
 	// IterNumClassicMaxIterations is the maximum constant iteration count kept
 	// on classic portable BPF loops when estimated work also fits in
@@ -4227,15 +1578,23 @@ const (
 	IterNumMaxBound = 1_000_000
 )
 
+func iterNumAllowedProgramType(kind ebpf.ProgramType) bool {
+	switch kind {
+	case ebpf.UnspecifiedProgram, ebpf.RawTracepoint, ebpf.RawTracepointWritable:
+		return false
+	default:
+		return true
+	}
+}
+
 // HasIterNumBTF reports whether spec defines struct bpf_iter_num (size 8)
 // and the three open-coded numeric iterator kfuncs, and whether kind permits
 // kfunc numeric iterators.
 func HasIterNumBTF(spec *btf.Spec, kind ebpf.ProgramType) bool {
-	if spec == nil {
+	if spec == nil || !iterNumAllowedProgramType(kind) {
 		return false
 	}
-	switch kind {
-	case ebpf.UnspecifiedProgram, ebpf.RawTracepoint, ebpf.RawTracepointWritable:
+	if !isa.TargetForBTF(spec).HasIterNum {
 		return false
 	}
 	var iterStruct *btf.Struct
@@ -4259,11 +1618,16 @@ func HasIterNumBTF(spec *btf.Spec, kind ebpf.ProgramType) bool {
 // across module for open-coded bpf_iter_num lowering when kernelBTF and kind
 // support Linux >= 6.4 numeric iterators.
 func PlanIterNumLoopsIR(module *mir.Module, analyses map[*mir.Func]*mir.FunctionAnalysis, kernelBTF *btf.Spec, kind ebpf.ProgramType) error {
-	if module == nil {
+	if module == nil || !HasIterNumBTF(kernelBTF, kind) {
 		return nil
 	}
-	hasBTF := HasIterNumBTF(kernelBTF, kind)
-	if !hasBTF {
+	return PlanIterNumLoopsForTargetIR(module, analyses, isa.TargetForBTF(kernelBTF), kind)
+}
+
+// PlanIterNumLoopsForTargetIR selects eligible loops for open-coded
+// bpf_iter_num lowering when target.HasIterNum is enabled and kind permits it.
+func PlanIterNumLoopsForTargetIR(module *mir.Module, analyses map[*mir.Func]*mir.FunctionAnalysis, target isa.Target, kind ebpf.ProgramType) error {
+	if module == nil || !target.HasIterNum || !iterNumAllowedProgramType(kind) {
 		return nil
 	}
 	for _, fn := range module.Functions {
@@ -4271,7 +1635,7 @@ func PlanIterNumLoopsIR(module *mir.Module, analyses map[*mir.Func]*mir.Function
 		if analyses != nil {
 			analysis = analyses[fn]
 		}
-		loops, err := PlanFunctionIterNumLoopsIR(fn, analysis, hasBTF)
+		loops, err := PlanFunctionIterNumLoopsIR(fn, analysis, true)
 		if err != nil {
 			return err
 		}
@@ -4287,6 +1651,42 @@ func PlanIterNumLoopsIR(module *mir.Module, analyses map[*mir.Func]*mir.Function
 		module.UsesIterNum = true
 	}
 	return nil
+}
+
+// IsSCEVConvergentLoopIR reports whether the natural loop at header is a
+// constant-step (|step| > 1) convergent scalar induction loop without call
+// clobbers, eligible for native verifier SCEV lowering on Linux 7.4+
+// (Target.HasSCEV).
+func IsSCEVConvergentLoopIR(function *mir.Func, header *mir.Block, analysis *mir.FunctionAnalysis) bool {
+	if function == nil || header == nil {
+		return false
+	}
+	loops := PlanFunctionLoopsIR(function, analysis)
+	nl := loops[header]
+	if nl == nil || !nl.Proven || !nl.HasInduction || !nl.HasConstStep {
+		return false
+	}
+	if nl.Step >= -1 && nl.Step <= 1 {
+		return false
+	}
+	for b := range nl.BodyBlocks {
+		for _, inst := range b.Instructions {
+			if inst == nil {
+				continue
+			}
+			switch inst.Operation {
+			case mir.OpCall:
+				if inst.Call != nil && (inst.Call.Builtin == "len" || inst.Call.Builtin == "cap") {
+					continue
+				}
+				return false
+			case mir.OpDefer, mir.OpGo:
+				return false
+			default:
+			}
+		}
+	}
+	return true
 }
 
 // PlanFunctionIterNumLoopsIR analyzes a single MIR function and returns any
@@ -4539,8 +1939,8 @@ func matchIterNumCountedLoop(
 
 	// Prove 0 <= start <= IterNumMaxBound and 0 <= effectiveEnd <= IterNumMaxBound,
 	// without wrapping indexPhi.Type.
-	startMin, startMax, startConst, startOK := iterNumValueRange(function, startID, term, preheader, analysis)
-	endMin, endMax, endConst, endOK := iterNumValueRange(function, endID, term, preheader, analysis)
+	startMin, startMax, startConst, startOK := loopValueRange(function, startID, term, preheader, analysis)
+	endMin, endMax, endConst, endOK := loopValueRange(function, endID, term, preheader, analysis)
 	if !startOK || !endOK || startMin < 0 || endMin < 0 || startMax > IterNumMaxBound {
 		return nil, false
 	}
@@ -4594,14 +1994,14 @@ func iterNumDefinedInBlocks(function *mir.Func, id mir.ValueID, blocks map[*mir.
 	return val != nil && val.Def != nil && val.Def.Block != nil && blocks[val.Def.Block]
 }
 
-func iterNumValueRange(
+func loopValueRange(
 	function *mir.Func,
 	id mir.ValueID,
-	headerTerm *mir.Inst,
+	atInst *mir.Inst,
 	preheader *mir.Block,
 	analysis *mir.FunctionAnalysis,
 ) (minVal, maxVal int64, isConst, ok bool) {
-	if c, constantOK := mir.ConstantInt64(function, id); constantOK {
+	if c, constantOK := constantInt64OrArrayLen(function, id); constantOK {
 		return c, c, true, true
 	}
 	var lo, hi int64
@@ -4628,8 +2028,8 @@ func iterNumValueRange(
 	}
 	if analysis != nil {
 		var checkInsts []*mir.Inst
-		if headerTerm != nil {
-			checkInsts = append(checkInsts, headerTerm)
+		if atInst != nil {
+			checkInsts = append(checkInsts, atInst)
 		}
 		if preheader != nil && len(preheader.Instructions) > 0 {
 			checkInsts = append(checkInsts, preheader.Instructions[len(preheader.Instructions)-1])
@@ -4665,6 +2065,10 @@ func iterNumValueRange(
 					if src := function.Value(val.Def.Args[0]); src != nil {
 						tightenType(src.Type, true)
 					}
+				}
+			case mir.OpCall:
+				if val.Def.Call != nil && (val.Def.Call.Builtin == "len" || val.Def.Call.Builtin == "cap") {
+					tighten(0, math.MaxInt64)
 				}
 			}
 		}

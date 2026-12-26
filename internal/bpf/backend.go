@@ -6,7 +6,6 @@ package bpf
 import (
 	"encoding/binary"
 	"fmt"
-	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
@@ -490,14 +489,6 @@ func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, m
 }
 
 func isSyncMutexType(typ types.Type) bool { return check.IsSyncMutexType(typ) }
-
-func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	return check.PlanSourceLoop(loop, info, functionBody)
-}
-
-func constantInteger(expression ast.Expr, info *types.Info) (int64, bool) {
-	return check.ConstantInteger(expression, info)
-}
 
 func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
 	var ra *check.RefineAnalysis

@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -4250,68 +4251,29 @@ func typeContainsNativeInt(typ types.Type, seen map[types.Type]bool) bool {
 	return false
 }
 
-func validateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, irFunction *FunctionIR) error {
-	if function == nil || function.Body == nil || irFunction == nil {
-		return nil
+func sourceContainsExplicitPanic(syntax ast.Node, message string) bool {
+	if syntax == nil || message == "" {
+		return false
 	}
-	positions := make([]token.Pos, 0)
-	var fusedLPMPositions []token.Pos
-	for _, block := range irFunction.Blocks {
-		if block == nil {
-			continue
+	found := false
+	ast.Inspect(syntax, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
 		}
-		for _, instruction := range block.Instructions {
-			if instruction != nil && instruction.Position.IsValid() {
-				positions = append(positions, instruction.Position)
-				if instruction.Operation == IROpLookup && len(instruction.Args) >= 2 {
-					if keyVal := irFunction.Value(instruction.Args[1]); keyVal != nil && isNetipAddrType(keyVal.Type) {
-						fusedLPMPositions = append(fusedLPMPositions, instruction.Position)
-					}
-				}
-			}
+		identifier, ok := call.Fun.(*ast.Ident)
+		if !ok || identifier.Name != "panic" || len(call.Args) != 1 {
+			return true
 		}
-	}
-	sort.Slice(positions, func(i, j int) bool { return positions[i] < positions[j] })
-	sort.Slice(fusedLPMPositions, func(i, j int) bool { return fusedLPMPositions[i] < fusedLPMPositions[j] })
-	return validateReachableSourceLoops(fset, function, info, positions, fusedLPMPositions)
-}
-
-func validateReachableSourceLoops(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, positions, fusedLPMPositions []token.Pos) error {
-	var validationErr error
-	ast.Inspect(function.Body, func(node ast.Node) bool {
-		if node == nil || validationErr != nil {
-			return false
+		literal, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || literal.Kind != token.STRING {
+			return true
 		}
-		if !hasReachableSourcePosition(node, positions) {
-			return false
-		}
-		message := ""
-		switch node := node.(type) {
-		case *ast.ForStmt:
-			if hasReachableSourcePosition(node, fusedLPMPositions) {
-				return true
-			}
-			if _, ok := planSourceLoop(node, info, function.Body); !ok {
-				message = "cannot prove loop termination for this for-loop form"
-			}
-		case *ast.RangeStmt:
-			// Integer ranges lower to a retained SSA loop. The frontend evaluates
-			// the bound once and its iteration values stop before integer wrap;
-			// the kernel verifier enforces the selected target's loop limits.
-		}
-		if message != "" {
-			validationErr = semanticError(fset, node.Pos(), rejectProof, message)
-			return false
-		}
+		value, err := strconv.Unquote(literal.Value)
+		found = found || err == nil && value == message
 		return true
 	})
-	return validationErr
-}
-
-func hasReachableSourcePosition(node ast.Node, positions []token.Pos) bool {
-	start, end := node.Pos(), node.End()
-	index := sort.Search(len(positions), func(index int) bool { return positions[index] >= start })
-	return index < len(positions) && positions[index] <= end
+	return found
 }
 
 func sourceError(fset *token.FileSet, pos token.Pos, message string) *diagnosticError {
@@ -4372,8 +4334,9 @@ func ValidateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 	return validateFunctionSemanticsIR(module, function, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan, globalLayouts...)
 }
 
-func ValidateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, irFunction *FunctionIR) error {
-	return validateSourceBodyIR(fset, function, info, irFunction)
+// ValidateSourceBodyIR validates reachable natural loops in irFunction.
+func ValidateSourceBodyIR(fset *token.FileSet, _ *ast.FuncDecl, _ *types.Info, irFunction *FunctionIR) error {
+	return ValidateFunctionLoopsIR(fset, irFunction, nil)
 }
 
 func FunctionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, channels *channelCompilation) []ProofWitness {

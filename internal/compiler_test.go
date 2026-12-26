@@ -4725,10 +4725,6 @@ func rangeFuncIteratorStopsOnFalseIR(plan FunctionParameterPlanIR) bool {
 	return mir.RangeFuncIteratorStopsOnFalse(plan)
 }
 
-func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
-	return check.PlanSourceLoop(loop, info, functionBody)
-}
-
 func containsProof(proofs []ProofWitness, candidate ProofWitness) bool {
 	return check.ContainsProof(proofs, candidate)
 }
@@ -17250,7 +17246,7 @@ func TestCompileExtendedLoopRejectsUnprovenTermination(t *testing.T) {
 	}
 }
 
-func typeCheckLoopSource(t *testing.T, filename, packagePath, source string) (*token.FileSet, *ast.File, *types.Info) {
+func buildLoopTestModuleIR(t *testing.T, filename, packagePath, source string) map[string]*FunctionIR {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filename, source, 0)
@@ -17258,14 +17254,51 @@ func typeCheckLoopSource(t *testing.T, filename, packagePath, source string) (*t
 		t.Fatal(err)
 	}
 	info := &types.Info{
-		Types: make(map[ast.Expr]types.TypeAndValue),
-		Defs:  make(map[*ast.Ident]types.Object),
-		Uses:  make(map[*ast.Ident]types.Object),
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
 	}
-	if _, err := new(types.Config).Check(packagePath, fset, []*ast.File{file}, info); err != nil {
+	pkg, err := new(types.Config).Check(packagePath, fset, []*ast.File{file}, info)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return fset, file, info
+	prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+	ssaPkg := prog.CreatePackage(pkg, []*ast.File{file}, info, true)
+	ssaPkg.Build()
+	var ssaFuncs []*ssa.Function
+	for _, decl := range file.Decls {
+		fnDecl, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		if fn := ssaPkg.Func(fnDecl.Name.Name); fn != nil {
+			ssaFuncs = append(ssaFuncs, fn)
+		}
+	}
+	module, err := loader.BuildModuleIR(ssaFuncs, nil, packagePath, loaderBuildHooks())
+	if err != nil {
+		t.Fatalf("BuildModuleIR(%s): %v", filename, err)
+	}
+	byName := make(map[string]*FunctionIR, len(module.Functions))
+	for _, fn := range module.Functions {
+		byName[fn.Name] = fn
+	}
+	return byName
+}
+
+func planSingleMIRLoop(t *testing.T, fn *FunctionIR) (sourceLoopPlan, bool) {
+	t.Helper()
+	loops := check.PlanFunctionLoopsIR(fn, nil)
+	if len(loops) != 1 {
+		t.Fatalf("function %s has %d natural loops, want 1", fn.Name, len(loops))
+	}
+	for _, nl := range loops {
+		return nl.Plan, nl.Proven
+	}
+	return sourceLoopPlan{}, false
 }
 
 func TestSourceLoopPlanSeparatesTerminationFromStaticCapacity(t *testing.T) {
@@ -17277,38 +17310,19 @@ func mutated() {
 	for index := uint32(0); index < limit; index++ { limit-- }
 }
 `
-	_, file, info := typeCheckLoopSource(t, "loop.go", "example.com/loops", source)
-	loopFor := func(functionName string) (*ast.FuncDecl, *ast.ForStmt) {
-		t.Helper()
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Name.Name != functionName {
-				continue
-			}
-			for _, statement := range function.Body.List {
-				if loop, ok := statement.(*ast.ForStmt); ok {
-					return function, loop
-				}
-			}
-		}
-		t.Fatalf("function %s has no for-loop", functionName)
-		return nil, nil
-	}
+	funcs := buildLoopTestModuleIR(t, "loop.go", "example.com/loops", source)
 
-	staticFunction, staticLoop := loopFor("static")
-	staticPlan, ok := planSourceLoop(staticLoop, info, staticFunction.Body)
+	staticPlan, ok := planSingleMIRLoop(t, funcs["static"])
 	if !ok || !staticPlan.HasStaticMaximum || staticPlan.MaximumIterations != 32 {
 		t.Fatalf("static loop plan = (%+v, %t), want exactly 32 iterations", staticPlan, ok)
 	}
 
-	dynamicFunction, dynamicLoop := loopFor("dynamic")
-	dynamicPlan, ok := planSourceLoop(dynamicLoop, info, dynamicFunction.Body)
+	dynamicPlan, ok := planSingleMIRLoop(t, funcs["dynamic"])
 	if !ok || dynamicPlan.HasStaticMaximum {
 		t.Fatalf("dynamic loop plan = (%+v, %t), want termination proof without static storage bound", dynamicPlan, ok)
 	}
 
-	mutatedFunction, mutatedLoop := loopFor("mutated")
-	if plan, ok := planSourceLoop(mutatedLoop, info, mutatedFunction.Body); ok {
+	if plan, ok := planSingleMIRLoop(t, funcs["mutated"]); ok {
 		t.Fatalf("mutated-bound loop plan = %+v, want failed termination proof", plan)
 	}
 }
@@ -17327,7 +17341,7 @@ func dynamicNonUnit(limit uint32) { for index := uint32(0); index < limit; index
 func dynamicInclusive(limit uint32) { for index := uint32(0); index <= limit; index++ {} }
 func dynamicStringLength(value string) { for index := 0; index < len(value); index++ {} }
 `
-	_, file, info := typeCheckLoopSource(t, "loop_variants.go", "example.com/loop-variants", source)
+	funcs := buildLoopTestModuleIR(t, "loop_variants.go", "example.com/loop-variants", source)
 	type loopCase struct {
 		name      string
 		wantCount int
@@ -17348,24 +17362,13 @@ func dynamicStringLength(value string) { for index := 0; index < len(value); ind
 		{name: "dynamicStringLength", wantOK: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var function *ast.FuncDecl
-			for _, declaration := range file.Decls {
-				candidate, ok := declaration.(*ast.FuncDecl)
-				if ok && candidate.Name.Name == test.name {
-					function = candidate
-					break
-				}
+			fn := funcs[test.name]
+			if fn == nil {
+				t.Fatalf("missing MIR function %s", test.name)
 			}
-			if function == nil || len(function.Body.List) != 1 {
-				t.Fatalf("function %s does not contain one loop", test.name)
-			}
-			loop, ok := function.Body.List[0].(*ast.ForStmt)
-			if !ok {
-				t.Fatalf("function body statement = %T, want *ast.ForStmt", function.Body.List[0])
-			}
-			plan, ok := planSourceLoop(loop, info, function.Body)
+			plan, ok := planSingleMIRLoop(t, fn)
 			if ok != test.wantOK {
-				t.Fatalf("planSourceLoop() = (%+v, %t), want ok=%t", plan, ok, test.wantOK)
+				t.Fatalf("planSingleMIRLoop() = (%+v, %t), want ok=%t", plan, ok, test.wantOK)
 			}
 			if ok && (plan.HasStaticMaximum != test.wantBound || test.wantBound && plan.MaximumIterations != test.wantCount) {
 				t.Fatalf("loop plan = %+v, want static=%t count=%d", plan, test.wantBound, test.wantCount)
@@ -17435,7 +17438,7 @@ func inclusiveWrap() {
 	}
 }
 `
-	_, file, info := typeCheckLoopSource(t, "break_loops.go", "example.com/break-loops", source)
+	funcs := buildLoopTestModuleIR(t, "break_loops.go", "example.com/break-loops", source)
 	want := map[string]struct {
 		ok      bool
 		count   int
@@ -17450,26 +17453,15 @@ func inclusiveWrap() {
 		"wrongDirection":   {},
 		"inclusiveWrap":    {},
 	}
-	for _, declaration := range file.Decls {
-		function, ok := declaration.(*ast.FuncDecl)
-		if !ok {
-			continue
-		}
-		expect, tested := want[function.Name.Name]
-		if !tested {
-			continue
-		}
-		t.Run(function.Name.Name, func(t *testing.T) {
-			if len(function.Body.List) != 2 {
-				t.Fatalf("function body has %d statements, want induction declaration and loop", len(function.Body.List))
+	for name, expect := range want {
+		t.Run(name, func(t *testing.T) {
+			fn := funcs[name]
+			if fn == nil {
+				t.Fatalf("missing MIR function %s", name)
 			}
-			loop, ok := function.Body.List[1].(*ast.ForStmt)
-			if !ok {
-				t.Fatalf("loop statement = %T, want *ast.ForStmt", function.Body.List[1])
-			}
-			plan, gotOK := planSourceLoop(loop, info, function.Body)
+			plan, gotOK := planSingleMIRLoop(t, fn)
 			if gotOK != expect.ok {
-				t.Fatalf("planSourceLoop() = (%+v, %t), want ok=%t", plan, gotOK, expect.ok)
+				t.Fatalf("planSingleMIRLoop() = (%+v, %t), want ok=%t", plan, gotOK, expect.ok)
 			}
 			if gotOK && (plan.HasStaticMaximum != expect.bounded || expect.bounded && plan.MaximumIterations != expect.count) {
 				t.Fatalf("loop plan = %+v, want static=%t count=%d", plan, expect.bounded, expect.count)

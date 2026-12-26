@@ -3155,3 +3155,99 @@ func TestKernel_IterNumLoops(t *testing.T) {
 		}
 	})
 }
+
+func TestKernel_IterNumHybrid(t *testing.T) {
+	internal.Subject(t, internal.SubjectControlFlow)
+	t.Parallel()
+	internal.RequireKernelTests(t)
+
+	srcPath := filepath.Join("testdata", "iternum_kernel.go")
+
+	loadProg := func(t *testing.T, entry string, kbtf *btf.Spec) *ebpf.Program {
+		t.Helper()
+		raw, err := internal.CompileObject(srcPath, entry, ebpf.XDP, &internal.Options{
+			License:   "GPL",
+			KernelBTF: kbtf,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(%s): %v", entry, err)
+		}
+		testenv.RecordKernelObject(t, raw, entry)
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader(%s): %v", entry, err)
+		}
+		testenv.RecordCollection(t, spec)
+		col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+			Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+		})
+		testenv.RecordVerifierOutcome(t, err)
+		if internal.PermissionUnavailable(err) {
+			t.Fatalf("kernel XDP loading unavailable in the enabled integration job: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("load %s:\n%s", entry, testenv.FormatKernelLoadError(err))
+		}
+		t.Cleanup(col.Close)
+		prog := col.Programs[entry]
+		if prog == nil {
+			t.Fatalf("missing program %q in loaded collection", entry)
+		}
+		testenv.RecordVerifierStats(t, entry, prog)
+		return prog
+	}
+
+	t.Run("classic_fallback_5_15", func(t *testing.T) {
+		prog := loadProg(t, "HybridClassicSmall", nil)
+		action, out, err := internal.KernelProgramTest(t, prog, internal.XDPPacketWords(0, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN: %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action = %d, want %d", action, testenv.XDPPass)
+		}
+		const want uint64 = 31 * 32 / 2
+		if got := binary.LittleEndian.Uint64(out[0:8]); got != want {
+			t.Fatalf("sum(0..31) = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("iternum_6_4_plus", func(t *testing.T) {
+		kernelBTF, err := testenv.KernelBTF()
+		if err != nil {
+			testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+		}
+		if !check.HasIterNumBTF(kernelBTF, ebpf.XDP) {
+			testenv.SkipUnsupported(t, "kfunc:bpf_iter_num", "kernel does not support bpf_iter_num")
+		}
+
+		largeProg := loadProg(t, "HybridLargeIterNum", kernelBTF)
+		action, out, err := internal.KernelProgramTest(t, largeProg, internal.XDPPacketWords(0, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN(large): %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action(large) = %d, want %d", action, testenv.XDPPass)
+		}
+		const wantLarge uint64 = 49_999 * 50_000 / 2
+		if got := binary.LittleEndian.Uint64(out[0:8]); got != wantLarge {
+			t.Fatalf("sum(0..49999) = %d, want %d", got, wantLarge)
+		}
+
+		dynProg := loadProg(t, "HybridDynamicBreakDefer", kernelBTF)
+		action, out, err = internal.KernelProgramTest(t, dynProg, internal.XDPPacketWords(40_000, 0, 0, 0))
+		if err != nil {
+			t.Fatalf("BPF_PROG_TEST_RUN(dynamic): %v", err)
+		}
+		if action != testenv.XDPPass {
+			t.Fatalf("XDP action(dynamic) = %d, want %d", action, testenv.XDPPass)
+		}
+		const wantBreak uint32 = 7_999 * 8_000 / 2
+		if got := binary.LittleEndian.Uint32(out[4:8]); got != wantBreak {
+			t.Fatalf("break sum = %d, want %d", got, wantBreak)
+		}
+		if got := binary.LittleEndian.Uint32(out[8:12]); got != 0xcafebabe {
+			t.Fatalf("defer sentinel = %#x, want 0xcafebabe", got)
+		}
+	})
+}

@@ -1076,9 +1076,6 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			if _, ok := functionPackage.FileGoVersionForNode(syntax); !ok {
 				return nil, FormatError("ruraq: Go file version for %s is unavailable", qualifiedFunctionWithSourcesIR(functionIR, packageSources, compiler.sourcePackagePath))
 			}
-			if err := check.ValidateSourceBodyIR(functionPackage.Fset, syntax, functionPackage.TypesInfo, functionIR); err != nil {
-				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
-			}
 		}
 		var initSlices map[*ValueIR]check.DynamicSliceProofIR
 		var initKernels map[*ValueIR]check.KernelPointerProof
@@ -1092,6 +1089,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		analysis.FunctionParameterIR = moduleIR.FunctionParameterIR
 		analysesIR[functionIR] = analysis
+		if err := check.ValidateFunctionLoopsIR(functionPackage.Fset, functionIR, analysis); err != nil {
+			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
+		}
 	}
 	parameterProofsConverged := false
 	for pass := 0; pass < check.MaxRangeAnalysisPasses; pass++ {
@@ -1560,34 +1560,40 @@ func planModuleIterNumLoops(
 		explicitBTF = contract.btfLoader.Explicit
 	}
 	if explicitBTF != nil {
-		if check.HasIterNumBTF(explicitBTF, contract.kind) {
-			if err := check.PlanIterNumLoopsIR(module, analyses, explicitBTF, contract.kind); err != nil {
+		target := isa.TargetForBTF(explicitBTF)
+		if target.HasIterNum && check.HasIterNumBTF(explicitBTF, contract.kind) {
+			if err := check.PlanIterNumLoopsForTargetIR(module, analyses, target, contract.kind); err != nil {
 				return err
 			}
 		}
-		return rejectUnfeasibleClassicLoops(module, analyses, callPaths, sources, sourcePackagePath)
+		return rejectUnfeasibleClassicLoops(module, analyses, target, callPaths, sources, sourcePackagePath)
 	}
 
 	// Without an explicit -kernel-btf target, preserve classic portable lowering
 	// for loops within classic verifier bounds (preserving Linux 5.15/6.1
 	// portability and byte parity). Lazily probe host BTF only when a loop
 	// exceeds classic bounds.
-	if err := rejectUnfeasibleClassicLoops(module, analyses, callPaths, sources, sourcePackagePath); err == nil {
+	if err := rejectUnfeasibleClassicLoops(module, analyses, isa.Current, callPaths, sources, sourcePackagePath); err == nil {
 		return nil
 	}
+	target := isa.Current
 	if contract.btfLoader != nil {
-		if hostBTF, loadErr := contract.btfLoader.Load(); loadErr == nil && check.HasIterNumBTF(hostBTF, contract.kind) {
-			if err := check.PlanIterNumLoopsIR(module, analyses, hostBTF, contract.kind); err != nil {
-				return err
+		if hostBTF, loadErr := contract.btfLoader.Load(); loadErr == nil {
+			target = isa.TargetForBTF(hostBTF)
+			if target.HasIterNum && check.HasIterNumBTF(hostBTF, contract.kind) {
+				if err := check.PlanIterNumLoopsForTargetIR(module, analyses, target, contract.kind); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return rejectUnfeasibleClassicLoops(module, analyses, callPaths, sources, sourcePackagePath)
+	return rejectUnfeasibleClassicLoops(module, analyses, target, callPaths, sources, sourcePackagePath)
 }
 
 func rejectUnfeasibleClassicLoops(
 	module *ModuleIR,
 	analyses map[*FunctionIR]*functionAnalysis,
+	target isa.Target,
 	callPaths map[*FunctionIR][]*FunctionIR,
 	sources loader.SourcePackageMap,
 	sourcePackagePath string,
@@ -1608,6 +1614,9 @@ func rejectUnfeasibleClassicLoops(
 			if module.IterNumLoops != nil && module.IterNumLoops[header] != nil {
 				continue
 			}
+			if target.HasSCEV && check.IsSCEVConvergentLoopIR(fn, header, analysis) {
+				continue
+			}
 			maxIters, ok := iterNumLoopMaxIterations(fn, loop, analysis)
 			if !ok || maxIters <= classicMaxLoopIterations {
 				continue
@@ -1623,6 +1632,30 @@ func rejectUnfeasibleClassicLoops(
 				fset = fn.Source.Fset
 			}
 			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations); use a constant bound <= %d or provide Linux >= 6.4 -kernel-btf for bpf_iter_num", maxIters, classicMaxLoopIterations)
+			return withCallPathIR(callPaths[fn], sources, sourcePackagePath, check.SourceError(fset, pos, msg))
+		}
+		for header, nl := range check.PlanFunctionLoopsIR(fn, analysis) {
+			if nl == nil || !nl.Proven || !nl.HasInduction || !nl.HasConstStep {
+				continue
+			}
+			if nl.Step >= -1 && nl.Step <= 1 {
+				continue
+			}
+			if !nl.Plan.HasStaticMaximum || nl.Plan.MaximumIterations <= classicMaxLoopIterations {
+				continue
+			}
+			if target.HasSCEV && check.IsSCEVConvergentLoopIR(fn, header, analysis) {
+				continue
+			}
+			pos := fn.Pos
+			if header != nil && len(header.Instructions) > 0 && header.Instructions[0].Position != token.NoPos {
+				pos = header.Instructions[0].Position
+			}
+			var fset *token.FileSet
+			if fn.Source != nil {
+				fset = fn.Source.Fset
+			}
+			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations, step %d); reduce iterations <= %d or provide Linux >= 7.4 -kernel-btf for verifier SCEV", nl.Plan.MaximumIterations, nl.Step, classicMaxLoopIterations)
 			return withCallPathIR(callPaths[fn], sources, sourcePackagePath, check.SourceError(fset, pos, msg))
 		}
 	}

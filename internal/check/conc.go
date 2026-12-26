@@ -5747,10 +5747,6 @@ func planRepeatedDeferDetailsIR(function *FunctionIR, info *types.Info, blocks [
 	if location.loop == nil || location.loopCount != 1 {
 		return nil
 	}
-	loopPlan, ok := planSourceLoop(location.loop, info, body)
-	if !ok || !loopPlan.hasStaticMaximum || loopPlan.maximumIterations <= 0 || loopPlan.maximumIterations > maxRepeatedDefers {
-		return nil
-	}
 	var deferred *InstructionIR
 	for _, block := range blocks {
 		for _, instruction := range block.Instructions {
@@ -5763,7 +5759,20 @@ func planRepeatedDeferDetailsIR(function *FunctionIR, info *types.Info, blocks [
 			deferred = instruction
 		}
 	}
-	if deferred == nil || deferred.Call == nil {
+	if deferred == nil || deferred.Call == nil || deferred.Block == nil {
+		return nil
+	}
+	var loopPlan LoopPlan
+	enclosingLoops := 0
+	for _, nl := range PlanFunctionLoopsIR(function, nil) {
+		if nl != nil && nl.BodyBlocks[deferred.Block] {
+			enclosingLoops++
+			if nl.Proven {
+				loopPlan = nl.Plan
+			}
+		}
+	}
+	if enclosingLoops != 1 || !loopPlan.HasStaticMaximum || loopPlan.MaximumIterations <= 0 || loopPlan.MaximumIterations > maxRepeatedDefers {
 		return nil
 	}
 	_, _, _, valArgIdx, ok := matchEndianWriteCalleeIR(deferred.Call.StaticCallee)
@@ -5775,7 +5784,7 @@ func planRepeatedDeferDetailsIR(function *FunctionIR, info *types.Info, blocks [
 		arguments = append(arguments, deferred.Call.Args[valArgIdx])
 	}
 	plan := RepeatedDeferPlanIR{
-		MaxCalls:      loopPlan.maximumIterations,
+		MaxCalls:      loopPlan.MaximumIterations,
 		Arguments:     arguments,
 		ArgumentTypes: make([]types.Type, len(arguments)),
 		ArgumentSizes: make([]int64, len(arguments)),
