@@ -1112,3 +1112,83 @@ func TestMarkdownPublicAPILinksValid(t *testing.T) {
 		})
 	}
 }
+
+func TestNoInlineCodeInTests(t *testing.T) {
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			switch entry.Name() {
+			case ".git", "testdata", "www", "dist":
+				if entry.Name() == "testdata" {
+					checkTxtarMultiFile(t, path)
+				}
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		fset := token.NewFileSet()
+		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		if parseErr != nil {
+			t.Errorf("parse %s: %v", path, parseErr)
+			return nil
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING || !strings.HasPrefix(lit.Value, "`") || !strings.Contains(lit.Value, "\n") {
+				return true
+			}
+			for line := range strings.SplitSeq(lit.Value[1:len(lit.Value)-1], "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "package ") ||
+					strings.HasPrefix(trimmed, "func ") ||
+					strings.HasPrefix(trimmed, "module ") ||
+					strings.HasPrefix(trimmed, "#!/bin/") {
+					pos := fset.Position(lit.Pos())
+					t.Errorf("%s:%d: inline Go/shell source in raw string literal; move fixture to testdata/ (.go or .txtar)", pos.Filename, pos.Line)
+					return false
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkTxtarMultiFile(t *testing.T, testdataDir string) {
+	t.Helper()
+	err := filepath.WalkDir(testdataDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".txtar") {
+			return err
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Errorf("read %s: %v", path, readErr)
+			return nil
+		}
+		fileCount := 0
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			if strings.HasPrefix(line, "-- ") && strings.HasSuffix(line, " --") {
+				fileCount++
+			}
+		}
+		if fileCount < 2 {
+			t.Errorf("%s: single-file txtar (%d file); use a plain .go or .go.tmpl file instead", path, fileCount)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Errorf("walk %s: %v", testdataDir, err)
+	}
+}

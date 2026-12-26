@@ -33,6 +33,7 @@ linters:
     - depguard
     - errcheck
     - errorlint
+    - forbidigo
     - gocritic
     - godoclint
     - gosec
@@ -183,6 +184,10 @@ linters:
               desc: "internal/testenv must not depend on internal packages"
     errcheck:
       check-type-assertions: true
+    forbidigo:
+      forbid:
+        - pattern: '^(writeKernelTempModule|loadKernelTempPackage|writeInlineModule|inlineModule)$'
+          msg: "put Go/shell test fixtures in testdata/ (.go for single files, .txtar for multi-file archives)"
     gocritic:
       disabled-checks:
         - ifElseChain
