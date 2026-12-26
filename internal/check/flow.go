@@ -1380,7 +1380,6 @@ func isSlogAttrConstructorIR(function *ExternalFunc) bool {
 func planSlogCallIR(instruction *InstructionIR, operation any, analysis *functionAnalysis) (struct{}, error) {
 	return struct{}{}, host.PlanSlogCallIR(instruction, operation, analysis)
 }
-func slogConstantStringIR(value *ValueIR) (string, bool) { return host.SlogConstantStringIR(value) }
 func resolveNetipOperationIR(function *ExternalFunc) (int, bool) {
 	return host.ResolveNetipOperationIR(function)
 }

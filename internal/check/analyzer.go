@@ -4,13 +4,13 @@
 package check
 
 import (
-	"bytes"
+	"cmp"
 	"errors"
 	"go/ast"
 	"go/constant"
-	"go/format"
 	"go/token"
 	"go/types"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -18,11 +18,10 @@ import (
 	"github.com/cilium/ebpf"
 	"golang.org/x/tools/go/analysis"
 
-	"ruraq.dev/internal/obj"
+	"ruraq.dev/internal/mir"
 )
 
-// AnalyzerHooks supplies the frontend/loader callbacks needed by RunAnalyzer
-// so package check stays decoupled from internal/loader, go/ssa, and go/packages.
+// AnalyzerHooks supplies frontend/loader callbacks for RunAnalyzer.
 type AnalyzerHooks struct {
 	SourcePackagePath       string
 	SourcePackages          func(pass *analysis.Pass) map[*types.Package]*SourcePackage
@@ -33,1589 +32,891 @@ type AnalyzerHooks struct {
 	ValidateEntrySignature  func(fn *types.Func, contract *ContractView, context, packagePath string) error
 }
 
+type aFix = analysis.SuggestedFix
+
+const (
+	errPkgLevel    = "ruraq: BPF resources must be allocated at package-level"
+	hostLayoutHint = "; add `_ structs.HostLayout` to enforce C-ABI layout"
+)
+
+func un(t types.Type) types.Type    { return types.Unalias(t) }
+func aErr(f string, a ...any) error { return FormatError(f, a...) }
+
+func defOf(fn *FunctionIR, id ValueID) *InstructionIR {
+	if v := fn.Value(id); v != nil {
+		return v.Def
+	}
+	return nil
+}
+
 // RunAnalyzer executes the ruraq static analyzer pass using hooks.
 func RunAnalyzer(pass *analysis.Pass, hooks AnalyzerHooks) (any, error) {
-	path := hooks.SourcePackagePath
-	if path == "" {
-		path = "ruraq.dev"
-	}
-	if pass.Pkg != nil && pass.Pkg.Path() == path+"/internal/testdata" {
+	path := cmp.Or(hooks.SourcePackagePath, "ruraq.dev")
+	if pass.Pkg != nil && pass.Pkg.Path() == path+"/internal/testdata" || !pkgHasRuraq(pass, path) {
 		return nil, nil
 	}
-	if !analyzerPackageImportsRuraq(pass, path) && !analyzerPackageHasRuraqDirectives(pass) {
-		return nil, nil
+	srcs := hooks.SourcePackages(pass)
+	src := srcs[pass.Pkg]
+	if src == nil || src.Types == nil {
+		return nil, aErr("ruraq: analyzer source package is unavailable")
 	}
-	sources := hooks.SourcePackages(pass)
-	source := sources[pass.Pkg]
-	if source == nil || source.Types == nil {
-		return nil, FormatError("ruraq: analyzer source package is unavailable")
-	}
-	reported := make(map[token.Pos]bool)
+	seen := map[token.Pos]bool{}
 	report := func(pos token.Pos, err error) {
 		if err == nil {
 			return
 		}
-		message := err.Error()
-		var diagnostic *diagnosticError
-		if errors.As(err, &diagnostic) {
-			if diagnostic.Pos.IsValid() {
-				pos = diagnostic.Pos
-			}
-			message = diagnostic.Message
+		msg := err.Error()
+		var d *diagnosticError
+		if errors.As(err, &d) {
+			pos, msg = cmp.Or(d.Pos, pos), d.Message
 		}
-		if !pos.IsValid() || reported[pos] {
-			return
+		if pos.IsValid() && !seen[pos] {
+			seen[pos] = true
+			pass.Report(analysis.Diagnostic{Pos: pos, Message: msg, SuggestedFixes: analyzerFixes(pass, pos, msg)})
 		}
-		reported[pos] = true
-		item := analysis.Diagnostic{Pos: pos, Message: message}
-		item.SuggestedFixes = analyzerSuggestedFixes(pass, pos, message)
-		pass.Report(item)
 	}
+	var dir map[*types.Func]ContractView
+	if hooks.ParsePackageDirectives != nil {
+		var err error
+		dir, err = hooks.ParsePackageDirectives(src, path)
+		report(token.NoPos, err)
+	}
+	report(token.NoPos, validateKernelProjectionDeclarations(pass.Pkg, pass.Fset, path))
+	exports := validateExternalABILayouts(pass, src, path, report)
 
-	directedEntries, err := hooks.ParsePackageDirectives(source, path)
+	var roots []*types.Func
+	for _, nm := range pass.Pkg.Scope().Names() {
+		if fn, ok := pass.Pkg.Scope().Lookup(nm).(*types.Func); ok && fn.Exported() {
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() == nil && sig.Params().Len() > 0 {
+				if _, ok := dir[fn]; ok || hooks.EntryContext(fn, path) != "" {
+					roots = append(roots, fn)
+				}
+			}
+		}
+	}
+	isExp := len(roots) == 0
+	if isExp {
+		roots = exports
+	}
+	if len(roots) == 0 || hooks.BuildModuleIR == nil {
+		return nil, nil
+	}
+	mod, err := hooks.BuildModuleIR(pass, roots[0], srcs, path)
 	if err != nil {
-		report(token.NoPos, err)
+		for _, r := range roots {
+			report(r.Pos(), err)
+		}
+		return nil, nil
 	}
-	if err := validateKernelProjectionDeclarations(pass.Pkg, pass.Fset, path); err != nil {
-		report(token.NoPos, err)
+	fns := make(map[*types.Func]*FunctionIR, len(mod.Functions))
+	for _, fn := range mod.Functions {
+		if fn.Object != nil {
+			fns[fn.Object] = fn
+		}
 	}
-	validateExternalABILayouts(pass, path, report)
-	entries := analyzerEntryObjects(pass.Pkg, directedEntries, path, hooks.EntryContext)
-	if len(entries) != 0 {
-		module, err := hooks.BuildModuleIR(pass, entries[0], sources, path)
-		if err != nil {
-			for _, entry := range entries {
-				report(entry.Pos(), err)
+	for _, o := range roots {
+		entry := fns[o]
+		if entry == nil {
+			if !isExp {
+				report(o.Pos(), aErr("ruraq: analyzer entry %s is missing from ModuleIR", o.Name()))
 			}
-		} else {
-			functions := make(map[*types.Func]*FunctionIR, len(module.Functions))
-			for _, function := range module.Functions {
-				if function.Object != nil {
-					functions[function.Object] = function
-				}
-			}
-			for _, object := range entries {
-				entry := functions[object]
-				if entry == nil {
-					report(object.Pos(), FormatError("ruraq: analyzer entry %s is missing from ModuleIR", object.Name()))
+			continue
+		}
+		var c programContract
+		if !isExp {
+			ctx := hooks.EntryContext(o, path)
+			var ok bool
+			if c, ok = dir[o]; !ok {
+				if c, err = hooks.InferProgramForFunction(ctx, "", o, path); err != nil {
+					report(o.Pos(), err)
 					continue
 				}
-				context := hooks.EntryContext(object, path)
-				contract, directed := directedEntries[object]
-				if !directed {
-					contract, err = hooks.InferProgramForFunction(context, "", object, path)
-					if err != nil {
-						report(object.Pos(), err)
-						continue
-					}
-				}
-				if !contract.HasEntryABI && !(directed && (contract.ABI == externalABITrampoline || contract.TargetKind == targetFreplace || contract.Kind == ebpf.StructOps)) {
-					if err := hooks.ValidateEntrySignature(object, &contract, context, path); err != nil {
-						report(object.Pos(), err)
-						continue
-					}
-				}
-				analyzeEntryIR(module, entry, contract, path, sources, pass.Fset, report)
 			}
-		}
-	} else if exportRoots := analyzerExportLibraryObjects(pass); len(exportRoots) != 0 && hooks.BuildModuleIR != nil {
-		module, err := hooks.BuildModuleIR(pass, exportRoots[0], sources, path)
-		if err != nil {
-			for _, root := range exportRoots {
-				report(root.Pos(), err)
-			}
-		} else {
-			functions := make(map[*types.Func]*FunctionIR, len(module.Functions))
-			for _, function := range module.Functions {
-				if function.Object != nil {
-					functions[function.Object] = function
-				}
-			}
-			for _, object := range exportRoots {
-				entry := functions[object]
-				if entry == nil {
+			if !c.HasEntryABI && !(ok && (c.ABI == externalABITrampoline || c.TargetKind == targetFreplace || c.Kind == ebpf.StructOps)) {
+				if err := hooks.ValidateEntrySignature(o, &c, ctx, path); err != nil {
+					report(o.Pos(), err)
 					continue
 				}
-				analyzeEntryIR(module, entry, programContract{}, path, sources, pass.Fset, report)
 			}
 		}
+		analyzeEntryIR(mod, entry, c, path, srcs, pass.Fset, report)
 	}
 	return nil, nil
 }
 
-func analyzerPackageHasRuraqDirectives(pass *analysis.Pass) bool {
-	if pass == nil {
+func docHasDir(g *ast.CommentGroup, tool, name, opt string) bool {
+	if g == nil {
 		return false
 	}
-	for _, file := range pass.Files {
-		if file == nil {
+	for _, c := range g.List {
+		d, ok := ast.ParseDirective(c.Slash, c.Text)
+		if !ok || d.Tool != tool || (name != "" && d.Name != name) {
 			continue
 		}
-		for _, group := range file.Comments {
-			if group == nil {
-				continue
+		if opt == "" {
+			return true
+		}
+		if args, err := d.ParseArgs(); err == nil {
+			for _, a := range args {
+				for p := range strings.SplitSeq(a.Arg, ",") {
+					if strings.TrimSpace(p) == opt {
+						return true
+					}
+				}
 			}
-			for _, comment := range group.List {
-				if dir, ok := ast.ParseDirective(comment.Slash, comment.Text); ok && dir.Tool == "ruraq" {
+		}
+	}
+	return false
+}
+
+func pkgHasRuraq(pass *analysis.Pass, path string) bool {
+	if pass == nil || pass.Pkg == nil {
+		return false
+	}
+	if slices.ContainsFunc(pass.Pkg.Imports(), func(p *types.Package) bool { return p.Path() == path }) {
+		return true
+	}
+	for _, nm := range pass.Pkg.Scope().Names() {
+		if fn, ok := pass.Pkg.Scope().Lookup(nm).(*types.Func); ok && fn.Exported() {
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Params().Len() > 0 {
+				if p, ok := un(sig.Params().At(0).Type()).(*types.Pointer); ok {
+					if n, ok := un(p.Elem()).(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == path {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return slices.ContainsFunc(pass.Files, func(f *ast.File) bool {
+		return slices.ContainsFunc(f.Comments, func(g *ast.CommentGroup) bool { return docHasDir(g, "ruraq", "", "") })
+	})
+}
+
+func analyzeEntryIR(mod *ModuleIR, entry *FunctionIR, c programContract, path string, srcs sourcePackageMap, fset *token.FileSet, report func(token.Pos, error)) {
+	fns := reachableAnalyzerFunctionsIR(mod, entry)
+	view, inV := *mod, make(map[*FunctionIR]bool, len(fns))
+	view.Entry, view.Functions, view.CallEdges = entry, fns, nil
+	for _, fn := range fns {
+		inV[fn] = true
+	}
+	for _, e := range mod.CallEdges {
+		if e != nil && inV[e.Caller] && (e.Callee == nil || inV[e.Callee]) {
+			view.CallEdges = append(view.CallEdges, e)
+		}
+	}
+	res := map[string]mapResource{}
+	for _, g := range view.Globals {
+		if isMapDescriptorIR(g, path) {
+			if r, err := describeMap(g, srcs, path); err != nil {
+				report(g.Pos, err)
+			} else {
+				res[r.Name] = r
+			}
+		}
+	}
+	report(entry.Pos, validateAnalyzerResourcePlanIR(&view, srcs, path))
+
+	flows := make(map[*FunctionIR]*functionAnalysis, len(fns))
+	for _, fn := range fns {
+		report(fn.Pos, validateKernelProjectionSignature(fn.Signature, path))
+		if fn.Source == nil {
+			report(fn.Pos, aErr("source type information for %s is unavailable", fn.RelName))
+			continue
+		}
+		if info := fn.Source.TypesInfo; fn.Object != nil && info != nil {
+			if fd, ok := findNode(func(d *ast.FuncDecl) bool { return d.Body != nil && info.Defs[d.Name] == fn.Object }, fn.Source.Syntax...); ok {
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					if cl, ok := n.(*ast.CallExpr); ok {
+						if id, ok := cl.Fun.(*ast.Ident); ok {
+							if b, ok := info.Uses[id].(*types.Builtin); ok && b.Name() == "make" && nativeResourceType(info.TypeOf(cl), path) {
+								report(cl.Pos(), aErr(errPkgLevel))
+							}
+						}
+					}
 					return true
-				}
+				})
 			}
 		}
-	}
-	return false
-}
-
-func analyzerExportLibraryObjects(pass *analysis.Pass) []*types.Func {
-	if pass == nil || pass.Pkg == nil || pass.TypesInfo == nil {
-		return nil
-	}
-	var out []*types.Func
-	seen := make(map[*types.Func]bool)
-	for _, file := range pass.Files {
-		if file == nil {
-			continue
-		}
-		for _, decl := range file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Recv != nil || fd.Name == nil || fd.Doc == nil {
-				continue
-			}
-			hasExport := false
-			for _, comment := range fd.Doc.List {
-				if dir, ok := ast.ParseDirective(comment.Slash, comment.Text); ok && dir.Tool == "ruraq" && dir.Name == "export" {
-					hasExport = true
-					break
-				}
-			}
-			if !hasExport {
-				continue
-			}
-			if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok && fn != nil && fn.Pkg() == pass.Pkg && !seen[fn] {
-				seen[fn] = true
-				out = append(out, fn)
-			}
+		if flow, err := newFunctionAnalysisIR(fn, path, fn.Source.TypesSizes, fn.Source.TypesInfo, nil, nil, nil, view.InterfaceParamIR, nil); err != nil {
+			report(fn.Pos, err)
+		} else {
+			flow.FunctionParameterIR, flows[fn] = view.FunctionParameterIR, flow
 		}
 	}
-	return out
-}
-
-func analyzerPackageImportsRuraq(pass *analysis.Pass, packagePath string) bool {
-	for _, imported := range pass.Pkg.Imports() {
-		if imported.Path() == packagePath {
-			return true
-		}
-	}
-	for _, name := range pass.Pkg.Scope().Names() {
-		function, ok := pass.Pkg.Scope().Lookup(name).(*types.Func)
-		if !ok || !function.Exported() {
-			continue
-		}
-		signature, ok := function.Type().(*types.Signature)
-		if !ok || signature.Params().Len() == 0 {
-			continue
-		}
-		pointer, ok := types.Unalias(signature.Params().At(0).Type()).(*types.Pointer)
-		if !ok {
-			continue
-		}
-		named, ok := types.Unalias(pointer.Elem()).(*types.Named)
-		if ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath {
-			return true
-		}
-	}
-	return false
-}
-
-func analyzerEntryObjects(pkg *types.Package, directedEntries map[*types.Func]ContractView, packagePath string, entryContextFn func(*types.Func, string) string) []*types.Func {
-	var entries []*types.Func
-	for _, name := range pkg.Scope().Names() {
-		function, ok := pkg.Scope().Lookup(name).(*types.Func)
-		if !ok || !function.Exported() {
-			continue
-		}
-		signature, ok := function.Type().(*types.Signature)
-		if !ok || signature.Recv() != nil || signature.Params().Len() == 0 {
-			continue
-		}
-		_, directed := directedEntries[function]
-		if directed || entryContextFn(function, packagePath) != "" {
-			entries = append(entries, function)
-		}
-	}
-	return entries
-}
-
-func analyzeEntryIR(module *ModuleIR, entry *FunctionIR, contract programContract, path string, sources sourcePackageMap, fset *token.FileSet, report func(token.Pos, error)) {
-	functions := reachableAnalyzerFunctionsIR(module, entry)
-	view := reachableAnalyzerModuleIR(module, entry, functions)
-	resources := make(map[string]mapResource)
-	// Keep valid resource metadata when an unrelated declaration is invalid so
-	// later analyzer checks can still inspect maps and arenas independently.
-	for _, global := range view.Globals {
-		if !isMapDescriptorIR(global, path) {
-			continue
-		}
-		resource, err := describeMap(global, sources, path)
-		if err != nil {
-			report(global.Pos, err)
-			continue
-		}
-		resources[resource.Name] = resource
-	}
-	if err := validateAnalyzerResourcePlanIR(view, sources, path); err != nil {
+	if _, err := specializePacketParametersIR(fns, flows, path); err != nil {
 		report(entry.Pos, err)
 	}
-
-	analyses := make(map[*FunctionIR]*functionAnalysis, len(functions))
-	for _, function := range functions {
-		if err := validateKernelProjectionSignature(function.Signature, path); err != nil {
-			report(function.Pos, err)
-		}
-		analyzerReportLocalResourceAllocationsIR(function, path, report)
-		if function.Source == nil {
-			report(function.Pos, FormatError("source type information for %s is unavailable", function.RelName))
-			continue
-		}
-		flow, err := newFunctionAnalysisIR(function, path, function.Source.TypesSizes, function.Source.TypesInfo, nil, nil, nil, view.InterfaceParamIR, nil)
-		if err != nil {
-			report(function.Pos, err)
-			continue
-		}
-		flow.FunctionParameterIR = view.FunctionParameterIR
-		analyses[function] = flow
-	}
-	if _, err := specializePacketParametersIR(functions, analyses, path); err != nil {
-		report(entry.Pos, err)
-	}
-	for _, function := range functions {
-		flow := analyses[function]
-		if err := validateAnalyzerMutexFlowIR(function, flow, resources, path, fset, contract); err != nil {
-			report(function.Pos, err)
-		}
+	for _, fn := range fns {
+		flow := flows[fn]
+		report(fn.Pos, validateAnalyzerMutexFlowIR(fn, flow, res, path, fset, c))
 		if flow == nil {
 			continue
 		}
-		if err := planPacketsIR(flow, function, contract, function == entry, fset); err != nil {
-			report(function.Pos, err)
+		report(fn.Pos, planPacketsIR(flow, fn, c, fn == entry, fset))
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				analyzeInstIR(fn, inst, flow, c, fn == entry, path, report)
+			}
 		}
-		for _, block := range function.Blocks {
-			for _, instruction := range block.Instructions {
-				if (instruction.Operation == IROpMakeMap || instruction.Operation == IROpMakeSlice || instruction.Operation == IROpMakeChan) &&
-					instruction.Type != nil && nativeResourceType(instruction.Type, path) {
-					report(instruction.Position, FormatError("ruraq: BPF resources must be allocated at package-level"))
-				}
-				if instruction.Operation == IROpStore && len(instruction.Args) >= 1 {
-					address := function.Value(instruction.Args[0])
-					if address != nil && address.Def != nil && address.Def.Operation == IROpFieldAddr && len(address.Def.Args) != 0 {
-						base := function.Value(address.Def.Args[0])
-						if base != nil && isKernelTypeProjectionType(base.Type, path) {
-							report(instruction.Position, FormatError("KernelType projection fields are read-only"))
-						}
-					}
-				}
-				if instruction.Operation == IROpReturn && function == entry && contract.ReturnsErrno && len(instruction.Args) == 1 &&
-					!errnoResultIR(function, instruction.Args[0], make(map[ValueID]bool)) {
-					report(instruction.Position, FormatError("entry error must be nil or syscall.Errno"))
-				}
-				if instruction.Operation == IROpSend && len(instruction.Args) != 0 {
-					channel := function.Value(instruction.Args[0])
-					if channel != nil && analyzerBPFChannel(channel.Type, path) {
-						report(instruction.Position, FormatError("blocking channel send requires select with default"))
-					}
-				}
-				if instruction.Operation == IROpUnOp && instruction.Token == token.ARROW && len(instruction.Args) != 0 {
-					channel := function.Value(instruction.Args[0])
-					if channel != nil && analyzerBPFChannel(channel.Type, path) {
-						report(instruction.Position, FormatError("blocking channel receive requires select with default"))
-					}
-				}
-				if instruction.Operation == IROpSelect && instruction.Select != nil && instruction.Select.Blocking {
-					for _, state := range instruction.Select.States {
-						channel := function.Value(state.Chan)
-						if channel != nil && analyzerBPFChannel(channel.Type, path) {
-							report(instruction.Position, FormatError("blocking select requires default"))
-							break
-						}
-					}
-				}
-				if instruction.Operation != IROpCall || instruction.Call == nil {
-					continue
-				}
-				call := instruction.Call
-				packageName, name, _ := analyzerIRCallTarget(call)
-				if packageName == path && name == "FieldExists" {
-					if err := validateFieldExistsCallIR(instruction, path); err != nil {
-						report(instruction.Position, err)
-					}
-					continue
-				}
-				if message := analyzerAttachMethodViolationIR(call, contract, path); message != "" {
-					report(instruction.Position, FormatError("%s", message))
-				}
-				switch {
-				case (packageName == "os" && call.StaticResolution.Contract != exactContractTaskIdentity) || packageName == "fmt" || packageName == "log" || packageName == "net/http" || packageName == "crypto/tls":
-					report(instruction.Position, FormatError("%s.%s requires userspace", packageName, name))
-				case packageName == "log/slog" && (name == "New" || name == "SetDefault"):
-					report(instruction.Position, FormatError("log/slog.%s requires Go runtime semantics", name))
-				case packageName == "time" && name != "AfterFunc":
-					if _, supported := resolveTimeStdlibOperationIR(call.StaticExt); !supported {
-						report(instruction.Position, FormatError("time.%s requires Go runtime semantics because eBPF has no wall-clock calendar semantics", name))
-					}
-				case call.StaticResolution.Contract == exactContractNetip && strings.HasPrefix(name, "MustParse"):
-					_, err := parseNetipConstantIR(instruction)
-					report(instruction.Position, err)
-				}
-				if packageName == "log/slog" {
-					if operation, supported := resolveSlogOperationIR(call.StaticExt); supported {
-						if _, err := planSlogCallIR(instruction, operation, flow); err != nil {
-							if strings.Contains(err.Error(), "has unsupported type []byte") {
-								if key, unbounded := analyzerUnboundedSlogStringAttributeIR(function, instruction); unbounded {
-									err = FormatError("log/slog string attribute %q has no fixed bound of at most 2048 bytes", key)
+	}
+	if _, err := planArenaOwnership(&view, res, path, true); err != nil {
+		report(entry.Pos, err)
+	}
+	if _, err := planDynamicObjectOwnership(&view, res, path, true); err != nil {
+		report(entry.Pos, err)
+	}
+}
+
+func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, c programContract, isEntry bool, path string, report func(token.Pos, error)) {
+	errf := func(f string, a ...any) { report(inst.Position, aErr(f, a...)) }
+	isCh := func(id ValueID) bool {
+		if v := fn.Value(id); v != nil {
+			_, ok := un(v.Type).(*types.Chan)
+			return ok
+		}
+		return false
+	}
+	switch inst.Operation {
+	case IROpMakeMap, IROpMakeSlice, IROpMakeChan:
+		if inst.Type != nil && nativeResourceType(inst.Type, path) {
+			errf(errPkgLevel)
+		}
+	case IROpStore:
+		if d := defOf(fn, firstIRArg(inst)); d != nil && d.Operation == IROpFieldAddr {
+			if b := fn.Value(firstIRArg(d)); b != nil && isKernelTypeProjectionType(b.Type, path) {
+				errf("KernelType projection fields are read-only")
+			}
+		}
+	case IROpReturn:
+		if isEntry && c.ReturnsErrno && len(inst.Args) == 1 {
+			id := inst.Args[0]
+			for d := defOf(fn, id); d != nil && (d.Operation == IROpConvert || d.Operation == IROpChangeType) && len(d.Args) == 1; d = defOf(fn, id) {
+				id = d.Args[0]
+			}
+			if !semanticErrnoResultIR(fn, id, map[ValueID]bool{}) {
+				errf("entry error must be nil or syscall.Errno")
+			}
+		}
+	case IROpSend:
+		if isCh(firstIRArg(inst)) {
+			errf("blocking channel send requires select with default")
+		}
+	case IROpUnOp:
+		if inst.Token == token.ARROW && isCh(firstIRArg(inst)) {
+			errf("blocking channel receive requires select with default")
+		}
+	case IROpSelect:
+		if inst.Select != nil && inst.Select.Blocking && slices.ContainsFunc(inst.Select.States, func(s SelectStateIR) bool { return isCh(s.Chan) }) {
+			errf("blocking select requires default")
+		}
+	case IROpCall:
+		call := inst.Call
+		if call == nil {
+			return
+		}
+		callee := objectCalleeForCall(nil, fn, inst)
+		pkg, nm := callee.PkgPath, callee.Name
+		if pkg == path && nm == "FieldExists" {
+			report(inst.Position, validateFieldExistsCallIR(inst, path))
+			return
+		}
+		if m := attachSpecificMethodViolationIR(callee, c, path); m != "" {
+			errf("%s", m)
+		}
+		switch {
+		case pkg == "os" && call.StaticResolution.Contract != exactContractTaskIdentity, pkg == "fmt", pkg == "log", pkg == "net/http", pkg == "crypto/tls":
+			errf("%s.%s requires userspace", pkg, nm)
+		case pkg == "log/slog" && (nm == "New" || nm == "SetDefault"):
+			errf("log/slog.%s requires Go runtime semantics", nm)
+		case pkg == "time" && nm != "AfterFunc":
+			if _, ok := resolveTimeStdlibOperationIR(call.StaticExt); !ok {
+				errf("time.%s requires Go runtime semantics because eBPF has no wall-clock calendar semantics", nm)
+			}
+		case call.StaticResolution.Contract == exactContractNetip && strings.HasPrefix(nm, "MustParse"):
+			_, err := parseNetipConstantIR(inst)
+			report(inst.Position, err)
+		}
+		if pkg == "log/slog" {
+			if op, ok := resolveSlogOperationIR(call.StaticExt); ok {
+				if _, err := planSlogCallIR(inst, op, flow); err != nil {
+					if r, ok := strings.CutPrefix(err.Error(), `log/slog attribute "`); ok {
+						if raw, ok := strings.CutSuffix(r, `" has unsupported type []byte`); ok {
+							if k, uerr := strconv.Unquote(`"` + raw + `"`); uerr == nil && slices.ContainsFunc(inst.Block.Instructions, func(in *InstructionIR) bool {
+								if in.Operation != IROpMakeInterface {
+									return false
 								}
+								v := fn.Value(firstIRArg(in))
+								if v == nil || !isStringType(v.Type) || v.Def == nil || v.Def.Operation != IROpConvert {
+									return false
+								}
+								s := fn.Value(firstIRArg(v.Def))
+								return s != nil && isByteSliceType(s.Type)
+							}) {
+								err = aErr("log/slog string attribute %q has no fixed bound of at most 2048 bytes", k)
 							}
-							report(instruction.Position, err)
 						}
 					}
-				}
-				if call.Builtin == "print" || call.Builtin == "println" {
-					if err := validateDebugPrintIR(function, instruction, call.Builtin); err != nil {
-						report(instruction.Position, err)
-					}
+					report(inst.Position, err)
 				}
 			}
 		}
-	}
-	if _, err := planArenaOwnership(view, resources, path, true); err != nil {
-		report(entry.Pos, err)
-	}
-	if _, err := planDynamicObjectOwnership(view, resources, path, true); err != nil {
-		report(entry.Pos, err)
-	}
-}
-
-func analyzerReportLocalResourceAllocationsIR(function *FunctionIR, packagePath string, report func(token.Pos, error)) {
-	if function == nil || function.Object == nil || function.Source == nil || function.Source.TypesInfo == nil {
-		return
-	}
-	pkg := function.Source
-	for _, file := range pkg.Syntax {
-		for _, declaration := range file.Decls {
-			functionDecl, ok := declaration.(*ast.FuncDecl)
-			if !ok || functionDecl.Body == nil || pkg.TypesInfo.Defs[functionDecl.Name] != function.Object {
-				continue
-			}
-			ast.Inspect(functionDecl.Body, func(node ast.Node) bool {
-				call, ok := node.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				builtinName, ok := call.Fun.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				builtin, ok := pkg.TypesInfo.Uses[builtinName].(*types.Builtin)
-				if !ok || builtin.Name() != "make" || !nativeResourceType(pkg.TypesInfo.TypeOf(call), packagePath) {
-					return true
-				}
-				report(call.Pos(), FormatError("ruraq: BPF resources must be allocated at package-level"))
-				return true
-			})
+		if call.Builtin == "print" || call.Builtin == "println" {
+			report(inst.Position, validateDebugPrintIR(fn, inst, call.Builtin))
 		}
 	}
 }
 
-func analyzerUnboundedSlogStringAttributeIR(function *FunctionIR, instruction *InstructionIR) (string, bool) {
-	if function == nil || instruction == nil || instruction.Call == nil || len(instruction.Call.Args) == 0 || instruction.Call.StaticExt == nil ||
-		function.Source == nil || function.Source.TypesInfo == nil {
-		return "", false
-	}
-	pkg := function.Source
-	for _, file := range pkg.Syntax {
-		for _, declaration := range file.Decls {
-			functionDecl, ok := declaration.(*ast.FuncDecl)
-			if !ok || functionDecl.Body == nil || pkg.TypesInfo.Defs[functionDecl.Name] != function.Object {
-				continue
-			}
-			var key string
-			found := false
-			message, hasMessage := slogConstantStringIR(function.Value(instruction.Call.Args[0]))
-			ast.Inspect(functionDecl.Body, func(node ast.Node) bool {
-				candidate, ok := node.(*ast.CallExpr)
-				if !ok || len(candidate.Args) == 0 {
-					return true
-				}
-				var object *types.Func
-				switch fun := candidate.Fun.(type) {
-				case *ast.SelectorExpr:
-					object, _ = pkg.TypesInfo.Uses[fun.Sel].(*types.Func)
-				case *ast.Ident:
-					object, _ = pkg.TypesInfo.Uses[fun].(*types.Func)
-				}
-				candidateMessage := pkg.TypesInfo.Types[candidate.Args[0]]
-				if object != instruction.Call.StaticExt.Object || !hasMessage || candidateMessage.Value == nil ||
-					candidateMessage.Value.Kind() != constant.String || constant.StringVal(candidateMessage.Value) != message || len(candidate.Args) < 3 {
-					return true
-				}
-				for index := 1; index+1 < len(candidate.Args); index += 2 {
-					keyInfo := pkg.TypesInfo.Types[candidate.Args[index]]
-					if keyInfo.Value == nil || keyInfo.Value.Kind() != constant.String ||
-						!analyzerStringConversionOfByteSlice(pkg.TypesInfo, functionDecl.Body, candidate.Args[index+1], make(map[types.Object]bool)) {
-						continue
-					}
-					key, found = constant.StringVal(keyInfo.Value), true
-					return false
-				}
-				return true
-			})
-			if found {
-				return key, true
-			}
-		}
-	}
-	return "", false
-}
-
-func analyzerStringConversionOfByteSlice(info *types.Info, body *ast.BlockStmt, expression ast.Expr, seen map[types.Object]bool) bool {
-	conversion, ok := expression.(*ast.CallExpr)
-	if ok && len(conversion.Args) == 1 {
-		typeInfo, typeOK := info.Types[conversion.Fun]
-		if typeOK && typeInfo.IsType() && isStringType(typeInfo.Type) && isByteSliceType(info.TypeOf(conversion.Args[0])) {
-			return true
-		}
-	}
-	identifier, ok := expression.(*ast.Ident)
-	if !ok {
-		return false
-	}
-	object := info.Uses[identifier]
-	if object == nil {
-		object = info.Defs[identifier]
-	}
-	if object == nil || seen[object] {
-		return false
-	}
-	seen[object] = true
-	found := false
-	ast.Inspect(body, func(node ast.Node) bool {
-		switch declaration := node.(type) {
-		case *ast.AssignStmt:
-			if len(declaration.Lhs) != len(declaration.Rhs) {
-				return true
-			}
-			for index, left := range declaration.Lhs {
-				leftIdent, ok := left.(*ast.Ident)
-				if ok && info.Defs[leftIdent] == object && analyzerStringConversionOfByteSlice(info, body, declaration.Rhs[index], seen) {
-					found = true
-					return false
-				}
-			}
-		case *ast.ValueSpec:
-			for index, name := range declaration.Names {
-				if info.Defs[name] != object || len(declaration.Values) == 0 {
-					continue
-				}
-				rhsIndex := index
-				if len(declaration.Values) == 1 {
-					rhsIndex = 0
-				}
-				if rhsIndex < len(declaration.Values) && analyzerStringConversionOfByteSlice(info, body, declaration.Values[rhsIndex], seen) {
-					found = true
-					return false
-				}
-			}
-		}
-		return !found
-	})
-	return found
-}
-
-func reachableAnalyzerModuleIR(module *ModuleIR, entry *FunctionIR, functions []*FunctionIR) *ModuleIR {
-	view := *module
-	view.Entry = entry
-	view.Functions = functions
-	allowed := make(map[*FunctionIR]bool, len(functions))
-	for _, function := range functions {
-		allowed[function] = true
-	}
-	view.CallEdges = nil
-	for _, edge := range module.CallEdges {
-		if edge != nil && allowed[edge.Caller] && (edge.Callee == nil || allowed[edge.Callee]) {
-			view.CallEdges = append(view.CallEdges, edge)
-		}
-	}
-	return &view
-}
-
-func reachableAnalyzerFunctionsIR(module *ModuleIR, entry *FunctionIR) []*FunctionIR {
-	if module == nil || entry == nil {
+func reachableAnalyzerFunctionsIR(mod *ModuleIR, entry *FunctionIR) []*FunctionIR {
+	if mod == nil || entry == nil {
 		return nil
 	}
-	callbackTargets := make(map[*ValueIR][]*FunctionIR)
-	var forwarded []struct{ parameter, source *ValueIR }
-	for _, caller := range module.Functions {
-		for _, block := range caller.Blocks {
-			for _, instruction := range block.Instructions {
-				call := instruction.Call
-				if instruction.Operation != IROpCall || call == nil || call.StaticCallee == nil {
-					continue
-				}
-				for index, parameterID := range call.StaticCallee.Params {
-					if index >= len(call.Args) {
-						break
-					}
-					parameter, argument := call.StaticCallee.Value(parameterID), caller.Value(call.Args[index])
-					if parameter == nil || argument == nil {
-						continue
-					}
-					for _, target := range analyzerFunctionTargetsIR(caller, argument, callbackTargets, make(map[ValueID]bool)) {
-						callbackTargets[parameter] = appendUniqueFunctionIR(callbackTargets[parameter], target)
-					}
-					if argument.Kind == ValParam {
-						forwarded = append(forwarded, struct{ parameter, source *ValueIR }{parameter, argument})
-					}
+	cb := map[*ValueIR][]*FunctionIR{}
+	var walk func(*FunctionIR, ValueID, map[ValueID]bool, func(*FunctionIR))
+	walk = func(fn *FunctionIR, id ValueID, seen map[ValueID]bool, emit func(*FunctionIR)) {
+		v := fn.Value(id)
+		if v == nil || seen[id] {
+			return
+		}
+		seen[id] = true
+		if v.Kind == ValFunc && v.Callee != nil {
+			emit(v.Callee)
+		} else if v.Kind == ValParam {
+			for _, t := range cb[v] {
+				emit(t)
+			}
+		}
+		if d := v.Def; d != nil {
+			switch d.Operation {
+			case IROpMakeClosure, IROpChangeType, IROpConvert:
+				walk(fn, firstIRArg(d), seen, emit)
+			case IROpPhi:
+				for _, e := range d.PhiEdges {
+					walk(fn, e.Value, seen, emit)
 				}
 			}
 		}
 	}
-	for changed := true; changed; {
-		changed = false
-		for _, flow := range forwarded {
-			for _, target := range callbackTargets[flow.source] {
-				if !containsFunctionIR(callbackTargets[flow.parameter], target) {
-					callbackTargets[flow.parameter] = append(callbackTargets[flow.parameter], target)
-					changed = true
+	eachCall := func(fn *FunctionIR, f func(*CallCommonIR)) {
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst.Operation == IROpCall && inst.Call != nil {
+					f(inst.Call)
 				}
 			}
 		}
 	}
-	seen := map[*FunctionIR]bool{entry: true}
-	result := []*FunctionIR{entry}
-	for index := 0; index < len(result); index++ {
-		function := result[index]
-		add := func(target *FunctionIR) {
-			if target != nil && !seen[target] {
-				seen[target] = true
-				result = append(result, target)
+	var fwd [][2]*ValueIR
+	for _, fn := range mod.Functions {
+		eachCall(fn, func(c *CallCommonIR) {
+			if c.StaticCallee == nil {
+				return
 			}
-		}
-		for _, block := range function.Blocks {
-			for _, instruction := range block.Instructions {
-				if instruction.Operation != IROpCall || instruction.Call == nil {
-					continue
-				}
-				call := instruction.Call
-				add(call.StaticCallee)
-				for _, id := range call.Args {
-					for _, target := range analyzerFunctionTargetsIR(function, function.Value(id), callbackTargets, make(map[ValueID]bool)) {
-						add(target)
+			for i, pid := range c.StaticCallee.Params[:min(len(c.StaticCallee.Params), len(c.Args))] {
+				if p, a := c.StaticCallee.Value(pid), fn.Value(c.Args[i]); p != nil && a != nil {
+					walk(fn, c.Args[i], map[ValueID]bool{}, func(t *FunctionIR) { cb[p] = appendUniqueFunctionIR(cb[p], t) })
+					if a.Kind == ValParam {
+						fwd = append(fwd, [2]*ValueIR{p, a})
 					}
 				}
-				for _, target := range analyzerFunctionTargetsIR(function, function.Value(call.Value), callbackTargets, make(map[ValueID]bool)) {
-					add(target)
+			}
+		})
+	}
+	for ch := true; ch; {
+		ch = false
+		for _, p := range fwd {
+			for _, t := range cb[p[1]] {
+				if !slices.Contains(cb[p[0]], t) {
+					cb[p[0]], ch = append(cb[p[0]], t), true
 				}
 			}
 		}
 	}
-	return result
-}
-
-func analyzerFunctionTargetsIR(function *FunctionIR, value *ValueIR, parameters map[*ValueIR][]*FunctionIR, seen map[ValueID]bool) []*FunctionIR {
-	if value == nil || seen[value.ID] {
-		return nil
-	}
-	seen[value.ID] = true
-	var result []*FunctionIR
-	add := func(target *FunctionIR) { result = appendUniqueFunctionIR(result, target) }
-	switch value.Kind {
-	case ValFunc:
-		add(value.Callee)
-	case ValParam:
-		for _, target := range parameters[value] {
-			add(target)
+	seen, res := map[*FunctionIR]bool{entry: true}, []*FunctionIR{entry}
+	add := func(t *FunctionIR) {
+		if t != nil && !seen[t] {
+			seen[t], res = true, append(res, t)
 		}
 	}
-	if value.Def == nil {
-		return result
-	}
-	instruction := value.Def
-	switch instruction.Operation {
-	case IROpMakeClosure:
-		if len(instruction.Args) != 0 {
-			for _, target := range analyzerFunctionTargetsIR(function, function.Value(instruction.Args[0]), parameters, seen) {
-				add(target)
+	for i := 0; i < len(res); i++ {
+		fn := res[i]
+		eachCall(fn, func(c *CallCommonIR) {
+			add(c.StaticCallee)
+			for _, id := range c.Args {
+				walk(fn, id, map[ValueID]bool{}, add)
 			}
+			walk(fn, c.Value, map[ValueID]bool{}, add)
+		})
+	}
+	return res
+}
+
+func appendUniqueFunctionIR(fns []*FunctionIR, fn *FunctionIR) []*FunctionIR {
+	if fn == nil || slices.Contains(fns, fn) {
+		return fns
+	}
+	return append(fns, fn)
+}
+
+func validateFieldExistsCallIR(inst *InstructionIR, pkgPath string) error {
+	if inst == nil || inst.Call == nil || len(inst.Call.Args) != 1 || inst.Block == nil || inst.Block.Function == nil {
+		return aErr("FieldExists requires one constant field path and a KernelType type argument")
+	}
+	arg := inst.Block.Function.Value(inst.Call.Args[0])
+	if arg == nil || !arg.IsConst() || arg.Const == nil || arg.Const.Kind() != constant.String {
+		return aErr("FieldExists field path must be a compile-time constant string")
+	}
+	if !validKernelBTFPath(constant.StringVal(arg.Const), false) {
+		return aErr("FieldExists requires a valid BTF field path")
+	}
+	if inst.Call.StaticExt == nil || len(inst.Call.StaticExt.TypeArgs) != 1 {
+		return aErr("FieldExists requires one KernelType type argument")
+	}
+	_, err := kernelProjectionFromGoType(inst.Call.StaticExt.TypeArgs[0], pkgPath, types.SizesFor("gc", "amd64"))
+	return err
+}
+
+func validateDebugPrintIR(fn *FunctionIR, inst *InstructionIR, builtin string) error {
+	if inst == nil || inst.Call == nil {
+		return aErr("print has no call arguments")
+	}
+	nb, ni := 0, 0
+	for i, id := range inst.Call.Args {
+		v := fn.Value(id)
+		if v == nil {
+			return aErr("print has an unsupported argument")
 		}
-	case IROpChangeType, IROpConvert:
-		if len(instruction.Args) != 0 {
-			for _, target := range analyzerFunctionTargetsIR(function, function.Value(instruction.Args[0]), parameters, seen) {
-				add(target)
+		switch {
+		case isStringType(v.Type):
+			if !v.IsConst() || v.Const == nil || v.Const.Kind() != constant.String {
+				return aErr("print requires a constant string")
 			}
-		}
-	case IROpPhi:
-		for _, edge := range instruction.PhiEdges {
-			for _, target := range analyzerFunctionTargetsIR(function, function.Value(edge.Value), parameters, seen) {
-				add(target)
+			lit := constant.StringVal(v.Const)
+			if !utf8.ValidString(lit) || strings.IndexByte(lit, 0) >= 0 {
+				return aErr("print requires valid UTF-8 without NUL bytes")
 			}
-		}
-	}
-	return result
-}
-
-func appendUniqueFunctionIR(functions []*FunctionIR, candidate *FunctionIR) []*FunctionIR {
-	if candidate == nil || containsFunctionIR(functions, candidate) {
-		return functions
-	}
-	return append(functions, candidate)
-}
-
-func containsFunctionIR(functions []*FunctionIR, candidate *FunctionIR) bool {
-	for _, function := range functions {
-		if function == candidate {
-			return true
-		}
-	}
-	return false
-}
-
-func analyzerIRCallTarget(call *CallCommonIR) (string, string, *types.Signature) {
-	if call == nil {
-		return "", "", nil
-	}
-	if call.StaticCallee != nil {
-		return call.StaticCallee.PkgPath, call.StaticCallee.Name, call.StaticCallee.Signature
-	}
-	if call.StaticExt != nil {
-		return call.StaticExt.PkgPath, call.StaticExt.Name, call.StaticExt.Signature
-	}
-	return "", "", nil
-}
-
-func analyzerAttachMethodViolationIR(call *CallCommonIR, contract programContract, packagePath string) string {
-	pkg, name, signature := analyzerIRCallTarget(call)
-	if pkg != packagePath || signature == nil || signature.Recv() == nil {
-		return ""
-	}
-	receiver := signature.Recv().Type()
-	if contract.Context == "SockAddr" && isContextType(receiver, packagePath, "SockAddr") && name == "SetAddrPort" {
-		switch contract.ID {
-		case contractCgroupBind4, contractCgroupBind6, contractCgroupConnect4, contractCgroupConnect6,
-			contractCgroupSendMsg4, contractCgroupSendMsg6, contractCgroupRecvMsg4, contractCgroupRecvMsg6:
-			return ""
+			nb += len(strings.ReplaceAll(lit, "%", "%%"))
+		case isInteger(v.Type):
+			if ni++; ni > 3 {
+				return aErr("print supports at most three integer arguments")
+			}
+			nb += 4
 		default:
-			return "SetAddrPort is not writable in //ruraq:section " + contract.Section
+			return aErr("print supports only constant strings and integers")
+		}
+		if builtin == "println" && i > 0 {
+			nb++
 		}
 	}
-	if contract.Context == "SockOpt" && isContextType(receiver, packagePath, "SockOpt") && name == "SetRetVal" && contract.ID != contractCgroupGetSockOpt {
-		return "SetRetVal is only valid in //ruraq:section cgroup/getsockopt"
+	if builtin == "println" {
+		nb++
+	}
+	if nb > 95 {
+		return aErr("print format exceeds 95 bytes")
+	}
+	return nil
+}
+
+func findNode[T ast.Node, R ast.Node](match func(T) bool, roots ...R) (res T, ok bool) {
+	for _, r := range roots {
+		ast.Inspect(r, func(n ast.Node) bool {
+			if !ok {
+				if x, is := n.(T); is && match(x) {
+					res, ok = x, true
+					return false
+				}
+			}
+			return !ok
+		})
+		if ok {
+			return res, true
+		}
+	}
+	return res, false
+}
+
+func callTarget(e ast.Expr) (ast.Expr, string) {
+	c, ok := e.(*ast.CallExpr)
+	if !ok {
+		return nil, ""
+	}
+	for x := c.Fun; x != nil; {
+		switch t := x.(type) {
+		case *ast.SelectorExpr:
+			return t.X, t.Sel.Name
+		case *ast.IndexExpr:
+			x = t.X
+		case *ast.IndexListExpr:
+			x = t.X
+		default:
+			return nil, ""
+		}
+	}
+	return nil, ""
+}
+
+type fixCtx struct {
+	pass *analysis.Pass
+	pos  token.Pos
+}
+
+func (x fixCtx) covers(n ast.Node) bool { return n.Pos() <= x.pos && x.pos <= n.End() }
+func (x fixCtx) fn() (*ast.FuncDecl, bool) {
+	return findNode(func(d *ast.FuncDecl) bool { return d.Body != nil && x.covers(d) }, x.pass.Files...)
+}
+func (x fixCtx) one(msg string, s, e token.Pos, text string) []aFix {
+	return []aFix{{Message: msg, TextEdits: []analysis.TextEdit{{Pos: s, End: e, NewText: []byte(text)}}}}
+}
+func (x fixCtx) span(n ast.Node) ([]byte, string, int, int, bool) {
+	s, e := x.pass.Fset.Position(n.Pos()), x.pass.Fset.Position(n.End())
+	if s.Filename == "" || s.Filename != e.Filename || s.Offset < 0 || e.Offset < s.Offset {
+		return nil, "", 0, 0, false
+	}
+	src, err := x.pass.ReadFile(s.Filename)
+	if err != nil || e.Offset > len(src) {
+		return nil, "", 0, 0, false
+	}
+	return src, string(src[s.Offset:e.Offset]), s.Offset, e.Offset, true
+}
+
+func indentAt(src []byte, off int, leading bool) string {
+	s := off
+	for s > 0 && src[s-1] != '\n' {
+		s--
+	}
+	if leading {
+		e := s
+		for e < len(src) && (src[e] == ' ' || src[e] == '\t') {
+			e++
+		}
+		return string(src[s:e])
+	}
+	if ind := string(src[s:off]); strings.Trim(ind, " \t") == "" {
+		return ind
 	}
 	return ""
 }
 
-func validateFieldExistsCallIR(instruction *InstructionIR, packagePath string) error {
-	if instruction == nil || instruction.Call == nil || len(instruction.Call.Args) != 1 || instruction.Block == nil || instruction.Block.Function == nil {
-		return FormatError("FieldExists requires one constant field path and a KernelType type argument")
-	}
-	function := instruction.Block.Function
-	argument := function.Value(instruction.Call.Args[0])
-	if argument == nil || !argument.IsConst() || argument.Const == nil || argument.Const.Kind() != constant.String {
-		return FormatError("FieldExists field path must be a compile-time constant string")
-	}
-	fieldPath := constant.StringVal(argument.Const)
-	if !validKernelBTFPath(fieldPath, false) {
-		return FormatError("FieldExists requires a valid BTF field path")
-	}
-	var typeArgs []types.Type
-	if instruction.Call.StaticExt != nil {
-		typeArgs = instruction.Call.StaticExt.TypeArgs
-	}
-	if len(typeArgs) != 1 {
-		return FormatError("FieldExists requires one KernelType type argument")
-	}
-	_, err := kernelProjectionFromGoType(typeArgs[0], packagePath, types.SizesFor("gc", "amd64"))
-	return err
-}
-
-func errnoResultIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if id == NoValue || seen[id] {
-		return id != NoValue
-	}
-	seen[id] = true
-	value := function.Value(id)
-	if value == nil {
-		return false
-	}
-	if value.Kind == ValConst {
-		return value.Const == nil
-	}
-	if value.Def == nil {
-		return false
-	}
-	switch value.Def.Operation {
-	case IROpMakeInterface:
-		if len(value.Def.Args) != 1 {
-			return false
-		}
-		concrete := function.Value(value.Def.Args[0])
-		return concrete != nil && isSyscallErrnoType(concrete.Type)
-	case IROpUnOp:
-		if value.Def.Token != token.MUL || len(value.Def.Args) != 1 {
-			return false
-		}
-		slot := function.Value(value.Def.Args[0])
-		if slot == nil || slot.Def == nil || slot.Def.Operation != IROpAlloc || slot.Def.Heap {
-			return false
-		}
-		for _, use := range slot.Users {
-			switch use.Operation {
-			case IROpStore:
-				if len(use.Args) != 2 || use.Args[0] != slot.ID || !errnoResultIR(function, use.Args[1], seen) {
-					return false
-				}
-			case IROpUnOp:
-				if use.Token != token.MUL {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		return true
-	case IROpPhi:
-		if len(value.Def.PhiEdges) == 0 {
-			return false
-		}
-		for _, edge := range value.Def.PhiEdges {
-			if !errnoResultIR(function, edge.Value, seen) {
-				return false
-			}
-		}
-		return true
-	case IROpConvert, IROpChangeType:
-		if len(value.Def.Args) != 1 {
-			return false
-		}
-		return errnoResultIR(function, value.Def.Args[0], seen)
-	default:
-		return false
-	}
-}
-
-func validateDebugPrintIR(function *FunctionIR, instruction *InstructionIR, builtin string) error {
-	if instruction == nil || instruction.Call == nil {
-		return FormatError("print has no call arguments")
-	}
-	formatBytes, integerArgs := 0, 0
-	for index, id := range instruction.Call.Args {
-		value := function.Value(id)
-		if value == nil {
-			return FormatError("print has an unsupported argument")
-		}
-		switch {
-		case isStringType(value.Type):
-			if !value.IsConst() || value.Const == nil || value.Const.Kind() != constant.String {
-				return FormatError("print requires a constant string")
-			}
-			literal := constant.StringVal(value.Const)
-			if !utf8.ValidString(literal) || strings.IndexByte(literal, 0) >= 0 {
-				return FormatError("print requires valid UTF-8 without NUL bytes")
-			}
-			formatBytes += len(strings.ReplaceAll(literal, "%", "%%"))
-		case isInteger(value.Type):
-			integerArgs++
-			if integerArgs > 3 {
-				return FormatError("print supports at most three integer arguments")
-			}
-			formatBytes += 4
-		default:
-			return FormatError("print supports only constant strings and integers")
-		}
-		if builtin == "println" && index > 0 {
-			formatBytes++
-		}
-	}
-	if builtin == "println" {
-		formatBytes++
-	}
-	if formatBytes > 95 {
-		return FormatError("print format exceeds 95 bytes")
-	}
-	return nil
-}
-
-func analyzerBPFChannel(typ types.Type, packagePath string) bool {
-	_, ok := types.Unalias(typ).(*types.Chan)
-	return ok
-}
-
-func analyzerPacketRefreshFix(pass *analysis.Pass, pos token.Pos) *analysis.SuggestedFix {
+func analyzerFixes(pass *analysis.Pass, pos token.Pos, msg string) []aFix {
 	if pass == nil || pass.ReadFile == nil || !pos.IsValid() {
 		return nil
 	}
-	for _, file := range pass.Files {
-		var statement ast.Stmt
-		ast.Inspect(file, func(node ast.Node) bool {
-			candidate, ok := node.(ast.Stmt)
-			if !ok || candidate.Pos() > pos || pos > candidate.End() {
-				return statement == nil
-			}
-			if statement == nil || candidate.End()-candidate.Pos() < statement.End()-statement.Pos() {
-				statement = candidate
-			}
-			return true
-		})
-		if statement == nil {
-			continue
-		}
-		bindings := make(map[*types.Var]struct {
-			name     string
-			receiver ast.Expr
-		})
-		ast.Inspect(file, func(node ast.Node) bool {
-			switch declaration := node.(type) {
-			case *ast.AssignStmt:
-				if declaration.Tok != token.DEFINE || len(declaration.Lhs) != len(declaration.Rhs) {
-					break
-				}
-				for index, left := range declaration.Lhs {
-					identifier, ok := left.(*ast.Ident)
-					if !ok {
-						continue
-					}
-					variable, ok := pass.TypesInfo.Defs[identifier].(*types.Var)
-					if !ok {
-						continue
-					}
-					if receiver, ok := analyzerPacketBytesReceiver(declaration.Rhs[index]); ok {
-						bindings[variable] = struct {
-							name     string
-							receiver ast.Expr
-						}{identifier.Name, receiver}
-					}
-				}
-			}
-			return true
-		})
-		var variable *types.Var
-		var binding struct {
-			name     string
-			receiver ast.Expr
-		}
-		ast.Inspect(statement, func(node ast.Node) bool {
-			identifier, ok := node.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			candidate, ok := pass.TypesInfo.Uses[identifier].(*types.Var)
-			if !ok {
-				return true
-			}
-			if value, ok := bindings[candidate]; ok {
-				variable, binding = candidate, value
-				return false
-			}
-			return true
-		})
-		if variable == nil || binding.name == "" || binding.receiver == nil {
-			continue
-		}
-		statementPosition := pass.Fset.Position(statement.Pos())
-		receiverStart := pass.Fset.Position(binding.receiver.Pos())
-		receiverEnd := pass.Fset.Position(binding.receiver.End())
-		if statementPosition.Filename == "" || receiverStart.Filename != statementPosition.Filename || receiverEnd.Filename != statementPosition.Filename {
-			return nil
-		}
-		source, err := pass.ReadFile(statementPosition.Filename)
-		if err != nil || statementPosition.Offset < 0 || receiverStart.Offset < 0 || receiverEnd.Offset > len(source) || receiverStart.Offset > receiverEnd.Offset {
-			return nil
-		}
-		lineStart := statementPosition.Offset
-		for lineStart > 0 && source[lineStart-1] != '\n' {
-			lineStart--
-		}
-		indent := string(source[lineStart:statementPosition.Offset])
-		if strings.Trim(indent, " \t") != "" {
-			indent = ""
-		}
-		text := binding.name + " = " + string(source[receiverStart.Offset:receiverEnd.Offset]) + ".Bytes()\n" + indent
-		return &analysis.SuggestedFix{
-			Message: "refresh packet bytes after resize",
-			TextEdits: []analysis.TextEdit{{
-				Pos:     statement.Pos(),
-				End:     statement.Pos(),
-				NewText: []byte(text),
-			}},
-		}
+	x, has := fixCtx{pass, pos}, func(s string) bool { return strings.Contains(msg, s) }
+	switch {
+	case has("BPF spin lock is held on a function exit path"):
+		return x.spinUnlock()
+	case has("require pointer values"):
+		return x.mutexPtr()
+	case has("arena allocation is not freed") || has("arena allocation may reach a function exit"):
+		return x.arenaFree()
+	case (strings.HasPrefix(msg, "fmt.") || strings.HasPrefix(msg, "log.")) && has(" requires userspace"):
+		return x.fmtPrint()
+	case has("stale packet view after resize") || has("stale packet length after resize"):
+		return x.packetRefresh()
+	case has("blocking channel send") || has("blocking channel receive"):
+		return x.chanSelect(has("blocking channel send"))
 	}
 	return nil
 }
 
-func analyzerPacketBytesReceiver(expression ast.Expr) (ast.Expr, bool) {
-	call, ok := expression.(*ast.CallExpr)
-	if !ok || len(call.Args) != 0 {
-		return nil, false
-	}
-	selector, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || selector.Sel.Name != "Bytes" {
-		return nil, false
-	}
-	return selector.X, true
-}
-
-func analyzerSuggestedFixes(pass *analysis.Pass, pos token.Pos, message string) []analysis.SuggestedFix {
-	if strings.Contains(message, "BPF spin lock is held on a function exit path") {
-		if fix := analyzerSpinUnlockFix(pass, pos); fix != nil {
-			return []analysis.SuggestedFix{*fix}
-		}
-	}
-	if strings.Contains(message, "require pointer values") {
-		if fix := analyzerMutexPointerValueFix(pass, pos); fix != nil {
-			return []analysis.SuggestedFix{*fix}
-		}
-	}
-	if strings.Contains(message, "arena allocation is not freed") || strings.Contains(message, "arena allocation may reach a function exit") {
-		if fix := analyzerArenaReleaseFix(pass, pos); fix != nil {
-			return []analysis.SuggestedFix{*fix}
-		}
-	}
-	if (strings.HasPrefix(message, "fmt.") || strings.HasPrefix(message, "log.")) && strings.Contains(message, " requires userspace") {
-		if fix := analyzerFmtPrintFix(pass, pos); fix != nil {
-			return []analysis.SuggestedFix{*fix}
-		}
-	}
-	if strings.Contains(message, "stale packet view after resize") || strings.Contains(message, "stale packet length after resize") {
-		if fix := analyzerPacketRefreshFix(pass, pos); fix != nil {
-			return []analysis.SuggestedFix{*fix}
-		}
-	}
-	if pass == nil || pass.ReadFile == nil ||
-		!strings.Contains(message, "blocking channel send") && !strings.Contains(message, "blocking channel receive") {
-		return nil
-	}
-	for _, file := range pass.Files {
-		var operation ast.Node
-		ast.Inspect(file, func(node ast.Node) bool {
-			if strings.Contains(message, "blocking channel send") {
-				candidate, ok := node.(*ast.SendStmt)
-				if ok && candidate.Pos() <= pos && pos <= candidate.End() {
-					operation = candidate
-					return false
-				}
-				return operation == nil
-			}
-			candidate, ok := node.(*ast.ExprStmt)
-			if !ok || candidate.Pos() > pos || pos > candidate.End() {
-				return operation == nil
-			}
-			if receive, ok := candidate.X.(*ast.UnaryExpr); ok && receive.Op == token.ARROW {
-				operation = candidate
-				return false
-			}
-			return operation == nil
-		})
-		if operation == nil {
-			continue
-		}
-		filePosition := pass.Fset.Position(operation.Pos())
-		endPosition := pass.Fset.Position(operation.End())
-		if filePosition.Filename == "" || filePosition.Offset < 0 || endPosition.Offset < filePosition.Offset {
-			return nil
-		}
-		source, err := pass.ReadFile(filePosition.Filename)
-		if err != nil || endPosition.Offset > len(source) {
-			return nil
-		}
-		lineStart := filePosition.Offset
-		for lineStart > 0 && source[lineStart-1] != '\n' {
-			lineStart--
-		}
-		indent := string(source[lineStart:filePosition.Offset])
-		if strings.Trim(indent, " \t") != "" {
-			indent = ""
-		}
-		original := string(source[filePosition.Offset:endPosition.Offset])
-		replacement := "select {\n" + indent + "\tcase " + original + ":\n" + indent + "\tdefault:\n" + indent + "}"
-		return []analysis.SuggestedFix{{
-			Message: "Wrap in a non-blocking select",
-			TextEdits: []analysis.TextEdit{{
-				Pos: operation.Pos(), End: operation.End(), NewText: []byte(replacement),
-			}},
-		}}
-	}
-	return nil
-}
-
-func analyzerSpinUnlockFix(pass *analysis.Pass, pos token.Pos) *analysis.SuggestedFix {
-	if pass == nil || pass.ReadFile == nil || !pos.IsValid() {
-		return nil
-	}
-	for _, file := range pass.Files {
-		var function *ast.FuncDecl
-		ast.Inspect(file, func(node ast.Node) bool {
-			candidate, ok := node.(*ast.FuncDecl)
-			if ok && candidate.Pos() <= pos && pos <= candidate.End() {
-				function = candidate
-				return false
-			}
-			return function == nil
-		})
-		if function == nil || function.Body == nil {
-			continue
-		}
-		var lock *ast.CallExpr
-		ast.Inspect(function.Body, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok || call.Pos() >= pos {
-				return true
-			}
-			selector, ok := call.Fun.(*ast.SelectorExpr)
-			if ok && selector.Sel.Name == "Lock" && (lock == nil || lock.Pos() < call.Pos()) {
-				lock = call
-			}
-			return true
-		})
-		if lock == nil {
-			continue
-		}
-		selector, ok := lock.Fun.(*ast.SelectorExpr)
-		if !ok {
-			continue
-		}
-		var lockStatement *ast.ExprStmt
-		var alreadyUnlocked bool
-		ast.Inspect(function.Body, func(node ast.Node) bool {
-			switch node := node.(type) {
-			case *ast.ExprStmt:
-				if node.X == lock {
-					lockStatement = node
-				}
-			case *ast.CallExpr:
-				if node.Pos() <= lock.Pos() || node.Pos() >= pos {
-					return true
-				}
-				unlock, ok := node.Fun.(*ast.SelectorExpr)
-				if ok && unlock.Sel.Name == "Unlock" && analyzerSameExpression(selector.X, unlock.X) {
-					alreadyUnlocked = true
-				}
-			}
-			return true
-		})
-		if lockStatement == nil || alreadyUnlocked {
-			continue
-		}
-		position := pass.Fset.Position(lockStatement.End())
-		receiverStart := pass.Fset.Position(selector.X.Pos())
-		receiverEnd := pass.Fset.Position(selector.X.End())
-		if position.Filename == "" || receiverStart.Filename != position.Filename || receiverEnd.Filename != position.Filename ||
-			position.Offset < 0 || receiverStart.Offset < 0 || receiverEnd.Offset < receiverStart.Offset {
-			continue
-		}
-		source, err := pass.ReadFile(position.Filename)
-		if err != nil || position.Offset > len(source) || receiverEnd.Offset > len(source) {
-			continue
-		}
-		lineStart := position.Offset
-		for lineStart > 0 && source[lineStart-1] != '\n' {
-			lineStart--
-		}
-		indentEnd := lineStart
-		for indentEnd < len(source) && (source[indentEnd] == ' ' || source[indentEnd] == '\t') {
-			indentEnd++
-		}
-		indent := string(source[lineStart:indentEnd])
-		receiver := string(source[receiverStart.Offset:receiverEnd.Offset])
-		insert := "\n" + indent + "defer " + receiver + ".Unlock()"
-		return &analysis.SuggestedFix{
-			Message: "defer the matching spin unlock",
-			TextEdits: []analysis.TextEdit{{
-				Pos: lockStatement.End(), End: lockStatement.End(), NewText: []byte(insert),
-			}},
-		}
-	}
-	return nil
-}
-
-func analyzerMutexPointerValueFix(pass *analysis.Pass, pos token.Pos) *analysis.SuggestedFix {
-	if pass == nil || pass.ReadFile == nil || !pos.IsValid() {
-		return nil
-	}
-	for _, file := range pass.Files {
-		var valueSpec *ast.ValueSpec
-		ast.Inspect(file, func(node ast.Node) bool {
-			spec, ok := node.(*ast.ValueSpec)
-			if ok && spec.Pos() <= pos && pos <= spec.End() {
-				valueSpec = spec
-				return false
-			}
-			return valueSpec == nil
-		})
-		if valueSpec == nil {
-			continue
-		}
-		for _, initializer := range valueSpec.Values {
-			call, ok := initializer.(*ast.CallExpr)
-			if !ok {
-				continue
-			}
-			typeExpression := call.Fun
-			if builtin, ok := call.Fun.(*ast.Ident); ok && builtin.Name == "make" && len(call.Args) != 0 {
-				typeExpression = call.Args[0]
-			}
-			var target ast.Expr
-			switch typ := typeExpression.(type) {
-			case *ast.MapType:
-				target = typ.Value
-			case *ast.IndexListExpr:
-				if !analyzerNamedType(typ.X, "HashMap") || len(typ.Indices) == 0 {
-					continue
-				}
-				target = typ.Indices[len(typ.Indices)-1]
-			default:
-				continue
-			}
-			if target == nil {
-				continue
-			}
-			start, end := pass.Fset.Position(target.Pos()), pass.Fset.Position(target.End())
-			if start.Filename == "" || start.Filename != end.Filename || start.Offset < 0 || end.Offset < start.Offset {
-				continue
-			}
-			source, err := pass.ReadFile(start.Filename)
-			if err != nil || end.Offset > len(source) {
-				continue
-			}
-			oldType := string(source[start.Offset:end.Offset])
-			if strings.HasPrefix(strings.TrimSpace(oldType), "*") {
-				continue
-			}
-			return &analysis.SuggestedFix{
-				Message: "store spin-locked map values by pointer",
-				TextEdits: []analysis.TextEdit{{
-					Pos: target.Pos(), End: target.End(), NewText: []byte("*" + oldType),
-				}},
-			}
-		}
-	}
-	return nil
-}
-
-func analyzerNamedType(expression ast.Expr, names ...string) bool {
-	selector, ok := expression.(*ast.SelectorExpr)
+func (x fixCtx) spinUnlock() []aFix {
+	fn, ok := x.fn()
 	if !ok {
-		return false
-	}
-	for _, name := range names {
-		if selector.Sel.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-func analyzerSameExpression(left, right ast.Expr) bool {
-	if left == nil || right == nil {
-		return false
-	}
-	var leftText, rightText bytes.Buffer
-	if format.Node(&leftText, token.NewFileSet(), left) != nil || format.Node(&rightText, token.NewFileSet(), right) != nil {
-		return false
-	}
-	return leftText.String() == rightText.String()
-}
-
-func analyzerFmtPrintFix(pass *analysis.Pass, pos token.Pos) *analysis.SuggestedFix {
-	if pass == nil || pass.ReadFile == nil {
 		return nil
 	}
-	for _, file := range pass.Files {
-		var call *ast.CallExpr
-		ast.Inspect(file, func(node ast.Node) bool {
-			candidate, ok := node.(*ast.CallExpr)
-			if !ok || candidate.Pos() > pos || pos > candidate.End() {
-				return call == nil
-			}
-			selector := analyzerCallSelector(candidate.Fun)
-			if selector == nil || selector.Sel.Name != "Print" && selector.Sel.Name != "Println" && selector.Sel.Name != "Printf" {
-				return true
-			}
-			packageName, ok := selector.X.(*ast.Ident)
-			if !ok || packageName.Name != "fmt" && packageName.Name != "log" {
-				return true
-			}
-			switch selector.Sel.Name {
-			case "Println":
-				if !simpleDebugPrintArguments(pass, candidate.Args) {
-					return true
+	var stmt *ast.ExprStmt
+	var src []byte
+	var recv string
+	unlocked := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if es, ok := n.(*ast.ExprStmt); ok && es.Pos() < x.pos {
+			if rx, nm := callTarget(es.X); nm == "Lock" {
+				if f, r, _, _, ok := x.span(rx); ok {
+					stmt, src, recv, unlocked = es, f, r, false
 				}
-			case "Print":
-				if !simpleDebugPrintArguments(pass, candidate.Args) || !simpleFmtPrintArguments(pass, candidate.Args) {
-					return true
-				}
-			case "Printf":
-				// The format and arguments are validated after the source file is read.
 			}
-			call = candidate
-			return false
-		})
-		if call == nil {
+		} else if c, ok := n.(*ast.CallExpr); ok && stmt != nil && c.Pos() > stmt.Pos() && c.Pos() < x.pos {
+			if rx, nm := callTarget(c); nm == "Unlock" {
+				if _, t, _, _, ok := x.span(rx); ok && t == recv {
+					unlocked = true
+				}
+			}
+		}
+		return true
+	})
+	if stmt == nil || unlocked {
+		return nil
+	}
+	if _, _, _, end, ok := x.span(stmt); ok {
+		return x.one("defer the matching spin unlock", stmt.End(), stmt.End(), "\n"+indentAt(src, end, true)+"defer "+recv+".Unlock()")
+	}
+	return nil
+}
+
+func (x fixCtx) mutexPtr() []aFix {
+	vs, ok := findNode(func(s *ast.ValueSpec) bool { return x.covers(s) }, x.pass.Files...)
+	if !ok {
+		return nil
+	}
+	for _, init := range vs.Values {
+		c, ok := init.(*ast.CallExpr)
+		if !ok {
 			continue
 		}
-		position := pass.Fset.Position(call.Pos())
-		end := pass.Fset.Position(call.End())
-		if position.Filename == "" || position.Offset < 0 || end.Offset < position.Offset {
-			return nil
+		te := c.Fun
+		if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "make" && len(c.Args) > 0 {
+			te = c.Args[0]
 		}
-		source, err := pass.ReadFile(position.Filename)
-		if err != nil || end.Offset > len(source) {
-			return nil
+		var tgt ast.Expr
+		if m, ok := te.(*ast.MapType); ok {
+			tgt = m.Value
+		} else if ix, ok := te.(*ast.IndexListExpr); ok {
+			if s, ok := ix.X.(*ast.SelectorExpr); ok && s.Sel.Name == "HashMap" && len(ix.Indices) > 0 {
+				tgt = ix.Indices[len(ix.Indices)-1]
+			}
 		}
-		selector := analyzerCallSelector(call.Fun)
-		if selector == nil {
-			return nil
-		}
-		arguments, ok := analyzerFmtPrintArguments(pass, call, source)
-		if !ok {
-			return nil
-		}
-		builtin := "print"
-		if selector.Sel.Name == "Println" {
-			builtin = "println"
-		}
-		replacement := builtin + "(" + strings.Join(arguments, ", ") + ")"
-		return &analysis.SuggestedFix{
-			Message: "Use the BPF debug builtin",
-			TextEdits: []analysis.TextEdit{{
-				Pos: call.Pos(), End: call.End(), NewText: []byte(replacement),
-			}},
+		if tgt != nil {
+			if _, old, _, _, ok := x.span(tgt); ok && !strings.HasPrefix(strings.TrimSpace(old), "*") {
+				return x.one("store spin-locked map values by pointer", tgt.Pos(), tgt.End(), "*"+old)
+			}
 		}
 	}
 	return nil
 }
 
-func analyzerFmtPrintArguments(pass *analysis.Pass, call *ast.CallExpr, source []byte) ([]string, bool) {
-	selector := analyzerCallSelector(call.Fun)
-	if selector == nil {
-		return nil, false
+func (x fixCtx) arenaFree() []aFix {
+	fn, ok := x.fn()
+	if !ok {
+		return nil
 	}
-	switch selector.Sel.Name {
-	case "Println":
-		return analyzerSourceArguments(pass, call.Args, source)
-	case "Print":
-		var output []string
-		previousInteger := false
-		for _, argument := range call.Args {
-			typ := pass.TypesInfo.TypeOf(argument)
-			if isStringType(typ) {
-				value, ok := pass.TypesInfo.Types[argument]
-				if !ok || value.Value == nil || value.Value.Kind() != constant.String {
-					return nil, false
-				}
-				output = appendAnalyzerString(output, constant.StringVal(value.Value))
-				previousInteger = false
-				continue
-			}
-			if !isInteger(typ) {
-				return nil, false
-			}
-			if previousInteger {
-				output = appendAnalyzerString(output, " ")
-			}
-			text, ok := analyzerSourceExpression(pass, argument, source)
-			if !ok {
-				return nil, false
-			}
-			output = append(output, text)
-			previousInteger = true
+	var alloc *ast.CallExpr
+	var recv ast.Expr
+	var name string
+	var guard *ast.IfStmt
+	isID := func(e ast.Expr, w string) bool { id, ok := e.(*ast.Ident); return ok && id.Name == w }
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if guard != nil {
+			return false
 		}
-		return output, true
-	case "Printf":
-		return simpleFmtPrintfArguments(pass, call.Args, source)
-	default:
-		return nil, false
+		if as, ok := n.(*ast.AssignStmt); ok && alloc == nil && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
+			id, ok1 := as.Lhs[0].(*ast.Ident)
+			if c, ok2 := as.Rhs[0].(*ast.CallExpr); ok1 && ok2 && c.Pos() < x.pos {
+				if rx, nm := callTarget(c); nm == "Alloc" || nm == "AllocPages" {
+					alloc, recv, name = c, rx, id.Name
+				}
+			}
+		} else if g, ok := n.(*ast.IfStmt); ok && alloc != nil && g.Pos() > alloc.End() && g.Pos() < x.pos {
+			if cmp, ok := g.Cond.(*ast.BinaryExpr); ok && cmp.Op == token.EQL &&
+				((isID(cmp.X, name) && isID(cmp.Y, "nil")) || (isID(cmp.Y, name) && isID(cmp.X, "nil"))) &&
+				slices.ContainsFunc(g.Body.List, func(s ast.Stmt) bool { _, ok := s.(*ast.ReturnStmt); return ok }) {
+				guard = g
+				return false
+			}
+		}
+		return true
+	})
+	if guard == nil {
+		return nil
 	}
+	src, rt, _, _, ok1 := x.span(recv)
+	if _, _, gs, _, ok2 := x.span(guard); ok1 && ok2 {
+		return x.one("Defer the arena allocation release", guard.End(), guard.End(), "\n"+indentAt(src, gs, false)+"defer "+rt+".Free("+name+")")
+	}
+	return nil
 }
 
-func analyzerSourceArguments(pass *analysis.Pass, arguments []ast.Expr, source []byte) ([]string, bool) {
-	output := make([]string, 0, len(arguments))
-	for _, argument := range arguments {
-		if isStringType(pass.TypesInfo.TypeOf(argument)) {
-			value, ok := pass.TypesInfo.Types[argument]
-			if !ok || value.Value == nil || value.Value.Kind() != constant.String {
-				return nil, false
+func (x fixCtx) packetRefresh() []aFix {
+	type bind struct {
+		name string
+		recv ast.Expr
+	}
+	for _, f := range x.pass.Files {
+		var stmt ast.Stmt
+		binds := map[*types.Var]bind{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if s, ok := n.(ast.Stmt); ok && x.covers(s) && (stmt == nil || s.End()-s.Pos() < stmt.End()-stmt.Pos()) {
+				stmt = s
 			}
-			output = appendAnalyzerString(output, constant.StringVal(value.Value))
+			if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.DEFINE && len(as.Lhs) == len(as.Rhs) {
+				for i, lhs := range as.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						if c, ok := as.Rhs[i].(*ast.CallExpr); ok && len(c.Args) == 0 {
+							v, ok1 := x.pass.TypesInfo.Defs[id].(*types.Var)
+							if rx, nm := callTarget(c); ok1 && nm == "Bytes" {
+								binds[v] = bind{id.Name, rx}
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+		if stmt == nil {
 			continue
 		}
-		text, ok := analyzerSourceExpression(pass, argument, source)
-		if !ok {
-			return nil, false
+		var found bind
+		findNode(func(id *ast.Ident) bool {
+			if v, ok := x.pass.TypesInfo.Uses[id].(*types.Var); ok {
+				if b, ok := binds[v]; ok {
+					found = b
+					return true
+				}
+			}
+			return false
+		}, stmt)
+		if found.name == "" {
+			continue
 		}
-		output = append(output, text)
+		src, _, ss, _, ok1 := x.span(stmt)
+		if _, rt, _, _, ok2 := x.span(found.recv); ok1 && ok2 && x.pass.Fset.Position(found.recv.Pos()).Filename == x.pass.Fset.Position(stmt.Pos()).Filename {
+			return x.one("refresh packet bytes after resize", stmt.Pos(), stmt.Pos(), found.name+" = "+rt+".Bytes()\n"+indentAt(src, ss, false))
+		}
+		return nil
 	}
-	return output, true
+	return nil
 }
 
-func analyzerSourceExpression(pass *analysis.Pass, expression ast.Expr, source []byte) (string, bool) {
-	start := pass.Fset.Position(expression.Pos()).Offset
-	stop := pass.Fset.Position(expression.End()).Offset
-	if start < 0 || stop < start || stop > len(source) {
+func (x fixCtx) chanSelect(isSend bool) []aFix {
+	op, ok := findNode(func(n ast.Node) bool {
+		if !x.covers(n) {
+			return false
+		}
+		if isSend {
+			_, ok := n.(*ast.SendStmt)
+			return ok
+		}
+		es, ok := n.(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		u, ok := es.X.(*ast.UnaryExpr)
+		return ok && u.Op == token.ARROW
+	}, x.pass.Files...)
+	if !ok {
+		return nil
+	}
+	if src, orig, s, _, ok := x.span(op); ok {
+		ind := indentAt(src, s, false)
+		return x.one("Wrap in a non-blocking select", op.Pos(), op.End(), "select {\n"+ind+"\tcase "+orig+":\n"+ind+"\tdefault:\n"+ind+"}")
+	}
+	return nil
+}
+
+func (x fixCtx) fmtPrint() []aFix {
+	call, ok := findNode(func(c *ast.CallExpr) bool {
+		if !x.covers(c) {
+			return false
+		}
+		rx, nm := callTarget(c)
+		id, ok := rx.(*ast.Ident)
+		return ok && (id.Name == "fmt" || id.Name == "log") && (nm == "Print" || nm == "Println" || nm == "Printf")
+	}, x.pass.Files...)
+	if !ok {
+		return nil
+	}
+	var out []string
+	ints, info := 0, x.pass.TypesInfo
+	push := func(s string) {
+		if s == "" {
+			return
+		}
+		if n := len(out); n > 0 && out[n-1][0] == '"' {
+			if p, err := strconv.Unquote(out[n-1]); err == nil {
+				out[n-1] = strconv.Quote(p + s)
+				return
+			}
+		}
+		out = append(out, strconv.Quote(s))
+	}
+	cStr := func(e ast.Expr) (string, bool) {
+		if tv, ok := info.Types[e]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+			return constant.StringVal(tv.Value), true
+		}
 		return "", false
 	}
-	return string(source[start:stop]), true
-}
-
-func appendAnalyzerString(arguments []string, literal string) []string {
-	if literal == "" {
-		return arguments
-	}
-	if len(arguments) > 0 && strings.HasPrefix(arguments[len(arguments)-1], "\"") {
-		previous, err := strconv.Unquote(arguments[len(arguments)-1])
-		if err == nil {
-			arguments[len(arguments)-1] = strconv.Quote(previous + literal)
-			return arguments
-		}
-	}
-	return append(arguments, strconv.Quote(literal))
-}
-
-func simpleFmtPrintArguments(pass *analysis.Pass, arguments []ast.Expr) bool {
-	for _, argument := range arguments {
-		typ := pass.TypesInfo.TypeOf(argument)
-		if isInteger(typ) {
-			continue
-		}
-		if !isStringType(typ) {
+	pushInt := func(e ast.Expr) bool {
+		if !isInteger(info.TypeOf(e)) || ints >= 3 {
 			return false
 		}
-		value, ok := pass.TypesInfo.Types[argument]
-		if !ok || value.Value == nil || value.Value.Kind() != constant.String {
-			return false
+		if _, t, _, _, ok := x.span(e); ok {
+			ints, out = ints+1, append(out, t)
+			return true
 		}
-	}
-	return true
-}
-
-func simpleFmtPrintfArguments(pass *analysis.Pass, arguments []ast.Expr, source []byte) ([]string, bool) {
-	if len(arguments) == 0 {
-		return nil, false
-	}
-	formatValue, ok := pass.TypesInfo.Types[arguments[0]]
-	if !ok || formatValue.Value == nil || formatValue.Value.Kind() != constant.String {
-		return nil, false
-	}
-	formatText := constant.StringVal(formatValue.Value)
-	if !utf8.ValidString(formatText) || strings.ContainsRune(formatText, '\x00') {
-		return nil, false
-	}
-	var current strings.Builder
-	var output []string
-	argumentIndex := 1
-	integerCount := 0
-	for index := 0; index < len(formatText); index++ {
-		if formatText[index] != '%' {
-			current.WriteByte(formatText[index])
-			continue
-		}
-		if index+1 >= len(formatText) {
-			return nil, false
-		}
-		verb := formatText[index+1]
-		if verb == '%' {
-			current.WriteByte('%')
-			index++
-			continue
-		}
-		if argumentIndex >= len(arguments) {
-			return nil, false
-		}
-		argument := arguments[argumentIndex]
-		argumentIndex++
-		typ := pass.TypesInfo.TypeOf(argument)
-		switch verb {
-		case 'd', 'v':
-			if !isInteger(typ) {
-				return nil, false
-			}
-			integerCount++
-			if integerCount > 3 {
-				return nil, false
-			}
-		case 's':
-			if !isStringType(typ) {
-				return nil, false
-			}
-			value, constantString := pass.TypesInfo.Types[argument]
-			if !constantString || value.Value == nil || value.Value.Kind() != constant.String {
-				return nil, false
-			}
-			current.WriteString(constant.StringVal(value.Value))
-			index++
-			continue
-		default:
-			return nil, false
-		}
-		if current.Len() > 0 {
-			output = appendAnalyzerString(output, current.String())
-		}
-		current.Reset()
-		text, valid := analyzerSourceExpression(pass, argument, source)
-		if !valid {
-			return nil, false
-		}
-		output = append(output, text)
-		index++
-	}
-	if argumentIndex != len(arguments) {
-		return nil, false
-	}
-	if current.Len() > 0 {
-		output = appendAnalyzerString(output, current.String())
-	}
-	if len(output) == 0 {
-		output = append(output, `""`)
-	}
-	if len(output) > 0 && output[0] == "" {
-		output = output[1:]
-	}
-	return output, true
-}
-
-func simpleDebugPrintArguments(pass *analysis.Pass, arguments []ast.Expr) bool {
-	integerArguments := 0
-	for _, argument := range arguments {
-		typ := pass.TypesInfo.TypeOf(argument)
-		if isStringType(typ) {
-			value, ok := pass.TypesInfo.Types[argument]
-			if !ok || value.Value == nil || value.Value.Kind() != constant.String {
-				return false
-			}
-			continue
-		}
-		if !isInteger(typ) {
-			return false
-		}
-		integerArguments++
-	}
-	return integerArguments <= 3
-}
-
-func analyzerArenaReleaseFix(pass *analysis.Pass, pos token.Pos) *analysis.SuggestedFix {
-	if pass == nil || pass.ReadFile == nil {
-		return nil
-	}
-	for _, file := range pass.Files {
-		var function *ast.FuncDecl
-		ast.Inspect(file, func(node ast.Node) bool {
-			candidate, ok := node.(*ast.FuncDecl)
-			if ok && candidate.Body != nil && candidate.Pos() <= pos && pos <= candidate.End() {
-				function = candidate
-				return false
-			}
-			return function == nil
-		})
-		if function == nil {
-			continue
-		}
-		var allocation *ast.CallExpr
-		var receiver ast.Expr
-		var valueName string
-		ast.Inspect(function.Body, func(node ast.Node) bool {
-			assignment, ok := node.(*ast.AssignStmt)
-			if !ok || len(assignment.Lhs) != 1 || len(assignment.Rhs) != 1 {
-				return allocation == nil
-			}
-			identifier, ok := assignment.Lhs[0].(*ast.Ident)
-			if !ok {
-				return allocation == nil
-			}
-			call, ok := assignment.Rhs[0].(*ast.CallExpr)
-			if !ok || call.Pos() >= pos {
-				return allocation == nil
-			}
-			selector := analyzerCallSelector(call.Fun)
-			if selector == nil || selector.Sel.Name != "Alloc" && selector.Sel.Name != "AllocPages" {
-				return allocation == nil
-			}
-			allocation, receiver, valueName = call, selector.X, identifier.Name
-			return false
-		})
-		if allocation == nil {
-			continue
-		}
-		var nilGuard *ast.IfStmt
-		ast.Inspect(function.Body, func(node ast.Node) bool {
-			guard, ok := node.(*ast.IfStmt)
-			if !ok || guard.Pos() <= allocation.End() || guard.Pos() >= pos || !analyzerNilGuard(guard, valueName) {
-				return nilGuard == nil
-			}
-			for _, statement := range guard.Body.List {
-				if _, returns := statement.(*ast.ReturnStmt); returns {
-					nilGuard = guard
-					return false
-				}
-			}
-			return nilGuard == nil
-		})
-		if nilGuard == nil {
-			continue
-		}
-		start := pass.Fset.Position(receiver.Pos())
-		stop := pass.Fset.Position(receiver.End())
-		guardEnd := pass.Fset.Position(nilGuard.End())
-		if start.Filename == "" || start.Filename != guardEnd.Filename || start.Offset < 0 || stop.Offset < start.Offset {
-			return nil
-		}
-		source, err := pass.ReadFile(start.Filename)
-		if err != nil || stop.Offset > len(source) || guardEnd.Offset < 0 || guardEnd.Offset > len(source) {
-			return nil
-		}
-		lineStart := pass.Fset.Position(nilGuard.Pos()).Offset
-		for lineStart > 0 && source[lineStart-1] != '\n' {
-			lineStart--
-		}
-		indent := string(source[lineStart:pass.Fset.Position(nilGuard.Pos()).Offset])
-		if strings.Trim(indent, " \t") != "" {
-			indent = ""
-		}
-		receiverText := string(source[start.Offset:stop.Offset])
-		replacement := "\n" + indent + "defer " + receiverText + ".Free(" + valueName + ")"
-		return &analysis.SuggestedFix{
-			Message: "Defer the arena allocation release",
-			TextEdits: []analysis.TextEdit{{
-				Pos: nilGuard.End(), End: nilGuard.End(), NewText: []byte(replacement),
-			}},
-		}
-	}
-	return nil
-}
-
-func analyzerCallSelector(expression ast.Expr) *ast.SelectorExpr {
-	switch expression := expression.(type) {
-	case *ast.SelectorExpr:
-		return expression
-	case *ast.IndexExpr:
-		return analyzerCallSelector(expression.X)
-	case *ast.IndexListExpr:
-		return analyzerCallSelector(expression.X)
-	default:
-		return nil
-	}
-}
-
-func analyzerNilGuard(statement *ast.IfStmt, variable string) bool {
-	comparison, ok := statement.Cond.(*ast.BinaryExpr)
-	if !ok || comparison.Op != token.EQL {
 		return false
 	}
-	left, leftIdent := comparison.X.(*ast.Ident)
-	leftNil := isNilASTExpr(comparison.X)
-	right, rightIdent := comparison.Y.(*ast.Ident)
-	rightNil := isNilASTExpr(comparison.Y)
-	return leftIdent && left.Name == variable && rightNil || rightIdent && right.Name == variable && leftNil
-}
-
-func isNilASTExpr(expression ast.Expr) bool {
-	identifier, ok := expression.(*ast.Ident)
-	return ok && identifier.Name == "nil"
+	_, fnName := callTarget(call)
+	args := call.Args
+	if fnName == "Printf" {
+		if len(args) == 0 {
+			return nil
+		}
+		ft, ok := cStr(args[0])
+		if !ok || !utf8.ValidString(ft) || strings.IndexByte(ft, 0) >= 0 {
+			return nil
+		}
+		var cur strings.Builder
+		ai := 1
+		for i := 0; i < len(ft); i++ {
+			if ft[i] != '%' {
+				cur.WriteByte(ft[i])
+				continue
+			}
+			if i++; i >= len(ft) {
+				return nil
+			}
+			if ft[i] == '%' {
+				cur.WriteByte('%')
+				continue
+			}
+			if ai >= len(args) {
+				return nil
+			}
+			a := args[ai]
+			ai++
+			if ft[i] == 's' {
+				if s, ok := cStr(a); isStringType(info.TypeOf(a)) && ok {
+					cur.WriteString(s)
+					continue
+				}
+				return nil
+			}
+			push(cur.String())
+			cur.Reset()
+			if (ft[i] != 'd' && ft[i] != 'v') || !pushInt(a) {
+				return nil
+			}
+		}
+		if ai != len(args) {
+			return nil
+		}
+		if push(cur.String()); len(out) == 0 {
+			out = []string{`""`}
+		}
+	} else {
+		prevInt := false
+		for _, a := range args {
+			if isStringType(info.TypeOf(a)) {
+				s, ok := cStr(a)
+				if !ok {
+					return nil
+				}
+				push(s)
+				prevInt = false
+			} else {
+				if fnName == "Print" && prevInt {
+					push(" ")
+				}
+				if !pushInt(a) {
+					return nil
+				}
+				prevInt = true
+			}
+		}
+	}
+	b := "print"
+	if fnName == "Println" {
+		b = "println"
+	}
+	return x.one("Use the BPF debug builtin", call.Pos(), call.End(), b+"("+strings.Join(out, ", ")+")")
 }
 
 // Dataflow configures a generic forward dataflow analysis over a FunctionIR CFG.
@@ -1629,502 +930,260 @@ type Dataflow[S any] struct {
 
 // SolveDataflow runs a worklist-based forward fixed-point dataflow analysis on fn.
 func SolveDataflow[S any](fn *FunctionIR, df Dataflow[S]) (in, out map[*BlockIR]S) {
-	in = make(map[*BlockIR]S, len(fn.Blocks))
-	out = make(map[*BlockIR]S, len(fn.Blocks))
 	if fn == nil || len(fn.Blocks) == 0 {
-		return in, out
+		return map[*BlockIR]S{}, map[*BlockIR]S{}
 	}
-
-	var wl worklist[*BlockIR]
+	in, out = make(map[*BlockIR]S, len(fn.Blocks)), make(map[*BlockIR]S, len(fn.Blocks))
+	q, inQ := []*BlockIR{fn.Blocks[0]}, map[*BlockIR]struct{}{fn.Blocks[0]: {}}
 	in[fn.Blocks[0]] = df.Init(fn)
-	wl.push(fn.Blocks[0])
-
-	for blk, ok := wl.pop(); ok; blk, ok = wl.pop() {
-		state := df.Clone(in[blk])
-		df.Transfer(blk, &state)
-		out[blk] = state
+	for len(q) != 0 {
+		blk := q[0]
+		q = q[1:]
+		delete(inQ, blk)
+		st := df.Clone(in[blk])
+		df.Transfer(blk, &st)
+		out[blk] = st
 		for _, succ := range blk.Successors {
 			if succ == nil {
 				continue
 			}
-			edgeState := df.Clone(state)
-			if df.Edge != nil && !df.Edge(blk, succ, &edgeState) {
+			es := df.Clone(st)
+			if df.Edge != nil && !df.Edge(blk, succ, &es) {
 				continue
 			}
-			cur, seen := in[succ]
-			if !seen {
-				in[succ] = edgeState
-				wl.push(succ)
-			} else if df.Join(&cur, edgeState) {
+			if cur, seen := in[succ]; !seen {
+				in[succ] = es
+			} else if df.Join(&cur, es) {
 				in[succ] = cur
-				wl.push(succ)
+			} else {
+				continue
+			}
+			if _, queued := inQ[succ]; !queued {
+				inQ[succ], q = struct{}{}, append(q, succ)
 			}
 		}
 	}
 	return in, out
 }
 
-type worklist[T comparable] struct {
-	queue []T
-	inQ   map[T]struct{}
-}
-
-func (w *worklist[T]) push(item T) {
-	if w.inQ == nil {
-		w.inQ = make(map[T]struct{})
-	}
-	if _, ok := w.inQ[item]; ok {
-		return
-	}
-	w.inQ[item] = struct{}{}
-	w.queue = append(w.queue, item)
-}
-
-// validateExternalABILayouts audits struct types crossing explicit external
-// BPF ABI boundaries (pinned maps, //ruraq:export parameters, and exported
-// package-level data globals) for Go runtime descriptors and Go-vs-C layout
-// divergence.
-func validateExternalABILayouts(pass *analysis.Pass, packagePath string, report func(token.Pos, error)) {
+func validateExternalABILayouts(pass *analysis.Pass, src *SourcePackage, pkgPath string, report func(token.Pos, error)) []*types.Func {
 	if pass == nil || pass.Pkg == nil || pass.TypesInfo == nil {
-		return
+		return nil
 	}
-	sizes := pass.TypesSizes
-	if sizes == nil {
-		sizes = types.SizesFor("gc", "amd64")
+	info, pkg, sizes := pass.TypesInfo, pass.Pkg, cmp.Or(pass.TypesSizes, types.SizesFor("gc", "amd64"))
+	var mapDirs map[*types.Var]mapDirectiveBinding
+	if host.CollectPackageMapDirectives != nil && src != nil {
+		if dirs, err := host.CollectPackageMapDirectives(src, pkgPath); err == nil {
+			mapDirs = dirs
+		}
 	}
-
-	for _, file := range pass.Files {
-		if file == nil {
-			continue
+	audit := func(t types.Type, label string, pos token.Pos) bool {
+		if t == nil {
+			return false
 		}
-		docOwners := make(map[*ast.CommentGroup]ast.Decl)
-		varSpecOwners := make(map[*ast.CommentGroup]*ast.ValueSpec)
-		for _, decl := range file.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Doc != nil {
-					docOwners[d.Doc] = d
-				}
-			case *ast.GenDecl:
-				if d.Doc != nil {
-					docOwners[d.Doc] = d
-				}
-				if d.Tok == token.VAR && d.Lparen.IsValid() {
-					for _, spec := range d.Specs {
-						if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
-							varSpecOwners[vs.Doc] = vs
-						}
-					}
-				}
-			}
+		el := un(t)
+		if p, ok := el.Underlying().(*types.Pointer); ok {
+			el = un(p.Elem())
 		}
-
-		pinnedMaps := make(map[*types.Var]bool)
-		structOpsTables := make(map[*types.Var]bool)
-		embedVars := make(map[*types.Var]bool)
-		exportedFuncs := make(map[*types.Func]bool)
-
-		for _, group := range file.Comments {
-			if group == nil {
-				continue
-			}
-			for _, comment := range group.List {
-				dir, ok := ast.ParseDirective(comment.Slash, comment.Text)
-				if !ok {
-					continue
-				}
-				if dir.Tool == "go" && dir.Name == "embed" {
-					if vs := analyzerCommentValueSpec(group, docOwners, varSpecOwners); vs != nil && len(vs.Names) == 1 {
-						if v, ok := pass.TypesInfo.Defs[vs.Names[0]].(*types.Var); ok && v != nil {
-							embedVars[v] = true
-						}
-					}
-					continue
-				}
-				if dir.Tool != "ruraq" {
-					continue
-				}
-				args, err := dir.ParseArgs()
-				if err != nil {
-					continue
-				}
-				switch dir.Name {
-				case "map":
-					if directiveHasOption(args, "pin") {
-						if vs := analyzerCommentValueSpec(group, docOwners, varSpecOwners); vs != nil && len(vs.Names) == 1 && vs.Names[0].Name != "_" {
-							if v, ok := pass.TypesInfo.Defs[vs.Names[0]].(*types.Var); ok && v != nil && v.Pkg() == pass.Pkg {
-								pinnedMaps[v] = true
-							}
-						}
-					}
-				case "structopstable":
-					if vs := analyzerCommentValueSpec(group, docOwners, varSpecOwners); vs != nil && len(vs.Names) == 1 {
-						if v, ok := pass.TypesInfo.Defs[vs.Names[0]].(*types.Var); ok && v != nil {
-							structOpsTables[v] = true
-						}
-					}
-				case "export":
-					if owner, attached := docOwners[group]; attached {
-						if fd, isFunc := owner.(*ast.FuncDecl); isFunc && fd.Recv == nil && fd.Name != nil {
-							if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok && fn != nil && fn.Pkg() == pass.Pkg {
-								exportedFuncs[fn] = true
-							}
-						}
-					}
-				}
-			}
+		if _, ok := el.Underlying().(*types.Struct); !ok || isKernelTypeProjectionType(el, pkgPath) {
+			return false
 		}
-
-		for _, decl := range file.Decls {
-			switch d := decl.(type) {
-			case *ast.GenDecl:
-				if d.Tok != token.VAR {
-					continue
-				}
-				for _, spec := range d.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
+		err := checkABIStruct(el, label, sizes)
+		report(pos, err)
+		return err != nil
+	}
+	var exports []*types.Func
+	seenExp := map[*types.Func]bool{}
+	stdPkg := []string{pkgPath, "sync", "sync/atomic", "embed", "unique", "net/netip", "time"}
+	for _, f := range pass.Files {
+		for _, decl := range f.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, sp := range gd.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
 					if !ok {
 						continue
 					}
-					for _, ident := range vs.Names {
-						if ident == nil || ident.Name == "_" {
+					doc := vs.Doc
+					if !gd.Lparen.IsValid() {
+						doc = gd.Doc
+					}
+					s1 := doc != nil && len(vs.Names) == 1
+					dPin, skip := s1 && docHasDir(doc, "ruraq", "map", "pin"), s1 && (docHasDir(doc, "go", "embed", "") || docHasDir(doc, "ruraq", "structopstable", ""))
+					for _, id := range vs.Names {
+						if id.Name == "_" {
 							continue
 						}
-						v, ok := pass.TypesInfo.Defs[ident].(*types.Var)
-						if !ok || v == nil || v.Pkg() != pass.Pkg {
+						v, ok := info.Defs[id].(*types.Var)
+						if !ok || v.Pkg() != pkg {
 							continue
 						}
-						if pinnedMaps[v] {
-							auditPinnedMapABILayout(v, ident.Pos(), packagePath, sizes, report)
+						pinned := dPin
+						if mapDirs != nil {
+							pinned = mapDirs[v].Pin
+						}
+						if pinned {
+							auditPinnedMap(v, id.Pos(), pkgPath, audit)
 							continue
 						}
-						if !v.Exported() || structOpsTables[v] || embedVars[v] {
+						if !v.Exported() || skip {
 							continue
 						}
-						if isExternalGlobalStructBoundary(v.Type(), packagePath) {
-							if err := checkExternalABIStructLayout(v.Type(), "exported global "+v.Name(), sizes); err != nil {
-								report(ident.Pos(), err)
-							}
+						u := un(v.Type())
+						if st, ok := u.Underlying().(*types.Struct); !ok || st.NumFields() == 0 || isKernelTypeProjectionType(u, pkgPath) {
+							continue
 						}
+						if n, ok := u.(*types.Named); ok && n.Obj() != nil && n.Obj().Pkg() != nil && slices.Contains(stdPkg, n.Obj().Pkg().Path()) {
+							continue
+						}
+						report(id.Pos(), checkABIStruct(v.Type(), "exported global "+v.Name(), sizes))
 					}
 				}
-			case *ast.FuncDecl:
-				if d.Recv != nil || d.Name == nil {
+			} else if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name != nil && docHasDir(fd.Doc, "ruraq", "export", "") {
+				fn, ok := info.Defs[fd.Name].(*types.Func)
+				if !ok || fn.Pkg() != pkg {
 					continue
 				}
-				fn, ok := pass.TypesInfo.Defs[d.Name].(*types.Func)
-				if !ok || !exportedFuncs[fn] {
-					continue
+				if !seenExp[fn] {
+					seenExp[fn], exports = true, append(exports, fn)
 				}
 				sig, ok := fn.Type().(*types.Signature)
-				if !ok || sig.Params() == nil {
+				if !ok {
 					continue
 				}
 				for i := range sig.Params().Len() {
-					param := sig.Params().At(i)
-					if param == nil {
-						continue
-					}
-					pt := types.Unalias(param.Type())
-					if isContextPointerType(pt, packagePath) || isKernelTypeProjectionType(pt, packagePath) {
-						continue
-					}
-					elem := pt
-					if ptr, isPtr := pt.Underlying().(*types.Pointer); isPtr {
-						elem = types.Unalias(ptr.Elem())
-					}
-					if isKernelTypeProjectionType(elem, packagePath) {
-						continue
-					}
-					if _, isStruct := elem.Underlying().(*types.Struct); !isStruct {
-						continue
-					}
-					pos := param.Pos()
-					if !pos.IsValid() {
-						pos = d.Name.Pos()
-					}
-					label := "exported function " + fn.Name() + " parameter"
-					if param.Name() != "" {
-						label += " " + param.Name()
-					}
-					if err := checkExternalABIStructLayout(elem, label, sizes); err != nil {
-						report(pos, err)
+					p := sig.Params().At(i)
+					if pt := un(p.Type()); !isContextPointerType(pt, pkgPath) && !isKernelTypeProjectionType(pt, pkgPath) {
+						lbl := "exported function " + fn.Name() + " parameter"
+						if p.Name() != "" {
+							lbl += " " + p.Name()
+						}
+						audit(pt, lbl, cmp.Or(p.Pos(), fd.Name.Pos()))
 					}
 				}
 			}
 		}
 	}
+	return exports
 }
 
-func analyzerCommentValueSpec(group *ast.CommentGroup, docOwners map[*ast.CommentGroup]ast.Decl, varSpecOwners map[*ast.CommentGroup]*ast.ValueSpec) *ast.ValueSpec {
-	if vs, ok := varSpecOwners[group]; ok {
-		return vs
-	}
-	if owner, attached := docOwners[group]; attached {
-		genDecl, isGen := owner.(*ast.GenDecl)
-		if !isGen || genDecl.Tok != token.VAR || genDecl.Lparen.IsValid() || len(genDecl.Specs) != 1 {
-			return nil
-		}
-		if vs, ok := genDecl.Specs[0].(*ast.ValueSpec); ok {
-			return vs
-		}
-	}
-	return nil
-}
-
-func directiveHasOption(args []ast.DirectiveArg, option string) bool {
-	for _, arg := range args {
-		for _, part := range strings.Split(arg.Arg, ",") {
-			if strings.TrimSpace(part) == option {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func auditPinnedMapABILayout(v *types.Var, pos token.Pos, packagePath string, sizes types.Sizes, report func(token.Pos, error)) {
-	if v == nil {
-		return
-	}
-	checkElem := func(typ types.Type, role string) bool {
-		if typ == nil {
+func auditPinnedMap(v *types.Var, pos token.Pos, pkgPath string, audit func(types.Type, string, token.Pos) bool) {
+	chk := func(t types.Type, role string) bool {
+		if t == nil {
 			return false
 		}
-		elem := types.Unalias(typ)
-		if isKernelTaskPointerType(elem, packagePath) || isNetipPrefixType(elem) || isNetInterfaceType(elem) || isNetConnType(elem) {
-			return false
-		}
-		if ptr, isPtr := elem.Underlying().(*types.Pointer); isPtr {
-			elem = types.Unalias(ptr.Elem())
-		}
-		if isKernelTypeProjectionType(elem, packagePath) {
-			return false
-		}
-		if _, isStruct := elem.Underlying().(*types.Struct); !isStruct {
-			return false
-		}
-		if err := checkExternalABIStructLayout(elem, "pinned map "+v.Name()+" "+role, sizes); err != nil {
-			report(pos, err)
-			return true
-		}
-		return false
+		u := un(t)
+		return !isKernelTaskPointerType(u, pkgPath) && !isNetipPrefixType(u) && !isNetInterfaceType(u) && !isNetConnType(u) &&
+			audit(u, "pinned map "+v.Name()+" "+role, pos)
 	}
-
-	switch u := types.Unalias(v.Type()).Underlying().(type) {
+	switch u := un(v.Type()).Underlying().(type) {
 	case *types.Map:
-		if !checkElem(u.Key(), "key") {
-			checkElem(u.Elem(), "value")
+		if !chk(u.Key(), "key") {
+			chk(u.Elem(), "value")
 		}
 	case *types.Array:
-		checkElem(u.Elem(), "value")
+		chk(u.Elem(), "value")
 	case *types.Chan:
-		checkElem(u.Elem(), "element")
+		chk(u.Elem(), "element")
 	case *types.Slice:
-		checkElem(u.Elem(), "element")
+		chk(u.Elem(), "element")
 	}
 }
 
-func isExternalGlobalStructBoundary(typ types.Type, packagePath string) bool {
-	if typ == nil {
-		return false
-	}
-	unaliased := types.Unalias(typ)
-	st, ok := unaliased.Underlying().(*types.Struct)
-	if !ok || st.NumFields() == 0 {
-		return false
-	}
-	if isKernelTypeProjectionType(unaliased, packagePath) {
-		return false
-	}
-	if named, ok := unaliased.(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
-		switch named.Obj().Pkg().Path() {
-		case packagePath, "sync", "sync/atomic", "embed", "unique", "net/netip", "time":
-			return false
-		}
-	}
-	return true
-}
-
-func checkExternalABIStructLayout(typ types.Type, boundary string, sizes types.Sizes) error {
-	if typ == nil {
-		return nil
-	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
+func checkABIStruct(typ types.Type, boundary string, sizes types.Sizes) error {
+	st, ok := un(typ).Underlying().(*types.Struct)
 	if !ok {
 		return nil
 	}
-	if fieldPath, badType, found := findGoRuntimeDescriptorField(st, "", make(map[types.Type]bool)); found {
-		return FormatError("%s struct %s field %q has Go runtime descriptor type %s with no direct C-ABI representation", boundary, typ, fieldPath, badType)
-	}
-	if !isFlatCABIMemoryType(st, make(map[types.Type]bool)) {
+	if p, bad, flat := scanCABIType(st, "", map[types.Type]bool{}); bad != nil {
+		return aErr("%s struct %s field %q has Go runtime descriptor type %s with no direct C-ABI representation", boundary, typ, p, bad)
+	} else if !flat || mir.HasHostLayout(st) {
 		return nil
 	}
-	if obj.HasHostLayout(st) {
-		return nil
+	goSz := sizes.Sizeof(st)
+	cSz, cOffs := cABILayout(st, sizes)
+	if goSz != cSz {
+		return aErr("%s struct %s has Go size %d vs C-ABI size %d"+hostLayoutHint, boundary, typ, goSz, cSz)
 	}
-	goSize := sizes.Sizeof(st)
-	cSize := cABITypeSizeof(st, sizes)
-	goOffsets := sizes.Offsetsof(structFields(st))
-	cOffsets := cABIStructOffsets(st, sizes)
-	if goSize != cSize {
-		return FormatError("%s struct %s has Go size %d vs C-ABI size %d; add `_ structs.HostLayout` to enforce C-ABI layout", boundary, typ, goSize, cSize)
-	}
+	goOffs := sizes.Offsetsof(structFields(st))
 	for i := range st.NumFields() {
-		if i < len(goOffsets) && i < len(cOffsets) && goOffsets[i] != cOffsets[i] {
-			return FormatError("%s struct %s field %q has Go offset %d vs C-ABI offset %d; add `_ structs.HostLayout` to enforce C-ABI layout", boundary, typ, st.Field(i).Name(), goOffsets[i], cOffsets[i])
+		if i < len(goOffs) && i < len(cOffs) && goOffs[i] != cOffs[i] {
+			return aErr("%s struct %s field %q has Go offset %d vs C-ABI offset %d"+hostLayoutHint, boundary, typ, st.Field(i).Name(), goOffs[i], cOffs[i])
 		}
 	}
 	return nil
 }
 
-func findGoRuntimeDescriptorField(st *types.Struct, prefix string, seen map[types.Type]bool) (string, types.Type, bool) {
-	if st == nil || seen[st] {
+func scanCABIType(typ types.Type, path string, seen map[types.Type]bool) (string, types.Type, bool) {
+	if typ == nil {
 		return "", nil, false
 	}
-	seen[st] = true
-	defer delete(seen, st)
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		ft := f.Type()
-		if obj.IsZeroSizedMarkerField(ft, nil) {
-			continue
+	if isScalar(typ) || isComplex(typ) {
+		return "", nil, true
+	}
+	switch t := un(typ).Underlying().(type) {
+	case *types.Basic:
+		if t.Kind() == types.String || t.Kind() == types.UntypedString {
+			return path, typ, false
 		}
-		path := f.Name()
-		if prefix != "" {
-			path = prefix + "." + path
+	case *types.Slice, *types.Interface, *types.Chan, *types.Map, *types.Signature:
+		return path, typ, false
+	case *types.Array:
+		if t.Len() == 0 {
+			return "", nil, true
 		}
-		if fp, bad, found := findGoRuntimeDescriptorType(ft, path, seen); found {
-			return fp, bad, true
+		return scanCABIType(t.Elem(), path+"[]", seen)
+	case *types.Struct:
+		if seen[t] {
+			return "", nil, false
 		}
+		seen[t] = true
+		defer delete(seen, t)
+		flat := true
+		for i := range t.NumFields() {
+			f := t.Field(i)
+			if isZeroSizedMarkerField(f.Type(), nil) {
+				continue
+			}
+			fp := f.Name()
+			if path != "" {
+				fp = path + "." + fp
+			}
+			bp, bt, fl := scanCABIType(f.Type(), fp, seen)
+			if bt != nil {
+				return bp, bt, false
+			}
+			flat = flat && fl
+		}
+		return "", nil, flat
 	}
 	return "", nil, false
 }
 
-func findGoRuntimeDescriptorType(typ types.Type, path string, seen map[types.Type]bool) (string, types.Type, bool) {
-	if typ == nil {
-		return "", nil, false
+func cABILayout(t types.Type, sz types.Sizes) (int64, []int64) {
+	if t == nil || sz == nil {
+		return 0, nil
 	}
-	u := types.Unalias(typ).Underlying()
-	switch t := u.(type) {
-	case *types.Basic:
-		if t.Kind() == types.String || t.Kind() == types.UntypedString {
-			return path, typ, true
-		}
-		return "", nil, false
-	case *types.Slice, *types.Interface, *types.Chan, *types.Map, *types.Signature:
-		return path, typ, true
-	case *types.Array:
-		if t.Len() == 0 {
-			return "", nil, false
-		}
-		return findGoRuntimeDescriptorType(t.Elem(), path+"[]", seen)
-	case *types.Struct:
-		return findGoRuntimeDescriptorField(t, path, seen)
-	default:
-		return "", nil, false
-	}
-}
-
-func isFlatCABIMemoryType(typ types.Type, seen map[types.Type]bool) bool {
-	if typ == nil {
-		return false
-	}
-	if isScalar(typ) || isComplex(typ) {
-		return true
-	}
-	u := types.Unalias(typ).Underlying()
-	if seen[u] {
-		return false
-	}
-	switch t := u.(type) {
-	case *types.Array:
-		if t.Len() == 0 {
-			return true
-		}
-		return isFlatCABIMemoryType(t.Elem(), seen)
-	case *types.Struct:
-		seen[u] = true
-		defer delete(seen, u)
-		for i := range t.NumFields() {
-			ft := t.Field(i).Type()
-			if obj.IsZeroSizedMarkerField(ft, nil) {
-				continue
-			}
-			if !isFlatCABIMemoryType(ft, seen) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-func cABITypeSizeof(typ types.Type, sizes types.Sizes) int64 {
-	if typ == nil || sizes == nil {
-		return 0
-	}
-	switch u := types.Unalias(typ).Underlying().(type) {
+	switch u := un(t).Underlying().(type) {
 	case *types.Array:
 		if u.Len() == 0 {
-			return 0
+			return 0, nil
 		}
-		return u.Len() * cABITypeSizeof(u.Elem(), sizes)
+		s, _ := cABILayout(u.Elem(), sz)
+		return u.Len() * s, nil
 	case *types.Struct:
-		var offset int64
-		maxAlign := int64(1)
-		for i := range u.NumFields() {
+		offs, off, ma := make([]int64, u.NumFields()), int64(0), int64(1)
+		for i := range offs {
 			ft := u.Field(i).Type()
-			align := sizes.Alignof(ft)
-			if align <= 0 {
-				align = 1
-			}
-			if align > maxAlign {
-				maxAlign = align
-			}
-			offset = (offset + align - 1) &^ (align - 1)
-			offset += cABITypeSizeof(ft, sizes)
+			a := max(1, sz.Alignof(ft))
+			ma, off = max(ma, a), (off+a-1)&^(a-1)
+			offs[i] = off
+			s, _ := cABILayout(ft, sz)
+			off += s
 		}
-		if offset == 0 {
-			return 0
+		if off == 0 {
+			return 0, offs
 		}
-		return (offset + maxAlign - 1) &^ (maxAlign - 1)
-	default:
-		return sizes.Sizeof(typ)
+		return (off + ma - 1) &^ (ma - 1), offs
 	}
-}
-
-func cABIStructOffsets(st *types.Struct, sizes types.Sizes) []int64 {
-	if st == nil || sizes == nil {
-		return nil
-	}
-	n := st.NumFields()
-	if n == 0 {
-		return nil
-	}
-	offsets := make([]int64, n)
-	var offset int64
-	for i := range n {
-		ft := st.Field(i).Type()
-		align := sizes.Alignof(ft)
-		if align <= 0 {
-			align = 1
-		}
-		offset = (offset + align - 1) &^ (align - 1)
-		offsets[i] = offset
-		offset += cABITypeSizeof(ft, sizes)
-	}
-	return offsets
-}
-
-func (w *worklist[T]) pop() (T, bool) {
-	var zero T
-	if len(w.queue) == 0 {
-		return zero, false
-	}
-	item := w.queue[0]
-	w.queue = w.queue[1:]
-	delete(w.inQ, item)
-	return item, true
+	return sz.Sizeof(t), nil
 }
