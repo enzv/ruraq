@@ -3416,6 +3416,81 @@ func resolveStaticFunctionCallTargets(call *ssa.Call) ([]*ssa.Function, bool) {
 	return targets, true
 }
 
+func resolveRangeOverFuncTargets(call *ssa.Call) ([]*ssa.Function, bool) {
+	if call == nil || call.Call.IsInvoke() || call.Call.Value == nil {
+		return nil, false
+	}
+	hasYield := false
+	for _, arg := range call.Call.Args {
+		cur := arg
+		for {
+			ct, ok := cur.(*ssa.ChangeType)
+			if !ok {
+				break
+			}
+			cur = ct.X
+		}
+		if mc, ok := cur.(*ssa.MakeClosure); ok {
+			if fn, ok := mc.Fn.(*ssa.Function); ok && fn != nil && fn.Synthetic == "range-over-func yield" {
+				hasYield = true
+				break
+			}
+		}
+	}
+	if !hasYield {
+		return nil, false
+	}
+	unwrap := func(v ssa.Value) ssa.Value {
+		for {
+			ct, ok := v.(*ssa.ChangeType)
+			if !ok {
+				return v
+			}
+			v = ct.X
+		}
+	}
+	targetVal := unwrap(call.Call.Value)
+	if mc, ok := targetVal.(*ssa.MakeClosure); ok {
+		if fn, ok := mc.Fn.(*ssa.Function); ok && fn != nil && fn.Signature != nil && len(mc.Bindings) == len(fn.FreeVars) {
+			return []*ssa.Function{fn}, true
+		}
+		return nil, false
+	}
+	factoryCall, ok := targetVal.(*ssa.Call)
+	if !ok || factoryCall.Call.IsInvoke() {
+		return nil, false
+	}
+	factory := factoryCall.Call.StaticCallee()
+	if factory == nil || len(factory.FreeVars) != 0 || len(factory.Blocks) == 0 {
+		return nil, false
+	}
+	var targets []*ssa.Function
+	for _, block := range factory.Blocks {
+		if len(block.Instrs) == 0 {
+			continue
+		}
+		ret, ok := block.Instrs[len(block.Instrs)-1].(*ssa.Return)
+		if !ok {
+			continue
+		}
+		if len(ret.Results) != 1 {
+			return nil, false
+		}
+		mc, ok := unwrap(ret.Results[0]).(*ssa.MakeClosure)
+		if !ok {
+			return nil, false
+		}
+		fn, ok := mc.Fn.(*ssa.Function)
+		if !ok || fn == nil || fn.Signature == nil || len(mc.Bindings) != len(fn.FreeVars) {
+			return nil, false
+		}
+		if !containsFunction(targets, fn) {
+			targets = append(targets, fn)
+		}
+	}
+	return targets, len(targets) > 0
+}
+
 func staticFunctionValuePhi(value ssa.Value) (*ssa.Phi, bool) {
 	switch value := value.(type) {
 	case *ssa.Phi:
@@ -3822,6 +3897,8 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 					targets, resolved := resolveStaticFunctionCallTargets(call)
 					if resolved {
 						callees = append(callees, targets...)
+					} else if rangeTargets, rangeResolved := resolveRangeOverFuncTargets(call); rangeResolved {
+						callees = append(callees, rangeTargets...)
 					} else if callbacks, callbackResolved := resolveFunctionParameterCallTargets(call, function, edges, function.Pkg != nil && entry.Pkg != nil && function.Pkg != entry.Pkg); callbackResolved {
 						callees = append(callees, callbacks...)
 					} else {

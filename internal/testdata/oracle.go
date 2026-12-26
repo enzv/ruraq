@@ -5,6 +5,7 @@ package fixtures
 
 import (
 	"encoding/binary"
+	"iter"
 	"math"
 
 	"ruraq.dev"
@@ -318,4 +319,133 @@ func OracleSimulatedBPFMaps(ctx *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint64(pkt[16:24], OracleArray[idx])
 	binary.LittleEndian.PutUint32(pkt[24:28], found)
 	return ruraq.Pass
+}
+
+func oracleSeqU32(start, step, count uint32) iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		val := start
+		for i := uint32(0); i < count && i < 16; i++ {
+			if !yield(val) {
+				return
+			}
+			val += step
+		}
+	}
+}
+
+func oracleSeq2Pairs(base, count uint32) iter.Seq2[uint32, uint32] {
+	return func(yield func(uint32, uint32) bool) {
+		for i := uint32(0); i < count && i < 12; i++ {
+			if !yield(i, base^((i+1)*0x11)) {
+				return
+			}
+		}
+	}
+}
+
+func OracleIterSeqEarlyBreak(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 32 {
+		return ruraq.Drop
+	}
+	start := binary.LittleEndian.Uint32(pkt[0:4])
+	step := binary.LittleEndian.Uint32(pkt[4:8]) & 0xff
+	limit := binary.LittleEndian.Uint32(pkt[8:12])
+	stopIdx := binary.LittleEndian.Uint32(pkt[12:16]) & 7
+
+	var seqSum, seqCount uint32
+	for v := range oracleSeqU32(start, step, 12) {
+		seqSum += v
+		seqCount++
+		if seqSum >= limit && seqCount >= 2 {
+			break
+		}
+	}
+
+	var seq2Acc, seq2LastK uint32
+	for k, v := range oracleSeq2Pairs(start, 10) {
+		seq2Acc = (seq2Acc << 3) ^ (seq2Acc >> 5) ^ (v + k*13)
+		seq2LastK = k
+		if k == stopIdx {
+			break
+		}
+	}
+
+	binary.LittleEndian.PutUint32(pkt[16:20], seqSum)
+	binary.LittleEndian.PutUint32(pkt[20:24], seqCount)
+	binary.LittleEndian.PutUint32(pkt[24:28], seq2Acc)
+	binary.LittleEndian.PutUint32(pkt[28:32], seq2LastK)
+	if (seqSum^seq2Acc)&1 == 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func oracleLoopDeferHelper(seed, step, stopAt uint32) (acc uint32) {
+	acc = seed ^ 0x5a5a
+	for i := uint32(0); i < 6; i++ {
+		if i == stopAt {
+			break
+		}
+		captured := seed + i*step
+		defer func(k, v uint32) {
+			acc = acc*31 + k*7 + v
+		}(i, captured)
+	}
+	acc += 3
+	return acc
+}
+
+func OracleDeferBoundedLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	seed := binary.LittleEndian.Uint32(pkt[0:4])
+	step := binary.LittleEndian.Uint32(pkt[4:8])
+	stopAt := binary.LittleEndian.Uint32(pkt[8:12]) & 7
+
+	res1 := oracleLoopDeferHelper(seed, step, stopAt)
+	res2 := oracleLoopDeferHelper(seed^0xff, step+1, 6)
+
+	binary.LittleEndian.PutUint32(pkt[12:16], res1)
+	binary.LittleEndian.PutUint32(pkt[16:20], res2)
+	binary.LittleEndian.PutUint32(pkt[20:24], res1^res2)
+	return ruraq.Pass
+}
+
+func oracleNamedReturnHelper(a, b, mode uint32) (res uint64) {
+	scale := uint64(2)
+	defer func(snap uint64) {
+		res += snap + scale
+	}(uint64(a))
+	if mode&1 != 0 {
+		defer func() {
+			res = res*3 + uint64(b)
+		}()
+	}
+	defer func() {
+		res ^= uint64(a) << 8
+	}()
+	scale = uint64(b&15) + 5
+	res = uint64(a)*7 + uint64(b)
+	return
+}
+
+func OracleDeferNamedReturn(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	a := binary.LittleEndian.Uint32(pkt[0:4])
+	b := binary.LittleEndian.Uint32(pkt[4:8])
+	mode := binary.LittleEndian.Uint32(pkt[8:12])
+
+	out := oracleNamedReturnHelper(a, b, mode)
+	binary.LittleEndian.PutUint64(pkt[12:20], out)
+	binary.LittleEndian.PutUint32(pkt[20:24], uint32(out^(out>>32)))
+	if out&1 == 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
 }

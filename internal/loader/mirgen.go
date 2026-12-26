@@ -9,6 +9,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 	"testing"
 
@@ -284,6 +285,13 @@ func buildModuleIRFrontend(functions []*ssa.Function, sources SourcePackageMap, 
 	if hooks.PostPreCallback != nil {
 		hooks.PostPreCallback(module, skipMemoryRefs)
 	}
+	standalone := hooks.PostPreCallback == nil
+	if err := desugarRangeOverFuncIR(module, skipMemoryRefs, standalone); err != nil {
+		return nil, nil, err
+	}
+	if err := desugarDefersAndRecoverIR(module, builder, skipMemoryRefs, standalone); err != nil {
+		return nil, nil, err
+	}
 	parameters, err := PlanFunctionValueParametersIR(module)
 	if err != nil {
 		return nil, nil, err
@@ -311,6 +319,103 @@ func buildModuleIRFrontend(functions []*ssa.Function, sources SourcePackageMap, 
 		}
 	}
 	return module, builder, nil
+}
+
+func (builder *ModuleIRBuilder) addSSAValue(function *mir.Func, value ssa.Value, kind mir.ValueKind, index int) *mir.Value {
+	if value == nil {
+		return nil
+	}
+	if id := builder.ValueID(function, value); id != mir.NoValue {
+		return function.Value(id)
+	}
+	id := mir.ValueID(len(function.Values))
+	translated := &mir.Value{ID: id, Kind: kind, Name: value.Name(), Type: value.Type(), Pos: value.Pos(), Function: function, Index: index}
+	function.Values = append(function.Values, translated)
+	builder.values[function][value] = id
+	return translated
+}
+
+func (builder *ModuleIRBuilder) valueForSSA(function *mir.Func, value ssa.Value) (mir.ValueID, error) {
+	if value == nil {
+		return mir.NoValue, nil
+	}
+	if id := builder.ValueID(function, value); id != mir.NoValue {
+		return id, nil
+	}
+	var kind mir.ValueKind
+	switch value := value.(type) {
+	case *ssa.Const:
+		kind = mir.ValConst
+	case *ssa.Global:
+		kind = mir.ValGlobal
+	case *ssa.Function:
+		kind = mir.ValFunc
+	case *ssa.Builtin:
+		kind = mir.ValBuiltin
+	case *ssa.Parameter, *ssa.FreeVar:
+		return mir.NoValue, diag.Errorf("ruraq: IR value %s belongs to a different function", value.Name())
+	case ssa.Instruction:
+		return mir.NoValue, diag.Errorf("ruraq: IR value instruction %T was not assigned an ID", value)
+	default:
+		return mir.NoValue, diag.Errorf("ruraq: unsupported SSA value %T while building IR", value)
+	}
+	translated := builder.addSSAValue(function, value, kind, 0)
+	switch value := value.(type) {
+	case *ssa.Const:
+		translated.Const = value.Value
+	case *ssa.Global:
+		global := builder.globals[value]
+		if global == nil {
+			object, _ := value.Object().(*types.Var)
+			pkgPath := ""
+			if object != nil && object.Pkg() != nil {
+				pkgPath = object.Pkg().Path()
+			}
+			global = &mir.Global{Name: value.Name(), PkgPath: pkgPath, Type: value.Type(), Object: object, Pos: value.Pos()}
+			builder.globals[value] = global
+			builder.module.Globals = append(builder.module.Globals, global)
+		}
+		translated.Global = global
+	case *ssa.Function:
+		translated.Callee = builder.functions[value]
+		if translated.Callee == nil {
+			translated.ExtFunc = ExternalFunctionIR(value)
+		}
+	case *ssa.Builtin:
+		translated.Builtin = value.Name()
+	}
+	return translated.ID, nil
+}
+
+func (builder *ModuleIRBuilder) translateSSABlock(function *mir.Func, sourceBlock *ssa.BasicBlock, block *mir.Block, bySourceBlock map[*ssa.BasicBlock]*mir.Block) error {
+	valueFor := func(value ssa.Value) (mir.ValueID, error) {
+		return builder.valueForSSA(function, value)
+	}
+	for _, instruction := range sourceBlock.Instrs {
+		if _, debug := instruction.(*ssa.DebugRef); debug {
+			continue
+		}
+		translated, err := translateSSAInstruction(builder, function, instruction, block, bySourceBlock, valueFor)
+		if err != nil {
+			return err
+		}
+		block.Instructions = append(block.Instructions, translated)
+		builder.instructions[function][instruction] = translated
+		seen := make(map[mir.ValueID]struct{}, len(translated.Args))
+		for _, id := range translated.Args {
+			if id == mir.NoValue {
+				continue
+			}
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			if value := function.Value(id); value != nil {
+				value.Users = append(value.Users, translated)
+			}
+		}
+	}
+	return nil
 }
 
 func buildFunctionIR(builder *ModuleIRBuilder, function *mir.Func, skipMemoryRefs bool) error {
@@ -353,24 +458,11 @@ func buildFunctionIR(builder *ModuleIRBuilder, function *mir.Func, skipMemoryRef
 		}
 	}
 
-	addValue := func(value ssa.Value, kind mir.ValueKind, index int) *mir.Value {
-		if value == nil {
-			return nil
-		}
-		if id := builder.ValueID(function, value); id != mir.NoValue {
-			return function.Value(id)
-		}
-		id := mir.ValueID(len(function.Values))
-		translated := &mir.Value{ID: id, Kind: kind, Name: value.Name(), Type: value.Type(), Pos: value.Pos(), Function: function, Index: index}
-		function.Values = append(function.Values, translated)
-		builder.values[function][value] = id
-		return translated
-	}
 	for index, parameter := range source.Params {
-		function.Params = append(function.Params, addValue(parameter, mir.ValParam, index).ID)
+		function.Params = append(function.Params, builder.addSSAValue(function, parameter, mir.ValParam, index).ID)
 	}
 	for index, freeVar := range source.FreeVars {
-		function.FreeVars = append(function.FreeVars, addValue(freeVar, mir.ValFreeVar, index).ID)
+		function.FreeVars = append(function.FreeVars, builder.addSSAValue(function, freeVar, mir.ValFreeVar, index).ID)
 	}
 	for _, sourceBlock := range blocks {
 		for _, instruction := range sourceBlock.Instrs {
@@ -378,88 +470,14 @@ func buildFunctionIR(builder *ModuleIRBuilder, function *mir.Func, skipMemoryRef
 				continue
 			}
 			if value, ok := instruction.(ssa.Value); ok {
-				addValue(value, mir.ValInstr, 0)
+				builder.addSSAValue(function, value, mir.ValInstr, 0)
 			}
 		}
-	}
-
-	valueFor := func(value ssa.Value) (mir.ValueID, error) {
-		if value == nil {
-			return mir.NoValue, nil
-		}
-		if id := builder.ValueID(function, value); id != mir.NoValue {
-			return id, nil
-		}
-		var kind mir.ValueKind
-		switch value := value.(type) {
-		case *ssa.Const:
-			kind = mir.ValConst
-		case *ssa.Global:
-			kind = mir.ValGlobal
-		case *ssa.Function:
-			kind = mir.ValFunc
-		case *ssa.Builtin:
-			kind = mir.ValBuiltin
-		case *ssa.Parameter, *ssa.FreeVar:
-			return mir.NoValue, diag.Errorf("ruraq: IR value %s belongs to a different function", value.Name())
-		case ssa.Instruction:
-			return mir.NoValue, diag.Errorf("ruraq: IR value instruction %T was not assigned an ID", value)
-		default:
-			return mir.NoValue, diag.Errorf("ruraq: unsupported SSA value %T while building IR", value)
-		}
-		translated := addValue(value, kind, 0)
-		switch value := value.(type) {
-		case *ssa.Const:
-			translated.Const = value.Value
-		case *ssa.Global:
-			global := builder.globals[value]
-			if global == nil {
-				object, _ := value.Object().(*types.Var)
-				pkgPath := ""
-				if object != nil && object.Pkg() != nil {
-					pkgPath = object.Pkg().Path()
-				}
-				global = &mir.Global{Name: value.Name(), PkgPath: pkgPath, Type: value.Type(), Object: object, Pos: value.Pos()}
-				builder.globals[value] = global
-				module.Globals = append(module.Globals, global)
-			}
-			translated.Global = global
-		case *ssa.Function:
-			translated.Callee = builder.functions[value]
-			if translated.Callee == nil {
-				translated.ExtFunc = ExternalFunctionIR(value)
-			}
-		case *ssa.Builtin:
-			translated.Builtin = value.Name()
-		}
-		return translated.ID, nil
 	}
 
 	for _, sourceBlock := range blocks {
-		block := bySourceBlock[sourceBlock]
-		for _, instruction := range sourceBlock.Instrs {
-			if _, debug := instruction.(*ssa.DebugRef); debug {
-				continue
-			}
-			translated, err := translateSSAInstruction(builder, function, instruction, block, bySourceBlock, valueFor)
-			if err != nil {
-				return err
-			}
-			block.Instructions = append(block.Instructions, translated)
-			builder.instructions[function][instruction] = translated
-			seen := make(map[mir.ValueID]struct{}, len(translated.Args))
-			for _, id := range translated.Args {
-				if id == mir.NoValue {
-					continue
-				}
-				if _, exists := seen[id]; exists {
-					continue
-				}
-				seen[id] = struct{}{}
-				if value := function.Value(id); value != nil {
-					value.Users = append(value.Users, translated)
-				}
-			}
+		if err := builder.translateSSABlock(function, sourceBlock, bySourceBlock[sourceBlock], bySourceBlock); err != nil {
+			return err
 		}
 	}
 	for _, sourceBlock := range blocks {
@@ -1652,6 +1670,1111 @@ func (builder *ModuleIRBuilder) SourceInstructionForIR(function *mir.Func, instr
 		}
 	}
 	return nil
+}
+
+type mirBlockBuilder struct {
+	module *mir.Module
+	fn     *mir.Func
+	pos    token.Pos
+}
+
+func (b mirBlockBuilder) newBlock() *mir.Block {
+	block := &mir.Block{Function: b.fn, Index: len(b.fn.Blocks)}
+	b.fn.Blocks = append(b.fn.Blocks, block)
+	return block
+}
+
+func (b mirBlockBuilder) emit(block *mir.Block, op mir.Op, tok token.Token, typ types.Type, args ...mir.ValueID) *mir.Inst {
+	inst := &mir.Inst{Operation: op, Token: tok, Type: typ, Position: b.pos, Block: block, Args: args}
+	if typ != nil {
+		inst.ID = mir.ValueID(len(b.fn.Values))
+		b.fn.Values = append(b.fn.Values, &mir.Value{ID: inst.ID, Kind: mir.ValInstr, Type: typ, Pos: b.pos, Function: b.fn, Def: inst})
+	}
+	block.Instructions = append(block.Instructions, inst)
+	return inst
+}
+
+func (b mirBlockBuilder) terminate(block *mir.Block, cond mir.ValueID, targets ...*mir.Block) {
+	op := mir.OpJump
+	var args []mir.ValueID
+	if cond != mir.NoValue {
+		op = mir.OpIf
+		args = []mir.ValueID{cond}
+	}
+	block.Instructions = append(block.Instructions, &mir.Inst{
+		Operation: op,
+		Position:  b.pos,
+		Block:     block,
+		Args:      args,
+		Targets:   targets,
+	})
+	block.Successors = []*mir.Block{targets[0]}
+	targets[0].Predecessors = append(targets[0].Predecessors, block)
+	if len(targets) == 2 && targets[1] != targets[0] {
+		block.Successors = append(block.Successors, targets[1])
+		targets[1].Predecessors = append(targets[1].Predecessors, block)
+	}
+}
+
+func (b mirBlockBuilder) splitAfter(block *mir.Block, idx int) *mir.Block {
+	tail := b.newBlock()
+	tail.Instructions = slices.Clone(block.Instructions[idx+1:])
+	block.Instructions = block.Instructions[:idx]
+	tail.Successors = block.Successors
+	block.Successors = nil
+	for _, inst := range tail.Instructions {
+		inst.Block = tail
+	}
+	for _, succ := range tail.Successors {
+		for k, pred := range succ.Predecessors {
+			if pred == block {
+				succ.Predecessors[k] = tail
+			}
+		}
+		for _, inst := range succ.Instructions {
+			if inst.Operation != mir.OpPhi {
+				break
+			}
+			for k := range inst.PhiEdges {
+				if inst.PhiEdges[k].Pred == block {
+					inst.PhiEdges[k].Pred = tail
+				}
+			}
+		}
+	}
+	return tail
+}
+
+func (b mirBlockBuilder) prependPhi(block *mir.Block, typ types.Type, edges []mir.PhiEdge) mir.ValueID {
+	id := mir.ValueID(len(b.fn.Values))
+	inst := &mir.Inst{ID: id, Operation: mir.OpPhi, Type: typ, Position: b.pos, Block: block, PhiEdges: edges}
+	for _, edge := range edges {
+		inst.Args = append(inst.Args, edge.Value)
+	}
+	b.fn.Values = append(b.fn.Values, &mir.Value{ID: id, Kind: mir.ValInstr, Type: typ, Pos: b.pos, Function: b.fn, Def: inst})
+	block.Instructions = append([]*mir.Inst{inst}, block.Instructions...)
+	return id
+}
+
+func (b mirBlockBuilder) inlineCall(call *mir.Inst, callee *mir.Func, params, freeVars []mir.ValueID) (*mir.Block, []*mir.Block, map[*mir.Inst]*mir.Inst, bool) {
+	idx := slices.Index(call.Block.Instructions, call)
+	if idx < 0 {
+		return nil, nil, nil, false
+	}
+	b.pos = call.Position
+	mir.RemoveCallEdgesForSites(b.module, b.fn, map[*mir.Inst]bool{call: true})
+	tail := b.splitAfter(call.Block, idx)
+	blocks, instMap := cloneFuncIR(b.module, b.fn, callee, params, freeVars)
+	b.terminate(call.Block, mir.NoValue, blocks[0])
+	return tail, blocks, instMap, true
+}
+
+func (b mirBlockBuilder) rewireReturns(blocks []*mir.Block, target *mir.Block) []mir.PhiEdge {
+	var edges []mir.PhiEdge
+	for _, block := range blocks {
+		n := len(block.Instructions)
+		if n == 0 || block.Instructions[n-1].Operation != mir.OpReturn {
+			continue
+		}
+		ret := block.Instructions[n-1]
+		if len(ret.Args) == 1 {
+			edges = append(edges, mir.PhiEdge{Pred: block, Value: ret.Args[0]})
+		}
+		block.Instructions = block.Instructions[:n-1]
+		b.terminate(block, mir.NoValue, target)
+	}
+	return edges
+}
+
+func retireValue(function *mir.Func, id mir.ValueID) {
+	if val := function.Value(id); val != nil {
+		val.Kind = mir.ValConst
+		val.Const = nil
+		val.Def = nil
+		val.Users = nil
+	}
+}
+
+func boolConstant(function *mir.Func, id mir.ValueID) (bool, bool) {
+	if val := function.Value(id); val != nil && val.IsConst() && val.Const != nil && val.Const.Kind() == constant.Bool {
+		return constant.BoolVal(val.Const), true
+	}
+	return false, false
+}
+
+func isRecursiveFunc(function *mir.Func) bool {
+	seen := map[*mir.Func]bool{}
+	for queue := []*mir.Func{function}; len(queue) > 0; queue = queue[1:] {
+		for _, edge := range queue[0].Calls {
+			if edge.Callee == function {
+				return true
+			}
+			if edge.Callee != nil && !seen[edge.Callee] {
+				seen[edge.Callee] = true
+				queue = append(queue, edge.Callee)
+			}
+		}
+	}
+	return false
+}
+
+func funcHasInst(function *mir.Func, pred func(*mir.Inst) bool) bool {
+	if function == nil {
+		return false
+	}
+	return slices.ContainsFunc(function.Blocks, func(block *mir.Block) bool {
+		return slices.ContainsFunc(block.Instructions, pred)
+	})
+}
+
+func isRecoverBuiltinCall(inst *mir.Inst) bool {
+	return inst != nil && inst.Operation == mir.OpCall && inst.Call != nil && inst.Call.Builtin == "recover"
+}
+
+func cloneFuncIR(module *mir.Module, dst, src *mir.Func, params, freeVars []mir.ValueID) ([]*mir.Block, map[*mir.Inst]*mir.Inst) {
+	builder := mirBlockBuilder{module: module, fn: dst}
+	valMap := make(map[mir.ValueID]mir.ValueID)
+	blkMap := make(map[*mir.Block]*mir.Block, len(src.Blocks))
+	instMap := make(map[*mir.Inst]*mir.Inst)
+	for i, id := range src.Params {
+		if i < len(params) && params[i] != mir.NoValue {
+			valMap[id] = params[i]
+		}
+	}
+	for i, id := range src.FreeVars {
+		if i < len(freeVars) && freeVars[i] != mir.NoValue {
+			valMap[id] = freeVars[i]
+		}
+	}
+	blocks := make([]*mir.Block, len(src.Blocks))
+	for i, srcBlock := range src.Blocks {
+		blocks[i] = builder.newBlock()
+		blkMap[srcBlock] = blocks[i]
+	}
+	mapVal := func(id mir.ValueID) mir.ValueID {
+		if id == mir.NoValue {
+			return mir.NoValue
+		}
+		if mapped, ok := valMap[id]; ok {
+			return mapped
+		}
+		cloned := *src.Value(id)
+		if cloned.Kind == mir.ValParam || cloned.Kind == mir.ValFreeVar {
+			cloned.Kind = mir.ValConst
+			cloned.Const = nil
+		}
+		cloned.ID = mir.ValueID(len(dst.Values))
+		cloned.Name = fmt.Sprintf("v%d", cloned.ID)
+		cloned.Function = dst
+		cloned.Def = nil
+		cloned.Users = nil
+		dst.Values = append(dst.Values, &cloned)
+		valMap[id] = cloned.ID
+		return cloned.ID
+	}
+	mapVals := func(ids []mir.ValueID) []mir.ValueID {
+		out := make([]mir.ValueID, len(ids))
+		for i, id := range ids {
+			out[i] = mapVal(id)
+		}
+		return out
+	}
+	mapBlocks := func(in []*mir.Block) []*mir.Block {
+		var out []*mir.Block
+		for _, block := range in {
+			if mapped := blkMap[block]; mapped != nil {
+				out = append(out, mapped)
+			}
+		}
+		return out
+	}
+	for _, srcBlock := range src.Blocks {
+		dstBlock := blkMap[srcBlock]
+		dstBlock.Predecessors = mapBlocks(srcBlock.Predecessors)
+		dstBlock.Successors = mapBlocks(srcBlock.Successors)
+		for _, inst := range srcBlock.Instructions {
+			cloned := new(mir.Inst)
+			*cloned = *inst
+			cloned.ID = mapVal(inst.ID)
+			cloned.Block = dstBlock
+			cloned.Args = mapVals(inst.Args)
+			cloned.Targets = mapBlocks(inst.Targets)
+			cloned.Reads = nil
+			cloned.Writes = nil
+			if cloned.ID != mir.NoValue {
+				dst.Value(cloned.ID).Def = cloned
+			}
+			if len(inst.PhiEdges) > 0 {
+				cloned.PhiEdges = make([]mir.PhiEdge, len(inst.PhiEdges))
+				for i, edge := range inst.PhiEdges {
+					cloned.PhiEdges[i] = mir.PhiEdge{Pred: blkMap[edge.Pred], Value: mapVal(edge.Value)}
+				}
+			}
+			if inst.Select != nil {
+				sel := &mir.SelectData{
+					Blocking: inst.Select.Blocking,
+					States:   make([]mir.SelectState, len(inst.Select.States)),
+				}
+				for i, st := range inst.Select.States {
+					sel.States[i] = mir.SelectState{
+						Dir:  st.Dir,
+						Chan: mapVal(st.Chan),
+						Send: mapVal(st.Send),
+						Pos:  st.Pos,
+					}
+				}
+				cloned.Select = sel
+			}
+			if inst.Call != nil {
+				cc := *inst.Call
+				cc.Value = mapVal(cc.Value)
+				cc.Args = mapVals(inst.Call.Args)
+				cloned.Call = &cc
+			}
+			dstBlock.Instructions = append(dstBlock.Instructions, cloned)
+			instMap[inst] = cloned
+		}
+	}
+	for _, edge := range src.Calls {
+		if edge == nil || instMap[edge.CallSite] == nil {
+			continue
+		}
+		clonedEdge := &mir.CallEdge{
+			Caller:     dst,
+			Callee:     edge.Callee,
+			CallSite:   instMap[edge.CallSite],
+			Kind:       edge.Kind,
+			External:   edge.External,
+			TargetName: edge.TargetName,
+			Position:   edge.Position,
+			Arguments:  mapVals(edge.Arguments),
+			Captures:   mapVals(edge.Captures),
+		}
+		dst.Calls = append(dst.Calls, clonedEdge)
+		module.CallEdges = append(module.CallEdges, clonedEdge)
+	}
+	return blocks, instMap
+}
+
+func finalizeFuncIR(module *mir.Module, function *mir.Func, skipMemoryRefs bool) {
+	if len(function.Blocks) == 0 {
+		return
+	}
+	for _, block := range function.Blocks {
+		for _, inst := range block.Instructions {
+			if inst.Operation == mir.OpUnOp && inst.Token == token.NOT && len(inst.Args) == 1 && inst.ID != mir.NoValue {
+				if cv, ok := boolConstant(function, inst.Args[0]); ok {
+					mir.ReplaceValueUses(function, inst.ID, function.NewConst(constant.MakeBool(!cv), inst.Type))
+				}
+			}
+		}
+		if n := len(block.Instructions); n > 0 {
+			last := block.Instructions[n-1]
+			if last.Operation == mir.OpIf && len(last.Args) == 1 && len(last.Targets) == 2 {
+				if cv, ok := boolConstant(function, last.Args[0]); ok {
+					target := last.Targets[1]
+					if cv {
+						target = last.Targets[0]
+					}
+					last.Operation = mir.OpJump
+					last.Args = nil
+					last.Targets = []*mir.Block{target}
+					block.Successors = []*mir.Block{target}
+				}
+			}
+		}
+	}
+	reachable := map[*mir.Block]bool{function.Blocks[0]: true}
+	droppedCalls := map[*mir.Inst]bool{}
+	for queue := []*mir.Block{function.Blocks[0]}; len(queue) > 0; queue = queue[1:] {
+		for _, succ := range queue[0].Successors {
+			if succ != nil && !reachable[succ] {
+				reachable[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+	}
+	function.Blocks = slices.DeleteFunc(function.Blocks, func(block *mir.Block) bool {
+		if reachable[block] {
+			return false
+		}
+		for _, inst := range block.Instructions {
+			if mir.IsCallOperation(inst.Operation) {
+				droppedCalls[inst] = true
+			}
+			retireValue(function, inst.ID)
+		}
+		return true
+	})
+	if function.Recover != nil && !reachable[function.Recover] {
+		function.Recover = nil
+	}
+	for i, block := range function.Blocks {
+		block.Index = i
+		livePreds := make([]*mir.Block, 0, len(block.Predecessors))
+		keepPred := make([]bool, len(block.Predecessors))
+		for j, pred := range block.Predecessors {
+			if reachable[pred] && slices.Contains(pred.Successors, block) {
+				livePreds = append(livePreds, pred)
+				keepPred[j] = true
+			}
+		}
+		block.Predecessors = livePreds
+		for _, inst := range block.Instructions {
+			if inst.Operation != mir.OpPhi {
+				break
+			}
+			var edges []mir.PhiEdge
+			var args []mir.ValueID
+			for j, edge := range inst.PhiEdges {
+				if j < len(keepPred) && keepPred[j] {
+					edges = append(edges, edge)
+					args = append(args, edge.Value)
+				}
+			}
+			inst.PhiEdges = edges
+			inst.Args = args
+		}
+	}
+	mir.RemoveCallEdgesForSites(module, function, droppedCalls)
+	mir.RebuildValueUsers(function)
+	for _, block := range function.Blocks {
+		block.Instructions = slices.DeleteFunc(block.Instructions, func(inst *mir.Inst) bool {
+			if inst.ID != mir.NoValue && len(function.Value(inst.ID).Users) == 0 &&
+				(inst.Operation == mir.OpMakeClosure || inst.Operation == mir.OpChangeType || (inst.Operation == mir.OpUnOp && inst.Token == token.NOT)) {
+				retireValue(function, inst.ID)
+				return true
+			}
+			return false
+		})
+	}
+	mir.RebuildValueUsers(function)
+	buildIRDominatorTree(function, nil, nil)
+	if !skipMemoryRefs {
+		for _, block := range function.Blocks {
+			for _, inst := range block.Instructions {
+				inst.Reads = nil
+				inst.Writes = nil
+			}
+		}
+		mir.PopulateMemoryRefs(module, function)
+	}
+}
+
+func pruneDeadInlinedFuncs(module *mir.Module, candidates map[*mir.Func]bool) {
+	if len(candidates) == 0 {
+		return
+	}
+	used := map[*mir.Func]bool{module.Entry: true}
+	dropped := map[*mir.Func]bool{}
+	for _, fn := range module.Functions {
+		if candidates[fn] {
+			continue
+		}
+		for _, val := range fn.Values {
+			if val != nil && val.Kind == mir.ValFunc && val.Callee != nil && len(val.Users) > 0 {
+				used[val.Callee] = true
+			}
+		}
+		for _, edge := range fn.Calls {
+			used[edge.Callee] = true
+		}
+	}
+	module.Functions = slices.DeleteFunc(module.Functions, func(fn *mir.Func) bool {
+		if candidates[fn] && !used[fn] {
+			dropped[fn] = true
+			return true
+		}
+		return false
+	})
+	for i, fn := range module.Functions {
+		fn.ID = i
+	}
+	if len(dropped) > 0 {
+		module.CallEdges = slices.DeleteFunc(module.CallEdges, func(edge *mir.CallEdge) bool {
+			return edge != nil && (dropped[edge.Caller] || dropped[edge.Callee])
+		})
+	}
+}
+
+func resolveLocalCallee(function *mir.Func, id mir.ValueID) (*mir.Func, []mir.ValueID, bool) {
+	callee, _, captures, ok := resolveCallbackArgumentIR(function.Value(id))
+	if !ok || callee == nil || len(callee.Blocks) == 0 || len(captures) != len(callee.FreeVars) {
+		return nil, nil, false
+	}
+	ids := make([]mir.ValueID, len(captures))
+	for i, capVal := range captures {
+		ids[i] = capVal.ID
+	}
+	val := function.Value(id)
+	isClosure := len(captures) > 0 || (val != nil && val.Def != nil && val.Def.Operation == mir.OpMakeClosure)
+	return callee, ids, isClosure
+}
+
+func foldPanicBranch(function *mir.Func, block *mir.Block, panicMsg string) {
+	if len(block.Instructions) == 0 {
+		return
+	}
+	last := block.Instructions[len(block.Instructions)-1]
+	if last.Operation != mir.OpIf || len(last.Targets) != 2 {
+		return
+	}
+	for i, other := range [2]int{1, 0} {
+		target := last.Targets[i]
+		if target == nil || len(target.Instructions) == 0 || len(target.Successors) != 0 {
+			continue
+		}
+		end := target.Instructions[len(target.Instructions)-1]
+		if end.Operation != mir.OpPanic || len(end.Args) != 1 {
+			continue
+		}
+		for origin := range mir.Origins(function, end.Args[0]) {
+			if origin.IsConst() && origin.Const != nil && origin.Const.Kind() == constant.String && constant.StringVal(origin.Const) == panicMsg {
+				last.Operation = mir.OpJump
+				last.Args = nil
+				last.Targets = []*mir.Block{last.Targets[other]}
+				block.Successors = []*mir.Block{last.Targets[other]}
+				return
+			}
+		}
+	}
+}
+
+func desugarRangeOverFuncIR(module *mir.Module, skipMemoryRefs, standalone bool) error {
+	inlined := map[*mir.Func]bool{}
+	boolType := types.Typ[types.Bool]
+	for range 8 {
+		changedAny := false
+		for _, fn := range module.Functions {
+			builder := mirBlockBuilder{module: module, fn: fn}
+			changed := false
+			for bi := 0; bi < len(fn.Blocks) && !changed; bi++ {
+				for _, inst := range fn.Blocks[bi].Instructions {
+					if inst.Operation != mir.OpCall || inst.Call == nil || inst.Call.IsInvoke || inst.Call.Builtin != "" {
+						continue
+					}
+					yieldIdx := -1
+					var yieldFn *mir.Func
+					var yieldCaps []mir.ValueID
+					for ai, argID := range inst.Call.Args {
+						if yf, yc, _ := resolveLocalCallee(fn, argID); yf != nil && yf.Synthetic == "range-over-func yield" {
+							yieldIdx = ai
+							yieldFn = yf
+							yieldCaps = yc
+							break
+						}
+					}
+					if yieldIdx < 0 || yieldFn == fn || yieldFn.Recover != nil || isRecursiveFunc(yieldFn) {
+						continue
+					}
+					seqVal := fn.Value(inst.Call.Value)
+					for seqVal != nil && seqVal.Def != nil && seqVal.Def.Operation == mir.OpChangeType && len(seqVal.Def.Args) == 1 {
+						seqVal = fn.Value(seqVal.Def.Args[0])
+					}
+					if seqVal != nil && seqVal.Def != nil && seqVal.Def.Operation == mir.OpCall && seqVal.Def.Call != nil && !seqVal.Def.Call.IsInvoke {
+						if factory := seqVal.Def.Call.StaticCallee; factory != nil && factory != fn && factory != module.Entry &&
+							len(factory.Blocks) > 0 && len(factory.FreeVars) == 0 && factory.Recover == nil &&
+							len(seqVal.Def.Call.Args) == len(factory.Params) && !isRecursiveFunc(factory) {
+							if tail, blocks, _, ok := builder.inlineCall(seqVal.Def, factory, seqVal.Def.Call.Args, nil); ok {
+								edges := builder.rewireReturns(blocks, tail)
+								if len(edges) == 1 {
+									mir.ReplaceValueUses(fn, seqVal.Def.ID, edges[0].Value)
+								} else if len(edges) > 1 {
+									mir.ReplaceValueUses(fn, seqVal.Def.ID, builder.prependPhi(tail, seqVal.Def.Type, edges))
+								}
+								retireValue(fn, seqVal.Def.ID)
+								inlined[factory] = true
+								changed = true
+								break
+							}
+						}
+					}
+					seqFn, seqCaps, isClosure := resolveLocalCallee(fn, inst.Call.Value)
+					if seqFn == nil && inst.Call.StaticCallee != nil && len(inst.Call.StaticCallee.FreeVars) == 0 {
+						seqFn = inst.Call.StaticCallee
+					}
+					if seqFn == nil || seqFn == fn || seqFn == yieldFn || len(seqFn.Blocks) == 0 || seqFn.Recover != nil ||
+						len(seqCaps) != len(seqFn.FreeVars) || len(inst.Call.Args) != len(seqFn.Params) ||
+						(seqFn.Signature != nil && seqFn.Signature.Results().Len() != 0) || isRecursiveFunc(seqFn) {
+						continue
+					}
+					_, isFuncLit := seqFn.Syntax.(*ast.FuncLit)
+					if !standalone && !isClosure && !isFuncLit && !strings.Contains(seqFn.Name, "$closed") && seqFn.PkgPath == module.Entry.PkgPath {
+						continue
+					}
+					yieldParam := seqFn.Params[yieldIdx]
+					var yieldCalls []*mir.Inst
+					validYieldUses := true
+					seen := map[mir.ValueID]bool{yieldParam: true}
+					for queue := []mir.ValueID{yieldParam}; len(queue) > 0 && validYieldUses; queue = queue[1:] {
+						for _, user := range seqFn.Value(queue[0]).Users {
+							switch {
+							case user.Operation == mir.OpChangeType && len(user.Args) == 1 && user.Args[0] == queue[0] && user.ID != mir.NoValue:
+								if !seen[user.ID] {
+									seen[user.ID] = true
+									queue = append(queue, user.ID)
+								}
+							case user.Operation == mir.OpCall && user.Call != nil && !user.Call.IsInvoke && user.Call.Value == queue[0]:
+								yieldCalls = append(yieldCalls, user)
+							default:
+								validYieldUses = false
+							}
+						}
+					}
+					if !validYieldUses {
+						continue
+					}
+					if len(yieldCalls) > 0 && !mir.RangeFuncIteratorStopsOnFalse(mir.FunctionParameterPlan{
+						Parameter: seqFn.Value(yieldParam),
+						Index:     yieldIdx,
+						Target:    yieldFn,
+						Calls:     yieldCalls,
+					}) {
+						return yieldStopError(seqFn, yieldCalls[0].Position)
+					}
+					seqParams := slices.Clone(inst.Call.Args)
+					seqParams[yieldIdx] = mir.NoValue
+					exitBlock, seqBlocks, seqInstMap, ok := builder.inlineCall(inst, seqFn, seqParams, seqCaps)
+					if !ok {
+						continue
+					}
+					retireValue(fn, inst.ID)
+					builder.rewireReturns(seqBlocks, exitBlock)
+					seqHasDefer := funcHasInst(seqFn, func(i *mir.Inst) bool {
+						return i.Operation == mir.OpDefer || i.Operation == mir.OpRunDefers
+					})
+					for _, origYieldCall := range yieldCalls {
+						yieldCall := seqInstMap[origYieldCall]
+						if yieldCall == nil || yieldCall.Call == nil || len(yieldCall.Call.Args) != len(yieldFn.Params) {
+							continue
+						}
+						contBlock, yieldBlocks, _, ok := builder.inlineCall(yieldCall, yieldFn, yieldCall.Call.Args, yieldCaps)
+						if !ok {
+							continue
+						}
+						var contEdges []mir.PhiEdge
+						allTrue := true
+						for _, yb := range yieldBlocks {
+							foldPanicBranch(fn, yb, "yield function called after range loop exit")
+							n := len(yb.Instructions)
+							if n == 0 || yb.Instructions[n-1].Operation != mir.OpReturn {
+								continue
+							}
+							ret := yb.Instructions[n-1]
+							yb.Instructions = yb.Instructions[:n-1]
+							if len(ret.Args) != 1 {
+								builder.terminate(yb, mir.NoValue, exitBlock)
+								continue
+							}
+							retID := ret.Args[0]
+							boolVal, isConst := boolConstant(fn, retID)
+							if !seqHasDefer {
+								if isConst && !boolVal {
+									builder.terminate(yb, mir.NoValue, exitBlock)
+									continue
+								}
+								contEdges = append(contEdges, mir.PhiEdge{Pred: yb, Value: fn.NewConst(constant.MakeBool(true), boolType)})
+								if isConst {
+									builder.terminate(yb, mir.NoValue, contBlock)
+								} else {
+									builder.terminate(yb, retID, contBlock, exitBlock)
+								}
+							} else {
+								allTrue = allTrue && isConst && boolVal
+								contEdges = append(contEdges, mir.PhiEdge{Pred: yb, Value: retID})
+								builder.terminate(yb, mir.NoValue, contBlock)
+							}
+						}
+						if yieldCall.ID != mir.NoValue {
+							replacement := fn.NewConst(constant.MakeBool(false), boolType)
+							switch {
+							case allTrue && len(contEdges) > 0:
+								replacement = fn.NewConst(constant.MakeBool(true), boolType)
+							case len(contEdges) == 1:
+								replacement = contEdges[0].Value
+							case len(contEdges) > 1:
+								replacement = builder.prependPhi(contBlock, yieldCall.Type, contEdges)
+							}
+							mir.ReplaceValueUses(fn, yieldCall.ID, replacement)
+							retireValue(fn, yieldCall.ID)
+						}
+					}
+					if !funcHasInst(seqFn, isRecoverBuiltinCall) {
+						foldPanicBranch(fn, exitBlock, "iterator call did not preserve panic")
+					}
+					inlined[seqFn] = true
+					inlined[yieldFn] = true
+					changed = true
+					break
+				}
+			}
+			if changed {
+				finalizeFuncIR(module, fn, skipMemoryRefs)
+				changedAny = true
+			}
+		}
+		if !changedAny {
+			break
+		}
+	}
+	pruneDeadInlinedFuncs(module, inlined)
+	return nil
+}
+
+type cmpTokenPair struct {
+	neg  token.Token
+	swap token.Token
+}
+
+var loopCmpOps = map[token.Token]cmpTokenPair{
+	token.LSS: {neg: token.GEQ, swap: token.GTR},
+	token.LEQ: {neg: token.GTR, swap: token.GEQ},
+	token.GTR: {neg: token.LEQ, swap: token.LSS},
+	token.GEQ: {neg: token.LSS, swap: token.LEQ},
+	token.EQL: {neg: token.NEQ, swap: token.EQL},
+	token.NEQ: {neg: token.EQL, swap: token.NEQ},
+}
+
+func staticLoopBound(function *mir.Func, header *mir.Block, body map[*mir.Block]bool) int {
+	if len(header.Instructions) == 0 {
+		return 0
+	}
+	last := header.Instructions[len(header.Instructions)-1]
+	if last.Operation != mir.OpIf || len(last.Args) != 1 || len(last.Targets) != 2 || body[last.Targets[0]] == body[last.Targets[1]] {
+		return 0
+	}
+	condVal := function.Value(last.Args[0])
+	if condVal == nil || condVal.Def == nil || condVal.Def.Operation != mir.OpBinOp || len(condVal.Def.Args) != 2 {
+		return 0
+	}
+	op := condVal.Def.Token
+	if body[last.Targets[1]] {
+		op = loopCmpOps[op].neg
+	}
+	var ivID mir.ValueID
+	var limit int64
+	if c, ok := mir.ConstantInt64(function, condVal.Def.Args[1]); ok {
+		ivID = condVal.Def.Args[0]
+		limit = c
+	} else if c, ok := mir.ConstantInt64(function, condVal.Def.Args[0]); ok {
+		ivID = condVal.Def.Args[1]
+		limit = c
+		op = loopCmpOps[op].swap
+	} else {
+		return 0
+	}
+	iv := function.Value(ivID)
+	if iv == nil || iv.Def == nil || iv.Def.Operation != mir.OpPhi || iv.Def.Block != header || len(iv.Def.PhiEdges) != 2 {
+		return 0
+	}
+	var initVal, delta int64
+	var stepID mir.ValueID
+	hasInit := false
+	for _, edge := range iv.Def.PhiEdges {
+		if body[edge.Pred] {
+			stepID = edge.Value
+		} else if c, ok := mir.ConstantInt64(function, edge.Value); ok {
+			initVal = c
+			hasInit = true
+		}
+	}
+	stepVal := function.Value(stepID)
+	if !hasInit || stepVal == nil || stepVal.Def == nil || stepVal.Def.Operation != mir.OpBinOp || len(stepVal.Def.Args) != 2 {
+		return 0
+	}
+	a0, a1 := stepVal.Def.Args[0], stepVal.Def.Args[1]
+	switch {
+	case stepVal.Def.Token == token.ADD && a0 == ivID:
+		delta, _ = mir.ConstantInt64(function, a1)
+	case stepVal.Def.Token == token.ADD && a1 == ivID:
+		delta, _ = mir.ConstantInt64(function, a0)
+	case stepVal.Def.Token == token.SUB && a0 == ivID:
+		if c, ok := mir.ConstantInt64(function, a1); ok {
+			delta = -c
+		}
+	}
+	if delta == 0 {
+		return 0
+	}
+	for cur, n := initVal, 0; n <= 16; cur, n = cur+delta, n+1 {
+		cond := (op == token.LSS && cur < limit) ||
+			(op == token.LEQ && cur <= limit) ||
+			(op == token.GTR && cur > limit) ||
+			(op == token.GEQ && cur >= limit) ||
+			(op == token.NEQ && cur != limit)
+		if !cond {
+			return n
+		}
+	}
+	return 0
+}
+
+type deferSitePlan struct {
+	inst   *mir.Inst
+	callee *mir.Func
+	vals   []mir.ValueID
+	slots  []mir.ValueID
+	nArgs  int
+	maxCnt int
+	cntID  mir.ValueID
+}
+
+func desugarDefersAndRecoverIR(module *mir.Module, builder *ModuleIRBuilder, skipMemoryRefs, standalone bool) error {
+	inlined := map[*mir.Func]bool{}
+	for _, fn := range module.Functions {
+		if len(fn.Blocks) > 0 {
+			if err := lowerDefersInFunc(module, builder, fn, inlined, skipMemoryRefs, standalone); err != nil {
+				return err
+			}
+		}
+	}
+	pruneDeadInlinedFuncs(module, inlined)
+	return nil
+}
+
+func lowerDefersInFunc(module *mir.Module, builder *ModuleIRBuilder, function *mir.Func, inlined map[*mir.Func]bool, skipMemoryRefs, standalone bool) error {
+	var defers, runDefers, panics, directRecovers []*mir.Inst
+	for _, block := range function.Blocks {
+		for _, inst := range block.Instructions {
+			switch inst.Operation {
+			case mir.OpDefer:
+				defers = append(defers, inst)
+			case mir.OpRunDefers:
+				runDefers = append(runDefers, inst)
+			case mir.OpPanic:
+				panics = append(panics, inst)
+			case mir.OpCall:
+				if isRecoverBuiltinCall(inst) {
+					directRecovers = append(directRecovers, inst)
+				}
+			default:
+			}
+		}
+	}
+	if len(defers) == 0 {
+		if standalone && len(directRecovers) > 0 && !slices.ContainsFunc(module.Functions, func(other *mir.Func) bool {
+			return funcHasInst(other, func(inst *mir.Inst) bool {
+				if inst.Operation != mir.OpDefer || inst.Call == nil {
+					return false
+				}
+				cf, _, _ := resolveLocalCallee(other, inst.Call.Value)
+				return inst.Call.StaticCallee == function || cf == function
+			})
+		}) {
+			for _, rec := range directRecovers {
+				if rec.ID != mir.NoValue {
+					mir.ReplaceValueUses(function, rec.ID, function.NewConst(nil, rec.Type))
+					retireValue(function, rec.ID)
+				}
+				if i := slices.Index(rec.Block.Instructions, rec); i >= 0 {
+					rec.Block.Instructions = slices.Delete(rec.Block.Instructions, i, i+1)
+				}
+			}
+			finalizeFuncIR(module, function, skipMemoryRefs)
+		}
+		return nil
+	}
+	loops := map[*mir.Block]map[*mir.Block]bool{}
+	for _, block := range function.Blocks {
+		for _, succ := range block.Successors {
+			if succ == nil || !succ.Dominates(block) {
+				continue
+			}
+			body := loops[succ]
+			if body == nil {
+				body = map[*mir.Block]bool{succ: true}
+				loops[succ] = body
+			}
+			for queue := []*mir.Block{block}; len(queue) > 0; queue = queue[1:] {
+				if !body[queue[0]] {
+					body[queue[0]] = true
+					queue = append(queue, queue[0].Predecessors...)
+				}
+			}
+		}
+	}
+	plans := make([]deferSitePlan, 0, len(defers))
+	loopCounts := map[*mir.Block]int{}
+	hasLoop := false
+	anyRecover := false
+	anyDeferPanic := false
+	for _, deferInst := range defers {
+		call := deferInst.Call
+		if call == nil || call.IsInvoke || call.Builtin != "" || call.StaticExt != nil ||
+			(call.StaticCallee != nil && ((call.StaticCallee.PkgPath == "encoding/binary" && strings.HasPrefix(call.StaticCallee.Name, "PutUint")) ||
+				(call.StaticCallee.PkgPath == "sync" && call.StaticCallee.Name == "Unlock"))) {
+			return nil
+		}
+		callee, caps, _ := resolveLocalCallee(function, call.Value)
+		if callee == nil && call.StaticCallee != nil && len(call.StaticCallee.FreeVars) == 0 {
+			callee = call.StaticCallee
+		}
+		if callee == nil || callee == function || len(callee.Blocks) == 0 || callee.Recover != nil ||
+			isRecursiveFunc(callee) ||
+			funcHasInst(callee, func(i *mir.Inst) bool { return i.Operation == mir.OpDefer || i.Operation == mir.OpRunDefers }) ||
+			len(caps) != len(callee.FreeVars) || len(call.Args) != len(callee.Params) {
+			return nil
+		}
+		bound := 1
+		innerSize := len(function.Blocks) + 1
+		var innerHeader *mir.Block
+		for header, body := range loops {
+			if !body[deferInst.Block] {
+				continue
+			}
+			lb := staticLoopBound(function, header, body)
+			if lb <= 0 || bound*lb > 16 {
+				return nil
+			}
+			bound *= lb
+			if len(body) < innerSize {
+				innerSize = len(body)
+				innerHeader = header
+			}
+		}
+		if innerHeader != nil {
+			loopCounts[innerHeader]++
+			if loopCounts[innerHeader] > 1 {
+				return nil
+			}
+		}
+		hasLoop = hasLoop || bound > 1
+		anyRecover = anyRecover || funcHasInst(callee, isRecoverBuiltinCall)
+		anyDeferPanic = anyDeferPanic || funcHasInst(callee, func(i *mir.Inst) bool { return i.Operation == mir.OpPanic })
+		plans = append(plans, deferSitePlan{
+			inst:   deferInst,
+			callee: callee,
+			vals:   append(slices.Clone(call.Args), caps...),
+			nArgs:  len(call.Args),
+			maxCnt: bound,
+		})
+	}
+	if !standalone && (!hasLoop || len(panics) > 0 || anyRecover) {
+		return nil
+	}
+	anyType := types.Universe.Lookup("any").Type()
+	boolType := types.Typ[types.Bool]
+	i64Type := types.Typ[types.Int64]
+	blockBuilder := mirBlockBuilder{module: module, fn: function, pos: function.Pos}
+	entry := function.Blocks[0]
+	var initInsts []*mir.Inst
+	constInt := func(v int64) mir.ValueID { return function.NewConst(constant.MakeInt64(v), i64Type) }
+	constBool := func(v bool) mir.ValueID { return function.NewConst(constant.MakeBool(v), boolType) }
+	emitLoad := func(block *mir.Block, typ types.Type, ptr mir.ValueID) mir.ValueID {
+		return blockBuilder.emit(block, mir.OpUnOp, token.MUL, typ, ptr).ID
+	}
+	emitStore := func(block *mir.Block, ptr, val mir.ValueID) {
+		blockBuilder.emit(block, mir.OpStore, 0, nil, ptr, val)
+	}
+	preAlloc := func(elem types.Type, initVal mir.ValueID, pos token.Pos) mir.ValueID {
+		ptrType := types.NewPointer(elem)
+		id := mir.ValueID(len(function.Values))
+		inst := &mir.Inst{ID: id, Operation: mir.OpAlloc, Type: ptrType, Position: pos, Block: entry}
+		function.Values = append(function.Values, &mir.Value{ID: id, Kind: mir.ValInstr, Type: ptrType, Pos: pos, Function: function, Def: inst})
+		initInsts = append(initInsts, inst)
+		if initVal != mir.NoValue {
+			initInsts = append(initInsts, &mir.Inst{Operation: mir.OpStore, Position: pos, Block: entry, Args: []mir.ValueID{id, initVal}})
+		}
+		return id
+	}
+	var panicActive, panicValue mir.ValueID
+	var recoverBlock *mir.Block
+	if len(panics) > 0 || anyRecover || anyDeferPanic {
+		panicActive = preAlloc(boolType, constBool(false), function.Pos)
+		panicValue = preAlloc(anyType, function.NewConst(nil, anyType), function.Pos)
+		if len(panics) > 0 && builder != nil && builder.sources[function] != nil && builder.sources[function].Recover != nil {
+			recoverBlock = function.Recover
+			if recoverBlock == nil {
+				srcRecover := builder.sources[function].Recover
+				recoverBlock = blockBuilder.newBlock()
+				for _, inst := range srcRecover.Instrs {
+					if _, debug := inst.(*ssa.DebugRef); !debug {
+						if val, ok := inst.(ssa.Value); ok {
+							builder.addSSAValue(function, val, mir.ValInstr, 0)
+						}
+					}
+				}
+				if err := builder.translateSSABlock(function, srcRecover, recoverBlock, map[*ssa.BasicBlock]*mir.Block{srcRecover: recoverBlock}); err != nil {
+					return err
+				}
+				function.Recover = recoverBlock
+			}
+		}
+	}
+	for i := range plans {
+		plan := &plans[i]
+		plan.cntID = preAlloc(i64Type, constInt(0), plan.inst.Position)
+		plan.slots = make([]mir.ValueID, len(plan.vals))
+		for j, id := range plan.vals {
+			val := function.Value(id)
+			if val != nil && val.Kind == mir.ValInstr && (val.Def == nil || val.Def.Operation != mir.OpAlloc || val.Def.Block != entry) {
+				slotType := val.Type
+				if plan.maxCnt > 1 {
+					slotType = types.NewArray(slotType, int64(plan.maxCnt))
+				}
+				plan.slots[j] = preAlloc(slotType, mir.NoValue, plan.inst.Position)
+			}
+		}
+	}
+	entry.Instructions = append(initInsts, entry.Instructions...)
+	slotPtr := func(block *mir.Block, plan *deferSitePlan, j int, idx mir.ValueID) mir.ValueID {
+		if plan.maxCnt == 1 {
+			return plan.slots[j]
+		}
+		return blockBuilder.emit(block, mir.OpIndexAddr, 0, types.NewPointer(function.Value(plan.vals[j]).Type), plan.slots[j], idx).ID
+	}
+	for i := range plans {
+		plan := &plans[i]
+		deferInst := plan.inst
+		deferBlock := deferInst.Block
+		deferIdx := slices.Index(deferBlock.Instructions, deferInst)
+		if deferIdx < 0 {
+			continue
+		}
+		blockBuilder.pos = deferInst.Position
+		mir.RemoveCallEdgesForSites(module, function, map[*mir.Inst]bool{deferInst: true})
+		after := blockBuilder.splitAfter(deferBlock, deferIdx)
+		dstBlock := deferBlock
+		idxVal := mir.NoValue
+		nextCnt := constInt(1)
+		if plan.maxCnt > 1 {
+			idxVal = emitLoad(deferBlock, i64Type, plan.cntID)
+			dstBlock = blockBuilder.newBlock()
+			cond := blockBuilder.emit(deferBlock, mir.OpBinOp, token.LSS, boolType, idxVal, constInt(int64(plan.maxCnt))).ID
+			blockBuilder.terminate(deferBlock, cond, dstBlock, after)
+			nextCnt = blockBuilder.emit(dstBlock, mir.OpBinOp, token.ADD, i64Type, idxVal, constInt(1)).ID
+		}
+		for j, slot := range plan.slots {
+			if slot != mir.NoValue {
+				emitStore(dstBlock, slotPtr(dstBlock, plan, j, idxVal), plan.vals[j])
+			}
+		}
+		emitStore(dstBlock, plan.cntID, nextCnt)
+		blockBuilder.terminate(dstBlock, mir.NoValue, after)
+	}
+	setPanic := func(panicBlock *mir.Block, val mir.ValueID, target *mir.Block) {
+		emitStore(panicBlock, panicActive, constBool(true))
+		emitStore(panicBlock, panicValue, val)
+		blockBuilder.terminate(panicBlock, mir.NoValue, target)
+	}
+	emitLIFO := func(start, end *mir.Block) {
+		cur := start
+		for i := len(plans) - 1; i >= 0; i-- {
+			plan := &plans[i]
+			blockBuilder.pos = plan.inst.Position
+			for slotIdx := plan.maxCnt - 1; slotIdx >= 0; slotIdx-- {
+				next := end
+				if slotIdx > 0 || i > 0 {
+					next = blockBuilder.newBlock()
+				}
+				execBlock := blockBuilder.newBlock()
+				slotVal := constInt(int64(slotIdx))
+				cond := blockBuilder.emit(cur, mir.OpBinOp, token.GTR, boolType, emitLoad(cur, i64Type, plan.cntID), slotVal).ID
+				blockBuilder.terminate(cur, cond, execBlock, next)
+				args := make([]mir.ValueID, len(plan.vals))
+				for j, id := range plan.vals {
+					if plan.slots[j] == mir.NoValue {
+						args[j] = id
+					} else {
+						args[j] = emitLoad(execBlock, function.Value(id).Type, slotPtr(execBlock, plan, j, slotVal))
+					}
+				}
+				blocks, _ := cloneFuncIR(module, function, plan.callee, args[:plan.nArgs], args[plan.nArgs:])
+				blockBuilder.terminate(execBlock, mir.NoValue, blocks[0])
+				blockBuilder.rewireReturns(blocks, next)
+				for _, block := range blocks {
+					if n := len(block.Instructions); n > 0 && panicActive != mir.NoValue {
+						if endInst := block.Instructions[n-1]; endInst.Operation == mir.OpPanic && len(endInst.Args) == 1 {
+							block.Instructions = block.Instructions[:n-1]
+							blockBuilder.pos = endInst.Position
+							setPanic(block, endInst.Args[0], next)
+						}
+					}
+					for ri := 0; ri < len(block.Instructions); ri++ {
+						rc := block.Instructions[ri]
+						if !isRecoverBuiltinCall(rc) {
+							continue
+						}
+						if panicActive == mir.NoValue {
+							if rc.ID != mir.NoValue {
+								mir.ReplaceValueUses(function, rc.ID, function.NewConst(nil, rc.Type))
+								retireValue(function, rc.ID)
+							}
+							block.Instructions = slices.Delete(block.Instructions, ri, ri+1)
+							ri--
+							continue
+						}
+						blockBuilder.pos = rc.Position
+						post := blockBuilder.splitAfter(block, ri)
+						hit := blockBuilder.newBlock()
+						miss := blockBuilder.newBlock()
+						blockBuilder.terminate(block, emitLoad(block, boolType, panicActive), hit, miss)
+						pv := emitLoad(hit, anyType, panicValue)
+						emitStore(hit, panicActive, constBool(false))
+						emitStore(hit, panicValue, function.NewConst(nil, anyType))
+						blockBuilder.terminate(hit, mir.NoValue, post)
+						blockBuilder.terminate(miss, mir.NoValue, post)
+						if rc.ID != mir.NoValue {
+							phi := blockBuilder.prependPhi(post, rc.Type, []mir.PhiEdge{
+								{Pred: hit, Value: pv},
+								{Pred: miss, Value: function.NewConst(nil, rc.Type)},
+							})
+							mir.ReplaceValueUses(function, rc.ID, phi)
+							retireValue(function, rc.ID)
+						}
+						block = post
+						ri = -1
+					}
+				}
+				inlined[plan.callee] = true
+				cur = next
+			}
+		}
+	}
+	emitRethrow := func(checkBlock, okBlock *mir.Block) {
+		blockBuilder.pos = function.Pos
+		rethrowBlock := blockBuilder.newBlock()
+		blockBuilder.terminate(checkBlock, emitLoad(checkBlock, boolType, panicActive), rethrowBlock, okBlock)
+		blockBuilder.emit(rethrowBlock, mir.OpPanic, 0, nil, emitLoad(rethrowBlock, anyType, panicValue))
+	}
+	for _, runDeferInst := range runDefers {
+		if i := slices.Index(runDeferInst.Block.Instructions, runDeferInst); i >= 0 {
+			blockBuilder.pos = runDeferInst.Position
+			after := blockBuilder.splitAfter(runDeferInst.Block, i)
+			if anyDeferPanic && panicActive != mir.NoValue {
+				checkBlock := blockBuilder.newBlock()
+				emitLIFO(runDeferInst.Block, checkBlock)
+				emitRethrow(checkBlock, after)
+			} else {
+				emitLIFO(runDeferInst.Block, after)
+			}
+		}
+	}
+	if len(panics) > 0 && recoverBlock != nil {
+		unwindBlock := blockBuilder.newBlock()
+		checkBlock := blockBuilder.newBlock()
+		for _, panicInst := range panics {
+			if len(panicInst.Args) == 1 && panicInst.Block != nil {
+				if i := slices.Index(panicInst.Block.Instructions, panicInst); i >= 0 {
+					panicInst.Block.Instructions = panicInst.Block.Instructions[:i]
+					blockBuilder.pos = panicInst.Position
+					setPanic(panicInst.Block, panicInst.Args[0], unwindBlock)
+				}
+			}
+		}
+		emitLIFO(unwindBlock, checkBlock)
+		emitRethrow(checkBlock, recoverBlock)
+	}
+	finalizeFuncIR(module, function, skipMemoryRefs)
+	return nil
+}
+
+func yieldStopError(function *mir.Func, pos token.Pos) error {
+	var fset *token.FileSet
+	if function.Source != nil {
+		fset = function.Source.Fset
+	}
+	return proofError(fset, pos, "range iterator "+function.RelName+" must branch on every yield result and return without yielding again when it is false")
 }
 
 // proofError produces a proof-required diagnostic matching internal's rejectProof.

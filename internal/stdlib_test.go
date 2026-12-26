@@ -1050,6 +1050,9 @@ var (
 		{name: "strings_and_slices", entry: "OracleStringsAndSlices", pktSize: 32, fn: fixtures.OracleStringsAndSlices},
 		{name: "structs", entry: "OracleStructs", pktSize: 24, fn: fixtures.OracleStructs},
 		{name: "simulated_bpf_maps", entry: "OracleSimulatedBPFMaps", pktSize: 32, fn: fixtures.OracleSimulatedBPFMaps, usesMap: true},
+		{name: "iter_seq_early_break", entry: "OracleIterSeqEarlyBreak", pktSize: 32, fn: fixtures.OracleIterSeqEarlyBreak},
+		{name: "defer_bounded_loop", entry: "OracleDeferBoundedLoop", pktSize: 24, fn: fixtures.OracleDeferBoundedLoop},
+		{name: "defer_named_return", entry: "OracleDeferNamedReturn", pktSize: 24, fn: fixtures.OracleDeferNamedReturn},
 	}
 
 	diffOracleELFCache sync.Map // map[string]*oracleCompileEntry
@@ -1264,6 +1267,60 @@ func TestDifferentialGoSpecOracle(t *testing.T) {
 				binary.LittleEndian.PutUint64(b[8:16], 0x1122334455667788)
 				binary.LittleEndian.PutUint32(b[16:20], 0xaabbccdd)
 				binary.LittleEndian.PutUint32(b[20:24], 99)
+			}),
+		},
+		"OracleIterSeqEarlyBreak": {
+			makePkt(32, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 10)
+				binary.LittleEndian.PutUint32(b[4:8], 7)
+				binary.LittleEndian.PutUint32(b[8:12], 50)
+				binary.LittleEndian.PutUint32(b[12:16], 3)
+			}),
+			makePkt(32, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 100)
+				binary.LittleEndian.PutUint32(b[4:8], 13)
+				binary.LittleEndian.PutUint32(b[8:12], 100000)
+				binary.LittleEndian.PutUint32(b[12:16], 0)
+			}),
+			makePkt(32, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 5)
+				binary.LittleEndian.PutUint32(b[4:8], 19)
+				binary.LittleEndian.PutUint32(b[8:12], 1)
+				binary.LittleEndian.PutUint32(b[12:16], 7)
+			}),
+		},
+		"OracleDeferBoundedLoop": {
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 17)
+				binary.LittleEndian.PutUint32(b[4:8], 5)
+				binary.LittleEndian.PutUint32(b[8:12], 4)
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 0x1234)
+				binary.LittleEndian.PutUint32(b[4:8], 11)
+				binary.LittleEndian.PutUint32(b[8:12], 0)
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 99)
+				binary.LittleEndian.PutUint32(b[4:8], 3)
+				binary.LittleEndian.PutUint32(b[8:12], 7)
+			}),
+		},
+		"OracleDeferNamedReturn": {
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 13)
+				binary.LittleEndian.PutUint32(b[4:8], 29)
+				binary.LittleEndian.PutUint32(b[8:12], 0)
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 42)
+				binary.LittleEndian.PutUint32(b[4:8], 7)
+				binary.LittleEndian.PutUint32(b[8:12], 1)
+			}),
+			makePkt(24, func(b []byte) {
+				binary.LittleEndian.PutUint32(b[0:4], 0xdeadbeef)
+				binary.LittleEndian.PutUint32(b[4:8], 0x10203040)
+				binary.LittleEndian.PutUint32(b[8:12], 3)
 			}),
 		},
 	}
