@@ -3663,9 +3663,11 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 			if ai, _ := plan.Call(alloc); ai.Kfunc == taskAcquireKfunc {
 				target = taskAcquireKfunc + " / " + taskReleaseKfunc
 			}
-			proof := ProofWitness{Rule: ProofOwnership, Function: qualifiedFunctionIR(fn), Position: alloc.Position,
+			proof := ProofWitness{
+				Rule: ProofOwnership, Function: qualifiedFunctionIR(fn), Position: alloc.Position,
 				Subject: "owned BPF object lifetime", Reason: "the nullable allocation is checked before memory access, does not escape the invocation, and every reachable exit releases a live reference exactly once",
-				Origin: fn.Value(alloc.ID), Target: target}
+				Origin: fn.Value(alloc.ID), Target: target,
+			}
 			plan.Proofs = append(plan.Proofs, proof)
 			module.Proofs = append(module.Proofs, proof)
 		}
@@ -4783,6 +4785,7 @@ const (
 func CompileChannelsIR(m *ModuleIR, ps sourcePackageMap, p string, pt ebpf.ProgramType, r map[string]mapResource, ms map[string]*ebpf.MapSpec, a map[*FunctionIR]*functionAnalysis, pr *persistentResourcePlan) (*channelCompilation, error) {
 	return compileChannelsIR(m, ps, p, pt, r, ms, a, pr)
 }
+
 func CompileAsyncSitesIR(m *ModuleIR, ps sourcePackageMap, p string, pt ebpf.ProgramType, r map[string]mapResource, ms map[string]*ebpf.MapSpec) (*asyncCompilation, error) {
 	return compileAsyncSitesIR(m, ps, p, pt, r, ms)
 }
@@ -4791,7 +4794,9 @@ func ChannelResolutionCapacity(r channelResolution) uint32 { return channelResol
 func ChannelResolutionElement(r channelResolution) (types.Type, int, int) {
 	return channelResolutionElement(r)
 }
-func SelectionHasBufferedChannel(s channelSelect) bool      { return selectionHasBufferedChannel(s) }
+
+func SelectionHasBufferedChannel(s channelSelect) bool { return selectionHasBufferedChannel(s) }
+
 func SelectionHasPersistentChannel(s channelSelect) bool    { return selectionHasPersistentChannel(s) }
 func ChannelKfuncBTFTypes(c *channelCompilation) []btf.Type { return channelKfuncBTFTypes(c) }
 func ValidateAsyncBTFABIIR(m *ModuleIR, e *FunctionIR, ps sourcePackageMap, p string) error {
@@ -4809,10 +4814,13 @@ func AsyncClosureBindings(c *InstructionIR) []ValueID { return asyncClosureBindi
 func SupportedAsyncClosureIR(p *FunctionIR, c *InstructionIR, t *FunctionIR) bool {
 	return supportedAsyncClosureIR(p, c, t)
 }
+
 func AsyncStaticFunctionArgument(p *FunctionIR, id ValueID) (*FunctionIR, *InstructionIR, bool) {
 	return asyncStaticFunctionArgument(p, id)
 }
+
 func IsTimeAfterFuncCallIR(fn *FunctionIR, c *CallCommonIR) bool { return isTimeAfterFuncCallIR(fn, c) }
+
 func ResolveTimeOperationExternal(fn *ExternalFunc) (string, bool) {
 	return resolveTimeOperationExternal(fn)
 }
@@ -4820,21 +4828,27 @@ func IsTimeAfterFuncExternal(fn *ExternalFunc) bool { return isTimeAfterFuncExte
 func PlanDynamicObjectOwnership(m *ModuleIR, r map[string]mapResource, p string, al bool) (*dynamicObjectCompilation, error) {
 	return planDynamicObjectOwnership(m, r, p, al)
 }
+
 func PlanArenaOwnership(m *ModuleIR, r map[string]mapResource, p string, al bool) (*arenaCompilation, error) {
 	return planArenaOwnership(m, r, p, al)
 }
+
 func ObjectCalleeForCall(m *ModuleIR, fn *FunctionIR, i *InstructionIR) objectCallee {
 	return objectCalleeForCall(m, fn, i)
 }
+
 func ObjectConcreteType(m *ModuleIR, fn *FunctionIR, id ValueID, s map[ValueID]bool) types.Type {
 	return objectConcreteType(m, fn, id, s)
 }
+
 func ObjectConcreteValueType(m *ModuleIR, fn *FunctionIR, id ValueID) types.Type {
 	return objectConcreteValueType(m, fn, id)
 }
+
 func IsDynamicObjectIntrinsicIR(c objectCallee, p string) bool {
 	return isDynamicObjectIntrinsicIR(c, p)
 }
+
 func IsObjectFileReaderIntrinsic(c objectCallee, p string) bool {
 	return isObjectFileReaderIntrinsic(c, p)
 }
@@ -4844,6 +4858,7 @@ func IsArenaResourceMethod(c *CallCommonIR, p string) bool { return isArenaResou
 func ResolveKptrMethodIR(c objectCallee, p string) (kptrMethodKind, types.Type, bool) {
 	return resolveKptrMethodIR(c, p)
 }
+
 func ResolveKernelSocketOpIR(c objectCallee, p string) (kernelSocketOpKind, bool) {
 	return resolveKernelSocketOpIR(c, p)
 }
@@ -4857,12 +4872,15 @@ func ArenaKfuncBTFTypes() []btf.Type         { return arenaKfuncBTFTypes() }
 func ArenaAllocationOrigin(fn *FunctionIR, v ValueID, p *arenaFunctionPlan) *InstructionIR {
 	return arenaAllocationOrigin(fn, v, p)
 }
+
 func ArenaValueHasOrigin(fn *FunctionIR, v, a ValueID, s map[ValueID]bool) bool {
 	return arenaValueHasOrigin(fn, v, a, s)
 }
+
 func SplitArenaLife(fn *FunctionIR, s objectLifeState, c, a ValueID) (objectLifeState, objectLifeState) {
 	return splitArenaLife(fn, s, c, a)
 }
+
 func ArenaIsNilComparison(fn *FunctionIR, i *InstructionIR, a ValueID) bool {
 	return arenaIsNilComparison(fn, i, a)
 }

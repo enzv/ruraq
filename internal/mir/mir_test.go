@@ -783,7 +783,7 @@ func TestSolveCFG(t *testing.T) {
 		steps := make([]int, 4)
 		var joinVisits []uint8
 		states, err := SolveCFG[uint8](4, func(b int) []int { return adj[b] }, 0, 1,
-			func(dst *uint8, src uint8, visits uint8) bool {
+			func(dst *uint8, src, visits uint8) bool {
 				joinVisits = append(joinVisits, visits)
 				old := *dst
 				*dst |= src
@@ -817,7 +817,7 @@ func TestSolveCFG(t *testing.T) {
 		// Forward CFG: 0 -> {1, 2}, 1 -> 3, 2 -> 3. Run backward from 3.
 		preds := [][]int{nil, {0}, {0}, {1, 2}}
 		states, err := SolveCFG[uint8](4, func(b int) []int { return preds[b] }, 3, 0b1000,
-			func(dst *uint8, src uint8, _ uint8) bool {
+			func(dst *uint8, src, _ uint8) bool {
 				old := *dst
 				*dst |= src
 				return *dst != old
@@ -909,7 +909,7 @@ func TestSolveCFG(t *testing.T) {
 				*dst = src
 				return true
 			},
-			func(_ int, in int, emit func(int, int)) error {
+			func(_, in int, emit func(int, int)) error {
 				emit(0, in+1)
 				return nil
 			},
@@ -927,7 +927,7 @@ func TestSolveCFG(t *testing.T) {
 		adj := [][]int{{1}, {2}, nil}
 		visited2 := false
 		states, err := SolveCFG(3, func(b int) []int { return adj[b] }, 0, 1, nil,
-			func(b int, in int, emit func(int, int)) error {
+			func(b, in int, emit func(int, int)) error {
 				if b == 1 {
 					return wantErr
 				}

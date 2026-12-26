@@ -274,7 +274,8 @@ func TestNormalizeDataSectionAndBuildDataSectionBTF(t *testing.T) {
 func assertSymtabPartition(t *testing.T, object []byte) (*elf.File, uint32, map[string]struct {
 	index uint32
 	sym   elf.Symbol
-}) {
+},
+) {
 	t.Helper()
 	file, err := elf.NewFile(bytes.NewReader(object))
 	if err != nil {

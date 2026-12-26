@@ -100,47 +100,47 @@ func TestNative_NormalizeComm(t *testing.T) {
 	}{
 		{
 			name: "lowercase_with_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "curl.bin"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "curl.bin"); return b }(),
 			want: "curl",
 		},
 		{
 			name: "mixed_case_with_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "Worker.bin"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "Worker.bin"); return b }(),
 			want: "worker",
 		},
 		{
 			name: "uppercase_with_uppercase_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "AGENT.BIN"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "AGENT.BIN"); return b }(),
 			want: "agent",
 		},
 		{
 			name: "mixed_case_with_mixed_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "Helper.BiN"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "Helper.BiN"); return b }(),
 			want: "helper",
 		},
 		{
 			name: "uppercase_without_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "CURL"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "CURL"); return b }(),
 			want: "curl",
 		},
 		{
 			name: "mixed_case_without_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "Blocked-Target"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "Blocked-Target"); return b }(),
 			want: "blocked-target",
 		},
 		{
 			name: "lowercase_without_suffix",
-			raw:  func() (b [16]byte) { copy(b[:], "daemon"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "daemon"); return b }(),
 			want: "daemon",
 		},
 		{
 			name: "suffix_in_middle_preserved",
-			raw:  func() (b [16]byte) { copy(b[:], "MY.BIN.SH"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], "MY.BIN.SH"); return b }(),
 			want: "my.bin.sh",
 		},
 		{
 			name: "suffix_only_becomes_empty",
-			raw:  func() (b [16]byte) { copy(b[:], ".BIN"); return }(),
+			raw:  func() (b [16]byte) { copy(b[:], ".BIN"); return b }(),
 			want: "",
 		},
 		{

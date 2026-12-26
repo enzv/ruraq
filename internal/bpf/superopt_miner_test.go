@@ -28,6 +28,7 @@ type bpfVMState = isa.VMState
 func interpretBPF(insns asm.Instructions, state *bpfVMState, maxSteps int) error {
 	return isa.Interpret(insns, state, maxSteps)
 }
+
 func pointerRegAttr(class VerifierPointerClass, off int32, offsetKnown bool, align uint8) bpfRegAttr {
 	return isa.PointerRegAttr(class, off, offsetKnown, align)
 }

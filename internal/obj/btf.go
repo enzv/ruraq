@@ -61,12 +61,15 @@ func btfPtr(t btf.Type) *btf.Pointer { return &btf.Pointer{Target: t} }
 func btfArr(elem btf.Type, n uint32) *btf.Array {
 	return &btf.Array{Index: btfInt("int", 4, btf.Signed), Type: elem, Nelems: n}
 }
+
 func kpS(n string, sz uint32, ms ...btf.Member) *btf.Struct {
 	return &btf.Struct{Name: n, Size: sz, Members: ms}
 }
+
 func kpM(n string, off uint32, t btf.Type) btf.Member {
 	return btf.Member{Name: n, Type: t, Offset: btf.Bits(off)}
 }
+
 func kp(goN, btfN string, sz uint32, ms ...btf.Member) KernelProjection {
 	return KernelProjection{GoName: goN, Root: kpS(btfN, sz, ms...)}
 }

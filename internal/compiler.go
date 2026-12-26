@@ -436,7 +436,8 @@ func skbDynptrBTF() *btf.Func {
 			{Name: "s", Type: &btf.Pointer{Target: &btf.Struct{Name: "__sk_buff"}}},
 			{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
 			{Name: "ptr__uninit", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr"}}},
-		}}}
+		},
+	}}
 }
 
 func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *check.ArenaCompilation, async *check.AsyncCompilation, channels *channelCompilation, instructions asm.Instructions, usesIterNum bool) []btf.Type {

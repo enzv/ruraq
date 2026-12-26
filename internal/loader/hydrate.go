@@ -2093,6 +2093,7 @@ func evalConstantConvert(val constant.Value, dstType types.Type) (constant.Value
 
 func isSCCPBoolType(typ types.Type) bool           { return mir.IsBool(typ) }
 func isSCCPScalarOrStringType(typ types.Type) bool { return mir.IsScalar(typ) || mir.IsStringType(typ) }
+
 func isZeroEnabledEnvPackage(pkgPath string) bool {
 	return slices.Contains([]string{"internal/race", "internal/asan", "internal/msan", "crypto/internal/fips140"}, pkgPath)
 }

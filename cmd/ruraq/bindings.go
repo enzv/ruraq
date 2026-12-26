@@ -21,6 +21,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/cmd/bpf2go/gen"
+
 	compiler "ruraq.dev/internal"
 )
 

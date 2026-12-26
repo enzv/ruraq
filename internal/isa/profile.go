@@ -13,13 +13,14 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+
 	"ruraq.dev/internal/diag"
 )
 
 const (
-	MaxStackBytes         = 512
-	MaxExtendedStackBytes = 2048
-	VMMemBase      uint64 = 0x100000
+	MaxStackBytes                = 512
+	MaxExtendedStackBytes        = 2048
+	VMMemBase             uint64 = 0x100000
 
 	s64   uint64 = 1 << 63
 	u64          = ^uint64(0)
@@ -29,6 +30,7 @@ const (
 	invJT        = "\x00\x50\xb0\xa0\x40\x10\xd0\xc0\x80\x90\x30\x20\x70\x60"
 	swpJT        = "\x00\x10\xa0\xb0\x40\x50\xc0\xd0\x80\x90\x20\x30\x60\x70"
 )
+
 const (
 	PtrUninit PtrClass = iota
 	PtrScalar
@@ -41,6 +43,7 @@ const (
 	PtrArena
 	PtrUnknown
 )
+
 const (
 	FlagNonNil ValFlags = 1 << iota
 	FlagOffsetKnown
@@ -53,7 +56,7 @@ var (
 	TnumUnknown     = Tnum{Mask: u64}
 	botVal          = Val{Class: PtrScalar, UMin: 1, SMin: 1, VCount: 0xff}
 	cc5             = CallConvention{0, []asm.Register{1, 2, 3, 4, 5}, []asm.Register{0, 1, 2, 3, 4, 5}}
-	Current = Target{
+	Current         = Target{
 		ByteOrder: binary.LittleEndian,
 		Instructions: InstructionForms{
 			[]asm.ALUOp{0, 16, 32, 48, 144, 128, 64, 80, 96, 112, 192, 160, 176, 208},
@@ -84,12 +87,15 @@ type Target struct {
 	HasUnwindInsns      bool
 	HasSCEV             bool
 }
-type Profile struct{ HasAtomicBitwise, HasMOVSX, HasBSWAP, HasSignedDivMod, HasGOTOL bool }
-type CallConvention struct {
-	ResultRegister asm.Register
+type (
+	Profile        struct{ HasAtomicBitwise, HasMOVSX, HasBSWAP, HasSignedDivMod, HasGOTOL bool }
+	CallConvention struct {
+		ResultRegister asm.Register
 
-	ArgumentRegisters, ClobberedRegisters []asm.Register
-}
+		ArgumentRegisters, ClobberedRegisters []asm.Register
+	}
+)
+
 type InstructionForms struct {
 	ALUOperations    []asm.ALUOp
 	JumpOperations   []asm.JumpOp
@@ -104,21 +110,24 @@ type InsnEffect struct {
 
 	ReadsDst, ReadsSrc, WritesDst, WritesSrc, WritesR0, ReadsR0, Is32Bit, IsMemoryLoad, IsMemoryStore, IsAtomic, IsBranch, IsJump, IsCall, IsExit, ClobbersCallerSaved bool
 }
-type Tnum struct{ Val, Mask uint64 }
-type PtrClass uint8
-type ValFlags uint8
-type Val struct {
-	Class      PtrClass
-	Align      uint8
-	Flags      ValFlags
-	ID         uint32
-	Off        int32
-	UMin, UMax uint64
-	SMin, SMax int64
-	Bits       Tnum
-	VSet       [4]uint64
-	VCount     uint8
-}
+type (
+	Tnum     struct{ Val, Mask uint64 }
+	PtrClass uint8
+	ValFlags uint8
+	Val      struct {
+		Class      PtrClass
+		Align      uint8
+		Flags      ValFlags
+		ID         uint32
+		Off        int32
+		UMin, UMax uint64
+		SMin, SMax int64
+		Bits       Tnum
+		VSet       [4]uint64
+		VCount     uint8
+	}
+)
+
 type VMState struct {
 	Regs  [11]uint64
 	Stack [MaxStackBytes]byte
@@ -229,22 +238,26 @@ func TargetForBTF(spec *btf.Spec) Target {
 	}
 	return t
 }
+
 func ForKernel(maj, min int) Profile {
 	g := maj > 6 || maj == 6 && min >= 6
 	return Profile{maj > 5 || maj == 5 && min >= 12, g, g, g, g}
 }
+
 func (c CallConvention) Arguments(n int) ([]asm.Register, error) {
 	if n < 0 || n > len(c.ArgumentRegisters) {
 		return nil, eVal
 	}
 	return c.ArgumentRegisters[:n], nil
 }
+
 func (c CallConvention) ArgumentRegister(i int) (asm.Register, error) {
 	if a, err := c.Arguments(i + 1); err == nil && i >= 0 {
 		return a[i], nil
 	}
 	return 0, eVal
 }
+
 func (c CallConvention) ValidateEffects() error {
 	for _, r := range c.ArgumentRegisters {
 		if !has(c.ClobberedRegisters, r) {
@@ -253,6 +266,7 @@ func (c CallConvention) ValidateEffects() error {
 	}
 	return sel(has(c.ClobberedRegisters, c.ResultRegister), error(nil), eVal)
 }
+
 func (f InstructionForms) Validate(i asm.Instruction) error {
 	op, ok := i.OpCode, false
 	c, sz, m := op.Class(), op.Size(), op.Mode()
@@ -270,6 +284,7 @@ func (f InstructionForms) Validate(i asm.Instruction) error {
 	}
 	return sel(ok, error(nil), eVal)
 }
+
 func (f InstructionForms) Effect(i asm.Instruction) InsnEffect {
 	op := i.OpCode
 	c, s, sz, m := op.Class(), op.Source() == 8, uint8(0), uint16(0)
@@ -299,6 +314,7 @@ func InsnReadMask(i asm.Instruction) uint16 {
 	e := Current.Instructions.Effect(i)
 	return b16(e.ReadsDst, RegMaskBit(i.Dst)) | b16(e.ReadsSrc, RegMaskBit(i.Src)) | b16(e.ReadsR0, 1) | b16(e.IsCall, 0x3e)
 }
+
 func InsnWriteMask(i asm.Instruction) uint16 {
 	e := Current.Instructions.Effect(i)
 	return b16(e.WritesDst, RegMaskBit(i.Dst)) | b16(e.WritesSrc, RegMaskBit(i.Src)) | b16(e.WritesR0, 1) | b16(e.ClobbersCallerSaved, 0x3f)
@@ -320,26 +336,34 @@ func (a Tnum) Arsh(s uint8) Tnum {
 	s = min(s, 63)
 	return Tnum{uint64(int64(a.Val) >> s), uint64(int64(a.Mask) >> s)}
 }
+
 func (a Tnum) Add(b Tnum) Tnum {
 	s := a.Val + b.Val
 	m := ((a.Mask + b.Mask + s) ^ s) | a.Mask | b.Mask
 	return Tnum{s &^ m, m}
 }
+
 func (a Tnum) Sub(b Tnum) Tnum {
 	d := a.Val - b.Val
 	m := ((d + a.Mask) ^ (d - b.Mask)) | a.Mask | b.Mask
 	return Tnum{d &^ m, m}
 }
+
 func (a Tnum) And(b Tnum) Tnum {
 	return Tnum{a.Val & b.Val, (a.Val | a.Mask) & (b.Val | b.Mask) &^ (a.Val & b.Val)}
 }
-func (a Tnum) Or(b Tnum) Tnum    { return Tnum{a.Val | b.Val, (a.Mask | b.Mask) &^ (a.Val | b.Val)} }
-func (a Tnum) Xor(b Tnum) Tnum   { return Tnum{(a.Val ^ b.Val) &^ (a.Mask | b.Mask), a.Mask | b.Mask} }
+
+func (a Tnum) Or(b Tnum) Tnum { return Tnum{a.Val | b.Val, (a.Mask | b.Mask) &^ (a.Val | b.Val)} }
+
+func (a Tnum) Xor(b Tnum) Tnum { return Tnum{(a.Val ^ b.Val) &^ (a.Mask | b.Mask), a.Mask | b.Mask} }
+
 func (a Tnum) Union(b Tnum) Tnum { m := a.Mask | b.Mask | (a.Val ^ b.Val); return Tnum{a.Val &^ m, m} }
+
 func (a Tnum) Intersect(b Tnum) (Tnum, bool) {
 	m := a.Mask & b.Mask
 	return Tnum{(a.Val | b.Val) &^ m, m}, (a.Val^b.Val)&^(a.Mask|b.Mask) == 0
 }
+
 func (a Tnum) Mul(b Tnum) Tnum {
 	v, m := a.Val*b.Val, Tnum{}
 	for ; a.Val|a.Mask != 0; a, b = a.Rsh(1), b.Lsh(1) {
@@ -351,15 +375,19 @@ func (a Tnum) Mul(b Tnum) Tnum {
 	}
 	return TnumConst(v).Add(m)
 }
+
 func ValConst(v uint64) Val {
 	return Val{PtrScalar, 0, FlagConst, 0, 0, v, v, int64(v), int64(v), TnumConst(v), [4]uint64{v}, 1}
 }
+
 func ValUnknownScalar() Val {
 	return Val{PtrScalar, 0, 0, 0, 0, 0, u64, i64, m64, TnumUnknown, [4]uint64{}, 0xff}
 }
+
 func ValRange(u0, u1 uint64, s0, s1 int64) Val {
 	return Val{PtrScalar, 0, 0, 0, 0, u0, u1, s0, s1, TnumUnknown, [4]uint64{}, 0xff}.Normalize()
 }
+
 func ValPtr(c PtrClass, id uint32, off int32, f ValFlags) Val {
 	v := ValUnknownScalar()
 	v.Class, v.Flags, v.ID, v.Off = c, f, id, off
@@ -368,9 +396,11 @@ func ValPtr(c PtrClass, id uint32, off int32, f ValFlags) Val {
 	}
 	return v
 }
+
 func (v Val) IsConst() (uint64, bool) {
 	return sel(v.UMin == v.UMax, v.UMin, sel(v.Bits.IsConst(), v.Bits.Val, v.VSet[0])), v.Class == PtrScalar && (v.UMin == v.UMax || v.Bits.IsConst() || v.VCount == 1)
 }
+
 func (v Val) Normalize() Val {
 	if v.Class != PtrScalar {
 		return v
@@ -404,6 +434,7 @@ func (v Val) Normalize() Val {
 	}
 	return Val{PtrScalar, 0, 0, 0, 0, u0, u1, s0, s1, nb, [4]uint64{}, 0xff}
 }
+
 func (v Val) Trunc32() Val {
 	if v.Class != PtrScalar {
 		return ValRange(0, u32, 0, int64(u32))
@@ -417,6 +448,7 @@ func (v Val) Trunc32() Val {
 	}
 	return v.Normalize()
 }
+
 func evalALU(op asm.ALUOp, d, s uint64, is32, le bool) (r uint64, ok bool) {
 	sh := s & sel(is32, uint64(31), 63)
 	if is32 {
@@ -456,6 +488,7 @@ func evalALU(op asm.ALUOp, d, s uint64, is32, le bool) (r uint64, ok bool) {
 	}
 	return sel(is32, r&u32, r), true
 }
+
 func (v Val) ALU(op asm.ALUOp, rhs Val, is32 bool) (Val, error) {
 	un := op == 128 || op == 208
 	if op == 176 {
@@ -552,6 +585,7 @@ func (v Val) ALU(op asm.ALUOp, rhs Val, is32 bool) (Val, error) {
 	}
 	return sel(is32, r.Trunc32(), r.Normalize()), nil
 }
+
 func (v Val) Join(o Val, w bool) (Val, bool) {
 	if v.Class == 0 || o.Class == 0 || v == o {
 		return sel(v.Class == 0, o, v), v.Class == 0 && o.Class != 0
@@ -587,6 +621,7 @@ func (v Val) Join(o Val, w bool) (Val, bool) {
 	r = r.Normalize()
 	return r, r != v
 }
+
 func RefineBranch(op asm.JumpOp, is32, taken bool, l, r Val) (Val, Val, bool) {
 	if int(op>>4) >= len(invJT) {
 		return l, r, true
@@ -686,6 +721,7 @@ func RefineBranch(op asm.JumpOp, is32, taken bool, l, r Val) (Val, Val, bool) {
 	l, r = l.Normalize(), r.Normalize()
 	return l, r, ok && l.UMin <= l.UMax && r.UMin <= r.UMax
 }
+
 func evalJump(op asm.JumpOp, is32 bool, d, s uint64) bool {
 	if is32 {
 		d, s = d&u32, s&u32
@@ -696,6 +732,7 @@ func evalJump(op asm.JumpOp, is32 bool, d, s uint64) bool {
 	lt := sel(0x30c0&(1<<(op>>4)) != 0, sel(is32, int32(d) < int32(s), int64(d) < int64(s)), d < s)
 	return int(op>>4) < 14 && "\x00\x02\x04\x06\x00\x05\x04\x06\x00\x00\x01\x03\x01\x03"[op>>4]&sel(lt, byte(1), sel(d == s, byte(2), 4)) != 0
 }
+
 func (s *VMState) ResolveAddr(base uint64, off int16, sz int) ([]byte, error) {
 	if a := int64(base) + int64(off); a >= 0 && a+int64(sz) <= MaxStackBytes {
 		return s.Stack[a : a+int64(sz)], nil
@@ -704,17 +741,20 @@ func (s *VMState) ResolveAddr(base uint64, off int16, sz int) ([]byte, error) {
 	}
 	return nil, eVM
 }
+
 func ReadLE(b []byte) (v uint64) {
 	for i := len(b) - 1; i >= 0; i-- {
 		v = v<<8 | uint64(b[i])
 	}
 	return v
 }
+
 func WriteLE(b []byte, v uint64) {
 	for i := range b {
 		b[i] = byte(v >> (8 * i))
 	}
 }
+
 func (e *vm) reg(b []byte, ro, al bool, rg *VMMap) uint64 {
 	for _, r := range e.rg {
 		if len(b) > 0 && len(r.d) == len(b) && &r.d[0] == &b[0] {
@@ -725,6 +765,7 @@ func (e *vm) reg(b []byte, ro, al bool, rg *VMMap) uint64 {
 	e.rg, e.nx = append(e.rg, vmReg{p, b, ro, al, rg}), (p+uint64(max(len(b), 1))+0x1fff)&^0xfff
 	return p
 }
+
 func (e *vm) res(base uint64, off int16, sz int, wr, atom bool) ([]byte, error) {
 	if !e.str {
 		return e.st.ResolveAddr(base, off, sz)
@@ -755,6 +796,7 @@ func (e *vm) res(base uint64, off int16, sz int, wr, atom bool) ([]byte, error) 
 	}
 	return nil, eVM
 }
+
 func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 	r := &e.st.Regs
 	if in.IsKfuncCall() {
@@ -901,6 +943,7 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 	}
 	return 0, nil
 }
+
 func (e *vm) exec(ins asm.Instructions, lim int) error {
 	lbl, rp, ri := map[string]int{}, make([]int, len(ins)), map[int]int{}
 	for i, w := 0, 0; i < len(ins); i++ {
@@ -1012,12 +1055,14 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 	}
 	return nil
 }
+
 func Interpret(ins asm.Instructions, st *VMState, lim int) error {
 	if st == nil {
 		return eVM
 	}
 	return (&vm{st: st, mw: MaxStackBytes, maxStk: MaxStackBytes, stk: st.Stack[:]}).exec(ins, sel(lim > 0, lim, 10000))
 }
+
 func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 	sp, err := loadSpec(elf)
 	if err != nil {

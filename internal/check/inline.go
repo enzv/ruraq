@@ -2572,7 +2572,7 @@ func findNextInlinableCallIR(
 // matchEndianWriteCalleeIR recognizes any pure single-block leaf function
 // whose body writes a 16-, 32-, or 64-bit unsigned integer into a []byte
 // parameter in little- or big-endian byte order, regardless of package origin.
-func matchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
+func matchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx, valArgIdx int, ok bool) {
 	if !isByteSliceLeafCalleeIR(fn) {
 		return 0, false, -1, -1, false
 	}
@@ -5531,7 +5531,6 @@ func foldClosedWorldInterfaceOpsIR(module *mir.Module) int {
 	return total
 }
 
-
 func isKnownFalseBoolGlobalIR(g *mir.Global, globalData *mir.GlobalLayout) bool {
 	return isKnownFalseBoolGlobalInPackageIR(g, globalData, rootPackagePathFromLayout(globalData))
 }
@@ -5866,7 +5865,7 @@ func PruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 
 // MatchEndianWriteCalleeIR recognizes a pure single-block leaf function that
 // writes a 16-, 32-, or 64-bit unsigned integer into a []byte parameter.
-func MatchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
+func MatchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx, valArgIdx int, ok bool) {
 	return matchEndianWriteCalleeIR(fn)
 }
 

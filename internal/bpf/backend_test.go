@@ -106,7 +106,7 @@ type testIRBuilder struct {
 	fn *FunctionIR
 }
 
-func newTestIRFunc(name string, params []*types.Var, results []*types.Var) *testIRBuilder {
+func newTestIRFunc(name string, params, results []*types.Var) *testIRBuilder {
 	sig := types.NewSignatureType(nil, nil, nil, types.NewTuple(params...), types.NewTuple(results...), false)
 	fn := &FunctionIR{
 		Name:      name,
@@ -647,7 +647,7 @@ func TestIterNumLoweringNestedLIFOUnwind(t *testing.T) {
 	// on the early-return edge stub!
 	var destroyPairs [][2]int16
 	var prevDestroySlot int16
-	var prevDestroyIdx = -100
+	prevDestroyIdx := -100
 	for idx, inst := range insns {
 		if !inst.IsKfuncCall() || inst.Reference() != mir.BPFIterNumDestroyKfunc {
 			continue

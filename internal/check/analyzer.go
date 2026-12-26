@@ -516,7 +516,7 @@ func validateDebugPrintIR(fn *FunctionIR, inst *InstructionIR, builtin string) e
 	return nil
 }
 
-func findNode[T ast.Node, R ast.Node](match func(T) bool, roots ...R) (res T, ok bool) {
+func findNode[T, R ast.Node](match func(T) bool, roots ...R) (res T, ok bool) {
 	for _, r := range roots {
 		ast.Inspect(r, func(n ast.Node) bool {
 			if !ok {
@@ -563,9 +563,11 @@ func (x fixCtx) covers(n ast.Node) bool { return n.Pos() <= x.pos && x.pos <= n.
 func (x fixCtx) fn() (*ast.FuncDecl, bool) {
 	return findNode(func(d *ast.FuncDecl) bool { return d.Body != nil && x.covers(d) }, x.pass.Files...)
 }
+
 func (x fixCtx) one(msg string, s, e token.Pos, text string) []aFix {
 	return []aFix{{Message: msg, TextEdits: []analysis.TextEdit{{Pos: s, End: e, NewText: []byte(text)}}}}
 }
+
 func (x fixCtx) span(n ast.Node) ([]byte, string, int, int, bool) {
 	s, e := x.pass.Fset.Position(n.Pos()), x.pass.Fset.Position(n.End())
 	if s.Filename == "" || s.Filename != e.Filename || s.Offset < 0 || e.Offset < s.Offset {

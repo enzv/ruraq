@@ -252,8 +252,10 @@ func objectCalleeFromExternal(function *ExternalFunc) objectCallee {
 	if function.Origin != nil {
 		originName = function.Origin.Name
 	}
-	return objectCallee{PkgPath: function.PkgPath, Name: function.Name, OriginName: originName,
-		Signature: function.Signature, Object: function.Object, TypeArgs: function.TypeArgs}
+	return objectCallee{
+		PkgPath: function.PkgPath, Name: function.Name, OriginName: originName,
+		Signature: function.Signature, Object: function.Object, TypeArgs: function.TypeArgs,
+	}
 }
 
 func isBinaryParametersFileExternal(function *ExternalFunc, packagePath string) bool {
@@ -3460,7 +3462,7 @@ func goMapNextExtracts(next *InstructionIR) [3]*InstructionIR {
 	return extracts
 }
 
-func (b *backend) lowerGoMapNextIR(next *InstructionIR, state int16, scratch int16, needsScratch bool) error {
+func (b *backend) lowerGoMapNextIR(next *InstructionIR, state, scratch int16, needsScratch bool) error {
 	instance, ok := b.goMaps.instanceForIR(next)
 	if !ok {
 		return FormatError("Go map iterator has no finite table plan")
@@ -3769,7 +3771,7 @@ func (b *backend) branchOnGoMapFloatKeyMismatch(left, right asm.Register, width 
 	return nil
 }
 
-func goMapKeyOffsets(instance *goMapInstance, scratch int16, part goMapKeyPart) (entry int16, scratchOffset int16, ok bool) {
+func goMapKeyOffsets(instance *goMapInstance, scratch int16, part goMapKeyPart) (entry, scratchOffset int16, ok bool) {
 	entryValue := instance.keyOffset + part.offset
 	scratchValue := int(scratch) + part.offset
 	if entryValue < 0 || entryValue > math.MaxInt16 || scratchValue < math.MinInt16 || scratchValue > math.MaxInt16 || part.size <= 0 {

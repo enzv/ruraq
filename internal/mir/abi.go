@@ -140,7 +140,7 @@ func parseFields(root, spec string) (out []ContextField) {
 		}
 		out = append(out, ContextField{p[0], p[1], int16(off), sz, path})
 	}
-	return
+	return out
 }
 
 func buildContractSpecs() []ContractSpec {
@@ -851,7 +851,7 @@ func SignatureArgumentRegisterCount(s *ty.Signature) (n int) {
 	for _, t := range sigArgs(s) {
 		n += ArgumentRegisterCount(t)
 	}
-	return
+	return n
 }
 
 func SignatureArgumentRegisterOffset(s *ty.Signature, idx int) (off int, _ error) {

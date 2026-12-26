@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+
 	"ruraq.dev/internal/diag"
 )
 
@@ -1223,14 +1224,14 @@ func narrowPacketBoundsVals(inst asm.Instruction, regs *[11]Val, pktBytes int32,
 
 // EvalPacketBoundsBranch reports whether inst is a packet bounds check
 // (data + M vs data_end) already dominated by state.PacketValidatedBytes.
-func EvalPacketBoundsBranch(inst asm.Instruction, state InsnAttr) (known bool, taken bool) {
+func EvalPacketBoundsBranch(inst asm.Instruction, state InsnAttr) (known, taken bool) {
 	var vals [11]Val
 	vals[inst.Dst] = regToVal(state.Regs[inst.Dst])
 	vals[inst.Src] = regToVal(state.Regs[inst.Src])
 	return evalPacketBoundsBranchVals(inst, &vals, state.PacketValidatedBytes)
 }
 
-func evalPacketBoundsBranchVals(inst asm.Instruction, regs *[11]Val, pktBytes int32) (known bool, taken bool) {
+func evalPacketBoundsBranchVals(inst asm.Instruction, regs *[11]Val, pktBytes int32) (known, taken bool) {
 	if off, takenProves, ok := packetBoundCheck(inst, regs); ok && pktBytes > 0 && off <= pktBytes {
 		return true, takenProves
 	}
@@ -1239,7 +1240,7 @@ func evalPacketBoundsBranchVals(inst asm.Instruction, regs *[11]Val, pktBytes in
 
 // EvalConstBranch reports whether a conditional branch outcome is statically
 // determined at state.
-func EvalConstBranch(inst asm.Instruction, state InsnAttr) (known bool, taken bool) {
+func EvalConstBranch(inst asm.Instruction, state InsnAttr) (known, taken bool) {
 	if k, t := EvalPacketBoundsBranch(inst, state); k {
 		return true, t
 	}

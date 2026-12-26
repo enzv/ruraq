@@ -13,6 +13,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+
 	"ruraq.dev/internal/diag"
 )
 
@@ -53,6 +54,7 @@ func (e *CapabilityError) Error() string {
 	}
 	return fmt.Sprintf("ruraq: missing %s %q: %s", e.Requirement.Kind, e.Requirement.Name, e.Detail)
 }
+
 func VerifyObject(obj []byte, en string, kb *btf.Spec) (*VerifyResult, error) {
 	if len(obj) == 0 || strings.TrimSpace(en) == "" {
 		return nil, diag.Errorf("%s", sel(len(obj) == 0, "non-empty ELF", "entry name"))
@@ -89,6 +91,7 @@ func VerifyObject(obj []byte, en string, kb *btf.Spec) (*VerifyResult, error) {
 	c.Close()
 	return &VerifyResult{rq, en, pt, "kernel"}, nil
 }
+
 func IsolateSingleProgramSpec(sp *ebpf.CollectionSpec, en string) *ebpf.CollectionSpec {
 	iso := sp.Copy()
 	maps.DeleteFunc(iso.Programs, func(k string, _ *ebpf.ProgramSpec) bool { return k != en })
@@ -99,6 +102,7 @@ func IsolateSingleProgramSpec(sp *ebpf.CollectionSpec, en string) *ebpf.Collecti
 	}
 	return iso
 }
+
 func RequirementsForProgram(p *ebpf.ProgramSpec, ms map[string]*ebpf.MapSpec) []Requirement {
 	if p == nil {
 		return nil
@@ -135,6 +139,7 @@ func RequirementsForProgram(p *ebpf.ProgramSpec, ms map[string]*ebpf.MapSpec) []
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
 	})
 }
+
 func StructOpsAttachmentRoot(p *ebpf.ProgramSpec) string {
 	if p != nil && p.Type == ebpf.StructOps {
 		if r, m, _ := strings.Cut(p.AttachTo, ":"); m != "" {

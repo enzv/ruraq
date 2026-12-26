@@ -153,7 +153,7 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 		},
 		{
 			pkg: "slices", symbols: []string{"Reverse"}, entry: "StdlibAuditSlicesReverse",
-			fn: fixtures.StdlibAuditSlicesReverse,
+			fn:      fixtures.StdlibAuditSlicesReverse,
 			vectors: [][]byte{bytesPacket("ABCD")},
 		},
 		{
@@ -1119,7 +1119,7 @@ func canonicalizeOracleNaN(entry string, b []byte) []byte {
 	return out
 }
 
-func runDiffOracleVector(t testing.TB, tc diffOracleCase, obj []byte, vec []byte, vmMaps map[string]*isa.VMMap) {
+func runDiffOracleVector(t testing.TB, tc diffOracleCase, obj, vec []byte, vmMaps map[string]*isa.VMMap) {
 	t.Helper()
 	gcBuf := bytes.Clone(vec)
 	var x ruraq.XDP

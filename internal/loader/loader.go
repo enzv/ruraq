@@ -194,24 +194,28 @@ func (lc *LoadedClosure) Roots() []*DiscoveredPackage {
 	}
 	return lc.roots
 }
+
 func (lc *LoadedClosure) PackageByPath(p string) *DiscoveredPackage {
 	if lc == nil {
 		return nil
 	}
 	return lc.byImportPath[p]
 }
+
 func (lc *LoadedClosure) AllPackages() []*DiscoveredPackage {
 	if lc == nil {
 		return nil
 	}
 	return lc.allPackages
 }
+
 func (lc *LoadedClosure) ExplicitFiles() []string {
 	if lc == nil {
 		return nil
 	}
 	return slices.Clone(lc.explicitFiles)
 }
+
 func (lc *LoadedClosure) BuildTags() []string {
 	if lc == nil {
 		return nil
@@ -790,18 +794,21 @@ func (l *CompiledPkg) RootSource() *SourcePackage {
 	}
 	return cmp.Or(l.Sources[l.Root.Types], &SourcePackage{Package: l.Root, Root: true})
 }
+
 func (l *CompiledPkg) CollectPackageErrors() error {
 	if l == nil {
 		return nil
 	}
 	return CollectPackageErrors(l.Loaded)
 }
+
 func (l *CompiledPkg) CollectUnconditionalPackageErrors() error {
 	if l == nil {
 		return nil
 	}
 	return CollectUnconditionalPackageErrors(l.Loaded)
 }
+
 func (l *CompiledPkg) CheckReachableErrors(entries []*types.Func) error {
 	if l == nil {
 		return nil
@@ -812,6 +819,7 @@ func (l *CompiledPkg) CheckReachableErrors(entries []*types.Func) error {
 	}
 	return err
 }
+
 func (l *CompiledPkg) RecordToleratedFuncs(tol map[*ast.FuncDecl]bool) {
 	if l == nil || len(tol) == 0 {
 		return
@@ -823,6 +831,7 @@ func (l *CompiledPkg) RecordToleratedFuncs(tol map[*ast.FuncDecl]bool) {
 	maps.Copy(l.toleratedFuncs, tol)
 	l.ssaMu.Unlock()
 }
+
 func (l *CompiledPkg) SSAPackage(pkg *types.Package) *ssa.Package {
 	if l == nil || pkg == nil {
 		return nil
@@ -831,11 +840,13 @@ func (l *CompiledPkg) SSAPackage(pkg *types.Package) *ssa.Package {
 	defer l.ssaMu.Unlock()
 	return l.ssaByTypes[pkg]
 }
+
 func (l *CompiledPkg) SSAPackageMap() map[*types.Package]*ssa.Package {
 	l.ssaMu.Lock()
 	defer l.ssaMu.Unlock()
 	return maps.Clone(l.ssaByTypes)
 }
+
 func (l *CompiledPkg) ReleaseSSA() {
 	if l != nil {
 		l.ssaMu.Lock()
@@ -1024,24 +1035,28 @@ func (s *SourcePackage) FunctionPositions() map[*types.Func]token.Position {
 	}
 	return PackageFunctionPositions(s.Package)
 }
+
 func (s *SourcePackage) GoFileNames() []string {
 	if s == nil {
 		return nil
 	}
 	return PackageGoFiles(s.Package)
 }
+
 func (s *SourcePackage) ImportPaths() []string {
 	if s == nil {
 		return nil
 	}
 	return PackageImports(s.Package)
 }
+
 func (s *SourcePackage) CollectPackageErrors() error {
 	if s == nil || s.Package == nil {
 		return nil
 	}
 	return CollectPackageErrors([]*packages.Package{s.Package})
 }
+
 func (s *SourcePackage) CheckReachableErrors(entries []*types.Func) error {
 	if s == nil || s.Package == nil {
 		return nil
@@ -1049,12 +1064,14 @@ func (s *SourcePackage) CheckReachableErrors(entries []*types.Func) error {
 	_, err := CollectReachablePackageErrors([]*packages.Package{s.Package}, entries)
 	return err
 }
+
 func (s *SourcePackage) FirstFile() string {
 	if s == nil {
 		return ""
 	}
 	return FirstCompiledFile(s.Package)
 }
+
 func (s *SourcePackage) FileGoVersion(f *ast.File) (string, bool) {
 	if s == nil {
 		return "", false

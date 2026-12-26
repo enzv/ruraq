@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"golang.org/x/tools/txtar"
+
 	compiler "ruraq.dev/internal"
 )
 

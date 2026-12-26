@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/tools/txtar"
+
 	compiler "ruraq.dev/internal"
 )
 

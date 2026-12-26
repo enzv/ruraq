@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/cilium/ebpf/btf"
+
 	"ruraq.dev/internal"
 )
 

@@ -37,7 +37,7 @@ func makeLPMKey(prefix netip.Prefix) (lpmKey, error) {
 	}, nil
 }
 
-func maglevHash(seed string, name string) uint64 {
+func maglevHash(seed, name string) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(seed))
 	_, _ = h.Write([]byte{0})

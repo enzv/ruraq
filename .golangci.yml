@@ -3,20 +3,62 @@ version: "2"
 run:
   timeout: 5m
 
+issues:
+  new-from-rev: style-lock-base
+
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+    - gci
+  settings:
+    gofmt:
+      simplify: true
+    gofumpt:
+      module-path: ruraq.dev
+      extra:
+        group-params: true
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(ruraq.dev)
+  exclusions:
+    generated: lax
+    paths:
+      - (^|/)testdata/
+      - ^www/
+
 linters:
   default: none
   enable:
+    - containedctx
+    - copyloopvar
     - depguard
     - errcheck
+    - errname
     - errorlint
+    - exhaustive
     - gocritic
+    - godoclint
+    - godot
     - gosec
     - govet
     - ineffassign
     - misspell
+    - modernize
+    - nakedret
+    - nilerr
+    - nolintlint
+    - perfsprint
+    - recvcheck
+    - revive
     - staticcheck
+    - testableexamples
+    - thelper
     - unconvert
     - unused
+    - usetesting
 
   settings:
     depguard:
@@ -48,6 +90,12 @@ linters:
           deny:
             - pkg: golang.org/x/tools/go/packages
               desc: "golang.org/x/tools/go/packages is restricted to internal/loader"
+        no-assert-libs:
+          files:
+            - "**/*_test.go"
+          deny:
+            - pkg: github.com/stretchr/testify
+              desc: "use standard testing and google/go-cmp"
         diag:
           files:
             - "**/internal/diag/**"
@@ -144,26 +192,78 @@ linters:
               desc: "internal/testenv must not depend on internal packages"
     errcheck:
       check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
     gocritic:
-      disabled-checks:
-        - ifElseChain
+      enabled-checks:
+        - dupBranchBody
+        - emptyStringTest
+        - sprintfQuotedString
+        - unlambda
+        - unslice
+        - yodaStyleExpr
+    godot:
+      scope: toplevel
+      capital: true
     gosec:
-      excludes:
-        - G115
-        - G301
-        - G304
-        - G706
+      includes:
+        - G404
     govet:
-      enable-all: true
-      disable:
-        - fieldalignment
-        - shadow
+      enable:
+        - composites
+        - copylocks
+    nakedret:
+      max-func-lines: 10
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: blank-imports
+        - name: comment-spacings
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: early-return
+        - name: empty-block
+        - name: enforce-slice-style
+          arguments:
+            - nil
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: exported
+        - name: import-alias-naming
+        - name: import-shadowing
+        - name: indent-error-flow
+        - name: multiline-if-init
+        - name: package-comments
+        - name: package-naming
+        - name: range
+        - name: receiver-naming
+        - name: redefines-builtin-id
+        - name: superfluous-else
+        - name: time-naming
+        - name: unexported-return
+        - name: unused-receiver
+        - name: use-any
+        - name: useless-break
+        - name: var-declaration
+        - name: var-naming
     staticcheck:
       checks:
         - all
-        - -QF*
-        - -ST1000
-        - -ST1016
+    thelper:
+      test:
+        begin: true
+      tb:
+        begin: true
+      benchmark:
+        begin: true
+    usetesting:
+      context-background: true
+      os-temp-dir: true
 
   exclusions:
     generated: lax

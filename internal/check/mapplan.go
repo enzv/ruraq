@@ -23,14 +23,16 @@ import (
 	"ruraq.dev/internal/obj"
 )
 
-const bpfFlagNoPrealloc uint32 = 1 << 0
-const bpfFlagMMapable uint32 = 1 << 10
-const bpfFlagCurrentCPU int64 = 0xffffffff
-const maxArenaPages uint64 = 1 << 16
-const portableArenaPageSize uint64 = 64 << 10
-const uniqueCanonMapMaxEntries uint32 = 1024
-const slogRingBufMapName = ".ruraq.slog"
-const slogRingBufDefaultBytes uint32 = 256 << 10
+const (
+	bpfFlagNoPrealloc        uint32 = 1 << 0
+	bpfFlagMMapable          uint32 = 1 << 10
+	bpfFlagCurrentCPU        int64  = 0xffffffff
+	maxArenaPages            uint64 = 1 << 16
+	portableArenaPageSize    uint64 = 64 << 10
+	uniqueCanonMapMaxEntries uint32 = 1024
+	slogRingBufMapName              = ".ruraq.slog"
+	slogRingBufDefaultBytes  uint32 = 256 << 10
+)
 
 const (
 	mapOpNone                   = mir.MapOpNone
@@ -3663,18 +3665,23 @@ const (
 func PlanResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*persistentResourcePlan, error) {
 	return planResourcesIR(module, sources, path)
 }
+
 func ResolveMapOperationIR(function *ExternalFunc, packagePath string) (mapOperationContract, bool) {
 	return resolveMapOperationIR(function, packagePath)
 }
+
 func ResolveMapKind(named *types.Named, packagePath string) (mapKindContract, bool) {
 	return resolveMapKind(named, packagePath)
 }
+
 func MapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
 	return mapOperationFunctionIR(call)
 }
+
 func MapResourceType(t types.Type, path string) (mapKindContract, bool) {
 	return mapResourceType(t, path)
 }
+
 func MapResourceTypeForGlobal(global *GlobalIR, path string) (mapKindContract, bool) {
 	return mapResourceTypeForGlobal(global, path)
 }
@@ -3682,9 +3689,11 @@ func NativeResourceType(t types.Type, path string) bool { return nativeResourceT
 func IsMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 	return isMapDescriptorIR(global, packagePath)
 }
+
 func IsMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath string) bool {
 	return isMapDescriptorObject(object, pkg, packagePath)
 }
+
 func IsProgramArrayType(t types.Type, packagePath string) bool {
 	return isProgramArrayType(t, packagePath)
 }
@@ -3694,27 +3703,35 @@ func MapParameterType(typ types.Type) bool { return mapParameterType(typ) }
 func IsNilableValueIR(function *FunctionIR, id ValueID) bool {
 	return isNilableValueIR(function, id)
 }
+
 func ResourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
 	return resourceGlobalFromValueIR(function, id, seen)
 }
+
 func SupportedProgramArraySignature(sig *types.Signature, packagePath string) bool {
 	return supportedProgramArraySignature(sig, packagePath)
 }
+
 func ProgramArrayElementIR(fn *FunctionIR, id ValueID, packagePath string) (*GlobalIR, ValueID, bool) {
 	return programArrayElementIR(fn, id, packagePath)
 }
+
 func ProgramArrayInvocationIR(call *InstructionIR, packagePath string) (*GlobalIR, ValueID, *types.Signature, bool) {
 	return programArrayInvocationIR(call, packagePath)
 }
+
 func ProgramArrayNonNilGuardIR(operation *InstructionIR, packagePath string) bool {
 	return programArrayNonNilGuardIR(operation, packagePath)
 }
+
 func ValidMapRedirectFallbackIR(fn *FunctionIR, id ValueID) bool {
 	return validMapRedirectFallbackIR(fn, id)
 }
+
 func AnnotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, packagePath string) error {
 	return annotateGlobalMapDescriptorsIR(module, sources, packagePath)
 }
+
 func FuseCanonicalLPMLoopsIR(module *ModuleIR, path string) { fuseCanonicalLPMLoopsIR(module, path) }
 
 // PopulateMapFacts populates dense MapGlobals and MapOps on plan.Facts when plan.Facts != nil.

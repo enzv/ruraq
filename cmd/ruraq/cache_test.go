@@ -35,6 +35,7 @@ import (
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/tools/go/gcexportdata" //nolint:depguard // round-trip test verifies unitchecker vetx encoding
 	"golang.org/x/tools/txtar"
+
 	compiler "ruraq.dev/internal"
 )
 

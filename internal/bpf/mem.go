@@ -1478,7 +1478,7 @@ func (b *backend) lowerBuiltinClearIR(call *InstructionIR) error {
 	return nil
 }
 
-func (b *backend) zeroMemoryAt(base asm.Register, offset int, size, alignment int) error {
+func (b *backend) zeroMemoryAt(base asm.Register, offset, size, alignment int) error {
 	for position := 0; position < size; {
 		remaining := size - position
 		currentOffset := offset + position
@@ -3621,7 +3621,7 @@ func planLocalRodataArraysIR(module *ModuleIR, byteOrder binary.ByteOrder, rodat
 				// collectPureArrayReads validates that every user of targetAlloc
 				// (other than skipStore) is a pure element read, appending read
 				// instructions and read points.
-				collectPureArrayReads := func(targetAlloc *InstructionIR, skipStore *InstructionIR) bool {
+				collectPureArrayReads := func(targetAlloc, skipStore *InstructionIR) bool {
 					targetVal := fn.Value(targetAlloc.ID)
 					if targetVal == nil {
 						return false
@@ -4274,12 +4274,14 @@ func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]boo
 	return offsets, nil
 }
 
-type kernelFieldAccess = check.KernelFieldAccess
-type packetViewIR struct {
-	root       ValueID
-	region     RegionKind
-	start, end int64
-}
+type (
+	kernelFieldAccess = check.KernelFieldAccess
+	packetViewIR      struct {
+		root       ValueID
+		region     RegionKind
+		start, end int64
+	}
+)
 
 type packetGuardIR struct {
 	root    ValueID
@@ -4290,10 +4292,12 @@ type packetGuardIR struct {
 func unwrapEmbeddedContextArgIR(function *FunctionIR, value *ValueIR, packagePath string) *ValueIR {
 	return check.UnwrapEmbeddedContextArgIR(function, value, packagePath)
 }
+
 func analysisPacketViewForIR(a *functionAnalysis, id ValueID) (packetViewIR, bool) {
 	v, ok := check.AnalysisPacketViewForIR(a, id)
 	return packetViewIR{root: v.Root, region: v.Region, start: v.Start, end: v.End}, ok
 }
+
 func analysisPacketGuardForInstructionIR(a *functionAnalysis, branch *InstructionIR) (packetGuardIR, bool) {
 	g, ok := check.AnalysisPacketGuardForInstructionIR(a, branch)
 	return packetGuardIR{root: g.Root, size: g.Size, success: g.Success}, ok
@@ -4312,12 +4316,15 @@ func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[Va
 	l, ok := check.StaticSliceLayoutOfIR(function, value, visiting)
 	return staticSliceLayoutIR{backing: l.Backing, element: l.Element, offset: l.Offset, length: l.Length, capacity: l.Capacity}, ok
 }
+
 func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
 	return check.MakeSliceCapacityBoundIR(fn, id, analysis, state, seen)
 }
+
 func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
 	return check.BoundedStringLengthIR(value, analysis, seen)
 }
+
 func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
 	return check.BoundedSliceLengthIR(value, analysis, seen)
 }

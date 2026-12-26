@@ -4355,63 +4355,82 @@ const (
 func SourceError(fset *token.FileSet, pos token.Pos, message string) *diagnosticError {
 	return sourceError(fset, pos, message)
 }
+
 func WrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
 	return wrapSourceError(fset, pos, err)
 }
+
 func SemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
 	return semanticError(fset, pos, reason, message)
 }
+
 func SourceFileContextError(path, message string) error {
 	return sourceFileContextError(path, message)
 }
+
 func ValidateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *asyncCompilation, channels *channelCompilation, goMaps goMapCompilation, functionPlan *FunctionPlan, globalLayouts ...*globalLayout) error {
 	return validateFunctionSemanticsIR(module, function, resources, packagePath, functions, fset, contract, coreEnabled, localTypeIDEnabled, analysis, async, channels, goMaps, functionPlan, globalLayouts...)
 }
+
 func ValidateSourceBodyIR(fset *token.FileSet, function *ast.FuncDecl, info *types.Info, irFunction *FunctionIR) error {
 	return validateSourceBodyIR(fset, function, info, irFunction)
 }
+
 func FunctionAnalysisProofsIR(function *FunctionIR, analysis *functionAnalysis, channels *channelCompilation) []ProofWitness {
 	return functionAnalysisProofsIR(function, analysis, channels)
 }
+
 func ResolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool) {
 	return resolveSemanticOperationIR(function)
 }
 func SyncMutexOperationIR(call *CallCommonIR) (string, bool) { return syncMutexOperationIR(call) }
 func IsSyncMutexType(typ types.Type) bool                    { return isSyncMutexType(typ) }
 func HasSemanticReferrersIR(value *ValueIR) bool             { return hasSemanticReferrersIR(value) }
+
 func IsContextAllocationIR(instruction *InstructionIR, packagePath string) bool {
 	return isContextAllocationIR(instruction, packagePath)
 }
+
 func IsSupportedClosureFreeVarIR(function *FunctionIR, freevar *ValueIR) bool {
 	return isSupportedClosureFreeVarIR(function, freevar)
 }
+
 func IsEmptyRangeLoopIR(function *FunctionIR, block *BlockIR) bool {
 	return isEmptyRangeLoopIR(function, block)
 }
+
 func IsSentinelErrorPanicIR(function *FunctionIR, panicInstr *InstructionIR, packagePath string) bool {
 	return isSentinelErrorPanicIR(function, panicInstr, packagePath)
 }
+
 func IsSentinelErrorPanicArgValueIR(function *FunctionIR, arg *ValueIR, packagePath string) bool {
 	return isSentinelErrorPanicArgValueIR(function, arg, packagePath)
 }
+
 func IsUnreachablePanicArgumentIR(fn *FunctionIR, value *ValueIR, analysis *functionAnalysis) bool {
 	return isUnreachablePanicArgumentIR(fn, value, analysis)
 }
+
 func PanicIsStaticallyUnreachableIR(fn *FunctionIR, inst *InstructionIR, analysis *functionAnalysis) bool {
 	return panicIsStaticallyUnreachableIR(fn, inst, analysis)
 }
+
 func SemanticUnsafePointerConversionIR(source, destination types.Type) bool {
 	return semanticUnsafePointerConversionIR(source, destination)
 }
+
 func SupportedStaticInterfaceValueIR(function *FunctionIR, instruction *InstructionIR) bool {
 	return supportedStaticInterfaceValueIR(function, instruction)
 }
+
 func ValidateKernelProjectionDeclarations(pkg *types.Package, fset *token.FileSet, packagePath string) error {
 	return validateKernelProjectionDeclarations(pkg, fset, packagePath)
 }
+
 func ValidKernelBTFPath(path string, allowEmpty bool) bool {
 	return validKernelBTFPath(path, allowEmpty)
 }
+
 func WrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, err error) error {
 	return wrapSemanticError(fset, pos, reason, err)
 }
@@ -4514,11 +4533,16 @@ func (s Summary) Mask() EffectMask {
 	}{
 		{len(s.Reads) > 0 || len(s.ReadAccesses) > 0, EffectRead},
 		{len(s.Writes) > 0 || len(s.WriteAccesses) > 0, EffectWrite},
-		{s.MayPanic, EffectMayPanic}, {s.HasAtomic, EffectAtomic},
-		{s.HasHelperCall, EffectHelperCall}, {s.HasKfuncCall, EffectKfuncCall},
-		{s.HasMapOp, EffectMapOp}, {s.HasChannelOp, EffectChannelOp},
-		{s.HasLockOp, EffectLockOp}, {s.MayBlock, EffectMayBlock},
-		{s.MayGo, EffectMayGo}, {s.EscapesValues, EffectEscapesValues},
+		{s.MayPanic, EffectMayPanic},
+		{s.HasAtomic, EffectAtomic},
+		{s.HasHelperCall, EffectHelperCall},
+		{s.HasKfuncCall, EffectKfuncCall},
+		{s.HasMapOp, EffectMapOp},
+		{s.HasChannelOp, EffectChannelOp},
+		{s.HasLockOp, EffectLockOp},
+		{s.MayBlock, EffectMayBlock},
+		{s.MayGo, EffectMayGo},
+		{s.EscapesValues, EffectEscapesValues},
 		{s.Unknown, EffectUnknown},
 	} {
 		if f.on {
@@ -4571,11 +4595,17 @@ func (s *Summary) Merge(other Summary) bool {
 		dst *bool
 		src bool
 	}{
-		{&s.MayPanic, other.MayPanic}, {&s.HasAtomic, other.HasAtomic},
-		{&s.HasHelperCall, other.HasHelperCall}, {&s.HasKfuncCall, other.HasKfuncCall},
-		{&s.HasMapOp, other.HasMapOp}, {&s.HasChannelOp, other.HasChannelOp},
-		{&s.HasLockOp, other.HasLockOp}, {&s.EscapesValues, other.EscapesValues},
-		{&s.MayBlock, other.MayBlock}, {&s.MayGo, other.MayGo}, {&s.Unknown, other.Unknown},
+		{&s.MayPanic, other.MayPanic},
+		{&s.HasAtomic, other.HasAtomic},
+		{&s.HasHelperCall, other.HasHelperCall},
+		{&s.HasKfuncCall, other.HasKfuncCall},
+		{&s.HasMapOp, other.HasMapOp},
+		{&s.HasChannelOp, other.HasChannelOp},
+		{&s.HasLockOp, other.HasLockOp},
+		{&s.EscapesValues, other.EscapesValues},
+		{&s.MayBlock, other.MayBlock},
+		{&s.MayGo, other.MayGo},
+		{&s.Unknown, other.Unknown},
 	} {
 		if b.src && !*b.dst {
 			*b.dst = true
@@ -5610,7 +5640,8 @@ func ResolveMathRandV2OperationIR(function *ExternalFunc) (MathRandV2Operation, 
 func resolveMathRandV2OperationIR(function *ExternalFunc) (struct {
 	name    string
 	bounded bool
-}, bool) {
+}, bool,
+) {
 	op, ok := ResolveMathRandV2OperationIR(function)
 	return struct {
 		name    string

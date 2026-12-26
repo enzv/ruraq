@@ -1969,7 +1969,7 @@ func TestKernel_Packets_SchedulerAction(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(t.TempDir(), "action.o")
-		if err := os.WriteFile(path, object, 0600); err != nil {
+		if err := os.WriteFile(path, object, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		enterKernelTestNetNS(t)
@@ -3162,7 +3162,7 @@ func TestKernel_Packets_LightweightRoutes(t *testing.T) {
 			if test.kind == ebpf.LWTIn || test.kind == ebpf.LWTOut || test.kind == ebpf.LWTXmit || test.kind == ebpf.LWTSeg6Local {
 				for _, iface := range []string{"all", "lo"} {
 					sysctl := "/proc/sys/net/ipv6/conf/" + iface + "/seg6_enabled"
-					if err := os.WriteFile(sysctl, []byte("1\n"), 0644); err != nil {
+					if err := os.WriteFile(sysctl, []byte("1\n"), 0o644); err != nil {
 						if errors.Is(err, os.ErrNotExist) {
 							skipUnsupported(t, "seg6local End.BPF", "guest has no SRv6 sysctl: %v", err)
 						}
@@ -3170,11 +3170,15 @@ func TestKernel_Packets_LightweightRoutes(t *testing.T) {
 					}
 				}
 				ip("-6", "addr", "add", "fd00::1/128", "dev", "lo", "nodad")
-				route = []string{"-6", "route", "add", "local", "fd00::2/128", "table", "local",
-					"encap", "seg6local", "action", "End.BPF", "endpoint", "pinned", pin, "count", "dev", "lo"}
+				route = []string{
+					"-6", "route", "add", "local", "fd00::2/128", "table", "local",
+					"encap", "seg6local", "action", "End.BPF", "endpoint", "pinned", pin, "count", "dev", "lo",
+				}
 			} else {
-				route = []string{"-4", "route", "replace", "local", "127.0.0.1/32", "table", "local",
-					"proto", "static", "scope", "host", "encap", "bpf", test.attachment, "pinned", pin, "dev", "lo"}
+				route = []string{
+					"-4", "route", "replace", "local", "127.0.0.1/32", "table", "local",
+					"proto", "static", "scope", "host", "encap", "bpf", test.attachment, "pinned", pin, "dev", "lo",
+				}
 			}
 			if output, err := exec.Command("ip", route...).CombinedOutput(); err != nil {
 				if strings.Contains(string(output), "lwt encapsulation type not supported") {
@@ -3226,11 +3230,11 @@ func TestKernel_Packets_LightweightRoutes(t *testing.T) {
 // next hop. Observe the forwarded packet at the other end of a veth pair.
 func requireLWTSegmentForwarding(t *testing.T, ip func(...string)) {
 	t.Helper()
-	if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0644); err != nil {
+	if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ip("link", "add", "lwt-out", "type", "veth", "peer", "name", "lwt-peer")
-	if err := os.WriteFile("/proc/sys/net/ipv6/conf/lwt-peer/disable_ipv6", []byte("1\n"), 0644); err != nil {
+	if err := os.WriteFile("/proc/sys/net/ipv6/conf/lwt-peer/disable_ipv6", []byte("1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ip("link", "set", "lwt-peer", "address", "02:00:00:00:00:03")
@@ -4172,16 +4176,21 @@ func RequireKernelTests(t *testing.T) { testenv.RequireKernel(t) }
 func recordCompileOutcome(t *testing.T, outcome compileOutcome) {
 	testenv.RecordCompileOutcome(t, outcome)
 }
+
 func requireCompileRejection(t *testing.T, err error, want string) {
 	testenv.RequireCompileRejection(t, err, want)
 }
+
 func recordKernelObjectRoute(t *testing.T, route string) { testenv.RecordKernelObjectRoute(t, route) }
+
 func recordKernelObjectSource(t *testing.T, source string) {
 	testenv.RecordKernelObjectSource(t, source)
 }
+
 func recordKernelObjectFixture(t *testing.T, fixture string) {
 	testenv.RecordKernelObjectFixture(t, fixture)
 }
+
 func recordKernelEnvironment(t *testing.T, rel, arch, goVer string) {
 	testenv.RecordKernelEnvironment(t, rel, arch, goVer)
 }
@@ -4191,6 +4200,7 @@ func recordFlowDissectorEncoding(t *testing.T, encoding string) {
 }
 func recordCollection(t *testing.T, spec *ebpf.CollectionSpec) { testenv.RecordCollection(t, spec) }
 func RecordGoParity(t *testing.T, matched bool)                { testenv.RecordGoParity(t, matched) }
+
 func recordKernelObject(t *testing.T, obj []byte, entries ...string) {
 	testenv.RecordKernelObject(t, obj, entries...)
 }
@@ -4198,19 +4208,27 @@ func recordKernelVerifierOutcome(t *testing.T, err error) { testenv.RecordVerifi
 func recordKernelVerifierStats(t *testing.T, entry string, p *ebpf.Program) {
 	testenv.RecordVerifierStats(t, entry, p)
 }
-func permissionUnavailable(err error) bool                      { return testenv.PermissionUnavailable(err) }
-func networkTestRunPacket(data []byte) []byte                   { return testenv.NetworkTestRunPacket(data) }
-func xdpPacketWords(words ...uint32) []byte                     { return testenv.XDPPacketWords(words...) }
+
+func permissionUnavailable(err error) bool { return testenv.PermissionUnavailable(err) }
+
+func networkTestRunPacket(data []byte) []byte { return testenv.NetworkTestRunPacket(data) }
+
+func xdpPacketWords(words ...uint32) []byte { return testenv.XDPPacketWords(words...) }
+
 func logKernelPhase(t *testing.T, p, e string, d time.Duration) { testenv.LogKernelPhase(t, p, e, d) }
+
 func kernelProgramTest(t *testing.T, p *ebpf.Program, pkt []byte) (uint32, []byte, error) {
 	return testenv.ProgramTest(t, p, pkt)
 }
+
 func kernelProgramResult(t *testing.T, p *ebpf.Program, pkt []byte) (uint32, error) {
 	return testenv.ProgramResult(t, p, pkt)
 }
+
 func kernelProgramRun(t *testing.T, p *ebpf.Program, o *ebpf.RunOptions) (uint32, error) {
 	return testenv.ProgramRun(t, p, o)
 }
+
 func readSingleKernelTraceEvent(t *testing.T, r *ringbuf.Reader, want kernelTraceEvent) {
 	testenv.ReadSingleKernelTraceEvent(t, r, want)
 }
@@ -4222,6 +4240,7 @@ func SkipDisabled(t *testing.T, reason string) {
 	t.Helper()
 	testenv.SkipDisabled(t, "%s", reason)
 }
+
 func SkipOptIn(t *testing.T, reason string) {
 	t.Helper()
 	testenv.SkipOptIn(t, "%s", reason)
@@ -4232,24 +4251,31 @@ func VerifyTestXDPObject(t *testing.T, obj []byte, entry string) error {
 	t.Helper()
 	return testenv.VerifyXDPObject(t, obj, entry)
 }
+
 func ReadCachedStdlibELF(key string) ([]byte, bool) {
 	return testenv.ReadCachedELF(key)
 }
+
 func WriteCachedStdlibELF(key string, obj []byte) error {
 	return testenv.WriteCachedELF(key, obj)
 }
+
 func ReadCachedStdlibCompileError(key string) (string, bool) {
 	return testenv.ReadCachedCompileError(key)
 }
+
 func WriteCachedStdlibCompileError(key, msg string) error {
 	return testenv.WriteCachedCompileError(key, msg)
 }
+
 func StdlibCacheOnly() bool {
 	return testenv.StdlibCacheOnly()
 }
+
 func KernelRelease() (string, error) {
 	return testenv.KernelRelease()
 }
+
 func LoadTestXDPProgramFromELF(t *testing.T, entry string, obj []byte) (*ebpf.Program, error) {
 	t.Helper()
 	collection, err := testenv.LoadCollectionFromELF(t, entry, obj, ebpf.ProgramOptions{})
@@ -4262,12 +4288,15 @@ func LoadTestXDPProgramFromELF(t *testing.T, entry string, obj []byte) (*ebpf.Pr
 	}
 	return program, nil
 }
+
 func KernelProgramTest(t *testing.T, p *ebpf.Program, pkt []byte) (uint32, []byte, error) {
 	return testenv.ProgramTest(t, p, pkt)
 }
+
 func KernelProgramResult(t *testing.T, p *ebpf.Program, pkt []byte) (uint32, error) {
 	return testenv.ProgramResult(t, p, pkt)
 }
+
 func KernelProgramRun(t *testing.T, p *ebpf.Program, o *ebpf.RunOptions) (uint32, error) {
 	return testenv.ProgramRun(t, p, o)
 }
@@ -4325,18 +4354,23 @@ func isStdlibContractFunc(pkgPath string, fn *types.Func) bool {
 	res := resolveCallTarget(ext, "ruraq.dev", true)
 	return res.Kind == callResolveMandatoryBoundary || res.Kind == callResolveNecessarySpecialization
 }
+
 func RecordStdlibAuditCompiler(t *testing.T, outcome string, insns int) {
 	testenv.RecordStdlibAuditCompiler(t, outcome, insns)
 }
+
 func RecordStdlibAuditError(t *testing.T, key, msg string) {
 	testenv.RecordStdlibAuditError(t, key, msg)
 }
+
 func RecordStdlibAuditCapability(t *testing.T) {
 	testenv.RecordStdlibAuditCapability(t)
 }
+
 func RecordStdlibAuditRun(t *testing.T, outcome string) {
 	testenv.RecordStdlibAuditRun(t, outcome)
 }
+
 func RecordStdlibAuditSummary(t *testing.T, s StdlibAuditSummary) {
 	testenv.RecordStdlibAuditSummary(t, s)
 }
@@ -4819,12 +4853,11 @@ func wrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReaso
 
 func reachableBlocksIR(function *FunctionIR) []*BlockIR { return check.ReachableBlocksIR(function) }
 
-
 func arenaAllocationOrigin(function *FunctionIR, value ValueID, plan *arenaFunctionPlan) *InstructionIR {
 	return check.ArenaAllocationOrigin(function, value, plan)
 }
 
-func arenaValueHasOrigin(function *FunctionIR, value ValueID, allocation ValueID, seen map[ValueID]bool) bool {
+func arenaValueHasOrigin(function *FunctionIR, value, allocation ValueID, seen map[ValueID]bool) bool {
 	return check.ArenaValueHasOrigin(function, value, allocation, seen)
 }
 
@@ -6111,7 +6144,8 @@ func isValidCIdent(name string) bool {
 func assertELFSymtabPartition(t *testing.T, raw []byte) (*elf.File, uint32, map[string]struct {
 	index uint32
 	sym   elf.Symbol
-}) {
+},
+) {
 	t.Helper()
 	ef, err := elf.NewFile(bytes.NewReader(raw))
 	if err != nil {
@@ -6429,7 +6463,6 @@ func TestLibbpfBpftoolInterop(t *testing.T) {
 }
 
 func TestCompileTrampolineELFMetadata(t *testing.T) {
-
 	// Verify standard ELF program attributes decoded by cilium/ebpf.
 	i32 := &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}
 	goodBuilder, _ := btf.NewBuilder([]btf.Type{
@@ -8812,7 +8845,7 @@ func TestCompileAsyncAfterFuncELFObject(t *testing.T) {
 		t.Fatalf("timer field BTF = %#v, want 16-byte bpf_timer", value.Members[0].Type)
 	}
 
-	var helpers = make(map[int64]bool)
+	helpers := make(map[int64]bool)
 	callbackReference := false
 	for _, instruction := range collection.Programs["AsyncAfterFunc"].Instructions {
 		if instruction.IsBuiltinCall() {
@@ -11871,7 +11904,7 @@ func TestClosedInterfaceDispatchHostReference(t *testing.T) {
 	type adder interface {
 		Add(uint32) uint32
 	}
-	var tests = []struct {
+	tests := []struct {
 		condition uint8
 		want      uint32
 	}{
@@ -12334,7 +12367,7 @@ func nativeRecoveredClosedChannelSend() (result uint32) {
 	close(queue)
 	queue <- 7
 	result = 99
-	return
+	return result
 }
 
 func TestLocalChannelSendClosedRecoveryCompilation(t *testing.T) {
@@ -28510,7 +28543,7 @@ func recoverConditionalPanicHostReference(panicNow bool) (result uint32) {
 		panic("conditional panic")
 	}
 	result++
-	return
+	return result
 }
 
 func TestRecoverInsideDeferredFunctionRemainsRejected(t *testing.T) {
@@ -28772,26 +28805,26 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 	fset := token.NewFileSet()
 	errIntrinsicDecls := 0
 	kernelIntrinsics := map[string]bool{
-		"CurrentCPU":                true,
-		"CurrentTask":               true,
-		"FieldExists":               true,
-		"ProbeReadKernel":           true,
-		"ProbeReadUser":             true,
-		"(*Task).Acquire":           true,
-		"(*Task).Close":             true,
-		"(*Task).Registers":         true,
-		"(*Task).Comm":              true,
+		"CurrentCPU":                 true,
+		"CurrentTask":                true,
+		"FieldExists":                true,
+		"ProbeReadKernel":            true,
+		"ProbeReadUser":              true,
+		"(*Task).Acquire":            true,
+		"(*Task).Close":              true,
+		"(*Task).Registers":          true,
+		"(*Task).Comm":               true,
 		"(*BinaryParameters).ReadAt": true,
 		"(Arena).Alloc":              true,
 		"(Arena).Free":               true,
-		"(CPUMap).Redirect":         true,
-		"(XSKMap).Redirect":         true,
-		"(*RawTracepoint).Arg":      true,
-		"(*Probe).Registers":        true,
-		"(*RetProbe).ReturnValue":   true,
-		"(*PerfEvent).SamplePeriod": true,
-		"(*TaskIter).Task":          true,
-		"(*LIRCMode2).Sample":       true,
+		"(CPUMap).Redirect":          true,
+		"(XSKMap).Redirect":          true,
+		"(*RawTracepoint).Arg":       true,
+		"(*Probe).Registers":         true,
+		"(*RetProbe).ReturnValue":    true,
+		"(*PerfEvent).SamplePeriod":  true,
+		"(*TaskIter).Task":           true,
+		"(*LIRCMode2).Sample":        true,
 	}
 	hostTypes := map[string]bool{
 		"Verdict":       true,
@@ -28815,7 +28848,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 	}
 	seenKernelIntrinsics := make(map[string]bool)
 
-	recvKey := func(fn *ast.FuncDecl) (recvType string, fullKey string) {
+	recvKey := func(fn *ast.FuncDecl) (recvType, fullKey string) {
 		if fn.Recv == nil || len(fn.Recv.List) == 0 {
 			return "", fn.Name.Name
 		}

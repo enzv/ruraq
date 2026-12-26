@@ -548,8 +548,11 @@ var kernelCallTable = buildKernelCallTable()
 func buildKernelCallTable() []KernelCallSpec {
 	sy, ls, fb := eb.Syscall, eb.LSM, []string{"socket_sendmsg"}
 	execs := [5]KfuncExecutionPolicy{
-		{}, {[]eb.ProgramType{sy}, nil, true, fb, true}, {[]eb.ProgramType{sy, ls}, nil, false, fb, false},
-		{[]eb.ProgramType{sy, ls}, nil, true, fb, true}, {[]eb.ProgramType{ls}, []string{"bprm_check_security"}, true, nil, true},
+		{},
+		{[]eb.ProgramType{sy}, nil, true, fb, true},
+		{[]eb.ProgramType{sy, ls}, nil, false, fb, false},
+		{[]eb.ProgramType{sy, ls}, nil, true, fb, true},
+		{[]eb.ProgramType{ls}, []string{"bprm_check_security"}, true, nil, true},
 	}
 	opM := map[string][2]string{}
 	for _, it := range st.Fields("task_acquire:read_trusted_ref:0 task_release:consume_owned_ref:0 rcu_read_lock:enter_rcu_read:0 rcu_read_unlock:exit_rcu_read:0 ksock_create:read_opts_write_errno:1 ksock_connect:read_addr_union:1 ksock_acquire:read_protected_ref:2 ksock_send:read_payload_buffer:3 ksock_release:consume_owned_ref:2 dynptr_from_file:init_file_dynptr_slot:4 dynptr_file_discard:consume_file_dynptr_slot:4 iter_num_new:init_iter_num_slot:0 iter_num_next:advance_iter_num_slot:0 iter_num_destroy:consume_iter_num_slot:0") {

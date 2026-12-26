@@ -1481,7 +1481,7 @@ func (b *backend) allocateChannelSelectScratch(selectStmt *InstructionIR, select
 	return scratch, nil
 }
 
-func channelSelectStackRequirement(current int, selection channelSelect) (required int, distinctChannels int, err error) {
+func channelSelectStackRequirement(current int, selection channelSelect) (required, distinctChannels int, err error) {
 	stack := current
 	reserve := func(size, alignment int) {
 		stack = alignTo(stack, alignment) + size

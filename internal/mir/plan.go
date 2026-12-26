@@ -278,6 +278,7 @@ type KernelOperation struct {
 // Canonical representation:
 //   - Valid && !Unsigned: signed int64 interval [Min, Max] (empty when Min > Max).
 //   - Valid && Unsigned: unsigned uint64 interval [UMin, UMax] with UMin <= UMax and UMax > math.MaxInt64.
+//
 // Any non-negative non-empty interval with max <= math.MaxInt64 is canonicalized to Unsigned == false.
 type IntegerRange struct {
 	Min      int64

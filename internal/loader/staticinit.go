@@ -54,7 +54,7 @@ func underOf[T types.Type](t types.Type) (z T, ok bool) {
 	if t != nil {
 		z, ok = types.Unalias(t).Underlying().(T)
 	}
-	return
+	return z, ok
 }
 
 func isByteType(t types.Type) bool {
@@ -63,40 +63,49 @@ func isByteType(t types.Type) bool {
 }
 func isPointerType(t types.Type) bool { return mir.IsPointerType(t) }
 func isZeroArray(t types.Type) bool   { a, ok := underOf[*types.Array](t); return ok && a.Len() == 0 }
+
 func IsZeroSizedStructType(t types.Type) bool {
 	s, ok := underOf[*types.Struct](t)
 	return ok && s.NumFields() == 0
 }
 func IsSyncOnceType(t types.Type) bool { return isNamedType(t, "sync", "Once") }
 func isGodebugPtr(t types.Type) bool   { return mir.IsNamedPointerType(t, "internal/godebug", "Setting") }
+
 func isROSlice(t types.Type) bool {
 	s, ok := underOf[*types.Slice](t)
 	return ok && mir.IsMemoryType(s.Elem())
 }
+
 func isROStrSlice(t types.Type) bool {
 	s, ok := underOf[*types.Slice](t)
 	return ok && mir.IsStringType(s.Elem())
 }
+
 func isROStructPtrSlice(t types.Type) bool {
 	s, ok := underOf[*types.Slice](t)
 	return ok && IsReadOnlyStructPointerGlobalType(s.Elem())
 }
+
 func IsReadOnlyStringMapGlobalType(t types.Type) bool {
 	m, ok := underOf[*types.Map](t)
 	return ok && mir.IsStringType(m.Key()) && (mir.IsScalar(m.Elem()) || mir.IsStringType(m.Elem()))
 }
+
 func isROMemPtr(t types.Type) bool {
 	p, ok := underOf[*types.Pointer](t)
 	return ok && !isGodebugPtr(t) && !IsReadOnlyStructPointerGlobalType(t) && mir.IsMemoryType(p.Elem())
 }
+
 func isOnceFuncType(t types.Type) bool {
 	s, ok := underOf[*types.Signature](t)
 	return ok && s.Recv() == nil && s.Params().Len() == 0 && s.Results().Len() == 0
 }
+
 func isHydratedFuncType(t types.Type) bool {
 	s, ok := underOf[*types.Signature](t)
 	return ok && s.Recv() == nil && !isOnceFuncType(t)
 }
+
 func isLoadTimeVar(o *types.Var, rootPkg string) bool {
 	return o != nil && o.Exported() && o.Pkg() != nil && rootPkg != "" && o.Pkg().Path() == rootPkg && mir.IsMemoryType(o.Type())
 }
@@ -242,6 +251,7 @@ func HasOrdinaryPackageGlobalsIR(m *mir.Module, pkg string, h GlobalPlanHooks) b
 	}
 	return false
 }
+
 func IsOrdinaryPackageGlobalIR(g *mir.Global, pkg string, h GlobalPlanHooks) bool {
 	if g == nil || g.Object == nil || IsZeroSizedStructType(g.Object.Type()) || (h.IsMapDescriptor != nil && h.IsMapDescriptor(g, pkg)) || mir.IsChannelType(g.Object.Type()) {
 		return false
@@ -249,12 +259,14 @@ func IsOrdinaryPackageGlobalIR(g *mir.Global, pkg string, h GlobalPlanHooks) boo
 	_, sent := SentinelErrorCodeObject(g.Object, pkg)
 	return !sent
 }
+
 func GlobalDataSymbolName(v *types.Var, rootPkg string) string {
 	if v.Pkg() == nil || v.Pkg().Path() == rootPkg {
 		return v.Name()
 	}
 	return strings.NewReplacer("/", "_", ".", "_").Replace(v.Pkg().Path()) + "_" + v.Name()
 }
+
 func ReferencedPackageGlobalsIR(m *mir.Module) map[*mir.Global]bool {
 	used := map[*mir.Global]bool{}
 	if m != nil {
@@ -266,6 +278,7 @@ func ReferencedPackageGlobalsIR(m *mir.Module) map[*mir.Global]bool {
 	}
 	return used
 }
+
 func FirstUsedAnyGlobalIR(used map[*mir.Global]bool, pkg string, h GlobalPlanHooks) *mir.Global {
 	var cs []*mir.Global
 	for g := range used {
@@ -285,6 +298,7 @@ func FirstUsedAnyGlobalIR(used map[*mir.Global]bool, pkg string, h GlobalPlanHoo
 	}
 	return cs[0]
 }
+
 func SentinelErrorCodeObject(o *types.Var, pkg string) (uint64, bool) {
 	if o == nil || o.Pkg() == nil {
 		return 0, false
@@ -666,6 +680,7 @@ func roGlobalMod(fns []*mir.Func, t *mir.Global, op mir.Op, tok token.Token, m r
 	}
 	return false
 }
+
 func RodataStringMapModifiedIR(fns []*mir.Func, t *mir.Global) bool {
 	return roGlobalMod(fns, t, mir.OpUnOp, token.MUL, roModMap)
 }
@@ -715,12 +730,14 @@ func isSvalNil(v sval) bool {
 	return v.kind == svNil || v.isNil || (v.kind == svPtr && v.bytes == nil && v.slot == nil) ||
 		(v.kind == svStrMap && v.strMap == nil) || (v.kind == svFunc && v.funcExpr == nil && v.mirFunc == nil)
 }
+
 func zeroConst(t types.Type) constant.Value {
 	if mir.IsBool(t) {
 		return constant.MakeBool(false)
 	}
 	return constant.MakeInt64(0)
 }
+
 func zeroSval(t types.Type, sizes types.Sizes) sval {
 	switch {
 	case t == nil:
@@ -2134,7 +2151,7 @@ func computeInitSlice(src *SourcePackage, liveVars map[*types.Var]bool) *initSli
 			})
 		}
 		walk(root, true)
-		return
+		return writes, reads, fc, hasRet
 	}
 	for ch := true; ch; {
 		ch = false
@@ -2884,11 +2901,13 @@ func internRodataStr(img *mir.Image, s string) mir.RodataStringEntry {
 	}
 	return mir.RodataStringEntry{Value: s, Offset: img.InternRodata([]byte(s), 1), Length: int64(len(s))}
 }
+
 func ensureRodata(img *mir.Image) {
 	if len(img.Rodata) == 0 {
 		img.AllocRodata([]byte{0}, 1)
 	}
 }
+
 func staticTableFromStringMap(sm *mir.RodataStringMapInfo, img *mir.Image) []mir.StaticKV {
 	kvs := make([]mir.StaticKV, len(sm.Entries))
 	for i, e := range sm.Entries {

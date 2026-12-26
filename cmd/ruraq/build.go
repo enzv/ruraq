@@ -25,6 +25,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
+
 	"ruraq.dev"
 	compiler "ruraq.dev/internal"
 	"ruraq.dev/internal/loader"

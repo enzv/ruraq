@@ -1104,7 +1104,6 @@ func appendIRCallEdge(builder *ModuleIRBuilder, caller *mir.Func, callsite ssa.I
 	return edge, nil
 }
 
-
 var basicReflectKinds = [...]int64{
 	types.Bool: 1, types.Int: 2, types.Int8: 3, types.Int16: 4, types.Int32: 5, types.Int64: 6,
 	types.Uint: 7, types.Uint8: 8, types.Uint16: 9, types.Uint32: 10, types.Uint64: 11, types.Uintptr: 12,

@@ -21,7 +21,7 @@ const (
 var blockedSignatures string
 
 //ruraq:section freplace/EvaluatePayload
-func EvaluatePayloadHotPatch(protoAndFlags, _ uint32, sig uint32) int32 {
+func EvaluatePayloadHotPatch(protoAndFlags, _, sig uint32) int32 {
 	proto := protoAndFlags & 0xff
 	flags := (protoAndFlags >> 8) & 0xff
 	if proto == unix.IPPROTO_TCP {

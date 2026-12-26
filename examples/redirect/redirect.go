@@ -96,7 +96,7 @@ func FilterIngress(tc *ruraq.TC) ruraq.Verdict {
 		return ruraq.Drop
 	}
 	proto := pkt[ethHeaderLen+9]
-	var allowedProtos = [2]byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP}
+	allowedProtos := [2]byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP}
 	if !slices.Contains(allowedProtos[:], proto) {
 		return ruraq.Pass
 	}

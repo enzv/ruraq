@@ -176,7 +176,7 @@ func InspectL4L7(x *ruraq.XDP) ruraq.Verdict {
 }
 
 //ruraq:section fmod_ret/security_socket_create
-func OverrideSocketCreate(_ int32, sockType int32, _ int32, kern int32) error {
+func OverrideSocketCreate(_, sockType, _, kern int32) error {
 	if kern != 0 {
 		return nil
 	}

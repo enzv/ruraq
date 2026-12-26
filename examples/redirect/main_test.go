@@ -21,7 +21,7 @@ import (
 	"ruraq.dev"
 )
 
-func buildIPv4TCPFrame(dstPort uint16, ipTotalLen uint16, payloadLen int) []byte {
+func buildIPv4TCPFrame(dstPort, ipTotalLen uint16, payloadLen int) []byte {
 	frame := make([]byte, ethHeaderLen+ipv4MinLen+tcpHeaderMinLen+payloadLen)
 	binary.BigEndian.PutUint16(frame[12:14], 0x0800) // IPv4
 	frame[14] = 0x45                                 // IHL 5

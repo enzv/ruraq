@@ -486,7 +486,7 @@ func TestInterpretObjectExtendedStackRegPairAndIterNum(t *testing.T) {
 	iterNext := asm.Instruction{OpCode: kfuncOp, Src: asm.PseudoKfuncCall}.WithReference("bpf_iter_num_next")
 	iterDestroy := asm.Instruction{OpCode: kfuncOp, Src: asm.PseudoKfuncCall}.WithReference("bpf_iter_num_destroy")
 	iterInsns := asm.Instructions{
-		asm.Mov.Imm(asm.R6, 0),            // sum = 0
+		asm.Mov.Imm(asm.R6, 0), // sum = 0
 		asm.Mov.Reg(asm.R1, asm.R10),
 		asm.Add.Imm(asm.R1, -8),
 		asm.Mov.Imm(asm.R2, 1),

@@ -693,7 +693,7 @@ func constantInductionIterations(induction loopInductionPlan) (uint64, bool) {
 	case token.LSS:
 		if induction.start < induction.bound {
 			diff := uint64(induction.bound - induction.start)
-			iterations = (diff - 1)/stepMag + 1
+			iterations = (diff-1)/stepMag + 1
 		}
 	case token.LEQ:
 		if induction.start <= induction.bound {
@@ -703,7 +703,7 @@ func constantInductionIterations(induction loopInductionPlan) (uint64, bool) {
 	case token.GTR:
 		if induction.start > induction.bound {
 			diff := uint64(induction.start - induction.bound)
-			iterations = (diff - 1)/stepMag + 1
+			iterations = (diff-1)/stepMag + 1
 		}
 	case token.GEQ:
 		if induction.start >= induction.bound {

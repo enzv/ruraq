@@ -802,8 +802,12 @@ func TestKernel_Complex_WidthConversions(t *testing.T) {
 	t.Run("Complex64To128", func(t *testing.T) {
 		prog := loadDiffXDP(t, "internal/testdata/complex.go", "Complex64To128")
 		for _, in := range [][2]uint32{
-			{0, 0x80000000}, {1, 2}, {0x007fffff, 0x00800000},
-			{0x3fc00000, 0xc0000000}, {0x7f7fffff, 0xff800000}, {0x7fc00001, 0xff800001},
+			{0, 0x80000000},
+			{1, 2},
+			{0x007fffff, 0x00800000},
+			{0x3fc00000, 0xc0000000},
+			{0x7f7fffff, 0xff800000},
+			{0x7fc00001, 0xff800001},
 		} {
 			pkt := make([]byte, 24)
 			binary.NativeEndian.PutUint32(pkt[16:20], in[0])

@@ -279,7 +279,8 @@ func TestCOREObjectRejectsInvalidRelocation(t *testing.T) {
 			if code == nil {
 				code = asm.Instructions{instruction}
 			}
-			functions := []Function{{Name: "fixture", Section: "xdp", Value: test.base,
+			functions := []Function{{
+				Name: "fixture", Section: "xdp", Value: test.base,
 				Instructions: code, Source: SourceLocation{FileName: "btf_test.go"},
 			}}
 			relocations := []CORERelocation{{Symbol: "fixup", Accessor: test.path, Kind: test.kind, TargetType: test.root}}

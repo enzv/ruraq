@@ -71,12 +71,12 @@ type (
 	CallLayout              = mir.CallLayout
 	boundedRecursiveCall    = mir.BoundedRecursiveCall
 
-	globalLayout             = mir.GlobalLayout
-	rodataSliceInfo          = mir.RodataSliceInfo
-	rodataStructPtrInfo      = mir.RodataStructPtrInfo
+	globalLayout         = mir.GlobalLayout
+	rodataSliceInfo      = mir.RodataSliceInfo
+	rodataStructPtrInfo  = mir.RodataStructPtrInfo
 	rodataStringEntry    = mir.RodataStringEntry
 	rodataStringMapEntry = mir.RodataStringMapEntry
-	rodataStringMapInfo      = mir.RodataStringMapInfo
+	rodataStringMapInfo  = mir.RodataStringMapInfo
 
 	rejectionReason             = mir.RejectionReason
 	contractID                  = int
@@ -87,10 +87,10 @@ type (
 	functionAnalysis            = mir.FunctionAnalysis
 	flowStateIR                 = mir.FlowStateIR
 	integerRange                = mir.IntegerRange
-	pointerFactIR          = mir.PointerFactIR
-	dynamicAppendProofIR   = mir.DynamicAppendProofIR
-	memoryEffects          = mir.MemoryEffects
-	mapResource            = mir.MapResource
+	pointerFactIR               = mir.PointerFactIR
+	dynamicAppendProofIR        = mir.DynamicAppendProofIR
+	memoryEffects               = mir.MemoryEffects
+	mapResource                 = mir.MapResource
 	mapOperationContract        = mir.MapOperationContract
 	persistentResourcePlan      = mir.PersistentResourcePlan
 	stackPushPlan               = mir.StackPushPlan
@@ -351,21 +351,27 @@ func analyzeAndVerifyInstructionsWithInit(insns asm.Instructions, frameUsed int1
 func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
 	return obj.BTFTypeForGo(typ, sourcePackagePath, sizes)
 }
+
 func namedContextType(typ *types.Named, sourcePackagePath string) bool {
 	return obj.NamedContextType(typ, sourcePackagePath)
 }
+
 func insertKernelBTFPath(root *btf.Struct, fieldPath string, leaf btf.Type, rootOffset uint32) error {
 	return obj.InsertKernelBTFPath(root, fieldPath, leaf, rootOffset)
 }
+
 func kernelProjectionFromGoType(typ types.Type, packagePath string, sizes types.Sizes) (*kernelProjection, error) {
 	return obj.KernelProjectionFromGoType(typ, packagePath, sizes)
 }
+
 func kernelProjectionFieldAccessor(projection *kernelProjection, fieldPath string) (string, error) {
 	return obj.KernelProjectionFieldAccessor(projection, fieldPath)
 }
+
 func validateKernelProjectionTypes(relocations []coreRelocation, reference *btf.Spec) error {
 	return obj.ValidateKernelProjectionTypes(relocations, reference)
 }
+
 func uapiContextFieldLayout(fieldPath string) (contextFieldRead, bool) {
 	member, offset, size, ok := obj.UAPIContextFieldLayout(fieldPath)
 	if !ok {
@@ -377,6 +383,7 @@ func sectionSize(section objectDataSection) uint64 { return obj.SectionSize(sect
 func rodataScalarElementSize(typ types.Type) (uint8, bool) {
 	return obj.RodataScalarElementSize(typ)
 }
+
 func serializeRodataScalarArray(elemType types.Type, values []int64, byteOrder binary.ByteOrder) ([]byte, uint8, bool) {
 	return obj.SerializeRodataScalarArray(elemType, values, byteOrder)
 }
@@ -386,45 +393,59 @@ func sameType(l, r types.Type) bool                            { return mir.Same
 func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.ConstantInt64(fn, id) }
 func packetRegion(t types.Type, path string) RegionKind        { return mir.PacketRegion(t, path) }
 func isUnsafeBuiltinCallIR(c *CallCommonIR, n string) bool     { return mir.IsUnsafeBuiltinCall(c, n) }
-func isUnsafeSliceDataCallIR(c *CallCommonIR) bool             { return mir.IsUnsafeSliceDataCall(c) }
-func isUnsafeSliceCallIR(c *CallCommonIR) bool                 { return mir.IsUnsafeSliceCall(c) }
-func isUnsafePointerConversionIR(s, d types.Type) bool         { return mir.IsUnsafePointerConversion(s, d) }
-func isPointerType(typ types.Type) bool                        { return mir.IsPointerType(typ) }
-func isIOReaderAtType(typ types.Type) bool                     { return mir.IsIOReaderAtType(typ) }
-func isBoundMethodThunkIR(fn *FunctionIR) bool                 { return mir.IsBoundMethodThunk(fn) }
+
+func isUnsafeSliceDataCallIR(c *CallCommonIR) bool     { return mir.IsUnsafeSliceDataCall(c) }
+func isUnsafeSliceCallIR(c *CallCommonIR) bool         { return mir.IsUnsafeSliceCall(c) }
+func isUnsafePointerConversionIR(s, d types.Type) bool { return mir.IsUnsafePointerConversion(s, d) }
+func isPointerType(typ types.Type) bool                { return mir.IsPointerType(typ) }
+func isIOReaderAtType(typ types.Type) bool             { return mir.IsIOReaderAtType(typ) }
+func isBoundMethodThunkIR(fn *FunctionIR) bool         { return mir.IsBoundMethodThunk(fn) }
 func supportedStackPointerParameter(typ types.Type) bool {
 	return mir.SupportedStackPointerParameter(typ)
 }
+
 func subprogramUsesIndirectResult(sig *types.Signature) bool {
 	return mir.SubprogramUsesIndirectResult(sig)
 }
+
 func subprogramIndirectResultType(sig *types.Signature) (types.Type, bool) {
 	return mir.SubprogramIndirectResultType(sig)
 }
+
 func layoutSubprogramResults(sig *types.Signature, sizes types.Sizes) (mir.SubprogramResultLayout, error) {
 	return mir.LayoutSubprogramResults(sig, sizes)
 }
+
 func supportedSliceParameterType(typ types.Type) bool { return mir.SupportedSliceParameterType(typ) }
+
 func signatureArgumentType(sig *types.Signature, idx int) types.Type {
 	return mir.SignatureArgumentType(sig, idx)
 }
-func typeSizeof(typ types.Type, sizes types.Sizes) int64        { return mir.TypeSizeof(typ, sizes) }
+
+func typeSizeof(typ types.Type, sizes types.Sizes) int64 { return mir.TypeSizeof(typ, sizes) }
+
 func structOffsets(st *types.Struct, sizes types.Sizes) []int64 { return mir.StructOffsets(st, sizes) }
+
 func rodataStructPtrGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructPtrInfo, bool) {
 	return mir.RodataStructPtrGlobalForValue(fn, val, globals)
 }
+
 func rodataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
 	return mir.RodataSliceGlobalForValue(fn, val, globals)
 }
+
 func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringEntry, bool) {
 	return mir.RodataStringGlobalForValue(fn, val, globals)
 }
+
 func rodataStringSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataStringSliceInfo, bool) {
 	return mir.RodataStringSliceGlobalForValue(fn, val, globals)
 }
+
 func foldedOnceValuePtrAddressForValueIR(fn *FunctionIR, addr *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataMemFieldInfo, bool) {
 	return mir.FoldedOnceValuePtrAddressForValue(fn, addr, globals)
 }
+
 func functionPlanOwnership(plan FunctionPlan) *objectOwnershipFunctionPlan {
 	if plan.Ownership == nil {
 		return nil
@@ -432,6 +453,7 @@ func functionPlanOwnership(plan FunctionPlan) *objectOwnershipFunctionPlan {
 	v, _ := plan.Ownership.(*objectOwnershipFunctionPlan)
 	return v
 }
+
 func functionPlanArena(plan FunctionPlan) *arenaFunctionPlan {
 	if plan.Arena == nil {
 		return nil
@@ -446,6 +468,7 @@ type FunctionAnalysis = mir.FunctionAnalysis
 func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
 	return check.WrapSourceError(fset, pos, err)
 }
+
 func semanticError(fset *token.FileSet, pos token.Pos, reason rejectionReason, message string) error {
 	return check.SemanticError(fset, pos, reason, message)
 }
@@ -453,9 +476,11 @@ func isSyncMutexType(typ types.Type) bool { return check.IsSyncMutexType(typ) }
 func planSourceLoop(loop *ast.ForStmt, info *types.Info, functionBody *ast.BlockStmt) (sourceLoopPlan, bool) {
 	return check.PlanSourceLoop(loop, info, functionBody)
 }
+
 func constantInteger(expression ast.Expr, info *types.Info) (int64, bool) {
 	return check.ConstantInteger(expression, info)
 }
+
 func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
 	var ra *check.RefineAnalysis
 	if analysis != nil {
@@ -469,15 +494,19 @@ func refineFunctionIR(fn *FunctionIR, analysis *functionAnalysis) int {
 	}
 	return check.RefineFunctionIR(fn, ra)
 }
+
 func persistentHandlesIR(p *persistentResourcePlan, i *InstructionIR) bool {
 	return check.PersistentHandlesIR(p, i)
 }
+
 func persistentGlobalForInstructionIR(p *persistentResourcePlan, i *InstructionIR) *GlobalIR {
 	return check.PersistentGlobalForInstructionIR(p, i)
 }
+
 func resolveMapOperationIR(function *ExternalFunc, packagePath string) (mapOperationContract, bool) {
 	return check.ResolveMapOperationIR(function, packagePath)
 }
+
 func mapOperationFunctionIR(call *CallCommonIR) *ExternalFunc {
 	return check.MapOperationFunctionIR(call)
 }
@@ -490,9 +519,11 @@ func isNetConnType(t types.Type) bool      { return check.IsNetConnType(t) }
 func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
 	return check.ResourceGlobalFromValueIR(function, id, seen)
 }
+
 func programArrayElementIR(fn *FunctionIR, id ValueID, packagePath string) (*GlobalIR, ValueID, bool) {
 	return check.ProgramArrayElementIR(fn, id, packagePath)
 }
+
 func validMapRedirectFallbackIR(fn *FunctionIR, id ValueID) bool {
 	return check.ValidMapRedirectFallbackIR(fn, id)
 }
@@ -500,12 +531,15 @@ func UniqueCanonicalMapName(typeID string) string { return check.UniqueCanonical
 func RegisterSlogRingBufMap(resources map[string]mapResource, specs map[string]*ebpf.MapSpec, sizeBytes uint32) error {
 	return check.RegisterSlogRingBufMap(resources, specs, sizeBytes)
 }
+
 func isDynamicObjectIntrinsicIR(callee objectCallee, packagePath string) bool {
 	return check.IsDynamicObjectIntrinsicIR(callee, packagePath)
 }
+
 func validKernelBTFPath(path string, allowEmpty bool) bool {
 	return check.ValidKernelBTFPath(path, allowEmpty)
 }
+
 func channelResolveIR(channels *channelCompilation, fn *FunctionIR, id ValueID) channelResolution {
 	return check.ChannelResolveIR(channels, fn, id)
 }
@@ -513,15 +547,19 @@ func isChannelType(typ types.Type) bool { return check.IsChannelType(typ) }
 func channelResolutionCapacity(resolution channelResolution) uint32 {
 	return check.ChannelResolutionCapacity(resolution)
 }
+
 func channelResolutionElement(resolution channelResolution) (types.Type, int, int) {
 	return check.ChannelResolutionElement(resolution)
 }
+
 func selectionHasBufferedChannel(selection channelSelect) bool {
 	return check.SelectionHasBufferedChannel(selection)
 }
+
 func selectionHasPersistentChannel(selection channelSelect) bool {
 	return check.SelectionHasPersistentChannel(selection)
 }
+
 func resolveAsyncKfuncIDs(kernelTypes *btf.Spec) (asyncKfuncIDs, error) {
 	return check.ResolveAsyncKfuncIDs(kernelTypes)
 }
@@ -529,9 +567,11 @@ func workqueueKfuncMetadata() []*btf.Func { return check.WorkqueueKfuncMetadata(
 func isReadOnlyStringMapGlobalType(typ types.Type) bool {
 	return loader.IsReadOnlyStringMapGlobalType(typ)
 }
+
 func rodataStringMapModifiedIR(functions []*FunctionIR, target *GlobalIR) bool {
 	return loader.RodataStringMapModifiedIR(functions, target)
 }
+
 func isRURAQType(typ types.Type, packagePath, name string) bool {
 	return mir.IsRURAQType(typ, packagePath, name)
 }
@@ -9755,7 +9795,7 @@ func (b *backend) lowerFrameResults(results []ValueID) error {
 	return nil
 }
 
-func (b *backend) lowerFrameCall(site *InstructionIR, callee *FunctionIR, arguments []ValueID, captures []ValueID, resultCall ValueID, resultOverride map[int]types.Type) error {
+func (b *backend) lowerFrameCall(site *InstructionIR, callee *FunctionIR, arguments, captures []ValueID, resultCall ValueID, resultOverride map[int]types.Type) error {
 	frame, ok := b.callFrameIR(site, callee)
 	if !ok || frame.layout.Kind != FrameABI {
 		return FormatError("call has no planned frame ABI")
@@ -10415,15 +10455,19 @@ func IsErrorType(typ types.Type) bool { return isErrorType(typ) }
 func IsNamedPointerType(typ types.Type, packagePath, name string) bool {
 	return isNamedPointerType(typ, packagePath, name)
 }
+
 func IsKernelSocketPointerType(typ types.Type, packagePath string) bool {
 	return isKernelSocketPointerType(typ, packagePath)
 }
+
 func IsCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	return isCompilerIntrinsic(function, packagePath)
 }
+
 func ObjectCalleeFromExternal(fn *ExternalFunc) objectCallee {
 	return objectCalleeFromExternal(fn)
 }
+
 func ResolveTaskIdentityCallIR(function *ExternalFunc) (string, bool) {
 	c, ok := resolveTaskIdentityCallIR(function)
 	return c.name, ok
@@ -10432,38 +10476,48 @@ func ResolveTaskIdentityCallIR(function *ExternalFunc) (string, bool) {
 func ResolveSlogOperationIR(function *ExternalFunc) (any, bool) {
 	return check.ResolveSlogOperationIR(function)
 }
+
 func IsSlogAttrConstructorIR(function *ExternalFunc) bool {
 	return check.IsSlogAttrConstructorIR(function)
 }
+
 func SlogConstantStringIR(value *ValueIR) (string, bool) { return check.SlogConstantStringIR(value) }
 
 func ResolveNetipOperationCodeIR(function *ExternalFunc) (check.NetipOp, bool) {
 	return check.ResolveNetipOperationIR(function)
 }
+
 func ParseNetipConstantIR(instruction *InstructionIR) (any, error) {
 	return check.ParseNetipConstantIR(instruction)
 }
+
 func NetipInitializer(global *GlobalIR, module *ModuleIR) (any, error) {
 	return netipInitializer(global, module)
 }
+
 func ResolveTimeStdlibOperationCodeIR(function *ExternalFunc) (check.TimeStdlibOperation, bool) {
 	return check.ResolveTimeStdlibOperationIR(function)
 }
+
 func ResolveMathRandV2OperationIR(function *ExternalFunc) (string, bool, bool) {
 	op, ok := check.ResolveMathRandV2OperationIR(function)
 	return op.Name, op.Bounded, ok
 }
+
 func ResolveRuntimeLeafOpIR(ext *ExternalFunc) bool {
 	_, ok := check.ResolveRuntimeLeafOpIR(ext)
 	return ok
 }
+
 func ValidateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
 	return check.ValidateStringSequenceCallIR(call, analysis)
 }
+
 func ResolveByteAlgLeafIR(function *ExternalFunc) bool {
 	_, ok := check.ResolveByteAlgLeafIR(function)
 	return ok
 }
+
 func ResolveFloatBitsOperation(object *types.Func) bool {
 	_, ok := resolveFloatBitsOperation(object)
 	return ok
@@ -10493,15 +10547,19 @@ func IsScalar(typ types.Type) bool                     { return isScalar(typ) }
 func StaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (mir.StaticSliceLayout, bool) {
 	return check.StaticSliceLayoutOfIR(function, value, visiting)
 }
+
 func CanKeepNonEscapingAllocationOnStackIR(allocation *InstructionIR, analysis *functionAnalysis) bool {
 	return canKeepNonEscapingAllocationOnStackIR(allocation, analysis)
 }
+
 func IsArenaAddressSpaceCast(instruction asm.Instruction) bool {
 	return isArenaAddressSpaceCast(instruction)
 }
+
 func ArenaAddressSpaceCast(register asm.Register) asm.Instruction {
 	return arenaAddressSpaceCast(register)
 }
+
 func AsyncCompareAndSwapInstruction(dst, src asm.Register, size asm.Size, offset int16) asm.Instruction {
 	return asyncCompareAndSwapInstruction(dst, src, size, offset)
 }
@@ -10535,6 +10593,7 @@ func HasControlFlowCycleIR(blocks []*BlockIR) bool { return hasControlFlowCycleI
 func TupleResultsHaveSameBlockExtractsIR(fn *FunctionIR, instruction *InstructionIR) bool {
 	return tupleResultsHaveSameBlockExtractsIR(fn, instruction)
 }
+
 func NormalizeIntegerConstant(value int64, typ types.Type) int64 {
 	return normalizeIntegerConstant(value, typ)
 }
@@ -10556,17 +10615,21 @@ func PacketLayoutForContract(contract programContract) PacketContextLayout {
 		DataSize: l.dataSize, HasDirectData: l.hasDirectData,
 	}
 }
+
 func AllocateAlignedForTest(plan FunctionPlan, size, align int) (int16, int, error) {
 	b := &backend{functionPlan: plan}
 	off, err := b.allocateAligned(size, align)
 	return off, b.frame.bytes(), err
 }
+
 func PacketDataCallIR(call *CallCommonIR, packagePath string) bool {
 	return check.PacketDataCallIR(call, packagePath)
 }
+
 func PacketGuardForFunctionIR(branch *InstructionIR, function *FunctionIR, views map[ValueID]PacketView) (PacketGuard, bool) {
 	return check.PacketGuardForFunctionIR(branch, function, views)
 }
+
 func MemoryCopyValueRegister(source, destination asm.Register) (asm.Register, bool) {
 	return memoryCopyValueRegister(source, destination)
 }
@@ -10577,6 +10640,7 @@ func ValidateKernelOperationContractForTest(symbol, memoryEffect, abiVariant str
 		requiresGPL: requiresGPL, returnsVoid: returnsVoid, flags: flags, ownership: ownership,
 	})
 }
+
 func ValidateKernelHelperLicense(insns asm.Instructions, relocs []coreRelocation, license string) error {
 	return validateKernelHelperLicense(insns, relocs, license)
 }
@@ -10586,18 +10650,22 @@ func ResolveSlogLogAttrsIR(function *ExternalFunc) bool {
 	op, ok := check.ResolveSlogOperationIR(function)
 	return ok && op.LogAttrs
 }
+
 func ResolveMathRandV2DetailsIR(function *ExternalFunc) (name string, bounded, signed, ok bool) {
 	op, ok := check.ResolveMathRandV2OperationIR(function)
 	return op.Name, op.Bounded, op.Signed, ok
 }
+
 func PlanExplicitPanicRecoveryDetailsIR(function *FunctionIR, blocks []*BlockIR) (panicInst, recoverInst *InstructionIR, defers []*InstructionIR, hasResult, ok bool) {
 	p, ok := check.PlanExplicitPanicRecoveryIR(function, blocks)
 	return p.Panic, p.Recover, p.Defers, p.Result != nil, ok
 }
+
 func PlanClosedChannelSendRecoveryDetailsIR(function *FunctionIR, blocks []*BlockIR, send *InstructionIR) (sendInst, recoverInst *InstructionIR, defers []*InstructionIR, ok bool) {
 	p, ok := check.PlanClosedChannelSendRecoveryIR(function, blocks, send)
 	return p.Send, p.Recover, p.Defers, ok
 }
+
 func PlanRepeatedDeferArgsIR(function *FunctionIR, info *types.Info, blocks []*BlockIR, sizes types.Sizes, packagePath string) map[*InstructionIR]struct {
 	MaxCalls      int
 	Arguments     []ValueID
@@ -10632,7 +10700,8 @@ func NewGoMapCompilationWithStackBytes(stackBytes map[*FunctionIR]uint64) *GoMap
 func PlanSlogCallSiteIR(instruction *InstructionIR, operation any, analysis *functionAnalysis) (SlogSite, []struct {
 	ValueID  ValueID
 	Function *FunctionIR
-}, error) {
+}, error,
+) {
 	op, _ := operation.(slogOperation)
 	planned, err := check.PlanSlogCallIR(instruction, op, analysis)
 	if err != nil {
