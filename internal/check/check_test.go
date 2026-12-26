@@ -20,6 +20,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/txtar"
 
+	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -1449,5 +1450,284 @@ func TestFlowAnalysis4000InstructionsPerformance(t *testing.T) {
 	// StateBeforeIR[allocInst] must NOT contain allocID's pointer fact (allocated after).
 	if _, ok := analysis.PointerAtIR(fn.Value(allocID), allocInst); ok {
 		t.Fatalf("PointerAtIR(alloc, allocInst) = true, want false (COW leaked future write)")
+	}
+}
+
+func TestDecomposeMIRSROAStructAndArray(t *testing.T) {
+	int64T := types.Typ[types.Int64]
+	boolT := types.Typ[types.Bool]
+	pairT := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "a", int64T, false),
+		types.NewField(token.NoPos, nil, "b", int64T, false),
+	}, nil)
+
+	// 1. Multi-block diamond CFG with local struct OpAlloc promoted to SSA + OpPhi.
+	fn := &mir.Func{Name: "sroaStruct", Values: []*mir.Value{{ID: mir.NoValue}}}
+	entry := &mir.Block{Index: 0, Function: fn}
+	thenBlk := &mir.Block{Index: 1, Function: fn}
+	elseBlk := &mir.Block{Index: 2, Function: fn}
+	joinBlk := &mir.Block{Index: 3, Function: fn}
+	fn.Blocks = []*mir.Block{entry, thenBlk, elseBlk, joinBlk}
+	entry.Successors = []*mir.Block{thenBlk, elseBlk}
+	thenBlk.Predecessors = []*mir.Block{entry}
+	thenBlk.Successors = []*mir.Block{joinBlk}
+	elseBlk.Predecessors = []*mir.Block{entry}
+	elseBlk.Successors = []*mir.Block{joinBlk}
+	joinBlk.Predecessors = []*mir.Block{thenBlk, elseBlk}
+
+	condID := mir.ValueID(len(fn.Values))
+	fn.Values = append(fn.Values, &mir.Value{ID: condID, Kind: mir.ValParam, Type: boolT, Function: fn})
+	fn.Params = []mir.ValueID{condID}
+
+	c10 := fn.NewConst(constant.MakeInt64(10), int64T)
+	c20 := fn.NewConst(constant.MakeInt64(20), int64T)
+	c30 := fn.NewConst(constant.MakeInt64(30), int64T)
+	c40 := fn.NewConst(constant.MakeInt64(40), int64T)
+
+	addInst := func(blk *mir.Block, inst *mir.Inst) mir.ValueID {
+		inst.Block = blk
+		if inst.Type != nil {
+			inst.ID = mir.ValueID(len(fn.Values))
+			fn.Values = append(fn.Values, &mir.Value{ID: inst.ID, Kind: mir.ValInstr, Type: inst.Type, Function: fn, Def: inst})
+		}
+		blk.Instructions = append(blk.Instructions, inst)
+		return inst.ID
+	}
+
+	allocID := addInst(entry, &mir.Inst{Operation: mir.OpAlloc, Type: types.NewPointer(pairT)})
+	addInst(entry, &mir.Inst{Operation: mir.OpIf, Args: []mir.ValueID{condID}, Targets: []*mir.Block{thenBlk, elseBlk}})
+
+	faThen := addInst(thenBlk, &mir.Inst{Operation: mir.OpFieldAddr, FieldIdx: 0, Args: []mir.ValueID{allocID}, Type: types.NewPointer(int64T)})
+	addInst(thenBlk, &mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{faThen, c10}})
+	fbThen := addInst(thenBlk, &mir.Inst{Operation: mir.OpFieldAddr, FieldIdx: 1, Args: []mir.ValueID{allocID}, Type: types.NewPointer(int64T)})
+	addInst(thenBlk, &mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{fbThen, c20}})
+	addInst(thenBlk, &mir.Inst{Operation: mir.OpJump, Targets: []*mir.Block{joinBlk}})
+
+	faElse := addInst(elseBlk, &mir.Inst{Operation: mir.OpFieldAddr, FieldIdx: 0, Args: []mir.ValueID{allocID}, Type: types.NewPointer(int64T)})
+	addInst(elseBlk, &mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{faElse, c30}})
+	fbElse := addInst(elseBlk, &mir.Inst{Operation: mir.OpFieldAddr, FieldIdx: 1, Args: []mir.ValueID{allocID}, Type: types.NewPointer(int64T)})
+	addInst(elseBlk, &mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{fbElse, c40}})
+	addInst(elseBlk, &mir.Inst{Operation: mir.OpJump, Targets: []*mir.Block{joinBlk}})
+
+	faJoin := addInst(joinBlk, &mir.Inst{Operation: mir.OpFieldAddr, FieldIdx: 0, Args: []mir.ValueID{allocID}, Type: types.NewPointer(int64T)})
+	ldA := addInst(joinBlk, &mir.Inst{Operation: mir.OpUnOp, Token: token.MUL, Args: []mir.ValueID{faJoin}, Type: int64T})
+	fbJoin := addInst(joinBlk, &mir.Inst{Operation: mir.OpFieldAddr, FieldIdx: 1, Args: []mir.ValueID{allocID}, Type: types.NewPointer(int64T)})
+	ldB := addInst(joinBlk, &mir.Inst{Operation: mir.OpUnOp, Token: token.MUL, Args: []mir.ValueID{fbJoin}, Type: int64T})
+	sumID := addInst(joinBlk, &mir.Inst{Operation: mir.OpBinOp, Token: token.ADD, Args: []mir.ValueID{ldA, ldB}, Type: int64T})
+	addInst(joinBlk, &mir.Inst{Operation: mir.OpReturn, Args: []mir.ValueID{sumID}})
+
+	if n := DecomposeMIR(fn); n == 0 {
+		t.Fatalf("DecomposeMIR(sroaStruct) = 0, want > 0")
+	}
+	phiCount := 0
+	for _, blk := range fn.Blocks {
+		for _, inst := range blk.Instructions {
+			switch inst.Operation {
+			case mir.OpAlloc, mir.OpFieldAddr, mir.OpStore:
+				t.Fatalf("unexpected remaining %v after DecomposeMIR", inst.Operation)
+			case mir.OpPhi:
+				phiCount++
+			}
+		}
+	}
+	if phiCount != 2 {
+		t.Fatalf("phiCount = %d, want 2 (one per struct field)", phiCount)
+	}
+
+	// 2. Small array [2]int64 with constant indices promoted, plus decomposeBuiltin len("hello") -> 5.
+	arrT := types.NewArray(int64T, 2)
+	fn2 := &mir.Func{Name: "sroaArray", Values: []*mir.Value{{ID: mir.NoValue}}}
+	b0 := &mir.Block{Index: 0, Function: fn2}
+	fn2.Blocks = []*mir.Block{b0}
+	add2 := func(inst *mir.Inst) mir.ValueID {
+		inst.Block = b0
+		if inst.Type != nil {
+			inst.ID = mir.ValueID(len(fn2.Values))
+			fn2.Values = append(fn2.Values, &mir.Value{ID: inst.ID, Kind: mir.ValInstr, Type: inst.Type, Function: fn2, Def: inst})
+		}
+		b0.Instructions = append(b0.Instructions, inst)
+		return inst.ID
+	}
+	i0 := fn2.NewConst(constant.MakeInt64(0), int64T)
+	i1 := fn2.NewConst(constant.MakeInt64(1), int64T)
+	v7 := fn2.NewConst(constant.MakeInt64(7), int64T)
+	helloC := fn2.NewConst(constant.MakeString("hello"), types.Typ[types.String])
+
+	arrAlloc := add2(&mir.Inst{Operation: mir.OpAlloc, Type: types.NewPointer(arrT)})
+	idx0 := add2(&mir.Inst{Operation: mir.OpIndexAddr, Args: []mir.ValueID{arrAlloc, i0}, Type: types.NewPointer(int64T)})
+	add2(&mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{idx0, v7}})
+	idx1 := add2(&mir.Inst{Operation: mir.OpIndexAddr, Args: []mir.ValueID{arrAlloc, i1}, Type: types.NewPointer(int64T)})
+	ld0 := add2(&mir.Inst{Operation: mir.OpUnOp, Token: token.MUL, Args: []mir.ValueID{idx0}, Type: int64T})
+	ld1 := add2(&mir.Inst{Operation: mir.OpUnOp, Token: token.MUL, Args: []mir.ValueID{idx1}, Type: int64T})
+	lenHello := add2(&mir.Inst{Operation: mir.OpCall, Type: int64T, Call: &mir.CallCommon{Builtin: "len", Args: []mir.ValueID{helloC}}})
+	addA := add2(&mir.Inst{Operation: mir.OpBinOp, Token: token.ADD, Args: []mir.ValueID{ld0, ld1}, Type: int64T})
+	addB := add2(&mir.Inst{Operation: mir.OpBinOp, Token: token.ADD, Args: []mir.ValueID{addA, lenHello}, Type: int64T})
+	retInst := &mir.Inst{Operation: mir.OpReturn, Args: []mir.ValueID{addB}}
+	add2(retInst)
+
+	if n := DecomposeMIR(fn2); n == 0 {
+		t.Fatalf("DecomposeMIR(sroaArray) = 0, want > 0")
+	}
+	for _, inst := range b0.Instructions {
+		if inst.Operation == mir.OpAlloc || inst.Operation == mir.OpIndexAddr || inst.Operation == mir.OpStore || inst.Operation == mir.OpCall {
+			t.Fatalf("unexpected remaining %v after DecomposeMIR(sroaArray)", inst.Operation)
+		}
+	}
+	addBInst := fn2.Value(addB).Def
+	if c, ok := constantInt64IR(fn2, addBInst.Args[1]); !ok || c != 5 {
+		t.Fatalf("len(hello) folded to (%d, %v), want (5, true)", c, ok)
+	}
+}
+
+func TestInlineStackBudgetRespectsTargetMaxStackBytes(t *testing.T) {
+	sizes := types.SizesFor("gc", "amd64")
+	arrT := types.NewArray(types.Typ[types.Byte], 240)
+	makeFn := func(name string) *mir.Func {
+		fn := &mir.Func{Name: name, PkgPath: "example.com/p", Values: []*mir.Value{{ID: mir.NoValue}}}
+		blk := &mir.Block{Index: 0, Function: fn}
+		fn.Blocks = []*mir.Block{blk}
+		allocID := mir.ValueID(len(fn.Values))
+		inst := &mir.Inst{ID: allocID, Block: blk, Operation: mir.OpAlloc, Type: types.NewPointer(arrT)}
+		fn.Values = append(fn.Values, &mir.Value{ID: allocID, Kind: mir.ValInstr, Type: inst.Type, Function: fn, Def: inst})
+		blk.Instructions = []*mir.Inst{inst, {Block: blk, Operation: mir.OpReturn}}
+		return fn
+	}
+	caller := makeFn("caller")
+	callee := makeFn("callee")
+	mod := &mir.Module{Entry: caller, Functions: []*mir.Func{caller, callee}}
+	call := &mir.Inst{Operation: mir.OpCall, Call: &mir.CallCommon{StaticCallee: callee}}
+
+	// Combined stack is > 512 bytes, so default 512B target rejects inlining.
+	if canInlineCalleeIR(mod, caller, callee, call, 1, false, sizes, InlineHooks{}) {
+		t.Fatalf("canInlineCalleeIR(default 512B) = true, want false")
+	}
+	// Linux 7.4 extended 2048B stack target allows inlining.
+	t74 := &isa.Target{MaxStackBytes: isa.MaxExtendedStackBytes}
+	if !canInlineCalleeIR(mod, caller, callee, call, 1, false, sizes, InlineHooks{Target: t74}) {
+		t.Fatalf("canInlineCalleeIR(2048B target) = false, want true")
+	}
+}
+
+func TestPopulateFlowFactsBeforePktDominance(t *testing.T) {
+	boolT := types.Typ[types.Bool]
+	fn := &mir.Func{Name: "pktDom", Values: []*mir.Value{{ID: mir.NoValue}}}
+	entry := &mir.Block{Index: 0, Function: fn}
+	thenBlk := &mir.Block{Index: 1, Function: fn}
+	innerBlk := &mir.Block{Index: 2, Function: fn}
+	elseBlk := &mir.Block{Index: 3, Function: fn}
+	joinBlk := &mir.Block{Index: 4, Function: fn}
+	fn.Blocks = []*mir.Block{entry, thenBlk, innerBlk, elseBlk, joinBlk}
+	entry.Successors = []*mir.Block{thenBlk, elseBlk}
+	thenBlk.Predecessors = []*mir.Block{entry}
+	thenBlk.Successors = []*mir.Block{innerBlk, joinBlk}
+	innerBlk.Predecessors = []*mir.Block{thenBlk}
+	innerBlk.Successors = []*mir.Block{joinBlk}
+	elseBlk.Predecessors = []*mir.Block{entry}
+	elseBlk.Successors = []*mir.Block{joinBlk}
+	joinBlk.Predecessors = []*mir.Block{thenBlk, innerBlk, elseBlk}
+
+	condID := mir.ValueID(len(fn.Values))
+	fn.Values = append(fn.Values, &mir.Value{ID: condID, Kind: mir.ValParam, Type: boolT, Function: fn})
+	fn.Params = []mir.ValueID{condID}
+
+	br1 := &mir.Inst{Block: entry, Operation: mir.OpIf, Args: []mir.ValueID{condID}, Targets: []*mir.Block{thenBlk, elseBlk}}
+	entry.Instructions = []*mir.Inst{br1}
+
+	br2 := &mir.Inst{Block: thenBlk, Operation: mir.OpIf, Args: []mir.ValueID{condID}, Targets: []*mir.Block{innerBlk, joinBlk}}
+	thenBlk.Instructions = []*mir.Inst{br2}
+
+	innerJump := &mir.Inst{Block: innerBlk, Operation: mir.OpJump, Targets: []*mir.Block{joinBlk}}
+	innerBlk.Instructions = []*mir.Inst{innerJump}
+
+	elseJump := &mir.Inst{Block: elseBlk, Operation: mir.OpJump, Targets: []*mir.Block{joinBlk}}
+	elseBlk.Instructions = []*mir.Inst{elseJump}
+
+	joinRet := &mir.Inst{Block: joinBlk, Operation: mir.OpReturn}
+	joinBlk.Instructions = []*mir.Inst{joinRet}
+
+	plan := &mir.FunctionPlan{Function: fn, Facts: mir.NewFacts(fn)}
+	analysis := &functionAnalysis{
+		IrFunction: fn,
+		PacketGuardsIR: map[*mir.Inst]PacketGuard{
+			br1: {Root: condID, Size: 14, Success: 0},
+			br2: {Root: condID, Size: 34, Success: 0},
+		},
+	}
+	PopulateFlowFacts(plan, analysis, nil)
+
+	if got := plan.Facts.BeforePkt[br1.Index]; got != 0 {
+		t.Fatalf("BeforePkt[entry] = %d, want 0", got)
+	}
+	if got := plan.Facts.BeforePkt[br2.Index]; got != 14 {
+		t.Fatalf("BeforePkt[thenBlk] = %d, want 14", got)
+	}
+	if got := plan.Facts.BeforePkt[innerJump.Index]; got != 34 {
+		t.Fatalf("BeforePkt[innerBlk] = %d, want 34", got)
+	}
+	if got := plan.Facts.BeforePkt[elseJump.Index]; got != 0 {
+		t.Fatalf("BeforePkt[elseBlk] = %d, want 0", got)
+	}
+	if got := plan.Facts.BeforePkt[joinRet.Index]; got != 0 {
+		t.Fatalf("BeforePkt[joinBlk] = %d, want 0 (unvalidated else path joins)", got)
+	}
+}
+
+func TestPopulateFlowFactsStringCopyElidable(t *testing.T) {
+	byteT := types.Typ[types.Byte]
+	byteSliceT := types.NewSlice(byteT)
+	int64T := types.Typ[types.Int64]
+	strT := types.Typ[types.String]
+
+	buildCase := func(mutateBetween, mutateAfterUse bool) (*mir.Func, mir.ValueID) {
+		fn := &mir.Func{Name: "strCopy", Values: []*mir.Value{{ID: mir.NoValue}}}
+		blk := &mir.Block{Index: 0, Function: fn}
+		fn.Blocks = []*mir.Block{blk}
+		add := func(inst *mir.Inst) mir.ValueID {
+			inst.Block = blk
+			if inst.Type != nil {
+				inst.ID = mir.ValueID(len(fn.Values))
+				fn.Values = append(fn.Values, &mir.Value{ID: inst.ID, Kind: mir.ValInstr, Type: inst.Type, Function: fn, Def: inst})
+			}
+			blk.Instructions = append(blk.Instructions, inst)
+			return inst.ID
+		}
+		c0 := fn.NewConst(constant.MakeInt64(0), int64T)
+		c4 := fn.NewConst(constant.MakeInt64(4), int64T)
+		cA := fn.NewConst(constant.MakeInt64('a'), byteT)
+		cB := fn.NewConst(constant.MakeInt64('b'), byteT)
+
+		buf := add(&mir.Inst{Operation: mir.OpMakeSlice, Args: []mir.ValueID{c4, c4}, Type: byteSliceT})
+		idx0 := add(&mir.Inst{Operation: mir.OpIndexAddr, Args: []mir.ValueID{buf, c0}, Type: types.NewPointer(byteT)})
+		add(&mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{idx0, cA}})
+		strID := add(&mir.Inst{Operation: mir.OpConvert, Args: []mir.ValueID{buf}, Type: strT})
+		if mutateBetween {
+			add(&mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{idx0, cB}})
+		}
+		lenID := add(&mir.Inst{Operation: mir.OpCall, Type: int64T, Call: &mir.CallCommon{Builtin: "len", Args: []mir.ValueID{strID}}})
+		if mutateAfterUse {
+			add(&mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{idx0, cB}})
+		}
+		add(&mir.Inst{Operation: mir.OpReturn, Args: []mir.ValueID{lenID}})
+		return fn, strID
+	}
+
+	run := func(mutateBetween, mutateAfterUse bool) bool {
+		fn, strID := buildCase(mutateBetween, mutateAfterUse)
+		plan := &mir.FunctionPlan{Function: fn, Facts: mir.NewFacts(fn)}
+		// Mark buf (OpMakeSlice) as non-escaping local backing.
+		bufID := fn.Blocks[0].Instructions[0].ID
+		plan.Facts.NonEscaping[bufID] = true
+		PopulateFlowFacts(plan, nil, nil)
+		return plan.Facts.StringCopyElidable[strID]
+	}
+
+	if !run(false, false) {
+		t.Fatalf("immutable []byte: StringCopyElidable = false, want true")
+	}
+	if run(true, false) {
+		t.Fatalf("mutated []byte while string live: StringCopyElidable = true, want false")
+	}
+	if !run(false, true) {
+		t.Fatalf("mutated []byte after last string use: StringCopyElidable = false, want true")
 	}
 }

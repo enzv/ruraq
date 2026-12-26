@@ -472,6 +472,494 @@ type RefineAnalysis struct {
 type InlineHooks struct {
 	IsMemoryType                      func(typ types.Type) bool
 	IsReadOnlyStructPointerGlobalType func(typ types.Type) bool
+	Target                            *isa.Target
+}
+
+// DecomposeMIR promotes non-escaping local struct and small array allocations
+// into SSA scalar values (decomposeUser) and simplifies redundant builtin
+// len/cap/slice/interface projections into direct SSA scalars (decomposeBuiltin).
+func DecomposeMIR(fn *mir.Func) int {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return 0
+	}
+	mir.RebuildValueUsers(fn)
+	changed := decomposeUser(fn, nil, nil)
+	changed += decomposeBuiltin(fn)
+	return changed
+}
+
+type sroaLeaf struct {
+	typ types.Type
+}
+
+func flattenAggregateLeaves(typ types.Type, sizes types.Sizes, out *[]sroaLeaf) bool {
+	if typ == nil || len(*out) > 8 {
+		return false
+	}
+	if isScalar(typ) {
+		*out = append(*out, sroaLeaf{typ: typ})
+		return len(*out) <= 8
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Struct:
+		for i := range u.NumFields() {
+			ft := u.Field(i).Type()
+			if sizes.Sizeof(ft) <= 0 || !flattenAggregateLeaves(ft, sizes, out) {
+				return false
+			}
+		}
+		return len(*out) > 0 && len(*out) <= 8
+	case *types.Array:
+		if u.Len() <= 0 || u.Len() > 8 || sizes.Sizeof(u.Elem()) <= 0 {
+			return false
+		}
+		for range u.Len() {
+			if !flattenAggregateLeaves(u.Elem(), sizes, out) {
+				return false
+			}
+		}
+		return len(*out) <= 8
+	default:
+		return false
+	}
+}
+
+func sroaZeroConst(typ types.Type) constant.Value {
+	if isBool(typ) {
+		return constant.MakeBool(false)
+	}
+	if isFloat(typ) {
+		return constant.MakeFloat64(0)
+	}
+	return constant.MakeInt64(0)
+}
+
+func eraseRemovedInsts(fn *mir.Func, removed map[*mir.Inst]bool) {
+	for _, blk := range fn.Blocks {
+		kept := blk.Instructions[:0]
+		for _, inst := range blk.Instructions {
+			if removed[inst] {
+				if inst.ID != mir.NoValue {
+					if v := fn.Value(inst.ID); v != nil {
+						v.Kind = mir.ValConst
+						v.Const = nil
+						v.Def = nil
+						v.Users = nil
+					}
+				}
+				continue
+			}
+			kept = append(kept, inst)
+		}
+		blk.Instructions = kept
+	}
+	mir.RebuildValueUsers(fn)
+}
+
+func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
+	sizes := types.SizesFor("gc", "amd64")
+	if dt == nil && len(fn.Blocks) > 1 {
+		dt = buildDomTree(fn)
+		if dt == nil || len(dt.rpo) == 0 {
+			return 0
+		}
+	}
+	type addrRange struct {
+		lo, cnt int
+		typ     types.Type
+	}
+	type candidate struct {
+		alloc       *mir.Inst
+		leaves      []sroaLeaf
+		addrInsts   map[*mir.Inst]bool
+		leafStores  []map[*mir.Inst]bool
+		leafLoads   []map[*mir.Inst]bool
+		storeBlocks []map[int]bool
+	}
+	var cands []candidate
+	for _, blk := range fn.Blocks {
+		for _, inst := range blk.Instructions {
+			if inst.Operation != mir.OpAlloc || inst.Heap || inst.ID == mir.NoValue {
+				continue
+			}
+			if analysis != nil && analysis.OmittedRangeInstrs[inst] {
+				continue
+			}
+			val := fn.Value(inst.ID)
+			if val == nil || val.Type == nil || len(val.Users) == 0 {
+				continue
+			}
+			ptr, ok := types.Unalias(val.Type).Underlying().(*types.Pointer)
+			if !ok {
+				continue
+			}
+			if !isScalar(ptr.Elem()) {
+				switch types.Unalias(ptr.Elem()).Underlying().(type) {
+				case *types.Struct, *types.Array:
+				default:
+					continue
+				}
+				if sz := sizes.Sizeof(ptr.Elem()); sz <= 0 || sz > 64 {
+					continue
+				}
+			}
+			var leaves []sroaLeaf
+			if !flattenAggregateLeaves(ptr.Elem(), sizes, &leaves) || len(leaves) == 0 || len(leaves) > 8 {
+				continue
+			}
+			cand := candidate{
+				alloc:       inst,
+				leaves:      leaves,
+				addrInsts:   make(map[*mir.Inst]bool),
+				leafStores:  make([]map[*mir.Inst]bool, len(leaves)),
+				leafLoads:   make([]map[*mir.Inst]bool, len(leaves)),
+				storeBlocks: make([]map[int]bool, len(leaves)),
+			}
+			for i := range leaves {
+				cand.leafStores[i] = make(map[*mir.Inst]bool)
+				cand.leafLoads[i] = make(map[*mir.Inst]bool)
+				cand.storeBlocks[i] = make(map[int]bool)
+			}
+			queue := []struct {
+				id mir.ValueID
+				ar addrRange
+			}{{id: inst.ID, ar: addrRange{lo: 0, cnt: len(leaves), typ: ptr.Elem()}}}
+			eligible := true
+			for len(queue) > 0 && eligible {
+				cur := queue[0]
+				queue = queue[1:]
+				cv := fn.Value(cur.id)
+				if cv == nil {
+					eligible = false
+					break
+				}
+				for _, u := range cv.Users {
+					if u.Block == nil {
+						eligible = false
+						break
+					}
+					bIdx := 0
+					if dt != nil {
+						var ok bool
+						bIdx, ok = dt.blockIdx[u.Block]
+						if !ok || dt.rpoPos[bIdx] < 0 {
+							eligible = false
+							break
+						}
+					}
+					switch u.Operation {
+					case mir.OpFieldAddr:
+						if len(u.Args) != 1 || u.Args[0] != cur.id || u.ID == mir.NoValue {
+							eligible = false
+							break
+						}
+						st, ok := types.Unalias(cur.ar.typ).Underlying().(*types.Struct)
+						if !ok || u.FieldIdx < 0 || u.FieldIdx >= st.NumFields() {
+							eligible = false
+							break
+						}
+						subLo := cur.ar.lo
+						for f := range u.FieldIdx {
+							var tmp []sroaLeaf
+							flattenAggregateLeaves(st.Field(f).Type(), sizes, &tmp)
+							subLo += len(tmp)
+						}
+						var fLeaves []sroaLeaf
+						flattenAggregateLeaves(st.Field(u.FieldIdx).Type(), sizes, &fLeaves)
+						cand.addrInsts[u] = true
+						queue = append(queue, struct {
+							id mir.ValueID
+							ar addrRange
+						}{id: u.ID, ar: addrRange{lo: subLo, cnt: len(fLeaves), typ: st.Field(u.FieldIdx).Type()}})
+					case mir.OpIndexAddr:
+						if len(u.Args) != 2 || u.Args[0] != cur.id || u.ID == mir.NoValue {
+							eligible = false
+							break
+						}
+						arr, ok := types.Unalias(cur.ar.typ).Underlying().(*types.Array)
+						if !ok {
+							eligible = false
+							break
+						}
+						idx, ok := constantInt64IR(fn, u.Args[1])
+						if !ok || idx < 0 || idx >= arr.Len() {
+							eligible = false
+							break
+						}
+						elemCnt := cur.ar.cnt / int(arr.Len())
+						subLo := cur.ar.lo + int(idx)*elemCnt
+						cand.addrInsts[u] = true
+						queue = append(queue, struct {
+							id mir.ValueID
+							ar addrRange
+						}{id: u.ID, ar: addrRange{lo: subLo, cnt: elemCnt, typ: arr.Elem()}})
+					case mir.OpStore:
+						if len(u.Args) != 2 || u.Args[0] != cur.id || u.Args[1] == cur.id || cur.ar.cnt != 1 {
+							eligible = false
+							break
+						}
+						sv := fn.Value(u.Args[1])
+						if sv == nil || sv.Type == nil || !types.Identical(types.Unalias(sv.Type), types.Unalias(leaves[cur.ar.lo].typ)) {
+							eligible = false
+							break
+						}
+						cand.leafStores[cur.ar.lo][u] = true
+						cand.storeBlocks[cur.ar.lo][bIdx] = true
+					case mir.OpUnOp:
+						if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != cur.id || u.ID == mir.NoValue || cur.ar.cnt != 1 {
+							eligible = false
+							break
+						}
+						uv := fn.Value(u.ID)
+						if uv == nil || uv.Type == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(leaves[cur.ar.lo].typ)) {
+							eligible = false
+							break
+						}
+						cand.leafLoads[cur.ar.lo][u] = true
+					default:
+						eligible = false
+					}
+					if !eligible {
+						break
+					}
+				}
+			}
+			if eligible {
+				cands = append(cands, cand)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return 0
+	}
+	removed := make(map[*mir.Inst]bool)
+	changed := 0
+	for _, cand := range cands {
+		for k, leaf := range cand.leaves {
+			if len(cand.leafStores[k]) == 0 && len(cand.leafLoads[k]) == 0 {
+				continue
+			}
+			zeroID := fn.NewConst(sroaZeroConst(leaf.typ), leaf.typ)
+			if dt == nil {
+				cur := zeroID
+				for _, inst := range fn.Blocks[0].Instructions {
+					if cand.leafStores[k][inst] {
+						cur = inst.Args[1]
+						removed[inst] = true
+						changed++
+					} else if cand.leafLoads[k][inst] {
+						mir.ReplaceValueUses(fn, inst.ID, cur)
+						removed[inst] = true
+						changed++
+					}
+				}
+				continue
+			}
+			hasPhi := make(map[int]*mir.Inst)
+			inWork := make(map[int]bool)
+			var work []int
+			for b := range cand.storeBlocks[k] {
+				inWork[b] = true
+				work = append(work, b)
+			}
+			for len(work) > 0 {
+				b := work[len(work)-1]
+				work = work[:len(work)-1]
+				for _, f := range dt.df[b] {
+					if hasPhi[f] != nil {
+						continue
+					}
+					fBlk := fn.Blocks[f]
+					phiID := mir.ValueID(len(fn.Values))
+					edges := make([]mir.PhiEdge, len(fBlk.Predecessors))
+					for i, p := range fBlk.Predecessors {
+						edges[i] = mir.PhiEdge{Pred: p, Value: zeroID}
+					}
+					phi := &mir.Inst{
+						ID:        phiID,
+						Operation: mir.OpPhi,
+						Type:      leaf.typ,
+						Block:     fBlk,
+						PhiEdges:  edges,
+					}
+					fn.Values = append(fn.Values, &mir.Value{
+						ID:       phiID,
+						Kind:     mir.ValInstr,
+						Type:     leaf.typ,
+						Function: fn,
+						Def:      phi,
+					})
+					fBlk.Instructions = append([]*mir.Inst{phi}, fBlk.Instructions...)
+					hasPhi[f] = phi
+					if !inWork[f] {
+						inWork[f] = true
+						work = append(work, f)
+					}
+				}
+			}
+			valStack := []mir.ValueID{zeroID}
+			var rename func(bIdx int)
+			rename = func(bIdx int) {
+				depth := len(valStack)
+				blk := fn.Blocks[bIdx]
+				if phi := hasPhi[bIdx]; phi != nil {
+					valStack = append(valStack, phi.ID)
+				}
+				for _, inst := range blk.Instructions {
+					if cand.leafStores[k][inst] {
+						valStack = append(valStack, inst.Args[1])
+						removed[inst] = true
+						changed++
+					} else if cand.leafLoads[k][inst] {
+						mir.ReplaceValueUses(fn, inst.ID, valStack[len(valStack)-1])
+						removed[inst] = true
+						changed++
+					}
+				}
+				curVal := valStack[len(valStack)-1]
+				for _, succ := range blk.Successors {
+					sIdx, ok := dt.blockIdx[succ]
+					if !ok {
+						continue
+					}
+					if phi := hasPhi[sIdx]; phi != nil {
+						for i := range phi.PhiEdges {
+							if phi.PhiEdges[i].Pred == blk {
+								phi.PhiEdges[i].Value = curVal
+							}
+						}
+					}
+				}
+				for _, child := range dt.children[bIdx] {
+					rename(child)
+				}
+				valStack = valStack[:depth]
+			}
+			rename(dt.rpo[0])
+		}
+		removed[cand.alloc] = true
+		changed++
+		for ai := range cand.addrInsts {
+			removed[ai] = true
+			changed++
+		}
+	}
+	if len(removed) > 0 {
+		eraseRemovedInsts(fn, removed)
+	}
+	return changed
+}
+
+func decomposeBuiltin(fn *mir.Func) int {
+	removed := make(map[*mir.Inst]bool)
+	changed := 0
+	for _, blk := range fn.Blocks {
+		for _, inst := range blk.Instructions {
+			if inst == nil || inst.ID == mir.NoValue {
+				continue
+			}
+			var repl mir.ValueID
+			switch inst.Operation {
+			case mir.OpCall:
+				if inst.Call == nil || len(inst.Call.Args) != 1 {
+					continue
+				}
+				bi := inst.Call.Builtin
+				if bi != "len" && bi != "cap" {
+					continue
+				}
+				arg := fn.Value(inst.Call.Args[0])
+				if arg == nil {
+					continue
+				}
+				switch {
+				case bi == "len" && arg.IsConst() && arg.Const != nil && arg.Const.Kind() == constant.String:
+					repl = fn.NewConst(constant.MakeInt64(int64(len(constant.StringVal(arg.Const)))), inst.Type)
+				case arg.IsNil() && isSliceType(arg.Type):
+					repl = fn.NewConst(constant.MakeInt64(0), inst.Type)
+				default:
+					if arr, ok := types.Unalias(arg.Type).Underlying().(*types.Array); ok {
+						repl = fn.NewConst(constant.MakeInt64(arr.Len()), inst.Type)
+					} else if ptr, ok := types.Unalias(arg.Type).Underlying().(*types.Pointer); ok {
+						if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+							repl = fn.NewConst(constant.MakeInt64(arr.Len()), inst.Type)
+						}
+					}
+					if repl == mir.NoValue && arg.Def != nil {
+						switch arg.Def.Operation {
+						case mir.OpMakeSlice:
+							idx := 0
+							if bi == "cap" && len(arg.Def.Args) >= 2 {
+								idx = 1
+							}
+							if idx < len(arg.Def.Args) {
+								if dv := fn.Value(arg.Def.Args[idx]); dv != nil && dv.Type != nil &&
+									types.Identical(types.Unalias(dv.Type), types.Unalias(inst.Type)) {
+									repl = dv.ID
+								}
+							}
+						case mir.OpSlice:
+							if len(arg.Def.Args) >= 3 {
+								hiIdx := 2
+								if bi == "cap" {
+									hiIdx = 3
+								}
+								if hiIdx < len(arg.Def.Args) && arg.Def.Args[hiIdx] != mir.NoValue {
+									if hi, hok := constantInt64IR(fn, arg.Def.Args[hiIdx]); hok && hi >= 0 {
+										lo, lok := int64(0), true
+										if arg.Def.Args[1] != mir.NoValue {
+											lo, lok = constantInt64IR(fn, arg.Def.Args[1])
+										}
+										if lok && lo >= 0 && lo <= hi {
+											repl = fn.NewConst(constant.MakeInt64(hi-lo), inst.Type)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			case mir.OpTypeAssert:
+				if !inst.CommaOk && len(inst.Args) == 1 && inst.Asserted != nil {
+					if src := fn.Value(inst.Args[0]); src != nil && src.Def != nil &&
+						src.Def.Operation == mir.OpMakeInterface && len(src.Def.Args) == 1 {
+						if inner := fn.Value(src.Def.Args[0]); inner != nil && inner.Type != nil &&
+							types.Identical(types.Unalias(inner.Type), types.Unalias(inst.Asserted)) {
+							repl = inner.ID
+						}
+					}
+				}
+			case mir.OpSlice:
+				if len(inst.Args) >= 1 {
+					lowEmpty := len(inst.Args) < 2 || inst.Args[1] == mir.NoValue
+					highEmpty := len(inst.Args) < 3 || inst.Args[2] == mir.NoValue
+					maxEmpty := len(inst.Args) < 4 || inst.Args[3] == mir.NoValue
+					if lowEmpty && highEmpty && maxEmpty {
+						if base := fn.Value(inst.Args[0]); base != nil && base.Type != nil && inst.Type != nil &&
+							types.Identical(types.Unalias(base.Type), types.Unalias(inst.Type)) {
+							repl = base.ID
+						}
+					}
+				}
+			case mir.OpConvert:
+				if len(inst.Args) == 1 {
+					if src := fn.Value(inst.Args[0]); src != nil && src.Type != nil && inst.Type != nil &&
+						types.Identical(types.Unalias(src.Type), types.Unalias(inst.Type)) {
+						repl = src.ID
+					}
+				}
+			}
+			if repl != mir.NoValue && repl != inst.ID {
+				mir.ReplaceValueUses(fn, inst.ID, repl)
+				removed[inst] = true
+				changed++
+			}
+		}
+	}
+	if len(removed) > 0 {
+		eraseRemovedInsts(fn, removed)
+	}
+	return changed
 }
 
 // RefineFunctionIR simplifies a single function's MIR in place and returns the
@@ -483,10 +971,12 @@ func RefineFunctionIR(fn *mir.Func, analysis *RefineAnalysis) int {
 	total := 0
 	for iter := 0; iter < 4; iter++ {
 		changed := 0
-		changed += refineScalarSROAIR(fn, analysis)
+		var dt *domTree
 		if len(fn.Blocks) > 1 {
-			dt := buildDomTree(fn)
-			changed += refineMultiBlockSROAIR(fn, dt, analysis)
+			dt = buildDomTree(fn)
+		}
+		changed += decomposeUser(fn, dt, analysis)
+		if dt != nil {
 			changed += refineGVNIR(fn, dt, analysis)
 			changed += refineLICMIR(fn, dt, analysis)
 		}
@@ -648,202 +1138,6 @@ func (dt *domTree) dominates(a, b int) bool {
 // refineMultiBlockSROAIR promotes non-escaping integer mir.OpAlloc slots used
 // across multiple basic blocks to SSA values with mir.OpPhi nodes at dominance
 // frontiers (mem2reg).
-func refineMultiBlockSROAIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
-	if fn == nil || dt == nil || len(dt.rpo) == 0 {
-		return 0
-	}
-	type candidate struct {
-		alloc    *mir.Inst
-		elemType types.Type
-		zeroID   mir.ValueID
-		stores   []int // block indices containing stores
-	}
-	var cands []candidate
-	for _, blk := range fn.Blocks {
-		for _, inst := range blk.Instructions {
-			if inst.Operation != mir.OpAlloc || inst.Heap || inst.ID == mir.NoValue {
-				continue
-			}
-			if analysis != nil && analysis.OmittedRangeInstrs[inst] {
-				continue
-			}
-			val := fn.Value(inst.ID)
-			if val == nil || val.Type == nil || len(val.Users) == 0 {
-				continue
-			}
-			ptr, ok := types.Unalias(val.Type).Underlying().(*types.Pointer)
-			if !ok || !isInteger(ptr.Elem()) {
-				continue
-			}
-			eligible := true
-			storeBlocks := make(map[int]bool)
-			multiBlock := false
-			for _, u := range val.Users {
-				if u.Block == nil {
-					eligible = false
-					break
-				}
-				bIdx, ok := dt.blockIdx[u.Block]
-				if !ok || dt.rpoPos[bIdx] < 0 {
-					eligible = false
-					break
-				}
-				if u.Block != blk {
-					multiBlock = true
-				}
-				switch u.Operation {
-				case mir.OpStore:
-					if len(u.Args) != 2 || u.Args[0] != inst.ID || u.Args[1] == inst.ID {
-						eligible = false
-					} else {
-						storeBlocks[bIdx] = true
-					}
-				case mir.OpUnOp:
-					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == mir.NoValue {
-						eligible = false
-					} else if uv := fn.Value(u.ID); uv == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(ptr.Elem())) {
-						eligible = false
-					}
-				default:
-					eligible = false
-				}
-				if !eligible {
-					break
-				}
-			}
-			if !eligible || !multiBlock || len(storeBlocks) == 0 {
-				continue
-			}
-			zeroID := mir.ValueID(len(fn.Values))
-			fn.Values = append(fn.Values, &mir.Value{
-				ID:       zeroID,
-				Kind:     mir.ValConst,
-				Type:     ptr.Elem(),
-				Function: fn,
-				Const:    constant.MakeInt64(0),
-			})
-			sb := make([]int, 0, len(storeBlocks))
-			for bIdx := range storeBlocks {
-				sb = append(sb, bIdx)
-			}
-			cands = append(cands, candidate{
-				alloc:    inst,
-				elemType: ptr.Elem(),
-				zeroID:   zeroID,
-				stores:   sb,
-			})
-		}
-	}
-	if len(cands) == 0 {
-		return 0
-	}
-
-	changed := 0
-	for _, cand := range cands {
-		allocID := cand.alloc.ID
-		hasPhi := make(map[int]*mir.Inst)
-		inWork := make(map[int]bool)
-		work := append([]int(nil), cand.stores...)
-		for _, b := range work {
-			inWork[b] = true
-		}
-		for len(work) > 0 {
-			b := work[len(work)-1]
-			work = work[:len(work)-1]
-			for _, f := range dt.df[b] {
-				if hasPhi[f] != nil {
-					continue
-				}
-				fBlk := fn.Blocks[f]
-				phiID := mir.ValueID(len(fn.Values))
-				edges := make([]mir.PhiEdge, len(fBlk.Predecessors))
-				for i, p := range fBlk.Predecessors {
-					edges[i] = mir.PhiEdge{Pred: p, Value: cand.zeroID}
-				}
-				phi := &mir.Inst{
-					ID:        phiID,
-					Operation: mir.OpPhi,
-					Type:      cand.elemType,
-					Block:     fBlk,
-					PhiEdges:  edges,
-				}
-				fn.Values = append(fn.Values, &mir.Value{
-					ID:       phiID,
-					Kind:     mir.ValInstr,
-					Type:     cand.elemType,
-					Function: fn,
-					Def:      phi,
-				})
-				fBlk.Instructions = append([]*mir.Inst{phi}, fBlk.Instructions...)
-				hasPhi[f] = phi
-				if !inWork[f] {
-					inWork[f] = true
-					work = append(work, f)
-				}
-			}
-		}
-
-		// Preorder rename over dominator tree.
-		valStack := []mir.ValueID{cand.zeroID}
-		removed := make(map[*mir.Inst]bool)
-		var rename func(bIdx int)
-		rename = func(bIdx int) {
-			depth := len(valStack)
-			blk := fn.Blocks[bIdx]
-			if phi := hasPhi[bIdx]; phi != nil {
-				valStack = append(valStack, phi.ID)
-			}
-			for _, inst := range blk.Instructions {
-				if inst == cand.alloc {
-					removed[inst] = true
-					continue
-				}
-				if inst.Operation == mir.OpStore && len(inst.Args) == 2 && inst.Args[0] == allocID {
-					valStack = append(valStack, inst.Args[1])
-					removed[inst] = true
-					continue
-				}
-				if inst.Operation == mir.OpUnOp && inst.Token == token.MUL && len(inst.Args) == 1 && inst.Args[0] == allocID {
-					replaceValueUsesIR(fn, inst.ID, valStack[len(valStack)-1])
-					removed[inst] = true
-				}
-			}
-			curVal := valStack[len(valStack)-1]
-			for _, succ := range blk.Successors {
-				sIdx, ok := dt.blockIdx[succ]
-				if !ok {
-					continue
-				}
-				if phi := hasPhi[sIdx]; phi != nil {
-					for i := range phi.PhiEdges {
-						if phi.PhiEdges[i].Pred == blk {
-							phi.PhiEdges[i].Value = curVal
-						}
-					}
-				}
-			}
-			for _, child := range dt.children[bIdx] {
-				rename(child)
-			}
-			valStack = valStack[:depth]
-		}
-		rename(dt.rpo[0])
-
-		for _, blk := range fn.Blocks {
-			kept := blk.Instructions[:0]
-			for _, inst := range blk.Instructions {
-				if removed[inst] {
-					changed++
-					continue
-				}
-				kept = append(kept, inst)
-			}
-			blk.Instructions = kept
-		}
-	}
-	return changed
-}
-
 // refineGVNIR performs dominator-scoped Global Value Numbering / CSE for pure
 // scalar IR operations.
 func refineGVNIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
@@ -1017,107 +1311,6 @@ func replaceValueUsesIR(fn *mir.Func, oldID, newID mir.ValueID) {
 }
 
 func rebuildValueUsersIR(fn *mir.Func) { mir.RebuildValueUsers(fn) }
-
-// refineScalarSROAIR promotes non-escaping single-block scalar mir.OpAlloc slots
-// (whose only users are mir.OpStore and mir.OpUnOp(MUL) in the defining block)
-// directly to SSA values.
-func refineScalarSROAIR(fn *mir.Func, analysis *RefineAnalysis) int {
-	changed := 0
-	for _, block := range fn.Blocks {
-		removed := make(map[*mir.Inst]bool)
-		for _, inst := range block.Instructions {
-			if inst.Operation != mir.OpAlloc || inst.Heap || inst.ID == mir.NoValue {
-				continue
-			}
-			if analysis != nil && analysis.OmittedRangeInstrs[inst] {
-				continue
-			}
-			val := fn.Value(inst.ID)
-			if val == nil || val.Type == nil {
-				continue
-			}
-			ptr, ok := types.Unalias(val.Type).Underlying().(*types.Pointer)
-			if !ok || !isScalar(ptr.Elem()) {
-				continue
-			}
-			// Check that all users are mir.OpStore (addr=inst.ID) or mir.OpUnOp(MUL) in the same block.
-			eligible := len(val.Users) > 0
-			for _, u := range val.Users {
-				if u.Block != block {
-					eligible = false
-					break
-				}
-				switch u.Operation {
-				case mir.OpStore:
-					if len(u.Args) != 2 || u.Args[0] != inst.ID || u.Args[1] == inst.ID {
-						eligible = false
-					}
-				case mir.OpUnOp:
-					if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != inst.ID || u.ID == mir.NoValue {
-						eligible = false
-					}
-					if uv := fn.Value(u.ID); uv == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(ptr.Elem())) {
-						eligible = false
-					}
-				default:
-					eligible = false
-				}
-				if !eligible {
-					break
-				}
-			}
-			if !eligible {
-				continue
-			}
-			// Simulate the single block to forward stored scalar values to loads.
-			var current mir.ValueID
-			canEliminate := true
-			type replacement struct {
-				load *mir.Inst
-				src  mir.ValueID
-			}
-			var reps []replacement
-			var stores []*mir.Inst
-			for _, cur := range block.Instructions {
-				if cur.Operation == mir.OpStore && len(cur.Args) == 2 && cur.Args[0] == inst.ID {
-					current = cur.Args[1]
-					stores = append(stores, cur)
-				} else if cur.Operation == mir.OpUnOp && cur.Token == token.MUL && len(cur.Args) == 1 && cur.Args[0] == inst.ID {
-					if current == mir.NoValue {
-						// Reads zero-initialized value before first store; skip SROA for safety.
-						canEliminate = false
-						break
-					}
-					reps = append(reps, replacement{load: cur, src: current})
-				}
-			}
-			if !canEliminate || len(reps) == 0 {
-				continue
-			}
-			for _, rep := range reps {
-				replaceValueUsesIR(fn, rep.load.ID, rep.src)
-				removed[rep.load] = true
-				changed++
-			}
-			for _, st := range stores {
-				removed[st] = true
-				changed++
-			}
-			removed[inst] = true
-			changed++
-		}
-		if len(removed) > 0 {
-			kept := block.Instructions[:0]
-			for _, inst := range block.Instructions {
-				if !removed[inst] {
-					kept = append(kept, inst)
-				}
-			}
-			block.Instructions = kept
-		}
-	}
-	return changed
-}
 
 // refineAlgebraicAndPhiIR simplifies trivial mir.OpPhi nodes and scalar binary
 // identities (x+0, x-0, x|0, x^0, x*1, x<<0, x>>0).
@@ -1392,7 +1585,14 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 	} else if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
 		return false
 	}
-	budget := 384
+	maxStack := isa.MaxStackBytes
+	if hooks.Target != nil && hooks.Target.MaxStackBytes > 0 {
+		maxStack = int(hooks.Target.MaxStackBytes)
+	}
+	budget := maxStack - 128
+	if budget < 128 {
+		budget = maxStack
+	}
 	if caller.PkgPath == callee.PkgPath {
 		budget -= maxOtherCalleeStackIR(caller, callee, sizes)
 	}
@@ -2241,6 +2441,7 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 				continue
 			}
 			promoteSingleFrameAllocsIR(fn)
+			DecomposeMIR(fn)
 			elideSingleAssignAggregateCopiesIR(fn)
 			mir.PopulateMemoryRefs(module, fn)
 		}
@@ -5667,21 +5868,6 @@ func PruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 // writes a 16-, 32-, or 64-bit unsigned integer into a []byte parameter.
 func MatchEndianWriteCalleeIR(fn *mir.Func) (width int, big bool, sliceArgIdx int, valArgIdx int, ok bool) {
 	return matchEndianWriteCalleeIR(fn)
-}
-
-// RebuildCFGAndDomIR recomputes block predecessor/successor lists and indices.
-func RebuildCFGAndDomIR(fn *mir.Func) { rebuildCFGAndDomIR(fn) }
-
-// RebuildValueUsersIR recomputes Value.Users slices across fn.
-func RebuildValueUsersIR(fn *mir.Func) { rebuildValueUsersIR(fn) }
-
-// PromoteSingleFrameAllocsIR scalarizes single-frame non-escaping scalar allocs.
-func PromoteSingleFrameAllocsIR(fn *mir.Func) int { return promoteSingleFrameAllocsIR(fn) }
-
-// ElideSingleAssignAggregateCopiesIR eliminates redundant single-assignment
-// aggregate copies in fn.
-func ElideSingleAssignAggregateCopiesIR(fn *mir.Func) int {
-	return elideSingleAssignAggregateCopiesIR(fn)
 }
 
 func isByteType(typ types.Type) bool {

@@ -806,7 +806,6 @@ type FunctionAnalysis struct {
 	KernelParametersIR      map[*Value]KernelPointerProof
 	KernelFieldsIR          map[*Inst]any
 	KernelProjections       map[types.Type]*obj.KernelProjection
-	KernelPhisIR            map[*Inst]bool
 	FunctionParameterIR     map[*Value]FunctionParameterPlan
 	IrFunction              *Func
 	InterfaceParamTypesIR   map[*Value]types.Type
@@ -1783,13 +1782,14 @@ type MapOpPlan struct {
 
 // Facts holds dense O(1) analysis facts indexed by ValueID or Inst.Idx.
 type Facts struct {
-	Values       []isa.Val
-	MapGlobals   []*Global
-	NonEscaping  []bool
-	BeforePkt    []int32
-	ActiveUnwind [][]UnwindAction
-	Loops        map[*Block]*LoopPlan
-	MapOps       map[*Inst]*MapOpPlan
+	Values             []isa.Val
+	MapGlobals         []*Global
+	NonEscaping        []bool
+	BeforePkt          []int32
+	StringCopyElidable []bool
+	ActiveUnwind       [][]UnwindAction
+	Loops              map[*Block]*LoopPlan
+	MapOps             map[*Inst]*MapOpPlan
 }
 
 // NewFacts allocates dense fact tables sized for fn.
@@ -1800,13 +1800,14 @@ func NewFacts(fn *Func) *Facts {
 		nInst = fn.IndexInsts()
 	}
 	return &Facts{
-		Values:       make([]isa.Val, nVal),
-		MapGlobals:   make([]*Global, nVal),
-		NonEscaping:  make([]bool, nVal),
-		BeforePkt:    make([]int32, nInst),
-		ActiveUnwind: make([][]UnwindAction, nInst),
-		Loops:        make(map[*Block]*LoopPlan),
-		MapOps:       make(map[*Inst]*MapOpPlan),
+		Values:             make([]isa.Val, nVal),
+		MapGlobals:         make([]*Global, nVal),
+		NonEscaping:        make([]bool, nVal),
+		BeforePkt:          make([]int32, nInst),
+		StringCopyElidable: make([]bool, nVal),
+		ActiveUnwind:       make([][]UnwindAction, nInst),
+		Loops:              make(map[*Block]*LoopPlan),
+		MapOps:             make(map[*Inst]*MapOpPlan),
 	}
 }
 
