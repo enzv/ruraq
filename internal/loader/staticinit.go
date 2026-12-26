@@ -1049,129 +1049,16 @@ func canonicalStructKey(elem types.Type, sv sval, sizes types.Sizes) string {
 	return b.String()
 }
 
-// --- Unified EvalMIR interpreter & SSA->MIR bridge ---
-
-// EvalMIRVal is a value passed into or returned from EvalMIR.
-type EvalMIRVal struct {
-	Type        types.Type
-	Const       constant.Value
-	Bytes       []byte
-	Len, Stride int64
-	Strings     []string
-	StrMap      *mir.RodataStringMapInfo
-	IsNil       bool
-}
-
-// EvalMIROptions configures EvalMIR execution and optional mir.Image freezing.
-type EvalMIROptions struct {
-	Sizes              types.Sizes
-	Image              *mir.Image
-	RootPkgPath        string
-	Globals            map[*mir.Global][]byte
-	GlobalSlots        map[*mir.Global]*sval
-	Args               []EvalMIRVal
-	Written            map[*mir.Global]bool
-	FoldedSyncOnce     map[*types.Var]bool
-	ErrPos             token.Pos
-	MaxSteps, MaxDepth int
-}
+// --- MIR static interpreter & SSA->MIR bridge ---
 
 type mirExec struct {
-	opts              *EvalMIROptions
-	steps, maxS, maxD int
-	order             []*mir.Global
-}
-
-// EvalMIR interprets a pure MIR function, tracking global writes and freezing
-// written globals directly into opts.Image when opts.Image is non-nil.
-func EvalMIR(fn *mir.Func, opts *EvalMIROptions) ([]EvalMIRVal, error) {
-	if fn == nil || len(fn.Blocks) == 0 {
-		return nil, diag.Errorf("EvalMIR: empty function")
-	}
-	if opts == nil {
-		opts = &EvalMIROptions{}
-	}
-	if opts.Sizes == nil {
-		opts.Sizes = types.SizesFor("gc", "amd64")
-	}
-	if opts.Globals == nil {
-		opts.Globals = map[*mir.Global][]byte{}
-	}
-	if opts.GlobalSlots == nil {
-		opts.GlobalSlots = map[*mir.Global]*sval{}
-	}
-	if opts.Written == nil {
-		opts.Written = map[*mir.Global]bool{}
-	}
-	if opts.FoldedSyncOnce == nil {
-		opts.FoldedSyncOnce = map[*types.Var]bool{}
-	}
-	ex := &mirExec{opts: opts, maxS: opts.MaxSteps, maxD: opts.MaxDepth}
-	if ex.maxS <= 0 {
-		ex.maxS = maxPureEvalSteps
-	}
-	if ex.maxD <= 0 {
-		ex.maxD = maxPureCallDepth
-	}
-	args := make([]sval, len(opts.Args))
-	for i, a := range opts.Args {
-		switch {
-		case a.IsNil:
-			args[i] = sval{kind: svNil, typ: a.Type, isNil: true}
-		case a.Const != nil:
-			args[i] = mkSc(a.Type, a.Const)
-		case a.StrMap != nil:
-			args[i] = sval{kind: svStrMap, typ: a.Type, strMap: a.StrMap}
-		case a.Strings != nil:
-			es := make([]sval, len(a.Strings))
-			for j, s := range a.Strings {
-				es[j] = mkSc(types.Typ[types.String], constant.MakeString(s))
-			}
-			args[i] = sval{kind: svSlice, typ: a.Type, elemType: types.Typ[types.String], elems: es, sliceLen: int64(len(es))}
-		case a.Stride > 0:
-			sl, _ := underOf[*types.Slice](a.Type)
-			var et types.Type
-			if sl != nil {
-				et = sl.Elem()
-			}
-			args[i] = sval{kind: svSlice, typ: a.Type, elemType: et, bytes: slices.Clone(a.Bytes), sliceLen: a.Len, stride: a.Stride}
-		default:
-			args[i] = sval{kind: svMem, typ: a.Type, bytes: slices.Clone(a.Bytes)}
-		}
-	}
-	rets, err := ex.run(fn, args, 0)
-	if err != nil {
-		return nil, err
-	}
-	if opts.Image != nil {
-		ex.freezeImage(opts.Image)
-	}
-	out := make([]EvalMIRVal, len(rets))
-	for i, r := range rets {
-		switch r.kind {
-		case svScalar:
-			out[i] = EvalMIRVal{Type: r.typ, Const: r.cval}
-		case svMem, svPtr:
-			out[i] = EvalMIRVal{Type: r.typ, Bytes: slices.Clone(r.bytes), IsNil: isSvalNil(r)}
-		case svSlice:
-			if mir.IsStringType(r.elemType) {
-				ss := make([]string, len(r.elems))
-				for j, e := range r.elems {
-					if e.cval != nil {
-						ss[j] = constant.StringVal(e.cval)
-					}
-				}
-				out[i] = EvalMIRVal{Type: r.typ, Strings: ss, Len: int64(len(ss)), IsNil: r.isNil}
-			} else {
-				out[i] = EvalMIRVal{Type: r.typ, Bytes: slices.Clone(r.bytes), Len: r.sliceLen, Stride: r.stride, IsNil: r.isNil}
-			}
-		case svStrMap:
-			out[i] = EvalMIRVal{Type: r.typ, StrMap: r.strMap, IsNil: r.isNil}
-		default:
-			out[i] = EvalMIRVal{Type: r.typ, IsNil: true}
-		}
-	}
-	return out, nil
+	sizes      types.Sizes
+	globs      map[*mir.Global][]byte
+	slots      map[*mir.Global]*sval
+	written    map[*mir.Global]bool
+	foldedOnce map[*types.Var]bool
+	errPos     token.Pos
+	steps      int
 }
 
 func (ex *mirExec) globalElem(g *mir.Global) types.Type {
@@ -1183,30 +1070,32 @@ func (ex *mirExec) globalElem(g *mir.Global) types.Type {
 	}
 	return g.Type
 }
+
 func (ex *mirExec) markWritten(g *mir.Global) {
-	if g != nil && !ex.opts.Written[g] {
-		ex.opts.Written[g], ex.order = true, append(ex.order, g)
+	if g != nil {
+		ex.written[g] = true
 	}
 }
+
 func (ex *mirExec) ensureGlobal(g *mir.Global) (sval, error) {
 	et := ex.globalElem(g)
 	if mir.IsMemoryType(et) {
-		raw, ok := ex.opts.Globals[g]
+		raw, ok := ex.globs[g]
 		if !ok {
-			if sz := ex.opts.Sizes.Sizeof(et); sz < 0 || sz > maxFoldedOnceTableBytes {
+			sz := ex.sizes.Sizeof(et)
+			if sz < 0 || sz > maxFoldedOnceTableBytes {
 				return sval{}, diag.Errorf("global %s size %d exceeds limit", g.Name, sz)
-			} else {
-				raw = make([]byte, int(sz))
-				ex.opts.Globals[g] = raw
 			}
+			raw = make([]byte, int(sz))
+			ex.globs[g] = raw
 		}
 		return sval{kind: svPtr, typ: types.NewPointer(et), elemType: et, bytes: raw, ownerGlob: g}, nil
 	}
-	sl, ok := ex.opts.GlobalSlots[g]
+	sl, ok := ex.slots[g]
 	if !ok {
-		z := zeroSval(et, ex.opts.Sizes)
+		z := zeroSval(et, ex.sizes)
 		sl = &z
-		ex.opts.GlobalSlots[g] = sl
+		ex.slots[g] = sl
 	}
 	return sval{kind: svPtr, typ: types.NewPointer(et), elemType: et, slot: sl, ownerGlob: g}, nil
 }
@@ -1219,10 +1108,10 @@ func (ex *mirExec) loadAddr(a sval) (sval, error) {
 		return *a.slot, nil
 	}
 	if mir.IsScalar(a.elemType) {
-		cv, err := readMemScalar(a.bytes, a.off, a.elemType, ex.opts.Sizes)
+		cv, err := readMemScalar(a.bytes, a.off, a.elemType, ex.sizes)
 		return mkSc(a.elemType, cv), err
 	}
-	sz := int(ex.opts.Sizes.Sizeof(a.elemType))
+	sz := int(ex.sizes.Sizeof(a.elemType))
 	if a.off < 0 || a.off+sz > len(a.bytes) {
 		return sval{}, diag.Errorf("EvalMIR: load OOB")
 	}
@@ -1245,13 +1134,13 @@ func (ex *mirExec) storeAddr(a, val sval) error {
 		if val.kind != svScalar {
 			return diag.Errorf("EvalMIR: non-scalar store")
 		}
-		if err := WriteGlobalScalar(a.bytes, a.off, a.elemType, val.cval, ex.opts.Sizes); err != nil {
+		if err := WriteGlobalScalar(a.bytes, a.off, a.elemType, val.cval, ex.sizes); err != nil {
 			return err
 		}
 		ex.markWritten(a.ownerGlob)
 		return nil
 	}
-	sz := int(ex.opts.Sizes.Sizeof(a.elemType))
+	sz := int(ex.sizes.Sizeof(a.elemType))
 	if val.kind != svMem || len(val.bytes) != sz || a.off < 0 || a.off+sz > len(a.bytes) {
 		return diag.Errorf("EvalMIR: store size mismatch")
 	}
@@ -1261,10 +1150,10 @@ func (ex *mirExec) storeAddr(a, val sval) error {
 }
 
 func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
-	if depth > ex.maxD || fn == nil || len(fn.Blocks) == 0 {
+	if depth > maxPureCallDepth || fn == nil || len(fn.Blocks) == 0 {
 		return nil, diag.Errorf("EvalMIR: call depth or empty body")
 	}
-	vals, sz := make([]sval, len(fn.Values)), ex.opts.Sizes
+	vals, sz := make([]sval, len(fn.Values)), ex.sizes
 	for i, pid := range fn.Params {
 		if i < len(args) && int(pid) < len(vals) {
 			vals[pid] = args[i]
@@ -1309,14 +1198,21 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 		if err != nil {
 			return 0
 		}
-		n, ok := int64(0), false
 		if v.kind == svScalar {
-			n, ok = constant.Int64Val(constant.ToInt(v.cval))
+			if n, ok := constant.Int64Val(constant.ToInt(v.cval)); ok && n >= 0 {
+				return n
+			}
 		}
-		if !ok || n < 0 {
-			err = diag.Errorf("EvalMIR: invalid index")
+		err = diag.Errorf("EvalMIR: invalid index")
+		return 0
+	}
+	readElem := func(raw []byte, off int, et types.Type) sval {
+		if mir.IsScalar(et) {
+			var cv constant.Value
+			cv, err = readMemScalar(raw, off, et, sz)
+			return mkSc(et, cv)
 		}
-		return n
+		return sval{kind: svMem, typ: et, bytes: slices.Clone(raw[off : off+int(sz.Sizeof(et))])}
 	}
 
 	var prev *mir.Block
@@ -1324,8 +1220,8 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 		var next *mir.Block
 		for _, in := range cur.Instructions {
 			ex.steps++
-			if ex.steps > ex.maxS {
-				return nil, diag.Errorf("EvalMIR: exceeded %d steps", ex.maxS)
+			if ex.steps > maxPureEvalSteps {
+				return nil, diag.Errorf("EvalMIR: exceeded %d steps", maxPureEvalSteps)
 			}
 			var res sval
 			hasRes := in.ID != mir.NoValue
@@ -1393,14 +1289,7 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 			case mir.OpField:
 				b := valOf(in.Args[0])
 				if st, ok := underOf[*types.Struct](b.typ); err == nil && b.kind == svMem && ok {
-					off, ft := int(sz.Offsetsof(mir.StructFields(st))[in.FieldIdx]), st.Field(in.FieldIdx).Type()
-					if mir.IsScalar(ft) {
-						var cv constant.Value
-						cv, err = readMemScalar(b.bytes, off, ft, sz)
-						res = mkSc(ft, cv)
-					} else {
-						res = sval{kind: svMem, typ: ft, bytes: slices.Clone(b.bytes[off : off+int(sz.Sizeof(ft))])}
-					}
+					res = readElem(b.bytes, int(sz.Offsetsof(mir.StructFields(st))[in.FieldIdx]), st.Field(in.FieldIdx).Type())
 				} else if err == nil {
 					err = diag.Errorf("EvalMIR: Field")
 				}
@@ -1425,13 +1314,7 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 					} else if b.kind == svSlice && b.elems != nil && int(idx) < len(b.elems) {
 						res = b.elems[idx]
 					} else if arr, ok := underOf[*types.Array](b.typ); b.kind == svMem && ok && idx < arr.Len() {
-						if s := int(sz.Sizeof(arr.Elem())); mir.IsScalar(arr.Elem()) {
-							var cv constant.Value
-							cv, err = readMemScalar(b.bytes, int(idx)*s, arr.Elem(), sz)
-							res = mkSc(arr.Elem(), cv)
-						} else {
-							res = sval{kind: svMem, typ: arr.Elem(), bytes: slices.Clone(b.bytes[int(idx)*s : int(idx+1)*s])}
-						}
+						res = readElem(b.bytes, int(idx)*int(sz.Sizeof(arr.Elem())), arr.Elem())
 					} else {
 						err = diag.Errorf("EvalMIR: Index OOB")
 					}
@@ -1583,10 +1466,9 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 				}
 			case mir.OpIf:
 				if cond := valOf(in.Args[0]); err == nil && cond.kind == svScalar && cond.cval.Kind() == constant.Bool {
+					next = in.Targets[1]
 					if constant.BoolVal(cond.cval) {
 						next = in.Targets[0]
-					} else {
-						next = in.Targets[1]
 					}
 				} else if err == nil {
 					err = diag.Errorf("EvalMIR: OpIf")
@@ -1600,8 +1482,8 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 					rets[i] = valOf(a)
 				}
 				if err != nil {
-					if ex.opts.ErrPos == token.NoPos && in.Position.IsValid() {
-						ex.opts.ErrPos = in.Position
+					if ex.errPos == token.NoPos && in.Position.IsValid() {
+						ex.errPos = in.Position
 					}
 					return nil, err
 				}
@@ -1610,8 +1492,8 @@ func (ex *mirExec) run(fn *mir.Func, args []sval, depth int) ([]sval, error) {
 				err = diag.Errorf("EvalMIR: unsupported op %d", in.Operation)
 			}
 			if err != nil {
-				if ex.opts.ErrPos == token.NoPos && in.Position.IsValid() {
-					ex.opts.ErrPos = in.Position
+				if ex.errPos == token.NoPos && in.Position.IsValid() {
+					ex.errPos = in.Position
 				}
 				return nil, err
 			}
@@ -1676,11 +1558,11 @@ func (ex *mirExec) evalCall(c *mir.CallCommon, cv sval, args []sval, depth int) 
 			return nil, ex.storeAddr(args[0], args[1])
 		}
 		if pkg == "sync" && o.Name() == "Do" && len(args) == 2 && args[0].ownerGlob != nil && args[0].ownerGlob.Object != nil && args[1].mirFunc != nil {
-			if ov := args[0].ownerGlob.Object; !ex.opts.FoldedSyncOnce[ov] {
+			if ov := args[0].ownerGlob.Object; !ex.foldedOnce[ov] {
 				if _, err := ex.run(args[1].mirFunc, nil, depth+1); err != nil {
 					return nil, err
 				}
-				ex.opts.FoldedSyncOnce[ov] = true
+				ex.foldedOnce[ov] = true
 			}
 			return nil, nil
 		}
@@ -1699,66 +1581,6 @@ func (ex *mirExec) evalCall(c *mir.CallCommon, cv sval, args []sval, depth int) 
 		name = o.FullName()
 	}
 	return nil, diag.Errorf("external call %s not allowed in pure init", name)
-}
-
-func (ex *mirExec) freezeImage(img *mir.Image) {
-	for _, g := range ex.order {
-		et, ltv := ex.globalElem(g), isLoadTimeVar(g.Object, ex.opts.RootPkgPath)
-		if raw, ok := ex.opts.Globals[g]; ok {
-			al, b := max(1, int(ex.opts.Sizes.Alignof(et))), raw
-			if len(b) == 0 {
-				b = []byte{0}
-			}
-			img.AddFrozen(g, mir.FrozenSym{Section: ".rodata", Offset: img.AllocRodata(b, al), Size: int64(len(raw)), Align: int64(al), LoadTimeVar: ltv})
-			continue
-		}
-		sl := ex.opts.GlobalSlots[g]
-		if sl == nil {
-			continue
-		}
-		var hdr []byte
-		var rels []mir.FrozenReloc
-		var elemN int64
-		switch sl.kind {
-		case svScalar:
-			if !mir.IsStringType(et) || sl.cval == nil || sl.cval.Kind() != constant.String {
-				continue
-			}
-			se := internRodataStr(img, constant.StringVal(sl.cval))
-			if se.Length > 0 {
-				rels = []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: se.Offset}}
-			}
-			hdr, elemN = make([]byte, 16), se.Length
-			binary.LittleEndian.PutUint64(hdr[0:], uint64(se.Offset))
-			binary.LittleEndian.PutUint64(hdr[8:], uint64(se.Length))
-		case svSlice:
-			do := int64(0)
-			if len(sl.bytes) > 0 {
-				do = img.InternRodata(sl.bytes, max(1, int(ex.opts.Sizes.Alignof(sl.elemType))))
-				rels = []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: do}}
-			}
-			hdr, elemN = make([]byte, 24), sl.sliceLen
-			binary.LittleEndian.PutUint64(hdr[0:], uint64(do))
-			binary.LittleEndian.PutUint64(hdr[8:], uint64(sl.sliceLen))
-			binary.LittleEndian.PutUint64(hdr[16:], uint64(sl.sliceLen))
-		case svStrMap:
-			if sl.strMap != nil {
-				kvs := staticTableFromStringMap(sl.strMap, img)
-				img.AddFrozen(g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(kvs)), StaticTable: kvs})
-			}
-			continue
-		case svPtr:
-			if isSvalNil(*sl) || len(sl.bytes) == 0 {
-				continue
-			}
-			to := img.InternRodata(sl.bytes, max(1, int(ex.opts.Sizes.Alignof(sl.elemType))))
-			hdr, rels = make([]byte, 8), []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: to}}
-			binary.LittleEndian.PutUint64(hdr, uint64(to))
-		default:
-			continue
-		}
-		img.AddFrozen(g, mir.FrozenSym{Section: ".rodata", Offset: img.AllocRodata(hdr, 8), Size: int64(len(hdr)), Align: 8, ElemCount: elemN, Relocs: rels})
-	}
 }
 
 func convertSval(v sval, dst types.Type, sizes types.Sizes) (sval, error) {
@@ -2014,17 +1836,16 @@ func runEvalMIROnPlan(plan *pkgInitPlan, mod *mir.Module, sizes types.Sizes) ([]
 			slots[g] = &cp
 		}
 	}
-	opts := &EvalMIROptions{Sizes: sizes, Globals: globs, GlobalSlots: slots, Written: map[*mir.Global]bool{}, FoldedSyncOnce: maps.Clone(plan.foldedSyncOnce)}
-	ex := &mirExec{opts: opts, maxS: maxPureEvalSteps, maxD: maxPureCallDepth}
+	ex := &mirExec{sizes: sizes, globs: globs, slots: slots, written: map[*mir.Global]bool{}, foldedOnce: maps.Clone(plan.foldedSyncOnce)}
 	rets, err := ex.run(mod.Entry, nil, 0)
 	if err != nil {
-		return nil, opts.ErrPos, err
+		return nil, ex.errPos, err
 	}
-	for g := range opts.Written {
+	for g := range ex.written {
 		if g.Object == nil {
 			continue
 		}
-		if raw, ok := opts.Globals[g]; ok {
+		if raw, ok := ex.globs[g]; ok {
 			sv := sval{kind: svMem, typ: g.Object.Type(), bytes: slices.Clone(raw)}
 			if mir.IsScalar(g.Object.Type()) {
 				if cv, err := readMemScalar(raw, 0, g.Object.Type(), sizes); err == nil {
@@ -2034,7 +1855,7 @@ func runEvalMIROnPlan(plan *pkgInitPlan, mod *mir.Module, sizes types.Sizes) ([]
 			}
 			plan.vals[g.Object], plan.shared.vals[g.Object] = sv, sv
 			delete(plan.unsupported, g.Object)
-		} else if sl := opts.GlobalSlots[g]; sl != nil {
+		} else if sl := ex.slots[g]; sl != nil {
 			v := *sl
 			if v.kind == svPtr && v.slot == nil && v.bytes != nil && isROMemPtr(g.Object.Type()) {
 				v.align = max(1, int(sizes.Alignof(v.elemType)))
@@ -2044,7 +1865,7 @@ func runEvalMIROnPlan(plan *pkgInitPlan, mod *mir.Module, sizes types.Sizes) ([]
 			delete(plan.unsupported, g.Object)
 		}
 	}
-	maps.Copy(plan.foldedSyncOnce, opts.FoldedSyncOnce)
+	maps.Copy(plan.foldedSyncOnce, ex.foldedOnce)
 	return rets, token.NoPos, nil
 }
 
@@ -2621,6 +2442,35 @@ func evalOnceCallbackMIR(plan *pkgInitPlan, arg ast.Expr, src *SourcePackage) ([
 	return rets, err
 }
 
+func coerceOnceResult(r sval, rt types.Type, sizes types.Sizes) (sval, error) {
+	switch {
+	case mir.IsScalar(rt) && r.kind == svScalar:
+		norm := NormalizeStaticConstant(r.cval, rt, sizes)
+		b := make([]byte, int(sizes.Sizeof(rt)))
+		if err := WriteGlobalScalar(b, 0, rt, norm, sizes); err != nil {
+			return sval{}, err
+		}
+		return sval{kind: svScalar, typ: rt, cval: norm, bytes: b, align: int(sizes.Alignof(rt))}, nil
+	case mir.IsStringType(rt) && r.kind == svScalar && r.cval != nil && r.cval.Kind() == constant.String:
+		return sval{kind: svScalar, typ: rt, cval: r.cval, bytes: []byte(constant.StringVal(r.cval)), align: 1}, nil
+	case mir.IsErrorType(rt) && r.kind == svNil:
+		return sval{kind: svNil, typ: rt, isNil: true}, nil
+	case mir.IsMemoryType(rt) && r.kind == svMem && int64(len(r.bytes)) == sizes.Sizeof(rt) && int64(len(r.bytes)) <= maxFoldedOnceTableBytes:
+		return sval{kind: svMem, typ: rt, bytes: slices.Clone(r.bytes), align: int(sizes.Alignof(rt))}, nil
+	case isROMemPtr(rt):
+		p, _ := underOf[*types.Pointer](rt)
+		return sval{kind: svPtr, typ: rt, elemType: p.Elem(), bytes: slices.Clone(r.bytes), align: max(1, int(sizes.Alignof(p.Elem()))), isNil: isSvalNil(r)}, nil
+	case isROSlice(rt):
+		sl, _ := underOf[*types.Slice](rt)
+		return sval{kind: svSlice, typ: rt, elemType: sl.Elem(), bytes: slices.Clone(r.bytes), sliceLen: r.sliceLen, stride: sizes.Sizeof(sl.Elem()), align: int(sizes.Alignof(sl.Elem())), isNil: isSvalNil(r)}, nil
+	case isROStrSlice(rt):
+		return sval{kind: svSlice, typ: rt, elemType: types.Typ[types.String], elems: slices.Clone(r.elems), isNil: isSvalNil(r)}, nil
+	case IsReadOnlyStringMapGlobalType(rt):
+		return sval{kind: svStrMap, typ: rt, strMap: r.strMap, isNil: isSvalNil(r)}, nil
+	}
+	return sval{}, diag.Errorf("type %s not freezeable in sync.OnceValue", rt)
+}
+
 func evalInit(plan *pkgInitPlan, t types.Type, expr ast.Expr, src *SourcePackage) (sval, error) {
 	ex, info, sizes := unparen(expr), src.TypesInfo, src.TypesSizes
 	if mir.IsErrorType(t) {
@@ -2654,51 +2504,28 @@ func evalInit(plan *pkgInitPlan, t types.Type, expr ast.Expr, src *SourcePackage
 	}
 	if c, ok := ex.(*ast.CallExpr); ok && len(c.Args) == 1 {
 		if fn, ok := resolveCalledFunc(c, info); ok && fn.Pkg() != nil && fn.Pkg().Path() == "sync" {
-			if fn.Name() == "OnceFunc" && isOnceFuncType(t) {
-				_, err := evalOnceCallbackMIR(plan, c.Args[0], src)
-				return sval{kind: svOnceFunc, typ: t}, err
-			}
-			if fn.Name() == "OnceValue" || fn.Name() == "OnceValues" {
+			switch fn.Name() {
+			case "OnceFunc":
+				if isOnceFuncType(t) {
+					_, err := evalOnceCallbackMIR(plan, c.Args[0], src)
+					return sval{kind: svOnceFunc, typ: t}, err
+				}
+			case "OnceValue", "OnceValues":
 				arity := 1
 				if fn.Name() == "OnceValues" {
 					arity = 2
 				}
 				sig, _ := underOf[*types.Signature](t)
 				rets, err := evalOnceCallbackMIR(plan, c.Args[0], src)
-				if err != nil || sig == nil || len(rets) != arity || sig.Results().Len() != arity {
-					if err != nil {
-						return sval{}, err
-					}
+				if err != nil {
+					return sval{}, err
+				}
+				if sig == nil || len(rets) != arity || sig.Results().Len() != arity {
 					return sval{}, diag.Errorf("sync.%s signature mismatch", fn.Name())
 				}
 				for i, r := range rets {
-					rt := sig.Results().At(i).Type()
-					switch {
-					case mir.IsScalar(rt) && r.kind == svScalar:
-						norm := NormalizeStaticConstant(r.cval, rt, sizes)
-						b := make([]byte, int(sizes.Sizeof(rt)))
-						if err := WriteGlobalScalar(b, 0, rt, norm, sizes); err != nil {
-							return sval{}, err
-						}
-						rets[i] = sval{kind: svScalar, typ: rt, cval: norm, bytes: b, align: int(sizes.Alignof(rt))}
-					case mir.IsStringType(rt) && r.kind == svScalar && r.cval != nil && r.cval.Kind() == constant.String:
-						rets[i] = sval{kind: svScalar, typ: rt, cval: r.cval, bytes: []byte(constant.StringVal(r.cval)), align: 1}
-					case mir.IsErrorType(rt) && r.kind == svNil:
-						rets[i] = sval{kind: svNil, typ: rt, isNil: true}
-					case mir.IsMemoryType(rt) && r.kind == svMem && int64(len(r.bytes)) == sizes.Sizeof(rt) && int64(len(r.bytes)) <= maxFoldedOnceTableBytes:
-						rets[i] = sval{kind: svMem, typ: rt, bytes: slices.Clone(r.bytes), align: int(sizes.Alignof(rt))}
-					case isROMemPtr(rt):
-						p, _ := underOf[*types.Pointer](rt)
-						rets[i] = sval{kind: svPtr, typ: rt, elemType: p.Elem(), bytes: slices.Clone(r.bytes), align: max(1, int(sizes.Alignof(p.Elem()))), isNil: isSvalNil(r)}
-					case isROSlice(rt):
-						sl, _ := underOf[*types.Slice](rt)
-						rets[i] = sval{kind: svSlice, typ: rt, elemType: sl.Elem(), bytes: slices.Clone(r.bytes), sliceLen: r.sliceLen, stride: sizes.Sizeof(sl.Elem()), align: int(sizes.Alignof(sl.Elem())), isNil: isSvalNil(r)}
-					case isROStrSlice(rt):
-						rets[i] = sval{kind: svSlice, typ: rt, elemType: types.Typ[types.String], elems: slices.Clone(r.elems), isNil: isSvalNil(r)}
-					case IsReadOnlyStringMapGlobalType(rt):
-						rets[i] = sval{kind: svStrMap, typ: rt, strMap: r.strMap, isNil: isSvalNil(r)}
-					default:
-						return sval{}, diag.Errorf("type %s not freezeable in sync.%s", rt, fn.Name())
+					if rets[i], err = coerceOnceResult(r, sig.Results().At(i).Type(), sizes); err != nil {
+						return sval{}, err
 					}
 				}
 				return sval{kind: svOnceVal, typ: t, elems: rets}, nil
@@ -2785,10 +2612,10 @@ func evalInit(plan *pkgInitPlan, t types.Type, expr ast.Expr, src *SourcePackage
 				return sval{}, err
 			}
 			rets, _, err := runEvalMIROnPlan(plan, mod, sizes)
-			if err != nil || len(rets) != 1 || rets[0].kind != svPtr || rets[0].bytes == nil {
-				if err != nil {
-					return sval{}, err
-				}
+			if err != nil {
+				return sval{}, err
+			}
+			if len(rets) != 1 || rets[0].kind != svPtr || rets[0].bytes == nil {
 				return sval{}, diag.Errorf("ptr init not constant")
 			}
 			al, raw := max(1, int(sizes.Alignof(p.Elem()))), slices.Clone(rets[0].bytes)
@@ -3214,6 +3041,284 @@ func PlanGlobalDataFromModuleIR(sources SourcePackageMap, mod *mir.Module, pkgMo
 	return PlanGlobalDataIR(layout, mod, pkgMod, sources, root, ruraqPkg, hooks)
 }
 
+type initItem struct {
+	g                                   *mir.Global
+	o                                   *types.Var
+	val                                 sval
+	ep                                  *EmbedVarPlan
+	embedMut, explicit, zSz, isOrdSlice bool
+	size, al                            int
+}
+
+type freezeCtx struct {
+	layout    *mir.GlobalLayout
+	img       *mir.Image
+	sources   SourcePackageMap
+	root      *SourcePackage
+	ruraqPkg  string
+	rootPath  string
+	modified  map[*mir.Global]bool
+	ptrOffs   map[*sval]int64
+	uhDedup   map[string]int64
+	uhZeroOff int64
+}
+
+func (fc *freezeCtx) emit(g *mir.Global, sym mir.FrozenSym) {
+	fc.img.AddFrozen(g, sym)
+	fc.layout.SetAddress(g, mir.GlobalAddress{Section: sym.Section, Offset: sym.Offset, Size: sym.Size, Alignment: int(sym.Align)})
+}
+
+func (fc *freezeCtx) freezeItem(it initItem) error {
+	sizes := fc.root.TypesSizes
+	if s := fc.sources[it.o.Pkg()]; s != nil && s.TypesSizes != nil {
+		sizes = s.TypesSizes
+	}
+	img, layout := fc.img, fc.layout
+	if it.ep != nil {
+		switch it.ep.Kind {
+		case EmbedString:
+			se := internRodataStr(img, string(it.ep.Entries[0].Data))
+			ensureRodata(img)
+			layout.RodataStringsIR[it.g] = se
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: se.Offset, Size: se.Length, Align: 1, ElemCount: se.Length})
+		case EmbedBytes:
+			raw, sec, off := slices.Clone(it.ep.Entries[0].Data), ".rodata", int64(0)
+			info := mir.RodataSliceInfo{ElemType: types.Typ[types.Byte], Length: int64(len(raw)), Stride: 1, Align: 1, Raw: raw}
+			if !it.embedMut {
+				if len(raw) > 0 {
+					off = img.InternRodata(raw, 1)
+				} else {
+					ensureRodata(img)
+				}
+				info.Offset = off
+				layout.RodataSlicesIR[it.g] = info
+			} else {
+				sec = ".data"
+				b := raw
+				if len(b) == 0 {
+					b = []byte{0}
+				}
+				off = img.AllocData(b, 1)
+				info.Offset = off
+				layout.DataSlicesIR[it.g] = info
+			}
+			fc.emit(it.g, mir.FrozenSym{Section: sec, Offset: off, Size: int64(len(raw)), Align: 1, ElemCount: int64(len(raw))})
+		case EmbedFS:
+			fi, rels := freezeEmbedFS(it.ep.Entries, img)
+			ensureRodata(img)
+			layout.RodataEmbedFSIR[it.g] = fi
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: fi.FilesSliceOffset, Size: 24, Align: 8, ElemCount: fi.Count, Relocs: rels})
+		}
+		return nil
+	}
+	if it.val.kind != svMem && !it.isOrdSlice {
+		switch it.val.kind {
+		case svErrSentinel:
+			se := internRodataStr(img, it.val.key)
+			buf := make([]byte, 16)
+			binary.LittleEndian.PutUint64(buf[0:], uint64(se.Offset))
+			binary.LittleEndian.PutUint64(buf[8:], uint64(se.Length))
+			off := img.AllocRodata(buf, 8)
+			layout.RodataErrorSentinelsIR[it.g] = mir.RodataErrorSentinelInfo{Message: it.val.key, StrOffset: se.Offset, StrLen: se.Length, ObjOffset: off}
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: 16, Align: 8, Relocs: []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: se.Offset}}})
+		case svFunc:
+			layout.HydratedFuncGlobalsIR[it.g] = it.val.funcExpr
+			layout.SetAddress(it.g, mir.GlobalAddress{})
+		case svGodebug:
+			layout.SetAddress(it.g, mir.GlobalAddress{})
+		case svOnceFunc:
+			layout.FoldedOnceFuncsIR[it.g] = true
+			layout.SetAddress(it.g, mir.GlobalAddress{})
+		case svPtr:
+			if it.val.slot != nil && it.val.slot.kind == svStruct {
+				info, rels := serializeStructPtr(*it.val.slot, sizes, img)
+				ensureRodata(img)
+				layout.RodataStructPtrsIR[it.g] = info
+				fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Relocs: rels})
+				return nil
+			}
+			al, raw, off := max(1, it.val.align), it.val.bytes, int64(0)
+			if len(raw) > 0 {
+				off = img.InternRodata(raw, al)
+			} else {
+				ensureRodata(img)
+			}
+			layout.RodataMemPtrsIR[it.g] = mir.RodataMemFieldInfo{Type: it.val.elemType, Offset: off, Size: int64(len(raw)), Raw: raw}
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: int64(len(raw)), Align: int64(al)})
+		case svOnceVal:
+			fc.freezeOnceVal(it)
+		case svStrMap:
+			sm := mir.RodataStringMapInfo{ValType: it.val.strMap.ValType, Entries: slices.Clone(it.val.strMap.Entries)}
+			kvs := staticTableFromStringMap(&sm, img)
+			if mir.IsStringType(sm.ValType) {
+				ensureRodata(img)
+			}
+			layout.RodataStringMapsIR[it.g] = sm
+			img.AddFrozen(it.g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(kvs)), StaticTable: kvs})
+			layout.SetAddress(it.g, mir.GlobalAddress{})
+		case svSlice:
+			var rels []mir.FrozenReloc
+			if mir.IsStringType(it.val.elemType) {
+				es := make([]mir.RodataStringEntry, len(it.val.elems))
+				for i, x := range it.val.elems {
+					es[i] = internRodataStr(img, constant.StringVal(x.cval))
+					if es[i].Length > 0 {
+						rels = append(rels, mir.FrozenReloc{AtOffset: int64(i * 16), TargetSec: ".rodata", TargetOffset: es[i].Offset})
+					}
+				}
+				layout.RodataStringSlicesIR[it.g] = mir.RodataStringSliceInfo{ElemType: types.Typ[types.String], Elems: es}
+			} else {
+				es := make([]mir.RodataStructPtrInfo, len(it.val.elems))
+				for i, x := range it.val.elems {
+					var r []mir.FrozenReloc
+					es[i], r = serializeStructPtr(*x.slot, sizes, img)
+					rels = append(rels, r...)
+				}
+				layout.RodataStructPtrSlicesIR[it.g] = mir.RodataStructPtrSliceInfo{ElemType: it.val.elemType, Elems: es}
+			}
+			ensureRodata(img)
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(it.val.elems)), Relocs: rels})
+		case svStruct:
+			info, rels := serializeStructVal(it.val, sizes, img, fc.ptrOffs)
+			ensureRodata(img)
+			layout.RodataStructValsIR[it.g] = info
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Relocs: rels})
+		case svUnique:
+			if it.val.isNil {
+				layout.RodataUniqueHandlesIR[it.g] = mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, IsNil: true}
+				layout.SetAddress(it.g, mir.GlobalAddress{})
+				return nil
+			}
+			var off int64
+			if it.val.zeroSz {
+				if fc.uhZeroOff < 0 {
+					fc.uhZeroOff = img.AllocRodata(make([]byte, 8), 8)
+				}
+				off = fc.uhZeroOff
+			} else if prev, ok := fc.uhDedup[it.val.key]; ok {
+				off = prev
+			} else {
+				b := it.val.bytes
+				if len(b) == 0 {
+					b = []byte{0}
+				}
+				off = img.AllocRodata(b, max(1, it.val.align))
+				fc.uhDedup[it.val.key] = off
+			}
+			var svInfo *mir.RodataStructValInfo
+			var rels []mir.FrozenReloc
+			if it.val.slot != nil && it.val.slot.kind == svStruct {
+				v, r := serializeStructVal(*it.val.slot, sizes, img, fc.ptrOffs)
+				svInfo, rels = &v, r
+			}
+			layout.RodataUniqueHandlesIR[it.g] = mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, Offset: off, Size: int64(len(it.val.bytes)), CanonicalKey: it.val.key, StructVal: svInfo}
+			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: int64(len(it.val.bytes)), Align: int64(max(1, it.val.align)), Relocs: rels})
+		}
+		return nil
+	}
+	sec := ".bss"
+	if slices.ContainsFunc(it.val.bytes, func(x byte) bool { return x != 0 }) {
+		sec = ".data"
+	}
+	if it.explicit && !fc.modified[it.g] {
+		sec = ".rodata"
+	}
+	raw := it.val.bytes
+	if it.zSz {
+		raw = []byte{0}
+	}
+	var off int64
+	switch sec {
+	case ".rodata":
+		off = img.AllocRodata(raw, it.al)
+	case ".data":
+		off = img.AllocData(raw, it.al)
+	default:
+		off = img.AllocBSS(int64(len(raw)), it.al)
+	}
+	btfTyp, err := obj.BTFTypeForGo(it.o.Type(), fc.ruraqPkg, sizes)
+	if err != nil {
+		return globalErr(fc.sources, it.g, err.Error())
+	}
+	img.AddVariable(sec, obj.DataVariable{
+		Name: GlobalDataSymbolName(it.o, fc.rootPath), Offset: uint32(off), Size: uint32(it.size),
+		TypeName: types.TypeString(it.o.Type(), func(p *types.Package) string { return p.Path() }), Type: btfTyp,
+	})
+	sym := mir.FrozenSym{Section: sec, Offset: off, Size: int64(it.size), Align: int64(it.al), LoadTimeVar: sec == ".rodata" && !it.isOrdSlice && isLoadTimeVar(it.o, fc.rootPath)}
+	if it.isOrdSlice {
+		sym.ElemCount = it.val.sliceLen
+		layout.RodataSlicesIR[it.g] = mir.RodataSliceInfo{ElemType: it.val.elemType, Length: it.val.sliceLen, Stride: it.val.stride, Align: it.al, Offset: off, Raw: it.val.bytes}
+	}
+	fc.emit(it.g, sym)
+	return nil
+}
+
+func (fc *freezeCtx) freezeOnceVal(it initItem) {
+	img := fc.img
+	res, usesRO := make([]mir.FoldedOnceValueResult, len(it.val.elems)), false
+	var rels []mir.FrozenReloc
+	var tbl []mir.StaticKV
+	for i, e := range it.val.elems {
+		switch {
+		case e.kind == svNil:
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueNil, Type: e.typ, IsNil: true}
+		case e.kind == svScalar && mir.IsStringType(e.typ):
+			usesRO, res[i] = true, mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueString, Type: e.typ, String: internRodataStr(img, string(e.bytes)), Align: 1}
+		case e.kind == svScalar:
+			var bits uint64
+			for bi, bv := range e.bytes {
+				bits |= uint64(bv) << (8 * bi)
+			}
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueScalar, Type: e.typ, Scalar: e.cval, ScalarBits: bits, Align: max(1, e.align)}
+		case e.kind == svMem:
+			al, off := max(1, e.align), int64(0)
+			if len(e.bytes) > 0 {
+				off, usesRO = img.InternRodata(e.bytes, al), true
+			}
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueMem, Type: e.typ, Align: al, Mem: mir.RodataMemFieldInfo{Type: e.typ, Offset: off, Size: int64(len(e.bytes)), Raw: slices.Clone(e.bytes)}}
+		case e.kind == svPtr:
+			al, off := max(1, e.align), int64(0)
+			if !e.isNil {
+				off, usesRO = img.InternRodata(e.bytes, al), true
+				rels = append(rels, mir.FrozenReloc{AtOffset: int64(i * 8), TargetSec: ".rodata", TargetOffset: off})
+			}
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValuePtr, Type: e.typ, IsNil: e.isNil, Align: al, Mem: mir.RodataMemFieldInfo{Type: e.elemType, Offset: off, Size: int64(len(e.bytes)), Raw: slices.Clone(e.bytes)}}
+		case e.kind == svSlice && e.elems != nil:
+			var es []mir.RodataStringEntry
+			if !e.isNil {
+				es, usesRO = make([]mir.RodataStringEntry, len(e.elems)), true
+				for j, x := range e.elems {
+					es[j] = internRodataStr(img, constant.StringVal(x.cval))
+				}
+			}
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueStringSlice, Type: e.typ, IsNil: e.isNil, StringSlice: mir.RodataStringSliceInfo{ElemType: types.Typ[types.String], Elems: es}}
+		case e.kind == svSlice:
+			al, off := max(1, e.align), int64(0)
+			if !e.isNil {
+				if len(e.bytes) > 0 {
+					off = img.InternRodata(e.bytes, al)
+				}
+				usesRO, rels = true, append(rels, mir.FrozenReloc{AtOffset: int64(i * 24), TargetSec: ".rodata", TargetOffset: off})
+			}
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueSlice, Type: e.typ, IsNil: e.isNil, Align: al, Slice: mir.RodataSliceInfo{ElemType: e.elemType, Length: e.sliceLen, Stride: e.stride, Align: al, Offset: off, Raw: slices.Clone(e.bytes)}}
+		case e.kind == svStrMap:
+			var sm mir.RodataStringMapInfo
+			if !e.isNil && e.strMap != nil {
+				sm = mir.RodataStringMapInfo{ValType: e.strMap.ValType, Entries: slices.Clone(e.strMap.Entries)}
+				tbl, usesRO = staticTableFromStringMap(&sm, img), usesRO || mir.IsStringType(sm.ValType)
+			}
+			res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueStringMap, Type: e.typ, IsNil: e.isNil || e.strMap == nil, StringMap: sm}
+		}
+	}
+	fc.layout.FoldedOnceValuesIR[it.g] = mir.FoldedOnceValueInfo{Results: res}
+	sec := ""
+	if usesRO {
+		ensureRodata(img)
+		sec = ".rodata"
+	}
+	fc.emit(it.g, mir.FrozenSym{Section: sec, Relocs: rels, StaticTable: tbl})
+}
+
 func PlanGlobalDataIR(layout *mir.GlobalLayout, mod *mir.Module, pkgMod map[*types.Var]bool, sources SourcePackageMap, root *SourcePackage, ruraqPkg string, hooks GlobalPlanHooks) (*mir.GlobalLayout, error) {
 	if layout == nil {
 		layout = mir.NewGlobalLayout()
@@ -3459,14 +3564,6 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, mod *mir.Module, pkgMod map[*typ
 		}
 	}
 
-	type initItem struct {
-		g                                   *mir.Global
-		o                                   *types.Var
-		val                                 sval
-		ep                                  *EmbedVarPlan
-		embedMut, explicit, zSz, isOrdSlice bool
-		size, al                            int
-	}
 	var items []initItem
 	for _, p := range ordered {
 		src := sources[p]
@@ -3581,252 +3678,16 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, mod *mir.Module, pkgMod map[*typ
 		return lp.Filename < rp.Filename || (lp.Filename == rp.Filename && (lp.Offset < rp.Offset || (lp.Offset == rp.Offset && items[i].o.Name() < items[j].o.Name())))
 	})
 
-	img, ptrOffs, uhDedup, uhZeroOff, rootPath := mir.NewImage(), map[*sval]int64{}, map[string]int64{}, int64(-1), root.Types.Path()
-	emit := func(g *mir.Global, sym mir.FrozenSym) {
-		img.AddFrozen(g, sym)
-		layout.SetAddress(g, mir.GlobalAddress{Section: sym.Section, Offset: sym.Offset, Size: sym.Size, Alignment: int(sym.Align)})
+	fc := &freezeCtx{
+		layout: layout, img: mir.NewImage(), sources: sources, root: root, ruraqPkg: ruraqPkg,
+		rootPath: root.Types.Path(), modified: modified, ptrOffs: map[*sval]int64{}, uhDedup: map[string]int64{}, uhZeroOff: -1,
 	}
 	for _, it := range items {
-		sizes := root.TypesSizes
-		if s := sources[it.o.Pkg()]; s != nil && s.TypesSizes != nil {
-			sizes = s.TypesSizes
+		if err := fc.freezeItem(it); err != nil {
+			return nil, err
 		}
-		if it.ep != nil {
-			switch it.ep.Kind {
-			case EmbedString:
-				se := internRodataStr(img, string(it.ep.Entries[0].Data))
-				ensureRodata(img)
-				layout.RodataStringsIR[it.g] = se
-				emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: se.Offset, Size: se.Length, Align: 1, ElemCount: se.Length})
-			case EmbedBytes:
-				raw, sec, off := slices.Clone(it.ep.Entries[0].Data), ".rodata", int64(0)
-				if !it.embedMut {
-					if len(raw) > 0 {
-						off = img.InternRodata(raw, 1)
-					} else {
-						ensureRodata(img)
-					}
-					layout.RodataSlicesIR[it.g] = mir.RodataSliceInfo{ElemType: types.Typ[types.Byte], Length: int64(len(raw)), Stride: 1, Align: 1, Offset: off, Raw: raw}
-				} else {
-					sec = ".data"
-					b := raw
-					if len(b) == 0 {
-						b = []byte{0}
-					}
-					off = img.AllocData(b, 1)
-					layout.DataSlicesIR[it.g] = mir.RodataSliceInfo{ElemType: types.Typ[types.Byte], Length: int64(len(raw)), Stride: 1, Align: 1, Offset: off, Raw: raw}
-				}
-				emit(it.g, mir.FrozenSym{Section: sec, Offset: off, Size: int64(len(raw)), Align: 1, ElemCount: int64(len(raw))})
-			case EmbedFS:
-				fi, rels := freezeEmbedFS(it.ep.Entries, img)
-				ensureRodata(img)
-				layout.RodataEmbedFSIR[it.g] = fi
-				emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: fi.FilesSliceOffset, Size: 24, Align: 8, ElemCount: fi.Count, Relocs: rels})
-			}
-			continue
-		}
-		if it.val.kind != svMem && !it.isOrdSlice {
-			switch it.val.kind {
-			case svErrSentinel:
-				se := internRodataStr(img, it.val.key)
-				buf := make([]byte, 16)
-				binary.LittleEndian.PutUint64(buf[0:], uint64(se.Offset))
-				binary.LittleEndian.PutUint64(buf[8:], uint64(se.Length))
-				off := img.AllocRodata(buf, 8)
-				layout.RodataErrorSentinelsIR[it.g] = mir.RodataErrorSentinelInfo{Message: it.val.key, StrOffset: se.Offset, StrLen: se.Length, ObjOffset: off}
-				emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: 16, Align: 8, Relocs: []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: se.Offset}}})
-			case svFunc:
-				layout.HydratedFuncGlobalsIR[it.g] = it.val.funcExpr
-				layout.SetAddress(it.g, mir.GlobalAddress{})
-			case svGodebug:
-				layout.SetAddress(it.g, mir.GlobalAddress{})
-			case svOnceFunc:
-				layout.FoldedOnceFuncsIR[it.g] = true
-				layout.SetAddress(it.g, mir.GlobalAddress{})
-			case svPtr:
-				if it.val.slot != nil && it.val.slot.kind == svStruct {
-					info, rels := serializeStructPtr(*it.val.slot, sizes, img)
-					ensureRodata(img)
-					layout.RodataStructPtrsIR[it.g] = info
-					emit(it.g, mir.FrozenSym{Section: ".rodata", Relocs: rels})
-					continue
-				}
-				al, raw, off := max(1, it.val.align), it.val.bytes, int64(0)
-				if len(raw) > 0 {
-					off = img.InternRodata(raw, al)
-				} else {
-					ensureRodata(img)
-				}
-				layout.RodataMemPtrsIR[it.g] = mir.RodataMemFieldInfo{Type: it.val.elemType, Offset: off, Size: int64(len(raw)), Raw: raw}
-				emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: int64(len(raw)), Align: int64(al)})
-			case svOnceVal:
-				res, usesRO := make([]mir.FoldedOnceValueResult, len(it.val.elems)), false
-				var rels []mir.FrozenReloc
-				var tbl []mir.StaticKV
-				for i, e := range it.val.elems {
-					switch {
-					case e.kind == svNil:
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueNil, Type: e.typ, IsNil: true}
-					case e.kind == svScalar && mir.IsStringType(e.typ):
-						usesRO, res[i] = true, mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueString, Type: e.typ, String: internRodataStr(img, string(e.bytes)), Align: 1}
-					case e.kind == svScalar:
-						var bits uint64
-						for bi, bv := range e.bytes {
-							bits |= uint64(bv) << (8 * bi)
-						}
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueScalar, Type: e.typ, Scalar: e.cval, ScalarBits: bits, Align: max(1, e.align)}
-					case e.kind == svMem:
-						al, off := max(1, e.align), int64(0)
-						if len(e.bytes) > 0 {
-							off, usesRO = img.InternRodata(e.bytes, al), true
-						}
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueMem, Type: e.typ, Align: al, Mem: mir.RodataMemFieldInfo{Type: e.typ, Offset: off, Size: int64(len(e.bytes)), Raw: slices.Clone(e.bytes)}}
-					case e.kind == svPtr:
-						al, off := max(1, e.align), int64(0)
-						if !e.isNil {
-							off, usesRO = img.InternRodata(e.bytes, al), true
-							rels = append(rels, mir.FrozenReloc{AtOffset: int64(i * 8), TargetSec: ".rodata", TargetOffset: off})
-						}
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValuePtr, Type: e.typ, IsNil: e.isNil, Align: al, Mem: mir.RodataMemFieldInfo{Type: e.elemType, Offset: off, Size: int64(len(e.bytes)), Raw: slices.Clone(e.bytes)}}
-					case e.kind == svSlice && e.elems != nil:
-						var es []mir.RodataStringEntry
-						if !e.isNil {
-							es, usesRO = make([]mir.RodataStringEntry, len(e.elems)), true
-							for j, x := range e.elems {
-								es[j] = internRodataStr(img, constant.StringVal(x.cval))
-							}
-						}
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueStringSlice, Type: e.typ, IsNil: e.isNil, StringSlice: mir.RodataStringSliceInfo{ElemType: types.Typ[types.String], Elems: es}}
-					case e.kind == svSlice:
-						al, off := max(1, e.align), int64(0)
-						if !e.isNil {
-							if len(e.bytes) > 0 {
-								off = img.InternRodata(e.bytes, al)
-							}
-							usesRO, rels = true, append(rels, mir.FrozenReloc{AtOffset: int64(i * 24), TargetSec: ".rodata", TargetOffset: off})
-						}
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueSlice, Type: e.typ, IsNil: e.isNil, Align: al, Slice: mir.RodataSliceInfo{ElemType: e.elemType, Length: e.sliceLen, Stride: e.stride, Align: al, Offset: off, Raw: slices.Clone(e.bytes)}}
-					case e.kind == svStrMap:
-						var sm mir.RodataStringMapInfo
-						if !e.isNil && e.strMap != nil {
-							sm = mir.RodataStringMapInfo{ValType: e.strMap.ValType, Entries: slices.Clone(e.strMap.Entries)}
-							tbl, usesRO = staticTableFromStringMap(&sm, img), usesRO || mir.IsStringType(sm.ValType)
-						}
-						res[i] = mir.FoldedOnceValueResult{Kind: mir.FoldedOnceValueStringMap, Type: e.typ, IsNil: e.isNil || e.strMap == nil, StringMap: sm}
-					}
-				}
-				layout.FoldedOnceValuesIR[it.g] = mir.FoldedOnceValueInfo{Results: res}
-				sec := ""
-				if usesRO {
-					ensureRodata(img)
-					sec = ".rodata"
-				}
-				emit(it.g, mir.FrozenSym{Section: sec, Relocs: rels, StaticTable: tbl})
-			case svStrMap:
-				sm := mir.RodataStringMapInfo{ValType: it.val.strMap.ValType, Entries: slices.Clone(it.val.strMap.Entries)}
-				kvs := staticTableFromStringMap(&sm, img)
-				if mir.IsStringType(sm.ValType) {
-					ensureRodata(img)
-				}
-				layout.RodataStringMapsIR[it.g] = sm
-				img.AddFrozen(it.g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(kvs)), StaticTable: kvs})
-				layout.SetAddress(it.g, mir.GlobalAddress{})
-			case svSlice:
-				var rels []mir.FrozenReloc
-				if mir.IsStringType(it.val.elemType) {
-					es := make([]mir.RodataStringEntry, len(it.val.elems))
-					for i, x := range it.val.elems {
-						es[i] = internRodataStr(img, constant.StringVal(x.cval))
-						if es[i].Length > 0 {
-							rels = append(rels, mir.FrozenReloc{AtOffset: int64(i * 16), TargetSec: ".rodata", TargetOffset: es[i].Offset})
-						}
-					}
-					layout.RodataStringSlicesIR[it.g] = mir.RodataStringSliceInfo{ElemType: types.Typ[types.String], Elems: es}
-				} else {
-					es := make([]mir.RodataStructPtrInfo, len(it.val.elems))
-					for i, x := range it.val.elems {
-						var r []mir.FrozenReloc
-						es[i], r = serializeStructPtr(*x.slot, sizes, img)
-						rels = append(rels, r...)
-					}
-					layout.RodataStructPtrSlicesIR[it.g] = mir.RodataStructPtrSliceInfo{ElemType: it.val.elemType, Elems: es}
-				}
-				ensureRodata(img)
-				emit(it.g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(it.val.elems)), Relocs: rels})
-			case svStruct:
-				info, rels := serializeStructVal(it.val, sizes, img, ptrOffs)
-				ensureRodata(img)
-				layout.RodataStructValsIR[it.g] = info
-				emit(it.g, mir.FrozenSym{Section: ".rodata", Relocs: rels})
-			case svUnique:
-				if it.val.isNil {
-					layout.RodataUniqueHandlesIR[it.g] = mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, IsNil: true}
-					layout.SetAddress(it.g, mir.GlobalAddress{})
-					continue
-				}
-				var off int64
-				if it.val.zeroSz {
-					if uhZeroOff < 0 {
-						uhZeroOff = img.AllocRodata(make([]byte, 8), 8)
-					}
-					off = uhZeroOff
-				} else if prev, ok := uhDedup[it.val.key]; ok {
-					off = prev
-				} else {
-					b := it.val.bytes
-					if len(b) == 0 {
-						b = []byte{0}
-					}
-					off = img.AllocRodata(b, max(1, it.val.align))
-					uhDedup[it.val.key] = off
-				}
-				var svInfo *mir.RodataStructValInfo
-				var rels []mir.FrozenReloc
-				if it.val.slot != nil && it.val.slot.kind == svStruct {
-					v, r := serializeStructVal(*it.val.slot, sizes, img, ptrOffs)
-					svInfo, rels = &v, r
-				}
-				layout.RodataUniqueHandlesIR[it.g] = mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, Offset: off, Size: int64(len(it.val.bytes)), CanonicalKey: it.val.key, StructVal: svInfo}
-				emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: int64(len(it.val.bytes)), Align: int64(max(1, it.val.align)), Relocs: rels})
-			}
-			continue
-		}
-		sec := ".bss"
-		if slices.ContainsFunc(it.val.bytes, func(x byte) bool { return x != 0 }) {
-			sec = ".data"
-		}
-		if it.explicit && !modified[it.g] {
-			sec = ".rodata"
-		}
-		raw := it.val.bytes
-		if it.zSz {
-			raw = []byte{0}
-		}
-		var off int64
-		switch sec {
-		case ".rodata":
-			off = img.AllocRodata(raw, it.al)
-		case ".data":
-			off = img.AllocData(raw, it.al)
-		default:
-			off = img.AllocBSS(int64(len(raw)), it.al)
-		}
-		btfTyp, err := obj.BTFTypeForGo(it.o.Type(), ruraqPkg, sizes)
-		if err != nil {
-			return nil, globalErr(sources, it.g, err.Error())
-		}
-		img.AddVariable(sec, obj.DataVariable{
-			Name: GlobalDataSymbolName(it.o, rootPath), Offset: uint32(off), Size: uint32(it.size),
-			TypeName: types.TypeString(it.o.Type(), func(p *types.Package) string { return p.Path() }), Type: btfTyp,
-		})
-		sym := mir.FrozenSym{Section: sec, Offset: off, Size: int64(it.size), Align: int64(it.al), LoadTimeVar: sec == ".rodata" && !it.isOrdSlice && isLoadTimeVar(it.o, rootPath)}
-		if it.isOrdSlice {
-			sym.ElemCount = it.val.sliceLen
-			layout.RodataSlicesIR[it.g] = mir.RodataSliceInfo{ElemType: it.val.elemType, Length: it.val.sliceLen, Stride: it.val.stride, Align: it.al, Offset: off, Raw: it.val.bytes}
-		}
-		emit(it.g, sym)
 	}
-	layout.Image = img
-	layout.Sections = img.Sections()
+	layout.Image = fc.img
+	layout.Sections = fc.img.Sections()
 	return layout, nil
 }
