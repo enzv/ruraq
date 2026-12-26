@@ -486,9 +486,13 @@ func VerifyEmitted(insns asm.Instructions, frameUsed int16) error {
 	return err
 }
 
-// VerifyEmittedForTarget runs abstract verification under target's capabilities.
+// VerifyEmittedForTarget runs abstract verification over an entry program under
+// target's capabilities. Entry programs return a single scalar in R0, so
+// HasRegPairRet16 is cleared for the entry exit check.
 func VerifyEmittedForTarget(insns asm.Instructions, frameUsed int16, target Target) error {
-	_, err := AnalyzeAndVerifyWithOptions(insns, frameUsed, InitialVerifyRegs(true), VerifyOptionsForTarget(target))
+	opts := VerifyOptionsForTarget(target)
+	opts.HasRegPairRet16 = false
+	_, err := AnalyzeAndVerifyWithOptions(insns, frameUsed, InitialVerifyRegs(true), opts)
 	return err
 }
 
