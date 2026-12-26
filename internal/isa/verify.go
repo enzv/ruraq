@@ -872,14 +872,16 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 			}
 		}
 		dst := regs[inst.Dst]
-		if alu != asm.Mov && dst.Class == PtrUnknown {
+		if alu != asm.Mov && (dst.Class == PtrUnknown || op.Source() == asm.RegSource && rhs.Class == PtrUnknown) {
 			if !is32 && (alu == asm.Add || alu == asm.Sub) {
 				if alu == asm.Sub && op.Source() == asm.RegSource && rhs.Class >= PtrStack {
 					regs[inst.Dst] = ValUnknownScalar()
-				} else {
+				} else if dst.Class == PtrUnknown || alu == asm.Add {
 					v := ValPtr(PtrUnknown, 0, 0, 0)
 					v.Align = 1
 					regs[inst.Dst] = v
+				} else {
+					regs[inst.Dst] = ValUnknownScalar()
 				}
 				return nil
 			}

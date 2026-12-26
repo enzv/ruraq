@@ -6488,6 +6488,7 @@ func staticSlogVariadicIR(value *ValueIR, function *FunctionIR, consumed map[*In
 		}
 	}
 	consumed[slice] = true
+	consumed[base.Def] = true
 	return values, true
 }
 

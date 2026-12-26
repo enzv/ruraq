@@ -3433,6 +3433,7 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 				}
 				plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectKptrAcquire, Object: slot.ObjectType, Kfunc: slot.Resource.AcquireKfunc, Slot: slot, PtrExtractIR: call}
 				plan.Allocations = append(plan.Allocations, call)
+				comp.HasTaskOwnership = comp.HasTaskOwnership || slot.Resource.AcquireKfunc == taskAcquireKfunc
 				comp.HasKernelSocket = comp.HasKernelSocket || slot.Resource.GoTypeName == "KernelSocket"
 				comp.HasRCU = comp.HasRCU || slot.Resource.RequiresRCUOnKptrAcq
 			case taskOwnershipKfuncIR(callee, pkgPath) == taskAcquireKfunc:
@@ -3441,6 +3442,7 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 				}
 				plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectAllocate, Kfunc: taskAcquireKfunc, PtrExtractIR: call}
 				plan.Allocations = append(plan.Allocations, call)
+				comp.HasTaskOwnership = true
 			case isObjectFunctionIntrinsic(callee, pkgPath, "NewObject"):
 				if len(objectCallExplicitArgs(call)) != 0 || call.ID == NoValue {
 					return nil, resourceSourceError(fn, call.Position, "NewObject requires no arguments and a pointer result")
