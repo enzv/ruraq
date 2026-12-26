@@ -784,10 +784,6 @@ func quietNaN(value, quietBit uint64) uint64 {
 	return value | quietBit
 }
 
-// -----------------------------------------------------------------------------
-// Self-hosted Go AST -> BPF compiler for the pure-Go routines above.
-// -----------------------------------------------------------------------------
-
 type sfType uint8
 
 const (
@@ -2165,10 +2161,6 @@ func LowerSoftFloatSubprogram(sym string) (asm.Instructions, *btf.Func, error) {
 	}
 	return b.code, meta, nil
 }
-
-// -----------------------------------------------------------------------------
-// Backend lowering entry points (replacing internal/bpf/float.go).
-// -----------------------------------------------------------------------------
 
 type floatBitsOperation uint8
 

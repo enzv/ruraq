@@ -3807,8 +3807,6 @@ func PopulateMapFacts(plan *FunctionPlan, persistent *persistentResourcePlan, re
 
 const bpfFlagSleepable uint32 = 0x10
 
-// --- Atomic analysis (moved from internal/bpf/intrinsic.go) ---
-
 type AtomicOperationName string
 
 const (
@@ -4084,8 +4082,6 @@ func validateAtomicArgumentsIR(operation AtomicOperationName, function *Function
 	}
 	return nil
 }
-
-// --- Kernel contract & intrinsic predicates (moved from internal/bpf/intrinsic.go) ---
 
 func isIntrinsicExternal(function *ExternalFunc, packagePath, name string) bool {
 	if function == nil {

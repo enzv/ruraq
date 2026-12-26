@@ -2385,8 +2385,6 @@ func (b *backend) lowerRuntimeSecretDoIR(callIR *InstructionIR) error {
 	return nil
 }
 
-// --- log/slog compilation & lowering ---
-
 type slogCompilation struct {
 	calls         map[*InstructionIR]*slogCallSite
 	consumed      map[*FunctionIR]map[*InstructionIR]bool

@@ -325,8 +325,6 @@ func SentinelErrorCodeObject(o *types.Var, pkg string) (uint64, bool) {
 	return mir.BPFErrorTagSentinel | uint64(max(h.Sum32(), 100)), true
 }
 
-// --- IR mutation & aliasing analysis ---
-
 func irCallObj(c *mir.CallCommon) *types.Func {
 	if c == nil {
 		return nil
@@ -689,8 +687,6 @@ func roGlobalMod(fns []*mir.Func, t *mir.Global, op mir.Op, tok token.Token, m r
 func RodataStringMapModifiedIR(fns []*mir.Func, t *mir.Global) bool {
 	return roGlobalMod(fns, t, mir.OpUnOp, token.MUL, roModMap)
 }
-
-// --- Unified static value & scalar/constant helpers ---
 
 type svalKind uint8
 
@@ -1081,8 +1077,6 @@ func canonicalStructKey(elem types.Type, sv sval, sizes types.Sizes) string {
 	b.WriteByte('}')
 	return b.String()
 }
-
-// --- MIR static interpreter & SSA->MIR bridge ---
 
 type mirExec struct {
 	sizes      types.Sizes
@@ -1906,8 +1900,6 @@ func runEvalMIROnPlan(plan *pkgInitPlan, mod *mir.Module, sizes types.Sizes) ([]
 	return rets, token.NoPos, nil
 }
 
-// --- Compact fail-closed AST backward slicer ---
-
 func collectPkgFuncs(src *SourcePackage) (map[*types.Func]*ast.FuncDecl, []*ast.FuncDecl) {
 	local := map[*types.Func]*ast.FuncDecl{}
 	var inits []*ast.FuncDecl
@@ -2307,8 +2299,6 @@ func orderInitPkgs(root *types.Package, needed map[*types.Package]bool, sources 
 	}
 	return out
 }
-
-// --- Unified InitOrder evaluator & EvalMIR driver ---
 
 type (
 	initShared struct {
@@ -2912,8 +2902,6 @@ func planPackageInits(src *SourcePackage, shared *initShared, usedVars map[*type
 	}
 	return plan
 }
-
-// --- mir.Image serialization & PlanGlobalDataIR ---
 
 func internRodataStr(img *mir.Image, s string) mir.RodataStringEntry {
 	if s == "" {

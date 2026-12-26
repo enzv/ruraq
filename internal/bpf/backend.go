@@ -10231,8 +10231,6 @@ func arenaAddressSpaceCast(register asm.Register) asm.Instruction {
 	}
 }
 
-// --- Exported API for root internal/ and sibling host bridges ---
-
 // Backend lowers one verified MIR function into BPF instructions.
 type Backend = backend
 
@@ -10613,8 +10611,6 @@ func FromMIRKernelOperationContract(op mir.KernelOperationContract) KernelOperat
 	}
 }
 
-// --- Thin bridge exports for internal/compiler.go ---
-
 func IsContextType(typ types.Type, packagePath, name string) bool {
 	return isContextType(typ, packagePath, name)
 }
@@ -10731,8 +10727,6 @@ func IsScratchpadSliceElementType(typ types.Type) bool { return isScratchpadSlic
 
 // IsScalar reports whether typ is a scalar register type.
 func IsScalar(typ types.Type) bool { return isScalar(typ) }
-
-// --- Test-helper exports for root internal/*_test.go ---
 
 func StaticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (mir.StaticSliceLayout, bool) {
 	return check.StaticSliceLayoutOfIR(function, value, visiting)

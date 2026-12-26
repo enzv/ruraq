@@ -2291,8 +2291,6 @@ func AnalyzerSourcePackages(pass *analysis.Pass) SourcePackageMap {
 	return SourcePackageMap{pass.Pkg: &SourcePackage{Package: p, Root: true}}
 }
 
-// --- //go:embed ---
-
 type (
 	EmbedKind    uint8
 	EmbedEntry   = mir.EmbedEntry
@@ -2674,8 +2672,6 @@ func resolveEmbedPatterns(pkgDir string, pats []string, kind EmbedKind) ([]Embed
 	sort.Slice(entries, func(i, j int) bool { return EmbedFileLess(entries[i].Name, entries[j].Name) })
 	return entries, nil
 }
-
-// --- //ruraq:* table-driven directive parser ---
 
 type (
 	StructOpsTableBinding struct {

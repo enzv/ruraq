@@ -989,8 +989,6 @@ func (analysis *FunctionAnalysis) HasAddressPointerIR(value *Value, instruction 
 	return true
 }
 
-// --- Map planning types ---
-
 // MapOpKind identifies a BPF map operation.
 type MapOpKind uint8
 
@@ -1121,8 +1119,6 @@ type PersistentResourcePlan struct {
 	StackElemLoads  map[*Inst]*Inst
 	RedirectFusions map[*Inst]RedirectFusionPlan
 }
-
-// --- Dynamic object, kptr, socket, file, and arena ownership types ---
 
 // TaskReleaseKfunc is the kernel kfunc releasing a task_struct reference.
 const TaskReleaseKfunc = "bpf_task_release"
@@ -1261,8 +1257,6 @@ func (plan *ArenaFunctionPlan) Call(call *Inst) (ArenaOperation, bool) {
 type ArenaCompilation struct {
 	Functions map[*Func]*ArenaFunctionPlan
 }
-
-// --- Channel and async workqueue/timer planning types ---
 
 const (
 	ChannelHeadOffset          = 4
@@ -1444,8 +1438,6 @@ type AsyncKfuncIDs struct {
 	SetCallbackName string
 	Start           btf.TypeID
 }
-
-// --- Scratchpad, budget, and loop planning types ---
 
 const (
 	MaxScratchpadValueSize = 32 << 10

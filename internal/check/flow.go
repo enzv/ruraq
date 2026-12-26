@@ -9230,8 +9230,6 @@ func packetInstructionIR(analysis *functionAnalysis, instruction *InstructionIR)
 	return analysisPacketInstructionIR(analysis, instruction)
 }
 
-// --- Slice, pointer, provenance, and string analysis (moved from internal/bpf/mem.go & builtin.go) ---
-
 func sliceFeedsStringConversionIR(value *ValueIR) bool {
 	if value == nil || value.Function == nil {
 		return false

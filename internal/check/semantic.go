@@ -5447,8 +5447,6 @@ func valueMayCarryReference(typ types.Type) bool {
 	return false
 }
 
-// --- Stdlib / builtin MIR analysis (moved from internal/bpf/builtin.go & softfloat.go) ---
-
 func isExternalPackageFunction(function *ExternalFunc, packagePath string) bool {
 	return function != nil && function.Object != nil && function.Object.Pkg() != nil &&
 		function.PkgPath == packagePath && function.Object.Pkg().Path() == packagePath
