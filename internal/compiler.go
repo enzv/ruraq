@@ -379,7 +379,7 @@ func (compiler *Compiler) compileProgramObject(path, entry string, contract prog
 	result.contract.setELFMetadata(result.program)
 	result.program.ByteOrder = byteOrder
 	includeBTF = result.includeBTF || includeBTF
-	object, err := writeELFObject(result.program, &result.contract, result.functionSymbols, result.maps, result.mapResources, result.dataSections, byteOrder, includeBTF, result.coreRelocations, result.btfTypes, result.btfSources, compiler.sourcePackagePath, result.contract.structOps, result.slogSites)
+	object, err := obj.WriteELFObject(result.program, true, result.contract.target.table, result.functionSymbols, result.maps, toObjMapDescriptors(result.mapResources, result.maps), result.dataSections, byteOrder, includeBTF, result.coreRelocations, result.btfTypes, result.btfSources, compiler.sourcePackagePath, result.contract.structOps, result.slogSites)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -429,28 +429,25 @@ type compileResult struct {
 	slogSites              []SlogSite
 }
 
-func skbDynptrBTF() *btf.Func {
-	return &btf.Func{Name: "bpf_dynptr_from_skb", Linkage: btf.ExternFunc, Type: &btf.FuncProto{
-		Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
-		Params: []btf.FuncParam{
-			{Name: "s", Type: &btf.Pointer{Target: &btf.Struct{Name: "__sk_buff"}}},
-			{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
-			{Name: "ptr__uninit", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr"}}},
-		},
-	}}
-}
-
 func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *check.ArenaCompilation, async *check.AsyncCompilation, channels *channelCompilation, instructions asm.Instructions, usesIterNum bool) []btf.Type {
 	types := check.AsyncKfuncBTFTypes(async)
 	types = append(types, check.ChannelKfuncBTFTypes(channels)...)
 	if usesIterNum {
 		types = append(types, bpf.IterNumKfuncBTFTypes()...)
 	}
-	for _, kfunc := range obj.ReferencedKfuncNames(instructions) {
-		if kfunc == "bpf_dynptr_from_skb" {
-			types = append(types, skbDynptrBTF())
-			break
-		}
+	if slices.Contains(obj.ReferencedKfuncNames(instructions), "bpf_dynptr_from_skb") {
+		types = append(types, &btf.Func{
+			Name:    "bpf_dynptr_from_skb",
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+				Params: []btf.FuncParam{
+					{Name: "s", Type: &btf.Pointer{Target: &btf.Struct{Name: "__sk_buff"}}},
+					{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
+					{Name: "ptr__uninit", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr"}}},
+				},
+			},
+		})
 	}
 	if dynamicObjects != nil {
 		types = append(types, check.DynamicObjectKfuncBTFTypes()...)
@@ -657,6 +654,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		return nil, err
 	}
 	kind := contract.kind
+	target := isa.TargetForBTF(contract.kernelBTF)
+	if contract.kind == ebpf.Extension {
+		if err := check.ValidateFreplaceTargetIR(contract.mirContract()); err != nil {
+			return nil, err
+		}
+	}
 	if contract.target.kind != targetFreplace || contract.target.reference == "" {
 		if err := contract.resolveEntryABI(); err != nil {
 			return nil, err
@@ -692,7 +695,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if pkg.Types == nil || pkg.TypesInfo == nil || pkg.Fset == nil {
 		return nil, FormatError("ruraq: package loader returned incomplete type information")
 	}
-	if err := validateKernelProjectionDeclarations(pkg.Types, pkg.Fset, compiler.sourcePackagePath); err != nil {
+	if err := check.ValidateKernelProjectionDeclarations(pkg.Types, pkg.Fset, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
 	packageSources := make(loader.SourcePackageMap, len(loaded.Sources))
@@ -817,7 +820,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		return nil, err
 	}
 	if entryIR := moduleIR.Entry; entryIR != nil {
-		if err := preflightSlogCalls(entryIR, packageSources); err != nil {
+		if err := bpf.PreflightSlogCalls(entryIR, toMIRSources(packageSources)); err != nil {
 			return nil, err
 		}
 	}
@@ -849,7 +852,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		preInlineStdlib["reflect"] = struct{}{}
 		irMutated = true
 	}
-	if refineInlineSubprogramsIR(moduleIR, inlineEntrySet, pkg.TypesSizes) > 0 {
+	if check.RefineInlineSubprogramsIR(moduleIR, inlineEntrySet, pkg.TypesSizes, check.InlineHooks{
+		IsMemoryType:                      bpf.IsMemoryType,
+		IsReadOnlyStructPointerGlobalType: loader.IsReadOnlyStructPointerGlobalType,
+		Target:                            &target,
+	}) > 0 {
 		irMutated = true
 	}
 	if loader.FoldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
@@ -896,7 +903,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err := check.CheckPostInlineCallDepthIR(moduleIR, maxCallDepth); err != nil {
 		return nil, err
 	}
-	persistentResources, err := planResourcesIR(moduleIR, packageSources, compiler.sourcePackagePath)
+	persistentResources, err := check.PlanResourcesIR(moduleIR, toMIRSources(packageSources), compiler.sourcePackagePath)
 	if err != nil {
 		return nil, err
 	}
@@ -921,11 +928,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			}
 		}
 	}
-	resources, mapSpecs, err := compiler.discoverMapsIR(moduleIR, packageSources, compiler.sourcePackagePath)
+	resources, mapSpecs, err := check.DiscoverMapsIR(moduleIR, toMIRSources(packageSources), compiler.sourcePackagePath)
 	if err != nil {
 		return nil, err
 	}
-	scratchpads, err := planLargeLocalScratchpadsWithMapsIR(moduleIR, allowMaps)
+	scratchpads, err := check.PlanLargeLocalScratchpads(moduleIR, allowMaps, checkEscapeHooks())
 	if err != nil {
 		return nil, err
 	}
@@ -982,9 +989,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 				if _, err := bpf.ValidateKfuncBTFPrototype(sym, refBTF); err != nil {
 					return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
 				}
-				if op, ok := bpf.LookupKernelOperationContract(sym); ok {
-					if err := validateKfuncExecutionContract(op, contract, entry); err != nil {
-						return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
+				for _, spec := range mir.KernelCallSpecs() {
+					if spec.BTFSymbol == sym {
+						if err := check.ValidateKfuncExecutionForTarget(spec.Operation, contract.mirContract(), entry, false, &target); err != nil {
+							return nil, wrapSourceError(pkg.Fset, selected.Pos(), err)
+						}
+						break
 					}
 				}
 			}
@@ -1019,7 +1029,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if arena != nil {
 		includeBTF = true
 	}
-	globalData, err := planGlobalDataFromModuleIR(packageSources, moduleIR, packageModifiedGlobals, compiler.sourcePackagePath)
+	globalData, err := loader.PlanGlobalDataFromModuleIR(packageSources, moduleIR, packageModifiedGlobals, compiler.sourcePackagePath, globalPlanHooks())
 	if err != nil {
 		return nil, err
 	}
@@ -1057,12 +1067,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		return nil, err
 	}
 	if len(async.Sites) != 0 {
-		if err := validateAsyncBTFABIIR(moduleIR, moduleIR.Entry, packageSources, compiler.sourcePackagePath); err != nil {
+		if err := check.ValidateAsyncBTFABIIR(moduleIR, moduleIR.Entry, toMIRSources(packageSources), compiler.sourcePackagePath); err != nil {
 			return nil, err
 		}
 	}
 	effectSummaries := regionEffects
-	entrySlices, entryKernels := entryParameterProofsIR(moduleIR.Entry, contract.abiPlan)
+	entrySlices, entryKernels := check.EntryParameterProofsIR(moduleIR.Entry, toEntryParamProofInputs(contract.abiPlan))
 	analysesIR := make(map[*FunctionIR]*functionAnalysis, len(moduleIR.Functions))
 	for _, functionIR := range moduleIR.Functions {
 		functionPackage := functionIR.Source
@@ -1134,7 +1144,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		return nil, FormatError("ruraq: interprocedural memory proofs did not converge within %d passes", check.MaxRangeAnalysisPasses)
 	}
 	check.DeriveStringParameterBoundsIR(moduleIR, analysesIR)
-	slog, err := planSlogSites(moduleIR.Functions, analysesIR, packageSources)
+	slog, err := bpf.PlanSlogSites(moduleIR.Functions, analysesIR, toMIRSources(packageSources))
 	if err != nil {
 		return nil, err
 	}
@@ -1157,8 +1167,10 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		includeBTF = true
 	}
-	if err := addGlobalLayoutMaps(mapSpecs, resources, globalSections); err != nil {
-		return nil, err
+	for _, section := range globalSections {
+		if err := addObjectDataSectionMap(mapSpecs, resources, section); err != nil {
+			return nil, err
+		}
 	}
 	var omittedStringInstructions map[*InstructionIR]bool
 	if slog != nil {
@@ -1179,7 +1191,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			nonRodataGlobalSections = append(nonRodataGlobalSections, globalSections[i])
 		}
 	}
-	rodata := newRodataBuilder(existingRodata)
+	rodata := obj.NewRodataBuilder(existingRodata)
 	stringLiteralSymbols, err := bpf.InternStringLiteralsFromIR(moduleIR, omittedStringInstructions, rodata)
 	if err != nil {
 		return nil, err
@@ -1191,11 +1203,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if _, err := check.SpecializePacketParametersIR(moduleIR.Functions, analysesIR, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
-	channels, err := compileChannelsIR(moduleIR, packageSources, compiler.sourcePackagePath, kind, resources, mapSpecs, analysesIR, goMaps.Persistent())
+	channels, err := check.CompileChannelsIR(moduleIR, toMIRSources(packageSources), compiler.sourcePackagePath, kind, resources, mapSpecs, analysesIR, goMaps.Persistent())
 	if err != nil {
 		return nil, err
 	}
-	if err := planModuleIterNumLoops(moduleIR, analysesIR, contract, callPathsIR, packageSources, compiler.sourcePackagePath); err != nil {
+	if err := planModuleIterNumLoops(moduleIR, analysesIR, contract, target, callPathsIR, packageSources, compiler.sourcePackagePath); err != nil {
 		return nil, err
 	}
 	if moduleIR.UsesIterNum {
@@ -1207,7 +1219,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	}
 	implicitBTF := implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.HasUsedGlobals())
 	var dataSections []obj.DataSection
-	if rodataSec, hasRodata := rodataBuilderSection(rodata); hasRodata {
+	if rodataSec, hasRodata := rodata.Section(); hasRodata {
 		if err := addObjectDataSectionMap(mapSpecs, resources, rodataSec); err != nil {
 			return nil, err
 		}
@@ -1265,7 +1277,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		analysis := analysesIR[functionIR]
 		functionPlan := plannedResources.FunctionPlans[functionIR]
 		analysisStarted := time.Now()
-		if err := validateFunctionSemanticsIR(moduleIR, functionIR, resources, compiler.sourcePackagePath, functionSetIR, functionPackage.Fset, contract, enableCORE, functionPlan.Ownership != nil, analysis, async, channels, goMaps, &functionPlan, globalData); err != nil {
+		var goMapView check.GoMapView
+		if goMaps != nil {
+			goMapView = goMaps
+		}
+		if err := check.ValidateFunctionSemanticsForTargetIR(moduleIR, functionIR, resources, compiler.sourcePackagePath, functionSetIR, functionPackage.Fset, contract.mirContract(), enableCORE, functionPlan.Ownership != nil, analysis, async, channels, goMapView, &functionPlan, &target, globalData); err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
 		logger := compiler.log(PhaseAnalyze)
@@ -1274,7 +1290,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 	}
 	if globalData.HasUsedGlobals() && !allowMaps {
-		global := firstUsedAnyGlobalIR(globalData.UsedIR, compiler.sourcePackagePath)
+		global := loader.FirstUsedAnyGlobalIR(globalData.UsedIR, compiler.sourcePackagePath, globalPlanHooks())
 		if global != nil {
 			object := global.Object
 			if object != nil {
@@ -1328,6 +1344,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			Entry:          index == 0,
 			Contract:       contract.mirContract(),
 			CoreEnabled:    enableCORE,
+			Target:         &target,
 			CallSymbols:    functionIRSymbols,
 			FunctionPlans:  plannedResources.FunctionPlans,
 			MapResources:   resources,
@@ -1355,6 +1372,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		functionInstructions, err := backend.Lower()
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
+		}
+		if index == 0 && contract.kind != ebpf.Extension {
+			if err := isa.VerifyEmittedForTarget(functionInstructions, int16(backend.FrameBytes()), target); err != nil {
+				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
+			}
 		}
 		if backend.UsesIterNum() {
 			usesIterNum = true
@@ -1495,7 +1517,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err := bpf.ValidateInstructionEncoding(instructions, kind); err != nil {
 		return nil, WrapError("ruraq: generated instruction stream is invalid", err)
 	}
-	if err := validateKernelProjectionTypes(allCoreRelocations, contract.kernelBTF); err != nil {
+	if err := obj.ValidateKernelProjectionTypes(allCoreRelocations, contract.kernelBTF); err != nil {
 		return nil, err
 	}
 	program := &ebpf.ProgramSpec{
@@ -1548,6 +1570,7 @@ func planModuleIterNumLoops(
 	module *ModuleIR,
 	analyses map[*FunctionIR]*functionAnalysis,
 	contract programContract,
+	target isa.Target,
 	callPaths map[*FunctionIR][]*FunctionIR,
 	sources loader.SourcePackageMap,
 	sourcePackagePath string,
@@ -1560,7 +1583,6 @@ func planModuleIterNumLoops(
 		explicitBTF = contract.btfLoader.Explicit
 	}
 	if explicitBTF != nil {
-		target := isa.TargetForBTF(explicitBTF)
 		if target.HasIterNum && check.HasIterNumBTF(explicitBTF, contract.kind) {
 			if err := check.PlanIterNumLoopsForTargetIR(module, analyses, target, contract.kind); err != nil {
 				return err
@@ -1573,10 +1595,9 @@ func planModuleIterNumLoops(
 	// for loops within classic verifier bounds (preserving Linux 5.15/6.1
 	// portability and byte parity). Lazily probe host BTF only when a loop
 	// exceeds classic bounds.
-	if err := rejectUnfeasibleClassicLoops(module, analyses, isa.Current, callPaths, sources, sourcePackagePath); err == nil {
+	if err := rejectUnfeasibleClassicLoops(module, analyses, target, callPaths, sources, sourcePackagePath); err == nil {
 		return nil
 	}
-	target := isa.Current
 	if contract.btfLoader != nil {
 		if hostBTF, loadErr := contract.btfLoader.Load(); loadErr == nil {
 			target = isa.TargetForBTF(hostBTF)
@@ -4396,7 +4417,7 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 				return CompiledPackage{}, 0, err
 			}
 			result := results[index]
-			object, err := writeELFPrograms([]obj.Program{prog}, result.maps, result.mapResources, byteOrder, prog.IncludeBTF, compiler.sourcePackagePath)
+			object, err := obj.WriteELFPrograms([]obj.Program{prog}, result.maps, toObjMapDescriptors(result.mapResources, result.maps), byteOrder, prog.IncludeBTF, compiler.sourcePackagePath)
 			if err != nil {
 				return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write %s.%s ELF", pkg.Root.PkgPath, entryName), err)
 			}
@@ -4479,7 +4500,7 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 	sort.Slice(packagePrograms, func(i, j int) bool {
 		return packagePrograms[i].Entry < packagePrograms[j].Entry
 	})
-	object, err := writeELFPrograms(programs, mapSpecs, mapResources, byteOrder, packageNeedsBTF, compiler.sourcePackagePath)
+	object, err := obj.WriteELFPrograms(programs, mapSpecs, toObjMapDescriptors(mapResources, mapSpecs), byteOrder, packageNeedsBTF, compiler.sourcePackagePath)
 	if err != nil {
 		return CompiledPackage{}, 0, WrapError(fmt.Sprintf("ruraq: write package %s ELF", pkg.Root.PkgPath), err)
 	}
@@ -5425,18 +5446,6 @@ func toObjMapDescriptors(resources map[string]mapResource, specs map[string]*ebp
 	return out
 }
 
-func writeELFObject(program *ebpf.ProgramSpec, contract *programContract, functionSymbols []string, maps map[string]*ebpf.MapSpec, mapResources map[string]mapResource, dataSections []obj.DataSection, byteOrder binary.ByteOrder, includeBTF bool, coreRelocations []coreRelocation, btfTypes []btf.Type, btfSources map[string]obj.SourceLocation, sourcePackagePath string, structOps *btf.Struct, slogSiteLists ...[]SlogSite) ([]byte, error) {
-	table := ""
-	if contract != nil {
-		table = contract.target.table
-	}
-	return obj.WriteELFObject(program, contract != nil, table, functionSymbols, maps, toObjMapDescriptors(mapResources, maps), dataSections, byteOrder, includeBTF, coreRelocations, btfTypes, btfSources, sourcePackagePath, structOps, slogSiteLists...)
-}
-
-func writeELFPrograms(programs []obj.Program, maps map[string]*ebpf.MapSpec, mapResources map[string]mapResource, byteOrder binary.ByteOrder, includeBTF bool, sourcePackagePath string) ([]byte, error) {
-	return obj.WriteELFPrograms(programs, maps, toObjMapDescriptors(mapResources, maps), byteOrder, includeBTF, sourcePackagePath)
-}
-
 func sourceLocationForBTF(function *FunctionIR, fileSet *token.FileSet) (obj.SourceLocation, error) {
 	if function == nil {
 		return obj.SourceLocation{}, FormatError("function has no source position for BTF line info")
@@ -5491,10 +5500,6 @@ func ParseSlogSites(object []byte) ([]SlogSite, error) { return obj.ParseSlogSit
 
 func newRodataBuilder(existing *obj.DataSection) *rodataBuilder {
 	return obj.NewRodataBuilder(existing)
-}
-
-func rodataBuilderSection(b *rodataBuilder) (obj.DataSection, bool) {
-	return b.Section()
 }
 
 type SourcePackage = mir.SourcePackage
@@ -5805,22 +5810,6 @@ const RegABI = mir.RegABI
 
 const FrameABI = mir.FrameABI
 
-func moduleOwnership(m *ModuleIR) *check.DynamicObjectCompilation {
-	if m == nil || m.Ownership == nil {
-		return nil
-	}
-	v, _ := m.Ownership.(*check.DynamicObjectCompilation)
-	return v
-}
-
-func moduleArena(m *ModuleIR) *check.ArenaCompilation {
-	if m == nil || m.Arena == nil {
-		return nil
-	}
-	v, _ := m.Arena.(*check.ArenaCompilation)
-	return v
-}
-
 func VerifyModuleIR(module *ModuleIR) error { return mir.VerifyModule(module) }
 
 func qualifiedFunctionIR(fn *FunctionIR) string { return fn.QualifiedName() }
@@ -5853,19 +5842,12 @@ const MaxRecursionDepth = check.MaxRecursionDepth
 
 const maxCallDepth = check.MaxCallDepth
 
-func addGlobalLayoutMaps(specs map[string]*ebpf.MapSpec, resources map[string]mapResource, sources []obj.DataSection) error {
-	for _, section := range sources {
-		if err := addObjectDataSectionMap(specs, resources, section); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func globalPlanHooks() loader.GlobalPlanHooks {
 	return loader.GlobalPlanHooks{
-		IsMapDescriptor:       check.IsMapDescriptorIR,
-		IsMapDescriptorObject: isMapDescriptorObject,
+		IsMapDescriptor: check.IsMapDescriptorIR,
+		IsMapDescriptorObject: func(object *types.Var, pkg *sourcePackage, packagePath string) bool {
+			return check.IsMapDescriptorObject(object, pkg.MIRSource(), packagePath)
+		},
 		ResolveNetipInit: func(layout *mir.GlobalLayout, global *mir.Global) (any, error) {
 			if layout == nil || global == nil {
 				return nil, FormatError("netip global requires a constant MustParse initializer")
@@ -5887,7 +5869,7 @@ func loaderBuildHooks() loader.BuildHooks {
 			check.FuseFuncReturningProducersIR(module, skipMemoryRefs)
 		},
 		PostBuild: func(module *mir.Module, sources loader.SourcePackageMap, sourcePackagePath string) error {
-			if err := annotateGlobalMapDescriptorsIR(module, sources, sourcePackagePath); err != nil {
+			if err := check.AnnotateGlobalMapDescriptorsIR(module, toMIRSources(sources), sourcePackagePath); err != nil {
 				return err
 			}
 			check.FuseCanonicalLPMLoopsIR(module, sourcePackagePath)
@@ -5919,14 +5901,6 @@ func (compiler *Compiler) reachableHooks() loader.ReachableHooks {
 			return check.IsObjectReaderAt(bpf.ObjectCalleeFromExternal(fn), packagePath)
 		},
 	}
-}
-
-func planGlobalDataFromModuleIR(sources loader.SourcePackageMap, module *ModuleIR, packageModified map[*types.Var]bool, ruraqPackagePath string) (*globalLayout, error) {
-	return loader.PlanGlobalDataFromModuleIR(sources, module, packageModified, ruraqPackagePath, globalPlanHooks())
-}
-
-func firstUsedAnyGlobalIR(used map[*GlobalIR]bool, ruraqPackagePath string) *GlobalIR {
-	return loader.FirstUsedAnyGlobalIR(used, ruraqPackagePath, globalPlanHooks())
 }
 
 func globalOrParameterRootIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool) {
@@ -6175,10 +6149,6 @@ func ComputeEscapeSummariesIR(module *ModuleIR) (map[*FunctionIR]EscapeSummary, 
 	return check.ComputeEscapeSummaries(module, checkEscapeHooks())
 }
 
-func planLargeLocalScratchpadsWithMapsIR(module *ModuleIR, allowMaps bool) (*check.ScratchpadCompilation, error) {
-	return check.PlanLargeLocalScratchpads(module, allowMaps, checkEscapeHooks())
-}
-
 func addScratchpadMaps(compilation *check.ScratchpadCompilation, resources map[string]mapResource, specs map[string]*ebpf.MapSpec) error {
 	if compilation == nil {
 		return nil
@@ -6221,7 +6191,7 @@ func PlanModuleResources(module *ModuleIR, programType ebpf.ProgramType, channel
 			input.GoMapStackBytes[fn] = size
 		}
 	}
-	if ownership := moduleOwnership(module); ownership != nil {
+	if ownership, _ := module.Ownership.(*check.DynamicObjectCompilation); ownership != nil {
 		input.HasOwnership = true
 		input.OwnershipByFunc = make(map[*mir.Func]check.OwnershipFunctionInput, len(ownership.FunctionIRs))
 		for fn, plan := range ownership.FunctionIRs {
@@ -6235,7 +6205,7 @@ func PlanModuleResources(module *ModuleIR, programType ebpf.ProgramType, channel
 			}
 		}
 	}
-	if arena := moduleArena(module); arena != nil {
+	if arena, _ := module.Arena.(*check.ArenaCompilation); arena != nil {
 		input.HasArena = true
 		input.ArenaByFunc = make(map[*mir.Func]check.OwnershipFunctionInput, len(arena.Functions))
 		for fn, plan := range arena.Functions {
@@ -6427,17 +6397,6 @@ func planBoundedRecursiveCallsIR(module *ModuleIR, cycle []*CallEdgeIR) map[*Ins
 	})
 }
 
-func checkInlineHooks() check.InlineHooks {
-	return check.InlineHooks{
-		IsMemoryType:                      bpf.IsMemoryType,
-		IsReadOnlyStructPointerGlobalType: loader.IsReadOnlyStructPointerGlobalType,
-	}
-}
-
-func refineInlineSubprogramsIR(module *ModuleIR, entrySet map[*FunctionIR]bool, sizes types.Sizes) int {
-	return check.RefineInlineSubprogramsIR(module, entrySet, sizes, checkInlineHooks())
-}
-
 type functionAnalysis = check.FunctionAnalysis
 
 type mapResource = check.MapResource
@@ -6591,40 +6550,12 @@ func runAnalyzer(pass *analysis.Pass) (any, error) {
 	})
 }
 
-func entryParameterProofsIR(function *FunctionIR, plan *mir.EntryABIPlan) (map[*ValueIR]check.DynamicSliceProofIR, map[*ValueIR]check.KernelPointerProof) {
-	return check.EntryParameterProofsIR(function, toEntryParamProofInputs(plan))
-}
-
 func wrapSourceError(fset *token.FileSet, pos token.Pos, err error) error {
 	return check.WrapSourceError(fset, pos, err)
 }
 
-func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resources map[string]mapResource, packagePath string, functions map[*FunctionIR]struct{}, fset *token.FileSet, contract programContract, coreEnabled, localTypeIDEnabled bool, analysis *functionAnalysis, async *check.AsyncCompilation, channels *channelCompilation, goMaps *bpf.GoMapCompilation, functionPlan *FunctionPlan, globalLayouts ...*globalLayout) error {
-	var gm check.GoMapView
-	if goMaps != nil {
-		gm = goMaps
-	}
-	return check.ValidateFunctionSemanticsIR(module, function, resources, packagePath, functions, fset, contract.mirContract(), coreEnabled, localTypeIDEnabled, analysis, async, channels, gm, functionPlan, globalLayouts...)
-}
-
 func validateKernelProjectionDeclarations(pkg *types.Package, fset *token.FileSet, packagePath string) error {
 	return check.ValidateKernelProjectionDeclarations(pkg, fset, packagePath)
-}
-
-func (compiler *Compiler) discoverMapsIR(module *ModuleIR, packageSources loader.SourcePackageMap, ruraqPackagePath string) (map[string]mapResource, map[string]*ebpf.MapSpec, error) {
-	return check.DiscoverMapsIR(module, toMIRSources(packageSources), ruraqPackagePath)
-}
-
-func planResourcesIR(module *ModuleIR, sources loader.SourcePackageMap, path string) (*check.PersistentResourcePlan, error) {
-	return check.PlanResourcesIR(module, toMIRSources(sources), path)
-}
-
-func isMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath string) bool {
-	return check.IsMapDescriptorObject(object, pkg.MIRSource(), packagePath)
-}
-
-func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources loader.SourcePackageMap, packagePath string) error {
-	return check.AnnotateGlobalMapDescriptorsIR(module, toMIRSources(sources), packagePath)
 }
 
 func UniqueCanonicalMapName(typeID string) string { return check.UniqueCanonicalMapName(typeID) }
@@ -6645,16 +6576,8 @@ func RegisterSlogRingBufMap(resources map[string]mapResource, specs map[string]*
 	return check.RegisterSlogRingBufMap(resources, specs, sizeBytes)
 }
 
-func compileChannelsIR(module *ModuleIR, packageSources loader.SourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec, analyses map[*FunctionIR]*functionAnalysis, persistent *check.PersistentResourcePlan) (*channelCompilation, error) {
-	return check.CompileChannelsIR(module, toMIRSources(packageSources), ruraqPackagePath, programType, resources, mapSpecs, analyses, persistent)
-}
-
 func compileAsyncSitesIR(module *ModuleIR, packageSources loader.SourcePackageMap, ruraqPackagePath string, programType ebpf.ProgramType, resources map[string]mapResource, mapSpecs map[string]*ebpf.MapSpec) (*check.AsyncCompilation, error) {
 	return check.CompileAsyncSitesIR(module, toMIRSources(packageSources), ruraqPackagePath, programType, resources, mapSpecs)
-}
-
-func validateAsyncBTFABIIR(module *ModuleIR, entry *FunctionIR, packageSources loader.SourcePackageMap, sourcePackagePath string) error {
-	return check.ValidateAsyncBTFABIIR(module, entry, toMIRSources(packageSources), sourcePackagePath)
 }
 
 const MaxStackBytes = bpf.MaxStackBytes
@@ -6669,24 +6592,12 @@ type KernelCallSpec = bpf.KernelCallSpec
 
 func KernelCalls() []KernelCallSpec { return bpf.KernelCalls() }
 
-func preflightSlogCalls(entry *FunctionIR, sources loader.SourcePackageMap) error {
-	return bpf.PreflightSlogCalls(entry, toMIRSources(sources))
-}
-
-func planSlogSites(functions []*FunctionIR, analyses map[*FunctionIR]*functionAnalysis, sources loader.SourcePackageMap) (*bpf.SlogCompilation, error) {
-	return bpf.PlanSlogSites(functions, analyses, toMIRSources(sources))
-}
-
 func resolveAsyncKfuncCalls(program *ebpf.ProgramSpec) error {
 	return bpf.ResolveAsyncKfuncCalls(program)
 }
 
 func resolveAsyncKfuncObjectReferences(program *ebpf.ProgramSpec, kernelBTF *btf.Spec) error {
 	return bpf.ResolveAsyncKfuncObjectReferences(program, kernelBTF)
-}
-
-func validateKfuncExecutionContract(op bpf.KernelOperationContract, prog programContract, entryName string) error {
-	return bpf.ValidateKfuncExecutionContract(op, prog.mirContract(), entryName)
 }
 
 func fnvWidthIR(fn *ExternalFunc) int { return bpf.FNVWidthIR(fn) }

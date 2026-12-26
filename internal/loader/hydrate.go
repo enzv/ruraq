@@ -89,10 +89,6 @@ func wrapProofErrorReject(fset *token.FileSet, pos token.Pos, reason int, err er
 	return diagnostic
 }
 
-func isTimeAfterFuncExternal(fn *mir.ExternalFunc) bool {
-	return fn != nil && fn.PkgPath == "time" && fn.Name == "AfterFunc"
-}
-
 func fnvWidth(fn *mir.ExternalFunc) int {
 	if fn == nil || fn.PkgPath != "hash/fnv" {
 		return 0
@@ -3308,7 +3304,7 @@ func computeForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.
 				return forwardedFuncTargetsResult{}
 			}
 			for _, candidate := range subTargets {
-				if !containsFunction(targets, candidate) {
+				if !slices.Contains(targets, candidate) {
 					targets = append(targets, candidate)
 				}
 			}
@@ -3324,7 +3320,7 @@ func computeForwardedFunctionParameters(parameter *ssa.Parameter, function *ssa.
 		if paramSig != nil && !sameHydratedSignature(candidate.Signature, paramSig) {
 			return forwardedFuncTargetsResult{}
 		}
-		if !containsFunction(targets, candidate) {
+		if !slices.Contains(targets, candidate) {
 			targets = append(targets, candidate)
 		}
 	}
@@ -3484,7 +3480,7 @@ func resolveRangeOverFuncTargets(call *ssa.Call) ([]*ssa.Function, bool) {
 		if !ok || fn == nil || fn.Signature == nil || len(mc.Bindings) != len(fn.FreeVars) {
 			return nil, false
 		}
-		if !containsFunction(targets, fn) {
+		if !slices.Contains(targets, fn) {
 			targets = append(targets, fn)
 		}
 	}
@@ -3558,7 +3554,7 @@ func computeStaticFunctionValueTargets(value ssa.Value, visiting map[ssa.Value]b
 				return staticFunctionTargetsResult{}
 			}
 			for _, target := range edgeTargets {
-				if !containsFunction(targets, target) {
+				if !slices.Contains(targets, target) {
 					targets = append(targets, target)
 				}
 			}
@@ -3581,20 +3577,11 @@ func staticFunctionPhiNeedsTag(phi *ssa.Phi) bool {
 		if !ok || len(edgeTargets) != 1 {
 			return false
 		}
-		if !containsFunction(targets, edgeTargets[0]) {
+		if !slices.Contains(targets, edgeTargets[0]) {
 			targets = append(targets, edgeTargets[0])
 		}
 	}
 	return len(targets) > 1
-}
-
-func containsFunction(functions []*ssa.Function, target *ssa.Function) bool {
-	for _, function := range functions {
-		if function == target {
-			return true
-		}
-	}
-	return false
 }
 
 // isPacketReadAtIntrinsic recognizes ReadAt invoked on *ruraq.XDP or
@@ -3639,7 +3626,8 @@ func asyncLaunchTarget(common *ssa.CallCommon) (*ssa.Function, *ssa.MakeClosure,
 }
 
 func isTimeAfterFuncFunction(function *ssa.Function) bool {
-	return isTimeAfterFuncExternal(ExternalFunctionIR(function))
+	fn := ExternalFunctionIR(function)
+	return fn != nil && fn.PkgPath == "time" && fn.Name == "AfterFunc"
 }
 
 // SSA frontend reachability and call-graph helpers live in packages.go so the
