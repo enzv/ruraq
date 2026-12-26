@@ -368,7 +368,7 @@ func spinLockReceiverResourceIR(function *FunctionIR, receiver ValueID, instruct
 			}
 		}
 	}
-	global, _, ok := globalOrParameterRootIR(function, receiver, make(map[ValueID]bool))
+	global, _, ok := loader.GlobalOrParameterRootIR(function, receiver, make(map[ValueID]bool))
 	if !ok || global == nil {
 		return nil
 	}
@@ -888,7 +888,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if analysis.Sizes != nil {
 			writeWidth = typeSizeof(value.Type, analysis.Sizes)
 		}
-		writableProv := canWriteProvenance(prov, writeWidth)
+		writableProv := mir.CanWriteProvenance(prov, writeWidth)
 		if (!pointerKnown || !isAddressablePointerKind(pointer.Kind)) && !mutableByteElement && !writableProv {
 			return reject(rejectProof, "write through a non-local pointer")
 		} else if pointerKnown && pointer.Kind == pointerMapValue {
@@ -929,41 +929,10 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return reject(rejectImplementation, "pointer dereferences are not supported")
 			}
 			if operand.Kind == ValGlobal && operand.Global != nil && analysis.Globals != nil {
-				if _, isROSlice := analysis.Globals.RodataSlicesIR[operand.Global]; isROSlice {
-					return nil
-				}
-				if _, isROStr := analysis.Globals.RodataStringsIR[operand.Global]; isROStr {
-					return nil
-				}
-				if _, isROEmbed := analysis.Globals.RodataEmbedFSIR[operand.Global]; isROEmbed {
-					return nil
-				}
-				if _, isROErr := analysis.Globals.RodataErrorSentinelsIR[operand.Global]; isROErr {
-					return nil
-				}
-				if _, isDataSlice := analysis.Globals.DataSlicesIR[operand.Global]; isDataSlice {
-					return nil
-				}
-				if _, isROMemPtr := analysis.Globals.RodataMemPtrsIR[operand.Global]; isROMemPtr {
-					return nil
-				}
-				if _, isROStructPtr := analysis.Globals.RodataStructPtrsIR[operand.Global]; isROStructPtr {
-					return nil
-				}
-				if _, isROStringMap := analysis.Globals.RodataStringMapsIR[operand.Global]; isROStringMap {
-					return nil
-				}
-				if _, isROPtrSlice := analysis.Globals.RodataStructPtrSlicesIR[operand.Global]; isROPtrSlice {
-					return nil
-				}
-				if _, isROStrSlice := analysis.Globals.RodataStringSlicesIR[operand.Global]; isROStrSlice {
-					return nil
-				}
-				if _, isROStructVal := analysis.Globals.RodataStructValsIR[operand.Global]; isROStructVal {
-					return nil
-				}
-				if _, isROHandle := analysis.Globals.RodataUniqueHandlesIR[operand.Global]; isROHandle {
-					return nil
+				if img := analysis.Globals.Image; img != nil {
+					if sym, ok := img.LookupFrozen(operand.Global); ok && sym.Kind != mir.FrozenMemory {
+						return nil
+					}
 				}
 				if analysis.Globals.FoldedOnceFuncsIR[operand.Global] || analysis.Globals.FoldedSyncOnceIR[operand.Global] {
 					return nil
@@ -979,20 +948,20 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				}
 			}
 			if operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && analysis.Globals != nil {
-				if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.Globals); isROStructPtr {
+				if _, _, isROStructPtr := mir.RodataStructPtrGlobalForValue(function, function.Value(operand.Def.Args[0]), analysis.Globals); isROStructPtr {
 					return nil
 				}
-				if _, isROFieldPtr := rodataStructValFieldPtrForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROFieldPtr {
+				if _, isROFieldPtr := mir.RodataStructValFieldPtrForValue(function, function.Value(instruction.ID), analysis.Globals); isROFieldPtr {
 					return nil
 				}
-				if _, _, isROStructVal := rodataStructValGlobalForValueIR(function, function.Value(operand.Def.Args[0]), analysis.Globals); isROStructVal {
+				if _, _, isROStructVal := mir.RodataStructValGlobalForValue(function, function.Value(operand.Def.Args[0]), analysis.Globals); isROStructVal {
 					return nil
 				}
 			}
-			if _, _, isROHandle := rodataUniqueHandleGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROHandle {
+			if _, _, isROHandle := mir.RodataUniqueHandleGlobalForValue(function, function.Value(instruction.ID), analysis.Globals); isROHandle {
 				return nil
 			}
-			if _, _, isROStrSlice := rodataStringSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROStrSlice {
+			if _, _, isROStrSlice := mir.RodataStringSliceGlobalForValue(function, function.Value(instruction.ID), analysis.Globals); isROStrSlice {
 				return nil
 			}
 			if _, supported := analysis.KernelFieldsIR[instruction]; supported {
@@ -1094,7 +1063,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			}
 			return nil
 		}
-		if _, _, isROStructPtr := rodataStructPtrGlobalForValueIR(function, base, analysis.Globals); isROStructPtr {
+		if _, _, isROStructPtr := mir.RodataStructPtrGlobalForValue(function, base, analysis.Globals); isROStructPtr {
 			return nil
 		}
 		if _, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); !ok {
@@ -1165,7 +1134,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if _, packet := packetViewForIR(analysis, instruction.ID); packet {
 			return nil
 		}
-		if _, _, isROSlice := rodataSliceGlobalForValueIR(function, function.Value(instruction.ID), analysis.Globals); isROSlice {
+		if _, _, isROSlice := mir.RodataSliceGlobalForValue(function, function.Value(instruction.ID), analysis.Globals); isROSlice {
 			return nil
 		}
 		if _, bounded := analysis.DynamicSliceBoundsIR[instruction]; !bounded {
@@ -1190,7 +1159,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 	case IROpMapUpdate, IROpLookup:
 		if instruction.Operation == IROpLookup {
-			if _, _, isROStringMap := rodataStringMapForLookupIR(function, instruction, analysis.Globals); isROStringMap {
+			if _, _, isROStringMap := mir.RodataStringMapForLookup(function, instruction, analysis.Globals); isROStringMap {
 				return nil
 			}
 		}
@@ -1283,7 +1252,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		for index, id := range instruction.Args {
 			value := function.Value(id)
 			if value == nil || (!types.AssignableTo(value.Type, function.Signature.Results().At(index).Type()) &&
-				!sameHydratedType(value.Type, function.Signature.Results().At(index).Type(), make(map[[2]types.Type]bool))) {
+				!mir.SameHydratedType(value.Type, function.Signature.Results().At(index).Type(), make(map[[2]types.Type]bool))) {
 				return reject(rejectProof, "return value does not match the FunctionIR signature")
 			}
 		}
@@ -1349,7 +1318,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return nil
 		}
 		if module != nil && module.Entry != nil && function.PkgPath != module.Entry.PkgPath &&
-			len(instruction.Args) == 1 && isInterfaceType(instruction.Type) {
+			len(instruction.Args) == 1 && mir.IsInterfaceType(instruction.Type) {
 			if concrete := function.Value(instruction.Args[0]); concrete != nil && concrete.Type != nil {
 				if _, known := closedWorldTypeIDIR(module, concrete.Type); known {
 					return nil
@@ -1427,7 +1396,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				prov := provenanceForValueIR(source, instruction, analysis)
 				if prov.Region == regionPacket {
 					if ptr, ok := types.Unalias(instruction.Type).Underlying().(*types.Pointer); ok {
-						if err := validateHostLayoutBoundary(ptr.Elem()); err != nil {
+						if err := mir.ValidateHostLayoutBoundary(ptr.Elem()); err != nil {
 							return reject(rejectProof, err.Error())
 						}
 					}
@@ -1436,7 +1405,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				if prov.Region == regionNull {
 					return nil
 				}
-				if canReadProvenance(prov, accessSize) {
+				if mir.CanReadProvenance(prov, accessSize) {
 					return nil
 				}
 				if ptr, ok := analysis.PointerAtIR(source, instruction); ok && ptr.Kind == pointerKernel && ptr.Kernel != nil && ptr.Kernel.Root != nil {
@@ -1498,7 +1467,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if len(instruction.Args) == 1 {
 			if tuple := function.Value(instruction.Args[0]); tuple != nil && tuple.Def != nil {
 				if tuple.Def.Operation == IROpLookup && tuple.Def.CommaOk {
-					if _, _, isROStringMap := rodataStringMapForLookupIR(function, tuple.Def, analysis.Globals); isROStringMap {
+					if _, _, isROStringMap := mir.RodataStringMapForLookup(function, tuple.Def, analysis.Globals); isROStringMap {
 						return nil
 					}
 				}
@@ -1865,7 +1834,7 @@ func semanticMutableByteSliceElementIR(function *FunctionIR, address *ValueIR, a
 	if base == nil {
 		return false
 	}
-	if _, _, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.Globals); isROSlice {
+	if _, _, isROSlice := mir.RodataSliceGlobalForValue(function, base, analysis.Globals); isROSlice {
 		return false
 	}
 	if isByteSliceType(base.Type) && byteSliceBackingIsProven(base, analysis) {
@@ -2028,7 +1997,7 @@ func semanticInterfaceValueHasRuntimeOperationIR(module *ModuleIR, function *Fun
 			}
 			switch user.Operation {
 			case IROpPhi, IROpChangeInterface:
-				if !isInterfaceType(user.Type) || !walk(user.ID) {
+				if !mir.IsInterfaceType(user.Type) || !walk(user.ID) {
 					ok = false
 				}
 			case IROpTypeAssert:
@@ -2080,7 +2049,7 @@ func staticInterfaceAssertionUsesIR(fn *FunctionIR, id ValueID, _ map[ValueID]bo
 					return false
 				}
 			case IROpPhi:
-				if !isInterfaceType(u.Type) || !rec(u.ID) {
+				if !mir.IsInterfaceType(u.Type) || !rec(u.ID) {
 					return false
 				}
 			case IROpChangeInterface:
@@ -2096,7 +2065,7 @@ func staticInterfaceAssertionUsesIR(fn *FunctionIR, id ValueID, _ map[ValueID]bo
 }
 
 func semanticInterfaceConversionHasStaticRepresentationIR(module *ModuleIR, function *FunctionIR, conversion *InstructionIR) bool {
-	if conversion == nil || conversion.Operation != IROpChangeInterface || len(conversion.Args) != 1 || !isInterfaceType(conversion.Type) {
+	if conversion == nil || conversion.Operation != IROpChangeInterface || len(conversion.Args) != 1 || !mir.IsInterfaceType(conversion.Type) {
 		return false
 	}
 	concreteTypes, ok := semanticStaticInterfaceConcreteTypesIR(module, function, conversion.Args[0], make(map[ValueID]bool))
@@ -2147,7 +2116,7 @@ func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, fn *FunctionIR, id
 				}
 			}
 		case IROpPhi:
-			if !isInterfaceType(v.Type) || len(d.PhiEdges) == 0 {
+			if !mir.IsInterfaceType(v.Type) || len(d.PhiEdges) == 0 {
 				return interfaceTypesResult{}
 			}
 			var out []types.Type
@@ -2157,7 +2126,7 @@ func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, fn *FunctionIR, id
 					return interfaceTypesResult{}
 				}
 				for _, c := range sub.types {
-					if !containsIdenticalType(out, c) {
+					if !mir.ContainsIdenticalType(out, c) {
 						out = append(out, c)
 					}
 				}
@@ -2190,7 +2159,7 @@ func semanticStaticInterfaceConcreteValuesIR(fn *FunctionIR, id ValueID, _ map[V
 				return interfaceValuesResult{[]*ValueIR{c}, c != nil && supportedInterfaceConcreteValue(c.Type)}
 			}
 		case IROpPhi:
-			if !isInterfaceType(v.Type) || len(d.PhiEdges) == 0 {
+			if !mir.IsInterfaceType(v.Type) || len(d.PhiEdges) == 0 {
 				return interfaceValuesResult{}
 			}
 			var out []*ValueIR
@@ -2618,12 +2587,12 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				return semanticError(fset, instruction.Position, rejectProof, "built-in len or cap has an invalid IR argument")
 			}
 			if call.Builtin == "len" {
-				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
+				if global, _, ok := loader.GlobalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
 					if kind, ok := mapResourceTypeForGlobal(global, packagePath); ok && (kind.Kind == ebpf.Array || kind.Kind == ebpf.PerCPUArray) {
 						return nil
 					}
 				}
-				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil &&
+				if global, _, ok := loader.GlobalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil &&
 					isProgramArrayType(global.Type, packagePath) {
 					resource, planned := resources[global.Name]
 					if planned && resource.Kind == ebpf.ProgramArray && resource.MaxEntries > 0 {
@@ -2637,7 +2606,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				if call.Builtin == "len" && goMaps != nil && goMaps.SupportsCall(instruction) {
 					return nil
 				}
-				if global, _, ok := globalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
+				if global, _, ok := loader.GlobalOrParameterRootIR(function, argument.ID, make(map[ValueID]bool)); ok && global != nil && isMapDescriptorIR(global, packagePath) {
 					return semanticError(fset, instruction.Position, rejectImplementation, FormatError("len is unsupported for package-level ruraq maps").Error())
 				}
 				return semanticError(fset, instruction.Position, rejectProof, "len requires a finite local map identity")
@@ -2678,7 +2647,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				if _, fixed := localSliceMemoryLayoutOfIR(argument, analysis, analysis.Sizes); fixed {
 					return nil
 				}
-				if _, fixed := copySliceLayoutOfIR(argument, analysis, analysis.Sizes); fixed && canWriteProvenance(prov, 0) {
+				if _, fixed := copySliceLayoutOfIR(argument, analysis, analysis.Sizes); fixed && mir.CanWriteProvenance(prov, 0) {
 					return nil
 				}
 			}
@@ -2977,7 +2946,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 	}
 	for index, id := range arguments {
 		argument := function.Value(id)
-		parameterType := signatureArgumentType(target.Signature, index)
+		parameterType := mir.SignatureArgumentType(target.Signature, index)
 		if argument == nil || parameterType == nil {
 			return FormatError("call arguments do not match the statically resolved function signature")
 		}
@@ -2995,7 +2964,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				}
 			}
 		}
-		assignable := types.AssignableTo(argument.Type, parameterType) || sameHydratedType(argument.Type, parameterType, make(map[[2]types.Type]bool))
+		assignable := types.AssignableTo(argument.Type, parameterType) || mir.SameHydratedType(argument.Type, parameterType, make(map[[2]types.Type]bool))
 		if !assignable && index == 0 && instruction.Call != nil && instruction.Call.IsInvoke && instruction.Call.Value != NoValue {
 			concreteTypes, resolved := semanticStaticInterfaceConcreteTypesIR(module, function, instruction.Call.Value, make(map[ValueID]bool))
 			if resolved {
@@ -3024,7 +2993,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 				}
 				continue
 			}
-			if supportedStackPointerParameter(parameterType) {
+			if mir.SupportedStackPointerParameter(parameterType) {
 				pointer, ok := types.Unalias(parameterType).Underlying().(*types.Pointer)
 				if !ok {
 					return FormatError("stack pointer parameter has non-pointer type %s", parameterType)
@@ -3045,7 +3014,7 @@ func validateIRCallArguments(module *ModuleIR, function *FunctionIR, instruction
 					return FormatError("pointer argument must reference proven non-nil local stack storage")
 				}
 			}
-			if supportedSliceParameterType(parameterType) {
+			if mir.SupportedSliceParameterType(parameterType) {
 				_, packet := packetViewForIR(analysis, validatedArgument.ID)
 				_, parameter := analysis.ParameterSliceProofsIR[validatedArgument]
 				_, bounded := boundedSliceLengthIR(validatedArgument, analysis, make(map[*ValueIR]bool))
@@ -3216,7 +3185,7 @@ func semanticInterfaceValueHasResolvedCallTargetsIR(module *ModuleIR, fn *Functi
 				for _, e := range u.PhiEdges {
 					found = found || e.Value == v.ID
 				}
-				if !found || !isInterfaceType(u.Type) || !rec(u.ID) {
+				if !found || !mir.IsInterfaceType(u.Type) || !rec(u.ID) {
 					return false
 				}
 			case IROpChangeInterface:
@@ -3785,13 +3754,13 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 				}
 				prov := provenanceForValueIR(arg, instruction, analysis)
 				if index == 0 {
-					if !canWriteProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
+					if !mir.CanWriteProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
 						return true, rejectProof, FormatError("subtle.XORBytes destination has no writable backing proof")
 					}
 					if prov.ReadOnly {
 						return true, rejectProof, FormatError("subtle.XORBytes destination is read-only")
 					}
-				} else if !canReadProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
+				} else if !mir.CanReadProvenance(prov, 0) && !byteSliceBackingIsProven(arg, analysis) {
 					return true, rejectProof, FormatError("subtle.XORBytes argument %d has no readable backing proof", index+1)
 				}
 			}
@@ -3890,7 +3859,7 @@ func isSupportedClosureIR(function *FunctionIR) bool {
 	if function == nil || function.Signature == nil || function.Signature.Variadic() {
 		return false
 	}
-	if isBoundMethodThunkIR(function) {
+	if mir.IsBoundMethodThunk(function) {
 		return true
 	}
 	if _, ok := function.Syntax.(*ast.FuncLit); !ok {
@@ -4046,7 +4015,7 @@ func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, rura
 		if instruction.Token != token.MUL || len(instruction.Args) != 1 {
 			break
 		}
-		global, _, _ = globalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool))
+		global, _, _ = loader.GlobalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool))
 		if isMapDescriptorIR(global, ruraqPackagePath) {
 			return nil
 		}
@@ -4060,7 +4029,7 @@ func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, rura
 		if len(instruction.Args) < 2 {
 			break
 		}
-		global, _, _ = globalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool))
+		global, _, _ = loader.GlobalOrParameterRootIR(function, instruction.Args[0], make(map[ValueID]bool))
 		stored := function.Value(instruction.Args[1])
 		if global != nil && stored != nil && isNetipType(stored.Type) {
 			return semanticError(fset, instruction.Position, rejectProof, "cannot reassign a static netip initializer")
@@ -4106,11 +4075,11 @@ func validateLocalFunctionIR(module *ModuleIR, function *FunctionIR, fset *token
 		}
 	}
 	if !semanticXDPFragmentReadAtIntrinsicIR(module, function) {
-		if err := validateSubprogramSignatureWithFunctionParameters(currentBPF.Subprogram, function.Signature, allowed); err != nil {
+		if err := mir.ValidateSubprogramSignature(currentBPF.Subprogram, function.Signature, allowed); err != nil {
 			return wrapSemanticError(fset, function.Pos, rejectImplementation, err)
 		}
 	}
-	if function.Syntax == nil && !isStaticMethodExpressionThunkIR(function) && !isBoundMethodThunkIR(function) {
+	if function.Syntax == nil && !isStaticMethodExpressionThunkIR(function) && !mir.IsBoundMethodThunk(function) {
 		return sourceError(fset, function.Pos, "called function source is unavailable")
 	}
 	return nil
@@ -4210,12 +4179,12 @@ func isStaticMethodExpressionThunkIR(function *FunctionIR) bool {
 		} else {
 			parameterType = callee.Signature.Params().At(index - 1).Type()
 		}
-		if !types.AssignableTo(argument.Type, parameterType) && !sameHydratedType(argument.Type, parameterType, make(map[[2]types.Type]bool)) {
+		if !types.AssignableTo(argument.Type, parameterType) && !mir.SameHydratedType(argument.Type, parameterType, make(map[[2]types.Type]bool)) {
 			return false
 		}
 	}
 	for index := 0; index < function.Signature.Results().Len(); index++ {
-		if !sameHydratedType(function.Signature.Results().At(index).Type(), callee.Signature.Results().At(index).Type(), make(map[[2]types.Type]bool)) {
+		if !mir.SameHydratedType(function.Signature.Results().At(index).Type(), callee.Signature.Results().At(index).Type(), make(map[[2]types.Type]bool)) {
 			return false
 		}
 	}

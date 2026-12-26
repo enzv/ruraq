@@ -4773,7 +4773,7 @@ func hasUsedEmbeddedGlobals(globals *globalLayout, packageSources loader.SourceP
 	if globals == nil {
 		return false
 	}
-	if len(globals.RodataEmbedFSIR) > 0 {
+	if globals.Image != nil && globals.Image.HasFrozenKind(mir.FrozenEmbedFS) {
 		return true
 	}
 	if len(globals.UsedIR) == 0 {
@@ -5818,30 +5818,6 @@ const MaxFunctions = check.MaxFunctions
 const MaxRecursionDepth = check.MaxRecursionDepth
 
 const maxCallDepth = check.MaxCallDepth
-
-func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataStringEntry, bool) {
-	return mir.RodataStringGlobalForValue(fn, val, globals)
-}
-
-func RodataEmbedFSGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataEmbedFSInfo, bool) {
-	return mir.RodataEmbedFSGlobalForValue(fn, val, globals)
-}
-
-func DataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataSliceInfo, bool) {
-	return mir.DataSliceGlobalForValue(fn, val, globals)
-}
-
-func RodataErrorSentinelForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataErrorSentinelInfo, bool) {
-	return mir.RodataErrorSentinelForValue(fn, val, globals)
-}
-
-func RodataMemPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, mir.RodataMemFieldInfo, bool) {
-	return mir.RodataMemPtrForValue(fn, val, globals)
-}
-
-func HydratedFuncGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, ast.Expr, bool) {
-	return mir.HydratedFuncGlobalForValue(fn, val, globals)
-}
 
 func addGlobalLayoutMaps(specs map[string]*ebpf.MapSpec, resources map[string]mapResource, sources []obj.DataSection) error {
 	for _, section := range sources {

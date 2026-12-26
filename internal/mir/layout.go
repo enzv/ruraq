@@ -475,15 +475,45 @@ type StaticKV struct {
 	Val []byte
 }
 
+type FrozenKind uint8
+
+const (
+	FrozenMemory FrozenKind = iota
+	FrozenSlice
+	FrozenDataSlice
+	FrozenString
+	FrozenEmbedFS
+	FrozenErrorSentinel
+	FrozenMemPtr
+	FrozenStructPtr
+	FrozenStructPtrSlice
+	FrozenStringSlice
+	FrozenStringMap
+	FrozenStructVal
+	FrozenUniqueHandle
+)
+
 type FrozenSym struct {
-	Section     string
-	Offset      int64
-	Size        int64
-	Align       int64
-	ElemCount   int64
-	LoadTimeVar bool
-	Relocs      []FrozenReloc
-	StaticTable []StaticKV
+	Kind         FrozenKind
+	Section      string
+	Offset       int64
+	Size         int64
+	Align        int64
+	ElemCount    int64
+	Stride       int64
+	ElemType     types.Type
+	Raw          []byte
+	Str          string
+	LoadTimeVar  bool
+	Relocs       []FrozenReloc
+	StaticTable  []StaticKV
+	Embed        *RodataEmbedFSInfo
+	StructPtr    *RodataStructPtrInfo
+	StructPtrs   []RodataStructPtrInfo
+	Strings      []RodataStringEntry
+	StringMap    []RodataStringMapEntry
+	StructVal    *RodataStructValInfo
+	UniqueHandle *RodataUniqueHandleInfo
 }
 
 // Image holds the relocation-aware static .rodata/.data/.bss memory image for a module.
@@ -581,6 +611,18 @@ func (img *Image) LookupFrozen(g *Global) (s FrozenSym, ok bool) {
 		s, ok = img.Frozen[g]
 	}
 	return
+}
+
+func (img *Image) HasFrozenKind(kind FrozenKind) bool {
+	if img == nil {
+		return false
+	}
+	for _, s := range img.Frozen {
+		if s.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func (img *Image) AddReloc(g *Global, r FrozenReloc) bool {
@@ -786,29 +828,17 @@ type FoldedOnceValueInfo struct {
 	Results []FoldedOnceValueResult
 }
 
-// GlobalLayout holds static global placement, the optional Image, and legacy frozen metadata.
+// GlobalLayout holds static global placement and the unified frozen Image.
 type GlobalLayout struct {
 	Module   *Module
 	Image    *Image
 	Sections []obj.DataSection
 
-	NetipValuesIR           map[*Global]any
-	RodataSlicesIR          map[*Global]RodataSliceInfo
-	DataSlicesIR            map[*Global]RodataSliceInfo
-	RodataStringsIR         map[*Global]RodataStringEntry
-	RodataEmbedFSIR         map[*Global]RodataEmbedFSInfo
-	RodataErrorSentinelsIR  map[*Global]RodataErrorSentinelInfo
-	RodataMemPtrsIR         map[*Global]RodataMemFieldInfo
-	HydratedFuncGlobalsIR   map[*Global]ast.Expr
-	RodataStructPtrsIR      map[*Global]RodataStructPtrInfo
-	RodataStructPtrSlicesIR map[*Global]RodataStructPtrSliceInfo
-	RodataStringSlicesIR    map[*Global]RodataStringSliceInfo
-	RodataStructValsIR      map[*Global]RodataStructValInfo
-	RodataUniqueHandlesIR   map[*Global]RodataUniqueHandleInfo
-	RodataStringMapsIR      map[*Global]RodataStringMapInfo
-	FoldedSyncOnceIR        map[*Global]bool
-	FoldedOnceFuncsIR       map[*Global]bool
-	FoldedOnceValuesIR      map[*Global]FoldedOnceValueInfo
+	NetipValuesIR         map[*Global]any
+	HydratedFuncGlobalsIR map[*Global]ast.Expr
+	FoldedSyncOnceIR      map[*Global]bool
+	FoldedOnceFuncsIR     map[*Global]bool
+	FoldedOnceValuesIR    map[*Global]FoldedOnceValueInfo
 
 	Locations      map[*Global]GlobalAddress
 	UsedIR         map[*Global]bool
@@ -817,23 +847,11 @@ type GlobalLayout struct {
 
 func NewGlobalLayout() *GlobalLayout {
 	return &GlobalLayout{
-		NetipValuesIR:           map[*Global]any{},
-		RodataSlicesIR:          map[*Global]RodataSliceInfo{},
-		DataSlicesIR:            map[*Global]RodataSliceInfo{},
-		RodataStringsIR:         map[*Global]RodataStringEntry{},
-		RodataEmbedFSIR:         map[*Global]RodataEmbedFSInfo{},
-		RodataErrorSentinelsIR:  map[*Global]RodataErrorSentinelInfo{},
-		RodataMemPtrsIR:         map[*Global]RodataMemFieldInfo{},
-		HydratedFuncGlobalsIR:   map[*Global]ast.Expr{},
-		RodataStructPtrsIR:      map[*Global]RodataStructPtrInfo{},
-		RodataStructPtrSlicesIR: map[*Global]RodataStructPtrSliceInfo{},
-		RodataStringSlicesIR:    map[*Global]RodataStringSliceInfo{},
-		RodataStructValsIR:      map[*Global]RodataStructValInfo{},
-		RodataUniqueHandlesIR:   map[*Global]RodataUniqueHandleInfo{},
-		RodataStringMapsIR:      map[*Global]RodataStringMapInfo{},
-		FoldedSyncOnceIR:        map[*Global]bool{},
-		FoldedOnceFuncsIR:       map[*Global]bool{},
-		FoldedOnceValuesIR:      map[*Global]FoldedOnceValueInfo{},
+		NetipValuesIR:         map[*Global]any{},
+		HydratedFuncGlobalsIR: map[*Global]ast.Expr{},
+		FoldedSyncOnceIR:      map[*Global]bool{},
+		FoldedOnceFuncsIR:     map[*Global]bool{},
+		FoldedOnceValuesIR:    map[*Global]FoldedOnceValueInfo{},
 
 		Locations:      map[*Global]GlobalAddress{},
 		UsedIR:         map[*Global]bool{},
@@ -1000,12 +1018,33 @@ func rodataSliceBounds(fn *Func, inst *Inst, n int64, g *GlobalLayout) (lo, hi i
 	return lo, hi, true
 }
 
+func lookupFrozen(fn *Func, v *Value, g *GlobalLayout, kind FrozenKind, direct bool) (gl *Global, sym FrozenSym, ok bool) {
+	if fn == nil || v == nil || g == nil || g.Image == nil {
+		return
+	}
+	if direct && v.Kind == ValGlobal && v.Global != nil {
+		if s, sok := g.Image.LookupFrozen(v.Global); sok && s.Kind == kind {
+			return v.Global, s, true
+		}
+	}
+	if op := derefVal(fn, v); op != nil && op.Kind == ValGlobal && op.Global != nil {
+		if s, sok := g.Image.LookupFrozen(op.Global); sok && s.Kind == kind {
+			return op.Global, s, true
+		}
+	}
+	return
+}
+
+func (s FrozenSym) sliceInfo() RodataSliceInfo {
+	return RodataSliceInfo{ElemType: s.ElemType, Length: s.ElemCount, Stride: s.Stride, Align: int(s.Align), Offset: s.Offset, Raw: s.Raw}
+}
+
 func RodataStructPtrGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStructPtrInfo, ok bool) {
 	if g == nil {
 		return
 	}
-	if rg, sp, sok := lookupDeref(fn, v, g.RodataStructPtrsIR); sok {
-		return rg, sp, true
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenStructPtr, false); sok && sym.StructPtr != nil {
+		return rg, *sym.StructPtr, true
 	}
 	if op := derefVal(fn, v); isDef(op, OpIndexAddr, 2) {
 		if rg, si, sok := RodataStructPtrSliceGlobalForValue(fn, fn.Value(op.Def.Args[0]), g); sok {
@@ -1029,7 +1068,10 @@ func RodataStructPtrSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl
 		}
 		return
 	}
-	return lookupDeref(fn, v, g.RodataStructPtrSlicesIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenStructPtrSlice, false); sok {
+		return rg, RodataStructPtrSliceInfo{ElemType: sym.ElemType, Elems: sym.StructPtrs}, true
+	}
+	return
 }
 
 func RodataStringSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStringSliceInfo, ok bool) {
@@ -1047,12 +1089,15 @@ func RodataStringSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *G
 		}
 		return
 	}
-	return lookupDeref(fn, v, g.RodataStringSlicesIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenStringSlice, false); sok {
+		return rg, RodataStringSliceInfo{ElemType: sym.ElemType, Elems: sym.Strings}, true
+	}
+	return
 }
 
 func RodataStructValGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataStructValInfo, ok bool) {
-	if g != nil {
-		return lookupDirectOrDeref(fn, v, g.RodataStructValsIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenStructVal, true); sok && sym.StructVal != nil {
+		return rg, *sym.StructVal, true
 	}
 	return
 }
@@ -1077,8 +1122,8 @@ func RodataStructValFieldPtrForValue(fn *Func, v *Value, g *GlobalLayout) (pf Ro
 }
 
 func RodataUniqueHandleGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataUniqueHandleInfo, ok bool) {
-	if g != nil {
-		return lookupDirectOrDeref(fn, v, g.RodataUniqueHandlesIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenUniqueHandle, true); sok && sym.UniqueHandle != nil {
+		return rg, *sym.UniqueHandle, true
 	}
 	return
 }
@@ -1128,8 +1173,8 @@ func RodataSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global,
 		}
 		return
 	}
-	if rg, si, sok := lookupDeref(fn, v, g.RodataSlicesIR); sok {
-		return rg, si, true
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenSlice, false); sok {
+		return rg, sym.sliceInfo(), true
 	}
 	if op := derefVal(fn, v); isDef(op, OpFieldAddr, 1) {
 		if rg, sp, sok := RodataStructPtrGlobalForValue(fn, fn.Value(op.Def.Args[0]), g); sok {
@@ -1152,7 +1197,10 @@ func RodataStringMapForLookup(fn *Func, inst *Inst, g *GlobalLayout) (gl *Global
 	if rg, r, fok := FoldedOnceValueResultForValue(fn, mv, g); fok && r.Kind == FoldedOnceValueStringMap {
 		return rg, r.StringMap, true
 	}
-	return lookupDeref(fn, mv, g.RodataStringMapsIR)
+	if rg, sym, sok := lookupFrozen(fn, mv, g, FrozenStringMap, false); sok {
+		return rg, RodataStringMapInfo{ValType: sym.ElemType, Entries: sym.StringMap}, true
+	}
+	return
 }
 
 func RodataSliceFieldAllNonZero(info RodataSliceInfo, fieldIdx int, sizes types.Sizes) bool {
@@ -1233,26 +1281,33 @@ func RodataStringGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global
 	if rg, r, fok := FoldedOnceValueResultForValue(fn, v, g); fok && r.Kind == FoldedOnceValueString {
 		return rg, r.String, true
 	}
-	return lookupDirectOrDeref(fn, v, g.RodataStringsIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenString, true); sok {
+		return rg, RodataStringEntry{Value: sym.Str, Offset: sym.Offset, Length: sym.Size}, true
+	}
+	return
 }
 
 func RodataEmbedFSGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataEmbedFSInfo, ok bool) {
-	if g != nil {
-		return lookupDirectOrDeref(fn, v, g.RodataEmbedFSIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenEmbedFS, true); sok && sym.Embed != nil {
+		return rg, *sym.Embed, true
 	}
 	return
 }
 
 func DataSliceGlobalForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataSliceInfo, ok bool) {
-	if g != nil {
-		return lookupDeref(fn, v, g.DataSlicesIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenDataSlice, false); sok {
+		return rg, sym.sliceInfo(), true
 	}
 	return
 }
 
 func RodataErrorSentinelForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info RodataErrorSentinelInfo, ok bool) {
-	if g != nil {
-		return lookupDirectOrDeref(fn, v, g.RodataErrorSentinelsIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenErrorSentinel, true); sok {
+		var strOff int64
+		if len(sym.Relocs) > 0 {
+			strOff = sym.Relocs[0].TargetOffset
+		}
+		return rg, RodataErrorSentinelInfo{Message: sym.Str, StrOffset: strOff, StrLen: int64(len(sym.Str)), ObjOffset: sym.Offset}, true
 	}
 	return
 }
@@ -1264,7 +1319,10 @@ func RodataMemPtrForValue(fn *Func, v *Value, g *GlobalLayout) (gl *Global, info
 	if rg, r, fok := FoldedOnceValueResultForValue(fn, v, g); fok && r.Kind == FoldedOnceValuePtr && !r.IsNil {
 		return rg, r.Mem, true
 	}
-	return lookupDirectOrDeref(fn, v, g.RodataMemPtrsIR)
+	if rg, sym, sok := lookupFrozen(fn, v, g, FrozenMemPtr, true); sok {
+		return rg, RodataMemFieldInfo{Type: sym.ElemType, Offset: sym.Offset, Size: sym.Size, Raw: sym.Raw}, true
+	}
+	return
 }
 
 func FoldedOnceValueCallForInst(fn *Func, inst *Inst, g *GlobalLayout) (gl *Global, info FoldedOnceValueInfo, ok bool) {

@@ -3079,35 +3079,28 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 		case EmbedString:
 			se := internRodataStr(img, string(it.ep.Entries[0].Data))
 			ensureRodata(img)
-			layout.RodataStringsIR[it.g] = se
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: se.Offset, Size: se.Length, Align: 1, ElemCount: se.Length})
+			fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenString, Section: ".rodata", Offset: se.Offset, Size: se.Length, Align: 1, ElemCount: se.Length, Str: se.Value})
 		case EmbedBytes:
-			raw, sec, off := slices.Clone(it.ep.Entries[0].Data), ".rodata", int64(0)
-			info := mir.RodataSliceInfo{ElemType: types.Typ[types.Byte], Length: int64(len(raw)), Stride: 1, Align: 1, Raw: raw}
+			raw, sec, kind, off := slices.Clone(it.ep.Entries[0].Data), ".rodata", mir.FrozenSlice, int64(0)
 			if !it.embedMut {
 				if len(raw) > 0 {
 					off = img.InternRodata(raw, 1)
 				} else {
 					ensureRodata(img)
 				}
-				info.Offset = off
-				layout.RodataSlicesIR[it.g] = info
 			} else {
-				sec = ".data"
+				sec, kind = ".data", mir.FrozenDataSlice
 				b := raw
 				if len(b) == 0 {
 					b = []byte{0}
 				}
 				off = img.AllocData(b, 1)
-				info.Offset = off
-				layout.DataSlicesIR[it.g] = info
 			}
-			fc.emit(it.g, mir.FrozenSym{Section: sec, Offset: off, Size: int64(len(raw)), Align: 1, ElemCount: int64(len(raw))})
+			fc.emit(it.g, mir.FrozenSym{Kind: kind, Section: sec, Offset: off, Size: int64(len(raw)), Align: 1, ElemCount: int64(len(raw)), Stride: 1, ElemType: types.Typ[types.Byte], Raw: raw})
 		case EmbedFS:
 			fi, rels := freezeEmbedFS(it.ep.Entries, img)
 			ensureRodata(img)
-			layout.RodataEmbedFSIR[it.g] = fi
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: fi.FilesSliceOffset, Size: 24, Align: 8, ElemCount: fi.Count, Relocs: rels})
+			fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenEmbedFS, Section: ".rodata", Offset: fi.FilesSliceOffset, Size: 24, Align: 8, ElemCount: fi.Count, Relocs: rels, Embed: &fi})
 		}
 		return nil
 	}
@@ -3119,8 +3112,7 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 			binary.LittleEndian.PutUint64(buf[0:], uint64(se.Offset))
 			binary.LittleEndian.PutUint64(buf[8:], uint64(se.Length))
 			off := img.AllocRodata(buf, 8)
-			layout.RodataErrorSentinelsIR[it.g] = mir.RodataErrorSentinelInfo{Message: it.val.key, StrOffset: se.Offset, StrLen: se.Length, ObjOffset: off}
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: 16, Align: 8, Relocs: []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: se.Offset}}})
+			fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenErrorSentinel, Section: ".rodata", Offset: off, Size: 16, Align: 8, Str: it.val.key, Relocs: []mir.FrozenReloc{{AtOffset: 0, TargetSec: ".rodata", TargetOffset: se.Offset}}})
 		case svFunc:
 			layout.HydratedFuncGlobalsIR[it.g] = it.val.funcExpr
 			layout.SetAddress(it.g, mir.GlobalAddress{})
@@ -3133,8 +3125,7 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 			if it.val.slot != nil && it.val.slot.kind == svStruct {
 				info, rels := serializeStructPtr(*it.val.slot, sizes, img)
 				ensureRodata(img)
-				layout.RodataStructPtrsIR[it.g] = info
-				fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Relocs: rels})
+				fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenStructPtr, Section: ".rodata", Relocs: rels, StructPtr: &info})
 				return nil
 			}
 			al, raw, off := max(1, it.val.align), it.val.bytes, int64(0)
@@ -3143,8 +3134,7 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 			} else {
 				ensureRodata(img)
 			}
-			layout.RodataMemPtrsIR[it.g] = mir.RodataMemFieldInfo{Type: it.val.elemType, Offset: off, Size: int64(len(raw)), Raw: raw}
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: int64(len(raw)), Align: int64(al)})
+			fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenMemPtr, Section: ".rodata", Offset: off, Size: int64(len(raw)), Align: int64(al), ElemType: it.val.elemType, Raw: raw})
 		case svOnceVal:
 			fc.freezeOnceVal(it)
 		case svStrMap:
@@ -3153,11 +3143,11 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 			if mir.IsStringType(sm.ValType) {
 				ensureRodata(img)
 			}
-			layout.RodataStringMapsIR[it.g] = sm
-			img.AddFrozen(it.g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(kvs)), StaticTable: kvs})
+			img.AddFrozen(it.g, mir.FrozenSym{Kind: mir.FrozenStringMap, Section: ".rodata", ElemCount: int64(len(kvs)), ElemType: sm.ValType, StaticTable: kvs, StringMap: sm.Entries})
 			layout.SetAddress(it.g, mir.GlobalAddress{})
 		case svSlice:
 			var rels []mir.FrozenReloc
+			sym := mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(it.val.elems))}
 			if mir.IsStringType(it.val.elemType) {
 				es := make([]mir.RodataStringEntry, len(it.val.elems))
 				for i, x := range it.val.elems {
@@ -3166,7 +3156,7 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 						rels = append(rels, mir.FrozenReloc{AtOffset: int64(i * 16), TargetSec: ".rodata", TargetOffset: es[i].Offset})
 					}
 				}
-				layout.RodataStringSlicesIR[it.g] = mir.RodataStringSliceInfo{ElemType: types.Typ[types.String], Elems: es}
+				sym.Kind, sym.ElemType, sym.Strings = mir.FrozenStringSlice, types.Typ[types.String], es
 			} else {
 				es := make([]mir.RodataStructPtrInfo, len(it.val.elems))
 				for i, x := range it.val.elems {
@@ -3174,18 +3164,19 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 					es[i], r = serializeStructPtr(*x.slot, sizes, img)
 					rels = append(rels, r...)
 				}
-				layout.RodataStructPtrSlicesIR[it.g] = mir.RodataStructPtrSliceInfo{ElemType: it.val.elemType, Elems: es}
+				sym.Kind, sym.ElemType, sym.StructPtrs = mir.FrozenStructPtrSlice, it.val.elemType, es
 			}
+			sym.Relocs = rels
 			ensureRodata(img)
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", ElemCount: int64(len(it.val.elems)), Relocs: rels})
+			fc.emit(it.g, sym)
 		case svStruct:
 			info, rels := serializeStructVal(it.val, sizes, img, fc.ptrOffs)
 			ensureRodata(img)
-			layout.RodataStructValsIR[it.g] = info
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Relocs: rels})
+			fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenStructVal, Section: ".rodata", Relocs: rels, StructVal: &info})
 		case svUnique:
 			if it.val.isNil {
-				layout.RodataUniqueHandlesIR[it.g] = mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, IsNil: true}
+				uh := mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, IsNil: true}
+				img.AddFrozen(it.g, mir.FrozenSym{Kind: mir.FrozenUniqueHandle, UniqueHandle: &uh})
 				layout.SetAddress(it.g, mir.GlobalAddress{})
 				return nil
 			}
@@ -3211,8 +3202,8 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 				v, r := serializeStructVal(*it.val.slot, sizes, img, fc.ptrOffs)
 				svInfo, rels = &v, r
 			}
-			layout.RodataUniqueHandlesIR[it.g] = mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, Offset: off, Size: int64(len(it.val.bytes)), CanonicalKey: it.val.key, StructVal: svInfo}
-			fc.emit(it.g, mir.FrozenSym{Section: ".rodata", Offset: off, Size: int64(len(it.val.bytes)), Align: int64(max(1, it.val.align)), Relocs: rels})
+			uh := mir.RodataUniqueHandleInfo{ElemType: it.val.elemType, Offset: off, Size: int64(len(it.val.bytes)), CanonicalKey: it.val.key, StructVal: svInfo}
+			fc.emit(it.g, mir.FrozenSym{Kind: mir.FrozenUniqueHandle, Section: ".rodata", Offset: off, Size: int64(len(it.val.bytes)), Align: int64(max(1, it.val.align)), Relocs: rels, UniqueHandle: &uh})
 		}
 		return nil
 	}
@@ -3246,8 +3237,11 @@ func (fc *freezeCtx) freezeItem(it initItem) error {
 	})
 	sym := mir.FrozenSym{Section: sec, Offset: off, Size: int64(it.size), Align: int64(it.al), LoadTimeVar: sec == ".rodata" && !it.isOrdSlice && isLoadTimeVar(it.o, fc.rootPath)}
 	if it.isOrdSlice {
+		sym.Kind = mir.FrozenSlice
 		sym.ElemCount = it.val.sliceLen
-		layout.RodataSlicesIR[it.g] = mir.RodataSliceInfo{ElemType: it.val.elemType, Length: it.val.sliceLen, Stride: it.val.stride, Align: it.al, Offset: off, Raw: it.val.bytes}
+		sym.Stride = it.val.stride
+		sym.ElemType = it.val.elemType
+		sym.Raw = it.val.bytes
 	}
 	fc.emit(it.g, sym)
 	return nil

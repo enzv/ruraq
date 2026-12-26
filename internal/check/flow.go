@@ -36,7 +36,6 @@ type (
 	diagnosticError = diag.Error
 	Phase           = diag.Phase
 
-	callConvention       = isa.CallConvention
 	VerifierPointerClass = isa.VerifierPointerClass
 
 	kernelProjection = obj.KernelProjection
@@ -82,18 +81,9 @@ type (
 	ABIKind                 = mir.ABIKind
 	CallLayout              = mir.CallLayout
 
-	globalLayout             = mir.GlobalLayout
-	rodataSliceInfo          = mir.RodataSliceInfo
-	rodataStructPtrInfo      = mir.RodataStructPtrInfo
-	rodataStringEntry        = mir.RodataStringEntry
-	rodataStringSliceInfo    = mir.RodataStringSliceInfo
-	rodataStructPtrFieldInfo = mir.RodataStructPtrFieldInfo
-	rodataMemFieldInfo       = mir.RodataMemFieldInfo
-	rodataStructValInfo      = mir.RodataStructValInfo
-	rodataUniqueHandleInfo   = mir.RodataUniqueHandleInfo
-	rodataStringMapInfo      = mir.RodataStringMapInfo
-	RodataEmbedFSInfo        = mir.RodataEmbedFSInfo
-	RodataErrorSentinelInfo  = mir.RodataErrorSentinelInfo
+	globalLayout            = mir.GlobalLayout
+	RodataEmbedFSInfo       = mir.RodataEmbedFSInfo
+	RodataErrorSentinelInfo = mir.RodataErrorSentinelInfo
 
 	FunctionAnalysis       = functionAnalysis
 	FlowStateIR            = flowStateIR
@@ -273,8 +263,6 @@ func WrapError(operation string, cause error) error { return diag.Wrap(operation
 func DiagnosticCode(err error) string               { return diag.CodeString(err) }
 
 func qualifiedFunctionIR(fn *FunctionIR) string { return fn.QualifiedName() }
-func isPointerType(typ types.Type) bool         { return mir.IsPointerType(typ) }
-func isInterfaceType(typ types.Type) bool       { return mir.IsInterfaceType(typ) }
 func isIOReaderAtType(typ types.Type) bool      { return mir.IsIOReaderAtType(typ) }
 func firstIRArg(inst *InstructionIR) ValueID {
 	if inst == nil || len(inst.Args) == 0 {
@@ -286,42 +274,16 @@ func globalIRFromValue(fn *FunctionIR, id ValueID, seen map[ValueID]bool) *Globa
 	return mir.GlobalFromValue(fn, id, seen)
 }
 func constantInt64IR(fn *FunctionIR, id ValueID) (int64, bool) { return mir.ConstantInt64(fn, id) }
-func isUnsafeSliceDataCallIR(c *CallCommonIR) bool             { return mir.IsUnsafeSliceDataCall(c) }
-func isUnsafePointerConversionIR(s, d types.Type) bool         { return mir.IsUnsafePointerConversion(s, d) }
-func isBTFStructPointerNamed(typ btf.Type, name string) bool {
-	return mir.IsBTFStructPointerNamed(typ, name)
-}
-func isBoundMethodThunkIR(fn *FunctionIR) bool { return mir.IsBoundMethodThunk(fn) }
-func validateSubprogramSignatureWithFunctionParameters(c callConvention, sig *types.Signature, fp map[int]bool) error {
-	return mir.ValidateSubprogramSignature(c, sig, fp)
-}
-func supportedStackPointerParameter(typ types.Type) bool {
-	return mir.SupportedStackPointerParameter(typ)
-}
-func supportedSliceParameterType(typ types.Type) bool { return mir.SupportedSliceParameterType(typ) }
 func signatureArgumentRegisterCount(sig *types.Signature) int {
 	return mir.SignatureArgumentRegisterCount(sig)
-}
-func signatureArgumentType(sig *types.Signature, idx int) types.Type {
-	return mir.SignatureArgumentType(sig, idx)
 }
 func isHostLayoutMarkerType(typ types.Type) bool { return mir.IsHostLayoutMarkerType(typ) }
 func isZeroSizedMarkerField(t types.Type, s types.Sizes) bool {
 	return mir.IsZeroSizedMarkerField(t, s)
 }
 func typeSizeof(typ types.Type, sizes types.Sizes) int64 { return mir.TypeSizeof(typ, sizes) }
-func validateHostLayoutBoundary(typ types.Type) error    { return mir.ValidateHostLayoutBoundary(typ) }
-func supportedStaticInterfaceConcreteValue(typ types.Type) bool {
-	return mir.SupportedInterfaceConcreteValue(typ)
-}
-func containsIdenticalType(typesSeen []types.Type, typ types.Type) bool {
-	return mir.ContainsIdenticalType(typesSeen, typ)
-}
 func btfTypeForGo(typ types.Type, sourcePackagePath string, sizes types.Sizes) (btf.Type, error) {
 	return obj.BTFTypeForGo(typ, sourcePackagePath, sizes)
-}
-func namedContextType(typ *types.Named, sourcePackagePath string) bool {
-	return obj.NamedContextType(typ, sourcePackagePath)
 }
 func kernelTypeRootName(typ types.Type, packagePath string) (string, bool) {
 	return obj.KernelTypeRootName(typ, packagePath)
@@ -331,51 +293,6 @@ func isKernelTypeMarker(typ types.Type, packagePath string) bool {
 }
 func kernelProjectionFromGoType(typ types.Type, packagePath string, sizes types.Sizes) (*kernelProjection, error) {
 	return obj.KernelProjectionFromGoType(typ, packagePath, sizes)
-}
-func rodataStructPtrGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructPtrInfo, bool) {
-	return mir.RodataStructPtrGlobalForValue(fn, val, globals)
-}
-func rodataStringSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringSliceInfo, bool) {
-	return mir.RodataStringSliceGlobalForValue(fn, val, globals)
-}
-func rodataStructValGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStructValInfo, bool) {
-	return mir.RodataStructValGlobalForValue(fn, val, globals)
-}
-func rodataStructValFieldPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (rodataStructPtrFieldInfo, bool) {
-	return mir.RodataStructValFieldPtrForValue(fn, val, globals)
-}
-func rodataUniqueHandleGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataUniqueHandleInfo, bool) {
-	return mir.RodataUniqueHandleGlobalForValue(fn, val, globals)
-}
-func rodataStructPtrScalarFieldForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (constant.Value, bool) {
-	return mir.RodataStructPtrScalarFieldForValue(fn, val, globals)
-}
-func rodataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
-	return mir.RodataSliceGlobalForValue(fn, val, globals)
-}
-func rodataStringMapForLookupIR(fn *FunctionIR, lookup *InstructionIR, globals *globalLayout) (*GlobalIR, rodataStringMapInfo, bool) {
-	return mir.RodataStringMapForLookup(fn, lookup, globals)
-}
-func rodataSliceElementFieldNonZeroIR(fn *FunctionIR, val *ValueIR, globals *globalLayout, sizes types.Sizes) bool {
-	return mir.RodataSliceElementFieldNonZero(fn, val, globals, sizes)
-}
-func RodataStringGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataStringEntry, bool) {
-	return mir.RodataStringGlobalForValue(fn, val, globals)
-}
-func RodataEmbedFSGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataEmbedFSInfo, bool) {
-	return mir.RodataEmbedFSGlobalForValue(fn, val, globals)
-}
-func DataSliceGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataSliceInfo, bool) {
-	return mir.DataSliceGlobalForValue(fn, val, globals)
-}
-func RodataErrorSentinelForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, RodataErrorSentinelInfo, bool) {
-	return mir.RodataErrorSentinelForValue(fn, val, globals)
-}
-func RodataMemPtrForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, rodataMemFieldInfo, bool) {
-	return mir.RodataMemPtrForValue(fn, val, globals)
-}
-func HydratedFuncGlobalForValueIR(fn *FunctionIR, val *ValueIR, globals *globalLayout) (*GlobalIR, ast.Expr, bool) {
-	return mir.HydratedFuncGlobalForValue(fn, val, globals)
 }
 func moduleOwnership(m *ModuleIR) *dynamicObjectCompilation {
 	if m == nil || m.Ownership == nil {
@@ -392,18 +309,6 @@ func isRangeFuncProtocolPanicArgumentIR(value *ValueIR, plans map[*ValueIR]Funct
 }
 func pointerDoesNotEscapeIR(module *ModuleIR, function *FunctionIR, allocation *InstructionIR) bool {
 	return PointerDoesNotEscapeIR(module, function, allocation)
-}
-func sameHydratedType(a, b types.Type, seen map[[2]types.Type]bool) bool {
-	return mir.SameHydratedType(a, b, seen)
-}
-func canWriteProvenance(p mir.MemProvenance, width int64) bool {
-	return mir.CanWriteProvenance(p, width)
-}
-func canReadProvenance(p mir.MemProvenance, width int64) bool {
-	return mir.CanReadProvenance(p, width)
-}
-func preservesMemoryRepresentation(s, d types.Type) bool {
-	return mir.PreservesMemoryRepresentation(s, d)
 }
 func supportedInterfaceConcreteValue(typ types.Type) bool {
 	return mir.SupportedInterfaceConcreteValue(typ)
@@ -702,7 +607,7 @@ func isContextPointerType(typ types.Type, packagePath string) bool {
 		return false
 	}
 	marker, ok := types.Unalias(pointer.Elem()).(*types.Named)
-	return ok && namedContextType(marker, packagePath) && marker.Obj().Pkg().Path() == packagePath
+	return ok && obj.NamedContextType(marker, packagePath) && marker.Obj().Pkg().Path() == packagePath
 }
 
 func isNamedPointerType(typ types.Type, packagePath, name string) bool {
@@ -1060,9 +965,6 @@ func withCallPathIR(callPath []*FunctionIR, packageSources sourcePackageMap, sou
 	}
 	return WrapError(fmt.Sprintf("ruraq: call chain %s", strings.Join(names, " -> ")), err)
 }
-func globalOrParameterRootIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) (*GlobalIR, ValueID, bool) {
-	return loader.GlobalOrParameterRootIR(function, id, visiting)
-}
 func referencedPackageGlobalsIR(module *ModuleIR) map[*GlobalIR]bool {
 	return loader.ReferencedPackageGlobalsIR(module)
 }
@@ -1181,7 +1083,7 @@ func staticInterfaceAlternativesMemoIR(function *FunctionIR, id ValueID, visitin
 			return nil, false
 		}
 		concrete := function.Value(instruction.Args[0])
-		if concrete == nil || !supportedStaticInterfaceConcreteValue(concrete.Type) {
+		if concrete == nil || !mir.SupportedInterfaceConcreteValue(concrete.Type) {
 			memo[id] = staticInterfaceAltsResult{}
 			return nil, false
 		}
@@ -1237,7 +1139,7 @@ func staticInterfacePhiNeedsTagIR(function *FunctionIR, phi *InstructionIR) bool
 		if concrete == nil || !isScalar(concrete.Type) {
 			return false
 		}
-		if !containsIdenticalType(typesSeen, concrete.Type) {
+		if !mir.ContainsIdenticalType(typesSeen, concrete.Type) {
 			typesSeen = append(typesSeen, concrete.Type)
 		}
 	}
@@ -1270,7 +1172,7 @@ func planStaticTypeAssertIR(assertion *InstructionIR) (*staticTypeAssertPlanIR, 
 		if concrete == nil || !isScalar(concrete.Type) {
 			return nil, false
 		}
-		if containsIdenticalType(plan.Concrete, concrete.Type) {
+		if mir.ContainsIdenticalType(plan.Concrete, concrete.Type) {
 			continue
 		}
 		plan.Concrete = append(plan.Concrete, concrete.Type)
@@ -2007,7 +1909,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 				}
 			case token.MUL:
 				if analysis != nil {
-					if cv, ok := rodataStructPtrScalarFieldForValueIR(function, value, analysis.Globals); ok && cv != nil {
+					if cv, ok := mir.RodataStructPtrScalarFieldForValue(function, value, analysis.Globals); ok && cv != nil {
 						if cv.Kind() == constant.Int {
 							if iv, ok := constant.Int64Val(cv); ok {
 								setRangeIR(&state, value, exactRange(iv))
@@ -2022,7 +1924,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 							break
 						}
 					}
-					if rodataSliceElementFieldNonZeroIR(function, value, analysis.Globals, sizes) {
+					if mir.RodataSliceElementFieldNonZero(function, value, analysis.Globals, sizes) {
 						setFlowNonZeroIR(&state, value.ID)
 					}
 				}
@@ -2051,13 +1953,13 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 			}
 		}
 	case IROpField:
-		if value != nil && analysis != nil && rodataSliceElementFieldNonZeroIR(function, value, analysis.Globals, sizes) {
+		if value != nil && analysis != nil && mir.RodataSliceElementFieldNonZero(function, value, analysis.Globals, sizes) {
 			setFlowNonZeroIR(&state, value.ID)
 		}
 	case IROpConvert, IROpChangeType, IROpMultiConvert:
 		if value != nil && len(instruction.Args) == 1 {
 			setRangeIR(&state, value, convertRange(rangeOfValueIR(function, instruction.Args[0], state), instruction.Type))
-			if source := function.Value(instruction.Args[0]); source != nil && (preservesMemoryRepresentation(source.Type, instruction.Type) || isUnsafePointerConversionIR(source.Type, instruction.Type)) {
+			if source := function.Value(instruction.Args[0]); source != nil && (mir.PreservesMemoryRepresentation(source.Type, instruction.Type) || mir.IsUnsafePointerConversion(source.Type, instruction.Type)) {
 				if pointer, ok := state.Pointers[source.ID]; ok {
 					if pointer.Kind == pointerKernel && pointer.Kernel != nil && pointer.Kernel.Root != nil && isUnsafePointerType(source.Type) {
 						if rootName, ok := kernelTypeRootName(instruction.Type, packagePath); ok && rootName == pointer.Kernel.Root.Name {
@@ -2103,7 +2005,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						if structure, ok := types.Unalias(p.Elem()).Underlying().(*types.Struct); ok && instruction.FieldIdx >= 0 && instruction.FieldIdx < structure.NumFields() {
 							offsets := sizes.Offsetsof(structFields(structure))
 							field := structure.Field(instruction.FieldIdx)
-							pointer.Offset = addExactOffset(pointer.Offset, offsets[instruction.FieldIdx])
+							pointer.Offset = mir.AddExactOffset(pointer.Offset, offsets[instruction.FieldIdx])
 							pointer.Extent, pointer.Alignment = sizes.Sizeof(field.Type()), gcd(pointer.Alignment, int(sizes.Alignof(field.Type())))
 							setFlowPointerIR(&state, value.ID, pointer)
 							if state.NonNil[baseID] || (pointer.Origin != NoValue && state.NonNil[pointer.Origin]) {
@@ -2133,7 +2035,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 			if base != nil && index != nil {
 				pointer, known := state.Pointers[base.ID]
 				if !known && analysis != nil {
-					if global, info, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.Globals); isROSlice {
+					if global, info, isROSlice := mir.RodataSliceGlobalForValue(function, base, analysis.Globals); isROSlice {
 						pointer = pointerFactIR{
 							Kind:             pointerMapValue,
 							MapGlobal:        global,
@@ -2175,7 +2077,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 								indexRange = rtRange
 							}
 						}
-						pointer.Offset = addExactRanges(pointer.Offset, multiplyRange(indexRange, stride))
+						pointer.Offset = mir.AddExactRanges(pointer.Offset, mir.MultiplyRange(indexRange, stride))
 						pointer.Extent, pointer.Alignment = stride, gcd(pointer.Alignment, gcd(int(stride), int(sizes.Alignof(element))))
 						setFlowPointerIR(&state, value.ID, pointer)
 						if state.NonNil[base.ID] || (pointer.Origin != NoValue && state.NonNil[pointer.Origin]) {
@@ -2241,7 +2143,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 			if layout, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool)); ok {
 				if pointer, ok := state.Pointers[layout.Backing]; ok && pointer.Kind == pointerStack {
 					stride := sizes.Sizeof(layout.Element)
-					pointer.Offset = addExactOffset(pointer.Offset, layout.Offset*stride)
+					pointer.Offset = mir.AddExactOffset(pointer.Offset, layout.Offset*stride)
 					if pointer.Offset.IsInt64() {
 						pointer.Extent = max(int64(0), pointer.AllocationExtent-pointer.Offset.Max)
 					}
@@ -2260,7 +2162,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					stride := sizes.Sizeof(proof.Element)
 					if known && pointer.Kind == pointerStack && !pointer.Invalidated && stride > 0 &&
 						proof.Capacity.Max <= math.MaxInt64/stride {
-						offset := addExactRanges(pointer.Offset, multiplyRange(proof.StartOffset, stride))
+						offset := mir.AddExactRanges(pointer.Offset, mir.MultiplyRange(proof.StartOffset, stride))
 						extent := proof.Capacity.Max * stride
 						if offset.IsNonNeg() && offset.MaxPlusLessEqual(extent, pointer.AllocationExtent) {
 							pointer.Offset, pointer.Extent = offset, extent
@@ -2366,7 +2268,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					if pointer, known := state.Pointers[appended.Base.Backing]; known && pointer.Kind == pointerStack {
 						stride := sizes.Sizeof(appended.Base.Element)
 						if stride > 0 && appended.Result.Offset <= math.MaxInt64/stride && appended.Result.Capacity <= math.MaxInt64/stride {
-							pointer.Offset = addExactOffset(pointer.Offset, appended.Result.Offset*stride)
+							pointer.Offset = mir.AddExactOffset(pointer.Offset, appended.Result.Offset*stride)
 							pointer.Extent = appended.Result.Capacity * stride
 							pointer.Alignment = gcd(pointer.Alignment, int(sizes.Alignof(appended.Base.Element)))
 							setFlowPointerIR(&state, value.ID, pointer)
@@ -2394,7 +2296,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 				if state.NonNil[argID] {
 					setFlowNonNilIR(&state, value.ID)
 				}
-			} else if isUnsafeSliceDataCallIR(call) && len(call.Args) == 1 {
+			} else if mir.IsUnsafeSliceDataCall(call) && len(call.Args) == 1 {
 				argID := call.Args[0]
 				if ptr, ok := state.Pointers[argID]; ok {
 					setFlowPointerIR(&state, value.ID, ptr)
@@ -2432,7 +2334,7 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 						}
 					}
 					if !packetLength {
-						if _, info, isROSlice := rodataSliceGlobalForValueIR(function, argument, analysis.Globals); isROSlice {
+						if _, info, isROSlice := mir.RodataSliceGlobalForValue(function, argument, analysis.Globals); isROSlice {
 							setRangeIR(&state, value, exactRange(info.Length))
 						} else if length, ok := staticSequenceLengthIR(function, argument, builtin); ok {
 							setRangeIR(&state, value, exactRange(length))
@@ -2738,7 +2640,7 @@ func collectInstructionProofsIR(analysis *functionAnalysis, instruction *Instruc
 				if proof, proven := dynamicSliceProofForValueIR(base, analysis); proven {
 					if observed := observedSliceLengthAtIR(function, base.ID, instruction); observed != nil {
 						if before, exists := analysis.StateBeforeIR[instruction]; exists && dominatingSliceLengthIsNonZeroIR(function, base.ID, instruction, before) {
-							observedRange := intersectRange(rangeOfValueIR(function, observed.ID, before), proof.Length)
+							observedRange := mir.IntersectRange(rangeOfValueIR(function, observed.ID, before), proof.Length)
 							if observedRange.IsInt64() && observedRange.Max >= 1 && observedRange.Min < 1 {
 								observedRange.Min = 1
 							}
@@ -2991,7 +2893,7 @@ func dynamicAppendProofForCallIR(function *FunctionIR, call *InstructionIR, anal
 	if appendSize <= 0 {
 		return dynamicAppendProofIR{}, false
 	}
-	resultLength := addExactRanges(base.Length, exactRange(appendSize))
+	resultLength := mir.AddExactRanges(base.Length, exactRange(appendSize))
 	if !resultLength.IsInt64() || base.Length.Min < 0 || base.Capacity.Min < 0 {
 		return dynamicAppendProofIR{}, false
 	}
@@ -3153,7 +3055,7 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 		if sizes.Sizeof(element) <= 0 {
 			return dynamicSliceProofIR{}, false
 		}
-		start := addExactRanges(base.StartOffset, low)
+		start := mir.AddExactRanges(base.StartOffset, low)
 		return dynamicSliceProofIR{
 			Backing:       base.Backing,
 			Element:       element,
@@ -3182,7 +3084,7 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 	if !length.IsNonNeg() || !capacity.IsNonNeg() || !capacity.IsInt64() || capacity.Max > base.CapacityUpper {
 		return dynamicSliceProofIR{}, false
 	}
-	start := addExactRanges(base.StartOffset, low)
+	start := mir.AddExactRanges(base.StartOffset, low)
 	return dynamicSliceProofIR{Backing: base.Backing, Element: element, Low: low, Length: length, Capacity: capacity, CapacityUpper: base.CapacityUpper, StartOffset: start, BackingEnd: base.BackingEnd}, true
 }
 
@@ -3415,7 +3317,7 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 	case token.QUO:
 		if lv, _, lok := valFromRange(left); lok && left.IsNonNeg() {
 			if rv, _, rok := valFromRange(right); rok && right.IsNonNeg() && rv.UMin > 0 {
-				return rangeFromUint(lv.UMin/rv.UMax, lv.UMax/rv.UMin)
+				return mir.UintRange(lv.UMin/rv.UMax, lv.UMax/rv.UMin)
 			}
 		}
 	case token.AND:
@@ -3423,12 +3325,12 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 		rv, _, rok := valFromRange(right)
 		if lok && rok && left.IsNonNeg() && right.IsNonNeg() {
 			if res, err := lv.ALU(asm.And, rv, false); err == nil {
-				return clampRange(rangeFromUint(res.UMin, res.UMax), instruction.Type)
+				return clampRange(mir.UintRange(res.UMin, res.UMax), instruction.Type)
 			}
 		}
 		for _, operand := range instruction.Args {
 			if c, ok := constantInt64IR(function, operand); ok && c >= 0 {
-				return clampRange(rangeFromUint(0, uint64(c)), instruction.Type)
+				return clampRange(mir.UintRange(0, uint64(c)), instruction.Type)
 			}
 		}
 	case token.SHR:
@@ -3446,7 +3348,7 @@ func binaryRangeIR(instruction *InstructionIR, state flowStateIR) integerRange {
 					if lv, _, lok := valFromRange(left); lok && left.IsNonNeg() && lv.UMax < upper {
 						upper = lv.UMax
 					}
-					return rangeFromUint(0, upper>>shift)
+					return mir.UintRange(0, upper>>shift)
 				}
 			}
 		}
@@ -3473,10 +3375,10 @@ func unsignedMidpointRangeIR(fn *FunctionIR, shr *InstructionIR, state flowState
 		return integerRange{}, false
 	}
 	if (av.UMax < bv.UMax || strictLessDominatingIR(fn, aID, bID, shr.Block)) && bv.UMax > 0 && av.UMin <= bv.UMax-1 {
-		return rangeFromUint(av.UMin, bv.UMax-1), true
+		return mir.UintRange(av.UMin, bv.UMax-1), true
 	}
 	if (bv.UMax < av.UMax || strictLessDominatingIR(fn, bID, aID, shr.Block)) && av.UMax > 0 && bv.UMin <= av.UMax-1 {
-		return rangeFromUint(bv.UMin, av.UMax-1), true
+		return mir.UintRange(bv.UMin, av.UMax-1), true
 	}
 	return integerRange{}, false
 }
@@ -3719,7 +3621,7 @@ func refineConditionIR(state *flowStateIR, id ValueID, truth bool) {
 			return
 		}
 		cur := rangeOfValueIR(function, src.ID, *state)
-		merged := intersectRange(cur, narrowed)
+		merged := mir.IntersectRange(cur, narrowed)
 		if merged.Valid && !merged.IsEmpty() {
 			setRangeIR(state, src, merged)
 		}
@@ -3941,7 +3843,7 @@ func proveIndexIR(function *FunctionIR, baseID, indexID ValueID, indexRange inte
 			return false
 		}
 	case *types.Slice:
-		if _, info, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.Globals); isROSlice {
+		if _, info, isROSlice := mir.RodataSliceGlobalForValue(function, base, analysis.Globals); isROSlice {
 			length = info.Length
 		} else if layout, ok := staticSliceLayoutOfIR(function, base, make(map[ValueID]bool)); ok {
 			length = layout.Length
@@ -4121,7 +4023,7 @@ func runtimeCheckedSliceIndexRangeIR(fn *FunctionIR, baseID, indexID ValueID, an
 		return mir.IntRange(0, arr.Len()-1), true
 	case *types.Slice:
 		var maxLen int64
-		if _, info, ok := rodataSliceGlobalForValueIR(fn, base, analysis.Globals); ok && info.Length > 0 {
+		if _, info, ok := mir.RodataSliceGlobalForValue(fn, base, analysis.Globals); ok && info.Length > 0 {
 			maxLen = info.Length
 		} else if layout, ok := staticSliceLayoutOfIR(fn, base, make(map[ValueID]bool)); ok && layout.Length > 0 {
 			maxLen = layout.Length
@@ -4428,7 +4330,7 @@ func rangeIndexInductionRangeIR(function *FunctionIR, access *InstructionIR, bas
 		}
 		length = array.Len()
 	case *types.Slice:
-		if _, info, isROSlice := rodataSliceGlobalForValueIR(function, base, analysis.Globals); isROSlice {
+		if _, info, isROSlice := mir.RodataSliceGlobalForValue(function, base, analysis.Globals); isROSlice {
 			length = info.Length
 			sliceBound = true
 		} else if proof, ok := sliceProofForValueIR(base, analysis.ParameterSliceProofsIR, analysis); ok && proof.Length.IsInt64() && proof.Length.Max >= 0 {
@@ -4814,7 +4716,7 @@ func provesNonZeroSeenIR(analysis *functionAnalysis, id ValueID, instruction *In
 	if state.NonZero[id] {
 		return true
 	}
-	if rodataSliceElementFieldNonZeroIR(fn, value, analysis.Globals, analysis.Sizes) {
+	if mir.RodataSliceElementFieldNonZero(fn, value, analysis.Globals, analysis.Sizes) {
 		return true
 	}
 	valueRange := rangeOfValueIR(fn, id, state)
@@ -5190,19 +5092,11 @@ func valFromRange(r integerRange) (isa.Val, bool, bool) {
 	return isa.ValRange(0, math.MaxUint64, r.Min, r.Max), true, true
 }
 
-func rangeFromUint(lo, hi uint64) integerRange {
-	return mir.UintRange(lo, hi)
-}
-
-func rangeFromInt(lo, hi int64) integerRange {
-	return mir.IntRange(lo, hi)
-}
-
 func rangeFromVal(v isa.Val, signed bool) integerRange {
 	if signed {
-		return rangeFromInt(v.SMin, v.SMax)
+		return mir.IntRange(v.SMin, v.SMax)
 	}
-	return rangeFromUint(v.UMin, v.UMax)
+	return mir.UintRange(v.UMin, v.UMax)
 }
 
 func isZeroRange(value integerRange) bool {
@@ -5278,31 +5172,31 @@ func refineIntervals(left, right integerRange, operator token.Token) (integerRan
 	}
 	switch operator {
 	case token.EQL:
-		return intersectRange(left, right), intersectRange(right, left)
+		return mir.IntersectRange(left, right), mir.IntersectRange(right, left)
 	case token.LSS:
 		newLeft, newRight := left, right
 		if rMax, ok := right.MaxInt64(); ok {
 			if rMax == math.MinInt64 {
 				newLeft = mir.EmptyRange()
 			} else {
-				newLeft = intersectRange(left, mir.IntRange(math.MinInt64, rMax-1))
+				newLeft = mir.IntersectRange(left, mir.IntRange(math.MinInt64, rMax-1))
 			}
 		}
 		if lMin, ok := left.MinUint64(); ok {
 			if lMin == math.MaxUint64 {
 				newRight = mir.EmptyRange()
 			} else {
-				newRight = intersectRange(right, mir.UintRange(lMin+1, math.MaxUint64))
+				newRight = mir.IntersectRange(right, mir.UintRange(lMin+1, math.MaxUint64))
 			}
 		}
 		return newLeft, newRight
 	case token.LEQ:
 		newLeft, newRight := left, right
 		if rMax, ok := right.MaxInt64(); ok {
-			newLeft = intersectRange(left, mir.IntRange(math.MinInt64, rMax))
+			newLeft = mir.IntersectRange(left, mir.IntRange(math.MinInt64, rMax))
 		}
 		if lMin, ok := left.MinUint64(); ok {
-			newRight = intersectRange(right, mir.UintRange(lMin, math.MaxUint64))
+			newRight = mir.IntersectRange(right, mir.UintRange(lMin, math.MaxUint64))
 		}
 		return newLeft, newRight
 	case token.GTR:
@@ -5352,12 +5246,12 @@ func reverseComparison(operator token.Token) token.Token {
 func fullRange(typ types.Type) integerRange {
 	u0, u1, s0, s1, signed, ok := scalarBounds(typ)
 	if !ok {
-		return rangeFromUint(0, math.MaxUint64)
+		return mir.UintRange(0, math.MaxUint64)
 	}
 	if signed {
-		return rangeFromInt(s0, s1)
+		return mir.IntRange(s0, s1)
 	}
-	return rangeFromUint(u0, u1)
+	return mir.UintRange(u0, u1)
 }
 
 func exactRange(value int64) integerRange {
@@ -5403,7 +5297,7 @@ func joinRange(left, right integerRange, typ types.Type, widen bool) integerRang
 						hi = s1
 					}
 				}
-				return clampRange(rangeFromInt(lo, hi), typ)
+				return clampRange(mir.IntRange(lo, hi), typ)
 			}
 			// One side exceeds MaxInt64; upper bound saturates to s1.
 			lo := s0
@@ -5415,7 +5309,7 @@ func joinRange(left, right integerRange, typ types.Type, widen bool) integerRang
 					}
 				}
 			}
-			return clampRange(rangeFromInt(lo, s1), typ)
+			return clampRange(mir.IntRange(lo, s1), typ)
 		}
 		if left.IsNonNeg() && right.IsNonNeg() {
 			lMin, _ := left.MinUint64()
@@ -5431,7 +5325,7 @@ func joinRange(left, right integerRange, typ types.Type, widen bool) integerRang
 					hi = u1
 				}
 			}
-			return clampRange(rangeFromUint(lo, hi), typ)
+			return clampRange(mir.UintRange(lo, hi), typ)
 		}
 		// One side is negative; lower bound saturates to u0 (0).
 		hi := u1
@@ -5443,13 +5337,9 @@ func joinRange(left, right integerRange, typ types.Type, widen bool) integerRang
 				}
 			}
 		}
-		return clampRange(rangeFromUint(u0, hi), typ)
+		return clampRange(mir.UintRange(u0, hi), typ)
 	}
 	return fullRange(typ)
-}
-
-func intersectRange(left, right integerRange) integerRange {
-	return mir.IntersectRange(left, right)
 }
 
 func addInt64Checked(a, b int64) (int64, bool) {
@@ -5492,17 +5382,17 @@ func addRanges(left, right integerRange, typ types.Type) integerRange {
 				lo, ok1 := addInt64Checked(lv.SMin, rv.SMin)
 				hi, ok2 := addInt64Checked(lv.SMax, rv.SMax)
 				if ok1 && ok2 && lo >= s0 && hi <= s1 {
-					return rangeFromInt(lo, hi)
+					return mir.IntRange(lo, hi)
 				}
-				return rangeFromInt(s0, s1)
+				return mir.IntRange(s0, s1)
 			}
 			if !signed && !ls && !rs {
 				lo, c1 := bits.Add64(lv.UMin, rv.UMin, 0)
 				hi, c2 := bits.Add64(lv.UMax, rv.UMax, 0)
 				if c1 == 0 && c2 == 0 && lo >= u0 && hi <= u1 {
-					return rangeFromUint(lo, hi)
+					return mir.UintRange(lo, hi)
 				}
-				return rangeFromUint(u0, u1)
+				return mir.UintRange(u0, u1)
 			}
 		}
 	}
@@ -5519,17 +5409,17 @@ func subtractRanges(left, right integerRange, typ types.Type) integerRange {
 				lo, ok1 := subInt64Checked(lv.SMin, rv.SMax)
 				hi, ok2 := subInt64Checked(lv.SMax, rv.SMin)
 				if ok1 && ok2 && lo >= s0 && hi <= s1 {
-					return rangeFromInt(lo, hi)
+					return mir.IntRange(lo, hi)
 				}
-				return rangeFromInt(s0, s1)
+				return mir.IntRange(s0, s1)
 			}
 			if !signed && !ls && !rs {
 				lo, b1 := bits.Sub64(lv.UMin, rv.UMax, 0)
 				hi, b2 := bits.Sub64(lv.UMax, rv.UMin, 0)
 				if b1 == 0 && b2 == 0 && lo >= u0 && hi <= u1 {
-					return rangeFromUint(lo, hi)
+					return mir.UintRange(lo, hi)
 				}
-				return rangeFromUint(u0, u1)
+				return mir.UintRange(u0, u1)
 			}
 		}
 	}
@@ -5546,9 +5436,9 @@ func multiplyRanges(left, right integerRange, typ types.Type) integerRange {
 				hi1, lo := bits.Mul64(lv.UMin, rv.UMin)
 				hi2, hi := bits.Mul64(lv.UMax, rv.UMax)
 				if hi1 == 0 && hi2 == 0 && lo >= u0 && hi <= u1 {
-					return rangeFromUint(lo, hi)
+					return mir.UintRange(lo, hi)
 				}
-				return rangeFromUint(u0, u1)
+				return mir.UintRange(u0, u1)
 			}
 			if signed && !(lv.UMax > math.MaxInt64 && !ls) && !(rv.UMax > math.MaxInt64 && !rs) {
 				p0, ok0 := mulInt64Checked(lv.SMin, rv.SMin)
@@ -5559,26 +5449,14 @@ func multiplyRanges(left, right integerRange, typ types.Type) integerRange {
 					lo := min(min(p0, p1), min(p2, p3))
 					hi := max(max(p0, p1), max(p2, p3))
 					if lo >= s0 && hi <= s1 {
-						return rangeFromInt(lo, hi)
+						return mir.IntRange(lo, hi)
 					}
 				}
-				return rangeFromInt(s0, s1)
+				return mir.IntRange(s0, s1)
 			}
 		}
 	}
 	return fullRange(typ)
-}
-
-func multiplyRange(value integerRange, factor int64) integerRange {
-	return mir.MultiplyRange(value, factor)
-}
-
-func addExactOffset(value integerRange, offset int64) integerRange {
-	return mir.AddExactOffset(value, offset)
-}
-
-func addExactRanges(left, right integerRange) integerRange {
-	return mir.AddExactRanges(left, right)
 }
 
 func convertRange(valueRange integerRange, destination types.Type) integerRange {
@@ -5858,7 +5736,7 @@ func deriveSliceParameterProofsIR(module *ModuleIR, analyses map[*FunctionIR]*fu
 		_, hasState := callerAnalysis.StateBeforeIR[edge.CallSite]
 		for index, parameterID := range edge.Callee.Params {
 			parameter := edge.Callee.Value(parameterID)
-			if parameter == nil || !supportedSliceParameterType(parameter.Type) {
+			if parameter == nil || !mir.SupportedSliceParameterType(parameter.Type) {
 				continue
 			}
 			accumulator := accumulatorFor(edge.Callee, parameter)
@@ -6002,7 +5880,7 @@ func entryParameterProofsIR(function *FunctionIR, params []EntryParamProofInput)
 				// bindTrampolineParam accepts this marker only after matching the
 				// source parameter against a BTF task_struct pointer. Preserve that
 				// entry provenance, while retaining the nullable check below.
-				Trusted: isBTFStructPointerNamed(param.Reference, "task_struct"),
+				Trusted: mir.IsBTFStructPointerNamed(param.Reference, "task_struct"),
 				NonNil:  !param.Nullable,
 			}
 		}
@@ -6039,7 +5917,7 @@ func deriveKernelParameterProofsIR(module *ModuleIR, analyses map[*FunctionIR]*f
 			}
 			interfaceType := module.InterfaceParamIR[parameter]
 			isKernelInterfaceParam := interfaceType != nil && isKernelFilePointerType(interfaceType, module.SourcePackagePath)
-			if !isPointerType(parameter.Type) && !isKernelInterfaceParam {
+			if !mir.IsPointerType(parameter.Type) && !isKernelInterfaceParam {
 				continue
 			}
 
@@ -6194,14 +6072,16 @@ func EqualParameterSliceProofsIR(left, right map[*ValueIR]dynamicSliceProofIR) b
 func RangeOfValueIR(function *FunctionIR, id ValueID, state flowStateIR) integerRange {
 	return rangeOfValueIR(function, id, state)
 }
-func ExactRange(value int64) integerRange                        { return exactRange(value) }
-func CopyRange(value integerRange) integerRange                  { return copyRange(value) }
-func AddExactRanges(left, right integerRange) integerRange       { return addExactRanges(left, right) }
-func AddExactOffset(base integerRange, delta int64) integerRange { return addExactOffset(base, delta) }
-func MultiplyRange(value integerRange, factor int64) integerRange {
-	return multiplyRange(value, factor)
+func ExactRange(value int64) integerRange                  { return exactRange(value) }
+func CopyRange(value integerRange) integerRange            { return copyRange(value) }
+func AddExactRanges(left, right integerRange) integerRange { return mir.AddExactRanges(left, right) }
+func AddExactOffset(base integerRange, delta int64) integerRange {
+	return mir.AddExactOffset(base, delta)
 }
-func IntersectRange(left, right integerRange) integerRange { return intersectRange(left, right) }
+func MultiplyRange(value integerRange, factor int64) integerRange {
+	return mir.MultiplyRange(value, factor)
+}
+func IntersectRange(left, right integerRange) integerRange { return mir.IntersectRange(left, right) }
 func IsAddressablePointerKind(kind pointerKind) bool       { return isAddressablePointerKind(kind) }
 func JoinPointerFactsIR(left, right pointerFactIR, widen bool) (pointerFactIR, bool) {
 	return joinPointerFactsIR(left, right, widen)
@@ -7887,7 +7767,7 @@ func evalUnsafeSizeAlignOffsetIR(call *InstructionIR, sizes types.Sizes) (int64,
 }
 
 func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
-	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeBuiltinCallIR(call.Call, "Add") || len(call.Call.Args) != 2 {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !mir.IsUnsafeBuiltinCall(call.Call, "Add") || len(call.Call.Args) != 2 {
 		return 0, FormatError("unsafe.Add requires (unsafe.Pointer, integer) unsafe.Pointer operands")
 	}
 	base, deltaValue := call.Block.Function.Value(call.Call.Args[0]), call.Block.Function.Value(call.Call.Args[1])
@@ -7937,7 +7817,7 @@ func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (i
 
 func unsafeAddPointerFactIR(call *InstructionIR, analysis *functionAnalysis) (pointerFactIR, bool) {
 	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil ||
-		!isUnsafeBuiltinCallIR(call.Call, "Add") || len(call.Call.Args) != 2 || analysis == nil {
+		!mir.IsUnsafeBuiltinCall(call.Call, "Add") || len(call.Call.Args) != 2 || analysis == nil {
 		return pointerFactIR{}, false
 	}
 	function := call.Block.Function
@@ -7961,7 +7841,7 @@ func unsafeAddPointerFactIR(call *InstructionIR, analysis *functionAnalysis) (po
 		!pointer.Offset.Valid {
 		return pointerFactIR{}, false
 	}
-	newOff := addExactRanges(pointer.Offset, deltaRange)
+	newOff := mir.AddExactRanges(pointer.Offset, deltaRange)
 	if !newOff.IsNonNeg() || !newOff.IsInt64() || newOff.Max > pointer.AllocationExtent {
 		return pointerFactIR{}, false
 	}
@@ -7979,7 +7859,7 @@ func unsafeAddPointerFactIR(call *InstructionIR, analysis *functionAnalysis) (po
 }
 
 func validateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeSliceCallIR(call.Call) || len(call.Call.Args) != 2 {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !mir.IsUnsafeSliceCall(call.Call) || len(call.Call.Args) != 2 {
 		return FormatError("unsafe.Slice requires a pointer and a length")
 	}
 	function := call.Block.Function
@@ -8020,7 +7900,7 @@ func validateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) 
 
 func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, pointerFactIR, bool) {
 	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || analysis == nil ||
-		!isUnsafeSliceCallIR(call.Call) || len(call.Call.Args) != 2 {
+		!mir.IsUnsafeSliceCall(call.Call) || len(call.Call.Args) != 2 {
 		return dynamicSliceProofIR{}, pointerFactIR{}, false
 	}
 	function := call.Block.Function
@@ -8108,7 +7988,7 @@ func unsafeSliceProofIR(call *InstructionIR, analysis *functionAnalysis) (dynami
 }
 
 func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !isUnsafeSliceDataCallIR(call.Call) {
+	if call == nil || call.Block == nil || call.Block.Function == nil || call.Call == nil || !mir.IsUnsafeSliceDataCall(call.Call) {
 		return FormatError("unsafe.SliceData has no supported generic declaration")
 	}
 	if len(call.Call.Args) != 1 {
@@ -8157,7 +8037,7 @@ func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalys
 		!pointerFact.Offset.IsNonNeg() ||
 		pointerFact.Extent < elementSize || pointerFact.AllocationExtent <= 0 ||
 		!pointerFact.Offset.MaxPlusLessEqual(elementSize, pointerFact.AllocationExtent) {
-		if prov := provenanceForValueIR(source, call, analysis); canReadProvenance(prov, elementSize) {
+		if prov := provenanceForValueIR(source, call, analysis); mir.CanReadProvenance(prov, elementSize) {
 			fact := pointerFactIR{
 				Kind:             pointerGlobalData,
 				Origin:           source.ID,
@@ -8220,7 +8100,7 @@ func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis)
 	if ptr == nil || length == nil || !isInteger(length.Type) {
 		return FormatError("unsafe.String has invalid operands")
 	}
-	if ptr.Def != nil && ptr.Def.Operation == IROpCall && ptr.Def.Call != nil && isUnsafeSliceDataCallIR(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
+	if ptr.Def != nil && ptr.Def.Operation == IROpCall && ptr.Def.Call != nil && mir.IsUnsafeSliceDataCall(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
 		src := fn.Value(ptr.Def.Call.Args[0])
 		if src == nil || !isByteSliceType(src.Type) {
 			return FormatError("unsafe.String requires a []byte slice backing")
@@ -9243,7 +9123,7 @@ func ensureDynamicSliceBoundsMemoIR(instruction *InstructionIR, analysis *functi
 		capacity.Max > base.CapacityUpper {
 		return dynamicSliceProofIR{}, false
 	}
-	start := addExactRanges(base.StartOffset, low)
+	start := mir.AddExactRanges(base.StartOffset, low)
 	proof := dynamicSliceProofIR{
 		Backing: base.Backing, Element: element, Low: low, Length: length,
 		Capacity: capacity, CapacityUpper: base.CapacityUpper, StartOffset: start,
@@ -9585,7 +9465,7 @@ func evalLocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *fu
 	}
 	if value.Def.Operation == IROpCall && value.Def.Call != nil {
 		call := value.Def
-		if isUnsafeBuiltinCallIR(call.Call, "Add") && len(call.Call.Args) == 2 {
+		if mir.IsUnsafeBuiltinCall(call.Call, "Add") && len(call.Call.Args) == 2 {
 			base := function.Value(call.Call.Args[0])
 			deltaValue := function.Value(call.Call.Args[1])
 			if base == nil || deltaValue == nil || !isInteger(deltaValue.Type) {
@@ -9597,7 +9477,7 @@ func evalLocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *fu
 			if !ok || !constant || !exactOff {
 				return pointerFactIR{}, false
 			}
-			offset := addExactOffset(baseFact.Offset, delta)
+			offset := mir.AddExactOffset(baseFact.Offset, delta)
 			if !offset.IsNonNeg() || !offset.IsInt64() || offset.Max > baseFact.AllocationExtent {
 				return pointerFactIR{}, false
 			}
@@ -9611,14 +9491,14 @@ func evalLocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *fu
 			baseFact.Alignment = gcd(baseFact.Alignment, int(absDelta))
 			return baseFact, true
 		}
-		if isUnsafeSliceDataCallIR(call.Call) && len(call.Call.Args) == 1 {
+		if mir.IsUnsafeSliceDataCall(call.Call) && len(call.Call.Args) == 1 {
 			source := function.Value(call.Call.Args[0])
 			if source == nil {
 				return pointerFactIR{}, false
 			}
 			return localStackPointerFactMemoIR(source, at, analysis, visiting, memo)
 		}
-		if isUnsafeSliceCallIR(call.Call) {
+		if mir.IsUnsafeSliceCall(call.Call) {
 			_, pointer, ok := unsafeSliceProofIR(call, analysis)
 			return pointer, ok && pointer.Kind == pointerStack
 		}
@@ -9650,13 +9530,13 @@ func evalLocalStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *fu
 		if layout.Offset < 0 || layout.Offset > math.MaxInt64/stride {
 			return pointerFactIR{}, false
 		}
-		offsetRange = addExactOffset(base.Offset, layout.Offset*stride)
+		offsetRange = mir.AddExactOffset(base.Offset, layout.Offset*stride)
 	} else if proof.StartOffset.IsNonNeg() && proof.StartOffset.IsInt64() &&
 		(proof.StartOffset.IsExact() || value.Def.Operation == IROpPhi || base.ExternalStack) {
 		if proof.StartOffset.Max > math.MaxInt64/stride {
 			return pointerFactIR{}, false
 		}
-		offsetRange = addExactRanges(base.Offset, multiplyRange(proof.StartOffset, stride))
+		offsetRange = mir.AddExactRanges(base.Offset, mir.MultiplyRange(proof.StartOffset, stride))
 	} else {
 		return pointerFactIR{}, false
 	}
@@ -9779,7 +9659,7 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 		if !indexRange.IsNonNeg() {
 			return pointerFactIR{}, false
 		}
-		offset := addExactRanges(base.Offset, multiplyRange(indexRange, stride))
+		offset := mir.AddExactRanges(base.Offset, mir.MultiplyRange(indexRange, stride))
 		if !offset.IsNonNeg() || !offset.MaxPlusLessEqual(stride, base.AllocationExtent) {
 			return pointerFactIR{}, false
 		}
@@ -9793,7 +9673,7 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 			return pointer, true
 		}
 	}
-	if value.Def.Operation == IROpUnOp && value.Def.Token == token.MUL && isPointerType(value.Type) && len(value.Def.Args) == 1 {
+	if value.Def.Operation == IROpUnOp && value.Def.Token == token.MUL && mir.IsPointerType(value.Type) && len(value.Def.Args) == 1 {
 		var found pointerFactIR
 		for _, block := range function.Blocks {
 			for _, store := range block.Instructions {
@@ -9832,14 +9712,14 @@ func pointerAliasFactIR(value *ValueIR, known map[ValueID]pointerFactIR, analysi
 		}
 		return found, found.Kind == pointerStack
 	}
-	if value.Def.Operation == IROpCall && value.Def.Call != nil && isUnsafeBuiltinCallIR(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
+	if value.Def.Operation == IROpCall && value.Def.Call != nil && mir.IsUnsafeBuiltinCall(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
 		base, ok := known[value.Def.Call.Args[0]]
 		deltaValue := function.Value(value.Def.Call.Args[1])
 		delta, constant := constantInt64IR(function, value.Def.Call.Args[1])
 		if !ok || deltaValue == nil || !constant || !base.Offset.IsExact() {
 			return pointerFactIR{}, false
 		}
-		offset := addExactOffset(base.Offset, delta)
+		offset := mir.AddExactOffset(base.Offset, delta)
 		if !offset.IsNonNeg() || !offset.IsInt64() || offset.Max > base.AllocationExtent {
 			return pointerFactIR{}, false
 		}
@@ -9943,7 +9823,7 @@ func evalSliceLengthRangeAtIR(value *ValueIR, proof dynamicSliceProofIR, at *Ins
 	if observed := observedSliceLengthAtIR(value.Function, value.ID, at); observed != nil {
 		observedRange := rangeOfValueIR(value.Function, observed.ID, state)
 		if observedRange.Valid {
-			bounded := intersectRange(observedRange, proof.Length)
+			bounded := mir.IntersectRange(observedRange, proof.Length)
 			if bounded.IsInt64() && state.NonZero[observed.ID] && bounded.Min == 0 {
 				bounded.Min = 1
 			}
@@ -10101,7 +9981,7 @@ func evalDynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis,
 	if value.Def == nil {
 		return dynamicSliceProofIR{}, false
 	}
-	if value.Def.Operation == IROpCall && value.Def.Call != nil && isUnsafeSliceCallIR(value.Def.Call) {
+	if value.Def.Operation == IROpCall && value.Def.Call != nil && mir.IsUnsafeSliceCall(value.Def.Call) {
 		if proof, _, ok := unsafeSliceProofIR(value.Def, analysis); ok {
 			analysis.DynamicSliceBoundsIR[value.Def] = proof
 			return proof, true
@@ -10283,7 +10163,7 @@ func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types
 	if value.IsNil() {
 		return LocalSliceMemoryLayoutIR{Element: sliceType.Elem(), StartRange: exactRange(0), Length: exactRange(0)}, true
 	}
-	if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice && info.Length >= 0 {
+	if _, info, isROSlice := mir.RodataSliceGlobalForValue(value.Function, value, analysis.Globals); isROSlice && info.Length >= 0 {
 		return LocalSliceMemoryLayoutIR{
 			Backing: value.ID, Element: sliceType.Elem(), StartOffset: 0,
 			StartRange: exactRange(0), Length: exactRange(info.Length),
@@ -10353,7 +10233,7 @@ func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (Loca
 		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
 	}
 	// Reject read-only destinations (e.g. .rodata or unsafe.StringData-derived slices).
-	if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.Globals); isRODst {
+	if _, _, isRODst := mir.RodataSliceGlobalForValue(function, destination, analysis.Globals); isRODst {
 		return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
 	}
 	if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
@@ -10424,7 +10304,7 @@ func packetCopySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis,
 		return dstLayout, srcLayout, true
 	}
 	if srcIsPacket {
-		if _, _, isRODst := rodataSliceGlobalForValueIR(function, destination, analysis.Globals); isRODst {
+		if _, _, isRODst := mir.RodataSliceGlobalForValue(function, destination, analysis.Globals); isRODst {
 			return LocalSliceMemoryLayoutIR{}, LocalSliceMemoryLayoutIR{}, false
 		}
 		if prov := provenanceForValueIR(destination, call, analysis); prov.ReadOnly {
@@ -10477,7 +10357,7 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 		return mir.MemProvenance{Region: regionPacket, AllocID: int(value.ID)}
 	}
 	if fn != nil && analysis.Globals != nil {
-		if _, info, isRO := rodataSliceGlobalForValueIR(fn, value, analysis.Globals); isRO {
+		if _, info, isRO := mir.RodataSliceGlobalForValue(fn, value, analysis.Globals); isRO {
 			return mir.MemProvenance{
 				Region:    regionRodata,
 				AllocID:   int(value.ID),
@@ -10487,7 +10367,7 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 				ReadOnly:  true,
 			}
 		}
-		if _, entry, isROStr := RodataStringGlobalForValueIR(fn, value, analysis.Globals); isROStr {
+		if _, entry, isROStr := mir.RodataStringGlobalForValue(fn, value, analysis.Globals); isROStr {
 			return mir.MemProvenance{
 				Region:    regionRodata,
 				AllocID:   int(value.ID),
@@ -10520,7 +10400,7 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 						}
 						return mir.MemProvenance{Region: regionUnknown}
 					}
-					if isUnsafePointerType(value.Type) || isUnsafePointerType(src.Type) || isPointerType(value.Type) || isSliceType(value.Type) {
+					if isUnsafePointerType(value.Type) || isUnsafePointerType(src.Type) || mir.IsPointerType(value.Type) || isSliceType(value.Type) {
 						return provenanceForValueSeenIR(src, at, analysis, seen)
 					}
 				}
@@ -10550,16 +10430,16 @@ func provenanceForValueSeenIR(value *ValueIR, at *InstructionIR, analysis *funct
 						ReadOnly:  true,
 					}
 				}
-				if isUnsafeSliceDataCallIR(value.Def.Call) && len(value.Def.Call.Args) == 1 {
+				if mir.IsUnsafeSliceDataCall(value.Def.Call) && len(value.Def.Call.Args) == 1 {
 					return provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
 				}
-				if isUnsafeSliceCallIR(value.Def.Call) && len(value.Def.Call.Args) == 2 {
+				if mir.IsUnsafeSliceCall(value.Def.Call) && len(value.Def.Call.Args) == 2 {
 					baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
 					if baseProv.Region != regionUnknown {
 						return baseProv
 					}
 				}
-				if isUnsafeBuiltinCallIR(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
+				if mir.IsUnsafeBuiltinCall(value.Def.Call, "Add") && len(value.Def.Call.Args) == 2 {
 					baseProv := provenanceForValueSeenIR(fn.Value(value.Def.Call.Args[0]), at, analysis, seen)
 					if baseProv.Region != regionUnknown && baseProv.Region != regionNull {
 						if delta, ok := constantInt64IR(fn, value.Def.Call.Args[1]); ok {
@@ -10952,7 +10832,7 @@ func boundedStringLengthWithParamsMemoIR(value *ValueIR, analysis *functionAnaly
 
 func evalBoundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, visiting map[*ValueIR]bool, memo map[*ValueIR]int64BoolResult) (int64, bool) {
 	if analysis != nil && analysis.Globals != nil {
-		if _, entry, ok := RodataStringGlobalForValueIR(value.Function, value, analysis.Globals); ok {
+		if _, entry, ok := mir.RodataStringGlobalForValue(value.Function, value, analysis.Globals); ok {
 			return entry.Length, true
 		}
 	}
@@ -11032,7 +10912,7 @@ func evalBoundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnaly
 			if isUnsafeStringCallIR(call) {
 				ptr := value.Function.Value(call.Args[0])
 				if ptr != nil && ptr.Def != nil && ptr.Def.Operation == IROpCall && ptr.Def.Call != nil &&
-					isUnsafeSliceDataCallIR(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
+					mir.IsUnsafeSliceDataCall(ptr.Def.Call) && len(ptr.Def.Call.Args) == 1 {
 					src := value.Function.Value(ptr.Def.Call.Args[0])
 					if maxLen, ok := boundedSliceLengthWithParamsIR(src, analysis, paramBounds, make(map[*ValueIR]bool)); ok && maxLen >= 0 {
 						if analysis != nil {
@@ -11066,7 +10946,7 @@ func evalBoundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnaly
 			}
 		case IROpLookup:
 			if analysis != nil && analysis.Globals != nil {
-				if _, info, ok := rodataStringMapForLookupIR(value.Function, instruction, analysis.Globals); ok && isStringType(info.ValType) {
+				if _, info, ok := mir.RodataStringMapForLookup(value.Function, instruction, analysis.Globals); ok && isStringType(info.ValType) {
 					var maxLen int64
 					for _, e := range info.Entries {
 						maxLen = max(maxLen, int64(len(e.StrValue)))
@@ -11083,7 +10963,7 @@ func evalBoundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnaly
 				return 0, false
 			}
 			if tuple.Def.Operation == IROpLookup && instruction.FieldIdx == 0 && analysis != nil && analysis.Globals != nil {
-				if _, info, ok := rodataStringMapForLookupIR(value.Function, tuple.Def, analysis.Globals); ok && isStringType(info.ValType) {
+				if _, info, ok := mir.RodataStringMapForLookup(value.Function, tuple.Def, analysis.Globals); ok && isStringType(info.ValType) {
 					var maxLen int64
 					for _, e := range info.Entries {
 						maxLen = max(maxLen, int64(len(e.StrValue)))
@@ -11885,10 +11765,10 @@ func evalBoundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalys
 		}
 	}
 	if analysis != nil {
-		if _, info, isROSlice := rodataSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROSlice {
+		if _, info, isROSlice := mir.RodataSliceGlobalForValue(value.Function, value, analysis.Globals); isROSlice {
 			return info.Length, true
 		}
-		if _, ssInfo, isROStrSlice := rodataStringSliceGlobalForValueIR(value.Function, value, analysis.Globals); isROStrSlice {
+		if _, ssInfo, isROStrSlice := mir.RodataStringSliceGlobalForValue(value.Function, value, analysis.Globals); isROStrSlice {
 			return int64(len(ssInfo.Elems)), true
 		}
 	}
@@ -12461,12 +12341,6 @@ func asmSize(size int) asm.Size {
 func structOffsets(structure *types.Struct, sizes types.Sizes) []int64 {
 	return sizes.Offsetsof(structFields(structure))
 }
-
-func isUnsafeBuiltinCallIR(call *CallCommonIR, name string) bool {
-	return mir.IsUnsafeBuiltinCall(call, name)
-}
-
-func isUnsafeSliceCallIR(call *CallCommonIR) bool { return mir.IsUnsafeSliceCall(call) }
 
 func goMapSemanticErrorIR(function *FunctionIR, position token.Pos, reason rejectionReason, message string) error {
 	if function != nil && function.Source != nil && function.Source.Fset != nil {

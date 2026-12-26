@@ -197,7 +197,7 @@ func (b *backend) lowerIndexAddrIR(address *InstructionIR) error {
 	if base == nil || index == nil {
 		return FormatError("index address operands are missing from module IR")
 	}
-	if isProgramArrayType(base.Type, b.packagePath) {
+	if check.IsProgramArrayType(base.Type, b.packagePath) {
 		// ProgramArray entries are verifier-side targets, never runtime map
 		// values. Semantic validation restricts their uses to nil guards and
 		// direct tail calls.
@@ -316,7 +316,7 @@ func (b *backend) sliceMaxLengthForLowerIR(base *ValueIR) (int64, bool) {
 	if _, info, ok := rodataSliceGlobalForValueIR(b.irFunction, base, b.globals); ok && info.Length > 0 {
 		return info.Length, true
 	}
-	if proof, ok := sliceProofForValueIR(base, b.analysis.ParameterSliceProofsIR, b.analysis); ok &&
+	if proof, ok := check.SliceProofForValueIR(base, b.analysis.ParameterSliceProofsIR, b.analysis); ok &&
 		proof.Length.IsInt64() && proof.Length.Max > 0 {
 		return proof.Length.Max, true
 	}
@@ -374,7 +374,7 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 		if err := b.storeIR(slice.ID, asm.R0); err != nil {
 			return err
 		}
-		if sliceFeedsStringConversionIR(b.irFunction.Value(slice.ID)) {
+		if check.SliceFeedsStringConversionIR(b.irFunction.Value(slice.ID)) {
 			lengthSlot, hasLength := b.sliceLengthSlotsIR[slice.ID]
 			if !hasLength {
 				var err error
@@ -621,14 +621,14 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 		return nil
 	}
 	if b.goMaps != nil && b.goMaps.persistent != nil {
-		if global := persistentGlobalForValueIR(b.goMaps.persistent, b.irFunction, id); global != nil {
+		if global := check.PersistentGlobalForValueIR(b.goMaps.persistent, b.irFunction, id); global != nil {
 			if resource, ok := b.mapResources[global.Name]; ok {
 				b.emit(asm.LoadImm(register, int64(resource.MaxEntries), asm.DWord))
 				return nil
 			}
 		}
 	}
-	if length, ok := staticSequenceLengthIR(b.irFunction, value, builtin); ok {
+	if length, ok := check.StaticSequenceLengthIR(b.irFunction, value, builtin); ok {
 		b.emit(asm.LoadImm(register, length, asm.DWord))
 		return nil
 	}
@@ -710,7 +710,7 @@ func (b *backend) lowerIndexIR(index *InstructionIR) error {
 	if base == nil || indexValue == nil {
 		return FormatError("array value index operands are missing from module IR")
 	}
-	if isProgramArrayType(base.Type, b.packagePath) {
+	if check.IsProgramArrayType(base.Type, b.packagePath) {
 		return nil
 	}
 	if !b.analysis.IndexValueProofsIR[index] {
@@ -980,7 +980,7 @@ func (b *backend) lowerBuiltinCopyIR(call *InstructionIR) error {
 	if isStringType(sourceValue.Type) {
 		return b.lowerBuiltinCopyStringIR(call)
 	}
-	destination, source, ok := copySliceLayoutsOfIR(call, b.analysis)
+	destination, source, ok := check.CopySliceLayoutsOfIR(call, b.analysis)
 	if !ok {
 		return FormatError("built-in copy requires pointer-free slices with fixed local backing and proven bounds")
 	}
@@ -1229,7 +1229,7 @@ func (b *backend) lowerBuiltinCopyStringIR(call *InstructionIR) error {
 	if destinationValue.Function == nil {
 		return FormatError("copy from string destination has no local slice layout identity")
 	}
-	destination, ok := localSliceMemoryLayoutOfIR(destinationValue, b.analysis, b.sizes)
+	destination, ok := check.LocalSliceMemoryLayoutOfIR(destinationValue, b.analysis, b.sizes)
 	if !ok || !isByteType(destination.Element) {
 		return FormatError("copy from string requires a bounded byte-slice destination")
 	}
@@ -1426,7 +1426,7 @@ func (b *backend) lowerBuiltinClearIR(call *InstructionIR) error {
 	if value == nil {
 		return FormatError("built-in clear operand has no local slice layout identity")
 	}
-	layout, ok := localSliceMemoryLayoutOfIR(value, b.analysis, b.sizes)
+	layout, ok := check.LocalSliceMemoryLayoutOfIR(value, b.analysis, b.sizes)
 	if !ok {
 		return FormatError("built-in clear requires a pointer-free slice with fixed local backing and proven bounds")
 	}
@@ -1611,7 +1611,7 @@ func canKeepCommOnStackIR(allocation *InstructionIR, function *FunctionIR, packa
 				return false
 			}
 		case IROpCall:
-			if user.Call == nil || len(user.Call.Args) == 0 || user.Call.Args[0] != value.ID || !isCommMethodCallIR(user.Call, packagePath) {
+			if user.Call == nil || len(user.Call.Args) == 0 || user.Call.Args[0] != value.ID || !check.IsCommMethodCallIR(user.Call, packagePath) {
 				return false
 			}
 			foundOutput = true
@@ -1686,7 +1686,7 @@ func evalPointerDoesNotEscapeValueIR(value *ValueIR, visiting, memo map[*ValueIR
 				return false
 			}
 		case IROpMakeInterface:
-			if len(user.Args) == 0 || user.Args[0] != value.ID || !supportedStaticInterfaceValueIR(value.Function, user) {
+			if len(user.Args) == 0 || user.Args[0] != value.ID || !check.SupportedStaticInterfaceValueIR(value.Function, user) {
 				return false
 			}
 		case IROpCall:
@@ -1694,7 +1694,7 @@ func evalPointerDoesNotEscapeValueIR(value *ValueIR, visiting, memo map[*ValueIR
 				return false
 			}
 			call := user.Call
-			if fnvReceiver(user) != nil {
+			if check.FNVReceiver(user) != nil {
 				continue
 			}
 			// These standard-library operations consume slice inputs during the
@@ -1818,7 +1818,7 @@ func callUsesBoundedNonRetainingSliceIR(call *InstructionIR, value *ValueIR, ana
 	if call.Call.StaticResolution.Contract != exactContractByteAlgLeaf {
 		// hash/fnv.Write consumes its byte slice synchronously. Its exact call
 		// shape and bounded input are checked by validateHasher.
-		if fnvReceiver(call) == nil || call.Call.Method == nil || call.Call.Method.Name() != "Write" ||
+		if check.FNVReceiver(call) == nil || call.Call.Method == nil || call.Call.Method.Name() != "Write" ||
 			len(callArgs) != 1 || callArgs[0] != value.ID {
 			return false
 		}
@@ -1826,12 +1826,12 @@ func callUsesBoundedNonRetainingSliceIR(call *InstructionIR, value *ValueIR, ana
 	if _, slice := types.Unalias(value.Type).Underlying().(*types.Slice); !slice {
 		return false
 	}
-	if _, bounded := boundedByteSliceLengthIR(value, analysis, make(map[*ValueIR]bool)); !bounded {
+	if _, bounded := check.BoundedByteSliceLengthIR(value, analysis, make(map[*ValueIR]bool)); !bounded {
 		if _, bounded = boundedSliceLengthIR(value, analysis, make(map[*ValueIR]bool)); !bounded {
 			return false
 		}
 	}
-	if byteSliceBackingIsProven(value, analysis) {
+	if check.ByteSliceBackingIsProven(value, analysis) {
 		return true
 	}
 	if value.Function != nil {
@@ -2050,10 +2050,10 @@ func (b *backend) loadIR(value ValueID, register asm.Register) error {
 		return nil
 	}
 	if b.goMaps != nil && b.goMaps.persistent != nil {
-		if global := persistentGlobalForValueIR(b.goMaps.persistent, b.irFunction, value); global != nil {
+		if global := check.PersistentGlobalForValueIR(b.goMaps.persistent, b.irFunction, value); global != nil {
 			isInnerMapResult := irValue.Def != nil && b.mapResources[global.Name].InnerMap != nil
 			if !isInnerMapResult {
-				if _, isMapVal := mapResourceType(irValue.Type, b.packagePath); isMapVal || mapParameterType(irValue.Type) || isChannelType(irValue.Type) {
+				if _, isMapVal := check.MapResourceType(irValue.Type, b.packagePath); isMapVal || check.MapParameterType(irValue.Type) || isChannelType(irValue.Type) {
 					b.emit(asm.Mov.Imm(register, 0))
 					return nil
 				}
@@ -2153,12 +2153,7 @@ func (b *backend) loadIRConstant(value *ValueIR, register asm.Register) error {
 			b.missingStringLiteral = true
 			return nil
 		}
-		b.emit(asm.Instruction{
-			OpCode:   asm.LoadImmOp(asm.DWord),
-			Dst:      register,
-			Src:      asm.PseudoMapValue,
-			Constant: int64(offset),
-		}.WithReference(".rodata"))
+		b.emitRodataAddr(register, int64(offset))
 		return nil
 	}
 	if value.Const.Kind() != constant.Int {
@@ -2230,7 +2225,7 @@ func (b *backend) storeIR(id ValueID, register asm.Register) error {
 func alignTo(value, alignment int) int { return (value + alignment - 1) / alignment * alignment }
 
 func (b *backend) lowerUnsafeStringDataCallIR(call *InstructionIR) error {
-	if err := validateUnsafeStringDataCallIR(call, b.analysis); err != nil {
+	if err := check.ValidateUnsafeStringDataCallIR(call, b.analysis); err != nil {
 		return err
 	}
 	if err := b.loadIR(call.Call.Args[0], asm.R0); err != nil {
@@ -2240,7 +2235,7 @@ func (b *backend) lowerUnsafeStringDataCallIR(call *InstructionIR) error {
 }
 
 func (b *backend) lowerUnsafeStringCallIR(call *InstructionIR) error {
-	if err := validateUnsafeStringCallIR(call, b.analysis); err != nil {
+	if err := check.ValidateUnsafeStringCallIR(call, b.analysis); err != nil {
 		return err
 	}
 	lengthSlot, ok := b.stringLengthSlotsIR[call.ID]
@@ -2269,7 +2264,7 @@ func (b *backend) lowerUnsafeStringCallIR(call *InstructionIR) error {
 }
 
 func (b *backend) lowerUnsafeSliceDataCallIR(call *InstructionIR) error {
-	if err := validateUnsafeSliceDataCallIR(call, b.analysis); err != nil {
+	if err := check.ValidateUnsafeSliceDataCallIR(call, b.analysis); err != nil {
 		return err
 	}
 	if err := b.loadIR(call.Call.Args[0], asm.R0); err != nil {
@@ -2279,7 +2274,7 @@ func (b *backend) lowerUnsafeSliceDataCallIR(call *InstructionIR) error {
 }
 
 func (b *backend) lowerUnsafeSliceCallIR(call *InstructionIR) error {
-	if err := validateUnsafeSliceCallIR(call, b.analysis); err != nil {
+	if err := check.ValidateUnsafeSliceCallIR(call, b.analysis); err != nil {
 		return err
 	}
 	lengthSlot, hasLength := b.sliceLengthSlotsIR[call.ID]
@@ -2309,7 +2304,7 @@ func (b *backend) lowerUnsafeSliceCallIR(call *InstructionIR) error {
 }
 
 func (b *backend) lowerUnsafeAddCallIR(call *InstructionIR) error {
-	delta, err := validateUnsafeAddCallIR(call, b.analysis)
+	delta, err := check.ValidateUnsafeAddCallIR(call, b.analysis)
 	if err != nil {
 		return err
 	}
@@ -2329,7 +2324,7 @@ func (b *backend) lowerUnsafeAddCallIR(call *InstructionIR) error {
 			return err
 		}
 		b.normalize(asm.R1, deltaVal.Type)
-		prov := provenanceForValueIR(b.irValue(call.Call.Args[0]), call, b.analysis)
+		prov := check.ProvenanceForValueIR(b.irValue(call.Call.Args[0]), call, b.analysis)
 		if prov.MaxExtent > 0 && prov.MaxExtent <= math.MaxInt32 {
 			okLabel := b.valueLabelIR(call.ID, "unsafe_add_ok")
 			if isSigned(deltaVal.Type) {
@@ -2345,13 +2340,13 @@ func (b *backend) lowerUnsafeAddCallIR(call *InstructionIR) error {
 }
 
 func (b *backend) usesPacketTotalLengthGuard() bool {
-	if packetLengthIsTotalForContext(b.contract.Kind) {
+	if check.PacketLengthIsTotalForContext(b.contract.Kind) {
 		return true
 	}
 	if b.contract.Kind != ebpf.CGroupSKB {
 		return false
 	}
-	return !analysisHasDirectPacketAccessIR(b.analysis)
+	return !check.AnalysisHasDirectPacketAccessIR(b.analysis)
 }
 
 // packetProofsIR snapshots the canonical MIR keyed packet caches.
@@ -2466,7 +2461,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 		} else {
 			// A packet length used only by its guard is emitted as part of the
 			// guard sequence, keeping the same fused verifier proof.
-			if analysisFusedPacketCheckIR(a, instruction.ID) && !b.usesPacketTotalLengthGuard() {
+			if check.AnalysisFusedPacketCheckIR(a, instruction.ID) && !b.usesPacketTotalLengthGuard() {
 				return
 			}
 			if instruction.Call == nil || len(instruction.Call.Args) == 0 {
@@ -2818,7 +2813,7 @@ func (b *backend) lowerStringIndexIR(instruction *InstructionIR) error {
 			return FormatError("constant string byte index exceeds the proven backing bound")
 		}
 		if offset >= maximum {
-			if minLen, ok := dominatingStringLenLowerBoundIR(b.irFunction, instruction, stringValue.ID); ok && minLen > offset {
+			if minLen, ok := check.DominatingStringLenLowerBoundIR(b.irFunction, instruction, stringValue.ID); ok && minLen > offset {
 				// Dynamically unreachable branch guarded by len(s) > offset while
 				// static backing maxLen <= offset; emit safe zero to satisfy verifier.
 				b.emit(asm.Mov.Imm(asm.R0, 0))
@@ -2880,7 +2875,7 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 				return FormatError("string slice low bound exceeds proven backing length")
 			}
 			if lowConst > maxLen {
-				if minLen, ok := dominatingStringLenLowerBoundIR(b.irFunction, slice, base.ID); ok && minLen >= lowConst {
+				if minLen, ok := check.DominatingStringLenLowerBoundIR(b.irFunction, slice, base.ID); ok && minLen >= lowConst {
 					lowConst = maxLen
 				} else {
 					return FormatError("string slice low bound exceeds proven backing length")
@@ -3915,15 +3910,8 @@ func (b *backend) globalRodataArrayForIndexAddr(address *InstructionIR) (localRo
 	if !ok || arrType.Len()*int64(elemSize) < minRodataTableBytes {
 		return localRodataArray{}, false
 	}
-	addrVal := b.irFunction.Value(address.ID)
-	if addrVal == nil || len(addrVal.Users) == 0 {
+	if !allUsersAreDirectLoad(b.irFunction, address.ID) {
 		return localRodataArray{}, false
-	}
-	for _, user := range addrVal.Users {
-		if user == nil || user.Operation != IROpUnOp || user.Token != token.MUL ||
-			len(user.Args) != 1 || user.Args[0] != address.ID {
-			return localRodataArray{}, false
-		}
 	}
 	return localRodataArray{
 		offset:   uint32(loc.Offset),
@@ -3933,7 +3921,27 @@ func (b *backend) globalRodataArrayForIndexAddr(address *InstructionIR) (localRo
 	}, true
 }
 
-// rodataStructPtrGlobalForValueIR returns the global and metadata when val is a
+func allUsersAreDirectLoad(fn *FunctionIR, id ValueID) bool {
+	val := fn.Value(id)
+	if val == nil || len(val.Users) == 0 {
+		return false
+	}
+	for _, u := range val.Users {
+		if u == nil || u.Operation != IROpUnOp || u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != id {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *backend) emitRodataAddr(dst asm.Register, offset int64) {
+	b.emit(asm.Instruction{
+		OpCode:   asm.LoadImmOp(asm.DWord),
+		Dst:      dst,
+		Src:      asm.PseudoMapValue,
+		Constant: offset,
+	}.WithReference(".rodata"))
+}
 
 func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodataStringMapInfo) error {
 	if lookup == nil || len(lookup.Args) != 2 || b.irFunction == nil {
@@ -3978,11 +3986,7 @@ func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodat
 	if len(lengths) == 0 {
 		return nil
 	}
-	for i := 1; i < len(lengths); i++ {
-		for j := i; j > 0 && lengths[j] < lengths[j-1]; j-- {
-			lengths[j], lengths[j-1] = lengths[j-1], lengths[j]
-		}
-	}
+	sort.Ints(lengths)
 
 	done := b.valueLabelIR(lookup.ID, "rodata_strmap_done")
 	for _, length := range lengths {
@@ -4001,12 +4005,7 @@ func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodat
 				b.emit(asm.JNE.Imm(asm.R0, int32(entry.Key[byteIdx]), nextEntry))
 			}
 			if isStringType(info.ValType) {
-				b.emit(asm.Instruction{
-					OpCode:   asm.LoadImmOp(asm.DWord),
-					Dst:      asm.R0,
-					Src:      asm.PseudoMapValue,
-					Constant: entry.StrOffset,
-				}.WithReference(".rodata"))
+				b.emitRodataAddr(asm.R0, entry.StrOffset)
 				if valueResult != NoValue {
 					if err := b.storeIR(valueResult, asm.R0); err != nil {
 						return err
@@ -4046,8 +4045,6 @@ func (b *backend) lowerRodataStringMapLookupIR(lookup *InstructionIR, info rodat
 	return nil
 }
 
-// rodataSliceFieldAllNonZeroIR reports whether every element of an immutable
-
 // rodataSliceScalarForIndexAddr returns .rodata table metadata when address
 // indexes a read-only package-level scalar slice stored in .rodata and every
 // user of address is a direct load (IROpUnOp MUL).
@@ -4062,17 +4059,8 @@ func (b *backend) rodataSliceScalarForIndexAddr(address *InstructionIR) (localRo
 		return localRodataArray{}, false
 	}
 	elemSize, ok := rodataScalarElementSize(info.ElemType)
-	if !ok {
+	if !ok || !allUsersAreDirectLoad(b.irFunction, address.ID) {
 		return localRodataArray{}, false
-	}
-	addrVal := b.irFunction.Value(address.ID)
-	if addrVal == nil || len(addrVal.Users) == 0 {
-		return localRodataArray{}, false
-	}
-	for _, u := range addrVal.Users {
-		if u == nil || u.Operation != IROpUnOp || u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != address.ID {
-			return localRodataArray{}, false
-		}
 	}
 	return localRodataArray{
 		offset:   uint32(info.Offset),
@@ -4124,15 +4112,8 @@ func (b *backend) lowerRodataSliceIndexAddrIR(address *InstructionIR, info rodat
 			b.emit(asm.Mul.Imm(rIdx, int32(info.Stride)))
 		}
 	}
-	b.emit(
-		asm.Instruction{
-			OpCode:   asm.LoadImmOp(asm.DWord),
-			Dst:      rPtr,
-			Src:      asm.PseudoMapValue,
-			Constant: info.Offset,
-		}.WithReference(".rodata"),
-		asm.Add.Reg(rPtr, rIdx),
-	)
+	b.emitRodataAddr(rPtr, info.Offset)
+	b.emit(asm.Add.Reg(rPtr, rIdx))
 	return b.storeIR(address.ID, rPtr)
 }
 
@@ -4189,15 +4170,8 @@ func (b *backend) lowerRodataTableLoadIR(instruction *InstructionIR, tableOffset
 		if constIdx < 0 || constIdx >= length {
 			return FormatError("constant rodata table index %d exceeds length %d", constIdx, length)
 		}
-		b.emit(
-			asm.Instruction{
-				OpCode:   asm.LoadImmOp(asm.DWord),
-				Dst:      asm.R1,
-				Src:      asm.PseudoMapValue,
-				Constant: int64(tableOffset) + constIdx*stride,
-			}.WithReference(".rodata"),
-			asm.LoadMem(asm.R0, asm.R1, 0, loadSize),
-		)
+		b.emitRodataAddr(asm.R1, int64(tableOffset)+constIdx*stride)
+		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, loadSize))
 		b.normalize(asm.R0, elemType)
 		return b.storeIR(instruction.ID, asm.R0)
 	}
@@ -4213,16 +4187,8 @@ func (b *backend) lowerRodataTableLoadIR(instruction *InstructionIR, tableOffset
 		if shift > 0 {
 			b.emit(asm.LSh.Imm(asm.R2, shift))
 		}
-		b.emit(
-			asm.Instruction{
-				OpCode:   asm.LoadImmOp(asm.DWord),
-				Dst:      asm.R1,
-				Src:      asm.PseudoMapValue,
-				Constant: int64(tableOffset),
-			}.WithReference(".rodata"),
-			asm.Add.Reg(asm.R1, asm.R2),
-			asm.LoadMem(asm.R0, asm.R1, 0, loadSize),
-		)
+		b.emitRodataAddr(asm.R1, int64(tableOffset))
+		b.emit(asm.Add.Reg(asm.R1, asm.R2), asm.LoadMem(asm.R0, asm.R1, 0, loadSize))
 		b.normalize(asm.R0, elemType)
 		return b.storeIR(instruction.ID, asm.R0)
 	}
@@ -4237,13 +4203,8 @@ func (b *backend) lowerRodataTableLoadIR(instruction *InstructionIR, tableOffset
 	if shift > 0 {
 		b.emit(asm.LSh.Imm(asm.R2, shift))
 	}
+	b.emitRodataAddr(asm.R1, int64(tableOffset))
 	b.emit(
-		asm.Instruction{
-			OpCode:   asm.LoadImmOp(asm.DWord),
-			Dst:      asm.R1,
-			Src:      asm.PseudoMapValue,
-			Constant: int64(tableOffset),
-		}.WithReference(".rodata"),
 		asm.Add.Reg(asm.R1, asm.R2),
 		asm.LoadMem(asm.R0, asm.R1, 0, loadSize),
 		asm.Ja.Label(done),
@@ -4326,55 +4287,6 @@ type packetGuardIR struct {
 	success int
 }
 
-func isCommMethodCallIR(call *CallCommonIR, packagePath string) bool {
-	return check.IsCommMethodCallIR(call, packagePath)
-}
-func xdpFragmentReadAtCallIR(function *FunctionIR, call *InstructionIR) bool {
-	return check.XDPFragmentReadAtCallIR(function, call)
-}
-func isUnsafeFunctionIR(function *ExternalFunc) bool { return check.IsUnsafeFunctionIR(function) }
-func isUnsafeNoEscapeFunctionIR(function *ExternalFunc) bool {
-	return check.IsUnsafeNoEscapeFunctionIR(function)
-}
-func isUnsafeSliceFunctionIR(function *ExternalFunc) bool {
-	return check.IsUnsafeSliceFunctionIR(function)
-}
-func isUnsafeSliceDataFunctionIR(function *ExternalFunc) bool {
-	return check.IsUnsafeSliceDataFunctionIR(function)
-}
-func isUnsafeStringFunctionIR(function *ExternalFunc) bool {
-	return check.IsUnsafeStringFunctionIR(function)
-}
-func isUnsafeStringDataFunctionIR(function *ExternalFunc) bool {
-	return check.IsUnsafeStringDataFunctionIR(function)
-}
-func isUnsafeStringCallIR(call *CallCommonIR) bool     { return check.IsUnsafeStringCallIR(call) }
-func isUnsafeStringDataCallIR(call *CallCommonIR) bool { return check.IsUnsafeStringDataCallIR(call) }
-func isUnsafePointerType(typ types.Type) bool          { return check.IsUnsafePointerType(typ) }
-func validateUnsafeAddCallIR(call *InstructionIR, analysis *functionAnalysis) (int64, error) {
-	return check.ValidateUnsafeAddCallIR(call, analysis)
-}
-func validateUnsafeSliceCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return check.ValidateUnsafeSliceCallIR(call, analysis)
-}
-func validateUnsafeSliceDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return check.ValidateUnsafeSliceDataCallIR(call, analysis)
-}
-func validateUnsafeStringDataCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return check.ValidateUnsafeStringDataCallIR(call, analysis)
-}
-func validateUnsafeStringCallIR(call *InstructionIR, analysis *functionAnalysis) error {
-	return check.ValidateUnsafeStringCallIR(call, analysis)
-}
-func packetLengthIsTotalForContext(kind ebpf.ProgramType) bool {
-	return check.PacketLengthIsTotalForContext(kind)
-}
-func analysisHasDirectPacketAccessIR(a *functionAnalysis) bool {
-	return check.AnalysisHasDirectPacketAccessIR(a)
-}
-func packetDataCallIR(call *CallCommonIR, path string) bool {
-	return check.PacketDataCallIR(call, path)
-}
 func unwrapEmbeddedContextArgIR(function *FunctionIR, value *ValueIR, packagePath string) *ValueIR {
 	return check.UnwrapEmbeddedContextArgIR(function, value, packagePath)
 }
@@ -4386,12 +4298,6 @@ func analysisPacketGuardForInstructionIR(a *functionAnalysis, branch *Instructio
 	g, ok := check.AnalysisPacketGuardForInstructionIR(a, branch)
 	return packetGuardIR{root: g.Root, size: g.Size, success: g.Success}, ok
 }
-func analysisPacketInstructionIR(a *functionAnalysis, instruction *InstructionIR) bool {
-	return check.AnalysisPacketInstructionIR(a, instruction)
-}
-func analysisFusedPacketCheckIR(a *functionAnalysis, id ValueID) bool {
-	return check.AnalysisFusedPacketCheckIR(a, id)
-}
 
 type staticSliceLayoutIR struct {
 	backing  ValueID
@@ -4400,39 +4306,11 @@ type staticSliceLayoutIR struct {
 	length   int64
 	capacity int64
 }
-type lowerStaticAppendLayoutIR = check.StaticAppendLayoutIR
 type localSliceMemoryLayoutIR = check.LocalSliceMemoryLayoutIR
 
-func sliceFeedsStringConversionIR(value *ValueIR) bool {
-	return check.SliceFeedsStringConversionIR(value)
-}
 func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool) (staticSliceLayoutIR, bool) {
 	l, ok := check.StaticSliceLayoutOfIR(function, value, visiting)
 	return staticSliceLayoutIR{backing: l.Backing, element: l.Element, offset: l.Offset, length: l.Length, capacity: l.Capacity}, ok
-}
-func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (lowerStaticAppendLayoutIR, bool) {
-	return check.StaticAppendLayoutForLowerIR(function, call)
-}
-func staticSequenceLengthIR(function *FunctionIR, value *ValueIR, builtin string) (int64, bool) {
-	return check.StaticSequenceLengthIR(function, value, builtin)
-}
-func dynamicSliceProofForValueIR(value *ValueIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
-	return check.DynamicSliceProofForValueIR(value, analysis)
-}
-func localStackPointerFactIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis, visiting map[ValueID]bool) (pointerFactIR, bool) {
-	return check.LocalStackPointerFactIR(value, at, analysis, visiting)
-}
-func localSliceMemoryLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (localSliceMemoryLayoutIR, bool) {
-	return check.LocalSliceMemoryLayoutOfIR(value, analysis, sizes)
-}
-func copySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types.Sizes) (localSliceMemoryLayoutIR, bool) {
-	return check.CopySliceLayoutOfIR(value, analysis, sizes)
-}
-func copySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (localSliceMemoryLayoutIR, localSliceMemoryLayoutIR, bool) {
-	return check.CopySliceLayoutsOfIR(call, analysis)
-}
-func provenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) memProvenance {
-	return check.ProvenanceForValueIR(value, at, analysis)
 }
 func makeSliceCapacityBoundIR(fn *FunctionIR, id ValueID, analysis *functionAnalysis, state flowStateIR, seen map[ValueID]bool) (int64, bool) {
 	return check.MakeSliceCapacityBoundIR(fn, id, analysis, state, seen)
@@ -4443,20 +4321,10 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[
 func boundedSliceLengthIR(value *ValueIR, analysis *functionAnalysis, seen map[*ValueIR]bool) (int64, bool) {
 	return check.BoundedSliceLengthIR(value, analysis, seen)
 }
-func byteSliceBackingIsProven(value *ValueIR, analysis *functionAnalysis) bool {
-	return check.ByteSliceBackingIsProven(value, analysis)
-}
-func stringHasSafeReturnLifetime(value *ValueIR, seen map[*ValueIR]bool) bool {
-	return check.StringHasSafeReturnLifetime(value, seen)
-}
 
 func constantInt64ValueIR(value *ValueIR) (int64, bool) {
 	if value == nil || value.Kind != ValConst || value.Const == nil {
 		return 0, false
 	}
 	return constant.Int64Val(constant.ToInt(value.Const))
-}
-
-func dominatingStringLenLowerBoundIR(fn *FunctionIR, inst *InstructionIR, baseID ValueID) (int64, bool) {
-	return check.DominatingStringLenLowerBoundIR(fn, inst, baseID)
 }
