@@ -1045,7 +1045,7 @@ var (
 		{name: "int64_arith_bitwise", entry: "OracleInt64ArithBitwise", pktSize: 48, fn: fixtures.OracleInt64ArithBitwise},
 		{name: "float32_ieee754", entry: "OracleFloat32Ops", pktSize: 24, fn: fixtures.OracleFloat32Ops},
 		{name: "float64_ieee754", entry: "OracleFloat64Ops", pktSize: 48, fn: fixtures.OracleFloat64Ops},
-		{name: "complex64_128", entry: "OracleComplexOps", pktSize: 64, fn: fixtures.OracleComplexOps},
+		{name: "complex64_128", entry: "OracleComplexOps", pktSize: 64, fn: oracleComplexOpsNoFMA},
 		{name: "xdp_packet_mutate", entry: "OracleXDPPacketMutate", pktSize: 32, fn: fixtures.OracleXDPPacketMutate},
 		{name: "strings_and_slices", entry: "OracleStringsAndSlices", pktSize: 32, fn: fixtures.OracleStringsAndSlices},
 		{name: "structs", entry: "OracleStructs", pktSize: 24, fn: fixtures.OracleStructs},
@@ -1120,6 +1120,34 @@ func canonicalizeOracleNaN(entry string, b []byte) []byte {
 		}
 	}
 	return out
+}
+
+// oracleComplexOpsNoFMA computes the non-FMA IEEE-754 reference for
+// fixtures.OracleComplexOps using explicit float32/float64 conversions per Go
+// Spec to prevent host-CPU FMA contraction on c1*c2 and z1*z2.
+func oracleComplexOpsNoFMA(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 64 {
+		return ruraq.Drop
+	}
+	ar := math.Float32frombits(binary.LittleEndian.Uint32(pkt[0:4]))
+	ai := math.Float32frombits(binary.LittleEndian.Uint32(pkt[4:8]))
+	br := math.Float32frombits(binary.LittleEndian.Uint32(pkt[8:12]))
+	bi := math.Float32frombits(binary.LittleEndian.Uint32(pkt[12:16]))
+	zr1 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[16:24]))
+	zi1 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[24:32]))
+	zr2 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[32:40]))
+	zi2 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[40:48]))
+
+	binary.LittleEndian.PutUint32(pkt[0:4], math.Float32bits(ar+br))
+	binary.LittleEndian.PutUint32(pkt[4:8], math.Float32bits(ai+bi))
+	binary.LittleEndian.PutUint32(pkt[8:12], math.Float32bits(float32(ar*br)-float32(ai*bi)))
+	binary.LittleEndian.PutUint32(pkt[12:16], math.Float32bits(float32(ar*bi)+float32(ai*br)))
+	binary.LittleEndian.PutUint64(pkt[16:24], math.Float64bits(zr1-zr2))
+	binary.LittleEndian.PutUint64(pkt[24:32], math.Float64bits(zi1-zi2))
+	binary.LittleEndian.PutUint64(pkt[32:40], math.Float64bits(float64(zr1*zr2)-float64(zi1*zi2)))
+	binary.LittleEndian.PutUint64(pkt[40:48], math.Float64bits(float64(zr1*zi2)+float64(zi1*zr2)))
+	return ruraq.Pass
 }
 
 func runDiffOracleVector(t testing.TB, tc diffOracleCase, obj, vec []byte, vmMaps map[string]*isa.VMMap) {
