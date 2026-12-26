@@ -2979,7 +2979,7 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 	if value.Def.Args[3] != NoValue {
 		maximum = rangeOfValueIR(value.Function, value.Def.Args[3], state)
 	}
-	if !low.IsInt64() || !high.IsInt64() || !maximum.IsInt64() || low.Min < 0 || high.Max > base.Length.Min || maximum.Max > base.Capacity.Min || high.Min < low.Max || maximum.Min < high.Max {
+	if !low.IsInt64() || low.IsEmpty() || !high.IsInt64() || high.IsEmpty() || !maximum.IsInt64() || maximum.IsEmpty() || low.Min < 0 || high.Max > base.Length.Min || maximum.Max > base.Capacity.Min || high.Min < low.Max || maximum.Min < high.Max {
 		// Runtime-checked subslicing on proven fixed-backing slices: keep
 		// statically out-of-bounds constants and local-stack dynamic low offsets
 		// rejected while allowing packet/parameter slices and string-conversion
@@ -3068,7 +3068,7 @@ func dynamicSliceProofIRAt(value *ValueIR, state flowStateIR, analysis *function
 	}
 	length := mir.SubExactRanges(high, low)
 	capacity := mir.SubExactRanges(maximum, low)
-	if !length.IsNonNeg() || !capacity.IsNonNeg() || !capacity.IsInt64() || capacity.Max > base.CapacityUpper {
+	if !length.IsNonNeg() || length.IsEmpty() || !capacity.IsNonNeg() || capacity.IsEmpty() || !capacity.IsInt64() || capacity.Max > base.CapacityUpper {
 		return dynamicSliceProofIR{}, false
 	}
 	start := mir.AddExactRanges(base.StartOffset, low)
@@ -9410,7 +9410,7 @@ func ensureDynamicSliceBoundsWithRecIR(instruction *InstructionIR, analysis *fun
 	}
 	length := orderedDifferenceRangeIR(high, low)
 	capacity := orderedDifferenceRangeIR(maximum, low)
-	if !length.IsNonNeg() || !capacity.IsNonNeg() || !capacity.IsInt64() || capacity.Max > base.CapacityUpper {
+	if !length.IsNonNeg() || length.IsEmpty() || !capacity.IsNonNeg() || capacity.IsEmpty() || !capacity.IsInt64() || capacity.Max > base.CapacityUpper {
 		return dynamicSliceProofIR{}, false
 	}
 	proof := dynamicSliceProofIR{
@@ -11919,10 +11919,10 @@ func boundedSliceLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, 
 			if inst.Operation == IROpCall && inst.Call != nil && isCommCallIR(inst.Call.StaticCallee, inst.Call.StaticExt, analysis) {
 				return int64BoolResult{16, true}
 			}
-			if proof, ok := analysis.DynamicSliceBoundsIR[inst]; ok && proof.Length.IsInt64() && proof.Length.Max >= 0 {
+			if proof, ok := analysis.DynamicSliceBoundsIR[inst]; ok && proof.Length.IsInt64() && !proof.Length.IsEmpty() && proof.Length.Max >= 0 {
 				return int64BoolResult{proof.Length.Max, true}
 			}
-			if proof, ok := analysis.DynamicPhiSlicesIR[inst]; ok && proof.Length.IsInt64() && proof.Length.Max >= 0 {
+			if proof, ok := analysis.DynamicPhiSlicesIR[inst]; ok && proof.Length.IsInt64() && !proof.Length.IsEmpty() && proof.Length.Max >= 0 {
 				return int64BoolResult{proof.Length.Max, true}
 			}
 		}

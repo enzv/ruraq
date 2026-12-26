@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 
 	"ruraq.dev/internal/mir"
 )
@@ -243,37 +244,93 @@ func SoftComplexDiv64(ar, ai, br, bi uint32) (uint32, uint32) {
 // SoftComplexDiv128 computes complex128 division using Smith's Algorithm 116
 // with C99 Annex G.5.1 exceptional recovery, matching Go's runtime.complex128div.
 func SoftComplexDiv128(ar, ai, br, bi uint64) (uint64, uint64) {
-	var e, f uint64
-	if SoftFloatLe64(bi&f64AbsMask, br&f64AbsMask) {
-		ratio := SoftFloatDiv64(bi, br)
-		denom := SoftFloatAdd64(br, SoftFloatMul64(ratio, bi))
-		e = SoftFloatDiv64(SoftFloatAdd64(ar, SoftFloatMul64(ai, ratio)), denom)
-		f = SoftFloatDiv64(SoftFloatSub64(ai, SoftFloatMul64(ar, ratio)), denom)
-	} else {
-		ratio := SoftFloatDiv64(br, bi)
-		denom := SoftFloatAdd64(bi, SoftFloatMul64(ratio, br))
-		e = SoftFloatDiv64(SoftFloatAdd64(SoftFloatMul64(ar, ratio), ai), denom)
-		f = SoftFloatDiv64(SoftFloatSub64(SoftFloatMul64(ai, ratio), ar), denom)
-	}
-	if isNaN64(e) && isNaN64(f) {
-		switch {
-		case (br&f64AbsMask) == 0 && (bi&f64AbsMask) == 0 && (!isNaN64(ar) || !isNaN64(ai)):
-			infSign := (br & f64SignMask) | f64ExpMask
-			e = SoftFloatMul64(infSign, ar)
-			f = SoftFloatMul64(infSign, ai)
-		case (isInf64(ar) || isInf64(ai)) && isFinite64(br) && isFinite64(bi):
-			a1 := inf2one64(ar)
-			b1 := inf2one64(ai)
-			e = SoftFloatMul64(f64ExpMask, SoftFloatAdd64(SoftFloatMul64(a1, br), SoftFloatMul64(b1, bi)))
-			f = SoftFloatMul64(f64ExpMask, SoftFloatSub64(SoftFloatMul64(b1, br), SoftFloatMul64(a1, bi)))
-		case (isInf64(br) || isInf64(bi)) && isFinite64(ar) && isFinite64(ai):
-			c1 := inf2one64(br)
-			d1 := inf2one64(bi)
-			e = SoftFloatMul64(0, SoftFloatAdd64(SoftFloatMul64(ar, c1), SoftFloatMul64(ai, d1)))
-			f = SoftFloatMul64(0, SoftFloatSub64(SoftFloatMul64(ai, c1), SoftFloatMul64(ar, d1)))
+	if (br&f64AbsMask) == 0 && (bi&f64AbsMask) == 0 {
+		if !isNaN64(ar) || !isNaN64(ai) {
+			s := br & f64SignMask
+			return softFloatMulByInf64(s, ar), softFloatMulByInf64(s, ai)
 		}
+		return f64QuietNaN, f64QuietNaN
 	}
+	if (isInf64(ar) || isInf64(ai)) && isFinite64(br) && isFinite64(bi) {
+		e := softFloatMulByInf64(0, SoftFloatAdd64(softFloatMulInfOne64(ar, br), softFloatMulInfOne64(ai, bi)))
+		f := softFloatMulByInf64(0, SoftFloatSub64(softFloatMulInfOne64(ai, br), softFloatMulInfOne64(ar, bi)))
+		return e, f
+	}
+	if (isInf64(br) || isInf64(bi)) && isFinite64(ar) && isFinite64(ai) {
+		e, f := softComplexDivInfDenom64(ar, ai, br, bi)
+		return e, f
+	}
+	swapped := uint64(0)
+	if !SoftFloatLe64(bi&f64AbsMask, br&f64AbsMask) {
+		swapped = 1
+		br, bi = bi, br
+		ar, ai = ai, ar
+	}
+	ratio := SoftFloatDiv64(bi, br)
+	denom := SoftFloatAdd64(br, SoftFloatMul64(ratio, bi))
+	e := SoftFloatDiv64(SoftFloatAdd64(ar, SoftFloatMul64(ai, ratio)), denom)
+	f := SoftFloatMul64(ar, ratio)
+	if swapped != 0 {
+		f = SoftFloatSub64(f, ai)
+	} else {
+		f = SoftFloatSub64(ai, f)
+	}
+	f = SoftFloatDiv64(f, denom)
 	return e, f
+}
+
+func softFloatMulByInf64(infSign, x uint64) uint64 {
+	if isNaN64(x) || (x&f64AbsMask) == 0 {
+		return f64QuietNaN
+	}
+	return (infSign ^ (x & f64SignMask)) | f64ExpMask
+}
+
+func softFloatMulByZero64(x uint64) uint64 {
+	if isNaN64(x) || isInf64(x) {
+		return f64QuietNaN
+	}
+	return x & f64SignMask
+}
+
+func softFloatMulInfOne64(infOrFinite, finite uint64) uint64 {
+	sign := (infOrFinite ^ finite) & f64SignMask
+	if isInf64(infOrFinite) {
+		return sign | (finite & f64AbsMask)
+	}
+	return sign
+}
+
+func softComplexDivInfDenom64(ar, ai, br, bi uint64) (uint64, uint64) {
+	if isInf64(br) && isInf64(bi) {
+		e := softFloatMulByZero64(SoftFloatAdd64(softFloatMulInfOne64(br, ar), softFloatMulInfOne64(bi, ai)))
+		f := softFloatMulByZero64(SoftFloatSub64(softFloatMulInfOne64(br, ai), softFloatMulInfOne64(bi, ar)))
+		return e, f
+	}
+	if isInf64(br) {
+		rs := (bi ^ br) & f64SignMask
+		bs := br & f64SignMask
+		es := ar & f64SignMask
+		if (ar & f64AbsMask) == 0 {
+			es = (ar & (ai ^ rs)) & f64SignMask
+		}
+		fs := ai & f64SignMask
+		if (ai & f64AbsMask) == 0 {
+			fs = (ai & (ar ^ rs ^ f64SignMask)) & f64SignMask
+		}
+		return es ^ bs, fs ^ bs
+	}
+	rs := (br ^ bi) & f64SignMask
+	bs := bi & f64SignMask
+	es := ai & f64SignMask
+	if (ai & f64AbsMask) == 0 {
+		es = (ai & (ar ^ rs)) & f64SignMask
+	}
+	fs := (ar ^ f64SignMask) & f64SignMask
+	if (ar & f64AbsMask) == 0 {
+		fs = ((ai ^ rs) & (ar ^ f64SignMask)) & f64SignMask
+	}
+	return es ^ bs, fs ^ bs
 }
 
 func isNaN64(x uint64) bool {
@@ -286,13 +343,6 @@ func isInf64(x uint64) bool {
 
 func isFinite64(x uint64) bool {
 	return (x & f64AbsMask) < f64ExpMask
-}
-
-func inf2one64(x uint64) uint64 {
-	if isInf64(x) {
-		return (x & f64SignMask) | f64One
-	}
-	return x & f64SignMask
 }
 
 func softFloatEq(left, right, absMask, expMask uint64) bool {
@@ -533,13 +583,32 @@ func softFloatDivide(left, right uint64, exponentBits, fractionBits, bias int) u
 	}
 	remainder := numerator - denominator
 	quotient := uint64(1)
-	steps := fractionBits + 3
-	for i := 0; i < steps; i++ {
-		remainder <<= 1
-		quotient <<= 1
-		mask := ^uint64(int64(remainder-denominator) >> 63)
-		remainder -= denominator & mask
-		quotient |= mask & 1
+	if fractionBits == softFloat32FractionBits {
+		remainder <<= 26
+		digit := remainder / denominator
+		remainder -= digit * denominator
+		quotient = (quotient << 26) | digit
+	} else {
+		remainder <<= 11
+		digit := remainder / denominator
+		remainder -= digit * denominator
+		quotient = (quotient << 11) | digit
+		remainder <<= 11
+		digit = remainder / denominator
+		remainder -= digit * denominator
+		quotient = (quotient << 11) | digit
+		remainder <<= 11
+		digit = remainder / denominator
+		remainder -= digit * denominator
+		quotient = (quotient << 11) | digit
+		remainder <<= 11
+		digit = remainder / denominator
+		remainder -= digit * denominator
+		quotient = (quotient << 11) | digit
+		remainder <<= 11
+		digit = remainder / denominator
+		remainder -= digit * denominator
+		quotient = (quotient << 11) | digit
 	}
 	if remainder != 0 {
 		quotient |= 1
@@ -568,13 +637,10 @@ func packSoftFloat(sign uint64, exponent int, significand uint64, exponentBits, 
 	}
 	rounded := significand >> 3
 	roundBits := significand & 7
-	if roundBits > 4 || roundBits == 4 && rounded&1 != 0 {
-		rounded++
-	}
-	if rounded >= hiddenBit<<1 {
-		rounded >>= 1
-		exponent++
-	}
+	rounded += (roundBits + (rounded & 1) + 3) >> 3
+	carry := rounded >> uint(fractionBits+1)
+	rounded >>= carry
+	exponent += int(carry)
 	if exponent > maxFiniteExponent {
 		return sign | maxExponent<<uint(fractionBits)
 	}
@@ -620,7 +686,6 @@ func softFloatAdd(left, right uint64, exponentBits, fractionBits, bias int) uint
 	fractionMask := uint64(1)<<uint(fractionBits) - 1
 	exponentMask := uint64(1)<<uint(exponentBits) - 1
 	maxExponent := exponentMask
-	maxFiniteExponent := int(maxExponent) - 1 - bias
 	minNormalExponent := 1 - bias
 	hiddenBit := uint64(1) << uint(fractionBits)
 	quietNaNBit := uint64(1) << uint(fractionBits-1)
@@ -703,32 +768,7 @@ func softFloatAdd(left, right uint64, exponentBits, fractionBits, bias int) uint
 		}
 	}
 
-	if exponent < minNormalExponent {
-		significand = shiftRightJam(significand, uint(minNormalExponent-exponent))
-		exponent = minNormalExponent
-	}
-
-	rounded := significand >> 3
-	roundBits := significand & 7
-	if roundBits > 4 || roundBits == 4 && rounded&1 != 0 {
-		rounded++
-	}
-	if rounded >= hiddenBit<<1 {
-		rounded >>= 1
-		exponent++
-	}
-
-	if exponent > maxFiniteExponent {
-		return leftSign | maxExponent<<uint(fractionBits)
-	}
-	if rounded == 0 {
-		return leftSign
-	}
-	if rounded < hiddenBit {
-		return leftSign | rounded
-	}
-	encodedExponent := uint64(exponent + bias)
-	return leftSign | encodedExponent<<uint(fractionBits) | (rounded & fractionMask)
+	return packSoftFloat(leftSign, exponent, significand, exponentBits, fractionBits, bias)
 }
 
 func shiftRightJam(value uint64, distance uint) uint64 {
@@ -736,17 +776,11 @@ func shiftRightJam(value uint64, distance uint) uint64 {
 		return value
 	}
 	if distance >= 64 {
-		if value == 0 {
-			return 0
-		}
-		return 1
+		return (value | -value) >> 63
 	}
-	mask := uint64(1)<<distance - 1
-	sticky := uint64(0)
-	if value&mask != 0 {
-		sticky = 1
-	}
-	return value>>distance | sticky
+	shifted := value >> distance
+	discarded := value << (64 - distance)
+	return shifted | ((discarded | -discarded) >> 63)
 }
 
 func quietNaN(value, quietBit uint64) uint64 {
@@ -879,9 +913,10 @@ type sfBinding struct {
 }
 
 type sfCompiler struct {
-	b    *backend
-	prog *sfProgram
-	sp   int
+	b              *backend
+	prog           *sfProgram
+	sp             int
+	useSubprograms bool
 }
 
 type sfScope struct {
@@ -1613,6 +1648,8 @@ func (c *sfCompiler) compileExprToReg(expr ast.Expr, scope *sfScope, dst asm.Reg
 			c.b.emit(asm.Sub.Reg(asm.R0, asm.R1))
 		case token.MUL:
 			c.b.emit(asm.Mul.Reg(asm.R0, asm.R1))
+		case token.QUO:
+			c.b.emit(asm.Div.Reg(asm.R0, asm.R1))
 		case token.AND:
 			c.b.emit(asm.And.Reg(asm.R0, asm.R1))
 		case token.OR:
@@ -1892,27 +1929,83 @@ func (c *sfCompiler) compileMultiCall(call *ast.CallExpr, scope *sfScope, retSlo
 		c.b.emit(asm.StoreMem(asm.R10, slot, asm.R0, asm.DWord))
 		args[i] = sfBinding{slot: slot, typ: t}
 	}
+	if c.useSubprograms && len(args) == 2 && len(retSlots) == 1 {
+		var sym string
+		negateRight := false
+		switch id.Name {
+		case "SoftFloatAdd64":
+			sym = "__ruraq_sf_add64"
+		case "SoftFloatSub64":
+			sym = "__ruraq_sf_add64"
+			negateRight = true
+		case "SoftFloatMul64":
+			sym = "__ruraq_sf_mul64"
+		case "SoftFloatDiv64":
+			sym = "__ruraq_sf_div64"
+		}
+		if sym != "" {
+			if c.b.softFloatSubprograms == nil {
+				c.b.softFloatSubprograms = make(map[string]bool)
+			}
+			c.b.softFloatSubprograms[sym] = true
+			if args[0].isConst {
+				c.b.emit(asm.LoadImm(asm.R1, int64(args[0].constVal), asm.DWord))
+			} else {
+				c.b.emit(asm.LoadMem(asm.R1, asm.R10, args[0].slot, asm.DWord))
+			}
+			if args[1].isConst {
+				v := args[1].constVal
+				if negateRight {
+					v ^= f64SignMask
+				}
+				c.b.emit(asm.LoadImm(asm.R2, int64(v), asm.DWord))
+			} else {
+				c.b.emit(asm.LoadMem(asm.R2, asm.R10, args[1].slot, asm.DWord))
+				if negateRight {
+					c.b.emit(
+						asm.LoadImm(asm.R3, math.MinInt64, asm.DWord),
+						asm.Xor.Reg(asm.R2, asm.R3),
+					)
+				}
+			}
+			c.b.emit(
+				asm.Call.Label(sym),
+				asm.StoreMem(asm.R10, retSlots[0], asm.R0, asm.DWord),
+			)
+			c.sp = savedSP
+			return []sfType{sfUint64}, nil
+		}
+	}
 	retTypes, err := c.callFunc(id.Name, args, retSlots)
 	c.sp = savedSP
 	return retTypes, err
 }
 
-// emitBitsLen64 computes bits.Len64(src) into dst using R2 as scratch.
+// emitBitsLen64 computes bits.Len64(src) into dst branchlessly using R2 and R3 as scratch.
 func (c *sfCompiler) emitBitsLen64(src, dst asm.Register) {
 	if src != asm.R1 {
 		c.b.emit(asm.Mov.Reg(asm.R1, src))
 	}
 	c.b.emit(asm.Mov.Imm(asm.R0, 0))
-	for _, shift := range []int32{32, 16, 8, 4, 2, 1} {
-		skip := c.b.newLabel("sf_len")
+	for _, step := range []struct {
+		shift int32
+		log2  int32
+	}{{32, 5}, {16, 4}, {8, 3}, {4, 2}, {2, 1}, {1, 0}} {
 		c.b.emit(
 			asm.Mov.Reg(asm.R2, asm.R1),
-			asm.RSh.Imm(asm.R2, shift),
-			asm.JEq.Imm(asm.R2, 0, skip),
-			asm.Add.Imm(asm.R0, shift),
-			asm.Mov.Reg(asm.R1, asm.R2),
+			asm.RSh.Imm(asm.R2, step.shift),
+			asm.Mov.Reg(asm.R3, asm.R2),
+			asm.Neg.Reg(asm.R3, asm.R3),
+			asm.Or.Reg(asm.R3, asm.R2),
+			asm.RSh.Imm(asm.R3, 63),
 		)
-		c.b.mark(skip)
+		if step.log2 > 0 {
+			c.b.emit(asm.LSh.Imm(asm.R3, step.log2))
+		}
+		c.b.emit(
+			asm.Add.Reg(asm.R0, asm.R3),
+			asm.RSh.Reg(asm.R1, asm.R3),
+		)
 	}
 	c.b.emit(asm.Add.Reg(asm.R0, asm.R1))
 	if dst != asm.R0 {
@@ -1981,7 +2074,11 @@ func (b *backend) emitSoftFloatCall(name string, args []sfBinding, retSlots []in
 	if err != nil {
 		return err
 	}
-	comp := &sfCompiler{b: b, prog: prog}
+	comp := &sfCompiler{
+		b:              b,
+		prog:           prog,
+		useSubprograms: name == "SoftComplexDiv64" || name == "SoftComplexDiv128",
+	}
 	// Start sp past any caller-allocated slots in b.softFloatPool.
 	// Callers pass args/retSlots that may be at the front of softFloatPool,
 	// so compute the first unused pool index.
@@ -2012,6 +2109,61 @@ func (b *backend) allocSoftFloatPoolSlots(n int) ([]int16, error) {
 		b.softFloatPool = append(b.softFloatPool, slot)
 	}
 	return b.softFloatPool[:n], nil
+}
+
+// LowerSoftFloatSubprogram emits a standalone BTF_FUNC_GLOBAL BPF subprogram
+// for a shared binary64 software floating-point helper (R1, R2 -> R0).
+func LowerSoftFloatSubprogram(sym string) (asm.Instructions, *btf.Func, error) {
+	var goName string
+	switch sym {
+	case "__ruraq_sf_add64":
+		goName = "SoftFloatAdd64"
+	case "__ruraq_sf_mul64":
+		goName = "SoftFloatMul64"
+	case "__ruraq_sf_div64":
+		goName = "SoftFloatDiv64"
+	default:
+		return nil, nil, FormatError("unknown softfloat subprogram %q", sym)
+	}
+	b := &backend{frame: stackFrame{limit: maxStackBytes}}
+	b.functionSym = sym
+	b.symbolAliases = make(map[string]string)
+	slots, err := b.allocSoftFloatPoolSlots(3)
+	if err != nil {
+		return nil, nil, err
+	}
+	b.emit(
+		asm.StoreMem(asm.R10, slots[0], asm.R1, asm.DWord),
+		asm.StoreMem(asm.R10, slots[1], asm.R2, asm.DWord),
+	)
+	bindings := []sfBinding{
+		{slot: slots[0], typ: sfUint64},
+		{slot: slots[1], typ: sfUint64},
+	}
+	if err := b.emitSoftFloatCall(goName, bindings, []int16{slots[2]}); err != nil {
+		return nil, nil, err
+	}
+	b.emit(
+		asm.LoadMem(asm.R0, asm.R10, slots[2], asm.DWord),
+		asm.Return(),
+	)
+	if err := b.resolveSymbolAliases(); err != nil {
+		return nil, nil, err
+	}
+	b.code[0] = b.code[0].WithSymbol(sym)
+	u64 := &btf.Int{Name: "u64", Size: 8, Encoding: btf.Unsigned}
+	meta := &btf.Func{
+		Name:    sym,
+		Linkage: btf.GlobalFunc,
+		Type: &btf.FuncProto{
+			Return: u64,
+			Params: []btf.FuncParam{
+				{Name: "a", Type: u64},
+				{Name: "b", Type: u64},
+			},
+		},
+	}
+	return b.code, meta, nil
 }
 
 // -----------------------------------------------------------------------------

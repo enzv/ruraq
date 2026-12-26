@@ -881,6 +881,7 @@ type backend struct {
 	asyncFailureFunctionsIR map[*FunctionIR]bool
 	functionParameters      map[*ValueIR]FunctionParameterPlanIR
 	softFloatPool           []int16
+	softFloatSubprograms    map[string]bool
 	callFrames              map[callFrameKey]callFrameStorage
 	hasIndirectResult       bool
 	stringsIR               map[*InstructionIR]int16
@@ -10288,6 +10289,19 @@ func (b *backend) SpillCount() int { return len(b.scalarSpillColorsIR) }
 
 // CORERelocations returns CO-RE relocations recorded during lowering.
 func (b *backend) CORERelocations() []coreRelocation { return b.coreRelocations }
+
+// SoftFloatSubprograms returns the sorted global softfloat helper symbols called by this function.
+func (b *backend) SoftFloatSubprograms() []string {
+	if len(b.softFloatSubprograms) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(b.softFloatSubprograms))
+	for name := range b.softFloatSubprograms {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
 
 // FinishMetrics returns exported codegen metrics for the lowered function.
 func (b *backend) FinishMetrics(symbol string, insns asm.Instructions) BackendMetrics {

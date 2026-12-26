@@ -1217,7 +1217,27 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if hasUserMapResources(resources) && !allowMaps {
 		return nil, FormatError("ruraq: entry depends on eBPF maps; use CompileCollection")
 	}
-	implicitBTF := implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.HasUsedGlobals())
+	usesComplexDivide := false
+	for _, fn := range moduleIR.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			for _, ins := range blk.Instructions {
+				if ins != nil && ins.Operation == mir.OpBinOp && ins.Token == token.QUO && mir.IsComplex(ins.Type) {
+					usesComplexDivide = true
+					break
+				}
+			}
+			if usesComplexDivide {
+				break
+			}
+		}
+		if usesComplexDivide {
+			break
+		}
+	}
+	implicitBTF := (implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.HasUsedGlobals())) || (!includeBTF && usesComplexDivide)
 	var dataSections []obj.DataSection
 	if rodataSec, hasRodata := rodata.Section(); hasRodata {
 		if err := addObjectDataSectionMap(mapSpecs, resources, rodataSec); err != nil {
@@ -1266,6 +1286,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		return sawDefer
 	}
+	softFloatSubprograms := make(map[string]bool)
 	for _, functionIR := range moduleIR.Functions {
 		if functionIR == nil {
 			return nil, FormatError("ruraq: semantic plan contains a nil function")
@@ -1485,6 +1506,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		instructions = append(instructions, functionInstructions...)
 		allCoreRelocations = append(allCoreRelocations, backend.CORERelocations()...)
+		for _, sym := range backend.SoftFloatSubprograms() {
+			softFloatSubprograms[sym] = true
+		}
 		if len(instructions) > bpf.MaxProgramInstructions {
 			return nil, check.SourceError(functionPackage.Fset, functionIR.Pos, fmt.Sprintf("generated program exceeds %d instructions", bpf.MaxProgramInstructions))
 		}
@@ -1509,6 +1533,28 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 				return nil, wrapSourceError(pkg.Fset, site.Position(), err)
 			}
 			btfSources[site.CallbackSymbol] = source
+		}
+	}
+	if len(softFloatSubprograms) > 0 {
+		implicitBTF = true
+		syms := make([]string, 0, len(softFloatSubprograms))
+		for sym := range softFloatSubprograms {
+			syms = append(syms, sym)
+		}
+		slices.Sort(syms)
+		for _, sym := range syms {
+			sub, meta, err := bpf.LowerSoftFloatSubprogram(sym)
+			if err != nil {
+				return nil, WrapError("ruraq: lower softfloat subprogram", err)
+			}
+			sub[0] = btf.WithFuncMetadata(sub[0], meta)
+			instructions = append(instructions, sub...)
+			orderedFunctionSymbols = append(orderedFunctionSymbols, sym)
+			if len(orderedFunctionSymbols) > 0 {
+				if src, ok := btfSources[orderedFunctionSymbols[0]]; ok {
+					btfSources[sym] = src
+				}
+			}
 		}
 	}
 	if err := plannedResources.VerifyEmitted(len(instructions)); err != nil {

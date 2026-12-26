@@ -361,7 +361,15 @@ func compileVerifyRunSoftFloat(t *testing.T, fn string, argTypes []sfType, args 
 	if err := isa.VerifyEmitted(b.code, int16(b.frame.bytes())); err != nil {
 		t.Fatalf("VerifyEmitted(%s) failed: %v", fn, err)
 	}
-	r0, r1 := evalSimpleBPF(t, b.code)
+	code := append(asm.Instructions(nil), b.code...)
+	for _, sym := range b.SoftFloatSubprograms() {
+		sub, _, err := LowerSoftFloatSubprogram(sym)
+		if err != nil {
+			t.Fatalf("LowerSoftFloatSubprogram(%s) failed: %v", sym, err)
+		}
+		code = append(code, sub...)
+	}
+	r0, r1 := evalSimpleBPF(t, code)
 	if nRet == 1 {
 		return []uint64{r0}
 	}
@@ -377,10 +385,19 @@ func evalSimpleBPF(t *testing.T, insns asm.Instructions) (uint64, uint64) {
 			labels[sym] = i
 		}
 	}
+	type frame struct {
+		retPC int
+		r6    uint64
+		r7    uint64
+		r8    uint64
+		r9    uint64
+		r10   uint64
+	}
+	var frames []frame
 	var regs [11]uint64
-	const stackBase = 512
-	var stack [stackBase]byte
-	regs[10] = stackBase
+	const frameSize = 512
+	var stack [frameSize * 4]byte
+	regs[10] = frameSize
 
 	for pc, steps := 0, 0; pc < len(insns); steps++ {
 		if steps > 1_000_000 {
@@ -392,7 +409,24 @@ func evalSimpleBPF(t *testing.T, insns asm.Instructions) (uint64, uint64) {
 		case op.Class().IsJump():
 			jmp := op.JumpOp()
 			if jmp == asm.Exit {
-				return regs[0], regs[1]
+				if len(frames) == 0 {
+					return regs[0], regs[1]
+				}
+				top := frames[len(frames)-1]
+				frames = frames[:len(frames)-1]
+				regs[6], regs[7], regs[8], regs[9], regs[10] = top.r6, top.r7, top.r8, top.r9, top.r10
+				pc = top.retPC
+				continue
+			}
+			if jmp == asm.Call {
+				target, ok := labels[inst.Reference()]
+				if !ok {
+					t.Fatalf("missing call target %q at pc=%d", inst.Reference(), pc)
+				}
+				frames = append(frames, frame{retPC: pc + 1, r6: regs[6], r7: regs[7], r8: regs[8], r9: regs[9], r10: regs[10]})
+				regs[10] += frameSize
+				pc = target
+				continue
 			}
 			if jmp == asm.Ja {
 				pc = labels[inst.Reference()]
@@ -469,6 +503,10 @@ func evalSimpleBPF(t *testing.T, insns asm.Instructions) (uint64, uint64) {
 				out = lhs - rhs
 			case asm.Mul:
 				out = lhs * rhs
+			case asm.Div:
+				if rhs != 0 {
+					out = lhs / rhs
+				}
 			case asm.And:
 				out = lhs & rhs
 			case asm.Or:
