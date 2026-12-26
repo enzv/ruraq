@@ -2114,18 +2114,18 @@ func LowerSoftFloatSubprogram(sym string) (asm.Instructions, *btf.Func, error) {
 	var goName string
 	switch sym {
 	case "__ruraq_sf_add64":
-		goName = "SoftFloatAdd64"
+		goName = "softFloatAdd"
 	case "__ruraq_sf_mul64":
-		goName = "SoftFloatMul64"
+		goName = "softFloatMultiply"
 	case "__ruraq_sf_div64":
-		goName = "SoftFloatDiv64"
+		goName = "softFloatDivide"
 	default:
 		return nil, nil, FormatError("unknown softfloat subprogram %q", sym)
 	}
 	b := &backend{frame: stackFrame{limit: maxStackBytes}}
 	b.functionSym = sym
 	b.symbolAliases = make(map[string]string)
-	slots, err := b.allocSoftFloatPoolSlots(3)
+	slots, err := b.allocSoftFloatPoolSlots(2)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2136,12 +2136,15 @@ func LowerSoftFloatSubprogram(sym string) (asm.Instructions, *btf.Func, error) {
 	bindings := []sfBinding{
 		{slot: slots[0], typ: sfUint64},
 		{slot: slots[1], typ: sfUint64},
+		{typ: sfInt64, isConst: true, constVal: softFloat64ExponentBits},
+		{typ: sfInt64, isConst: true, constVal: softFloat64FractionBits},
+		{typ: sfInt64, isConst: true, constVal: softFloat64Bias},
 	}
-	if err := b.emitSoftFloatCall(goName, bindings, []int16{slots[2]}); err != nil {
+	if err := b.emitSoftFloatCall(goName, bindings, []int16{slots[0]}); err != nil {
 		return nil, nil, err
 	}
 	b.emit(
-		asm.LoadMem(asm.R0, asm.R10, slots[2], asm.DWord),
+		asm.LoadMem(asm.R0, asm.R10, slots[0], asm.DWord),
 		asm.Return(),
 	)
 	if err := b.resolveSymbolAliases(); err != nil {
