@@ -763,6 +763,16 @@ func zeroSval(t types.Type, sizes types.Sizes) sval {
 	case isROStrSlice(t) || isROStructPtrSlice(t):
 		sl, _ := underOf[*types.Slice](t)
 		return sval{kind: svSlice, typ: t, elemType: sl.Elem(), isNil: true}
+	case func() bool {
+		arr, ok := underOf[*types.Array](t)
+		return ok && mir.IsStringType(arr.Elem())
+	}():
+		arr, _ := underOf[*types.Array](t)
+		elems := make([]sval, arr.Len())
+		for i := range elems {
+			elems[i] = mkSc(arr.Elem(), constant.MakeString(""))
+		}
+		return sval{kind: svSlice, typ: t, elemType: arr.Elem(), elems: elems, sliceLen: arr.Len()}
 	case IsReadOnlyStringMapGlobalType(t):
 		return sval{kind: svStrMap, typ: t, isNil: true}
 	case isHydratedFuncType(t) || isOnceFuncType(t):

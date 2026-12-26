@@ -2078,8 +2078,59 @@ func loopValueRange(
 					}
 				}
 			case mir.OpCall:
-				if val.Def.Call != nil && (val.Def.Call.Builtin == "len" || val.Def.Call.Builtin == "cap") {
-					tighten(0, math.MaxInt64)
+				if val.Def.Call != nil {
+					switch val.Def.Call.Builtin {
+					case "len", "cap":
+						tighten(0, math.MaxInt64)
+					case "max":
+						for _, arg := range val.Def.Call.Args {
+							if c, cOK := constantInt64OrArrayLen(function, arg); cOK {
+								tighten(c, math.MaxInt64)
+							}
+						}
+					case "min":
+						for _, arg := range val.Def.Call.Args {
+							if c, cOK := constantInt64OrArrayLen(function, arg); cOK {
+								tighten(math.MinInt64, c)
+							}
+						}
+					}
+				}
+			case mir.OpPhi:
+				if len(val.Def.PhiEdges) > 0 {
+					var phiLo, phiHi int64
+					allKnown := true
+					for idx, edge := range val.Def.PhiEdges {
+						var eLo, eHi int64
+						eOK := false
+						if c, cOK := constantInt64OrArrayLen(function, edge.Value); cOK {
+							eLo, eHi, eOK = c, c, true
+						} else if analysis != nil && edge.Pred != nil && len(edge.Pred.Instructions) > 0 {
+							term := edge.Pred.Instructions[len(edge.Pred.Instructions)-1]
+							if state, exists := analysis.StateBeforeIR[term]; exists {
+								if v, signed, vok := valFromRange(rangeOfValueIR(function, edge.Value, state)); vok {
+									if signed {
+										eLo, eHi, eOK = v.SMin, v.SMax, true
+									} else if v.UMax <= math.MaxInt64 {
+										eLo, eHi, eOK = int64(v.UMin), int64(v.UMax), true
+									}
+								}
+							}
+						}
+						if !eOK {
+							allKnown = false
+							break
+						}
+						if idx == 0 {
+							phiLo, phiHi = eLo, eHi
+						} else {
+							phiLo = min(phiLo, eLo)
+							phiHi = max(phiHi, eHi)
+						}
+					}
+					if allKnown {
+						tighten(phiLo, phiHi)
+					}
 				}
 			}
 		}

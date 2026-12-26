@@ -2218,9 +2218,21 @@ func (b *backend) packetGuardElidableIR(branch *InstructionIR, guard packetGuard
 }
 
 func (b *backend) stringCopyElidableIR(id ValueID) bool {
-	return b != nil && b.functionPlan.Facts != nil &&
-		int(id) < len(b.functionPlan.Facts.StringCopyElidable) &&
-		b.functionPlan.Facts.StringCopyElidable[id]
+	if b == nil || b.functionPlan.Facts == nil ||
+		int(id) >= len(b.functionPlan.Facts.StringCopyElidable) ||
+		!b.functionPlan.Facts.StringCopyElidable[id] {
+		return false
+	}
+	if b.irFunction != nil && b.analysis != nil {
+		if val := b.irFunction.Value(id); val != nil && val.Def != nil && len(val.Def.Args) == 1 {
+			if src := b.irFunction.Value(val.Def.Args[0]); src != nil && src.Def != nil {
+				if proof, isDyn := b.analysis.DynamicSliceBoundsIR[src.Def]; isDyn && !proof.StartOffset.IsExact() {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func (b *backend) lowerPacketGuardIR(branch *InstructionIR, guard packetGuardIR) {

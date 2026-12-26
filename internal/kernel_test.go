@@ -730,13 +730,46 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 	}
 	internal.RequireKernelTests(t)
 	rng := rand.New(rand.NewPCG(0x636f6d706c65, 0x786172697468))
+	// Host gc may contract complex multiplication with FMA on x86_64/arm64,
+	// whereas eBPF has no FMA instruction. Explicit float conversions disable
+	// FMA contraction per the Go spec so the host reference matches IEEE-754.
+	complex64MultiplyNoFMA := func(ctx *ruraq.XDP) ruraq.Verdict {
+		pkt := ctx.Bytes()
+		if len(pkt) < 24 {
+			return ruraq.Drop
+		}
+		ar := math.Float32frombits(binary.NativeEndian.Uint32(pkt[8:12]))
+		ai := math.Float32frombits(binary.NativeEndian.Uint32(pkt[12:16]))
+		br := math.Float32frombits(binary.NativeEndian.Uint32(pkt[16:20]))
+		bi := math.Float32frombits(binary.NativeEndian.Uint32(pkt[20:24]))
+		re := float32(ar*br) - float32(ai*bi)
+		im := float32(ar*bi) + float32(ai*br)
+		binary.NativeEndian.PutUint32(pkt[0:4], math.Float32bits(re))
+		binary.NativeEndian.PutUint32(pkt[4:8], math.Float32bits(im))
+		return ruraq.Pass
+	}
+	complex128MultiplyNoFMA := func(ctx *ruraq.XDP) ruraq.Verdict {
+		pkt := ctx.Bytes()
+		if len(pkt) < 40 {
+			return ruraq.Drop
+		}
+		ar := math.Float64frombits(binary.NativeEndian.Uint64(pkt[8:16]))
+		ai := math.Float64frombits(binary.NativeEndian.Uint64(pkt[16:24]))
+		br := math.Float64frombits(binary.NativeEndian.Uint64(pkt[24:32]))
+		bi := math.Float64frombits(binary.NativeEndian.Uint64(pkt[32:40]))
+		re := float64(ar*br) - float64(ai*bi)
+		im := float64(ar*bi) + float64(ai*br)
+		binary.NativeEndian.PutUint64(pkt[0:8], math.Float64bits(re))
+		binary.NativeEndian.PutUint64(pkt[8:16], math.Float64bits(im))
+		return ruraq.Pass
+	}
 	c64Entries := []struct {
 		entry string
 		fn    func(*ruraq.XDP) ruraq.Verdict
 	}{
 		{"Complex64Add", fixtures.Complex64Add},
 		{"Complex64Subtract", fixtures.Complex64Subtract},
-		{"Complex64Multiply", fixtures.Complex64Multiply},
+		{"Complex64Multiply", complex64MultiplyNoFMA},
 		{"Complex64Divide", fixtures.Complex64Divide},
 	}
 	for _, item := range c64Entries {
@@ -766,7 +799,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 	}{
 		{"Complex128Add", fixtures.Complex128Add},
 		{"Complex128Subtract", fixtures.Complex128Subtract},
-		{"Complex128Multiply", fixtures.Complex128Multiply},
+		{"Complex128Multiply", complex128MultiplyNoFMA},
 		{"Complex128Divide", fixtures.Complex128Divide},
 	}
 	for _, item := range c128Entries {

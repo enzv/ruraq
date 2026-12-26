@@ -431,18 +431,18 @@ func softFloatToInt(value uint64, exponentBits, fractionBits, bias, targetWidth,
 	if unbiased >= targetWidth {
 		return 0
 	}
-	if unbiased == targetWidth-1 {
-		if sign != 0 && frac == 0 {
-			return uint64(-int64(uint64(1) << uint(targetWidth-1)))
-		}
-		return 0
-	}
 	sig := (uint64(1) << uint(fractionBits)) | frac
 	var mag uint64
 	if unbiased >= fractionBits {
 		mag = sig << uint(unbiased-fractionBits)
 	} else {
 		mag = sig >> uint(fractionBits-unbiased)
+	}
+	if unbiased == targetWidth-1 {
+		if sign != 0 && mag == uint64(1)<<uint(targetWidth-1) {
+			return uint64(-int64(mag))
+		}
+		return 0
 	}
 	if sign != 0 {
 		return uint64(-int64(mag))
@@ -537,10 +537,9 @@ func softFloatDivide(left, right uint64, exponentBits, fractionBits, bias int) u
 	for i := 0; i < steps; i++ {
 		remainder <<= 1
 		quotient <<= 1
-		if remainder >= denominator {
-			remainder -= denominator
-			quotient |= 1
-		}
+		mask := ^uint64(int64(remainder-denominator) >> 63)
+		remainder -= denominator & mask
+		quotient |= mask & 1
 	}
 	if remainder != 0 {
 		quotient |= 1
