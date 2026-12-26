@@ -1995,7 +1995,7 @@ func (c *sfCompiler) emitBitsLen64(src, dst asm.Register) {
 			asm.Mov.Reg(asm.R2, asm.R1),
 			asm.RSh.Imm(asm.R2, step.shift),
 			asm.Mov.Reg(asm.R3, asm.R2),
-			asm.Neg.Reg(asm.R3, asm.R3),
+			asm.Neg.Imm(asm.R3, 0),
 			asm.Or.Reg(asm.R3, asm.R2),
 			asm.RSh.Imm(asm.R3, 63),
 		)
