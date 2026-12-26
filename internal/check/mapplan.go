@@ -4559,7 +4559,7 @@ func isTCContextRedirect(function *ExternalFunc, packagePath string) bool {
 	recv := receiver.Type()
 	for _, spec := range mir.ContractSpecs() {
 		if (spec.ProgType == ebpf.SchedCLS || spec.ProgType == ebpf.SchedACT) &&
-			spec.ContextBTF == "__sk_buff" && isContextType(recv, packagePath, spec.ContextName) {
+			spec.ContextName != "" && isContextType(recv, packagePath, spec.ContextName) {
 			return true
 		}
 	}
