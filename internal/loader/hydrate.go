@@ -1111,222 +1111,111 @@ func needsSamePackageInstantiation(originName, pkgPath string, typeArgs []types.
 }
 
 func formatGenericTypeExpr(t types.Type, samePkgPath string, imports map[string]string, pkgObjs map[string]*types.Package, impCounter *int) (string, bool) {
-	var format func(types.Type) (string, bool)
-	format = func(typ types.Type) (string, bool) {
-		if typ == nil {
-			return "", false
+	if t == nil {
+		return "", false
+	}
+	seen, ok, usesUnsafe := map[types.Type]bool{}, true, false
+	var check func(types.Type)
+	check = func(typ types.Type) {
+		if !ok || typ == nil {
+			ok = false
+			return
 		}
 		typ = types.Unalias(typ)
+		if seen[typ] {
+			return
+		}
+		seen[typ] = true
 		switch u := typ.(type) {
 		case *types.Basic:
 			if u.Kind() == types.UnsafePointer {
-				alias, exists := imports["unsafe"]
-				if !exists {
-					*impCounter++
-					alias = fmt.Sprintf("_ruraq_p%d", *impCounter)
-					imports["unsafe"] = alias
-				}
-				return alias + ".Pointer", true
+				usesUnsafe = true
+			} else if u.Kind() == types.Invalid || u.Info()&types.IsUntyped != 0 {
+				ok = false
 			}
-			if u.Kind() == types.Invalid || u.Info()&types.IsUntyped != 0 {
-				return "", false
-			}
-			return u.Name(), true
 		case *types.Slice:
-			elem, ok := format(u.Elem())
-			if !ok {
-				return "", false
-			}
-			return "[]" + elem, true
+			check(u.Elem())
 		case *types.Array:
-			elem, ok := format(u.Elem())
-			if !ok {
-				return "", false
-			}
-			return fmt.Sprintf("[%d]%s", u.Len(), elem), true
+			check(u.Elem())
 		case *types.Pointer:
-			elem, ok := format(u.Elem())
-			if !ok {
-				return "", false
-			}
-			return "*" + elem, true
-		case *types.Map:
-			k, ok := format(u.Key())
-			if !ok {
-				return "", false
-			}
-			v, ok := format(u.Elem())
-			if !ok {
-				return "", false
-			}
-			return "map[" + k + "]" + v, true
+			check(u.Elem())
 		case *types.Chan:
-			elem, ok := format(u.Elem())
-			if !ok {
-				return "", false
-			}
-			switch u.Dir() {
-			case types.SendRecv:
-				return "chan " + elem, true
-			case types.SendOnly:
-				if strings.HasPrefix(elem, "<-") {
-					return "chan<- (" + elem + ")", true
-				}
-				return "chan<- " + elem, true
-			case types.RecvOnly:
-				return "<-chan " + elem, true
-			default:
-				return "", false
-			}
+			check(u.Elem())
+		case *types.Map:
+			check(u.Key())
+			check(u.Elem())
 		case *types.Signature:
-			params := u.Params()
-			paramStrs := make([]string, params.Len())
-			for i := range params.Len() {
-				pt := params.At(i).Type()
-				if u.Variadic() && i == params.Len()-1 {
-					if sl, ok := types.Unalias(pt).(*types.Slice); ok {
-						es, ok := format(sl.Elem())
-						if !ok {
-							return "", false
-						}
-						paramStrs[i] = "..." + es
-						continue
-					}
-				}
-				ps, ok := format(pt)
-				if !ok {
-					return "", false
-				}
-				paramStrs[i] = ps
+			for i := range u.Params().Len() {
+				check(u.Params().At(i).Type())
 			}
-			results := u.Results()
-			resStrs := make([]string, results.Len())
-			for i := range results.Len() {
-				rs, ok := format(results.At(i).Type())
-				if !ok {
-					return "", false
-				}
-				resStrs[i] = rs
+			for i := range u.Results().Len() {
+				check(u.Results().At(i).Type())
 			}
-			sig := "func(" + strings.Join(paramStrs, ", ") + ")"
-			if len(resStrs) == 1 {
-				sig += " " + resStrs[0]
-			} else if len(resStrs) > 1 {
-				sig += " (" + strings.Join(resStrs, ", ") + ")"
-			}
-			return sig, true
 		case *types.Struct:
-			if u.NumFields() == 0 {
-				return "struct{}", true
-			}
-			fields := make([]string, u.NumFields())
 			for i := range u.NumFields() {
-				f := u.Field(i)
-				ft, ok := format(f.Type())
-				if !ok {
-					return "", false
-				}
-				var fb strings.Builder
-				if f.Embedded() {
-					fb.WriteString(ft)
-				} else {
-					fb.WriteString(f.Name())
-					fb.WriteByte(' ')
-					fb.WriteString(ft)
-				}
-				if tag := u.Tag(i); tag != "" {
-					fb.WriteByte(' ')
-					fb.WriteString(strconv.Quote(tag))
-				}
-				fields[i] = fb.String()
+				check(u.Field(i).Type())
 			}
-			return "struct{ " + strings.Join(fields, "; ") + " }", true
 		case *types.Interface:
-			if u.Empty() {
-				return "any", true
-			}
-			elems := make([]string, 0, u.NumExplicitMethods()+u.NumEmbeddeds())
 			for i := range u.NumExplicitMethods() {
-				m := u.ExplicitMethod(i)
-				sig, ok := m.Type().(*types.Signature)
-				if !ok {
-					return "", false
-				}
-				fs, ok := format(sig)
-				if !ok {
-					return "", false
-				}
-				elems = append(elems, m.Name()+strings.TrimPrefix(fs, "func"))
+				check(u.ExplicitMethod(i).Type())
 			}
 			for i := range u.NumEmbeddeds() {
-				et := u.EmbeddedType(i)
-				if union, ok := et.(*types.Union); ok {
-					terms := make([]string, union.Len())
+				if union, isU := u.EmbeddedType(i).(*types.Union); isU {
 					for j := range union.Len() {
-						term := union.Term(j)
-						ts, ok := format(term.Type())
-						if !ok {
-							return "", false
-						}
-						if term.Tilde() {
-							ts = "~" + ts
-						}
-						terms[j] = ts
+						check(union.Term(j).Type())
 					}
-					elems = append(elems, strings.Join(terms, " | "))
 				} else {
-					es, ok := format(et)
-					if !ok {
-						return "", false
-					}
-					elems = append(elems, es)
+					check(u.EmbeddedType(i))
 				}
 			}
-			return "interface{ " + strings.Join(elems, "; ") + " }", true
 		case *types.Named:
 			if u.Obj() == nil {
-				return "", false
+				ok = false
+				return
 			}
-			var base string
-			if u.Obj().Pkg() == nil {
-				base = u.Obj().Name()
-			} else {
-				p := u.Obj().Pkg().Path()
-				if !token.IsExported(u.Obj().Name()) && p != samePkgPath {
-					return "", false
-				}
-				if p == samePkgPath {
-					base = u.Obj().Name()
-				} else {
-					alias, exists := imports[p]
-					if !exists {
-						*impCounter++
-						alias = fmt.Sprintf("_ruraq_p%d", *impCounter)
-						imports[p] = alias
-					}
-					if pkgObjs != nil && pkgObjs[p] == nil {
-						pkgObjs[p] = u.Obj().Pkg()
-					}
-					base = alias + "." + u.Obj().Name()
-				}
+			if u.Obj().Pkg() != nil && !token.IsExported(u.Obj().Name()) && u.Obj().Pkg().Path() != samePkgPath {
+				ok = false
+				return
 			}
-			if targs := u.TypeArgs(); targs != nil && targs.Len() > 0 {
-				parts := make([]string, targs.Len())
+			if targs := u.TypeArgs(); targs != nil {
 				for i := range targs.Len() {
-					ps, ok := format(targs.At(i))
-					if !ok {
-						return "", false
-					}
-					parts[i] = ps
+					check(targs.At(i))
 				}
-				return base + "[" + strings.Join(parts, ", ") + "]", true
 			}
-			return base, true
 		default:
-			return "", false
+			ok = false
 		}
 	}
-	return format(t)
+	check(t)
+	if !ok {
+		return "", false
+	}
+	aliasFor := func(p *types.Package) string {
+		if p == nil || p.Path() == samePkgPath {
+			return ""
+		}
+		alias, exists := imports[p.Path()]
+		if !exists {
+			*impCounter++
+			alias = fmt.Sprintf("_ruraq_p%d", *impCounter)
+			imports[p.Path()] = alias
+		}
+		if pkgObjs != nil && pkgObjs[p.Path()] == nil {
+			pkgObjs[p.Path()] = p
+		}
+		return alias
+	}
+	s := types.TypeString(types.Unalias(t), aliasFor)
+	if usesUnsafe {
+		alias, exists := imports["unsafe"]
+		if !exists {
+			*impCounter++
+			alias = fmt.Sprintf("_ruraq_p%d", *impCounter)
+			imports["unsafe"] = alias
+		}
+		s = strings.ReplaceAll(s, "unsafe.Pointer", alias+".Pointer")
+	}
+	return s, true
 }
 
 func extractInstantiatedFuncFromInit(prog *ssa.Program, initFn *ssa.Function, varName, originName string, targetSig *types.Signature) *ssa.Function {
@@ -1403,19 +1292,35 @@ func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Fun
 		return nil
 	}
 	pkgPath := ssaPkg.Pkg.Path()
-	if needsSamePackageInstantiation(originName, pkgPath, target.TypeArgs()) {
-		return h.instantiateGenericSamePackage(ssaPkg, originName, target)
+	samePkg := needsSamePackageInstantiation(originName, pkgPath, target.TypeArgs())
+	var srcPkg *SourcePackage
+	if samePkg {
+		srcPkg = h.sources[pkgPath]
+		if srcPkg == nil || len(srcPkg.Syntax) == 0 {
+			return nil
+		}
 	}
-	// Fast external-stub path for exported generic functions and exported/predeclared
-	// type arguments: synthesize a tiny package inside the shared hydration ssa.Program.
+
 	h.instSeq++
-	pkgName := fmt.Sprintf("ruraq_inst_%d", h.instSeq)
-	imports := map[string]string{pkgPath: "_target"}
-	pkgObjs := make(map[string]*types.Package)
+	imports, pkgObjs := map[string]string{}, map[string]*types.Package{}
+	samePkgPath, pkgName, varName, fnPrefix, synthName, checkPath := "", fmt.Sprintf("ruraq_inst_%d", h.instSeq), "_fn", "_target.", "", ""
+	if samePkg {
+		samePkgPath = pkgPath
+		pkgName = ssaPkg.Pkg.Name()
+		varName = fmt.Sprintf("_ruraq_inst_%d", h.instSeq)
+		fnPrefix = ""
+		synthName = fmt.Sprintf("%s_ruraq_inst_%d.go", pkgName, h.instSeq)
+		checkPath = pkgPath
+	} else {
+		imports[pkgPath] = "_target"
+		synthName = pkgName + ".go"
+		checkPath = pkgName
+	}
+
 	var impCounter int
 	argStrs := make([]string, len(target.TypeArgs()))
 	for i, ta := range target.TypeArgs() {
-		s, ok := formatGenericTypeExpr(ta, "", imports, pkgObjs, &impCounter)
+		s, ok := formatGenericTypeExpr(ta, samePkgPath, imports, pkgObjs, &impCounter)
 		if !ok {
 			return nil
 		}
@@ -1431,106 +1336,35 @@ func (h *HydrationState) instantiateGeneric(ssaPkg *ssa.Package, target *ssa.Fun
 	for _, p := range impPaths {
 		fmt.Fprintf(&src, "import %s %q\n", imports[p], p)
 	}
-	fmt.Fprintf(&src, "var _fn = _target.%s[%s]\n", originName, strings.Join(argStrs, ", "))
+	fmt.Fprintf(&src, "var %s = %s%s[%s]\n", varName, fnPrefix, originName, strings.Join(argStrs, ", "))
 
-	file, err := parser.ParseFile(h.fset, pkgName+".go", src.String(), parser.SkipObjectResolution)
-	if err != nil {
-		return nil
-	}
-	impMap := make(map[string]*types.Package, len(imports))
-	for p := range imports {
-		if p == "unsafe" {
-			impMap[p] = types.Unsafe
-		} else if p == pkgPath {
-			impMap[p] = ssaPkg.Pkg
-		} else if existing := h.typePkgs[p]; existing != nil {
-			impMap[p] = existing
-		} else if fallback := pkgObjs[p]; fallback != nil {
-			impMap[p] = fallback
-		}
-	}
-	info := &types.Info{
-		Types:      make(map[ast.Expr]types.TypeAndValue),
-		Defs:       make(map[*ast.Ident]types.Object),
-		Uses:       make(map[*ast.Ident]types.Object),
-		Implicits:  make(map[ast.Node]types.Object),
-		Instances:  make(map[*ast.Ident]types.Instance),
-		Scopes:     make(map[ast.Node]*types.Scope),
-		Selections: make(map[*ast.SelectorExpr]*types.Selection),
-	}
-	conf := &types.Config{
-		Importer: hydrationImporter(impMap),
-		Sizes:    h.defaultTypesSizes(),
-	}
-	stubTypes, err := conf.Check(pkgName, h.fset, []*ast.File{file}, info)
-	if err != nil || stubTypes == nil {
-		return nil
-	}
-	visited := map[*types.Package]bool{stubTypes: true}
-	for _, imp := range stubTypes.Imports() {
-		h.addDepStubs(imp, visited)
-	}
-	stubSSA := h.program.CreatePackage(stubTypes, []*ast.File{file}, info, true)
-	stubSSA.Build()
-	return extractInstantiatedFuncFromInit(h.program, stubSSA.Func("init"), "_fn", originName, target.Signature)
-}
-
-func (h *HydrationState) instantiateGenericSamePackage(ssaPkg *ssa.Package, originName string, target *ssa.Function) *ssa.Function {
-	pkgPath := ssaPkg.Pkg.Path()
-	srcPkg := h.sources[pkgPath]
-	if srcPkg == nil || len(srcPkg.Syntax) == 0 {
-		return nil
-	}
-	h.instSeq++
-	varName := fmt.Sprintf("_ruraq_inst_%d", h.instSeq)
-	imports := make(map[string]string)
-	pkgObjs := make(map[string]*types.Package)
-	var impCounter int
-	argStrs := make([]string, len(target.TypeArgs()))
-	for i, ta := range target.TypeArgs() {
-		s, ok := formatGenericTypeExpr(ta, pkgPath, imports, pkgObjs, &impCounter)
-		if !ok {
-			return nil
-		}
-		argStrs[i] = s
-	}
-	impPaths := make([]string, 0, len(imports))
-	for p := range imports {
-		impPaths = append(impPaths, p)
-	}
-	sort.Strings(impPaths)
-	var src strings.Builder
-	fmt.Fprintf(&src, "package %s\n", ssaPkg.Pkg.Name())
-	for _, p := range impPaths {
-		fmt.Fprintf(&src, "import %s %q\n", imports[p], p)
-	}
-	fmt.Fprintf(&src, "var %s = %s[%s]\n", varName, originName, strings.Join(argStrs, ", "))
-
-	synthName := fmt.Sprintf("%s_ruraq_inst_%d.go", ssaPkg.Pkg.Name(), h.instSeq)
 	synthFile, err := parser.ParseFile(h.fset, synthName, src.String(), parser.SkipObjectResolution)
 	if err != nil {
 		return nil
 	}
-	files := make([]*ast.File, len(srcPkg.Syntax)+1)
-	copy(files, srcPkg.Syntax)
-	files[len(srcPkg.Syntax)] = synthFile
-
-	impMap := make(map[string]*types.Package, len(srcPkg.Imports)+len(imports))
-	for p, impPkg := range srcPkg.Imports {
-		if impPkg != nil && impPkg.Types != nil {
-			impMap[p] = impPkg.Types
-		}
-		if shared := h.typePkgs[p]; shared != nil {
-			impMap[p] = shared
+	files := []*ast.File{synthFile}
+	impMap := make(map[string]*types.Package, len(imports))
+	if samePkg {
+		files = append(slices.Clone(srcPkg.Syntax), synthFile)
+		for p, impPkg := range srcPkg.Imports {
+			if impPkg != nil && impPkg.Types != nil {
+				impMap[p] = impPkg.Types
+			}
+			if shared := h.typePkgs[p]; shared != nil {
+				impMap[p] = shared
+			}
 		}
 	}
 	for p := range imports {
-		if p == "unsafe" {
+		switch {
+		case p == "unsafe":
 			impMap[p] = types.Unsafe
-		} else if existing := h.typePkgs[p]; existing != nil {
-			impMap[p] = existing
-		} else if fallback := pkgObjs[p]; fallback != nil {
-			impMap[p] = fallback
+		case !samePkg && p == pkgPath:
+			impMap[p] = ssaPkg.Pkg
+		case h.typePkgs[p] != nil:
+			impMap[p] = h.typePkgs[p]
+		case pkgObjs[p] != nil:
+			impMap[p] = pkgObjs[p]
 		}
 	}
 	info := &types.Info{
@@ -1543,40 +1377,33 @@ func (h *HydrationState) instantiateGenericSamePackage(ssaPkg *ssa.Package, orig
 		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
 		FileVersions: make(map[*ast.File]string),
 	}
-	sizes := srcPkg.TypesSizes
-	if sizes == nil {
-		sizes = h.defaultTypesSizes()
+	sizes := h.defaultTypesSizes()
+	if samePkg && srcPkg.TypesSizes != nil {
+		sizes = srcPkg.TypesSizes
 	}
-	conf := &types.Config{
-		Importer: hydrationImporter(impMap),
-		Sizes:    sizes,
-	}
-	if srcPkg.Module != nil && srcPkg.Module.GoVersion != "" {
+	conf := &types.Config{Importer: hydrationImporter(impMap), Sizes: sizes}
+	if samePkg && srcPkg.Module != nil && srcPkg.Module.GoVersion != "" {
 		conf.GoVersion = "go" + srcPkg.Module.GoVersion
 	}
-	cloneTypes, err := conf.Check(pkgPath, h.fset, files, info)
-	if err != nil || cloneTypes == nil {
+	instTypes, err := conf.Check(checkPath, h.fset, files, info)
+	if err != nil || instTypes == nil {
 		return nil
 	}
-	visited := map[*types.Package]bool{cloneTypes: true}
-	for _, imp := range cloneTypes.Imports() {
+	visited := map[*types.Package]bool{instTypes: true}
+	for _, imp := range instTypes.Imports() {
 		h.addDepStubs(imp, visited)
 	}
-	cloneSSA := h.program.CreatePackage(cloneTypes, files, info, true)
-	cloneSSA.Build()
-	fn := extractInstantiatedFuncFromInit(h.program, cloneSSA.Func("init"), varName, originName, target.Signature)
-	if fn == nil {
-		return nil
-	}
-	clonePkg := *srcPkg.Package
-	clonePkg.Types = cloneTypes
-	clonePkg.Syntax = files
-	clonePkg.TypesInfo = info
-	clonePkg.TypesSizes = sizes
-	h.extraSources[cloneTypes] = &SourcePackage{
-		Package:         &clonePkg,
-		ModuleGoVersion: srcPkg.ModuleGoVersion,
-		FileVersions:    info.FileVersions,
+	instSSA := h.program.CreatePackage(instTypes, files, info, true)
+	instSSA.Build()
+	fn := extractInstantiatedFuncFromInit(h.program, instSSA.Func("init"), varName, originName, target.Signature)
+	if fn != nil && samePkg {
+		clonePkg := *srcPkg.Package
+		clonePkg.Types, clonePkg.Syntax, clonePkg.TypesInfo, clonePkg.TypesSizes = instTypes, files, info, sizes
+		h.extraSources[instTypes] = &SourcePackage{
+			Package:         &clonePkg,
+			ModuleGoVersion: srcPkg.ModuleGoVersion,
+			FileVersions:    info.FileVersions,
+		}
 	}
 	return fn
 }
@@ -2157,65 +1984,13 @@ func sccpMeet(a, b sccpVal) sccpVal {
 	return sccpVal{state: sccpBottom}
 }
 
-func sccpBasicIntSpec(typ types.Type) (bits uint, signed bool, ok bool) {
-	basic, isBasic := types.Unalias(typ).Underlying().(*types.Basic)
-	if !isBasic || basic.Info()&types.IsInteger == 0 {
-		return 0, false, false
-	}
-	switch basic.Kind() {
-	case types.Int8:
-		return 8, true, true
-	case types.Int16:
-		return 16, true, true
-	case types.Int32:
-		return 32, true, true
-	case types.Int64, types.Int:
-		return 64, true, true
-	case types.Uint8:
-		return 8, false, true
-	case types.Uint16:
-		return 16, false, true
-	case types.Uint32:
-		return 32, false, true
-	case types.Uint64, types.Uint, types.Uintptr:
-		return 64, false, true
-	default:
-		return 0, false, false
-	}
-}
+var sccpDefaultSizes = types.SizesFor("gc", "amd64")
 
 func truncateIntConstant(val constant.Value, typ types.Type) (constant.Value, bool) {
 	if val == nil || val.Kind() != constant.Int {
 		return nil, false
 	}
-	bits, signed, ok := sccpBasicIntSpec(typ)
-	if !ok {
-		return val, true
-	}
-	var raw uint64
-	if i64, ok := constant.Int64Val(val); ok {
-		raw = uint64(i64)
-	} else if u64, ok := constant.Uint64Val(val); ok {
-		raw = u64
-	} else {
-		return nil, false
-	}
-	if bits < 64 {
-		mask := (uint64(1) << bits) - 1
-		raw &= mask
-		if signed {
-			signBit := uint64(1) << (bits - 1)
-			if raw&signBit != 0 {
-				return constant.MakeInt64(int64(raw | ^mask)), true
-			}
-			return constant.MakeInt64(int64(raw)), true
-		}
-		return constant.MakeUint64(raw), true
-	}
-	if signed {
-		return constant.MakeInt64(int64(raw)), true
-	}
-	return constant.MakeUint64(raw), true
+	return NormalizeStaticConstant(val, typ, sccpDefaultSizes), true
 }
 
 func evalConstantUnOp(op token.Token, val constant.Value, resultType types.Type) (constant.Value, bool) {
@@ -2224,15 +1999,13 @@ func evalConstantUnOp(op token.Token, val constant.Value, resultType types.Type)
 	}
 	switch op {
 	case token.NOT:
-		if val.Kind() != constant.Bool {
-			return nil, false
+		if val.Kind() == constant.Bool {
+			return constant.MakeBool(!constant.BoolVal(val)), true
 		}
-		return constant.MakeBool(!constant.BoolVal(val)), true
 	case token.ADD:
-		if val.Kind() != constant.Int && val.Kind() != constant.Float {
-			return nil, false
+		if val.Kind() == constant.Int || val.Kind() == constant.Float {
+			return val, true
 		}
-		return val, true
 	case token.SUB:
 		if val.Kind() == constant.Int {
 			return truncateIntConstant(constant.UnaryOp(token.SUB, val, 0), resultType)
@@ -2240,23 +2013,12 @@ func evalConstantUnOp(op token.Token, val constant.Value, resultType types.Type)
 		if val.Kind() == constant.Float {
 			return constant.UnaryOp(token.SUB, val, 0), true
 		}
-		return nil, false
 	case token.XOR:
-		if val.Kind() != constant.Int {
-			return nil, false
+		if val.Kind() == constant.Int {
+			return truncateIntConstant(constant.UnaryOp(token.XOR, val, 0), resultType)
 		}
-		bits, signed, ok := sccpBasicIntSpec(resultType)
-		if !ok {
-			return nil, false
-		}
-		var prec uint
-		if !signed {
-			prec = bits
-		}
-		return truncateIntConstant(constant.UnaryOp(token.XOR, val, prec), resultType)
-	default:
-		return nil, false
 	}
+	return nil, false
 }
 
 func evalConstantBinOp(op token.Token, x, y constant.Value, resultType types.Type) (constant.Value, bool) {
@@ -2264,21 +2026,16 @@ func evalConstantBinOp(op token.Token, x, y constant.Value, resultType types.Typ
 		return nil, false
 	}
 	switch op {
-	case token.LAND:
-		if x.Kind() == constant.Bool && y.Kind() == constant.Bool {
-			return constant.MakeBool(constant.BoolVal(x) && constant.BoolVal(y)), true
-		}
-		return nil, false
-	case token.LOR:
-		if x.Kind() == constant.Bool && y.Kind() == constant.Bool {
-			return constant.MakeBool(constant.BoolVal(x) || constant.BoolVal(y)), true
-		}
-		return nil, false
-	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-		if x.Kind() != y.Kind() {
+	case token.LAND, token.LOR:
+		if x.Kind() != constant.Bool || y.Kind() != constant.Bool {
 			return nil, false
 		}
-		if x.Kind() == constant.Bool && op != token.EQL && op != token.NEQ {
+		if op == token.LAND {
+			return constant.MakeBool(constant.BoolVal(x) && constant.BoolVal(y)), true
+		}
+		return constant.MakeBool(constant.BoolVal(x) || constant.BoolVal(y)), true
+	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+		if x.Kind() != y.Kind() || (x.Kind() == constant.Bool && op != token.EQL && op != token.NEQ) {
 			return nil, false
 		}
 		return constant.MakeBool(constant.Compare(x, op, y)), true
@@ -2286,100 +2043,58 @@ func evalConstantBinOp(op token.Token, x, y constant.Value, resultType types.Typ
 		if x.Kind() != constant.Int || y.Kind() != constant.Int {
 			return nil, false
 		}
-		shift, ok := constant.Uint64Val(y)
-		if !ok || shift >= 64 {
-			if ok && shift >= 64 {
-				if op == token.SHL {
-					return truncateIntConstant(constant.MakeInt64(0), resultType)
-				}
-				_, signed, intOK := sccpBasicIntSpec(resultType)
-				if !intOK {
-					return nil, false
-				}
-				if signed && constant.Sign(x) < 0 {
+		if shift, ok := constant.Uint64Val(y); ok && shift >= 64 {
+			if op == token.SHR {
+				if b, isB := underOf[*types.Basic](resultType); isB && b.Info()&types.IsUnsigned == 0 && constant.Sign(x) < 0 {
 					return constant.MakeInt64(-1), true
 				}
-				return truncateIntConstant(constant.MakeInt64(0), resultType)
 			}
-			return nil, false
+			return truncateIntConstant(constant.MakeInt64(0), resultType)
 		}
-		return truncateIntConstant(constant.Shift(x, op, uint(shift)), resultType)
 	case token.ADD:
 		if x.Kind() == constant.String && y.Kind() == constant.String {
 			return constant.BinaryOp(x, token.ADD, y), true
 		}
-		if x.Kind() == constant.Int && y.Kind() == constant.Int {
-			return truncateIntConstant(constant.BinaryOp(x, token.ADD, y), resultType)
-		}
-		return nil, false
-	case token.SUB, token.MUL, token.AND, token.OR, token.XOR, token.AND_NOT:
 		if x.Kind() != constant.Int || y.Kind() != constant.Int {
 			return nil, false
 		}
-		return truncateIntConstant(constant.BinaryOp(x, op, y), resultType)
-	case token.QUO:
-		if x.Kind() != constant.Int || y.Kind() != constant.Int || constant.Sign(y) == 0 {
+	case token.SUB, token.MUL, token.AND, token.OR, token.XOR, token.AND_NOT, token.QUO, token.REM:
+		if x.Kind() != constant.Int || y.Kind() != constant.Int {
 			return nil, false
 		}
-		return truncateIntConstant(constant.BinaryOp(x, token.QUO_ASSIGN, y), resultType)
-	case token.REM:
-		if x.Kind() != constant.Int || y.Kind() != constant.Int || constant.Sign(y) == 0 {
-			return nil, false
-		}
-		return truncateIntConstant(constant.BinaryOp(x, token.REM, y), resultType)
 	default:
 		return nil, false
 	}
+	v, err := evalBinaryConst(op, x, y, resultType, sccpDefaultSizes)
+	return v, err == nil
 }
 
 func evalConstantConvert(val constant.Value, dstType types.Type) (constant.Value, bool) {
 	if val == nil || val.Kind() == constant.Unknown || dstType == nil {
 		return nil, false
 	}
-	basic, ok := types.Unalias(dstType).Underlying().(*types.Basic)
+	basic, ok := underOf[*types.Basic](dstType)
 	if !ok {
 		return nil, false
 	}
 	switch {
-	case basic.Kind() == types.Bool && val.Kind() == constant.Bool:
-		return val, true
-	case basic.Kind() == types.String && val.Kind() == constant.String:
+	case basic.Kind() == types.Bool && val.Kind() == constant.Bool,
+		basic.Kind() == types.String && val.Kind() == constant.String:
 		return val, true
 	case basic.Kind() == types.String && val.Kind() == constant.Int:
 		if r, ok := constant.Int64Val(val); ok {
 			return constant.MakeString(string(rune(r))), true
 		}
-		return nil, false
 	case basic.Info()&types.IsInteger != 0 && val.Kind() == constant.Int:
 		return truncateIntConstant(val, dstType)
-	default:
-		return nil, false
 	}
+	return nil, false
 }
 
-func isSCCPBoolType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Kind() == types.Bool
-}
-
-func isSCCPScalarOrStringType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
-	return ok && basic.Info()&(types.IsBoolean|types.IsInteger|types.IsString) != 0
-}
-
+func isSCCPBoolType(typ types.Type) bool           { return mir.IsBool(typ) }
+func isSCCPScalarOrStringType(typ types.Type) bool { return mir.IsScalar(typ) || mir.IsStringType(typ) }
 func isZeroEnabledEnvPackage(pkgPath string) bool {
-	switch pkgPath {
-	case "internal/race", "internal/asan", "internal/msan", "crypto/internal/fips140":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains([]string{"internal/race", "internal/asan", "internal/msan", "crypto/internal/fips140"}, pkgPath)
 }
 
 func (planning *FrontendPlanningState) findSourcePackageForVar(v *types.Var) (*SourcePackage, *types.Var) {
@@ -4490,85 +4205,22 @@ func isSupportedClosure(function *ssa.Function) bool {
 	return true
 }
 
-// isStaticMethodExpressionThunk accepts only the compiler-generated wrapper
-// for a method expression whose entire body forwards its explicit receiver and
-// arguments to one statically resolved method. This keeps T.M and (*T).M as
-// direct calls without admitting arbitrary synthetic functions or function
-// values with runtime-selected targets.
-
 func isStaticMethodExpressionThunk(function *ssa.Function) bool {
-	if function == nil || function.Signature == nil ||
-		!strings.HasPrefix(function.Synthetic, "thunk for func ") ||
-		function.Signature.Recv() != nil || len(function.TypeArgs()) != 0 ||
-		len(function.FreeVars) != 0 || len(function.Blocks) != 1 {
-		return false
-	}
-	block := function.Blocks[0]
-	if block == nil || len(block.Instrs) != 2 {
-		return false
-	}
-	call, ok := block.Instrs[0].(*ssa.Call)
-	if !ok || call.Call.IsInvoke() || len(call.Call.Args) != len(function.Params) {
-		return false
-	}
-	callee := call.Call.StaticCallee()
-	if callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
-		callee.Signature.TypeParams() != nil || len(callee.TypeArgs()) != 0 ||
-		len(callee.FreeVars) != 0 || len(function.Params) != callee.Signature.Params().Len()+1 ||
-		function.Signature.Results().Len() != callee.Signature.Results().Len() {
-		return false
-	}
-	for index, argument := range call.Call.Args {
-		if argument != function.Params[index] {
-			return false
-		}
-		var parameterType types.Type
-		if index == 0 {
-			parameterType = callee.Signature.Recv().Type()
-		} else {
-			parameterType = callee.Signature.Params().At(index - 1).Type()
-		}
-		if !types.AssignableTo(function.Params[index].Type(), parameterType) {
-			return false
-		}
-	}
-	for index := 0; index < function.Signature.Results().Len(); index++ {
-		if !types.Identical(
-			types.Unalias(function.Signature.Results().At(index).Type()),
-			types.Unalias(callee.Signature.Results().At(index).Type()),
-		) {
-			return false
-		}
-	}
-	returned, ok := block.Instrs[1].(*ssa.Return)
-	if !ok {
-		return false
-	}
-	if len(returned.Results) == 0 {
-		return function.Signature.Results().Len() == 0
-	}
-	return len(returned.Results) == 1 && returned.Results[0] == call
+	return isMethodThunk(function, false)
 }
 
-// isBoundMethodThunk accepts only the SSA wrapper for a method value whose
-// sole free variable is the receiver and whose body directly invokes that
-// method. Captures are limited to scalar value receivers or pointer receivers
-// to supported local memory; computed method targets are not admitted.
-
 func isBoundMethodThunk(function *ssa.Function) bool {
-	if function == nil || function.Signature == nil ||
-		!strings.HasPrefix(function.Synthetic, "bound method wrapper for func ") ||
-		function.Signature.Recv() != nil || len(function.TypeArgs()) != 0 ||
-		len(function.FreeVars) != 1 || len(function.Blocks) != 1 {
-		return false
+	return isMethodThunk(function, true)
+}
+
+func isMethodThunk(function *ssa.Function, bound bool) bool {
+	prefix, wantFree := "thunk for func ", 0
+	if bound {
+		prefix, wantFree = "bound method wrapper for func ", 1
 	}
-	freevar := function.FreeVars[0]
-	receiverType := types.Unalias(freevar.Type())
-	if pointer, ok := receiverType.Underlying().(*types.Pointer); ok {
-		if !mir.IsMemoryType(pointer.Elem()) {
-			return false
-		}
-	} else if !mir.IsScalar(receiverType) {
+	if function == nil || function.Signature == nil || !strings.HasPrefix(function.Synthetic, prefix) ||
+		function.Signature.Recv() != nil || len(function.TypeArgs()) != 0 ||
+		len(function.FreeVars) != wantFree || len(function.Blocks) != 1 {
 		return false
 	}
 	block := function.Blocks[0]
@@ -4576,34 +4228,56 @@ func isBoundMethodThunk(function *ssa.Function) bool {
 		return false
 	}
 	call, ok := block.Instrs[0].(*ssa.Call)
-	if !ok || call.Call.IsInvoke() || len(call.Call.Args) != len(function.Params)+1 || call.Call.Args[0] != freevar {
+	if !ok || call.Call.IsInvoke() {
 		return false
 	}
 	callee := call.Call.StaticCallee()
 	if callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil ||
 		callee.Signature.TypeParams() != nil || len(callee.TypeArgs()) != 0 ||
-		len(callee.FreeVars) != 0 ||
-		function.Signature.Params().Len() != callee.Signature.Params().Len() ||
-		function.Signature.Results().Len() != callee.Signature.Results().Len() ||
-		!types.AssignableTo(freevar.Type(), callee.Signature.Recv().Type()) ||
-		SSAFunctionPackagePath(function) != SSAFunctionPackagePath(callee) {
+		len(callee.FreeVars) != 0 || function.Signature.Results().Len() != callee.Signature.Results().Len() {
 		return false
 	}
-	for index, parameter := range function.Params {
-		if call.Call.Args[index+1] != parameter ||
-			!types.AssignableTo(parameter.Type(), callee.Signature.Params().At(index).Type()) ||
-			!types.Identical(
-				types.Unalias(function.Signature.Params().At(index).Type()),
-				types.Unalias(callee.Signature.Params().At(index).Type()),
-			) {
+	if bound {
+		freevar := function.FreeVars[0]
+		if pointer, ok := underOf[*types.Pointer](freevar.Type()); ok {
+			if !mir.IsMemoryType(pointer.Elem()) {
+				return false
+			}
+		} else if !mir.IsScalar(types.Unalias(freevar.Type())) {
 			return false
 		}
+		if len(call.Call.Args) != len(function.Params)+1 || call.Call.Args[0] != freevar ||
+			function.Signature.Params().Len() != callee.Signature.Params().Len() ||
+			!types.AssignableTo(freevar.Type(), callee.Signature.Recv().Type()) ||
+			SSAFunctionPackagePath(function) != SSAFunctionPackagePath(callee) {
+			return false
+		}
+		for i, param := range function.Params {
+			want := callee.Signature.Params().At(i).Type()
+			if call.Call.Args[i+1] != param || !types.AssignableTo(param.Type(), want) ||
+				!types.Identical(types.Unalias(function.Signature.Params().At(i).Type()), types.Unalias(want)) {
+				return false
+			}
+		}
+	} else {
+		if len(call.Call.Args) != len(function.Params) || len(function.Params) != callee.Signature.Params().Len()+1 {
+			return false
+		}
+		for i, arg := range call.Call.Args {
+			if arg != function.Params[i] {
+				return false
+			}
+			want := callee.Signature.Recv().Type()
+			if i > 0 {
+				want = callee.Signature.Params().At(i - 1).Type()
+			}
+			if !types.AssignableTo(function.Params[i].Type(), want) {
+				return false
+			}
+		}
 	}
-	for index := 0; index < function.Signature.Results().Len(); index++ {
-		if !types.Identical(
-			types.Unalias(function.Signature.Results().At(index).Type()),
-			types.Unalias(callee.Signature.Results().At(index).Type()),
-		) {
+	for i := range function.Signature.Results().Len() {
+		if !types.Identical(types.Unalias(function.Signature.Results().At(i).Type()), types.Unalias(callee.Signature.Results().At(i).Type())) {
 			return false
 		}
 	}

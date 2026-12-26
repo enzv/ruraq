@@ -622,33 +622,113 @@ func buildIRDominatorTree(function *mir.Func, _ map[*ssa.BasicBlock]*mir.Block, 
 	visit(entry)
 }
 
+func ssaInstOpAndOperands(instruction ssa.Instruction) (mir.Op, []ssa.Value, bool) {
+	switch in := instruction.(type) {
+	case *ssa.Alloc:
+		return mir.OpAlloc, nil, true
+	case *ssa.RunDefers:
+		return mir.OpRunDefers, nil, true
+	case *ssa.Jump:
+		return mir.OpJump, nil, true
+	case *ssa.Phi:
+		return mir.OpPhi, append([]ssa.Value(nil), in.Edges...), true
+	case *ssa.Call:
+		return mir.OpCall, callOperandsInIROrder(&in.Call), true
+	case *ssa.Go:
+		return mir.OpGo, callOperandsInIROrder(&in.Call), true
+	case *ssa.Defer:
+		return mir.OpDefer, callOperandsInIROrder(&in.Call), true
+	case *ssa.Store:
+		return mir.OpStore, []ssa.Value{in.Addr, in.Val}, true
+	case *ssa.UnOp:
+		return mir.OpUnOp, []ssa.Value{in.X}, true
+	case *ssa.BinOp:
+		return mir.OpBinOp, []ssa.Value{in.X, in.Y}, true
+	case *ssa.Convert:
+		return mir.OpConvert, []ssa.Value{in.X}, true
+	case *ssa.MultiConvert:
+		return mir.OpMultiConvert, []ssa.Value{in.X}, true
+	case *ssa.ChangeType:
+		return mir.OpChangeType, []ssa.Value{in.X}, true
+	case *ssa.ChangeInterface:
+		return mir.OpChangeInterface, []ssa.Value{in.X}, true
+	case *ssa.MakeInterface:
+		return mir.OpMakeInterface, []ssa.Value{in.X}, true
+	case *ssa.SliceToArrayPointer:
+		return mir.OpSliceToArrayPointer, []ssa.Value{in.X}, true
+	case *ssa.TypeAssert:
+		return mir.OpTypeAssert, []ssa.Value{in.X}, true
+	case *ssa.Field:
+		return mir.OpField, []ssa.Value{in.X}, true
+	case *ssa.FieldAddr:
+		return mir.OpFieldAddr, []ssa.Value{in.X}, true
+	case *ssa.Index:
+		return mir.OpIndex, []ssa.Value{in.X, in.Index}, true
+	case *ssa.IndexAddr:
+		return mir.OpIndexAddr, []ssa.Value{in.X, in.Index}, true
+	case *ssa.Extract:
+		return mir.OpExtract, []ssa.Value{in.Tuple}, true
+	case *ssa.Slice:
+		return mir.OpSlice, []ssa.Value{in.X, in.Low, in.High, in.Max}, true
+	case *ssa.MakeSlice:
+		return mir.OpMakeSlice, []ssa.Value{in.Len, in.Cap}, true
+	case *ssa.MakeMap:
+		return mir.OpMakeMap, []ssa.Value{in.Reserve}, true
+	case *ssa.MakeChan:
+		return mir.OpMakeChan, []ssa.Value{in.Size}, true
+	case *ssa.MakeClosure:
+		return mir.OpMakeClosure, append([]ssa.Value{in.Fn}, in.Bindings...), true
+	case *ssa.Send:
+		return mir.OpSend, []ssa.Value{in.Chan, in.X}, true
+	case *ssa.Select:
+		var values []ssa.Value
+		for _, state := range in.States {
+			values = append(values, state.Chan)
+			if state.Dir == types.SendOnly {
+				values = append(values, state.Send)
+			}
+		}
+		return mir.OpSelect, values, true
+	case *ssa.Lookup:
+		return mir.OpLookup, []ssa.Value{in.X, in.Index}, true
+	case *ssa.MapUpdate:
+		return mir.OpMapUpdate, []ssa.Value{in.Map, in.Key, in.Value}, true
+	case *ssa.Range:
+		return mir.OpRange, []ssa.Value{in.X}, true
+	case *ssa.Next:
+		return mir.OpNext, []ssa.Value{in.Iter}, true
+	case *ssa.If:
+		return mir.OpIf, []ssa.Value{in.Cond}, true
+	case *ssa.Return:
+		return mir.OpReturn, append([]ssa.Value(nil), in.Results...), true
+	case *ssa.Panic:
+		return mir.OpPanic, []ssa.Value{in.X}, true
+	default:
+		return mir.OpUnknown, nil, false
+	}
+}
+
 func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instruction ssa.Instruction, block *mir.Block, blocks map[*ssa.BasicBlock]*mir.Block, valueFor func(ssa.Value) (mir.ValueID, error)) (*mir.Inst, error) {
 	if _, debug := instruction.(*ssa.DebugRef); debug {
 		return nil, diag.Errorf("ruraq: debug references are omitted from compiler IR")
 	}
-	operation := ClassifyIROperation(instruction)
-	if operation == mir.OpUnknown {
+	operation, operands, ok := ssaInstOpAndOperands(instruction)
+	if !ok {
 		return nil, diag.Errorf("ruraq: unsupported SSA instruction %T while building compiler IR", instruction)
 	}
-	result := &mir.Inst{
-		Operation: operation, Position: instruction.Pos(), Block: block,
-	}
+	result := &mir.Inst{Operation: operation, Position: instruction.Pos(), Block: block}
 	if value, ok := instruction.(ssa.Value); ok {
 		id, err := valueFor(value)
 		if err != nil {
 			return nil, err
 		}
-		result.ID = id
-		result.Type = value.Type()
+		result.ID, result.Type = id, value.Type()
 		if irValue := function.Value(id); irValue != nil {
 			irValue.Def = result
 		}
 	}
 	if phi, ok := instruction.(*ssa.Phi); ok {
-		// Phi edges follow the source block's complete predecessor list. The
-		// translated CFG can omit predecessors, so filter values and edges as
-		// matching pairs instead of indexing the already-filtered list.
-		predecessors := instruction.Block().Preds
+		predecessors := phi.Block().Preds
 		if len(predecessors) != len(phi.Edges) {
 			return nil, diag.Errorf("ruraq: phi in %s has %d incoming values for %d predecessors", function.RelName, len(phi.Edges), len(predecessors))
 		}
@@ -656,7 +736,7 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 		for index, sourcePredecessor := range predecessors {
 			occ := seenPred[sourcePredecessor]
 			seenPred[sourcePredecessor] = occ + 1
-			if !builder.isLivePredEdge(sourcePredecessor, instruction.Block(), occ) {
+			if !builder.isLivePredEdge(sourcePredecessor, phi.Block(), occ) {
 				continue
 			}
 			predecessor := blocks[sourcePredecessor]
@@ -670,33 +750,19 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 			result.Args = append(result.Args, id)
 			result.PhiEdges = append(result.PhiEdges, mir.PhiEdge{Pred: predecessor, Value: id})
 		}
-	} else if ifInst, isIf := instruction.(*ssa.If); isIf && len(ifInst.Block().Succs) == 2 {
-		if cond, folded := builder.foldedCond(ifInst); folded {
-			liveTargetSSA := ifInst.Block().Succs[1]
-			if cond {
-				liveTargetSSA = ifInst.Block().Succs[0]
-			}
-			result.Operation = mir.OpJump
-			if target := blocks[liveTargetSSA]; target != nil {
-				result.Targets = []*mir.Block{target}
-			}
-			return result, nil
-		}
-		operands, err := InstructionOperandsInIROrder(instruction)
-		if err != nil {
-			return nil, err
-		}
-		for _, operand := range operands {
-			id, err := valueFor(operand)
-			if err != nil {
-				return nil, err
-			}
-			result.Args = append(result.Args, id)
-		}
 	} else {
-		operands, err := InstructionOperandsInIROrder(instruction)
-		if err != nil {
-			return nil, err
+		if ifInst, isIf := instruction.(*ssa.If); isIf && len(ifInst.Block().Succs) == 2 {
+			if cond, folded := builder.foldedCond(ifInst); folded {
+				liveTargetSSA := ifInst.Block().Succs[1]
+				if cond {
+					liveTargetSSA = ifInst.Block().Succs[0]
+				}
+				result.Operation = mir.OpJump
+				if target := blocks[liveTargetSSA]; target != nil {
+					result.Targets = []*mir.Block{target}
+				}
+				return result, nil
+			}
 		}
 		for _, operand := range operands {
 			id, err := valueFor(operand)
@@ -707,32 +773,32 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 		}
 	}
 	var err error
-	switch instruction := instruction.(type) {
+	switch in := instruction.(type) {
 	case *ssa.Alloc:
-		result.Heap = instruction.Heap
+		result.Heap = in.Heap
 	case *ssa.UnOp:
-		result.Token, result.CommaOk = instruction.Op, instruction.CommaOk
+		result.Token, result.CommaOk = in.Op, in.CommaOk
 	case *ssa.BinOp:
-		result.Token = instruction.Op
+		result.Token = in.Op
 	case *ssa.Field:
-		result.FieldIdx = instruction.Field
+		result.FieldIdx = in.Field
 	case *ssa.FieldAddr:
-		result.FieldIdx = instruction.Field
+		result.FieldIdx = in.Field
 	case *ssa.Extract:
-		result.FieldIdx = instruction.Index
+		result.FieldIdx = in.Index
 	case *ssa.TypeAssert:
-		result.Asserted, result.CommaOk = instruction.AssertedType, instruction.CommaOk
+		result.Asserted, result.CommaOk = in.AssertedType, in.CommaOk
 	case *ssa.Lookup:
-		result.CommaOk = instruction.CommaOk
+		result.CommaOk = in.CommaOk
 	case *ssa.Next:
-		result.IsString = instruction.IsString
+		result.IsString = in.IsString
 	case *ssa.MakeChan:
-		if channel, ok := types.Unalias(instruction.Type()).Underlying().(*types.Chan); ok {
+		if channel, ok := underOf[*types.Chan](in.Type()); ok {
 			result.ChanDir = channel.Dir()
 		}
 	case *ssa.Select:
-		result.Select = &mir.SelectData{Blocking: instruction.Blocking}
-		for _, state := range instruction.States {
+		result.Select = &mir.SelectData{Blocking: in.Blocking}
+		for _, state := range in.States {
 			channelID, err := valueFor(state.Chan)
 			if err != nil {
 				return nil, err
@@ -741,132 +807,40 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 			if err != nil {
 				return nil, err
 			}
-			result.Select.States = append(result.Select.States, mir.SelectState{
-				Dir: state.Dir, Chan: channelID, Send: sendID, Pos: state.Pos,
-			})
+			result.Select.States = append(result.Select.States, mir.SelectState{Dir: state.Dir, Chan: channelID, Send: sendID, Pos: state.Pos})
 		}
 	case *ssa.If:
 		if len(block.Successors) == 1 {
-			// Feasible-CFG pruning can remove one constant branch. Preserve the
-			// two-way SSA branch shape for lowering by directing both arms to the
-			// sole reachable successor.
 			result.Targets = []*mir.Block{block.Successors[0], block.Successors[0]}
 		} else {
 			result.Targets = append(result.Targets, block.Successors...)
 		}
 	case *ssa.Jump:
-		for _, successor := range instruction.Block().Succs {
+		for _, successor := range in.Block().Succs {
 			if target := blocks[successor]; target != nil {
 				result.Targets = append(result.Targets, target)
 			}
 		}
-	case *ssa.Call:
-		result.Call, err = translateCallCommon(builder, function, &instruction.Call, valueFor)
-		if err != nil {
+	case ssa.CallInstruction:
+		if result.Call, err = translateCallCommon(builder, function, in.Common(), valueFor); err != nil {
 			return nil, err
 		}
-		if result.Call != nil && result.Call.StaticExt != nil &&
+		if _, isCall := in.(*ssa.Call); isCall && result.Call != nil && result.Call.StaticExt != nil &&
 			result.Call.StaticExt.PkgPath == "internal/bytealg" &&
 			result.Call.StaticExt.Name == "MakeNoZero" && len(result.Call.Args) == 1 {
 			n := result.Call.Args[0]
-			result.Operation = mir.OpMakeSlice
-			result.Args = []mir.ValueID{n, n}
-			result.Call = nil
-		}
-	case *ssa.Go:
-		result.Call, err = translateCallCommon(builder, function, &instruction.Call, valueFor)
-		if err != nil {
-			return nil, err
-		}
-	case *ssa.Defer:
-		result.Call, err = translateCallCommon(builder, function, &instruction.Call, valueFor)
-		if err != nil {
-			return nil, err
+			result.Operation, result.Args, result.Call = mir.OpMakeSlice, []mir.ValueID{n, n}, nil
 		}
 	}
 	return result, nil
 }
 
 func InstructionOperandsInIROrder(instruction ssa.Instruction) ([]ssa.Value, error) {
-	switch instruction := instruction.(type) {
-	case *ssa.Alloc, *ssa.RunDefers, *ssa.Jump:
-		return nil, nil
-	case *ssa.Phi:
-		return append([]ssa.Value(nil), instruction.Edges...), nil
-	case *ssa.Call:
-		return callOperandsInIROrder(&instruction.Call), nil
-	case *ssa.Go:
-		return callOperandsInIROrder(&instruction.Call), nil
-	case *ssa.Defer:
-		return callOperandsInIROrder(&instruction.Call), nil
-	case *ssa.Store:
-		return []ssa.Value{instruction.Addr, instruction.Val}, nil
-	case *ssa.UnOp:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.BinOp:
-		return []ssa.Value{instruction.X, instruction.Y}, nil
-	case *ssa.Convert:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.MultiConvert:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.ChangeType:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.ChangeInterface:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.MakeInterface:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.SliceToArrayPointer:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.TypeAssert:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.Field:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.FieldAddr:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.Index:
-		return []ssa.Value{instruction.X, instruction.Index}, nil
-	case *ssa.IndexAddr:
-		return []ssa.Value{instruction.X, instruction.Index}, nil
-	case *ssa.Extract:
-		return []ssa.Value{instruction.Tuple}, nil
-	case *ssa.Slice:
-		return []ssa.Value{instruction.X, instruction.Low, instruction.High, instruction.Max}, nil
-	case *ssa.MakeSlice:
-		return []ssa.Value{instruction.Len, instruction.Cap}, nil
-	case *ssa.MakeMap:
-		return []ssa.Value{instruction.Reserve}, nil
-	case *ssa.MakeChan:
-		return []ssa.Value{instruction.Size}, nil
-	case *ssa.MakeClosure:
-		return append([]ssa.Value{instruction.Fn}, instruction.Bindings...), nil
-	case *ssa.Send:
-		return []ssa.Value{instruction.Chan, instruction.X}, nil
-	case *ssa.Select:
-		var values []ssa.Value
-		for _, state := range instruction.States {
-			values = append(values, state.Chan)
-			if state.Dir == types.SendOnly {
-				values = append(values, state.Send)
-			}
-		}
-		return values, nil
-	case *ssa.Lookup:
-		return []ssa.Value{instruction.X, instruction.Index}, nil
-	case *ssa.MapUpdate:
-		return []ssa.Value{instruction.Map, instruction.Key, instruction.Value}, nil
-	case *ssa.Range:
-		return []ssa.Value{instruction.X}, nil
-	case *ssa.Next:
-		return []ssa.Value{instruction.Iter}, nil
-	case *ssa.If:
-		return []ssa.Value{instruction.Cond}, nil
-	case *ssa.Return:
-		return append([]ssa.Value(nil), instruction.Results...), nil
-	case *ssa.Panic:
-		return []ssa.Value{instruction.X}, nil
-	default:
+	_, ops, ok := ssaInstOpAndOperands(instruction)
+	if !ok {
 		return nil, diag.Errorf("ruraq: no operand translation for SSA instruction %T", instruction)
 	}
+	return ops, nil
 }
 
 func callOperandsInIROrder(call *ssa.CallCommon) []ssa.Value {
@@ -930,81 +904,29 @@ func translateCallCommon(builder *ModuleIRBuilder, caller *mir.Func, common *ssa
 }
 
 func ClassifyIROperation(instruction ssa.Instruction) mir.Op {
-	switch instruction.(type) {
-	case *ssa.Alloc:
-		return mir.OpAlloc
-	case *ssa.Phi:
-		return mir.OpPhi
-	case *ssa.Call:
-		return mir.OpCall
-	case *ssa.Go:
-		return mir.OpGo
-	case *ssa.Defer:
-		return mir.OpDefer
-	case *ssa.RunDefers:
-		return mir.OpRunDefers
-	case *ssa.Store:
-		return mir.OpStore
-	case *ssa.UnOp:
-		return mir.OpUnOp
-	case *ssa.BinOp:
-		return mir.OpBinOp
-	case *ssa.Convert:
-		return mir.OpConvert
-	case *ssa.ChangeType:
-		return mir.OpChangeType
-	case *ssa.Field:
-		return mir.OpField
-	case *ssa.FieldAddr:
-		return mir.OpFieldAddr
-	case *ssa.Index:
-		return mir.OpIndex
-	case *ssa.IndexAddr:
-		return mir.OpIndexAddr
-	case *ssa.Slice:
-		return mir.OpSlice
-	case *ssa.MakeSlice:
-		return mir.OpMakeSlice
-	case *ssa.MakeMap:
-		return mir.OpMakeMap
-	case *ssa.MakeChan:
-		return mir.OpMakeChan
-	case *ssa.MakeClosure:
-		return mir.OpMakeClosure
-	case *ssa.Send:
-		return mir.OpSend
-	case *ssa.Select:
-		return mir.OpSelect
-	case *ssa.Lookup:
-		return mir.OpLookup
-	case *ssa.MapUpdate:
-		return mir.OpMapUpdate
-	case *ssa.Range:
-		return mir.OpRange
-	case *ssa.Next:
-		return mir.OpNext
-	case *ssa.If:
-		return mir.OpIf
-	case *ssa.Jump:
-		return mir.OpJump
-	case *ssa.Return:
-		return mir.OpReturn
-	case *ssa.Panic:
-		return mir.OpPanic
-	case *ssa.Extract:
-		return mir.OpExtract
-	case *ssa.ChangeInterface:
-		return mir.OpChangeInterface
-	case *ssa.MakeInterface:
-		return mir.OpMakeInterface
-	case *ssa.TypeAssert:
-		return mir.OpTypeAssert
-	case *ssa.MultiConvert:
-		return mir.OpMultiConvert
-	case *ssa.SliceToArrayPointer:
-		return mir.OpSliceToArrayPointer
-	default:
-		return mir.OpUnknown
+	op, _, _ := ssaInstOpAndOperands(instruction)
+	return op
+}
+
+func recordResolvedCallTarget(builder *ModuleIRBuilder, callIR *mir.Inst, target *ssa.Function, edge *mir.CallEdge) {
+	if edge.Callee != nil {
+		callIR.Call.StaticTargets = appendUniqueFunctionIR(callIR.Call.StaticTargets, edge.Callee)
+		return
+	}
+	ext := ExternalFunctionIR(target)
+	prevLen := len(callIR.Call.ExternalTargets)
+	callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, ext)
+	if len(callIR.Call.ExternalTargets) > prevLen {
+		callIR.Call.TargetResolutions = append(callIR.Call.TargetResolutions, builder.resolveCallTarget(ext, builder.module.SourcePackagePath, false))
+	}
+}
+
+func finalizeResolvedCallTargets(callIR *mir.Inst) {
+	if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
+		callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
+		callIR.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+	} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
+		callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
 	}
 }
 
@@ -1022,59 +944,37 @@ func addIRCallEdges(builder *ModuleIRBuilder, caller *mir.Func, instruction ssa.
 		if err != nil {
 			return diag.Wrap(fmt.Sprintf("ruraq: build IR for %s at %s", caller.RelName, caller.Source.Fset.Position(instruction.Pos())), err)
 		}
-		captures := closureBindings(closure)
-		if _, err := appendIRCallEdge(builder, caller, instruction, kind, callee, arguments, captures); err != nil {
-			return err
-		}
-		return nil
+		_, err = appendIRCallEdge(builder, caller, instruction, kind, callee, arguments, closureBindings(closure))
+		return err
 	}
 	if common.IsInvoke() && call != nil {
 		targets, resolved := resolveStaticInterfaceCallsWithAliases(call, builder.interfaceParamTypes, builder.hydratedAliases)
 		if !resolved || len(targets) == 0 {
-			return nil // reachableFunctions emits the source-located diagnostic.
+			return nil
 		}
 		callIR := builder.InstructionForSSA(caller, instruction)
 		if callIR == nil || callIR.Call == nil {
 			return diag.Errorf("ruraq: interface call in %s has no translated call metadata", caller.RelName)
 		}
 		for _, target := range targets {
-			invokeArgs := make([]ssa.Value, 0, len(arguments)+1)
 			receiver := target.receiver
 			if target.payloadInSlot {
-				// MakeInterface snapshots its concrete value at the conversion
-				// point. Calls must read that payload, rather than reload the
-				// source variable after it may have changed.
 				receiver = call.Call.Value
 			}
-			invokeArgs = append(invokeArgs, receiver)
-			invokeArgs = append(invokeArgs, arguments...)
+			invokeArgs := append([]ssa.Value{receiver}, arguments...)
 			edge, err := appendIRCallEdge(builder, caller, instruction, mir.CallInterface, target.function, invokeArgs, nil)
 			if err != nil {
 				return err
 			}
-			if edge.Callee != nil {
-				callIR.Call.StaticTargets = appendUniqueFunctionIR(callIR.Call.StaticTargets, edge.Callee)
-			} else {
-				ext := ExternalFunctionIR(target.function)
-				prevLen := len(callIR.Call.ExternalTargets)
-				callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, ext)
-				if len(callIR.Call.ExternalTargets) > prevLen {
-					callIR.Call.TargetResolutions = append(callIR.Call.TargetResolutions, builder.resolveCallTarget(ext, builder.module.SourcePackagePath, false))
-				}
-			}
+			recordResolvedCallTarget(builder, callIR, target.function, edge)
 		}
-		if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
-			callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
-			callIR.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
-		} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
-			callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
-		}
+		finalizeResolvedCallTargets(callIR)
 		return nil
 	}
 	if call != nil && staticCallTarget(common) == nil {
 		targets, resolved := resolveStaticFunctionCallTargets(call)
 		if !resolved {
-			return nil // reachableFunctions emits the source-located diagnostic.
+			return nil
 		}
 		callIR := builder.InstructionForSSA(caller, instruction)
 		if callIR == nil || callIR.Call == nil {
@@ -1085,28 +985,14 @@ func addIRCallEdges(builder *ModuleIRBuilder, caller *mir.Func, instruction ssa.
 			if err != nil {
 				return err
 			}
-			if edge.Callee != nil {
-				callIR.Call.StaticTargets = appendUniqueFunctionIR(callIR.Call.StaticTargets, edge.Callee)
-			} else {
-				ext := ExternalFunctionIR(target)
-				prevLen := len(callIR.Call.ExternalTargets)
-				callIR.Call.ExternalTargets = appendUniqueExternalIR(callIR.Call.ExternalTargets, ext)
-				if len(callIR.Call.ExternalTargets) > prevLen {
-					callIR.Call.TargetResolutions = append(callIR.Call.TargetResolutions, builder.resolveCallTarget(ext, builder.module.SourcePackagePath, false))
-				}
-			}
+			recordResolvedCallTarget(builder, callIR, target, edge)
 		}
-		if len(callIR.Call.StaticTargets) == 1 && len(callIR.Call.ExternalTargets) == 0 {
-			callIR.Call.StaticCallee = callIR.Call.StaticTargets[0]
-			callIR.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
-		} else if len(callIR.Call.StaticTargets) == 0 && len(callIR.Call.ExternalTargets) == 1 {
-			callIR.Call.StaticResolution = callIR.Call.TargetResolutions[0]
-		}
+		finalizeResolvedCallTargets(callIR)
 		return nil
 	}
 	callee := staticCallTarget(common)
 	if callee == nil {
-		return nil // Builtins and compiler intrinsics are resolved by later passes.
+		return nil
 	}
 	external := ExternalFunctionIR(callee)
 	hasBody := len(callee.Blocks) != 0 || builder.FunctionForSSA(callee) != nil
@@ -1115,13 +1001,11 @@ func addIRCallEdges(builder *ModuleIRBuilder, caller *mir.Func, instruction ssa.
 		callIR.Call.StaticResolution = res
 	}
 	if !res.VisitsBody() {
-		return nil // Mandatory boundary or exact specialization is lowered directly.
+		return nil
 	}
 	closure, _ := common.Value.(*ssa.MakeClosure)
-	if _, err := appendIRCallEdge(builder, caller, instruction, kind, callee, arguments, closureBindings(closure)); err != nil {
-		return err
-	}
-	return nil
+	_, err := appendIRCallEdge(builder, caller, instruction, kind, callee, arguments, closureBindings(closure))
+	return err
 }
 
 func appendUniqueFunctionIR(functions []*mir.Func, function *mir.Func) []*mir.Func {
@@ -1221,46 +1105,18 @@ func appendIRCallEdge(builder *ModuleIRBuilder, caller *mir.Func, callsite ssa.I
 }
 
 
+var basicReflectKinds = [...]int64{
+	types.Bool: 1, types.Int: 2, types.Int8: 3, types.Int16: 4, types.Int32: 5, types.Int64: 6,
+	types.Uint: 7, types.Uint8: 8, types.Uint16: 9, types.Uint32: 10, types.Uint64: 11, types.Uintptr: 12,
+	types.Float32: 13, types.Float64: 14, types.Complex64: 15, types.Complex128: 16,
+	types.String: 24, types.UnsafePointer: 26,
+}
+
 func reflectKindForGoTypeIR(typ types.Type) int64 {
 	switch u := types.Unalias(typ).Underlying().(type) {
 	case *types.Basic:
-		switch u.Kind() {
-		case types.Bool:
-			return 1
-		case types.Int:
-			return 2
-		case types.Int8:
-			return 3
-		case types.Int16:
-			return 4
-		case types.Int32:
-			return 5
-		case types.Int64:
-			return 6
-		case types.Uint:
-			return 7
-		case types.Uint8:
-			return 8
-		case types.Uint16:
-			return 9
-		case types.Uint32:
-			return 10
-		case types.Uint64:
-			return 11
-		case types.Uintptr:
-			return 12
-		case types.Float32:
-			return 13
-		case types.Float64:
-			return 14
-		case types.Complex64:
-			return 15
-		case types.Complex128:
-			return 16
-		case types.String:
-			return 24
-		case types.UnsafePointer:
-			return 26
+		if int(u.Kind()) < len(basicReflectKinds) {
+			return basicReflectKinds[u.Kind()]
 		}
 	case *types.Array:
 		return 17
@@ -1280,6 +1136,67 @@ func reflectKindForGoTypeIR(typ types.Type) int64 {
 		return 25
 	}
 	return 0
+}
+
+func reflectTypeForArg(call *mir.CallCommon) types.Type {
+	var pkg, name string
+	var targs []types.Type
+	if sc := call.StaticCallee; sc != nil {
+		pkg, name, targs = sc.PkgPath, sc.Name, sc.TypeArgs
+	} else if se := call.StaticExt; se != nil {
+		pkg, name, targs = se.PkgPath, se.Name, se.TypeArgs
+	}
+	if pkg != "reflect" || (name != "TypeFor" && !strings.HasPrefix(name, "TypeFor[")) {
+		return nil
+	}
+	if len(targs) == 1 {
+		return targs[0]
+	}
+	if len(call.TypeArgs) == 1 {
+		return call.TypeArgs[0]
+	}
+	return nil
+}
+
+func foldReflectMethod(method string, typeArg types.Type, sizes types.Sizes) (constant.Value, bool) {
+	switch method {
+	case "Size":
+		return constant.MakeInt64(sizes.Sizeof(typeArg)), true
+	case "Align", "FieldAlign":
+		return constant.MakeInt64(sizes.Alignof(typeArg)), true
+	case "Bits":
+		basic, ok := underOf[*types.Basic](typeArg)
+		if !ok {
+			return nil, false
+		}
+		return constant.MakeInt64(sizes.Sizeof(basic) * 8), true
+	case "Kind":
+		return constant.MakeInt64(reflectKindForGoTypeIR(typeArg)), true
+	case "Name":
+		switch t := types.Unalias(typeArg).(type) {
+		case *types.Named:
+			if t.Obj() != nil {
+				return constant.MakeString(t.Obj().Name()), true
+			}
+		case *types.Basic:
+			return constant.MakeString(t.Name()), true
+		}
+		return constant.MakeString(""), true
+	case "PkgPath":
+		if named, ok := types.Unalias(typeArg).(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
+			return constant.MakeString(named.Obj().Pkg().Path()), true
+		}
+		return constant.MakeString(""), true
+	case "NumField":
+		st, ok := underOf[*types.Struct](typeArg)
+		if !ok {
+			return nil, false
+		}
+		return constant.MakeInt64(int64(st.NumFields())), true
+	case "Comparable":
+		return constant.MakeBool(types.Comparable(typeArg)), true
+	}
+	return nil, false
 }
 
 // FoldReflectTypeForIR folds non-escaping reflect.TypeFor[T]() metadata queries
@@ -1303,27 +1220,9 @@ func FoldReflectTypeForIR(module *mir.Module, sizes types.Sizes) int {
 				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil || inst.Call.IsInvoke || inst.ID == mir.NoValue {
 					continue
 				}
-				var typeArg types.Type
-				if sc := inst.Call.StaticCallee; sc != nil && sc.PkgPath == "reflect" &&
-					(sc.Name == "TypeFor" || strings.HasPrefix(sc.Name, "TypeFor[")) {
-					if len(sc.TypeArgs) == 1 {
-						typeArg = sc.TypeArgs[0]
-					} else if len(inst.Call.TypeArgs) == 1 {
-						typeArg = inst.Call.TypeArgs[0]
-					}
-				} else if se := inst.Call.StaticExt; se != nil && se.PkgPath == "reflect" &&
-					(se.Name == "TypeFor" || strings.HasPrefix(se.Name, "TypeFor[")) {
-					if len(se.TypeArgs) == 1 {
-						typeArg = se.TypeArgs[0]
-					} else if len(inst.Call.TypeArgs) == 1 {
-						typeArg = inst.Call.TypeArgs[0]
-					}
-				}
-				if typeArg == nil {
-					continue
-				}
+				typeArg := reflectTypeForArg(inst.Call)
 				tv := fn.Value(inst.ID)
-				if tv == nil {
+				if typeArg == nil || tv == nil {
 					continue
 				}
 				type foldedUse struct {
@@ -1333,56 +1232,13 @@ func FoldReflectTypeForIR(module *mir.Module, sizes types.Sizes) int {
 				var uses []foldedUse
 				canFoldAll := true
 				for _, u := range tv.Users {
-					if u == nil || u.Operation != mir.OpCall || u.Call == nil || !u.Call.IsInvoke ||
-						u.Call.Method == nil || len(u.Call.Args) != 0 || u.ID == mir.NoValue {
+					if u == nil || u.Operation != mir.OpCall || u.Call == nil || !u.Call.IsInvoke || u.Call.Method == nil || len(u.Call.Args) != 0 || u.ID == mir.NoValue {
 						canFoldAll = false
 						break
 					}
-					var cval constant.Value
-					switch u.Call.Method.Name() {
-					case "Size":
-						cval = constant.MakeInt64(sizes.Sizeof(typeArg))
-					case "Align", "FieldAlign":
-						cval = constant.MakeInt64(sizes.Alignof(typeArg))
-					case "Bits":
-						basic, ok := types.Unalias(typeArg).Underlying().(*types.Basic)
-						if !ok {
-							canFoldAll = false
-						} else {
-							cval = constant.MakeInt64(sizes.Sizeof(basic) * 8)
-						}
-					case "Kind":
-						cval = constant.MakeInt64(reflectKindForGoTypeIR(typeArg))
-					case "Name":
-						name := ""
-						switch t := types.Unalias(typeArg).(type) {
-						case *types.Named:
-							if t.Obj() != nil {
-								name = t.Obj().Name()
-							}
-						case *types.Basic:
-							name = t.Name()
-						}
-						cval = constant.MakeString(name)
-					case "PkgPath":
-						pkgPath := ""
-						if named, ok := types.Unalias(typeArg).(*types.Named); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
-							pkgPath = named.Obj().Pkg().Path()
-						}
-						cval = constant.MakeString(pkgPath)
-					case "NumField":
-						st, ok := types.Unalias(typeArg).Underlying().(*types.Struct)
-						if !ok {
-							canFoldAll = false
-						} else {
-							cval = constant.MakeInt64(int64(st.NumFields()))
-						}
-					case "Comparable":
-						cval = constant.MakeBool(types.Comparable(typeArg))
-					default:
+					cval, ok := foldReflectMethod(u.Call.Method.Name(), typeArg, sizes)
+					if !ok {
 						canFoldAll = false
-					}
-					if !canFoldAll {
 						break
 					}
 					uses = append(uses, foldedUse{user: u, val: cval})
@@ -1391,8 +1247,7 @@ func FoldReflectTypeForIR(module *mir.Module, sizes types.Sizes) int {
 					continue
 				}
 				for _, fu := range uses {
-					cID := fn.NewConst(fu.val, fu.user.Type)
-					mir.ReplaceValueUses(fn, fu.user.ID, cID)
+					mir.ReplaceValueUses(fn, fu.user.ID, fn.NewConst(fu.val, fu.user.Type))
 					removed[fu.user] = true
 				}
 				removed[inst] = true
@@ -1409,10 +1264,7 @@ func FoldReflectTypeForIR(module *mir.Module, sizes types.Sizes) int {
 					if removed[inst] {
 						if inst.ID != mir.NoValue {
 							if v := fn.Value(inst.ID); v != nil {
-								v.Kind = mir.ValConst
-								v.Const = nil
-								v.Def = nil
-								v.Users = nil
+								v.Kind, v.Const, v.Def, v.Users = mir.ValConst, nil, nil, nil
 							}
 						}
 						continue
