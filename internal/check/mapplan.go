@@ -55,66 +55,79 @@ type mapKindContract = mir.MapKindContract
 
 type mapOperationContract = mir.MapOperationContract
 
-var mapKindContracts = map[string]mapKindContract{
-	"CPUMap": {
-		Name: "CPUMap", Kind: ebpf.CPUMap, TypeArgs: 0, CapacityField: "MaxEntries",
-		FixedUint32Key: true,
-	},
-	"XSKMap": {
-		Name: "XSKMap", Kind: ebpf.XSKMap, TypeArgs: 0, CapacityField: "MaxEntries",
-		FixedUint32Key: true,
-	},
-	"Arena": {
-		Name: "Arena", Kind: ebpf.Arena, CapacityField: "MaxPages",
-		DefaultFlags: bpfFlagMMapable, OmitBTFKey: true, OmitBTFValue: true,
-	},
+type mapKindMeta struct {
+	name     string
+	capField string
 }
 
+var nativeMapKindMeta = map[ebpf.MapType]mapKindMeta{
+	ebpf.Hash:           {"map", "MaxEntries"},
+	ebpf.PerCPUHash:     {"percpu map", "MaxEntries"},
+	ebpf.LRUHash:        {"lru map", "MaxEntries"},
+	ebpf.LRUCPUHash:     {"lru,percpu map", "MaxEntries"},
+	ebpf.Array:          {"array", ""},
+	ebpf.PerCPUArray:    {"percpu array", ""},
+	ebpf.RingBuf:        {"chan<-", "Size"},
+	ebpf.Queue:          {"chan", "MaxEntries"},
+	ebpf.Stack:          {"stack", "MaxEntries"},
+	ebpf.LPMTrie:        {"LPMTrie", "MaxEntries"},
+	ebpf.BloomFilter:    {"bloom", "MaxEntries"},
+	ebpf.PerfEventArray: {"perf", "MaxEntries"},
+	ebpf.DevMap:         {"devmap", ""},
+	ebpf.DevMapHash:     {"devmap hash", "MaxEntries"},
+	ebpf.SockMap:        {"sockmap", ""},
+	ebpf.SockHash:       {"sockhash", "MaxEntries"},
+	ebpf.ProgramArray:   {"program array", ""},
+	ebpf.ArrayOfMaps:    {"array of maps", ""},
+	ebpf.HashOfMaps:     {"map of maps", "MaxEntries"},
+	ebpf.TaskStorage:    {"task storage", ""},
+}
+
+func mapKindContractFromSpec(spec mir.MapSpec, name, capField string) mapKindContract {
+	return mapKindContract{
+		Name:           name,
+		Kind:           spec.KernelKind,
+		CapacityField:  capField,
+		DefaultFlags:   spec.DefaultFlags,
+		Keyless:        spec.Traits.Has(mir.MapTraitKeyless),
+		FixedUint32Key: spec.Traits.Has(mir.MapTraitFixedU32Key),
+		OmitBTFKey:     spec.Traits.Has(mir.MapTraitOmitBTFKey),
+		OmitBTFValue:   spec.Traits.Has(mir.MapTraitOmitBTFVal),
+		OmitMaxEntries: spec.Traits.Has(mir.MapTraitOmitMaxEntries),
+		AllowKptr:      spec.Traits.Has(mir.MapTraitAllowKptr),
+		AllowDelete:    spec.Traits.Has(mir.MapTraitAllowDelete),
+		NoCapacity:     spec.Traits.Has(mir.MapTraitNoCap),
+	}
+}
+
+var mapKindContracts = func() map[string]mapKindContract {
+	out := make(map[string]mapKindContract, 3)
+	for _, item := range []struct {
+		name     string
+		kind     ebpf.MapType
+		capField string
+	}{
+		{"CPUMap", ebpf.CPUMap, "MaxEntries"},
+		{"XSKMap", ebpf.XSKMap, "MaxEntries"},
+		{"Arena", ebpf.Arena, "MaxPages"},
+	} {
+		if spec, ok := mir.LookupMapSpec(item.kind); ok {
+			out[item.name] = mapKindContractFromSpec(spec, item.name, item.capField)
+		}
+	}
+	return out
+}()
+
 func nativeMapKindContract(kind ebpf.MapType) (mapKindContract, bool) {
-	switch kind {
-	case ebpf.Hash:
-		return mapKindContract{Name: "map", Kind: ebpf.Hash, CapacityField: "MaxEntries", AllowKptr: true, AllowDelete: true}, true
-	case ebpf.PerCPUHash:
-		return mapKindContract{Name: "percpu map", Kind: ebpf.PerCPUHash, CapacityField: "MaxEntries", AllowDelete: true}, true
-	case ebpf.LRUHash:
-		return mapKindContract{Name: "lru map", Kind: ebpf.LRUHash, CapacityField: "MaxEntries", AllowDelete: true}, true
-	case ebpf.LRUCPUHash:
-		return mapKindContract{Name: "lru,percpu map", Kind: ebpf.LRUCPUHash, CapacityField: "MaxEntries", AllowDelete: true}, true
-	case ebpf.Array:
-		return mapKindContract{Name: "array", Kind: ebpf.Array, FixedUint32Key: true, AllowKptr: true, NoCapacity: true}, true
-	case ebpf.PerCPUArray:
-		return mapKindContract{Name: "percpu array", Kind: ebpf.PerCPUArray, FixedUint32Key: true, NoCapacity: true}, true
-	case ebpf.RingBuf:
-		return mapKindContract{Name: "chan<-", Kind: ebpf.RingBuf, CapacityField: "Size", Keyless: true, OmitBTFKey: true, OmitBTFValue: true}, true
-	case ebpf.Queue:
-		return mapKindContract{Name: "chan", Kind: ebpf.Queue, CapacityField: "MaxEntries", Keyless: true, OmitBTFKey: true}, true
-	case ebpf.Stack:
-		return mapKindContract{Name: "stack", Kind: ebpf.Stack, CapacityField: "MaxEntries", Keyless: true, OmitBTFKey: true}, true
-	case ebpf.LPMTrie:
-		return mapKindContract{Name: "LPMTrie", Kind: ebpf.LPMTrie, CapacityField: "MaxEntries", DefaultFlags: bpfFlagNoPrealloc, AllowDelete: true}, true
-	case ebpf.BloomFilter:
-		return mapKindContract{Name: "bloom", Kind: ebpf.BloomFilter, CapacityField: "MaxEntries", Keyless: true, OmitBTFKey: true}, true
-	case ebpf.PerfEventArray:
-		return mapKindContract{Name: "perf", Kind: ebpf.PerfEventArray, CapacityField: "MaxEntries", FixedUint32Key: true}, true
-	case ebpf.DevMap:
-		return mapKindContract{Name: "devmap", Kind: ebpf.DevMap, FixedUint32Key: true, NoCapacity: true}, true
-	case ebpf.DevMapHash:
-		return mapKindContract{Name: "devmap hash", Kind: ebpf.DevMapHash, CapacityField: "MaxEntries", FixedUint32Key: true}, true
-	case ebpf.SockMap:
-		return mapKindContract{Name: "sockmap", Kind: ebpf.SockMap, FixedUint32Key: true, NoCapacity: true}, true
-	case ebpf.SockHash:
-		return mapKindContract{Name: "sockhash", Kind: ebpf.SockHash, CapacityField: "MaxEntries"}, true
-	case ebpf.ProgramArray:
-		return mapKindContract{Name: "program array", Kind: ebpf.ProgramArray, FixedUint32Key: true, NoCapacity: true}, true
-	case ebpf.ArrayOfMaps:
-		return mapKindContract{Name: "array of maps", Kind: ebpf.ArrayOfMaps, FixedUint32Key: true, OmitBTFValue: true, NoCapacity: true}, true
-	case ebpf.HashOfMaps:
-		return mapKindContract{Name: "map of maps", Kind: ebpf.HashOfMaps, CapacityField: "MaxEntries", OmitBTFValue: true}, true
-	case ebpf.TaskStorage:
-		return mapKindContract{Name: "task storage", Kind: ebpf.TaskStorage, DefaultFlags: bpfFlagNoPrealloc, OmitMaxEntries: true, NoCapacity: true}, true
-	default:
+	meta, ok := nativeMapKindMeta[kind]
+	if !ok {
 		return mapKindContract{}, false
 	}
+	spec, ok := mir.LookupMapSpec(kind)
+	if !ok {
+		return mapKindContract{}, false
+	}
+	return mapKindContractFromSpec(spec, meta.name, meta.capField), true
 }
 
 func isNetInterfaceType(typ types.Type) bool {
@@ -710,71 +723,47 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 	return nil
 }
 
-func netipValueProvenIPv4IR(function *FunctionIR, id ValueID) bool {
-	return netipValueProvenIPv4IRMemo(function, id, make(map[ValueID]bool), make(map[ValueID]bool))
-}
-
-func netipValueProvenIPv4IRMemo(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached
-	}
-	if visiting[id] {
-		return false
-	}
-	visiting[id] = true
-	res := computeNetipValueProvenIPv4IR(function, id, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeNetipValueProvenIPv4IR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	value := function.Value(id)
-	if value == nil || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil {
-		return false
-	}
-	call := value.Def.Call
-	op, ok := resolveNetipOperationIR(mapOperationFunctionIR(call))
-	if !ok {
-		return false
-	}
-	args := call.Args
-	switch op {
-	case netipOpParse:
-		if len(args) != 1 {
+func netipValueProvenIPv4IR(fn *FunctionIR, id ValueID) bool {
+	return mir.EvalValue(fn, id, false, func(v *ValueIR, rec func(ValueID) bool) bool {
+		if v.Def == nil || v.Def.Operation != IROpCall || v.Def.Call == nil {
 			return false
 		}
-		argument := function.Value(args[0])
-		if argument == nil || argument.Const == nil || argument.Const.Kind() != constant.String {
+		call := v.Def.Call
+		op, ok := resolveNetipOperationIR(mapOperationFunctionIR(call))
+		if !ok {
 			return false
 		}
-		literal := constant.StringVal(argument.Const)
-		callee := mapOperationFunctionIR(call)
-		if callee == nil || callee.Object == nil {
-			return false
+		switch op {
+		case netipOpParse:
+			if len(call.Args) != 1 {
+				return false
+			}
+			arg := fn.Value(call.Args[0])
+			callee := mapOperationFunctionIR(call)
+			if arg == nil || arg.Const == nil || arg.Const.Kind() != constant.String || callee == nil || callee.Object == nil {
+				return false
+			}
+			lit := constant.StringVal(arg.Const)
+			switch callee.Object.Name() {
+			case "MustParseAddr":
+				a, err := netip.ParseAddr(lit)
+				return err == nil && a.Is4()
+			case "MustParseAddrPort":
+				a, err := netip.ParseAddrPort(lit)
+				return err == nil && a.Addr().Is4()
+			case "MustParsePrefix":
+				p, err := netip.ParsePrefix(lit)
+				return err == nil && p.Addr().Is4()
+			}
+		case netipOpAddrPortAddr, netipOpAddrPortFrom, netipOpPrefixFrom:
+			return len(call.Args) != 0 && rec(call.Args[0])
+		case netipOpAddrFrom4:
+			return true
+		case netipOpAddrUnmap:
+			return len(call.Args) == 1 && rec(call.Args[0])
 		}
-		switch callee.Object.Name() {
-		case "MustParseAddr":
-			address, err := netip.ParseAddr(literal)
-			return err == nil && address.Is4()
-		case "MustParseAddrPort":
-			address, err := netip.ParseAddrPort(literal)
-			return err == nil && address.Addr().Is4()
-		case "MustParsePrefix":
-			prefix, err := netip.ParsePrefix(literal)
-			return err == nil && prefix.Addr().Is4()
-		}
-	case netipOpAddrPortAddr, netipOpAddrPortFrom, netipOpPrefixFrom:
-		return len(args) != 0 && netipValueProvenIPv4IRMemo(function, args[0], visiting, memo)
-	case netipOpAddrFrom4:
-		return true
-	case netipOpAddrUnmap:
-		return len(args) == 1 && netipValueProvenIPv4IRMemo(function, args[0], visiting, memo)
-	}
-	return false
+		return false
+	})
 }
 
 func DiscoverMapsIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPackagePath string) (map[string]mapResource, map[string]*ebpf.MapSpec, error) {
@@ -1048,72 +1037,38 @@ func programArrayNonNilGuardIR(operation *InstructionIR, packagePath string) boo
 	return callSeen
 }
 
-// validMapRedirectFallbackIR reports whether id is a constant XDP fallback
-// verdict. Redirect-map fallbacks must be one of the four ordinary XDP
-// actions; XDPRedirect is not a valid fallback because it would recurse into
-// another redirect operation.
-func validMapRedirectFallbackIR(function *FunctionIR, id ValueID) bool {
-	return validMapRedirectFallbackValueMemoIR(function, id, make(map[ValueID]bool), make(map[ValueID]bool))
-}
-
-func validMapRedirectFallbackValueMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached
-	}
-	if visiting[id] {
-		return false
-	}
-	visiting[id] = true
-	res := computeValidMapRedirectFallbackValueIR(function, id, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeValidMapRedirectFallbackValueIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	value := function.Value(id)
-	if value == nil {
-		return false
-	}
-	if value.Kind == ValConst && value.Const != nil {
-		if n, ok := constant.Int64Val(value.Const); ok {
-			return n == verdictAborted || n == verdictDrop || n == verdictPass || n == verdictTx
+// validMapRedirectFallbackIR reports whether id is a constant XDP fallback verdict.
+func validMapRedirectFallbackIR(fn *FunctionIR, id ValueID) bool {
+	return mir.EvalValue(fn, id, false, func(v *ValueIR, rec func(ValueID) bool) bool {
+		if v.Kind == ValConst && v.Const != nil {
+			if n, ok := constant.Int64Val(v.Const); ok {
+				return n == verdictAborted || n == verdictDrop || n == verdictPass || n == verdictTx
+			}
+			if n, ok := constant.Uint64Val(v.Const); ok {
+				return n == uint64(verdictAborted) || n == uint64(verdictDrop) || n == uint64(verdictPass) || n == uint64(verdictTx)
+			}
+			return false
 		}
-		if n, ok := constant.Uint64Val(value.Const); ok {
-			return n == uint64(verdictAborted) || n == uint64(verdictDrop) || n == uint64(verdictPass) || n == uint64(verdictTx)
+		if v.Def == nil {
+			return false
 		}
-		return false
-	}
-	if value.Def == nil {
-		return false
-	}
-	switch value.Def.Operation {
-	case IROpChangeType, IROpConvert, IROpMultiConvert:
-		return len(value.Def.Args) == 1 && validMapRedirectFallbackValueMemoIR(function, value.Def.Args[0], visiting, memo)
-	case IROpPhi:
-		if len(value.Def.Args) == 0 {
+		switch v.Def.Operation {
+		case IROpChangeType, IROpConvert, IROpMultiConvert:
+			return len(v.Def.Args) == 1 && rec(v.Def.Args[0])
+		case IROpPhi:
+			for _, c := range v.Def.Args {
+				if !rec(c) {
+					if cv := fn.Value(c); cv != nil && cv.Kind != ValConst && cv.Def == nil {
+						continue
+					}
+					return false
+				}
+			}
+			return true
+		default:
 			return true
 		}
-		for _, candidate := range value.Def.Args {
-			if !validMapRedirectFallbackValueMemoIR(function, candidate, visiting, memo) {
-				// A dynamic branch is not enough evidence to reject a
-				// fallback; the helper accepts a runtime XDP action.
-				candidateValue := function.Value(candidate)
-				if candidateValue != nil && candidateValue.Kind != ValConst && candidateValue.Def == nil {
-					continue
-				}
-				return false
-			}
-		}
-		return true
-	default:
-		// A non-constant fallback is legal Go and can be a valid runtime XDP
-		// action. Its value is still checked by the kernel helper contract.
-		return true
-	}
+	})
 }
 
 // taskStorageKeyIR extracts the key operand from a task-storage access.
@@ -1141,60 +1096,31 @@ func taskStorageKeyIR(instruction *InstructionIR) ValueID {
 	return NoValue
 }
 
-// staticallyNilResourceKeyIR identifies a key known to be nil through the
-// type-only conversions generated for Go map expressions.
-func staticallyNilResourceKeyIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if seen == nil {
-		seen = make(map[ValueID]bool)
-	}
-	return staticallyNilResourceKeyMemoIR(function, id, seen, make(map[ValueID]bool))
-}
-
-func staticallyNilResourceKeyMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached
-	}
-	if visiting[id] {
-		return false
-	}
-	visiting[id] = true
-	res := computeStaticallyNilResourceKeyIR(function, id, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeStaticallyNilResourceKeyIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	value := function.Value(id)
-	if value == nil {
-		return false
-	}
-	if value.Kind == ValConst {
-		return value.IsNil()
-	}
-	if value.Def != nil {
-		switch value.Def.Operation {
+// staticallyNilResourceKeyIR identifies a key known to be nil through type-only conversions.
+func staticallyNilResourceKeyIR(fn *FunctionIR, id ValueID, _ map[ValueID]bool) bool {
+	return mir.EvalValue(fn, id, false, func(v *ValueIR, rec func(ValueID) bool) bool {
+		if v.Kind == ValConst {
+			return v.IsNil()
+		}
+		if v.Def == nil {
+			return false
+		}
+		switch v.Def.Operation {
 		case IROpChangeType, IROpConvert, IROpMultiConvert:
-			return len(value.Def.Args) == 1 && staticallyNilResourceKeyMemoIR(function, value.Def.Args[0], visiting, memo)
+			return len(v.Def.Args) == 1 && rec(v.Def.Args[0])
 		case IROpPhi:
-			if len(value.Def.Args) == 0 {
+			if len(v.Def.Args) == 0 {
 				return false
 			}
-			for _, candidate := range value.Def.Args {
-				if !staticallyNilResourceKeyMemoIR(function, candidate, visiting, memo) {
+			for _, c := range v.Def.Args {
+				if !rec(c) {
 					return false
 				}
 			}
 			return true
 		}
-	}
-	return false
+		return false
+	})
 }
 
 func isNilProgramArrayGuardValueIR(function *FunctionIR, id ValueID) bool {
@@ -2123,57 +2049,29 @@ func isMapPointerValueGlobal(global *GlobalIR, path string) bool {
 	return isPtr
 }
 
-func isLocalStackValuePointerIR(fn *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if fn == nil || id == NoValue {
-		return false
-	}
-	if seen == nil {
-		seen = make(map[ValueID]bool)
-	}
-	return isLocalStackValuePointerMemoIR(fn, id, seen, make(map[ValueID]bool))
-}
-
-func isLocalStackValuePointerMemoIR(fn *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	if fn == nil || id == NoValue {
-		return false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached
-	}
-	if visiting[id] {
-		return false
-	}
-	visiting[id] = true
-	res := computeIsLocalStackValuePointerIR(fn, id, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeIsLocalStackValuePointerIR(fn *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	val := fn.Value(id)
-	if val == nil || val.Def == nil {
-		return false
-	}
-	inst := val.Def
-	switch inst.Operation {
-	case IROpAlloc:
-		return true
-	case IROpChangeType, IROpConvert, IROpMultiConvert:
-		return len(inst.Args) == 1 && isLocalStackValuePointerMemoIR(fn, inst.Args[0], visiting, memo)
-	case IROpPhi:
-		if len(inst.Args) == 0 {
+func isLocalStackValuePointerIR(fn *FunctionIR, id ValueID, _ map[ValueID]bool) bool {
+	return mir.EvalValue(fn, id, false, func(v *ValueIR, rec func(ValueID) bool) bool {
+		if v.Def == nil {
 			return false
 		}
-		for _, arg := range inst.Args {
-			if !isLocalStackValuePointerMemoIR(fn, arg, visiting, memo) {
+		switch v.Def.Operation {
+		case IROpAlloc:
+			return true
+		case IROpChangeType, IROpConvert, IROpMultiConvert:
+			return len(v.Def.Args) == 1 && rec(v.Def.Args[0])
+		case IROpPhi:
+			if len(v.Def.Args) == 0 {
 				return false
 			}
+			for _, arg := range v.Def.Args {
+				if !rec(arg) {
+					return false
+				}
+			}
+			return true
 		}
-		return true
-	default:
 		return false
-	}
+	})
 }
 
 func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*persistentResourcePlan, error) {
@@ -2223,13 +2121,11 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 				}
 			}
 		}
-		visiting := make(map[ValueID]bool)
-		memo := make(map[ValueID]*GlobalIR)
 		for _, value := range function.Values {
 			if value == nil || plan.IdentitiesIR[value] != nil {
 				continue
 			}
-			if global := resourceGlobalFromValueMemoIR(function, value.ID, visiting, memo); global != nil && isMapDescriptorIR(global, path) {
+			if global := resourceGlobalFromValueIR(function, value.ID, nil); global != nil && isMapDescriptorIR(global, path) {
 				plan.IdentitiesIR[value] = global
 			}
 		}
@@ -2834,60 +2730,30 @@ func (p *persistentPlanner) GlobalForValueIR(function *FunctionIR, id ValueID) *
 	return nil
 }
 
-func resourceGlobalFromValueIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) *GlobalIR {
-	if function == nil || id == NoValue {
-		return nil
-	}
-	if seen == nil {
-		seen = make(map[ValueID]bool)
-	}
-	return resourceGlobalFromValueMemoIR(function, id, seen, make(map[ValueID]*GlobalIR))
-}
-
-func resourceGlobalFromValueMemoIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*GlobalIR) *GlobalIR {
-	if function == nil || id == NoValue {
-		return nil
-	}
-	if global, ok := memo[id]; ok {
-		return global
-	}
-	if visiting[id] {
-		return nil
-	}
-	visiting[id] = true
-	res := computeResourceGlobalFromValueIR(function, id, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeResourceGlobalFromValueIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]*GlobalIR) *GlobalIR {
-	value := function.Value(id)
-	if value == nil {
-		return nil
-	}
-	if value.Global != nil {
-		return value.Global
-	}
-	if value.Def == nil {
-		return nil
-	}
-	instruction := value.Def
-	switch instruction.Operation {
-	case IROpChangeType, IROpConvert, IROpMultiConvert, IROpUnOp, IROpIndexAddr, IROpLookup, IROpMapUpdate, IROpExtract:
-		return resourceGlobalFromValueMemoIR(function, firstIRArg(instruction), visiting, memo)
-	case IROpPhi:
-		var identity *GlobalIR
-		for _, argument := range instruction.Args {
-			global := resourceGlobalFromValueMemoIR(function, argument, visiting, memo)
-			if global == nil || identity != nil && identity != global {
-				return nil
-			}
-			identity = global
+func resourceGlobalFromValueIR(fn *FunctionIR, id ValueID, _ map[ValueID]bool) *GlobalIR {
+	return mir.EvalValue(fn, id, (*GlobalIR)(nil), func(v *ValueIR, rec func(ValueID) *GlobalIR) *GlobalIR {
+		if v.Global != nil {
+			return v.Global
 		}
-		return identity
-	}
-	return nil
+		if v.Def == nil {
+			return nil
+		}
+		switch v.Def.Operation {
+		case IROpChangeType, IROpConvert, IROpMultiConvert, IROpUnOp, IROpIndexAddr, IROpLookup, IROpMapUpdate, IROpExtract:
+			return rec(firstIRArg(v.Def))
+		case IROpPhi:
+			var id *GlobalIR
+			for _, arg := range v.Def.Args {
+				g := rec(arg)
+				if g == nil || (id != nil && id != g) {
+					return nil
+				}
+				id = g
+			}
+			return id
+		}
+		return nil
+	})
 }
 
 func persistentMapPhiHasDistinctIdentitiesIR(function *FunctionIR, id ValueID, packagePath string) bool {
@@ -3816,10 +3682,12 @@ func IsMapDescriptorIR(global *GlobalIR, packagePath string) bool {
 func IsMapDescriptorObject(object *types.Var, pkg *sourcePackage, packagePath string) bool {
 	return isMapDescriptorObject(object, pkg, packagePath)
 }
-func IsProgramArrayType(t types.Type, packagePath string) bool { return isProgramArrayType(t, packagePath) }
-func IsNetInterfaceType(t types.Type) bool                     { return isNetInterfaceType(t) }
-func IsNetConnType(t types.Type) bool                          { return isNetConnType(t) }
-func MapParameterType(typ types.Type) bool                     { return mapParameterType(typ) }
+func IsProgramArrayType(t types.Type, packagePath string) bool {
+	return isProgramArrayType(t, packagePath)
+}
+func IsNetInterfaceType(t types.Type) bool { return isNetInterfaceType(t) }
+func IsNetConnType(t types.Type) bool      { return isNetConnType(t) }
+func MapParameterType(typ types.Type) bool { return mapParameterType(typ) }
 func IsNilableValueIR(function *FunctionIR, id ValueID) bool {
 	return isNilableValueIR(function, id)
 }
@@ -3845,3 +3713,66 @@ func AnnotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 	return annotateGlobalMapDescriptorsIR(module, sources, packagePath)
 }
 func FuseCanonicalLPMLoopsIR(module *ModuleIR, path string) { fuseCanonicalLPMLoopsIR(module, path) }
+
+// PopulateMapFacts populates dense MapGlobals and MapOps on plan.Facts when plan.Facts != nil.
+func PopulateMapFacts(plan *FunctionPlan, persistent *persistentResourcePlan, resources map[string]mapResource, pkgPath string) {
+	if plan == nil || plan.Facts == nil || plan.Function == nil {
+		return
+	}
+	fn := plan.Function
+	facts := plan.Facts
+	if maxID := int(fn.MaxValueID()) + 1; len(facts.MapGlobals) < maxID {
+		grown := make([]*GlobalIR, maxID)
+		copy(grown, facts.MapGlobals)
+		facts.MapGlobals = grown
+	}
+	if facts.MapOps == nil {
+		facts.MapOps = make(map[*InstructionIR]*mir.MapOpPlan)
+	}
+	for _, v := range fn.Values {
+		if v == nil || v.ID == NoValue {
+			continue
+		}
+		var g *GlobalIR
+		if persistent != nil {
+			g = PersistentGlobalForValueIR(persistent, fn, v.ID)
+		}
+		if g == nil {
+			g = resourceGlobalFromValueIR(fn, v.ID, nil)
+		}
+		if g != nil && isMapDescriptorIR(g, pkgPath) {
+			facts.MapGlobals[v.ID] = g
+		}
+	}
+	for _, blk := range fn.Blocks {
+		for _, inst := range blk.Instructions {
+			if inst == nil {
+				continue
+			}
+			var g *GlobalIR
+			if persistent != nil {
+				g = PersistentGlobalForInstructionIR(persistent, inst)
+			}
+			var contract mapOperationContract
+			if inst.Operation == IROpCall && inst.Call != nil {
+				if c, ok := resolveMapOperationIR(mapOperationFunctionIR(inst.Call), pkgPath); ok {
+					contract = c
+					if g == nil && len(inst.Call.Args) != 0 && int(inst.Call.Args[0]) < len(facts.MapGlobals) {
+						g = facts.MapGlobals[inst.Call.Args[0]]
+					}
+				}
+			}
+			if g == nil && contract.Op == mapOpNone {
+				continue
+			}
+			var resPtr *mapResource
+			if g != nil && resources != nil {
+				if r, ok := resources[g.Name]; ok {
+					resCopy := r
+					resPtr = &resCopy
+				}
+			}
+			facts.MapOps[inst] = &mir.MapOpPlan{Resource: resPtr, Contract: contract, Global: g}
+		}
+	}
+}
