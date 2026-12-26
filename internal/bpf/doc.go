@@ -14,7 +14,7 @@
 // record encoding, and software floating point, followed by verifier-safe
 // peephole superoptimization over emitted instruction blocks.
 //
-// Package boundary: internal/bpf consumes MIR, ISA, and object layout
-// definitions and must not import internal/loader, internal/check, go/ssa, or
-// go/packages (enforced by depguard).
+// Package boundary: internal/bpf lowers validated MIR using ISA, checker,
+// loader, and object layout definitions, and does not import go/ssa or
+// go/packages.
 package bpf

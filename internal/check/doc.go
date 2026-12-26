@@ -13,7 +13,6 @@
 // bounded concurrency primitives, static BPF map descriptors, and stack and
 // instruction budgets.
 //
-// Package boundary: internal/check operates purely on MIR and must not import
-// internal/loader, internal/bpf, go/ssa, or go/packages (enforced by
-// depguard).
+// Package boundary: internal/check operates on MIR and loader metadata and
+// does not import internal/bpf, go/ssa, or go/packages.
 package check

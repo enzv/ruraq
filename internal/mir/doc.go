@@ -13,6 +13,6 @@
 // helpers and kfuncs) with ownership and release metadata.
 //
 // Package boundary: internal/mir may depend on internal/diag, internal/isa,
-// and internal/obj, and must not import internal/loader, internal/check,
-// internal/bpf, go/ssa, or go/packages (enforced by depguard).
+// and internal/obj, and does not import internal/loader, internal/check,
+// internal/bpf, go/ssa, or go/packages.
 package mir

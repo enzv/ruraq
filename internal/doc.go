@@ -3,8 +3,8 @@
 
 // Package internal orchestrates the Ruraq Go-to-eBPF compilation pipeline.
 //
-// Compilation proceeds through four sequential stages separated by package
-// boundaries enforced via golangci-lint depguard rules. Frontend loading in
+// Compilation proceeds through four sequential stages separated by explicit
+// package boundaries. Frontend loading in
 // ruraq.dev/internal/loader loads and type-checks Go packages, parses
 // //ruraq:* and //go:embed directives, folds static initializers, discovers
 // reachable functions, and lowers go/ssa into MIR. Static verification in

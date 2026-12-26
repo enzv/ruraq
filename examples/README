@@ -45,7 +45,7 @@ Someone will copy it.
 No panic on errors. No unbounded maps. No leaked links on exit.
 Catch SIGINT and SIGTERM with signal.NotifyContext.
 Close resources in reverse order.
-Pass go vet, the ruraq vet analyzer, and .golangci.yml with zero noise.
+Pass go vet and the ruraq vet analyzer with zero noise.
 
 Getting an ELF past the verifier proves very little.
 It proves the kernel did not reject your bytecode.

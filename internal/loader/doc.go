@@ -15,7 +15,6 @@
 // adapters) are isolated inside this package so downstream verification and
 // code generation operate exclusively on MIR.
 //
-// Package boundary: internal/loader produces MIR for the orchestrator and must
-// not import sibling stages internal/check or internal/bpf (enforced by
-// depguard).
+// Package boundary: internal/loader produces MIR for downstream stages and
+// does not import internal/check or internal/bpf.
 package loader
