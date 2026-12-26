@@ -10,6 +10,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
 )
 
@@ -2062,61 +2064,34 @@ func semanticInterfaceValueHasRuntimeOperationIR(module *ModuleIR, function *Fun
 	return walk(boxed.ID) && found
 }
 
-func staticInterfaceAssertionUsesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if visiting == nil {
-		visiting = make(map[ValueID]bool)
-	}
-	return staticInterfaceAssertionUsesMemoIR(function, id, visiting, make(map[ValueID]bool))
-}
-
-func staticInterfaceAssertionUsesMemoIR(function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached
-	}
-	if visiting[id] {
-		return false
-	}
-	value := function.Value(id)
-	if value == nil || len(value.Users) == 0 {
-		memo[id] = false
-		return false
-	}
-	visiting[id] = true
-	res := computeStaticInterfaceAssertionUsesIR(function, value, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeStaticInterfaceAssertionUsesIR(function *FunctionIR, value *ValueIR, visiting, memo map[ValueID]bool) bool {
-	for _, user := range value.Users {
-		if user == nil {
+func staticInterfaceAssertionUsesIR(fn *FunctionIR, id ValueID, _ map[ValueID]bool) bool {
+	return mir.EvalValue(fn, id, false, func(v *ValueIR, rec func(ValueID) bool) bool {
+		if len(v.Users) == 0 {
 			return false
 		}
-		switch user.Operation {
-		case IROpTypeAssert:
-			if _, supported := planStaticTypeAssertIR(user); !supported {
+		for _, u := range v.Users {
+			if u == nil {
 				return false
 			}
-		case IROpPhi:
-			if !isInterfaceType(user.Type) || !staticInterfaceAssertionUsesMemoIR(function, user.ID, visiting, memo) {
+			switch u.Operation {
+			case IROpTypeAssert:
+				if _, ok := planStaticTypeAssertIR(u); !ok {
+					return false
+				}
+			case IROpPhi:
+				if !isInterfaceType(u.Type) || !rec(u.ID) {
+					return false
+				}
+			case IROpChangeInterface:
+				if !rec(u.ID) {
+					return false
+				}
+			default:
 				return false
 			}
-		case IROpChangeInterface:
-			if !staticInterfaceAssertionUsesMemoIR(function, user.ID, visiting, memo) {
-				return false
-			}
-		default:
-			return false
 		}
-	}
-	return true
+		return true
+	})
 }
 
 func semanticInterfaceConversionHasStaticRepresentationIR(module *ModuleIR, function *FunctionIR, conversion *InstructionIR) bool {
@@ -2152,82 +2127,49 @@ type interfaceTypesResult struct {
 	ok    bool
 }
 
-func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]types.Type, bool) {
-	if module == nil || function == nil || id == NoValue {
+func semanticStaticInterfaceConcreteTypesIR(module *ModuleIR, fn *FunctionIR, id ValueID, _ map[ValueID]bool) ([]types.Type, bool) {
+	if module == nil {
 		return nil, false
 	}
-	if visiting == nil {
-		visiting = make(map[ValueID]bool)
-	}
-	return semanticStaticInterfaceConcreteTypesMemoIR(module, function, id, visiting, make(map[ValueID]interfaceTypesResult))
-}
-
-func semanticStaticInterfaceConcreteTypesMemoIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]interfaceTypesResult) ([]types.Type, bool) {
-	if module == nil || function == nil || id == NoValue {
-		return nil, false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached.types, cached.ok
-	}
-	if visiting[id] {
-		return nil, false
-	}
-	value := function.Value(id)
-	if value == nil {
-		return nil, false
-	}
-	if concrete := module.InterfaceParamIR[value]; concrete != nil {
-		res := interfaceTypesResult{types: []types.Type{concrete}, ok: supportedInterfaceConcreteValue(concrete)}
-		memo[id] = res
-		return res.types, res.ok
-	}
-	if value.Kind != ValInstr || value.Def == nil {
-		memo[id] = interfaceTypesResult{}
-		return nil, false
-	}
-	visiting[id] = true
-	typs, ok := computeSemanticStaticInterfaceConcreteTypesIR(module, function, value, visiting, memo)
-	delete(visiting, id)
-	memo[id] = interfaceTypesResult{types: typs, ok: ok}
-	return typs, ok
-}
-
-func computeSemanticStaticInterfaceConcreteTypesIR(module *ModuleIR, function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]interfaceTypesResult) ([]types.Type, bool) {
-	switch instruction := value.Def; instruction.Operation {
-	case IROpMakeInterface:
-		if len(instruction.Args) != 1 {
-			return nil, false
+	r := mir.EvalValue(fn, id, interfaceTypesResult{}, func(v *ValueIR, rec func(ValueID) interfaceTypesResult) interfaceTypesResult {
+		if c := module.InterfaceParamIR[v]; c != nil {
+			return interfaceTypesResult{[]types.Type{c}, supportedInterfaceConcreteValue(c)}
 		}
-		concrete := function.Value(instruction.Args[0])
-		if concrete == nil || !supportedInterfaceConcreteValue(concrete.Type) {
-			return nil, false
+		if v.Kind != ValInstr || v.Def == nil {
+			return interfaceTypesResult{}
 		}
-		return []types.Type{concrete.Type}, true
-	case IROpPhi:
-		if !isInterfaceType(value.Type) || len(instruction.PhiEdges) == 0 {
-			return nil, false
-		}
-		var concreteTypes []types.Type
-		for _, edge := range instruction.PhiEdges {
-			typesForEdge, ok := semanticStaticInterfaceConcreteTypesMemoIR(module, function, edge.Value, visiting, memo)
-			if !ok {
-				return nil, false
-			}
-			for _, concrete := range typesForEdge {
-				if !containsIdenticalType(concreteTypes, concrete) {
-					concreteTypes = append(concreteTypes, concrete)
+		switch d := v.Def; d.Operation {
+		case IROpMakeInterface:
+			if len(d.Args) == 1 {
+				if c := fn.Value(d.Args[0]); c != nil && supportedInterfaceConcreteValue(c.Type) {
+					return interfaceTypesResult{[]types.Type{c.Type}, true}
 				}
 			}
+		case IROpPhi:
+			if !isInterfaceType(v.Type) || len(d.PhiEdges) == 0 {
+				return interfaceTypesResult{}
+			}
+			var out []types.Type
+			for _, e := range d.PhiEdges {
+				sub := rec(e.Value)
+				if !sub.ok {
+					return interfaceTypesResult{}
+				}
+				for _, c := range sub.types {
+					if !containsIdenticalType(out, c) {
+						out = append(out, c)
+					}
+				}
+			}
+			return interfaceTypesResult{out, len(out) != 0}
+		case IROpChangeInterface:
+			if len(d.Args) == 1 {
+				return rec(d.Args[0])
+			}
 		}
-		return concreteTypes, len(concreteTypes) != 0
-	case IROpChangeInterface:
-		if len(instruction.Args) != 1 {
-			return nil, false
-		}
-		return semanticStaticInterfaceConcreteTypesMemoIR(module, function, instruction.Args[0], visiting, memo)
-	default:
-		return nil, false
-	}
+		return interfaceTypesResult{}
+	})
+	return r.types, r.ok
 }
 
 type interfaceValuesResult struct {
@@ -2235,73 +2177,44 @@ type interfaceValuesResult struct {
 	ok     bool
 }
 
-func semanticStaticInterfaceConcreteValuesIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool) ([]*ValueIR, bool) {
-	if function == nil || id == NoValue {
-		return nil, false
-	}
-	if visiting == nil {
-		visiting = make(map[ValueID]bool)
-	}
-	return semanticStaticInterfaceConcreteValuesMemoIR(function, id, visiting, make(map[ValueID]interfaceValuesResult))
-}
-
-func semanticStaticInterfaceConcreteValuesMemoIR(function *FunctionIR, id ValueID, visiting map[ValueID]bool, memo map[ValueID]interfaceValuesResult) ([]*ValueIR, bool) {
-	if function == nil || id == NoValue {
-		return nil, false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached.values, cached.ok
-	}
-	if visiting[id] {
-		return nil, false
-	}
-	value := function.Value(id)
-	if value == nil || value.Def == nil {
-		memo[id] = interfaceValuesResult{}
-		return nil, false
-	}
-	visiting[id] = true
-	vals, ok := computeSemanticStaticInterfaceConcreteValuesIR(function, value, visiting, memo)
-	delete(visiting, id)
-	memo[id] = interfaceValuesResult{values: vals, ok: ok}
-	return vals, ok
-}
-
-func computeSemanticStaticInterfaceConcreteValuesIR(function *FunctionIR, value *ValueIR, visiting map[ValueID]bool, memo map[ValueID]interfaceValuesResult) ([]*ValueIR, bool) {
-	switch instruction := value.Def; instruction.Operation {
-	case IROpMakeInterface:
-		if len(instruction.Args) != 1 {
-			return nil, false
+func semanticStaticInterfaceConcreteValuesIR(fn *FunctionIR, id ValueID, _ map[ValueID]bool) ([]*ValueIR, bool) {
+	r := mir.EvalValue(fn, id, interfaceValuesResult{}, func(v *ValueIR, rec func(ValueID) interfaceValuesResult) interfaceValuesResult {
+		if v.Def == nil {
+			return interfaceValuesResult{}
 		}
-		concrete := function.Value(instruction.Args[0])
-		return []*ValueIR{concrete}, concrete != nil && supportedInterfaceConcreteValue(concrete.Type)
-	case IROpPhi:
-		if !isInterfaceType(value.Type) || len(instruction.PhiEdges) == 0 {
-			return nil, false
-		}
-		var concreteValues []*ValueIR
-		seen := make(map[ValueID]bool)
-		for _, edge := range instruction.PhiEdges {
-			values, ok := semanticStaticInterfaceConcreteValuesMemoIR(function, edge.Value, visiting, memo)
-			if !ok {
-				return nil, false
+		switch d := v.Def; d.Operation {
+		case IROpMakeInterface:
+			if len(d.Args) == 1 {
+				c := fn.Value(d.Args[0])
+				return interfaceValuesResult{[]*ValueIR{c}, c != nil && supportedInterfaceConcreteValue(c.Type)}
 			}
-			for _, concrete := range values {
-				if concrete != nil && !seen[concrete.ID] {
-					seen[concrete.ID] = true
-					concreteValues = append(concreteValues, concrete)
+		case IROpPhi:
+			if !isInterfaceType(v.Type) || len(d.PhiEdges) == 0 {
+				return interfaceValuesResult{}
+			}
+			var out []*ValueIR
+			seen := make(map[ValueID]bool)
+			for _, e := range d.PhiEdges {
+				sub := rec(e.Value)
+				if !sub.ok {
+					return interfaceValuesResult{}
+				}
+				for _, c := range sub.values {
+					if c != nil && !seen[c.ID] {
+						seen[c.ID] = true
+						out = append(out, c)
+					}
 				}
 			}
+			return interfaceValuesResult{out, len(out) != 0}
+		case IROpChangeInterface:
+			if len(d.Args) == 1 {
+				return rec(d.Args[0])
+			}
 		}
-		return concreteValues, len(concreteValues) != 0
-	case IROpChangeInterface:
-		if len(instruction.Args) != 1 {
-			return nil, false
-		}
-		return semanticStaticInterfaceConcreteValuesMemoIR(function, instruction.Args[0], visiting, memo)
-	default:
-		return nil, false
-	}
+		return interfaceValuesResult{}
+	})
+	return r.values, r.ok
 }
 
 func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions map[*FunctionIR]struct{}, channels *channelCompilation, goMaps goMapCompilation) bool {
@@ -2401,81 +2314,59 @@ type kernelPointerKindsResult struct {
 	other  bool
 }
 
-func semanticMixedKernelProjectionPhiIR(function *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, packagePath string) bool {
-	if function == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil ||
-		!taskProjection.Identifies(phi.Type, packagePath) && !isKernelTypeProjectionType(phi.Type, packagePath) {
+func semanticMixedKernelProjectionPhiIR(fn *FunctionIR, phi *InstructionIR, analysis *functionAnalysis, pkgPath string) bool {
+	if fn == nil || phi == nil || phi.Operation != IROpPhi || analysis == nil ||
+		(!taskProjection.Identifies(phi.Type, pkgPath) && !isKernelTypeProjectionType(phi.Type, pkgPath)) {
 		return false
 	}
 	var hasKernel, hasOther bool
-	visiting := make(map[ValueID]bool)
-	memo := make(map[ValueID]kernelPointerKindsResult)
-	for _, edge := range phi.PhiEdges {
-		value := function.Value(edge.Value)
-		kernel, other := semanticKernelPointerKindsMemoIR(function, value, phi, analysis, packagePath, visiting, memo)
-		hasKernel, hasOther = hasKernel || kernel, hasOther || other
+	for _, e := range phi.PhiEdges {
+		r := mir.EvalValue(fn, e.Value, kernelPointerKindsResult{}, func(v *ValueIR, rec func(ValueID) kernelPointerKindsResult) kernelPointerKindsResult {
+			if ptr, ok := analysis.PointerAtIR(v, phi); ok {
+				if ptr.Kind == pointerKernel && ptr.Kernel != nil {
+					return kernelPointerKindsResult{kernel: true}
+				}
+				if ptr.Kind != pointerUnknown {
+					return kernelPointerKindsResult{other: true}
+				}
+			}
+			if v.Kind == ValParam {
+				if proof, ok := analysis.KernelParametersIR[v]; ok && proof.Projection != nil {
+					return kernelPointerKindsResult{kernel: true}
+				}
+			}
+			if v.Def == nil {
+				return kernelPointerKindsResult{}
+			}
+			switch v.Def.Operation {
+			case IROpAlloc:
+				return kernelPointerKindsResult{other: true}
+			case IROpConvert, IROpChangeType:
+				if len(v.Def.Args) == 1 {
+					return rec(v.Def.Args[0])
+				}
+			case IROpCall:
+				if v.Def.Call != nil {
+					if op, ok := kernelOperationForExternal(v.Def.Call.ExternalFunction(), pkgPath); ok && op.Result != nil && op.Result.Identifies(v.Type, pkgPath) {
+						return kernelPointerKindsResult{kernel: true}
+					}
+				}
+			case IROpPhi:
+				var acc kernelPointerKindsResult
+				for _, pe := range v.Def.PhiEdges {
+					sub := rec(pe.Value)
+					acc.kernel, acc.other = acc.kernel || sub.kernel, acc.other || sub.other
+				}
+				return acc
+			}
+			return kernelPointerKindsResult{}
+		})
+		hasKernel, hasOther = hasKernel || r.kernel, hasOther || r.other
 		if hasKernel && hasOther {
 			return true
 		}
 	}
 	return false
-}
-
-func semanticKernelPointerKindsMemoIR(function *FunctionIR, value *ValueIR, at *InstructionIR, analysis *functionAnalysis, packagePath string, visiting map[ValueID]bool, memo map[ValueID]kernelPointerKindsResult) (kernel, other bool) {
-	if function == nil || value == nil || at == nil || analysis == nil {
-		return false, false
-	}
-	if cached, ok := memo[value.ID]; ok {
-		return cached.kernel, cached.other
-	}
-	if visiting[value.ID] {
-		return false, false
-	}
-	visiting[value.ID] = true
-	k, o := computeSemanticKernelPointerKindsIR(function, value, at, analysis, packagePath, visiting, memo)
-	delete(visiting, value.ID)
-	memo[value.ID] = kernelPointerKindsResult{kernel: k, other: o}
-	return k, o
-}
-
-func computeSemanticKernelPointerKindsIR(function *FunctionIR, value *ValueIR, at *InstructionIR, analysis *functionAnalysis, packagePath string, visiting map[ValueID]bool, memo map[ValueID]kernelPointerKindsResult) (kernel, other bool) {
-	if pointer, ok := analysis.PointerAtIR(value, at); ok {
-		if pointer.Kind == pointerKernel && pointer.Kernel != nil {
-			return true, false
-		}
-		if pointer.Kind != pointerUnknown {
-			return false, true
-		}
-	}
-	if value.Kind == ValParam {
-		if proof, ok := analysis.KernelParametersIR[value]; ok && proof.Projection != nil {
-			return true, false
-		}
-	}
-	if value.Def == nil {
-		return false, false
-	}
-	switch value.Def.Operation {
-	case IROpAlloc:
-		return false, true
-	case IROpConvert, IROpChangeType:
-		if len(value.Def.Args) == 1 {
-			return semanticKernelPointerKindsMemoIR(function, function.Value(value.Def.Args[0]), at, analysis, packagePath, visiting, memo)
-		}
-	case IROpCall:
-		if value.Def.Call != nil {
-			if operation, ok := kernelOperationForExternal(value.Def.Call.ExternalFunction(), packagePath); ok &&
-				operation.Result != nil && operation.Result.Identifies(value.Type, packagePath) {
-				return true, false
-			}
-		}
-	case IROpPhi:
-		for _, edge := range value.Def.PhiEdges {
-			k, o := semanticKernelPointerKindsMemoIR(function, function.Value(edge.Value), at, analysis, packagePath, visiting, memo)
-			kernel, other = kernel || k, other || o
-		}
-		return kernel, other
-	}
-	return false, false
 }
 
 func programArrayElementUsesValidIR(function *FunctionIR, elementID ValueID, packagePath string) bool {
@@ -3033,10 +2924,10 @@ func validateFiniteStaticCallTargetsIR(module *ModuleIR, function *FunctionIR, i
 			return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(target)))
 		}
 		if target.PkgPath == "iter" && (target.Name == "Pull" || target.Name == "Pull2" ||
-		strings.HasPrefix(target.Name, "Pull[") || strings.HasPrefix(target.Name, "Pull2[")) {
-		return semanticError(fset, instruction.Position, rejectRuntime, "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)")
-	}
-	if isUnsupportedGenericCallIR(target) {
+			strings.HasPrefix(target.Name, "Pull[") || strings.HasPrefix(target.Name, "Pull2[")) {
+			return semanticError(fset, instruction.Position, rejectRuntime, "pull iterators require Go runtime stack-switching coroutines (use for-range over iter.Seq)")
+		}
+		if isUnsupportedGenericCallIR(target) {
 			return semanticError(fset, instruction.Position, rejectImplementation, fmt.Sprintf("generic function calls such as %s are not supported", qualifiedFunctionIR(target)))
 		}
 		if err := validateIRCallArguments(module, function, instruction, target, edge.Arguments, analysis); err != nil {
@@ -3308,80 +3199,59 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 	return dynamicSliceProofIR{}, false
 }
 
-func semanticInterfaceValueHasResolvedCallTargetsIR(module *ModuleIR, function *FunctionIR, boxed *InstructionIR) bool {
-	if module == nil || function == nil || boxed == nil || boxed.Operation != IROpMakeInterface || boxed.ID == NoValue || len(boxed.Args) != 1 {
+func semanticInterfaceValueHasResolvedCallTargetsIR(module *ModuleIR, fn *FunctionIR, boxed *InstructionIR) bool {
+	if module == nil || fn == nil || boxed == nil || boxed.Operation != IROpMakeInterface || boxed.ID == NoValue || len(boxed.Args) != 1 {
 		return false
 	}
-	concrete := function.Value(boxed.Args[0])
-	if concrete == nil || !supportedInterfaceConcreteValue(concrete.Type) {
+	c := fn.Value(boxed.Args[0])
+	if c == nil || !supportedInterfaceConcreteValue(c.Type) {
 		return false
 	}
-	return semanticResolvedInterfaceUsesMemoIR(module, function, boxed.ID, make(map[ValueID]bool), make(map[ValueID]bool))
-}
-
-func semanticResolvedInterfaceUsesMemoIR(module *ModuleIR, function *FunctionIR, id ValueID, visiting, memo map[ValueID]bool) bool {
-	if module == nil || function == nil || id == NoValue {
-		return false
-	}
-	if cached, ok := memo[id]; ok {
-		return cached
-	}
-	if visiting[id] {
-		return false
-	}
-	value := function.Value(id)
-	if value == nil || len(value.Users) == 0 {
-		memo[id] = false
-		return false
-	}
-	visiting[id] = true
-	res := computeSemanticResolvedInterfaceUsesIR(module, function, id, value, visiting, memo)
-	delete(visiting, id)
-	memo[id] = res
-	return res
-}
-
-func computeSemanticResolvedInterfaceUsesIR(module *ModuleIR, function *FunctionIR, id ValueID, value *ValueIR, visiting, memo map[ValueID]bool) bool {
-	for _, user := range value.Users {
-		if user == nil {
+	return mir.EvalValue(fn, boxed.ID, false, func(v *ValueIR, rec func(ValueID) bool) bool {
+		if len(v.Users) == 0 {
 			return false
 		}
-		switch user.Operation {
-		case IROpPhi:
-			found := false
-			for _, edge := range user.PhiEdges {
-				found = found || edge.Value == id
-			}
-			if !found || !isInterfaceType(user.Type) || !semanticResolvedInterfaceUsesMemoIR(module, function, user.ID, visiting, memo) {
+		for _, u := range v.Users {
+			if u == nil {
 				return false
 			}
-		case IROpChangeInterface:
-			if !semanticResolvedInterfaceUsesMemoIR(module, function, user.ID, visiting, memo) {
-				return false
-			}
-		case IROpCall:
-			call := user.Call
-			if call == nil || !call.IsInvoke || call.Value != id || len(call.StaticTargets) == 0 || len(call.ExternalTargets) != 0 {
-				return false
-			}
-			seen := make(map[*FunctionIR]bool, len(call.StaticTargets))
-			for _, edge := range module.CallEdges {
-				if edge == nil || edge.CallSite != user || edge.Kind != CallInterface {
-					continue
+			switch u.Operation {
+			case IROpPhi:
+				found := false
+				for _, e := range u.PhiEdges {
+					found = found || e.Value == v.ID
 				}
-				if edge.External || edge.Callee == nil || seen[edge.Callee] || !slices.Contains(call.StaticTargets, edge.Callee) {
+				if !found || !isInterfaceType(u.Type) || !rec(u.ID) {
 					return false
 				}
-				seen[edge.Callee] = true
-			}
-			if len(seen) != len(call.StaticTargets) {
+			case IROpChangeInterface:
+				if !rec(u.ID) {
+					return false
+				}
+			case IROpCall:
+				call := u.Call
+				if call == nil || !call.IsInvoke || call.Value != v.ID || len(call.StaticTargets) == 0 || len(call.ExternalTargets) != 0 {
+					return false
+				}
+				seen := make(map[*FunctionIR]bool, len(call.StaticTargets))
+				for _, edge := range module.CallEdges {
+					if edge == nil || edge.CallSite != u || edge.Kind != CallInterface {
+						continue
+					}
+					if edge.External || edge.Callee == nil || seen[edge.Callee] || !slices.Contains(call.StaticTargets, edge.Callee) {
+						return false
+					}
+					seen[edge.Callee] = true
+				}
+				if len(seen) != len(call.StaticTargets) {
+					return false
+				}
+			default:
 				return false
 			}
-		default:
-			return false
 		}
-	}
-	return true
+		return true
+	})
 }
 
 func attachSpecificMethodViolationIR(callee objectCallee, contract programContract, packagePath string) string {
@@ -3675,122 +3545,85 @@ type reachingVerdictsResult struct {
 	ok       bool
 }
 
-func reachingVerdictsIR(function *FunctionIR, id ValueID, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool) (map[int64]bool, bool) {
-	if function == nil || id == NoValue {
+func reachingVerdictsIR(fn *FunctionIR, id ValueID, rangeAtReturn func(ValueID) integerRange, pkgPath string, _ map[ValueID]bool) (map[int64]bool, bool) {
+	if fn == nil || id == NoValue {
 		return nil, true
 	}
-	if visiting == nil {
-		visiting = make(map[ValueID]bool)
-	}
-	return reachingVerdictsMemoIR(function, id, rangeAtReturn, packagePath, visiting, make(map[ValueID]reachingVerdictsResult))
-}
-
-func reachingVerdictsMemoIR(function *FunctionIR, id ValueID, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool, memo map[ValueID]reachingVerdictsResult) (map[int64]bool, bool) {
-	if function == nil || id == NoValue {
-		return nil, true
-	}
-	if cached, ok := memo[id]; ok {
-		return cached.verdicts, cached.ok
-	}
-	if visiting[id] {
-		return nil, true
-	}
-	val := function.Value(id)
-	if val == nil {
-		return nil, false
-	}
-	if val.Kind == ValConst && val.Const != nil {
-		if v, ok := constant.Int64Val(val.Const); ok {
-			res := map[int64]bool{v: true}
-			memo[id] = reachingVerdictsResult{verdicts: res, ok: true}
-			return res, true
+	r := mir.EvalValue(fn, id, reachingVerdictsResult{ok: true}, func(val *ValueIR, rec func(ValueID) reachingVerdictsResult) reachingVerdictsResult {
+		if val.Kind == ValConst && val.Const != nil {
+			if v, ok := constant.Int64Val(val.Const); ok {
+				return reachingVerdictsResult{map[int64]bool{v: true}, true}
+			}
+			return reachingVerdictsResult{}
 		}
-		memo[id] = reachingVerdictsResult{}
-		return nil, false
-	}
-	if val.Def == nil {
-		memo[id] = reachingVerdictsResult{}
-		return nil, false
-	}
-	visiting[id] = true
-	verdicts, ok := computeReachingVerdictsIR(function, id, val, rangeAtReturn, packagePath, visiting, memo)
-	delete(visiting, id)
-	memo[id] = reachingVerdictsResult{verdicts: verdicts, ok: ok}
-	return verdicts, ok
-}
-
-func computeReachingVerdictsIR(function *FunctionIR, id ValueID, val *ValueIR, rangeAtReturn func(ValueID) integerRange, packagePath string, visiting map[ValueID]bool, memo map[ValueID]reachingVerdictsResult) (map[int64]bool, bool) {
-	switch val.Def.Operation {
-	case IROpPhi:
-		out := make(map[int64]bool)
-		for _, edge := range val.Def.PhiEdges {
-			sub, ok := reachingVerdictsMemoIR(function, edge.Value, rangeAtReturn, packagePath, visiting, memo)
-			if !ok {
-				return nil, false
-			}
-			for v := range sub {
-				out[v] = true
-			}
+		if val.Def == nil {
+			return reachingVerdictsResult{}
 		}
-		return out, len(out) > 0
-	case IROpCall:
-		if val.Def.Call != nil {
-			ext := val.Def.Call.ExternalFunction()
-			if semanticTCContextRedirectIR(val.Def.Call, packagePath) || isXDPContextRedirect(ext, packagePath) {
-				return map[int64]bool{verdictRedirect: true, verdictDrop: true}, true
-			}
-			if isSKContextRedirect(ext, packagePath) {
-				return map[int64]bool{verdictPass: true, verdictDrop: true}, true
-			}
-			if op, ok := resolveMapOperationIR(ext, packagePath); ok && op.Op == mapOpRedirect {
-				out := map[int64]bool{verdictRedirect: true}
-				if len(val.Def.Call.Args) >= 3 {
-					sub, subOK := reachingVerdictsMemoIR(function, val.Def.Call.Args[2], rangeAtReturn, packagePath, visiting, memo)
-					if !subOK {
-						return nil, false
-					}
-					for v := range sub {
-						out[v] = true
-					}
+		switch val.Def.Operation {
+		case IROpPhi:
+			out := make(map[int64]bool)
+			for _, e := range val.Def.PhiEdges {
+				sub := rec(e.Value)
+				if !sub.ok {
+					return reachingVerdictsResult{}
 				}
-				return out, true
+				maps.Copy(out, sub.verdicts)
 			}
-			if val.Def.Call.StaticCallee != nil {
-				callee := val.Def.Call.StaticCallee
-				out := make(map[int64]bool)
-				for _, blk := range callee.Blocks {
-					for _, inst := range blk.Instructions {
-						if inst.Operation == IROpReturn && len(inst.Args) == 1 {
-							sub, ok := reachingVerdictsIR(callee, inst.Args[0], nil, packagePath, make(map[ValueID]bool))
-							if !ok {
-								return nil, false
-							}
-							for v := range sub {
-								out[v] = true
+			return reachingVerdictsResult{out, len(out) > 0}
+		case IROpCall:
+			if call := val.Def.Call; call != nil {
+				ext := call.ExternalFunction()
+				if semanticTCContextRedirectIR(call, pkgPath) || isXDPContextRedirect(ext, pkgPath) {
+					return reachingVerdictsResult{map[int64]bool{verdictRedirect: true, verdictDrop: true}, true}
+				}
+				if isSKContextRedirect(ext, pkgPath) {
+					return reachingVerdictsResult{map[int64]bool{verdictPass: true, verdictDrop: true}, true}
+				}
+				if op, ok := resolveMapOperationIR(ext, pkgPath); ok && op.Op == mapOpRedirect {
+					out := map[int64]bool{verdictRedirect: true}
+					if len(call.Args) >= 3 {
+						sub := rec(call.Args[2])
+						if !sub.ok {
+							return reachingVerdictsResult{}
+						}
+						maps.Copy(out, sub.verdicts)
+					}
+					return reachingVerdictsResult{out, true}
+				}
+				if callee := call.StaticCallee; callee != nil {
+					out := make(map[int64]bool)
+					for _, blk := range callee.Blocks {
+						for _, inst := range blk.Instructions {
+							if inst.Operation == IROpReturn && len(inst.Args) == 1 {
+								sub, ok := reachingVerdictsIR(callee, inst.Args[0], nil, pkgPath, nil)
+								if !ok {
+									return reachingVerdictsResult{}
+								}
+								maps.Copy(out, sub)
 							}
 						}
 					}
-				}
-				if len(out) > 0 {
-					return out, true
+					if len(out) > 0 {
+						return reachingVerdictsResult{out, true}
+					}
 				}
 			}
 		}
-	}
-	if rangeAtReturn != nil {
-		bounds := rangeAtReturn(id)
-		if bounds.Min != nil && bounds.Max != nil && bounds.Min.IsInt64() && bounds.Max.IsInt64() {
-			lo, hi := bounds.Min.Int64(), bounds.Max.Int64()
-			if lo >= 0 && hi <= verdictAborted {
-				out := make(map[int64]bool, hi-lo+1)
-				for v := lo; v <= hi; v++ {
-					out[v] = true
+		if rangeAtReturn != nil {
+			b := rangeAtReturn(val.ID)
+			if b.Min != nil && b.Max != nil && b.Min.IsInt64() && b.Max.IsInt64() {
+				if lo, hi := b.Min.Int64(), b.Max.Int64(); lo >= 0 && hi <= verdictAborted {
+					out := make(map[int64]bool, hi-lo+1)
+					for v := lo; v <= hi; v++ {
+						out[v] = true
+					}
+					return reachingVerdictsResult{out, true}
 				}
-				return out, true
 			}
 		}
-	}
-	return nil, false
+		return reachingVerdictsResult{}
+	})
+	return r.verdicts, r.ok
 }
 
 func flowKeysSetBeforeIR(returned *InstructionIR, blocks []*BlockIR, packagePath string) bool {
@@ -4248,6 +4081,11 @@ func rejectMutableGlobalIR(instruction *InstructionIR, fset *token.FileSet, rura
 		if _, supported := globalLayouts[0].Address(global); supported {
 			return nil
 		}
+		if img := globalLayouts[0].Image; img != nil {
+			if _, ok := img.LookupFrozen(global); ok {
+				return nil
+			}
+		}
 	}
 	return semanticError(fset, instruction.Position, rejectRuntime, fmt.Sprintf("ordinary package variable %s depends on package initialization and is not supported; use a constant", global.Name))
 }
@@ -4575,8 +4413,8 @@ func ResolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool
 	return resolveSemanticOperationIR(function)
 }
 func SyncMutexOperationIR(call *CallCommonIR) (string, bool) { return syncMutexOperationIR(call) }
-func IsSyncMutexType(typ types.Type) bool                   { return isSyncMutexType(typ) }
-func HasSemanticReferrersIR(value *ValueIR) bool            { return hasSemanticReferrersIR(value) }
+func IsSyncMutexType(typ types.Type) bool                    { return isSyncMutexType(typ) }
+func HasSemanticReferrersIR(value *ValueIR) bool             { return hasSemanticReferrersIR(value) }
 func IsContextAllocationIR(instruction *InstructionIR, packagePath string) bool {
 	return isContextAllocationIR(instruction, packagePath)
 }
@@ -4619,4 +4457,858 @@ func ReachableBlocksIR(function *FunctionIR) []*BlockIR { return reachableBlocks
 // contract that ordinary SSA lowering cannot provide.
 type semanticOperation struct {
 	reason string
+}
+
+// Interprocedural memory and control-flow effect analysis (folded from effects.go).
+
+// EffectKind identifies a single side-effect category tracked by static analysis.
+type EffectKind uint32
+
+// EffectNone represents the absence of any tracked side effect.
+const EffectNone EffectKind = 0
+
+const (
+	EffectRead EffectKind = 1 << iota
+	EffectWrite
+	EffectMayPanic
+	EffectAtomic
+	EffectHelperCall
+	EffectKfuncCall
+	EffectMapOp
+	EffectChannelOp
+	EffectLockOp
+	EffectMayBlock
+	EffectMayGo
+	EffectEscapesValues
+	EffectUnknown
+)
+
+// EffectMask is a bitmask of EffectKind flags.
+type EffectMask uint32
+
+// Has reports whether kind is present in the mask.
+func (m EffectMask) Has(kind EffectKind) bool {
+	return kind != EffectNone && m&EffectMask(kind) == EffectMask(kind)
+}
+
+// Add sets kind in the mask and reports whether the mask changed.
+func (m *EffectMask) Add(kind EffectKind) bool {
+	next := *m | EffectMask(kind)
+	if next == *m {
+		return false
+	}
+	*m = next
+	return true
+}
+
+// Union returns the bitwise union of two effect masks.
+func (m EffectMask) Union(other EffectMask) EffectMask { return m | other }
+
+// Summary is a conservative, MIR-backed summary of memory and control effects for one function.
+type Summary struct {
+	Reads         map[mir.MemoryRegion]struct{}
+	Writes        map[mir.MemoryRegion]struct{}
+	ReadAccesses  map[mir.MemoryAccess]struct{}
+	WriteAccesses map[mir.MemoryAccess]struct{}
+	MayPanic      bool
+	HasAtomic     bool
+	HasHelperCall bool
+	HasKfuncCall  bool
+	HasMapOp      bool
+	HasChannelOp  bool
+	HasLockOp     bool
+	EscapesValues bool
+	MayBlock      bool
+	MayGo         bool
+	Unknown       bool
+}
+
+// NewSummary returns a Summary with initialized memory effect sets.
+func NewSummary() Summary {
+	return Summary{
+		Reads:         make(map[mir.MemoryRegion]struct{}),
+		Writes:        make(map[mir.MemoryRegion]struct{}),
+		ReadAccesses:  make(map[mir.MemoryAccess]struct{}),
+		WriteAccesses: make(map[mir.MemoryAccess]struct{}),
+	}
+}
+
+// Clone returns a deep copy of s.
+func (s Summary) Clone() Summary {
+	cp := s
+	cp.Reads, cp.Writes = maps.Clone(s.Reads), maps.Clone(s.Writes)
+	cp.ReadAccesses, cp.WriteAccesses = maps.Clone(s.ReadAccesses), maps.Clone(s.WriteAccesses)
+	return cp
+}
+
+// Mask returns the compact EffectMask representation of s.
+func (s Summary) Mask() EffectMask {
+	var m EffectMask
+	for _, f := range []struct {
+		on   bool
+		kind EffectKind
+	}{
+		{len(s.Reads) > 0 || len(s.ReadAccesses) > 0, EffectRead},
+		{len(s.Writes) > 0 || len(s.WriteAccesses) > 0, EffectWrite},
+		{s.MayPanic, EffectMayPanic}, {s.HasAtomic, EffectAtomic},
+		{s.HasHelperCall, EffectHelperCall}, {s.HasKfuncCall, EffectKfuncCall},
+		{s.HasMapOp, EffectMapOp}, {s.HasChannelOp, EffectChannelOp},
+		{s.HasLockOp, EffectLockOp}, {s.MayBlock, EffectMayBlock},
+		{s.MayGo, EffectMayGo}, {s.EscapesValues, EffectEscapesValues},
+		{s.Unknown, EffectUnknown},
+	} {
+		if f.on {
+			m.Add(f.kind)
+		}
+	}
+	return m
+}
+
+func addEffectSet[T comparable](dst *map[T]struct{}, v T) bool {
+	if _, ok := (*dst)[v]; ok {
+		return false
+	}
+	if *dst == nil {
+		*dst = make(map[T]struct{})
+	}
+	(*dst)[v] = struct{}{}
+	return true
+}
+
+func mergeEffectSet[T comparable](dst *map[T]struct{}, src map[T]struct{}) bool {
+	changed := false
+	for k := range src {
+		if addEffectSet(dst, k) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// AddRead records a read of region and reports whether s changed.
+func (s *Summary) AddRead(r mir.MemoryRegion) bool { return addEffectSet(&s.Reads, r) }
+
+// AddWrite records a write to region and reports whether s changed.
+func (s *Summary) AddWrite(r mir.MemoryRegion) bool { return addEffectSet(&s.Writes, r) }
+
+// AddReadAccess records a ranged read access and reports whether s changed.
+func (s *Summary) AddReadAccess(a mir.MemoryAccess) bool { return addEffectSet(&s.ReadAccesses, a) }
+
+// AddWriteAccess records a ranged write access and reports whether s changed.
+func (s *Summary) AddWriteAccess(a mir.MemoryAccess) bool { return addEffectSet(&s.WriteAccesses, a) }
+
+// Merge joins other into s monotonically and reports whether s changed.
+func (s *Summary) Merge(other Summary) bool {
+	changed := mergeEffectSet(&s.Reads, other.Reads)
+	changed = mergeEffectSet(&s.Writes, other.Writes) || changed
+	changed = mergeEffectSet(&s.ReadAccesses, other.ReadAccesses) || changed
+	changed = mergeEffectSet(&s.WriteAccesses, other.WriteAccesses) || changed
+	for _, b := range []struct {
+		dst *bool
+		src bool
+	}{
+		{&s.MayPanic, other.MayPanic}, {&s.HasAtomic, other.HasAtomic},
+		{&s.HasHelperCall, other.HasHelperCall}, {&s.HasKfuncCall, other.HasKfuncCall},
+		{&s.HasMapOp, other.HasMapOp}, {&s.HasChannelOp, other.HasChannelOp},
+		{&s.HasLockOp, other.HasLockOp}, {&s.EscapesValues, other.EscapesValues},
+		{&s.MayBlock, other.MayBlock}, {&s.MayGo, other.MayGo}, {&s.Unknown, other.Unknown},
+	} {
+		if b.src && !*b.dst {
+			*b.dst = true
+			changed = true
+		}
+	}
+	return changed
+}
+
+// EffectHooks supplies package-specific external call classifiers used by interprocedural effect analysis.
+type EffectHooks struct {
+	AtomicEffect        func(obj *types.Func) (reads, writes, ok bool)
+	MapEffect           func(callee *mir.ExternalFunc, packagePath string) (reads, writes, ok bool)
+	KernelCallEffect    func(callee *mir.ExternalFunc, packagePath string) (writesPacket, ok bool)
+	IsKnownExternalPure func(callee *mir.ExternalFunc) bool
+}
+
+type effectBuilder struct {
+	module   *mir.Module
+	function *mir.Func
+	resolver mir.RegionResolver
+	hooks    EffectHooks
+}
+
+// ComputeEffectSummaries computes direct memory effects and closes them over the statically known call graph.
+func ComputeEffectSummaries(module *mir.Module, hooks EffectHooks) (map[*mir.Func]mir.EffectSummary, error) {
+	if module == nil {
+		return nil, diag.Errorf("ruraq: cannot compute effects for a nil IR module")
+	}
+	direct := make(map[*mir.Func]mir.EffectSummary, len(module.Functions))
+	for _, fn := range module.Functions {
+		b := effectBuilder{module: module, function: fn, resolver: mir.RegionResolver{Module: module}, hooks: hooks}
+		if fn.Source != nil {
+			b.resolver.Sizes = fn.Source.TypesSizes
+		}
+		summary := NewEffectSummary()
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if err := b.addInstructionEffects(&summary, inst); err != nil {
+					return nil, err
+				}
+			}
+		}
+		direct[fn] = summary
+	}
+	summaries := make(map[*mir.Func]mir.EffectSummary, len(module.Functions))
+	for fn, s := range direct {
+		summaries[fn] = CloneEffectSummary(s)
+	}
+	for pass := 0; pass <= len(module.Functions); pass++ {
+		changed := false
+		for _, fn := range module.Functions {
+			next := CloneEffectSummary(direct[fn])
+			b := effectBuilder{module: module, function: fn, resolver: mir.RegionResolver{Module: module}, hooks: hooks}
+			if fn.Source != nil {
+				b.resolver.Sizes = fn.Source.TypesSizes
+			}
+			for _, edge := range fn.Calls {
+				if edge.Callee == nil {
+					if !knownCallEdgeEffect(module, edge, hooks) {
+						next.Unknown = true
+					}
+					continue
+				}
+				if err := b.substituteCallEffects(&next, edge, summaries[edge.Callee]); err != nil {
+					return nil, err
+				}
+			}
+			if !EqualEffectSummary(summaries[fn], next) {
+				summaries[fn] = next
+				changed = true
+			}
+		}
+		if !changed {
+			result := make(map[*mir.Func]mir.EffectSummary, len(summaries))
+			for fn, s := range summaries {
+				fn.Effects = CloneEffectSummary(s)
+				appendEffectSummaryProofs(module, fn, s)
+				result[fn] = CloneEffectSummary(s)
+			}
+			return result, nil
+		}
+	}
+	return nil, diag.Errorf("ruraq: interprocedural effect analysis did not converge")
+}
+
+func appendEffectSummaryProofs(module *mir.Module, fn *mir.Func, summary mir.EffectSummary) {
+	for _, ef := range []struct {
+		mode     mir.MemoryAccessMode
+		accesses map[mir.MemoryAccess]struct{}
+	}{
+		{mir.MemoryRead, summary.ReadAccesses},
+		{mir.MemoryWrite, summary.WriteAccesses},
+	} {
+		mn := accessModeName(ef.mode)
+		for _, access := range sortedMemoryAccesses(ef.accesses) {
+			origin := mir.MemoryRegionOwnerValue(access.Region)
+			base := mir.ProofWitness{
+				Function: fn.QualifiedName(), Position: fn.Pos, Origin: origin,
+				AccessMode: ef.mode, MemoryAccess: access, HasMemoryAccess: true, Target: "BPF verifier memory model",
+			}
+			p1 := base
+			p1.Rule = mir.ProofMemoryRegion
+			p1.Subject = fmt.Sprintf("interprocedural %v through region %d", mn, access.Region.Kind)
+			p1.Reason = fmt.Sprintf("closed effect summary preserves region identity owned by %s", mir.MemoryRegionOwnerName(access.Region))
+			mir.AppendUniqueMemoryProof(module, p1)
+			p2 := base
+			p2.Rule = mir.ProofMemoryRange
+			p2.Subject = fmt.Sprintf("interprocedural %v interval", mn)
+			p2.Reason = mir.MemoryRangeWitnessReason(access.Range)
+			mir.AppendUniqueMemoryProof(module, p2)
+		}
+	}
+	if summary.Unknown {
+		mir.AppendUniqueMemoryProof(module, mir.ProofWitness{
+			Rule: mir.ProofMemoryUnknown, Function: fn.QualifiedName(), Position: fn.Pos,
+			Subject: "unknown interprocedural memory effect",
+			Reason:  "an unresolved call or alias remains conservative and invalidates potentially affected facts",
+			Target:  "BPF verifier memory model",
+		})
+	}
+}
+
+func accessModeName(mode mir.MemoryAccessMode) string {
+	if mode == mir.MemoryWrite {
+		return "write"
+	}
+	return "read"
+}
+
+// NewEffectSummary returns an initialized mir.EffectSummary.
+func NewEffectSummary() mir.EffectSummary {
+	return mir.EffectSummary{
+		ReadRegions: make(map[mir.MemoryRegion]struct{}), WriteRegions: make(map[mir.MemoryRegion]struct{}),
+		ReadParameters: make(map[int]struct{}), WriteParameters: make(map[int]struct{}),
+		ReadCaptures: make(map[int]struct{}), WriteCaptures: make(map[int]struct{}),
+		ReadAccesses: make(map[mir.MemoryAccess]struct{}), WriteAccesses: make(map[mir.MemoryAccess]struct{}),
+	}
+}
+
+// AddCallEffects records the direct effects of call into summary.
+func AddCallEffects(module *mir.Module, fn *mir.Func, resolver mir.RegionResolver, summary *mir.EffectSummary, call *mir.CallCommon, hooks EffectHooks) error {
+	return (effectBuilder{module: module, function: fn, resolver: resolver, hooks: hooks}).addCallEffects(summary, call)
+}
+
+// CloneEffectSummary returns a deep copy of summary.
+func CloneEffectSummary(s mir.EffectSummary) mir.EffectSummary {
+	c := NewEffectSummary()
+	maps.Copy(c.ReadRegions, s.ReadRegions)
+	maps.Copy(c.WriteRegions, s.WriteRegions)
+	maps.Copy(c.ReadParameters, s.ReadParameters)
+	maps.Copy(c.WriteParameters, s.WriteParameters)
+	maps.Copy(c.ReadCaptures, s.ReadCaptures)
+	maps.Copy(c.WriteCaptures, s.WriteCaptures)
+	maps.Copy(c.ReadAccesses, s.ReadAccesses)
+	maps.Copy(c.WriteAccesses, s.WriteAccesses)
+	c.EscapesValues, c.MayBlock, c.MayGo, c.MayPanic, c.Unknown = s.EscapesValues, s.MayBlock, s.MayGo, s.MayPanic, s.Unknown
+	return c
+}
+
+func (b effectBuilder) addInstructionEffects(s *mir.EffectSummary, inst *mir.Inst) error {
+	for _, ref := range inst.Reads {
+		addMemoryEffect(s, ref, false)
+	}
+	for _, ref := range inst.Writes {
+		addMemoryEffect(s, ref, true)
+	}
+	switch inst.Operation {
+	case mir.OpCall:
+		if plan, ok := b.module.BoundedRecursionIR[inst]; ok && len(plan.Results) != 0 {
+			return nil
+		}
+		return b.addCallEffects(s, inst.Call)
+	case mir.OpGo:
+		s.MayGo = true
+	case mir.OpSend:
+		s.MayBlock = true
+	case mir.OpSelect:
+		if inst.Select != nil && inst.Select.Blocking {
+			s.MayBlock = true
+		}
+	case mir.OpPanic:
+		s.MayPanic = true
+	case mir.OpUnOp:
+		if inst.Token == token.ARROW {
+			s.MayBlock = true
+		}
+	case mir.OpBinOp:
+		if inst.Token == token.QUO || inst.Token == token.REM {
+			s.MayPanic = true
+		}
+	case mir.OpIndex, mir.OpIndexAddr, mir.OpField, mir.OpFieldAddr:
+		s.MayPanic = true
+	case mir.OpTypeAssert:
+		if !inst.CommaOk {
+			s.MayPanic = true
+		}
+	case mir.OpReturn:
+		for _, id := range inst.Args {
+			if r := b.function.Value(id); r != nil && valueMayCarryReference(r.Type) && b.referenceEscapes(r) {
+				s.EscapesValues = true
+			}
+		}
+	case mir.OpStore:
+		if len(inst.Args) >= 2 {
+			val, addr := b.function.Value(inst.Args[1]), b.function.Value(inst.Args[0])
+			if val != nil && addr != nil && valueMayCarryReference(val.Type) && b.valueMayEscapeThrough(addr) {
+				s.EscapesValues = true
+			}
+		}
+	}
+	return nil
+}
+
+func (b effectBuilder) addCallEffects(s *mir.EffectSummary, call *mir.CallCommon) error {
+	if call == nil {
+		return nil
+	}
+	if call.Builtin != "" {
+		switch call.Builtin {
+		case "copy":
+			if len(call.Args) == 2 {
+				addMemoryEffect(s, b.resolver.Reference(b.function, call.Args[0]), true)
+				addMemoryEffect(s, b.resolver.Reference(b.function, call.Args[1]), false)
+			}
+		case "clear", "delete", "close":
+			if len(call.Args) != 0 {
+				addMemoryEffect(s, b.resolver.Reference(b.function, call.Args[0]), true)
+			}
+		case "append":
+			for i, arg := range call.Args {
+				addMemoryEffect(s, b.resolver.Reference(b.function, arg), i == 0)
+			}
+		case "panic":
+			s.MayPanic = true
+		}
+		return nil
+	}
+	if call.StaticExt == nil {
+		for i, ext := range call.ExternalTargets {
+			var res mir.CallResolution
+			if i < len(call.TargetResolutions) {
+				res = call.TargetResolutions[i]
+			}
+			b.addExternalCallEffects(s, call, ext, res)
+		}
+		return nil
+	}
+	b.addExternalCallEffects(s, call, call.StaticExt, call.StaticResolution)
+	return nil
+}
+
+func (b effectBuilder) addExternalCallEffects(s *mir.EffectSummary, call *mir.CallCommon, callee *mir.ExternalFunc, res mir.CallResolution) {
+	if callee == nil || res.Contract == mir.ExactContractEnvTelemetry ||
+		(res.Contract == mir.ExactContractUnsafe && isUnsafeSliceDataExternal(callee)) {
+		return
+	}
+	if res.Contract == mir.ExactContractSemanticOp && b.hooks.AtomicEffect != nil {
+		if reads, writes, ok := b.hooks.AtomicEffect(callee.Object); ok && len(call.Args) != 0 {
+			ref := b.resolver.Reference(b.function, call.Args[0])
+			if reads {
+				addMemoryEffect(s, ref, false)
+			}
+			if writes {
+				addMemoryEffect(s, ref, true)
+			}
+			return
+		}
+	}
+	if res.Contract == mir.ExactContractCompilerIntrinsic {
+		if b.hooks.MapEffect != nil {
+			if reads, writes, ok := b.hooks.MapEffect(callee, b.module.SourcePackagePath); ok {
+				if len(call.Args) != 0 {
+					ref := b.resolver.Reference(b.function, call.Args[0])
+					if writes {
+						addMemoryEffect(s, ref, true)
+					}
+					if reads {
+						addMemoryEffect(s, ref, false)
+					}
+				}
+				return
+			}
+		}
+		if b.hooks.KernelCallEffect != nil {
+			if writesPkt, reg := b.hooks.KernelCallEffect(callee, b.module.SourcePackagePath); reg && writesPkt {
+				s.WriteRegions[mir.MemoryRegion{Kind: mir.RegionPacket}] = struct{}{}
+				return
+			}
+		}
+		if spec, ok := mir.LookupOpSpec(callee.PkgPath + "." + callee.Name); ok && spec.Flags&mir.InvalidatesPkt != 0 {
+			s.WriteRegions[mir.MemoryRegion{Kind: mir.RegionPacket}] = struct{}{}
+		}
+	}
+}
+
+func (b effectBuilder) substituteCallEffects(dst *mir.EffectSummary, edge *mir.CallEdge, src mir.EffectSummary) error {
+	mergeRegionEffects(dst, src)
+	addCallAccessEffects(dst, edge, src, b.resolver)
+	for _, group := range []struct {
+		indices  map[int]struct{}
+		accesses map[mir.MemoryAccess]struct{}
+		kind     mir.RegionKind
+		vals     []mir.ValueID
+		write    bool
+	}{
+		{src.ReadParameters, src.ReadAccesses, mir.RegionBorrowed, edge.Arguments, false},
+		{src.WriteParameters, src.WriteAccesses, mir.RegionBorrowed, edge.Arguments, true},
+		{src.ReadCaptures, src.ReadAccesses, mir.RegionCaptured, edge.Captures, false},
+		{src.WriteCaptures, src.WriteAccesses, mir.RegionCaptured, edge.Captures, true},
+	} {
+		for idx := range group.indices {
+			if hasParameterAccess(group.accesses, group.kind, idx) {
+				continue
+			}
+			if idx >= len(group.vals) {
+				dst.Unknown = true
+				continue
+			}
+			addMemoryEffect(dst, b.resolver.Reference(b.function, group.vals[idx]), group.write)
+		}
+	}
+	return nil
+}
+
+func hasParameterAccess(accesses map[mir.MemoryAccess]struct{}, kind mir.RegionKind, index int) bool {
+	for a := range accesses {
+		if a.Region.Kind == kind && ((kind == mir.RegionBorrowed && a.Region.ParameterIndex == index) || (kind == mir.RegionCaptured && a.Region.CaptureIndex == index)) {
+			return true
+		}
+	}
+	return false
+}
+
+func addMemoryEffect(s *mir.EffectSummary, ref mir.MemoryRef, write bool) {
+	if ref.Unknown || len(ref.Regions) == 0 {
+		s.Unknown = true
+		return
+	}
+	for _, region := range ref.Regions {
+		access := mir.MemoryAccess{Region: region, Range: ref.Range}
+		if write {
+			s.WriteAccesses[access] = struct{}{}
+		} else {
+			s.ReadAccesses[access] = struct{}{}
+		}
+		switch region.Kind {
+		case mir.RegionBorrowed:
+			if write {
+				s.WriteParameters[region.ParameterIndex] = struct{}{}
+			} else {
+				s.ReadParameters[region.ParameterIndex] = struct{}{}
+			}
+		case mir.RegionCaptured:
+			if write {
+				s.WriteCaptures[region.CaptureIndex] = struct{}{}
+			} else {
+				s.ReadCaptures[region.CaptureIndex] = struct{}{}
+			}
+		case mir.RegionUnknown:
+			s.Unknown = true
+		default:
+			if write {
+				s.WriteRegions[region] = struct{}{}
+			} else {
+				s.ReadRegions[region] = struct{}{}
+			}
+		}
+	}
+}
+
+func mergeRegionEffects(dst *mir.EffectSummary, src mir.EffectSummary) {
+	maps.Copy(dst.ReadRegions, src.ReadRegions)
+	maps.Copy(dst.WriteRegions, src.WriteRegions)
+	maps.Copy(dst.ReadParameters, src.ReadParameters)
+	maps.Copy(dst.WriteParameters, src.WriteParameters)
+	maps.Copy(dst.ReadCaptures, src.ReadCaptures)
+	maps.Copy(dst.WriteCaptures, src.WriteCaptures)
+	dst.EscapesValues = dst.EscapesValues || src.EscapesValues
+	dst.MayBlock = dst.MayBlock || src.MayBlock
+	dst.MayGo = dst.MayGo || src.MayGo
+	dst.MayPanic = dst.MayPanic || src.MayPanic
+	dst.Unknown = dst.Unknown || src.Unknown
+}
+
+func addCallAccessEffects(dst *mir.EffectSummary, edge *mir.CallEdge, src mir.EffectSummary, resolver mir.RegionResolver) {
+	for _, a := range sortedMemoryAccesses(src.ReadAccesses) {
+		addCallAccessEffect(dst, edge, a, false, resolver)
+	}
+	for _, a := range sortedMemoryAccesses(src.WriteAccesses) {
+		addCallAccessEffect(dst, edge, a, true, resolver)
+	}
+}
+
+func addCallAccessEffect(dst *mir.EffectSummary, edge *mir.CallEdge, access mir.MemoryAccess, write bool, resolver mir.RegionResolver) {
+	var val *mir.Value
+	switch access.Region.Kind {
+	case mir.RegionBorrowed:
+		if access.Region.ParameterIndex < 0 || access.Region.ParameterIndex >= len(edge.Arguments) {
+			dst.Unknown = true
+			return
+		}
+		val = edge.Caller.Value(edge.Arguments[access.Region.ParameterIndex])
+	case mir.RegionCaptured:
+		if access.Region.CaptureIndex < 0 || access.Region.CaptureIndex >= len(edge.Captures) {
+			dst.Unknown = true
+			return
+		}
+		val = edge.Caller.Value(edge.Captures[access.Region.CaptureIndex])
+	case mir.RegionStack, mir.RegionScratchpad, mir.RegionSliceBacking, mir.RegionLocalMap:
+		return
+	default:
+		if write {
+			dst.WriteAccesses[access] = struct{}{}
+		} else {
+			dst.ReadAccesses[access] = struct{}{}
+		}
+		appendCallAccessProofs(resolver.Module, edge, mir.MemoryRegionOwnerValue(access.Region), access, write)
+		return
+	}
+	if val == nil {
+		dst.Unknown = true
+		return
+	}
+	ref := resolver.Reference(edge.Caller, val.ID)
+	if ref.Unknown || len(ref.Regions) == 0 {
+		dst.Unknown = true
+		mode := memoryAccessMode(write)
+		mir.AppendUniqueMemoryProof(resolver.Module, mir.ProofWitness{
+			Rule: mir.ProofMemoryUnknown, Function: edge.Caller.QualifiedName(), Position: edge.Position,
+			Subject: fmt.Sprintf("call to %s has unknown %s effect", edge.TargetName, accessModeName(mode)),
+			Reason:  "argument region substitution failed; consumers must invalidate potentially aliased memory",
+			Origin:  val, AccessMode: mode, Target: "BPF verifier memory model",
+		})
+		return
+	}
+	rng := composeMemoryRanges(ref.Range, access.Range)
+	for _, region := range ref.Regions {
+		mapped := mir.MemoryAccess{Region: region, Range: rng}
+		if write {
+			dst.WriteAccesses[mapped] = struct{}{}
+		} else {
+			dst.ReadAccesses[mapped] = struct{}{}
+		}
+		appendCallAccessProofs(resolver.Module, edge, val, mapped, write)
+	}
+}
+
+func appendCallAccessProofs(module *mir.Module, edge *mir.CallEdge, origin *mir.Value, access mir.MemoryAccess, write bool) {
+	if module == nil || edge == nil || edge.Caller == nil {
+		return
+	}
+	mode := memoryAccessMode(write)
+	mn := accessModeName(mode)
+	target := edge.TargetName
+	if target == "" && edge.Callee != nil {
+		target = edge.Callee.QualifiedName()
+	}
+	base := mir.ProofWitness{
+		Function: edge.Caller.QualifiedName(), Position: edge.Position, Origin: origin,
+		AccessMode: mode, MemoryAccess: access, HasMemoryAccess: true, Target: "BPF verifier memory model",
+	}
+	p1 := base
+	p1.Rule = mir.ProofMemoryRegion
+	p1.Subject = fmt.Sprintf("call to %s substitutes %s region %d", target, mn, access.Region.Kind)
+	p1.Reason = fmt.Sprintf("callee effect is mapped to region owned by %s at this call site", mir.MemoryRegionOwnerName(access.Region))
+	mir.AppendUniqueMemoryProof(module, p1)
+	p2 := base
+	p2.Rule = mir.ProofMemoryRange
+	p2.Subject = fmt.Sprintf("call to %s substitutes %s byte range", target, mn)
+	p2.Reason = mir.MemoryRangeWitnessReason(access.Range)
+	mir.AppendUniqueMemoryProof(module, p2)
+}
+
+func memoryAccessMode(write bool) mir.MemoryAccessMode {
+	if write {
+		return mir.MemoryWrite
+	}
+	return mir.MemoryRead
+}
+
+func sortedMemoryAccesses(accesses map[mir.MemoryAccess]struct{}) []mir.MemoryAccess {
+	out := make([]mir.MemoryAccess, 0, len(accesses))
+	for a := range accesses {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return memoryAccessLess(out[i], out[j]) })
+	return out
+}
+
+func memoryAccessLess(l, r mir.MemoryAccess) bool {
+	lr, rr := l.Region, r.Region
+	if lr.Kind != rr.Kind {
+		return lr.Kind < rr.Kind
+	}
+	lf, rf := "", ""
+	if lr.Function != nil {
+		lf = lr.Function.QualifiedName()
+	}
+	if rr.Function != nil {
+		rf = rr.Function.QualifiedName()
+	}
+	if lf != rf {
+		return lf < rf
+	}
+	if lr.ParameterIndex != rr.ParameterIndex {
+		return lr.ParameterIndex < rr.ParameterIndex
+	}
+	if lr.CaptureIndex != rr.CaptureIndex {
+		return lr.CaptureIndex < rr.CaptureIndex
+	}
+	if lp, rp := memoryRegionOwnerPosition(lr), memoryRegionOwnerPosition(rr); lp != rp {
+		return lp < rp
+	}
+	if ln, rn := mir.MemoryRegionOwnerName(lr), mir.MemoryRegionOwnerName(rr); ln != rn {
+		return ln < rn
+	}
+	if lv, rv := memoryRegionOwnerString(lr), memoryRegionOwnerString(rr); lv != rv {
+		return lv < rv
+	}
+	la, ra := l.Range, r.Range
+	if la.OffsetKnown != ra.OffsetKnown {
+		return la.OffsetKnown
+	}
+	if la.Offset != ra.Offset {
+		return la.Offset < ra.Offset
+	}
+	if la.SizeKnown != ra.SizeKnown {
+		return la.SizeKnown
+	}
+	if la.Size != ra.Size {
+		return la.Size < ra.Size
+	}
+	return !la.ToEnd && ra.ToEnd
+}
+
+func memoryRegionOwnerPosition(region mir.MemoryRegion) token.Pos {
+	if region.FunctionIR != nil && region.OwnerID != mir.NoValue {
+		if v := region.FunctionIR.Value(region.OwnerID); v != nil {
+			return v.Pos
+		}
+	}
+	if owner, ok := region.Owner.(interface{ Pos() token.Pos }); ok {
+		return owner.Pos()
+	}
+	return token.NoPos
+}
+
+func memoryRegionOwnerString(region mir.MemoryRegion) string {
+	if region.FunctionIR != nil && region.OwnerID != mir.NoValue {
+		if v := region.FunctionIR.Value(region.OwnerID); v != nil {
+			return v.String()
+		}
+	}
+	if owner, ok := region.Owner.(interface{ String() string }); ok {
+		return owner.String()
+	}
+	if region.Owner == nil {
+		return ""
+	}
+	return fmt.Sprintf("%T", region.Owner)
+}
+
+func composeMemoryRanges(base, nested mir.MemoryAccessRange) mir.MemoryAccessRange {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if !base.OffsetKnown || !nested.OffsetKnown || nested.Offset < 0 || base.Offset < 0 || nested.Offset > maxInt64-base.Offset {
+		return mir.MemoryAccessRange{}
+	}
+	if base.SizeKnown {
+		if base.Size < 0 || nested.Offset > base.Size {
+			return mir.MemoryAccessRange{}
+		}
+		if rem := base.Size - nested.Offset; nested.SizeKnown && (nested.Size < 0 || nested.Size > rem) {
+			return mir.MemoryAccessRange{}
+		}
+	}
+	c := nested
+	c.Offset += base.Offset
+	if base.SizeKnown && (nested.ToEnd || !nested.SizeKnown) {
+		if rem := base.Size - nested.Offset; rem < 0 {
+			return mir.MemoryAccessRange{}
+		} else {
+			c.Size, c.SizeKnown, c.ToEnd = rem, true, false
+		}
+	}
+	return c
+}
+
+// EqualEffectSummary reports whether two interprocedural effect summaries are identical.
+func EqualEffectSummary(l, r mir.EffectSummary) bool {
+	return l.EscapesValues == r.EscapesValues && l.MayBlock == r.MayBlock && l.MayGo == r.MayGo &&
+		l.MayPanic == r.MayPanic && l.Unknown == r.Unknown &&
+		maps.Equal(l.ReadRegions, r.ReadRegions) && maps.Equal(l.WriteRegions, r.WriteRegions) &&
+		maps.Equal(l.ReadParameters, r.ReadParameters) && maps.Equal(l.WriteParameters, r.WriteParameters) &&
+		maps.Equal(l.ReadCaptures, r.ReadCaptures) && maps.Equal(l.WriteCaptures, r.WriteCaptures) &&
+		maps.Equal(l.ReadAccesses, r.ReadAccesses) && maps.Equal(l.WriteAccesses, r.WriteAccesses)
+}
+
+func knownCallEdgeEffect(module *mir.Module, edge *mir.CallEdge, hooks EffectHooks) bool {
+	if edge == nil || edge.TargetName == "" || edge.CallSite == nil || edge.CallSite.Call == nil {
+		return true
+	}
+	common := edge.CallSite.Call
+	if common.Builtin != "" || common.StaticResolution.Contract == mir.ExactContractEnvTelemetry {
+		return true
+	}
+	fn := common.StaticExt
+	if fn == nil {
+		return false
+	}
+	if mir.IsEnvTelemetrySignature(fn.PkgPath, fn.Signature) || isSupportedTimeCallIR(fn) {
+		return true
+	}
+	if hooks.IsKnownExternalPure != nil && hooks.IsKnownExternalPure(fn) {
+		return true
+	}
+	if hooks.MapEffect != nil {
+		if _, _, ok := hooks.MapEffect(fn, module.SourcePackagePath); ok {
+			return true
+		}
+	}
+	if hooks.KernelCallEffect != nil {
+		if _, ok := hooks.KernelCallEffect(fn, module.SourcePackagePath); ok {
+			return true
+		}
+	}
+	if spec, ok := mir.LookupOpSpec(fn.PkgPath + "." + fn.Name); ok && spec.Flags&mir.Pure != 0 {
+		return true
+	}
+	return fn.PkgPath == module.SourcePackagePath && fn.Object != nil && fn.Object.Pkg() != nil && fn.Object.Pkg().Path() == module.SourcePackagePath
+}
+
+func isUnsafeSliceDataExternal(fn *mir.ExternalFunc) bool {
+	return fn != nil && fn.PkgPath == "unsafe" && fn.Name == "SliceData" && fn.Signature != nil &&
+		fn.Signature.Recv() == nil && fn.Signature.Params().Len() == 1 && fn.Signature.Results().Len() == 1
+}
+
+func isSupportedTimeCallIR(fn *mir.ExternalFunc) bool {
+	if fn == nil || fn.PkgPath != "time" || fn.Object == nil || fn.Object.Pkg() == nil || fn.Object.Pkg().Path() != "time" {
+		return false
+	}
+	switch fn.Object.Name() {
+	case "Now", "Since", "Sub", "Add", "Before", "After", "Equal", "Nanoseconds", "Microseconds", "Milliseconds", "Seconds":
+		return true
+	}
+	return false
+}
+
+func (b effectBuilder) referenceEscapes(val *mir.Value) bool {
+	if val == nil {
+		return false
+	}
+	ref := b.resolver.Reference(b.function, val.ID)
+	for _, r := range ref.Regions {
+		if r.Kind == mir.RegionStack || r.Kind == mir.RegionScratchpad || r.Kind == mir.RegionSliceBacking || r.Kind == mir.RegionLocalMap || r.Kind == mir.RegionChannel {
+			return true
+		}
+	}
+	return ref.Unknown && valueMayCarryReference(val.Type)
+}
+
+func (b effectBuilder) valueMayEscapeThrough(addr *mir.Value) bool {
+	if addr == nil {
+		return false
+	}
+	ref := b.resolver.Reference(b.function, addr.ID)
+	for _, r := range ref.Regions {
+		if r.Kind == mir.RegionGlobal || r.Kind == mir.RegionMapValue || r.Kind == mir.RegionBorrowed {
+			return true
+		}
+	}
+	return ref.Unknown
+}
+
+func isErrorType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	errObj := types.Universe.Lookup("error")
+	return errObj != nil && types.Identical(types.Unalias(typ), errObj.Type())
+}
+
+func valueMayCarryReference(typ types.Type) bool {
+	if typ == nil || isErrorType(typ) {
+		return false
+	}
+	switch u := types.Unalias(typ).Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Interface, *types.Signature:
+		return true
+	case *types.Array:
+		return valueMayCarryReference(u.Elem())
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if valueMayCarryReference(u.Field(i).Type()) {
+				return true
+			}
+		}
+	}
+	return false
 }
