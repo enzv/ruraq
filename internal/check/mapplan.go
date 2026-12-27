@@ -4684,7 +4684,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 		rt := recv.Type()
 		switch function.Name {
 		case "FuncArg":
-			return (isContextType(rt, packagePath, "Tracing") || isContextType(rt, packagePath, "RawTracepoint")) && np == 1 && nr == 2
+			return isContextType(rt, packagePath, "Tracing") && np == 1 && nr == 2
 		case "FuncRet":
 			return isContextType(rt, packagePath, "Tracing") && np == 0 && nr == 2
 		case "IsReturn", "SessionCookie":
@@ -4703,7 +4703,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "SockAddr") && np == 1 && nr == 1
 		case "ReadUser":
 			return isContextType(rt, packagePath, "Task") && np == 2 && nr == 1
-		case "UnderCgroup", "Signal", "Schedule":
+		case "UnderCgroup", "Signal", "SignalGroup", "Schedule":
 			return isContextType(rt, packagePath, "Task") && np == 1 && nr == 1
 		case "Threads", "VMAs":
 			return isContextType(rt, packagePath, "Task") && np == 0 && nr == 1
@@ -4723,7 +4723,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 					return false
 				}
 			}
-			return named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "Arena" && np == 1 && nr == 1
+			return named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "Arena" && np == 2 && nr == 1
 		}
 		return false
 	}

@@ -1029,7 +1029,10 @@ func AsyncTaskSignal(_ *ruraq.Syscall) error {
 	if task == nil {
 		return nil
 	}
-	if err := task.Signal(0); err != nil {
+	if err := task.Signal(syscall.Signal(0)); err != nil {
+		return syscall.EIO
+	}
+	if err := task.SignalGroup(syscall.Signal(0)); err != nil {
 		return syscall.EIO
 	}
 	return nil

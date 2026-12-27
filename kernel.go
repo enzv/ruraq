@@ -6,6 +6,8 @@ package ruraq
 import (
 	"io"
 	"iter"
+	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -110,9 +112,16 @@ func (t *Task) Schedule(fn func(*Task)) error {
 	panic(errIntrinsic)
 }
 
-// Signal sends POSIX signal sig to task t via bpf_send_signal_task.
-// It panics when called as an ordinary Go method.
-func (t *Task) Signal(sig uint32) error {
+// Signal sends POSIX signal sig to the individual task t (PIDTYPE_PID) via
+// bpf_send_signal_task. It panics when called as an ordinary Go method.
+func (t *Task) Signal(sig syscall.Signal) error {
+	panic(errIntrinsic)
+}
+
+// SignalGroup sends POSIX signal sig to the thread group of task t
+// (PIDTYPE_TGID) via bpf_send_signal_task. It panics when called as an
+// ordinary Go method.
+func (t *Task) SignalGroup(sig syscall.Signal) error {
 	panic(errIntrinsic)
 }
 
@@ -255,9 +264,11 @@ func (Arena) Free[T any](object *T) {
 	panic(errIntrinsic)
 }
 
-// Reserve pre-reserves pages in the arena address space via
-// bpf_arena_reserve_pages. It panics when called as an ordinary Go method.
-func (Arena) Reserve(pages uint32) error {
+// Reserve blocks a range of pages starting at addr in the arena address space
+// via bpf_arena_reserve_pages so the arena allocator does not hand them out.
+// Passing nil reserves pages from the arena base. It panics when called as an
+// ordinary Go method.
+func (Arena) Reserve(addr unsafe.Pointer, pages uint32) error {
 	panic(errIntrinsic)
 }
 

@@ -5761,7 +5761,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 		rt := recv.Type()
 		switch function.Name {
 		case "FuncArg":
-			return (isContextType(rt, packagePath, "Tracing") || isContextType(rt, packagePath, "RawTracepoint")) && np == 1 && nr == 2
+			return isContextType(rt, packagePath, "Tracing") && np == 1 && nr == 2
 		case "FuncRet":
 			return isContextType(rt, packagePath, "Tracing") && np == 0 && nr == 2
 		case "IsReturn", "SessionCookie":
@@ -5780,7 +5780,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "SockAddr") && np == 1 && nr == 1
 		case "ReadUser":
 			return isContextType(rt, packagePath, "Task") && np == 2 && nr == 1
-		case "UnderCgroup", "Signal", "Schedule":
+		case "UnderCgroup", "Signal", "SignalGroup", "Schedule":
 			return isContextType(rt, packagePath, "Task") && np == 1 && nr == 1
 		case "Threads", "VMAs":
 			return isContextType(rt, packagePath, "Task") && np == 0 && nr == 1
@@ -5789,7 +5789,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 		case "Acquire", "Close":
 			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
 		case "Reserve":
-			return isArenaReceiverType(rt, packagePath) && np == 1 && nr == 1
+			return isArenaReceiverType(rt, packagePath) && np == 2 && nr == 1
 		}
 		return false
 	}
@@ -5893,19 +5893,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		valOff, errOff, ok := b.tupleSlotsForIR(call)
 		if !ok {
 			return true, FormatError("FuncArg tuple storage was not allocated")
-		}
-		if b.contract.Kind == ebpf.RawTracepoint || b.contract.Kind == ebpf.RawTracepointWritable {
-			index, ok := constantInt64IR(b.irFunction, argAt(0))
-			if !ok || index < 0 || index >= 6 {
-				return true, FormatError("RawTracepoint.FuncArg requires a constant index in [0, 5]")
-			}
-			b.emit(
-				asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-				asm.LoadMem(asm.R0, asm.R1, int16(index*8), asm.DWord),
-				asm.StoreMem(asm.R10, valOff, asm.R0, asm.DWord),
-				asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
-			)
-			return true, nil
 		}
 		b.zeroMemory(valOff, 8)
 		if err := b.loadIR(argAt(0), asm.R2); err != nil {
@@ -6170,15 +6157,19 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		b.mark(doneLabel)
 		return true, b.storeIR(call.ID, asm.R0)
 
-	case "Signal":
+	case "Signal", "SignalGroup":
 		if err := b.loadIR(recvID(), asm.R1); err != nil {
 			return true, err
 		}
 		if err := b.loadIR(argAt(0), asm.R2); err != nil {
 			return true, err
 		}
+		pidType := int32(0) // PIDTYPE_PID
+		if fn.Name == "SignalGroup" {
+			pidType = 1 // PIDTYPE_TGID
+		}
 		b.emit(
-			asm.Mov.Imm(asm.R3, 0),
+			asm.Mov.Imm(asm.R3, pidType),
 			asm.Mov.Imm(asm.R4, 0),
 			kfuncCall("bpf_send_signal_task"),
 		)
@@ -6263,12 +6254,14 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		if arenaName == "" {
 			return true, FormatError("Arena.Reserve requires a declared package-level Arena")
 		}
-		if err := b.loadIR(argAt(0), asm.R3); err != nil {
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(argAt(1), asm.R3); err != nil {
 			return true, err
 		}
 		b.emit(
 			asm.LoadMapPtr(asm.R1, 0).WithReference(arenaName),
-			asm.Mov.Imm(asm.R2, 0),
 			kfuncCall("bpf_arena_reserve_pages"),
 		)
 		return true, b.emitErrnoAsErrorResult(call.ID, "arena_reserve")

@@ -400,7 +400,7 @@ func TracingFuncArgAndRet(ctx *ruraq.Tracing) {
 
 //ruraq:section raw_tp/sys_enter
 func RawTracepointFuncArg(ctx *ruraq.RawTracepoint) {
-	if arg, err := ctx.FuncArg(1); err == nil && arg == uint64(unix.SYS_GETPID) {
+	if arg := ctx.Arg(1); arg == uint64(unix.SYS_GETPID) {
 		HelperOutputs[0] = arg
 		HelperOutputs[1] = 1
 	}

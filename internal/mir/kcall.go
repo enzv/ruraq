@@ -1778,6 +1778,15 @@ func buildOpSpecTable() []OpSpec {
 			Ret:       RetErr,
 		},
 		{
+			GoSym:     "(*ruraq.Task).SignalGroup",
+			Category:  ISAIntrinsic,
+			Flags:     RequireGPL,
+			Lifecycle: LifecycleBorrow,
+			Resource:  ResTask,
+			Args:      [5]ArgKind{ArgTrusted, ArgScalar, ArgFlags, ArgScalar},
+			Ret:       RetErr,
+		},
+		{
 			GoSym:     "bpf_local_irq_save",
 			Category:  KfuncCall,
 			Kfunc:     "bpf_local_irq_save",

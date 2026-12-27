@@ -1261,7 +1261,7 @@ type ArenaSignedCell struct {
 var ArenaMemPool = ruraq.Arena{MaxPages: 8, MapExtra: 0x1_0000_0000}
 
 func ArenaReservePages(_ *ruraq.Syscall) error {
-	if err := ArenaMemPool.Reserve(1); err != nil {
+	if err := ArenaMemPool.Reserve(nil, 1); err != nil {
 		return syscall.EIO
 	}
 	return nil

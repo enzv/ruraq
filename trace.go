@@ -60,13 +60,6 @@ func (*RawTracepoint) Cookie() uint64 {
 	panic(errIntrinsic)
 }
 
-// FuncArg reads the i-th raw tracepoint argument from ctx->args[i].
-// The index must be a compile-time constant from 0 to 5. It panics when called
-// as an ordinary Go method.
-func (*RawTracepoint) FuncArg(i uint32) (uint64, error) {
-	panic(errIntrinsic)
-}
-
 // Probe is the entry context of a kernel or user probe.
 // Options.KernelBTF supplies the target register layout.
 type Probe struct{ _ opaque[Probe] }
