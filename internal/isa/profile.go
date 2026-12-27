@@ -1983,6 +1983,90 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 				return 0, nil
 			}
 			return e.regions[dp.regionIdx].base + uint64(dp.off+off), nil
+		case "bpf_strcmp", "bpf_strcasecmp":
+			readCStr := func(addr uint64) (string, error) {
+				var out []byte
+				for i := 0; i < 4096; i++ {
+					b, err := e.resolve(addr+uint64(i), 0, 1, false, false)
+					if err != nil {
+						return "", err
+					}
+					if b[0] == 0 {
+						return string(out), nil
+					}
+					out = append(out, b[0])
+				}
+				return "", errVMFault
+			}
+			s1, err := readCStr(r[asm.R1])
+			if err != nil {
+				return 0, err
+			}
+			s2, err := readCStr(r[asm.R2])
+			if err != nil {
+				return 0, err
+			}
+			if in.Reference() == "bpf_strcasecmp" {
+				s1 = strings.ToLower(s1)
+				s2 = strings.ToLower(s2)
+			}
+			cmp := strings.Compare(s1, s2)
+			return uint64(int64(cmp)), nil
+		case "bpf_strnchr":
+			addr, limit, target := r[asm.R1], uint32(r[asm.R2]), byte(r[asm.R3])
+			for i := uint32(0); i < limit; i++ {
+				b, err := e.resolve(addr+uint64(i), 0, 1, false, false)
+				if err != nil {
+					return 0, err
+				}
+				if b[0] == target {
+					return uint64(i), nil
+				}
+				if b[0] == 0 {
+					break
+				}
+			}
+			return ^uint64(1), nil // -ENOENT
+		case "bpf_strnstr":
+			readCStrN := func(addr uint64, maxN int) (string, error) {
+				var out []byte
+				for i := 0; i < maxN; i++ {
+					b, err := e.resolve(addr+uint64(i), 0, 1, false, false)
+					if err != nil {
+						return "", err
+					}
+					if b[0] == 0 {
+						return string(out), nil
+					}
+					out = append(out, b[0])
+				}
+				return string(out), nil
+			}
+			hay, err := readCStrN(r[asm.R1], int(uint32(r[asm.R3])))
+			if err != nil {
+				return 0, err
+			}
+			needle, err := readCStrN(r[asm.R2], 4096)
+			if err != nil {
+				return 0, err
+			}
+			idx := strings.Index(hay, needle)
+			if idx < 0 {
+				return ^uint64(1), nil // -ENOENT
+			}
+			return uint64(idx), nil
+		case "bpf_strnlen":
+			addr, limit := r[asm.R1], uint32(r[asm.R2])
+			for i := uint32(0); i < limit; i++ {
+				b, err := e.resolve(addr+uint64(i), 0, 1, false, false)
+				if err != nil {
+					return 0, err
+				}
+				if b[0] == 0 {
+					return uint64(i), nil
+				}
+			}
+			return uint64(limit), nil
 		default:
 			return 0, errVMFault
 		}

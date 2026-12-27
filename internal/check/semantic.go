@@ -5544,6 +5544,7 @@ const (
 	ByteSliceCutPrefix
 	ByteSliceCutSuffix
 	ByteSliceXORBytes
+	ByteSliceEqualFold
 )
 
 var (
@@ -6157,6 +6158,9 @@ type ByteAlgLeaf struct {
 func ResolveByteAlgLeafIR(function *ExternalFunc) (ByteAlgLeaf, bool) {
 	if function == nil || function.Signature == nil || function.Signature.Recv() != nil {
 		return ByteAlgLeaf{}, false
+	}
+	if isExternalPackageFunction(function, "strings") && function.Name == "EqualFold" {
+		return ByteAlgLeaf{Op: ByteSliceEqualFold, IsString: true}, true
 	}
 	if isExternalPackageFunction(function, "internal/stringslite") && function.Name == "Index" {
 		return ByteAlgLeaf{Op: ByteSliceIndex, IsString: true}, true

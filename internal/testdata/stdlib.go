@@ -1478,3 +1478,40 @@ func StdlibStringVectors(p *ruraq.XDP) ruraq.Verdict {
 	}
 	return ruraq.Pass
 }
+
+func StdlibStringAdversarialNULAndUnicode(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	nulA := "abc\x00def"
+	nulB := "abc\x00xyz"
+	asciiLong := "ruraq-deterministic-ebpf-string-scan"
+	var flags byte
+	if len(nulA) == 7 {
+		flags |= 1 << 0
+	}
+	if strings.Compare(nulA, nulB) < 0 {
+		flags |= 1 << 1
+	}
+	if strings.IndexByte(nulA, 'd') == 4 {
+		flags |= 1 << 2
+	}
+	if strings.Index(nulA, "def") == 4 {
+		flags |= 1 << 3
+	}
+	if strings.EqualFold("k", "\u212a") {
+		flags |= 1 << 4
+	}
+	if !strings.EqualFold(nulA, nulB) {
+		flags |= 1 << 5
+	}
+	if strings.IndexByte(asciiLong, 'z') == -1 && strings.IndexByte(asciiLong, 's') == 15 {
+		flags |= 1 << 6
+	}
+	if strings.Index(asciiLong, "ebpf") == 20 && strings.Compare(asciiLong, "ruraq-deterministic-ebpf-string-zzzz") < 0 {
+		flags |= 1 << 7
+	}
+	pkt[0] = flags
+	return ruraq.Pass
+}

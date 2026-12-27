@@ -4139,7 +4139,12 @@ func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]boo
 	sort.Strings(ordered)
 	offsets := make(map[string]uint32, len(ordered))
 	for _, literal := range ordered {
-		offset, err := rodata.Intern(1, []byte(literal))
+		// Append a trailing NUL terminator so read-only string kfuncs can
+		// safely scan provably NUL-free .rodata literals while Go descriptors
+		// continue to carry the exact Go byte length.
+		buf := make([]byte, len(literal)+1)
+		copy(buf, literal)
+		offset, err := rodata.Intern(1, buf)
 		if err != nil {
 			return nil, err
 		}

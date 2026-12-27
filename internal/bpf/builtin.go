@@ -85,6 +85,11 @@ func (b *backend) lowerByteAlgLeafCallIR(call *InstructionIR, leaf check.ByteAlg
 		if !leaf.IsString && (leftMax < 0 || leftMax > maxStackBytes) {
 			return FormatError("byte search exceeds the bounded byte limit")
 		}
+		if leaf.IsString && leaf.Op == byteSliceIndexByte && b.target.HasStringKfuncs {
+			if handled, err := b.tryLowerStringKfuncIndexByte(call); handled || err != nil {
+				return err
+			}
+		}
 		return b.lowerByteSearch(call, leftMax, leaf.Op == byteSliceLastIndexByte)
 	case byteSliceCount:
 		if !leaf.IsString && (leftMax < 0 || leftMax > maxStackBytes) {
@@ -103,14 +108,148 @@ func (b *backend) lowerByteAlgLeafCallIR(call *InstructionIR, leaf check.ByteAlg
 	}
 	switch leaf.Op {
 	case byteSliceIndex:
+		if leaf.IsString && b.target.HasStringKfuncs {
+			if handled, err := b.tryLowerStringKfuncIndex(call); handled || err != nil {
+				return err
+			}
+		}
 		return b.lowerByteIndex(call, leftMax, rightMax)
 	case byteSliceEqual:
 		return b.lowerByteSliceEqual(call, max(leftMax, rightMax))
+	case byteSliceEqualFold:
+		return b.lowerStringEqualFold(call)
 	case byteSliceCompare:
+		if leaf.IsString && b.target.HasStringKfuncs {
+			if handled, err := b.tryLowerStringKfuncCompare(call); handled || err != nil {
+				return err
+			}
+		}
 		return b.lowerByteSliceCompare(call, max(leftMax, rightMax))
 	default:
 		return FormatError("unsupported bytealg leaf operation %d", leaf.Op)
 	}
+}
+
+func (b *backend) lowerStringEqualFold(call *InstructionIR) error {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+		return FormatError("strings.EqualFold has invalid IR operands")
+	}
+	lf := check.StringFactsOfIR(b.irFunction, call.Call.Args[0])
+	rf := check.StringFactsOfIR(b.irFunction, call.Call.Args[1])
+	if !lf.IsConstRodata || !rf.IsConstRodata {
+		return FormatError("strings.EqualFold requires compile-time constant or provably ASCII strings")
+	}
+	if b.target.HasStringKfuncs && lf.ProvablyNULFree && rf.ProvablyNULFree && lf.ProvablyASCII && rf.ProvablyASCII && max(lf.ExactLen, rf.ExactLen) > 16 {
+		if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
+			return err
+		}
+		if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
+			return err
+		}
+		eqLabel := b.valueLabelIR(call.ID, "strcasecmp_eq")
+		doneLabel := b.valueLabelIR(call.ID, "strcasecmp_done")
+		b.emit(
+			kfuncCall("bpf_strcasecmp"),
+			asm.JEq.Imm(asm.R0, 0, eqLabel),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Ja.Label(doneLabel),
+		)
+		b.mark(eqLabel)
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		b.mark(doneLabel)
+		return b.storeIR(call.ID, asm.R0)
+	}
+	lv := b.irFunction.Value(call.Call.Args[0])
+	rv := b.irFunction.Value(call.Call.Args[1])
+	res := int32(0)
+	if strings.EqualFold(constant.StringVal(lv.Const), constant.StringVal(rv.Const)) {
+		res = 1
+	}
+	b.emit(asm.Mov.Imm(asm.R0, res))
+	return b.storeIR(call.ID, asm.R0)
+}
+
+func (b *backend) tryLowerStringKfuncCompare(call *InstructionIR) (bool, error) {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+		return false, nil
+	}
+	lf := check.StringFactsOfIR(b.irFunction, call.Call.Args[0])
+	rf := check.StringFactsOfIR(b.irFunction, call.Call.Args[1])
+	if !lf.IsConstRodata || !rf.IsConstRodata || !lf.ProvablyNULFree || !rf.ProvablyNULFree || max(lf.ExactLen, rf.ExactLen) <= 16 {
+		return false, nil
+	}
+	if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
+		return true, err
+	}
+	if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
+		return true, err
+	}
+	negLabel := b.valueLabelIR(call.ID, "strcmp_neg")
+	posLabel := b.valueLabelIR(call.ID, "strcmp_pos")
+	doneLabel := b.valueLabelIR(call.ID, "strcmp_done")
+	b.emit(
+		kfuncCall("bpf_strcmp"),
+		asm.JSLT.Imm(asm.R0, 0, negLabel),
+		asm.JSGT.Imm(asm.R0, 0, posLabel),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Ja.Label(doneLabel),
+	)
+	b.mark(negLabel)
+	b.emit(asm.Mov.Imm(asm.R0, -1), asm.Ja.Label(doneLabel))
+	b.mark(posLabel)
+	b.emit(asm.Mov.Imm(asm.R0, 1))
+	b.mark(doneLabel)
+	return true, b.storeIR(call.ID, asm.R0)
+}
+
+func (b *backend) tryLowerStringKfuncIndexByte(call *InstructionIR) (bool, error) {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+		return false, nil
+	}
+	lf := check.StringFactsOfIR(b.irFunction, call.Call.Args[0])
+	ch, ok := constantInt64IR(b.irFunction, call.Call.Args[1])
+	if !lf.IsConstRodata || !lf.ProvablyNULFree || lf.ExactLen <= 16 || !ok || ch <= 0 || ch > 255 {
+		return false, nil
+	}
+	if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
+		return true, err
+	}
+	foundLabel := b.valueLabelIR(call.ID, "strnchr_found")
+	b.emit(
+		asm.Mov.Imm(asm.R2, int32(lf.ExactLen)),
+		asm.Mov.Imm(asm.R3, int32(ch)),
+		kfuncCall("bpf_strnchr"),
+		asm.JSGE.Imm(asm.R0, 0, foundLabel),
+		asm.Mov.Imm(asm.R0, -1),
+	)
+	b.mark(foundLabel)
+	return true, b.storeIR(call.ID, asm.R0)
+}
+
+func (b *backend) tryLowerStringKfuncIndex(call *InstructionIR) (bool, error) {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
+		return false, nil
+	}
+	lf := check.StringFactsOfIR(b.irFunction, call.Call.Args[0])
+	rf := check.StringFactsOfIR(b.irFunction, call.Call.Args[1])
+	if !lf.IsConstRodata || !rf.IsConstRodata || !lf.ProvablyNULFree || !rf.ProvablyNULFree || lf.ExactLen <= 16 || rf.ExactLen <= 0 {
+		return false, nil
+	}
+	if err := b.loadIR(call.Call.Args[0], asm.R1); err != nil {
+		return true, err
+	}
+	if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
+		return true, err
+	}
+	foundLabel := b.valueLabelIR(call.ID, "strnstr_found")
+	b.emit(
+		asm.Mov.Imm(asm.R3, int32(lf.ExactLen)),
+		kfuncCall("bpf_strnstr"),
+		asm.JSGE.Imm(asm.R0, 0, foundLabel),
+		asm.Mov.Imm(asm.R0, -1),
+	)
+	b.mark(foundLabel)
+	return true, b.storeIR(call.ID, asm.R0)
 }
 
 func (b *backend) loadByteSequenceLength(value *ValueIR, register asm.Register) error {
@@ -2822,6 +2961,7 @@ const (
 	byteSliceCount         = check.ByteSliceCount
 	byteSliceIndex         = check.ByteSliceIndex
 	byteSliceXORBytes      = check.ByteSliceXORBytes
+	byteSliceEqualFold     = check.ByteSliceEqualFold
 
 	timeStdlibNow          = check.TimeStdlibNow
 	timeStdlibSince        = check.TimeStdlibSince

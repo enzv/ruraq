@@ -12380,6 +12380,44 @@ func PacketDynptrClearAllowedIR(call *InstructionIR, analysis *functionAnalysis)
 	return ok && view.Region == regionPacketRW
 }
 
+// StringFactsIR records statically proven properties of a Go string value so
+// kernel string kfuncs are only emitted when 1:1 Go equivalence is guaranteed.
+type StringFactsIR struct {
+	IsConstRodata   bool
+	ProvablyNULFree bool
+	ProvablyASCII   bool
+	ExactLen        int64
+}
+
+// StringFactsOfIR returns conservative static facts for value id. Dynamic
+// strings always report ProvablyNULFree=false and ProvablyASCII=false.
+func StringFactsOfIR(fn *FunctionIR, id ValueID) StringFactsIR {
+	if fn == nil {
+		return StringFactsIR{ExactLen: -1}
+	}
+	v := fn.Value(id)
+	if v == nil || v.Kind != ValConst || v.Const == nil || v.Const.Kind() != constant.String {
+		return StringFactsIR{ExactLen: -1}
+	}
+	s := constant.StringVal(v.Const)
+	ascii := true
+	nulFree := true
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 {
+			nulFree = false
+		}
+		if s[i] >= 0x80 {
+			ascii = false
+		}
+	}
+	return StringFactsIR{
+		IsConstRodata:   true,
+		ProvablyNULFree: nulFree,
+		ProvablyASCII:   ascii,
+		ExactLen:        int64(len(s)),
+	}
+}
+
 // packetLenRelativeSubIR recognizes `len(base) - k` (or `len(base)`) where k >= 0
 // is a compile-time constant, returning k.
 func packetLenRelativeSubIR(fn *FunctionIR, exprID, baseID ValueID) (int64, bool) {

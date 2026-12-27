@@ -12786,6 +12786,13 @@ func TestNetworkDynptrAndFlowParity(t *testing.T) {
 			fn:     fixtures.XDPPacketBackwardCopy,
 			inputs: []any{makeDynPkt(0x31, 0x44), makeShrinkPkt(24, 0x07, 0x0b)},
 		},
+		{
+			name:   "StringAdversarialNULAndUnicode",
+			source: "testdata/stdlib.go",
+			entry:  "StdlibStringAdversarialNULAndUnicode",
+			fn:     fixtures.StdlibStringAdversarialNULAndUnicode,
+			inputs: []any{make([]byte, 32)},
+		},
 	})
 
 	t.Run("DynptrSliceWrite", func(t *testing.T) {
