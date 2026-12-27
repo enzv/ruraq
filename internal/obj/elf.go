@@ -395,6 +395,11 @@ func normDataMaps(maps map[string]*ebpf.MapSpec, descs map[string]MapDescriptor,
 		} else {
 			sp.Flags &^= 1 << 7
 		}
+		if len(s.Variables) > 0 {
+			sp.Flags |= 1 << 10
+		} else {
+			sp.Flags &^= 1 << 10
+		}
 		d.MaxEntries = 1
 		rd[s.Name] = d
 	}

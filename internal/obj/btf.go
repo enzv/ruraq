@@ -747,6 +747,20 @@ func (p *KernelProjection) Identifies(ptrType types.Type, pkgPath string) bool {
 	return false
 }
 
+// StripFlavorSuffix removes a CO-RE or kfunc BTF flavor suffix ("___<flavor>")
+// from name when present, leaving the canonical kernel symbol name.
+func StripFlavorSuffix(name string) string {
+	if i := strings.Index(name, "___"); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// KptrRCUType wraps s in a pointer tagged with the kernel kptr_rcu BTF type tag.
+func KptrRCUType(s *btf.Struct) btf.Type {
+	return btfPtr(&btf.TypeTag{Type: s, Value: "kptr_rcu"})
+}
+
 func ValidateKernelProjectionTypes(relos []CORERelocation, ref *btf.Spec) error {
 	if ref == nil {
 		return nil
@@ -761,7 +775,7 @@ func ValidateKernelProjectionTypes(relos []CORERelocation, ref *btf.Spec) error 
 			continue
 		}
 		var target *btf.Struct
-		if err := ref.TypeByName(local.Name, &target); err != nil {
+		if err := ref.TypeByName(StripFlavorSuffix(local.Name), &target); err != nil {
 			return wrap("resolve "+local.Name, err)
 		}
 		parts := strings.Split(r.Accessor, ":")
@@ -1175,6 +1189,18 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 			if pp == "sync" && nm == "Mutex" {
 				return kpS("bpf_spin_lock", 4, kpM("val", 0, btfInt("int32", 4, btf.Signed))), nil
 			}
+			switch nm {
+			case "bpf_rb_root":
+				return kpS("bpf_rb_root", 8, kpM("__opaque", 0, btfArr(btfInt("uint64", 8, 0), 1))), nil
+			case "bpf_rb_node":
+				return kpS("bpf_rb_node", 24, kpM("__opaque", 0, btfArr(btfInt("uint64", 8, 0), 3))), nil
+			case "bpf_list_head":
+				return kpS("bpf_list_head", 8, kpM("__opaque", 0, btfArr(btfInt("uint64", 8, 0), 1))), nil
+			case "bpf_list_node":
+				return kpS("bpf_list_node", 16, kpM("__opaque", 0, btfArr(btfInt("uint64", 8, 0), 2))), nil
+			case "bpf_refcount":
+				return kpS("bpf_refcount", 4, kpM("__opaque", 0, btfInt("uint32", 4, 0))), nil
+			}
 			if pp == "sync/atomic" && nm == "Pointer" && t.TypeArgs().Len() == 1 {
 				kptr := func(s *btf.Struct) btf.Type { return btfPtr(&btf.TypeTag{Type: s, Value: "kptr"}) }
 				elem := t.TypeArgs().At(0)
@@ -1184,6 +1210,12 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 					}
 					if ep == srcPkg && en == "Task" {
 						return kptr(&btf.Struct{Name: "task_struct"}), nil
+					}
+					if ep == srcPkg && en == "Cgroup" {
+						return kptr(&btf.Struct{Name: "cgroup"}), nil
+					}
+					if en == "bpf_cpumask" {
+						return kptr(&btf.Struct{Name: "bpf_cpumask"}), nil
 					}
 				}
 				n, isN := unGo(elem).(*types.Named)

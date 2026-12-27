@@ -189,15 +189,19 @@ func syncMutexOperationIR(call *CallCommonIR) (string, bool) {
 	return external.Name, true
 }
 
-func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources map[string]mapResource, packagePath string, fset *token.FileSet, contract programContract, analysis *functionAnalysis) error {
+func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources map[string]mapResource, packagePath string, fset *token.FileSet, contract programContract, target *isa.Target, analysis *functionAnalysis) error {
 	if function == nil || len(blocks) == 0 {
 		return nil
 	}
-	if !supportsMapSpinLock(contract.Kind) {
+	sleepableBlocked := contract.Flags&bpfFlagSleepable != 0 && (target == nil || !target.HasSleepableSpinLock)
+	if !supportsMapSpinLock(contract.Kind) || sleepableBlocked {
 		for _, block := range blocks {
 			for _, instruction := range block.Instructions {
 				if (instruction.Operation == IROpCall || instruction.Operation == IROpDefer) && instruction.Call != nil {
 					if _, isMutex := syncMutexOperationIR(instruction.Call); isMutex {
+						if sleepableBlocked {
+							return wrapSemanticError(fset, instruction.Position, rejectTarget, FormatError("sync.Mutex in sleepable programs requires kernel support for sleepable spin locks"))
+						}
 						return wrapSemanticError(fset, instruction.Position, rejectTarget, FormatError("sync.Mutex requires a target that supports BPF spin locks"))
 					}
 				}
@@ -676,7 +680,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 		return err
 	}
 	blocks := function.Blocks
-	if err := validateSyncMutexFlowIR(function, blocks, resources, packagePath, fset, contract, analysis); err != nil {
+	if err := validateSyncMutexFlowIR(function, blocks, resources, packagePath, fset, contract, target, analysis); err != nil {
 		return err
 	}
 	inWQ := functionInWorkqueueCallbackIR(module, function, async)

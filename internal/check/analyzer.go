@@ -1104,7 +1104,7 @@ func auditPinnedMap(v *types.Var, pos token.Pos, pkgPath string, audit func(type
 			return false
 		}
 		u := un(t)
-		return !isKernelTaskPointerType(u, pkgPath) && !isNetipPrefixType(u) && !isNetInterfaceType(u) && !isNetConnType(u) &&
+		return !isKernelTaskPointerType(u, pkgPath) && !isKernelCgroupPointerType(u, pkgPath) && !isNetipPrefixType(u) && !isNetInterfaceType(u) && !isNetConnType(u) &&
 			audit(u, "pinned map "+v.Name()+" "+role, pos)
 	}
 	switch u := un(v.Type()).Underlying().(type) {

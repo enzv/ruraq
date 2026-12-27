@@ -22,6 +22,7 @@ import (
 	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
+	"ruraq.dev/internal/obj"
 )
 
 func isContextType(typ types.Type, packagePath, name string) bool {
@@ -143,24 +144,53 @@ func (b *backend) lowerNetfilterPacketReadAt(call *InstructionIR) error {
 		kfuncCall("bpf_dynptr_from_skb"),
 		asm.JNE.Imm(asm.R0, 0, failed),
 	)
-	// bpf_dynptr_read(dst, len, &dynptr, offset, 0)
-	if err := b.loadIR(buf.ID, asm.R1); err != nil {
-		return err
+	if b.target != nil && b.target.HasDynptrSlice && maxLen <= 64 {
+		// bpf_dynptr_slice(&dynptr, offset, buf, maxLen)
+		sliceReady := b.valueLabelIR(call.ID, "nf_slice_ready")
+		if err := b.loadIR(off.ID, asm.R2); err != nil {
+			return err
+		}
+		if err := b.loadIR(buf.ID, asm.R3); err != nil {
+			return err
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(b.fileDynptrSlot)),
+			asm.LoadImm(asm.R4, maxLen, asm.DWord),
+			kfuncCall("bpf_dynptr_slice"),
+			asm.JEq.Imm(asm.R0, 0, failed),
+		)
+		if err := b.loadIR(buf.ID, asm.R1); err != nil {
+			return err
+		}
+		b.emit(asm.JEq.Reg(asm.R0, asm.R1, sliceReady))
+		b.emitCopyFixedBytes(asm.R0, asm.R1, asm.R2, maxLen)
+		b.mark(sliceReady)
+		b.emit(
+			asm.LoadImm(asm.R0, maxLen, asm.DWord),
+			asm.Mov.Imm(asm.R1, 0),
+			asm.Ja.Label(done),
+		)
+	} else {
+		// bpf_dynptr_read(dst, len, &dynptr, offset, 0)
+		if err := b.loadIR(buf.ID, asm.R1); err != nil {
+			return err
+		}
+		if err := b.loadIR(off.ID, asm.R4); err != nil {
+			return err
+		}
+		b.emit(
+			asm.LoadImm(asm.R2, maxLen, asm.DWord),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(b.fileDynptrSlot)),
+			asm.Mov.Imm(asm.R5, 0),
+			kernelHelperInstruction(asm.FnDynptrRead),
+			asm.JNE.Imm(asm.R0, 0, failed),
+			asm.LoadImm(asm.R0, maxLen, asm.DWord),
+			asm.Mov.Imm(asm.R1, 0),
+			asm.Ja.Label(done),
+		)
 	}
-	if err := b.loadIR(off.ID, asm.R4); err != nil {
-		return err
-	}
-	b.emit(
-		asm.LoadImm(asm.R2, maxLen, asm.DWord),
-		asm.Mov.Reg(asm.R3, asm.R10),
-		asm.Add.Imm(asm.R3, int32(b.fileDynptrSlot)),
-		asm.Mov.Imm(asm.R5, 0),
-		kernelHelperInstruction(asm.FnDynptrRead),
-		asm.JNE.Imm(asm.R0, 0, failed),
-		asm.LoadImm(asm.R0, maxLen, asm.DWord),
-		asm.Mov.Imm(asm.R1, 0),
-		asm.Ja.Label(done),
-	)
 	b.mark(failed)
 	b.emit(
 		asm.Mov.Imm(asm.R0, 0),
@@ -2484,7 +2514,7 @@ func validateKfuncBTFPrototype(symbol string, spec *btf.Spec) (*btf.Func, error)
 		return nil, FormatError("%s requires reference kernel BTF (pass -kernel-btf or compile on a kernel with /sys/kernel/btf/vmlinux)", symbol)
 	}
 	var fn *btf.Func
-	if err := spec.TypeByName(symbol, &fn); err != nil {
+	if err := spec.TypeByName(obj.StripFlavorSuffix(symbol), &fn); err != nil {
 		return nil, diag.WrapCode(diag.CodeCapability, FormatError("%s is unavailable in reference kernel BTF", symbol))
 	}
 	proto, ok := fn.Type.(*btf.FuncProto)
@@ -4668,7 +4698,7 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 			}
 		}
 	}
-	if r.Kind == ebpf.TaskStorage {
+	if r.Kind == ebpf.TaskStorage || r.Kind == ebpf.CgroupStorage {
 		return b.lowerTaskStorageResourceInstructionIR(instruction, r)
 	}
 	if pushPlan, isPush := p.StackPushes[instruction]; isPush {
@@ -4769,8 +4799,23 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 			return b.lowerArrayAddIR(instruction, r)
 		}
 		if instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
-			b.emit(asm.LoadImm(asm.R0, int64(r.MaxEntries), asm.DWord))
-			return b.storeIR(instruction.ID, asm.R0)
+			switch r.Kind {
+			case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash:
+				if b.target == nil || !b.target.HasMapElemCount {
+					return diag.WrapCode(diag.CodeCapability, FormatError("len(%s) is unsupported on this target (requires bpf_map_sum_elem_count)", r.Name))
+				}
+				if err := b.validateCallStorage(currentBPF.Helper); err != nil {
+					return err
+				}
+				b.emit(
+					asm.LoadMapPtr(asm.R1, 0).WithReference(r.Name),
+					kfuncCall("bpf_map_sum_elem_count"),
+				)
+				return b.storeIR(instruction.ID, asm.R0)
+			default:
+				b.emit(asm.LoadImm(asm.R0, int64(r.MaxEntries), asm.DWord))
+				return b.storeIR(instruction.ID, asm.R0)
+			}
 		}
 		if instruction.Call.Builtin == "delete" && len(instruction.Call.Args) == 2 {
 			key, remove = instruction.Call.Args[1], true
@@ -4935,11 +4980,15 @@ func (b *backend) lowerTaskStorageResourceInstructionIR(instruction *Instruction
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
+	getHelper, delHelper := asm.FnTaskStorageGet, asm.FnTaskStorageDelete
+	if resource.Kind == ebpf.CgroupStorage {
+		getHelper, delHelper = asm.FnCgrpStorageGet, asm.FnCgrpStorageDelete
+	}
 	if remove {
 		if err := b.loadIR(key, asm.R2); err != nil {
 			return err
 		}
-		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), kernelHelperInstruction(asm.FnTaskStorageDelete))
+		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), kernelHelperInstruction(delHelper))
 		return nil
 	}
 	if value != NoValue {
@@ -4952,7 +5001,7 @@ func (b *backend) lowerTaskStorageResourceInstructionIR(instruction *Instruction
 		updateDone := b.newLabel("task_storage_update_done")
 		b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name),
 			asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(b.resourceScratch.value)),
-			asm.Mov.Imm(asm.R4, bpfLocalStorageGetCreate), kernelHelperInstruction(asm.FnTaskStorageGet),
+			asm.Mov.Imm(asm.R4, bpfLocalStorageGetCreate), kernelHelperInstruction(getHelper),
 			asm.JEq.Imm(asm.R0, 0, updateDone))
 		if isScalar(resource.ValueType) {
 			b.emit(asm.LoadMem(asm.R1, asm.R10, b.resourceScratch.value, asmSize(resource.ValueSize)), asm.StoreMem(asm.R0, 0, asm.R1, asmSize(resource.ValueSize)))
@@ -4965,7 +5014,7 @@ func (b *backend) lowerTaskStorageResourceInstructionIR(instruction *Instruction
 	if err := b.loadIR(key, asm.R2); err != nil {
 		return err
 	}
-	b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Imm(asm.R3, 0), asm.Mov.Imm(asm.R4, 0), kernelHelperInstruction(asm.FnTaskStorageGet))
+	b.emit(asm.LoadMapPtr(asm.R1, 0).WithReference(resource.Name), asm.Mov.Imm(asm.R3, 0), asm.Mov.Imm(asm.R4, 0), kernelHelperInstruction(getHelper))
 	return b.emitMapLookupResultIR(resource, result, present, b.newLabel("task_storage_absent"), b.newLabel("task_storage_result"), false)
 }
 

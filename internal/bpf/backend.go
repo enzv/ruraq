@@ -3427,6 +3427,12 @@ func (b *backend) lower() (asm.Instructions, error) {
 	} else if testing.Testing() {
 		return nil, err
 	}
+	if b.target != nil && b.target.HasMEMSX {
+		b.code = fuseMemSX(b.code, coreSymbols)
+	}
+	if b.target != nil && b.target.HasGOTOL {
+		b.code = RelaxLongJumps(b.code, b.target)
+	}
 	if b.collectMetrics {
 		b.recomputeCodeMetrics()
 	}
@@ -5076,8 +5082,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				if err := b.loadIR(operandID, asm.R1); err != nil {
 					return err
 				}
-				b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(instructionIR.Type)))
-				b.normalize(asm.R0, instructionIR.Type)
+				b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
 				return b.storeIR(instructionIR.ID, asm.R0)
 			}
 		}
@@ -5101,8 +5106,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 							if backing != nil {
 								if local, isLocal := b.localsIR[backing.ID]; isLocal && local.scratchMap != "" {
 									_ = b.loadIR(operandID, asm.R1)
-									b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(instructionIR.Type)))
-									b.normalize(asm.R0, instructionIR.Type)
+									b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
 									return b.storeIR(instructionIR.ID, asm.R0)
 								}
 							}
@@ -5115,8 +5119,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				return FormatError("pointer dereferences are not supported for this value")
 			}
 			_ = b.loadIR(operandID, asm.R1)
-			b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(instructionIR.Type)))
-			b.normalize(asm.R0, instructionIR.Type)
+			b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
 			return b.storeIR(instructionIR.ID, asm.R0)
 		}
 		if pointer.Kind == pointerMapValue && !b.analysis.SafeDereferencesIR[instructionIR] {
@@ -5149,8 +5152,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		_ = b.loadIR(operandID, asm.R1)
 		b.castArenaAllocationResultIR(operandID, asm.R1)
-		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, b.scalarSize(instructionIR.Type)))
-		b.normalize(asm.R0, instructionIR.Type)
+		b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
 		_ = b.storeIR(instructionIR.ID, asm.R0)
 		return nil
 	case IROpFieldAddr:
@@ -5988,11 +5990,15 @@ func (b *backend) lowerBinOpIR(operation *InstructionIR) error {
 				return err
 			}
 			b.normalize(asm.R0, swapRoot.Type)
-			order := asm.BE
-			if currentBPF.ByteOrder == binary.BigEndian {
-				order = asm.LE
+			if b.target != nil && b.target.HasBSWAP {
+				b.emit(asm.BSwap(asm.R0, asmSize(swapWidth/8)))
+			} else {
+				order := asm.BE
+				if currentBPF.ByteOrder == binary.BigEndian {
+					order = asm.LE
+				}
+				b.emit(asm.HostTo(order, asm.R0, asmSize(swapWidth/8)))
 			}
-			b.emit(asm.HostTo(order, asm.R0, asmSize(swapWidth/8)))
 			b.normalize(asm.R0, operation.Type)
 			return b.storeIR(operation.ID, asm.R0)
 		}
@@ -6384,6 +6390,55 @@ func (b *backend) lowerDivision(operation *InstructionIR) error {
 		b.emitRuntimeTrap()
 		b.mark(nonZeroLabel)
 	}
+	if isSigned(left.Type) && b.target != nil && b.target.HasSDIV {
+		switch {
+		case width == 64:
+			normalDiv := b.newLabel("sdiv_normal")
+			done := b.newLabel("sdiv_done")
+			b.emit(
+				asm.JNE.Imm(asm.R1, -1, normalDiv),
+				asm.LoadImm(asm.R2, math.MinInt64, asm.DWord),
+				asm.JNE.Reg(asm.R0, asm.R2, normalDiv),
+			)
+			if operation.Token == token.REM {
+				b.emit(asm.Mov.Imm(asm.R0, 0))
+			}
+			b.emit(asm.Ja.Label(done))
+			b.mark(normalDiv)
+			if operation.Token == token.REM {
+				b.emit(asm.SMod.Reg(asm.R0, asm.R1))
+			} else {
+				b.emit(asm.SDiv.Reg(asm.R0, asm.R1))
+			}
+			b.mark(done)
+		case width == 32:
+			normalDiv := b.newLabel("sdiv32_normal")
+			done := b.newLabel("sdiv32_done")
+			b.emit(
+				asm.JNE.Imm32(asm.R1, -1, normalDiv),
+				asm.JNE.Imm32(asm.R0, math.MinInt32, normalDiv),
+			)
+			if operation.Token == token.REM {
+				b.emit(asm.Mov.Imm32(asm.R0, 0))
+			}
+			b.emit(asm.Ja.Label(done))
+			b.mark(normalDiv)
+			if operation.Token == token.REM {
+				b.emit(asm.SMod.Reg32(asm.R0, asm.R1))
+			} else {
+				b.emit(asm.SDiv.Reg32(asm.R0, asm.R1))
+			}
+			b.mark(done)
+		default:
+			if operation.Token == token.REM {
+				b.emit(asm.SMod.Reg32(asm.R0, asm.R1))
+			} else {
+				b.emit(asm.SDiv.Reg32(asm.R0, asm.R1))
+			}
+		}
+		b.normalize(asm.R0, operation.Type)
+		return b.storeIR(operation.ID, asm.R0)
+	}
 	if isSigned(left.Type) {
 		b.emit(asm.Mov.Imm(asm.R2, 0), asm.Mov.Imm(asm.R3, 0))
 		leftNonNegative := b.newLabel("division_left_nonnegative")
@@ -6415,6 +6470,55 @@ func (b *backend) lowerDivision(operation *InstructionIR) error {
 		b.emit(asm.Mod.Reg(asm.R0, asm.R1))
 	} else {
 		b.emit(asm.Div.Reg(asm.R0, asm.R1))
+	}
+	if isSigned(left.Type) && b.target != nil && b.target.HasSDIV {
+		switch {
+		case width == 64:
+			normalDiv := b.newLabel("sdiv_normal")
+			done := b.newLabel("sdiv_done")
+			b.emit(
+				asm.JNE.Imm(asm.R1, -1, normalDiv),
+				asm.LoadImm(asm.R2, math.MinInt64, asm.DWord),
+				asm.JNE.Reg(asm.R0, asm.R2, normalDiv),
+			)
+			if operation.Token == token.REM {
+				b.emit(asm.Mov.Imm(asm.R0, 0))
+			}
+			b.emit(asm.Ja.Label(done))
+			b.mark(normalDiv)
+			if operation.Token == token.REM {
+				b.emit(asm.SMod.Reg(asm.R0, asm.R1))
+			} else {
+				b.emit(asm.SDiv.Reg(asm.R0, asm.R1))
+			}
+			b.mark(done)
+		case width == 32:
+			normalDiv := b.newLabel("sdiv32_normal")
+			done := b.newLabel("sdiv32_done")
+			b.emit(
+				asm.JNE.Imm32(asm.R1, -1, normalDiv),
+				asm.JNE.Imm32(asm.R0, math.MinInt32, normalDiv),
+			)
+			if operation.Token == token.REM {
+				b.emit(asm.Mov.Imm32(asm.R0, 0))
+			}
+			b.emit(asm.Ja.Label(done))
+			b.mark(normalDiv)
+			if operation.Token == token.REM {
+				b.emit(asm.SMod.Reg32(asm.R0, asm.R1))
+			} else {
+				b.emit(asm.SDiv.Reg32(asm.R0, asm.R1))
+			}
+			b.mark(done)
+		default:
+			if operation.Token == token.REM {
+				b.emit(asm.SMod.Reg32(asm.R0, asm.R1))
+			} else {
+				b.emit(asm.SDiv.Reg32(asm.R0, asm.R1))
+			}
+		}
+		b.normalize(asm.R0, operation.Type)
+		return b.storeIR(operation.ID, asm.R0)
 	}
 	if isSigned(left.Type) {
 		negativeResult := asm.R2
@@ -6527,6 +6631,17 @@ func (b *backend) lowerConvert(conversion *InstructionIR) error {
 	return nil
 }
 
+func (b *backend) emitScalarLoad(dst, base asm.Register, off int16, typ types.Type) {
+	sz := b.scalarSize(typ)
+	if b.target != nil && b.target.HasMEMSX && isSigned(typ) && sz != asm.DWord {
+		b.emit(asm.LoadMemSX(dst, base, off, sz))
+		b.rememberCanonical(dst, typ)
+		return
+	}
+	b.emit(asm.LoadMem(dst, base, off, sz))
+	b.normalize(dst, typ)
+}
+
 func (b *backend) normalize(register asm.Register, typ types.Type) {
 	width := scalarWidth(typ)
 	if isBool(typ) {
@@ -6546,6 +6661,22 @@ func (b *backend) normalize(register asm.Register, typ types.Type) {
 		return
 	}
 	start := len(b.code)
+	if b.target != nil && b.target.HasMOVSX && isSigned(typ) {
+		switch width {
+		case 8:
+			b.emit(asm.MovSX8.Reg(register, register))
+		case 16:
+			b.emit(asm.MovSX16.Reg(register, register))
+		case 32:
+			b.emit(asm.MovSX32.Reg(register, register))
+		}
+		if b.collectMetrics {
+			b.metrics.normalizations++
+			b.metrics.normalizationInstructions += len(b.code) - start
+		}
+		b.setCanonical(register, representation)
+		return
+	}
 	b.emit(asm.Mov.Reg32(register, register))
 	if isSigned(typ) {
 		shift := int32(64 - width)
@@ -9488,6 +9619,41 @@ func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
 	b.mark(ready)
 	b.emit(asm.StoreMem(asm.R10, amount, asm.R0, asm.DWord), asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
 		asm.Mov.Imm(asm.R2, 0), asm.Mov.Reg(asm.R3, asm.R10), asm.Add.Imm(asm.R3, int32(b.fileDynptrSlot)), kfuncCall("bpf_dynptr_from_xdp"), asm.JNE.Imm(asm.R0, 0, fail))
+	if b.target != nil && b.target.HasDynptrSlice && maxLen > 0 && maxLen <= 64 {
+		fallbackRead := b.valueLabelIR(call.ID, "fragment_dynptr_read")
+		sliceReady := b.valueLabelIR(call.ID, "fragment_slice_ready")
+		b.emit(
+			asm.LoadMem(asm.R2, asm.R10, amount, asm.DWord),
+			asm.JNE.Imm(asm.R2, int32(maxLen), fallbackRead),
+		)
+		if err := b.loadIR(offset, asm.R2); err != nil {
+			return err
+		}
+		if err := b.loadIR(dst, asm.R3); err != nil {
+			return err
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(b.fileDynptrSlot)),
+			asm.LoadImm(asm.R4, maxLen, asm.DWord),
+			kfuncCall("bpf_dynptr_slice"),
+			asm.JEq.Imm(asm.R0, 0, fail),
+		)
+		if err := b.loadIR(dst, asm.R1); err != nil {
+			return err
+		}
+		b.emit(asm.JEq.Reg(asm.R0, asm.R1, sliceReady))
+		b.emitCopyFixedBytes(asm.R0, asm.R1, asm.R2, maxLen)
+		b.mark(sliceReady)
+		b.emit(
+			asm.LoadImm(asm.R0, maxLen, asm.DWord),
+			asm.StoreMem(asm.R10, count, asm.R0, asm.DWord),
+			asm.LoadMem(asm.R1, asm.R10, requested, asm.DWord),
+			asm.JEq.Reg(asm.R0, asm.R1, done),
+			asm.Ja.Label(eof),
+		)
+		b.mark(fallbackRead)
+	}
 	if err := b.loadIR(dst, asm.R1); err != nil {
 		return err
 	}
@@ -9507,6 +9673,25 @@ func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
 	b.emit(asm.StoreMem(asm.R10, errSlot, asm.R1, asm.DWord))
 	b.mark(done)
 	return nil
+}
+
+func (b *backend) emitCopyFixedBytes(src, dst, tmp asm.Register, n int64) {
+	var off int64
+	for off+8 <= n {
+		b.emit(asm.LoadMem(tmp, src, int16(off), asm.DWord), asm.StoreMem(dst, int16(off), tmp, asm.DWord))
+		off += 8
+	}
+	for off+4 <= n {
+		b.emit(asm.LoadMem(tmp, src, int16(off), asm.Word), asm.StoreMem(dst, int16(off), tmp, asm.Word))
+		off += 4
+	}
+	for off+2 <= n {
+		b.emit(asm.LoadMem(tmp, src, int16(off), asm.Half), asm.StoreMem(dst, int16(off), tmp, asm.Half))
+		off += 2
+	}
+	if off < n {
+		b.emit(asm.LoadMem(tmp, src, int16(off), asm.Byte), asm.StoreMem(dst, int16(off), tmp, asm.Byte))
+	}
 }
 
 type callFrameKey struct {

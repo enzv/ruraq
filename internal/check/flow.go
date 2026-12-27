@@ -5993,7 +5993,7 @@ func validateAnalyzerMutexFlowIR(function *FunctionIR, flow *functionAnalysis, r
 	if flow == nil {
 		return FormatError("sync.Mutex analysis requires MIR flow state")
 	}
-	return validateSyncMutexFlowIR(function, function.Blocks, resources, path, fset, contract, flow)
+	return validateSyncMutexFlowIR(function, function.Blocks, resources, path, fset, contract, nil, flow)
 }
 
 func functionHasSyncMutexCallsIR(function *FunctionIR) bool {

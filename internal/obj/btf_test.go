@@ -868,3 +868,46 @@ func TestBTFEnum64TypeTagOrderAndPointerTagRejection(t *testing.T) {
 		t.Fatalf("ResolveKernelProjectionFromReference(raw uintptr) unexpected error: %v", err)
 	}
 }
+
+func TestStripFlavorSuffixAndMMapable(t *testing.T) {
+	if got := StripFlavorSuffix("bpf_sock_destroy___v2"); got != "bpf_sock_destroy" {
+		t.Fatalf("StripFlavorSuffix = %q, want bpf_sock_destroy", got)
+	}
+	if got := StripFlavorSuffix("bpf_sock_destroy"); got != "bpf_sock_destroy" {
+		t.Fatalf("StripFlavorSuffix(plain) = %q, want bpf_sock_destroy", got)
+	}
+	rcu := KptrRCUType(&btf.Struct{Name: "task_struct"})
+	ptr, ok := rcu.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("KptrRCUType returned %T, want *btf.Pointer", rcu)
+	}
+	tag, ok := ptr.Target.(*btf.TypeTag)
+	if !ok || tag.Value != "kptr_rcu" {
+		t.Fatalf("KptrRCUType target = %#v, want TypeTag(kptr_rcu)", ptr.Target)
+	}
+
+	// BPF_F_MMAPABLE (1<<10) is set iff DataSection has Variables.
+	maps := map[string]*ebpf.MapSpec{
+		".rodata": {Name: ".rodata", Type: ebpf.Array, KeySize: 4},
+		".bss":    {Name: ".bss", Type: ebpf.Array, KeySize: 4},
+	}
+	descs := map[string]MapDescriptor{
+		".rodata": {Name: ".rodata", DataSection: true},
+		".bss":    {Name: ".bss", DataSection: true},
+	}
+	secs := []DataSection{
+		{Name: ".rodata", Data: make([]byte, 8), Size: 8, Align: 8, Variables: []DataVariable{{Name: "cfg", Offset: 0, Size: 8}}},
+		{Name: ".bss", Size: 8, Align: 8, NoBits: true},
+	}
+	normMaps, _, err := normDataMaps(maps, descs, secs)
+	if err != nil {
+		t.Fatalf("normDataMaps: %v", err)
+	}
+	const bpfFMMapable uint32 = 1 << 10
+	if normMaps[".rodata"].Flags&bpfFMMapable == 0 {
+		t.Fatalf(".rodata with vars missing BPF_F_MMAPABLE: flags=%#x", normMaps[".rodata"].Flags)
+	}
+	if normMaps[".bss"].Flags&bpfFMMapable != 0 {
+		t.Fatalf(".bss without vars unexpectedly set BPF_F_MMAPABLE: flags=%#x", normMaps[".bss"].Flags)
+	}
+}

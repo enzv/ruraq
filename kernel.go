@@ -75,6 +75,44 @@ func (t *Task) ReadUser(dst []byte, addr uintptr) error {
 	panic(errIntrinsic)
 }
 
+// UnderCgroup reports whether the task belongs to cgroup cg via
+// bpf_task_under_cgroup. It panics when called as an ordinary Go method.
+func (t *Task) UnderCgroup(cg *Cgroup) bool {
+	panic(errIntrinsic)
+}
+
+// Cgroup is an opaque handle to Linux struct cgroup. References returned by
+// [CgroupFromID] or [Cgroup.Acquire] must be released with [Cgroup.Close] when
+// non-nil.
+type Cgroup struct{ _ opaque[Cgroup] }
+
+// CgroupFromID looks up a cgroup by its 64-bit cgroup v2 ID via
+// bpf_cgroup_from_id and returns an owned reference, or nil if not found.
+// It panics when called as an ordinary Go method.
+func CgroupFromID(id uint64) *Cgroup {
+	panic(errIntrinsic)
+}
+
+// Acquire obtains an owned reference to c via bpf_cgroup_acquire.
+// It panics when called as an ordinary Go method.
+func (c *Cgroup) Acquire() *Cgroup {
+	panic(errIntrinsic)
+}
+
+var _ io.Closer = (*Cgroup)(nil)
+
+// Close releases a live non-nil cgroup reference via bpf_cgroup_release.
+// It panics when called as an ordinary Go method.
+func (c *Cgroup) Close() error {
+	panic(errIntrinsic)
+}
+
+// CurrentCgroupID returns the 64-bit cgroup v2 ID of the current task via
+// bpf_get_current_cgroup_id. It panics when called as an ordinary Go function.
+func CurrentCgroupID() uint64 {
+	panic(errIntrinsic)
+}
+
 // Socket is an opaque, non-allocatable kernel projection of Linux struct socket
 // used as a typed hook argument (for example in LSM socket_bind).
 type Socket struct{ _ opaque[Socket] }

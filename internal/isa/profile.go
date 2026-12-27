@@ -104,7 +104,9 @@ var (
 				asm.Sub,
 				asm.Mul,
 				asm.Div,
+				asm.SDiv,
 				asm.Mod,
+				asm.SMod,
 				asm.Neg,
 				asm.Or,
 				asm.And,
@@ -113,6 +115,9 @@ var (
 				asm.ArSh,
 				asm.Xor,
 				asm.Mov,
+				asm.MovSX8,
+				asm.MovSX16,
+				asm.MovSX32,
 				asm.Swap,
 			},
 			JumpOperations: []asm.JumpOp{
@@ -158,6 +163,9 @@ var (
 				asm.FnTaskPtRegs,
 				asm.FnTaskStorageGet,
 				asm.FnTaskStorageDelete,
+				asm.FnCgrpStorageGet,
+				asm.FnCgrpStorageDelete,
+				asm.FnGetCurrentCgroupId,
 				asm.FnMapLookupElem,
 				asm.FnMapUpdateElem,
 				asm.FnMapDeleteElem,
@@ -234,22 +242,30 @@ var (
 // Target describes the eBPF ISA, calling conventions, and kernel feature flags
 // available for code generation and verification.
 type Target struct {
-	ByteOrder           binary.ByteOrder
-	Instructions        InstructionForms
-	Entry               CallConvention
-	Helper              CallConvention
-	Subprogram          CallConvention
-	MaxStackBytes       int16
-	HasBPFLoop          bool
-	HasEnum64           bool
-	HasUserRingBuf      bool
-	HasKfuncMod         bool
-	HasIterNum          bool
-	HasRegPairRet16     bool
-	HasArenaTags        bool
-	HasKsockWQAndSendto bool
-	HasUnwindInsns      bool
-	HasSCEV             bool
+	ByteOrder            binary.ByteOrder
+	Instructions         InstructionForms
+	Entry                CallConvention
+	Helper               CallConvention
+	Subprogram           CallConvention
+	MaxStackBytes        int16
+	HasBPFLoop           bool
+	HasEnum64            bool
+	HasUserRingBuf       bool
+	HasKfuncMod          bool
+	HasIterNum           bool
+	HasMOVSX             bool
+	HasMEMSX             bool
+	HasBSWAP             bool
+	HasSDIV              bool
+	HasGOTOL             bool
+	HasDynptrSlice       bool
+	HasSleepableSpinLock bool
+	HasMapElemCount      bool
+	HasRegPairRet16      bool
+	HasArenaTags         bool
+	HasKsockWQAndSendto  bool
+	HasUnwindInsns       bool
+	HasSCEV              bool
 }
 
 // Profile records ISA feature availability derived from a Linux kernel version.
@@ -465,8 +481,39 @@ func TargetForBTF(spec *btf.Spec) Target {
 	t.HasEnum64 = hasEnum64(spec)
 	t.HasUserRingBuf = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_USER_RINGBUF")
 	t.HasKfuncMod = hasName("btf_kfunc_id_set") || t.HasUserRingBuf || t.HasIterNum
+	t.HasDynptrSlice = hasName("bpf_dynptr_slice")
+	t.HasMapElemCount = hasName("bpf_map_sum_elem_count")
 	t.HasKsockWQAndSendto = hasName("bpf_ksock_sendto")
 	t.HasArenaTags = hasName("bpf_arena_alloc_pages") && hasArenaTag(spec)
+	hasCPUv4 := t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
+		hasName("bpf_cpumask_create") || hasName("bpf_rbtree_add_impl") ||
+		hasName("bpf_cpuv4") || t.HasKsockWQAndSendto
+	if hasCPUv4 {
+		t.HasMOVSX = true
+		t.HasMEMSX = true
+		t.HasBSWAP = true
+		t.HasSDIV = true
+		t.HasGOTOL = true
+		t.HasSleepableSpinLock = true
+	}
+	if hasName("bpf_movsx") {
+		t.HasMOVSX = true
+	}
+	if hasName("bpf_memsx") {
+		t.HasMEMSX = true
+	}
+	if hasName("bpf_bswap") {
+		t.HasBSWAP = true
+	}
+	if hasName("bpf_sdiv") {
+		t.HasSDIV = true
+	}
+	if hasName("bpf_gotol") {
+		t.HasGOTOL = true
+	}
+	if hasName("bpf_sleepable_spinlock") {
+		t.HasSleepableSpinLock = true
+	}
 	if t.HasKsockWQAndSendto {
 		t.HasRegPairRet16 = true
 		t.HasUnwindInsns = true
@@ -545,7 +592,7 @@ func (f InstructionForms) Validate(i asm.Instruction) error {
 		switch {
 		case slices.Contains(f.JumpOperations, jumpOp):
 			ok = true
-		case cls == asm.JumpClass && jumpOp == asm.Ja:
+		case (cls == asm.JumpClass || cls == asm.Jump32Class) && jumpOp == asm.Ja:
 			ok = true
 		case cls == asm.JumpClass && jumpOp == asm.Exit:
 			ok = f.Exit
@@ -562,7 +609,7 @@ func (f InstructionForms) Validate(i asm.Instruction) error {
 				(f.FunctionReferences && i.IsFunctionReference() && i.Src == asm.PseudoFunc) ||
 				(f.WideImmediateLoads && i.IsConstantLoad(asm.DWord)))
 	case asm.LdXClass, asm.StClass, asm.StXClass:
-		isMem := mode == asm.MemMode
+		isMem := mode == asm.MemMode || (cls == asm.LdXClass && mode == asm.MemSXMode && sz != asm.DWord)
 		isAtomic := cls == asm.StXClass && mode == asm.AtomicMode &&
 			(sz == asm.Word || sz == asm.DWord) &&
 			slices.Contains(f.AtomicOperations, op.AtomicOp())
@@ -610,7 +657,7 @@ func (f InstructionForms) Effect(i asm.Instruction) InsnEffect {
 		aluOp := op.ALUOp()
 		eff.WritesDst = true
 		eff.Is32Bit = cls == asm.ALUClass
-		eff.ReadsDst = aluOp != asm.Mov
+		eff.ReadsDst = aluOp != asm.Mov && aluOp != asm.MovSX8 && aluOp != asm.MovSX16 && aluOp != asm.MovSX32
 		eff.ReadsSrc = aluOp != asm.Neg && aluOp != asm.Swap && isRegSrc
 	case asm.LdClass:
 		eff.WritesDst = true
@@ -995,9 +1042,45 @@ func evalALU(op asm.ALUOp, d, s uint64, is32, le bool) (uint64, bool) {
 		if s != 0 {
 			r = d / s
 		}
+	case asm.SDiv:
+		if s != 0 {
+			if is32 {
+				ds, ss := int32(d), int32(s)
+				if ds == -1<<31 && ss == -1 {
+					r = uint64(uint32(ds))
+				} else {
+					r = uint64(uint32(ds / ss))
+				}
+			} else {
+				ds, ss := int64(d), int64(s)
+				if ds == minInt64 && ss == -1 {
+					r = uint64(ds)
+				} else {
+					r = uint64(ds / ss)
+				}
+			}
+		}
 	case asm.Mod:
 		if s != 0 {
 			r = d % s
+		}
+	case asm.SMod:
+		if s != 0 {
+			if is32 {
+				ds, ss := int32(d), int32(s)
+				if ds == -1<<31 && ss == -1 {
+					r = 0
+				} else {
+					r = uint64(uint32(ds % ss))
+				}
+			} else {
+				ds, ss := int64(d), int64(s)
+				if ds == minInt64 && ss == -1 {
+					r = 0
+				} else {
+					r = uint64(ds % ss)
+				}
+			}
 		}
 	case asm.Neg:
 		r = -d
@@ -1019,6 +1102,12 @@ func evalALU(op asm.ALUOp, d, s uint64, is32, le bool) (uint64, bool) {
 		r = d ^ s
 	case asm.Mov:
 		r = s
+	case asm.MovSX8:
+		r = uint64(int64(int8(s)))
+	case asm.MovSX16:
+		r = uint64(int64(int16(s)))
+	case asm.MovSX32:
+		r = uint64(int64(int32(s)))
 	case asm.Swap:
 		if s != 16 && s != 32 && s != 64 {
 			return 0, false
@@ -1047,6 +1136,29 @@ func (v Val) ALU(op asm.ALUOp, rhs Val, is32 bool) (Val, error) {
 			return rhs.Trunc32(), nil
 		}
 		return rhs, nil
+	}
+	if op == asm.MovSX8 || op == asm.MovSX16 || op == asm.MovSX32 {
+		if rhs.Class != PtrScalar {
+			return Val{}, errInvalidISA
+		}
+		if c, ok := rhs.IsConst(); ok {
+			if r, ok := evalALU(op, 0, c, is32, false); ok {
+				return ValConst(r), nil
+			}
+		}
+		if is32 {
+			return ValRange(0, u32, 0, int64(u32)), nil
+		}
+		var smin, smax int64
+		switch op {
+		case asm.MovSX8:
+			smin, smax = -1<<7, 1<<7-1
+		case asm.MovSX16:
+			smin, smax = -1<<15, 1<<15-1
+		default:
+			smin, smax = -1<<31, 1<<31-1
+		}
+		return ValRange(0, maxUint64, smin, smax), nil
 	}
 	if v.Class == PtrUninit || (!isUnary && rhs.Class == PtrUninit) {
 		return Val{}, errInvalidISA
@@ -1091,7 +1203,7 @@ func (v Val) ALU(op asm.ALUOp, rhs Val, is32 bool) (Val, error) {
 			b = b.Trunc32()
 		}
 	}
-	if (op == asm.Div || op == asm.Mod) && b.UMin == 0 {
+	if (op == asm.Div || op == asm.Mod || op == asm.SDiv || op == asm.SMod) && b.UMin == 0 {
 		return Val{}, errInvalidISA
 	}
 	if x, k1 := a.IsConst(); k1 {
@@ -1124,6 +1236,8 @@ func (v Val) ALU(op asm.ALUOp, rhs Val, is32 bool) (Val, error) {
 	case asm.Div:
 		r.UMin = a.UMin / b.UMax
 		r.UMax = a.UMax / b.UMin
+	case asm.SDiv, asm.SMod:
+		// Signed division/modulo bounds stay conservative over the full scalar domain.
 	case asm.Mod:
 		if a.UMax < b.UMin {
 			r.UMin = a.UMin
@@ -1857,7 +1971,8 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 		}
 		switch cls {
 		case asm.ALUClass, asm.ALU64Class:
-			v, ok := evalALU(op.ALUOp(), r[in.Dst], sv, cls == asm.ALUClass, op.Endianness() == asm.LE)
+			le := cls == asm.ALUClass && op.Endianness() == asm.LE
+			v, ok := evalALU(op.ALUOp(), r[in.Dst], sv, cls == asm.ALUClass, le)
 			if !ok {
 				return errVMFault
 			}
@@ -1903,7 +2018,18 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 			}
 			switch {
 			case cls == asm.LdXClass:
-				r[in.Dst] = ReadLE(b)
+				val := ReadLE(b)
+				if op.Mode() == asm.MemSXMode {
+					switch sz {
+					case 1:
+						val = uint64(int64(int8(val)))
+					case 2:
+						val = uint64(int64(int16(val)))
+					case 4:
+						val = uint64(int64(int32(val)))
+					}
+				}
+				r[in.Dst] = val
 			case !atom:
 				val := r[in.Src]
 				if cls == asm.StClass {
@@ -2040,13 +2166,17 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 					pc++
 				}
 			default:
-				t := pc + 1 + int(in.Offset)
+				off := int(in.Offset)
+				if cls == asm.Jump32Class && j == asm.Ja {
+					off = int(int32(in.Constant))
+				}
+				t := pc + 1 + off
 				if ref := in.Reference(); ref != "" {
 					var ok bool
 					if t, ok = lbl[ref]; !ok {
 						return errVMFault
 					}
-				} else if idx, ok := rawIdx[rawPos[pc]+int(in.Width())+int(in.Offset)]; ok {
+				} else if idx, ok := rawIdx[rawPos[pc]+int(in.Width())+off]; ok {
 					t = idx
 				}
 				if j == asm.Ja || evalJump(j, cls == asm.Jump32Class, r[in.Dst], sv) {

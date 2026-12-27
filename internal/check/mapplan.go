@@ -88,6 +88,7 @@ var nativeMapKindMeta = map[ebpf.MapType]mapKindMeta{
 	ebpf.ArrayOfMaps:    {"array of maps", ""},
 	ebpf.HashOfMaps:     {"map of maps", "MaxEntries"},
 	ebpf.TaskStorage:    {"task storage", ""},
+	ebpf.CgroupStorage:  {"cgroup storage", ""},
 }
 
 func mapKindContractFromSpec(spec mir.MapSpec, name, capField string) mapKindContract {
@@ -176,6 +177,17 @@ func isKernelTaskPointerType(typ types.Type, ruraqPackagePath string) bool {
 		return false
 	}
 	return isRURAQType(ptr.Elem(), ruraqPackagePath, "Task")
+}
+
+func isKernelCgroupPointerType(typ types.Type, ruraqPackagePath string) bool {
+	if typ == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(typ).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return isRURAQType(ptr.Elem(), ruraqPackagePath, "Cgroup")
 }
 
 func resolveMapKind(named *types.Named, ruraqPackagePath string) (mapKindContract, bool) {
@@ -648,6 +660,8 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 			switch {
 			case isKernelTaskPointerType(u.Key(), ruraqPackagePath):
 				global.NativeMapKind = ebpf.TaskStorage
+			case isKernelCgroupPointerType(u.Key(), ruraqPackagePath):
+				global.NativeMapKind = ebpf.CgroupStorage
 			case isNetipPrefixType(u.Key()):
 				global.NativeMapKind = ebpf.LPMTrie
 			case isNetInterfaceType(u.Elem()):
@@ -1399,13 +1413,13 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 				MaxEntries:   innerMax,
 				PointerValue: innerPtrVal,
 			}
-		case ebpf.TaskStorage:
+		case ebpf.TaskStorage, ebpf.CgroupStorage:
 			if err := validateTaskStorageCapacity(object, pkg); err != nil {
 				return mapResource{}, err
 			}
 			m, ok := typ.(*types.Map)
 			if !ok {
-				return mapResource{}, mapError("ruraq: global %q is not a task storage map", global.Name)
+				return mapResource{}, mapError("ruraq: global %q is not a local storage map", global.Name)
 			}
 			resource.KeyType = types.Typ[types.Int32]
 			resource.ValueType = m.Elem()
@@ -1483,12 +1497,12 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		if pointer, ok := types.Unalias(resource.ValueType).Underlying().(*types.Pointer); ok &&
 			(resource.Kind == ebpf.Hash || resource.Kind == ebpf.LRUHash ||
 				resource.Kind == ebpf.PerCPUHash || resource.Kind == ebpf.LRUCPUHash ||
-				resource.Kind == ebpf.TaskStorage) {
+				resource.Kind == ebpf.TaskStorage || resource.Kind == ebpf.CgroupStorage) {
 			resource.PointerValue = true
 			resource.ValueType = pointer.Elem()
 		}
 	}
-	if (resource.Kind == ebpf.Hash || resource.Kind == ebpf.LRUHash || resource.Kind == ebpf.TaskStorage) && isTimeTimeType(resource.ValueType) {
+	if (resource.Kind == ebpf.Hash || resource.Kind == ebpf.LRUHash || resource.Kind == ebpf.TaskStorage || resource.Kind == ebpf.CgroupStorage) && isTimeTimeType(resource.ValueType) {
 		resource.TimeValue = true
 		resource.ValueType = types.Typ[types.Uint64]
 	}
@@ -2029,6 +2043,9 @@ func mapResourceType(t types.Type, path string) (mapKindContract, bool) {
 		if isKernelTaskPointerType(u.Key(), path) {
 			return nativeMapKindContract(ebpf.TaskStorage)
 		}
+		if isKernelCgroupPointerType(u.Key(), path) {
+			return nativeMapKindContract(ebpf.CgroupStorage)
+		}
 		if _, isInner := types.Unalias(u.Elem()).(*types.Map); isInner {
 			return nativeMapKindContract(ebpf.HashOfMaps)
 		}
@@ -2245,7 +2262,11 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 								if kind.Kind == ebpf.Stack {
 									return nil, reject(fn, instruction, "standalone len is unsupported for BPF_MAP_TYPE_STACK; use the LIFO idiom (if len(s) > 0 { v := s[len(s)-1]; ... }) or [N]V for indexed storage")
 								}
-								if kind.Kind != ebpf.Array && kind.Kind != ebpf.PerCPUArray && kind.Kind != ebpf.ProgramArray {
+								switch kind.Kind {
+								case ebpf.Array, ebpf.PerCPUArray, ebpf.ProgramArray:
+								case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash:
+									plan.OperationsIR[instruction] = global
+								default:
 									return nil, reject(fn, instruction, "len is unsupported for persistent BPF maps")
 								}
 							}
@@ -2330,8 +2351,11 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 							return nil, reject(fn, instruction, "map-of-maps outer entries can only be updated from userspace")
 						}
 					}
-					if kind, ok := mapResourceTypeForGlobal(global, path); ok && kind.Kind == ebpf.TaskStorage {
+					if kind, ok := mapResourceTypeForGlobal(global, path); ok && (kind.Kind == ebpf.TaskStorage || kind.Kind == ebpf.CgroupStorage) {
 						if key := taskStorageKeyIR(instruction); key != NoValue && staticallyNilResourceKeyIR(fn, key, make(map[ValueID]bool)) {
+							if kind.Kind == ebpf.CgroupStorage {
+								return nil, reject(fn, instruction, "CgroupStorage key must be a trusted, non-nil *Cgroup")
+							}
 							return nil, reject(fn, instruction, "TaskStorage key must be a trusted, non-nil *Task")
 						}
 					}

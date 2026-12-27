@@ -435,7 +435,8 @@ func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *chec
 	if usesIterNum {
 		types = append(types, bpf.IterNumKfuncBTFTypes()...)
 	}
-	if slices.Contains(obj.ReferencedKfuncNames(instructions), "bpf_dynptr_from_skb") {
+	kfuncs := obj.ReferencedKfuncNames(instructions)
+	if slices.Contains(kfuncs, "bpf_dynptr_from_skb") {
 		types = append(types, &btf.Func{
 			Name:    "bpf_dynptr_from_skb",
 			Linkage: btf.ExternFunc,
@@ -445,6 +446,33 @@ func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *chec
 					{Name: "s", Type: &btf.Pointer{Target: &btf.Struct{Name: "__sk_buff"}}},
 					{Name: "flags", Type: &btf.Int{Name: "u64", Size: 8}},
 					{Name: "ptr__uninit", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr"}}},
+				},
+			},
+		})
+	}
+	if slices.Contains(kfuncs, "bpf_dynptr_slice") {
+		types = append(types, &btf.Func{
+			Name:    "bpf_dynptr_slice",
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Pointer{Target: &btf.Void{}},
+				Params: []btf.FuncParam{
+					{Name: "ptr", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Struct{Name: "bpf_dynptr"}}}},
+					{Name: "offset", Type: &btf.Int{Name: "u32", Size: 4}},
+					{Name: "buffer__opt", Type: &btf.Pointer{Target: &btf.Void{}}},
+					{Name: "buffer__szk", Type: &btf.Int{Name: "u32", Size: 4}},
+				},
+			},
+		})
+	}
+	if slices.Contains(kfuncs, "bpf_map_sum_elem_count") {
+		types = append(types, &btf.Func{
+			Name:    "bpf_map_sum_elem_count",
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed},
+				Params: []btf.FuncParam{
+					{Name: "map", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Struct{Name: "bpf_map"}}}},
 				},
 			},
 		})
@@ -2288,7 +2316,7 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.target = targetIdentity{kind: targetKprobe, runtimeBound: true}
-		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "usdt.s":
+		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "uprobe.multi.s", "uretprobe.multi.s", "usdt.s":
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.explicitSection = true

@@ -6,6 +6,7 @@ package fixtures
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"os"
 	"ruraq.dev"
 )
@@ -1283,5 +1284,37 @@ func ComplexArithOps(ctx *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint64(pkt[24:32], math.Float64bits(imag(zdiff)))
 	binary.LittleEndian.PutUint64(pkt[32:40], math.Float64bits(real(zprod)))
 	binary.LittleEndian.PutUint64(pkt[40:48], math.Float64bits(imag(zprod)))
+	return ruraq.Pass
+}
+
+func CPUv4ArithAndSwap(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 40 {
+		return ruraq.Drop
+	}
+	a8 := int8(pkt[0])
+	a16 := int16(binary.LittleEndian.Uint16(pkt[2:4]))
+	a32 := int32(binary.LittleEndian.Uint32(pkt[4:8]))
+	b32 := int32(binary.LittleEndian.Uint32(pkt[8:12]))
+	a64 := int64(binary.LittleEndian.Uint64(pkt[12:20]))
+	b64 := int64(binary.LittleEndian.Uint64(pkt[20:28]))
+	if b32 == 0 || b64 == 0 {
+		return ruraq.Drop
+	}
+	widened := int64(a8) + int64(a16) + int64(a32)
+	q32 := a32 / b32
+	r32 := a32 % b32
+	q64 := a64 / b64
+	r64 := a64 % b64
+	sw16 := bits.ReverseBytes16(uint16(a16))
+	sw32 := bits.ReverseBytes32(uint32(q32))
+	sw64 := bits.ReverseBytes64(uint64(q64))
+
+	binary.LittleEndian.PutUint64(pkt[0:8], uint64(widened))
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(r32))
+	binary.LittleEndian.PutUint64(pkt[12:20], uint64(r64))
+	binary.LittleEndian.PutUint16(pkt[20:22], sw16)
+	binary.LittleEndian.PutUint32(pkt[24:28], sw32)
+	binary.LittleEndian.PutUint64(pkt[28:36], sw64)
 	return ruraq.Pass
 }

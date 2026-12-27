@@ -18930,6 +18930,8 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 	kernelIntrinsics := map[string]bool{
 		"CurrentCPU":                 true,
 		"CurrentTask":                true,
+		"CurrentCgroupID":            true,
+		"CgroupFromID":               true,
 		"AttachCookie":               true,
 		"TracedFuncIP":               true,
 		"FieldExists":                true,
@@ -18939,6 +18941,9 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*Tracing).FuncArg":         true,
 		"(*Tracing).FuncRet":         true,
 		"(*Task).ReadUser":           true,
+		"(*Task).UnderCgroup":        true,
+		"(*Cgroup).Acquire":          true,
+		"(*Cgroup).Close":            true,
 		"ProbeReadKernel":            true,
 		"ProbeReadUser":              true,
 		"(*Task).Acquire":            true,
@@ -20116,4 +20121,149 @@ func MapKeys[V any](values map[string]V) []string {
 
 func NativeLocalChannelRoundTrip[T comparable](source T, mutate func(*T)) LocalChannelOracleValue[T] {
 	return nativeLocalChannelRoundTrip(source, mutate)
+}
+
+func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
+	t.Parallel()
+
+	// Build a minimal synthetic BTF exposing bpf_dynptr_slice + bpf_map_sum_elem_count.
+	voidProto := &btf.FuncProto{Return: &btf.Void{}}
+	builder, err := btf.NewBuilder([]btf.Type{
+		&btf.Func{Name: "bpf_dynptr_slice", Type: voidProto},
+		&btf.Func{Name: "bpf_map_sum_elem_count", Type: voidProto},
+	}, nil)
+	if err != nil {
+		t.Fatalf("btf.NewBuilder: %v", err)
+	}
+	rawBTF, err := builder.Marshal(nil, nil)
+	if err != nil {
+		t.Fatalf("builder.Marshal: %v", err)
+	}
+	v4BTF, err := btf.LoadSpecFromReader(bytes.NewReader(rawBTF))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+
+	// CPUv4 codegen emits MovSX/LoadMemSX, BSwap, SDiv, SMod for CPUv4ArithAndSwap.
+	objBytes, err := CompileObject("testdata/numeric.go", "CPUv4ArithAndSwap", ebpf.XDP, &Options{
+		License:   "Dual BSD/GPL",
+		KernelBTF: v4BTF,
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(CPUv4ArithAndSwap): %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	prog := spec.Programs["CPUv4ArithAndSwap"]
+	if prog == nil {
+		t.Fatal("missing CPUv4ArithAndSwap program")
+	}
+	var hasSDiv, hasSMod, hasBSwap, hasSX bool
+	for _, ins := range prog.Instructions {
+		cls := ins.OpCode.Class()
+		if cls == asm.ALUClass || cls == asm.ALU64Class {
+			switch ins.OpCode.ALUOp() {
+			case asm.SDiv:
+				hasSDiv = true
+			case asm.SMod:
+				hasSMod = true
+			case asm.MovSX8, asm.MovSX16, asm.MovSX32:
+				hasSX = true
+			case asm.Swap:
+				if cls == asm.ALU64Class {
+					hasBSwap = true
+				}
+			}
+		}
+		if cls == asm.LdXClass && ins.OpCode.Mode() == asm.MemSXMode {
+			hasSX = true
+		}
+	}
+	if !hasSDiv || !hasSMod || !hasBSwap || !hasSX {
+		t.Fatalf("CPUv4ArithAndSwap missing CPUv4 insns: sdiv=%v smod=%v bswap=%v sx=%v", hasSDiv, hasSMod, hasBSwap, hasSX)
+	}
+
+	// Verify VM execution of CPUv4 ELF matches edge case MinInt32/-1 and MinInt64/-1.
+	pkt := make([]byte, 40)
+	v8, v16 := int8(-128), int16(-32768)
+	v32, d32 := int32(math.MinInt32), int32(-1)
+	v64, d64 := int64(math.MinInt64), int64(-1)
+	pkt[0] = byte(v8)
+	binary.LittleEndian.PutUint16(pkt[2:4], uint16(v16))
+	binary.LittleEndian.PutUint32(pkt[4:8], uint32(v32))
+	binary.LittleEndian.PutUint32(pkt[8:12], uint32(d32))
+	binary.LittleEndian.PutUint64(pkt[12:20], uint64(v64))
+	binary.LittleEndian.PutUint64(pkt[20:28], uint64(d64))
+	vmCtx := &isa.VMContext{Data: pkt}
+	ret, err := isa.InterpretObject(objBytes, "CPUv4ArithAndSwap", vmCtx)
+	if err != nil {
+		t.Fatalf("InterpretObject(CPUv4ArithAndSwap): %v", err)
+	}
+	if ret != 2 { // XDP_PASS
+		t.Fatalf("InterpretObject ret = %d, want 2", ret)
+	}
+	if got := binary.LittleEndian.Uint32(vmCtx.Data[8:12]); got != 0 {
+		t.Fatalf("MinInt32 %% -1 = %d, want 0", got)
+	}
+	if got := binary.LittleEndian.Uint64(vmCtx.Data[12:20]); got != 0 {
+		t.Fatalf("MinInt64 %% -1 = %d, want 0", got)
+	}
+
+	// len(m) on persistent hash map emits bpf_map_sum_elem_count when supported,
+	// and rejects with a capability error on portable targets without it.
+	if _, err := CompileObject("testdata/maps.go", "HashMapElemCount", ebpf.XDP, &Options{License: "Dual BSD/GPL"}); err == nil {
+		t.Fatal("CompileObject(HashMapElemCount portable) succeeded, want capability error")
+	}
+	cntBytes, err := CompileObject("testdata/maps.go", "HashMapElemCount", ebpf.XDP, &Options{
+		License:   "Dual BSD/GPL",
+		KernelBTF: v4BTF,
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(HashMapElemCount v4): %v", err)
+	}
+	cntSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(cntBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader(HashMapElemCount): %v", err)
+	}
+	foundSumKfunc := false
+	for _, ins := range cntSpec.Programs["HashMapElemCount"].Instructions {
+		if ins.IsKfuncCall() && ins.Reference() == "bpf_map_sum_elem_count" {
+			foundSumKfunc = true
+		}
+	}
+	if !foundSumKfunc {
+		t.Fatal("HashMapElemCount did not emit bpf_map_sum_elem_count kfunc call")
+	}
+
+	// CurrentCgroupID lowers to asm.FnGetCurrentCgroupId.
+	cgBytes, err := CompileObject("testdata/maps.go", "CurrentCgroupIDRead", ebpf.XDP, &Options{License: "Dual BSD/GPL"})
+	if err != nil {
+		t.Fatalf("CompileObject(CurrentCgroupIDRead): %v", err)
+	}
+	cgSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(cgBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader(CurrentCgroupIDRead): %v", err)
+	}
+	foundCgHelper := false
+	for _, ins := range cgSpec.Programs["CurrentCgroupIDRead"].Instructions {
+		if ins.IsBuiltinCall() && asm.BuiltinFunc(ins.Constant) == asm.FnGetCurrentCgroupId {
+			foundCgHelper = true
+		}
+	}
+	if !foundCgHelper {
+		t.Fatal("CurrentCgroupIDRead did not emit FnGetCurrentCgroupId helper call")
+	}
+
+	// uprobe.multi.s and uretprobe.multi.s contracts are sleepable AttachTraceUprobeMulti.
+	for _, sec := range []string{"uprobe.multi.s/bin/sh:main", "uretprobe.multi.s/bin/sh:main"} {
+		c, ok := mir.LookupContractBySection(sec)
+		if !ok {
+			t.Fatalf("LookupContractBySection(%q) not found", sec)
+		}
+		if c.ProgType != ebpf.Kprobe || c.AttachType != ebpf.AttachTraceUprobeMulti || c.Flags&mir.ContractSleepable == 0 {
+			t.Fatalf("LookupContractBySection(%q) = %+v, want Kprobe + AttachTraceUprobeMulti + ContractSleepable", sec, c)
+		}
+	}
 }

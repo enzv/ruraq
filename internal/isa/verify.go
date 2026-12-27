@@ -562,6 +562,14 @@ func AnalyzeAndVerifyWithOptions(insns asm.Instructions, frameUsed int16, initRe
 	ws.prepare(n)
 	defer verifierWorkspacePool.Put(ws)
 
+	rawPos := make([]int, n)
+	rawIdx := make(map[int]int, n)
+	for i, w := 0, 0; i < n; i++ {
+		rawPos[i] = w
+		rawIdx[w] = i
+		w += int(insns[i].Width())
+	}
+
 	// Build CFG successors and validate jump targets.
 	succs, succCount := ws.succs, ws.succCount
 	for i, inst := range insns {
@@ -570,12 +578,18 @@ func AnalyzeAndVerifyWithOptions(insns asm.Instructions, frameUsed int16, initRe
 			continue
 		}
 		if eff.IsJump || eff.IsBranch {
-			target := i + 1 + int(inst.Offset)
+			off := int(inst.Offset)
+			if inst.OpCode.Class() == asm.Jump32Class && inst.OpCode.JumpOp() == asm.Ja {
+				off = int(int32(inst.Constant))
+			}
+			target := i + 1 + off
 			if ref := inst.Reference(); ref != "" {
 				idx, found := symbols[ref]
 				if !found {
 					return nil, diag.Errorf("pre-emit: insn %d jumps to undefined label %q", i, ref)
 				}
+				target = idx
+			} else if idx, ok := rawIdx[rawPos[i]+int(inst.Width())+off]; ok {
 				target = idx
 			}
 			if target < 0 || target >= n {
@@ -914,6 +928,63 @@ func checkStackAccess(pc int, inst asm.Instruction, off, sz int32, iterSlots ite
 	return nil
 }
 
+const (
+	dynptrDerivedIDBit  uint32 = 1 << 31
+	nonOwningGraphIDBit uint32 = 1 << 30
+)
+
+func invalidateNonOwningGraphRefs(regs *[11]Val) {
+	for r := asm.R0; r <= asm.R9; r++ {
+		if regs[r].Class == PtrBTF && regs[r].ID&nonOwningGraphIDBit != 0 {
+			regs[r] = Val{}
+		}
+	}
+}
+
+func kfuncTrustedNonNullArgMask(name string) uint8 {
+	switch name {
+	case "bpf_task_acquire", "bpf_task_release",
+		"bpf_cgroup_acquire", "bpf_cgroup_release",
+		"bpf_sock_destroy",
+		"bpf_cpumask_acquire", "bpf_cpumask_release",
+		"bpf_cpumask_setall", "bpf_cpumask_clear",
+		"bpf_cpumask_empty", "bpf_cpumask_full",
+		"bpf_cpumask_any_distribute", "bpf_cpumask_first",
+		"bpf_cpumask_first_zero", "bpf_cpumask_weight",
+		"bpf_refcount_acquire_impl":
+		return 1 << 0 // R1
+	case "bpf_task_under_cgroup",
+		"bpf_cpumask_equal", "bpf_cpumask_intersects",
+		"bpf_cpumask_subset", "bpf_cpumask_copy",
+		"bpf_cpumask_any_and_distribute", "bpf_cpumask_first_and":
+		return (1 << 0) | (1 << 1) // R1, R2
+	case "bpf_cpumask_set_cpu", "bpf_cpumask_clear_cpu",
+		"bpf_cpumask_test_cpu", "bpf_cpumask_test_and_set_cpu",
+		"bpf_cpumask_test_and_clear_cpu",
+		"bpf_rbtree_add_impl", "bpf_rbtree_remove",
+		"bpf_list_push_front_impl", "bpf_list_push_back_impl":
+		return 1 << 1 // R2
+	case "bpf_cpumask_and", "bpf_cpumask_or", "bpf_cpumask_xor":
+		return (1 << 0) | (1 << 1) | (1 << 2) // R1, R2, R3
+	default:
+		return 0
+	}
+}
+
+func invalidateDynptrSlices(regs *[11]Val, startByte, size int) {
+	endByte := startByte + size
+	for r := asm.R0; r <= asm.R9; r++ {
+		if regs[r].Class != PtrBTF || regs[r].ID&dynptrDerivedIDBit == 0 {
+			continue
+		}
+		slotStart := int(regs[r].ID &^ dynptrDerivedIDBit)
+		slotEnd := slotStart + 16
+		if startByte < slotEnd && endByte > slotStart {
+			regs[r] = Val{}
+		}
+	}
+}
+
 func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedStackState, pktBytes *int32, iterSlots *iterSlotMask, maxStack int, hasRegPairRet16 bool) error {
 	op := inst.OpCode
 	class := op.Class()
@@ -944,16 +1015,30 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 		} else if eff.ReadsSrc {
 			rhs = regs[inst.Src]
 		}
+		isMovLike := alu == asm.Mov || alu == asm.MovSX8 || alu == asm.MovSX16 || alu == asm.MovSX32
 		if is32 {
-			if alu == asm.Mov && op.Source() == asm.RegSource && isKnownPtrClass(rhs.Class) {
+			if isMovLike && op.Source() == asm.RegSource && isKnownPtrClass(rhs.Class) {
 				return diag.Errorf("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Src)
 			}
-			if alu != asm.Mov && isKnownPtrClass(regs[inst.Dst].Class) {
+			if !isMovLike && isKnownPtrClass(regs[inst.Dst].Class) {
 				return diag.Errorf("pre-emit: insn %d (%v) performs 32-bit ALU on pointer %s", pc, inst, inst.Dst)
 			}
 		}
+		if (alu == asm.MovSX8 || alu == asm.MovSX16 || alu == asm.MovSX32) && op.Source() == asm.RegSource {
+			if isKnownPtrClass(rhs.Class) {
+				return diag.Errorf("pre-emit: insn %d (%v) performs sign-extending move on pointer %s", pc, inst, inst.Src)
+			}
+			if rhs.Class == PtrUnknown {
+				if is32 {
+					regs[inst.Dst] = ValRange(0, u32, 0, int64(u32))
+				} else {
+					regs[inst.Dst] = ValUnknownScalar()
+				}
+				return nil
+			}
+		}
 		dst := regs[inst.Dst]
-		if alu != asm.Mov && (dst.Class == PtrUnknown || op.Source() == asm.RegSource && rhs.Class == PtrUnknown) {
+		if !isMovLike && (dst.Class == PtrUnknown || op.Source() == asm.RegSource && rhs.Class == PtrUnknown) {
 			if !is32 && (alu == asm.Add || alu == asm.Sub) {
 				if alu == asm.Sub && op.Source() == asm.RegSource && rhs.Class >= PtrStack {
 					regs[inst.Dst] = ValUnknownScalar()
@@ -973,7 +1058,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 			}
 			return nil
 		}
-		if alu != asm.Mov && isKnownPtrClass(dst.Class) {
+		if !isMovLike && isKnownPtrClass(dst.Class) {
 			if alu != asm.Add && alu != asm.Sub {
 				return diag.Errorf("pre-emit: insn %d (%v) performs disallowed pointer arithmetic %s on %s", pc, inst, alu, inst.Dst)
 			}
@@ -993,7 +1078,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 			regs[inst.Dst] = res
 			return nil
 		}
-		if (alu == asm.Div || alu == asm.Mod) && rhs.Class == PtrScalar && rhs.UMin == 0 {
+		if (alu == asm.Div || alu == asm.Mod || alu == asm.SDiv || alu == asm.SMod) && rhs.Class == PtrScalar && rhs.UMin == 0 {
 			if c, ok := rhs.IsConst(); ok && c == 0 {
 				regs[inst.Dst] = ValConst(0)
 			} else if is32 {
@@ -1046,8 +1131,13 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 				v.Align = 1
 				regs[inst.Dst] = v
 			} else if sz < 8 {
-				lim := (uint64(1) << uint(sz*8)) - 1
-				regs[inst.Dst] = ValRange(0, lim, 0, int64(lim))
+				if op.Mode() == asm.MemSXMode {
+					half := int64(1) << uint(sz*8-1)
+					regs[inst.Dst] = ValRange(0, maxUint64, -half, half-1)
+				} else {
+					lim := (uint64(1) << uint(sz*8)) - 1
+					regs[inst.Dst] = ValRange(0, lim, 0, int64(lim))
+				}
 			} else {
 				regs[inst.Dst] = ValUnknownScalar()
 			}
@@ -1062,6 +1152,9 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 			v := ValPtr(PtrUnknown, 0, 0, 0)
 			v.Align = 1
 			regs[inst.Dst] = v
+		} else if op.Mode() == asm.MemSXMode {
+			half := int64(1) << uint(sz*8-1)
+			regs[inst.Dst] = ValRange(0, maxUint64, -half, half-1)
 		} else {
 			lim := (uint64(1) << uint(sz*8)) - 1
 			regs[inst.Dst] = ValRange(0, lim, 0, int64(lim))
@@ -1096,6 +1189,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 				}
 			}
 			stack.setRange(maxStack+int(off), int(sz), byteState)
+			invalidateDynptrSlices(regs, maxStack+int(off), int(sz))
 		}
 		if eff.WritesSrc {
 			regs[inst.Src] = ValUnknownScalar()
@@ -1108,7 +1202,27 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 	case asm.JumpClass, asm.Jump32Class:
 		if eff.IsCall {
 			if inst.IsKfuncCall() {
-				switch ref := inst.Reference(); ref {
+				ref := inst.Reference()
+				if mask := kfuncTrustedNonNullArgMask(ref); mask != 0 {
+					for argIdx := range uint8(5) {
+						if mask&(1<<argIdx) == 0 {
+							continue
+						}
+						reg := asm.R1 + asm.Register(argIdx)
+						if c, ok := regs[reg].IsConst(); ok && c == 0 {
+							return diag.Errorf("pre-emit: insn %d (%v) passes nil to non-nullable trusted kfunc %s arg %s", pc, inst, ref, reg)
+						}
+					}
+				}
+				switch ref {
+				case "bpf_rbtree_first":
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = Val{}
+					}
+					v := ValPtr(PtrBTF, nonOwningGraphIDBit|1, 0, FlagOffsetKnown)
+					v.Align = 8
+					regs[asm.R0] = v
+					return nil
 				case "bpf_iter_num_new":
 					slot, err := checkIterNumArg(pc, inst, regs[asm.R1], ref, maxStack)
 					if err != nil {
@@ -1141,6 +1255,43 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 					v := ValPtr(PtrBTF, 0, 0, FlagOffsetKnown)
 					v.Align = 4
 					regs[asm.R0] = v
+					return nil
+				case "bpf_dynptr_slice", "bpf_dynptr_slice_rdwr":
+					var derivedID uint32
+					if arg := regs[asm.R1]; arg.Class == PtrStack && arg.Flags&FlagOffsetKnown != 0 {
+						if pos := maxStack + int(arg.Off); pos >= 0 && pos < maxStack {
+							derivedID = dynptrDerivedIDBit | uint32(pos)
+						}
+					}
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = Val{}
+					}
+					v := ValPtr(PtrBTF, derivedID, 0, FlagOffsetKnown)
+					v.Align = 1
+					regs[asm.R0] = v
+					return nil
+				case "bpf_dynptr_file_discard":
+					if arg := regs[asm.R1]; arg.Class == PtrStack && arg.Flags&FlagOffsetKnown != 0 {
+						if pos := maxStack + int(arg.Off); pos >= 0 && pos < maxStack {
+							invalidateDynptrSlices(regs, pos, 16)
+						}
+					}
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = Val{}
+					}
+					regs[asm.R0] = ValUnknownScalar()
+					return nil
+				case "bpf_dynptr_from_xdp", "bpf_dynptr_from_skb", "bpf_dynptr_from_file":
+					if arg := regs[asm.R3]; arg.Class == PtrStack && arg.Flags&FlagOffsetKnown != 0 {
+						if pos := maxStack + int(arg.Off); pos >= 0 && pos < maxStack {
+							invalidateDynptrSlices(regs, pos, 16)
+							stack.setRange(pos, min(16, maxStack-pos), StackByteScalar)
+						}
+					}
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = Val{}
+					}
+					regs[asm.R0] = ValUnknownScalar()
 					return nil
 				case "bpf_iter_num_destroy":
 					slot, err := checkIterNumArg(pc, inst, regs[asm.R1], ref, maxStack)
@@ -1186,6 +1337,11 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 					v := ValPtr(PtrMapVal, 0, 0, FlagOffsetKnown)
 					v.Align = 8
 					regs[asm.R0] = v
+				case asm.FnGetSmpProcessorId:
+					regs[asm.R0] = ValRange(0, 1023, 0, 1023)
+				case asm.FnSpinUnlock:
+					invalidateNonOwningGraphRefs(regs)
+					regs[asm.R0] = ValUnknownScalar()
 				default:
 					regs[asm.R0] = ValUnknownScalar()
 				}

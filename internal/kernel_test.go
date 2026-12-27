@@ -11919,3 +11919,34 @@ func TestUnwindRecoverClosedChannelSend(t *testing.T) {
 		t.Fatalf("packet result = %d, want %d from native Go send-to-closed panic recovery", got, want)
 	}
 }
+
+func TestCPUv4Parity(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectIntegers)
+	t.Parallel()
+
+	makePkt := func(a8 int8, a16 int16, a32, b32 int32, a64, b64 int64) []byte {
+		p := make([]byte, 40)
+		p[0] = byte(a8)
+		binary.LittleEndian.PutUint16(p[2:4], uint16(a16))
+		binary.LittleEndian.PutUint32(p[4:8], uint32(a32))
+		binary.LittleEndian.PutUint32(p[8:12], uint32(b32))
+		binary.LittleEndian.PutUint64(p[12:20], uint64(a64))
+		binary.LittleEndian.PutUint64(p[20:28], uint64(b64))
+		return p
+	}
+
+	runCases(t, []testCase{
+		{
+			name:   "SignedArithAndSwap",
+			source: "testdata/numeric.go",
+			entry:  "CPUv4ArithAndSwap",
+			fn:     fixtures.CPUv4ArithAndSwap,
+			inputs: []any{
+				makePkt(-5, -1000, -17, 5, -1000000000003, 7),
+				makePkt(-128, -32768, math.MinInt32, -1, math.MinInt64, -1),
+				makePkt(127, 32767, 100, -3, 999999999999, -11),
+				makePkt(1, 2, 3, 0, 4, 5),
+			},
+		},
+	})
+}

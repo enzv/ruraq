@@ -28,6 +28,92 @@ func superoptAsmSize(size int) asm.Size {
 	}
 }
 
+// RelaxLongJumps rewrites unconditional jumps whose signed slot distance
+// exceeds the 16-bit offset range into 32-bit BPF_JMP32 | BPF_JA (GOTOL)
+// instructions when target supports HasGOTOL.
+func RelaxLongJumps(insns asm.Instructions, target *isa.Target) asm.Instructions {
+	if target == nil || !target.HasGOTOL || len(insns) == 0 {
+		return insns
+	}
+	symSlot := make(map[string]int)
+	rawPos := make([]int, len(insns))
+	for i, w := 0, 0; i < len(insns); i++ {
+		rawPos[i] = w
+		if sym := insns[i].Symbol(); sym != "" {
+			symSlot[sym] = w
+		}
+		w += int(insns[i].Width())
+	}
+	out := insns
+	cloned := false
+	for i, ins := range insns {
+		if ins.OpCode.Class() != asm.JumpClass || ins.OpCode.JumpOp() != asm.Ja {
+			continue
+		}
+		ref := ins.Reference()
+		if ref == "" {
+			continue
+		}
+		targetSlot, ok := symSlot[ref]
+		if !ok {
+			continue
+		}
+		delta := targetSlot - (rawPos[i] + int(ins.Width()))
+		if delta >= math.MinInt16 && delta <= math.MaxInt16 {
+			continue
+		}
+		if !cloned {
+			out = append(asm.Instructions(nil), insns...)
+			cloned = true
+		}
+		gotol := asm.Instruction{
+			OpCode:   asm.OpCode(asm.Jump32Class).SetJumpOp(asm.Ja),
+			Constant: int64(int32(delta)),
+		}
+		if sym := ins.Symbol(); sym != "" {
+			gotol = gotol.WithSymbol(sym)
+		}
+		out[i] = gotol
+	}
+	return out
+}
+
+// fuseMemSX fuses a zero-extending sub-64-bit load followed immediately by a
+// matching sign-extending register move on the same register into a single
+// BPF_MEMSX load instruction.
+func fuseMemSX(insns asm.Instructions, coreSymbols map[string]bool) asm.Instructions {
+	if len(insns) < 2 {
+		return insns
+	}
+	out := make(asm.Instructions, 0, len(insns))
+	for i := 0; i < len(insns); i++ {
+		cur := insns[i]
+		if i+1 < len(insns) && cur.OpCode.Class() == asm.LdXClass && cur.OpCode.Mode() == asm.MemMode {
+			next := insns[i+1]
+			if next.Symbol() == "" && !coreSymbols[next.Symbol()] &&
+				next.OpCode.Class() == asm.ALU64Class && next.OpCode.Source() == asm.RegSource &&
+				next.Dst == cur.Dst && next.Src == cur.Dst {
+				sz := cur.OpCode.Size()
+				alu := next.OpCode.ALUOp()
+				matched := (sz == asm.Byte && alu == asm.MovSX8) ||
+					(sz == asm.Half && alu == asm.MovSX16) ||
+					(sz == asm.Word && alu == asm.MovSX32)
+				if matched {
+					fused := asm.LoadMemSX(cur.Dst, cur.Src, cur.Offset, sz)
+					if sym := cur.Symbol(); sym != "" {
+						fused = fused.WithSymbol(sym)
+					}
+					out = append(out, fused)
+					i++
+					continue
+				}
+			}
+		}
+		out = append(out, cur)
+	}
+	return out
+}
+
 // Superoptimize runs the cost-guided BPF peephole and EPSO slice superoptimizer
 // over insns for up to 4 fixpoint iterations, gating every rewrite with K2 §6
 // verifier attributes and rolling back to contiguous-window rules if

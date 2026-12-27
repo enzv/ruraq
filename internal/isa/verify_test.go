@@ -446,3 +446,104 @@ func TestVerifyIterNumLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyDynptrSliceInvalidation(t *testing.T) {
+	t.Run("derived slice invalidated by parent dynptr discard", func(t *testing.T) {
+		insns := asm.Instructions{
+			// Init dynptr at stack[-16]
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, -16),
+			kfuncTestInsn("bpf_dynptr_from_xdp"),
+			// Derive slice into R6
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, -24),
+			asm.Mov.Imm(asm.R4, 8),
+			kfuncTestInsn("bpf_dynptr_slice"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			// Discard parent dynptr
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			kfuncTestInsn("bpf_dynptr_file_discard"),
+			// Dereferencing R6 after parent discard must be rejected
+			asm.LoadMem(asm.R0, asm.R6, 0, asm.DWord),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 24); err == nil || !strings.Contains(err.Error(), "uninitialized") {
+			t.Fatalf("VerifyEmitted(use-after-discard) = %v, want uninitialized register error", err)
+		}
+	})
+
+	t.Run("derived slice invalidated by stack overwrite of parent dynptr", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, -16),
+			kfuncTestInsn("bpf_dynptr_from_xdp"),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, -24),
+			asm.Mov.Imm(asm.R4, 8),
+			kfuncTestInsn("bpf_dynptr_slice"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			// Overwrite parent dynptr slot on stack
+			asm.StoreImm(asm.R10, -16, 0, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R6, 0, asm.DWord),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 24); err == nil || !strings.Contains(err.Error(), "uninitialized") {
+			t.Fatalf("VerifyEmitted(use-after-overwrite) = %v, want uninitialized register error", err)
+		}
+	})
+}
+
+func TestVerifyCurrentCPUBoundsAndTrustedKfuncNonNull(t *testing.T) {
+	t.Run("FnGetSmpProcessorId narrows R0 to [0, 1023]", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.FnGetSmpProcessorId.Call(),
+			asm.Return(),
+		}
+		attrs, err := AnalyzeAndVerify(insns, 0, true)
+		if err != nil {
+			t.Fatalf("AnalyzeAndVerify(FnGetSmpProcessorId) = %v, want nil", err)
+		}
+		got := attrs[1].Regs[asm.R0]
+		if got.MinU != 0 || got.MaxU != 1023 {
+			t.Fatalf("FnGetSmpProcessorId R0 bounds = [%d, %d], want [0, 1023]", got.MinU, got.MaxU)
+		}
+	})
+
+	t.Run("nil argument to ArgTrusted kfunc rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Imm(asm.R1, 0),
+			kfuncTestInsn("bpf_cgroup_release"),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 0); err == nil || !strings.Contains(err.Error(), "non-nullable trusted kfunc") {
+			t.Fatalf("VerifyEmitted(nil trusted arg) = %v, want non-nullable trusted kfunc error", err)
+		}
+	})
+
+	t.Run("non-owning rbtree ref invalidated by spin_unlock", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -8),
+			kfuncTestInsn("bpf_rbtree_first"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.FnSpinUnlock.Call(),
+			asm.LoadMem(asm.R0, asm.R6, 0, asm.DWord),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 16); err == nil || !strings.Contains(err.Error(), "uninitialized") {
+			t.Fatalf("VerifyEmitted(rbtree ref after spin_unlock) = %v, want uninitialized register error", err)
+		}
+	})
+}

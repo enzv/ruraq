@@ -683,3 +683,58 @@ func TestVMXDPAdjustAndUAPICodecs(t *testing.T) {
 		t.Fatal("unexpected UAPI context buffer length")
 	}
 }
+
+func TestCPUv4InstructionsAndVM(t *testing.T) {
+	t.Parallel()
+
+	// TargetForBTF enables CPUv4 capabilities when dynptr_slice is present.
+	specV4 := buildBTFSpec(t, btfVoidFunc("bpf_dynptr_slice"))
+	tv4 := TargetForBTF(specV4)
+	if !tv4.HasMOVSX || !tv4.HasMEMSX || !tv4.HasBSWAP || !tv4.HasSDIV || !tv4.HasGOTOL || !tv4.HasDynptrSlice || !tv4.HasSleepableSpinLock {
+		t.Fatalf("TargetForBTF(dynptr_slice) = %+v, want CPUv4 + dynptr_slice + sleepable spinlock", tv4)
+	}
+
+	// Verify and interpret MOVSX8/16/32, MEMSX B/H/W, BSWAP 16/32/64, SDIV/SMOD, and GOTOL.
+	insns := asm.Instructions{
+		// Store -5 (0xfb) at stack[-8], load with LoadMemSX byte -> -5
+		asm.Mov.Imm(asm.R1, 0xfb),
+		asm.StoreMem(asm.R10, -8, asm.R1, asm.Byte),
+		asm.LoadMemSX(asm.R2, asm.R10, -8, asm.Byte), // R2 = -5
+		// MovSX16 from 0xfffe (-2) -> -2
+		asm.Mov.Imm(asm.R3, 0xfffe),
+		asm.MovSX16.Reg(asm.R3, asm.R3), // R3 = -2
+		// SDiv: -5 / -2 = 2
+		asm.Mov.Reg(asm.R4, asm.R2),
+		asm.SDiv.Reg(asm.R4, asm.R3), // R4 = 2
+		// SMod: -5 % -2 = -1
+		asm.Mov.Reg(asm.R5, asm.R2),
+		asm.SMod.Reg(asm.R5, asm.R3), // R5 = -1
+		// R4 + R5 = 1
+		asm.Add.Reg(asm.R4, asm.R5), // R4 = 1
+		// BSwap 16 on 0x1234 -> 0x3412
+		asm.Mov.Imm(asm.R6, 0x1234),
+		asm.BSwap(asm.R6, asm.Half), // R6 = 0x3412
+		// Conditional branch keeps the fallback reachable while GOTOL jumps over it.
+		asm.JEq.Imm(asm.R4, 0, "alt"),
+		asm.Instruction{
+			OpCode:   asm.OpCode(asm.Jump32Class).SetJumpOp(asm.Ja),
+			Constant: 1,
+		},
+		asm.Mov.Imm(asm.R6, 0).WithSymbol("alt"),
+		asm.Add.Reg(asm.R6, asm.R4),
+		asm.Mov.Reg(asm.R0, asm.R6),
+		asm.Return(),
+	}
+	if err := VerifyEmitted(insns, 8); err != nil {
+		t.Fatalf("VerifyEmitted(CPUv4) failed: %v", err)
+	}
+	obj := buildMinimalBPFELF(t, "CPUv4Ops", insns)
+	got, err := InterpretObject(obj, "CPUv4Ops", &VMContext{})
+	if err != nil {
+		t.Fatalf("InterpretObject(CPUv4Ops): %v", err)
+	}
+	const want = uint64(0x3412 + 1)
+	if got != want {
+		t.Fatalf("InterpretObject(CPUv4Ops) = %#x, want %#x", got, want)
+	}
+}

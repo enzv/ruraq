@@ -60,6 +60,25 @@ func (x *XDP) ReadAt(p []byte, off int64) (n int, err error) {
 	return bytes.NewReader(x.Data).ReadAt(p, off)
 }
 
+// RXTimestamp returns the hardware receive timestamp for the packet via
+// bpf_xdp_metadata_rx_timestamp. On host execution it returns syscall.ENODATA.
+func (*XDP) RXTimestamp() (uint64, error) {
+	return 0, syscall.ENODATA
+}
+
+// RXHash returns the hardware receive hash and RSS hash type for the packet via
+// bpf_xdp_metadata_rx_hash. On host execution it returns syscall.ENODATA.
+func (*XDP) RXHash() (uint32, uint32, error) {
+	return 0, 0, syscall.ENODATA
+}
+
+// RXVLANTag returns the stripped VLAN protocol (TPID) and tag control
+// information (TCI) via bpf_xdp_metadata_rx_vlan_tag. On host execution it
+// returns syscall.ENODATA.
+func (*XDP) RXVLANTag() (uint16, uint16, error) {
+	return 0, 0, syscall.ENODATA
+}
+
 // TC identifies the opaque __sk_buff context used by supported packet
 // hooks. The selected hook determines which methods can be used.
 type TC struct {

@@ -1102,3 +1102,25 @@ func SimulatedBPFMapsParity(ctx *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint32(pkt[24:28], found)
 	return ruraq.Pass
 }
+
+var elemCountHash = make(map[uint32]uint64, 16)
+
+func HashMapElemCount(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	elemCountHash[1] = 7
+	n := uint64(len(elemCountHash))
+	binary.LittleEndian.PutUint64(pkt[0:8], n)
+	return ruraq.Pass
+}
+
+func CurrentCgroupIDRead(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], ruraq.CurrentCgroupID())
+	return ruraq.Pass
+}

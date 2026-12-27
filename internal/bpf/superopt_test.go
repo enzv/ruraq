@@ -1132,3 +1132,45 @@ func TestSuperopt2000InstructionBasicBlockStress(t *testing.T) {
 		t.Fatalf("Superoptimize R0 = %d, want %d", optState.Regs[asm.R0], wantState.Regs[asm.R0])
 	}
 }
+
+func TestRelaxLongJumpsAndFuseMemSX(t *testing.T) {
+	t.Parallel()
+
+	// fuseMemSX fuses LoadMem(B/H/W) + MovSX(8/16/32) into a single LoadMemSX.
+	seq := asm.Instructions{
+		asm.LoadMem(asm.R0, asm.R10, -4, asm.Half).WithSymbol("load_signed"),
+		asm.MovSX16.Reg(asm.R0, asm.R0),
+		asm.Return(),
+	}
+	fused := fuseMemSX(seq, nil)
+	if len(fused) != 2 {
+		t.Fatalf("fuseMemSX len = %d, want 2", len(fused))
+	}
+	if fused[0].OpCode != asm.LoadMemSXOp(asm.Half) || fused[0].Symbol() != "load_signed" {
+		t.Fatalf("fuseMemSX[0] = %v (sym=%q), want LoadMemSX(Half) with sym load_signed", fused[0], fused[0].Symbol())
+	}
+
+	// RelaxLongJumps rewrites >32767-slot Ja into Jump32Class | Ja (GOTOL).
+	const pad = 33000
+	longProg := make(asm.Instructions, 0, pad+3)
+	longProg = append(longProg, asm.Ja.Label("far_target"))
+	for range pad {
+		longProg = append(longProg, asm.Mov.Imm(asm.R0, 0))
+	}
+	longProg = append(longProg, asm.Mov.Imm(asm.R0, 42).WithSymbol("far_target"), asm.Return())
+
+	tgt := isa.Current
+	tgt.HasGOTOL = true
+	relaxed := RelaxLongJumps(longProg, &tgt)
+	if relaxed[0].OpCode.Class() != asm.Jump32Class || relaxed[0].OpCode.JumpOp() != asm.Ja || relaxed[0].Constant != pad {
+		t.Fatalf("RelaxLongJumps[0] = %v (const=%d), want Jump32Class|Ja const=%d", relaxed[0], relaxed[0].Constant, pad)
+	}
+	var st isa.VMState
+	st.Regs[asm.R10] = isa.MaxStackBytes
+	if err := isa.Interpret(relaxed, &st, 16); err != nil {
+		t.Fatalf("isa.Interpret(relaxed) error = %v", err)
+	}
+	if st.Regs[asm.R0] != 42 {
+		t.Fatalf("isa.Interpret(relaxed) R0 = %d, want 42", st.Regs[asm.R0])
+	}
+}
