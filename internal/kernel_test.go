@@ -43,6 +43,7 @@ import (
 	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
+	"ruraq.dev/internal/mir"
 	fixtures "ruraq.dev/internal/testdata"
 	"ruraq.dev/internal/testenv"
 )
@@ -12093,17 +12094,20 @@ func TestMapExtendedFlagsAndCgroupStorage(t *testing.T) {
 	target := isa.TargetForBTF(hostBTF)
 
 	for _, tc := range []struct {
-		name      string
-		entry     string
-		kind      ebpf.ProgramType
-		section   string
-		supported bool
-		runXDP    bool
+		name         string
+		entry        string
+		kind         ebpf.ProgramType
+		section      string
+		supported    bool
+		runXDP       bool
+		mapName      string
+		wantMapType  ebpf.MapType
+		wantMapFlags uint32
 	}{
-		{name: "Exclusive", entry: "MapExclusiveFlag", kind: ebpf.XDP, supported: target.HasLoadAcqStoreRel, runXDP: true},
-		{name: "Overwrite", entry: "MapOverwriteFlag", kind: ebpf.XDP, supported: target.HasRingbufOverwrite, runXDP: true},
-		{name: "ResizableHash", entry: "MapResizableHash", kind: ebpf.XDP, supported: target.HasResizableHash, runXDP: true},
-		{name: "CgroupStorage", entry: "MapCgroupStorage", kind: ebpf.Tracing, section: "tp_btf/cgroup_mkdir", supported: target.HasMapElemCount},
+		{name: "Exclusive", entry: "MapExclusiveFlag", kind: ebpf.XDP, supported: true, runXDP: true, mapName: "exclusiveHash", wantMapType: ebpf.Hash},
+		{name: "Overwrite", entry: "MapOverwriteFlag", kind: ebpf.XDP, supported: target.HasRingbufOverwrite, runXDP: true, mapName: "overwriteRing", wantMapType: ebpf.RingBuf, wantMapFlags: mir.BPFFlagRBOverwrite},
+		{name: "ResizableHash", entry: "MapResizableHash", kind: ebpf.XDP, supported: target.HasResizableHash, runXDP: true, mapName: "resizableHash", wantMapType: mir.MapTypeRHash},
+		{name: "CgroupStorage", entry: "MapCgroupStorage", kind: ebpf.Tracing, section: "tp_btf/cgroup_mkdir", supported: target.HasCgroupStorage, mapName: "cgrpCounts", wantMapType: ebpf.CgroupStorage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.supported {
@@ -12118,12 +12122,36 @@ func TestMapExtendedFlagsAndCgroupStorage(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CompileObject(%s): %v", tc.entry, err)
 			}
+			spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+			if err != nil {
+				t.Fatalf("LoadCollectionSpecFromReader(%s): %v", tc.entry, err)
+			}
+			mapSpec := spec.Maps[tc.mapName]
+			if mapSpec == nil {
+				t.Fatalf("%s: ELF missing map %q", tc.entry, tc.mapName)
+			}
+			if mapSpec.Type != tc.wantMapType {
+				t.Fatalf("%s: ELF map %q type = %v (%d), want %v (%d)", tc.entry, tc.mapName, mapSpec.Type, uint32(mapSpec.Type), tc.wantMapType, uint32(tc.wantMapType))
+			}
+			if tc.wantMapFlags != 0 && mapSpec.Flags&tc.wantMapFlags != tc.wantMapFlags {
+				t.Fatalf("%s: ELF map %q flags = %#x, want bits %#x", tc.entry, tc.mapName, mapSpec.Flags, tc.wantMapFlags)
+			}
 			col, err := testenv.LoadCollectionFromELF(t, tc.entry, elfBytes, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats})
 			if err != nil {
 				if errors.Is(err, ebpf.ErrNotSupported) {
 					testenv.SkipUnsupported(t, tc.name, "%s unsupported by running kernel: %v", tc.name, err)
 				}
 				t.Fatalf("load %s:\n%s", tc.entry, testenv.FormatKernelLoadError(err))
+			}
+			info, err := col.Maps[tc.mapName].Info()
+			if err != nil {
+				t.Fatalf("%s: map %q Info(): %v", tc.entry, tc.mapName, err)
+			}
+			if info.Type != tc.wantMapType {
+				t.Fatalf("%s: kernel map %q type = %v (%d), want %v (%d)", tc.entry, tc.mapName, info.Type, uint32(info.Type), tc.wantMapType, uint32(tc.wantMapType))
+			}
+			if tc.wantMapFlags != 0 && info.Flags&tc.wantMapFlags != tc.wantMapFlags {
+				t.Fatalf("%s: kernel map %q flags = %#x, want bits %#x", tc.entry, tc.mapName, info.Flags, tc.wantMapFlags)
 			}
 			if tc.runXDP {
 				pkt := make([]byte, minXDPPacketBytes)

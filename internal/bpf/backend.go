@@ -5039,8 +5039,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	if check.AnalysisPacketInstructionIR(b.analysis, instructionIR) &&
 		!(instructionIR.Operation == IROpIf &&
 			b.usesPacketTotalLengthGuard()) {
-		b.lowerPacketInstructionIR(instructionIR)
-		return nil
+		return b.lowerPacketInstructionIR(instructionIR)
 	}
 	if check.AnalysisFusedPacketCheckIR(b.analysis, instructionIR.ID) && !b.usesPacketTotalLengthGuard() {
 		return nil
@@ -10036,7 +10035,7 @@ func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
 	// On xdp.frags targets with bpf_xdp_pull_data and no live packet views,
 	// pull the requested prefix into the linear head so bpf_dynptr_slice hits
 	// the zero-copy path without exposing Pull as public API.
-	if b.contract.Section == "xdp.frags" && b.target.HasImplicitArgs &&
+	if b.contract.Section == "xdp.frags" && b.target.HasXDPPullData &&
 		(b.analysis == nil || len(b.analysis.PacketsIR) == 0) {
 		if offConst, ok := constantInt64IR(b.irFunction, offset); ok && offConst == 0 {
 			b.emit(

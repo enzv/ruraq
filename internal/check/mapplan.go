@@ -69,6 +69,7 @@ type mapKindMeta struct {
 
 var nativeMapKindMeta = map[ebpf.MapType]mapKindMeta{
 	ebpf.Hash:           {"map", "MaxEntries"},
+	mir.MapTypeRHash:    {"rhash map", "MaxEntries"},
 	ebpf.PerCPUHash:     {"percpu map", "MaxEntries"},
 	ebpf.LRUHash:        {"lru map", "MaxEntries"},
 	ebpf.LRUCPUHash:     {"lru,percpu map", "MaxEntries"},
@@ -679,6 +680,8 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				global.NativeMapKind = ebpf.LRUHash
 			case global.MapDirective != nil && global.MapDirective.PerCPU:
 				global.NativeMapKind = ebpf.PerCPUHash
+			case global.MapDirective != nil && global.MapDirective.RHash:
+				global.NativeMapKind = mir.MapTypeRHash
 			default:
 				global.NativeMapKind = ebpf.Hash
 			}
@@ -713,6 +716,8 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				global.NativeMapKind = ebpf.PerfEventArray
 			} else if global.MapDirective != nil && global.MapDirective.Queue {
 				global.NativeMapKind = ebpf.Queue
+			} else if global.MapDirective != nil && global.MapDirective.Overwrite {
+				global.NativeMapKind = ebpf.RingBuf
 			} else if u.Dir() == types.SendOnly {
 				global.NativeMapKind = ebpf.RingBuf
 			} else if u.Dir() == types.RecvOnly {
@@ -1335,7 +1340,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	if isNative {
 		typ := types.Unalias(object.Type())
 		switch contract.Kind {
-		case ebpf.Hash, ebpf.PerCPUHash, ebpf.LRUHash, ebpf.LRUCPUHash:
+		case ebpf.Hash, ebpf.PerCPUHash, ebpf.LRUHash, ebpf.LRUCPUHash, mir.MapTypeRHash:
 			m, ok := typ.(*types.Map)
 			if !ok {
 				return mapResource{}, mapError("ruraq: global %q is not a map", global.Name)
@@ -1501,12 +1506,13 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		if pointer, ok := types.Unalias(resource.ValueType).Underlying().(*types.Pointer); ok &&
 			(resource.Kind == ebpf.Hash || resource.Kind == ebpf.LRUHash ||
 				resource.Kind == ebpf.PerCPUHash || resource.Kind == ebpf.LRUCPUHash ||
+				resource.Kind == mir.MapTypeRHash ||
 				resource.Kind == ebpf.TaskStorage || resource.Kind == ebpf.CgroupStorage) {
 			resource.PointerValue = true
 			resource.ValueType = pointer.Elem()
 		}
 	}
-	if (resource.Kind == ebpf.Hash || resource.Kind == ebpf.LRUHash || resource.Kind == ebpf.TaskStorage || resource.Kind == ebpf.CgroupStorage) && isTimeTimeType(resource.ValueType) {
+	if (resource.Kind == ebpf.Hash || resource.Kind == ebpf.LRUHash || resource.Kind == mir.MapTypeRHash || resource.Kind == ebpf.TaskStorage || resource.Kind == ebpf.CgroupStorage) && isTimeTimeType(resource.ValueType) {
 		resource.TimeValue = true
 		resource.ValueType = types.Typ[types.Uint64]
 	}
@@ -2268,7 +2274,7 @@ func planResourcesIR(module *ModuleIR, sources sourcePackageMap, path string) (*
 								}
 								switch kind.Kind {
 								case ebpf.Array, ebpf.PerCPUArray, ebpf.ProgramArray:
-								case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash:
+								case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash, mir.MapTypeRHash:
 									plan.OperationsIR[instruction] = global
 								default:
 									return nil, reject(fn, instruction, "len is unsupported for persistent BPF maps")

@@ -250,57 +250,63 @@ var (
 // Target describes the eBPF ISA, calling conventions, and kernel feature flags
 // available for code generation and verification.
 type Target struct {
-	ByteOrder            binary.ByteOrder
-	Instructions         InstructionForms
-	Entry                CallConvention
-	Helper               CallConvention
-	Subprogram           CallConvention
-	MaxStackBytes        int16
-	HasBPFLoop           bool
-	HasEnum64            bool
-	HasUserRingBuf       bool
-	HasKfuncMod          bool
-	HasIterNum           bool
-	HasMOVSX             bool
-	HasMEMSX             bool
-	HasBSWAP             bool
-	HasSDIV              bool
-	HasGOTOL             bool
-	HasDynptrSlice       bool
-	HasDynptrCopy        bool
-	HasSleepableSpinLock bool
-	HasMapElemCount      bool
-	HasGlobalArgTags     bool
-	HasMayGoto           bool
-	HasBPFThrow          bool
-	HasFastcall          bool
-	HasPercpuKptr        bool
-	HasSessionProbe      bool
-	HasUniversalPidTgid  bool
-	HasLoadAcqStoreRel   bool
-	HasSignedArenaLoad   bool
-	HasStringKfuncs      bool
-	HasProgStream        bool
-	HasPrivateStack      bool
-	HasArrayNullElision  bool
-	HasUptr              bool
-	HasImplicitArgs      bool
-	HasStackArgsR11      bool
-	HasByValue16Args     bool
-	HasVoidGlobalFunc    bool
-	MaxCallFrames        uint8
-	HasCallX             bool
-	HasGotoX             bool
-	HasResizableHash     bool
-	HasGlobalPerCPUData  bool
-	HasArenaData         bool
-	HasRingbufOverwrite  bool
-	HasBTFLoc            bool
-	HasRegPairRet16      bool
-	HasArenaTags         bool
-	HasKsockWQAndSendto  bool
-	HasUnwindInsns       bool
-	HasSCEV              bool
+	ByteOrder             binary.ByteOrder
+	Instructions          InstructionForms
+	Entry                 CallConvention
+	Helper                CallConvention
+	Subprogram            CallConvention
+	MaxStackBytes         int16
+	HasBPFLoop            bool
+	HasEnum64             bool
+	HasUserRingBuf        bool
+	HasCgroupStorage      bool
+	HasNetnsCookie        bool
+	HasKfuncMod           bool
+	HasIterNum            bool
+	HasMOVSX              bool
+	HasMEMSX              bool
+	HasBSWAP              bool
+	HasSDIV               bool
+	HasGOTOL              bool
+	HasDynptrSlice        bool
+	HasDynptrCopy         bool
+	HasDynptrSkbMeta      bool
+	HasXDPPullData        bool
+	HasXDPRXMetadata      bool
+	HasSockAddrSetSunPath bool
+	HasSleepableSpinLock  bool
+	HasMapElemCount       bool
+	HasGlobalArgTags      bool
+	HasMayGoto            bool
+	HasBPFThrow           bool
+	HasFastcall           bool
+	HasPercpuKptr         bool
+	HasSessionProbe       bool
+	HasUniversalPidTgid   bool
+	HasLoadAcqStoreRel    bool
+	HasSignedArenaLoad    bool
+	HasStringKfuncs       bool
+	HasProgStream         bool
+	HasPrivateStack       bool
+	HasArrayNullElision   bool
+	HasUptr               bool
+	HasImplicitArgs       bool
+	HasStackArgsR11       bool
+	HasByValue16Args      bool
+	HasVoidGlobalFunc     bool
+	MaxCallFrames         uint8
+	HasCallX              bool
+	HasGotoX              bool
+	HasResizableHash      bool
+	HasGlobalPerCPUData   bool
+	HasArenaData          bool
+	HasRingbufOverwrite   bool
+	HasBTFLoc             bool
+	HasRegPairRet16       bool
+	HasArenaTags          bool
+	HasKsockWQAndSendto   bool
+	HasUnwindInsns        bool
+	HasSCEV               bool
 }
 
 // Profile records ISA feature availability derived from a Linux kernel version.
@@ -508,8 +514,28 @@ func hasEnumValue(spec *btf.Spec, enumName, valName string) bool {
 	return false
 }
 
+func hasAnyEnumValue(spec *btf.Spec, valName string) bool {
+	for t, err := range spec.All() {
+		if err != nil {
+			break
+		}
+		e, ok := t.(*btf.Enum)
+		if !ok {
+			continue
+		}
+		for _, v := range e.Values {
+			if v.Name == valName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // TargetForBTF derives a Target from kernel BTF capabilities, starting from
 // Current (portable 512-byte stack) and enabling features detected in spec.
+// Directly observable BTF capabilities (map types, helper enum values, kfunc
+// symbols, and FuncProto arity) are never inferred from unrelated symbols.
 func TargetForBTF(spec *btf.Spec) Target {
 	t := Current
 	if spec == nil {
@@ -519,13 +545,20 @@ func TargetForBTF(spec *btf.Spec) Target {
 		_, err := spec.AnyTypeByName(name)
 		return err == nil
 	}
+	// Directly proven BTF capabilities.
 	t.HasIterNum = hasName("bpf_iter_num_new") && hasName("bpf_iter_num_next") && hasName("bpf_iter_num_destroy")
 	t.HasBPFLoop = hasEnumValue(spec, "bpf_func_id", "BPF_FUNC_loop") || hasName("bpf_loop") || t.HasIterNum
 	t.HasEnum64 = hasEnum64(spec)
 	t.HasUserRingBuf = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_USER_RINGBUF")
+	t.HasCgroupStorage = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_CGRP_STORAGE")
+	t.HasNetnsCookie = hasEnumValue(spec, "bpf_func_id", "BPF_FUNC_get_netns_cookie")
 	t.HasKfuncMod = hasName("btf_kfunc_id_set") || t.HasUserRingBuf || t.HasIterNum
 	t.HasDynptrSlice = hasName("bpf_dynptr_slice")
 	t.HasDynptrCopy = hasName("bpf_dynptr_copy") && hasName("bpf_dynptr_memset")
+	t.HasDynptrSkbMeta = hasName("bpf_dynptr_from_skb_meta")
+	t.HasXDPPullData = hasName("bpf_xdp_pull_data")
+	t.HasXDPRXMetadata = hasName("bpf_xdp_metadata_rx_timestamp") && hasName("bpf_xdp_metadata_rx_hash") && hasName("bpf_xdp_metadata_rx_vlan_tag")
+	t.HasSockAddrSetSunPath = hasName("bpf_sock_addr_set_sun_path")
 	t.HasMapElemCount = hasName("bpf_map_sum_elem_count")
 	t.HasBPFThrow = hasName("bpf_throw")
 	t.HasSessionProbe = hasName("bpf_session_is_return") || hasName("bpf_session_cookie")
@@ -542,12 +575,15 @@ func TargetForBTF(spec *btf.Spec) Target {
 		}
 	}
 	t.HasImplicitArgs = hasWQImplicitArgs
-	t.HasResizableHash = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_RESIZABLE_HASH")
+	t.HasResizableHash = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_RHASH")
 	t.HasGotoX = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_INSN_ARRAY")
+	t.HasRingbufOverwrite = hasAnyEnumValue(spec, "BPF_F_RB_OVERWRITE")
+
+	// Inferred ISA and verifier capabilities without standalone BTF markers.
 	hasExtendedABI := t.HasKsockWQAndSendto || t.HasImplicitArgs || t.HasResizableHash || t.HasGotoX
 	hasAcquireReleaseISA := hasExtendedABI || t.HasStringKfuncs || t.HasProgStream ||
-		hasName("bpf_task_work_schedule_resume") || hasName("bpf_dynptr_from_skb_meta") ||
-		hasName("bpf_xdp_pull_data") || hasName("bpf_arena_reserve_pages") ||
+		hasName("bpf_task_work_schedule_resume") || t.HasDynptrSkbMeta ||
+		t.HasXDPPullData || hasName("bpf_arena_reserve_pages") ||
 		hasName("bpf_local_irq_save") || hasName("bpf_load_acq_store_rel")
 	hasDynamicControlISA := hasAcquireReleaseISA || t.HasBPFThrow || t.HasSessionProbe ||
 		hasName("bpf_iter_bits_new") || hasName("bpf_preempt_disable") ||
@@ -609,17 +645,13 @@ func TargetForBTF(spec *btf.Spec) Target {
 		t.HasSleepableSpinLock = true
 	}
 	if hasExtendedABI {
-		t.HasImplicitArgs = true
 		t.HasStackArgsR11 = true
 		t.HasByValue16Args = true
 		t.HasVoidGlobalFunc = true
 		t.MaxCallFrames = 16
 		t.HasCallX = true
-		t.HasGotoX = true
-		t.HasResizableHash = true
 		t.HasGlobalPerCPUData = true
 		t.HasArenaData = true
-		t.HasRingbufOverwrite = true
 		t.HasBTFLoc = true
 		t.HasRegPairRet16 = true
 		t.HasUnwindInsns = true

@@ -2259,9 +2259,9 @@ func (b *backend) lowerPacketGuardIR(branch *InstructionIR, guard packetGuardIR)
 		asm.Ja.Label(b.edgeTargetIR(block, block.Successors[guard.success])))
 }
 
-func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
+func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) error {
 	if b == nil || b.analysis == nil || instruction == nil {
-		return
+		return nil
 	}
 	a := b.analysis
 	switch instruction.Operation {
@@ -2269,56 +2269,55 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 		if guard, ok := analysisPacketGuardForInstructionIR(a, instruction); ok && !b.usesPacketTotalLengthGuard() {
 			b.lowerPacketGuardIR(instruction, guard)
 		}
-		return
+		return nil
 	case IROpStore:
 		if len(instruction.Args) == 2 && check.IsXDPDataFieldAddrIR(b.irFunction, instruction.Args[0], b.packagePath) {
-			_ = b.lowerXDPDataResizeIR(instruction)
-			return
+			return b.lowerXDPDataResizeIR(instruction)
 		}
 		if len(instruction.Args) < 2 || b.loadIR(instruction.Args[1], asm.R0) != nil || b.loadIR(instruction.Args[0], asm.R1) != nil {
-			return
+			return nil
 		}
 		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.Byte))
-		return
+		return nil
 	case IROpUnOp:
 		if len(instruction.Args) == 1 && check.IsXDPDataFieldAddrIR(b.irFunction, instruction.Args[0], b.packagePath) {
 			layout := b.packetLayout()
 			if !layout.hasDirectData {
-				return
+				return nil
 			}
 			b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, layout.dataOffset, layout.dataSize))
 			break
 		}
 		if len(instruction.Args) == 0 || b.loadIR(instruction.Args[0], asm.R1) != nil {
-			return
+			return nil
 		}
 		b.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.Byte))
 	case IROpCall:
 		if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData && b.contract.Kind == ebpf.SocketFilter {
 			// Socket filters may read __sk_buff.len but the verifier rejects
 			// direct access to __sk_buff.data/data_end.
-			return
+			return nil
 		} else if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData && b.contract.ContextClass == contextNetfilter {
 			b.loadNetfilterSKB(asm.R0)
 			b.emitCoreFieldLoad(asm.R0, asm.R0, netfilterPacketProjection.Root, 2, asm.DWord)
 		} else if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData {
 			layout := b.packetLayout()
 			if !layout.hasDirectData {
-				return
+				return nil
 			}
 			b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, layout.dataOffset, layout.dataSize))
 		} else {
 			// A packet length used only by its guard is emitted as part of the
 			// guard sequence, keeping the same fused verifier proof.
 			if check.AnalysisFusedPacketCheckIR(a, instruction.ID) && !b.usesPacketTotalLengthGuard() {
-				return
+				return nil
 			}
 			if instruction.Call == nil || len(instruction.Call.Args) == 0 {
-				return
+				return nil
 			}
 			view, ok := analysisPacketViewForIR(a, instruction.Call.Args[0])
 			if !ok {
-				return
+				return nil
 			}
 			if view.end < 0 {
 				switch {
@@ -2328,7 +2327,7 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 				default:
 					b.loadPacketEndIR(view.root, asm.R0)
 					if b.loadIR(instruction.Call.Args[0], asm.R1) != nil {
-						return
+						return nil
 					}
 					b.emit(asm.Sub.Reg(asm.R0, asm.R1))
 					if view.tailTrim != 0 {
@@ -2342,13 +2341,13 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 	default:
 		view, ok := analysisPacketViewForIR(a, instruction.ID)
 		if !ok || b.loadIR(view.root, asm.R0) != nil {
-			return
+			return nil
 		}
 		if view.start != 0 {
 			b.emit(asm.Add.Imm(asm.R0, int32(view.start)))
 		}
 	}
-	_ = b.storeIR(instruction.ID, asm.R0)
+	return b.storeIR(instruction.ID, asm.R0)
 }
 
 // specializePacketParametersIR is the packet-region propagation pass. It is
@@ -4243,14 +4242,26 @@ func (b *backend) lowerXDPDataResizeIR(inst *InstructionIR) error {
 	if !ok {
 		return FormatError("ctx.Data resize requires a proven packet slice view")
 	}
+	if view.start < 0 || view.start > math.MaxInt32 || view.tailTrim < 0 || view.tailTrim > math.MaxInt32 {
+		return FormatError("ctx.Data resize bounds exceed int32 range")
+	}
+	if view.end >= 0 && (view.end < view.start || view.end-view.start > math.MaxInt32) {
+		return FormatError("ctx.Data resize slice bounds are invalid")
+	}
+	resizeTrap := b.valueLabelIR(inst.ID, "xdp_data_resize_trap")
+	resizeDone := b.valueLabelIR(inst.ID, "xdp_data_resize_done")
+	emittedHelper := false
 	if view.start > 0 {
+		emittedHelper = true
 		b.emit(
 			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
 			asm.Mov.Imm(asm.R2, int32(view.start)),
 			kernelHelperInstruction(asm.FnXdpAdjustHead),
+			asm.JNE.Imm(asm.R0, 0, resizeTrap),
 		)
 	}
 	if view.end >= 0 {
+		emittedHelper = true
 		targetLen := int32(view.end - view.start)
 		skipTail := b.valueLabelIR(inst.ID, "xdp_data_tail_skip")
 		b.emit(
@@ -4264,16 +4275,23 @@ func (b *backend) lowerXDPDataResizeIR(inst *InstructionIR) error {
 			asm.Sub.Reg(asm.R3, asm.R2), // R3 = targetLen - pktLen (< 0)
 			asm.Mov.Reg(asm.R2, asm.R3),
 			kernelHelperInstruction(asm.FnXdpAdjustTail),
+			asm.JNE.Imm(asm.R0, 0, resizeTrap),
 		)
 		b.mark(skipTail)
-		return nil
-	}
-	if view.tailTrim > 0 {
+	} else if view.tailTrim > 0 {
+		emittedHelper = true
 		b.emit(
 			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
 			asm.Mov.Imm(asm.R2, -int32(view.tailTrim)),
 			kernelHelperInstruction(asm.FnXdpAdjustTail),
+			asm.JNE.Imm(asm.R0, 0, resizeTrap),
 		)
+	}
+	if emittedHelper {
+		b.emit(asm.Ja.Label(resizeDone))
+		b.mark(resizeTrap)
+		b.emitRuntimeTrap()
+		b.mark(resizeDone)
 	}
 	return nil
 }

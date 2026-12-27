@@ -440,6 +440,9 @@ const (
 	BPFFlagRBOverwrite uint32 = 1 << 19
 )
 
+// MapTypeRHash is the Linux UAPI BPF_MAP_TYPE_RHASH map type identifier (35).
+const MapTypeRHash ebpf.MapType = 35
+
 // Has reports whether all flags in f are set in m.
 func (m MapFlagMask) Has(f MapFlagMask) bool { return m&f == f }
 
@@ -450,11 +453,12 @@ var mapSpecs = func() []MapSpec {
 		kl, u32, ok, ov = MapTraitKeyless, MapTraitFixedU32Key, MapTraitOmitBTFKey, MapTraitOmitBTFVal
 		om, kp, dl, nc  = MapTraitOmitMaxEntries, MapTraitAllowKptr, MapTraitAllowDelete, MapTraitNoCap
 		lru, pc, qu     = MapFlagLRU, MapFlagPerCPU, MapFlagQueue
-		pf, bl          = MapFlagPerf, MapFlagBloom
+		pf, bl, rh      = MapFlagPerf, MapFlagBloom, MapFlagRHash
 		np, mm          = BPFFlagNoPrealloc, BPFFlagMMapable
 	)
 	return []MapSpec{
 		{GoMap, "", 0, ebpf.Hash, 0, kp | dl},
+		{GoMap, "", rh, MapTypeRHash, np, kp | dl},
 		{GoMap, "", pc, ebpf.PerCPUHash, 0, kp | dl},
 		{GoMap, "", lru, ebpf.LRUHash, 0, dl},
 		{GoMap, "", lru | pc, ebpf.LRUCPUHash, 0, kp | dl},
@@ -497,7 +501,7 @@ func LookupMapSpec(kind ebpf.MapType) (MapSpec, bool) {
 
 // ResolveMapSpec resolves a MapSpec from Go syntax kind, named ruraq type, and directive flags.
 func ResolveMapSpec(syntax MapSyntaxKind, named string, flags MapFlagMask) (MapSpec, bool) {
-	v := flags &^ (MapFlagPin | MapFlagExclusive | MapFlagOverwrite | MapFlagRHash)
+	v := flags &^ (MapFlagPin | MapFlagExclusive | MapFlagOverwrite)
 	for _, s := range mapSpecs {
 		if s.GoSyntax == syntax && s.NamedType == named && s.Directive == v {
 			return s, true

@@ -810,8 +810,10 @@ func TestLoadAcqStoreRelVMAndTarget(t *testing.T) {
 func TestImplicitArgsAndCallXGotoXTarget(t *testing.T) {
 	t.Parallel()
 
-	// 3-parameter bpf_wq_set_callback_impl signals KF_IMPLICIT_ARGS and extended ABI capabilities.
-	spec := buildBTFSpec(t, &btf.Func{
+	// 3-parameter bpf_wq_set_callback_impl signals KF_IMPLICIT_ARGS and inferred
+	// extended ABI capabilities, without falsely enabling directly proven BTF
+	// capabilities whose enum values are absent.
+	wqSpec := buildBTFSpec(t, &btf.Func{
 		Name: "bpf_wq_set_callback_impl",
 		Type: &btf.FuncProto{
 			Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
@@ -822,12 +824,43 @@ func TestImplicitArgsAndCallXGotoXTarget(t *testing.T) {
 			},
 		},
 	})
-	tgt := TargetForBTF(spec)
-	if !tgt.HasImplicitArgs || !tgt.HasStackArgsR11 || !tgt.HasByValue16Args || !tgt.HasVoidGlobalFunc ||
-		tgt.MaxCallFrames != 16 || !tgt.HasCallX || !tgt.HasGotoX || !tgt.HasResizableHash ||
-		!tgt.HasGlobalPerCPUData || !tgt.HasArenaData || !tgt.HasRingbufOverwrite || !tgt.HasBTFLoc {
-		t.Fatalf("TargetForBTF(KF_IMPLICIT_ARGS) = %+v, want all extended ABI capabilities", tgt)
+	wqTgt := TargetForBTF(wqSpec)
+	if !wqTgt.HasImplicitArgs || !wqTgt.HasStackArgsR11 || !wqTgt.HasByValue16Args || !wqTgt.HasVoidGlobalFunc ||
+		wqTgt.MaxCallFrames != 16 || !wqTgt.HasCallX || !wqTgt.HasGlobalPerCPUData || !wqTgt.HasArenaData || !wqTgt.HasBTFLoc {
+		t.Fatalf("TargetForBTF(KF_IMPLICIT_ARGS) = %+v, want inferred extended ABI capabilities", wqTgt)
 	}
+	if wqTgt.HasResizableHash || wqTgt.HasGotoX || wqTgt.HasRingbufOverwrite {
+		t.Fatalf("TargetForBTF(KF_IMPLICIT_ARGS) falsely enabled directly proven BTF capabilities: rhash=%v gotox=%v overwrite=%v",
+			wqTgt.HasResizableHash, wqTgt.HasGotoX, wqTgt.HasRingbufOverwrite)
+	}
+
+	// Directly proven enum capabilities require their exact BTF enum entries.
+	fullSpec := buildBTFSpec(t,
+		&btf.Enum{
+			Name: "bpf_map_type",
+			Size: 4,
+			Values: []btf.EnumValue{
+				{Name: "BPF_MAP_TYPE_CGRP_STORAGE", Value: 32},
+				{Name: "BPF_MAP_TYPE_INSN_ARRAY", Value: 34},
+				{Name: "BPF_MAP_TYPE_RHASH", Value: 35},
+			},
+		},
+		&btf.Enum{
+			Name: "",
+			Size: 4,
+			Values: []btf.EnumValue{
+				{Name: "BPF_F_RB_OVERWRITE", Value: 1 << 19},
+			},
+		},
+	)
+	fullTgt := TargetForBTF(fullSpec)
+	if !fullTgt.HasCgroupStorage || !fullTgt.HasResizableHash || !fullTgt.HasGotoX || !fullTgt.HasRingbufOverwrite {
+		t.Fatalf("TargetForBTF(map enums) = %+v, want direct BTF enum capabilities", fullTgt)
+	}
+	if fullTgt.HasImplicitArgs {
+		t.Fatalf("TargetForBTF(map enums) falsely enabled HasImplicitArgs")
+	}
+
 	if err := Current.Instructions.Validate(CallX(asm.R6)); err != nil {
 		t.Fatalf("Validate(CallX) = %v, want nil", err)
 	}

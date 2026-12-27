@@ -4804,7 +4804,7 @@ func (b *backend) lowerResourceInstructionIR(instruction *InstructionIR) error {
 		}
 		if instruction.Call.Builtin == "len" && len(instruction.Call.Args) == 1 {
 			switch r.Kind {
-			case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash:
+			case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash, mir.MapTypeRHash:
 				if b.target == nil || !b.target.HasMapElemCount {
 					return diag.WrapCode(diag.CodeCapability, FormatError("len(%s) is unsupported on this target (requires bpf_map_sum_elem_count)", r.Name))
 				}
