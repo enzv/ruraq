@@ -12772,6 +12772,20 @@ func TestNetworkDynptrAndFlowParity(t *testing.T) {
 				makeShrinkPkt(20, 15, 15),
 			},
 		},
+		{
+			name:   "PacketOverlapCopyAndClear",
+			source: "testdata/network.go",
+			entry:  "XDPPacketOverlapCopyAndClear",
+			fn:     fixtures.XDPPacketOverlapCopyAndClear,
+			inputs: []any{makeDynPkt(0x11, 0x22), makeShrinkPkt(24, 0x05, 0x09)},
+		},
+		{
+			name:   "PacketBackwardCopy",
+			source: "testdata/network.go",
+			entry:  "XDPPacketBackwardCopy",
+			fn:     fixtures.XDPPacketBackwardCopy,
+			inputs: []any{makeDynPkt(0x31, 0x44), makeShrinkPkt(24, 0x07, 0x0b)},
+		},
 	})
 
 	t.Run("DynptrSliceWrite", func(t *testing.T) {
@@ -12802,6 +12816,39 @@ func TestNetworkDynptrAndFlowParity(t *testing.T) {
 		}
 		if out[0] != 0x10^0xff || out[1] != 0xaa^0x55 || out[16] != (0x10^0xff)^(0xaa^0x55) {
 			t.Fatalf("XDPDynptrSliceWrite output mismatch: out[0]=%#x out[1]=%#x out[16]=%#x", out[0], out[1], out[16])
+		}
+	})
+
+	t.Run("PacketDynptrCopyKfunc", func(t *testing.T) {
+		testenv.RequireKernel(t)
+		hostBTF, err := testenv.KernelBTF()
+		if err != nil {
+			testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+		}
+		if !isa.TargetForBTF(hostBTF).HasDynptrCopy {
+			testenv.SkipUnavailable(t, "target kernel lacks bpf_dynptr_copy and bpf_dynptr_memset")
+		}
+		elfBytes, err := testCompileObject("testdata/network.go", "XDPPacketOverlapCopyAndClear", ebpf.XDP, &internal.Options{
+			License:   "GPL",
+			EnableBTF: true,
+			KernelBTF: hostBTF,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(XDPPacketOverlapCopyAndClear): %v", err)
+		}
+		col, err := testenv.LoadCollectionFromELF(t, "XDPPacketOverlapCopyAndClear", elfBytes, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats})
+		if err != nil {
+			t.Fatalf("load XDPPacketOverlapCopyAndClear (dynptr kfuncs):\n%s", testenv.FormatKernelLoadError(err))
+		}
+		input := makeDynPkt(0x11, 0x22)
+		wantPkt := slices.Clone(input)
+		wantVerdict := fixtures.XDPPacketOverlapCopyAndClear(&ruraq.XDP{Data: wantPkt})
+		if wantVerdict != ruraq.Pass {
+			t.Fatalf("native XDPPacketOverlapCopyAndClear = %v, want Pass", wantVerdict)
+		}
+		ret, out, err := col.Programs["XDPPacketOverlapCopyAndClear"].Test(slices.Clone(input))
+		if err != nil || ret != testenv.XDPPass || !bytes.Equal(out, wantPkt) {
+			t.Fatalf("XDPPacketOverlapCopyAndClear(dynptr kfuncs) = (%d, %x, %v), want (%d, %x, nil)", ret, out, err, testenv.XDPPass, wantPkt)
 		}
 	})
 }

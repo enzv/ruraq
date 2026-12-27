@@ -2850,10 +2850,13 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 				if _, fixed := copySliceLayoutOfIR(argument, analysis, analysis.Sizes); fixed && mir.CanWriteProvenance(prov, 0) {
 					return nil
 				}
+				if PacketDynptrClearAllowedIR(instruction, analysis) {
+					return nil
+				}
 			}
 			return semanticError(fset, instruction.Position, rejectProof, "built-in clear requires a pointer-free value with fixed local backing and proven bounds")
 		case "copy":
-			if _, _, ok := copySliceLayoutsOfIR(instruction, analysis); ok || semanticCopyFromBoundedStringIR(instruction, analysis) {
+			if _, _, ok := copySliceLayoutsOfIR(instruction, analysis); ok || semanticCopyFromBoundedStringIR(instruction, analysis) || PacketDynptrCopyAllowedIR(instruction, analysis) {
 				return nil
 			}
 			return semanticError(fset, instruction.Position, rejectProof, "built-in copy requires pointer-free slices with fixed local backing, proven bounds, and identical element types")

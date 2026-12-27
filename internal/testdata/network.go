@@ -571,3 +571,24 @@ func XDPFlowAndXFRM(ctx *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint32(pkt[20:24], uint32(proto))
 	return ruraq.Pass
 }
+
+func XDPPacketOverlapCopyAndClear(ctx *ruraq.XDP) ruraq.Verdict {
+	data := ctx.Bytes()
+	if len(data) < 20 {
+		return ruraq.Drop
+	}
+	n := copy(data[4:], data[:len(data)-4])
+	clear(data[:4])
+	data[0] = byte(n)
+	return ruraq.Pass
+}
+
+func XDPPacketBackwardCopy(ctx *ruraq.XDP) ruraq.Verdict {
+	data := ctx.Bytes()
+	if len(data) < 20 {
+		return ruraq.Drop
+	}
+	n := copy(data[:len(data)-4], data[4:])
+	data[19] = byte(n)
+	return ruraq.Pass
+}

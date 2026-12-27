@@ -8580,6 +8580,9 @@ func packetViewCoversIR(view PacketView, at *InstructionIR, size int64, guards m
 	if view.End >= 0 {
 		return size <= view.End-view.Start
 	}
+	if view.TailTrim > 0 {
+		size += view.TailTrim
+	}
 	if size == 0 {
 		return true
 	}
@@ -8663,7 +8666,7 @@ func analysisPlanPacketsIR(a *functionAnalysis, function *FunctionIR, contract C
 	}
 	a.PacketsIR = make(map[ValueID]PacketView, len(plan.Views))
 	for id, view := range plan.Views {
-		a.PacketsIR[id] = PacketView{Root: view.Root, Region: view.Region, Start: view.Start, End: view.End}
+		a.PacketsIR[id] = PacketView{Root: view.Root, Region: view.Region, Start: view.Start, End: view.End, TailTrim: view.TailTrim}
 	}
 	a.PacketGuardsIR = make(map[*InstructionIR]PacketGuard, len(plan.Guards))
 	for branch, guard := range plan.Guards {
@@ -8769,10 +8772,20 @@ func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localP
 					}
 					if len(instruction.Args) > 2 && instruction.Args[2] != NoValue {
 						high, known := constantInt64IR(function, instruction.Args[2])
-						if !known || high < low || !plan.CoversIR(view, instruction, high) {
+						if known {
+							if high < low || !plan.CoversIR(view, instruction, high) {
+								return PacketPlanIR{}, reject("packet slice exceeds proven packet bounds")
+							}
+							view.End = view.Start + high
+							view.TailTrim = 0
+						} else if trim, okTrim := packetLenRelativeSubIR(function, instruction.Args[2], instruction.Args[0]); okTrim && view.End < 0 {
+							if trim < 0 || !plan.CoversIR(view, instruction, low+trim) {
+								return PacketPlanIR{}, reject("packet slice exceeds proven packet bounds")
+							}
+							view.TailTrim += trim
+						} else {
 							return PacketPlanIR{}, reject("packet slice exceeds proven packet bounds")
 						}
-						view.End = view.Start + high
 					}
 					view.Start += low
 					if result := function.Value(instruction.ID); result != nil {
@@ -8829,12 +8842,21 @@ func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localP
 					if call.Builtin == "len" && len(call.Args) == 1 && call.Args[0] == operandID && isByteSliceType(value.Type) {
 						continue
 					}
+					if call.Builtin == "clear" && len(call.Args) == 1 && call.Args[0] == operandID && isByteSliceType(value.Type) {
+						if view.Region != regionPacketRW {
+							return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+						}
+						continue
+					}
 					if call.Builtin == "copy" && len(call.Args) == 2 && isByteSliceType(value.Type) {
 						dstID, srcID := call.Args[0], call.Args[1]
-						_, dstIsPkt := localPackets[dstID]
+						dstView, dstIsPkt := localPackets[dstID]
 						_, srcIsPkt := localPackets[srcID]
 						if dstIsPkt && srcIsPkt {
-							return PacketPlanIR{}, reject("packet view cannot grow or escape through this call")
+							if dstView.Region != regionPacketRW {
+								return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+							}
+							continue
 						}
 						if operandID == dstID && view.Region != regionPacketRW {
 							return PacketPlanIR{}, reject("cannot mutate a read-only packet")
@@ -12324,6 +12346,62 @@ func CopySliceLayoutOfIR(value *ValueIR, analysis *functionAnalysis, sizes types
 
 func CopySliceLayoutsOfIR(call *InstructionIR, analysis *functionAnalysis) (LocalSliceMemoryLayoutIR, LocalSliceMemoryLayoutIR, bool) {
 	return copySliceLayoutsOfIR(call, analysis)
+}
+
+// PacketDynptrCopyAllowedIR reports whether copy(dst, src) operates on two
+// byte slices backed by the writable packet context (allowing overlapping
+// memmove via bpf_dynptr_copy or bounded packet move).
+func PacketDynptrCopyAllowedIR(call *InstructionIR, analysis *functionAnalysis) bool {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 2 || analysis == nil || call.Block == nil || call.Block.Function == nil {
+		return false
+	}
+	fn := call.Block.Function
+	dst, src := fn.Value(call.Call.Args[0]), fn.Value(call.Call.Args[1])
+	if dst == nil || src == nil || !isByteSliceType(dst.Type) || !isByteSliceType(src.Type) {
+		return false
+	}
+	dstView, dstOK := analysisPacketViewForIR(analysis, dst.ID)
+	srcView, srcOK := analysisPacketViewForIR(analysis, src.ID)
+	return dstOK && srcOK && dstView.Region == regionPacketRW &&
+		(srcView.Region == regionPacketRW || srcView.Region == regionPacketRO)
+}
+
+// PacketDynptrClearAllowedIR reports whether clear(buf) operates on a writable
+// packet-backed byte slice.
+func PacketDynptrClearAllowedIR(call *InstructionIR, analysis *functionAnalysis) bool {
+	if call == nil || call.Call == nil || len(call.Call.Args) != 1 || analysis == nil || call.Block == nil || call.Block.Function == nil {
+		return false
+	}
+	arg := call.Block.Function.Value(call.Call.Args[0])
+	if arg == nil || !isByteSliceType(arg.Type) {
+		return false
+	}
+	view, ok := analysisPacketViewForIR(analysis, arg.ID)
+	return ok && view.Region == regionPacketRW
+}
+
+// packetLenRelativeSubIR recognizes `len(base) - k` (or `len(base)`) where k >= 0
+// is a compile-time constant, returning k.
+func packetLenRelativeSubIR(fn *FunctionIR, exprID, baseID ValueID) (int64, bool) {
+	v := fn.Value(exprID)
+	if v == nil || v.Kind != ValInstr || v.Def == nil {
+		return 0, false
+	}
+	inst := v.Def
+	if inst.Operation == IROpCall && inst.Call != nil && inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && inst.Call.Args[0] == baseID {
+		return 0, true
+	}
+	if inst.Operation == IROpBinOp && inst.Token == token.SUB && len(inst.Args) == 2 {
+		lhs := fn.Value(inst.Args[0])
+		if lhs != nil && lhs.Kind == ValInstr && lhs.Def != nil &&
+			lhs.Def.Operation == IROpCall && lhs.Def.Call != nil && lhs.Def.Call.Builtin == "len" &&
+			len(lhs.Def.Call.Args) == 1 && lhs.Def.Call.Args[0] == baseID {
+			if k, ok := constantInt64IR(fn, inst.Args[1]); ok && k >= 0 {
+				return k, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func ProvenanceForValueIR(value *ValueIR, at *InstructionIR, analysis *functionAnalysis) mir.MemProvenance {

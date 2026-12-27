@@ -239,10 +239,11 @@ type LocalSliceMemoryLayout struct {
 
 // PacketView describes a proven packet slice view in MIR.
 type PacketView struct {
-	Root   ValueID
-	Region RegionKind
-	Start  int64
-	End    int64
+	Root     ValueID
+	Region   RegionKind
+	Start    int64
+	End      int64
+	TailTrim int64
 }
 
 // PacketGuard describes a dominating packet bounds guard in MIR.

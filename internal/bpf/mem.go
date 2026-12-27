@@ -980,6 +980,9 @@ func (b *backend) lowerBuiltinCopyIR(call *InstructionIR) error {
 	if isStringType(sourceValue.Type) {
 		return b.lowerBuiltinCopyStringIR(call)
 	}
+	if handled, err := b.lowerPacketSliceCopyIR(call); handled || err != nil {
+		return err
+	}
 	destination, source, ok := check.CopySliceLayoutsOfIR(call, b.analysis)
 	if !ok {
 		return FormatError("built-in copy requires pointer-free slices with fixed local backing and proven bounds")
@@ -1425,6 +1428,9 @@ func (b *backend) lowerBuiltinClearIR(call *InstructionIR) error {
 	value := b.irValue(call.Call.Args[0])
 	if value == nil {
 		return FormatError("built-in clear operand has no local slice layout identity")
+	}
+	if handled, err := b.lowerPacketSliceClearIR(call); handled || err != nil {
+		return err
 	}
 	layout, ok := check.LocalSliceMemoryLayoutOfIR(value, b.analysis, b.sizes)
 	if !ok {
@@ -2313,6 +2319,9 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 						return
 					}
 					b.emit(asm.Sub.Reg(asm.R0, asm.R1))
+					if view.tailTrim != 0 {
+						b.emit(asm.Sub.Imm(asm.R0, int32(view.tailTrim)))
+					}
 				}
 			} else {
 				b.emit(asm.Mov.Imm(asm.R0, int32(view.end-view.start)))
@@ -4142,9 +4151,9 @@ func internStringLiteralsFromIR(module *ModuleIR, omitted map[*InstructionIR]boo
 type (
 	kernelFieldAccess = check.KernelFieldAccess
 	packetViewIR      struct {
-		root       ValueID
-		region     RegionKind
-		start, end int64
+		root                 ValueID
+		region               RegionKind
+		start, end, tailTrim int64
 	}
 )
 
@@ -4160,7 +4169,7 @@ func unwrapEmbeddedContextArgIR(function *FunctionIR, value *ValueIR, packagePat
 
 func analysisPacketViewForIR(a *functionAnalysis, id ValueID) (packetViewIR, bool) {
 	v, ok := check.AnalysisPacketViewForIR(a, id)
-	return packetViewIR{root: v.Root, region: v.Region, start: v.Start, end: v.End}, ok
+	return packetViewIR{root: v.Root, region: v.Region, start: v.Start, end: v.End, tailTrim: v.TailTrim}, ok
 }
 
 func analysisPacketGuardForInstructionIR(a *functionAnalysis, branch *InstructionIR) (packetGuardIR, bool) {
@@ -4200,4 +4209,298 @@ func constantInt64ValueIR(value *ValueIR) (int64, bool) {
 		return 0, false
 	}
 	return constant.Int64Val(constant.ToInt(value.Const))
+}
+
+func (b *backend) packetDynptrFromKfunc() (string, bool) {
+	switch b.contract.Kind {
+	case ebpf.XDP:
+		return "bpf_dynptr_from_xdp", true
+	case ebpf.SchedCLS, ebpf.SchedACT:
+		return "bpf_dynptr_from_skb", true
+	default:
+		return "", false
+	}
+}
+
+func (b *backend) loadPacketViewLengthIR(id ValueID, reg asm.Register) error {
+	view, ok := analysisPacketViewForIR(b.analysis, id)
+	if !ok {
+		return b.loadSliceDescriptorIR(id, "len", reg)
+	}
+	if view.end >= 0 {
+		b.emit(asm.Mov.Imm(reg, int32(view.end-view.start)))
+		return nil
+	}
+	b.loadPacketEndIR(view.root, reg)
+	scratch := asm.R5
+	if reg == asm.R5 {
+		scratch = asm.R4
+	}
+	if err := b.loadIR(id, scratch); err != nil {
+		return err
+	}
+	b.emit(asm.Sub.Reg(reg, scratch))
+	if view.tailTrim != 0 {
+		b.emit(asm.Sub.Imm(reg, int32(view.tailTrim)))
+	}
+	return nil
+}
+
+func (b *backend) lowerPacketSliceCopyIR(call *InstructionIR) (bool, error) {
+	if !check.PacketDynptrCopyAllowedIR(call, b.analysis) {
+		return false, nil
+	}
+	fromKfunc, ok := b.packetDynptrFromKfunc()
+	if !ok {
+		return false, nil
+	}
+	if b.packetDynptrSlot == 0 {
+		return true, FormatError("packet copy dynptr scratch was not allocated")
+	}
+	dstVal := b.irValue(call.Call.Args[0])
+	srcVal := b.irValue(call.Call.Args[1])
+	if dstVal == nil || srcVal == nil {
+		return true, FormatError("packet copy operand is missing from module IR")
+	}
+
+	// Compute n = min(len(dst), len(src)), clamped >= 0, and store as copy return value.
+	if err := b.loadPacketViewLengthIR(dstVal.ID, asm.R0); err != nil {
+		return true, err
+	}
+	if err := b.loadPacketViewLengthIR(srcVal.ID, asm.R1); err != nil {
+		return true, err
+	}
+	minDone := b.valueLabelIR(call.ID, "pkt_copy_min_done")
+	zeroLen := b.valueLabelIR(call.ID, "pkt_copy_zero")
+	done := b.valueLabelIR(call.ID, "pkt_copy_done")
+	b.emit(
+		asm.JLE.Reg(asm.R0, asm.R1, minDone),
+		asm.Mov.Reg(asm.R0, asm.R1),
+	)
+	b.mark(minDone)
+	b.emit(
+		asm.JSGT.Imm(asm.R0, 0, zeroLen),
+		asm.Mov.Imm(asm.R0, 0),
+	)
+	b.mark(zeroLen)
+	if err := b.storeIR(call.ID, asm.R0); err != nil {
+		return true, err
+	}
+	b.emit(asm.JEq.Imm(asm.R0, 0, done))
+
+	slot := b.packetDynptrSlot
+	b.emit(asm.StoreMem(asm.R10, slot+48, asm.R0, asm.DWord))
+
+	if b.target.HasDynptrCopy {
+		layout := b.packetLayout()
+		if err := b.loadIR(dstVal.ID, asm.R2); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(srcVal.ID, asm.R3); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.LoadMem(asm.R4, asm.R1, layout.dataOffset, layout.dataSize),
+			asm.Sub.Reg(asm.R2, asm.R4),
+			asm.Sub.Reg(asm.R3, asm.R4),
+			asm.StoreMem(asm.R10, slot+32, asm.R2, asm.DWord),
+			asm.StoreMem(asm.R10, slot+40, asm.R3, asm.DWord),
+			// Initialize dst dynptr at slot+0.
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(slot)),
+			kfuncCall(fromKfunc),
+			asm.JNE.Imm(asm.R0, 0, done),
+			// Initialize src dynptr at slot+16.
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(slot+16)),
+			kfuncCall(fromKfunc),
+			asm.JNE.Imm(asm.R0, 0, done),
+			// bpf_dynptr_copy(&dstDp, dstOff, &srcDp, srcOff, n)
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(slot)),
+			asm.LoadMem(asm.R2, asm.R10, slot+32, asm.DWord),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(slot+16)),
+			asm.LoadMem(asm.R4, asm.R10, slot+40, asm.DWord),
+			asm.LoadMem(asm.R5, asm.R10, slot+48, asm.DWord),
+			kfuncCall("bpf_dynptr_copy"),
+		)
+		b.mark(done)
+		return true, nil
+	}
+
+	// Portable memmove fallback for targets without bpf_dynptr_copy.
+	const maxBytes = 256
+	layout := b.packetLayout()
+	if err := b.loadIR(dstVal.ID, asm.R1); err != nil {
+		return true, err
+	}
+	if err := b.loadIR(srcVal.ID, asm.R2); err != nil {
+		return true, err
+	}
+	b.emit(
+		asm.StoreMem(asm.R10, slot+32, asm.R1, asm.DWord),
+		asm.StoreMem(asm.R10, slot+40, asm.R2, asm.DWord),
+	)
+	clampOK := b.valueLabelIR(call.ID, "pkt_copy_clamp")
+	revBranch := b.valueLabelIR(call.ID, "pkt_copy_rev")
+	fwdLoop := b.valueLabelIR(call.ID, "pkt_copy_fwd_loop")
+	revLoop := b.valueLabelIR(call.ID, "pkt_copy_rev_loop")
+	b.emit(
+		asm.LoadMem(asm.R3, asm.R10, slot+48, asm.DWord),
+		asm.JLE.Imm(asm.R3, maxBytes, clampOK),
+		asm.Mov.Imm(asm.R3, maxBytes),
+	)
+	b.mark(clampOK)
+	b.emit(
+		asm.StoreMem(asm.R10, slot+48, asm.R3, asm.DWord),
+		asm.JGT.Reg(asm.R1, asm.R2, revBranch),
+		// Forward copy: i = 0 .. n-1.
+		asm.Mov.Imm(asm.R3, 0),
+	)
+	b.mark(fwdLoop)
+	b.emit(
+		asm.LoadMem(asm.R0, asm.R10, slot+48, asm.DWord),
+		asm.JGE.Reg(asm.R3, asm.R0, done),
+		asm.JGE.Imm(asm.R3, maxBytes, done),
+		asm.LoadMem(asm.R4, asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMem(asm.R4, asm.R4, layout.dataEndOffset, layout.dataSize),
+		asm.LoadMem(asm.R2, asm.R10, slot+40, asm.DWord),
+		asm.Add.Reg(asm.R2, asm.R3),
+		asm.Mov.Reg(asm.R5, asm.R2),
+		asm.Add.Imm(asm.R5, 1),
+		asm.JGT.Reg(asm.R5, asm.R4, done),
+		asm.LoadMem(asm.R0, asm.R2, 0, asm.Byte),
+		asm.LoadMem(asm.R1, asm.R10, slot+32, asm.DWord),
+		asm.Add.Reg(asm.R1, asm.R3),
+		asm.Mov.Reg(asm.R5, asm.R1),
+		asm.Add.Imm(asm.R5, 1),
+		asm.JGT.Reg(asm.R5, asm.R4, done),
+		asm.StoreMem(asm.R1, 0, asm.R0, asm.Byte),
+		asm.Add.Imm(asm.R3, 1),
+		asm.Ja.Label(fwdLoop),
+	)
+	b.mark(revBranch)
+	b.emit(
+		// Reverse copy: i = n-1 .. 0.
+		asm.LoadMem(asm.R3, asm.R10, slot+48, asm.DWord),
+		asm.Sub.Imm(asm.R3, 1),
+	)
+	b.mark(revLoop)
+	b.emit(
+		asm.JSLT.Imm(asm.R3, 0, done),
+		asm.JGE.Imm(asm.R3, maxBytes, done),
+		asm.LoadMem(asm.R4, asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMem(asm.R4, asm.R4, layout.dataEndOffset, layout.dataSize),
+		asm.LoadMem(asm.R2, asm.R10, slot+40, asm.DWord),
+		asm.Add.Reg(asm.R2, asm.R3),
+		asm.Mov.Reg(asm.R5, asm.R2),
+		asm.Add.Imm(asm.R5, 1),
+		asm.JGT.Reg(asm.R5, asm.R4, done),
+		asm.LoadMem(asm.R0, asm.R2, 0, asm.Byte),
+		asm.LoadMem(asm.R1, asm.R10, slot+32, asm.DWord),
+		asm.Add.Reg(asm.R1, asm.R3),
+		asm.Mov.Reg(asm.R5, asm.R1),
+		asm.Add.Imm(asm.R5, 1),
+		asm.JGT.Reg(asm.R5, asm.R4, done),
+		asm.StoreMem(asm.R1, 0, asm.R0, asm.Byte),
+		asm.Sub.Imm(asm.R3, 1),
+		asm.Ja.Label(revLoop),
+	)
+	b.mark(done)
+	return true, nil
+}
+
+func (b *backend) lowerPacketSliceClearIR(call *InstructionIR) (bool, error) {
+	if !check.PacketDynptrClearAllowedIR(call, b.analysis) {
+		return false, nil
+	}
+	fromKfunc, ok := b.packetDynptrFromKfunc()
+	if !ok {
+		return false, nil
+	}
+	if b.packetDynptrSlot == 0 {
+		return true, FormatError("packet clear dynptr scratch was not allocated")
+	}
+	arg := b.irValue(call.Call.Args[0])
+	if arg == nil {
+		return true, FormatError("packet clear operand is missing from module IR")
+	}
+
+	if err := b.loadPacketViewLengthIR(arg.ID, asm.R0); err != nil {
+		return true, err
+	}
+	done := b.valueLabelIR(call.ID, "pkt_clear_done")
+	b.emit(asm.JSLE.Imm(asm.R0, 0, done))
+
+	slot := b.packetDynptrSlot
+	b.emit(asm.StoreMem(asm.R10, slot+48, asm.R0, asm.DWord))
+
+	if b.target.HasDynptrCopy {
+		layout := b.packetLayout()
+		if err := b.loadIR(arg.ID, asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.LoadMem(asm.R4, asm.R1, layout.dataOffset, layout.dataSize),
+			asm.Sub.Reg(asm.R2, asm.R4),
+			asm.StoreMem(asm.R10, slot+32, asm.R2, asm.DWord),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(slot)),
+			kfuncCall(fromKfunc),
+			asm.JNE.Imm(asm.R0, 0, done),
+			// bpf_dynptr_memset(&dp, off, n, 0)
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(slot)),
+			asm.LoadMem(asm.R2, asm.R10, slot+32, asm.DWord),
+			asm.LoadMem(asm.R3, asm.R10, slot+48, asm.DWord),
+			asm.Mov.Imm(asm.R4, 0),
+			kfuncCall("bpf_dynptr_memset"),
+		)
+		b.mark(done)
+		return true, nil
+	}
+
+	const maxBytes = 256
+	layout := b.packetLayout()
+	if err := b.loadIR(arg.ID, asm.R1); err != nil {
+		return true, err
+	}
+	clampOK := b.valueLabelIR(call.ID, "pkt_clear_clamp")
+	loop := b.valueLabelIR(call.ID, "pkt_clear_loop")
+	b.emit(
+		asm.StoreMem(asm.R10, slot+32, asm.R1, asm.DWord),
+		asm.LoadMem(asm.R3, asm.R10, slot+48, asm.DWord),
+		asm.JLE.Imm(asm.R3, maxBytes, clampOK),
+		asm.Mov.Imm(asm.R3, maxBytes),
+	)
+	b.mark(clampOK)
+	b.emit(
+		asm.StoreMem(asm.R10, slot+48, asm.R3, asm.DWord),
+		asm.Mov.Imm(asm.R3, 0),
+	)
+	b.mark(loop)
+	b.emit(
+		asm.LoadMem(asm.R0, asm.R10, slot+48, asm.DWord),
+		asm.JGE.Reg(asm.R3, asm.R0, done),
+		asm.JGE.Imm(asm.R3, maxBytes, done),
+		asm.LoadMem(asm.R4, asm.R10, b.contextSlot, asm.DWord),
+		asm.LoadMem(asm.R4, asm.R4, layout.dataEndOffset, layout.dataSize),
+		asm.LoadMem(asm.R1, asm.R10, slot+32, asm.DWord),
+		asm.Add.Reg(asm.R1, asm.R3),
+		asm.Mov.Reg(asm.R5, asm.R1),
+		asm.Add.Imm(asm.R5, 1),
+		asm.JGT.Reg(asm.R5, asm.R4, done),
+		asm.StoreImm(asm.R1, 0, 0, asm.Byte),
+		asm.Add.Imm(asm.R3, 1),
+		asm.Ja.Label(loop),
+	)
+	b.mark(done)
+	return true, nil
 }

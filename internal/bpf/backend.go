@@ -907,6 +907,7 @@ type backend struct {
 	objectValueScratch      int16
 	objectValueScratchSize  int
 	fileDynptrSlot          int16
+	packetDynptrSlot        int16
 	fileReadScratch         int16
 	zeroAggregateScratch    int16
 	labelsIR                map[*BlockIR]string
@@ -1909,6 +1910,15 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 							}
 						}
 					}
+				}
+				if callIR.Call != nil && b.packetDynptrSlot == 0 &&
+					(callIR.Call.Builtin == "copy" && check.PacketDynptrCopyAllowedIR(callIR, b.analysis) ||
+						callIR.Call.Builtin == "clear" && check.PacketDynptrClearAllowedIR(callIR, b.analysis)) {
+					off, err := b.allocateAligned(64, 8)
+					if err != nil {
+						return nil, wrapSourceError(fset, callIR.Position, err)
+					}
+					b.packetDynptrSlot = off
 				}
 				if callIR.Call != nil && b.fileDynptrSlot == 0 &&
 					(isNetfilterPacketReadAtIntrinsic(callIR.Call.StaticExt, b.packagePath) ||

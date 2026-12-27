@@ -267,6 +267,7 @@ type Target struct {
 	HasSDIV              bool
 	HasGOTOL             bool
 	HasDynptrSlice       bool
+	HasDynptrCopy        bool
 	HasSleepableSpinLock bool
 	HasMapElemCount      bool
 	HasGlobalArgTags     bool
@@ -450,8 +451,16 @@ type vm struct {
 	mapAddrs   map[string][2]uint64
 	handleMaps map[uint64]*VMMap
 	iterators  map[uint64]*[2]int32
+	dynptrs    map[uint64]*vmDynptr
 	xdpDataIdx int
 	xdpCtxIdx  int
+}
+
+type vmDynptr struct {
+	regionIdx int
+	off       uint32
+	size      uint32
+	rdonly    bool
 }
 
 func loadSpec(b []byte) (*ebpf.CollectionSpec, error) {
@@ -516,6 +525,7 @@ func TargetForBTF(spec *btf.Spec) Target {
 	t.HasUserRingBuf = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_USER_RINGBUF")
 	t.HasKfuncMod = hasName("btf_kfunc_id_set") || t.HasUserRingBuf || t.HasIterNum
 	t.HasDynptrSlice = hasName("bpf_dynptr_slice")
+	t.HasDynptrCopy = hasName("bpf_dynptr_copy") && hasName("bpf_dynptr_memset")
 	t.HasMapElemCount = hasName("bpf_map_sum_elem_count")
 	t.HasBPFThrow = hasName("bpf_throw")
 	t.HasSessionProbe = hasName("bpf_session_is_return") || hasName("bpf_session_cookie")
@@ -1898,6 +1908,81 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 			}
 		case "bpf_iter_num_destroy":
 			delete(e.iterators, p)
+		case "bpf_dynptr_from_xdp", "bpf_dynptr_from_skb":
+			dpAddr := r[asm.R3]
+			if _, err := e.resolve(dpAddr, 0, 16, true, false); err != nil {
+				return 0, errVMFault
+			}
+			if e.xdpDataIdx < 0 {
+				delete(e.dynptrs, dpAddr)
+				return ^uint64(21), nil
+			}
+			e.dynptrs[dpAddr] = &vmDynptr{
+				regionIdx: e.xdpDataIdx,
+				off:       0,
+				size:      uint32(len(e.regions[e.xdpDataIdx].data)),
+			}
+			return 0, nil
+		case "bpf_dynptr_copy":
+			dst := e.dynptrs[r[asm.R1]]
+			dstOff := uint32(r[asm.R2])
+			src := e.dynptrs[r[asm.R3]]
+			srcOff := uint32(r[asm.R4])
+			sz := uint32(r[asm.R5])
+			if dst == nil || src == nil || dst.rdonly {
+				return ^uint64(21), nil
+			}
+			if uint64(dstOff)+uint64(sz) > uint64(dst.size) || uint64(srcOff)+uint64(sz) > uint64(src.size) {
+				return ^uint64(6), nil // -E2BIG
+			}
+			dData := e.regions[dst.regionIdx].data
+			sData := e.regions[src.regionIdx].data
+			copy(dData[dst.off+dstOff:dst.off+dstOff+sz], sData[src.off+srcOff:src.off+srcOff+sz])
+			return 0, nil
+		case "bpf_dynptr_memset":
+			dst := e.dynptrs[r[asm.R1]]
+			off := uint32(r[asm.R2])
+			sz := uint32(r[asm.R3])
+			val := byte(r[asm.R4])
+			if dst == nil || dst.rdonly {
+				return ^uint64(21), nil
+			}
+			if uint64(off)+uint64(sz) > uint64(dst.size) {
+				return ^uint64(6), nil
+			}
+			dData := e.regions[dst.regionIdx].data
+			for i := uint32(0); i < sz; i++ {
+				dData[dst.off+off+i] = val
+			}
+			return 0, nil
+		case "bpf_dynptr_size":
+			dp := e.dynptrs[r[asm.R1]]
+			if dp == nil {
+				return ^uint64(21), nil
+			}
+			return uint64(dp.size), nil
+		case "bpf_dynptr_is_null":
+			if e.dynptrs[r[asm.R1]] == nil {
+				return 1, nil
+			}
+			return 0, nil
+		case "bpf_dynptr_adjust":
+			dp := e.dynptrs[r[asm.R1]]
+			start, end := uint32(r[asm.R2]), uint32(r[asm.R3])
+			if dp == nil || start > end || end > dp.size {
+				return ^uint64(21), nil
+			}
+			dp.off += start
+			dp.size = end - start
+			return 0, nil
+		case "bpf_dynptr_slice", "bpf_dynptr_slice_rdwr":
+			dp := e.dynptrs[r[asm.R1]]
+			off := uint32(r[asm.R2])
+			sz := uint32(r[asm.R4])
+			if dp == nil || (in.Reference() == "bpf_dynptr_slice_rdwr" && dp.rdonly) || uint64(off)+uint64(sz) > uint64(dp.size) {
+				return 0, nil
+			}
+			return e.regions[dp.regionIdx].base + uint64(dp.off+off), nil
 		default:
 			return 0, errVMFault
 		}
@@ -2443,6 +2528,7 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 		mapAddrs:   map[string][2]uint64{},
 		handleMaps: map[uint64]*VMMap{},
 		iterators:  map[uint64]*[2]int32{},
+		dynptrs:    map[uint64]*vmDynptr{},
 		xdpDataIdx: -1,
 		xdpCtxIdx:  -1,
 	}
