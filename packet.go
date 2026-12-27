@@ -60,23 +60,42 @@ func (x *XDP) ReadAt(p []byte, off int64) (n int, err error) {
 	return bytes.NewReader(x.Data).ReadAt(p, off)
 }
 
-// RXTimestamp returns the hardware receive timestamp for the packet via
-// bpf_xdp_metadata_rx_timestamp. On host execution it returns syscall.ENODATA.
-func (*XDP) RXTimestamp() (uint64, error) {
+// RXTimestamp returns the hardware receive timestamp in nanoseconds for the
+// packet via bpf_xdp_metadata_rx_timestamp. The timestamp origin and
+// availability depend on the NIC driver; callers receive syscall.EOPNOTSUPP
+// when the driver does not support the hint and syscall.ENODATA when the
+// packet carries no timestamp. On host execution it returns syscall.ENODATA.
+func (*XDP) RXTimestamp() (ns uint64, err error) {
 	return 0, syscall.ENODATA
 }
 
-// RXHash returns the hardware receive hash and RSS hash type for the packet via
-// bpf_xdp_metadata_rx_hash. On host execution it returns syscall.ENODATA.
-func (*XDP) RXHash() (uint32, uint32, error) {
+// RXHash returns the hardware receive hash and RSS hash type (XDP_RSS_TYPE_*)
+// for the packet via bpf_xdp_metadata_rx_hash. Both values are in host byte
+// order. Availability depends on the NIC driver; callers receive
+// syscall.EOPNOTSUPP when unsupported and syscall.ENODATA when absent. On host
+// execution it returns syscall.ENODATA.
+func (*XDP) RXHash() (hash, rssType uint32, err error) {
 	return 0, 0, syscall.ENODATA
 }
 
-// RXVLANTag returns the stripped VLAN protocol (TPID) and tag control
-// information (TCI) via bpf_xdp_metadata_rx_vlan_tag. On host execution it
-// returns syscall.ENODATA.
-func (*XDP) RXVLANTag() (uint16, uint16, error) {
+// RXVLANTag returns the stripped VLAN protocol (TPID, network byte order) and
+// tag control information (TCI, host byte order) via
+// bpf_xdp_metadata_rx_vlan_tag. Availability depends on the NIC driver;
+// callers receive syscall.EOPNOTSUPP when unsupported and syscall.ENODATA when
+// no VLAN tag was stripped. On host execution it returns syscall.ENODATA.
+func (*XDP) RXVLANTag() (tpid, tci uint16, err error) {
 	return 0, 0, syscall.ENODATA
+}
+
+// Pull linearizes the first n bytes of a possibly fragmented XDP packet via
+// bpf_xdp_pull_data and invalidates previous packet views. On host execution,
+// Data is already linear, so Pull succeeds when n <= len(Data) and returns
+// syscall.EINVAL otherwise.
+func (x *XDP) Pull(n uint32) error {
+	if uint64(n) > uint64(len(x.Data)) {
+		return syscall.EINVAL
+	}
+	return nil
 }
 
 // TC identifies the opaque __sk_buff context used by supported packet
@@ -98,12 +117,16 @@ func (*TC) Redirect(dev net.Interface) Verdict {
 }
 
 // MetadataBytes returns the packet's custom metadata buffer via
-// bpf_dynptr_from_skb_meta.
-func (*TC) MetadataBytes() []byte { return nil }
+// bpf_dynptr_from_skb_meta. It panics when called as an ordinary Go method.
+func (*TC) MetadataBytes() []byte {
+	panic(errIntrinsic)
+}
 
 // NetnsCookie returns the network namespace cookie for the packet via
-// bpf_get_netns_cookie.
-func (*TC) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*TC) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
 // CgroupSKB identifies a read-only cgroup socket-buffer program. Its
 // ingress or egress attach type is selected by the ELF section.
@@ -123,8 +146,10 @@ func (c *CgroupSKB) ReportCongestion() {
 }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*CgroupSKB) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*CgroupSKB) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
 // SocketFilter identifies a socket filter program (socket).
 type SocketFilter struct {
@@ -136,8 +161,10 @@ type SocketFilter struct {
 func (s *SocketFilter) Bytes() []byte { return s.Data }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*SocketFilter) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*SocketFilter) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
 // LWT identifies a lightweight-tunnel packet program. Its operation is
 // selected by the ELF section.
@@ -170,8 +197,10 @@ func (*SKSKB) Redirect(c net.Conn, ingress bool) Verdict {
 }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*SKSKB) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*SKSKB) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
 // Netfilter identifies an IPv4 or IPv6 Netfilter hook invocation.
 type Netfilter struct {
@@ -236,5 +265,7 @@ func (*SocketMessage) Redirect(c net.Conn, ingress bool) Verdict {
 }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*SocketMessage) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*SocketMessage) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}

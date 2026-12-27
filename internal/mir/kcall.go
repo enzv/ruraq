@@ -1698,22 +1698,13 @@ func buildOpSpecTable() []OpSpec {
 			Ret:       RetErr,
 		},
 		{
-			GoSym:        "bpf_xdp_pull_data",
+			GoSym:        "(*ruraq.XDP).Pull",
 			Category:     KfuncCall,
 			Kfunc:        "bpf_xdp_pull_data",
 			AllowedKinds: ProgTypeMask(eb.XDP),
 			Flags:        InvalidatesPkt,
 			Args:         [5]ArgKind{ArgCtx, ArgScalar},
 			Ret:          RetErr,
-		},
-		{
-			GoSym:    "(ruraq.Arena).Reserve",
-			Category: KfuncCall,
-			Kfunc:    "bpf_arena_reserve_pages",
-			Flags:    RequireGPL | OpArenaArg,
-			Resource: ResArena,
-			Args:     [5]ArgKind{ArgArena, ArgPtr, ArgScalar},
-			Ret:      RetErr,
 		},
 		{
 			GoSym:        "bpf_set_dentry_xattr",

@@ -7,7 +7,6 @@ import (
 	"io"
 	"iter"
 	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -107,7 +106,9 @@ func (t *Task) VMAs() iter.Seq[*KernelVMA] {
 }
 
 // Schedule schedules fn to run in task t's context via bpf_task_work_schedule.
-// It panics when called as an ordinary Go method.
+// Returning nil reports that the kernel accepted the scheduling request; it
+// does not guarantee future execution if the task exits or the work is
+// cancelled before running. It panics when called as an ordinary Go method.
 func (t *Task) Schedule(fn func(*Task)) error {
 	panic(errIntrinsic)
 }
@@ -255,14 +256,6 @@ func (Arena) Alloc[T any]() *T {
 // count and rejects unproven aliases, double release, leaks, and use after
 // release.
 func (Arena) Free[T any](object *T) {
-	panic(errIntrinsic)
-}
-
-// Reserve blocks a range of pages starting at addr in the arena address space
-// via bpf_arena_reserve_pages so the arena allocator does not hand them out.
-// Passing nil reserves pages from the arena base. It panics when called as an
-// ordinary Go method.
-func (Arena) Reserve(addr unsafe.Pointer, pages uint32) error {
 	panic(errIntrinsic)
 }
 

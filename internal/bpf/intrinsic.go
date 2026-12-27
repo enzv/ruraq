@@ -5627,15 +5627,25 @@ func (b *backend) lowerAtomicCall(call *InstructionIR) error {
 	}
 	storeMem := func(reg asm.Register) {
 		b.normalize(reg, plan.StorageType)
-		if plan.Shared && b.target != nil && b.target.HasLoadAcqStoreRel {
-			b.emit(isa.StoreRel(asm.R1, 0, reg, width))
+		if plan.Shared {
+			// Go sync/atomic requires sequential consistency. BPF_STORE_REL lowers to a
+			// plain store on x86-64, permitting Store-Load reordering; use BPF_XCHG so
+			// stores establish a full memory barrier across all architectures.
+			b.emit(asm.Xchg.Mem(asm.R1, reg, width, 0))
 			return
 		}
 		b.emit(asm.StoreMem(asm.R1, 0, reg, width))
 	}
 	if plan.Operation == atomicLoad {
-		if plan.Shared && b.target != nil && b.target.HasLoadAcqStoreRel {
-			b.emit(isa.LoadAcq(asm.R0, asm.R1, 0, width))
+		if plan.Shared {
+			if b.target != nil && b.target.HasLoadAcqStoreRel {
+				b.emit(isa.LoadAcq(asm.R0, asm.R1, 0, width))
+			} else {
+				b.emit(
+					asm.Mov.Imm(asm.R0, 0),
+					asm.FetchAdd.Mem(asm.R1, asm.R0, width, 0),
+				)
+			}
 			b.normalize(asm.R0, plan.StorageType)
 			return storeResult(asm.R0)
 		}
@@ -5770,6 +5780,8 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
 		case "RXHash", "RXVLANTag":
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
+		case "Pull":
+			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
 		case "MetadataBytes":
 			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
 		case "SetUnixPath":
@@ -5784,8 +5796,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
 		case "Acquire", "Close":
 			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
-		case "Reserve":
-			return isArenaReceiverType(rt, packagePath) && np == 2 && nr == 1
 		}
 		return false
 	}
@@ -5796,16 +5806,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 		return np == 0 && nr == 1
 	}
 	return false
-}
-
-func isArenaReceiverType(t types.Type, packagePath string) bool {
-	u := types.Unalias(t)
-	if ptr, ok := u.(*types.Pointer); ok {
-		u = types.Unalias(ptr.Elem())
-	}
-	named, ok := u.(*types.Named)
-	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
-		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "Arena"
 }
 
 func extendedIntrinsicSlotNeeds(fn *ExternalFunc, packagePath string) (valBytes, auxBytes, scratchBytes int, hasTuple bool) {
@@ -5978,6 +5978,16 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		b.mark(doneLabel)
 		return true, nil
 
+	case "Pull":
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_xdp_pull_data"),
+		)
+		return true, b.emitErrnoAsErrorResult(call.ID, "xdp_pull")
+
 	case "MetadataBytes":
 		// TC __sk_buff: data is at offset 76, data_meta is at offset 140.
 		emptyLabel := b.valueLabelIR(call.ID, "tc_meta_empty")
@@ -6134,29 +6144,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 	case "Tasks", "Threads", "VMAs", "Descendants", "KmemCaches", "DMABufs":
 		// Producer call returns an iter.Seq descriptor consumed by lowerKernelSeqCall.
 		return true, nil
-
-	case "Reserve":
-		var arenaName string
-		for name, r := range b.mapResources {
-			if r.Kind == ebpf.Arena {
-				arenaName = name
-				break
-			}
-		}
-		if arenaName == "" {
-			return true, FormatError("Arena.Reserve requires a declared package-level Arena")
-		}
-		if err := b.loadIR(argAt(0), asm.R2); err != nil {
-			return true, err
-		}
-		if err := b.loadIR(argAt(1), asm.R3); err != nil {
-			return true, err
-		}
-		b.emit(
-			asm.LoadMapPtr(asm.R1, 0).WithReference(arenaName),
-			kfuncCall("bpf_arena_reserve_pages"),
-		)
-		return true, b.emitErrnoAsErrorResult(call.ID, "arena_reserve")
 	}
 	return false, nil
 }

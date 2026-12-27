@@ -12623,7 +12623,6 @@ func TestKernelIteratorsAndArena(t *testing.T) {
 		{name: "IterBits", source: "testdata/control.go", entry: "ControlIterBits", supported: true},
 		{name: "IterKmemCaches", source: "testdata/control.go", entry: "ControlIterKmemCaches", supported: target.HasLoadAcqStoreRel},
 		{name: "IterDMABufs", source: "testdata/control.go", entry: "ControlIterDMABufs", supported: target.HasLoadAcqStoreRel, compileOK: true},
-		{name: "ArenaReservePages", source: "testdata/memory.go", entry: "ArenaReservePages", supported: target.HasLoadAcqStoreRel, compileOK: true},
 		{name: "ArenaSignedLoads", source: "testdata/memory.go", entry: "ArenaSignedLoads", supported: target.HasSignedArenaLoad},
 		{name: "ArenaAcquireRelease", source: "testdata/memory.go", entry: "ArenaAcquireRelease", supported: target.HasLoadAcqStoreRel},
 	} {

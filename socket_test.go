@@ -44,33 +44,27 @@ func TestSockOptNativeRoundTrip(t *testing.T) {
 		t.Fatalf("RetVal() = %d, want -1", got)
 	}
 	var buf [4]byte
-	if err := opt.SockOpt(1, 2, buf[:]); err != nil {
-		t.Fatalf("SockOpt.SockOpt: %v", err)
-	}
-	if err := opt.SetSockOpt(1, 2, buf[:]); err != nil {
-		t.Fatalf("SockOpt.SetSockOpt: %v", err)
-	}
-	if got := opt.NetnsCookie(); got != 0 {
-		t.Fatalf("SockOpt.NetnsCookie() = %d, want 0", got)
-	}
-
 	var sk ruraq.Sock
-	if got := sk.NetnsCookie(); got != 0 {
-		t.Fatalf("Sock.NetnsCookie() = %d, want 0", got)
-	}
 	var sa ruraq.SockAddr
-	if got := sa.NetnsCookie(); got != 0 {
-		t.Fatalf("SockAddr.NetnsCookie() = %d, want 0", got)
-	}
 	var ops ruraq.SockOps
-	if err := ops.SockOpt(6, 1, buf[:]); err != nil {
-		t.Fatalf("SockOps.SockOpt: %v", err)
-	}
-	if err := ops.SetSockOpt(6, 1, buf[:]); err != nil {
-		t.Fatalf("SockOps.SetSockOpt: %v", err)
-	}
-	if got := ops.NetnsCookie(); got != 0 {
-		t.Fatalf("SockOps.NetnsCookie() = %d, want 0", got)
+	for _, fn := range []func(){
+		func() { _ = opt.SockOpt(1, 2, buf[:]) },
+		func() { _ = opt.SetSockOpt(1, 2, buf[:]) },
+		func() { _ = opt.NetnsCookie() },
+		func() { _ = sk.NetnsCookie() },
+		func() { _ = sa.NetnsCookie() },
+		func() { _ = ops.SockOpt(6, 1, buf[:]) },
+		func() { _ = ops.SetSockOpt(6, 1, buf[:]) },
+		func() { _ = ops.NetnsCookie() },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("kernel-only socket method did not panic on host execution")
+				}
+			}()
+			fn()
+		}()
 	}
 }
 

@@ -28,8 +28,10 @@ func (s *Sock) Type() uint32 { return s.socketType }
 func (s *Sock) Protocol() uint8 { return s.protocol }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*Sock) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*Sock) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
 // SockAddr identifies a cgroup socket-address event. The ELF section selects
 // the operation and address family.
@@ -41,6 +43,7 @@ type SockAddr struct {
 	addr6      [16]byte `btf:"bpf_sock_addr.user_ip6"`
 	portValue  uint32   `btf:"bpf_sock_addr.user_port"`
 	bypassCap  bool
+	unixPath   string
 }
 
 // Family returns the socket address family for this cgroup hook.
@@ -59,8 +62,10 @@ func (s *SockAddr) BypassCap() {
 }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*SockAddr) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*SockAddr) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
 // AddrPort returns the socket address and host-order port.
 func (s *SockAddr) AddrPort() netip.AddrPort {
@@ -94,10 +99,12 @@ func (s *SockAddr) SetAddrPort(addr netip.AddrPort) error {
 
 // SetUnixPath replaces the AF_UNIX sockaddr_un.sun_path in a cgroup UNIX
 // socket address hook via bpf_sock_addr_set_sun_path.
-func (*SockAddr) SetUnixPath(path string) error {
+func (s *SockAddr) SetUnixPath(path string) error {
 	if path == "" || len(path) > 108 {
 		return syscall.EINVAL
 	}
+	s.family = unix.AF_UNIX
+	s.unixPath = path
 	return nil
 }
 
@@ -137,14 +144,22 @@ func (s *SockOpt) SetRetVal(value int32) error {
 }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*SockOpt) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*SockOpt) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
-// SockOpt reads a socket option via bpf_getsockopt.
-func (*SockOpt) SockOpt(level, optname int32, dst []byte) error { return nil }
+// SockOpt reads a socket option via bpf_getsockopt. It panics when called as
+// an ordinary Go method.
+func (*SockOpt) SockOpt(level, optname int32, dst []byte) error {
+	panic(errIntrinsic)
+}
 
-// SetSockOpt writes a socket option via bpf_setsockopt.
-func (*SockOpt) SetSockOpt(level, optname int32, val []byte) error { return nil }
+// SetSockOpt writes a socket option via bpf_setsockopt. It panics when called
+// as an ordinary Go method.
+func (*SockOpt) SetSockOpt(level, optname int32, val []byte) error {
+	panic(errIntrinsic)
+}
 
 // SockOps identifies a TCP callback attached to a cgroup.
 type SockOps struct {
@@ -163,14 +178,22 @@ func (s *SockOps) LocalPort() uint16 {
 }
 
 // NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie.
-func (*SockOps) NetnsCookie() uint64 { return 0 }
+// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
+func (*SockOps) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
 
-// SockOpt reads a socket option via bpf_getsockopt.
-func (*SockOps) SockOpt(level, optname int32, dst []byte) error { return nil }
+// SockOpt reads a socket option via bpf_getsockopt. It panics when called as
+// an ordinary Go method.
+func (*SockOps) SockOpt(level, optname int32, dst []byte) error {
+	panic(errIntrinsic)
+}
 
-// SetSockOpt writes a socket option via bpf_setsockopt.
-func (*SockOps) SetSockOpt(level, optname int32, val []byte) error { return nil }
+// SetSockOpt writes a socket option via bpf_setsockopt. It panics when called
+// as an ordinary Go method.
+func (*SockOps) SetSockOpt(level, optname int32, val []byte) error {
+	panic(errIntrinsic)
+}
 
 // SocketLookup identifies a TCP or UDP socket lookup.
 type SocketLookup struct {

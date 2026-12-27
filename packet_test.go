@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 
 	ruraq "ruraq.dev"
@@ -109,18 +110,32 @@ func TestTCNetfilterAndSocketPackets(t *testing.T) {
 	fd.SetFlow(34, 17, netip.MustParseAddrPort("192.0.2.1:1234"), netip.MustParseAddrPort("198.51.100.2:443"))
 
 	cg := &ruraq.CgroupSKB{Data: data}
-	if got := cg.NetnsCookie(); got != 0 {
-		t.Fatalf("CgroupSKB.NetnsCookie() = %d, want 0", got)
-	}
 	sf := &ruraq.SocketFilter{Data: data}
-	if got := sf.NetnsCookie(); got != 0 {
-		t.Fatalf("SocketFilter.NetnsCookie() = %d, want 0", got)
+	tcVal := &ruraq.TC{Data: data}
+	for _, fn := range []func(){
+		func() { _ = cg.NetnsCookie() },
+		func() { _ = sf.NetnsCookie() },
+		func() { _ = skb.NetnsCookie() },
+		func() { _ = msg.NetnsCookie() },
+		func() { _ = tcVal.NetnsCookie() },
+		func() { _ = tcVal.MetadataBytes() },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("kernel-only method did not panic on host execution")
+				}
+			}()
+			fn()
+		}()
 	}
-	if got := skb.NetnsCookie(); got != 0 {
-		t.Fatalf("SKSKB.NetnsCookie() = %d, want 0", got)
+
+	xdp := &ruraq.XDP{Data: data}
+	if err := xdp.Pull(uint32(len(data))); err != nil {
+		t.Fatalf("XDP.Pull(len(data)) = %v, want nil", err)
 	}
-	if got := msg.NetnsCookie(); got != 0 {
-		t.Fatalf("SocketMessage.NetnsCookie() = %d, want 0", got)
+	if err := xdp.Pull(uint32(len(data)) + 1); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("XDP.Pull(len(data)+1) = %v, want EINVAL", err)
 	}
 }
 
