@@ -5770,10 +5770,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
 		case "RXHash", "RXVLANTag":
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
-		case "Pull":
-			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
-		case "Shrink":
-			return isContextType(rt, packagePath, "XDP") && np == 2 && nr == 1
 		case "MetadataBytes":
 			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
 		case "SetUnixPath":
@@ -5823,8 +5819,6 @@ func extendedIntrinsicSlotNeeds(fn *ExternalFunc, packagePath string) (valBytes,
 		return 8, 8, 0, true
 	case "SetUnixPath":
 		return 0, 0, 112, false
-	case "Shrink":
-		return 0, 0, 16, false
 	}
 	return 0, 0, 0, false
 }
@@ -5983,81 +5977,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		b.emit(asm.StoreImm(asm.R10, errOff, 0, asm.DWord))
 		b.mark(doneLabel)
 		return true, nil
-
-	case "Pull":
-		if err := b.loadIR(argAt(0), asm.R2); err != nil {
-			return true, err
-		}
-		b.emit(
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			kfuncCall("bpf_xdp_pull_data"),
-		)
-		return true, b.emitErrnoAsErrorResult(call.ID, "xdp_pull")
-
-	case "Shrink":
-		scratchOff, ok := b.extendedScratchSlotsIR[call]
-		if !ok {
-			return true, FormatError("XDP.Shrink scratch storage was not allocated")
-		}
-		if err := b.loadIR(argAt(0), asm.R2); err != nil {
-			return true, err
-		}
-		if err := b.loadIR(argAt(1), asm.R3); err != nil {
-			return true, err
-		}
-		errLabel := b.valueLabelIR(call.ID, "xdp_shrink_err")
-		tailLabel := b.valueLabelIR(call.ID, "xdp_shrink_tail")
-		okLabel := b.valueLabelIR(call.ID, "xdp_shrink_ok")
-		doneLabel := b.valueLabelIR(call.ID, "xdp_shrink_done")
-		b.emit(
-			// Zero-extend uint32 head (R2) and tail (R3) and spill for helper calls.
-			asm.Mov.Reg32(asm.R2, asm.R2),
-			asm.Mov.Reg32(asm.R3, asm.R3),
-			asm.StoreMem(asm.R10, scratchOff, asm.R2, asm.DWord),
-			asm.StoreMem(asm.R10, scratchOff+8, asm.R3, asm.DWord),
-			// Reject values that overflow signed int32 helper deltas.
-			asm.JGT.Imm(asm.R2, 0x7fffffff, errLabel),
-			asm.JGT.Imm(asm.R3, 0x7fffffff, errLabel),
-			// Validate head + tail <= pktLen and remaining >= ETH_HLEN (14) before mutating.
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			asm.LoadMem(asm.R4, asm.R1, 4, asm.Word), // data_end
-			asm.LoadMem(asm.R5, asm.R1, 0, asm.Word), // data
-			asm.JLT.Reg(asm.R4, asm.R5, errLabel),
-			asm.Sub.Reg(asm.R4, asm.R5), // R4 = pktLen
-			asm.Mov.Reg(asm.R5, asm.R2),
-			asm.Add.Reg(asm.R5, asm.R3), // R5 = head + tail
-			asm.JGT.Reg(asm.R5, asm.R4, errLabel),
-			asm.Sub.Reg(asm.R4, asm.R5), // R4 = pktLen - (head + tail)
-			asm.JLT.Imm(asm.R4, 14, errLabel),
-			// Trim head if non-zero.
-			asm.JEq.Imm(asm.R2, 0, tailLabel),
-			kernelHelperInstruction(asm.FnXdpAdjustHead),
-			asm.JNE.Imm(asm.R0, 0, errLabel),
-		)
-		b.mark(tailLabel)
-		b.emit(
-			asm.LoadMem(asm.R2, asm.R10, scratchOff+8, asm.DWord),
-			asm.JEq.Imm(asm.R2, 0, okLabel),
-			asm.Neg.Imm(asm.R2, 0),
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			kernelHelperInstruction(asm.FnXdpAdjustTail),
-			asm.JEq.Imm(asm.R0, 0, okLabel),
-			// Roll back head trim if tail adjustment fails.
-			asm.LoadMem(asm.R2, asm.R10, scratchOff, asm.DWord),
-			asm.JEq.Imm(asm.R2, 0, errLabel),
-			asm.Neg.Imm(asm.R2, 0),
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			kernelHelperInstruction(asm.FnXdpAdjustHead),
-		)
-		b.mark(errLabel)
-		b.emit(
-			asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord),
-			asm.Ja.Label(doneLabel),
-		)
-		b.mark(okLabel)
-		b.emit(asm.Mov.Imm(asm.R0, 0))
-		b.mark(doneLabel)
-		return true, b.storeIR(call.ID, asm.R0)
 
 	case "MetadataBytes":
 		// TC __sk_buff: data is at offset 76, data_meta is at offset 140.

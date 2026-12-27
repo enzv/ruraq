@@ -2271,12 +2271,24 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) {
 		}
 		return
 	case IROpStore:
+		if len(instruction.Args) == 2 && check.IsXDPDataFieldAddrIR(b.irFunction, instruction.Args[0], b.packagePath) {
+			_ = b.lowerXDPDataResizeIR(instruction)
+			return
+		}
 		if len(instruction.Args) < 2 || b.loadIR(instruction.Args[1], asm.R0) != nil || b.loadIR(instruction.Args[0], asm.R1) != nil {
 			return
 		}
 		b.emit(asm.StoreMem(asm.R1, 0, asm.R0, asm.Byte))
 		return
 	case IROpUnOp:
+		if len(instruction.Args) == 1 && check.IsXDPDataFieldAddrIR(b.irFunction, instruction.Args[0], b.packagePath) {
+			layout := b.packetLayout()
+			if !layout.hasDirectData {
+				return
+			}
+			b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, layout.dataOffset, layout.dataSize))
+			break
+		}
 		if len(instruction.Args) == 0 || b.loadIR(instruction.Args[0], asm.R1) != nil {
 			return
 		}
@@ -4214,6 +4226,49 @@ func constantInt64ValueIR(value *ValueIR) (int64, bool) {
 		return 0, false
 	}
 	return constant.Int64Val(constant.ToInt(value.Const))
+}
+
+func (b *backend) lowerXDPDataResizeIR(inst *InstructionIR) error {
+	if inst == nil || len(inst.Args) != 2 {
+		return FormatError("ctx.Data resize has invalid IR operands")
+	}
+	view, ok := analysisPacketViewForIR(b.analysis, inst.Args[1])
+	if !ok {
+		return FormatError("ctx.Data resize requires a proven packet slice view")
+	}
+	if view.start > 0 {
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Imm(asm.R2, int32(view.start)),
+			kernelHelperInstruction(asm.FnXdpAdjustHead),
+		)
+	}
+	if view.end >= 0 {
+		targetLen := int32(view.end - view.start)
+		skipTail := b.valueLabelIR(inst.ID, "xdp_data_tail_skip")
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.LoadMem(asm.R2, asm.R1, 4, asm.Word), // data_end
+			asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), // data
+			asm.JLT.Reg(asm.R2, asm.R3, skipTail),
+			asm.Sub.Reg(asm.R2, asm.R3), // R2 = current pktLen
+			asm.Mov.Imm(asm.R3, targetLen),
+			asm.JLE.Reg(asm.R2, asm.R3, skipTail),
+			asm.Sub.Reg(asm.R3, asm.R2), // R3 = targetLen - pktLen (< 0)
+			asm.Mov.Reg(asm.R2, asm.R3),
+			kernelHelperInstruction(asm.FnXdpAdjustTail),
+		)
+		b.mark(skipTail)
+		return nil
+	}
+	if view.tailTrim > 0 {
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Imm(asm.R2, -int32(view.tailTrim)),
+			kernelHelperInstruction(asm.FnXdpAdjustTail),
+		)
+	}
+	return nil
 }
 
 func (b *backend) packetDynptrFromKfunc() (string, bool) {

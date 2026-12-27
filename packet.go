@@ -79,32 +79,6 @@ func (*XDP) RXVLANTag() (uint16, uint16, error) {
 	return 0, 0, syscall.ENODATA
 }
 
-// Pull linearizes up to n bytes of non-linear XDP fragments into the linear
-// head buffer via bpf_xdp_pull_data and invalidates previous packet views.
-func (*XDP) Pull(n uint32) error {
-	return nil
-}
-
-// Shrink trims head bytes from the front and tail bytes from the end of the
-// XDP packet via bpf_xdp_adjust_head and bpf_xdp_adjust_tail, invalidating
-// previous packet views. Both deltas must fit in int32 and the resulting
-// packet must remain at least ETH_HLEN (14) bytes long.
-func (x *XDP) Shrink(head, tail uint32) error {
-	const (
-		maxInt32 = 1<<31 - 1
-		ethHLen  = 14
-	)
-	if head > maxInt32 || tail > maxInt32 {
-		return syscall.EINVAL
-	}
-	total := uint64(head) + uint64(tail)
-	if total > uint64(len(x.Data)) || uint64(len(x.Data))-total < ethHLen {
-		return syscall.EINVAL
-	}
-	x.Data = x.Data[head : uint64(len(x.Data))-uint64(tail)]
-	return nil
-}
-
 // TC identifies the opaque __sk_buff context used by supported packet
 // hooks. The selected hook determines which methods can be used.
 type TC struct {

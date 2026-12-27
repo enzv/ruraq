@@ -12766,10 +12766,19 @@ func TestNetworkDynptrAndFlowParity(t *testing.T) {
 			entry:  "XDPShrinkData",
 			fn:     fixtures.XDPShrinkData,
 			inputs: []any{
-				makeShrinkPkt(64, 4, 6),
+				makeShrinkPkt(64, 1, 2),
+				makeShrinkPkt(80, 3, 4),
 				makeShrinkPkt(32, 0, 0),
-				makeShrinkPkt(20, 4, 6),
-				makeShrinkPkt(20, 15, 15),
+			},
+		},
+		{
+			name:   "DataPrefixSlice",
+			source: "testdata/network.go",
+			entry:  "XDPDataPrefixSlice",
+			fn:     fixtures.XDPDataPrefixSlice,
+			inputs: []any{
+				makeShrinkPkt(32, 5, 6),
+				makeShrinkPkt(20, 1, 1),
 			},
 		},
 		{

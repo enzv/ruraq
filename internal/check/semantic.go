@@ -1050,6 +1050,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if address == nil || value == nil {
 			return reject(rejectProof, "store has an invalid IR operand")
 		}
+		if IsXDPDataFieldAddrIR(function, instruction.Args[0], packagePath) {
+			return nil
+		}
 		if address.Def != nil {
 			if _, kernelField := analysis.KernelFieldsIR[address.Def]; kernelField {
 				return reject(rejectProof, "kernel fields are read-only")
@@ -1156,6 +1159,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				return nil
 			}
 			if _, supported := analysis.KernelFieldsIR[instruction]; supported {
+				return nil
+			}
+			if IsXDPDataFieldAddrIR(function, instruction.Args[0], packagePath) {
 				return nil
 			}
 			if pointer, ok := analysis.PointerAtIR(operand, instruction); ok && pointer.Kind == pointerKernel {

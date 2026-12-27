@@ -1698,20 +1698,12 @@ func buildOpSpecTable() []OpSpec {
 			Ret:       RetErr,
 		},
 		{
-			GoSym:        "(*ruraq.XDP).Pull",
+			GoSym:        "bpf_xdp_pull_data",
 			Category:     KfuncCall,
 			Kfunc:        "bpf_xdp_pull_data",
 			AllowedKinds: ProgTypeMask(eb.XDP),
 			Flags:        InvalidatesPkt,
 			Args:         [5]ArgKind{ArgCtx, ArgScalar},
-			Ret:          RetErr,
-		},
-		{
-			GoSym:        "(*ruraq.XDP).Shrink",
-			Category:     ISAIntrinsic,
-			AllowedKinds: ProgTypeMask(eb.XDP),
-			Flags:        InvalidatesPkt,
-			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgScalar},
 			Ret:          RetErr,
 		},
 		{

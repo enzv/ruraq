@@ -490,27 +490,34 @@ func XDPRXMetadata(ctx *ruraq.XDP) ruraq.Verdict {
 
 //ruraq:section xdp.frags
 func XDPPullData(ctx *ruraq.XDP) ruraq.Verdict {
-	if err := ctx.Pull(32); err != nil {
+	var hdr [32]byte
+	if _, err := ctx.ReadAt(hdr[:], 0); err != nil {
 		return ruraq.Pass
 	}
 	return ruraq.Pass
 }
 
 func XDPShrinkData(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 16 {
+	if len(ctx.Data) < 64 {
 		return ruraq.Drop
 	}
-	head := uint32(pkt[0])
-	tail := uint32(pkt[1])
-	if err := ctx.Shrink(head, tail); err != nil {
+	ctx.Data = ctx.Data[14 : len(ctx.Data)-4]
+	if len(ctx.Data) < 1 {
 		return ruraq.Drop
 	}
-	pkt = ctx.Bytes()
-	if len(pkt) < 14 {
+	ctx.Data[0] = byte(len(ctx.Data))
+	return ruraq.Pass
+}
+
+func XDPDataPrefixSlice(ctx *ruraq.XDP) ruraq.Verdict {
+	if len(ctx.Data) < 24 {
 		return ruraq.Drop
 	}
-	pkt[0] = byte(len(pkt))
+	ctx.Data = ctx.Data[4:20]
+	if len(ctx.Data) < 1 {
+		return ruraq.Drop
+	}
+	ctx.Data[0] = byte(len(ctx.Data))
 	return ruraq.Pass
 }
 

@@ -2753,6 +2753,9 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 					continue
 				}
 			case IROpFieldAddr:
+				if check.IsXDPDataFieldAddrIR(b.irFunction, instruction.ID, b.packagePath) {
+					continue
+				}
 				if b.analysis != nil {
 					if _, kernel := b.analysis.KernelFieldsIR[instruction]; kernel {
 						continue
@@ -4917,6 +4920,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
 			return nil
 		}
+		if len(instructionIR.Args) == 2 && check.IsXDPDataFieldAddrIR(b.irFunction, instructionIR.Args[0], b.packagePath) {
+			return b.lowerXDPDataResizeIR(instructionIR)
+		}
 		if len(instructionIR.Args) != 2 {
 			return FormatError("store is missing its IR address or value")
 		}
@@ -5213,6 +5219,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 						}
 					}
 				}
+				if check.IsXDPDataFieldAddrIR(b.irFunction, operandID, b.packagePath) {
+					layout := b.packetLayout()
+					b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, layout.dataOffset, layout.dataSize))
+					return b.storeIR(instructionIR.ID, asm.R0)
+				}
 				if !isSessionCookiePtrIR(operand) {
 					return FormatError("pointer dereferences are not supported for this value")
 				}
@@ -5255,6 +5266,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		_ = b.storeIR(instructionIR.ID, asm.R0)
 		return nil
 	case IROpFieldAddr:
+		if check.IsXDPDataFieldAddrIR(b.irFunction, instructionIR.ID, b.packagePath) {
+			return nil
+		}
 		if isEmbeddedContextMixin(instructionIR.Type, b.packagePath) {
 			return nil
 		}
@@ -9748,8 +9762,21 @@ func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
 	if err := b.loadSliceDescriptorIR(dst, "len", asm.R2); err != nil {
 		return err
 	}
-	b.emit(asm.JEq.Imm(asm.R2, 0, done), asm.StoreMem(asm.R10, requested, asm.R2, asm.DWord),
-		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord), kernelHelperInstruction(asm.FnXdpGetBuffLen))
+	b.emit(asm.JEq.Imm(asm.R2, 0, done), asm.StoreMem(asm.R10, requested, asm.R2, asm.DWord))
+	// On xdp.frags targets with bpf_xdp_pull_data and no live packet views,
+	// pull the requested prefix into the linear head so bpf_dynptr_slice hits
+	// the zero-copy path without exposing Pull as public API.
+	if b.contract.Section == "xdp.frags" && b.target.HasImplicitArgs &&
+		(b.analysis == nil || len(b.analysis.PacketsIR) == 0) {
+		if offConst, ok := constantInt64IR(b.irFunction, offset); ok && offConst == 0 {
+			b.emit(
+				asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+				asm.LoadMem(asm.R2, asm.R10, requested, asm.DWord),
+				kfuncCall("bpf_xdp_pull_data"),
+			)
+		}
+	}
+	b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord), kernelHelperInstruction(asm.FnXdpGetBuffLen))
 	if err := b.loadIR(offset, asm.R1); err != nil {
 		return err
 	}

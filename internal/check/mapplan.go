@@ -4693,10 +4693,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
 		case "RXHash", "RXVLANTag":
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
-		case "Pull":
-			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
-		case "Shrink":
-			return isContextType(rt, packagePath, "XDP") && np == 2 && nr == 1
 		case "MetadataBytes":
 			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
 		case "SetUnixPath":

@@ -8688,6 +8688,21 @@ func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localP
 	var resizes []*InstructionIR
 	for _, block := range function.Blocks {
 		for _, instruction := range block.Instructions {
+			if instruction.Operation == IROpStore && len(instruction.Args) == 2 &&
+				entry && contract.ContextClass == contextXDP &&
+				IsXDPDataFieldAddrIR(function, instruction.Args[0], packagePath) {
+				resizes = append(resizes, instruction)
+				continue
+			}
+			if instruction.Operation == IROpUnOp && instruction.Token == token.MUL && len(instruction.Args) == 1 &&
+				entry && contract.ContextClass == contextXDP &&
+				IsXDPDataFieldAddrIR(function, instruction.Args[0], packagePath) {
+				value := function.Value(instruction.ID)
+				if value != nil {
+					localPackets[value.ID] = PacketView{Root: value.ID, Region: regionPacketRW, End: -1}
+				}
+				continue
+			}
 			if instruction.Operation != IROpCall || instruction.Call == nil {
 				continue
 			}
@@ -8724,8 +8739,31 @@ func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localP
 	}
 	stale := make(map[ValueID]map[*InstructionIR]bool)
 	for _, view := range localPackets {
-		if root := function.Value(view.Root); root != nil && root.Def != nil && root.Def.Operation == IROpCall {
+		if root := function.Value(view.Root); root != nil && root.Def != nil &&
+			(root.Def.Operation == IROpCall || root.Def.Operation == IROpUnOp) {
 			stale[view.Root] = packetInvalidationsIR(root.Def, resizes)
+		}
+	}
+	// Canonicalize separate ctx.Data loads within the same resize epoch so a
+	// length guard on one ctx.Data read covers subsequent ctx.Data reads until
+	// the next packet resize.
+	var dataRoots []*InstructionIR
+	for _, block := range function.DomPreorder() {
+		for _, instruction := range block.Instructions {
+			view, ok := localPackets[instruction.ID]
+			if !ok || view.Root != instruction.ID || instruction.Operation != IROpUnOp {
+				continue
+			}
+			for _, prev := range dataRoots {
+				if prev.Block.Dominates(block) && !stale[prev.ID][instruction] {
+					view.Root = prev.ID
+					localPackets[instruction.ID] = view
+					break
+				}
+			}
+			if localPackets[instruction.ID].Root == instruction.ID {
+				dataRoots = append(dataRoots, instruction)
+			}
 		}
 	}
 	for _, block := range function.DomPreorder() {
@@ -8778,7 +8816,7 @@ func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localP
 							}
 							view.End = view.Start + high
 							view.TailTrim = 0
-						} else if trim, okTrim := packetLenRelativeSubIR(function, instruction.Args[2], instruction.Args[0]); okTrim && view.End < 0 {
+						} else if trim, okTrim := packetLenRelativeSubIR(function, instruction.Args[2], instruction.Args[0], localPackets); okTrim && view.End < 0 {
 							if trim < 0 || !plan.CoversIR(view, instruction, low+trim) {
 								return PacketPlanIR{}, reject("packet slice exceeds proven packet bounds")
 							}
@@ -8809,6 +8847,23 @@ func planPacketProofsIR(analysis *functionAnalysis, function *FunctionIR, localP
 						return PacketPlanIR{}, reject("unsupported packet reference")
 					}
 				case IROpStore:
+					if len(instruction.Args) == 2 && IsXDPDataFieldAddrIR(function, instruction.Args[0], packagePath) && operandID == instruction.Args[1] {
+						if view.Region != regionPacketRW {
+							return PacketPlanIR{}, reject("cannot mutate a read-only packet")
+						}
+						baseView := PacketView{Root: view.Root, Region: view.Region, End: -1}
+						const ethHLen = 14
+						if view.End >= 0 {
+							if view.Start < 0 || view.End-view.Start < ethHLen || !plan.CoversIR(baseView, instruction, view.End) {
+								return PacketPlanIR{}, reject("ctx.Data resize requires proven packet bounds leaving at least 14 bytes")
+							}
+						} else {
+							if view.Start < 0 || view.TailTrim < 0 || !plan.CoversIR(baseView, instruction, view.Start+view.TailTrim+ethHLen) {
+								return PacketPlanIR{}, reject("ctx.Data resize requires proven packet bounds leaving at least 14 bytes")
+							}
+						}
+						continue
+					}
 					if len(instruction.Args) < 2 || instruction.Args[0] != operandID {
 						return PacketPlanIR{}, reject("packet view cannot escape into storage")
 					}
@@ -12380,6 +12435,20 @@ func PacketDynptrClearAllowedIR(call *InstructionIR, analysis *functionAnalysis)
 	return ok && view.Region == regionPacketRW
 }
 
+// IsXDPDataFieldAddrIR reports whether id is FieldAddr(&ctx.Data) on the entry
+// *ruraq.XDP context parameter.
+func IsXDPDataFieldAddrIR(fn *FunctionIR, id ValueID, packagePath string) bool {
+	if fn == nil || len(fn.Params) == 0 {
+		return false
+	}
+	v := fn.Value(id)
+	if v == nil || v.Def == nil || v.Def.Operation != IROpFieldAddr || v.Def.FieldIdx != 0 || len(v.Def.Args) != 1 {
+		return false
+	}
+	base := unwrapEmbeddedContextArgIR(fn, fn.Value(v.Def.Args[0]), packagePath)
+	return base != nil && base.ID == fn.Params[0] && isContextType(base.Type, packagePath, "XDP")
+}
+
 // StringFactsIR records statically proven properties of a Go string value so
 // kernel string kfuncs are only emitted when 1:1 Go equivalence is guaranteed.
 type StringFactsIR struct {
@@ -12420,20 +12489,28 @@ func StringFactsOfIR(fn *FunctionIR, id ValueID) StringFactsIR {
 
 // packetLenRelativeSubIR recognizes `len(base) - k` (or `len(base)`) where k >= 0
 // is a compile-time constant, returning k.
-func packetLenRelativeSubIR(fn *FunctionIR, exprID, baseID ValueID) (int64, bool) {
+func packetLenRelativeSubIR(fn *FunctionIR, exprID, baseID ValueID, localPackets map[ValueID]PacketView) (int64, bool) {
+	samePacketBase := func(argID ValueID) bool {
+		if argID == baseID {
+			return true
+		}
+		v1, ok1 := localPackets[argID]
+		v2, ok2 := localPackets[baseID]
+		return ok1 && ok2 && v1.Root == v2.Root && v1.Start == v2.Start && v1.End == v2.End && v1.TailTrim == v2.TailTrim
+	}
 	v := fn.Value(exprID)
 	if v == nil || v.Kind != ValInstr || v.Def == nil {
 		return 0, false
 	}
 	inst := v.Def
-	if inst.Operation == IROpCall && inst.Call != nil && inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && inst.Call.Args[0] == baseID {
+	if inst.Operation == IROpCall && inst.Call != nil && inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && samePacketBase(inst.Call.Args[0]) {
 		return 0, true
 	}
 	if inst.Operation == IROpBinOp && inst.Token == token.SUB && len(inst.Args) == 2 {
 		lhs := fn.Value(inst.Args[0])
 		if lhs != nil && lhs.Kind == ValInstr && lhs.Def != nil &&
 			lhs.Def.Operation == IROpCall && lhs.Def.Call != nil && lhs.Def.Call.Builtin == "len" &&
-			len(lhs.Def.Call.Args) == 1 && lhs.Def.Call.Args[0] == baseID {
+			len(lhs.Def.Call.Args) == 1 && samePacketBase(lhs.Def.Call.Args[0]) {
 			if k, ok := constantInt64IR(fn, inst.Args[1]); ok && k >= 0 {
 				return k, true
 			}
