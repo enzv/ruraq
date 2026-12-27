@@ -2392,6 +2392,14 @@ func buildOpSpecTable() []OpSpec {
 			Ret:          RetSlice,
 		},
 		{
+			GoSym:        "(*ruraq.TC).MetadataBytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
 			GoSym:        "(*ruraq.CgroupSKB).Bytes",
 			Category:     CtxField,
 			AllowedKinds: ProgTypeMask(eb.CGroupSKB),

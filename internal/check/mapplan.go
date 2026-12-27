@@ -4462,7 +4462,13 @@ func isCurrentCommIntrinsic(function *ExternalFunc, packagePath string) bool {
 }
 
 func isPacketData(fn *ExternalFunc, path string) bool {
-	if fn == nil || fn.Name != "Bytes" || fn.Signature.Recv() == nil || fn.PkgPath != path {
+	if fn == nil || fn.Signature.Recv() == nil || fn.PkgPath != path {
+		return false
+	}
+	if fn.Name == "MetadataBytes" {
+		return isContextType(fn.Signature.Recv().Type(), path, "TC")
+	}
+	if fn.Name != "Bytes" {
 		return false
 	}
 	return mir.PacketRegion(fn.Signature.Recv().Type(), path) != RegionUnknown
@@ -4697,8 +4703,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
 		case "Pull":
 			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
-		case "MetadataBytes":
-			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
 		case "SetUnixPath":
 			return isContextType(rt, packagePath, "SockAddr") && np == 1 && nr == 1
 		case "ReadUser":

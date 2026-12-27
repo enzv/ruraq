@@ -12233,8 +12233,8 @@ func TestNetworkTCNetnsAndDynptrSlice(t *testing.T) {
 	target := isa.TargetForBTF(hostBTF)
 
 	t.Run("TCNetnsCookieRead", func(t *testing.T) {
-		if !target.HasLoadAcqStoreRel {
-			testenv.SkipUnavailable(t, "target kernel lacks bpf_get_netns_cookie in SchedCLS")
+		if err := features.HaveProgramHelper(ebpf.SchedCLS, asm.FnGetNetnsCookie); err != nil {
+			testenv.SkipUnavailable(t, "target kernel lacks bpf_get_netns_cookie in SchedCLS: %v", err)
 		}
 		elfBytes, err := testCompileObject("testdata/network.go", "TCNetnsCookieRead", ebpf.SchedCLS, &internal.Options{
 			License:   "GPL",
@@ -12348,32 +12348,32 @@ func TestContextAndKfuncHelpers(t *testing.T) {
 	target := isa.TargetForBTF(hostBTF)
 
 	for _, tc := range []struct {
-		name      string
-		source    string
-		entry     string
-		kind      ebpf.ProgramType
-		section   string
-		supported bool
-		runXDP    bool
-		runTC     bool
+		name           string
+		source         string
+		entry          string
+		kind           ebpf.ProgramType
+		section        string
+		supported      bool
+		requiredKfuncs []string
+		runXDP         bool
 	}{
 		{name: "TracingFuncArgAndRet", source: "testdata/tracing.go", entry: "TracingFuncArgAndRet", kind: ebpf.Tracing, section: "fexit/bpf_fentry_test1", supported: target.HasBPFLoop},
-		{name: "KprobeSessionState", source: "testdata/tracing.go", entry: "KprobeSessionState", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
-		{name: "KprobeSessionEmptyCapture", source: "testdata/tracing.go", entry: "KprobeSessionEmptyCapture", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
-		{name: "KprobeSessionAggregateCapture", source: "testdata/tracing.go", entry: "KprobeSessionAggregateCapture", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
-		{name: "KprobeSessionMultiClosure", source: "testdata/tracing.go", entry: "KprobeSessionMultiClosure", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
-		{name: "KprobeSessionDeferPhase", source: "testdata/tracing.go", entry: "KprobeSessionDeferPhase", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
 		{name: "TracingBPFStream", source: "testdata/tracing.go", entry: "TracingBPFStream", kind: ebpf.XDP, supported: true, runXDP: true},
-		{name: "XDPPullData", source: "testdata/network.go", entry: "XDPPullData", kind: ebpf.XDP, section: "xdp.frags", supported: target.HasImplicitArgs},
-		{name: "TCMetadataRead", source: "testdata/network.go", entry: "TCMetadataRead", kind: ebpf.SchedCLS, supported: true, runTC: true},
-		{name: "ObjectsTaskVPIDAndReadUser", source: "testdata/objects.go", entry: "ObjectsTaskVPIDAndReadUser", kind: ebpf.Syscall, supported: target.HasLoadAcqStoreRel},
-		{name: "ObjectsTaskUnderCgroup", source: "testdata/objects.go", entry: "ObjectsTaskUnderCgroup", kind: ebpf.Syscall, supported: target.HasLoadAcqStoreRel},
-		{name: "ObjectsCgroupLifecycle", source: "testdata/objects.go", entry: "ObjectsCgroupLifecycle", kind: ebpf.Syscall, supported: target.HasSessionProbe},
-		{name: "AsyncTaskSignal", source: "testdata/async.go", entry: "AsyncTaskSignal", kind: ebpf.Syscall, supported: target.HasSessionProbe},
+		{name: "XDPPullData", source: "testdata/network.go", entry: "XDPPullData", kind: ebpf.XDP, section: "xdp.frags", supported: target.HasXDPPullData},
+		{name: "ObjectsTaskVPIDAndReadUser", source: "testdata/objects.go", entry: "ObjectsTaskVPIDAndReadUser", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_task_from_vpid"}},
+		{name: "ObjectsTaskUnderCgroup", source: "testdata/objects.go", entry: "ObjectsTaskUnderCgroup", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_task_from_vpid", "bpf_cgroup_from_id", "bpf_task_under_cgroup"}},
+		{name: "ObjectsCgroupLifecycle", source: "testdata/objects.go", entry: "ObjectsCgroupLifecycle", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_cgroup_from_id"}},
+		{name: "AsyncTaskSignal", source: "testdata/async.go", entry: "AsyncTaskSignal", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_task_from_vpid", "bpf_send_signal_task"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.supported {
 				testenv.SkipUnavailable(t, "target kernel lacks capability for %s", tc.name)
+			}
+			for _, kfunc := range tc.requiredKfuncs {
+				var kf *btf.Func
+				if err := hostBTF.TypeByName(kfunc, &kf); err != nil {
+					testenv.SkipUnavailable(t, "host BTF lacks %s: %v", kfunc, err)
+				}
 			}
 			elfBytes, err := testCompileObject(tc.source, tc.entry, tc.kind, &internal.Options{
 				License:   "GPL",
@@ -12398,14 +12398,329 @@ func TestContextAndKfuncHelpers(t *testing.T) {
 					t.Fatalf("%s.Test = (%d, %v), want (%d, nil)", tc.entry, ret, err, testenv.XDPPass)
 				}
 			}
-			if tc.runTC {
-				pkt := make([]byte, minXDPPacketBytes)
-				ret, _, err := col.Programs[tc.entry].Test(pkt)
-				if err != nil || ret != 0 {
-					t.Fatalf("%s.Test = (%d, %v), want (0, nil)", tc.entry, ret, err)
-				}
-			}
 		})
+	}
+}
+
+func TestKprobeSessionExecution(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramTracing)
+	testenv.RequireKernel(t)
+	hostBTF, err := testenv.KernelBTF()
+	if err != nil {
+		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+	}
+	if !isa.TargetForBTF(hostBTF).HasSessionProbe {
+		testenv.SkipUnavailable(t, "target kernel lacks kprobe.session support")
+	}
+
+	// Load an fentry/bpf_fentry_test1 trigger program so BPF_PROG_RUN invokes
+	// bpf_fentry_test1(1), which returns 2.
+	triggerProg, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:       "trigger_fentry_test1",
+		Type:       ebpf.Tracing,
+		AttachType: ebpf.AttachTraceFEntry,
+		AttachTo:   "bpf_fentry_test1",
+		License:    "GPL",
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("load fentry/bpf_fentry_test1 trigger: %v", err)
+	}
+	t.Cleanup(func() { _ = triggerProg.Close() })
+	trigger := func(t *testing.T) {
+		t.Helper()
+		if _, err := triggerProg.Run(&ebpf.RunOptions{}); err != nil {
+			t.Fatalf("trigger bpf_fentry_test1: %v", err)
+		}
+	}
+
+	loadSession := func(t *testing.T, entry string) *ebpf.Collection {
+		t.Helper()
+		elfBytes, err := testCompileObject("testdata/tracing.go", entry, ebpf.Kprobe, &internal.Options{
+			License:   "GPL",
+			Section:   "kprobe.session/bpf_fentry_test1",
+			EnableBTF: true,
+			KernelBTF: hostBTF,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(%s): %v", entry, err)
+		}
+		col, err := testenv.LoadCollectionFromELF(t, entry, elfBytes, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats})
+		if err != nil {
+			if errors.Is(err, ebpf.ErrNotSupported) {
+				testenv.SkipUnsupported(t, entry, "%s unsupported by running kernel: %v", entry, err)
+			}
+			t.Fatalf("load %s:\n%s", entry, testenv.FormatKernelLoadError(err))
+		}
+		return col
+	}
+
+	attachSession := func(t *testing.T, prog *ebpf.Program, cookie uint64) {
+		t.Helper()
+		lnk, err := link.KprobeMulti(prog, link.KprobeMultiOptions{
+			Symbols: []string{"bpf_fentry_test1"},
+			Cookies: []uint64{cookie},
+			Session: true,
+		})
+		if err != nil {
+			if errors.Is(err, ebpf.ErrNotSupported) {
+				testenv.SkipUnsupported(t, "kprobe.session", "kprobe.session attach unsupported: %v", err)
+			}
+			t.Fatalf("attach kprobe.session: %v", err)
+		}
+		t.Cleanup(func() { _ = lnk.Close() })
+	}
+
+	readOutput := func(t *testing.T, col *ebpf.Collection, idx uint32) uint64 {
+		t.Helper()
+		var got uint64
+		if err := col.Maps["HelperOutputs"].Lookup(idx, &got); err != nil {
+			t.Fatalf("Lookup(HelperOutputs[%d]): %v", idx, err)
+		}
+		return got
+	}
+
+	t.Run("StateAndReturnNilSuppression", func(t *testing.T) {
+		col := loadSession(t, "KprobeSessionState")
+		attachSession(t, col.Programs["KprobeSessionState"], 0x1234)
+		trigger(t)
+		if got, want := readOutput(t, col, 0), uint64(0x1234^2); got != want {
+			t.Fatalf("KprobeSessionState(cookie=0x1234): HelperOutputs[0] = %#x, want %#x", got, want)
+		}
+
+		// Attach with cookie=0 so entry returns nil and suppresses the return closure.
+		colNil := loadSession(t, "KprobeSessionState")
+		sentinel := uint64(0xdeadbeef)
+		if err := colNil.Maps["HelperOutputs"].Put(uint32(0), sentinel); err != nil {
+			t.Fatalf("Put(HelperOutputs[0]): %v", err)
+		}
+		attachSession(t, colNil.Programs["KprobeSessionState"], 0)
+		trigger(t)
+		if got := readOutput(t, colNil, 0); got != sentinel {
+			t.Fatalf("KprobeSessionState(cookie=0) did not suppress return closure: got %#x, want sentinel %#x", got, sentinel)
+		}
+	})
+
+	t.Run("EmptyCapture", func(t *testing.T) {
+		col := loadSession(t, "KprobeSessionEmptyCapture")
+		attachSession(t, col.Programs["KprobeSessionEmptyCapture"], 0x55aa)
+		trigger(t)
+		if got := readOutput(t, col, 0); got != 0x55aa {
+			t.Fatalf("HelperOutputs[0] = %#x, want 0x55aa", got)
+		}
+		if got := readOutput(t, col, 1); got != 2 {
+			t.Fatalf("HelperOutputs[1] = %d, want 2", got)
+		}
+	})
+
+	t.Run("AggregateCapture", func(t *testing.T) {
+		col := loadSession(t, "KprobeSessionAggregateCapture")
+		attachSession(t, col.Programs["KprobeSessionAggregateCapture"], 0x100)
+		trigger(t)
+		if got, want := readOutput(t, col, 0), uint64(0x100+7+2); got != want {
+			t.Fatalf("HelperOutputs[0] = %#x, want %#x", got, want)
+		}
+	})
+
+	t.Run("MultiClosureSelection", func(t *testing.T) {
+		for _, tc := range []struct {
+			cookie uint64
+			want   uint64
+		}{
+			{cookie: 100, want: 100 + 10 + 2},
+			{cookie: 101, want: 101 + 20 + 2},
+		} {
+			col := loadSession(t, "KprobeSessionMultiClosure")
+			attachSession(t, col.Programs["KprobeSessionMultiClosure"], tc.cookie)
+			trigger(t)
+			if got := readOutput(t, col, 0); got != tc.want {
+				t.Fatalf("MultiClosure(cookie=%d): HelperOutputs[0] = %d, want %d", tc.cookie, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("DeferEntryPhase", func(t *testing.T) {
+		col := loadSession(t, "KprobeSessionDeferPhase")
+		attachSession(t, col.Programs["KprobeSessionDeferPhase"], 0x777)
+		trigger(t)
+		if got := readOutput(t, col, 1); got != 0x777 {
+			t.Fatalf("entry defer output HelperOutputs[1] = %#x, want 0x777", got)
+		}
+		if got, want := readOutput(t, col, 0), uint64(0x777^2); got != want {
+			t.Fatalf("return closure output HelperOutputs[0] = %#x, want %#x", got, want)
+		}
+	})
+
+	t.Run("ConcurrentIsolation", func(t *testing.T) {
+		col := loadSession(t, "KprobeSessionState")
+		attachSession(t, col.Programs["KprobeSessionState"], 0x2468)
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 16 {
+					if _, err := triggerProg.Run(&ebpf.RunOptions{}); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent trigger: %v", err)
+		}
+		if got, want := readOutput(t, col, 0), uint64(0x2468^2); got != want {
+			t.Fatalf("concurrent KprobeSessionState: HelperOutputs[0] = %#x, want %#x", got, want)
+		}
+	})
+}
+
+func TestTCMetadataRead(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramTC)
+	testenv.RequireKernel(t)
+	hostBTF, err := testenv.KernelBTF()
+	if err != nil {
+		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+	}
+
+	elfBytes, err := testCompileObject("testdata/network.go", "TCMetadataRead", ebpf.SchedCLS, &internal.Options{
+		License:   "GPL",
+		EnableBTF: true,
+		KernelBTF: hostBTF,
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(TCMetadataRead): %v", err)
+	}
+	col, err := testenv.LoadCollectionFromELF(t, "TCMetadataRead", elfBytes, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats})
+	if err != nil {
+		t.Fatalf("load TCMetadataRead:\n%s", testenv.FormatKernelLoadError(err))
+	}
+
+	// Without preceding XDP metadata, len(meta) must be 0.
+	pkt := make([]byte, minXDPPacketBytes)
+	ret, _, err := col.Programs["TCMetadataRead"].Test(pkt)
+	if err != nil || ret != 0 {
+		t.Fatalf("TCMetadataRead.Test = (%d, %v), want (0, nil)", ret, err)
+	}
+	var seen, metaLen uint64
+	if err := col.Maps["TCMetaResults"].Lookup(uint32(0), &seen); err != nil {
+		t.Fatalf("Lookup(TCMetaResults[0]): %v", err)
+	}
+	if err := col.Maps["TCMetaResults"].Lookup(uint32(1), &metaLen); err != nil {
+		t.Fatalf("Lookup(TCMetaResults[1]): %v", err)
+	}
+	if seen != 1 || metaLen != 0 {
+		t.Fatalf("TCMetadataRead(no metadata): seen=%d len=%d, want (1, 0)", seen, metaLen)
+	}
+
+	// With a preceding XDP program on loopback that writes 4 bytes of metadata
+	// via bpf_xdp_adjust_meta, TC ingress must observe len == 4 and 0xdeadbeef.
+	enterKernelTestNetNS(t)
+	if out, err := exec.Command("ip", "link", "set", "lo", "up").CombinedOutput(); err != nil {
+		t.Fatalf("bring up lo: %v: %s", err, out)
+	}
+	loIface, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatalf("lookup lo: %v", err)
+	}
+
+	wantMeta := uint32(0xdeadbeef)
+	xdpProducer, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Name:    "xdp_write_meta",
+		Type:    ebpf.XDP,
+		License: "GPL",
+		Instructions: asm.Instructions{
+			asm.Mov.Reg(asm.R6, asm.R1),
+			asm.Mov.Imm(asm.R2, -4),
+			asm.FnXdpAdjustMeta.Call(),
+			asm.JNE.Imm(asm.R0, 0, "pass"),
+			asm.LoadMem(asm.R1, asm.R6, 8, asm.Word), // data_meta
+			asm.LoadMem(asm.R2, asm.R6, 0, asm.Word), // data
+			asm.Mov.Reg(asm.R3, asm.R1),
+			asm.Add.Imm(asm.R3, 4),
+			asm.JGT.Reg(asm.R3, asm.R2, "pass"),
+			asm.StoreImm(asm.R1, 0, int64(int32(wantMeta)), asm.Word),
+			asm.Mov.Imm(asm.R0, testenv.XDPPass).WithSymbol("pass"),
+			asm.Return(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("load xdp_write_meta: %v", err)
+	}
+	t.Cleanup(func() { _ = xdpProducer.Close() })
+
+	xdpLink, err := link.AttachXDP(link.XDPOptions{
+		Program:   xdpProducer,
+		Interface: loIface.Index,
+		Flags:     link.XDPGenericMode,
+	})
+	if err != nil {
+		t.Fatalf("attach XDP metadata producer: %v", err)
+	}
+	t.Cleanup(func() { _ = xdpLink.Close() })
+
+	tcxLink, err := link.AttachTCX(link.TCXOptions{
+		Interface: loIface.Index,
+		Program:   col.Programs["TCMetadataRead"],
+		Attach:    ebpf.AttachTCXIngress,
+	})
+	if err != nil {
+		if errors.Is(err, ebpf.ErrNotSupported) {
+			t.Logf("TCX attach unsupported on this kernel; verified empty metadata path only: %v", err)
+			return
+		}
+		t.Fatalf("attach TCX TCMetadataRead: %v", err)
+	}
+	t.Cleanup(func() { _ = tcxLink.Close() })
+
+	for _, idx := range []uint32{0, 1, 2} {
+		if err := col.Maps["TCMetaResults"].Put(idx, uint64(0)); err != nil {
+			t.Fatalf("reset TCMetaResults[%d]: %v", idx, err)
+		}
+	}
+
+	rxConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen UDP on lo: %v", err)
+	}
+	t.Cleanup(func() { _ = rxConn.Close() })
+	udpConn, err := net.DialUDP("udp4", nil, rxConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("dial UDP on lo: %v", err)
+	}
+	t.Cleanup(func() { _ = udpConn.Close() })
+	for range 3 {
+		if _, err := udpConn.Write([]byte("ruraq-tc-metadata-test")); err != nil {
+			t.Fatalf("send UDP packet on lo: %v", err)
+		}
+	}
+
+	var gotMeta uint64
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := col.Maps["TCMetaResults"].Lookup(uint32(0), &seen); err != nil {
+			t.Fatalf("Lookup(TCMetaResults[0]): %v", err)
+		}
+		if err := col.Maps["TCMetaResults"].Lookup(uint32(1), &metaLen); err != nil {
+			t.Fatalf("Lookup(TCMetaResults[1]): %v", err)
+		}
+		if err := col.Maps["TCMetaResults"].Lookup(uint32(2), &gotMeta); err != nil {
+			t.Fatalf("Lookup(TCMetaResults[2]): %v", err)
+		}
+		if seen > 0 && metaLen == 4 && uint32(gotMeta) == wantMeta {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if seen == 0 || metaLen != 4 || uint32(gotMeta) != wantMeta {
+		t.Fatalf("TCMetadataRead(veth XDP->TC): seen=%d len=%d val=%#x, want (>0, 4, %#x)", seen, metaLen, gotMeta, wantMeta)
 	}
 }
 
@@ -12464,7 +12779,7 @@ func TestXDPRXMetadata(t *testing.T) {
 	if err != nil {
 		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
 	}
-	if !isa.TargetForBTF(hostBTF).HasDynptrSlice {
+	if !isa.TargetForBTF(hostBTF).HasXDPRXMetadata {
 		testenv.SkipUnavailable(t, "target kernel lacks XDP RX metadata kfuncs")
 	}
 
@@ -12490,10 +12805,6 @@ func TestXDPRXMetadata(t *testing.T) {
 	rxIface, err := net.InterfaceByName("xdp-meta-rx")
 	if err != nil {
 		t.Fatalf("lookup xdp-meta-rx: %v", err)
-	}
-	vlanIface, err := net.InterfaceByName("xdp-meta-tx.100")
-	if err != nil {
-		t.Fatalf("lookup xdp-meta-tx.100: %v", err)
 	}
 
 	elfBytes, err := testCompileObject("testdata/network.go", "XDPRXMetadata", ebpf.XDP, &internal.Options{
@@ -12531,60 +12842,109 @@ func TestXDPRXMetadata(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = xdpLink.Close() })
 
-	// Send an IPv4/UDP frame through xdp-meta-tx.100 so veth populates RX timestamp, hash, and VLAN metadata.
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	// Configure IPv4 and static neighbor on xdp-meta-tx.100 so UDP traffic goes
+	// through the IP/UDP stack, setting skb->hash (l4_hash) alongside VLAN 100
+	// and RX timestamp metadata on xdp-meta-rx.
+	if out, err := exec.Command("ip", "addr", "add", "10.0.0.1/24", "dev", "xdp-meta-tx.100").CombinedOutput(); err != nil {
+		t.Fatalf("assign IP to xdp-meta-tx.100: %v: %s", err, out)
+	}
+	if out, err := exec.Command("ip", "neigh", "replace", "10.0.0.2", "lladdr", rxIface.HardwareAddr.String(), "dev", "xdp-meta-tx.100", "nud", "permanent").CombinedOutput(); err != nil {
+		t.Fatalf("add static neighbor on xdp-meta-tx.100: %v: %s", err, out)
+	}
+	udpConn, err := net.DialUDP("udp4",
+		&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 12345},
+		&net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 54321},
+	)
 	if err != nil {
-		t.Fatalf("open AF_PACKET socket: %v", err)
+		t.Fatalf("dial UDP on xdp-meta-tx.100: %v", err)
 	}
-	t.Cleanup(func() { _ = unix.Close(fd) })
-
-	frame := make([]byte, 64)
-	copy(frame[0:6], rxIface.HardwareAddr)
-	copy(frame[6:12], vlanIface.HardwareAddr)
-	binary.BigEndian.PutUint16(frame[12:14], 0x0800) // IPv4
-	frame[14] = 0x45                                 // IPv4, IHL=5
-	binary.BigEndian.PutUint16(frame[16:18], 50)     // total length
-	frame[22] = 64                                   // TTL
-	frame[23] = unix.IPPROTO_UDP
-	copy(frame[26:30], []byte{10, 0, 0, 1})
-	copy(frame[30:34], []byte{10, 0, 0, 2})
-	binary.BigEndian.PutUint16(frame[34:36], 12345) // src port
-	binary.BigEndian.PutUint16(frame[36:38], 54321) // dst port
-	binary.BigEndian.PutUint16(frame[38:40], 30)    // UDP length
-
-	sendAddr := &unix.SockaddrLinklayer{
-		Protocol: binary.NativeEndian.Uint16(frame[12:14]),
-		Ifindex:  vlanIface.Index,
-	}
+	t.Cleanup(func() { _ = udpConn.Close() })
 	for range 3 {
-		if err := unix.Sendto(fd, frame, 0, sendAddr); err != nil {
-			t.Fatalf("send VLAN frame: %v", err)
+		if _, err := udpConn.Write([]byte("ruraq-xdp-metadata-test")); err != nil {
+			t.Fatalf("send UDP VLAN datagram: %v", err)
 		}
 	}
 
 	var seen, ts, hashVal, vlanVal, mask uint64
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		_ = col.Maps["XDPRXMetadataResults"].Lookup(uint32(0), &seen)
-		_ = col.Maps["XDPRXMetadataResults"].Lookup(uint32(4), &mask)
-		if seen > 0 && mask&(1<<0|1<<2) == (1<<0|1<<2) {
+		if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(0), &seen); err != nil {
+			t.Fatalf("Lookup(XDPRXMetadataResults[0]): %v", err)
+		}
+		if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(4), &mask); err != nil {
+			t.Fatalf("Lookup(XDPRXMetadataResults[4]): %v", err)
+		}
+		if seen > 0 && mask&(1<<0|1<<1|1<<2) == (1<<0|1<<1|1<<2) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	_ = col.Maps["XDPRXMetadataResults"].Lookup(uint32(1), &ts)
-	_ = col.Maps["XDPRXMetadataResults"].Lookup(uint32(2), &hashVal)
-	_ = col.Maps["XDPRXMetadataResults"].Lookup(uint32(3), &vlanVal)
+	if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(1), &ts); err != nil {
+		t.Fatalf("Lookup(XDPRXMetadataResults[1]): %v", err)
+	}
+	if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(2), &hashVal); err != nil {
+		t.Fatalf("Lookup(XDPRXMetadataResults[2]): %v", err)
+	}
+	if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(3), &vlanVal); err != nil {
+		t.Fatalf("Lookup(XDPRXMetadataResults[3]): %v", err)
+	}
 	if seen == 0 {
 		t.Fatalf("XDPRXMetadata did not observe any packets on xdp-meta-rx")
 	}
 	if mask&(1<<0) == 0 || ts == 0 {
 		t.Fatalf("XDPRXMetadata RXTimestamp not populated: mask=%#x ts=%d", mask, ts)
 	}
+	if mask&(1<<1) == 0 || hashVal == 0 {
+		t.Fatalf("XDPRXMetadata RXHash not populated: mask=%#x hash=%#x", mask, hashVal)
+	}
 	if mask&(1<<2) == 0 || (vlanVal>>16)&0x0fff != 100 {
 		t.Fatalf("XDPRXMetadata RXVLANTag not populated for VLAN 100: mask=%#x vlanVal=%#x", mask, vlanVal)
 	}
-	t.Logf("XDPRXMetadata ok: seen=%d mask=%#x ts=%d hash=%#x vlan=%#x", seen, mask, ts, hashVal, vlanVal)
+
+	// Verify legitimate absence (-ENODATA) for VLAN tag on an untagged frame.
+	txIface, err := net.InterfaceByName("xdp-meta-tx")
+	if err != nil {
+		t.Fatalf("lookup xdp-meta-tx: %v", err)
+	}
+	if err := col.Maps["XDPRXMetadataResults"].Put(uint32(4), uint64(0)); err != nil {
+		t.Fatalf("reset XDPRXMetadataResults[4]: %v", err)
+	}
+	prevSeen := seen
+	rawFD, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open AF_PACKET socket: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Close(rawFD) })
+	rawFrame := make([]byte, 64)
+	copy(rawFrame[0:6], rxIface.HardwareAddr)
+	copy(rawFrame[6:12], txIface.HardwareAddr)
+	binary.BigEndian.PutUint16(rawFrame[12:14], 0x0800)
+	if err := unix.Sendto(rawFD, rawFrame, 0, &unix.SockaddrLinklayer{
+		Protocol: binary.NativeEndian.Uint16(rawFrame[12:14]),
+		Ifindex:  txIface.Index,
+	}); err != nil {
+		t.Fatalf("send untagged frame: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(0), &seen); err != nil {
+			t.Fatalf("Lookup(XDPRXMetadataResults[0]): %v", err)
+		}
+		if seen > prevSeen {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if seen <= prevSeen {
+		t.Fatalf("XDPRXMetadata did not observe untagged frame")
+	}
+	if err := col.Maps["XDPRXMetadataResults"].Lookup(uint32(4), &mask); err != nil {
+		t.Fatalf("Lookup(XDPRXMetadataResults[4]): %v", err)
+	}
+	if mask&(1<<2) != 0 {
+		t.Fatalf("XDPRXMetadata unexpectedly reported VLAN tag on untagged frame: mask=%#x", mask)
+	}
+	t.Logf("XDPRXMetadata ok: seen=%d ts=%d hash=%#x vlan=%#x", seen, ts, hashVal, vlanVal)
 }
 
 func TestSockAddrSetUnixPath(t *testing.T) {
@@ -12594,7 +12954,7 @@ func TestSockAddrSetUnixPath(t *testing.T) {
 	if err != nil {
 		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
 	}
-	if !isa.TargetForBTF(hostBTF).HasSessionProbe {
+	if !isa.TargetForBTF(hostBTF).HasSockAddrSetSunPath {
 		testenv.SkipUnavailable(t, "target kernel lacks bpf_sock_addr_set_sun_path")
 	}
 

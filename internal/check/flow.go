@@ -8613,7 +8613,13 @@ func packetCallTargetIR(call *CallCommonIR) (packagePath, name string, signature
 
 func packetDataCallIR(call *CallCommonIR, path string) bool {
 	packagePath, name, signature := packetCallTargetIR(call)
-	if packagePath != path || name != "Bytes" || signature == nil || signature.Recv() == nil {
+	if packagePath != path || signature == nil || signature.Recv() == nil {
+		return false
+	}
+	if name == "MetadataBytes" {
+		return isContextType(signature.Recv().Type(), path, "TC")
+	}
+	if name != "Bytes" {
 		return false
 	}
 	return mir.PacketRegion(signature.Recv().Type(), path) != RegionUnknown

@@ -971,7 +971,13 @@ func kernelCallForExternal(function *ExternalFunc, packagePath string) (KernelCa
 }
 
 func isPacketData(fn *ExternalFunc, path string) bool {
-	if fn == nil || fn.Name != "Bytes" || fn.Signature.Recv() == nil || fn.PkgPath != path {
+	if fn == nil || fn.Signature.Recv() == nil || fn.PkgPath != path {
+		return false
+	}
+	if fn.Name == "MetadataBytes" {
+		return isContextType(fn.Signature.Recv().Type(), path, "TC")
+	}
+	if fn.Name != "Bytes" {
 		return false
 	}
 	return packetRegion(fn.Signature.Recv().Type(), path) != RegionUnknown
@@ -5788,8 +5794,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
 		case "Pull":
 			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
-		case "MetadataBytes":
-			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
 		case "SetUnixPath":
 			return isContextType(rt, packagePath, "SockAddr") && np == 1 && nr == 1
 		case "ReadUser":
@@ -5960,22 +5964,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 			kfuncCall("bpf_xdp_pull_data"),
 		)
 		return true, b.emitErrnoAsErrorResult(call.ID, "xdp_pull")
-
-	case "MetadataBytes":
-		// TC __sk_buff: data is at offset 76, data_meta is at offset 140.
-		emptyLabel := b.valueLabelIR(call.ID, "tc_meta_empty")
-		doneLabel := b.valueLabelIR(call.ID, "tc_meta_done")
-		b.emit(
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			asm.LoadMem(asm.R0, asm.R1, 140, asm.Word), // data_meta
-			asm.LoadMem(asm.R2, asm.R1, 76, asm.Word),  // data
-			asm.JGE.Reg(asm.R0, asm.R2, emptyLabel),
-			asm.Ja.Label(doneLabel),
-		)
-		b.mark(emptyLabel)
-		b.emit(asm.Mov.Imm(asm.R0, 0))
-		b.mark(doneLabel)
-		return true, b.storeIR(call.ID, asm.R0)
 
 	case "SetUnixPath":
 		scratchOff, ok := b.extendedScratchSlotsIR[call]

@@ -2187,12 +2187,30 @@ func (b *backend) loadNetfilterSKB(reg asm.Register) {
 	b.emitCoreFieldLoad(reg, reg, netfilterContextBTF, 0, asm.DWord)
 }
 
+func (b *backend) isTCMetadataRootIR(root ValueID) bool {
+	if b == nil || b.irFunction == nil {
+		return false
+	}
+	v := b.irValue(root)
+	if v == nil || v.Kind != ValInstr || v.Def == nil || v.Def.Operation != IROpCall || v.Def.Call == nil {
+		return false
+	}
+	fn := v.Def.Call.ExternalFunction()
+	return fn != nil && fn.PkgPath == b.packagePath && fn.Name == "MetadataBytes" &&
+		fn.Signature != nil && fn.Signature.Recv() != nil && isContextType(fn.Signature.Recv().Type(), b.packagePath, "TC")
+}
+
 func (b *backend) loadPacketEndIR(root ValueID, reg asm.Register) {
 	if value := b.irValue(root); value != nil && value.Kind == ValParam {
 		if offset, ok := b.sliceCapacitySlotsIR[root]; ok {
 			b.emit(asm.LoadMem(reg, asm.R10, offset, asm.DWord))
 			return
 		}
+	}
+
+	if b.isTCMetadataRootIR(root) {
+		b.emit(asm.LoadMem(reg, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(reg, reg, 76, asm.Word))
+		return
 	}
 
 	if b.contract.ContextClass == contextNetfilter {
@@ -2213,7 +2231,7 @@ func (b *backend) loadPacketEndIR(root ValueID, reg asm.Register) {
 }
 
 func (b *backend) packetGuardElidableIR(branch *InstructionIR, guard packetGuardIR) bool {
-	if b == nil || b.functionPlan.Facts == nil || branch == nil || guard.size <= 0 {
+	if b == nil || b.functionPlan.Facts == nil || branch == nil || guard.size <= 0 || b.isTCMetadataRootIR(guard.root) {
 		return false
 	}
 	idx := int(branch.Index)
@@ -2297,6 +2315,8 @@ func (b *backend) lowerPacketInstructionIR(instruction *InstructionIR) error {
 			// Socket filters may read __sk_buff.len but the verifier rejects
 			// direct access to __sk_buff.data/data_end.
 			return nil
+		} else if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData && b.isTCMetadataRootIR(instruction.ID) {
+			b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, 140, asm.Word))
 		} else if _, isPacketData := analysisPacketViewForIR(a, instruction.ID); isPacketData && b.contract.ContextClass == contextNetfilter {
 			b.loadNetfilterSKB(asm.R0)
 			b.emitCoreFieldLoad(asm.R0, asm.R0, netfilterPacketProjection.Root, 2, asm.DWord)

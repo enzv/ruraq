@@ -745,7 +745,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{
@@ -768,7 +768,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{
@@ -791,7 +791,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare | ContractAllowTargetSlash,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{
@@ -814,7 +814,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractSleepable | ContractAllowTailCall | ContractOpaqueCtx | ContractAllowTargetSlash,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{
@@ -859,7 +859,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{
@@ -884,7 +884,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractAllowTargetSlash,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{
@@ -909,7 +909,7 @@ func buildContractSpecs() []ContractSpec {
 			ContextBTF:    "bpf_user_pt_regs_t",
 			Flags:         ContractSleepable | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractAllowTargetSlash,
 			Fields: []ContextField{
-				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+				{Method: "ReturnValue", Member: "ax", Offset: 80, Size: asm.DWord, Path: ""},
 			},
 		},
 		{

@@ -521,11 +521,16 @@ func XDPDataPrefixSlice(ctx *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
+var TCMetaResults = make(map[uint32]uint64, 4)
+
 func TCMetadataRead(ctx *ruraq.TC) ruraq.Verdict {
 	meta := ctx.MetadataBytes()
-	if meta != nil {
+	TCMetaResults[0] = TCMetaResults[0] + 1
+	TCMetaResults[1] = uint64(len(meta))
+	if len(meta) < 4 {
 		return ruraq.Pass
 	}
+	TCMetaResults[2] = uint64(binary.LittleEndian.Uint32(meta[0:4]))
 	return ruraq.Pass
 }
 
