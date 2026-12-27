@@ -27725,10 +27725,8 @@ func TestKernel515PortableBaseline(t *testing.T) {
 	}
 
 	// 2. Compile the portable 5.15 baseline fixture via CompilePackages.
-	src := readTestdataFile(t, "kernel515_baseline.go")
-	dir := writeTempRURAQModule(t, map[string]string{"baseline.go": src})
 	c := newCompiler()
-	pkgs, err := c.CompilePackages(dir, []string{"."}, "", false, &Options{
+	pkgs, err := c.CompilePackages(filepath.Join("testdata", "k515"), []string{"."}, "", false, &Options{
 		License:    "Dual BSD/GPL",
 		EnableCORE: true,
 	})
@@ -27803,7 +27801,34 @@ func TestKernel515PortableBaseline(t *testing.T) {
 	wantHelper("SKRedirectUnix", asm.FnSkRedirectMap)
 	wantHelper("TraceCharPrint", asm.FnTracePrintk)
 
-	// 5. Verify VMContext simulates AttachCookie and FuncIP in InterpretObject.
+	// 5. Verify .BTF contains .ksyms Datasec with ExternVar optional_kernel_flag.
+	btfSec := ef.Section(".BTF")
+	if btfSec == nil {
+		t.Fatalf("missing .BTF section")
+	}
+	btfRaw, err := btfSec.Data()
+	if err != nil {
+		t.Fatalf("read .BTF: %v", err)
+	}
+	btfSpec, err := btf.LoadSpecFromReader(bytes.NewReader(btfRaw))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var ksymsDS *btf.Datasec
+	if err := btfSpec.TypeByName(".ksyms", &ksymsDS); err != nil {
+		t.Fatalf("missing .ksyms Datasec in .BTF: %v", err)
+	}
+	foundExternVar := false
+	for _, v := range ksymsDS.Vars {
+		if bv, ok := v.Type.(*btf.Var); ok && bv.Name == "optional_kernel_flag" && bv.Linkage == btf.ExternVar {
+			foundExternVar = true
+		}
+	}
+	if !foundExternVar {
+		t.Fatalf(".ksyms Datasec missing ExternVar optional_kernel_flag")
+	}
+
+	// 6. Verify VMContext simulates AttachCookie in InterpretObject.
 	cookieOut, err := isa.InterpretObject(elfBytes, "PerfEventCookie", &isa.VMContext{
 		AttachCookie: 0xdeadbeef,
 		Maps: map[string]*isa.VMMap{
@@ -27814,4 +27839,25 @@ func TestKernel515PortableBaseline(t *testing.T) {
 		t.Fatalf("InterpretObject(PerfEventCookie): %v", err)
 	}
 	_ = cookieOut
+
+	// 7. Negative and edge cases.
+	for _, tc := range []struct {
+		file string
+		want string
+	}{
+		{file: "task_regs_xdp.go", want: "not supported in xdp hooks"},
+		{file: "sockopt_empty.go", want: "non-empty byte slice"},
+		{file: "char_print_too_many.go", want: "at most three integer arguments"},
+	} {
+		t.Run("reject_"+tc.file, func(t *testing.T) {
+			badSrc := readTestdataCase(t, "kernel515_rejections", tc.file)
+			badDir := writeTempRURAQModule(t, map[string]string{tc.file: badSrc})
+			_, err := newCompiler().CompilePackages(badDir, []string{"."}, "", false, &Options{
+				License: "Dual BSD/GPL",
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("CompilePackages(%s) err = %v, want substring %q", tc.file, err, tc.want)
+			}
+		})
+	}
 }

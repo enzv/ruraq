@@ -577,7 +577,7 @@ func WriteELFPrograms(progs []Program, maps map[string]*ebpf.MapSpec, mapDescs m
 			if kv.Weak {
 				bind = elf.STB_WEAK
 			}
-			syms = append(syms, symEnt{kv.Name, "", "", elf.ST_INFO(bind, elf.STT_OBJECT), 0, 0})
+			syms = append(syms, symEnt{kv.Name, "", "", elf.ST_INFO(bind, elf.STT_NOTYPE), 0, 0})
 			ksymVarSyms[kv.Name] = uint32(len(syms) - 1)
 		}
 	}

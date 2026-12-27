@@ -1,0 +1,39 @@
+Negative compilation fixtures for portable 5.15 baseline checks.
+
+-- task_regs_xdp.go --
+package testpkg
+
+import "ruraq.dev"
+
+func TaskRegsInXDP(_ *ruraq.XDP) ruraq.Verdict {
+	t := ruraq.CurrentTask()
+	if t != nil {
+		_ = t.Registers()
+	}
+	return ruraq.Pass
+}
+-- sockopt_empty.go --
+package testpkg
+
+import (
+	"golang.org/x/sys/unix"
+
+	"ruraq.dev"
+)
+
+//ruraq:section sockops
+func SockOptEmpty(ops *ruraq.SockOps) bool {
+	var buf [4]byte
+	_ = ops.SockOpt(unix.IPPROTO_TCP, unix.TCP_NODELAY, buf[:0])
+	return true
+}
+-- char_print_too_many.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section tracepoint/syscalls/sys_enter_getpid
+func CharPrintTooMany(_ *ruraq.Tracepoint) {
+	a, b, c, d := byte('a'), byte('b'), byte('c'), byte('d')
+	println(string(a), string(b), string(c), string(d))
+}

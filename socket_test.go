@@ -43,6 +43,35 @@ func TestSockOptNativeRoundTrip(t *testing.T) {
 	if got := opt.RetVal(); got != -1 {
 		t.Fatalf("RetVal() = %d, want -1", got)
 	}
+	var buf [4]byte
+	if err := opt.SockOpt(1, 2, buf[:]); err != nil {
+		t.Fatalf("SockOpt.SockOpt: %v", err)
+	}
+	if err := opt.SetSockOpt(1, 2, buf[:]); err != nil {
+		t.Fatalf("SockOpt.SetSockOpt: %v", err)
+	}
+	if got := opt.NetnsCookie(); got != 0 {
+		t.Fatalf("SockOpt.NetnsCookie() = %d, want 0", got)
+	}
+
+	var sk ruraq.Sock
+	if got := sk.NetnsCookie(); got != 0 {
+		t.Fatalf("Sock.NetnsCookie() = %d, want 0", got)
+	}
+	var sa ruraq.SockAddr
+	if got := sa.NetnsCookie(); got != 0 {
+		t.Fatalf("SockAddr.NetnsCookie() = %d, want 0", got)
+	}
+	var ops ruraq.SockOps
+	if err := ops.SockOpt(6, 1, buf[:]); err != nil {
+		t.Fatalf("SockOps.SockOpt: %v", err)
+	}
+	if err := ops.SetSockOpt(6, 1, buf[:]); err != nil {
+		t.Fatalf("SockOps.SetSockOpt: %v", err)
+	}
+	if got := ops.NetnsCookie(); got != 0 {
+		t.Fatalf("SockOps.NetnsCookie() = %d, want 0", got)
+	}
 }
 
 func ExampleSockAddr() {

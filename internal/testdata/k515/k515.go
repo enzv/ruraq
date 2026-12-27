@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Ruraq
 
-package testdata
+package k515
 
 import (
 	"net"
@@ -22,7 +22,7 @@ var (
 
 //ruraq:section kprobe/do_sys_openat2
 func KprobeCookieAndIP(p *ruraq.Probe) {
-	cookieResults[0] = p.Cookie() ^ uint64(p.FuncIP())
+	cookieResults[0] = p.Cookie() ^ uint64(p.FuncIP()) ^ ruraq.AttachCookie() ^ uint64(ruraq.TracedFuncIP())
 }
 
 //ruraq:section tracepoint/syscalls/sys_enter_openat
@@ -43,10 +43,10 @@ func PerfEventCookie(pe *ruraq.PerfEvent) {
 	cookieResults[2] = pe.Cookie()
 }
 
-//ruraq:section cgroup_skb/ingress
-func CgroupNetnsCookie(sk *ruraq.CgroupSKB) ruraq.Verdict {
+//ruraq:section cgroup/sock_create
+func CgroupNetnsCookie(sk *ruraq.Sock) bool {
 	cookieResults[3] = sk.NetnsCookie()
-	return ruraq.Pass
+	return true
 }
 
 //ruraq:section sockops

@@ -3284,3 +3284,61 @@ func TestKernel_IterNumHybrid(t *testing.T) {
 		}
 	})
 }
+
+func TestKernel_Linux515Baseline(t *testing.T) {
+	internal.Subject(t, internal.SubjectControlFlow)
+	t.Parallel()
+	internal.RequireKernelTests(t)
+
+	kernelBTF, err := testenv.KernelBTF()
+	if err != nil {
+		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+	}
+
+	c := internal.NewCompiler("ruraq.dev")
+	pkgs, err := c.CompilePackages(filepath.Join("testdata", "k515"), []string{"."}, "", false, &internal.Options{
+		License:    "GPL",
+		KernelBTF:  kernelBTF,
+		EnableCORE: true,
+	})
+	if err != nil {
+		t.Fatalf("CompilePackages(kernel515_baseline): %v", err)
+	}
+	if len(pkgs) != 1 || len(pkgs[0].Objects) != 1 {
+		t.Fatalf("unexpected compiled object count: %d", len(pkgs))
+	}
+	raw := pkgs[0].Objects[0].Object
+	testenv.RecordKernelObject(t, raw, "KprobeCookieAndIP")
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	testenv.RecordCollection(t, spec)
+	col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+		Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
+	})
+	testenv.RecordVerifierOutcome(t, err)
+	if internal.PermissionUnavailable(err) {
+		t.Fatalf("kernel loading unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("load Linux 5.15 baseline collection:\n%s", testenv.FormatKernelLoadError(err))
+	}
+	defer col.Close()
+	for _, name := range []string{
+		"KprobeCookieAndIP",
+		"TracepointCookieAndTaskRegs",
+		"PerfEventCookie",
+		"CgroupNetnsCookie",
+		"SockOpsNetnsAndOpt",
+		"SockOptDelegate",
+		"SKRedirectUnix",
+		"TraceCharPrint",
+	} {
+		prog := col.Programs[name]
+		if prog == nil {
+			t.Fatalf("missing loaded program %q", name)
+		}
+		testenv.RecordVerifierStats(t, name, prog)
+	}
+}

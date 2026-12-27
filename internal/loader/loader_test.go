@@ -293,6 +293,101 @@ func TestParseRawDirectivesExport(t *testing.T) {
 	}
 }
 
+func TestParseRawDirectivesKsym(t *testing.T) {
+	parse := func(t *testing.T, src string) (*types.Package, RawDirectives, error) {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("ParseFile: %v", err)
+		}
+		info := &types.Info{
+			Defs: make(map[*ast.Ident]types.Object),
+		}
+		conf := types.Config{Importer: importer.Default()}
+		pkg, err := conf.Check("p", fset, []*ast.File{file}, info)
+		if err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		raw, err := ParseRawDirectives([]*ast.File{file}, fset, info, pkg, "ruraq.dev")
+		return pkg, raw, err
+	}
+
+	validSrc := readTestdataFile(t, filepath.Join("testdata", "parse_raw_directives_ksym.go"))
+	pkg, raw, err := parse(t, validSrc)
+	if err != nil {
+		t.Fatalf("ParseRawDirectives valid ksyms: %v", err)
+	}
+	jiffiesVar := pkg.Scope().Lookup("jiffies").(*types.Var)
+	if got := raw.Ksyms[jiffiesVar]; got.Symbol != "jiffies" || got.Weak {
+		t.Errorf("jiffies ksym = %+v, want {Symbol: jiffies, Weak: false}", got)
+	}
+	optVar := pkg.Scope().Lookup("optionalFlag").(*types.Var)
+	if got := raw.Ksyms[optVar]; got.Symbol != "optional_flag" || !got.Weak {
+		t.Errorf("optionalFlag ksym = %+v, want {Symbol: optional_flag, Weak: true}", got)
+	}
+
+	rejections := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "missing_symbol",
+			src:  "package p\n//ruraq:ksym\nvar x *uint64\n",
+			want: "ruraq:ksym requires a kernel symbol name",
+		},
+		{
+			name: "too_many_args",
+			src:  "package p\n//ruraq:ksym a weak extra\nvar x *uint64\n",
+			want: "ruraq:ksym requires a kernel symbol name",
+		},
+		{
+			name: "bad_modifier",
+			src:  "package p\n//ruraq:ksym a strong\nvar x *uint64\n",
+			want: `modifier "strong" must be "weak"`,
+		},
+		{
+			name: "invalid_symbol",
+			src:  "package p\n//ruraq:ksym 123bad\nvar x *uint64\n",
+			want: "not a valid kernel symbol identifier",
+		},
+		{
+			name: "initialized_var",
+			src:  "package p\n//ruraq:ksym jiffies\nvar x *uint64 = nil\n",
+			want: "must be uninitialized",
+		},
+		{
+			name: "non_pointer_var",
+			src:  "package p\n//ruraq:ksym jiffies\nvar x uint64\n",
+			want: "must have a pointer type",
+		},
+		{
+			name: "duplicate_ksym",
+			src:  "package p\n//ruraq:ksym a\n//ruraq:ksym b\nvar x *uint64\n",
+			want: "duplicate ruraq:ksym directive",
+		},
+		{
+			name: "on_func_decl",
+			src:  "package p\n//ruraq:ksym jiffies\nfunc F() {}\n",
+			want: "must precede a single package-level var declaration",
+		},
+		{
+			name: "blank_var",
+			src:  "package p\n//ruraq:ksym jiffies\nvar _ *uint64\n",
+			want: "must precede a single named package-level var declaration",
+		},
+	}
+	for _, tc := range rejections {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parse(t, tc.src)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParseRawDirectives error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestTestdataTxtarArchivesParse(t *testing.T) {
 	matches, err := filepath.Glob(filepath.Join("testdata", "*.txtar"))
 	if err != nil {

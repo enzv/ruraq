@@ -5,6 +5,7 @@ package obj
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"fmt"
 	"go/ast"
@@ -685,5 +686,98 @@ func TestBuildArenaTypeBTFAndNullableProjection(t *testing.T) {
 	}
 	if _, nested := nullTag.Type.(*btf.TypeTag); nested {
 		t.Fatalf("TagNullableProjectionPointers was not idempotent: %#v", nullTag)
+	}
+}
+
+func TestBuildBTFKsymVarsAndWeakSymtab(t *testing.T) {
+	u64 := btfInt("u64", 8, 0)
+	u32 := btfInt("u32", 4, 0)
+	fn := Function{
+		Name:    "entry",
+		Symbol:  "entry",
+		Section: "xdp",
+		Global:  true,
+		Instructions: asm.Instructions{
+			asm.LoadImm(asm.R0, 0, asm.DWord).WithSymbol("entry").WithReference("optional_flag"),
+			asm.Return(),
+		},
+		Source: SourceLocation{FileName: "ksym.go", Line: "func entry()", LineCol: 1 << 10},
+	}
+
+	// Negative case: missing BTF type must fail cleanly.
+	if _, _, _, err := BuildBTFObjectSections([]Function{fn}, nil, nil, nil, nil, binary.LittleEndian, "ruraq.dev", []KsymVar{{Name: "bad_sym", Weak: true}}); err == nil || !strings.Contains(err.Error(), "missing BTF type") {
+		t.Fatalf("BuildBTFObjectSections(nil ksym type) err = %v, want missing BTF type", err)
+	}
+
+	// Positive case: strong + weak KsymVars round-trip through .BTF (.ksyms Datasec) and .symtab.
+	ksymVars := []KsymVar{
+		{Name: "jiffies", Type: u64, Weak: false},
+		{Name: "optional_flag", Type: u32, Weak: true},
+	}
+	btfData, _, _, err := BuildBTFObjectSections([]Function{fn}, nil, nil, nil, nil, binary.LittleEndian, "ruraq.dev", ksymVars)
+	if err != nil {
+		t.Fatalf("BuildBTFObjectSections(ksymVars): %v", err)
+	}
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(btfData))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var ds *btf.Datasec
+	if err := spec.TypeByName(".ksyms", &ds); err != nil {
+		t.Fatalf("missing .ksyms Datasec in BTF: %v", err)
+	}
+	if len(ds.Vars) != 2 {
+		t.Fatalf(".ksyms vars = %d, want 2", len(ds.Vars))
+	}
+	for i, wantName := range []string{"jiffies", "optional_flag"} {
+		v, ok := ds.Vars[i].Type.(*btf.Var)
+		if !ok || v.Name != wantName || v.Linkage != btf.ExternVar {
+			t.Fatalf(".ksyms[%d] = %#v, want ExternVar %q", i, ds.Vars[i].Type, wantName)
+		}
+	}
+
+	// Full ELF emission: verify STB_GLOBAL vs STB_WEAK and R_BPF_64_64 relocation.
+	prog := Program{
+		Program: &ebpf.ProgramSpec{
+			Name:         "entry",
+			Type:         ebpf.XDP,
+			AttachType:   ebpf.AttachXDP,
+			SectionName:  "xdp",
+			License:      "Dual BSD/GPL",
+			Instructions: fn.Instructions,
+		},
+		HasContract:     true,
+		FunctionSymbols: []string{"entry"},
+		IncludeBTF:      true,
+		BTFSources:      map[string]SourceLocation{"entry": fn.Source},
+		KsymVars:        ksymVars,
+	}
+	elfBytes, err := WriteELFPrograms([]Program{prog}, nil, nil, binary.LittleEndian, true, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("WriteELFPrograms(ksymVars): %v", err)
+	}
+	ef, err := elf.NewFile(bytes.NewReader(elfBytes))
+	if err != nil {
+		t.Fatalf("elf.NewFile: %v", err)
+	}
+	defer func() { _ = ef.Close() }()
+	syms, err := ef.Symbols()
+	if err != nil {
+		t.Fatalf("elf.Symbols: %v", err)
+	}
+	binds := map[string]elf.SymBind{}
+	for _, s := range syms {
+		if s.Name == "jiffies" || s.Name == "optional_flag" {
+			binds[s.Name] = elf.ST_BIND(s.Info)
+		}
+	}
+	if binds["jiffies"] != elf.STB_GLOBAL {
+		t.Fatalf("jiffies bind = %v, want STB_GLOBAL", binds["jiffies"])
+	}
+	if binds["optional_flag"] != elf.STB_WEAK {
+		t.Fatalf("optional_flag bind = %v, want STB_WEAK", binds["optional_flag"])
+	}
+	if relSec := ef.Section(".relxdp"); relSec == nil {
+		t.Fatalf("missing .relxdp relocation section for ksym reference")
 	}
 }

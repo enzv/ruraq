@@ -1895,3 +1895,38 @@ func TestLinux74MapForEachCallbackRejectsSleepable(t *testing.T) {
 		t.Fatalf("validateMapCallbackNonSleepableIR = %v, want sleepable callback rejection", err)
 	}
 }
+
+func TestIsNetConnType(t *testing.T) {
+	t.Parallel()
+	netPkg := types.NewPackage("net", "net")
+	makeNamed := func(name string) *types.Named {
+		tn := types.NewTypeName(token.NoPos, netPkg, name, nil)
+		return types.NewNamed(tn, types.NewStruct(nil, nil), nil)
+	}
+	conn := makeNamed("Conn")
+	tcpConn := makeNamed("TCPConn")
+	udpConn := makeNamed("UDPConn")
+	unixConn := makeNamed("UnixConn")
+	ipAddr := makeNamed("IPAddr")
+	iface := makeNamed("Interface")
+
+	for _, tc := range []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{"net.Conn", conn, true},
+		{"*net.TCPConn", types.NewPointer(tcpConn), true},
+		{"*net.UDPConn", types.NewPointer(udpConn), true},
+		{"*net.UnixConn", types.NewPointer(unixConn), true},
+		{"net.UnixConn_value", unixConn, false},
+		{"*net.IPAddr", types.NewPointer(ipAddr), false},
+		{"net.Interface", iface, false},
+		{"int", types.Typ[types.Int], false},
+		{"nil", nil, false},
+	} {
+		if got := IsNetConnType(tc.typ); got != tc.want {
+			t.Errorf("IsNetConnType(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

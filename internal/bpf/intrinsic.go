@@ -1074,8 +1074,12 @@ func (b *backend) lowerSockOptHelper(call *InstructionIR, helper asm.BuiltinFunc
 	if err := b.loadIR(buf.ID, asm.R4); err != nil {
 		return err
 	}
+	b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord))
+	if b.contract.Kind == ebpf.CGroupSockopt {
+		// struct bpf_sockopt has __bpf_md_ptr(struct bpf_sock *, sk) at offset 0.
+		b.emit(asm.LoadMem(asm.R1, asm.R1, 0, asm.DWord))
+	}
 	b.emit(
-		asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
 		asm.Mov.Imm(asm.R5, int32(bufLen)),
 		kernelHelperInstruction(helper),
 	)

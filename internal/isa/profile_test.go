@@ -517,3 +517,35 @@ func TestInterpretObjectExtendedStackRegPairAndIterNum(t *testing.T) {
 		t.Fatalf("InterpretObject(IterSum) = %d, want 15", gotSum)
 	}
 }
+
+func TestVMContextCookiesAndFuncIP(t *testing.T) {
+	t.Parallel()
+	insns := asm.Instructions{
+		asm.FnGetAttachCookie.Call(),
+		asm.Mov.Reg(asm.R6, asm.R0),
+		asm.FnGetFuncIp.Call(),
+		asm.Xor.Reg(asm.R6, asm.R0),
+		asm.FnGetNetnsCookie.Call(),
+		asm.Xor.Reg(asm.R6, asm.R0),
+		asm.Mov.Reg(asm.R0, asm.R6),
+		asm.Return(),
+	}
+	obj := buildMinimalBPFELF(t, "CookiesAndIP", insns)
+	const (
+		cookie = uint64(0x1122334455667788)
+		funcIP = uint64(0xffffffff81001234)
+		netns  = uint64(0x00000000cafe0001)
+	)
+	got, err := InterpretObject(obj, "CookiesAndIP", &VMContext{
+		AttachCookie: cookie,
+		FuncIP:       funcIP,
+		NetnsCookie:  netns,
+	})
+	if err != nil {
+		t.Fatalf("InterpretObject(CookiesAndIP): %v", err)
+	}
+	want := cookie ^ funcIP ^ netns
+	if got != want {
+		t.Fatalf("InterpretObject(CookiesAndIP) = %#x, want %#x", got, want)
+	}
+}

@@ -107,6 +107,21 @@ func TestTCNetfilterAndSocketPackets(t *testing.T) {
 		t.Fatal("FlowDissector.Bytes did not return the backing packet buffer")
 	}
 	fd.SetFlow(34, 17, netip.MustParseAddrPort("192.0.2.1:1234"), netip.MustParseAddrPort("198.51.100.2:443"))
+
+	cg := &ruraq.CgroupSKB{Data: data}
+	if got := cg.NetnsCookie(); got != 0 {
+		t.Fatalf("CgroupSKB.NetnsCookie() = %d, want 0", got)
+	}
+	sf := &ruraq.SocketFilter{Data: data}
+	if got := sf.NetnsCookie(); got != 0 {
+		t.Fatalf("SocketFilter.NetnsCookie() = %d, want 0", got)
+	}
+	if got := skb.NetnsCookie(); got != 0 {
+		t.Fatalf("SKSKB.NetnsCookie() = %d, want 0", got)
+	}
+	if got := msg.NetnsCookie(); got != 0 {
+		t.Fatalf("SocketMessage.NetnsCookie() = %d, want 0", got)
+	}
 }
 
 func TestVerdictString(t *testing.T) {
