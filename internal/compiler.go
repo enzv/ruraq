@@ -429,8 +429,20 @@ type compileResult struct {
 	slogSites              []SlogSite
 }
 
-func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *check.ArenaCompilation, async *check.AsyncCompilation, channels *channelCompilation, instructions asm.Instructions, usesIterNum bool) []btf.Type {
+func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *check.ArenaCompilation, async *check.AsyncCompilation, channels *channelCompilation, instructions asm.Instructions, usesIterNum bool, kernelBTF *btf.Spec) []btf.Type {
 	types := check.AsyncKfuncBTFTypes(async)
+	if kernelBTF != nil {
+		for i, t := range types {
+			fn, ok := t.(*btf.Func)
+			if !ok || fn.Linkage != btf.ExternFunc {
+				continue
+			}
+			var target *btf.Func
+			if err := kernelBTF.TypeByName(fn.Name, &target); err == nil && target != nil {
+				types[i] = &btf.Func{Name: target.Name, Type: target.Type, Linkage: btf.ExternFunc}
+			}
+		}
+	}
 	types = append(types, check.ChannelKfuncBTFTypes(channels)...)
 	if usesIterNum {
 		types = append(types, bpf.IterNumKfuncBTFTypes()...)
@@ -490,20 +502,29 @@ func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *chec
 		})
 	}
 	if slices.Contains(kfuncs, "bpf_stream_vprintk") {
-		types = append(types, &btf.Func{
-			Name:    "bpf_stream_vprintk",
-			Linkage: btf.ExternFunc,
-			Type: &btf.FuncProto{
-				Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
-				Params: []btf.FuncParam{
-					{Name: "stream_id", Type: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}},
-					{Name: "flags", Type: &btf.Int{Name: "u32", Size: 4}},
-					{Name: "fmt__str", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Int{Name: "char", Size: 1, Encoding: btf.Signed}}}},
-					{Name: "args", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Void{}}}},
-					{Name: "len__sz", Type: &btf.Int{Name: "u32", Size: 4}},
+		var fn *btf.Func
+		if kernelBTF != nil {
+			var target *btf.Func
+			if err := kernelBTF.TypeByName("bpf_stream_vprintk", &target); err == nil && target != nil {
+				fn = &btf.Func{Name: target.Name, Type: target.Type, Linkage: btf.ExternFunc}
+			}
+		}
+		if fn == nil {
+			fn = &btf.Func{
+				Name:    "bpf_stream_vprintk",
+				Linkage: btf.ExternFunc,
+				Type: &btf.FuncProto{
+					Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+					Params: []btf.FuncParam{
+						{Name: "stream_id", Type: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}},
+						{Name: "fmt__str", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Int{Name: "char", Size: 1, Encoding: btf.Signed}}}},
+						{Name: "args", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Void{}}}},
+						{Name: "len__sz", Type: &btf.Int{Name: "u32", Size: 4}},
+					},
 				},
-			},
-		})
+			}
+		}
+		types = append(types, fn)
 	}
 	if dynamicObjects != nil {
 		types = append(types, check.DynamicObjectKfuncBTFTypes()...)
@@ -1650,6 +1671,10 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		program.AttachTo = contract.attachTo
 	}
 	slogSites := slog.Sites()
+	kfuncBTF := contract.kernelBTF
+	if kfuncBTF == nil && contract.btfLoader != nil {
+		kfuncBTF = contract.btfLoader.Explicit
+	}
 	return &compileResult{
 		contract:               contract,
 		program:                program,
@@ -1660,7 +1685,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		backendMetrics:         measuredBackendMetrics,
 		includeBTF:             includeBTF || implicitBTF || usesIterNum,
 		coreRelocations:        allCoreRelocations,
-		btfTypes:               compileBTFTypes(dynamicObjects, arena, async, channels, instructions, usesIterNum),
+		btfTypes:               compileBTFTypes(dynamicObjects, arena, async, channels, instructions, usesIterNum, kfuncBTF),
 		btfSources:             btfSources,
 		async:                  async,
 		channels:               channels,
@@ -1707,7 +1732,7 @@ func planModuleIterNumLoops(
 	}
 
 	// Without an explicit -kernel-btf target, preserve classic portable lowering
-	// for loops within classic verifier bounds (preserving Linux 5.15/6.1
+	// for loops within classic verifier bounds (preserving portable
 	// portability and byte parity). Lazily probe host BTF only when a loop
 	// exceeds classic bounds.
 	if err := rejectUnfeasibleClassicLoops(module, analyses, target, callPaths, sources, sourcePackagePath); err == nil {
@@ -1767,7 +1792,7 @@ func rejectUnfeasibleClassicLoops(
 			if fn.Source != nil {
 				fset = fn.Source.Fset
 			}
-			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations); use a constant bound <= %d or provide Linux >= 6.4 -kernel-btf for bpf_iter_num", maxIters, classicMaxLoopIterations)
+			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations); use a constant bound <= %d or provide -kernel-btf exposing bpf_iter_num", maxIters, classicMaxLoopIterations)
 			return withCallPathIR(callPaths[fn], sources, sourcePackagePath, check.SourceError(fset, pos, msg))
 		}
 		for header, nl := range check.PlanFunctionLoopsIR(fn, analysis) {
@@ -1791,7 +1816,7 @@ func rejectUnfeasibleClassicLoops(
 			if fn.Source != nil {
 				fset = fn.Source.Fset
 			}
-			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations, step %d); reduce iterations <= %d or provide Linux >= 7.4 -kernel-btf for verifier SCEV", nl.Plan.MaximumIterations, nl.Step, classicMaxLoopIterations)
+			msg := fmt.Sprintf("loop exceeds classic BPF verifier bound (up to %d iterations, step %d); reduce iterations <= %d or provide -kernel-btf exposing verifier SCEV", nl.Plan.MaximumIterations, nl.Step, classicMaxLoopIterations)
 			return withCallPathIR(callPaths[fn], sources, sourcePackagePath, check.SourceError(fset, pos, msg))
 		}
 	}
@@ -2357,12 +2382,16 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.attachTo = strings.TrimPrefix(strings.TrimPrefix(s.SectionPrefix, "iter.s/"), "iter/")
 			c.explicitSection = true
-		case "fentry", "fexit", "fentry.s", "fexit.s", "fmod_ret", "fmod_ret.s", "tp_btf", "lsm", "lsm.s", "lsm_cgroup":
+		case "fentry", "fexit", "fentry.s", "fexit.s", "fmod_ret", "fmod_ret.s", "fsession", "fentry.multi", "fexit.multi", "fsession.multi", "tp_btf", "lsm", "lsm.s", "lsm_cgroup":
 			c.abi = mir.ExternalABITrampoline
 			c.bindingMode = "static"
 			c.explicitSection = true
 			c.sectionTarget = true
 			c.trampoline = true
+		case "tracepoint.s", "raw_tp.s":
+			c.bindingMode = "static"
+			c.explicitSection = true
+			c.sectionTarget = true
 		case "freplace":
 			c.abi = mir.ExternalABIDirectRegister
 			c.bindingMode = "static"

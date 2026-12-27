@@ -388,7 +388,7 @@ func IdenticalFunctionTypes(l, r types.Type) bool {
 
 type (
 	MapSyntaxKind uint8
-	MapFlagMask   uint8
+	MapFlagMask   uint16
 	MapTraitMask  uint16
 )
 
@@ -419,6 +419,8 @@ const (
 	MapFlagBloom
 	MapFlagPin
 	MapFlagExclusive
+	MapFlagOverwrite
+	MapFlagRHash
 )
 
 const (
@@ -433,9 +435,10 @@ const (
 )
 
 const (
-	BPFFlagNoPrealloc uint32 = 1 << 0
-	BPFFlagMMapable   uint32 = 1 << 10
-	BPFFlagExclusive  uint32 = 1 << 17
+	BPFFlagNoPrealloc  uint32 = 1 << 0
+	BPFFlagMMapable    uint32 = 1 << 10
+	BPFFlagExclusive   uint32 = 1 << 17
+	BPFFlagRBOverwrite uint32 = 1 << 18
 )
 
 // Has reports whether all flags in f are set in m.
@@ -495,7 +498,7 @@ func LookupMapSpec(kind ebpf.MapType) (MapSpec, bool) {
 
 // ResolveMapSpec resolves a MapSpec from Go syntax kind, named ruraq type, and directive flags.
 func ResolveMapSpec(syntax MapSyntaxKind, named string, flags MapFlagMask) (MapSpec, bool) {
-	v := flags &^ (MapFlagPin | MapFlagExclusive)
+	v := flags &^ (MapFlagPin | MapFlagExclusive | MapFlagOverwrite | MapFlagRHash)
 	for _, s := range mapSpecs {
 		if s.GoSyntax == syntax && s.NamedType == named && s.Directive == v {
 			return s, true

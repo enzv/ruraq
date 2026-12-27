@@ -133,7 +133,9 @@ func BuildDataSectionBTF(secs []DataSection) ([]btf.Type, error) {
 }
 
 func ValidDataSectionName(n string) bool {
-	return n == ".data" || n == ".bss" || strings.HasPrefix(n, ".rodata") || strings.HasPrefix(n, ".bss.")
+	return n == ".data" || n == ".data.rel.ro" || n == ".bss" ||
+		n == ".percpu.data" || n == ".percpu.bss" || n == ".arena.data" ||
+		strings.HasPrefix(n, ".rodata") || strings.HasPrefix(n, ".bss.")
 }
 
 func SectionSize(s DataSection) uint64 {

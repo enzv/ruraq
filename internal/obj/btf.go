@@ -1124,7 +1124,7 @@ rebuild:
 }
 
 // TagNullableProjectionPointers tags pointer fields of a kernel projection with
-// btf.TypeTag{Value: "nullable"} for Linux 7.4+ Arena/BTF type-tag verification.
+// btf.TypeTag{Value: "nullable"} for Arena/BTF type-tag verification.
 func TagNullableProjectionPointers(proj *KernelProjection) {
 	if proj == nil || proj.Root == nil {
 		return

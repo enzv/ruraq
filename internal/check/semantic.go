@@ -818,7 +818,7 @@ func contractReadOnlyCtx(contract programContract) bool {
 	return contract.Kind == ebpf.LSM
 }
 
-// ValidateFreplaceTargetIR enforces Linux 7.4 freplace attach target guards.
+// ValidateFreplaceTargetIR enforces freplace attach target guards.
 func ValidateFreplaceTargetIR(contract programContract) error {
 	if contract.Kind != ebpf.Extension {
 		return nil
@@ -835,11 +835,11 @@ func ValidateFreplaceTargetIR(contract programContract) error {
 }
 
 // ValidateKfuncExecutionForTarget validates kfunc execution against contract,
-// allowing Linux 7.4 OpAllowInWQ kfuncs inside bpf_wq callbacks when
+// allowing OpAllowInWQ kfuncs inside bpf_wq callbacks when
 // Target.HasKsockWQAndSendto is enabled.
 func ValidateKfuncExecutionForTarget(op KernelOperationContract, prog Contract, entryName string, inWQ bool, target *isa.Target) error {
 	if op.Symbol == "bpf_ksock_sendto" && target != nil && !target.HasKsockWQAndSendto {
-		return FormatError("bpf_ksock_sendto requires Linux 7.4+ (HasKsockWQAndSendto)")
+		return FormatError("bpf_ksock_sendto requires target support for ksock workqueue/sendto (HasKsockWQAndSendto)")
 	}
 	if inWQ && target != nil && target.HasKsockWQAndSendto {
 		if spec, ok := mir.LookupOpByKfunc(op.Symbol); ok && spec.Flags&mir.OpAllowInWQ != 0 {
@@ -1059,7 +1059,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		pointer, pointerKnown := analysis.PointerAtIR(address, instruction)
 		if contractReadOnlyCtx(contract) && ((pointerKnown && pointer.Kind == pointerContext) || isContextPointerType(address.Type, packagePath)) {
-			return reject(rejectTarget, "LSM context is read-only under Linux 7.4 verifier rules")
+			return reject(rejectTarget, "LSM context is read-only under verifier rules")
 		}
 		prov := provenanceForValueIR(address, instruction, analysis)
 		if prov.ReadOnly {

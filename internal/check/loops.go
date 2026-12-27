@@ -1627,7 +1627,7 @@ func HasIterNumBTF(spec *btf.Spec, kind ebpf.ProgramType) bool {
 
 // PlanIterNumLoopsIR selects eligible large or runtime-bounded counted loops
 // across module for open-coded bpf_iter_num lowering when kernelBTF and kind
-// support Linux >= 6.4 numeric iterators.
+// support kernel numeric iterators (bpf_iter_num).
 func PlanIterNumLoopsIR(module *mir.Module, analyses map[*mir.Func]*mir.FunctionAnalysis, kernelBTF *btf.Spec, kind ebpf.ProgramType) error {
 	if module == nil || !HasIterNumBTF(kernelBTF, kind) {
 		return nil
@@ -1763,7 +1763,7 @@ func bpfLoopEligibleIR(fn *mir.Func, loop *mir.IterNumLoop, allLoops map[*mir.Bl
 
 // IsSCEVConvergentLoopIR reports whether the natural loop at header is a
 // constant-step (|step| > 1) convergent scalar induction loop without call
-// clobbers, eligible for native verifier SCEV lowering on Linux 7.4+
+// clobbers, eligible for native verifier SCEV lowering when Target.HasSCEV is enabled
 // (Target.HasSCEV).
 func IsSCEVConvergentLoopIR(function *mir.Func, header *mir.Block, analysis *mir.FunctionAnalysis) bool {
 	if function == nil || header == nil {

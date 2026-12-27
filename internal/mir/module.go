@@ -71,6 +71,8 @@ type MapDirectiveBinding struct {
 	Queue, Perf bool
 	Bloom, Pin  bool
 	Exclusive   bool
+	Overwrite   bool
+	RHash       bool
 	Pos         token.Pos
 }
 

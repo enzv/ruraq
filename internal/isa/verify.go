@@ -1244,6 +1244,17 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 					}
 				}
 				switch ref {
+				case "bpf_refcount_acquire_impl":
+					if arg := regs[asm.R1]; arg.Flags&FlagOffsetKnown != 0 && arg.Off != 0 {
+						return diag.Errorf("pre-emit: insn %d (%v) passes non-zero offset %d to bpf_refcount_acquire_impl", pc, inst, arg.Off)
+					}
+					for r := asm.R1; r <= asm.R5; r++ {
+						regs[r] = Val{}
+					}
+					v := ValPtr(PtrBTF, 0, 0, FlagOffsetKnown)
+					v.Align = 8
+					regs[asm.R0] = v
+					return nil
 				case "bpf_rbtree_first":
 					for r := asm.R1; r <= asm.R5; r++ {
 						regs[r] = Val{}
@@ -1358,7 +1369,7 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 			}
 			if inst.IsBuiltinCall() {
 				fn := asm.BuiltinFunc(inst.Constant)
-				if HelperInvalidatesPacketPointers(fn) {
+				if HelperInvalidatesPacketPointers(fn) || fn == asm.FnTailCall {
 					*pktBytes = 0
 				}
 				switch fn {

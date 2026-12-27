@@ -126,7 +126,7 @@ func TestResolveProgramRejectsInvalidSelection(t *testing.T) {
 		{"unsupported kind", ebpf.ProgramType(1 << 31), "", "ruraq: object program type ProgramType(2147483648) is not supported"},
 		{"NUL", ebpf.RawTracepoint, "raw_tp/sys_exit\x00", "ruraq: section contains a NUL byte"},
 		{"legacy raw tracepoint section", ebpf.RawTracepoint, "raw_tracepoint/sys_enter", `ruraq: section "raw_tracepoint/sys_enter" is incompatible with raw_tracepoint programs`},
-		{"unsupported variant", ebpf.RawTracepoint, "raw_tp.s/sys_enter", `ruraq: section "raw_tp.s/sys_enter" is incompatible with raw_tracepoint programs`},
+		{"unsupported variant", ebpf.RawTracepoint, "raw_tp.x/sys_enter", `ruraq: section "raw_tp.x/sys_enter" is incompatible with raw_tracepoint programs`},
 		{"missing category", ebpf.TracePoint, "tracepoint//sched_switch", `ruraq: section "tracepoint//sched_switch" is incompatible with tracepoint programs`},
 		{"missing event", ebpf.TracePoint, "tracepoint/sched/", `ruraq: section "tracepoint/sched/" is incompatible with tracepoint programs`},
 		{"wrong kind", ebpf.XDP, "tcx/ingress", `ruraq: section "tcx/ingress" is incompatible with xdp programs`},
@@ -1098,7 +1098,7 @@ func TestCompileRawTracepointRejectsUnsupportedContracts(t *testing.T) {
 		{
 			name:  "tracepoint context",
 			entry: "TracepointProcessEvent",
-			want:  "raw tracepoint entry must be func(*ruraq.RawTracepoint)",
+			want:  "not requested program type RawTracepoint",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -18969,6 +18969,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(XSKMap).Redirect":          true,
 		"(*RawTracepoint).Arg":       true,
 		"(*RawTracepoint).Cookie":    true,
+		"(*RawTracepoint).FuncArg":   true,
 		"(*Tracepoint).Cookie":       true,
 		"(*Probe).Registers":         true,
 		"(*Probe).Cookie":            true,
@@ -20303,5 +20304,32 @@ func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 	}
 	if upSess.ProgType != ebpf.Kprobe || upSess.AttachType != ebpf.AttachTraceUprobeMulti {
 		t.Fatalf("LookupContractBySection(uprobe.session) = %+v, want Kprobe + AttachTraceUprobeMulti", upSess)
+	}
+
+	// Verify tracing/sleepable contracts and extended data sections.
+	for _, tc := range []struct {
+		sec    string
+		prog   ebpf.ProgramType
+		attach ebpf.AttachType
+	}{
+		{"fsession/do_sys_openat2", ebpf.Tracing, ebpf.AttachTraceFSession},
+		{"fentry.multi/do_sys_openat2", ebpf.Tracing, ebpf.AttachTraceFEntry},
+		{"fexit.multi/do_sys_openat2", ebpf.Tracing, ebpf.AttachTraceFExit},
+		{"fsession.multi/do_sys_openat2", ebpf.Tracing, ebpf.AttachTraceFSession},
+		{"tracepoint.s/sched/sched_switch", ebpf.TracePoint, ebpf.AttachNone},
+		{"raw_tp.s/sched_switch", ebpf.RawTracepoint, ebpf.AttachNone},
+	} {
+		c, ok := mir.LookupContractBySection(tc.sec)
+		if !ok {
+			t.Fatalf("LookupContractBySection(%q) not found", tc.sec)
+		}
+		if c.ProgType != tc.prog || c.AttachType != tc.attach {
+			t.Fatalf("LookupContractBySection(%q) = (%v, %v), want (%v, %v)", tc.sec, c.ProgType, c.AttachType, tc.prog, tc.attach)
+		}
+	}
+	for _, sec := range []string{".percpu.data", ".percpu.bss", ".arena.data", ".data.rel.ro", ".rodata.str"} {
+		if !obj.ValidDataSectionName(sec) {
+			t.Fatalf("ValidDataSectionName(%q) = false, want true", sec)
+		}
 	}
 }

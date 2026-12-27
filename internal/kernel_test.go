@@ -6193,7 +6193,8 @@ func kernelTestObject(t *testing.T, artifact kernelProgramArtifact, options *int
 			effectiveOptions.KernelBTF = kernelBTF
 		}
 	}
-	if !testenv.VMProfilesEnabled() {
+	useCache := !testenv.VMProfilesEnabled() && effectiveOptions.KernelBTF == nil
+	if useCache {
 		key := kernelELFCacheKey(artifact, &effectiveOptions)
 		if cached, ok := testenv.ReadCachedELF(key); ok {
 			testenv.RecordKernelObjectRoute(t, "object")
@@ -6208,7 +6209,7 @@ func kernelTestObject(t *testing.T, artifact kernelProgramArtifact, options *int
 	if err != nil {
 		return nil, err
 	}
-	if !testenv.VMProfilesEnabled() {
+	if useCache {
 		_ = testenv.WriteCachedELF(kernelELFCacheKey(artifact, &effectiveOptions), object)
 	}
 	testenv.RecordKernelObjectRoute(t, "object")
@@ -10787,7 +10788,12 @@ func loadKernelFixturePackage(t *testing.T, dir, entry string, vars map[string]a
 	if len(overlay) != 0 {
 		opts.Overlay = overlay[0]
 	}
-	objs, err := internal.CompilePackageELFs(dir, []string{"."}, entry, opts)
+	patterns := []string{"."}
+	if strings.HasSuffix(dir, ".go") {
+		patterns = []string{filepath.Base(dir)}
+		dir = filepath.Dir(dir)
+	}
+	objs, err := internal.CompilePackageELFs(dir, patterns, entry, opts)
 	if err != nil {
 		testenv.RecordCompileOutcome(t, testenv.CompileOutcomeError)
 		t.Fatalf("CompilePackageELFs(%s): %v", dir, err)
@@ -11656,10 +11662,18 @@ func TestFileReaderSocketExport(t *testing.T) {
 	dir, ov := internal.OverlaySinglePackageCase(t, "filereadexport", map[string]string{
 		"export.go": internal.ReadTestdataCase(t, "packages", "filereadexport/export.go"),
 	})
+	type exportConfig struct {
+		TargetPort uint16
+		_          [6]byte
+		TrailerOff int64
+		TrailerTag uint64
+	}
 	coll := loadKernelFixturePackage(t, dir, "", map[string]any{
-		"TargetPort": port,
-		"TrailerOff": trailerOff,
-		"TrailerTag": binary.LittleEndian.Uint64(trailer),
+		"ExportCfg": exportConfig{
+			TargetPort: port,
+			TrailerOff: trailerOff,
+			TrailerTag: binary.LittleEndian.Uint64(trailer),
+		},
 	}, ov)
 	if rc, err := kernelSyscallProgramRun(t, coll.Programs["InitTransport"]); err != nil || rc != 0 {
 		t.Fatalf("InitTransport rc=%d err=%v", rc, err)

@@ -2682,8 +2682,10 @@ func AsyncKfuncBTFTypes(async *asyncCompilation) []btf.Type {
 	return types
 }
 
-// WorkqueueKfuncMetadata returns the BTF function metadata for workqueue kfuncs.
-func WorkqueueKfuncMetadata() []*btf.Func {
+// WorkqueueKfuncMetadataForImplicitArgs returns the BTF function metadata for
+// workqueue kfuncs, using the 3-argument KF_IMPLICIT_ARGS prototype for
+// bpf_wq_set_callback_impl when implicitArgs is true.
+func WorkqueueKfuncMetadataForImplicitArgs(implicitArgs bool) []*btf.Func {
 	uInt := &btf.Int{Name: "unsigned int", Size: 4, Encoding: btf.Unsigned}
 	u64 := &btf.Int{Name: "unsigned long long", Size: 8, Encoding: btf.Unsigned}
 	wqPtr := btfPtr(&btf.Struct{Name: bpfWQCallbackStruct, Size: 16, Members: []btf.Member{{
@@ -2692,13 +2694,25 @@ func WorkqueueKfuncMetadata() []*btf.Func {
 	cbPtr := btfPtr(&btf.FuncProto{Return: btfInt32, Params: []btf.FuncParam{
 		{Name: "map", Type: btfVoidPtr}, {Name: "key", Type: btfPtr(btfInt32)}, {Name: "value", Type: btfVoidPtr},
 	}})
+	implParams := []btf.FuncParam{
+		{Name: "wq", Type: wqPtr},
+		{Name: "callback_fn", Type: cbPtr},
+		{Name: "flags", Type: uInt},
+	}
+	if !implicitArgs {
+		implParams = append(implParams, btf.FuncParam{Name: "aux", Type: btfVoidPtr})
+	}
 	return []*btf.Func{
 		btfExternFunc(bpfWQInitKfunc, btfInt32, btf.FuncParam{Name: "wq", Type: wqPtr}, btf.FuncParam{Name: "p__const_map", Type: btfVoidPtr}, btf.FuncParam{Name: "flags", Type: uInt}),
 		btfExternFunc(bpfWQSetCallbackKfunc, btfInt32, btf.FuncParam{Name: "wq", Type: wqPtr}, btf.FuncParam{Name: "callback_fn", Type: cbPtr}, btf.FuncParam{Name: "flags", Type: uInt}),
 		btfExternFunc(bpfWQStartKfunc, btfInt32, btf.FuncParam{Name: "wq", Type: wqPtr}, btf.FuncParam{Name: "flags", Type: uInt}),
-		// The older implementation symbol exposes the injected argument in BTF. Linux 7.3 strips it from the public callback prototype.
-		btfExternFunc(bpfWQSetCallbackImpl, btfInt32, btf.FuncParam{Name: "wq", Type: wqPtr}, btf.FuncParam{Name: "callback_fn", Type: cbPtr}, btf.FuncParam{Name: "flags", Type: uInt}, btf.FuncParam{Name: "aux", Type: btfVoidPtr}),
+		btfExternFunc(bpfWQSetCallbackImpl, btfInt32, implParams...),
 	}
+}
+
+// WorkqueueKfuncMetadata returns the BTF function metadata for workqueue kfuncs.
+func WorkqueueKfuncMetadata() []*btf.Func {
+	return WorkqueueKfuncMetadataForImplicitArgs(false)
 }
 
 type asyncKfuncIDs = mir.AsyncKfuncIDs

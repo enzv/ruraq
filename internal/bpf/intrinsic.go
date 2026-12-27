@@ -1878,45 +1878,6 @@ func (b *backend) lowerDebugPrint(call *InstructionIR) error {
 	for i, v := range []byte(message + "\x00") {
 		b.emit(asm.StoreImm(asm.R10, offset+int16(i), int64(v), asm.Byte))
 	}
-	if b.target != nil && b.target.HasProgStream {
-		// Go print/println write to BPF_STDERR (2); fmt.Print* write to BPF_STDOUT (1).
-		streamID := int32(1)
-		if call.Call != nil && (call.Call.Builtin == "print" || call.Call.Builtin == "println") {
-			streamID = 2
-		}
-		var argsOff int16
-		if len(values) > 0 {
-			var err error
-			argsOff, err = b.allocateAligned(len(values)*8, 8)
-			if err != nil {
-				return err
-			}
-			for i, value := range values {
-				if err := b.loadIR(value.ID, asm.R0); err != nil {
-					return err
-				}
-				b.normalize(asm.R0, value.Type)
-				b.emit(asm.StoreMem(asm.R10, argsOff+int16(i*8), asm.R0, asm.DWord))
-			}
-		}
-		b.emit(
-			asm.Mov.Imm(asm.R1, streamID),
-			asm.Mov.Imm(asm.R2, 0),
-			asm.Mov.Reg(asm.R3, asm.R10),
-			asm.Add.Imm(asm.R3, int32(offset)),
-		)
-		if len(values) > 0 {
-			b.emit(
-				asm.Mov.Reg(asm.R4, asm.R10),
-				asm.Add.Imm(asm.R4, int32(argsOff)),
-				asm.Mov.Imm(asm.R5, int32(len(values)*8)),
-			)
-		} else {
-			b.emit(asm.Mov.Imm(asm.R4, 0), asm.Mov.Imm(asm.R5, 0))
-		}
-		b.emit(kfuncCall("bpf_stream_vprintk"))
-		return nil
-	}
 	if len(values) > 3 {
 		argsOff, err := b.allocateAligned(len(values)*8, 8)
 		if err != nil {
@@ -5587,11 +5548,11 @@ func (b *backend) isArenaValueIR(id ValueID) bool {
 	return false
 }
 
-// emitArenaFetchAtomic emits an Arena address-space cast followed by a Linux 7.4+
+// emitArenaFetchAtomic emits an Arena address-space cast followed by a
 // BPF_FETCH | BPF_{AND,OR,XOR} atomic instruction on an Arena pointer.
 func (b *backend) emitArenaFetchAtomic(op asm.AtomicOp, dst, val asm.Register, width asm.Size, offset int16) error {
 	if b.target == nil || !b.target.HasArenaTags {
-		return FormatError("Arena fetch bitwise atomics require Linux 7.4+ (Target.HasArenaTags)")
+		return FormatError("Arena fetch bitwise atomics require target support for arena type tags (Target.HasArenaTags)")
 	}
 	switch op {
 	case asm.FetchAnd, asm.FetchOr, asm.FetchXor:

@@ -428,8 +428,8 @@ var activeUnwindHandlers = [...]activeUnwindHandler{
 }
 
 // emitActiveUnwind emits LIFO cleanup for Facts.ActiveUnwind actions.
-// On Linux 7.4+ (Target.HasUnwindInsns), abnormal unwind exits can delegate
-// frame unwinding to bpf_prog_unwind while keeping the portable < 7.4
+// When Target.HasUnwindInsns is enabled, abnormal unwind exits can delegate
+// frame unwinding to bpf_prog_unwind while keeping the portable
 // frame-slot unwind path intact.
 func (b *backend) emitActiveUnwind(actions []mir.UnwindAction, kernelUnwind bool) error {
 	for _, a := range slices.Backward(actions) {
@@ -1518,7 +1518,7 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 
 	b.mark(unavail)
 	// When the map slot lookup fails (or the verifier explores the NULL
-	// branch on kernels before 6.13), release the unconsumed input kptr.
+	// branch on older verifiers), release the unconsumed input kptr.
 	if !op.InputNil {
 		unavailSkip := done
 		if !isStore {
@@ -3813,6 +3813,13 @@ func workqueueCallbackObjectName(kernelTypes *btf.Spec) (string, error) {
 			return "", WrapError(fmt.Sprintf("ruraq: resolve workqueue callback %s in reference BTF", local.Name), err)
 		}
 		if err := btf.CheckTypeCompatibility(local.Type, target.Type); err != nil {
+			// Accept KF_IMPLICIT_ARGS 3-argument bpf_wq_set_callback_impl where the
+			// kernel strips the trailing implicit aux parameter from the public proto.
+			if local.Name == bpfWQSetCallbackImpl {
+				if tp, ok := target.Type.(*btf.FuncProto); ok && len(tp.Params) == 3 {
+					return local.Name, nil
+				}
+			}
 			return "", WrapError(fmt.Sprintf("ruraq: incompatible workqueue callback %s in reference BTF", local.Name), err)
 		}
 		return local.Name, nil

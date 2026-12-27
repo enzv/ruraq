@@ -243,6 +243,7 @@ var (
 		Helper:        standardCallConvention,
 		Subprogram:    standardCallConvention,
 		MaxStackBytes: MaxStackBytes,
+		MaxCallFrames: 8,
 	}
 )
 
@@ -282,6 +283,18 @@ type Target struct {
 	HasPrivateStack      bool
 	HasArrayNullElision  bool
 	HasUptr              bool
+	HasImplicitArgs      bool
+	HasStackArgsR11      bool
+	HasByValue16Args     bool
+	HasVoidGlobalFunc    bool
+	MaxCallFrames        uint8
+	HasCallX             bool
+	HasGotoX             bool
+	HasResizableHash     bool
+	HasGlobalPerCPUData  bool
+	HasArenaData         bool
+	HasRingbufOverwrite  bool
+	HasBTFLoc            bool
 	HasRegPairRet16      bool
 	HasArenaTags         bool
 	HasKsockWQAndSendto  bool
@@ -510,16 +523,27 @@ func TargetForBTF(spec *btf.Spec) Target {
 	t.HasProgStream = hasName("bpf_stream_vprintk")
 	t.HasKsockWQAndSendto = hasName("bpf_ksock_sendto")
 	t.HasArenaTags = hasName("bpf_arena_alloc_pages") && hasArenaTag(spec)
-	hasModern618 := t.HasStringKfuncs || t.HasProgStream ||
+	hasWQImplicitArgs := false
+	if typ, err := spec.AnyTypeByName("bpf_wq_set_callback_impl"); err == nil {
+		if fn, ok := typ.(*btf.Func); ok {
+			if proto, ok := fn.Type.(*btf.FuncProto); ok && len(proto.Params) == 3 {
+				hasWQImplicitArgs = true
+			}
+		}
+	}
+	t.HasImplicitArgs = hasWQImplicitArgs
+	t.HasResizableHash = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_RESIZABLE_HASH")
+	t.HasGotoX = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_INSN_ARRAY")
+	hasExtendedABI := t.HasKsockWQAndSendto || t.HasImplicitArgs || t.HasResizableHash || t.HasGotoX
+	hasAcquireReleaseISA := hasExtendedABI || t.HasStringKfuncs || t.HasProgStream ||
 		hasName("bpf_task_work_schedule_resume") || hasName("bpf_dynptr_from_skb_meta") ||
 		hasName("bpf_xdp_pull_data") || hasName("bpf_arena_reserve_pages") ||
-		hasName("bpf_local_irq_save") || hasName("bpf_load_acq_store_rel") ||
-		t.HasKsockWQAndSendto
-	hasModern612 := hasModern618 || t.HasBPFThrow || t.HasSessionProbe ||
+		hasName("bpf_local_irq_save") || hasName("bpf_load_acq_store_rel")
+	hasDynamicControlISA := hasAcquireReleaseISA || t.HasBPFThrow || t.HasSessionProbe ||
 		hasName("bpf_iter_bits_new") || hasName("bpf_preempt_disable") ||
 		hasName("bpf_crypto_ctx_create") || hasName("bpf_xdp_flow_lookup") ||
 		hasName("bpf_global_arg_tags")
-	hasCPUv4 := hasModern612 || t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
+	hasCPUv4 := hasDynamicControlISA || t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
 		hasName("bpf_cpumask_create") || hasName("bpf_rbtree_add_impl") ||
 		hasName("bpf_cpuv4")
 	if hasCPUv4 {
@@ -530,14 +554,14 @@ func TargetForBTF(spec *btf.Spec) Target {
 		t.HasGOTOL = true
 		t.HasSleepableSpinLock = true
 	}
-	if hasModern612 {
+	if hasDynamicControlISA {
 		t.HasGlobalArgTags = true
 		t.HasMayGoto = true
 		t.HasFastcall = true
 		t.HasPercpuKptr = true
 		t.HasUniversalPidTgid = true
 	}
-	if hasModern618 {
+	if hasAcquireReleaseISA {
 		t.HasLoadAcqStoreRel = true
 		t.HasSignedArenaLoad = true
 		t.HasPrivateStack = true
@@ -574,7 +598,19 @@ func TargetForBTF(spec *btf.Spec) Target {
 	if hasName("bpf_sleepable_spinlock") {
 		t.HasSleepableSpinLock = true
 	}
-	if t.HasKsockWQAndSendto {
+	if hasExtendedABI {
+		t.HasImplicitArgs = true
+		t.HasStackArgsR11 = true
+		t.HasByValue16Args = true
+		t.HasVoidGlobalFunc = true
+		t.MaxCallFrames = 16
+		t.HasCallX = true
+		t.HasGotoX = true
+		t.HasResizableHash = true
+		t.HasGlobalPerCPUData = true
+		t.HasArenaData = true
+		t.HasRingbufOverwrite = true
+		t.HasBTFLoc = true
 		t.HasRegPairRet16 = true
 		t.HasUnwindInsns = true
 		t.HasSCEV = true
@@ -669,6 +705,32 @@ func IsStoreRel(i asm.Instruction) bool {
 	return i.OpCode.Class() == asm.StXClass && i.OpCode.Mode() == asm.AtomicMode && i.Constant == AtomicStoreRel
 }
 
+// CallX builds an indirect subprogram call instruction (BPF_JMP | BPF_CALL | BPF_X).
+func CallX(reg asm.Register) asm.Instruction {
+	return asm.Instruction{
+		OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call).SetSource(asm.RegSource),
+		Dst:    reg,
+	}
+}
+
+// GotoX builds an indirect jump instruction (BPF_JMP | BPF_JA | BPF_X).
+func GotoX(reg asm.Register) asm.Instruction {
+	return asm.Instruction{
+		OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.Ja).SetSource(asm.RegSource),
+		Dst:    reg,
+	}
+}
+
+// IsCallX reports whether i is an indirect callx instruction.
+func IsCallX(i asm.Instruction) bool {
+	return i.OpCode.Class() == asm.JumpClass && i.OpCode.JumpOp() == asm.Call && i.OpCode.Source() == asm.RegSource
+}
+
+// IsGotoX reports whether i is an indirect gotox instruction.
+func IsGotoX(i asm.Instruction) bool {
+	return i.OpCode.Class() == asm.JumpClass && i.OpCode.JumpOp() == asm.Ja && i.OpCode.Source() == asm.RegSource
+}
+
 // Validate checks whether instruction i is permitted by InstructionForms f.
 func (f InstructionForms) Validate(i asm.Instruction) error {
 	op := i.OpCode
@@ -691,7 +753,9 @@ func (f InstructionForms) Validate(i asm.Instruction) error {
 		case cls == asm.JumpClass && jumpOp == asm.Exit:
 			ok = f.Exit
 		case cls == asm.JumpClass && jumpOp == asm.Call:
-			if i.Reference() != "" {
+			if op.Source() == asm.RegSource {
+				ok = f.SubprogramCalls
+			} else if i.Reference() != "" {
 				ok = f.SubprogramCalls
 			} else {
 				ok = f.HelperCalls && slices.Contains(f.HelperFunctions, asm.BuiltinFunc(i.Constant))
@@ -798,10 +862,12 @@ func (f InstructionForms) Effect(i asm.Instruction) InsnEffect {
 			eff.ReadsR0 = true
 		case asm.Call:
 			eff.IsCall = true
+			eff.ReadsDst = isRegSrc
 			eff.WritesR0 = true
 			eff.ClobbersCallerSaved = true
 		case asm.Ja:
 			eff.IsJump = true
+			eff.ReadsDst = isRegSrc
 		case asm.JCOND:
 			eff.IsBranch = true
 		default:

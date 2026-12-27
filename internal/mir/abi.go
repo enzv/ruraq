@@ -935,6 +935,64 @@ func buildContractSpecs() []ContractSpec {
 			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractAllowTargetSlash,
 		},
 		{
+			ID:            107,
+			Name:          "fsession",
+			SectionPrefix: "fsession",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFSession,
+			ContextName:   "Tracing",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            108,
+			Name:          "tracepoint.s",
+			SectionPrefix: "tracepoint.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.TracePoint,
+			ContextName:   "Tracepoint",
+			Flags:         ContractSleepable | ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare,
+		},
+		{
+			ID:            109,
+			Name:          "raw_tp.s",
+			SectionPrefix: "raw_tp.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.RawTracepoint,
+			ContextName:   "RawTracepoint",
+			Flags:         ContractSleepable | ContractAllowTailCall | ContractOpaqueCtx,
+		},
+		{
+			ID:            110,
+			Name:          "fentry.multi",
+			SectionPrefix: "fentry.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFEntry,
+			ContextName:   "Tracing",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            111,
+			Name:          "fexit.multi",
+			SectionPrefix: "fexit.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFExit,
+			ContextName:   "Tracing",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            112,
+			Name:          "fsession.multi",
+			SectionPrefix: "fsession.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFSession,
+			ContextName:   "Tracing",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
 			ID:            76,
 			Name:          "xdp",
 			SectionPrefix: "xdp",
@@ -1365,7 +1423,7 @@ func LookupContractBySection(sec string) (z ContractSpec, _ bool) {
 		if t == "" {
 			return z, false
 		}
-		if c.SectionPrefix == "tracepoint" {
+		if c.SectionPrefix == "tracepoint" || c.SectionPrefix == "tracepoint.s" {
 			cat, ev, ok := st.Cut(t, "/")
 			if !ok || cat == "" || ev == "" || st.ContainsRune(ev, '/') {
 				return z, false
@@ -1393,7 +1451,7 @@ func LookupContractByName(n string) (z ContractSpec, _ bool) {
 	return cloneC(c), ok
 }
 
-// ValidateFreplaceTarget enforces Linux 7.4 freplace attach guards.
+// ValidateFreplaceTarget enforces freplace attach guards.
 func ValidateFreplaceTarget(target ContractSpec) error {
 	if target.Flags&ContractSleepable != 0 {
 		return ef("freplace: cannot attach to sleepable target %s", target.Name)
@@ -1969,7 +2027,7 @@ func SupportedSliceParameterType(t ty.Type) bool {
 }
 
 // ValueStructRegisterCount reports how many 64-bit argument registers a
-// <= 16-byte aggregate value occupies under the Linux 7.4 register-pair ABI.
+// <= 16-byte aggregate value occupies under the register-pair return ABI.
 func ValueStructRegisterCount(t ty.Type, sz ty.Sizes) (int, bool) {
 	if t == nil || sz == nil || !IsAggregateType(t) {
 		return 0, false
@@ -1981,7 +2039,7 @@ func ValueStructRegisterCount(t ty.Type, sz ty.Sizes) (int, bool) {
 	return int((size + 7) / 8), true
 }
 
-// SupportsRegPairRet16 reports whether sig's results fit in the Linux 7.4
+// SupportsRegPairRet16 reports whether sig's results fit in the register-pair
 // R0:R2 16-byte return register pair (string, <= 16B aggregate, or two
 // single-register scalar/error results).
 func SupportsRegPairRet16(sig *ty.Signature, sz ty.Sizes) bool {

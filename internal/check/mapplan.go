@@ -1332,6 +1332,9 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	if global.MapDirective != nil && global.MapDirective.Exclusive {
 		resource.MapFlags |= mir.BPFFlagExclusive
 	}
+	if global.MapDirective != nil && global.MapDirective.Overwrite && resource.Kind == ebpf.RingBuf {
+		resource.MapFlags |= mir.BPFFlagRBOverwrite
+	}
 	if isNative {
 		typ := types.Unalias(object.Type())
 		switch contract.Kind {

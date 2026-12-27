@@ -5590,7 +5590,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			// The low word contains errno or zero. Drop the interface tag before negation.
 			if b.contract.Kind == ebpf.LSM {
 				// Mask to MAX_ERRNO (4095) and subtract from zero rather than using
-				// BPF_NEG so Linux 6.12 verifiers retain [-4095, 0] bounds on dynamic
+				// BPF_NEG so verifiers retain [-4095, 0] bounds on dynamic
 				// errnos such as syscall.Errno(-previous).
 				b.emit(
 					asm.Mov.Reg(asm.R1, resultRegister),

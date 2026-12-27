@@ -2724,7 +2724,7 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 	// Symmetric lowering for constant and dynamic bounds: static proof in
 	// stringSliceBoundsWithAnalysis guarantees 0 <= low <= high <= len(base),
 	// and the explicit upper-bound guard against both len(base) and maxLen
-	// lets Linux 5.15 LTS through 7.4 verifiers prove bounded pointer arithmetic.
+	// lets portable through extended BPF verifiers prove bounded pointer arithmetic.
 	if err := b.loadStringLength(base, asm.R3); err != nil {
 		return err
 	}
@@ -2786,7 +2786,7 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 			}
 		} else {
 			// Dispatch on constant offsets 0..maxLen so every path produces a
-			// constant-offset stack pointer (Linux 5.15 rejects variable-offset
+			// constant-offset stack pointer (portable verifiers reject variable-offset
 			// PTR_TO_STACK arithmetic).
 			offDone := b.valueLabelIR(slice.ID, "str_low_off_done")
 			for offset := int64(0); offset <= maxLen; offset++ {
@@ -4018,7 +4018,7 @@ func (b *backend) indexProvenInRodataRange(instruction *InstructionIR, indexValu
 
 // lowerRodataTableLoadIR lowers a lookup into a frozen .rodata table using
 // BPF_PSEUDO_MAP_VALUE with consecutive LD_IMM64 + ADD64_REG + LDX so Linux
-// 5.15+ verifiers prove bounded map-value dereferences in O(1) instructions.
+// portable verifiers prove bounded map-value dereferences in O(1) instructions.
 func (b *backend) lowerRodataTableLoadIR(instruction *InstructionIR, tableOffset uint32, length int64, elemType types.Type, indexValue *ValueIR) error {
 	if instruction == nil || indexValue == nil || length <= 0 || length > math.MaxInt32 {
 		return FormatError("rodata table load has invalid operands")

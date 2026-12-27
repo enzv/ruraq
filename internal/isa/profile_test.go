@@ -806,3 +806,32 @@ func TestLoadAcqStoreRelVMAndTarget(t *testing.T) {
 		t.Fatalf("Interpret(LoadAcq/StoreRel) R0 = %#x, want 0x12345678", st.Regs[asm.R0])
 	}
 }
+
+func TestImplicitArgsAndCallXGotoXTarget(t *testing.T) {
+	t.Parallel()
+
+	// 3-parameter bpf_wq_set_callback_impl signals KF_IMPLICIT_ARGS and extended ABI capabilities.
+	spec := buildBTFSpec(t, &btf.Func{
+		Name: "bpf_wq_set_callback_impl",
+		Type: &btf.FuncProto{
+			Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+			Params: []btf.FuncParam{
+				{Name: "wq", Type: &btf.Pointer{Target: &btf.Void{}}},
+				{Name: "cb", Type: &btf.Pointer{Target: &btf.Void{}}},
+				{Name: "flags", Type: &btf.Int{Name: "u32", Size: 4}},
+			},
+		},
+	})
+	tgt := TargetForBTF(spec)
+	if !tgt.HasImplicitArgs || !tgt.HasStackArgsR11 || !tgt.HasByValue16Args || !tgt.HasVoidGlobalFunc ||
+		tgt.MaxCallFrames != 16 || !tgt.HasCallX || !tgt.HasGotoX || !tgt.HasResizableHash ||
+		!tgt.HasGlobalPerCPUData || !tgt.HasArenaData || !tgt.HasRingbufOverwrite || !tgt.HasBTFLoc {
+		t.Fatalf("TargetForBTF(KF_IMPLICIT_ARGS) = %+v, want all extended ABI capabilities", tgt)
+	}
+	if err := Current.Instructions.Validate(CallX(asm.R6)); err != nil {
+		t.Fatalf("Validate(CallX) = %v, want nil", err)
+	}
+	if err := Current.Instructions.Validate(GotoX(asm.R6)); err != nil {
+		t.Fatalf("Validate(GotoX) = %v, want nil", err)
+	}
+}
