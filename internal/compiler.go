@@ -547,6 +547,30 @@ func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *chec
 	if arena != nil {
 		types = append(types, check.ArenaKfuncBTFTypes()...)
 	}
+	if kernelBTF != nil {
+		present := make(map[string]bool, len(types))
+		for i, t := range types {
+			fn, ok := t.(*btf.Func)
+			if !ok || fn.Linkage != btf.ExternFunc {
+				continue
+			}
+			present[fn.Name] = true
+			var target *btf.Func
+			if err := kernelBTF.TypeByName(fn.Name, &target); err == nil && target != nil {
+				types[i] = &btf.Func{Name: target.Name, Type: target.Type, Linkage: btf.ExternFunc}
+			}
+		}
+		for _, name := range kfuncs {
+			if present[name] {
+				continue
+			}
+			var target *btf.Func
+			if err := kernelBTF.TypeByName(name, &target); err == nil && target != nil {
+				types = append(types, &btf.Func{Name: target.Name, Type: target.Type, Linkage: btf.ExternFunc})
+				present[name] = true
+			}
+		}
+	}
 	return types
 }
 
@@ -3712,7 +3736,8 @@ func (contract *programContract) bindEntrySignature(signature *types.Signature, 
 	}
 
 	pfx := contract.spec.SectionPrefix
-	allowsPrefix := pfx == "fentry" || pfx == "fentry.s" || pfx == "tp_btf" || pfx == "fexit" || pfx == "fexit.s"
+	allowsPrefix := pfx == "fentry" || pfx == "fentry.s" || pfx == "tp_btf" || pfx == "fexit" || pfx == "fexit.s" ||
+		pfx == "fsession" || pfx == "fentry.multi" || pfx == "fexit.multi" || pfx == "fsession.multi"
 	allowsVariadic := pfx == "fentry" || pfx == "fentry.s" || pfx == "tp_btf"
 
 	if signature.Variadic() {
@@ -3804,6 +3829,7 @@ func bindTrampolineParam(contract *programContract, sourceIndex, slotIndex int, 
 		{sourcePackagePath, "Socket", "socket"},
 		{"golang.org/x/sys/unix", "RawSockaddr", "sockaddr"},
 		{sourcePackagePath, "BinaryParameters", "linux_binprm"},
+		{sourcePackagePath, "Cgroup", "cgroup"},
 	} {
 		if bpf.IsNamedPointerType(got, proj.pkgPath, proj.goName) {
 			if refType == nil || !mir.IsBTFStructPointerNamed(refType, proj.structName) {

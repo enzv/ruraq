@@ -129,6 +129,25 @@ func SSAFunctionPackagePath(function *ssa.Function) string {
 // programArrayInvocationSource is used during frontend reachability, before
 // the call has an mir.Inst and the canonical programArrayInvocationIR
 // can classify it.
+func isKernelSeqProducerSSA(call *ssa.Call, ruraqPackagePath string) bool {
+	if call == nil || call.Call.Value == nil {
+		return false
+	}
+	prod, ok := call.Call.Value.(*ssa.Call)
+	if !ok {
+		return false
+	}
+	callee := prod.Call.StaticCallee()
+	if callee == nil || callee.Pkg == nil || callee.Pkg.Pkg == nil || callee.Pkg.Pkg.Path() != ruraqPackagePath {
+		return false
+	}
+	switch callee.Name() {
+	case "Tasks", "Threads", "VMAs", "Descendants", "Bits", "KmemCaches", "DMABufs":
+		return true
+	}
+	return false
+}
+
 func programArrayInvocationSource(call *ssa.Call, packagePath string, hooks ReachableHooks) bool {
 	if call == nil || call.Call.IsInvoke() || !(hooks.SupportedProgramArraySig != nil && hooks.SupportedProgramArraySig(call.Call.Signature(), packagePath)) {
 		return false
@@ -3882,8 +3901,18 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 					if programArrayInvocationSource(call, ruraqPackagePath, hooks) {
 						continue
 					}
-					targets, resolved := resolveStaticFunctionCallTargets(call)
-					if resolved {
+					if isKernelSeqProducerSSA(call, ruraqPackagePath) {
+						if len(call.Call.Args) == 1 {
+							switch yieldArg := call.Call.Args[0].(type) {
+							case *ssa.MakeClosure:
+								if yieldFn, ok := yieldArg.Fn.(*ssa.Function); ok && yieldFn != nil {
+									callees = append(callees, yieldFn)
+								}
+							case *ssa.Function:
+								callees = append(callees, yieldArg)
+							}
+						}
+					} else if targets, resolved := resolveStaticFunctionCallTargets(call); resolved {
 						callees = append(callees, targets...)
 					} else if rangeTargets, rangeResolved := resolveRangeOverFuncTargets(call); rangeResolved {
 						callees = append(callees, rangeTargets...)

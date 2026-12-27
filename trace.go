@@ -60,8 +60,9 @@ func (*RawTracepoint) Cookie() uint64 {
 	panic(errIntrinsic)
 }
 
-// FuncArg reads the i-th traced function argument via bpf_get_func_arg.
-// It panics when called as an ordinary Go method.
+// FuncArg reads the i-th raw tracepoint argument from ctx->args[i].
+// The index must be a compile-time constant from 0 to 5. It panics when called
+// as an ordinary Go method.
 func (*RawTracepoint) FuncArg(i uint32) (uint64, error) {
 	panic(errIntrinsic)
 }

@@ -151,21 +151,19 @@ func (b *backend) lowerNetfilterPacketReadAt(call *InstructionIR) error {
 		if err := b.loadIR(off.ID, asm.R2); err != nil {
 			return err
 		}
-		if err := b.loadIR(buf.ID, asm.R3); err != nil {
-			return err
-		}
 		b.emit(
 			asm.Mov.Reg(asm.R1, asm.R10),
 			asm.Add.Imm(asm.R1, int32(b.fileDynptrSlot)),
+			asm.Mov.Imm(asm.R3, 0),
 			asm.LoadImm(asm.R4, maxLen, asm.DWord),
 			kfuncCall("bpf_dynptr_slice"),
 			asm.JEq.Imm(asm.R0, 0, failed),
+			asm.Mov.Reg(asm.R3, asm.R0),
 		)
 		if err := b.loadIR(buf.ID, asm.R1); err != nil {
 			return err
 		}
-		b.emit(asm.JEq.Reg(asm.R0, asm.R1, sliceReady))
-		b.emitCopyFixedBytes(asm.R0, asm.R1, asm.R2, maxLen)
+		b.emitCopyFixedBytes(asm.R3, asm.R1, asm.R2, maxLen)
 		b.mark(sliceReady)
 		b.emit(
 			asm.LoadImm(asm.R0, maxLen, asm.DWord),
@@ -1026,7 +1024,7 @@ func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 		isResourceMethodIR(function, packagePath) ||
 		isTCContextRedirect(function, packagePath) || isXDPContextRedirect(function, packagePath) || isSKContextRedirect(function, packagePath) || kernelOperation ||
 		isRawTracepointArg(function, packagePath) || contextFieldReadIntrinsic(function, packagePath) ||
-		isFlowWrite(function, packagePath)
+		isFlowWrite(function, packagePath) || isExtendedIntrinsic(function, packagePath)
 }
 
 func isFieldExistsIntrinsic(function *ExternalFunc, packagePath string) bool {
@@ -5745,4 +5743,828 @@ func atomicCallResultUsed(b *backend, call *InstructionIR) bool {
 	}
 	result := b.irValue(call.ID)
 	return result != nil && len(result.Users) != 0
+}
+
+func isSessionCookiePtrIR(v *ValueIR) bool {
+	return v != nil && v.Def != nil && v.Def.Operation == IROpCall &&
+		v.Def.Call != nil && v.Def.Call.StaticExt != nil &&
+		v.Def.Call.StaticExt.Name == "SessionCookie"
+}
+
+func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Signature == nil || function.PkgPath != packagePath {
+		return false
+	}
+	sig := function.Signature
+	np, nr := sig.Params().Len(), sig.Results().Len()
+	if recv := sig.Recv(); recv != nil {
+		rt := recv.Type()
+		switch function.Name {
+		case "FuncArg":
+			return (isContextType(rt, packagePath, "Tracing") || isContextType(rt, packagePath, "RawTracepoint")) && np == 1 && nr == 2
+		case "FuncRet":
+			return isContextType(rt, packagePath, "Tracing") && np == 0 && nr == 2
+		case "IsReturn", "SessionCookie":
+			return (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe")) && np == 0 && nr == 1
+		case "RXTimestamp":
+			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
+		case "RXHash", "RXVLANTag":
+			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
+		case "Pull":
+			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
+		case "Shrink":
+			return isContextType(rt, packagePath, "XDP") && np == 2 && nr == 1
+		case "MetadataBytes":
+			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
+		case "SetUnixPath":
+			return isContextType(rt, packagePath, "SockAddr") && np == 1 && nr == 1
+		case "ReadUser":
+			return isContextType(rt, packagePath, "Task") && np == 2 && nr == 1
+		case "UnderCgroup", "Signal", "Schedule":
+			return isContextType(rt, packagePath, "Task") && np == 1 && nr == 1
+		case "Threads", "VMAs":
+			return isContextType(rt, packagePath, "Task") && np == 0 && nr == 1
+		case "Tasks", "Descendants":
+			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
+		case "Acquire", "Close":
+			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
+		case "Reserve":
+			return isArenaReceiverType(rt, packagePath) && np == 1 && nr == 1
+		}
+		return false
+	}
+	switch function.Name {
+	case "TaskFromVPID", "CgroupFromID", "Bits":
+		return np == 1 && nr == 1
+	case "Tasks", "KmemCaches", "DMABufs":
+		return np == 0 && nr == 1
+	}
+	return false
+}
+
+func isArenaReceiverType(t types.Type, packagePath string) bool {
+	u := types.Unalias(t)
+	if ptr, ok := u.(*types.Pointer); ok {
+		u = types.Unalias(ptr.Elem())
+	}
+	named, ok := u.(*types.Named)
+	return ok && named.Obj() != nil && named.Obj().Pkg() != nil &&
+		named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "Arena"
+}
+
+func extendedIntrinsicSlotNeeds(fn *ExternalFunc, packagePath string) (valBytes, auxBytes, scratchBytes int, hasTuple bool) {
+	if !isExtendedIntrinsic(fn, packagePath) {
+		return 0, 0, 0, false
+	}
+	switch fn.Name {
+	case "FuncArg", "FuncRet", "RXTimestamp":
+		return 8, 0, 0, true
+	case "RXHash", "RXVLANTag":
+		return 8, 8, 0, true
+	case "SetUnixPath":
+		return 0, 0, 112, false
+	case "Shrink":
+		return 0, 0, 16, false
+	case "Bits":
+		return 0, 0, 64, false
+	}
+	return 0, 0, 0, false
+}
+
+func (b *backend) emitErrnoAsErrorResult(id ValueID, prefix string) error {
+	if id == NoValue {
+		return nil
+	}
+	okLabel := b.valueLabelIR(id, prefix+"_ok")
+	doneLabel := b.valueLabelIR(id, prefix+"_done")
+	b.emit(
+		asm.JEq.Imm(asm.R0, 0, okLabel),
+		asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord),
+		asm.Ja.Label(doneLabel),
+	)
+	b.mark(okLabel)
+	b.emit(asm.Mov.Imm(asm.R0, 0))
+	b.mark(doneLabel)
+	return b.storeIR(id, asm.R0)
+}
+
+func (b *backend) emitBoolFromNonZero(id ValueID, prefix string) error {
+	if id == NoValue {
+		return nil
+	}
+	zeroLabel := b.valueLabelIR(id, prefix+"_zero")
+	doneLabel := b.valueLabelIR(id, prefix+"_done")
+	b.emit(
+		asm.JEq.Imm(asm.R0, 0, zeroLabel),
+		asm.Mov.Imm(asm.R0, 1),
+		asm.Ja.Label(doneLabel),
+	)
+	b.mark(zeroLabel)
+	b.emit(asm.Mov.Imm(asm.R0, 0))
+	b.mark(doneLabel)
+	return b.storeIR(id, asm.R0)
+}
+
+func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) (bool, error) {
+	if !isExtendedIntrinsic(fn, b.packagePath) {
+		return false, nil
+	}
+	sig := fn.Signature
+	hasRecv := sig.Recv() != nil
+	argAt := func(i int) ValueID {
+		idx := i
+		if hasRecv {
+			idx++
+		}
+		if call.Call == nil || idx >= len(call.Call.Args) {
+			return NoValue
+		}
+		return call.Call.Args[idx]
+	}
+	recvID := func() ValueID {
+		if !hasRecv || call.Call == nil || len(call.Call.Args) == 0 {
+			return NoValue
+		}
+		return call.Call.Args[0]
+	}
+
+	switch fn.Name {
+	case "FuncArg":
+		valOff, errOff, ok := b.tupleSlotsForIR(call)
+		if !ok {
+			return true, FormatError("FuncArg tuple storage was not allocated")
+		}
+		if b.contract.Kind == ebpf.RawTracepoint || b.contract.Kind == ebpf.RawTracepointWritable {
+			index, ok := constantInt64IR(b.irFunction, argAt(0))
+			if !ok || index < 0 || index >= 6 {
+				return true, FormatError("RawTracepoint.FuncArg requires a constant index in [0, 5]")
+			}
+			b.emit(
+				asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+				asm.LoadMem(asm.R0, asm.R1, int16(index*8), asm.DWord),
+				asm.StoreMem(asm.R10, valOff, asm.R0, asm.DWord),
+				asm.StoreImm(asm.R10, errOff, 0, asm.DWord),
+			)
+			return true, nil
+		}
+		b.zeroMemory(valOff, 8)
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(valOff)),
+			kernelHelperInstruction(asm.FnGetFuncArg),
+		)
+		b.emitHelperReadTupleResult(call.ID, valOff, errOff, 8, "func_arg")
+		return true, nil
+
+	case "FuncRet":
+		valOff, errOff, ok := b.tupleSlotsForIR(call)
+		if !ok {
+			return true, FormatError("FuncRet tuple storage was not allocated")
+		}
+		b.zeroMemory(valOff, 8)
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(valOff)),
+			kernelHelperInstruction(asm.FnGetFuncRet),
+		)
+		b.emitHelperReadTupleResult(call.ID, valOff, errOff, 8, "func_ret")
+		return true, nil
+
+	case "IsReturn":
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_session_is_return"),
+		)
+		return true, b.emitBoolFromNonZero(call.ID, "session_is_ret")
+
+	case "SessionCookie":
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_session_cookie"),
+		)
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "RXTimestamp":
+		valOff, errOff, ok := b.tupleSlotsForIR(call)
+		if !ok {
+			return true, FormatError("XDP.RXTimestamp tuple storage was not allocated")
+		}
+		b.zeroMemory(valOff, 8)
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(valOff)),
+			kfuncCall("bpf_xdp_metadata_rx_timestamp"),
+		)
+		b.emitHelperReadTupleResult(call.ID, valOff, errOff, 8, "xdp_rx_ts")
+		return true, nil
+
+	case "RXHash", "RXVLANTag":
+		valOff, errOff, ok := b.tupleSlotsForIR(call)
+		auxOff, hasAux := b.tupleAuxSlotsIR[call]
+		if !ok || !hasAux {
+			return true, FormatError("XDP.%s tuple storage was not allocated", fn.Name)
+		}
+		kfunc := "bpf_xdp_metadata_rx_hash"
+		if fn.Name == "RXVLANTag" {
+			kfunc = "bpf_xdp_metadata_rx_vlan_tag"
+		}
+		b.zeroMemory(valOff, 8)
+		b.zeroMemory(auxOff, 8)
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(valOff)),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(auxOff)),
+			kfuncCall(kfunc),
+		)
+		okLabel := b.valueLabelIR(call.ID, "xdp_meta_ok")
+		doneLabel := b.valueLabelIR(call.ID, "xdp_meta_done")
+		b.emit(
+			asm.JEq.Imm(asm.R0, 0, okLabel),
+			asm.StoreImm(asm.R10, valOff, 0, asm.DWord),
+			asm.StoreImm(asm.R10, auxOff, 0, asm.DWord),
+			asm.LoadImm(asm.R1, int64(bpfSentinelErrUnavailable), asm.DWord),
+			asm.StoreMem(asm.R10, errOff, asm.R1, asm.DWord),
+			asm.Ja.Label(doneLabel),
+		)
+		b.mark(okLabel)
+		b.emit(asm.StoreImm(asm.R10, errOff, 0, asm.DWord))
+		b.mark(doneLabel)
+		return true, nil
+
+	case "Pull":
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_xdp_pull_data"),
+		)
+		return true, b.emitErrnoAsErrorResult(call.ID, "xdp_pull")
+
+	case "Shrink":
+		scratchOff, ok := b.extendedScratchSlotsIR[call]
+		if !ok {
+			return true, FormatError("XDP.Shrink scratch storage was not allocated")
+		}
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(argAt(1), asm.R3); err != nil {
+			return true, err
+		}
+		errLabel := b.valueLabelIR(call.ID, "xdp_shrink_err")
+		tailLabel := b.valueLabelIR(call.ID, "xdp_shrink_tail")
+		okLabel := b.valueLabelIR(call.ID, "xdp_shrink_ok")
+		doneLabel := b.valueLabelIR(call.ID, "xdp_shrink_done")
+		b.emit(
+			// Zero-extend uint32 head (R2) and tail (R3) and spill for helper calls.
+			asm.Mov.Reg32(asm.R2, asm.R2),
+			asm.Mov.Reg32(asm.R3, asm.R3),
+			asm.StoreMem(asm.R10, scratchOff, asm.R2, asm.DWord),
+			asm.StoreMem(asm.R10, scratchOff+8, asm.R3, asm.DWord),
+			// Reject values that overflow signed int32 helper deltas.
+			asm.JGT.Imm(asm.R2, 0x7fffffff, errLabel),
+			asm.JGT.Imm(asm.R3, 0x7fffffff, errLabel),
+			// Validate head + tail <= pktLen and remaining >= ETH_HLEN (14) before mutating.
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.LoadMem(asm.R4, asm.R1, 4, asm.Word), // data_end
+			asm.LoadMem(asm.R5, asm.R1, 0, asm.Word), // data
+			asm.JLT.Reg(asm.R4, asm.R5, errLabel),
+			asm.Sub.Reg(asm.R4, asm.R5), // R4 = pktLen
+			asm.Mov.Reg(asm.R5, asm.R2),
+			asm.Add.Reg(asm.R5, asm.R3), // R5 = head + tail
+			asm.JGT.Reg(asm.R5, asm.R4, errLabel),
+			asm.Sub.Reg(asm.R4, asm.R5), // R4 = pktLen - (head + tail)
+			asm.JLT.Imm(asm.R4, 14, errLabel),
+			// Trim head if non-zero.
+			asm.JEq.Imm(asm.R2, 0, tailLabel),
+			kernelHelperInstruction(asm.FnXdpAdjustHead),
+			asm.JNE.Imm(asm.R0, 0, errLabel),
+		)
+		b.mark(tailLabel)
+		b.emit(
+			asm.LoadMem(asm.R2, asm.R10, scratchOff+8, asm.DWord),
+			asm.JEq.Imm(asm.R2, 0, okLabel),
+			asm.Neg.Imm(asm.R2, 0),
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kernelHelperInstruction(asm.FnXdpAdjustTail),
+			asm.JEq.Imm(asm.R0, 0, okLabel),
+			// Roll back head trim if tail adjustment fails.
+			asm.LoadMem(asm.R2, asm.R10, scratchOff, asm.DWord),
+			asm.JEq.Imm(asm.R2, 0, errLabel),
+			asm.Neg.Imm(asm.R2, 0),
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kernelHelperInstruction(asm.FnXdpAdjustHead),
+		)
+		b.mark(errLabel)
+		b.emit(
+			asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord),
+			asm.Ja.Label(doneLabel),
+		)
+		b.mark(okLabel)
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		b.mark(doneLabel)
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "MetadataBytes":
+		// TC __sk_buff: data is at offset 76, data_meta is at offset 140.
+		emptyLabel := b.valueLabelIR(call.ID, "tc_meta_empty")
+		doneLabel := b.valueLabelIR(call.ID, "tc_meta_done")
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R1, 140, asm.Word), // data_meta
+			asm.LoadMem(asm.R2, asm.R1, 76, asm.Word),  // data
+			asm.JGE.Reg(asm.R0, asm.R2, emptyLabel),
+			asm.Ja.Label(doneLabel),
+		)
+		b.mark(emptyLabel)
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		b.mark(doneLabel)
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "SetUnixPath":
+		scratchOff, ok := b.extendedScratchSlotsIR[call]
+		if !ok {
+			return true, FormatError("SockAddr.SetUnixPath scratch storage was not allocated")
+		}
+		pathVal := b.irFunction.Value(argAt(0))
+		if pathVal == nil || !pathVal.IsConst() || pathVal.Const.Kind() != constant.String {
+			return true, FormatError("SockAddr.SetUnixPath requires a compile-time constant path")
+		}
+		pathStr := constant.StringVal(pathVal.Const)
+		if pathStr == "" || len(pathStr) >= 108 {
+			return true, FormatError("SockAddr.SetUnixPath path length %d out of bounds", len(pathStr))
+		}
+		pathLen := len(pathStr) + 1
+		b.zeroMemory(scratchOff, 112)
+		for i := 0; i < len(pathStr); i++ {
+			b.emit(asm.StoreImm(asm.R10, scratchOff+int16(i), int64(pathStr[i]), asm.Byte))
+		}
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_cast_to_kern_ctx"),
+			asm.Mov.Reg(asm.R1, asm.R0),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(scratchOff)),
+			asm.Mov.Imm(asm.R3, int32(pathLen)),
+			kfuncCall("bpf_sock_addr_set_sun_path"),
+		)
+		return true, b.emitErrnoAsErrorResult(call.ID, "unix_path")
+
+	case "TaskFromVPID":
+		if err := b.loadIR(argAt(0), asm.R1); err != nil {
+			return true, err
+		}
+		b.emit(kfuncCall("bpf_task_from_vpid"))
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "ReadUser":
+		// bpf_copy_from_user_task(void *dst, u32 size, const void *user_ptr, struct task_struct *tsk, u64 flags)
+		dst := b.irFunction.Value(argAt(0))
+		maxLen, bounded := boundedSliceLengthIR(dst, b.analysis, make(map[*ValueIR]bool))
+		if !bounded || maxLen <= 0 || maxLen > maxStackBytes {
+			return true, FormatError("Task.ReadUser requires a statically bounded non-empty byte slice")
+		}
+		if err := b.loadIR(argAt(0), asm.R1); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(argAt(1), asm.R3); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(recvID(), asm.R4); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadImm(asm.R2, maxLen, asm.DWord),
+			asm.Mov.Imm(asm.R5, 0),
+			kernelHelperInstruction(asm.FnCopyFromUserTask),
+		)
+		return true, b.emitErrnoAsErrorResult(call.ID, "task_read_user")
+
+	case "UnderCgroup":
+		if err := b.loadIR(recvID(), asm.R1); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(kfuncCall("bpf_task_under_cgroup"))
+		// bpf_task_under_cgroup returns 1 if under cgroup, 0 if not, <0 on error.
+		yesLabel := b.valueLabelIR(call.ID, "under_cg_yes")
+		doneLabel := b.valueLabelIR(call.ID, "under_cg_done")
+		b.emit(
+			asm.JEq.Imm(asm.R0, 1, yesLabel),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Ja.Label(doneLabel),
+		)
+		b.mark(yesLabel)
+		b.emit(asm.Mov.Imm(asm.R0, 1))
+		b.mark(doneLabel)
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "Signal":
+		if err := b.loadIR(recvID(), asm.R1); err != nil {
+			return true, err
+		}
+		if err := b.loadIR(argAt(0), asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.Mov.Imm(asm.R3, 0),
+			asm.Mov.Imm(asm.R4, 0),
+			kfuncCall("bpf_send_signal_task"),
+		)
+		return true, b.emitErrnoAsErrorResult(call.ID, "task_signal")
+
+	case "Schedule":
+		// Return EOPNOTSUPP when no bpf_task_work map slot is bound yet, while
+		// still validating the task receiver in R1.
+		if err := b.loadIR(recvID(), asm.R1); err != nil {
+			return true, err
+		}
+		b.emit(asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord))
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "CgroupFromID":
+		if err := b.loadIR(argAt(0), asm.R1); err != nil {
+			return true, err
+		}
+		b.emit(kfuncCall("bpf_cgroup_from_id"))
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "Acquire":
+		if err := b.loadIR(recvID(), asm.R1); err != nil {
+			return true, err
+		}
+		b.emit(kfuncCall("bpf_cgroup_acquire"))
+		return true, b.storeIR(call.ID, asm.R0)
+
+	case "Close":
+		if err := b.loadIR(recvID(), asm.R1); err != nil {
+			return true, err
+		}
+		doneLabel := b.valueLabelIR(call.ID, "cg_close_done")
+		b.emit(
+			asm.JEq.Imm(asm.R1, 0, doneLabel),
+			kfuncCall("bpf_cgroup_release"),
+		)
+		b.mark(doneLabel)
+		if call.ID != NoValue {
+			b.emit(asm.Mov.Imm(asm.R0, 0))
+			return true, b.storeIR(call.ID, asm.R0)
+		}
+		return true, nil
+
+	case "Bits":
+		// Snapshot the bitmask words into dedicated scratch while the caller's
+		// slice backing is still live (before the range-over-func state slot).
+		scratchOff, ok := b.extendedScratchSlotsIR[call]
+		if !ok {
+			return true, FormatError("Bits scratch storage was not allocated")
+		}
+		wordsID, nrWords, err := resolveBitsSliceArg(b.irFunction, argAt(0), b.analysis)
+		if err != nil {
+			return true, err
+		}
+		if nrWords > 8 {
+			nrWords = 8
+		}
+		if err := b.loadIR(wordsID, asm.R1); err != nil {
+			return true, err
+		}
+		for i := int64(0); i < nrWords; i++ {
+			b.emit(
+				asm.LoadMem(asm.R0, asm.R1, int16(i*8), asm.DWord),
+				asm.StoreMem(asm.R10, scratchOff+int16(i*8), asm.R0, asm.DWord),
+			)
+		}
+		return true, nil
+
+	case "Tasks", "Threads", "VMAs", "Descendants", "KmemCaches", "DMABufs":
+		// Producer call returns an iter.Seq descriptor consumed by lowerKernelSeqCall.
+		return true, nil
+
+	case "Reserve":
+		var arenaName string
+		for name, r := range b.mapResources {
+			if r.Kind == ebpf.Arena {
+				arenaName = name
+				break
+			}
+		}
+		if arenaName == "" {
+			return true, FormatError("Arena.Reserve requires a declared package-level Arena")
+		}
+		if err := b.loadIR(argAt(0), asm.R3); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.LoadMapPtr(asm.R1, 0).WithReference(arenaName),
+			asm.Mov.Imm(asm.R2, 0),
+			kfuncCall("bpf_arena_reserve_pages"),
+		)
+		return true, b.emitErrnoAsErrorResult(call.ID, "arena_reserve")
+	}
+	return false, nil
+}
+
+func resolveBitsSliceArg(function *FunctionIR, wordsID ValueID, analysis *functionAnalysis) (ValueID, int64, error) {
+	wordsVal := function.Value(wordsID)
+	nrWords := int64(0)
+	if wordsVal != nil && wordsVal.Def != nil && wordsVal.Def.Operation == IROpSlice && len(wordsVal.Def.Args) > 0 {
+		wordsID = wordsVal.Def.Args[0]
+		if baseVal := function.Value(wordsID); baseVal != nil {
+			bt := types.Unalias(baseVal.Type)
+			if ptr, ok := bt.(*types.Pointer); ok {
+				bt = types.Unalias(ptr.Elem())
+			}
+			if arr, ok := bt.(*types.Array); ok {
+				nrWords = arr.Len()
+			}
+		}
+	}
+	if nrWords <= 0 {
+		nrElems, bounded := boundedSliceLengthIR(wordsVal, analysis, make(map[*ValueIR]bool))
+		if !bounded || nrElems <= 0 {
+			return NoValue, 0, FormatError("Bits requires a statically bounded []uint64 slice")
+		}
+		nrWords = nrElems
+	}
+	return wordsID, nrWords, nil
+}
+
+func functionHasKernelSeqProducerIR(function *FunctionIR, packagePath string) bool {
+	if function == nil {
+		return false
+	}
+	for _, block := range function.Blocks {
+		for _, inst := range block.Instructions {
+			if inst.Operation == IROpCall && inst.Call != nil {
+				if _, ok := kernelSeqProducerCallIR(function, inst.Call.Value, packagePath); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func kernelSeqProducerCallIR(function *FunctionIR, valueID ValueID, packagePath string) (*InstructionIR, bool) {
+	if function == nil || valueID == NoValue {
+		return nil, false
+	}
+	v := function.Value(valueID)
+	if v == nil || v.Def == nil || v.Def.Operation != IROpCall || v.Def.Call == nil || v.Def.Call.StaticExt == nil {
+		return nil, false
+	}
+	ext := v.Def.Call.StaticExt
+	if ext.PkgPath != packagePath {
+		return nil, false
+	}
+	switch ext.Name {
+	case "Tasks", "Threads", "VMAs", "Descendants", "Bits", "KmemCaches", "DMABufs":
+		return v.Def, true
+	}
+	return nil, false
+}
+
+func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
+	if call == nil || call.Call == nil {
+		return false, nil
+	}
+	prod, ok := kernelSeqProducerCallIR(b.irFunction, call.Call.Value, b.packagePath)
+	if !ok {
+		return false, nil
+	}
+	iterOff, hasSlot := b.extendedScratchSlotsIR[call]
+	if !hasSlot {
+		return true, FormatError("kernel iterator stack slot was not allocated")
+	}
+	ext := prod.Call.StaticExt
+	hasRecv := ext.Signature.Recv() != nil
+	var newKfunc, nextKfunc, destroyKfunc string
+	var needRCU bool
+	switch ext.Name {
+	case "Tasks":
+		if hasRecv {
+			newKfunc, nextKfunc, destroyKfunc, needRCU = "bpf_iter_css_task_new", "bpf_iter_css_task_next", "bpf_iter_css_task_destroy", true
+		} else {
+			newKfunc, nextKfunc, destroyKfunc, needRCU = "bpf_iter_task_new", "bpf_iter_task_next", "bpf_iter_task_destroy", true
+		}
+	case "Threads":
+		newKfunc, nextKfunc, destroyKfunc, needRCU = "bpf_iter_task_new", "bpf_iter_task_next", "bpf_iter_task_destroy", true
+	case "VMAs":
+		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_task_vma_new", "bpf_iter_task_vma_next", "bpf_iter_task_vma_destroy"
+	case "Descendants":
+		newKfunc, nextKfunc, destroyKfunc, needRCU = "bpf_iter_css_new", "bpf_iter_css_next", "bpf_iter_css_destroy", true
+	case "Bits":
+		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_bits_new", "bpf_iter_bits_next", "bpf_iter_bits_destroy"
+	case "KmemCaches":
+		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_kmem_cache_new", "bpf_iter_kmem_cache_next", "bpf_iter_kmem_cache_destroy"
+	case "DMABufs":
+		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_dmabuf_new", "bpf_iter_dmabuf_next", "bpf_iter_dmabuf_destroy"
+	default:
+		return false, nil
+	}
+
+	b.zeroMemory(iterOff, 32)
+	if needRCU {
+		b.emit(kfuncCall("bpf_rcu_read_lock"))
+	}
+	doneLabel := b.valueLabelIR(call.ID, "kseq_done")
+	loopLabel := b.valueLabelIR(call.ID, "kseq_loop")
+	destroyLabel := b.valueLabelIR(call.ID, "kseq_destroy")
+
+	// Prepare arguments for bpf_iter_<kind>_new(&iter, ...).
+	switch ext.Name {
+	case "Tasks":
+		if hasRecv {
+			// bpf_iter_css_task_new(it, css, flags): R2 = &cg->self (offset 0 in struct cgroup).
+			if err := b.loadIR(prod.Call.Args[0], asm.R2); err != nil {
+				return true, err
+			}
+			b.emit(
+				asm.Mov.Reg(asm.R1, asm.R10),
+				asm.Add.Imm(asm.R1, int32(iterOff)),
+				asm.Mov.Imm(asm.R3, 0),
+				kfuncCall(newKfunc),
+			)
+		} else {
+			// bpf_iter_task_new(it, NULL, BPF_TASK_ITER_ALL_PROCS=0)
+			b.emit(
+				asm.Mov.Reg(asm.R1, asm.R10),
+				asm.Add.Imm(asm.R1, int32(iterOff)),
+				asm.Mov.Imm(asm.R2, 0),
+				asm.Mov.Imm(asm.R3, 0),
+				kfuncCall(newKfunc),
+			)
+		}
+	case "Threads":
+		// bpf_iter_task_new(it, task, BPF_TASK_ITER_PROC_THREADS=2)
+		if err := b.loadIR(prod.Call.Args[0], asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(iterOff)),
+			asm.Mov.Imm(asm.R3, 2),
+			kfuncCall(newKfunc),
+		)
+	case "VMAs":
+		// bpf_iter_task_vma_new(it, task, addr=0)
+		if err := b.loadIR(prod.Call.Args[0], asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(iterOff)),
+			asm.Mov.Imm(asm.R3, 0),
+			kfuncCall(newKfunc),
+		)
+	case "Descendants":
+		// bpf_iter_css_new(it, start, BPF_CGROUP_ITER_DESCENDANTS_PRE=1)
+		if err := b.loadIR(prod.Call.Args[0], asm.R2); err != nil {
+			return true, err
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(iterOff)),
+			asm.Mov.Imm(asm.R3, 1),
+			kfuncCall(newKfunc),
+		)
+	case "Bits":
+		// bpf_iter_bits_new(it, unsafe_ptr__ign, nr_words)
+		scratchOff, ok := b.extendedScratchSlotsIR[prod]
+		if !ok {
+			return true, FormatError("Bits scratch storage was not allocated")
+		}
+		_, nrWords, err := resolveBitsSliceArg(b.irFunction, prod.Call.Args[0], b.analysis)
+		if err != nil {
+			return true, err
+		}
+		if nrWords > 8 {
+			nrWords = 8
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(iterOff)),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, int32(scratchOff)),
+			asm.Mov.Imm(asm.R3, int32(nrWords)),
+			kfuncCall(newKfunc),
+		)
+	case "KmemCaches", "DMABufs":
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(iterOff)),
+			kfuncCall(newKfunc),
+		)
+	}
+
+	var yieldFn *FunctionIR
+	var yieldCaptures []ValueID
+	if len(call.Call.Args) == 1 {
+		argVal := b.irFunction.Value(call.Call.Args[0])
+		if argVal != nil {
+			if argVal.Callee != nil {
+				yieldFn = argVal.Callee
+			} else if argVal.Def != nil && argVal.Def.Operation == IROpMakeClosure && len(argVal.Def.Args) > 0 {
+				if fnVal := b.irFunction.Value(argVal.Def.Args[0]); fnVal != nil {
+					yieldFn = fnVal.Callee
+				}
+				yieldCaptures = argVal.Def.Args[1:]
+			}
+		}
+	}
+	yieldSym := ""
+	if yieldFn != nil {
+		yieldSym = b.callSymbolsIR[yieldFn]
+	}
+
+	b.emit(asm.JNE.Imm(asm.R0, 0, destroyLabel))
+	b.mark(loopLabel)
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(iterOff)),
+		kfuncCall(nextKfunc),
+		asm.JEq.Imm(asm.R0, 0, destroyLabel),
+	)
+	if yieldSym != "" {
+		elemSlot := iterOff + 32
+		if ext.Name == "Bits" {
+			// bpf_iter_bits_next returns int *; load the bit index into R0.
+			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, asm.Word))
+		}
+		b.emit(asm.StoreMem(asm.R10, elemSlot, asm.R0, asm.DWord))
+
+		var calleeABI CallLayout
+		if fp, hasPlan := b.functionPlans[yieldFn]; hasPlan && fp.HasABI {
+			calleeABI = fp.ABI
+		} else {
+			freeVarTypes := make([]types.Type, 0, len(yieldFn.FreeVars))
+			for _, fvID := range yieldFn.FreeVars {
+				if fv := yieldFn.Value(fvID); fv != nil {
+					freeVarTypes = append(freeVarTypes, fv.Type)
+				}
+			}
+			var abiErr error
+			calleeABI, abiErr = mir.PlanSubprogramABISignature(yieldFn.Signature, freeVarTypes, b.sizes, b.asyncFailureFunctionsIR[yieldFn], nil, nil)
+			if abiErr != nil {
+				return true, abiErr
+			}
+		}
+		if calleeABI.Kind != FrameABI || ext.Name == "Bits" {
+			argRegs := []asm.Register{asm.R2, asm.R3, asm.R4, asm.R5}
+			for i, capID := range yieldCaptures {
+				if i >= len(argRegs) {
+					break
+				}
+				if err := b.loadIR(capID, argRegs[i]); err != nil {
+					return true, err
+				}
+			}
+			b.emit(asm.LoadMem(asm.R1, asm.R10, elemSlot, asm.DWord))
+		} else {
+			frameOff := elemSlot
+			for i, capID := range yieldCaptures {
+				fieldIdx := 1 + i
+				if fieldIdx >= len(calleeABI.Arguments.Fields) {
+					break
+				}
+				if err := b.loadIR(capID, asm.R2); err != nil {
+					return true, err
+				}
+				off := frameOff + int16(calleeABI.Arguments.Fields[fieldIdx].Offset)
+				b.emit(asm.StoreMem(asm.R10, off, asm.R2, asm.DWord))
+			}
+			b.emit(
+				asm.Mov.Reg(asm.R1, asm.R10),
+				asm.Add.Imm(asm.R1, int32(frameOff)),
+			)
+		}
+		b.emit(
+			asm.Call.Label(yieldSym),
+			asm.JEq.Imm(asm.R0, 0, destroyLabel),
+		)
+	}
+	b.emit(asm.Ja.Label(loopLabel))
+	b.mark(destroyLabel)
+	b.emit(
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(iterOff)),
+		kfuncCall(destroyKfunc),
+	)
+	if needRCU {
+		b.emit(kfuncCall("bpf_rcu_read_unlock"))
+	}
+	_ = doneLabel
+	return true, nil
 }

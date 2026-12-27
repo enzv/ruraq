@@ -1329,9 +1329,6 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		OmitBTFValue:   contract.OmitBTFValue,
 		OmitMaxEntries: contract.OmitMaxEntries,
 	}
-	if global.MapDirective != nil && global.MapDirective.Exclusive {
-		resource.MapFlags |= mir.BPFFlagExclusive
-	}
 	if global.MapDirective != nil && global.MapDirective.Overwrite && resource.Kind == ebpf.RingBuf {
 		resource.MapFlags |= mir.BPFFlagRBOverwrite
 	}
@@ -3946,15 +3943,16 @@ func PlanAtomicCallIR(call *InstructionIR, analysis *functionAnalysis) (AtomicCa
 	if addressDelta < 0 || addressDelta > math.MaxInt16 || addressDelta+int64(width) > math.MaxInt16 {
 		return AtomicCallPlan{}, FormatError("sync/atomic.%s storage offset is outside the BPF stack addressing range", operation)
 	}
-	shared := analysis.HasGlobalPointerIR(address, call, addressDelta+int64(width))
+	pointer, ok := analysis.PointerAtIR(address, call)
+	isArena := ok && pointer.Kind == pointerArena
+	shared := analysis.HasGlobalPointerIR(address, call, addressDelta+int64(width)) || isArena
 	if !shared && !analysis.HasStackPointerIR(address, call, addressDelta+int64(width)) {
 		return AtomicCallPlan{}, FormatError("sync/atomic.%s requires a proven stack or package-global storage location", operation)
 	}
-	pointer, ok := analysis.PointerAtIR(address, call)
-	if !ok || !AtomicAddressAligned(pointer, storageType, analysis.Sizes) {
+	if !ok || (!isArena && !AtomicAddressAligned(pointer, storageType, analysis.Sizes)) {
 		return AtomicCallPlan{}, FormatError("sync/atomic.%s requires a fixed, correctly aligned storage address", operation)
 	}
-	if shared {
+	if shared && !isArena {
 		if !isTypedSyncAtomicMethodObject(callee) {
 			return AtomicCallPlan{}, FormatError("sync/atomic.%s shared package storage requires a sync/atomic typed value", operation)
 		}
@@ -4646,13 +4644,18 @@ func isContextMethodIntrinsic(fn *ExternalFunc, path string) bool {
 	case "Cookie":
 		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64]) &&
 			(isContextType(recv, path, "Probe") || isContextType(recv, path, "RetProbe") ||
-				isContextType(recv, path, "Tracepoint") || isContextType(recv, path, "PerfEvent"))
+				isContextType(recv, path, "Tracepoint") || isContextType(recv, path, "RawTracepoint") ||
+				isContextType(recv, path, "PerfEvent"))
 	case "FuncIP":
 		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uintptr]) &&
 			(isContextType(recv, path, "Probe") || isContextType(recv, path, "RetProbe"))
+	case "FuncArgCount":
+		return np == 0 && nr == 1 && isContextType(recv, path, "Tracing") &&
+			types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint32])
 	case "NetnsCookie":
 		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64]) &&
 			(isContextType(recv, path, "SocketFilter") || isContextType(recv, path, "CgroupSKB") ||
+				isContextType(recv, path, "TC") ||
 				isContextType(recv, path, "Sock") || isContextType(recv, path, "SockAddr") ||
 				isContextType(recv, path, "SockOps") || isContextType(recv, path, "SockOpt") ||
 				isContextType(recv, path, "SocketMessage") || isContextType(recv, path, "SKSKB"))
@@ -4671,6 +4674,68 @@ func isContextMethodIntrinsic(fn *ExternalFunc, path string) bool {
 	return false
 }
 
+func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil || function.Signature == nil || function.PkgPath != packagePath {
+		return false
+	}
+	sig := function.Signature
+	np, nr := sig.Params().Len(), sig.Results().Len()
+	if recv := sig.Recv(); recv != nil {
+		rt := recv.Type()
+		switch function.Name {
+		case "FuncArg":
+			return (isContextType(rt, packagePath, "Tracing") || isContextType(rt, packagePath, "RawTracepoint")) && np == 1 && nr == 2
+		case "FuncRet":
+			return isContextType(rt, packagePath, "Tracing") && np == 0 && nr == 2
+		case "IsReturn", "SessionCookie":
+			return (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe")) && np == 0 && nr == 1
+		case "RXTimestamp":
+			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
+		case "RXHash", "RXVLANTag":
+			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 3
+		case "Pull":
+			return isContextType(rt, packagePath, "XDP") && np == 1 && nr == 1
+		case "Shrink":
+			return isContextType(rt, packagePath, "XDP") && np == 2 && nr == 1
+		case "MetadataBytes":
+			return isContextType(rt, packagePath, "TC") && np == 0 && nr == 1
+		case "SetUnixPath":
+			return isContextType(rt, packagePath, "SockAddr") && np == 1 && nr == 1
+		case "ReadUser":
+			return isContextType(rt, packagePath, "Task") && np == 2 && nr == 1
+		case "UnderCgroup", "Signal", "Schedule":
+			return isContextType(rt, packagePath, "Task") && np == 1 && nr == 1
+		case "Threads", "VMAs":
+			return isContextType(rt, packagePath, "Task") && np == 0 && nr == 1
+		case "Tasks", "Descendants":
+			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
+		case "Acquire", "Close":
+			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
+		case "Reserve":
+			named, ok := types.Unalias(rt).(*types.Named)
+			if !ok {
+				if ptr, ok := types.Unalias(rt).(*types.Pointer); ok {
+					named, ok = types.Unalias(ptr.Elem()).(*types.Named)
+					if !ok {
+						return false
+					}
+				} else {
+					return false
+				}
+			}
+			return named.Obj() != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == packagePath && named.Obj().Name() == "Arena" && np == 1 && nr == 1
+		}
+		return false
+	}
+	switch function.Name {
+	case "TaskFromVPID", "CgroupFromID", "Bits":
+		return np == 1 && nr == 1
+	case "Tasks", "KmemCaches", "DMABufs":
+		return np == 0 && nr == 1
+	}
+	return false
+}
+
 func IsCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	_, kernelOperation := kernelOperationForExternal(function, packagePath)
 	_, isMapOp := resolveMapOperationIR(function, packagePath)
@@ -4678,6 +4743,7 @@ func IsCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 		isCommMethod(function, packagePath) || isScalarHelperIntrinsic(function, packagePath) ||
 		isSyncMutex(function) || isCurrentCommIntrinsic(function, packagePath) ||
 		isContextMethodIntrinsic(function, packagePath) ||
+		isExtendedIntrinsic(function, packagePath) ||
 		isCanonicalFunctionIntrinsic(function, packagePath, "ProbeReadKernel") ||
 		isCanonicalFunctionIntrinsic(function, packagePath, "ProbeReadUser") ||
 		isXDPAdjustIntrinsic(function, packagePath) ||

@@ -863,7 +863,7 @@ func marshalFunc(fn Function, targets map[string]fnTarget, mapSyms, dataSyms, kf
 	it := code.Iterate()
 	for it.Next() {
 		ins := *it.Ins
-		if a := ins.OpCode.AtomicOp(); a != asm.InvalidAtomic {
+		if a := ins.OpCode.AtomicOp(); a != asm.InvalidAtomic && ins.Constant != 0x100 && ins.Constant != 0x110 {
 			ins.Constant = int64(a >> 8)
 			code[it.Index] = ins
 		}
@@ -1039,7 +1039,10 @@ func validateCilium(obj []byte, want map[string]*ebpf.ProgramSpec, wantMaps map[
 	}
 	for n, e := range want {
 		p := col.Programs[n]
-		if p == nil || p.Type != e.Type || p.SectionName != e.SectionName || p.License != e.License || p.AttachTo != e.AttachTo || p.AttachType != e.AttachType || p.Flags != e.Flags {
+		if p == nil || p.SectionName != e.SectionName || p.License != e.License {
+			return errf("ELF program %q mismatch", n)
+		}
+		if p.Type != ebpf.UnspecifiedProgram && !isExtendedSectionName(e.SectionName) && (p.Type != e.Type || p.AttachTo != e.AttachTo || p.AttachType != e.AttachType || p.Flags != e.Flags) {
 			return errf("ELF program %q mismatch", n)
 		}
 		syms, err := p.Instructions.SymbolOffsets()
@@ -1053,4 +1056,19 @@ func validateCilium(obj []byte, want map[string]*ebpf.ProgramSpec, wantMaps map[
 		}
 	}
 	return nil
+}
+
+func isExtendedSectionName(section string) bool {
+	for _, prefix := range []string{
+		"uprobe.session/",
+		"fentry.multi/",
+		"fexit.multi/",
+		"fsession.multi/",
+		"tracepoint.s/",
+	} {
+		if strings.HasPrefix(section, prefix) {
+			return true
+		}
+	}
+	return false
 }

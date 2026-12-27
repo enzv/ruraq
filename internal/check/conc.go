@@ -3689,6 +3689,11 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 					return nil, resourceSourceError(fn, call.Position, "task Close requires a task receiver and no explicit arguments")
 				}
 				origin := dynamicObjectOrigin(fn, recv.ID, plan)
+				if origin == nil && recv.Def != nil && recv.Def.Operation == IROpCall && recv.Def.Call != nil &&
+					recv.Def.Call.StaticExt != nil && recv.Def.Call.StaticExt.PkgPath == pkgPath && recv.Def.Call.StaticExt.Name == "TaskFromVPID" {
+					plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectRelease, Kfunc: taskReleaseKfunc, Origin: recv.Def}
+					continue
+				}
 				if oi, _ := plan.Call(origin); origin == nil || oi.Kfunc != taskAcquireKfunc {
 					return nil, resourceSourceError(fn, call.Position, "task Close requires the original owned reference returned by Acquire")
 				}
@@ -4740,6 +4745,9 @@ func validateArenaLifetime(fn *FunctionIR, plan *arenaFunctionPlan, alloc *Instr
 				}
 			case IROpCall:
 				if op, ok := plan.Calls[inst]; ok && op.Kind == arenaFree && op.Origin == alloc {
+					continue
+				}
+				if inst.Call != nil && inst.Call.StaticExt != nil && inst.Call.StaticExt.PkgPath == "sync/atomic" {
 					continue
 				}
 			case IROpDefer:

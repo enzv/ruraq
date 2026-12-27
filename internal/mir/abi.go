@@ -1906,9 +1906,24 @@ func ValidateSubprogramSignature(_ isa.CallConvention, sig *ty.Signature, fp map
 	if err := ValidateKernelProjectionSignature(sig, "ruraq.dev"); err != nil {
 		return err
 	}
+	isKernelIterElemPtr := func(t ty.Type) bool {
+		ptr, ok := unT(t).(*ty.Pointer)
+		if !ok {
+			return false
+		}
+		named, ok := unT(ptr.Elem()).(*ty.Named)
+		if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "ruraq.dev" {
+			return false
+		}
+		switch named.Obj().Name() {
+		case "Task", "KernelVMA", "Cgroup", "KmemCache", "DMABuf":
+			return true
+		}
+		return false
+	}
 	base := func(t ty.Type) bool { return IsScalar(t) || IsAggregateType(t) || IsStringType(t) }
 	okV := func(t ty.Type) bool {
-		return base(t) || SupportedSliceParameterType(t) || IsChannelType(t) || SupportedStackPointerParameter(t)
+		return base(t) || SupportedSliceParameterType(t) || IsChannelType(t) || SupportedStackPointerParameter(t) || isKernelIterElemPtr(t)
 	}
 	idx := 0
 	if r := sig.Recv(); r != nil {

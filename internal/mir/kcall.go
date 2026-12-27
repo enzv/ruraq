@@ -1708,8 +1708,7 @@ func buildOpSpecTable() []OpSpec {
 		},
 		{
 			GoSym:        "(*ruraq.XDP).Shrink",
-			Category:     KfuncCall,
-			Kfunc:        "bpf_xdp_shrink_data",
+			Category:     ISAIntrinsic,
 			AllowedKinds: ProgTypeMask(eb.XDP),
 			Flags:        InvalidatesPkt,
 			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgScalar},

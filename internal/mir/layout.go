@@ -437,8 +437,7 @@ const (
 const (
 	BPFFlagNoPrealloc  uint32 = 1 << 0
 	BPFFlagMMapable    uint32 = 1 << 10
-	BPFFlagExclusive   uint32 = 1 << 17
-	BPFFlagRBOverwrite uint32 = 1 << 18
+	BPFFlagRBOverwrite uint32 = 1 << 19
 )
 
 // Has reports whether all flags in f are set in m.

@@ -899,7 +899,9 @@ type backend struct {
 	deferOverrideUses       map[ValueID]int
 	deferResultStorage      map[*InstructionIR]localStorage
 	tuplePtrSlotsIR         map[*InstructionIR]int16
+	tupleAuxSlotsIR         map[*InstructionIR]int16
 	tupleErrSlotsIR         map[*InstructionIR]int16
+	extendedScratchSlotsIR  map[*InstructionIR]int16
 	dialErrOutSlotsIR       map[*InstructionIR]int16
 	ksockScratch            int16
 	objectValueScratch      int16
@@ -1274,7 +1276,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		deferOverrideUses:       make(map[ValueID]int),
 		deferResultStorage:      make(map[*InstructionIR]localStorage),
 		tuplePtrSlotsIR:         make(map[*InstructionIR]int16),
+		tupleAuxSlotsIR:         make(map[*InstructionIR]int16),
 		tupleErrSlotsIR:         make(map[*InstructionIR]int16),
+		extendedScratchSlotsIR:  make(map[*InstructionIR]int16),
 		dialErrOutSlotsIR:       make(map[*InstructionIR]int16),
 		labelsIR:                make(map[*BlockIR]string),
 		edgeLabels:              make(map[string]string),
@@ -2153,7 +2157,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				_, capturedForAsync := async.CapturedValues[allocationValue]
 				callbackAllocation := check.CallbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.FunctionParameterIR)
 				deferredOpaqueCapture := deferredOpaqueContextCaptureIR(instructionIR, b.packagePath)
-				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !b.isNonEscapingAllocIR(instructionIR, analysis) && !check.IsContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture {
+				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !b.isNonEscapingAllocIR(instructionIR, analysis) && !check.IsContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture && !functionHasKernelSeqProducerIR(b.irFunction, b.packagePath) {
 					return nil, check.SourceError(fset, instructionIR.Position, "heap allocation is not supported")
 				}
 				pointer, ok := types.Unalias(instructionIR.Type).Underlying().(*types.Pointer)
@@ -2557,6 +2561,33 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 				b.rememberTupleSlots(instructionIR, sharedHelperScratch, errOff)
 			}
+			if valBytes, auxBytes, scratchBytes, hasTuple := extendedIntrinsicSlotNeeds(instructionIR.Call.StaticExt, b.packagePath); hasTuple || scratchBytes > 0 {
+				if hasTuple {
+					valOff, err := b.allocate(max(valBytes, 8))
+					if err != nil {
+						return nil, wrapSourceError(fset, instructionIR.Position, err)
+					}
+					errOff, err := b.allocate(8)
+					if err != nil {
+						return nil, wrapSourceError(fset, instructionIR.Position, err)
+					}
+					b.rememberTupleSlots(instructionIR, valOff, errOff)
+					if auxBytes > 0 {
+						auxOff, err := b.allocate(max(auxBytes, 8))
+						if err != nil {
+							return nil, wrapSourceError(fset, instructionIR.Position, err)
+						}
+						b.tupleAuxSlotsIR[instructionIR] = auxOff
+					}
+				}
+				if scratchBytes > 0 {
+					scratchOff, err := b.allocateAligned(scratchBytes, 8)
+					if err != nil {
+						return nil, wrapSourceError(fset, instructionIR.Position, err)
+					}
+					b.extendedScratchSlotsIR[instructionIR] = scratchOff
+				}
+			}
 		}
 	}
 	if functionCallsSubprogram(b.irFunction, b.callSymbolsIR) {
@@ -2580,6 +2611,20 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 					b.dialErrOutSlotsIR[instruction] = off
 				}
+			}
+		}
+	}
+	for _, block := range b.irFunction.Blocks {
+		for _, instruction := range block.Instructions {
+			if instruction.Operation != IROpCall || instruction.Call == nil {
+				continue
+			}
+			if _, ok := kernelSeqProducerCallIR(b.irFunction, instruction.Call.Value, b.packagePath); ok {
+				scratchOff, err := b.allocateAligned(64, 8)
+				if err != nil {
+					return nil, wrapSourceError(fset, instruction.Position, err)
+				}
+				b.extendedScratchSlotsIR[instruction] = scratchOff
 			}
 		}
 	}
@@ -4845,7 +4890,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			freevarScalar = ok && isScalar(pointer.Elem()) && isScalar(value.Type)
 		}
 		if !freevarScalar && !b.analysis.HasAddressPointerIR(addressValue, instructionIR, b.sizes.Sizeof(value.Type)) &&
-			!b.exactConvertedByteSliceElementAddressIR(addressValue) {
+			!b.exactConvertedByteSliceElementAddressIR(addressValue) && !isSessionCookiePtrIR(addressValue) {
 			return FormatError("writes through non-local pointers are not supported")
 		}
 		if !isScalar(value.Type) {
@@ -5116,7 +5161,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 						}
 					}
 				}
-				return FormatError("pointer dereferences are not supported for this value")
+				if !isSessionCookiePtrIR(operand) {
+					return FormatError("pointer dereferences are not supported for this value")
+				}
 			}
 			_ = b.loadIR(operandID, asm.R1)
 			b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
@@ -5410,6 +5457,25 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 					}
 					_ = b.storeIR(instructionIR.ID, asm.R0)
 					return nil
+				}
+				if auxOff, hasAux := b.tupleAuxSlotsIR[tupleIR]; hasAux {
+					if instructionIR.FieldIdx == 1 {
+						size := asm.DWord
+						if isScalar(instructionIR.Type) {
+							size = b.scalarSize(instructionIR.Type)
+						}
+						b.emit(asm.LoadMem(asm.R0, asm.R10, auxOff, size))
+						if isScalar(instructionIR.Type) {
+							b.normalize(asm.R0, instructionIR.Type)
+						}
+						_ = b.storeIR(instructionIR.ID, asm.R0)
+						return nil
+					}
+					if instructionIR.FieldIdx == 2 {
+						b.emit(asm.LoadMem(asm.R0, asm.R10, errOff, asm.DWord))
+						_ = b.storeIR(instructionIR.ID, asm.R0)
+						return nil
+					}
 				}
 				if instructionIR.FieldIdx == 1 {
 					b.emit(asm.LoadMem(asm.R0, asm.R10, errOff, asm.DWord))
@@ -7528,7 +7594,13 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 		if helper, ok := probeReadHelper(calleeExt, b.packagePath); ok {
 			return b.lowerProbeRead(callIR, helper)
 		}
+		if handled, err := b.lowerExtendedIntrinsic(callIR, calleeExt); handled {
+			return err
+		}
 
+	}
+	if handled, err := b.lowerKernelSeqCall(callIR); handled {
+		return err
 	}
 	if calleeIR == nil {
 		calleeIR = callIR.Call.StaticCallee
@@ -7925,6 +7997,9 @@ func (b *backend) lowerStaticFunctionValueCallIR(call *InstructionIR) error {
 			return FormatError("function parameter callback has no ABI frame field")
 		}
 		return b.lowerFunctionParameterCallbackCall(call, plan, b.functionABI.Arguments.Fields[plan.Index])
+	}
+	if handled, err := b.lowerKernelSeqCall(call); handled {
+		return err
 	}
 	targets, ok := staticFunctionValueTargetsIR(value, make(map[ValueID]bool))
 	if !ok || len(targets) == 0 {
@@ -9641,21 +9716,19 @@ func (b *backend) lowerFragmentReadIR(call *InstructionIR) error {
 		if err := b.loadIR(offset, asm.R2); err != nil {
 			return err
 		}
-		if err := b.loadIR(dst, asm.R3); err != nil {
-			return err
-		}
 		b.emit(
 			asm.Mov.Reg(asm.R1, asm.R10),
 			asm.Add.Imm(asm.R1, int32(b.fileDynptrSlot)),
+			asm.Mov.Imm(asm.R3, 0),
 			asm.LoadImm(asm.R4, maxLen, asm.DWord),
 			kfuncCall("bpf_dynptr_slice"),
-			asm.JEq.Imm(asm.R0, 0, fail),
+			asm.JEq.Imm(asm.R0, 0, fallbackRead),
+			asm.Mov.Reg(asm.R3, asm.R0),
 		)
 		if err := b.loadIR(dst, asm.R1); err != nil {
 			return err
 		}
-		b.emit(asm.JEq.Reg(asm.R0, asm.R1, sliceReady))
-		b.emitCopyFixedBytes(asm.R0, asm.R1, asm.R2, maxLen)
+		b.emitCopyFixedBytes(asm.R3, asm.R1, asm.R2, maxLen)
 		b.mark(sliceReady)
 		b.emit(
 			asm.LoadImm(asm.R0, maxLen, asm.DWord),

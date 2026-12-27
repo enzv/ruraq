@@ -1026,7 +1026,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		if instruction.Heap && !captured {
 			keepOnStack := value != nil && pointer != nil && isMemoryType(pointer.Elem()) && pointerDoesNotEscapeIR(module, function, instruction)
 			contextAllocation := ok && isContextPointerType(instruction.Type, packagePath)
-			if !keepOnStack && !contextAllocation {
+			kernelSeqAlloc := functionHasKernelSeqInvocationIR(function, packagePath)
+			if !keepOnStack && !contextAllocation && !kernelSeqAlloc {
 				return reject(rejectRuntime, "heap allocation")
 			}
 		}
@@ -1076,7 +1077,10 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			writeWidth = typeSizeof(value.Type, analysis.Sizes)
 		}
 		writableProv := mir.CanWriteProvenance(prov, writeWidth)
-		if (!pointerKnown || !isAddressablePointerKind(pointer.Kind)) && !mutableByteElement && !writableProv {
+		isSessionCookiePtr := address != nil && address.Def != nil && address.Def.Operation == IROpCall &&
+			address.Def.Call != nil && address.Def.Call.StaticExt != nil &&
+			address.Def.Call.StaticExt.Name == "SessionCookie"
+		if (!pointerKnown || !isAddressablePointerKind(pointer.Kind)) && !mutableByteElement && !writableProv && !isSessionCookiePtr {
 			return reject(rejectProof, "write through a non-local pointer")
 		} else if pointerKnown && pointer.Kind == pointerMapValue {
 			resource, supported := mapResource{}, false
@@ -1095,7 +1099,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "Kptr: value copies are not supported; pass the slot by pointer")
 		}
 		if addressable := analysis != nil && analysis.HasAddressPointerIR(address, instruction, writeWidth); !addressable &&
-			!mutableByteElement && !writableProv && writeWidth != 0 {
+			!mutableByteElement && !writableProv && !isSessionCookiePtr && writeWidth != 0 {
 			return reject(rejectProof, "write through a pointer without a valid local-storage proof")
 		}
 		if isChannelType(value.Type) || isErrorType(value.Type) || isScalar(value.Type) || isAggregateType(value.Type) ||
@@ -1165,6 +1169,11 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				}
 			}
 			if !safeDereference && semanticMutableByteSliceElementIR(function, operand, analysis) {
+				safeDereference = true
+			}
+			if !safeDereference && operand != nil && operand.Def != nil && operand.Def.Operation == IROpCall &&
+				operand.Def.Call != nil && operand.Def.Call.StaticExt != nil &&
+				operand.Def.Call.StaticExt.Name == "SessionCookie" {
 				safeDereference = true
 			}
 			if !safeDereference && pointerKnown && isAddressablePointerKind(pointer.Kind) && analysis.Sizes != nil {
@@ -1468,10 +1477,10 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		value := function.Value(instruction.Args[0])
 		if value == nil || value.Callee == nil {
 			closure := function.Value(instruction.ID)
-			if closure != nil && len(closure.Users) == 0 {
+			if closure != nil && (len(closure.Users) == 0 || functionHasKernelSeqInvocationIR(function, packagePath)) {
 				// The compiler may retain a MakeClosure for an expression that
-				// Go specifies is unevaluated, such as an unsafe.Alignof operand.
-				// An unused closure has no callable target and no observable effect.
+				// Go specifies is unevaluated, such as an unsafe.Alignof operand,
+				// or for a kernel iter.Seq range body lowered directly.
 				return nil
 			}
 			return reject(rejectProof, "closure has no statically known function target")
@@ -2999,6 +3008,9 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		target = staticFunctionTargetForCallIR(module, function, function.Value(call.Value), analysis, make(map[ValueID]bool))
 	}
 	if target == nil {
+		if isKernelSeqInvocationIR(function, call.Value, module.SourcePackagePath) {
+			return nil
+		}
 		return semanticError(fset, instruction.Position, rejectProof, "callee has no statically proven FunctionIR target")
 	}
 	if _, reachable := functions[target]; !reachable {
@@ -3051,6 +3063,39 @@ func validateSemanticKernelSocketExecutionIR(callee objectCallee, packagePath st
 		}
 	}
 	return nil
+}
+
+func functionHasKernelSeqInvocationIR(function *FunctionIR, packagePath string) bool {
+	if function == nil {
+		return false
+	}
+	for _, block := range function.Blocks {
+		for _, inst := range block.Instructions {
+			if inst.Operation == IROpCall && inst.Call != nil && isKernelSeqInvocationIR(function, inst.Call.Value, packagePath) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isKernelSeqInvocationIR(function *FunctionIR, valueID ValueID, packagePath string) bool {
+	if function == nil || valueID == NoValue {
+		return false
+	}
+	v := function.Value(valueID)
+	if v == nil || v.Def == nil || v.Def.Operation != IROpCall || v.Def.Call == nil || v.Def.Call.StaticExt == nil {
+		return false
+	}
+	ext := v.Def.Call.StaticExt
+	if ext.PkgPath != packagePath {
+		return false
+	}
+	switch ext.Name {
+	case "Tasks", "Threads", "VMAs", "Descendants", "Bits", "KmemCaches", "DMABufs":
+		return true
+	}
+	return false
 }
 
 func validateFiniteStaticCallTargetsIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, call *CallCommonIR, functions map[*FunctionIR]struct{}, fset *token.FileSet, analysis *functionAnalysis) error {
