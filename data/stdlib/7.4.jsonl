@@ -1,42 +1,42 @@
-{"Time":"2026-12-27T09:09:49.042228943Z","Action":"start","Package":"ruraq.dev/internal"}
-{"Time":"2026-12-27T09:09:49.0424023Z","Action":"run","Package":"ruraq.dev/internal","Test":"TestStdlibAudit"}
-{"Time":"2026-12-27T09:09:49.042410558Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== RUN   TestStdlibAudit\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042433447Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"go.version","Value":"go1.27.5"}
-{"Time":"2026-12-27T09:09:49.042435858Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit go.version go1.27.5\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.04244187Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.go_version","Value":"go1.27.5"}
-{"Time":"2026-12-27T09:09:49.042443881Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.go_version go1.27.5\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042446089Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.kernel_enabled","Value":"true"}
-{"Time":"2026-12-27T09:09:49.042447916Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.kernel_enabled true\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042449875Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"kernel.release","Value":"7.4"}
-{"Time":"2026-12-27T09:09:49.042451666Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit kernel.release 7.4\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042453662Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.kernel_release","Value":"7.4"}
-{"Time":"2026-12-27T09:09:49.042455434Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.kernel_release 7.4\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042461155Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"build.commit","Value":"78bd6ddb129d55b218dcb5e24fc9d0e5cf4fce01"}
-{"Time":"2026-12-27T09:09:49.04246321Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit build.commit 78bd6ddb129d55b218dcb5e24fc9d0e5cf4fce01\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042468878Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"ci.run.id","Value":"52084910882"}
-{"Time":"2026-12-27T09:09:49.042470666Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit ci.run.id 52084910882\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042472793Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"ci.run.url","Value":"https://github.com/enzv/ruraq/actions/runs/52084910882/attempts/1"}
-{"Time":"2026-12-27T09:09:49.042478459Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit ci.run.url https://github.com/enzv/ruraq/actions/runs/52084910882/attempts/1\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042480868Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.packages","Value":"178"}
-{"Time":"2026-12-27T09:09:49.042482604Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.packages 178\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042485179Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.symbols","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042489532Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.symbols 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042497947Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.verified","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042500691Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.verified 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042502962Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.compiled_only","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042505012Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.compiled_only 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042507008Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.diverged","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042508703Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.diverged 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042510636Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.out_of_scope","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042512444Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.out_of_scope 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.04251451Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.compiler_gap","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042516469Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.compiler_gap 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042518379Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.untested","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042520068Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.untested 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042521905Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.panics","Value":"0"}
-{"Time":"2026-12-27T09:09:49.042523666Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.panics 0\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042527473Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"--- PASS: TestStdlibAudit (18.03s)\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042529291Z","Action":"pass","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Elapsed":18.03}
-{"Time":"2026-12-27T09:09:49.042537744Z","Action":"output","Package":"ruraq.dev/internal","Output":"PASS\n","OutputType":"frame"}
-{"Time":"2026-12-27T09:09:49.042539837Z","Action":"output","Package":"ruraq.dev/internal","Output":"\n"}
-{"Time":"2026-12-27T09:09:49.042542934Z","Action":"pass","Package":"ruraq.dev/internal","Elapsed":0}
+{"Time":"2026-12-27T23:04:33.626420461Z","Action":"start","Package":"ruraq.dev/internal"}
+{"Time":"2026-12-27T23:04:33.626569689Z","Action":"run","Package":"ruraq.dev/internal","Test":"TestStdlibAudit"}
+{"Time":"2026-12-27T23:04:33.626578017Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== RUN   TestStdlibAudit\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626591109Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"go.version","Value":"go1.27.5"}
+{"Time":"2026-12-27T23:04:33.62659271Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit go.version go1.27.5\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626597248Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.go_version","Value":"go1.27.5"}
+{"Time":"2026-12-27T23:04:33.62659859Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.go_version go1.27.5\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626600171Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.kernel_enabled","Value":"true"}
+{"Time":"2026-12-27T23:04:33.626601525Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.kernel_enabled true\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626602928Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"kernel.release","Value":"7.4"}
+{"Time":"2026-12-27T23:04:33.626604137Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit kernel.release 7.4\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626605526Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.kernel_release","Value":"7.4"}
+{"Time":"2026-12-27T23:04:33.626606717Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.kernel_release 7.4\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626608341Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"build.commit","Value":"930fdfed800336596b0d405f3a0fa4a9c7a7cd49"}
+{"Time":"2026-12-27T23:04:33.626609899Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit build.commit 930fdfed800336596b0d405f3a0fa4a9c7a7cd49\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626614603Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"ci.run.id","Value":"52184311780"}
+{"Time":"2026-12-27T23:04:33.626615826Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit ci.run.id 52184311780\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626617281Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"ci.run.url","Value":"https://github.com/enzv/ruraq/actions/runs/52184311780/attempts/1"}
+{"Time":"2026-12-27T23:04:33.62661882Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit ci.run.url https://github.com/enzv/ruraq/actions/runs/52184311780/attempts/1\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626620306Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.packages","Value":"178"}
+{"Time":"2026-12-27T23:04:33.626621488Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.packages 178\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626622891Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.symbols","Value":"0"}
+{"Time":"2026-12-27T23:04:33.626624053Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.symbols 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626628049Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.verified","Value":"0"}
+{"Time":"2026-12-27T23:04:33.626629364Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.verified 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626630798Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.compiled_only","Value":"0"}
+{"Time":"2026-12-27T23:04:33.62663218Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.compiled_only 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626633552Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.diverged","Value":"0"}
+{"Time":"2026-12-27T23:04:33.6266347Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.diverged 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.62663609Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.out_of_scope","Value":"0"}
+{"Time":"2026-12-27T23:04:33.626637694Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.out_of_scope 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626639938Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.compiler_gap","Value":"0"}
+{"Time":"2026-12-27T23:04:33.626641935Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.compiler_gap 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626644094Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.untested","Value":"0"}
+{"Time":"2026-12-27T23:04:33.626646054Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.untested 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626648104Z","Action":"attr","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Key":"stdlib.audit.panics","Value":"0"}
+{"Time":"2026-12-27T23:04:33.626649583Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"=== ATTR  TestStdlibAudit stdlib.audit.panics 0\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626653083Z","Action":"output","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Output":"--- PASS: TestStdlibAudit (12.29s)\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626654386Z","Action":"pass","Package":"ruraq.dev/internal","Test":"TestStdlibAudit","Elapsed":12.29}
+{"Time":"2026-12-27T23:04:33.626659432Z","Action":"output","Package":"ruraq.dev/internal","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-27T23:04:33.626660962Z","Action":"output","Package":"ruraq.dev/internal","Output":"\n"}
+{"Time":"2026-12-27T23:04:33.626663289Z","Action":"pass","Package":"ruraq.dev/internal","Elapsed":0}
