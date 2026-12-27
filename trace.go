@@ -32,20 +32,29 @@ func (*Tracing) FuncRet() (uint64, error) {
 	panic(errIntrinsic)
 }
 
+// attachment provides the attach cookie for tracing and profiling contexts
+// that support bpf_get_attach_cookie.
+type attachment struct{}
+
+// Cookie returns the user-provided attach cookie for the current link via
+// bpf_get_attach_cookie. It panics when called as an ordinary Go method.
+func (*attachment) Cookie() uint64 {
+	panic(errIntrinsic)
+}
+
 // Tracepoint identifies the context parameter of a tracepoint program.
 // Its fields are not accessible in v1.
-type Tracepoint struct{ _ opaque[Tracepoint] }
-
-// Cookie returns the user-provided attach cookie for the current tracepoint
-// link via bpf_get_attach_cookie. It panics when called as an ordinary Go
-// method.
-func (*Tracepoint) Cookie() uint64 {
-	panic(errIntrinsic)
+type Tracepoint struct {
+	attachment
+	_ opaque[Tracepoint]
 }
 
 // RawTracepoint identifies a non-sleepable Linux raw tracepoint context.
 // The selected event determines which arguments are available.
-type RawTracepoint struct{ _ opaque[RawTracepoint] }
+type RawTracepoint struct {
+	attachment
+	_ opaque[RawTracepoint]
+}
 
 // Arg returns the i-th 64-bit raw tracepoint argument from
 // bpf_raw_tracepoint_args.args[i]. i must be a non-negative compile-time
@@ -54,25 +63,16 @@ func (*RawTracepoint) Arg(i int) uint64 {
 	panic(errIntrinsic)
 }
 
-// Cookie returns the user-provided attach cookie for the current raw tracepoint
-// link via bpf_get_attach_cookie. It panics when called as an ordinary Go method.
-func (*RawTracepoint) Cookie() uint64 {
-	panic(errIntrinsic)
-}
-
 // Probe is the entry context of a kernel or user probe.
 // Options.KernelBTF supplies the target register layout.
-type Probe struct{ _ opaque[Probe] }
+type Probe struct {
+	attachment
+	_ opaque[Probe]
+}
 
 // Registers returns a borrowed, read-only view of the probe's saved registers.
 // It panics when called as an ordinary Go method.
 func (*Probe) Registers() *unix.PtraceRegs {
-	panic(errIntrinsic)
-}
-
-// Cookie returns the user-provided attach cookie for the current probe link
-// via bpf_get_attach_cookie. It panics when called as an ordinary Go method.
-func (*Probe) Cookie() uint64 {
 	panic(errIntrinsic)
 }
 
@@ -92,18 +92,14 @@ func (*RetProbe) ReturnValue() uint64 {
 
 // PerfEvent is the read-only entry context of a Linux perf event program.
 // Options.KernelBTF supplies its reference ABI.
-type PerfEvent struct{ _ opaque[PerfEvent] }
+type PerfEvent struct {
+	attachment
+	_ opaque[PerfEvent]
+}
 
 // SamplePeriod returns the sample period reported by the current perf event
 // in that event's counter units. It panics when called as an ordinary Go method.
 func (*PerfEvent) SamplePeriod() uint64 {
-	panic(errIntrinsic)
-}
-
-// Cookie returns the user-provided attach cookie for the current perf event
-// link via bpf_get_attach_cookie. It panics when called as an ordinary Go
-// method.
-func (*PerfEvent) Cookie() uint64 {
 	panic(errIntrinsic)
 }
 

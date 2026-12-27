@@ -4347,7 +4347,10 @@ func taskIdentityAdmittedInContract(contract Contract) bool {
 }
 
 func isEmbeddedContextMixin(typ types.Type, packagePath string) bool {
-	return isContextType(typ, packagePath, "Probe")
+	return isContextType(typ, packagePath, "Probe") ||
+		isContextType(typ, packagePath, "networkNamespace") ||
+		isContextType(typ, packagePath, "attachment") ||
+		isContextType(typ, packagePath, "socketOptions")
 }
 
 func lowerFirst(name string) string {
@@ -4653,7 +4656,8 @@ func isContextMethodIntrinsic(fn *ExternalFunc, path string) bool {
 		return isContextType(recv, path, "FlowDissector")
 	case "Cookie":
 		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64]) &&
-			(isContextType(recv, path, "Probe") || isContextType(recv, path, "RetProbe") ||
+			(isContextType(recv, path, "attachment") ||
+				isContextType(recv, path, "Probe") || isContextType(recv, path, "RetProbe") ||
 				isContextType(recv, path, "Tracepoint") || isContextType(recv, path, "RawTracepoint") ||
 				isContextType(recv, path, "PerfEvent"))
 	case "FuncIP":
@@ -4664,13 +4668,14 @@ func isContextMethodIntrinsic(fn *ExternalFunc, path string) bool {
 			types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint32])
 	case "NetnsCookie":
 		return np == 0 && nr == 1 && types.Identical(types.Unalias(sig.Results().At(0).Type()), types.Typ[types.Uint64]) &&
-			(isContextType(recv, path, "SocketFilter") || isContextType(recv, path, "CgroupSKB") ||
+			(isContextType(recv, path, "networkNamespace") ||
+				isContextType(recv, path, "SocketFilter") || isContextType(recv, path, "CgroupSKB") ||
 				isContextType(recv, path, "TC") ||
 				isContextType(recv, path, "Sock") || isContextType(recv, path, "SockAddr") ||
 				isContextType(recv, path, "SockOps") || isContextType(recv, path, "SockOpt") ||
 				isContextType(recv, path, "SocketMessage") || isContextType(recv, path, "SKSKB"))
 	case "SockOpt", "SetSockOpt":
-		if np != 3 || nr != 1 || !(isContextType(recv, path, "SockOps") || isContextType(recv, path, "SockOpt")) {
+		if np != 3 || nr != 1 || !(isContextType(recv, path, "socketOptions") || isContextType(recv, path, "SockOps") || isContextType(recv, path, "SockOpt")) {
 			return false
 		}
 		if !types.Identical(types.Unalias(sig.Params().At(0).Type()), types.Typ[types.Int32]) ||

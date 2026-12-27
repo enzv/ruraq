@@ -10,9 +10,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// socketOptions provides bpf_getsockopt and bpf_setsockopt for socket contexts
+// that support socket option helpers.
+type socketOptions struct{}
+
+// SockOpt reads a socket option via bpf_getsockopt. It panics when called as
+// an ordinary Go method.
+func (*socketOptions) SockOpt(level, optname int32, dst []byte) error {
+	panic(errIntrinsic)
+}
+
+// SetSockOpt writes a socket option via bpf_setsockopt. It panics when called
+// as an ordinary Go method.
+func (*socketOptions) SetSockOpt(level, optname int32, val []byte) error {
+	panic(errIntrinsic)
+}
+
 // Sock identifies a cgroup socket event. The ELF section selects the
 // operation.
 type Sock struct {
+	networkNamespace
 	family     uint32 `btf:"bpf_sock.family"`
 	socketType uint32 `btf:"bpf_sock.type"`
 	protocol   uint8  `btf:"bpf_sock.protocol"`
@@ -27,15 +44,10 @@ func (s *Sock) Type() uint32 { return s.socketType }
 // Protocol returns the transport protocol.
 func (s *Sock) Protocol() uint8 { return s.protocol }
 
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*Sock) NetnsCookie() uint64 {
-	panic(errIntrinsic)
-}
-
 // SockAddr identifies a cgroup socket-address event. The ELF section selects
 // the operation and address family.
 type SockAddr struct {
+	networkNamespace
 	family     uint32   `btf:"bpf_sock_addr.family"`
 	socketType uint32   `btf:"bpf_sock_addr.type"`
 	protocol   uint8    `btf:"bpf_sock_addr.protocol"`
@@ -59,12 +71,6 @@ func (s *SockAddr) Protocol() uint8 { return s.protocol }
 // cgroup/bind6 by setting bit 1 of the program's return verdict before exit.
 func (s *SockAddr) BypassCap() {
 	s.bypassCap = true
-}
-
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*SockAddr) NetnsCookie() uint64 {
-	panic(errIntrinsic)
 }
 
 // AddrPort returns the socket address and host-order port.
@@ -111,6 +117,8 @@ func (s *SockAddr) SetUnixPath(path string) error {
 // SockOpt identifies a cgroup socket-option event. The ELF section selects
 // getsockopt or setsockopt.
 type SockOpt struct {
+	networkNamespace
+	socketOptions
 	level    int32  `btf:"bpf_sockopt.level"`
 	option   int32  `btf:"bpf_sockopt.optname"`
 	optLen   int32  `btf:"bpf_sockopt.optlen"`
@@ -143,26 +151,10 @@ func (s *SockOpt) SetRetVal(value int32) error {
 	return nil
 }
 
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*SockOpt) NetnsCookie() uint64 {
-	panic(errIntrinsic)
-}
-
-// SockOpt reads a socket option via bpf_getsockopt. It panics when called as
-// an ordinary Go method.
-func (*SockOpt) SockOpt(level, optname int32, dst []byte) error {
-	panic(errIntrinsic)
-}
-
-// SetSockOpt writes a socket option via bpf_setsockopt. It panics when called
-// as an ordinary Go method.
-func (*SockOpt) SetSockOpt(level, optname int32, val []byte) error {
-	panic(errIntrinsic)
-}
-
 // SockOps identifies a TCP callback attached to a cgroup.
 type SockOps struct {
+	networkNamespace
+	socketOptions
 	operation      uint32 `btf:"bpf_sock_ops.op"`
 	localPortValue uint32 `btf:"bpf_sock_ops.local_port"`
 }
@@ -175,24 +167,6 @@ func (s *SockOps) Operation() uint32 {
 // LocalPort returns the TCP local port in host byte order.
 func (s *SockOps) LocalPort() uint16 {
 	return uint16(s.localPortValue)
-}
-
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*SockOps) NetnsCookie() uint64 {
-	panic(errIntrinsic)
-}
-
-// SockOpt reads a socket option via bpf_getsockopt. It panics when called as
-// an ordinary Go method.
-func (*SockOps) SockOpt(level, optname int32, dst []byte) error {
-	panic(errIntrinsic)
-}
-
-// SetSockOpt writes a socket option via bpf_setsockopt. It panics when called
-// as an ordinary Go method.
-func (*SockOps) SetSockOpt(level, optname int32, val []byte) error {
-	panic(errIntrinsic)
 }
 
 // SocketLookup identifies a TCP or UDP socket lookup.

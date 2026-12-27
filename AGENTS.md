@@ -37,3 +37,13 @@ Use differential gc, VM, and kernel execution whenever the operation
 has a meaningful native Go reference implementation.
 
 Unexpected verifier rejection is a test failure.
+
+## Public API growth budget
+
+New ISA instructions, Go-equivalent kernel helpers or kfuncs, hooks
+sharing an existing contract or BTF context projection, compiler
+optimizations, and new kernel releases carry a public API budget of
+zero exported symbols.
+
+Prefer internal composition via unexported embedded structs over
+duplicating identical method declarations across context types.

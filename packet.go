@@ -98,9 +98,21 @@ func (x *XDP) Pull(n uint32) error {
 	return nil
 }
 
+// networkNamespace provides the network namespace cookie for socket and packet
+// contexts that support bpf_get_netns_cookie.
+type networkNamespace struct{}
+
+// NetnsCookie returns the network namespace cookie for the current packet or
+// socket via bpf_get_netns_cookie. It panics when called as an ordinary Go
+// method.
+func (*networkNamespace) NetnsCookie() uint64 {
+	panic(errIntrinsic)
+}
+
 // TC identifies the opaque __sk_buff context used by supported packet
 // hooks. The selected hook determines which methods can be used.
 type TC struct {
+	networkNamespace
 	// Data is the host-side packet buffer used by tests and native examples.
 	Data []byte
 }
@@ -117,20 +129,16 @@ func (*TC) Redirect(dev net.Interface) Verdict {
 }
 
 // MetadataBytes returns the packet's custom metadata buffer via
-// bpf_dynptr_from_skb_meta. It panics when called as an ordinary Go method.
+// __sk_buff.data_meta through __sk_buff.data. It panics when called as an
+// ordinary Go method.
 func (*TC) MetadataBytes() []byte {
-	panic(errIntrinsic)
-}
-
-// NetnsCookie returns the network namespace cookie for the packet via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*TC) NetnsCookie() uint64 {
 	panic(errIntrinsic)
 }
 
 // CgroupSKB identifies a read-only cgroup socket-buffer program. Its
 // ingress or egress attach type is selected by the ELF section.
 type CgroupSKB struct {
+	networkNamespace
 	// Data is the host-side packet buffer used by tests and native examples.
 	Data       []byte
 	congestion bool
@@ -145,26 +153,15 @@ func (c *CgroupSKB) ReportCongestion() {
 	c.congestion = true
 }
 
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*CgroupSKB) NetnsCookie() uint64 {
-	panic(errIntrinsic)
-}
-
 // SocketFilter identifies a socket filter program (socket).
 type SocketFilter struct {
+	networkNamespace
 	// Data is the host-side packet buffer used by tests and native examples.
 	Data []byte
 }
 
 // Bytes returns a read-only view of the linear part of the packet.
 func (s *SocketFilter) Bytes() []byte { return s.Data }
-
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*SocketFilter) NetnsCookie() uint64 {
-	panic(errIntrinsic)
-}
 
 // LWT identifies a lightweight-tunnel packet program. Its operation is
 // selected by the ELF section.
@@ -179,6 +176,7 @@ func (l *LWT) Bytes() []byte { return l.Data }
 // SKSKB identifies an sk_skb parser or verdict program. The ELF section
 // selects the operation.
 type SKSKB struct {
+	networkNamespace
 	// Data is the host-side packet buffer used by tests and native examples.
 	Data []byte
 }
@@ -194,12 +192,6 @@ func (*SKSKB) Redirect(c net.Conn, ingress bool) Verdict {
 		return Drop
 	}
 	return Pass
-}
-
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*SKSKB) NetnsCookie() uint64 {
-	panic(errIntrinsic)
 }
 
 // Netfilter identifies an IPv4 or IPv6 Netfilter hook invocation.
@@ -247,6 +239,7 @@ func (r *ReusePort) Bytes() []byte { return r.Data }
 
 // SocketMessage identifies a message sent on a sockmap socket.
 type SocketMessage struct {
+	networkNamespace
 	// Data is the host-side packet buffer used by tests and native examples.
 	Data []byte
 }
@@ -262,10 +255,4 @@ func (*SocketMessage) Redirect(c net.Conn, ingress bool) Verdict {
 		return Drop
 	}
 	return Pass
-}
-
-// NetnsCookie returns the network namespace cookie for the current socket via
-// bpf_get_netns_cookie. It panics when called as an ordinary Go method.
-func (*SocketMessage) NetnsCookie() uint64 {
-	panic(errIntrinsic)
 }

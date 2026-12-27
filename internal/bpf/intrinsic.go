@@ -508,7 +508,8 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 		rt := recv.Type()
 		switch function.Name {
 		case "Cookie":
-			if (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe") ||
+			if (isContextType(rt, packagePath, "attachment") ||
+				isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe") ||
 				isContextType(rt, packagePath, "Tracepoint") || isContextType(rt, packagePath, "RawTracepoint") ||
 				isContextType(rt, packagePath, "PerfEvent")) &&
 				types.Identical(resultType, types.Typ[types.Uint64]) {
@@ -543,7 +544,8 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 				}, true
 			}
 		case "NetnsCookie":
-			if (isContextType(rt, packagePath, "SocketFilter") || isContextType(rt, packagePath, "CgroupSKB") ||
+			if (isContextType(rt, packagePath, "networkNamespace") ||
+				isContextType(rt, packagePath, "SocketFilter") || isContextType(rt, packagePath, "CgroupSKB") ||
 				isContextType(rt, packagePath, "TC") ||
 				isContextType(rt, packagePath, "Sock") || isContextType(rt, packagePath, "SockAddr") ||
 				isContextType(rt, packagePath, "SockOps") || isContextType(rt, packagePath, "SockOpt") ||
@@ -1126,7 +1128,7 @@ func resolveSockOptHelper(function *ExternalFunc, packagePath string) (asm.Built
 		return 0, false
 	}
 	recv := function.Signature.Recv().Type()
-	if !(isContextType(recv, packagePath, "SockOps") || isContextType(recv, packagePath, "SockOpt")) {
+	if !(isContextType(recv, packagePath, "socketOptions") || isContextType(recv, packagePath, "SockOps") || isContextType(recv, packagePath, "SockOpt")) {
 		return 0, false
 	}
 	sig := function.Signature
@@ -1323,7 +1325,10 @@ func (b *backend) lowerFlowWrite(call *InstructionIR) error {
 }
 
 func isEmbeddedContextMixin(typ types.Type, packagePath string) bool {
-	return isContextType(typ, packagePath, "Probe")
+	return isContextType(typ, packagePath, "Probe") ||
+		isContextType(typ, packagePath, "networkNamespace") ||
+		isContextType(typ, packagePath, "attachment") ||
+		isContextType(typ, packagePath, "socketOptions")
 }
 
 func isSockAddrContextAddrPort(function *ExternalFunc, packagePath string) bool {
