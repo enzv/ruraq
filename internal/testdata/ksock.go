@@ -152,7 +152,7 @@ func KsockLSMAuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous
 	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
 	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
 	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
-	_ = ksockLSMExport(payload[:])
+	ksockLSMExport(payload[:])
 	if previous != 0 {
 		return syscall.Errno(-previous)
 	}
@@ -186,7 +186,7 @@ func KsockPinAuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous
 	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
 	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
 	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
-	_ = ksockPinExport(payload[:])
+	ksockPinExport(payload[:])
 	if previous != 0 {
 		return syscall.Errno(-previous)
 	}

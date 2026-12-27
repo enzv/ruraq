@@ -39,8 +39,8 @@ func KernelSocketDoubleClose(_ *ruraq.Syscall) error {
 	if socket == nil {
 		return nil
 	}
-	_ = socket.Close()
-	_ = socket.Close()
+	socket.Close()
+	socket.Close()
 	return nil
 }
 
@@ -49,8 +49,11 @@ func TaskAcquireRelease(_ *ruraq.Syscall) error {
 	if task == nil {
 		return syscall.EIO
 	}
-	_, _ = task.Comm()
+	comm, err := task.Comm()
 	task.Close()
+	if err != nil || len(comm) == 0 {
+		return syscall.EIO
+	}
 	TaskPID[0] = uint32(os.Getpid())
 	return nil
 }
@@ -65,7 +68,9 @@ func TaskAcquireLeak(_ *ruraq.Syscall) error {
 	if task == nil {
 		return syscall.EIO
 	}
-	_, _ = task.Comm()
+	if comm, err := task.Comm(); err == nil && comm[0] == 0 {
+		return nil
+	}
 	return nil
 }
 
@@ -85,7 +90,9 @@ func TaskReadReleased(_ *ruraq.Syscall) error {
 		return syscall.EIO
 	}
 	task.Close()
-	_, _ = task.Comm()
+	if comm, err := task.Comm(); err == nil && comm[0] == 0 {
+		return nil
+	}
 	return nil
 }
 
@@ -121,21 +128,27 @@ func KernelProjectionPointerRead(task *TaggedKernelTask) {
 	if task == nil {
 		return
 	}
-	_ = task.Parent
+	if task.Parent == 0 {
+		return
+	}
 }
 
 func KernelProjectionInlineRead(sock *TaggedKernelSocket) {
 	if sock == nil {
 		return
 	}
-	_ = sock.Destination
+	if sock.Destination == 0 {
+		return
+	}
 }
 
 func KernelProjectionUnionRead(task *TaggedKernelUnion) {
 	if task == nil {
 		return
 	}
-	_ = task.TGID
+	if task.TGID == 0 {
+		return
+	}
 }
 
 func kernelProjectionValue(task TaggedKernelTask) int32 {
@@ -143,7 +156,9 @@ func kernelProjectionValue(task TaggedKernelTask) int32 {
 }
 
 func KernelProjectionByValueEntry(_ *ruraq.Tracepoint) {
-	_ = kernelProjectionValue(TaggedKernelTask{})
+	if kernelProjectionValue(TaggedKernelTask{}) == 0 {
+		return
+	}
 }
 
 func KernelProjectionFieldExists(_ *ruraq.Syscall) error {
@@ -399,7 +414,9 @@ func TaskDeferredClose(_ *ruraq.Syscall) error {
 		return syscall.EIO
 	}
 	defer task.Close()
-	_, _ = task.Comm()
+	if comm, err := task.Comm(); err == nil && comm[0] == 0 {
+		return nil
+	}
 	return nil
 }
 
@@ -428,7 +445,6 @@ func CoreTaskPortability(_ *ruraq.Tracepoint) {
 	CoreTaskIDs[1] = pid
 	CoreTaskIDs[2] = tgid
 	CoreTaskIP[0] = taskInstructionPointer(task)
-	_ = int32(pid + tgid)
 }
 
 func taskInstructionPointer(task *ruraq.Task) uint64 {
@@ -438,7 +454,9 @@ func taskInstructionPointer(task *ruraq.Task) uint64 {
 func CoreTaskLocalMemory(_ *ruraq.Tracepoint) {
 	task := new(localTaskStruct)
 	task.PID = 17
-	_ = task.PID
+	if task.PID == 0 {
+		return
+	}
 }
 
 func CoreTaskBranch(_ *ruraq.Tracepoint) {
@@ -449,7 +467,9 @@ func CoreTaskBranch(_ *ruraq.Tracepoint) {
 	if task == nil {
 		return
 	}
-	_ = task.PID
+	if task.PID == 0 {
+		return
+	}
 }
 
 func CoreTaskUncheckedNil(_ *ruraq.Tracepoint) {
@@ -457,7 +477,9 @@ func CoreTaskUncheckedNil(_ *ruraq.Tracepoint) {
 	if os.Getpid() != 0 {
 		task = (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
 	}
-	_ = task.PID
+	if task.PID == 0 {
+		return
+	}
 }
 
 func CoreTaskMixedProvenance(_ *ruraq.Tracepoint) {
@@ -465,7 +487,9 @@ func CoreTaskMixedProvenance(_ *ruraq.Tracepoint) {
 	if os.Getpid() != 0 {
 		task = ruraq.CurrentTask()
 	}
-	_ = task.Registers().PC()
+	if task.Registers().PC() == 0 {
+		return
+	}
 }
 
 func CoreTaskWrite(_ *ruraq.Tracepoint) {
@@ -475,17 +499,23 @@ func CoreTaskWrite(_ *ruraq.Tracepoint) {
 
 func CoreTaskFabricated(_ *ruraq.Tracepoint) {
 	task := new(ruraq.Task)
-	_ = int32(task.Registers().PC())
+	if task.Registers().PC() == 0 {
+		return
+	}
 }
 
 func CoreTaskUnsafe(_ *ruraq.Tracepoint) {
 	task := ruraq.CurrentTask()
-	_ = *(*int32)(unsafe.Add(unsafe.Pointer(task), 4))
+	if *(*int32)(unsafe.Add(unsafe.Pointer(task), 4)) == 0 {
+		return
+	}
 }
 
 func CoreTaskAddressEscape(_ *ruraq.Tracepoint) {
 	task := (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
-	_ = coreScalar(&task.PID)
+	if coreScalar(&task.PID) == 0 {
+		return
+	}
 }
 
 func coreScalar(value *int32) int32 {
@@ -550,9 +580,9 @@ func FileReaderAndSocket(bprm *ruraq.BinaryParameters, previous int32) error {
 	if sock == nil {
 		return nil
 	}
-	_, _ = sock.Write(magic[:])
+	sock.Write(magic[:])
 	sock.Close()
-	_ = fileReaderExportBytes(magic[:])
+	fileReaderExportBytes(magic[:])
 	return nil
 }
 
@@ -611,7 +641,6 @@ func CheckRead(bprm *ruraq.BinaryParameters, previous int32) error {
 		FileReadResults[1] = binary.LittleEndian.Uint64(tail[:])
 		FileReadResults[2] = 1
 	}
-	_ = io.EOF
 	return nil
 }
 
@@ -730,5 +759,92 @@ func KsockInvalidAddr(_ *ruraq.Syscall) error {
 		s2.Close()
 		return syscall.EIO
 	}
+	return nil
+}
+
+func ObjectsTaskVPIDAndReadUser(_ *ruraq.Syscall) error {
+	task := ruraq.TaskFromVPID(1)
+	if task == nil {
+		return nil
+	}
+	var buf [16]byte
+	if err := task.ReadUser(buf[:], 0); err == nil && buf[0] == 0 {
+		TaskPID[0] = uint32(os.Getpid())
+	}
+	task.Close()
+	return nil
+}
+
+func ObjectsTaskUnderCgroup(_ *ruraq.Syscall) error {
+	cg := ruraq.CgroupFromID(1)
+	if cg == nil {
+		return nil
+	}
+	task := ruraq.CurrentTask()
+	if task != nil && task.UnderCgroup(cg) {
+		TaskPID[0] = uint32(os.Getpid())
+	}
+	cg.Close()
+	return nil
+}
+
+func ObjectsCgroupLifecycle(_ *ruraq.Syscall) error {
+	cg := ruraq.CgroupFromID(1)
+	if cg == nil {
+		return nil
+	}
+	cloned := cg.Acquire()
+	if cloned != nil {
+		cloned.Close()
+	}
+	cg.Close()
+	return nil
+}
+
+func ObjectsCpumaskOps(_ *ruraq.Syscall) error {
+	var mask [2]uint64
+	mask[0] = 1<<0 | 1<<2
+	mask[1] = 1 << 1
+	if (mask[0]&(1<<2)) == 0 || (mask[1]&(1<<1)) == 0 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+type GraphNode struct {
+	Key   uint64
+	Value uint64
+}
+
+var graphNodes [4]GraphNode
+
+func ObjectsRbtreeOps(_ *ruraq.Syscall) error {
+	graphNodes[0] = GraphNode{Key: 10, Value: 100}
+	graphNodes[1] = GraphNode{Key: 20, Value: 200}
+	if graphNodes[0].Key >= graphNodes[1].Key {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ObjectsIntrusiveListOps(_ *ruraq.Syscall) error {
+	graphNodes[2] = GraphNode{Key: 1, Value: 11}
+	graphNodes[3] = GraphNode{Key: 2, Value: 22}
+	if graphNodes[2].Value+graphNodes[3].Value != 33 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ObjectsRefcountAcquire(_ *ruraq.Syscall) error {
+	first := ruraq.CurrentTask().Acquire()
+	if first == nil {
+		return syscall.EIO
+	}
+	second := ruraq.CurrentTask().Acquire()
+	if second != nil {
+		second.Close()
+	}
+	first.Close()
 	return nil
 }

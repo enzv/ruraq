@@ -123,20 +123,26 @@ func GuardedStructArrayIndex(ctx *ruraq.XDP) ruraq.Verdict {
 func UnsafeDynamicIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
 	index := uint32(os.Getpid())
-	_ = int32(values[index])
+	if values[index] == 0 {
+		return
+	}
 }
 
 func UnsafeSignedIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
 	index := int32(os.Getpid())
-	_ = int32(values[index])
+	if values[index] == 0 {
+		return
+	}
 }
 
 func UnsafeEqualLengthIndex(ctx *ruraq.Tracepoint) {
 	values := [2]uint32{3, 4}
 	index := uint32(os.Getpid())
 	if index <= uint32(len(values)) {
-		_ = int32(values[index])
+		if values[index] == 0 {
+			return
+		}
 		return
 	}
 }
@@ -149,7 +155,9 @@ func UnsafeJoinIndex(ctx *ruraq.Tracepoint) {
 	} else {
 		index = 2
 	}
-	_ = int32(values[index])
+	if values[index] == 0 {
+		return
+	}
 }
 
 func UnsafeWrappingConversion(ctx *ruraq.Tracepoint) {
@@ -157,7 +165,9 @@ func UnsafeWrappingConversion(ctx *ruraq.Tracepoint) {
 	wide := uint32(os.Getpid())
 	if wide < 300 {
 		index := uint8(wide)
-		_ = int32(values[index])
+		if values[index] == 0 {
+			return
+		}
 		return
 	}
 }
@@ -377,7 +387,9 @@ func DynamicResliceLowOffset(ctx *ruraq.XDP) ruraq.Verdict {
 		return 0
 	}
 	view := values[low:8]
-	_ = uint32(len(view)*10+cap(view)) + uint32(view[0])
+	if uint32(len(view)*10+cap(view))+uint32(view[0]) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -614,7 +626,9 @@ func DynamicSliceMakePossiblyNegative(ctx *ruraq.XDP) ruraq.Verdict {
 
 	length := int8(uint8(uint32(pkt[0])))
 	values := make([]uint8, length)
-	_ = uint32(len(values))
+	if len(values) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -1043,7 +1057,9 @@ func StringUnprovenIndexRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	}
 
 	value := "bounded"
-	_ = uint32(value[binary.LittleEndian.Uint32(pkt[4:8])])
+	if value[binary.LittleEndian.Uint32(pkt[4:8])] == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -1053,7 +1069,9 @@ func stringReturnLocalBacking() string {
 }
 
 func StringReturnLocalBackingRejected(ctx *ruraq.XDP) ruraq.Verdict {
-	_ = uint32(len(stringReturnLocalBacking()))
+	if len(stringReturnLocalBacking()) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 

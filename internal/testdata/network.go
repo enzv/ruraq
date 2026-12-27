@@ -27,7 +27,9 @@ func XDPFilterMarker(ctx *ruraq.XDP) ruraq.Verdict {
 func returnPacketView(pkt []byte) []byte { return pkt }
 
 func PacketSliceReturnRejected(p *ruraq.XDP) ruraq.Verdict {
-	_ = returnPacketView(p.Bytes())
+	if len(returnPacketView(p.Bytes())) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -293,14 +295,12 @@ func Connect6Endpoint(ctx *ruraq.SockAddr) bool {
 
 //ruraq:section cgroup/getpeername4
 func BadAddressWrite(ctx *ruraq.SockAddr) bool {
-	_ = ctx.SetAddrPort(netip.AddrPort{})
-	return true
+	return ctx.SetAddrPort(netip.AddrPort{}) == nil
 }
 
 //ruraq:section cgroup/setsockopt
 func BadSockOptReturn(ctx *ruraq.SockOpt) bool {
-	_ = ctx.SetRetVal(0)
-	return true
+	return ctx.SetRetVal(0) == nil
 }
 
 var TCHookHits [1]uint32
@@ -441,6 +441,133 @@ func BadXDPContextBoundary(p *ruraq.XDP) ruraq.Verdict {
 	if err != nil {
 		return ruraq.Drop
 	}
-	_ = sock.Close()
+	sock.Close()
+	return ruraq.Pass
+}
+
+func TCNetnsCookieRead(ctx *ruraq.TC) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], ctx.NetnsCookie())
+	return ruraq.Pass
+}
+
+func XDPDynptrSliceRead(ctx *ruraq.XDP) ruraq.Verdict {
+	var hdr [16]byte
+	if _, err := ctx.ReadAt(hdr[:], 0); err != nil {
+		return ruraq.Drop
+	}
+	pkt := ctx.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	pkt[16] = hdr[0] ^ hdr[1]
+	return ruraq.Pass
+}
+
+var XDPRXMetadataResults = make(map[uint32]uint64, 8)
+
+func XDPRXMetadata(ctx *ruraq.XDP) ruraq.Verdict {
+	XDPRXMetadataResults[0] = XDPRXMetadataResults[0] + 1
+	var mask uint64
+	if ts, err := ctx.RXTimestamp(); err == nil {
+		XDPRXMetadataResults[1] = ts
+		mask |= 1 << 0
+	}
+	if h, rssType, err := ctx.RXHash(); err == nil {
+		XDPRXMetadataResults[2] = uint64(h) | (uint64(rssType) << 32)
+		mask |= 1 << 1
+	}
+	if proto, tci, err := ctx.RXVLANTag(); err == nil {
+		XDPRXMetadataResults[3] = uint64(proto) | (uint64(tci) << 16)
+		mask |= 1 << 2
+	}
+	XDPRXMetadataResults[4] |= mask
+	return ruraq.Pass
+}
+
+//ruraq:section xdp.frags
+func XDPPullData(ctx *ruraq.XDP) ruraq.Verdict {
+	if err := ctx.Pull(32); err != nil {
+		return ruraq.Pass
+	}
+	return ruraq.Pass
+}
+
+func XDPShrinkData(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	head := uint32(pkt[0])
+	tail := uint32(pkt[1])
+	if err := ctx.Shrink(head, tail); err != nil {
+		return ruraq.Drop
+	}
+	pkt = ctx.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.Drop
+	}
+	pkt[0] = byte(len(pkt))
+	return ruraq.Pass
+}
+
+func TCMetadataRead(ctx *ruraq.TC) ruraq.Verdict {
+	meta := ctx.MetadataBytes()
+	if meta != nil {
+		return ruraq.Pass
+	}
+	return ruraq.Pass
+}
+
+//ruraq:section cgroup/connect_unix
+func SockAddrSetUnixPath(ctx *ruraq.SockAddr) bool {
+	return ctx.SetUnixPath("/tmp/ruraq_unix_dst.sock") == nil
+}
+
+func XDPDynptrSliceWrite(ctx *ruraq.XDP) ruraq.Verdict {
+	var hdr [16]byte
+	if _, err := ctx.ReadAt(hdr[:], 0); err != nil {
+		return ruraq.Drop
+	}
+	pkt := ctx.Bytes()
+	if len(pkt) < 20 {
+		return ruraq.Drop
+	}
+	pkt[0] = hdr[0] ^ 0xff
+	pkt[1] = hdr[1] ^ 0x55
+	pkt[16] = pkt[0] ^ pkt[1]
+	return ruraq.Pass
+}
+
+func XDPDynptrCopyAndMemset(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 32 {
+		return ruraq.Drop
+	}
+	var tmp [16]byte
+	copy(tmp[:], pkt[0:16])
+	copy(pkt[16:32], tmp[:])
+	clear(tmp[:])
+	copy(pkt[0:16], tmp[:])
+	return ruraq.Pass
+}
+
+func XDPFlowAndXFRM(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	if pkt[0]>>4 != 4 {
+		return ruraq.Pass
+	}
+	proto := pkt[9]
+	if proto == 50 { // ESP
+		binary.LittleEndian.PutUint32(pkt[20:24], 1)
+		return ruraq.Pass
+	}
+	binary.LittleEndian.PutUint32(pkt[20:24], uint32(proto))
 	return ruraq.Pass
 }

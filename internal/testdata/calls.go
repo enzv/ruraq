@@ -291,26 +291,33 @@ func CallABIRegisters(ctx *ruraq.Tracepoint) {
 	result := sumFive(pid, pid+1, pid+2, pid+3, pid+4)
 	packetResult := uint32(result + pid)
 	CallABIResults[0] = packetResult
-	_ = int32(packetResult)
 }
 
 func CallABISixArguments(ctx *ruraq.Tracepoint) {
-	_ = int32(sixArguments(1, 2, 3, 4, 5, 6))
+	if sixArguments(1, 2, 3, 4, 5, 6) == 0 {
+		return
+	}
 }
 
 func CallABIMultipleResults(ctx *ruraq.Tracepoint) {
 	value, _ := twoResults(1)
-	_ = int32(value)
+	if value == 0 {
+		return
+	}
 }
 
 func UnsupportedPointerResults(ctx *ruraq.Tracepoint) {
 	value, _ := unsupportedPointerResults(1)
-	_ = int32(value)
+	if value == 0 {
+		return
+	}
 }
 
 func MultipleResultsExceedArgumentRegisters(ctx *ruraq.Tracepoint) {
 	first, second := tooManyArgumentsWithResults(1, 2, 3, 4, 5)
-	_ = int32(first + second)
+	if first+second == 0 {
+		return
+	}
 }
 
 type MultiResultRecord struct {
@@ -589,7 +596,9 @@ func ClosureInvalidatesNonZeroProof(ctx *ruraq.XDP) ruraq.Verdict {
 	}
 	clear := func() { divisor = 0 }
 	clear()
-	_ = binary.LittleEndian.Uint32(pkt[0:4]) / divisor
+	if binary.LittleEndian.Uint32(pkt[0:4])/divisor == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -856,7 +865,9 @@ func TypeAssertClosedWorldMayPanicRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	} else {
 		value = AssertOtherScalar(2)
 	}
-	_ = value.(AssertScalar)
+	if value.(AssertScalar) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -1299,7 +1310,9 @@ func CurrentPID() uint32 {
 }
 
 func SameNameAsIntrinsic(ctx *ruraq.Tracepoint) {
-	_ = int32(CurrentPID())
+	if CurrentPID() == 0 {
+		return
+	}
 }
 
 func unrelatedGoroutine() {
@@ -1334,7 +1347,7 @@ func ReachableChannelSend(ctx *ruraq.Tracepoint) {
 
 func ReachableChannelReceive(ctx *ruraq.Tracepoint) {
 	channel := make(chan int32, 1)
-	_ = <-channel
+	HelperOutputs[0] = uint64(<-channel)
 }
 
 func ReachableSelect(ctx *ruraq.Tracepoint) {
@@ -1383,12 +1396,16 @@ func mutualSecond(value uint32) uint32 {
 }
 
 func ReachableMutualRecursion(ctx *ruraq.Tracepoint) {
-	_ = int32(mutualFirst(1))
+	if mutualFirst(1) == 0 {
+		return
+	}
 }
 
 func ContextDereference(ctx *ruraq.Tracepoint) {
 	copy := *ctx
-	_ = copy
+	if copy.Cookie() == 0 {
+		return
+	}
 }
 
 func DynamicPrintk(ctx *ruraq.Tracepoint) {
@@ -1435,7 +1452,9 @@ func TypedNilInterfaceRejected(p *ruraq.XDP) ruraq.Verdict {
 }
 
 func unreachableHTTPProbe() {
-	_ = http.ListenAndServe(":0", nil)
+	if err := http.ListenAndServe(":0", nil); err != nil {
+		HelperOutputs[0] = 1
+	}
 }
 
 func ReachableCallGraphOnly(p *ruraq.XDP) ruraq.Verdict {

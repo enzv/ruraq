@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"io"
 	"ruraq.dev"
+	syncatomic "sync/atomic"
+	"syscall"
 	"unsafe"
 )
 
@@ -552,7 +554,9 @@ func largeScratchpadReturned() *ScratchpadLargeEvent {
 }
 
 func LargeLocalScratchpadReturnEscape(ctx *ruraq.XDP) ruraq.Verdict {
-	_ = largeScratchpadReturned()
+	if largeScratchpadReturned() == nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -590,7 +594,7 @@ func UnsafeStaleMapValue(ctx *ruraq.Tracepoint) {
 		return
 	}
 	updateDynamicIndexMap()
-	_ = int32(*value)
+	HelperOutputs[0] = uint64(*value)
 }
 
 func SafeMapValueAfterUnrelatedWrite(ctx *ruraq.XDP) ruraq.Verdict {
@@ -1238,9 +1242,78 @@ func BorrowedInvalidatedView(p *ruraq.XDP) ruraq.Verdict {
 	if len(pkt) < 14 {
 		return ruraq.Drop
 	}
-	_ = p.AdjustHead(2)
+	if err := p.AdjustHead(2); err != nil {
+		return ruraq.Drop
+	}
 	if pkt[0] == 0x45 {
 		return ruraq.Pass
 	}
 	return ruraq.Drop
+}
+
+type ArenaSignedCell struct {
+	S8  int8
+	S16 int16
+	S32 int32
+	Val syncatomic.Uint64
+}
+
+var ArenaMemPool = ruraq.Arena{MaxPages: 8, MapExtra: 0x1_0000_0000}
+
+func ArenaReservePages(_ *ruraq.Syscall) error {
+	if err := ArenaMemPool.Reserve(1); err != nil {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ArenaSignedLoads(_ *ruraq.Syscall) error {
+	cell := ArenaMemPool.Alloc[ArenaSignedCell]()
+	if cell == nil {
+		return syscall.ENOMEM
+	}
+	cell.S8 = -7
+	cell.S16 = -1000
+	cell.S32 = -123456
+	sum := int64(cell.S8) + int64(cell.S16) + int64(cell.S32)
+	ArenaMemPool.Free(cell)
+	if sum != -124463 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ArenaAcquireRelease(_ *ruraq.Syscall) error {
+	cell := ArenaMemPool.Alloc[ArenaSignedCell]()
+	if cell == nil {
+		return syscall.ENOMEM
+	}
+	cell.Val.Store(42)
+	got := cell.Val.Load()
+	ArenaMemPool.Free(cell)
+	if got != 42 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+type UptrState struct {
+	Generation uint64
+	Flags      uint32
+	Pad        uint32
+}
+
+var uptrStates = make(map[uint32]UptrState, 8)
+
+func UptrMapValue(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[0:4])
+	gen := binary.LittleEndian.Uint64(pkt[4:12])
+	uptrStates[key] = UptrState{Generation: gen, Flags: 1}
+	got := uptrStates[key]
+	binary.LittleEndian.PutUint64(pkt[4:12], got.Generation^uint64(got.Flags))
+	return ruraq.Pass
 }

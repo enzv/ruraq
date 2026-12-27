@@ -753,9 +753,9 @@ func StdlibFNVValid(_ *ruraq.XDP) ruraq.Verdict {
 	hasher := fnv.New32a()
 	count, err := hasher.Write(input)
 	hasher64 := fnv.New64a()
-	_, _ = hasher64.Write(input[:1])
-	_, _ = hasher64.Write(input[1:])
-	if err == nil && count == 3 && hasher.Sum32() == 0x1a47e90b && hasher64.Sum64() == 0xe71fa2190541574b {
+	n1, err1 := hasher64.Write(input[:1])
+	n2, err2 := hasher64.Write(input[1:])
+	if err == nil && err1 == nil && err2 == nil && count == 3 && n1+n2 == 3 && hasher.Sum32() == 0x1a47e90b && hasher64.Sum64() == 0xe71fa2190541574b {
 		return ruraq.Pass
 	}
 	return ruraq.Drop
@@ -770,12 +770,16 @@ func stdlibExposeHasher() hash.Hash32 {
 }
 
 func StdlibFNVReturn(_ *ruraq.Tracepoint) {
-	_ = stdlibExposeHasher()
+	if stdlibExposeHasher() == nil {
+		return
+	}
 }
 
 func StdlibFNVUnbounded(packet *ruraq.XDP) ruraq.Verdict {
 	hasher := fnv.New32a()
-	_, _ = hasher.Write(packet.Bytes())
+	if _, err := hasher.Write(packet.Bytes()); err != nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -786,9 +790,13 @@ func StdlibAuditHashFNV(x *ruraq.XDP) ruraq.Verdict {
 	}
 	input := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
 	h32 := fnv.New32a()
-	_, _ = h32.Write(input[:])
+	if _, err := h32.Write(input[:]); err != nil {
+		return ruraq.Drop
+	}
 	h64 := fnv.New64a()
-	_, _ = h64.Write(input[:])
+	if _, err := h64.Write(input[:]); err != nil {
+		return ruraq.Drop
+	}
 	binary.LittleEndian.PutUint32(pkt[8:12], h32.Sum32())
 	binary.LittleEndian.PutUint64(pkt[12:20], h64.Sum64())
 	return ruraq.Pass
@@ -1268,11 +1276,15 @@ func StdlibPrefixValid(_ *ruraq.XDP) ruraq.Verdict {
 }
 
 func StdlibPrefixInvalid(_ *ruraq.Tracepoint) {
-	_ = netip.MustParsePrefix("invalid")
+	if netip.MustParsePrefix("invalid").IsValid() {
+		return
+	}
 }
 
 func stdlibDynamicPrefix(value string) {
-	_ = netip.MustParsePrefix(value)
+	if netip.MustParsePrefix(value).IsValid() {
+		return
+	}
 }
 
 func StdlibPrefixDynamic(_ *ruraq.Tracepoint) {

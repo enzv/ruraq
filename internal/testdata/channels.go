@@ -706,7 +706,7 @@ func ChannelTracepointLockUnsupported(ctx *ruraq.Tracepoint) {
 	case value = <-ChannelTracepointQueue:
 	default:
 	}
-	_ = int32(value)
+	HelperOutputs[0] = uint64(value)
 }
 
 func ChannelBlockingSend(ctx *ruraq.XDP) ruraq.Verdict {
@@ -1392,13 +1392,17 @@ func LocalChannelLoopAllocationRejected(ctx *ruraq.XDP) ruraq.Verdict {
 func LocalChannelInterfaceEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
 	var value any = queue
-	_ = value
+	if value == nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
 func LocalChannelReceiveMayBlockRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	queue := make(chan uint32, 1)
-	_ = <-queue
+	if <-queue == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 

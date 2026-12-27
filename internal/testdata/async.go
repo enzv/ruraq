@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"ruraq.dev"
 	syncatomic "sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -197,7 +198,7 @@ func asyncCaptureContext(ctx *ruraq.XDP) {
 		return
 	}
 
-	_ = binary.LittleEndian.Uint32(pkt[14:18])
+	HelperOutputs[0] = uint64(binary.LittleEndian.Uint32(pkt[14:18]))
 }
 
 func AsyncContextCaptureUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
@@ -226,9 +227,9 @@ func GoClosure(ctx *ruraq.Tracepoint) {
 func GoClosureCapture(ctx *ruraq.Tracepoint) {
 	value := int32(17)
 	go func() {
-		_ = value
+		HelperOutputs[0] = uint64(value)
 	}()
-	_ = value
+	HelperOutputs[1] = uint64(value)
 }
 
 func timerCallback() {}
@@ -295,22 +296,30 @@ func AtomicGlobalInt32AndUint32(_ *ruraq.Tracepoint) {
 
 func AtomicAddUint64(ctx *ruraq.Tracepoint) {
 	var value uint64
-	_ = int32(syncatomic.AddUint64(&value, 1))
+	if syncatomic.AddUint64(&value, 1) == 0 {
+		return
+	}
 }
 
 func AtomicTypedAdd(ctx *ruraq.Tracepoint) {
 	var value syncatomic.Uint64
-	_ = int32(value.Add(1))
+	if value.Add(1) == 0 {
+		return
+	}
 }
 
 func AtomicAnd(ctx *ruraq.Tracepoint) {
 	var value int32
-	_ = syncatomic.AndInt32(&value, 1)
+	if syncatomic.AndInt32(&value, 1) == 0 {
+		return
+	}
 }
 
 func AtomicTypedOr(ctx *ruraq.Tracepoint) {
 	var value syncatomic.Int32
-	_ = (*syncatomic.Int32).Or(&value, 1)
+	if (*syncatomic.Int32).Or(&value, 1) == 0 {
+		return
+	}
 }
 
 func AtomicCompareAndSwap(ctx *ruraq.Tracepoint) {
@@ -322,7 +331,9 @@ func AtomicCompareAndSwap(ctx *ruraq.Tracepoint) {
 
 func AtomicTypedLoad(ctx *ruraq.Tracepoint) {
 	var value syncatomic.Int32
-	_ = value.Load()
+	if value.Load() == 0 {
+		return
+	}
 }
 
 func AtomicTypedStore(ctx *ruraq.Tracepoint) {
@@ -332,7 +343,9 @@ func AtomicTypedStore(ctx *ruraq.Tracepoint) {
 
 func AtomicSwap(ctx *ruraq.Tracepoint) {
 	var value uint32
-	_ = int32(syncatomic.SwapUint32(&value, 1))
+	if syncatomic.SwapUint32(&value, 1) == 0 {
+		return
+	}
 }
 
 func AtomicTypedBool(ctx *ruraq.Tracepoint) {
@@ -369,7 +382,9 @@ func (counter *localAtomicLookalike) Add(delta uint64) uint64 {
 
 func LocalAtomicLookalike(ctx *ruraq.Tracepoint) {
 	var counter localAtomicLookalike
-	_ = int32(counter.Add(1))
+	if counter.Add(1) == 0 {
+		return
+	}
 }
 
 // AtomicLocalStoreLoad checks the values observed after a store and a load on
@@ -738,7 +753,11 @@ func DeferNamedResultClosures(ctx *ruraq.XDP) ruraq.Verdict {
 }
 
 func DeferOpaqueContextCaptureRejected(ctx *ruraq.XDP) ruraq.Verdict {
-	defer func() { _ = ctx.Bytes() }()
+	defer func() {
+		if len(ctx.Bytes()) == 0 {
+			return
+		}
+	}()
 	return ruraq.Pass
 }
 
@@ -872,7 +891,9 @@ func RecoverConditionalDeferWithoutCoverageRejected(ctx *ruraq.XDP) ruraq.Verdic
 		return ruraq.Drop
 	}
 
-	_ = recoverConditionalDeferNotOnEveryPanicPath(uint32(pkt[0]) != 0, uint32(pkt[1]) != 0)
+	if recoverConditionalDeferNotOnEveryPanicPath(uint32(pkt[0]) != 0, uint32(pkt[1]) != 0) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -888,7 +909,9 @@ func recoverPanicFourDefers() (result uint32) {
 }
 
 func RecoverExplicitPanicFourDefersRejected(ctx *ruraq.XDP) ruraq.Verdict {
-	_ = recoverPanicFourDefers()
+	if recoverPanicFourDefers() == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -902,7 +925,9 @@ func recoverPanicPayloadObserved() (result uint32) {
 }
 
 func RecoverExplicitPanicPayloadObservedRejected(ctx *ruraq.XDP) ruraq.Verdict {
-	_ = recoverPanicPayloadObserved()
+	if recoverPanicPayloadObserved() == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -983,4 +1008,51 @@ func DeferNamedReturnMode(ctx *ruraq.XDP) ruraq.Verdict {
 		return ruraq.Pass
 	}
 	return ruraq.Drop
+}
+
+var sharedAcquireReleaseCell syncatomic.Uint64
+
+func AtomicSharedAcquireRelease(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	v := binary.LittleEndian.Uint64(pkt[0:8])
+	sharedAcquireReleaseCell.Store(v)
+	got := sharedAcquireReleaseCell.Load()
+	binary.LittleEndian.PutUint64(pkt[8:16], got)
+	return ruraq.Pass
+}
+
+func AsyncTaskSignal(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask()
+	if task == nil {
+		return nil
+	}
+	if err := task.Signal(0); err != nil {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func asyncTaskWorkCallback(_ *ruraq.Task) {
+	AsyncCalls[0]++
+}
+
+func AsyncTaskSchedule(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask()
+	if task == nil {
+		return nil
+	}
+	if err := task.Schedule(asyncTaskWorkCallback); err != nil {
+		HelperOutputs[0] = 1
+		return nil
+	}
+	HelperOutputs[0] = 2
+	return nil
+}
+
+func AsyncTimerCancel(ctx *ruraq.XDP) ruraq.Verdict {
+	time.AfterFunc(10*time.Millisecond, asyncTimerStore)
+	return ruraq.Pass
 }

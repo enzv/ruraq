@@ -81,7 +81,9 @@ func DivideWithoutProof(ctx *ruraq.XDP) ruraq.Verdict {
 		return ruraq.Drop
 	}
 
-	_ = binary.LittleEndian.Uint32(pkt[0:4]) / binary.LittleEndian.Uint32(pkt[4:8])
+	if binary.LittleEndian.Uint32(pkt[0:4])/binary.LittleEndian.Uint32(pkt[4:8]) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -161,7 +163,9 @@ func SignedShift(ctx *ruraq.XDP) ruraq.Verdict {
 func SignedShiftCount(ctx *ruraq.Tracepoint) {
 	value := uint32(1)
 	count := int32(os.Getpid())
-	_ = int32(value << count)
+	if value<<count == 0 {
+		return
+	}
 }
 
 func ScalarBoundaries(ctx *ruraq.XDP) ruraq.Verdict {

@@ -8,6 +8,7 @@ import (
 	"iter"
 	"os"
 	"ruraq.dev"
+	"syscall"
 )
 
 func FallthroughSwitch(ctx *ruraq.XDP) ruraq.Verdict {
@@ -212,7 +213,7 @@ func SignedNonzeroStartLoop(ctx *ruraq.XDP) ruraq.Verdict {
 func LoopEarlyReturn(ctx *ruraq.Tracepoint) {
 	for value := int32(1); value > 0; value++ {
 		if value == 2 {
-			_ = value
+			HelperOutputs[0] = uint64(value)
 			return
 		}
 	}
@@ -225,7 +226,7 @@ func LoopMutatedBound(ctx *ruraq.Tracepoint) {
 		bound--
 		total += value
 	}
-	_ = total
+	HelperOutputs[0] = uint64(total)
 }
 
 func LoopAddressedBound(ctx *ruraq.Tracepoint) {
@@ -236,7 +237,7 @@ func LoopAddressedBound(ctx *ruraq.Tracepoint) {
 		*pointer = 0
 		total += value
 	}
-	_ = total
+	HelperOutputs[0] = uint64(total)
 }
 
 func LoopLEQAtMaximum(ctx *ruraq.Tracepoint) {
@@ -244,7 +245,7 @@ func LoopLEQAtMaximum(ctx *ruraq.Tracepoint) {
 	for index := uint32(0); index <= 0xffffffff; index++ {
 		total += int32(index)
 	}
-	_ = total
+	HelperOutputs[0] = uint64(total)
 }
 
 func LoopGotoBypassesPost(ctx *ruraq.Tracepoint) {
@@ -254,7 +255,7 @@ func LoopGotoBypassesPost(ctx *ruraq.Tracepoint) {
 		total += index
 		goto again
 	}
-	_ = total
+	HelperOutputs[0] = uint64(total)
 }
 
 func SteppedAscendingLoop(ctx *ruraq.XDP) ruraq.Verdict {
@@ -798,8 +799,12 @@ func RangeFuncIgnoringFalseRejected(ctx *ruraq.XDP) ruraq.Verdict {
 }
 
 func RangeFuncIteratorPanicRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	var total uint32
 	for value := range rangeValuesPanicking {
-		_ = value
+		total += value
+	}
+	if total == 0 {
+		return ruraq.Drop
 	}
 	return ruraq.Pass
 }
@@ -828,28 +833,43 @@ func selectRangeValues(seq iter.Seq[uint32]) iter.Seq[uint32] {
 }
 
 func RangeFuncUnboundedRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	var total uint32
 	for value := range rangeValuesUnbounded {
-		_ = value
+		total += value
+	}
+	if total == 0 {
+		return ruraq.Drop
 	}
 	return ruraq.Pass
 }
 
 func RangeFuncRecursiveRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	var total uint32
 	for value := range recursiveRangeValues {
-		_ = value
+		total += value
+	}
+	if total == 0 {
+		return ruraq.Drop
 	}
 	return ruraq.Pass
 }
 
 func RangeFuncDynamicRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	var total uint32
 	for value := range selectRangeValues(iter.Seq[uint32](rangeValues)) {
-		_ = value
+		total += value
+	}
+	if total == 0 {
+		return ruraq.Drop
 	}
 	return ruraq.Pass
 }
 
 func IterPullRejected(_ *ruraq.XDP) ruraq.Verdict {
-	_, _ = iter.Pull[uint32](nil)
+	next, stop := iter.Pull[uint32](nil)
+	if next == nil || stop == nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -1159,7 +1179,7 @@ func recursive(value uint32) uint32 {
 }
 
 func RecursiveCall(ctx *ruraq.Tracepoint) {
-	_ = int32(recursive(uint32(os.Getpid())))
+	HelperOutputs[0] = uint64(recursive(uint32(os.Getpid())))
 }
 
 func LoopPlanStatic() {
@@ -1197,6 +1217,157 @@ func LoopPlanDescendingInclusive() {
 func LoopPlanReversedCondition() {
 	for index := int32(5); 0 < index; index-- {
 	}
+}
+
+func ControlBPFThrow(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	if pkt[0] == 0xff {
+		panic("xdp abort")
+	}
+	pkt[1] = pkt[0] ^ 0x5a
+	return ruraq.Pass
+}
+
+func ControlMayGotoLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	limit := binary.LittleEndian.Uint32(pkt[0:4])
+	if limit > 512 {
+		limit = 512
+	}
+	var sum uint32
+	for i := uint32(0); i < limit; i++ {
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+
+var IterCounts [8]uint64
+
+func ControlIterTasks(_ *ruraq.Syscall) error {
+	IterCounts[0] = 0
+	for range ruraq.Tasks() {
+		IterCounts[0]++
+		if IterCounts[0] >= 4 {
+			break
+		}
+	}
+	if IterCounts[0] == 0 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ControlIterTaskThreads(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask()
+	if task == nil {
+		return syscall.EIO
+	}
+	IterCounts[1] = 0
+	for range task.Threads() {
+		IterCounts[1]++
+		if IterCounts[1] >= 4 {
+			break
+		}
+	}
+	if IterCounts[1] == 0 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ControlIterTaskVMAs(_ *ruraq.Syscall) error {
+	task := ruraq.CurrentTask()
+	if task == nil {
+		return syscall.EIO
+	}
+	IterCounts[2] = 0
+	for range task.VMAs() {
+		IterCounts[2]++
+		if IterCounts[2] >= 4 {
+			break
+		}
+	}
+	return nil
+}
+
+func ControlIterCgroupTasks(_ *ruraq.Syscall) error {
+	cg := ruraq.CgroupFromID(1)
+	if cg == nil {
+		return nil
+	}
+	IterCounts[3] = 0
+	for range cg.Tasks() {
+		IterCounts[3]++
+		if IterCounts[3] >= 4 {
+			break
+		}
+	}
+	cg.Close()
+	return nil
+}
+
+func ControlIterCgroupDescendants(_ *ruraq.Syscall) error {
+	cg := ruraq.CgroupFromID(1)
+	if cg == nil {
+		return nil
+	}
+	IterCounts[4] = 0
+	for range cg.Descendants() {
+		IterCounts[4]++
+		if IterCounts[4] >= 4 {
+			break
+		}
+	}
+	cg.Close()
+	return nil
+}
+
+func ControlIterBits(_ *ruraq.Syscall) error {
+	IterCounts[5] = 0
+	var words [2]uint64
+	words[0] = 0x5
+	words[1] = 0xa
+	for bit := range ruraq.Bits(words[:]) {
+		cur := IterCounts[5]
+		IterCounts[5] = cur + uint64(bit) + 1
+	}
+	// Bits set in {0x5, 0xa}: 0, 2, 65, 67 -> sum(bit+1) = 1 + 3 + 66 + 68 = 138.
+	if IterCounts[5] != 138 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ControlIterKmemCaches(_ *ruraq.Syscall) error {
+	IterCounts[6] = 0
+	for range ruraq.KmemCaches() {
+		IterCounts[6]++
+		if IterCounts[6] >= 4 {
+			break
+		}
+	}
+	if IterCounts[6] == 0 {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func ControlIterDMABufs(_ *ruraq.Syscall) error {
+	IterCounts[7] = 0
+	for range ruraq.DMABufs() {
+		IterCounts[7]++
+		if IterCounts[7] >= 4 {
+			break
+		}
+	}
+	return nil
 }
 
 func LoopPlanExactUnequalStride() {

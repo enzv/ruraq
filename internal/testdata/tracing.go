@@ -197,11 +197,11 @@ func TracepointSyscallResult(ctx *ruraq.RawTracepoint) {
 
 func TracepointUnprovenRawContext(ctx *ruraq.RawTracepoint) {
 	var other ruraq.RawTracepoint
-	_ = int32(other.Arg(1))
+	HelperOutputs[0] = other.Arg(1)
 }
 
 func TracepointForwardsRawContext(ctx *ruraq.RawTracepoint) {
-	_ = rawSyscallNumberFromHelper(ctx)
+	HelperOutputs[0] = uint64(rawSyscallNumberFromHelper(ctx))
 }
 
 func rawSyscallNumberFromHelper(ctx *ruraq.RawTracepoint) int32 {
@@ -211,11 +211,11 @@ func rawSyscallNumberFromHelper(ctx *ruraq.RawTracepoint) int32 {
 func TracepointCompilerManagedLocal(ctx *ruraq.RawTracepoint) {
 	event := new(ProcessTraceEvent)
 	event.PID = uint32(os.Getpid())
-	_ = event.PID
+	HelperOutputs[0] = uint64(event.PID)
 }
 
 func TracepointTestFinish(ctx *ruraq.RawTracepoint) {
-	_ = ctx.Arg(0)
+	HelperOutputs[0] = ctx.Arg(0)
 }
 
 var HelperOutputs [6]uint64
@@ -245,7 +245,7 @@ func TracepointRandomSamples(ctx *ruraq.Tracepoint) {
 }
 
 func TracepointRandomZeroRejected(ctx *ruraq.Tracepoint) {
-	_ = rand.IntN(0)
+	HelperOutputs[0] = uint64(rand.IntN(0))
 }
 
 func TracepointTaskTime(_ *ruraq.RawTracepoint) {
@@ -267,7 +267,7 @@ func TracepointHashTime(ctx *ruraq.Tracepoint) {
 	pid := uint32(os.Getpid())
 	if started, ok := HashStartTimes[pid]; ok {
 		delete(HashStartTimes, pid)
-		_ = time.Since(started)
+		HelperOutputs[0] = uint64(time.Since(started))
 		return
 	}
 	HashStartTimes[pid] = time.Now()
@@ -287,7 +287,9 @@ func TracepointProbeReadHelpers(ctx *ruraq.Tracepoint) {
 }
 
 func TracepointProbeReadBoolRejected(ctx *ruraq.Tracepoint) {
-	_, _ = ruraq.ProbeReadKernel[bool](0)
+	if v, err := ruraq.ProbeReadKernel[bool](0); err == nil && v {
+		HelperOutputs[0] = 1
+	}
 }
 
 func TracepointCommName(_ *ruraq.Tracepoint) {
@@ -299,7 +301,9 @@ func TracepointCommName(_ *ruraq.Tracepoint) {
 	if i := bytes.IndexByte(name, 0); i >= 0 && i <= len(name) {
 		name = name[:i]
 	}
-	_ = int32(len(name) + len(unix.ByteSliceToString(c[:])) + bytes.IndexByte(name, 'a') + bytes.LastIndexByte(name, 'z'))
+	if len(name)+len(unix.ByteSliceToString(c[:]))+bytes.IndexByte(name, 'a')+bytes.LastIndexByte(name, 'z') == 0 {
+		return
+	}
 }
 
 var structOpsValues = [2]uint32{0x6b736f70, 0}
@@ -317,5 +321,105 @@ func TraceTAITimeAndVprintk(ctx *ruraq.XDP) ruraq.Verdict {
 	tai := ruraq.TAITime()
 	println("tai", uint64(tai), uint32(1), uint32(2), uint32(3), uint32(4))
 	binary.LittleEndian.PutUint64(pkt[0:8], uint64(tai))
+	return ruraq.Pass
+}
+
+//ruraq:section fentry/bpf_fentry_test1
+func TracingFuncArgCount(ctx *ruraq.Tracing) {
+	HelperOutputs[0] = uint64(ctx.FuncArgCount())
+}
+
+//ruraq:section raw_tp/sys_enter
+func RawTracepointCookieRead(ctx *ruraq.RawTracepoint) {
+	HelperOutputs[0] = ctx.Cookie()
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionHook(ctx *ruraq.Probe) {
+	HelperOutputs[0] = ctx.Cookie()
+}
+
+//ruraq:section uprobe.session/libc.so.6:malloc
+func UprobeSessionHook(ctx *ruraq.Probe) {
+	HelperOutputs[0] = ctx.Cookie()
+}
+
+//ruraq:section uprobe.multi.s/libc.so.6:malloc
+func UprobeMultiSleepableHook(ctx *ruraq.Probe) {
+	HelperOutputs[0] = ctx.Cookie()
+}
+
+//ruraq:section uretprobe.multi.s/libc.so.6:malloc
+func UretprobeMultiSleepableHook(ctx *ruraq.RetProbe) {
+	HelperOutputs[0] = ctx.ReturnValue()
+}
+
+//ruraq:section fsession/bpf_fentry_test1
+func FsessionHook(a int32) int32 {
+	HelperOutputs[0] = uint64(a)
+	return 0
+}
+
+//ruraq:section fentry.multi/bpf_fentry_test1
+func FentryMultiHook(ctx *ruraq.Tracing) int32 {
+	HelperOutputs[0] = uint64(ctx.FuncArgCount())
+	return 0
+}
+
+//ruraq:section fexit.multi/bpf_fentry_test1
+func FexitMultiHook(ctx *ruraq.Tracing) int32 {
+	HelperOutputs[0] = uint64(ctx.FuncArgCount())
+	return 0
+}
+
+//ruraq:section fsession.multi/bpf_fentry_test1
+func FsessionMultiHook(ctx *ruraq.Tracing) int32 {
+	HelperOutputs[0] = uint64(ctx.FuncArgCount())
+	return 0
+}
+
+//ruraq:section tracepoint.s/sched/sched_switch
+func TracepointSleepableHook(ctx *ruraq.Tracepoint) {
+	HelperOutputs[0] = ctx.Cookie()
+}
+
+//ruraq:section raw_tp.s/sys_enter
+func RawTracepointSleepableHook(ctx *ruraq.RawTracepoint) {
+	HelperOutputs[0] = ctx.Arg(0)
+}
+
+//ruraq:section fexit/bpf_fentry_test1
+func TracingFuncArgAndRet(ctx *ruraq.Tracing) {
+	if arg, err := ctx.FuncArg(0); err == nil {
+		HelperOutputs[0] = arg
+	}
+	if ret, err := ctx.FuncRet(); err == nil {
+		HelperOutputs[1] = ret
+	}
+}
+
+//ruraq:section raw_tp/sys_enter
+func RawTracepointFuncArg(ctx *ruraq.RawTracepoint) {
+	if arg, err := ctx.FuncArg(1); err == nil && arg == uint64(unix.SYS_GETPID) {
+		HelperOutputs[0] = arg
+		HelperOutputs[1] = 1
+	}
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionState(ctx *ruraq.Probe) {
+	cookie := ctx.SessionCookie()
+	if cookie == nil {
+		return
+	}
+	if ctx.IsReturn() {
+		HelperOutputs[0] = *cookie
+		return
+	}
+	*cookie = ctx.Cookie()
+}
+
+func TracingBPFStream(ctx *ruraq.XDP) ruraq.Verdict {
+	println("ruraq stream message")
 	return ruraq.Pass
 }

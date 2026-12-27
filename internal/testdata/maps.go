@@ -54,7 +54,7 @@ func HashLookup(ctx *ruraq.XDP) ruraq.Verdict {
 }
 
 func UncheckedLookup(ctx *ruraq.Tracepoint) {
-	_ = int32(*Unchecked[uint32(os.Getpid())])
+	HelperOutputs[0] = uint64(*Unchecked[uint32(os.Getpid())])
 }
 
 func DynamicMapLookup(ctx *ruraq.Tracepoint) {
@@ -62,7 +62,7 @@ func DynamicMapLookup(ctx *ruraq.Tracepoint) {
 	if !ok {
 		return
 	}
-	_ = int32(value)
+	HelperOutputs[0] = uint64(value)
 }
 
 func StringKeyLookup(ctx *ruraq.Tracepoint) {
@@ -70,7 +70,7 @@ func StringKeyLookup(ctx *ruraq.Tracepoint) {
 	if !ok {
 		return
 	}
-	_ = int32(value)
+	HelperOutputs[0] = uint64(value)
 }
 
 type TraceEvent struct {
@@ -327,7 +327,7 @@ func XDPDevMapBadFallback(x *ruraq.XDP) ruraq.Verdict {
 }
 
 func DevMapWrongContext(tp *ruraq.Tracepoint) {
-	_ = CPUs.Redirect(0, ruraq.Pass)
+	HelperOutputs[0] = uint64(CPUs.Redirect(0, ruraq.Pass))
 }
 
 func QueueOps(x *ruraq.XDP) ruraq.Verdict {
@@ -394,7 +394,7 @@ func PerfEventOutputOp(tp *ruraq.Tracepoint) {
 func StackTraceCaptureOp(tp *ruraq.Tracepoint) {
 	var pcs [8]uintptr
 	n := runtime.Callers(0, pcs[:])
-	_ = int32(n)
+	HelperOutputs[0] = uint64(n)
 }
 
 func RingSend(ctx *ruraq.XDP) ruraq.Verdict {
@@ -433,7 +433,9 @@ func QueueBlockingSend(ctx *ruraq.XDP) ruraq.Verdict {
 }
 
 func QueueBlockingReceive(ctx *ruraq.XDP) ruraq.Verdict {
-	_ = <-WorkQueue
+	if <-WorkQueue == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -500,7 +502,9 @@ func nestedHashHandle() map[uint32]uint64 {
 }
 
 func NestedHashHandleEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
-	_ = nestedHashHandle()
+	if nestedHashHandle() == nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -519,7 +523,7 @@ func TaskStorageOp(_ *ruraq.Tracepoint) {
 
 func TaskStorageUntrusted(ctx *ruraq.Tracepoint) {
 	var fake *ruraq.Task
-	_ = TaskData[fake]
+	HelperOutputs[0] = TaskData[fake]
 }
 
 func TaskStorageCapacityRejected(_ *ruraq.Tracepoint) {
@@ -674,12 +678,16 @@ func SpinLockTaskStorage(_ *ruraq.Tracepoint) {
 }
 
 func SpinLockBadByValue(xdp *ruraq.XDP) ruraq.Verdict {
-	_ = SpinByValue[1]
+	if SpinByValue[1].Packets == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
 func SpinLockBadPerCPU(xdp *ruraq.XDP) ruraq.Verdict {
-	_ = SpinPerCPU[1]
+	if SpinPerCPU[1].Packets == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -692,7 +700,9 @@ func SpinLockBadTwoFields(xdp *ruraq.XDP) ruraq.Verdict {
 }
 
 func SpinLockBadLRU(xdp *ruraq.XDP) ruraq.Verdict {
-	_, _ = SpinLRU[1]
+	if _, ok := SpinLRU[1]; !ok {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -745,7 +755,9 @@ func spinHashValuePointer() *SpinStats {
 }
 
 func SpinLockHashPointerReturn(xdp *ruraq.XDP) ruraq.Verdict {
-	_ = spinHashValuePointer()
+	if spinHashValuePointer() == nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -754,7 +766,9 @@ func spinArrayValuePointer() *SpinStats {
 }
 
 func SpinLockArrayPointerReturn(xdp *ruraq.XDP) ruraq.Verdict {
-	_ = spinArrayValuePointer()
+	if spinArrayValuePointer() == nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -772,18 +786,24 @@ func PacketViewsGuarded(p *ruraq.XDP) ruraq.Verdict {
 
 func PacketViewsIndex(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
-	_ = pkt[0]
+	if pkt[0] == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
 func PacketViewsAppend(p *ruraq.XDP) ruraq.Verdict {
 	pkt := p.Bytes()
-	_ = append(pkt, 1)
+	if len(append(pkt, 1)) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
 func PacketViewsEscape(p *ruraq.XDP) ruraq.Verdict {
-	_ = retainPacketView(p.Bytes())
+	if len(retainPacketView(p.Bytes())) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -798,7 +818,9 @@ func PacketViewsStale(p *ruraq.XDP) ruraq.Verdict {
 	if err := p.AdjustTail(1); err != nil {
 		return ruraq.Drop
 	}
-	_ = sub[0]
+	if sub[0] == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -809,7 +831,9 @@ func PacketViewsStaleBranch(p *ruraq.XDP) ruraq.Verdict {
 			return ruraq.Drop
 		}
 	}
-	_ = len(pkt)
+	if len(pkt) == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -974,7 +998,7 @@ func NativeMapRejectReassign(_ *ruraq.Tracepoint) {
 }
 
 func NativeMapRejectLength(_ *ruraq.Tracepoint) {
-	_ = len(nativeResourceA)
+	HelperOutputs[0] = uint64(len(nativeResourceA))
 }
 
 func NativeMapRejectRange(_ *ruraq.Tracepoint) {
@@ -1035,12 +1059,16 @@ func NativePointerMapCrossMapStoreRejected(_ *ruraq.XDP) ruraq.Verdict {
 }
 
 func StackBadIndex(_ *ruraq.XDP) ruraq.Verdict {
-	_ = nativeStackBad[0]
+	if nativeStackBad[0] == 0 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
 func LPMDirectLookupRejected(_ *ruraq.XDP) ruraq.Verdict {
-	_, _ = nativeRoutesBad[netip.MustParsePrefix("10.0.0.0/8")]
+	if _, ok := nativeRoutesBad[netip.MustParsePrefix("10.0.0.0/8")]; !ok {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 
@@ -1051,7 +1079,7 @@ func BloomDeleteRejected(_ *ruraq.XDP) ruraq.Verdict {
 
 func CallersNonZeroSkipRejected(_ *ruraq.Tracepoint) {
 	var pcs [4]uintptr
-	_ = runtime.Callers(1, pcs[:])
+	HelperOutputs[0] = uint64(runtime.Callers(1, pcs[:]))
 }
 
 var UserCommands = make(<-chan uint32, 1024)
@@ -1122,5 +1150,83 @@ func CurrentCgroupIDRead(ctx *ruraq.XDP) ruraq.Verdict {
 		return ruraq.Drop
 	}
 	binary.LittleEndian.PutUint64(pkt[0:8], ruraq.CurrentCgroupID())
+	return ruraq.Pass
+}
+
+//ruraq:map exclusive
+var exclusiveHash = make(map[uint32]uint64, 16)
+
+func MapExclusiveFlag(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[0:4])
+	val := binary.LittleEndian.Uint64(pkt[4:12])
+	exclusiveHash[key] = val
+	binary.LittleEndian.PutUint64(pkt[4:12], exclusiveHash[key])
+	return ruraq.Pass
+}
+
+//ruraq:map overwrite
+var overwriteRing = make(chan uint64, 4096)
+
+func MapOverwriteFlag(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	select {
+	case overwriteRing <- binary.LittleEndian.Uint64(pkt[0:8]):
+	default:
+	}
+	return ruraq.Pass
+}
+
+//ruraq:map rhash
+var resizableHash = make(map[uint32]uint64, 16)
+
+func MapResizableHash(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[0:4])
+	val := binary.LittleEndian.Uint64(pkt[4:12])
+	resizableHash[key] = val
+	binary.LittleEndian.PutUint64(pkt[4:12], resizableHash[key])
+	return ruraq.Pass
+}
+
+var cgrpCounts = make(map[*ruraq.Cgroup]uint64)
+
+//ruraq:section tp_btf/cgroup_mkdir
+func MapCgroupStorage(cg *ruraq.Cgroup) {
+	if cg == nil {
+		return
+	}
+	cgrpCounts[cg]++
+}
+
+type PercpuKptrCell struct {
+	Count uint64
+	Tag   uint64
+}
+
+//ruraq:map percpu
+var percpuKptrs = make(map[uint32]PercpuKptrCell, 8)
+
+func PerCPUKptrMap(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[0:4])
+	tag := binary.LittleEndian.Uint64(pkt[4:12])
+	cell := percpuKptrs[key]
+	cell.Count++
+	cell.Tag = tag
+	percpuKptrs[key] = cell
+	binary.LittleEndian.PutUint64(pkt[4:12], cell.Count+cell.Tag)
 	return ruraq.Pass
 }
