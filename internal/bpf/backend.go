@@ -3625,10 +3625,12 @@ func (b *backend) lower() (asm.Instructions, error) {
 	}
 	if nilCaptureLabel != "" {
 		b.mark(nilCaptureLabel)
+		b.emitAutoReleaseAll()
 		b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 	}
 	if b.scratchNilLabel != "" {
 		b.mark(b.scratchNilLabel)
+		b.emitAutoReleaseAll()
 		b.emit(asm.Mov.Imm(currentBPF.Subprogram.ResultRegister, 0), asm.Return())
 	}
 	if len(b.pendingSymbols) != 0 {
@@ -6642,6 +6644,7 @@ func (b *backend) emitRuntimeTrap() {
 	if b.currentBlock != nil && len(b.activeIterSlots) > 0 {
 		b.emitDestroyIterScopesLIFO(b.activeIterScopesAt(b.currentBlock))
 	}
+	b.emitAutoReleaseAll()
 	if b.target != nil && b.target.HasBPFThrow && len(b.recoveryFunctionsIR()) == 0 && b.entry {
 		b.emit(asm.Mov.Imm(asm.R1, 0), kfuncCall("bpf_throw"))
 	}

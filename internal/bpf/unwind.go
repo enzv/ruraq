@@ -1562,10 +1562,17 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 	case op.InputNil:
 		b.emit(asm.Mov.Imm(asm.R2, 0))
 	case op.AcquireKfunc != "":
+		acqZero := b.valueLabelIR(call.ID, "kptr_acq_zero")
+		acqReady := b.valueLabelIR(call.ID, "kptr_acq_ready")
 		b.emit(
 			asm.LoadMem(asm.R2, asm.R10, b.ksockScratch+8, asm.DWord),
 			asm.StoreImm(asm.R10, b.ksockScratch+8, 0, asm.DWord),
+			asm.JEq.Imm(asm.R2, 0, acqZero),
+			asm.Ja.Label(acqReady),
 		)
+		b.mark(acqZero)
+		b.emit(asm.Mov.Imm(asm.R2, 0))
+		b.mark(acqReady)
 	default:
 		if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
 			return err

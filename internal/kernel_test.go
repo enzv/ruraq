@@ -13033,23 +13033,25 @@ func TestObjectsGraphAndRefcount(t *testing.T) {
 	target := isa.TargetForBTF(hostBTF)
 
 	for _, tc := range []struct {
-		name          string
-		entry         string
-		supported     bool
-		requiredKfunc string
+		name           string
+		entry          string
+		supported      bool
+		requiredKfuncs []string
 	}{
-		{name: "Cpumask", entry: "ObjectsCpumaskOps", supported: target.HasDynptrSlice, requiredKfunc: "bpf_cpumask_create"},
-		{name: "Rbtree", entry: "ObjectsRbtreeOps", supported: target.HasDynptrSlice, requiredKfunc: "bpf_rbtree_add_impl"},
-		{name: "IntrusiveList", entry: "ObjectsIntrusiveListOps", supported: target.HasDynptrSlice, requiredKfunc: "bpf_list_push_front_impl"},
-		{name: "RefcountAcquire", entry: "ObjectsRefcountAcquire", supported: target.HasSessionProbe, requiredKfunc: "bpf_refcount_acquire_impl"},
+		{name: "Cpumask", entry: "ObjectsCpumaskOps", supported: target.HasDynptrSlice, requiredKfuncs: []string{"bpf_cpumask_create"}},
+		{name: "Rbtree", entry: "ObjectsRbtreeOps", supported: target.HasDynptrSlice, requiredKfuncs: []string{"bpf_rbtree_add_impl"}},
+		{name: "IntrusiveList", entry: "ObjectsIntrusiveListOps", supported: target.HasDynptrSlice, requiredKfuncs: []string{"bpf_list_push_front_impl"}},
+		{name: "RefcountAcquire", entry: "ObjectsRefcountAcquire", supported: target.HasSessionProbe, requiredKfuncs: []string{"bpf_task_from_vpid", "bpf_cgroup_from_id", "bpf_task_under_cgroup"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.supported {
 				testenv.SkipUnavailable(t, "target kernel lacks capability for %s", tc.name)
 			}
-			var kf *btf.Func
-			if err := hostBTF.TypeByName(tc.requiredKfunc, &kf); err != nil {
-				testenv.SkipUnavailable(t, "host BTF lacks %s: %v", tc.requiredKfunc, err)
+			for _, kfunc := range tc.requiredKfuncs {
+				var kf *btf.Func
+				if err := hostBTF.TypeByName(kfunc, &kf); err != nil {
+					testenv.SkipUnavailable(t, "host BTF lacks %s: %v", kfunc, err)
+				}
 			}
 			elfBytes, err := testCompileObject("testdata/objects.go", tc.entry, ebpf.Syscall, &internal.Options{
 				License:   "GPL",
