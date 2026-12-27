@@ -738,3 +738,39 @@ func TestCPUv4InstructionsAndVM(t *testing.T) {
 		t.Fatalf("InterpretObject(CPUv4Ops) = %#x, want %#x", got, want)
 	}
 }
+
+func TestModernTargetAndMayGotoVM(t *testing.T) {
+	t.Parallel()
+
+	spec := buildBTFSpec(t,
+		btfVoidFunc("bpf_throw"),
+		btfVoidFunc("bpf_session_is_return"),
+	)
+	tgt := TargetForBTF(spec)
+	if !tgt.HasGlobalArgTags || !tgt.HasMayGoto || !tgt.HasBPFThrow || !tgt.HasFastcall || !tgt.HasPercpuKptr || !tgt.HasSessionProbe || !tgt.HasUniversalPidTgid {
+		t.Fatalf("TargetForBTF(bpf_throw+session) = %+v, want all modern capabilities enabled", tgt)
+	}
+
+	// Verify and execute a dynamic loop bounded by may_goto (BPF_JMP | BPF_JCOND).
+	insns := asm.Instructions{
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Instruction{
+			OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.JCOND),
+			Offset: -1,
+		}.WithSymbol("loop").WithReference("done"),
+		asm.Add.Imm(asm.R0, 1),
+		asm.Ja.Label("loop"),
+		asm.Return().WithSymbol("done"),
+	}
+	if err := VerifyEmitted(insns, 0); err != nil {
+		t.Fatalf("VerifyEmitted(may_goto) failed: %v", err)
+	}
+	obj := buildMinimalBPFELF(t, "MayGotoLoop", insns)
+	got, err := InterpretObject(obj, "MayGotoLoop", &VMContext{MaxSteps: 5000})
+	if err != nil {
+		t.Fatalf("InterpretObject(MayGotoLoop): %v", err)
+	}
+	if got != 1024 {
+		t.Fatalf("InterpretObject(MayGotoLoop) = %d, want 1024", got)
+	}
+}

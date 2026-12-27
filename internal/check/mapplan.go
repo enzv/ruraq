@@ -20,6 +20,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 
 	"ruraq.dev/internal/diag"
+	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -4315,6 +4316,22 @@ func TaskIdentityAdmittedInContract(contract Contract) bool {
 	default:
 		return true
 	}
+}
+
+// TaskIdentityAdmittedForTarget reports whether os.Getpid/unix.Gettid are
+// admitted for contract under target. Targets with HasUniversalPidTgid admit
+// task identity helpers in every program type.
+func TaskIdentityAdmittedForTarget(contract Contract, target *isa.Target) bool {
+	if target != nil && target.HasUniversalPidTgid {
+		return true
+	}
+	return TaskIdentityAdmittedInContract(contract)
+}
+
+// IsNullableBTFParamName reports whether a kernel BTF parameter name carries
+// the __nullable suffix requiring a nil guard before dereference.
+func IsNullableBTFParamName(name string) bool {
+	return strings.HasSuffix(name, "__nullable")
 }
 
 func taskIdentityAdmittedInContract(contract Contract) bool {

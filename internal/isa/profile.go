@@ -166,6 +166,8 @@ var (
 				asm.FnCgrpStorageGet,
 				asm.FnCgrpStorageDelete,
 				asm.FnGetCurrentCgroupId,
+				asm.FnPerCpuPtr,
+				asm.FnThisCpuPtr,
 				asm.FnMapLookupElem,
 				asm.FnMapUpdateElem,
 				asm.FnMapDeleteElem,
@@ -261,6 +263,13 @@ type Target struct {
 	HasDynptrSlice       bool
 	HasSleepableSpinLock bool
 	HasMapElemCount      bool
+	HasGlobalArgTags     bool
+	HasMayGoto           bool
+	HasBPFThrow          bool
+	HasFastcall          bool
+	HasPercpuKptr        bool
+	HasSessionProbe      bool
+	HasUniversalPidTgid  bool
 	HasRegPairRet16      bool
 	HasArenaTags         bool
 	HasKsockWQAndSendto  bool
@@ -483,11 +492,17 @@ func TargetForBTF(spec *btf.Spec) Target {
 	t.HasKfuncMod = hasName("btf_kfunc_id_set") || t.HasUserRingBuf || t.HasIterNum
 	t.HasDynptrSlice = hasName("bpf_dynptr_slice")
 	t.HasMapElemCount = hasName("bpf_map_sum_elem_count")
+	t.HasBPFThrow = hasName("bpf_throw")
+	t.HasSessionProbe = hasName("bpf_session_is_return") || hasName("bpf_session_cookie")
 	t.HasKsockWQAndSendto = hasName("bpf_ksock_sendto")
 	t.HasArenaTags = hasName("bpf_arena_alloc_pages") && hasArenaTag(spec)
-	hasCPUv4 := t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
+	hasModern612 := t.HasBPFThrow || t.HasSessionProbe ||
+		hasName("bpf_iter_bits_new") || hasName("bpf_preempt_disable") ||
+		hasName("bpf_crypto_ctx_create") || hasName("bpf_xdp_flow_lookup") ||
+		hasName("bpf_global_arg_tags") || t.HasKsockWQAndSendto
+	hasCPUv4 := hasModern612 || t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
 		hasName("bpf_cpumask_create") || hasName("bpf_rbtree_add_impl") ||
-		hasName("bpf_cpuv4") || t.HasKsockWQAndSendto
+		hasName("bpf_cpuv4")
 	if hasCPUv4 {
 		t.HasMOVSX = true
 		t.HasMEMSX = true
@@ -495,6 +510,25 @@ func TargetForBTF(spec *btf.Spec) Target {
 		t.HasSDIV = true
 		t.HasGOTOL = true
 		t.HasSleepableSpinLock = true
+	}
+	if hasModern612 {
+		t.HasGlobalArgTags = true
+		t.HasMayGoto = true
+		t.HasFastcall = true
+		t.HasPercpuKptr = true
+		t.HasUniversalPidTgid = true
+	}
+	if hasName("bpf_may_goto") {
+		t.HasMayGoto = true
+	}
+	if hasName("bpf_fastcall") {
+		t.HasFastcall = true
+	}
+	if hasName("bpf_percpu_kptr") {
+		t.HasPercpuKptr = true
+	}
+	if hasName("bpf_universal_pid_tgid") {
+		t.HasUniversalPidTgid = true
 	}
 	if hasName("bpf_movsx") {
 		t.HasMOVSX = true
@@ -593,6 +627,8 @@ func (f InstructionForms) Validate(i asm.Instruction) error {
 		case slices.Contains(f.JumpOperations, jumpOp):
 			ok = true
 		case (cls == asm.JumpClass || cls == asm.Jump32Class) && jumpOp == asm.Ja:
+			ok = true
+		case cls == asm.JumpClass && jumpOp == asm.JCOND:
 			ok = true
 		case cls == asm.JumpClass && jumpOp == asm.Exit:
 			ok = f.Exit
@@ -693,6 +729,8 @@ func (f InstructionForms) Effect(i asm.Instruction) InsnEffect {
 			eff.ClobbersCallerSaved = true
 		case asm.Ja:
 			eff.IsJump = true
+		case asm.JCOND:
+			eff.IsBranch = true
 		default:
 			eff.IsBranch = true
 			eff.ReadsDst = true
@@ -1954,6 +1992,7 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 }
 
 func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl map[string]int, rawPos []int, rawIdx map[int]int, lim int) error {
+	var mayGotoCount map[int]int
 	for pc, r := startPC, &e.state.Regs; pc >= 0 && pc < len(ins); {
 		if e.state.Steps++; e.state.Steps > lim {
 			return errVMFault
@@ -2179,7 +2218,17 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 				} else if idx, ok := rawIdx[rawPos[pc]+int(in.Width())+off]; ok {
 					t = idx
 				}
-				if j == asm.Ja || evalJump(j, cls == asm.Jump32Class, r[in.Dst], sv) {
+				if j == asm.JCOND {
+					if mayGotoCount == nil {
+						mayGotoCount = make(map[int]int)
+					}
+					mayGotoCount[pc]++
+					if mayGotoCount[pc] > 1024 {
+						pc = t
+					} else {
+						pc++
+					}
+				} else if j == asm.Ja || evalJump(j, cls == asm.Jump32Class, r[in.Dst], sv) {
 					pc = t
 				} else {
 					pc++

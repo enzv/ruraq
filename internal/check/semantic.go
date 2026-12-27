@@ -250,7 +250,12 @@ func validateSyncMutexFlowIR(function *FunctionIR, blocks []*BlockIR, resources 
 						continue
 					}
 					if state.locked {
-						return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("calls are not allowed while a BPF spin lock is held"))
+						isStaticSubprog := instruction.Call != nil && !instruction.Call.IsInvoke &&
+							instruction.Call.StaticCallee != nil && instruction.Call.StaticExt == nil &&
+							instruction.Call.Builtin == ""
+						if !(isStaticSubprog && target != nil && target.HasMayGoto) {
+							return wrapSemanticError(fset, instruction.Position, rejectProof, FormatError("calls are not allowed while a BPF spin lock is held"))
+						}
 					}
 				case IROpDefer:
 					operation, isMutex := syncMutexOperationIR(instruction.Call)
@@ -2687,7 +2692,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 	}
 	if call.StaticResolution.Contract == exactContractTaskIdentity {
 		if helperContract, ok := resolveTaskIdentityCallIR(call.StaticExt); ok {
-			if !taskIdentityAdmittedInContract(contract) {
+			if !TaskIdentityAdmittedForTarget(contract, isaTarget) {
 				return semanticError(fset, instruction.Position, rejectTarget,
 					fmt.Sprintf("%s requires a task context and is not supported in %s hooks", helperContract.name, contract.Name))
 			}

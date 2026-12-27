@@ -92,6 +92,15 @@ func (s *SockAddr) SetAddrPort(addr netip.AddrPort) error {
 	return nil
 }
 
+// SetUnixPath replaces the AF_UNIX sockaddr_un.sun_path in a cgroup UNIX
+// socket address hook via bpf_sock_addr_set_sun_path.
+func (*SockAddr) SetUnixPath(path string) error {
+	if path == "" || len(path) > 108 {
+		return syscall.EINVAL
+	}
+	return nil
+}
+
 // SockOpt identifies a cgroup socket-option event. The ELF section selects
 // getsockopt or setsockopt.
 type SockOpt struct {

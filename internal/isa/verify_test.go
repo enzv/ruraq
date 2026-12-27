@@ -546,4 +546,14 @@ func TestVerifyCurrentCPUBoundsAndTrustedKfuncNonNull(t *testing.T) {
 			t.Fatalf("VerifyEmitted(rbtree ref after spin_unlock) = %v, want uninitialized register error", err)
 		}
 	})
+
+	t.Run("sign-extending load of packet pointer field rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.LoadMemSX(asm.R0, asm.R1, 0, asm.Word),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 0); err == nil || !strings.Contains(err.Error(), "sign-extending load of packet pointer") {
+			t.Fatalf("VerifyEmitted(LoadMemSX on ctx data) = %v, want packet pointer sign-ext error", err)
+		}
+	})
 }

@@ -18932,6 +18932,8 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"CurrentTask":                true,
 		"CurrentCgroupID":            true,
 		"CgroupFromID":               true,
+		"Tasks":                      true,
+		"Bits":                       true,
 		"AttachCookie":               true,
 		"TracedFuncIP":               true,
 		"FieldExists":                true,
@@ -18942,8 +18944,12 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*Tracing).FuncRet":         true,
 		"(*Task).ReadUser":           true,
 		"(*Task).UnderCgroup":        true,
+		"(*Task).Threads":            true,
+		"(*Task).VMAs":               true,
 		"(*Cgroup).Acquire":          true,
 		"(*Cgroup).Close":            true,
+		"(*Cgroup).Tasks":            true,
+		"(*Cgroup).Descendants":      true,
 		"ProbeReadKernel":            true,
 		"ProbeReadUser":              true,
 		"(*Task).Acquire":            true,
@@ -18956,10 +18962,13 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(CPUMap).Redirect":          true,
 		"(XSKMap).Redirect":          true,
 		"(*RawTracepoint).Arg":       true,
+		"(*RawTracepoint).Cookie":    true,
 		"(*Tracepoint).Cookie":       true,
 		"(*Probe).Registers":         true,
 		"(*Probe).Cookie":            true,
 		"(*Probe).FuncIP":            true,
+		"(*Probe).IsReturn":          true,
+		"(*Probe).SessionCookie":     true,
 		"(*RetProbe).ReturnValue":    true,
 		"(*PerfEvent).SamplePeriod":  true,
 		"(*PerfEvent).Cookie":        true,
@@ -20265,5 +20274,19 @@ func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 		if c.ProgType != ebpf.Kprobe || c.AttachType != ebpf.AttachTraceUprobeMulti || c.Flags&mir.ContractSleepable == 0 {
 			t.Fatalf("LookupContractBySection(%q) = %+v, want Kprobe + AttachTraceUprobeMulti + ContractSleepable", sec, c)
 		}
+	}
+
+	// kprobe.session contract uses AttachTraceKprobeSession.
+	sess, ok := mir.LookupContractBySection("kprobe.session/do_sys_openat2")
+	if !ok {
+		t.Fatal("LookupContractBySection(kprobe.session/do_sys_openat2) not found")
+	}
+	if sess.ProgType != ebpf.Kprobe || sess.AttachType != ebpf.AttachTraceKprobeSession {
+		t.Fatalf("LookupContractBySection(kprobe.session) = %+v, want Kprobe + AttachTraceKprobeSession", sess)
+	}
+
+	// IsNullableBTFParamName detects __nullable suffix on tp_btf parameters.
+	if !check.IsNullableBTFParamName("skb__nullable") || check.IsNullableBTFParamName("skb") {
+		t.Fatal("IsNullableBTFParamName mismatch")
 	}
 }

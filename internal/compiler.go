@@ -477,6 +477,18 @@ func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *chec
 			},
 		})
 	}
+	if slices.Contains(kfuncs, "bpf_throw") {
+		types = append(types, &btf.Func{
+			Name:    "bpf_throw",
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Void{},
+				Params: []btf.FuncParam{
+					{Name: "cookie", Type: &btf.Int{Name: "u64", Size: 8}},
+				},
+			},
+		})
+	}
 	if dynamicObjects != nil {
 		types = append(types, check.DynamicObjectKfuncBTFTypes()...)
 		if dynamicObjects.HasTaskOwnership {
@@ -2316,7 +2328,7 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.target = targetIdentity{kind: targetKprobe, runtimeBound: true}
-		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "uprobe.multi.s", "uretprobe.multi.s", "usdt.s":
+		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "uprobe.multi.s", "uretprobe.multi.s", "kprobe.session", "usdt.s":
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.explicitSection = true

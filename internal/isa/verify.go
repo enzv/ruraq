@@ -1148,6 +1148,11 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 				return diag.Errorf("pre-emit: insn %d (%v) misaligned context load off %d size %d", pc, inst, off, sz)
 			}
 		}
+		if src.Class == PtrCtx && op.Mode() == asm.MemSXMode && sz == 4 && src.Flags&FlagOffsetKnown != 0 {
+			if off := src.Off + int32(inst.Offset); off <= 8 {
+				return diag.Errorf("pre-emit: insn %d (%v) sign-extending load of packet pointer field at ctx offset %d is disallowed", pc, inst, off)
+			}
+		}
 		if sz == 8 {
 			v := ValPtr(PtrUnknown, 0, 0, 0)
 			v.Align = 1
@@ -1200,6 +1205,9 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 		return nil
 
 	case asm.JumpClass, asm.Jump32Class:
+		if op.JumpOp() == asm.JCOND {
+			return nil
+		}
 		if eff.IsCall {
 			if inst.IsKfuncCall() {
 				ref := inst.Reference()

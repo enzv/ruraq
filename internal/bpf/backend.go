@@ -6325,9 +6325,21 @@ func isStdlibPkgPath(pkgPath string) bool {
 	return true
 }
 
+// MayGoto emits a BPF_JMP | BPF_JCOND instruction that branches to exitLabel
+// when the kernel's dynamic loop budget is exhausted.
+func MayGoto(exitLabel string) asm.Instruction {
+	return asm.Instruction{
+		OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.JCOND),
+		Offset: -1,
+	}.WithReference(exitLabel)
+}
+
 func (b *backend) emitRuntimeTrap() {
 	if b.currentBlock != nil && len(b.activeIterSlots) > 0 {
 		b.emitDestroyIterScopesLIFO(b.activeIterScopesAt(b.currentBlock))
+	}
+	if b.target != nil && b.target.HasBPFThrow && len(b.recoveryFunctionsIR()) == 0 && b.entry {
+		b.emit(asm.Mov.Imm(asm.R1, 0), kfuncCall("bpf_throw"))
 	}
 	resultReg := currentBPF.Entry.ResultRegister
 	if !b.entry {

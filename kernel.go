@@ -5,6 +5,7 @@ package ruraq
 
 import (
 	"io"
+	"iter"
 
 	"golang.org/x/sys/unix"
 )
@@ -81,10 +82,50 @@ func (t *Task) UnderCgroup(cg *Cgroup) bool {
 	panic(errIntrinsic)
 }
 
+// KernelVMA is an opaque handle to Linux struct vm_area_struct yielded by
+// [Task.VMAs].
+type KernelVMA struct{ _ opaque[KernelVMA] }
+
+// Threads iterates over all threads belonging to task t via bpf_iter_task.
+// It panics when called as an ordinary Go method.
+func (t *Task) Threads() iter.Seq[*Task] {
+	panic(errIntrinsic)
+}
+
+// Tasks iterates over all tasks in the system via bpf_iter_task.
+// It panics when called as an ordinary Go function.
+func Tasks() iter.Seq[*Task] {
+	panic(errIntrinsic)
+}
+
+// VMAs iterates over the virtual memory areas of task t via bpf_iter_task_vma.
+// It panics when called as an ordinary Go method.
+func (t *Task) VMAs() iter.Seq[*KernelVMA] {
+	panic(errIntrinsic)
+}
+
 // Cgroup is an opaque handle to Linux struct cgroup. References returned by
 // [CgroupFromID] or [Cgroup.Acquire] must be released with [Cgroup.Close] when
 // non-nil.
 type Cgroup struct{ _ opaque[Cgroup] }
+
+// Tasks iterates over all tasks in cgroup c via bpf_iter_css_task.
+// It panics when called as an ordinary Go method.
+func (c *Cgroup) Tasks() iter.Seq[*Task] {
+	panic(errIntrinsic)
+}
+
+// Descendants iterates over all descendant cgroups of c via bpf_iter_css.
+// It panics when called as an ordinary Go method.
+func (c *Cgroup) Descendants() iter.Seq[*Cgroup] {
+	panic(errIntrinsic)
+}
+
+// Bits iterates over the set bit indices of words via bpf_iter_bits.
+// It panics when called as an ordinary Go function.
+func Bits(words []uint64) iter.Seq[int] {
+	panic(errIntrinsic)
+}
 
 // CgroupFromID looks up a cgroup by its 64-bit cgroup v2 ID via
 // bpf_cgroup_from_id and returns an owned reference, or nil if not found.

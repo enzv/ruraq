@@ -913,6 +913,17 @@ func buildContractSpecs() []ContractSpec {
 			},
 		},
 		{
+			ID:            105,
+			Name:          "kprobe.session",
+			SectionPrefix: "kprobe.session",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			AttachType:    eb.AttachTraceKprobeSession,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
 			ID:            76,
 			Name:          "xdp",
 			SectionPrefix: "xdp",

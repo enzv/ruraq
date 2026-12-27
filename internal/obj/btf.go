@@ -855,6 +855,53 @@ type FuncSignature struct {
 	IndirectResult  types.Type
 	Result          types.Type
 	Params          []FuncParam
+	ParamTags       [][]string
+	Tags            []string
+}
+
+// BuildGlobalSubprogArgTags derives BTF decl_tag("arg:*") hints for a global
+// subprogram's parameter list. Scalar parameters never receive arg:nonnull.
+func BuildGlobalSubprogArgTags(params []FuncParam, srcPkg string, arenaParams, nullableParams map[int]bool) [][]string {
+	var out [][]string
+	anyTag := false
+	for i, p := range params {
+		if p.Type == nil {
+			continue
+		}
+		ptr, isPtr := unGo(p.Type).Underlying().(*types.Pointer)
+		if !isPtr {
+			continue
+		}
+		var tags []string
+		if named, ok := unGo(ptr.Elem()).(*types.Named); ok && NamedContextType(named, srcPkg) {
+			tags = append(tags, "arg:ctx")
+		} else if arenaParams[i] {
+			tags = append(tags, "arg:arena")
+		} else if ep, en, ok := namedPkg(ptr.Elem()); ok && ep == srcPkg && (en == "Task" || en == "Cgroup") {
+			tags = append(tags, "arg:trusted")
+		}
+		if nullableParams[i] {
+			tags = append(tags, "arg:nullable")
+		} else if len(tags) == 0 {
+			tags = append(tags, "arg:nonnull")
+		}
+		if len(tags) > 0 {
+			if out == nil {
+				out = make([][]string, len(params))
+			}
+			out[i] = tags
+			anyTag = true
+		}
+	}
+	if !anyTag {
+		return nil
+	}
+	return out
+}
+
+// PercpuKptrType wraps s in a pointer tagged with the kernel percpu_kptr BTF type tag.
+func PercpuKptrType(s *btf.Struct) btf.Type {
+	return btfPtr(&btf.TypeTag{Type: s, Value: "percpu_kptr"})
 }
 
 func FunctionBTFMetadata(sig FuncSignature, srcPkg string, sizes types.Sizes) (*btf.Func, error) {
@@ -908,7 +955,16 @@ func FunctionBTFMetadata(sig FuncSignature, srcPkg string, sizes types.Sizes) (*
 		}
 		proto.Return = res
 	}
-	return &btf.Func{Name: sig.Name, Type: proto, Linkage: btf.GlobalFunc}, nil
+	fn := &btf.Func{Name: sig.Name, Type: proto, Linkage: btf.GlobalFunc, Tags: slices.Clone(sig.Tags)}
+	if len(sig.ParamTags) == len(proto.Params) {
+		fn.ParamTags = make([][]string, len(sig.ParamTags))
+		for i, tags := range sig.ParamTags {
+			if len(tags) > 0 {
+				fn.ParamTags[i] = slices.Clone(tags)
+			}
+		}
+	}
+	return fn, nil
 }
 
 func namedPkg(typ types.Type) (string, string, bool) {

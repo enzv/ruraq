@@ -16,6 +16,7 @@ import (
 	"go/types"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -909,5 +910,84 @@ func TestStripFlavorSuffixAndMMapable(t *testing.T) {
 	}
 	if normMaps[".bss"].Flags&bpfFMMapable != 0 {
 		t.Fatalf(".bss without vars unexpectedly set BPF_F_MMAPABLE: flags=%#x", normMaps[".bss"].Flags)
+	}
+}
+
+func TestGlobalSubprogArgTagsAndPercpuKptr(t *testing.T) {
+	pkg := types.NewPackage("ruraq.dev", "ruraq")
+	xdpObj := types.NewTypeName(0, pkg, "XDP", nil)
+	xdpNamed := types.NewNamed(xdpObj, types.NewStruct(nil, nil), nil)
+	taskObj := types.NewTypeName(0, pkg, "Task", nil)
+	taskNamed := types.NewNamed(taskObj, types.NewStruct(nil, nil), nil)
+
+	params := []FuncParam{
+		{Name: "ctx", Type: types.NewPointer(xdpNamed)},
+		{Name: "t", Type: types.NewPointer(taskNamed)},
+		{Name: "arenaPtr", Type: types.NewPointer(types.Typ[types.Uint64])},
+		{Name: "optPtr", Type: types.NewPointer(types.Typ[types.Uint32])},
+		{Name: "reqPtr", Type: types.NewPointer(types.Typ[types.Uint32])},
+		{Name: "scalar", Type: types.Typ[types.Uint64]},
+	}
+	paramTags := BuildGlobalSubprogArgTags(params, "ruraq.dev", map[int]bool{2: true}, map[int]bool{3: true})
+	if len(paramTags) != len(params) {
+		t.Fatalf("paramTags len = %d, want %d", len(paramTags), len(params))
+	}
+	wantTags := [][]string{
+		{"arg:ctx"},
+		{"arg:trusted"},
+		{"arg:arena"},
+		{"arg:nullable"},
+		{"arg:nonnull"},
+		nil,
+	}
+	for i, want := range wantTags {
+		if !slices.Equal(paramTags[i], want) {
+			t.Fatalf("paramTags[%d] = %v, want %v", i, paramTags[i], want)
+		}
+	}
+
+	fn, err := FunctionBTFMetadata(FuncSignature{
+		Name:      "global_helper",
+		Params:    params,
+		ParamTags: paramTags,
+		Tags:      []string{"bpf_fastcall"},
+		Result:    types.Typ[types.Uint32],
+	}, "ruraq.dev", types.SizesFor("gc", "amd64"))
+	if err != nil {
+		t.Fatalf("FunctionBTFMetadata: %v", err)
+	}
+	b, err := btf.NewBuilder([]btf.Type{fn}, nil)
+	if err != nil {
+		t.Fatalf("btf.NewBuilder: %v", err)
+	}
+	raw, err := b.Marshal(nil, nil)
+	if err != nil {
+		t.Fatalf("b.Marshal: %v", err)
+	}
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	var decoded *btf.Func
+	if err := spec.TypeByName("global_helper", &decoded); err != nil {
+		t.Fatalf("TypeByName(global_helper): %v", err)
+	}
+	if !slices.Equal(decoded.Tags, []string{"bpf_fastcall"}) {
+		t.Fatalf("decoded.Tags = %v, want [bpf_fastcall]", decoded.Tags)
+	}
+	for i, want := range wantTags {
+		if !slices.Equal(decoded.ParamTags[i], want) {
+			t.Fatalf("decoded.ParamTags[%d] = %v, want %v", i, decoded.ParamTags[i], want)
+		}
+	}
+
+	pk := PercpuKptrType(&btf.Struct{Name: "my_percpu"})
+	pPtr, ok := pk.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("PercpuKptrType returned %T, want *btf.Pointer", pk)
+	}
+	pTag, ok := pPtr.Target.(*btf.TypeTag)
+	if !ok || pTag.Value != "percpu_kptr" {
+		t.Fatalf("PercpuKptrType target = %#v, want TypeTag(percpu_kptr)", pPtr.Target)
 	}
 }

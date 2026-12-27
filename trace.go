@@ -54,6 +54,12 @@ func (*RawTracepoint) Arg(i int) uint64 {
 	panic(errIntrinsic)
 }
 
+// Cookie returns the user-provided attach cookie for the current raw tracepoint
+// link via bpf_get_attach_cookie. It panics when called as an ordinary Go method.
+func (*RawTracepoint) Cookie() uint64 {
+	panic(errIntrinsic)
+}
+
 // Probe is the entry context of a kernel or user probe.
 // Options.KernelBTF supplies the target register layout.
 type Probe struct{ _ opaque[Probe] }
@@ -73,6 +79,20 @@ func (*Probe) Cookie() uint64 {
 // FuncIP returns the address of the traced kernel or user function via
 // bpf_get_func_ip. It panics when called as an ordinary Go method.
 func (*Probe) FuncIP() uintptr {
+	panic(errIntrinsic)
+}
+
+// IsReturn reports whether the current kprobe.session invocation is running on
+// function return rather than function entry via bpf_session_is_return.
+// It panics when called as an ordinary Go method.
+func (*Probe) IsReturn() bool {
+	panic(errIntrinsic)
+}
+
+// SessionCookie returns a pointer to the per-session 64-bit cookie shared
+// between function entry and return in a kprobe.session program via
+// bpf_session_cookie. It panics when called as an ordinary Go method.
+func (*Probe) SessionCookie() *uint64 {
 	panic(errIntrinsic)
 }
 

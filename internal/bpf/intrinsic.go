@@ -387,7 +387,7 @@ func (b *backend) lowerKernelOperation(call *InstructionIR, operation kernelOper
 		return b.storeIntrinsicCall(call, asm.R0)
 	}
 	if operation.helper == asm.FnGetCurrentTaskBtf {
-		if !taskIdentityAdmittedInContract(b.contract) {
+		if !check.TaskIdentityAdmittedForTarget(b.contract, b.target) {
 			return FormatError("CurrentTask requires a task context and is not supported in %s hooks", b.contract.Name)
 		}
 		if b.currentTaskOnlyUsedByComm(call) {
@@ -512,7 +512,8 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 		switch function.Name {
 		case "Cookie":
 			if (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe") ||
-				isContextType(rt, packagePath, "Tracepoint") || isContextType(rt, packagePath, "PerfEvent")) &&
+				isContextType(rt, packagePath, "Tracepoint") || isContextType(rt, packagePath, "RawTracepoint") ||
+				isContextType(rt, packagePath, "PerfEvent")) &&
 				types.Identical(resultType, types.Typ[types.Uint64]) {
 				return scalarHelperContract{
 					name:        function.Name,
@@ -607,17 +608,6 @@ func resolveTaskIdentityCallIR(function *ExternalFunc) (scalarHelperContract, bo
 		return scalarHelperContract{name: "os.Getgid", helper: asm.FnGetCurrentUidGid, resultKind: types.Int, shiftRight: 32}, true
 	default:
 		return scalarHelperContract{}, false
-	}
-}
-
-func taskIdentityAdmittedInContract(contract programContract) bool {
-	switch contract.Kind {
-	case ebpf.XDP, ebpf.SchedCLS, ebpf.SchedACT, ebpf.Netfilter, ebpf.FlowDissector,
-		ebpf.SkLookup, ebpf.LircMode2, ebpf.SocketFilter, ebpf.SkSKB, ebpf.SkReuseport,
-		ebpf.SockOps, ebpf.LWTIn, ebpf.LWTOut, ebpf.LWTXmit, ebpf.LWTSeg6Local:
-		return false
-	default:
-		return true
 	}
 }
 
