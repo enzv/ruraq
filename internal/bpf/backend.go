@@ -2699,7 +2699,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				continue
 			}
 			if _, ok := kernelSeqProducerCallIR(b.irFunction, instruction.Call.Value, b.packagePath); ok {
-				scratchOff, err := b.allocateAligned(64, 8)
+				scratchOff, err := b.allocateAligned(72, 8)
 				if err != nil {
 					return nil, wrapSourceError(fset, instruction.Position, err)
 				}

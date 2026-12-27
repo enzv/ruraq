@@ -86,8 +86,10 @@ func Tasks() iter.Seq[*Task] {
 }
 
 // VMAs iterates over the virtual memory areas of task t via bpf_iter_task_vma.
-// It panics when called as an ordinary Go method.
-func (t *Task) VMAs() iter.Seq[*KernelVMA] {
+// If iterator initialization fails, the sequence yields a single terminal
+// (nil, err) pair and stops so callers can distinguish initialization errors
+// from an empty VMA list. It panics when called as an ordinary Go method.
+func (t *Task) VMAs() iter.Seq2[*KernelVMA, error] {
 	panic(errIntrinsic)
 }
 

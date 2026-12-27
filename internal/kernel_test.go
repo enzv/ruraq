@@ -12640,21 +12640,24 @@ func TestKernelIteratorsAndArena(t *testing.T) {
 		}
 	})
 
+	hasKfunc := func(name string) bool {
+		_, err := hostBTF.AnyTypeByName(name)
+		return err == nil
+	}
 	for _, tc := range []struct {
 		name      string
 		source    string
 		entry     string
 		supported bool
-		compileOK bool
 	}{
-		{name: "IterTasks", source: "testdata/control.go", entry: "ControlIterTasks", supported: target.HasSessionProbe},
-		{name: "IterTaskThreads", source: "testdata/control.go", entry: "ControlIterTaskThreads", supported: target.HasSessionProbe},
-		{name: "IterTaskVMAs", source: "testdata/control.go", entry: "ControlIterTaskVMAs", supported: target.HasSessionProbe},
-		{name: "IterCgroupTasks", source: "testdata/control.go", entry: "ControlIterCgroupTasks", supported: target.HasSessionProbe, compileOK: true},
-		{name: "IterCgroupDescendants", source: "testdata/control.go", entry: "ControlIterCgroupDescendants", supported: target.HasSessionProbe, compileOK: true},
+		{name: "IterTasks", source: "testdata/control.go", entry: "ControlIterTasks", supported: hasKfunc("bpf_iter_task_new")},
+		{name: "IterTaskThreads", source: "testdata/control.go", entry: "ControlIterTaskThreads", supported: hasKfunc("bpf_iter_task_new")},
+		{name: "IterTaskVMAs", source: "testdata/control.go", entry: "ControlIterTaskVMAs", supported: hasKfunc("bpf_iter_task_vma_new")},
+		{name: "IterCgroupTasks", source: "testdata/control.go", entry: "ControlIterCgroupTasks", supported: hasKfunc("bpf_iter_css_task_new")},
+		{name: "IterCgroupDescendants", source: "testdata/control.go", entry: "ControlIterCgroupDescendants", supported: hasKfunc("bpf_iter_css_new")},
 		{name: "IterBits", source: "testdata/control.go", entry: "ControlIterBits", supported: true},
-		{name: "IterKmemCaches", source: "testdata/control.go", entry: "ControlIterKmemCaches", supported: target.HasLoadAcqStoreRel},
-		{name: "IterDMABufs", source: "testdata/control.go", entry: "ControlIterDMABufs", supported: target.HasLoadAcqStoreRel, compileOK: true},
+		{name: "IterKmemCaches", source: "testdata/control.go", entry: "ControlIterKmemCaches", supported: hasKfunc("bpf_iter_kmem_cache_new")},
+		{name: "IterDMABufs", source: "testdata/control.go", entry: "ControlIterDMABufs", supported: hasKfunc("bpf_iter_dmabuf_new")},
 		{name: "ArenaSignedLoads", source: "testdata/memory.go", entry: "ArenaSignedLoads", supported: target.HasSignedArenaLoad},
 		{name: "ArenaAcquireRelease", source: "testdata/memory.go", entry: "ArenaAcquireRelease", supported: target.HasLoadAcqStoreRel},
 	} {
@@ -12672,9 +12675,6 @@ func TestKernelIteratorsAndArena(t *testing.T) {
 			}
 			col, err := testenv.LoadCollectionFromELF(t, tc.entry, elfBytes, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats})
 			if err != nil {
-				if errors.Is(err, ebpf.ErrNotSupported) || tc.compileOK {
-					testenv.SkipUnsupported(t, tc.name, "%s unsupported by running kernel: %v", tc.name, err)
-				}
 				t.Fatalf("load %s:\n%s", tc.entry, testenv.FormatKernelLoadError(err))
 			}
 			ret, err := col.Programs[tc.entry].Run(&ebpf.RunOptions{Context: make([]byte, 8)})

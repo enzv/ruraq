@@ -1287,11 +1287,19 @@ func ControlIterTaskVMAs(_ *ruraq.Syscall, task *ruraq.Task) error {
 		return syscall.EIO
 	}
 	IterCounts[2] = 0
-	for range task.VMAs() {
+	var initFailed bool
+	for _, err := range task.VMAs() {
+		if err != nil {
+			initFailed = true
+			break
+		}
 		IterCounts[2]++
 		if IterCounts[2] >= 4 {
 			break
 		}
+	}
+	if initFailed {
+		return syscall.EIO
 	}
 	return nil
 }

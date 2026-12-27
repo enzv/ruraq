@@ -6249,7 +6249,13 @@ func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
 		yieldSym = b.callSymbolsIR[yieldFn]
 	}
 
-	b.emit(asm.JNE.Imm(asm.R0, 0, destroyLabel))
+	isSeq2Err := ext.Name == "VMAs"
+	initErrLabel := b.valueLabelIR(call.ID, "kseq_init_err")
+	if isSeq2Err && yieldSym != "" {
+		b.emit(asm.JNE.Imm(asm.R0, 0, initErrLabel))
+	} else {
+		b.emit(asm.JNE.Imm(asm.R0, 0, destroyLabel))
+	}
 	b.mark(loopLabel)
 	b.emit(
 		asm.Mov.Reg(asm.R1, asm.R10),
@@ -6277,41 +6283,95 @@ func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
 				return true, abiErr
 			}
 		}
-		if calleeABI.Kind != FrameABI {
-			argRegs := []asm.Register{asm.R2, asm.R3, asm.R4, asm.R5}
-			for i, capID := range yieldCaptures {
-				if i >= len(argRegs) {
-					break
+		emitYieldCall := func(errImm int64, loadElem bool) error {
+			if calleeABI.Kind != FrameABI {
+				var argRegs []asm.Register
+				if isSeq2Err {
+					argRegs = []asm.Register{asm.R3, asm.R4, asm.R5}
+				} else {
+					argRegs = []asm.Register{asm.R2, asm.R3, asm.R4, asm.R5}
 				}
-				if err := b.loadIR(capID, argRegs[i]); err != nil {
-					return true, err
+				for i, capID := range yieldCaptures {
+					if i >= len(argRegs) {
+						break
+					}
+					if err := b.loadIR(capID, argRegs[i]); err != nil {
+						return err
+					}
 				}
+				if loadElem {
+					b.emit(asm.LoadMem(asm.R1, asm.R10, elemSlot, asm.DWord))
+				} else {
+					b.emit(asm.Mov.Imm(asm.R1, 0))
+				}
+				if isSeq2Err {
+					if errImm == 0 {
+						b.emit(asm.Mov.Imm(asm.R2, 0))
+					} else {
+						b.emit(asm.LoadImm(asm.R2, errImm, asm.DWord))
+					}
+				}
+			} else {
+				frameOff := elemSlot
+				if !loadElem {
+					b.emit(asm.StoreImm(asm.R10, frameOff, 0, asm.DWord))
+				}
+				capStart := 1
+				if isSeq2Err {
+					capStart = 2
+					if len(calleeABI.Arguments.Fields) > 1 {
+						errOff := frameOff + int16(calleeABI.Arguments.Fields[1].Offset)
+						if errImm == 0 {
+							b.emit(asm.StoreImm(asm.R10, errOff, 0, asm.DWord))
+						} else {
+							b.emit(
+								asm.LoadImm(asm.R2, errImm, asm.DWord),
+								asm.StoreMem(asm.R10, errOff, asm.R2, asm.DWord),
+							)
+						}
+					}
+				}
+				for i, capID := range yieldCaptures {
+					fieldIdx := capStart + i
+					if fieldIdx >= len(calleeABI.Arguments.Fields) {
+						break
+					}
+					if err := b.loadIR(capID, asm.R2); err != nil {
+						return err
+					}
+					off := frameOff + int16(calleeABI.Arguments.Fields[fieldIdx].Offset)
+					b.emit(asm.StoreMem(asm.R10, off, asm.R2, asm.DWord))
+				}
+				resOff := iterOff + 64
+				b.emit(
+					asm.StoreImm(asm.R10, resOff, 0, asm.Byte),
+					asm.Mov.Reg(asm.R1, asm.R10),
+					asm.Add.Imm(asm.R1, int32(frameOff)),
+					asm.Mov.Reg(asm.R2, asm.R10),
+					asm.Add.Imm(asm.R2, int32(resOff)),
+				)
 			}
-			b.emit(asm.LoadMem(asm.R1, asm.R10, elemSlot, asm.DWord))
-		} else {
-			frameOff := elemSlot
-			for i, capID := range yieldCaptures {
-				fieldIdx := 1 + i
-				if fieldIdx >= len(calleeABI.Arguments.Fields) {
-					break
-				}
-				if err := b.loadIR(capID, asm.R2); err != nil {
-					return true, err
-				}
-				off := frameOff + int16(calleeABI.Arguments.Fields[fieldIdx].Offset)
-				b.emit(asm.StoreMem(asm.R10, off, asm.R2, asm.DWord))
+			b.emit(asm.Call.Label(yieldSym))
+			if calleeABI.Kind == FrameABI {
+				b.emit(asm.LoadMem(asm.R0, asm.R10, iterOff+64, asm.Byte))
 			}
-			b.emit(
-				asm.Mov.Reg(asm.R1, asm.R10),
-				asm.Add.Imm(asm.R1, int32(frameOff)),
-			)
+			return nil
 		}
-		b.emit(
-			asm.Call.Label(yieldSym),
-			asm.JEq.Imm(asm.R0, 0, destroyLabel),
-		)
+		if err := emitYieldCall(0, true); err != nil {
+			return true, err
+		}
+		b.emit(asm.JEq.Imm(asm.R0, 0, destroyLabel))
+		b.emit(asm.Ja.Label(loopLabel))
+		if isSeq2Err {
+			b.mark(initErrLabel)
+			if err := emitYieldCall(int64(bpfSentinelErrUnavailable), false); err != nil {
+				return true, err
+			}
+			b.emit(asm.Ja.Label(destroyLabel))
+		}
+	} else {
+		b.emit(asm.Ja.Label(loopLabel))
 	}
-	b.emit(asm.Ja.Label(loopLabel))
 	b.mark(destroyLabel)
 	b.emit(
 		asm.Mov.Reg(asm.R1, asm.R10),
