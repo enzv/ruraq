@@ -12620,7 +12620,7 @@ func TestKernelIteratorsAndArena(t *testing.T) {
 		{name: "IterTaskVMAs", source: "testdata/control.go", entry: "ControlIterTaskVMAs", supported: target.HasSessionProbe},
 		{name: "IterCgroupTasks", source: "testdata/control.go", entry: "ControlIterCgroupTasks", supported: target.HasSessionProbe, compileOK: true},
 		{name: "IterCgroupDescendants", source: "testdata/control.go", entry: "ControlIterCgroupDescendants", supported: target.HasSessionProbe, compileOK: true},
-		{name: "IterBits", source: "testdata/control.go", entry: "ControlIterBits", supported: target.HasSessionProbe},
+		{name: "IterBits", source: "testdata/control.go", entry: "ControlIterBits", supported: true},
 		{name: "IterKmemCaches", source: "testdata/control.go", entry: "ControlIterKmemCaches", supported: target.HasLoadAcqStoreRel},
 		{name: "IterDMABufs", source: "testdata/control.go", entry: "ControlIterDMABufs", supported: target.HasLoadAcqStoreRel, compileOK: true},
 		{name: "ArenaReservePages", source: "testdata/memory.go", entry: "ArenaReservePages", supported: target.HasLoadAcqStoreRel, compileOK: true},
@@ -12792,6 +12792,35 @@ func TestNetworkDynptrAndFlowParity(t *testing.T) {
 			entry:  "StdlibStringAdversarialNULAndUnicode",
 			fn:     fixtures.StdlibStringAdversarialNULAndUnicode,
 			inputs: []any{make([]byte, 32)},
+		},
+		{
+			name:   "BitScanStable",
+			source: "testdata/control.go",
+			entry:  "ControlBitScanStable",
+			fn:     fixtures.ControlBitScanStable,
+			inputs: []any{
+				func() []byte {
+					b := make([]byte, 16)
+					binary.LittleEndian.PutUint64(b[0:8], 0x5)
+					binary.LittleEndian.PutUint64(b[8:16], 0xa)
+					return b
+				}(),
+				make([]byte, 16),
+			},
+		},
+		{
+			name:   "BitScanMutated",
+			source: "testdata/control.go",
+			entry:  "ControlBitScanMutated",
+			fn:     fixtures.ControlBitScanMutated,
+			inputs: []any{
+				func() []byte {
+					b := make([]byte, 16)
+					binary.LittleEndian.PutUint64(b[0:8], 0x5)
+					binary.LittleEndian.PutUint64(b[8:16], 0xffffffffffffffff)
+					return b
+				}(),
+			},
 		},
 	})
 

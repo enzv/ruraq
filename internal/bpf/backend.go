@@ -805,6 +805,11 @@ func defaultFeatureLowerers(cfg BackendConfig) []featureLowerer {
 	}
 }
 
+type halvingGuardInit struct {
+	slot     int16
+	maxTrips int32
+}
+
 type backend struct {
 	emitter
 	frame                   stackFrame
@@ -908,6 +913,8 @@ type backend struct {
 	objectValueScratchSize  int
 	fileDynptrSlot          int16
 	packetDynptrSlot        int16
+	halvingGuardSlotsIR     map[*BlockIR]int16
+	halvingPreheaderInitsIR map[*BlockIR][]halvingGuardInit
 	fileReadScratch         int16
 	zeroAggregateScratch    int16
 	labelsIR                map[*BlockIR]string
@@ -2638,6 +2645,25 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 		}
 	}
+	if b.analysis != nil && len(b.analysis.HalvingLoopGuardsIR) > 0 {
+		b.halvingGuardSlotsIR = make(map[*BlockIR]int16, len(b.analysis.HalvingLoopGuardsIR))
+		b.halvingPreheaderInitsIR = make(map[*BlockIR][]halvingGuardInit, len(b.analysis.HalvingLoopGuardsIR))
+		for _, blk := range b.irFunction.Blocks {
+			guard, ok := b.analysis.HalvingLoopGuardsIR[blk]
+			if !ok || guard.Preheader == nil || guard.ExitBlock == nil || guard.MaxTrips <= 0 {
+				continue
+			}
+			off, err := b.allocateAligned(8, 8)
+			if err != nil {
+				return nil, err
+			}
+			b.halvingGuardSlotsIR[blk] = off
+			b.halvingPreheaderInitsIR[guard.Preheader] = append(b.halvingPreheaderInitsIR[guard.Preheader], halvingGuardInit{
+				slot:     off,
+				maxTrips: guard.MaxTrips,
+			})
+		}
+	}
 	if err := b.reserveIterNumSlots(); err != nil {
 		return nil, err
 	}
@@ -3364,6 +3390,22 @@ func (b *backend) lower() (asm.Instructions, error) {
 		b.currentBlock = blockIR
 		b.blockItersDestroyed = false
 		b.mark(b.labelsIR[blockIR])
+		if slot, ok := b.halvingGuardSlotsIR[blockIR]; ok {
+			guard := b.analysis.HalvingLoopGuardsIR[blockIR]
+			if exitLabel := b.edgeTargetIR(blockIR, guard.ExitBlock); exitLabel != "" {
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R10, slot, asm.DWord),
+					asm.JSLE.Imm(asm.R0, 0, exitLabel),
+					asm.Sub.Imm(asm.R0, 1),
+					asm.StoreMem(asm.R10, slot, asm.R0, asm.DWord),
+				)
+			}
+		}
+		if inits := b.halvingPreheaderInitsIR[blockIR]; len(inits) > 0 {
+			for _, init := range inits {
+				b.emit(asm.StoreImm(asm.R10, init.slot, int64(init.maxTrips), asm.DWord))
+			}
+		}
 		if scope, isIterHeader := b.iterNumScopes[blockIR]; isIterHeader {
 			var pos token.Pos
 			if len(blockIR.Instructions) > 0 {

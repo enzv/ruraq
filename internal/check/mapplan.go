@@ -4728,7 +4728,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 		return false
 	}
 	switch function.Name {
-	case "TaskFromVPID", "CgroupFromID", "Bits":
+	case "TaskFromVPID", "CgroupFromID":
 		return np == 1 && nr == 1
 	case "Tasks", "KmemCaches", "DMABufs":
 		return np == 0 && nr == 1

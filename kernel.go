@@ -168,12 +168,6 @@ func (c *Cgroup) Descendants() iter.Seq[*Cgroup] {
 	panic(errIntrinsic)
 }
 
-// Bits iterates over the set bit indices of words via bpf_iter_bits.
-// It panics when called as an ordinary Go function.
-func Bits(words []uint64) iter.Seq[int] {
-	panic(errIntrinsic)
-}
-
 // CgroupFromID looks up a cgroup by its 64-bit cgroup v2 ID via
 // bpf_cgroup_from_id and returns an owned reference, or nil if not found.
 // It panics when called as an ordinary Go method.

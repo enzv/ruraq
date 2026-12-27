@@ -1239,6 +1239,25 @@ func proveHalvingOrDoublingLoop(
 		if halvingGuard && allBackEdgesHalve(fn, xPhi, nl.BodyBlocks) {
 			nl.Proven = true
 			nl.Plan = LoopPlan{HasStaticMaximum: true, MaximumIterations: 64}
+			if analysis != nil && preheader != nil && g.term != nil {
+				var exitBlock *mir.Block
+				for _, target := range g.term.Targets {
+					if !nl.BodyBlocks[target] {
+						exitBlock = target
+						break
+					}
+				}
+				if exitBlock != nil {
+					if analysis.HalvingLoopGuardsIR == nil {
+						analysis.HalvingLoopGuardsIR = make(map[*mir.Block]mir.HalvingLoopGuard)
+					}
+					analysis.HalvingLoopGuardsIR[nl.Header] = mir.HalvingLoopGuard{
+						Preheader: preheader,
+						ExitBlock: exitBlock,
+						MaxTrips:  64,
+					}
+				}
+			}
 			return true
 		}
 

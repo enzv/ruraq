@@ -795,6 +795,14 @@ func (plan *StaticTypeAssertPlanIR) TagMatches() []int {
 	return indices
 }
 
+// HalvingLoopGuard records a verifier-visible trip-count guard for a proven
+// halving, doubling, or Kernighan bit-clear loop (at most 64 iterations).
+type HalvingLoopGuard struct {
+	Preheader *Block
+	ExitBlock *Block
+	MaxTrips  int32
+}
+
 // FunctionAnalysis holds all flow, range, pointer, packet, and slice proofs
 // computed for a single MIR function.
 type FunctionAnalysis struct {
@@ -813,6 +821,7 @@ type FunctionAnalysis struct {
 	InterfaceParamTypesIR   map[*Value]types.Type
 	ParameterStringBoundsIR map[ValueID]int64
 	DeferLoopPlansIR        map[*Inst]RepeatedDeferPlan
+	HalvingLoopGuardsIR     map[*Block]HalvingLoopGuard
 	IndexProofsIR           map[*Inst]bool
 	IndexRangesIR           map[*Inst]IntegerRange
 	IndexValueProofsIR      map[*Inst]bool

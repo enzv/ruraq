@@ -6,6 +6,7 @@ package fixtures
 import (
 	"encoding/binary"
 	"iter"
+	"math/bits"
 	"os"
 	"ruraq.dev"
 	"syscall"
@@ -1331,18 +1332,67 @@ func ControlIterCgroupDescendants(_ *ruraq.Syscall) error {
 
 func ControlIterBits(_ *ruraq.Syscall) error {
 	IterCounts[5] = 0
-	var words [2]uint64
-	words[0] = 0x5
-	words[1] = 0xa
-	for bit := range ruraq.Bits(words[:]) {
-		cur := IterCounts[5]
-		IterCounts[5] = cur + uint64(bit) + 1
+	words := [2]uint64{0x5, 0xa}
+	var sum uint64
+	for i, word := range words {
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			sum += uint64(i*64+bit) + 1
+			word &= word - 1
+		}
 	}
+	IterCounts[5] = sum
 	// Bits set in {0x5, 0xa}: 0, 2, 65, 67 -> sum(bit+1) = 1 + 3 + 66 + 68 = 138.
 	if IterCounts[5] != 138 {
 		return syscall.EIO
 	}
 	return nil
+}
+
+func ControlBitScanStable(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	words := [2]uint64{
+		binary.LittleEndian.Uint64(pkt[0:8]),
+		binary.LittleEndian.Uint64(pkt[8:16]),
+	}
+	var sum uint32
+	for i, word := range words {
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			sum += uint32(i*64 + bit + 1)
+			word &= word - 1
+		}
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func ControlBitScanMutated(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	words := [2]uint64{
+		binary.LittleEndian.Uint64(pkt[0:8]),
+		binary.LittleEndian.Uint64(pkt[8:16]),
+	}
+	var sum uint32
+	for i := range words {
+		if i == 0 {
+			words[1] = 0
+		}
+		word := words[i]
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			sum += uint32(i*64 + bit + 1)
+			word &= word - 1
+		}
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
 }
 
 func ControlIterKmemCaches(_ *ruraq.Syscall) error {

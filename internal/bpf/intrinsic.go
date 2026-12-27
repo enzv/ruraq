@@ -5794,7 +5794,7 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 		return false
 	}
 	switch function.Name {
-	case "TaskFromVPID", "CgroupFromID", "Bits":
+	case "TaskFromVPID", "CgroupFromID":
 		return np == 1 && nr == 1
 	case "Tasks", "KmemCaches", "DMABufs":
 		return np == 0 && nr == 1
@@ -5825,8 +5825,6 @@ func extendedIntrinsicSlotNeeds(fn *ExternalFunc, packagePath string) (valBytes,
 		return 0, 0, 112, false
 	case "Shrink":
 		return 0, 0, 16, false
-	case "Bits":
-		return 0, 0, 64, false
 	}
 	return 0, 0, 0, false
 }
@@ -6214,31 +6212,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		}
 		return true, nil
 
-	case "Bits":
-		// Snapshot the bitmask words into dedicated scratch while the caller's
-		// slice backing is still live (before the range-over-func state slot).
-		scratchOff, ok := b.extendedScratchSlotsIR[call]
-		if !ok {
-			return true, FormatError("Bits scratch storage was not allocated")
-		}
-		wordsID, nrWords, err := resolveBitsSliceArg(b.irFunction, argAt(0), b.analysis)
-		if err != nil {
-			return true, err
-		}
-		if nrWords > 8 {
-			nrWords = 8
-		}
-		if err := b.loadIR(wordsID, asm.R1); err != nil {
-			return true, err
-		}
-		for i := int64(0); i < nrWords; i++ {
-			b.emit(
-				asm.LoadMem(asm.R0, asm.R1, int16(i*8), asm.DWord),
-				asm.StoreMem(asm.R10, scratchOff+int16(i*8), asm.R0, asm.DWord),
-			)
-		}
-		return true, nil
-
 	case "Tasks", "Threads", "VMAs", "Descendants", "KmemCaches", "DMABufs":
 		// Producer call returns an iter.Seq descriptor consumed by lowerKernelSeqCall.
 		return true, nil
@@ -6267,31 +6240,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		return true, b.emitErrnoAsErrorResult(call.ID, "arena_reserve")
 	}
 	return false, nil
-}
-
-func resolveBitsSliceArg(function *FunctionIR, wordsID ValueID, analysis *functionAnalysis) (ValueID, int64, error) {
-	wordsVal := function.Value(wordsID)
-	nrWords := int64(0)
-	if wordsVal != nil && wordsVal.Def != nil && wordsVal.Def.Operation == IROpSlice && len(wordsVal.Def.Args) > 0 {
-		wordsID = wordsVal.Def.Args[0]
-		if baseVal := function.Value(wordsID); baseVal != nil {
-			bt := types.Unalias(baseVal.Type)
-			if ptr, ok := bt.(*types.Pointer); ok {
-				bt = types.Unalias(ptr.Elem())
-			}
-			if arr, ok := bt.(*types.Array); ok {
-				nrWords = arr.Len()
-			}
-		}
-	}
-	if nrWords <= 0 {
-		nrElems, bounded := boundedSliceLengthIR(wordsVal, analysis, make(map[*ValueIR]bool))
-		if !bounded || nrElems <= 0 {
-			return NoValue, 0, FormatError("Bits requires a statically bounded []uint64 slice")
-		}
-		nrWords = nrElems
-	}
-	return wordsID, nrWords, nil
 }
 
 func functionHasKernelSeqProducerIR(function *FunctionIR, packagePath string) bool {
@@ -6323,7 +6271,7 @@ func kernelSeqProducerCallIR(function *FunctionIR, valueID ValueID, packagePath 
 		return nil, false
 	}
 	switch ext.Name {
-	case "Tasks", "Threads", "VMAs", "Descendants", "Bits", "KmemCaches", "DMABufs":
+	case "Tasks", "Threads", "VMAs", "Descendants", "KmemCaches", "DMABufs":
 		return v.Def, true
 	}
 	return nil, false
@@ -6358,8 +6306,6 @@ func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
 		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_task_vma_new", "bpf_iter_task_vma_next", "bpf_iter_task_vma_destroy"
 	case "Descendants":
 		newKfunc, nextKfunc, destroyKfunc, needRCU = "bpf_iter_css_new", "bpf_iter_css_next", "bpf_iter_css_destroy", true
-	case "Bits":
-		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_bits_new", "bpf_iter_bits_next", "bpf_iter_bits_destroy"
 	case "KmemCaches":
 		newKfunc, nextKfunc, destroyKfunc = "bpf_iter_kmem_cache_new", "bpf_iter_kmem_cache_next", "bpf_iter_kmem_cache_destroy"
 	case "DMABufs":
@@ -6433,27 +6379,6 @@ func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
 			asm.Mov.Imm(asm.R3, 1),
 			kfuncCall(newKfunc),
 		)
-	case "Bits":
-		// bpf_iter_bits_new(it, unsafe_ptr__ign, nr_words)
-		scratchOff, ok := b.extendedScratchSlotsIR[prod]
-		if !ok {
-			return true, FormatError("Bits scratch storage was not allocated")
-		}
-		_, nrWords, err := resolveBitsSliceArg(b.irFunction, prod.Call.Args[0], b.analysis)
-		if err != nil {
-			return true, err
-		}
-		if nrWords > 8 {
-			nrWords = 8
-		}
-		b.emit(
-			asm.Mov.Reg(asm.R1, asm.R10),
-			asm.Add.Imm(asm.R1, int32(iterOff)),
-			asm.Mov.Reg(asm.R2, asm.R10),
-			asm.Add.Imm(asm.R2, int32(scratchOff)),
-			asm.Mov.Imm(asm.R3, int32(nrWords)),
-			kfuncCall(newKfunc),
-		)
 	case "KmemCaches", "DMABufs":
 		b.emit(
 			asm.Mov.Reg(asm.R1, asm.R10),
@@ -6492,10 +6417,6 @@ func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
 	)
 	if yieldSym != "" {
 		elemSlot := iterOff + 32
-		if ext.Name == "Bits" {
-			// bpf_iter_bits_next returns int *; load the bit index into R0.
-			b.emit(asm.LoadMem(asm.R0, asm.R0, 0, asm.Word))
-		}
 		b.emit(asm.StoreMem(asm.R10, elemSlot, asm.R0, asm.DWord))
 
 		var calleeABI CallLayout
@@ -6514,7 +6435,7 @@ func (b *backend) lowerKernelSeqCall(call *InstructionIR) (bool, error) {
 				return true, abiErr
 			}
 		}
-		if calleeABI.Kind != FrameABI || ext.Name == "Bits" {
+		if calleeABI.Kind != FrameABI {
 			argRegs := []asm.Register{asm.R2, asm.R3, asm.R4, asm.R5}
 			for i, capID := range yieldCaptures {
 				if i >= len(argRegs) {

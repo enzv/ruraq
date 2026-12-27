@@ -3095,7 +3095,7 @@ func isKernelSeqInvocationIR(function *FunctionIR, valueID ValueID, packagePath 
 		return false
 	}
 	switch ext.Name {
-	case "Tasks", "Threads", "VMAs", "Descendants", "Bits", "KmemCaches", "DMABufs":
+	case "Tasks", "Threads", "VMAs", "Descendants", "KmemCaches", "DMABufs":
 		return true
 	}
 	return false
