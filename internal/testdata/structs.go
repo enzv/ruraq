@@ -3,8 +3,12 @@
 
 package fixtures
 
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"structs"
+
+	"ruraq.dev"
+)
 
 type RangePair struct {
 	X uint8
@@ -142,5 +146,37 @@ func PromotedFieldKeyNested(ctx *ruraq.XDP) ruraq.Verdict {
 
 	value := keyedFieldRoot{Value: binary.LittleEndian.Uint32(pkt[0:4])}
 	binary.LittleEndian.PutUint32(pkt[4:8], value.Value)
+	return ruraq.Pass
+}
+
+type HostLayoutWireEvent struct {
+	_   structs.HostLayout
+	_   [0]func()
+	Src uint32
+	Dst uint32
+}
+
+type HostLayoutBadWireEvent struct {
+	_   structs.HostLayout
+	Ptr *uint32
+}
+
+var (
+	HostEvents    = make(map[uint32]HostLayoutWireEvent, 8)
+	HostBadEvents = make(map[uint32]HostLayoutBadWireEvent, 8)
+)
+
+func HostLayoutGood(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	HostEvents[1] = HostLayoutWireEvent{Src: uint32(pkt[0]), Dst: uint32(pkt[1])}
+	return ruraq.Pass
+}
+
+func HostLayoutBad(_ *ruraq.XDP) ruraq.Verdict {
+	var v uint32
+	HostBadEvents[1] = HostLayoutBadWireEvent{Ptr: &v}
 	return ruraq.Pass
 }

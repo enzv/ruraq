@@ -204,3 +204,8 @@ func RangeFuncDynamicRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	}
 	return ruraq.Pass
 }
+
+func IterPullRejected(_ *ruraq.XDP) ruraq.Verdict {
+	_, _ = iter.Pull[uint32](nil)
+	return ruraq.Pass
+}

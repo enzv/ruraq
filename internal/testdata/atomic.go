@@ -350,3 +350,15 @@ func AtomicSharedGlobalUnsupported(ctx *ruraq.XDP) ruraq.Verdict {
 	syncatomic.AddUint64(&atomicSharedGlobal, 1)
 	return ruraq.Pass
 }
+
+var (
+	AtomArrCounts [4]syncatomic.Uint64
+	AtomArrSigned [4]syncatomic.Int64
+)
+
+func AtomicArrayAdd(*ruraq.Tracepoint) {
+	AtomArrCounts[1].Add(1)
+	if AtomArrSigned[2].Add(-1) == 0 {
+		AtomArrCounts[0].Add(1)
+	}
+}

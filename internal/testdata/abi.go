@@ -5,7 +5,11 @@ package fixtures
 
 import (
 	"encoding/binary"
+	"errors"
+	"io"
+	"net/netip"
 	"os"
+	"syscall"
 
 	"ruraq.dev"
 )
@@ -415,4 +419,43 @@ func MultiResultDeferredDiscard(ctx *ruraq.XDP) ruraq.Verdict {
 
 	defer recordAndReturn(binary.LittleEndian.Uint32(pkt[4:8]))
 	return ruraq.Pass
+}
+
+func parseZeroAggAddr(pkt []byte) (netip.Addr, uint32, bool) {
+	if len(pkt) < 4 {
+		return netip.Addr{}, 0, false
+	}
+	return netip.AddrFrom4([4]byte{pkt[0], pkt[1], pkt[2], pkt[3]}), uint32(len(pkt)), true
+}
+
+func ZeroAggregateMultiReturn(p *ruraq.XDP) ruraq.Verdict {
+	addr, n, ok := parseZeroAggAddr(p.Bytes())
+	if !ok || !addr.Is4() || n == 0 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func ErrnoABIAllow(*ruraq.Syscall) error { return nil }
+func ErrnoABIDeny(*ruraq.Syscall) error  { return syscall.EACCES }
+func ErrnoABIVariable(_ *ruraq.Syscall) error {
+	e := syscall.Errno(syscall.EACCES)
+	if os.Getpid() == 1 {
+		e = syscall.EPERM
+	}
+	return e
+}
+func ErrnoABIBad(*ruraq.Syscall) error { return errors.New("denied") }
+func ErrnoABIMixed(_ *ruraq.Syscall) error {
+	var result error = syscall.EACCES
+	if os.Getpid() == 1 {
+		result = io.EOF
+	}
+	return result
+}
+func ErrnoABIObserve(_ *ruraq.Tracepoint) {
+	if os.Getpid() == 1 {
+		return
+	}
+	println("observed")
 }

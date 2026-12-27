@@ -3085,12 +3085,12 @@ func TestCompileLWTPacketContracts(t *testing.T) {
 				t.Fatalf("loader metadata = %+v, want %s in %q with route-based attachment", got, test.kind, test.section)
 			}
 			hook := "LWT"
-			dir := writeTempRURAQModule(t, map[string]string{"bad.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Bad(p *ruraq.%s) ruraq.Verdict {pkt:=p.Bytes();if len(pkt)>0{pkt[0]=0};return ruraq.Pass}\n", hook)})
+			dir := writeTempRuraqModule(t, map[string]string{"bad.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Bad(p *ruraq.%s) ruraq.Verdict {pkt:=p.Bytes();if len(pkt)>0{pkt[0]=0};return ruraq.Pass}\n", hook)})
 			if _, err := testCompileObject(filepath.Join(dir, "bad.go"), "Bad", test.kind, opts); err == nil || !strings.Contains(err.Error(), "read-only packet") {
 				t.Fatalf("read-only packet write error = %v", err)
 			}
 			for _, verdict := range []string{"Next", "Tx", "Aborted", "Redirect"} {
-				vdir := writeTempRURAQModule(t, map[string]string{"v.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Entry(_ *ruraq.LWT) ruraq.Verdict { return ruraq.%s }\n", verdict)})
+				vdir := writeTempRuraqModule(t, map[string]string{"v.go": fmt.Sprintf("package testpkg\nimport \"ruraq.dev\"\nfunc Entry(_ *ruraq.LWT) ruraq.Verdict { return ruraq.%s }\n", verdict)})
 				_, err := testCompileObject(filepath.Join(vdir, "v.go"), "Entry", test.kind, opts)
 				if verdict == "Redirect" && test.kind == ebpf.LWTXmit {
 					if err != nil {
@@ -3351,31 +3351,44 @@ func lwtSegmentDatagram(port int, payload string) []byte {
 	return packet
 }
 
-func writeTempRURAQModule(t *testing.T, files map[string]string) string {
+func writeTempRuraqModule(t *testing.T, files map[string]string) string {
 	t.Helper()
-	root, err := kernelRepositoryRoot()
+	root, err := filepath.Abs("..")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("abs root: %v", err)
 	}
-	dir := t.TempDir()
-	goMod := fmt.Sprintf(readTestdataFile(t, "temp_ruraq_module.mod.tmpl"), root)
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	goSum, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	rootMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read go.mod: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "go.sum"), goSum, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for name, content := range files {
-		full := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
+	var modLines []string
+	for line := range strings.SplitSeq(string(rootMod), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "module ") {
+			modLines = append(modLines, "module example.com/testpkg")
+			continue
 		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
+		if strings.HasPrefix(trimmed, "tool ") {
+			continue
+		}
+		modLines = append(modLines, line)
+	}
+	modLines = append(modLines, "", "require ruraq.dev v0.0.0", "replace ruraq.dev => "+root, "")
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(strings.Join(modLines, "\n")), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "go.sum"), filepath.Join(dir, "go.sum")); err != nil {
+		t.Fatalf("symlink go.sum: %v", err)
+	}
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
 		}
 	}
 	return dir
@@ -3452,33 +3465,33 @@ func TestCompileContractReturnPolicies(t *testing.T) {
 	}{
 		{
 			name: "tcx rejects invalid verdict Tx",
-			code: readTestdataCase(t, "compile_contract_return_policies", "tcx_rejects_invalid_verdict_tx.go"),
+			code: readTestdataCase(t, "contract_return_rejections", "tcx_rejects_invalid_verdict_tx.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "netkit rejects invalid verdict Aborted",
-			code: readTestdataCase(t, "compile_contract_return_policies", "netkit_rejects_invalid_verdict_aborted.go"),
+			code: readTestdataCase(t, "contract_return_rejections", "netkit_rejects_invalid_verdict_aborted.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "cgroup ingress rejects raw int32",
-			code: readTestdataCase(t, "compile_contract_return_policies", "cgroup_ingress_rejects_raw_int32.go"),
+			code: readTestdataCase(t, "contract_return_rejections", "cgroup_ingress_rejects_raw_int32.go"),
 			want: "func(*ruraq.CgroupSKB) bool or ruraq.Verdict",
 		},
 		{
 			name: "cgroup egress rejects Next",
-			code: readTestdataCase(t, "compile_contract_return_policies", "cgroup_egress_rejects_next.go"),
+			code: readTestdataCase(t, "contract_return_rejections", "cgroup_egress_rejects_next.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "socket filter rejects negative return",
-			code: readTestdataCase(t, "compile_contract_return_policies", "socket_filter_rejects_negative_return.go"),
+			code: readTestdataCase(t, "contract_return_rejections", "socket_filter_rejects_negative_return.go"),
 			want: "must be proven non-negative",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := writeTempRURAQModule(t, map[string]string{"bad.go": tc.code})
+			dir := writeTempRuraqModule(t, map[string]string{"bad.go": tc.code})
 			_, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("CompilePackageELFs = %v, want substring %q", err, tc.want)
@@ -3511,9 +3524,7 @@ func TestCompileEntryDirectivesAndList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := writeTempRURAQModule(t, map[string]string{
-		"entries.go": readTestdataFile(t, "compile_entry_directives_and_list.go"),
-	})
+	dir := filepath.Join("testdata", "entries")
 
 	// ListPackages must succeed without kernel BTF and report unresolved ABIStatus for BTF entries.
 	listed, err := newCompiler().ListPackages(dir, []string{"."}, nil)
@@ -3602,7 +3613,7 @@ func TestCompileRejectsInvalidEntryDirectives(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := writeTempRURAQModule(t, map[string]string{"bad.go": tc.code})
+			dir := writeTempRuraqModule(t, map[string]string{"bad.go": tc.code})
 			_, err := newCompiler().ListPackages(dir, []string{"."}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("ListPackages = %v, want substring %q", err, tc.want)
@@ -3618,9 +3629,7 @@ func TestKernel_Hooks_ExplicitContractsAndDirectives(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load running kernel BTF: %v", err)
 	}
-	dir := writeTempRURAQModule(t, map[string]string{
-		"explicit.go": readTestdataFile(t, "kernel_hooks_explicit_contracts_and_directives.go"),
-	})
+	dir := filepath.Join("testdata", "hooks")
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: kernelBTF})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
@@ -3696,7 +3705,7 @@ func TestEntryReturnContracts(t *testing.T) {
 				_, err = testCompileFile("testdata/bpf_maps.go", tc.entry, tc.kind)
 			} else {
 				source := readCompilerSourceCase(t, tc.sourceCase)
-				dir := writeTempRURAQModule(t, map[string]string{"bad.go": source})
+				dir := writeTempRuraqModule(t, map[string]string{"bad.go": source})
 				_, err = testCompileFile(filepath.Join(dir, "bad.go"), "Bad", tc.kind)
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -3807,10 +3816,10 @@ func TestAnalyzerOnDemandSSAAndDirectiveOnly(t *testing.T) {
 	root := materializeModule(t, "analyzer_contracts")
 	appDir := filepath.Join(root, "app")
 	files := map[string]string{
-		"multihook/clean.go":       readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "multihook/clean.go"),
-		"multihook_bad/bad.go":     readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "multihook_bad/bad.go"),
-		"exportonly/exportonly.go": readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "exportonly/exportonly.go"),
-		"plain/plain.go":           readTestdataCase(t, "analyzer_on_demand_ssa_and_directive_only", "plain/plain.go"),
+		"multihook/clean.go":       readTestdataCase(t, "analyzer_on_demand_ssa", "multihook/clean.go"),
+		"multihook_bad/bad.go":     readTestdataCase(t, "analyzer_on_demand_ssa", "multihook_bad/bad.go"),
+		"exportonly/exportonly.go": readTestdataCase(t, "analyzer_on_demand_ssa", "exportonly/exportonly.go"),
+		"plain/plain.go":           readTestdataCase(t, "analyzer_on_demand_ssa", "plain/plain.go"),
 	}
 	for rel, content := range files {
 		full := filepath.Join(appDir, filepath.FromSlash(rel))
@@ -5542,8 +5551,8 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := writeTempRURAQModule(t, map[string]string{
-		"trampoline.go": readTestdataCase(t, "compile_trampoline_variadics_and_pointers", "trampoline.go"),
+	dir := writeTempRuraqModule(t, map[string]string{
+		"trampoline.go": readTestdataCase(t, "trampoline_variadics", "trampoline.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: refBTF})
 	if err != nil {
@@ -5554,8 +5563,8 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 	}
 
 	// Negative: heterogeneous variadic tail must be rejected.
-	badDir := writeTempRURAQModule(t, map[string]string{
-		"bad.go": readTestdataCase(t, "compile_trampoline_variadics_and_pointers", "bad.go"),
+	badDir := writeTempRuraqModule(t, map[string]string{
+		"bad.go": readTestdataCase(t, "trampoline_variadics", "bad.go"),
 	})
 	if _, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF}); err == nil || !strings.Contains(err.Error(), "homogeneous") {
 		t.Fatalf("heterogeneous variadic = %v, want homogeneous error", err)
@@ -5563,8 +5572,8 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 }
 
 func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
-	baseDir := writeTempRURAQModule(t, map[string]string{
-		"base.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "base.go"),
+	baseDir := writeTempRuraqModule(t, map[string]string{
+		"base.go": readTestdataCase(t, "bpf_export_freplace", "base.go"),
 	})
 	baseObjs, err := CompilePackageELFs(baseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -5586,8 +5595,8 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 	}
 
 	// Compile extension package referencing base.bpf.o via //ruraq:section freplace/packet_verdict.
-	extDir := writeTempRURAQModule(t, map[string]string{
-		"ext.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "ext.go"),
+	extDir := writeTempRuraqModule(t, map[string]string{
+		"ext.go": readTestdataCase(t, "bpf_export_freplace", "ext.go"),
 	})
 	if err := os.WriteFile(filepath.Join(extDir, "base.bpf.o"), baseELF, 0o644); err != nil {
 		t.Fatal(err)
@@ -5605,8 +5614,8 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 	}
 
 	// Bare //ruraq:export defaults the BTF GlobalFunc symbol to the Go function name.
-	bareBaseDir := writeTempRURAQModule(t, map[string]string{
-		"base.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "base_2.go"),
+	bareBaseDir := writeTempRuraqModule(t, map[string]string{
+		"base.go": readTestdataCase(t, "bpf_export_freplace", "base_2.go"),
 	})
 	bareBaseObjs, err := CompilePackageELFs(bareBaseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -5624,8 +5633,8 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 	if bareExportedFn.Linkage != btf.GlobalFunc {
 		t.Fatalf("EvaluatePayload linkage = %v, want GlobalFunc", bareExportedFn.Linkage)
 	}
-	bareExtDir := writeTempRURAQModule(t, map[string]string{
-		"ext.go": readTestdataCase(t, "compile_bpf_export_freplace_and_preflight", "ext_2.go"),
+	bareExtDir := writeTempRuraqModule(t, map[string]string{
+		"ext.go": readTestdataCase(t, "bpf_export_freplace", "ext_2.go"),
 	})
 	if err := os.WriteFile(filepath.Join(bareExtDir, "base.bpf.o"), bareBaseELF, 0o644); err != nil {
 		t.Fatal(err)
@@ -5665,7 +5674,7 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 		},
 	} {
 		t.Run("export_"+tc.name, func(t *testing.T) {
-			badDir := writeTempRURAQModule(t, map[string]string{"bad.go": tc.src})
+			badDir := writeTempRuraqModule(t, map[string]string{"bad.go": tc.src})
 			_, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("CompilePackageELFs error = %v, want substring %q", err, tc.want)
@@ -5683,7 +5692,7 @@ func TestCompileExportOnlyLibraryPackage(t *testing.T) {
 	for _, f := range ar.Files {
 		fixtures[f.Name] = string(f.Data)
 	}
-	dir := writeTempRURAQModule(t, map[string]string{"lib.go": fixtures["combined/lib.go"]})
+	dir := writeTempRuraqModule(t, map[string]string{"lib.go": fixtures["combined/lib.go"]})
 
 	t.Run("combined", func(t *testing.T) {
 		pkgs, err := newCompiler().CompilePackages(dir, []string{"."}, "", false, &Options{License: "GPL", EnableBTF: true})
@@ -5808,7 +5817,7 @@ func TestCompileExportOnlyLibraryPackage(t *testing.T) {
 	})
 
 	t.Run("cross_export_call", func(t *testing.T) {
-		crossDir := writeTempRURAQModule(t, map[string]string{"cross.go": fixtures["cross/cross.go"]})
+		crossDir := writeTempRuraqModule(t, map[string]string{"cross.go": fixtures["cross/cross.go"]})
 		objs, err := CompilePackageELFs(crossDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("CompilePackageELFs(cross_export_call): %v", err)
@@ -5842,7 +5851,7 @@ func TestCompileExportOnlyLibraryPackage(t *testing.T) {
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
-				badDir := writeTempRURAQModule(t, map[string]string{"bad.go": fixtures[tc.file]})
+				badDir := writeTempRuraqModule(t, map[string]string{"bad.go": fixtures[tc.file]})
 				_, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("CompilePackageELFs(%s) error = %v, want substring %q", tc.name, err, tc.want)
@@ -6199,7 +6208,7 @@ func TestCompileTrampolineELFMetadata(t *testing.T) {
 	}, nil)
 	goodBTF, _ := goodBuilder.Spec()
 
-	trampDir := writeTempRURAQModule(t, map[string]string{
+	trampDir := writeTempRuraqModule(t, map[string]string{
 		"t.go": "package testpkg\n//ruraq:section fentry/bpf_fentry_test1\nfunc Enter(a int32) {}\n",
 	})
 	trampObjs, err := CompilePackageELFs(trampDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: goodBTF})
@@ -6262,10 +6271,10 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	xdpDir := writeTempRURAQModule(t, map[string]string{
+	xdpDir := writeTempRuraqModule(t, map[string]string{
 		"xdp.go": "package testpkg\nimport \"ruraq.dev\"\nfunc Pass(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }\n",
 	})
-	fentryDir := writeTempRURAQModule(t, map[string]string{
+	fentryDir := writeTempRuraqModule(t, map[string]string{
 		"fentry.go": "package testpkg\n//ruraq:section fentry/bpf_fentry_test1\nfunc Enter(a int32) {}\n",
 	})
 
@@ -6308,17 +6317,24 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 }
 
 func TestEntryErrnoABI(t *testing.T) {
-	dir := writeTempRURAQModule(t, map[string]string{"entry.go": readTestdataFile(t, "entry_errno_abi.go")})
-	path := filepath.Join(dir, "entry.go")
+	path := "testdata/abi.go"
 	compiler := newCompiler()
-	for _, name := range []string{"Allow", "Deny", "Variable", "Bad", "Mixed", "Observe"} {
-		t.Run(name, func(t *testing.T) {
-			kind := ebpf.Syscall
-			if name == "Observe" {
-				kind = ebpf.TracePoint
-			}
-			prog, err := compiler.CompileFile(path, name, kind)
-			if name == "Bad" || name == "Mixed" {
+	for _, tc := range []struct {
+		name   string
+		entry  string
+		kind   ebpf.ProgramType
+		reject bool
+	}{
+		{"Allow", "ErrnoABIAllow", ebpf.Syscall, false},
+		{"Deny", "ErrnoABIDeny", ebpf.Syscall, false},
+		{"Variable", "ErrnoABIVariable", ebpf.Syscall, false},
+		{"Bad", "ErrnoABIBad", ebpf.Syscall, true},
+		{"Mixed", "ErrnoABIMixed", ebpf.Syscall, true},
+		{"Observe", "ErrnoABIObserve", ebpf.TracePoint, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prog, err := compiler.CompileFile(path, tc.entry, tc.kind)
+			if tc.reject {
 				if err == nil || !(strings.Contains(err.Error(), "syscall.Errno") || strings.Contains(err.Error(), "errors.New")) {
 					t.Fatalf("invalid entry error = %v", err)
 				}
@@ -6338,7 +6354,7 @@ func TestEntryErrnoABI(t *testing.T) {
 				}
 				prev := prog.Instructions[i-1]
 				want := asm.Neg.Imm(asm.R0, 0)
-				if name == "Observe" {
+				if tc.name == "Observe" {
 					want = asm.Mov.Imm(asm.R0, 0)
 				}
 				if prev.OpCode != want.OpCode || prev.Dst != want.Dst || prev.Constant != want.Constant {
@@ -6409,26 +6425,17 @@ func TestCompileBoolReturnMaskAndZeroAggregateReturn(t *testing.T) {
 	})
 
 	t.Run("zero_aggregate_multi_return", func(t *testing.T) {
-		dir, err := os.MkdirTemp(".", ".zero-agg-return-*")
+		object, err := testCompileObject("testdata/abi.go", "ZeroAggregateMultiReturn", ebpf.XDP, &Options{License: "GPL"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		src := readTestdataFile(t, "compile_bool_return_mask_and_zero_aggregate_return.go")
-		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		objs, err := CompilePackageELFs(dir, []string{"."}, "Entry", &Options{License: "GPL"})
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
 		if err != nil {
 			t.Fatal(err)
 		}
-		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
-		if err != nil {
-			t.Fatal(err)
-		}
-		prog := spec.Programs["Entry"]
+		prog := spec.Programs["ZeroAggregateMultiReturn"]
 		if prog == nil {
-			t.Fatal("missing Entry program")
+			t.Fatal("missing ZeroAggregateMultiReturn program")
 		}
 		for i := 0; i+2 < len(prog.Instructions); i++ {
 			a := prog.Instructions[i]
@@ -9112,8 +9119,7 @@ func TestSyncAtomicResolutionUsesDeclarationIdentity(t *testing.T) {
 }
 
 func TestAtomicArrayAdd(t *testing.T) {
-	dir := writeTempRURAQModule(t, map[string]string{"atomic.go": readTestdataFile(t, "atomic_array_add.go")})
-	object, err := testCompileObject(filepath.Join(dir, "atomic.go"), "Count", ebpf.TracePoint, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/atomic.go", "AtomicArrayAdd", ebpf.TracePoint, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9122,7 +9128,7 @@ func TestAtomicArrayAdd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var add, fetch int
-	for _, ins := range spec.Programs["Count"].Instructions {
+	for _, ins := range spec.Programs["AtomicArrayAdd"].Instructions {
 		if ins.OpCode.Class() != asm.StXClass || ins.OpCode.Mode() != asm.AtomicMode {
 			continue
 		}
@@ -9916,7 +9922,7 @@ func TestMapDirectiveGrammarAndAntiAbuse(t *testing.T) {
 			if !ok {
 				t.Fatalf("missing valid/%s.go in testdata/map_directives.txt", tc.name)
 			}
-			dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+			dir := writeTempRuraqModule(t, map[string]string{"entry.go": src})
 			obj, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
 			if err != nil {
 				t.Fatalf("compile %s: %v", tc.name, err)
@@ -9955,7 +9961,7 @@ func TestMapDirectiveGrammarAndAntiAbuse(t *testing.T) {
 			if !ok {
 				t.Fatalf("missing invalid/%s.go in testdata/map_directives.txt", tc.name)
 			}
-			dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+			dir := writeTempRuraqModule(t, map[string]string{"entry.go": src})
 			_, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("compile %s error = %v, want substring %q", tc.name, err, tc.want)
@@ -9979,7 +9985,7 @@ func TestMapDirectivePinning(t *testing.T) {
 		if !ok {
 			t.Fatal("missing valid/pin_combinations.go in loader/testdata/map_directives.txtar")
 		}
-		dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+		dir := writeTempRuraqModule(t, map[string]string{"entry.go": src})
 		objBytes, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
 		if err != nil {
 			t.Fatalf("compile pinned maps: %v", err)
@@ -10037,7 +10043,7 @@ func TestMapDirectivePinning(t *testing.T) {
 			if !ok {
 				t.Fatalf("missing %s in loader/testdata/map_directives.txtar", tc.file)
 			}
-			dir := writeTempRURAQModule(t, map[string]string{"entry.go": src})
+			dir := writeTempRuraqModule(t, map[string]string{"entry.go": src})
 			_, err := testCompileObject(filepath.Join(dir, "entry.go"), "Entry", ebpf.XDP, &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("compile %s error = %v, want substring %q", tc.name, err, tc.want)
@@ -11090,9 +11096,7 @@ func TestCompileMultiMemberStructOpsTables(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := writeTempRURAQModule(t, map[string]string{
-		"ops.go": readTestdataFile(t, "compile_multi_member_struct_ops_tables.go"),
-	})
+	dir := filepath.Join("testdata", "structops")
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
@@ -14335,49 +14339,6 @@ func functionByName(t *testing.T, module *ModuleIR, name string) *FunctionIR {
 	return nil
 }
 
-func writeTempRuraqModule(t *testing.T, files map[string]string) string {
-	t.Helper()
-	root, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("abs root: %v", err)
-	}
-	rootMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		t.Fatalf("read go.mod: %v", err)
-	}
-	var modLines []string
-	for line := range strings.SplitSeq(string(rootMod), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "module ") {
-			modLines = append(modLines, "module example.org/ruraqtest")
-			continue
-		}
-		if strings.HasPrefix(trimmed, "tool ") {
-			continue
-		}
-		modLines = append(modLines, line)
-	}
-	modLines = append(modLines, "", "require ruraq.dev v0.0.0", "replace ruraq.dev => "+root, "")
-
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(strings.Join(modLines, "\n")), 0o600); err != nil {
-		t.Fatalf("write go.mod: %v", err)
-	}
-	if err := os.Symlink(filepath.Join(root, "go.sum"), filepath.Join(dir, "go.sum")); err != nil {
-		t.Fatalf("symlink go.sum: %v", err)
-	}
-	for rel, content := range files {
-		full := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", rel, err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-			t.Fatalf("write %s: %v", rel, err)
-		}
-	}
-	return dir
-}
-
 func TestEmbedFileLessOrder(t *testing.T) {
 	// Directory-grouped order: entries in "." ("p", "q/", "w") precede entries in "q" ("q/r").
 	if !embedFileLess("w", "q/r") {
@@ -14392,11 +14353,7 @@ func TestEmbedFileLessOrder(t *testing.T) {
 }
 
 func TestCompileGoEmbedStringAndBytes(t *testing.T) {
-	dir := writeTempRuraqModule(t, map[string]string{
-		"sig/magic.bin": "RURAQ!",
-		"prog.go":       readTestdataFile(t, "compile_go_embed_string_and_bytes.go"),
-	})
-	obj, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "FilterEmbed", ebpf.XDP, &Options{License: "GPL"})
+	obj, err := newCompiler().CompileObject("testdata/embedsig/embed.go", "FilterEmbed", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("CompileObject(FilterEmbed) error = %v", err)
 	}
@@ -14410,56 +14367,47 @@ func TestCompileGoEmbedStringAndBytes(t *testing.T) {
 }
 
 func TestStructsHostLayoutBTFOmitsMarkersAndRejectsPointers(t *testing.T) {
-	dir := writeTempRuraqModule(t, map[string]string{
-		"prog.go": readTestdataFile(t, "structs_host_layout_btf_omits_markers_and_rejects_pointers.go"),
-	})
-	obj, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "GoodHostLayout", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	obj, err := testCompileObject("testdata/structs.go", "HostLayoutGood", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
-		t.Fatalf("CompileObject(GoodHostLayout) error = %v", err)
+		t.Fatalf("CompileObject(HostLayoutGood) error = %v", err)
 	}
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
 	}
-	m := spec.Maps["events"]
+	m := spec.Maps["HostEvents"]
 	if m == nil || m.Value == nil {
-		t.Fatalf("missing events map BTF value type")
+		t.Fatalf("missing HostEvents map BTF value type")
 	}
 	st, ok := btf.UnderlyingType(m.Value).(*btf.Struct)
 	if !ok {
-		t.Fatalf("events value BTF = %T, want *btf.Struct", m.Value)
+		t.Fatalf("HostEvents value BTF = %T, want *btf.Struct", m.Value)
 	}
 	if len(st.Members) != 2 || st.Members[0].Name != "Src" || st.Members[1].Name != "Dst" {
-		t.Fatalf("WireEvent BTF members = %#v, want only [Src Dst] without zero-sized markers", st.Members)
+		t.Fatalf("HostLayoutWireEvent BTF members = %#v, want only [Src Dst] without zero-sized markers", st.Members)
 	}
 	if st.Size != 8 {
-		t.Fatalf("WireEvent BTF size = %d, want 8", st.Size)
+		t.Fatalf("HostLayoutWireEvent BTF size = %d, want 8", st.Size)
 	}
 
-	if _, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "BadHostLayout", ebpf.XDP, &Options{License: "GPL", EnableBTF: true}); err == nil {
-		t.Fatal("CompileObject(BadHostLayout) succeeded, want rejection for pointer-bearing structs.HostLayout")
+	if _, err := testCompileObject("testdata/structs.go", "HostLayoutBad", ebpf.XDP, &Options{License: "GPL", EnableBTF: true}); err == nil {
+		t.Fatal("CompileObject(HostLayoutBad) succeeded, want rejection for pointer-bearing structs.HostLayout")
 	}
 }
 
 func TestUnsafeRodataWriteAndUintptrForgeryRejected(t *testing.T) {
-	dir := writeTempRuraqModule(t, map[string]string{
-		"prog.go": readTestdataFile(t, "unsafe_rodata_write_and_uintptr_forgery_rejected.go"),
-	})
-	if _, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "WriteRodataString", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/unsafe.go", "WriteRodataString", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("WriteRodataString compiled, want compile-time rejection for write through read-only slice")
 	}
-	if _, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "ForgeUintptr", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/unsafe.go", "ForgeUintptr", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("ForgeUintptr compiled, want compile-time rejection for uintptr->unsafe.Pointer forgery")
 	}
 }
 
 func TestIterPullRejectedAtCoroutineBoundary(t *testing.T) {
-	dir := writeTempRuraqModule(t, map[string]string{
-		"prog.go": readTestdataFile(t, "iter_pull_rejected_at_coroutine_boundary.go"),
-	})
-	_, err := newCompiler().CompileObject(filepath.Join(dir, "prog.go"), "PullRejected", ebpf.XDP, &Options{License: "GPL"})
+	_, err := testCompileObject("testdata/iterators.go", "IterPullRejected", ebpf.XDP, &Options{License: "GPL"})
 	if err == nil || !strings.Contains(err.Error(), "pull iterators require Go runtime stack-switching coroutines") {
-		t.Fatalf("CompileObject(PullRejected) error = %v, want coroutine boundary diagnostic", err)
+		t.Fatalf("CompileObject(IterPullRejected) error = %v, want coroutine boundary diagnostic", err)
 	}
 }
 
@@ -16862,27 +16810,33 @@ func planSingleMIRLoop(t *testing.T, fn *FunctionIR) (sourceLoopPlan, bool) {
 }
 
 func TestSourceLoopPlanSeparatesTerminationFromStaticCapacity(t *testing.T) {
-	source := readTestdataFile(t, "source_loop_plan_separates_termination_from_static_capacity.go")
-	funcs := buildLoopTestModuleIR(t, "loop.go", "example.com/loops", source)
+	raw, err := os.ReadFile(filepath.Join("testdata", "loopplan", "capacity.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	funcs := buildLoopTestModuleIR(t, "capacity.go", "example.com/loopplan", string(raw))
 
-	staticPlan, ok := planSingleMIRLoop(t, funcs["static"])
+	staticPlan, ok := planSingleMIRLoop(t, funcs["Static"])
 	if !ok || !staticPlan.HasStaticMaximum || staticPlan.MaximumIterations != 32 {
 		t.Fatalf("static loop plan = (%+v, %t), want exactly 32 iterations", staticPlan, ok)
 	}
 
-	dynamicPlan, ok := planSingleMIRLoop(t, funcs["dynamic"])
+	dynamicPlan, ok := planSingleMIRLoop(t, funcs["Dynamic"])
 	if !ok || dynamicPlan.HasStaticMaximum {
 		t.Fatalf("dynamic loop plan = (%+v, %t), want termination proof without static storage bound", dynamicPlan, ok)
 	}
 
-	if plan, ok := planSingleMIRLoop(t, funcs["mutated"]); ok {
+	if plan, ok := planSingleMIRLoop(t, funcs["Mutated"]); ok {
 		t.Fatalf("mutated-bound loop plan = %+v, want failed termination proof", plan)
 	}
 }
 
 func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
-	source := readTestdataFile(t, "source_loop_plan_proves_monotonic_induction_variants.go")
-	funcs := buildLoopTestModuleIR(t, "loop_variants.go", "example.com/loop-variants", source)
+	raw, err := os.ReadFile(filepath.Join("testdata", "loopplan", "induction.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	funcs := buildLoopTestModuleIR(t, "induction.go", "example.com/loopplan", string(raw))
 	type loopCase struct {
 		name      string
 		wantCount int
@@ -16890,17 +16844,17 @@ func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
 		wantOK    bool
 	}
 	for _, test := range []loopCase{
-		{name: "ascendingStep", wantCount: 3, wantBound: true, wantOK: true},
-		{name: "descendingStep", wantCount: 4, wantBound: true, wantOK: true},
-		{name: "descendingInclusive", wantCount: 5, wantBound: true, wantOK: true},
-		{name: "reversedCondition", wantCount: 5, wantBound: true, wantOK: true},
-		{name: "exactUnequalStride", wantCount: 4, wantBound: true, wantOK: true},
-		{name: "unreachableUnequalStride", wantOK: false},
-		{name: "ascendingWrap", wantOK: false},
-		{name: "dynamicDescending", wantOK: true},
-		{name: "dynamicNonUnit", wantOK: false},
-		{name: "dynamicInclusive", wantOK: false},
-		{name: "dynamicStringLength", wantOK: true},
+		{name: "AscendingStep", wantCount: 3, wantBound: true, wantOK: true},
+		{name: "DescendingStep", wantCount: 4, wantBound: true, wantOK: true},
+		{name: "DescendingInclusive", wantCount: 5, wantBound: true, wantOK: true},
+		{name: "ReversedCondition", wantCount: 5, wantBound: true, wantOK: true},
+		{name: "ExactUnequalStride", wantCount: 4, wantBound: true, wantOK: true},
+		{name: "UnreachableUnequalStride", wantOK: false},
+		{name: "AscendingWrap", wantOK: false},
+		{name: "DynamicDescending", wantOK: true},
+		{name: "DynamicNonUnit", wantOK: false},
+		{name: "DynamicInclusive", wantOK: false},
+		{name: "DynamicStringLength", wantOK: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fn := funcs[test.name]
@@ -16919,21 +16873,24 @@ func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
 }
 
 func TestSourceLoopPlanProvesLeadingBreakLoops(t *testing.T) {
-	source := readTestdataFile(t, "source_loop_plan_proves_leading_break_loops.go")
-	funcs := buildLoopTestModuleIR(t, "break_loops.go", "example.com/break-loops", source)
+	raw, err := os.ReadFile(filepath.Join("testdata", "loopplan", "break.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	funcs := buildLoopTestModuleIR(t, "break.go", "example.com/loopplan", string(raw))
 	want := map[string]struct {
 		ok      bool
 		count   int
 		bounded bool
 	}{
-		"ascendingStatic":  {ok: true, count: 5, bounded: true},
-		"descendingStatic": {ok: true, count: 5, bounded: true},
-		"ascendingDynamic": {ok: true},
-		"dynamicStride":    {},
-		"mutatedBound":     {},
-		"skippedProgress":  {},
-		"wrongDirection":   {},
-		"inclusiveWrap":    {},
+		"AscendingStatic":  {ok: true, count: 5, bounded: true},
+		"DescendingStatic": {ok: true, count: 5, bounded: true},
+		"AscendingDynamic": {ok: true},
+		"DynamicStride":    {},
+		"MutatedBound":     {},
+		"SkippedProgress":  {},
+		"WrongDirection":   {},
+		"InclusiveWrap":    {},
 	}
 	for name, expect := range want {
 		t.Run(name, func(t *testing.T) {
@@ -19369,33 +19326,33 @@ func TestCompileKfuncRejectsInvalidDirective(t *testing.T) {
 	}{
 		{
 			name: "uncontracted symbol",
-			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "uncontracted_symbol.go"),
+			src:  readTestdataCase(t, "kfunc_directive_rejections", "uncontracted_symbol.go"),
 			want: "no complete trusted kernel operation contract",
 		},
 		{
 			name: "non-canonical package",
-			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "non_canonical_package.go"),
+			src:  readTestdataCase(t, "kfunc_directive_rejections", "non_canonical_package.go"),
 			want: "restricted to the canonical ruraq package",
 		},
 		{
 			name: "noncanonical stub body",
-			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "noncanonical_stub_body.go"),
+			src:  readTestdataCase(t, "kfunc_directive_rejections", "noncanonical_stub_body.go"),
 			want: "canonical intrinsic panic stub body",
 		},
 		{
 			name: "wildcard symbol",
-			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "wildcard_symbol.go"),
+			src:  readTestdataCase(t, "kfunc_directive_rejections", "wildcard_symbol.go"),
 			want: "must not contain wildcards",
 		},
 		{
 			name: "missing arg",
-			src:  readTestdataCase(t, "compile_kfunc_rejects_invalid_directive", "missing_arg.go"),
+			src:  readTestdataCase(t, "kfunc_directive_rejections", "missing_arg.go"),
 			want: "requires exactly one external kernel symbol",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := writeTempRURAQModule(t, map[string]string{"main.go": tc.src})
+			dir := writeTempRuraqModule(t, map[string]string{"main.go": tc.src})
 			_, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("CompilePackageELFs() err = %v, want substring %q", err, tc.want)
@@ -19406,9 +19363,7 @@ func TestCompileKfuncRejectsInvalidDirective(t *testing.T) {
 
 func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	src := readTestdataFile(t, "compile_global_kptr_and_telemetry_pipeline.go")
-	dir := writeTempRURAQModule(t, map[string]string{"telemetry.go": src})
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
+	objs, err := CompilePackageELFs(filepath.Join("testdata", "ksocklsm"), []string{"."}, "", &Options{
 		License:   "GPL",
 		EnableBTF: true,
 		KernelBTF: btfPath,
@@ -19423,7 +19378,7 @@ func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
 	}
-	for _, progName := range []string{"InitTransport", "DisableTransport", "AuditBind"} {
+	for _, progName := range []string{"InitTransport1", "InitTransport2", "DisableTransport", "AuditBind"} {
 		if spec.Programs[progName] == nil {
 			t.Fatalf("missing program %s in compiled ELF", progName)
 		}
@@ -19460,12 +19415,12 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 	}{
 		{
 			name: "forbidden LSM socket_sendmsg",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "forbidden_lsm_socket_sendmsg.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "forbidden_lsm_socket_sendmsg.go"),
 			want: "not permitted for LSM hook socket_sendmsg",
 		},
 		{
 			name: "non-sleepable XDP Write rejected",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "non_sleepable_xdp_write_rejected.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "non_sleepable_xdp_write_rejected.go"),
 			want: "requires an admitted",
 		},
 		{
@@ -19480,27 +19435,27 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 		},
 		{
 			name: "manual release plus defer rejected",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "manual_release_plus_defer_rejected.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "manual_release_plus_defer_rejected.go"),
 			want: "manual release conflicts with scheduled deferred release",
 		},
 		{
 			name: "defer after transfer rejected",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "defer_after_transfer_rejected.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "defer_after_transfer_rejected.go"),
 			want: "deferred Close would consume it again",
 		},
 		{
 			name: "discarded Swap old reference rejected",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "discarded_swap_old_reference_rejected.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "discarded_swap_old_reference_rejected.go"),
 			want: "not released",
 		},
 		{
 			name: "unsupported Acquire on local dynamic object Kptr",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "unsupported_acquire_on_local_dynamic_object_kptr.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "unsupported_acquire_on_local_dynamic_object_kptr.go"),
 			want: "no independent acquisition operation",
 		},
 		{
 			name: "unsupported dynamic error type rejected",
-			src:  readTestdataCase(t, "compile_kptr_and_ksock_rejections", "unsupported_dynamic_error_type_rejected.go"),
+			src:  readTestdataCase(t, "kptr_ksock_rejections", "unsupported_dynamic_error_type_rejected.go"),
 			want: "unsupported global storage type",
 		},
 	}
@@ -19516,7 +19471,7 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 			if tc.entry != "" {
 				_, err = testCompileObject("testdata/objects.go", tc.entry, ebpf.Syscall, options)
 			} else {
-				dir := writeTempRURAQModule(t, map[string]string{"bad.go": tc.src})
+				dir := writeTempRuraqModule(t, map[string]string{"bad.go": tc.src})
 				_, err = CompilePackageELFs(dir, []string{"."}, "", options)
 			}
 			requireCompileRejection(t, err, tc.want)
@@ -19526,33 +19481,30 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 
 func TestCompileErrorAndNetipSemantics(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	src := readTestdataFile(t, "compile_error_and_netip_semantics.go")
-	dir := writeTempRURAQModule(t, map[string]string{"check.go": src})
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
+	object, err := testCompileObject("testdata/stdlib_netip.go", "CheckErrorsAndNetip", ebpf.Syscall, &Options{
 		License:   "GPL",
 		EnableBTF: true,
 		KernelBTF: btfPath,
 	})
 	if err != nil {
-		t.Fatalf("CompilePackageELFs(CheckErrorsAndNetip) failed: %v", err)
+		t.Fatalf("CompileObject(CheckErrorsAndNetip) failed: %v", err)
 	}
-	if len(objs) != 1 {
-		t.Fatalf("expected 1 object, got %d", len(objs))
+	if len(object) == 0 {
+		t.Fatal("expected non-empty ELF object")
 	}
 }
 
 func TestCompileReferenceWriterInterface(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	src := readTestdataFile(t, "compile_reference_writer_interface.go")
-	dir := writeTempRURAQModule(t, map[string]string{"writer.go": src})
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
+	object, err := testCompileObject("testdata/ksock.go", "SendViaWriter", ebpf.Syscall, &Options{
 		License:   "GPL",
 		EnableBTF: true,
 		KernelBTF: btfPath,
 	})
 	if err != nil {
-		t.Fatalf("CompilePackageELFs(SendViaWriter) failed: %v", err)
+		t.Fatalf("CompileObject(SendViaWriter) failed: %v", err)
 	}
+	objs := []PackageObject{{Object: object}}
 	if len(objs) != 1 {
 		t.Fatalf("expected 1 object, got %d", len(objs))
 	}
@@ -19564,28 +19516,36 @@ func requireKernelKsockSupport(t *testing.T) {
 	requireKernelKfuncs(t, "bpf_ksock_create", "bpf_ksock_connect", "bpf_ksock_acquire", "bpf_ksock_send", "bpf_ksock_release", "bpf_rcu_read_lock", "bpf_rcu_read_unlock")
 }
 
-func loadKernelTestdataPackage(t *testing.T, files map[string]string) *ebpf.Collection {
+func loadKernelFixturePackage(t *testing.T, dir, entry string, vars map[string]any) *ebpf.Collection {
 	t.Helper()
-	dir := writeTempRURAQModule(t, files)
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
+	objs, err := CompilePackageELFs(dir, []string{"."}, entry, &Options{
 		License:    "GPL",
 		EnableBTF:  true,
 		EnableCORE: true,
 	})
 	if err != nil {
 		recordCompileOutcome(t, compileOutcomeError)
-		t.Fatalf("CompilePackageELFs failed: %v", err)
+		t.Fatalf("CompilePackageELFs(%s): %v", dir, err)
 	}
 	recordCompileOutcome(t, compileOutcomeAccepted)
 	if len(objs) != 1 {
-		t.Fatalf("compiled %d objects, want 1", len(objs))
+		t.Fatalf("CompilePackageELFs(%s) returned %d objects, want 1", dir, len(objs))
 	}
 	recordKernelObject(t, objs[0].Object, packageObjectEntries(objs[0])...)
 	recordKernelObjectRoute(t, "object")
-	recordKernelObjectSource(t, "temp:"+objs[0].PackagePath)
+	recordKernelObjectSource(t, dir)
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
 	if err != nil {
-		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+		t.Fatalf("LoadCollectionSpecFromReader(%s): %v", dir, err)
+	}
+	for name, val := range vars {
+		v, ok := spec.Variables[name]
+		if !ok || v == nil {
+			t.Fatalf("fixture %s missing .rodata variable %q", dir, name)
+		}
+		if err := v.Set(val); err != nil {
+			t.Fatalf("VariableSpec(%s).Set(%v): %v", name, val, err)
+		}
 	}
 	recordCollection(t, spec)
 	coll, err := ebpf.NewCollection(spec)
@@ -19613,10 +19573,9 @@ func TestKernel_Objects_KptrGlobal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_objects_kptr_global.go.tmpl"), port)
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "kptrglobal"), "", map[string]any{"TargetPort": port})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["CheckEmpty"]); err != nil || res != 0 {
 		t.Fatalf("CheckEmpty() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19639,10 +19598,9 @@ func TestKernel_Objects_KptrSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_objects_kptr_swap.go.tmpl"), port)
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "SwapLifecycle", map[string]any{"KptrSwapPort": port})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["SwapLifecycle"]); err != nil || res != 0 {
 		t.Fatalf("SwapLifecycle() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19656,10 +19614,9 @@ func TestKernel_Objects_DeferredRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_objects_deferred_release.go.tmpl"), port)
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "kptrdefer"), "", map[string]any{"TargetPort": port})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["Setup"]); err != nil || res != 0 {
 		t.Fatalf("Setup() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19676,10 +19633,9 @@ func TestKernel_Ksock_UDP4(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_udp4.go.tmpl"), port)
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "RunUDP4", map[string]any{"KsockUDP4Port": port})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["RunUDP4"]); err != nil || res != 0 {
 		t.Fatalf("RunUDP4() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19703,10 +19659,9 @@ func TestKernel_Ksock_UDP6(t *testing.T) {
 		skipUnavailable(t, "IPv6 loopback unavailable in VM: %v", err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_udp6.go.tmpl"), port)
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "RunUDP6", map[string]any{"KsockUDP6Port": port})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["RunUDP6"]); err != nil || res != 0 {
 		t.Fatalf("RunUDP6() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19725,10 +19680,9 @@ func TestKernel_Ksock_UDP6(t *testing.T) {
 func TestKernel_Ksock_InitFailure(t *testing.T) {
 	subject(t, subjectKernelSocket)
 	requireKernelKsockSupport(t)
-	src := readTestdataFile(t, "kernel_ksock_init_failure.go")
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["InvalidAddr"]); err != nil || res != 0 {
-		t.Fatalf("InvalidAddr() = (%d, %v), want (0, nil)", res, err)
+	coll := loadKernelFixturePackage(t, "testdata", "KsockInvalidAddr", nil)
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockInvalidAddr"]); err != nil || res != 0 {
+		t.Fatalf("KsockInvalidAddr() = (%d, %v), want (0, nil)", res, err)
 	}
 }
 
@@ -19740,16 +19694,15 @@ func TestKernel_Ksock_EmptyPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_empty_payload.go.tmpl"), port)
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
-	res, err := kernelSyscallProgramRun(t, coll.Programs["SendEmpty"])
+	coll := loadKernelFixturePackage(t, "testdata", "KsockSendEmpty", map[string]any{"KsockEmptyPort": port})
+	res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSendEmpty"])
 	if err != nil {
-		t.Fatalf("SendEmpty() err = %v", err)
+		t.Fatalf("KsockSendEmpty() err = %v", err)
 	}
 	if res != 0 && int32(res) != -int32(unix.EIO) {
-		t.Fatalf("SendEmpty() = %d, want 0 (zero-len datagram accepted) or -EIO (explicit kernel error)", res)
+		t.Fatalf("KsockSendEmpty() = %d, want 0 (zero-len datagram accepted) or -EIO (explicit kernel error)", res)
 	}
 	if res == 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -19772,17 +19725,19 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn1.Close()
-	port1 := conn1.LocalAddr().(*net.UDPAddr).Port
+	port1 := uint16(conn1.LocalAddr().(*net.UDPAddr).Port)
 
 	conn2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn2.Close()
-	port2 := conn2.LocalAddr().(*net.UDPAddr).Port
+	port2 := uint16(conn2.LocalAddr().(*net.UDPAddr).Port)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_lsm_export.go.tmpl"), port1, port2)
-	coll := loadKernelTestdataPackage(t, map[string]string{"telemetry.go": src})
+	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "ksocklsm"), "", map[string]any{
+		"TargetPort1": port1,
+		"TargetPort2": port2,
+	})
 
 	// Attach sleepable LSM socket_bind.
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["AuditBind"]})
@@ -19865,6 +19820,15 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("child LoadCollectionSpecFromReader: %v", err)
 		}
+		if portStr := os.Getenv("RURAQ_KSOCK_PIN_PORT"); portStr != "" {
+			portVal, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil {
+				t.Fatalf("child parse RURAQ_KSOCK_PIN_PORT %q: %v", portStr, err)
+			}
+			if err := spec.Variables["TargetPort"].Set(uint16(portVal)); err != nil {
+				t.Fatalf("child VariableSpec(TargetPort).Set(%d): %v", portVal, err)
+			}
+		}
 		coll, err := ebpf.NewCollection(spec)
 		if err != nil {
 			var ve *ebpf.VerifierError
@@ -19913,9 +19877,7 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_ksock_pinned_lifecycle.go.tmpl"), port)
-	dir := writeTempRURAQModule(t, map[string]string{"pinned.go": src})
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{
+	objs, err := CompilePackageELFs(filepath.Join("testdata", "ksockpin"), []string{"."}, "", &Options{
 		License:    "GPL",
 		EnableBTF:  true,
 		EnableCORE: true,
@@ -19930,16 +19892,20 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 	}
 	recordKernelObject(t, objs[0].Object, packageObjectEntries(objs[0])...)
 	recordKernelObjectRoute(t, "object")
-	recordKernelObjectSource(t, "temp:"+objs[0].PackagePath)
+	recordKernelObjectSource(t, filepath.Join("testdata", "ksockpin"))
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	if err := spec.Variables["TargetPort"].Set(uint16(port)); err != nil {
+		t.Fatalf("VariableSpec(TargetPort).Set(%d): %v", port, err)
 	}
 	recordCollection(t, spec)
 	elfPath := filepath.Join(t.TempDir(), "pinned.o")
 	if err := os.WriteFile(elfPath, objs[0].Object, 0o600); err != nil {
 		t.Fatalf("write pinned ELF: %v", err)
 	}
+	t.Setenv("RURAQ_KSOCK_PIN_PORT", strconv.Itoa(port))
 
 	// Spawn separate bootstrap child process and wait for it to EXIT completely.
 	cmd := exec.Command(os.Args[0], "-test.run=^TestKernel_Ksock_PinnedLifecycle$", "-test.v")
@@ -20102,22 +20068,22 @@ func TestCompileFileReader(t *testing.T) {
 		{
 			name: "shared_package_is_elf",
 			files: map[string]string{
-				"binaryinspect/elf.go": readTestdataCase(t, "compile_file_reader", "binaryinspect/elf.go"),
-				"main.go":              readTestdataCase(t, "compile_file_reader", "main.go"),
+				"binaryinspect/elf.go": readTestdataCase(t, "file_reader_packages", "binaryinspect/elf.go"),
+				"main.go":              readTestdataCase(t, "file_reader_packages", "main.go"),
 			},
 			entry: "CheckExec",
 		},
 		{
 			name: "direct_alias_and_phi",
 			files: map[string]string{
-				"main.go": readTestdataCase(t, "compile_file_reader", "main_2.go"),
+				"main.go": readTestdataCase(t, "file_reader_packages", "main_2.go"),
 			},
 			entry: "CheckAliasPhi",
 		},
 		{
 			name: "ordinary_concrete_reader_at_non_sleepable",
 			files: map[string]string{
-				"main.go": readTestdataCase(t, "compile_file_reader", "main_3.go"),
+				"main.go": readTestdataCase(t, "file_reader_packages", "main_3.go"),
 			},
 			entry: "Filter",
 		},
@@ -20125,7 +20091,7 @@ func TestCompileFileReader(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := writeTempRURAQModule(t, tc.files)
+			dir := writeTempRuraqModule(t, tc.files)
 			objs, err := CompilePackageELFs(dir, []string{"."}, tc.entry, &Options{
 				License:    "GPL",
 				EnableBTF:  true,
@@ -20159,10 +20125,7 @@ func TestCompileFileReader(t *testing.T) {
 
 func TestCompileFileReaderBTFAndCleanup(t *testing.T) {
 	btfSpec := writeSyntheticFileReaderBTF(t, nil)
-	dir := writeTempRURAQModule(t, map[string]string{
-		"main.go": readTestdataFile(t, "compile_file_reader_btf_and_cleanup.go"),
-	})
-	objs, err := CompilePackageELFs(dir, []string{"."}, "Inspect", &Options{
+	objs, err := CompilePackageELFs("testdata", []string{"."}, "FileReaderInspect64", &Options{
 		License:    "GPL",
 		EnableBTF:  true,
 		EnableCORE: true,
@@ -20175,9 +20138,9 @@ func TestCompileFileReaderBTFAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
 	}
-	prog := spec.Programs["Inspect"]
+	prog := spec.Programs["FileReaderInspect64"]
 	if prog == nil {
-		t.Fatal("missing Inspect program")
+		t.Fatal("missing FileReaderInspect64 program")
 	}
 	if prog.Type != ebpf.LSM {
 		t.Fatalf("program type = %v, want LSM", prog.Type)
@@ -20352,10 +20315,7 @@ func TestCompileFileReaderReachabilityAndStackBudget(t *testing.T) {
 		t.Fatalf("LoadSpecFromReader combined BTF: %v", err)
 	}
 
-	dir := writeTempRURAQModule(t, map[string]string{
-		"main.go": readTestdataFile(t, "compile_file_reader_reachability_and_stack_budget.go"),
-	})
-	objs, err := CompilePackageELFs(dir, []string{"."}, "FileAndSocket", &Options{
+	objs, err := CompilePackageELFs("testdata", []string{"."}, "FileReaderAndSocket", &Options{
 		License:    "GPL",
 		EnableBTF:  true,
 		EnableCORE: true,
@@ -20368,9 +20328,9 @@ func TestCompileFileReaderReachabilityAndStackBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
 	}
-	prog := spec.Programs["FileAndSocket"]
+	prog := spec.Programs["FileReaderAndSocket"]
 	if prog == nil {
-		t.Fatal("missing FileAndSocket program")
+		t.Fatal("missing FileReaderAndSocket program")
 	}
 	refs := make(map[string]bool)
 	for _, ins := range prog.Instructions {
@@ -20451,38 +20411,38 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 	}{
 		{
 			name: "non_sleepable_lsm",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "non_sleepable_lsm.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "non_sleepable_lsm.go"),
 			want: "sleepable",
 		},
 		{
 			name: "wrong_lsm_hook",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "wrong_lsm_hook.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "wrong_lsm_hook.go"),
 			want: "is not struct linux_binprm *",
 		},
 		{
 			name: "allocate_binary_parameters",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "allocate_binary_parameters.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "allocate_binary_parameters.go"),
 			want: "allocated",
 		},
 		{
 			name: "escape_reader_to_global",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "escape_reader_to_global.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "escape_reader_to_global.go"),
 			want: "global",
 		},
 		{
 			name: "ambiguous_reader_interface_param",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "ambiguous_reader_interface_param.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "ambiguous_reader_interface_param.go"),
 			want: "interface",
 		},
 		{
 			name:    "non_gpl_license",
-			src:     readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "non_gpl_license.go"),
+			src:     readTestdataCase(t, "file_reader_rejections", "non_gpl_license.go"),
 			license: "Proprietary",
 			want:    "GPL",
 		},
 		{
 			name: "missing_from_file_btf",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "missing_from_file_btf.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "missing_from_file_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				filtered := (*types)[:0]
 				for _, typ := range *types {
@@ -20497,7 +20457,7 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 		},
 		{
 			name: "wrong_dynptr_size_btf",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "wrong_dynptr_size_btf.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "wrong_dynptr_size_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				for _, typ := range *types {
 					if st, ok := typ.(*btf.Struct); ok && st.Name == "bpf_dynptr" {
@@ -20509,7 +20469,7 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 		},
 		{
 			name: "missing_discard_btf",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "missing_discard_btf.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "missing_discard_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				filtered := (*types)[:0]
 				for _, typ := range *types {
@@ -20524,19 +20484,19 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 		},
 		{
 			name: "unbounded_destination_slice",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "unbounded_destination_slice.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "unbounded_destination_slice.go"),
 			want: "stack",
 		},
 		{
 			name: "escape_reader_to_ringbuf",
-			src:  readTestdataCase(t, "compile_file_reader_rejects_invalid_use", "escape_reader_to_ringbuf.go"),
+			src:  readTestdataCase(t, "file_reader_rejections", "escape_reader_to_ringbuf.go"),
 			want: "fixed-size scalar fields",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := writeTempRURAQModule(t, map[string]string{"main.go": tc.src})
+			dir := writeTempRuraqModule(t, map[string]string{"main.go": tc.src})
 			lic := tc.license
 			if lic == "" {
 				lic = "GPL"
@@ -20652,9 +20612,7 @@ func TestKernel_FileReader_ReadAt(t *testing.T) {
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	trailerOff := totalSize - int64(len(trailer))
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_read_at.go.tmpl"), trailerOff)
-
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "CheckRead", map[string]any{"FileReadTrailerOff": trailerOff})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckRead"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckRead: %v", err)
@@ -20665,13 +20623,13 @@ func TestKernel_FileReader_ReadAt(t *testing.T) {
 		t.Fatalf("runNoopProbeExec: %v", err)
 	}
 	var gotHdr, gotTail, gotFlag uint64
-	if err := coll.Maps["Results"].Lookup(uint32(0), &gotHdr); err != nil {
+	if err := coll.Maps["FileReadResults"].Lookup(uint32(0), &gotHdr); err != nil {
 		t.Fatal(err)
 	}
-	if err := coll.Maps["Results"].Lookup(uint32(1), &gotTail); err != nil {
+	if err := coll.Maps["FileReadResults"].Lookup(uint32(1), &gotTail); err != nil {
 		t.Fatal(err)
 	}
-	if err := coll.Maps["Results"].Lookup(uint32(2), &gotFlag); err != nil {
+	if err := coll.Maps["FileReadResults"].Lookup(uint32(2), &gotFlag); err != nil {
 		t.Fatal(err)
 	}
 	wantHdr := uint64(binary.LittleEndian.Uint32([]byte{0x7f, 'E', 'L', 'F'}))
@@ -20689,9 +20647,11 @@ func TestKernel_FileReader_EOF(t *testing.T) {
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	partialOff := totalSize - 4
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_eof.go.tmpl"), partialOff, totalSize, totalSize+64)
-
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "CheckEOF", map[string]any{
+		"FileEOFPartialOff": partialOff,
+		"FileEOFExactOff":   totalSize,
+		"FileEOFPastOff":    totalSize + 64,
+	})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckEOF"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckEOF: %v", err)
@@ -20702,10 +20662,10 @@ func TestKernel_FileReader_EOF(t *testing.T) {
 		t.Fatalf("runNoopProbeExec: %v", err)
 	}
 	var gotWord, gotFlag uint64
-	if err := coll.Maps["Results"].Lookup(uint32(0), &gotWord); err != nil {
+	if err := coll.Maps["FileEOFResults"].Lookup(uint32(0), &gotWord); err != nil {
 		t.Fatal(err)
 	}
-	if err := coll.Maps["Results"].Lookup(uint32(1), &gotFlag); err != nil {
+	if err := coll.Maps["FileEOFResults"].Lookup(uint32(1), &gotFlag); err != nil {
 		t.Fatal(err)
 	}
 	wantWord := uint64(binary.LittleEndian.Uint32(trailer))
@@ -20723,9 +20683,7 @@ func TestKernel_FileReader_Offset64(t *testing.T) {
 	trailer := []byte("HIGH64OK")
 	binPath, _ := copySelfWithTrailer(t, highOffset, trailer)
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_offset64.go.tmpl"), highOffset)
-
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "CheckOffset64", map[string]any{"FileOffset64High": highOffset})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckOffset64"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckOffset64: %v", err)
@@ -20736,10 +20694,10 @@ func TestKernel_FileReader_Offset64(t *testing.T) {
 		t.Fatalf("runNoopProbeExec sparse >4GiB: %v", err)
 	}
 	var gotVal, gotFlag uint64
-	if err := coll.Maps["Results"].Lookup(uint32(0), &gotVal); err != nil {
+	if err := coll.Maps["FileOff64Res"].Lookup(uint32(0), &gotVal); err != nil {
 		t.Fatal(err)
 	}
-	if err := coll.Maps["Results"].Lookup(uint32(1), &gotFlag); err != nil {
+	if err := coll.Maps["FileOff64Res"].Lookup(uint32(1), &gotFlag); err != nil {
 		t.Fatal(err)
 	}
 	wantVal := binary.LittleEndian.Uint64(trailer)
@@ -20766,8 +20724,7 @@ func TestKernel_FileReader_PageBoundary(t *testing.T) {
 	}
 	f.Close()
 
-	src := readTestdataFile(t, "kernel_file_reader_page_boundary.go")
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "CheckPageBoundary", nil)
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckPageBoundary"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckPageBoundary: %v", err)
@@ -20778,9 +20735,9 @@ func TestKernel_FileReader_PageBoundary(t *testing.T) {
 		t.Fatalf("runNoopProbeExec: %v", err)
 	}
 	var got0, got1, gotFlag uint64
-	_ = coll.Maps["Results"].Lookup(uint32(0), &got0)
-	_ = coll.Maps["Results"].Lookup(uint32(1), &got1)
-	_ = coll.Maps["Results"].Lookup(uint32(2), &gotFlag)
+	_ = coll.Maps["FilePageRes"].Lookup(uint32(0), &got0)
+	_ = coll.Maps["FilePageRes"].Lookup(uint32(1), &got1)
+	_ = coll.Maps["FilePageRes"].Lookup(uint32(2), &gotFlag)
 	want0 := binary.LittleEndian.Uint64(want[:8])
 	want1 := binary.LittleEndian.Uint64(want[8:16])
 	if gotFlag != 1 || got0 != want0 || got1 != want1 {
@@ -20798,8 +20755,8 @@ func TestKernel_FileReader_SharedParser(t *testing.T) {
 		"binaryinspect/elf.go": readTestdataCase(t, "kernel_file_reader_shared_parser", "binaryinspect/elf.go"),
 		"main.go":              readTestdataCase(t, "kernel_file_reader_shared_parser", "main.go"),
 	}
-
-	coll := loadKernelTestdataPackage(t, files)
+	dir := writeTempRuraqModule(t, files)
+	coll := loadKernelFixturePackage(t, dir, "", nil)
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckExec"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckExec: %v", err)
@@ -20827,9 +20784,12 @@ func TestKernel_FileReader_ExecVerdict(t *testing.T) {
 	allowOff := allowSize - 8
 	denyOff := denySize - 8
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_exec_verdict.go.tmpl"), denyOff, binary.LittleEndian.Uint64([]byte("DENYME!!")), allowOff, binary.LittleEndian.Uint64([]byte("ALLOWOK!")))
-
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "GateExec", map[string]any{
+		"ExecDenyOff":  denyOff,
+		"ExecDenyTag":  binary.LittleEndian.Uint64([]byte("DENYME!!")),
+		"ExecAllowOff": allowOff,
+		"ExecAllowTag": binary.LittleEndian.Uint64([]byte("ALLOWOK!")),
+	})
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["GateExec"]})
 	if err != nil {
 		t.Fatalf("AttachLSM GateExec: %v", err)
@@ -20845,10 +20805,10 @@ func TestKernel_FileReader_ExecVerdict(t *testing.T) {
 		t.Fatalf("denied binary error = %v, want EACCES", err)
 	}
 	var deniedCount, allowedCount uint64
-	_ = coll.Maps["Counts"].Lookup(uint32(0), &deniedCount)
-	_ = coll.Maps["Counts"].Lookup(uint32(1), &allowedCount)
+	_ = coll.Maps["ExecCounts"].Lookup(uint32(0), &deniedCount)
+	_ = coll.Maps["ExecCounts"].Lookup(uint32(1), &allowedCount)
 	if deniedCount != 1 || allowedCount != 1 {
-		t.Fatalf("Counts = (denied=%d, allowed=%d), want (1, 1)", deniedCount, allowedCount)
+		t.Fatalf("ExecCounts = (denied=%d, allowed=%d), want (1, 1)", deniedCount, allowedCount)
 	}
 }
 
@@ -20857,8 +20817,7 @@ func TestKernel_FileReader_Repeated(t *testing.T) {
 	requireKernelFileDynptrSupport(t)
 
 	binPath, _ := copySelfWithTrailer(t, 0, nil)
-	src := readTestdataFile(t, "kernel_file_reader_repeated.go")
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, "testdata", "CheckRepeated", nil)
 	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["CheckRepeated"]})
 	if err != nil {
 		t.Fatalf("AttachLSM CheckRepeated: %v", err)
@@ -20871,11 +20830,11 @@ func TestKernel_FileReader_Repeated(t *testing.T) {
 		}
 	}
 	var hits uint64
-	if err := coll.Maps["Hits"].Lookup(uint32(0), &hits); err != nil {
+	if err := coll.Maps["FileRepHits"].Lookup(uint32(0), &hits); err != nil {
 		t.Fatal(err)
 	}
 	if hits < 5 {
-		t.Fatalf("Hits = %d, want >= 5", hits)
+		t.Fatalf("FileRepHits = %d, want >= 5", hits)
 	}
 }
 
@@ -20889,15 +20848,17 @@ func TestKernel_FileReader_SocketExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
 	trailer := []byte("TELEM001")
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	trailerOff := totalSize - 8
 
-	src := fmt.Sprintf(readTestdataFile(t, "kernel_file_reader_socket_export.go.tmpl"), port, trailerOff, binary.LittleEndian.Uint64(trailer))
-
-	coll := loadKernelTestdataPackage(t, map[string]string{"main.go": src})
+	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "filereadexport"), "", map[string]any{
+		"TargetPort": port,
+		"TrailerOff": trailerOff,
+		"TrailerTag": binary.LittleEndian.Uint64(trailer),
+	})
 	if rc, err := kernelSyscallProgramRun(t, coll.Programs["InitTransport"]); err != nil || rc != 0 {
 		t.Fatalf("InitTransport rc=%d err=%v", rc, err)
 	}
@@ -21070,18 +21031,12 @@ func TestCompilePackageSelectBeyondVerifierStackReportsResourceLimit(t *testing.
 }
 
 func TestCompilePackageELFsKeepsEntriesSeparateAndSharesMaps(t *testing.T) {
-	moduleRoot := materializeModule(t, "module_import_local")
-	entryPath := filepath.Join(moduleRoot, "app", "kernel", "entry.go")
-	source, err := os.ReadFile(entryPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source = append(source, []byte(readTestdataFile(t, "compile_package_el_fs_keeps_entries_separate_and_shares_maps.go"))...)
-	if err := os.WriteFile(entryPath, source, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	dir := writeTempRuraqModule(t, map[string]string{
+		"kernel/entry.go":  readTestdataCase(t, "package_shared_maps", "kernel/entry.go"),
+		"policy/policy.go": readTestdataCase(t, "package_shared_maps", "policy/policy.go"),
+	})
 
-	objects, err := CompilePackageELFs(filepath.Dir(entryPath), nil, "", &Options{License: "GPL"})
+	objects, err := CompilePackageELFs(filepath.Join(dir, "kernel"), nil, "", &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs() error = %v", err)
 	}
@@ -27530,10 +27485,7 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 		t.Fatalf("builder515.Spec(): %v", err)
 	}
 
-	dir := writeTempRURAQModule(t, map[string]string{
-		"loops.go": readTestdataFile(t, "compile_iter_num_hybrid_selection.go"),
-	})
-	srcPath := filepath.Join(dir, "loops.go")
+	srcPath := filepath.Join("testdata", "iternum_kernel.go")
 
 	referencedKfuncs := func(t *testing.T, raw []byte, entry string) []string {
 		t.Helper()
@@ -27549,14 +27501,14 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 	}
 
 	t.Run("large_constant_loop_uses_iter_num_on_6_4_btf", func(t *testing.T) {
-		raw, err := CompileObject(srcPath, "LargeConstantLoop", ebpf.XDP, &Options{
+		raw, err := CompileObject(srcPath, "IterNumLargeConstantLoop", ebpf.XDP, &Options{
 			License:   "GPL",
 			KernelBTF: btf64,
 		})
 		if err != nil {
-			t.Fatalf("CompileObject(LargeConstantLoop, 6.4): %v", err)
+			t.Fatalf("CompileObject(IterNumLargeConstantLoop, 6.4): %v", err)
 		}
-		kfuncs := referencedKfuncs(t, raw, "LargeConstantLoop")
+		kfuncs := referencedKfuncs(t, raw, "IterNumLargeConstantLoop")
 		for _, want := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
 			if !slices.Contains(kfuncs, want) {
 				t.Fatalf("LargeConstantLoop kfuncs = %v, missing %q", kfuncs, want)
@@ -27579,8 +27531,8 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 			}
 		}
 
-		if _, err := VerifyObject(raw, "LargeConstantLoop", btf64); err != nil {
-			t.Fatalf("VerifyObject(LargeConstantLoop, 6.4): %v", err)
+		if _, err := VerifyObject(raw, "IterNumLargeConstantLoop", btf64); err != nil {
+			t.Fatalf("VerifyObject(IterNumLargeConstantLoop, 6.4): %v", err)
 		}
 
 		if bpftoolPath, lookErr := exec.LookPath("bpftool"); lookErr == nil {
@@ -27601,75 +27553,75 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 	})
 
 	t.Run("dynamic_bounded_loop_uses_iter_num_on_6_4_btf", func(t *testing.T) {
-		raw, err := CompileObject(srcPath, "DynamicBoundedLoop", ebpf.XDP, &Options{
+		raw, err := CompileObject(srcPath, "IterNumDynamicBoundedLoop", ebpf.XDP, &Options{
 			License:   "GPL",
 			KernelBTF: btf64,
 		})
 		if err != nil {
-			t.Fatalf("CompileObject(DynamicBoundedLoop, 6.4): %v", err)
+			t.Fatalf("CompileObject(IterNumDynamicBoundedLoop, 6.4): %v", err)
 		}
-		kfuncs := referencedKfuncs(t, raw, "DynamicBoundedLoop")
+		kfuncs := referencedKfuncs(t, raw, "IterNumDynamicBoundedLoop")
 		for _, want := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
 			if !slices.Contains(kfuncs, want) {
-				t.Fatalf("DynamicBoundedLoop kfuncs = %v, missing %q", kfuncs, want)
+				t.Fatalf("IterNumDynamicBoundedLoop kfuncs = %v, missing %q", kfuncs, want)
 			}
 		}
-		if _, err := VerifyObject(raw, "DynamicBoundedLoop", btf64); err != nil {
-			t.Fatalf("VerifyObject(DynamicBoundedLoop, 6.4): %v", err)
+		if _, err := VerifyObject(raw, "IterNumDynamicBoundedLoop", btf64); err != nil {
+			t.Fatalf("VerifyObject(IterNumDynamicBoundedLoop, 6.4): %v", err)
 		}
 	})
 
 	t.Run("break_and_defer_loop_uses_iter_num_on_6_4_btf", func(t *testing.T) {
-		raw, err := CompileObject(srcPath, "BreakDeferLoop", ebpf.XDP, &Options{
+		raw, err := CompileObject(srcPath, "IterNumBreakDeferLoop", ebpf.XDP, &Options{
 			License:   "GPL",
 			KernelBTF: btf64,
 		})
 		if err != nil {
-			t.Fatalf("CompileObject(BreakDeferLoop, 6.4): %v", err)
+			t.Fatalf("CompileObject(IterNumBreakDeferLoop, 6.4): %v", err)
 		}
-		kfuncs := referencedKfuncs(t, raw, "BreakDeferLoop")
+		kfuncs := referencedKfuncs(t, raw, "IterNumBreakDeferLoop")
 		for _, want := range []string{mir.BPFIterNumNewKfunc, mir.BPFIterNumNextKfunc, mir.BPFIterNumDestroyKfunc} {
 			if !slices.Contains(kfuncs, want) {
-				t.Fatalf("BreakDeferLoop kfuncs = %v, missing %q", kfuncs, want)
+				t.Fatalf("IterNumBreakDeferLoop kfuncs = %v, missing %q", kfuncs, want)
 			}
 		}
-		if _, err := VerifyObject(raw, "BreakDeferLoop", btf64); err != nil {
-			t.Fatalf("VerifyObject(BreakDeferLoop, 6.4): %v", err)
+		if _, err := VerifyObject(raw, "IterNumBreakDeferLoop", btf64); err != nil {
+			t.Fatalf("VerifyObject(IterNumBreakDeferLoop, 6.4): %v", err)
 		}
 	})
 
 	t.Run("small_constant_loop_stays_classic_on_6_4_btf", func(t *testing.T) {
-		raw, err := CompileObject(srcPath, "SmallConstantLoop", ebpf.XDP, &Options{
+		raw, err := CompileObject(srcPath, "IterNumSmallConstantLoop", ebpf.XDP, &Options{
 			License:   "GPL",
 			KernelBTF: btf64,
 		})
 		if err != nil {
-			t.Fatalf("CompileObject(SmallConstantLoop, 6.4): %v", err)
+			t.Fatalf("CompileObject(IterNumSmallConstantLoop, 6.4): %v", err)
 		}
-		kfuncs := referencedKfuncs(t, raw, "SmallConstantLoop")
+		kfuncs := referencedKfuncs(t, raw, "IterNumSmallConstantLoop")
 		for _, name := range kfuncs {
 			if strings.HasPrefix(name, "bpf_iter_num_") {
-				t.Fatalf("SmallConstantLoop unexpectedly emitted %q (kfuncs=%v)", name, kfuncs)
+				t.Fatalf("IterNumSmallConstantLoop unexpectedly emitted %q (kfuncs=%v)", name, kfuncs)
 			}
 		}
 	})
 
 	t.Run("legacy_5_15_btf_keeps_small_classic_and_rejects_unfeasible", func(t *testing.T) {
-		raw, err := CompileObject(srcPath, "SmallConstantLoop", ebpf.XDP, &Options{
+		raw, err := CompileObject(srcPath, "IterNumSmallConstantLoop", ebpf.XDP, &Options{
 			License:   "GPL",
 			KernelBTF: btf515,
 		})
 		if err != nil {
-			t.Fatalf("CompileObject(SmallConstantLoop, 5.15): %v", err)
+			t.Fatalf("CompileObject(IterNumSmallConstantLoop, 5.15): %v", err)
 		}
-		kfuncs := referencedKfuncs(t, raw, "SmallConstantLoop")
+		kfuncs := referencedKfuncs(t, raw, "IterNumSmallConstantLoop")
 		for _, name := range kfuncs {
 			if strings.HasPrefix(name, "bpf_iter_num_") {
-				t.Fatalf("SmallConstantLoop on 5.15 unexpectedly emitted %q", name)
+				t.Fatalf("IterNumSmallConstantLoop on 5.15 unexpectedly emitted %q", name)
 			}
 		}
 
-		for _, entry := range []string{"LargeConstantLoop", "DynamicBoundedLoop"} {
+		for _, entry := range []string{"IterNumLargeConstantLoop", "IterNumDynamicBoundedLoop"} {
 			_, err := CompileObject(srcPath, entry, ebpf.XDP, &Options{
 				License:   "GPL",
 				KernelBTF: btf515,
@@ -27687,28 +27639,18 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 
 func readTestdataCase(t testing.TB, archiveName, fileName string) string {
 	t.Helper()
-	path := filepath.Join("testdata", "cases", archiveName+".txtar")
+	path := filepath.Join("testdata", archiveName+".txtar")
 	archive, err := txtar.ParseFile(path)
 	if err != nil {
-		t.Fatalf("read testdata case %q: %v", path, err)
+		t.Fatalf("read testdata archive %q: %v", path, err)
 	}
 	for _, f := range archive.Files {
 		if f.Name == fileName {
 			return string(f.Data)
 		}
 	}
-	t.Fatalf("testdata case %q missing file %q", path, fileName)
+	t.Fatalf("testdata archive %q missing file %q", path, fileName)
 	return ""
-}
-
-func readTestdataFile(t testing.TB, fileName string) string {
-	t.Helper()
-	path := filepath.Join("testdata", "cases", fileName)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read testdata file %q: %v", path, err)
-	}
-	return string(raw)
 }
 
 func TestKernel515PortableBaseline(t *testing.T) {
@@ -27851,7 +27793,7 @@ func TestKernel515PortableBaseline(t *testing.T) {
 	} {
 		t.Run("reject_"+tc.file, func(t *testing.T) {
 			badSrc := readTestdataCase(t, "kernel515_rejections", tc.file)
-			badDir := writeTempRURAQModule(t, map[string]string{tc.file: badSrc})
+			badDir := writeTempRuraqModule(t, map[string]string{tc.file: badSrc})
 			_, err := newCompiler().CompilePackages(badDir, []string{"."}, "", false, &Options{
 				License: "Dual BSD/GPL",
 			})

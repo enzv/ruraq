@@ -657,6 +657,7 @@ func TestSPDXHeaders(t *testing.T) {
 func isDualLicenseTestdata(rel string) bool {
 	for _, pattern := range []string{
 		"internal/testdata/*.go",
+		"internal/testdata/*/*.go",
 		"internal/*/testdata/*.go",
 		"cmd/*/testdata/*.go",
 	} {

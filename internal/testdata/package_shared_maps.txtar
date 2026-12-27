@@ -1,0 +1,35 @@
+Multi-entry package with local import and shared BPF map.
+
+-- kernel/entry.go --
+package kernel
+
+import (
+	"example.com/testpkg/policy"
+	"os"
+
+	"ruraq.dev"
+)
+
+var Shared = make(map[uint32]uint32, 8)
+
+func ImportedEntry(ctx *ruraq.Tracepoint) {
+	if policy.Allowed(uint32(os.Getpid())) {
+		return
+	}
+}
+
+func FirstMapEntry(ctx *ruraq.Tracepoint) {
+	Shared[1] = 11
+}
+
+func SecondEntry(ctx *ruraq.Tracepoint) {
+	Shared[2] = 22
+}
+-- policy/policy.go --
+package policy
+
+const threshold uint32 = 42
+
+func Allowed(pid uint32) bool {
+	return pid >= threshold
+}
