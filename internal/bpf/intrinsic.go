@@ -21,6 +21,7 @@ import (
 
 	"ruraq.dev/internal/check"
 	"ruraq.dev/internal/diag"
+	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -547,6 +548,7 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 			}
 		case "NetnsCookie":
 			if (isContextType(rt, packagePath, "SocketFilter") || isContextType(rt, packagePath, "CgroupSKB") ||
+				isContextType(rt, packagePath, "TC") ||
 				isContextType(rt, packagePath, "Sock") || isContextType(rt, packagePath, "SockAddr") ||
 				isContextType(rt, packagePath, "SockOps") || isContextType(rt, packagePath, "SockOpt") ||
 				isContextType(rt, packagePath, "SocketMessage") || isContextType(rt, packagePath, "SKSKB")) &&
@@ -1875,6 +1877,45 @@ func (b *backend) lowerDebugPrint(call *InstructionIR) error {
 	}
 	for i, v := range []byte(message + "\x00") {
 		b.emit(asm.StoreImm(asm.R10, offset+int16(i), int64(v), asm.Byte))
+	}
+	if b.target != nil && b.target.HasProgStream {
+		// Go print/println write to BPF_STDERR (2); fmt.Print* write to BPF_STDOUT (1).
+		streamID := int32(1)
+		if call.Call != nil && (call.Call.Builtin == "print" || call.Call.Builtin == "println") {
+			streamID = 2
+		}
+		var argsOff int16
+		if len(values) > 0 {
+			var err error
+			argsOff, err = b.allocateAligned(len(values)*8, 8)
+			if err != nil {
+				return err
+			}
+			for i, value := range values {
+				if err := b.loadIR(value.ID, asm.R0); err != nil {
+					return err
+				}
+				b.normalize(asm.R0, value.Type)
+				b.emit(asm.StoreMem(asm.R10, argsOff+int16(i*8), asm.R0, asm.DWord))
+			}
+		}
+		b.emit(
+			asm.Mov.Imm(asm.R1, streamID),
+			asm.Mov.Imm(asm.R2, 0),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(offset)),
+		)
+		if len(values) > 0 {
+			b.emit(
+				asm.Mov.Reg(asm.R4, asm.R10),
+				asm.Add.Imm(asm.R4, int32(argsOff)),
+				asm.Mov.Imm(asm.R5, int32(len(values)*8)),
+			)
+		} else {
+			b.emit(asm.Mov.Imm(asm.R4, 0), asm.Mov.Imm(asm.R5, 0))
+		}
+		b.emit(kfuncCall("bpf_stream_vprintk"))
+		return nil
 	}
 	if len(values) > 3 {
 		argsOff, err := b.allocateAligned(len(values)*8, 8)
@@ -5627,9 +5668,18 @@ func (b *backend) lowerAtomicCall(call *InstructionIR) error {
 	}
 	storeMem := func(reg asm.Register) {
 		b.normalize(reg, plan.StorageType)
+		if plan.Shared && b.target != nil && b.target.HasLoadAcqStoreRel {
+			b.emit(isa.StoreRel(asm.R1, 0, reg, width))
+			return
+		}
 		b.emit(asm.StoreMem(asm.R1, 0, reg, width))
 	}
 	if plan.Operation == atomicLoad {
+		if plan.Shared && b.target != nil && b.target.HasLoadAcqStoreRel {
+			b.emit(isa.LoadAcq(asm.R0, asm.R1, 0, width))
+			b.normalize(asm.R0, plan.StorageType)
+			return storeResult(asm.R0)
+		}
 		loadMem(asm.R0)
 		return storeResult(asm.R0)
 	}

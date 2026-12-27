@@ -489,6 +489,22 @@ func compileBTFTypes(dynamicObjects *check.DynamicObjectCompilation, arena *chec
 			},
 		})
 	}
+	if slices.Contains(kfuncs, "bpf_stream_vprintk") {
+		types = append(types, &btf.Func{
+			Name:    "bpf_stream_vprintk",
+			Linkage: btf.ExternFunc,
+			Type: &btf.FuncProto{
+				Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+				Params: []btf.FuncParam{
+					{Name: "stream_id", Type: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed}},
+					{Name: "flags", Type: &btf.Int{Name: "u32", Size: 4}},
+					{Name: "fmt__str", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Int{Name: "char", Size: 1, Encoding: btf.Signed}}}},
+					{Name: "args", Type: &btf.Pointer{Target: &btf.Const{Type: &btf.Void{}}}},
+					{Name: "len__sz", Type: &btf.Int{Name: "u32", Size: 4}},
+				},
+			},
+		})
+	}
 	if dynamicObjects != nil {
 		types = append(types, check.DynamicObjectKfuncBTFTypes()...)
 		if dynamicObjects.HasTaskOwnership {
@@ -2328,7 +2344,7 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.target = targetIdentity{kind: targetKprobe, runtimeBound: true}
-		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "uprobe.multi.s", "uretprobe.multi.s", "kprobe.session", "usdt.s":
+		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "uprobe.multi.s", "uretprobe.multi.s", "kprobe.session", "uprobe.session", "usdt.s":
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.explicitSection = true

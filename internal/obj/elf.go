@@ -947,10 +947,17 @@ func RestoreArenaAddressSpaceCasts(code asm.Instructions, enc []byte, bo binary.
 	it := code.Iterate()
 	for it.Next() {
 		ins := *it.Ins
+		o := it.Offset.Bytes()
+		if ins.OpCode.Class() == asm.StXClass && ins.OpCode.Mode() == asm.AtomicMode && (ins.Constant == 0x100 || ins.Constant == 0x110) {
+			if o+asm.InstructionSize > uint64(len(enc)) {
+				return errf("atomic acq/rel at %d exceeds stream", it.Index)
+			}
+			bo.PutUint32(enc[o+4:o+8], uint32(ins.Constant))
+			continue
+		}
 		if ins.OpCode != asm.Mov.Reg(ins.Dst, ins.Dst).OpCode || ins.Dst != ins.Src || ins.Offset != 1 || ins.Constant != 1 {
 			continue
 		}
-		o := it.Offset.Bytes()
 		if o+asm.InstructionSize > uint64(len(enc)) {
 			return errf("arena cast at %d exceeds stream", it.Index)
 		}

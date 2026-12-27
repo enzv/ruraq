@@ -556,4 +556,14 @@ func TestVerifyCurrentCPUBoundsAndTrustedKfuncNonNull(t *testing.T) {
 			t.Fatalf("VerifyEmitted(LoadMemSX on ctx data) = %v, want packet pointer sign-ext error", err)
 		}
 	})
+
+	t.Run("narrow load of pointer context field rejected", func(t *testing.T) {
+		insns := asm.Instructions{
+			asm.LoadMem(asm.R0, asm.R1, 0, asm.Half),
+			asm.Return(),
+		}
+		if err := VerifyEmitted(insns, 0); err == nil || !strings.Contains(err.Error(), "narrow 2-byte load of pointer context field") {
+			t.Fatalf("VerifyEmitted(narrow ctx load) = %v, want narrow load error", err)
+		}
+	})
 }

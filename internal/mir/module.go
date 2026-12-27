@@ -70,6 +70,7 @@ type MapDirectiveBinding struct {
 	LRU, PerCPU bool
 	Queue, Perf bool
 	Bloom, Pin  bool
+	Exclusive   bool
 	Pos         token.Pos
 }
 

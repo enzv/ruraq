@@ -104,6 +104,44 @@ func (t *Task) VMAs() iter.Seq[*KernelVMA] {
 	panic(errIntrinsic)
 }
 
+// Schedule schedules fn to run in task t's context via bpf_task_work_schedule.
+// It panics when called as an ordinary Go method.
+func (t *Task) Schedule(fn func(*Task)) error {
+	panic(errIntrinsic)
+}
+
+// Signal sends POSIX signal sig to task t via bpf_send_signal_task.
+// It panics when called as an ordinary Go method.
+func (t *Task) Signal(sig uint32) error {
+	panic(errIntrinsic)
+}
+
+// TaskFromVPID looks up a task by its virtual PID in the current PID namespace
+// via bpf_task_from_vpid and returns an owned reference, or nil if not found.
+// It panics when called as an ordinary Go function.
+func TaskFromVPID(vpid int32) *Task {
+	panic(errIntrinsic)
+}
+
+// KmemCache is an opaque handle to Linux struct kmem_cache yielded by
+// [KmemCaches].
+type KmemCache struct{ _ opaque[KmemCache] }
+
+// KmemCaches iterates over kernel slab caches via bpf_iter_kmem_cache.
+// It panics when called as an ordinary Go function.
+func KmemCaches() iter.Seq[*KmemCache] {
+	panic(errIntrinsic)
+}
+
+// DMABuf is an opaque handle to Linux struct dma_buf yielded by [DMABufs].
+type DMABuf struct{ _ opaque[DMABuf] }
+
+// DMABufs iterates over active DMA buffers via bpf_iter_dmabuf.
+// It panics when called as an ordinary Go function.
+func DMABufs() iter.Seq[*DMABuf] {
+	panic(errIntrinsic)
+}
+
 // Cgroup is an opaque handle to Linux struct cgroup. References returned by
 // [CgroupFromID] or [Cgroup.Acquire] must be released with [Cgroup.Close] when
 // non-nil.
@@ -214,6 +252,12 @@ func (Arena) Alloc[T any]() *T {
 // count and rejects unproven aliases, double release, leaks, and use after
 // release.
 func (Arena) Free[T any](object *T) {
+	panic(errIntrinsic)
+}
+
+// Reserve pre-reserves pages in the arena address space via
+// bpf_arena_reserve_pages. It panics when called as an ordinary Go method.
+func (Arena) Reserve(pages uint32) error {
 	panic(errIntrinsic)
 }
 

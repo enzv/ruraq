@@ -3153,7 +3153,7 @@ func parseMapDirective(fset *token.FileSet, info *types.Info, pkg *types.Package
 	if !ok || vo.Pkg() != pkg {
 		return mir.MapDirectiveBinding{}, directiveSourceError(fset, vs.Pos(), "ruraq:map target is not a package-level variable")
 	}
-	const optErr = "requires a comma-separated option list (lru, percpu, queue, perf, bloom, pin)"
+	const optErr = "requires a comma-separated option list (lru, percpu, queue, perf, bloom, pin, exclusive)"
 	if len(args) == 0 {
 		return fail(optErr)
 	}
@@ -3165,7 +3165,7 @@ func parseMapDirective(fset *token.FileSet, info *types.Info, pkg *types.Package
 		parts[i] = a.Arg
 	}
 	b := mir.MapDirectiveBinding{VarObj: vo, Pos: pos}
-	opts := map[string]*bool{"lru": &b.LRU, "percpu": &b.PerCPU, "queue": &b.Queue, "perf": &b.Perf, "bloom": &b.Bloom, "pin": &b.Pin}
+	opts := map[string]*bool{"lru": &b.LRU, "percpu": &b.PerCPU, "queue": &b.Queue, "perf": &b.Perf, "bloom": &b.Bloom, "pin": &b.Pin, "exclusive": &b.Exclusive}
 	for _, tok := range strings.Split(strings.Join(parts, ""), ",") {
 		if f, ok := opts[tok]; ok {
 			if *f {

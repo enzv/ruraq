@@ -418,6 +418,7 @@ const (
 	MapFlagPerf
 	MapFlagBloom
 	MapFlagPin
+	MapFlagExclusive
 )
 
 const (
@@ -434,6 +435,7 @@ const (
 const (
 	BPFFlagNoPrealloc uint32 = 1 << 0
 	BPFFlagMMapable   uint32 = 1 << 10
+	BPFFlagExclusive  uint32 = 1 << 17
 )
 
 // Has reports whether all flags in f are set in m.
@@ -493,7 +495,7 @@ func LookupMapSpec(kind ebpf.MapType) (MapSpec, bool) {
 
 // ResolveMapSpec resolves a MapSpec from Go syntax kind, named ruraq type, and directive flags.
 func ResolveMapSpec(syntax MapSyntaxKind, named string, flags MapFlagMask) (MapSpec, bool) {
-	v := flags &^ MapFlagPin
+	v := flags &^ (MapFlagPin | MapFlagExclusive)
 	for _, s := range mapSpecs {
 		if s.GoSyntax == syntax && s.NamedType == named && s.Directive == v {
 			return s, true

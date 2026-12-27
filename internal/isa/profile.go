@@ -26,6 +26,11 @@ const (
 	// VMMemBase is the virtual base address for non-stack memory regions in the VM.
 	VMMemBase uint64 = 0x100000
 
+	// AtomicLoadAcq is the BPF_ATOMIC immediate for load-acquire (BPF_LOAD_ACQ).
+	AtomicLoadAcq int64 = 0x100
+	// AtomicStoreRel is the BPF_ATOMIC immediate for store-release (BPF_STORE_REL).
+	AtomicStoreRel int64 = 0x110
+
 	signBit64 uint64 = 1 << 63
 	maxUint64        = ^uint64(0)
 	u32              = uint64(^uint32(0))
@@ -270,6 +275,13 @@ type Target struct {
 	HasPercpuKptr        bool
 	HasSessionProbe      bool
 	HasUniversalPidTgid  bool
+	HasLoadAcqStoreRel   bool
+	HasSignedArenaLoad   bool
+	HasStringKfuncs      bool
+	HasProgStream        bool
+	HasPrivateStack      bool
+	HasArrayNullElision  bool
+	HasUptr              bool
 	HasRegPairRet16      bool
 	HasArenaTags         bool
 	HasKsockWQAndSendto  bool
@@ -494,12 +506,19 @@ func TargetForBTF(spec *btf.Spec) Target {
 	t.HasMapElemCount = hasName("bpf_map_sum_elem_count")
 	t.HasBPFThrow = hasName("bpf_throw")
 	t.HasSessionProbe = hasName("bpf_session_is_return") || hasName("bpf_session_cookie")
+	t.HasStringKfuncs = hasName("bpf_strcasecmp") || hasName("bpf_strcmp")
+	t.HasProgStream = hasName("bpf_stream_vprintk")
 	t.HasKsockWQAndSendto = hasName("bpf_ksock_sendto")
 	t.HasArenaTags = hasName("bpf_arena_alloc_pages") && hasArenaTag(spec)
-	hasModern612 := t.HasBPFThrow || t.HasSessionProbe ||
+	hasModern618 := t.HasStringKfuncs || t.HasProgStream ||
+		hasName("bpf_task_work_schedule_resume") || hasName("bpf_dynptr_from_skb_meta") ||
+		hasName("bpf_xdp_pull_data") || hasName("bpf_arena_reserve_pages") ||
+		hasName("bpf_local_irq_save") || hasName("bpf_load_acq_store_rel") ||
+		t.HasKsockWQAndSendto
+	hasModern612 := hasModern618 || t.HasBPFThrow || t.HasSessionProbe ||
 		hasName("bpf_iter_bits_new") || hasName("bpf_preempt_disable") ||
 		hasName("bpf_crypto_ctx_create") || hasName("bpf_xdp_flow_lookup") ||
-		hasName("bpf_global_arg_tags") || t.HasKsockWQAndSendto
+		hasName("bpf_global_arg_tags")
 	hasCPUv4 := hasModern612 || t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
 		hasName("bpf_cpumask_create") || hasName("bpf_rbtree_add_impl") ||
 		hasName("bpf_cpuv4")
@@ -517,6 +536,13 @@ func TargetForBTF(spec *btf.Spec) Target {
 		t.HasFastcall = true
 		t.HasPercpuKptr = true
 		t.HasUniversalPidTgid = true
+	}
+	if hasModern618 {
+		t.HasLoadAcqStoreRel = true
+		t.HasSignedArenaLoad = true
+		t.HasPrivateStack = true
+		t.HasArrayNullElision = true
+		t.HasUptr = true
 	}
 	if hasName("bpf_may_goto") {
 		t.HasMayGoto = true
@@ -611,6 +637,38 @@ func (c CallConvention) ValidateEffects() error {
 	return nil
 }
 
+// LoadAcq builds a BPF_ATOMIC load-acquire instruction: dst = load_acq(*(size *)(src + off)).
+func LoadAcq(dst, src asm.Register, offset int16, size asm.Size) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.StXClass).SetMode(asm.AtomicMode).SetSize(size),
+		Dst:      dst,
+		Src:      src,
+		Offset:   offset,
+		Constant: AtomicLoadAcq,
+	}
+}
+
+// StoreRel builds a BPF_ATOMIC store-release instruction: store_rel(*(size *)(dst + off), src).
+func StoreRel(dst asm.Register, offset int16, src asm.Register, size asm.Size) asm.Instruction {
+	return asm.Instruction{
+		OpCode:   asm.OpCode(asm.StXClass).SetMode(asm.AtomicMode).SetSize(size),
+		Dst:      dst,
+		Src:      src,
+		Offset:   offset,
+		Constant: AtomicStoreRel,
+	}
+}
+
+// IsLoadAcq reports whether i is a BPF_LOAD_ACQ atomic load instruction.
+func IsLoadAcq(i asm.Instruction) bool {
+	return i.OpCode.Class() == asm.StXClass && i.OpCode.Mode() == asm.AtomicMode && i.Constant == AtomicLoadAcq
+}
+
+// IsStoreRel reports whether i is a BPF_STORE_REL atomic store instruction.
+func IsStoreRel(i asm.Instruction) bool {
+	return i.OpCode.Class() == asm.StXClass && i.OpCode.Mode() == asm.AtomicMode && i.Constant == AtomicStoreRel
+}
+
 // Validate checks whether instruction i is permitted by InstructionForms f.
 func (f InstructionForms) Validate(i asm.Instruction) error {
 	op := i.OpCode
@@ -646,9 +704,10 @@ func (f InstructionForms) Validate(i asm.Instruction) error {
 				(f.WideImmediateLoads && i.IsConstantLoad(asm.DWord)))
 	case asm.LdXClass, asm.StClass, asm.StXClass:
 		isMem := mode == asm.MemMode || (cls == asm.LdXClass && mode == asm.MemSXMode && sz != asm.DWord)
+		isAcqRel := IsLoadAcq(i) || IsStoreRel(i)
 		isAtomic := cls == asm.StXClass && mode == asm.AtomicMode &&
-			(sz == asm.Word || sz == asm.DWord) &&
-			slices.Contains(f.AtomicOperations, op.AtomicOp())
+			(isAcqRel || ((sz == asm.Word || sz == asm.DWord) &&
+				slices.Contains(f.AtomicOperations, op.AtomicOp())))
 		ok = slices.Contains(f.MemorySizes, sz) && (isMem || isAtomic)
 	}
 	if !ok {
@@ -704,6 +763,20 @@ func (f InstructionForms) Effect(i asm.Instruction) InsnEffect {
 		eff.ReadsSrc = true
 	case asm.StClass, asm.StXClass:
 		eff.MemSize = uint8(op.Size().Sizeof())
+		if IsLoadAcq(i) {
+			eff.IsAtomic = true
+			eff.IsMemoryLoad = true
+			eff.WritesDst = true
+			eff.ReadsSrc = true
+			break
+		}
+		if IsStoreRel(i) {
+			eff.IsAtomic = true
+			eff.IsMemoryStore = true
+			eff.ReadsDst = true
+			eff.ReadsSrc = true
+			break
+		}
 		eff.IsMemoryStore = true
 		eff.ReadsDst = true
 		eff.ReadsSrc = cls == asm.StXClass
@@ -2046,16 +2119,22 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 			pc++
 		case asm.LdXClass, asm.StClass, asm.StXClass:
 			sz := op.Size().Sizeof()
+			acq := IsLoadAcq(in)
+			rel := IsStoreRel(in)
 			atom := cls == asm.StXClass && op.Mode() == asm.AtomicMode
 			addrBase := r[in.Dst]
-			if cls == asm.LdXClass {
+			if cls == asm.LdXClass || acq {
 				addrBase = r[in.Src]
 			}
-			b, err := e.resolve(addrBase, in.Offset, sz, cls != asm.LdXClass, atom)
+			b, err := e.resolve(addrBase, in.Offset, sz, cls != asm.LdXClass && !acq, atom)
 			if err != nil {
 				return err
 			}
 			switch {
+			case acq:
+				r[in.Dst] = ReadLE(b)
+			case rel:
+				WriteLE(b, r[in.Src])
 			case cls == asm.LdXClass:
 				val := ReadLE(b)
 				if op.Mode() == asm.MemSXMode {

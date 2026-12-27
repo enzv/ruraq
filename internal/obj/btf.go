@@ -904,6 +904,11 @@ func PercpuKptrType(s *btf.Struct) btf.Type {
 	return btfPtr(&btf.TypeTag{Type: s, Value: "percpu_kptr"})
 }
 
+// UptrType wraps s in a pointer tagged with the kernel uptr BTF type tag.
+func UptrType(s *btf.Struct) btf.Type {
+	return btfPtr(&btf.TypeTag{Type: s, Value: "uptr"})
+}
+
 func FunctionBTFMetadata(sig FuncSignature, srcPkg string, sizes types.Sizes) (*btf.Func, error) {
 	if sig.Name == "" {
 		return nil, errf("unnamed BPF function")

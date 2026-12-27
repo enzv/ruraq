@@ -990,4 +990,14 @@ func TestGlobalSubprogArgTagsAndPercpuKptr(t *testing.T) {
 	if !ok || pTag.Value != "percpu_kptr" {
 		t.Fatalf("PercpuKptrType target = %#v, want TypeTag(percpu_kptr)", pPtr.Target)
 	}
+
+	up := UptrType(&btf.Struct{Name: "user_state"})
+	uPtr, ok := up.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("UptrType returned %T, want *btf.Pointer", up)
+	}
+	uTag, ok := uPtr.Target.(*btf.TypeTag)
+	if !ok || uTag.Value != "uptr" {
+		t.Fatalf("UptrType target = %#v, want TypeTag(uptr)", uPtr.Target)
+	}
 }

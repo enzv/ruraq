@@ -1153,6 +1153,11 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 				return diag.Errorf("pre-emit: insn %d (%v) sign-extending load of packet pointer field at ctx offset %d is disallowed", pc, inst, off)
 			}
 		}
+		if src.Class == PtrCtx && sz < 4 && src.Flags&FlagOffsetKnown != 0 {
+			if off := src.Off + int32(inst.Offset); off >= 0 && off < 8 {
+				return diag.Errorf("pre-emit: insn %d (%v) narrow %d-byte load of pointer context field at offset %d is disallowed", pc, inst, sz, off)
+			}
+		}
 		if sz == 8 {
 			v := ValPtr(PtrUnknown, 0, 0, 0)
 			v.Align = 1
@@ -1168,6 +1173,22 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 
 	case asm.StClass, asm.StXClass:
 		sz := int32(eff.MemSize)
+		if IsLoadAcq(inst) {
+			src := regs[inst.Src]
+			if src.Class == PtrStack && src.Flags&FlagOffsetKnown != 0 {
+				off := src.Off + int32(inst.Offset)
+				if err := checkStackAccess(pc, inst, off, sz, *iterSlots, maxStack, false); err != nil {
+					return err
+				}
+			}
+			if sz < 8 {
+				lim := (uint64(1) << uint(sz*8)) - 1
+				regs[inst.Dst] = ValRange(0, lim, 0, int64(lim))
+			} else {
+				regs[inst.Dst] = ValUnknownScalar()
+			}
+			return nil
+		}
 		dst := regs[inst.Dst]
 		if class == asm.StClass && dst.Class == PtrCtx {
 			return diag.Errorf("pre-emit: insn %d (%v) uses StoreImm on context pointer %s", pc, inst, inst.Dst)

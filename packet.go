@@ -79,6 +79,23 @@ func (*XDP) RXVLANTag() (uint16, uint16, error) {
 	return 0, 0, syscall.ENODATA
 }
 
+// Pull linearizes up to n bytes of non-linear XDP fragments into the linear
+// head buffer via bpf_xdp_pull_data and invalidates previous packet views.
+func (*XDP) Pull(n uint32) error {
+	return nil
+}
+
+// Shrink trims head bytes from the front and tail bytes from the end of the
+// XDP packet via bpf_xdp_shrink_data and invalidates previous packet views.
+func (x *XDP) Shrink(head, tail uint32) error {
+	total := uint64(head) + uint64(tail)
+	if total > uint64(len(x.Data)) {
+		return syscall.EINVAL
+	}
+	x.Data = x.Data[head : uint64(len(x.Data))-uint64(tail)]
+	return nil
+}
+
 // TC identifies the opaque __sk_buff context used by supported packet
 // hooks. The selected hook determines which methods can be used.
 type TC struct {
@@ -96,6 +113,14 @@ func (*TC) Redirect(dev net.Interface) Verdict {
 	}
 	return Redirect
 }
+
+// MetadataBytes returns the packet's custom metadata buffer via
+// bpf_dynptr_from_skb_meta.
+func (*TC) MetadataBytes() []byte { return nil }
+
+// NetnsCookie returns the network namespace cookie for the packet via
+// bpf_get_netns_cookie.
+func (*TC) NetnsCookie() uint64 { return 0 }
 
 // CgroupSKB identifies a read-only cgroup socket-buffer program. Its
 // ingress or egress attach type is selected by the ELF section.

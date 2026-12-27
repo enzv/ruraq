@@ -924,6 +924,17 @@ func buildContractSpecs() []ContractSpec {
 			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
 		},
 		{
+			ID:            106,
+			Name:          "uprobe.session",
+			SectionPrefix: "uprobe.session",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			AttachType:    eb.AttachTraceUprobeMulti,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractAllowTargetSlash,
+		},
+		{
 			ID:            76,
 			Name:          "xdp",
 			SectionPrefix: "xdp",

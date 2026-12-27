@@ -18932,8 +18932,11 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"CurrentTask":                true,
 		"CurrentCgroupID":            true,
 		"CgroupFromID":               true,
+		"TaskFromVPID":               true,
 		"Tasks":                      true,
 		"Bits":                       true,
+		"KmemCaches":                 true,
+		"DMABufs":                    true,
 		"AttachCookie":               true,
 		"TracedFuncIP":               true,
 		"FieldExists":                true,
@@ -18946,6 +18949,8 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*Task).UnderCgroup":        true,
 		"(*Task).Threads":            true,
 		"(*Task).VMAs":               true,
+		"(*Task).Schedule":           true,
+		"(*Task).Signal":             true,
 		"(*Cgroup).Acquire":          true,
 		"(*Cgroup).Close":            true,
 		"(*Cgroup).Tasks":            true,
@@ -18959,6 +18964,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*BinaryParameters).ReadAt": true,
 		"(Arena).Alloc":              true,
 		"(Arena).Free":               true,
+		"(Arena).Reserve":            true,
 		"(CPUMap).Redirect":          true,
 		"(XSKMap).Redirect":          true,
 		"(*RawTracepoint).Arg":       true,
@@ -20288,5 +20294,14 @@ func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 	// IsNullableBTFParamName detects __nullable suffix on tp_btf parameters.
 	if !check.IsNullableBTFParamName("skb__nullable") || check.IsNullableBTFParamName("skb") {
 		t.Fatal("IsNullableBTFParamName mismatch")
+	}
+
+	// uprobe.session contract uses AttachTraceUprobeMulti and allows target slashes.
+	upSess, ok := mir.LookupContractBySection("uprobe.session/bin/sh:main")
+	if !ok {
+		t.Fatal("LookupContractBySection(uprobe.session/bin/sh:main) not found")
+	}
+	if upSess.ProgType != ebpf.Kprobe || upSess.AttachType != ebpf.AttachTraceUprobeMulti {
+		t.Fatalf("LookupContractBySection(uprobe.session) = %+v, want Kprobe + AttachTraceUprobeMulti", upSess)
 	}
 }

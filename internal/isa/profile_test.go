@@ -774,3 +774,35 @@ func TestModernTargetAndMayGotoVM(t *testing.T) {
 		t.Fatalf("InterpretObject(MayGotoLoop) = %d, want 1024", got)
 	}
 }
+
+func TestLoadAcqStoreRelVMAndTarget(t *testing.T) {
+	t.Parallel()
+
+	spec := buildBTFSpec(t,
+		btfVoidFunc("bpf_stream_vprintk"),
+		btfVoidFunc("bpf_strcasecmp"),
+	)
+	tgt := TargetForBTF(spec)
+	if !tgt.HasLoadAcqStoreRel || !tgt.HasSignedArenaLoad || !tgt.HasStringKfuncs || !tgt.HasProgStream || !tgt.HasPrivateStack || !tgt.HasArrayNullElision || !tgt.HasUptr {
+		t.Fatalf("TargetForBTF(stream+string) = %+v, want all acqu/rel, stream, string, and uptr capabilities", tgt)
+	}
+
+	// Store-release 0x12345678 into stack[-8], load-acquire back into R0.
+	insns := asm.Instructions{
+		asm.Mov.Imm(asm.R2, 0x12345678),
+		StoreRel(asm.R10, -8, asm.R2, asm.DWord),
+		LoadAcq(asm.R0, asm.R10, -8, asm.DWord),
+		asm.Return(),
+	}
+	if err := VerifyEmitted(insns, 8); err != nil {
+		t.Fatalf("VerifyEmitted(LoadAcq/StoreRel) failed: %v", err)
+	}
+	var st VMState
+	st.Regs[asm.R10] = MaxStackBytes
+	if err := Interpret(insns, &st, 16); err != nil {
+		t.Fatalf("Interpret(LoadAcq/StoreRel) error = %v", err)
+	}
+	if st.Regs[asm.R0] != 0x12345678 {
+		t.Fatalf("Interpret(LoadAcq/StoreRel) R0 = %#x, want 0x12345678", st.Regs[asm.R0])
+	}
+}

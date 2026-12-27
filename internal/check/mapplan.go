@@ -1329,6 +1329,9 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		OmitBTFValue:   contract.OmitBTFValue,
 		OmitMaxEntries: contract.OmitMaxEntries,
 	}
+	if global.MapDirective != nil && global.MapDirective.Exclusive {
+		resource.MapFlags |= mir.BPFFlagExclusive
+	}
 	if isNative {
 		typ := types.Unalias(object.Type())
 		switch contract.Kind {
