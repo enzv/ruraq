@@ -212,22 +212,54 @@ func stFields(st *types.Struct) []*types.Var {
 }
 
 var UAPIContextLayouts = func() map[string]*btf.Struct {
-	m := map[string]*btf.Struct{}
-	for _, s := range []string{
-		"bpf_sock:16:u:family=4,type=8,protocol=12", "bpf_sock_addr:40:u:family=28,type=32,protocol=36",
-		"bpf_sockopt:40:s:level=24,optname=28,optlen=32,retval=36", "bpf_sock_ops:72:u:op=0,local_port=68",
-		"bpf_cgroup_dev_ctx:12:u:minor=8", "bpf_sysctl:8:u:file_pos=4", "bpf_sk_lookup:64:u:local_port=60",
-	} {
-		p := strings.Split(s, ":")
-		sz, _ := strconv.Atoi(p[1])
-		t := btfInt("uapi_scalar", 4, map[bool]btf.IntEncoding{true: btf.Signed}[p[2] == "s"])
-		var ms []btf.Member
-		for _, f := range strings.Split(p[3], ",") {
-			fn, fo, _ := strings.Cut(f, "=")
-			off, _ := strconv.Atoi(fo)
-			ms = append(ms, kpM(fn, uint32(off)*8, t))
+	type uapiField struct {
+		name   string
+		offset uint32
+	}
+	type uapiLayout struct {
+		name     string
+		size     uint32
+		encoding btf.IntEncoding
+		fields   []uapiField
+	}
+	layouts := []uapiLayout{
+		{
+			name: "bpf_sock", size: 16, encoding: btf.Unsigned,
+			fields: []uapiField{{name: "family", offset: 4}, {name: "type", offset: 8}, {name: "protocol", offset: 12}},
+		},
+		{
+			name: "bpf_sock_addr", size: 40, encoding: btf.Unsigned,
+			fields: []uapiField{{name: "family", offset: 28}, {name: "type", offset: 32}, {name: "protocol", offset: 36}},
+		},
+		{
+			name: "bpf_sockopt", size: 40, encoding: btf.Signed,
+			fields: []uapiField{{name: "level", offset: 24}, {name: "optname", offset: 28}, {name: "optlen", offset: 32}, {name: "retval", offset: 36}},
+		},
+		{
+			name: "bpf_sock_ops", size: 72, encoding: btf.Unsigned,
+			fields: []uapiField{{name: "op", offset: 0}, {name: "local_port", offset: 68}},
+		},
+		{
+			name: "bpf_cgroup_dev_ctx", size: 12, encoding: btf.Unsigned,
+			fields: []uapiField{{name: "minor", offset: 8}},
+		},
+		{
+			name: "bpf_sysctl", size: 8, encoding: btf.Unsigned,
+			fields: []uapiField{{name: "file_pos", offset: 4}},
+		},
+		{
+			name: "bpf_sk_lookup", size: 64, encoding: btf.Unsigned,
+			fields: []uapiField{{name: "local_port", offset: 60}},
+		},
+	}
+	m := make(map[string]*btf.Struct, len(layouts))
+	for _, layout := range layouts {
+		t := btfInt("uapi_scalar", 4, layout.encoding)
+		members := make([]btf.Member, 0, len(layout.fields))
+		for _, field := range layout.fields {
+			members = append(members, kpM(field.name, field.offset*8, t))
 		}
-		m[p[0]] = kpS(p[0], uint32(sz), ms...)
+		m[layout.name] = kpS(layout.name, layout.size, members...)
 	}
 	return m
 }()
@@ -663,9 +695,25 @@ var (
 		p := kp("PtraceRegs", "pt_regs", 88)
 		p.Fields = map[string]string{"Pc": "ip"}
 		ul := btfInt("unsigned long", 8, 0)
-		for i, kv := range strings.Fields("Rip:ip Rax:ax Orig_rax:orig_ax Rdi:di Rsi:si Rdx:dx Rcx:cx R8:r8 R9:r9 Rsp:sp Rbp:bp") {
-			g, b, _ := strings.Cut(kv, ":")
-			p.Root.Members, p.Fields[g] = append(p.Root.Members, kpM(b, uint32(i*64), ul)), b
+		regFields := []struct {
+			goName     string
+			kernelName string
+		}{
+			{"Rip", "ip"},
+			{"Rax", "ax"},
+			{"Orig_rax", "orig_ax"},
+			{"Rdi", "di"},
+			{"Rsi", "si"},
+			{"Rdx", "dx"},
+			{"Rcx", "cx"},
+			{"R8", "r8"},
+			{"R9", "r9"},
+			{"Rsp", "sp"},
+			{"Rbp", "bp"},
+		}
+		for i, f := range regFields {
+			p.Root.Members = append(p.Root.Members, kpM(f.kernelName, uint32(i*64), ul))
+			p.Fields[f.goName] = f.kernelName
 		}
 		return p
 	}()

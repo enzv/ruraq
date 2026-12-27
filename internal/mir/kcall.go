@@ -137,42 +137,6 @@ func (op OpSpec) AllowsProgType(pt eb.ProgramType) bool {
 	return op.AllowedKinds == 0 || (uint(pt) < 64 && op.AllowedKinds&(1<<uint(pt)) != 0)
 }
 
-func decArgs(s string) (a [5]ArgKind) {
-	for i := 0; i < len(s) && i < 5; i++ {
-		if j := st.IndexByte("scpbzmkvfnlotag", s[i]); j >= 0 {
-			a[i] = ArgKind(j + 1)
-		}
-	}
-	return a
-}
-
-func decBits(tab, s string) (m uint16) {
-	for i := range len(s) {
-		if j := st.IndexByte(tab, s[i]); j >= 0 {
-			m |= 1 << uint(j)
-		}
-	}
-	return m
-}
-
-func decFlags(s string) OpFlags { return OpFlags(decBits("GSILPNRDAW", s)) }
-
-func decEnum(tab, s string) uint8 {
-	if s != "" {
-		if i := st.IndexByte(tab, s[0]); i >= 0 {
-			return uint8(i)
-		}
-	}
-	return 0
-}
-
-func fld(p []string, i int) string {
-	if i < len(p) {
-		return p[i]
-	}
-	return ""
-}
-
 func findSpec[T any](s []T, pred func(T) bool) (T, bool) {
 	for _, x := range s {
 		if pred(x) {
@@ -186,359 +150,1960 @@ func findSpec[T any](s []T, pred func(T) bool) (T, bool) {
 var opSpecTable = buildOpSpecTable()
 
 func buildOpSpecTable() []OpSpec {
-	m := ProgTypeMask
-	cC, cA, sy, ls, sk, xd, cg, lx := eb.SchedCLS, eb.SchedACT, eb.Syscall, eb.LSM, eb.SkSKB, eb.XDP, eb.CGroupSKB, eb.LWTXmit
-	mL := [...]uint64{
-		0, m(xd), m(cC, cA), m(cC, cA, eb.Netfilter, cg, sk), m(sk), m(eb.SkMsg), m(sy), m(ls), m(sy, ls),
-		m(xd, cC, cA), m(cC, cA, lx), m(eb.CGroupSock), m(eb.CGroupSockAddr), m(eb.CGroupSockopt),
-		m(cg), m(eb.SockOps), m(eb.CGroupDevice), m(eb.CGroupSysctl), m(eb.Kprobe), m(eb.PerfEvent),
-		m(eb.LircMode2), m(eb.Netfilter), m(eb.FlowDissector), m(eb.SkLookup), m(eb.RawTracepoint, eb.RawTracepointWritable),
-		m(eb.Tracing), m(eb.SocketFilter), m(eb.SkReuseport), m(eb.LWTIn, eb.LWTOut, lx, eb.LWTSeg6Local),
-	}
-	mk := func(s string) uint64 { return mL[decEnum("0XTKSMYLZRWabcdeghijknpqrtuvw", s)] }
-	exp := func(s string) string {
-		return st.ReplaceAll(st.ReplaceAll(s, "~", "(*ruraq."), "@", "ruraq.")
-	}
-	const lcT, resT, retT = "NABRID", "NTKASDIWXEC", "VSEPNBDLG"
-	sp := st.Split
-	var ops []OpSpec
-	add := func(cat OpCategory, sym string, fn ba.BuiltinFunc, kf, mS, flS, lcS, rS, aS, retS string) {
-		ops = append(ops, OpSpec{
-			GoSym:        sym,
-			Category:     cat,
-			Helper:       fn,
-			Kfunc:        kf,
-			AllowedKinds: mk(mS),
-			Flags:        decFlags(flS),
-			Lifecycle:    LifecycleKind(decEnum(lcT, lcS)),
-			Resource:     ResourceKind(decEnum(resT, rS)),
-			Args:         decArgs(aS),
-			Ret:          RetKind(decEnum(retT, retS)),
-		})
-	}
-	for _, r := range sp(`task_acquire|N|t|GRN|A|T||~Task).Acquire
-task_release|V|t|GD|R|T||~Task).Close
-rcu_read_lock|V||G
-rcu_read_unlock|V||G
-ksock_create|N|psp|GSLN|A|X|Y|@ksockCreate
-ksock_connect|E|tps|GSLW|B|X|Y|@ksockConnect
-ksock_acquire|N|t|GRN|A|X|Z|@ksockAcquire
-ksock_send|E|tbz|GSLW|B|X|Z|@ksockSend
-ksock_sendto|E|tbzps|GSLW|B|X|Z|(*net.UDPConn).WriteToUDPAddrPort
-ksock_release|V|t|GD|R|X|Z|@ksockRelease
-dynptr_from_file|E|tfl|GSL|I|D|L|@fileDynptrFromFile
-dynptr_file_discard|E|l|GLD|D|D|L|@fileDynptrDiscard
-dynptr_from_xdp|E|cfl||I|D|X
-dynptr_from_skb|E|cfl||I|D|K
-iter_num_new|E|lss|G|I|I
-iter_num_next|N|l|GN|B|I
-iter_num_destroy|V|l|GD|D|I
-obj_new_impl|N|op|GN|A|K
-obj_drop_impl|V|tp|GD|R|K
-arena_alloc_pages|N|apssf|GNA|A|A||@Arena.Alloc
-arena_free_pages|V|aps|GDA|R|A||@Arena.Free
-res_spin_lock_irqsave|E|pp|G|A|S
-res_spin_unlock_irqrestore|V|pp|GD|R|S
-wq_init|E|pmf|G|I|W
-wq_set_callback|E|pnf|G||W
-wq_set_callback_impl|E|pnfp|G||W
-wq_start|E|pf|GS||W
-lookup_user_key|N|sf|GSLN|A|E
-lookup_system_key|N|s|GN|A|E
-key_put|V|t|GD|R|E
-verify_pkcs7_signature|E|lltf|GSL
-tcp_raw_gen_syncookie_ipv4|S|ppss||R
-tcp_raw_check_syncookie_ipv4|E|pp||R
-tcp_raw_gen_syncookie_ipv6|S|ppss||R
-tcp_raw_check_syncookie_ipv6|E|pp||R
-xdp_ct_lookup|N|cpsps|N|A|C|X
-xdp_ct_alloc|N|cpsps|N|A|C|X
-skb_ct_lookup|N|cpsps|N|A|C|T
-skb_ct_alloc|N|cpsps|N|A|C|T
-ct_insert_entry|N|t|N|A|C|R
-ct_release|V|t|D|R|C|R
-ct_set_timeout|V|ts||B|C|R
-ct_change_timeout|E|ts||B|C|R
-ct_set_status|E|ts||B|C|R
-ct_change_status|E|ts||B|C|R
-ct_set_nat_info|E|tps||B|C|R`, "\n") {
-		p := sp(r, "|")
-		kf, sym := "bpf_"+p[0], exp(fld(p, 7))
-		if sym == "" {
-			sym = kf
-		}
-		add(KfuncCall, sym, 0, kf, fld(p, 6), fld(p, 3), fld(p, 4), fld(p, 5), p[2], p[1])
-	}
-	hFns := []ba.BuiltinFunc{
-		ba.FnTracePrintk, ba.FnGetCurrentPidTgid, ba.FnGetCurrentPidTgid, ba.FnKtimeGetNs,
-		ba.FnGetSmpProcessorId, ba.FnGetCurrentUidGid, ba.FnGetCurrentUidGid, ba.FnGetCurrentComm,
-		ba.FnGetPrandomU32, ba.FnProbeReadKernel, ba.FnProbeReadUser, ba.FnGetStackid, ba.FnGetStack,
-		ba.FnGetCurrentTaskBtf, ba.FnTaskPtRegs, ba.FnTaskStorageGet, ba.FnTaskStorageDelete,
-		ba.FnMapLookupElem, ba.FnMapLookupPercpuElem, ba.FnMapUpdateElem, ba.FnMapDeleteElem,
-		ba.FnMapPushElem, ba.FnMapPopElem, ba.FnMapPeekElem, ba.FnForEachMapElem,
-		ba.FnSpinLock, ba.FnSpinUnlock, ba.FnTimerInit, ba.FnTimerSetCallback, ba.FnTimerStart,
-		ba.FnRingbufOutput, ba.FnRingbufReserve, ba.FnRingbufSubmit, ba.FnRingbufDiscard,
-		ba.FnPerfEventOutput, ba.FnTailCall, ba.FnSendSignal, ba.FnRedirect, ba.FnRedirect,
-		ba.FnRedirectMap, ba.FnSkRedirectMap, ba.FnSkRedirectHash, ba.FnMsgRedirectMap, ba.FnMsgRedirectHash,
-		ba.FnXdpAdjustHead, ba.FnXdpAdjustTail, ba.FnXdpAdjustMeta, ba.FnXdpGetBuffLen,
-		ba.FnSkbStoreBytes, ba.FnSkbChangeTail, ba.FnKptrXchg, ba.FnDynptrRead,
-		ba.FnGetAttachCookie, ba.FnGetFuncIp, ba.FnGetNetnsCookie,
-		ba.FnGetsockopt, ba.FnSetsockopt,
-		ba.FnLoop, ba.FnUserRingbufDrain, ba.FnDynptrData,
-		ba.FnKtimeGetTaiNs, ba.FnStrtol, ba.FnStrtoul, ba.FnStrncmp, ba.FnTraceVprintk,
-		ba.FnCopyFromUserTask, ba.FnFindVma, ba.FnKallsymsLookupName, ba.FnGetBranchSnapshot,
-		ba.FnGetRetval, ba.FnSetRetval,
-		ba.FnGetFuncArg, ba.FnGetFuncRet, ba.FnGetFuncArgCnt,
-		ba.FnSkcToUnixSock, ba.FnSkcToMptcpSock, ba.FnImaFileHash,
-	}
-	hRows := sp(`E|bzsss||G
-S||os.Getpid
-S||golang.org/x/sys/unix.Gettid
-S||time.Now
-S||@CurrentCPU
-S||os.Getuid
-S||os.Getgid
-E|bz|~Task).Comm
-S||math/rand/v2.Uint32
-E|bzp|@ProbeReadKernel|G
-E|bzp|@ProbeReadUser|G
-S|cmf
-S|cbzf
-P||@CurrentTask|G||B|T
-P|t|~Task).Registers|G||B|T
-N|mtvf||G|||T
-E|mt||G|||T
-N|mk
-N|mks
-E|mkvf
-E|mk
-E|mvf
-E|mv
-E|mv
-S|mnpf
-V|p|(*sync.Mutex).Lock|||A|S
-V|p|(*sync.Mutex).Unlock|D||R|S
-E|pmf||L||I
-E|pn||L
-E|psf|time.AfterFunc|L
-E|mbzf||L
-N|mzf||LN||A
-V|pf||LD||R
-V|pf||LD||R
-E|cmfbz||L
-V|cms||L
-E|s
-D|sf|~XDP).Redirect||R
-D|sf|~TC).Redirect||T
-D|msf|||X
-D|cmsf|~SKSKB).Redirect||S
-D|cmkf|||S
-D|cmsf|~SocketMessage).Redirect||M
-D|cmkf|||M
-E|cs|~XDP).AdjustHead|I|X
-E|cs|~XDP).AdjustTail|I|X
-E|cs||I|X
-S|c||P|X
-E|csbzf||I|W
-E|csf||I|T
-N|pp||N||A|K
-E|bzlsf||||B|D
-S|c|@AttachCookie
-S|c|@TracedFuncIP
-S|c|bpf_get_netns_cookie
-E|cssbz|(*ruraq.SockOps).SockOpt
-E|cssbz|(*ruraq.SockOps).SetSockOpt
-S|sfnf
-S|mnpf
-N|lss
-S||@TAITime
-S|bzfp
-S|bzfp
-S|bzp
-E|bzps|G
-E|tbzpf|~Task).ReadUser|GSL
-E|tsnpf|G
-E|bzff|G
-S|bzf|G
-S|c
-E|cs
-E|csp|~Tracing).FuncArg
-E|cp|~Tracing).FuncRet
-S|c|~Tracing).FuncArgCount
-N|p
-N|p
-S|pbz|GSL`, "\n")
-	for i, fn := range hFns {
-		p := sp(hRows[i], "|")
-		sym := exp(fld(p, 2))
-		if sym == "" {
-			sym = fn.String()
-		}
-		add(HelperCall, sym, fn, "", fld(p, 4), fld(p, 3), fld(p, 5), fld(p, 6), fld(p, 1), p[0])
-	}
-	batch := func(cat OpCategory, pfx string, mask uint64, fl OpFlags, ret RetKind, a, names string) {
-		da := decArgs(a)
-		for _, s := range st.Fields(names) {
-			ops = append(ops, OpSpec{
-				GoSym:        pfx + s,
-				Category:     cat,
-				AllowedKinds: mask,
-				Flags:        fl,
-				Args:         da,
-				Ret:          ret,
-			})
-		}
-	}
-	for _, it := range st.Fields("XDP:X TC:T CgroupSKB:d SocketFilter:u LWT:w SKSKB:S SocketMessage:M ReusePort:v FlowDissector:n SockOpt:c") {
-		r, k, _ := st.Cut(it, ":")
-		ops = append(ops, OpSpec{
-			GoSym:        "(*ruraq." + r + ").Bytes",
+	return []OpSpec{
+		{
+			GoSym:     "(*ruraq.Task).Acquire",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_task_acquire",
+			Flags:     RequireGPL | OpRetNull | OpRCU,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResTask,
+			Args:      [5]ArgKind{ArgTrusted},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "(*ruraq.Task).Close",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_task_release",
+			Flags:     RequireGPL | OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Resource:  ResTask,
+			Args:      [5]ArgKind{ArgTrusted},
+		},
+		{
+			GoSym:    "bpf_rcu_read_lock",
+			Category: KfuncCall,
+			Kfunc:    "bpf_rcu_read_lock",
+			Flags:    RequireGPL,
+		},
+		{
+			GoSym:    "bpf_rcu_read_unlock",
+			Category: KfuncCall,
+			Kfunc:    "bpf_rcu_read_unlock",
+			Flags:    RequireGPL,
+		},
+		{
+			GoSym:        "ruraq.ksockCreate",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ksock_create",
+			AllowedKinds: ProgTypeMask(eb.Syscall),
+			Flags:        RequireGPL | RequireSleepable | ForbidUnderLock | OpRetNull,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResKsock,
+			Args:         [5]ArgKind{ArgPtr, ArgScalar, ArgPtr},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "ruraq.ksockConnect",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ksock_connect",
+			AllowedKinds: ProgTypeMask(eb.Syscall),
+			Flags:        RequireGPL | RequireSleepable | ForbidUnderLock | OpAllowInWQ,
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResKsock,
+			Args:         [5]ArgKind{ArgTrusted, ArgPtr, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "ruraq.ksockAcquire",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ksock_acquire",
+			AllowedKinds: ProgTypeMask(eb.LSM, eb.Syscall),
+			Flags:        RequireGPL | OpRetNull | OpRCU,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResKsock,
+			Args:         [5]ArgKind{ArgTrusted},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "ruraq.ksockSend",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ksock_send",
+			AllowedKinds: ProgTypeMask(eb.LSM, eb.Syscall),
+			Flags:        RequireGPL | RequireSleepable | ForbidUnderLock | OpAllowInWQ,
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResKsock,
+			Args:         [5]ArgKind{ArgTrusted, ArgBuf, ArgBufSize},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "(*net.UDPConn).WriteToUDPAddrPort",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ksock_sendto",
+			AllowedKinds: ProgTypeMask(eb.LSM, eb.Syscall),
+			Flags:        RequireGPL | RequireSleepable | ForbidUnderLock | OpAllowInWQ,
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResKsock,
+			Args:         [5]ArgKind{ArgTrusted, ArgBuf, ArgBufSize, ArgPtr, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "ruraq.ksockRelease",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ksock_release",
+			AllowedKinds: ProgTypeMask(eb.LSM, eb.Syscall),
+			Flags:        RequireGPL | OpDestructive,
+			Lifecycle:    LifecycleRelease,
+			Resource:     ResKsock,
+			Args:         [5]ArgKind{ArgTrusted},
+		},
+		{
+			GoSym:        "ruraq.fileDynptrFromFile",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_dynptr_from_file",
+			AllowedKinds: ProgTypeMask(eb.LSM),
+			Flags:        RequireGPL | RequireSleepable | ForbidUnderLock,
+			Lifecycle:    LifecycleInitSlot,
+			Resource:     ResDynptr,
+			Args:         [5]ArgKind{ArgTrusted, ArgFlags, ArgSlot},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "ruraq.fileDynptrDiscard",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_dynptr_file_discard",
+			AllowedKinds: ProgTypeMask(eb.LSM),
+			Flags:        RequireGPL | ForbidUnderLock | OpDestructive,
+			Lifecycle:    LifecycleReleaseSlot,
+			Resource:     ResDynptr,
+			Args:         [5]ArgKind{ArgSlot},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "bpf_dynptr_from_xdp",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_dynptr_from_xdp",
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Lifecycle:    LifecycleInitSlot,
+			Resource:     ResDynptr,
+			Args:         [5]ArgKind{ArgCtx, ArgFlags, ArgSlot},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "bpf_dynptr_from_skb",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_dynptr_from_skb",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.CGroupSKB, eb.SkSKB, eb.Netfilter),
+			Lifecycle:    LifecycleInitSlot,
+			Resource:     ResDynptr,
+			Args:         [5]ArgKind{ArgCtx, ArgFlags, ArgSlot},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:     "bpf_iter_num_new",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_iter_num_new",
+			Flags:     RequireGPL,
+			Lifecycle: LifecycleInitSlot,
+			Resource:  ResIterNum,
+			Args:      [5]ArgKind{ArgSlot, ArgScalar, ArgScalar},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:     "bpf_iter_num_next",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_iter_num_next",
+			Flags:     RequireGPL | OpRetNull,
+			Lifecycle: LifecycleBorrow,
+			Resource:  ResIterNum,
+			Args:      [5]ArgKind{ArgSlot},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "bpf_iter_num_destroy",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_iter_num_destroy",
+			Flags:     RequireGPL | OpDestructive,
+			Lifecycle: LifecycleReleaseSlot,
+			Resource:  ResIterNum,
+			Args:      [5]ArgKind{ArgSlot},
+		},
+		{
+			GoSym:     "bpf_obj_new_impl",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_obj_new_impl",
+			Flags:     RequireGPL | OpRetNull,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResKptr,
+			Args:      [5]ArgKind{ArgConst, ArgPtr},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "bpf_obj_drop_impl",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_obj_drop_impl",
+			Flags:     RequireGPL | OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Resource:  ResKptr,
+			Args:      [5]ArgKind{ArgTrusted, ArgPtr},
+		},
+		{
+			GoSym:     "ruraq.Arena.Alloc",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_arena_alloc_pages",
+			Flags:     RequireGPL | OpRetNull | OpArenaArg,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResArena,
+			Args:      [5]ArgKind{ArgArena, ArgPtr, ArgScalar, ArgScalar, ArgFlags},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "ruraq.Arena.Free",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_arena_free_pages",
+			Flags:     RequireGPL | OpDestructive | OpArenaArg,
+			Lifecycle: LifecycleRelease,
+			Resource:  ResArena,
+			Args:      [5]ArgKind{ArgArena, ArgPtr, ArgScalar},
+		},
+		{
+			GoSym:     "bpf_res_spin_lock_irqsave",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_res_spin_lock_irqsave",
+			Flags:     RequireGPL,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResSpinLock,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:     "bpf_res_spin_unlock_irqrestore",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_res_spin_unlock_irqrestore",
+			Flags:     RequireGPL | OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Resource:  ResSpinLock,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr},
+		},
+		{
+			GoSym:     "bpf_wq_init",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_wq_init",
+			Flags:     RequireGPL,
+			Lifecycle: LifecycleInitSlot,
+			Resource:  ResWQ,
+			Args:      [5]ArgKind{ArgPtr, ArgMap, ArgFlags},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:    "bpf_wq_set_callback",
+			Category: KfuncCall,
+			Kfunc:    "bpf_wq_set_callback",
+			Flags:    RequireGPL,
+			Resource: ResWQ,
+			Args:     [5]ArgKind{ArgPtr, ArgFunc, ArgFlags},
+			Ret:      RetErr,
+		},
+		{
+			GoSym:    "bpf_wq_set_callback_impl",
+			Category: KfuncCall,
+			Kfunc:    "bpf_wq_set_callback_impl",
+			Flags:    RequireGPL,
+			Resource: ResWQ,
+			Args:     [5]ArgKind{ArgPtr, ArgFunc, ArgFlags, ArgPtr},
+			Ret:      RetErr,
+		},
+		{
+			GoSym:    "bpf_wq_start",
+			Category: KfuncCall,
+			Kfunc:    "bpf_wq_start",
+			Flags:    RequireGPL | RequireSleepable,
+			Resource: ResWQ,
+			Args:     [5]ArgKind{ArgPtr, ArgFlags},
+			Ret:      RetErr,
+		},
+		{
+			GoSym:     "bpf_lookup_user_key",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_lookup_user_key",
+			Flags:     RequireGPL | RequireSleepable | ForbidUnderLock | OpRetNull,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResKey,
+			Args:      [5]ArgKind{ArgScalar, ArgFlags},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "bpf_lookup_system_key",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_lookup_system_key",
+			Flags:     RequireGPL | OpRetNull,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResKey,
+			Args:      [5]ArgKind{ArgScalar},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "bpf_key_put",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_key_put",
+			Flags:     RequireGPL | OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Resource:  ResKey,
+			Args:      [5]ArgKind{ArgTrusted},
+		},
+		{
+			GoSym:    "bpf_verify_pkcs7_signature",
+			Category: KfuncCall,
+			Kfunc:    "bpf_verify_pkcs7_signature",
+			Flags:    RequireGPL | RequireSleepable | ForbidUnderLock,
+			Args:     [5]ArgKind{ArgSlot, ArgSlot, ArgTrusted, ArgFlags},
+			Ret:      RetErr,
+		},
+		{
+			GoSym:     "bpf_tcp_raw_gen_syncookie_ipv4",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_tcp_raw_gen_syncookie_ipv4",
+			Lifecycle: LifecycleRelease,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr, ArgScalar, ArgScalar},
+			Ret:       RetScalar,
+		},
+		{
+			GoSym:     "bpf_tcp_raw_check_syncookie_ipv4",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_tcp_raw_check_syncookie_ipv4",
+			Lifecycle: LifecycleRelease,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:     "bpf_tcp_raw_gen_syncookie_ipv6",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_tcp_raw_gen_syncookie_ipv6",
+			Lifecycle: LifecycleRelease,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr, ArgScalar, ArgScalar},
+			Ret:       RetScalar,
+		},
+		{
+			GoSym:     "bpf_tcp_raw_check_syncookie_ipv6",
+			Category:  KfuncCall,
+			Kfunc:     "bpf_tcp_raw_check_syncookie_ipv6",
+			Lifecycle: LifecycleRelease,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:        "bpf_xdp_ct_lookup",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_xdp_ct_lookup",
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Flags:        OpRetNull,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgCtx, ArgPtr, ArgScalar, ArgPtr, ArgScalar},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "bpf_xdp_ct_alloc",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_xdp_ct_alloc",
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Flags:        OpRetNull,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgCtx, ArgPtr, ArgScalar, ArgPtr, ArgScalar},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "bpf_skb_ct_lookup",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_skb_ct_lookup",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT),
+			Flags:        OpRetNull,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgCtx, ArgPtr, ArgScalar, ArgPtr, ArgScalar},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "bpf_skb_ct_alloc",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_skb_ct_alloc",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT),
+			Flags:        OpRetNull,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgCtx, ArgPtr, ArgScalar, ArgPtr, ArgScalar},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "bpf_ct_insert_entry",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_insert_entry",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Flags:        OpRetNull,
+			Lifecycle:    LifecycleAcquire,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:        "bpf_ct_release",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_release",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Flags:        OpDestructive,
+			Lifecycle:    LifecycleRelease,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted},
+		},
+		{
+			GoSym:        "bpf_ct_set_timeout",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_set_timeout",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted, ArgScalar},
+		},
+		{
+			GoSym:        "bpf_ct_change_timeout",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_change_timeout",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "bpf_ct_set_status",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_set_status",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "bpf_ct_change_status",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_change_status",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "bpf_ct_set_nat_info",
+			Category:     KfuncCall,
+			Kfunc:        "bpf_ct_set_nat_info",
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Lifecycle:    LifecycleBorrow,
+			Resource:     ResConntrack,
+			Args:         [5]ArgKind{ArgTrusted, ArgPtr, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:  "FnTracePrintk",
+			Helper: ba.FnTracePrintk,
+			Flags:  RequireGPL,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgScalar, ArgScalar, ArgScalar},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "os.Getpid",
+			Helper: ba.FnGetCurrentPidTgid,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "golang.org/x/sys/unix.Gettid",
+			Helper: ba.FnGetCurrentPidTgid,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "time.Now",
+			Helper: ba.FnKtimeGetNs,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "ruraq.CurrentCPU",
+			Helper: ba.FnGetSmpProcessorId,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "os.Getuid",
+			Helper: ba.FnGetCurrentUidGid,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "os.Getgid",
+			Helper: ba.FnGetCurrentUidGid,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "(*ruraq.Task).Comm",
+			Helper: ba.FnGetCurrentComm,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "math/rand/v2.Uint32",
+			Helper: ba.FnGetPrandomU32,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "ruraq.ProbeReadKernel",
+			Helper: ba.FnProbeReadKernel,
+			Flags:  RequireGPL,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgPtr},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "ruraq.ProbeReadUser",
+			Helper: ba.FnProbeReadUser,
+			Flags:  RequireGPL,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgPtr},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnGetStackid",
+			Helper: ba.FnGetStackid,
+			Args:   [5]ArgKind{ArgCtx, ArgMap, ArgFlags},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnGetStack",
+			Helper: ba.FnGetStack,
+			Args:   [5]ArgKind{ArgCtx, ArgBuf, ArgBufSize, ArgFlags},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:     "ruraq.CurrentTask",
+			Helper:    ba.FnGetCurrentTaskBtf,
+			Flags:     RequireGPL,
+			Lifecycle: LifecycleBorrow,
+			Resource:  ResTask,
+			Ret:       RetPtr,
+		},
+		{
+			GoSym:     "(*ruraq.Task).Registers",
+			Helper:    ba.FnTaskPtRegs,
+			Flags:     RequireGPL,
+			Lifecycle: LifecycleBorrow,
+			Resource:  ResTask,
+			Args:      [5]ArgKind{ArgTrusted},
+			Ret:       RetPtr,
+		},
+		{
+			GoSym:    "FnTaskStorageGet",
+			Helper:   ba.FnTaskStorageGet,
+			Flags:    RequireGPL,
+			Resource: ResTask,
+			Args:     [5]ArgKind{ArgMap, ArgTrusted, ArgVal, ArgFlags},
+			Ret:      RetPtrNull,
+		},
+		{
+			GoSym:    "FnTaskStorageDelete",
+			Helper:   ba.FnTaskStorageDelete,
+			Flags:    RequireGPL,
+			Resource: ResTask,
+			Args:     [5]ArgKind{ArgMap, ArgTrusted},
+			Ret:      RetErr,
+		},
+		{
+			GoSym:  "FnMapLookupElem",
+			Helper: ba.FnMapLookupElem,
+			Args:   [5]ArgKind{ArgMap, ArgKey},
+			Ret:    RetPtrNull,
+		},
+		{
+			GoSym:  "FnMapLookupPercpuElem",
+			Helper: ba.FnMapLookupPercpuElem,
+			Args:   [5]ArgKind{ArgMap, ArgKey, ArgScalar},
+			Ret:    RetPtrNull,
+		},
+		{
+			GoSym:  "FnMapUpdateElem",
+			Helper: ba.FnMapUpdateElem,
+			Args:   [5]ArgKind{ArgMap, ArgKey, ArgVal, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnMapDeleteElem",
+			Helper: ba.FnMapDeleteElem,
+			Args:   [5]ArgKind{ArgMap, ArgKey},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnMapPushElem",
+			Helper: ba.FnMapPushElem,
+			Args:   [5]ArgKind{ArgMap, ArgVal, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnMapPopElem",
+			Helper: ba.FnMapPopElem,
+			Args:   [5]ArgKind{ArgMap, ArgVal},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnMapPeekElem",
+			Helper: ba.FnMapPeekElem,
+			Args:   [5]ArgKind{ArgMap, ArgVal},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnForEachMapElem",
+			Helper: ba.FnForEachMapElem,
+			Args:   [5]ArgKind{ArgMap, ArgFunc, ArgPtr, ArgFlags},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:     "(*sync.Mutex).Lock",
+			Helper:    ba.FnSpinLock,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResSpinLock,
+			Args:      [5]ArgKind{ArgPtr},
+		},
+		{
+			GoSym:     "(*sync.Mutex).Unlock",
+			Helper:    ba.FnSpinUnlock,
+			Flags:     OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Resource:  ResSpinLock,
+			Args:      [5]ArgKind{ArgPtr},
+		},
+		{
+			GoSym:     "FnTimerInit",
+			Helper:    ba.FnTimerInit,
+			Flags:     ForbidUnderLock,
+			Lifecycle: LifecycleInitSlot,
+			Args:      [5]ArgKind{ArgPtr, ArgMap, ArgFlags},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:  "FnTimerSetCallback",
+			Helper: ba.FnTimerSetCallback,
+			Flags:  ForbidUnderLock,
+			Args:   [5]ArgKind{ArgPtr, ArgFunc},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "time.AfterFunc",
+			Helper: ba.FnTimerStart,
+			Flags:  ForbidUnderLock,
+			Args:   [5]ArgKind{ArgPtr, ArgScalar, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnRingbufOutput",
+			Helper: ba.FnRingbufOutput,
+			Flags:  ForbidUnderLock,
+			Args:   [5]ArgKind{ArgMap, ArgBuf, ArgBufSize, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:     "FnRingbufReserve",
+			Helper:    ba.FnRingbufReserve,
+			Flags:     ForbidUnderLock | OpRetNull,
+			Lifecycle: LifecycleAcquire,
+			Args:      [5]ArgKind{ArgMap, ArgBufSize, ArgFlags},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "FnRingbufSubmit",
+			Helper:    ba.FnRingbufSubmit,
+			Flags:     ForbidUnderLock | OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Args:      [5]ArgKind{ArgPtr, ArgFlags},
+		},
+		{
+			GoSym:     "FnRingbufDiscard",
+			Helper:    ba.FnRingbufDiscard,
+			Flags:     ForbidUnderLock | OpDestructive,
+			Lifecycle: LifecycleRelease,
+			Args:      [5]ArgKind{ArgPtr, ArgFlags},
+		},
+		{
+			GoSym:  "FnPerfEventOutput",
+			Helper: ba.FnPerfEventOutput,
+			Flags:  ForbidUnderLock,
+			Args:   [5]ArgKind{ArgCtx, ArgMap, ArgFlags, ArgBuf, ArgBufSize},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnTailCall",
+			Helper: ba.FnTailCall,
+			Flags:  ForbidUnderLock,
+			Args:   [5]ArgKind{ArgCtx, ArgMap, ArgScalar},
+		},
+		{
+			GoSym:  "FnSendSignal",
+			Helper: ba.FnSendSignal,
+			Args:   [5]ArgKind{ArgScalar},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.XDP).Redirect",
+			Helper:       ba.FnRedirect,
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.XDP),
+			Args:         [5]ArgKind{ArgScalar, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "(*ruraq.TC).Redirect",
+			Helper:       ba.FnRedirect,
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT),
+			Args:         [5]ArgKind{ArgScalar, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "FnRedirectMap",
+			Helper:       ba.FnRedirectMap,
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Args:         [5]ArgKind{ArgMap, ArgScalar, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "(*ruraq.SKSKB).Redirect",
+			Helper:       ba.FnSkRedirectMap,
+			AllowedKinds: ProgTypeMask(eb.SkSKB),
+			Args:         [5]ArgKind{ArgCtx, ArgMap, ArgScalar, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "FnSkRedirectHash",
+			Helper:       ba.FnSkRedirectHash,
+			AllowedKinds: ProgTypeMask(eb.SkSKB),
+			Args:         [5]ArgKind{ArgCtx, ArgMap, ArgKey, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "(*ruraq.SocketMessage).Redirect",
+			Helper:       ba.FnMsgRedirectMap,
+			AllowedKinds: ProgTypeMask(eb.SkMsg),
+			Args:         [5]ArgKind{ArgCtx, ArgMap, ArgScalar, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "FnMsgRedirectHash",
+			Helper:       ba.FnMsgRedirectHash,
+			AllowedKinds: ProgTypeMask(eb.SkMsg),
+			Args:         [5]ArgKind{ArgCtx, ArgMap, ArgKey, ArgFlags},
+			Ret:          RetVerdict,
+		},
+		{
+			GoSym:        "(*ruraq.XDP).AdjustHead",
+			Helper:       ba.FnXdpAdjustHead,
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Flags:        InvalidatesPkt,
+			Args:         [5]ArgKind{ArgCtx, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.XDP).AdjustTail",
+			Helper:       ba.FnXdpAdjustTail,
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Flags:        InvalidatesPkt,
+			Args:         [5]ArgKind{ArgCtx, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "FnXdpAdjustMeta",
+			Helper:       ba.FnXdpAdjustMeta,
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Flags:        InvalidatesPkt,
+			Args:         [5]ArgKind{ArgCtx, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "FnXdpGetBuffLen",
+			Helper:       ba.FnXdpGetBuffLen,
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "FnSkbStoreBytes",
+			Helper:       ba.FnSkbStoreBytes,
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT, eb.LWTXmit),
+			Flags:        InvalidatesPkt,
+			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgBuf, ArgBufSize, ArgFlags},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "FnSkbChangeTail",
+			Helper:       ba.FnSkbChangeTail,
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT),
+			Flags:        InvalidatesPkt,
+			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgFlags},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:     "FnKptrXchg",
+			Helper:    ba.FnKptrXchg,
+			Flags:     OpRetNull,
+			Lifecycle: LifecycleAcquire,
+			Resource:  ResKptr,
+			Args:      [5]ArgKind{ArgPtr, ArgPtr},
+			Ret:       RetPtrNull,
+		},
+		{
+			GoSym:     "FnDynptrRead",
+			Helper:    ba.FnDynptrRead,
+			Lifecycle: LifecycleBorrow,
+			Resource:  ResDynptr,
+			Args:      [5]ArgKind{ArgBuf, ArgBufSize, ArgSlot, ArgScalar, ArgFlags},
+			Ret:       RetErr,
+		},
+		{
+			GoSym:  "ruraq.AttachCookie",
+			Helper: ba.FnGetAttachCookie,
+			Args:   [5]ArgKind{ArgCtx},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "ruraq.TracedFuncIP",
+			Helper: ba.FnGetFuncIp,
+			Args:   [5]ArgKind{ArgCtx},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "bpf_get_netns_cookie",
+			Helper: ba.FnGetNetnsCookie,
+			Args:   [5]ArgKind{ArgCtx},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "(*ruraq.SockOps).SockOpt",
+			Helper: ba.FnGetsockopt,
+			Args:   [5]ArgKind{ArgCtx, ArgScalar, ArgScalar, ArgBuf, ArgBufSize},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "(*ruraq.SockOps).SetSockOpt",
+			Helper: ba.FnSetsockopt,
+			Args:   [5]ArgKind{ArgCtx, ArgScalar, ArgScalar, ArgBuf, ArgBufSize},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "FnLoop",
+			Helper: ba.FnLoop,
+			Args:   [5]ArgKind{ArgScalar, ArgFlags, ArgFunc, ArgFlags},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnUserRingbufDrain",
+			Helper: ba.FnUserRingbufDrain,
+			Args:   [5]ArgKind{ArgMap, ArgFunc, ArgPtr, ArgFlags},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnDynptrData",
+			Helper: ba.FnDynptrData,
+			Args:   [5]ArgKind{ArgSlot, ArgScalar, ArgScalar},
+			Ret:    RetPtrNull,
+		},
+		{
+			GoSym:  "ruraq.TAITime",
+			Helper: ba.FnKtimeGetTaiNs,
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnStrtol",
+			Helper: ba.FnStrtol,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgFlags, ArgPtr},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnStrtoul",
+			Helper: ba.FnStrtoul,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgFlags, ArgPtr},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnStrncmp",
+			Helper: ba.FnStrncmp,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgPtr},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "G",
+			Helper: ba.FnTraceVprintk,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgPtr, ArgScalar},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "(*ruraq.Task).ReadUser",
+			Helper: ba.FnCopyFromUserTask,
+			Flags:  RequireGPL | RequireSleepable | ForbidUnderLock,
+			Args:   [5]ArgKind{ArgTrusted, ArgBuf, ArgBufSize, ArgPtr, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "G",
+			Helper: ba.FnFindVma,
+			Args:   [5]ArgKind{ArgTrusted, ArgScalar, ArgFunc, ArgPtr, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "G",
+			Helper: ba.FnKallsymsLookupName,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgFlags, ArgFlags},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "G",
+			Helper: ba.FnGetBranchSnapshot,
+			Args:   [5]ArgKind{ArgBuf, ArgBufSize, ArgFlags},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnGetRetval",
+			Helper: ba.FnGetRetval,
+			Args:   [5]ArgKind{ArgCtx},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnSetRetval",
+			Helper: ba.FnSetRetval,
+			Args:   [5]ArgKind{ArgCtx, ArgScalar},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "(*ruraq.Tracing).FuncArg",
+			Helper: ba.FnGetFuncArg,
+			Args:   [5]ArgKind{ArgCtx, ArgScalar, ArgPtr},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "(*ruraq.Tracing).FuncRet",
+			Helper: ba.FnGetFuncRet,
+			Args:   [5]ArgKind{ArgCtx, ArgPtr},
+			Ret:    RetErr,
+		},
+		{
+			GoSym:  "(*ruraq.Tracing).FuncArgCount",
+			Helper: ba.FnGetFuncArgCnt,
+			Args:   [5]ArgKind{ArgCtx},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:  "FnSkcToUnixSock",
+			Helper: ba.FnSkcToUnixSock,
+			Args:   [5]ArgKind{ArgPtr},
+			Ret:    RetPtrNull,
+		},
+		{
+			GoSym:  "FnSkcToMptcpSock",
+			Helper: ba.FnSkcToMptcpSock,
+			Args:   [5]ArgKind{ArgPtr},
+			Ret:    RetPtrNull,
+		},
+		{
+			GoSym:  "GSL",
+			Helper: ba.FnImaFileHash,
+			Args:   [5]ArgKind{ArgPtr, ArgBuf, ArgBufSize},
+			Ret:    RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.XDP).Bytes",
 			Category:     CtxField,
-			AllowedKinds: mk(k),
+			AllowedKinds: ProgTypeMask(eb.XDP),
 			Flags:        Pure,
-			Args:         decArgs("c"),
+			Args:         [5]ArgKind{ArgCtx},
 			Ret:          RetSlice,
-		})
-	}
-	for _, it := range st.Fields("SocketFilter:u CgroupSKB:d Sock:a SockAddr:b SockOps:e SockOpt:c SocketMessage:M SKSKB:S") {
-		r, k, _ := st.Cut(it, ":")
-		ops = append(ops, OpSpec{
-			GoSym:        "(*ruraq." + r + ").NetnsCookie",
-			Category:     HelperCall,
+		},
+		{
+			GoSym:        "(*ruraq.TC).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SchedCLS, eb.SchedACT),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.CgroupSKB).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSKB),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.SocketFilter).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SocketFilter),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.LWT).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.LWTIn, eb.LWTOut, eb.LWTXmit, eb.LWTSeg6Local),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.SKSKB).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SkSKB),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.SocketMessage).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SkMsg),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.ReusePort).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SkReuseport),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.FlowDissector).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.Netfilter),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).Bytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetSlice,
+		},
+		{
+			GoSym:        "(*ruraq.SocketFilter).NetnsCookie",
 			Helper:       ba.FnGetNetnsCookie,
-			AllowedKinds: mk(k),
+			AllowedKinds: ProgTypeMask(eb.SocketFilter),
 			Flags:        Pure,
-			Args:         decArgs("c"),
+			Args:         [5]ArgKind{ArgCtx},
 			Ret:          RetScalar,
-		})
-	}
-	for _, it := range st.Fields("Probe:i Tracepoint:0 PerfEvent:j") {
-		r, k, _ := st.Cut(it, ":")
-		mask := mk(k)
-		if r == "Tracepoint" {
-			mask = m(eb.TracePoint)
-		}
-		ops = append(ops, OpSpec{
-			GoSym:        "(*ruraq." + r + ").Cookie",
-			Category:     HelperCall,
+		},
+		{
+			GoSym:        "(*ruraq.CgroupSKB).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.CGroupSKB),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Sock).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.CGroupSock),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOps).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.SockOps),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SocketMessage).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.SkMsg),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SKSKB).NetnsCookie",
+			Helper:       ba.FnGetNetnsCookie,
+			AllowedKinds: ProgTypeMask(eb.SkSKB),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Probe).Cookie",
 			Helper:       ba.FnGetAttachCookie,
-			AllowedKinds: mask,
+			AllowedKinds: ProgTypeMask(eb.Kprobe),
 			Flags:        Pure,
-			Args:         decArgs("c"),
+			Args:         [5]ArgKind{ArgCtx},
 			Ret:          RetScalar,
-		})
-	}
-	ops = append(ops, OpSpec{
-		GoSym:        "(*ruraq.Probe).FuncIP",
-		Category:     HelperCall,
-		Helper:       ba.FnGetFuncIp,
-		AllowedKinds: m(eb.Kprobe),
-		Flags:        Pure,
-		Args:         decArgs("c"),
-		Ret:          RetScalar,
-	})
-	ops = append(ops,
-		OpSpec{
+		},
+		{
+			GoSym:        "(*ruraq.Tracepoint).Cookie",
+			Helper:       ba.FnGetAttachCookie,
+			AllowedKinds: ProgTypeMask(eb.TracePoint),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.PerfEvent).Cookie",
+			Helper:       ba.FnGetAttachCookie,
+			AllowedKinds: ProgTypeMask(eb.PerfEvent),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Probe).FuncIP",
+			Helper:       ba.FnGetFuncIp,
+			AllowedKinds: ProgTypeMask(eb.Kprobe),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
 			GoSym:        "(*ruraq.SockOpt).SockOpt",
-			Category:     HelperCall,
 			Helper:       ba.FnGetsockopt,
-			AllowedKinds: m(eb.CGroupSockopt),
-			Args:         decArgs("cssbz"),
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgScalar, ArgBuf, ArgBufSize},
 			Ret:          RetErr,
 		},
-		OpSpec{
+		{
 			GoSym:        "(*ruraq.SockOpt).SetSockOpt",
-			Category:     HelperCall,
 			Helper:       ba.FnSetsockopt,
-			AllowedKinds: m(eb.CGroupSockopt),
-			Args:         decArgs("cssbz"),
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgScalar, ArgBuf, ArgBufSize},
 			Ret:          RetErr,
 		},
-	)
-	for _, r := range sp(`Sock|Family Type Protocol|a
-SockAddr|Family Type Protocol|b
-SockOpt|Level Option RetVal|c
-SockOps|Operation LocalPort|e
-CgroupDevice|Minor|g
-Sysctl|Position|h
-RetProbe|ReturnValue|i
-PerfEvent|SamplePeriod|j
-LIRCMode2|Sample|k
-XDP|ReadAt|X||E|cbs
-Netfilter|ReadAt|l|G|E|cbs
-BinaryParameters|ReadAt|L|GS|E|tbs
-CgroupSKB|ReportCongestion|d||V|c
-FlowDissector|SetFlow|n||V|cssgg
-SockAddr|AddrPort|b|P|G|c
-SockAddr|SetAddrPort|b||E|cg
-SockAddr|BypassCap|b||V|c
-SockOpt|SetBytes|c||E|cb
-SockOpt|SetRetVal|c||E|cs
-SocketLookup|AddrPort|p|P|G|c
-RawTracepoint|Arg|q|P|S|co
-Probe|Registers|i|P|P|c
-TaskIter|Task|r|PN|N|c`, "\n") {
-		p := sp(r, "|")
-		fl, rt, ar := "P", "S", "c"
-		if len(p) > 3 {
-			fl, rt, ar = p[3], p[4], p[5]
-		}
-		batch(CtxField, "(*ruraq."+p[0]+").", mk(p[2]), decFlags(fl), RetKind(decEnum(retT, rt)), ar, p[1])
+		{
+			GoSym:        "(*ruraq.Sock).Family",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSock),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Sock).Type",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSock),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Sock).Protocol",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSock),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).Family",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).Type",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).Protocol",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).Level",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).Option",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).RetVal",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOps).Operation",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SockOps),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.SockOps).LocalPort",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SockOps),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.CgroupDevice).Minor",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupDevice),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Sysctl).Position",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSysctl),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.RetProbe).ReturnValue",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.Kprobe),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.PerfEvent).SamplePeriod",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.PerfEvent),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.LIRCMode2).Sample",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.LircMode2),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.XDP).ReadAt",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.XDP),
+			Args:         [5]ArgKind{ArgCtx, ArgBuf, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:    "(*ruraq.Netfilter).ReadAt",
+			Category: CtxField,
+			Flags:    RequireGPL,
+			Args:     [5]ArgKind{ArgCtx, ArgBuf, ArgScalar},
+			Ret:      RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.BinaryParameters).ReadAt",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.LSM),
+			Flags:        RequireGPL | RequireSleepable,
+			Args:         [5]ArgKind{ArgTrusted, ArgBuf, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.CgroupSKB).ReportCongestion",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSKB),
+			Args:         [5]ArgKind{ArgCtx},
+		},
+		{
+			GoSym:        "(*ruraq.FlowDissector).SetFlow",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.Netfilter),
+			Args:         [5]ArgKind{ArgCtx, ArgScalar, ArgScalar, ArgStruct, ArgStruct},
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).AddrPort",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetStruct,
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).SetAddrPort",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Args:         [5]ArgKind{ArgCtx, ArgStruct},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.SockAddr).BypassCap",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockAddr),
+			Args:         [5]ArgKind{ArgCtx},
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).SetBytes",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Args:         [5]ArgKind{ArgCtx, ArgBuf},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.SockOpt).SetRetVal",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.CGroupSockopt),
+			Args:         [5]ArgKind{ArgCtx, ArgScalar},
+			Ret:          RetErr,
+		},
+		{
+			GoSym:        "(*ruraq.SocketLookup).AddrPort",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.FlowDissector),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetStruct,
+		},
+		{
+			GoSym:        "(*ruraq.RawTracepoint).Arg",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.SkLookup),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx, ArgConst},
+			Ret:          RetScalar,
+		},
+		{
+			GoSym:        "(*ruraq.Probe).Registers",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.Kprobe),
+			Flags:        Pure,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetPtr,
+		},
+		{
+			GoSym:        "(*ruraq.TaskIter).Task",
+			Category:     CtxField,
+			AllowedKinds: ProgTypeMask(eb.RawTracepoint, eb.RawTracepointWritable),
+			Flags:        Pure | OpRetNull,
+			Args:         [5]ArgKind{ArgCtx},
+			Ret:          RetPtrNull,
+		},
+		{
+			GoSym:    "ruraq.FieldExists",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgConst},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "ruraq.TypeMatches",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "ruraq.Arena.Alloc",
+			Category: ISAIntrinsic,
+			Flags:    RequireGPL | OpRetNull | OpArenaArg,
+			Args:     [5]ArgKind{ArgArena},
+			Ret:      RetPtrNull,
+		},
+		{
+			GoSym:    "ruraq.CPUMap.Redirect",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgMap, ArgScalar, ArgScalar},
+			Ret:      RetVerdict,
+		},
+		{
+			GoSym:    "ruraq.XSKMap.Redirect",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgMap, ArgScalar, ArgScalar},
+			Ret:      RetVerdict,
+		},
+		{
+			GoSym:    "encoding/binary.BigEndian.Uint16",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "encoding/binary.BigEndian.Uint32",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "encoding/binary.BigEndian.Uint64",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "encoding/binary.LittleEndian.Uint16",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "encoding/binary.LittleEndian.Uint32",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "encoding/binary.LittleEndian.Uint64",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "bytes.Equal",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "bytes.HasPrefix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "bytes.HasSuffix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "bytes.Contains",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "bytes.Compare",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "bytes.Count",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "bytes.IndexByte",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "bytes.LastIndexByte",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "bytes.TrimRight",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetSlice,
+		},
+		{
+			GoSym:    "strings.HasPrefix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "strings.HasSuffix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "strings.Contains",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "strings.IndexByte",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "strings.CutPrefix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "strings.CutSuffix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "internal/bytealg.Equal",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "internal/bytealg.Compare",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.Index",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.IndexString",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.Count",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.CountString",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.IndexByte",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.IndexByteString",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.LastIndexByte",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgBuf, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/bytealg.MakeNoZero",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetSlice,
+		},
+		{
+			GoSym:    "math/rand/v2.Uint64",
+			Category: ISAIntrinsic,
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.Int32",
+			Category: ISAIntrinsic,
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.Int64",
+			Category: ISAIntrinsic,
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.IntN",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.UintN",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.Int32N",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.Uint32N",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.Int64N",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "math/rand/v2.Uint64N",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "time.Since",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgStruct},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "time.Time.Sub",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgStruct},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "time.Time.Add",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgScalar},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "time.Time.Before",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgStruct},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "time.Time.After",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgStruct},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "time.Time.Equal",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgStruct},
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "time.Duration.Nanoseconds",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "time.Duration.Microseconds",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "time.Duration.Milliseconds",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "net/netip.MustParseAddr",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgConst},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "net/netip.MustParseAddrPort",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgConst},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "net/netip.MustParsePrefix",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgConst},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "net/netip.AddrFrom4",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "net/netip.AddrFrom16",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "net/netip.AddrPortFrom",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgScalar},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "net/netip.PrefixFrom",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgStruct, ArgScalar},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "hash/fnv.New32a",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "hash/fnv.New64a",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "hash/maphash.Comparable",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgScalar, ArgVal},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "hash/maphash.WriteComparable",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgPtr, ArgVal},
+		},
+		{
+			GoSym:    "hash/maphash.runtime_rand",
+			Category: ISAIntrinsic,
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "hash/maphash.runtime_memhash",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgPtr, ArgScalar, ArgScalar},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "unique.Make",
+			Category: ISAIntrinsic,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgVal},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "maps.All",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgMap},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "maps.Keys",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgMap},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "maps.Values",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgMap},
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "log/slog.Debug",
+			Category: ISAIntrinsic,
+			Flags:    ForbidUnderLock,
+			Args:     [5]ArgKind{ArgBuf},
+		},
+		{
+			GoSym:    "log/slog.Info",
+			Category: ISAIntrinsic,
+			Flags:    ForbidUnderLock,
+			Args:     [5]ArgKind{ArgBuf},
+		},
+		{
+			GoSym:    "log/slog.Warn",
+			Category: ISAIntrinsic,
+			Flags:    ForbidUnderLock,
+			Args:     [5]ArgKind{ArgBuf},
+		},
+		{
+			GoSym:    "log/slog.Error",
+			Category: ISAIntrinsic,
+			Flags:    ForbidUnderLock,
+			Args:     [5]ArgKind{ArgBuf},
+		},
+		{
+			GoSym:    "log/slog.Log",
+			Category: ISAIntrinsic,
+			Flags:    ForbidUnderLock,
+			Args:     [5]ArgKind{ArgCtx, ArgScalar, ArgBuf},
+		},
+		{
+			GoSym:    "log/slog.LogAttrs",
+			Category: ISAIntrinsic,
+			Flags:    ForbidUnderLock,
+			Args:     [5]ArgKind{ArgCtx, ArgScalar, ArgBuf},
+		},
+		{
+			GoSym:    "crypto/internal/fips140/subtle.XORBytes",
+			Category: ISAIntrinsic,
+			Args:     [5]ArgKind{ArgBuf, ArgBuf, ArgBuf},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "context.Background",
+			Category: EnvZero,
+			Flags:    Pure,
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "context.TODO",
+			Category: EnvZero,
+			Flags:    Pure,
+			Ret:      RetStruct,
+		},
+		{
+			GoSym:    "runtime.KeepAlive",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgVal},
+		},
+		{
+			GoSym:    "internal/abi.Escape",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgVal},
+			Ret:      RetScalar,
+		},
+		{
+			GoSym:    "internal/abi.NoEscape",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgPtr},
+			Ret:      RetPtr,
+		},
+		{
+			GoSym:    "weak.runtime_registerWeakPointer",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgPtr},
+			Ret:      RetPtr,
+		},
+		{
+			GoSym:    "weak.runtime_makeStrongFromWeak",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgPtr},
+			Ret:      RetPtr,
+		},
+		{
+			GoSym:    "log/slog.New",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgPtr},
+			Ret:      RetPtr,
+		},
+		{
+			GoSym:    "runtime/secret.Enabled",
+			Category: EnvZero,
+			Flags:    Pure,
+			Ret:      RetBool,
+		},
+		{
+			GoSym:    "runtime/secret.Do",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgFunc},
+		},
+		{
+			GoSym:    "log/slog.SetDefault",
+			Category: EnvZero,
+			Flags:    Pure,
+			Args:     [5]ArgKind{ArgPtr},
+		},
 	}
-	pfx := ""
-	for _, r := range sp(`@|FieldExists|P|B|o
-@|TypeMatches|P|B|
-=|Arena.Alloc|GNA|N|a
-=|CPUMap.Redirect XSKMap.Redirect||D|mss
-encoding/binary.|BigEndian.Uint16 BigEndian.Uint32 BigEndian.Uint64 LittleEndian.Uint16 LittleEndian.Uint32 LittleEndian.Uint64|P|S|b
-bytes.|Equal HasPrefix HasSuffix Contains|P|B|bb
-=|Compare Count|P|S|bb
-=|IndexByte LastIndexByte|P|S|bs
-=|TrimRight|P|L|bb
-strings.|HasPrefix HasSuffix Contains|P|B|bb
-=|IndexByte|P|S|bs
-=|CutPrefix CutSuffix|P|G|bb
-internal/bytealg.|Equal|P|B|bb
-=|Compare Index IndexString Count CountString|P|S|bb
-=|IndexByte IndexByteString LastIndexByte|P|S|bs
-=|MakeNoZero|P|L|s
-math/rand/v2.|Uint64 Int32 Int64||S|
-=|IntN UintN Int32N Uint32N Int64N Uint64N||S|s
-time.|Since||S|g
-time.Time.|Sub|P|S|gg
-=|Add|P|G|gs
-=|Before After Equal|P|B|gg
-time.Duration.|Nanoseconds Microseconds Milliseconds|P|S|s
-net/netip.|MustParseAddr MustParseAddrPort MustParsePrefix|P|G|o
-=|AddrFrom4 AddrFrom16|P|G|g
-=|AddrPortFrom PrefixFrom|P|G|gs
-hash/fnv.|New32a New64a|P|G|
-hash/maphash.|Comparable|P|S|sv
-=|WriteComparable||V|pv
-=|runtime_rand||S|
-=|runtime_memhash|P|S|pss
-|unique.Make|P|G|v
-maps.|All Keys Values||G|m
-log/slog.|Debug Info Warn Error|L|V|b
-=|Log LogAttrs|L|V|csb
-|crypto/internal/fips140/subtle.XORBytes||S|bbb`, "\n") {
-		p := sp(r, "|")
-		if p[0] != "=" {
-			pfx = exp(p[0])
-		}
-		batch(ISAIntrinsic, pfx, 0, decFlags(p[2]), RetKind(decEnum(retT, p[3])), p[4], p[1])
-	}
-	for _, r := range sp(`G||context.Background context.TODO
-V|v|runtime.KeepAlive
-S|v|internal/abi.Escape
-P|p|internal/abi.NoEscape weak.runtime_registerWeakPointer weak.runtime_makeStrongFromWeak log/slog.New
-B||runtime/secret.Enabled
-V|n|runtime/secret.Do
-V|p|log/slog.SetDefault`, "\n") {
-		p := sp(r, "|")
-		batch(EnvZero, "", 0, Pure, RetKind(decEnum(retT, p[0])), p[1], p[2])
-	}
-	return ops
 }
 
 func OpSpecs() []OpSpec { return slices.Clone(opSpecTable) }

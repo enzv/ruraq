@@ -130,190 +130,1160 @@ type ContractSpec struct {
 
 var contractSpecTable = buildContractSpecs()
 
-func parseFields(root, spec string) (out []ContextField) {
-	for _, it := range st.Fields(spec) {
-		sz := asm.Word
-		if it[0] == '*' {
-			it, sz = it[1:], asm.DWord
-		}
-		p := st.Split(it, ":")
-		off, _ := strconv.ParseInt(p[2], 10, 16)
-		path := ""
-		if root != "" && p[1] != "" {
-			path = root + "." + p[1]
-		}
-		out = append(out, ContextField{
-			Method: p[0],
-			Member: p[1],
-			Offset: int16(off),
-			Size:   sz,
-			Path:   path,
-		})
-	}
-	return out
-}
-
 func buildContractSpecs() []ContractSpec {
-	const (
-		fP, fC, fA, fO, fF = ContractPacketDirect, ContractAllowTailCall, ContractHasAttachType, ContractOpaqueCtx, ContractXDPFrags
-		mE, mS, mC         = MatchExact, MatchPrefixSlash, MatchPrefixColon
-		vB, vX             = VerdictsBinary, VerdictsXDP
-	)
-	pf, cf := parseFields, func(s string) ContractFlags { return ContractFlags(decBits("SPCAOFBTR", s)) }
-	var out []ContractSpec
-	add := func(sec string, m SectionMatchKind, pt eb.ProgramType, at eb.AttachType, ctx, btfN string, fl ContractFlags, v VerdictMask, fs []ContextField) {
-		if at != 0 {
-			fl |= fA
-		}
-		n := sec
-		if sec == "classifier" {
-			n = "tc"
-		} else if sec == ".text" {
-			n = "export"
-		}
-		out = append(out, ContractSpec{
-			ID:            ContractID(len(out) + 1),
-			Name:          n,
-			SectionPrefix: sec,
-			Match:         m,
-			ProgType:      pt,
-			AttachType:    at,
-			ContextName:   ctx,
-			ContextBTF:    btfN,
-			Flags:         fl,
-			Verdicts:      v,
-			Fields:        fs,
-		})
+	return []ContractSpec{
+		{
+			ID:            1,
+			Name:          "tracepoint",
+			SectionPrefix: "tracepoint",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.TracePoint,
+			ContextName:   "Tracepoint",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare,
+		},
+		{
+			ID:            2,
+			Name:          "perf_event",
+			SectionPrefix: "perf_event",
+			ProgType:      eb.PerfEvent,
+			ContextName:   "PerfEvent",
+			ContextBTF:    "bpf_perf_event_data",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
+			Fields: []ContextField{
+				{Method: "SamplePeriod", Member: "sample_period", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            3,
+			Name:          "raw_tp",
+			SectionPrefix: "raw_tp",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.RawTracepoint,
+			ContextName:   "RawTracepoint",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare,
+		},
+		{
+			ID:            4,
+			Name:          "raw_tp.w",
+			SectionPrefix: "raw_tp.w",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.RawTracepointWritable,
+			ContextName:   "RawTracepoint",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
+		},
+		{
+			ID:            5,
+			Name:          "socket",
+			SectionPrefix: "socket",
+			ProgType:      eb.SocketFilter,
+			ContextName:   "SocketFilter",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
+		},
+		{
+			ID:            6,
+			Name:          "cgroup_skb/ingress",
+			SectionPrefix: "cgroup_skb/ingress",
+			ProgType:      eb.CGroupSKB,
+			ContextName:   "CgroupSKB",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            7,
+			Name:          "cgroup_skb/egress",
+			SectionPrefix: "cgroup_skb/egress",
+			ProgType:      eb.CGroupSKB,
+			AttachType:    eb.AttachCGroupInetEgress,
+			ContextName:   "CgroupSKB",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            8,
+			Name:          "cgroup/dev",
+			SectionPrefix: "cgroup/dev",
+			ProgType:      eb.CGroupDevice,
+			AttachType:    eb.AttachCGroupDevice,
+			ContextName:   "CgroupDevice",
+			ContextBTF:    "bpf_cgroup_dev_ctx",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Minor", Member: "minor", Offset: 8, Size: asm.Word, Path: "bpf_cgroup_dev_ctx.minor"},
+			},
+		},
+		{
+			ID:            9,
+			Name:          "cgroup/sysctl",
+			SectionPrefix: "cgroup/sysctl",
+			ProgType:      eb.CGroupSysctl,
+			AttachType:    eb.AttachCGroupSysctl,
+			ContextName:   "Sysctl",
+			ContextBTF:    "bpf_sysctl",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Position", Member: "file_pos", Offset: 4, Size: asm.Word, Path: "bpf_sysctl.file_pos"},
+			},
+		},
+		{
+			ID:            10,
+			Name:          "cgroup/getsockopt",
+			SectionPrefix: "cgroup/getsockopt",
+			ProgType:      eb.CGroupSockopt,
+			AttachType:    eb.AttachCGroupGetsockopt,
+			ContextName:   "SockOpt",
+			ContextBTF:    "bpf_sockopt",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Level", Member: "level", Offset: 24, Size: asm.Word, Path: "bpf_sockopt.level"},
+				{Method: "Option", Member: "optname", Offset: 28, Size: asm.Word, Path: "bpf_sockopt.optname"},
+				{Method: "RetVal", Member: "retval", Offset: 36, Size: asm.Word, Path: "bpf_sockopt.retval"},
+			},
+		},
+		{
+			ID:            11,
+			Name:          "cgroup/setsockopt",
+			SectionPrefix: "cgroup/setsockopt",
+			ProgType:      eb.CGroupSockopt,
+			AttachType:    eb.AttachCGroupSetsockopt,
+			ContextName:   "SockOpt",
+			ContextBTF:    "bpf_sockopt",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Level", Member: "level", Offset: 24, Size: asm.Word, Path: "bpf_sockopt.level"},
+				{Method: "Option", Member: "optname", Offset: 28, Size: asm.Word, Path: "bpf_sockopt.optname"},
+				{Method: "RetVal", Member: "retval", Offset: 36, Size: asm.Word, Path: "bpf_sockopt.retval"},
+			},
+		},
+		{
+			ID:            12,
+			Name:          "sockops",
+			SectionPrefix: "sockops",
+			ProgType:      eb.SockOps,
+			AttachType:    eb.AttachCGroupSockOps,
+			ContextName:   "SockOps",
+			ContextBTF:    "bpf_sock_ops",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Operation", Member: "op", Offset: 0, Size: asm.Word, Path: "bpf_sock_ops.op"},
+				{Method: "LocalPort", Member: "local_port", Offset: 68, Size: asm.Word, Path: "bpf_sock_ops.local_port"},
+			},
+		},
+		{
+			ID:            13,
+			Name:          "sk_lookup",
+			SectionPrefix: "sk_lookup",
+			ProgType:      eb.SkLookup,
+			AttachType:    eb.AttachSkLookup,
+			ContextName:   "SocketLookup",
+			ContextBTF:    "bpf_sk_lookup",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "LocalPort", Member: "local_port", Offset: 60, Size: asm.Word, Path: "bpf_sk_lookup.local_port"},
+			},
+		},
+		{
+			ID:            14,
+			Name:          "flow_dissector",
+			SectionPrefix: "flow_dissector",
+			ProgType:      eb.FlowDissector,
+			AttachType:    eb.AttachFlowDissector,
+			ContextName:   "FlowDissector",
+			Flags:         ContractPacketDirect | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsFlowDissector,
+		},
+		{
+			ID:            15,
+			Name:          "lirc_mode2",
+			SectionPrefix: "lirc_mode2",
+			ProgType:      eb.LircMode2,
+			AttachType:    eb.AttachLircMode2,
+			ContextName:   "LIRCMode2",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Fields: []ContextField{
+				{Method: "Sample", Member: "", Offset: 0, Size: asm.Word, Path: ""},
+			},
+		},
+		{
+			ID:            16,
+			Name:          "syscall",
+			SectionPrefix: "syscall",
+			ProgType:      eb.Syscall,
+			ContextName:   "Syscall",
+			Flags:         ContractSleepable,
+		},
+		{
+			ID:            17,
+			Name:          "netfilter",
+			SectionPrefix: "netfilter",
+			ProgType:      eb.Netfilter,
+			AttachType:    eb.AttachNetfilter,
+			ContextName:   "Netfilter",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            18,
+			Name:          "iter/task",
+			SectionPrefix: "iter/task",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextName:   "TaskIter",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            19,
+			Name:          "iter.s/task",
+			SectionPrefix: "iter.s/task",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextName:   "TaskIter",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            20,
+			Name:          "iter/tcp",
+			SectionPrefix: "iter/tcp",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__tcp",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            21,
+			Name:          "iter.s/tcp",
+			SectionPrefix: "iter.s/tcp",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__tcp",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            22,
+			Name:          "iter/udp",
+			SectionPrefix: "iter/udp",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__udp",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            23,
+			Name:          "iter.s/udp",
+			SectionPrefix: "iter.s/udp",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__udp",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            24,
+			Name:          "iter/unix",
+			SectionPrefix: "iter/unix",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__unix",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            25,
+			Name:          "iter.s/unix",
+			SectionPrefix: "iter.s/unix",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__unix",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            26,
+			Name:          "iter/cgroup",
+			SectionPrefix: "iter/cgroup",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__cgroup",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            27,
+			Name:          "iter.s/cgroup",
+			SectionPrefix: "iter.s/cgroup",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__cgroup",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            28,
+			Name:          "iter/ksym",
+			SectionPrefix: "iter/ksym",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__ksym",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            29,
+			Name:          "iter.s/ksym",
+			SectionPrefix: "iter.s/ksym",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__ksym",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            30,
+			Name:          "iter/bpf_link",
+			SectionPrefix: "iter/bpf_link",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__bpf_link",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            31,
+			Name:          "iter.s/bpf_link",
+			SectionPrefix: "iter.s/bpf_link",
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceIter,
+			ContextBTF:    "bpf_iter__bpf_link",
+			Flags:         ContractSleepable | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            32,
+			Name:          "export",
+			SectionPrefix: ".text",
+			ProgType:      eb.Extension,
+		},
+		{
+			ID:            33,
+			Name:          "tc",
+			SectionPrefix: "classifier",
+			ProgType:      eb.SchedCLS,
+			ContextName:   "TC",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsTC,
+		},
+		{
+			ID:            34,
+			Name:          "action",
+			SectionPrefix: "action",
+			ProgType:      eb.SchedACT,
+			ContextName:   "TC",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsTC,
+		},
+		{
+			ID:            35,
+			Name:          "tcx/ingress",
+			SectionPrefix: "tcx/ingress",
+			ProgType:      eb.SchedCLS,
+			AttachType:    eb.AttachTCXIngress,
+			ContextName:   "TC",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsTCX,
+		},
+		{
+			ID:            36,
+			Name:          "tcx/egress",
+			SectionPrefix: "tcx/egress",
+			ProgType:      eb.SchedCLS,
+			AttachType:    eb.AttachTCXEgress,
+			ContextName:   "TC",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsTCX,
+		},
+		{
+			ID:            37,
+			Name:          "netkit/primary",
+			SectionPrefix: "netkit/primary",
+			ProgType:      eb.SchedCLS,
+			AttachType:    eb.AttachNetkitPrimary,
+			ContextName:   "TC",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsTCX,
+		},
+		{
+			ID:            38,
+			Name:          "netkit/peer",
+			SectionPrefix: "netkit/peer",
+			ProgType:      eb.SchedCLS,
+			AttachType:    eb.AttachNetkitPeer,
+			ContextName:   "TC",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsTCX,
+		},
+		{
+			ID:            39,
+			Name:          "lwt_in",
+			SectionPrefix: "lwt_in",
+			ProgType:      eb.LWTIn,
+			ContextName:   "LWT",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsLWT,
+		},
+		{
+			ID:            40,
+			Name:          "lwt_out",
+			SectionPrefix: "lwt_out",
+			ProgType:      eb.LWTOut,
+			ContextName:   "LWT",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsLWT,
+		},
+		{
+			ID:            41,
+			Name:          "lwt_xmit",
+			SectionPrefix: "lwt_xmit",
+			ProgType:      eb.LWTXmit,
+			ContextName:   "LWT",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsTC,
+		},
+		{
+			ID:            42,
+			Name:          "lwt_seg6local",
+			SectionPrefix: "lwt_seg6local",
+			ProgType:      eb.LWTSeg6Local,
+			ContextName:   "LWT",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractOpaqueCtx,
+			Verdicts:      VerdictsLWT,
+		},
+		{
+			ID:            43,
+			Name:          "sk_reuseport",
+			SectionPrefix: "sk_reuseport",
+			ProgType:      eb.SkReuseport,
+			AttachType:    eb.AttachSkReuseportSelect,
+			ContextName:   "ReusePort",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            44,
+			Name:          "sk_reuseport/migrate",
+			SectionPrefix: "sk_reuseport/migrate",
+			ProgType:      eb.SkReuseport,
+			AttachType:    eb.AttachSkReuseportSelectOrMigrate,
+			ContextName:   "ReusePort",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            45,
+			Name:          "sk_skb/stream_parser",
+			SectionPrefix: "sk_skb/stream_parser",
+			ProgType:      eb.SkSKB,
+			AttachType:    eb.AttachSkSKBStreamParser,
+			ContextName:   "SKSKB",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            46,
+			Name:          "sk_skb/stream_verdict",
+			SectionPrefix: "sk_skb/stream_verdict",
+			ProgType:      eb.SkSKB,
+			AttachType:    eb.AttachSkSKBStreamVerdict,
+			ContextName:   "SKSKB",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            47,
+			Name:          "sk_skb/verdict",
+			SectionPrefix: "sk_skb/verdict",
+			ProgType:      eb.SkSKB,
+			AttachType:    eb.AttachSkSKBVerdict,
+			ContextName:   "SKSKB",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            48,
+			Name:          "sk_msg",
+			SectionPrefix: "sk_msg",
+			ProgType:      eb.SkMsg,
+			AttachType:    eb.AttachSkMsgVerdict,
+			ContextName:   "SocketMessage",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+		},
+		{
+			ID:            49,
+			Name:          "fentry",
+			SectionPrefix: "fentry",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFEntry,
+			Flags:         ContractHasAttachType,
+		},
+		{
+			ID:            50,
+			Name:          "fexit",
+			SectionPrefix: "fexit",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFExit,
+			Flags:         ContractHasAttachType,
+		},
+		{
+			ID:            51,
+			Name:          "fentry.s",
+			SectionPrefix: "fentry.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFEntry,
+			Flags:         ContractSleepable | ContractHasAttachType,
+		},
+		{
+			ID:            52,
+			Name:          "fexit.s",
+			SectionPrefix: "fexit.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceFExit,
+			Flags:         ContractSleepable | ContractHasAttachType,
+		},
+		{
+			ID:            53,
+			Name:          "fmod_ret",
+			SectionPrefix: "fmod_ret",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachModifyReturn,
+			Flags:         ContractHasAttachType,
+		},
+		{
+			ID:            54,
+			Name:          "fmod_ret.s",
+			SectionPrefix: "fmod_ret.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachModifyReturn,
+			Flags:         ContractSleepable | ContractHasAttachType,
+		},
+		{
+			ID:            55,
+			Name:          "tp_btf",
+			SectionPrefix: "tp_btf",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Tracing,
+			AttachType:    eb.AttachTraceRawTp,
+			Flags:         ContractHasAttachType,
+		},
+		{
+			ID:            56,
+			Name:          "lsm",
+			SectionPrefix: "lsm",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.LSM,
+			AttachType:    eb.AttachLSMMac,
+			Flags:         ContractHasAttachType | ContractReadOnlyCtx,
+		},
+		{
+			ID:            57,
+			Name:          "lsm.s",
+			SectionPrefix: "lsm.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.LSM,
+			AttachType:    eb.AttachLSMMac,
+			Flags:         ContractSleepable | ContractHasAttachType | ContractReadOnlyCtx,
+		},
+		{
+			ID:            58,
+			Name:          "lsm_cgroup",
+			SectionPrefix: "lsm_cgroup",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.LSM,
+			AttachType:    eb.AttachLSMCgroup,
+			Flags:         ContractHasAttachType | ContractReadOnlyCtx,
+		},
+		{
+			ID:            59,
+			Name:          "freplace",
+			SectionPrefix: "freplace",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Extension,
+		},
+		{
+			ID:            60,
+			Name:          "struct_ops",
+			SectionPrefix: "struct_ops",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.StructOps,
+			Flags:         ContractAllowBare,
+		},
+		{
+			ID:            61,
+			Name:          "struct_ops.s",
+			SectionPrefix: "struct_ops.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.StructOps,
+			Flags:         ContractSleepable | ContractAllowBare,
+		},
+		{
+			ID:            62,
+			Name:          "kprobe",
+			SectionPrefix: "kprobe",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare,
+		},
+		{
+			ID:            63,
+			Name:          "kretprobe",
+			SectionPrefix: "kretprobe",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "RetProbe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare,
+			Fields: []ContextField{
+				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            64,
+			Name:          "ksyscall",
+			SectionPrefix: "ksyscall",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
+		},
+		{
+			ID:            65,
+			Name:          "kretsyscall",
+			SectionPrefix: "kretsyscall",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "RetProbe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx,
+			Fields: []ContextField{
+				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            66,
+			Name:          "uprobe",
+			SectionPrefix: "uprobe",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare | ContractAllowTargetSlash,
+		},
+		{
+			ID:            67,
+			Name:          "uretprobe",
+			SectionPrefix: "uretprobe",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "RetProbe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowBare | ContractAllowTargetSlash,
+			Fields: []ContextField{
+				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            68,
+			Name:          "uprobe.s",
+			SectionPrefix: "uprobe.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractSleepable | ContractAllowTailCall | ContractOpaqueCtx | ContractAllowTargetSlash,
+		},
+		{
+			ID:            69,
+			Name:          "uretprobe.s",
+			SectionPrefix: "uretprobe.s",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			ContextName:   "RetProbe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractSleepable | ContractAllowTailCall | ContractOpaqueCtx | ContractAllowTargetSlash,
+			Fields: []ContextField{
+				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            70,
+			Name:          "usdt",
+			SectionPrefix: "usdt",
+			Match:         MatchPrefixColon,
+			ProgType:      eb.Kprobe,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractOpaqueCtx | ContractAllowTargetSlash,
+		},
+		{
+			ID:            71,
+			Name:          "usdt.s",
+			SectionPrefix: "usdt.s",
+			Match:         MatchPrefixColon,
+			ProgType:      eb.Kprobe,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractSleepable | ContractAllowTailCall | ContractOpaqueCtx | ContractAllowTargetSlash,
+		},
+		{
+			ID:            72,
+			Name:          "kprobe.multi",
+			SectionPrefix: "kprobe.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			AttachType:    eb.AttachTraceKprobeMulti,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+		},
+		{
+			ID:            73,
+			Name:          "kretprobe.multi",
+			SectionPrefix: "kretprobe.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			AttachType:    eb.AttachTraceKprobeMulti,
+			ContextName:   "RetProbe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Fields: []ContextField{
+				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            74,
+			Name:          "uprobe.multi",
+			SectionPrefix: "uprobe.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			AttachType:    eb.AttachTraceUprobeMulti,
+			ContextName:   "Probe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractAllowTargetSlash,
+		},
+		{
+			ID:            75,
+			Name:          "uretprobe.multi",
+			SectionPrefix: "uretprobe.multi",
+			Match:         MatchPrefixSlash,
+			ProgType:      eb.Kprobe,
+			AttachType:    eb.AttachTraceUprobeMulti,
+			ContextName:   "RetProbe",
+			ContextBTF:    "bpf_user_pt_regs_t",
+			Flags:         ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractAllowTargetSlash,
+			Fields: []ContextField{
+				{Method: "ReturnValue", Member: "ax", Offset: 0, Size: asm.DWord, Path: ""},
+			},
+		},
+		{
+			ID:            76,
+			Name:          "xdp",
+			SectionPrefix: "xdp",
+			ProgType:      eb.XDP,
+			AttachType:    eb.AttachXDP,
+			ContextName:   "XDP",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsXDP,
+		},
+		{
+			ID:            77,
+			Name:          "xdp.frags",
+			SectionPrefix: "xdp.frags",
+			ProgType:      eb.XDP,
+			AttachType:    eb.AttachXDP,
+			ContextName:   "XDP",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractXDPFrags,
+			Verdicts:      VerdictsXDP,
+		},
+		{
+			ID:            78,
+			Name:          "xdp/devmap",
+			SectionPrefix: "xdp/devmap",
+			ProgType:      eb.XDP,
+			AttachType:    eb.AttachXDPDevMap,
+			ContextName:   "XDP",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsXDP,
+		},
+		{
+			ID:            79,
+			Name:          "xdp/cpumap",
+			SectionPrefix: "xdp/cpumap",
+			ProgType:      eb.XDP,
+			AttachType:    eb.AttachXDPCPUMap,
+			ContextName:   "XDP",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsXDP,
+		},
+		{
+			ID:            80,
+			Name:          "xdp.frags/devmap",
+			SectionPrefix: "xdp.frags/devmap",
+			ProgType:      eb.XDP,
+			AttachType:    eb.AttachXDPDevMap,
+			ContextName:   "XDP",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractXDPFrags,
+			Verdicts:      VerdictsXDP,
+		},
+		{
+			ID:            81,
+			Name:          "xdp.frags/cpumap",
+			SectionPrefix: "xdp.frags/cpumap",
+			ProgType:      eb.XDP,
+			AttachType:    eb.AttachXDPCPUMap,
+			ContextName:   "XDP",
+			Flags:         ContractPacketDirect | ContractAllowTailCall | ContractHasAttachType | ContractOpaqueCtx | ContractXDPFrags,
+			Verdicts:      VerdictsXDP,
+		},
+		{
+			ID:            82,
+			Name:          "cgroup/sock_create",
+			SectionPrefix: "cgroup/sock_create",
+			ProgType:      eb.CGroupSock,
+			AttachType:    eb.AttachCGroupInetSockCreate,
+			ContextName:   "Sock",
+			ContextBTF:    "bpf_sock",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 4, Size: asm.Word, Path: "bpf_sock.family"},
+				{Method: "Type", Member: "type", Offset: 8, Size: asm.Word, Path: "bpf_sock.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 12, Size: asm.Word, Path: "bpf_sock.protocol"},
+			},
+		},
+		{
+			ID:            83,
+			Name:          "cgroup/sock_release",
+			SectionPrefix: "cgroup/sock_release",
+			ProgType:      eb.CGroupSock,
+			AttachType:    eb.AttachCgroupInetSockRelease,
+			ContextName:   "Sock",
+			ContextBTF:    "bpf_sock",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 4, Size: asm.Word, Path: "bpf_sock.family"},
+				{Method: "Type", Member: "type", Offset: 8, Size: asm.Word, Path: "bpf_sock.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 12, Size: asm.Word, Path: "bpf_sock.protocol"},
+			},
+		},
+		{
+			ID:            84,
+			Name:          "cgroup/post_bind4",
+			SectionPrefix: "cgroup/post_bind4",
+			ProgType:      eb.CGroupSock,
+			AttachType:    eb.AttachCGroupInet4PostBind,
+			ContextName:   "Sock",
+			ContextBTF:    "bpf_sock",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 4, Size: asm.Word, Path: "bpf_sock.family"},
+				{Method: "Type", Member: "type", Offset: 8, Size: asm.Word, Path: "bpf_sock.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 12, Size: asm.Word, Path: "bpf_sock.protocol"},
+			},
+		},
+		{
+			ID:            85,
+			Name:          "cgroup/post_bind6",
+			SectionPrefix: "cgroup/post_bind6",
+			ProgType:      eb.CGroupSock,
+			AttachType:    eb.AttachCGroupInet6PostBind,
+			ContextName:   "Sock",
+			ContextBTF:    "bpf_sock",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 4, Size: asm.Word, Path: "bpf_sock.family"},
+				{Method: "Type", Member: "type", Offset: 8, Size: asm.Word, Path: "bpf_sock.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 12, Size: asm.Word, Path: "bpf_sock.protocol"},
+			},
+		},
+		{
+			ID:            86,
+			Name:          "cgroup/bind4",
+			SectionPrefix: "cgroup/bind4",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupInet4Bind,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            87,
+			Name:          "cgroup/bind6",
+			SectionPrefix: "cgroup/bind6",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupInet6Bind,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            88,
+			Name:          "cgroup/connect4",
+			SectionPrefix: "cgroup/connect4",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupInet4Connect,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            89,
+			Name:          "cgroup/connect6",
+			SectionPrefix: "cgroup/connect6",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupInet6Connect,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            90,
+			Name:          "cgroup/getpeername4",
+			SectionPrefix: "cgroup/getpeername4",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupInet4GetPeername,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            91,
+			Name:          "cgroup/getpeername6",
+			SectionPrefix: "cgroup/getpeername6",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupInet6GetPeername,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            92,
+			Name:          "cgroup/getsockname4",
+			SectionPrefix: "cgroup/getsockname4",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupInet4GetSockname,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            93,
+			Name:          "cgroup/getsockname6",
+			SectionPrefix: "cgroup/getsockname6",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupInet6GetSockname,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            94,
+			Name:          "cgroup/sendmsg4",
+			SectionPrefix: "cgroup/sendmsg4",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupUDP4Sendmsg,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            95,
+			Name:          "cgroup/sendmsg6",
+			SectionPrefix: "cgroup/sendmsg6",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupUDP6Sendmsg,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            96,
+			Name:          "cgroup/recvmsg4",
+			SectionPrefix: "cgroup/recvmsg4",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupUDP4Recvmsg,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            97,
+			Name:          "cgroup/recvmsg6",
+			SectionPrefix: "cgroup/recvmsg6",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCGroupUDP6Recvmsg,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            98,
+			Name:          "cgroup/connect_unix",
+			SectionPrefix: "cgroup/connect_unix",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupUnixConnect,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            99,
+			Name:          "cgroup/sendmsg_unix",
+			SectionPrefix: "cgroup/sendmsg_unix",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupUnixSendmsg,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            100,
+			Name:          "cgroup/recvmsg_unix",
+			SectionPrefix: "cgroup/recvmsg_unix",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupUnixRecvmsg,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            101,
+			Name:          "cgroup/getpeername_unix",
+			SectionPrefix: "cgroup/getpeername_unix",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupUnixGetpeername,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
+		{
+			ID:            102,
+			Name:          "cgroup/getsockname_unix",
+			SectionPrefix: "cgroup/getsockname_unix",
+			ProgType:      eb.CGroupSockAddr,
+			AttachType:    eb.AttachCgroupUnixGetsockname,
+			ContextName:   "SockAddr",
+			ContextBTF:    "bpf_sock_addr",
+			Flags:         ContractHasAttachType | ContractOpaqueCtx,
+			Verdicts:      VerdictsBinary,
+			Fields: []ContextField{
+				{Method: "Family", Member: "family", Offset: 28, Size: asm.Word, Path: "bpf_sock_addr.family"},
+				{Method: "Type", Member: "type", Offset: 32, Size: asm.Word, Path: "bpf_sock_addr.type"},
+				{Method: "Protocol", Member: "protocol", Offset: 36, Size: asm.Word, Path: "bpf_sock_addr.protocol"},
+			},
+		},
 	}
-	const ab = "abcdefghijklmnopqrstuvwxyzAB"
-	ptL := [28]eb.ProgramType{
-		eb.TracePoint, eb.PerfEvent, eb.RawTracepoint, eb.RawTracepointWritable,
-		eb.SocketFilter, eb.CGroupSKB, eb.CGroupDevice, eb.CGroupSysctl,
-		eb.CGroupSockopt, eb.SockOps, eb.SkLookup, eb.FlowDissector,
-		eb.LircMode2, eb.Syscall, eb.Netfilter, eb.Tracing, eb.Extension,
-		eb.SchedCLS, eb.SchedACT, eb.LWTIn, eb.LWTOut, eb.LWTXmit,
-		eb.LWTSeg6Local, eb.SkReuseport, eb.SkSKB, eb.SkMsg, eb.LSM, eb.StructOps,
-	}
-	atL := [29]eb.AttachType{
-		0, eb.AttachCGroupInetIngress, eb.AttachCGroupInetEgress, eb.AttachCGroupDevice,
-		eb.AttachCGroupSysctl, eb.AttachCGroupGetsockopt, eb.AttachCGroupSetsockopt,
-		eb.AttachCGroupSockOps, eb.AttachSkLookup, eb.AttachFlowDissector, eb.AttachLircMode2,
-		eb.AttachNetfilter, eb.AttachTraceIter, eb.AttachTCXIngress, eb.AttachTCXEgress,
-		eb.AttachNetkitPrimary, eb.AttachNetkitPeer, eb.AttachSkReuseportSelect,
-		eb.AttachSkReuseportSelectOrMigrate, eb.AttachSkSKBStreamParser, eb.AttachSkSKBStreamVerdict,
-		eb.AttachSkSKBVerdict, eb.AttachSkMsgVerdict, eb.AttachTraceFEntry, eb.AttachTraceFExit,
-		eb.AttachModifyReturn, eb.AttachTraceRawTp, eb.AttachLSMMac, eb.AttachLSMCgroup,
-	}
-	fM := map[string][]ContextField{
-		"a": pf("", "*SamplePeriod:sample_period:0"), "b": pf("bpf_cgroup_dev_ctx", "Minor:minor:8"),
-		"c": pf("bpf_sysctl", "Position:file_pos:4"), "d": pf("bpf_sockopt", "Level:level:24 Option:optname:28 RetVal:retval:36"),
-		"e": pf("bpf_sock_ops", "Operation:op:0 LocalPort:local_port:68"),
-		"f": pf("bpf_sk_lookup", "LocalPort:local_port:60"), "g": pf("", "Sample::0"),
-	}
-	vT := [6]VerdictMask{0, vB, VerdictsTC, VerdictsTCX, VerdictsLWT, VerdictsFlowDissector}
-	for _, r := range st.Split(`*tracepoint|a||COB|Tracepoint
-perf_event|b||CO|PerfEvent|bpf_perf_event_data||a
-*raw_tp|c||COB|RawTracepoint
-*raw_tp.w|d||CO|RawTracepoint
-socket|e||CO|SocketFilter
-cgroup_skb/ingress|f|a|CO|CgroupSKB||B
-cgroup_skb/egress|f|b|CO|CgroupSKB||B
-cgroup/dev|g|c|O|CgroupDevice|bpf_cgroup_dev_ctx|B|b
-cgroup/sysctl|h|d|O|Sysctl|bpf_sysctl|B|c
-cgroup/getsockopt|i|e|O|SockOpt|bpf_sockopt|B|d
-cgroup/setsockopt|i|f|O|SockOpt|bpf_sockopt|B|d
-sockops|j|g|CO|SockOps|bpf_sock_ops|B|e
-sk_lookup|k|h|CO|SocketLookup|bpf_sk_lookup|B|f
-flow_dissector|l|i|PO|FlowDissector||F
-lirc_mode2|m|j|O|LIRCMode2|||g
-syscall|n||S|Syscall
-netfilter|o|k|O|Netfilter||B
-iter/task|p|l|O|TaskIter
-iter.s/task|p|l|OS|TaskIter
-iter/tcp|p|l|O||bpf_iter__tcp
-iter.s/tcp|p|l|OS||bpf_iter__tcp
-iter/udp|p|l|O||bpf_iter__udp
-iter.s/udp|p|l|OS||bpf_iter__udp
-iter/unix|p|l|O||bpf_iter__unix
-iter.s/unix|p|l|OS||bpf_iter__unix
-iter/cgroup|p|l|O||bpf_iter__cgroup
-iter.s/cgroup|p|l|OS||bpf_iter__cgroup
-iter/ksym|p|l|O||bpf_iter__ksym
-iter.s/ksym|p|l|OS||bpf_iter__ksym
-iter/bpf_link|p|l|O||bpf_iter__bpf_link
-iter.s/bpf_link|p|l|OS||bpf_iter__bpf_link
-.text|q||
-classifier|r||PCO|TC||T
-action|s||PCO|TC||T
-tcx/ingress|r|m|PCO|TC||2
-tcx/egress|r|n|PCO|TC||2
-netkit/primary|r|o|PCO|TC||2
-netkit/peer|r|p|PCO|TC||2
-lwt_in|t||PCO|LWT||L
-lwt_out|u||PCO|LWT||L
-lwt_xmit|v||PCO|LWT||T
-lwt_seg6local|w||PCO|LWT||L
-sk_reuseport|x|q|PCO|ReusePort||B
-sk_reuseport/migrate|x|r|PCO|ReusePort||B
-sk_skb/stream_parser|y|s|PCO|SKSKB
-sk_skb/stream_verdict|y|t|PCO|SKSKB||B
-sk_skb/verdict|y|u|PCO|SKSKB||B
-sk_msg|z|v|PCO|SocketMessage||B
-*fentry|p|w|
-*fexit|p|x|
-*fentry.s|p|w|S
-*fexit.s|p|x|S
-*fmod_ret|p|y|
-*fmod_ret.s|p|y|S
-*tp_btf|p|z|
-*lsm|A|A|R
-*lsm.s|A|A|SR
-*lsm_cgroup|A|B|R
-*freplace|q||
-*struct_ops|B||B
-*struct_ops.s|B||SB`, "\n") {
-		p := st.Split(r, "|")
-		sec, m := p[0], mE
-		if sec[0] == '*' {
-			sec, m = sec[1:], mS
-		}
-		add(sec, m, ptL[decEnum(ab, p[1])], atL[decEnum(" "+ab, p[2])], fld(p, 4), fld(p, 5), cf(p[3]), vT[decEnum(" BT2LF", fld(p, 6))], fM[fld(p, 7)])
-	}
-	ptRet, km, um := pf("", "*ReturnValue:ax:0"), eb.AttachTraceKprobeMulti, eb.AttachTraceUprobeMulti
-	for i, it := range st.Fields("kprobe:B kretprobe:1B ksyscall: kretsyscall:1 uprobe:BT uretprobe:1BT uprobe.s:ST uretprobe.s:1ST usdt:cT usdt.s:cST kprobe.multi: kretprobe.multi:1 uprobe.multi:T uretprobe.multi:1T") {
-		sec, fl, _ := st.Cut(it, ":")
-		m, ctx, fs := mS, "Probe", []ContextField(nil)
-		if st.ContainsRune(fl, 'c') {
-			m = mC
-		}
-		if st.ContainsRune(fl, '1') {
-			ctx, fs = "RetProbe", ptRet
-		}
-		add(sec, m, eb.Kprobe, [14]eb.AttachType{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, km, km, um, um}[i], ctx, "bpf_user_pt_regs_t", fC|fO|cf(fl), 0, fs)
-	}
-	aX, aXD, aXC := eb.AttachXDP, eb.AttachXDPDevMap, eb.AttachXDPCPUMap
-	for i, s := range st.Fields("xdp xdp.frags xdp/devmap xdp/cpumap xdp.frags/devmap xdp.frags/cpumap") {
-		fl := fP | fC | fO
-		if st.Contains(s, ".frags") {
-			fl |= fF
-		}
-		add(s, mE, eb.XDP, [6]eb.AttachType{aX, aX, aXD, aXC, aXD, aXC}[i], "XDP", "", fl, vX, nil)
-	}
-	sockF := pf("bpf_sock", "Family:family:4 Type:type:8 Protocol:protocol:12")
-	for i, s := range st.Fields("sock_create sock_release post_bind4 post_bind6") {
-		add("cgroup/"+s, mE, eb.CGroupSock, [4]eb.AttachType{eb.AttachCGroupInetSockCreate, eb.AttachCgroupInetSockRelease, eb.AttachCGroupInet4PostBind, eb.AttachCGroupInet6PostBind}[i], "Sock", "bpf_sock", fO, vB, sockF)
-	}
-	addrF := pf("bpf_sock_addr", "Family:family:28 Type:type:32 Protocol:protocol:36")
-	caAt := [17]eb.AttachType{
-		eb.AttachCGroupInet4Bind, eb.AttachCGroupInet6Bind, eb.AttachCGroupInet4Connect, eb.AttachCGroupInet6Connect,
-		eb.AttachCgroupInet4GetPeername, eb.AttachCgroupInet6GetPeername, eb.AttachCgroupInet4GetSockname, eb.AttachCgroupInet6GetSockname,
-		eb.AttachCGroupUDP4Sendmsg, eb.AttachCGroupUDP6Sendmsg, eb.AttachCGroupUDP4Recvmsg, eb.AttachCGroupUDP6Recvmsg,
-		eb.AttachCgroupUnixConnect, eb.AttachCgroupUnixSendmsg, eb.AttachCgroupUnixRecvmsg, eb.AttachCgroupUnixGetpeername, eb.AttachCgroupUnixGetsockname,
-	}
-	for i, s := range st.Fields("bind4 bind6 connect4 connect6 getpeername4 getpeername6 getsockname4 getsockname6 sendmsg4 sendmsg6 recvmsg4 recvmsg6 connect_unix sendmsg_unix recvmsg_unix getpeername_unix getsockname_unix") {
-		add("cgroup/"+s, mE, eb.CGroupSockAddr, caAt[i], "SockAddr", "bpf_sock_addr", fO, vB, addrF)
-	}
-	return out
 }
 
 func cloneC(c ContractSpec) ContractSpec { c.Fields = slices.Clone(c.Fields); return c }
