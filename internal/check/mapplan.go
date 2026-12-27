@@ -4687,8 +4687,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "Tracing") && np == 1 && nr == 2
 		case "FuncRet":
 			return isContextType(rt, packagePath, "Tracing") && np == 0 && nr == 2
-		case "IsReturn", "SessionCookie":
-			return (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe")) && np == 0 && nr == 1
 		case "RXTimestamp":
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
 		case "RXHash", "RXVLANTag":

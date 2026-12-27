@@ -52,6 +52,7 @@ import (
 
 	"ruraq.dev/internal/bpf"
 	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/loader"
 	"ruraq.dev/internal/mir"
@@ -11911,6 +11912,24 @@ func TestCompileTaskOwnershipRejectsInvalidUse(t *testing.T) {
 	}
 }
 
+func TestCompileSessionProbeClosuresRejectInvalidCaptures(t *testing.T) {
+	for _, entry := range []string{
+		"KprobeSessionOversizedCapture",
+		"KprobeSessionPointerCapture",
+		"KprobeSessionKernelRefCapture",
+	} {
+		t.Run(entry, func(t *testing.T) {
+			object, err := testCompileObject("testdata/tracing.go", entry, ebpf.Kprobe, &Options{
+				License: "GPL",
+				Section: "kprobe.session/bpf_fentry_test1",
+			})
+			if object != nil || err == nil || diag.CodeOf(err) != diag.CodeUnsupported {
+				t.Fatalf("CompileObject(%s) = (%d bytes, %v [code %v]), want CodeUnsupported", entry, len(object), err, diag.CodeOf(err))
+			}
+		})
+	}
+}
+
 func TestCompileKernelSocketOwnershipRejectsInvalidUse(t *testing.T) {
 	for _, tc := range []struct{ entry, want string }{
 		{"KernelSocketLeak", "owned object is not released"},
@@ -18979,8 +18998,6 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*Probe).Registers":           true,
 		"(*Probe).Cookie":              true,
 		"(*Probe).FuncIP":              true,
-		"(*Probe).IsReturn":            true,
-		"(*Probe).SessionCookie":       true,
 		"(*RetProbe).ReturnValue":      true,
 		"(*PerfEvent).SamplePeriod":    true,
 		"(*PerfEvent).Cookie":          true,

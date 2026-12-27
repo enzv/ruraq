@@ -29,12 +29,47 @@ type SourcePackage struct {
 	Root            bool
 }
 
+// SessionCaptureField describes one captured value packed into the 8-byte session cookie.
+type SessionCaptureField struct {
+	FreeVarIndex int
+	Offset       int
+	Size         int
+	Type         types.Type
+}
+
+// SessionClosureTarget describes one statically resolved session return closure.
+type SessionClosureTarget struct {
+	Tag       uint8
+	Callee    *Func
+	Captures  []SessionCaptureField
+	UsedBytes int
+}
+
+// SessionProbePlan records the validated entry/return split for a session probe.
+type SessionProbePlan struct {
+	HasDiscriminator bool
+	Targets          []SessionClosureTarget
+	ReturnTargets    map[*Inst]*SessionClosureTarget
+	ReturnClosures   map[*Inst]*Inst
+	TargetByFunc     map[*Func]*SessionClosureTarget
+}
+
+// IsTarget reports whether fn is a session return closure owned by this plan.
+func (p *SessionProbePlan) IsTarget(fn *Func) bool {
+	if p == nil || fn == nil {
+		return false
+	}
+	_, ok := p.TargetByFunc[fn]
+	return ok
+}
+
 // Module is the typed representation of the reachable source module.
 type Module struct {
 	Entry               *Func
 	Functions           []*Func
 	Globals             []*Global
 	CallEdges           []*CallEdge
+	SessionProbe        *SessionProbePlan
 	FunctionParameterIR map[*Value]FunctionParameterPlan
 	InterfaceParamIR    map[*Value]types.Type
 	BoundedRecursionIR  map[*Inst]BoundedRecursiveCall

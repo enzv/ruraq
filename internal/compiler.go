@@ -1352,6 +1352,20 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	// the callback's first function record is at a nonzero offset and the kernel
 	// rejects the program before verifier analysis.
 	includeFunctionBTF := len(async.Sites) != 0 || hasExportedSubprograms || includeBTF || (implicitBTF && bpfFunctionMetadataCompatibleIR(moduleIR.Functions, compiler.sourcePackagePath))
+	sessionPlan, err := check.PlanSessionProbeIR(moduleIR, compiler.sourcePackagePath, moduleIR.Entry.Source.TypesSizes)
+	if err != nil {
+		return nil, err
+	}
+	moduleIR.SessionProbe = sessionPlan
+	retProbeContract := contract.mirContract()
+	if sessionPlan != nil {
+		retProbeContract.Context = "RetProbe"
+		if kp, ok := contractBySection("kretprobe"); ok {
+			retProbeContract.ContextClass = int(kp.contextClass)
+			retProbeContract.ContextFields = kp.spec.Fields
+		}
+		retProbeContract.Observes = true
+	}
 	functionSetIR := check.FunctionSetIR(moduleIR)
 	plannedResources, err := PlanModuleResources(moduleIR, kind, channels, async, mapSpecs, goMaps)
 	if err != nil {
@@ -1403,7 +1417,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if goMaps != nil {
 			goMapView = goMaps
 		}
-		if err := check.ValidateFunctionSemanticsForTargetIR(moduleIR, functionIR, resources, compiler.sourcePackagePath, functionSetIR, functionPackage.Fset, contract.mirContract(), enableCORE, functionPlan.Ownership != nil, analysis, async, channels, goMapView, &functionPlan, &target, globalData); err != nil {
+		fnContract := contract.mirContract()
+		if sessionPlan != nil && sessionPlan.IsTarget(functionIR) {
+			fnContract = retProbeContract
+		}
+		if err := check.ValidateFunctionSemanticsForTargetIR(moduleIR, functionIR, resources, compiler.sourcePackagePath, functionSetIR, functionPackage.Fset, fnContract, enableCORE, functionPlan.Ownership != nil, analysis, async, channels, goMapView, &functionPlan, &target, globalData); err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
 		logger := compiler.log(PhaseAnalyze)
@@ -1441,11 +1459,14 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 		symbol := fmt.Sprintf("ruraq_func_%d_%s", index, functionIR.Name)
 		functionIRSymbols[functionIR] = symbol
+		if index != 0 && sessionPlan != nil && sessionPlan.IsTarget(functionIR) {
+			continue
+		}
 		orderedFunctionSymbols = append(orderedFunctionSymbols, symbol)
 	}
 	usesIterNum := moduleIR.UsesIterNum
 	for index, functionIR := range moduleIR.Functions {
-		if isDeferredOnlyEndianWrite(functionIR) {
+		if isDeferredOnlyEndianWrite(functionIR) || (index != 0 && sessionPlan != nil && sessionPlan.IsTarget(functionIR)) {
 			if err := plannedResources.RecordFunctionUsage(functionIR, 0, 0); err != nil {
 				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 			}
@@ -1457,6 +1478,10 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			return nil, FormatError("ruraq: source package for %s is unavailable", qualifiedFunctionWithSourcesIR(functionIR, packageSources, compiler.sourcePackagePath))
 		}
 		regallocStarted := time.Now()
+		var entrySessionPlan *mir.SessionProbePlan
+		if index == 0 {
+			entrySessionPlan = sessionPlan
+		}
 		backend, err := bpf.NewBackend(BackendConfig{
 			Function:       functionIR,
 			Fset:           functionPackage.Fset,
@@ -1480,6 +1505,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			Scratchpads:    scratchpads,
 			Slog:           slog,
 			IterNumLoops:   moduleIR.FunctionIterNumLoops(functionIR),
+			SessionProbe:   entrySessionPlan,
 		})
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
@@ -1495,8 +1521,54 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 		}
+		maxFrameBytes := backend.FrameBytes()
+		if index == 0 && sessionPlan != nil {
+			for ti := range sessionPlan.Targets {
+				tCallee := sessionPlan.Targets[ti].Callee
+				tPkg := tCallee.Source
+				tBackend, err := bpf.NewBackend(BackendConfig{
+					Function:            tCallee,
+					Fset:                tPkg.Fset,
+					Sizes:               tPkg.TypesSizes,
+					PackagePath:         compiler.sourcePackagePath,
+					FunctionSym:         functionIRSymbols[tCallee],
+					Entry:               true,
+					Contract:            retProbeContract,
+					CoreEnabled:         enableCORE,
+					Target:              &target,
+					CallSymbols:         functionIRSymbols,
+					FunctionPlans:       plannedResources.FunctionPlans,
+					MapResources:        resources,
+					StringLiterals:      stringLiteralSymbols,
+					LocalRodata:         localRodata,
+					Analysis:            analysesIR[tCallee],
+					CollectMetrics:      collectMetrics,
+					Async:               async,
+					Channels:            channels,
+					GoMaps:              goMaps,
+					Scratchpads:         scratchpads,
+					Slog:                slog,
+					IterNumLoops:        moduleIR.FunctionIterNumLoops(tCallee),
+					SessionReturnTarget: &sessionPlan.Targets[ti],
+				})
+				if err != nil {
+					return nil, withCallPathIR(callPathsIR[tCallee], packageSources, compiler.sourcePackagePath, err)
+				}
+				tBackend.SetIRFunction(tCallee)
+				tBackend.SetGlobals(globalData)
+				tInsns, err := tBackend.Lower()
+				if err != nil {
+					return nil, withCallPathIR(callPathsIR[tCallee], packageSources, compiler.sourcePackagePath, err)
+				}
+				if tBackend.FrameBytes() > maxFrameBytes {
+					maxFrameBytes = tBackend.FrameBytes()
+				}
+				functionInstructions = append(functionInstructions, tInsns...)
+				allCoreRelocations = append(allCoreRelocations, tBackend.CORERelocations()...)
+			}
+		}
 		if index == 0 && contract.kind != ebpf.Extension {
-			if err := isa.VerifyEmittedForTarget(functionInstructions, int16(backend.FrameBytes()), target); err != nil {
+			if err := isa.VerifyEmittedForTarget(functionInstructions, int16(maxFrameBytes), target); err != nil {
 				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 			}
 		}
@@ -2879,6 +2951,11 @@ func validateEntrySignature(function *types.Func, contract *programContract, con
 		label = contract.name
 	}
 	if contract.observes() {
+		if context == contract.context && signature.Results().Len() == 1 &&
+			(contract.spec.SectionPrefix == "kprobe.session" || contract.spec.SectionPrefix == "uprobe.session") &&
+			check.IsSessionRetProbeFuncType(signature.Results().At(0).Type(), sourcePackagePath) {
+			return nil
+		}
 		if context != contract.context || signature.Results().Len() != 0 {
 			return FormatError("%s entry must be func(*ruraq.%s) with no return value", label, contract.context)
 		}
@@ -5687,7 +5764,11 @@ func functionBTFMetadataWithLayout(function *FunctionIR, sourcePackagePath strin
 		sig.Params = append(sig.Params, obj.FuncParam{Name: p.Name(), Type: p.Type()})
 	}
 	if !mir.SubprogramUsesIndirectResult(function.Signature) && function.Signature.Results().Len() == 1 {
-		sig.Result = function.Signature.Results().At(0).Type()
+		resType := function.Signature.Results().At(0).Type()
+		if entry && check.IsSessionRetProbeFuncType(resType, sourcePackagePath) {
+			resType = types.Typ[types.Int32]
+		}
+		sig.Result = resType
 	}
 	return obj.FunctionBTFMetadata(sig, sourcePackagePath, sizes)
 }

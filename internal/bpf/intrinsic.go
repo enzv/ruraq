@@ -5755,12 +5755,6 @@ func atomicCallResultUsed(b *backend, call *InstructionIR) bool {
 	return result != nil && len(result.Users) != 0
 }
 
-func isSessionCookiePtrIR(v *ValueIR) bool {
-	return v != nil && v.Def != nil && v.Def.Operation == IROpCall &&
-		v.Def.Call != nil && v.Def.Call.StaticExt != nil &&
-		v.Def.Call.StaticExt.Name == "SessionCookie"
-}
-
 func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 	if function == nil || function.Signature == nil || function.PkgPath != packagePath {
 		return false
@@ -5774,8 +5768,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "Tracing") && np == 1 && nr == 2
 		case "FuncRet":
 			return isContextType(rt, packagePath, "Tracing") && np == 0 && nr == 2
-		case "IsReturn", "SessionCookie":
-			return (isContextType(rt, packagePath, "Probe") || isContextType(rt, packagePath, "RetProbe")) && np == 0 && nr == 1
 		case "RXTimestamp":
 			return isContextType(rt, packagePath, "XDP") && np == 0 && nr == 2
 		case "RXHash", "RXVLANTag":
@@ -5838,23 +5830,6 @@ func (b *backend) emitErrnoAsErrorResult(id ValueID, prefix string) error {
 	return b.storeIR(id, asm.R0)
 }
 
-func (b *backend) emitBoolFromNonZero(id ValueID, prefix string) error {
-	if id == NoValue {
-		return nil
-	}
-	zeroLabel := b.valueLabelIR(id, prefix+"_zero")
-	doneLabel := b.valueLabelIR(id, prefix+"_done")
-	b.emit(
-		asm.JEq.Imm(asm.R0, 0, zeroLabel),
-		asm.Mov.Imm(asm.R0, 1),
-		asm.Ja.Label(doneLabel),
-	)
-	b.mark(zeroLabel)
-	b.emit(asm.Mov.Imm(asm.R0, 0))
-	b.mark(doneLabel)
-	return b.storeIR(id, asm.R0)
-}
-
 func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) (bool, error) {
 	if !isExtendedIntrinsic(fn, b.packagePath) {
 		return false, nil
@@ -5911,20 +5886,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		)
 		b.emitHelperReadTupleResult(call.ID, valOff, errOff, 8, "func_ret")
 		return true, nil
-
-	case "IsReturn":
-		b.emit(
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			kfuncCall("bpf_session_is_return"),
-		)
-		return true, b.emitBoolFromNonZero(call.ID, "session_is_ret")
-
-	case "SessionCookie":
-		b.emit(
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			kfuncCall("bpf_session_cookie"),
-		)
-		return true, b.storeIR(call.ID, asm.R0)
 
 	case "RXTimestamp":
 		valOff, errOff, ok := b.tupleSlotsForIR(call)

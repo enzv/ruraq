@@ -406,17 +406,90 @@ func RawTracepointFuncArg(ctx *ruraq.RawTracepoint) {
 	}
 }
 
+type SessionPair struct {
+	A uint32
+	B uint32
+}
+
 //ruraq:section kprobe.session/bpf_fentry_test1
-func KprobeSessionState(ctx *ruraq.Probe) {
-	cookie := ctx.SessionCookie()
-	if cookie == nil {
-		return
+func KprobeSessionState(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	cookie := ctx.Cookie()
+	if cookie == 0 {
+		return nil
 	}
-	if ctx.IsReturn() {
-		HelperOutputs[0] = *cookie
-		return
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[0] = cookie ^ ret.ReturnValue()
 	}
-	*cookie = ctx.Cookie()
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionEmptyCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	HelperOutputs[0] = ctx.Cookie()
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[1] = ret.ReturnValue()
+	}
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionAggregateCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	pair := SessionPair{A: uint32(ctx.Cookie()), B: 7}
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[0] = uint64(pair.A) + uint64(pair.B) + ret.ReturnValue()
+	}
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionMultiClosure(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	tag := uint32(ctx.Cookie())
+	if tag&1 == 0 {
+		return func(ret *ruraq.RetProbe) {
+			HelperOutputs[0] = uint64(tag) + 10 + ret.ReturnValue()
+		}
+	}
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[0] = uint64(tag) + 20 + ret.ReturnValue()
+	}
+}
+
+func recordSessionEntryDefer(v uint64) {
+	HelperOutputs[1] = v
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionDeferPhase(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	cookie := ctx.Cookie()
+	defer recordSessionEntryDefer(cookie)
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[0] = cookie ^ ret.ReturnValue()
+	}
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionOversizedCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	a := ctx.Cookie()
+	b := uint64(ctx.FuncIP())
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[0] = a + b + ret.ReturnValue()
+	}
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionPointerCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	v := ctx.Cookie()
+	p := &v
+	return func(ret *ruraq.RetProbe) {
+		HelperOutputs[0] = *p + ret.ReturnValue()
+	}
+}
+
+//ruraq:section kprobe.session/bpf_fentry_test1
+func KprobeSessionKernelRefCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
+	task := ruraq.CurrentTask()
+	return func(ret *ruraq.RetProbe) {
+		if comm, err := task.Comm(); err == nil && comm[0] != 0 {
+			HelperOutputs[0] = ret.ReturnValue()
+		}
+	}
 }
 
 func TracingBPFStream(ctx *ruraq.XDP) ruraq.Verdict {

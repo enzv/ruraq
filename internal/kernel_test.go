@@ -12305,6 +12305,10 @@ func TestContextAndKfuncHelpers(t *testing.T) {
 	}{
 		{name: "TracingFuncArgAndRet", source: "testdata/tracing.go", entry: "TracingFuncArgAndRet", kind: ebpf.Tracing, section: "fexit/bpf_fentry_test1", supported: target.HasBPFLoop},
 		{name: "KprobeSessionState", source: "testdata/tracing.go", entry: "KprobeSessionState", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
+		{name: "KprobeSessionEmptyCapture", source: "testdata/tracing.go", entry: "KprobeSessionEmptyCapture", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
+		{name: "KprobeSessionAggregateCapture", source: "testdata/tracing.go", entry: "KprobeSessionAggregateCapture", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
+		{name: "KprobeSessionMultiClosure", source: "testdata/tracing.go", entry: "KprobeSessionMultiClosure", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
+		{name: "KprobeSessionDeferPhase", source: "testdata/tracing.go", entry: "KprobeSessionDeferPhase", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
 		{name: "TracingBPFStream", source: "testdata/tracing.go", entry: "TracingBPFStream", kind: ebpf.XDP, supported: true, runXDP: true},
 		{name: "XDPPullData", source: "testdata/network.go", entry: "XDPPullData", kind: ebpf.XDP, section: "xdp.frags", supported: target.HasImplicitArgs},
 		{name: "TCMetadataRead", source: "testdata/network.go", entry: "TCMetadataRead", kind: ebpf.SchedCLS, supported: true, runTC: true},

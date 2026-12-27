@@ -1395,7 +1395,7 @@ func buildOpSpecTable() []OpSpec {
 			Args:      [5]ArgKind{ArgSlot},
 		},
 		{
-			GoSym:        "(*ruraq.Probe).IsReturn",
+			GoSym:        "bpf_session_is_return",
 			Category:     KfuncCall,
 			Kfunc:        "bpf_session_is_return",
 			AllowedKinds: ProgTypeMask(eb.Kprobe),
@@ -1403,7 +1403,7 @@ func buildOpSpecTable() []OpSpec {
 			Ret:          RetBool,
 		},
 		{
-			GoSym:        "(*ruraq.Probe).SessionCookie",
+			GoSym:        "bpf_session_cookie",
 			Category:     KfuncCall,
 			Kfunc:        "bpf_session_cookie",
 			AllowedKinds: ProgTypeMask(eb.Kprobe),

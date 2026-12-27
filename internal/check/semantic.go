@@ -1027,7 +1027,8 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			keepOnStack := value != nil && pointer != nil && isMemoryType(pointer.Elem()) && pointerDoesNotEscapeIR(module, function, instruction)
 			contextAllocation := ok && isContextPointerType(instruction.Type, packagePath)
 			kernelSeqAlloc := functionHasKernelSeqInvocationIR(function, packagePath)
-			if !keepOnStack && !contextAllocation && !kernelSeqAlloc {
+			sessionCaptureAlloc := module != nil && module.SessionProbe != nil && function == module.Entry
+			if !keepOnStack && !contextAllocation && !kernelSeqAlloc && !sessionCaptureAlloc {
 				return reject(rejectRuntime, "heap allocation")
 			}
 		}
@@ -1038,7 +1039,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if _, isKptr := kptrElementType(pointer.Elem(), packagePath); isKptr {
 				return reject(rejectProof, fmt.Sprintf("Kptr: local stack slot or value copy of %s is not supported; use a persistent slot by pointer", pointer.Elem()))
 			}
-			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isLocalAllocStructTypeIR(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isNetInterfaceType(pointer.Elem()) {
+			if !isContextPointerType(instruction.Type, packagePath) && !isMemoryType(pointer.Elem()) && !isLocalAllocStructTypeIR(pointer.Elem()) && !isChannelType(pointer.Elem()) && !isNetInterfaceType(pointer.Elem()) && !IsSessionRetProbeFuncType(pointer.Elem(), packagePath) {
 				return reject(rejectImplementation, "local allocation of this type")
 			}
 		}
@@ -1051,6 +1052,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "store has an invalid IR operand")
 		}
 		if IsXDPDataFieldAddrIR(function, instruction.Args[0], packagePath) {
+			return nil
+		}
+		if module != nil && module.SessionProbe != nil && function == module.Entry && IsSessionRetProbeFuncType(value.Type, packagePath) {
 			return nil
 		}
 		if address.Def != nil {
@@ -1080,10 +1084,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			writeWidth = typeSizeof(value.Type, analysis.Sizes)
 		}
 		writableProv := mir.CanWriteProvenance(prov, writeWidth)
-		isSessionCookiePtr := address != nil && address.Def != nil && address.Def.Operation == IROpCall &&
-			address.Def.Call != nil && address.Def.Call.StaticExt != nil &&
-			address.Def.Call.StaticExt.Name == "SessionCookie"
-		if (!pointerKnown || !isAddressablePointerKind(pointer.Kind)) && !mutableByteElement && !writableProv && !isSessionCookiePtr {
+		if (!pointerKnown || !isAddressablePointerKind(pointer.Kind)) && !mutableByteElement && !writableProv {
 			return reject(rejectProof, "write through a non-local pointer")
 		} else if pointerKnown && pointer.Kind == pointerMapValue {
 			resource, supported := mapResource{}, false
@@ -1102,7 +1103,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "Kptr: value copies are not supported; pass the slot by pointer")
 		}
 		if addressable := analysis != nil && analysis.HasAddressPointerIR(address, instruction, writeWidth); !addressable &&
-			!mutableByteElement && !writableProv && !isSessionCookiePtr && writeWidth != 0 {
+			!mutableByteElement && !writableProv && writeWidth != 0 {
 			return reject(rejectProof, "write through a pointer without a valid local-storage proof")
 		}
 		if isChannelType(value.Type) || isErrorType(value.Type) || isScalar(value.Type) || isAggregateType(value.Type) ||
@@ -1177,11 +1178,6 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if !safeDereference && semanticMutableByteSliceElementIR(function, operand, analysis) {
 				safeDereference = true
 			}
-			if !safeDereference && operand != nil && operand.Def != nil && operand.Def.Operation == IROpCall &&
-				operand.Def.Call != nil && operand.Def.Call.StaticExt != nil &&
-				operand.Def.Call.StaticExt.Name == "SessionCookie" {
-				safeDereference = true
-			}
 			if !safeDereference && pointerKnown && isAddressablePointerKind(pointer.Kind) && analysis.Sizes != nil {
 				safeDereference = analysis.HasAddressPointerIR(operand, instruction, analysis.Sizes.Sizeof(instruction.Type))
 			}
@@ -1194,7 +1190,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 				}
 				return reject(rejectProof, "stack pointer dereference has no valid allocation and bounds proof")
 			}
-			if isChannelType(instruction.Type) {
+			if isChannelType(instruction.Type) || (module != nil && module.SessionProbe != nil && function == module.Entry && IsSessionRetProbeFuncType(instruction.Type, packagePath)) {
 				return nil
 			}
 			if !isScalar(instruction.Type) && !isAggregateType(instruction.Type) && !isErrorType(instruction.Type) && !isNetInterfaceType(instruction.Type) {
@@ -3667,6 +3663,10 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 	}
 	position := returned.Position
 	if contract.Observes {
+		if len(returned.Args) == 1 && function.Signature != nil && function.Signature.Results().Len() == 1 &&
+			IsSessionRetProbeFuncType(function.Signature.Results().At(0).Type(), packagePath) {
+			return nil
+		}
 		if len(returned.Args) != 0 {
 			return semanticError(fset, position, rejectTarget, "observation entry must have no return value")
 		}

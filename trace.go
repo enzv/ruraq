@@ -82,20 +82,6 @@ func (*Probe) FuncIP() uintptr {
 	panic(errIntrinsic)
 }
 
-// IsReturn reports whether the current kprobe.session invocation is running on
-// function return rather than function entry via bpf_session_is_return.
-// It panics when called as an ordinary Go method.
-func (*Probe) IsReturn() bool {
-	panic(errIntrinsic)
-}
-
-// SessionCookie returns a pointer to the per-session 64-bit cookie shared
-// between function entry and return in a kprobe.session program via
-// bpf_session_cookie. It panics when called as an ordinary Go method.
-func (*Probe) SessionCookie() *uint64 {
-	panic(errIntrinsic)
-}
-
 // RetProbe is the return context of a kernel or user probe.
 type RetProbe struct{ Probe }
 

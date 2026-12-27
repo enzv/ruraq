@@ -3246,6 +3246,30 @@ func staticCalleeInterfaceReturnType(callee *ssa.Function, paramTypes map[*ssa.P
 	return concreteType, concreteType != nil
 }
 
+func sessionReturnSSAFunction(v ssa.Value) *ssa.Function {
+	switch x := v.(type) {
+	case *ssa.Function:
+		return x
+	case *ssa.MakeClosure:
+		if fn, ok := x.Fn.(*ssa.Function); ok {
+			return fn
+		}
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			if alloc, ok := x.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
+				for _, ref := range *alloc.Referrers() {
+					if st, ok := ref.(*ssa.Store); ok && st.Addr == alloc {
+						if fn := sessionReturnSSAFunction(st.Val); fn != nil {
+							return fn
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func resolveStaticFunctionArgument(value ssa.Value) (*ssa.Function, []ssa.Value, bool) {
 	switch value := value.(type) {
 	case *ssa.Function:
@@ -3832,6 +3856,21 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 				var timerCallback bool
 				position := instruction.Pos()
 				switch instruction := instruction.(type) {
+				case *ssa.Return:
+					if function == entry && len(instruction.Results) == 1 {
+						if targetFn := sessionReturnSSAFunction(instruction.Results[0]); targetFn != nil && state[targetFn] == 0 {
+							if err := buildFunction(targetFn); err != nil {
+								return err
+							}
+							state[targetFn] = 1
+							functions = append(functions, targetFn)
+							callPaths[targetFn] = append(append([]*ssa.Function(nil), callPaths[function]...), targetFn)
+							if err := visit(targetFn); err != nil {
+								return err
+							}
+						}
+					}
+					continue
 				case *ssa.Call:
 					if _, specialized := planning.boundedRecursion[instruction]; specialized {
 						continue

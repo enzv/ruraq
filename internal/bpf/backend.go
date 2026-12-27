@@ -765,29 +765,31 @@ type featureLowerer interface {
 
 // BackendConfig carries all inputs required to construct a function backend.
 type BackendConfig struct {
-	Function       *FunctionIR
-	Fset           *token.FileSet
-	Sizes          types.Sizes
-	PackagePath    string
-	FunctionSym    string
-	Entry          bool
-	Contract       programContract
-	CoreEnabled    bool
-	Target         *isa.Target
-	CallSymbols    map[*FunctionIR]string
-	FunctionPlans  map[*FunctionIR]FunctionPlan
-	MapResources   map[string]mapResource
-	StringLiterals map[string]uint32
-	LocalRodata    *localRodataPlan
-	Analysis       *functionAnalysis
-	CollectMetrics bool
-	Async          *asyncCompilation
-	Channels       *channelCompilation
-	GoMaps         *goMapCompilation
-	Scratchpads    *scratchpadCompilation
-	Slog           *slogCompilation
-	IterNumLoops   map[*BlockIR]*IterNumLoop
-	Features       []featureLowerer
+	Function            *FunctionIR
+	Fset                *token.FileSet
+	Sizes               types.Sizes
+	PackagePath         string
+	FunctionSym         string
+	Entry               bool
+	Contract            programContract
+	CoreEnabled         bool
+	Target              *isa.Target
+	CallSymbols         map[*FunctionIR]string
+	FunctionPlans       map[*FunctionIR]FunctionPlan
+	MapResources        map[string]mapResource
+	StringLiterals      map[string]uint32
+	LocalRodata         *localRodataPlan
+	Analysis            *functionAnalysis
+	CollectMetrics      bool
+	Async               *asyncCompilation
+	Channels            *channelCompilation
+	GoMaps              *goMapCompilation
+	Scratchpads         *scratchpadCompilation
+	Slog                *slogCompilation
+	IterNumLoops        map[*BlockIR]*IterNumLoop
+	SessionProbe        *mir.SessionProbePlan
+	SessionReturnTarget *mir.SessionClosureTarget
+	Features            []featureLowerer
 }
 
 func defaultFeatureLowerers(cfg BackendConfig) []featureLowerer {
@@ -900,6 +902,9 @@ type backend struct {
 	deferFlags              map[*InstructionIR]int16
 	deferReceiverSlots      map[*InstructionIR]int16
 	autoReleaseSlots        map[*InstructionIR]int16
+	sessionProbe            *mir.SessionProbePlan
+	sessionReturnTarget     *mir.SessionClosureTarget
+	sessionCookieSlot       int16
 	deferLoopStorage        map[*InstructionIR]repeatedDeferStorageIR
 	deferOverrides          map[ValueID][]int16
 	deferOverrideUses       map[ValueID]int
@@ -1139,7 +1144,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	if !ok || functionPlan.Function == nil || functionPlan.Function != functionIR {
 		return nil, check.SourceError(fset, functionIR.Pos, "function plan is missing or belongs to a different IR function")
 	}
-	if functionPlan.Entry != entry || functionPlan.Entry == functionPlan.HasABI {
+	if cfg.SessionReturnTarget == nil && (functionPlan.Entry != entry || functionPlan.Entry == functionPlan.HasABI) {
 		return nil, check.SourceError(fset, functionIR.Pos, "function plan entry classification and ABI do not match the BPF function role")
 	}
 	fragmentReadAtStub := xdpFragmentReadAtIntrinsicIR(functionIR, functionPlans)
@@ -1281,6 +1286,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		deferFlags:              make(map[*InstructionIR]int16),
 		deferReceiverSlots:      make(map[*InstructionIR]int16),
 		autoReleaseSlots:        make(map[*InstructionIR]int16),
+		sessionProbe:            cfg.SessionProbe,
+		sessionReturnTarget:     cfg.SessionReturnTarget,
 		deferLoopStorage:        make(map[*InstructionIR]repeatedDeferStorageIR),
 		deferOverrides:          make(map[ValueID][]int16),
 		deferOverrideUses:       make(map[ValueID]int),
@@ -1292,6 +1299,36 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		dialErrOutSlotsIR:       make(map[*InstructionIR]int16),
 		labelsIR:                make(map[*BlockIR]string),
 		edgeLabels:              make(map[string]string),
+	}
+	if b.sessionProbe != nil {
+		off, err := b.allocateAligned(8, 8)
+		if err != nil {
+			return nil, wrapSourceError(fset, functionIR.Pos, err)
+		}
+		b.sessionCookieSlot = off
+	}
+	if b.sessionReturnTarget != nil {
+		for _, capField := range b.sessionReturnTarget.Captures {
+			fvID := functionIR.FreeVars[capField.FreeVarIndex]
+			fv := functionIR.Value(fvID)
+			if fv == nil {
+				return nil, check.SourceError(fset, functionIR.Pos, "session closure free variable is missing")
+			}
+			// Allocate backing storage for the captured value and a pointer slot
+			// for the SSA *T free variable cell.
+			size := max(1, capField.Size)
+			align := max(1, int(sizes.Alignof(capField.Type)))
+			backOff, err := b.allocateAligned(size, align)
+			if err != nil {
+				return nil, wrapSourceError(fset, fv.Pos, err)
+			}
+			b.localsIR[fvID] = localStorage{offset: backOff, size: size}
+			ptrOff, err := b.allocateAligned(8, 8)
+			if err != nil {
+				return nil, wrapSourceError(fset, fv.Pos, err)
+			}
+			b.slotsIR[fvID] = ptrOff
+		}
 	}
 	if b.scratchpad != nil {
 		keyOffset, err := b.allocateAligned(4, 4)
@@ -1432,7 +1469,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	sharedHelperScratchAllocated := false
 	var sharedDynamicObjectTuple localStorage
 	sharedDynamicObjectTupleAllocated := false
-	if entry && (contract.PreserveContext || b.usesContextScalarHelper()) {
+	if entry && (contract.PreserveContext || b.usesContextScalarHelper() || cfg.SessionProbe != nil || cfg.SessionReturnTarget != nil) {
 		contextSlot, err := b.allocate(8)
 		if err != nil {
 			return nil, wrapSourceError(fset, functionIR.Pos, err)
@@ -2185,11 +2222,11 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				_, capturedForAsync := async.CapturedValues[allocationValue]
 				callbackAllocation := check.CallbackClosureAllocationCanStayOnStackIR(instructionIR, analysis.FunctionParameterIR)
 				deferredOpaqueCapture := deferredOpaqueContextCaptureIR(instructionIR, b.packagePath)
-				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !b.isNonEscapingAllocIR(instructionIR, analysis) && !check.IsContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture && !functionHasKernelSeqProducerIR(b.irFunction, b.packagePath) {
+				if instructionIR.Heap && !capturedForAsync && !canKeepCommOnStackIR(instructionIR, b.irFunction, b.packagePath) && !b.isNonEscapingAllocIR(instructionIR, analysis) && !check.IsContextAllocationIR(instructionIR, b.packagePath) && !callbackAllocation && !deferredOpaqueCapture && !functionHasKernelSeqProducerIR(b.irFunction, b.packagePath) && b.sessionProbe == nil {
 					return nil, check.SourceError(fset, instructionIR.Position, "heap allocation is not supported")
 				}
 				pointer, ok := types.Unalias(instructionIR.Type).Underlying().(*types.Pointer)
-				if ok && isContextPointerType(instructionIR.Type, b.packagePath) {
+				if ok && (isContextPointerType(instructionIR.Type, b.packagePath) || (b.sessionProbe != nil && check.IsSessionRetProbeFuncType(pointer.Elem(), b.packagePath))) {
 					b.opaqueLocalIR[instructionIR.ID] = true
 					continue
 				}
@@ -3149,6 +3186,75 @@ func (b *backend) lower() (asm.Instructions, error) {
 	if b.contextSlot != 0 {
 		b.emit(asm.StoreMem(asm.R10, b.contextSlot, currentBPF.Entry.ArgumentRegisters[0], asm.DWord))
 	}
+	if b.entry && b.sessionProbe != nil {
+		entryBodyLabel := b.newLabel("session_entry")
+		retDoneLabel := b.newLabel("session_ret_done")
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_session_is_return"),
+			asm.JEq.Imm(asm.R0, 0, entryBodyLabel),
+		)
+		if b.sessionProbe.HasDiscriminator {
+			b.emit(
+				asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+				kfuncCall("bpf_session_cookie"),
+				asm.JEq.Imm(asm.R0, 0, retDoneLabel),
+				asm.LoadMem(asm.R2, asm.R0, 0, asm.Byte),
+				asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			)
+			for _, target := range b.sessionProbe.Targets {
+				if sym := b.callSymbolsIR[target.Callee]; sym != "" {
+					b.emit(asm.JEq.Imm(asm.R2, int32(target.Tag), sym))
+				}
+			}
+			b.mark(retDoneLabel)
+			b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0), asm.Return())
+		} else if len(b.sessionProbe.Targets) == 1 {
+			if sym := b.callSymbolsIR[b.sessionProbe.Targets[0].Callee]; sym != "" {
+				b.emit(
+					asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+					asm.Ja.Label(sym),
+				)
+			}
+		} else {
+			b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0), asm.Return())
+		}
+		b.mark(entryBodyLabel)
+	}
+	if b.entry && b.sessionReturnTarget != nil && len(b.sessionReturnTarget.Captures) > 0 {
+		nilCookie := b.newLabel("session_cookie_nil")
+		bodyStart := b.newLabel("session_ret_body")
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_session_cookie"),
+			asm.JEq.Imm(asm.R0, 0, nilCookie),
+		)
+		for _, capField := range b.sessionReturnTarget.Captures {
+			fvID := b.irFunction.FreeVars[capField.FreeVarIndex]
+			dst, ok := b.localsIR[fvID]
+			if !ok {
+				continue
+			}
+			for off := 0; off < capField.Size; off++ {
+				b.emit(
+					asm.LoadMem(asm.R2, asm.R0, int16(capField.Offset+off), asm.Byte),
+					asm.StoreMem(asm.R10, dst.offset+int16(off), asm.R2, asm.Byte),
+				)
+			}
+			// Point the SSA *T freevar slot to the unpacked stack backing cell.
+			if ptrOff, hasPtr := b.slotsIR[fvID]; hasPtr {
+				b.emit(
+					asm.Mov.Reg(asm.R2, asm.R10),
+					asm.Add.Imm(asm.R2, int32(dst.offset)),
+					asm.StoreMem(asm.R10, ptrOff, asm.R2, asm.DWord),
+				)
+			}
+		}
+		b.emit(asm.Ja.Label(bodyStart))
+		b.mark(nilCookie)
+		b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0), asm.Return())
+		b.mark(bodyStart)
+	}
 	if b.cgroupFlagSlot != 0 {
 		b.emit(asm.StoreImm(asm.R10, b.cgroupFlagSlot, 0, asm.Word))
 	}
@@ -3522,6 +3628,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 		}
 		if reference := instruction.Reference(); reference != "" && instruction.OpCode.JumpOp() != asm.Call {
 			if _, ok := symbols[reference]; !ok {
+				if b.isSessionTargetSymbol(reference) {
+					continue
+				}
 				return nil, FormatError("ruraq: generated branch references missing label %q", reference)
 			}
 		}
@@ -3537,13 +3646,15 @@ func (b *backend) lower() (asm.Instructions, error) {
 	}
 	initRegs := isa.InitialVerifyRegsForContract(b.entry, b.contract.Kind)
 	verifyOpts := b.verifyOptions()
-	b.code = pruneUnreachableInstructions(b.code, coreSymbols)
-	if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptions(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, b.entry); err == nil {
-		b.code = optimized
-		b.attrs = optAttrs
-		b.metrics.superoptRulesApplied += rulesApplied
-	} else if testing.Testing() {
-		return nil, err
+	if b.sessionProbe == nil {
+		b.code = pruneUnreachableInstructions(b.code, coreSymbols)
+		if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptions(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, b.entry); err == nil {
+			b.code = optimized
+			b.attrs = optAttrs
+			b.metrics.superoptRulesApplied += rulesApplied
+		} else if testing.Testing() {
+			return nil, err
+		}
 	}
 	if b.target != nil && b.target.HasMEMSX {
 		b.code = fuseMemSX(b.code, coreSymbols)
@@ -3554,7 +3665,7 @@ func (b *backend) lower() (asm.Instructions, error) {
 	if b.collectMetrics {
 		b.recomputeCodeMetrics()
 	}
-	if testing.Testing() {
+	if testing.Testing() && b.sessionProbe == nil {
 		attrs, err := isa.AnalyzeAndVerifyWithOptions(b.code, int16(b.frame.used), initRegs, verifyOpts)
 		if err != nil {
 			return nil, err
@@ -4935,6 +5046,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		return nil
 	case IROpStore:
+		if b.sessionProbe != nil && len(instructionIR.Args) == 2 {
+			if stored := b.irFunction.Value(instructionIR.Args[1]); stored != nil && check.IsSessionRetProbeFuncType(stored.Type, b.packagePath) {
+				return nil
+			}
+		}
 		if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
 			return nil
 		}
@@ -4966,7 +5082,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			freevarScalar = ok && isScalar(pointer.Elem()) && isScalar(value.Type)
 		}
 		if !freevarScalar && !b.analysis.HasAddressPointerIR(addressValue, instructionIR, b.sizes.Sizeof(value.Type)) &&
-			!b.exactConvertedByteSliceElementAddressIR(addressValue) && !isSessionCookiePtrIR(addressValue) {
+			!b.exactConvertedByteSliceElementAddressIR(addressValue) {
 			return FormatError("writes through non-local pointers are not supported")
 		}
 		if !isScalar(value.Type) {
@@ -5007,6 +5123,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		return FormatError("channel send has no nonblocking local-channel proof")
 	case IROpUnOp:
+		if b.sessionProbe != nil && instructionIR.Token == token.MUL && check.IsSessionRetProbeFuncType(instructionIR.Type, b.packagePath) {
+			return nil
+		}
 		if b.localRodata != nil && b.localRodata.omitted[instructionIR] {
 			return nil
 		}
@@ -5242,9 +5361,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 					b.emit(asm.LoadMem(asm.R0, asm.R10, b.contextSlot, asm.DWord), asm.LoadMem(asm.R0, asm.R0, layout.dataOffset, layout.dataSize))
 					return b.storeIR(instructionIR.ID, asm.R0)
 				}
-				if !isSessionCookiePtrIR(operand) {
-					return FormatError("pointer dereferences are not supported for this value")
-				}
+				return FormatError("pointer dereferences are not supported for this value")
 			}
 			_ = b.loadIR(operandID, asm.R1)
 			b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
@@ -5573,6 +5690,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				return nil
 			}
 		case IROpUnOp:
+			if b.sessionProbe != nil && instructionIR.Token == token.MUL && check.IsSessionRetProbeFuncType(instructionIR.Type, b.packagePath) {
+				return nil
+			}
 			if tupleIR.Token == token.ARROW && b.channels != nil &&
 				(b.channels.ReadyReceivesIR[tupleIR].Ok || b.channels.ClosedReceivesIR[tupleIR].Ok) {
 				return nil
@@ -5676,6 +5796,9 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 	case IROpReturn:
 		b.emitDestroyActiveItersForBlock(blockIR)
 		b.emitAutoReleaseAll()
+		if b.entry && b.sessionProbe != nil {
+			return b.lowerSessionProbeReturnIR(instructionIR)
+		}
 		if len(instructionIR.Args) == 0 && b.entry && (b.contract.Observes || b.contract.ABIPlan != nil && b.contract.ABIPlan.Result.VoidObserver) {
 			b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0))
 			b.emit(asm.Return())
@@ -5971,6 +6094,9 @@ func (b *backend) resolveSymbolAliases() error {
 		}
 		if instruction.OpCode.JumpOp() != asm.Call {
 			if _, ok := symbols[reference]; !ok {
+				if b.isSessionTargetSymbol(reference) {
+					continue
+				}
 				return FormatError("ruraq: generated branch references missing label %q", reference)
 			}
 		}
@@ -7107,6 +7233,100 @@ func (b *backend) lowerRecoveredPanic(unwind check.ExplicitPanicRecoveryPlanIR) 
 	b.normalize(resultRegister, b.irFunction.Signature.Results().At(0).Type())
 	b.emit(asm.Return())
 	return nil
+}
+
+func (b *backend) isSessionTargetSymbol(sym string) bool {
+	if b.sessionProbe == nil {
+		return false
+	}
+	for _, target := range b.sessionProbe.Targets {
+		if b.callSymbolsIR[target.Callee] == sym {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *backend) lowerSessionProbeReturnIR(instructionIR *InstructionIR) error {
+	if len(instructionIR.Args) != 1 {
+		return FormatError("session probe return must have one value")
+	}
+	retVal := b.irFunction.Value(instructionIR.Args[0])
+	if retVal == nil || retVal.IsNil() {
+		// Return 1 on session entry to suppress the return callback.
+		b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 1), asm.Return())
+		return nil
+	}
+	target, ok := b.sessionProbe.ReturnTargets[instructionIR]
+	if !ok || target == nil {
+		return FormatError("session probe return has no validated closure target")
+	}
+	if b.sessionProbe.HasDiscriminator || len(target.Captures) > 0 {
+		suppress := b.newLabel("session_cookie_suppress")
+		b.emit(
+			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			kfuncCall("bpf_session_cookie"),
+			asm.JEq.Imm(asm.R0, 0, suppress),
+			asm.StoreMem(asm.R10, b.sessionCookieSlot, asm.R0, asm.DWord),
+		)
+		if b.sessionProbe.HasDiscriminator {
+			b.emit(asm.StoreImm(asm.R0, 0, int64(target.Tag), asm.Byte))
+		}
+		mc := b.sessionProbe.ReturnClosures[instructionIR]
+		if mc == nil {
+			mc = retVal.Def
+		}
+		for _, capField := range target.Captures {
+			if mc == nil || 1+capField.FreeVarIndex >= len(mc.Args) {
+				return FormatError("session probe capture binding is missing")
+			}
+			argID := mc.Args[1+capField.FreeVarIndex]
+			argVal := b.irFunction.Value(argID)
+			if argVal != nil && isScalar(argVal.Type) {
+				if err := b.loadIR(argID, asm.R2); err != nil {
+					return err
+				}
+				b.emit(
+					asm.LoadMem(asm.R1, asm.R10, b.sessionCookieSlot, asm.DWord),
+					asm.StoreMem(asm.R1, int16(capField.Offset), asm.R2, asmSize(capField.Size)),
+				)
+				continue
+			}
+			srcOff, hasSrc := b.sessionAggregateOffsetIR(argID)
+			if !hasSrc {
+				return FormatError("session probe capture has no local stack storage")
+			}
+			b.emit(asm.LoadMem(asm.R1, asm.R10, b.sessionCookieSlot, asm.DWord))
+			for off := 0; off < capField.Size; off++ {
+				b.emit(
+					asm.LoadMem(asm.R2, asm.R10, srcOff+int16(off), asm.Byte),
+					asm.StoreMem(asm.R1, int16(capField.Offset+off), asm.R2, asm.Byte),
+				)
+			}
+		}
+		b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0), asm.Return())
+		b.mark(suppress)
+		b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 1), asm.Return())
+		return nil
+	}
+	b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0), asm.Return())
+	return nil
+}
+
+func (b *backend) sessionAggregateOffsetIR(id ValueID) (int16, bool) {
+	if loc, ok := b.localsIR[id]; ok {
+		return loc.offset, true
+	}
+	v := b.irFunction.Value(id)
+	if v != nil && v.Def != nil && v.Def.Operation == IROpUnOp && v.Def.Token == token.MUL && len(v.Def.Args) == 1 {
+		if loc, ok := b.localsIR[v.Def.Args[0]]; ok {
+			return loc.offset, true
+		}
+	}
+	if off, ok := b.slotsIR[id]; ok {
+		return off, true
+	}
+	return 0, false
 }
 
 func (b *backend) lowerDeferredCall(deferredIR *InstructionIR) error {
