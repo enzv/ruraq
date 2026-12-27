@@ -205,8 +205,8 @@ func checkMmapPolicy(addr uint64, tier uint8) uint8 {
 	return 0
 }
 
-func captureCurrentComm() {
-	alertScratch[0].Comm, _ = ruraq.CurrentTask().Comm()
+func captureCurrentComm(task *ruraq.Task) {
+	alertScratch[0].Comm, _ = task.Comm()
 }
 
 func lowerAlertComm() int {
@@ -248,7 +248,7 @@ func normalizeAlertComm() {
 	trimAlertCommSuffix(n)
 }
 
-func lookupExecPolicy(hdr *[64]byte) uint8 {
+func lookupExecPolicy(hdr *[64]byte, task *ruraq.Task) uint8 {
 	ev := &alertScratch[0]
 	for i := range 32 {
 		ev.Digest[i] = hdr[i]
@@ -258,7 +258,7 @@ func lookupExecPolicy(hdr *[64]byte) uint8 {
 		tier = commTier
 	}
 	if tier != policyDeny {
-		if task := ruraq.CurrentTask(); task != nil {
+		if task != nil {
 			taskTrust[task] = tier
 		}
 	}
@@ -299,7 +299,7 @@ func flushAlert() {
 }
 
 //ruraq:section lsm.s/bprm_check_security
-func VerifyBinary(bprm *ruraq.BinaryParameters, prev int32) error {
+func VerifyBinary(bprm *ruraq.BinaryParameters, prev int32, task *ruraq.Task) error {
 	if prev != 0 {
 		return syscall.Errno(-prev)
 	}
@@ -310,9 +310,9 @@ func VerifyBinary(bprm *ruraq.BinaryParameters, prev int32) error {
 	}
 	kind := classifyHeader(&hdr, n)
 	hashHeader(&hdr)
-	captureCurrentComm()
+	captureCurrentComm(task)
 	trimAlertCommSuffix(lowerAlertComm())
-	if lookupExecPolicy(&hdr) == policyDeny {
+	if lookupExecPolicy(&hdr, task) == policyDeny {
 		stageExecAlert(kind, &hdr)
 		flushAlert()
 		return syscall.EPERM
@@ -321,16 +321,12 @@ func VerifyBinary(bprm *ruraq.BinaryParameters, prev int32) error {
 }
 
 //ruraq:section lsm/mmap_addr
-func GuardMmap(addr uint64, prev int32) error {
+func GuardMmap(addr uint64, prev int32, task *ruraq.Task) error {
 	if prev != 0 {
 		return syscall.Errno(-prev)
 	}
-	task := ruraq.CurrentTask()
-	var tier uint8
-	if task != nil {
-		tier = taskTrust[task]
-	}
-	captureCurrentComm()
+	tier := taskTrust[task]
+	captureCurrentComm(task)
 	normalizeAlertComm()
 	if commTier := lookupCommPolicy(); commTier > tier {
 		tier = commTier

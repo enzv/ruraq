@@ -137,20 +137,6 @@ func CurrentCPU() uint32 {
 	panic(errIntrinsic)
 }
 
-// CurrentTask returns a trusted reference to the current task via
-// bpf_get_current_task_btf. It is only valid in task-aware hooks and panics
-// when called as an ordinary Go function.
-func CurrentTask() *Task {
-	panic(errIntrinsic)
-}
-
-// AttachCookie returns the user-provided attach cookie for the current BPF
-// link via bpf_get_attach_cookie. It panics when called as an ordinary Go
-// function.
-func AttachCookie() uint64 {
-	panic(errIntrinsic)
-}
-
 // TracedFuncIP returns the instruction pointer of the traced kernel function
 // via bpf_get_func_ip. It panics when called as an ordinary Go function.
 func TracedFuncIP() uintptr {

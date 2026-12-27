@@ -103,6 +103,7 @@ const (
 	ParamRoleTargetResult
 	ParamRolePriorVerdict
 	ParamRoleVariadic
+	ParamRoleCurrentTask
 )
 
 // ExternalLocation describes where an entry parameter arrives in BPF registers or slots.
@@ -159,31 +160,33 @@ type EntryABIPlan struct {
 // Contract exposes program contract metadata needed by semantic analysis
 // and BPF lowering.
 type Contract struct {
-	ID              int
-	Kind            ebpf.ProgramType
-	AttachType      ebpf.AttachType
-	Name            string
-	Context         string
-	ContextClass    int
-	ResultKind      types.BasicKind
-	Returns         int
-	ABI             int
-	TargetKind      int
-	TargetName      string
-	Section         string
-	AttachTo        string
-	Flags           uint32
-	PreserveContext bool
-	Observes        bool
-	ReturnsErrno    bool
-	HasEntryABI     bool
-	EntryABI        []types.BasicKind
-	ABIPlan         *EntryABIPlan
-	ContextFields   []ContextFieldRead
-	VerdictType     string
-	PriorVerdict    int // >= 0 when ABIPlan has an explicit PriorVerdict index, else -1
-	VerdictABIMap   map[int64]int32
-	Raw             any
+	ID                  int
+	Kind                ebpf.ProgramType
+	AttachType          ebpf.AttachType
+	Name                string
+	Context             string
+	ContextClass        int
+	ResultKind          types.BasicKind
+	Returns             int
+	ABI                 int
+	TargetKind          int
+	TargetName          string
+	Section             string
+	AttachTo            string
+	Flags               uint32
+	PreserveContext     bool
+	Observes            bool
+	ReturnsErrno        bool
+	HasEntryABI         bool
+	EntryABI            []types.BasicKind
+	ABIPlan             *EntryABIPlan
+	HasCurrentTaskParam bool
+	CurrentTaskParam    int
+	ContextFields       []ContextFieldRead
+	VerdictType         string
+	PriorVerdict        int // >= 0 when ABIPlan has an explicit PriorVerdict index, else -1
+	VerdictABIMap       map[int64]int32
+	Raw                 any
 }
 
 // IsRURAQType reports whether typ is the named type name declared in packagePath.
@@ -2377,8 +2380,6 @@ func kernelProjectionCallResult(function *ExternalFunc, packagePath string) (*ob
 	result := function.Signature.Results().At(0).Type()
 	receiver := function.Signature.Recv()
 	switch {
-	case function.Name == "CurrentTask" && receiver == nil && obj.TaskProjection.Identifies(result, packagePath):
-		return &obj.TaskProjection, true, true
 	case function.Name == "Registers" && receiver != nil &&
 		(obj.TaskProjection.Identifies(receiver.Type(), packagePath) ||
 			IsContextType(receiver.Type(), packagePath, "Probe") ||

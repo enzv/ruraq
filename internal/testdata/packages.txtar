@@ -118,13 +118,12 @@ var (
 
 //ruraq:section kprobe/do_sys_openat2
 func KprobeCookieAndIP(p *ruraq.Probe) {
-	cookieResults[0] = p.Cookie() ^ uint64(p.FuncIP()) ^ ruraq.AttachCookie() ^ uint64(ruraq.TracedFuncIP())
+	cookieResults[0] = p.Cookie() ^ uint64(p.FuncIP()) ^ uint64(ruraq.TracedFuncIP())
 }
 
 //ruraq:section tracepoint/syscalls/sys_enter_openat
-func TracepointCookieAndTaskRegs(tp *ruraq.Tracepoint) {
+func TracepointCookieAndTaskRegs(tp *ruraq.Tracepoint, t *ruraq.Task) {
 	c := tp.Cookie()
-	t := ruraq.CurrentTask()
 	if t != nil {
 		regs := t.Registers()
 		if regs != nil {

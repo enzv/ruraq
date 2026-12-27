@@ -1561,7 +1561,7 @@ func initialFlowStateIR(function *FunctionIR, packagePath string, sizes types.Si
 			continue
 		}
 		if proof, ok := kernelProofs[parameter]; ok {
-			setFlowPointerIR(&state, id, pointerFactIR{Kind: pointerKernel, Origin: id, Kernel: proof.Projection, Trusted: proof.Trusted})
+			setFlowPointerIR(&state, id, pointerFactIR{Kind: pointerKernel, Origin: id, Kernel: proof.Projection, Trusted: proof.Trusted, Offset: exactRange(0)})
 			if proof.NonNil {
 				setFlowNonNilIR(&state, id)
 			}

@@ -1265,8 +1265,7 @@ func ControlIterTasks(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func ControlIterTaskThreads(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask()
+func ControlIterTaskThreads(_ *ruraq.Syscall, task *ruraq.Task) error {
 	if task == nil {
 		return syscall.EIO
 	}
@@ -1283,8 +1282,7 @@ func ControlIterTaskThreads(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func ControlIterTaskVMAs(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask()
+func ControlIterTaskVMAs(_ *ruraq.Syscall, task *ruraq.Task) error {
 	if task == nil {
 		return syscall.EIO
 	}

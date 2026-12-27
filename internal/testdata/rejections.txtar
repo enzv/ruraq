@@ -233,8 +233,7 @@ package testpkg
 
 import "ruraq.dev"
 
-func TaskRegsInXDP(_ *ruraq.XDP) ruraq.Verdict {
-	t := ruraq.CurrentTask()
+func TaskRegsInXDP(_ *ruraq.XDP, t *ruraq.Task) ruraq.Verdict {
 	if t != nil {
 		_ = t.Registers()
 	}

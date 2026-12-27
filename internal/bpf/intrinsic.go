@@ -61,8 +61,6 @@ func kernelOperationForExternal(function *ExternalFunc, packagePath string) (ker
 	result := function.Signature.Results().At(0).Type()
 	receiver := function.Signature.Recv()
 	switch {
-	case function.Name == "CurrentTask" && receiver == nil && taskProjection.Identifies(result, packagePath):
-		return kernelOperation{helper: asm.FnGetCurrentTaskBtf, result: &taskProjection, trusted: true}, true
 	case function.Name == "Registers" && receiver != nil && taskProjection.Identifies(receiver.Type(), packagePath) &&
 		registersProjection.Identifies(result, packagePath):
 		return kernelOperation{helper: asm.FnTaskPtRegs, receiver: &taskProjection, result: &registersProjection, trusted: true}, true
@@ -848,17 +846,33 @@ func isCurrentCommIntrinsic(function *ExternalFunc, packagePath string) bool {
 		isCommType(function.Signature.Results().At(0).Type()) && isErrorType(function.Signature.Results().At(1).Type())
 }
 
-func isCurrentTaskValue(function *FunctionIR, id ValueID, packagePath string) bool {
-	if function == nil || id == NoValue {
+func (b *backend) isCurrentTaskParam(id ValueID) bool {
+	if b == nil || !b.entry || !b.contract.HasCurrentTaskParam || b.irFunction == nil {
 		return false
 	}
-	value := function.Value(id)
-	if value == nil || value.Def == nil || value.Def.Operation != IROpCall || value.Def.Call == nil {
+	idx := b.contract.CurrentTaskParam
+	return idx >= 0 && idx < len(b.irFunction.Params) && b.irFunction.Params[idx] == id
+}
+
+func (b *backend) needsCurrentTaskMaterialization(id ValueID) bool {
+	if b == nil || b.irFunction == nil {
 		return false
 	}
-	callee := value.Def.Call.ExternalFunction()
-	return callee != nil && callee.PkgPath == packagePath && callee.Name == "CurrentTask" &&
-		callee.Signature != nil && callee.Signature.Recv() == nil
+	v := b.irFunction.Value(id)
+	if v == nil || len(v.Users) == 0 {
+		return false
+	}
+	for _, u := range v.Users {
+		if u == nil {
+			continue
+		}
+		if u.Operation == IROpCall && u.Call != nil && isCurrentCommIntrinsic(u.Call.ExternalFunction(), b.packagePath) &&
+			len(u.Call.Args) == 1 && u.Call.Args[0] == id {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func isCommType(typ types.Type) bool {
@@ -890,7 +904,7 @@ func (b *backend) lowerCurrentComm(call *InstructionIR) error {
 		return err
 	}
 	b.zeroMemory(valOff, 16)
-	if isCurrentTaskValue(b.irFunction, call.Call.Args[0], b.packagePath) {
+	if b.isCurrentTaskParam(call.Call.Args[0]) {
 		registers, err := currentBPF.Helper.Arguments(2)
 		if err != nil {
 			return err

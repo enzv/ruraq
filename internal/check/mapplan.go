@@ -4280,8 +4280,6 @@ func kernelOperationForExternal(function *ExternalFunc, packagePath string) (Ker
 	result := function.Signature.Results().At(0).Type()
 	receiver := function.Signature.Recv()
 	switch {
-	case function.Name == "CurrentTask" && receiver == nil && taskProjection.Identifies(result, packagePath):
-		return KernelOperation{Result: &taskProjection, Trusted: true}, true
 	case function.Name == "Registers" && receiver != nil && taskProjection.Identifies(receiver.Type(), packagePath) &&
 		registersProjection.Identifies(result, packagePath):
 		return KernelOperation{Receiver: &taskProjection, Result: &registersProjection, Trusted: true}, true

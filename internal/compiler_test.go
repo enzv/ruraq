@@ -18923,20 +18923,6 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		}
 	}
 
-	// CurrentTask() *Task must be exported at package level.
-	ct := scope.Lookup("CurrentTask")
-	if ct == nil {
-		t.Errorf("missing exported function CurrentTask() *Task")
-	} else if fn, ok := ct.(*types.Func); !ok {
-		t.Errorf("CurrentTask is not a function")
-	} else {
-		sig := fn.Signature()
-		taskObj := scope.Lookup("Task")
-		if sig.Params().Len() != 0 || sig.Results().Len() != 1 || taskObj == nil || !types.Identical(sig.Results().At(0).Type(), types.NewPointer(taskObj.Type())) {
-			t.Errorf("CurrentTask signature = %s, want func() *Task", sig)
-		}
-	}
-
 	// AST invariants across root non-test *.go files.
 	rootEntries, err := os.ReadDir("..")
 	if err != nil {
@@ -18946,14 +18932,12 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 	errIntrinsicDecls := 0
 	kernelIntrinsics := map[string]bool{
 		"CurrentCPU":                   true,
-		"CurrentTask":                  true,
 		"CurrentCgroupID":              true,
 		"CgroupFromID":                 true,
 		"TaskFromVPID":                 true,
 		"Tasks":                        true,
 		"KmemCaches":                   true,
 		"DMABufs":                      true,
-		"AttachCookie":                 true,
 		"TracedFuncIP":                 true,
 		"FieldExists":                  true,
 		"TypeMatches":                  true,

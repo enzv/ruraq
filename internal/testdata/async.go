@@ -1024,8 +1024,7 @@ func AtomicSharedAcquireRelease(ctx *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func AsyncTaskSignal(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask()
+func AsyncTaskSignal(_ *ruraq.Syscall, task *ruraq.Task) error {
 	if task == nil {
 		return nil
 	}
@@ -1042,8 +1041,7 @@ func asyncTaskWorkCallback(_ *ruraq.Task) {
 	AsyncCalls[0]++
 }
 
-func AsyncTaskSchedule(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask()
+func AsyncTaskSchedule(_ *ruraq.Syscall, task *ruraq.Task) error {
 	if task == nil {
 		return nil
 	}

@@ -80,8 +80,8 @@ func advanceAuditState(st AuditState, syscallNr, result int64) (AuditState, uint
 }
 
 //ruraq:section iter/task
-func WalkTasks(_ *ruraq.TaskIter) {
-	if comm, err := ruraq.CurrentTask().Comm(); err == nil {
+func WalkTasks(_ *ruraq.TaskIter, task *ruraq.Task) {
+	if comm, err := task.Comm(); err == nil {
 		lastTaskComm[0] = comm
 	}
 	tasksSeen.Add(1)
@@ -99,7 +99,7 @@ func OnSysEnter(rt *ruraq.RawTracepoint) {
 }
 
 //ruraq:section raw_tp/sys_exit
-func OnSysExit(rt *ruraq.RawTracepoint) {
+func OnSysExit(rt *ruraq.RawTracepoint, task *ruraq.Task) {
 	pid := uint32(os.Getpid())
 	if targetPID[0] != pid {
 		return
@@ -125,7 +125,7 @@ func OnSysExit(rt *ruraq.RawTracepoint) {
 	nextState, alert := advanceAuditState(prevState, nr, ret)
 	pidStates[pid] = nextState
 
-	comm, _ := ruraq.CurrentTask().Comm()
+	comm, _ := task.Comm()
 	select {
 	case events <- AuditEvent{
 		PID:           pid,

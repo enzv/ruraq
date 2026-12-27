@@ -45,7 +45,7 @@
 // statically verified page bounds and release paths, while [CPUMap] and
 // [XSKMap] declare XDP CPU and AF_XDP redirection maps. [KernelType] and
 // [FieldExists] define CO-RE partial projections of kernel BTF structs and
-// test field existence at load time. [Task], [CurrentTask], [CurrentCPU],
+// test field existence at load time. [Task], [TaskFromVPID], [CurrentCPU],
 // [BinaryParameters], [Socket], [ProbeReadKernel], and [ProbeReadUser] provide
 // opaque kernel handles, task identity, and safe kernel/user memory reads.
 //
@@ -61,7 +61,7 @@
 // [SockOpt] implement host-side behavior in pure Go, so packet-parsing and
 // policy logic can be unit-tested with ordinary "go test" in userspace without
 // a Linux kernel or elevated privileges. Kernel-only intrinsics such as
-// [CurrentTask], [ProbeReadKernel], and [FieldExists] panic when called as
+// [TaskFromVPID], [ProbeReadKernel], and [FieldExists] panic when called as
 // ordinary Go functions.
 //
 // For the supported Go language subset, lowering rules, and hook reference,

@@ -125,8 +125,8 @@ func StdlibStringsUnboundedParameter(needle string) bool {
 	return strings.Contains("ruraq", needle)
 }
 
-func StdlibStringsComm(_ *ruraq.Tracepoint) {
-	comm, err := ruraq.CurrentTask().Comm()
+func StdlibStringsComm(_ *ruraq.Tracepoint, task *ruraq.Task) {
+	comm, err := task.Comm()
 	if err == nil && strings.HasPrefix(unix.ByteSliceToString(comm[:]), "curl") {
 		return
 	}
@@ -203,13 +203,13 @@ func StdlibSlogBackground(packet *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibSlogDynamicMessage(_ *ruraq.Tracepoint) {
-	comm, _ := ruraq.CurrentTask().Comm()
+func StdlibSlogDynamicMessage(_ *ruraq.Tracepoint, task *ruraq.Task) {
+	comm, _ := task.Comm()
 	slog.Info(unix.ByteSliceToString(comm[:]))
 }
 
-func StdlibSlogDynamicKey(_ *ruraq.Tracepoint) {
-	comm, _ := ruraq.CurrentTask().Comm()
+func StdlibSlogDynamicKey(_ *ruraq.Tracepoint, task *ruraq.Task) {
+	comm, _ := task.Comm()
 	slog.Info("event", unix.ByteSliceToString(comm[:]), uint32(1))
 }
 
@@ -279,8 +279,8 @@ func StdlibSlogUnderSpinLock(_ *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func StdlibSlogAllAttributeKinds(_ *ruraq.Tracepoint) {
-	comm, _ := ruraq.CurrentTask().Comm()
+func StdlibSlogAllAttributeKinds(_ *ruraq.Tracepoint, task *ruraq.Task) {
+	comm, _ := task.Comm()
 	slog.Info("attributes",
 		slog.Bool("enabled", true),
 		slog.Int("count", 3),

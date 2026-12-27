@@ -217,6 +217,14 @@ func analyzeEntryIR(mod *ModuleIR, entry *FunctionIR, c programContract, path st
 	}
 	report(entry.Pos, validateAnalyzerResourcePlanIR(&view, srcs, path))
 
+	var entryKernels map[*ValueIR]kernelPointerProof
+	if c.HasCurrentTaskParam && c.CurrentTaskParam >= 0 && c.CurrentTaskParam < len(entry.Params) {
+		if param := entry.Value(entry.Params[c.CurrentTaskParam]); param != nil && param.Kind == ValParam {
+			entryKernels = map[*ValueIR]kernelPointerProof{
+				param: {Projection: &taskProjection, Trusted: true, NonNil: true},
+			}
+		}
+	}
 	flows := make(map[*FunctionIR]*functionAnalysis, len(fns))
 	for _, fn := range fns {
 		report(fn.Pos, validateKernelProjectionSignature(fn.Signature, path))
@@ -238,10 +246,25 @@ func analyzeEntryIR(mod *ModuleIR, entry *FunctionIR, c programContract, path st
 				})
 			}
 		}
-		if flow, err := newFunctionAnalysisIR(fn, path, fn.Source.TypesSizes, fn.Source.TypesInfo, nil, nil, nil, view.InterfaceParamIR, nil); err != nil {
+		var initKernels map[*ValueIR]kernelPointerProof
+		if fn == entry {
+			initKernels = entryKernels
+		}
+		if flow, err := newFunctionAnalysisIR(fn, path, fn.Source.TypesSizes, fn.Source.TypesInfo, nil, nil, initKernels, view.InterfaceParamIR, nil); err != nil {
 			report(fn.Pos, err)
 		} else {
 			flow.FunctionParameterIR, flows[fn] = view.FunctionParameterIR, flow
+		}
+	}
+	if len(entryKernels) != 0 {
+		derivedKernels := deriveKernelParameterProofsIR(&view, flows)
+		for _, fn := range fns {
+			if fn == entry || len(derivedKernels[fn]) == 0 {
+				continue
+			}
+			if flow, err := newFunctionAnalysisIR(fn, path, fn.Source.TypesSizes, fn.Source.TypesInfo, nil, nil, derivedKernels[fn], view.InterfaceParamIR, nil); err == nil {
+				flow.FunctionParameterIR, flows[fn] = view.FunctionParameterIR, flow
+			}
 		}
 	}
 	if _, err := specializePacketParametersIR(fns, flows, path); err != nil {

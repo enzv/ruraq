@@ -267,7 +267,7 @@ Local storage includes [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena
 
 Map values come from native map or slice indexing and from `.data` and `.bss` globals. Check the map lookup's `ok` result before using a value. Borrowed kernel objects from [`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) and [`ruraq.Task.Registers`](https://pkg.go.dev/ruraq.dev/#Task.Registers) allow read-only CO-RE field loads; mutation and escape are rejected.
 
-Owned handles from [`atomic.Pointer.Load`](https://pkg.go.dev/sync/atomic/#Pointer.Load), [`atomic.Pointer.Swap`](https://pkg.go.dev/sync/atomic/#Pointer.Swap), [`ruraq.Task.Acquire`](https://pkg.go.dev/ruraq.dev/#Task.Acquire), and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) require a `nil` check and exactly one release (via [`ruraq.Task.Close`](https://pkg.go.dev/ruraq.dev/#Task.Close), [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free), [`net.UDPConn.Close`](https://pkg.go.dev/net/#UDPConn.Close), or storing the pointer back into a kptr slot).
+Owned handles from [`atomic.Pointer.Load`](https://pkg.go.dev/sync/atomic/#Pointer.Load), [`atomic.Pointer.Swap`](https://pkg.go.dev/sync/atomic/#Pointer.Swap), [`ruraq.TaskFromVPID`](https://pkg.go.dev/ruraq.dev/#TaskFromVPID), [`ruraq.CgroupFromID`](https://pkg.go.dev/ruraq.dev/#CgroupFromID), and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) require a `nil` check before dereference. Owned `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) and `*`[`ruraq.Cgroup`](https://pkg.go.dev/ruraq.dev/#Cgroup) references are released automatically by the compiler on every exit path unless transferred; [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) and [`net.UDPConn`](https://pkg.go.dev/net/#UDPConn) require exactly one release (via [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free), [`net.UDPConn.Close`](https://pkg.go.dev/net/#UDPConn.Close), or storing the pointer back into a kptr slot).
 
 ### Slices {#Slices}
 
@@ -348,9 +348,9 @@ func readSlotUnchecked(table [8]uint32, idx uint32) uint32 {
 
 ### Linear ownership state machine {#Linear_ownership_state_machine}
 
-Ownership analysis tracks acquired kernel references, borrowed references, object allocations, kptr slots, tasks, and sockets across every return path. Owned kernel handles from [`ruraq.Task.Acquire`](https://pkg.go.dev/ruraq.dev/#Task.Acquire) and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) follow a strict per-path ownership state machine enforced before lowering.
+Ownership analysis tracks acquired kernel references, borrowed references, object allocations, kptr slots, tasks, and sockets across every return path. Owned kernel handles from [`ruraq.TaskFromVPID`](https://pkg.go.dev/ruraq.dev/#TaskFromVPID), [`ruraq.CgroupFromID`](https://pkg.go.dev/ruraq.dev/#CgroupFromID), and [`ruraq.Arena.Alloc`](https://pkg.go.dev/ruraq.dev/#Arena.Alloc) follow a strict per-path ownership state machine enforced before lowering.
 
-Allocation creates a `nullable` handle. A `nil` check moves the `nil` branch to `done` and the non-nil branch to `live`. Field access keeps a handle `live`. [`ruraq.Task.Close`](https://pkg.go.dev/ruraq.dev/#Task.Close) and [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free) move it to `done`.
+Allocation creates a `nullable` handle. A `nil` check moves the `nil` branch to `done` and the non-nil branch to `live`. Field access keeps a handle `live`. For `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) and `*`[`ruraq.Cgroup`](https://pkg.go.dev/ruraq.dev/#Cgroup), the compiler synthesizes deterministic release automatically on all exit paths unless transferred into a kptr slot; [`ruraq.Arena.Free`](https://pkg.go.dev/ruraq.dev/#Arena.Free) moves an arena allocation to `done`.
 
 Exiting a function with a handle in `nullable` or `live` state, dereferencing in `nullable` state, or releasing a handle in `done` state fails compilation with `cannot be proven safe`.
 
@@ -397,7 +397,7 @@ Ordinary Go packages written against [`io.ReaderAt`](https://pkg.go.dev/io/#Read
 
 ### Borrowed tasks {#Borrowed_tasks}
 
-On task-aware hooks, [`ruraq.CurrentTask`](https://pkg.go.dev/ruraq.dev/#CurrentTask) (and [`ruraq.TaskIter.Task`](https://pkg.go.dev/ruraq.dev/#TaskIter.Task) in task iterators) returns a borrowed read-only `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) backed by `task_struct` BTF identity and CO-RE relocations (requiring a GPL-compatible license; controlled by `Options.EnableCORE` in the compiler API). [`os.Getpid`](https://pkg.go.dev/os/#Getpid) reports the process ID (TGID), while `unix.Gettid` reports the thread ID (PID). XDP and Netfilter contexts cannot access current-task identity. Mutation, escapes, and unsafe conversions of borrowed references are rejected.
+On task-aware hooks, a contextual `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) entry parameter (and [`ruraq.TaskIter.Task`](https://pkg.go.dev/ruraq.dev/#TaskIter.Task) in task iterators) provides a borrowed read-only `*`[`ruraq.Task`](https://pkg.go.dev/ruraq.dev/#Task) backed by `task_struct` BTF identity and CO-RE relocations (requiring a GPL-compatible license; controlled by `Options.EnableCORE` in the compiler API). [`os.Getpid`](https://pkg.go.dev/os/#Getpid) reports the process ID (TGID), while `unix.Gettid` reports the thread ID (PID). XDP and Netfilter contexts cannot access current-task identity. Mutation, escapes, and unsafe conversions of borrowed references are rejected.
 
 ### Arena memory {#Arena_memory}
 

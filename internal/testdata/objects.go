@@ -59,8 +59,8 @@ func TaskAcquireRelease(_ *ruraq.Syscall) error {
 
 var autoTaskSlot atomic.Pointer[ruraq.Task]
 
-func TaskInferredKptrStore(_ *ruraq.Syscall) error {
-	autoTaskSlot.Store(ruraq.CurrentTask())
+func TaskInferredKptrStore(_ *ruraq.Syscall, task *ruraq.Task) error {
+	autoTaskSlot.Store(task)
 	return nil
 }
 
@@ -459,8 +459,7 @@ var CoreTaskIDs [3]uint32
 
 var CoreTaskIP [1]uint64
 
-func CoreTaskPortability(_ *ruraq.Tracepoint) {
-	task := ruraq.CurrentTask()
+func CoreTaskPortability(_ *ruraq.Tracepoint, task *ruraq.Task) {
 	fields := (*coreTaskStruct)(unsafe.Pointer(task))
 	pid := uint32(fields.PID)
 	if CoreTaskIDs[0] != pid {
@@ -484,10 +483,10 @@ func CoreTaskLocalMemory(_ *ruraq.Tracepoint) {
 	}
 }
 
-func CoreTaskBranch(_ *ruraq.Tracepoint) {
+func CoreTaskBranch(_ *ruraq.Tracepoint, cur *ruraq.Task) {
 	var task *coreTaskStruct
 	if os.Getpid() != 0 {
-		task = (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
+		task = (*coreTaskStruct)(unsafe.Pointer(cur))
 	}
 	if task == nil {
 		return
@@ -497,28 +496,28 @@ func CoreTaskBranch(_ *ruraq.Tracepoint) {
 	}
 }
 
-func CoreTaskUncheckedNil(_ *ruraq.Tracepoint) {
+func CoreTaskUncheckedNil(_ *ruraq.Tracepoint, cur *ruraq.Task) {
 	var task *coreTaskStruct
 	if os.Getpid() != 0 {
-		task = (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
+		task = (*coreTaskStruct)(unsafe.Pointer(cur))
 	}
 	if task.PID == 0 {
 		return
 	}
 }
 
-func CoreTaskMixedProvenance(_ *ruraq.Tracepoint) {
+func CoreTaskMixedProvenance(_ *ruraq.Tracepoint, cur *ruraq.Task) {
 	task := new(ruraq.Task)
 	if os.Getpid() != 0 {
-		task = ruraq.CurrentTask()
+		task = cur
 	}
 	if task.Registers().PC() == 0 {
 		return
 	}
 }
 
-func CoreTaskWrite(_ *ruraq.Tracepoint) {
-	task := (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
+func CoreTaskWrite(_ *ruraq.Tracepoint, cur *ruraq.Task) {
+	task := (*coreTaskStruct)(unsafe.Pointer(cur))
 	task.PID = 1
 }
 
@@ -529,15 +528,14 @@ func CoreTaskFabricated(_ *ruraq.Tracepoint) {
 	}
 }
 
-func CoreTaskUnsafe(_ *ruraq.Tracepoint) {
-	task := ruraq.CurrentTask()
+func CoreTaskUnsafe(_ *ruraq.Tracepoint, task *ruraq.Task) {
 	if *(*int32)(unsafe.Add(unsafe.Pointer(task), 4)) == 0 {
 		return
 	}
 }
 
-func CoreTaskAddressEscape(_ *ruraq.Tracepoint) {
-	task := (*coreTaskStruct)(unsafe.Pointer(ruraq.CurrentTask()))
+func CoreTaskAddressEscape(_ *ruraq.Tracepoint, cur *ruraq.Task) {
+	task := (*coreTaskStruct)(unsafe.Pointer(cur))
 	if coreScalar(&task.PID) == 0 {
 		return
 	}
@@ -799,24 +797,22 @@ func ObjectsTaskVPIDAndReadUser(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func ObjectsTaskUnderCgroup(_ *ruraq.Syscall) error {
+func ObjectsTaskUnderCgroup(_ *ruraq.Syscall, task *ruraq.Task) error {
 	cg := ruraq.CgroupFromID(1)
 	if cg == nil {
 		return nil
 	}
-	task := ruraq.CurrentTask()
 	if task != nil && task.UnderCgroup(cg) {
 		TaskPID[0] = uint32(os.Getpid())
 	}
 	return nil
 }
 
-func ObjectsCgroupLifecycle(_ *ruraq.Syscall) error {
+func ObjectsCgroupLifecycle(_ *ruraq.Syscall, task *ruraq.Task) error {
 	cg := ruraq.CgroupFromID(1)
 	if cg == nil {
 		return nil
 	}
-	task := ruraq.CurrentTask()
 	if task != nil && task.UnderCgroup(cg) {
 		TaskPID[0] = 1
 	}

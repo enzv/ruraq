@@ -252,6 +252,7 @@ const (
 	returnFlowDissector = mir.ReturnFlowDissector
 
 	paramRoleContext       = mir.ParamRoleContext
+	paramRoleCurrentTask   = mir.ParamRoleCurrentTask
 	paramRoleVariadic      = mir.ParamRoleVariadic
 	locationDirectRegister = mir.LocationDirectRegister
 
@@ -1427,6 +1428,8 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		entryParams = len(contract.ABIPlan.Params)
 	} else if contract.EntryABI != nil {
 		entryParams = len(contract.EntryABI)
+	} else if contract.HasCurrentTaskParam {
+		entryParams++
 	}
 	if (entry && len(functionIR.Params) != entryParams) || len(functionIR.Blocks) == 0 {
 		return nil, FormatError("ruraq: entry SSA has an invalid shape")
@@ -1475,6 +1478,17 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			return nil, wrapSourceError(fset, functionIR.Pos, err)
 		}
 		b.contextSlot = contextSlot
+	}
+	if entry && contract.ABIPlan == nil && contract.HasCurrentTaskParam &&
+		contract.CurrentTaskParam >= 0 && contract.CurrentTaskParam < len(functionIR.Params) {
+		paramID := functionIR.Params[contract.CurrentTaskParam]
+		if paramIR := functionIR.Value(paramID); paramIR != nil {
+			offset, err := b.allocateValueSlotIR(paramIR)
+			if err != nil {
+				return nil, wrapSourceError(fset, paramIR.Pos, err)
+			}
+			b.slotsIR[paramID] = offset
+		}
 	}
 	if entry && contract.ABIPlan != nil {
 		for _, param := range contract.ABIPlan.Params {
@@ -3271,6 +3285,11 @@ func (b *backend) lower() (asm.Instructions, error) {
 			switch param.Role {
 			case paramRoleContext:
 				// Already saved to b.contextSlot from R1.
+			case paramRoleCurrentTask:
+				if b.needsCurrentTaskMaterialization(parameterID) {
+					b.emit(kernelHelperInstruction(asm.FnGetCurrentTaskBtf))
+					_ = b.storeIR(parameterID, asm.R0)
+				}
 			case paramRoleVariadic:
 				if param.VariadicCount == 0 {
 					b.emit(
@@ -3323,6 +3342,13 @@ func (b *backend) lower() (asm.Instructions, error) {
 				offset := int16(index * trampolineSlotSize)
 				b.emit(asm.LoadMem(asm.R0, currentBPF.Entry.ArgumentRegisters[0], offset, asm.DWord))
 			}
+			_ = b.storeIR(parameterID, asm.R0)
+		}
+	} else if b.entry && b.contract.HasCurrentTaskParam &&
+		b.contract.CurrentTaskParam >= 0 && b.contract.CurrentTaskParam < len(b.irFunction.Params) {
+		parameterID := b.irFunction.Params[b.contract.CurrentTaskParam]
+		if b.needsCurrentTaskMaterialization(parameterID) {
+			b.emit(kernelHelperInstruction(asm.FnGetCurrentTaskBtf))
 			_ = b.storeIR(parameterID, asm.R0)
 		}
 	}

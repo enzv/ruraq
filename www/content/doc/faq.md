@@ -38,8 +38,8 @@ Some declarations, such as kernel-only kfunc intrinsics, represent kernel operat
 Their Go bodies deliberately call `panic` so that accidentally invoking a kernel intrinsic from userspace fails loudly instead of silently returning a fabricated zero or doing nothing.
 
 ```go
-func currentTaskName() ([16]byte, error) {
-	return ruraq.CurrentTask().Comm()
+func currentTaskName(task *ruraq.Task) ([16]byte, error) {
+	return task.Comm()
 }
 ```
 

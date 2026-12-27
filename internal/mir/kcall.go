@@ -751,7 +751,7 @@ func buildOpSpecTable() []OpSpec {
 			Ret:    RetScalar,
 		},
 		{
-			GoSym:     "ruraq.CurrentTask",
+			GoSym:     "FnGetCurrentTaskBtf",
 			Helper:    ba.FnGetCurrentTaskBtf,
 			Flags:     RequireGPL,
 			Lifecycle: LifecycleBorrow,
@@ -2230,12 +2230,6 @@ func buildOpSpecTable() []OpSpec {
 			Resource:  ResDynptr,
 			Args:      [5]ArgKind{ArgBuf, ArgBufSize, ArgSlot, ArgScalar, ArgFlags},
 			Ret:       RetErr,
-		},
-		{
-			GoSym:  "ruraq.AttachCookie",
-			Helper: ba.FnGetAttachCookie,
-			Args:   [5]ArgKind{ArgCtx},
-			Ret:    RetScalar,
 		},
 		{
 			GoSym:  "ruraq.TracedFuncIP",

@@ -112,8 +112,8 @@ func CaptureSwitch(_ *ruraq.Tracepoint) {
 }
 
 //ruraq:section iter/task
-func WalkTasks(_ *ruraq.TaskIter) {
-	comm, err := ruraq.CurrentTask().Comm()
+func WalkTasks(_ *ruraq.TaskIter, task *ruraq.Task) {
+	comm, err := task.Comm()
 	if err != nil {
 		return
 	}

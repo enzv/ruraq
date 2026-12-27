@@ -1173,7 +1173,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 	}
 	effectSummaries := regionEffects
-	entrySlices, entryKernels := check.EntryParameterProofsIR(moduleIR.Entry, toEntryParamProofInputs(contract.abiPlan))
+	entrySlices, entryKernels := check.EntryParameterProofsIR(moduleIR.Entry, toEntryParamProofInputs(contract.abiPlan, contract.hasCurrentTaskParam, contract.currentTaskParam))
 	analysesIR := make(map[*FunctionIR]*functionAnalysis, len(moduleIR.Functions))
 	for _, functionIR := range moduleIR.Functions {
 		functionPackage := functionIR.Source
@@ -1611,7 +1611,11 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 				plannedABI := functionPlan.ABI
 				abi = &plannedABI
 			}
-			metadata, err := functionBTFMetadataWithLayout(functionIR, compiler.sourcePackagePath, functionPackage.TypesSizes, index == 0, abi)
+			skipParamIdx := -1
+			if index == 0 && contract.hasCurrentTaskParam {
+				skipParamIdx = contract.currentTaskParam
+			}
+			metadata, err := functionBTFMetadataWithLayout(functionIR, compiler.sourcePackagePath, functionPackage.TypesSizes, index == 0, abi, skipParamIdx)
 			if err != nil {
 				return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
 			}
@@ -2217,6 +2221,8 @@ type programContract struct {
 	sectionTarget       bool
 	trampoline          bool
 	allowVoidReturn     bool
+	hasCurrentTaskParam bool
+	currentTaskParam    int
 	structOps           *btf.Struct
 	kernelBTF           *btf.Spec
 	btfLoader           *kernelBTFLoader
@@ -2940,7 +2946,10 @@ func validateEntrySignature(function *types.Func, contract *programContract, con
 	if signature.Variadic() {
 		return FormatError("entry must be a non-generic function without a receiver or variadic parameters")
 	}
-	if signature.Params().Len() != len(currentBPF.Entry.ArgumentRegisters) {
+	if signature.Params().Len() == 2 && bpf.IsContextType(signature.Params().At(1).Type(), sourcePackagePath, "Task") && contractSupportsCurrentTask(contract) {
+		contract.hasCurrentTaskParam = true
+		contract.currentTaskParam = 1
+	} else if signature.Params().Len() != len(currentBPF.Entry.ArgumentRegisters) {
 		return FormatError("entry must have one context parameter")
 	}
 	if context == "" {
@@ -3817,6 +3826,22 @@ func (contract *programContract) bindEntrySignature(signature *types.Signature, 
 		pfx == "fsession" || pfx == "fentry.multi" || pfx == "fexit.multi" || pfx == "fsession.multi"
 	allowsVariadic := pfx == "fentry" || pfx == "fentry.s" || pfx == "tp_btf"
 
+	trailingCurrentTask := -1
+	if !signature.Variadic() && sourceArgCount > 0 && contractSupportsCurrentTask(contract) {
+		lastIdx := signature.Params().Len() - 1
+		if bpf.IsContextType(signature.Params().At(lastIdx).Type(), sourcePackagePath, "Task") {
+			exceedsBTF := sourceArgCount == btfArgCount+1
+			prefixNonTask := allowsPrefix && sourceArgCount <= btfArgCount &&
+				(sourceArgCount-1 >= len(rawBTFParams) || !btfTypeIsTaskStructPtr(rawBTFParams[sourceArgCount-1]))
+			if exceedsBTF || prefixNonTask {
+				trailingCurrentTask = lastIdx
+				sourceArgCount--
+				contract.hasCurrentTaskParam = true
+				contract.currentTaskParam = lastIdx
+			}
+		}
+	}
+
 	if signature.Variadic() {
 		if !allowsVariadic {
 			return nil, FormatError("%s entry does not support variadic parameters", contract.name)
@@ -3882,6 +3907,17 @@ func (contract *programContract) bindEntrySignature(signature *types.Signature, 
 			param.Role = mir.ParamRoleTargetResult
 		}
 		plan.Params = append(plan.Params, param)
+	}
+
+	if trailingCurrentTask >= 0 {
+		plan.Params = append(plan.Params, mir.EntryParameter{
+			SourceIndex:   trailingCurrentTask,
+			SlotIndex:     -1,
+			Role:          mir.ParamRoleCurrentTask,
+			Typ:           signature.Params().At(trailingCurrentTask).Type(),
+			KernelPointer: "Task",
+			Reference:     &btf.Pointer{Target: &btf.Struct{Name: "task_struct"}},
+		})
 	}
 
 	contract.abiPlan = plan
@@ -5736,7 +5772,7 @@ func sourceLocationForBTF(function *FunctionIR, fileSet *token.FileSet) (obj.Sou
 	return obj.SourceLocationForPos(function.Pos, function.PkgPath, fileSet)
 }
 
-func functionBTFMetadataWithLayout(function *FunctionIR, sourcePackagePath string, sizes types.Sizes, entry bool, plannedLayout *CallLayout) (*btf.Func, error) {
+func functionBTFMetadataWithLayout(function *FunctionIR, sourcePackagePath string, sizes types.Sizes, entry bool, plannedLayout *CallLayout, skipParamIdx int) (*btf.Func, error) {
 	if function == nil || function.Signature == nil || function.Name == "" {
 		return nil, FormatError("cannot describe an unnamed or untyped BPF function in BTF")
 	}
@@ -5760,6 +5796,9 @@ func functionBTFMetadataWithLayout(function *FunctionIR, sourcePackagePath strin
 		sig.Params = append(sig.Params, obj.FuncParam{Name: receiver.Name(), Type: receiver.Type()})
 	}
 	for index := range function.Signature.Params().Len() {
+		if index == skipParamIdx {
+			continue
+		}
 		p := function.Signature.Params().At(index)
 		sig.Params = append(sig.Params, obj.FuncParam{Name: p.Name(), Type: p.Type()})
 	}
@@ -6373,7 +6412,7 @@ func isKnownNonRetainingIntrinsic(packagePath string, call *CallCommonIR, callee
 	switch callee.Name {
 	case "Bytes", "String", "ReadAt", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetBytes", "SetRetVal",
 		"ReportCongestion", "BypassCap",
-		"CurrentCPU", "CurrentTask", "Comm", "Task", "Registers", "Family", "Protocol", "Type",
+		"CurrentCPU", "Comm", "Task", "Registers", "Family", "Protocol", "Type",
 		"LocalPort", "RemotePort", "Operation", "Arg", "FieldExists", "TypeMatches", "TAITime", "FuncArgCount", "FuncArg", "FuncRet", "ReadUser", "SetFlow",
 		"Acquire", "Close", "Alloc", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":
 		return true
@@ -6741,36 +6780,73 @@ func (c programContract) mirContract() mir.Contract {
 		targetKind = mir.TargetFreplace
 	}
 	return mir.Contract{
-		ID:              contractViewIDBySection[c.spec.SectionPrefix],
-		Kind:            c.kind,
-		AttachType:      c.attachType,
-		Name:            c.name,
-		Context:         c.context,
-		ContextClass:    ctxClass,
-		ResultKind:      c.result,
-		Returns:         ret,
-		ABI:             c.abi,
-		TargetKind:      targetKind,
-		TargetName:      c.target.name,
-		Section:         c.section,
-		AttachTo:        c.attachTo,
-		Flags:           c.flags,
-		PreserveContext: c.preserveContext,
-		Observes:        c.observes(),
-		ReturnsErrno:    c.returnsErrno(),
-		HasEntryABI:     c.entryABI != nil,
-		EntryABI:        c.entryABI,
-		ABIPlan:         c.abiPlan,
-		ContextFields:   c.contextFields,
-		VerdictType:     c.verdictType(),
-		PriorVerdict:    prior,
-		VerdictABIMap:   c.verdictABIMap(),
-		Raw:             c,
+		ID:                  contractViewIDBySection[c.spec.SectionPrefix],
+		Kind:                c.kind,
+		AttachType:          c.attachType,
+		Name:                c.name,
+		Context:             c.context,
+		ContextClass:        ctxClass,
+		ResultKind:          c.result,
+		Returns:             ret,
+		ABI:                 c.abi,
+		TargetKind:          targetKind,
+		TargetName:          c.target.name,
+		Section:             c.section,
+		AttachTo:            c.attachTo,
+		Flags:               c.flags,
+		PreserveContext:     c.preserveContext,
+		Observes:            c.observes(),
+		ReturnsErrno:        c.returnsErrno(),
+		HasEntryABI:         c.entryABI != nil,
+		EntryABI:            c.entryABI,
+		ABIPlan:             c.abiPlan,
+		HasCurrentTaskParam: c.hasCurrentTaskParam,
+		CurrentTaskParam:    c.currentTaskParam,
+		ContextFields:       c.contextFields,
+		VerdictType:         c.verdictType(),
+		PriorVerdict:        prior,
+		VerdictABIMap:       c.verdictABIMap(),
+		Raw:                 c,
 	}
 }
 
-func toEntryParamProofInputs(plan *mir.EntryABIPlan) []check.EntryParamProofInput {
+func contractSupportsCurrentTask(contract *programContract) bool {
+	if contract == nil {
+		return false
+	}
+	switch contract.kind {
+	case ebpf.Syscall, ebpf.TracePoint, ebpf.RawTracepoint, ebpf.RawTracepointWritable,
+		ebpf.Kprobe, ebpf.PerfEvent, ebpf.Tracing, ebpf.LSM,
+		ebpf.CGroupSKB, ebpf.CGroupSock, ebpf.CGroupSockAddr, ebpf.CGroupSockopt,
+		ebpf.CGroupDevice, ebpf.CGroupSysctl, ebpf.SockOps,
+		ebpf.SchedCLS, ebpf.SchedACT, ebpf.SkSKB, ebpf.SkMsg, ebpf.SocketFilter:
+		return true
+	default:
+		return false
+	}
+}
+
+func btfTypeIsTaskStructPtr(t btf.Type) bool {
+	if t == nil {
+		return false
+	}
+	ptr, ok := btf.UnderlyingType(t).(*btf.Pointer)
+	if !ok {
+		return false
+	}
+	st, ok := btf.UnderlyingType(ptr.Target).(*btf.Struct)
+	return ok && st.Name == "task_struct"
+}
+
+func toEntryParamProofInputs(plan *mir.EntryABIPlan, hasCurrentTask bool, currentTaskIdx int) []check.EntryParamProofInput {
 	if plan == nil || len(plan.Params) == 0 {
+		if hasCurrentTask {
+			return []check.EntryParamProofInput{{
+				SourceIndex:   currentTaskIdx,
+				KernelPointer: "Task",
+				Reference:     &btf.Pointer{Target: &btf.Struct{Name: "task_struct"}},
+			}}
+		}
 		return nil
 	}
 	out := make([]check.EntryParamProofInput, len(plan.Params))

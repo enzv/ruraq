@@ -508,8 +508,7 @@ func NestedHashHandleEscapeRejected(ctx *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func TaskStorageOp(_ *ruraq.Tracepoint) {
-	task := ruraq.CurrentTask()
+func TaskStorageOp(_ *ruraq.Tracepoint, task *ruraq.Task) {
 	if task == nil {
 		return
 	}
@@ -526,15 +525,13 @@ func TaskStorageUntrusted(ctx *ruraq.Tracepoint) {
 	HelperOutputs[0] = TaskData[fake]
 }
 
-func TaskStorageCapacityRejected(_ *ruraq.Tracepoint) {
-	task := ruraq.CurrentTask()
+func TaskStorageCapacityRejected(_ *ruraq.Tracepoint, task *ruraq.Task) {
 	if task != nil {
 		TaskDataSized[task] = 1
 	}
 }
 
-func TaskStorageMissingMakeRejected(_ *ruraq.Tracepoint) {
-	task := ruraq.CurrentTask()
+func TaskStorageMissingMakeRejected(_ *ruraq.Tracepoint, task *ruraq.Task) {
 	if task != nil {
 		TaskDataNoMake[task] = 1
 	}
@@ -666,8 +663,7 @@ func SpinLockMissingUnlock(xdp *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func SpinLockTaskStorage(_ *ruraq.Tracepoint) {
-	task := ruraq.CurrentTask()
+func SpinLockTaskStorage(_ *ruraq.Tracepoint, task *ruraq.Task) {
 	stats, ok := SpinTask[task]
 	if !ok {
 		return

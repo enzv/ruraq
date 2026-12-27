@@ -35,7 +35,7 @@
 // pe.SamplePeriod() to onCPU. CaptureSwitch measures elapsed nanoseconds
 // between sched_switch events and gates offCPUNanos writes with shouldSample,
 // while WalkTasks records each iterated task context's command name via
-// ruraq.CurrentTask().Comm().
+// (*ruraq.Task).Comm().
 //
 // snippet profile.go:shouldSample
 // snippet profile.go:foldStack

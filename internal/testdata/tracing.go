@@ -220,7 +220,7 @@ func TracepointTestFinish(ctx *ruraq.RawTracepoint) {
 
 var HelperOutputs [6]uint64
 
-func TracepointScalarAndCommHelpers(ctx *ruraq.Tracepoint) {
+func TracepointScalarAndCommHelpers(ctx *ruraq.Tracepoint, task *ruraq.Task) {
 	started := time.Now()
 	deadline := started.Add(5 * time.Millisecond)
 	if deadline.After(started) {
@@ -230,7 +230,7 @@ func TracepointScalarAndCommHelpers(ctx *ruraq.Tracepoint) {
 	HelperOutputs[2] = uint64(os.Getuid())
 	HelperOutputs[3] = uint64(os.Getgid())
 	HelperOutputs[4] = uint64(rand.Uint32())
-	if comm, err := ruraq.CurrentTask().Comm(); err == nil {
+	if comm, err := task.Comm(); err == nil {
 		HelperOutputs[5] = uint64(comm[0])
 	}
 }
@@ -248,8 +248,7 @@ func TracepointRandomZeroRejected(ctx *ruraq.Tracepoint) {
 	HelperOutputs[0] = uint64(rand.IntN(0))
 }
 
-func TracepointTaskTime(_ *ruraq.RawTracepoint) {
-	task := ruraq.CurrentTask()
+func TracepointTaskTime(_ *ruraq.RawTracepoint, task *ruraq.Task) {
 	if task == nil {
 		return
 	}
@@ -292,8 +291,8 @@ func TracepointProbeReadBoolRejected(ctx *ruraq.Tracepoint) {
 	}
 }
 
-func TracepointCommName(_ *ruraq.Tracepoint) {
-	c, err := ruraq.CurrentTask().Comm()
+func TracepointCommName(_ *ruraq.Tracepoint, task *ruraq.Task) {
+	c, err := task.Comm()
 	if err != nil {
 		return
 	}
@@ -483,8 +482,7 @@ func KprobeSessionPointerCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
 }
 
 //ruraq:section kprobe.session/bpf_fentry_test1
-func KprobeSessionKernelRefCapture(ctx *ruraq.Probe) func(*ruraq.RetProbe) {
-	task := ruraq.CurrentTask()
+func KprobeSessionKernelRefCapture(ctx *ruraq.Probe, task *ruraq.Task) func(*ruraq.RetProbe) {
 	return func(ret *ruraq.RetProbe) {
 		if comm, err := task.Comm(); err == nil && comm[0] != 0 {
 			HelperOutputs[0] = ret.ReturnValue()

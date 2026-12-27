@@ -76,8 +76,8 @@ func min4(a, b, c, d uint32) uint32 {
 // Publish allocates a multi-page Arena workspace for a 4x256 Count-Min Sketch,
 // scans flowBatch to find the heavy-hitter flow, publishes the summary report,
 // and transfers an acquired *ruraq.Task reference into the lastOwner kptr slot.
-func Publish(_ *ruraq.Syscall) error {
-	lastOwner.Store(ruraq.CurrentTask())
+func Publish(_ *ruraq.Syscall, task *ruraq.Task) error {
+	lastOwner.Store(task)
 
 	ws := scratch.Alloc[SketchWorkspace]()
 	if ws == nil {
