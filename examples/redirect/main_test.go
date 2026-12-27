@@ -112,60 +112,60 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Redirect(t *testing.T) {
-	oldPolicy := policyPorts
-	oldMeshCfg := meshConfig
-	oldStats := meshStats
-	oldSocks := localSockets
-	defer func() {
-		policyPorts = oldPolicy
-		meshConfig = oldMeshCfg
-		meshStats = oldStats
-		localSockets = oldSocks
-	}()
+func TestRedirect(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		oldPolicy := policyPorts
+		oldMeshCfg := meshConfig
+		oldStats := meshStats
+		oldSocks := localSockets
+		defer func() {
+			policyPorts = oldPolicy
+			meshConfig = oldMeshCfg
+			meshStats = oldStats
+			localSockets = oldSocks
+		}()
 
-	policyPorts = map[uint16]uint8{8080: 1}
-	meshConfig[0] = MeshConfig{MeshPort: 15001, TargetSlot: 1, GatewayIfIndex: 7}
-	meshStats = [4]uint64{}
-	localSockets = [sockMapSlots]net.Conn{}
+		policyPorts = map[uint16]uint8{8080: 1}
+		meshConfig[0] = MeshConfig{MeshPort: 15001, TargetSlot: 1, GatewayIfIndex: 7}
+		meshStats = [4]uint64{}
+		localSockets = [sockMapSlots]net.Conn{}
 
-	// 1. FilterIngress: blocked port drops, malformed mesh packet drops, valid mesh redirects, normal passes.
-	if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(8080, 40, 0)}); got != ruraq.Drop {
-		t.Fatalf("FilterIngress(blocked 8080) = %v, want Drop", got)
-	}
-	if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(15001, 24, 0)}); got != ruraq.Drop {
-		t.Fatalf("FilterIngress(malformed mesh TotalLen) = %v, want Drop", got)
-	}
-	if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(15001, 40, 0)}); got != ruraq.Redirect {
-		t.Fatalf("FilterIngress(mesh gateway redirect) = %v, want Redirect", got)
-	}
-	if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(443, 40, 0)}); got != ruraq.Pass {
-		t.Fatalf("FilterIngress(allowed 443) = %v, want Pass", got)
-	}
+		// 1. FilterIngress: blocked port drops, malformed mesh packet drops, valid mesh redirects, normal passes.
+		if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(8080, 40, 0)}); got != ruraq.Drop {
+			t.Fatalf("FilterIngress(blocked 8080) = %v, want Drop", got)
+		}
+		if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(15001, 24, 0)}); got != ruraq.Drop {
+			t.Fatalf("FilterIngress(malformed mesh TotalLen) = %v, want Drop", got)
+		}
+		if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(15001, 40, 0)}); got != ruraq.Redirect {
+			t.Fatalf("FilterIngress(mesh gateway redirect) = %v, want Redirect", got)
+		}
+		if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(443, 40, 0)}); got != ruraq.Pass {
+			t.Fatalf("FilterIngress(allowed 443) = %v, want Pass", got)
+		}
 
-	// 2. RedirectMessage: valid framed message redirects to TargetSlot; undersized or missing slot drops.
-	p1, p2 := net.Pipe()
-	defer func() { _ = p1.Close(); _ = p2.Close() }()
-	localSockets[1] = p1
+		// 2. RedirectMessage: valid framed message redirects to TargetSlot; undersized or missing slot drops.
+		p1, p2 := net.Pipe()
+		defer func() { _ = p1.Close(); _ = p2.Close() }()
+		localSockets[1] = p1
 
-	valid := buildFramedMsg(0x52, 0x51, 1, []byte("hello"))
-	if got := RedirectMessage(&ruraq.SocketMessage{Data: valid}); got != ruraq.Pass {
-		t.Fatalf("RedirectMessage(valid slot 1) = %v, want Pass", got)
-	}
-	tooShort := []byte{0x52, 0x51}
-	if got := RedirectMessage(&ruraq.SocketMessage{Data: tooShort}); got != ruraq.Drop {
-		t.Fatalf("RedirectMessage(undersized) = %v, want Drop", got)
-	}
-	meshConfig[0].TargetSlot = 2
-	if got := RedirectMessage(&ruraq.SocketMessage{Data: valid}); got != ruraq.Drop {
-		t.Fatalf("RedirectMessage(empty slot 2) = %v, want Drop", got)
-	}
-	if meshStats[statMsgRedirect] != 1 || meshStats[statMsgDrop] != 2 {
-		t.Fatalf("meshStats redirect/drop = %d/%d, want 1/2", meshStats[statMsgRedirect], meshStats[statMsgDrop])
-	}
-}
+		valid := buildFramedMsg(0x52, 0x51, 1, []byte("hello"))
+		if got := RedirectMessage(&ruraq.SocketMessage{Data: valid}); got != ruraq.Pass {
+			t.Fatalf("RedirectMessage(valid slot 1) = %v, want Pass", got)
+		}
+		tooShort := []byte{0x52, 0x51}
+		if got := RedirectMessage(&ruraq.SocketMessage{Data: tooShort}); got != ruraq.Drop {
+			t.Fatalf("RedirectMessage(undersized) = %v, want Drop", got)
+		}
+		meshConfig[0].TargetSlot = 2
+		if got := RedirectMessage(&ruraq.SocketMessage{Data: valid}); got != ruraq.Drop {
+			t.Fatalf("RedirectMessage(empty slot 2) = %v, want Drop", got)
+		}
+		if meshStats[statMsgRedirect] != 1 || meshStats[statMsgDrop] != 2 {
+			t.Fatalf("meshStats redirect/drop = %d/%d, want 1/2", meshStats[statMsgRedirect], meshStats[statMsgDrop])
+		}
+	})
 
-func TestKernel_Redirect(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

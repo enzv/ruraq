@@ -3722,7 +3722,7 @@ func bindTrampolineParam(contract *programContract, sourceIndex, slotIndex int, 
 	} {
 		if bpf.IsNamedPointerType(got, proj.pkgPath, proj.goName) {
 			if refType == nil || !mir.IsBTFStructPointerNamed(refType, proj.structName) {
-				return mir.EntryParameter{}, FormatError("%s entry for %q argument %d is *%s, but reference BTF is not struct %s *", contract.name, contract.attachTo, slotIndex+1, proj.goName, proj.structName)
+				return mir.EntryParameter{}, diag.WrapCode(diag.CodeCapability, FormatError("%s entry for %q argument %d is *%s, but reference BTF is not struct %s *", contract.name, contract.attachTo, slotIndex+1, proj.goName, proj.structName))
 			}
 			return mir.EntryParameter{
 				SourceIndex:   sourceIndex,

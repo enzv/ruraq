@@ -100,98 +100,98 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Isolate(t *testing.T) {
-	// 1. Device policy: reject dangerous minors and allow safe pseudo-devices.
-	for _, minor := range []uint32{1, 2, 4, 11, 229} {
-		if isDeviceAllowed(minor) {
-			t.Fatalf("isDeviceAllowed(%d) = true, want false", minor)
+func TestIsolate(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		// 1. Device policy: reject dangerous minors and allow safe pseudo-devices.
+		for _, minor := range []uint32{1, 2, 4, 11, 229} {
+			if isDeviceAllowed(minor) {
+				t.Fatalf("isDeviceAllowed(%d) = true, want false", minor)
+			}
 		}
-	}
-	for _, minor := range []uint32{3, 5, 7, 8, 9} {
-		if !isDeviceAllowed(minor) {
-			t.Fatalf("isDeviceAllowed(%d) = false, want true", minor)
+		for _, minor := range []uint32{3, 5, 7, 8, 9} {
+			if !isDeviceAllowed(minor) {
+				t.Fatalf("isDeviceAllowed(%d) = false, want true", minor)
+			}
 		}
-	}
-	if !GuardDevice(&ruraq.CgroupDevice{}) {
-		t.Fatal("GuardDevice(zero) = false, want true")
-	}
+		if !GuardDevice(&ruraq.CgroupDevice{}) {
+			t.Fatal("GuardDevice(zero) = false, want true")
+		}
 
-	// 2. Sysctl policy: offset 0 allowed.
-	if !GuardSysctl(&ruraq.Sysctl{}) {
-		t.Fatal("GuardSysctl(offset 0) = false, want true")
-	}
+		// 2. Sysctl policy: offset 0 allowed.
+		if !GuardSysctl(&ruraq.Sysctl{}) {
+			t.Fatal("GuardSysctl(offset 0) = false, want true")
+		}
 
-	// 3. SockOpt policy: deny privileged socket options and clamp SO_SNDBUF.
-	if !isSockOptDenied(unix.SOL_SOCKET, unix.SO_MARK) {
-		t.Fatal("SO_MARK should be denied")
-	}
-	if !isSockOptDenied(unix.SOL_SOCKET, unix.SO_BINDTODEVICE) {
-		t.Fatal("SO_BINDTODEVICE should be denied")
-	}
-	if !isSockOptDenied(unix.IPPROTO_IP, unix.IP_HDRINCL) {
-		t.Fatal("IP_HDRINCL should be denied")
-	}
-	if isSockOptDenied(unix.SOL_SOCKET, unix.SO_REUSEADDR) {
-		t.Fatal("SO_REUSEADDR should be allowed")
-	}
-	if val, changed := clampSndBufValue(512*1024, 64*1024); !changed || val != 64*1024 {
-		t.Fatalf("clampSndBufValue(512KiB, 64KiB) = (%d, %v), want (65536, true)", val, changed)
-	}
-	if val, changed := clampSndBufValue(32*1024, 64*1024); changed || val != 32*1024 {
-		t.Fatalf("clampSndBufValue(32KiB, 64KiB) = (%d, %v), want (32768, false)", val, changed)
-	}
-	if !GuardSockOpt(&ruraq.SockOpt{}) {
-		t.Fatal("GuardSockOpt(zero) = false, want true")
-	}
+		// 3. SockOpt policy: deny privileged socket options and clamp SO_SNDBUF.
+		if !isSockOptDenied(unix.SOL_SOCKET, unix.SO_MARK) {
+			t.Fatal("SO_MARK should be denied")
+		}
+		if !isSockOptDenied(unix.SOL_SOCKET, unix.SO_BINDTODEVICE) {
+			t.Fatal("SO_BINDTODEVICE should be denied")
+		}
+		if !isSockOptDenied(unix.IPPROTO_IP, unix.IP_HDRINCL) {
+			t.Fatal("IP_HDRINCL should be denied")
+		}
+		if isSockOptDenied(unix.SOL_SOCKET, unix.SO_REUSEADDR) {
+			t.Fatal("SO_REUSEADDR should be allowed")
+		}
+		if val, changed := clampSndBufValue(512*1024, 64*1024); !changed || val != 64*1024 {
+			t.Fatalf("clampSndBufValue(512KiB, 64KiB) = (%d, %v), want (65536, true)", val, changed)
+		}
+		if val, changed := clampSndBufValue(32*1024, 64*1024); changed || val != 32*1024 {
+			t.Fatalf("clampSndBufValue(32KiB, 64KiB) = (%d, %v), want (32768, false)", val, changed)
+		}
+		if !GuardSockOpt(&ruraq.SockOpt{}) {
+			t.Fatal("GuardSockOpt(zero) = false, want true")
+		}
 
-	// 4. ECN detection and CgroupSKB shaping / ingress gating.
-	v4NoECN := buildIPv4Packet(0)
-	if hasECNHeader(v4NoECN[0], v4NoECN[1]) {
-		t.Fatal("IPv4 non-ECN reported as ECN-capable")
-	}
-	v4ECN := buildIPv4Packet(0x02)
-	if !hasECNHeader(v4ECN[0], v4ECN[1]) {
-		t.Fatal("IPv4 ECN(0x02) not detected")
-	}
-	v6NoECN := buildIPv6Packet(0)
-	if hasECNHeader(v6NoECN[0], v6NoECN[1]) {
-		t.Fatal("IPv6 non-ECN reported as ECN-capable")
-	}
-	v6ECN := buildIPv6Packet(0x01)
-	if !hasECNHeader(v6ECN[0], v6ECN[1]) {
-		t.Fatal("IPv6 ECN(0x01) not detected")
-	}
+		// 4. ECN detection and CgroupSKB shaping / ingress gating.
+		v4NoECN := buildIPv4Packet(0)
+		if hasECNHeader(v4NoECN[0], v4NoECN[1]) {
+			t.Fatal("IPv4 non-ECN reported as ECN-capable")
+		}
+		v4ECN := buildIPv4Packet(0x02)
+		if !hasECNHeader(v4ECN[0], v4ECN[1]) {
+			t.Fatal("IPv4 ECN(0x02) not detected")
+		}
+		v6NoECN := buildIPv6Packet(0)
+		if hasECNHeader(v6NoECN[0], v6NoECN[1]) {
+			t.Fatal("IPv6 non-ECN reported as ECN-capable")
+		}
+		v6ECN := buildIPv6Packet(0x01)
+		if !hasECNHeader(v6ECN[0], v6ECN[1]) {
+			t.Fatal("IPv6 ECN(0x01) not detected")
+		}
 
-	isolateConfig[0] = IsolateConfig{
-		SoftLimitBytes: 100,
-		HardLimitBytes: 180,
-		WindowNanos:    uint64(10 * time.Second),
-	}
-	windowStart[0] = time.Now()
-	windowBytes.Store(0)
+		isolateConfig[0] = IsolateConfig{
+			SoftLimitBytes: 100,
+			HardLimitBytes: 180,
+			WindowNanos:    uint64(10 * time.Second),
+		}
+		windowStart[0] = time.Now()
+		windowBytes.Store(0)
 
-	ecnPkt := buildIPv4Packet(0x02)
-	if got := ShapeEgress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Pass {
-		t.Fatalf("ShapeEgress(below soft) = %v, want Pass", got)
-	}
-	if got := ShapeEgress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Pass {
-		t.Fatalf("ShapeEgress(soft..hard) = %v, want Pass (with CN)", got)
-	}
-	if got := ShapeEgress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Drop {
-		t.Fatalf("ShapeEgress(above hard) = %v, want Drop", got)
-	}
+		ecnPkt := buildIPv4Packet(0x02)
+		if got := ShapeEgress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Pass {
+			t.Fatalf("ShapeEgress(below soft) = %v, want Pass", got)
+		}
+		if got := ShapeEgress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Pass {
+			t.Fatalf("ShapeEgress(soft..hard) = %v, want Pass (with CN)", got)
+		}
+		if got := ShapeEgress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Drop {
+			t.Fatalf("ShapeEgress(above hard) = %v, want Drop", got)
+		}
 
-	if got := GuardIngress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Pass {
-		t.Fatalf("GuardIngress(allow) = %v, want Pass", got)
-	}
-	isolateConfig[0].DenyIngress = 1
-	if got := GuardIngress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Drop {
-		t.Fatalf("GuardIngress(deny) = %v, want Drop", got)
-	}
-	isolateConfig[0] = IsolateConfig{}
-}
+		if got := GuardIngress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Pass {
+			t.Fatalf("GuardIngress(allow) = %v, want Pass", got)
+		}
+		isolateConfig[0].DenyIngress = 1
+		if got := GuardIngress(&ruraq.CgroupSKB{Data: ecnPkt}); got != ruraq.Drop {
+			t.Fatalf("GuardIngress(deny) = %v, want Drop", got)
+		}
+		isolateConfig[0] = IsolateConfig{}
+	})
 
-func TestKernel_Isolate(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

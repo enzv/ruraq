@@ -253,19 +253,19 @@ func validateLicense(p *ebpf.ProgramSpec, relos []CORERelocation) error {
 		return nil
 	}
 	if p.Type == ebpf.LSM {
-		return errf("ruraq: LSM programs require a GPL-compatible BPF object license")
+		return diag.WrapCode(diag.CodeCapability, errf("ruraq: LSM programs require a GPL-compatible BPF object license"))
 	}
 	if p.Type == ebpf.StructOps {
-		return errf("ruraq: struct_ops requires a GPL-compatible BPF object license")
+		return diag.WrapCode(diag.CodeCapability, errf("ruraq: struct_ops requires a GPL-compatible BPF object license"))
 	}
 	for _, r := range relos {
 		if r.TargetType == NetfilterPacketProjection.Root {
-			return errf("Netfilter kernel packet reads require a GPL-compatible BPF object license")
+			return diag.WrapCode(diag.CodeCapability, errf("Netfilter kernel packet reads require a GPL-compatible BPF object license"))
 		}
 	}
 	for _, ins := range p.Instructions {
 		if ins.IsKfuncCall() {
-			return errf("%s requires a GPL-compatible BPF object license", ins.Reference())
+			return diag.WrapCode(diag.CodeCapability, errf("%s requires a GPL-compatible BPF object license", ins.Reference()))
 		}
 		if ins.IsBuiltinCall() {
 			switch h := asm.BuiltinFunc(ins.Constant); h {

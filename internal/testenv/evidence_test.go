@@ -409,11 +409,12 @@ func TestEvidenceConventions(t *testing.T) {
 			}
 			inspectNode(fn.Body, testingParams)
 
-			// Every TestKernel_* function must declare its subject at the top.
-			if strings.HasPrefix(funcName, "TestKernel_") {
+			// Every Test* function in internal/kernel_test.go (and parity tests in
+			// internal/stdlib_test.go) must declare its subject at the top.
+			if strings.HasPrefix(funcName, "Test") && (relSlash == "kernel_test.go" || (relSlash == "stdlib_test.go" && funcName != "TestStdlibAudit")) {
 				if !hasLeadingSubjectCall(fn.Body) {
 					pos := fset.Position(fn.Pos())
-					t.Errorf("%s:%d: %s must call subject(t, ...) / testenv.SetSubject(t, ...) as its first statement before any skip or failure path", relSlash, pos.Line, funcName)
+					t.Errorf("%s:%d: %s must call testenv.SetSubject(t, ...) as its first statement before any skip or failure path", relSlash, pos.Line, funcName)
 				}
 			}
 		}

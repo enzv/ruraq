@@ -917,7 +917,7 @@ func detectVerifiedKernels(www, pkgPath string) []string {
 			if ev.Action == "fail" {
 				failed = true
 			}
-			if strings.HasPrefix(ev.Test, "TestKernel_") && ev.Action == "pass" {
+			if ev.Action == "pass" && ev.Test != "" && !strings.Contains(ev.Test, "/") && ev.Test != "TestLoadSpec" {
 				passed = true
 			}
 		}

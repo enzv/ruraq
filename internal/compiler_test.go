@@ -59,46 +59,6 @@ import (
 	"ruraq.dev/internal/testenv"
 )
 
-type rejectCase struct {
-	name    string
-	subject testenv.Subject
-	source  string
-	entry   string
-	kind    ebpf.ProgramType
-	src     string
-	srcFile string
-	options *Options
-	want    string
-}
-
-func runRejectTable(t *testing.T, cases []rejectCase) {
-	t.Helper()
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var zeroSubject testenv.Subject
-			if tc.subject != zeroSubject {
-				testenv.SetSubject(t, tc.subject)
-			}
-			opts := tc.options
-			if opts == nil {
-				opts = &Options{License: "GPL"}
-			}
-			var err error
-			if tc.source != "" {
-				_, err = testCompileObject(tc.source, tc.entry, tc.kind, opts)
-			} else {
-				file := tc.srcFile
-				if file == "" {
-					file = "bad.go"
-				}
-				dir := writeTempRuraqModule(t, map[string]string{file: tc.src})
-				_, err = CompilePackageELFs(dir, []string{"."}, tc.entry, opts)
-			}
-			testenv.RequireCompileRejection(t, err, tc.want)
-		})
-	}
-}
-
 func TestResolveProgram(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -8697,20 +8657,6 @@ func formatInteger(value uint64) string {
 	return "0x" + strconv.FormatUint(value, 16)
 }
 
-func TestCompileFloatNumericConversionEntries(t *testing.T) {
-	for _, entry := range floatNumericConversionEntries {
-		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if program == nil || len(program.Instructions) == 0 {
-				t.Fatal("compiled program has no instructions")
-			}
-		})
-	}
-}
-
 func TestCompileFloatNumericConversionBTFELFRoundTrip(t *testing.T) {
 	for _, entry := range floatNumericConversionEntries {
 		entry := entry
@@ -12667,83 +12613,6 @@ func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 	}
 }
 
-func TestCompileKptrAndKsockRejections(t *testing.T) {
-	btfPath := writeSyntheticKsockBTF(t)
-	cases := []struct {
-		name  string
-		entry string
-		src   string
-		want  string
-	}{
-		{
-			name: "forbidden LSM socket_sendmsg",
-			src:  readTestdataCase(t, "rejections", "kptr/forbidden_lsm_socket_sendmsg.go"),
-			want: "not permitted for LSM hook socket_sendmsg",
-		},
-		{
-			name: "non-sleepable XDP Write rejected",
-			src:  readTestdataCase(t, "rejections", "kptr/non_sleepable_xdp_write_rejected.go"),
-			want: "requires an admitted",
-		},
-		{
-			name:  "opaque KernelSocket allocation rejected",
-			entry: "KptrSetOpaqueKernelSocketRejected",
-			want:  "cannot initialize opaque kernel type",
-		},
-		{
-			name:  "local stack Kptr rejected",
-			entry: "KptrLocalSlotRejected",
-			want:  "slot must be a package-level",
-		},
-		{
-			name: "manual release plus defer rejected",
-			src:  readTestdataCase(t, "rejections", "kptr/manual_release_plus_defer_rejected.go"),
-			want: "manual release conflicts with scheduled deferred release",
-		},
-		{
-			name: "defer after transfer rejected",
-			src:  readTestdataCase(t, "rejections", "kptr/defer_after_transfer_rejected.go"),
-			want: "deferred Close would consume it again",
-		},
-		{
-			name: "discarded Swap old reference rejected",
-			src:  readTestdataCase(t, "rejections", "kptr/discarded_swap_old_reference_rejected.go"),
-			want: "not released",
-		},
-		{
-			name: "unsupported Acquire on local dynamic object Kptr",
-			src:  readTestdataCase(t, "rejections", "kptr/unsupported_acquire_on_local_dynamic_object_kptr.go"),
-			want: "no independent acquisition operation",
-		},
-		{
-			name: "unsupported dynamic error type rejected",
-			src:  readTestdataCase(t, "rejections", "kptr/unsupported_dynamic_error_type_rejected.go"),
-			want: "unsupported global storage type",
-		},
-	}
-	rejects := make([]rejectCase, 0, len(cases))
-	for _, tc := range cases {
-		subj := testenv.SubjectOwnership
-		if strings.Contains(tc.name, "error") {
-			subj = testenv.SubjectError
-		}
-		rc := rejectCase{
-			name:    tc.name,
-			subject: subj,
-			entry:   tc.entry,
-			src:     tc.src,
-			options: &Options{License: "GPL", EnableBTF: true, KernelBTF: btfPath},
-			want:    tc.want,
-		}
-		if tc.entry != "" {
-			rc.source = "testdata/objects.go"
-			rc.kind = ebpf.Syscall
-		}
-		rejects = append(rejects, rc)
-	}
-	runRejectTable(t, rejects)
-}
-
 func TestCompileErrorAndNetipSemantics(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectError)
 	btfPath := writeSyntheticKsockBTF(t)
@@ -13215,128 +13084,6 @@ func TestCompileFileReaderReachabilityAndStackBudget(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
-	btfSpec := writeSyntheticFileReaderBTF(t, nil)
-
-	cases := []struct {
-		name    string
-		src     string
-		license string
-		btfSpec *btf.Spec
-		want    string
-	}{
-		{
-			name: "non_sleepable_lsm",
-			src:  readTestdataCase(t, "rejections", "filereader/non_sleepable_lsm.go"),
-			want: "sleepable",
-		},
-		{
-			name: "wrong_lsm_hook",
-			src:  readTestdataCase(t, "rejections", "filereader/wrong_lsm_hook.go"),
-			want: "is not struct linux_binprm *",
-		},
-		{
-			name: "allocate_binary_parameters",
-			src:  readTestdataCase(t, "rejections", "filereader/allocate_binary_parameters.go"),
-			want: "allocated",
-		},
-		{
-			name: "escape_reader_to_global",
-			src:  readTestdataCase(t, "rejections", "filereader/escape_reader_to_global.go"),
-			want: "global",
-		},
-		{
-			name: "ambiguous_reader_interface_param",
-			src:  readTestdataCase(t, "rejections", "filereader/ambiguous_reader_interface_param.go"),
-			want: "interface",
-		},
-		{
-			name:    "non_gpl_license",
-			src:     readTestdataCase(t, "rejections", "filereader/non_gpl_license.go"),
-			license: "Proprietary",
-			want:    "GPL",
-		},
-		{
-			name: "missing_from_file_btf",
-			src:  readTestdataCase(t, "rejections", "filereader/missing_from_file_btf.go"),
-			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
-				filtered := (*types)[:0]
-				for _, typ := range *types {
-					if fn, ok := typ.(*btf.Func); ok && fn.Name == "bpf_dynptr_from_file" {
-						continue
-					}
-					filtered = append(filtered, typ)
-				}
-				*types = filtered
-			}),
-			want: "bpf_dynptr_from_file",
-		},
-		{
-			name: "wrong_dynptr_size_btf",
-			src:  readTestdataCase(t, "rejections", "filereader/wrong_dynptr_size_btf.go"),
-			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
-				for _, typ := range *types {
-					if st, ok := typ.(*btf.Struct); ok && st.Name == "bpf_dynptr" {
-						st.Size = 8
-					}
-				}
-			}),
-			want: "bpf_dynptr",
-		},
-		{
-			name: "missing_discard_btf",
-			src:  readTestdataCase(t, "rejections", "filereader/missing_discard_btf.go"),
-			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
-				filtered := (*types)[:0]
-				for _, typ := range *types {
-					if fn, ok := typ.(*btf.Func); ok && fn.Name == "bpf_dynptr_file_discard" {
-						continue
-					}
-					filtered = append(filtered, typ)
-				}
-				*types = filtered
-			}),
-			want: "bpf_dynptr_file_discard",
-		},
-		{
-			name: "unbounded_destination_slice",
-			src:  readTestdataCase(t, "rejections", "filereader/unbounded_destination_slice.go"),
-			want: "stack",
-		},
-		{
-			name: "escape_reader_to_ringbuf",
-			src:  readTestdataCase(t, "rejections", "filereader/escape_reader_to_ringbuf.go"),
-			want: "fixed-size scalar fields",
-		},
-	}
-
-	rejects := make([]rejectCase, 0, len(cases))
-	for _, tc := range cases {
-		lic := tc.license
-		if lic == "" {
-			lic = "GPL"
-		}
-		useBTF := btfSpec
-		if tc.btfSpec != nil {
-			useBTF = tc.btfSpec
-		}
-		rejects = append(rejects, rejectCase{
-			name:    tc.name,
-			entry:   "Bad",
-			src:     tc.src,
-			srcFile: "main.go",
-			options: &Options{
-				License:    lic,
-				EnableBTF:  true,
-				EnableCORE: true,
-				KernelBTF:  useBTF,
-			},
-			want: tc.want,
-		})
-	}
-	runRejectTable(t, rejects)
 }
 
 func TestFileReaderNativeOracle(t *testing.T) {
@@ -15659,20 +15406,6 @@ var float64ArithmeticInputs = [...]floatArithmeticInput{
 	{name: "opposite infinities", left: 0x7ff0000000000000, right: 0xfff0000000000000},
 	{name: "quiet NaN", left: 0x7ff8123456789abc, right: 0x3ff0000000000000},
 	{name: "signaling NaN", left: 0x7ff0123456789abc, right: 0x3ff0000000000000},
-}
-
-func TestCompileFloatArithmeticEntries(t *testing.T) {
-	for _, entry := range floatArithmeticEntries {
-		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if program == nil || len(program.Instructions) == 0 {
-				t.Fatal("compiled program has no instructions")
-			}
-		})
-	}
 }
 
 func TestCompileFloatArithmeticBTFELFRoundTrip(t *testing.T) {
@@ -20318,7 +20051,6 @@ func TestTAITimeVprintkFlowDissectorAndKfuncCatalog(t *testing.T) {
 	}
 }
 
-// Test-only exports bridging internal compiler_test.go helpers to package internal_test.
 const (
 	AsyncWorkItemCount = asyncWorkItemCount
 	AsyncMapNamePrefix = asyncMapNamePrefix
@@ -20373,6 +20105,8 @@ var (
 	TestCompileFile                     = testCompileFile
 	VerifierHasUntypedArenaReturn       = verifierHasUntypedArenaReturn
 	WriteTempRuraqModule                = writeTempRuraqModule
+	WriteSyntheticKsockBTF              = writeSyntheticKsockBTF
+	WriteSyntheticFileReaderBTF         = writeSyntheticFileReaderBTF
 	XDPFilterPackets                    = xdpFilterPackets
 )
 

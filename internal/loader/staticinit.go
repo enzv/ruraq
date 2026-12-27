@@ -3447,7 +3447,7 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, mod *mir.Module, pkgMod map[*typ
 			continue
 		}
 		if mir.IsErrorType(o.Type()) {
-			return nil, globalErr(sources, g, fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", g.Name, o.Type()))
+			return nil, diag.WrapCode(diag.CodeTypeLayout, globalErr(sources, g, fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", g.Name, o.Type())))
 		}
 		if isPointerType(o.Type()) {
 			if fn, in := storedBPFArrayElemPtr(mod, g, ruraqPkg, hooks); in != nil {
@@ -3479,7 +3479,7 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, mod *mir.Module, pkgMod map[*typ
 			if isPointerType(o.Type()) {
 				msg += "; pointer retention would require unsupported heap allocation"
 			}
-			return nil, globalErr(sources, g, msg)
+			return nil, diag.WrapCode(diag.CodeTypeLayout, globalErr(sources, g, msg))
 		}
 	}
 
@@ -3561,7 +3561,7 @@ func PlanGlobalDataIR(layout *mir.GlobalLayout, mod *mir.Module, pkgMod map[*typ
 	}
 	for g := range layout.UsedIR {
 		if g != nil && g.Object != nil && IsSyncOnceType(g.Object.Type()) && !layout.FoldedSyncOnceIR[g] {
-			return nil, globalErr(sources, g, fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", g.Name, g.Object.Type()))
+			return nil, diag.WrapCode(diag.CodeTypeLayout, globalErr(sources, g, fmt.Sprintf("ordinary package variable %s has unsupported global storage type %s", g.Name, g.Object.Type())))
 		}
 	}
 	if len(foldedCBs) > 0 {

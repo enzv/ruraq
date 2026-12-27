@@ -41,26 +41,34 @@ import (
 	"ruraq.dev"
 	"ruraq.dev/internal"
 	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
 	fixtures "ruraq.dev/internal/testdata"
 	"ruraq.dev/internal/testenv"
 )
 
-type parityCase struct {
-	name        string
-	subject     testenv.Subject
-	source      string
-	fixture     string
-	entry       string
-	section     string
+type testCase struct {
+	name    string
+	subject testenv.Subject
+	source  string
+	src     string
+	srcFile string
+	fixture string
+	entry   string
+	kind    ebpf.ProgramType
+	section string
+	options *internal.Options
+
+	wantErrCode diag.Code
 	fn          any
+	verify      func(t *testing.T, col *ebpf.Collection, raw []byte)
+
 	inputs      []any
 	randomWords int
 	rodata      map[string]any
 	state       *parityState
 	floats      []floatSpan
 	kernelGate  func(t *testing.T)
-	options     *internal.Options
 }
 
 type parityState struct {
@@ -73,19 +81,6 @@ type floatSpan struct {
 	count  int
 	bits   int
 	maxULP uint64
-}
-
-type kernelCase struct {
-	name       string
-	subject    testenv.Subject
-	source     string
-	fixture    string
-	entry      string
-	kind       ebpf.ProgramType
-	section    string
-	options    *internal.Options
-	kernelGate func(t *testing.T)
-	verify     func(t *testing.T, col *ebpf.Collection, raw []byte)
 }
 
 var (
@@ -695,7 +690,7 @@ func equalStateSnapshots(got, want map[string]mapSnapshot) (bool, string) {
 	return true, ""
 }
 
-func runParityTable(t *testing.T, cases []parityCase) {
+func runCases(t *testing.T, cases []testCase) {
 	t.Helper()
 	for _, tc := range cases {
 		name := tc.name
@@ -703,17 +698,23 @@ func runParityTable(t *testing.T, cases []parityCase) {
 			name = tc.entry
 		}
 		t.Run(name, func(t *testing.T) {
-			// Stage 1: Subject tagging and reference function verification.
 			if tc.subject != 0 {
 				testenv.SetSubject(t, tc.subject)
 			}
-			verifyReferenceFunc(t, tc.fn, tc.entry)
-			adapter, err := resolveHookAdapter(tc.fn, tc.section)
-			if err != nil {
-				t.Fatalf("resolveHookAdapter(%s): %v", tc.entry, err)
+			modes := 0
+			if tc.wantErrCode != diag.CodeUnknown {
+				modes++
+			}
+			if tc.fn != nil {
+				modes++
+			}
+			if tc.verify != nil {
+				modes++
+			}
+			if modes != 1 {
+				t.Fatalf("testCase(%s) must specify exactly one of wantErrCode, fn, or verify (got %d)", name, modes)
 			}
 
-			// Stage 2: Cached compilation, static verification, and collection evidence.
 			opts := tc.options
 			if opts == nil {
 				opts = &internal.Options{License: "GPL", Section: tc.section}
@@ -722,7 +723,81 @@ func runParityTable(t *testing.T, cases []parityCase) {
 				cp.Section = tc.section
 				opts = &cp
 			}
-			elfBytes := compileParityELF(t, tc.source, tc.entry, adapter.kind, opts)
+
+			// Mode 1: expected compile-time rejection matched by typed diag.Code.
+			if tc.wantErrCode != diag.CodeUnknown {
+				var err error
+				if tc.source != "" {
+					_, err = internal.CompileTestObject(tc.source, tc.entry, tc.kind, opts)
+				} else {
+					file := tc.srcFile
+					if file == "" {
+						file = "bad.go"
+					}
+					dir := internal.WriteTempRuraqModule(t, map[string]string{file: tc.src})
+					_, err = internal.CompilePackageELFs(dir, []string{"."}, tc.entry, opts)
+				}
+				if err == nil {
+					testenv.RecordCompileOutcome(t, testenv.CompileOutcomeAccepted)
+					t.Fatalf("unexpected compile success; want rejection code %v", tc.wantErrCode)
+				}
+				testenv.RecordCompileOutcome(t, testenv.CompileOutcomeRejected)
+				if !diag.HasCode(err, tc.wantErrCode) {
+					t.Fatalf("rejection code = %v, want %v (err: %v)", diag.CodeOf(err), tc.wantErrCode, err)
+				}
+				return
+			}
+
+			// Mode 3: kernel-only hook verification (compiles and validates ELF/BTF on host).
+			if tc.verify != nil {
+				elfBytes := compileParityELF(t, tc.source, tc.entry, tc.kind, opts)
+				testenv.RecordCompileOutcome(t, testenv.CompileOutcomeAccepted)
+				testenv.RecordKernelObjectRoute(t, "object")
+				if tc.fixture != "" {
+					testenv.RecordKernelObjectFixture(t, tc.fixture)
+				} else {
+					testenv.RecordKernelObjectSource(t, tc.source)
+				}
+				spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+				if err != nil {
+					t.Fatalf("LoadCollectionSpecFromReader(%s): %v", tc.entry, err)
+				}
+				testenv.RecordCollection(t, spec)
+				if spec.Programs[tc.entry] == nil {
+					t.Fatalf("compiled ELF missing program %q", tc.entry)
+				}
+				testenv.RequireKernel(t)
+				if tc.kernelGate != nil {
+					tc.kernelGate(t)
+				}
+				testenv.RecordKernelObject(t, elfBytes, tc.entry)
+				col, err := testenv.LoadCollectionFromELF(t, tc.entry, elfBytes, ebpf.ProgramOptions{})
+				testenv.RecordVerifierOutcome(t, err)
+				if err != nil {
+					var ve *ebpf.VerifierError
+					if errors.As(err, &ve) {
+						t.Fatalf("verifier rejected %s:\n%+v", tc.entry, ve)
+					}
+					t.Fatalf("LoadCollectionFromELF(%s): %v", tc.entry, err)
+				}
+				if prog := col.Programs[tc.entry]; prog != nil {
+					testenv.RecordVerifierStats(t, tc.entry, prog)
+				}
+				tc.verify(t, col, elfBytes)
+				return
+			}
+
+			// Mode 2: 3-way differential parity (gc == isa.VM == Linux Kernel).
+			verifyReferenceFunc(t, tc.fn, tc.entry)
+			adapter, err := resolveHookAdapter(tc.fn, tc.section)
+			if err != nil {
+				t.Fatalf("resolveHookAdapter(%s): %v", tc.entry, err)
+			}
+			kind := adapter.kind
+			if tc.kind != ebpf.UnspecifiedProgram {
+				kind = tc.kind
+			}
+			elfBytes := compileParityELF(t, tc.source, tc.entry, kind, opts)
 			testenv.RecordCompileOutcome(t, testenv.CompileOutcomeAccepted)
 			testenv.RecordKernelObjectRoute(t, "object")
 			if tc.fixture != "" {
@@ -748,15 +823,13 @@ func runParityTable(t *testing.T, cases []parityCase) {
 				t.Fatalf("compiled ELF missing program %q", tc.entry)
 			}
 
-			// Build full input vector sequence.
 			inputs := make([]any, 0, len(tc.inputs)+32)
 			inputs = append(inputs, tc.inputs...)
 			inputs = append(inputs, deterministicRandomPackets(tc.entry, tc.randomWords)...)
 			if len(inputs) == 0 {
-				t.Fatalf("parityCase(%s) has no inputs", tc.entry)
+				t.Fatalf("testCase(%s) has no inputs", tc.entry)
 			}
 
-			// Stage 3: gc == isa.VM (always active on host and kernel runs).
 			gcRets := make([]uint32, len(inputs))
 			gcOuts := make([][]byte, len(inputs))
 			var gcState map[string]mapSnapshot
@@ -819,7 +892,6 @@ func runParityTable(t *testing.T, cases []parityCase) {
 				}
 			}
 
-			// Stage 4: gc == isa.VM == Linux Kernel (when RURAQ_KERNEL_TESTS=1).
 			if !testenv.KernelEnabled() {
 				testenv.RecordGoParity(t, true)
 				return
@@ -872,65 +944,6 @@ func runParityTable(t *testing.T, cases []parityCase) {
 	}
 }
 
-func runKernelTable(t *testing.T, cases []kernelCase) {
-	t.Helper()
-	for _, tc := range cases {
-		name := tc.name
-		if name == "" {
-			name = tc.entry
-		}
-		t.Run(name, func(t *testing.T) {
-			if tc.subject != 0 {
-				testenv.SetSubject(t, tc.subject)
-			}
-			opts := tc.options
-			if opts == nil {
-				opts = &internal.Options{License: "GPL", Section: tc.section}
-			} else if tc.section != "" && opts.Section == "" {
-				cp := *opts
-				cp.Section = tc.section
-				opts = &cp
-			}
-			elfBytes := compileParityELF(t, tc.source, tc.entry, tc.kind, opts)
-			testenv.RecordCompileOutcome(t, testenv.CompileOutcomeAccepted)
-			testenv.RecordKernelObjectRoute(t, "object")
-			if tc.fixture != "" {
-				testenv.RecordKernelObjectFixture(t, tc.fixture)
-			} else {
-				testenv.RecordKernelObjectSource(t, tc.source)
-			}
-			spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
-			if err != nil {
-				t.Fatalf("LoadCollectionSpecFromReader(%s): %v", tc.entry, err)
-			}
-			testenv.RecordCollection(t, spec)
-			if spec.Programs[tc.entry] == nil {
-				t.Fatalf("compiled ELF missing program %q", tc.entry)
-			}
-			testenv.RequireKernel(t)
-			if tc.kernelGate != nil {
-				tc.kernelGate(t)
-			}
-			testenv.RecordKernelObject(t, elfBytes, tc.entry)
-			col, err := testenv.LoadCollectionFromELF(t, tc.entry, elfBytes, ebpf.ProgramOptions{})
-			testenv.RecordVerifierOutcome(t, err)
-			if err != nil {
-				var ve *ebpf.VerifierError
-				if errors.As(err, &ve) {
-					t.Fatalf("verifier rejected %s:\n%+v", tc.entry, ve)
-				}
-				t.Fatalf("LoadCollectionFromELF(%s): %v", tc.entry, err)
-			}
-			if prog := col.Programs[tc.entry]; prog != nil {
-				testenv.RecordVerifierStats(t, tc.entry, prog)
-			}
-			if tc.verify != nil {
-				tc.verify(t, col, elfBytes)
-			}
-		})
-	}
-}
-
 const minXDPPacketBytes = 14
 
 func xdpVerdictABI(v ruraq.Verdict) uint32 {
@@ -950,7 +963,7 @@ func xdpVerdictABI(v ruraq.Verdict) uint32 {
 	}
 }
 
-func TestKernel_ABI_Frames(t *testing.T) {
+func TestABIFrames(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	t.Parallel()
 	tests := []struct {
@@ -971,23 +984,23 @@ func TestKernel_ABI_Frames(t *testing.T) {
 		{entry: "ABIFrameNestedCall", fn: fixtures.ABIFrameNestedCall, words: 6},
 		{entry: "ABIFramePointerAlias", fn: fixtures.ABIFramePointerAlias, input: []uint32{0, 10}},
 	}
-	cases := make([]parityCase, 0, len(tests))
+	cases := make([]testCase, 0, len(tests))
 	for _, tc := range tests {
 		words := append([]uint32(nil), tc.input...)
 		if len(words) < tc.words {
 			words = append(words, make([]uint32, tc.words-len(words))...)
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/calls.go",
 			entry:  tc.entry,
 			fn:     tc.fn,
 			inputs: []any{testenv.XDPPacketWords(words...)},
 		})
 	}
-	runParityTable(t, cases)
+	runCases(t, cases)
 }
 
-func TestKernel_ABI_MultipleResults(t *testing.T) {
+func TestABIMultipleResults(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMultipleReturns)
 	t.Parallel()
 	deferOutState := func() *parityState {
@@ -996,7 +1009,7 @@ func TestKernel_ABI_MultipleResults(t *testing.T) {
 			bind:  map[string]any{"DeferOut": &fixtures.DeferOut},
 		}
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/calls.go",
 			entry:  "MultiResultScalarForward",
@@ -1033,7 +1046,7 @@ func TestKernel_ABI_MultipleResults(t *testing.T) {
 	})
 }
 
-func TestKernel_Integers_DivisionAndRemainder(t *testing.T) {
+func TestIntegersDivisionAndRemainder(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
 	entries := []struct {
@@ -1063,7 +1076,7 @@ func TestKernel_Integers_DivisionAndRemainder(t *testing.T) {
 		},
 	}
 	rng := rand.New(rand.NewPCG(0x6469766d6f64, 0x32303236))
-	cases := make([]parityCase, 0, len(entries))
+	cases := make([]testCase, 0, len(entries))
 	for _, item := range entries {
 		inputs := make([]any, 0, len(item.cases)+32)
 		for _, pair := range item.cases {
@@ -1078,17 +1091,17 @@ func TestKernel_Integers_DivisionAndRemainder(t *testing.T) {
 			binary.LittleEndian.PutUint32(input[4:], rng.Uint32())
 			inputs = append(inputs, testenv.NetworkTestRunPacket(input))
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  item.entry,
 			fn:     item.fn,
 			inputs: inputs,
 		})
 	}
-	runParityTable(t, cases)
+	runCases(t, cases)
 }
 
-func TestKernel_Integers_UnaryAndBitClear(t *testing.T) {
+func TestIntegersUnaryAndBitClear(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
 	tests := []struct {
@@ -1113,7 +1126,7 @@ func TestKernel_Integers_UnaryAndBitClear(t *testing.T) {
 		},
 	}
 	rng := rand.New(rand.NewPCG(0x756e617279, 0x626974636c72))
-	cases := make([]parityCase, 0, len(tests))
+	cases := make([]testCase, 0, len(tests))
 	for _, tc := range tests {
 		inputs := make([]any, 0, len(tc.cases)+16)
 		for _, vec := range tc.cases {
@@ -1131,17 +1144,17 @@ func TestKernel_Integers_UnaryAndBitClear(t *testing.T) {
 			}
 			inputs = append(inputs, testenv.NetworkTestRunPacket(packet))
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  tc.entry,
 			fn:     tc.fn,
 			inputs: inputs,
 		})
 	}
-	runParityTable(t, cases)
+	runCases(t, cases)
 }
 
-func TestKernel_Integers_BitwiseAndShortCircuit(t *testing.T) {
+func TestIntegersBitwiseAndShortCircuit(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
 	entries := []struct {
@@ -1156,7 +1169,7 @@ func TestKernel_Integers_BitwiseAndShortCircuit(t *testing.T) {
 		{entry: "SignedShift", fn: fixtures.SignedShift, cases: [][]uint32{{0, 0x80000000, 1}, {0, 0x80000000, 32}, {0, 0x7fffffff, 31}}},
 	}
 	rng := rand.New(rand.NewPCG(0x7368696674, 0x626974776973))
-	cases := make([]parityCase, 0, len(entries))
+	cases := make([]testCase, 0, len(entries))
 	for _, item := range entries {
 		inputs := make([]any, 0, len(item.cases)+32)
 		for _, words := range item.cases {
@@ -1167,20 +1180,20 @@ func TestKernel_Integers_BitwiseAndShortCircuit(t *testing.T) {
 				inputs = append(inputs, testenv.XDPPacketWords(0, rng.Uint32(), rng.Uint32()%65))
 			}
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  item.entry,
 			fn:     item.fn,
 			inputs: inputs,
 		})
 	}
-	runParityTable(t, cases)
+	runCases(t, cases)
 }
 
-func TestKernel_Lowering_ScalarBoundariesAndPhi(t *testing.T) {
+func TestLoweringScalarBoundariesAndPhi(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/numeric.go",
 			entry:  "ScalarBoundaries",
@@ -1206,18 +1219,18 @@ func TestKernel_Lowering_ScalarBoundariesAndPhi(t *testing.T) {
 	})
 }
 
-func TestKernel_Lowering_StaticConstants(t *testing.T) {
+func TestLoweringStaticConstants(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
 	pkt := testenv.NetworkTestRunPacket([]byte{0xa5})
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/slices.go", entry: "StaticStringLength", fn: fixtures.StaticStringLength, inputs: []any{pkt}},
 		{source: "testdata/slices.go", entry: "StaticStringComparison", fn: fixtures.StaticStringComparison, inputs: []any{pkt}},
 		{source: "testdata/memory.go", entry: "StaticUnsafeLayout", fn: fixtures.StaticUnsafeLayout, inputs: []any{pkt}},
 	})
 }
 
-func TestKernel_Float_Comparison(t *testing.T) {
+func TestFloatComparison(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFloat)
 	t.Parallel()
 	if testing.Short() {
@@ -1269,7 +1282,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 	binary.NativeEndian.PutUint32(aggPkt[16:20], 0x7fc00001)
 	binary.NativeEndian.PutUint64(aggPkt[24:32], 0x8000000000000000)
 
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/numeric.go", entry: "Float32Equal", fn: fixtures.Float32Equal, inputs: f32Inputs},
 		{source: "testdata/numeric.go", entry: "Float32NotEqual", fn: fixtures.Float32NotEqual, inputs: f32Inputs},
 		{source: "testdata/numeric.go", entry: "Float32Less", fn: fixtures.Float32Less, inputs: f32Inputs},
@@ -1289,7 +1302,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 	})
 }
 
-func TestKernel_Float_Negation(t *testing.T) {
+func TestFloatNegation(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFloat)
 	t.Parallel()
 	if testing.Short() {
@@ -1319,7 +1332,7 @@ func TestKernel_Float_Negation(t *testing.T) {
 		binary.NativeEndian.PutUint64(pkt[8:16], input)
 		f64Inputs = append(f64Inputs, testenv.NetworkTestRunPacket(pkt))
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/numeric.go",
 			entry:  "Float32Negate",
@@ -1337,7 +1350,7 @@ func TestKernel_Float_Negation(t *testing.T) {
 	})
 }
 
-func TestKernel_Float_MinMax(t *testing.T) {
+func TestFloatMinMax(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFloat)
 	t.Parallel()
 	if testing.Short() {
@@ -1379,7 +1392,7 @@ func TestKernel_Float_MinMax(t *testing.T) {
 		binary.NativeEndian.PutUint64(pkt[16:24], p[1])
 		f64Inputs = append(f64Inputs, testenv.NetworkTestRunPacket(pkt))
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/numeric.go", entry: "Float32Min", fn: fixtures.Float32Min, inputs: f32Inputs, floats: []floatSpan{{offset: 0, count: 1, bits: 32}}},
 		{source: "testdata/numeric.go", entry: "Float32Max", fn: fixtures.Float32Max, inputs: f32Inputs, floats: []floatSpan{{offset: 0, count: 1, bits: 32}}},
 		{source: "testdata/numeric.go", entry: "Float64Min", fn: fixtures.Float64Min, inputs: f64Inputs, floats: []floatSpan{{offset: 0, count: 1, bits: 64}}},
@@ -1387,7 +1400,7 @@ func TestKernel_Float_MinMax(t *testing.T) {
 	})
 }
 
-func TestKernel_Float_Arithmetic(t *testing.T) {
+func TestFloatArithmetic(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFloat)
 	t.Parallel()
 	if testing.Short() {
@@ -1404,7 +1417,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 		{"Float32Divide", fixtures.Float32Divide},
 	}
 	f32Inputs := internal.Float32ArithmeticInputs()
-	cases := make([]parityCase, 0, 8)
+	cases := make([]testCase, 0, 8)
 	for _, item := range f32Entries {
 		inputs := make([]any, 0, len(f32Inputs)+32)
 		for _, in := range f32Inputs {
@@ -1419,7 +1432,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 			binary.NativeEndian.PutUint32(pkt[8:12], rng.Uint32())
 			inputs = append(inputs, testenv.NetworkTestRunPacket(pkt))
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  item.entry,
 			fn:     item.fn,
@@ -1451,7 +1464,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 			binary.NativeEndian.PutUint64(pkt[16:24], rng.Uint64())
 			inputs = append(inputs, testenv.NetworkTestRunPacket(pkt))
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  item.entry,
 			fn:     item.fn,
@@ -1459,10 +1472,10 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 			floats: []floatSpan{{offset: 0, count: 1, bits: 64}},
 		})
 	}
-	runParityTable(t, cases)
+	runCases(t, cases)
 }
 
-func TestKernel_Complex_Arithmetic(t *testing.T) {
+func TestComplexArithmetic(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectComplex)
 	t.Parallel()
 	if testing.Short() {
@@ -1479,7 +1492,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 		{"Complex64Multiply", fixtures.Complex64Multiply, 1},
 		{"Complex64Divide", fixtures.Complex64Divide, 0},
 	}
-	cases := make([]parityCase, 0, 8)
+	cases := make([]testCase, 0, 8)
 	for _, item := range c64Entries {
 		inVecs := internal.Complex64Inputs(item.entry == "Complex64Divide")
 		inputs := make([]any, 0, len(inVecs)+16)
@@ -1499,7 +1512,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 			binary.NativeEndian.PutUint32(pkt[20:24], rng.Uint32())
 			inputs = append(inputs, testenv.NetworkTestRunPacket(pkt))
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  item.entry,
 			fn:     item.fn,
@@ -1536,7 +1549,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 			binary.NativeEndian.PutUint64(pkt[32:40], rng.Uint64())
 			inputs = append(inputs, testenv.NetworkTestRunPacket(pkt))
 		}
-		cases = append(cases, parityCase{
+		cases = append(cases, testCase{
 			source: "testdata/numeric.go",
 			entry:  item.entry,
 			fn:     item.fn,
@@ -1544,10 +1557,10 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 			floats: []floatSpan{{offset: 0, count: 2, bits: 64, maxULP: item.maxULP}},
 		})
 	}
-	runParityTable(t, cases)
+	runCases(t, cases)
 }
 
-func TestKernel_Complex_WidthConversions(t *testing.T) {
+func TestComplexWidthConversions(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectComplex)
 	t.Parallel()
 	if testing.Short() {
@@ -1588,7 +1601,7 @@ func TestKernel_Complex_WidthConversions(t *testing.T) {
 		binary.NativeEndian.PutUint64(pkt[24:32], in[1])
 		c128Inputs = append(c128Inputs, testenv.NetworkTestRunPacket(pkt))
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/numeric.go",
 			entry:  "Complex64To128",
@@ -1606,10 +1619,10 @@ func TestKernel_Complex_WidthConversions(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_MethodExpressions(t *testing.T) {
+func TestCallsMethodExpressions(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectCalls)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/calls.go",
 			entry:  "MethodExpressionValueReceiver",
@@ -1634,10 +1647,10 @@ func TestKernel_Calls_MethodExpressions(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_FunctionValueDispatch(t *testing.T) {
+func TestCallsFunctionValueDispatch(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectCalls)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/calls.go",
 			entry:  "IndirectFunctionStaticValue",
@@ -1656,10 +1669,10 @@ func TestKernel_Calls_FunctionValueDispatch(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_MethodValues(t *testing.T) {
+func TestCallsMethodValues(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectCalls)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/calls.go",
 			entry:  "MethodValueSavedValueReceiver",
@@ -1675,11 +1688,11 @@ func TestKernel_Calls_MethodValues(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_ClosureCapture(t *testing.T) {
+func TestCallsClosureCapture(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectCalls)
 	t.Parallel()
 	pkt5 := testenv.NetworkTestRunPacket([]byte{5})
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/calls.go", entry: "ClosureCapture", fn: fixtures.ClosureCapture, inputs: []any{pkt5}},
 		{source: "testdata/calls.go", entry: "ClosureCaptureAfterMutation", fn: fixtures.ClosureCaptureAfterMutation, inputs: []any{pkt5}},
 		{source: "testdata/calls.go", entry: "ClosurePassedToFunctionParameter", fn: fixtures.ClosurePassedToFunctionParameter, inputs: []any{pkt5}},
@@ -1699,7 +1712,7 @@ func TestKernel_Calls_ClosureCapture(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_InterfaceDispatch(t *testing.T) {
+func TestCallsInterfaceDispatch(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectInterface)
 	t.Parallel()
 	inputs := []any{
@@ -1708,7 +1721,7 @@ func TestKernel_Calls_InterfaceDispatch(t *testing.T) {
 		testenv.NetworkTestRunPacket([]byte{127, 127}),
 		testenv.NetworkTestRunPacket([]byte{255, 255}),
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/calls.go", entry: "StaticInterfaceCall", fn: fixtures.StaticInterfaceCall, inputs: inputs},
 		{source: "testdata/calls.go", entry: "StaticInterfaceCallAfterMutation", fn: fixtures.StaticInterfaceCallAfterMutation, inputs: inputs},
 		{source: "testdata/calls.go", entry: "StaticInterfacePhiCall", fn: fixtures.StaticInterfacePhiCall, inputs: inputs},
@@ -1717,10 +1730,10 @@ func TestKernel_Calls_InterfaceDispatch(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_TypeAssertionsAndSwitches(t *testing.T) {
+func TestCallsTypeAssertionsAndSwitches(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectInterface)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/calls.go",
 			entry:  "TypeAssertKnownSuccess",
@@ -1768,12 +1781,12 @@ func TestKernel_Calls_TypeAssertionsAndSwitches(t *testing.T) {
 	})
 }
 
-func TestKernel_Calls_Variadic(t *testing.T) {
+func TestCallsVariadic(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectVariadic)
 	t.Parallel()
 	w4 := testenv.XDPPacketWords(make([]uint32, 4)...)
 	w6 := testenv.XDPPacketWords(make([]uint32, 6)...)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/calls.go", entry: "VariadicZeroArguments", fn: fixtures.VariadicZeroArguments, inputs: []any{w4}},
 		{source: "testdata/calls.go", entry: "VariadicZeroArgumentsIsNil", fn: fixtures.VariadicZeroArgumentsIsNil, inputs: []any{w4}},
 		{source: "testdata/calls.go", entry: "VariadicPackedArguments", fn: fixtures.VariadicPackedArguments, inputs: []any{w4}},
@@ -1787,19 +1800,19 @@ func TestKernel_Calls_Variadic(t *testing.T) {
 	})
 }
 
-func TestKernel_Generics_Methods(t *testing.T) {
+func TestGenericsMethods(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectGenerics)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/structs.go", entry: "GenericMethod", fn: fixtures.GenericMethod, inputs: []any{testenv.XDPPacketWords(5, 0)}},
 		{source: "testdata/structs.go", entry: "GenericMethodDistinctTypeArgs", fn: fixtures.GenericMethodDistinctTypeArgs, inputs: []any{testenv.XDPPacketWords(5, 6, 0)}},
 	})
 }
 
-func TestKernel_Generics_FunctionAssignment(t *testing.T) {
+func TestGenericsFunctionAssignment(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectGenerics)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/structs.go",
 		entry:  "GenericFunctionAssignment",
 		fn:     fixtures.GenericFunctionAssignment,
@@ -1807,10 +1820,10 @@ func TestKernel_Generics_FunctionAssignment(t *testing.T) {
 	}})
 }
 
-func TestKernel_Generics_Aliases(t *testing.T) {
+func TestGenericsAliases(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectGenerics)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/structs.go",
 		entry:  "GenericAlias",
 		fn:     fixtures.GenericAlias,
@@ -1818,11 +1831,11 @@ func TestKernel_Generics_Aliases(t *testing.T) {
 	}})
 }
 
-func TestKernel_ControlFlow_RangeAndValueSemantics(t *testing.T) {
+func TestControlFlowRangeAndValueSemantics(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectControlFlow)
 	t.Parallel()
 	pkt0 := testenv.NetworkTestRunPacket([]byte{0})
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/control.go", entry: "RangeArray", fn: fixtures.RangeArray, inputs: []any{pkt0}},
 		{source: "testdata/control.go", entry: "RangeArrayValueCopies", fn: fixtures.RangeArrayValueCopies, inputs: []any{testenv.XDPPacketWords(0, 1, 2, 3, 99)}},
 		{source: "testdata/control.go", entry: "RangeArrayIndexOnlyExpressionEvaluatedOnce", fn: fixtures.RangeArrayIndexOnlyExpressionEvaluatedOnce, inputs: []any{pkt0}},
@@ -1933,10 +1946,10 @@ func TestKernel_ControlFlow_RangeAndValueSemantics(t *testing.T) {
 	})
 }
 
-func TestKernel_ControlFlow_LoopsAndBranches(t *testing.T) {
+func TestControlFlowLoopsAndBranches(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectControlFlow)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/control.go",
 			entry:  "LoopControl",
@@ -2025,11 +2038,11 @@ func TestKernel_ControlFlow_LoopsAndBranches(t *testing.T) {
 	})
 }
 
-func TestKernel_Strings_Operations(t *testing.T) {
+func TestStringsOperations(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStrings)
 	t.Parallel()
 	w4 := testenv.XDPPacketWords(make([]uint32, 4)...)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{name: "literal byte length", source: "testdata/slices.go", entry: "StringLiteralLength", fn: fixtures.StringLiteralLength, inputs: []any{w4}},
 		{name: "byte to string copies backing", source: "testdata/slices.go", entry: "StringBytesConversionCopies", fn: fixtures.StringBytesConversionCopies, inputs: []any{w4}},
 		{name: "invalid UTF-8 advances by one byte", source: "testdata/slices.go", entry: "StringRangeInvalidUTF8", fn: fixtures.StringRangeInvalidUTF8, inputs: []any{w4}},
@@ -2062,7 +2075,7 @@ func TestKernel_Strings_Operations(t *testing.T) {
 	})
 }
 
-func TestKernel_Stdlib_BinaryEndian(t *testing.T) {
+func TestStdlibBinaryEndian(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibBinary)
 	t.Parallel()
 	readInputs := make([]any, 0, 6)
@@ -2078,13 +2091,13 @@ func TestKernel_Stdlib_BinaryEndian(t *testing.T) {
 		binary.LittleEndian.PutUint32(pkt[8:], mode)
 		writeInputs = append(writeInputs, pkt)
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/stdlib.go", entry: "StdlibBinaryRead", fn: fixtures.StdlibBinaryRead, inputs: readInputs},
 		{source: "testdata/stdlib.go", entry: "StdlibBinaryWrite", fn: fixtures.StdlibBinaryWrite, inputs: writeInputs},
 	})
 }
 
-func TestKernel_Stdlib_ByteSliceComparison(t *testing.T) {
+func TestStdlibByteSliceComparison(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibBytes)
 	t.Parallel()
 	modePkt := func(mode uint32) []byte {
@@ -2092,7 +2105,7 @@ func TestKernel_Stdlib_ByteSliceComparison(t *testing.T) {
 		binary.LittleEndian.PutUint32(pkt, mode)
 		return pkt
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/stdlib.go",
 			entry:  "StdlibBytesEqual",
@@ -2114,7 +2127,7 @@ func TestKernel_Stdlib_ByteSliceComparison(t *testing.T) {
 	})
 }
 
-func TestKernel_Stdlib_MathBits(t *testing.T) {
+func TestStdlibMathBits(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibMathBits)
 	t.Parallel()
 	rotPkt := func(v uint8, k int32) []byte {
@@ -2123,7 +2136,7 @@ func TestKernel_Stdlib_MathBits(t *testing.T) {
 		binary.LittleEndian.PutUint32(p[4:], uint32(k))
 		return p
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			source: "testdata/stdlib.go",
 			entry:  "StdlibBitsLeadingZeros32",
@@ -2197,7 +2210,7 @@ func TestKernel_Stdlib_MathBits(t *testing.T) {
 	})
 }
 
-func TestKernel_Memory_UnsafeSlices(t *testing.T) {
+func TestMemoryUnsafeSlices(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	u32Pkt := func(v uint32) []byte {
@@ -2205,7 +2218,7 @@ func TestKernel_Memory_UnsafeSlices(t *testing.T) {
 		binary.LittleEndian.PutUint32(pkt, v)
 		return pkt
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/memory.go", entry: "UnsafeSliceDataOffset", fn: fixtures.UnsafeSliceDataOffset, inputs: []any{u32Pkt(9)}},
 		{source: "testdata/memory.go", entry: "UnsafeSliceDataZeroLengthWithCapacity", fn: fixtures.UnsafeSliceDataZeroLengthWithCapacity, inputs: []any{u32Pkt(0)}},
 		{source: "testdata/memory.go", entry: "UnsafeSliceDataMakeZeroLengthWithCapacity", fn: fixtures.UnsafeSliceDataMakeZeroLengthWithCapacity, inputs: []any{u32Pkt(12)}},
@@ -2218,7 +2231,7 @@ func TestKernel_Memory_UnsafeSlices(t *testing.T) {
 	})
 }
 
-func TestKernel_Builtins_CopyClear(t *testing.T) {
+func TestBuiltinsCopyClear(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	w4 := testenv.XDPPacketWords(make([]uint32, 4)...)
@@ -2241,7 +2254,7 @@ func TestKernel_Builtins_CopyClear(t *testing.T) {
 			}
 		}
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/memory.go", entry: "CopyOverlappingRight", fn: fixtures.CopyOverlappingRight, inputs: []any{w5}},
 		{source: "testdata/memory.go", entry: "CopyOverlappingLeft", fn: fixtures.CopyOverlappingLeft, inputs: []any{w5}},
 		{
@@ -2278,11 +2291,11 @@ func TestKernel_Builtins_CopyClear(t *testing.T) {
 	})
 }
 
-func TestKernel_Builtins_MinMax(t *testing.T) {
+func TestBuiltinsMinMax(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	w4 := testenv.XDPPacketWords(make([]uint32, 4)...)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/memory.go", entry: "MinSignedValues", fn: fixtures.MinSignedValues, inputs: []any{testenv.XDPPacketWords(^uint32(8), 6, ^uint32(1), 0)}},
 		{source: "testdata/memory.go", entry: "MaxSignedValues", fn: fixtures.MaxSignedValues, inputs: []any{testenv.XDPPacketWords(^uint32(9), ^uint32(1), ^uint32(6), 0)}},
 		{source: "testdata/memory.go", entry: "MinUnsignedValues", fn: fixtures.MinUnsignedValues, inputs: []any{testenv.XDPPacketWords(0xffffffff, 0x7fffffff, 0x80000000, 0)}},
@@ -2295,10 +2308,10 @@ func TestKernel_Builtins_MinMax(t *testing.T) {
 	})
 }
 
-func TestKernel_Builtins_New(t *testing.T) {
+func TestBuiltinsNew(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/memory.go", entry: "NewScalarZero", fn: fixtures.NewScalarZero, inputs: []any{testenv.XDPPacketWords()}},
 		{source: "testdata/memory.go", entry: "NewScalarAliasMutation", fn: fixtures.NewScalarAliasMutation, inputs: []any{testenv.XDPPacketWords(0x12345678, 0)}},
 		{source: "testdata/memory.go", entry: "NewAggregateZero", fn: fixtures.NewAggregateZero, inputs: []any{testenv.XDPPacketWords()}},
@@ -2310,11 +2323,11 @@ func TestKernel_Builtins_New(t *testing.T) {
 	})
 }
 
-func TestKernel_Memory_UnsafeAlignof(t *testing.T) {
+func TestMemoryUnsafeAlignof(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	pkt := testenv.NetworkTestRunPacket(make([]byte, 4))
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/memory.go", entry: "StaticAlignofScalar", fn: fixtures.StaticAlignofScalar, inputs: []any{pkt}},
 		{source: "testdata/memory.go", entry: "StaticAlignofArray", fn: fixtures.StaticAlignofArray, inputs: []any{pkt}},
 		{source: "testdata/memory.go", entry: "StaticAlignofStruct", fn: fixtures.StaticAlignofStruct, inputs: []any{pkt}},
@@ -2324,26 +2337,26 @@ func TestKernel_Memory_UnsafeAlignof(t *testing.T) {
 	})
 }
 
-func TestKernel_Structs_PromotedFieldSelectors(t *testing.T) {
+func TestStructsPromotedFieldSelectors(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/structs.go", entry: "PromotedSelectorNestedValue", fn: fixtures.PromotedSelectorNestedValue, inputs: []any{testenv.XDPPacketWords(5, 7, 11, 0)}},
 		{source: "testdata/structs.go", entry: "PromotedSelectorShallowShadow", fn: fixtures.PromotedSelectorShallowShadow, inputs: []any{testenv.XDPPacketWords(11, 29, 0)}},
 	})
 }
 
-func TestKernel_Structs_PromotedFieldKeys(t *testing.T) {
+func TestStructsPromotedFieldKeys(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	pkt := testenv.XDPPacketWords(99, 0)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/structs.go", entry: "PromotedFieldKey", fn: fixtures.PromotedFieldKey, inputs: []any{pkt}},
 		{source: "testdata/structs.go", entry: "PromotedFieldKeyNested", fn: fixtures.PromotedFieldKeyNested, inputs: []any{pkt}},
 	})
 }
 
-func TestKernel_Memory_Slices(t *testing.T) {
+func TestMemorySlices(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	pkt0 := testenv.NetworkTestRunPacket([]byte{0})
@@ -2354,7 +2367,7 @@ func TestKernel_Memory_Slices(t *testing.T) {
 		}
 		return out
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/slices.go", entry: "SliceIndexSubprogramCall", fn: fixtures.SliceIndexSubprogramCall, inputs: []any{pkt0}},
 		{source: "testdata/slices.go", entry: "StaticSlice", fn: fixtures.StaticSlice, inputs: []any{pkt0}},
 		{source: "testdata/slices.go", entry: "SliceLiteralAlias", fn: fixtures.SliceLiteralAlias, inputs: []any{pkt0}},
@@ -2375,7 +2388,7 @@ func TestKernel_Memory_Slices(t *testing.T) {
 	})
 }
 
-func TestKernel_Recursion_Finite(t *testing.T) {
+func TestRecursionFinite(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectRecursion)
 	t.Parallel()
 	factInputs := make([]any, 0, 14)
@@ -2396,7 +2409,7 @@ func TestKernel_Recursion_Finite(t *testing.T) {
 	}
 	boundedMutualInputs = append(boundedMutualInputs, testenv.XDPPacketWords(9, 0xfeedface))
 
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/control.go", entry: "FactorialConstants", fn: fixtures.FactorialConstants, inputs: factInputs},
 		{source: "testdata/control.go", entry: "FactorialBoundedInput", fn: fixtures.FactorialBoundedInput, inputs: boundedFactInputs},
 		{source: "testdata/control.go", entry: "MutualRecursionConstants", fn: fixtures.MutualRecursionConstants, inputs: []any{testenv.XDPPacketWords(0)}},
@@ -2404,20 +2417,20 @@ func TestKernel_Recursion_Finite(t *testing.T) {
 	})
 }
 
-func TestKernel_Unwind_RecoverOutsideDefer(t *testing.T) {
+func TestUnwindRecoverOutsideDefer(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
 	pkt := testenv.XDPPacketWords(0)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/async.go", entry: "RecoverOutsideDefer", fn: fixtures.RecoverOutsideDefer, inputs: []any{pkt}},
 		{source: "testdata/async.go", entry: "RecoverOutsideDeferCommaOk", fn: fixtures.RecoverOutsideDeferCommaOk, inputs: []any{pkt}},
 	})
 }
 
-func TestKernel_Unwind_RecoverExplicitPanic(t *testing.T) {
+func TestUnwindRecoverExplicitPanic(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/async.go",
 		entry:  "RecoverExplicitPanic",
 		fn:     fixtures.RecoverExplicitPanic,
@@ -2425,10 +2438,10 @@ func TestKernel_Unwind_RecoverExplicitPanic(t *testing.T) {
 	}})
 }
 
-func TestKernel_Unwind_RecoverThreeDefers(t *testing.T) {
+func TestUnwindRecoverThreeDefers(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/async.go",
 		entry:  "RecoverExplicitPanicThreeDefers",
 		fn:     fixtures.RecoverExplicitPanicThreeDefers,
@@ -2436,13 +2449,13 @@ func TestKernel_Unwind_RecoverThreeDefers(t *testing.T) {
 	}})
 }
 
-func TestKernel_Unwind_RecoverConditional(t *testing.T) {
+func TestUnwindRecoverConditional(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
 	pkt0 := make([]byte, 8)
 	pkt1 := make([]byte, 8)
 	pkt1[0] = 1
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/async.go",
 		entry:  "RecoverExplicitPanicConditional",
 		fn:     fixtures.RecoverExplicitPanicConditional,
@@ -2453,14 +2466,14 @@ func TestKernel_Unwind_RecoverConditional(t *testing.T) {
 	}})
 }
 
-func TestKernel_Unwind_StaticDefer(t *testing.T) {
+func TestUnwindStaticDefer(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
 	lifoIn := make([]byte, 8)
 	binary.LittleEndian.PutUint32(lifoIn, 0x12345678)
 	onesIn := make([]byte, 8)
 	binary.LittleEndian.PutUint32(onesIn, 0xffffffff)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/async.go", entry: "DeferLIFO", fn: fixtures.DeferLIFO, inputs: []any{testenv.NetworkTestRunPacket(lifoIn)}},
 		{source: "testdata/async.go", entry: "DeferArgumentTiming", fn: fixtures.DeferArgumentTiming, inputs: []any{testenv.NetworkTestRunPacket(make([]byte, 8))}},
 		{source: "testdata/async.go", entry: "DeferInLoop", fn: fixtures.DeferInLoop, inputs: []any{testenv.NetworkTestRunPacket(onesIn)}},
@@ -2468,7 +2481,7 @@ func TestKernel_Unwind_StaticDefer(t *testing.T) {
 	})
 }
 
-func TestKernel_Unwind_ConditionalDefer(t *testing.T) {
+func TestUnwindConditionalDefer(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
 	pkt0 := make([]byte, 8)
@@ -2478,17 +2491,17 @@ func TestKernel_Unwind_ConditionalDefer(t *testing.T) {
 		testenv.NetworkTestRunPacket(pkt0),
 		testenv.NetworkTestRunPacket(pkt1),
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/async.go", entry: "DeferInBranch", fn: fixtures.DeferInBranch, inputs: inputs},
 		{source: "testdata/async.go", entry: "DeferConditionalOrder", fn: fixtures.DeferConditionalOrder, inputs: inputs},
 		{source: "testdata/async.go", entry: "DeferMultipleReturns", fn: fixtures.DeferMultipleReturns, inputs: inputs},
 	})
 }
 
-func TestKernel_Unwind_DeferNamedResultClosures(t *testing.T) {
+func TestUnwindDeferNamedResultClosures(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/async.go",
 		entry:  "DeferNamedResultClosures",
 		fn:     fixtures.DeferNamedResultClosures,
@@ -2496,11 +2509,11 @@ func TestKernel_Unwind_DeferNamedResultClosures(t *testing.T) {
 	}})
 }
 
-func TestKernel_GoMaps_Operations(t *testing.T) {
+func TestGoMapsOperations(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectGoMaps)
 	t.Parallel()
 	w4 := testenv.XDPPacketWords(make([]uint32, 4)...)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/structs.go", entry: "NativeGoMapLookup", fn: fixtures.NativeGoMapLookup, inputs: []any{testenv.XDPPacketWords(11, 22, 0, 0)}},
 		{source: "testdata/structs.go", entry: "NativeGoMapPaddedStructKey", fn: fixtures.NativeGoMapPaddedStructKey, inputs: []any{w4}},
 		{source: "testdata/structs.go", entry: "NativeGoMapPaddedStructKeyRange", fn: fixtures.NativeGoMapPaddedStructKeyRange, inputs: []any{w4}},
@@ -2531,21 +2544,21 @@ func TestKernel_GoMaps_Operations(t *testing.T) {
 	})
 }
 
-func TestKernel_Memory_Effects(t *testing.T) {
+func TestMemoryEffects(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	pkt := testenv.XDPPacketWords()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/memory.go", entry: "CopyThenClearAliasedSlice", fn: fixtures.CopyThenClearAliasedSlice, inputs: []any{pkt}},
 		{source: "testdata/memory.go", entry: "EffectsClearTailEntry", fn: fixtures.EffectsClearTailEntry, inputs: []any{pkt}},
 		{source: "testdata/memory.go", entry: "EffectsAliasSameBackingEntry", fn: fixtures.EffectsAliasSameBackingEntry, inputs: []any{pkt}},
 	})
 }
 
-func TestKernel_Memory_StackEscape(t *testing.T) {
+func TestMemoryStackEscape(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/memory.go",
 		entry:  "EscapeNoEscapeEntry",
 		fn:     fixtures.EscapeNoEscapeEntry,
@@ -2553,11 +2566,11 @@ func TestKernel_Memory_StackEscape(t *testing.T) {
 	}})
 }
 
-func TestKernel_Atomics_Local(t *testing.T) {
+func TestAtomicsLocal(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAtomics)
 	t.Parallel()
 	empty := testenv.XDPPacketWords()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{source: "testdata/async.go", entry: "AtomicLocalStoreLoad", fn: fixtures.AtomicLocalStoreLoad, inputs: []any{empty}},
 		{source: "testdata/async.go", entry: "AtomicLocalAdd", fn: fixtures.AtomicLocalAdd, inputs: []any{testenv.XDPPacketWords(0x89abcdef, 0x01234567, 5, 0)}},
 		{source: "testdata/async.go", entry: "AtomicLocalSwap", fn: fixtures.AtomicLocalSwap, inputs: []any{testenv.XDPPacketWords(0, 23, 91)}},
@@ -2582,6 +2595,7 @@ func testCompileCollection(path, entry string, kind ebpf.ProgramType) (*ebpf.Col
 }
 
 func TestPublicCompileRoundTrip(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectPackages)
 	objects, err := ruraq.Compile(&ruraq.Options{
 		Dir:     "testdata",
 		Entry:   "XDPFilterMarker",
@@ -2613,6 +2627,7 @@ type nativeSpinStats struct {
 }
 
 func TestGoNativeSpinLockCollections(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectChannels)
 	queue := make(chan uint32, 2)
 	queue <- 7
 	select {
@@ -2667,6 +2682,7 @@ func TestGoNativeSpinLockCollections(t *testing.T) {
 }
 
 func TestCompileObjectCiliumRoundTrip(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	object, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 	})
@@ -2718,6 +2734,7 @@ func TestCompileObjectCiliumRoundTrip(t *testing.T) {
 }
 
 func TestCompileObjectTracepointAttachSection(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	const section = "tracepoint/sched/sched_process_exec"
 	object, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
@@ -2737,6 +2754,7 @@ func TestCompileObjectTracepointAttachSection(t *testing.T) {
 }
 
 func TestCompileXDPObjectCiliumRoundTrip(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	object, err := testCompileObject("testdata/network.go", "XDPFilterMarker", ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2752,6 +2770,7 @@ func TestCompileXDPObjectCiliumRoundTrip(t *testing.T) {
 }
 
 func TestCompileObjectBTFMapsRoundTrip(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectMapHash)
 	for _, test := range []struct {
 		name       string
 		file       string
@@ -2805,6 +2824,7 @@ func TestCompileObjectBTFMapsRoundTrip(t *testing.T) {
 }
 
 func TestCompileObjectImplicitMapBTFMatchesExplicitBTF(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectMapHash)
 	const source = "testdata/maps.go"
 	const entry = "ArrayUpdate"
 	options := &internal.Options{License: "GPL"}
@@ -2826,6 +2846,7 @@ func TestCompileObjectImplicitMapBTFMatchesExplicitBTF(t *testing.T) {
 }
 
 func TestCompileObjectPacketResultsDoNotAddMapDependencies(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	for _, test := range []struct {
 		file  string
 		entry string
@@ -2855,6 +2876,7 @@ func TestCompileObjectPacketResultsDoNotAddMapDependencies(t *testing.T) {
 }
 
 func TestCompileObjectBTFMetadata(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	object, err := testCompileObject("testdata/calls.go", "CallABIRegisters", ebpf.TracePoint, &internal.Options{
 		License:   "GPL",
 		EnableBTF: true,
@@ -2893,6 +2915,7 @@ func TestCompileObjectBTFMetadata(t *testing.T) {
 }
 
 func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectCORE)
 	if object, err := testCompileObject("testdata/objects.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 	}); err == nil || object != nil ||
@@ -2993,6 +3016,7 @@ func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
 }
 
 func TestCompileObjectCOREPortabilityMap(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectCORE)
 	object, err := testCompileObject("testdata/objects.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License:    "GPL",
 		EnableCORE: true,
@@ -3032,6 +3056,7 @@ func TestCompileObjectCOREPortabilityMap(t *testing.T) {
 }
 
 func TestCompileKernelFieldProvenance(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectCORE)
 	const source = "testdata/objects.go"
 	options := &internal.Options{License: "GPL", EnableCORE: true}
 	for _, test := range []struct {
@@ -3077,6 +3102,7 @@ func TestCompileKernelFieldProvenance(t *testing.T) {
 }
 
 func TestCompileKernelFieldReferenceBTF(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectCORE)
 	const source, entry = "testdata/objects.go", "CoreTaskBranch"
 	for _, member := range []btf.Member{
 		{Name: "pid", Type: &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed}},
@@ -3108,6 +3134,7 @@ func TestCompileKernelFieldReferenceBTF(t *testing.T) {
 }
 
 func TestCompileNetfilterContextContract(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramNetfilter)
 	const source = "testdata/network.go"
 	options := &internal.Options{License: "GPL", EnableCORE: true}
 	object, err := testCompileObject(source, "NetfilterPacketPolicy", ebpf.Netfilter, options)
@@ -3138,6 +3165,7 @@ func relocationTypes(relocations btf.CORERelocationOffsets) []*btf.CORERelocatio
 }
 
 func TestCompileObjectDeterministic(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectTarget)
 	options := &internal.Options{License: "GPL"}
 	first, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
 	if err != nil {
@@ -3153,6 +3181,7 @@ func TestCompileObjectDeterministic(t *testing.T) {
 }
 
 func TestCompileObjectOptions(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectTarget)
 	tests := []struct {
 		name    string
 		path    string
@@ -3224,6 +3253,7 @@ func marshalForTest(t *testing.T, instructions []asm.Instruction) []byte {
 }
 
 func TestComm(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectStrings)
 	for _, want := range []string{"", "abc", "0123456789abcdef"} {
 		var c [16]byte
 		copy(c[:], want)
@@ -3256,6 +3286,7 @@ func inspect(pkt []byte, seen map[uint16]uint64, drops chan<- dropEvent) bool {
 }
 
 func TestMapsInspect(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectGoMaps)
 	seen := make(map[uint16]uint64, 64)
 	drops := make(chan dropEvent, 1)
 	pkt := make([]byte, 14)
@@ -3274,10 +3305,10 @@ func TestMapsInspect(t *testing.T) {
 	}
 }
 
-func TestKernel_ResolutionDiffAdd32(t *testing.T) {
+func TestResolutionDiffAdd32(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source:      "testdata/stdlib.go",
 		entry:       "StdlibBitsAdd32Parity",
 		fn:          fixtures.StdlibBitsAdd32Parity,
@@ -3292,7 +3323,7 @@ func TestKernel_ResolutionDiffAdd32(t *testing.T) {
 	}})
 }
 
-func TestKernel_ResolutionDiffStrings(t *testing.T) {
+func TestResolutionDiffStrings(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	t.Parallel()
 	makeStrPkt := func(in, prefix string) []byte {
@@ -3303,7 +3334,7 @@ func TestKernel_ResolutionDiffStrings(t *testing.T) {
 		copy(pkt[10:14], prefix)
 		return pkt
 	}
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/stdlib.go",
 		entry:  "StdlibStringVectors",
 		fn:     fixtures.StdlibStringVectors,
@@ -3320,10 +3351,10 @@ func TestKernel_ResolutionDiffStrings(t *testing.T) {
 	}})
 }
 
-func TestKernel_ResolutionDiffEffects(t *testing.T) {
+func TestResolutionDiffEffects(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	t.Parallel()
-	runParityTable(t, []parityCase{{
+	runCases(t, []testCase{{
 		source: "testdata/memory.go",
 		entry:  "EffectsDeferredMutation",
 		fn:     fixtures.EffectsDeferredMutation,
@@ -3367,7 +3398,7 @@ func extractKernelTxtarModule(t *testing.T, archivePath string) string {
 	return filepath.Join(root, "app")
 }
 
-func TestKernel_InteropABI(t *testing.T) {
+func TestInteropABI(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -3710,7 +3741,7 @@ func TestKernel_InteropABI(t *testing.T) {
 	})
 }
 
-func TestKernel_IterNumLoops(t *testing.T) {
+func TestIterNumLoops(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectControlFlow)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -3811,7 +3842,7 @@ func TestKernel_IterNumLoops(t *testing.T) {
 	})
 }
 
-func TestKernel_IterNumHybrid(t *testing.T) {
+func TestIterNumHybrid(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectControlFlow)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -3907,7 +3938,7 @@ func TestKernel_IterNumHybrid(t *testing.T) {
 	})
 }
 
-func TestKernel_PortableHelperBaseline(t *testing.T) {
+func TestPortableHelperBaseline(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectControlFlow)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -3996,7 +4027,7 @@ func TestKernel_PortableHelperBaseline(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFLoopVprintkAndUserRingBuf(t *testing.T) {
+func TestBPFLoopVprintkAndUserRingBuf(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectControlFlow)
 	testenv.RequireKernel(t)
 	hostBTF, err := testenv.KernelBTF()
@@ -4078,7 +4109,7 @@ func TestKernel_BPFLoopVprintkAndUserRingBuf(t *testing.T) {
 	}
 }
 
-func TestKernel_ELF_TracepointAttach(t *testing.T) {
+func TestELFTracepointAttach(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	testenv.RequireKernel(t)
 
@@ -4165,7 +4196,7 @@ func kernelTestCLIObject(t *testing.T) ([]byte, error) {
 	return object, nil
 }
 
-func TestKernel_ELF_XDPSourceParity(t *testing.T) {
+func TestELFXDPSourceParity(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	testenv.RequireKernel(t)
 
@@ -4231,7 +4262,7 @@ func TestKernel_ELF_XDPSourceParity(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_TracepointEvents(t *testing.T) {
+func TestHooksTracepointEvents(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	testenv.RequireKernel(t)
 
@@ -4298,7 +4329,7 @@ func TestKernel_Hooks_TracepointEvents(t *testing.T) {
 	testenv.ReadSingleKernelTraceEvent(t, reader, testenv.KernelTraceEvent{PID: wantPID, Kind: 3, Value: 0x50524f43455353})
 }
 
-func TestKernel_Hooks_WritableRawTracepoint(t *testing.T) {
+func TestHooksWritableRawTracepoint(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	testenv.RequireKernel(t)
 	if err := features.HaveProgramType(ebpf.RawTracepointWritable); err != nil {
@@ -4353,7 +4384,7 @@ func TestKernel_Hooks_WritableRawTracepoint(t *testing.T) {
 	run(0)
 }
 
-func TestKernel_Hooks_RawTracepointSyscallNumber(t *testing.T) {
+func TestHooksRawTracepointSyscallNumber(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	testenv.RequireKernel(t)
 
@@ -4426,7 +4457,7 @@ func TestKernel_Hooks_RawTracepointSyscallNumber(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_RawTracepointSyscallResult(t *testing.T) {
+func TestHooksRawTracepointSyscallResult(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracepoint)
 	testenv.RequireKernel(t)
 	const entry = "TracepointSyscallResult"
@@ -4461,7 +4492,7 @@ func TestKernel_Hooks_RawTracepointSyscallResult(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_TCXNetworkNamespace(t *testing.T) {
+func TestHooksTCXNetworkNamespace(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTC)
 	testenv.RequireKernel(t)
 
@@ -4519,7 +4550,7 @@ func TestKernel_Hooks_TCXNetworkNamespace(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_XDPNetworkNamespace(t *testing.T) {
+func TestHooksXDPNetworkNamespace(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	testenv.RequireKernel(t)
 
@@ -4534,7 +4565,7 @@ func TestKernel_Hooks_XDPNetworkNamespace(t *testing.T) {
 	testKernelXDPFrames(t, "lo", "lo", link.XDPGenericMode)
 }
 
-func TestKernel_Hooks_XDPDriverMode(t *testing.T) {
+func TestHooksXDPDriverMode(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	testenv.RequireKernel(t)
 	enterKernelTestNetNS(t)
@@ -4654,10 +4685,10 @@ func testKernelXDPFrames(t *testing.T, sendingDevice, receivingDevice string, mo
 	requireFrame("after XDP detach", dropped)
 }
 
-func TestKernel_Packets_XDPFilter(t *testing.T) {
+func TestPacketsXDPFilter(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	truncated, packet := internal.XDPFilterPackets()
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			name:    "XDPFilterMarker",
 			subject: testenv.SubjectProgramXDP,
@@ -4669,9 +4700,9 @@ func TestKernel_Packets_XDPFilter(t *testing.T) {
 	})
 }
 
-func TestKernel_Packets_TCPolicyAndRewrite(t *testing.T) {
+func TestPacketsTCPolicyAndRewrite(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTC)
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			name:    "TCPolicy",
 			subject: testenv.SubjectProgramTC,
@@ -4711,7 +4742,7 @@ func TestKernel_Packets_TCPolicyAndRewrite(t *testing.T) {
 	})
 }
 
-func TestKernel_Packets_SchedulerAction(t *testing.T) {
+func TestPacketsSchedulerAction(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTC)
 	testenv.RequireKernel(t)
 	program, err := kernelTestProgram(t, "internal/testdata/network.go", "TCPolicy", ebpf.SchedACT, ebpf.ProgramOptions{})
@@ -4780,9 +4811,9 @@ func TestKernel_Packets_SchedulerAction(t *testing.T) {
 	})
 }
 
-func TestKernel_Packets_SocketFilter(t *testing.T) {
+func TestPacketsSocketFilter(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramSocket)
-	runKernelTable(t, []kernelCase{
+	runCases(t, []testCase{
 		{
 			name:    "SocketTrim",
 			subject: testenv.SubjectProgramSocket,
@@ -4821,7 +4852,7 @@ func TestKernel_Packets_SocketFilter(t *testing.T) {
 	})
 }
 
-func TestKernel_Packets_CgroupEgress(t *testing.T) {
+func TestPacketsCgroupEgress(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramCgroup)
 	testenv.RequireKernel(t)
 	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "CgroupPacketPolicy", ebpf.CGroupSKB,
@@ -4910,7 +4941,7 @@ func enterKernelTestCgroup(t *testing.T) string {
 	return leaf
 }
 
-func TestKernel_Hooks_CgroupDevice(t *testing.T) {
+func TestHooksCgroupDevice(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramCgroup)
 	testenv.RequireKernel(t)
 	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "CgroupDevicePolicy", ebpf.CGroupDevice,
@@ -4947,7 +4978,7 @@ func TestKernel_Hooks_CgroupDevice(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_CgroupSysctl(t *testing.T) {
+func TestHooksCgroupSysctl(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramCgroup)
 	testenv.RequireKernel(t)
 	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "CgroupSysctlPolicy", ebpf.CGroupSysctl,
@@ -4977,127 +5008,142 @@ func TestKernel_Hooks_CgroupSysctl(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_CgroupSocket(t *testing.T) {
+func TestHooksCgroupSocket(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramCgroup)
-	testenv.RequireKernel(t)
-	const entry = "CgroupSocketPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.CGroupSock,
-		&internal.Options{License: "GPL", Section: "cgroup/sock_create"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf := enterKernelTestCgroup(t)
-	hook, err := link.AttachCgroup(link.CgroupOptions{
-		Path: leaf, Attach: ebpf.AttachCGroupInetSockCreate, Program: collection.Programs[entry],
+	runCases(t, []testCase{
+		{
+			name:    "CgroupSocketPolicy",
+			subject: testenv.SubjectProgramCgroup,
+			source:  "testdata/network.go",
+			entry:   "CgroupSocketPolicy",
+			kind:    ebpf.CGroupSock,
+			section: "cgroup/sock_create",
+			verify: func(t *testing.T, collection *ebpf.Collection, _ []byte) {
+				leaf := enterKernelTestCgroup(t)
+				hook, err := link.AttachCgroup(link.CgroupOptions{
+					Path: leaf, Attach: ebpf.AttachCGroupInetSockCreate, Program: collection.Programs["CgroupSocketPolicy"],
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer hook.Close()
+				stream, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+				if err != nil {
+					t.Fatalf("create permitted stream socket: %v", err)
+				}
+				defer unix.Close(stream)
+				datagram, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+				if err == nil {
+					unix.Close(datagram)
+				}
+				if !errors.Is(err, unix.EPERM) {
+					t.Fatalf("create denied datagram socket = %v, want EPERM", err)
+				}
+			},
+		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hook.Close()
-	stream, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatalf("create permitted stream socket: %v", err)
-	}
-	defer unix.Close(stream)
-	datagram, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err == nil {
-		unix.Close(datagram)
-	}
-	if !errors.Is(err, unix.EPERM) {
-		t.Fatalf("create denied datagram socket = %v, want EPERM", err)
-	}
 }
 
-func TestKernel_Hooks_CgroupConnect(t *testing.T) {
+func TestHooksCgroupConnect(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramCgroup)
-	testenv.RequireKernel(t)
-	const entry = "CgroupConnectPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.CGroupSockAddr,
-		&internal.Options{License: "GPL", Section: "cgroup/connect4"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	servers := make([]*net.UDPConn, 2)
-	for index := range servers {
-		server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer server.Close()
-		servers[index] = server
-	}
-	port := uint32(servers[0].LocalAddr().(*net.UDPAddr).Port)
-	if err := collection.Maps["DeniedPort"].Put(uint32(0), port); err != nil {
-		t.Fatal(err)
-	}
-	leaf := enterKernelTestCgroup(t)
-	hook, err := link.AttachCgroup(link.CgroupOptions{
-		Path: leaf, Attach: ebpf.AttachCGroupInet4Connect, Program: collection.Programs[entry],
+	runCases(t, []testCase{
+		{
+			name:    "CgroupConnectPolicy",
+			subject: testenv.SubjectProgramCgroup,
+			source:  "testdata/network.go",
+			entry:   "CgroupConnectPolicy",
+			kind:    ebpf.CGroupSockAddr,
+			section: "cgroup/connect4",
+			verify: func(t *testing.T, collection *ebpf.Collection, _ []byte) {
+				servers := make([]*net.UDPConn, 2)
+				for index := range servers {
+					server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer server.Close()
+					servers[index] = server
+				}
+				port := uint32(servers[0].LocalAddr().(*net.UDPAddr).Port)
+				if err := collection.Maps["DeniedPort"].Put(uint32(0), port); err != nil {
+					t.Fatal(err)
+				}
+				leaf := enterKernelTestCgroup(t)
+				hook, err := link.AttachCgroup(link.CgroupOptions{
+					Path: leaf, Attach: ebpf.AttachCGroupInet4Connect, Program: collection.Programs["CgroupConnectPolicy"],
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer hook.Close()
+				blocked, err := net.DialUDP("udp4", nil, servers[0].LocalAddr().(*net.UDPAddr))
+				if blocked != nil {
+					blocked.Close()
+				}
+				if !errors.Is(err, unix.EPERM) {
+					t.Fatalf("connect to denied UDP port = %v, want EPERM", err)
+				}
+				allowed, err := net.DialUDP("udp4", nil, servers[1].LocalAddr().(*net.UDPAddr))
+				if err != nil {
+					t.Fatalf("connect to permitted UDP port: %v", err)
+				}
+				defer allowed.Close()
+				const payload = "connected"
+				if _, err := allowed.Write([]byte(payload)); err != nil {
+					t.Fatal(err)
+				}
+				if err := servers[1].SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				var buffer [16]byte
+				n, _, err := servers[1].ReadFromUDP(buffer[:])
+				if err != nil || string(buffer[:n]) != payload {
+					t.Fatalf("read on permitted UDP socket = %q (%v), want %q", buffer[:n], err, payload)
+				}
+			},
+		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hook.Close()
-	blocked, err := net.DialUDP("udp4", nil, servers[0].LocalAddr().(*net.UDPAddr))
-	if blocked != nil {
-		blocked.Close()
-	}
-	if !errors.Is(err, unix.EPERM) {
-		t.Fatalf("connect to denied UDP port = %v, want EPERM", err)
-	}
-	allowed, err := net.DialUDP("udp4", nil, servers[1].LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatalf("connect to permitted UDP port: %v", err)
-	}
-	defer allowed.Close()
-	const payload = "connected"
-	if _, err := allowed.Write([]byte(payload)); err != nil {
-		t.Fatal(err)
-	}
-	if err := servers[1].SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	var buffer [16]byte
-	n, _, err := servers[1].ReadFromUDP(buffer[:])
-	if err != nil || string(buffer[:n]) != payload {
-		t.Fatalf("read on permitted UDP socket = %q (%v), want %q", buffer[:n], err, payload)
-	}
 }
 
-func TestKernel_Hooks_CgroupSocketOption(t *testing.T) {
+func TestHooksCgroupSocketOption(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramCgroup)
-	testenv.RequireKernel(t)
-	const entry = "CgroupSocketOptionPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.CGroupSockopt,
-		&internal.Options{License: "GPL", Section: "cgroup/setsockopt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf := enterKernelTestCgroup(t)
-	hook, err := link.AttachCgroup(link.CgroupOptions{
-		Path: leaf, Attach: ebpf.AttachCGroupSetsockopt, Program: collection.Programs[entry],
+	runCases(t, []testCase{
+		{
+			name:    "CgroupSocketOptionPolicy",
+			subject: testenv.SubjectProgramCgroup,
+			source:  "testdata/network.go",
+			entry:   "CgroupSocketOptionPolicy",
+			kind:    ebpf.CGroupSockopt,
+			section: "cgroup/setsockopt",
+			verify: func(t *testing.T, collection *ebpf.Collection, _ []byte) {
+				leaf := enterKernelTestCgroup(t)
+				hook, err := link.AttachCgroup(link.CgroupOptions{
+					Path: leaf, Attach: ebpf.AttachCGroupSetsockopt, Program: collection.Programs["CgroupSocketOptionPolicy"],
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer hook.Close()
+				socket, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(socket)
+				if err := unix.SetsockoptInt(socket, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); !errors.Is(err, unix.EPERM) {
+					t.Fatalf("denied socket option = %v, want EPERM", err)
+				}
+				if err := unix.SetsockoptInt(socket, unix.SOL_SOCKET, unix.SO_BROADCAST, 1); err != nil {
+					t.Fatalf("set allowed socket option: %v", err)
+				}
+				if value, err := unix.GetsockoptInt(socket, unix.SOL_SOCKET, unix.SO_BROADCAST); err != nil || value != 1 {
+					t.Fatalf("allowed socket option = %d (%v), want 1", value, err)
+				}
+			},
+		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hook.Close()
-	socket, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(socket)
-	if err := unix.SetsockoptInt(socket, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); !errors.Is(err, unix.EPERM) {
-		t.Fatalf("denied socket option = %v, want EPERM", err)
-	}
-	if err := unix.SetsockoptInt(socket, unix.SOL_SOCKET, unix.SO_BROADCAST, 1); err != nil {
-		t.Fatalf("set allowed socket option: %v", err)
-	}
-	if value, err := unix.GetsockoptInt(socket, unix.SOL_SOCKET, unix.SO_BROADCAST); err != nil || value != 1 {
-		t.Fatalf("allowed socket option = %d (%v), want 1", value, err)
-	}
 }
 
-func TestKernel_Hooks_SockOpsTCP(t *testing.T) {
+func TestHooksSockOpsTCP(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramSocket)
 	testenv.RequireKernel(t)
 	const entry = "ObserveTCPConnect"
@@ -5165,7 +5211,7 @@ func enterKernelTestNetNS(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_NetfilterPacket(t *testing.T) {
+func TestHooksNetfilterPacket(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramNetfilter)
 	testenv.RequireKernel(t)
 	if err := features.HaveProgramType(ebpf.Netfilter); errors.Is(err, ebpf.ErrNotSupported) {
@@ -5218,7 +5264,7 @@ func TestKernel_Hooks_NetfilterPacket(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_SocketLookup(t *testing.T) {
+func TestHooksSocketLookup(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramSocket)
 	testenv.RequireKernel(t)
 	const entry = "DenySocketLookup"
@@ -5276,7 +5322,7 @@ func TestKernel_Hooks_SocketLookup(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_ReusePort(t *testing.T) {
+func TestHooksReusePort(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramSocket)
 	testenv.RequireKernel(t)
 	const entry = "ReusePortPolicy"
@@ -5326,7 +5372,7 @@ func TestKernel_Hooks_ReusePort(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_SocketMapPolicies(t *testing.T) {
+func TestHooksSocketMapPolicies(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramSocket)
 	testenv.RequireKernel(t)
 	for _, direction := range []string{"receive stream", "send message"} {
@@ -5425,7 +5471,7 @@ func TestKernel_Hooks_SocketMapPolicies(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_FlowDissector(t *testing.T) {
+func TestHooksFlowDissector(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramSocket)
 	testenv.RequireKernel(t)
 	const entry = "SelectFlowDissector"
@@ -5475,7 +5521,7 @@ func TestKernel_Hooks_FlowDissector(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_LIRCMode2(t *testing.T) {
+func TestHooksLIRCMode2(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramLIRC)
 	testenv.RequireKernel(t)
 	if err := features.HaveProgramType(ebpf.LircMode2); errors.Is(err, ebpf.ErrNotSupported) {
@@ -5560,7 +5606,7 @@ func TestKernel_Hooks_LIRCMode2(t *testing.T) {
 	}
 }
 
-func TestKernel_Hooks_ReplaceScalarFunction(t *testing.T) {
+func TestHooksReplaceScalarFunction(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracing)
 	testenv.RequireKernel(t)
 	const symbol = "packet_verdict"
@@ -5641,7 +5687,7 @@ func TestKernel_Hooks_ReplaceScalarFunction(t *testing.T) {
 	expect(testenv.XDPDrop)
 }
 
-func TestKernel_Hooks_BTFTrampolines(t *testing.T) {
+func TestHooksBTFTrampolines(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracing)
 	testenv.RequireKernel(t)
 	reference, err := btf.LoadKernelSpec()
@@ -5695,7 +5741,7 @@ func TestKernel_Hooks_BTFTrampolines(t *testing.T) {
 	}
 }
 
-func TestKernel_Calls_TCTailCalls(t *testing.T) {
+func TestCallsTCTailCalls(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectCalls)
 	testenv.RequireKernel(t)
 
@@ -5736,7 +5782,7 @@ func TestKernel_Calls_TCTailCalls(t *testing.T) {
 	}
 }
 
-func TestKernel_Verifier_TCContextBounds(t *testing.T) {
+func TestVerifierTCContextBounds(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectBounds)
 	testenv.RequireKernel(t)
 
@@ -5792,7 +5838,7 @@ func ipv4Checksum(header []byte) uint16 {
 	return ^uint16(sum)
 }
 
-func TestKernel_Packets_LightweightRoutes(t *testing.T) {
+func TestPacketsLightweightRoutes(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramLWT)
 	testenv.RequireKernel(t)
 	for _, test := range []struct {
@@ -6039,7 +6085,7 @@ func lwtSegmentDatagram(port int, payload string) []byte {
 	return packet
 }
 
-func TestKernel_Hooks_ExplicitContractsAndDirectives(t *testing.T) {
+func TestHooksExplicitContractsAndDirectives(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracing)
 	testenv.RequireKernel(t)
 	kernelBTF, err := btf.LoadKernelSpec()
@@ -6255,7 +6301,7 @@ const bpfResUnlockKfunc = check.BPFResUnlockKfunc
 
 const bpfResSpinLockTypeName = check.BPFResSpinLockTypeName
 
-func TestKernel_ABI_PerfEventSamplePeriod(t *testing.T) {
+func TestABIPerfEventSamplePeriod(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramPerfEvent)
 	testenv.RequireKernel(t)
 	runtime.LockOSThread()
@@ -6320,7 +6366,7 @@ func TestKernel_ABI_PerfEventSamplePeriod(t *testing.T) {
 	}
 }
 
-func TestKernel_ABI_KprobeInstructionPointer(t *testing.T) {
+func TestABIKprobeInstructionPointer(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramKprobe)
 	testenv.RequireKernel(t)
 	if runtime.GOARCH != "amd64" {
@@ -6388,7 +6434,7 @@ func TestKernel_ABI_KprobeInstructionPointer(t *testing.T) {
 	}
 }
 
-func TestKernel_ABI_LSMMmapAddr(t *testing.T) {
+func TestABILSMMmapAddr(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramLSM)
 	testenv.RequireKernel(t)
 	reference, err := testenv.KernelBTF()
@@ -6487,7 +6533,7 @@ func TestKernel_ABI_LSMMmapAddr(t *testing.T) {
 	}
 }
 
-func TestKernel_ABI_CallRegisters(t *testing.T) {
+func TestABICallRegisters(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	testenv.RequireKernel(t)
 	collection, err := kernelTestCollection(t, "internal/testdata/calls.go", "CallABIRegisters", ebpf.TracePoint)
@@ -6543,10 +6589,10 @@ const (
 	workqueueCallbackLimit = 5 * time.Second
 )
 
-// TestKernel_Async_WorkqueueCallbacks verifies that three separately initialized
+// TestAsyncWorkqueueCallbacks verifies that three separately initialized
 // BPF work items execute their callback and publish their own input exactly
 // once. The matrix kernels before workqueue support skip this case.
-func TestKernel_Async_WorkqueueCallbacks(t *testing.T) {
+func TestAsyncWorkqueueCallbacks(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6633,7 +6679,7 @@ type asyncKernelCase struct {
 	wantCalls  map[uint32]uint32
 }
 
-func TestKernel_Async_WorkqueueLaunches(t *testing.T) {
+func TestAsyncWorkqueueLaunches(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6726,7 +6772,7 @@ func TestKernel_Async_WorkqueueLaunches(t *testing.T) {
 	}
 }
 
-func TestKernel_Async_Timers(t *testing.T) {
+func TestAsyncTimers(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6762,7 +6808,7 @@ func TestKernel_Async_Timers(t *testing.T) {
 	}
 }
 
-func TestKernel_Async_TimerAdmissionFailure(t *testing.T) {
+func TestAsyncTimerAdmissionFailure(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6840,7 +6886,7 @@ func formatKernelLoadError(err error) string {
 	return fmt.Sprintf("%+v", err)
 }
 
-func TestKernel_Async_WorkqueueTC(t *testing.T) {
+func TestAsyncWorkqueueTC(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6862,7 +6908,7 @@ func TestKernel_Async_WorkqueueTC(t *testing.T) {
 	waitForAsyncWorkItemPoolsIdle(t, collection)
 }
 
-func TestKernel_Async_WorkqueueConcurrentTriggers(t *testing.T) {
+func TestAsyncWorkqueueConcurrentTriggers(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6914,7 +6960,7 @@ func TestKernel_Async_WorkqueueConcurrentTriggers(t *testing.T) {
 	waitForAsyncWorkItemPoolsIdle(t, collection)
 }
 
-func TestKernel_Async_WorkqueueRepeatedScheduling(t *testing.T) {
+func TestAsyncWorkqueueRepeatedScheduling(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6940,7 +6986,7 @@ func TestKernel_Async_WorkqueueRepeatedScheduling(t *testing.T) {
 	}
 }
 
-func TestKernel_Async_WorkqueueELF(t *testing.T) {
+func TestAsyncWorkqueueELF(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -6979,7 +7025,7 @@ func TestKernel_Async_WorkqueueELF(t *testing.T) {
 	closed = true
 }
 
-func TestKernel_Async_WorkqueueOccupiedPool(t *testing.T) {
+func TestAsyncWorkqueueOccupiedPool(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7019,7 +7065,7 @@ func TestKernel_Async_WorkqueueOccupiedPool(t *testing.T) {
 	}
 }
 
-func TestKernel_Async_WorkqueueStartFailure(t *testing.T) {
+func TestAsyncWorkqueueStartFailure(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7051,7 +7097,7 @@ func TestKernel_Async_WorkqueueStartFailure(t *testing.T) {
 	waitForAsyncWorkItemPoolIdle(t, workMap)
 }
 
-func TestKernel_Async_WorkqueuePartialAdmission(t *testing.T) {
+func TestAsyncWorkqueuePartialAdmission(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectAsync)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7440,7 +7486,7 @@ func workqueueCallbackBTF() *btf.Func {
 	}
 }
 
-func TestKernel_BPFMaps_ArrayUpdate(t *testing.T) {
+func TestBPFMapsArrayUpdate(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapArray)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7483,7 +7529,7 @@ func TestKernel_BPFMaps_ArrayUpdate(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_HashLookup(t *testing.T) {
+func TestBPFMapsHashLookup(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapHash)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7518,7 +7564,7 @@ func TestKernel_BPFMaps_HashLookup(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_CollectionIsolation(t *testing.T) {
+func TestBPFMapsCollectionIsolation(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapArray)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7566,7 +7612,7 @@ func TestKernel_BPFMaps_CollectionIsolation(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_RingBuffer(t *testing.T) {
+func TestBPFMapsRingBuffer(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapRingBuffer)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7608,7 +7654,7 @@ func TestKernel_BPFMaps_RingBuffer(t *testing.T) {
 	testenv.ReadSingleKernelTraceEvent(t, reader, testenv.KernelTraceEvent{PID: wantPID, Kind: 1, Value: 42})
 }
 
-func TestKernel_BPFMaps_HashDelete(t *testing.T) {
+func TestBPFMapsHashDelete(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapHash)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7633,7 +7679,7 @@ func TestKernel_BPFMaps_HashDelete(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_AggregateLayout(t *testing.T) {
+func TestBPFMapsAggregateLayout(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapHash)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7647,7 +7693,7 @@ func TestKernel_BPFMaps_AggregateLayout(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_PerCPUAndLRU(t *testing.T) {
+func TestBPFMapsPerCPUAndLRU(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapHash)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7665,7 +7711,7 @@ func TestKernel_BPFMaps_PerCPUAndLRU(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_LPMTrie(t *testing.T) {
+func TestBPFMapsLPMTrie(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapLPMTrie)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7691,7 +7737,7 @@ func TestKernel_BPFMaps_LPMTrie(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_QueueStackBloom(t *testing.T) {
+func TestBPFMapsQueueStackBloom(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapQueueStackBloom)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7716,7 +7762,7 @@ func TestKernel_BPFMaps_QueueStackBloom(t *testing.T) {
 	}
 }
 
-func TestKernel_BPFMaps_RingSend(t *testing.T) {
+func TestBPFMapsRingSend(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMapRingBuffer)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -7736,12 +7782,12 @@ func TestKernel_BPFMaps_RingSend(t *testing.T) {
 	testenv.ReadSingleKernelTraceEvent(t, reader, testenv.KernelTraceEvent{PID: 1, Kind: 9, Value: 42})
 }
 
-func TestKernel_Packets_XDPAdjustHeadTail(t *testing.T) {
+func TestPacketsXDPAdjustHeadTail(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramXDP)
 	t.Parallel()
 	pkt := make([]byte, 64)
 	pkt[4] = 1
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			name:    "XDPAdjustHeadTail",
 			subject: testenv.SubjectProgramXDP,
@@ -8275,7 +8321,7 @@ func readCOREArtifact(t *testing.T) []byte {
 	return object
 }
 
-func TestKernel_BTF_COREPortability(t *testing.T) {
+func TestBTFCOREPortability(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectCORE)
 	testenv.RequireKernel(t)
 
@@ -8353,7 +8399,7 @@ func TestKernel_BTF_COREPortability(t *testing.T) {
 	}
 }
 
-func TestKernel_BTF_StructOpsRegistration(t *testing.T) {
+func TestBTFStructOpsRegistration(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramStructOps)
 	testenv.RequireKernel(t)
 	const module = "bpf_testmod"
@@ -8639,7 +8685,7 @@ func persistentChannelTryReference() []persistentChannelTryResult {
 	return results
 }
 
-func TestKernel_Channels_PersistentTry(t *testing.T) {
+func TestChannelsPersistentTry(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -8790,7 +8836,7 @@ func requireKernelChannelLockSupport(t *testing.T) {
 	}
 }
 
-func TestKernel_Channels_Buffered(t *testing.T) {
+func TestChannelsBuffered(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -9075,7 +9121,7 @@ func TestKernel_Channels_Buffered(t *testing.T) {
 	t.Run("ChannelLockAcquisitionProfile", profileChannelLockAcquisition)
 }
 
-func TestKernel_Channels_LocalBuffered(t *testing.T) {
+func TestChannelsLocalBuffered(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -9255,7 +9301,7 @@ func TestKernel_Channels_LocalBuffered(t *testing.T) {
 	})
 }
 
-func TestKernel_Channels_SharedAcrossPrograms(t *testing.T) {
+func TestChannelsSharedAcrossPrograms(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -9562,7 +9608,7 @@ func TestKernel_Channels_SharedAcrossPrograms(t *testing.T) {
 	}
 }
 
-func TestKernel_Channels_SharedAcrossPackages(t *testing.T) {
+func TestChannelsSharedAcrossPackages(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -9728,7 +9774,7 @@ func TestKernel_Channels_SharedAcrossPackages(t *testing.T) {
 	}
 }
 
-func TestKernel_Channels_SelectLockFailure(t *testing.T) {
+func TestChannelsSelectLockFailure(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -9857,7 +9903,7 @@ func TestKernel_Channels_SelectLockFailure(t *testing.T) {
 	}
 }
 
-func TestKernel_Channels_SendBeforeWorkqueueFailure(t *testing.T) {
+func TestChannelsSendBeforeWorkqueueFailure(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -9897,7 +9943,7 @@ func TestKernel_Channels_SendBeforeWorkqueueFailure(t *testing.T) {
 	}
 }
 
-func TestKernel_Channels_ConcurrentOperations(t *testing.T) {
+func TestChannelsConcurrentOperations(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -10085,7 +10131,7 @@ func TestKernel_Channels_ConcurrentOperations(t *testing.T) {
 	}
 }
 
-func TestKernel_Channels_TCBuffered(t *testing.T) {
+func TestChannelsTCBuffered(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectChannels)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -10195,53 +10241,106 @@ func pinKernelWorkerToCPU(t *testing.T, worker int) func() {
 	}
 }
 
-func TestKernel_Float_Conversions(t *testing.T) {
+func TestFloatConversions(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFloat)
 	t.Parallel()
 	if testing.Short() {
-		testenv.SkipDisabled(t, "skipping kernel integration test in -short mode")
+		testenv.SkipDisabled(t, "skipping float conversion sweep in -short mode")
 	}
-	testenv.RequireKernel(t)
+	intToFloat := map[string]func(*ruraq.XDP) ruraq.Verdict{
+		"Int32ToFloat32":  fixtures.Int32ToFloat32,
+		"Uint32ToFloat32": fixtures.Uint32ToFloat32,
+		"Int64ToFloat32":  fixtures.Int64ToFloat32,
+		"Uint64ToFloat32": fixtures.Uint64ToFloat32,
+		"Int32ToFloat64":  fixtures.Int32ToFloat64,
+		"Uint32ToFloat64": fixtures.Uint32ToFloat64,
+		"Int64ToFloat64":  fixtures.Int64ToFloat64,
+		"Uint64ToFloat64": fixtures.Uint64ToFloat64,
+		"Int8ToFloat32":   fixtures.Int8ToFloat32,
+		"Uint8ToFloat32":  fixtures.Uint8ToFloat32,
+		"Int16ToFloat32":  fixtures.Int16ToFloat32,
+		"Uint16ToFloat32": fixtures.Uint16ToFloat32,
+		"Int8ToFloat64":   fixtures.Int8ToFloat64,
+		"Uint8ToFloat64":  fixtures.Uint8ToFloat64,
+		"Int16ToFloat64":  fixtures.Int16ToFloat64,
+		"Uint16ToFloat64": fixtures.Uint16ToFloat64,
+	}
 	vectors := internal.FloatConversionVectors()
+	cases := make([]testCase, 0, len(internal.FloatNumericConversionEntries))
 	for _, entry := range internal.FloatNumericConversionEntries {
-		entry := entry
-		t.Run(entry, func(t *testing.T) {
-			program, err := kernelTestXDPProgram(t, "internal/testdata/numeric.go", entry)
-			if err != nil {
-				t.Fatalf("load %s: %v", entry, err)
-			}
-			for _, vector := range vectors[entry] {
+		entryVectors := vectors[entry]
+		if fn, ok := intToFloat[entry]; ok {
+			inputs := make([]any, 0, len(entryVectors))
+			for _, vector := range entryVectors {
 				packet := make([]byte, 24)
 				if vector.InputWidth == 4 {
 					binary.NativeEndian.PutUint32(packet[vector.InputOffset:], uint32(vector.Input))
 				} else {
 					binary.NativeEndian.PutUint64(packet[vector.InputOffset:], vector.Input)
 				}
-				action, output, err := testenv.ProgramTest(t, program, testenv.NetworkTestRunPacket(packet))
-				if err != nil {
-					t.Fatalf("run %s for %s (%#x): %v", entry, vector.Name, vector.Input, err)
-				}
-				if action != testenv.XDPPass || len(output) != len(packet) {
-					t.Fatalf("%s/%s action/length = (%d, %d), want XDP_PASS and %d bytes", entry, vector.Name, action, len(output), len(packet))
-				}
-				var got uint64
-				if vector.OutputWidth == 4 {
-					got = uint64(binary.NativeEndian.Uint32(output[:4]))
-				} else {
-					got = binary.NativeEndian.Uint64(output[:8])
-				}
-				if got != vector.Want {
-					t.Fatalf("%s/%s input %#x = %#x, want %#x", entry, vector.Name, vector.Input, got, vector.Want)
-				}
-				if !bytes.Equal(output[vector.OutputWidth:], packet[vector.OutputWidth:]) {
-					t.Fatalf("%s/%s changed bytes outside output: got %x, want %x", entry, vector.Name, output[vector.OutputWidth:], packet[vector.OutputWidth:])
-				}
+				inputs = append(inputs, testenv.NetworkTestRunPacket(packet))
 			}
+			cases = append(cases, testCase{
+				name:    entry,
+				subject: testenv.SubjectFloat,
+				source:  "testdata/numeric.go",
+				entry:   entry,
+				fn:      fn,
+				inputs:  inputs,
+			})
+			continue
+		}
+		cases = append(cases, testCase{
+			name:    entry,
+			subject: testenv.SubjectFloat,
+			source:  "testdata/numeric.go",
+			entry:   entry,
+			kind:    ebpf.XDP,
+			verify: func(t *testing.T, col *ebpf.Collection, raw []byte) {
+				program := col.Programs[entry]
+				for _, vector := range entryVectors {
+					packet := make([]byte, 24)
+					if vector.InputWidth == 4 {
+						binary.NativeEndian.PutUint32(packet[vector.InputOffset:], uint32(vector.Input))
+					} else {
+						binary.NativeEndian.PutUint64(packet[vector.InputOffset:], vector.Input)
+					}
+					pkt := testenv.NetworkTestRunPacket(packet)
+					vmCtx := &isa.VMContext{Data: bytes.Clone(pkt), MaxSteps: 500000}
+					vmRet, vmErr := isa.InterpretObject(raw, entry, vmCtx)
+					if vmErr != nil || uint32(vmRet) != testenv.XDPPass {
+						t.Fatalf("vm %s/%s: ret=%d err=%v", entry, vector.Name, vmRet, vmErr)
+					}
+					action, output, err := testenv.ProgramTest(t, program, pkt)
+					if err != nil {
+						t.Fatalf("run %s for %s (%#x): %v", entry, vector.Name, vector.Input, err)
+					}
+					if action != testenv.XDPPass || len(output) != len(packet) {
+						t.Fatalf("%s/%s action/length = (%d, %d), want XDP_PASS and %d bytes", entry, vector.Name, action, len(output), len(packet))
+					}
+					if !bytes.Equal(output, vmCtx.Data) {
+						t.Fatalf("%s/%s vm != kernel output: vm=%x kernel=%x", entry, vector.Name, vmCtx.Data, output)
+					}
+					var got uint64
+					if vector.OutputWidth == 4 {
+						got = uint64(binary.NativeEndian.Uint32(output[:4]))
+					} else {
+						got = binary.NativeEndian.Uint64(output[:8])
+					}
+					if got != vector.Want {
+						t.Fatalf("%s/%s input %#x = %#x, want %#x", entry, vector.Name, vector.Input, got, vector.Want)
+					}
+					if !bytes.Equal(output[vector.OutputWidth:], packet[vector.OutputWidth:]) {
+						t.Fatalf("%s/%s changed bytes outside output: got %x, want %x", entry, vector.Name, output[vector.OutputWidth:], packet[vector.OutputWidth:])
+					}
+				}
+			},
 		})
 	}
+	runCases(t, cases)
 }
 
-func TestKernel_Globals_PackageState(t *testing.T) {
+func TestGlobalsPackageState(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectGlobals)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -10314,7 +10413,7 @@ func TestKernel_Globals_PackageState(t *testing.T) {
 	run("ReadCounter", []uint32{0, 0, 0}, 5)
 }
 
-func TestKernel_Memory_MapPointerLifetime(t *testing.T) {
+func TestMemoryMapPointerLifetime(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectMemory)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -10365,7 +10464,7 @@ func TestKernel_Memory_MapPointerLifetime(t *testing.T) {
 	}
 }
 
-func TestKernel_Objects_TaskOwnership(t *testing.T) {
+func TestObjectsTaskOwnership(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectOwnership)
 	requireKernelObjectIntegration(t)
 	requireKernelKfuncs(t, internal.TaskAcquireKfunc, internal.TaskReleaseKfunc)
@@ -10405,8 +10504,79 @@ func TestKernel_Objects_TaskOwnership(t *testing.T) {
 	}
 }
 
-func TestKernel_Objects_KptrOwnership(t *testing.T) {
+func TestObjectsKptrOwnership(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectOwnership)
+	btfPath := internal.WriteSyntheticKsockBTF(t)
+	opts := &internal.Options{License: "GPL", EnableBTF: true, KernelBTF: btfPath}
+	runCases(t, []testCase{
+		{
+			name:        "forbidden LSM socket_sendmsg",
+			subject:     testenv.SubjectOwnership,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/forbidden_lsm_socket_sendmsg.go"),
+			options:     opts,
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:        "non-sleepable XDP Write rejected",
+			subject:     testenv.SubjectOwnership,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/non_sleepable_xdp_write_rejected.go"),
+			options:     opts,
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:        "opaque KernelSocket allocation rejected",
+			subject:     testenv.SubjectOwnership,
+			source:      "testdata/objects.go",
+			entry:       "KptrSetOpaqueKernelSocketRejected",
+			kind:        ebpf.Syscall,
+			options:     opts,
+			wantErrCode: diag.CodeOwnership,
+		},
+		{
+			name:        "local stack Kptr rejected",
+			subject:     testenv.SubjectOwnership,
+			source:      "testdata/objects.go",
+			entry:       "KptrLocalSlotRejected",
+			kind:        ebpf.Syscall,
+			options:     opts,
+			wantErrCode: diag.CodeOwnership,
+		},
+		{
+			name:        "manual release plus defer rejected",
+			subject:     testenv.SubjectOwnership,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/manual_release_plus_defer_rejected.go"),
+			options:     opts,
+			wantErrCode: diag.CodeOwnership,
+		},
+		{
+			name:        "defer after transfer rejected",
+			subject:     testenv.SubjectOwnership,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/defer_after_transfer_rejected.go"),
+			options:     opts,
+			wantErrCode: diag.CodeOwnership,
+		},
+		{
+			name:        "discarded Swap old reference rejected",
+			subject:     testenv.SubjectOwnership,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/discarded_swap_old_reference_rejected.go"),
+			options:     opts,
+			wantErrCode: diag.CodeOwnership,
+		},
+		{
+			name:        "unsupported Acquire on local dynamic object Kptr",
+			subject:     testenv.SubjectOwnership,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/unsupported_acquire_on_local_dynamic_object_kptr.go"),
+			options:     opts,
+			wantErrCode: diag.CodeOwnership,
+		},
+		{
+			name:        "unsupported dynamic error type rejected",
+			subject:     testenv.SubjectError,
+			src:         internal.ReadTestdataCase(t, "rejections", "kptr/unsupported_dynamic_error_type_rejected.go"),
+			options:     opts,
+			wantErrCode: diag.CodeTypeLayout,
+		},
+	})
 	requireKernelObjectIntegration(t)
 	requireKernelKfuncs(t, "bpf_obj_new_impl", "bpf_obj_drop_impl")
 	programs, _ := loadKernelKptrPackage(t)
@@ -10436,7 +10606,7 @@ func TestKernel_Objects_KptrOwnership(t *testing.T) {
 	}
 }
 
-func TestKernel_Objects_ArenaAllocation(t *testing.T) {
+func TestObjectsArenaAllocation(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectArena)
 	requireKernelObjectIntegration(t)
 	requireKernelKfuncs(t, "bpf_arena_alloc_pages", "bpf_arena_free_pages")
@@ -10656,7 +10826,7 @@ func loadKernelFixturePackage(t *testing.T, dir, entry string, vars map[string]a
 	return coll
 }
 
-func TestKernel_Objects_KptrGlobal(t *testing.T) {
+func TestObjectsKptrGlobal(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKptr)
 	requireKernelKsockSupport(t)
 	udpAddr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
@@ -10685,7 +10855,7 @@ func TestKernel_Objects_KptrGlobal(t *testing.T) {
 	}
 }
 
-func TestKernel_Objects_KptrSwap(t *testing.T) {
+func TestObjectsKptrSwap(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKptr)
 	requireKernelKsockSupport(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -10701,7 +10871,7 @@ func TestKernel_Objects_KptrSwap(t *testing.T) {
 	}
 }
 
-func TestKernel_Objects_DeferredRelease(t *testing.T) {
+func TestObjectsDeferredRelease(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	requireKernelKsockSupport(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -10720,7 +10890,7 @@ func TestKernel_Objects_DeferredRelease(t *testing.T) {
 	}
 }
 
-func TestKernel_Ksock_UDP4(t *testing.T) {
+func TestKsockUDP4(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	requireKernelKsockSupport(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -10746,7 +10916,7 @@ func TestKernel_Ksock_UDP4(t *testing.T) {
 	}
 }
 
-func TestKernel_Ksock_UDP6(t *testing.T) {
+func TestKsockUDP6(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	requireKernelKsockSupport(t)
 	conn, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
@@ -10772,7 +10942,7 @@ func TestKernel_Ksock_UDP6(t *testing.T) {
 	}
 }
 
-func TestKernel_Ksock_InitFailure(t *testing.T) {
+func TestKsockInitFailure(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	requireKernelKsockSupport(t)
 	coll := loadKernelFixturePackage(t, "testdata/objects.go", "KsockInvalidAddr", nil)
@@ -10781,7 +10951,7 @@ func TestKernel_Ksock_InitFailure(t *testing.T) {
 	}
 }
 
-func TestKernel_Ksock_EmptyPayload(t *testing.T) {
+func TestKsockEmptyPayload(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	requireKernelKsockSupport(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -10812,7 +10982,7 @@ func TestKernel_Ksock_EmptyPayload(t *testing.T) {
 	}
 }
 
-func TestKernel_Ksock_LSMExport(t *testing.T) {
+func TestKsockLSMExport(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	requireKernelKsockSupport(t)
 	conn1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -10900,7 +11070,7 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 	}
 }
 
-func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
+func TestKsockPinnedLifecycle(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	if os.Getenv("RURAQ_PINNED_BOOTSTRAP_CHILD") == "1" {
 		// Child bootstrap process: load precompiled ELF, init transport, pin map + LSM link, then exit.
@@ -10993,7 +11163,7 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 	t.Setenv("RURAQ_KSOCK_PIN_PORT", strconv.Itoa(port))
 
 	// Spawn separate bootstrap child process and wait for it to EXIT completely.
-	cmd := exec.Command(os.Args[0], "-test.run=^TestKernel_Ksock_PinnedLifecycle$", "-test.v")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestKsockPinnedLifecycle$", "-test.v")
 	cmd.Env = append(os.Environ(),
 		"RURAQ_PINNED_BOOTSTRAP_CHILD=1",
 		"RURAQ_PIN_DIR="+pinDir,
@@ -11098,8 +11268,143 @@ func runNoopProbeExec(path string) error {
 	return cmd.Run()
 }
 
-func TestKernel_FileReader_ReadAt(t *testing.T) {
-	testenv.SetSubject(t, testenv.SubjectStdlibIO)
+func TestFileReaderReadAt(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectFile)
+	btfSpec := internal.WriteSyntheticFileReaderBTF(t, nil)
+	baseOpts := func(license string, spec *btf.Spec) *internal.Options {
+		if license == "" {
+			license = "GPL"
+		}
+		if spec == nil {
+			spec = btfSpec
+		}
+		return &internal.Options{License: license, EnableBTF: true, EnableCORE: true, KernelBTF: spec}
+	}
+	runCases(t, []testCase{
+		{
+			name:        "non_sleepable_lsm",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/non_sleepable_lsm.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:        "wrong_lsm_hook",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/wrong_lsm_hook.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:        "allocate_binary_parameters",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/allocate_binary_parameters.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeUnsupported,
+		},
+		{
+			name:        "escape_reader_to_global",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/escape_reader_to_global.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeTypeLayout,
+		},
+		{
+			name:        "ambiguous_reader_interface_param",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/ambiguous_reader_interface_param.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeUnsupported,
+		},
+		{
+			name:        "non_gpl_license",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/non_gpl_license.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("Proprietary", nil),
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:    "missing_from_file_btf",
+			subject: testenv.SubjectFile,
+			entry:   "Bad",
+			src:     internal.ReadTestdataCase(t, "rejections", "filereader/missing_from_file_btf.go"),
+			srcFile: "main.go",
+			options: baseOpts("", internal.WriteSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
+				filtered := (*types)[:0]
+				for _, typ := range *types {
+					if fn, ok := typ.(*btf.Func); ok && fn.Name == "bpf_dynptr_from_file" {
+						continue
+					}
+					filtered = append(filtered, typ)
+				}
+				*types = filtered
+			})),
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:    "wrong_dynptr_size_btf",
+			subject: testenv.SubjectFile,
+			entry:   "Bad",
+			src:     internal.ReadTestdataCase(t, "rejections", "filereader/wrong_dynptr_size_btf.go"),
+			srcFile: "main.go",
+			options: baseOpts("", internal.WriteSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
+				for _, typ := range *types {
+					if st, ok := typ.(*btf.Struct); ok && st.Name == "bpf_dynptr" {
+						st.Size = 8
+					}
+				}
+			})),
+			wantErrCode: diag.CodeTypeLayout,
+		},
+		{
+			name:    "missing_discard_btf",
+			subject: testenv.SubjectFile,
+			entry:   "Bad",
+			src:     internal.ReadTestdataCase(t, "rejections", "filereader/missing_discard_btf.go"),
+			srcFile: "main.go",
+			options: baseOpts("", internal.WriteSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
+				filtered := (*types)[:0]
+				for _, typ := range *types {
+					if fn, ok := typ.(*btf.Func); ok && fn.Name == "bpf_dynptr_file_discard" {
+						continue
+					}
+					filtered = append(filtered, typ)
+				}
+				*types = filtered
+			})),
+			wantErrCode: diag.CodeCapability,
+		},
+		{
+			name:        "unbounded_destination_slice",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/unbounded_destination_slice.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeBounds,
+		},
+		{
+			name:        "escape_reader_to_ringbuf",
+			subject:     testenv.SubjectFile,
+			entry:       "Bad",
+			src:         internal.ReadTestdataCase(t, "rejections", "filereader/escape_reader_to_ringbuf.go"),
+			srcFile:     "main.go",
+			options:     baseOpts("", nil),
+			wantErrCode: diag.CodeTypeLayout,
+		},
+	})
 	requireKernelFileDynptrSupport(t)
 
 	trailer := []byte("RURAQREAD")
@@ -11133,7 +11438,7 @@ func TestKernel_FileReader_ReadAt(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_EOF(t *testing.T) {
+func TestFileReaderEOF(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibIO)
 	requireKernelFileDynptrSupport(t)
 
@@ -11168,7 +11473,7 @@ func TestKernel_FileReader_EOF(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_Offset64(t *testing.T) {
+func TestFileReaderOffset64(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFile)
 	requireKernelFileDynptrSupport(t)
 
@@ -11200,7 +11505,7 @@ func TestKernel_FileReader_Offset64(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_PageBoundary(t *testing.T) {
+func TestFileReaderPageBoundary(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFile)
 	requireKernelFileDynptrSupport(t)
 
@@ -11239,7 +11544,7 @@ func TestKernel_FileReader_PageBoundary(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_SharedParser(t *testing.T) {
+func TestFileReaderSharedParser(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibIO)
 	requireKernelFileDynptrSupport(t)
 
@@ -11269,7 +11574,7 @@ func TestKernel_FileReader_SharedParser(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_ExecVerdict(t *testing.T) {
+func TestFileReaderExecVerdict(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFile)
 	requireKernelFileDynptrSupport(t)
 
@@ -11306,7 +11611,7 @@ func TestKernel_FileReader_ExecVerdict(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_Repeated(t *testing.T) {
+func TestFileReaderRepeated(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFile)
 	requireKernelFileDynptrSupport(t)
 
@@ -11332,7 +11637,7 @@ func TestKernel_FileReader_Repeated(t *testing.T) {
 	}
 }
 
-func TestKernel_FileReader_SocketExport(t *testing.T) {
+func TestFileReaderSocketExport(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectFile)
 	requireKernelFileDynptrSupport(t)
 	requireKernelKsockSupport(t)
@@ -11391,7 +11696,7 @@ func recordKernelPackageELF(t *testing.T, fixtureName string, object internal.Pa
 	testenv.RecordKernelObjectFixture(t, "internal/testdata/"+fixtureName+".txt")
 }
 
-func TestKernel_Packages_ImportedModule(t *testing.T) {
+func TestPackagesImportedModule(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectPackages)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -11458,7 +11763,7 @@ func TestKernel_Packages_ImportedModule(t *testing.T) {
 	}
 }
 
-func TestKernel_ResolutionAdd32(t *testing.T) {
+func TestResolutionAdd32(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	testenv.RequireKernel(t)
 	root := internal.MaterializeModule(t, "resolution_modules")
@@ -11510,14 +11815,14 @@ func TestKernel_ResolutionAdd32(t *testing.T) {
 	}
 }
 
-func TestKernel_ResolutionTrimPrefix(t *testing.T) {
+func TestResolutionTrimPrefix(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectSubprogramABI)
 	makePkt := func(s string) []byte {
 		in := make([]byte, 16)
 		copy(in, s)
 		return in
 	}
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			name:    "StdlibTrimPrefixBounded",
 			subject: testenv.SubjectSubprogramABI,
@@ -11533,7 +11838,7 @@ func TestKernel_ResolutionTrimPrefix(t *testing.T) {
 	})
 }
 
-func TestKernel_Targets_KernelEnvironment(t *testing.T) {
+func TestTargetsKernelEnvironment(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectTarget)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -11563,7 +11868,7 @@ func kernelReleaseMatches(release, want string) bool {
 	return false
 }
 
-func TestKernel_Targets_Verify(t *testing.T) {
+func TestTargetsVerify(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectTarget)
 	t.Parallel()
 	testenv.RequireKernel(t)
@@ -11594,7 +11899,7 @@ func TestKernel_Targets_Verify(t *testing.T) {
 	testenv.RecordCollection(t, collection)
 }
 
-func TestKernel_Unwind_RecoverClosedChannelSend(t *testing.T) {
+func TestUnwindRecoverClosedChannelSend(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectDefer)
 	t.Parallel()
 	testenv.RequireKernel(t)

@@ -53,83 +53,83 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Offload(t *testing.T) {
-	// Verify /24 prefix masking groups hosts in the same subnet.
-	a := binary.BigEndian.Uint32([]byte{198, 51, 100, 10})
-	b := binary.BigEndian.Uint32([]byte{198, 51, 100, 200})
-	c := binary.BigEndian.Uint32([]byte{203, 0, 113, 10})
-	if subnetPrefix(a) != subnetPrefix(b) {
-		t.Fatalf("same /24 masked differently: %#x vs %#x", subnetPrefix(a), subnetPrefix(b))
-	}
-	if subnetPrefix(a) == subnetPrefix(c) {
-		t.Fatalf("distinct /24 collided: %#x", subnetPrefix(a))
-	}
-
-	// Verify EWMA convergence: (prev*3 + rate) >> 2.
-	var ewma uint64
-	ewma = updateEWMA(ewma, 512)
-	if ewma != 128 {
-		t.Fatalf("first updateEWMA(0, 512) = %d, want 128", ewma)
-	}
-	ewma = updateEWMA(ewma, 512)
-	if ewma != 224 {
-		t.Fatalf("second updateEWMA(128, 512) = %d, want 224", ewma)
-	}
-	if ewma < ewmaThreshold {
-		t.Fatalf("ewma %d below threshold %d", ewma, ewmaThreshold)
-	}
-
-	// Verify fast-path XDP mitigation + synchronous worker quarantine + lease release natively.
-	clear(subnetCounters)
-	clear(subnetEWMA)
-	clear(quarantine)
-	activeLeases = [maxActiveLeases]uint32{}
-	stats[0] = QuarantineStats{}
-	droppedPackets.Store(0)
-	quarantinedTotal.Store(0)
-	releasedTotal.Store(0)
-	// Keep workerActive set while feeding Mitigate so the host test drives
-	// evaluateBursts and releaseExpiredLeases synchronously without map races.
-	workerActive.Store(true)
-
-	burstFrame := buildIPv4BurstFrame([4]byte{198, 51, 100, 7}, 128)
-	for i := range burstWatermark {
-		var ctx ruraq.XDP
-		ctx.Data = burstFrame
-		if got := Mitigate(&ctx); got != ruraq.Pass {
-			t.Fatalf("burst frame %d verdict = %v, want Pass", i+1, got)
+func TestOffload(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		// Verify /24 prefix masking groups hosts in the same subnet.
+		a := binary.BigEndian.Uint32([]byte{198, 51, 100, 10})
+		b := binary.BigEndian.Uint32([]byte{198, 51, 100, 200})
+		c := binary.BigEndian.Uint32([]byte{203, 0, 113, 10})
+		if subnetPrefix(a) != subnetPrefix(b) {
+			t.Fatalf("same /24 masked differently: %#x vs %#x", subnetPrefix(a), subnetPrefix(b))
 		}
-	}
+		if subnetPrefix(a) == subnetPrefix(c) {
+			t.Fatalf("distinct /24 collided: %#x", subnetPrefix(a))
+		}
 
-	evaluateBursts()
-	if quarantinedTotal.Load() < 1 {
-		t.Fatalf("subnet was not quarantined in native execution")
-	}
+		// Verify EWMA convergence: (prev*3 + rate) >> 2.
+		var ewma uint64
+		ewma = updateEWMA(ewma, 512)
+		if ewma != 128 {
+			t.Fatalf("first updateEWMA(0, 512) = %d, want 128", ewma)
+		}
+		ewma = updateEWMA(ewma, 512)
+		if ewma != 224 {
+			t.Fatalf("second updateEWMA(128, 512) = %d, want 224", ewma)
+		}
+		if ewma < ewmaThreshold {
+			t.Fatalf("ewma %d below threshold %d", ewma, ewmaThreshold)
+		}
 
-	// Another host in the same /24 should be dropped while a clean /24 passes.
-	var sameNetCtx ruraq.XDP
-	sameNetCtx.Data = buildIPv4BurstFrame([4]byte{198, 51, 100, 99}, 128)
-	if got := Mitigate(&sameNetCtx); got != ruraq.Drop {
-		t.Fatalf("quarantined /24 verdict = %v, want Drop", got)
-	}
+		// Verify fast-path XDP mitigation + synchronous worker quarantine + lease release natively.
+		clear(subnetCounters)
+		clear(subnetEWMA)
+		clear(quarantine)
+		activeLeases = [maxActiveLeases]uint32{}
+		stats[0] = QuarantineStats{}
+		droppedPackets.Store(0)
+		quarantinedTotal.Store(0)
+		releasedTotal.Store(0)
+		// Keep workerActive set while feeding Mitigate so the host test drives
+		// evaluateBursts and releaseExpiredLeases synchronously without map races.
+		workerActive.Store(true)
 
-	var cleanNetCtx ruraq.XDP
-	cleanNetCtx.Data = buildIPv4BurstFrame([4]byte{203, 0, 113, 5}, 128)
-	if got := Mitigate(&cleanNetCtx); got != ruraq.Pass {
-		t.Fatalf("clean /24 verdict = %v, want Pass", got)
-	}
+		burstFrame := buildIPv4BurstFrame([4]byte{198, 51, 100, 7}, 128)
+		for i := range burstWatermark {
+			var ctx ruraq.XDP
+			ctx.Data = burstFrame
+			if got := Mitigate(&ctx); got != ruraq.Pass {
+				t.Fatalf("burst frame %d verdict = %v, want Pass", i+1, got)
+			}
+		}
 
-	// Release leases synchronously and verify traffic is admitted again.
-	releaseExpiredLeases()
-	if releasedTotal.Load() < 1 {
-		t.Fatalf("quarantine lease did not expire")
-	}
-	if got := Mitigate(&sameNetCtx); got != ruraq.Pass {
-		t.Fatalf("post-expiry verdict = %v, want Pass", got)
-	}
-}
+		evaluateBursts()
+		if quarantinedTotal.Load() < 1 {
+			t.Fatalf("subnet was not quarantined in native execution")
+		}
 
-func TestKernel_Offload(t *testing.T) {
+		// Another host in the same /24 should be dropped while a clean /24 passes.
+		var sameNetCtx ruraq.XDP
+		sameNetCtx.Data = buildIPv4BurstFrame([4]byte{198, 51, 100, 99}, 128)
+		if got := Mitigate(&sameNetCtx); got != ruraq.Drop {
+			t.Fatalf("quarantined /24 verdict = %v, want Drop", got)
+		}
+
+		var cleanNetCtx ruraq.XDP
+		cleanNetCtx.Data = buildIPv4BurstFrame([4]byte{203, 0, 113, 5}, 128)
+		if got := Mitigate(&cleanNetCtx); got != ruraq.Pass {
+			t.Fatalf("clean /24 verdict = %v, want Pass", got)
+		}
+
+		// Release leases synchronously and verify traffic is admitted again.
+		releaseExpiredLeases()
+		if releasedTotal.Load() < 1 {
+			t.Fatalf("quarantine lease did not expire")
+		}
+		if got := Mitigate(&sameNetCtx); got != ruraq.Pass {
+			t.Fatalf("post-expiry verdict = %v, want Pass", got)
+		}
+	})
+
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

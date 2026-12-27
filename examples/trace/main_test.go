@@ -33,29 +33,29 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Trace(t *testing.T) {
-	if isWriteIntent(0) {
-		t.Error("isWriteIntent(O_RDONLY) = true, want false")
-	}
-	if !isWriteIntent(openFlagWrOnly) || !isWriteIntent(openFlagRdWr) || !isWriteIntent(openFlagCreat) {
-		t.Error("expected write intent for WRONLY, RDWR, and CREAT")
-	}
+func TestTrace(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		if isWriteIntent(0) {
+			t.Error("isWriteIntent(O_RDONLY) = true, want false")
+		}
+		if !isWriteIntent(openFlagWrOnly) || !isWriteIntent(openFlagRdWr) || !isWriteIntent(openFlagCreat) {
+			t.Error("expected write intent for WRONLY, RDWR, and CREAT")
+		}
 
-	if !isRegularFile(inodeModeRegular | 0o644) {
-		t.Error("expected regular file mode 0100644 to match")
-	}
-	if isExecutableFile(inodeModeRegular | 0o644) {
-		t.Error("expected 0100644 not to match executable")
-	}
-	if !isExecutableFile(inodeModeRegular | 0o755) {
-		t.Error("expected 0100755 to match executable regular file")
-	}
-	if isRegularFile(0o040755) || isExecutableFile(0o040755) {
-		t.Error("expected directory mode 0040755 not to match regular file")
-	}
-}
+		if !isRegularFile(inodeModeRegular | 0o644) {
+			t.Error("expected regular file mode 0100644 to match")
+		}
+		if isExecutableFile(inodeModeRegular | 0o644) {
+			t.Error("expected 0100644 not to match executable")
+		}
+		if !isExecutableFile(inodeModeRegular | 0o755) {
+			t.Error("expected 0100755 to match executable regular file")
+		}
+		if isRegularFile(0o040755) || isExecutableFile(0o040755) {
+			t.Error("expected directory mode 0040755 not to match regular file")
+		}
+	})
 
-func TestKernel_Trace(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

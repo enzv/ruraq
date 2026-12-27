@@ -48,6 +48,9 @@ func wrapSemanticError(fset *token.FileSet, pos token.Pos, reason rejectionReaso
 		diagnostic.Code = specs[index].Code
 	}
 	diagnostic.Cause = err
+	if reason == rejectTarget {
+		return diag.WrapCode(diag.CodeCapability, diagnostic)
+	}
 	return diagnostic
 }
 
@@ -1020,7 +1023,7 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		if ok {
 			if opaqueName, opaque := isOpaqueNonAllocatableType(pointer.Elem(), packagePath); opaque {
-				return reject(rejectProof, fmt.Sprintf("opaque kernel type %s cannot be allocated or constructed in BPF", opaqueName))
+				return diag.WrapCode(diag.CodeUnsupported, reject(rejectProof, fmt.Sprintf("opaque kernel type %s cannot be allocated or constructed in BPF", opaqueName)))
 			}
 			if _, isKptr := kptrElementType(pointer.Elem(), packagePath); isKptr {
 				return reject(rejectProof, fmt.Sprintf("Kptr: local stack slot or value copy of %s is not supported; use a persistent slot by pointer", pointer.Elem()))

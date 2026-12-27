@@ -848,7 +848,7 @@ func ValidateSubprogramSignature(_ isa.CallConvention, sig *ty.Signature, fp map
 			switch unT(pt).(type) {
 			case *ty.Interface:
 				if !fp[idx] {
-					return ef("interface-valued subprogram parameters require call-site specialization over a closed concrete type set")
+					return diag.WrapCode(diag.CodeUnsupported, ef("interface-valued subprogram parameters require call-site specialization over a closed concrete type set"))
 				}
 			case *ty.Signature:
 				if !fp[idx] {

@@ -124,7 +124,7 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_ValidateL7Label(t *testing.T) {
+func TestValidateL7Label(t *testing.T) {
 	cases := []struct {
 		name      string
 		raw       [l7LabelLen]byte
@@ -203,104 +203,104 @@ func TestNative_ValidateL7Label(t *testing.T) {
 	}
 }
 
-func TestNative_Dissect(t *testing.T) {
-	oldCounters := counters
-	oldVNIs := trustedVNIs
-	defer func() {
-		counters = oldCounters
-		trustedVNIs = oldVNIs
-	}()
-	counters = [4]uint64{}
-	trustedVNIs = map[uint32]struct{}{4096: {}}
+func TestDissect(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		oldCounters := counters
+		oldVNIs := trustedVNIs
+		defer func() {
+			counters = oldCounters
+			trustedVNIs = oldVNIs
+		}()
+		counters = [4]uint64{}
+		trustedVNIs = map[uint32]struct{}{4096: {}}
 
-	src6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
-	dst6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
+		src6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+		dst6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
 
-	// Existing header-only frames (no L7 payload) continue to dissect unchanged.
-	if !Dissect(&ruraq.FlowDissector{Data: buildQinQIPv6TCPFrame(src6, dst6, 44321, 443)}) {
-		t.Fatal("Dissect(QinQ+IPv6/TCP) = false, want true")
-	}
-	if !Dissect(&ruraq.FlowDissector{Data: buildVXLANIPv4UDPFrame(4096, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53)}) {
-		t.Fatal("Dissect(VXLAN authorized VNI) = false, want true")
-	}
-	if Dissect(&ruraq.FlowDissector{Data: buildVXLANIPv4UDPFrame(9999, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53)}) {
-		t.Fatal("Dissect(VXLAN unauthorized VNI) = true, want false")
-	}
-	if !Dissect(&ruraq.FlowDissector{Data: buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080)}) {
-		t.Fatal("Dissect(GRE+IPv4/TCP) = false, want true")
-	}
+		// Existing header-only frames (no L7 payload) continue to dissect unchanged.
+		if !Dissect(&ruraq.FlowDissector{Data: buildQinQIPv6TCPFrame(src6, dst6, 44321, 443)}) {
+			t.Fatal("Dissect(QinQ+IPv6/TCP) = false, want true")
+		}
+		if !Dissect(&ruraq.FlowDissector{Data: buildVXLANIPv4UDPFrame(4096, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53)}) {
+			t.Fatal("Dissect(VXLAN authorized VNI) = false, want true")
+		}
+		if Dissect(&ruraq.FlowDissector{Data: buildVXLANIPv4UDPFrame(9999, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53)}) {
+			t.Fatal("Dissect(VXLAN unauthorized VNI) = true, want false")
+		}
+		if !Dissect(&ruraq.FlowDissector{Data: buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080)}) {
+			t.Fatal("Dissect(GRE+IPv4/TCP) = false, want true")
+		}
 
-	// Positive L7 tags: trimmed ASCII whitespace and valid multi-byte UTF-8.
-	vxlanASCIITag := appendPayload(
-		buildVXLANIPv4UDPFrame(4096, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
-		[]byte(" api \r\n"),
-	)
-	if !Dissect(&ruraq.FlowDissector{Data: vxlanASCIITag}) {
-		t.Fatal("Dissect(VXLAN + trimmed ASCII L7 tag) = false, want true")
-	}
-	greUTF8Tag := appendPayload(
-		buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080),
-		[]byte(" café "),
-	)
-	if !Dissect(&ruraq.FlowDissector{Data: greUTF8Tag}) {
-		t.Fatal("Dissect(GRE + UTF-8 L7 tag) = false, want true")
-	}
-	qinqUTF8Tag := appendPayload(
-		buildQinQIPv6TCPFrame(src6, dst6, 44321, 443),
-		[]byte("caféα"),
-	)
-	if !Dissect(&ruraq.FlowDissector{Data: qinqUTF8Tag}) {
-		t.Fatal("Dissect(QinQ + 5-rune UTF-8 L7 tag) = false, want true")
-	}
-	plainUTF8Tag := buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte(" 東京"))
-	if !Dissect(&ruraq.FlowDissector{Data: plainUTF8Tag}) {
-		t.Fatal("Dissect(IPv4/UDP + CJK UTF-8 L7 tag) = false, want true")
-	}
+		// Positive L7 tags: trimmed ASCII whitespace and valid multi-byte UTF-8.
+		vxlanASCIITag := appendPayload(
+			buildVXLANIPv4UDPFrame(4096, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
+			[]byte(" api \r\n"),
+		)
+		if !Dissect(&ruraq.FlowDissector{Data: vxlanASCIITag}) {
+			t.Fatal("Dissect(VXLAN + trimmed ASCII L7 tag) = false, want true")
+		}
+		greUTF8Tag := appendPayload(
+			buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080),
+			[]byte(" café "),
+		)
+		if !Dissect(&ruraq.FlowDissector{Data: greUTF8Tag}) {
+			t.Fatal("Dissect(GRE + UTF-8 L7 tag) = false, want true")
+		}
+		qinqUTF8Tag := appendPayload(
+			buildQinQIPv6TCPFrame(src6, dst6, 44321, 443),
+			[]byte("caféα"),
+		)
+		if !Dissect(&ruraq.FlowDissector{Data: qinqUTF8Tag}) {
+			t.Fatal("Dissect(QinQ + 5-rune UTF-8 L7 tag) = false, want true")
+		}
+		plainUTF8Tag := buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte(" 東京"))
+		if !Dissect(&ruraq.FlowDissector{Data: plainUTF8Tag}) {
+			t.Fatal("Dissect(IPv4/UDP + CJK UTF-8 L7 tag) = false, want true")
+		}
 
-	// Negative L7 tags: stray continuation byte, invalid UTF-8, whitespace-only,
-	// rune count overflow, and truncated tag.
-	vxlanStrayCont := appendPayload(
-		buildVXLANIPv4UDPFrame(4096, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
-		[]byte{' ', 0x80, 't', 'a', 'g', ' ', ' '},
-	)
-	if Dissect(&ruraq.FlowDissector{Data: vxlanStrayCont}) {
-		t.Fatal("Dissect(VXLAN + stray UTF-8 continuation byte) = true, want false")
-	}
-	greInvalidUTF8 := appendPayload(
-		buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080),
-		[]byte{' ', 'o', 'k', 0xff, ' ', ' ', ' '},
-	)
-	if Dissect(&ruraq.FlowDissector{Data: greInvalidUTF8}) {
-		t.Fatal("Dissect(GRE + invalid UTF-8 L7 tag) = true, want false")
-	}
-	qinqBlankTag := appendPayload(
-		buildQinQIPv6TCPFrame(src6, dst6, 44321, 443),
-		[]byte("  \t\r\n  "),
-	)
-	if Dissect(&ruraq.FlowDissector{Data: qinqBlankTag}) {
-		t.Fatal("Dissect(QinQ + whitespace-only L7 tag) = true, want false")
-	}
-	plainTooManyRunes := buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte("abcdef "))
-	if Dissect(&ruraq.FlowDissector{Data: plainTooManyRunes}) {
-		t.Fatal("Dissect(IPv4/UDP + 6-rune L7 tag) = true, want false")
-	}
-	plainTruncatedTag := buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte("api"))
-	if Dissect(&ruraq.FlowDissector{Data: plainTruncatedTag}) {
-		t.Fatal("Dissect(IPv4/UDP + truncated L7 tag) = true, want false")
-	}
+		// Negative L7 tags: stray continuation byte, invalid UTF-8, whitespace-only,
+		// rune count overflow, and truncated tag.
+		vxlanStrayCont := appendPayload(
+			buildVXLANIPv4UDPFrame(4096, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
+			[]byte{' ', 0x80, 't', 'a', 'g', ' ', ' '},
+		)
+		if Dissect(&ruraq.FlowDissector{Data: vxlanStrayCont}) {
+			t.Fatal("Dissect(VXLAN + stray UTF-8 continuation byte) = true, want false")
+		}
+		greInvalidUTF8 := appendPayload(
+			buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080),
+			[]byte{' ', 'o', 'k', 0xff, ' ', ' ', ' '},
+		)
+		if Dissect(&ruraq.FlowDissector{Data: greInvalidUTF8}) {
+			t.Fatal("Dissect(GRE + invalid UTF-8 L7 tag) = true, want false")
+		}
+		qinqBlankTag := appendPayload(
+			buildQinQIPv6TCPFrame(src6, dst6, 44321, 443),
+			[]byte("  \t\r\n  "),
+		)
+		if Dissect(&ruraq.FlowDissector{Data: qinqBlankTag}) {
+			t.Fatal("Dissect(QinQ + whitespace-only L7 tag) = true, want false")
+		}
+		plainTooManyRunes := buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte("abcdef "))
+		if Dissect(&ruraq.FlowDissector{Data: plainTooManyRunes}) {
+			t.Fatal("Dissect(IPv4/UDP + 6-rune L7 tag) = true, want false")
+		}
+		plainTruncatedTag := buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte("api"))
+		if Dissect(&ruraq.FlowDissector{Data: plainTruncatedTag}) {
+			t.Fatal("Dissect(IPv4/UDP + truncated L7 tag) = true, want false")
+		}
 
-	// Expected counts:
-	// parsed:   3 header-only + 4 valid tagged = 7
-	// rejected: 1 bad VNI + 5 invalid L7 tags = 6
-	// matched:  1 VXLAN header-only + 1 VXLAN ASCII tag + 1 VXLAN stray cont = 3
-	// tagged:   4 valid L7 tags
-	if counters[metricParsed] != 7 || counters[metricRejected] != 6 ||
-		counters[metricMatched] != 3 || counters[metricTagged] != 4 {
-		t.Fatalf("counters = %v, want [7 6 3 4]", counters)
-	}
-}
+		// Expected counts:
+		// parsed:   3 header-only + 4 valid tagged = 7
+		// rejected: 1 bad VNI + 5 invalid L7 tags = 6
+		// matched:  1 VXLAN header-only + 1 VXLAN ASCII tag + 1 VXLAN stray cont = 3
+		// tagged:   4 valid L7 tags
+		if counters[metricParsed] != 7 || counters[metricRejected] != 6 ||
+			counters[metricMatched] != 3 || counters[metricTagged] != 4 {
+			t.Fatalf("counters = %v, want [7 6 3 4]", counters)
+		}
+	})
 
-func TestKernel_Dissect(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

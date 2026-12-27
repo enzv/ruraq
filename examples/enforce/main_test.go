@@ -51,48 +51,7 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Enforce(t *testing.T) {
-	var elfHdr [64]byte
-	copy(elfHdr[:], []byte("\x7fELF\x02\x01\x01\x00"))
-	if got := classifyHeader(&elfHdr, 64); got != binaryKindELF {
-		t.Fatalf("classifyHeader(ELF) = %d, want %d", got, binaryKindELF)
-	}
-
-	var scriptHdr [64]byte
-	copy(scriptHdr[:], []byte("#!/bin/sh\necho hi\n"))
-	if got := classifyHeader(&scriptHdr, 18); got != binaryKindScript {
-		t.Fatalf("classifyHeader(script) = %d, want %d", got, binaryKindScript)
-	}
-
-	var otherHdr [64]byte
-	copy(otherHdr[:], []byte("DATA"))
-	if got := classifyHeader(&otherHdr, 4); got != binaryKindOther {
-		t.Fatalf("classifyHeader(other) = %d, want %d", got, binaryKindOther)
-	}
-
-	hashBuf := elfHdr
-	hashHeader(&hashBuf)
-	var gotDigest [32]byte
-	copy(gotDigest[:], hashBuf[:32])
-	if want := sha256.Sum256(elfHdr[:]); gotDigest != want {
-		t.Fatalf("hashHeader(ELF) = %x, want %x", gotDigest, want)
-	}
-
-	if got := checkMmapPolicy(4096, policyAllow); got != alertMmapNullPage {
-		t.Fatalf("checkMmapPolicy(4096, allow) = %d, want %d", got, alertMmapNullPage)
-	}
-	if got := checkMmapPolicy(0x100000, policyAllow); got != 0 {
-		t.Fatalf("checkMmapPolicy(0x100000, allow) = %d, want 0", got)
-	}
-	if got := checkMmapPolicy(maxRestrictedMmapAddr+4096, policyRestrict); got != alertMmapRestricted {
-		t.Fatalf("checkMmapPolicy(high, restrict) = %d, want %d", got, alertMmapRestricted)
-	}
-	if got := checkMmapPolicy(maxRestrictedMmapAddr+4096, policyDeny); got != alertMmapRestricted {
-		t.Fatalf("checkMmapPolicy(high, deny) = %d, want %d", got, alertMmapRestricted)
-	}
-}
-
-func TestNative_NormalizeComm(t *testing.T) {
+func TestNormalizeComm(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  [16]byte
@@ -228,7 +187,48 @@ func copyExecutable(t *testing.T) string {
 	return dstPath
 }
 
-func TestKernel_Enforce(t *testing.T) {
+func TestEnforce(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		var elfHdr [64]byte
+		copy(elfHdr[:], []byte("\x7fELF\x02\x01\x01\x00"))
+		if got := classifyHeader(&elfHdr, 64); got != binaryKindELF {
+			t.Fatalf("classifyHeader(ELF) = %d, want %d", got, binaryKindELF)
+		}
+
+		var scriptHdr [64]byte
+		copy(scriptHdr[:], []byte("#!/bin/sh\necho hi\n"))
+		if got := classifyHeader(&scriptHdr, 18); got != binaryKindScript {
+			t.Fatalf("classifyHeader(script) = %d, want %d", got, binaryKindScript)
+		}
+
+		var otherHdr [64]byte
+		copy(otherHdr[:], []byte("DATA"))
+		if got := classifyHeader(&otherHdr, 4); got != binaryKindOther {
+			t.Fatalf("classifyHeader(other) = %d, want %d", got, binaryKindOther)
+		}
+
+		hashBuf := elfHdr
+		hashHeader(&hashBuf)
+		var gotDigest [32]byte
+		copy(gotDigest[:], hashBuf[:32])
+		if want := sha256.Sum256(elfHdr[:]); gotDigest != want {
+			t.Fatalf("hashHeader(ELF) = %x, want %x", gotDigest, want)
+		}
+
+		if got := checkMmapPolicy(4096, policyAllow); got != alertMmapNullPage {
+			t.Fatalf("checkMmapPolicy(4096, allow) = %d, want %d", got, alertMmapNullPage)
+		}
+		if got := checkMmapPolicy(0x100000, policyAllow); got != 0 {
+			t.Fatalf("checkMmapPolicy(0x100000, allow) = %d, want 0", got)
+		}
+		if got := checkMmapPolicy(maxRestrictedMmapAddr+4096, policyRestrict); got != alertMmapRestricted {
+			t.Fatalf("checkMmapPolicy(high, restrict) = %d, want %d", got, alertMmapRestricted)
+		}
+		if got := checkMmapPolicy(maxRestrictedMmapAddr+4096, policyDeny); got != alertMmapRestricted {
+			t.Fatalf("checkMmapPolicy(high, deny) = %d, want %d", got, alertMmapRestricted)
+		}
+	})
+
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

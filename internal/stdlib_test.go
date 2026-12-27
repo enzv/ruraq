@@ -24,6 +24,7 @@ import (
 
 	"ruraq.dev"
 	"ruraq.dev/internal"
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/loader"
 	fixtures "ruraq.dev/internal/testdata"
@@ -495,7 +496,7 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 	return "verified", ""
 }
 
-func TestKernel_StdlibAudit_Parity(t *testing.T) {
+func TestStdlibAuditParity(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
 	t.Parallel()
 	kernelEnabled := testenv.KernelEnabled()
@@ -512,7 +513,7 @@ func TestKernel_StdlibAudit_Parity(t *testing.T) {
 	}
 }
 
-func TestKernel_Rodata_Tables(t *testing.T) {
+func TestRodataTables(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
 	t.Parallel()
 
@@ -524,7 +525,7 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 		return buf
 	}
 
-	runParityTable(t, []parityCase{
+	runCases(t, []testCase{
 		{
 			name:    "RodataHex16FastAndGeneral",
 			subject: testenv.SubjectStdlibAudit,
@@ -796,7 +797,7 @@ func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, err
 			return obj, nil, true, nil
 		}
 		lastErr = err
-		if i+1 < len(hookOrder) && strings.Contains(err.Error(), "is not supported by the selected eBPF target") {
+		if i+1 < len(hookOrder) && diag.HasCode(err, diag.CodeCapability) {
 			continue
 		}
 		break
@@ -992,6 +993,7 @@ func TestStdlibAudit(t *testing.T) {
 }
 
 func TestStdlibAuditContractDiscovery(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
 	t.Parallel()
 	cases := []struct {
 		pkg      string
@@ -1070,13 +1072,13 @@ func TestStdlibAuditContractDiscovery(t *testing.T) {
 	}
 }
 
-func goSpecParityCases() []parityCase {
+func goSpecParityCases() []testCase {
 	makePkt := func(n int, fill func([]byte)) []byte {
 		b := make([]byte, n)
 		fill(b)
 		return b
 	}
-	return []parityCase{
+	return []testCase{
 		{
 			name:        "int32_arith_bitwise",
 			subject:     testenv.SubjectIntegers,
@@ -1301,10 +1303,10 @@ func goSpecParityCases() []parityCase {
 	}
 }
 
-func TestKernel_GoSpecParity(t *testing.T) {
+func TestGoSpecParity(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
-	runParityTable(t, goSpecParityCases())
+	runCases(t, goSpecParityCases())
 }
 
 func FuzzDifferentialGoSpec(f *testing.F) {

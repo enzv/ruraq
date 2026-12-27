@@ -20,6 +20,7 @@ import (
 	"github.com/cilium/ebpf/btf"
 
 	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
 )
 
@@ -2336,11 +2337,11 @@ func validateKfuncExecutionContract(op kernelOperationContract, prog programCont
 			}
 		}
 		if !allowed {
-			return FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.symbol, entryName, prog.Kind)
+			return diag.WrapCode(diag.CodeCapability, FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.symbol, entryName, prog.Kind))
 		}
 	}
 	if policy.requireSleepable && !programContractIsSleepable(prog) {
-		return FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.symbol, entryName, prog.Section)
+		return diag.WrapCode(diag.CodeCapability, FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.symbol, entryName, prog.Section))
 	}
 	if len(policy.allowedHooks) != 0 {
 		hookAllowed := false
@@ -2351,12 +2352,12 @@ func validateKfuncExecutionContract(op kernelOperationContract, prog programCont
 			}
 		}
 		if !hookAllowed {
-			return FormatError("%s: hook %q is not in the admitted hook set (%s)", op.symbol, prog.AttachTo, strings.Join(policy.allowedHooks, ", "))
+			return diag.WrapCode(diag.CodeCapability, FormatError("%s: hook %q is not in the admitted hook set (%s)", op.symbol, prog.AttachTo, strings.Join(policy.allowedHooks, ", ")))
 		}
 	}
 	for _, forbidden := range policy.forbiddenHooks {
 		if prog.AttachTo == forbidden || prog.TargetName == forbidden {
-			return FormatError("%s: socket kfunc set is not permitted for LSM hook %s", op.symbol, forbidden)
+			return diag.WrapCode(diag.CodeCapability, FormatError("%s: socket kfunc set is not permitted for LSM hook %s", op.symbol, forbidden))
 		}
 	}
 	return nil
@@ -2484,7 +2485,7 @@ func validateKfuncBTFPrototype(symbol string, spec *btf.Spec) (*btf.Func, error)
 	}
 	var fn *btf.Func
 	if err := spec.TypeByName(symbol, &fn); err != nil {
-		return nil, FormatError("%s is unavailable in reference kernel BTF", symbol)
+		return nil, diag.WrapCode(diag.CodeCapability, FormatError("%s is unavailable in reference kernel BTF", symbol))
 	}
 	proto, ok := fn.Type.(*btf.FuncProto)
 	if !ok {
@@ -2594,7 +2595,7 @@ func resolveFileReaderBTFLayout(spec *btf.Spec) (*fileReaderBTFLayout, error) {
 		return nil, WrapError("resolve struct bpf_dynptr in reference kernel BTF", err)
 	}
 	if dynptrStruct.Size != 16 {
-		return nil, FormatError("reference kernel BTF struct bpf_dynptr has size %d, want 16", dynptrStruct.Size)
+		return nil, diag.WrapCode(diag.CodeTypeLayout, FormatError("reference kernel BTF struct bpf_dynptr has size %d, want 16", dynptrStruct.Size))
 	}
 	requiredRelocs := []coreRelocation{
 		{Kind: coreFieldByteOffset, TargetType: binaryParametersProjection.Root, Accessor: "0:0"},

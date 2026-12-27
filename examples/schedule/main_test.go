@@ -42,22 +42,22 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Schedule(t *testing.T) {
-	if !classifySlice(500*time.Microsecond, false, 1) {
-		t.Fatal("short voluntary sleep should classify as interactive")
-	}
-	if classifySlice(5*time.Millisecond, false, 1) {
-		t.Fatal("long slice >= 2ms should classify as batch")
-	}
-	if classifySlice(500*time.Microsecond, true, 1) {
-		t.Fatal("preempted runnable task should classify as batch")
-	}
-	if classifySlice(500*time.Microsecond, false, 0) {
-		t.Fatal("zero voluntary switches should classify as batch")
-	}
-}
+func TestSchedule(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		if !classifySlice(500*time.Microsecond, false, 1) {
+			t.Fatal("short voluntary sleep should classify as interactive")
+		}
+		if classifySlice(5*time.Millisecond, false, 1) {
+			t.Fatal("long slice >= 2ms should classify as batch")
+		}
+		if classifySlice(500*time.Microsecond, true, 1) {
+			t.Fatal("preempted runnable task should classify as batch")
+		}
+		if classifySlice(500*time.Microsecond, false, 0) {
+			t.Fatal("zero voluntary switches should classify as batch")
+		}
+	})
 
-func TestKernel_Schedule(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

@@ -219,11 +219,12 @@ kernel:
 	mkdir -p "$$bins" "$$cache"; \
 	: > "$$bins/manifest.txt"; \
 	idx=0; \
-	for pkg in $$($(GO) list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./internal/... ./examples/...); do \
+	for pkg in $$($(GO) list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./internal ./examples/...); do \
 		dir=$$($(GO) list -f '{{.Dir}}' "$$pkg"); \
 		idx=$$((idx + 1)); \
 		printf '%s %s %s\n' "$$idx" "$$pkg" "$$dir" >> "$$bins/manifest.txt"; \
 	done; \
+	sed -n 's/^func \(Test[A-Za-z0-9]*\)(.*/\1/p' internal/kernel_test.go internal/stdlib_test.go | grep -v '^TestStdlibAudit$$' | paste -sd '|' - > "$$bins/internal.run"; \
 	xargs -P "$$(nproc 2>/dev/null || echo 4)" -n 3 sh -c ' \
 		bins="$$1"; go_bin="$$2"; idx="$$3"; pkg="$$4"; dir="$$5"; \
 		"$$go_bin" test -c -o "$$bins/$$idx.test" "$$pkg" \
@@ -238,14 +239,17 @@ kernel:
 		'set -u' \
 		'bins="$$1"; parallel="$$2"; suite_rc=0' \
 		'internal_bin=""; internal_dir=""' \
+		'internal_run=$$(cat "$$bins/internal.run")' \
 		'while read -r idx pkg dir; do' \
 		'	[ -n "$$idx" ] || continue' \
+		'	printf "\n@@RURAQ_PKG_START %s@@\n" "$$pkg"' \
 		'	if [ "$$pkg" = "ruraq.dev/internal" ]; then' \
 		'		internal_bin="$$bins/$$idx.test"' \
 		'		internal_dir="$$dir"' \
+		'		(cd "$$dir" && GOMEMLIMIT=1200MiB "$$bins/$$idx.test" -test.v -test.count=1 -test.run "^($$internal_run)$$" -test.parallel "$$parallel" 2>&1)' \
+		'	else' \
+		'		(cd "$$dir" && GOMEMLIMIT=1200MiB "$$bins/$$idx.test" -test.v -test.count=1 -test.parallel "$$parallel" 2>&1)' \
 		'	fi' \
-		'	printf "\n@@RURAQ_PKG_START %s@@\n" "$$pkg"' \
-		'	(cd "$$dir" && "$$bins/$$idx.test" -test.v -test.count=1 -test.run "^TestKernel_" -test.parallel "$$parallel" 2>&1)' \
 		'	rc=$$?' \
 		'	if [ "$$rc" -ne 0 ]; then suite_rc=1; fi' \
 		'	printf "\n@@RURAQ_PKG_END %s %d@@\n" "$$pkg" "$$rc"' \

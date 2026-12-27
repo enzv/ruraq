@@ -32,24 +32,7 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Profile(t *testing.T) {
-	a := []uintptr{0xffffffff81001000, 0xffffffff81002000, 0xffffffff81003000}
-	b := []uintptr{0xffffffff81001000, 0xffffffff81002000, 0xffffffff81004000}
-
-	idA1 := foldStack(a, len(a))
-	idA2 := foldStack(a, len(a))
-	if idA1 == 0 || idA1 != idA2 {
-		t.Fatalf("foldStack not deterministic: %#x vs %#x", idA1, idA2)
-	}
-	if idB := foldStack(b, len(b)); idB == idA1 {
-		t.Fatalf("distinct stacks collided: %#x", idB)
-	}
-	if idShort := foldStack(a, 2); idShort == idA1 {
-		t.Fatalf("depth truncation collided: %#x", idShort)
-	}
-}
-
-func TestNative_SampleRate(t *testing.T) {
+func TestSampleRate(t *testing.T) {
 	const trials = 4000
 
 	for _, rate := range []uint{0, 1} {
@@ -84,7 +67,24 @@ func TestNative_SampleRate(t *testing.T) {
 	}
 }
 
-func TestKernel_Profile(t *testing.T) {
+func TestProfile(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		a := []uintptr{0xffffffff81001000, 0xffffffff81002000, 0xffffffff81003000}
+		b := []uintptr{0xffffffff81001000, 0xffffffff81002000, 0xffffffff81004000}
+
+		idA1 := foldStack(a, len(a))
+		idA2 := foldStack(a, len(a))
+		if idA1 == 0 || idA1 != idA2 {
+			t.Fatalf("foldStack not deterministic: %#x vs %#x", idA1, idA2)
+		}
+		if idB := foldStack(b, len(b)); idB == idA1 {
+			t.Fatalf("distinct stacks collided: %#x", idB)
+		}
+		if idShort := foldStack(a, 2); idShort == idA1 {
+			t.Fatalf("depth truncation collided: %#x", idShort)
+		}
+	})
+
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

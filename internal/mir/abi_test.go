@@ -17,7 +17,7 @@ import (
 	"ruraq.dev/internal/isa"
 )
 
-func TestPlanSubprogramABI_RegAndFrame(t *testing.T) {
+func TestPlanSubprogramABIRegAndFrame(t *testing.T) {
 	sizes := &types.StdSizes{WordSize: 8, MaxAlign: 8}
 
 	// Small scalar signature uses RegABI.

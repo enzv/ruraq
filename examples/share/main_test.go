@@ -40,62 +40,62 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Share(t *testing.T) {
-	const elephantFlow uint32 = 0xdeadbeef
-	const elephantPkts uint32 = 5000
+func TestShare(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		const elephantFlow uint32 = 0xdeadbeef
+		const elephantPkts uint32 = 5000
 
-	var ws SketchWorkspace
-	record := func(flowID, pkts uint32) {
-		cols := cmsColumns(flowID)
-		for row := range cmsRows {
-			ws.Table[row][cols[row]] += pkts
+		var ws SketchWorkspace
+		record := func(flowID, pkts uint32) {
+			cols := cmsColumns(flowID)
+			for row := range cmsRows {
+				ws.Table[row][cols[row]] += pkts
+			}
+			est := min4(
+				ws.Table[0][cols[0]],
+				ws.Table[1][cols[1]],
+				ws.Table[2][cols[2]],
+				ws.Table[3][cols[3]],
+			)
+			ws.TotalFlows++
+			ws.TotalPackets += pkts
+			if est > ws.BestCount {
+				ws.BestCount = est
+				ws.BestFlow = flowID
+			}
 		}
-		est := min4(
+
+		var expectedTotal uint32
+		for i := uint32(1); i <= 20; i++ {
+			pkts := i * 5
+			record(0x1000+i, pkts)
+			expectedTotal += pkts
+		}
+		record(elephantFlow, elephantPkts)
+		expectedTotal += elephantPkts
+
+		if ws.BestFlow != elephantFlow {
+			t.Fatalf("BestFlow = %#x, want %#x", ws.BestFlow, elephantFlow)
+		}
+		if ws.BestCount < elephantPkts {
+			t.Fatalf("BestCount = %d, want >= %d (CMS never underestimates)", ws.BestCount, elephantPkts)
+		}
+		if ws.TotalFlows != 21 || ws.TotalPackets != expectedTotal {
+			t.Fatalf("totals = (%d flows, %d pkts), want (21, %d)", ws.TotalFlows, ws.TotalPackets, expectedTotal)
+		}
+
+		cols := cmsColumns(elephantFlow)
+		minEst := min4(
 			ws.Table[0][cols[0]],
 			ws.Table[1][cols[1]],
 			ws.Table[2][cols[2]],
 			ws.Table[3][cols[3]],
 		)
-		ws.TotalFlows++
-		ws.TotalPackets += pkts
-		if est > ws.BestCount {
-			ws.BestCount = est
-			ws.BestFlow = flowID
+		if ws.BestCount != minEst {
+			t.Fatalf("BestCount = %d, want row minimum %d", ws.BestCount, minEst)
 		}
-	}
+	})
 
-	var expectedTotal uint32
-	for i := uint32(1); i <= 20; i++ {
-		pkts := i * 5
-		record(0x1000+i, pkts)
-		expectedTotal += pkts
-	}
-	record(elephantFlow, elephantPkts)
-	expectedTotal += elephantPkts
-
-	if ws.BestFlow != elephantFlow {
-		t.Fatalf("BestFlow = %#x, want %#x", ws.BestFlow, elephantFlow)
-	}
-	if ws.BestCount < elephantPkts {
-		t.Fatalf("BestCount = %d, want >= %d (CMS never underestimates)", ws.BestCount, elephantPkts)
-	}
-	if ws.TotalFlows != 21 || ws.TotalPackets != expectedTotal {
-		t.Fatalf("totals = (%d flows, %d pkts), want (21, %d)", ws.TotalFlows, ws.TotalPackets, expectedTotal)
-	}
-
-	cols := cmsColumns(elephantFlow)
-	minEst := min4(
-		ws.Table[0][cols[0]],
-		ws.Table[1][cols[1]],
-		ws.Table[2][cols[2]],
-		ws.Table[3][cols[3]],
-	)
-	if ws.BestCount != minEst {
-		t.Fatalf("BestCount = %d, want row minimum %d", ws.BestCount, minEst)
-	}
-}
-
-func TestKernel_Share(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

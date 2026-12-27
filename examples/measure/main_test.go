@@ -63,39 +63,39 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Measure(t *testing.T) {
-	cases := []struct {
-		name string
-		ns   uint64
-		want uint32
-	}{
-		{name: "0ns", ns: 0, want: 0},
-		{name: "1ns", ns: 1, want: 1},
-		{name: "15ns", ns: 15, want: 15},
-		{name: "16ns", ns: 16, want: 16},
-		{name: "31ns", ns: 31, want: 23},
-		{name: "32ns", ns: 32, want: 24},
-		{name: "1us", ns: 1_000, want: 63},
-		{name: "10us", ns: 10_000, want: 89},
-		{name: "1ms", ns: 1_000_000, want: 143},
-		{name: "1s", ns: 1_000_000_000, want: 222},
-		{name: "clamped", ns: 1 << 40, want: numBuckets - 1},
-	}
-
-	var prev uint32
-	for _, tc := range cases {
-		got := hdrBucket(tc.ns)
-		if got != tc.want {
-			t.Errorf("hdrBucket(%s=%d) = %d, want %d", tc.name, tc.ns, got, tc.want)
+func TestMeasure(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ns   uint64
+			want uint32
+		}{
+			{name: "0ns", ns: 0, want: 0},
+			{name: "1ns", ns: 1, want: 1},
+			{name: "15ns", ns: 15, want: 15},
+			{name: "16ns", ns: 16, want: 16},
+			{name: "31ns", ns: 31, want: 23},
+			{name: "32ns", ns: 32, want: 24},
+			{name: "1us", ns: 1_000, want: 63},
+			{name: "10us", ns: 10_000, want: 89},
+			{name: "1ms", ns: 1_000_000, want: 143},
+			{name: "1s", ns: 1_000_000_000, want: 222},
+			{name: "clamped", ns: 1 << 40, want: numBuckets - 1},
 		}
-		if got < prev {
-			t.Errorf("hdrBucket not monotonic at %s: %d < %d", tc.name, got, prev)
-		}
-		prev = got
-	}
-}
 
-func TestKernel_Measure(t *testing.T) {
+		var prev uint32
+		for _, tc := range cases {
+			got := hdrBucket(tc.ns)
+			if got != tc.want {
+				t.Errorf("hdrBucket(%s=%d) = %d, want %d", tc.name, tc.ns, got, tc.want)
+			}
+			if got < prev {
+				t.Errorf("hdrBucket not monotonic at %s: %d < %d", tc.name, got, prev)
+			}
+			prev = got
+		}
+	})
+
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

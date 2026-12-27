@@ -148,68 +148,68 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Rewrite(t *testing.T) {
-	oldGens := generations
-	oldActive := activeGen
-	oldReplicas := serviceReplicas
-	oldAllow := bindAllowlist
-	oldRR := rrCounter
-	defer func() {
-		generations = oldGens
-		activeGen = oldActive
-		serviceReplicas = oldReplicas
-		bindAllowlist = oldAllow
-		rrCounter = oldRR
-	}()
+func TestRewrite(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		oldGens := generations
+		oldActive := activeGen
+		oldReplicas := serviceReplicas
+		oldAllow := bindAllowlist
+		oldRR := rrCounter
+		defer func() {
+			generations = oldGens
+			activeGen = oldActive
+			serviceReplicas = oldReplicas
+			bindAllowlist = oldAllow
+			rrCounter = oldRR
+		}()
 
-	vip := netip.MustParseAddrPort("10.96.0.10:8080")
-	vipIP := vip.Addr().As4()
-	blue0 := netip.MustParseAddrPort("10.0.1.1:9001")
-	blue1 := netip.MustParseAddrPort("10.0.1.2:9002")
-	green0 := netip.MustParseAddrPort("10.0.2.1:9101")
+		vip := netip.MustParseAddrPort("10.96.0.10:8080")
+		vipIP := vip.Addr().As4()
+		blue0 := netip.MustParseAddrPort("10.0.1.1:9001")
+		blue1 := netip.MustParseAddrPort("10.0.1.2:9002")
+		green0 := netip.MustParseAddrPort("10.0.2.1:9101")
 
-	generations[0] = map[VIPSlot]Backend{
-		{IPv4: vipIP, Port: vip.Port(), Slot: 0}: {IPv4: blue0.Addr().As4(), Port: blue0.Port()},
-		{IPv4: vipIP, Port: vip.Port(), Slot: 1}: {IPv4: blue1.Addr().As4(), Port: blue1.Port()},
-	}
-	generations[1] = map[VIPSlot]Backend{
-		{IPv4: vipIP, Port: vip.Port(), Slot: 0}: {IPv4: green0.Addr().As4(), Port: green0.Port()},
-		{IPv4: vipIP, Port: vip.Port(), Slot: 1}: {IPv4: green0.Addr().As4(), Port: green0.Port()},
-	}
-	serviceReplicas = map[VIPKey]uint32{
-		{IPv4: vipIP, Port: vip.Port()}: 2,
-	}
-	activeGen[0] = 0
-	rrCounter[0] = 0
-	bindAllowlist = map[uint16]uint8{443: 1}
+		generations[0] = map[VIPSlot]Backend{
+			{IPv4: vipIP, Port: vip.Port(), Slot: 0}: {IPv4: blue0.Addr().As4(), Port: blue0.Port()},
+			{IPv4: vipIP, Port: vip.Port(), Slot: 1}: {IPv4: blue1.Addr().As4(), Port: blue1.Port()},
+		}
+		generations[1] = map[VIPSlot]Backend{
+			{IPv4: vipIP, Port: vip.Port(), Slot: 0}: {IPv4: green0.Addr().As4(), Port: green0.Port()},
+			{IPv4: vipIP, Port: vip.Port(), Slot: 1}: {IPv4: green0.Addr().As4(), Port: green0.Port()},
+		}
+		serviceReplicas = map[VIPKey]uint32{
+			{IPv4: vipIP, Port: vip.Port()}: 2,
+		}
+		activeGen[0] = 0
+		rrCounter[0] = 0
+		bindAllowlist = map[uint16]uint8{443: 1}
 
-	// 1. Round-robin across Blue generation replicas on Connect4 and SendMsg4.
-	var sa ruraq.SockAddr
-	_ = sa.SetAddrPort(vip)
-	if !Connect4(&sa) || sa.AddrPort() != blue0 {
-		t.Fatalf("Connect4(blue slot 0) = %v, want %v", sa.AddrPort(), blue0)
-	}
-	_ = sa.SetAddrPort(vip)
-	if !SendMsg4(&sa) || sa.AddrPort() != blue1 {
-		t.Fatalf("SendMsg4(blue slot 1) = %v, want %v", sa.AddrPort(), blue1)
-	}
+		// 1. Round-robin across Blue generation replicas on Connect4 and SendMsg4.
+		var sa ruraq.SockAddr
+		_ = sa.SetAddrPort(vip)
+		if !Connect4(&sa) || sa.AddrPort() != blue0 {
+			t.Fatalf("Connect4(blue slot 0) = %v, want %v", sa.AddrPort(), blue0)
+		}
+		_ = sa.SetAddrPort(vip)
+		if !SendMsg4(&sa) || sa.AddrPort() != blue1 {
+			t.Fatalf("SendMsg4(blue slot 1) = %v, want %v", sa.AddrPort(), blue1)
+		}
 
-	// 2. Atomic flip to Green generation.
-	activeGen[0] = 1
-	_ = sa.SetAddrPort(vip)
-	if !Connect4(&sa) || sa.AddrPort() != green0 {
-		t.Fatalf("Connect4(green) = %v, want %v", sa.AddrPort(), green0)
-	}
+		// 2. Atomic flip to Green generation.
+		activeGen[0] = 1
+		_ = sa.SetAddrPort(vip)
+		if !Connect4(&sa) || sa.AddrPort() != green0 {
+			t.Fatalf("Connect4(green) = %v, want %v", sa.AddrPort(), green0)
+		}
 
-	// 3. Bind4 allows privileged allowlisted port without modifying address.
-	bindEP := netip.MustParseAddrPort("127.0.0.1:443")
-	_ = sa.SetAddrPort(bindEP)
-	if !Bind4(&sa) || sa.AddrPort() != bindEP {
-		t.Fatalf("Bind4(443) failed or mutated address: %v", sa.AddrPort())
-	}
-}
+		// 3. Bind4 allows privileged allowlisted port without modifying address.
+		bindEP := netip.MustParseAddrPort("127.0.0.1:443")
+		_ = sa.SetAddrPort(bindEP)
+		if !Bind4(&sa) || sa.AddrPort() != bindEP {
+			t.Fatalf("Bind4(443) failed or mutated address: %v", sa.AddrPort())
+		}
+	})
 
-func TestKernel_Rewrite(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

@@ -74,125 +74,125 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Steer(t *testing.T) {
-	oldTable := portTable
-	oldEpoch := clockEpoch
-	oldFlags := steerFlags.Load()
-	defer func() {
-		portTable = oldTable
-		clockEpoch = oldEpoch
-		steerFlags.Store(oldFlags)
-	}()
-	portTable = make(map[uint16]*portLimiter)
-	clockEpoch = map[uint32]time.Time{0: time.Now()}
-	steerFlags.Store(0)
+func TestSteer(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		oldTable := portTable
+		oldEpoch := clockEpoch
+		oldFlags := steerFlags.Load()
+		defer func() {
+			portTable = oldTable
+			clockEpoch = oldEpoch
+			steerFlags.Store(oldFlags)
+		}()
+		portTable = make(map[uint16]*portLimiter)
+		clockEpoch = map[uint32]time.Time{0: time.Now()}
+		steerFlags.Store(0)
 
-	const targetPort uint16 = 9000
-	portTable[targetPort] = &portLimiter{
-		Tokens:     2,
-		RatePerSec: 1,
-		Burst:      2,
-	}
-
-	// IPv4 packet carrying 12 bytes of IP options (IHL = 8 -> 32-byte IP header).
-	pkt := buildIPv4WithOptionsPacket(12, unix.IPPROTO_TCP, 45000, targetPort)
-
-	// 1. Token bucket allows burst of 2 packets, then drops without tripping breaker yet.
-	for i := range 2 {
-		if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Pass {
-			t.Fatalf("burst packet %d = %v, want Pass", i, got)
+		const targetPort uint16 = 9000
+		portTable[targetPort] = &portLimiter{
+			Tokens:     2,
+			RatePerSec: 1,
+			Burst:      2,
 		}
-	}
-	if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
-		t.Fatalf("exhausted packet = %v, want Drop", got)
-	}
-	if got := steerFlags.Load(); got != 0 {
-		t.Fatalf("steerFlags before trip = %#x, want 0", got)
-	}
 
-	// 2. Continue dropping until circuitTripThreshold trips the circuit breaker
-	// and transitions steerFlags atomically via CompareAndSwap.
-	for i := uint64(1); i < circuitTripThreshold; i++ {
+		// IPv4 packet carrying 12 bytes of IP options (IHL = 8 -> 32-byte IP header).
+		pkt := buildIPv4WithOptionsPacket(12, unix.IPPROTO_TCP, 45000, targetPort)
+
+		// 1. Token bucket allows burst of 2 packets, then drops without tripping breaker yet.
+		for i := range 2 {
+			if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Pass {
+				t.Fatalf("burst packet %d = %v, want Pass", i, got)
+			}
+		}
 		if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
-			t.Fatalf("streak drop %d = %v, want Drop", i, got)
+			t.Fatalf("exhausted packet = %v, want Drop", got)
 		}
-	}
-	st := portTable[targetPort]
-	if st.TrippedUntilNs == 0 {
-		t.Fatal("expected circuit breaker to trip after consecutive drops")
-	}
-	wantNFMask := flagBreakerOpen | flagAlertArmed | flagHookNF
-	if got := steerFlags.Load(); got != wantNFMask {
-		t.Fatalf("steerFlags after Netfilter trip = %#x, want %#x", got, wantNFMask)
-	}
+		if got := steerFlags.Load(); got != 0 {
+			t.Fatalf("steerFlags before trip = %#x, want 0", got)
+		}
 
-	// 3. Even if tokens are replenished while tripped, breaker keeps dropping,
-	// and a concurrent SkLookup drop atomically adds flagHookLookup via CompareAndSwap.
-	st.Tokens = 2
-	if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
-		t.Fatalf("tripped breaker verdict = %v, want Drop", got)
-	}
-	if allowPort(targetPort, monotonicNowNs(), flagHookLookup) {
-		t.Fatal("allowPort while tripped = true, want false")
-	}
-	wantBothMask := flagBreakerOpen | flagAlertArmed | flagHookNF | flagHookLookup
-	if got := steerFlags.Load(); got != wantBothMask {
-		t.Fatalf("steerFlags after SkLookup drop = %#x, want %#x", got, wantBothMask)
-	}
+		// 2. Continue dropping until circuitTripThreshold trips the circuit breaker
+		// and transitions steerFlags atomically via CompareAndSwap.
+		for i := uint64(1); i < circuitTripThreshold; i++ {
+			if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
+				t.Fatalf("streak drop %d = %v, want Drop", i, got)
+			}
+		}
+		st := portTable[targetPort]
+		if st.TrippedUntilNs == 0 {
+			t.Fatal("expected circuit breaker to trip after consecutive drops")
+		}
+		wantNFMask := flagBreakerOpen | flagAlertArmed | flagHookNF
+		if got := steerFlags.Load(); got != wantNFMask {
+			t.Fatalf("steerFlags after Netfilter trip = %#x, want %#x", got, wantNFMask)
+		}
 
-	// 4. Advance logical clock past cooldown -> breaker closes and refills,
-	// and clearBreakerOpen clears active bits via And while retaining flagAlertArmed.
-	clockEpoch[0] = clockEpoch[0].Add(-6 * time.Second)
-	if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Pass {
-		t.Fatalf("post-cooldown verdict = %v, want Pass", got)
-	}
-	if st.TrippedUntilNs != 0 || st.DroppedStreak != 0 {
-		t.Fatalf("breaker state after recovery = (tripped=%d, streak=%d), want (0, 0)", st.TrippedUntilNs, st.DroppedStreak)
-	}
-	if got := steerFlags.Load(); got != flagAlertArmed {
-		t.Fatalf("steerFlags after recovery = %#x, want %#x (alert preserved)", got, flagAlertArmed)
-	}
+		// 3. Even if tokens are replenished while tripped, breaker keeps dropping,
+		// and a concurrent SkLookup drop atomically adds flagHookLookup via CompareAndSwap.
+		st.Tokens = 2
+		if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
+			t.Fatalf("tripped breaker verdict = %v, want Drop", got)
+		}
+		if allowPort(targetPort, monotonicNowNs(), flagHookLookup) {
+			t.Fatal("allowPort while tripped = true, want false")
+		}
+		wantBothMask := flagBreakerOpen | flagAlertArmed | flagHookNF | flagHookLookup
+		if got := steerFlags.Load(); got != wantBothMask {
+			t.Fatalf("steerFlags after SkLookup drop = %#x, want %#x", got, wantBothMask)
+		}
 
-	// 5. Direct unit validation of lock-free CompareAndSwap and And transitions.
-	steerFlags.Store(0)
-	if !markBreakerOpen(flagHookNF) {
-		t.Fatal("first markBreakerOpen(flagHookNF) = false, want true (claimed 0->1)")
-	}
-	if markBreakerOpen(flagHookNF) {
-		t.Fatal("duplicate markBreakerOpen(flagHookNF) = true, want false")
-	}
-	if markBreakerOpen(flagHookLookup) {
-		t.Fatal("second-hook markBreakerOpen(flagHookLookup) = true, want false (already open)")
-	}
-	if got := steerFlags.Load(); got != wantBothMask {
-		t.Fatalf("steerFlags after both hooks = %#x, want %#x", got, wantBothMask)
-	}
-	if prev := clearBreakerOpen(); prev != wantBothMask {
-		t.Fatalf("clearBreakerOpen() returned %#x, want %#x", prev, wantBothMask)
-	}
-	if got := steerFlags.Load(); got != flagAlertArmed {
-		t.Fatalf("steerFlags after clearBreakerOpen = %#x, want %#x", got, flagAlertArmed)
-	}
-	if prev := steerFlags.And(^flagAlertArmed); prev != flagAlertArmed {
-		t.Fatalf("steerFlags.And(^flagAlertArmed) = %#x, want %#x", prev, flagAlertArmed)
-	}
-	if got := steerFlags.Load(); got != 0 {
-		t.Fatalf("steerFlags after alert clear = %#x, want 0", got)
-	}
+		// 4. Advance logical clock past cooldown -> breaker closes and refills,
+		// and clearBreakerOpen clears active bits via And while retaining flagAlertArmed.
+		clockEpoch[0] = clockEpoch[0].Add(-6 * time.Second)
+		if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Pass {
+			t.Fatalf("post-cooldown verdict = %v, want Pass", got)
+		}
+		if st.TrippedUntilNs != 0 || st.DroppedStreak != 0 {
+			t.Fatalf("breaker state after recovery = (tripped=%d, streak=%d), want (0, 0)", st.TrippedUntilNs, st.DroppedStreak)
+		}
+		if got := steerFlags.Load(); got != flagAlertArmed {
+			t.Fatalf("steerFlags after recovery = %#x, want %#x (alert preserved)", got, flagAlertArmed)
+		}
 
-	// 6. Malformed IPv4 IHL (< 5) is dropped; unconfigured port passes.
-	badIHL := make([]byte, 24)
-	badIHL[0] = 0x43 // IPv4, IHL=3 (<5)
-	badIHL[9] = unix.IPPROTO_TCP
-	if got := FilterNetfilter(&ruraq.Netfilter{Data: badIHL}); got != ruraq.Drop {
-		t.Fatalf("malformed IHL verdict = %v, want Drop", got)
-	}
-	if !LookupSocket(&ruraq.SocketLookup{}) {
-		t.Fatal("LookupSocket(unconfigured port 0) = false, want true")
-	}
-}
+		// 5. Direct unit validation of lock-free CompareAndSwap and And transitions.
+		steerFlags.Store(0)
+		if !markBreakerOpen(flagHookNF) {
+			t.Fatal("first markBreakerOpen(flagHookNF) = false, want true (claimed 0->1)")
+		}
+		if markBreakerOpen(flagHookNF) {
+			t.Fatal("duplicate markBreakerOpen(flagHookNF) = true, want false")
+		}
+		if markBreakerOpen(flagHookLookup) {
+			t.Fatal("second-hook markBreakerOpen(flagHookLookup) = true, want false (already open)")
+		}
+		if got := steerFlags.Load(); got != wantBothMask {
+			t.Fatalf("steerFlags after both hooks = %#x, want %#x", got, wantBothMask)
+		}
+		if prev := clearBreakerOpen(); prev != wantBothMask {
+			t.Fatalf("clearBreakerOpen() returned %#x, want %#x", prev, wantBothMask)
+		}
+		if got := steerFlags.Load(); got != flagAlertArmed {
+			t.Fatalf("steerFlags after clearBreakerOpen = %#x, want %#x", got, flagAlertArmed)
+		}
+		if prev := steerFlags.And(^flagAlertArmed); prev != flagAlertArmed {
+			t.Fatalf("steerFlags.And(^flagAlertArmed) = %#x, want %#x", prev, flagAlertArmed)
+		}
+		if got := steerFlags.Load(); got != 0 {
+			t.Fatalf("steerFlags after alert clear = %#x, want 0", got)
+		}
 
-func TestKernel_Steer(t *testing.T) {
+		// 6. Malformed IPv4 IHL (< 5) is dropped; unconfigured port passes.
+		badIHL := make([]byte, 24)
+		badIHL[0] = 0x43 // IPv4, IHL=3 (<5)
+		badIHL[9] = unix.IPPROTO_TCP
+		if got := FilterNetfilter(&ruraq.Netfilter{Data: badIHL}); got != ruraq.Drop {
+			t.Fatalf("malformed IHL verdict = %v, want Drop", got)
+		}
+		if !LookupSocket(&ruraq.SocketLookup{}) {
+			t.Fatal("LookupSocket(unconfigured port 0) = false, want true")
+		}
+	})
+
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

@@ -81,36 +81,36 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Extend(t *testing.T) {
-	// Illegal TCP SYN+FIN and NULL scans must be dropped by base policy.
-	synFin := buildTCPPacket(80, uint8(tcpFlagSYN|tcpFlagFIN), [4]byte{'G', 'E', 'T', ' '})
-	if got := InspectL4L7(&ruraq.XDP{Data: synFin}); got != ruraq.Drop {
-		t.Fatalf("InspectL4L7(SYN+FIN) = %v, want Drop", got)
-	}
-	nullScan := buildTCPPacket(80, 0, [4]byte{})
-	if got := InspectL4L7(&ruraq.XDP{Data: nullScan}); got != ruraq.Drop {
-		t.Fatalf("InspectL4L7(NULL) = %v, want Drop", got)
-	}
-	normalSYN := buildTCPPacket(443, uint8(tcpFlagSYN), [4]byte{'G', 'E', 'T', ' '})
-	if got := InspectL4L7(&ruraq.XDP{Data: normalSYN}); got != ruraq.Pass {
-		t.Fatalf("InspectL4L7(SYN) = %v, want Pass", got)
-	}
+func TestExtend(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		// Illegal TCP SYN+FIN and NULL scans must be dropped by base policy.
+		synFin := buildTCPPacket(80, uint8(tcpFlagSYN|tcpFlagFIN), [4]byte{'G', 'E', 'T', ' '})
+		if got := InspectL4L7(&ruraq.XDP{Data: synFin}); got != ruraq.Drop {
+			t.Fatalf("InspectL4L7(SYN+FIN) = %v, want Drop", got)
+		}
+		nullScan := buildTCPPacket(80, 0, [4]byte{})
+		if got := InspectL4L7(&ruraq.XDP{Data: nullScan}); got != ruraq.Drop {
+			t.Fatalf("InspectL4L7(NULL) = %v, want Drop", got)
+		}
+		normalSYN := buildTCPPacket(443, uint8(tcpFlagSYN), [4]byte{'G', 'E', 'T', ' '})
+		if got := InspectL4L7(&ruraq.XDP{Data: normalSYN}); got != ruraq.Pass {
+			t.Fatalf("InspectL4L7(SYN) = %v, want Pass", got)
+		}
 
-	// Memcached amplification signature passes base policy, dropped by hot-patch.
-	ampSig := binary.BigEndian.Uint32([]byte("stat"))
-	udpAmp := buildUDPPacket(11211, [4]byte{'s', 't', 'a', 't'})
-	if got := InspectL4L7(&ruraq.XDP{Data: udpAmp}); got != ruraq.Pass {
-		t.Fatalf("base InspectL4L7(UDP stat) = %v, want Pass", got)
-	}
-	if got := plugin.EvaluatePayloadHotPatch(unix.IPPROTO_UDP, 11211, ampSig); got != actionDrop {
-		t.Fatalf("plugin EvaluatePayloadHotPatch(UDP stat) = %d, want actionDrop (%d)", got, actionDrop)
-	}
-	if got := plugin.EvaluatePayloadHotPatch(unix.IPPROTO_UDP, 11211, 0x01020304); got != actionPass {
-		t.Fatalf("plugin EvaluatePayloadHotPatch(benign UDP) = %d, want actionPass (%d)", got, actionPass)
-	}
-}
+		// Memcached amplification signature passes base policy, dropped by hot-patch.
+		ampSig := binary.BigEndian.Uint32([]byte("stat"))
+		udpAmp := buildUDPPacket(11211, [4]byte{'s', 't', 'a', 't'})
+		if got := InspectL4L7(&ruraq.XDP{Data: udpAmp}); got != ruraq.Pass {
+			t.Fatalf("base InspectL4L7(UDP stat) = %v, want Pass", got)
+		}
+		if got := plugin.EvaluatePayloadHotPatch(unix.IPPROTO_UDP, 11211, ampSig); got != actionDrop {
+			t.Fatalf("plugin EvaluatePayloadHotPatch(UDP stat) = %d, want actionDrop (%d)", got, actionDrop)
+		}
+		if got := plugin.EvaluatePayloadHotPatch(unix.IPPROTO_UDP, 11211, 0x01020304); got != actionPass {
+			t.Fatalf("plugin EvaluatePayloadHotPatch(benign UDP) = %d, want actionPass (%d)", got, actionPass)
+		}
+	})
 
-func TestKernel_Extend(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}

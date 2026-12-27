@@ -22,6 +22,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
 )
 
@@ -3132,7 +3133,7 @@ func splitNilCheck(fn *FunctionIR, state objectLifeState, cond ValueID, match fu
 }
 
 func resourceSourceError(fn *FunctionIR, pos token.Pos, msg string) error {
-	formatted := FormatError("%s", msg)
+	formatted := diag.WrapCode(diag.CodeOwnership, FormatError("%s", msg))
 	if fn != nil && fn.Source != nil && fn.Source.Fset != nil {
 		return wrapSourceError(fn.Source.Fset, pos, formatted)
 	}
@@ -3842,7 +3843,7 @@ func validateKptrSlot(module *ModuleIR, fn *FunctionIR, slot *ValueIR, resources
 	}
 	field := slot.Def
 	if field == nil || field.Operation != IROpFieldAddr || len(field.Args) == 0 {
-		return kptrSlotTarget{}, FormatError("slot must be a package-level Kptr variable or the address of a top-level Kptr field in a map value")
+		return kptrSlotTarget{}, diag.WrapCode(diag.CodeOwnership, FormatError("slot must be a package-level Kptr variable or the address of a top-level Kptr field in a map value"))
 	}
 	lv := fn.Value(field.Args[0])
 	if lv == nil || lv.Def == nil {

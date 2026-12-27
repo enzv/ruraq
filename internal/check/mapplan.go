@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
 	"ruraq.dev/internal/obj"
 )
@@ -1507,7 +1508,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	switch {
 	case resource.Kind == ebpf.RingBuf || resource.Kind == ebpf.UserRingbuf:
 		if !isFixedLayoutBPFType(resource.ValueType, make(map[types.Type]bool)) {
-			return mapResource{}, mapError("ruraq: ring buffer %q requires an event composed of fixed-size scalar fields", global.Name)
+			return mapResource{}, diag.WrapCode(diag.CodeTypeLayout, mapError("ruraq: ring buffer %q requires an event composed of fixed-size scalar fields", global.Name))
 		}
 		eventSize := pkg.TypesSizes.Sizeof(resource.ValueType)
 		if eventSize <= 0 || eventSize > maxStackBytes {
@@ -1516,7 +1517,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		resource.ValueSize = int(eventSize)
 	case resource.Kind == ebpf.PerfEventArray:
 		if !isFixedLayoutBPFType(resource.EventType, make(map[types.Type]bool)) {
-			return mapResource{}, mapError("ruraq: perf event array %q requires an event composed of fixed-size scalar fields", global.Name)
+			return mapResource{}, diag.WrapCode(diag.CodeTypeLayout, mapError("ruraq: perf event array %q requires an event composed of fixed-size scalar fields", global.Name))
 		}
 		eventSize := pkg.TypesSizes.Sizeof(resource.EventType)
 		if eventSize <= 0 || eventSize > maxStackBytes {
@@ -4193,11 +4194,11 @@ func validateKfuncExecutionContract(op KernelOperationContract, prog Contract, e
 			}
 		}
 		if !allowed {
-			return FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.Symbol, entryName, prog.Kind)
+			return diag.WrapCode(diag.CodeCapability, FormatError("%s: requires an admitted execution contract; reached from %s (%s)", op.Symbol, entryName, prog.Kind))
 		}
 	}
 	if policy.RequireSleepable && prog.Kind != ebpf.Syscall && prog.Flags&bpfFlagSleepable == 0 {
-		return FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.Symbol, entryName, prog.Section)
+		return diag.WrapCode(diag.CodeCapability, FormatError("%s: requires an admitted sleepable execution contract; reached from %s (%s)", op.Symbol, entryName, prog.Section))
 	}
 	if len(policy.AllowedHooks) != 0 {
 		hookAllowed := false
@@ -4208,12 +4209,12 @@ func validateKfuncExecutionContract(op KernelOperationContract, prog Contract, e
 			}
 		}
 		if !hookAllowed {
-			return FormatError("%s: hook %q is not in the admitted hook set (%s)", op.Symbol, prog.AttachTo, strings.Join(policy.AllowedHooks, ", "))
+			return diag.WrapCode(diag.CodeCapability, FormatError("%s: hook %q is not in the admitted hook set (%s)", op.Symbol, prog.AttachTo, strings.Join(policy.AllowedHooks, ", ")))
 		}
 	}
 	for _, forbidden := range policy.ForbiddenHooks {
 		if prog.AttachTo == forbidden || prog.TargetName == forbidden {
-			return FormatError("%s: socket kfunc set is not permitted for LSM hook %s", op.Symbol, forbidden)
+			return diag.WrapCode(diag.CodeCapability, FormatError("%s: socket kfunc set is not permitted for LSM hook %s", op.Symbol, forbidden))
 		}
 	}
 	return nil

@@ -16,6 +16,7 @@ import (
 	"github.com/cilium/ebpf/btf"
 
 	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/diag"
 	"ruraq.dev/internal/mir"
 )
 
@@ -1985,7 +1986,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 	}
 	maxBound, bounded := boundedByteSliceLength(b.irFunction.Value(sliceVal), b.analysis)
 	if !bounded || maxBound < 0 || maxBound > maxStackBytes {
-		return FormatError("kernelFile.ReadAt requires a statically bounded writable byte slice within the %d-byte BPF stack limit", maxStackBytes)
+		return diag.WrapCode(diag.CodeBounds, FormatError("kernelFile.ReadAt requires a statically bounded writable byte slice within the %d-byte BPF stack limit", maxStackBytes))
 	}
 
 	scratchDst := b.fileReadScratch

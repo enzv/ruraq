@@ -91,82 +91,82 @@ func TestLoadSpec(t *testing.T) {
 	}
 }
 
-func TestNative_Forward(t *testing.T) {
-	oldMetrics := metrics
-	oldUSID := localUSID
-	oldQUIC := quicConfig
-	defer func() {
-		metrics = oldMetrics
-		localUSID = oldUSID
-		quicConfig = oldQUIC
-	}()
-	metrics = [6]uint64{}
-	localUSID[0] = USIDPrefix{Block: [4]byte{0xfc, 0x00, 0x00, 0x00}, Enabled: 1}
-	quicConfig[0] = QUICConfig{MinLen: quicMinDatagram, MaxLen: quicMaxDatagram, Enabled: 1}
+func TestForward(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		oldMetrics := metrics
+		oldUSID := localUSID
+		oldQUIC := quicConfig
+		defer func() {
+			metrics = oldMetrics
+			localUSID = oldUSID
+			quicConfig = oldQUIC
+		}()
+		metrics = [6]uint64{}
+		localUSID[0] = USIDPrefix{Block: [4]byte{0xfc, 0x00, 0x00, 0x00}, Enabled: 1}
+		quicConfig[0] = QUICConfig{MinLen: quicMinDatagram, MaxLen: quicMaxDatagram, Enabled: 1}
 
-	localSeg := [16]byte{0xfc, 0x00, 0x00, 0x00, 0x01, 0x00}
-	foreignSeg := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01}
+		localSeg := [16]byte{0xfc, 0x00, 0x00, 0x00, 0x01, 0x00}
+		foreignSeg := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01}
 
-	// 1. Seg6Gate: valid active uSID passes; foreign uSID, bad RoutingType, or SegmentsLeft > LastEntry drops.
-	validSRv6 := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 1, 1, [][16]byte{foreignSeg, localSeg})
-	if got := Seg6Gate(&ruraq.LWT{Data: validSRv6}); got != ruraq.Pass {
-		t.Fatalf("Seg6Gate(valid uSID) = %v, want Pass", got)
-	}
-	badPrefix := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 0, 1, [][16]byte{foreignSeg, localSeg})
-	if got := Seg6Gate(&ruraq.LWT{Data: badPrefix}); got != ruraq.Drop {
-		t.Fatalf("Seg6Gate(foreign uSID) = %v, want Drop", got)
-	}
-	badLeft := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 2, 1, [][16]byte{localSeg, localSeg})
-	if got := Seg6Gate(&ruraq.LWT{Data: badLeft}); got != ruraq.Drop {
-		t.Fatalf("Seg6Gate(segmentsLeft>lastEntry) = %v, want Drop", got)
-	}
-	badType := buildSRv6Packet(ipv6NextRoute, 2, 0, 0, [][16]byte{localSeg})
-	if got := Seg6Gate(&ruraq.LWT{Data: badType}); got != ruraq.Drop {
-		t.Fatalf("Seg6Gate(routingType=2) = %v, want Drop", got)
-	}
-
-	// 2. TunnelIn: RFC 2827 anti-spoofing and length checks.
-	validV4 := buildIPv4Packet(5, 28, [4]byte{198, 51, 100, 42}, 8)
-	if got := TunnelIn(&ruraq.LWT{Data: validV4}); got != ruraq.Pass {
-		t.Fatalf("TunnelIn(valid) = %v, want Pass", got)
-	}
-	for _, spoof := range [][4]byte{{0, 0, 0, 1}, {127, 0, 0, 1}, {224, 0, 0, 251}} {
-		pkt := buildIPv4Packet(5, 28, spoof, 8)
-		if got := TunnelIn(&ruraq.LWT{Data: pkt}); got != ruraq.Drop {
-			t.Fatalf("TunnelIn(spoof %v) = %v, want Drop", spoof, got)
+		// 1. Seg6Gate: valid active uSID passes; foreign uSID, bad RoutingType, or SegmentsLeft > LastEntry drops.
+		validSRv6 := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 1, 1, [][16]byte{foreignSeg, localSeg})
+		if got := Seg6Gate(&ruraq.LWT{Data: validSRv6}); got != ruraq.Pass {
+			t.Fatalf("Seg6Gate(valid uSID) = %v, want Pass", got)
 		}
-	}
-	truncV4 := buildIPv4Packet(5, 64, [4]byte{198, 51, 100, 42}, 8)
-	if got := TunnelIn(&ruraq.LWT{Data: truncV4}); got != ruraq.Drop {
-		t.Fatalf("TunnelIn(truncated TotalLen) = %v, want Drop", got)
-	}
+		badPrefix := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 0, 1, [][16]byte{foreignSeg, localSeg})
+		if got := Seg6Gate(&ruraq.LWT{Data: badPrefix}); got != ruraq.Drop {
+			t.Fatalf("Seg6Gate(foreign uSID) = %v, want Drop", got)
+		}
+		badLeft := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 2, 1, [][16]byte{localSeg, localSeg})
+		if got := Seg6Gate(&ruraq.LWT{Data: badLeft}); got != ruraq.Drop {
+			t.Fatalf("Seg6Gate(segmentsLeft>lastEntry) = %v, want Drop", got)
+		}
+		badType := buildSRv6Packet(ipv6NextRoute, 2, 0, 0, [][16]byte{localSeg})
+		if got := Seg6Gate(&ruraq.LWT{Data: badType}); got != ruraq.Drop {
+			t.Fatalf("Seg6Gate(routingType=2) = %v, want Drop", got)
+		}
 
-	// 3. SelectSocket: QUIC UDP datagram length window.
-	validQUIC := wrapUDP(buildQUICShortPayload(quicShortMinBytes + 8))
-	if !SelectSocket(&ruraq.ReusePort{Data: validQUIC}) {
-		t.Fatal("SelectSocket(valid QUIC datagram) = false, want true")
-	}
-	shortQUIC := wrapUDP(buildQUICShortPayload(8))
-	if SelectSocket(&ruraq.ReusePort{Data: shortQUIC}) {
-		t.Fatal("SelectSocket(undersized QUIC datagram) = true, want false")
-	}
-	oversizedQUIC := wrapUDP(buildQUICShortPayload(quicMaxDatagram))
-	if SelectSocket(&ruraq.ReusePort{Data: oversizedQUIC}) {
-		t.Fatal("SelectSocket(oversized QUIC datagram) = true, want false")
-	}
+		// 2. TunnelIn: RFC 2827 anti-spoofing and length checks.
+		validV4 := buildIPv4Packet(5, 28, [4]byte{198, 51, 100, 42}, 8)
+		if got := TunnelIn(&ruraq.LWT{Data: validV4}); got != ruraq.Pass {
+			t.Fatalf("TunnelIn(valid) = %v, want Pass", got)
+		}
+		for _, spoof := range [][4]byte{{0, 0, 0, 1}, {127, 0, 0, 1}, {224, 0, 0, 251}} {
+			pkt := buildIPv4Packet(5, 28, spoof, 8)
+			if got := TunnelIn(&ruraq.LWT{Data: pkt}); got != ruraq.Drop {
+				t.Fatalf("TunnelIn(spoof %v) = %v, want Drop", spoof, got)
+			}
+		}
+		truncV4 := buildIPv4Packet(5, 64, [4]byte{198, 51, 100, 42}, 8)
+		if got := TunnelIn(&ruraq.LWT{Data: truncV4}); got != ruraq.Drop {
+			t.Fatalf("TunnelIn(truncated TotalLen) = %v, want Drop", got)
+		}
 
-	if metrics[countSeg6OK] != 1 || metrics[countSeg6Drop] != 3 {
-		t.Fatalf("seg6 metrics = %d/%d, want 1/3", metrics[countSeg6OK], metrics[countSeg6Drop])
-	}
-	if metrics[countTunnelOK] != 1 || metrics[countTunnelDrop] != 4 {
-		t.Fatalf("tunnel metrics = %d/%d, want 1/4", metrics[countTunnelOK], metrics[countTunnelDrop])
-	}
-	if metrics[countReuseOK] != 1 || metrics[countReuseDrop] != 2 {
-		t.Fatalf("reuse metrics = %d/%d, want 1/2", metrics[countReuseOK], metrics[countReuseDrop])
-	}
-}
+		// 3. SelectSocket: QUIC UDP datagram length window.
+		validQUIC := wrapUDP(buildQUICShortPayload(quicShortMinBytes + 8))
+		if !SelectSocket(&ruraq.ReusePort{Data: validQUIC}) {
+			t.Fatal("SelectSocket(valid QUIC datagram) = false, want true")
+		}
+		shortQUIC := wrapUDP(buildQUICShortPayload(8))
+		if SelectSocket(&ruraq.ReusePort{Data: shortQUIC}) {
+			t.Fatal("SelectSocket(undersized QUIC datagram) = true, want false")
+		}
+		oversizedQUIC := wrapUDP(buildQUICShortPayload(quicMaxDatagram))
+		if SelectSocket(&ruraq.ReusePort{Data: oversizedQUIC}) {
+			t.Fatal("SelectSocket(oversized QUIC datagram) = true, want false")
+		}
 
-func TestKernel_Forward(t *testing.T) {
+		if metrics[countSeg6OK] != 1 || metrics[countSeg6Drop] != 3 {
+			t.Fatalf("seg6 metrics = %d/%d, want 1/3", metrics[countSeg6OK], metrics[countSeg6Drop])
+		}
+		if metrics[countTunnelOK] != 1 || metrics[countTunnelDrop] != 4 {
+			t.Fatalf("tunnel metrics = %d/%d, want 1/4", metrics[countTunnelOK], metrics[countTunnelDrop])
+		}
+		if metrics[countReuseOK] != 1 || metrics[countReuseDrop] != 2 {
+			t.Fatalf("reuse metrics = %d/%d, want 1/2", metrics[countReuseOK], metrics[countReuseDrop])
+		}
+	})
+
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}
