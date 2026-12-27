@@ -228,7 +228,7 @@ func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
 	}
 	return nil
 }
--- kernel515/task_regs_xdp.go --
+-- portable/task_regs_xdp.go --
 package testpkg
 
 import "ruraq.dev"
@@ -240,7 +240,7 @@ func TaskRegsInXDP(_ *ruraq.XDP) ruraq.Verdict {
 	}
 	return ruraq.Pass
 }
--- kernel515/sockopt_empty.go --
+-- portable/sockopt_empty.go --
 package testpkg
 
 import (
@@ -255,7 +255,7 @@ func SockOptEmpty(ops *ruraq.SockOps) bool {
 	_ = ops.SockOpt(unix.IPPROTO_TCP, unix.TCP_NODELAY, buf[:0])
 	return true
 }
--- kernel515/char_print_too_many.go --
+-- portable/char_print_too_many.go --
 package testpkg
 
 import "ruraq.dev"

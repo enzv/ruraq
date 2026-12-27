@@ -25,6 +25,13 @@ func FieldExists[T any](fieldPath string) bool {
 	panic(errIntrinsic)
 }
 
+// TypeMatches reports whether the KernelType projection T structurally matches
+// the target kernel's BTF type via BPF_CORE_TYPE_MATCHES. It panics when called
+// as an ordinary Go function.
+func TypeMatches[T any]() bool {
+	panic(errIntrinsic)
+}
+
 // Task is an opaque handle to Linux struct task_struct. References returned by
 // [CurrentTask], [TaskIter.Task], or [Task.Acquire] may be used in the current
 // BPF invocation. To read arbitrary task_struct fields via CO-RE, define a
@@ -58,6 +65,13 @@ var _ io.Closer = (*Task)(nil)
 // Close releases a live non-nil reference returned by Acquire and returns nil.
 // It panics when called as an ordinary Go method.
 func (t *Task) Close() error {
+	panic(errIntrinsic)
+}
+
+// ReadUser copies len(dst) bytes from address addr in the task's user-space
+// memory into dst via bpf_copy_from_user_task. Requires a GPL-compatible
+// sleepable BPF program. It panics when called as an ordinary Go method.
+func (t *Task) ReadUser(dst []byte, addr uintptr) error {
 	panic(errIntrinsic)
 }
 

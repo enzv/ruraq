@@ -95,20 +95,23 @@ const (
 	VerdictBitTx
 	VerdictBitRedirect
 	VerdictBitAborted
+	VerdictBitContinue
 
-	verdictABIBinary VerdictMask = 1 << 8
-	verdictABIXDP    VerdictMask = 2 << 8
-	verdictABITC     VerdictMask = 3 << 8
+	verdictABIBinary        VerdictMask = 1 << 8
+	verdictABIXDP           VerdictMask = 2 << 8
+	verdictABITC            VerdictMask = 3 << 8
+	verdictABIFlowDissector VerdictMask = 4 << 8
 
-	VerdictsNone   VerdictMask = 0
-	VerdictsBinary VerdictMask = VerdictBitDrop | VerdictBitPass | verdictABIBinary
-	VerdictsXDP    VerdictMask = VerdictBitAborted | VerdictBitDrop | VerdictBitPass | VerdictBitTx | VerdictBitRedirect | verdictABIXDP
-	VerdictsTC     VerdictMask = VerdictBitPass | VerdictBitDrop | VerdictBitRedirect | verdictABITC
-	VerdictsTCX    VerdictMask = VerdictBitNext | VerdictBitPass | VerdictBitDrop | VerdictBitRedirect | verdictABITC
-	VerdictsLWT    VerdictMask = VerdictBitPass | VerdictBitDrop | verdictABITC
+	VerdictsNone          VerdictMask = 0
+	VerdictsBinary        VerdictMask = VerdictBitDrop | VerdictBitPass | verdictABIBinary
+	VerdictsXDP           VerdictMask = VerdictBitAborted | VerdictBitDrop | VerdictBitPass | VerdictBitTx | VerdictBitRedirect | verdictABIXDP
+	VerdictsTC            VerdictMask = VerdictBitPass | VerdictBitDrop | VerdictBitRedirect | verdictABITC
+	VerdictsTCX           VerdictMask = VerdictBitNext | VerdictBitPass | VerdictBitDrop | VerdictBitRedirect | verdictABITC
+	VerdictsLWT           VerdictMask = VerdictBitPass | VerdictBitDrop | verdictABITC
+	VerdictsFlowDissector VerdictMask = VerdictBitDrop | VerdictBitPass | VerdictBitContinue | verdictABIFlowDissector
 )
 
-func (m VerdictMask) Allows(verdict uint8) bool { return verdict <= 5 && m&(1<<verdict) != 0 }
+func (m VerdictMask) Allows(verdict uint8) bool { return verdict <= 6 && m&(1<<verdict) != 0 }
 
 // ContractSpec is the master declarative specification for one Linux eBPF hook.
 type ContractSpec struct {
@@ -207,7 +210,7 @@ func buildContractSpecs() []ContractSpec {
 		"e": pf("bpf_sock_ops", "Operation:op:0 LocalPort:local_port:68"),
 		"f": pf("bpf_sk_lookup", "LocalPort:local_port:60"), "g": pf("", "Sample::0"),
 	}
-	vT := [5]VerdictMask{0, vB, VerdictsTC, VerdictsTCX, VerdictsLWT}
+	vT := [6]VerdictMask{0, vB, VerdictsTC, VerdictsTCX, VerdictsLWT, VerdictsFlowDissector}
 	for _, r := range st.Split(`*tracepoint|a||COB|Tracepoint
 perf_event|b||CO|PerfEvent|bpf_perf_event_data||a
 *raw_tp|c||COB|RawTracepoint
@@ -221,15 +224,24 @@ cgroup/getsockopt|i|e|O|SockOpt|bpf_sockopt|B|d
 cgroup/setsockopt|i|f|O|SockOpt|bpf_sockopt|B|d
 sockops|j|g|CO|SockOps|bpf_sock_ops|B|e
 sk_lookup|k|h|CO|SocketLookup|bpf_sk_lookup|B|f
-flow_dissector|l|i|PO|FlowDissector
+flow_dissector|l|i|PO|FlowDissector||F
 lirc_mode2|m|j|O|LIRCMode2|||g
 syscall|n||S|Syscall
 netfilter|o|k|O|Netfilter||B
 iter/task|p|l|O|TaskIter
 iter.s/task|p|l|OS|TaskIter
 iter/tcp|p|l|O||bpf_iter__tcp
+iter.s/tcp|p|l|OS||bpf_iter__tcp
 iter/udp|p|l|O||bpf_iter__udp
+iter.s/udp|p|l|OS||bpf_iter__udp
 iter/unix|p|l|O||bpf_iter__unix
+iter.s/unix|p|l|OS||bpf_iter__unix
+iter/cgroup|p|l|O||bpf_iter__cgroup
+iter.s/cgroup|p|l|OS||bpf_iter__cgroup
+iter/ksym|p|l|O||bpf_iter__ksym
+iter.s/ksym|p|l|OS||bpf_iter__ksym
+iter/bpf_link|p|l|O||bpf_iter__bpf_link
+iter.s/bpf_link|p|l|OS||bpf_iter__bpf_link
 .text|q||
 classifier|r||PCO|TC||T
 action|s||PCO|TC||T
@@ -265,10 +277,10 @@ sk_msg|z|v|PCO|SocketMessage||B
 		if sec[0] == '*' {
 			sec, m = sec[1:], mS
 		}
-		add(sec, m, ptL[decEnum(ab, p[1])], atL[decEnum(" "+ab, p[2])], fld(p, 4), fld(p, 5), cf(p[3]), vT[decEnum(" BT2L", fld(p, 6))], fM[fld(p, 7)])
+		add(sec, m, ptL[decEnum(ab, p[1])], atL[decEnum(" "+ab, p[2])], fld(p, 4), fld(p, 5), cf(p[3]), vT[decEnum(" BT2LF", fld(p, 6))], fM[fld(p, 7)])
 	}
 	ptRet, km, um := pf("", "*ReturnValue:ax:0"), eb.AttachTraceKprobeMulti, eb.AttachTraceUprobeMulti
-	for i, it := range st.Fields("kprobe:B kretprobe:1B ksyscall: kretsyscall:1 uprobe:BT uretprobe:1BT usdt:cT kprobe.multi: kretprobe.multi:1 uprobe.multi:T uretprobe.multi:1T") {
+	for i, it := range st.Fields("kprobe:B kretprobe:1B ksyscall: kretsyscall:1 uprobe:BT uretprobe:1BT uprobe.s:ST uretprobe.s:1ST usdt:cT usdt.s:cST kprobe.multi: kretprobe.multi:1 uprobe.multi:T uretprobe.multi:1T") {
 		sec, fl, _ := st.Cut(it, ":")
 		m, ctx, fs := mS, "Probe", []ContextField(nil)
 		if st.ContainsRune(fl, 'c') {
@@ -277,7 +289,7 @@ sk_msg|z|v|PCO|SocketMessage||B
 		if st.ContainsRune(fl, '1') {
 			ctx, fs = "RetProbe", ptRet
 		}
-		add(sec, m, eb.Kprobe, [11]eb.AttachType{0, 0, 0, 0, 0, 0, 0, km, km, um, um}[i], ctx, "bpf_user_pt_regs_t", fC|fO|cf(fl), 0, fs)
+		add(sec, m, eb.Kprobe, [14]eb.AttachType{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, km, km, um, um}[i], ctx, "bpf_user_pt_regs_t", fC|fO|cf(fl), 0, fs)
 	}
 	aX, aXD, aXC := eb.AttachXDP, eb.AttachXDPDevMap, eb.AttachXDPCPUMap
 	for i, s := range st.Fields("xdp xdp.frags xdp/devmap xdp/cpumap xdp.frags/devmap xdp.frags/cpumap") {
@@ -388,7 +400,9 @@ func VerdictABIValue(spec ContractSpec, v uint8) (int32, bool) {
 	case verdictABIXDP:
 		return [6]int32{1, 2, 0, 3, 4, 0}[v], true
 	case verdictABITC:
-		return [6]int32{2, 0, -1, 0, 7, 0}[v], true
+		return [7]int32{2, 0, -1, 0, 7, 0, 0}[v], true
+	case verdictABIFlowDissector:
+		return [7]int32{0, 1, 0, 0, 0, 0, 129}[v], true
 	}
 	return 0, false
 }

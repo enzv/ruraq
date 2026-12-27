@@ -47,6 +47,7 @@ type Module struct {
 	SourcePackagePath   string
 	IterNumLoops        map[*Block]*IterNumLoop
 	UsesIterNum         bool
+	UsesBPFLoop         bool
 }
 
 type IterNumLoop struct {
@@ -58,6 +59,7 @@ type IterNumLoop struct {
 	IndexType    types.Type
 	Start, End   ValueID
 	EndInclusive bool
+	UseBPFLoop   bool
 	CondInst     *Inst
 	StepInst     *Inst
 	BodyBlocks   map[*Block]bool

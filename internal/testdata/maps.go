@@ -1052,3 +1052,21 @@ func CallersNonZeroSkipRejected(_ *ruraq.Tracepoint) {
 	var pcs [4]uintptr
 	_ = runtime.Callers(1, pcs[:])
 }
+
+var UserCommands = make(<-chan uint32, 1024)
+
+func DrainUserCommands(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+	var sum uint32
+	for cmd := range UserCommands {
+		if cmd == 0 {
+			break
+		}
+		sum += cmd
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}

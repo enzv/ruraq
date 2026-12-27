@@ -3,13 +3,16 @@
 
 package fixtures
 import (
+	"bytes"
+	"encoding/binary"
+	"math/rand/v2"
 	"os"
 	"syscall"
-	"golang.org/x/sys/unix"
-	"ruraq.dev"
-	"bytes"
-	"math/rand/v2"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"ruraq.dev"
 )
 
 type HelloTraceEvent struct {
@@ -303,4 +306,15 @@ var structOpsValues = [2]uint32{0x6b736f70, 0}
 func StructOpsRegister() int32 {
 	structOpsValues[1] = structOpsValues[0]*3 + 7
 	return 0
+}
+
+func TraceTAITimeAndVprintk(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	tai := ruraq.TAITime()
+	println("tai", uint64(tai), uint32(1), uint32(2), uint32(3), uint32(4))
+	binary.LittleEndian.PutUint64(pkt[0:8], uint64(tai))
+	return ruraq.Pass
 }

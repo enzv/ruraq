@@ -74,6 +74,8 @@ const (
 	ResIterNum
 	ResWQ
 	ResKsock
+	ResKey
+	ResConntrack
 )
 
 const (
@@ -197,7 +199,7 @@ func buildOpSpecTable() []OpSpec {
 	exp := func(s string) string {
 		return st.ReplaceAll(st.ReplaceAll(s, "~", "(*ruraq."), "@", "ruraq.")
 	}
-	const lcT, resT, retT = "NABRID", "NTKASDIWX", "VSEPNBDLG"
+	const lcT, resT, retT = "NABRID", "NTKASDIWXEC", "VSEPNBDLG"
 	sp := st.Split
 	var ops []OpSpec
 	add := func(cat OpCategory, sym string, fn ba.BuiltinFunc, kf, mS, flS, lcS, rS, aS, retS string) {
@@ -240,7 +242,26 @@ res_spin_unlock_irqrestore|V|pp|GD|R|S
 wq_init|E|pmf|G|I|W
 wq_set_callback|E|pnf|G||W
 wq_set_callback_impl|E|pnfp|G||W
-wq_start|E|pf|GS||W`, "\n") {
+wq_start|E|pf|GS||W
+lookup_user_key|N|sf|GSLN|A|E
+lookup_system_key|N|s|GN|A|E
+key_put|V|t|GD|R|E
+verify_pkcs7_signature|E|lltf|GSL
+tcp_raw_gen_syncookie_ipv4|S|ppss||R
+tcp_raw_check_syncookie_ipv4|E|pp||R
+tcp_raw_gen_syncookie_ipv6|S|ppss||R
+tcp_raw_check_syncookie_ipv6|E|pp||R
+xdp_ct_lookup|N|cpsps|N|A|C|X
+xdp_ct_alloc|N|cpsps|N|A|C|X
+skb_ct_lookup|N|cpsps|N|A|C|T
+skb_ct_alloc|N|cpsps|N|A|C|T
+ct_insert_entry|N|t|N|A|C|R
+ct_release|V|t|D|R|C|R
+ct_set_timeout|V|ts||B|C|R
+ct_change_timeout|E|ts||B|C|R
+ct_set_status|E|ts||B|C|R
+ct_change_status|E|ts||B|C|R
+ct_set_nat_info|E|tps||B|C|R`, "\n") {
 		p := sp(r, "|")
 		kf, sym := "bpf_"+p[0], exp(fld(p, 7))
 		if sym == "" {
@@ -263,6 +284,12 @@ wq_start|E|pf|GS||W`, "\n") {
 		ba.FnSkbStoreBytes, ba.FnSkbChangeTail, ba.FnKptrXchg, ba.FnDynptrRead,
 		ba.FnGetAttachCookie, ba.FnGetFuncIp, ba.FnGetNetnsCookie,
 		ba.FnGetsockopt, ba.FnSetsockopt,
+		ba.FnLoop, ba.FnUserRingbufDrain, ba.FnDynptrData,
+		ba.FnKtimeGetTaiNs, ba.FnStrtol, ba.FnStrtoul, ba.FnStrncmp, ba.FnTraceVprintk,
+		ba.FnCopyFromUserTask, ba.FnFindVma, ba.FnKallsymsLookupName, ba.FnGetBranchSnapshot,
+		ba.FnGetRetval, ba.FnSetRetval,
+		ba.FnGetFuncArg, ba.FnGetFuncRet, ba.FnGetFuncArgCnt,
+		ba.FnSkcToUnixSock, ba.FnSkcToMptcpSock, ba.FnImaFileHash,
 	}
 	hRows := sp(`E|bzsss||G
 S||os.Getpid
@@ -320,7 +347,27 @@ S|c|@AttachCookie
 S|c|@TracedFuncIP
 S|c|bpf_get_netns_cookie
 E|cssbz|(*ruraq.SockOps).SockOpt
-E|cssbz|(*ruraq.SockOps).SetSockOpt`, "\n")
+E|cssbz|(*ruraq.SockOps).SetSockOpt
+S|sfnf
+S|mnpf
+N|lss
+S||@TAITime
+S|bzfp
+S|bzfp
+S|bzp
+E|bzps|G
+E|tbzpf|~Task).ReadUser|GSL
+E|tsnpf|G
+E|bzff|G
+S|bzf|G
+S|c
+E|cs
+E|csp|~Tracing).FuncArg
+E|cp|~Tracing).FuncRet
+S|c|~Tracing).FuncArgCount
+N|p
+N|p
+S|pbz|GSL`, "\n")
 	for i, fn := range hFns {
 		p := sp(hRows[i], "|")
 		sym := exp(fld(p, 2))
@@ -440,6 +487,7 @@ TaskIter|Task|r|PN|N|c`, "\n") {
 	}
 	pfx := ""
 	for _, r := range sp(`@|FieldExists|P|B|o
+@|TypeMatches|P|B|
 =|Arena.Alloc|GNA|N|a
 =|CPUMap.Redirect XSKMap.Redirect||D|mss
 encoding/binary.|BigEndian.Uint16 BigEndian.Uint32 BigEndian.Uint64 LittleEndian.Uint16 LittleEndian.Uint32 LittleEndian.Uint64|P|S|b
@@ -630,6 +678,8 @@ var kernelResourceCatalog = map[string]KernelResourceContract{
 	"KernelSocket": {"KernelSocket", "bpf_ksock", true, false, true, "bpf_ksock_acquire", "bpf_ksock_release", true, true, "linux-7.3-ksock-v1"},
 	"fileDynptr":   {"fileDynptr", "bpf_dynptr", true, true, false, "", "bpf_dynptr_file_discard", false, true, "linux-7.3-file-dynptr-v1"},
 	"iterNum":      {"iterNum", BPFIterNumStructName, true, true, false, "", BPFIterNumDestroyKfunc, false, true, "linux-6.4-iter-num-v1"},
+	"Key":          {"Key", "bpf_key", true, false, false, "", "bpf_key_put", false, false, "bpf-key-v1"},
+	"Conntrack":    {"Conntrack", "nf_conn", true, false, false, "", "bpf_ct_release", false, false, "bpf-conntrack-v1"},
 }
 
 var kernelCallTable = buildKernelCallTable()
@@ -648,8 +698,19 @@ func buildKernelCallTable() []KernelCallSpec {
 		p := st.Split(it, ":")
 		opM["bpf_"+p[0]] = [2]string{p[1], p[2]}
 	}
-	resN := [9]string{"", "Task", "object", "arena_allocation", "resource_spin_lock", "fileDynptr", "iterNum", "workqueue", "KernelSocket"}
-	relBy := map[string]string{"bpf_obj_new_impl": "bpf_obj_drop_impl", "bpf_arena_alloc_pages": "bpf_arena_free_pages", "bpf_res_spin_lock_irqsave": "bpf_res_spin_unlock_irqrestore"}
+	resN := [11]string{"", "Task", "object", "arena_allocation", "resource_spin_lock", "fileDynptr", "iterNum", "workqueue", "KernelSocket", "Key", "Conntrack"}
+	relBy := map[string]string{
+		"bpf_obj_new_impl":          "bpf_obj_drop_impl",
+		"bpf_arena_alloc_pages":     "bpf_arena_free_pages",
+		"bpf_res_spin_lock_irqsave": "bpf_res_spin_unlock_irqrestore",
+		"bpf_lookup_user_key":       "bpf_key_put",
+		"bpf_lookup_system_key":     "bpf_key_put",
+		"bpf_xdp_ct_lookup":         "bpf_ct_release",
+		"bpf_xdp_ct_alloc":          "bpf_ct_release",
+		"bpf_skb_ct_lookup":         "bpf_ct_release",
+		"bpf_skb_ct_alloc":          "bpf_ct_release",
+		"bpf_ct_insert_entry":       "bpf_ct_release",
+	}
 	seenH := map[ba.BuiltinFunc]bool{}
 	var specs []KernelCallSpec
 	for _, op := range opSpecTable {

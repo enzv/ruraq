@@ -3285,7 +3285,7 @@ func TestKernel_IterNumHybrid(t *testing.T) {
 	})
 }
 
-func TestKernel_Linux515Baseline(t *testing.T) {
+func TestKernel_PortableHelperBaseline(t *testing.T) {
 	internal.Subject(t, internal.SubjectControlFlow)
 	t.Parallel()
 	internal.RequireKernelTests(t)
@@ -3299,15 +3299,15 @@ func TestKernel_Linux515Baseline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse packages.txtar: %v", err)
 	}
-	var k515Src []byte
+	var portableSrc []byte
 	for _, f := range ar.Files {
-		if f.Name == "k515/k515.go" {
-			k515Src = f.Data
+		if f.Name == "portable/portable.go" {
+			portableSrc = f.Data
 			break
 		}
 	}
-	if len(k515Src) == 0 {
-		t.Fatal("packages.txtar missing k515/k515.go")
+	if len(portableSrc) == 0 {
+		t.Fatal("packages.txtar missing portable/portable.go")
 	}
 	absDir, err := filepath.Abs("testdata")
 	if err != nil {
@@ -3320,10 +3320,10 @@ func TestKernel_Linux515Baseline(t *testing.T) {
 	ov := make(map[string][]byte, len(dirEntries))
 	for _, e := range dirEntries {
 		if filepath.Ext(e.Name()) == ".go" {
-			ov[filepath.Join(absDir, e.Name())] = []byte("package k515\n")
+			ov[filepath.Join(absDir, e.Name())] = []byte("package portable\n")
 		}
 	}
-	ov[filepath.Join(absDir, "async.go")] = k515Src
+	ov[filepath.Join(absDir, "async.go")] = portableSrc
 
 	c := internal.NewCompiler("ruraq.dev")
 	pkgs, err := c.CompilePackages(absDir, []string{"."}, "", false, &internal.Options{
@@ -3333,7 +3333,7 @@ func TestKernel_Linux515Baseline(t *testing.T) {
 		Overlay:    ov,
 	})
 	if err != nil {
-		t.Fatalf("CompilePackages(kernel515_baseline): %v", err)
+		t.Fatalf("CompilePackages(portable): %v", err)
 	}
 	if len(pkgs) != 1 || len(pkgs[0].Objects) != 1 {
 		t.Fatalf("unexpected compiled object count: %d", len(pkgs))
@@ -3371,5 +3371,87 @@ func TestKernel_Linux515Baseline(t *testing.T) {
 			t.Fatalf("missing loaded program %q", name)
 		}
 		testenv.RecordVerifierStats(t, name, prog)
+	}
+}
+
+func TestKernel_BPFLoopVprintkAndUserRingBuf(t *testing.T) {
+	internal.Subject(t, internal.SubjectControlFlow)
+	internal.RequireKernelTests(t)
+	hostBTF, err := testenv.KernelBTF()
+	if err != nil {
+		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
+	}
+	target := isa.TargetForBTF(hostBTF)
+	if !target.HasBPFLoop || !target.HasUserRingBuf {
+		testenv.SkipUnavailable(t, "host kernel lacks bpf_loop or USER_RINGBUF capabilities (HasBPFLoop=%v HasUserRingBuf=%v)", target.HasBPFLoop, target.HasUserRingBuf)
+	}
+
+	loadXDP := func(file, entry string) (*ebpf.Collection, *ebpf.Program) {
+		t.Helper()
+		elfBytes, err := testCompileObject(file, entry, ebpf.XDP, &internal.Options{
+			License:   "GPL",
+			EnableBTF: true,
+			KernelBTF: hostBTF,
+		})
+		if err != nil {
+			t.Fatalf("CompileObject(%s:%s): %v", file, entry, err)
+		}
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpecFromReader(%s): %v", entry, err)
+		}
+		col, err := ebpf.NewCollection(spec)
+		if err != nil {
+			var ve *ebpf.VerifierError
+			if errors.As(err, &ve) {
+				t.Fatalf("verifier rejected %s:\n%+v", entry, ve)
+			}
+			t.Fatalf("ebpf.NewCollection(%s): %v", entry, err)
+		}
+		t.Cleanup(col.Close)
+		prog := col.Programs[entry]
+		if prog == nil {
+			t.Fatalf("missing loaded program %q", entry)
+		}
+		testenv.RecordVerifierStats(t, entry, prog)
+		return col, prog
+	}
+
+	// 1. Live BPF_PROG_TEST_RUN of bpf_loop (500-iter bound + early break).
+	_, loopProg := loadXDP("testdata/control.go", "BPFLoopLargeSum")
+	pkt := make([]byte, minXDPPacketBytes)
+	binary.LittleEndian.PutUint32(pkt[0:4], 200)
+	binary.LittleEndian.PutUint32(pkt[4:8], 10)
+	ret, out, err := loopProg.Test(pkt)
+	if err != nil {
+		t.Fatalf("BPFLoopLargeSum.Test: %v", err)
+	}
+	if ret != 2 { // XDP_PASS
+		t.Fatalf("BPFLoopLargeSum ret = %d, want 2", ret)
+	}
+	if got := binary.LittleEndian.Uint32(out[8:12]); got != 45 {
+		t.Fatalf("BPFLoopLargeSum sum(0..9) = %d, want 45", got)
+	}
+
+	// 2. Live BPF_PROG_TEST_RUN of TAITime + bpf_trace_vprintk (>3 integer args).
+	_, taiProg := loadXDP("testdata/tracing.go", "TraceTAITimeAndVprintk")
+	taiPkt := make([]byte, minXDPPacketBytes)
+	ret, out, err = taiProg.Test(taiPkt)
+	if err != nil || ret != 2 {
+		t.Fatalf("TraceTAITimeAndVprintk.Test = (%d, %v), want (2, nil)", ret, err)
+	}
+	if got := binary.LittleEndian.Uint64(out[0:8]); got == 0 {
+		t.Fatalf("TraceTAITimeAndVprintk returned 0 TAI timestamp")
+	}
+
+	// 3. Live kernel verifier check for BPF_MAP_TYPE_USER_RINGBUF + bpf_user_ringbuf_drain.
+	_, urbProg := loadXDP("testdata/maps.go", "DrainUserCommands")
+	urbPkt := make([]byte, minXDPPacketBytes)
+	ret, out, err = urbProg.Test(urbPkt)
+	if err != nil || ret != 2 {
+		t.Fatalf("DrainUserCommands.Test = (%d, %v), want (2, nil)", ret, err)
+	}
+	if got := binary.LittleEndian.Uint32(out[0:4]); got != 0 {
+		t.Fatalf("DrainUserCommands empty ring sum = %d, want 0", got)
 	}
 }

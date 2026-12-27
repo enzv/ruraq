@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -779,5 +780,91 @@ func TestBuildBTFKsymVarsAndWeakSymtab(t *testing.T) {
 	}
 	if relSec := ef.Section(".relxdp"); relSec == nil {
 		t.Fatalf("missing .relxdp relocation section for ksym reference")
+	}
+}
+
+func TestBTFEnum64TypeTagOrderAndPointerTagRejection(t *testing.T) {
+	// 1. BTFTagPointer must always place TypeTag outside Const/Volatile (PTR -> TYPE_TAG -> CONST -> T).
+	inner := &btf.Const{Type: &btf.TypeTag{Value: "inner", Type: btfInt("u32", 4, 0)}}
+	tagged := BTFTagPointer(btfPtr(inner), "outer")
+	tt1, ok := tagged.Target.(*btf.TypeTag)
+	if !ok || tt1.Value != "outer" {
+		t.Fatalf("outer target = %#v, want TypeTag(outer)", tagged.Target)
+	}
+	tt2, ok := tt1.Type.(*btf.TypeTag)
+	if !ok || tt2.Value != "inner" {
+		t.Fatalf("second target = %#v, want hoisted TypeTag(inner)", tt1.Type)
+	}
+	if _, ok := tt2.Type.(*btf.Const); !ok {
+		t.Fatalf("qualifier = %T, want *btf.Const inside TypeTag chain", tt2.Type)
+	}
+
+	// 2. BTFTypeForGoWithEnum64 emits 8-byte btf.Enum when enabled, and falls back to Typedef->Int when disabled.
+	pkg := types.NewPackage("example.com/e64", "e64")
+	tn := types.NewTypeName(token.NoPos, pkg, "Mode64", nil)
+	named := types.NewNamed(tn, types.Typ[types.Int64], nil)
+	pkg.Scope().Insert(tn)
+	pkg.Scope().Insert(types.NewConst(token.NoPos, pkg, "ModeA", named, constant.MakeInt64(-1)))
+	pkg.Scope().Insert(types.NewConst(token.NoPos, pkg, "ModeB", named, constant.MakeInt64(1<<40)))
+	sizes := types.SizesFor("gc", "amd64")
+
+	fallback, err := BTFTypeForGoWithEnum64(named, "ruraq.dev", sizes, false)
+	if err != nil {
+		t.Fatalf("BTFTypeForGoWithEnum64(false): %v", err)
+	}
+	if _, ok := fallback.(*btf.Typedef); !ok {
+		t.Fatalf("disabled enum64 fallback = %T, want *btf.Typedef", fallback)
+	}
+
+	enum64, err := BTFTypeForGoWithEnum64(named, "ruraq.dev", sizes, true)
+	if err != nil {
+		t.Fatalf("BTFTypeForGoWithEnum64(true): %v", err)
+	}
+	ev, ok := enum64.(*btf.Enum)
+	if !ok || ev.Size != 8 || !ev.Signed || len(ev.Values) != 2 {
+		t.Fatalf("enabled enum64 = %#v, want signed 8-byte Enum with 2 values", enum64)
+	}
+
+	// 3. ResolveKernelProjectionFromReference rejects direct deref of __user and __percpu pointers,
+	// while permitting raw uintptr address reads.
+	u32 := btfInt("u32", 4, 0)
+	u64 := btfInt("u64", 8, 0)
+	leafStruct := kpS("user_buf", 4, kpM("val", 0, u32))
+	refRoot := kpS("task_like", 16,
+		kpM("uptr", 0, btfPtr(&btf.TypeTag{Value: "user", Type: leafStruct})),
+		kpM("pcpu", 64, btfPtr(&btf.TypeTag{Value: "percpu", Type: leafStruct})),
+	)
+
+	// Direct deref of __user pointer must fail.
+	userProj := &KernelProjection{
+		GoName:     "UserDeref",
+		Root:       &btf.Struct{Name: "task_like"},
+		Fields:     map[string]string{"Val": "uptr.val"},
+		FieldTypes: map[string]btf.Type{"Val": u32},
+	}
+	if err := ResolveKernelProjectionFromReference(userProj, btfPtr(refRoot)); err == nil || !strings.Contains(err.Error(), "__user") {
+		t.Fatalf("ResolveKernelProjectionFromReference(__user deref) = %v, want __user error", err)
+	}
+
+	// Direct deref of __percpu pointer must fail.
+	percpuProj := &KernelProjection{
+		GoName:     "PercpuDeref",
+		Root:       &btf.Struct{Name: "task_like"},
+		Fields:     map[string]string{"Val": "pcpu.val"},
+		FieldTypes: map[string]btf.Type{"Val": u32},
+	}
+	if err := ResolveKernelProjectionFromReference(percpuProj, btfPtr(refRoot)); err == nil || !strings.Contains(err.Error(), "__percpu") {
+		t.Fatalf("ResolveKernelProjectionFromReference(__percpu deref) = %v, want __percpu error", err)
+	}
+
+	// Raw uintptr read of __user pointer must succeed.
+	rawAddrProj := &KernelProjection{
+		GoName:     "UserRawAddr",
+		Root:       &btf.Struct{Name: "task_like"},
+		Fields:     map[string]string{"Addr": "uptr"},
+		FieldTypes: map[string]btf.Type{"Addr": u64},
+	}
+	if err := ResolveKernelProjectionFromReference(rawAddrProj, btfPtr(refRoot)); err != nil {
+		t.Fatalf("ResolveKernelProjectionFromReference(raw uintptr) unexpected error: %v", err)
 	}
 }

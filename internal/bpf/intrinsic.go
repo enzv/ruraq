@@ -428,6 +428,23 @@ func (b *backend) lowerKernelFieldExists(call *InstructionIR) error {
 	return b.storeIntrinsicCall(call, asm.R0)
 }
 
+func (b *backend) lowerKernelTypeMatches(call *InstructionIR) error {
+	if !b.coreEnabled {
+		return FormatError("TypeMatches requires CompileObject with Options.EnableCORE")
+	}
+	projection, err := kernelTypeMatchesInfo(call, b.packagePath)
+	if err != nil {
+		return err
+	}
+	label := b.valueLabelIR(call.ID, "core_type_matches")
+	b.emit(asm.Mov.Imm(asm.R0, 1).WithSymbol(label))
+	b.coreRelocations = append(b.coreRelocations, coreRelocation{
+		Symbol: label, Accessor: "0", Kind: coreTypeMatches,
+		TargetType: projection.Root, ValidateTarget: true,
+	})
+	return b.storeIntrinsicCall(call, asm.R0)
+}
+
 func isRawTracepointArg(function *ExternalFunc, packagePath string) bool {
 	if function == nil || function.Signature == nil || function.Signature.Recv() == nil {
 		return false
@@ -485,6 +502,17 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 					hasReceiver: true,
 				}, true
 			}
+		case "FuncArgCount":
+			if isContextType(rt, packagePath, "Tracing") &&
+				types.Identical(resultType, types.Typ[types.Uint32]) {
+				return scalarHelperContract{
+					name:        function.Name,
+					helper:      asm.FnGetFuncArgCnt,
+					resultKind:  types.Uint32,
+					passContext: true,
+					hasReceiver: true,
+				}, true
+			}
 		case "NetnsCookie":
 			if (isContextType(rt, packagePath, "SocketFilter") || isContextType(rt, packagePath, "CgroupSKB") ||
 				isContextType(rt, packagePath, "Sock") || isContextType(rt, packagePath, "SockAddr") ||
@@ -501,6 +529,16 @@ func resolveScalarHelper(function *ExternalFunc, packagePath string) (scalarHelp
 			}
 		}
 		return scalarHelperContract{}, false
+	}
+	if function.Name == "TAITime" {
+		if named, ok := resultType.(*types.Named); ok && named.Obj() != nil &&
+			named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Duration" {
+			return scalarHelperContract{
+				name:       "TAITime",
+				helper:     asm.FnKtimeGetTaiNs,
+				resultKind: types.Int64,
+			}, true
+		}
 	}
 	descriptor, ok := lookupKernelCallByGoName("", function.Name)
 	if !ok || descriptor.Kind != kernelCallHelper || descriptor.ResultKind == types.Invalid {
@@ -576,7 +614,7 @@ func (b *backend) lowerScalarHelper(call *InstructionIR, contract scalarHelperCo
 		return err
 	}
 	result := b.irFunction.Value(call.ID)
-	if result == nil || !types.Identical(types.Unalias(result.Type), types.Typ[contract.resultKind]) {
+	if result == nil || !types.Identical(types.Unalias(result.Type).Underlying(), types.Typ[contract.resultKind]) {
 		return FormatError("%s has an invalid or missing result type", contract.name)
 	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
@@ -950,7 +988,7 @@ func isCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	_, scalarHelper := resolveScalarHelper(function, packagePath)
 	_, isProbeRead := probeReadHelper(function, packagePath)
 	_, isSockOptHelper := resolveSockOptHelper(function, packagePath)
-	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isCommMethod(function, packagePath) || scalarHelper ||
+	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isTypeMatchesIntrinsic(function, packagePath) || isCommMethod(function, packagePath) || scalarHelper ||
 		isSyncMutex(function) ||
 		isCurrentCommIntrinsic(function, packagePath) ||
 		isSockAddrContextAddrPort(function, packagePath) || isSockOpsLocalPort(function, packagePath) ||
@@ -1003,6 +1041,30 @@ func kernelFieldExistsInfo(call *InstructionIR, packagePath string) (*kernelProj
 		return nil, "", err
 	}
 	return projection, fieldPath, nil
+}
+
+func isTypeMatchesIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil {
+		return false
+	}
+	origin := function.Origin
+	if origin == nil {
+		origin = function
+	}
+	return origin.Name == "TypeMatches" && origin.PkgPath == packagePath &&
+		function.Signature != nil && function.Signature.Recv() == nil && function.Signature.Params().Len() == 0 &&
+		function.Signature.Results().Len() == 1 && isBool(function.Signature.Results().At(0).Type()) && len(function.TypeArgs) == 1
+}
+
+func kernelTypeMatchesInfo(call *InstructionIR, packagePath string) (*kernelProjection, error) {
+	if call == nil || call.Call == nil || !isTypeMatchesIntrinsic(call.Call.ExternalFunction(), packagePath) || len(call.Call.Args) != 0 {
+		return nil, FormatError("TypeMatches requires no arguments and one KernelType type argument")
+	}
+	function := call.Call.ExternalFunction()
+	if function == nil || len(function.TypeArgs) != 1 {
+		return nil, FormatError("TypeMatches type argument is missing from module IR")
+	}
+	return kernelProjectionFromGoType(function.TypeArgs[0], packagePath, types.SizesFor("gc", "amd64"))
 }
 
 func isContextMethod(function *ExternalFunc, packagePath, ctx, name string, params, results int) bool {
@@ -1712,17 +1774,18 @@ func debugPrintCharArg(call *InstructionIR, arg *ValueIR) (*ValueIR, bool) {
 	return src, true
 }
 
-// debugFormat builds the helper format independently of user-supplied percent
-// signs. Each integer consumes one argument register after the format and size.
-func debugFormat(call *InstructionIR) (string, []*ValueIR, error) {
-	if call == nil || call.Call == nil || call.Block == nil || call.Block.Function == nil {
-		return "", nil, FormatError("print call is missing from module IR")
+// debugFormatWithLimit builds the helper format independently of user-supplied
+// percent signs, supporting up to maxArgs integer arguments (3 for trace_printk,
+// 12 for trace_vprintk when bpf_loop/vprintk helpers are available).
+func debugFormatWithLimit(call *InstructionIR, maxArgs int) (string, []*ValueIR, error) {
+	if call == nil || call.Call == nil || call.Block == nil || call.Block.Function == nil || (call.Call.Builtin != "print" && call.Call.Builtin != "println") {
+		return "", nil, FormatError("unsupported debug print call")
 	}
 	newline := call.Call.Builtin == "println"
 	var format strings.Builder
 	var values []*ValueIR
-	for i, argumentID := range call.Call.Args {
-		arg := call.Block.Function.Value(argumentID)
+	for i, argID := range call.Call.Args {
+		arg := call.Block.Function.Value(argID)
 		if arg == nil {
 			return "", nil, FormatError("print argument is missing from module IR")
 		}
@@ -1733,7 +1796,7 @@ func debugFormat(call *InstructionIR) (string, []*ValueIR, error) {
 		case isStringType(arg.Type):
 			if arg.Const == nil {
 				if src, ok := debugPrintCharArg(call, arg); ok {
-					if len(values) == 3 {
+					if len(values) == maxArgs {
 						return "", nil, FormatError("print supports at most three integer arguments")
 					}
 					values = append(values, src)
@@ -1748,7 +1811,7 @@ func debugFormat(call *InstructionIR) (string, []*ValueIR, error) {
 			}
 			format.WriteString(strings.ReplaceAll(literal, "%", "%%"))
 		case isInteger(arg.Type):
-			if len(values) == 3 {
+			if len(values) == maxArgs {
 				return "", nil, FormatError("print supports at most three integer arguments")
 			}
 			values = append(values, arg)
@@ -1770,8 +1833,15 @@ func debugFormat(call *InstructionIR) (string, []*ValueIR, error) {
 	return format.String(), values, nil
 }
 
+func (b *backend) debugPrintMaxArgs() int {
+	if b != nil && b.target != nil && b.target.HasBPFLoop {
+		return 12
+	}
+	return 3
+}
+
 func (b *backend) lowerDebugPrint(call *InstructionIR) error {
-	message, values, err := debugFormat(call)
+	message, values, err := debugFormatWithLimit(call, b.debugPrintMaxArgs())
 	if err != nil {
 		return err
 	}
@@ -1779,15 +1849,38 @@ func (b *backend) lowerDebugPrint(call *InstructionIR) error {
 	if !ok {
 		return FormatError("print format was not allocated")
 	}
-	registers, err := currentBPF.Helper.Arguments(2 + len(values))
-	if err != nil {
-		return err
-	}
 	if err := b.validateCallStorage(currentBPF.Helper); err != nil {
 		return err
 	}
 	for i, v := range []byte(message + "\x00") {
 		b.emit(asm.StoreImm(asm.R10, offset+int16(i), int64(v), asm.Byte))
+	}
+	if len(values) > 3 {
+		argsOff, err := b.allocateAligned(len(values)*8, 8)
+		if err != nil {
+			return err
+		}
+		for i, value := range values {
+			if err := b.loadIR(value.ID, asm.R0); err != nil {
+				return err
+			}
+			b.normalize(asm.R0, value.Type)
+			b.emit(asm.StoreMem(asm.R10, argsOff+int16(i*8), asm.R0, asm.DWord))
+		}
+		b.emit(
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, int32(offset)),
+			asm.Mov.Imm(asm.R2, int32(len(message)+1)),
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(argsOff)),
+			asm.Mov.Imm(asm.R4, int32(len(values)*8)),
+			kernelHelperInstruction(asm.FnTraceVprintk),
+		)
+		return nil
+	}
+	registers, err := currentBPF.Helper.Arguments(2 + len(values))
+	if err != nil {
+		return err
 	}
 	for i, value := range values {
 		if err := b.loadIR(value.ID, registers[2+i]); err != nil {

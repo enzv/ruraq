@@ -734,7 +734,8 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 				}
 			case IROpUnOp:
 				if instruction.Token == token.ARROW && channels != nil && len(instruction.Args) != 0 &&
-					!channels.ReadyReceivesIR[instruction].Ok && !channels.ClosedReceivesIR[instruction].Ok {
+					!channels.ReadyReceivesIR[instruction].Ok && !channels.ClosedReceivesIR[instruction].Ok &&
+					channels.UserRingBufRangesIR[instruction] == "" {
 					channel := function.Value(instruction.Args[0])
 					if channel != nil && channel.Def != nil && channel.Def.Operation == IROpCall && channel.Def.Call != nil {
 						if external := channel.Def.Call.ExternalFunction(); external != nil {
@@ -767,7 +768,11 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 				}
 			}
 			if instruction.Operation == IROpCall && instruction.Call != nil && (instruction.Call.Builtin == "print" || instruction.Call.Builtin == "println") {
-				if err := validateDebugPrintIR(function, instruction, instruction.Call.Builtin); err != nil {
+				maxArgs := 3
+				if target != nil && target.HasBPFLoop {
+					maxArgs = 12
+				}
+				if err := validateDebugPrintIRWithLimit(function, instruction, instruction.Call.Builtin, maxArgs); err != nil {
 					return wrapSemanticError(fset, instruction.Position, rejectImplementation, err)
 				}
 			}
@@ -2384,7 +2389,7 @@ func validTupleExtractIR(function *FunctionIR, extract *InstructionIR, functions
 		if producer.Token != token.ARROW || extract.FieldIdx > 1 || extract.FieldIdx == 1 && !producer.CommaOk || channels == nil {
 			return false
 		}
-		return channels.ReadyReceivesIR[producer].Ok || channels.ClosedReceivesIR[producer].Ok
+		return channels.ReadyReceivesIR[producer].Ok || channels.ClosedReceivesIR[producer].Ok || channels.UserRingBufRangesIR[producer] != ""
 	case IROpSelect:
 		if channels != nil {
 			if _, planned := channels.SelectsIR[producer]; planned {

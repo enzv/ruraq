@@ -10319,6 +10319,30 @@ func TestKernelProjectionFieldExistsRelocation(t *testing.T) {
 	}
 }
 
+func TestKernelProjectionTypeMatchesRelocation(t *testing.T) {
+	object, err := testCompileObject("testdata/objects.go", "KernelProjectionTypeMatches", ebpf.Syscall,
+		&Options{License: "GPL", EnableCORE: true})
+	if err != nil {
+		t.Fatalf("CompileObject(KernelProjectionTypeMatches): %v", err)
+	}
+	file, err := elf.NewFile(bytes.NewReader(object))
+	if err != nil {
+		t.Fatalf("parse object: %v", err)
+	}
+	defer file.Close()
+	section := file.Section(".BTF.ext")
+	if section == nil {
+		t.Fatal("object has no .BTF.ext section")
+	}
+	data, err := section.Data()
+	if err != nil {
+		t.Fatalf("read .BTF.ext: %v", err)
+	}
+	if !hasCoreRelocationKind(data, obj.CORETypeMatches) {
+		t.Fatalf(".BTF.ext has no BPF_CORE_TYPE_MATCHES relocation (kind=%d)", obj.CORETypeMatches)
+	}
+}
+
 // loadKernelKptrPackage loads a package ELF with one BTF handle shared by its
 // maps and programs. Cilium's collection loader creates independent BTF handles
 // for maps and programs, while kptr ownership requires both objects to use the
@@ -26879,7 +26903,6 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 	}
 	zeroMethodTypes := map[string]bool{
 		"Socket":  true,
-		"Tracing": true,
 		"Syscall": true,
 	}
 
@@ -26980,6 +27003,12 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"AttachCookie":               true,
 		"TracedFuncIP":               true,
 		"FieldExists":                true,
+		"TypeMatches":                true,
+		"TAITime":                    true,
+		"(*Tracing).FuncArgCount":    true,
+		"(*Tracing).FuncArg":         true,
+		"(*Tracing).FuncRet":         true,
+		"(*Task).ReadUser":           true,
 		"ProbeReadKernel":            true,
 		"ProbeReadUser":              true,
 		"(*Task).Acquire":            true,
@@ -27501,16 +27530,16 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 		t.Fatalf("builder64.Spec(): %v", err)
 	}
 
-	// Build a synthetic Linux 5.15 BTF spec lacking bpf_iter_num.
-	builder515, err := btf.NewBuilder([]btf.Type{
+	// Build a synthetic portable BTF spec lacking bpf_iter_num.
+	portableBuilder, err := btf.NewBuilder([]btf.Type{
 		&btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
 	}, nil)
 	if err != nil {
-		t.Fatalf("btf.NewBuilder(5.15): %v", err)
+		t.Fatalf("btf.NewBuilder: %v", err)
 	}
-	btf515, err := builder515.Spec()
+	portableBTF, err := portableBuilder.Spec()
 	if err != nil {
-		t.Fatalf("builder515.Spec(): %v", err)
+		t.Fatalf("portableBuilder.Spec(): %v", err)
 	}
 
 	srcPath := filepath.Join("testdata", "control.go")
@@ -27637,7 +27666,7 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 	t.Run("legacy_5_15_btf_keeps_small_classic_and_rejects_unfeasible", func(t *testing.T) {
 		raw, err := CompileObject(srcPath, "IterNumSmallConstantLoop", ebpf.XDP, &Options{
 			License:   "GPL",
-			KernelBTF: btf515,
+			KernelBTF: portableBTF,
 		})
 		if err != nil {
 			t.Fatalf("CompileObject(IterNumSmallConstantLoop, 5.15): %v", err)
@@ -27652,7 +27681,7 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 		for _, entry := range []string{"IterNumLargeConstantLoop", "IterNumDynamicBoundedLoop"} {
 			_, err := CompileObject(srcPath, entry, ebpf.XDP, &Options{
 				License:   "GPL",
-				KernelBTF: btf515,
+				KernelBTF: portableBTF,
 			})
 			if err == nil {
 				t.Fatalf("CompileObject(%s, 5.15) succeeded, want error requiring constant bound or Linux >= 6.4 -kernel-btf", entry)
@@ -27748,7 +27777,7 @@ func readTestdataCase(t testing.TB, archiveName, fileName string) string {
 	return data
 }
 
-func TestKernel515PortableBaseline(t *testing.T) {
+func TestPortableHelperAndKsymBaseline(t *testing.T) {
 	t.Parallel()
 	// 1. Verify iter/tcp, iter/udp, iter/unix contracts exist in mir.ContractSpecs.
 	for _, sec := range []string{"iter/tcp", "iter/udp", "iter/unix"} {
@@ -27761,9 +27790,9 @@ func TestKernel515PortableBaseline(t *testing.T) {
 		}
 	}
 
-	// 2. Compile the portable 5.15 baseline fixture via in-memory overlay.
-	dir, ov := overlaySinglePackageCase(t, "k515", map[string]string{
-		"k515.go": readTestdataCase(t, "packages", "k515/k515.go"),
+	// 2. Compile the portable baseline fixture via in-memory overlay.
+	dir, ov := overlaySinglePackageCase(t, "portable", map[string]string{
+		"portable.go": readTestdataCase(t, "packages", "portable/portable.go"),
 	})
 	c := newCompiler()
 	pkgs, err := c.CompilePackages(dir, []string{"."}, "", false, &Options{
@@ -27772,7 +27801,7 @@ func TestKernel515PortableBaseline(t *testing.T) {
 		Overlay:    ov,
 	})
 	if err != nil {
-		t.Fatalf("CompilePackages(kernel515_baseline): %v", err)
+		t.Fatalf("CompilePackages(portable): %v", err)
 	}
 	if len(pkgs) != 1 || len(pkgs[0].Objects) != 1 {
 		t.Fatalf("unexpected compiled package count: %d", len(pkgs))
@@ -27891,7 +27920,7 @@ func TestKernel515PortableBaseline(t *testing.T) {
 		{file: "char_print_too_many.go", want: "at most three integer arguments"},
 	} {
 		t.Run("reject_"+tc.file, func(t *testing.T) {
-			badSrc := readTestdataCase(t, "rejections", "kernel515/"+tc.file)
+			badSrc := readTestdataCase(t, "rejections", "portable/"+tc.file)
 			badDir, badOv := overlaySinglePackageCase(t, "testpkg", map[string]string{tc.file: badSrc})
 			_, err := newCompiler().CompilePackages(badDir, []string{"."}, "", false, &Options{
 				License: "Dual BSD/GPL",
@@ -27901,5 +27930,193 @@ func TestKernel515PortableBaseline(t *testing.T) {
 				t.Fatalf("CompilePackages(%s) err = %v, want substring %q", tc.file, err, tc.want)
 			}
 		})
+	}
+}
+
+func syntheticLoopAndRingBufBTFSpec(t *testing.T) *btf.Spec {
+	t.Helper()
+	builder, err := btf.NewBuilder([]btf.Type{
+		&btf.Enum{Name: "bpf_func_id", Size: 4, Values: []btf.EnumValue{{Name: "BPF_FUNC_loop", Value: 181}}},
+		&btf.Enum{Name: "bpf_map_type", Size: 4, Values: []btf.EnumValue{{Name: "BPF_MAP_TYPE_USER_RINGBUF", Value: 31}}},
+		&btf.Enum{Name: "test_enum64", Size: 8, Signed: true, Values: []btf.EnumValue{{Name: "E0", Value: 0}}},
+		&btf.Struct{Name: "btf_kfunc_id_set", Size: 8},
+	}, nil)
+	if err != nil {
+		t.Fatalf("btf.NewBuilder: %v", err)
+	}
+	raw, err := builder.Marshal(nil, nil)
+	if err != nil {
+		t.Fatalf("btf.Marshal: %v", err)
+	}
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("btf.LoadSpecFromReader: %v", err)
+	}
+	return spec
+}
+
+func TestCompileAndInterpretBPFLoop(t *testing.T) {
+	capBTF := syntheticLoopAndRingBufBTFSpec(t)
+	elfBytes, err := testCompileObject("testdata/control.go", "BPFLoopLargeSum", ebpf.XDP, &Options{
+		License:   "GPL",
+		EnableBTF: true,
+		KernelBTF: capBTF,
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(BPFLoopLargeSum): %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	prog := spec.Programs["BPFLoopLargeSum"]
+	if prog == nil {
+		t.Fatalf("missing BPFLoopLargeSum program")
+	}
+	sawLoop := false
+	for _, ins := range prog.Instructions {
+		if ins.IsBuiltinCall() && asm.BuiltinFunc(ins.Constant) == asm.FnLoop {
+			sawLoop = true
+			break
+		}
+	}
+	if !sawLoop {
+		t.Fatalf("expected asm.FnLoop helper call in BPFLoopLargeSum instructions")
+	}
+
+	// Execute in strict VM: limit=200, stop=999 -> sum(0..199) = 19900.
+	pkt := make([]byte, 16)
+	binary.LittleEndian.PutUint32(pkt[0:4], 200)
+	binary.LittleEndian.PutUint32(pkt[4:8], 999)
+	ret, err := isa.InterpretObject(elfBytes, "BPFLoopLargeSum", &isa.VMContext{Data: pkt, MaxSteps: 50000})
+	if err != nil {
+		t.Fatalf("InterpretObject(full 200): %v", err)
+	}
+	if ret != 2 { // XDP_PASS
+		t.Fatalf("ret = %d, want 2 (XDP_PASS)", ret)
+	}
+	if got := binary.LittleEndian.Uint32(pkt[8:12]); got != 19900 {
+		t.Fatalf("sum(0..199) = %d, want 19900", got)
+	}
+
+	// Execute with early break: limit=200, stop=10 -> sum(0..9) = 45.
+	pkt2 := make([]byte, 16)
+	binary.LittleEndian.PutUint32(pkt2[0:4], 200)
+	binary.LittleEndian.PutUint32(pkt2[4:8], 10)
+	if _, err := isa.InterpretObject(elfBytes, "BPFLoopLargeSum", &isa.VMContext{Data: pkt2, MaxSteps: 50000}); err != nil {
+		t.Fatalf("InterpretObject(break at 10): %v", err)
+	}
+	if got := binary.LittleEndian.Uint32(pkt2[8:12]); got != 45 {
+		t.Fatalf("sum(0..9) = %d, want 45", got)
+	}
+}
+
+func TestCompileUserRingBufDrain(t *testing.T) {
+	capBTF := syntheticLoopAndRingBufBTFSpec(t)
+	elfBytes, err := testCompileObject("testdata/maps.go", "DrainUserCommands", ebpf.XDP, &Options{
+		License:   "GPL",
+		EnableBTF: true,
+		KernelBTF: capBTF,
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(DrainUserCommands): %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	m := spec.Maps["UserCommands"]
+	if m == nil || m.Type != ebpf.UserRingbuf || m.KeySize != 0 || m.ValueSize != 0 || m.MaxEntries == 0 || m.MaxEntries%4096 != 0 {
+		t.Fatalf("UserCommands map spec = %#v, want UserRingbuf with page-aligned MaxEntries and 0 key/val size", m)
+	}
+	prog := spec.Programs["DrainUserCommands"]
+	if prog == nil {
+		t.Fatalf("missing DrainUserCommands program")
+	}
+	var sawDrain, sawDynptrRead bool
+	for _, ins := range prog.Instructions {
+		if ins.IsBuiltinCall() {
+			switch asm.BuiltinFunc(ins.Constant) {
+			case asm.FnUserRingbufDrain:
+				sawDrain = true
+			case asm.FnDynptrRead:
+				sawDynptrRead = true
+			}
+		}
+	}
+	if !sawDrain || !sawDynptrRead {
+		t.Fatalf("DrainUserCommands missing expected helpers: sawDrain=%v sawDynptrRead=%v", sawDrain, sawDynptrRead)
+	}
+}
+
+func TestTAITimeVprintkFlowDissectorAndKfuncCatalog(t *testing.T) {
+	capBTF := syntheticLoopAndRingBufBTFSpec(t)
+
+	// 1. TAITime + bpf_trace_vprintk (>3 integer args) compile when target supports bpf_loop/vprintk.
+	elfBytes, err := testCompileObject("testdata/tracing.go", "TraceTAITimeAndVprintk", ebpf.XDP, &Options{
+		License:   "GPL",
+		EnableBTF: true,
+		KernelBTF: capBTF,
+	})
+	if err != nil {
+		t.Fatalf("CompileObject(TraceTAITimeAndVprintk): %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	var sawTAI, sawVprintk bool
+	for _, ins := range spec.Programs["TraceTAITimeAndVprintk"].Instructions {
+		if ins.IsBuiltinCall() {
+			switch asm.BuiltinFunc(ins.Constant) {
+			case asm.FnKtimeGetTaiNs:
+				sawTAI = true
+			case asm.FnTraceVprintk:
+				sawVprintk = true
+			}
+		}
+	}
+	if !sawTAI || !sawVprintk {
+		t.Fatalf("TraceTAITimeAndVprintk helpers: sawTAI=%v sawVprintk=%v", sawTAI, sawVprintk)
+	}
+
+	// Negative case: >3 integer print args must remain rejected on default portable target.
+	if _, err := testCompileObject("testdata/tracing.go", "TraceTAITimeAndVprintk", ebpf.XDP, &Options{
+		License: "GPL",
+	}); err == nil || !strings.Contains(err.Error(), "at most three integer arguments") {
+		t.Fatalf("default portable target err = %v, want at most three integer arguments", err)
+	}
+
+	// 2. Flow dissector Continue verdict ABI lowering (BPF_FLOW_DISSECTOR_CONTINUE = 129).
+	fdSpec, ok := mir.LookupContractBySection("flow_dissector")
+	if !ok {
+		t.Fatal("missing flow_dissector contract")
+	}
+	for _, tc := range []struct {
+		v    uint8
+		want int32
+	}{
+		{0, 0},   // Drop
+		{1, 1},   // Pass
+		{6, 129}, // Continue
+	} {
+		got, allowed := mir.VerdictABIValue(fdSpec, tc.v)
+		if !allowed || got != tc.want {
+			t.Fatalf("VerdictABIValue(flow_dissector, %d) = (%d, %v), want (%d, true)", tc.v, got, allowed, tc.want)
+		}
+	}
+
+	// 3. Security and conntrack/syncookie kfunc catalog coverage.
+	for _, kfunc := range []string{
+		"bpf_lookup_user_key", "bpf_lookup_system_key", "bpf_key_put", "bpf_verify_pkcs7_signature",
+		"bpf_tcp_raw_gen_syncookie_ipv4", "bpf_tcp_raw_check_syncookie_ipv4",
+		"bpf_tcp_raw_gen_syncookie_ipv6", "bpf_tcp_raw_check_syncookie_ipv6",
+		"bpf_xdp_ct_lookup", "bpf_xdp_ct_alloc", "bpf_skb_ct_lookup", "bpf_skb_ct_alloc",
+		"bpf_ct_insert_entry", "bpf_ct_release",
+		"bpf_ct_set_timeout", "bpf_ct_change_timeout", "bpf_ct_set_status", "bpf_ct_change_status", "bpf_ct_set_nat_info",
+	} {
+		if _, ok := mir.LookupOpByKfunc(kfunc); !ok {
+			t.Fatalf("missing kfunc %q in mir.OpSpec catalog", kfunc)
+		}
 	}
 }

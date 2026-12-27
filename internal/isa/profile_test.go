@@ -217,8 +217,23 @@ func TestTargetForBTF(t *testing.T) {
 		t.Fatalf("Current.MaxStackBytes = %d, want %d", Current.MaxStackBytes, MaxStackBytes)
 	}
 	nilTarget := TargetForBTF(nil)
-	if nilTarget.MaxStackBytes != MaxStackBytes || nilTarget.HasIterNum || nilTarget.HasRegPairRet16 || nilTarget.HasArenaTags || nilTarget.HasKsockWQAndSendto || nilTarget.HasUnwindInsns || nilTarget.HasSCEV {
+	if nilTarget.MaxStackBytes != MaxStackBytes || nilTarget.HasBPFLoop || nilTarget.HasEnum64 || nilTarget.HasUserRingBuf || nilTarget.HasKfuncMod || nilTarget.HasIterNum || nilTarget.HasRegPairRet16 || nilTarget.HasArenaTags || nilTarget.HasKsockWQAndSendto || nilTarget.HasUnwindInsns || nilTarget.HasSCEV {
 		t.Fatalf("TargetForBTF(nil) = %+v, want portable defaults", nilTarget)
+	}
+
+	// BTF exposing bpf_loop, 64-bit enum, USER_RINGBUF, and btf_kfunc_id_set (without iter_num).
+	specLoopAndRingBuf := buildBTFSpec(t,
+		&btf.Enum{Name: "bpf_func_id", Size: 4, Values: []btf.EnumValue{{Name: "BPF_FUNC_loop", Value: 181}}},
+		&btf.Enum{Name: "bpf_map_type", Size: 4, Values: []btf.EnumValue{{Name: "BPF_MAP_TYPE_USER_RINGBUF", Value: 31}}},
+		&btf.Enum{Name: "test_enum64", Size: 8, Signed: true, Values: []btf.EnumValue{{Name: "V1", Value: 1}}},
+		&btf.Struct{Name: "btf_kfunc_id_set", Size: 8},
+	)
+	tLoop := TargetForBTF(specLoopAndRingBuf)
+	if !tLoop.HasBPFLoop || !tLoop.HasEnum64 || !tLoop.HasUserRingBuf || !tLoop.HasKfuncMod {
+		t.Fatalf("TargetForBTF(loop+ringbuf) = %+v, want HasBPFLoop, HasEnum64, HasUserRingBuf, and HasKfuncMod", tLoop)
+	}
+	if tLoop.HasIterNum || tLoop.HasArenaTags || tLoop.HasKsockWQAndSendto || tLoop.MaxStackBytes != MaxStackBytes {
+		t.Fatalf("TargetForBTF(loop+ringbuf) = %+v, unexpected iter_num/arena/extended-stack capabilities enabled", tLoop)
 	}
 
 	// Linux 6.x BTF: iter_num + arena with arena type tag, but no 7.4 markers.
@@ -332,12 +347,20 @@ func buildMinimalBPFELF(t *testing.T, progName string, insns asm.Instructions) [
 	}
 	code := codeBuf.Bytes()
 
-	// Collect extern kfunc symbols and relocations.
+	// Collect extern kfunc symbols, local subprogram symbols, and relocations.
+	type subfunc struct {
+		name string
+		off  uint64
+	}
+	var subfuncs []subfunc
 	var kfuncs []string
 	kfuncIdx := map[string]uint32{}
 	var rels []elf.Rel64
 	byteOff := uint64(0)
 	for _, in := range insns {
+		if sym := in.Symbol(); strings.HasPrefix(sym, "sub_") {
+			subfuncs = append(subfuncs, subfunc{name: sym, off: byteOff})
+		}
 		if in.IsKfuncCall() {
 			ref := in.Reference()
 			idx, ok := kfuncIdx[ref]
@@ -367,6 +390,10 @@ func buildMinimalBPFELF(t *testing.T, progName string, insns asm.Instructions) [
 	for i, k := range kfuncs {
 		kfuncNameOffs[i] = addStr(&strtab, k)
 	}
+	subNameOffs := make([]uint32, len(subfuncs))
+	for i, sf := range subfuncs {
+		subNameOffs[i] = addStr(&strtab, sf.name)
+	}
 
 	var shstrtab bytes.Buffer
 	addStr(&shstrtab, "")
@@ -376,17 +403,34 @@ func buildMinimalBPFELF(t *testing.T, progName string, insns asm.Instructions) [
 	shStrtab := addStr(&shstrtab, ".strtab")
 	shShstrtab := addStr(&shstrtab, ".shstrtab")
 
-	// Build .symtab: [0]=null, [1]=progName (GLOBAL FUNC in sec 1), [2..]=extern kfuncs (GLOBAL NOTYPE UNDEF).
+	// Build .symtab: [0]=null, [1]=progName (GLOBAL FUNC in sec 1), [2..]=extern kfuncs, then local subfuncs.
 	var symBuf bytes.Buffer
+	progSize := uint64(len(code))
+	if len(subfuncs) > 0 {
+		progSize = subfuncs[0].off
+	}
 	syms := []elf.Sym64{
 		{},
-		{Name: progNameOff, Info: elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC), Shndx: 1, Value: 0, Size: uint64(len(code))},
+		{Name: progNameOff, Info: elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC), Shndx: 1, Value: 0, Size: progSize},
 	}
 	for _, off := range kfuncNameOffs {
 		syms = append(syms, elf.Sym64{
 			Name:  off,
 			Info:  elf.ST_INFO(elf.STB_GLOBAL, elf.STT_NOTYPE),
 			Shndx: uint16(elf.SHN_UNDEF),
+		})
+	}
+	for i, sf := range subfuncs {
+		end := uint64(len(code))
+		if i+1 < len(subfuncs) {
+			end = subfuncs[i+1].off
+		}
+		syms = append(syms, elf.Sym64{
+			Name:  subNameOffs[i],
+			Info:  elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC),
+			Shndx: 1,
+			Value: sf.off,
+			Size:  end - sf.off,
 		})
 	}
 	for _, s := range syms {
@@ -547,5 +591,47 @@ func TestVMContextCookiesAndFuncIP(t *testing.T) {
 	want := cookie ^ funcIP ^ netns
 	if got != want {
 		t.Fatalf("InterpretObject(CookiesAndIP) = %#x, want %#x", got, want)
+	}
+}
+
+func TestVMInterpretBPFLoop(t *testing.T) {
+	t.Parallel()
+	// Main: stack[-8] = 0 (accumulator), call bpf_loop(10, cb, &stack[-8], 0), return stack[-8].
+	// Callback: if idx == 5 return 1 (break); else *ctx += idx; return 0 (continue).
+	loadCB := asm.Instruction{
+		OpCode:   asm.LoadImmOp(asm.DWord),
+		Dst:      asm.R2,
+		Src:      asm.PseudoFunc,
+		Constant: 7, // relative offset from pc+1 (word 4) to loop_cb (word 11)
+	}
+	insns := asm.Instructions{
+		asm.Mov.Imm(asm.R0, 0),
+		asm.StoreMem(asm.R10, -8, asm.R0, asm.DWord),
+		asm.Mov.Imm(asm.R1, 10),
+		loadCB,
+		asm.Mov.Reg(asm.R3, asm.R10),
+		asm.Add.Imm(asm.R3, -8),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnLoop.Call(),
+		asm.LoadMem(asm.R0, asm.R10, -8, asm.DWord),
+		asm.Return(),
+		// Callback: R1 = idx, R2 = ctx
+		asm.JEq.Imm(asm.R1, 5, "cb_break").WithSymbol("sub_loop_cb"),
+		asm.LoadMem(asm.R3, asm.R2, 0, asm.DWord),
+		asm.Add.Reg(asm.R3, asm.R1),
+		asm.StoreMem(asm.R2, 0, asm.R3, asm.DWord),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+		asm.Mov.Imm(asm.R0, 1).WithSymbol("cb_break"),
+		asm.Return(),
+	}
+	obj := buildMinimalBPFELF(t, "LoopBreakSum", insns)
+	got, err := InterpretObject(obj, "LoopBreakSum", &VMContext{})
+	if err != nil {
+		t.Fatalf("InterpretObject(LoopBreakSum): %v", err)
+	}
+	// Sum of 0+1+2+3+4 = 10 before breaking at idx == 5.
+	if got != 10 {
+		t.Fatalf("InterpretObject(LoopBreakSum) = %d, want 10", got)
 	}
 }

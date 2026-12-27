@@ -1348,30 +1348,31 @@ type ChannelSelect struct {
 
 // ChannelCompilation aggregates channel plans across a module.
 type ChannelCompilation struct {
-	ModuleIR         *Module
-	SourcePath       string
-	ByGlobal         map[*types.Var]*ChannelResource
-	ByLocalIR        map[*Inst]*LocalChannelResource
-	SelectsIR        map[*Inst]ChannelSelect
-	RangeReceivesIR  map[*Inst]ChannelResolution
-	ReadySendsIR     map[*Inst]ChannelResolution
-	PanicSendsIR     map[*Inst]ChannelResolution
-	ReadyReceivesIR  map[*Inst]ChannelResolution
-	LengthsIR        map[*Inst]ChannelResolution
-	CloseOpsIR       map[*Inst]ChannelResolution
-	ClosedReceivesIR map[*Inst]ChannelResolution
-	Decls            map[*types.Var]ChannelDeclaration
-	Mutations        map[*types.Var]ChannelMutation
-	IndexedPackages  map[*types.Package]bool
-	Sources          map[*types.Package]*SourcePackage
-	FunctionsIR      []*Func
-	Resolving        map[*types.Var]bool
-	Resolved         map[*types.Var]ChannelResolution
-	ResolutionErrors map[*types.Var]error
-	UsedNames        map[string]*types.Var
-	DiagnosticMap    *MapResource
-	DiagnosticIDsIR  map[*Inst]uint32
-	DiagnosticSites  map[uint32]string
+	ModuleIR            *Module
+	SourcePath          string
+	ByGlobal            map[*types.Var]*ChannelResource
+	ByLocalIR           map[*Inst]*LocalChannelResource
+	SelectsIR           map[*Inst]ChannelSelect
+	RangeReceivesIR     map[*Inst]ChannelResolution
+	UserRingBufRangesIR map[*Inst]string
+	ReadySendsIR        map[*Inst]ChannelResolution
+	PanicSendsIR        map[*Inst]ChannelResolution
+	ReadyReceivesIR     map[*Inst]ChannelResolution
+	LengthsIR           map[*Inst]ChannelResolution
+	CloseOpsIR          map[*Inst]ChannelResolution
+	ClosedReceivesIR    map[*Inst]ChannelResolution
+	Decls               map[*types.Var]ChannelDeclaration
+	Mutations           map[*types.Var]ChannelMutation
+	IndexedPackages     map[*types.Package]bool
+	Sources             map[*types.Package]*SourcePackage
+	FunctionsIR         []*Func
+	Resolving           map[*types.Var]bool
+	Resolved            map[*types.Var]ChannelResolution
+	ResolutionErrors    map[*types.Var]error
+	UsedNames           map[string]*types.Var
+	DiagnosticMap       *MapResource
+	DiagnosticIDsIR     map[*Inst]uint32
+	DiagnosticSites     map[uint32]string
 }
 
 // AsyncArgument describes one captured or passed argument of an async callback.

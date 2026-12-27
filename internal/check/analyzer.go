@@ -321,6 +321,10 @@ func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, 
 			report(inst.Position, validateFieldExistsCallIR(inst, path))
 			return
 		}
+		if pkg == path && nm == "TypeMatches" {
+			report(inst.Position, validateTypeMatchesCallIR(inst, path))
+			return
+		}
 		if m := attachSpecificMethodViolationIR(callee, c, path); m != "" {
 			errf("%s", m)
 		}
@@ -476,7 +480,22 @@ func validateFieldExistsCallIR(inst *InstructionIR, pkgPath string) error {
 	return err
 }
 
+func validateTypeMatchesCallIR(inst *InstructionIR, pkgPath string) error {
+	if inst == nil || inst.Call == nil || len(inst.Call.Args) != 0 || inst.Block == nil || inst.Block.Function == nil {
+		return aErr("TypeMatches requires no arguments and one KernelType type argument")
+	}
+	if inst.Call.StaticExt == nil || len(inst.Call.StaticExt.TypeArgs) != 1 {
+		return aErr("TypeMatches requires one KernelType type argument")
+	}
+	_, err := kernelProjectionFromGoType(inst.Call.StaticExt.TypeArgs[0], pkgPath, types.SizesFor("gc", "amd64"))
+	return err
+}
+
 func validateDebugPrintIR(fn *FunctionIR, inst *InstructionIR, builtin string) error {
+	return validateDebugPrintIRWithLimit(fn, inst, builtin, 3)
+}
+
+func validateDebugPrintIRWithLimit(fn *FunctionIR, inst *InstructionIR, builtin string, maxArgs int) error {
 	if inst == nil || inst.Call == nil {
 		return aErr("print has no call arguments")
 	}
@@ -491,7 +510,7 @@ func validateDebugPrintIR(fn *FunctionIR, inst *InstructionIR, builtin string) e
 			if !v.IsConst() || v.Const == nil || v.Const.Kind() != constant.String {
 				if v.Def != nil && v.Def.Operation == IROpConvert && len(v.Def.Args) == 1 {
 					if src := fn.Value(v.Def.Args[0]); src != nil && isInteger(src.Type) {
-						if ni++; ni > 3 {
+						if ni++; ni > maxArgs {
 							return aErr("print supports at most three integer arguments")
 						}
 						nb += 2
@@ -506,7 +525,7 @@ func validateDebugPrintIR(fn *FunctionIR, inst *InstructionIR, builtin string) e
 			}
 			nb += len(strings.ReplaceAll(lit, "%", "%%"))
 		case isInteger(v.Type):
-			if ni++; ni > 3 {
+			if ni++; ni > maxArgs {
 				return aErr("print supports at most three integer arguments")
 			}
 			nb += 4

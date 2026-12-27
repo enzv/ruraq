@@ -464,3 +464,39 @@ func TestOpSpecTableAndLookups(t *testing.T) {
 		t.Fatal("LookupOpByKfunc(unknown) unexpectedly matched")
 	}
 }
+
+func TestContractSpecsSleepableAndIterators(t *testing.T) {
+	for _, tc := range []struct {
+		sec       string
+		progType  ebpf.ProgramType
+		sleepable bool
+		ctxBTF    string
+	}{
+		{"uprobe.s/usr/lib/libc.so.6:malloc", ebpf.Kprobe, true, "bpf_user_pt_regs_t"},
+		{"uretprobe.s/usr/lib/libc.so.6:malloc", ebpf.Kprobe, true, "bpf_user_pt_regs_t"},
+		{"usdt.s/usr/bin/app:prov:probe", ebpf.Kprobe, true, "bpf_user_pt_regs_t"},
+		{"iter/cgroup", ebpf.Tracing, false, "bpf_iter__cgroup"},
+		{"iter.s/cgroup", ebpf.Tracing, true, "bpf_iter__cgroup"},
+		{"iter/ksym", ebpf.Tracing, false, "bpf_iter__ksym"},
+		{"iter.s/ksym", ebpf.Tracing, true, "bpf_iter__ksym"},
+		{"iter/bpf_link", ebpf.Tracing, false, "bpf_iter__bpf_link"},
+		{"iter.s/bpf_link", ebpf.Tracing, true, "bpf_iter__bpf_link"},
+		{"iter.s/tcp", ebpf.Tracing, true, "bpf_iter__tcp"},
+		{"iter.s/udp", ebpf.Tracing, true, "bpf_iter__udp"},
+		{"iter.s/unix", ebpf.Tracing, true, "bpf_iter__unix"},
+	} {
+		spec, ok := LookupContractBySection(tc.sec)
+		if !ok {
+			t.Fatalf("LookupContractBySection(%q) not found", tc.sec)
+		}
+		if spec.ProgType != tc.progType {
+			t.Fatalf("section %q ProgType = %v, want %v", tc.sec, spec.ProgType, tc.progType)
+		}
+		if got := spec.Flags&ContractSleepable != 0; got != tc.sleepable {
+			t.Fatalf("section %q sleepable = %v, want %v", tc.sec, got, tc.sleepable)
+		}
+		if spec.ContextBTF != tc.ctxBTF {
+			t.Fatalf("section %q ContextBTF = %q, want %q", tc.sec, spec.ContextBTF, tc.ctxBTF)
+		}
+	}
+}

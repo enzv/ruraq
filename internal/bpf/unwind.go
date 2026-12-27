@@ -116,9 +116,18 @@ func (l *unwindLowerer) lower(_ *backend, _ *BlockIR, _ *InstructionIR) (bool, e
 	return false, nil
 }
 
+type ExtraSubprogram struct {
+	Symbol       string
+	Instructions asm.Instructions
+	Metadata     *btf.Func
+}
+
 type iterNumScope struct {
-	loop    *IterNumLoop
-	slotOff int16
+	loop        *IterNumLoop
+	slotOff     int16
+	cbSym       string
+	liveIns     []ValueID
+	carriedPhis []*InstructionIR
 }
 
 func (b *backend) reserveIterNumSlots() error {
@@ -145,7 +154,72 @@ func (b *backend) reserveIterNumSlots() error {
 	b.iterNumScopes = make(map[*BlockIR]*iterNumScope, len(loops))
 	b.activeIterSlots = make([]*iterNumScope, 0, len(loops))
 	b.iterNumSkipSteps = make(map[*InstructionIR]bool, len(loops))
-	for _, loop := range loops {
+	for i, loop := range loops {
+		if loop.UseBPFLoop {
+			var liveIns []ValueID
+			seenLive := map[ValueID]bool{}
+			var carriedPhis []*InstructionIR
+			for _, inst := range loop.Header.Instructions {
+				if inst != nil && inst.Operation == IROpPhi && inst.ID != loop.IndexValue {
+					carriedPhis = append(carriedPhis, inst)
+				}
+			}
+			for blk := range loop.BodyBlocks {
+				if blk == loop.Header {
+					continue
+				}
+				if b.bpfLoopBodyBlocks == nil {
+					b.bpfLoopBodyBlocks = map[*BlockIR]bool{}
+				}
+				b.bpfLoopBodyBlocks[blk] = true
+				addLive := func(opID ValueID) {
+					if seenLive[opID] {
+						return
+					}
+					v := b.irFunction.Value(opID)
+					if v == nil || v.IsConst() || v.Kind == mir.ValGlobal || v.Kind == mir.ValFunc || v.Kind == mir.ValBuiltin {
+						return
+					}
+					if v.Def != nil && loop.BodyBlocks[v.Def.Block] {
+						return
+					}
+					seenLive[opID] = true
+					liveIns = append(liveIns, opID)
+				}
+				for _, inst := range blk.Instructions {
+					if inst == nil {
+						continue
+					}
+					for _, opID := range inst.Args {
+						addLive(opID)
+					}
+					for _, pe := range inst.PhiEdges {
+						addLive(pe.Value)
+					}
+				}
+			}
+			sort.Slice(liveIns, func(a, c int) bool { return liveIns[a] < liveIns[c] })
+			ctxSize := 8 * (1 + len(liveIns) + len(carriedPhis))
+			ctxOff, err := b.allocateAligned(ctxSize, 8)
+			if err != nil {
+				return wrapSourceError(b.fset, loop.Header.Instructions[0].Position, err)
+			}
+			scope := &iterNumScope{
+				loop:        loop,
+				slotOff:     ctxOff,
+				cbSym:       fmt.Sprintf("%s_bpfloop_%d", b.functionSym, i),
+				liveIns:     liveIns,
+				carriedPhis: carriedPhis,
+			}
+			b.iterNumScopes[loop.Header] = scope
+			if loop.StepInst != nil {
+				if stepVal := b.irFunction.Value(loop.StepInst.ID); stepVal != nil && len(stepVal.Users) == 1 &&
+					stepVal.Users[0] != nil && stepVal.Users[0].ID == loop.IndexValue {
+					b.iterNumSkipSteps[loop.StepInst] = true
+				}
+			}
+			continue
+		}
 		slotOff, err := b.allocateAligned(8, 8)
 		if err != nil {
 			return wrapSourceError(b.fset, loop.Header.Instructions[0].Position, err)
@@ -420,6 +494,9 @@ func (b *backend) emitEdgeIterTransitions(from, to *BlockIR) error {
 }
 
 func (b *backend) lowerIterNumHeader(scope *iterNumScope) error {
+	if scope.loop.UseBPFLoop {
+		return b.lowerBPFLoopHeader(scope)
+	}
 	loop := scope.loop
 	exitTarget := b.edgeTargetIR(loop.Header, loop.Exit)
 	bodyTarget := b.edgeTargetIR(loop.Header, loop.Body)
@@ -433,6 +510,740 @@ func (b *backend) lowerIterNumHeader(scope *iterNumScope) error {
 	}
 	b.emit(asm.Ja.Label(bodyTarget))
 	return nil
+}
+
+func bpfLoopCallbackMetadata(sym string) *btf.Func {
+	return &btf.Func{
+		Name:    sym,
+		Linkage: btf.StaticFunc,
+		Type: &btf.FuncProto{
+			Return: &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed},
+			Params: []btf.FuncParam{
+				{Name: "index", Type: &btf.Int{Name: "unsigned int", Size: 4, Encoding: btf.Unsigned}},
+				{Name: "ctx", Type: &btf.Pointer{Target: &btf.Void{}}},
+			},
+		},
+	}
+}
+
+func (b *backend) lowerBPFLoopHeader(scope *iterNumScope) error {
+	loop := scope.loop
+	exitTarget := b.edgeTargetIR(loop.Header, loop.Exit)
+
+	// Compute nr_loops = end - start (+1 if inclusive). Skip bpf_loop if <= 0.
+	if err := b.loadIR(loop.Start, asm.R6); err != nil {
+		return err
+	}
+	if err := b.loadIR(loop.End, asm.R1); err != nil {
+		return err
+	}
+	b.emit(asm.Sub.Reg(asm.R1, asm.R6))
+	if loop.EndInclusive {
+		b.emit(asm.Add.Imm(asm.R1, 1))
+	}
+	b.emit(asm.JSLE.Imm(asm.R1, 0, exitTarget))
+
+	// Pack ctx struct on parent stack: [0]=start, [8..]=liveIns, [..]=carriedPhis.
+	b.emit(asm.StoreMem(asm.R10, scope.slotOff, asm.R6, asm.DWord))
+	for i, id := range scope.liveIns {
+		if err := b.loadIR(id, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R10, scope.slotOff+int16(8*(1+i)), asm.R0, asm.DWord))
+	}
+	phiBase := 1 + len(scope.liveIns)
+	for j, phi := range scope.carriedPhis {
+		if err := b.loadIR(phi.ID, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R10, scope.slotOff+int16(8*(phiBase+j)), asm.R0, asm.DWord))
+	}
+
+	// Emit bpf_loop(nr_loops, cbSym, &ctx, 0).
+	cbPtr := asm.LoadImm(asm.R2, 0, asm.DWord)
+	cbPtr.Src = asm.PseudoFunc
+	cbPtr = cbPtr.WithReference(scope.cbSym)
+	b.emit(
+		cbPtr,
+		asm.Mov.Reg(asm.R3, asm.R10),
+		asm.Add.Imm(asm.R3, int32(scope.slotOff)),
+		asm.Mov.Imm(asm.R4, 0),
+		kernelHelperInstruction(asm.FnLoop),
+	)
+
+	// Unpack final carried phi values from ctx back into parent SSA slots.
+	for j, phi := range scope.carriedPhis {
+		b.emit(asm.LoadMem(asm.R0, asm.R10, scope.slotOff+int16(8*(phiBase+j)), asm.DWord))
+		if err := b.storeIR(phi.ID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Ja.Label(exitTarget))
+
+	// Synthesize the static callback subprogram for this loop body.
+	cbInsns, err := b.lowerBPFLoopCallback(scope)
+	if err != nil {
+		return err
+	}
+	b.extraSubprograms = append(b.extraSubprograms, ExtraSubprogram{
+		Symbol:       scope.cbSym,
+		Instructions: cbInsns,
+		Metadata:     bpfLoopCallbackMetadata(scope.cbSym),
+	})
+	return nil
+}
+
+func (b *backend) lowerBPFLoopCallback(scope *iterNumScope) (asm.Instructions, error) {
+	loop := scope.loop
+	sub := &backend{
+		emitter: emitter{
+			functionSym:   scope.cbSym,
+			symbolAliases: make(map[string]string),
+		},
+		frame: stackFrame{
+			limit:  b.frame.limit,
+			fnName: scope.cbSym,
+		},
+		irFunction:       b.irFunction,
+		fset:             b.fset,
+		packagePath:      b.packagePath,
+		sizes:            b.sizes,
+		contract:         b.contract,
+		coreEnabled:      b.coreEnabled,
+		target:           b.target,
+		globals:          b.globals,
+		analysis:         b.analysis,
+		callSymbolsIR:    b.callSymbolsIR,
+		mapResources:     b.mapResources,
+		functionPlan:     b.functionPlan,
+		functionPlans:    b.functionPlans,
+		slotsIR:          make(map[ValueID]int16),
+		localsIR:         make(map[ValueID]localStorage),
+		labelsIR:         make(map[*BlockIR]string),
+		edgeLabels:       make(map[string]string),
+		iterNumSkipSteps: b.iterNumSkipSteps,
+		stringLiterals:   b.stringLiterals,
+		localRodata:      b.localRodata,
+	}
+	// Reserve ctx pointer slot + slots for index, live-ins, carried phis, and body-defined values.
+	ctxPtrOff, err := sub.allocateAligned(8, 8)
+	if err != nil {
+		return nil, err
+	}
+	reserveVal := func(id ValueID) error {
+		if id == NoValue {
+			return nil
+		}
+		if _, ok := sub.slotsIR[id]; ok {
+			return nil
+		}
+		off, err := sub.allocateAligned(8, 8)
+		if err != nil {
+			return err
+		}
+		sub.slotsIR[id] = off
+		return nil
+	}
+	if err := reserveVal(loop.IndexValue); err != nil {
+		return nil, err
+	}
+	for _, id := range scope.liveIns {
+		if err := reserveVal(id); err != nil {
+			return nil, err
+		}
+	}
+	for _, phi := range scope.carriedPhis {
+		if err := reserveVal(phi.ID); err != nil {
+			return nil, err
+		}
+	}
+	var bodyBlocks []*BlockIR
+	for _, blk := range b.irFunction.Blocks {
+		if blk != loop.Header && loop.BodyBlocks[blk] {
+			bodyBlocks = append(bodyBlocks, blk)
+			sub.labelsIR[blk] = fmt.Sprintf("%s_b%d", scope.cbSym, blk.Index)
+			for _, inst := range blk.Instructions {
+				if inst != nil && inst.ID != NoValue {
+					if err := reserveVal(inst.ID); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	sub.labelsIR[loop.Header] = scope.cbSym + "_continue"
+	sub.labelsIR[loop.Exit] = scope.cbSym + "_break"
+
+	// Callback prologue: save R2 (ctx), compute IndexValue = ctx[0] + R1, load liveIns and carriedPhis.
+	sub.mark(scope.cbSym)
+	sub.emit(
+		asm.StoreMem(asm.R10, ctxPtrOff, asm.R2, asm.DWord),
+		asm.LoadMem(asm.R0, asm.R2, 0, asm.DWord),
+		asm.Add.Reg(asm.R0, asm.R1),
+	)
+	if err := sub.storeIR(loop.IndexValue, asm.R0); err != nil {
+		return nil, err
+	}
+	for i, id := range scope.liveIns {
+		sub.emit(asm.LoadMem(asm.R0, asm.R2, int16(8*(1+i)), asm.DWord))
+		if err := sub.storeIR(id, asm.R0); err != nil {
+			return nil, err
+		}
+	}
+	phiBase := 1 + len(scope.liveIns)
+	for j, phi := range scope.carriedPhis {
+		sub.emit(asm.LoadMem(asm.R0, asm.R2, int16(8*(phiBase+j)), asm.DWord))
+		if err := sub.storeIR(phi.ID, asm.R0); err != nil {
+			return nil, err
+		}
+	}
+	sub.emit(asm.Ja.Label(sub.labelsIR[loop.Body]))
+
+	// Lower body blocks.
+	for _, blk := range bodyBlocks {
+		sub.currentBlock = blk
+		sub.mark(sub.labelsIR[blk])
+		for _, inst := range blk.Instructions {
+			if b.analysis.OmittedRangeInstrsIR[inst] || b.iterNumSkipSteps[inst] {
+				continue
+			}
+			if err := sub.lowerInstruction(blk, inst); err != nil {
+				return nil, wrapSourceError(b.fset, inst.Position, err)
+			}
+		}
+	}
+	sub.currentBlock = nil
+
+	// Lower edges originating in bodyBlocks.
+	emitCtxWriteback := func(pred *BlockIR, toHeader bool) error {
+		sub.emit(asm.LoadMem(asm.R7, asm.R10, ctxPtrOff, asm.DWord))
+		for j, phi := range scope.carriedPhis {
+			valID := phi.ID
+			if toHeader {
+				for _, edge := range phi.PhiEdges {
+					if edge.Pred == pred {
+						valID = edge.Value
+						break
+					}
+				}
+			}
+			if err := sub.loadIR(valID, asm.R0); err != nil {
+				return err
+			}
+			sub.emit(asm.StoreMem(asm.R7, int16(8*(phiBase+j)), asm.R0, asm.DWord))
+		}
+		return nil
+	}
+	for _, blk := range append(bodyBlocks, loop.Header, loop.Exit) {
+		for _, pred := range blk.Predecessors {
+			if pred == loop.Header || !loop.BodyBlocks[pred] {
+				continue
+			}
+			label := sub.emittedEdgeLabelIR(pred, blk)
+			if label == "" {
+				continue
+			}
+			sub.mark(label)
+			switch blk {
+			case loop.Header:
+				if err := emitCtxWriteback(pred, true); err != nil {
+					return nil, err
+				}
+				sub.emit(asm.Mov.Imm(asm.R0, 0), asm.Return())
+			case loop.Exit:
+				if err := emitCtxWriteback(pred, false); err != nil {
+					return nil, err
+				}
+				sub.emit(asm.Mov.Imm(asm.R0, 1), asm.Return())
+			default:
+				if err := sub.lowerPhiCopies(blk, pred); err != nil {
+					return nil, err
+				}
+				sub.emit(asm.Ja.Label(sub.labelsIR[blk]))
+			}
+		}
+	}
+	// Always emit direct continue/break stubs if referenced by body branches
+	// (when Header or Exit has no phis, edgeTargetIR jumps directly to labelsIR).
+	needContinue, needBreak := false, false
+	for _, ins := range sub.code {
+		switch ins.Reference() {
+		case sub.labelsIR[loop.Header]:
+			needContinue = true
+		case sub.labelsIR[loop.Exit]:
+			needBreak = true
+		}
+	}
+	if needContinue {
+		sub.mark(sub.labelsIR[loop.Header])
+		if err := emitCtxWriteback(nil, false); err != nil {
+			return nil, err
+		}
+		sub.emit(asm.Mov.Imm(asm.R0, 0), asm.Return())
+	}
+	if needBreak {
+		sub.mark(sub.labelsIR[loop.Exit])
+		if err := emitCtxWriteback(nil, false); err != nil {
+			return nil, err
+		}
+		sub.emit(asm.Mov.Imm(asm.R0, 1), asm.Return())
+	}
+	if err := sub.resolveSymbolAliases(); err != nil {
+		return nil, err
+	}
+	return sub.code, nil
+}
+
+type userRingBufScope struct {
+	receive     *InstructionIR
+	mapName     string
+	resource    mapResource
+	header      *BlockIR
+	body        *BlockIR
+	exit        *BlockIR
+	bodyBlocks  map[*BlockIR]bool
+	valID       ValueID
+	cbSym       string
+	slotOff     int16
+	liveIns     []ValueID
+	carriedPhis []*InstructionIR
+}
+
+func (b *backend) reserveUserRingBufScopes() error {
+	if b.channels == nil || len(b.channels.UserRingBufRangesIR) == 0 {
+		return nil
+	}
+	var receives []*InstructionIR
+	for rec := range b.channels.UserRingBufRangesIR {
+		if rec != nil && rec.Block != nil && rec.Block.Function == b.irFunction {
+			receives = append(receives, rec)
+		}
+	}
+	if len(receives) == 0 {
+		return nil
+	}
+	sort.Slice(receives, func(i, j int) bool {
+		return receives[i].Block.Index < receives[j].Block.Index
+	})
+	b.userRingBufScopes = make(map[*BlockIR]*userRingBufScope, len(receives))
+	for i, rec := range receives {
+		mapName := b.channels.UserRingBufRangesIR[rec]
+		res, ok := b.mapResources[mapName]
+		if !ok {
+			return FormatError("user ring buffer %q is missing map resource", mapName)
+		}
+		header := rec.Block
+		if len(header.Instructions) == 0 {
+			return FormatError("user ring buffer range header is empty")
+		}
+		term := header.Instructions[len(header.Instructions)-1]
+		if term.Operation != IROpIf || len(term.Targets) != 2 {
+			return FormatError("user ring buffer range header must terminate with an If branch")
+		}
+		body, exit := term.Targets[0], term.Targets[1]
+		bodyBlocks := map[*BlockIR]bool{header: true}
+		var worklist []*BlockIR
+		for _, pred := range header.Predecessors {
+			if header.Dominates(pred) && !bodyBlocks[pred] {
+				bodyBlocks[pred] = true
+				worklist = append(worklist, pred)
+			}
+		}
+		for len(worklist) > 0 {
+			cur := worklist[len(worklist)-1]
+			worklist = worklist[:len(worklist)-1]
+			for _, pred := range cur.Predecessors {
+				if pred != nil && !bodyBlocks[pred] && header.Dominates(pred) {
+					bodyBlocks[pred] = true
+					worklist = append(worklist, pred)
+				}
+			}
+		}
+		valID, _ := channelReceiveOutputsIR(rec)
+		var carriedPhis []*InstructionIR
+		for _, inst := range header.Instructions {
+			if inst != nil && inst.Operation == IROpPhi {
+				carriedPhis = append(carriedPhis, inst)
+			}
+		}
+		var liveIns []ValueID
+		seenLive := map[ValueID]bool{}
+		addLive := func(opID ValueID) {
+			if seenLive[opID] || opID == valID || opID == rec.ID {
+				return
+			}
+			v := b.irFunction.Value(opID)
+			if v == nil || v.IsConst() || v.Kind == mir.ValGlobal || v.Kind == mir.ValFunc || v.Kind == mir.ValBuiltin {
+				return
+			}
+			if v.Def != nil && bodyBlocks[v.Def.Block] {
+				return
+			}
+			seenLive[opID] = true
+			liveIns = append(liveIns, opID)
+		}
+		for blk := range bodyBlocks {
+			if blk == header {
+				continue
+			}
+			if b.bpfLoopBodyBlocks == nil {
+				b.bpfLoopBodyBlocks = map[*BlockIR]bool{}
+			}
+			b.bpfLoopBodyBlocks[blk] = true
+			for _, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				for _, opID := range inst.Args {
+					addLive(opID)
+				}
+				for _, pe := range inst.PhiEdges {
+					addLive(pe.Value)
+				}
+			}
+		}
+		sort.Slice(liveIns, func(a, c int) bool { return liveIns[a] < liveIns[c] })
+		var ctxOff int16
+		if nSlots := len(liveIns) + len(carriedPhis); nSlots > 0 {
+			var err error
+			ctxOff, err = b.allocateAligned(8*nSlots, 8)
+			if err != nil {
+				return wrapSourceError(b.fset, rec.Position, err)
+			}
+		}
+		b.userRingBufScopes[header] = &userRingBufScope{
+			receive:     rec,
+			mapName:     mapName,
+			resource:    res,
+			header:      header,
+			body:        body,
+			exit:        exit,
+			bodyBlocks:  bodyBlocks,
+			valID:       valID,
+			cbSym:       fmt.Sprintf("%s_uringbuf_%d", b.functionSym, i),
+			slotOff:     ctxOff,
+			liveIns:     liveIns,
+			carriedPhis: carriedPhis,
+		}
+	}
+	return nil
+}
+
+func userRingBufCallbackMetadata(sym string) *btf.Func {
+	return &btf.Func{
+		Name:    sym,
+		Linkage: btf.StaticFunc,
+		Type: &btf.FuncProto{
+			Return: &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed},
+			Params: []btf.FuncParam{
+				{Name: "dynptr", Type: &btf.Pointer{Target: &btf.Struct{Name: "bpf_dynptr", Size: 16}}},
+				{Name: "ctx", Type: &btf.Pointer{Target: &btf.Void{}}},
+			},
+		},
+	}
+}
+
+func (b *backend) lowerUserRingBufHeader(scope *userRingBufScope) error {
+	exitTarget := b.edgeTargetIR(scope.header, scope.exit)
+	nSlots := len(scope.liveIns) + len(scope.carriedPhis)
+	for i, id := range scope.liveIns {
+		if err := b.loadIR(id, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R10, scope.slotOff+int16(8*i), asm.R0, asm.DWord))
+	}
+	phiBase := len(scope.liveIns)
+	for j, phi := range scope.carriedPhis {
+		if err := b.loadIR(phi.ID, asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R10, scope.slotOff+int16(8*(phiBase+j)), asm.R0, asm.DWord))
+	}
+	cbPtr := asm.LoadImm(asm.R2, 0, asm.DWord)
+	cbPtr.Src = asm.PseudoFunc
+	cbPtr = cbPtr.WithReference(scope.cbSym)
+	b.emit(
+		asm.LoadMapPtr(asm.R1, 0).WithReference(scope.mapName),
+		cbPtr,
+	)
+	if nSlots > 0 {
+		b.emit(
+			asm.Mov.Reg(asm.R3, asm.R10),
+			asm.Add.Imm(asm.R3, int32(scope.slotOff)),
+		)
+	} else {
+		b.emit(asm.Mov.Imm(asm.R3, 0))
+	}
+	b.emit(
+		asm.Mov.Imm(asm.R4, 0),
+		kernelHelperInstruction(asm.FnUserRingbufDrain),
+	)
+	for j, phi := range scope.carriedPhis {
+		b.emit(asm.LoadMem(asm.R0, asm.R10, scope.slotOff+int16(8*(phiBase+j)), asm.DWord))
+		if err := b.storeIR(phi.ID, asm.R0); err != nil {
+			return err
+		}
+	}
+	b.emit(asm.Ja.Label(exitTarget))
+
+	cbInsns, err := b.lowerUserRingBufCallback(scope)
+	if err != nil {
+		return err
+	}
+	b.extraSubprograms = append(b.extraSubprograms, ExtraSubprogram{
+		Symbol:       scope.cbSym,
+		Instructions: cbInsns,
+		Metadata:     userRingBufCallbackMetadata(scope.cbSym),
+	})
+	return nil
+}
+
+func (b *backend) lowerUserRingBufCallback(scope *userRingBufScope) (asm.Instructions, error) {
+	sub := &backend{
+		emitter: emitter{
+			functionSym:   scope.cbSym,
+			symbolAliases: make(map[string]string),
+		},
+		frame: stackFrame{
+			limit:  b.frame.limit,
+			fnName: scope.cbSym,
+		},
+		irFunction:     b.irFunction,
+		fset:           b.fset,
+		packagePath:    b.packagePath,
+		sizes:          b.sizes,
+		contract:       b.contract,
+		coreEnabled:    b.coreEnabled,
+		target:         b.target,
+		globals:        b.globals,
+		analysis:       b.analysis,
+		callSymbolsIR:  b.callSymbolsIR,
+		mapResources:   b.mapResources,
+		functionPlan:   b.functionPlan,
+		functionPlans:  b.functionPlans,
+		slotsIR:        make(map[ValueID]int16),
+		localsIR:       make(map[ValueID]localStorage),
+		aggregatesIR:   make(map[ValueID]localStorage),
+		labelsIR:       make(map[*BlockIR]string),
+		edgeLabels:     make(map[string]string),
+		stringLiterals: b.stringLiterals,
+		localRodata:    b.localRodata,
+	}
+	nSlots := len(scope.liveIns) + len(scope.carriedPhis)
+	var ctxPtrOff int16
+	if nSlots > 0 {
+		var err error
+		ctxPtrOff, err = sub.allocateAligned(8, 8)
+		if err != nil {
+			return nil, err
+		}
+	}
+	elemSize := scope.resource.ValueSize
+	elemOff, err := sub.allocateAligned(elemSize, 8)
+	if err != nil {
+		return nil, err
+	}
+	reserveVal := func(id ValueID) error {
+		if id == NoValue {
+			return nil
+		}
+		if _, ok := sub.slotsIR[id]; ok {
+			return nil
+		}
+		off, err := sub.allocateAligned(8, 8)
+		if err != nil {
+			return err
+		}
+		sub.slotsIR[id] = off
+		return nil
+	}
+	valIsScalar := false
+	if scope.valID != NoValue {
+		v := b.irFunction.Value(scope.valID)
+		if v != nil {
+			if basic, ok := types.Unalias(v.Type).Underlying().(*types.Basic); ok && basic.Info()&(types.IsInteger|types.IsBoolean) != 0 {
+				valIsScalar = true
+				if err := reserveVal(scope.valID); err != nil {
+					return nil, err
+				}
+			} else {
+				sub.aggregatesIR[scope.valID] = localStorage{offset: elemOff, size: elemSize}
+				sub.localsIR[scope.valID] = localStorage{offset: elemOff, size: elemSize}
+			}
+		}
+	}
+	for _, id := range scope.liveIns {
+		if err := reserveVal(id); err != nil {
+			return nil, err
+		}
+	}
+	for _, phi := range scope.carriedPhis {
+		if err := reserveVal(phi.ID); err != nil {
+			return nil, err
+		}
+	}
+	var bodyBlocks []*BlockIR
+	for _, blk := range b.irFunction.Blocks {
+		if blk != scope.header && scope.bodyBlocks[blk] {
+			bodyBlocks = append(bodyBlocks, blk)
+			sub.labelsIR[blk] = fmt.Sprintf("%s_b%d", scope.cbSym, blk.Index)
+			for _, inst := range blk.Instructions {
+				if inst != nil && inst.ID != NoValue {
+					if err := reserveVal(inst.ID); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	sub.labelsIR[scope.header] = scope.cbSym + "_continue"
+	sub.labelsIR[scope.exit] = scope.cbSym + "_break"
+
+	// Prologue: R1 = dynptr, R2 = ctx.
+	// Save R2 if needed, read sample via bpf_dynptr_read(&elem, elemSize, dynptr, 0, 0).
+	skipLabel := scope.cbSym + "_skip"
+	sub.mark(scope.cbSym)
+	if nSlots > 0 {
+		sub.emit(asm.StoreMem(asm.R10, ctxPtrOff, asm.R2, asm.DWord))
+	}
+	sub.emit(
+		asm.Mov.Reg(asm.R3, asm.R1),
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, int32(elemOff)),
+		asm.Mov.Imm(asm.R2, int32(elemSize)),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.Mov.Imm(asm.R5, 0),
+		kernelHelperInstruction(asm.FnDynptrRead),
+		asm.JNE.Imm(asm.R0, 0, skipLabel),
+	)
+	if valIsScalar {
+		sz := asm.DWord
+		switch elemSize {
+		case 1:
+			sz = asm.Byte
+		case 2:
+			sz = asm.Half
+		case 4:
+			sz = asm.Word
+		}
+		sub.emit(asm.LoadMem(asm.R0, asm.R10, elemOff, sz))
+		if err := sub.storeIR(scope.valID, asm.R0); err != nil {
+			return nil, err
+		}
+	}
+	phiBase := len(scope.liveIns)
+	if nSlots > 0 {
+		sub.emit(asm.LoadMem(asm.R2, asm.R10, ctxPtrOff, asm.DWord))
+		for i, id := range scope.liveIns {
+			sub.emit(asm.LoadMem(asm.R0, asm.R2, int16(8*i), asm.DWord))
+			if err := sub.storeIR(id, asm.R0); err != nil {
+				return nil, err
+			}
+		}
+		for j, phi := range scope.carriedPhis {
+			sub.emit(asm.LoadMem(asm.R0, asm.R2, int16(8*(phiBase+j)), asm.DWord))
+			if err := sub.storeIR(phi.ID, asm.R0); err != nil {
+				return nil, err
+			}
+		}
+	}
+	sub.emit(asm.Ja.Label(sub.labelsIR[scope.body]))
+
+	// Lower body blocks.
+	for _, blk := range bodyBlocks {
+		sub.currentBlock = blk
+		sub.mark(sub.labelsIR[blk])
+		for _, inst := range blk.Instructions {
+			if b.analysis.OmittedRangeInstrsIR[inst] || (inst.ID == scope.valID && inst.Operation == IROpExtract) {
+				continue
+			}
+			if err := sub.lowerInstruction(blk, inst); err != nil {
+				return nil, wrapSourceError(b.fset, inst.Position, err)
+			}
+		}
+	}
+	sub.currentBlock = nil
+
+	emitCtxWriteback := func(pred *BlockIR, toHeader bool) error {
+		if nSlots == 0 {
+			return nil
+		}
+		sub.emit(asm.LoadMem(asm.R7, asm.R10, ctxPtrOff, asm.DWord))
+		for j, phi := range scope.carriedPhis {
+			valID := phi.ID
+			if toHeader {
+				for _, edge := range phi.PhiEdges {
+					if edge.Pred == pred {
+						valID = edge.Value
+						break
+					}
+				}
+			}
+			if err := sub.loadIR(valID, asm.R0); err != nil {
+				return err
+			}
+			sub.emit(asm.StoreMem(asm.R7, int16(8*(phiBase+j)), asm.R0, asm.DWord))
+		}
+		return nil
+	}
+	for _, blk := range append(bodyBlocks, scope.header, scope.exit) {
+		for _, pred := range blk.Predecessors {
+			if pred == scope.header || !scope.bodyBlocks[pred] {
+				continue
+			}
+			label := sub.emittedEdgeLabelIR(pred, blk)
+			if label == "" {
+				continue
+			}
+			sub.mark(label)
+			switch blk {
+			case scope.header:
+				if err := emitCtxWriteback(pred, true); err != nil {
+					return nil, err
+				}
+				sub.emit(asm.Mov.Imm(asm.R0, 0), asm.Return())
+			case scope.exit:
+				if err := emitCtxWriteback(pred, false); err != nil {
+					return nil, err
+				}
+				sub.emit(asm.Mov.Imm(asm.R0, 1), asm.Return())
+			default:
+				if err := sub.lowerPhiCopies(blk, pred); err != nil {
+					return nil, err
+				}
+				sub.emit(asm.Ja.Label(sub.labelsIR[blk]))
+			}
+		}
+	}
+	needContinue, needBreak := false, false
+	for _, ins := range sub.code {
+		switch ins.Reference() {
+		case sub.labelsIR[scope.header]:
+			needContinue = true
+		case sub.labelsIR[scope.exit]:
+			needBreak = true
+		}
+	}
+	if needContinue {
+		sub.mark(sub.labelsIR[scope.header])
+		if err := emitCtxWriteback(nil, false); err != nil {
+			return nil, err
+		}
+		sub.emit(asm.Mov.Imm(asm.R0, 0), asm.Return())
+	}
+	if needBreak {
+		sub.mark(sub.labelsIR[scope.exit])
+		if err := emitCtxWriteback(nil, false); err != nil {
+			return nil, err
+		}
+		sub.emit(asm.Mov.Imm(asm.R0, 1), asm.Return())
+	}
+	sub.mark(skipLabel)
+	sub.emit(asm.Mov.Imm(asm.R0, 0), asm.Return())
+	if err := sub.resolveSymbolAliases(); err != nil {
+		return nil, err
+	}
+	return sub.code, nil
 }
 
 func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {

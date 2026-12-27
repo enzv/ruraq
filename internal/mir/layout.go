@@ -406,6 +406,7 @@ const (
 	GoMap MapSyntaxKind = iota + 1
 	GoArray
 	GoChan
+	GoChanRecvOnly
 	GoStackSlice
 	NamedRuraq
 )
@@ -466,6 +467,7 @@ var mapSpecs = func() []MapSpec {
 		{GoArray, "", 0, ebpf.ProgramArray, 0, u32 | nc},
 		{GoArray, "", 0, ebpf.ArrayOfMaps, 0, u32 | ov | nc},
 		{GoChan, "", 0, ebpf.RingBuf, 0, kl | ok | ov},
+		{GoChanRecvOnly, "", 0, ebpf.UserRingbuf, 0, kl | ok | ov},
 		{GoChan, "", qu, ebpf.Queue, 0, kl | ok},
 		{GoChan, "", pf, ebpf.PerfEventArray, 0, u32},
 		{GoStackSlice, "", 0, ebpf.Stack, 0, kl | ok},

@@ -3,12 +3,34 @@
 
 package ruraq
 
-import "golang.org/x/sys/unix"
+import (
+	"time"
+
+	"golang.org/x/sys/unix"
+)
 
 // Tracing is an optional first parameter for BTF-based tracing programs
 // (fentry, fexit, btftracepoint, fmodret, lsm) when the program needs the raw
 // trampoline context pointer for a context-taking intrinsic.
 type Tracing struct{ _ opaque[Tracing] }
+
+// FuncArgCount returns the number of arguments of the traced kernel function
+// via bpf_get_func_arg_cnt. It panics when called as an ordinary Go method.
+func (*Tracing) FuncArgCount() uint32 {
+	panic(errIntrinsic)
+}
+
+// FuncArg reads the i-th argument of the traced kernel function via
+// bpf_get_func_arg. It panics when called as an ordinary Go method.
+func (*Tracing) FuncArg(i uint32) (uint64, error) {
+	panic(errIntrinsic)
+}
+
+// FuncRet reads the return value of the traced kernel function via
+// bpf_get_func_ret. It panics when called as an ordinary Go method.
+func (*Tracing) FuncRet() (uint64, error) {
+	panic(errIntrinsic)
+}
 
 // Tracepoint identifies the context parameter of a tracepoint program.
 // Its fields are not accessible in v1.
@@ -126,6 +148,13 @@ func AttachCookie() uint64 {
 // TracedFuncIP returns the instruction pointer of the traced kernel function
 // via bpf_get_func_ip. It panics when called as an ordinary Go function.
 func TracedFuncIP() uintptr {
+	panic(errIntrinsic)
+}
+
+// TAITime returns the current kernel CLOCK_TAI timestamp as a duration since
+// the TAI epoch via bpf_ktime_get_tai_ns. It panics when called as an ordinary
+// Go function.
+func TAITime() time.Duration {
 	panic(errIntrinsic)
 }
 

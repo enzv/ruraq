@@ -1505,6 +1505,19 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 			functionInstructions[0] = btf.WithFuncMetadata(functionInstructions[0], metadata)
 		}
 		instructions = append(instructions, functionInstructions...)
+		for _, sub := range backend.ExtraSubprograms() {
+			subInsns := sub.Instructions
+			if (includeBTF || implicitBTF) && sub.Metadata != nil && len(subInsns) > 0 {
+				subInsns[0] = btf.WithFuncMetadata(subInsns[0], sub.Metadata)
+				source, err := sourceLocationForBTF(functionIR, functionPackage.Fset)
+				if err != nil {
+					return nil, wrapSourceError(functionPackage.Fset, functionIR.Pos, err)
+				}
+				btfSources[sub.Symbol] = source
+			}
+			instructions = append(instructions, subInsns...)
+			orderedFunctionSymbols = append(orderedFunctionSymbols, sub.Symbol)
+		}
 		allCoreRelocations = append(allCoreRelocations, backend.CORERelocations()...)
 		for _, sym := range backend.SoftFloatSubprograms() {
 			softFloatSubprograms[sym] = true
@@ -1629,7 +1642,7 @@ func planModuleIterNumLoops(
 		explicitBTF = contract.btfLoader.Explicit
 	}
 	if explicitBTF != nil {
-		if target.HasIterNum && check.HasIterNumBTF(explicitBTF, contract.kind) {
+		if (target.HasIterNum && check.HasIterNumBTF(explicitBTF, contract.kind)) || target.HasBPFLoop {
 			if err := check.PlanIterNumLoopsForTargetIR(module, analyses, target, contract.kind); err != nil {
 				return err
 			}
@@ -1647,7 +1660,7 @@ func planModuleIterNumLoops(
 	if contract.btfLoader != nil {
 		if hostBTF, loadErr := contract.btfLoader.Load(); loadErr == nil {
 			target = isa.TargetForBTF(hostBTF)
-			if target.HasIterNum && check.HasIterNumBTF(hostBTF, contract.kind) {
+			if (target.HasIterNum && check.HasIterNumBTF(hostBTF, contract.kind)) || target.HasBPFLoop {
 				if err := check.PlanIterNumLoopsForTargetIR(module, analyses, target, contract.kind); err != nil {
 					return err
 				}
@@ -2275,7 +2288,7 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.target = targetIdentity{kind: targetKprobe, runtimeBound: true}
-		case "uprobe", "uretprobe":
+		case "uprobe", "uretprobe", "uprobe.s", "uretprobe.s", "usdt.s":
 			c.bindingMode = "static"
 			c.sectionTarget = true
 			c.explicitSection = true
@@ -2283,9 +2296,10 @@ func buildProgramContracts() []programContract {
 			c.bindingMode = "static"
 			c.attachTo = "task"
 			c.explicitSection = s.SectionPrefix == "iter.s/task"
-		case "iter/tcp", "iter/udp", "iter/unix":
+		case "iter/tcp", "iter/udp", "iter/unix", "iter/cgroup", "iter/ksym", "iter/bpf_link",
+			"iter.s/tcp", "iter.s/udp", "iter.s/unix", "iter.s/cgroup", "iter.s/ksym", "iter.s/bpf_link":
 			c.bindingMode = "static"
-			c.attachTo = strings.TrimPrefix(s.SectionPrefix, "iter/")
+			c.attachTo = strings.TrimPrefix(strings.TrimPrefix(s.SectionPrefix, "iter.s/"), "iter/")
 			c.explicitSection = true
 		case "fentry", "fexit", "fentry.s", "fexit.s", "fmod_ret", "fmod_ret.s", "tp_btf", "lsm", "lsm.s", "lsm_cgroup":
 			c.abi = mir.ExternalABITrampoline
@@ -4669,7 +4683,7 @@ func packageObjectFeatures(results []*compileResult, mapSpecs map[string]*ebpf.M
 			continue
 		}
 		switch spec.Type {
-		case ebpf.RingBuf:
+		case ebpf.RingBuf, ebpf.UserRingbuf:
 			if !strings.HasPrefix(name, ".") {
 				add("ringbuf")
 			}
@@ -4695,7 +4709,7 @@ func packageObjectFeatures(results []*compileResult, mapSpecs map[string]*ebpf.M
 		if len(result.coreRelocations) > 0 {
 			add("CO-RE")
 			for _, relo := range result.coreRelocations {
-				if relo.Kind == obj.COREFieldExists {
+				if relo.Kind == obj.COREFieldExists || relo.Kind == obj.CORETypeMatches {
 					add("field-exists")
 					break
 				}
@@ -6168,7 +6182,7 @@ func isKnownNonRetainingIntrinsic(packagePath string, call *CallCommonIR, callee
 	case "Bytes", "String", "ReadAt", "AdjustHead", "AdjustTail", "Redirect", "SetAddrPort", "SetBytes", "SetRetVal",
 		"ReportCongestion", "BypassCap",
 		"CurrentCPU", "CurrentTask", "Comm", "Task", "Registers", "Family", "Protocol", "Type",
-		"LocalPort", "RemotePort", "Operation", "Arg", "FieldExists", "SetFlow",
+		"LocalPort", "RemotePort", "Operation", "Arg", "FieldExists", "TypeMatches", "TAITime", "FuncArgCount", "FuncArg", "FuncRet", "ReadUser", "SetFlow",
 		"Acquire", "Close", "Alloc", "Free", "Lock", "Unlock", "Peek", "Load", "Store", "Add", "Swap", "CompareAndSwap":
 		return true
 	}

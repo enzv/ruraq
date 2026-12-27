@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"go/constant"
 	"go/token"
 	"go/types"
 	stdmaps "maps"
@@ -410,6 +411,68 @@ func btfMembers(t btf.Type) (*[]btf.Member, bool) {
 	return nil, false
 }
 
+func pointerTypeTag(t btf.Type) string {
+	for {
+		switch u := t.(type) {
+		case *btf.Typedef:
+			t = u.Type
+		case *btf.Const:
+			t = u.Type
+		case *btf.Volatile:
+			t = u.Type
+		case *btf.Restrict:
+			t = u.Type
+		case *btf.TypeTag:
+			t = u.Type
+		case *btf.Pointer:
+			cur := u.Target
+			for {
+				switch inner := cur.(type) {
+				case *btf.TypeTag:
+					switch inner.Value {
+					case "user", "__user":
+						return "user"
+					case "percpu", "__percpu":
+						return "percpu"
+					}
+					cur = inner.Type
+				case *btf.Const:
+					cur = inner.Type
+				case *btf.Volatile:
+					cur = inner.Type
+				case *btf.Restrict:
+					cur = inner.Type
+				default:
+					return ""
+				}
+			}
+		default:
+			return ""
+		}
+	}
+}
+
+func checkKernelPointerTypeTag(fieldName, memberName string, refType, leafType btf.Type, last bool) error {
+	tag := pointerTypeTag(refType)
+	if tag == "" {
+		return nil
+	}
+	// Reading the raw address as uintptr (non-pointer leaf) is safe; direct
+	// dereference (traversing through the pointer or projecting as a pointer) is not.
+	if last {
+		if _, isPtr := unBTF(leafType).(*btf.Pointer); !isPtr {
+			return nil
+		}
+	}
+	switch tag {
+	case "user":
+		return errf("kernel projection field %q cannot directly dereference __user pointer %q; use ruraq.ProbeReadUser or (*ruraq.Task).ReadUser", fieldName, memberName)
+	case "percpu":
+		return errf("kernel projection field %q cannot directly dereference __percpu pointer %q; use bpf_per_cpu_ptr or bpf_this_cpu_ptr", fieldName, memberName)
+	}
+	return nil
+}
+
 func ResolveKernelProjectionFromReference(proj *KernelProjection, ref btf.Type) error {
 	if proj == nil || proj.Root == nil || ref == nil {
 		return errf("projection missing root/ref")
@@ -459,6 +522,9 @@ func ResolveKernelProjectionFromReference(proj *KernelProjection, ref btf.Type) 
 			}
 			for ri, tm := range route {
 				last, mt := pi == len(parts)-1 && ri == len(route)-1, leaf
+				if err := checkKernelPointerTypeTag(n, tm.Name, tm.Type, leaf, last); err != nil {
+					return err
+				}
 				if !last {
 					if mt, err = locOf(tm.Type); err != nil {
 						return wrap("proj "+n, err)
@@ -893,15 +959,45 @@ func sanitizeBTFIdentifier(name string, seen map[string]types.Type, t types.Type
 	}
 }
 
-// BTFTagPointer wraps ptr.Target in a btf.TypeTag with value tag unless already tagged.
+// BTFTagPointer wraps ptr.Target in a btf.TypeTag with value tag unless already
+// tagged, placing all TypeTag nodes outside Const/Volatile/Restrict modifiers
+// (PTR -> TYPE_TAG -> CONST -> T).
 func BTFTagPointer(ptr *btf.Pointer, tag string) *btf.Pointer {
 	if ptr == nil || tag == "" {
 		return ptr
 	}
-	if tt, ok := ptr.Target.(*btf.TypeTag); ok && tt.Value == tag {
-		return ptr
+	var tags []string
+	var quals []func(btf.Type) btf.Type
+	cur := ptr.Target
+	for {
+		switch t := cur.(type) {
+		case *btf.TypeTag:
+			tags = append(tags, t.Value)
+			cur = t.Type
+		case *btf.Const:
+			quals = append(quals, func(inner btf.Type) btf.Type { return &btf.Const{Type: inner} })
+			cur = t.Type
+		case *btf.Volatile:
+			quals = append(quals, func(inner btf.Type) btf.Type { return &btf.Volatile{Type: inner} })
+			cur = t.Type
+		case *btf.Restrict:
+			quals = append(quals, func(inner btf.Type) btf.Type { return &btf.Restrict{Type: inner} })
+			cur = t.Type
+		default:
+			goto rebuild
+		}
 	}
-	return btfPtr(&btf.TypeTag{Type: ptr.Target, Value: tag})
+rebuild:
+	for i := len(quals) - 1; i >= 0; i-- {
+		cur = quals[i](cur)
+	}
+	if !slices.Contains(tags, tag) {
+		tags = append([]string{tag}, tags...)
+	}
+	for i := len(tags) - 1; i >= 0; i-- {
+		cur = &btf.TypeTag{Type: cur, Value: tags[i]}
+	}
+	return btfPtr(cur)
 }
 
 // TagNullableProjectionPointers tags pointer fields of a kernel projection with
@@ -926,18 +1022,83 @@ func TagNullableProjectionPointers(proj *KernelProjection) {
 // self-referential struct cycles (such as linked-list or tree *Node fields) and
 // tagging internal pointer fields with btf.TypeTag{Value: "arena"}.
 func BuildArenaTypeBTF(typ types.Type, srcPkg string, sizes types.Sizes) (btf.Type, error) {
-	return goToBTFOpts(typ, srcPkg, sizes, map[string]types.Type{}, map[*types.Named]*btf.Struct{}, true)
+	return goToBTFOpts(typ, srcPkg, sizes, map[string]types.Type{}, map[*types.Named]*btf.Struct{}, true, false)
 }
 
 func BTFTypeForGo(typ types.Type, srcPkg string, sizes types.Sizes) (btf.Type, error) {
 	return goToBTF(typ, srcPkg, sizes, map[string]types.Type{})
 }
 
-func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type) (btf.Type, error) {
-	return goToBTFOpts(typ, srcPkg, sizes, seen, nil, false)
+// BTFTypeForGoWithEnum64 converts typ to BTF, emitting BTF_KIND_ENUM64 for
+// 64-bit named integer types with package const enumerators when allowEnum64 is true.
+func BTFTypeForGoWithEnum64(typ types.Type, srcPkg string, sizes types.Sizes, allowEnum64 bool) (btf.Type, error) {
+	return goToBTFOpts(typ, srcPkg, sizes, map[string]types.Type{}, nil, false, allowEnum64)
 }
 
-func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type, visiting map[*types.Named]*btf.Struct, arenaPtrs bool) (btf.Type, error) {
+func goToBTF(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type) (btf.Type, error) {
+	return goToBTFOpts(typ, srcPkg, sizes, seen, nil, false, false)
+}
+
+func namedGoEnum64(t *types.Named, raw string, seen map[string]types.Type) *btf.Enum {
+	if t == nil || t.Obj() == nil || t.Obj().Pkg() == nil {
+		return nil
+	}
+	basic, ok := unGo(t.Underlying()).(*types.Basic)
+	if !ok || (basic.Kind() != types.Int64 && basic.Kind() != types.Uint64) {
+		return nil
+	}
+	signed := basic.Kind() == types.Int64
+	scope := t.Obj().Pkg().Scope()
+	if scope == nil {
+		return nil
+	}
+	var vals []btf.EnumValue
+	for _, name := range scope.Names() {
+		c, ok := scope.Lookup(name).(*types.Const)
+		if !ok || !types.Identical(c.Type(), t) {
+			continue
+		}
+		v := c.Val()
+		if v == nil || v.Kind() != constant.Int {
+			continue
+		}
+		var u uint64
+		if signed {
+			iv, exact := constant.Int64Val(v)
+			if !exact {
+				continue
+			}
+			u = uint64(iv)
+		} else {
+			uv, exact := constant.Uint64Val(v)
+			if !exact {
+				continue
+			}
+			u = uv
+		}
+		vals = append(vals, btf.EnumValue{
+			Name:  sanitizeBTFIdentifier(name, nil, nil),
+			Value: u,
+		})
+	}
+	if len(vals) == 0 {
+		return nil
+	}
+	slices.SortFunc(vals, func(a, b btf.EnumValue) int {
+		if a.Value != b.Value {
+			return cmp.Compare(a.Value, b.Value)
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return &btf.Enum{
+		Name:   sanitizeBTFIdentifier(raw, seen, t),
+		Size:   8,
+		Signed: signed,
+		Values: vals,
+	}
+}
+
+func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[string]types.Type, visiting map[*types.Named]*btf.Struct, arenaPtrs, allowEnum64 bool) (btf.Type, error) {
 	typ = unGo(typ)
 	if typ != nil && types.Identical(typ, types.Universe.Lookup("error").Type()) {
 		return btfInt("u64", 8, 0), nil
@@ -1027,7 +1188,7 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 				}
 				placeholder := &btf.Struct{Name: sanitizeBTFIdentifier(raw, seen, t), Size: uint32(sz)}
 				visiting[t] = placeholder
-				ms, err := goStructMembersToBTF(st, srcPkg, sizes, seen, visiting, arenaPtrs)
+				ms, err := goStructMembersToBTF(st, srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 				if err != nil {
 					return nil, err
 				}
@@ -1035,7 +1196,12 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 				return placeholder, nil
 			}
 		}
-		u, err := goToBTFOpts(t.Underlying(), srcPkg, sizes, seen, visiting, arenaPtrs)
+		if allowEnum64 {
+			if enum := namedGoEnum64(t, raw, seen); enum != nil {
+				return enum, nil
+			}
+		}
+		u, err := goToBTFOpts(t.Underlying(), srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 		if err != nil {
 			return nil, err
 		}
@@ -1044,7 +1210,7 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 		if n, ok := unGo(t.Elem()).(*types.Named); ok && NamedContextType(n, srcPkg) {
 			return btfPtr(&btf.Void{}), nil
 		}
-		elem, err := goToBTFOpts(t.Elem(), srcPkg, sizes, seen, visiting, arenaPtrs)
+		elem, err := goToBTFOpts(t.Elem(), srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 		if err != nil {
 			return nil, wrap("ptr", err)
 		}
@@ -1057,7 +1223,7 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 		if uint64(t.Len()) > math.MaxUint32 {
 			return nil, errf("array len %d", t.Len())
 		}
-		elem, err := goToBTFOpts(t.Elem(), srcPkg, sizes, seen, visiting, arenaPtrs)
+		elem, err := goToBTFOpts(t.Elem(), srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 		if err != nil {
 			return nil, wrap("array", err)
 		}
@@ -1067,7 +1233,7 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 			types.NewVar(0, nil, "array", types.NewPointer(t.Elem())),
 			types.NewVar(0, nil, "len", types.Typ[types.Int]),
 			types.NewVar(0, nil, "cap", types.Typ[types.Int]),
-		}, nil), srcPkg, sizes, seen, visiting, arenaPtrs)
+		}, nil), srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 	case *types.Struct:
 		if sizes == nil {
 			return nil, errf("sizes unavailable")
@@ -1076,7 +1242,7 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 		if uint64(sz) > math.MaxUint32 {
 			return nil, errf("struct size %d", sz)
 		}
-		ms, err := goStructMembersToBTF(t, srcPkg, sizes, seen, visiting, arenaPtrs)
+		ms, err := goStructMembersToBTF(t, srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 		if err != nil {
 			return nil, err
 		}
@@ -1102,7 +1268,7 @@ func goToBTFOpts(typ types.Type, srcPkg string, sizes types.Sizes, seen map[stri
 	return nil, errf("unsupported BTF type %s", typ)
 }
 
-func goStructMembersToBTF(t *types.Struct, srcPkg string, sizes types.Sizes, seen map[string]types.Type, visiting map[*types.Named]*btf.Struct, arenaPtrs bool) ([]btf.Member, error) {
+func goStructMembersToBTF(t *types.Struct, srcPkg string, sizes types.Sizes, seen map[string]types.Type, visiting map[*types.Named]*btf.Struct, arenaPtrs, allowEnum64 bool) ([]btf.Member, error) {
 	offs, ms := StructOffsets(t, sizes), make([]btf.Member, 0, t.NumFields())
 	for i := range t.NumFields() {
 		f := t.Field(i)
@@ -1112,7 +1278,7 @@ func goStructMembersToBTF(t *types.Struct, srcPkg string, sizes types.Sizes, see
 		if uint64(offs[i]) > math.MaxUint32/8 {
 			return nil, errf("field %s offset", f.Name())
 		}
-		ft, err := goToBTFOpts(f.Type(), srcPkg, sizes, seen, visiting, arenaPtrs)
+		ft, err := goToBTFOpts(f.Type(), srcPkg, sizes, seen, visiting, arenaPtrs, allowEnum64)
 		if err != nil {
 			return nil, wrap("field "+f.Name(), err)
 		}
@@ -1482,7 +1648,7 @@ func btfMapDef(name string, d MapDescriptor, srcPkg string, seen map[string]type
 		return nil
 	}
 	add("type", uMacro(uint32(d.Kind)))
-	if d.Kind != ebpf.RingBuf && d.Kind != ebpf.Arena {
+	if d.Kind != ebpf.RingBuf && d.Kind != ebpf.UserRingbuf && d.Kind != ebpf.Arena {
 		if err := addKV("key", d.OmitBTFKey, d.KeyType, d.KeyBTF); err != nil {
 			return nil, 0, err
 		}

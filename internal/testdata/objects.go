@@ -152,6 +152,13 @@ func KernelProjectionFieldExists(_ *ruraq.Syscall) error {
 	return nil
 }
 
+func KernelProjectionTypeMatches(_ *ruraq.Syscall) error {
+	if ruraq.TypeMatches[TaggedKernelTask]() {
+		return syscall.EIO
+	}
+	return nil
+}
+
 type ArenaLargeRecord struct {
 	Data [1025]uint32
 }

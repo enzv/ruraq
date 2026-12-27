@@ -73,6 +73,7 @@ var nativeMapKindMeta = map[ebpf.MapType]mapKindMeta{
 	ebpf.Array:          {"array", ""},
 	ebpf.PerCPUArray:    {"percpu array", ""},
 	ebpf.RingBuf:        {"chan<-", "Size"},
+	ebpf.UserRingbuf:    {"<-chan", "Size"},
 	ebpf.Queue:          {"chan", "MaxEntries"},
 	ebpf.Stack:          {"stack", "MaxEntries"},
 	ebpf.LPMTrie:        {"LPMTrie", "MaxEntries"},
@@ -698,6 +699,8 @@ func annotateGlobalMapDescriptorsIR(module *ModuleIR, sources sourcePackageMap, 
 				global.NativeMapKind = ebpf.Queue
 			} else if u.Dir() == types.SendOnly {
 				global.NativeMapKind = ebpf.RingBuf
+			} else if u.Dir() == types.RecvOnly {
+				global.NativeMapKind = ebpf.UserRingbuf
 			} else if u.Dir() == types.SendRecv && channelQualifiesForBPFQueue(module, global, pkg) {
 				// Also check if another package in sources aliases this channel.
 				aliased := false
@@ -915,7 +918,7 @@ func DiscoverMapsIR(module *ModuleIR, packageSources sourcePackageMap, ruraqPack
 		}
 		resources[resource.Name] = resource
 		keySize, valueSize := uint32(resource.KeySize), uint32(resource.ValueSize)
-		if resource.Kind == ebpf.RingBuf {
+		if resource.Kind == ebpf.RingBuf || resource.Kind == ebpf.UserRingbuf {
 			keySize, valueSize = 0, 0
 		}
 		var innerSpec *ebpf.MapSpec
@@ -1405,7 +1408,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 			}
 			resource.KeyType = types.Typ[types.Int32]
 			resource.ValueType = m.Elem()
-		case ebpf.RingBuf, ebpf.Queue:
+		case ebpf.RingBuf, ebpf.UserRingbuf, ebpf.Queue:
 			c, ok := typ.(*types.Chan)
 			if !ok {
 				return mapResource{}, mapError("ruraq: global %q is not a channel", global.Name)
@@ -1502,7 +1505,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 	}
 
 	switch {
-	case resource.Kind == ebpf.RingBuf:
+	case resource.Kind == ebpf.RingBuf || resource.Kind == ebpf.UserRingbuf:
 		if !isFixedLayoutBPFType(resource.ValueType, make(map[types.Type]bool)) {
 			return mapResource{}, mapError("ruraq: ring buffer %q requires an event composed of fixed-size scalar fields", global.Name)
 		}
@@ -1567,7 +1570,7 @@ func describeMap(global *GlobalIR, packageSources sourcePackageMap, ruraqPackage
 		if resource.Kind == ebpf.Arena && uint64(maxEntries) > maxArenaPages {
 			return mapResource{}, mapError("ruraq: Arena MaxPages must not exceed %d to keep the arena within the 4 GiB virtual range for supported page sizes", maxArenaPages)
 		}
-		if resource.Kind == ebpf.RingBuf {
+		if resource.Kind == ebpf.RingBuf || resource.Kind == ebpf.UserRingbuf {
 			required := uint64(maxEntries) * uint64(resource.ValueSize+8)
 			size := uint64(4096)
 			for size < required {
@@ -2041,6 +2044,9 @@ func mapResourceType(t types.Type, path string) (mapKindContract, bool) {
 	case *types.Chan:
 		if u.Dir() == types.SendOnly {
 			return nativeMapKindContract(ebpf.RingBuf)
+		}
+		if u.Dir() == types.RecvOnly {
+			return nativeMapKindContract(ebpf.UserRingbuf)
 		}
 	}
 	return mapKindContract{}, false
@@ -4425,9 +4431,34 @@ func isFieldExistsIntrinsic(function *ExternalFunc, packagePath string) bool {
 		function.Signature.Results().Len() == 1 && isBool(function.Signature.Results().At(0).Type()) && len(function.TypeArgs) == 1
 }
 
+func isTypeMatchesIntrinsic(function *ExternalFunc, packagePath string) bool {
+	if function == nil {
+		return false
+	}
+	origin := function.Origin
+	if origin == nil {
+		origin = function
+	}
+	return origin.Name == "TypeMatches" && origin.PkgPath == packagePath &&
+		function.Signature != nil && function.Signature.Recv() == nil && function.Signature.Params().Len() == 0 &&
+		function.Signature.Results().Len() == 1 && isBool(function.Signature.Results().At(0).Type()) && len(function.TypeArgs) == 1
+}
+
 func isScalarHelperIntrinsic(function *ExternalFunc, packagePath string) bool {
 	if function == nil || function.Signature == nil || function.Signature.Recv() != nil || function.PkgPath != packagePath {
 		return false
+	}
+	if function.Name == "TAITime" && function.Signature.Recv() == nil && function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 1 {
+		if named, ok := types.Unalias(function.Signature.Results().At(0).Type()).(*types.Named); ok && named.Obj() != nil &&
+			named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Duration" {
+			return true
+		}
+	}
+	if function.Name == "FuncArgCount" && function.Signature.Recv() != nil && function.Signature.Params().Len() == 0 && function.Signature.Results().Len() == 1 {
+		if isContextType(function.Signature.Recv().Type(), packagePath, "Tracing") &&
+			types.Identical(types.Unalias(function.Signature.Results().At(0).Type()), types.Typ[types.Uint32]) {
+			return true
+		}
 	}
 	descriptor, ok := lookupKernelCallSpecByGoName("", function.Name)
 	if !ok || descriptor.Kind != mir.KernelCallHelper || descriptor.ResultKind == types.Invalid ||
@@ -4595,7 +4626,7 @@ func isContextMethodIntrinsic(fn *ExternalFunc, path string) bool {
 func IsCompilerIntrinsic(function *ExternalFunc, packagePath string) bool {
 	_, kernelOperation := kernelOperationForExternal(function, packagePath)
 	_, isMapOp := resolveMapOperationIR(function, packagePath)
-	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) ||
+	return isPacketData(function, packagePath) || isFieldExistsIntrinsic(function, packagePath) || isTypeMatchesIntrinsic(function, packagePath) ||
 		isCommMethod(function, packagePath) || isScalarHelperIntrinsic(function, packagePath) ||
 		isSyncMutex(function) || isCurrentCommIntrinsic(function, packagePath) ||
 		isContextMethodIntrinsic(function, packagePath) ||

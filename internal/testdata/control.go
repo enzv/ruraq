@@ -1316,3 +1316,24 @@ func LoopPlanInclusiveWrap() {
 		index++
 	}
 }
+
+func BPFLoopLargeSum(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	limit := binary.LittleEndian.Uint32(pkt[0:4])
+	stop := binary.LittleEndian.Uint32(pkt[4:8])
+	if limit > 500 {
+		limit = 500
+	}
+	var sum uint32
+	for i := uint32(0); i < limit; i++ {
+		if i == stop {
+			break
+		}
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[8:12], sum)
+	return ruraq.Pass
+}

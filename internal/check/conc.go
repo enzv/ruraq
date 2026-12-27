@@ -352,28 +352,29 @@ func CompileChannelsIR(
 		return nil, FormatError("ruraq: channel planning source package %q does not match module package %q", sourcePackagePath, module.SourcePackagePath)
 	}
 	result := &channelPlanner{channelCompilation: &channelCompilation{
-		ModuleIR:         module,
-		SourcePath:       sourcePackagePath,
-		ByGlobal:         make(map[*types.Var]*channelResource),
-		ByLocalIR:        make(map[*InstructionIR]*localChannelResource),
-		SelectsIR:        make(map[*InstructionIR]channelSelect),
-		RangeReceivesIR:  make(map[*InstructionIR]channelResolution),
-		ReadySendsIR:     make(map[*InstructionIR]channelResolution),
-		PanicSendsIR:     make(map[*InstructionIR]channelResolution),
-		ReadyReceivesIR:  make(map[*InstructionIR]channelResolution),
-		LengthsIR:        make(map[*InstructionIR]channelResolution),
-		CloseOpsIR:       make(map[*InstructionIR]channelResolution),
-		ClosedReceivesIR: make(map[*InstructionIR]channelResolution),
-		Decls:            make(map[*types.Var]channelDeclaration),
-		Mutations:        make(map[*types.Var]channelMutation),
-		IndexedPackages:  make(map[*types.Package]bool),
-		Sources:          packageSources,
-		Resolving:        make(map[*types.Var]bool),
-		Resolved:         make(map[*types.Var]channelResolution),
-		ResolutionErrors: make(map[*types.Var]error),
-		UsedNames:        make(map[string]*types.Var),
-		DiagnosticIDsIR:  make(map[*InstructionIR]uint32),
-		DiagnosticSites:  make(map[uint32]string),
+		ModuleIR:            module,
+		SourcePath:          sourcePackagePath,
+		ByGlobal:            make(map[*types.Var]*channelResource),
+		ByLocalIR:           make(map[*InstructionIR]*localChannelResource),
+		SelectsIR:           make(map[*InstructionIR]channelSelect),
+		RangeReceivesIR:     make(map[*InstructionIR]channelResolution),
+		UserRingBufRangesIR: make(map[*InstructionIR]string),
+		ReadySendsIR:        make(map[*InstructionIR]channelResolution),
+		PanicSendsIR:        make(map[*InstructionIR]channelResolution),
+		ReadyReceivesIR:     make(map[*InstructionIR]channelResolution),
+		LengthsIR:           make(map[*InstructionIR]channelResolution),
+		CloseOpsIR:          make(map[*InstructionIR]channelResolution),
+		ClosedReceivesIR:    make(map[*InstructionIR]channelResolution),
+		Decls:               make(map[*types.Var]channelDeclaration),
+		Mutations:           make(map[*types.Var]channelMutation),
+		IndexedPackages:     make(map[*types.Package]bool),
+		Sources:             packageSources,
+		Resolving:           make(map[*types.Var]bool),
+		Resolved:            make(map[*types.Var]channelResolution),
+		ResolutionErrors:    make(map[*types.Var]error),
+		UsedNames:           make(map[string]*types.Var),
+		DiagnosticIDsIR:     make(map[*InstructionIR]uint32),
+		DiagnosticSites:     make(map[uint32]string),
 	}}
 	result.FunctionsIR = append(result.FunctionsIR, module.Functions...)
 	analysisByFunction := make(map[*FunctionIR]*functionAnalysis, len(analyses))
@@ -850,6 +851,16 @@ func (channels *channelPlanner) validateClosedLocalChannelReceives() error {
 							}
 							if resolution.Local != nil {
 								closeCall = closeByChannel[resolution.Local]
+							}
+						}
+						if receive != nil && len(receive.Args) == 1 {
+							if global := globalIRFromValue(function, receive.Args[0], make(map[ValueID]bool)); global != nil && global.NativeMapKind == ebpf.UserRingbuf {
+								if rangeHasEnclosingLoop(syntax, rangeStmt) {
+									rangeErrorPos = rangeStmt.For
+									return false
+								}
+								channels.UserRingBufRangesIR[receive] = global.Name
+								return true
 							}
 						}
 						if receive == nil || resolution.Local == nil || closeCall == nil || !instructionIRDominates(closeCall, receive) {

@@ -31,6 +31,8 @@ const (
 	Redirect
 	// Aborted reports an XDP program error.
 	Aborted
+	// Continue instructs the kernel flow dissector to continue standard dissection.
+	Continue
 )
 
 // String returns the Go name of the verdict.
@@ -48,6 +50,8 @@ func (v Verdict) String() string {
 		return "Redirect"
 	case Aborted:
 		return "Aborted"
+	case Continue:
+		return "Continue"
 	default:
 		return "Verdict(" + strconv.Itoa(int(v)) + ")"
 	}

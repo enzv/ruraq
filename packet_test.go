@@ -135,6 +135,7 @@ func TestVerdictString(t *testing.T) {
 		{ruraq.Tx, "Tx"},
 		{ruraq.Redirect, "Redirect"},
 		{ruraq.Aborted, "Aborted"},
+		{ruraq.Continue, "Continue"},
 		{ruraq.Verdict(99), "Verdict(99)"},
 	}
 	for _, tc := range cases {

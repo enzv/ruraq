@@ -191,6 +191,27 @@ var (
 				asm.FnGetNetnsCookie,
 				asm.FnGetsockopt,
 				asm.FnSetsockopt,
+				asm.FnLoop,
+				asm.FnUserRingbufDrain,
+				asm.FnDynptrData,
+				asm.FnKtimeGetTaiNs,
+				asm.FnStrtol,
+				asm.FnStrtoul,
+				asm.FnStrncmp,
+				asm.FnTraceVprintk,
+				asm.FnCopyFromUserTask,
+				asm.FnFindVma,
+				asm.FnKallsymsLookupName,
+				asm.FnGetBranchSnapshot,
+				asm.FnMapLookupPercpuElem,
+				asm.FnGetRetval,
+				asm.FnSetRetval,
+				asm.FnGetFuncArg,
+				asm.FnGetFuncRet,
+				asm.FnGetFuncArgCnt,
+				asm.FnSkcToUnixSock,
+				asm.FnSkcToMptcpSock,
+				asm.FnImaFileHash,
 			},
 			WideImmediateLoads: true,
 			FunctionReferences: true,
@@ -218,6 +239,10 @@ type Target struct {
 	Helper              CallConvention
 	Subprogram          CallConvention
 	MaxStackBytes       int16
+	HasBPFLoop          bool
+	HasEnum64           bool
+	HasUserRingBuf      bool
+	HasKfuncMod         bool
 	HasIterNum          bool
 	HasRegPairRet16     bool
 	HasArenaTags        bool
@@ -392,6 +417,35 @@ func hasArenaTag(spec *btf.Spec) bool {
 	return false
 }
 
+func hasEnum64(spec *btf.Spec) bool {
+	for t, err := range spec.All() {
+		if err != nil {
+			break
+		}
+		if e, ok := t.(*btf.Enum); ok && e.Size == 8 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEnumValue(spec *btf.Spec, enumName, valName string) bool {
+	t, err := spec.AnyTypeByName(enumName)
+	if err != nil {
+		return false
+	}
+	e, ok := btf.As[*btf.Enum](t)
+	if !ok {
+		return false
+	}
+	for _, v := range e.Values {
+		if v.Name == valName {
+			return true
+		}
+	}
+	return false
+}
+
 // TargetForBTF derives a Target from kernel BTF capabilities, starting from
 // Current (portable 512-byte stack) and enabling features detected in spec.
 func TargetForBTF(spec *btf.Spec) Target {
@@ -404,6 +458,10 @@ func TargetForBTF(spec *btf.Spec) Target {
 		return err == nil
 	}
 	t.HasIterNum = hasName("bpf_iter_num_new") && hasName("bpf_iter_num_next") && hasName("bpf_iter_num_destroy")
+	t.HasBPFLoop = hasEnumValue(spec, "bpf_func_id", "BPF_FUNC_loop") || hasName("bpf_loop") || t.HasIterNum
+	t.HasEnum64 = hasEnum64(spec)
+	t.HasUserRingBuf = hasEnumValue(spec, "bpf_map_type", "BPF_MAP_TYPE_USER_RINGBUF")
+	t.HasKfuncMod = hasName("btf_kfunc_id_set") || t.HasUserRingBuf || t.HasIterNum
 	t.HasKsockWQAndSendto = hasName("bpf_ksock_sendto")
 	t.HasArenaTags = hasName("bpf_arena_alloc_pages") && hasArenaTag(spec)
 	if t.HasKsockWQAndSendto {
@@ -1703,6 +1761,8 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 	return 0, nil
 }
 
+const vmFuncAddrBase uint64 = 0x80000000
+
 func (e *vm) exec(ins asm.Instructions, lim int) error {
 	lbl := map[string]int{}
 	rawPos := make([]int, len(ins))
@@ -1715,7 +1775,11 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 			lbl[s] = i
 		}
 	}
-	for pc, r := 0, &e.state.Regs; pc >= 0 && pc < len(ins); {
+	return e.execRange(ins, 0, 0, lbl, rawPos, rawIdx, lim)
+}
+
+func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl map[string]int, rawPos []int, rawIdx map[int]int, lim int) error {
+	for pc, r := startPC, &e.state.Regs; pc >= 0 && pc < len(ins); {
 		if e.state.Steps++; e.state.Steps > lim {
 			return errVMFault
 		}
@@ -1740,7 +1804,16 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 			pc++
 		case asm.LdClass:
 			v := uint64(in.Constant)
-			if e.strict && (in.Src == asm.PseudoMapFD || in.Src == asm.PseudoMapValue) {
+			if e.strict && in.Src == asm.PseudoFunc {
+				t, ok := lbl[in.Reference()]
+				if in.Reference() == "" {
+					t, ok = rawIdx[rawPos[pc]+1+int(in.Constant)]
+				}
+				if !ok {
+					return errVMFault
+				}
+				v = vmFuncAddrBase | uint64(t)
+			} else if e.strict && (in.Src == asm.PseudoMapFD || in.Src == asm.PseudoMapValue) {
 				addrs := e.mapAddrs[in.Reference()]
 				if in.Src == asm.PseudoMapValue {
 					if addrs[1] == 0 {
@@ -1806,7 +1879,7 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 		case asm.JumpClass, asm.Jump32Class:
 			switch j := op.JumpOp(); j {
 			case asm.Exit:
-				if len(e.frames) == 0 {
+				if len(e.frames) == stopFrameDepth {
 					return nil
 				}
 				f := e.frames[len(e.frames)-1]
@@ -1843,6 +1916,62 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 					e.minWrite = top
 					r[asm.R10] = uint64(top)
 					pc = t
+				} else if in.Src == 0 && asm.BuiltinFunc(in.Constant) == asm.FnLoop {
+					nrLoops := r[asm.R1]
+					cbAddr := r[asm.R2]
+					cbCtx := r[asm.R3]
+					flags := r[asm.R4]
+					if flags != 0 || nrLoops > 1<<23 {
+						r[asm.R0] = ^uint64(21) // -EINVAL
+						pc++
+						continue
+					}
+					if cbAddr&vmFuncAddrBase == 0 {
+						return errVMFault
+					}
+					cbPC := int(cbAddr &^ vmFuncAddrBase)
+					if cbPC < 0 || cbPC >= len(ins) || len(e.frames) >= 8 {
+						return errVMFault
+					}
+					var executed uint64
+					for idx := uint64(0); idx < nrLoops; idx++ {
+						baseDepth := len(e.frames)
+						top := e.minWrite &^ 7
+						e.frames = append(e.frames, vmFrame{
+							returnPC:  pc + 1,
+							minWrite:  e.minWrite,
+							savedRegs: [4]uint64{r[asm.R6], r[asm.R7], r[asm.R8], r[asm.R9]},
+							savedSP:   r[asm.R10],
+						})
+						e.minWrite = top
+						r[asm.R10] = uint64(top)
+						r[asm.R1] = idx
+						r[asm.R2] = cbCtx
+						if err := e.execRange(ins, cbPC, baseDepth+1, lbl, rawPos, rawIdx, lim); err != nil {
+							return err
+						}
+						// Pop the callback frame manually since execRange stopped at Exit.
+						f := e.frames[len(e.frames)-1]
+						e.frames = e.frames[:len(e.frames)-1]
+						for i := range min(int(r[asm.R10]), e.maxStack) {
+							e.stackInit[i>>6] &^= 1 << uint(i&63)
+						}
+						r[asm.R6] = f.savedRegs[0]
+						r[asm.R7] = f.savedRegs[1]
+						r[asm.R8] = f.savedRegs[2]
+						r[asm.R9] = f.savedRegs[3]
+						r[asm.R10] = f.savedSP
+						e.minWrite = f.minWrite
+						executed++
+						if r[asm.R0] == 1 {
+							break
+						}
+						if r[asm.R0] != 0 {
+							return errVMFault
+						}
+					}
+					r[asm.R0] = executed
+					pc++
 				} else if ret, err := e.callExt(in); err != nil {
 					return err
 				} else {

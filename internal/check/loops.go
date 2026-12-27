@@ -1636,9 +1636,15 @@ func PlanIterNumLoopsIR(module *mir.Module, analyses map[*mir.Func]*mir.Function
 }
 
 // PlanIterNumLoopsForTargetIR selects eligible loops for open-coded
-// bpf_iter_num lowering when target.HasIterNum is enabled and kind permits it.
+// bpf_iter_num lowering when target.HasIterNum is enabled, or inlined bpf_loop
+// callback lowering when target.HasBPFLoop is enabled.
 func PlanIterNumLoopsForTargetIR(module *mir.Module, analyses map[*mir.Func]*mir.FunctionAnalysis, target isa.Target, kind ebpf.ProgramType) error {
-	if module == nil || !target.HasIterNum || !iterNumAllowedProgramType(kind) {
+	if module == nil {
+		return nil
+	}
+	useIterNum := target.HasIterNum && iterNumAllowedProgramType(kind)
+	useBPFLoop := !useIterNum && target.HasBPFLoop
+	if !useIterNum && !useBPFLoop {
 		return nil
 	}
 	for _, fn := range module.Functions {
@@ -1653,15 +1659,106 @@ func PlanIterNumLoopsForTargetIR(module *mir.Module, analyses map[*mir.Func]*mir
 		if len(loops) == 0 {
 			continue
 		}
-		if module.IterNumLoops == nil {
-			module.IterNumLoops = make(map[*mir.Block]*mir.IterNumLoop, len(loops))
-		}
 		for header, loop := range loops {
+			if useBPFLoop {
+				if !bpfLoopEligibleIR(fn, loop, loops) {
+					continue
+				}
+				loop.UseBPFLoop = true
+			}
+			if module.IterNumLoops == nil {
+				module.IterNumLoops = make(map[*mir.Block]*mir.IterNumLoop, len(loops))
+			}
 			module.IterNumLoops[header] = loop
+			if useBPFLoop {
+				module.UsesBPFLoop = true
+			} else {
+				module.UsesIterNum = true
+			}
 		}
-		module.UsesIterNum = true
 	}
 	return nil
+}
+
+func isBPFLoopScalarType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	return b.Info()&(types.IsInteger|types.IsBoolean) != 0
+}
+
+func bpfLoopEligibleIR(fn *mir.Func, loop *mir.IterNumLoop, allLoops map[*mir.Block]*mir.IterNumLoop) bool {
+	if fn == nil || loop == nil || loop.Header == nil || loop.Exit == nil {
+		return false
+	}
+	// Disallow nested loops inside a bpf_loop callback.
+	for otherHeader := range allLoops {
+		if otherHeader != loop.Header && loop.BodyBlocks[otherHeader] {
+			return false
+		}
+	}
+	// Every carried phi in Header must be a scalar.
+	for _, inst := range loop.Header.Instructions {
+		if inst == nil || inst.Operation != mir.OpPhi {
+			continue
+		}
+		if inst.ID == loop.IndexValue {
+			continue
+		}
+		if !isBPFLoopScalarType(inst.Type) {
+			return false
+		}
+	}
+	// Body blocks (excluding Header) must not return, unwind, allocate stack,
+	// or branch outside BodyBlocks/Exit, and any captured live-in must be scalar.
+	for blk := range loop.BodyBlocks {
+		if blk == loop.Header {
+			continue
+		}
+		for _, succ := range blk.Successors {
+			if succ == nil {
+				continue
+			}
+			if !loop.BodyBlocks[succ] && succ != loop.Exit {
+				return false
+			}
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil {
+				continue
+			}
+			switch inst.Operation {
+			case mir.OpReturn, mir.OpDefer, mir.OpGo, mir.OpPanic, mir.OpRunDefers,
+				mir.OpAlloc, mir.OpSend, mir.OpSelect, mir.OpCall:
+				return false
+			}
+			checkOp := func(opID mir.ValueID) bool {
+				v := fn.Value(opID)
+				if v == nil || v.IsConst() || v.Kind == mir.ValGlobal || v.Kind == mir.ValFunc || v.Kind == mir.ValBuiltin {
+					return true
+				}
+				if v.Def != nil && loop.BodyBlocks[v.Def.Block] {
+					return true
+				}
+				return isBPFLoopScalarType(v.Type)
+			}
+			for _, opID := range inst.Args {
+				if !checkOp(opID) {
+					return false
+				}
+			}
+			for _, pe := range inst.PhiEdges {
+				if !checkOp(pe.Value) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // IsSCEVConvergentLoopIR reports whether the natural loop at header is a

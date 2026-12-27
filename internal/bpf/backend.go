@@ -132,6 +132,7 @@ const (
 
 	coreFieldByteOffset = obj.COREFieldByteOffset
 	coreFieldExists     = obj.COREFieldExists
+	coreTypeMatches     = obj.CORETypeMatches
 	coreTypeIDLocal     = obj.CORETypeIDLocal
 
 	bpfFlagSleepable         uint32 = 0x10
@@ -912,6 +913,9 @@ type backend struct {
 	iterNumScopes           map[*BlockIR]*iterNumScope
 	activeIterSlots         []*iterNumScope
 	iterNumSkipSteps        map[*InstructionIR]bool
+	bpfLoopBodyBlocks       map[*BlockIR]bool
+	userRingBufScopes       map[*BlockIR]*userRingBufScope
+	extraSubprograms        []ExtraSubprogram
 	currentBlock            *BlockIR
 	blockItersDestroyed     bool
 }
@@ -2474,7 +2478,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				continue
 			}
 			if isDebugPrint(instructionIR) {
-				message, _, err := debugFormat(instructionIR)
+				message, _, err := debugFormatWithLimit(instructionIR, b.debugPrintMaxArgs())
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
@@ -2580,6 +2584,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		}
 	}
 	if err := b.reserveIterNumSlots(); err != nil {
+		return nil, err
+	}
+	if err := b.reserveUserRingBufScopes(); err != nil {
 		return nil, err
 	}
 	for _, feature := range b.features {
@@ -3296,6 +3303,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 	// remaining legacy cases receive their source nodes through the adapters
 	// indexed during planning above.
 	for _, blockIR := range b.irFunction.Blocks {
+		if b.bpfLoopBodyBlocks[blockIR] {
+			continue
+		}
 		b.currentBlock = blockIR
 		b.blockItersDestroyed = false
 		b.mark(b.labelsIR[blockIR])
@@ -3305,6 +3315,16 @@ func (b *backend) lower() (asm.Instructions, error) {
 				pos = blockIR.Instructions[0].Position
 			}
 			if err := b.lowerIterNumHeader(scope); err != nil {
+				return nil, wrapSourceError(b.fset, pos, err)
+			}
+			continue
+		}
+		if scope, isUserRBHeader := b.userRingBufScopes[blockIR]; isUserRBHeader {
+			var pos token.Pos
+			if len(blockIR.Instructions) > 0 {
+				pos = blockIR.Instructions[0].Position
+			}
+			if err := b.lowerUserRingBufHeader(scope); err != nil {
 				return nil, wrapSourceError(b.fset, pos, err)
 			}
 			continue
@@ -3328,6 +3348,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 	b.currentBlock = nil
 	for _, block := range b.irFunction.Blocks {
 		for _, predecessor := range block.Predecessors {
+			if b.bpfLoopBodyBlocks[predecessor] {
+				continue
+			}
 			if !check.FeasibleEdgeIR(b.irFunction, predecessor, block) {
 				continue
 			}
@@ -7287,6 +7310,9 @@ func (b *backend) lowerResolvedCall(callIR *InstructionIR, calleeIR *FunctionIR)
 	if isFieldExistsIntrinsic(calleeExt, b.packagePath) {
 		return b.lowerKernelFieldExists(callIR)
 	}
+	if isTypeMatchesIntrinsic(calleeExt, b.packagePath) {
+		return b.lowerKernelTypeMatches(callIR)
+	}
 	if operation, ok := kernelOperationForExternal(calleeExt, b.packagePath); ok {
 		return b.lowerKernelOperation(callIR, operation)
 	}
@@ -10270,7 +10296,10 @@ func (b *backend) SetGlobals(globals *globalLayout) { b.globals = globals }
 func (b *backend) Lower() (asm.Instructions, error) { return b.lower() }
 
 // UsesIterNum reports whether this lowered function emitted bpf_iter_num kfuncs.
-func (b *backend) UsesIterNum() bool { return len(b.iterNumScopes) > 0 }
+func (b *backend) UsesIterNum() bool { return len(b.activeIterSlots) > 0 }
+
+// ExtraSubprograms returns any static helper subprograms synthesized during lowering (such as bpf_loop callbacks).
+func (b *backend) ExtraSubprograms() []ExtraSubprogram { return b.extraSubprograms }
 
 // FrameBytes returns the allocated BPF stack frame size in bytes.
 func (b *backend) FrameBytes() int { return b.frame.bytes() }

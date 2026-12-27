@@ -96,8 +96,8 @@ func VoidPrefixFentry(a int32) {
 func VoidFexit(_ int32, _ uint64, result int32) {
 	Observed[1] = result
 }
--- k515/k515.go --
-package k515
+-- portable/portable.go --
+package portable
 
 import (
 	"net"
