@@ -2,7 +2,6 @@
 // Copyright Authors of Ruraq
 
 package fixtures
-
 import (
 	"encoding/binary"
 	"net"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"runtime"
 	"sync"
-
 	"ruraq.dev"
 )
 

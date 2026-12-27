@@ -186,7 +186,7 @@ func TestKernel_ABI_Frames(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/abi.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/calls.go", tc.entry)
 			words := append([]uint32(nil), tc.input...)
 			if len(words) < tc.words {
 				words = append(words, make([]uint32, tc.words-len(words))...)
@@ -231,12 +231,12 @@ func TestKernel_ABI_MultipleResults(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
 			if tc.mapName == "" {
-				prog := loadDiffXDP(t, "internal/testdata/abi.go", tc.entry)
+				prog := loadDiffXDP(t, "internal/testdata/calls.go", tc.entry)
 				diffRunXDP(t, prog, tc.fn, tc.packet)
 				return
 			}
 			fixtures.DeferOut[0] = 0
-			col, err := internal.KernelTestCollection(t, "internal/testdata/abi.go", tc.entry, ebpf.XDP)
+			col, err := internal.KernelTestCollection(t, "internal/testdata/calls.go", tc.entry, ebpf.XDP)
 			if internal.PermissionUnavailable(err) {
 				t.Fatalf("kernel XDP collection loading unavailable: %v", err)
 			}
@@ -255,7 +255,7 @@ func TestKernel_ABI_MultipleResults(t *testing.T) {
 	}
 	t.Run("deferred results are discarded after side effects", func(t *testing.T) {
 		fixtures.DeferOut[0] = 0
-		col, err := internal.KernelTestCollection(t, "internal/testdata/abi.go", "MultiResultDeferredDiscard", ebpf.XDP)
+		col, err := internal.KernelTestCollection(t, "internal/testdata/calls.go", "MultiResultDeferredDiscard", ebpf.XDP)
 		if internal.PermissionUnavailable(err) {
 			t.Fatalf("kernel XDP collection loading unavailable: %v", err)
 		}
@@ -305,7 +305,7 @@ func TestKernel_Integers_DivisionAndRemainder(t *testing.T) {
 	}
 	rng := rand.New(rand.NewPCG(0x6469766d6f64, 0x32303236))
 	for _, item := range entries {
-		prog := loadDiffXDP(t, "internal/testdata/integers.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 		for _, pair := range item.cases {
 			t.Run(fmt.Sprintf("%s/%08x/%08x", item.entry, pair[0], pair[1]), func(t *testing.T) {
 				input := make([]byte, 8)
@@ -353,7 +353,7 @@ func TestKernel_Integers_UnaryAndBitClear(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x756e617279, 0x626974636c72))
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/integers.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/numeric.go", tc.entry)
 			for _, vec := range tc.cases {
 				packet := make([]byte, len(vec)*4)
 				for i, v := range vec {
@@ -390,7 +390,7 @@ func TestKernel_Integers_BitwiseAndShortCircuit(t *testing.T) {
 	}
 	rng := rand.New(rand.NewPCG(0x7368696674, 0x626974776973))
 	for _, item := range entries {
-		prog := loadDiffXDP(t, "internal/testdata/integers.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 		for _, words := range item.cases {
 			t.Run(fmt.Sprintf("%s/%08x/%08x", item.entry, words[1], words[2]), func(t *testing.T) {
 				diffRunXDP(t, prog, item.fn, internal.XDPPacketWords(words...))
@@ -416,14 +416,14 @@ func TestKernel_Lowering_ScalarBoundariesAndPhi(t *testing.T) {
 		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
-		{file: "internal/testdata/integers.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 0, 0, 0, 0)},
-		{file: "internal/testdata/integers.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 255, 127, 65535, 0x80000000)},
-		{file: "internal/testdata/integers.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 1, 127, 2, 0)},
-		{file: "internal/testdata/integers.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 1, 0, 65535, 0)},
-		{file: "internal/testdata/control_flow.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 0)},
-		{file: "internal/testdata/control_flow.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 1)},
-		{file: "internal/testdata/control_flow.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 2)},
-		{file: "internal/testdata/control_flow.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 3)},
+		{file: "internal/testdata/numeric.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 0, 0, 0, 0)},
+		{file: "internal/testdata/numeric.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 255, 127, 65535, 0x80000000)},
+		{file: "internal/testdata/numeric.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 1, 127, 2, 0)},
+		{file: "internal/testdata/numeric.go", entry: "ScalarBoundaries", fn: fixtures.ScalarBoundaries, packet: internal.XDPPacketWords(0, 1, 0, 65535, 0)},
+		{file: "internal/testdata/control.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 0)},
+		{file: "internal/testdata/control.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 1)},
+		{file: "internal/testdata/control.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 2)},
+		{file: "internal/testdata/control.go", entry: "ParallelAssignmentCycle", fn: fixtures.ParallelAssignmentCycle, packet: internal.XDPPacketWords(0, 3)},
 	}
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%s/%08x", tc.entry, binary.LittleEndian.Uint32(tc.packet[4:8])), func(t *testing.T) {
@@ -442,9 +442,9 @@ func TestKernel_Lowering_StaticConstants(t *testing.T) {
 		entry  string
 		fn     func(*ruraq.XDP) ruraq.Verdict
 	}{
-		{source: "internal/testdata/strings.go", entry: "StaticStringLength", fn: fixtures.StaticStringLength},
-		{source: "internal/testdata/strings.go", entry: "StaticStringComparison", fn: fixtures.StaticStringComparison},
-		{source: "internal/testdata/unsafe.go", entry: "StaticUnsafeLayout", fn: fixtures.StaticUnsafeLayout},
+		{source: "internal/testdata/slices.go", entry: "StaticStringLength", fn: fixtures.StaticStringLength},
+		{source: "internal/testdata/slices.go", entry: "StaticStringComparison", fn: fixtures.StaticStringComparison},
+		{source: "internal/testdata/memory.go", entry: "StaticUnsafeLayout", fn: fixtures.StaticUnsafeLayout},
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
@@ -484,7 +484,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 		{"nan comparison", 0x7fc00001, 0x3f800000},
 	}
 	for _, item := range f32Entries {
-		prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 		for _, tc := range f32Cases {
 			t.Run(item.entry+"/"+tc.name, func(t *testing.T) {
 				pkt := make([]byte, 12)
@@ -517,7 +517,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 		{"nan comparison", 0x7ff8000000000001, 0x3ff0000000000000},
 	}
 	for _, item := range f64Entries {
-		prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 		for _, tc := range f64Cases {
 			t.Run(item.entry+"/"+tc.name, func(t *testing.T) {
 				pkt := make([]byte, 24)
@@ -527,13 +527,13 @@ func TestKernel_Float_Comparison(t *testing.T) {
 			})
 		}
 	}
-	prog32RT := loadDiffXDP(t, "internal/testdata/float.go", "Float32RoundTripBits")
+	prog32RT := loadDiffXDP(t, "internal/testdata/numeric.go", "Float32RoundTripBits")
 	for _, input := range []uint32{0x80000000, 0x7fc00001} {
 		pkt := make([]byte, 8)
 		binary.NativeEndian.PutUint32(pkt[4:8], input)
 		diffRunXDP(t, prog32RT, fixtures.Float32RoundTripBits, internal.NetworkTestRunPacket(pkt))
 	}
-	prog64RT := loadDiffXDP(t, "internal/testdata/float.go", "Float64RoundTripBits")
+	prog64RT := loadDiffXDP(t, "internal/testdata/numeric.go", "Float64RoundTripBits")
 	for _, input := range []uint64{0x8000000000000000, 0x7ff8000000000001} {
 		pkt := make([]byte, 16)
 		binary.NativeEndian.PutUint64(pkt[8:16], input)
@@ -547,7 +547,7 @@ func TestKernel_Float_Comparison(t *testing.T) {
 		{"FloatAggregateResult", fixtures.FloatAggregateResult},
 	} {
 		t.Run(item.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+			prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 			pkt := make([]byte, 32)
 			binary.NativeEndian.PutUint32(pkt[16:20], 0x7fc00001)
 			binary.NativeEndian.PutUint64(pkt[24:32], 0x8000000000000000)
@@ -563,7 +563,7 @@ func TestKernel_Float_Negation(t *testing.T) {
 		internal.SkipDisabled(t, "skipping kernel integration test in -short mode")
 	}
 	internal.RequireKernelTests(t)
-	prog32 := loadDiffXDP(t, "internal/testdata/float.go", "Float32Negate")
+	prog32 := loadDiffXDP(t, "internal/testdata/numeric.go", "Float32Negate")
 	for _, input := range []uint32{
 		0x00000000, 0x80000000, 0x3f800000, 0xbf800000,
 		0x7f800000, 0xff800000, 0x00000001, 0x007fffff,
@@ -573,7 +573,7 @@ func TestKernel_Float_Negation(t *testing.T) {
 		binary.NativeEndian.PutUint32(pkt[4:8], input)
 		diffRunXDPFloat(t, prog32, fixtures.Float32Negate, internal.NetworkTestRunPacket(pkt), 32, 0)
 	}
-	prog64 := loadDiffXDP(t, "internal/testdata/float.go", "Float64Negate")
+	prog64 := loadDiffXDP(t, "internal/testdata/numeric.go", "Float64Negate")
 	for _, input := range []uint64{
 		0x0000000000000000, 0x8000000000000000,
 		0x3ff0000000000000, 0xbff0000000000000,
@@ -615,7 +615,7 @@ func TestKernel_Float_MinMax(t *testing.T) {
 		{"Float32Min", fixtures.Float32Min},
 		{"Float32Max", fixtures.Float32Max},
 	} {
-		prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 		for _, tc := range f32Cases {
 			t.Run(item.entry+"/"+tc.name, func(t *testing.T) {
 				pkt := make([]byte, 12)
@@ -646,7 +646,7 @@ func TestKernel_Float_MinMax(t *testing.T) {
 		{"Float64Min", fixtures.Float64Min},
 		{"Float64Max", fixtures.Float64Max},
 	} {
-		prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 		for _, tc := range f64Cases {
 			t.Run(item.entry+"/"+tc.name, func(t *testing.T) {
 				pkt := make([]byte, 24)
@@ -678,7 +678,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 	f32Inputs := internal.Float32ArithmeticInputs()
 	for _, item := range f32Entries {
 		t.Run(item.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+			prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 			for _, in := range f32Inputs {
 				pkt := make([]byte, 16)
 				binary.NativeEndian.PutUint32(pkt[4:8], uint32(in.Left))
@@ -705,7 +705,7 @@ func TestKernel_Float_Arithmetic(t *testing.T) {
 	f64Inputs := internal.Float64ArithmeticInputs()
 	for _, item := range f64Entries {
 		t.Run(item.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/float.go", item.entry)
+			prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 			for _, in := range f64Inputs {
 				pkt := make([]byte, 24)
 				binary.NativeEndian.PutUint64(pkt[8:16], in.Left)
@@ -774,7 +774,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 	}
 	for _, item := range c64Entries {
 		t.Run(item.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/complex.go", item.entry)
+			prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 			for _, in := range internal.Complex64Inputs(item.entry == "Complex64Divide") {
 				pkt := make([]byte, 24)
 				binary.NativeEndian.PutUint32(pkt[8:12], in.LeftReal)
@@ -804,7 +804,7 @@ func TestKernel_Complex_Arithmetic(t *testing.T) {
 	}
 	for _, item := range c128Entries {
 		t.Run(item.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/complex.go", item.entry)
+			prog := loadDiffXDP(t, "internal/testdata/numeric.go", item.entry)
 			for _, in := range internal.Complex128Inputs(item.entry == "Complex128Divide") {
 				pkt := make([]byte, 40)
 				binary.NativeEndian.PutUint64(pkt[8:16], in.LeftReal)
@@ -833,7 +833,7 @@ func TestKernel_Complex_WidthConversions(t *testing.T) {
 	}
 	internal.RequireKernelTests(t)
 	t.Run("Complex64To128", func(t *testing.T) {
-		prog := loadDiffXDP(t, "internal/testdata/complex.go", "Complex64To128")
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", "Complex64To128")
 		for _, in := range [][2]uint32{
 			{0, 0x80000000},
 			{1, 2},
@@ -849,7 +849,7 @@ func TestKernel_Complex_WidthConversions(t *testing.T) {
 		}
 	})
 	t.Run("Complex128To64", func(t *testing.T) {
-		prog := loadDiffXDP(t, "internal/testdata/complex.go", "Complex128To64")
+		prog := loadDiffXDP(t, "internal/testdata/numeric.go", "Complex128To64")
 		for _, in := range [][2]uint64{
 			{0, 0x8000000000000000},
 			{1, 0x000fffffffffffff},
@@ -1075,7 +1075,7 @@ func TestKernel_Generics_Methods(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/generics.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/structs.go", tc.entry)
 			diffRunXDP(t, prog, tc.fn, tc.packet)
 		})
 	}
@@ -1085,7 +1085,7 @@ func TestKernel_Generics_FunctionAssignment(t *testing.T) {
 	internal.Subject(t, internal.SubjectGenerics)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "internal/testdata/generics.go", "GenericFunctionAssignment")
+	prog := loadDiffXDP(t, "internal/testdata/structs.go", "GenericFunctionAssignment")
 	diffRunXDP(t, prog, fixtures.GenericFunctionAssignment, internal.XDPPacketWords(0x12345678, 0))
 }
 
@@ -1093,7 +1093,7 @@ func TestKernel_Generics_Aliases(t *testing.T) {
 	internal.Subject(t, internal.SubjectGenerics)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "internal/testdata/generics.go", "GenericAlias")
+	prog := loadDiffXDP(t, "internal/testdata/structs.go", "GenericAlias")
 	diffRunXDP(t, prog, fixtures.GenericAlias, internal.XDPPacketWords(77, 0))
 }
 
@@ -1108,64 +1108,64 @@ func TestKernel_ControlFlow_RangeAndValueSemantics(t *testing.T) {
 		fn     func(*ruraq.XDP) ruraq.Verdict
 		packet []byte
 	}{
-		{file: "internal/testdata/control_flow.go", entry: "RangeArray", fn: fixtures.RangeArray},
-		{file: "internal/testdata/control_flow.go", entry: "RangeArrayValueCopies", fn: fixtures.RangeArrayValueCopies, packet: internal.XDPPacketWords(0, 1, 2, 3, 99)},
-		{file: "internal/testdata/control_flow.go", entry: "RangeArrayIndexOnlyExpressionEvaluatedOnce", fn: fixtures.RangeArrayIndexOnlyExpressionEvaluatedOnce},
-		{file: "internal/testdata/control_flow.go", entry: "RangeArrayIndexOnlyConstantLengthSkipsExpression", fn: fixtures.RangeArrayIndexOnlyConstantLengthSkipsExpression},
-		{file: "internal/testdata/control_flow.go", entry: "RangeArrayExpressionEvaluatedOnce", fn: fixtures.RangeArrayExpressionEvaluatedOnce},
-		{file: "internal/testdata/control_flow.go", entry: "RangePointerArray", fn: fixtures.RangePointerArray, packet: internal.XDPPacketWords(0, 1, 2, 3, 9)},
-		{file: "internal/testdata/control_flow.go", entry: "RangeIntegerMax", fn: fixtures.RangeIntegerMax},
-		{file: "internal/testdata/control_flow.go", entry: "RangeIntegerTooLarge", fn: fixtures.RangeIntegerTooLarge},
-		{file: "internal/testdata/iterators.go", entry: "RangeFuncSum", fn: fixtures.RangeFuncSum},
-		{file: "internal/testdata/iterators.go", entry: "RangeFuncTwoValues", fn: fixtures.RangeFuncTwoValues},
-		{file: "internal/testdata/iterators.go", entry: "RangeFuncContinue", fn: fixtures.RangeFuncContinue},
-		{file: "internal/testdata/iterators.go", entry: "RangeFuncBreak", fn: fixtures.RangeFuncBreak},
-		{file: "internal/testdata/iterators.go", entry: "RangeFuncLabeledExit", fn: fixtures.RangeFuncLabeledExit},
-		{name: "range return exits the enclosing function", file: "internal/testdata/iterators.go", entry: "RangeFuncReturn", fn: fixtures.RangeFuncReturn},
-		{file: "internal/testdata/control_flow.go", entry: "SteppedAscendingLoop", fn: fixtures.SteppedAscendingLoop},
-		{file: "internal/testdata/control_flow.go", entry: "SteppedDescendingLoop", fn: fixtures.SteppedDescendingLoop},
-		{file: "internal/testdata/control_flow.go", entry: "SteppedInclusiveDescendingLoop", fn: fixtures.SteppedInclusiveDescendingLoop},
-		{file: "internal/testdata/control_flow.go", entry: "ReversedConditionLoop", fn: fixtures.ReversedConditionLoop},
-		{file: "internal/testdata/control_flow.go", entry: "ExactUnequalStrideLoop", fn: fixtures.ExactUnequalStrideLoop},
-		{file: "internal/testdata/control_flow.go", entry: "BreakControlledAscendingLoop", fn: fixtures.BreakControlledAscendingLoop},
-		{file: "internal/testdata/control_flow.go", entry: "BreakControlledDescendingLoop", fn: fixtures.BreakControlledDescendingLoop},
-		{name: "descending threshold/empty", file: "internal/testdata/control_flow.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(15)},
-		{name: "descending threshold/partial", file: "internal/testdata/control_flow.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(12)},
-		{name: "descending threshold/full", file: "internal/testdata/control_flow.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(0)},
-		{name: "descending threshold/above start", file: "internal/testdata/control_flow.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(255)},
+		{file: "internal/testdata/control.go", entry: "RangeArray", fn: fixtures.RangeArray},
+		{file: "internal/testdata/control.go", entry: "RangeArrayValueCopies", fn: fixtures.RangeArrayValueCopies, packet: internal.XDPPacketWords(0, 1, 2, 3, 99)},
+		{file: "internal/testdata/control.go", entry: "RangeArrayIndexOnlyExpressionEvaluatedOnce", fn: fixtures.RangeArrayIndexOnlyExpressionEvaluatedOnce},
+		{file: "internal/testdata/control.go", entry: "RangeArrayIndexOnlyConstantLengthSkipsExpression", fn: fixtures.RangeArrayIndexOnlyConstantLengthSkipsExpression},
+		{file: "internal/testdata/control.go", entry: "RangeArrayExpressionEvaluatedOnce", fn: fixtures.RangeArrayExpressionEvaluatedOnce},
+		{file: "internal/testdata/control.go", entry: "RangePointerArray", fn: fixtures.RangePointerArray, packet: internal.XDPPacketWords(0, 1, 2, 3, 9)},
+		{file: "internal/testdata/control.go", entry: "RangeIntegerMax", fn: fixtures.RangeIntegerMax},
+		{file: "internal/testdata/control.go", entry: "RangeIntegerTooLarge", fn: fixtures.RangeIntegerTooLarge},
+		{file: "internal/testdata/control.go", entry: "RangeFuncSum", fn: fixtures.RangeFuncSum},
+		{file: "internal/testdata/control.go", entry: "RangeFuncTwoValues", fn: fixtures.RangeFuncTwoValues},
+		{file: "internal/testdata/control.go", entry: "RangeFuncContinue", fn: fixtures.RangeFuncContinue},
+		{file: "internal/testdata/control.go", entry: "RangeFuncBreak", fn: fixtures.RangeFuncBreak},
+		{file: "internal/testdata/control.go", entry: "RangeFuncLabeledExit", fn: fixtures.RangeFuncLabeledExit},
+		{name: "range return exits the enclosing function", file: "internal/testdata/control.go", entry: "RangeFuncReturn", fn: fixtures.RangeFuncReturn},
+		{file: "internal/testdata/control.go", entry: "SteppedAscendingLoop", fn: fixtures.SteppedAscendingLoop},
+		{file: "internal/testdata/control.go", entry: "SteppedDescendingLoop", fn: fixtures.SteppedDescendingLoop},
+		{file: "internal/testdata/control.go", entry: "SteppedInclusiveDescendingLoop", fn: fixtures.SteppedInclusiveDescendingLoop},
+		{file: "internal/testdata/control.go", entry: "ReversedConditionLoop", fn: fixtures.ReversedConditionLoop},
+		{file: "internal/testdata/control.go", entry: "ExactUnequalStrideLoop", fn: fixtures.ExactUnequalStrideLoop},
+		{file: "internal/testdata/control.go", entry: "BreakControlledAscendingLoop", fn: fixtures.BreakControlledAscendingLoop},
+		{file: "internal/testdata/control.go", entry: "BreakControlledDescendingLoop", fn: fixtures.BreakControlledDescendingLoop},
+		{name: "descending threshold/empty", file: "internal/testdata/control.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(15)},
+		{name: "descending threshold/partial", file: "internal/testdata/control.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(12)},
+		{name: "descending threshold/full", file: "internal/testdata/control.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(0)},
+		{name: "descending threshold/above start", file: "internal/testdata/control.go", entry: "DescendingLoopWithRuntimeThreshold", fn: fixtures.DescendingLoopWithRuntimeThreshold, packet: internal.XDPPacketWords(255)},
 		{file: "internal/testdata/structs.go", entry: "StructCopy", fn: fixtures.StructCopy, packet: internal.XDPPacketWords(0, 5, 9, 2)},
 		{file: "internal/testdata/structs.go", entry: "StructArgument", fn: fixtures.StructArgument, packet: internal.XDPPacketWords(0, 5, 9, 7)},
 		{file: "internal/testdata/structs.go", entry: "StructResult", fn: fixtures.StructResult, packet: internal.XDPPacketWords(0, 5, 9)},
-		{file: "internal/testdata/arrays.go", entry: "ArrayCopy", fn: fixtures.ArrayCopy, packet: internal.XDPPacketWords(0, 5, 9, 2)},
-		{file: "internal/testdata/arrays.go", entry: "ArrayArgument", fn: fixtures.ArrayArgument, packet: internal.XDPPacketWords(0, 5, 9, 7)},
-		{file: "internal/testdata/arrays.go", entry: "ArrayResult", fn: fixtures.ArrayResult, packet: internal.XDPPacketWords(0, 5, 9)},
-		{file: "internal/testdata/arrays.go", entry: "ArrayStructValueIndex", fn: fixtures.ArrayStructValueIndex, packet: internal.XDPPacketWords(0, 1, 10, 3, 20, 9)},
-		{file: "internal/testdata/arrays.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 1)},
-		{name: "signed index/negative", file: "internal/testdata/arrays.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 0xffffffff)},
-		{name: "signed index/lower bound", file: "internal/testdata/arrays.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 0)},
-		{name: "signed index/upper bound", file: "internal/testdata/arrays.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 2)},
-		{file: "internal/testdata/arrays.go", entry: "GuardedOrIndex", fn: fixtures.GuardedOrIndex, packet: internal.XDPPacketWords(0, 0xffffffff)},
-		{name: "or guard/lower bound", file: "internal/testdata/arrays.go", entry: "GuardedOrIndex", fn: fixtures.GuardedOrIndex, packet: internal.XDPPacketWords(0, 0)},
-		{name: "or guard/upper bound", file: "internal/testdata/arrays.go", entry: "GuardedOrIndex", fn: fixtures.GuardedOrIndex, packet: internal.XDPPacketWords(0, 2)},
-		{file: "internal/testdata/arrays.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 2)},
-		{name: "unsigned index/first element", file: "internal/testdata/arrays.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 0)},
-		{name: "unsigned index/last element", file: "internal/testdata/arrays.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 1)},
-		{name: "unsigned index/max uint32", file: "internal/testdata/arrays.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 0xffffffff)},
-		{file: "internal/testdata/arrays.go", entry: "JoinedIndex", fn: fixtures.JoinedIndex, packet: internal.XDPPacketWords(0, 9)},
-		{name: "joined index/first arm", file: "internal/testdata/arrays.go", entry: "JoinedIndex", fn: fixtures.JoinedIndex, packet: internal.XDPPacketWords(0, 0)},
-		{file: "internal/testdata/arrays.go", entry: "BoundedLoopIndex", fn: fixtures.BoundedLoopIndex, packet: internal.XDPPacketWords(0, 1, 2, 3, 4)},
-		{file: "internal/testdata/arrays.go", entry: "GuardedStructArrayIndex", fn: fixtures.GuardedStructArrayIndex, packet: internal.XDPPacketWords(0, 3, 4, 1)},
-		{name: "struct array/first element", file: "internal/testdata/arrays.go", entry: "GuardedStructArrayIndex", fn: fixtures.GuardedStructArrayIndex, packet: internal.XDPPacketWords(0, 3, 4, 0)},
-		{name: "struct array/out of range", file: "internal/testdata/arrays.go", entry: "GuardedStructArrayIndex", fn: fixtures.GuardedStructArrayIndex, packet: internal.XDPPacketWords(0, 3, 4, 2)},
-		{file: "internal/testdata/arrays.go", entry: "DynamicArrayIndex", fn: fixtures.DynamicArrayIndex, packet: internal.XDPPacketWords(0, 1, 3, 4)},
-		{name: "masked index/even", file: "internal/testdata/arrays.go", entry: "DynamicArrayIndex", fn: fixtures.DynamicArrayIndex, packet: internal.XDPPacketWords(0, 2, 3, 4)},
-		{name: "masked index/odd", file: "internal/testdata/arrays.go", entry: "DynamicArrayIndex", fn: fixtures.DynamicArrayIndex, packet: internal.XDPPacketWords(0, 3, 3, 4)},
+		{file: "internal/testdata/slices.go", entry: "ArrayCopy", fn: fixtures.ArrayCopy, packet: internal.XDPPacketWords(0, 5, 9, 2)},
+		{file: "internal/testdata/slices.go", entry: "ArrayArgument", fn: fixtures.ArrayArgument, packet: internal.XDPPacketWords(0, 5, 9, 7)},
+		{file: "internal/testdata/slices.go", entry: "ArrayResult", fn: fixtures.ArrayResult, packet: internal.XDPPacketWords(0, 5, 9)},
+		{file: "internal/testdata/slices.go", entry: "ArrayStructValueIndex", fn: fixtures.ArrayStructValueIndex, packet: internal.XDPPacketWords(0, 1, 10, 3, 20, 9)},
+		{file: "internal/testdata/slices.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 1)},
+		{name: "signed index/negative", file: "internal/testdata/slices.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 0xffffffff)},
+		{name: "signed index/lower bound", file: "internal/testdata/slices.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 0)},
+		{name: "signed index/upper bound", file: "internal/testdata/slices.go", entry: "GuardedSignedIndex", fn: fixtures.GuardedSignedIndex, packet: internal.XDPPacketWords(0, 2)},
+		{file: "internal/testdata/slices.go", entry: "GuardedOrIndex", fn: fixtures.GuardedOrIndex, packet: internal.XDPPacketWords(0, 0xffffffff)},
+		{name: "or guard/lower bound", file: "internal/testdata/slices.go", entry: "GuardedOrIndex", fn: fixtures.GuardedOrIndex, packet: internal.XDPPacketWords(0, 0)},
+		{name: "or guard/upper bound", file: "internal/testdata/slices.go", entry: "GuardedOrIndex", fn: fixtures.GuardedOrIndex, packet: internal.XDPPacketWords(0, 2)},
+		{file: "internal/testdata/slices.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 2)},
+		{name: "unsigned index/first element", file: "internal/testdata/slices.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 0)},
+		{name: "unsigned index/last element", file: "internal/testdata/slices.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 1)},
+		{name: "unsigned index/max uint32", file: "internal/testdata/slices.go", entry: "GuardedUnsignedIndex", fn: fixtures.GuardedUnsignedIndex, packet: internal.XDPPacketWords(0, 0xffffffff)},
+		{file: "internal/testdata/slices.go", entry: "JoinedIndex", fn: fixtures.JoinedIndex, packet: internal.XDPPacketWords(0, 9)},
+		{name: "joined index/first arm", file: "internal/testdata/slices.go", entry: "JoinedIndex", fn: fixtures.JoinedIndex, packet: internal.XDPPacketWords(0, 0)},
+		{file: "internal/testdata/slices.go", entry: "BoundedLoopIndex", fn: fixtures.BoundedLoopIndex, packet: internal.XDPPacketWords(0, 1, 2, 3, 4)},
+		{file: "internal/testdata/slices.go", entry: "GuardedStructArrayIndex", fn: fixtures.GuardedStructArrayIndex, packet: internal.XDPPacketWords(0, 3, 4, 1)},
+		{name: "struct array/first element", file: "internal/testdata/slices.go", entry: "GuardedStructArrayIndex", fn: fixtures.GuardedStructArrayIndex, packet: internal.XDPPacketWords(0, 3, 4, 0)},
+		{name: "struct array/out of range", file: "internal/testdata/slices.go", entry: "GuardedStructArrayIndex", fn: fixtures.GuardedStructArrayIndex, packet: internal.XDPPacketWords(0, 3, 4, 2)},
+		{file: "internal/testdata/slices.go", entry: "DynamicArrayIndex", fn: fixtures.DynamicArrayIndex, packet: internal.XDPPacketWords(0, 1, 3, 4)},
+		{name: "masked index/even", file: "internal/testdata/slices.go", entry: "DynamicArrayIndex", fn: fixtures.DynamicArrayIndex, packet: internal.XDPPacketWords(0, 2, 3, 4)},
+		{name: "masked index/odd", file: "internal/testdata/slices.go", entry: "DynamicArrayIndex", fn: fixtures.DynamicArrayIndex, packet: internal.XDPPacketWords(0, 3, 3, 4)},
 		{file: "internal/testdata/calls.go", entry: "MethodValue", fn: fixtures.MethodValue, packet: internal.XDPPacketWords(0, 7, 11)},
 		{file: "internal/testdata/calls.go", entry: "StructMethodValue", fn: fixtures.StructMethodValue, packet: internal.XDPPacketWords(0, 5, 9)},
 		{file: "internal/testdata/calls.go", entry: "PointerMethod", fn: fixtures.PointerMethod, packet: internal.XDPPacketWords(0, 5)},
 		{file: "internal/testdata/calls.go", entry: "PointerStructMethod", fn: fixtures.PointerStructMethod, packet: internal.XDPPacketWords(0, 5, 9)},
-		{file: "internal/testdata/generics.go", entry: "GenericMaxSigned", fn: fixtures.GenericMaxSigned, packet: internal.XDPPacketWords(0, 0xfffffff9, 4)},
-		{file: "internal/testdata/generics.go", entry: "GenericMaxUnsigned", fn: fixtures.GenericMaxUnsigned, packet: internal.XDPPacketWords(0, 1, 0xffffffff)},
+		{file: "internal/testdata/structs.go", entry: "GenericMaxSigned", fn: fixtures.GenericMaxSigned, packet: internal.XDPPacketWords(0, 0xfffffff9, 4)},
+		{file: "internal/testdata/structs.go", entry: "GenericMaxUnsigned", fn: fixtures.GenericMaxUnsigned, packet: internal.XDPPacketWords(0, 1, 0xffffffff)},
 	}
 	progs := make(map[string]*ebpf.Program)
 	cleanupOwner := t
@@ -1197,7 +1197,7 @@ func TestKernel_ControlFlow_LoopsAndBranches(t *testing.T) {
 	progs := make(map[string]*ebpf.Program)
 	getProg := func(entry string) *ebpf.Program {
 		if progs[entry] == nil {
-			progs[entry] = loadDiffXDP(t, "internal/testdata/control_flow.go", entry)
+			progs[entry] = loadDiffXDP(t, "internal/testdata/control.go", entry)
 		}
 		return progs[entry]
 	}
@@ -1291,7 +1291,7 @@ func TestKernel_Strings_Operations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/strings.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/slices.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			words := append([]uint32(nil), tc.input...)
@@ -1333,7 +1333,7 @@ func TestKernel_Stdlib_BinaryEndian(t *testing.T) {
 		t.Run(tc.entry+"/"+tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/stdlib_encoding.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			pkt := make([]byte, 24)
@@ -1373,7 +1373,7 @@ func TestKernel_Stdlib_ByteSliceComparison(t *testing.T) {
 		t.Run(tc.entry+"/"+tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/stdlib_bytes.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			pkt := make([]byte, 14)
@@ -1427,7 +1427,7 @@ func TestKernel_Stdlib_MathBits(t *testing.T) {
 		t.Run(tc.entry+"/"+tc.name, func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/stdlib_math.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/stdlib.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			diffRunXDP(t, prog, tc.fn, tc.input)
@@ -1456,7 +1456,7 @@ func TestKernel_Memory_UnsafeSlices(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/unsafe.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/memory.go", tc.entry)
 			pkt := make([]byte, 14)
 			binary.LittleEndian.PutUint32(pkt, tc.input)
 			diffRunXDP(t, prog, tc.fn, pkt)
@@ -1499,7 +1499,7 @@ func TestKernel_Builtins_CopyClear(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/%v", tc.entry, tc.input), func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/builtins.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/memory.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			words := append([]uint32(nil), tc.input...)
@@ -1509,7 +1509,7 @@ func TestKernel_Builtins_CopyClear(t *testing.T) {
 			diffRunXDP(t, prog, tc.fn, internal.XDPPacketWords(words...))
 		})
 	}
-	overlapProg := loadDiffXDP(t, "internal/testdata/builtins.go", "CopyOverlapAllRanges")
+	overlapProg := loadDiffXDP(t, "internal/testdata/memory.go", "CopyOverlapAllRanges")
 	for _, input := range [][]uint32{
 		{9, 0, 0, 0, 0},
 		{8, 2, 1, 0, 0},
@@ -1556,7 +1556,7 @@ func TestKernel_Builtins_MinMax(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/builtins.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/memory.go", tc.entry)
 			words := append([]uint32(nil), tc.input...)
 			if len(words) < tc.words {
 				words = append(words, make([]uint32, tc.words-len(words))...)
@@ -1586,7 +1586,7 @@ func TestKernel_Builtins_New(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/builtins.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/memory.go", tc.entry)
 			diffRunXDP(t, prog, tc.fn, internal.XDPPacketWords(tc.input...))
 		})
 	}
@@ -1609,7 +1609,7 @@ func TestKernel_Memory_UnsafeAlignof(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/unsafe.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/memory.go", tc.entry)
 			diffRunXDP(t, prog, tc.fn, internal.NetworkTestRunPacket(make([]byte, 4)))
 		})
 	}
@@ -1703,7 +1703,7 @@ func TestKernel_Recursion_Finite(t *testing.T) {
 	internal.Subject(t, internal.SubjectRecursion)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	factorial := loadDiffXDP(t, "internal/testdata/recursion.go", "FactorialConstants")
+	factorial := loadDiffXDP(t, "internal/testdata/control.go", "FactorialConstants")
 	for n := uint32(0); n <= 12; n++ {
 		t.Run(fmt.Sprintf("factorial/%d", n), func(t *testing.T) {
 			diffRunXDP(t, factorial, fixtures.FactorialConstants, internal.XDPPacketWords(n, 0xfeedface))
@@ -1711,7 +1711,7 @@ func TestKernel_Recursion_Finite(t *testing.T) {
 	}
 	diffRunXDP(t, factorial, fixtures.FactorialConstants, internal.XDPPacketWords(13, 0))
 
-	boundedFactorial := loadDiffXDP(t, "internal/testdata/recursion.go", "FactorialBoundedInput")
+	boundedFactorial := loadDiffXDP(t, "internal/testdata/control.go", "FactorialBoundedInput")
 	for n := uint32(0); n <= 15; n++ {
 		t.Run(fmt.Sprintf("bounded-factorial/%d", n), func(t *testing.T) {
 			diffRunXDP(t, boundedFactorial, fixtures.FactorialBoundedInput, internal.XDPPacketWords(n, 0xfeedface))
@@ -1719,10 +1719,10 @@ func TestKernel_Recursion_Finite(t *testing.T) {
 	}
 	diffRunXDP(t, boundedFactorial, fixtures.FactorialBoundedInput, internal.XDPPacketWords(16, 0xfeedface))
 
-	mutual := loadDiffXDP(t, "internal/testdata/recursion.go", "MutualRecursionConstants")
+	mutual := loadDiffXDP(t, "internal/testdata/control.go", "MutualRecursionConstants")
 	diffRunXDP(t, mutual, fixtures.MutualRecursionConstants, internal.XDPPacketWords(0))
 
-	boundedMutual := loadDiffXDP(t, "internal/testdata/recursion.go", "MutualRecursionBoundedInput")
+	boundedMutual := loadDiffXDP(t, "internal/testdata/control.go", "MutualRecursionBoundedInput")
 	for n := uint32(0); n <= 8; n++ {
 		t.Run(fmt.Sprintf("bounded-mutual/%d", n), func(t *testing.T) {
 			diffRunXDP(t, boundedMutual, fixtures.MutualRecursionBoundedInput, internal.XDPPacketWords(n, 0xfeedface))
@@ -1743,7 +1743,7 @@ func TestKernel_Unwind_RecoverOutsideDefer(t *testing.T) {
 		{"RecoverOutsideDeferCommaOk", fixtures.RecoverOutsideDeferCommaOk},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/unwind.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/async.go", tc.entry)
 			diffRunXDP(t, prog, tc.fn, internal.XDPPacketWords(0))
 		})
 	}
@@ -1753,7 +1753,7 @@ func TestKernel_Unwind_RecoverExplicitPanic(t *testing.T) {
 	internal.Subject(t, internal.SubjectDefer)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "internal/testdata/unwind.go", "RecoverExplicitPanic")
+	prog := loadDiffXDP(t, "internal/testdata/async.go", "RecoverExplicitPanic")
 	diffRunXDP(t, prog, fixtures.RecoverExplicitPanic, internal.XDPPacketWords(0))
 }
 
@@ -1761,7 +1761,7 @@ func TestKernel_Unwind_RecoverThreeDefers(t *testing.T) {
 	internal.Subject(t, internal.SubjectDefer)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "internal/testdata/unwind.go", "RecoverExplicitPanicThreeDefers")
+	prog := loadDiffXDP(t, "internal/testdata/async.go", "RecoverExplicitPanicThreeDefers")
 	diffRunXDP(t, prog, fixtures.RecoverExplicitPanicThreeDefers, internal.XDPPacketWords(0))
 }
 
@@ -1769,7 +1769,7 @@ func TestKernel_Unwind_RecoverConditional(t *testing.T) {
 	internal.Subject(t, internal.SubjectDefer)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "internal/testdata/unwind.go", "RecoverExplicitPanicConditional")
+	prog := loadDiffXDP(t, "internal/testdata/async.go", "RecoverExplicitPanicConditional")
 	for _, tc := range []struct {
 		name      string
 		condition byte
@@ -1791,12 +1791,12 @@ func TestKernel_Unwind_StaticDefer(t *testing.T) {
 	internal.RequireKernelTests(t)
 	input := make([]byte, 8)
 	binary.LittleEndian.PutUint32(input, 0x12345678)
-	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/unwind.go", "DeferLIFO"), fixtures.DeferLIFO, internal.NetworkTestRunPacket(input))
-	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/unwind.go", "DeferArgumentTiming"), fixtures.DeferArgumentTiming, internal.NetworkTestRunPacket(make([]byte, 8)))
+	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/async.go", "DeferLIFO"), fixtures.DeferLIFO, internal.NetworkTestRunPacket(input))
+	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/async.go", "DeferArgumentTiming"), fixtures.DeferArgumentTiming, internal.NetworkTestRunPacket(make([]byte, 8)))
 	input = make([]byte, 8)
 	binary.LittleEndian.PutUint32(input, 0xffffffff)
-	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/unwind.go", "DeferInLoop"), fixtures.DeferInLoop, internal.NetworkTestRunPacket(input))
-	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/unwind.go", "DeferEightCalls"), fixtures.DeferEightCalls, internal.NetworkTestRunPacket(input))
+	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/async.go", "DeferInLoop"), fixtures.DeferInLoop, internal.NetworkTestRunPacket(input))
+	diffRunXDP(t, loadDiffXDP(t, "internal/testdata/async.go", "DeferEightCalls"), fixtures.DeferEightCalls, internal.NetworkTestRunPacket(input))
 }
 
 func TestKernel_Unwind_ConditionalDefer(t *testing.T) {
@@ -1812,7 +1812,7 @@ func TestKernel_Unwind_ConditionalDefer(t *testing.T) {
 		{"DeferMultipleReturns", fixtures.DeferMultipleReturns},
 	}
 	for _, item := range entries {
-		prog := loadDiffXDP(t, "internal/testdata/unwind.go", item.entry)
+		prog := loadDiffXDP(t, "internal/testdata/async.go", item.entry)
 		for _, cond := range []uint8{0, 1} {
 			t.Run(fmt.Sprintf("%s/%d", item.entry, cond), func(t *testing.T) {
 				pkt := make([]byte, 8)
@@ -1827,7 +1827,7 @@ func TestKernel_Unwind_DeferNamedResultClosures(t *testing.T) {
 	internal.Subject(t, internal.SubjectDefer)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "internal/testdata/unwind.go", "DeferNamedResultClosures")
+	prog := loadDiffXDP(t, "internal/testdata/async.go", "DeferNamedResultClosures")
 	diffRunXDP(t, prog, fixtures.DeferNamedResultClosures, internal.XDPPacketWords(0))
 }
 
@@ -1868,7 +1868,7 @@ func TestKernel_GoMaps_Operations(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/%v", tc.entry, tc.input), func(t *testing.T) {
 			prog := progs[tc.entry]
 			if prog == nil {
-				prog = loadDiffXDP(t, "internal/testdata/go_map.go", tc.entry, cleanupOwner)
+				prog = loadDiffXDP(t, "internal/testdata/structs.go", tc.entry, cleanupOwner)
 				progs[tc.entry] = prog
 			}
 			words := append([]uint32(nil), tc.input...)
@@ -1931,7 +1931,7 @@ func TestKernel_Atomics_Local(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
-			prog := loadDiffXDP(t, "internal/testdata/atomic.go", tc.entry)
+			prog := loadDiffXDP(t, "internal/testdata/async.go", tc.entry)
 			diffRunXDP(t, prog, tc.fn, internal.XDPPacketWords(tc.input...))
 		})
 	}
@@ -2031,7 +2031,7 @@ func TestGoNativeSpinLockCollections(t *testing.T) {
 }
 
 func TestCompileObjectCiliumRoundTrip(t *testing.T) {
-	object, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
+	object, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 	})
 	if err != nil {
@@ -2068,7 +2068,7 @@ func TestCompileObjectCiliumRoundTrip(t *testing.T) {
 		t.Fatalf("recovered HelloEvents map = %#v, want a 1 MiB ring buffer", events)
 	}
 
-	inMemoryCollection, err := testCompileCollection("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint)
+	inMemoryCollection, err := testCompileCollection("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2083,7 +2083,7 @@ func TestCompileObjectCiliumRoundTrip(t *testing.T) {
 
 func TestCompileObjectTracepointAttachSection(t *testing.T) {
 	const section = "tracepoint/sched/sched_process_exec"
-	object, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
+	object, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 		Section: section,
 	})
@@ -2101,7 +2101,7 @@ func TestCompileObjectTracepointAttachSection(t *testing.T) {
 }
 
 func TestCompileXDPObjectCiliumRoundTrip(t *testing.T) {
-	object, err := testCompileObject("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, &internal.Options{License: "GPL"})
+	object, err := testCompileObject("testdata/network.go", "XDPFilterMarker", ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2126,8 +2126,8 @@ func TestCompileObjectBTFMapsRoundTrip(t *testing.T) {
 		valueSize  uint32
 		maxEntries uint32
 	}{
-		{name: "array", file: "testdata/bpf_maps.go", entry: "ArrayUpdate", mapName: "Results", kind: ebpf.Array, keySize: 4, valueSize: 4, maxEntries: 8},
-		{name: "ring buffer", file: "testdata/bpf_maps.go", entry: "EmitEvent", mapName: "Events", kind: ebpf.RingBuf, maxEntries: 1 << 20},
+		{name: "array", file: "testdata/maps.go", entry: "ArrayUpdate", mapName: "Results", kind: ebpf.Array, keySize: 4, valueSize: 4, maxEntries: 8},
+		{name: "ring buffer", file: "testdata/maps.go", entry: "EmitEvent", mapName: "Events", kind: ebpf.RingBuf, maxEntries: 1 << 20},
 		{name: "program array", file: "testdata/calls.go", entry: "TCTailCaller", mapName: "TCProgramArray", kind: ebpf.ProgramArray, keySize: 4, valueSize: 4, maxEntries: 4},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2169,7 +2169,7 @@ func TestCompileObjectBTFMapsRoundTrip(t *testing.T) {
 }
 
 func TestCompileObjectImplicitMapBTFMatchesExplicitBTF(t *testing.T) {
-	const source = "testdata/bpf_maps.go"
+	const source = "testdata/maps.go"
 	const entry = "ArrayUpdate"
 	options := &internal.Options{License: "GPL"}
 	implicit, err := testCompileObject(source, entry, ebpf.TracePoint, options)
@@ -2219,7 +2219,7 @@ func TestCompileObjectPacketResultsDoNotAddMapDependencies(t *testing.T) {
 }
 
 func TestCompileObjectBTFMetadata(t *testing.T) {
-	object, err := testCompileObject("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint, &internal.Options{
+	object, err := testCompileObject("testdata/calls.go", "CallABIRegisters", ebpf.TracePoint, &internal.Options{
 		License:   "GPL",
 		EnableBTF: true,
 	})
@@ -2257,14 +2257,14 @@ func TestCompileObjectBTFMetadata(t *testing.T) {
 }
 
 func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
-	if object, err := testCompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
+	if object, err := testCompileObject("testdata/objects.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License: "GPL",
 	}); err == nil || object != nil ||
 		!strings.Contains(err.Error(), "requires CompileObject with CompileOptions.EnableCORE") {
 		t.Fatalf("CompileObject() without CO-RE = (%v, %v), want explicit CO-RE option error", object, err)
 	}
 
-	object, err := testCompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
+	object, err := testCompileObject("testdata/objects.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License:    "GPL",
 		EnableCORE: true,
 	})
@@ -2357,7 +2357,7 @@ func TestCompileObjectCOREMetadataAndRelocation(t *testing.T) {
 }
 
 func TestCompileObjectCOREPortabilityMap(t *testing.T) {
-	object, err := testCompileObject("testdata/core_task_portability.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
+	object, err := testCompileObject("testdata/objects.go", "CoreTaskPortability", ebpf.TracePoint, &internal.Options{
 		License:    "GPL",
 		EnableCORE: true,
 	})
@@ -2396,7 +2396,7 @@ func TestCompileObjectCOREPortabilityMap(t *testing.T) {
 }
 
 func TestCompileKernelFieldProvenance(t *testing.T) {
-	const source = "testdata/core_task_portability.go"
+	const source = "testdata/objects.go"
 	options := &internal.Options{License: "GPL", EnableCORE: true}
 	for _, test := range []struct {
 		entry string
@@ -2441,7 +2441,7 @@ func TestCompileKernelFieldProvenance(t *testing.T) {
 }
 
 func TestCompileKernelFieldReferenceBTF(t *testing.T) {
-	const source, entry = "testdata/core_task_portability.go", "CoreTaskBranch"
+	const source, entry = "testdata/objects.go", "CoreTaskBranch"
 	for _, member := range []btf.Member{
 		{Name: "pid", Type: &btf.Int{Name: "long", Size: 8, Encoding: btf.Signed}},
 		{Name: "pid", Type: &btf.Int{Name: "unsigned int", Size: 4}},
@@ -2472,7 +2472,7 @@ func TestCompileKernelFieldReferenceBTF(t *testing.T) {
 }
 
 func TestCompileNetfilterContextContract(t *testing.T) {
-	const source = "testdata/tc.go"
+	const source = "testdata/network.go"
 	options := &internal.Options{License: "GPL", EnableCORE: true}
 	object, err := testCompileObject(source, "NetfilterPacketPolicy", ebpf.Netfilter, options)
 	if err != nil {
@@ -2503,11 +2503,11 @@ func relocationTypes(relocations btf.CORERelocationOffsets) []*btf.CORERelocatio
 
 func TestCompileObjectDeterministic(t *testing.T) {
 	options := &internal.Options{License: "GPL"}
-	first, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
+	first, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := testCompileObject("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
+	second, err := testCompileObject("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2526,42 +2526,42 @@ func TestCompileObjectOptions(t *testing.T) {
 	}{
 		{
 			name:    "missing license",
-			path:    "testdata/tracepoint.go",
+			path:    "testdata/tracing.go",
 			entry:   "TracepointRingbufEvent",
 			options: &internal.Options{},
 			wantErr: "requires an explicit license",
 		},
 		{
 			name:    "big endian",
-			path:    "testdata/tracepoint.go",
+			path:    "testdata/tracing.go",
 			entry:   "TracepointRingbufEvent",
 			options: &internal.Options{License: "GPL", ByteOrder: binary.BigEndian},
 			wantErr: "only little-endian",
 		},
 		{
 			name:    "wrong section",
-			path:    "testdata/tracepoint.go",
+			path:    "testdata/tracing.go",
 			entry:   "TracepointRingbufEvent",
 			options: &internal.Options{License: "GPL", Section: "xdp"},
 			wantErr: "incompatible with tracepoint",
 		},
 		{
 			name:    "incomplete tracepoint attachment section",
-			path:    "testdata/tracepoint.go",
+			path:    "testdata/tracing.go",
 			entry:   "TracepointRingbufEvent",
 			options: &internal.Options{License: "GPL", Section: "tracepoint/sched"},
 			wantErr: "incompatible with tracepoint",
 		},
 		{
 			name:    "tracepoint section with empty event",
-			path:    "testdata/tracepoint.go",
+			path:    "testdata/tracing.go",
 			entry:   "TracepointRingbufEvent",
 			options: &internal.Options{License: "GPL", Section: "tracepoint/sched/"},
 			wantErr: "incompatible with tracepoint",
 		},
 		{
 			name:    "section containing NUL",
-			path:    "testdata/tracepoint.go",
+			path:    "testdata/tracing.go",
 			entry:   "TracepointRingbufEvent",
 			options: &internal.Options{License: "GPL", Section: "tracepoint\x00/sched/exec"},
 			wantErr: "section contains a NUL byte",
@@ -2642,7 +2642,7 @@ func TestKernel_ResolutionDiffAdd32(t *testing.T) {
 	internal.Subject(t, internal.SubjectSubprogramABI)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "testdata/resolution.go", "ResolutionAdd32Parity")
+	prog := loadDiffXDP(t, "testdata/oracle.go", "ResolutionAdd32Parity")
 	vectors := []struct {
 		x, y, c uint32
 	}{
@@ -2675,7 +2675,7 @@ func TestKernel_ResolutionDiffStrings(t *testing.T) {
 	internal.Subject(t, internal.SubjectSubprogramABI)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "testdata/resolution.go", "ResolutionStringVectors")
+	prog := loadDiffXDP(t, "testdata/oracle.go", "ResolutionStringVectors")
 	cases := []struct {
 		name   string
 		in     string
@@ -2707,7 +2707,7 @@ func TestKernel_ResolutionDiffEffects(t *testing.T) {
 	internal.Subject(t, internal.SubjectSubprogramABI)
 	t.Parallel()
 	internal.RequireKernelTests(t)
-	prog := loadDiffXDP(t, "testdata/resolution.go", "ResolutionEffects")
+	prog := loadDiffXDP(t, "testdata/oracle.go", "ResolutionEffects")
 	for _, size := range []int{minXDPPacketBytes, 16, 32, 64} {
 		pkt := make([]byte, size)
 		diffRunXDP(t, prog, fixtures.ResolutionEffects, pkt)
@@ -3101,7 +3101,7 @@ func TestKernel_IterNumLoops(t *testing.T) {
 		testenv.SkipUnsupported(t, "kfunc:bpf_iter_num", "kernel does not support bpf_iter_num")
 	}
 
-	srcPath := filepath.Join("testdata", "iternum_kernel.go")
+	srcPath := filepath.Join("testdata", "control.go")
 
 	loadProg := func(t *testing.T, entry string) *ebpf.Program {
 		t.Helper()
@@ -3194,7 +3194,7 @@ func TestKernel_IterNumHybrid(t *testing.T) {
 	t.Parallel()
 	internal.RequireKernelTests(t)
 
-	srcPath := filepath.Join("testdata", "iternum_kernel.go")
+	srcPath := filepath.Join("testdata", "control.go")
 
 	loadProg := func(t *testing.T, entry string, kbtf *btf.Spec) *ebpf.Program {
 		t.Helper()
@@ -3295,11 +3295,42 @@ func TestKernel_Linux515Baseline(t *testing.T) {
 		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
 	}
 
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "packages.txtar"))
+	if err != nil {
+		t.Fatalf("parse packages.txtar: %v", err)
+	}
+	var k515Src []byte
+	for _, f := range ar.Files {
+		if f.Name == "k515/k515.go" {
+			k515Src = f.Data
+			break
+		}
+	}
+	if len(k515Src) == 0 {
+		t.Fatal("packages.txtar missing k515/k515.go")
+	}
+	absDir, err := filepath.Abs("testdata")
+	if err != nil {
+		t.Fatalf("abs testdata: %v", err)
+	}
+	dirEntries, err := os.ReadDir(absDir)
+	if err != nil {
+		t.Fatalf("readdir testdata: %v", err)
+	}
+	ov := make(map[string][]byte, len(dirEntries))
+	for _, e := range dirEntries {
+		if filepath.Ext(e.Name()) == ".go" {
+			ov[filepath.Join(absDir, e.Name())] = []byte("package k515\n")
+		}
+	}
+	ov[filepath.Join(absDir, "async.go")] = k515Src
+
 	c := internal.NewCompiler("ruraq.dev")
-	pkgs, err := c.CompilePackages(filepath.Join("testdata", "k515"), []string{"."}, "", false, &internal.Options{
+	pkgs, err := c.CompilePackages(absDir, []string{"."}, "", false, &internal.Options{
 		License:    "GPL",
 		KernelBTF:  kernelBTF,
 		EnableCORE: true,
+		Overlay:    ov,
 	})
 	if err != nil {
 		t.Fatalf("CompilePackages(kernel515_baseline): %v", err)

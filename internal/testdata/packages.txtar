@@ -1,0 +1,611 @@
+Isolated whole-package and multi-package compilation fixtures.
+
+-- entries/entries.go --
+package entries
+
+import (
+	"syscall"
+
+	"ruraq.dev"
+)
+
+//ruraq:section fentry/bpf_fentry_test2
+func Enter(a int32) {}
+
+//ruraq:section fexit/bpf_fentry_test2
+func Exit(_ int32, _ uint64, res int32) { _ = res }
+
+//ruraq:section fentry.s/bpf_fentry_test2
+func SleepEnter() {}
+
+//ruraq:section fmod_ret/bpf_fentry_test2
+func ModRet(a int32, b uint64) error {
+	if a != 0 {
+		return syscall.EPERM
+	}
+	return nil
+}
+
+//ruraq:section lsm/mmap_addr
+func Guard(addr uint64, prev int32) error {
+	if prev != 0 {
+		return syscall.Errno(-prev)
+	}
+	if addr < 4096 {
+		return syscall.EPERM
+	}
+	return nil
+}
+
+//ruraq:section lsm_cgroup/mmap_addr
+func CgroupGuard(addr uint64) int32 {
+	if addr < 4096 {
+		return int32(ruraq.Drop)
+	}
+	return int32(ruraq.Pass)
+}
+
+//ruraq:section tp_btf/sched_switch
+func OnSwitch(preempt int32) { _ = preempt }
+
+//ruraq:section tracepoint/syscalls/sys_enter_openat
+func StaticTP(ctx *ruraq.Tracepoint) {}
+
+//ruraq:section tracepoint
+func DynamicTP(ctx *ruraq.Tracepoint) {}
+-- hooks/hooks.go --
+package hooks
+
+import "ruraq.dev"
+
+var Observed [4]int32
+
+func ExplicitTCX(ctx *ruraq.TC) ruraq.Verdict {
+	if len(ctx.Bytes()) >= 14 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func ExplicitCgroupIngress(ctx *ruraq.CgroupSKB) bool {
+	return len(ctx.Bytes()) > 0
+}
+
+//ruraq:section cgroup_skb/egress
+func ExplicitCgroupEgress(c *ruraq.CgroupSKB) ruraq.Verdict {
+	if len(c.Bytes()) > 0 {
+		c.ReportCongestion()
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func ExplicitSocketFilter(ctx *ruraq.SocketFilter) int {
+	if len(ctx.Bytes()) >= 14 {
+		return 64
+	}
+	return 0
+}
+
+//ruraq:section fentry/bpf_fentry_test2
+func VoidPrefixFentry(a int32) {
+	Observed[0] = a
+}
+
+//ruraq:section fexit/bpf_fentry_test2
+func VoidFexit(_ int32, _ uint64, result int32) {
+	Observed[1] = result
+}
+-- k515/k515.go --
+package k515
+
+import (
+	"net"
+
+	"golang.org/x/sys/unix"
+
+	"ruraq.dev"
+)
+
+//ruraq:ksym optional_kernel_flag weak
+var optionalKernelFlag *uint64
+
+var (
+	cookieResults = make(map[uint32]uint64, 16)
+	unixSockMap   [8]*net.UnixConn
+	unixSockHash  = make(map[uint32]*net.UnixConn, 16)
+)
+
+//ruraq:section kprobe/do_sys_openat2
+func KprobeCookieAndIP(p *ruraq.Probe) {
+	cookieResults[0] = p.Cookie() ^ uint64(p.FuncIP()) ^ ruraq.AttachCookie() ^ uint64(ruraq.TracedFuncIP())
+}
+
+//ruraq:section tracepoint/syscalls/sys_enter_openat
+func TracepointCookieAndTaskRegs(tp *ruraq.Tracepoint) {
+	c := tp.Cookie()
+	t := ruraq.CurrentTask()
+	if t != nil {
+		regs := t.Registers()
+		if regs != nil {
+			c ^= regs.Orig_rax
+		}
+	}
+	cookieResults[1] = c
+}
+
+//ruraq:section perf_event
+func PerfEventCookie(pe *ruraq.PerfEvent) {
+	cookieResults[2] = pe.Cookie()
+}
+
+//ruraq:section cgroup/sock_create
+func CgroupNetnsCookie(sk *ruraq.Sock) bool {
+	cookieResults[3] = sk.NetnsCookie()
+	return true
+}
+
+//ruraq:section sockops
+func SockOpsNetnsAndOpt(ops *ruraq.SockOps) bool {
+	var buf [4]byte
+	_ = ops.SockOpt(unix.IPPROTO_TCP, unix.TCP_NODELAY, buf[:])
+	_ = ops.SetSockOpt(unix.IPPROTO_TCP, unix.TCP_NODELAY, buf[:])
+	cookieResults[4] = ops.NetnsCookie()
+	return true
+}
+
+//ruraq:section cgroup/setsockopt
+func SockOptDelegate(opt *ruraq.SockOpt) bool {
+	var buf [4]byte
+	_ = opt.SockOpt(unix.SOL_SOCKET, unix.SO_RCVBUF, buf[:])
+	_ = opt.SetSockOpt(unix.SOL_SOCKET, unix.SO_RCVBUF, buf[:])
+	cookieResults[5] = opt.NetnsCookie()
+	return true
+}
+
+//ruraq:section sk_skb/stream_verdict
+func SKRedirectUnix(sk *ruraq.SKSKB) ruraq.Verdict {
+	if c, ok := unixSockHash[0]; ok {
+		return sk.Redirect(c, false)
+	}
+	if c := unixSockMap[0]; c != nil {
+		return sk.Redirect(c, true)
+	}
+	return ruraq.Pass
+}
+
+//ruraq:section tracepoint/syscalls/sys_enter_getpid
+func TraceCharPrint(_ *ruraq.Tracepoint) {
+	ch := byte('A')
+	println("ch=", string(ch))
+}
+-- structops/ops.go --
+package structops
+
+import "ruraq.dev"
+
+//ruraq:structopstable example_ops
+var OpsA struct{}
+
+//ruraq:section struct_ops/init
+func InitA() int32 { return 0 }
+
+//ruraq:section struct_ops/finish
+func FinishA(val int32) int32 { return val + 1 }
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- filereadexport/export.go --
+package filereadexport
+
+import (
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var (
+	TargetPort uint16 = 0
+	TrailerOff int64  = 0
+	TrailerTag uint64 = 0
+	Transport  atomic.Pointer[net.UDPConn]
+)
+
+func InitTransport(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), TargetPort)
+	sock, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	Transport.Store(sock)
+	return nil
+}
+
+func Export(payload []byte) error {
+	sock := Transport.Load()
+	if sock == nil {
+		return syscall.ENOENT
+	}
+	defer sock.Close()
+	_, err := sock.Write(payload)
+	return err
+}
+
+//ruraq:section lsm.s/bprm_check_security
+func AuditExec(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	var tag [8]byte
+	n, err := bprm.ReadAt(tag[:], TrailerOff)
+	if err == nil && n == 8 && binary.LittleEndian.Uint64(tag[:]) == TrailerTag {
+		_ = Export(tag[:])
+	}
+	return nil
+}
+-- trampoline/trampoline.go --
+package testpkg
+
+import (
+	"unsafe"
+
+	"ruraq.dev"
+)
+
+type localTask struct {
+	_   ruraq.KernelType `btf:"task_struct"`
+	PID int32            `btf:"pid"`
+}
+
+var Sums [4]uint64
+var PIDs [4]int32
+
+//ruraq:section fentry/process_values
+func ObserveVariadic(values ...uint64) {
+	var total uint64
+	for _, v := range values {
+		total += v
+	}
+	Sums[0] = total
+}
+
+//ruraq:section fentry/process_values
+func ObserveFixedAndVariadic(first uint64, rest ...uint64) {
+	var total uint64 = first + uint64(len(rest))
+	for _, v := range rest {
+		total += v
+	}
+	Sums[1] = total
+}
+
+//ruraq:section fentry/wake_task
+func ObserveTask(task *ruraq.Task) {
+	if task != nil {
+		PIDs[0] = (*localTask)(unsafe.Pointer(task)).PID
+	}
+}
+-- metadata/main.go --
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Println(ctx.Err(), os.Args)
+}
+-- metadata/bpf.go --
+package main
+
+import (
+	"encoding/binary"
+	"math/bits"
+	"sync/atomic"
+	"time"
+
+	"ruraq.dev"
+)
+
+var (
+	seen = make(map[uint32]time.Time, 64)
+	//ruraq:map percpu
+	counts [4]uint64
+	gate   atomic.Uint32
+)
+
+func EntryB(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Pass
+	}
+	n := uint32(bits.OnesCount8(pkt[0])) & 3
+	counts[n]++
+	return ruraq.Pass
+}
+
+func EntryA(x *ruraq.XDP) ruraq.Verdict {
+	pkt := x.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Pass
+	}
+	key := binary.BigEndian.Uint32(pkt[:4])
+	if gate.CompareAndSwap(0, 1) {
+		seen[key] = time.Now()
+	}
+	return ruraq.Pass
+}
+-- analyzer/multihook/clean.go --
+package multihook
+
+import "ruraq.dev"
+
+func helper(x uint32) uint32 { return x + 1 }
+
+func HookA(ctx *ruraq.XDP) ruraq.Verdict {
+	if helper(1) == 2 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func HookB(ctx *ruraq.TC) ruraq.Verdict {
+	if helper(2) == 3 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- analyzer/multihook_bad/bad.go --
+package multihook_bad
+
+import (
+	"fmt"
+	"ruraq.dev"
+)
+
+func GoodHook(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Pass
+}
+
+func BadHook(ctx *ruraq.TC) ruraq.Verdict {
+	fmt.Println("nope") // want "fmt.Println requires userspace"
+	return ruraq.Pass
+}
+-- analyzer/exportonly/exportonly.go --
+package exportonly
+
+import "fmt"
+
+//ruraq:export
+func BadExport(x uint32) uint32 {
+	fmt.Println(x) // want "fmt.Println requires userspace"
+	return x
+}
+-- analyzer/plain/plain.go --
+package plain
+
+import "fmt"
+
+func Userspace(x int) {
+	fmt.Println(x)
+}
+-- freplace/base.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:export packet_verdict
+func PacketVerdict(mode int32) int32 {
+	return mode
+}
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	if PacketVerdict(1) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- freplace/ext.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section freplace/packet_verdict
+func ReplaceVerdict(mode int32) int32 {
+	return int32(ruraq.Pass)
+}
+-- freplace/base_2.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:export
+func EvaluatePayload(mode int32) int32 {
+	return mode
+}
+
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	if EvaluatePayload(1) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- freplace/ext_2.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section freplace/EvaluatePayload
+func ReplacePayload(mode int32) int32 {
+	return int32(ruraq.Pass)
+}
+-- filereader/binaryinspect/elf.go --
+package binaryinspect
+
+import "io"
+
+func IsELF(r io.ReaderAt) (bool, error) {
+	var magic [4]byte
+	if _, err := r.ReadAt(magic[:], 0); err != nil {
+		return false, err
+	}
+	return magic == [4]byte{0x7f, 'E', 'L', 'F'}, nil
+}
+-- filereader/main.go --
+package policy
+
+import (
+	"syscall"
+
+	"example.com/testpkg/binaryinspect"
+	"ruraq.dev"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	ok, err := binaryinspect.IsELF(bprm)
+	if err != nil || !ok {
+		return syscall.EACCES
+	}
+	return nil
+}
+-- filereader/main_2.go --
+package policy
+
+import (
+	"io"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckAliasPhi(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	r1 := bprm
+	var r io.ReaderAt
+	if previous == 0 {
+		r = r1
+	} else {
+		r = bprm
+	}
+	var buf [8]byte
+	n, err := r.ReadAt(buf[:], 0)
+	if err != nil && err != io.EOF {
+		return nil
+	}
+	if n == 0 {
+		return nil
+	}
+	return nil
+}
+-- filereader/main_3.go --
+package ordinary
+
+import (
+	"io"
+
+	"ruraq.dev"
+)
+
+type memReader uint32
+
+func (m memReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= 4 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = byte(m >> (uint(off) * 8))
+	if len(p) > 1 {
+		return 1, io.EOF
+	}
+	return 1, nil
+}
+
+func readFirst(r io.ReaderAt) byte {
+	var out [1]byte
+	_, _ = r.ReadAt(out[:], 0)
+	return out[0]
+}
+
+func Filter(ctx *ruraq.XDP) ruraq.Verdict {
+	m := memReader(0x04030201)
+	if readFirst(m) == 1 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+-- sharedmaps/kernel/entry.go --
+package kernel
+
+import (
+	"example.com/testpkg/policy"
+	"os"
+
+	"ruraq.dev"
+)
+
+var Shared = make(map[uint32]uint32, 8)
+
+func ImportedEntry(ctx *ruraq.Tracepoint) {
+	if policy.Allowed(uint32(os.Getpid())) {
+		return
+	}
+}
+
+func FirstMapEntry(ctx *ruraq.Tracepoint) {
+	Shared[1] = 11
+}
+
+func SecondEntry(ctx *ruraq.Tracepoint) {
+	Shared[2] = 22
+}
+-- sharedmaps/policy/policy.go --
+package policy
+
+const threshold uint32 = 42
+
+func Allowed(pid uint32) bool {
+	return pid >= threshold
+}
+-- filereader/kernel_main.go --
+package policy
+
+import (
+	"syscall"
+
+	"example.com/testpkg/binaryinspect"
+	"ruraq.dev"
+)
+
+var Observed [4]uint64
+
+//ruraq:section lsm.s/bprm_check_security
+func CheckExec(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	ok, err := binaryinspect.IsELF(bprm)
+	if err != nil || !ok {
+		return syscall.EACCES
+	}
+	Observed[0] = 1
+	return nil
+}

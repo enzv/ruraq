@@ -2,15 +2,46 @@
 // Copyright Authors of Ruraq
 
 package fixtures
-
 import (
 	"encoding/binary"
+	"ruraq.dev"
 	"net"
 	"net/netip"
-
 	"golang.org/x/sys/unix"
-	"ruraq.dev"
 )
+
+func XDPFilterMarker(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 18 {
+		return ruraq.Drop
+	}
+	marker := binary.LittleEndian.Uint32(pkt[14:18])
+	if marker == 0x12345678 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func returnPacketView(pkt []byte) []byte { return pkt }
+
+func PacketSliceReturnRejected(p *ruraq.XDP) ruraq.Verdict {
+	_ = returnPacketView(p.Bytes())
+	return ruraq.Pass
+}
+
+func XDPAdjustHeadTail(ctx *ruraq.XDP) ruraq.Verdict {
+	if err := ctx.AdjustHead(4); err != nil {
+		return ruraq.Drop
+	}
+	if err := ctx.AdjustTail(-4); err != nil {
+		return ruraq.Drop
+	}
+	pkt := ctx.Bytes()
+	if len(pkt) >= 4 && binary.LittleEndian.Uint32(pkt[:4]) != 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
 
 func SocketTrim(ctx *ruraq.SocketFilter) int {
 	return len(ctx.Bytes()) / 2
@@ -309,5 +340,50 @@ func CgroupBindBypass(s *ruraq.SockAddr) ruraq.Verdict {
 //ruraq:section cgroup/connect4
 func CgroupConnectBypassRejected(s *ruraq.SockAddr) ruraq.Verdict {
 	s.BypassCap()
+	return ruraq.Pass
+}
+
+//ruraq:section lwt_in
+func LWTIPv4Verdict(ctx *ruraq.LWT) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 1 {
+		return ruraq.Drop
+	}
+	return ipv4Route(uint32(pkt[0]), uint32(len(pkt)))
+}
+
+//ruraq:section lwt_out
+func LWTIPv4Out(ctx *ruraq.LWT) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 1 {
+		return ruraq.Drop
+	}
+	return ipv4Route(uint32(pkt[0]), uint32(len(pkt)))
+}
+
+//ruraq:section lwt_xmit
+func LWTIPv4Xmit(ctx *ruraq.LWT) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 1 {
+		return ruraq.Drop
+	}
+	return ipv4Route(uint32(pkt[0]), uint32(len(pkt)))
+}
+
+func ipv4Route(first, length uint32) ruraq.Verdict {
+	// A 20-byte IPv4 header and an 8-byte UDP header precede the payload.
+	if first>>4 != 4 || length != 32 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+//ruraq:section lwt_seg6local
+func LWTIPv6SegmentVerdict(ctx *ruraq.LWT) ruraq.Verdict {
+	// The input has a 40-byte IPv6 header, a 40-byte SRH and UDP.
+	pkt := ctx.Bytes()
+	if len(pkt) < 1 || pkt[0]>>4 != 6 || len(pkt) != 92 {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }

@@ -2,9 +2,10 @@
 // Copyright Authors of Ruraq
 
 package fixtures
-
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"ruraq.dev"
+)
 
 var ChannelRoundTripQueue = make(chan uint32, 2)
 var ChannelFullQueue = make(chan uint32, 2)

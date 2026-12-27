@@ -2,9 +2,12 @@
 // Copyright Authors of Ruraq
 
 package fixtures
-
-import "encoding/binary"
-import "ruraq.dev"
+import (
+	"encoding/binary"
+	"ruraq.dev"
+	"iter"
+	"os"
+)
 
 func FallthroughSwitch(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
@@ -646,4 +649,670 @@ func RangeIntegerDynamic(ctx *ruraq.XDP) ruraq.Verdict {
 	packetResult := uint32(total)
 	binary.LittleEndian.PutUint32(pkt[0:4], packetResult)
 	return ruraq.Pass
+}
+
+func rangeValues(yield func(uint32) bool) {
+	for value := uint32(1); value <= 3; value++ {
+		if !yield(value) {
+			return
+		}
+	}
+}
+
+func rangeIndexed(yield func(uint32, uint32) bool) {
+	for index, value := range [3]uint32{1, 2, 3} {
+		if !yield(uint32(index), value) {
+			return
+		}
+	}
+}
+
+func rangeValuesIgnoringFalse(yield func(uint32) bool) {
+	for value := uint32(1); value <= 3; value++ {
+		yield(value)
+	}
+}
+
+func rangeValuesPanicking(yield func(uint32) bool) {
+	if !yield(1) {
+		return
+	}
+	panic("iterator panic")
+}
+
+func RangeFuncSum(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	var sum uint32
+	for value := range rangeValues {
+		sum += value
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func RangeFuncTwoValues(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	var weighted uint32
+	for index, value := range iter.Seq2[uint32, uint32](rangeIndexed) {
+		weighted += index * value
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], weighted)
+	return ruraq.Pass
+}
+
+func RangeFuncSeq(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+	var sum uint32
+	for value := range iter.Seq[uint32](rangeValues) {
+		sum += value
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func RangeFuncContinue(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	var sum uint32
+	for value := range rangeValues {
+		if value == 2 {
+			continue
+		}
+		sum += value
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func RangeFuncBreak(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	var sum uint32
+	for value := range rangeValues {
+		sum += value
+		if value == 2 {
+			break
+		}
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func RangeFuncLabeledExit(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	var sum uint32
+outer:
+	for value := range rangeValues {
+		if value == 2 {
+			break outer
+		}
+		sum += value
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func RangeFuncReturn(ctx *ruraq.XDP) ruraq.Verdict {
+	for value := range rangeValues {
+		if value == 2 {
+			return ruraq.Drop
+		}
+	}
+	return ruraq.Pass
+}
+
+func RangeFuncIgnoringFalseRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	var sum uint32
+	for value := range rangeValuesIgnoringFalse {
+		sum += value
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func RangeFuncIteratorPanicRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	for value := range rangeValuesPanicking {
+		_ = value
+	}
+	return ruraq.Pass
+}
+
+func rangeValuesUnbounded(yield func(uint32) bool) {
+	for value := uint32(0); ; value++ {
+		if !yield(value) {
+			return
+		}
+	}
+}
+
+func recursiveRangeHelper() {
+	recursiveRangeHelper()
+}
+
+func recursiveRangeValues(yield func(uint32) bool) {
+	recursiveRangeHelper()
+	if !yield(1) {
+		return
+	}
+}
+
+func selectRangeValues(seq iter.Seq[uint32]) iter.Seq[uint32] {
+	return seq
+}
+
+func RangeFuncUnboundedRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	for value := range rangeValuesUnbounded {
+		_ = value
+	}
+	return ruraq.Pass
+}
+
+func RangeFuncRecursiveRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	for value := range recursiveRangeValues {
+		_ = value
+	}
+	return ruraq.Pass
+}
+
+func RangeFuncDynamicRejected(ctx *ruraq.XDP) ruraq.Verdict {
+	for value := range selectRangeValues(iter.Seq[uint32](rangeValues)) {
+		_ = value
+	}
+	return ruraq.Pass
+}
+
+func IterPullRejected(_ *ruraq.XDP) ruraq.Verdict {
+	_, _ = iter.Pull[uint32](nil)
+	return ruraq.Pass
+}
+
+func IterNumSum50K(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	var sum uint64
+	for i := 0; i < 50_000; i++ {
+		sum += uint64(i)
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], sum)
+	return ruraq.Pass
+}
+
+func IterNumBreakDefer(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	limit := binary.LittleEndian.Uint32(pkt[0:4])
+	if limit > 100_000 {
+		return ruraq.Drop
+	}
+	defer binary.LittleEndian.PutUint32(pkt[8:12], 0xdeadbeef)
+	var sum uint32
+	for i := uint32(0); i < limit; i++ {
+		if i == 10_000 {
+			break
+		}
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+
+func HybridClassicSmall(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	var sum uint64
+	for i := 0; i < 32; i++ {
+		sum += uint64(i)
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], sum)
+	return ruraq.Pass
+}
+
+func HybridLargeIterNum(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	var sum uint64
+	for i := 0; i < 50_000; i++ {
+		sum += uint64(i)
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], sum)
+	return ruraq.Pass
+}
+
+func HybridDynamicBreakDefer(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	limit := binary.LittleEndian.Uint32(pkt[0:4])
+	if limit > 100_000 {
+		return ruraq.Drop
+	}
+	defer binary.LittleEndian.PutUint32(pkt[8:12], 0xcafebabe)
+	var sum uint32
+	for i := uint32(0); i < limit; i++ {
+		if i == 8_000 {
+			break
+		}
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+
+func IterNumLargeConstantLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	var sum uint64
+	for i := 0; i < 50_000; i++ {
+		sum += uint64(i)
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], sum)
+	return ruraq.Pass
+}
+
+func IterNumDynamicBoundedLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	n := binary.LittleEndian.Uint32(pkt[0:4])
+	if n > 100_000 {
+		return ruraq.Drop
+	}
+	var sum uint32
+	for i := uint32(0); i < n; i++ {
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+
+func IterNumSmallConstantLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+	var sum uint32
+	for i := 0; i < 16; i++ {
+		sum += uint32(i)
+	}
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+func IterNumBreakDeferLoop(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 12 {
+		return ruraq.Drop
+	}
+	limit := binary.LittleEndian.Uint32(pkt[0:4])
+	if limit > 100_000 {
+		return ruraq.Drop
+	}
+	defer binary.LittleEndian.PutUint32(pkt[8:12], 0xdeadbeef)
+	var sum uint32
+	for i := uint32(0); i < limit; i++ {
+		if i == 10_000 {
+			break
+		}
+		sum += i
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], sum)
+	return ruraq.Pass
+}
+
+func factorialRecursive(n uint32) uint32 {
+	if n == 0 {
+		return 1
+	}
+	return n * factorialRecursive(n-1)
+}
+
+func FactorialConstants(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+
+	var value uint32
+	switch binary.LittleEndian.Uint32(pkt[0:4]) {
+	case 0:
+		value = factorialRecursive(0)
+	case 1:
+		value = factorialRecursive(1)
+	case 2:
+		value = factorialRecursive(2)
+	case 3:
+		value = factorialRecursive(3)
+	case 4:
+		value = factorialRecursive(4)
+	case 5:
+		value = factorialRecursive(5)
+	case 6:
+		value = factorialRecursive(6)
+	case 7:
+		value = factorialRecursive(7)
+	case 8:
+		value = factorialRecursive(8)
+	case 9:
+		value = factorialRecursive(9)
+	case 10:
+		value = factorialRecursive(10)
+	case 11:
+		value = factorialRecursive(11)
+	case 12:
+		value = factorialRecursive(12)
+	default:
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], value)
+	return ruraq.Pass
+}
+
+func evenRecursive(n uint32) uint32 {
+	if n == 0 {
+		return 1
+	}
+	return oddRecursive(n - 1)
+}
+
+func oddRecursive(n uint32) uint32 {
+	if n == 0 {
+		return 0
+	}
+	return evenRecursive(n - 1)
+}
+
+func MutualRecursionConstants(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], evenRecursive(8))
+	return ruraq.Pass
+}
+
+func FactorialBoundedInput(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+
+	n := binary.LittleEndian.Uint32(pkt[0:4])
+	if n > 15 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], factorialRecursive(n))
+	return ruraq.Pass
+}
+
+func FactorialBeyondSpecializationLimit(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+
+	n := binary.LittleEndian.Uint32(pkt[0:4])
+	if n > 16 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], factorialRecursive(n))
+	return ruraq.Pass
+}
+
+func FactorialBeyondDepthBudget(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+
+	n := binary.LittleEndian.Uint32(pkt[0:4])
+	if n != 65 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], factorialRecursive(n))
+	return ruraq.Pass
+}
+
+func MutualRecursionBoundedInput(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+
+	n := binary.LittleEndian.Uint32(pkt[0:4])
+	if n > 8 {
+		return ruraq.Drop
+	}
+	binary.LittleEndian.PutUint32(pkt[4:8], evenRecursive(n))
+	return ruraq.Pass
+}
+
+func UnboundedRecursiveInput(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], factorialRecursive(binary.LittleEndian.Uint32(pkt[0:4])))
+	return ruraq.Pass
+}
+
+func UnboundedMutualRecursiveInput(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 4 {
+		return ruraq.Drop
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], evenRecursive(binary.LittleEndian.Uint32(pkt[0:4])))
+	return ruraq.Pass
+}
+
+func divergingRecursive(n uint32) uint32 {
+	return divergingRecursive(n)
+}
+
+func NonTerminatingConstantRecursion(ctx *ruraq.XDP) ruraq.Verdict {
+	return ruraq.Verdict(divergingRecursive(0))
+}
+
+func recursive(value uint32) uint32 {
+	return recursive(value)
+}
+
+func RecursiveCall(ctx *ruraq.Tracepoint) {
+	_ = int32(recursive(uint32(os.Getpid())))
+}
+
+func LoopPlanStatic() {
+	for index := uint32(0); index < 32; index++ {
+	}
+}
+
+func LoopPlanDynamic(limit uint32) {
+	for index := uint32(0); index < limit; index++ {
+	}
+}
+
+func LoopPlanMutated() {
+	limit := uint32(8)
+	for index := uint32(0); index < limit; index++ {
+		limit--
+	}
+}
+
+func LoopPlanAscendingStep() {
+	for index := uint32(1); index < 10; index += 3 {
+	}
+}
+
+func LoopPlanDescendingStep() {
+	for index := int32(10); index > 0; index -= 3 {
+	}
+}
+
+func LoopPlanDescendingInclusive() {
+	for index := int32(10); index >= 2; index -= 2 {
+	}
+}
+
+func LoopPlanReversedCondition() {
+	for index := int32(5); 0 < index; index-- {
+	}
+}
+
+func LoopPlanExactUnequalStride() {
+	for index := uint32(0); index != 12; index += 3 {
+	}
+}
+
+func LoopPlanUnreachableUnequalStride() {
+	for index := uint32(0); index != 10; index += 4 {
+	}
+}
+
+func LoopPlanAscendingWrap() {
+	for index := uint8(254); index <= 255; index++ {
+	}
+}
+
+func LoopPlanDynamicDescending(limit uint32) {
+	for index := uint32(15); index > limit; index-- {
+	}
+}
+
+func LoopPlanDynamicNonUnit(limit uint32) {
+	for index := uint32(0); index < limit; index += 2 {
+	}
+}
+
+func LoopPlanDynamicInclusive(limit uint32) {
+	for index := uint32(0); index <= limit; index++ {
+	}
+}
+
+func LoopPlanDynamicStringLength(value string) {
+	for index := 0; index < len(value); index++ {
+	}
+}
+
+func LoopPlanAscendingStatic() {
+	index := uint8(1)
+	for {
+		if index >= uint8(6) {
+			break
+		}
+		index++
+	}
+}
+
+func LoopPlanDescendingStatic() {
+	index := int8(7)
+	for {
+		if index <= int8(2) {
+			break
+		}
+		index--
+	}
+}
+
+func LoopPlanAscendingDynamic(limit uint32) {
+	index := uint32(0)
+	for {
+		if index >= limit {
+			break
+		}
+		index++
+	}
+}
+
+func LoopPlanDynamicStride(limit uint32) {
+	index := uint32(0)
+	for {
+		if index >= limit {
+			break
+		}
+		index += 2
+	}
+}
+
+func LoopPlanMutatedBound(limit uint32) {
+	index := uint32(0)
+	for {
+		if index >= limit {
+			break
+		}
+		limit++
+		index++
+	}
+}
+
+func LoopPlanSkippedProgress(limit uint32) {
+	index := uint32(0)
+	for {
+		if index >= limit {
+			break
+		}
+		if index == 1 {
+			continue
+		}
+		index++
+	}
+}
+
+func LoopPlanWrongDirection() {
+	index := uint32(0)
+	for {
+		if index <= 5 {
+			break
+		}
+		index++
+	}
+}
+
+func LoopPlanInclusiveWrap() {
+	index := uint8(254)
+	for {
+		if index > uint8(255) {
+			break
+		}
+		index++
+	}
 }

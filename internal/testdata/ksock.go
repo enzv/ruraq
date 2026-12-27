@@ -5,65 +5,43 @@ package fixtures
 
 import (
 	"encoding/binary"
-	"errors"
-	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync/atomic"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"ruraq.dev"
 )
 
+// KsockPorts holds load-time UDP target ports in a single shared .rodata
+// variable so every entry in ksock.go shares an identical .rodata layout.
+type KsockPorts struct {
+	UDP4   uint16
+	Empty  uint16
+	LSM1   uint16
+	LSM2   uint16
+	Pin    uint16
+	Global uint16
+	Defer  uint16
+	Swap   uint16
+}
+
 var (
-	KsockWrSock   atomic.Pointer[net.UDPConn]
-	KsockFailSock atomic.Pointer[net.UDPConn]
-	KsockEmptyPort         uint16 = 0
-	KsockUDP4Port          uint16 = 0
-	KsockUDP4Sock     atomic.Pointer[net.UDPConn]
-	KsockUDP6Port          uint16 = 0
-	KsockUDP6Sock     atomic.Pointer[net.UDPConn]
-	KptrSwapPort           uint16 = 0
-	KptrSwapSock      atomic.Pointer[net.UDPConn]
+	KsockCfg       = KsockPorts{LSM1: 9000, LSM2: 9001}
+	KsockUDP4Sock  atomic.Pointer[net.UDPConn]
+	KptrSwapSock   atomic.Pointer[net.UDPConn]
+	KsockLSMSock   atomic.Pointer[net.UDPConn]
+	KsockPinSock   atomic.Pointer[net.UDPConn]
+	KptrGlobalSock atomic.Pointer[net.UDPConn]
+	KptrDeferSock  atomic.Pointer[net.UDPConn]
 )
 
-func SendViaWriter(_ *ruraq.Syscall) error {
-	s := KsockWrSock.Load()
-	if s == nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	var w io.Writer = s
-	if _, err := io.WriteString(w, "ready"); err != nil {
-		return syscall.EIO
-	}
-	var buf [8]byte
-	if _, err := w.Write(buf[:]); err != nil {
-		return syscall.EIO
-	}
-	return nil
-}
-
-func KsockInvalidAddr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err == nil {
-		s.Close()
-		return syscall.EIO
-	}
-	if !errors.Is(err, syscall.EINVAL) {
-		return syscall.EIO
-	}
-	s2 := KsockFailSock.Load()
-	if s2 != nil {
-		s2.Close()
-		return syscall.EIO
-	}
-	return nil
-}
-
 func KsockSendEmpty(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockEmptyPort)
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.Empty)
 	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
 	if err != nil {
 		return syscall.EIO
@@ -90,7 +68,7 @@ func ksockUDP4Export(payload []byte) error {
 }
 
 func RunUDP4(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockUDP4Port)
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.UDP4)
 	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
 	if err != nil {
 		return syscall.EIO
@@ -104,27 +82,8 @@ func RunUDP4(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func RunUDP6(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), KsockUDP6Port)
-	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return syscall.EIO
-	}
-	defer s.Close()
-	var payload [4]byte
-	payload[0] = 0xde
-	payload[1] = 0xad
-	payload[2] = 0xbe
-	payload[3] = 0xef
-	n, err := s.Write(payload[:])
-	if err != nil || n != 4 {
-		return syscall.EIO
-	}
-	return nil
-}
-
 func SwapLifecycle(_ *ruraq.Syscall) error {
-	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KptrSwapPort)
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.Swap)
 	s1, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
 	if err != nil {
 		return syscall.EIO
@@ -148,5 +107,146 @@ func SwapLifecycle(_ *ruraq.Syscall) error {
 		return syscall.EIO
 	}
 	old3.Close()
+	return nil
+}
+
+func ksockLSMExport(payload []byte) error {
+	socket := KsockLSMSock.Load()
+	if socket == nil {
+		return syscall.ENOENT
+	}
+	defer socket.Close()
+	_, err := socket.Write(payload)
+	return err
+}
+
+func KsockLSMInit1(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.LSM1)
+	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KsockLSMSock.Store(socket)
+	return nil
+}
+
+func KsockLSMInit2(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.LSM2)
+	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KsockLSMSock.Store(socket)
+	return nil
+}
+
+func KsockLSMDisable(_ *ruraq.Syscall) error {
+	KsockLSMSock.Store(nil)
+	return nil
+}
+
+//ruraq:section lsm.s/socket_bind
+func KsockLSMAuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous int32) error {
+	var payload [20]byte
+	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
+	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
+	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
+	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
+	_ = ksockLSMExport(payload[:])
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+
+func ksockPinExport(payload []byte) error {
+	socket := KsockPinSock.Load()
+	if socket == nil {
+		return syscall.ENOENT
+	}
+	defer socket.Close()
+	_, err := socket.Write(payload)
+	return err
+}
+
+func KsockPinInit(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.Pin)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KsockPinSock.Store(s)
+	return nil
+}
+
+//ruraq:section lsm.s/socket_bind
+func KsockPinAuditBind(ctx *ruraq.Socket, _ *unix.RawSockaddr, _ int32, previous int32) error {
+	var payload [20]byte
+	binary.BigEndian.PutUint64(payload[0:8], uint64(time.Since(time.Now())))
+	binary.BigEndian.PutUint32(payload[8:12], uint32(os.Getpid()))
+	binary.BigEndian.PutUint32(payload[12:16], uint32(os.Getuid()))
+	binary.BigEndian.PutUint32(payload[16:20], uint32(previous))
+	_ = ksockPinExport(payload[:])
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+
+func KptrGlobalCheckEmpty(_ *ruraq.Syscall) error {
+	s := KptrGlobalSock.Load()
+	if s != nil {
+		s.Close()
+		return syscall.EIO
+	}
+	return nil
+}
+
+func KptrGlobalInitAndVerify(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.Global)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KptrGlobalSock.Store(s)
+	a := KptrGlobalSock.Load()
+	if a == nil {
+		return syscall.EIO
+	}
+	defer a.Close()
+	return nil
+}
+
+func KptrGlobalClearSlot(_ *ruraq.Syscall) error {
+	KptrGlobalSock.Store(nil)
+	return nil
+}
+
+func KptrDeferSetup(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.Defer)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KptrDeferSock.Store(s)
+	return nil
+}
+
+func KptrDeferEarlyReturnAndLIFO(_ *ruraq.Syscall) error {
+	s1 := KptrDeferSock.Load()
+	if s1 == nil {
+		return syscall.EIO
+	}
+	defer s1.Close()
+	s2 := KptrDeferSock.Load()
+	if s2 == nil {
+		return syscall.EIO
+	}
+	defer s2.Close()
+	var buf [4]byte
+	buf[0] = 0xab
+	if _, err := s2.Write(buf[:]); err != nil {
+		return syscall.EIO
+	}
 	return nil
 }

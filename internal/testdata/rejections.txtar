@@ -1,0 +1,440 @@
+Compiler and directive rejection fixtures.
+
+-- contract/tcx_rejects_invalid_verdict_tx.go --
+package testpkg
+import "ruraq.dev"
+//ruraq:section tcx/ingress
+func BadTCX(tc *ruraq.TC) ruraq.Verdict { return ruraq.Tx }
+-- contract/netkit_rejects_invalid_verdict_aborted.go --
+package testpkg
+import "ruraq.dev"
+//ruraq:section netkit/primary
+func BadNetkit(tc *ruraq.TC) ruraq.Verdict { return ruraq.Aborted }
+-- contract/cgroup_ingress_rejects_raw_int32.go --
+package testpkg
+import "ruraq.dev"
+func BadIngress(c *ruraq.CgroupSKB) int32 { return 2 }
+-- contract/cgroup_egress_rejects_next.go --
+package testpkg
+import "ruraq.dev"
+//ruraq:section cgroup_skb/egress
+func BadEgress(c *ruraq.CgroupSKB) ruraq.Verdict { return ruraq.Next }
+-- contract/socket_filter_rejects_negative_return.go --
+package testpkg
+import "ruraq.dev"
+func BadSockFilt(ctx *ruraq.SocketFilter) int { return -1 }
+-- filereader/non_sleepable_lsm.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/wrong_lsm_hook.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/file_open
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/allocate_binary_parameters.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var fake ruraq.BinaryParameters
+	var buf [4]byte
+	_, _ = fake.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/escape_reader_to_global.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"io"
+	"syscall"
+)
+
+var leaked io.ReaderAt
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	leaked = bprm
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/ambiguous_reader_interface_param.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"io"
+	"syscall"
+)
+
+type dummy struct{}
+
+func (d *dummy) ReadAt(p []byte, off int64) (int, error) { return 0, io.EOF }
+func inspect(r io.ReaderAt) int32 {
+	var buf [4]byte
+	_, _ = r.ReadAt(buf[:], 0)
+	return 0
+}
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var d dummy
+	_ = inspect(bprm) + inspect(&d)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/non_gpl_license.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/missing_from_file_btf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/wrong_dynptr_size_btf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/missing_discard_btf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	var buf [4]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- filereader/unbounded_destination_slice.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"syscall"
+)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	var buf [600]byte
+	_, _ = bprm.ReadAt(buf[:], 0)
+	return nil
+}
+-- filereader/escape_reader_to_ringbuf.go --
+package bad
+
+import (
+	"ruraq.dev"
+	"io"
+	"syscall"
+)
+
+type ev struct {
+	r io.ReaderAt
+}
+
+var events chan<- ev = make(chan ev, 32768)
+
+//ruraq:section lsm.s/bprm_check_security
+func Bad(bprm *ruraq.BinaryParameters, previous int32) error {
+	e := ev{r: bprm}
+	select {case events<-e:default:}
+	if previous != 0 {
+		return syscall.Errno(-previous)
+	}
+	return nil
+}
+-- kernel515/task_regs_xdp.go --
+package testpkg
+
+import "ruraq.dev"
+
+func TaskRegsInXDP(_ *ruraq.XDP) ruraq.Verdict {
+	t := ruraq.CurrentTask()
+	if t != nil {
+		_ = t.Registers()
+	}
+	return ruraq.Pass
+}
+-- kernel515/sockopt_empty.go --
+package testpkg
+
+import (
+	"golang.org/x/sys/unix"
+
+	"ruraq.dev"
+)
+
+//ruraq:section sockops
+func SockOptEmpty(ops *ruraq.SockOps) bool {
+	var buf [4]byte
+	_ = ops.SockOpt(unix.IPPROTO_TCP, unix.TCP_NODELAY, buf[:0])
+	return true
+}
+-- kernel515/char_print_too_many.go --
+package testpkg
+
+import "ruraq.dev"
+
+//ruraq:section tracepoint/syscalls/sys_enter_getpid
+func CharPrintTooMany(_ *ruraq.Tracepoint) {
+	a, b, c, d := byte('a'), byte('b'), byte('c'), byte('d')
+	println(string(a), string(b), string(c), string(d))
+}
+-- kfunc/uncontracted_symbol.go --
+package p
+import "ruraq.dev"
+//ruraq:kfunc bpf_unknown_symbol
+func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- kfunc/non_canonical_package.go --
+package p
+import (
+	"net"
+
+	"ruraq.dev"
+)
+//ruraq:kfunc bpf_ksock_release
+func bad(s *net.UDPConn) { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- kfunc/noncanonical_stub_body.go --
+package p
+import (
+	"net"
+
+	"ruraq.dev"
+)
+//ruraq:kfunc bpf_ksock_release
+func bad(s *net.UDPConn) {}
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- kfunc/wildcard_symbol.go --
+package p
+import "ruraq.dev"
+//ruraq:kfunc bpf_ksock_*
+func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- kfunc/missing_arg.go --
+package p
+import "ruraq.dev"
+//ruraq:kfunc
+func bad() { panic("ruraq: bad is an eBPF compiler intrinsic") }
+func Entry(ctx *ruraq.XDP) ruraq.Verdict { return ruraq.Pass }
+-- kptr/forbidden_lsm_socket_sendmsg.go --
+package p
+
+import (
+	"net"
+	"sync/atomic"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var Transport atomic.Pointer[net.UDPConn]
+
+//ruraq:section lsm.s/socket_sendmsg
+func Bad(_ *ruraq.Socket, _ uint64, _ int32, prev int32) error {
+	s := Transport.Load()
+	if s == nil {
+		return syscall.Errno(-prev)
+	}
+	defer s.Close()
+	var b [4]byte
+	_, _ = s.Write(b[:])
+	return syscall.Errno(-prev)
+}
+-- kptr/non_sleepable_xdp_write_rejected.go --
+package p
+import (
+	"net"
+	"sync/atomic"
+
+	"ruraq.dev"
+)
+var Transport atomic.Pointer[net.UDPConn]
+func Ingress(ctx *ruraq.XDP) ruraq.Verdict {
+	s := Transport.Load()
+	if s == nil { return ruraq.Pass }
+	defer s.Close()
+	var b [4]byte
+	_, _ = s.Write(b[:])
+	return ruraq.Pass
+}
+-- kptr/manual_release_plus_defer_rejected.go --
+package p
+
+import (
+	"net"
+	"sync/atomic"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var Transport atomic.Pointer[net.UDPConn]
+
+func Bad(_ *ruraq.Syscall) error {
+	s := Transport.Load()
+	if s == nil {
+		return syscall.EIO
+	}
+	defer s.Close()
+	s.Close()
+	return nil
+}
+-- kptr/defer_after_transfer_rejected.go --
+package p
+
+import (
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+var Transport atomic.Pointer[net.UDPConn]
+
+func Bad(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 9000)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	defer s.Close()
+	Transport.Store(s)
+	return nil
+}
+-- kptr/discarded_swap_old_reference_rejected.go --
+package p
+import (
+	"net"
+	"sync/atomic"
+
+	"ruraq.dev"
+)
+var Transport atomic.Pointer[net.UDPConn]
+func Bad(_ *ruraq.Syscall) error {
+	_ = Transport.Swap(nil)
+	return nil
+}
+-- kptr/unsupported_acquire_on_local_dynamic_object_kptr.go --
+package p
+import (
+	"sync/atomic"
+
+	"ruraq.dev"
+)
+type Node struct { Val uint32 }
+var Slot atomic.Pointer[Node]
+func Bad(_ *ruraq.Syscall) error {
+	_ = Slot.Load()
+	return nil
+}
+-- kptr/unsupported_dynamic_error_type_rejected.go --
+package p
+
+import (
+	"errors"
+	"ruraq.dev"
+	"syscall"
+)
+
+var CustomErr = errors.New("custom")
+
+func Bad(_ *ruraq.Syscall) error {
+	CustomErr = syscall.ENOENT
+	if errors.Is(syscall.ENOENT, CustomErr) {
+		return syscall.EIO
+	}
+	return nil
+}
+-- trampoline/bad.go --
+package testpkg
+//ruraq:section fentry/mixed_values
+func BadHetero(values ...uint64) {}

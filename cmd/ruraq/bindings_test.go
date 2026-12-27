@@ -152,14 +152,14 @@ func TestEBPFGoBindingsConformanceGate(t *testing.T) {
 		entry   string
 		section string
 	}{
-		{name: "xdp", sources: []string{"../../internal/testdata/xdp.go"}, entry: "XDPFilterMarker"},
+		{name: "xdp", sources: []string{"../../internal/testdata/network.go"}, entry: "XDPFilterMarker"},
 		{name: "tc", sources: []string{"../../internal/testdata/calls.go", "../../internal/testdata/structs.go"}, entry: "TCTailCaller"},
-		{name: "tracepoint", sources: []string{"../../internal/testdata/tracepoint.go"}, entry: "TracepointRingbufEvent"},
-		{name: "raw_tracepoint", sources: []string{"../../internal/testdata/tracepoint_process.go"}, entry: "TracepointSyscallNumber"},
+		{name: "tracepoint", sources: []string{"../../internal/testdata/tracing.go"}, entry: "TracepointRingbufEvent"},
+		{name: "raw_tracepoint", sources: []string{"../../internal/testdata/tracing.go"}, entry: "TracepointSyscallNumber"},
 		{name: "syscall_kfunc", sources: []string{"../../internal/testdata/objects.go"}, entry: "TaskAcquireRelease"},
 		{name: "syscall_arena", sources: []string{"../../internal/testdata/objects.go"}, entry: "ArenaAllocateRelease"},
-		{name: "core", sources: []string{"../../internal/testdata/core_task_portability.go"}, entry: "CoreTaskPortability"},
-		{name: "maps_ringbuf", sources: []string{"../../internal/testdata/bpf_maps.go"}, entry: "EmitEvent"},
+		{name: "core", sources: []string{"../../internal/testdata/objects.go"}, entry: "CoreTaskPortability"},
+		{name: "maps_ringbuf", sources: []string{"../../internal/testdata/maps.go"}, entry: "EmitEvent"},
 	}
 
 	c := newCompiler()

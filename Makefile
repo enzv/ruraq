@@ -212,7 +212,7 @@ kernel:
 	$(GO) generate ./examples/...; \
 	$(GO) tool ruraq build -elf-only -entry CoreTaskPortability \
 		-o "$$output/core.o" \
-		./internal/testdata/core_task_portability.go; \
+		./internal/testdata/objects.go; \
 	bins="$$output/testbins"; \
 	cache="$$output/elf-cache"; \
 	rm -rf "$$bins"; \

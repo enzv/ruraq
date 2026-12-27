@@ -26,7 +26,7 @@ import (
 func TestRunBuildWritesCiliumObject(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "hello.o")
 	var stdout, stderr bytes.Buffer
-	err := run([]string{"build", "-elf-only", "-entry=TracepointRingbufEvent", "-o=" + output, "../../internal/testdata/tracepoint.go"}, &stdout, &stderr)
+	err := run([]string{"build", "-elf-only", "-entry=TracepointRingbufEvent", "-o=" + output, "../../internal/testdata/tracing.go"}, &stdout, &stderr)
 	if err != nil {
 		t.Fatalf("run: %v\nstderr: %s", err, stderr.String())
 	}
@@ -63,7 +63,7 @@ func TestBuildInspectVerifyAndExplain(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	buildArgs := []string{
 		"build", "-elf-only", "-entry=XDPFilterMarker", "-o=" + objectPath,
-		"../../internal/testdata/xdp.go",
+		"../../internal/testdata/network.go",
 	}
 	if err := run(buildArgs, &stdout, &stderr); err != nil {
 		t.Fatalf("build object: %v\nstderr: %s", err, stderr.String())
@@ -182,7 +182,7 @@ func TestRunBuildInfersProgramTypes(t *testing.T) {
 		kind    ebpf.ProgramType
 		section string
 	}{
-		{name: "xdp", sources: []string{"../../internal/testdata/xdp.go"}, entry: "XDPFilterMarker", kind: ebpf.XDP, section: "xdp"},
+		{name: "xdp", sources: []string{"../../internal/testdata/network.go"}, entry: "XDPFilterMarker", kind: ebpf.XDP, section: "xdp"},
 		{
 			name:    "tc",
 			sources: []string{"../../internal/testdata/calls.go", "../../internal/testdata/structs.go"},
@@ -193,7 +193,7 @@ func TestRunBuildInfersProgramTypes(t *testing.T) {
 		{name: "syscall", sources: []string{"../../internal/testdata/objects.go"}, entry: "ArenaAllocateRelease", kind: ebpf.Syscall, section: "syscall"},
 		{
 			name:    "raw tracepoint",
-			sources: []string{"../../internal/testdata/tracepoint_process.go"},
+			sources: []string{"../../internal/testdata/tracing.go"},
 			entry:   "TracepointSyscallNumber",
 			kind:    ebpf.RawTracepoint,
 			section: "raw_tp/sys_enter",
@@ -225,7 +225,7 @@ func TestParseCLIProgramTypeIncludesSleepableSyscall(t *testing.T) {
 func TestRunBuildWithCOREMetadataByDefault(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "core.o")
 	var stdout, stderr bytes.Buffer
-	if err := run([]string{"build", "-elf-only", "-entry=CoreTaskPortability", "-o=" + output, "../../internal/testdata/core_task_portability.go"}, &stdout, &stderr); err != nil {
+	if err := run([]string{"build", "-elf-only", "-entry=CoreTaskPortability", "-o=" + output, "../../internal/testdata/objects.go"}, &stdout, &stderr); err != nil {
 		t.Fatalf("run: %v\nstderr: %s", err, stderr.String())
 	}
 	object, err := os.ReadFile(output)
@@ -638,7 +638,7 @@ func TestRunListJSONStreamsGoPackageRecords(t *testing.T) {
 	if fixture.Dir == "" || fixture.Name != "fixtures" || fixture.Module == nil || fixture.Module.Path != "ruraq.dev" || !fixture.Module.Main || fixture.Module.GoVersion == "" {
 		t.Fatalf("package metadata = %#v", fixture)
 	}
-	if !containsString(fixture.GoFiles, "xdp.go") || !containsString(fixture.Imports, "ruraq.dev") {
+	if !containsString(fixture.GoFiles, "network.go") || !containsString(fixture.Imports, "ruraq.dev") {
 		t.Fatalf("GoFiles or Imports omit expected package metadata: %#v", fixture)
 	}
 	var filter *compiler.PackageProgram
@@ -651,7 +651,7 @@ func TestRunListJSONStreamsGoPackageRecords(t *testing.T) {
 			bodyNotValidated = true
 		}
 	}
-	if filter == nil || filter.Type != "xdp" || filter.File != "xdp.go" || filter.Line <= 0 || filter.Signature != "func(*ruraq.XDP) ruraq.Verdict" {
+	if filter == nil || filter.Type != "xdp" || filter.File != "network.go" || filter.Line <= 0 || filter.Signature != "func(*ruraq.XDP) ruraq.Verdict" {
 		t.Fatalf("XDPFilterMarker metadata = %#v", filter)
 	}
 	if !bodyNotValidated {

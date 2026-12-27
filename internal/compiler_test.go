@@ -225,7 +225,7 @@ func TestCompileTracingBTFEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const source = "testdata/tracepoint.go"
+	const source = "testdata/tracing.go"
 	for _, test := range []struct {
 		entry      string
 		section    string
@@ -274,9 +274,9 @@ func TestCompileTCPrograms(t *testing.T) {
 		source string
 		entry  string
 	}{
-		{source: "testdata/tc.go", entry: "TCPolicy"},
-		{source: "testdata/tc.go", entry: "TCDNAT"},
-		{source: "testdata/tc.go", entry: "TCReverseNAT"},
+		{source: "testdata/network.go", entry: "TCPolicy"},
+		{source: "testdata/network.go", entry: "TCDNAT"},
+		{source: "testdata/network.go", entry: "TCReverseNAT"},
 		{source: "testdata/calls.go", entry: "TCTailCallee"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
@@ -310,7 +310,7 @@ func TestCompileTCPrograms(t *testing.T) {
 	if mapLookup {
 		t.Fatalf("TC tail caller emitted bpf_map_lookup_elem for its ProgramArray:\n%s", collection.Programs["TCTailCaller"].Instructions)
 	}
-	hook, err := testCompileCollection("testdata/tc.go", "TCHook", ebpf.SchedCLS)
+	hook, err := testCompileCollection("testdata/network.go", "TCHook", ebpf.SchedCLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,11 +320,11 @@ func TestCompileTCPrograms(t *testing.T) {
 }
 
 func TestCompileFileIsDeterministic(t *testing.T) {
-	first, err := CompileFile("testdata/control_flow.go", "ParallelAssignmentCycle", ebpf.XDP)
+	first, err := CompileFile("testdata/control.go", "ParallelAssignmentCycle", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := CompileFile("testdata/control_flow.go", "ParallelAssignmentCycle", ebpf.XDP)
+	second, err := CompileFile("testdata/control.go", "ParallelAssignmentCycle", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,11 +339,11 @@ func TestCompileFileIsDeterministic(t *testing.T) {
 }
 
 func TestCompileCollectionIsDeterministic(t *testing.T) {
-	first, err := CompileCollection("testdata/bpf_maps.go", "EmitEvent", ebpf.TracePoint)
+	first, err := CompileCollection("testdata/maps.go", "EmitEvent", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := CompileCollection("testdata/bpf_maps.go", "EmitEvent", ebpf.TracePoint)
+	second, err := CompileCollection("testdata/maps.go", "EmitEvent", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestCompileCollectionConcurrentCalls(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			_, err := CompileCollection("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.TracePoint)
+			_, err := CompileCollection("testdata/tracing.go", "TracepointRingbufEvent", ebpf.TracePoint)
 			errors <- err
 		}()
 	}
@@ -379,9 +379,9 @@ func TestCompileFileRejectsUnsupportedOperations(t *testing.T) {
 		entry  string
 		want   string
 	}{
-		{source: "testdata/semantic.go", entry: "ContextDereference", want: "pointer dereferences are not supported"},
-		{source: "testdata/semantic.go", entry: "DynamicPrintk", want: "print requires a constant string"},
-		{source: "testdata/recursion.go", entry: "RecursiveCall", want: "recursive calls are not supported"},
+		{source: "testdata/calls.go", entry: "ContextDereference", want: "pointer dereferences are not supported"},
+		{source: "testdata/calls.go", entry: "DynamicPrintk", want: "print requires a constant string"},
+		{source: "testdata/control.go", entry: "RecursiveCall", want: "recursive calls are not supported"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -394,11 +394,11 @@ func TestCompileFileRejectsUnsupportedOperations(t *testing.T) {
 }
 
 func TestCompileXDP(t *testing.T) {
-	first, err := testCompileFile("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP)
+	first, err := testCompileFile("testdata/network.go", "XDPFilterMarker", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := testCompileFile("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP)
+	second, err := testCompileFile("testdata/network.go", "XDPFilterMarker", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,14 +423,14 @@ func TestCompileXDP(t *testing.T) {
 }
 
 func TestCompileXDPRejectsTracepointSignature(t *testing.T) {
-	program, err := testCompileFile("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.XDP)
+	program, err := testCompileFile("testdata/tracing.go", "TracepointRingbufEvent", ebpf.XDP)
 	if err == nil || program != nil || !strings.Contains(err.Error(), "not requested program type XDP") {
 		t.Fatalf("CompileFile() = (%v, %v), want XDP signature error", program, err)
 	}
 }
 
 func TestCompileFileRequiresEntryInNamedFile(t *testing.T) {
-	spec, err := testCompileFile("testdata/tracepoint.go", "TracepointProcessEvent", ebpf.TracePoint)
+	spec, err := testCompileFile("testdata/tracing.go", "XDPFilterMarker", ebpf.XDP)
 	if err == nil || spec != nil || !strings.Contains(err.Error(), "not declared") {
 		t.Fatalf("CompileFile() = (%v, %v), want missing-entry error", spec, err)
 	}
@@ -547,49 +547,49 @@ func TestCompilerBatchMatchesFreshCompilations(t *testing.T) {
 	}{
 		{
 			name:  "tracepoint",
-			path:  "testdata/tracepoint.go",
+			path:  "testdata/tracing.go",
 			entry: "TracepointRingbufEvent",
 			kind:  ebpf.TracePoint,
 			opts:  &Options{License: "GPL"},
 		},
 		{
 			name:  "XDP",
-			path:  "testdata/xdp.go",
+			path:  "testdata/network.go",
 			entry: "XDPFilterMarker",
 			kind:  ebpf.XDP,
 			opts:  &Options{License: "GPL"},
 		},
 		{
 			name:  "TC",
-			path:  "testdata/tc.go",
+			path:  "testdata/network.go",
 			entry: "TCPolicy",
 			kind:  ebpf.SchedCLS,
 			opts:  &Options{License: "GPL"},
 		},
 		{
 			name:  "implicit map BTF",
-			path:  "testdata/bpf_maps.go",
+			path:  "testdata/maps.go",
 			entry: "ArrayUpdate",
 			kind:  ebpf.TracePoint,
 			opts:  &Options{License: "GPL"},
 		},
 		{
 			name:  "CO-RE map output",
-			path:  "testdata/core_task_portability.go",
+			path:  "testdata/objects.go",
 			entry: "CoreTaskPortability",
 			kind:  ebpf.TracePoint,
 			opts:  &Options{License: "GPL", EnableCORE: true},
 		},
 		{
 			name:  "generic signed instance",
-			path:  "testdata/generics.go",
+			path:  "testdata/structs.go",
 			entry: "GenericMaxSigned",
 			kind:  ebpf.XDP,
 			opts:  &Options{License: "GPL"},
 		},
 		{
 			name:  "generic unsigned instance",
-			path:  "testdata/generics.go",
+			path:  "testdata/structs.go",
 			entry: "GenericMaxUnsigned",
 			kind:  ebpf.XDP,
 			opts:  &Options{License: "GPL"},
@@ -617,7 +617,7 @@ func TestCompilerBatchMatchesFreshCompilations(t *testing.T) {
 		t.Fatal("first batch object differs from a fresh compilation")
 	}
 
-	if _, err := compiler.CompileObject("testdata/tracepoint.go", "TracepointProcessEvent", ebpf.TracePoint, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "not declared") {
+	if _, err := compiler.CompileObject("testdata/tracing.go", "XDPFilterMarker", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "not declared") {
 		t.Fatalf("wrong-file entry error = %v, want source-file ownership error", err)
 	}
 
@@ -730,7 +730,7 @@ func TestCompileObjectDeterministicWithImportedSubprogramsAndMaps(t *testing.T) 
 		program ebpf.ProgramType
 	}{
 		{name: "imported subprograms", source: imported, entry: "ImportedEntry", program: ebpf.TracePoint},
-		{name: "BTF map relocations", source: "testdata/bpf_maps.go", entry: "ArrayUpdate", program: ebpf.TracePoint},
+		{name: "BTF map relocations", source: "testdata/maps.go", entry: "ArrayUpdate", program: ebpf.TracePoint},
 		{name: "TC program array", source: "testdata/calls.go", entry: "TCTailCaller", program: ebpf.SchedCLS},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -817,12 +817,12 @@ func compileBenchmarkRequests(t testing.TB) []compileBenchmarkRequest {
 	t.Helper()
 	moduleRoot := materializeModule(t, "module_import_external")
 	return []compileBenchmarkRequest{
-		{path: "testdata/tracepoint.go", entry: "TracepointRingbufEvent", kind: ebpf.TracePoint, opts: &Options{License: "GPL"}},
-		{path: "testdata/xdp.go", entry: "XDPFilterMarker", kind: ebpf.XDP, opts: &Options{License: "GPL"}},
-		{path: "testdata/control_flow.go", entry: "DynamicBoundedLoop", kind: ebpf.XDP, opts: &Options{License: "GPL"}},
-		{path: "testdata/control_flow.go", entry: "DynamicForLoopBoundCompileOnly", kind: ebpf.XDP, opts: &Options{License: "GPL"}},
-		{path: "testdata/bpf_maps.go", entry: "ArrayUpdate", kind: ebpf.TracePoint, opts: &Options{License: "GPL"}},
-		{path: "testdata/core_task_portability.go", entry: "CoreTaskPortability", kind: ebpf.TracePoint, opts: &Options{License: "GPL", EnableCORE: true}},
+		{path: "testdata/tracing.go", entry: "TracepointRingbufEvent", kind: ebpf.TracePoint, opts: &Options{License: "GPL"}},
+		{path: "testdata/network.go", entry: "XDPFilterMarker", kind: ebpf.XDP, opts: &Options{License: "GPL"}},
+		{path: "testdata/control.go", entry: "DynamicBoundedLoop", kind: ebpf.XDP, opts: &Options{License: "GPL"}},
+		{path: "testdata/control.go", entry: "DynamicForLoopBoundCompileOnly", kind: ebpf.XDP, opts: &Options{License: "GPL"}},
+		{path: "testdata/maps.go", entry: "ArrayUpdate", kind: ebpf.TracePoint, opts: &Options{License: "GPL"}},
+		{path: "testdata/objects.go", entry: "CoreTaskPortability", kind: ebpf.TracePoint, opts: &Options{License: "GPL", EnableCORE: true}},
 		{path: filepath.Join(moduleRoot, "app", "kernel", "entry.go"), entry: "ImportedEntry", kind: ebpf.TracePoint, opts: &Options{License: "GPL"}},
 	}
 }
@@ -1012,7 +1012,7 @@ func TestKernel_ELF_TracepointAttach(t *testing.T) {
 	requireKernelTests(t)
 
 	object, err := kernelTestObject(t, kernelProgramArtifact{
-		source: "internal/testdata/tracepoint.go",
+		source: "internal/testdata/tracing.go",
 		entry:  "TracepointRingbufEvent",
 		kind:   ebpf.TracePoint,
 	}, &Options{
@@ -1067,7 +1067,7 @@ func TestKernel_ELF_TracepointAttach(t *testing.T) {
 
 func kernelTestCLIObject(t *testing.T) ([]byte, error) {
 	t.Helper()
-	const source = "internal/testdata/xdp.go"
+	const source = "internal/testdata/network.go"
 	const entry = "XDPFilterMarker"
 	path := filepath.Join(t.TempDir(), "filter.bpf.o")
 	root, err := kernelRepositoryRoot()
@@ -1118,7 +1118,7 @@ func TestKernel_ELF_XDPSourceParity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = artifactProgram.Close() })
 
-	sourceSpec, err := testCompileFile("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP)
+	sourceSpec, err := testCompileFile("testdata/network.go", "XDPFilterMarker", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("compile XDP source: %v", err)
 	}
@@ -1170,8 +1170,8 @@ func TestKernel_Hooks_TracepointEvents(t *testing.T) {
 		file  string
 		entry string
 	}{
-		{file: "internal/testdata/tracepoint.go", entry: "TracepointRingbufEvent"},
-		{file: "internal/testdata/tracepoint_process.go", entry: "TracepointProcessEvent"},
+		{file: "internal/testdata/tracing.go", entry: "TracepointRingbufEvent"},
+		{file: "internal/testdata/tracing.go", entry: "TracepointProcessEvent"},
 	}
 	programs := make(map[string]*ebpf.Program, len(tests))
 	var processCollection *ebpf.Collection
@@ -1228,7 +1228,7 @@ func TestKernel_Hooks_TracepointEvents(t *testing.T) {
 }
 
 func TestCompileRawTracepointSyscallNumber(t *testing.T) {
-	const source = "testdata/tracepoint_process.go"
+	const source = "testdata/tracing.go"
 	const entry = "TracepointSyscallNumber"
 	const section = "raw_tp/sys_enter"
 
@@ -1256,7 +1256,7 @@ func TestCompileRawTracepointSyscallNumber(t *testing.T) {
 }
 
 func TestCompileProgramContractELF(t *testing.T) {
-	const source = "testdata/tracepoint_process.go"
+	const source = "testdata/tracing.go"
 	compiler := newCompiler()
 	for _, test := range []struct {
 		entry    string
@@ -1301,7 +1301,7 @@ func TestCompileProgramContractELF(t *testing.T) {
 }
 
 func TestCompileRawTracepointRejectsUnsupportedContracts(t *testing.T) {
-	const source = "testdata/tracepoint_process.go"
+	const source = "testdata/tracing.go"
 	for _, test := range []struct {
 		name    string
 		entry   string
@@ -1339,7 +1339,7 @@ func TestCompileRawTracepointRejectsUnsupportedContracts(t *testing.T) {
 }
 
 func TestRawTracepointCompilerManagedLocal(t *testing.T) {
-	object, err := testCompileObject("testdata/tracepoint_process.go", "TracepointCompilerManagedLocal", ebpf.RawTracepoint, &Options{
+	object, err := testCompileObject("testdata/tracing.go", "TracepointCompilerManagedLocal", ebpf.RawTracepoint, &Options{
 		License:   "GPL",
 		EnableBTF: true,
 	})
@@ -1352,7 +1352,7 @@ func TestRawTracepointCompilerManagedLocal(t *testing.T) {
 }
 
 func TestCompileWritableRawTracepoint(t *testing.T) {
-	const source, entry = "testdata/tracepoint_process.go", "TracepointTestFinish"
+	const source, entry = "testdata/tracing.go", "TracepointTestFinish"
 	for _, section := range []string{"raw_tp.w/bpf_test_finish", "raw_tp.w/sys_enter"} {
 		object, err := testCompileObject(source, entry, ebpf.RawTracepointWritable, &Options{Section: section, License: "GPL"})
 		if err != nil {
@@ -1386,11 +1386,11 @@ func TestKernel_Hooks_WritableRawTracepoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	const entry = "TracepointTestFinish"
-	collection, err := kernelTestCollection(t, "internal/testdata/tracepoint_process.go", entry, ebpf.RawTracepointWritable)
+	collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", entry, ebpf.RawTracepointWritable)
 	if err != nil {
 		t.Fatal(err)
 	}
-	filter, err := kernelTestProgram(t, "internal/testdata/tc.go", "SocketTrim", ebpf.SocketFilter, ebpf.ProgramOptions{})
+	filter, err := kernelTestProgram(t, "internal/testdata/network.go", "SocketTrim", ebpf.SocketFilter, ebpf.ProgramOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1436,7 +1436,7 @@ func TestKernel_Hooks_RawTracepointSyscallNumber(t *testing.T) {
 	requireKernelTests(t)
 
 	const entry = "TracepointSyscallNumber"
-	collection, err := kernelTestCollection(t, "internal/testdata/tracepoint_process.go", entry, ebpf.RawTracepoint)
+	collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", entry, ebpf.RawTracepoint)
 	if err != nil {
 		t.Fatalf("load raw tracepoint: %v", err)
 	}
@@ -1508,7 +1508,7 @@ func TestKernel_Hooks_RawTracepointSyscallResult(t *testing.T) {
 	subject(t, subjectProgramTracepoint)
 	requireKernelTests(t)
 	const entry = "TracepointSyscallResult"
-	collection, err := kernelTestCollection(t, "internal/testdata/tracepoint_process.go", entry, ebpf.RawTracepoint,
+	collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", entry, ebpf.RawTracepoint,
 		&Options{Section: "raw_tp/sys_exit", License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -1553,7 +1553,7 @@ func TestKernel_Hooks_TCXNetworkNamespace(t *testing.T) {
 		t.Fatalf("bring up isolated loopback: %v", err)
 	}
 
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", "TCHook", ebpf.SchedCLS)
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "TCHook", ebpf.SchedCLS)
 	if err != nil {
 		t.Fatalf("load TC hook collection: %v", err)
 	}
@@ -1702,7 +1702,7 @@ func testKernelXDPFrames(t *testing.T, sendingDevice, receivingDevice string, mo
 
 	send(dropped)
 	requireFrame("before XDP attach", dropped)
-	program, err := kernelTestXDPProgram(t, "internal/testdata/xdp.go", "XDPFilterMarker")
+	program, err := kernelTestXDPProgram(t, "internal/testdata/network.go", "XDPFilterMarker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1743,7 +1743,7 @@ func TestKernel_Packets_XDPFilter(t *testing.T) {
 	subject(t, subjectProgramXDP)
 	requireKernelTests(t)
 
-	program, err := kernelTestProgram(t, "internal/testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, ebpf.ProgramOptions{})
+	program, err := kernelTestProgram(t, "internal/testdata/network.go", "XDPFilterMarker", ebpf.XDP, ebpf.ProgramOptions{})
 	if permissionUnavailable(err) {
 		t.Fatalf("kernel XDP program loading is unavailable in the enabled integration job: %v", err)
 	}
@@ -1788,7 +1788,7 @@ func BenchmarkKernel_Packets(b *testing.B) {
 	}
 
 	artifact := kernelProgramArtifact{
-		source: "internal/testdata/xdp.go",
+		source: "internal/testdata/network.go",
 		entry:  "XDPFilterMarker",
 		kind:   ebpf.XDP,
 	}
@@ -1905,9 +1905,9 @@ func TestKernel_Packets_TCPolicyAndRewrite(t *testing.T) {
 		if program, ok := programs[entry]; ok {
 			return program, programErrors[entry]
 		}
-		source := "internal/testdata/tc.go"
+		source := "internal/testdata/network.go"
 		if entry == "TCDeferStore" {
-			source = "internal/testdata/unwind.go"
+			source = "internal/testdata/async.go"
 		}
 		program, err := kernelTestProgram(t, source, entry, ebpf.SchedCLS, ebpf.ProgramOptions{})
 		programs[entry], programErrors[entry] = program, err
@@ -1944,7 +1944,7 @@ func TestKernel_Packets_TCPolicyAndRewrite(t *testing.T) {
 func TestKernel_Packets_SchedulerAction(t *testing.T) {
 	subject(t, subjectProgramTC)
 	requireKernelTests(t)
-	program, err := kernelTestProgram(t, "internal/testdata/tc.go", "TCPolicy", ebpf.SchedACT, ebpf.ProgramOptions{})
+	program, err := kernelTestProgram(t, "internal/testdata/network.go", "TCPolicy", ebpf.SchedACT, ebpf.ProgramOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1963,7 +1963,7 @@ func TestKernel_Packets_SchedulerAction(t *testing.T) {
 	}
 	t.Run("action chain", func(t *testing.T) {
 		object, err := kernelTestObject(t, kernelProgramArtifact{
-			source: "internal/testdata/tc.go", entry: "TCDatagramAction", kind: ebpf.SchedACT,
+			source: "internal/testdata/network.go", entry: "TCDatagramAction", kind: ebpf.SchedACT,
 		}, &Options{License: "GPL"})
 		if err != nil {
 			t.Fatal(err)
@@ -2013,7 +2013,7 @@ func TestKernel_Packets_SchedulerAction(t *testing.T) {
 func TestKernel_Packets_SocketFilter(t *testing.T) {
 	subject(t, subjectProgramSocket)
 	requireKernelTests(t)
-	program, err := kernelTestProgram(t, "internal/testdata/tc.go", "SocketTrim", ebpf.SocketFilter, ebpf.ProgramOptions{})
+	program, err := kernelTestProgram(t, "internal/testdata/network.go", "SocketTrim", ebpf.SocketFilter, ebpf.ProgramOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2045,14 +2045,14 @@ func TestKernel_Packets_SocketFilter(t *testing.T) {
 }
 
 func TestCompileRejectsSocketFilterByteAccess(t *testing.T) {
-	_, err := testCompileObject("testdata/tc.go", "SocketFilterByte", ebpf.SocketFilter, &Options{License: "GPL"})
+	_, err := testCompileObject("testdata/network.go", "SocketFilterByte", ebpf.SocketFilter, &Options{License: "GPL"})
 	if err == nil || !strings.Contains(err.Error(), "SocketFilter supports packet length checks but not packet byte access") {
 		t.Fatalf("CompileObject() error = %v, want a SocketFilter packet-access diagnostic", err)
 	}
 }
 
 func TestCompileSocketTrimReadsOnlyContextLength(t *testing.T) {
-	program, err := testCompileFile("testdata/tc.go", "SocketTrim", ebpf.SocketFilter)
+	program, err := testCompileFile("testdata/network.go", "SocketTrim", ebpf.SocketFilter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2074,7 +2074,7 @@ func TestCompileSocketTrimReadsOnlyContextLength(t *testing.T) {
 func TestKernel_Packets_CgroupEgress(t *testing.T) {
 	subject(t, subjectProgramCgroup)
 	requireKernelTests(t)
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", "CgroupPacketPolicy", ebpf.CGroupSKB,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "CgroupPacketPolicy", ebpf.CGroupSKB,
 		&Options{Section: "cgroup_skb/egress", License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2163,7 +2163,7 @@ func enterKernelTestCgroup(t *testing.T) string {
 func TestKernel_Hooks_CgroupDevice(t *testing.T) {
 	subject(t, subjectProgramCgroup)
 	requireKernelTests(t)
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", "CgroupDevicePolicy", ebpf.CGroupDevice,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "CgroupDevicePolicy", ebpf.CGroupDevice,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2200,7 +2200,7 @@ func TestKernel_Hooks_CgroupDevice(t *testing.T) {
 func TestKernel_Hooks_CgroupSysctl(t *testing.T) {
 	subject(t, subjectProgramCgroup)
 	requireKernelTests(t)
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", "CgroupSysctlPolicy", ebpf.CGroupSysctl,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", "CgroupSysctlPolicy", ebpf.CGroupSysctl,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2231,7 +2231,7 @@ func TestKernel_Hooks_CgroupSocket(t *testing.T) {
 	subject(t, subjectProgramCgroup)
 	requireKernelTests(t)
 	const entry = "CgroupSocketPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.CGroupSock,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.CGroupSock,
 		&Options{License: "GPL", Section: "cgroup/sock_create"})
 	if err != nil {
 		t.Fatal(err)
@@ -2262,7 +2262,7 @@ func TestKernel_Hooks_CgroupConnect(t *testing.T) {
 	subject(t, subjectProgramCgroup)
 	requireKernelTests(t)
 	const entry = "CgroupConnectPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.CGroupSockAddr,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.CGroupSockAddr,
 		&Options{License: "GPL", Section: "cgroup/connect4"})
 	if err != nil {
 		t.Fatal(err)
@@ -2318,7 +2318,7 @@ func TestKernel_Hooks_CgroupSocketOption(t *testing.T) {
 	subject(t, subjectProgramCgroup)
 	requireKernelTests(t)
 	const entry = "CgroupSocketOptionPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.CGroupSockopt,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.CGroupSockopt,
 		&Options{License: "GPL", Section: "cgroup/setsockopt"})
 	if err != nil {
 		t.Fatal(err)
@@ -2351,7 +2351,7 @@ func TestKernel_Hooks_SockOpsTCP(t *testing.T) {
 	subject(t, subjectProgramSocket)
 	requireKernelTests(t)
 	const entry = "ObserveTCPConnect"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.SockOps,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.SockOps,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2424,7 +2424,7 @@ func TestKernel_Hooks_NetfilterPacket(t *testing.T) {
 		t.Fatalf("probe Netfilter BPF program type: %v", err)
 	}
 	const entry = "NetfilterPacketPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.Netfilter,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.Netfilter,
 		&Options{License: "GPL", EnableCORE: true})
 	if err != nil {
 		t.Fatal(err)
@@ -2472,7 +2472,7 @@ func TestKernel_Hooks_SocketLookup(t *testing.T) {
 	subject(t, subjectProgramSocket)
 	requireKernelTests(t)
 	const entry = "DenySocketLookup"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.SkLookup,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.SkLookup,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2530,7 +2530,7 @@ func TestKernel_Hooks_ReusePort(t *testing.T) {
 	subject(t, subjectProgramSocket)
 	requireKernelTests(t)
 	const entry = "ReusePortPolicy"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.SkReuseport,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.SkReuseport,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2600,7 +2600,7 @@ func TestKernel_Hooks_SocketMapPolicies(t *testing.T) {
 				hooks[0].entry, hooks[0].section, hooks[0].kind, hooks[0].attach = "SocketMessageVerdict", "sk_msg", ebpf.SkMsg, ebpf.AttachSkMsgVerdict
 			}
 			for _, hook := range hooks {
-				collection, err := kernelTestCollection(t, "internal/testdata/tc.go", hook.entry, hook.kind,
+				collection, err := kernelTestCollection(t, "internal/testdata/network.go", hook.entry, hook.kind,
 					&Options{License: "GPL", Section: hook.section})
 				if err != nil {
 					t.Fatal(err)
@@ -2679,7 +2679,7 @@ func TestKernel_Hooks_FlowDissector(t *testing.T) {
 	subject(t, subjectProgramSocket)
 	requireKernelTests(t)
 	const entry = "SelectFlowDissector"
-	collection, err := kernelTestCollection(t, "internal/testdata/tc.go", entry, ebpf.FlowDissector,
+	collection, err := kernelTestCollection(t, "internal/testdata/network.go", entry, ebpf.FlowDissector,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2727,7 +2727,7 @@ func TestKernel_Hooks_FlowDissector(t *testing.T) {
 
 func TestCompileLIRCMode2(t *testing.T) {
 	const entry = "ObserveIRPulse"
-	object, err := testCompileObject("testdata/tracepoint.go", entry, ebpf.LircMode2, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/tracing.go", entry, ebpf.LircMode2, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2750,7 +2750,7 @@ func TestKernel_Hooks_LIRCMode2(t *testing.T) {
 		t.Fatal(err)
 	}
 	const entry = "ObserveIRPulse"
-	collection, err := kernelTestCollection(t, "internal/testdata/tracepoint.go", entry, ebpf.LircMode2,
+	collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", entry, ebpf.LircMode2,
 		&Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
@@ -2867,7 +2867,7 @@ func TestKernel_Hooks_ReplaceScalarFunction(t *testing.T) {
 	}
 	const replacementEntry = "ReplacePacketVerdict"
 	object, err := kernelTestObject(t, kernelProgramArtifact{
-		source: "internal/testdata/tracepoint.go", entry: replacementEntry, kind: ebpf.Extension,
+		source: "internal/testdata/tracing.go", entry: replacementEntry, kind: ebpf.Extension,
 	}, &Options{License: "GPL", Section: "freplace/" + symbol, KernelBTF: reference})
 	if err != nil {
 		t.Fatal(err)
@@ -2925,7 +2925,7 @@ func TestKernel_Hooks_BTFTrampolines(t *testing.T) {
 	} {
 		t.Run(test.entry, func(t *testing.T) {
 			opts := &Options{Section: test.section, License: "GPL", KernelBTF: reference}
-			collection, err := kernelTestCollection(t, "internal/testdata/tracepoint.go", test.entry, ebpf.Tracing, opts)
+			collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", test.entry, ebpf.Tracing, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3071,7 +3071,7 @@ func TestCompileLWTPacketContracts(t *testing.T) {
 	} {
 		t.Run(test.section, func(t *testing.T) {
 			opts := &Options{License: "GPL", Section: test.section}
-			object, err := testCompileObject("testdata/lwt.go", test.entry, test.kind, opts)
+			object, err := testCompileObject("testdata/network.go", test.entry, test.kind, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3143,7 +3143,7 @@ func TestKernel_Packets_LightweightRoutes(t *testing.T) {
 			}
 			ip("link", "set", "lo", "up")
 
-			collection, err := kernelTestCollection(t, "internal/testdata/lwt.go", test.entry, test.kind)
+			collection, err := kernelTestCollection(t, "internal/testdata/network.go", test.entry, test.kind)
 			if err != nil {
 				t.Fatalf("load %s: %v", test.kind, err)
 			}
@@ -3401,23 +3401,23 @@ func TestCompileExplicitContextContracts(t *testing.T) {
 		section       string
 		wantSection   string
 	}{
-		{"xdp.go", "XDPFilterMarker", ebpf.XDP, "", "xdp"},
-		{"bpf_maps.go", "XDPFragsReaderAt", ebpf.XDP, "", "xdp.frags"},
-		{"bpf_maps.go", "XDPDevMapRedirect", ebpf.XDP, "xdp/devmap", "xdp/devmap"},
-		{"bpf_maps.go", "XDPCPUMapRedirect", ebpf.XDP, "xdp/cpumap", "xdp/cpumap"},
-		{"tc.go", "TCDatagramAction", ebpf.SchedCLS, "", "classifier"},
-		{"tc.go", "TCXIngressPolicy", ebpf.SchedCLS, "", "tcx/ingress"},
-		{"tc.go", "NetkitPrimaryPolicy", ebpf.SchedCLS, "", "netkit/primary"},
-		{"tc.go", "CgroupPacketPolicy", ebpf.CGroupSKB, "", "cgroup_skb/ingress"},
-		{"tc.go", "CgroupConnectPolicy", ebpf.CGroupSockAddr, "cgroup/connect4", "cgroup/connect4"},
-		{"tc.go", "CgroupSocketOptionPolicy", ebpf.CGroupSockopt, "cgroup/setsockopt", "cgroup/setsockopt"},
-		{"tc.go", "CgroupSocketPolicy", ebpf.CGroupSock, "cgroup/sock_create", "cgroup/sock_create"},
-		{"tc.go", "SocketFrameLength", ebpf.SkSKB, "", "sk_skb/stream_parser"},
-		{"tc.go", "SocketStreamVerdict", ebpf.SkSKB, "", "sk_skb/stream_verdict"},
-		{"tracepoint_process.go", "TaskIteratorObservation", ebpf.Tracing, "", "iter/task"},
-		{"tracepoint_process.go", "TracepointSyscallNumber", ebpf.RawTracepoint, "raw_tp/sys_enter", "raw_tp/sys_enter"},
-		{"tracepoint_process.go", "TracepointSyscallResult", ebpf.RawTracepoint, "raw_tp/sys_exit", "raw_tp/sys_exit"},
-		{"lwt.go", "LWTIPv4Xmit", ebpf.LWTXmit, "lwt_xmit", "lwt_xmit"},
+		{"network.go", "XDPFilterMarker", ebpf.XDP, "", "xdp"},
+		{"maps.go", "XDPFragsReaderAt", ebpf.XDP, "", "xdp.frags"},
+		{"maps.go", "XDPDevMapRedirect", ebpf.XDP, "xdp/devmap", "xdp/devmap"},
+		{"maps.go", "XDPCPUMapRedirect", ebpf.XDP, "xdp/cpumap", "xdp/cpumap"},
+		{"network.go", "TCDatagramAction", ebpf.SchedCLS, "", "classifier"},
+		{"network.go", "TCXIngressPolicy", ebpf.SchedCLS, "", "tcx/ingress"},
+		{"network.go", "NetkitPrimaryPolicy", ebpf.SchedCLS, "", "netkit/primary"},
+		{"network.go", "CgroupPacketPolicy", ebpf.CGroupSKB, "", "cgroup_skb/ingress"},
+		{"network.go", "CgroupConnectPolicy", ebpf.CGroupSockAddr, "cgroup/connect4", "cgroup/connect4"},
+		{"network.go", "CgroupSocketOptionPolicy", ebpf.CGroupSockopt, "cgroup/setsockopt", "cgroup/setsockopt"},
+		{"network.go", "CgroupSocketPolicy", ebpf.CGroupSock, "cgroup/sock_create", "cgroup/sock_create"},
+		{"network.go", "SocketFrameLength", ebpf.SkSKB, "", "sk_skb/stream_parser"},
+		{"network.go", "SocketStreamVerdict", ebpf.SkSKB, "", "sk_skb/stream_verdict"},
+		{"tracing.go", "TaskIteratorObservation", ebpf.Tracing, "", "iter/task"},
+		{"tracing.go", "TracepointSyscallNumber", ebpf.RawTracepoint, "raw_tp/sys_enter", "raw_tp/sys_enter"},
+		{"tracing.go", "TracepointSyscallResult", ebpf.RawTracepoint, "raw_tp/sys_exit", "raw_tp/sys_exit"},
+		{"network.go", "LWTIPv4Xmit", ebpf.LWTXmit, "lwt_xmit", "lwt_xmit"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -3449,7 +3449,7 @@ func TestCompileRejectsAttachSpecificWrites(t *testing.T) {
 		{entry: "BadSockOptReturn", kind: ebpf.CGroupSockopt, section: "cgroup/setsockopt", want: "SetRetVal is only valid in //ruraq:section cgroup/getsockopt"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			_, err := testCompileObject("testdata/tc.go", test.entry, test.kind, &Options{License: "GPL", Section: test.section})
+			_, err := testCompileObject("testdata/network.go", test.entry, test.kind, &Options{License: "GPL", Section: test.section})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("CompileObject() error = %v, want containing %q", err, test.want)
 			}
@@ -3465,27 +3465,27 @@ func TestCompileContractReturnPolicies(t *testing.T) {
 	}{
 		{
 			name: "tcx rejects invalid verdict Tx",
-			code: readTestdataCase(t, "contract_return_rejections", "tcx_rejects_invalid_verdict_tx.go"),
+			code: readTestdataCase(t, "rejections", "contract/tcx_rejects_invalid_verdict_tx.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "netkit rejects invalid verdict Aborted",
-			code: readTestdataCase(t, "contract_return_rejections", "netkit_rejects_invalid_verdict_aborted.go"),
+			code: readTestdataCase(t, "rejections", "contract/netkit_rejects_invalid_verdict_aborted.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "cgroup ingress rejects raw int32",
-			code: readTestdataCase(t, "contract_return_rejections", "cgroup_ingress_rejects_raw_int32.go"),
+			code: readTestdataCase(t, "rejections", "contract/cgroup_ingress_rejects_raw_int32.go"),
 			want: "func(*ruraq.CgroupSKB) bool or ruraq.Verdict",
 		},
 		{
 			name: "cgroup egress rejects Next",
-			code: readTestdataCase(t, "contract_return_rejections", "cgroup_egress_rejects_next.go"),
+			code: readTestdataCase(t, "rejections", "contract/cgroup_egress_rejects_next.go"),
 			want: "does not support ruraq.Verdict",
 		},
 		{
 			name: "socket filter rejects negative return",
-			code: readTestdataCase(t, "contract_return_rejections", "socket_filter_rejects_negative_return.go"),
+			code: readTestdataCase(t, "rejections", "contract/socket_filter_rejects_negative_return.go"),
 			want: "must be proven non-negative",
 		},
 	}
@@ -3524,10 +3524,12 @@ func TestCompileEntryDirectivesAndList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := filepath.Join("testdata", "entries")
+	dir, ov := overlaySinglePackageCase(t, "entries", map[string]string{
+		"entries.go": readTestdataCase(t, "packages", "entries/entries.go"),
+	})
 
 	// ListPackages must succeed without kernel BTF and report unresolved ABIStatus for BTF entries.
-	listed, err := newCompiler().ListPackages(dir, []string{"."}, nil)
+	listed, err := newCompiler().ListPackagesWithOverlay(dir, []string{"."}, nil, ov)
 	if err != nil {
 		t.Fatalf("ListPackages: %v", err)
 	}
@@ -3545,7 +3547,7 @@ func TestCompileEntryDirectivesAndList(t *testing.T) {
 		t.Errorf("unexpected list metadata: SleepEnter=%+v DynamicTP=%+v StaticTP=%+v", byName["SleepEnter"], byName["DynamicTP"], byName["StaticTP"])
 	}
 
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF})
+	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF, Overlay: ov})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
 	}
@@ -3629,8 +3631,10 @@ func TestKernel_Hooks_ExplicitContractsAndDirectives(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load running kernel BTF: %v", err)
 	}
-	dir := filepath.Join("testdata", "hooks")
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: kernelBTF})
+	dir, ov := overlaySinglePackageCase(t, "hooks", map[string]string{
+		"hooks.go": readTestdataCase(t, "packages", "hooks/hooks.go"),
+	})
+	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: kernelBTF, Overlay: ov})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
 	}
@@ -3702,7 +3706,7 @@ func TestEntryReturnContracts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
 			if tc.sourceCase == "" {
-				_, err = testCompileFile("testdata/bpf_maps.go", tc.entry, tc.kind)
+				_, err = testCompileFile("testdata/maps.go", tc.entry, tc.kind)
 			} else {
 				source := readCompilerSourceCase(t, tc.sourceCase)
 				dir := writeTempRuraqModule(t, map[string]string{"bad.go": source})
@@ -3741,20 +3745,20 @@ func TestPacketViews(t *testing.T) {
 		{"stale branch", "PacketViewsStaleBranch", "stale packet"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := testCompileFile("testdata/bpf_maps.go", tc.entry, ebpf.XDP)
+			_, err := testCompileFile("testdata/maps.go", tc.entry, ebpf.XDP)
 			if err != nil && (tc.want == "" || !strings.Contains(err.Error(), tc.want)) || err == nil && tc.want != "" {
 				t.Fatalf("got %v want %q", err, tc.want)
 			}
 		})
 	}
-	if _, err := testCompileFile("testdata/xdp.go", "PacketSliceReturnRejected", ebpf.XDP); err == nil ||
-		!strings.Contains(err.Error(), "packet-backed slices cannot escape") || !strings.Contains(err.Error(), "xdp.go:") {
+	if _, err := testCompileFile("testdata/network.go", "PacketSliceReturnRejected", ebpf.XDP); err == nil ||
+		!strings.Contains(err.Error(), "packet-backed slices cannot escape") || !strings.Contains(err.Error(), "network.go:") {
 		t.Fatalf("returned packet view error = %v, want an explicit packet escape rejection", err)
 	}
 }
 
 func TestXDPFragmentReader(t *testing.T) {
-	obj, err := testCompileObject("testdata/bpf_maps.go", "XDPFragsReaderAt", ebpf.XDP, &Options{Section: "xdp.frags", License: "GPL"})
+	obj, err := testCompileObject("testdata/maps.go", "XDPFragsReaderAt", ebpf.XDP, &Options{Section: "xdp.frags", License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3786,7 +3790,7 @@ func TestPacketReadOnly(t *testing.T) {
 		{"ReadOnlyFlowDissector", "flow_dissector", ebpf.FlowDissector},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
-			_, err := testCompileObject("testdata/bpf_maps.go", tc.entry, tc.kind, &Options{License: "GPL", Section: tc.section, EnableCORE: true})
+			_, err := testCompileObject("testdata/maps.go", tc.entry, tc.kind, &Options{License: "GPL", Section: tc.section, EnableCORE: true})
 			want := "read-only packet"
 			if tc.kind == ebpf.SocketFilter {
 				want = "SocketFilter supports packet length checks but not packet byte access"
@@ -3816,10 +3820,10 @@ func TestAnalyzerOnDemandSSAAndDirectiveOnly(t *testing.T) {
 	root := materializeModule(t, "analyzer_contracts")
 	appDir := filepath.Join(root, "app")
 	files := map[string]string{
-		"multihook/clean.go":       readTestdataCase(t, "analyzer_on_demand_ssa", "multihook/clean.go"),
-		"multihook_bad/bad.go":     readTestdataCase(t, "analyzer_on_demand_ssa", "multihook_bad/bad.go"),
-		"exportonly/exportonly.go": readTestdataCase(t, "analyzer_on_demand_ssa", "exportonly/exportonly.go"),
-		"plain/plain.go":           readTestdataCase(t, "analyzer_on_demand_ssa", "plain/plain.go"),
+		"multihook/clean.go":       readTestdataCase(t, "packages", "analyzer/multihook/clean.go"),
+		"multihook_bad/bad.go":     readTestdataCase(t, "packages", "analyzer/multihook_bad/bad.go"),
+		"exportonly/exportonly.go": readTestdataCase(t, "packages", "analyzer/exportonly/exportonly.go"),
+		"plain/plain.go":           readTestdataCase(t, "packages", "analyzer/plain/plain.go"),
 	}
 	for rel, content := range files {
 		full := filepath.Join(appDir, filepath.FromSlash(rel))
@@ -3835,14 +3839,14 @@ func TestAnalyzerOnDemandSSAAndDirectiveOnly(t *testing.T) {
 }
 
 func TestTaskIdentityAndAddrPortDeadLoad(t *testing.T) {
-	if _, err := testCompileObject("testdata/tracepoint.go", "TaskIdentityTracepoint", ebpf.TracePoint, &Options{License: "GPL"}); err != nil {
+	if _, err := testCompileObject("testdata/tracing.go", "TaskIdentityTracepoint", ebpf.TracePoint, &Options{License: "GPL"}); err != nil {
 		t.Fatalf("TaskIdentityTracepoint compile error: %v", err)
 	}
-	if _, err := testCompileObject("testdata/tracepoint.go", "TaskIdentityXDPRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "task context") {
+	if _, err := testCompileObject("testdata/tracing.go", "TaskIdentityXDPRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "task context") {
 		t.Fatalf("TaskIdentityXDPRejected error = %v, want task-context rejection", err)
 	}
 
-	apObj, err := testCompileObject("testdata/tc.go", "Connect6PortOnly", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/connect6"})
+	apObj, err := testCompileObject("testdata/network.go", "Connect6PortOnly", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/connect6"})
 	if err != nil {
 		t.Fatalf("Connect6PortOnly compile error: %v", err)
 	}
@@ -3859,25 +3863,25 @@ func TestTaskIdentityAndAddrPortDeadLoad(t *testing.T) {
 }
 
 func TestVerdictAndCgroupModifiers(t *testing.T) {
-	if _, err := testCompileObject("testdata/tc.go", "VerdictXDPNextRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/network.go", "VerdictXDPNextRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("VerdictXDPNextRejected unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/tc.go", "VerdictNetfilterTxRejected", ebpf.Netfilter, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/network.go", "VerdictNetfilterTxRejected", ebpf.Netfilter, &Options{License: "GPL"}); err == nil {
 		t.Fatal("VerdictNetfilterTxRejected unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/tc.go", "VerdictTCNextRejected", ebpf.SchedCLS, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/network.go", "VerdictTCNextRejected", ebpf.SchedCLS, &Options{License: "GPL"}); err == nil {
 		t.Fatal("VerdictTCNextRejected unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/tc.go", "CgroupEgressCongestion", ebpf.CGroupSKB, &Options{License: "GPL", Section: "cgroup_skb/egress"}); err != nil {
+	if _, err := testCompileObject("testdata/network.go", "CgroupEgressCongestion", ebpf.CGroupSKB, &Options{License: "GPL", Section: "cgroup_skb/egress"}); err != nil {
 		t.Fatalf("CgroupEgressCongestion failed: %v", err)
 	}
-	if _, err := testCompileObject("testdata/tc.go", "CgroupIngressCongestionRejected", ebpf.CGroupSKB, &Options{License: "GPL", Section: "cgroup_skb/ingress"}); err == nil {
+	if _, err := testCompileObject("testdata/network.go", "CgroupIngressCongestionRejected", ebpf.CGroupSKB, &Options{License: "GPL", Section: "cgroup_skb/ingress"}); err == nil {
 		t.Fatal("CgroupIngressCongestionRejected unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/tc.go", "CgroupBindBypass", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/bind4"}); err != nil {
+	if _, err := testCompileObject("testdata/network.go", "CgroupBindBypass", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/bind4"}); err != nil {
 		t.Fatalf("CgroupBindBypass failed: %v", err)
 	}
-	if _, err := testCompileObject("testdata/tc.go", "CgroupConnectBypassRejected", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/connect4"}); err == nil {
+	if _, err := testCompileObject("testdata/network.go", "CgroupConnectBypassRejected", ebpf.CGroupSockAddr, &Options{License: "GPL", Section: "cgroup/connect4"}); err == nil {
 		t.Fatal("CgroupConnectBypassRejected unexpectedly compiled")
 	}
 }
@@ -4811,7 +4815,7 @@ func validateStringSequenceCallIR(call *InstructionIR, analysis *functionAnalysi
 }
 
 func TestCompilePerfEventContextABI(t *testing.T) {
-	const source, entry = "testdata/tracepoint.go", "MeasurePerfSample"
+	const source, entry = "testdata/tracing.go", "MeasurePerfSample"
 	origHostBTF := mir.HostKernelBTFPath
 	mir.HostKernelBTFPath = filepath.Join(t.TempDir(), "missing-vmlinux")
 	t.Cleanup(func() { mir.HostKernelBTFPath = origHostBTF })
@@ -4877,7 +4881,7 @@ func TestCompileKprobeContextABI(t *testing.T) {
 		Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned},
 	}}}}
 	reference := entryABIReference(t, alias)
-	const source, entry = "testdata/tracepoint.go", "MeasureKprobeIP"
+	const source, entry = "testdata/tracing.go", "MeasureKprobeIP"
 	valid := &Options{Section: "kprobe/__x64_sys_getpgid", License: "GPL", KernelBTF: reference}
 	object, err := testCompileObject(source, entry, ebpf.Kprobe, valid)
 	if err != nil {
@@ -4931,7 +4935,7 @@ func TestCompileLSMMmapAddr(t *testing.T) {
 			Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
 		},
 	})
-	const source, section, entry = "testdata/tracepoint.go", "lsm/mmap_addr", "LSMMmapDeny"
+	const source, section, entry = "testdata/tracing.go", "lsm/mmap_addr", "LSMMmapDeny"
 	object, err := testCompileObject(source, entry, ebpf.LSM, &Options{Section: section, License: "GPL", KernelBTF: reference})
 	if err != nil {
 		t.Fatal(err)
@@ -4992,7 +4996,7 @@ func TestKernel_ABI_PerfEventSamplePeriod(t *testing.T) {
 	defer unix.Close(fd)
 
 	const entry = "MeasurePerfSample"
-	collection, err := kernelTestCollection(t, "internal/testdata/tracepoint.go", entry, ebpf.PerfEvent)
+	collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", entry, ebpf.PerfEvent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5049,7 +5053,7 @@ func TestKernel_ABI_KprobeInstructionPointer(t *testing.T) {
 			const entry = "MeasureKprobeIP"
 			symbol := link.SyscallWrapper(test.name)
 			opts := &Options{Section: "kprobe/" + symbol, License: "GPL"}
-			collection, err := kernelTestCollection(t, "internal/testdata/tracepoint.go", entry, ebpf.Kprobe, opts)
+			collection, err := kernelTestCollection(t, "internal/testdata/tracing.go", entry, ebpf.Kprobe, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5113,7 +5117,7 @@ func TestKernel_ABI_LSMMmapAddr(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const source = "internal/testdata/tracepoint.go"
+	const source = "internal/testdata/tracing.go"
 	opts := &Options{Section: "lsm/mmap_addr", License: "GPL", KernelBTF: reference}
 	first, err := kernelTestCollection(t, source, "LSMMmapDeny", ebpf.LSM, opts)
 	if err != nil {
@@ -5207,7 +5211,7 @@ func TestCompileMultipleResultLayouts(t *testing.T) {
 		"MultiResultDeferredDiscard",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/abi.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/calls.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile multiple-result entry: %v", err)
 			}
@@ -5220,7 +5224,7 @@ func TestCompileMultipleResultLayouts(t *testing.T) {
 }
 
 func TestCompileObjectMultipleResultStringUsesTypedFrame(t *testing.T) {
-	object, err := testCompileObject("testdata/abi.go", "MultiResultBoundedString", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	object, err := testCompileObject("testdata/calls.go", "MultiResultBoundedString", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("CompileObject() error = %v", err)
 	}
@@ -5275,7 +5279,7 @@ func TestCompileObjectMultipleResultStringUsesTypedFrame(t *testing.T) {
 }
 
 func TestCompileObjectMultipleResultUsesPointerBTFABI(t *testing.T) {
-	object, err := testCompileObject("testdata/abi.go", "MultiResultAggregateLayout", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	object, err := testCompileObject("testdata/calls.go", "MultiResultAggregateLayout", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("CompileObject() error = %v", err)
 	}
@@ -5317,7 +5321,7 @@ func TestCompileObjectMultipleResultUsesPointerBTFABI(t *testing.T) {
 }
 
 func TestCompileObjectFiveResultABIMatchesTypedLayout(t *testing.T) {
-	object, err := testCompileObject("testdata/abi.go", "ABIFrameFiveResults", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	object, err := testCompileObject("testdata/calls.go", "ABIFrameFiveResults", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("CompileObject() error = %v", err)
 	}
@@ -5376,23 +5380,23 @@ func TestCompileObjectFrameABIUsesTypedFrames(t *testing.T) {
 		pointerArgument bool
 	}{
 		{
-			file: "testdata/abi.go", entry: "CallABISixArguments", kind: ebpf.TracePoint,
+			file: "testdata/calls.go", entry: "CallABISixArguments", kind: ebpf.TracePoint,
 			argumentOffsets: []btf.Bits{0, 32, 64, 96, 128, 160}, resultOffsets: []btf.Bits{0},
 		},
 		{
-			file: "testdata/abi.go", entry: "MultipleResultsExceedArgumentRegisters", kind: ebpf.TracePoint,
+			file: "testdata/calls.go", entry: "MultipleResultsExceedArgumentRegisters", kind: ebpf.TracePoint,
 			argumentOffsets: []btf.Bits{0, 32, 64, 96, 128}, resultOffsets: []btf.Bits{0, 32},
 		},
 		{
-			file: "testdata/abi.go", entry: "ABIFrameTwelveArguments", kind: ebpf.XDP,
+			file: "testdata/calls.go", entry: "ABIFrameTwelveArguments", kind: ebpf.XDP,
 			argumentOffsets: []btf.Bits{0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352}, resultOffsets: []btf.Bits{0},
 		},
 		{
-			file: "testdata/abi.go", entry: "ABIFrameMixedTuple", kind: ebpf.XDP,
+			file: "testdata/calls.go", entry: "ABIFrameMixedTuple", kind: ebpf.XDP,
 			argumentOffsets: []btf.Bits{0, 64, 128, 192, 224}, resultOffsets: []btf.Bits{0, 64},
 		},
 		{
-			file: "testdata/abi.go", entry: "ABIFrameSixArguments", kind: ebpf.XDP,
+			file: "testdata/calls.go", entry: "ABIFrameSixArguments", kind: ebpf.XDP,
 			argumentOffsets: []btf.Bits{0, 32, 64, 96, 128, 160}, resultOffsets: []btf.Bits{0},
 		},
 		{
@@ -5404,7 +5408,7 @@ func TestCompileObjectFrameABIUsesTypedFrames(t *testing.T) {
 			argumentOffsets: []btf.Bits{0, 64}, resultOffsets: []btf.Bits{0}, sliceDescriptor: true, sliceField: 1,
 		},
 		{
-			file: "testdata/builtins.go", entry: "NewExpressionEvaluatedOnce", kind: ebpf.XDP,
+			file: "testdata/memory.go", entry: "NewExpressionEvaluatedOnce", kind: ebpf.XDP,
 			argumentOffsets: []btf.Bits{0, 64}, resultOffsets: []btf.Bits{0}, pointerArgument: true,
 		},
 	}
@@ -5478,7 +5482,7 @@ func TestCompileObjectFrameABIUsesTypedFrames(t *testing.T) {
 func TestKernel_ABI_CallRegisters(t *testing.T) {
 	subject(t, subjectSubprogramABI)
 	requireKernelTests(t)
-	collection, err := kernelTestCollection(t, "internal/testdata/abi.go", "CallABIRegisters", ebpf.TracePoint)
+	collection, err := kernelTestCollection(t, "internal/testdata/calls.go", "CallABIRegisters", ebpf.TracePoint)
 	if permissionUnavailable(err) {
 		t.Fatalf("kernel tracepoint collection loading is unavailable in the enabled integration job: %v", err)
 	}
@@ -5552,7 +5556,7 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 	}
 
 	dir := writeTempRuraqModule(t, map[string]string{
-		"trampoline.go": readTestdataCase(t, "trampoline_variadics", "trampoline.go"),
+		"trampoline.go": readTestdataCase(t, "packages", "trampoline/trampoline.go"),
 	})
 	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, EnableCORE: true, KernelBTF: refBTF})
 	if err != nil {
@@ -5564,7 +5568,7 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 
 	// Negative: heterogeneous variadic tail must be rejected.
 	badDir := writeTempRuraqModule(t, map[string]string{
-		"bad.go": readTestdataCase(t, "trampoline_variadics", "bad.go"),
+		"bad.go": readTestdataCase(t, "rejections", "trampoline/bad.go"),
 	})
 	if _, err := CompilePackageELFs(badDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF}); err == nil || !strings.Contains(err.Error(), "homogeneous") {
 		t.Fatalf("heterogeneous variadic = %v, want homogeneous error", err)
@@ -5573,7 +5577,7 @@ func TestCompileTrampolineVariadicsAndPointers(t *testing.T) {
 
 func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 	baseDir := writeTempRuraqModule(t, map[string]string{
-		"base.go": readTestdataCase(t, "bpf_export_freplace", "base.go"),
+		"base.go": readTestdataCase(t, "packages", "freplace/base.go"),
 	})
 	baseObjs, err := CompilePackageELFs(baseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -5596,7 +5600,7 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 
 	// Compile extension package referencing base.bpf.o via //ruraq:section freplace/packet_verdict.
 	extDir := writeTempRuraqModule(t, map[string]string{
-		"ext.go": readTestdataCase(t, "bpf_export_freplace", "ext.go"),
+		"ext.go": readTestdataCase(t, "packages", "freplace/ext.go"),
 	})
 	if err := os.WriteFile(filepath.Join(extDir, "base.bpf.o"), baseELF, 0o644); err != nil {
 		t.Fatal(err)
@@ -5615,7 +5619,7 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 
 	// Bare //ruraq:export defaults the BTF GlobalFunc symbol to the Go function name.
 	bareBaseDir := writeTempRuraqModule(t, map[string]string{
-		"base.go": readTestdataCase(t, "bpf_export_freplace", "base_2.go"),
+		"base.go": readTestdataCase(t, "packages", "freplace/base_2.go"),
 	})
 	bareBaseObjs, err := CompilePackageELFs(bareBaseDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
@@ -5634,7 +5638,7 @@ func TestCompileBPFExportFreplaceAndPreflight(t *testing.T) {
 		t.Fatalf("EvaluatePayload linkage = %v, want GlobalFunc", bareExportedFn.Linkage)
 	}
 	bareExtDir := writeTempRuraqModule(t, map[string]string{
-		"ext.go": readTestdataCase(t, "bpf_export_freplace", "ext_2.go"),
+		"ext.go": readTestdataCase(t, "packages", "freplace/ext_2.go"),
 	})
 	if err := os.WriteFile(filepath.Join(bareExtDir, "base.bpf.o"), bareBaseELF, 0o644); err != nil {
 		t.Fatal(err)
@@ -6317,7 +6321,7 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 }
 
 func TestEntryErrnoABI(t *testing.T) {
-	path := "testdata/abi.go"
+	path := "testdata/calls.go"
 	compiler := newCompiler()
 	for _, tc := range []struct {
 		name   string
@@ -6425,7 +6429,7 @@ func TestCompileBoolReturnMaskAndZeroAggregateReturn(t *testing.T) {
 	})
 
 	t.Run("zero_aggregate_multi_return", func(t *testing.T) {
-		object, err := testCompileObject("testdata/abi.go", "ZeroAggregateMultiReturn", ebpf.XDP, &Options{License: "GPL"})
+		object, err := testCompileObject("testdata/calls.go", "ZeroAggregateMultiReturn", ebpf.XDP, &Options{License: "GPL"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -6456,7 +6460,7 @@ func TestCompileGenericInstantiation(t *testing.T) {
 		"GenericAlias",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			const source = "testdata/generics.go"
+			const source = "testdata/structs.go"
 			program, err := testCompileFile(source, entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
@@ -6631,7 +6635,7 @@ func TestIRStackMemoryInvalidationPreservesPointerProvenance(t *testing.T) {
 }
 
 func TestMemoryRegionResolverTracksBuiltinNewAsStackStorage(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/builtins.go", "NewExpressionSnapshot")
+	module := buildIRFixtureFrom(t, "testdata/memory.go", "NewExpressionSnapshot")
 	function := module.Entry
 	var allocation ValueID
 	for _, block := range function.Blocks {
@@ -6676,7 +6680,7 @@ func TestRepeatedDeferPlanProvesBoundAndArgumentStorage(t *testing.T) {
 		{function: "DeferInLoop", maxCalls: 2, total: 24},
 		{function: "DeferEightCalls", maxCalls: 8, total: 72},
 	} {
-		module := buildIRFixtureFrom(t, "testdata/unwind.go", test.function)
+		module := buildIRFixtureFrom(t, "testdata/async.go", test.function)
 		functionIR := module.Entry
 		if functionIR == nil || functionIR.Name != test.function {
 			t.Fatalf("module IR has no %s entry", test.function)
@@ -6698,7 +6702,7 @@ func TestRepeatedDeferPlanProvesBoundAndArgumentStorage(t *testing.T) {
 }
 
 func TestNonEscapingAllocationMayCrossAliasedFrameArguments(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/abi.go", "ABIFramePointerAlias")
+	module := buildIRFixtureFrom(t, "testdata/calls.go", "ABIFramePointerAlias")
 	var allocationIR *InstructionIR
 	for _, block := range module.Entry.Blocks {
 		for _, instruction := range block.Instructions {
@@ -6909,7 +6913,7 @@ func TestCompileRangeForms(t *testing.T) {
 		"DynamicIntegerRange",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/control_flow.go", entry, ebpf.XDP)
+			program, err := compileTestProgram(t, "testdata/control.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile(%s) error = %v", entry, err)
 			}
@@ -6919,7 +6923,7 @@ func TestCompileRangeForms(t *testing.T) {
 		})
 	}
 
-	program, err := testCompileFile("testdata/control_flow.go", "RangeNilPointerArrayValues", ebpf.XDP)
+	program, err := testCompileFile("testdata/control.go", "RangeNilPointerArrayValues", ebpf.XDP)
 	if err == nil || program != nil || !strings.Contains(err.Error(), "stack pointer dereference has no valid allocation and bounds proof (cannot be proven safe)") {
 		t.Fatalf("CompileFile(RangeNilPointerArrayValues) = (%v, %v), want unproved pointer rejection", program, err)
 	}
@@ -6933,10 +6937,10 @@ func TestCompileArrayAndStructValues(t *testing.T) {
 		{file: "testdata/structs.go", entry: "StructCopy"},
 		{file: "testdata/structs.go", entry: "StructArgument"},
 		{file: "testdata/structs.go", entry: "StructResult"},
-		{file: "testdata/arrays.go", entry: "ArrayCopy"},
-		{file: "testdata/arrays.go", entry: "ArrayArgument"},
-		{file: "testdata/arrays.go", entry: "ArrayResult"},
-		{file: "testdata/arrays.go", entry: "ArrayStructValueIndex"},
+		{file: "testdata/slices.go", entry: "ArrayCopy"},
+		{file: "testdata/slices.go", entry: "ArrayArgument"},
+		{file: "testdata/slices.go", entry: "ArrayResult"},
+		{file: "testdata/slices.go", entry: "ArrayStructValueIndex"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
 			program, err := compileTestProgram(t, test.file, test.entry, ebpf.XDP)
@@ -6972,7 +6976,7 @@ func TestCompileConcreteMethods(t *testing.T) {
 func TestCompileGenericInstances(t *testing.T) {
 	for _, entry := range []string{"GenericMaxSigned", "GenericMaxUnsigned"} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/generics.go", entry, ebpf.XDP)
+			program, err := compileTestProgram(t, "testdata/structs.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile(%s) error = %v", entry, err)
 			}
@@ -6992,7 +6996,7 @@ func TestGenericInstancesUseConcreteSignedness(t *testing.T) {
 		{entry: "GenericMaxUnsigned", want: asm.JGT},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/generics.go", test.entry, ebpf.XDP)
+			program, err := compileTestProgram(t, "testdata/structs.go", test.entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -8872,7 +8876,7 @@ func TestAtomicAddressRequiresFixedNaturalAlignment(t *testing.T) {
 func TestAtomicLocalEntriesCompileAndSharedStateRejects(t *testing.T) {
 	for _, test := range atomicLocalCases {
 		t.Run(test.entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/atomic.go", test.entry, ebpf.XDP)
+			spec, err := testCompileFile("testdata/async.go", test.entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -8882,11 +8886,11 @@ func TestAtomicLocalEntriesCompileAndSharedStateRejects(t *testing.T) {
 		})
 	}
 
-	spec, err := testCompileFile("testdata/atomic.go", "AtomicSharedGlobalUnsupported", ebpf.XDP)
+	spec, err := testCompileFile("testdata/async.go", "AtomicSharedGlobalUnsupported", ebpf.XDP)
 	if err == nil || spec != nil || !strings.Contains(err.Error(), "requires a sync/atomic typed value") {
 		t.Fatalf("legacy raw shared atomic CompileFile() = (%v, %v), want a typed-global requirement", spec, err)
 	}
-	if !strings.Contains(err.Error(), "atomic.go:") {
+	if !strings.Contains(err.Error(), "async.go:") {
 		t.Fatalf("legacy raw shared atomic diagnostic %q has no source location", err)
 	}
 }
@@ -8900,7 +8904,7 @@ func TestAtomicPackageGlobalsLowerTruraqAtomics(t *testing.T) {
 		"AtomicGlobalInt32AndUint32",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/atomic.go", entry, ebpf.TracePoint, &Options{License: "GPL"})
+			object, err := testCompileObject("testdata/async.go", entry, ebpf.TracePoint, &Options{License: "GPL"})
 			if err != nil {
 				t.Fatalf("CompileObject(%s): %v", entry, err)
 			}
@@ -9078,7 +9082,7 @@ func TestSyncAtomicUsesPrivateStackSubsetAndRejectsPointerValues(t *testing.T) {
 	}
 	for _, entry := range supported {
 		t.Run(entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/atomic.go", entry, ebpf.TracePoint)
+			spec, err := testCompileFile("testdata/async.go", entry, ebpf.TracePoint)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -9097,11 +9101,11 @@ func TestSyncAtomicUsesPrivateStackSubsetAndRejectsPointerValues(t *testing.T) {
 	}
 	for _, test := range unsupported {
 		t.Run(test.entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/atomic.go", test.entry, ebpf.TracePoint)
+			spec, err := testCompileFile("testdata/async.go", test.entry, ebpf.TracePoint)
 			if err == nil || spec != nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("CompileFile() = (%v, %v), want error containing %q", spec, err, test.want)
 			}
-			if !strings.Contains(err.Error(), "atomic.go:") {
+			if !strings.Contains(err.Error(), "async.go:") {
 				t.Fatalf("error %q does not identify a source position", err)
 			}
 		})
@@ -9109,7 +9113,7 @@ func TestSyncAtomicUsesPrivateStackSubsetAndRejectsPointerValues(t *testing.T) {
 }
 
 func TestSyncAtomicResolutionUsesDeclarationIdentity(t *testing.T) {
-	spec, err := testCompileFile("testdata/atomic.go", "LocalAtomicLookalike", ebpf.TracePoint)
+	spec, err := testCompileFile("testdata/async.go", "LocalAtomicLookalike", ebpf.TracePoint)
 	if err != nil {
 		t.Fatalf("CompileFile() error = %v", err)
 	}
@@ -9119,7 +9123,7 @@ func TestSyncAtomicResolutionUsesDeclarationIdentity(t *testing.T) {
 }
 
 func TestAtomicArrayAdd(t *testing.T) {
-	object, err := testCompileObject("testdata/atomic.go", "AtomicArrayAdd", ebpf.TracePoint, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/async.go", "AtomicArrayAdd", ebpf.TracePoint, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9157,11 +9161,11 @@ func TestCompileCollection(t *testing.T) {
 		maxEntries uint32
 		helper     asm.BuiltinFunc
 	}{
-		{file: "testdata/bpf_maps.go", entry: "HashLookup", kind: ebpf.XDP, mapName: "Counts", mapType: ebpf.Hash, keySize: 4, valueSize: 8, maxEntries: 128, helper: asm.FnMapLookupElem},
-		{file: "testdata/bpf_maps.go", entry: "ArrayUpdate", kind: ebpf.TracePoint, mapName: "Results", mapType: ebpf.Array, keySize: 4, valueSize: 4, maxEntries: 8, helper: asm.FnMapUpdateElem},
-		{file: "testdata/bpf_maps.go", entry: "EmitEvent", kind: ebpf.TracePoint, mapName: "Events", mapType: ebpf.RingBuf, maxEntries: 1 << 20, helper: asm.FnRingbufSubmit},
-		{file: "testdata/tracepoint.go", entry: "TracepointRingbufEvent", kind: ebpf.TracePoint, mapName: "HelloEvents", dataMaps: 1, mapType: ebpf.RingBuf, maxEntries: 1 << 20, helper: asm.FnRingbufSubmit},
-		{file: "testdata/tracepoint_process.go", entry: "TracepointProcessEvent", kind: ebpf.TracePoint, mapName: "ProcessEvents", dataMaps: 1, mapType: ebpf.RingBuf, maxEntries: 1 << 20, helper: asm.FnRingbufSubmit},
+		{file: "testdata/maps.go", entry: "HashLookup", kind: ebpf.XDP, mapName: "Counts", mapType: ebpf.Hash, keySize: 4, valueSize: 8, maxEntries: 128, helper: asm.FnMapLookupElem},
+		{file: "testdata/maps.go", entry: "ArrayUpdate", kind: ebpf.TracePoint, mapName: "Results", mapType: ebpf.Array, keySize: 4, valueSize: 4, maxEntries: 8, helper: asm.FnMapUpdateElem},
+		{file: "testdata/maps.go", entry: "EmitEvent", kind: ebpf.TracePoint, mapName: "Events", mapType: ebpf.RingBuf, maxEntries: 1 << 20, helper: asm.FnRingbufSubmit},
+		{file: "testdata/tracing.go", entry: "TracepointRingbufEvent", kind: ebpf.TracePoint, mapName: "HelloEvents", dataMaps: 1, mapType: ebpf.RingBuf, maxEntries: 1 << 20, helper: asm.FnRingbufSubmit},
+		{file: "testdata/tracing.go", entry: "TracepointProcessEvent", kind: ebpf.TracePoint, mapName: "ProcessEvents", dataMaps: 1, mapType: ebpf.RingBuf, maxEntries: 1 << 20, helper: asm.FnRingbufSubmit},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -9206,7 +9210,7 @@ func TestCompileCollectionSpinLocks(t *testing.T) {
 		{entry: "SpinLockArray", mapName: "SpinArray", kind: ebpf.XDP, mapType: ebpf.Array},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/bpf_maps.go", test.entry, test.kind, &Options{License: "GPL", EnableBTF: true, EnableCORE: test.core})
+			object, err := testCompileObject("testdata/maps.go", test.entry, test.kind, &Options{License: "GPL", EnableBTF: true, EnableCORE: test.core})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -9275,7 +9279,7 @@ func TestCompileCollectionRejectsInvalidSpinLocks(t *testing.T) {
 		{entry: "SpinLockTaskStorage", kind: ebpf.TracePoint, want: "sync.Mutex is not supported by task storage map values"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/bpf_maps.go", test.entry, test.kind)
+			collection, err := testCompileCollection("testdata/maps.go", test.entry, test.kind)
 			if err == nil || collection != nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("CompileCollection() = (%v, %v), want error containing %q", collection, err, test.want)
 			}
@@ -9289,8 +9293,8 @@ func TestCompileFileRejectsMapDependencies(t *testing.T) {
 		entry string
 		kind  ebpf.ProgramType
 	}{
-		{file: "testdata/bpf_maps.go", entry: "HashLookup", kind: ebpf.XDP},
-		{file: "testdata/bpf_maps.go", entry: "EmitEvent", kind: ebpf.TracePoint},
+		{file: "testdata/maps.go", entry: "HashLookup", kind: ebpf.XDP},
+		{file: "testdata/maps.go", entry: "EmitEvent", kind: ebpf.TracePoint},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -9308,11 +9312,11 @@ func TestCompileCollectionRejectsInvalidMapAndRingBufferOperations(t *testing.T)
 		entry string
 		want  string
 	}{
-		{file: "testdata/bpf_maps.go", entry: "UncheckedLookup", want: "checked against nil"},
-		{file: "testdata/bpf_maps.go", entry: "DynamicMapLookup", want: "positive constant MaxEntries"},
-		{file: "testdata/bpf_maps.go", entry: "StringKeyLookup", want: "fixed-layout keys"},
-		{file: "testdata/bpf_maps.go", entry: "InvalidEvent", want: "event composed of fixed-size scalar fields"},
-		{file: "testdata/bpf_maps.go", entry: "InvalidRingCapacity", want: "positive constant"},
+		{file: "testdata/maps.go", entry: "UncheckedLookup", want: "checked against nil"},
+		{file: "testdata/maps.go", entry: "DynamicMapLookup", want: "positive constant MaxEntries"},
+		{file: "testdata/maps.go", entry: "StringKeyLookup", want: "fixed-layout keys"},
+		{file: "testdata/maps.go", entry: "InvalidEvent", want: "event composed of fixed-size scalar fields"},
+		{file: "testdata/maps.go", entry: "InvalidRingCapacity", want: "positive constant"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -9329,7 +9333,7 @@ func TestKernel_BPFMaps_ArrayUpdate(t *testing.T) {
 	t.Parallel()
 	requireKernelTests(t)
 
-	collection, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "ArrayUpdate", ebpf.TracePoint)
+	collection, err := kernelTestCollection(t, "internal/testdata/maps.go", "ArrayUpdate", ebpf.TracePoint)
 	if permissionUnavailable(err) {
 		t.Fatalf("kernel collection loading is unavailable in the enabled integration job: %v", err)
 	}
@@ -9371,7 +9375,7 @@ func TestKernel_BPFMaps_HashLookup(t *testing.T) {
 	subject(t, subjectMapHash)
 	t.Parallel()
 	requireKernelTests(t)
-	collection, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "HashLookup", ebpf.XDP)
+	collection, err := kernelTestCollection(t, "internal/testdata/maps.go", "HashLookup", ebpf.XDP)
 	if permissionUnavailable(err) {
 		t.Fatalf("kernel XDP collection loading is unavailable in the enabled integration job: %v", err)
 	}
@@ -9409,7 +9413,7 @@ func TestKernel_BPFMaps_CollectionIsolation(t *testing.T) {
 
 	load := func(t *testing.T) (*ebpf.Collection, *ebpf.Program) {
 		t.Helper()
-		collection, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "ArrayUpdateXDP", ebpf.XDP)
+		collection, err := kernelTestCollection(t, "internal/testdata/maps.go", "ArrayUpdateXDP", ebpf.XDP)
 		if err != nil {
 			t.Fatalf("load isolated collection: %v", err)
 		}
@@ -9455,7 +9459,7 @@ func TestKernel_BPFMaps_RingBuffer(t *testing.T) {
 	t.Parallel()
 	requireKernelTests(t)
 
-	collection, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "EmitEvent", ebpf.TracePoint)
+	collection, err := kernelTestCollection(t, "internal/testdata/maps.go", "EmitEvent", ebpf.TracePoint)
 	if permissionUnavailable(err) {
 		t.Fatalf("kernel collection loading is unavailable in the enabled integration job: %v", err)
 	}
@@ -9536,7 +9540,7 @@ func TestCompileMapOperationContracts(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
 			opts := &Options{License: "GPL", Section: tc.section, EnableBTF: true, EnableCORE: tc.core}
-			obj, err := testCompileObject("testdata/bpf_maps.go", tc.entry, tc.kind, opts)
+			obj, err := testCompileObject("testdata/maps.go", tc.entry, tc.kind, opts)
 			if err != nil {
 				t.Fatalf("CompileObject(%s): %v", tc.entry, err)
 			}
@@ -9602,7 +9606,7 @@ func TestCompileMapRejectsInvalidOperationContracts(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.entry, func(t *testing.T) {
 			opts := &Options{License: "GPL", Section: tc.section, EnableBTF: true, EnableCORE: true}
-			obj, err := testCompileObject("testdata/bpf_maps.go", tc.entry, tc.kind, opts)
+			obj, err := testCompileObject("testdata/maps.go", tc.entry, tc.kind, opts)
 			if err == nil || obj != nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("CompileObject(%s) = (%d bytes, %v), want error containing %q", tc.entry, len(obj), err, tc.want)
 			}
@@ -9611,7 +9615,7 @@ func TestCompileMapRejectsInvalidOperationContracts(t *testing.T) {
 }
 
 func TestAggregateMapUpdateKeepsHelperArgumentsLive(t *testing.T) {
-	obj, err := testCompileObject("testdata/bpf_maps.go", "AggregateMapOp", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	obj, err := testCompileObject("testdata/maps.go", "AggregateMapOp", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9666,7 +9670,7 @@ func TestKernel_BPFMaps_HashDelete(t *testing.T) {
 	subject(t, subjectMapHash)
 	t.Parallel()
 	requireKernelTests(t)
-	coll, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "HashDeleteOp", ebpf.XDP)
+	coll, err := kernelTestCollection(t, "internal/testdata/maps.go", "HashDeleteOp", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9691,7 +9695,7 @@ func TestKernel_BPFMaps_AggregateLayout(t *testing.T) {
 	subject(t, subjectMapHash)
 	t.Parallel()
 	requireKernelTests(t)
-	coll, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "AggregateMapOp", ebpf.XDP)
+	coll, err := kernelTestCollection(t, "internal/testdata/maps.go", "AggregateMapOp", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9707,7 +9711,7 @@ func TestKernel_BPFMaps_PerCPUAndLRU(t *testing.T) {
 	requireKernelTests(t)
 	for _, entry := range []string{"PerCPUHashOp", "PerCPUArrayOp", "LRUHashOp", "LRUPerCPUHashOp"} {
 		t.Run(entry, func(t *testing.T) {
-			coll, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", entry, ebpf.XDP)
+			coll, err := kernelTestCollection(t, "internal/testdata/maps.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -9723,7 +9727,7 @@ func TestKernel_BPFMaps_LPMTrie(t *testing.T) {
 	subject(t, subjectMapLPMTrie)
 	t.Parallel()
 	requireKernelTests(t)
-	coll, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "LPMTrieIPv4Op", ebpf.XDP)
+	coll, err := kernelTestCollection(t, "internal/testdata/maps.go", "LPMTrieIPv4Op", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9758,7 +9762,7 @@ func TestKernel_BPFMaps_QueueStackBloom(t *testing.T) {
 				}
 				m.Close()
 			}
-			coll, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", entry, ebpf.XDP)
+			coll, err := kernelTestCollection(t, "internal/testdata/maps.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -9774,7 +9778,7 @@ func TestKernel_BPFMaps_RingSend(t *testing.T) {
 	subject(t, subjectMapRingBuffer)
 	t.Parallel()
 	requireKernelTests(t)
-	coll, err := kernelTestCollection(t, "internal/testdata/bpf_maps.go", "RingSend", ebpf.XDP)
+	coll, err := kernelTestCollection(t, "internal/testdata/maps.go", "RingSend", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9794,7 +9798,7 @@ func TestKernel_Packets_XDPAdjustHeadTail(t *testing.T) {
 	subject(t, subjectProgramXDP)
 	t.Parallel()
 	requireKernelTests(t)
-	coll, err := kernelTestCollection(t, "internal/testdata/xdp.go", "XDPAdjustHeadTail", ebpf.XDP)
+	coll, err := kernelTestCollection(t, "internal/testdata/network.go", "XDPAdjustHeadTail", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9812,7 +9816,7 @@ func TestKernel_Packets_XDPAdjustHeadTail(t *testing.T) {
 func TestMapsNativeOperations(t *testing.T) {
 	for _, entry := range []string{"NativeMapCount", "NativeMapArray", "NativeMapPerCPU", "NativeMapShared"} {
 		t.Run(entry, func(t *testing.T) {
-			spec, err := testCompileCollection("testdata/bpf_maps.go", entry, ebpf.TracePoint)
+			spec, err := testCompileCollection("testdata/maps.go", entry, ebpf.TracePoint)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -9835,7 +9839,7 @@ func TestMapsNativeOperations(t *testing.T) {
 func TestMapsRingSelect(t *testing.T) {
 	for _, name := range []string{"NativeRingEmit", "NativeRingShared"} {
 		t.Run(name, func(t *testing.T) {
-			spec, err := testCompileCollection("testdata/bpf_maps.go", name, ebpf.TracePoint)
+			spec, err := testCompileCollection("testdata/maps.go", name, ebpf.TracePoint)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -9861,7 +9865,7 @@ func TestMapsRingSelect(t *testing.T) {
 }
 
 func TestMapsInspectPacket(t *testing.T) {
-	spec, err := testCompileCollection("testdata/bpf_maps.go", "NativeInspectPacketEntry", ebpf.XDP)
+	spec, err := testCompileCollection("testdata/maps.go", "NativeInspectPacketEntry", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -9884,7 +9888,7 @@ func TestMapsResourceRejections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.entry, func(t *testing.T) {
-			_, err := testCompileCollection("testdata/bpf_maps.go", tc.entry, ebpf.TracePoint)
+			_, err := testCompileCollection("testdata/maps.go", tc.entry, ebpf.TracePoint)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, tc.want)
 			}
@@ -10053,28 +10057,28 @@ func TestMapDirectivePinning(t *testing.T) {
 }
 
 func TestNativePointerMapValue(t *testing.T) {
-	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapInPlace", ebpf.XDP, &Options{License: "GPL"}); err != nil {
+	if _, err := testCompileObject("testdata/maps.go", "NativePointerMapInPlace", ebpf.XDP, &Options{License: "GPL"}); err != nil {
 		t.Fatalf("NativePointerMapInPlace compile error: %v", err)
 	}
-	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapNilStoreRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "nil") {
+	if _, err := testCompileObject("testdata/maps.go", "NativePointerMapNilStoreRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "nil") {
 		t.Fatalf("NativePointerMapNilStoreRejected error = %v, want nil rejection", err)
 	}
-	if _, err := testCompileObject("testdata/bpf_maps.go", "NativePointerMapCrossMapStoreRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "local value address") {
+	if _, err := testCompileObject("testdata/maps.go", "NativePointerMapCrossMapStoreRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil || !strings.Contains(err.Error(), "local value address") {
 		t.Fatalf("NativePointerMapCrossMapStoreRejected error = %v, want cross-map pointer rejection", err)
 	}
 }
 
 func TestNativeStackLPMBloomAndCallers(t *testing.T) {
-	if _, err := testCompileObject("testdata/bpf_maps.go", "StackBadIndex", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/maps.go", "StackBadIndex", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("StackBadIndex unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/bpf_maps.go", "LPMDirectLookupRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/maps.go", "LPMDirectLookupRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("LPMDirectLookupRejected unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/bpf_maps.go", "BloomDeleteRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/maps.go", "BloomDeleteRejected", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("BloomDeleteRejected unexpectedly compiled")
 	}
-	if _, err := testCompileObject("testdata/bpf_maps.go", "CallersNonZeroSkipRejected", ebpf.TracePoint, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/maps.go", "CallersNonZeroSkipRejected", ebpf.TracePoint, &Options{License: "GPL"}); err == nil {
 		t.Fatal("CallersNonZeroSkipRejected unexpectedly compiled")
 	}
 }
@@ -10819,7 +10823,7 @@ func readCOREArtifact(t *testing.T) []byte {
 	dir := os.Getenv("RURAQ_ARTIFACT_DIR")
 	if dir == "" {
 		object, err := kernelTestObject(t, kernelProgramArtifact{
-			source: "internal/testdata/core_task_portability.go",
+			source: "internal/testdata/objects.go",
 			entry:  entry,
 			kind:   ebpf.TracePoint,
 		}, &Options{License: "GPL", EnableCORE: true})
@@ -10938,7 +10942,7 @@ func TestCompileStructOpsRegistration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			object, err := testCompileObject("testdata/struct_ops.go", "StructOpsRegister", ebpf.StructOps,
+			object, err := testCompileObject("testdata/tracing.go", "StructOpsRegister", ebpf.StructOps,
 				&Options{License: "GPL", KernelBTF: reference})
 			if test.want != "" {
 				if err == nil || !strings.Contains(err.Error(), test.want) {
@@ -11014,7 +11018,7 @@ func TestKernel_BTF_StructOpsRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	artifact := kernelProgramArtifact{source: "internal/testdata/struct_ops.go", entry: "StructOpsRegister", kind: ebpf.StructOps}
+	artifact := kernelProgramArtifact{source: "internal/testdata/tracing.go", entry: "StructOpsRegister", kind: ebpf.StructOps}
 	options := &Options{License: "GPL", KernelBTF: reference}
 	object, _, err := compileKernelObject(artifact, options, false)
 	if err != nil {
@@ -11096,8 +11100,10 @@ func TestCompileMultiMemberStructOpsTables(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dir := filepath.Join("testdata", "structops")
-	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF})
+	dir, ov := overlaySinglePackageCase(t, "structops", map[string]string{
+		"ops.go": readTestdataCase(t, "packages", "structops/ops.go"),
+	})
+	objs, err := CompilePackageELFs(dir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF, Overlay: ov})
 	if err != nil {
 		t.Fatalf("CompilePackageELFs: %v", err)
 	}
@@ -11113,10 +11119,10 @@ func TestCompileMultiMemberStructOpsTables(t *testing.T) {
 	}
 
 	// Partial selection via -entry and -split must be rejected for multi-member table OpsA.
-	if _, err := CompilePackageELFs(dir, []string{"."}, "InitA", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF}); err == nil || !strings.Contains(err.Error(), "cannot be partially selected") {
+	if _, err := CompilePackageELFs(dir, []string{"."}, "InitA", &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF, Overlay: ov}); err == nil || !strings.Contains(err.Error(), "cannot be partially selected") {
 		t.Fatalf("partial -entry = %v, want partial selection error", err)
 	}
-	if _, err := newCompiler().CompilePackages(dir, []string{"."}, "", true, &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF}); err == nil || !strings.Contains(err.Error(), "cannot be split") {
+	if _, err := newCompiler().CompilePackages(dir, []string{"."}, "", true, &Options{License: "GPL", EnableBTF: true, KernelBTF: refBTF, Overlay: ov}); err == nil || !strings.Contains(err.Error(), "cannot be split") {
 		t.Fatalf("split multi-member table = %v, want split rejection error", err)
 	}
 }
@@ -12088,7 +12094,7 @@ func TestCompileObjectBufferedChannelParameterUsesStaticIdentityBTF(t *testing.T
 }
 
 func TestSemanticValidationAcceptsProvenLocalChannelSend(t *testing.T) {
-	program, err := testCompileFile("testdata/semantic.go", "ReachableChannelSend", ebpf.TracePoint)
+	program, err := testCompileFile("testdata/calls.go", "ReachableChannelSend", ebpf.TracePoint)
 	if err != nil {
 		t.Fatalf("CompileFile() error = %v, want a proven ready local send to compile", err)
 	}
@@ -12241,8 +12247,8 @@ func TestPotentiallyBlockingChannelDiagnosticsIncludeIdentityAndWitness(t *testi
 		message  string
 		details  []string
 	}{
-		{file: "testdata/semantic.go", entry: "ReachableChannelReceive", kind: ebpf.TracePoint, identity: "invocation-local channel", message: "channel identity:"},
-		{file: "testdata/semantic.go", entry: "ReachableSelect", kind: ebpf.TracePoint, identity: "RuntimeChannel", message: "communications:", details: []string{"there is no default"}},
+		{file: "testdata/calls.go", entry: "ReachableChannelReceive", kind: ebpf.TracePoint, identity: "invocation-local channel", message: "channel identity:"},
+		{file: "testdata/calls.go", entry: "ReachableSelect", kind: ebpf.TracePoint, identity: "RuntimeChannel", message: "communications:", details: []string{"there is no default"}},
 		{file: "testdata/channels.go", entry: "ChannelBlockingSend", kind: ebpf.XDP, identity: "ChannelFullQueue", message: "channel identity:"},
 		{file: "testdata/channels.go", entry: "ChannelBlockingReceive", kind: ebpf.XDP, identity: "ChannelFullQueue", message: "channel identity:"},
 		{file: "testdata/channels.go", entry: "ChannelBlockingSelect", kind: ebpf.XDP, identity: "ChannelFullQueue", message: "communications:", details: []string{"there is no default"}},
@@ -14056,7 +14062,7 @@ var complexArithmeticEntries = [...]string{
 func TestCompileComplexArithmeticEntries(t *testing.T) {
 	for _, entry := range complexArithmeticEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/complex.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14070,7 +14076,7 @@ func TestCompileComplexArithmeticEntries(t *testing.T) {
 func TestCompileComplexArithmeticBTFELFRoundTrip(t *testing.T) {
 	for _, entry := range complexArithmeticEntries {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/complex.go", entry, ebpf.XDP,
+			object, err := testCompileObject("testdata/numeric.go", entry, ebpf.XDP,
 				&Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("compile BTF object: %v", err)
@@ -14091,7 +14097,7 @@ var complexWidthConversionEntries = [...]string{"Complex64To128", "Complex128To6
 func TestCompileComplexWidthConversions(t *testing.T) {
 	for _, entry := range complexWidthConversionEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/complex.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14105,7 +14111,7 @@ func TestCompileComplexWidthConversions(t *testing.T) {
 func TestCompileComplexWidthConversionsBTFELFRoundTrip(t *testing.T) {
 	for _, entry := range complexWidthConversionEntries {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/complex.go", entry, ebpf.XDP,
+			object, err := testCompileObject("testdata/numeric.go", entry, ebpf.XDP,
 				&Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("compile BTF object: %v", err)
@@ -14353,7 +14359,7 @@ func TestEmbedFileLessOrder(t *testing.T) {
 }
 
 func TestCompileGoEmbedStringAndBytes(t *testing.T) {
-	obj, err := newCompiler().CompileObject("testdata/embedsig/embed.go", "FilterEmbed", ebpf.XDP, &Options{License: "GPL"})
+	obj, err := testCompileObject("testdata/slices.go", "FilterEmbed", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("CompileObject(FilterEmbed) error = %v", err)
 	}
@@ -14396,23 +14402,23 @@ func TestStructsHostLayoutBTFOmitsMarkersAndRejectsPointers(t *testing.T) {
 }
 
 func TestUnsafeRodataWriteAndUintptrForgeryRejected(t *testing.T) {
-	if _, err := testCompileObject("testdata/unsafe.go", "WriteRodataString", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/memory.go", "WriteRodataString", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("WriteRodataString compiled, want compile-time rejection for write through read-only slice")
 	}
-	if _, err := testCompileObject("testdata/unsafe.go", "ForgeUintptr", ebpf.XDP, &Options{License: "GPL"}); err == nil {
+	if _, err := testCompileObject("testdata/memory.go", "ForgeUintptr", ebpf.XDP, &Options{License: "GPL"}); err == nil {
 		t.Fatal("ForgeUintptr compiled, want compile-time rejection for uintptr->unsafe.Pointer forgery")
 	}
 }
 
 func TestIterPullRejectedAtCoroutineBoundary(t *testing.T) {
-	_, err := testCompileObject("testdata/iterators.go", "IterPullRejected", ebpf.XDP, &Options{License: "GPL"})
+	_, err := testCompileObject("testdata/control.go", "IterPullRejected", ebpf.XDP, &Options{License: "GPL"})
 	if err == nil || !strings.Contains(err.Error(), "pull iterators require Go runtime stack-switching coroutines") {
 		t.Fatalf("CompileObject(IterPullRejected) error = %v, want coroutine boundary diagnostic", err)
 	}
 }
 
 func TestByteSwapPeepholeEmitsBPFEnd(t *testing.T) {
-	spec, err := testCompileFile("testdata/stdlib_math.go", "StdlibAuditByteSwapPeephole", ebpf.XDP)
+	spec, err := testCompileFile("testdata/stdlib.go", "StdlibAuditByteSwapPeephole", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(StdlibAuditByteSwapPeephole) error = %v", err)
 	}
@@ -14520,7 +14526,7 @@ var float64ComparisonCases = [...]float64ComparisonCase{
 func TestCompileFloatComparisonEntries(t *testing.T) {
 	for _, entry := range float32ComparisonEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14531,7 +14537,7 @@ func TestCompileFloatComparisonEntries(t *testing.T) {
 	}
 	for _, entry := range float64ComparisonEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14545,7 +14551,7 @@ func TestCompileFloatComparisonEntries(t *testing.T) {
 		"FloatMultipleResults", "FloatAggregateResult",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14556,7 +14562,7 @@ func TestCompileFloatComparisonEntries(t *testing.T) {
 	}
 	for _, entry := range floatMinMaxEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14570,7 +14576,7 @@ func TestCompileFloatComparisonEntries(t *testing.T) {
 func TestCompileFloatNegationEntries(t *testing.T) {
 	for _, entry := range []string{"Float32Negate", "Float64Negate"} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -14628,7 +14634,7 @@ func TestCompileFloatComparisonBTFELFRoundTrip(t *testing.T) {
 	entries = append(entries, "Float32Negate", "Float64Negate")
 	for _, entry := range entries {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/float.go", entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+			object, err := testCompileObject("testdata/numeric.go", entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("CompileObject() error = %v", err)
 			}
@@ -14652,7 +14658,7 @@ func TestCompileFloatComparisonBTFELFRoundTrip(t *testing.T) {
 		{entry: "Float64Less", typeName: "float64", floatSize: 8},
 		{entry: "FloatAggregateResult", typeName: "FloatPair", structFields: 2},
 	} {
-		object, err := testCompileObject("testdata/float.go", test.entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+		object, err := testCompileObject("testdata/numeric.go", test.entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("compile %s BTF object: %v", test.entry, err)
 		}
@@ -15057,7 +15063,7 @@ func formatInteger(value uint64) string {
 func TestCompileFloatNumericConversionEntries(t *testing.T) {
 	for _, entry := range floatNumericConversionEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -15072,7 +15078,7 @@ func TestCompileFloatNumericConversionBTFELFRoundTrip(t *testing.T) {
 	for _, entry := range floatNumericConversionEntries {
 		entry := entry
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/float.go", entry, ebpf.XDP,
+			object, err := testCompileObject("testdata/numeric.go", entry, ebpf.XDP,
 				&Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("compile BTF object: %v", err)
@@ -15218,7 +15224,7 @@ func TestKernel_Float_Conversions(t *testing.T) {
 	for _, entry := range floatNumericConversionEntries {
 		entry := entry
 		t.Run(entry, func(t *testing.T) {
-			program, err := kernelTestXDPProgram(t, "internal/testdata/float.go", entry)
+			program, err := kernelTestXDPProgram(t, "internal/testdata/numeric.go", entry)
 			if err != nil {
 				t.Fatalf("load %s: %v", entry, err)
 			}
@@ -15587,7 +15593,7 @@ func TestRodataBuilderDedupAlignAndEmpty(t *testing.T) {
 
 func TestRodataELFProperties(t *testing.T) {
 	// 1. Deduplication & instruction budget: 4 lookups into 256-byte pop8tab -> 256-byte .rodata, < 250 insns.
-	obj, err := testCompileObject("testdata/stdlib_math.go", "StdlibBitsOnesCount32", ebpf.XDP, &Options{License: "GPL"})
+	obj, err := testCompileObject("testdata/stdlib.go", "StdlibBitsOnesCount32", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile StdlibBitsOnesCount32: %v", err)
 	}
@@ -15604,7 +15610,7 @@ func TestRodataELFProperties(t *testing.T) {
 	}
 
 	// 2. Alignment: 17-byte string + [64]uint32 -> array at offset 20 and emits LDXW.
-	alignObj, err := testCompileObject("testdata/stdlib_bytes.go", "RodataStringAndUint32Array", ebpf.XDP, &Options{License: "GPL"})
+	alignObj, err := testCompileObject("testdata/stdlib.go", "RodataStringAndUint32Array", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataStringAndUint32Array: %v", err)
 	}
@@ -15630,7 +15636,7 @@ func TestRodataELFProperties(t *testing.T) {
 	}
 
 	// 3. Constant-index folding: constStr[5] folds to immediate with no .rodata map.
-	foldObj, err := testCompileObject("testdata/stdlib_bytes.go", "RodataConstIndexFold", ebpf.XDP, &Options{License: "GPL"})
+	foldObj, err := testCompileObject("testdata/stdlib.go", "RodataConstIndexFold", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataConstIndexFold: %v", err)
 	}
@@ -15643,7 +15649,7 @@ func TestRodataELFProperties(t *testing.T) {
 	}
 
 	// 4. Mutability guard: written package-level [32]uint32 stays in .data, not .rodata.
-	mutObj, err := testCompileObject("testdata/stdlib_bytes.go", "RodataMutableArrayNotFrozen", ebpf.XDP, &Options{License: "GPL"})
+	mutObj, err := testCompileObject("testdata/stdlib.go", "RodataMutableArrayNotFrozen", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataMutableArrayNotFrozen: %v", err)
 	}
@@ -15682,7 +15688,7 @@ func TestCompileBoundedNativeGoMaps(t *testing.T) {
 		"NativeNilGoMapReads",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/go_map.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/structs.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile bounded Go map entry: %v", err)
 			}
@@ -15696,7 +15702,7 @@ func TestCompileBoundedNativeGoMaps(t *testing.T) {
 func TestCompileObjectNativeGoMapAggregateKeys(t *testing.T) {
 	for _, entry := range []string{"NativeGoMapPaddedStructKey", "NativeGoMapPaddedStructKeyRange", "NativeGoMapArrayKey", "NativeGoMapFloatSignedZero", "NativeGoMapFloatNaNKey"} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/go_map.go", entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+			object, err := testCompileObject("testdata/structs.go", entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("CompileObject() error = %v", err)
 			}
@@ -15719,22 +15725,22 @@ func TestCompileObjectNativeGoMapAggregateKeys(t *testing.T) {
 }
 
 func TestCompileNativeGoMapRejectsUnboundedMutation(t *testing.T) {
-	program, err := testCompileFile("testdata/go_map.go", "NativeGoMapUpdateInLoopRejected", ebpf.XDP)
-	if err == nil || program != nil || !strings.Contains(err.Error(), "map cardinality is unbounded") || !strings.Contains(err.Error(), "go_map.go:") {
+	program, err := testCompileFile("testdata/structs.go", "NativeGoMapUpdateInLoopRejected", ebpf.XDP)
+	if err == nil || program != nil || !strings.Contains(err.Error(), "map cardinality is unbounded") || !strings.Contains(err.Error(), "structs.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want source-located unbounded map-growth rejection", program, err)
 	}
 }
 
 func TestCompileNativeGoMapRejectsTableAboveStackBudget(t *testing.T) {
-	program, err := testCompileFile("testdata/go_map.go", "NativeGoMapPopulationExceedsStackRejected", ebpf.XDP)
-	if err == nil || program != nil || !strings.Contains(err.Error(), "native map table exceeds the 512-byte stack budget") || !strings.Contains(err.Error(), "go_map.go:") {
+	program, err := testCompileFile("testdata/structs.go", "NativeGoMapPopulationExceedsStackRejected", ebpf.XDP)
+	if err == nil || program != nil || !strings.Contains(err.Error(), "native map table exceeds the 512-byte stack budget") || !strings.Contains(err.Error(), "structs.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want source-located map resource rejection", program, err)
 	}
 }
 
 func TestCompileNilGoMapUpdateRejectsUnwinding(t *testing.T) {
-	program, err := testCompileFile("testdata/go_map.go", "NativeNilGoMapUpdateRejected", ebpf.XDP)
-	if err == nil || program != nil || !strings.Contains(err.Error(), "assignment to a nil Go map panics") || !strings.Contains(err.Error(), "go_map.go:") {
+	program, err := testCompileFile("testdata/structs.go", "NativeNilGoMapUpdateRejected", ebpf.XDP)
+	if err == nil || program != nil || !strings.Contains(err.Error(), "assignment to a nil Go map panics") || !strings.Contains(err.Error(), "structs.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want source-located nil-map panic rejection", program, err)
 	}
 }
@@ -15998,7 +16004,7 @@ func TestCompileNativeGoMapFloatKeyAvoidsCalleeSavedScratch(t *testing.T) {
 	}
 	for _, entry := range []string{"NativeGoMapFloatSignedZero", "NativeGoMapFloatNaNKey"} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/go_map.go", entry, ebpf.XDP, &Options{License: "GPL"})
+			object, err := testCompileObject("testdata/structs.go", entry, ebpf.XDP, &Options{License: "GPL"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -16126,7 +16132,7 @@ func TestBuildModuleIRSealedValuesAndControlFlow(t *testing.T) {
 }
 
 func TestFunctionParameterPlanIRIncludesIteratorControlFlow(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/iterators.go", "RangeFuncSum")
+	module := buildIRFixtureFrom(t, "testdata/control.go", "RangeFuncSum")
 	for parameter, plan := range module.FunctionParameterIR {
 		if parameter == nil || plan.Target == nil || plan.Target.Synthetic != "range-over-func yield" {
 			continue
@@ -16416,7 +16422,7 @@ func TestVerifyModuleIRRejectsUseBeforeDefinition(t *testing.T) {
 }
 
 func TestVerifyModuleIRRejectsMalformedPhiIncomingValue(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/iterators.go", "RangeFuncSum")
+	module := buildIRFixtureFrom(t, "testdata/control.go", "RangeFuncSum")
 	for _, function := range module.Functions {
 		for _, block := range function.Blocks {
 			for _, instruction := range block.Instructions {
@@ -16466,7 +16472,7 @@ func buildIRFixtureFrom(t *testing.T, fixture, entryName string) *ModuleIR {
 	if err != nil {
 		t.Fatalf("resolve IR fixture path: %v", err)
 	}
-	compiler := newCompiler()
+	compiler := cachedTestCompiler()
 	loaded, err := compiler.loadPackage(path, nil)
 	if err != nil {
 		t.Fatalf("load IR fixture: %v", err)
@@ -16499,7 +16505,7 @@ func buildIRFixtureUnchecked(t *testing.T, fixture, entryName string) *ModuleIR 
 	if err != nil {
 		t.Fatalf("resolve IR fixture path: %v", err)
 	}
-	compiler := newCompiler()
+	compiler := cachedTestCompiler()
 	loaded, err := compiler.loadPackage(path, nil)
 	if err != nil {
 		t.Fatalf("load IR fixture: %v", err)
@@ -16726,7 +16732,7 @@ func TestCompileExtendedLoopForms(t *testing.T) {
 		"BreakControlledRuntimeBoundCompileOnly",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/control_flow.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/control.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -16743,58 +16749,15 @@ func TestCompileExtendedLoopRejectsUnprovenTermination(t *testing.T) {
 		"BreakControlledMutatedBoundRejected", "BreakControlledInclusiveWrapRejected",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/control_flow.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/control.go", entry, ebpf.XDP)
 			if err == nil || program != nil || !strings.Contains(err.Error(), "cannot prove loop termination for this for-loop form") {
 				t.Fatalf("CompileFile() = (%v, %v), want source-located termination rejection", program, err)
 			}
-			if !strings.Contains(err.Error(), "control_flow.go:") {
+			if !strings.Contains(err.Error(), "control.go:") {
 				t.Fatalf("CompileFile() error = %q, want source position", err)
 			}
 		})
 	}
-}
-
-func buildLoopTestModuleIR(t *testing.T, filename, packagePath, source string) map[string]*FunctionIR {
-	t.Helper()
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, source, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info := &types.Info{
-		Types:      make(map[ast.Expr]types.TypeAndValue),
-		Defs:       make(map[*ast.Ident]types.Object),
-		Uses:       make(map[*ast.Ident]types.Object),
-		Implicits:  make(map[ast.Node]types.Object),
-		Selections: make(map[*ast.SelectorExpr]*types.Selection),
-		Scopes:     make(map[ast.Node]*types.Scope),
-	}
-	pkg, err := new(types.Config).Check(packagePath, fset, []*ast.File{file}, info)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
-	ssaPkg := prog.CreatePackage(pkg, []*ast.File{file}, info, true)
-	ssaPkg.Build()
-	var ssaFuncs []*ssa.Function
-	for _, decl := range file.Decls {
-		fnDecl, ok := decl.(*ast.FuncDecl)
-		if !ok {
-			continue
-		}
-		if fn := ssaPkg.Func(fnDecl.Name.Name); fn != nil {
-			ssaFuncs = append(ssaFuncs, fn)
-		}
-	}
-	module, err := loader.BuildModuleIR(ssaFuncs, nil, packagePath, loaderBuildHooks())
-	if err != nil {
-		t.Fatalf("BuildModuleIR(%s): %v", filename, err)
-	}
-	byName := make(map[string]*FunctionIR, len(module.Functions))
-	for _, fn := range module.Functions {
-		byName[fn.Name] = fn
-	}
-	return byName
 }
 
 func planSingleMIRLoop(t *testing.T, fn *FunctionIR) (sourceLoopPlan, bool) {
@@ -16810,33 +16773,28 @@ func planSingleMIRLoop(t *testing.T, fn *FunctionIR) (sourceLoopPlan, bool) {
 }
 
 func TestSourceLoopPlanSeparatesTerminationFromStaticCapacity(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "loopplan", "capacity.go"))
-	if err != nil {
-		t.Fatal(err)
+	planFor := func(entry string) (sourceLoopPlan, bool) {
+		t.Helper()
+		mod := buildIRFixtureUnchecked(t, "testdata/control.go", entry)
+		return planSingleMIRLoop(t, mod.Entry)
 	}
-	funcs := buildLoopTestModuleIR(t, "capacity.go", "example.com/loopplan", string(raw))
 
-	staticPlan, ok := planSingleMIRLoop(t, funcs["Static"])
+	staticPlan, ok := planFor("LoopPlanStatic")
 	if !ok || !staticPlan.HasStaticMaximum || staticPlan.MaximumIterations != 32 {
 		t.Fatalf("static loop plan = (%+v, %t), want exactly 32 iterations", staticPlan, ok)
 	}
 
-	dynamicPlan, ok := planSingleMIRLoop(t, funcs["Dynamic"])
+	dynamicPlan, ok := planFor("LoopPlanDynamic")
 	if !ok || dynamicPlan.HasStaticMaximum {
 		t.Fatalf("dynamic loop plan = (%+v, %t), want termination proof without static storage bound", dynamicPlan, ok)
 	}
 
-	if plan, ok := planSingleMIRLoop(t, funcs["Mutated"]); ok {
+	if plan, ok := planFor("LoopPlanMutated"); ok {
 		t.Fatalf("mutated-bound loop plan = %+v, want failed termination proof", plan)
 	}
 }
 
 func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "loopplan", "induction.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	funcs := buildLoopTestModuleIR(t, "induction.go", "example.com/loopplan", string(raw))
 	type loopCase struct {
 		name      string
 		wantCount int
@@ -16844,24 +16802,21 @@ func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
 		wantOK    bool
 	}
 	for _, test := range []loopCase{
-		{name: "AscendingStep", wantCount: 3, wantBound: true, wantOK: true},
-		{name: "DescendingStep", wantCount: 4, wantBound: true, wantOK: true},
-		{name: "DescendingInclusive", wantCount: 5, wantBound: true, wantOK: true},
-		{name: "ReversedCondition", wantCount: 5, wantBound: true, wantOK: true},
-		{name: "ExactUnequalStride", wantCount: 4, wantBound: true, wantOK: true},
-		{name: "UnreachableUnequalStride", wantOK: false},
-		{name: "AscendingWrap", wantOK: false},
-		{name: "DynamicDescending", wantOK: true},
-		{name: "DynamicNonUnit", wantOK: false},
-		{name: "DynamicInclusive", wantOK: false},
-		{name: "DynamicStringLength", wantOK: true},
+		{name: "LoopPlanAscendingStep", wantCount: 3, wantBound: true, wantOK: true},
+		{name: "LoopPlanDescendingStep", wantCount: 4, wantBound: true, wantOK: true},
+		{name: "LoopPlanDescendingInclusive", wantCount: 5, wantBound: true, wantOK: true},
+		{name: "LoopPlanReversedCondition", wantCount: 5, wantBound: true, wantOK: true},
+		{name: "LoopPlanExactUnequalStride", wantCount: 4, wantBound: true, wantOK: true},
+		{name: "LoopPlanUnreachableUnequalStride", wantOK: false},
+		{name: "LoopPlanAscendingWrap", wantOK: false},
+		{name: "LoopPlanDynamicDescending", wantOK: true},
+		{name: "LoopPlanDynamicNonUnit", wantOK: false},
+		{name: "LoopPlanDynamicInclusive", wantOK: false},
+		{name: "LoopPlanDynamicStringLength", wantOK: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fn := funcs[test.name]
-			if fn == nil {
-				t.Fatalf("missing MIR function %s", test.name)
-			}
-			plan, ok := planSingleMIRLoop(t, fn)
+			mod := buildIRFixtureUnchecked(t, "testdata/control.go", test.name)
+			plan, ok := planSingleMIRLoop(t, mod.Entry)
 			if ok != test.wantOK {
 				t.Fatalf("planSingleMIRLoop() = (%+v, %t), want ok=%t", plan, ok, test.wantOK)
 			}
@@ -16873,32 +16828,24 @@ func TestSourceLoopPlanProvesMonotonicInductionVariants(t *testing.T) {
 }
 
 func TestSourceLoopPlanProvesLeadingBreakLoops(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "loopplan", "break.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	funcs := buildLoopTestModuleIR(t, "break.go", "example.com/loopplan", string(raw))
 	want := map[string]struct {
 		ok      bool
 		count   int
 		bounded bool
 	}{
-		"AscendingStatic":  {ok: true, count: 5, bounded: true},
-		"DescendingStatic": {ok: true, count: 5, bounded: true},
-		"AscendingDynamic": {ok: true},
-		"DynamicStride":    {},
-		"MutatedBound":     {},
-		"SkippedProgress":  {},
-		"WrongDirection":   {},
-		"InclusiveWrap":    {},
+		"LoopPlanAscendingStatic":  {ok: true, count: 5, bounded: true},
+		"LoopPlanDescendingStatic": {ok: true, count: 5, bounded: true},
+		"LoopPlanAscendingDynamic": {ok: true},
+		"LoopPlanDynamicStride":    {},
+		"LoopPlanMutatedBound":     {},
+		"LoopPlanSkippedProgress":  {},
+		"LoopPlanWrongDirection":   {},
+		"LoopPlanInclusiveWrap":    {},
 	}
 	for name, expect := range want {
 		t.Run(name, func(t *testing.T) {
-			fn := funcs[name]
-			if fn == nil {
-				t.Fatalf("missing MIR function %s", name)
-			}
-			plan, gotOK := planSingleMIRLoop(t, fn)
+			mod := buildIRFixtureUnchecked(t, "testdata/control.go", name)
+			plan, gotOK := planSingleMIRLoop(t, mod.Entry)
 			if gotOK != expect.ok {
 				t.Fatalf("planSingleMIRLoop() = (%+v, %t), want ok=%t", plan, gotOK, expect.ok)
 			}
@@ -16920,7 +16867,7 @@ func TestCompileRangeFuncEntriesIndependently(t *testing.T) {
 		"RangeFuncReturn",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/iterators.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/control.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile(%s) error = %v", entry, err)
 			}
@@ -16938,11 +16885,11 @@ func TestRangeFuncRejectsDynamicRecursiveAndUnboundedIterators(t *testing.T) {
 		{"RangeFuncUnboundedRejected", "cannot prove loop termination"},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/iterators.go", tc.entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/control.go", tc.entry, ebpf.XDP)
 			if err == nil || program != nil {
 				t.Fatalf("CompileFile() = (%v, %v), want rejection for %s", program, err, tc.entry)
 			}
-			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "iterators.go:") {
+			if !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "control.go:") {
 				t.Fatalf("CompileFile() error = %q, want source-located diagnostic containing %q", err, tc.want)
 			}
 		})
@@ -16950,7 +16897,7 @@ func TestRangeFuncRejectsDynamicRecursiveAndUnboundedIterators(t *testing.T) {
 }
 
 func TestRangeFuncBTFNamesEveryCallbackParameter(t *testing.T) {
-	object, err := testCompileObject("testdata/iterators.go", "RangeFuncSum", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	object, err := testCompileObject("testdata/control.go", "RangeFuncSum", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("compile range-function entry: %v", err)
 	}
@@ -17079,21 +17026,21 @@ func TestRangeFuncHostReferences(t *testing.T) {
 }
 
 func TestRangeFuncRejectsIteratorThatIgnoresFalse(t *testing.T) {
-	program, err := testCompileFile("testdata/iterators.go", "RangeFuncIgnoringFalseRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/control.go", "RangeFuncIgnoringFalseRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
-	if !strings.Contains(err.Error(), "iterators.go:") || !strings.Contains(err.Error(), "must branch on every yield result and return without yielding again when it is false") {
+	if !strings.Contains(err.Error(), "control.go:") || !strings.Contains(err.Error(), "must branch on every yield result and return without yielding again when it is false") {
 		t.Fatalf("CompileFile() error = %q, want source-located iterator protocol diagnostic", err)
 	}
 }
 
 func TestRangeFuncRejectsIteratorPanic(t *testing.T) {
-	program, err := testCompileFile("testdata/iterators.go", "RangeFuncIteratorPanicRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/control.go", "RangeFuncIteratorPanicRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
-	if !strings.Contains(err.Error(), "iterators.go:") || !strings.Contains(err.Error(), "panic") {
+	if !strings.Contains(err.Error(), "control.go:") || !strings.Contains(err.Error(), "panic") {
 		t.Fatalf("CompileFile() error = %q, want source-located panic diagnostic", err)
 	}
 }
@@ -17183,11 +17130,11 @@ func TestTupleResultsHaveSameBlockExtractsIR(t *testing.T) {
 }
 
 func TestCompileXDPParallelPhi(t *testing.T) {
-	first, err := compileTestProgram(t, "testdata/control_flow.go", "ParallelAssignmentCycle", ebpf.XDP)
+	first, err := compileTestProgram(t, "testdata/control.go", "ParallelAssignmentCycle", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := compileTestProgram(t, "testdata/control_flow.go", "ParallelAssignmentCycle", ebpf.XDP)
+	second, err := compileTestProgram(t, "testdata/control.go", "ParallelAssignmentCycle", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17239,9 +17186,9 @@ func TestCompileStaticStringAndUnsafeConstants(t *testing.T) {
 		source string
 		entry  string
 	}{
-		{source: "testdata/strings.go", entry: "StaticStringLength"},
-		{source: "testdata/strings.go", entry: "StaticStringComparison"},
-		{source: "testdata/unsafe.go", entry: "StaticUnsafeLayout"},
+		{source: "testdata/slices.go", entry: "StaticStringLength"},
+		{source: "testdata/slices.go", entry: "StaticStringComparison"},
+		{source: "testdata/memory.go", entry: "StaticUnsafeLayout"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
 			program, err := testCompileFile(test.source, test.entry, ebpf.XDP)
@@ -17258,7 +17205,7 @@ func TestCompileStaticStringAndUnsafeConstants(t *testing.T) {
 func TestCompileDivisionWithNonZeroProof(t *testing.T) {
 	for _, entry := range []string{"DivideUnsigned", "RemainderUnsigned", "DivideSigned", "RemainderSigned"} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/integers.go", entry, ebpf.XDP)
+			program, err := compileTestProgram(t, "testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -17267,8 +17214,8 @@ func TestCompileDivisionWithNonZeroProof(t *testing.T) {
 			}
 		})
 	}
-	program, err := testCompileFile("testdata/integers.go", "DivideWithoutProof", ebpf.XDP)
-	if err == nil || program != nil || !strings.Contains(err.Error(), "division or remainder by zero is not proven unreachable") || !strings.Contains(err.Error(), "integers.go:") {
+	program, err := testCompileFile("testdata/numeric.go", "DivideWithoutProof", ebpf.XDP)
+	if err == nil || program != nil || !strings.Contains(err.Error(), "division or remainder by zero is not proven unreachable") || !strings.Contains(err.Error(), "numeric.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want an unproven division rejection", program, err)
 	}
 }
@@ -17276,7 +17223,7 @@ func TestCompileDivisionWithNonZeroProof(t *testing.T) {
 func TestCompileUnaryAndBitClearOperators(t *testing.T) {
 	for _, entry := range []string{"UnaryIntegerOperators", "BitClear32", "BitClear64"} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/integers.go", entry, ebpf.XDP)
+			program, err := compileTestProgram(t, "testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -17288,11 +17235,11 @@ func TestCompileUnaryAndBitClearOperators(t *testing.T) {
 }
 
 func TestCompileXDPScalarBoundaries(t *testing.T) {
-	first, err := compileTestProgram(t, "testdata/integers.go", "ScalarBoundaries", ebpf.XDP)
+	first, err := compileTestProgram(t, "testdata/numeric.go", "ScalarBoundaries", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := compileTestProgram(t, "testdata/integers.go", "ScalarBoundaries", ebpf.XDP)
+	second, err := compileTestProgram(t, "testdata/numeric.go", "ScalarBoundaries", ebpf.XDP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17309,13 +17256,13 @@ func TestCompilePacketIntegerSemantics(t *testing.T) {
 		file  string
 		entry string
 	}{
-		{file: "testdata/integers.go", entry: "ScalarBoundaries"},
-		{file: "testdata/integers.go", entry: "IntegerBitwiseMask"},
-		{file: "testdata/integers.go", entry: "ShortCircuitAnd"},
-		{file: "testdata/integers.go", entry: "ShortCircuitOr"},
-		{file: "testdata/integers.go", entry: "ShiftVariable"},
-		{file: "testdata/integers.go", entry: "SignedShift"},
-		{file: "testdata/control_flow.go", entry: "ParallelAssignmentCycle"},
+		{file: "testdata/numeric.go", entry: "ScalarBoundaries"},
+		{file: "testdata/numeric.go", entry: "IntegerBitwiseMask"},
+		{file: "testdata/numeric.go", entry: "ShortCircuitAnd"},
+		{file: "testdata/numeric.go", entry: "ShortCircuitOr"},
+		{file: "testdata/numeric.go", entry: "ShiftVariable"},
+		{file: "testdata/numeric.go", entry: "SignedShift"},
+		{file: "testdata/control.go", entry: "ParallelAssignmentCycle"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
@@ -17331,8 +17278,8 @@ func TestCompilePacketIntegerSemantics(t *testing.T) {
 }
 
 func TestCompileFileRejectsSignedRuntimeShiftCount(t *testing.T) {
-	spec, err := testCompileFile("testdata/integers.go", "SignedShiftCount", ebpf.TracePoint)
-	if err == nil || spec != nil || !strings.Contains(err.Error(), "runtime shift counts must be unsigned") || !strings.Contains(err.Error(), "integers.go:") {
+	spec, err := testCompileFile("testdata/numeric.go", "SignedShiftCount", ebpf.TracePoint)
+	if err == nil || spec != nil || !strings.Contains(err.Error(), "runtime shift counts must be unsigned") || !strings.Contains(err.Error(), "numeric.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want signed-shift-count error", spec, err)
 	}
 }
@@ -17499,7 +17446,7 @@ func TestAllocateAlignedUsesFunctionPlanStackBudget(t *testing.T) {
 }
 
 func TestPacketGuardPlanningReadsMIR(t *testing.T) {
-	compiled, err := compileSource("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, false)
+	compiled, err := compileSource("testdata/network.go", "XDPFilterMarker", ebpf.XDP, false)
 	if err != nil {
 		t.Fatalf("compile XDPFilterMarker: %v", err)
 	}
@@ -17572,7 +17519,7 @@ func TestCompileFileAcceptsProvenDynamicArrayIndexes(t *testing.T) {
 		"GuardedStructArrayIndex",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/arrays.go", entry, ebpf.XDP)
+			spec, err := testCompileFile("testdata/slices.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -17584,7 +17531,7 @@ func TestCompileFileAcceptsProvenDynamicArrayIndexes(t *testing.T) {
 }
 
 func TestCompiledFunctionPlanRetainsAnalysisProofsAndMeasurements(t *testing.T) {
-	compiled, err := compileSource("testdata/arrays.go", "DynamicArrayIndex", ebpf.XDP, true)
+	compiled, err := compileSource("testdata/slices.go", "DynamicArrayIndex", ebpf.XDP, true)
 	if err != nil {
 		t.Fatalf("compile DynamicArrayIndex: %v", err)
 	}
@@ -17625,8 +17572,8 @@ func TestCompileFileRejectsUnprovenDynamicArrayIndexes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/arrays.go", test.entry, ebpf.TracePoint)
-			if err == nil || spec != nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), "add an explicit bounds check") || !strings.Contains(err.Error(), "arrays.go:") {
+			spec, err := testCompileFile("testdata/slices.go", test.entry, ebpf.TracePoint)
+			if err == nil || spec != nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), "add an explicit bounds check") || !strings.Contains(err.Error(), "slices.go:") {
 				t.Fatalf("CompileFile() = (%v, %v), want located proof error containing %q", spec, err, test.want)
 			}
 		})
@@ -17749,7 +17696,7 @@ func TestCompileBuiltinCopyAndClear(t *testing.T) {
 		"ClearAggregateElements",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/builtins.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/memory.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile builtin entry: %v", err)
 			}
@@ -17922,7 +17869,7 @@ func TestCompileBuiltinMinMax(t *testing.T) {
 		"StaticMaxIotaConstants",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/builtins.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/memory.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile min/max entry: %v", err)
 			}
@@ -17942,7 +17889,7 @@ func TestCompileBuiltinNew(t *testing.T) {
 		"NewLoopAllocationReset",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/builtins.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/memory.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile new(T) entry: %v", err)
 			}
@@ -17960,7 +17907,7 @@ func TestCompileBuiltinNewExpression(t *testing.T) {
 		"NewExpressionEvaluatedOnce",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/builtins.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/memory.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile new(expr) entry: %v", err)
 			}
@@ -18066,17 +18013,17 @@ func TestNewExpressionHostReference(t *testing.T) {
 }
 
 func TestCompileBuiltinNewRejectsPointerReturnAcrossSubprogram(t *testing.T) {
-	program, err := testCompileFile("testdata/builtins.go", "NewEscapingPointerUnsupported", ebpf.XDP)
+	program, err := testCompileFile("testdata/memory.go", "NewEscapingPointerUnsupported", ebpf.XDP)
 	want := "called functions may return one supported scalar, fixed aggregate, bounded string, or statically resolved channel"
-	if err == nil || program != nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "builtins.go:") {
+	if err == nil || program != nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "memory.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want source-located pointer-result rejection containing %q", program, err, want)
 	}
 }
 
 func TestCompileRejectsUnprovenPointerArgument(t *testing.T) {
-	program, err := testCompileFile("testdata/builtins.go", "NewPointerArgumentNilUnsupported", ebpf.XDP)
+	program, err := testCompileFile("testdata/memory.go", "NewPointerArgumentNilUnsupported", ebpf.XDP)
 	want := "pointer argument must reference proven non-nil local stack storage"
-	if err == nil || program != nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "builtins.go:") {
+	if err == nil || program != nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "memory.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want source-located pointer proof rejection containing %q", program, err, want)
 	}
 }
@@ -18091,7 +18038,7 @@ func TestCompileUnsafeAlignof(t *testing.T) {
 		"StaticAlignofOperandNotEvaluated",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/unsafe.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/memory.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile unsafe.Alignof entry: %v", err)
 			}
@@ -18349,7 +18296,7 @@ func TestCompileUnsafeSliceData(t *testing.T) {
 		"UnsafeSliceZeroLengthNonNil",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/unsafe.go", entry, ebpf.XDP)
+			program, err := compileTestProgram(t, "testdata/memory.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -18439,7 +18386,7 @@ func TestCompileUnsafeSliceDataRejectsUnspecifiedCapacityAndOtherUnsafeCalls(t *
 		{entry: "UnsafeSliceNilPositiveRejected", want: "unsafe.Slice requires a live local pointer and a length within its allocation"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			_, err := compileTestProgram(t, "testdata/unsafe.go", test.entry, ebpf.XDP)
+			_, err := compileTestProgram(t, "testdata/memory.go", test.entry, ebpf.XDP)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, test.want)
 			}
@@ -19326,27 +19273,27 @@ func TestCompileKfuncRejectsInvalidDirective(t *testing.T) {
 	}{
 		{
 			name: "uncontracted symbol",
-			src:  readTestdataCase(t, "kfunc_directive_rejections", "uncontracted_symbol.go"),
+			src:  readTestdataCase(t, "rejections", "kfunc/uncontracted_symbol.go"),
 			want: "no complete trusted kernel operation contract",
 		},
 		{
 			name: "non-canonical package",
-			src:  readTestdataCase(t, "kfunc_directive_rejections", "non_canonical_package.go"),
+			src:  readTestdataCase(t, "rejections", "kfunc/non_canonical_package.go"),
 			want: "restricted to the canonical ruraq package",
 		},
 		{
 			name: "noncanonical stub body",
-			src:  readTestdataCase(t, "kfunc_directive_rejections", "noncanonical_stub_body.go"),
+			src:  readTestdataCase(t, "rejections", "kfunc/noncanonical_stub_body.go"),
 			want: "canonical intrinsic panic stub body",
 		},
 		{
 			name: "wildcard symbol",
-			src:  readTestdataCase(t, "kfunc_directive_rejections", "wildcard_symbol.go"),
+			src:  readTestdataCase(t, "rejections", "kfunc/wildcard_symbol.go"),
 			want: "must not contain wildcards",
 		},
 		{
 			name: "missing arg",
-			src:  readTestdataCase(t, "kfunc_directive_rejections", "missing_arg.go"),
+			src:  readTestdataCase(t, "rejections", "kfunc/missing_arg.go"),
 			want: "requires exactly one external kernel symbol",
 		},
 	}
@@ -19363,13 +19310,13 @@ func TestCompileKfuncRejectsInvalidDirective(t *testing.T) {
 
 func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	objs, err := CompilePackageELFs(filepath.Join("testdata", "ksocklsm"), []string{"."}, "", &Options{
+	objs, err := CompilePackageELFs("testdata", []string{"ksock.go"}, "", &Options{
 		License:   "GPL",
 		EnableBTF: true,
 		KernelBTF: btfPath,
 	})
 	if err != nil {
-		t.Fatalf("CompilePackageELFs(telemetry) failed: %v", err)
+		t.Fatalf("CompilePackageELFs(ksock.go) failed: %v", err)
 	}
 	if len(objs) != 1 {
 		t.Fatalf("compiled objects = %d, want 1", len(objs))
@@ -19378,14 +19325,14 @@ func TestCompileGlobalKptrAndTelemetryPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
 	}
-	for _, progName := range []string{"InitTransport1", "InitTransport2", "DisableTransport", "AuditBind"} {
+	for _, progName := range []string{"KsockLSMInit1", "KsockLSMInit2", "KsockLSMDisable", "KsockLSMAuditBind"} {
 		if spec.Programs[progName] == nil {
 			t.Fatalf("missing program %s in compiled ELF", progName)
 		}
 	}
-	transportMap := spec.Maps["Transport"]
+	transportMap := spec.Maps["KsockLSMSock"]
 	if transportMap == nil || transportMap.Type != ebpf.Array || transportMap.MaxEntries != 1 || transportMap.KeySize != 4 || transportMap.ValueSize != 8 {
-		t.Fatalf("Transport map spec = %#v, want 1-entry Array(4, 8)", transportMap)
+		t.Fatalf("KsockLSMSock map spec = %#v, want 1-entry Array(4, 8)", transportMap)
 	}
 	valStruct, ok := transportMap.Value.(*btf.Struct)
 	if !ok || len(valStruct.Members) != 1 {
@@ -19415,12 +19362,12 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 	}{
 		{
 			name: "forbidden LSM socket_sendmsg",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "forbidden_lsm_socket_sendmsg.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/forbidden_lsm_socket_sendmsg.go"),
 			want: "not permitted for LSM hook socket_sendmsg",
 		},
 		{
 			name: "non-sleepable XDP Write rejected",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "non_sleepable_xdp_write_rejected.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/non_sleepable_xdp_write_rejected.go"),
 			want: "requires an admitted",
 		},
 		{
@@ -19435,27 +19382,27 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 		},
 		{
 			name: "manual release plus defer rejected",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "manual_release_plus_defer_rejected.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/manual_release_plus_defer_rejected.go"),
 			want: "manual release conflicts with scheduled deferred release",
 		},
 		{
 			name: "defer after transfer rejected",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "defer_after_transfer_rejected.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/defer_after_transfer_rejected.go"),
 			want: "deferred Close would consume it again",
 		},
 		{
 			name: "discarded Swap old reference rejected",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "discarded_swap_old_reference_rejected.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/discarded_swap_old_reference_rejected.go"),
 			want: "not released",
 		},
 		{
 			name: "unsupported Acquire on local dynamic object Kptr",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "unsupported_acquire_on_local_dynamic_object_kptr.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/unsupported_acquire_on_local_dynamic_object_kptr.go"),
 			want: "no independent acquisition operation",
 		},
 		{
 			name: "unsupported dynamic error type rejected",
-			src:  readTestdataCase(t, "kptr_ksock_rejections", "unsupported_dynamic_error_type_rejected.go"),
+			src:  readTestdataCase(t, "rejections", "kptr/unsupported_dynamic_error_type_rejected.go"),
 			want: "unsupported global storage type",
 		},
 	}
@@ -19481,7 +19428,7 @@ func TestCompileKptrAndKsockRejections(t *testing.T) {
 
 func TestCompileErrorAndNetipSemantics(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	object, err := testCompileObject("testdata/stdlib_netip.go", "CheckErrorsAndNetip", ebpf.Syscall, &Options{
+	object, err := testCompileObject("testdata/stdlib.go", "CheckErrorsAndNetip", ebpf.Syscall, &Options{
 		License:   "GPL",
 		EnableBTF: true,
 		KernelBTF: btfPath,
@@ -19496,7 +19443,7 @@ func TestCompileErrorAndNetipSemantics(t *testing.T) {
 
 func TestCompileReferenceWriterInterface(t *testing.T) {
 	btfPath := writeSyntheticKsockBTF(t)
-	object, err := testCompileObject("testdata/ksock.go", "SendViaWriter", ebpf.Syscall, &Options{
+	object, err := testCompileObject("testdata/objects.go", "SendViaWriter", ebpf.Syscall, &Options{
 		License:   "GPL",
 		EnableBTF: true,
 		KernelBTF: btfPath,
@@ -19516,13 +19463,101 @@ func requireKernelKsockSupport(t *testing.T) {
 	requireKernelKfuncs(t, "bpf_ksock_create", "bpf_ksock_connect", "bpf_ksock_acquire", "bpf_ksock_send", "bpf_ksock_release", "bpf_rcu_read_lock", "bpf_rcu_read_unlock")
 }
 
-func loadKernelFixturePackage(t *testing.T, dir, entry string, vars map[string]any) *ebpf.Collection {
-	t.Helper()
-	objs, err := CompilePackageELFs(dir, []string{"."}, entry, &Options{
+type ksockPorts struct {
+	UDP4   uint16
+	Empty  uint16
+	LSM1   uint16
+	LSM2   uint16
+	Pin    uint16
+	Global uint16
+	Defer  uint16
+	Swap   uint16
+}
+
+type ksockBundle struct {
+	raw     []byte
+	spec    *ebpf.CollectionSpec
+	entries []string
+}
+
+var compiledKsockBundle = sync.OnceValues(func() (ksockBundle, error) {
+	objs, err := CompilePackageELFs("testdata", []string{"ksock.go"}, "", &Options{
 		License:    "GPL",
 		EnableBTF:  true,
 		EnableCORE: true,
 	})
+	if err != nil {
+		return ksockBundle{}, err
+	}
+	if len(objs) != 1 {
+		return ksockBundle{}, fmt.Errorf("CompilePackageELFs(ksock.go) returned %d objects, want 1", len(objs))
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
+	if err != nil {
+		return ksockBundle{}, err
+	}
+	return ksockBundle{raw: objs[0].Object, spec: spec, entries: packageObjectEntries(objs[0])}, nil
+})
+
+func loadKsockPrograms(t *testing.T, vars map[string]any, keepProgs ...string) *ebpf.Collection {
+	t.Helper()
+	bundle, err := compiledKsockBundle()
+	if err != nil {
+		recordCompileOutcome(t, compileOutcomeError)
+		t.Fatalf("CompilePackageELFs(ksock.go): %v", err)
+	}
+	recordCompileOutcome(t, compileOutcomeAccepted)
+	recordKernelObject(t, bundle.raw, bundle.entries...)
+	recordKernelObjectRoute(t, "object")
+	recordKernelObjectSource(t, "testdata/ksock.go")
+
+	spec := bundle.spec.Copy()
+	keep := make(map[string]bool, len(keepProgs))
+	for _, name := range keepProgs {
+		if spec.Programs[name] == nil {
+			t.Fatalf("ksock.go spec missing program %q", name)
+		}
+		keep[name] = true
+	}
+	for name := range spec.Programs {
+		if !keep[name] {
+			delete(spec.Programs, name)
+		}
+	}
+	for name, val := range vars {
+		v := spec.Variables[name]
+		if v == nil {
+			t.Fatalf("ksock.go spec missing .rodata variable %q", name)
+		}
+		if err := v.Set(val); err != nil {
+			t.Fatalf("VariableSpec(%s).Set(%v): %v", name, val, err)
+		}
+	}
+	recordCollection(t, spec)
+	coll, err := ebpf.NewCollection(spec)
+	recordKernelVerifierOutcome(t, err)
+	if err != nil {
+		var ve *ebpf.VerifierError
+		if errors.As(err, &ve) {
+			t.Fatalf("verifier rejected BPF collection:\n%+v", ve)
+		}
+		t.Fatalf("ebpf.NewCollection: %v", err)
+	}
+	t.Cleanup(coll.Close)
+	return coll
+}
+
+func loadKernelFixturePackage(t *testing.T, dir, entry string, vars map[string]any, overlay ...map[string][]byte) *ebpf.Collection {
+	t.Helper()
+	opts := &Options{
+		License:    "GPL",
+		EnableBTF:  true,
+		EnableCORE: true,
+	}
+	if len(overlay) != 0 {
+		opts.Overlay = overlay[0]
+	}
+	objs, err := CompilePackageELFs(dir, []string{"."}, entry, opts)
 	if err != nil {
 		recordCompileOutcome(t, compileOutcomeError)
 		t.Fatalf("CompilePackageELFs(%s): %v", dir, err)
@@ -19575,18 +19610,18 @@ func TestKernel_Objects_KptrGlobal(t *testing.T) {
 	defer conn.Close()
 	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "kptrglobal"), "", map[string]any{"TargetPort": port})
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["CheckEmpty"]); err != nil || res != 0 {
-		t.Fatalf("CheckEmpty() = (%d, %v), want (0, nil)", res, err)
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{Global: port}}, "KptrGlobalCheckEmpty", "KptrGlobalInitAndVerify", "KptrGlobalClearSlot")
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KptrGlobalCheckEmpty"]); err != nil || res != 0 {
+		t.Fatalf("KptrGlobalCheckEmpty() = (%d, %v), want (0, nil)", res, err)
 	}
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["InitAndVerify"]); err != nil || res != 0 {
-		t.Fatalf("InitAndVerify() = (%d, %v), want (0, nil)", res, err)
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KptrGlobalInitAndVerify"]); err != nil || res != 0 {
+		t.Fatalf("KptrGlobalInitAndVerify() = (%d, %v), want (0, nil)", res, err)
 	}
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["ClearSlot"]); err != nil || res != 0 {
-		t.Fatalf("ClearSlot() = (%d, %v), want (0, nil)", res, err)
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KptrGlobalClearSlot"]); err != nil || res != 0 {
+		t.Fatalf("KptrGlobalClearSlot() = (%d, %v), want (0, nil)", res, err)
 	}
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["CheckEmpty"]); err != nil || res != 0 {
-		t.Fatalf("CheckEmpty() after ClearSlot = (%d, %v), want (0, nil)", res, err)
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KptrGlobalCheckEmpty"]); err != nil || res != 0 {
+		t.Fatalf("KptrGlobalCheckEmpty() after ClearSlot = (%d, %v), want (0, nil)", res, err)
 	}
 }
 
@@ -19600,7 +19635,7 @@ func TestKernel_Objects_KptrSwap(t *testing.T) {
 	defer conn.Close()
 	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, "testdata", "SwapLifecycle", map[string]any{"KptrSwapPort": port})
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{Swap: port}}, "SwapLifecycle")
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["SwapLifecycle"]); err != nil || res != 0 {
 		t.Fatalf("SwapLifecycle() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19616,12 +19651,12 @@ func TestKernel_Objects_DeferredRelease(t *testing.T) {
 	defer conn.Close()
 	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "kptrdefer"), "", map[string]any{"TargetPort": port})
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["Setup"]); err != nil || res != 0 {
-		t.Fatalf("Setup() = (%d, %v), want (0, nil)", res, err)
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{Defer: port}}, "KptrDeferSetup", "KptrDeferEarlyReturnAndLIFO")
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KptrDeferSetup"]); err != nil || res != 0 {
+		t.Fatalf("KptrDeferSetup() = (%d, %v), want (0, nil)", res, err)
 	}
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["EarlyReturnAndLIFO"]); err != nil || res != 0 {
-		t.Fatalf("EarlyReturnAndLIFO() = (%d, %v), want (0, nil)", res, err)
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KptrDeferEarlyReturnAndLIFO"]); err != nil || res != 0 {
+		t.Fatalf("KptrDeferEarlyReturnAndLIFO() = (%d, %v), want (0, nil)", res, err)
 	}
 }
 
@@ -19635,7 +19670,7 @@ func TestKernel_Ksock_UDP4(t *testing.T) {
 	defer conn.Close()
 	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, "testdata", "RunUDP4", map[string]any{"KsockUDP4Port": port})
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{UDP4: port}}, "RunUDP4")
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["RunUDP4"]); err != nil || res != 0 {
 		t.Fatalf("RunUDP4() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19661,7 +19696,7 @@ func TestKernel_Ksock_UDP6(t *testing.T) {
 	defer conn.Close()
 	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, "testdata", "RunUDP6", map[string]any{"KsockUDP6Port": port})
+	coll := loadKernelFixturePackage(t, "testdata/objects.go", "RunUDP6", map[string]any{"KsockUDP6Port": port})
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["RunUDP6"]); err != nil || res != 0 {
 		t.Fatalf("RunUDP6() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19680,7 +19715,7 @@ func TestKernel_Ksock_UDP6(t *testing.T) {
 func TestKernel_Ksock_InitFailure(t *testing.T) {
 	subject(t, subjectKernelSocket)
 	requireKernelKsockSupport(t)
-	coll := loadKernelFixturePackage(t, "testdata", "KsockInvalidAddr", nil)
+	coll := loadKernelFixturePackage(t, "testdata/objects.go", "KsockInvalidAddr", nil)
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockInvalidAddr"]); err != nil || res != 0 {
 		t.Fatalf("KsockInvalidAddr() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -19696,7 +19731,7 @@ func TestKernel_Ksock_EmptyPayload(t *testing.T) {
 	defer conn.Close()
 	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, "testdata", "KsockSendEmpty", map[string]any{"KsockEmptyPort": port})
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{Empty: port}}, "KsockSendEmpty")
 	res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSendEmpty"])
 	if err != nil {
 		t.Fatalf("KsockSendEmpty() err = %v", err)
@@ -19734,21 +19769,20 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 	defer conn2.Close()
 	port2 := uint16(conn2.LocalAddr().(*net.UDPAddr).Port)
 
-	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "ksocklsm"), "", map[string]any{
-		"TargetPort1": port1,
-		"TargetPort2": port2,
-	})
+	coll := loadKsockPrograms(t, map[string]any{
+		"KsockCfg": ksockPorts{LSM1: port1, LSM2: port2},
+	}, "KsockLSMInit1", "KsockLSMInit2", "KsockLSMDisable", "KsockLSMAuditBind")
 
 	// Attach sleepable LSM socket_bind.
-	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["AuditBind"]})
+	lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["KsockLSMAuditBind"]})
 	if err != nil {
-		t.Fatalf("AttachLSM(AuditBind): %v", err)
+		t.Fatalf("AttachLSM(KsockLSMAuditBind): %v", err)
 	}
 	defer lsmLink.Close()
 
-	// 1. Point Transport at collector 1.
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["InitTransport1"]); err != nil || res != 0 {
-		t.Fatalf("InitTransport1() = (%d, %v), want (0, nil)", res, err)
+	// 1. Point KsockLSMSock at collector 1.
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockLSMInit1"]); err != nil || res != 0 {
+		t.Fatalf("KsockLSMInit1() = (%d, %v), want (0, nil)", res, err)
 	}
 
 	// Trigger socket_bind on a separate socket.
@@ -19772,9 +19806,9 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 		t.Logf("observed PID=%d (test PID=%d)", gotPID, os.Getpid())
 	}
 
-	// 2. Reconfigure Transport to collector 2.
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["InitTransport2"]); err != nil || res != 0 {
-		t.Fatalf("InitTransport2() = (%d, %v), want (0, nil)", res, err)
+	// 2. Reconfigure KsockLSMSock to collector 2.
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockLSMInit2"]); err != nil || res != 0 {
+		t.Fatalf("KsockLSMInit2() = (%d, %v), want (0, nil)", res, err)
 	}
 	ln2, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -19791,9 +19825,9 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 		t.Fatalf("collector2 payload len = %d, want 20", n2)
 	}
 
-	// 3. Disable Transport and verify no further datagrams arrive.
-	if res, err := kernelSyscallProgramRun(t, coll.Programs["DisableTransport"]); err != nil || res != 0 {
-		t.Fatalf("DisableTransport() = (%d, %v), want (0, nil)", res, err)
+	// 3. Disable KsockLSMSock and verify no further datagrams arrive.
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockLSMDisable"]); err != nil || res != 0 {
+		t.Fatalf("KsockLSMDisable() = (%d, %v), want (0, nil)", res, err)
 	}
 	ln3, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -19802,7 +19836,7 @@ func TestKernel_Ksock_LSMExport(t *testing.T) {
 	ln3.Close()
 	_ = conn2.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	if n3, _, err := conn2.ReadFromUDP(buf); err == nil {
-		t.Fatalf("expected no datagram after DisableTransport, got %d bytes", n3)
+		t.Fatalf("expected no datagram after KsockLSMDisable, got %d bytes", n3)
 	}
 }
 
@@ -19820,13 +19854,18 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("child LoadCollectionSpecFromReader: %v", err)
 		}
+		for name := range spec.Programs {
+			if name != "KsockPinInit" && name != "KsockPinAuditBind" {
+				delete(spec.Programs, name)
+			}
+		}
 		if portStr := os.Getenv("RURAQ_KSOCK_PIN_PORT"); portStr != "" {
 			portVal, err := strconv.ParseUint(portStr, 10, 16)
 			if err != nil {
 				t.Fatalf("child parse RURAQ_KSOCK_PIN_PORT %q: %v", portStr, err)
 			}
-			if err := spec.Variables["TargetPort"].Set(uint16(portVal)); err != nil {
-				t.Fatalf("child VariableSpec(TargetPort).Set(%d): %v", portVal, err)
+			if err := spec.Variables["KsockCfg"].Set(ksockPorts{Pin: uint16(portVal)}); err != nil {
+				t.Fatalf("child VariableSpec(KsockCfg).Set(%d): %v", portVal, err)
 			}
 		}
 		coll, err := ebpf.NewCollection(spec)
@@ -19838,13 +19877,13 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 			t.Fatalf("child ebpf.NewCollection: %v", err)
 		}
 		defer coll.Close()
-		if res, err := kernelSyscallProgramRun(t, coll.Programs["Init"]); err != nil || res != 0 {
-			t.Fatalf("child Init() = (%d, %v)", res, err)
+		if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockPinInit"]); err != nil || res != 0 {
+			t.Fatalf("child KsockPinInit() = (%d, %v)", res, err)
 		}
-		if err := coll.Maps["Transport"].Pin(filepath.Join(pinDir, "transport_map")); err != nil {
-			t.Fatalf("pin Transport map: %v", err)
+		if err := coll.Maps["KsockPinSock"].Pin(filepath.Join(pinDir, "transport_map")); err != nil {
+			t.Fatalf("pin KsockPinSock map: %v", err)
 		}
-		lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["AuditBind"]})
+		lsmLink, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["KsockPinAuditBind"]})
 		if err != nil {
 			t.Fatalf("child AttachLSM: %v", err)
 		}
@@ -19877,32 +19916,18 @@ func TestKernel_Ksock_PinnedLifecycle(t *testing.T) {
 	defer conn.Close()
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 
-	objs, err := CompilePackageELFs(filepath.Join("testdata", "ksockpin"), []string{"."}, "", &Options{
-		License:    "GPL",
-		EnableBTF:  true,
-		EnableCORE: true,
-	})
+	bundle, err := compiledKsockBundle()
 	if err != nil {
 		recordCompileOutcome(t, compileOutcomeError)
-		t.Fatalf("CompilePackageELFs failed: %v", err)
+		t.Fatalf("CompilePackageELFs(ksock.go) failed: %v", err)
 	}
 	recordCompileOutcome(t, compileOutcomeAccepted)
-	if len(objs) != 1 {
-		t.Fatalf("compiled %d objects, want 1", len(objs))
-	}
-	recordKernelObject(t, objs[0].Object, packageObjectEntries(objs[0])...)
+	recordKernelObject(t, bundle.raw, bundle.entries...)
 	recordKernelObjectRoute(t, "object")
-	recordKernelObjectSource(t, filepath.Join("testdata", "ksockpin"))
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objs[0].Object))
-	if err != nil {
-		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
-	}
-	if err := spec.Variables["TargetPort"].Set(uint16(port)); err != nil {
-		t.Fatalf("VariableSpec(TargetPort).Set(%d): %v", port, err)
-	}
-	recordCollection(t, spec)
+	recordKernelObjectSource(t, "testdata/ksock.go")
+	recordCollection(t, bundle.spec)
 	elfPath := filepath.Join(t.TempDir(), "pinned.o")
-	if err := os.WriteFile(elfPath, objs[0].Object, 0o600); err != nil {
+	if err := os.WriteFile(elfPath, bundle.raw, 0o600); err != nil {
 		t.Fatalf("write pinned ELF: %v", err)
 	}
 	t.Setenv("RURAQ_KSOCK_PIN_PORT", strconv.Itoa(port))
@@ -20068,22 +20093,22 @@ func TestCompileFileReader(t *testing.T) {
 		{
 			name: "shared_package_is_elf",
 			files: map[string]string{
-				"binaryinspect/elf.go": readTestdataCase(t, "file_reader_packages", "binaryinspect/elf.go"),
-				"main.go":              readTestdataCase(t, "file_reader_packages", "main.go"),
+				"binaryinspect/elf.go": readTestdataCase(t, "packages", "filereader/binaryinspect/elf.go"),
+				"main.go":              readTestdataCase(t, "packages", "filereader/main.go"),
 			},
 			entry: "CheckExec",
 		},
 		{
 			name: "direct_alias_and_phi",
 			files: map[string]string{
-				"main.go": readTestdataCase(t, "file_reader_packages", "main_2.go"),
+				"main.go": readTestdataCase(t, "packages", "filereader/main_2.go"),
 			},
 			entry: "CheckAliasPhi",
 		},
 		{
 			name: "ordinary_concrete_reader_at_non_sleepable",
 			files: map[string]string{
-				"main.go": readTestdataCase(t, "file_reader_packages", "main_3.go"),
+				"main.go": readTestdataCase(t, "packages", "filereader/main_3.go"),
 			},
 			entry: "Filter",
 		},
@@ -20411,38 +20436,38 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 	}{
 		{
 			name: "non_sleepable_lsm",
-			src:  readTestdataCase(t, "file_reader_rejections", "non_sleepable_lsm.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/non_sleepable_lsm.go"),
 			want: "sleepable",
 		},
 		{
 			name: "wrong_lsm_hook",
-			src:  readTestdataCase(t, "file_reader_rejections", "wrong_lsm_hook.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/wrong_lsm_hook.go"),
 			want: "is not struct linux_binprm *",
 		},
 		{
 			name: "allocate_binary_parameters",
-			src:  readTestdataCase(t, "file_reader_rejections", "allocate_binary_parameters.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/allocate_binary_parameters.go"),
 			want: "allocated",
 		},
 		{
 			name: "escape_reader_to_global",
-			src:  readTestdataCase(t, "file_reader_rejections", "escape_reader_to_global.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/escape_reader_to_global.go"),
 			want: "global",
 		},
 		{
 			name: "ambiguous_reader_interface_param",
-			src:  readTestdataCase(t, "file_reader_rejections", "ambiguous_reader_interface_param.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/ambiguous_reader_interface_param.go"),
 			want: "interface",
 		},
 		{
 			name:    "non_gpl_license",
-			src:     readTestdataCase(t, "file_reader_rejections", "non_gpl_license.go"),
+			src:     readTestdataCase(t, "rejections", "filereader/non_gpl_license.go"),
 			license: "Proprietary",
 			want:    "GPL",
 		},
 		{
 			name: "missing_from_file_btf",
-			src:  readTestdataCase(t, "file_reader_rejections", "missing_from_file_btf.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/missing_from_file_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				filtered := (*types)[:0]
 				for _, typ := range *types {
@@ -20457,7 +20482,7 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 		},
 		{
 			name: "wrong_dynptr_size_btf",
-			src:  readTestdataCase(t, "file_reader_rejections", "wrong_dynptr_size_btf.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/wrong_dynptr_size_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				for _, typ := range *types {
 					if st, ok := typ.(*btf.Struct); ok && st.Name == "bpf_dynptr" {
@@ -20469,7 +20494,7 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 		},
 		{
 			name: "missing_discard_btf",
-			src:  readTestdataCase(t, "file_reader_rejections", "missing_discard_btf.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/missing_discard_btf.go"),
 			btfSpec: writeSyntheticFileReaderBTF(t, func(types *[]btf.Type) {
 				filtered := (*types)[:0]
 				for _, typ := range *types {
@@ -20484,12 +20509,12 @@ func TestCompileFileReaderRejectsInvalidUse(t *testing.T) {
 		},
 		{
 			name: "unbounded_destination_slice",
-			src:  readTestdataCase(t, "file_reader_rejections", "unbounded_destination_slice.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/unbounded_destination_slice.go"),
 			want: "stack",
 		},
 		{
 			name: "escape_reader_to_ringbuf",
-			src:  readTestdataCase(t, "file_reader_rejections", "escape_reader_to_ringbuf.go"),
+			src:  readTestdataCase(t, "rejections", "filereader/escape_reader_to_ringbuf.go"),
 			want: "fixed-size scalar fields",
 		},
 	}
@@ -20752,8 +20777,8 @@ func TestKernel_FileReader_SharedParser(t *testing.T) {
 	binPath, _ := copySelfWithTrailer(t, 0, nil)
 
 	files := map[string]string{
-		"binaryinspect/elf.go": readTestdataCase(t, "kernel_file_reader_shared_parser", "binaryinspect/elf.go"),
-		"main.go":              readTestdataCase(t, "kernel_file_reader_shared_parser", "main.go"),
+		"binaryinspect/elf.go": readTestdataCase(t, "packages", "filereader/binaryinspect/elf.go"),
+		"main.go":              readTestdataCase(t, "packages", "filereader/kernel_main.go"),
 	}
 	dir := writeTempRuraqModule(t, files)
 	coll := loadKernelFixturePackage(t, dir, "", nil)
@@ -20854,11 +20879,14 @@ func TestKernel_FileReader_SocketExport(t *testing.T) {
 	binPath, totalSize := copySelfWithTrailer(t, 0, trailer)
 	trailerOff := totalSize - 8
 
-	coll := loadKernelFixturePackage(t, filepath.Join("testdata", "filereadexport"), "", map[string]any{
+	dir, ov := overlaySinglePackageCase(t, "filereadexport", map[string]string{
+		"export.go": readTestdataCase(t, "packages", "filereadexport/export.go"),
+	})
+	coll := loadKernelFixturePackage(t, dir, "", map[string]any{
 		"TargetPort": port,
 		"TrailerOff": trailerOff,
 		"TrailerTag": binary.LittleEndian.Uint64(trailer),
-	})
+	}, ov)
 	if rc, err := kernelSyscallProgramRun(t, coll.Programs["InitTransport"]); err != nil || rc != 0 {
 		t.Fatalf("InitTransport rc=%d err=%v", rc, err)
 	}
@@ -20934,7 +20962,7 @@ func TestCompilePackageMainRejectsGoProcessEntry(t *testing.T) {
 
 func TestCompilerReleasesFrontendSSAOnRequest(t *testing.T) {
 	compiler := newCompiler()
-	program, err := compiler.CompileFile("testdata/recursion.go", "FactorialConstants", ebpf.XDP)
+	program, err := compiler.CompileFile("testdata/control.go", "FactorialConstants", ebpf.XDP)
 	if err != nil || program == nil {
 		t.Fatalf("CompileFile(FactorialConstants) = (%v, %v), want a compiled program", program, err)
 	}
@@ -21032,8 +21060,8 @@ func TestCompilePackageSelectBeyondVerifierStackReportsResourceLimit(t *testing.
 
 func TestCompilePackageELFsKeepsEntriesSeparateAndSharesMaps(t *testing.T) {
 	dir := writeTempRuraqModule(t, map[string]string{
-		"kernel/entry.go":  readTestdataCase(t, "package_shared_maps", "kernel/entry.go"),
-		"policy/policy.go": readTestdataCase(t, "package_shared_maps", "policy/policy.go"),
+		"kernel/entry.go":  readTestdataCase(t, "packages", "sharedmaps/kernel/entry.go"),
+		"policy/policy.go": readTestdataCase(t, "packages", "sharedmaps/policy/policy.go"),
 	})
 
 	objects, err := CompilePackageELFs(filepath.Join(dir, "kernel"), nil, "", &Options{License: "GPL"})
@@ -21754,7 +21782,7 @@ func TestKernel_Packages_ImportedModule(t *testing.T) {
 }
 
 func TestConstantRecursionEvaluatorUsesModuleIR(t *testing.T) {
-	module := buildIRFixtureUnchecked(t, "testdata/recursion.go", "FactorialBoundedInput")
+	module := buildIRFixtureUnchecked(t, "testdata/control.go", "FactorialBoundedInput")
 	var recursive *FunctionIR
 	for _, function := range module.Functions {
 		if function.Name == "factorialRecursive" {
@@ -21785,11 +21813,11 @@ func TestCompileConstantFiniteRecursion(t *testing.T) {
 		entry string
 		kind  ebpf.ProgramType
 	}{
-		{file: "testdata/recursion.go", entry: "FactorialConstants", kind: ebpf.XDP},
-		{file: "testdata/recursion.go", entry: "MutualRecursionConstants", kind: ebpf.XDP},
-		{file: "testdata/recursion.go", entry: "FactorialBoundedInput", kind: ebpf.XDP},
-		{file: "testdata/recursion.go", entry: "MutualRecursionBoundedInput", kind: ebpf.XDP},
-		{file: "testdata/semantic.go", entry: "ReachableMutualRecursion", kind: ebpf.TracePoint},
+		{file: "testdata/control.go", entry: "FactorialConstants", kind: ebpf.XDP},
+		{file: "testdata/control.go", entry: "MutualRecursionConstants", kind: ebpf.XDP},
+		{file: "testdata/control.go", entry: "FactorialBoundedInput", kind: ebpf.XDP},
+		{file: "testdata/control.go", entry: "MutualRecursionBoundedInput", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ReachableMutualRecursion", kind: ebpf.TracePoint},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
 			program, err := testCompileFile(test.file, test.entry, test.kind)
@@ -21814,8 +21842,8 @@ func TestCompileRejectsUnboundedOrNonTerminatingRecursion(t *testing.T) {
 		"FactorialBeyondSpecializationLimit", "FactorialBeyondDepthBudget",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/recursion.go", entry, ebpf.XDP)
-			if err == nil || program != nil || !strings.Contains(err.Error(), "recursive calls are not supported") || !strings.Contains(err.Error(), "recursion.go:") {
+			program, err := testCompileFile("testdata/control.go", entry, ebpf.XDP)
+			if err == nil || program != nil || !strings.Contains(err.Error(), "recursive calls are not supported") || !strings.Contains(err.Error(), "control.go:") {
 				t.Fatalf("CompileFile() = (%v, %v), want source-located rejection of dynamic recursion", program, err)
 			}
 		})
@@ -21825,7 +21853,7 @@ func TestCompileRejectsUnboundedOrNonTerminatingRecursion(t *testing.T) {
 func TestCompileFiniteRecursionELFRoundTrip(t *testing.T) {
 	for _, entry := range []string{"FactorialConstants", "MutualRecursionConstants", "FactorialBoundedInput", "MutualRecursionBoundedInput"} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/recursion.go", entry, ebpf.XDP, &Options{
+			object, err := testCompileObject("testdata/control.go", entry, ebpf.XDP, &Options{
 				License:   "GPL",
 				EnableBTF: true,
 			})
@@ -21885,7 +21913,7 @@ func oddRecursiveReference(n uint32) uint32 {
 }
 
 func TestSemanticValidationAllowsConstantMutualRecursion(t *testing.T) {
-	spec, err := testCompileFile("testdata/semantic.go", "ReachableMutualRecursion", ebpf.TracePoint)
+	spec, err := testCompileFile("testdata/calls.go", "ReachableMutualRecursion", ebpf.TracePoint)
 	if err != nil || spec == nil {
 		t.Fatalf("CompileFile() = (%v, %v), want constant mutual recursion to be specialized", spec, err)
 	}
@@ -21937,7 +21965,7 @@ func TestMemoryRegionResolverPreservesPhiBackingAndRanges(t *testing.T) {
 }
 
 func TestMemoryRegionResolverPreservesNullableMapValueClass(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/bpf_maps.go", "UncheckedLookup")
+	module := buildIRFixtureFrom(t, "testdata/maps.go", "UncheckedLookup")
 	function := module.Entry
 	var lookup *InstructionIR
 	for _, block := range function.Blocks {
@@ -22065,7 +22093,7 @@ func TestResolutionAdd32FourOrigins(t *testing.T) {
 }
 
 func TestResolutionTrimPrefixOrdinaryBody(t *testing.T) {
-	spec, err := testCompileFile("testdata/resolution.go", "ResolutionTrimBounded", ebpf.XDP)
+	spec, err := testCompileFile("testdata/oracle.go", "ResolutionTrimBounded", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("compile strings.TrimPrefix via ordinary body: %v", err)
 	}
@@ -22076,9 +22104,9 @@ func TestResolutionTrimPrefixOrdinaryBody(t *testing.T) {
 	// Verify strings.TrimPrefix and internal/stringslite.TrimPrefix were
 	// resolved as ordinary FunctionIR bodies rather than catalog intrinsics.
 	c := NewCompiler("ruraq.dev")
-	loaded, err := c.loadPackage("testdata/resolution.go", nil)
+	loaded, err := c.loadPackage("testdata/oracle.go", nil)
 	if err != nil {
-		t.Fatalf("loadPackage(testdata/resolution.go): %v", err)
+		t.Fatalf("loadPackage(testdata/oracle.go): %v", err)
 	}
 	sources := loader.NewSourcePackageMap(loaded.Loaded)
 	entryObj, ok := loaded.Root.Types.Scope().Lookup("ResolutionTrimBounded").(*types.Func)
@@ -22134,7 +22162,7 @@ func TestResolutionIdentity(t *testing.T) {
 
 func TestResolutionEdges(t *testing.T) {
 	c := NewCompiler("ruraq.dev")
-	loaded, err := c.loadPackage("testdata/resolution.go", nil)
+	loaded, err := c.loadPackage("testdata/oracle.go", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22170,25 +22198,25 @@ func TestResolutionEdges(t *testing.T) {
 }
 
 func TestResolutionEffects(t *testing.T) {
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionEffects", ebpf.XDP); err != nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionEffects", ebpf.XDP); err != nil {
 		t.Fatalf("compile effects test: %v", err)
 	}
 }
 
 func TestResolutionEscape(t *testing.T) {
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionEscapeSafe", ebpf.XDP); err != nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionEscapeSafe", ebpf.XDP); err != nil {
 		t.Fatalf("expected safe io.Writer implementation to compile: %v", err)
 	}
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionEscapeRetaining", ebpf.XDP); err == nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionEscapeRetaining", ebpf.XDP); err == nil {
 		t.Fatal("expected retaining io.Writer implementation to be rejected")
 	}
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionEscapeMixed", ebpf.XDP); err == nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionEscapeMixed", ebpf.XDP); err == nil {
 		t.Fatal("expected mixed safe+retaining io.Writer call site to be conservatively rejected")
 	}
 }
 
 func TestResolutionUnprovableStringSliceRuntimeChecked(t *testing.T) {
-	prog, err := testCompileFile("testdata/resolution.go", "ResolutionUnprovableStringSlice", ebpf.XDP)
+	prog, err := testCompileFile("testdata/oracle.go", "ResolutionUnprovableStringSlice", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("expected runtime-checked string slice s[n:] to compile: %v", err)
 	}
@@ -22198,10 +22226,10 @@ func TestResolutionUnprovableStringSliceRuntimeChecked(t *testing.T) {
 }
 
 func TestResolutionTypedNil(t *testing.T) {
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionTypedNil", ebpf.XDP); err != nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionTypedNil", ebpf.XDP); err != nil {
 		t.Fatalf("compile nil error check: %v", err)
 	}
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionTypedNilRejected", ebpf.XDP); err == nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionTypedNilRejected", ebpf.XDP); err == nil {
 		t.Fatal("expected typed-nil error interface (*resolutionTypedErr) to be rejected rather than silently treated as untyped nil")
 	}
 }
@@ -22216,7 +22244,7 @@ func TestResolutionContextCache(t *testing.T) {
 		{{"ResolutionContextTC", ebpf.SchedCLS}, {"ResolutionContextXDP", ebpf.XDP}},
 	} {
 		for _, item := range order {
-			if _, err := c.CompileFile("testdata/resolution.go", item.entry, item.kind); err != nil {
+			if _, err := c.CompileFile("testdata/oracle.go", item.entry, item.kind); err != nil {
 				t.Fatalf("compile %s: %v", item.entry, err)
 			}
 		}
@@ -22235,7 +22263,7 @@ func TestResolutionInit(t *testing.T) {
 }
 
 func TestResolutionMandatoryBoundary(t *testing.T) {
-	_, err := testCompileFile("testdata/resolution.go", "ResolutionBadXDPBoundary", ebpf.XDP)
+	_, err := testCompileFile("testdata/oracle.go", "ResolutionBadXDPBoundary", ebpf.XDP)
 	if err == nil {
 		t.Fatal("expected forbidden mandatory boundary call to be rejected")
 	}
@@ -22245,16 +22273,16 @@ func TestResolutionMandatoryBoundary(t *testing.T) {
 }
 
 func TestResolutionReachability(t *testing.T) {
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionReachableOnly", ebpf.XDP); err != nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionReachableOnly", ebpf.XDP); err != nil {
 		t.Fatalf("unreachable incompatible function should not block compilation: %v", err)
 	}
 }
 
 func TestResolutionBorrowedViews(t *testing.T) {
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionValidView", ebpf.XDP); err != nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionValidView", ebpf.XDP); err != nil {
 		t.Fatalf("ResolutionValidView failed: %v", err)
 	}
-	if _, err := testCompileFile("testdata/resolution.go", "ResolutionInvalidatedView", ebpf.XDP); err == nil {
+	if _, err := testCompileFile("testdata/oracle.go", "ResolutionInvalidatedView", ebpf.XDP); err == nil {
 		t.Fatal("expected packet view used after AdjustHead invalidation to be rejected")
 	}
 }
@@ -22367,7 +22395,7 @@ func TestKernel_ResolutionAdd32(t *testing.T) {
 func TestKernel_ResolutionTrimPrefix(t *testing.T) {
 	subject(t, SubjectSubprogramABI)
 	requireKernelTests(t)
-	prog, err := KernelTestXDPProgram(t, "testdata/resolution.go", "ResolutionTrimBounded")
+	prog, err := KernelTestXDPProgram(t, "testdata/oracle.go", "ResolutionTrimBounded")
 	if err != nil {
 		t.Fatalf("load ResolutionTrimBounded: %v", err)
 	}
@@ -22395,7 +22423,7 @@ func TestKernel_ResolutionTrimPrefix(t *testing.T) {
 func TestCompileObjectMetricsMatchInstructionStream(t *testing.T) {
 	const entry = "TracepointRingbufEvent"
 	object, metrics, err := newCompiler().CompileObjectWithMetrics(
-		"testdata/tracepoint.go",
+		"testdata/tracing.go",
 		entry,
 		ebpf.TracePoint,
 		&Options{License: "GPL"},
@@ -22838,7 +22866,7 @@ func testFunctionIR(name string, signature *types.Signature, source *sourcePacka
 }
 
 func TestSemanticPacketSliceUsesPacketBounds(t *testing.T) {
-	program, err := testCompileFile("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP)
+	program, err := testCompileFile("testdata/network.go", "XDPFilterMarker", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(XDPFilterMarker) = %v, want packet slice bounds to be accepted", err)
 	}
@@ -22881,21 +22909,21 @@ func closurePassedToFunctionParameterHostReference(input uint8) uint32 {
 }
 
 func TestCompileStaticDefer(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "DeferLIFO", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "DeferLIFO", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile() error = %v", err)
 	}
 	if program == nil || len(program.Instructions) == 0 {
 		t.Fatalf("CompileFile() = %#v, want a nonempty program", program)
 	}
-	program, err = testCompileFile("testdata/unwind.go", "DeferArgumentTiming", ebpf.XDP)
+	program, err = testCompileFile("testdata/async.go", "DeferArgumentTiming", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile() for defer argument timing error = %v", err)
 	}
 	if program == nil || len(program.Instructions) == 0 {
 		t.Fatalf("defer timing CompileFile() = %#v, want a nonempty program", program)
 	}
-	program, err = testCompileFile("testdata/unwind.go", "TCDeferStore", ebpf.SchedCLS)
+	program, err = testCompileFile("testdata/async.go", "TCDeferStore", ebpf.SchedCLS)
 	if err != nil {
 		t.Fatalf("CompileFile() for a deferred TC packet store error = %v", err)
 	}
@@ -22904,7 +22932,7 @@ func TestCompileStaticDefer(t *testing.T) {
 	}
 	for _, entry := range []string{"DeferInBranch", "DeferConditionalOrder", "DeferMultipleReturns"} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/unwind.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/async.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("CompileFile() error = %v", err)
 			}
@@ -22914,7 +22942,7 @@ func TestCompileStaticDefer(t *testing.T) {
 		})
 	}
 	t.Run("DeferInLoop", func(t *testing.T) {
-		program, err := compileTestProgram(t, "testdata/unwind.go", "DeferInLoop", ebpf.XDP)
+		program, err := compileTestProgram(t, "testdata/async.go", "DeferInLoop", ebpf.XDP)
 		if err != nil {
 			t.Fatalf("CompileFile() error = %v", err)
 		}
@@ -22923,7 +22951,7 @@ func TestCompileStaticDefer(t *testing.T) {
 		}
 	})
 	t.Run("DeferEightCalls", func(t *testing.T) {
-		program, err := compileTestProgram(t, "testdata/unwind.go", "DeferEightCalls", ebpf.XDP)
+		program, err := compileTestProgram(t, "testdata/async.go", "DeferEightCalls", ebpf.XDP)
 		if err != nil {
 			t.Fatalf("CompileFile() error = %v", err)
 		}
@@ -22931,7 +22959,7 @@ func TestCompileStaticDefer(t *testing.T) {
 			t.Fatal("CompileFile() returned an empty program")
 		}
 	})
-	program, err = testCompileFile("testdata/unwind.go", "DeferLoopOverCapacityRejected", ebpf.XDP)
+	program, err = testCompileFile("testdata/async.go", "DeferLoopOverCapacityRejected", ebpf.XDP)
 	if err == nil || program != nil || !strings.Contains(err.Error(), "defer requires a statically ordered normal-return path") {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection for more than eight deferred invocations", program, err)
 	}
@@ -22981,7 +23009,7 @@ func TestCompileStaticallyResolvedInterfaceCalls(t *testing.T) {
 func TestCompileFileRejectsLoops(t *testing.T) {
 	for _, entry := range []string{"LoopEarlyReturn", "LoopMutatedBound", "LoopAddressedBound", "LoopLEQAtMaximum", "LoopGotoBypassesPost"} {
 		t.Run(entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/control_flow.go", entry, ebpf.TracePoint)
+			spec, err := testCompileFile("testdata/control.go", entry, ebpf.TracePoint)
 			if err == nil || spec != nil || !strings.Contains(err.Error(), "cannot prove loop termination") {
 				t.Fatalf("CompileFile() = (%v, %v), want loop proof error", spec, err)
 			}
@@ -22990,14 +23018,14 @@ func TestCompileFileRejectsLoops(t *testing.T) {
 }
 
 func TestCompileXDPBoundedLoopControlFlow(t *testing.T) {
-	program, err := compileTestProgram(t, "testdata/control_flow.go", "LoopControl", ebpf.XDP)
+	program, err := compileTestProgram(t, "testdata/control.go", "LoopControl", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile() error = %v", err)
 	}
 	if program == nil || len(program.Instructions) == 0 {
 		t.Fatalf("CompileFile() = %#v, want nonempty program", program)
 	}
-	swap, err := compileTestProgram(t, "testdata/control_flow.go", "LoopCarriedSwap", ebpf.XDP)
+	swap, err := compileTestProgram(t, "testdata/control.go", "LoopCarriedSwap", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(LoopCarriedSwap) error = %v", err)
 	}
@@ -23016,14 +23044,14 @@ func TestCompileXDPBoundedLoopControlFlow(t *testing.T) {
 		file  string
 		entry string
 	}{
-		{file: "testdata/control_flow.go", entry: "LabeledLoop"},
-		{file: "testdata/control_flow.go", entry: "LabeledContinue"},
-		{file: "testdata/control_flow.go", entry: "FallthroughSwitch"},
-		{file: "testdata/control_flow.go", entry: "NestedLoops"},
-		{file: "testdata/control_flow.go", entry: "DynamicBoundedLoop"},
-		{file: "testdata/control_flow.go", entry: "DynamicForLoopBoundCompileOnly"},
-		{file: "testdata/control_flow.go", entry: "SignedNonzeroStartLoop"},
-		{file: "testdata/control_flow.go", entry: "DynamicIntegerRange"},
+		{file: "testdata/control.go", entry: "LabeledLoop"},
+		{file: "testdata/control.go", entry: "LabeledContinue"},
+		{file: "testdata/control.go", entry: "FallthroughSwitch"},
+		{file: "testdata/control.go", entry: "NestedLoops"},
+		{file: "testdata/control.go", entry: "DynamicBoundedLoop"},
+		{file: "testdata/control.go", entry: "DynamicForLoopBoundCompileOnly"},
+		{file: "testdata/control.go", entry: "SignedNonzeroStartLoop"},
+		{file: "testdata/control.go", entry: "DynamicIntegerRange"},
 	} {
 		labeled, err := compileTestProgram(t, test.file, test.entry, ebpf.XDP)
 		if err != nil || labeled == nil || len(labeled.Instructions) == 0 {
@@ -23139,11 +23167,11 @@ func TestSemanticValidationRejectsRuntimeOperations(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			spec, err := testCompileFile("testdata/semantic.go", test.entry, ebpf.TracePoint)
+			spec, err := testCompileFile("testdata/calls.go", test.entry, ebpf.TracePoint)
 			if err == nil || spec != nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("CompileFile() = (%v, %v), want error containing %q", spec, err, test.want)
 			}
-			if !strings.Contains(err.Error(), "semantic.go:") {
+			if !strings.Contains(err.Error(), "calls.go:") {
 				t.Fatalf("error %q does not identify a source position", err)
 			}
 		})
@@ -23153,7 +23181,7 @@ func TestSemanticValidationRejectsRuntimeOperations(t *testing.T) {
 func TestSemanticValidationIgnoresUnreachableRuntimeOperations(t *testing.T) {
 	for _, entry := range []string{"ReachableEntryOnly", "SameNameAsIntrinsic", "ConstantDeadGoroutine", "ConstantComparisonDeadGoroutine"} {
 		t.Run(entry, func(t *testing.T) {
-			if _, err := testCompileFile("testdata/semantic.go", entry, ebpf.TracePoint); err != nil {
+			if _, err := testCompileFile("testdata/calls.go", entry, ebpf.TracePoint); err != nil {
 				t.Fatalf("CompileFile() error = %v, want success", err)
 			}
 		})
@@ -23163,7 +23191,7 @@ func TestSemanticValidationIgnoresUnreachableRuntimeOperations(t *testing.T) {
 func TestSemanticValidationDiagnosticIsDeterministic(t *testing.T) {
 	var first string
 	for attempt := 0; attempt < 2; attempt++ {
-		_, err := testCompileFile("testdata/semantic.go", "ReachableDynamicInterface", ebpf.TracePoint)
+		_, err := testCompileFile("testdata/calls.go", "ReachableDynamicInterface", ebpf.TracePoint)
 		if err == nil {
 			t.Fatal("CompileFile() error = nil, want unsupported-interface error")
 		}
@@ -23333,7 +23361,7 @@ var float64ArithmeticInputs = [...]floatArithmeticInput{
 func TestCompileFloatArithmeticEntries(t *testing.T) {
 	for _, entry := range floatArithmeticEntries {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/float.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/numeric.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -23348,7 +23376,7 @@ func TestCompileFloatArithmeticBTFELFRoundTrip(t *testing.T) {
 	for _, entry := range floatArithmeticEntries {
 		entry := entry
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/float.go", entry, ebpf.XDP,
+			object, err := testCompileObject("testdata/numeric.go", entry, ebpf.XDP,
 				&Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("compile %s BTF object: %v", entry, err)
@@ -23569,7 +23597,7 @@ func TestSlogIRConstantPlanning(t *testing.T) {
 }
 
 func TestNetipIRConstantPlanning(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/stdlib_netip.go", "StdlibPrefixValid")
+	module := buildIRFixtureFrom(t, "testdata/stdlib.go", "StdlibPrefixValid")
 	for _, function := range module.Functions {
 		for _, block := range function.Blocks {
 			for _, instruction := range block.Instructions {
@@ -23605,7 +23633,7 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 		{entry: "StdlibSlogLogAttrs", wantFields: []string{"length"}},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			module := buildIRFixtureFrom(t, "testdata/stdlib_bytes.go", test.entry)
+			module := buildIRFixtureFrom(t, "testdata/stdlib.go", test.entry)
 			var function *FunctionIR
 			var call *InstructionIR
 			for _, candidate := range module.Functions {
@@ -23652,7 +23680,7 @@ func TestSlogPlanningUsesInstructionIR(t *testing.T) {
 }
 
 func TestCompileStdlibSlogBinaryRecord(t *testing.T) {
-	object, err := testCompileObject("testdata/stdlib_bytes.go", "StdlibSlogScalar", ebpf.XDP, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/stdlib.go", "StdlibSlogScalar", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile slog object: %v", err)
 	}
@@ -23712,7 +23740,7 @@ func TestCompileStdlibSlogBinaryRecord(t *testing.T) {
 func TestCompileStdlibSlogGroupsAndLogAttrs(t *testing.T) {
 	for _, entry := range []string{"StdlibSlogGroup", "StdlibSlogLogAttrs", "StdlibSlogBackground"} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/stdlib_bytes.go", entry, ebpf.XDP, &Options{License: "GPL"})
+			object, err := testCompileObject("testdata/stdlib.go", entry, ebpf.XDP, &Options{License: "GPL"})
 			if err != nil {
 				t.Fatalf("compile slog object: %v", err)
 			}
@@ -23735,7 +23763,7 @@ func TestCompileStdlibSlogGroupsAndLogAttrs(t *testing.T) {
 }
 
 func TestCompileStdlibSlogAttributeKinds(t *testing.T) {
-	object, err := testCompileObject("testdata/stdlib_bytes.go", "StdlibSlogAllAttributeKinds", ebpf.TracePoint, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/stdlib.go", "StdlibSlogAllAttributeKinds", ebpf.TracePoint, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile slog attribute kinds: %v", err)
 	}
@@ -23756,7 +23784,7 @@ func TestCompileStdlibSlogAttributeKinds(t *testing.T) {
 }
 
 func TestCompileStdlibWithoutSlogHasNoLoggingResources(t *testing.T) {
-	object, err := testCompileObject("testdata/stdlib_math.go", "StdlibBitsLeadingZeros32", ebpf.XDP, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/stdlib.go", "StdlibBitsLeadingZeros32", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile non-slog object: %v", err)
 	}
@@ -23813,7 +23841,7 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			_, err := testCompileObject("testdata/stdlib_bytes.go", test.entry, test.kind, &Options{License: "GPL"})
+			_, err := testCompileObject("testdata/stdlib.go", test.entry, test.kind, &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, test.want)
 			}
@@ -23824,7 +23852,7 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 func TestCompileStdlibBinaryEndianAccess(t *testing.T) {
 	for _, entry := range []string{"StdlibBinaryRead", "StdlibBinaryWrite"} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/stdlib_encoding.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -23900,7 +23928,7 @@ func TestStdlibBinaryEndianHostReferences(t *testing.T) {
 }
 
 func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
-	if prog, err := compileTestProgram(t, "testdata/stdlib_encoding.go", "StdlibBinaryAppendOutsideSubset", ebpf.XDP); err != nil || prog == nil || len(prog.Instructions) == 0 {
+	if prog, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBinaryAppendOutsideSubset", ebpf.XDP); err != nil || prog == nil || len(prog.Instructions) == 0 {
 		t.Fatalf("compile StdlibBinaryAppendOutsideSubset = (%v, %v), want compiled XDP program via provenance inlining", prog, err)
 	}
 	tests := []struct {
@@ -23911,7 +23939,7 @@ func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			_, err := compileTestProgram(t, "testdata/stdlib_encoding.go", test.entry, ebpf.XDP)
+			_, err := compileTestProgram(t, "testdata/stdlib.go", test.entry, ebpf.XDP)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, test.want)
 			}
@@ -23926,7 +23954,7 @@ func TestCompileStdlibByteSliceComparisons(t *testing.T) {
 		"StdlibBytesNilEmpty",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/stdlib_bytes.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -23949,7 +23977,7 @@ func TestCompileStdlibBoundedStrings(t *testing.T) {
 		{entry: "StdlibStringsCutSuffix", kind: ebpf.XDP},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			program, err := compileTestProgram(t, "testdata/stdlib_bytes.go", test.entry, test.kind)
+			program, err := compileTestProgram(t, "testdata/stdlib.go", test.entry, test.kind)
 			if err != nil {
 				t.Fatalf("compile %s: %v", test.entry, err)
 			}
@@ -23991,7 +24019,7 @@ func TestStdlibByteSliceComparisonHostReferences(t *testing.T) {
 }
 
 func TestCompileStdlibBytesRejectsOtherOperations(t *testing.T) {
-	_, err := compileTestProgram(t, "testdata/stdlib_bytes.go", "StdlibBytesUppercaseOutsideSubset", ebpf.XDP)
+	_, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBytesUppercaseOutsideSubset", ebpf.XDP)
 	if err == nil {
 		t.Fatalf("compile unsupported bytes operation succeeded, want error")
 	}
@@ -24015,7 +24043,7 @@ func TestCompileMathBitsComputationalSubset(t *testing.T) {
 		"StdlibBitsReverseBytes32",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			collection, err := testCompileCollection("testdata/stdlib_math.go", entry, ebpf.XDP)
+			collection, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile %s: %v", entry, err)
 			}
@@ -24063,7 +24091,7 @@ func TestMathBitsHostReferenceLiterals(t *testing.T) {
 }
 
 func TestCompileMathBitsAdd32ViaOrdinaryBody(t *testing.T) {
-	program, err := compileTestProgram(t, "testdata/stdlib_math.go", "StdlibBitsAddOutsideSubset", ebpf.XDP)
+	program, err := compileTestProgram(t, "testdata/stdlib.go", "StdlibBitsAddOutsideSubset", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("compile math/bits.Add32 via ordinary Go body: %v", err)
 	}
@@ -24077,7 +24105,7 @@ func TestStdlibPrefix(t *testing.T) {
 		entry, want string
 		kind        ebpf.ProgramType
 	}{{"StdlibPrefixValid", "", ebpf.XDP}, {"StdlibPrefixInvalid", "ParsePrefix", ebpf.TracePoint}, {"StdlibPrefixDynamic", "constant string", ebpf.TracePoint}} {
-		_, err := testCompileFile("testdata/stdlib_netip.go", tc.entry, tc.kind)
+		_, err := testCompileFile("testdata/stdlib.go", tc.entry, tc.kind)
 		if err == nil && tc.want != "" || err != nil && (tc.want == "" || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("%s = %v, want %q", tc.entry, err, tc.want)
 		}
@@ -24086,7 +24114,7 @@ func TestStdlibPrefix(t *testing.T) {
 
 func TestStdlibBoundedSequences(t *testing.T) {
 	for _, entry := range []string{"StdlibSequencesBytes", "StdlibSequencesSlices"} {
-		if _, err := testCompileCollection("testdata/stdlib_bytes.go", entry, ebpf.XDP); err != nil {
+		if _, err := testCompileCollection("testdata/stdlib.go", entry, ebpf.XDP); err != nil {
 			t.Errorf("%s: %v", entry, err)
 		}
 	}
@@ -24097,7 +24125,7 @@ func TestStdlibFNV(t *testing.T) {
 		entry string
 		kind  ebpf.ProgramType
 	}{{"StdlibFNVValid", ebpf.XDP}, {"StdlibFNVEscape", ebpf.TracePoint}, {"StdlibFNVReturn", ebpf.TracePoint}, {"StdlibFNVUnbounded", ebpf.XDP}} {
-		_, err := testCompileCollection("testdata/stdlib_crypto.go", tc.entry, tc.kind)
+		_, err := testCompileCollection("testdata/stdlib.go", tc.entry, tc.kind)
 		if (err == nil) != (tc.entry == "StdlibFNVValid") {
 			t.Errorf("%s: %v", tc.entry, err)
 		}
@@ -25775,7 +25803,7 @@ func TestCompileBoundedStringOperations(t *testing.T) {
 		"StringByteSpectrum3",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/strings.go", entry, ebpf.XDP)
+			program, err := testCompileFile("testdata/slices.go", entry, ebpf.XDP)
 			if err != nil {
 				t.Fatalf("compile bounded string entry: %v", err)
 			}
@@ -25810,7 +25838,7 @@ func TestCompileBoundedStringELFRoundTrip(t *testing.T) {
 		"StringByteSpectrum3",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/strings.go", entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+			object, err := testCompileObject("testdata/slices.go", entry, ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 			if err != nil {
 				t.Fatalf("compile bounded string BTF ELF: %v", err)
 			}
@@ -25836,8 +25864,8 @@ func TestCompileStringRejectsUnsafeBoundsAndLifetimes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/strings.go", test.entry, ebpf.XDP)
-			if err == nil || program != nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), "strings.go:") {
+			program, err := testCompileFile("testdata/slices.go", test.entry, ebpf.XDP)
+			if err == nil || program != nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), "slices.go:") {
 				t.Fatalf("CompileFile() = (%v, %v), want source-located error containing %q", program, err, test.want)
 			}
 		})
@@ -25864,11 +25892,11 @@ func TestNativeCallLicense(t *testing.T) {
 }
 
 func TestCompileCallABI(t *testing.T) {
-	first, err := testCompileCollection("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint)
+	first, err := testCompileCollection("testdata/calls.go", "CallABIRegisters", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := testCompileCollection("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint)
+	second, err := testCompileCollection("testdata/calls.go", "CallABIRegisters", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26019,7 +26047,7 @@ func TestCompileRejectsUnsupportedSubprogramSignatures(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {
-			program, err := testCompileFile("testdata/abi.go", test.entry, ebpf.TracePoint)
+			program, err := testCompileFile("testdata/calls.go", test.entry, ebpf.TracePoint)
 			if err == nil || program != nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("CompileFile() = (%v, %v), want error containing %q", program, err, test.want)
 			}
@@ -26036,19 +26064,19 @@ func TestCompileFrameABICases(t *testing.T) {
 		entry string
 		kind  ebpf.ProgramType
 	}{
-		{file: "testdata/abi.go", entry: "CallABISixArguments", kind: ebpf.TracePoint},
-		{file: "testdata/abi.go", entry: "MultipleResultsExceedArgumentRegisters", kind: ebpf.TracePoint},
-		{file: "testdata/abi.go", entry: "ABIFrameTwelveArguments", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameMixedTuple", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameZeroArguments", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameOneArgument", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameTwoArguments", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameFourArguments", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameFiveArguments", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameSixArguments", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameFiveResults", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFrameNestedCall", kind: ebpf.XDP},
-		{file: "testdata/abi.go", entry: "ABIFramePointerAlias", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "CallABISixArguments", kind: ebpf.TracePoint},
+		{file: "testdata/calls.go", entry: "MultipleResultsExceedArgumentRegisters", kind: ebpf.TracePoint},
+		{file: "testdata/calls.go", entry: "ABIFrameTwelveArguments", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameMixedTuple", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameZeroArguments", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameOneArgument", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameTwoArguments", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameFourArguments", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameFiveArguments", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameSixArguments", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameFiveResults", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFrameNestedCall", kind: ebpf.XDP},
+		{file: "testdata/calls.go", entry: "ABIFramePointerAlias", kind: ebpf.XDP},
 		{file: "testdata/calls.go", entry: "VariadicZeroArguments", kind: ebpf.XDP},
 		{file: "testdata/calls.go", entry: "VariadicZeroArgumentsIsNil", kind: ebpf.XDP},
 		{file: "testdata/calls.go", entry: "VariadicPackedArguments", kind: ebpf.XDP},
@@ -26074,14 +26102,14 @@ func TestCompileFrameABICases(t *testing.T) {
 }
 
 func TestCompileFrameABIDoesNotStackPromoteAnEscapingAlias(t *testing.T) {
-	program, err := testCompileFile("testdata/abi.go", "ABIFramePointerEscapeRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/calls.go", "ABIFramePointerEscapeRejected", ebpf.XDP)
 	if err == nil || program != nil || !strings.Contains(err.Error(), "heap allocation") {
 		t.Fatalf("CompileFile() = (%v, %v), want an explicit rejection for a pointer alias retained beyond the call", program, err)
 	}
 }
 
 func TestCompileSubprogramMultipleResults(t *testing.T) {
-	program, err := testCompileFile("testdata/abi.go", "CallABIMultipleResults", ebpf.TracePoint)
+	program, err := testCompileFile("testdata/calls.go", "CallABIMultipleResults", ebpf.TracePoint)
 	if err != nil {
 		t.Fatalf("CompileFile() error = %v", err)
 	}
@@ -26091,7 +26119,7 @@ func TestCompileSubprogramMultipleResults(t *testing.T) {
 }
 
 func TestSubprogramCallPreservesAllocatedRegisters(t *testing.T) {
-	collection, err := testCompileCollection("testdata/abi.go", "CallABIRegisters", ebpf.TracePoint)
+	collection, err := testCompileCollection("testdata/calls.go", "CallABIRegisters", ebpf.TracePoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26151,7 +26179,7 @@ func hasStackLoadAtOffset(instructions asm.Instructions, offset int16) bool {
 }
 
 func TestCompileFileRejectsUnsupportedProgramType(t *testing.T) {
-	spec, err := testCompileFile("testdata/tracepoint.go", "TracepointRingbufEvent", ebpf.ProgramType(1<<31))
+	spec, err := testCompileFile("testdata/tracing.go", "TracepointRingbufEvent", ebpf.ProgramType(1<<31))
 	if err == nil || spec != nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("CompileFile() = (%v, %v), want unsupported-type error", spec, err)
 	}
@@ -26167,7 +26195,7 @@ func TestVerifyObjectRejectsMissingEntry(t *testing.T) {
 	if _, err := VerifyObject([]byte("not an ELF"), "Entry", nil); err == nil || !strings.Contains(err.Error(), "parse ELF") {
 		t.Fatalf("VerifyObject(invalid, Entry, nil) error = %v, want ELF parse diagnostic", err)
 	}
-	object, err := testCompileObject("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, &Options{License: "GPL"})
+	object, err := testCompileObject("testdata/network.go", "XDPFilterMarker", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile XDPFilterMarker: %v", err)
 	}
@@ -26177,7 +26205,7 @@ func TestVerifyObjectRejectsMissingEntry(t *testing.T) {
 }
 
 func TestVerifyObjectOfflineBTF(t *testing.T) {
-	object, err := testCompileObject("testdata/xdp.go", "XDPFilterMarker", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	object, err := testCompileObject("testdata/network.go", "XDPFilterMarker", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("compile XDPFilterMarker: %v", err)
 	}
@@ -26237,7 +26265,7 @@ func TestKernel_Targets_Verify(t *testing.T) {
 	t.Parallel()
 	requireKernelTests(t)
 	artifact := kernelProgramArtifact{
-		source: "internal/testdata/xdp.go",
+		source: "internal/testdata/network.go",
 		entry:  "XDPFilterMarker",
 		kind:   ebpf.XDP,
 	}
@@ -26265,7 +26293,7 @@ func TestKernel_Targets_Verify(t *testing.T) {
 
 func TestCompileHelperCalls(t *testing.T) {
 	t.Run("scalars and comm", func(t *testing.T) {
-		obj, err := testCompileObject("testdata/tracepoint_process.go", "TracepointScalarAndCommHelpers", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
+		obj, err := testCompileObject("testdata/tracing.go", "TracepointScalarAndCommHelpers", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("CompileObject: %v", err)
 		}
@@ -26293,7 +26321,7 @@ func TestCompileHelperCalls(t *testing.T) {
 	})
 
 	t.Run("math rand v2 bounded and 64-bit", func(t *testing.T) {
-		obj, err := testCompileObject("testdata/tracepoint_process.go", "TracepointRandomSamples", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
+		obj, err := testCompileObject("testdata/tracing.go", "TracepointRandomSamples", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("CompileObject: %v", err)
 		}
@@ -26317,14 +26345,14 @@ func TestCompileHelperCalls(t *testing.T) {
 	})
 
 	t.Run("reject zero math rand bound", func(t *testing.T) {
-		_, err := testCompileObject("testdata/tracepoint_process.go", "TracepointRandomZeroRejected", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
+		_, err := testCompileObject("testdata/tracing.go", "TracepointRandomZeroRejected", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
 		if err == nil || !strings.Contains(err.Error(), "bound must be statically proven positive") {
 			t.Fatalf("CompileObject error = %v, want positive-bound diagnostic", err)
 		}
 	})
 
 	t.Run("task storage of monotonic time", func(t *testing.T) {
-		obj, err := testCompileObject("testdata/tracepoint_process.go", "TracepointTaskTime", ebpf.RawTracepoint, &Options{License: "GPL", EnableBTF: true, EnableCORE: true})
+		obj, err := testCompileObject("testdata/tracing.go", "TracepointTaskTime", ebpf.RawTracepoint, &Options{License: "GPL", EnableBTF: true, EnableCORE: true})
 		if err != nil {
 			t.Fatalf("CompileObject: %v", err)
 		}
@@ -26338,7 +26366,7 @@ func TestCompileHelperCalls(t *testing.T) {
 	})
 
 	t.Run("hash map of monotonic time", func(t *testing.T) {
-		obj, err := testCompileObject("testdata/tracepoint_process.go", "TracepointHashTime", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
+		obj, err := testCompileObject("testdata/tracing.go", "TracepointHashTime", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("CompileObject: %v", err)
 		}
@@ -26352,7 +26380,7 @@ func TestCompileHelperCalls(t *testing.T) {
 	})
 
 	t.Run("probe read kernel and user", func(t *testing.T) {
-		obj, err := testCompileObject("testdata/tracepoint_process.go", "TracepointProbeReadHelpers", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
+		obj, err := testCompileObject("testdata/tracing.go", "TracepointProbeReadHelpers", ebpf.TracePoint, &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("CompileObject: %v", err)
 		}
@@ -26375,7 +26403,7 @@ func TestCompileHelperCalls(t *testing.T) {
 	})
 
 	t.Run("XDP adjust head and tail", func(t *testing.T) {
-		obj, err := testCompileObject("testdata/xdp.go", "XDPAdjustHeadTail", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+		obj, err := testCompileObject("testdata/network.go", "XDPAdjustHeadTail", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 		if err != nil {
 			t.Fatalf("CompileObject: %v", err)
 		}
@@ -26407,9 +26435,9 @@ func TestCompileRejectsInvalidHelperContracts(t *testing.T) {
 		license string
 		want    string
 	}{
-		{name: "println requires GPL", file: "testdata/tracepoint_process.go", entry: "TracepointProcessEvent", kind: ebpf.TracePoint, license: "Apache-2.0", want: "GPL-compatible"},
-		{name: "probe read bool rejected", file: "testdata/tracepoint_process.go", entry: "TracepointProbeReadBoolRejected", kind: ebpf.TracePoint, license: "GPL", want: "without booleans or pointers"},
-		{name: "probe read requires GPL", file: "testdata/tracepoint_process.go", entry: "TracepointProbeReadHelpers", kind: ebpf.TracePoint, license: "Apache-2.0", want: "GPL-compatible"},
+		{name: "println requires GPL", file: "testdata/tracing.go", entry: "TracepointProcessEvent", kind: ebpf.TracePoint, license: "Apache-2.0", want: "GPL-compatible"},
+		{name: "probe read bool rejected", file: "testdata/tracing.go", entry: "TracepointProbeReadBoolRejected", kind: ebpf.TracePoint, license: "GPL", want: "without booleans or pointers"},
+		{name: "probe read requires GPL", file: "testdata/tracing.go", entry: "TracepointProbeReadHelpers", kind: ebpf.TracePoint, license: "Apache-2.0", want: "GPL-compatible"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -26422,7 +26450,7 @@ func TestCompileRejectsInvalidHelperContracts(t *testing.T) {
 }
 
 func TestCompileCommName(t *testing.T) {
-	if _, err := testCompileFile("testdata/tracepoint_process.go", "TracepointCommName", ebpf.TracePoint); err != nil {
+	if _, err := testCompileFile("testdata/tracing.go", "TracepointCommName", ebpf.TracePoint); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -26438,7 +26466,7 @@ func TestSocketEndpoints(t *testing.T) {
 		{"DenySocketLookup", "sk_lookup", ebpf.SkLookup, []int16{60}},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
-			obj, err := testCompileObject("testdata/tc.go", tc.entry, tc.kind, &Options{License: "GPL", Section: tc.section})
+			obj, err := testCompileObject("testdata/network.go", tc.entry, tc.kind, &Options{License: "GPL", Section: tc.section})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -26462,7 +26490,7 @@ func TestSocketEndpoints(t *testing.T) {
 }
 
 func TestRecoverOutsideDeferReturnsNil(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverOutsideDefer", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverOutsideDefer", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(RecoverOutsideDefer) error = %v", err)
 	}
@@ -26475,7 +26503,7 @@ func TestRecoverOutsideDeferReturnsNil(t *testing.T) {
 }
 
 func TestRecoverOutsideDeferCommaOkReturnsZeroAndFalse(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverOutsideDeferCommaOk", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverOutsideDeferCommaOk", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(RecoverOutsideDeferCommaOk) error = %v", err)
 	}
@@ -26488,7 +26516,7 @@ func TestRecoverOutsideDeferCommaOkReturnsZeroAndFalse(t *testing.T) {
 }
 
 func TestRecoverExplicitPanicReturnsDeferredNamedResult(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverExplicitPanic", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverExplicitPanic", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(RecoverExplicitPanic) error = %v", err)
 	}
@@ -26501,7 +26529,7 @@ func TestRecoverExplicitPanicReturnsDeferredNamedResult(t *testing.T) {
 }
 
 func TestMIRExplicitPanicRecoveryPlanUsesIR(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/unwind.go", "RecoverExplicitPanic")
+	module := buildIRFixtureFrom(t, "testdata/async.go", "RecoverExplicitPanic")
 	var helper *FunctionIR
 	for _, function := range module.Functions {
 		if function.Name == "recoverExplicitPanic" {
@@ -26522,7 +26550,7 @@ func TestMIRExplicitPanicRecoveryPlanUsesIR(t *testing.T) {
 }
 
 func TestMIRRepeatedDeferPlanUsesValueIDs(t *testing.T) {
-	module := buildIRFixtureFrom(t, "testdata/unwind.go", "DeferInLoop")
+	module := buildIRFixtureFrom(t, "testdata/async.go", "DeferInLoop")
 	function := module.Entry
 	if function == nil || function.Source == nil {
 		t.Fatal("compiled module has no source-backed entry FunctionIR")
@@ -26568,7 +26596,7 @@ func TestMIRClosedChannelRecoveryPlanUsesIR(t *testing.T) {
 }
 
 func TestRecoverExplicitPanicThreeDefersPreserveLIFO(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverExplicitPanicThreeDefers", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverExplicitPanicThreeDefers", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(RecoverExplicitPanicThreeDefers) error = %v", err)
 	}
@@ -26581,7 +26609,7 @@ func TestRecoverExplicitPanicThreeDefersPreserveLIFO(t *testing.T) {
 }
 
 func TestRecoverExplicitPanicConditionalBranchesMatchGo(t *testing.T) {
-	object, err := testCompileFile("testdata/unwind.go", "RecoverExplicitPanicConditional", ebpf.XDP)
+	object, err := testCompileFile("testdata/async.go", "RecoverExplicitPanicConditional", ebpf.XDP)
 	if err != nil {
 		t.Fatalf("CompileFile(RecoverExplicitPanicConditional) error = %v", err)
 	}
@@ -26596,7 +26624,7 @@ func TestRecoverExplicitPanicConditionalBranchesMatchGo(t *testing.T) {
 			t.Errorf("native Go reference with panicNow=%t = %d, want %d", test.panicNow, got, test.want)
 		}
 	}
-	elf, err := testCompileObject("testdata/unwind.go", "RecoverExplicitPanicConditional", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
+	elf, err := testCompileObject("testdata/async.go", "RecoverExplicitPanicConditional", ebpf.XDP, &Options{License: "GPL", EnableBTF: true})
 	if err != nil {
 		t.Fatalf("CompileObject(RecoverExplicitPanicConditional) error = %v", err)
 	}
@@ -26610,11 +26638,11 @@ func TestRecoverExplicitPanicConditionalBranchesMatchGo(t *testing.T) {
 }
 
 func TestRecoverConditionalDeferMustCoverEveryPanicPath(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverConditionalDeferWithoutCoverageRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverConditionalDeferWithoutCoverageRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want a rejection and no program", program, err)
 	}
-	for _, want := range []string{"unwind.go:", "panic requires Go panic and recovery semantics"} {
+	for _, want := range []string{"async.go:", "panic requires Go panic and recovery semantics"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("CompileFile() error = %q, want it to contain %q", err, want)
 		}
@@ -26622,22 +26650,22 @@ func TestRecoverConditionalDeferMustCoverEveryPanicPath(t *testing.T) {
 }
 
 func TestRecoverExplicitPanicFourDefersRemainRejected(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverExplicitPanicFourDefersRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverExplicitPanicFourDefersRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
-	if !strings.Contains(err.Error(), "unwind.go:") ||
+	if !strings.Contains(err.Error(), "async.go:") ||
 		!strings.Contains(err.Error(), "panic requires Go panic and recovery semantics") {
 		t.Fatalf("CompileFile() error = %q, want source-located rejection beyond the three-defer bound", err)
 	}
 }
 
 func TestRecoverExplicitPanicPayloadUseRemainsRejected(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverExplicitPanicPayloadObservedRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverExplicitPanicPayloadObservedRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
-	if !strings.Contains(err.Error(), "unwind.go:") ||
+	if !strings.Contains(err.Error(), "async.go:") ||
 		!strings.Contains(err.Error(), "panic requires Go panic and recovery semantics") {
 		t.Fatalf("CompileFile() error = %q, want source-located rejection for payload-dependent recovery", err)
 	}
@@ -26690,33 +26718,33 @@ func recoverConditionalPanicHostReference(panicNow bool) (result uint32) {
 }
 
 func TestRecoverInsideDeferredFunctionRemainsRejected(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverInsideDeferredFunctionRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverInsideDeferredFunctionRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
-	if !strings.Contains(err.Error(), "unwind.go:") || !strings.Contains(err.Error(), "recover requires Go panic and recovery semantics") {
+	if !strings.Contains(err.Error(), "async.go:") || !strings.Contains(err.Error(), "recover requires Go panic and recovery semantics") {
 		t.Fatalf("CompileFile() error = %q, want source-located recovery diagnostic", err)
 	}
 }
 
 func TestRecoverOutsideDeferSingleResultAssertionRemainsRejected(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "RecoverOutsideDeferSingleResultAssertionRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "RecoverOutsideDeferSingleResultAssertionRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
-	if !strings.Contains(err.Error(), "unwind.go:") ||
+	if !strings.Contains(err.Error(), "async.go:") ||
 		!strings.Contains(err.Error(), "single-result type assertion on recover outside a deferred function always panics") {
 		t.Fatalf("CompileFile() error = %q, want source-located assertion panic diagnostic", err)
 	}
 }
 
 func TestExplicitPanicInReachableHelperRemainsRejected(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "ExplicitPanicInHelperRejected", ebpf.XDP)
+	program, err := testCompileFile("testdata/async.go", "ExplicitPanicInHelperRejected", ebpf.XDP)
 	if err == nil || program != nil {
 		t.Fatalf("CompileFile() = (%v, %v), want rejection and no program", program, err)
 	}
 	for _, want := range []string{
-		"unwind.go:",
+		"async.go:",
 		"panic requires Go panic and recovery semantics",
 		"call chain",
 		"ExplicitPanicInHelperRejected",
@@ -26728,7 +26756,7 @@ func TestExplicitPanicInReachableHelperRemainsRejected(t *testing.T) {
 }
 
 func TestSemanticValidationAcceptsDirectDefer(t *testing.T) {
-	spec, err := testCompileFile("testdata/semantic.go", "ReachableDefer", ebpf.TracePoint)
+	spec, err := testCompileFile("testdata/calls.go", "ReachableDefer", ebpf.TracePoint)
 	if err != nil {
 		t.Fatalf("CompileFile() error = %v", err)
 	}
@@ -26738,7 +26766,7 @@ func TestSemanticValidationAcceptsDirectDefer(t *testing.T) {
 }
 
 func TestCompileDeferMutatesNamedResultThroughClosures(t *testing.T) {
-	path, err := filepath.Abs("testdata/unwind.go")
+	path, err := filepath.Abs("testdata/async.go")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26775,14 +26803,14 @@ func TestCompileDeferMutatesNamedResultThroughClosures(t *testing.T) {
 }
 
 func TestCompileDeferRejectsOpaqueContextCapture(t *testing.T) {
-	program, err := testCompileFile("testdata/unwind.go", "DeferOpaqueContextCaptureRejected", ebpf.XDP)
-	if err == nil || program != nil || !strings.Contains(err.Error(), "closure") || !strings.Contains(err.Error(), "unwind.go:") {
+	program, err := testCompileFile("testdata/async.go", "DeferOpaqueContextCaptureRejected", ebpf.XDP)
+	if err == nil || program != nil || !strings.Contains(err.Error(), "closure") || !strings.Contains(err.Error(), "async.go:") {
 		t.Fatalf("CompileFile() = (%v, %v), want source-located rejection of an opaque context capture", program, err)
 	}
 }
 
 func TestSemanticValidationAllowsRecoverOutsidePanic(t *testing.T) {
-	spec, err := testCompileFile("testdata/semantic.go", "ReachableRecover", ebpf.TracePoint)
+	spec, err := testCompileFile("testdata/calls.go", "ReachableRecover", ebpf.TracePoint)
 	if err != nil {
 		t.Fatalf("CompileFile(ReachableRecover) error = %v", err)
 	}
@@ -27120,7 +27148,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 }
 
 func TestCompileSockOptBytesAndSetBytes(t *testing.T) {
-	object, err := testCompileObject("testdata/tc.go", "CgroupSetSockOptBytes", ebpf.CGroupSockopt, &Options{
+	object, err := testCompileObject("testdata/network.go", "CgroupSetSockOptBytes", ebpf.CGroupSockopt, &Options{
 		License: "GPL",
 		Section: "cgroup/setsockopt",
 	})
@@ -27184,8 +27212,8 @@ func TestPackageObjectMetadata(t *testing.T) {
 			}
 		}
 
-		mainSrc := readTestdataCase(t, "package_object_metadata", "main.go")
-		bpfSrc := readTestdataCase(t, "package_object_metadata", "main_2.go")
+		mainSrc := readTestdataCase(t, "packages", "metadata/main.go")
+		bpfSrc := readTestdataCase(t, "packages", "metadata/bpf.go")
 		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -27485,7 +27513,7 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 		t.Fatalf("builder515.Spec(): %v", err)
 	}
 
-	srcPath := filepath.Join("testdata", "iternum_kernel.go")
+	srcPath := filepath.Join("testdata", "control.go")
 
 	referencedKfuncs := func(t *testing.T, raw []byte, entry string) []string {
 		t.Helper()
@@ -27637,20 +27665,87 @@ func TestCompileIterNumHybridSelection(t *testing.T) {
 	})
 }
 
-func readTestdataCase(t testing.TB, archiveName, fileName string) string {
-	t.Helper()
-	path := filepath.Join("testdata", archiveName+".txtar")
-	archive, err := txtar.ParseFile(path)
+var (
+	cachedPackagesTxtar = sync.OnceValues(func() (map[string]string, error) {
+		return parseTxtarMap(filepath.Join("testdata", "packages.txtar"))
+	})
+	cachedRejectionsTxtar = sync.OnceValues(func() (map[string]string, error) {
+		return parseTxtarMap(filepath.Join("testdata", "rejections.txtar"))
+	})
+)
+
+func parseTxtarMap(path string) (map[string]string, error) {
+	ar, err := txtar.ParseFile(path)
 	if err != nil {
-		t.Fatalf("read testdata archive %q: %v", path, err)
+		return nil, err
 	}
-	for _, f := range archive.Files {
-		if f.Name == fileName {
-			return string(f.Data)
+	files := make(map[string]string, len(ar.Files))
+	for _, f := range ar.Files {
+		files[f.Name] = string(f.Data)
+	}
+	return files, nil
+}
+
+// overlaySinglePackageCase masks all on-disk .go files in internal/testdata with
+// an empty package clause and injects virtualFiles onto existing .go filenames
+// in memory so os.Stat succeeds while avoiding t.TempDir() and reusing GOCACHE.
+func overlaySinglePackageCase(t testing.TB, pkgName string, virtualFiles map[string]string) (string, map[string][]byte) {
+	t.Helper()
+	absDir, err := filepath.Abs("testdata")
+	if err != nil {
+		t.Fatalf("resolve testdata dir: %v", err)
+	}
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		t.Fatalf("read testdata dir: %v", err)
+	}
+	stub := []byte("package " + pkgName + "\n")
+	var existingGo []string
+	ov := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		if name := e.Name(); filepath.Ext(name) == ".go" {
+			full := filepath.Join(absDir, name)
+			existingGo = append(existingGo, full)
+			ov[full] = stub
 		}
 	}
-	t.Fatalf("testdata archive %q missing file %q", path, fileName)
-	return ""
+	slices.Sort(existingGo)
+	vNames := make([]string, 0, len(virtualFiles))
+	for name := range virtualFiles {
+		vNames = append(vNames, name)
+	}
+	slices.Sort(vNames)
+	if len(vNames) > len(existingGo) {
+		t.Fatalf("overlaySinglePackageCase: %d virtual files exceed %d existing .go slots", len(vNames), len(existingGo))
+	}
+	for i, name := range vNames {
+		ov[existingGo[i]] = []byte(virtualFiles[name])
+	}
+	return absDir, ov
+}
+
+func readTestdataCase(t testing.TB, archiveName, fileName string) string {
+	t.Helper()
+	var (
+		files map[string]string
+		err   error
+	)
+	switch archiveName {
+	case "packages":
+		files, err = cachedPackagesTxtar()
+	case "rejections":
+		files, err = cachedRejectionsTxtar()
+	default:
+		files, err = parseTxtarMap(filepath.Join("testdata", archiveName+".txtar"))
+	}
+	if err != nil {
+		t.Fatalf("read testdata archive %q: %v", archiveName, err)
+	}
+	data, ok := files[fileName]
+	if !ok {
+		t.Fatalf("testdata archive %q missing file %q", archiveName, fileName)
+	}
+	return data
 }
 
 func TestKernel515PortableBaseline(t *testing.T) {
@@ -27666,11 +27761,15 @@ func TestKernel515PortableBaseline(t *testing.T) {
 		}
 	}
 
-	// 2. Compile the portable 5.15 baseline fixture via CompilePackages.
+	// 2. Compile the portable 5.15 baseline fixture via in-memory overlay.
+	dir, ov := overlaySinglePackageCase(t, "k515", map[string]string{
+		"k515.go": readTestdataCase(t, "packages", "k515/k515.go"),
+	})
 	c := newCompiler()
-	pkgs, err := c.CompilePackages(filepath.Join("testdata", "k515"), []string{"."}, "", false, &Options{
+	pkgs, err := c.CompilePackages(dir, []string{"."}, "", false, &Options{
 		License:    "Dual BSD/GPL",
 		EnableCORE: true,
+		Overlay:    ov,
 	})
 	if err != nil {
 		t.Fatalf("CompilePackages(kernel515_baseline): %v", err)
@@ -27792,10 +27891,11 @@ func TestKernel515PortableBaseline(t *testing.T) {
 		{file: "char_print_too_many.go", want: "at most three integer arguments"},
 	} {
 		t.Run("reject_"+tc.file, func(t *testing.T) {
-			badSrc := readTestdataCase(t, "kernel515_rejections", tc.file)
-			badDir := writeTempRuraqModule(t, map[string]string{tc.file: badSrc})
+			badSrc := readTestdataCase(t, "rejections", "kernel515/"+tc.file)
+			badDir, badOv := overlaySinglePackageCase(t, "testpkg", map[string]string{tc.file: badSrc})
 			_, err := newCompiler().CompilePackages(badDir, []string{"."}, "", false, &Options{
 				License: "Dual BSD/GPL",
+				Overlay: badOv,
 			})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("CompilePackages(%s) err = %v, want substring %q", tc.file, err, tc.want)
