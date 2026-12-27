@@ -4707,8 +4707,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "Task") && np == 0 && nr == 1
 		case "Tasks", "Descendants":
 			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
-		case "Acquire", "Close":
-			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
 		}
 		return false
 	}

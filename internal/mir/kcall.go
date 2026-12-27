@@ -167,7 +167,7 @@ var opSpecTable = buildOpSpecTable()
 func buildOpSpecTable() []OpSpec {
 	return []OpSpec{
 		{
-			GoSym:     "(*ruraq.Task).Acquire",
+			GoSym:     "bpf_task_acquire",
 			Category:  KfuncCall,
 			Kfunc:     "bpf_task_acquire",
 			Flags:     RequireGPL | OpRetNull | OpRCU,
@@ -177,7 +177,7 @@ func buildOpSpecTable() []OpSpec {
 			Ret:       RetPtrNull,
 		},
 		{
-			GoSym:     "(*ruraq.Task).Close",
+			GoSym:     "bpf_task_release",
 			Category:  KfuncCall,
 			Kfunc:     "bpf_task_release",
 			Flags:     RequireGPL | OpDestructive,
@@ -821,7 +821,7 @@ func buildOpSpecTable() []OpSpec {
 			Ret:       RetPtrNull,
 		},
 		{
-			GoSym:     "(*ruraq.Cgroup).Acquire",
+			GoSym:     "bpf_cgroup_acquire",
 			Category:  KfuncCall,
 			Kfunc:     "bpf_cgroup_acquire",
 			Flags:     RequireGPL | OpRetNull | OpRCU,
@@ -831,7 +831,7 @@ func buildOpSpecTable() []OpSpec {
 			Ret:       RetPtrNull,
 		},
 		{
-			GoSym:     "(*ruraq.Cgroup).Close",
+			GoSym:     "bpf_cgroup_release",
 			Category:  KfuncCall,
 			Kfunc:     "bpf_cgroup_release",
 			Flags:     RequireGPL | OpDestructive,

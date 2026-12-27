@@ -2907,6 +2907,7 @@ type linearFlowSpec struct {
 	checkCallDeref  func(*InstructionIR) bool
 	checkTailCall   bool
 	panicOnDeferred bool
+	autoRelease     bool
 	msgs            linearFlowMessages
 }
 
@@ -3060,7 +3061,7 @@ func (ts typestateSolver) verify() error {
 				state = objectLifeDeferred
 				continue
 			case linearOpAcquire:
-				if state&(objectLifeOwned|objectLifeDeferred) != 0 {
+				if !spec.autoRelease && state&(objectLifeOwned|objectLifeDeferred) != 0 {
 					return resourceSourceError(fn, inst.Position, m.reacquire)
 				}
 				state = objectLifeNil | objectLifeOwned
@@ -3111,18 +3112,18 @@ func (ts typestateSolver) verify() error {
 					}
 				}
 			}
-			if inst.Operation == IROpReturn && state&objectLifeOwned != 0 {
+			if !spec.autoRelease && inst.Operation == IROpReturn && state&objectLifeOwned != 0 {
 				return resourceSourceError(fn, inst.Position, m.returnLeak)
 			}
 			panicMask := objectLifeOwned
 			if spec.panicOnDeferred {
 				panicMask |= objectLifeDeferred
 			}
-			if inst.Operation == IROpPanic && state&panicMask != 0 {
+			if !spec.autoRelease && inst.Operation == IROpPanic && state&panicMask != 0 {
 				return resourceSourceError(fn, inst.Position, m.panicLeak)
 			}
 		}
-		if len(blk.Successors) == 0 && state&objectLifeOwned != 0 {
+		if !spec.autoRelease && len(blk.Successors) == 0 && state&objectLifeOwned != 0 {
 			return resourceSourceError(fn, alloc.Position, m.exitLeak)
 		}
 	}
@@ -3333,27 +3334,8 @@ func isDynamicObjectIntrinsicIR(fn objectCallee, pkgPath string) bool {
 	return isObjectFileReaderIntrinsic(fn, pkgPath) ||
 		isObjectFunctionIntrinsic(fn, pkgPath, "NewObject") ||
 		isObjectFunctionIntrinsic(fn, pkgPath, "DropObject") ||
-		taskOwnershipKfuncIR(fn, pkgPath) != ""
-}
-
-func taskOwnershipKfuncIR(fn objectCallee, pkgPath string) string {
-	if fn.Name == "" || fn.PkgPath != pkgPath || fn.Signature == nil ||
-		fn.Signature.Recv() == nil || !taskProjection.Identifies(fn.Signature.Recv().Type(), pkgPath) ||
-		fn.Signature.Params().Len() != 0 {
-		return ""
-	}
-	res, ok := lookupKernelResourceContract("Task")
-	if !ok {
-		return ""
-	}
-	r := fn.Signature.Results()
-	switch {
-	case objectCallTargetName(fn) == "Acquire" && r.Len() == 1 && taskProjection.Identifies(r.At(0).Type(), pkgPath):
-		return res.AcquireKfunc
-	case objectCallTargetName(fn) == "Close" && r.Len() == 1 && isErrorType(r.At(0).Type()):
-		return res.ReleaseKfunc
-	}
-	return ""
+		isObjectFunctionIntrinsic(fn, pkgPath, "TaskFromVPID") ||
+		isObjectFunctionIntrinsic(fn, pkgPath, "CgroupFromID")
 }
 
 func isObjectFunctionIntrinsic(fn objectCallee, pkgPath, name string) bool {
@@ -3536,18 +3518,39 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 				if !slot.IsKernel || slot.Resource.AcquireKfunc == "" {
 					return nil, resourceSourceError(fn, call.Position, fmt.Sprintf("atomic.Pointer.Load: no independent acquisition operation for atomic.Pointer[%s]", slot.ObjectType))
 				}
-				plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectKptrAcquire, Object: slot.ObjectType, Kfunc: slot.Resource.AcquireKfunc, Slot: slot, PtrExtractIR: call}
+				autoRel := slot.IsKernel && (slot.Resource.GoTypeName == "Task" || slot.Resource.GoTypeName == "Cgroup")
+				plan.CallsIR[call] = dynamicObjectCall{
+					Kind:         dynamicObjectKptrAcquire,
+					Object:       slot.ObjectType,
+					Kfunc:        slot.Resource.AcquireKfunc,
+					ReleaseKfunc: slot.Resource.ReleaseKfunc,
+					Slot:         slot,
+					PtrExtractIR: call,
+					AutoRelease:  autoRel,
+				}
 				plan.Allocations = append(plan.Allocations, call)
 				comp.HasTaskOwnership = comp.HasTaskOwnership || slot.Resource.AcquireKfunc == taskAcquireKfunc
 				comp.HasKernelSocket = comp.HasKernelSocket || slot.Resource.GoTypeName == "KernelSocket"
 				comp.HasRCU = comp.HasRCU || slot.Resource.RequiresRCUOnKptrAcq
-			case taskOwnershipKfuncIR(callee, pkgPath) == taskAcquireKfunc:
-				if objectCallReceiver(fn, call) == nil || len(objectCallExplicitArgs(call)) != 0 {
-					return nil, resourceSourceError(fn, call.Position, "task Acquire requires a task receiver and no explicit arguments")
+			case isObjectFunctionIntrinsic(callee, pkgPath, "TaskFromVPID"):
+				plan.CallsIR[call] = dynamicObjectCall{
+					Kind:         dynamicObjectAllocate,
+					Kfunc:        "bpf_task_from_vpid",
+					ReleaseKfunc: taskReleaseKfunc,
+					PtrExtractIR: call,
+					AutoRelease:  true,
 				}
-				plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectAllocate, Kfunc: taskAcquireKfunc, PtrExtractIR: call}
 				plan.Allocations = append(plan.Allocations, call)
 				comp.HasTaskOwnership = true
+			case isObjectFunctionIntrinsic(callee, pkgPath, "CgroupFromID"):
+				plan.CallsIR[call] = dynamicObjectCall{
+					Kind:         dynamicObjectAllocate,
+					Kfunc:        "bpf_cgroup_from_id",
+					ReleaseKfunc: "bpf_cgroup_release",
+					PtrExtractIR: call,
+					AutoRelease:  true,
+				}
+				plan.Allocations = append(plan.Allocations, call)
 			case isObjectFunctionIntrinsic(callee, pkgPath, "NewObject"):
 				if len(objectCallExplicitArgs(call)) != 0 || call.ID == NoValue {
 					return nil, resourceSourceError(fn, call.Position, "NewObject requires no arguments and a pointer result")
@@ -3655,6 +3658,7 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 					continue
 				}
 				var origin *InstructionIR
+				var acquireKfunc string
 				if !inputNil {
 					origin = dynamicObjectOrigin(fn, input.ID, plan)
 					if origin == nil && kptrMethod == kptrMethodStore && input.Def != nil && input.Def.Operation == IROpAlloc {
@@ -3664,7 +3668,11 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 						plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectKptrSet, Object: slot.ObjectType, BTF: objBTF, Slot: slot}
 						continue
 					}
-					if origin == nil {
+					if origin == nil && slot.IsKernel && slot.Resource.AcquireKfunc != "" &&
+						(slot.Resource.GoTypeName == "Task" || slot.Resource.GoTypeName == "Cgroup") {
+						acquireKfunc = slot.Resource.AcquireKfunc
+						comp.HasTaskOwnership = comp.HasTaskOwnership || acquireKfunc == taskAcquireKfunc
+					} else if origin == nil {
 						return nil, resourceSourceError(fn, call.Position, fmt.Sprintf("atomic.Pointer.%s input must be nil or a live reference owned by this invocation", objectCallTargetName(callee)))
 					}
 				}
@@ -3673,31 +3681,24 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 					relKfunc = slot.Resource.ReleaseKfunc
 					comp.HasKernelSocket = comp.HasKernelSocket || slot.Resource.GoTypeName == "KernelSocket"
 				}
-				op := dynamicObjectCall{Object: slot.ObjectType, BTF: objBTF, Origin: origin, Kfunc: relKfunc, Slot: slot, InputNil: inputNil}
+				op := dynamicObjectCall{
+					Object:       slot.ObjectType,
+					BTF:          objBTF,
+					Origin:       origin,
+					Kfunc:        relKfunc,
+					AcquireKfunc: acquireKfunc,
+					ReleaseKfunc: relKfunc,
+					Slot:         slot,
+					InputNil:     inputNil,
+				}
 				if kptrMethod == kptrMethodStore {
 					op.Kind = dynamicObjectKptrStore
 				} else {
 					op.Kind, op.PtrExtractIR = dynamicObjectKptrSwap, call
+					op.AutoRelease = slot.IsKernel && (slot.Resource.GoTypeName == "Task" || slot.Resource.GoTypeName == "Cgroup")
 					plan.Allocations = append(plan.Allocations, call)
 				}
 				plan.CallsIR[call] = op
-				continue
-			}
-			if taskOwnershipKfuncIR(callee, pkgPath) == taskReleaseKfunc {
-				recv := objectCallReceiver(fn, call)
-				if recv == nil || len(objectCallExplicitArgs(call)) != 0 {
-					return nil, resourceSourceError(fn, call.Position, "task Close requires a task receiver and no explicit arguments")
-				}
-				origin := dynamicObjectOrigin(fn, recv.ID, plan)
-				if origin == nil && recv.Def != nil && recv.Def.Operation == IROpCall && recv.Def.Call != nil &&
-					recv.Def.Call.StaticExt != nil && recv.Def.Call.StaticExt.PkgPath == pkgPath && recv.Def.Call.StaticExt.Name == "TaskFromVPID" {
-					plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectRelease, Kfunc: taskReleaseKfunc, Origin: recv.Def}
-					continue
-				}
-				if oi, _ := plan.Call(origin); origin == nil || oi.Kfunc != taskAcquireKfunc {
-					return nil, resourceSourceError(fn, call.Position, "task Close requires the original owned reference returned by Acquire")
-				}
-				plan.CallsIR[call] = dynamicObjectCall{Kind: dynamicObjectRelease, Kfunc: taskReleaseKfunc, Origin: origin}
 				continue
 			}
 			if objectCallTargetName(callee) != "DropObject" {
@@ -3743,18 +3744,6 @@ func planDynamicObjectOwnership(module *ModuleIR, resources map[string]mapResour
 				}
 				plan.DeferredReleasesIR[def] = dynamicObjectCall{Kind: dynamicObjectSocketRelease, Kfunc: "bpf_ksock_release", Origin: origin}
 				comp.HasKernelSocket = true
-				continue
-			}
-			if taskOwnershipKfuncIR(callee, pkgPath) == taskReleaseKfunc {
-				recv := objectCallReceiver(fn, def)
-				origin := (*InstructionIR)(nil)
-				if recv != nil {
-					origin = dynamicObjectOrigin(fn, recv.ID, plan)
-				}
-				if oi, _ := plan.Call(origin); origin == nil || oi.Kfunc != taskAcquireKfunc {
-					return nil, resourceSourceError(fn, def.Position, "deferred task Close requires the original owned reference returned by Acquire")
-				}
-				plan.DeferredReleasesIR[def] = dynamicObjectCall{Kind: dynamicObjectRelease, Kfunc: taskReleaseKfunc, Origin: origin}
 				continue
 			}
 			if objectCallTargetName(callee) == "DropObject" && len(def.Call.Args) == 1 {
@@ -4120,7 +4109,11 @@ func DynamicObjectKfuncBTFTypes() []btf.Type {
 func TaskOwnershipBTFTypes() []btf.Type {
 	task := btfPtr(taskProjection.Root)
 	p := btf.FuncParam{Name: "p", Type: task}
-	return []btf.Type{btfExternFunc(taskAcquireKfunc, task, p), btfExternFunc(taskReleaseKfunc, btfVoid, p)}
+	return []btf.Type{
+		btfExternFunc("bpf_task_from_vpid", task, btf.FuncParam{Name: "vpid", Type: btfInt32}),
+		btfExternFunc(taskAcquireKfunc, task, p),
+		btfExternFunc(taskReleaseKfunc, btfVoid, p),
+	}
 }
 
 // KsockKfuncBTFTypes returns the synthetic BTF types for kernel socket kfuncs.
@@ -4233,8 +4226,12 @@ func validateDynamicObjectUse(fn *FunctionIR, plan *objectOwnershipFunctionPlan,
 				return nil
 			}
 		}
-		if inst.Call != nil && len(inst.Call.Args) == 1 && dynamicObjectOrigin(fn, inst.Call.Args[0], plan) == alloc {
-			if name := callTargetName(inst.Call); name == "Comm" || name == "Registers" {
+		if inst.Call != nil && len(inst.Call.Args) >= 1 {
+			name := callTargetName(inst.Call)
+			if dynamicObjectOrigin(fn, inst.Call.Args[0], plan) == alloc && isManagedKernelBorrowMethod(name) {
+				return nil
+			}
+			if len(inst.Call.Args) >= 2 && name == "UnderCgroup" && dynamicObjectOrigin(fn, inst.Call.Args[1], plan) == alloc {
 				return nil
 			}
 		}
@@ -4373,11 +4370,24 @@ var arenaFlowMsgs = linearFlowMessages{
 	exitLeak:        "arena allocation may reach a function exit without Arena.Free or defer Arena.Free",
 }
 
+func isManagedKernelBorrowMethod(name string) bool {
+	switch name {
+	case "Comm", "Registers", "ReadUser", "UnderCgroup", "Threads", "VMAs", "Schedule", "Signal", "SignalGroup", "Tasks", "Descendants":
+		return true
+	default:
+		return false
+	}
+}
+
 func validateDynamicObjectFlow(fn *FunctionIR, plan *objectOwnershipFunctionPlan, alloc *InstructionIR) error {
 	res := mir.ResKptr
-	if ai, ok := plan.Call(alloc); ok && ai.Kfunc != "" {
-		if _, r, ok := opSpecLifecycle(ai.Kfunc); ok && r != mir.ResNone {
-			res = r
+	autoRel := false
+	if ai, ok := plan.Call(alloc); ok {
+		autoRel = ai.AutoRelease
+		if ai.Kfunc != "" {
+			if _, r, ok := opSpecLifecycle(ai.Kfunc); ok && r != mir.ResNone {
+				res = r
+			}
 		}
 	}
 	return typestateSolver{fn: fn, alloc: alloc, spec: linearFlowSpec{
@@ -4414,9 +4424,10 @@ func validateDynamicObjectFlow(fn *FunctionIR, plan *objectOwnershipFunctionPlan
 		skipDerefCheck: func(inst *InstructionIR) bool {
 			return inst.Operation == IROpFieldAddr && inst.FieldIdx == 0 && isKernelSocketPointerType(inst.Type, "")
 		},
-		checkCallDeref:  func(inst *InstructionIR) bool { n := callTargetName(inst.Call); return n == "Comm" || n == "Registers" },
+		checkCallDeref:  func(inst *InstructionIR) bool { return isManagedKernelBorrowMethod(callTargetName(inst.Call)) },
 		checkTailCall:   true,
 		panicOnDeferred: true,
+		autoRelease:     autoRel,
 		msgs:            dynamicObjectFlowMsgs,
 	}}.verify()
 }

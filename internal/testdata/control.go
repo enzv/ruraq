@@ -1310,7 +1310,6 @@ func ControlIterCgroupTasks(_ *ruraq.Syscall) error {
 			break
 		}
 	}
-	cg.Close()
 	return nil
 }
 
@@ -1326,7 +1325,6 @@ func ControlIterCgroupDescendants(_ *ruraq.Syscall) error {
 			break
 		}
 	}
-	cg.Close()
 	return nil
 }
 

@@ -11899,11 +11899,8 @@ func TestCompileTaskOwnershipRejectsInvalidUse(t *testing.T) {
 		entry string
 		want  string
 	}{
-		{"TaskReleaseBorrowed", "original owned reference returned by Acquire"},
-		{"TaskAcquireLeak", "owned object is not released"},
-		{"TaskDoubleRelease", "release the same object more than once"},
-		{"TaskReadReleased", "live ownership reference"},
-		{"TaskReleaseUnchecked", "requires a nil-check"},
+		{"TaskUncheckedDeref", "live ownership reference"},
+		{"TaskUseAfterTransfer", "live ownership reference"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
 			object, err := testCompileObject("testdata/objects.go", test.entry, ebpf.Syscall, &Options{License: "GPL", EnableCORE: true})
@@ -11934,8 +11931,9 @@ func TestObjectKfuncExternLinkage(t *testing.T) {
 		names  []string
 		absent string
 	}{
-		{"TaskAcquireRelease", []string{taskAcquireKfunc, taskReleaseKfunc}, "bpf_obj_new_impl"},
-		{"TaskDeferredClose", []string{taskAcquireKfunc, taskReleaseKfunc}, "bpf_obj_new_impl"},
+		{"TaskInferredKptrStore", []string{taskAcquireKfunc, taskReleaseKfunc}, "bpf_obj_new_impl"},
+		{"TaskAcquireRelease", []string{"bpf_task_from_vpid", taskReleaseKfunc}, "bpf_obj_new_impl"},
+		{"TaskDeferredClose", []string{"bpf_task_from_vpid", taskReleaseKfunc}, "bpf_obj_new_impl"},
 		{"KptrSetAndClear", []string{"bpf_obj_new_impl", "bpf_obj_drop_impl"}, taskAcquireKfunc},
 		{"ArenaAllocateRelease", []string{"bpf_arena_alloc_pages", "bpf_arena_free_pages"}, "bpf_obj_new_impl"},
 	} {
@@ -18950,14 +18948,10 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		"(*Task).VMAs":                 true,
 		"(*Task).Schedule":             true,
 		"(*Task).Signal":               true,
-		"(*Cgroup).Acquire":            true,
-		"(*Cgroup).Close":              true,
 		"(*Cgroup).Tasks":              true,
 		"(*Cgroup).Descendants":        true,
 		"ProbeReadKernel":              true,
 		"ProbeReadUser":                true,
-		"(*Task).Acquire":              true,
-		"(*Task).Close":                true,
 		"(*Task).Registers":            true,
 		"(*Task).Comm":                 true,
 		"(*BinaryParameters).ReadAt":   true,

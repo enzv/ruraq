@@ -34,10 +34,12 @@ func TypeMatches[T any]() bool {
 	panic(errIntrinsic)
 }
 
-// Task is an opaque handle to Linux struct task_struct. References returned by
-// [CurrentTask], [TaskIter.Task], or [Task.Acquire] may be used in the current
-// BPF invocation. To read arbitrary task_struct fields via CO-RE, define a
-// local [KernelType] projection tagged with `btf:"task_struct"`.
+// Task is an opaque handle to Linux struct task_struct. Borrowed references
+// (such as from contextual parameters or iterators) are valid for the current
+// BPF invocation, while owned references returned by [TaskFromVPID] or
+// atomic.Pointer[*Task] are released automatically by the compiler on every
+// exit path unless transferred. To read arbitrary task_struct fields via CO-RE,
+// define a local [KernelType] projection tagged with `btf:"task_struct"`.
 type Task struct{ _ opaque[Task] }
 
 // Comm returns the task's NUL-padded 16-byte command name.
@@ -51,22 +53,6 @@ func (t *Task) Comm() ([16]byte, error) {
 // GPL-compatible BPF object, CO-RE, and the bpf_task_pt_regs kernel helper.
 // It panics when called as an ordinary Go method.
 func (t *Task) Registers() *unix.PtraceRegs {
-	panic(errIntrinsic)
-}
-
-// Acquire obtains a reference that the current BPF invocation owns. The
-// receiver must be a trusted borrowed task reference. A nil result needs no
-// cleanup. A non-nil result must be released by this invocation.
-// Acquire panics when called as an ordinary Go method.
-func (t *Task) Acquire() *Task {
-	panic(errIntrinsic)
-}
-
-var _ io.Closer = (*Task)(nil)
-
-// Close releases a live non-nil reference returned by Acquire and returns nil.
-// It panics when called as an ordinary Go method.
-func (t *Task) Close() error {
 	panic(errIntrinsic)
 }
 
@@ -128,7 +114,9 @@ func (t *Task) SignalGroup(sig syscall.Signal) error {
 
 // TaskFromVPID looks up a task by its virtual PID in the current PID namespace
 // via bpf_task_from_vpid and returns an owned reference, or nil if not found.
-// It panics when called as an ordinary Go function.
+// The compiler releases non-nil references automatically on every exit path
+// unless ownership is transferred. It panics when called as an ordinary Go
+// function.
 func TaskFromVPID(vpid int32) *Task {
 	panic(errIntrinsic)
 }
@@ -152,9 +140,9 @@ func DMABufs() iter.Seq[*DMABuf] {
 	panic(errIntrinsic)
 }
 
-// Cgroup is an opaque handle to Linux struct cgroup. References returned by
-// [CgroupFromID] or [Cgroup.Acquire] must be released with [Cgroup.Close] when
-// non-nil.
+// Cgroup is an opaque handle to Linux struct cgroup. Owned references returned
+// by [CgroupFromID] or atomic.Pointer[*Cgroup] are released automatically by
+// the compiler on every exit path unless transferred.
 type Cgroup struct{ _ opaque[Cgroup] }
 
 // Tasks iterates over all tasks in cgroup c via bpf_iter_css_task.
@@ -171,22 +159,10 @@ func (c *Cgroup) Descendants() iter.Seq[*Cgroup] {
 
 // CgroupFromID looks up a cgroup by its 64-bit cgroup v2 ID via
 // bpf_cgroup_from_id and returns an owned reference, or nil if not found.
-// It panics when called as an ordinary Go method.
+// The compiler releases non-nil references automatically on every exit path
+// unless ownership is transferred. It panics when called as an ordinary Go
+// function.
 func CgroupFromID(id uint64) *Cgroup {
-	panic(errIntrinsic)
-}
-
-// Acquire obtains an owned reference to c via bpf_cgroup_acquire.
-// It panics when called as an ordinary Go method.
-func (c *Cgroup) Acquire() *Cgroup {
-	panic(errIntrinsic)
-}
-
-var _ io.Closer = (*Cgroup)(nil)
-
-// Close releases a live non-nil cgroup reference via bpf_cgroup_release.
-// It panics when called as an ordinary Go method.
-func (c *Cgroup) Close() error {
 	panic(errIntrinsic)
 }
 

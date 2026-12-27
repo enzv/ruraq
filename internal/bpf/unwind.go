@@ -1267,12 +1267,20 @@ func (b *backend) lowerDynamicObjectCallIR(call *InstructionIR) error {
 	case dynamicObjectAllocate:
 		if operation.Kfunc != "" {
 			if len(call.Call.Args) != 1 {
-				return FormatError("allocation method lost its checked receiver")
+				return FormatError("allocation method lost its checked argument")
+			}
+			if operation.AutoRelease {
+				b.emitAutoReleaseSlot(call, operation.ReleaseKfunc)
 			}
 			if err := b.loadIR(call.Call.Args[0], registers[0]); err != nil {
 				return err
 			}
 			b.emit(kfuncCall(operation.Kfunc))
+			if operation.AutoRelease {
+				if off, ok := b.autoReleaseSlots[call]; ok {
+					b.emit(asm.StoreMem(asm.R10, off, currentBPF.Helper.ResultRegister, asm.DWord))
+				}
+			}
 			return b.storeIR(call.ID, currentBPF.Helper.ResultRegister)
 		}
 		if operation.BTF == nil {
@@ -1414,7 +1422,41 @@ func (b *backend) emitErrnoFromSignedR0(dst asm.Register, prefix string) {
 	b.mark(doneLabel)
 }
 
+func (b *backend) emitAutoReleaseSlot(alloc *InstructionIR, releaseKfunc string) {
+	if alloc == nil || releaseKfunc == "" {
+		return
+	}
+	off, ok := b.autoReleaseSlots[alloc]
+	if !ok {
+		return
+	}
+	skip := b.newLabel("autorel_skip")
+	b.emit(
+		asm.LoadMem(asm.R1, asm.R10, off, asm.DWord),
+		asm.JEq.Imm(asm.R1, 0, skip),
+		kfuncCall(releaseKfunc),
+		asm.StoreImm(asm.R10, off, 0, asm.DWord),
+	)
+	b.mark(skip)
+}
+
+func (b *backend) emitAutoReleaseAll() {
+	ownership := functionPlanOwnership(b.functionPlan)
+	if ownership == nil || len(b.autoReleaseSlots) == 0 {
+		return
+	}
+	for i := len(ownership.Allocations) - 1; i >= 0; i-- {
+		alloc := ownership.Allocations[i]
+		if op, ok := ownership.Call(alloc); ok && op.AutoRelease {
+			b.emitAutoReleaseSlot(alloc, op.ReleaseKfunc)
+		}
+	}
+}
+
 func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) error {
+	if op.AutoRelease {
+		b.emitAutoReleaseSlot(call, op.ReleaseKfunc)
+	}
 	done := b.valueLabelIR(call.ID, "kptr_acq_done")
 	empty := b.valueLabelIR(call.ID, "kptr_acq_empty")
 	unavail := b.valueLabelIR(call.ID, "kptr_acq_unavail")
@@ -1455,6 +1497,11 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 	b.mark(unavail)
 	b.emit(asm.Mov.Imm(asm.R0, 0))
 	b.mark(done)
+	if op.AutoRelease {
+		if off, ok := b.autoReleaseSlots[call]; ok {
+			b.emit(asm.StoreMem(asm.R10, off, asm.R0, asm.DWord))
+		}
+	}
 	return b.storeIR(call.ID, asm.R0)
 }
 
@@ -1485,26 +1532,56 @@ func (b *backend) emitResolveKptrSlotIR(call *InstructionIR, op dynamicObjectCal
 }
 
 func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCall, isStore bool) error {
+	if !isStore && op.AutoRelease {
+		b.emitAutoReleaseSlot(call, op.ReleaseKfunc)
+	}
 	unavail := b.valueLabelIR(call.ID, "kptr_xchg_unavail")
 	done := b.valueLabelIR(call.ID, "kptr_xchg_done")
+
+	if !op.InputNil && op.AcquireKfunc != "" {
+		// Borrowed kernel reference: acquire an owned reference before kptr exchange.
+		nilAcq := b.valueLabelIR(call.ID, "kptr_acq_nil")
+		if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
+			return err
+		}
+		b.emit(
+			asm.StoreImm(asm.R10, b.ksockScratch+8, 0, asm.DWord),
+			asm.JEq.Imm(asm.R1, 0, nilAcq),
+			kfuncCall(op.AcquireKfunc),
+			asm.StoreMem(asm.R10, b.ksockScratch+8, asm.R0, asm.DWord),
+		)
+		b.mark(nilAcq)
+	}
 
 	if err := b.emitResolveKptrSlotIR(call, op, asm.R1, unavail); err != nil {
 		return err
 	}
 
 	// Load new reference into R2 and exchange.
-	if op.InputNil {
+	switch {
+	case op.InputNil:
 		b.emit(asm.Mov.Imm(asm.R2, 0))
-	} else {
+	case op.AcquireKfunc != "":
+		b.emit(
+			asm.LoadMem(asm.R2, asm.R10, b.ksockScratch+8, asm.DWord),
+			asm.StoreImm(asm.R10, b.ksockScratch+8, 0, asm.DWord),
+		)
+	default:
 		if err := b.loadIR(call.Call.Args[1], asm.R2); err != nil {
 			return err
 		}
 	}
 	b.emit(kernelHelperInstruction(asm.FnKptrXchg))
 	// Input reference has been consumed on the success path; clear its storage
-	// so verifier-visible correlated error checks know it is no longer live.
-	if !op.InputNil {
+	// so verifier-visible correlated error checks and auto-release know it is
+	// no longer live.
+	if !op.InputNil && op.AcquireKfunc == "" {
 		b.zeroValueStorageIR(call.Call.Args[1])
+		if op.Origin != nil {
+			if off, ok := b.autoReleaseSlots[op.Origin]; ok {
+				b.emit(asm.StoreImm(asm.R10, off, 0, asm.DWord))
+			}
+		}
 	}
 
 	if isStore {
@@ -1524,10 +1601,22 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 		if !isStore {
 			unavailSkip = b.valueLabelIR(call.ID, "kptr_xchg_unavail_nil")
 		}
-		if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
-			return err
+		if op.AcquireKfunc != "" {
+			b.emit(
+				asm.LoadMem(asm.R1, asm.R10, b.ksockScratch+8, asm.DWord),
+				asm.StoreImm(asm.R10, b.ksockScratch+8, 0, asm.DWord),
+			)
+		} else {
+			if err := b.loadIR(call.Call.Args[1], asm.R1); err != nil {
+				return err
+			}
+			b.zeroValueStorageIR(call.Call.Args[1])
+			if op.Origin != nil {
+				if off, ok := b.autoReleaseSlots[op.Origin]; ok {
+					b.emit(asm.StoreImm(asm.R10, off, 0, asm.DWord))
+				}
+			}
 		}
-		b.zeroValueStorageIR(call.Call.Args[1])
 		b.emit(asm.JEq.Imm(asm.R1, 0, unavailSkip))
 		b.emitKptrRelease(op.Kfunc)
 		if !isStore {
@@ -1540,6 +1629,11 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 	b.mark(done)
 	if isStore {
 		return nil
+	}
+	if op.AutoRelease {
+		if off, ok := b.autoReleaseSlots[call]; ok {
+			b.emit(asm.StoreMem(asm.R10, off, asm.R0, asm.DWord))
+		}
 	}
 	return b.storeIR(call.ID, asm.R0)
 }

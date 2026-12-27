@@ -2292,10 +2292,10 @@ func transferInstructionIR(state flowStateIR, instruction *InstructionIR, sizes 
 					setFlowNonNilIR(&state, value.ID)
 				}
 			}
-			if taskOwnershipKfuncIR(objectCalleeForCall(nil, function, instruction), packagePath) == taskAcquireKfunc {
-				// Acquire returns an owned kernel task reference, but allocation can
-				// fail. Preserve its trusted projection while keeping it nullable
-				// until the source program's nil check refines this flow state.
+			if isObjectFunctionIntrinsic(objectCalleeForCall(nil, function, instruction), packagePath, "TaskFromVPID") {
+				// TaskFromVPID returns an owned kernel task reference that may be nil.
+				// Preserve its trusted projection while keeping it nullable until the
+				// source program's nil check refines this flow state.
 				setFlowPointerIR(&state, value.ID, pointerFactIR{
 					Kind: pointerKernel, Origin: value.ID, Kernel: &taskProjection, Trusted: true,
 				})

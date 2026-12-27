@@ -77,11 +77,7 @@ func min4(a, b, c, d uint32) uint32 {
 // scans flowBatch to find the heavy-hitter flow, publishes the summary report,
 // and transfers an acquired *ruraq.Task reference into the lastOwner kptr slot.
 func Publish(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
-	if task == nil {
-		return syscall.EIO
-	}
-	lastOwner.Store(task)
+	lastOwner.Store(ruraq.CurrentTask())
 
 	ws := scratch.Alloc[SketchWorkspace]()
 	if ws == nil {

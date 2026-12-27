@@ -899,6 +899,7 @@ type backend struct {
 	channelRangeEntries     map[*BlockIR]bool
 	deferFlags              map[*InstructionIR]int16
 	deferReceiverSlots      map[*InstructionIR]int16
+	autoReleaseSlots        map[*InstructionIR]int16
 	deferLoopStorage        map[*InstructionIR]repeatedDeferStorageIR
 	deferOverrides          map[ValueID][]int16
 	deferOverrideUses       map[ValueID]int
@@ -1279,6 +1280,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		asyncTimerScratch:       make(map[*InstructionIR]asyncLaunchScratch),
 		deferFlags:              make(map[*InstructionIR]int16),
 		deferReceiverSlots:      make(map[*InstructionIR]int16),
+		autoReleaseSlots:        make(map[*InstructionIR]int16),
 		deferLoopStorage:        make(map[*InstructionIR]repeatedDeferStorageIR),
 		deferOverrides:          make(map[ValueID][]int16),
 		deferOverrideUses:       make(map[ValueID]int),
@@ -1829,6 +1831,15 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 
 				if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
 					if op, hasOp := ownership.Call(callIR); hasOp {
+						if op.AutoRelease {
+							if _, exists := b.autoReleaseSlots[callIR]; !exists {
+								off, err := b.allocateAligned(8, 8)
+								if err != nil {
+									return nil, wrapSourceError(fset, callIR.Position, err)
+								}
+								b.autoReleaseSlots[callIR] = off
+							}
+						}
 						switch op.Kind {
 						case dynamicObjectDialUDP, dynamicObjectSocketWrite, dynamicObjectFileReadAt:
 							var ptrOff, errOff int16
@@ -3367,6 +3378,13 @@ func (b *backend) lower() (asm.Instructions, error) {
 	sort.Ints(deferOffsets)
 	for _, offset := range deferOffsets {
 		b.emit(asm.StoreImm(asm.R10, int16(offset), 0, asm.Byte))
+	}
+	if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
+		for _, alloc := range ownership.Allocations {
+			if off, ok := b.autoReleaseSlots[alloc]; ok {
+				b.emit(asm.StoreImm(asm.R10, off, 0, asm.DWord))
+			}
+		}
 	}
 	deferLoopSites := make([]*InstructionIR, 0, len(b.deferLoopStorage))
 	for deferred := range b.deferLoopStorage {
@@ -5639,6 +5657,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 			}
 			return b.lowerRecoveredPanic(unwind)
 		}
+		b.emitAutoReleaseAll()
 		resultRegister := currentBPF.Entry.ResultRegister
 		if !b.entry {
 			resultRegister = currentBPF.Subprogram.ResultRegister
@@ -5656,6 +5675,7 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		return b.lowerJumpIR(blockIR, instructionIR)
 	case IROpReturn:
 		b.emitDestroyActiveItersForBlock(blockIR)
+		b.emitAutoReleaseAll()
 		if len(instructionIR.Args) == 0 && b.entry && (b.contract.Observes || b.contract.ABIPlan != nil && b.contract.ABIPlan.Result.VoidObserver) {
 			b.emit(asm.Mov.Imm(currentBPF.Entry.ResultRegister, 0))
 			b.emit(asm.Return())
@@ -7070,6 +7090,7 @@ func (b *backend) lowerRecoveredPanic(unwind check.ExplicitPanicRecoveryPlanIR) 
 	if err := b.lowerDefers(); err != nil {
 		return err
 	}
+	b.emitAutoReleaseAll()
 	storage, ok := b.localsIR[unwind.Result.ID]
 	if !ok {
 		return FormatError("recovered panic result has no caller-visible local storage")

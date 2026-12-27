@@ -1179,10 +1179,13 @@ type DynamicObjectCall struct {
 	BTF          btf.Type
 	Origin       *Inst
 	Kfunc        string
+	AcquireKfunc string
+	ReleaseKfunc string
 	Slot         KptrSlotTarget
 	PtrExtractIR *Inst
 	ErrExtractIR *Inst
 	InputNil     bool
+	AutoRelease  bool
 }
 
 // ObjectOwnershipFunctionPlan records ownership proofs and lowering sites for one function.

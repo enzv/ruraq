@@ -2968,7 +2968,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 			contractContextReadKnown(contract, external, packagePath) ||
 			func() bool { _, ok := resolveKernelSocketOpIR(callee, packagePath); return ok }() ||
 			func() bool { _, _, ok := resolveKptrMethodIR(callee, packagePath); return ok }() ||
-			taskOwnershipKfuncIR(callee, packagePath) != "" || func() bool { _, ok := effectKernelCallIR(external, packagePath); return ok }() {
+			func() bool { _, ok := effectKernelCallIR(external, packagePath); return ok }() {
 			return nil
 		}
 		if call.StaticResolution.Kind == callResolveUnavailableExternal && call.StaticResolution.Reason != "" {

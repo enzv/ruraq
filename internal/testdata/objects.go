@@ -45,12 +45,11 @@ func KernelSocketDoubleClose(_ *ruraq.Syscall) error {
 }
 
 func TaskAcquireRelease(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
+	task := ruraq.TaskFromVPID(1)
 	if task == nil {
-		return syscall.EIO
+		return nil
 	}
 	comm, err := task.Comm()
-	task.Close()
 	if err != nil || len(comm) == 0 {
 		return syscall.EIO
 	}
@@ -58,47 +57,74 @@ func TaskAcquireRelease(_ *ruraq.Syscall) error {
 	return nil
 }
 
-func TaskReleaseBorrowed(_ *ruraq.Syscall) error {
-	ruraq.CurrentTask().Close()
-	return syscall.EIO
+var autoTaskSlot atomic.Pointer[ruraq.Task]
+
+func TaskInferredKptrStore(_ *ruraq.Syscall) error {
+	autoTaskSlot.Store(ruraq.CurrentTask())
+	return nil
 }
 
-func TaskAcquireLeak(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
+func TaskAutoReleaseEarlyReturn(_ *ruraq.Syscall) error {
+	task := ruraq.TaskFromVPID(1)
 	if task == nil {
+		return nil
+	}
+	if TaskPID[0] == 1 {
+		return nil
+	}
+	comm, err := task.Comm()
+	if err != nil || len(comm) == 0 {
 		return syscall.EIO
 	}
+	return nil
+}
+
+func TaskAutoReleaseLoop(_ *ruraq.Syscall) error {
+	for i := int32(1); i <= 2; i++ {
+		task := ruraq.TaskFromVPID(i)
+		if task == nil {
+			continue
+		}
+		if comm, err := task.Comm(); err == nil && comm[0] != 0 {
+			TaskPID[0] = uint32(i)
+			break
+		}
+	}
+	return nil
+}
+
+func TaskAutoReleaseConditionalTransfer(_ *ruraq.Syscall) error {
+	task := ruraq.TaskFromVPID(1)
+	if task == nil {
+		return nil
+	}
+	if TaskPID[0] == 1 {
+		autoTaskSlot.Store(task)
+		return nil
+	}
+	if comm, err := task.Comm(); err == nil && comm[0] != 0 {
+		TaskPID[0] = 2
+	}
+	return nil
+}
+
+func TaskUncheckedDeref(_ *ruraq.Syscall) error {
+	task := ruraq.TaskFromVPID(1)
 	if comm, err := task.Comm(); err == nil && comm[0] == 0 {
 		return nil
 	}
 	return nil
 }
 
-func TaskDoubleRelease(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
+func TaskUseAfterTransfer(_ *ruraq.Syscall) error {
+	task := ruraq.TaskFromVPID(1)
 	if task == nil {
-		return syscall.EIO
+		return nil
 	}
-	task.Close()
-	task.Close()
-	return nil
-}
-
-func TaskReadReleased(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
-	if task == nil {
-		return syscall.EIO
-	}
-	task.Close()
+	autoTaskSlot.Store(task)
 	if comm, err := task.Comm(); err == nil && comm[0] == 0 {
 		return nil
 	}
-	return nil
-}
-
-func TaskReleaseUnchecked(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
-	task.Close()
 	return nil
 }
 
@@ -409,11 +435,10 @@ func KptrMapUpdateRejected(_ *ruraq.Syscall) error {
 }
 
 func TaskDeferredClose(_ *ruraq.Syscall) error {
-	task := ruraq.CurrentTask().Acquire()
+	task := ruraq.TaskFromVPID(1)
 	if task == nil {
-		return syscall.EIO
+		return nil
 	}
-	defer task.Close()
 	if comm, err := task.Comm(); err == nil && comm[0] == 0 {
 		return nil
 	}
@@ -771,7 +796,6 @@ func ObjectsTaskVPIDAndReadUser(_ *ruraq.Syscall) error {
 	if err := task.ReadUser(buf[:], 0); err == nil && buf[0] == 0 {
 		TaskPID[0] = uint32(os.Getpid())
 	}
-	task.Close()
 	return nil
 }
 
@@ -784,7 +808,6 @@ func ObjectsTaskUnderCgroup(_ *ruraq.Syscall) error {
 	if task != nil && task.UnderCgroup(cg) {
 		TaskPID[0] = uint32(os.Getpid())
 	}
-	cg.Close()
 	return nil
 }
 
@@ -793,11 +816,10 @@ func ObjectsCgroupLifecycle(_ *ruraq.Syscall) error {
 	if cg == nil {
 		return nil
 	}
-	cloned := cg.Acquire()
-	if cloned != nil {
-		cloned.Close()
+	task := ruraq.CurrentTask()
+	if task != nil && task.UnderCgroup(cg) {
+		TaskPID[0] = 1
 	}
-	cg.Close()
 	return nil
 }
 
@@ -837,14 +859,13 @@ func ObjectsIntrusiveListOps(_ *ruraq.Syscall) error {
 }
 
 func ObjectsRefcountAcquire(_ *ruraq.Syscall) error {
-	first := ruraq.CurrentTask().Acquire()
+	first := ruraq.TaskFromVPID(1)
 	if first == nil {
-		return syscall.EIO
+		return nil
 	}
-	second := ruraq.CurrentTask().Acquire()
-	if second != nil {
-		second.Close()
+	second := ruraq.CgroupFromID(1)
+	if second != nil && first.UnderCgroup(second) {
+		TaskPID[0] = 1
 	}
-	first.Close()
 	return nil
 }

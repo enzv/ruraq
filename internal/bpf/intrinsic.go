@@ -5794,8 +5794,6 @@ func isExtendedIntrinsic(function *ExternalFunc, packagePath string) bool {
 			return isContextType(rt, packagePath, "Task") && np == 0 && nr == 1
 		case "Tasks", "Descendants":
 			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
-		case "Acquire", "Close":
-			return isContextType(rt, packagePath, "Cgroup") && np == 0 && nr == 1
 		}
 		return false
 	}
@@ -6033,13 +6031,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		)
 		return true, b.emitErrnoAsErrorResult(call.ID, "unix_path")
 
-	case "TaskFromVPID":
-		if err := b.loadIR(argAt(0), asm.R1); err != nil {
-			return true, err
-		}
-		b.emit(kfuncCall("bpf_task_from_vpid"))
-		return true, b.storeIR(call.ID, asm.R0)
-
 	case "ReadUser":
 		// bpf_copy_from_user_task(void *dst, u32 size, const void *user_ptr, struct task_struct *tsk, u64 flags)
 		dst := b.irFunction.Value(argAt(0))
@@ -6110,36 +6101,6 @@ func (b *backend) lowerExtendedIntrinsic(call *InstructionIR, fn *ExternalFunc) 
 		}
 		b.emit(asm.LoadImm(asm.R0, int64(bpfSentinelErrUnavailable), asm.DWord))
 		return true, b.storeIR(call.ID, asm.R0)
-
-	case "CgroupFromID":
-		if err := b.loadIR(argAt(0), asm.R1); err != nil {
-			return true, err
-		}
-		b.emit(kfuncCall("bpf_cgroup_from_id"))
-		return true, b.storeIR(call.ID, asm.R0)
-
-	case "Acquire":
-		if err := b.loadIR(recvID(), asm.R1); err != nil {
-			return true, err
-		}
-		b.emit(kfuncCall("bpf_cgroup_acquire"))
-		return true, b.storeIR(call.ID, asm.R0)
-
-	case "Close":
-		if err := b.loadIR(recvID(), asm.R1); err != nil {
-			return true, err
-		}
-		doneLabel := b.valueLabelIR(call.ID, "cg_close_done")
-		b.emit(
-			asm.JEq.Imm(asm.R1, 0, doneLabel),
-			kfuncCall("bpf_cgroup_release"),
-		)
-		b.mark(doneLabel)
-		if call.ID != NoValue {
-			b.emit(asm.Mov.Imm(asm.R0, 0))
-			return true, b.storeIR(call.ID, asm.R0)
-		}
-		return true, nil
 
 	case "Tasks", "Threads", "VMAs", "Descendants", "KmemCaches", "DMABufs":
 		// Producer call returns an iter.Seq descriptor consumed by lowerKernelSeqCall.

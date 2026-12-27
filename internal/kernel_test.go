@@ -10503,6 +10503,34 @@ func TestObjectsTaskOwnership(t *testing.T) {
 	if err := collection.Maps["TaskPID"].Lookup(uint32(0), &pid); err != nil || pid != want {
 		t.Fatalf("owned task PID after release = (%d, %v), want current thread %d", pid, err, want)
 	}
+
+	for _, entry := range []string{
+		"TaskInferredKptrStore",
+		"TaskAutoReleaseEarlyReturn",
+		"TaskAutoReleaseLoop",
+		"TaskAutoReleaseConditionalTransfer",
+	} {
+		t.Run(entry, func(t *testing.T) {
+			art := kernelProgramArtifact{source: "internal/testdata/objects.go", entry: entry, kind: ebpf.Syscall}
+			obj, err := kernelTestObject(t, art, &internal.Options{License: "GPL", EnableCORE: true})
+			if err != nil {
+				t.Fatalf("CompileObject(%s): %v", entry, err)
+			}
+			sp, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+			if err != nil {
+				t.Fatalf("LoadCollectionSpec(%s): %v", entry, err)
+			}
+			col, err := ebpf.NewCollection(sp)
+			if err != nil {
+				t.Fatalf("load %s: %s", entry, formatKernelLoadError(err))
+			}
+			defer col.Close()
+			res, err := kernelSyscallProgramRun(t, col.Programs[entry])
+			if err != nil || res != 0 {
+				t.Fatalf("%s.Run = (%d, %v), want (0, nil)", entry, int32(res), err)
+			}
+		})
+	}
 }
 
 func TestObjectsKptrOwnership(t *testing.T) {
