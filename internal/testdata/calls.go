@@ -2,14 +2,16 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/http"
 	"net/netip"
 	"os"
-	"syscall"
 	"ruraq.dev"
+	"syscall"
 )
 
 type ABIFrameWord uint16
@@ -1392,4 +1394,53 @@ func ContextDereference(ctx *ruraq.Tracepoint) {
 func DynamicPrintk(ctx *ruraq.Tracepoint) {
 	buf := [2]byte{'a', byte(os.Getpid())}
 	print(string(buf[:]))
+}
+
+type typedNilErr struct{}
+
+func (*typedNilErr) Error() string { return "typed" }
+
+func checkErrForParity(n int) error {
+	if n == 0 {
+		return nil
+	}
+	return syscall.EPERM
+}
+
+func checkTypedNilErr(n int) error {
+	if n == 0 {
+		var p *typedNilErr
+		return p
+	}
+	return syscall.EPERM
+}
+
+func TypedNilInterface(p *ruraq.XDP) ruraq.Verdict {
+	err := checkErrForParity(len(p.Bytes()))
+	if err == nil {
+		return ruraq.Pass
+	}
+	if errors.Is(err, syscall.EPERM) {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func TypedNilInterfaceRejected(p *ruraq.XDP) ruraq.Verdict {
+	err := checkTypedNilErr(len(p.Bytes()))
+	if err == nil {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func unreachableHTTPProbe() {
+	_ = http.ListenAndServe(":0", nil)
+}
+
+func ReachableCallGraphOnly(p *ruraq.XDP) ruraq.Verdict {
+	if len(p.Bytes()) < 14 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
 }

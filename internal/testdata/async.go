@@ -2,11 +2,12 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
-	"time"
 	"ruraq.dev"
 	syncatomic "sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -913,4 +914,73 @@ func TCDeferStore(ctx *ruraq.TC) ruraq.Verdict {
 
 	defer binary.LittleEndian.PutUint32(pkt[0:4], 0x12345678)
 	return ruraq.Pass
+}
+
+func deferLoopHelper(seed, step, stopAt uint32) (acc uint32) {
+	acc = seed ^ 0x5a5a
+	for i := uint32(0); i < 6; i++ {
+		if i == stopAt {
+			break
+		}
+		captured := seed + i*step
+		defer func(k, v uint32) {
+			acc = acc*31 + k*7 + v
+		}(i, captured)
+	}
+	acc += 3
+	return acc
+}
+
+func DeferBoundedLoopAcc(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	seed := binary.LittleEndian.Uint32(pkt[0:4])
+	step := binary.LittleEndian.Uint32(pkt[4:8])
+	stopAt := binary.LittleEndian.Uint32(pkt[8:12]) & 7
+
+	res1 := deferLoopHelper(seed, step, stopAt)
+	res2 := deferLoopHelper(seed^0xff, step+1, 6)
+
+	binary.LittleEndian.PutUint32(pkt[12:16], res1)
+	binary.LittleEndian.PutUint32(pkt[16:20], res2)
+	binary.LittleEndian.PutUint32(pkt[20:24], res1^res2)
+	return ruraq.Pass
+}
+
+func deferNamedReturnHelper(a, b, mode uint32) (res uint64) {
+	scale := uint64(2)
+	defer func(snap uint64) {
+		res += snap + scale
+	}(uint64(a))
+	if mode&1 != 0 {
+		defer func() {
+			res = res*3 + uint64(b)
+		}()
+	}
+	defer func() {
+		res ^= uint64(a) << 8
+	}()
+	scale = uint64(b&15) + 5
+	res = uint64(a)*7 + uint64(b)
+	return
+}
+
+func DeferNamedReturnMode(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	a := binary.LittleEndian.Uint32(pkt[0:4])
+	b := binary.LittleEndian.Uint32(pkt[4:8])
+	mode := binary.LittleEndian.Uint32(pkt[8:12])
+
+	out := deferNamedReturnHelper(a, b, mode)
+	binary.LittleEndian.PutUint64(pkt[12:20], out)
+	binary.LittleEndian.PutUint32(pkt[20:24], uint32(out^(out>>32)))
+	if out&1 == 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
 }

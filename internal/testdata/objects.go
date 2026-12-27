@@ -2,6 +2,7 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
 	"errors"
@@ -102,18 +103,18 @@ type ArenaRecord struct {
 
 type TaggedKernelTask struct {
 	_      ruraq.KernelType `btf:"task_struct"`
-	TGID   int32           `btf:"tgid"`
-	Parent int32           `btf:"real_parent.tgid"`
+	TGID   int32            `btf:"tgid"`
+	Parent int32            `btf:"real_parent.tgid"`
 }
 
 type TaggedKernelSocket struct {
 	_           ruraq.KernelType `btf:"sock"`
-	Destination uint32          `btf:"__sk_common.skc_daddr"`
+	Destination uint32           `btf:"__sk_common.skc_daddr"`
 }
 
 type TaggedKernelUnion struct {
 	_    ruraq.KernelType `btf:"task_struct"`
-	TGID int32           `btf:"tgid"`
+	TGID int32            `btf:"tgid"`
 }
 
 func KernelProjectionPointerRead(task *TaggedKernelTask) {
@@ -492,22 +493,22 @@ func coreScalar(value *int32) int32 {
 }
 
 var (
-	FileMixSock atomic.Pointer[net.UDPConn]
-	FilePageRes  [4]uint64
-	FileRepHits         [4]uint64
-	FileReadTrailerOff       int64 = 0
-	FileReadResults          [4]uint64
-	FileEOFPartialOff        int64 = 0
-	FileEOFExactOff          int64 = 0
-	FileEOFPastOff           int64 = 0
-	FileEOFResults           [4]uint64
-	FileOffset64High         int64 = 0
-	FileOff64Res      [4]uint64
-	ExecDenyOff              int64  = 0
-	ExecAllowOff             int64  = 0
-	ExecDenyTag              uint64 = 0
-	ExecAllowTag             uint64 = 0
-	ExecCounts        [4]uint64
+	FileMixSock        atomic.Pointer[net.UDPConn]
+	FilePageRes        [4]uint64
+	FileRepHits        [4]uint64
+	FileReadTrailerOff int64 = 0
+	FileReadResults    [4]uint64
+	FileEOFPartialOff  int64 = 0
+	FileEOFExactOff    int64 = 0
+	FileEOFPastOff     int64 = 0
+	FileEOFResults     [4]uint64
+	FileOffset64High   int64 = 0
+	FileOff64Res       [4]uint64
+	ExecDenyOff        int64  = 0
+	ExecAllowOff       int64  = 0
+	ExecDenyTag        uint64 = 0
+	ExecAllowTag       uint64 = 0
+	ExecCounts         [4]uint64
 )
 
 //ruraq:section lsm.s/bprm_check_security

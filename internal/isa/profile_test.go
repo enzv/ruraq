@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -633,5 +634,52 @@ func TestVMInterpretBPFLoop(t *testing.T) {
 	// Sum of 0+1+2+3+4 = 10 before breaking at idx == 5.
 	if got != 10 {
 		t.Fatalf("InterpretObject(LoopBreakSum) = %d, want 10", got)
+	}
+}
+
+func TestVMXDPAdjustAndUAPICodecs(t *testing.T) {
+	t.Parallel()
+	// Shrink head by 2, grow tail by 4, return new length via FnXdpGetBuffLen.
+	insns := asm.Instructions{
+		asm.Mov.Reg(asm.R6, asm.R1),
+		asm.Mov.Imm(asm.R2, 2),
+		asm.FnXdpAdjustHead.Call(),
+		asm.JNE.Imm(asm.R0, 0, "fail"),
+		asm.Mov.Reg(asm.R1, asm.R6),
+		asm.Mov.Imm(asm.R2, 4),
+		asm.FnXdpAdjustTail.Call(),
+		asm.JNE.Imm(asm.R0, 0, "fail"),
+		asm.Mov.Reg(asm.R1, asm.R6),
+		asm.FnXdpGetBuffLen.Call(),
+		asm.Return(),
+		asm.Mov.Imm(asm.R0, 999).WithSymbol("fail"),
+		asm.Return(),
+	}
+	obj := buildMinimalBPFELF(t, "XDPAdjust", insns)
+	ctx := &VMContext{Data: []byte{10, 20, 30, 40, 50, 60}}
+	got, err := InterpretObject(obj, "XDPAdjust", ctx)
+	if err != nil {
+		t.Fatalf("InterpretObject(XDPAdjust): %v", err)
+	}
+	// 6 - 2 + 4 = 8; leading bytes are [30, 40, 50, 60, 0, 0, 0, 0].
+	if got != 8 || len(ctx.Data) != 8 || ctx.Data[0] != 30 || ctx.Data[3] != 60 || ctx.Data[4] != 0 {
+		t.Fatalf("XDPAdjust = (ret=%d, data=%v), want (8, [30 40 50 60 0 0 0 0])", got, ctx.Data)
+	}
+
+	// UAPI SockAddr round-trip (IPv4 and IPv6).
+	a4 := netip.MustParseAddrPort("192.0.2.10:8080")
+	if got4 := DecodeSockAddrCtx(EncodeSockAddrCtx(2, 1, 6, a4)); got4 != a4 {
+		t.Fatalf("DecodeSockAddrCtx(v4) = %v, want %v", got4, a4)
+	}
+	a6 := netip.MustParseAddrPort("[2001:db8::1]:443")
+	if got6 := DecodeSockAddrCtx(EncodeSockAddrCtx(10, 1, 6, a6)); got6 != a6 {
+		t.Fatalf("DecodeSockAddrCtx(v6) = %v, want %v", got6, a6)
+	}
+	optBuf := EncodeSockOptCtx(1, 2, -1, []byte{1, 2, 3, 4})
+	if optLen, retVal := DecodeSockOptCtx(optBuf); optLen != 4 || retVal != -1 {
+		t.Fatalf("DecodeSockOptCtx = (%d, %d), want (4, -1)", optLen, retVal)
+	}
+	if len(EncodeSockCtx(2, 1, 6)) != 80 || len(EncodeNetfilterCtx()) != 16 || len(EncodeFlowDissectorCtx()) != 256 {
+		t.Fatal("unexpected UAPI context buffer length")
 	}
 }

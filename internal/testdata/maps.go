@@ -2,18 +2,19 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
-	"sync"
 	"ruraq.dev"
+	"sync"
 )
 
 var (
-	Results               [8]uint32
+	Results        [8]uint32
 	Counts                = make(map[uint32]uint64, 128)
 	Unchecked             = make(map[uint32]*uint64, 16)
 	dynamicEntries uint32 = 8
@@ -135,23 +136,23 @@ var (
 	//ruraq:map lru
 	LRUHash = make(map[uint32]uint64, 4)
 	//ruraq:map lru,percpu
-	LRUPCPU     = make(map[uint32]uint64, 4)
-	Routes4     = make(map[netip.Prefix]uint32, 16)
-	Routes6     = make(map[netip.Prefix]uint32, 16)
-	BadRoutes   = make(map[netip.Prefix]uint32, 16)
-	Devs        [8]net.Interface
-	DevHashes   = make(map[uint32]net.Interface, 8)
-	CPUs        = ruraq.CPUMap{MaxEntries: 8}
-	XSKs        = ruraq.XSKMap{MaxEntries: 8}
-	WorkQueue   = make(chan uint32, 4)
-	WorkStack   = make([]uint32, 0, 4)
+	LRUPCPU   = make(map[uint32]uint64, 4)
+	Routes4   = make(map[netip.Prefix]uint32, 16)
+	Routes6   = make(map[netip.Prefix]uint32, 16)
+	BadRoutes = make(map[netip.Prefix]uint32, 16)
+	Devs      [8]net.Interface
+	DevHashes = make(map[uint32]net.Interface, 8)
+	CPUs      = ruraq.CPUMap{MaxEntries: 8}
+	XSKs      = ruraq.XSKMap{MaxEntries: 8}
+	WorkQueue = make(chan uint32, 4)
+	WorkStack = make([]uint32, 0, 4)
 	//ruraq:map bloom
 	SeenBloom = make(map[uint32]struct{}, 32)
 	//ruraq:map perf
-	PerfOut     = make(chan TraceEvent, 16)
-	OtherEvents chan<- TraceEvent = make(chan TraceEvent, 32768)
-	SockArr     [8]net.Conn
-	SockTbl     = make(map[uint32]net.Conn, 8)
+	PerfOut                         = make(chan TraceEvent, 16)
+	OtherEvents   chan<- TraceEvent = make(chan TraceEvent, 32768)
+	SockArr       [8]net.Conn
+	SockTbl       = make(map[uint32]net.Conn, 8)
 	NestedArr     [4]map[uint32]uint64
 	NestedHash    = make(map[uint32]map[uint32]uint64, 4)
 	TaskData      = make(map[*ruraq.Task]uint64)
@@ -554,13 +555,13 @@ var (
 	//ruraq:map percpu
 	SpinPerCPU = make(map[uint32]SpinStats, 16)
 	//ruraq:map lru
-	SpinLRU        = make(map[uint32]*SpinStats, 16)
-	SpinByValue    = make(map[uint32]SpinStats, 16)
-	SpinTwoFields  = make(map[uint32]*TwoLocks, 16)
+	SpinLRU                         = make(map[uint32]*SpinStats, 16)
+	SpinByValue                     = make(map[uint32]SpinStats, 16)
+	SpinTwoFields                   = make(map[uint32]*TwoLocks, 16)
 	SpinRingBuffer chan<- SpinStats = make(chan SpinStats, 8)
-	SpinQueue      = make(chan SpinStats, 8)
-	SpinStack      = make([]SpinStats, 0, 8)
-	SpinTrie       = make(map[netip.Prefix]SpinStats, 8)
+	SpinQueue                       = make(chan SpinStats, 8)
+	SpinStack                       = make([]SpinStats, 0, 8)
+	SpinTrie                        = make(map[netip.Prefix]SpinStats, 8)
 )
 
 var EscapedSpin *SpinStats
@@ -910,7 +911,7 @@ type NativePacketDropEvent struct {
 }
 
 var (
-	packetSeen                    = make(map[uint16]uint64, 64)
+	packetSeen                               = make(map[uint16]uint64, 64)
 	packetDrops chan<- NativePacketDropEvent = make(chan NativePacketDropEvent, 64)
 )
 
@@ -942,10 +943,10 @@ var (
 	nativeResourceB       = make(map[uint32]uint32, 8)
 	nativeResourceArray   [4]uint32
 	nativeResourceRing    chan<- uint32 = make(chan uint32, 4)
-	nativeResourceEntries = 4
-	nativeResourceDynamic = make(map[uint32]uint32, nativeResourceEntries)
-	nativeResourceZero    = make(map[uint32]uint32, 0)
-	nativeResourceMissing = make(map[uint32]uint32)
+	nativeResourceEntries               = 4
+	nativeResourceDynamic               = make(map[uint32]uint32, nativeResourceEntries)
+	nativeResourceZero                  = make(map[uint32]uint32, 0)
+	nativeResourceMissing               = make(map[uint32]uint32)
 	nativeResourceBadRing chan<- uint32 = make(chan uint32, 0)
 )
 
@@ -1068,5 +1069,36 @@ func DrainUserCommands(ctx *ruraq.XDP) ruraq.Verdict {
 		sum += cmd
 	}
 	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	return ruraq.Pass
+}
+
+var (
+	ParityArray [8]uint64
+	ParityHash  = make(map[uint32]uint64, 16)
+)
+
+func SimulatedBPFMapsParity(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 32 {
+		return ruraq.Drop
+	}
+	key := binary.LittleEndian.Uint32(pkt[0:4])
+	idx := binary.LittleEndian.Uint32(pkt[4:8]) & 7
+	delta := binary.LittleEndian.Uint64(pkt[8:16])
+
+	prev, ok := ParityHash[key]
+	next := prev + delta
+	ParityHash[key] = next
+	arrVal := prev ^ delta ^ uint64(idx)
+	ParityArray[idx] = arrVal
+
+	var found uint32
+	if ok {
+		found = 1
+	}
+	binary.LittleEndian.PutUint64(pkt[0:8], prev)
+	binary.LittleEndian.PutUint64(pkt[8:16], next)
+	binary.LittleEndian.PutUint64(pkt[16:24], ParityArray[idx])
+	binary.LittleEndian.PutUint32(pkt[24:28], found)
 	return ruraq.Pass
 }

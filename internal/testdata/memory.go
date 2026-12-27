@@ -2,8 +2,10 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
+	"io"
 	"ruraq.dev"
 	"unsafe"
 )
@@ -1121,4 +1123,124 @@ func ForgeUintptr(x *ruraq.XDP) ruraq.Verdict {
 		return ruraq.Drop
 	}
 	return ruraq.Pass
+}
+
+type effectsCounter struct {
+	n uint32
+}
+
+func (c *effectsCounter) bump(delta uint32) uint32 {
+	c.n += delta
+	return c.n
+}
+
+func effectsWriteDeferred(dst *[4]byte, v uint32) {
+	binary.LittleEndian.PutUint32(dst[:], v)
+}
+
+func EffectsDeferredMutation(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 8 {
+		return ruraq.Drop
+	}
+	var c effectsCounter
+	var out [4]byte
+	first := c.bump(1)
+	defer effectsWriteDeferred(&out, first)
+	second := c.bump(uint32(len(pkt)))
+	binary.LittleEndian.PutUint32(pkt[0:4], first)
+	binary.LittleEndian.PutUint32(pkt[4:8], second)
+	return ruraq.Pass
+}
+
+var escapeLeaked []byte
+
+type escapeSafeWriter struct{ total int }
+
+func (w *escapeSafeWriter) Write(p []byte) (int, error) {
+	w.total += len(p)
+	return len(p), nil
+}
+
+type escapeRetainingWriter struct{}
+
+func (w *escapeRetainingWriter) Write(p []byte) (int, error) {
+	escapeLeaked = p
+	return len(p), nil
+}
+
+func escapeWriteThrough(w io.Writer) int {
+	var buf [4]byte
+	buf[0] = 1
+	n, _ := w.Write(buf[:])
+	return n
+}
+
+func EscapeSafeWriter(p *ruraq.XDP) ruraq.Verdict {
+	var w escapeSafeWriter
+	if escapeWriteThrough(&w) == 4 && w.total == 4 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func EscapeRetainingWriter(p *ruraq.XDP) ruraq.Verdict {
+	var w escapeRetainingWriter
+	if escapeWriteThrough(&w) == 4 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func EscapeMixedWriter(p *ruraq.XDP) ruraq.Verdict {
+	var safe escapeSafeWriter
+	var retain escapeRetainingWriter
+	var w io.Writer = &safe
+	if len(p.Bytes()) > 64 {
+		w = &retain
+	}
+	var buf [4]byte
+	buf[0] = 1
+	if n, _ := w.Write(buf[:]); n == 4 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func UnprovableStringSliceBounds(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	s := string(buf[:])
+	n := int(pkt[8])
+	sub := s[n:]
+	if len(sub) > 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func BorrowedValidView(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.Drop
+	}
+	if pkt[0] == 0x45 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func BorrowedInvalidatedView(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 14 {
+		return ruraq.Drop
+	}
+	_ = p.AdjustHead(2)
+	if pkt[0] == 0x45 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
 }

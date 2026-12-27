@@ -27,6 +27,7 @@ import (
 	"ruraq.dev/internal/isa"
 	"ruraq.dev/internal/loader"
 	fixtures "ruraq.dev/internal/testdata"
+	"ruraq.dev/internal/testenv"
 )
 
 type stdlibAuditFixture struct {
@@ -326,31 +327,8 @@ func curatedStdlibAuditFixtures() []stdlibAuditFixture {
 	}
 }
 
-func stdlibFixtureFile(entry string) string {
-	switch {
-	case strings.HasPrefix(entry, "StdlibAuditCmp"),
-		strings.HasPrefix(entry, "StdlibAuditBits"),
-		strings.HasPrefix(entry, "StdlibAuditMathBits"),
-		entry == "StdlibAuditByteSwapPeephole":
-		return "stdlib_math.go"
-	case strings.HasPrefix(entry, "StdlibAuditHashFNV"),
-		strings.HasPrefix(entry, "StdlibAuditSubtle"),
-		entry == "StdlibAuditFips140Enabled":
-		return "stdlib_crypto.go"
-	case strings.HasPrefix(entry, "StdlibAuditBinary"),
-		strings.HasPrefix(entry, "StdlibAuditStrconv"),
-		strings.HasPrefix(entry, "StdlibAuditHex"),
-		strings.HasPrefix(entry, "StdlibAuditAscii85"):
-		return "stdlib_encoding.go"
-	case entry == "StdlibAuditNetipOps":
-		return "stdlib_netip.go"
-	case strings.HasPrefix(entry, "StdlibAuditUTF8"),
-		strings.HasPrefix(entry, "StdlibAuditUtf8"),
-		strings.HasPrefix(entry, "StdlibAuditUnicode"):
-		return "stdlib_unicode.go"
-	default:
-		return "stdlib_bytes.go"
-	}
+func stdlibFixtureFile(_ string) string {
+	return "stdlib.go"
 }
 
 var errMissingStdlibCache = errors.New("missing precompiled stdlib cache entry")
@@ -390,15 +368,15 @@ func loadCuratedStdlibFixtureELF(file, entry string) ([]byte, error, error) {
 	}
 	defer close(call.done)
 
-	if cachedObj, hit := internal.ReadCachedStdlibELF(key); hit {
+	if cachedObj, hit := testenv.ReadCachedELF(key); hit {
 		call.obj = cachedObj
 		return call.obj, nil, nil
 	}
-	if cachedErr, hit := internal.ReadCachedStdlibCompileError(key); hit {
+	if cachedErr, hit := testenv.ReadCachedCompileError(key); hit {
 		call.err = errors.New(cachedErr)
 		return nil, call.err, nil
 	}
-	if internal.StdlibCacheOnly() {
+	if testenv.StdlibCacheOnly() {
 		call.cacheErr = fmt.Errorf("%w for curated fixture %s/%s", errMissingStdlibCache, file, entry)
 		curatedCompileCache.Delete(inMemKey)
 		return nil, nil, call.cacheErr
@@ -406,11 +384,11 @@ func loadCuratedStdlibFixtureELF(file, entry string) ([]byte, error, error) {
 
 	obj, err := internal.CompileTestObject("testdata/"+file, entry, ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
-		_ = internal.WriteCachedStdlibCompileError(key, err.Error())
+		_ = testenv.WriteCachedCompileError(key, err.Error())
 		call.err = err
 		return nil, err, nil
 	}
-	_ = internal.WriteCachedStdlibELF(key, obj)
+	_ = testenv.WriteCachedELF(key, obj)
 	call.obj = obj
 	return obj, nil, nil
 }
@@ -426,7 +404,7 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
 		o, r := internal.ClassifyStdlibAuditError(err)
-		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, o, r)
+		testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, o, r)
 		if fixture.compilerGap {
 			return o, r
 		}
@@ -442,57 +420,85 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 	}
 	internal.RecordStdlibAuditCompiler(t, "compiled", len(progSpec.Instructions))
 
-	if !kernelEnabled {
-		internal.RecordStdlibAuditCapability(t)
-		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "no_kernel")
-		return "compiled_only", "no_kernel"
-	}
-	prog, err := internal.LoadTestXDPProgramFromELF(t, fixture.entry, obj)
-	if err != nil {
-		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
-		if errors.Is(err, ebpf.ErrNotSupported) {
-			internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "kernel_unsupported")
-			return "compiled_only", "kernel_unsupported"
-		}
-		internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "verifier_rejected")
-		t.Fatalf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
-	}
-
-	for _, vec := range fixture.vectors {
+	// Stage 3: Always verify gc == isa.VM on host and kernel runs.
+	gcRets := make([]uint32, len(fixture.vectors))
+	gcOuts := make([][]byte, len(fixture.vectors))
+	for i, vec := range fixture.vectors {
 		gcBuf := bytes.Clone(vec)
 		var x ruraq.XDP
 		x.Data = gcBuf
-		wantRet := xdpVerdictABI(fixture.fn(&x))
-		wantOut := x.Data
+		gcRets[i] = xdpVerdictABI(fixture.fn(&x))
+		gcOuts[i] = x.Data
+
+		vmBuf := bytes.Clone(vec)
+		vmCtx := &isa.VMContext{Data: vmBuf, MaxSteps: 500000}
+		vmRet, vmErr := isa.InterpretObject(obj, fixture.entry, vmCtx)
+		if vmErr != nil {
+			testenv.RecordGoParity(t, false)
+			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
+			t.Fatalf("isa.InterpretObject(%s): %v", fixture.entry, vmErr)
+		}
+		if uint32(vmRet) != gcRets[i] || len(vmCtx.Data) < len(gcOuts[i]) || !bytes.Equal(vmCtx.Data[:len(gcOuts[i])], gcOuts[i]) {
+			testenv.RecordGoParity(t, false)
+			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
+			t.Fatalf("gc != isa.VM divergence in %s/%s (%s): vm=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
+				fixture.pkg, sym, fixture.entry, vmRet, vmCtx.Data[:min(len(vmCtx.Data), len(gcOuts[i]))], gcRets[i], gcOuts[i])
+		}
+	}
+
+	if !kernelEnabled {
+		testenv.RecordGoParity(t, true)
+		internal.RecordStdlibAuditCapability(t)
+		testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "no_kernel")
+		return "compiled_only", "no_kernel"
+	}
+	collection, err := testenv.LoadCollectionFromELF(t, fixture.entry, obj, ebpf.ProgramOptions{})
+	if err != nil {
+		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
+		if errors.Is(err, ebpf.ErrNotSupported) {
+			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "kernel_unsupported")
+			return "compiled_only", "kernel_unsupported"
+		}
+		testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "verifier_rejected")
+		t.Fatalf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
+	}
+	prog := collection.Programs[fixture.entry]
+	if prog == nil {
+		t.Fatalf("compiled collection missing XDP program %q", fixture.entry)
+	}
+
+	for i, vec := range fixture.vectors {
+		wantRet := gcRets[i]
+		wantOut := gcOuts[i]
 
 		bpfOut := make([]byte, max(len(vec), len(wantOut)))
 		opts := &ebpf.RunOptions{
 			Data:    bytes.Clone(vec),
 			DataOut: bpfOut,
 		}
-		gotRet, runErr := internal.KernelProgramRun(t, prog, opts)
+		gotRet, runErr := testenv.ProgramRun(t, prog, opts)
 		if runErr != nil {
 			internal.RecordStdlibAuditRun(t, "error")
-			internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
+			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
 			t.Fatalf("BPF_PROG_RUN(%s): %v", fixture.entry, runErr)
 		}
 		internal.RecordStdlibAuditRun(t, "returned")
 		if gotRet != wantRet || len(opts.DataOut) < len(wantOut) || !bytes.Equal(opts.DataOut[:len(wantOut)], wantOut) {
-			internal.RecordGoParity(t, false)
-			internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
+			testenv.RecordGoParity(t, false)
+			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
 			t.Fatalf("differential parity divergence in %s/%s (%s): ruraq=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
 				fixture.pkg, sym, fixture.entry, gotRet, opts.DataOut[:min(len(opts.DataOut), len(wantOut))], wantRet, wantOut)
 		}
 	}
-	internal.RecordGoParity(t, true)
-	internal.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "verified", "")
+	testenv.RecordGoParity(t, true)
+	testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "verified", "")
 	return "verified", ""
 }
 
 func TestKernel_StdlibAudit_Parity(t *testing.T) {
-	internal.Subject(t, internal.SubjectStdlibAudit)
+	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
 	t.Parallel()
-	internal.RequireKernelTests(t)
+	kernelEnabled := testenv.KernelEnabled()
 
 	for _, fixture := range curatedStdlibAuditFixtures() {
 		if fixture.compilerGap {
@@ -501,15 +507,14 @@ func TestKernel_StdlibAudit_Parity(t *testing.T) {
 		sym := strings.Join(fixture.symbols, ",")
 		t.Run(fixture.pkg+"/"+sym, func(t *testing.T) {
 			t.Parallel()
-			runCuratedStdlibAuditFixture(t, fixture, sym, "ssa", true)
+			runCuratedStdlibAuditFixture(t, fixture, sym, "ssa", kernelEnabled)
 		})
 	}
 }
 
 func TestKernel_Rodata_Tables(t *testing.T) {
-	internal.Subject(t, internal.SubjectStdlibAudit)
+	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
 	t.Parallel()
-	internal.RequireKernelTests(t)
 
 	wordPacket := func(words ...uint32) []byte {
 		buf := make([]byte, max(24, len(words)*4))
@@ -519,15 +524,14 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 		return buf
 	}
 
-	tests := []struct {
-		entry   string
-		fn      func(*ruraq.XDP) ruraq.Verdict
-		vectors [][]byte
-	}{
+	runParityTable(t, []parityCase{
 		{
-			entry: "RodataHex16FastAndGeneral",
-			fn:    fixtures.RodataHex16FastAndGeneral,
-			vectors: [][]byte{
+			name:    "RodataHex16FastAndGeneral",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("RodataHex16FastAndGeneral"),
+			entry:   "RodataHex16FastAndGeneral",
+			fn:      fixtures.RodataHex16FastAndGeneral,
+			inputs: []any{
 				wordPacket(0x00, 0),
 				wordPacket(0x0f, 15),
 				wordPacket(0xab, uint32(0xffffffff)), // -1 OOB
@@ -535,9 +539,12 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 			},
 		},
 		{
-			entry: "RodataNonPow2SignedIndex",
-			fn:    fixtures.RodataNonPow2SignedIndex,
-			vectors: [][]byte{
+			name:    "RodataNonPow2SignedIndex",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("RodataNonPow2SignedIndex"),
+			entry:   "RodataNonPow2SignedIndex",
+			fn:      fixtures.RodataNonPow2SignedIndex,
+			inputs: []any{
 				wordPacket(uint32(0xffffffff)), // -1
 				wordPacket(0),                  // lower bound
 				wordPacket(199),                // upper bound
@@ -545,19 +552,25 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 			},
 		},
 		{
-			entry: "RodataUint32AndSignedArrays",
-			fn:    fixtures.RodataUint32AndSignedArrays,
-			vectors: [][]byte{
-				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{15, 31, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{255, 63, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "RodataUint32AndSignedArrays",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("RodataUint32AndSignedArrays"),
+			entry:   "RodataUint32AndSignedArrays",
+			fn:      fixtures.RodataUint32AndSignedArrays,
+			inputs: []any{
+				[]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{15, 31, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{255, 63, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "RodataUint64Array",
-			fn:    fixtures.RodataUint64Array,
-			vectors: [][]byte{
+			name:    "RodataUint64Array",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("RodataUint64Array"),
+			entry:   "RodataUint64Array",
+			fn:      fixtures.RodataUint64Array,
+			inputs: []any{
 				wordPacket(0),
 				wordPacket(1),
 				wordPacket(7),
@@ -565,9 +578,12 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 			},
 		},
 		{
-			entry: "RodataLocalConstArray",
-			fn:    fixtures.RodataLocalConstArray,
-			vectors: [][]byte{
+			name:    "RodataLocalConstArray",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("RodataLocalConstArray"),
+			entry:   "RodataLocalConstArray",
+			fn:      fixtures.RodataLocalConstArray,
+			inputs: []any{
 				wordPacket(0),
 				wordPacket(1),
 				wordPacket(3),
@@ -575,111 +591,134 @@ func TestKernel_Rodata_Tables(t *testing.T) {
 			},
 		},
 		{
-			entry: "RodataReadOnlySliceAndSentinel",
-			fn:    fixtures.RodataReadOnlySliceAndSentinel,
-			vectors: [][]byte{
-				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{5, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{15, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "RodataReadOnlySliceAndSentinel",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("RodataReadOnlySliceAndSentinel"),
+			entry:   "RodataReadOnlySliceAndSentinel",
+			fn:      fixtures.RodataReadOnlySliceAndSentinel,
+			inputs: []any{
+				[]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{5, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{15, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditSubtleConstantTime",
-			fn:    fixtures.StdlibAuditSubtleConstantTime,
-			vectors: [][]byte{
-				{1, 2, 3, 4, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{1, 2, 3, 4, 1, 2, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditSubtleConstantTime",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditSubtleConstantTime"),
+			entry:   "StdlibAuditSubtleConstantTime",
+			fn:      fixtures.StdlibAuditSubtleConstantTime,
+			inputs: []any{
+				[]byte{1, 2, 3, 4, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{1, 2, 3, 4, 1, 2, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditUnicodeCase",
-			fn:    fixtures.StdlibAuditUnicodeCase,
-			vectors: [][]byte{
-				{'A', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{'z', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0xc9, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0x2a, 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditUnicodeCase",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditUnicodeCase"),
+			entry:   "StdlibAuditUnicodeCase",
+			fn:      fixtures.StdlibAuditUnicodeCase,
+			inputs: []any{
+				[]byte{'A', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{'z', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0xc9, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0x2a, 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditBinaryAppendVarint",
-			fn:    fixtures.StdlibAuditBinaryAppendVarint,
-			vectors: [][]byte{
-				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0x80, 0x01, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0xff, 0xff, 0x01, 0, 0, 0, 0, 0, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditBinaryAppendVarint",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditBinaryAppendVarint"),
+			entry:   "StdlibAuditBinaryAppendVarint",
+			fn:      fixtures.StdlibAuditBinaryAppendVarint,
+			inputs: []any{
+				[]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0x80, 0x01, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0xff, 0xff, 0x01, 0, 0, 0, 0, 0, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditStringsCut",
-			fn:    fixtures.StdlibAuditStringsCut,
-			vectors: [][]byte{
-				{'a', 'b', ':', ':', 'c', 'd', ':', ':', ':', ':', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{'h', 'e', 'l', 'l', 'o', '!', '!', '!', 'x', 'y', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditStringsCut",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditStringsCut"),
+			entry:   "StdlibAuditStringsCut",
+			fn:      fixtures.StdlibAuditStringsCut,
+			inputs: []any{
+				[]byte{'a', 'b', ':', ':', 'c', 'd', ':', ':', ':', ':', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{'h', 'e', 'l', 'l', 'o', '!', '!', '!', 'x', 'y', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditUtf8DecodeLastRune",
-			fn:    fixtures.StdlibAuditUtf8DecodeLastRune,
-			vectors: [][]byte{
-				{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 0, 0, 0, 0, 0, 0, 0, 0},
-				{'h', 'e', 'l', 'l', 'o', '!', 0xc3, 0xa9, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditUtf8DecodeLastRune",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditUtf8DecodeLastRune"),
+			entry:   "StdlibAuditUtf8DecodeLastRune",
+			fn:      fixtures.StdlibAuditUtf8DecodeLastRune,
+			inputs: []any{
+				[]byte{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{'h', 'e', 'l', 'l', 'o', '!', 0xc3, 0xa9, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditBytesCutAndLastIndex",
-			fn:    fixtures.StdlibAuditBytesCutAndLastIndex,
-			vectors: [][]byte{
-				{'a', 'b', ':', ':', 'c', 'd', ':', ':', ':', ':', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{'h', 'e', 'l', 'l', 'o', '!', '!', '!', 'x', 'y', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditBytesCutAndLastIndex",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditBytesCutAndLastIndex"),
+			entry:   "StdlibAuditBytesCutAndLastIndex",
+			fn:      fixtures.StdlibAuditBytesCutAndLastIndex,
+			inputs: []any{
+				[]byte{'a', 'b', ':', ':', 'c', 'd', ':', ':', ':', ':', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{'h', 'e', 'l', 'l', 'o', '!', '!', '!', 'x', 'y', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditStrconvAppendBool",
-			fn:    fixtures.StdlibAuditStrconvAppendBool,
-			vectors: [][]byte{
-				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditStrconvAppendBool",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditStrconvAppendBool"),
+			entry:   "StdlibAuditStrconvAppendBool",
+			fn:      fixtures.StdlibAuditStrconvAppendBool,
+			inputs: []any{
+				[]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditPathBase",
-			fn:    fixtures.StdlibAuditPathBase,
-			vectors: [][]byte{
-				{'/', 'a', '/', 'b', '/', 'c', 'd', 'e', 0, 0, 0, 0, 0, 0, 0, 0},
-				{'/', '/', '/', '/', '/', '/', '/', '/', 0, 0, 0, 0, 0, 0, 0, 0},
-				{'f', 'o', 'o', 'b', 'a', 'r', 'b', 'z', 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditPathBase",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditPathBase"),
+			entry:   "StdlibAuditPathBase",
+			fn:      fixtures.StdlibAuditPathBase,
+			inputs: []any{
+				[]byte{'/', 'a', '/', 'b', '/', 'c', 'd', 'e', 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{'/', '/', '/', '/', '/', '/', '/', '/', 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{'f', 'o', 'o', 'b', 'a', 'r', 'b', 'z', 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditImagePtRect",
-			fn:    fixtures.StdlibAuditImagePtRect,
-			vectors: [][]byte{
-				{10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{50, 0, 0, 0, 60, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditImagePtRect",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditImagePtRect"),
+			entry:   "StdlibAuditImagePtRect",
+			fn:      fixtures.StdlibAuditImagePtRect,
+			inputs: []any{
+				[]byte{10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{50, 0, 0, 0, 60, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
 		{
-			entry: "StdlibAuditBitsUint",
-			fn:    fixtures.StdlibAuditBitsUint,
-			vectors: [][]byte{
-				{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+			name:    "StdlibAuditBitsUint",
+			subject: testenv.SubjectStdlibAudit,
+			source:  "testdata/" + stdlibFixtureFile("StdlibAuditBitsUint"),
+			entry:   "StdlibAuditBitsUint",
+			fn:      fixtures.StdlibAuditBitsUint,
+			inputs: []any{
+				[]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				[]byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			},
 		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.entry, func(t *testing.T) {
-			t.Parallel()
-			prog := loadDiffXDP(t, "internal/testdata/"+stdlibFixtureFile(tc.entry), tc.entry)
-			for _, vec := range tc.vectors {
-				diffRunXDP(t, prog, tc.fn, vec)
-			}
-		})
-	}
+	})
 }
 
 func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, error, bool, error) {
@@ -691,13 +730,13 @@ func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, err
 	}
 
 	probeKey := stdlibProbeCacheKey(path, name, fn)
-	if cachedObj, hit := internal.ReadCachedStdlibELF(probeKey); hit {
+	if cachedObj, hit := testenv.ReadCachedELF(probeKey); hit {
 		return cachedObj, nil, true, nil
 	}
-	if cachedErr, hit := internal.ReadCachedStdlibCompileError(probeKey); hit {
+	if cachedErr, hit := testenv.ReadCachedCompileError(probeKey); hit {
 		return nil, errors.New(cachedErr), true, nil
 	}
-	if internal.StdlibCacheOnly() {
+	if testenv.StdlibCacheOnly() {
 		return nil, nil, true, fmt.Errorf("%w for %s.%s", errMissingStdlibCache, path, name)
 	}
 
@@ -753,7 +792,7 @@ func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, err
 		}
 		built = true
 		if err == nil {
-			_ = internal.WriteCachedStdlibELF(probeKey, obj)
+			_ = testenv.WriteCachedELF(probeKey, obj)
 			return obj, nil, true, nil
 		}
 		lastErr = err
@@ -763,7 +802,7 @@ func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, err
 		break
 	}
 	if built && lastErr != nil {
-		_ = internal.WriteCachedStdlibCompileError(probeKey, lastErr.Error())
+		_ = testenv.WriteCachedCompileError(probeKey, lastErr.Error())
 	}
 	return nil, lastErr, built, nil
 }
@@ -775,21 +814,21 @@ func runSyntheticStdlibAuditProbe(t *testing.T, path, name, mode string, fn *typ
 		t.Fatalf("%v", cacheErr)
 	}
 	if !ok {
-		internal.RecordStdlibAuditSymbol(t, path, name, mode, "untested", "probe_unsupported")
+		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "untested", "probe_unsupported")
 		return "untested", "probe_unsupported"
 	}
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
 		o, r := internal.ClassifyStdlibAuditError(err)
-		internal.RecordStdlibAuditSymbol(t, path, name, mode, o, r)
+		testenv.RecordStdlibAuditSymbol(t, path, name, mode, o, r)
 		return o, r
 	}
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
-		internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiler_gap", "other")
+		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiler_gap", "other")
 		return "compiler_gap", "other"
 	}
 	insns := 0
@@ -800,25 +839,25 @@ func runSyntheticStdlibAuditProbe(t *testing.T, path, name, mode string, fn *typ
 
 	if !kernelEnabled {
 		internal.RecordStdlibAuditCapability(t)
-		internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "no_kernel")
+		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "no_kernel")
 		return "compiled_only", "no_kernel"
 	}
-	if err := internal.VerifyTestXDPObject(t, obj, "Probe"); err != nil {
+	if err := testenv.VerifyXDPObject(t, obj, "Probe"); err != nil {
 		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
 		if errors.Is(err, ebpf.ErrNotSupported) {
-			internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "kernel_unsupported")
+			testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "kernel_unsupported")
 			return "compiled_only", "kernel_unsupported"
 		}
-		internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "verifier_rejected")
+		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "verifier_rejected")
 		return "compiled_only", "verifier_rejected"
 	}
-	internal.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "probe_only")
+	testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "probe_only")
 	return "compiled_only", "probe_only"
 }
 
 func TestStdlibAudit(t *testing.T) {
 	if os.Getenv("RURAQ_STDLIB_AUDIT") != "1" {
-		internal.SkipOptIn(t, "set RURAQ_STDLIB_AUDIT=1 to run the full Go stdlib audit")
+		testenv.SkipOptIn(t, "set RURAQ_STDLIB_AUDIT=1 to run the full Go stdlib audit")
 	}
 	kernelEnabled := os.Getenv("RURAQ_KERNEL_TESTS") == "1"
 
@@ -849,11 +888,11 @@ func TestStdlibAudit(t *testing.T) {
 	t.Cleanup(func() {
 		kernelRelease := os.Getenv("RURAQ_KERNEL_RELEASE")
 		if kernelRelease == "" && kernelEnabled {
-			if rel, err := internal.KernelRelease(); err == nil {
+			if rel, err := testenv.KernelRelease(); err == nil {
 				kernelRelease = rel
 			}
 		}
-		internal.RecordStdlibAuditSummary(t, internal.StdlibAuditSummary{
+		internal.RecordStdlibAuditSummary(t, testenv.StdlibAuditSummary{
 			GoVersion:     runtime.Version(),
 			KernelEnabled: kernelEnabled,
 			KernelRelease: kernelRelease,
@@ -905,7 +944,7 @@ func TestStdlibAudit(t *testing.T) {
 				defer func() {
 					if r := recover(); r != nil {
 						panics.Add(1)
-						internal.RecordStdlibAuditSymbol(t, path, name, mode, "panic", "other")
+						testenv.RecordStdlibAuditSymbol(t, path, name, mode, "panic", "other")
 						t.Fatalf("compiler panic auditing %s: %v", key, r)
 					}
 				}()
@@ -929,7 +968,7 @@ func TestStdlibAudit(t *testing.T) {
 
 				if !internal.ClassifyStdlibFunc(path, fn) {
 					outOfScope.Add(1)
-					internal.RecordStdlibAuditSymbol(t, path, name, mode, "out_of_scope", "signature")
+					testenv.RecordStdlibAuditSymbol(t, path, name, mode, "out_of_scope", "signature")
 					return
 				}
 				outcome, reason := runSyntheticStdlibAuditProbe(t, path, name, mode, fn, kernelEnabled)
@@ -1031,371 +1070,245 @@ func TestStdlibAuditContractDiscovery(t *testing.T) {
 	}
 }
 
-type diffOracleCase struct {
-	name    string
-	entry   string
-	pktSize int
-	fn      func(*ruraq.XDP) ruraq.Verdict
-	usesMap bool
-}
-
-var (
-	diffOracleCases = []diffOracleCase{
-		{name: "int32_arith_bitwise", entry: "OracleInt32ArithBitwise", pktSize: 28, fn: fixtures.OracleInt32ArithBitwise},
-		{name: "int64_arith_bitwise", entry: "OracleInt64ArithBitwise", pktSize: 48, fn: fixtures.OracleInt64ArithBitwise},
-		{name: "float32_ieee754", entry: "OracleFloat32Ops", pktSize: 24, fn: fixtures.OracleFloat32Ops},
-		{name: "float64_ieee754", entry: "OracleFloat64Ops", pktSize: 48, fn: fixtures.OracleFloat64Ops},
-		{name: "complex64_128", entry: "OracleComplexOps", pktSize: 64, fn: oracleComplexOpsNoFMA},
-		{name: "xdp_packet_mutate", entry: "OracleXDPPacketMutate", pktSize: 32, fn: fixtures.OracleXDPPacketMutate},
-		{name: "strings_and_slices", entry: "OracleStringsAndSlices", pktSize: 32, fn: fixtures.OracleStringsAndSlices},
-		{name: "structs", entry: "OracleStructs", pktSize: 24, fn: fixtures.OracleStructs},
-		{name: "simulated_bpf_maps", entry: "OracleSimulatedBPFMaps", pktSize: 32, fn: fixtures.OracleSimulatedBPFMaps, usesMap: true},
-		{name: "iter_seq_early_break", entry: "OracleIterSeqEarlyBreak", pktSize: 32, fn: fixtures.OracleIterSeqEarlyBreak},
-		{name: "defer_bounded_loop", entry: "OracleDeferBoundedLoop", pktSize: 24, fn: fixtures.OracleDeferBoundedLoop},
-		{name: "defer_named_return", entry: "OracleDeferNamedReturn", pktSize: 24, fn: fixtures.OracleDeferNamedReturn},
-	}
-
-	diffOracleELFCache sync.Map // map[string]*oracleCompileEntry
-	diffOracleMapsMu   sync.Mutex
-)
-
-type oracleCompileEntry struct {
-	done chan struct{}
-	obj  []byte
-	err  error
-}
-
-func compileOracleELF(t testing.TB, entry string) []byte {
-	t.Helper()
-	if existing, ok := diffOracleELFCache.Load(entry); ok {
-		ce := existing.(*oracleCompileEntry)
-		<-ce.done
-		if ce.err != nil {
-			t.Fatalf("CompileTestObject(testdata/oracle.go, %s): %v", entry, ce.err)
-		}
-		return ce.obj
-	}
-	ce := &oracleCompileEntry{done: make(chan struct{})}
-	if actual, loaded := diffOracleELFCache.LoadOrStore(entry, ce); loaded {
-		existing := actual.(*oracleCompileEntry)
-		<-existing.done
-		if existing.err != nil {
-			t.Fatalf("CompileTestObject(testdata/oracle.go, %s): %v", entry, existing.err)
-		}
-		return existing.obj
-	}
-	ce.obj, ce.err = internal.CompileTestObject("testdata/oracle.go", entry, ebpf.XDP, &internal.Options{License: "GPL"})
-	close(ce.done)
-	if ce.err != nil {
-		t.Fatalf("CompileTestObject(testdata/oracle.go, %s): %v", entry, ce.err)
-	}
-	return ce.obj
-}
-
-func canonicalizeOracleNaN(entry string, b []byte) []byte {
-	out := bytes.Clone(b)
-	switch entry {
-	case "OracleFloat32Ops":
-		for off := 0; off < 20 && off+4 <= len(out); off += 4 {
-			if math.IsNaN(float64(math.Float32frombits(binary.LittleEndian.Uint32(out[off : off+4])))) {
-				binary.LittleEndian.PutUint32(out[off:off+4], 0x7fc00000)
-			}
-		}
-	case "OracleFloat64Ops":
-		for off := 0; off < 40 && off+8 <= len(out); off += 8 {
-			if math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(out[off : off+8]))) {
-				binary.LittleEndian.PutUint64(out[off:off+8], 0x7ff8000000000000)
-			}
-		}
-	case "OracleComplexOps":
-		for off := 0; off < 16 && off+4 <= len(out); off += 4 {
-			if math.IsNaN(float64(math.Float32frombits(binary.LittleEndian.Uint32(out[off : off+4])))) {
-				binary.LittleEndian.PutUint32(out[off:off+4], 0x7fc00000)
-			}
-		}
-		for off := 16; off < 48 && off+8 <= len(out); off += 8 {
-			if math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(out[off : off+8]))) {
-				binary.LittleEndian.PutUint64(out[off:off+8], 0x7ff8000000000000)
-			}
-		}
-	}
-	return out
-}
-
-// oracleComplexOpsNoFMA computes the non-FMA IEEE-754 reference for
-// fixtures.OracleComplexOps using explicit float32/float64 conversions per Go
-// Spec to prevent host-CPU FMA contraction on c1*c2 and z1*z2.
-func oracleComplexOpsNoFMA(ctx *ruraq.XDP) ruraq.Verdict {
-	pkt := ctx.Bytes()
-	if len(pkt) < 64 {
-		return ruraq.Drop
-	}
-	ar := math.Float32frombits(binary.LittleEndian.Uint32(pkt[0:4]))
-	ai := math.Float32frombits(binary.LittleEndian.Uint32(pkt[4:8]))
-	br := math.Float32frombits(binary.LittleEndian.Uint32(pkt[8:12]))
-	bi := math.Float32frombits(binary.LittleEndian.Uint32(pkt[12:16]))
-	zr1 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[16:24]))
-	zi1 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[24:32]))
-	zr2 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[32:40]))
-	zi2 := math.Float64frombits(binary.LittleEndian.Uint64(pkt[40:48]))
-
-	binary.LittleEndian.PutUint32(pkt[0:4], math.Float32bits(ar+br))
-	binary.LittleEndian.PutUint32(pkt[4:8], math.Float32bits(ai+bi))
-	binary.LittleEndian.PutUint32(pkt[8:12], math.Float32bits(float32(ar*br)-float32(ai*bi)))
-	binary.LittleEndian.PutUint32(pkt[12:16], math.Float32bits(float32(ar*bi)+float32(ai*br)))
-	binary.LittleEndian.PutUint64(pkt[16:24], math.Float64bits(zr1-zr2))
-	binary.LittleEndian.PutUint64(pkt[24:32], math.Float64bits(zi1-zi2))
-	binary.LittleEndian.PutUint64(pkt[32:40], math.Float64bits(float64(zr1*zr2)-float64(zi1*zi2)))
-	binary.LittleEndian.PutUint64(pkt[40:48], math.Float64bits(float64(zr1*zi2)+float64(zi1*zr2)))
-	return ruraq.Pass
-}
-
-func runDiffOracleVector(t testing.TB, tc diffOracleCase, obj, vec []byte, vmMaps map[string]*isa.VMMap) {
-	t.Helper()
-	gcBuf := bytes.Clone(vec)
-	var x ruraq.XDP
-	x.Data = gcBuf
-	wantRet := uint64(xdpVerdictABI(tc.fn(&x)))
-	wantOut := canonicalizeOracleNaN(tc.entry, x.Data)
-
-	vmBuf := bytes.Clone(vec)
-	vmCtx := &isa.VMContext{
-		Data:     vmBuf,
-		Maps:     vmMaps,
-		MaxSteps: 500000,
-	}
-	gotRet, err := isa.InterpretObject(obj, tc.entry, vmCtx)
-	if err != nil {
-		t.Fatalf("InterpretObject(%s) on input %x: %v", tc.entry, vec, err)
-	}
-	gotOut := canonicalizeOracleNaN(tc.entry, vmBuf)
-	if gotRet != wantRet || !bytes.Equal(gotOut, wantOut) {
-		t.Fatalf("differential divergence in %s:\n  input: %x\n  vm:    ret=%d out=%x\n  gc:    ret=%d out=%x",
-			tc.entry, vec, gotRet, gotOut, wantRet, wantOut)
-	}
-}
-
-func TestDifferentialGoSpecOracle(t *testing.T) {
+func goSpecParityCases() []parityCase {
 	makePkt := func(n int, fill func([]byte)) []byte {
 		b := make([]byte, n)
 		fill(b)
 		return b
 	}
-
-	vectors := map[string][][]byte{
-		"OracleInt32ArithBitwise": {
-			makePkt(28, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 0)
-				binary.LittleEndian.PutUint32(b[4:8], 0)
-				b[8] = 0
-			}),
-			makePkt(28, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 0xdeadbeef)
-				binary.LittleEndian.PutUint32(b[4:8], 0x12345679)
-				b[8] = 7
-			}),
-			makePkt(28, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 0x80000000)
-				binary.LittleEndian.PutUint32(b[4:8], 0xffffffff)
-				b[8] = 31
-			}),
-			makePkt(28, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 0xfffffff0)
-				binary.LittleEndian.PutUint32(b[4:8], 3)
-				b[8] = 13
-			}),
+	return []parityCase{
+		{
+			name:        "int32_arith_bitwise",
+			subject:     testenv.SubjectIntegers,
+			source:      "testdata/numeric.go",
+			entry:       "Int32ArithBitwise",
+			fn:          fixtures.Int32ArithBitwise,
+			randomWords: 7,
+			inputs: []any{
+				makePkt(28, func(b []byte) {}),
+				makePkt(28, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 0xdeadbeef)
+					binary.LittleEndian.PutUint32(b[4:8], 0x12345679)
+					b[8] = 7
+				}),
+				makePkt(28, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 0x80000000)
+					binary.LittleEndian.PutUint32(b[4:8], 0xffffffff)
+					b[8] = 31
+				}),
+			},
 		},
-		"OracleInt64ArithBitwise": {
-			makePkt(48, func(b []byte) {
-				binary.LittleEndian.PutUint64(b[0:8], 0)
-				binary.LittleEndian.PutUint64(b[8:16], 0)
-				b[16] = 0
-			}),
-			makePkt(48, func(b []byte) {
-				binary.LittleEndian.PutUint64(b[0:8], 0xfedcba9876543210)
-				binary.LittleEndian.PutUint64(b[8:16], 0x0123456789abcdef)
-				b[16] = 19
-			}),
-			makePkt(48, func(b []byte) {
-				binary.LittleEndian.PutUint64(b[0:8], 1<<63)
-				binary.LittleEndian.PutUint64(b[8:16], 7)
-				b[16] = 63
-			}),
+		{
+			name:        "int64_arith_bitwise",
+			subject:     testenv.SubjectIntegers,
+			source:      "testdata/numeric.go",
+			entry:       "Int64ArithBitwise",
+			fn:          fixtures.Int64ArithBitwise,
+			randomWords: 12,
+			inputs: []any{
+				makePkt(48, func(b []byte) {
+					binary.LittleEndian.PutUint64(b[0:8], 0x0123456789abcdef)
+					binary.LittleEndian.PutUint64(b[8:16], 0x0000000000000007)
+					b[16] = 19
+				}),
+			},
 		},
-		"OracleFloat32Ops": {
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.5))
-				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(-2.25))
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(0.0))
-				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(float32(math.Copysign(0, -1))))
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(math.MaxFloat32))
-				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(0.5))
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(float32(math.Inf(1))))
-				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(3.0))
-			}),
+		{
+			name:        "float32_ieee754",
+			subject:     testenv.SubjectFloat,
+			source:      "testdata/numeric.go",
+			entry:       "Float32IEEE754Ops",
+			fn:          fixtures.Float32IEEE754Ops,
+			randomWords: 6,
+			floats:      []floatSpan{{offset: 0, count: 5, bits: 32, maxULP: 0}},
+			inputs: []any{
+				makePkt(24, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.5))
+					binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(-2.25))
+				}),
+				makePkt(24, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(0))
+					binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(0))
+				}),
+			},
 		},
-		"OracleFloat64Ops": {
-			makePkt(48, func(b []byte) {
-				binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(3.141592653589793))
-				binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(-2.718281828459045))
-			}),
-			makePkt(48, func(b []byte) {
-				binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(0.0))
-				binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(math.Copysign(0, -1)))
-			}),
-			makePkt(48, func(b []byte) {
-				binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(math.SmallestNonzeroFloat64))
-				binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(2.0))
-			}),
+		{
+			name:        "float64_ieee754",
+			subject:     testenv.SubjectFloat,
+			source:      "testdata/numeric.go",
+			entry:       "Float64IEEE754Ops",
+			fn:          fixtures.Float64IEEE754Ops,
+			randomWords: 12,
+			floats:      []floatSpan{{offset: 0, count: 5, bits: 64, maxULP: 0}},
+			inputs: []any{
+				makePkt(48, func(b []byte) {
+					binary.LittleEndian.PutUint64(b[0:8], math.Float64bits(math.Pi))
+					binary.LittleEndian.PutUint64(b[8:16], math.Float64bits(math.E))
+				}),
+			},
 		},
-		"OracleComplexOps": {
-			makePkt(64, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.5))
-				binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(-2.0))
-				binary.LittleEndian.PutUint32(b[8:12], math.Float32bits(3.25))
-				binary.LittleEndian.PutUint32(b[12:16], math.Float32bits(4.5))
-				binary.LittleEndian.PutUint64(b[16:24], math.Float64bits(1.25))
-				binary.LittleEndian.PutUint64(b[24:32], math.Float64bits(-0.5))
-				binary.LittleEndian.PutUint64(b[32:40], math.Float64bits(-3.75))
-				binary.LittleEndian.PutUint64(b[40:48], math.Float64bits(2.5))
-			}),
+		{
+			name:        "complex64_128",
+			subject:     testenv.SubjectComplex,
+			source:      "testdata/numeric.go",
+			entry:       "ComplexArithOps",
+			fn:          fixtures.ComplexArithOps,
+			randomWords: 16,
+			floats: []floatSpan{
+				{offset: 0, count: 4, bits: 32, maxULP: 1},
+				{offset: 16, count: 4, bits: 64, maxULP: 1},
+			},
+			inputs: []any{
+				makePkt(64, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], math.Float32bits(1.0))
+					binary.LittleEndian.PutUint32(b[4:8], math.Float32bits(-2.0))
+					binary.LittleEndian.PutUint32(b[8:12], math.Float32bits(3.0))
+					binary.LittleEndian.PutUint32(b[12:16], math.Float32bits(4.0))
+					binary.LittleEndian.PutUint64(b[16:24], math.Float64bits(1.25))
+					binary.LittleEndian.PutUint64(b[24:32], math.Float64bits(-0.5))
+					binary.LittleEndian.PutUint64(b[32:40], math.Float64bits(2.5))
+					binary.LittleEndian.PutUint64(b[40:48], math.Float64bits(3.75))
+				}),
+			},
 		},
-		"OracleXDPPacketMutate": {
-			makePkt(32, func(b []byte) {
-				for i := range b {
-					b[i] = byte(i * 11)
-				}
-				b[14] = 0x01
-			}),
-			makePkt(32, func(b []byte) {
-				for i := range b {
-					b[i] = byte(0xff - i*7)
-				}
-				b[14] = 0x85
-			}),
+		{
+			name:        "xdp_packet_mutate",
+			subject:     testenv.SubjectProgramXDP,
+			source:      "testdata/network.go",
+			entry:       "XDPPacketMutate",
+			fn:          fixtures.XDPPacketMutate,
+			randomWords: 8,
+			inputs: []any{
+				[]byte("0123456789abcdef0123456789abcdef"),
+			},
 		},
-		"OracleStringsAndSlices": {
-			makePkt(32, func(b []byte) { copy(b, "GET /index.html ") }),
-			makePkt(32, func(b []byte) { copy(b, "POST/api/v1/test") }),
-			makePkt(32, func(b []byte) { copy(b, "HTTP/1.1 200 OK!") }),
-			makePkt(32, func(b []byte) { copy(b, "PING0123456789ab") }),
+		{
+			name:        "strings_and_slices",
+			subject:     testenv.SubjectStrings,
+			source:      "testdata/slices.go",
+			entry:       "StringsAndSlicesParity",
+			fn:          fixtures.StringsAndSlicesParity,
+			randomWords: 8,
+			inputs: []any{
+				[]byte("GET /hello/world0123456789abcdef"),
+				[]byte("POST/submit/data0123456789abcdef"),
+				[]byte("HTTP/1.1 200 OK 0123456789abcdef"),
+			},
 		},
-		"OracleStructs": {
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint16(b[0:2], 0x0800)
-				b[2] = 0x33
-				b[3] = 0x01
-				binary.LittleEndian.PutUint32(b[4:8], 42)
-				binary.LittleEndian.PutUint64(b[8:16], 0x1122334455667788)
-				binary.LittleEndian.PutUint32(b[16:20], 0xaabbccdd)
-				binary.LittleEndian.PutUint32(b[20:24], 99)
-			}),
+		{
+			name:        "structs",
+			subject:     testenv.SubjectMemory,
+			source:      "testdata/structs.go",
+			entry:       "NestedRecordTransform",
+			fn:          fixtures.NestedRecordTransform,
+			randomWords: 6,
+			inputs: []any{
+				makePkt(24, func(b []byte) {
+					binary.LittleEndian.PutUint16(b[0:2], 0x0800)
+					b[2], b[3] = 0x0f, 0x01
+					binary.LittleEndian.PutUint32(b[4:8], 42)
+					binary.LittleEndian.PutUint64(b[8:16], 1000)
+					binary.LittleEndian.PutUint32(b[16:20], 0x12345678)
+					binary.LittleEndian.PutUint32(b[20:24], 7)
+				}),
+			},
 		},
-		"OracleIterSeqEarlyBreak": {
-			makePkt(32, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 10)
-				binary.LittleEndian.PutUint32(b[4:8], 7)
-				binary.LittleEndian.PutUint32(b[8:12], 50)
-				binary.LittleEndian.PutUint32(b[12:16], 3)
-			}),
-			makePkt(32, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 100)
-				binary.LittleEndian.PutUint32(b[4:8], 13)
-				binary.LittleEndian.PutUint32(b[8:12], 100000)
-				binary.LittleEndian.PutUint32(b[12:16], 0)
-			}),
-			makePkt(32, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 5)
-				binary.LittleEndian.PutUint32(b[4:8], 19)
-				binary.LittleEndian.PutUint32(b[8:12], 1)
-				binary.LittleEndian.PutUint32(b[12:16], 7)
-			}),
-		},
-		"OracleDeferBoundedLoop": {
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 17)
-				binary.LittleEndian.PutUint32(b[4:8], 5)
-				binary.LittleEndian.PutUint32(b[8:12], 4)
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 0x1234)
-				binary.LittleEndian.PutUint32(b[4:8], 11)
-				binary.LittleEndian.PutUint32(b[8:12], 0)
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 99)
-				binary.LittleEndian.PutUint32(b[4:8], 3)
-				binary.LittleEndian.PutUint32(b[8:12], 7)
-			}),
-		},
-		"OracleDeferNamedReturn": {
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 13)
-				binary.LittleEndian.PutUint32(b[4:8], 29)
-				binary.LittleEndian.PutUint32(b[8:12], 0)
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 42)
-				binary.LittleEndian.PutUint32(b[4:8], 7)
-				binary.LittleEndian.PutUint32(b[8:12], 1)
-			}),
-			makePkt(24, func(b []byte) {
-				binary.LittleEndian.PutUint32(b[0:4], 0xdeadbeef)
-				binary.LittleEndian.PutUint32(b[4:8], 0x10203040)
-				binary.LittleEndian.PutUint32(b[8:12], 3)
-			}),
-		},
-	}
-
-	for _, tc := range diffOracleCases {
-		t.Run(tc.name, func(t *testing.T) {
-			obj := compileOracleELF(t, tc.entry)
-			if tc.usesMap {
-				diffOracleMapsMu.Lock()
-				defer diffOracleMapsMu.Unlock()
-				fixtures.OracleArray = [8]uint64{}
-				fixtures.OracleHash = make(map[uint32]uint64, 16)
-				vmMaps := map[string]*isa.VMMap{}
-
-				// Step 1: cold insert on key=7, idx=3, delta=100.
-				v1 := makePkt(32, func(b []byte) {
+		{
+			name:    "simulated_bpf_maps",
+			subject: testenv.SubjectMapHash,
+			source:  "testdata/maps.go",
+			entry:   "SimulatedBPFMapsParity",
+			fn:      fixtures.SimulatedBPFMapsParity,
+			state: &parityState{
+				reset: func() {
+					fixtures.ParityArray = [8]uint64{}
+					fixtures.ParityHash = make(map[uint32]uint64, 16)
+				},
+				bind: map[string]any{
+					"ParityArray": &fixtures.ParityArray,
+					"ParityHash":  &fixtures.ParityHash,
+				},
+			},
+			inputs: []any{
+				makePkt(32, func(b []byte) {
 					binary.LittleEndian.PutUint32(b[0:4], 7)
 					binary.LittleEndian.PutUint32(b[4:8], 3)
 					binary.LittleEndian.PutUint64(b[8:16], 100)
-				})
-				runDiffOracleVector(t, tc, obj, v1, vmMaps)
-
-				// Step 2: warm update on same key=7, idx=3, delta=250.
-				v2 := makePkt(32, func(b []byte) {
+				}),
+				makePkt(32, func(b []byte) {
 					binary.LittleEndian.PutUint32(b[0:4], 7)
 					binary.LittleEndian.PutUint32(b[4:8], 3)
 					binary.LittleEndian.PutUint64(b[8:16], 250)
-				})
-				runDiffOracleVector(t, tc, obj, v2, vmMaps)
-
-				// Step 3: second key=42, idx=5, delta=999.
-				v3 := makePkt(32, func(b []byte) {
+				}),
+				makePkt(32, func(b []byte) {
 					binary.LittleEndian.PutUint32(b[0:4], 42)
 					binary.LittleEndian.PutUint32(b[4:8], 5)
 					binary.LittleEndian.PutUint64(b[8:16], 999)
-				})
-				runDiffOracleVector(t, tc, obj, v3, vmMaps)
-				return
-			}
-			for _, vec := range vectors[tc.entry] {
-				runDiffOracleVector(t, tc, obj, vec, nil)
-			}
-		})
+				}),
+			},
+		},
+		{
+			name:        "iter_seq_early_break",
+			subject:     testenv.SubjectControlFlow,
+			source:      "testdata/control.go",
+			entry:       "IterSeqEarlyBreak",
+			fn:          fixtures.IterSeqEarlyBreak,
+			randomWords: 8,
+			inputs: []any{
+				makePkt(32, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 5)
+					binary.LittleEndian.PutUint32(b[4:8], 3)
+					binary.LittleEndian.PutUint32(b[8:12], 25)
+					binary.LittleEndian.PutUint32(b[12:16], 4)
+				}),
+			},
+		},
+		{
+			name:        "defer_bounded_loop",
+			subject:     testenv.SubjectDefer,
+			source:      "testdata/async.go",
+			entry:       "DeferBoundedLoopAcc",
+			fn:          fixtures.DeferBoundedLoopAcc,
+			randomWords: 6,
+			inputs: []any{
+				makePkt(24, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 11)
+					binary.LittleEndian.PutUint32(b[4:8], 5)
+					binary.LittleEndian.PutUint32(b[8:12], 3)
+				}),
+			},
+		},
+		{
+			name:        "defer_named_return",
+			subject:     testenv.SubjectDefer,
+			source:      "testdata/async.go",
+			entry:       "DeferNamedReturnMode",
+			fn:          fixtures.DeferNamedReturnMode,
+			randomWords: 6,
+			inputs: []any{
+				makePkt(24, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 17)
+					binary.LittleEndian.PutUint32(b[4:8], 29)
+					binary.LittleEndian.PutUint32(b[8:12], 1)
+				}),
+				makePkt(24, func(b []byte) {
+					binary.LittleEndian.PutUint32(b[0:4], 17)
+					binary.LittleEndian.PutUint32(b[4:8], 29)
+					binary.LittleEndian.PutUint32(b[8:12], 0)
+				}),
+			},
+		},
 	}
 }
 
+func TestKernel_GoSpecParity(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectIntegers)
+	t.Parallel()
+	runParityTable(t, goSpecParityCases())
+}
+
 func FuzzDifferentialGoSpec(f *testing.F) {
+	cases := goSpecParityCases()
 	f.Add(uint8(0), []byte{1, 2, 3, 4, 5, 6, 7, 8, 9})
 	f.Add(uint8(1), []byte{0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0x80, 0x03, 0, 0, 0, 0, 0, 0, 0, 17})
 	f.Add(uint8(2), []byte{0, 0, 0xc0, 0x3f, 0, 0, 0x10, 0xc0})
@@ -1407,55 +1320,50 @@ func FuzzDifferentialGoSpec(f *testing.F) {
 	f.Add(uint8(8), []byte{7, 0, 0, 0, 3, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0})
 
 	f.Fuzz(func(t *testing.T, sel uint8, raw []byte) {
-		idx := int(sel) % len(diffOracleCases)
-		tc := diffOracleCases[idx]
-		obj := compileOracleELF(t, tc.entry)
-		pkt := make([]byte, tc.pktSize)
+		tc := cases[int(sel)%len(cases)]
+		adapter, err := resolveHookAdapter(tc.fn, tc.section)
+		if err != nil {
+			t.Fatalf("resolveHookAdapter(%s): %v", tc.entry, err)
+		}
+		elfBytes := compileParityELF(t, tc.source, tc.entry, adapter.kind, tc.options)
+		pktLen := 64
+		if len(tc.inputs) > 0 {
+			if b, ok := tc.inputs[0].([]byte); ok && len(b) > 0 {
+				pktLen = len(b)
+			}
+		}
+		pkt := make([]byte, pktLen)
 		copy(pkt, raw)
 
-		// Normalize non-canonical NaN payloads in float/complex fuzz inputs so
-		// IEEE-754 quiet NaN payload differences between host CPU and softfloat
-		// do not cause spurious mismatches; all finite, zero, subnormal, Inf,
-		// and canonical NaN values are compared bit-for-bit.
-		switch tc.entry {
-		case "OracleFloat32Ops":
-			for off := 0; off < 8; off += 4 {
-				u := binary.LittleEndian.Uint32(pkt[off : off+4])
-				if math.IsNaN(float64(math.Float32frombits(u))) {
-					binary.LittleEndian.PutUint32(pkt[off:off+4], 0x7fc00000)
-				}
+		var gcRet uint32
+		var gcOut []byte
+		if tc.state != nil {
+			parityStateMu.Lock()
+			if tc.state.reset != nil {
+				tc.state.reset()
 			}
-		case "OracleFloat64Ops":
-			for off := 0; off < 16; off += 8 {
-				u := binary.LittleEndian.Uint64(pkt[off : off+8])
-				if math.IsNaN(math.Float64frombits(u)) {
-					binary.LittleEndian.PutUint64(pkt[off:off+8], 0x7ff8000000000000)
-				}
-			}
-		case "OracleComplexOps":
-			for off := 0; off < 16; off += 4 {
-				u := binary.LittleEndian.Uint32(pkt[off : off+4])
-				if math.IsNaN(float64(math.Float32frombits(u))) {
-					binary.LittleEndian.PutUint32(pkt[off:off+4], 0x7fc00000)
-				}
-			}
-			for off := 16; off < 48; off += 8 {
-				u := binary.LittleEndian.Uint64(pkt[off : off+8])
-				if math.IsNaN(math.Float64frombits(u)) {
-					binary.LittleEndian.PutUint64(pkt[off:off+8], 0x7ff8000000000000)
-				}
-			}
+			gcRet, gcOut, err = adapter.runGC(pkt)
+			parityStateMu.Unlock()
+		} else {
+			gcRet, gcOut, err = adapter.runGC(pkt)
+		}
+		if err != nil {
+			t.Fatalf("gc(%s): %v", tc.entry, err)
 		}
 
-		if tc.usesMap {
-			diffOracleMapsMu.Lock()
-			defer diffOracleMapsMu.Unlock()
-			fixtures.OracleArray = [8]uint64{}
-			fixtures.OracleHash = make(map[uint32]uint64, 16)
-			vmMaps := map[string]*isa.VMMap{}
-			runDiffOracleVector(t, tc, obj, pkt, vmMaps)
-			return
+		vmCtx, err := adapter.makeVMCtx(pkt, map[string]*isa.VMMap{})
+		if err != nil {
+			t.Fatalf("makeVMCtx(%s): %v", tc.entry, err)
 		}
-		runDiffOracleVector(t, tc, obj, pkt, nil)
+		vmRet, err := isa.InterpretObject(elfBytes, tc.entry, vmCtx)
+		if err != nil {
+			t.Fatalf("InterpretObject(%s): %v", tc.entry, err)
+		}
+		if uint32(vmRet) != gcRet {
+			t.Fatalf("fuzz %s return divergence: vm=%d, gc=%d (input %x)", tc.entry, vmRet, gcRet, pkt)
+		}
+		if ok, diff := equalOutput(adapter.extractVMOut(vmCtx), gcOut, tc.floats); !ok {
+			t.Fatalf("fuzz %s output divergence: %s (input %x)", tc.entry, diff, pkt)
+		}
 	})
 }

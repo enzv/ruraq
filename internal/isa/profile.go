@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/bits"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -399,6 +400,8 @@ type vm struct {
 	mapAddrs   map[string][2]uint64
 	handleMaps map[uint64]*VMMap
 	iterators  map[uint64]*[2]int32
+	xdpDataIdx int
+	xdpCtxIdx  int
 }
 
 func loadSpec(b []byte) (*ebpf.CollectionSpec, error) {
@@ -1749,6 +1752,64 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 				g.ringbuf = nil
 			}
 		}
+	case asm.FnXdpAdjustHead:
+		if e.xdpDataIdx < 0 || e.xdpCtxIdx < 0 {
+			return ^uint64(21), nil // -EINVAL
+		}
+		delta := int64(int32(r[asm.R2]))
+		dr := &e.regions[e.xdpDataIdx]
+		cr := &e.regions[e.xdpCtxIdx]
+		newLen := int64(len(dr.data)) - delta
+		if newLen <= 0 || newLen > 65535 {
+			return ^uint64(21), nil
+		}
+		if delta > 0 {
+			dr.base += uint64(delta)
+			dr.data = dr.data[delta:]
+		} else if delta < 0 {
+			grow := int(-delta)
+			buf := make([]byte, grow+len(dr.data))
+			copy(buf[grow:], dr.data)
+			dr.data = buf
+			dr.base = e.nextAddr
+			e.nextAddr += (uint64(len(buf)) + 0xfff) &^ 0xfff
+		}
+		WriteLE(cr.data[0:4], dr.base)
+		WriteLE(cr.data[4:8], dr.base+uint64(len(dr.data)))
+		return 0, nil
+	case asm.FnXdpAdjustTail:
+		if e.xdpDataIdx < 0 || e.xdpCtxIdx < 0 {
+			return ^uint64(21), nil // -EINVAL
+		}
+		delta := int64(int32(r[asm.R2]))
+		dr := &e.regions[e.xdpDataIdx]
+		cr := &e.regions[e.xdpCtxIdx]
+		newLen := int64(len(dr.data)) + delta
+		if newLen <= 0 || newLen > 65535 {
+			return ^uint64(21), nil
+		}
+		if delta < 0 {
+			dr.data = dr.data[:newLen]
+		} else if delta > 0 {
+			buf := make([]byte, newLen)
+			copy(buf, dr.data)
+			dr.data = buf
+			dr.base = e.nextAddr
+			e.nextAddr += (uint64(len(buf)) + 0xfff) &^ 0xfff
+		}
+		WriteLE(cr.data[0:4], dr.base)
+		WriteLE(cr.data[4:8], dr.base+uint64(len(dr.data)))
+		return 0, nil
+	case asm.FnXdpGetBuffLen:
+		if e.xdpDataIdx < 0 {
+			return 0, nil
+		}
+		return uint64(len(e.regions[e.xdpDataIdx].data)), nil
+	case asm.FnRedirect:
+		if e.xdpCtxIdx >= 0 {
+			return 4, nil // XDP_REDIRECT
+		}
+		return 7, nil // TC_ACT_REDIRECT / BPF_REDIRECT
 	case asm.FnGetAttachCookie:
 		return e.ctx.AttachCookie, nil
 	case asm.FnGetFuncIp:
@@ -2058,6 +2119,8 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 		mapAddrs:   map[string][2]uint64{},
 		handleMaps: map[uint64]*VMMap{},
 		iterators:  map[uint64]*[2]int32{},
+		xdpDataIdx: -1,
+		xdpCtxIdx:  -1,
 	}
 	cb := ctx.Ctx
 	xdp := p.Type == ebpf.XDP
@@ -2070,6 +2133,7 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 		if dl := uint64(len(ctx.Data)); dl > 0 {
 			db := e.registerRegion(ctx.Data, false, false, nil)
 			if xdp {
+				e.xdpDataIdx = len(e.regions) - 1
 				WriteLE(cb[0:4], db)
 				WriteLE(cb[4:8], db+dl)
 				WriteLE(cb[8:12], db)
@@ -2081,8 +2145,14 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 		}
 	} else if len(ctx.Data) > 0 {
 		e.registerRegion(ctx.Data, false, false, nil)
+		if xdp {
+			e.xdpDataIdx = len(e.regions) - 1
+		}
 	}
 	st.Regs[asm.R1] = e.registerRegion(cb, false, true, nil)
+	if xdp {
+		e.xdpCtxIdx = len(e.regions) - 1
+	}
 	hid := uint64(1 << 31)
 	for name, ms := range sp.Maps {
 		if ms == nil {
@@ -2134,6 +2204,9 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 		maxSteps = 100000
 	}
 	err = e.exec(p.Instructions, maxSteps)
+	if xdp && e.xdpDataIdx >= 0 {
+		ctx.Data = e.regions[e.xdpDataIdx].data
+	}
 	ctx.Steps = st.Steps
 	if retPair16 {
 		ctx.RetHigh = st.Regs[asm.R2]
@@ -2142,3 +2215,79 @@ func InterpretObject(elf []byte, en string, ctx *VMContext) (uint64, error) {
 	}
 	return st.Regs[asm.R0], err
 }
+
+// EncodeSockCtx marshals a Linux UAPI struct bpf_sock context buffer for VM or BPF_PROG_RUN tests.
+func EncodeSockCtx(family, sockType, protocol uint32) []byte {
+	buf := make([]byte, 80)
+	binary.LittleEndian.PutUint32(buf[4:8], family)
+	binary.LittleEndian.PutUint32(buf[8:12], sockType)
+	binary.LittleEndian.PutUint32(buf[12:16], protocol)
+	return buf
+}
+
+// EncodeSockAddrCtx marshals a Linux UAPI struct bpf_sock_addr buffer from addr and socket metadata.
+func EncodeSockAddrCtx(family, sockType, protocol uint32, addr netip.AddrPort) []byte {
+	buf := make([]byte, 72)
+	binary.LittleEndian.PutUint32(buf[0:4], family)
+	if addr.IsValid() {
+		if addr.Addr().Is4() {
+			a4 := addr.Addr().As4()
+			copy(buf[4:8], a4[:])
+		} else {
+			a6 := addr.Addr().As16()
+			copy(buf[8:24], a6[:])
+		}
+		// user_port is stored in network byte order in the low 16 bits of the u32 field.
+		binary.BigEndian.PutUint16(buf[24:26], addr.Port())
+	}
+	binary.LittleEndian.PutUint32(buf[28:32], family)
+	binary.LittleEndian.PutUint32(buf[32:36], sockType)
+	binary.LittleEndian.PutUint32(buf[36:40], protocol)
+	return buf
+}
+
+// DecodeSockAddrCtx unmarshals the IP address and port from a UAPI struct bpf_sock_addr buffer.
+func DecodeSockAddrCtx(buf []byte) netip.AddrPort {
+	if len(buf) < 40 {
+		return netip.AddrPort{}
+	}
+	family := binary.LittleEndian.Uint32(buf[28:32])
+	port := binary.BigEndian.Uint16(buf[24:26])
+	switch family {
+	case 2: // AF_INET
+		var a4 [4]byte
+		copy(a4[:], buf[4:8])
+		return netip.AddrPortFrom(netip.AddrFrom4(a4), port)
+	case 10: // AF_INET6
+		var a6 [16]byte
+		copy(a6[:], buf[8:24])
+		return netip.AddrPortFrom(netip.AddrFrom16(a6), port)
+	default:
+		return netip.AddrPort{}
+	}
+}
+
+// EncodeSockOptCtx marshals a Linux UAPI struct bpf_sockopt context buffer.
+func EncodeSockOptCtx(level, optname, retval int32, optval []byte) []byte {
+	buf := make([]byte, 40)
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(level))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(optname))
+	binary.LittleEndian.PutUint32(buf[32:36], uint32(len(optval)))
+	binary.LittleEndian.PutUint32(buf[36:40], uint32(retval))
+	return buf
+}
+
+// DecodeSockOptCtx extracts (optlen, retval) from a UAPI struct bpf_sockopt buffer.
+func DecodeSockOptCtx(buf []byte) (optlen, retval int32) {
+	if len(buf) < 40 {
+		return 0, 0
+	}
+	return int32(binary.LittleEndian.Uint32(buf[32:36])), int32(binary.LittleEndian.Uint32(buf[36:40]))
+}
+
+// EncodeNetfilterCtx marshals a minimal Linux UAPI struct bpf_nf_ctx buffer.
+func EncodeNetfilterCtx() []byte { return make([]byte, 16) }
+
+// EncodeFlowDissectorCtx marshals a minimal Linux UAPI struct __sk_buff buffer
+// sized for flow dissector execution.
+func EncodeFlowDissectorCtx() []byte { return make([]byte, 256) }

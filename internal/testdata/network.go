@@ -2,12 +2,14 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
-	"ruraq.dev"
+	"golang.org/x/sys/unix"
+	"math/bits"
 	"net"
 	"net/netip"
-	"golang.org/x/sys/unix"
+	"ruraq.dev"
 )
 
 func XDPFilterMarker(ctx *ruraq.XDP) ruraq.Verdict {
@@ -385,5 +387,60 @@ func LWTIPv6SegmentVerdict(ctx *ruraq.LWT) ruraq.Verdict {
 	if len(pkt) < 1 || pkt[0]>>4 != 6 || len(pkt) != 92 {
 		return ruraq.Drop
 	}
+	return ruraq.Pass
+}
+
+func XDPPacketMutate(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 32 {
+		return ruraq.Drop
+	}
+	ethType := binary.BigEndian.Uint16(pkt[12:14])
+	seq := binary.LittleEndian.Uint32(pkt[16:20])
+	flags := pkt[14]
+
+	var hdr [16]byte
+	copy(hdr[:], pkt[:16])
+	var fold uint32
+	for i := 0; i < 16; i++ {
+		fold = (fold << 3) ^ (fold >> 5) ^ uint32(hdr[i])
+	}
+
+	binary.BigEndian.PutUint16(pkt[12:14], ethType^0x00ff)
+	binary.LittleEndian.PutUint32(pkt[16:20], seq+fold)
+	binary.LittleEndian.PutUint32(pkt[20:24], fold)
+	pkt[15] = flags ^ 0x5a
+
+	if flags&0x80 != 0 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func sharedHelperAdd(x uint32) uint32 {
+	sum, carry := bits.Add32(x, 1, 0)
+	return sum + carry
+}
+
+func SharedHelperContextXDP(p *ruraq.XDP) ruraq.Verdict {
+	if sharedHelperAdd(uint32(len(p.Bytes()))) > 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func SharedHelperContextTC(p *ruraq.TC) ruraq.Verdict {
+	if sharedHelperAdd(uint32(len(p.Bytes()))) > 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func BadXDPContextBoundary(p *ruraq.XDP) ruraq.Verdict {
+	sock, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:9999")))
+	if err != nil {
+		return ruraq.Drop
+	}
+	_ = sock.Close()
 	return ruraq.Pass
 }

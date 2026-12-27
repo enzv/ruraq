@@ -2,11 +2,12 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
-	"ruraq.dev"
 	"iter"
 	"os"
+	"ruraq.dev"
 )
 
 func FallthroughSwitch(ctx *ruraq.XDP) ruraq.Verdict {
@@ -1336,4 +1337,64 @@ func BPFLoopLargeSum(ctx *ruraq.XDP) ruraq.Verdict {
 	}
 	binary.LittleEndian.PutUint32(pkt[8:12], sum)
 	return ruraq.Pass
+}
+
+func paritySeqU32(start, step, count uint32) iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		val := start
+		for i := uint32(0); i < count && i < 16; i++ {
+			if !yield(val) {
+				return
+			}
+			val += step
+		}
+	}
+}
+
+func paritySeq2Pairs(base, count uint32) iter.Seq2[uint32, uint32] {
+	return func(yield func(uint32, uint32) bool) {
+		for i := uint32(0); i < count && i < 12; i++ {
+			if !yield(i, base^((i+1)*0x11)) {
+				return
+			}
+		}
+	}
+}
+
+func IterSeqEarlyBreak(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 32 {
+		return ruraq.Drop
+	}
+	start := binary.LittleEndian.Uint32(pkt[0:4])
+	step := binary.LittleEndian.Uint32(pkt[4:8]) & 0xff
+	limit := binary.LittleEndian.Uint32(pkt[8:12])
+	stopIdx := binary.LittleEndian.Uint32(pkt[12:16]) & 7
+
+	var seqSum, seqCount uint32
+	for v := range paritySeqU32(start, step, 12) {
+		seqSum += v
+		seqCount++
+		if seqSum >= limit && seqCount >= 2 {
+			break
+		}
+	}
+
+	var seq2Acc, seq2LastK uint32
+	for k, v := range paritySeq2Pairs(start, 10) {
+		seq2Acc = (seq2Acc << 3) ^ (seq2Acc >> 5) ^ (v + k*13)
+		seq2LastK = k
+		if k == stopIdx {
+			break
+		}
+	}
+
+	binary.LittleEndian.PutUint32(pkt[16:20], seqSum)
+	binary.LittleEndian.PutUint32(pkt[20:24], seqCount)
+	binary.LittleEndian.PutUint32(pkt[24:28], seq2Acc)
+	binary.LittleEndian.PutUint32(pkt[28:32], seq2LastK)
+	if (seqSum^seq2Acc)&1 == 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
 }

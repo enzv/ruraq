@@ -2,11 +2,12 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"ruraq.dev"
-	"math"
 )
 
 func DivideUnsigned(ctx *ruraq.XDP) ruraq.Verdict {
@@ -1107,5 +1108,180 @@ func Complex128To64(ctx *ruraq.XDP) ruraq.Verdict {
 	converted := complex64(value)
 	binary.LittleEndian.PutUint32(pkt[0:4], math.Float32bits(real(converted)))
 	binary.LittleEndian.PutUint32(pkt[4:8], math.Float32bits(imag(converted)))
+	return ruraq.Pass
+}
+
+func Int32ArithBitwise(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 28 {
+		return ruraq.Drop
+	}
+	a := binary.LittleEndian.Uint32(pkt[0:4])
+	b := binary.LittleEndian.Uint32(pkt[4:8])
+	shift := pkt[8] & 31
+
+	sum := a + b
+	diff := a - b
+	prod := a * b
+	bitmix := (a & b) ^ (a | b) ^ (a << shift) ^ (b >> shift)
+
+	sa, sb := int32(a), int32(b)
+	arsh := uint32(sa >> shift)
+	var sdiv, smod uint32
+	if sb != 0 && !(sa == -1<<31 && sb == -1) {
+		sdiv = uint32(sa / sb)
+		smod = uint32(sa % sb)
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	binary.LittleEndian.PutUint32(pkt[4:8], diff)
+	binary.LittleEndian.PutUint32(pkt[8:12], prod)
+	binary.LittleEndian.PutUint32(pkt[12:16], bitmix)
+	binary.LittleEndian.PutUint32(pkt[16:20], arsh)
+	binary.LittleEndian.PutUint32(pkt[20:24], sdiv)
+	binary.LittleEndian.PutUint32(pkt[24:28], smod)
+	if (sum^bitmix)&1 == 0 {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func Int64ArithBitwise(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 48 {
+		return ruraq.Drop
+	}
+	a := binary.LittleEndian.Uint64(pkt[0:8])
+	b := binary.LittleEndian.Uint64(pkt[8:16])
+	shift := pkt[16] & 63
+
+	sum := a + b
+	diff := a - b
+	prod := a * b
+	bitmix := (a & b) ^ (a | b) ^ (a << shift) ^ (b >> shift) ^ uint64(int64(a)>>shift)
+	var udiv, umod uint64
+	if b != 0 {
+		udiv = a / b
+		umod = a % b
+	}
+
+	binary.LittleEndian.PutUint64(pkt[0:8], sum)
+	binary.LittleEndian.PutUint64(pkt[8:16], diff)
+	binary.LittleEndian.PutUint64(pkt[16:24], prod)
+	binary.LittleEndian.PutUint64(pkt[24:32], bitmix)
+	binary.LittleEndian.PutUint64(pkt[32:40], udiv)
+	binary.LittleEndian.PutUint64(pkt[40:48], umod)
+	return ruraq.Pass
+}
+
+func Float32IEEE754Ops(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	a := math.Float32frombits(binary.LittleEndian.Uint32(pkt[0:4]))
+	b := math.Float32frombits(binary.LittleEndian.Uint32(pkt[4:8]))
+
+	add := a + b
+	sub := a - b
+	mul := a * b
+	div := a / b
+	neg := -a
+
+	var flags uint32
+	if a < b {
+		flags |= 1
+	}
+	if a == b {
+		flags |= 2
+	}
+	if a > b {
+		flags |= 4
+	}
+	if a <= b {
+		flags |= 8
+	}
+
+	binary.LittleEndian.PutUint32(pkt[0:4], math.Float32bits(add))
+	binary.LittleEndian.PutUint32(pkt[4:8], math.Float32bits(sub))
+	binary.LittleEndian.PutUint32(pkt[8:12], math.Float32bits(mul))
+	binary.LittleEndian.PutUint32(pkt[12:16], math.Float32bits(div))
+	binary.LittleEndian.PutUint32(pkt[16:20], math.Float32bits(neg))
+	binary.LittleEndian.PutUint32(pkt[20:24], flags)
+	return ruraq.Pass
+}
+
+func Float64IEEE754Ops(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 48 {
+		return ruraq.Drop
+	}
+	a := math.Float64frombits(binary.LittleEndian.Uint64(pkt[0:8]))
+	b := math.Float64frombits(binary.LittleEndian.Uint64(pkt[8:16]))
+
+	add := a + b
+	sub := a - b
+	mul := a * b
+	div := a / b
+	neg := -a
+
+	var flags uint64
+	if a < b {
+		flags |= 1
+	}
+	if a == b {
+		flags |= 2
+	}
+	if a > b {
+		flags |= 4
+	}
+	if a <= b {
+		flags |= 8
+	}
+
+	binary.LittleEndian.PutUint64(pkt[0:8], math.Float64bits(add))
+	binary.LittleEndian.PutUint64(pkt[8:16], math.Float64bits(sub))
+	binary.LittleEndian.PutUint64(pkt[16:24], math.Float64bits(mul))
+	binary.LittleEndian.PutUint64(pkt[24:32], math.Float64bits(div))
+	binary.LittleEndian.PutUint64(pkt[32:40], math.Float64bits(neg))
+	binary.LittleEndian.PutUint64(pkt[40:48], flags)
+	return ruraq.Pass
+}
+
+func ComplexArithOps(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 64 {
+		return ruraq.Drop
+	}
+	c1 := complex(
+		math.Float32frombits(binary.LittleEndian.Uint32(pkt[0:4])),
+		math.Float32frombits(binary.LittleEndian.Uint32(pkt[4:8])),
+	)
+	c2 := complex(
+		math.Float32frombits(binary.LittleEndian.Uint32(pkt[8:12])),
+		math.Float32frombits(binary.LittleEndian.Uint32(pkt[12:16])),
+	)
+	z1 := complex(
+		math.Float64frombits(binary.LittleEndian.Uint64(pkt[16:24])),
+		math.Float64frombits(binary.LittleEndian.Uint64(pkt[24:32])),
+	)
+	z2 := complex(
+		math.Float64frombits(binary.LittleEndian.Uint64(pkt[32:40])),
+		math.Float64frombits(binary.LittleEndian.Uint64(pkt[40:48])),
+	)
+
+	csum := c1 + c2
+	cprod := c1 * c2
+	zdiff := z1 - z2
+	zprod := z1 * z2
+
+	binary.LittleEndian.PutUint32(pkt[0:4], math.Float32bits(real(csum)))
+	binary.LittleEndian.PutUint32(pkt[4:8], math.Float32bits(imag(csum)))
+	binary.LittleEndian.PutUint32(pkt[8:12], math.Float32bits(real(cprod)))
+	binary.LittleEndian.PutUint32(pkt[12:16], math.Float32bits(imag(cprod)))
+	binary.LittleEndian.PutUint64(pkt[16:24], math.Float64bits(real(zdiff)))
+	binary.LittleEndian.PutUint64(pkt[24:32], math.Float64bits(imag(zdiff)))
+	binary.LittleEndian.PutUint64(pkt[32:40], math.Float64bits(real(zprod)))
+	binary.LittleEndian.PutUint64(pkt[40:48], math.Float64bits(imag(zprod)))
 	return ruraq.Pass
 }

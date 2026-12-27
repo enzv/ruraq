@@ -2,39 +2,40 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/fips140"
+	"crypto/subtle"
+	"encoding/ascii85"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/token"
+	"golang.org/x/sys/unix"
+	"hash"
+	"hash/fnv"
 	"image"
+	"io"
 	"log/slog"
+	"math/bits"
+	"net/netip"
 	"path"
 	"reflect"
+	"ruraq.dev"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
-	"weak"
-	"golang.org/x/sys/unix"
-	"ruraq.dev"
-	"crypto/fips140"
-	"crypto/subtle"
-	"hash"
-	"hash/fnv"
-	"encoding/ascii85"
-	"encoding/hex"
-	"strconv"
-	"math/bits"
-	"io"
-	"net/netip"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
+	"weak"
 )
 
 func StdlibBytesEqual(ctx *ruraq.XDP) ruraq.Verdict {
@@ -1400,5 +1401,68 @@ func StdlibAuditUnicodeDigit(x *ruraq.XDP) ruraq.Verdict {
 		v = 1
 	}
 	binary.LittleEndian.PutUint32(pkt[8:12], v)
+	return ruraq.Pass
+}
+
+func StdlibTrimPrefixBounded(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	buf := [8]byte{pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7]}
+	got := strings.TrimPrefix(string(buf[:]), "rq:")
+	if got == "ok123" {
+		return ruraq.Pass
+	}
+	return ruraq.Drop
+}
+
+func StdlibBitsAdd32Edges(p *ruraq.XDP) ruraq.Verdict {
+	n := uint32(len(p.Bytes()))
+	sum, carry := bits.Add32(n, 1, 0)
+	if sum+carry == 0 {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func StdlibBitsAdd32Parity(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	x := binary.LittleEndian.Uint32(pkt[0:4])
+	y := binary.LittleEndian.Uint32(pkt[4:8])
+	c := binary.LittleEndian.Uint32(pkt[8:12]) & 1
+	sum, out := bits.Add32(x, y, c)
+	binary.LittleEndian.PutUint32(pkt[0:4], sum)
+	binary.LittleEndian.PutUint32(pkt[4:8], out)
+	return ruraq.Pass
+}
+
+func StdlibStringVectors(p *ruraq.XDP) ruraq.Verdict {
+	pkt := p.Bytes()
+	if len(pkt) < 16 {
+		return ruraq.Drop
+	}
+	inLen := int(pkt[0])
+	if inLen > 8 {
+		return ruraq.Drop
+	}
+	prefLen := int(pkt[1])
+	if prefLen > 4 {
+		return ruraq.Drop
+	}
+	inBuf := [8]byte{pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7], pkt[8], pkt[9]}
+	prefBuf := [4]byte{pkt[10], pkt[11], pkt[12], pkt[13]}
+	s := string(inBuf[:inLen])
+	prefix := string(prefBuf[:prefLen])
+	trimmed := strings.TrimPrefix(s, prefix)
+	pkt[14] = byte(len(trimmed))
+	if len(trimmed) > 0 {
+		pkt[15] = trimmed[0]
+	} else {
+		pkt[15] = 0
+	}
 	return ruraq.Pass
 }

@@ -2,6 +2,7 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
 	"ruraq.dev"

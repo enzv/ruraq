@@ -2,6 +2,7 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	_ "embed"
 	"encoding/binary"
@@ -1096,5 +1097,35 @@ func FilterEmbed(x *ruraq.XDP) ruraq.Verdict {
 	if len(EmbedSelfBytes) > 16 && pkt[0] == EmbedSelfBytes[0] && EmbedSelfString[0] == '/' && EmbedSelfString[3] == 'S' {
 		return ruraq.Drop
 	}
+	return ruraq.Pass
+}
+
+func StringsAndSlicesParity(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 32 {
+		return ruraq.Drop
+	}
+	var buf [16]byte
+	copy(buf[:], pkt[:16])
+	head := buf[0:4]
+	tail := buf[4:16]
+
+	var tag uint32
+	if string(head) == "GET " {
+		tag = 1
+	} else if string(head) == "POST" {
+		tag = 2
+	} else if string(head) == "HTTP" {
+		tag = 3
+	}
+
+	var rev [12]byte
+	var sum uint32
+	for i := 0; i < len(tail); i++ {
+		sum += uint32(tail[i]) * uint32(i+1)
+		rev[i] = tail[len(tail)-1-i]
+	}
+	copy(pkt[16:28], rev[:])
+	binary.LittleEndian.PutUint32(pkt[28:32], sum^(tag<<24))
 	return ruraq.Pass
 }

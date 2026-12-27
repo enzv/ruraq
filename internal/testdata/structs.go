@@ -2,11 +2,12 @@
 // Copyright Authors of Ruraq
 
 package fixtures
+
 import (
 	"encoding/binary"
-	"structs"
-	"ruraq.dev"
 	"math"
+	"ruraq.dev"
+	"structs"
 )
 
 type RangePair struct {
@@ -704,4 +705,51 @@ func boolAsUint32(value bool) uint32 {
 		return 1
 	}
 	return 0
+}
+
+type RecordHeader struct {
+	Kind  uint16
+	Flags uint8
+	Pad   uint8
+	Seq   uint32
+}
+
+type Record struct {
+	Hdr RecordHeader
+	Acc uint64
+	Tag uint32
+}
+
+func transformNestedRecord(rec Record, delta uint32) Record {
+	rec.Hdr.Seq += delta
+	rec.Acc += uint64(rec.Hdr.Kind) + uint64(rec.Hdr.Seq)
+	rec.Tag ^= uint32(rec.Acc) ^ uint32(rec.Hdr.Flags)
+	return rec
+}
+
+func NestedRecordTransform(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 24 {
+		return ruraq.Drop
+	}
+	rec := Record{
+		Hdr: RecordHeader{
+			Kind:  binary.LittleEndian.Uint16(pkt[0:2]),
+			Flags: pkt[2],
+			Pad:   pkt[3],
+			Seq:   binary.LittleEndian.Uint32(pkt[4:8]),
+		},
+		Acc: binary.LittleEndian.Uint64(pkt[8:16]),
+		Tag: binary.LittleEndian.Uint32(pkt[16:20]),
+	}
+	delta := binary.LittleEndian.Uint32(pkt[20:24])
+	out := transformNestedRecord(rec, delta)
+
+	binary.LittleEndian.PutUint16(pkt[0:2], out.Hdr.Kind)
+	pkt[2] = out.Hdr.Flags
+	pkt[3] = out.Hdr.Pad
+	binary.LittleEndian.PutUint32(pkt[4:8], out.Hdr.Seq)
+	binary.LittleEndian.PutUint64(pkt[8:16], out.Acc)
+	binary.LittleEndian.PutUint32(pkt[16:20], out.Tag)
+	return ruraq.Pass
 }
